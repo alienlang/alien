@@ -16,6 +16,7 @@
 (import os.net_abi :as abi)
 (import os.net_access :as acc)
 (import os.net_profiles :as prof)
+(import os.net_url :as url)
 (import os.net_profiles_v6 :as v6p)
 (import os.net_l2l3 :as l2)
 (import os.net_dns :as ndns)
@@ -600,7 +601,68 @@
 (def- push-chunk-n ((sb !strbuf) (chunk str) (n i64)) -> !strbuf
   (if (fx<= n 0) sb (push-chunk-n (strbuf-push-str! sb chunk) chunk (fx- n 1))))
 
-;; CLI entrypoint: run all 7 dual-stack sections and exit 0 iff every check passes.
+;; ---------------------------------------------------------------------------
+;; 8. Section D8: Canonical Text, Dot-Segment & Single-Buffer Frame Fast Paths
+;; ---------------------------------------------------------------------------
+
+;; True iff every literal in xs parses (want = t) or is refused (want = nil) as canonical RFC 5952 text.
+(def- v6-text-all-p ((xs (list str)) (want bool)) -> bool
+  (cond
+    ((null xs) t)
+    ((equal (res/ok-p (url/os-net-parse-ipv6-canonical (car xs))) want) (v6-text-all-p (cdr xs) want))
+    (t nil)))
+
+;; Refuse every dot segment behind each prefix length n..17, so one starts at every lane of the 8-byte path step.
+(def- dot-lanes-refused-p ((n i64)) -> bool
+  (if (fx> n 17)
+    t
+    (let ((p (cat "/" (sub "aaaaaaaaaaaaaaaaaa" 0 n))))
+      (and (not (url/os-net-valid-origin-path-p (cat p "/../bbbbbbbbb") 99))
+           (not (url/os-net-valid-origin-path-p (cat p "/%2e/bbbbbbbbb") 99))
+           (not (url/os-net-valid-origin-path-p (cat p "/.%2E") 99))
+           (url/os-net-valid-origin-path-p (cat p "/.../bbbbbbbbb") 99)
+           (url/os-net-valid-origin-path-p (cat p "/..a/bbbbbbbbb") 99)
+           (res/err-p (url/os-net-url-parse (cat "https://a.co" p "/..?q=1234567890123456")))
+           (res/err-p (url/os-net-url-parse (cat "https://a.co" p "/%2E.#f")))
+           (res/ok-p (url/os-net-url-parse (cat "https://a.co" p "/.a?q=1234567890123456/../?#f")))
+           (dot-lanes-refused-p (fx+ n 1))))))
+
+;; Verify zero-run selection in IPv6 text, dot segments across word lanes, and fused UDP, TCP and multicast-match edges.
+(def- test-d8-text-and-frame-fast-paths () -> (list (pair str bool))
+  (let* ((own6 (mk-v6 8193 3512 0 0 0 0 0 1))
+         (peer6 (mk-v6 8193 3512 0 0 0 0 0 2))
+         (mac-a (l2/l2l3-mac-bytes 82 84 0 0 0 1))
+         (mac-b (l2/l2l3-mac-bytes 82 84 0 0 0 2))
+         (seg0 (res/ok-val (ip6/os-net-ipv6-udp-build peer6 own6 1000 2000 (cat "ab" (sub (bytes-u32 0) 0 2)))))
+         (frm (res/ok-val (ip6/os-net-ipv6-build-udp-eth-frame mac-a mac-b peer6 own6 1000 2000 (cat "ab" (sub seg0 6 8)))))
+         (tcp3 (res/ok-val (ip6/os-net-ipv6-build-tcp-eth-frame mac-a mac-b peer6 own6 "abc")))
+         (ll6 (mk-v6 65152 0 0 0 0 0 0 9))
+         (lf (ip6/make-linkfactsv6 1 1 t nil mac-a own6 64 peer6 ll6 1500))
+         (nc (ip6/os-net-ndp-cache-new nil 1 0))
+         (sn (ip6/os-net-ipv6-solicited-node-mcast own6))
+         (near (cat (sub sn 0 8) (bytes-byte 1) (sub sn 9 16)))
+         (rx (lambda ((dst str)) -> str
+               (match (ip6/os-net-ipv6-handle-eth-frame lf nc mac-b (mk-icmpv6-l3 peer6 dst 2 "xxxx") 5)
+                 ((ip6/Ipv6RxDrop why _) why)
+                 (_ "")))))
+    (list
+      (ck "D8: IPv6 text accepts only the leftmost longest zero run compressed, minimal lowercase groups"
+          (and (v6-text-all-p (list "::" "::1" "1::" "2001:db8::1" "1::2:0:0:3:4" "1:0:0:2::3" "1:2:3:4:5:6:7:8" "::ffff:1.2.3.4") t)
+               (v6-text-all-p (list "1:0:0:2::3:4" "1:0:0:2:3::4" "1:2:3::5:6:7:8" "0:0:0:0:1::" "1:2:3:4:5:6:7::" "01::" "::00" "::A" ":::"
+                                    "1::2::3" ":1:2:3:4:5:6:7" "1:2:3:4:5:6:7:" "::ffff:102:304" "::12345" "1:2" "::1%25") nil)))
+      (ck "D8: dot segments are refused at every 8-byte lane" (dot-lanes-refused-p 1))
+      (ck "D8: fused UDP frame sends a zero checksum as 0xffff and still verifies"
+          (and (equal (sub frm 60 62) (cat (bytes-byte 255) (bytes-byte 255)))
+               (fx= (ip6/os-net-ipv6-pseudo-checksum peer6 own6 17 (sub frm 54 (len frm))) 0)))
+      (ck "D8: fused TCP frame pads to 60 bytes with zeros and refuses more than 1,514"
+          (and (equal (sub tcp3 54 60) (cat "abc" (sub (bytes-u32 0) 0 3))) (fx= (len tcp3) 60)
+               (equal (str (ip6/os-net-ipv6-build-tcp-eth-frame mac-a mac-b peer6 own6 (strbuf-to-str (push-u64-zeros (strbuf-new 1464) 183))))
+                      (str (res/Err "eth_len")))))
+      (ck "D8: only the exact solicited-node groups of both own addresses reach ICMPv6 dispatch"
+          (and (equal (rx sn) "icmpv6_drop_type") (equal (rx (ip6/os-net-ipv6-solicited-node-mcast ll6)) "icmpv6_drop_type")
+               (equal (rx near) "ipv6_dst_mismatch"))))))
+
+;; CLI entrypoint: run all 8 dual-stack sections and exit 0 iff every check passes.
 (def xa-cli-main () -> i64 !io
   (let* ((rs (list (section "D1: dual-stack orchestrator & live TCP loopback E2E" (test-d1-dualstack-e2e))
                    (section "D2: exact per-case single-point normalization observations" (test-d2-single-point-normalization))
@@ -608,7 +670,8 @@
                    (section "D4: pending-only NA, PTB/RA/Redirect refusal & 1,280 B PMTU floor" (test-d4-ndp-ptb-and-pmtu))
                    (section "D5: V6_1..V6_6 wrapper-to-root refinement & mutant-kills" (test-d5-v6-refinement-and-mutants))
                    (section "D6: R314 adversarial dual-stack & IPv6 route regressions" (test-d6-adversarial-regressions))
-                   (section "D7: RFC 4861 NDP NA target & multi-carry checksum regressions" (test-d7-ndp-na-and-csum-regressions))))
+                   (section "D7: RFC 4861 NDP NA target & multi-carry checksum regressions" (test-d7-ndp-na-and-csum-regressions))
+                   (section "D8: canonical text, dot-segment & single-buffer frame fast paths" (test-d8-text-and-frame-fast-paths))))
          (tot (sum-at rs 0 0))
          (fails (sum-at rs 1 0)))
     (print (cat "=== os_net_dualstack test: " (str tot) " checks, " (str fails) " failed ==="))

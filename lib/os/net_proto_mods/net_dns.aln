@@ -109,35 +109,32 @@
     (match (dns/dns-name-parse qname)
       ((res/Err _e) (res/Err "ERR_ARG"))
       ((res/Ok dn)
-       (if (null (dns/dns-name-labels dn))
+       (if (fx= (len (dns/dns-name-wire dn)) 1)
          (res/Err "ERR_ARG")
          (res/Ok dn)))))
 
+  ;; Encodes one RD=1 query (12-byte header, single uncompressed question, class IN) in one pre-sized buffer.
+  ;; A lone question has no earlier name to point at, so this equals the compressed encoding byte for byte.
+  (def- build-query-wire ((id i64) (qname str) (qtype i64)) -> (res/Result str str)
+    (match (dns/dns-name-parse qname)
+      ((res/Err _e) (res/Err "ERR_ARG"))
+      ((res/Ok dn)
+       (let* ((nw (dns/dns-name-wire dn)) (nl (len nw)))
+         (if (or (fx= nl 1) (fx< id 0) (fx> id 65535))
+           (res/Err "ERR_ARG")
+           (let* (((sb !strbuf) (strbuf-new (fx+ nl 17)))
+                  ((s1 !strbuf) (strbuf-push-u32! sb (fxor (fxor (fxshr id 8) (fxshl (fxand id 255) 8)) 65536)))
+                  ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s1 256) 0))
+                  ((s3 !strbuf) (strbuf-push-str! s2 nw)))
+             (res/Ok (strbuf-to-str (strbuf-push-u32! s3 (fxor (fxor (fxshr qtype 8) (fxshl (fxand qtype 255) 8)) 16777216))))))))))
+
   ;; Builds a compressed DNS-over-UDP A/IN query with RD=1 and no EDNS OPT record (Section 5.3, A.3.2).
   (def os-net-dns-build-udp-query ((id i64) (qname str)) -> (res/Result str str)
-    (if (or (fx< id 0) (fx> id 65535))
-      (res/Err "ERR_ARG")
-      (match (parse-nonroot-qname qname)
-        ((res/Err e) (res/Err e))
-        ((res/Ok _dn)
-         (match (dns/dns-make-query id qname (dns/dns-type-a) (dns/dns-class-in))
-           ((res/Err _e) (res/Err "ERR_ARG"))
-           ((res/Ok msg)
-            (match (dns/dns-encode-compressed msg)
-              ((res/Err _e) (res/Err "ERR_ARG"))
-              ((res/Ok wire) (res/Ok wire)))))))))
+    (build-query-wire id qname (dns/dns-type-a)))
 
   ;; Builds a compressed RFC 8484 DoH A/IN request body with ID=0, RD=1 and no EDNS OPT (Section 5.3, A.3.2).
   (def os-net-dns-build-doh-query ((qname str)) -> (res/Result str str)
-    (match (parse-nonroot-qname qname)
-      ((res/Err e) (res/Err e))
-      ((res/Ok _dn)
-       (match (dns/dns-make-doh-query qname (dns/dns-type-a) (dns/dns-class-in))
-         ((res/Err _e) (res/Err "ERR_ARG"))
-         ((res/Ok msg)
-          (match (dns/dns-encode-compressed msg)
-            ((res/Err _e) (res/Err "ERR_ARG"))
-            ((res/Ok wire) (res/Ok wire))))))))
+    (build-query-wire 0 qname (dns/dns-type-a)))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. TTL normalization and IPv4 classification helpers (Sections 5.3, 5.4)
@@ -186,10 +183,7 @@
 
   ;; True iff msg contains any OPT pseudo-RR in any section (Section 5.3).
   (def- msg-has-opt-p ((msg dns/DnsMessage)) -> bool
-    (or (match (dns/dns-find-opt msg)
-          ((res/Some _) t)
-          ((res/None) nil))
-        (list-has-opt-p (dns/dnsmessage-answers msg))
+    (or (list-has-opt-p (dns/dnsmessage-answers msg))
         (list-has-opt-p (dns/dnsmessage-authorities msg))
         (list-has-opt-p (dns/dnsmessage-additionals msg))))
 
@@ -472,36 +466,16 @@
 
   ;; Build a compressed DNS-over-UDP AAAA/IN query with RD=1 and no EDNS OPT (v2 Section 4.2).
   (def os-net-dns-build-udp-query-aaaa ((id i64) (qname str)) -> (res/Result str str)
-    (if (or (fx< id 0) (fx> id 65535))
-      (res/Err "ERR_ARG")
-      (match (parse-nonroot-qname qname)
-        ((res/Err e) (res/Err e))
-        ((res/Ok _dn)
-         (match (dns/dns-make-query id qname (dns/dns-type-aaaa) (dns/dns-class-in))
-           ((res/Err _e) (res/Err "ERR_ARG"))
-           ((res/Ok msg)
-            (match (dns/dns-encode-compressed msg)
-              ((res/Err _e) (res/Err "ERR_ARG"))
-              ((res/Ok wire) (res/Ok wire)))))))))
+    (build-query-wire id qname (dns/dns-type-aaaa)))
 
   ;; Build a compressed RFC 8484 DoH AAAA/IN request body with ID=0, RD=1 and no EDNS OPT (v2 Section 4.2).
   (def os-net-dns-build-doh-query-aaaa ((qname str)) -> (res/Result str str)
-    (match (parse-nonroot-qname qname)
-      ((res/Err e) (res/Err e))
-      ((res/Ok _dn)
-       (match (dns/dns-make-doh-query qname (dns/dns-type-aaaa) (dns/dns-class-in))
-         ((res/Err _e) (res/Err "ERR_ARG"))
-         ((res/Ok msg)
-          (match (dns/dns-encode-compressed msg)
-            ((res/Err _e) (res/Err "ERR_ARG"))
-            ((res/Ok wire) (res/Ok wire))))))))
+    (build-query-wire 0 qname (dns/dns-type-aaaa)))
 
   ;; True iff 16-byte raw IPv6 address is IPv4-mapped ::ffff:0:0/96.
   (def- v6-mapped-v4-p ((b str)) -> bool
     (and (fx= (len b) 16)
-         (fx= (byte b 0) 0) (fx= (byte b 1) 0) (fx= (byte b 2) 0) (fx= (byte b 3) 0)
-         (fx= (byte b 4) 0) (fx= (byte b 5) 0) (fx= (byte b 6) 0) (fx= (byte b 7) 0)
-         (fx= (byte b 8) 0) (fx= (byte b 9) 0) (fx= (byte b 10) 255) (fx= (byte b 11) 255)))
+         (fx= (bytes-u32-at b 0) 0) (fx= (bytes-u32-at b 4) 0) (fx= (bytes-u32-at b 8) 4294901760)))
 
   ;; Normalize a 16-byte AAAA address: maps ::ffff:a.b.c.d to canonical 4-byte IPv4.
   (def- normalize-v6-addr ((b str)) -> str

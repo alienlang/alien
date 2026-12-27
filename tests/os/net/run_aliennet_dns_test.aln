@@ -703,6 +703,26 @@
                   "zero cap-sinks (0) refused" ok)))
     (if ok (progn (print "[PASS] strict all-answers classification: public, LAN, mixed, DENY, loopback, native effective-zone & cap-sinks") t) nil)))
 
+;; Verify direct query encoding: every wire byte of an escaped mixed-label AAAA query, repeated-suffix names (which must
+;; stay uncompressed), DoH ID 0, and refusal of malformed and root names.
+(def- test-direct-query-encoding () -> bool !io
+  (let* ((ok t)
+         (ok (chk (match (ndns/os-net-dns-build-udp-query-aaaa 258 "A\\.b.c\\046d.e.")
+                    ((res/Ok w)
+                     (equal (to-hex w) "01020100000100000000000003412e6203632e64016500001c0001"))
+                    ((res/Err _) nil))
+                  "AAAA query with escaped dots matches golden wire bytes" ok))
+         (ok (chk (match (ndns/os-net-dns-build-doh-query "a.b.a.b")
+                    ((res/Ok w)
+                     (equal (to-hex w) "00000100000100000000000001610162016101620000010001"))
+                    ((res/Err _) nil))
+                  "repeated-suffix DoH query stays uncompressed with ID 0" ok))
+         (ok (chk (and (is-err? (ndns/os-net-dns-build-doh-query "a..b") "ERR_ARG")
+                       (is-err? (ndns/os-net-dns-build-doh-query-aaaa ".") "ERR_ARG")
+                       (is-err? (ndns/os-net-dns-build-udp-query-aaaa 65536 "a.b") "ERR_ARG"))
+                  "empty label, root name and out-of-range ID refused" ok)))
+    ok))
+
 ;; Entrypoint running all AlienNet DNS codec, validation, and classification checks.
 (def xa-cli-main () -> i64 !io
   (let* ((ok1 (test-golden-queries))
@@ -710,7 +730,8 @@
          (ok3 (test-header-opt-question))
          (ok4 (test-cname-and-owner-rules))
          (ok5 (test-nodata-and-nxdomain))
-         (ok6 (test-classification-all-answers)))
-    (if (and ok1 ok2 ok3 ok4 ok5 ok6)
+         (ok6 (test-classification-all-answers))
+         (ok7 (test-direct-query-encoding)))
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7)
       (progn (print "[PASS] run_aliennet_dns_test: all golden query, K11 validation & Section 5.4 classification checks OK") 0)
       1)))

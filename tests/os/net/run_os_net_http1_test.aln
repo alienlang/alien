@@ -446,6 +446,21 @@
                   "cumulative 64 KiB ext cap on valid overflow line -> ERR_NET_PROTO" ok))
          (ok (chk (err-code-p (parse-split nil nil t 1024 rc w-cum-ext 97 t) "ERR_NET_PROTO")
                   "cumulative 64 KiB ext cap split-97 -> ERR_NET_PROTO" ok))
+         ;; Constant-stack path driver: thousands of dot-opening segments, plus the reported redirect.
+         (ok (chk (url/os-net-valid-origin-path-p (repeat-str "/.a" 2700) 100000)
+                  "2700 dot-opening origin segments use constant stack" ok))
+         (loc-150 (cat "https://example.com" (repeat-str "/.a" 150)))
+         (r-loc-150 (h1/os-net-http1-parse-response-all nil nil t 1024 rc
+                      (cat "HTTP/1.1 302 Found\r\nLocation: " loc-150
+                           "\r\nContent-Length: 0\r\n\r\n") t))
+         (ok (chk (and (h1/http1complete-p r-loc-150)
+                       (match r-loc-150
+                         ((h1/Http1Complete hd b _ cand drain tr)
+                          (and (fx= (abi/netresponsehead-status hd) 302)
+                               (equal (cdr (car (abi/netresponsehead-headers hd))) loc-150)
+                               (equal b "") cand (fx= drain 0) (not tr)))
+                         (_ nil)))
+                  "150-segment Location redirect completes exactly" ok))
          ;; Split invariance for 103 + 200 + chunked + ext + trailer
          (w-combo (cat "HTTP/1.1 103 Early Hints\r\nLink: <a>\r\n\r\n"
                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
@@ -842,6 +857,54 @@
                   "parse-spans-packed! enforces slen=0/3/4 capacity and vl=4095 pass vs 4096 fail-closed" ok)))
     ok))
 
+;; True iff feeding raw whole and one byte at a time yields the same completed head, body, framing count and flags.
+(def- whole-eq-1b-p ((raw str) (want-body str)) -> bool
+  (let ((a (h1c/os-net-http1-codec-parse-all nil nil t 65536 raw t))
+        (b (feed-codec-1b (h1c/os-net-http1-codec-resp-new nil nil t 65536) raw 0 (len raw))))
+    (and (equal (str a) (str b))
+         (match a ((h1c/CodecComplete _ body _ _ _ _) (equal body want-body)) (_ nil)))))
+
+;; Append n 'a' bytes to sb and return the string.
+(def- fill-as ((sb !strbuf) (n i64)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (fill-as (strbuf-push-byte! sb 97) (fx- n 1))))
+
+;; Regression suite for the one-feed whole-chunk step and the Location-aware fixed-length fast feed: both must agree
+;; with the general incremental parser on accepted input and keep its exact error codes on refused input.
+(def- test-whole-chunk-and-location-fast-feed () -> bool !io
+  (let* ((ok t)
+         (hd "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+         (fails (lambda ((mx i64) (body str) (code str)) -> bool
+                  (match (h1c/os-net-http1-codec-parse-all nil nil t mx (cat hd body) t)
+                    ((h1c/CodecError c _) (equal c code))
+                    (_ nil))))
+         (ok (chk (and (whole-eq-1b-p (cat hd "5\r\nhello\r\n0B\r\n, 11 bytes!\r\n0\r\n\r\n") "hello, 11 bytes!")
+                       (whole-eq-1b-p (cat hd "1;x=y\r\na\r\n00002\r\nbc\r\n000003\r\ndef\r\n0\r\nX-T: v\r\n\r\n") "abcdef"))
+                  "whole-chunk step equals byte-at-a-time parsing (hex case, zero padding, extension, trailer)" ok))
+         (k4 (fill-as (strbuf-new 4097) 4096))
+         (ok (chk (and (whole-eq-1b-p (cat hd "fff\r\n" (sub k4 0 4095) "\r\n1000\r\n" k4 "\r\n0\r\nA: b\r\nC: d\r\n\r\n")
+                                      (cat (sub k4 0 4095) k4))
+                       (whole-eq-1b-p (cat hd "0000000000000005\r\nhello\r\n0\r\n\r\n") "hello")
+                       (fails 65536 "00000000000000005\r\nhello\r\n0\r\n\r\n" "ERR_NET_PROTO")
+                       (fails 65536 "fffffffffffffff1\r\nhello\r\n0\r\n\r\n" "ERR_NET_PROTO"))
+                  "chunks on both sides of the whole-chunk size cap agree; 16 size digits pass, 17 and huge sizes fail" ok))
+         (ok (chk (and (fails 65536 "5\r\nhelloX\r\n0\r\n\r\n" "ERR_NET_PROTO")
+                       (fails 65536 "5\r\nhello\n\n0\r\n\r\n" "ERR_NET_PROTO")
+                       (fails 65536 "5 \r\nhello\r\n0\r\n\r\n" "ERR_NET_PROTO")
+                       (fails 65536 "g\r\nhello\r\n0\r\n\r\n" "ERR_NET_PROTO")
+                       (fails 65536 "5\nhello\r\n0\r\n\r\n" "ERR_NET_PROTO")
+                       (fails 8 "5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n" "ERR_QUOTA"))
+                  "whole-chunk step keeps exact error codes on bad size, CRLF, padding and quota" ok))
+         (one "HTTP/1.1 200 OK\r\nLocation: /a\r\nContent-Length: 2\r\n\r\nok")
+         (two "HTTP/1.1 200 OK\r\nLocation: /a\r\nlocation: /a\r\nContent-Length: 2\r\n\r\nok")
+         (ok (chk (and (not (null (h1c/os-net-http1-codec-try-fast-feed nil nil 65536 one nil)))
+                       (whole-eq-1b-p one "ok")
+                       (null (h1c/os-net-http1-codec-try-fast-feed nil nil 65536 two t))
+                       (match (h1c/os-net-http1-codec-parse-all nil nil t 65536 two t)
+                         ((h1c/CodecError c _) (equal c "ERR_NET_PROTO"))
+                         (_ nil)))
+                  "fast feed accepts one Location header and refuses a repeated one" ok)))
+    ok))
+
 ;; Entrypoint running all Section 6.4 and Section 13.1 item 4 HTTP/1.1 adapter tests.
 (def xa-cli-main () -> i64 (!io !try)
   (let* ((ok (test-request-construction))
@@ -851,7 +914,8 @@
          (ok (and ok (test-redirect-driver-wrapper)))
          (ok (and ok (test-zero-alloc-span-codec)))
          (ok (and ok (test-packed-span-fast-feed-and-h2-regressions)))
-         (ok (and ok (test-packed-span-swar-boundaries-and-smuggling))))
+         (ok (and ok (test-packed-span-swar-boundaries-and-smuggling)))
+         (ok (and ok (test-whole-chunk-and-location-fast-feed))))
     (if ok
       (progn (print "[PASS] os_net_http1: all Section 6.4 / 13.1 HTTP/1.1 checks passed") 0)
       (progn (print-err "[FAIL] os_net_http1: one or more checks failed") 1))))
