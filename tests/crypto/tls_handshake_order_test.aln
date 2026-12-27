@@ -16,7 +16,7 @@
 ;;; compatibility ChangeCipherSpec, which may come once before each message and nowhere else.
 ;;;
 ;;; RFC 8446 Section 4 requires the unexpected_message alert for a message out of order. lib/acr_quic.aln reports it as
-;;; 0x010a, which is checked; at an old encryption level it should be PROTOCOL_VIOLATION, which passes too. lib/acr_tls.aln
+;;; 0x010a, or PROTOCOL_VIOLATION where RFC 9001 wants that, which is checked. lib/acr_tls.aln
 ;;; must send it and then close the connection in good order. The sans-I/O clients have no alert to send, so their error is
 ;;; checked.
 ;;; Legal messages that an endpoint does not support are not order errors. Section 5 reports them as unsupported features,
@@ -577,11 +577,12 @@
       ((fx= typ 15) (mk-cv (q-seed) tr nil))
       (t (msg-of k nil tr (if (equal base "") (sha256 "x") base) typ)))))
 
-;; True when err refuses a misplaced message in space i at handshake step: CRYPTO_ERROR 0x010a, the unexpected_message
-;; alert (RFC 9001 Section 4.8). For new data at an encryption level the handshake has left, Section 4.1.3 requires
-;; PROTOCOL_VIOLATION (0x0a) instead, so either code passes there; section 5 reports which one is used.
-(def- q-refused ((err i64) (step i64) (i i64)) -> bool
-  (or (fx= err 266) (and (fx= err 10) (fx< i (cond ((or (fx= step 0) (fx= step 10)) 0) ((or (fx= step 5) (fx= step 12)) 2) (t 1))))))
+;; True when err is the right refusal of a misplaced message of type mt in space i at handshake step: PROTOCOL_VIOLATION
+;; (0x0a) at an encryption level that the handshake has left (RFC 9001 Section 4.1.3) and for a CertificateRequest after the
+;; handshake (4.4), else CRYPTO_ERROR 0x010a, the unexpected_message alert (4.8), also for a KeyUpdate (6).
+(def- q-refused ((err i64) (step i64) (i i64) (mt i64)) -> bool
+  (let ((level (cond ((or (fx= step 0) (fx= step 10)) 0) ((or (fx= step 5) (fx= step 12)) 2) (t 1))))
+    (fx= err (if (or (fx< i level) (and (fx= step 5) (fx= i 2) (fx= mt 13))) 10 266))))
 
 ;; In one state, every type in every packet number space: only (space . type) = want is accepted. Pairs in legal are
 ;; RFC-legal messages that this dispatcher may not support; they are left to section 5.
@@ -595,7 +596,7 @@
      (let* ((typ (car ts)) (raw (q-msg-of k hs base typ))
             (err (qtx/hsstepres-err (q-step client i (byte raw 0) hs raw)))
             (ok (and (fx= i (car want)) (fx= typ (cdr want)))))
-       (check (if ok (fx= err -1) (q-refused err (w/qhs-step hs) i))
+       (check (if ok (fx= err -1) (q-refused err (w/qhs-step hs) i (byte raw 0)))
          (cat "QUIC " (if client "client" "server") " step " (str (w/qhs-step hs)) ", space " (str i) ", type " (str typ)
               ": " (str err)))
        (q-sweep k client hs base want legal i (cdr ts) (fx+ n 1))))))
@@ -1394,8 +1395,6 @@
          (p-hrr (qso-sent k (car (qso-start k)) 0 hrr))
          (p-cr (qso-sent k (qcli-cr a) 1 (funcall flight a (list 8 13 11 15 20))))
          (p-fin (need (qso-sent k (qcli-cr b) 1 (funcall flight b (list 8 11 15 20))) "finished pure QUIC client")))
-    (print (cat "Old encryption level, acr_quic client error code (RFC 9001 Section 4.1.3 requires 10, PROTOCOL_VIOLATION): "
-                (str (qtx/hsstepres-err (q-step t 0 8 c1 (q-msg-of k c1 base 8))))))
     (limit "acr_quic client: first HelloRetryRequest"
       (and (fx< (qtx/hsstepres-err q-hrr) 0) (starts-with-msg (qtx/hsstepres-c0 q-hrr) 1)))
     (limit "acr_quic client: CertificateRequest" (starts-with-msg (q-run k c1 base (list 8 13 11 15 20) "") 11))

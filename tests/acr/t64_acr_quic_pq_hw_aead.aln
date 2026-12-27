@@ -23,6 +23,7 @@
 (import acr_quic_wire :as qw)
 (import acr_tls :as tls)
 (import acr_tls_crypto :as tc)
+(import acr_tls_msg :as tm)
 (import acr_tls_vault :as tv)
 (import acr_quic_tx :as qtx)
 (import acr_quic_pqc :as qp)
@@ -408,7 +409,8 @@
                      (bytes-byte 0) (bytes-byte 8) (bytes-byte 0) (bytes-byte 42) (bytes-byte 0) (bytes-byte 4) (qw/be32 4294967295))))
 
 ;; RFC 8446 Section 4.6.1: a server may send session tickets at any time after its handshake. A client that does not resume
-;; ignores them. Any other handshake message in 1-RTT, and a ticket sent to a server, stays unexpected_message (0x010a).
+;; ignores them. Any other handshake message in 1-RTT, and a ticket sent to a server, stays unexpected_message (0x010a), but a
+;; CertificateRequest is PROTOCOL_VIOLATION (RFC 9001 Section 4.4).
 (def- test-session-ticket () -> i64
   (let* ((cfg (q/make-quicconfig "" "" "h3" 0 30000 1048576 262144 100))
          (a (session-ticket 200)) (b (session-ticket 900)) (n (len a)) (ab (cat a b)) (h (fx+ n 7))
@@ -421,13 +423,17 @@
     (check "a message after a ticket is still judged by its type"
       (fx= (app-err cfg t (list (q/FCrypto 0 (cat a (qw/hs-wrap 24 (bytes-byte 0)))))) 266))
     (check "TLS KeyUpdate stays refused" (fx= (app-err cfg t (list (q/FCrypto 0 (qw/hs-wrap 24 (bytes-byte 0))))) 266))
+    (check "a CertificateRequest after the handshake is PROTOCOL_VIOLATION"
+      (and (fx= (app-err cfg t (list (q/FCrypto 0 (tm/tls-build-cert-request)))) 10)
+           (fx= (app-err cfg t (list (q/FCrypto 0 (cat a (tm/tls-build-cert-request))))) 10)))
+    (check "EndOfEarlyData stays refused" (fx= (app-err cfg nil (list (q/FCrypto 0 (qw/hs-wrap 5 "")))) 266))
     (check "a server refuses a ticket" (fx= (app-err cfg nil (list (q/FCrypto 0 a))) 266))
     (check "a ticket in Initial packets stays refused" (fx= (initial-err cfg t (list (q/FCrypto 0 a))) 266))
     (check "a ticket with trailing bytes or a wrong length is a decode error"
       (and (bad-ticket cfg (cat (sub a 4 n) "x")) (bad-ticket cfg (sub a 4 (fx- n 1))) (bad-ticket cfg (sub a 4 (fx- n 9)))))
     (check "so is every body too short for a ticket" (short-bodies-refused cfg 0))
     (check "the smallest ticket is accepted" (fx= (app-err cfg t (list (q/FCrypto 0 (tiny-ticket)))) -1))
-    11))
+    13))
 
 ;; The smallest well-formed NewSessionTicket: no nonce, a ticket of 1 byte, no extensions (18 bytes with its header).
 (def- tiny-ticket () -> str (qw/hs-wrap 4 (cat (qw/zeros 9) (bytes-byte 0) (bytes-byte 1) "t" (qw/zeros 2))))

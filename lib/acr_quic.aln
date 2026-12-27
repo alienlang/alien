@@ -780,14 +780,15 @@
   (def- queue-retires ((c QConn) (seqs (list i64))) -> QConn
     (if (null seqs) c (queue-retires (queue-frame c 2 (FRetireConnId (car seqs))) (cdr seqs))))
 
-  ;; Apply a peer NEW_CONNECTION_ID frame (RFC 9000 Section 19.15) within the announced CID limit (5.1.1) and 8 queued retires.
+  ;; Apply a peer NEW_CONNECTION_ID frame (RFC 9000 Section 19.15) within the announced limit of active CIDs (5.1.1). A peer may
+  ;; replace its CIDs in turn faster than we send, so up to pendq-cap retires may wait to be sent (5.1.2).
   (def- on-new-conn-id ((c QConn) (seq i64) (ret i64) (cid str) (tok str)) -> QConn
     (if (or (fx< seq 1) (fx< ret 0) (fx> ret seq) (fx< (len cid) 1) (fx> (len cid) 20) (not (fx= (len tok) 16)))
       (fail c 7 "invalid NEW_CONNECTION_ID")
       (let* ((r (qcc/cids-on-peer-new (qconn-cids c) (qconn-dcid c) seq ret cid tok))
              (rseqs (cdr (cdr r)))
              (c1 (qconn-with-dcid (qconn-with-cids c (car r)) (car (cdr r)))))
-        (if (or (qcc/cids-over-limit-p (car r)) (fx> (fx+ (count-kind (qcc/pendq-list (qspace-pending (qconn-sp2 c1))) t 0) (len rseqs)) 8))
+        (if (or (qcc/cids-over-limit-p (car r)) (fx> (fx+ (count-kind (qcc/pendq-list (qspace-pending (qconn-sp2 c1))) t 0) (len rseqs)) (qcc/pendq-cap)))
           (fail c1 9 "CONNECTION_ID_LIMIT_ERROR")
           (queue-retires c1 rseqs)))))
 

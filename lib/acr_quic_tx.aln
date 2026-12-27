@@ -581,6 +581,10 @@
         ((and cl (fx= i 2) (fx= mt 4) (fx= step 5)) (if (ticket-ok-p body) (hs-ok hs fl) (hs-err 306 "bad NewSessionTicket" hs fl)))
         ((and (not cl) (fx= i 0) (fx= mt 1) (fx= step 10)) (hs-srv-ch hs fl alpn seed pub dcid odcid local-tp body raw))
         ((and (not cl) (fx= i 1) (fx= mt 20) (fx= step 11)) (hs-srv-fin hs fl body))
+        ;; PROTOCOL_VIOLATION for client authentication after the handshake (RFC 9001 Section 4.4) and for a message at an
+        ;; encryption level that the handshake has left (4.1.3). Any other message is unexpected_message, also a KeyUpdate (6).
+        ((or (and cl (fx= i 2) (fx= mt 13) (fx= step 5)) (fx< i (qcc/hs-level cl step)))
+         (hs-err 10 "handshake message not permitted here" hs fl))
         (t (hs-err 266 "unexpected handshake message" hs fl)))))
 
   ;; ==========================================================================
