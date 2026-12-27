@@ -12,7 +12,8 @@
 ;;;     CertificateVerify are refused. Each case is repeated with only the message's first byte.
 ;;;   - lib/acr_quic_tx.aln (dispatch of lib/acr_quic.aln, client and server): all types in all packet number spaces.
 ;;;   - lib/acr_quic_sansio_core.aln (client).
-;;; Also: messages that straddle a key change, application data before completion, and post-handshake messages sent early.
+;;; Also: messages that straddle a key change, application data before completion, post-handshake messages sent early, and the
+;;; compatibility ChangeCipherSpec, which may come once before each message and nowhere else.
 ;;;
 ;;; RFC 8446 Section 4 requires the unexpected_message alert for a message out of order. lib/acr_quic.aln reports it as
 ;;; 0x010a, which is checked; at an old encryption level it should be PROTOCOL_VIOLATION, which passes too. lib/acr_tls.aln
@@ -434,6 +435,89 @@
       (funcall refused (cat ku nst) "client: ticket after KeyUpdate in one record")
       (funcall refused (cat ku ku) "client: two KeyUpdates in one record")))))
 
+;; The compatibility ChangeCipherSpec of RFC 8446 Section D.4.
+(def- our-ccs () -> str (plain 20 (bytes-byte 1)))
+
+;; Records rs with a ChangeCipherSpec before each.
+(def- with-ccs ((rs (list str)) (acc (list str))) -> (list str)
+  (if (null rs) (reverse acc) (with-ccs (cdr rs) (cons (car rs) (cons (our-ccs) acc)))))
+
+;; First n types of ts.
+(def- first-types ((ts (list i64)) (n i64)) -> (list i64)
+  (if (fx<= n 0) nil (cons (car ts) (first-types (cdr ts) (fx- n 1)))))
+
+;; Two ChangeCipherSpecs before the message after the first n of flight ts, and one inside that message, cut inside its header
+;; and inside its body: each in calls of their own and in one call.
+(def- cli-ccs-at ((k Pki) (ts (list i64)) (n i64)) -> i64
+  (let* ((typ (nth n ts)) (at-n (cat "client: before type " (str typ) ", "))
+         (odd (lambda ((cut i64) (what str)) -> i64
+                (let* ((cl (cli-hello k nil)) (sec (get (cli-hk cl) 's-hs)) (ms (script k (cli-tr cl) sec (first-types ts n) nil))
+                       (m (msg-of k nil (cat (cli-tr cl) (bytes-concat ms)) sec typ))
+                       (part (if (fx= cut 0) (our-ccs) (seal sec n 22 (sub m 0 cut))))
+                       (recs (append (seal-all sec 0 ms nil) (list part (our-ccs)))) (one (cli-hello k nil)))
+                  (total (list
+                    (ran (equal (drive k (cli-ctx cl) recs) "fatal ERR_NET_PROTO") (cat at-n what))
+                    (ran (equal (drive k (cli-ctx one) (list (bytes-concat recs))) "fatal ERR_NET_PROTO")
+                      (cat at-n what ", in one call"))))))))
+    (total (list (funcall odd 0 "two ChangeCipherSpecs") (funcall odd 3 "ChangeCipherSpec inside the header")
+                 (funcall odd 5 "ChangeCipherSpec inside the body")))))
+
+;; A client that also offers X25519MLKEM768, whose second ClientHello does not fit in 400 bytes, asks for the same input buf
+;; again with more room and then accepts it.
+(def- ccs-retry ((k Pki) (buf str)) -> bool
+  (let ((cfg (core/make-sansiocfg 1 0 "order.example" "" (list (pki-root k)) nil 100)))
+    (match (core/sansio-init-ch cfg (sha256 "order-client-seed") 4096)
+      ((r/Ok p)
+       (match (core/sansio-on-hs-record (car p) cfg buf 3 1750000000000 1750000005000 400)
+         ((core/SansStepRetry c1 _)
+          (match (core/sansio-on-hs-record c1 cfg buf 3 1750000000000 1750000005000 4096)
+            ((core/SansStepOk c2 _ _) (progn (core/sansio-scrub-ctx! c2) t)) (_ nil)))
+         (_ nil)))
+      (_ nil))))
+
+;; The client drops one ChangeCipherSpec before each handshake message, as the socket endpoints do. It refuses a second one in a
+;; row, one inside a message and one after Finished, and wipes its keys.
+(def- cli-ccs ((k Pki)) -> i64
+  (let* ((ccs (our-ccs)) (sh (plain 22 (msg-of k nil "" "" 2))) (hrr (plain 22 (mk-hrr)))
+         (first (lambda ((want str) (bufs (list str)) (what str)) -> i64 (ran (equal (drive k (car (cli-start k)) bufs) want) what)))
+         (flight (lambda ((ts (list i64)) (what str)) -> i64
+                   (let* ((cl (cli-hello k nil)) (one (cli-hello k nil)) (split (cli-hello k nil)) (sec (get (cli-hk cl) 's-hs))
+                          (ms (script k (cli-tr cl) sec ts nil)) (recs (with-ccs (seal-all sec 0 ms nil) nil)) (n (len ms))
+                          (cut (seal-all sec 0 (halves ms nil) nil)))
+                     (total (list
+                       (ran (equal (drive k (cli-ctx cl) recs) "done") what)
+                       (ran (equal (drive k (cli-ctx one) (list (bytes-concat recs))) "done") (cat what ", in one call"))
+                       (ran (equal (drive k (cli-ctx split) (append (list ccs (car cut) (cadr cut) ccs) (cddr cut))) "done")
+                         (cat what ", between split messages"))
+                       (cli-ccs-at k ts 0) (cli-ccs-at k ts (fx- n 1)))))))
+         (last (lambda ((one bool)) -> bool
+                 (let* ((cl (cli-hello k nil)) (sec (get (cli-hk cl) 's-hs))
+                        (rec (seal sec 0 22 (bytes-concat (script k (cli-tr cl) sec (list 8 11 15 20) nil)))))
+                   (if one (equal (drive k (cli-ctx cl) (list (cat rec ccs))) "fatal ERR_NET_PROTO")
+                     (match (core/sansio-open-app (car (cli-ready k)) ccs 256)
+                       ((core/SansStepFatal _ e) (equal e "ERR_NET_PROTO")) (_ nil)))))))
+    (total (list
+      (funcall first "ok" (list ccs sh) "client: ChangeCipherSpec before ServerHello")
+      (funcall first "ok" (list (cat ccs sh)) "client: ChangeCipherSpec before ServerHello, in one call")
+      (funcall first "ok" (list (cat (bytes-byte 20) (tc/bytes-u16-be 769) (sub ccs 3 6)) sh)
+        "client: ChangeCipherSpec of another record version, which RFC 8446 Section 5.1 ignores")
+      (funcall first "ok" (list ccs hrr ccs sh ccs) "client: ChangeCipherSpec around HelloRetryRequest and ServerHello")
+      (funcall first "fatal ERR_NET_PROTO" (list ccs ccs) "client: two ChangeCipherSpecs before ServerHello")
+      (funcall first "fatal ERR_NET_PROTO" (list (cat ccs ccs sh)) "client: two ChangeCipherSpecs before ServerHello, in one call")
+      (funcall first "fatal ERR_NET_PROTO" (list hrr ccs ccs) "client: two ChangeCipherSpecs after HelloRetryRequest")
+      (funcall first "fatal ERR_NET_PROTO" (list (cat hrr ccs ccs)) "client: the same, in one call")
+      (funcall first "fatal ERR_NET_PROTO" (list (plain 20 (bytes-byte 2))) "client: ChangeCipherSpec of value 2")
+      (funcall first "fatal ERR_NET_PROTO" (list (plain 20 (tc/bytes-u16-be 257))) "client: ChangeCipherSpec of two bytes")
+      (funcall flight (list 8 11 15 20) "client: ChangeCipherSpec before each message")
+      (funcall flight (list 8 13 11 15 20) "client: ChangeCipherSpec before each message (client auth)")
+      (cli-ccs-at k (list 8 11 15 20) 1) (cli-ccs-at k (list 8 11 15 20) 2) (cli-ccs-at k (list 8 13 11 15 20) 1)
+      (let* ((cl (cli-hello k nil)) (sec (get (cli-hk cl) 's-hs)) (ms (script k (cli-tr cl) sec (list 8 11) nil)))
+        (ran (equal (drive k (cli-ctx cl) (list (seal sec 0 22 (cat (car ms) (sub (cadr ms) 0 3))) ccs)) "fatal ERR_NET_PROTO")
+          "client: ChangeCipherSpec after the start of Certificate"))
+      (ran (ccs-retry k (cat ccs hrr)) "client: ChangeCipherSpec and HelloRetryRequest again after a short output buffer")
+      (ran (funcall last t) "client: ChangeCipherSpec after Finished in one call")
+      (ran (funcall last nil) "client: ChangeCipherSpec after the handshake")))))
+
 ;; Section 2 total.
 (def- run-sansio ((k Pki)) -> i64
   (->> (cli-sweeps k (cli-stages) 0)
@@ -441,6 +525,7 @@
     (cli-plain-sweep k nil (all-types))
     (cli-plain-sweep k t (all-types))
     (cli-ready-sweep k (all-types))
+    (fx+ (cli-ccs k))
     (fx+ (fx+ (cli-early-app k) (fx+ (cli-boundaries k) (cli-ready-boundaries k))))))
 
 ;; ---- 3. QUIC: the dispatch of lib/acr_quic.aln (client and server) and lib/acr_quic_sansio_core.aln (client) ----
@@ -938,9 +1023,6 @@
 (def- next-msg ((e Ep) (r1 Raw) (s Stage)) -> str
   (msg-of (ep-pki e) (ep-srv e) (raw-tr r1) (our-secret e r1) (car (stage-allowed s))))
 
-;; The compatibility ChangeCipherSpec.
-(def- our-ccs () -> str (plain 20 (bytes-byte 1)))
-
 ;; Every odd record at stage s, from the i-th on, and last a second ChangeCipherSpec in a row: one before each message is
 ;; dropped (tcp-ccs), more are not.
 (def- tcp-odd ((e Ep) (s Stage) (i i64) (n i64)) -> i64 (!io !fs-ro !actors)
@@ -1345,7 +1427,7 @@
     0))
 
 ;; Markers with the full case counts, so that a sweep that lost cases fails the run. Update them when cases change.
-(def- pure-marker () -> str "ORDER_PURE_OK sans-I/O TLS 5089 cases, QUIC 8238 cases")
+(def- pure-marker () -> str "ORDER_PURE_OK sans-I/O TLS 5151 cases, QUIC 8238 cases")
 (def- sockets-marker () -> str "ORDER_SOCKETS_OK client 639 cases, server 518 cases")
 
 ;; Run one built binary's part and require its marker.
