@@ -1,0 +1,833 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
+;;; tests/ml/ffi/cuda_leaves/m18_flash_xform_trace_test.aln
+;;; Differential test of the FlashAttention, XFORM and CUDA start-up paths in ext/ml/rt_cuda_{kernels,xform_ops}.h and
+;;; ext/ml/rt_cuda_flash_{attn,b128}.h.
+;;;
+;;; Every case drives the real dispatchers over a recording CUDA driver: module loads and unloads, launches with grid, block,
+;;; shared memory and parameter bytes (sized by the kernel's own PTX declaration), memsets, allocations and cuBLAS calls, then
+;;; the reply, error code and text, errno, FP exception flags, counters, capture state and module state. Each request runs on
+;;; five GPU models, cold and warm, then 400 times with seeded changes to tokens, tensors, environment and driver results, once
+;;; for each argument at each integer bound, once for each driver call that can fail, and once for each module load that
+;;; succeeds without a module. The digests come from the C code before the headers were shortened. A mismatch prints the case
+;;; number: run the binary as `trace 400 <case>` in both trees and compare the output.
+
+(import sh :as sh)
+(import str :as s)
+(import ml.cabi_harness :as ch)
+(import ml.runtime_build :as rb)
+(import ml_ffi_test_helpers :only (check! find-tool))
+
+;; Recording CUDA and cuBLAS driver, and stand-ins for the sm_90a kernel pack.
+(def- driver-src () -> str
+  (string-join
+    (list
+      "/* Differential trace of the FlashAttention, XFORM and CUDA start-up paths on a recording CUDA driver. */"
+      "#include \"rt_common.h\""
+      "#include \"rt_cublas.h\""
+      "#include \"rt_cuda_sm90a_wgmma.h\""
+      "#include <assert.h>"
+      "#include <fenv.h>"
+      "static int g_ws_init; /* the next sm_90a preparation: 0 fails, 1 loads kernels, 2 loads a pack without them */"
+      "static bool fk_wg_init(RtState *st, RtSm90WgmmaState *ws, char *eb, size_t en);"
+      "static void fk_wg_free(RtState *st, RtSm90WgmmaState *ws);"
+      "static CUresult fk_wg_fwd(RtState *st, const RtSm90WgmmaState *ws, CUdeviceptr q, CUdeviceptr k, CUdeviceptr v, CUdeviceptr o, CUdeviceptr lse, CUdeviceptr norm,"
+      "                          int64_t b, int64_t sq, int64_t sk, int64_t h, int64_t hkv, float scale, int causal);"
+      "static CUresult fk_wg_fp8(RtState *st, const RtSm90WgmmaState *ws, CUdeviceptr q, CUdeviceptr k, CUdeviceptr v, CUdeviceptr o, CUdeviceptr lse,"
+      "                          int64_t b, int64_t sq, int64_t sk, int64_t h, int64_t hkv, float es, float os, bool causal);"
+      "#define rt_cuda_sm90a_wgmma_init fk_wg_init"
+      "#define rt_cuda_sm90a_wgmma_free fk_wg_free"
+      "#define rt_cuda_sm90a_dense_bshd_attn_fwd fk_wg_fwd"
+      "#define rt_cuda_sm90a_dense_bshd_attn_fp8_fwd fk_wg_fp8"
+      "#define main rt_daemon_main"
+      "#include \"alien_ml_rt.c\""
+      "#undef main"
+      "typedef struct { char name[64]; int n; unsigned size[32]; bool used; } FkFn;"
+      "typedef struct { const void *src; size_t len; char head[64]; char *text; } FkMod;"
+      "static uint64_t g_h, g_fh; static int g_quiet, g_print, g_calls, g_fail, g_nalloc, g_cap, g_capq, g_maj, g_min, g_wg;"
+      "static FkFn *g_fns[512]; static int g_nfn; static FkMod g_mods[48]; static bool g_plain; static int g_bad, g_loads, g_unloads, g_junk, g_null; /* the module load that succeeds without a module, or 0 */"
+      "static uint64_t mix(uint64_t h, const void *p, size_t n) { for (size_t i = 0; i < n; ++i) h = (h ^ ((const uint8_t *)p)[i]) * UINT64_C(1099511628211); return h; }"
+      "static void lg(const char *f, ...) {"
+      "  if (g_quiet) return;"
+      "  char b[1024]; va_list ap; va_start(ap, f); int n = vsnprintf(b, sizeof b, f, ap); va_end(ap);"
+      "  if (n > (int)sizeof b - 1) n = (int)sizeof b - 1;"
+      "  g_h = mix(g_h, b, (size_t)n); if (g_print) fwrite(b, 1, (size_t)n, stdout);"
+      "}"
+      "/* Every driver call is numbered; g_fail makes one of them fail. */"
+      "static CUresult step(void) { return ++g_calls == g_fail ? 700 : CUDA_SUCCESS; }"
+      "/* Keeps the text of each PTX module once: parameter sizes come from the kernel declarations in it. */"
+      "static CUresult f_load(CUmodule *m, const void *p, unsigned n, CUjit_option *o, void **v) {"
+      "  (void)n; (void)o; (void)v; int i = 0; if (++g_loads == g_null) { lg(\" load0\"); *m = NULL; return CUDA_SUCCESS; }"
+      "  while (i < 48 && g_mods[i].text && (g_mods[i].src != p || strncmp(g_mods[i].text, p, 256))) ++i;"
+      "  if (g_junk) *m = (CUmodule)(uintptr_t)0xbad; /* a failing load may leave anything */"
+      "  if (i < 48 && g_mods[i].text) { const CUresult q = step(); lg(\" load\"); if (q == CUDA_SUCCESS) *m = (CUmodule)&g_mods[i]; return q; }"
+      "  const size_t k = strlen(p); char head[64] = \"\"; i = 0; snprintf(head, sizeof head, \"%s\", (const char *)p + (k > 600 ? 500 : 0));"
+      "  while (i < 48 && g_mods[i].text && (g_mods[i].len != k || strcmp(g_mods[i].head, head))) ++i;"
+      "  assert(i < 48);"
+      "  if (!g_mods[i].text) { g_mods[i].src = p; g_mods[i].len = k; strcpy(g_mods[i].head, head); g_mods[i].text = strdup(p); assert(g_mods[i].text); }"
+      "  const CUresult r = step(); lg(\" load\"); if (r == CUDA_SUCCESS) *m = (CUmodule)&g_mods[i]; return r;"
+      "}"
+      "static CUresult f_unload(CUmodule m) { (void)m; ++g_unloads; lg(\" unload\"); return 0; }"
+      "static CUresult f_getfn(CUfunction *f, CUmodule m, const char *name) {"
+      "  if (!m) { lg(\" nomod(%s)\", name); return 400; }"
+      "  if (step() != CUDA_SUCCESS) { lg(\" nofn(%s)\", name); return 500; }"
+      "  if (!g_plain) g_h = g_quiet ? g_h : mix(g_h, name, strlen(name));"
+      "  for (int i = 0; i < g_nfn; ++i) if (!strcmp(g_fns[i]->name, name)) { *f = (CUfunction)g_fns[i]; return 0; }"
+      "  char key[96]; snprintf(key, sizeof key, \".entry %s(\", name); const char *p = strstr(((FkMod *)m)->text, key);"
+      "  if (!p) { snprintf(key, sizeof key, \".entry %s\\n(\", name); p = strstr(((FkMod *)m)->text, key); }"
+      "  if (!p) { snprintf(key, sizeof key, \".entry %s (\", name); p = strstr(((FkMod *)m)->text, key); }"
+      "  if (!p) { fprintf(stderr, \"no kernel %s\\n\", name); abort(); }"
+      "  assert(g_nfn < 512); const char *e = strchr(p + strlen(key), ')'); FkFn *k = calloc(1, sizeof *k); assert(k && e); snprintf(k->name, sizeof k->name, \"%s\", name);"
+      "  for (const char *q = p; (q = strstr(q, \".param \")) && q < e; ++q) {"
+      "    unsigned al = 0, by = 0; assert(k->n < 32);"
+      "    k->size[k->n++] = sscanf(q, \".param .align %u .b8 %*[^[][%u]\", &al, &by) == 2 ? by : strstr(q, \"64 \") == q + 9 ? 8u : 4u;"
+      "  }"
+      "  g_fns[g_nfn++] = k; *f = (CUfunction)k; return 0;"
+      "}"
+      "static CUresult f_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned sm, CUstream s, void **p, void **e) {"
+      "  FkFn *k = (FkFn *)f; assert(k && !e); if (g_plain) k->used = true;"
+      "  lg(\" %s(%u,%u,%u/%u,%u,%u sm=%u s=%p\", k->name, gx, gy, gz, bx, by, bz, sm, (void *)s);"
+      "  for (int i = 0; i < k->n; ++i) { uint64_t v = 0; if (k->size[i] > 8) v = mix(1, p[i], k->size[i]); else memcpy(&v, p[i], k->size[i]); lg(\" %\" PRIx64, v); }"
+      "  lg(\")\"); return step();"
+      "}"
+      "static CUresult f_set8(CUdeviceptr d, unsigned char v, size_t n, CUstream s) { lg(\" m8(%\" PRIx64 \",%u,%zu,%p)\", (uint64_t)d, v, n, (void *)s); return step(); }"
+      "static CUresult f_set16(CUdeviceptr d, unsigned short v, size_t n, CUstream s) { lg(\" m16(%\" PRIx64 \",%u,%zu,%p)\", (uint64_t)d, v, n, (void *)s); return step(); }"
+      "static CUresult f_set32(CUdeviceptr d, unsigned v, size_t n, CUstream s) { lg(\" m32(%\" PRIx64 \",%u,%zu,%p)\", (uint64_t)d, v, n, (void *)s); return step(); }"
+      "static CUresult f_alloc(CUdeviceptr *p, size_t n) { lg(\" alloc(%zu)\", n); if (step()) return 2; *p = UINT64_C(0x700000000000) + UINT64_C(0x10000000) * (unsigned)++g_nalloc; return 0; }"
+      "static CUresult f_free(CUdeviceptr p) { lg(\" free(%\" PRIx64 \")\", (uint64_t)p); return 0; }"
+      "static CUresult f_sync(CUstream s) { lg(\" sync(%p)\", (void *)s); return step(); }"
+      "static CUresult f_iscap(CUstream s, int *v) { (void)s; lg(\" iscap\"); *v = g_cap; return g_capq ? 700 : 0; }"
+      "static CUresult f_attr(int *v, int a, CUdevice d) { (void)d; lg(\" dev(%d)\", a); *v = a == 75 ? g_maj : a == 76 ? g_min : a == 16 ? 132 : 1; return step(); }"
+      "static CUresult f_setattr(CUfunction f, int a, int v) { lg(\" attr(%s,%d,%d)\", ((FkFn *)f)->name, a, v); return step(); }"
+      "CUresult cuFuncSetAttribute(CUfunction f, int a, int v); /* found by dlsym in the module loaders */"
+      "CUresult cuFuncSetAttribute(CUfunction f, int a, int v) { lg(\" sym\"); return f_setattr(f, a, v); }"
+      "CUresult cuTensorMapEncodeTiled(void *m, int type, unsigned rank, void *at, const uint64_t *dims, const uint64_t *strides, const uint32_t *box, const uint32_t *es, int il, int sw, int l2, int oob); /* the sm_100 loader needs these entry points */"
+      "CUresult cuTensorMapEncodeTiled(void *m, int type, unsigned rank, void *at, const uint64_t *dims, const uint64_t *strides, const uint32_t *box, const uint32_t *es, int il, int sw, int l2, int oob) {"
+      "  (void)es;"
+      "  lg(\" tmap(%d,%u,%p,%\" PRIx64 \",%\" PRIx64 \",%\" PRIx64 \" %d%d%d%d)\", type, rank, at, mix(1, dims, rank * sizeof *dims), mix(1, strides, (rank - 1) * sizeof *strides), mix(1, box, rank * sizeof *box), il, sw, l2, oob); memset(m, (int)rank, 128); memcpy(m, &at, sizeof at); return step(); }"
+      "CUresult cuLaunchKernelEx(const RtFa4Cg2LaunchConfig *cfg, CUfunction f, void **p, void **e);"
+      "CUresult cuLaunchKernelEx(const RtFa4Cg2LaunchConfig *cfg, CUfunction f, void **p, void **e) {"
+      "  FkFn *k = (FkFn *)f; (void)e; uint32_t g[7]; memcpy(g, cfg, sizeof g); if (g_plain) k->used = true;"
+      "  lg(\" ex:%s(%u,%u,%u/%u,%u,%u sm=%u\", k->name, g[0], g[1], g[2], g[3], g[4], g[5], g[6]);"
+      "  for (int i = 0; i < k->n; ++i) { uint64_t v = 0; if (k->size[i] > 8) v = mix(1, p[i], k->size[i]); else memcpy(&v, p[i], k->size[i]); lg(\" %\" PRIx64, v); }"
+      "  lg(\")\"); return step();"
+      "}"
+      "static cublasStatus_t b_mode(cublasHandle_t h, cublasMath_t m) { (void)h; lg(\" mode(%d)\", (int)m); return step(); }"
+      "static cublasStatus_t b_ws(cublasHandle_t h, void *p, size_t n) { (void)h; lg(\" bws(%p,%zu)\", p, n); return step(); }"
+      "static uint64_t f4(const void *p) { uint32_t v; memcpy(&v, p, 4); return v; }"
+      "static cublasStatus_t b_sg(cublasHandle_t h, cublasOperation_t a, cublasOperation_t b, int m, int n, int k, const float *al, const float *A, int la, const float *B, int lb, const float *be, float *C, int lc) {"
+      "  (void)h; lg(\" sgemm(%d%d %d,%d,%d %\" PRIx64 \" %p,%d %p,%d %\" PRIx64 \" %p,%d)\", (int)a, (int)b, m, n, k, f4(al), (const void *)A, la, (const void *)B, lb, f4(be), (void *)C, lc); return step(); }"
+      "static cublasStatus_t b_sb(cublasHandle_t h, cublasOperation_t a, cublasOperation_t b, int m, int n, int k, const float *al, const float *A, int la, long long sa, const float *B, int lb, long long sb, const float *be, float *C, int lc, long long sc, int bc) {"
+      "  (void)h; lg(\" sbatch(%d%d %d,%d,%d %\" PRIx64 \" %p,%d,%lld %p,%d,%lld %\" PRIx64 \" %p,%d,%lld x%d)\", (int)a, (int)b, m, n, k, f4(al), (const void *)A, la, sa, (const void *)B, lb, sb, f4(be), (void *)C, lc, sc, bc); return step(); }"
+      "static cublasStatus_t b_ex(cublasHandle_t h, cublasOperation_t a, cublasOperation_t b, int m, int n, int k, const void *al, const void *A, cudaDataType_t ta, int la, const void *B, cudaDataType_t tb, int lb, const void *be, void *C, cudaDataType_t tc, int lc, cublasComputeType_t ct, cublasGemmAlgo_t g) {"
+      "  (void)h; (void)g; lg(\" gemmex(%d%d %d,%d,%d %\" PRIx64 \" %p,%d,%d %p,%d,%d %\" PRIx64 \" %p,%d,%d c%d)\", (int)a, (int)b, m, n, k, f4(al), A, (int)ta, la, B, (int)tb, lb, f4(be), C, (int)tc, lc, (int)ct); return step(); }"
+      "static cublasStatus_t b_exb(cublasHandle_t h, cublasOperation_t a, cublasOperation_t b, int m, int n, int k, const void *al, const void *A, cudaDataType_t ta, int la, long long sa, const void *B, cudaDataType_t tb, int lb, long long sb, const void *be, void *C, cudaDataType_t tc, int lc, long long sc, int bc, cublasComputeType_t ct, cublasGemmAlgo_t g) {"
+      "  (void)h; (void)g; lg(\" exbatch(%d%d %d,%d,%d %\" PRIx64 \" %p,%d,%d,%lld %p,%d,%d,%lld %\" PRIx64 \" %p,%d,%d,%lld x%d c%d)\", (int)a, (int)b, m, n, k, f4(al), A, (int)ta, la, sa, B, (int)tb, lb, sb, f4(be), C, (int)tc, lc, sc, bc, (int)ct); return step(); }"
+      "static bool fk_wg_init(RtState *st, RtSm90WgmmaState *ws, char *eb, size_t en) { (void)st; (void)eb; (void)en; lg(\" wginit\"); ws->initialized = ws->has_sm90a = g_ws_init == 1; if (g_ws_init == 2) ws->has_sm90a = true; return g_ws_init != 0; }"
+      "static void fk_wg_free(RtState *st, RtSm90WgmmaState *ws) { (void)st; (void)ws; lg(\" wgfree\"); }"
+      "static CUresult wg_rc(void) { return g_wg == 1 ? RT_SM90_CUDA_INELIGIBLE : g_wg == 2 ? 701 : step(); }"
+      "static CUresult fk_wg_fwd(RtState *st, const RtSm90WgmmaState *ws, CUdeviceptr q, CUdeviceptr k, CUdeviceptr v, CUdeviceptr o, CUdeviceptr lse, CUdeviceptr norm,"
+      "                          int64_t b, int64_t sq, int64_t sk, int64_t h, int64_t hkv, float scale, int causal) {"
+      "  assert(ws == st->cu.sm90a_wgmma); lg(\" wgfwd(%llx %llx %llx %llx %llx %llx %d,%d,%d,%d,%d %a %d)\", (unsigned long long)q, (unsigned long long)k, (unsigned long long)v, (unsigned long long)o, (unsigned long long)lse, (unsigned long long)norm, (int)b, (int)sq, (int)sk, (int)h, (int)hkv, (double)scale, causal); return wg_rc(); }"
+      "static CUresult fk_wg_fp8(RtState *st, const RtSm90WgmmaState *ws, CUdeviceptr q, CUdeviceptr k, CUdeviceptr v, CUdeviceptr o, CUdeviceptr lse,"
+      "                          int64_t b, int64_t sq, int64_t sk, int64_t h, int64_t hkv, float es, float os, bool causal) {"
+      "  assert(ws == st->cu.sm90a_wgmma); lg(\" wgfp8(%llx %llx %llx %llx %llx %d,%d,%d,%d,%d %a %a %d)\", (unsigned long long)q, (unsigned long long)k, (unsigned long long)v, (unsigned long long)o, (unsigned long long)lse, (int)b, (int)sq, (int)sk, (int)h, (int)hkv, (double)es, (double)os, causal); return wg_rc(); }")
+    "\n"))
+
+;; GPU models, request building and the mutations.
+(def- requests-src () -> str
+  (string-join
+    (list
+      "static RtState *g_st; static uint32_t g_rng; static int g_sweep, g_ff, g_nl, g_cw; /* for a valid request: the driver call that fails, the load without a module, 1 + the sm_90a state while capturing; or 0 */"
+      "static uint32_t rnd(uint32_t n) { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 17; g_rng ^= g_rng << 5; return g_rng % n; }"
+      "/* Drops the state that a case left behind. */"
+      "static void drop(void) {"
+      "  RtState *st = g_st; const int q = g_quiet; g_quiet = 1; st->poisoned = false; st->cu.is_capturing = false; g_cap = 0;"
+      "  if (st->flash_b128_teardown) st->flash_b128_teardown(st);"
+      "  if (st->cu.sm90a_wgmma && st->cu.sm90a_wgmma_free) st->cu.sm90a_wgmma_free(st, st->cu.sm90a_wgmma);"
+      "  rt_sk_chain_teardown(st); if (st->cu.sampling_teardown) st->cu.sampling_teardown(st);"
+      "  if (st->cu.dl_handle) dlclose(st->cu.dl_handle);"
+      "  free(st->cgraphs[1].flash_handles); memset(&st->cgraphs[1], 0, sizeof st->cgraphs[1]); memset(&st->cu, 0, sizeof st->cu); g_quiet = q;"
+      "}"
+      "static const struct { const char *arch; int maj, min, smem; } k_gpu[] = {{\"sm_80\", 8, 0, 166912}, {\"sm_89\", 8, 9, 101376}, {\"sm_90\", 9, 0, 232448}, {\"sm_100\", 10, 0, 232448}, {\"sm_100\", 10, 0, 101376}};"
+      "enum { N_GPU = sizeof k_gpu / sizeof *k_gpu, N_PLAIN = 2 * N_GPU };"
+      "/* A fresh session on one GPU model. */"
+      "static void fresh(int gpu) {"
+      "  RtState *st = g_st; CudaApi *c = &st->cu; drop(); memset(&st->cublas, 0, sizeof st->cublas);"
+      "  st->is_cuda = c->loaded = true; st->cuda_launches = st->cublas_calls = 0; g_nalloc = 0; g_capq = 0; g_wg = 0; g_ws_init = 1;"
+      "  snprintf(st->sm_arch, sizeof st->sm_arch, \"%s\", k_gpu[gpu].arch); g_maj = k_gpu[gpu].maj; g_min = k_gpu[gpu].min;"
+      "  c->stream = (CUstream)(uintptr_t)0x30; c->dl_handle = dlopen(NULL, RTLD_NOW); c->max_smem_per_block = 49152; c->max_smem_per_block_optin = k_gpu[gpu].smem;"
+      "  c->cuModuleLoadDataEx = f_load; c->cuModuleUnload = f_unload; c->cuModuleGetFunction = f_getfn; c->cuLaunchKernel = f_launch;"
+      "  c->cuMemsetD8Async = f_set8; c->cuMemsetD16Async = f_set16; c->cuMemsetD32Async = f_set32; c->cuMemAlloc_v2 = f_alloc; c->cuMemFree_v2 = f_free;"
+      "  c->cuStreamSynchronize = f_sync; c->cuStreamIsCapturing = f_iscap; c->cuDeviceGetAttribute = f_attr; c->cuFuncSetAttribute = f_setattr;"
+      "  st->cublas.loaded = true; st->cublas.handle = (cublasHandle_t)(uintptr_t)0x50; st->cublas.cublasSetMathMode = b_mode; st->cublas.cublasSgemm_v2 = b_sg;"
+      "  st->cublas.cublasSetWorkspace_v2 = b_ws; st->cublas.cublasSgemmStridedBatched = b_sb; st->cublas.cublasGemmEx = b_ex; st->cublas.cublasGemmStridedBatchedEx = b_exb;"
+      "}"
+      "static char g_tok[64][40]; static char *g_toks[64]; static int g_nt, g_ns;"
+      "/* $<type><elements>[:<byte offset>] allocates a tensor; everything else is a literal token. */"
+      "static void build(const char *c) {"
+      "  char b[512]; snprintf(b, sizeof b, \"%s\", c); g_nt = 2; g_ns = 0; strcpy(g_tok[0], \"V1\"); strcpy(g_tok[1], \"1\");"
+      "  for (char *sv = NULL, *t = strtok_r(b, \" \", &sv); t; t = strtok_r(NULL, \" \", &sv)) {"
+      "    if (*t == '$') {"
+      "      RtSlot *s = &g_st->slots[++g_ns]; memset(s, 0, sizeof *s); s->in_use = s->is_cuda = true; s->gen = 1; s->numel = atoll(t + 2);"
+      "      s->dtype = t[1] == 'f' ? DT_F32 : t[1] == 'b' ? DT_BF16 : t[1] == 'i' ? DT_I32 : t[1] == 'l' ? DT_I64 : DT_U8;"
+      "      s->nbytes = s->alloc_bytes = (size_t)s->numel * rt_dtype_size(s->dtype); s->dev_ptr = (UINT64_C(1) << 54) * (unsigned)g_ns; if (strchr(t, ':')) s->dev_ptr += (unsigned)atoi(strchr(t, ':') + 1);"
+      "      snprintf(g_tok[g_nt++], 40, \"%\" PRIu64, rt_make_handle(g_ns, 1));"
+      "    } else snprintf(g_tok[g_nt++], 40, \"%s\", t);"
+      "  }"
+      "  for (int i = 0; i < 64; ++i) g_toks[i] = g_tok[i];"
+      "}"
+      "static const char *const k_edge[] = {\"0\", \"1\", \"-1\", \"2147483647\", \"2147483648\", \"-2147483649\", \"9223372036854775807\", \"9223372036854775808\", \"abc\", \"\", \"1e39\", \"1e300\", \"nan\", \"inf\", \"-inf\", \"-0.0\","
+      "  \"2.36e38\", \"-1e-9\", \"0.5\", \"2\", \"3\", \"7\", \"8\", \"16\", \"31\", \"64\", \"65535\", \"65536\", \"1.5x\", \" 1\", \"+1\", \"16777217\", \"9\", \"0x10\", \"1024\", \"1e-46\", \"01\", \"bshd\", \"accum\", \"bshd_accum\", \"1+\", \"+\", \"128\", \"256\", \"f32\", \"bf16\"};"
+      "static const int64_t k_bound[] = {-1, 0, 1, 2, 3, 4, 7, 8, 16, 32, 64, 127, 128, 129, 256, 257, 1024, 1025, 4096, 4097, 8192, 8193, 65535, 65536, 65537, 1048576, 16777216, 1000000000, 1000000001,"
+      "  1073741823, 1073741824, 1073741825, INT32_MAX, INT64_C(1) << 31, INT64_MAX};"
+      "enum { N_BOUND = sizeof k_bound / sizeof *k_bound };"
+      "static void mutate(void) {"
+      "  uint32_t k = rnd(12);"
+      "  if (k < 7 && g_nt > 3) {"
+      "    char *t = g_tok[3 + rnd((uint32_t)g_nt - 3)]; const uint32_t e = rnd(sizeof k_edge / sizeof *k_edge), i = rnd((uint32_t)g_ns + 1u), stale = rnd(8), off = rnd(6);"
+      "    if (k < 5 || !i) snprintf(t, 40, \"%s\", k_edge[e]);"
+      "    else snprintf(t, 40, \"%\" PRIu64 \"%s\", rt_make_handle((int)i, stale ? 1 : 2), off < 4 ? \"\" : off < 5 ? \"+8\" : \"+1\");"
+      "  } else if (k < 11 && g_ns) {"
+      "    RtSlot *s = &g_st->slots[1 + rnd((uint32_t)g_ns)];"
+      "    switch (rnd(9)) {"
+      "      case 0: s->dtype = (RtDtype)(int[]){DT_F32, DT_BF16, DT_I32, DT_I64, DT_U8}[rnd(5)]; break;"
+      "      case 1: s->numel += rnd(2) ? 1 : -1; break;"
+      "      case 2: s->numel /= 2; break;"
+      "      case 3: s->numel = (int64_t)((uint64_t)s->numel * 2u); s->nbytes *= 2; break;"
+      "      case 4: s->is_readonly = true; break;"
+      "      case 5: s->dev_ptr += 1u << rnd(5); break;"
+      "      case 6: s->dev_ptr = rnd(3) ? g_st->slots[1 + rnd((uint32_t)g_ns)].dev_ptr : 0; break;"
+      "      case 7: s->is_cuda = false; break;"
+      "      default: s->numel = (int64_t)((uint64_t)s->numel * 1024u); s->nbytes *= 1024; break;"
+      "    }"
+      "  } else if (rnd(3) == 0) {"
+      "    char *v = g_tok[2]; size_t n = strlen(v), at = 5 + rnd((uint32_t)n - 5u + 1u);"
+      "    if (at >= n) { v[n] = \"XD_\"[rnd(3)]; v[n + 1] = '\\0'; } else v[at] = rnd(2) ? '\\0' : \"_XFBD32\"[rnd(7)];"
+      "  } else if (g_nt < 60) { if (rnd(2)) snprintf(g_tok[g_nt++], 40, \"%s\", k_edge[rnd(sizeof k_edge / sizeof *k_edge)]); else if (g_nt > 3) --g_nt; }"
+      "}")
+    "\n"))
+
+;; Dispatch, one traced request, and the check that every kernel ran.
+(def- runner-src () -> str
+  (string-join
+    (list
+      "static int dispatch(char *pay, size_t pn, char *ec, char *eb, size_t en) {"
+      "  int r = rt_flash_b128_try_dispatch(g_st, g_tok[2], g_toks, g_nt, ec, eb, en);"
+      "  if (!r) r = rt_cuda_flash_try_dispatch(g_st, g_tok[2], g_toks, g_nt, ec, eb, en);"
+      "  return r ? r : rt_cuda_xform_try_dispatch(g_st, g_tok[2], g_toks, g_nt, pay, pn, ec, eb, en);"
+      "}"
+      "static int fp_flags(void) {"
+      "  const int e = fetestexcept(FE_ALL_EXCEPT);"
+      "  return (e & FE_INVALID ? 1 : 0) | (e & FE_DIVBYZERO ? 2 : 0) | (e & FE_OVERFLOW ? 4 : 0) | (e & FE_UNDERFLOW ? 8 : 0) | (e & FE_INEXACT ? 16 : 0);"
+      "}"
+      "static void pick_env(const char *name, uint32_t k) { if (k == 0) setenv(name, \"1\", 1); else if (k == 1) setenv(name, \"0\", 1); else if (k == 2) setenv(name, \"10\", 1); else unsetenv(name); }"
+      "/* One case. The first runs keep the request as it is, on each GPU model, cold then warm. Later runs mutate it. */"
+      "static void run_case(const char *c, int i) {"
+      "  static const char *const env[] = {\"ALIEN_ML_FORCE_GQA8_TC\", \"ALIEN_ML_FA_GQA_DECODE\", \"ALIEN_ML_FA_B128\", \"ALIEN_ML_FLASH_BWD_V2\", \"ALIEN_ML_FA4_SM100\", \"ALIEN_ML_FA4_CG2\"};"
+      "  char pay[2048], ec[64] = \"\", eb[256] = \"KEEP\"; RtState *st = g_st; const bool plain = i < N_PLAIN, sweep = i >= g_sweep;"
+      "  fresh(plain ? i % N_GPU : (int)rnd(N_GPU)); st->poisoned = false; build(c); strcpy(pay, \"P\");"
+      "  for (int k = 0; k < 6; ++k) pick_env(env[k], plain ? (i >= N_GPU && k < 2 ? 0 : 3) : rnd(8));"
+      "  const bool warm = plain ? i >= N_GPU : sweep || rnd(6) != 0; bool cap = plain ? g_cw > 0 : !sweep && warm && rnd(4) == 0;"
+      "  st->comp_epoch = 7; st->tf32 = !plain && rnd(2); st->deterministic = plain ? i >= N_GPU && i % 2 == 0 : rnd(3) == 0; g_calls = g_fail = g_null = 0; g_ws_init = plain ? (g_cw ? g_cw - 1 : 1) : rnd(4) ? 1 : (int)rnd(3);"
+      "  if (!plain && rnd(16) == 0) st->cublas.cublasGemmEx = NULL;"
+      "  if (!plain && rnd(16) == 0) st->cublas.loaded = false;"
+      "  if (warm) {"
+      "    char e2[64], b2[256]; g_quiet = 1; g_cap = 0; const bool d = st->deterministic;"
+      "    for (int k = 0; k < 2; ++k) { st->deterministic = k; build(c); (void)dispatch(pay, sizeof pay, e2, b2, sizeof b2); }"
+      "    st->deterministic = d; build(c); st->poisoned = false;"
+      "    char *const opt = g_tok[g_nt - 1]; const bool bshd = !strcmp(opt, \"bshd_accum\");"
+      "    if (bshd || !strcmp(opt, \"accum\")) { /* needs the delta of an earlier backward pass over the same slots */"
+      "      if (bshd) strcpy(opt, \"bshd\"); else --g_nt;"
+      "      (void)dispatch(pay, sizeof pay, e2, b2, sizeof b2);"
+      "      if (bshd) strcpy(opt, \"bshd_accum\"); else ++g_nt;"
+      "    }"
+      "    st->cuda_launches = st->cublas_calls = 0; g_quiet = 0; strcpy(pay, \"P\");"
+      "    for (int k = 1; k <= g_ns; ++k) if (!plain && rnd(4)) st->slots[k].flash_delta_ready = 0;"
+      "  }"
+      "  if (!plain && !sweep) { for (uint32_t m = rnd(3); m > 0; --m) mutate(); g_wg = rnd(4) ? 0 : 1 + (int)rnd(2); g_capq = rnd(16) == 0; if (rnd(16) == 0) st->is_cuda = false; if (rnd(16) == 0) st->cu.is_mock = true; }"
+      "  if (sweep) snprintf(g_tok[3 + (i - g_sweep) / N_BOUND], 40, \"%\" PRId64, k_bound[(i - g_sweep) % N_BOUND]);"
+      "  st->cu.is_capturing = cap; g_cap = cap || (!plain && !sweep && rnd(16) == 0); st->cu.capturing_gid = 1; st->cgraphs[1].in_use = cap; g_calls = g_loads = 0; g_null = g_nl; g_fail = plain ? g_ff : !sweep && rnd(3) == 0 ? 1 + (int)rnd(rnd(3) ? 6 : 60) : 0;"
+      "  const int g0 = (st->cu.flash.mod != NULL) + 2 * (st->cu.xform_mod != NULL);"
+      "  lg(\"%s\", g_tok[2]); for (int t = 3; t < g_nt; ++t) lg(\" %s\", g_tok[t]);"
+      "  lg(\" [%s w%d c%d%d d%d f%d m%d] ->\", st->sm_arch, warm, cap, g_cap, st->deterministic, g_fail, g0);"
+      "  g_plain = plain; errno = 0; feclearexcept(FE_ALL_EXCEPT);"
+      "  int r = dispatch(pay, sizeof pay, ec, eb, sizeof eb); const int en = errno, fx = fp_flags(); g_plain = false;"
+      "  g_fh = (g_fh ^ (uint64_t)(unsigned)(en * 32 + fx)) * UINT64_C(1099511628211); if (g_print) printf(\" e%d x%d\", en, fx);"
+      "  const RtFlashB128State *bs = (const RtFlashB128State *)st->flash_b128_state;"
+      "  lg(\" => %d %s|%s|%s n=%\" PRIu64 \" gemm=%\" PRIu64 \" p%d F%d\", r, ec, eb, pay, (uint64_t)st->cuda_launches, (uint64_t)st->cublas_calls, st->poisoned, st->cgraphs[1].failed_capture);"
+      "  lg(\" S%d%d%d%d%d%d g16=%d sk=%d,%zu,%zu,%d,%d v2=%d det=%d,%d\", st->cu.flash.mod != NULL, st->cu.flash.bwd_v2_mod != NULL, st->cu.flash.det_mod != NULL, st->cu.splitk.mod != NULL, st->cu.splitk.gqa8_mod != NULL, st->cu.xform_mod != NULL,"
+      "     (int)st->cu.splitk.gqa16_launches, st->cu.splitk.sm_count, st->cu.splitk.scratch_O_bytes, st->cu.splitk.scratch_meta_bytes, st->cu.splitk.used_in_cgraph, st->cu.splitk.force_gqa8_tc, (int)st->cu.flash.bwd_v2_launches, (int)st->cu.flash.det_launches, (int)st->cu.xform_det_launches);"
+      "  int nf = 0, nh = 0; for (int k = 0; k < RT_XFORM_MAX_FNS; ++k) nf += st->cu.xform_fn[k] != NULL;"
+      "  for (size_t k = 0; k < sizeof st->cu.xform_hot_fn / sizeof *st->cu.xform_hot_fn; ++k) nh += st->cu.xform_hot_fn[k] != NULL;"
+      "  lg(\" xf%d,%d x=%d w%d%d\", nf, nh, st->cu.xform_sm_count, st->cu.sm90a_wgmma != NULL, st->cu.sm90a_tried);"
+      "  if (bs) lg(\" b%d%d%d%d cc%d vt%zu r%d fns%d%d%d%d%d%d\", bs->bf16_mod != NULL, bs->fp8_mod != NULL, bs->bf16_tried, bs->fp8_tried, bs->cc_major, bs->vt_scratch_bytes, bs->vt_retired_len, bs->fn_bf16_bhsd != NULL, bs->fn_bf16_bshd != NULL, bs->fn_decode_gqa8 != NULL, bs->fn_decode_gqa16 != NULL, bs->fn_fp8_fwd != NULL, bs->fn_fp8_vt != NULL);"
+      "  for (int k = 1; k <= g_ns; ++k) lg(\" %d.%d\", (int)st->slots[k].last_use_epoch, st->slots[k].flash_delta_ready);"
+      "  RtCudaGraph *cg = &st->cgraphs[1]; for (size_t k = 0; k < cg->n_flash_handles; ++k) lg(\" h%\" PRIu64, cg->flash_handles[k]);"
+      "  lg(\"\\n\");"
+      "}"
+      "/* Every kernel that the flash, Br=128, split-K, deterministic, GQA and XFORM modules define ran for some valid request. */"
+      "static void test_launched(void) {"
+      "  int seen = 0;"
+      "  for (int i = 0; i < g_nfn; ++i) {"
+      "    const char *n = g_fns[i]->name; const bool ours = !strncmp(n, \"alien_xf_\", 9) || !strncmp(n, \"flash_\", 6) || !strncmp(n, \"s3_flash_\", 9) || !strncmp(n, \"alien_fp8_\", 10);"
+      "    seen += ours && g_fns[i]->used; if (ours && !g_fns[i]->used) { fprintf(stderr, \"kernel %s never launched\\n\", n); g_bad = 1; }"
+      "  }"
+      "  if (seen < 100) { fprintf(stderr, \"only %d kernels launched\\n\", seen); g_bad = 1; }"
+      "}"
+      "#include <sys/mman.h>"
+      "/* w8b_ck_ht_pack with every buffer ending at an unmapped page: it reads 64 bytes of io, and no name of 128 or more. */"
+      "static void test_ht_pack_pages(void) {"
+      "  const size_t pg = (size_t)sysconf(_SC_PAGESIZE); uint8_t *b[5];"
+      "  for (int i = 0; i < 5; ++i) { b[i] = mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); assert(b[i] != MAP_FAILED && !mprotect(b[i] + pg, pg, PROT_NONE)); b[i] += pg; }"
+      "  uint8_t *out = b[0] - sizeof(CkHtLookup), *name = b[1] - 128, *sha = b[2] - 64, *al = b[3] - 2 * sizeof(RtAlias), *io = b[4] - 64;"
+      "  memset(name, 'n', 128); memset(sha, 'a', 64); memset(al, 0, 2 * sizeof(RtAlias)); const int64_t v[8] = {0, 3, 1, 4, 5, 6, 7, 2}; memcpy(io, v, 64);"
+      "  CkHtLookup ref; memset(&ref, 0, sizeof ref); static RtState empty; empty.kernel_ht_used = 3;"
+      "  char n127[128]; memset(n127, 'n', 127); n127[127] = '\\0'; char s64[65]; memset(s64, 'a', 64); s64[64] = '\\0'; RtAlias two[2]; memset(two, 0, sizeof two);"
+      "  assert(rt_ck_ht_pack_lk(&ref, &empty, true, n127, 4, 5, 6, 7, 2, two, s64));"
+      "  assert(w8b_ck_ht_pack(1, out, sizeof ref, name + 1, 127, sha, 64, al, 2 * sizeof(RtAlias), io, 64) == 1 && !memcmp(out, &ref, sizeof ref));"
+      "  assert(w8b_ck_ht_pack(1, out, sizeof ref, name, 128, sha, 64, al, 2 * sizeof(RtAlias), io, 64) == 0);"
+      "  assert(w8b_ck_ht_pack(1, out, sizeof ref, name, 1, sha, 64, al, 2 * sizeof(RtAlias), io + 8, 56) == 0);"
+      "  assert(w8b_ck_ht_pack(1, out + 8, sizeof ref - 8, name, 1, sha, 64, al, 2 * sizeof(RtAlias), io, 64) == 0);"
+      "  for (int i = 0; i < 5; ++i) munmap(b[i] - pg, 2 * pg);"
+      "}"
+      "/* rt_cu_module_fns: fills only names[0..n) of the caller's array, more than 64 too, and clears them on every failure. */"
+      "static void test_loader(void) {"
+      "  const size_t pg = (size_t)sysconf(_SC_PAGESIZE), n = 100; uint8_t *b = mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); assert(b != MAP_FAILED && !mprotect(b + pg, pg, PROT_NONE));"
+      "  CUfunction *f = (CUfunction *)(void *)(b + pg) - n; const char *names[100]; for (size_t i = 0; i < n; ++i) names[i] = i % 2 ? \"flash_fwd_f32_d32\" : \"flash_decode_f32_d32\";"
+      "  g_quiet = 1;"
+      "  for (int k = 0; k < 4; ++k) { /* success, failed load that writes a module, load without a module, failed last lookup */"
+      "    char ec[64] = \"\", eb[64] = \"\"; CUmodule m = NULL; fresh(0); g_calls = g_loads = g_unloads = 0; g_junk = k == 1; g_fail = k == 1 ? 1 : k == 3 ? 101 : 0; g_null = k == 2; memset(f, 0x5a, n * sizeof *f);"
+      "    const CUresult r = g_st->cu.cuModuleLoadDataEx(&m, RT_CUDA_FLASH_PTX, 0, NULL, NULL); assert((m != NULL) == (k != 2));"
+      "    const bool ok = rt_cu_module_fns(g_st, r, &m, names, (int)n, f, \"load %d\", \"%s %d\", ec, eb, sizeof eb); assert(ok == (k == 0) && (m != NULL) == ok && g_unloads == (k == 3));"
+      "    assert(!strcmp(ec, ok ? \"\" : \"ERR_CUDA\") && !strcmp(eb, k == 0 ? \"\" : k == 1 ? \"load 700\" : k == 2 ? \"load 0\" : \"flash_fwd_f32_d32 500\") && g_calls == (k == 1 ? 1 : k == 2 ? 0 : 101));"
+      "    for (size_t i = 0; i < n; ++i) assert((f[i] != NULL) == ok);"
+      "  }"
+      "  for (int k = 0; k < 3; ++k) { /* no names: nothing to write, so no array either */"
+      "    char ec[64] = \"\", eb[64] = \"\"; CUmodule m = NULL; fresh(0); g_calls = g_loads = 0; g_junk = g_fail = k == 1; g_null = k == 2;"
+      "    const CUresult r = g_st->cu.cuModuleLoadDataEx(&m, RT_CUDA_FLASH_PTX, 0, NULL, NULL);"
+      "    assert(rt_cu_module_fns(g_st, r, &m, NULL, 0, NULL, \"load %d\", \"%s %d\", ec, eb, sizeof eb) == (k == 0) && (m != NULL) == (k == 0));"
+      "  }"
+      "  g_fail = g_null = g_junk = 0; munmap(b, 2 * pg);"
+      "}")
+    "\n"))
+
+;; Start-up sweep and the case loop.
+(def- main-src () -> str
+  (string-join
+    (list
+      "/* Start-up against fk.so (all symbols) and fk2.so (no context release): one failing call at a time, then device counts. */"
+      "static void test_init(const char *lib, const char *lib2) {"
+      "  static const char *const k_fail[] = {\"\", \"cuInit\", \"cuDeviceGetCount\", \"cuDeviceGet\", \"cuDeviceGetName\", \"cuDeviceGetAttribute\", \"cuDevicePrimaryCtxRetain\", \"cuCtxGetCurrent\", \"cuCtxSetCurrent\", \"cuStreamCreate\", \"cuEventCreate\", \"cuModuleLoadDataEx\"};"
+      "  g_h = UINT64_C(14695981039346656037); setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1); (void)!freopen(\"/dev/null\", \"w\", stderr);"
+      "  for (int l = 0; l < 3; ++l) for (size_t f = 0; f < sizeof k_fail / sizeof *k_fail; ++f) for (int dev = -1; dev < 4; ++dev) for (int req = 0; req < 2; ++req) for (int cnt = -1; cnt < 3; ++cnt) {"
+      "    char n[8], eb[256] = \"KEEP\"; snprintf(n, sizeof n, \"%d\", cnt); setenv(\"FK_COUNT\", n, 1); setenv(\"FK_FAIL\", k_fail[f], 1); setenv(\"ALIEN_ML_CUDA_LIB\", l == 0 ? lib : l == 1 ? lib2 : \"/nonexistent/libcuda.so.1\", 1);"
+      "    drop(); RtState *st = g_st; st->is_cuda = true; st->device_id = -7; st->device_name[0] = st->sm_arch[0] = '\\0'; memset(&st->cublas, 0, sizeof st->cublas);"
+      "    const int r = (int)rt_cuda_init_ex(st, req, dev, f % 3 == 1 && cnt == 0 ? NULL : eb, sizeof eb);"
+      "    char *p = strstr(eb, \"failed: /\"); if (p) p[8] = '\\0'; /* the loader's text names a directory */"
+      "    if ((p = strstr(eb, \"dlopen(/\"))) p[7] = '\\0';"
+      "    lg(\"%d %s %d %d %d => %d %s is=%d ld=%d id=%d n=%d [%s|%s] ev%d ctx%d sm=%d,%d\\n\", l, k_fail[f], dev, req, cnt, r, eb, st->is_cuda, st->cu.loaded, st->device_id, st->device_count, st->device_name, st->sm_arch,"
+      "       st->cu.has_batch_events, st->cu.caller_ctx_known, st->cu.max_smem_per_block, st->cu.max_smem_per_block_optin);"
+      "    if (st->cu.loaded) { (void)rt_cu_dl_ref_dec(st->cu.dl_handle); rt_cuda_cast_unbind(st); }"
+      "  }"
+      "  printf(\"%016\" PRIx64 \"\\n\", g_h);"
+      "}"
+      "/* The caller's settings must not reach the traces. */"
+      "static void clear_env(void) {"
+      "  for (char **e = environ; *e;) { char k[64]; const size_t n = strcspn(*e, \"=\"); if (strncmp(*e, \"ALIEN_ML_\", 9) || n >= sizeof k) { ++e; continue; }"
+      "    memcpy(k, *e, n); k[n] = '\\0'; unsetenv(k); e = environ; }"
+      "}"
+      "int main(int argc, char **argv) {"
+      "  clear_env();"
+      "  g_st = calloc(1, sizeof *g_st); assert(g_st); const int n = argc > 1 ? atoi(argv[1]) : N_PLAIN, only = argc > 2 ? atoi(argv[2]) : -1; g_print = only >= 0 || only == -2;"
+      "  if (argc > 4) test_init(argv[3], argv[4]);"
+      "  for (int c = 0; c < (int)(sizeof k_cases / sizeof *k_cases); ++c) if (only == -1 || only == c) {"
+      "    g_h = g_fh = UINT64_C(14695981039346656037); g_rng = 0x9e3779b9u + (uint32_t)c * 7919u; build(k_cases[c]); g_sweep = n;"
+      "    for (int i = 0, e = n + (n > N_PLAIN ? (g_nt - 3) * N_BOUND : 0); i < e; ++i) run_case(k_cases[c], i);"
+      "    for (int w = 0; w < 2 && n >= 100; ++w) { g_ff = 1; do run_case(k_cases[c], w * N_GPU + c % N_GPU); while (g_calls >= g_ff++); g_ff = 0; }"
+      "    if (n >= 100) { g_nl = 1; do run_case(k_cases[c], c % N_GPU); while (g_loads >= g_nl++); g_nl = 0; }"
+      "    for (int k = 0; k < 3 * N_GPU && n >= 100; ++k) { g_cw = 1 + k / N_GPU; run_case(k_cases[c], N_GPU + k % N_GPU); g_cw = 0; }"
+      "#if defined(__GLIBC__) && !defined(__clang__) /* clang does not preserve FP exception flags */"
+      "    printf(\"%016\" PRIx64 \" %016\" PRIx64 \"\\n\", g_h, g_fh);"
+      "#else"
+      "    printf(\"%016\" PRIx64 \"\\n\", g_h);"
+      "#endif"
+      "  }"
+      "  if (only == -1) { test_launched(); test_ht_pack_pages(); test_loader(); }"
+      "  drop(); for (int i = 0; i < g_nfn; ++i) free(g_fns[i]); for (int i = 0; i < 48; ++i) free(g_mods[i].text);"
+      "  free(g_st); return g_bad;"
+      "}")
+    "\n"))
+
+;; Shared library that rt_cuda_init_ex loads as libcuda.
+(def- fake-driver-src () -> str
+  (string-join
+    (list
+      "/* Minimal CUDA driver for start-up: FK_FAIL names the call that fails, FK_COUNT the number of devices. */"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "#define F(name, args, set) int name args; int name args { const char *f = getenv(\"FK_FAIL\"); if (f && !strcmp(f, #name)) return 100; set; return 0; }"
+      "#define Z(name) F(name, (void), )"
+      "F(cuInit, (unsigned v), (void)v) F(cuDeviceGet, (int *d, int i), *d = i) F(cuDevicePrimaryCtxRetain, (void **c, int d), (void)d; *c = (void *)0x20)"
+      "F(cuDeviceGetCount, (int *n), const char *k = getenv(\"FK_COUNT\"); *n = k ? atoi(k) : 2) F(cuDeviceGetName, (char *s, int n, int d), (void)d; strncpy(s, \"Fake GPU\\n1\", (size_t)n))"
+      "F(cuDeviceGetAttribute, (int *v, int a, int d), (void)d; *v = a == 75 ? 9 : a == 76 ? 0 : a == 97 ? 200000 : 49152) F(cuCtxGetCurrent, (void **c), *c = 0)"
+      "F(cuStreamCreate, (void **s, unsigned v), (void)v; *s = (void *)0x40) F(cuEventCreate, (void **e, unsigned v), (void)v; *e = (void *)0x50)"
+      "F(cuModuleLoadDataEx, (void **m, const void *p, unsigned n, void *o, void **v), (void)p; (void)n; (void)o; (void)v; *m = (void *)0x60) F(cuModuleGetFunction, (void **f2, void *m, const char *n), (void)m; (void)n; *f2 = (void *)0x70)"
+      "Z(cuCtxSetCurrent) Z(cuMemAlloc_v2) Z(cuMemFree_v2) Z(cuMemcpyHtoD_v2) Z(cuMemcpyDtoH_v2) Z(cuMemsetD8Async) Z(cuMemsetD32Async) Z(cuModuleUnload) Z(cuLaunchKernel)"
+      "Z(cuStreamSynchronize) Z(cuEventRecord) Z(cuEventSynchronize) Z(cuEventDestroy_v2) Z(cuStreamDestroy_v2)"
+      "#ifndef NO_RELEASE"
+      "Z(cuDevicePrimaryCtxRelease)"
+      "#endif")
+    "\n"))
+
+;; Digest of the trace, digest of errno and the FP exception flags, and the request. $f8:4 is a tensor that starts 4 bytes on.
+;; $f, $b, $i, $l and $u allocate an f32, bf16, i32, i64 or u8 tensor of n elements.
+(def- cases-a () -> (list (pair str str))
+  (list
+    (cons "cf6bf246a36f69b5 9bbb0f6dcf2821fd" "FLASH_ATTN_PREPARE")
+    (cons "8be40e275999bbb6 96eff44a93e82217" "FLASH_ATTN_FP8_PREPARE")
+    (cons "00903875d4f2e973 80371aa0a172d24f" "FLASH_ATTN_PREPARE 1")
+    (cons "6ff81e4abe835613 80371aa0a172d24f" "FLASH_ATTN_FP8_PREPARE 1")
+    (cons "c5fa0efc8d6c1613 b7b5d2a60078b46d" "FLASH_ATTN_NOPE")
+    (cons "be1b7ca09a0cdd74 078aac8d8aa16559" "FLASH_ATTN_FWD $f33280 $f24576 $f24576 $f33280 $f1040 0 2 4 4 130 96 32 0.125 0")
+    (cons "5ca3eb2771ff7cb1 284851a4defb0f4d" "FLASH_ATTN_FWD $f256 $f76800 $f76800 $f256 $f8 0 2 4 4 1 300 32 0.125 0")
+    (cons "807daa2503791d4e ce6347f52101fb2d" "FLASH_ATTN_FWD $f66560 $f49152 $f49152 $f66560 $f1040 0 2 4 4 130 96 64 0.125 0")
+    (cons "fdbc68ba7d914b8b d5b61d92bd1a4875" "FLASH_ATTN_FWD $f512 $f153600 $f153600 $f512 $f8 0 2 4 4 1 300 64 0.125 0")
+    (cons "4cac81bc8f3c82ae c6c37b7c5a1cd6e1" "FLASH_ATTN_FWD $f133120 $f98304 $f98304 $f133120 $f1040 0 2 4 4 130 96 128 0.125 0")
+    (cons "51ff1fb8bf823a8c 0f6c7a2ce3b24dfd" "FLASH_ATTN_FWD $f1024 $f307200 $f307200 $f1024 $f8 0 2 4 4 1 300 128 0.125 0")
+    (cons "368ce304cb2c59a3 5945fbf3baba807d" "FLASH_ATTN_FWD $b33280 $b24576 $b24576 $b33280 $f1040 0 2 4 4 130 96 32 0.125 0")
+    (cons "55b3a71da3773e93 16dcc695f5b7c72d" "FLASH_ATTN_FWD $b256 $b76800 $b76800 $b256 $f8 0 2 4 4 1 300 32 0.125 0")
+    (cons "c8f14056b8a6bf89 11d3ff8aa42ba1e5" "FLASH_ATTN_FWD $b66560 $b49152 $b49152 $b66560 $f1040 0 2 4 4 130 96 64 0.125 0")
+    (cons "653effb41b1d6b93 32ffccc5c30a02c7" "FLASH_ATTN_FWD $b512 $b153600 $b153600 $b512 $f8 0 2 4 4 1 300 64 0.125 0")
+    (cons "4c7aa3876023bd31 5c325e3029353bbd" "FLASH_ATTN_FWD $b133120 $b98304 $b98304 $b133120 $f1040 0 2 4 4 130 96 128 0.125 0")
+    (cons "dbfd67a10f3a4b9a 082bd498b527597b" "FLASH_ATTN_FWD $b1024 $b307200 $b307200 $b1024 $f8 0 2 4 4 1 300 128 0.125 0")
+    (cons "3e21c86c95507253 e6024b03c7c6570d" "FLASH_ATTN_FWD $b131072 $b65536 $b65536 $b131072 $f1024 $f2048 1 4 2 256 256 128 0.0883 1")
+    (cons "74be7c43a3ef5a98 014deb83912d6177" "FLASH_ATTN_FWD $b262144 $b131072 $b131072 $b262144 $f2048 0 2 4 2 256 256 128 0.0883 1 bshd")
+    (cons "bd506aa2a315a11f 95fcaaab40d60737" "FLASH_ATTN_FWD $b65536 $b32768 $b32768 $b65536 $f512 $f1024 2 4 2 64 64 128 0.0883 1 channels")
+    (cons "5a8c0eca5a836581 bcabaa1ec1f2f887" "FLASH_ATTN_FWD $b262144 $b131072 $b131072 $b262144 $f2048 $f4096 2 4 2 256 256 128 0.0883 1 channels_xx")
+    (cons "b7f040feb0acee90 a83056060bafb877" "FLASH_ATTN_FWD $b2048 $b524288 $b524288 $b2048 $f16 0 2 8 1 1 2048 128 0.0883 0")
+    (cons "82191de51dddc3e3 d13b4a2141908ef7" "FLASH_ATTN_FWD $b4096 $b524288 $b524288 $b4096 $f32 0 2 16 1 1 2048 128 0.0883 0")
+    (cons "715878e2764943a8 e3620626f048eb41" "FLASH_ATTN_FWD $b81920 $b327680 $b327680 $b81920 $f640 0 40 16 1 1 64 128 0.0883 0")
+    (cons "afdc0af150359697 383e1e0311080e65" "FLASH_ATTN_FWD $b40960 $b327680 $b327680 $b40960 $f320 0 40 8 1 1 64 128 0.0883 0")
+    (cons "1649e2fa276e0cdb 6dcc35ab45b6e3f3" "FLASH_ATTN_FWD $b512 $b524288 $b524288 $b512 $f8 0 2 4 4 1 1024 64 0.0883 0")
+    (cons "0f9e4275e2accc32 568cf000f7b51367" "FLASH_ATTN_FWD $b1024 $b1048576 $b1048576 $b1024 $f8 0 2 4 4 1 1024 128 0.0883 0")
+    (cons "cf42ed3befc0139e 26eafab202e5e07b" "FLASH_ATTN_FWD $b512 $b262144 $b262144 $b512 $f8 0 2 4 2 1 1024 64 0.0883 0")
+    (cons "5cf3495b89681184 d3c919649e2c2dff" "FLASH_ATTN_FWD $b1024 $b524288 $b524288 $b1024 $f8 0 2 4 2 1 1024 128 0.0883 0")
+    (cons "9d403b07d1b33453 81cf68224d6ccdcf" "FLASH_ATTN_FWD $b512 $b131072 $b131072 $b512 $f8 0 2 4 1 1 1024 64 0.0883 0")
+    (cons "accd1c4a3feb3bb8 033a95b981b3b1b7" "FLASH_ATTN_FWD $b1024 $b262144 $b262144 $b1024 $f8 0 2 4 1 1 1024 128 0.0883 0")
+    (cons "8c912816ac3acef9 de382fb61842c989" "FLASH_ATTN_FWD $b51200 $b13107200 $b13107200 $b51200 $f800 0 200 4 4 1 256 64 0.0883 0")
+    (cons "8859f217418a4a36 a58712072503c1d5" "FLASH_ATTN_FWD $b1024:8 $b1048576:8 $b1048576:8 $b1024:8 $f8 0 2 4 4 1 1024 128 0.0883 0")
+    (cons "e3dd4b7b99afac20 e96a1611080e233d" "FLASH_ATTN_IEEE_FWD $f66560 $f24576 $f24576 $f66560 $f1040 $f2080 2 4 2 130 96 64 0.125 0")
+    (cons "9450a5522988780c a7763f87c1dab255" "FLASH_ATTN_IEEE_FWD $f8192 $f4096 $f4096 $f8192 $f128 $f256 1 2 1 64 64 64 0.125 1")
+    (cons "9f546735a1adb9a7 7b095da3dfa3fa89" "FLASH_ATTN_TRAIN_FWD $b131072 $b65536 $b65536 $b131072 $f2048 $f4096 2 4 2 256 256 64 0.0883 1")
+    (cons "8b068034ed1b4257 09340b924cfbc9f1" "FLASH_ATTN_TRAIN_FWD $b32768 $b24576 $b24576 $b32768 $f512 $f1024 2 4 2 64 96 64 0.0883 0")
+    (cons "826575a6e2344baa 12af125ddf50273f" "FLASH_ATTN_TRAIN_FWD $b131072 $b65536 $b65536 $b131072 $f2048 $f4096 2 4 2 256 256 64 0.0883 1 bshd")
+    (cons "91aec5290612b38e 074e5ee7dc59f5db" "FLASH_ATTN_TRAIN_FWD $b32768 $b24576 $b24576 $b32768 $f512 $f1024 2 4 2 64 96 64 0.0883 0 bshd")
+    (cons "e5ca8c2fc869d7f5 2e378ac8b130e33d" "FLASH_ATTN_TRAIN_FWD $b262144 $b131072 $b131072 $b262144 $f2048 $f4096 2 4 2 256 256 128 0.0883 1")
+    (cons "2f14ce1737d642f6 34cf6fd1b1801219" "FLASH_ATTN_TRAIN_FWD $b65536 $b49152 $b49152 $b65536 $f512 $f1024 2 4 2 64 96 128 0.0883 0")
+    (cons "0045345f31ef4b99 b710ea2629d8953b" "FLASH_ATTN_TRAIN_FWD $b262144 $b131072 $b131072 $b262144 $f2048 $f4096 2 4 2 256 256 128 0.0883 1 bshd")
+    (cons "2babe52e9bc09880 e2780b07d43bb0b7" "FLASH_ATTN_TRAIN_FWD $b65536 $b49152 $b49152 $b65536 $f512 $f1024 2 4 2 64 96 128 0.0883 0 bshd")
+    (cons "f9ca0242c6640670 f8a0e34c54d20eb9" "FLASH_ATTN_TRAIN_BWD $b32768 $b24576 $b24576 $b32768 $b32768 $f1024 $f512 $f32768 $f24576 $f24576 2 4 2 64 96 64 0.0883 0")
+    (cons "fd9715d4cbef5e91 c6d46cd5892399cb" "FLASH_ATTN_TRAIN_BWD $b32768 $b24576 $b24576 $b32768 $b32768 $f1024 $f512 $f32768 $f24576 $f24576 2 4 2 64 96 64 0.0883 0 bshd")
+    (cons "f7d925b2d86a2747 dfac123224efb36d" "FLASH_ATTN_TRAIN_BWD $b65536 $b49152 $b49152 $b65536 $b65536 $f1024 $f512 $f65536 $f49152 $f49152 2 4 2 64 96 128 0.0883 0")
+    (cons "b3ca8d424ce63edb 6d67dd5119a518f3" "FLASH_ATTN_TRAIN_BWD $b65536 $b49152 $b49152 $b65536 $b65536 $f1024 $f512 $f65536 $f49152 $f49152 2 4 2 64 96 128 0.0883 0 bshd")
+    (cons "61f2c787280c7541 73708ae1c4c23075" "FLASH_ATTN_BWD $f33280 $f12288 $f12288 $f33280 $f33280 $f2080 $f1040 $f33280 $f12288 $f12288 2 4 2 130 96 32 0.125 0")
+    (cons "73da2d208ea713ef 6e401be2277cd485" "FLASH_ATTN_BWD $f66560 $f24576 $f24576 $f66560 $f66560 $f2080 $f1040 $f66560 $f24576 $f24576 2 4 2 130 96 64 0.125 0")
+    (cons "2ed28985114e775f 2b7dc56ecb527cb5" "FLASH_ATTN_BWD $f133120 $f49152 $f49152 $f133120 $f133120 $f2080 $f1040 $f133120 $f49152 $f49152 2 4 2 130 96 128 0.125 0")
+    (cons "eae101c0e3590a2a 4d71385a4089611d" "FLASH_ATTN_BWD $b33280 $b12288 $b12288 $b33280 $b33280 $f2080 $f1040 $f33280 $f12288 $f12288 2 4 2 130 96 32 0.125 0")
+    (cons "e378fd3fc95c350b 50a5515e09f4a8bd" "FLASH_ATTN_BWD $b66560 $b24576 $b24576 $b66560 $b66560 $f2080 $f1040 $f66560 $f24576 $f24576 2 4 2 130 96 64 0.125 0")
+    (cons "733643bd4fa4a143 e5aa1228901d9785" "FLASH_ATTN_BWD $b133120 $b49152 $b49152 $b133120 $b133120 $f2080 $f1040 $f133120 $f49152 $f49152 2 4 2 130 96 128 0.125 0")
+    (cons "f3d2ead5afd9ce0c 7d6474b26d23a787" "FLASH_ATTN_IEEE_BWD $f66560 $f24576 $f24576 $f66560 $f66560 $f2080 $f1040 $f66560 $f24576 $f24576 2 4 2 130 96 64 0.125 0")
+    (cons "f200dc999a7b7618 9e16b7a97c900651" "FLASH_ATTN_TRAIN_BWD $b131072 $b65536 $b65536 $b131072 $b131072 $f4096 $f2048 $f131072 $f65536 $f65536 2 4 2 256 256 64 0.0883 1")
+    (cons "b7587fa60dea6adc 3988d4aa02991ec7" "FLASH_ATTN_TRAIN_BWD $b131072 $b65536 $b65536 $b131072 $b131072 $f4096 $f2048 $f131072 $f65536 $f65536 2 4 2 256 256 64 0.0883 1 bshd")
+    (cons "ce41f87beb7f6c01 c5e0a3275c37faff" "FLASH_ATTN_TRAIN_BWD $b131072 $b65536 $b65536 $b131072 $b131072 $f4096 $f2048 $f131072 $f65536 $f65536 2 4 2 256 256 64 0.0883 1 accum")
+    (cons "a9953be3e78a7015 f514c5dc0c93d82b" "FLASH_ATTN_TRAIN_BWD $b131072 $b65536 $b65536 $b131072 $b131072 $f4096 $f2048 $f131072 $f65536 $f65536 2 4 2 256 256 64 0.0883 1 bshd_accum")
+    (cons "b7ab8215f40354cf df0b60ecfde0c1cf" "FLASH_ATTN_TRAIN_BWD $b153600 $b153600 $b153600 $b153600 $b153600 $f4800 $f2400 $f153600 $f153600 $f153600 2 4 4 300 300 64 0.0883 0 accum")
+    (cons "2d3bf507094aa460 ca0ade72b346d019" "FLASH_ATTN_TRAIN_BWD $b262144 $b131072 $b131072 $b262144 $b262144 $f4096 $f2048 $f262144 $f131072 $f131072 2 4 2 256 256 128 0.0883 1")
+    (cons "a0e281b7a03f0351 4a10adb5f994fcf7" "FLASH_ATTN_TRAIN_BWD $b262144 $b131072 $b131072 $b262144 $b262144 $f4096 $f2048 $f262144 $f131072 $f131072 2 4 2 256 256 128 0.0883 1 bshd")
+    (cons "59e03b4bba4e8f71 86b58effaa2daecf" "FLASH_ATTN_TRAIN_BWD $b262144 $b131072 $b131072 $b262144 $b262144 $f4096 $f2048 $f262144 $f131072 $f131072 2 4 2 256 256 128 0.0883 1 accum")
+    (cons "b32dd692be27e562 3cf8b239d752e095" "FLASH_ATTN_TRAIN_BWD $b262144 $b131072 $b131072 $b262144 $b262144 $f4096 $f2048 $f262144 $f131072 $f131072 2 4 2 256 256 128 0.0883 1 bshd_accum")
+    (cons "fcd3844ef920e530 2af279f89dcb92e3" "FLASH_ATTN_TRAIN_BWD $b307200 $b307200 $b307200 $b307200 $b307200 $f4800 $f2400 $f307200 $f307200 $f307200 2 4 4 300 300 128 0.0883 0 accum")
+    (cons "69db34b9bb7125d5 6236ee6f89e7b941" "FLASH_ATTN_FP8_FWD $u262144 $u131072 $u131072 $b262144 $f2048 2 4 2 256 256 128 0.0883 1.5 1")
+    (cons "478260367d395c65 c556ca6870b4e6f3" "FLASH_ATTN_FP8_FWD $u262144 $u131072 $u131072 $b262144 $f2048 2 4 2 256 256 128 0.0883 1.5 1 $u131072")
+    (cons "1a226d9c76c28d28 2e382d4cebc5c01f" "FLASH_ATTN_FP8_FWD $u262144 $u131072 $u131072 $b262144 $f2048 2 4 2 256 256 128 0.0883 1.5 1 0")
+    (cons "6b2c64783208be9d 7d92c6b9daccef2b" "FLASH_ATTN_FP8_FWD $u262144 $u131072 $u131072 $b262144 $f2048 2 4 2 256 256 128 0.0883 1.5 1 bshd")
+    (cons "d58c1319a02ebf18 4178b7bfb43f592f" "FLASH_ATTN_FP8_FWD $u33280 $u12288 $u12288 $b33280 $f260 1 2 2 130 48 128 0.0883 1.5 0")
+    (cons "ecfdbaf42e8ba71f ce77503377235037" "FLASH_ATTN_FP8_FWD $u16384 $u16384 $u16384 $b16384 $f128 1 2 2 64 64 128 0.0883 1.5 0 bshd")
+    (cons "b3a6ab1536d3f90c 6bdc6f2f3424c77f" "FLASH_ATTN_FP8_FWD $u262144 $u131072 $u131072 $b262144 0 2 4 2 256 256 128 0.0883 1.5 0 bshd")
+    (cons "64100e535af115e5 de19e4d0a7f070b9" "FLASH_ATTN_FP8_FWD $u262144 $u122880 $u122880 $b262144 $f2048 2 4 2 256 240 128 0.0883 1.5 0")
+    (cons "40b4ae2cd87c6d20 4971c35e0ad44057" "CUDA_BF16_GEMV $b64 $b2048 $b32 1 32 64")
+    (cons "acf46b480ed21635 c0e937107d35fb6f" "CUDA_BF16_GEMV $b256 $b2048 $b128 4 32 64")
+    (cons "40e2e5b3de334f8d 4971c35e0ad44057" "CUDA_BF16_GEMV $b72:2 $b288 $b32 1 32 9")
+    (cons "5947ee86f944a647 37cfd652820e8647" "CUDA_RMS_NORM_RESIDUAL $b1024 $b1024 0 $b256 0 $b1024 0 4 256 1e-5")
+    (cons "f3fd7923b2d26cfc 4971c35e0ad44057" "CUDA_BF16_GATE_UP_SWIGLU $b1024 $b2048 $b1024 1 32 512")
+    (cons "9292bcd2486eee16 a65217ced250d19d" "XFORM_RMSNORM_FWD $f1024 $f256 $f1024 $f4 4 256 1e-5")
+    (cons "c726de16756f49dd 845b326d1fcc96c1" "XFORM_RMSNORM_FWD $f1024 $f256 $f1024 0 4 256 1e-5")
+    (cons "493e50552d3873e2 21a08fe30c761ce7" "XFORM_RESIDUAL_RMSNORM_FWD $f1024 $f1024 0 $f256 $f1024 $f1024 $f4 4 256 1e-5")
+    (cons "adb55ef75ab90c75 39701d25892832ef" "XFORM_RESIDUAL_RMSNORM_FWD $f1024 $f1024 0 $f256 0 $f1024 0 4 256 1e-5")
+    (cons "c7d08589ec82dc3f b7c4bd9da460d2bb" "XFORM_LAYERNORM_FWD $f1024 $f1024 0 $f256 $f256 0 $f1024 4 256 1e-5")
+    (cons "4d426241fa881174 87b0a194250433dd" "XFORM_RMSNORM_BWD $f1024 $f1024 $f256 $f4 0 $f1024 0 $f256 4 256 0")
+    (cons "d1db78d4667ba4aa d6e4663219c1d88d" "XFORM_RMSNORM_BWD $f1024 $f1024 $f256 $f4 $f1024 $f1024 $f1024 0 4 256 0")
+    (cons "84b86c253e2f8dfb 83862c60b42ab595" "XFORM_RMSNORM_BWD $f1024 $f1024 $f256 $f4 0 $f1024 0 $f256 4 256 1")
+    (cons "a7f76e048cfc861e d6e4663219c1d88d" "XFORM_RMSNORM_BWD $f1024 $f1024 $f256 $f4 $f1024 $f1024 $f1024 0 4 256 1")
+    (cons "4df5c321e5c6b28c 549995a2ec159c89" "XFORM_RMSNORM_FWD $f19200 $f64 $f19200 $f300 300 64 1e-5")
+    (cons "2dffbad7d03868dc c8459a8f265e2335" "XFORM_RMSNORM_FWD $f19200 $f64 $f19200 0 300 64 1e-5")
+    (cons "d48e6dde6a577530 440c8691fe8196a7" "XFORM_RESIDUAL_RMSNORM_FWD $f19200 $f19200 0 $f64 $f19200 $f19200 $f300 300 64 1e-5")
+    (cons "a54f589a5811db17 2b5c5f99f5580bb7" "XFORM_RESIDUAL_RMSNORM_FWD $f19200 $f19200 0 $f64 0 $f19200 0 300 64 1e-5")
+    (cons "f87db6bfaebfe46c 86086e663d6f066b" "XFORM_LAYERNORM_FWD $f19200 $f19200 0 $f64 $f64 0 $f19200 300 64 1e-5")
+    (cons "b0aca5caa3fd46d0 87b0a194250433dd" "XFORM_RMSNORM_BWD $f19200 $f19200 $f64 $f300 0 $f19200 0 $f64 300 64 0")
+    (cons "d0e104648e0b22cc d6e4663219c1d88d" "XFORM_RMSNORM_BWD $f19200 $f19200 $f64 $f300 $f19200 $f19200 $f19200 0 300 64 0")
+    (cons "b4a5db793ba23f2a 83862c60b42ab595" "XFORM_RMSNORM_BWD $f19200 $f19200 $f64 $f300 0 $f19200 0 $f64 300 64 1")
+    (cons "7131c222c4ed123d d6e4663219c1d88d" "XFORM_RMSNORM_BWD $f19200 $f19200 $f64 $f300 $f19200 $f19200 $f19200 0 300 64 1")
+    (cons "5b5847d96a23d45a e7483041e0b257cd" "XFORM_RMSNORM_FWD $f4096 $f4096 $f4096 $f1 1 4096 1e-5")
+    (cons "6f84e6ff623c344e 2842716dc1c37d09" "XFORM_RMSNORM_FWD $f4096 $f4096 $f4096 0 1 4096 1e-5")
+    (cons "ebe1dac05eb86cdf cdffcc01a4c97e17" "XFORM_RESIDUAL_RMSNORM_FWD $f4096 $f4096 0 $f4096 $f4096 $f4096 $f1 1 4096 1e-5")
+    (cons "11c3600a38e2c248 dead2de2110fef33" "XFORM_RESIDUAL_RMSNORM_FWD $f4096 $f4096 0 $f4096 0 $f4096 0 1 4096 1e-5")
+    (cons "630a3bb27e646ef5 88be7f6ec15e361f" "XFORM_LAYERNORM_FWD $f4096 $f4096 0 $f4096 $f4096 0 $f4096 1 4096 1e-5")
+    (cons "4a0e2d948cc20cb4 87b0a194250433dd" "XFORM_RMSNORM_BWD $f4096 $f4096 $f4096 $f1 0 $f4096 0 $f4096 1 4096 0")
+    (cons "b7534e2379bf5452 d6e4663219c1d88d" "XFORM_RMSNORM_BWD $f4096 $f4096 $f4096 $f1 $f4096 $f4096 $f4096 0 1 4096 0")
+    (cons "f1227d052d68241e 83862c60b42ab595" "XFORM_RMSNORM_BWD $f4096 $f4096 $f4096 $f1 0 $f4096 0 $f4096 1 4096 1")
+    (cons "0bd4412af49f82c2 d6e4663219c1d88d" "XFORM_RMSNORM_BWD $f4096 $f4096 $f4096 $f1 $f4096 $f4096 $f4096 0 1 4096 1")
+    (cons "c8eec613f5ca4e72 0d5dcbbd48b2930d" "XFORM_RMSNORM_FWD $f16384 $f8192 $f16384 $f2 2 8192 1e-5")
+    (cons "d7c0f0eceaf9b9c8 ee9c6d41f211f4f9" "XFORM_RMSNORM_FWD $f16384 $f8192 $f16384 0 2 8192 1e-5")
+    (cons "ac91bc6ba5f321be 587852579f7e4a57" "XFORM_RESIDUAL_RMSNORM_FWD $f16384 $f16384 0 $f8192 $f16384 $f16384 $f2 2 8192 1e-5")
+    (cons "2f68cf41e8259a94 14f0838e4aecaaff" "XFORM_RESIDUAL_RMSNORM_FWD $f16384 $f16384 0 $f8192 0 $f16384 0 2 8192 1e-5")
+    (cons "3c66bd149e222f59 e67a325d4dc42657" "XFORM_LAYERNORM_FWD $f16384 $f16384 0 $f8192 $f8192 0 $f16384 2 8192 1e-5")
+    (cons "9a0e247f8fdc080d 87b0a194250433dd" "XFORM_RMSNORM_BWD $f16384 $f16384 $f8192 $f2 0 $f16384 0 $f8192 2 8192 0")
+    (cons "98117a4a24093740 d6e4663219c1d88d" "XFORM_RMSNORM_BWD $f16384 $f16384 $f8192 $f2 $f16384 $f16384 $f16384 0 2 8192 0")
+    (cons "fa0994ae2d835c6e 83862c60b42ab595" "XFORM_RMSNORM_BWD $f16384 $f16384 $f8192 $f2 0 $f16384 0 $f8192 2 8192 1")
+    (cons "786da96c3c67d0ef d6e4663219c1d88d" "XFORM_RMSNORM_BWD $f16384 $f16384 $f8192 $f2 $f16384 $f16384 $f16384 0 2 8192 1")
+    (cons "c127eecff6e9b823 201fe9922d9efce9" "XFORM_RMSNORM_FWD $f480 $f60 $f480 $f8 8 60 1e-5")
+    (cons "b8237a9058cbe922 69739942bfe30f2d" "XFORM_RMSNORM_FWD $f480 $f60 $f480 0 8 60 1e-5")))
+
+;; Continues cases-a.
+(def- cases-b () -> (list (pair str str))
+  (list
+    (cons "c107200d75a6e0f7 dc88feeb2ae6d1a7" "XFORM_RESIDUAL_RMSNORM_FWD $f480 $f480 0 $f60 $f480 $f480 $f8 8 60 1e-5")
+    (cons "8529aecbe5c8437b d5a2a714394f85b7" "XFORM_RESIDUAL_RMSNORM_FWD $f480 $f480 0 $f60 0 $f480 0 8 60 1e-5")
+    (cons "60b036c61a54870d dca0c02b1d7e2967" "XFORM_LAYERNORM_FWD $f480 $f480 0 $f60 $f60 0 $f480 8 60 1e-5")
+    (cons "c83e18da265d81b1 87b0a194250433dd" "XFORM_RMSNORM_BWD $f480 $f480 $f60 $f8 0 $f480 0 $f60 8 60 0")
+    (cons "94b64002f01f1d47 d6e4663219c1d88d" "XFORM_RMSNORM_BWD $f480 $f480 $f60 $f8 $f480 $f480 $f480 0 8 60 0")
+    (cons "d88750743461d1f8 83862c60b42ab595" "XFORM_RMSNORM_BWD $f480 $f480 $f60 $f8 0 $f480 0 $f60 8 60 1")
+    (cons "e08541390b18abcb d6e4663219c1d88d" "XFORM_RMSNORM_BWD $f480 $f480 $f60 $f8 $f480 $f480 $f480 0 8 60 1")
+    (cons "5aef354a718c7b20 a968b3eb039ce789" "XFORM_RMSNORM_FWD $f150 $f30 $f150 $f5 5 30 1e-5")
+    (cons "4c2bca27b95c7c7c ef315af03ed34c95" "XFORM_RMSNORM_FWD $f150 $f30 $f150 0 5 30 1e-5")
+    (cons "6e8336dae19f8180 42c0137030af78d7" "XFORM_RESIDUAL_RMSNORM_FWD $f150 $f150 0 $f30 $f150 $f150 $f5 5 30 1e-5")
+    (cons "5823b143f6924147 2e0ed099a1d0c777" "XFORM_RESIDUAL_RMSNORM_FWD $f150 $f150 0 $f30 0 $f150 0 5 30 1e-5")
+    (cons "1cd7074c96cd9734 bee601e1344ff23f" "XFORM_LAYERNORM_FWD $f150 $f150 0 $f30 $f30 0 $f150 5 30 1e-5")
+    (cons "a3733f967678478a 83862c60b42ab595" "XFORM_RMSNORM_BWD $f150 $f150 $f30 $f5 0 $f150 0 $f30 5 30 0")
+    (cons "5f94f04dab9aacce d6e4663219c1d88d" "XFORM_RMSNORM_BWD $f150 $f150 $f30 $f5 $f150 $f150 $f150 0 5 30 0")
+    (cons "d30c7208bd39f19a d6e4663219c1d88d" "XFORM_RMSNORM_BWD $f150 $f150 $f30 $f5 0 $f150 0 $f30 5 30 1")
+    (cons "df4d46186b26b070 d6e4663219c1d88d" "XFORM_RMSNORM_BWD $f150 $f150 $f30 $f5 $f150 $f150 $f150 0 5 30 1")
+    (cons "2c091b18fc150e84 87b0a194250433dd" "XFORM_RMSNORM_BWD $f300 $f300 $f60 $f5 0 $f300 0 $f60:4 5 60 0")
+    (cons "1e9ee79d3ad8fe1d e0c525ec47807a35" "XFORM_SOFTMAX_FWD $f4194304 $f4194304 4 512 1.0 0 512 0 0")
+    (cons "763f03b50f111c78 e60da93c9e53e529" "XFORM_SOFTMAX_FWD $f4194304 $f4194304 4 512 0.5 1 512 $i1 0")
+    (cons "a2107863e455426b fdeebe5cedb440df" "XFORM_SOFTMAX_BWD $f2048 $f2048 $f2048 4 512 1.0")
+    (cons "d20e8d7b77716e75 23d4aa8ee0da9233" "XFORM_XENT_FWD_BWD $f2048 $i4 $f1 $f2048 4 512 -100 1.0")
+    (cons "8e24048d905d9c63 0f140c17814ad077" "XFORM_XENT_FWD_BWD $f2048 $l4 $f1 0 4 512 -100 1.0")
+    (cons "bd2d713b3a687cf6 16d4f6935e299a9d" "XFORM_BIAS_ACT $f2048 $f512 0 $f2048 4 512 0")
+    (cons "5a7411f3ff8c4a92 e7160b1a289b4d3d" "XFORM_ACT_BWD $f2048 0 $f2048 $f2048 $f512 4 512 0 0")
+    (cons "a76cd0494ed4ca4f 16d4f6935e299a9d" "XFORM_BIAS_ACT $f2048 $f512 0 $f2048 4 512 1")
+    (cons "f12dff6ad09c47bd e7160b1a289b4d3d" "XFORM_ACT_BWD $f2048 0 $f2048 $f2048 $f512 4 512 1 0")
+    (cons "7642445b9a337fc3 16d4f6935e299a9d" "XFORM_BIAS_ACT $f2048 $f512 0 $f2048 4 512 2")
+    (cons "dcf2abcfd1d2eed0 e7160b1a289b4d3d" "XFORM_ACT_BWD $f2048 0 $f2048 $f2048 $f512 4 512 2 0")
+    (cons "fc3b74ff7f4cc77e 16d4f6935e299a9d" "XFORM_BIAS_ACT $f2048 $f512 0 $f2048 4 512 3")
+    (cons "dcf36dbe340bbf07 e7160b1a289b4d3d" "XFORM_ACT_BWD $f2048 0 $f2048 $f2048 $f512 4 512 3 0")
+    (cons "c6ab730d5abc5fd7 16d4f6935e299a9d" "XFORM_BIAS_ACT $f2048 $f512 0 $f2048 4 512 4")
+    (cons "88287b3dc5c9b28b e7160b1a289b4d3d" "XFORM_ACT_BWD $f2048 0 $f2048 $f2048 $f512 4 512 4 0")
+    (cons "61bda3c5dbed45cd 4971c35e0ad44057" "XFORM_GELU_FWD $f2048 $f512 $f2048 4 512 1")
+    (cons "311284a15cc1ffcd d36c4f8173d48ff5" "XFORM_GELU_BWD $f2048 0 $f2048 $f2048 $f512 4 512 1 1")
+    (cons "590f0b984e8b8446 16d4f6935e299a9d" "XFORM_BIAS_ACT $f2048 0 $f2048 $f2048 4 512 3")
+    (cons "1428870b8e0699ff 4971c35e0ad44057" "XFORM_SWIGLU_FWD $f4194304 $f4194304 $f4194304 4 256 512")
+    (cons "3da32fdbe15196fd 4971c35e0ad44057" "XFORM_SWIGLU_FWD $f4194304 $f4194304 $f4194304 4 1024 1024")
+    (cons "8d6db7fe8aa15b49 4971c35e0ad44057" "XFORM_SWIGLU_FWD $f4194304:8 $f4194304 $f4194304 7 33 40")
+    (cons "d2f4e7197e544f55 d36c4f8173d48ff5" "XFORM_SWIGLU_BWD $f4194304 $f4194304 $f4194304 $f4194304 $f4194304 4 512 512 512")
+    (cons "f5e5d99d05840b58 d36c4f8173d48ff5" "XFORM_SWIGLU_BWD $f4194304:8 $f4194304 $f4194304 $f4194304 $f4194304 4 33 40 48")
+    (cons "e9e0b9d824d36da6 b975b2866fbba36d" "XFORM_ROPE_FWD $f4194304 0 0 $f4194304 0 0 $f4194304 $f4194304 2 4 32 64 1 0 2048 0 2048 0 0")
+    (cons "6a66a85a693136e7 b975b2866fbba36d" "XFORM_ROPE_FWD $f4194304 0 0 $f4194304 0 0 $f4194304 $f4194304 2 4 32 64 1 0 2048 1 2048 0 0")
+    (cons "b5d4771a36a727a8 b975b2866fbba36d" "XFORM_ROPE_FWD $f4194304 0 0 $f4194304 0 0 $f4194304 $f4194304 2 4 32 64 1 1 2048 0 2048 0 0")
+    (cons "ea585706f2594cee b975b2866fbba36d" "XFORM_ROPE_FWD $f4194304 0 0 $f4194304 0 0 $f4194304 $f4194304 2 4 32 64 1 1 2048 1 2048 0 0")
+    (cons "400d81fac7a10389 b975b2866fbba36d" "XFORM_ROPE_BWD $f4194304 0 0 $f4194304 0 0 $f4194304 $f4194304 2 4 32 64 1 0 2048 0 2048 $i1 3")
+    (cons "f93faebef38f7ca2 b975b2866fbba36d" "XFORM_ROPE_FWD $f4194304 $f4194304 0 $f4194304 $f4194304 0 $f4194304 $f4194304 2 4 32 64 2 1 64 1 64 0 0")
+    (cons "6ba0d218b1913423 b975b2866fbba36d" "XFORM_ROPE_FWD $f4194304 $f4194304 $f4194304 $f4194304 $f4194304 $f4194304 $f4194304 $f4194304 2 4 32 64 3 0 2048 1 64 0 0")
+    (cons "72d4b7e7cc39df0f b975b2866fbba36d" "XFORM_ROPE_FWD $f4194304 0 0 $f4194304 0 0 0 0 2 4 32 64 0 0 2048 1 64 0 0")
+    (cons "4ae399915fb8da2c b975b2866fbba36d" "XFORM_ROPE_FWD $f4194304 0 0 $f4194304 0 0 $f4194304 $f4194304 2 4 32 6 1 1 6 1 6 0 0")
+    (cons "7df262a282aef91b 6c39f348b720b1ff" "XFORM_KV_APPEND $f4194304 0 $f4194304 $f4194304 $f4194304 $f4194304 $f4194304 0 2 4 8 4 32 64 512 1")
+    (cons "8f5e487ffb62e5f5 6c39f348b720b1ff" "XFORM_KV_APPEND $f4194304 $f4194304 $f4194304 $f4194304 $f4194304 $f4194304 $f4194304 $i1 2 4 8 4 32 64 600 1")
+    (cons "287f8e6e262386b2 6c39f348b720b1ff" "XFORM_KV_APPEND $f4194304 0 $f4194304 $f4194304 $f4194304 0 0 $i1 2 1 8 4 64 64 1024 0")
+    (cons "8b38c3ffa9b8f691 6d77f8cd58e90ebf" "XFORM_DECODE_ATTN $f4194304 $f4194304 $f4194304 $f4194304 $i1 2 64 8 4 64 128 0.125")
+    (cons "2e4091b0588b48be ee0d8929a0524a3d" "XFORM_DECODE_ATTN $f4194304 $f4194304 $f4194304 $f4194304 0 2 8 4 64 64 128 0.125")
+    (cons "063fcf2e527ea1ff d36c4f8173d48ff5" "XFORM_EMBED_FWD $f4194304 $l4096 0 $f4194304 64 256 32 256 0")
+    (cons "185e4e0c320f5ead d6e4663219c1d88d" "XFORM_EMBED_FWD $f4194304 $i4096 $f4194304 $f4194304 64 256 32 32 $i1 0 4")
+    (cons "590b922fd0901f99 d6e4663219c1d88d" "XFORM_EMBED_FWD $f4194304 $i4096 $f4194304 $f4194304 64 256 32 64 0 7 1")
+    (cons "96f59a8c68393fef d6e4663219c1d88d" "XFORM_EMBED_FWD $f4194304 $i4096 $f4194304 $f4194304 64 256 64 256 0 0 1")
+    (cons "3340f6dd4a11f7b5 9154d12603fce837" "XFORM_EMBED_BWD $f4194304 $l4096 $f4194304 64 256 32 32 0")
+    (cons "a1b9a9fac63369bf d36c4f8173d48ff5" "XFORM_EMBED_BWD $f4194304 $i4096 $f4194304 64 256 32 64 1 7")
+    (cons "cda1a032e942e047 20f0d80552e53c5f" "XFORM_EMBED_BWD $f4194304 $i4096 $f4194304 1 1 1 1 1")
+    (cons "7dd0a96a329a4b09 20f0d80552e53c5f" "XFORM_EMBED_BWD $f4194304 $i70000 $f4194304 3000 129 100 200 1")
+    (cons "52ea12fd19ff4152 047342df8fb8e1ad" "XFORM_GRAD_SUMSQ $f4194304 70000 $f8")
+    (cons "c2edf4cf0b8a8e1d 047342df8fb8e1ad" "XFORM_GRAD_SUMSQ $f70000 0 $f8")
+    (cons "06b4a50cd0fef398 5a0106a4f874a3a1" "XFORM_ADAMW $f4194304 $f4194304 $f4194304 $f4194304 0 70000 $f8 0.001 0.9 0.999 1e-8 0.01 1.0")
+    (cons "72d23f6aae4ee027 59cdc78d31fc43db" "XFORM_ADAMW $f4194304 $f4194304 $f4194304 $f4194304 $f4194304 70000 $f8 0.001 0.9 0.999 1e-8 0.01 1.0")
+    (cons "f4e05fd3a10f19e2 16d4f6935e299a9d" "XFORM_ARGMAX $f4194304 $l4 4 512 1 0 0")
+    (cons "d196782181f8e302 16d4f6935e299a9d" "XFORM_ARGMAX $f4194304 $i4096 4 500 512 $i1 -3")
+    (cons "42bebde37e23b774 c995a81eb0a02c9f" "XFORM_ARGMAX $f4194304 $i4096 1 32000 1 0 0")
+    (cons "e963001375711f82 6c095f820283910d" "XFORM_ZERO $f1024 1024")
+    (cons "5848642084fabe61 6c095f820283910d" "XFORM_ZERO $f1024+8 1000")
+    (cons "bc00848098edc198 359b4370b0b6c3ad" "XFORM_ATTN_FWD $f4194304 $f4194304 $f4194304 $f4194304 $f4194304 2 4 64 32 0.125 1")
+    (cons "aeb840920320be66 d13341454e77b9c7" "XFORM_ATTN_BWD $f4194304 $f4194304 $f4194304 $f4194304 $f4194304 $f4194304 $f4194304 $f4194304 $f4194304 $f4194304 2 4 64 32 0.125 1")
+    (cons "7280dfb692b731ed 2644a658429e8227" "XFORM_ATTN_BWD $f4194304 $f4194304 $f4194304 $f4194304 $f4194304 $f4194304 $f4194304 $f4194304 $f4194304 $f4194304 2 4 65 32 0.125 0")
+    (cons "01be58f22464a920 0f4be7debe1b57a7" "XFORM_GEMM_SWIGLU $f4194304 $f4194304 $f4194304 $f4194304 8 512 512")
+    (cons "7ea225c32157dd61 838c919c0ba5daf5" "XFORM_GEMM_SWIGLU $f4194304 $f4194304 $f4194304 $f4194304 32 512 512")
+    (cons "79c8ad2f5251d0de 315eb97cc3c59287" "XFORM_GEMM_SWIGLU $f4194304 $f4194304 $f4194304 $f4194304 1 512 512")
+    (cons "290def4ee643bcf7 ac6fbb1ac94aa80f" "XFORM_ROPE_QKV_BSHD $f4194304 $f4194304 $f4194304 $f4194304 $f4194304 $f4194304 64 8 4 64 1024 0")
+    (cons "21c2adbfd302f706 37e3c67ef84c9077" "XFORM_ROPE_QKV_BSHD $f4194304 $f4194304 $f4194304 $f4194304 $f4194304 $f4194304 7 4 1 30 200 5")
+    (cons "25057209d1408c7f 12f1266d86736221" "XFORM_RMSNORM_FWD $b1024 $f256 $b1024 $f4 4 256 1e-5")
+    (cons "114fdfea97eaf3c4 c9e477e764ff691d" "XFORM_RMSNORM_FWD $b1024 $b256 $b1024 0 4 256 1e-5")
+    (cons "9bc8e1e0be4150ef 9c98a635695a24e7" "XFORM_RESIDUAL_RMSNORM_FWD $b1024 $b1024 0 $f256 $b1024 $b1024 $f4 4 256 1e-5")
+    (cons "825bd6ac4025a456 6e00828214ff8b0b" "XFORM_RESIDUAL_RMSNORM_FWD $b1024 $b1024 0 $b256 0 $b1024 0 4 256 1e-5")
+    (cons "c42b4a77cb543768 520bff01daa6a9d7" "XFORM_LAYERNORM_FWD $b1024 $b1024 0 $f256 $f256 0 $b1024 4 256 1e-5")
+    (cons "35b893e128543cd3 87b0a194250433dd" "XFORM_RMSNORM_BWD $b1024 $b1024 $f256 $f4 0 $b1024 0 $f256 4 256 0")
+    (cons "4e889043e594de35 d6e4663219c1d88d" "XFORM_RMSNORM_BWD $b1024 $b1024 $b256 $f4 $b1024 $b1024 $b1024 0 4 256 0")
+    (cons "40358fbe6a4a29d3 83862c60b42ab595" "XFORM_RMSNORM_BWD $b1024 $b1024 $f256 $f4 0 $b1024 0 $f256 4 256 1")
+    (cons "6fe6593faf3b156d d6e4663219c1d88d" "XFORM_RMSNORM_BWD $b1024 $b1024 $b256 $f4 $b1024 $b1024 $b1024 0 4 256 1")
+    (cons "dfe9e52abd26faf5 97928433e0948d71" "XFORM_RMSNORM_FWD $b19200 $f64 $b19200 $f300 300 64 1e-5")
+    (cons "834121078a1200df d390d754259596e1" "XFORM_RMSNORM_FWD $b19200 $b64 $b19200 0 300 64 1e-5")
+    (cons "894eea4c4d088e70 170c8f55b08df9f7" "XFORM_RESIDUAL_RMSNORM_FWD $b19200 $b19200 0 $f64 $b19200 $b19200 $f300 300 64 1e-5")
+    (cons "35c246ab1b648b8d aceeed5c61238e9b" "XFORM_RESIDUAL_RMSNORM_FWD $b19200 $b19200 0 $b64 0 $b19200 0 300 64 1e-5")
+    (cons "3a3c160ebcc08c77 4da90a74aacc6a17" "XFORM_LAYERNORM_FWD $b19200 $b19200 0 $f64 $f64 0 $b19200 300 64 1e-5")
+    (cons "8ca7afa4391a68de 87b0a194250433dd" "XFORM_RMSNORM_BWD $b19200 $b19200 $f64 $f300 0 $b19200 0 $f64 300 64 0")
+    (cons "0778e8935564783f d6e4663219c1d88d" "XFORM_RMSNORM_BWD $b19200 $b19200 $b64 $f300 $b19200 $b19200 $b19200 0 300 64 0")
+    (cons "4dae2d746d5ff4de 83862c60b42ab595" "XFORM_RMSNORM_BWD $b19200 $b19200 $f64 $f300 0 $b19200 0 $f64 300 64 1")
+    (cons "789c5084e6114be4 d6e4663219c1d88d" "XFORM_RMSNORM_BWD $b19200 $b19200 $b64 $f300 $b19200 $b19200 $b19200 0 300 64 1")
+    (cons "88c14ff647438cfa efc7b3dddc8a5f2d" "XFORM_RMSNORM_FWD $b4096 $f4096 $b4096 $f1 1 4096 1e-5")
+    (cons "8aa66fd7c633300d fcf1c846711cebf1" "XFORM_RMSNORM_FWD $b4096 $b4096 $b4096 0 1 4096 1e-5")
+    (cons "b2ac31eeae65b1ab 3056659ea4701153" "XFORM_RESIDUAL_RMSNORM_FWD $b4096 $b4096 0 $f4096 $b4096 $b4096 $f1 1 4096 1e-5")
+    (cons "66e9348be822bd0b a9401d05e57402f3" "XFORM_RESIDUAL_RMSNORM_FWD $b4096 $b4096 0 $b4096 0 $b4096 0 1 4096 1e-5")
+    (cons "ed47918eba99564f 342f60b62beb4447" "XFORM_LAYERNORM_FWD $b4096 $b4096 0 $f4096 $f4096 0 $b4096 1 4096 1e-5")
+    (cons "195cf304c12feb7d 87b0a194250433dd" "XFORM_RMSNORM_BWD $b4096 $b4096 $f4096 $f1 0 $b4096 0 $f4096 1 4096 0")
+    (cons "c0f8b6208658e93f d6e4663219c1d88d" "XFORM_RMSNORM_BWD $b4096 $b4096 $b4096 $f1 $b4096 $b4096 $b4096 0 1 4096 0")
+    (cons "10ccee9eaec8cecf 83862c60b42ab595" "XFORM_RMSNORM_BWD $b4096 $b4096 $f4096 $f1 0 $b4096 0 $f4096 1 4096 1")
+    (cons "a88ec7a8966ef94c d6e4663219c1d88d" "XFORM_RMSNORM_BWD $b4096 $b4096 $b4096 $f1 $b4096 $b4096 $b4096 0 1 4096 1")
+    (cons "469a99a1cd2bd3c7 103b0593a888c3ed" "XFORM_RMSNORM_FWD $b16384 $f8192 $b16384 $f2 2 8192 1e-5")
+    (cons "c38047423aefb8c8 e133e4f70d71c1b5" "XFORM_RMSNORM_FWD $b16384 $b8192 $b16384 0 2 8192 1e-5")
+    (cons "a2420ede5d7c10fc dd76beecdb7673ef" "XFORM_RESIDUAL_RMSNORM_FWD $b16384 $b16384 0 $f8192 $b16384 $b16384 $f2 2 8192 1e-5")
+    (cons "e1c74ecd46435452 5183bb8175ea5fdf" "XFORM_RESIDUAL_RMSNORM_FWD $b16384 $b16384 0 $b8192 0 $b16384 0 2 8192 1e-5")
+    (cons "2cacb6adf05c1401 01dc3fefc7b132ab" "XFORM_LAYERNORM_FWD $b16384 $b16384 0 $f8192 $f8192 0 $b16384 2 8192 1e-5")
+    (cons "92abc2549bb8c82a 87b0a194250433dd" "XFORM_RMSNORM_BWD $b16384 $b16384 $f8192 $f2 0 $b16384 0 $f8192 2 8192 0")
+    (cons "ddd97e47510a8920 d6e4663219c1d88d" "XFORM_RMSNORM_BWD $b16384 $b16384 $b8192 $f2 $b16384 $b16384 $b16384 0 2 8192 0")
+    (cons "fd78ba8155784851 83862c60b42ab595" "XFORM_RMSNORM_BWD $b16384 $b16384 $f8192 $f2 0 $b16384 0 $f8192 2 8192 1")
+    (cons "5253934af0482013 d6e4663219c1d88d" "XFORM_RMSNORM_BWD $b16384 $b16384 $b8192 $f2 $b16384 $b16384 $b16384 0 2 8192 1")))
+
+;; Continues cases-b.
+(def- cases-c () -> (list (pair str str))
+  (list
+    (cons "f22e341ae9735dbd d7b5762570ffba41" "XFORM_RMSNORM_FWD $b480 $f60 $b480 $f8 8 60 1e-5")
+    (cons "a2516c692ae66627 af8678046641e691" "XFORM_RMSNORM_FWD $b480 $b60 $b480 0 8 60 1e-5")
+    (cons "fa02bdfc49e32749 b24db7e883d7643b" "XFORM_RESIDUAL_RMSNORM_FWD $b480 $b480 0 $f60 $b480 $b480 $f8 8 60 1e-5")
+    (cons "42a31ecfaac5bfdc 9a8ab94969c500af" "XFORM_RESIDUAL_RMSNORM_FWD $b480 $b480 0 $b60 0 $b480 0 8 60 1e-5")
+    (cons "77a0c01b2f805f13 b2f3c7ed2c7582f3" "XFORM_LAYERNORM_FWD $b480 $b480 0 $f60 $f60 0 $b480 8 60 1e-5")
+    (cons "3181f93faa2e0d20 87b0a194250433dd" "XFORM_RMSNORM_BWD $b480 $b480 $f60 $f8 0 $b480 0 $f60 8 60 0")
+    (cons "9a897e400e23f162 d6e4663219c1d88d" "XFORM_RMSNORM_BWD $b480 $b480 $b60 $f8 $b480 $b480 $b480 0 8 60 0")
+    (cons "d88d2c7604008ce7 83862c60b42ab595" "XFORM_RMSNORM_BWD $b480 $b480 $f60 $f8 0 $b480 0 $f60 8 60 1")
+    (cons "59d50e17a29a950e d6e4663219c1d88d" "XFORM_RMSNORM_BWD $b480 $b480 $b60 $f8 $b480 $b480 $b480 0 8 60 1")
+    (cons "7e145f5482c3c468 405aeb2eac546bbd" "XFORM_RMSNORM_FWD $b150 $f30 $b150 $f5 5 30 1e-5")
+    (cons "bb8f39f0321e56cd f4afe660104c1e39" "XFORM_RMSNORM_FWD $b150 $b30 $b150 0 5 30 1e-5")
+    (cons "c2e655743acbff75 f73ca30eece12297" "XFORM_RESIDUAL_RMSNORM_FWD $b150 $b150 0 $f30 $b150 $b150 $f5 5 30 1e-5")
+    (cons "17f695c21433230d d87dc0375d8863d7" "XFORM_RESIDUAL_RMSNORM_FWD $b150 $b150 0 $b30 0 $b150 0 5 30 1e-5")
+    (cons "600cdbbc99eacc1a 40ac9e86fe17db7b" "XFORM_LAYERNORM_FWD $b150 $b150 0 $f30 $f30 0 $b150 5 30 1e-5")
+    (cons "c6ca709650f610cb 83862c60b42ab595" "XFORM_RMSNORM_BWD $b150 $b150 $f30 $f5 0 $b150 0 $f30 5 30 0")
+    (cons "31bf561906dece0a d6e4663219c1d88d" "XFORM_RMSNORM_BWD $b150 $b150 $b30 $f5 $b150 $b150 $b150 0 5 30 0")
+    (cons "6ff9e2381cccfbc6 d6e4663219c1d88d" "XFORM_RMSNORM_BWD $b150 $b150 $f30 $f5 0 $b150 0 $f30 5 30 1")
+    (cons "70532545344206f9 d6e4663219c1d88d" "XFORM_RMSNORM_BWD $b150 $b150 $b30 $f5 $b150 $b150 $b150 0 5 30 1")
+    (cons "0eb24a468e60d9a2 87b0a194250433dd" "XFORM_RMSNORM_BWD $b300 $b300 $f60 $f5 0 $b300 0 $f60:4 5 60 0")
+    (cons "b6ca3fa910b3bcdd d33cda2679f13495" "XFORM_SOFTMAX_FWD $b4194304 $b4194304 4 512 1.0 0 512 0 0")
+    (cons "e91d844384e6fbca 9bc4ec6b21743245" "XFORM_SOFTMAX_FWD $b4194304 $b4194304 4 512 0.5 1 512 $i1 0")
+    (cons "977c687a68a87d3f ea57ada821f45aa7" "XFORM_SOFTMAX_BWD $b2048 $b2048 $b2048 4 512 1.0")
+    (cons "3b7f67adc2f005e0 6ae7d5220c0b6cd7" "XFORM_XENT_FWD_BWD $b2048 $i4 $f1 $b2048 4 512 -100 1.0")
+    (cons "8f5c922e26427cba 5a47964ead5b96bf" "XFORM_XENT_FWD_BWD $b2048 $l4 $f1 0 4 512 -100 1.0")
+    (cons "ffce374b824ab0a1 16d4f6935e299a9d" "XFORM_BIAS_ACT $b2048 $b512 0 $b2048 4 512 0")
+    (cons "d5c67176a796b3bd e7160b1a289b4d3d" "XFORM_ACT_BWD $b2048 0 $b2048 $b2048 $f512 4 512 0 0")
+    (cons "e0141d8de9bb8685 16d4f6935e299a9d" "XFORM_BIAS_ACT $b2048 $b512 0 $b2048 4 512 1")
+    (cons "60fc2a7484997c78 e7160b1a289b4d3d" "XFORM_ACT_BWD $b2048 0 $b2048 $b2048 $f512 4 512 1 0")
+    (cons "41b3a027d3d3cd24 16d4f6935e299a9d" "XFORM_BIAS_ACT $b2048 $b512 0 $b2048 4 512 2")
+    (cons "44c2f5c5ba0e2726 e7160b1a289b4d3d" "XFORM_ACT_BWD $b2048 0 $b2048 $b2048 $f512 4 512 2 0")
+    (cons "3f88b96176392c62 16d4f6935e299a9d" "XFORM_BIAS_ACT $b2048 $b512 0 $b2048 4 512 3")
+    (cons "55d5f9e48532c049 e7160b1a289b4d3d" "XFORM_ACT_BWD $b2048 0 $b2048 $b2048 $f512 4 512 3 0")
+    (cons "9b418c9ae99a325a 16d4f6935e299a9d" "XFORM_BIAS_ACT $b2048 $b512 0 $b2048 4 512 4")
+    (cons "0d744fc73101c82a e7160b1a289b4d3d" "XFORM_ACT_BWD $b2048 0 $b2048 $b2048 $f512 4 512 4 0")
+    (cons "5674b4ee3acbb4b7 4971c35e0ad44057" "XFORM_GELU_FWD $b2048 $b512 $b2048 4 512 1")
+    (cons "c073fca0a9c52479 d36c4f8173d48ff5" "XFORM_GELU_BWD $b2048 0 $b2048 $b2048 $f512 4 512 1 1")
+    (cons "1a14851532213068 16d4f6935e299a9d" "XFORM_BIAS_ACT $b2048 0 $b2048 $b2048 4 512 3")
+    (cons "01ec32de450c48fd 4971c35e0ad44057" "XFORM_SWIGLU_FWD $b4194304 $b4194304 $b4194304 4 256 512")
+    (cons "26401c4dce0b8a56 4971c35e0ad44057" "XFORM_SWIGLU_FWD $b4194304 $b4194304 $b4194304 4 1024 1024")
+    (cons "f0652ac70c55f5d8 4971c35e0ad44057" "XFORM_SWIGLU_FWD $b4194304:8 $b4194304 $b4194304 7 33 40")
+    (cons "addf8c200561cb64 d36c4f8173d48ff5" "XFORM_SWIGLU_BWD $b4194304 $b4194304 $b4194304 $b4194304 $b4194304 4 512 512 512")
+    (cons "a6ff7f401bcf6ee4 d36c4f8173d48ff5" "XFORM_SWIGLU_BWD $b4194304:8 $b4194304 $b4194304 $b4194304 $b4194304 4 33 40 48")
+    (cons "d33521812fe2aa2d b975b2866fbba36d" "XFORM_ROPE_FWD $b4194304 0 0 $b4194304 0 0 $f4194304 $f4194304 2 4 32 64 1 0 2048 0 2048 0 0")
+    (cons "2a7098ab5577ea80 b975b2866fbba36d" "XFORM_ROPE_FWD $b4194304 0 0 $b4194304 0 0 $f4194304 $f4194304 2 4 32 64 1 0 2048 1 2048 0 0")
+    (cons "f93a11753e1c15bc b975b2866fbba36d" "XFORM_ROPE_FWD $b4194304 0 0 $b4194304 0 0 $f4194304 $f4194304 2 4 32 64 1 1 2048 0 2048 0 0")
+    (cons "5d0c334c4df8c694 b975b2866fbba36d" "XFORM_ROPE_FWD $b4194304 0 0 $b4194304 0 0 $f4194304 $f4194304 2 4 32 64 1 1 2048 1 2048 0 0")
+    (cons "5a1903a9043dcfae b975b2866fbba36d" "XFORM_ROPE_BWD $b4194304 0 0 $b4194304 0 0 $f4194304 $f4194304 2 4 32 64 1 0 2048 0 2048 $i1 3")
+    (cons "534239e07b5801b0 b975b2866fbba36d" "XFORM_ROPE_FWD $b4194304 $b4194304 0 $b4194304 $b4194304 0 $f4194304 $f4194304 2 4 32 64 2 1 64 1 64 0 0")
+    (cons "2a98020ebd1ae19d b975b2866fbba36d" "XFORM_ROPE_FWD $b4194304 $b4194304 $b4194304 $b4194304 $b4194304 $b4194304 $f4194304 $f4194304 2 4 32 64 3 0 2048 1 64 0 0")
+    (cons "fe2ff2d80a24d919 b975b2866fbba36d" "XFORM_ROPE_FWD $b4194304 0 0 $b4194304 0 0 0 0 2 4 32 64 0 0 2048 1 64 0 0")
+    (cons "5776794ebc5663b1 b975b2866fbba36d" "XFORM_ROPE_FWD $b4194304 0 0 $b4194304 0 0 $f4194304 $f4194304 2 4 32 6 1 1 6 1 6 0 0")
+    (cons "6043fdb4f85693c5 6c39f348b720b1ff" "XFORM_KV_APPEND $b4194304 0 $b4194304 $b4194304 $b4194304 $f4194304 $f4194304 0 2 4 8 4 32 64 512 1")
+    (cons "58bec36bd23a0bf4 6c39f348b720b1ff" "XFORM_KV_APPEND $b4194304 $b4194304 $b4194304 $b4194304 $b4194304 $f4194304 $f4194304 $i1 2 4 8 4 32 64 600 1")
+    (cons "77f04466852e844f 6c39f348b720b1ff" "XFORM_KV_APPEND $b4194304 0 $b4194304 $b4194304 $b4194304 0 0 $i1 2 1 8 4 64 64 1024 0")
+    (cons "dedc396c983c682c 7633701810a122af" "XFORM_DECODE_ATTN $b4194304 $b4194304 $b4194304 $b4194304 $i1 2 64 8 4 64 128 0.125")
+    (cons "536d891edcf20009 ee0d8929a0524a3d" "XFORM_DECODE_ATTN $b4194304 $b4194304 $b4194304 $b4194304 0 2 8 4 64 64 128 0.125")
+    (cons "c08b3c5e59d64bc8 d36c4f8173d48ff5" "XFORM_EMBED_FWD $b4194304 $l4096 0 $b4194304 64 256 32 256 0")
+    (cons "7f48efcc0e39d0c0 d6e4663219c1d88d" "XFORM_EMBED_FWD $b4194304 $i4096 $b4194304 $b4194304 64 256 32 32 $i1 0 4")
+    (cons "087c48c151f87c79 d6e4663219c1d88d" "XFORM_EMBED_FWD $b4194304 $i4096 $b4194304 $b4194304 64 256 32 64 0 7 1")
+    (cons "93bcfce3515d9be1 d6e4663219c1d88d" "XFORM_EMBED_FWD $b4194304 $i4096 $b4194304 $b4194304 64 256 64 256 0 0 1")
+    (cons "a45a012c4d4d4ef9 9154d12603fce837" "XFORM_EMBED_BWD $b4194304 $l4096 $f4194304 64 256 32 32 0")
+    (cons "c9d25b48e76dee59 d36c4f8173d48ff5" "XFORM_EMBED_BWD $b4194304 $i4096 $f4194304 64 256 32 64 1 7")
+    (cons "43a8303e9f324a0a 20f0d80552e53c5f" "XFORM_EMBED_BWD $b4194304 $i4096 $f4194304 1 1 1 1 1")
+    (cons "186d080b0afcb616 20f0d80552e53c5f" "XFORM_EMBED_BWD $b4194304 $i70000 $f4194304 3000 129 100 200 1")
+    (cons "cf331227ee2ab9a7 8588c899d5abc497" "XFORM_GRAD_SUMSQ $b4194304 70000 $f8")
+    (cons "a9a3b0953ab4b7c3 047342df8fb8e1ad" "XFORM_GRAD_SUMSQ $f70000 0 $f8")
+    (cons "79965cbac5340b45 17e2b906e8d2f19d" "XFORM_ADAMW $f4194304 $f4194304 $f4194304 $f4194304 0 70000 $f8 0.001 0.9 0.999 1e-8 0.01 1.0")
+    (cons "b5c5bbbb0644a9a6 e024b9672fe014a1" "XFORM_ADAMW $f4194304 $f4194304 $f4194304 $f4194304 $b4194304 70000 $f8 0.001 0.9 0.999 1e-8 0.01 1.0")
+    (cons "15bc9f117e61a201 16d4f6935e299a9d" "XFORM_ARGMAX $b4194304 $l4 4 512 1 0 0")
+    (cons "8a3d5d4c429a9eff 16d4f6935e299a9d" "XFORM_ARGMAX $b4194304 $i4096 4 500 512 $i1 -3")
+    (cons "97b8d76bcfc02503 c995a81eb0a02c9f" "XFORM_ARGMAX $b4194304 $i4096 1 32000 1 0 0")
+    (cons "5727dc983f7f5c70 6c095f820283910d" "XFORM_ZERO $b1024 1024")
+    (cons "2c8e96dac047aa8b 6c095f820283910d" "XFORM_ZERO $b1024+8 1000")
+    (cons "7c8981ead999b66e 157574ab6b39ae3d" "XFORM_ATTN_FWD $b4194304 $b4194304 $b4194304 $b4194304 $f4194304 2 4 64 32 0.125 1")
+    (cons "0cd993a3a394aa38 82d1d238f77c64ab" "XFORM_ATTN_BWD $b4194304 $b4194304 $b4194304 $b4194304 $b4194304 $f4194304 $f4194304 $b4194304 $b4194304 $b4194304 2 4 64 32 0.125 1")
+    (cons "09b5b144f20d5162 0e1dacbeeb581667" "XFORM_ATTN_BWD $b4194304 $b4194304 $b4194304 $b4194304 $b4194304 $f4194304 $f4194304 $b4194304 $b4194304 $b4194304 2 4 65 32 0.125 0")
+    (cons "16ce0ad155eb6482 c995a81eb0a02c9f" "XFORM_GEMM_SWIGLU $b4194304 $b4194304 $b4194304 $b4194304 8 512 512")
+    (cons "539360a7ef58adee 61f3123af4fb31bd" "XFORM_GEMM_SWIGLU $b4194304 $b4194304 $b4194304 $b4194304 32 512 512")
+    (cons "4ca6bd00be36f1c3 cf58746c2dfcfa25" "XFORM_GEMM_SWIGLU $b4194304 $b4194304 $b4194304 $b4194304 1 512 512")
+    (cons "e23de3408f36bf3b 37e3c67ef84c9077" "XFORM_ROPE_QKV_BSHD $b4194304 $b4194304 $b4194304 $b4194304 $f4194304 $f4194304 64 8 4 64 1024 0")
+    (cons "020956da12c93ce4 ac6fbb1ac94aa80f" "XFORM_ROPE_QKV_BSHD $b4194304 $b4194304 $b4194304 $b4194304 $f4194304 $f4194304 7 4 1 30 200 5")
+    (cons "777077f6e3c66a29 2555215e97ec3d87" "XFORM_POS_ADVANCE $i1 3")
+    (cons "ca99cdbfb01e1eba b9973041df137f45" "XFORM_POS_ADVANCE $l1 -3")
+    (cons "2b226b847b9a0ce0 2555215e97ec3d87" "XFORM_POS_SET $i1 5")
+    (cons "853de9567e74a886 e4418586b19a2e6f" "XFORM_OPT_BEGIN $f8 1.0 0.9 0.999")
+    (cons "c2b9bda23c2f64ee 047342df8fb8e1ad" "XFORM_CAST $f70000 $b70000 70000")
+    (cons "0b8951c789a69cfa 047342df8fb8e1ad" "XFORM_CAST $b70000 $f70000 70000")
+    (cons "f000f874551970b4 047342df8fb8e1ad" "XFORM_CAST $f64 $f64 64")
+    (cons "28785119e6aeb507 b9973041df137f45" "XFORM_ZERO $u1000 999")
+    (cons "05576b79a28d80fc 6c095f820283910d" "XFORM_ZERO $i1000 999")
+    (cons "7410b8ec1ab12d9b b9973041df137f45" "XFORM_ZERO $f0 0")
+    (cons "7483dda5c3859ff7 03b5459ea3dbb795" "XFORM_STATIC_WEIGHTS 1")
+    (cons "1dbd0ba3b50f57e4 80371aa0a172d24f" "XFORM_STATIC_WEIGHTS 0")
+    (cons "95bd09ce677aba1c 80371aa0a172d24f" "XFORM_NOPE 1")
+    (cons "245ff1547c2857fd c229c16843e051ad" "XFORM_GEMM $f4096 $f262144 $f4096 1 8 512 512 0 1 512 512 512 4096 262144 4096 1 0")
+    (cons "e8d566a7650da2f8 1548974370bdd865" "XFORM_GEMM $f512 $f262144 $f512 1 1 512 512 0 1 512 512 512 512 262144 512 1 0")
+    (cons "07156c2b7b8d68ec c50ac77243cd6169" "XFORM_GEMM $f8192 $f12288 $f6144 1 64 96 128 0 0 128 96 96 8192 12288 6144 1 0")
+    (cons "4f0ead79610311b8 f77f93272608becb" "XFORM_GEMM $f1536 $f2304 $f1152 3 16 24 32 1 0 16 24 24 512 768 384 1 0")
+    (cons "413e719ec0542d69 3ae629a038b5e179" "XFORM_GEMM $f1280 $f768 $f960 1 40 24 32 0 1 32 32 24 1280 768 960 0.5 1 ieee")
+    (cons "70e0f9331bb1c084 4eac7c0ba1e65e99" "XFORM_GEMM $f1024 $f1536 $f768 2 16 24 32 1 1 16 32 24 512 768 384 1 0 ieee")
+    (cons "a0809bee04934b17 a1e8737672373627" "XFORM_GEMM $f1048576 $f262144 $f1048576 1 2048 512 512 0 1 512 512 512 1048576 262144 1048576 1 0")
+    (cons "e1b7b3e18bc838d0 bfe3f2eb1c608135" "XFORM_GEMM $b4096 $b262144 $b4096 1 8 512 512 0 1 512 512 512 4096 262144 4096 1 0")
+    (cons "e58bc66d01e3bcf7 f890850318c769b5" "XFORM_GEMM $b512 $b262144 $b512 1 1 512 512 0 1 512 512 512 512 262144 512 1 0")
+    (cons "16df0ec6d249342c f8f0ed173654a567" "XFORM_GEMM $b8192 $b12288 $b6144 1 64 96 128 0 0 128 96 96 8192 12288 6144 1 0")
+    (cons "35285fa86985da4c 567a2fb73861595b" "XFORM_GEMM $b1536 $b2304 $b1152 3 16 24 32 1 0 16 24 24 512 768 384 1 0")
+    (cons "1ff5e034d372be3c ba3f2f46463f6915" "XFORM_GEMM $b1280 $b768 $b960 1 40 24 32 0 1 32 32 24 1280 768 960 0.5 1 ieee")
+    (cons "5dfc20b23978b021 c8aa4575cbe9d549" "XFORM_GEMM $b1024 $b1536 $b768 2 16 24 32 1 1 16 32 24 512 768 384 1 0 ieee")
+    (cons "930821467fb04af6 254bd3d191a84737" "XFORM_GEMM $b1048576 $b262144 $b1048576 1 2048 512 512 0 1 512 512 512 1048576 262144 1048576 1 0")
+    (cons "bab7ef6bfb34cbd2 5a37901895634705" "XFORM_GEMM $b4096 $b262144 $f4096 1 8 512 512 0 1 512 512 512 4096 262144 4096 1 0")
+    (cons "c22c2d61d35e8839 13142596806d139f" "XFORM_GEMM $b512 $b262144 $f512 1 1 512 512 0 1 512 512 512 512 262144 512 1 0")
+    (cons "b3811455893f16c5 3bfd38c812db6b67" "XFORM_GEMM $b8192 $b12288 $f6144 1 64 96 128 0 0 128 96 96 8192 12288 6144 1 0")
+    (cons "0906bea6f61b2ed3 32dd15e178db2867" "XFORM_GEMM $b1536 $b2304 $f1152 3 16 24 32 1 0 16 24 24 512 768 384 1 0")
+    (cons "f9170716bf81b7b1 93fccc0aefdced5d" "XFORM_GEMM $b1280 $b768 $f960 1 40 24 32 0 1 32 32 24 1280 768 960 0.5 1 ieee")
+    (cons "736903954ec9a081 389fddc2a6cc4b11" "XFORM_GEMM $b1024 $b1536 $f768 2 16 24 32 1 1 16 32 24 512 768 384 1 0 ieee")
+    (cons "1cac2b5788f284ee e5ba71d0367bc907" "XFORM_GEMM $b1048576 $b262144 $f1048576 1 2048 512 512 0 1 512 512 512 1048576 262144 1048576 1 0")))
+
+;; Quotes each request as one C array element.
+(def- case-lines ((cs (list (pair str str))) (acc (list str))) -> (list str)
+  (if (null cs) (reverse acc) (case-lines (cdr cs) (cons (cat "  \"" (cdr (car cs)) "\",") acc))))
+
+;; Renders the requests as a C array.
+(def- case-array ((cs (list (pair str str)))) -> str
+  (cat "static const char *const k_cases[] = {\n" (string-join (case-lines cs nil) "\n") "\n};\n"))
+
+;; Compares digests in case order and names every mismatch. The harness prints the digest of errno and the FP exception flags
+;; only where the compiler preserves them. Returns the number of mismatches.
+(def- compare! ((cs (list (pair str str))) (got (list str)) (i i64) (bad i64)) -> i64 !io
+  (cond
+    ((null cs) (if (null got) bad (fx+ bad 1)))
+    ((null got) (print (cat "missing digest for case " (str i))) (fx+ bad 1))
+    ((or (equal (car (car cs)) (s/trim (car got)))
+         (and (fx= (len (s/trim (car got))) 16) (s/starts-with (car (car cs)) (s/trim (car got)))))
+     (compare! (cdr cs) (cdr got) (fx+ i 1) bad))
+    (t (print (cat "trace differs, case " (str i) ": " (cdr (car cs)) " got " (car got) " want " (car (car cs))))
+       (compare! (cdr cs) (cdr got) (fx+ i 1) (fx+ bad 1)))))
+
+;; Builds src with cc and flags, and returns the path of the result.
+(def- build! ((cc str) (dir str) (name str) (src str) (flags (list str)) (ov (list str))) -> str (!io !exec)
+  (let* ((bin (sh/path-join dir name))
+         (r (sh/exec-cmd (append (append (list cc "-std=c11" "-g" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror") flags)
+                                 (append (list "-I." "-Iext/ml" src) (append ov (list "-rdynamic" "-pthread" "-ldl" "-lm" "-o" bin)))) "")))
+    (check! (cat "build " name ": " (at r 2)) (fx= (at r 0) 0))
+    bin))
+
+;; Runs a harness binary over every case and checks the digests. The first one covers start-up.
+(def- check-digests! ((bin str) (label str) (libs (list str)) (cs (list (pair str str)))) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (append (list bin "400" "-1") libs) "")))
+    (check! (cat label " run failed: " (at r 2)) (fx= (at r 0) 0))
+    (check! (cat label " trace digests differ")
+            (fx= (compare! (cons (cons "115c69a068725d0f" "start-up") cs) (s/split-lines (s/trim (at r 1))) -1 0) 0))
+    (print (cat "[OK] " label ": start-up and " (str (len cs)) " requests match the C reference traces"))))
+
+;; Emits the Hopper PTX and builds its leaf object in dir. Returns the compile and link flags.
+(def- hopper-flags! ((dir str)) -> (list str) (!io !fs !fs-ro !exec)
+  (let ((obj (sh/path-join dir "rt_hopper_soc_leaves.o")))
+    (check! "Hopper kernel pack"
+            (and (ch/run-step! "emit Hopper PTX"
+                               (list (find-tool "alien-run") "--lib-dir" "lib" "ext/ml/hopper/emit_hopper_soc_ptx.aln"
+                                     "--emit-c" (sh/path-join dir "rt_cuda_hopper_soc_ptx.c")))
+                 (ch/run-step! "compile Hopper leaves"
+                               (list (find-tool "alien") "--target" (ch/host-target) "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi"
+                                     "--verify-ir" "--lib-dir" "lib" "--out-obj" obj "--file" "ext/ml/kernels/rt_hopper_soc_leaves.aln"))))
+    (list "-DALIEN_ML_WITH_HOPPER_SOC" "-DRT_HSOC_HAVE_GENERATED_PTX" "ext/ml/rt_cuda_hopper_soc.c" obj)))
+
+;; The C raises one FP flag less or more depending on the optimization level, so the host build keeps the -O2 of the digests.
+;; Checks the traces under the host compiler and, unless quick is true, Clang trapping UBSan and Valgrind.
+(def- run-all! ((dir str) (cc str) (quick bool)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((pdir (sh/realpath dir))
+         (cs (append (cases-a) (append (cases-b) (cases-c))))
+         (ov (rb/emit-ptx-overlays-into "." pdir "ptx"))
+         (_ov (check! (cat "emit PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok)))
+         (rt (append (hopper-flags! pdir) (cdr ov)))
+         (src (sh/path-join pdir "trace.c"))
+         (_w (write-file src (cat (driver-src) "\n" (requests-src) "\n" (runner-src) "\n" (case-array cs) (main-src) "\n")))
+         (fsrc (sh/path-join pdir "fk.c"))
+         (_f (write-file fsrc (cat (fake-driver-src) "\n")))
+         (libs (list (build! cc pdir "fk.so" fsrc (list "-shared" "-fPIC") nil)
+                     (build! cc pdir "fk2.so" fsrc (list "-shared" "-fPIC" "-DNO_RELEASE") nil)))
+         (bin (build! cc pdir "trace" src (list "-O2") rt))
+         (clang (if quick nil (sh/which "clang")))
+         (vg (if quick nil (sh/which "valgrind"))))
+    (check-digests! bin "host compiler" libs cs)
+    (cond
+      (quick nil)
+      ((stringp clang)
+       (check-digests! (build! clang pdir "trace-ubsan" src (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") rt)
+                       "Clang trapping UBSan" libs cs))
+      (t (print "[SKIP] Clang trapping UBSan FlashAttention and XFORM trace: clang not found")))
+    (cond
+      (quick nil)
+      ((stringp vg)
+       (let ((r (sh/exec-cmd (list vg "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" bin "12") "")))
+         (check! (cat "Valgrind: " (at r 2)) (fx= (at r 0) 0))
+         (print "[OK] Valgrind Memcheck: 0 errors, 0 leaks")))
+      (t (print "[SKIP] Valgrind FlashAttention and XFORM trace: valgrind not found")))
+    t))
+
+;; Entrypoint. "--quick" checks every trace, but only under the host compiler.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((quick (equal (cdr (sys-argv)) (list "--quick")))
+        (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))))
+    (if (null cc)
+      (progn (print "[SKIP] FlashAttention and XFORM trace: C compiler not found") (print "M18_FLASH_XFORM_TRACE_SKIPPED") 0)
+      (let* ((dir (sh/mktemp-dir "m18_flash_xform_trace_"))
+             (_d (check! "mktemp-dir failed" (stringp dir)))
+             (r (xa-try (lambda () -> bool (run-all! (str dir) (str cc) quick)))))
+        (sh/rm-rf (str dir))
+        (if (eq (at r 0) 'ok)
+          (progn (print "M18_FLASH_XFORM_TRACE_OK") 0)
+          (progn (print-err (str (at r 1))) 1))))))

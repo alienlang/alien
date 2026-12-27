@@ -914,7 +914,7 @@
               (fx= n-seen (len all-objs)))
         t))))
 
-;; Verifies a plain-C standalone build of ext/ml/alien_ml_rt.c (no PTX or W2 leaf flags) boots `--backend cpu` cleanly,
+;; Verifies a plain-C standalone build of ext/ml/alien_ml_rt.c (no PTX) boots `--backend cpu` cleanly,
 ;; and verifies space-containing output directories survive rb/w2-leaf-flags without whitespace splitting.
 (def- run-standalone-and-space-tests! ((tmp str) (cc str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((sdir (sh/path-join tmp "space dir"))
@@ -922,6 +922,7 @@
          (flags (rtbuild/w2-leaf-flags "." sdir))
          (objs (pick-dot-o flags nil))
          (w2b1 (rtbuild/emit-ptx-overlays-into "." tmp "w2b1"))
+         (w2d (rtbuild/emit-ptx-overlays-into "." tmp "w2d"))
          (w5a (rtbuild/emit-ptx-overlays-into "." tmp "w5a"))
          (w3 (rtbuild/emit-ptx-overlays-into "." tmp "w3"))
          (w1b (rtbuild/emit-ptx-overlays-into "." tmp "w1b"))
@@ -992,12 +993,12 @@
                       (s/starts-with (cdr rcpu) (dir-prefix (cdr rroot)))
                       (s/ends-with (cdr rcpu) "/rt_ops_plan_leaves.o")))))
     (audit-leaf-objs-link-and-syms! tmp cc objs)
-    (chk! "w2b1+w5a+w3+w1b+w7a+w7b+w7c+w9b+w9a+w6-plan+w7-cpufused+w7-cuda-ops+w7rt+w7-tbe-ann+w9c+w8b+w8a+w8c+c9e+w9d+w8f+w8e+w7dl+w10+c7b+w8d+w11+w10a+w10b+w10c+w10d+c7a+c8b leaves for standalone cpu daemon"
-          (and (eq (car w2b1) 'ok) (eq (car w5a) 'ok) (eq (car w3) 'ok) (eq (car w1b) 'ok) (eq (car w7a) 'ok) (eq (car w7b) 'ok) (eq (car w7c) 'ok) (eq (car w9b) 'ok) (eq (car w9a) 'ok) (eq (car w6p) 'ok) (eq (car w7cf) 'ok) (eq (car w7co) 'ok) (eq (car w7rt) 'ok) (eq (car w7ta) 'ok) (eq (car w9c) 'ok) (eq (car w8b) 'ok) (eq (car w8a) 'ok) (eq (car w8c) 'ok) (eq (car c9e) 'ok) (eq (car w9d) 'ok) (eq (car w8f) 'ok) (eq (car w8e) 'ok) (eq (car w7dl) 'ok) (eq (car w10) 'ok) (eq (car c7b) 'ok) (eq (car w8d) 'ok) (eq (car w11) 'ok) (eq (car w10a) 'ok) (eq (car w10b) 'ok) (eq (car w10c) 'ok) (eq (car w10d) 'ok) (eq (car c7a) 'ok) (eq (car c8b) 'ok)))
+    (chk! "w2b1+w2d+w5a+w3+w1b+w7a+w7b+w7c+w9b+w9a+w6-plan+w7-cpufused+w7-cuda-ops+w7rt+w7-tbe-ann+w9c+w8b+w8a+w8c+c9e+w9d+w8f+w8e+w7dl+w10+c7b+w8d+w11+w10a+w10b+w10c+w10d+c7a+c8b leaves for standalone cpu daemon"
+          (and (eq (car w2b1) 'ok) (eq (car w2d) 'ok) (eq (car w5a) 'ok) (eq (car w3) 'ok) (eq (car w1b) 'ok) (eq (car w7a) 'ok) (eq (car w7b) 'ok) (eq (car w7c) 'ok) (eq (car w9b) 'ok) (eq (car w9a) 'ok) (eq (car w6p) 'ok) (eq (car w7cf) 'ok) (eq (car w7co) 'ok) (eq (car w7rt) 'ok) (eq (car w7ta) 'ok) (eq (car w9c) 'ok) (eq (car w8b) 'ok) (eq (car w8a) 'ok) (eq (car w8c) 'ok) (eq (car c9e) 'ok) (eq (car w9d) 'ok) (eq (car w8f) 'ok) (eq (car w8e) 'ok) (eq (car w7dl) 'ok) (eq (car w10) 'ok) (eq (car c7b) 'ok) (eq (car w8d) 'ok) (eq (car w11) 'ok) (eq (car w10a) 'ok) (eq (car w10b) 'ok) (eq (car w10c) 'ok) (eq (car w10d) 'ok) (eq (car c7a) 'ok) (eq (car c8b) 'ok)))
     (let* ((cpu-exe (sh/path-join tmp "alien_ml_rt_plain_cpu"))
            (cr (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
                                           "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c")
-                                    (append (cdr w2b1)
+                                    (append (append (cdr w2b1) (cdr w2d))
                                             (append (cdr w5a) (append (cdr w3) (append (cdr w1b) (append (cdr w7a) (append (cdr w7b) (append (cdr w7c) (append (cdr w9b) (append (cdr w9a) (append (cdr w6p) (append (cdr w7cf) (append (cdr w7co) (append (cdr w7rt) (append (cdr w7ta) (append (cdr w9c) (append (cdr w8b) (append (cdr w8a) (append (cdr w8c) (cdr c9e) (append (cdr w9d) (append (cdr w8f) (append (cdr w8e) (append (cdr w7dl) (append (append (cdr w10) (append (cdr c7b) (append (cdr w8d) (cdr w11) (cdr w10a) (cdr w10b) (cdr w10c) (cdr w10d) (cdr c7a) (cdr c8b)))) (list "-o" cpu-exe "-pthread" "-ldl" "-lm"))))))))))))))))))))))))) ""))
            (_c (chk! (cat "plain-C standalone alien_ml_rt.c build failed: " (at cr 2)) (fx= (at cr 0) 0)))
            (probe (sh/exec-cmd

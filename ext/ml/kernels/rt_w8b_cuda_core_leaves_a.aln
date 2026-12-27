@@ -998,17 +998,17 @@
 (def xa-w8b-ck-kslot-a-src ()
   '(
     ;; Op 0: populates CkHtDesc (160 B) from ABI-pinned RtKernel constants + io[0]=slot, io[1]=ht_used.
-    ;; Op 1: populates CkHtLookup (672 B, including CkHtDesc header) for rt_kernel_identity_hash (clamp=1)
-    ;;   or rt_kernel_ht_find (clamp=0, rejects len(name)>=128).
-    ;;   io (72 B for op 1, 16 B for op 0): [0]=slot, [8]=ht_used, [16]=is_ptx, [24]=bx, [32]=by,
-    ;;   [40]=bz, [48]=smem_bytes, [56]=naliases, [64]=clamp_name.
+    ;; Op 1: populates CkHtLookup (672 B, including CkHtDesc header) for rt_kernel_ht_find
+    ;;   (rejects len(name)>=128).
+    ;;   io (64 B for op 1, 16 B for op 0): [0]=slot, [8]=ht_used, [16]=is_ptx, [24]=bx, [32]=by,
+    ;;   [40]=bz, [48]=smem_bytes, [56]=naliases.
     ;; Returns 1 ok, 0 invalid/too-long.
     (def w8b_ck_ht_pack ((op i64) (out_buf (slice u8 mut)) (name (slice u8)) (code_sha (slice u8))
                          (aliases (slice u8)) (io (slice u8))) -> i64
       (if (or (< (len out_buf) 160) (< (len io) 16)) (return 0))
       (if (and (!= op 0) (!= op 1)) (return 0))
       (if (= op 1)
-        (if (or (< (len out_buf) 672) (< (len io) 72) (< (len name) 0) (< (len code_sha) 0) (< (len aliases) 0))
+        (if (or (< (len out_buf) 672) (< (len io) 64) (< (len name) 0) (< (len code_sha) 0) (< (len aliases) 0))
           (return 0)))
       (let ((z_lim i64 (if (= op 1) 672 160)) (z i64 0))
         (while (< z z_lim) (put-u64! out_buf z 0) (set! z (+ z 8))))
@@ -1020,9 +1020,8 @@
       (put-u64! out_buf 120 (load-u64 io 0))
       (put-u64! out_buf 128 (load-u64 io 8))
       (if (= op 0) (return 1))
-      (let ((nl i64 (len name)) (na i64 (load-u64 io 56)) (cl i64 (load-u64 io 64)))
-        (if (or (< na 0) (> na 32)) (return 0))
-        (if (>= nl 128) (if (!= cl 0) (set! nl 127) (return 0)))
+      (let ((nl i64 (len name)) (na i64 (load-u64 io 56)))
+        (if (or (< na 0) (> na 32) (>= nl 128)) (return 0))
         (put-u64! out_buf 160 (if (!= (load-u64 io 16) 0) 1 0))
         (put-u64! out_buf 168 (load-u64 io 24))
         (put-u64! out_buf 176 (load-u64 io 32))

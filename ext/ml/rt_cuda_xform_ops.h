@@ -21,28 +21,6 @@
  * ------------------------------------------------------------------------- */
 
 #include "rt_cuda_bf16_gemv.h"
-#undef XF_FAST_PTX
-#undef XF_FAST_SWI_PTX
-#undef XF_SWI_ELEM
-#undef XF_FAST_NORM_PTX
-#undef XF_NORM_UNROLL8
-#undef XF_NORM_UNROLL4
-#undef XF_NORM_MUL
-#undef XF_NORM_SQ
-#undef XF_FAST_VEC
-#undef XF_FAST_PACK
-#undef XF_FAST_BF_UNPACK_ALL
-#undef XF_FAST_BF_UNPACK
-#undef XF_FAST_MMA_PTX
-#undef XF_MMA_VEC_LOOP
-#undef XF_MMA_LDMATRIX
-#undef XF_MMA_STAGE
-#undef XF_GEMV_MMA_STORE
-#undef XF_MMA_DOT
-#undef XF_FAST_GEMV_PTX
-#undef XF_GEMV_FMA
-#undef XF_FAST_WARP_SUM
-#undef XF_FAST_SHFL_ADD
 
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #include "rt_cuda_xform_ops_ptx.h"
@@ -135,8 +113,8 @@ _Static_assert(XF_FAST_GEMV_VEC == 0 && XF_FAST_GEMV_SCALAR == 1 && XF_FAST_GEMV
 _Static_assert(CUBLAS_OP_N == 0 && CUBLAS_OP_T == 1 && CUDA_R_32F == 0 && CUDA_R_16F == 2 && CUDA_R_16BF == 14,
                "cuBLAS enum constants mismatch");
 
-#if defined(ALIEN_ML_HAVE_GENERATED_PTX) && !defined(ALIEN_ML_HAVE_W2D_LEAVES)
-#error "rt_cuda_xform_ops.h requires -DALIEN_ML_HAVE_W2D_LEAVES and rt_cuda_xform_leaves.o when built with generated PTX"
+#ifndef ALIEN_ML_HAVE_W2D_LEAVES
+#error "rt_cuda_xform_ops.h requires -DALIEN_ML_HAVE_W2D_LEAVES and rt_cuda_xform_leaves.o"
 #endif
 
 #define XF_MAX_DIM (1 << 30)
@@ -150,26 +128,12 @@ typedef struct {
     RtDtype dt;
 } XfArg;
 
-enum { XF_F32 = 1, XF_BF16 = 2, XF_I32 = 4, XF_I64 = 8, XF_F16 = 16,
+enum { XF_F32 = 1, XF_BF16 = 2, XF_I32 = 4, XF_I64 = 8,
        XF_FLOAT = XF_F32 | XF_BF16, XF_IDX = XF_I32 | XF_I64 };
 
-enum {
-    XF_FN_NORM_FWD = 0, XF_FN_RMSNORM_BWD, XF_FN_SOFTMAX_FWD, XF_FN_SOFTMAX_BWD,
-    XF_FN_XENT, XF_FN_BIAS_ACT, XF_FN_ACT_BWD, XF_FN_SWIGLU_FWD,
-    XF_FN_SWIGLU_BWD, XF_FN_ROPE, XF_FN_KV_APPEND, XF_FN_DECODE_ATTN,
-    XF_FN_EMBED_FWD, XF_FN_EMBED_BWD, XF_FN_POS_ADVANCE, XF_FN_OPT_BEGIN,
-    XF_FN_GRAD_SUMSQ, XF_FN_ADAMW, XF_FN_CAST, XF_FN_ARGMAX,
-    XF_FN_ATTN_FWD, XF_FN_ATTN_BWD_DQ, XF_FN_ATTN_BWD_DKDV, XF_FN_FAST,
-    XF_FN_ROPE_BF16_V8, XF_FN_COUNT
-};
-_Static_assert(XF_FN_NORM_FWD == 0 && XF_FN_RMSNORM_BWD == 1 && XF_FN_SOFTMAX_FWD == 2 &&
-               XF_FN_SOFTMAX_BWD == 3 && XF_FN_XENT == 4 && XF_FN_BIAS_ACT == 5 && XF_FN_ACT_BWD == 6 &&
-               XF_FN_SWIGLU_FWD == 7 && XF_FN_SWIGLU_BWD == 8 && XF_FN_ROPE == 9 && XF_FN_KV_APPEND == 10 &&
-               XF_FN_DECODE_ATTN == 11 && XF_FN_EMBED_FWD == 12 && XF_FN_EMBED_BWD == 13 &&
-               XF_FN_POS_ADVANCE == 14 && XF_FN_OPT_BEGIN == 15 && XF_FN_GRAD_SUMSQ == 16 && XF_FN_ADAMW == 17 &&
-               XF_FN_CAST == 18 && XF_FN_ARGMAX == 19 && XF_FN_ATTN_FWD == 20 && XF_FN_ATTN_BWD_DQ == 21 &&
-               XF_FN_ATTN_BWD_DKDV == 22 && XF_FN_FAST == 23 && XF_FN_ROPE_BF16_V8 == 24 && XF_FN_COUNT == 25,
-               "XF_FN_* enum pin for w8e_xf_build_launch");
+/* Kernels that C launches by itself. Every index, also of the launches that w8e_xf_build_launch plans, is a position in
+ * RT_XF_FN_NAMES, counted from XF_FN_COUNT for a hot kernel. */
+enum { XF_FN_NORM_FWD = 0, XF_FN_SWIGLU_FWD = 7, XF_FN_ROPE = 9, XF_FN_FAST = 23, XF_FN_COUNT = 25, XF_HOT_COUNT = 9 };
 
 extern int64_t w8e_xf_parse_verb(const uint8_t *flat, int64_t flen, const uint8_t *spans, int64_t slen,
                                  uint8_t *io, int64_t ilen);
@@ -180,14 +144,12 @@ extern int64_t w8e_xf_gemm_route(const uint8_t *pl, int64_t plen, const uint8_t 
                                  int64_t flags, uint8_t *out, int64_t olen);
 extern int64_t w8e_xf_composite_subplans(int64_t kind, const uint8_t *pl, int64_t plen, uint8_t *out, int64_t olen);
 
-#ifdef ALIEN_ML_HAVE_W2D_LEAVES
 extern int64_t xf_as_ptx_perm_unavail(int64_t r);
 extern int64_t xf_as_dtmask(int64_t dt);
 extern int64_t xf_as_parse_arg_tok(const uint8_t *tok, int64_t tlen, uint8_t *out, int64_t olen);
 extern int64_t xf_as_decode_refs(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);
 extern int64_t xf_as_parse_int(const uint8_t *tok, int64_t tlen, int64_t lo, int64_t hi, uint8_t *out, int64_t olen);
 extern int64_t xf_as_overlaps(const uint8_t *a, int64_t alen, int64_t na, const uint8_t *b, int64_t blen, int64_t nb);
-extern int64_t xf_as_strided_overlap(const uint8_t *a, int64_t alen, const uint8_t *b, int64_t blen, const uint8_t *p, int64_t plen);
 extern int64_t xf_as_norm_geom(int64_t d, int64_t m, uint8_t *out, int64_t olen);
 extern int64_t xf_as_ew_grid(int64_t sm, int64_t m, int64_t n, uint8_t *out, int64_t olen);
 extern int64_t xf_as_plan_bf16_gemv(int64_t align, int64_t m, int64_t n, int64_t k, uint8_t *out, int64_t olen);
@@ -206,8 +168,12 @@ extern int64_t xf_as_plan_gemm(uint8_t *pl, int64_t plen);
  * Module loading
  * ------------------------------------------------------------------------- */
 
+_Static_assert(XF_FN_COUNT <= RT_XFORM_MAX_FNS && XF_HOT_COUNT == sizeof(((CudaApi *)0)->xform_hot_fn) / sizeof(CUfunction),
+               "XFORM kernel tables");
+
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
-static const char *const RT_XF_FN_NAMES[XF_FN_COUNT] = {
+/* st->cu.xform_fn, then st->cu.xform_hot_fn. */
+static const char *const RT_XF_FN_NAMES[XF_FN_COUNT + XF_HOT_COUNT] = {
     "alien_xf_norm_fwd",    "alien_xf_rmsnorm_bwd", "alien_xf_softmax_fwd", "alien_xf_softmax_bwd",
     "alien_xf_xent_fwd_bwd", "alien_xf_bias_act",   "alien_xf_act_bwd",     "alien_xf_swiglu_fwd",
     "alien_xf_swiglu_bwd",  "alien_xf_rope",        "alien_xf_kv_append",   "alien_xf_decode_attn",
@@ -215,25 +181,11 @@ static const char *const RT_XF_FN_NAMES[XF_FN_COUNT] = {
     "alien_xf_grad_sumsq",  "alien_xf_adamw",       "alien_xf_cast",        "alien_xf_argmax",
     "alien_xf_attn_fwd",    "alien_xf_attn_bwd_dq", "alien_xf_attn_bwd_dkdv", "alien_xf_fast",
     "alien_xf_rope_bf16_v8",
-};
-#endif
-
-typedef char rt_xf_fn_table_fits[(XF_FN_COUNT <= RT_XFORM_MAX_FNS) ? 1 : -1];
-
-enum {
-    XF_HOT_ROPE, XF_HOT_SWIGLU_BWD, XF_HOT_SWIGLU_FWD, XF_HOT_RMS_DX, XF_HOT_RMS_DW,
-    XF_HOT_NORM_FWD, XF_HOT_NORM_FWD_V8, XF_HOT_RMS_DX_V8, XF_HOT_RMS_DW_V8, XF_HOT_COUNT
-};
-_Static_assert(XF_HOT_ROPE == 0 && XF_HOT_SWIGLU_BWD == 1 && XF_HOT_SWIGLU_FWD == 2 &&
-               XF_HOT_RMS_DX == 3 && XF_HOT_RMS_DW == 4 && XF_HOT_NORM_FWD == 5 &&
-               XF_HOT_NORM_FWD_V8 == 6 && XF_HOT_RMS_DX_V8 == 7 && XF_HOT_RMS_DW_V8 == 8 && XF_HOT_COUNT == 9,
-               "XF_HOT_* enum pin for w8e_xf_build_launch");
-typedef char rt_xf_hot_fn_table_fits[(XF_HOT_COUNT <= 9) ? 1 : -1];
-static const char *const RT_XF_HOT_NAMES[XF_HOT_COUNT] = {
     "alien_xf_rope_v4", "alien_xf_swiglu_bwd_v4", "alien_xf_swiglu_fwd_v4", "alien_xf_rmsnorm_dx_v4",
     "alien_xf_rmsnorm_dw_v4", "alien_xf_norm_fwd_v4",
-    "alien_xf_norm_fwd_v8", "alien_xf_rmsnorm_dx_v8", "alien_xf_rmsnorm_dw_v8"
+    "alien_xf_norm_fwd_v8", "alien_xf_rmsnorm_dx_v8", "alien_xf_rmsnorm_dw_v8",
 };
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((format(printf, 5, 6)))
@@ -268,17 +220,12 @@ static bool rt_cuda_ensure_xform_mod(RtState *st, char *errcode, char *errbuf, s
         if (xf_as_ptx_perm_unavail((int64_t)r)) st->cu.xform_sm_count = -r;
         return XF_ERR("ERR_CUDA", "cuModuleLoadDataEx(xform) failed: %d", r);
     }
-    for (int i = 0; i < XF_FN_COUNT; ++i) {
-        if (st->cu.cuModuleGetFunction(&st->cu.xform_fn[i], mod, RT_XF_FN_NAMES[i]) != CUDA_SUCCESS) {
+    for (int i = 0; i < XF_FN_COUNT + XF_HOT_COUNT; ++i) {
+        CUfunction *fn = i < XF_FN_COUNT ? &st->cu.xform_fn[i] : &st->cu.xform_hot_fn[i - XF_FN_COUNT];
+        if (st->cu.cuModuleGetFunction(fn, mod, RT_XF_FN_NAMES[i]) != CUDA_SUCCESS) {
+            if (i >= XF_FN_COUNT) memset(st->cu.xform_hot_fn, 0, sizeof(st->cu.xform_hot_fn));
             st->cu.cuModuleUnload(mod);
             return XF_ERR("ERR_CUDA", "cuModuleGetFunction(%s) failed", RT_XF_FN_NAMES[i]);
-        }
-    }
-    for (int i = 0; i < XF_HOT_COUNT; ++i) {
-        if (st->cu.cuModuleGetFunction(&st->cu.xform_hot_fn[i], mod, RT_XF_HOT_NAMES[i]) != CUDA_SUCCESS) {
-            memset(st->cu.xform_hot_fn, 0, sizeof(st->cu.xform_hot_fn));
-            st->cu.cuModuleUnload(mod);
-            return XF_ERR("ERR_CUDA", "cuModuleGetFunction(%s) failed", RT_XF_HOT_NAMES[i]);
         }
     }
     int sms = 0;
@@ -430,12 +377,6 @@ static bool rt_xf_launch(RtState *st, int fn, unsigned gx, unsigned gy, unsigned
                          unsigned smem, void **params, const char *name,
                          char *errcode, char *errbuf, size_t errsz) {
     return rt_xf_launch_fn(st, st->cu.xform_fn[fn], gx, gy, bx, by, smem, params, name, errcode, errbuf, errsz);
-}
-
-static bool rt_xf_launch_hot(RtState *st, int hot, unsigned gx, unsigned gy, unsigned bx, unsigned by,
-                             void **params, const char *verb, char *errcode, char *errbuf, size_t errsz) {
-    CUfunction fn = (st->cu.xform_mod && hot >= 0 && hot < XF_HOT_COUNT) ? st->cu.xform_hot_fn[hot] : NULL;
-    return rt_xf_launch_fn(st, fn, gx, gy, bx, by, 0u, params, verb, errcode, errbuf, errsz);
 }
 
 static bool rt_xf_fast(RtState *st, CUdeviceptr p0, CUdeviceptr p1, CUdeviceptr p2, CUdeviceptr p3, CUdeviceptr p4,
@@ -619,6 +560,9 @@ static bool rt_xf_exec_gemm_plan(RtState *st, XfPlan *pl, float fa, float fb, bo
     return true;
 }
 
+/* Device pointer of planned operand i. */
+static inline CUdeviceptr rt_xf_ptr(const XfPlan *pl, int i) { return (CUdeviceptr)pl->args[i].ptr; }
+
 static bool rt_xf_exec_planned(RtState *st, W8eXfIo *io, const uint64_t *fb, const char *verb,
                                char *errcode, char *errbuf, size_t errsz) {
     W8eXfLaunch L;
@@ -627,35 +571,31 @@ static bool rt_xf_exec_planned(RtState *st, W8eXfIo *io, const uint64_t *fb, con
         XF_ERR("ERR_INVALID_ARG", "%s: launch build failed", verb);
         return false;
     }
+    const XfPlan *pl = &io->pl;
     if (L.action == 1 || L.action == 2) {
         float feps = 0.0f;
         uint32_t u = (uint32_t)fb[0];
         memcpy(&feps, &u, 4);
-        CUdeviceptr px = (CUdeviceptr)io->pl.args[0].ptr, pr = (CUdeviceptr)io->pl.args[1].ptr,
-                    pw = (CUdeviceptr)io->pl.args[3].ptr, pxs = (CUdeviceptr)io->pl.args[5].ptr,
-                    py = (CUdeviceptr)io->pl.args[6].ptr;
+        CUdeviceptr px = rt_xf_ptr(pl, 0), pr = rt_xf_ptr(pl, 1), pw = rt_xf_ptr(pl, 3), pxs = rt_xf_ptr(pl, 5), py = rt_xf_ptr(pl, 6);
         if (L.action == 1)
-            return rt_fp4_rmsnorm_wide_bf16(st, px, pr, pw, pxs, py, (int)io->pl.p1, (int)io->pl.p2, feps,
-                                            errcode, errbuf, errsz);
-        if (io->pl.args[0].dt == DT_BF16) {
+            return rt_fp4_rmsnorm_wide_bf16(st, px, pr, pw, pxs, py, (int)pl->p1, (int)pl->p2, feps, errcode, errbuf, errsz);
+        if (pl->args[0].dt == DT_BF16) {
             bool cap_fail = false;
-            int hrc = rt_hopper_soc_res_rmsnorm_bf16(st, px, pr, pw, pxs, py, (int)io->pl.p1, (int)io->pl.p2, feps,
+            int hrc = rt_hopper_soc_res_rmsnorm_bf16(st, px, pr, pw, pxs, py, (int)pl->p1, (int)pl->p2, feps,
                                                      rt_cuda_capture_state(st) != 0, &cap_fail, errcode, errbuf, errsz);
             if (cap_fail) rt_cgraph_mark_failed(st);
             if (hrc != 0) return hrc > 0;
         }
-        return rt_xf_fast(st, px, pr, pw, py, pxs, (unsigned)io->pl.o0, 0, 0, feps, 1.0f / (float)io->pl.p2,
-                          (unsigned)io->pl.o1, (unsigned)io->pl.gx, 1u, (unsigned)io->pl.bx, "CUDA_RMS_NORM_RESIDUAL",
-                          errcode, errbuf, errsz);
+        return rt_xf_fast(st, px, pr, pw, py, pxs, (unsigned)pl->o0, 0, 0, feps, 1.0f / (float)pl->p2, (unsigned)pl->o1,
+                          (unsigned)pl->gx, 1u, (unsigned)pl->bx, "CUDA_RMS_NORM_RESIDUAL", errcode, errbuf, errsz);
     }
     if (L.action == 3)
-        return rt_xf_fast(st, (CUdeviceptr)io->pl.args[0].ptr, (CUdeviceptr)io->pl.args[1].ptr,
-                          (CUdeviceptr)io->pl.args[2].ptr, 0, 0, (unsigned)io->pl.o0, (unsigned)io->pl.o1,
-                          (unsigned)io->pl.o2, 0.0f, 0.0f, XF_FAST_SWIGLU, (unsigned)io->pl.gx, 1u, 128u,
+        return rt_xf_fast(st, rt_xf_ptr(pl, 0), rt_xf_ptr(pl, 1), rt_xf_ptr(pl, 2), 0, 0, (unsigned)pl->o0, (unsigned)pl->o1,
+                          (unsigned)pl->o2, 0.0f, 0.0f, XF_FAST_SWIGLU, (unsigned)pl->gx, 1u, 128u,
                           "CUDA_BF16_GATE_UP_SWIGLU", errcode, errbuf, errsz);
     if (L.action == 4) {
         if (!st->cu.cuMemsetD32Async ||
-            st->cu.cuMemsetD32Async((CUdeviceptr)io->pl.args[0].ptr, (unsigned int)io->extra[0], 1, st->cu.stream) != CUDA_SUCCESS) {
+            st->cu.cuMemsetD32Async(rt_xf_ptr(pl, 0), (unsigned int)io->extra[0], 1, st->cu.stream) != CUDA_SUCCESS) {
             rt_cgraph_mark_failed(st);
             XF_ERR("ERR_CUDA", "XFORM_POS_SET memset failed");
             return false;
@@ -669,11 +609,9 @@ static bool rt_xf_exec_planned(RtState *st, W8eXfIo *io, const uint64_t *fb, con
         return true;
     }
     if (L.action == 6) {
-        int sk = rt_sk_argmax(st, (CUdeviceptr)io->pl.args[0].ptr, io->pl.args[0].dt == DT_BF16,
-                              (CUdeviceptr)io->pl.args[1].ptr, io->pl.args[1].dt == DT_I64,
-                              (int)io->pl.p0, (int)io->pl.p1, (int)io->pl.p2,
-                              io->pl.args[2].present ? (CUdeviceptr)io->pl.args[2].ptr : 0,
-                              (int)io->extra[0], (int)io->pl.p2, errcode, errbuf, errsz);
+        int sk = rt_sk_argmax(st, rt_xf_ptr(pl, 0), pl->args[0].dt == DT_BF16, rt_xf_ptr(pl, 1), pl->args[1].dt == DT_I64,
+                              (int)pl->p0, (int)pl->p1, (int)pl->p2, pl->args[2].present ? rt_xf_ptr(pl, 2) : 0,
+                              (int)io->extra[0], (int)pl->p2, errcode, errbuf, errsz);
         if (sk != 0) return sk > 0;
     }
     if (!io->ensure_mod) {
@@ -687,7 +625,11 @@ static bool rt_xf_exec_planned(RtState *st, W8eXfIo *io, const uint64_t *fb, con
         }
     }
     CUfunction det_fn = NULL;
-    if (L.action == 7 && st->deterministic && !rt_xf_det_embed_fn(st, &det_fn, errcode, errbuf, errsz)) return false;
+    if (L.action == 7 && st->deterministic) {
+        if (!rt_xf_det_embed_fn(st, &det_fn, errcode, errbuf, errsz)) return false;
+        L.k[0].gy = io->pl.o1 > 0 ? io->pl.o1 : 0;
+        verb = "XFORM_EMBED_BWD (deterministic)";
+    }
     bool prior_write = L.pre_zero_idx >= 0;
     if (prior_write && !rt_xf_memset0_desc(st, &io->pl.args[L.pre_zero_idx], L.pre_zero_n, errcode, errbuf, errsz))
         return false;
@@ -695,29 +637,10 @@ static bool rt_xf_exec_planned(RtState *st, W8eXfIo *io, const uint64_t *fb, con
         W8eXfKernel *K = &L.k[i];
         void *params[24];
         for (int j = 0; j < K->n_params && j < 24; ++j) params[j] = &K->vals[j];
-        bool ok;
-        if (L.action == 7 && det_fn) {
-            ok = true;
-            if (io->pl.o1 > 0) {
-                CUresult r = st->cu.cuLaunchKernel(det_fn, (unsigned)K->gx, (unsigned)io->pl.o1, 1u,
-                                                   128u, 1u, 1u, 0u, st->cu.stream, params, NULL);
-                if (r != CUDA_SUCCESS) {
-                    rt_cgraph_mark_failed(st);
-                    XF_ERR("ERR_CUDA", "XFORM_EMBED_BWD (deterministic) launch failed: %d", (int)r);
-                    ok = false;
-                } else {
-                    st->cuda_launches++;
-                    st->cu.xform_det_launches++;
-                }
-            }
-        } else if (K->is_hot) {
-            ok = rt_xf_launch_hot(st, (int)K->fn_idx, (unsigned)K->gx, (unsigned)K->gy,
-                                  (unsigned)K->bx, (unsigned)K->by, params, verb, errcode, errbuf, errsz);
-        } else {
-            ok = rt_xf_launch(st, (int)K->fn_idx, (unsigned)K->gx, (unsigned)K->gy,
-                              (unsigned)K->bx, (unsigned)K->by, (unsigned)K->smem, params, verb, errcode, errbuf, errsz);
-        }
-        if (!ok) return rt_xf_launch_after_write(st, false, prior_write);
+        CUfunction fn = det_fn ? det_fn : K->is_hot ? st->cu.xform_hot_fn[K->fn_idx] : st->cu.xform_fn[K->fn_idx];
+        if (!rt_xf_launch_fn(st, fn, (unsigned)K->gx, (unsigned)K->gy, (unsigned)K->bx, (unsigned)K->by, (unsigned)K->smem, params,
+                             verb, errcode, errbuf, errsz)) return rt_xf_launch_after_write(st, false, prior_write);
+        if (det_fn && K->gy > 0) st->cu.xform_det_launches++;
         prior_write = true;
     }
     return true;
@@ -796,8 +719,7 @@ static bool rt_xf_dispatch_vid(RtState *st, int64_t vid, const char *verb, char 
         return false;
     if (vid == 1) {
         int m = (int)io.pl.p0, n = (int)io.pl.p1, k = (int)io.pl.p2;
-        int sk = m > 1 ? rt_sk_gemm(st, DT_BF16, DT_BF16, (CUdeviceptr)io.pl.args[0].ptr,
-                                    (CUdeviceptr)io.pl.args[1].ptr, (CUdeviceptr)io.pl.args[2].ptr,
+        int sk = m > 1 ? rt_sk_gemm(st, DT_BF16, DT_BF16, rt_xf_ptr(&io.pl, 0), rt_xf_ptr(&io.pl, 1), rt_xf_ptr(&io.pl, 2),
                                     m, n, k, errcode, errbuf, errsz) : 0;
         if (sk != 0) return sk > 0;
         if (m > 1 && st->cublas.loaded)
@@ -805,21 +727,17 @@ static bool rt_xf_dispatch_vid(RtState *st, int64_t vid, const char *verb, char 
         return rt_xf_bf16_gemv_desc(st, io.pl.args, (unsigned)m, (unsigned)n, (unsigned)k, errcode, errbuf, errsz);
     }
     if (vid == 30 || vid == 31) {
-        if (vid == 30 && io.pl.args[0].dt == DT_BF16 && rt_sk_swiglu_arch_ok(st) &&
-            io.pl.p0 >= 16 && io.pl.p0 <= 128) {
-            int sk = rt_sk_bf16_gemm_swiglu(st, (CUdeviceptr)io.pl.args[0].ptr, (CUdeviceptr)io.pl.args[1].ptr,
-                                            (CUdeviceptr)io.pl.args[2].ptr, (int)io.pl.p0, (int)io.pl.p1,
-                                            (int)io.pl.p2, errcode, errbuf, errsz);
-            if (sk != 0) return sk > 0;
-        } else if (vid == 31) {
-            int sk = rt_sk_rope_qkv_bshd(st, (CUdeviceptr)io.pl.args[0].ptr, (CUdeviceptr)io.pl.args[1].ptr,
-                                         (CUdeviceptr)io.pl.args[2].ptr, (CUdeviceptr)io.pl.args[3].ptr,
-                                         (CUdeviceptr)io.pl.args[4].ptr, (CUdeviceptr)io.pl.args[5].ptr,
-                                         (int)io.pl.p0, (int)io.pl.p1, (int)io.pl.p2, (int)io.pl.p3,
-                                         (int)io.pl.p4, (int)io.pl.p5, io.pl.args[0].dt == DT_BF16,
-                                         errcode, errbuf, errsz);
-            if (sk != 0) return sk > 0;
-        }
+        const XfPlan *pl = &io.pl;
+        const bool bf16 = pl->args[0].dt == DT_BF16;
+        int sk = 0;
+        if (vid == 31)
+            sk = rt_sk_rope_qkv_bshd(st, rt_xf_ptr(pl, 0), rt_xf_ptr(pl, 1), rt_xf_ptr(pl, 2), rt_xf_ptr(pl, 3), rt_xf_ptr(pl, 4),
+                                     rt_xf_ptr(pl, 5), (int)pl->p0, (int)pl->p1, (int)pl->p2, (int)pl->p3, (int)pl->p4,
+                                     (int)pl->p5, bf16, errcode, errbuf, errsz);
+        else if (bf16 && rt_sk_swiglu_arch_ok(st) && pl->p0 >= 16 && pl->p0 <= 128)
+            sk = rt_sk_bf16_gemm_swiglu(st, rt_xf_ptr(pl, 0), rt_xf_ptr(pl, 1), rt_xf_ptr(pl, 2), (int)pl->p0, (int)pl->p1,
+                                        (int)pl->p2, errcode, errbuf, errsz);
+        if (sk != 0) return sk > 0;
         XfPlan sub[2];
         if (w8e_xf_composite_subplans(vid == 31 ? 1 : 0, (const uint8_t *)&io.pl, (int64_t)sizeof(io.pl),
                                       (uint8_t *)sub, (int64_t)sizeof(sub)) != 0) {
@@ -868,84 +786,5 @@ static int rt_cuda_xform_try_dispatch(RtState *st, const char *verb, char **toks
 }
 
 #undef XF_ERR
-
-#else /* Non-PTX CPU-only build: fail closed with ERR_NO_CUDA on all XFORM ops (zero helper stubs). */
-static inline bool rt_xf_no_cuda(char *ec, char *eb, size_t es, const char *op) {
-    if (ec) snprintf(ec, 64, "ERR_NO_CUDA");
-    if (eb && es > 0) snprintf(eb, es, "%s requires generated PTX and W2D leaves", op ? op : "XFORM");
-    return false;
-}
-static inline bool rt_cuda_ensure_xform_mod(RtState *st, char *ec, char *eb, size_t es) {
-    (void)st; return rt_xf_no_cuda(ec, eb, es, "XFORM");
-}
-static inline bool rt_xf_arg(RtState *st, const char *t, XfArg *a, char *ec, char *eb, size_t es) {
-    (void)st; (void)t; if (a) memset(a, 0, sizeof(*a)); return rt_xf_no_cuda(ec, eb, es, "XFORM");
-}
-static inline bool rt_xf_overlaps(const XfArg *a, int64_t na, const XfArg *b, int64_t nb) {
-    (void)a; (void)na; (void)b; (void)nb; return true;
-}
-static inline bool rt_xf_need(const XfArg *a, bool r, int al, int64_t n, const char *nm, char *ec, char *eb, size_t es) {
-    (void)a; (void)r; (void)al; (void)n; return rt_xf_no_cuda(ec, eb, es, nm);
-}
-static inline bool rt_xf_check_exact_alias(const char *v, const XfArg *o, int64_t n, const XfArg *i, int64_t ni, bool ex,
-                                           char *ec, char *eb, size_t es) {
-    (void)o; (void)n; (void)i; (void)ni; (void)ex; return rt_xf_no_cuda(ec, eb, es, v);
-}
-static inline bool rt_xf_check_disjoint(const char *v, const XfArg *const *o, const int64_t *no, int nout,
-                                        const XfArg *const *i, const int64_t *ni, int nin, char *ec, char *eb, size_t es) {
-    (void)o; (void)no; (void)nout; (void)i; (void)ni; (void)nin; return rt_xf_no_cuda(ec, eb, es, v);
-}
-static inline int rt_xf_bit(const XfArg *a, int bit) { (void)a; (void)bit; return 0; }
-static inline CUdeviceptr rt_xf_p(const XfArg *a) { (void)a; return (CUdeviceptr)0; }
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((noinline, unused))
-#endif
-static bool rt_xf_int(const char *s, int lo, int hi, int *out) { (void)s; (void)lo; (void)hi; if (out) *out = 0; return false; }
-static inline bool rt_xf_f64(const char *s, double *out) { (void)s; if (out) *out = 0.0; return false; }
-static inline bool rt_xf_norm_geom(int D, int M, unsigned *tpr, unsigned *rpb) {
-    (void)D; (void)M; if (tpr) *tpr = 0; if (rpb) *rpb = 0; return false;
-}
-static inline void rt_xf_ew_grid(RtState *st, int M, int N, unsigned *gx, unsigned *gy) {
-    (void)st; (void)M; (void)N; if (gx) *gx = 0; if (gy) *gy = 0;
-}
-static inline bool rt_xf_launch(RtState *st, int fn, unsigned gx, unsigned gy, unsigned bx, unsigned by,
-                                unsigned sm, void **p, const char *nm, char *ec, char *eb, size_t es) {
-    (void)st; (void)fn; (void)gx; (void)gy; (void)bx; (void)by; (void)sm; (void)p;
-    return rt_xf_no_cuda(ec, eb, es, nm);
-}
-static inline bool rt_xf_fast(RtState *st, CUdeviceptr p0, CUdeviceptr p1, CUdeviceptr p2, CUdeviceptr p3, CUdeviceptr p4,
-                              unsigned a, unsigned b, unsigned c, float e, float s, unsigned m,
-                              unsigned gx, unsigned gy, unsigned bx, const char *nm, char *ec, char *eb, size_t es) {
-    (void)st; (void)p0; (void)p1; (void)p2; (void)p3; (void)p4; (void)a; (void)b; (void)c;
-    (void)e; (void)s; (void)m; (void)gx; (void)gy; (void)bx; return rt_xf_no_cuda(ec, eb, es, nm);
-}
-static inline bool rt_xf_memset0(RtState *st, const XfArg *a, int64_t n, char *ec, char *eb, size_t es) {
-    (void)st; (void)a; (void)n; return rt_xf_no_cuda(ec, eb, es, "XFORM_MEMSET");
-}
-static inline bool rt_xf_launch_after_write(RtState *st, bool ok, bool pw) { (void)st; (void)pw; return ok; }
-static inline bool rt_xf_norm_fwd(RtState *st, int kind, char **t, int n, char *ec, char *eb, size_t es) {
-    (void)st; (void)kind; (void)t; (void)n; return rt_xf_no_cuda(ec, eb, es, "XFORM_NORM_FWD");
-}
-static inline bool rt_xf_rmsnorm_bwd(RtState *st, char **t, int n, char *ec, char *eb, size_t es) {
-    (void)st; (void)t; (void)n; return rt_xf_no_cuda(ec, eb, es, "XFORM_RMSNORM_BWD");
-}
-static inline bool rt_xf_swiglu_bwd(RtState *st, char **t, int n, char *ec, char *eb, size_t es) {
-    (void)st; (void)t; (void)n; return rt_xf_no_cuda(ec, eb, es, "XFORM_SWIGLU_BWD");
-}
-static inline bool rt_xf_gemm_packed(RtState *st, const XfArg *a, int64_t m, int64_t n, int64_t k, bool ta, bool tb,
-                                     bool fi, char *ec, char *eb, size_t es) {
-    (void)st; (void)a; (void)m; (void)n; (void)k; (void)ta; (void)tb; (void)fi;
-    return rt_xf_no_cuda(ec, eb, es, "XFORM_GEMM");
-}
-static inline int rt_cuda_xform_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
-                                             char *payload, size_t payload_sz, char *ec, char *eb, size_t es) {
-    (void)rt_sk_prefill; (void)rt_sk_set_static_weights; (void)rt_sk_bf16_gemm_swiglu;
-    (void)rt_sk_rope_qkv_bshd; (void)rt_sk_gemm; (void)rt_sk_argmax;
-    (void)st; (void)toks; (void)ntoks;
-    if (!verb || (strncmp(verb, "XFORM_", 6) != 0 && strcmp(verb, "CUDA_BF16_GEMV") != 0)) return 0;
-    if (payload && payload_sz > 0) payload[0] = '\0';
-    return rt_xf_no_cuda(ec, eb, es, verb) ? 1 : -1;
-}
-#endif /* ALIEN_ML_HAVE_W2D_LEAVES */
 
 #endif /* ALIEN_ML_RT_CUDA_XFORM_OPS_H */
