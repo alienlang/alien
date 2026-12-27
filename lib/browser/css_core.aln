@@ -206,17 +206,17 @@
         (let* (((s1 !strbuf) (if (and sep? (fx> vp 0) (cmt-need-sep? (lim/lim-b-at s (fx- vp 1)) (lim/lim-b-at rv 0))) (strbuf-push-byte! sb 31) sb))
                ((s2 !strbuf) (strbuf-push-str! s1 rv)))
           (if (and sep? (fx< ni n) (cmt-need-sep? (lim/lim-b-at rv (fx- rvn 1)) (lim/lim-b-at s ni))) (strbuf-push-byte! s2 31) s2)))))
-  ;; Strip /* ... */ CSS comments with bounded linear scan; copies strings/url()/escapes verbatim and emits non-whitespace `0x1F` token boundaries.
-  (def- strip-css-comments-go ((s str) (i i64) (n i64) (sb !strbuf) (last i64)) -> str
+  ;; Strip /* ... */ CSS comments with bounded linear scan (sb param 0 for PWF); emits non-whitespace `0x1F` token boundaries.
+  (def- strip-css-comments-go ((sb !strbuf) (s str) (i i64) (n i64) (last i64)) -> str
     (cond
       ((fx>= i n) (strbuf-to-str sb))
       ((and (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s i) 47) (fx= (lim/lim-b-at s (fx+ i 1)) 42))
        (let* ((j (skip-cmts s i n)) (need (and (fx< j n) (cmt-need-sep? last (lim/lim-b-at s j)))))
-         (strip-css-comments-go s j n (if need (strbuf-push-byte! sb 31) sb) (if need 31 last))))
+         (strip-css-comments-go (if need (strbuf-push-byte! sb 31) sb) s j n (if need 31 last))))
       (t (let ((e (atom-end s i n)))
-           (strip-css-comments-go s e n (strbuf-push-slice! sb s i e) (lim/lim-b-at s (fx- e 1)))))))
+           (strip-css-comments-go (strbuf-push-slice! sb s i e) s e n (lim/lim-b-at s (fx- e 1)))))))
   ;; s without its CSS comments (zero allocation when no '/*' is present); preserves CSS Syntax 3 token boundaries.
-  (def- css-strip-comments ((s str)) -> str (if (fx< (string-find s "/*" 0) 0) s (strip-css-comments-go s 0 (len s) (strbuf-new (len s)) -1)))
+  (def- css-strip-comments ((s str)) -> str (if (fx< (string-find s "/*" 0) 0) s (strip-css-comments-go (strbuf-new (len s)) s 0 (len s) -1)))
   ;; Strip `/* ... */` comments preserving CSS Syntax 3 token boundaries.
   (def- css-strip-comments-ws ((s str)) -> str (css-strip-comments s))
   ;; Find first index of byte ch in [i, n), using native AVX2 bytes-find-byte-in.
