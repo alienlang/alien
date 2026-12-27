@@ -381,6 +381,11 @@
           ((fx= b ch) (fxor i (fxshl 1 27)))
           ((fx= (byte lut b) 0) (scan-delim-end s (fx+ i 1) hi ch lut))
           (t (scan-delim-dirty s (fx+ i 1) hi ch))))))
+  ;; Skips clean 8-byte words of an emphasis/strikethrough body, then runs scan-delim-end from the first special byte.
+  (def- scan-delim-words ((s str) (i i64) (hi i64) (ch i64) (lut str)) -> i64
+    (if (fx< (fx- hi i) 8) (scan-delim-end s i hi ch lut)
+      (let ((m (md-swar8-clean (bytes-u64-at s i))))
+        (if (u64= m 0) (scan-delim-words s (fx+ i 8) hi ch lut) (scan-delim-end s (fx+ i (fxshr (i64-ctz m) 3)) hi ch lut)))))
   ;; True when s[i..end) is already normalized for direct RefMap lookup (lowercase, no [ ] \, single spaces).
   (def- norm-label-range-p ((s str) (i i64) (end i64) (start i64) (prev-sp bool)) -> bool
     (if (fx>= i end) (and (fx> end start) (not prev-sp))
@@ -1112,7 +1117,8 @@
                (if (fx> (fx+ (fxshr dcnt-an 1) 2) 500000) (sb-bail3 sb1)
                  (let* ((lo (fxand lodc 268435455)) (k2 (count-123 s j hi c)) (r1 (fx+ j k2)))
                    (if (or (fx> k2 2) (not (fx= (flank-bits-range s lo hi j r1) 1))) (sb-bail3 sb1)
-                     (let* ((dpk (scan-delim-end s r1 hi c clut)) (q (if (fx< dpk 0) -1 (fxand dpk 134217727))))
+                     (let* ((dpk (if (fx< (fx- hi r1) 8) (scan-delim-end s r1 hi c clut) (scan-delim-words s r1 hi c clut)))
+                            (q (if (fx< dpk 0) -1 (fxand dpk 134217727))))
                        (if (or (fx<= q r1) (not (fx= (count-123 s q hi c) k2)) (not (fx= (flank-bits-range s lo hi q (fx+ q k2)) 2)))
                          (sb-bail3 sb1)
                          (let* (((s1 !strbuf) (cond ((fx= c 126) (push-lit! sb1 "<del>")) ((fx= k2 2) (push-lit! sb1 "<strong>")) (t (push-lit! sb1 "<em>"))))

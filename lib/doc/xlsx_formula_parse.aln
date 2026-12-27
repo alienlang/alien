@@ -283,7 +283,10 @@
                                (push-tok toks (if slow 34 1) j nxt))))
              ((ident-start? b)
               (let* ((j1 (fx+ j 1))
-                     (e (if (and (fx< j1 n) (ident-char? (byte s j1))) (scan-ident s j1 n) j1))
+                     (e (if (and (fx< j1 n) (ident-char? (byte s j1)))
+                          (let* ((j2 (fx+ j1 1)) (b2 (if (fx< j2 n) (byte s j2) 0)))
+                            (if (and (fx< b2 48) (not (fx= b2 36)) (not (fx= b2 46))) j2 (scan-ident s j2 n)))
+                          j1))
                      (k (classify-ident s j e n)))
                 (tokenize-loop s e n (fx+ cnt 1) md chunks
                                (if (fx= k 15) (push-tok toks 15 j e) (push-tok toks k 0 0)))))

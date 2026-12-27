@@ -1021,6 +1021,18 @@
        (equal (expect-ok (md/md-to-html "- plain ` a`\n") "list trailing code lead") "<ul>\n<li>plain <code> a</code></li>\n</ul>\n")
        (equal (expect-ok (md/md-to-html "- plain `a `\n") "list trailing code trail") "<ul>\n<li>plain <code>a </code></li>\n</ul>\n")))
 
+;; Checks emphasis bodies of p + 1 + q bytes whose only special byte sits at offset p, with and without a closer, so
+;; the special byte and the closer each land in every lane of the 8-byte word scan and in its scalar tail.
+(def- t-emphasis-word-lanes ((p i64) (q i64)) -> bool
+  (cond
+    ((fx> p 17) t)
+    ((fx> q 9) (t-emphasis-word-lanes (fx+ p 1) 0))
+    (t (let ((a (cat "a" (repeat-str "b" p))) (z (cat (repeat-str "c" q) "d")) (label (cat "emphasis lanes " (str p) "/" (str q))))
+         (and (check-html-parity (cat "x *" a "!" z "* y") (cat "<p>x <em>" a "!" z "</em> y</p>\n") (cat label " plain"))
+              (check-html-parity (cat "x **" a "<" z "**") (cat "<p>x <strong>" a "&lt;" z "</strong></p>\n") (cat label " escaped"))
+              (check-html-parity (cat "x *" a "." z) (cat "<p>x *" a "." z "</p>\n") (cat label " unclosed"))
+              (t-emphasis-word-lanes p (fx+ q 1)))))))
+
 ;; Entry point: runs all CommonMark + GFM regression checks.
 (def main () -> str
   (if (and (test-autolink-nesting)
@@ -1049,6 +1061,7 @@
            (t-multiline-ref-defs-interrupts)
            (t-list-backref-ws-blank)
            (t-fence-clause-escaper-edges)
-           (t-list-trailing-code-spaces))
+           (t-list-trailing-code-spaces)
+           (t-emphasis-word-lanes 0 0))
     "ALL_TESTS_PASSED"
     (error "markdown_test failed")))
