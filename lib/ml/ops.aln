@@ -137,10 +137,10 @@
   ;; Hints a flat unary kernel for f32/f64 tensors within the packed-vector cap. The hint is plain data:
   ;; ml.ops evaluators run the kernel, and the primitive evaluator validates it, then runs its own loop.
   (def- with-flat-unary ((out ten/Tensor) (x ten/Tensor) (kind sym)) -> ten/Tensor
-    (let* ((dt (ten/tensor-dtype x))
-           (args (if (eq kind 'unary) (list dt (cadr (ten/tensor-node out))) (list dt))))
+    (let ((dt (ten/tensor-dtype x)))
       (if (and (or (eq dt 'f32) (eq dt 'f64)) (fx<= (ten/tensor-numel x) 33554432))
-        (with-pure-verb out 'flat (at (ten/tensor-node out) 2) (cons kind args))
+        (let ((node (ten/tensor-node out)))
+          (with-pure-verb out 'flat (at node 2) (if (eq kind 'unary) (list kind dt (cadr node)) (list kind dt))))
         out)))
   ;; Elementwise negation (-x).
   (def t-neg ((x ten/Tensor)) -> ten/Tensor (with-flat-unary (make-unary 'neg x) x 'unary))
@@ -1938,24 +1938,30 @@
            ((pure-sdpa pure-eb-fwd pure-eb-bwd pure-hstu-fwd pure-hstu-bwd pure-di-fwd pure-di-bwd pure-tbe-fwd)
             domain-p)
            (else nil))))
+  ;; Runs the normalization kernels on buffers already collected by the caller.
+  (def- eval-normalization ((verb sym) (bufs (list any)) (args (list any))) -> any
+    (case verb
+      (pure-ln-fwd (kern/eval-ln-fwd bufs args))
+      (pure-ln-bwd (kern/eval-ln-bwd bufs args))
+      ((softmax-fwd rmsnorm-fwd) (kern/eval-pure-fused-op verb bufs args))
+      (else (error "ml-eval-pure: unsupported pure-fused op"))))
+
   ;; Keep flat primitive and normalization kernels independent of attention, recommendation and deferred signals.
   ;; Deferred ops and empty input lists never reach a kernel here. A 'validate request gets the same
   ;; spec check a real run does, so a memo twin can't carry a verb this evaluator would reject cold.
   (def- eval-fused-core ((x ten/Tensor) (spec any) (ins any)) -> any
-    (if (or (not (or (pairp ins) (eq ins 'validate)))
-            (case (cadr (ten/tensor-node x)) ((istft-f64 conv-transpose2d conv1d-f32 conv2d-f32) t) (else nil))
-            (not (and (pairp spec) (symbolp (car spec)) (or (eq (car spec) 'flat) (fuse-spec-p spec nil)))))
-      (error "ml-eval-core: expected core fusion")
-      (let ((args (at spec 2)) (bufs (if (or (eq (car spec) 'flat) (eq ins 'validate)) nil (ten/ml-eval-bufs ins nil))))
-        (if (and (eq ins 'validate) (not (eq (car spec) 'flat))) t (case (car spec)
-          (pure-ln-fwd (kern/eval-ln-fwd bufs args))
-          (pure-ln-bwd (kern/eval-ln-bwd bufs args))
-          ((softmax-fwd rmsnorm-fwd) (kern/eval-pure-fused-op (car spec) bufs args))
-          (flat (p1k/eval-flat x spec ins))
-          (else (error "ml-eval-pure: unsupported pure-fused op")))))))
+    (cond
+      ((or (not (or (pairp ins) (eq ins 'validate)))
+           (case (cadr (ten/tensor-node x)) ((istft-f64 conv-transpose2d conv1d-f32 conv2d-f32) t) (else nil))
+           (not (and (pairp spec) (symbolp (car spec)) (or (eq (car spec) 'flat) (fuse-spec-p spec nil)))))
+       (error "ml-eval-core: expected core fusion"))
+      ((eq (car spec) 'flat) (p1k/eval-flat x spec ins))
+      ((eq ins 'validate) t)
+      (t (eval-normalization (car spec) (ten/ml-eval-bufs ins nil) (at spec 2)))))
 
   ;; Validate deferred declarations before visiting inputs. At completion all buffers are contiguous.
   ;; Op identity decides the path, so an empty hint can't masquerade as a deferred check.
+  ;; Share materialized buffers between domain and normalization dispatch.
   (def- eval-special ((x ten/Tensor) (spec any) (ins any)) -> any
     (let* ((nd (ten/tensor-node x)) (op (cadr nd)))
       (cond
@@ -1970,8 +1976,8 @@
          (error "ml-eval-pure: unsupported pure-fused op"))
         ((eq (car spec) 'flat) (eval-fused-core x spec ins))
         ((eq ins 'validate) t)
-        (t (let ((args (at spec 2)) (bufs (ten/ml-eval-bufs ins nil)))
-             (case (car spec)
+        (t (let ((args (at spec 2)) (bufs (ten/ml-eval-bufs ins nil)) (verb (car spec)))
+             (case verb
                (pure-sdpa (kern/eval-sdpa-pure bufs args))
                (pure-eb-fwd (kern/eval-eb-fwd bufs args))
                (pure-eb-bwd (kern/eval-eb-bwd bufs args))
@@ -1980,7 +1986,8 @@
                (pure-di-fwd (kern/eval-di-fwd bufs args))
                (pure-di-bwd (kern/eval-di-bwd bufs args))
                (pure-tbe-fwd (kern/eval-tbe-fwd bufs args))
-               (else (eval-fused-core x spec ins))))))))
+               (else (if (pairp ins) (eval-normalization verb bufs args)
+                       (error "ml-eval-core: expected core fusion")))))))))
 
   ;; Evaluates primitives, softmax, RMSNorm and LayerNorm without linking domain kernels.
   (def ml-eval-core ((target any)) -> any (ten/ml-eval-with target eval-fused-core))
