@@ -35,7 +35,7 @@
     search-seg-attach-del search-seg-attached-live-df search-seg-materialize
     search-seg-wrap-adms search-seg-unwrap-adms search-seg-unwrap-adms-ext search-seg-unwrap-adms-preverified-ext
     search-del-wrap-adms search-del-unwrap-adms search-del-unwrap-adms-ext
-    search-index-encode-segs search-index-reopen)
+    search-index-encode-segs search-index-reopen search-seg-list-bytes)
 
   (import result :as res)
   (import db.types :as dbt)
@@ -307,6 +307,23 @@
       (let* ((o (car ords))
              (delta (if has-prev (fx- (fx- o prev) 1) o)))
         (push-delta-ords! (cdr ords) t o (su/push-uvarint! sb delta)))))
+
+  ;; One list of a segment in memory with nf fields, as `search-seg-encode` writes it: the postings of its i-th term, or
+  ;; the docs of its i-th prefix when that is given as pref.
+  (def search-seg-list-bytes ((sg srch/SearchSeg) (nf i64) (i i64) (pref (? str))) -> str
+    (let ((cs (srch/searchseg-compact sg)) ((sb !strbuf) (strbuf-new 64)))
+      (strbuf-to-str
+        (cond
+          ((not (null cs))
+           (let ((po (if (null pref) (sv/compactseg-post-off cs) (sv/compactseg-p12-post-off cs))))
+             (let ((lo (i32-vec-ref po i)) (hi (i32-vec-ref po (fx+ i 1))))
+               (if (null pref)
+                 (sv/cseg-enc-post-slice! sb (sv/compactseg-post-ords cs) (sv/compactseg-post-tfp cs) (sv/compactseg-post-tf-flat cs)
+                                          (sv/compactseg-fast-tf2 cs) nf lo hi -1)
+                 (sv/push-delta-i32! sb (sv/compactseg-p12-post-ords cs) lo hi -1)))))
+          ((null pref)
+           (let ((pv (vec-ref (srch/searchseg-postings sg) i))) (encode-term-postings! pv 0 (vec-len pv) nf nil 0 sb)))
+          (t (push-delta-ords! (get (srch/searchseg-pref12-postings sg) pref) nil 0 sb))))))
 
   ;; Push validated raw varint ordinals into sb (100% tail-recursive).
   (def- push-raw-ords! ((ords (list i64)) (sb !strbuf)) -> !strbuf

@@ -14,6 +14,9 @@
 ;;;   zero-allocation pre-scan (less than 64 KiB);
 ;;; - proto-kept: for all 7 Mv kinds, a decoded 50,000-value list kept live adds no more PEAK_LIVE (sampled by
 ;;;   collections every 64 KiB) or ALLOC_BYTES than the codec's heap charge for it;
+;;; - search-merge: a merge call that refuses a pair of segments next to the 64 MiB format limit (35 MB of terms with 1 MiB
+;;;   shared prefixes) adds less than 8 MiB, for mapped segments and for segments in memory: it counts the merged size,
+;;;   and neither builds the merged segment nor encodes one of the pair;
 ;;; - proto-web: compiled as a wasm32-web -O2 --wasm-no-eh --lib module using the host ffi-read-str path over ONE
 ;;;   reused 16 MiB FFI buffer in ONE persistent WebAssembly.Instance under Node >= 20 (explicit [SKIP] when absent,
 ;;;   too old, or --no-wasm): 30 alternating rounds (420 decodes) across 14 diverse shapes under `admq-wasm-budget`
@@ -162,6 +165,85 @@
 ;; The ALLOC_BYTES of a probe (see probe-stat), or -1.
 (def- probe-alloc ((root str) (dir str) (tag str) (source str)) -> i64 (!fs !exec)
   (at (probe-stat root dir tag source "ALLOC_BYTES" nil) 0))
+
+;; Source of the merge probe: it maps a 35 MB segment of 33 blocks, each with 14 short terms and two long ones that share all
+;; but their last byte, and a segment whose only term moves every long pair across a block border. With k = 1 it calls the
+;; budgeted merge, which must refuse the pair; its main prints 0 on success. With `mem` both segments stay in memory.
+(def- merge-probe ((k i64) (mem bool)) -> str
+  (s/join-nonempty
+    (list
+      "(import result :as res)"
+      "(import db.types :as dbt)"
+      "(import db_mobile.search :as sr)"
+      "(import db_mobile.search_attach :as sa)"
+      "(import db_mobile.search_merge :as smg)"
+      "(import db_mobile.search_seg :as sseg)"
+      ";; s doubled n times."
+      "(def- twice ((s str) (n i64)) -> str (if (fx= n 0) s (twice (cat s s) (fx- n 1))))"
+      ";; Text of block g: the short terms, then the two long ones."
+      "(def- text ((g str) (base str) (i i64) (acc str)) -> str"
+      "  (if (fx>= i 24) (cat acc g \"b\" base \"c \" g \"b\" base \"d\") (text g base (fx+ i 1) (cat acc g \"a\" (str i) \" \"))))"
+      ";; The only segment of the docs with the given texts, mapped from its stored bytes under ID id."
+      "(def- mapped ((sd sr/SearchDef) (n i64) (id i64) (f (fn (i64) str))) -> (? sr/SearchSeg)"
+      "  (match (sr/search-bulk-load-stream sd n 0 (lambda ((i i64) (st i64)) -> (pair i64 (pair i64 (vec dbt/DbVal)))"
+      "           (cons st (cons (fx+ (fx* id 100) i) (vec (dbt/DbText (f i)))))))"
+      "    ((res/Err _) nil)"
+      "    ((res/Ok x)"
+      "     (let ((sg (car (sr/search-index-segs x))))"
+      "       (match (sseg/search-seg-encode sd sg)"
+      "         ((res/Err _) nil)"
+      "         ((res/Ok b)"
+      "          (match (sa/search-seg-open-view b)"
+      "            ((res/Err _) nil)"
+      "            ((res/Ok v)"
+      "             (match (sseg/search-del-encode sd sg)"
+      "               ((res/Err _) nil)"
+      "               ((res/Ok d)"
+      "                (match (sa/search-del-decode d)"
+      "                  ((res/Err _) nil)"
+      "                  ((res/Ok dr)"
+      "                   (sr/make-mapped-searchseg (sa/make-searchsegattached (with-id v id) dr))))))))))))))"
+      ";; v under segment ID id."
+      "(def- with-id ((v sa/SearchSegView) (id i64)) -> sa/SearchSegView"
+      "  (sa/make-searchsegview (sa/searchsegview-raw v) (sa/searchsegview-crc v) (sa/searchsegview-tid v)"
+      "    (sa/searchsegview-def-version v) id (sa/searchsegview-nfields v) (sa/searchsegview-rank-has-col v)"
+      "    (sa/searchsegview-rank-desc v) (sa/searchsegview-doc-count v) (sa/searchsegview-term-count v)"
+      "    (sa/searchsegview-block-count v) (sa/searchsegview-pref12-count v) (sa/searchsegview-doc-table-off v)"
+      "    (sa/searchsegview-term-blocks-off v) (sa/searchsegview-block-index-off v) (sa/searchsegview-postings-off v)"
+      "    (sa/searchsegview-pref12-index-off v) (sa/searchsegview-pref12-data-off v) nil))"
+      ";; Docs of the large segment."
+      "(def- big-text ((base str)) -> (fn (i64) str) (lambda ((i i64)) -> str (text (cat \"b\" (str (fx+ 10 i))) base 10 \"\")))"
+      ";; Both segments mapped, in one index."
+      "(def- both-mapped ((sd sr/SearchDef) (base str)) -> (? sr/SearchIndex)"
+      "  (let ((big (mapped sd 33 1 (big-text base))) (small (mapped sd 1 2 (lambda ((_i i64)) -> str \"a\"))))"
+      "    (if (or (null big) (null small)) nil"
+      "      (match (sr/search-index-from-segs sd t 1 3 (list small big)) ((res/Err _) nil) ((res/Ok x) x)))))"
+      ";; Both segments in memory, in one index."
+      "(def- both-in-memory ((sd sr/SearchDef) (base str)) -> (? sr/SearchIndex)"
+      "  (match (sr/search-bulk-load-stream sd 33 0 (lambda ((i i64) (st i64)) -> (pair i64 (pair i64 (vec dbt/DbVal)))"
+      "           (cons st (cons (fx+ 100 i) (vec (dbt/DbText ((big-text base) i)))))))"
+      "    ((res/Err _) nil)"
+      "    ((res/Ok x) (match (sr/search-put x 1 (vec (dbt/DbText \"a\")) t)"
+      "                  ((res/Err _) nil) ((res/Ok y) (sr/search-flush-delta y))))))"
+      ";; Build the index, then call the merge if k is 1."
+      "(def main () -> i64"
+      "  (let* ((sd (sr/make-searchdef 1 1 (vec (sr/make-fieldspec 0 1.0)) (sr/make-staticrankspec nil 0 nil)))"
+      (cat "         (x (both-" (if mem "in-memory" "mapped") " sd (sub (twice \"a\" 20) 0 1048000))))")
+      "    (if (null x) 1"
+      (cat "      (let ((y (if (fx= " (str k) " 0) x (smg/search-merge-budgeted x 100))))")
+      (cat "        (if (and (fx= (sr/search-index-gen y) (sr/search-index-gen x))"
+           " (fx= " (str k) " (if (null (sr/search-index-mark y)) 0 1))) 0 3)))))"))
+    "\n"))
+
+;; Compare the merge probe with its baseline; 0 when the refused merge allocated less than 8 MiB.
+(def- check-merge ((root str) (tmp str) (name str) (mem bool)) -> i64 (!io !fs !exec)
+  (let* ((a0 (probe-alloc root tmp (cat name "_0") (merge-probe 0 mem))) (a1 (probe-alloc root tmp (cat name "_1") (merge-probe 1 mem))))
+    (cond
+      ((or (fx< a0 0) (fx< a1 a0))
+       (progn (print (cat "[FAIL] alloc " name ": a probe failed (" (str a0) ", " (str a1) ")")) 2))
+      ((fx>= (fx- a1 a0) 8388608)
+       (progn (print (cat "[FAIL] alloc " name ": the refused merge allocated " (str (fx- a1 a0)) " bytes")) 3))
+      (t 0))))
 
 ;; Locate the Alien checkout root from candidate directories.
 (def- find-root ((dir (? str))) -> (? str) !fs-ro
@@ -394,9 +476,9 @@
                                        (vec "kept_str" "(p/MvStr \"hi\")" (p/MvStr "hi"))
                                        (vec "kept_bytes" "(p/MvBytes \"123456789\")" (p/MvBytes "123456789"))
                                        (vec "kept_list" "(p/MvList (vec))" (p/MvList (vec))))))
-             (r5 (check-web-admission root tmp)))
+             (rm (check-merge root tmp "search_merge" nil)) (rn (check-merge root tmp "search_merge_mem" t)) (r5 (check-web-admission root tmp)))
         (cond ((fx> r1 0) r1) ((fx> r2 0) r2) ((fx> r2d 0) r2d) ((fx> r2b 0) r2b) ((fx> r3 0) r3) ((fx> r3b 0) r3b)
-              ((fx> r3u 0) r3u) ((fx> r3r 0) r3r) ((fx> r4 0) r4) ((fx> r5 0) r5) (t 0))))))
+              ((fx> r3u 0) r3u) ((fx> r3r 0) r3r) ((fx> r4 0) r4) ((fx> rm 0) rm) ((fx> rn 0) rn) ((fx> r5 0) r5) (t 0))))))
 
 ;; Entry point: print the outcome code (0 on success).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

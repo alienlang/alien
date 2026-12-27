@@ -19,7 +19,7 @@
     cseg-matches-single cseg-matches-two-tok cseg-matches-multi
     cseg-srank-p12 cseg-bm25-single-prefix cseg-bm25-two-tok-p12 cseg-bm25-two-tok-p3
     cseg-bm25-exact-single cseg-cmp-ord-rank cseg-encode-sections
-    cseg-mat-doc-terms cseg-mat-p2o cseg-mat-p12-post cseg-mat-p12-top)
+    cseg-mat-doc-terms cseg-mat-p2o cseg-mat-p12-post cseg-mat-p12-top cseg-enc-post-slice! push-delta-i32!)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -1776,7 +1776,7 @@
         (cseg-enc-post-fast2! s3 pords ptfp (fx+ i 1) hi ord))))
 
   ;; Encode postings `[i..hi)` of one term in `cs` as delta-varints into `sb` (dispatches fast2 to 6-GP-param leaf).
-  (def- cseg-enc-post-slice! ((sb !strbuf) (pords i32-vec) (ptfp i32-vec) (pflat i32-vec) (fast2 bool)
+  (def cseg-enc-post-slice! ((sb !strbuf) (pords i32-vec) (ptfp i32-vec) (pflat i32-vec) (fast2 bool)
                               (nf i64) (i i64) (hi i64) (prev i64)) -> !strbuf
     (cond
       ((fx>= i hi) sb)
@@ -1819,7 +1819,7 @@
             (cseg-enc-terms! cs (fx+ ti 1) nt nf tm tb2 bi po1))))))
 
   ;; Push delta-varint slice `v[i..hi)` into `sb` (sb at param #0, inline < 128 fast path, prev=-1 removes has-p!).
-  (def- push-delta-i32! ((sb !strbuf) (v &i32-vec) (i i64) (hi i64) (prev i64)) -> !strbuf
+  (def push-delta-i32! ((sb !strbuf) (v &i32-vec) (i i64) (hi i64) (prev i64)) -> !strbuf
     (if (fx>= i hi) sb
       (let* ((o (i32-vec-ref v i)) (d (fx- (fx- o prev) 1)))
         (push-delta-i32! (if (fx< d 128) (strbuf-push-byte! sb d) (su/push-uvarint! sb d)) v (fx+ i 1) hi o))))

@@ -24,7 +24,7 @@
     searchdelrec-doc-count searchdelrec-deleted-count searchdelrec-bitmap searchdelrec-term-del-adj
     SearchSegAttached make-searchsegattached searchsegattached-view searchsegattached-del
     search-seg-open-view-ext search-seg-open-ext search-seg-open-view search-seg-open
-    search-seg-view-heap-bytes search-seg-view-logical-bytes
+    search-seg-view-heap-bytes
     search-seg-view-tid search-seg-view-def-version search-seg-view-seg-id search-seg-view-nfields
     search-seg-view-doc-count search-seg-view-term-count search-seg-view-block-count
     search-seg-view-pref12-count search-seg-view-rank-has-col search-seg-view-rank-desc
@@ -813,10 +813,6 @@
   ;; Heap-resident byte footprint charged against manifest-heap-budget (64 B for host-mapped vs full len for heap).
   (def search-seg-view-heap-bytes ((v SearchSegView)) -> i64
     (if (searchsegview-host-mapped v) 64 (ext-bytes-len (searchsegview-raw v))))
-
-  ;; Full logical ADMF v1 byte length used for checkpoint and compaction estimates.
-  (def search-seg-view-logical-bytes ((v SearchSegView)) -> i64
-    (ext-bytes-len (searchsegview-raw v)))
 
   ;; ---------------------------------------------------------------------------
   ;; Zero-Copy In-Place SearchSegView Accessors & Queries

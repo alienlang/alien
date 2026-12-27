@@ -562,6 +562,23 @@
 ;; Group 6 & 7: Search Profile (Quiescent Gate, BM25 + ADMF/ADMD) & Full Profile (Row-Bound Vec + Auto-Drop)
 ;; ---------------------------------------------------------------------------
 
+;; Add a fourth row in a second segment, then merge twice: the first call stores one segment under the next generation and
+;; the second changes nothing.
+(def- merge-step-ok ((st sstep/SearchState) (mg-req pr/Mv)) -> bool
+  (let* ((ops (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 4 "alpine lake" 70))))))
+         (w (car (s-call st (pr/OP-WRITE) (pr/MvList (vec ops (pr/MvInt 67108864))))))
+         (p (car (s-call w (pr/OP-PERSISTED) (pr/MvList (vec (pr/MvInt 2))))))
+         (fl (s-call p (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 11) (pr/MvInt 1)))))
+         (m1 (s-call (car fl) (pr/OP-MAINTAIN) mg-req))
+         (m2 (s-call (car m1) (pr/OP-MAINTAIN) mg-req))
+         (en (s-call (car m2) (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 13) (pr/MvInt 1)))))
+         (q (s-call (car m2) (pr/OP-SEARCH) (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "alpi") (pr/MvInt 10)
+                                                          (pr/MvBool nil) (pr/MvBool nil))))))
+    (and (fx= (list-int (cdr fl) 0) 2) (fx= (list-int (cdr m1) 0) 1) (fx= (list-int (cdr m2) 0) 1)
+         (fx= (list-int (cdr m1) 1) (fx+ (list-int (cdr fl) 1) 1)) (fx= (list-int (cdr m2) 1) (list-int (cdr m1) 1))
+         (fx= (list-int (cdr en) 0) (list-int (cdr m1) 1)) (fx= (list-sublen (cdr en) 2) 1)
+         (fx= (list-sublen (cdr q) 2) 2))))
+
 ;; Verify step_search: quiescent gate rejects register while write staged, auto-sync on publish, BM25 + cache + ADMF.
 (def- test-search-profile () -> bool
   (let* ((s0 (sstep/search-state-new (sc/PROFILE-SEARCH) (pr/ADMP-MAX-HEAP-BYTES)))
@@ -583,6 +600,11 @@
                                                     (pr/MvBool nil) (pr/MvBool nil)))))
          (q2 (s-call (car q1) (pr/OP-SEARCH) (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "alpi") (pr/MvInt 10)
                                                            (pr/MvBool nil) (pr/MvBool nil)))))
+         ;; All docs are still in the delta: the merge step changes nothing, so the next query still hits the cache.
+         (mg-req (pr/MvList (vec (pr/MvInt 12) (pr/MvInt 1) (pr/MvInt 100))))
+         (mg0 (s-call (car q2) (pr/OP-MAINTAIN) mg-req))
+         (q2b (s-call (car mg0) (pr/OP-SEARCH) (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "alpi") (pr/MvInt 10)
+                                                             (pr/MvBool nil) (pr/MvBool nil)))))
          (qm (s-call (car q2) (pr/OP-SEARCH) (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "alp") (pr/MvInt 10)
                                                            (pr/MvBool nil) (pr/MvBool t)))))
          (fl (s-call (car qm) (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 11) (pr/MvInt 1)))))
@@ -594,7 +616,11 @@
                                      (vec-ref (if (null en-xs) (vec) en-xs) 2)))))
          (q3 (s-call (car reop) (pr/OP-SEARCH) (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "alpi") (pr/MvInt 10)
                                                              (pr/MvBool nil) (pr/MvBool nil))))))
-    (and (chk "nonq-rej" (fx= (pr/msg-code (cdr r-nonq)) (sc/status-from-eng (en/EngInvalidState))))
+    (and (chk "idle merge keeps the cache"
+              (and (fx= (pr/msg-code (cdr mg0)) (sc/STATUS-OK)) (fx= (list-int (cdr mg0) 0) 0)
+                   (fx= (pr/msg-code (cdr q2b)) (sc/STATUS-OK)) (list-bool (cdr q2b) 3)))
+         (chk "merge step stores the merged index" (merge-step-ok (car reop) mg-req))
+         (chk "nonq-rej" (fx= (pr/msg-code (cdr r-nonq)) (sc/status-from-eng (en/EngInvalidState))))
          (chk "reg-ok" (and (fx= (pr/msg-code (cdr r-reg)) (sc/STATUS-OK)) (fx= (list-int (cdr r-reg) 0) 3)))
          (chk "q1" (and (fx= (pr/msg-code (cdr q1)) (sc/STATUS-OK)) (fx= (list-sublen (cdr q1) 2) 2)))
          (chk "q2-cache" (and (fx= (pr/msg-code (cdr q2)) (sc/STATUS-OK)) (fx= (list-sublen (cdr q2) 2) 1)
