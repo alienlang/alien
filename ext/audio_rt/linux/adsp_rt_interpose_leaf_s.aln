@@ -1,0 +1,88 @@
+;;; Freestanding Typed Alien-S dispatch policy for the Linux LD_PRELOAD RT-safety interposer
+;;; (`ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln`; zero GC, zero libc, zero UND). The arena,
+;;; atomic init gate, callback depth, bounds arithmetic and violation text already live in
+;;; `../native/adsp_interpose_s.aln`, so this module holds only the precedence that used to sit
+;;; inside the C wrappers: which allocator serves a call while symbols are still resolving, when a
+;;; fortified entry point must abort instead of forwarding, and which member of a fallback chain
+;;; wins. C keeps the parts that can't move, namely the intercepted signatures themselves, the
+;;; `dlsym(RTLD_NEXT)` table, the initial-exec TLS words and the varargs it has to consume.
+;;; Compiled with `--alien-s --hidden -O2 --verify-ir --emit-header adsp_rt_interpose_leaf_s.h`;
+;;; `--verify-ir` runs the independent `--strict-unpriv` IR verifier, which isn't a compiler flag.
+;;;
+;;; The route bindings match the IP_* enum in `adsp_rt_interpose.c`. Flags read as booleans,
+;;; so any nonzero value counts as set. Each leaf decides from its arguments alone.
+
+;; Route a plain allocation: the bootstrap arena serves it while this thread is resolving symbols
+;; or when the real symbol never resolved, because calling through a null or half-published table
+;; is exactly the reentrancy the arena exists to absorb.
+(def adsp_rt_ip_alloc_route ((resolving i64) (has_real i64)) -> i64
+  (let ((real i64 0) (boot i64 1))
+    (return (if (or (!= resolving 0) (= has_real 0)) boot real))))
+
+;; Route `calloc`, where overflow only matters on the arena path. The real `calloc` keeps its own
+;; overflow and `errno` behavior, so the leaf must not reject a call the real symbol would serve.
+(def adsp_rt_ip_calloc_route ((resolving i64) (has_real i64) (mul_ovf i64)) -> i64
+  (let ((real i64 0) (boot i64 1) (no_symbol i64 2))
+    (if (and (= resolving 0) (!= has_real 0)) (return real))
+    (return (if (!= mul_ovf 0) no_symbol boot))))
+
+;; Route `realloc`. An arena pointer always takes the copy-out path, since libc never owned it;
+;; otherwise a missing or still-resolving real symbol can serve a fresh allocation from the arena,
+;; but it can't move a heap block it doesn't own, so a non-null pointer gets no symbol.
+(def adsp_rt_ip_realloc_route ((is_boot i64) (resolving i64) (has_real i64) (has_ptr i64)) -> i64
+  (let ((real i64 0) (boot i64 1) (no_symbol i64 2) (boot_ptr i64 3))
+    (if (!= is_boot 0) (return boot_ptr))
+    (if (and (= resolving 0) (!= has_real 0)) (return real))
+    (return (if (!= has_ptr 0) no_symbol boot))))
+
+;; Route `reallocarray` in the order glibc's contract needs: overflow rejects with ENOMEM before
+;; anything looks at the pointer, an arena pointer goes through `realloc`, and only then does the
+;; resolving state matter. A libc without `reallocarray` still serves the call through `realloc`.
+(def adsp_rt_ip_reallocarray_route ((mul_ovf i64) (is_boot i64) (resolving i64) (has_ptr i64) (has_array i64) (has_realloc i64)) -> i64
+  (let ((real i64 0) (boot i64 1) (no_symbol i64 2) (boot_ptr i64 3) (no_memory i64 4) (alt i64 5))
+    (if (!= mul_ovf 0) (return no_memory))
+    (if (!= is_boot 0) (return boot_ptr))
+    (if (!= resolving 0) (return (if (!= has_ptr 0) no_symbol boot)))
+    (if (!= has_array 0) (return real))
+    (return (if (!= has_realloc 0) alt no_symbol))))
+
+;; Return 1 iff `free` finishes without initializing: null is a no-op in C, and an arena pointer
+;; stays allocated for the life of the process. Keeping this ahead of initialization matters,
+;; because the dynamic loader can free bootstrap memory before the interposer may call `dlsym`.
+(def adsp_rt_ip_free_early ((has_ptr i64) (is_boot i64)) -> i64
+  (return (if (or (= has_ptr 0) (!= is_boot 0)) 1 0)))
+
+;; Bytes to copy when an arena block moves out, as the unsigned minimum of the new and recorded
+;; sizes. The comparison has to be unsigned, since a size past 2^63 arrives here as a negative
+;; `i64` and must still lose to the small recorded size rather than win.
+(def adsp_rt_ip_copy_len ((new_sz i64) (old_sz i64)) -> i64
+  (return (if (u< new_sz old_sz) new_sz old_sz)))
+
+;; Route a glibc fortified entry point such as `__read_chk`. A resolved checked symbol does its own
+;; bounds work and its own diagnostics, so it wins outright; the local fallback may run only after
+;; the bounds check passes, and a failure aborts the way `__chk_fail` would.
+(def adsp_rt_ip_chk_route ((has_chk i64) (in_bounds i64)) -> i64
+  (let ((real i64 0) (abort_call i64 6) (fallback i64 7))
+    (if (!= has_chk 0) (return real))
+    (return (if (= in_bounds 0) abort_call fallback))))
+
+;; Pick a fallback chain's winner, for the fortified stdio forms that can degrade to the plain
+;; symbol and for `fread_unlocked`. The wrapper still owns what "no symbol" returns, because that
+;; differs between a count, `EOF` and -1, and only the C signature knows which one its callers expect.
+(def adsp_rt_ip_chain_route ((has_primary i64) (has_secondary i64)) -> i64
+  (let ((real i64 0) (no_symbol i64 2) (alt i64 5))
+    (if (!= has_primary 0) (return real))
+    (return (if (!= has_secondary 0) alt no_symbol))))
+
+;; Return 1 iff `mremap` flags carry the fixed-address bit the caller passed in, which is the only
+;; case that consumes a varargs address. The mask comes from C because `MREMAP_FIXED` is a libc
+;; header value, and a zero mask therefore never claims an argument that isn't there.
+(def adsp_rt_ip_mremap_fixed ((flags i64) (fixed_mask i64)) -> i64
+  (return (if (!= (bit-and flags fixed_mask) 0) 1 0)))
+
+;; Map the raw `clock_nanosleep` syscall fallback onto that function's return contract, which
+;; reports an error number directly instead of returning -1. A failure that somehow left `errno`
+;; clear still has to report something, so it falls back to the `ENOSYS` value C passed in.
+(def adsp_rt_ip_clock_nanosleep_result ((rc i64) (err i64) (enosys i64)) -> i64
+  (if (= rc 0) (return 0))
+  (return (if (!= err 0) err enosys)))

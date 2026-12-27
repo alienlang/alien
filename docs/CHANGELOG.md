@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The Linux RT-safety interposer now uses Typed Alien-S for allocator precedence, fortified abort or
+  forward decisions, and fallback routes. C still looks up symbols and checks their presence. The
+  `__fread_unlocked_chk` fallback dispatches locally when the checked libc symbol is absent, avoiding
+  recursion through an overriding `fread_unlocked`. The unpinned Linux comparison measured about 17.1 ns
+  versus 13.4 ns before per outside-callback `malloc`/`free` pair in linked mode (roughly 28% slower).
 - The CoreAudio core now uses verified Typed Alien-S for buffer silencing, callback plans and telemetry,
   capture and chunk decisions, and manager transitions. Its C shell keeps allocation, gate atomics and calls
   through function pointers, and the shell drops from 257 to 232 lines. Build the policy with

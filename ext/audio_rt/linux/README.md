@@ -7,8 +7,11 @@ Development and CI host support for `audio_rt` on Linux (see `docs/designs/audio
 
 Both files call Typed Alien-S leaves. `docs/audio-dsp.md` shows how to generate `adsp_shim_leaf_s.h`
 and `adsp_linux_periodic_leaf_s.h` and link both compiled leaf objects into the periodic harness.
-The interposer needs `adsp_interpose_s.h` only when the build sets `ADSP_INTERPOSE_USE_S=1`; the exact command
-is at the top of `adsp_rt_interpose.c`, and a build without the define uses the inline standalone fallback in
-that file, below its `_FORTIFY_SOURCE` undef.
+The interposer uses `../native/adsp_interpose_s.aln` for the bootstrap arena, init gate, callback depth,
+bounds checks and violation text. It uses `adsp_rt_interpose_leaf_s.aln` for allocator precedence,
+fortified abort or forward decisions, and fallback routes. The C wrappers look up symbols and check
+their presence. The linked build (`ADSP_INTERPOSE_USE_S=1`) needs both generated headers and objects.
+See the command at the top of `adsp_rt_interpose.c`. The standalone build uses the inline copies
+below that file's `_FORTIFY_SOURCE` undef.
 
 Linux numbers from this harness are development indicators only and are never published as headlines.
