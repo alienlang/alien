@@ -21,10 +21,10 @@ AT_PTX_SRCS := $(ALIEN_LIB_DIR)/common_util.aln $(ALIEN_LIB_DIR)/ml/ptx_mods/ae_
                $(ALIEN_LIB_DIR)/ptx_models_mods/train_ptx_core.aln $(ALIEN_LIB_DIR)/ptx_models_mods/train_ptx_norm.aln \
                $(ALIEN_LIB_DIR)/ptx_models_mods/train_ptx_loss_opt.aln $(ALIEN_LIB_DIR)/ptx_models_mods/train_ptx_fa2_fwd.aln \
                $(ALIEN_LIB_DIR)/ptx_models_mods/train_ptx_fa2_bwd.aln $(ALIEN_LIB_DIR)/ptx_models_mods/train_ptx_fp8.aln \
-               $(ALIEN_LIB_DIR)/ptx_models_mods/train_ptx_fa3_sm90.aln $(ALIEN_LIB_DIR)/ptx_models_mods/train_ptx_all.aln
+               $(ALIEN_LIB_DIR)/ptx_models_mods/train_ptx_fa3_sm90.aln $(ALIEN_LIB_DIR)/ptx_models_mods/train_ptx_all.aln $(ALIEN_LIB_DIR)/ptx_models_mods/train_ptx_fa2_sm80_opt.aln
 
 AT_ENG_SRCS := at_cuda_ffi.aln at_state.aln at_gemm.aln at_step_setup.aln \
-               at_step.aln train_planner_core.aln at_ops.aln at_engine.aln
+               at_step.aln train_planner_core.aln at_ops.aln $(ALIEN_LIB_DIR)/ptx_models_mods/train_ptx_fa2_sm80_opt.aln at_engine.aln
 
 LEAF_LIB_DEPS := $(ALIEN_LIB_DIR)/sh.aln $(ALIEN_LIB_DIR)/str.aln
 
@@ -88,7 +88,7 @@ arena-layout: $(ALIEN_DEP) $(ALIEN_RUN_DEP) $(VERIFIER_DEP)
 test-host: c11-check host-whitebox arena-layout test-pure-aln smoke-compile
 
 at_engine.o: $(AT_ENG_SRCS) $(AT_PTX_SRCS) $(ALIEN_DEP)
-	"$(ALIEN)" --lib -O2 --strict-c-abi --lib-prefix at_ --lib-dir . --lib-dir "$(ALIEN_LIB_DIR)" \
+	"$(ALIEN)" --lib -O2 --strict-c-abi --lib-prefix at_ --lib-dir "$(ALIEN_LIB_DIR)" \
 	  --out-obj "$@" --file at_engine.aln
 
 at_cu_drv.o: ../hopper/h100_cu_driver.c
@@ -116,11 +116,11 @@ spill-gate: emit_train_ptx.aln $(AT_PTX_SRCS) $(ALIEN_RUN_DEP)
 	}; \
 	check_one sm_80 .tr_m1.ptx .tr_m1_80.cubin .tr_m1_80.log 30; \
 	check_one sm_90a .tr_m1.ptx .tr_m1_90a.cubin .tr_m1_90a.log 30; \
-	check_one sm_80 .tr_m2.ptx .tr_m2_80.cubin .tr_m2_80.log 9; \
-	check_one sm_90a .tr_m2.ptx .tr_m2_90a.cubin .tr_m2_90a.log 9; \
+	check_one sm_80 .tr_m2.ptx .tr_m2_80.cubin .tr_m2_80.log 12; \
+	check_one sm_90a .tr_m2.ptx .tr_m2_90a.cubin .tr_m2_90a.log 12; \
 	check_one sm_90a .tr_m3.ptx .tr_m3_90a.cubin .tr_m3_90a.log 11; \
 	check_one sm_90a .tr_m4.ptx .tr_m4_90a.cubin .tr_m4_90a.log 7; \
-	echo "[PASS] Spill gate: 96/96 kernel-arch builds verified (0 stack, 0 spill stores, 0 spill loads across 57 Pure-Alien kernels on sm_80 & sm_90a)"
+	echo "[PASS] Spill gate: 102/102 kernel-arch builds verified (0 stack, 0 spill stores, 0 spill loads across 60 Pure-Alien kernels on sm_80 & sm_90a)"
 
 libalien_train_cuda.a: at_engine.o at_cu_drv.o at_arena_leaves.o
 	$(AR) rcs $@ at_engine.o at_cu_drv.o at_arena_leaves.o

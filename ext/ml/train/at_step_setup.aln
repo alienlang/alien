@@ -432,8 +432,8 @@
          (st/at-klaunch eng (ffi-read-i64 eng (st/ENG_MOD4)) "k_fa3_fwd_d128_sm90"
                         gx (fx/ (fx+ seq-t 127) 128) 1 256 1 1 98304 stream))
         ((fx= Dh 64)
-         (st/at-klaunch eng (ffi-read-i64 eng (st/ENG_MOD2)) "k_fa2_fwd_d64"
-                        gx (fx/ (fx+ seq-t 127) 128) 1 256 1 1 49152 stream))
+         (st/at-klaunch eng (ffi-read-i64 eng (st/ENG_MOD2)) "k_fa2_fwd_d64_fast"
+                        gx (fx/ (fx+ seq-t 127) 128) 1 256 1 1 32768 stream))
         (t
          (st/at-klaunch eng (ffi-read-i64 eng (st/ENG_MOD2)) "k_fa2_fwd_d128"
                         gx (fx/ (fx+ seq-t 63) 64) 1 128 1 1 81920 stream)))))
@@ -446,10 +446,16 @@
            (hpc (if (fx= Dh 64) 16 8))
            (pgrid (fx/ (fx+ (fx* (fx* B nh) seq-t) (fx- hpc 1)) hpc))
            (m2 (ffi-read-i64 eng (st/ENG_MOD2)))
-           (m4 (ffi-read-i64 eng (st/ENG_MOD4))))
-      (st/at-karg-u64 eng 0 ao) (st/at-karg-u64 eng 1 dao) (st/at-karg-u64 eng 2 fa-d)
-      (st/at-karg-u64 eng 3 (if (fx= det 0) dq 0))
-      (st/at-karg-u32 eng 4 B) (st/at-karg-u32 eng 5 seq-t) (st/at-karg-u32 eng 6 nh) (st/at-karg-u32 eng 7 Dh)
+           (m4 (ffi-read-i64 eng (st/ENG_MOD4)))
+           (use-fa2-d64-split (and (not use-fa3) (fx= Dh 64))))
+      (st/at-karg-u64 eng 0 ao)
+      (st/at-karg-u64 eng 1 dao)
+      (st/at-karg-u64 eng 2 fa-d)
+      (st/at-karg-u64 eng 3 (if (and (fx= det 0) (not use-fa2-d64-split)) dq 0))
+      (st/at-karg-u32 eng 4 B)
+      (st/at-karg-u32 eng 5 seq-t)
+      (st/at-karg-u32 eng 6 nh)
+      (st/at-karg-u32 eng 7 Dh)
       (let ((r0 (st/at-klaunch eng m2 "k_fa2_bwd_preprocess" pgrid 1 1 128 1 1 0 stream)))
         (if (not (fx= r0 0)) r0
           (let ((gkv-x (fx* B nkv)) (gkv-y (fx/ (fx+ seq-t 127) 128)))
@@ -457,14 +463,12 @@
             (st/at-karg-u64 eng 2 fa-m) (st/at-karg-u64 eng 3 fa-l) (st/at-karg-u64 eng 4 fa-d)
             (st/at-karg-u64 eng 5 dq) (st/at-karg-u64 eng 6 dk) (st/at-karg-u64 eng 7 dv)
             (st/at-karg-u32 eng 8 seq-t) (st/at-karg-u32 eng 9 nh) (st/at-karg-u32 eng 10 nkv) (st/at-karg-f32 eng 11 scale)
-            (if (fx= det 0)
+            (if (and (fx= det 0) (not use-fa2-d64-split))
               (cond
                 ((and use-fa3 (fx= Dh 64))
                  (st/at-klaunch eng m4 "k_fa3_bwd_dkv_dq_d64_sm90" gkv-x gkv-y 1 256 1 1 83456 stream))
                 (use-fa3
                  (st/at-klaunch eng m4 "k_fa3_bwd_dkv_dq_d128_sm90" gkv-x gkv-y 1 256 1 1 148992 stream))
-                ((fx= Dh 64)
-                 (st/at-klaunch eng m2 "k_fa2_bwd_dkv_dq_d64" gkv-x gkv-y 1 256 1 1 84480 stream))
                 (t
                  (st/at-klaunch eng m2 "k_fa2_bwd_dkv_dq_d128" gkv-x gkv-y 1 256 1 1 133632 stream)))
               (let ((r1 (cond
@@ -473,7 +477,7 @@
                           (use-fa3
                            (st/at-klaunch eng m4 "k_fa3_bwd_dkv_d128_sm90" gkv-x gkv-y 1 256 1 1 132608 stream))
                           ((fx= Dh 64)
-                           (st/at-klaunch eng m2 "k_fa2_bwd_dkv_d64" gkv-x gkv-y 1 256 1 1 68096 stream))
+                           (st/at-klaunch eng m2 "k_fa2_bwd_dkv_d64_fast" gkv-x gkv-y 1 256 1 1 67072 stream))
                           (t
                            (st/at-klaunch eng m2 "k_fa2_bwd_dkv_d128" gkv-x gkv-y 1 256 1 1 133632 stream)))))
                 (if (not (fx= r1 0)) r1
@@ -483,7 +487,7 @@
                     (st/at-karg-u64 eng 5 dq)
                     (st/at-karg-u32 eng 6 seq-t) (st/at-karg-u32 eng 7 nh) (st/at-karg-u32 eng 8 nkv) (st/at-karg-f32 eng 9 scale)
                     (if (fx= Dh 64)
-                      (st/at-klaunch eng m2 "k_fa2_bwd_dq_d64" (fx* B nh) (fx/ (fx+ seq-t 63) 64) 1 128 1 1 33536 stream)
+                      (st/at-klaunch eng m2 "k_fa2_bwd_dq_d64_fast" (fx* B nh) (fx/ (fx+ seq-t 63) 64) 1 128 1 1 49920 stream)
                       (st/at-klaunch eng m2 "k_fa2_bwd_dq_d128" (fx* B nh) (fx/ (fx+ seq-t 63) 64) 1 128 1 1 66304 stream)))))))))))
 
   ;; Copies AtDeviceOutputSlot (80 B) into AtStepMetrics (104 B) leaving wall/gpu/submit timing slots intact.

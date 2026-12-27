@@ -74,35 +74,109 @@
            (b (fxand (fxshr (fxxor h v) 30) 1073741823)))
       (fxand (fx* (fxxor a b) 265443577) 1073741823)))
 
-  ;; Queries deterministic CUBLASLT_REDUCTION_SCHEME_NONE heuristic into embedded ENG_LT_HEUR_SCR (zero heap alloc).
-  (def- query-det-algo ((eng int) (op int) (la int) (lb int) (lc int) (ld int)
-                        (aa i64) (ab i64) (ac i64) (algo-dst int)) -> bool !ffi
+  ;; Queries up to 16 heuristics into ENG_LT_HEUR_SCR (returns count, or 0 on error).
+  (def- query-heur-list ((eng int) (op int) (la int) (lb int) (lc int) (ld int)
+                         (aa i64) (ab i64) (ac i64) (det-only bool)) -> i64 !ffi
     (let* ((scr (+ eng (st/ENG_SCR)))
            (wsb (ffi-read-i64 eng (st/ENG_LT_WSB)))
-           (_ (ffi-write-u64 scr 0 0))
-           (pr0 (cu/c-lt-pref-new scr)))
-      (if (not (fx= pr0 0)) nil
-        (let* ((pref (ffi-read-u64 scr 0))
-               (_ (ffi-write-i64 scr 8 wsb))
-               (s0 (cu/c-lt-pref-set pref (PREF_MAX_WS) (+ scr 8) 8))
-               (_ (ffi-write-i32 scr 16 aa))
-               (s1 (if (fx= s0 0) (cu/c-lt-pref-set pref (PREF_ALIGN_A) (+ scr 16) 4) s0))
-               (_ (ffi-write-i32 scr 20 ab))
-               (s2 (if (fx= s1 0) (cu/c-lt-pref-set pref (PREF_ALIGN_B) (+ scr 20) 4) s1))
-               (_ (ffi-write-i32 scr 24 ac))
-               (s3 (if (fx= s2 0) (cu/c-lt-pref-set pref (PREF_ALIGN_C) (+ scr 24) 4) s2))
-               (s4 (if (fx= s3 0) (cu/c-lt-pref-set pref (PREF_ALIGN_D) (+ scr 24) 4) s3))
-               (_ (ffi-write-i32 scr 28 0))
-               (s5 (if (fx= s4 0) (cu/c-lt-pref-set pref (PREF_RED_MASK) (+ scr 28) 4) s4)))
+           (_ (ffi-write-u64 scr 16 0))
+           (pr0 (cu/c-lt-pref-new (+ scr 16))))
+      (if (not (fx= pr0 0))
+        0
+        (let* ((pref (ffi-read-u64 scr 16))
+               (_ (ffi-write-i64 scr 24 wsb))
+               (s0 (cu/c-lt-pref-set pref (PREF_MAX_WS) (+ scr 24) 8))
+               (_ (ffi-write-i32 scr 32 aa))
+               (s1 (if (fx= s0 0) (cu/c-lt-pref-set pref (PREF_ALIGN_A) (+ scr 32) 4) s0))
+               (_ (ffi-write-i32 scr 36 ab))
+               (s2 (if (fx= s1 0) (cu/c-lt-pref-set pref (PREF_ALIGN_B) (+ scr 36) 4) s1))
+               (_ (ffi-write-i32 scr 40 ac))
+               (s3 (if (fx= s2 0) (cu/c-lt-pref-set pref (PREF_ALIGN_C) (+ scr 40) 4) s2))
+               (s4 (if (fx= s3 0) (cu/c-lt-pref-set pref (PREF_ALIGN_D) (+ scr 40) 4) s3))
+               (_ (ffi-write-i32 scr 44 0))
+               (s5 (if (and (fx= s4 0) det-only) (cu/c-lt-pref-set pref (PREF_RED_MASK) (+ scr 44) 4) s4)))
           (if (not (fx= s5 0))
-            (progn (cu/c-lt-pref-del pref) nil)
+            (progn (cu/c-lt-pref-del pref) 0)
             (let* ((heur (+ eng (st/ENG_LT_HEUR_SCR)))
-                   (_ (ffi-write-i32 scr 32 0))
-                   (hs (cu/c-lt-heur (ffi-read-u64 eng (st/ENG_LT_H)) op la lb lc ld pref 16 heur (+ scr 32)))
-                   (ret (ffi-read-i32 scr 32)))
+                   (_ (ffi-write-i32 scr 48 0))
+                   (hs (cu/c-lt-heur (ffi-read-u64 eng (st/ENG_LT_H)) op la lb lc ld pref 16 heur (+ scr 48)))
+                   (ret (ffi-read-i32 scr 48)))
               (cu/c-lt-pref-del pref)
-              (if (or (not (fx= hs 0)) (fx<= ret 0)) nil
-                (progn (cu/c-memcpy algo-dst heur 64) t))))))))
+              (cond
+                ((or (not (fx= hs 0)) (fx<= ret 0)) 0)
+                ((fx> ret 16) 16)
+                (t ret))))))))
+
+  ;; Queries deterministic CUBLASLT_REDUCTION_SCHEME_NONE heuristic into algo-dst (zero heap alloc).
+  (def- query-det-algo ((eng int) (op int) (la int) (lb int) (lc int) (ld int)
+                        (aa i64) (ab i64) (ac i64) (algo-dst int)) -> bool !ffi
+    (let ((ret (query-heur-list eng op la lb lc ld aa ab ac t)))
+      (if (fx<= ret 0) nil
+        (progn (cu/c-memcpy algo-dst (+ eng (st/ENG_LT_HEUR_SCR)) 64) t))))
+
+  ;; Runs n matmul launches in a loop on stream. Returns 0 on OK.
+  (def- run-lt-n ((h int) (op int) (scr int) (dA int) (la int) (dB int) (lb int) (dC int) (lc int) (ld int)
+                  (algo int) (ws int) (wsb i64) (stream int) (n i64)) -> i64 !ffi
+    (if (fx<= n 0) 0
+      (let ((rc (cu/c-lt-matmul h op scr dA la dB lb (+ scr 4) dC lc dC ld algo ws wsb stream)))
+        (if (not (fx= rc 0)) rc
+          (run-lt-n h op scr dA la dB lb dC lc ld algo ws wsb stream (fx- n 1))))))
+
+  ;; Times one cuBLASLt algo candidate (nwarm warmup + nrep timed reps). Returns total ms (> 0) or -1.0.
+  (def- time-lt-cand ((eng int) (op int) (dA int) (la int) (dB int) (lb int) (dC int) (lc int) (ld int)
+                      (algo int) (stream int) (nwarm i64) (nrep i64)) -> f64 !ffi
+    (let* ((h (ffi-read-u64 eng (st/ENG_LT_H)))
+           (scr (+ eng (st/ENG_SCR)))
+           (ws (ffi-read-u64 eng (st/ENG_LT_WS)))
+           (wsb (ffi-read-i64 eng (st/ENG_LT_WSB)))
+           (e0 (ffi-read-u64 eng (st/ENG_EV_T0)))
+           (e1 (ffi-read-u64 eng (st/ENG_EV_T1)))
+           (w0 (run-lt-n h op scr dA la dB lb dC lc ld algo ws wsb stream nwarm)))
+      (if (not (fx= w0 0)) -1.0
+        (let* ((r0 (cu/cu-ev-rec e0 stream))
+               (m0 (if (fx= r0 0) (run-lt-n h op scr dA la dB lb dC lc ld algo ws wsb stream nrep) r0))
+               (r1 (if (fx= m0 0) (cu/cu-ev-rec e1 stream) m0))
+               (rs (if (fx= r1 0) (cu/cu-ev-sync e1) r1)))
+          (if (not (fx= rs 0)) -1.0
+            (cu/cu-ev-elapsed e0 e1 (+ scr 8)))))))
+
+  ;; Loops over heuristic entries [i..nret) (each 96 B: +0 algo[64], +64 ws[8], +72 state[4]) to find fastest algo.
+  (def- autotune-scan ((eng int) (op int) (dA int) (la int) (dB int) (lb int) (dC int) (lc int) (ld int)
+                       (stream int) (i i64) (nret i64) (best-idx i64) (best-ms f64)) -> (pair i64 f64) !ffi
+    (if (fx>= i nret) (cons best-idx best-ms)
+      (let* ((ent (+ (+ eng (st/ENG_LT_HEUR_SCR)) (fx* i 96)))
+             (st-ok (fx= (ffi-read-i32 ent 72) 0))
+             (ws-ok (fx<= (ffi-read-i64 ent 64) (ffi-read-i64 eng (st/ENG_LT_WSB)))))
+        (if (and st-ok ws-ok)
+          (let ((ms (time-lt-cand eng op dA la dB lb dC lc ld ent stream 2 5)))
+            (if (and (f64> ms 0.0) (f64< ms best-ms))
+              (autotune-scan eng op dA la dB lb dC lc ld stream (fx+ i 1) nret i ms)
+              (autotune-scan eng op dA la dB lb dC lc ld stream (fx+ i 1) nret best-idx best-ms)))
+          (autotune-scan eng op dA la dB lb dC lc ld stream (fx+ i 1) nret best-idx best-ms)))))
+
+  ;; Eager-warmup autotuner (det-mode == 2): scans up to 16 heuristics, then confirms winner via symmetric A-B-B-A
+  ;; against NULL (strict >= 0.8% gain required) so clock drift or noise never selects a slower algorithm.
+  (def- autotune-lt-algo ((eng int) (op int) (dA int) (la int) (dB int) (lb int) (dC int) (lc int) (ld int)
+                          (aa i64) (ab i64) (ac i64) (alpha f64) (beta f64) (stream int) (algo-dst int)) -> bool !ffi
+    (let* ((scr (+ eng (st/ENG_SCR)))
+           (_ (progn (ffi-write-f32 scr 0 alpha) (ffi-write-f32 scr 4 beta)))
+           (nret (query-heur-list eng op la lb lc ld aa ab ac nil)))
+      (if (fx<= nret 1) nil
+        (let ((def-ms (time-lt-cand eng op dA la dB lb dC lc ld 0 stream 3 5)))
+          ;; Skip mock-CUDA (def-ms <= 0.0) and tiny unit-test shapes (< 0.25 ms for 5 reps == 50 us/call).
+          (if (f64< def-ms 0.25) nil
+            (let* ((best (autotune-scan eng op dA la dB lb dC lc ld stream 0 nret -1 def-ms))
+                   (bidx (car best)) (bms (cdr best)))
+              (if (or (fx< bidx 0) (not (f64< bms (f64* def-ms 0.992)))) nil
+                ;; 4-leg symmetric A-B-B-A confirmation: def_a, cand_a, cand_b, def_b (6 reps each)
+                (let* ((cand (+ (+ eng (st/ENG_LT_HEUR_SCR)) (fx* bidx 96)))
+                       (tda (time-lt-cand eng op dA la dB lb dC lc ld 0 stream 1 6))
+                       (tca (if (f64> tda 0.0) (time-lt-cand eng op dA la dB lb dC lc ld cand stream 1 6) -1.0))
+                       (tcb (if (f64> tca 0.0) (time-lt-cand eng op dA la dB lb dC lc ld cand stream 1 6) -1.0))
+                       (tdb (if (f64> tcb 0.0) (time-lt-cand eng op dA la dB lb dC lc ld 0 stream 1 6) -1.0)))
+                  (if (and (f64> tdb 0.0) (f64< (f64+ tca tcb) (f64* (f64+ tda tdb) 0.992)))
+                    (progn (cu/c-memcpy algo-dst cand 64) t)
+                    nil)))))))))
 
   ;; ============================================================================
   ;; BF16 Cache: slot layout (160 B):
@@ -128,8 +202,10 @@
 
   (def- bf16-get-or-create ((eng int) (cm i64) (cn i64) (ck i64) (opA i64) (opB i64)
                             (rA i64) (cA i64) (lda i64) (rB i64) (cB i64) (ldb i64) (ldc i64)
-                            (out-fp32 i64) (beta-nz i64) (aa i64) (ab i64) (ac i64)) -> int !ffi
-    (let* ((det (ffi-read-i32 eng (st/ENG_LT_DET)))
+                            (out-fp32 i64) (beta-nz i64) (aa i64) (ab i64) (ac i64)
+                            (dA int) (dB int) (dC int) (alpha f64) (beta f64) (stream int)) -> int !ffi
+    (let* ((det-mode (ffi-read-i32 eng (st/ENG_LT_DET)))
+           (det (if (fx= det-mode 1) 1 0))
            (fl (fxor opA (fxor (fxshl opB 2) (fxor (fxshl out-fp32 4) (fxor (fxshl beta-nz 6)
                      (fxor (fxshl det 8) (fxor (fxshl (cu/at-encode-align aa) 10)
                            (fxor (fxshl (cu/at-encode-align ab) 18) (fxshl (cu/at-encode-align ac) 26)))))))))
@@ -157,8 +233,11 @@
                 (lc (ffi-read-u64 scr 24)) (ld (ffi-read-u64 scr 32)))
            (if (not (fx= e6 0))
              (progn (cu/c-lt-lay-del la) (cu/c-lt-lay-del lb) (cu/c-lt-lay-del lc) (cu/c-lt-lay-del ld) (cu/c-lt-desc-del op) 0)
-             (let ((ok-algo (if (fx= det 0) t (query-det-algo eng op la lb lc ld aa ab ac (+ sl 80)))))
-               (if (not ok-algo)
+             (let* ((ok-det (if (fx= det 0) t (query-det-algo eng op la lb lc ld aa ab ac (+ sl 80))))
+                    (tuned (if (and ok-det (fx= det-mode 2))
+                             (autotune-lt-algo eng op dA la dB lb dC lc ld aa ab ac alpha beta stream (+ sl 80))
+                             nil)))
+               (if (not ok-det)
                  (progn (cu/c-lt-lay-del la) (cu/c-lt-lay-del lb) (cu/c-lt-lay-del lc) (cu/c-lt-lay-del ld) (cu/c-lt-desc-del op) 0)
                  (progn
                    (ffi-write-i32 sl 8 cm) (ffi-write-i32 sl 12 cn) (ffi-write-i32 sl 16 ck)
@@ -166,7 +245,7 @@
                    (ffi-write-i64 sl 32 fl)
                    (ffi-write-u64 sl 40 op) (ffi-write-u64 sl 48 la) (ffi-write-u64 sl 56 lb)
                    (ffi-write-u64 sl 64 lc) (ffi-write-u64 sl 72 ld)
-                   (ffi-write-i64 sl 144 (if (fx= det 0) 0 1))
+                   (ffi-write-i64 sl 144 (if (or (not (fx= det 0)) tuned) 1 0))
                    (ffi-write-i64 sl 0 1) sl)))))))))
 
   ;; Row-major BF16 GEMM: D[M,N] = alpha * op(A) @ op(B) + beta * C[M,N]. Returns cublasStatus_t (0 == OK).
@@ -180,7 +259,8 @@
            (rB (if (fx= trA 0) K M)) (cB (if (fx= trA 0) M K))
            (aa (cu/at-ptr-align-cap dB)) (ab (cu/at-ptr-align-cap dA)) (ac (cu/at-ptr-align-cap dC))
            (bnz (if (f64= beta 0.0) 0 1))
-           (sl (bf16-get-or-create eng N M K opA opB rA cA ldb-r rB cB lda-r ldc-r out-fp32 bnz aa ab ac)))
+           (sl (bf16-get-or-create eng N M K opA opB rA cA ldb-r rB cB lda-r ldc-r out-fp32 bnz aa ab ac
+                                   dB dA dC alpha beta stream)))
       (if (= sl 0) 15
         (let ((scr (+ eng (st/ENG_SCR))))
           (ffi-write-f32 scr 0 alpha) (ffi-write-f32 scr 4 beta)
@@ -214,8 +294,10 @@
   (def- ptr-hash-lo ((p int)) -> i64 (cu/at-narrow-int (mod p 1073741824)))
 
   (def- fp8-get-or-create ((eng int) (M i64) (N i64) (K i64) (a-e5m2 i64) (out-fp32 i64) (bnz i64) (fast-acc i64)
-                           (sc-a int) (sc-b int) (aa i64) (ab i64) (ac i64)) -> int !ffi
-    (let* ((det (ffi-read-i32 eng (st/ENG_LT_DET)))
+                           (sc-a int) (sc-b int) (aa i64) (ab i64) (ac i64)
+                           (dA int) (dB int) (dC int) (alpha f64) (beta f64) (stream int)) -> int !ffi
+    (let* ((det-mode (ffi-read-i32 eng (st/ENG_LT_DET)))
+           (det (if (fx= det-mode 1) 1 0))
            (fl (fxor a-e5m2 (fxor (fxshl out-fp32 2) (fxor (fxshl bnz 4) (fxor (fxshl fast-acc 6)
                      (fxor (fxshl det 8) (fxor (fxshl (cu/at-encode-align aa) 10)
                            (fxor (fxshl (cu/at-encode-align ab) 18) (fxshl (cu/at-encode-align ac) 26)))))))))
@@ -251,8 +333,11 @@
                 (lc (ffi-read-u64 scr 24)) (ld (ffi-read-u64 scr 32)))
            (if (not (fx= e9 0))
              (progn (cu/c-lt-lay-del la) (cu/c-lt-lay-del lb) (cu/c-lt-lay-del lc) (cu/c-lt-lay-del ld) (cu/c-lt-desc-del op) 0)
-             (let ((ok-algo (if (fx= det 0) t (query-det-algo eng op la lb lc ld aa ab ac (+ sl 88)))))
-               (if (not ok-algo)
+             (let* ((ok-det (if (fx= det 0) t (query-det-algo eng op la lb lc ld aa ab ac (+ sl 88))))
+                    (tuned (if (and ok-det (fx= det-mode 2))
+                             (autotune-lt-algo eng op dA la dB lb dC lc ld aa ab ac alpha beta stream (+ sl 88))
+                             nil)))
+               (if (not ok-det)
                  (progn (cu/c-lt-lay-del la) (cu/c-lt-lay-del lb) (cu/c-lt-lay-del lc) (cu/c-lt-lay-del ld) (cu/c-lt-desc-del op) 0)
                  (progn
                    (ffi-write-i32 sl 8 M) (ffi-write-i32 sl 12 N) (ffi-write-i32 sl 16 K)
@@ -260,7 +345,7 @@
                    (ffi-write-u64 sl 32 sc-b) (ffi-write-u64 sl 40 sc-a)
                    (ffi-write-u64 sl 48 op) (ffi-write-u64 sl 56 la) (ffi-write-u64 sl 64 lb)
                    (ffi-write-u64 sl 72 lc) (ffi-write-u64 sl 80 ld)
-                   (ffi-write-i64 sl 152 (if (fx= det 0) 0 1))
+                   (ffi-write-i64 sl 152 (if (or (not (fx= det 0)) tuned) 1 0))
                    (ffi-write-i64 sl 0 1) sl)))))))))
 
   ;; Row-major Hopper FP8 TN GEMM: D[M,N] = alpha * A[M,K] @ B[N,K]^T + beta * C[M,N].
@@ -269,7 +354,8 @@
                          (out-fp32 i64) (alpha f64) (beta f64) (fast-acc i64) (stream int)) -> i64 !ffi
     (let* ((aa (cu/at-ptr-align-cap dB)) (ab (cu/at-ptr-align-cap dA)) (ac (cu/at-ptr-align-cap dC))
            (bnz (if (f64= beta 0.0) 0 1))
-           (sl (fp8-get-or-create eng M N K a-e5m2 out-fp32 bnz fast-acc sc-a sc-b aa ab ac)))
+           (sl (fp8-get-or-create eng M N K a-e5m2 out-fp32 bnz fast-acc sc-a sc-b aa ab ac
+                                  dB dA dC alpha beta stream)))
       (if (= sl 0) 15
         (let ((scr (+ eng (st/ENG_SCR))))
           (ffi-write-f32 scr 0 alpha) (ffi-write-f32 scr 4 beta)

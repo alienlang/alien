@@ -64,16 +64,16 @@ Full architecture and proofs: **[`docs/designs/ml/alien-train-gpu-design.md`](de
 </p>
 
 - **NVIDIA H100 Native FP8 (`sm_90a`, `E4M3`/`E5M2`, `5/5 #1` vs `PyTorch 2.17 + torchao Float8 + torch.compile`, [`results_h100_fp8.json`](../bench/ml/train/results_h100_fp8.json)):**
-  - `W1_1B_none` **54,093 tok/s** (**1.085x**, `137.4x` cold start, `-1.97 GiB` VRAM) and `W1_1B_full` **52,313 tok/s** (**1.092x**, `+13.0%` vs BF16, `164.7x` cold start, `-3.75 GiB` VRAM)
-  - `W2_3B_full` **18,686 tok/s** (**1.183x**, `+15.7%` vs BF16, `187.5x` cold start, `-1.06 GiB` VRAM)
-  - `W3_8B_lora` **14,469 tok/s** (**1.200x**, `+29.5%` vs BF16, `-0.54 GiB` VRAM) and `W4_8B_grpo` **12,572 tok/s** (**1.183x**, `+37.1%` vs BF16, `-0.25 GiB` VRAM)
+  - `W1_1B_none` **59,307 tok/s** (**1.104x**, `17.9x` cold start, `-10.50 GiB` vs reserved / `-3.22 GiB` vs allocated) and `W1_1B_full` **53,787 tok/s** (**1.117x**, `+13.0%` vs BF16, `23.4x` cold start, `-9.05 GiB` vs reserved)
+  - `W2_3B_full` **19,218 tok/s** (**1.220x**, `+25.3%` vs BF16, `23.4x` cold start, `-13.25 GiB` vs reserved / `-3.70 GiB` vs allocated)
+  - `W3_8B_lora` **14,785 tok/s** (**1.222x**, `+32.3%` vs BF16, `-15.09 GiB` vs reserved) and `W4_8B_grpo` **12,815 tok/s** (**1.207x**, `+36.4%` vs BF16, `-16.11 GiB` vs reserved)
 - **NVIDIA H100 (`sm_90a`, 95.1 GiB, `5/5 #1` vs `PyTorch 2.17 + torch.compile`, [`results_h100.json`](../bench/ml/train/results_h100.json)):**
-  - `W1_1B_none` **53,971 tok/s** (**1.006x**, `60.8x` faster cold start, `-9.19 GiB` VRAM) and `W1_1B_full` **46,276 tok/s** (**1.029x**, `68.1x` faster cold start, `-5.47 GiB` VRAM)
-  - `W2_3B_full` **16,151 tok/s** (**1.067x**, `85.8x` faster cold start)
-  - `W3_8B_lora` **11,175 tok/s** (**1.096x**, `-13.76 GiB` VRAM) and `W4_8B_grpo` **9,171 tok/s** (**1.096x**, `-14.44 GiB` VRAM)
-- **NVIDIA A100 (`sm_80`, 80.0 GiB, [`results.json`](../bench/ml/train/results.json)):**
-  - `W1_1B_none` **23,134 tok/s** (`0.997x` parity, `-7.20 GiB` NVML VRAM, `59.3x` faster cold start) and `W1_1B_full` **19,602 tok/s** (**1.009x**, `62.7x` cold start)
-  - `W2_3B_full` **6,992 tok/s** (**1.037x**, `52.9x` cold start), `W3_8B_lora` **4,485 tok/s** (**1.085x**, `-14.25 GiB` VRAM), and `W4_8B_grpo` **3,576 tok/s** (**1.084x**, `-14.91 GiB` VRAM)
+  - `W1_1B_none` **49,218 tok/s** (**1.019x**, `29.2x` faster cold start, `-15.90 GiB` vs reserved / `-8.30 GiB` vs allocated) and `W1_1B_full` **47,613 tok/s** (**1.050x**, `28.4x` faster cold start, `-8.94 GiB` vs reserved)
+  - `W2_3B_full` **15,333 tok/s** (**1.106x**, `36.0x` faster cold start, `-6.15 GiB` vs reserved / `-3.95 GiB` vs allocated)
+  - `W3_8B_lora` **11,172 tok/s** (**1.108x**, `-15.31 GiB` vs reserved) and `W4_8B_grpo` **9,393 tok/s** (**1.114x**, `-17.29 GiB` vs reserved)
+- **NVIDIA A100 (`sm_80`, 80.0 GiB, `5/5 #1` vs `PyTorch 2.16 + torch.compile`, [`results.json`](../bench/ml/train/results.json)):**
+  - `W1_1B_none` **23,277 tok/s** (**1.006x**, `-13.91 GiB` NVML VRAM / `-8.10 GiB` vs allocated, `23.1x` faster cold start) and `W1_1B_full` **19,797 tok/s** (**1.024x**, `-7.45 GiB` NVML VRAM, `25.7x` cold start)
+  - `W2_3B_full` **7,130 tok/s** (**1.061x**, `-6.29 GiB` NVML VRAM / `-3.94 GiB` vs allocated, `29.3x` cold start), `W3_8B_lora` **4,511 tok/s** (**1.084x**, `-15.79 GiB` NVML VRAM), and `W4_8B_grpo` **3,657 tok/s** (**1.089x**, `-17.77 GiB` NVML VRAM)
 
 Alien-ML's C11 CPU runtime ([`ext/ml/rt_ops.h`](../ext/ml/rt_ops.h), [`ext/ml/alien_ml_rt.c`](../ext/ml/alien_ml_rt.c)) and compiler passes (`lib/ml/{cpu_emit,bpe,flash_attn,fuse,runtime}.aln`) pair AVX-512F and AVX2/F16C microkernels with inline batched RPC, fast strided copies, vectorized fusion codegen, and byte-preserving `CONCAT2` KV-cache updates.
 

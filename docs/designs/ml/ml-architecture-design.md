@@ -26,10 +26,10 @@ Alien-ML spans distributed training, model authoring, pure reverse-mode autodiff
 
 ### 1.3 AlienTrain-GPU Dual-Arch BF16 (`sm_80`/`sm_90a`) & Native Hopper FP8 (`E4M3`/`E5M2`)
 
-See [`docs/designs/ml/alien-train-gpu-design.md`](alien-train-gpu-design.md) (`77/77` Lean 4 proofs via `make verify-train`, `114/114` zero-spill PTX kernels) and [`docs/ml.md`](../../ml.md#alientrain-gpu-dual-arch-h100-sm_90a--a100-sm_80-training-lora--grpo).
+See [`docs/designs/ml/alien-train-gpu-design.md`](alien-train-gpu-design.md) (`77/77` Lean 4 proofs via `make verify-train`, `102/102` zero-spill PTX builds across `60` kernels) and [`docs/ml.md`](../../ml.md#alientrain-gpu-dual-arch-h100-sm_90a--a100-sm_80-training-lora--grpo).
 
-- **H100 Native FP8 ([`results_h100_fp8.json`](../../../bench/ml/train/results_h100_fp8.json)):** `5/5 #1` vs PyTorch + torchao Float8 + `torch.compile` (**1.085x-1.200x**).
-- **H100 & A100 BF16 ([`results_h100.json`](../../../bench/ml/train/results_h100.json), [`results.json`](../../../bench/ml/train/results.json)):** `5/5 #1` on H100 (**1.006x-1.096x**) and A100 parity/wins.
+- **H100 Native FP8 ([`results_h100_fp8.json`](../../../bench/ml/train/results_h100_fp8.json)):** `5/5 #1` vs PyTorch + torchao Float8 + `torch.compile` (**1.104x-1.222x** throughput, **1.08x-1.26x** less VRAM than allocated, **1.27x-1.80x** less than reserved).
+- **H100 & A100 BF16 ([`results_h100.json`](../../../bench/ml/train/results_h100.json), [`results.json`](../../../bench/ml/train/results.json)):** `5/5 #1` on H100 (**1.019x-1.114x**) and `5/5 #1` on A100 (**1.006x-1.089x**), beating PyTorch allocated (`1.08x-1.38x` less) and reserved (`1.12x-1.82x` less) VRAM across all workloads (measured on `driver_delta_gib`).
 
 ## 2. Architecture Overview
 

@@ -142,8 +142,8 @@
 
   ;; These fixtures are versioned with the training benchmarks, not generated during testing.
   (def certified ((a str) (h str) (f str)) -> bool
-    (and (golden a nil "2b7ba7e344fe723b77ec213364eed73a9c8156d70434f7702e52ecfb7778f5a5")
-         (golden nil h "a7f084d5d4a7e9f193b3d8f6c5d278d0bd8868dc8ac20e409c12c106f1f5dd84")
-         (golden nil f "c930566997fc6145481f88645727519bbd912df377e87873ff4f405fde273362")
-         (golden a f "87df6363fa34b1996776d0b320784ce64a71a49dc1e18bb985d7d86adfe4d4c2")))
+    (and (golden a nil "70e3d23f56b5cddea57f4bee4750d400c5cf29fd8996d129b1a560318245662c")
+         (golden nil h "27e1744e357c6816b1e4bd3492e30f0c8874dbc524aa127bffa45caa0c9c2b8b")
+         (golden nil f "c1e22eb3e7efc92dee368d7ce7cc3ca39b986b79bd819a1ddb40e8ff79a026c8")
+         (golden a f "feff7bc83036890acc22ba45371c7b3d07fba830d79bc2fdc0f1dd9e0345a147")))
 )
