@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k
+;; Reject placing an `!e` closure into the pure slot of a returned `pair`/`cons`.
+
+;; First slot of `(pair (fn (i64) i64) (fn (i64) i64 !e))` has no `!e`.
+(def (mw-pair !e) ((next (fn (i64) i64 !e))) -> (pair (fn (i64) i64) (fn (i64) i64 !e)) !e
+  (cons (lambda ((a i64)) -> i64 (funcall next a)) next))
+
+;; Entry invoking `mw-pair`.
+(def main () -> i64
+  (let ((p (mw-pair (lambda ((x i64)) -> i64 x))))
+    (funcall (car p) 42)))

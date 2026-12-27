@@ -1,0 +1,1 @@
+COMPILE-ERROR: Capability error in leak-wrap: effectful closure cannot escape as first-class value without !dyn

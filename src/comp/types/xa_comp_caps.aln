@@ -396,6 +396,12 @@
   (let ((bv (xa-sb-get-val nm bnd)))
     (if (and (pairp bv) (equal (car bv) "eff")) bv nil)))
 
+;; Checks whether `bnd` binds `nm` to a callable effect annotation (`def` param or lambda param with slot 3 = `1`,
+;; excluding `"cont"` container bindings), used when forwarding a callback to a typed-effect callee.
+(def- xa-fncap-bnd-peff-arg (nm bnd)
+  (let ((pe (xa-fncap-bnd-peff-any nm bnd)))
+    (if (and (not (null pe)) (or (null (xa-nth-safe 3 pe)) (equal (xa-nth-safe 3 pe) 1))) pe nil)))
+
 ;; Builtins that read a callback back out of a container: the effect an effect-tracked container publishes
 ;; travels with the element, so calling that element is still an accounted dynamic call.
 (def- xa-fncap-proj-bi-p (bn)
@@ -921,8 +927,10 @@
                    (xa-fncap-scan-eff-args-loop callee (cdr args) (+ idx 1) eps bnd funs effctx (car er) (cdr er)))
                  (let ((st3 (xa-fncap-st-targ st2 (list callee emask eevars 'lam (list nbnd (nth 4 lh)) ecnt))))
                    (xa-fncap-scan-eff-args-loop callee (cdr args) (+ idx 1) eps bnd funs effctx st3 sr)))))
-            ((and (symbolp a) (not (null (xa-fncap-bnd-peff (str a) bnd))))
-             (let ((st1 (xa-fncap-st-targ st (list callee emask eevars 'peff (xa-fncap-bnd-peff (str a) bnd) ecnt))))
+            ((and (symbolp a) (not (null (xa-fncap-bnd-peff-arg (str a) bnd))))
+             (let* ((pe (xa-fncap-bnd-peff-arg (str a) bnd))
+                    (st0 (if (equal (xa-nth-safe 3 pe) 1) (xa-fncap-st-ind st) st))
+                    (st1 (xa-fncap-st-targ st0 (list callee emask eevars 'peff pe ecnt))))
                (xa-fncap-scan-eff-args-loop callee (cdr args) (+ idx 1) eps bnd funs effctx st1 sr)))
             ((and (symbolp a) (null (xa-sb-has-p (str a) bnd)))
              (let ((sn (str a)))
@@ -1145,7 +1153,11 @@
 ;; Scans a non-special call form `(hn args...)`, validating `xa-try` thunk arity, higher-order calls,
 ;; `extern-c` calls, local effect variables, and callee typed-effect arguments.
 (def- xa-fncap-scan-call ((hn str) args bnd rem funs st (effctx vec))
-  (let* ((abnd (if (or (null (vec-ref effctx 4)) (xa-fncap-ret-ctor-p hn bnd)) bnd (xa-fncap-noret bnd effctx)))
+  (let* ((rcp (and (not (null (vec-ref effctx 4))) (xa-fncap-ret-ctor-p hn bnd)))
+         (abnd (cond
+                 ((null (vec-ref effctx 4)) bnd)
+                 (rcp (if (xa-sb-has-p " ?ret_fn" bnd) (xa-avl-put " ?ret_fn" nil bnd) bnd))
+                 (t (xa-fncap-noret bnd effctx))))
          (s1 (xa-fncap-push-exprs abnd rem args))
          (st0 (xa-fncap-mark-uq-name st hn effctx))
          (c0 (if (fx> (len hn) 0) (byte hn 0) 0))
@@ -1478,8 +1490,43 @@
 (def- xa-fncap-push-values (args bnd rem (effctx vec))
   (if (null (vec-ref effctx 4))
     (xa-push-exprs-with bnd rem args)
-    (xa-fncap-push-values-loop args 0 (xa-fncap-values-comps (vec-ref effctx 5))
-      bnd (xa-fncap-noret bnd effctx) rem)))
+    (let ((vbnd (if (xa-sb-has-p " ?ret_fn" bnd) (xa-avl-put " ?ret_fn" nil bnd) bnd)))
+      (xa-fncap-push-values-loop args 0 (xa-fncap-values-comps (vec-ref effctx 5))
+        vbnd (xa-fncap-noret vbnd effctx) rem))))
+
+;; Extracts `(cov-evars . ret-sub)` when `rt` is a `(fn params ret-sub eff)` type, ignoring parameter
+;; (contravariant) positions and container/pair slots completely; returns `nil` for any other type.
+(def- xa-fncap-fn-ret-step (rt)
+  (if (and (pairp rt) (xa-asm-proper-list-p rt) (symbolp (car rt))
+           (equal (string-downcase (str (car rt))) "fn") (equal (xa-list-len (cdr rt)) 3))
+    (let ((pe (xa-parse-fn-type-eff (nth 3 rt) nil nil)))
+      (if (null pe) nil (cons (nth 2 pe) (nth 2 rt))))
+    nil))
+
+;; Scans a `(lambda ...)` expression, stepping `" ?ret_fn"` covariantly from the enclosing `def`'s
+;; declared return type (never trusting lambda `->` annotations or container/pair slots).
+(def- xa-fncap-scan-lam-expr (args bnd rem funs st (effctx vec))
+  (if (null (pairp args))
+    (xa-fncap-scan-loop rem funs st effctx)
+    (let* ((lh (xa-parse-lambda-hdr args))
+           (_rtok (if (and (nth 2 lh) (xa-lam-ret-has-uniq-p (nth 3 lh)))
+                    (error "Type error: uniqueness annotation ! is not supported in lambda return type")
+                    t))
+           (_lhok (xa-chk-lam-hdr-types lh))
+           (nbnd (xa-fncap-bind-lam-params (nth 0 lh) bnd))
+           (st1 (if (xa-uq-ps-has-uniq-p (nth 0 lh)) (xa-fncap-st-uniq st) st))
+           (st2 (xa-fncap-st-uniq-bit st1 (if (or (xa-pure-typed-binder-p (nth 0 lh)) (nth 2 lh)) 10 8))))
+      (if (nth 5 lh)
+        (let ((er (xa-fncap-lam-enter-stk lh nbnd 1 nil st2 rem funs effctx)))
+          (xa-fncap-scan-loop (cdr er) funs (car er) effctx))
+        (let* ((step (if (and (not (null (vec-ref effctx 4))) (null (xa-sb-has-p " ?noret" bnd)))
+                       (xa-fncap-fn-ret-step (xa-sb-get-val " ?ret_fn" bnd))
+                       nil))
+               (in-ret (if (null step) nil (car step)))
+               (bbnd (if (null step)
+                       (if (xa-sb-has-p " ?ret_fn" nbnd) (xa-avl-put " ?ret_fn" nil nbnd) nbnd)
+                       (xa-avl-put " ?ret_fn" (cdr step) nbnd))))
+          (xa-fncap-scan-loop rem funs (vec-set st2 6 (cons (list bbnd (nth 4 lh) in-ret) (vec-ref st2 6))) effctx))))))
 
 ;; Explicit-stack per-function capability/effect scanner tracking caps, callees, escapes (escaping `!e` callbacks need
 ;; `!e` declared), parallel workers, typed-effect args, and `!T`/typed binders (alias-expanded `!` binders rejected).
@@ -1563,21 +1610,7 @@
                          (s1 (cons (cons (nth 1 args) (xa-fncap-noret bnd effctx))
                                (xa-fncap-push-seq nbnd rem (cdr (cdr args)) effctx))))
                     (xa-fncap-scan-loop s1 funs st1 effctx))))
-               (lambda
-                (if (null (pairp args))
-                  (xa-fncap-scan-loop rem funs st effctx)
-                  (let* ((lh (xa-parse-lambda-hdr args))
-                         (_rtok (if (and (nth 2 lh) (xa-lam-ret-has-uniq-p (nth 3 lh)))
-                                  (error "Type error: uniqueness annotation ! is not supported in lambda return type")
-                                  t))
-                         (_lhok (xa-chk-lam-hdr-types lh))
-                         (nbnd (xa-fncap-bind-lam-params (nth 0 lh) bnd))
-                         (st1 (if (xa-uq-ps-has-uniq-p (nth 0 lh)) (xa-fncap-st-uniq st) st))
-                         (st2 (xa-fncap-st-uniq-bit st1 (if (or (xa-pure-typed-binder-p (nth 0 lh)) (nth 2 lh)) 10 8))))
-                    (if (nth 5 lh)
-                      (let ((er (xa-fncap-lam-enter-stk lh nbnd 1 nil st2 rem funs effctx)))
-                        (xa-fncap-scan-loop (cdr er) funs (car er) effctx))
-                      (xa-fncap-scan-loop rem funs (vec-set st2 6 (cons (list nbnd (nth 4 lh)) (vec-ref st2 6))) effctx)))))
+               (lambda (xa-fncap-scan-lam-expr args bnd rem funs st effctx))
                (cond (xa-fncap-scan-loop (xa-fncap-push-cond-ret args bnd rem effctx) funs st effctx))
                (case
                 (if (null (pairp args))
@@ -1629,12 +1662,13 @@
                       (t (xa-fncap-scan-call hn args bnd rem funs st effctx)))
                     (xa-fncap-scan-call hn args bnd rem funs st effctx))))))))))))
 
-;; Extracts `'lam` payload `(nbnd lbody)` entries from `targs` onto `acc` for transitive worklist scanning.
+;; Extracts `'lam` payload `(nbnd lbody 'targ)` entries from `targs` onto `acc` for transitive worklist scanning.
 (def- xa-fncap-targs-lams (targs acc)
   (if (null targs)
     acc
     (let ((ta (car targs)))
-      (xa-fncap-targs-lams (cdr targs) (if (eq (nth 3 ta) 'lam) (cons (nth 4 ta) acc) acc)))))
+      (xa-fncap-targs-lams (cdr targs)
+        (if (eq (nth 3 ta) 'lam) (cons (list (nth 0 (nth 4 ta)) (nth 1 (nth 4 ta)) 'targ) acc) acc)))))
 
 ;; Bitwise-ORs required capability masks of escaping effectful builtins from typed-effect callbacks into `mask`;
 ;; a name an `(extern-c ...)` of the module binds (`stypes`) is a foreign function, charged `!ffi`.
@@ -1644,37 +1678,68 @@
     (let ((rc (if (xa-extern-c-p (car escbis) stypes) "ffi" (xa-op-required-cap (car escbis)))))
       (xa-fncap-escbis-mask (cdr escbis) stypes (if (null rc) mask (fxor mask (xa-cap-one-mask rc)))))))
 
+;; True when any typed-effect arg entry is a `'peff` carrying polymorphic effect variables.
+(def- xa-fncap-targs-has-peff-evar-p (targs)
+  (cond
+    ((null targs) nil)
+    ((and (eq (nth 3 (car targs)) 'peff) (not (null (nth 2 (nth 4 (car targs)))))) t)
+    (t (xa-fncap-targs-has-peff-evar-p (cdr targs)))))
+
+;; True when every `'peff` typed-effect arg entry's effect variables are contained in `allowed`.
+(def- xa-fncap-targs-peff-evars-in-p (targs allowed)
+  (cond
+    ((null targs) t)
+    ((eq (nth 3 (car targs)) 'peff)
+     (and (xa-fncap-evars-all-in-p (nth 2 (nth 4 (car targs))) allowed)
+          (xa-fncap-targs-peff-evars-in-p (cdr targs) allowed)))
+    (t (xa-fncap-targs-peff-evars-in-p (cdr targs) allowed))))
+
+;; True iff a sub-lambda's invoked effect vars and `'peff` arg effect vars stay within its covariant `sub-ret` list.
+(def- xa-fncap-lam-sub-evars-ok-p (sub-ret evars targs)
+  (cond
+    ((eq sub-ret 'targ) t)
+    ((and (null evars) (null (xa-fncap-targs-has-peff-evar-p targs))) t)
+    ((not (pairp sub-ret)) nil)
+    (t (and (xa-fncap-evars-all-in-p evars sub-ret)
+            (xa-fncap-targs-peff-evars-in-p targs sub-ret)))))
+
 ;; Explicit-worklist analyzer computing transitive caps, indirection, escaping/worker refs, nested typed-effect
-;; args, invoked effect variables, and nested escaping lambdas of an escaping or worker lambda.
-(def xa-fncap-analyze-lam-work (work funs caps ind effesc callist escfns pmapfns pmaplams escbis hasu targs evars esclams (effctx vec))
+;; args, invoked effect variables, nested escaping lambdas, and `retok` (true iff every evar-carrying escaping
+;; sub-lambda stayed within its covariant `def` return-type effect list).
+(def- xa-fncap-analyze-lam-work-ex (work funs caps ind effesc callist escfns pmapfns pmaplams escbis hasu targs evars esclams retok (effctx vec))
   (if (null work)
-    (list caps ind effesc callist escfns pmapfns pmaplams escbis hasu targs evars esclams)
+    (list caps ind effesc callist escfns pmapfns pmaplams escbis hasu targs evars esclams retok)
     (let ((lam (car work)))
       (if (and (pairp lam) (numberp (car lam)))
-        (xa-fncap-analyze-lam-work
-          (cdr work)
-          funs
-          (fxor (nth 0 lam) caps)
-          (xa-fncap-ind-join ind (nth 1 lam))
-          (or effesc (nth 2 lam))
-          (xa-fncap-union-caps (nth 3 lam) callist)
-          (xa-fncap-union-caps (nth 4 lam) escfns)
-          (xa-fncap-union-caps (nth 5 lam) pmapfns)
-          (xa-append-fast (nth 6 lam) pmaplams)
-          (xa-fncap-union-caps (nth 7 lam) escbis)
-          (fxor hasu (nth 8 lam))
-          (xa-append-fast (nth 9 lam) targs)
-          (xa-fncap-union-caps (nth 10 lam) evars)
-          esclams
-          effctx)
+        (let ((rok (and retok (or (not (null (xa-nth-safe 12 lam)))
+                                  (and (null (xa-nth-safe 10 lam)) (null (xa-fncap-targs-has-peff-evar-p (nth 9 lam))))))))
+          (xa-fncap-analyze-lam-work-ex
+            (cdr work)
+            funs
+            (fxor (nth 0 lam) caps)
+            (xa-fncap-ind-join ind (nth 1 lam))
+            (or effesc (nth 2 lam))
+            (xa-fncap-union-caps (nth 3 lam) callist)
+            (xa-fncap-union-caps (nth 4 lam) escfns)
+            (xa-fncap-union-caps (nth 5 lam) pmapfns)
+            (xa-append-fast (nth 6 lam) pmaplams)
+            (xa-fncap-union-caps (nth 7 lam) escbis)
+            (fxor hasu (nth 8 lam))
+            (xa-append-fast (nth 9 lam) targs)
+            (xa-fncap-union-caps (nth 10 lam) evars)
+            esclams
+            rok
+            effctx))
         (let* ((nbnd (nth 0 lam))
                (lbody (nth 1 lam))
+               (sub-ret (xa-nth-safe 2 lam))
                ((lst vec) (xa-fncap-scan-loop (xa-push-exprs-with nbnd nil lbody) funs
                             (vec 0 nil nil nil nil nil nil nil nil nil 0 nil nil nil nil) effctx))
                (nwork0 (xa-append-fast (vec-ref lst 6) (cdr work)))
                (nwork (xa-fncap-targs-lams (vec-ref lst 11) nwork0))
-               (lt1 (if (null (vec-ref lst 13)) (vec-ref lst 11) (xa-append-fast (vec-ref lst 13) (vec-ref lst 11)))))
-          (xa-fncap-analyze-lam-work
+               (lt1 (if (null (vec-ref lst 13)) (vec-ref lst 11) (xa-append-fast (vec-ref lst 13) (vec-ref lst 11))))
+               (rok (and retok (xa-fncap-lam-sub-evars-ok-p sub-ret (vec-ref lst 12) lt1))))
+          (xa-fncap-analyze-lam-work-ex
             nwork
             funs
             (fxor (vec-ref lst 0) caps)
@@ -1689,7 +1754,12 @@
             (xa-append-fast lt1 targs)
             (xa-fncap-union-caps (vec-ref lst 12) evars)
             (xa-append-fast (vec-ref lst 6) esclams)
+            rok
             effctx))))))
+
+;; 15-arg entry wrapper around `xa-fncap-analyze-lam-work-ex` (defaults `retok` to `nil` for fail-closed callers).
+(def xa-fncap-analyze-lam-work (work funs caps ind effesc callist escfns pmapfns pmaplams escbis hasu targs evars esclams (effctx vec))
+  (xa-fncap-analyze-lam-work-ex work funs caps ind effesc callist escfns pmapfns pmaplams escbis hasu targs evars esclams nil effctx))
 
 ;; Analyzes all typed-effect call-site arguments (`'lam` entries scanned into `'lamrec` records that keep slot 5, the
 ;; container-expansion flag `xa-fncap-targs-cont-ee-p` reads), propagating worker-purity targets, indirection, `hasu`,
@@ -1700,7 +1770,7 @@
     (let* ((ta (car todo)) (kind (nth 3 ta)))
       (cond
         ((eq kind 'lam)
-         (let* ((lr (xa-fncap-analyze-lam-work (list (nth 4 ta)) funs 0 nil nil nil nil nil nil nil 0 nil nil nil effctx))
+         (let* ((lr (xa-fncap-analyze-lam-work-ex (list (nth 4 ta)) funs 0 nil nil nil nil nil nil nil 0 nil nil nil nil effctx))
                 (ntodo (xa-append-fast (nth 9 lr) (cdr todo)))
                 (nta (list (nth 0 ta) (nth 1 ta) (nth 2 ta) 'lamrec lr (xa-nth-safe 5 ta))))
            (xa-fncap-analyze-targs-loop
@@ -1743,7 +1813,8 @@
     (let* ((lam0 (car lams))
            (r (if (and (pairp lam0) (numberp (car lam0)))
                 lam0
-                (let* ((r0 (xa-fncap-analyze-lam-work (list lam0) funs 0 nil nil nil nil nil nil nil 0 nil nil nil effctx))
+                (let* ((r0 (xa-fncap-analyze-lam-work-ex (list lam0) funs 0 nil nil nil nil nil nil nil 0 nil nil nil
+                             (pairp (xa-nth-safe 2 lam0)) effctx))
                        (tr (if (null (nth 9 r0))
                              (list nil nil nil 0 nil nil nil nil nil)
                              (xa-fncap-analyze-targs-loop (nth 9 r0) funs effctx nil nil nil nil nil nil 0 nil nil)))
@@ -1751,7 +1822,7 @@
                   (list (nth 0 r0) (xa-fncap-ind-join (nth 1 r0) (nth 0 tr)) (or (nth 2 r0) (nth 5 tr)) (nth 3 r0)
                         (xa-fncap-union-caps (nth 6 tr) (nth 4 r0)) (xa-fncap-union-caps (nth 1 tr) (nth 5 r0))
                         (xa-append-fast (nth 2 tr) (nth 6 r0)) (xa-fncap-union-caps (nth 7 tr) (nth 7 r0))
-                        (fxor (nth 8 r0) (nth 3 tr)) atargs (nth 10 r0) (nth 11 r0))))))
+                        (fxor (nth 8 r0) (nth 3 tr)) atargs (nth 10 r0) (nth 11 r0) (xa-nth-safe 12 r0))))))
       (xa-fncap-analyze-lams
         (cdr lams)
         funs
@@ -1920,6 +1991,9 @@
              (retefs (if (or (null ghit) (null (cdr ghit)) (and (not (null fidx)) (null (at fidx 3))))
                        nil
                        (xa-fncap-rawt-evars (list (cdr ghit)) nil)))
+             (bnd0 (let ((b (xa-fncap-init-bnd params rawps nil)))
+                     (if (and (not (null retefs)) (not (null (cdr ghit))))
+                       (xa-avl-put " ?ret_fn" (cdr ghit) b) b)))
              (effctx (vec stypes fn efset notc retefs (if (null ghit) nil (cdr ghit)) fidx))
              (rec (xa-fncap-scan-exprs body bnd0 funs globs effctx))
              (cspec (xa-sb-get-val fn fncaps))
@@ -2389,17 +2463,63 @@
           (xa-fncap-check-escfns fn hasdyn istop (cdr escfns) funs info globs t))
         (xa-fncap-check-escfns fn hasdyn istop (cdr escfns) funs info globs has-ee)))))
 
-;; Enforces that effectful closures cannot escape as first-class values from non-`!dyn` functions and updates `has-ee`.
-(def xa-fncap-check-elams (fn hasdyn istop elams funs info globs fncaps stypes has-ee)
+;; True when every `ta` in `targs` is pure or a `'peff` arg whose effect vars are all in `ret-evars`
+;; (zero concrete caps, non-container, callee neither `!dyn` nor publishing `ta`'s effect vars).
+(def- xa-fncap-lam-targs-ret-ok-p (targs ret-evars funs info globs fncaps stypes)
+  (if (null targs)
+    t
+    (let* ((ta (car targs)) (callee (nth 0 ta)) (kind (nth 3 ta)) (aval (nth 4 ta)))
+      (cond
+        ((not (equal (xa-fncap-targ-mask-work (list ta) info globs stypes 0) 0)) nil)
+        ((not (null (xa-nth-safe 5 ta))) nil)
+        ((eq kind 'peff)
+         (and (equal (nth 1 aval) 0)
+              (xa-fncap-evars-all-in-p (nth 2 aval) ret-evars)
+              (null (xa-fncap-fn-hasdyn-p callee fncaps info globs))
+              (null (xa-fncap-ret-pubs-evars-p callee (nth 2 ta) stypes))
+              (xa-fncap-lam-targs-ret-ok-p (cdr targs) ret-evars funs info globs fncaps stypes)))
+        ((eq kind 'fn)
+         (and (null (xa-fncap-unknown-ext-p aval funs info globs))
+              (xa-fncap-lam-targs-ret-ok-p (cdr targs) ret-evars funs info globs fncaps stypes)))
+        ((eq kind 'lamrec)
+         (and (null (xa-fncap-lam-eff-p aval funs info globs fncaps stypes))
+              (xa-fncap-lam-targs-ret-ok-p (cdr targs) ret-evars funs info globs fncaps stypes)))
+        (t nil)))))
+
+;; True when a return-position escaping lambda performs no concrete or escaping effects and carries only
+;; effect variables published by the enclosing function's declared return type.
+(def- xa-fncap-lam-ret-evars-ok-p (lam ret-evars funs info globs fncaps stypes)
+  (let ((ev (xa-nth-safe 10 lam)))
+    (and (not (null ret-evars))
+         (not (null (xa-nth-safe 12 lam)))
+         (equal (nth 0 lam) 0)
+         (null (nth 2 lam))
+         (null (nth 7 lam))
+         (or (not (null ev)) (not (null (nth 9 lam))))
+         (xa-fncap-evars-all-in-p ev ret-evars)
+         (xa-fncap-lam-targs-ret-ok-p (nth 9 lam) ret-evars funs info globs fncaps stypes)
+         (null (xa-fncap-any-dep-eff-p (nth 3 lam) funs info globs t fncaps))
+         (null (xa-fncap-any-dep-eff-p (xa-trdyn-drop-thunks (nth 4 lam) nil) funs info globs t fncaps))
+         (null (xa-fncap-any-dep-eff-p (nth 5 lam) funs info globs t fncaps)))))
+
+;; Enforces that effectful closures cannot escape as first-class values from non-`!dyn` functions (except
+;; return-position closures carrying only effect variables in `ret-evars`) and updates `has-ee`.
+(def- xa-fncap-check-elams-in (fn hasdyn istop elams ret-evars funs info globs fncaps stypes has-ee)
   (cond
     ((null elams) has-ee)
+    ((xa-fncap-lam-ret-evars-ok-p (car elams) ret-evars funs info globs fncaps stypes)
+     (xa-fncap-check-elams-in fn hasdyn istop (cdr elams) ret-evars funs info globs fncaps stypes has-ee))
     ((xa-fncap-lam-eff-p (car elams) funs info globs fncaps stypes)
      (if (and (null istop) (null hasdyn))
        (error (cat "Capability error in " (cat fn ": effectful closure cannot escape as first-class value without !dyn")))
-       (xa-fncap-check-elams fn hasdyn istop (cdr elams) funs info globs fncaps stypes t)))
+       (xa-fncap-check-elams-in fn hasdyn istop (cdr elams) ret-evars funs info globs fncaps stypes t)))
     (t
-     (xa-fncap-check-elams fn hasdyn istop (cdr elams) funs info globs fncaps stypes
+     (xa-fncap-check-elams-in fn hasdyn istop (cdr elams) ret-evars funs info globs fncaps stypes
        (or has-ee (xa-fncap-any-dep-eff-p (xa-trdyn-keep-thunks (nth 4 (car elams)) nil) funs info globs t fncaps))))))
+
+;; 10-arg entry wrapper around `xa-fncap-check-elams-in` (passes `ret-evars = nil` for fail-closed callers).
+(def xa-fncap-check-elams (fn hasdyn istop elams funs info globs fncaps stypes has-ee)
+  (xa-fncap-check-elams-in fn hasdyn istop elams nil funs info globs fncaps stypes has-ee))
 
 ;; Checks whether any external `.xao2` dependency carries `!dyn` (bit 256), propagating `has-ee` across
 ;; compilation units.
@@ -2439,7 +2559,9 @@
                (_plk (xa-fncap-check-pelams fn (nth 7 rec) funs info globs fncaps stypes))
                (ee1 (xa-fncap-check-escbis fn hasdyn nil (nth 8 rec) has-ee))
                (ee2 (xa-fncap-check-escfns fn hasdyn nil (nth 4 rec) funs info globs ee1))
-               (ee3 (xa-fncap-check-elams fn hasdyn nil (nth 5 rec) funs info globs fncaps stypes ee2))
+               (retefs (let ((gh (if (null stypes) nil (xa-sb-get-val (cat " ?gfn:" fn) stypes))))
+                         (if (or (null gh) (null (cdr gh))) nil (xa-fncap-rawt-evars (list (cdr gh)) nil))))
+               (ee3 (xa-fncap-check-elams-in fn hasdyn nil (nth 5 rec) retefs funs info globs fncaps stypes ee2))
                (imask (nth 0 rec))
                (_cck (if (equal imask 0) t (xa-fncap-chk-inf-caps fn (xa-mask-to-caps imask) dcaps hasdecl rawstr)))
                (ee4 (or ee3 (xa-fncap-targs-dyn-ee-p (nth 10 rec) funs fncaps info globs stypes)

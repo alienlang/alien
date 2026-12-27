@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k
+;; Reject an outer lambda whose return type drops `!e` even when the enclosing `def` publishes `!e`.
+
+;; Outer lambda drops `!e` from its declared return type while returning an inner closure calling `next`.
+(def (mw-ret-bad !e) ((k i64)) -> (fn ((fn (i64) i64 !e)) (fn (i64) i64) !e) !e
+  (lambda ((next (fn (i64) i64 !e))) -> (fn (i64) i64)
+    (lambda ((a i64)) -> i64 (+ (funcall next a) k))))
+
+;; Entry invoking `mw-ret-bad`.
+(def main () -> i64
+  (let ((h (funcall (mw-ret-bad 1) (lambda ((x i64)) -> i64 x))))
+    (funcall h 41)))

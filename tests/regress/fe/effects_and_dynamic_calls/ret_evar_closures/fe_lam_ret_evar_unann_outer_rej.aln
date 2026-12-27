@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k
+;; Reject an unannotated outer lambda whose enclosing `def` drops `!e` from the returned closure type.
+
+;; Outer lambda omits `->`; enclosing `def` returns `(fn (i64) i64)` with no `!e`.
+(def (mw-ret-bad !e) ((k i64)) -> (fn ((fn (i64) i64 !e)) (fn (i64) i64) !e) !e
+  (lambda ((next (fn (i64) i64 !e)))
+    (lambda ((a i64)) -> i64 (+ (funcall next a) k))))
+
+;; Entry invoking `mw-ret-bad`.
+(def main () -> i64
+  (let ((h (funcall (mw-ret-bad 1) (lambda ((x i64)) -> i64 x))))
+    (funcall h 41)))

@@ -1,0 +1,1 @@
+COMPILE-ERROR: Capability error in mw-c3: effectful closure cannot escape as first-class value without !dyn

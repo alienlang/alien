@@ -1,0 +1,30 @@
+;; regress: modes=o1,o2,gc64k
+;; Effect-polymorphic middleware returning nested `!e` closures in tail position stays legal without `!dyn`
+;; (both direct `funcall next` and forwarding `next` to a typed `!e` helper that does not publish `!e`).
+
+(type (MwHandler !e) (fn (i64 i64) i64 !e))
+(type (MwPure !e) (fn ((MwHandler !e)) (MwHandler !e) !e))
+
+;; Pure middleware wrapping a handler via direct `funcall next`.
+(def (mw-add !e) ((k i64)) -> (MwPure !e) !e
+  (let ((off (+ k 1)))
+    (lambda ((next (MwHandler !e))) -> (MwHandler !e)
+      (lambda ((a i64) (b i64)) -> i64
+        (+ (funcall next a b) off)))))
+
+;; Typed `!e` helper invoking `next` without returning or publishing it.
+(def (mw-call !e) ((k i64) (next (MwHandler !e)) (a i64) (b i64)) -> i64 !e
+  (+ (funcall next a b) k))
+
+;; Pure middleware forwarding lambda parameter `next` to `mw-call`.
+(def (mw-fwd !e) ((k i64)) -> (MwPure !e) !e
+  (lambda ((next (MwHandler !e))) -> (MwHandler !e)
+    (lambda ((a i64) (b i64)) -> i64
+      (mw-call k next a b))))
+
+;; Entry instantiating both middlewares with a pure handler.
+(def main () -> i64
+  (let* ((base (lambda ((a i64) (b i64)) -> i64 (+ a b)))
+         (h1 (funcall (mw-add 10) base))
+         (h2 (funcall (mw-fwd 5) h1)))
+    (funcall h2 20 7)))

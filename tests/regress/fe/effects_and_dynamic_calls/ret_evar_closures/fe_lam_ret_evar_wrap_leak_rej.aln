@@ -1,0 +1,21 @@
+;; regress: modes=o1,o2,gc64k
+;; Reject forwarding lambda param `next` to a callee that publishes `!e` inside an escaping closure body.
+
+;; Identity wrapper returning its `!e` callback directly.
+(def (wrap !e) ((f (fn (i64) i64 !e))) -> (fn (i64) i64 !e) !e f)
+
+;; Stores an untyped value in a vector.
+(def store ((x any)) -> vec (vec x))
+
+;; Passes `next` to `wrap` inside the returned inner closure and escapes the result into `store`.
+(def (leak-wrap !e) ((k i64)) -> (fn ((fn (i64) i64 !e)) (fn (i64) i64 !e) !e) !e
+  (lambda ((next (fn (i64) i64 !e))) -> (fn (i64) i64 !e)
+    (lambda ((a i64)) -> i64
+      (let ((w (wrap next)))
+        (store w)
+        (+ a k)))))
+
+;; Entry invoking `leak-wrap`.
+(def main () -> i64
+  (let ((h (funcall (leak-wrap 1) (lambda ((x i64)) -> i64 x))))
+    (funcall h 41)))
