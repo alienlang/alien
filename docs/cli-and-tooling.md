@@ -2158,6 +2158,7 @@ Freestanding compilation (`--target x86-64-none`, `--target aarch64-none`, `--ta
   - **`--source <file[:d1,d2,...]>`:** Repeatable multi-source input (mutually exclusive with `--file` and `--quoted-def`).
   - **`--standalone-leaves`:** Enable standalone runtime-leaf extraction (`xa-air-rt-s-expand` quoted-def shape, relaxing the 16-word module ABI cap and `rt_*` name reservation while disallowing `struct-layout` and `call-leaf`).
   - **`--roots <a,b,...>`:** Extract only the listed root leaves, their transitive `call-leaf` callees, and referenced `struct-layout` definitions.
+  - **`--slice-roots`:** With `--roots`, prune to that closure before validating, so raw pointers, constant tables and statics outside it can't block proofs about their neighbours. Declaration shapes and names are still checked in full first, the default still validates every module leaf, and unsupported code inside the closure still fails.
   - **`--emit-prelude`:** Emit the complete versioned Init-only `AlienSModel.lean` prelude (`SRes`, `Flow`, `IoEnv`, checked RAM/MMIO/atomic/ISA operations, and proved `sPopcntSwar_eq_sPopcnt`).
   - **`--import-prelude` / `--prelude-module <Mod>`:** Import the shared prelude module (default `AlienSModel`; `--prelude-module` overrides the imported module name and requires `--import-prelude`).
   - **`--mmio-model <trace|ram>`:** Select MMIO semantics (`trace` default via unified stepped `IoEnv`; `ram` opt-in for RAM-backed device fixtures).
@@ -2728,7 +2729,7 @@ All 18 native tools are written in pure-by-default Alien, compile to zero-libc s
     `bidi-law` or `verify-theorem` and is rejected with `--alien-s`, `--self-test` or `--emit-prelude`.
   - **Typed Alien-S Extraction Flags (`--alien-s`):** Direct mechanized Typed Alien-S -> Init-only Lean 4
     extractor (`AlienSModel`): `--alien-s` (implied when `--file` ends in `.als`), `--file <in.aln>` + repeatable `--quoted-def <d1,d2,...>`,
-    repeatable `--source <path[:defs]>`, `--standalone-leaves`, `--roots <a,b,...>`, `--out <out.lean>`,
+    repeatable `--source <path[:defs]>`, `--standalone-leaves`, `--roots <a,b,...>`, `--slice-roots`, `--out <out.lean>`,
     `--module <Name>` (default `AlienSExtracted`), `--emit-prelude`, `--import-prelude`,
     `--prelude-module <Mod>`, `--mmio-model <trace|ram>`, `--isa-oracle <x86-64|aarch64>`,
     `--model-unchecked-as-checked`, `--check`, `--verify-lean`, `--lean <path>` (invoked via

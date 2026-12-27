@@ -1,5 +1,5 @@
 ;;; xa_lean_alien_s_parse.aln -- Pure Typed Alien-S parser, quoted-def extractor, validator, and slice partitioner
-;;; Pure --caps none module (< 1,000 LOC, every def <= 150 LOC).
+;;; Pure --caps none module (every def <= 150 LOC).
 
 ;; Returns true if `s` is a Lean 4 keyword or core Init type/constructor name that cannot be a module or def name.
 (def xal-as-lean-keyword-p ((s str)) -> bool
@@ -998,8 +998,627 @@
            (lrec (get analyzed nm)))
       (xal-as-select-leaves (cdr order) analyzed (cons lrec acc) (put kmap nm lrec) (or any-u (at lrec 8))))))
 
-;; Parses, validates ALL module leaves first, then shakes (`--roots`) and returns the analyzed Typed Alien-S module.
-(def xal-as-analyze-module ((forms (list any)) (cfg (map str any))) -> xal-ResPair
+;; Name of a top-level `def` or `def-` form, or nil when the form declares no leaf.
+(def- xal-as-def-form-name ((f any)) -> (? str)
+  (if (and (pairp f) (xal-proper-list-p f) (fx>= (xal-proper-list-len f) 3)
+           (or (eq (car f) 'def) (eq (car f) 'def-)) (symbolp (nth 1 f)))
+    (symbol-to-string (nth 1 f))
+    nil))
+
+;; Name of a `(struct-layout [:packed] Name ...)` form, or nil when the form is no layout.
+(def- xal-as-struct-form-name ((f any)) -> (? str)
+  (if (and (pairp f) (xal-proper-list-p f) (fx>= (xal-proper-list-len f) 2) (eq (car f) 'struct-layout))
+    (let* ((rest (cdr f))
+           (packed-p (and (pairp rest) (symbolp (car rest)) (equal (symbol-to-string (car rest)) ":packed")))
+           (after (if packed-p (cdr rest) rest)))
+      (if (and (pairp after) (symbolp (car after))) (symbol-to-string (car after)) nil))
+    nil))
+
+;;; `--slice-roots` declaration check. Pruning may drop a declaration's body, so the check below is the
+;;; only thing standing between a proof and a file the native compiler refuses: it mirrors the native
+;;; module scan for every declaration's shape and names, without modelling any body. Names are compared
+;;; after `-` becomes `_`, which is what an emitted Lean name does, and a layout also reserves the
+;;; `<S>_sizeof` and `<S>_off_<f>` names it would emit. The registry state is
+;;; `(vec names emitted links structs)`: name key to spelling, emitted Lean names, `extern-leaf` link
+;;; symbol to its local name, and the layouts declared so far for nested field types.
+
+;; The name a declaration answers to in Lean, where `-` cannot appear.
+(def- xal-as-slice-key ((s str) (i i64) (acc (list str))) -> str
+  (if (fx>= i (len s))
+    (bytes-concat (reverse acc))
+    (xal-as-slice-key s (fx+ i 1) (cons (if (fx= (at s i) 45) "_" (sub s i (fx+ i 1))) acc))))
+
+;; True when `s` spells a hex literal, which the native compiler will not accept as an identifier.
+(def- xal-as-hex-name-p ((s str)) -> bool
+  (let ((n (len s)))
+    (or (and (fx>= n 2) (fx= (at s 0) 48) (or (fx= (at s 1) 120) (fx= (at s 1) 88)))
+        (and (fx>= n 3) (fx= (at s 0) 45) (fx= (at s 1) 48)
+             (or (fx= (at s 2) 120) (fx= (at s 2) 88))))))
+
+;; A declaration, field or parameter name, on the native compiler's terms.
+(def- xal-as-slice-name ((x any)) -> xal-ResPair
+  (xal-let-ok ((nm (xal-as-valid-name x)))
+    (if (xal-as-hex-name-p nm)
+      (cons nil (cat "Alien-S: hex literal cannot be used as identifier: " nm))
+      (cons t nm))))
+
+;; True when `s` starts with any of `pfxs`.
+(def- xal-as-slice-pfx-p ((s str) (pfxs (list str))) -> bool
+  (and (pairp pfxs) (or (xal-as-pfx-p s (car pfxs)) (xal-as-slice-pfx-p s (cdr pfxs)))))
+
+;; True when every byte of `s` is alphanumeric or one of the bytes in `extra`.
+(def- xal-as-slice-chars-p ((s str) (i i64) (extra str)) -> bool
+  (if (fx>= i (len s))
+    t
+    (let ((c (at s i)))
+      (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
+              (fx>= (bytes-find-byte extra 0 c) 0))
+        (xal-as-slice-chars-p s (fx+ i 1) extra)
+        nil))))
+
+;; True when `s` starts with an ASCII letter and holds only alphanumerics plus the bytes in `extra`.
+(def- xal-as-slice-ident-p ((s str) (extra str)) -> bool
+  (and (fx> (len s) 0)
+       (let ((c (at s 0))) (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))))
+       (xal-as-slice-chars-p s 0 extra)))
+
+;; Records a declaration name, refusing a duplicate and any spelling that becomes the same Lean name.
+(def- xal-as-slice-reg ((st vec) (nm str)) -> xal-ResPair
+  (let* ((names (at st 0))
+         (key (xal-as-slice-key nm 0 nil)))
+    (if (has names key)
+      (cons nil (if (equal (get names key) nm)
+                  (cat "Alien-S: duplicate declaration " nm)
+                  (cat "Alien-S: declaration " nm " collides with " (get names key)
+                       ", since both become " key " as a Lean name")))
+      (cons t (vec (put names key nm) (at st 1) (at st 2) (at st 3))))))
+
+;; Records a name the Lean module would emit, so a layout and a leaf cannot claim the same definition.
+(def- xal-as-slice-reg-emitted ((st vec) (nm str)) -> xal-ResPair
+  (if (has (at st 1) nm)
+    (cons nil (cat "Alien-S: emitted Lean definition collision on " nm))
+    (cons t (vec (at st 0) (put (at st 1) nm t) (at st 2) (at st 3)))))
+
+;; Native scalar types, which are wider than the ones the Lean model can extract.
+(def- xal-as-slice-scalar-p ((ty any)) -> bool
+  (or (eq ty 'i64) (eq ty 'u64) (eq ty 'usize) (eq ty 'isize) (eq ty 'c-ptr) (eq ty 'f32) (eq ty 'f64)))
+
+;; True for a `(head elem [mut])` type whose element is one of `elems`.
+(def- xal-as-slice-compound-ty-p ((ty any) (head sym) (elems (list sym))) -> bool
+  (and (pairp ty) (xal-proper-list-p ty) (eq (car ty) head)
+       (let ((n (xal-proper-list-len ty)))
+         (and (or (fx= n 2) (and (fx= n 3) (eq (nth 2 ty) 'mut)))
+              (not (null (member (nth 1 ty) elems)))))))
+
+;; True for a native return type: a scalar, or a two-word `(values T0 T1)`.
+(def- xal-as-slice-ret-p ((ty any)) -> bool
+  (or (xal-as-slice-scalar-p ty)
+      (and (pairp ty) (xal-proper-list-p ty) (fx= (xal-proper-list-len ty) 3) (eq (car ty) 'values)
+           (xal-as-slice-mv-ty-p (nth 1 ty)) (xal-as-slice-mv-ty-p (nth 2 ty)))))
+
+;; True for one word of a two-word return, pointers and the 32-bit scalars included.
+(def- xal-as-slice-mv-ty-p ((ty any)) -> bool
+  (or (xal-as-slice-scalar-p ty) (eq ty 'i32) (eq ty 'u32)
+      (xal-as-slice-compound-ty-p ty 'ptr '(u8 u16 u32 u64 i64 f32 f64))))
+
+;; Checks a parameter list the way the native scan does: names, types, and the ABI caps a module leaf
+;; has to fit even when nothing proves anything about it.
+(def- xal-as-slice-params ((ps (list any)) (standalone-p bool) (seen (map str bool))
+                           (nwords i64) (nfp i64)) -> xal-ResPair
+  (if (null ps)
+    (cond
+      ((and (not standalone-p) (fx> nwords 16))
+       (cons nil "Alien-S: leaf exceeds 16 flattened ABI parameter words"))
+      ((and (not standalone-p) (fx> nfp 8))
+       (cons nil "Alien-S: leaf exceeds 8 FP ABI parameter registers"))
+      (t (cons t nil)))
+    (let ((p (car ps)))
+      (if (not (and (pairp p) (xal-proper-list-p p) (fx= (xal-proper-list-len p) 2)))
+        (cons nil "Alien-S: expected (name type) parameter")
+        (xal-let-ok ((nm (xal-as-slice-name (car p))))
+          (let ((ty (nth 1 p))
+                (seen1 (put seen nm t)))
+            (cond
+              ((has seen nm) (cons nil (cat "Alien-S: duplicate parameter " nm)))
+              ((or (eq ty 'f32) (eq ty 'f64))
+               (xal-as-slice-params (cdr ps) standalone-p seen1 nwords (fx+ nfp 1)))
+              ((xal-as-slice-scalar-p ty)
+               (xal-as-slice-params (cdr ps) standalone-p seen1 (fx+ nwords 1) nfp))
+              ((xal-as-slice-compound-ty-p ty 'slice '(u8 f32 f64))
+               (xal-as-slice-params (cdr ps) standalone-p seen1 (fx+ nwords 2) nfp))
+              ((xal-as-slice-compound-ty-p ty 'ptr '(u8 u16 u32 u64 i64 f32 f64))
+               (xal-as-slice-params (cdr ps) standalone-p seen1 (fx+ nwords 1) nfp))
+              (t (cons nil "Alien-S: expected i64|u64|f32|f64, (slice u8|f32|f64 [mut]), or (ptr u8|u16|u32|u64|i64|f32|f64 [mut]) parameter")))))))))
+
+;; Checks `(attrs ...)` tokens and the combinations the native compiler refuses, returning `(kind . max-depth-p)`.
+(def- xal-as-slice-attrs ((as (list any)) (kind str) (md bool)) -> xal-ResPair
+  (if (null as)
+    (cons t (cons kind md))
+    (let ((a (car as)))
+      (cond
+        ((and (pairp a) (xal-proper-list-p a) (fx= (xal-proper-list-len a) 2) (eq (car a) 'max-depth))
+         (cond
+           (md (cons nil "Alien-S: duplicate (max-depth N) attribute"))
+           ((not (and (numberp (nth 1 a)) (not (f64p (nth 1 a))) (>= (nth 1 a) 1) (<= (nth 1 a) 64)))
+            (cons nil "Alien-S: (max-depth N) requires compile-time integer 1 <= N <= 64"))
+           (t (xal-as-slice-attrs (cdr as) kind t))))
+        ((eq a 'isr)
+         (if (equal kind "fpu")
+           (cons nil "Alien-S: cannot combine fpu-state-transfer with isr/hw-isr on the same leaf")
+           (xal-as-slice-attrs (cdr as) (if (equal kind "") "isr" kind) md)))
+        ((eq a 'hw-isr)
+         (if (or (equal kind "hw-err") (equal kind "fpu"))
+           (cons nil "Alien-S: cannot combine hw-isr with hw-isr-err or fpu-state-transfer")
+           (xal-as-slice-attrs (cdr as) "hw" md)))
+        ((eq a 'hw-isr-err)
+         (if (or (equal kind "hw") (equal kind "fpu"))
+           (cons nil "Alien-S: cannot combine hw-isr-err with hw-isr or fpu-state-transfer")
+           (xal-as-slice-attrs (cdr as) "hw-err" md)))
+        ((eq a 'fpu-state-transfer)
+         (if (not (equal kind ""))
+           (cons nil "Alien-S: (attrs fpu-state-transfer) cannot be combined with isr/hw-isr attributes")
+           (xal-as-slice-attrs (cdr as) "fpu" md)))
+        (t (cons nil (cat "Alien-S: unsupported leaf attribute " (format-sexp a))))))))
+
+;; True when a form is the optional `(attrs ...)` clause that opens a leaf's tail.
+(def- xal-as-slice-attrs-form-p ((x any)) -> bool
+  (and (pairp x) (xal-proper-list-p x) (eq (car x) 'attrs)))
+
+;; The statements of a leaf, with its header and any `(attrs ...)` clause left behind.
+(def- xal-as-slice-def-body ((f (list any))) -> (list any)
+  (let ((tail (cdr (cdr (cdr (cdr (cdr f)))))))
+    (if (and (pairp tail) (xal-as-slice-attrs-form-p (car tail))) (cdr tail) tail)))
+
+;; Top-level statements are proper forms, whatever the native compiler makes of what is inside them.
+(def- xal-as-slice-stmts ((xs (list any))) -> xal-ResPair
+  (cond
+    ((null xs) (cons t nil))
+    ((not (and (pairp (car xs)) (xal-proper-list-p (car xs)) (symbolp (car (car xs)))))
+     (cons nil "Alien-S: expected a statement"))
+    (t (xal-as-slice-stmts (cdr xs)))))
+
+;; A leaf needs statements, and its attributes have to be ones the native compiler knows. Returns the leaf kind.
+(def- xal-as-slice-def-tail ((tail (list any))) -> xal-ResPair
+  (cond
+    ((null tail) (cons nil "Alien-S: missing body statements in leaf"))
+    ((xal-as-slice-attrs-form-p (car tail))
+     (if (null (cdr tail))
+       (cons nil "Alien-S: missing body statements after (attrs ...)")
+       (xal-let-ok ((pr (xal-as-slice-attrs (cdr (car tail)) "" nil)))
+         (if (and (not (equal (car pr) "")) (cdr pr))
+           (cons nil "Alien-S: (attrs isr) cannot be combined with (max-depth N)")
+           (xal-let-ok ((_s (xal-as-slice-stmts (cdr tail)))) (cons t (car pr)))))))
+    (t (xal-let-ok ((_s (xal-as-slice-stmts tail))) (cons t "")))))
+
+;; Parses hex digits, refusing anything else.
+(def- xal-as-slice-hex ((s str) (i i64) (acc any)) -> xal-ResPair
+  (if (fx>= i (len s))
+    (cons t acc)
+    (let* ((c (at s i))
+           (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+                    (t -1))))
+      (if (fx< d 0)
+        (cons nil (cat "Alien-S: invalid hex literal: " s))
+        (xal-as-slice-hex s (fx+ i 1) (+ (* acc 16) d))))))
+
+;; An integer literal as the native compiler reads one, decimal or hex, signed or unsigned.
+(def- xal-as-slice-lit ((x any) (unsigned-p bool)) -> xal-ResPair
+  (cond
+    ((and (numberp x) (not (f64p x)))
+     (cond
+       ((and unsigned-p (or (< x 0) (> x 18446744073709551615)))
+        (cons nil "Alien-S: unsigned literal out of range"))
+       ((and (not unsigned-p) (or (< x -9223372036854775808) (> x 9223372036854775807)))
+        (cons nil "Alien-S: i64 literal out of range"))
+       (t (cons t x))))
+    ((and (symbolp x) (not (null x)) (not (eq x t)) (xal-as-hex-name-p (symbol-to-string x)))
+     (let* ((s (symbol-to-string x))
+            (neg-p (fx= (at s 0) 45))
+            (start (if neg-p 3 2))
+            (nd (fx- (len s) start)))
+       (if (not (and (fx>= nd 1) (fx<= nd 16)))
+         (cons nil (cat "Alien-S: invalid hex literal (need 1..16 hex digits): " s))
+         (xal-let-ok ((u (xal-as-slice-hex s start 0)))
+           (cond
+             ((and neg-p unsigned-p)
+              (cons nil (cat "Alien-S: negative hex literal forbidden for unsigned element: " s)))
+             (neg-p (if (> u 9223372036854775808)
+                      (cons nil (cat "Alien-S: negative hex literal out of i64 range: " s))
+                      (cons t (- 0 u))))
+             (unsigned-p (cons t u))
+             (t (cons t (if (> u 9223372036854775807) (- u 18446744073709551616) u))))))))
+    (t (cons nil (cat "Alien-S: expected an integer literal, got " (format-sexp x))))))
+
+;; Byte width of a table element type, or 0 when the type is not one a table may hold.
+(def- xal-as-slice-elem-width ((ety any) (allow-fp bool)) -> i64
+  (cond
+    ((eq ety 'u8) 1)
+    ((eq ety 'u16) 2)
+    ((or (eq ety 'u32) (and allow-fp (eq ety 'f32))) 4)
+    ((or (eq ety 'u64) (eq ety 'i64) (and allow-fp (eq ety 'f64))) 8)
+    (t 0)))
+
+;; Every table element has to be a literal that fits its width.
+(def- xal-as-slice-elems ((xs (list any)) (ety any) (w i64) (what str)) -> xal-ResPair
+  (if (null xs)
+    (cons t nil)
+    (let ((el (car xs)))
+      (cond
+        ((or (eq ety 'f32) (eq ety 'f64))
+         (if (numberp el)
+           (xal-as-slice-elems (cdr xs) ety w what)
+           (cons nil (cat "Alien-S: " what " expects float literals"))))
+        ((eq ety 'i64)
+         (xal-let-ok ((_v (xal-as-slice-lit el nil))) (xal-as-slice-elems (cdr xs) ety w what)))
+        (t
+         (xal-let-ok ((v (xal-as-slice-lit el t)))
+           (if (> v (cond ((fx= w 1) 255) ((fx= w 2) 65535) ((fx= w 4) 4294967295) (t 18446744073709551615)))
+             (cons nil (cat "Alien-S: " what " element out of range for " (symbol-to-string ety)))
+             (xal-as-slice-elems (cdr xs) ety w what))))))))
+
+;; Checks `(array elem N)` against its initializer, returning the element width.
+(def- xal-as-slice-array ((ty any) (vals any) (allow-fp bool) (maxb i64) (what str) (nm str)) -> xal-ResPair
+  (if (not (and (pairp ty) (xal-proper-list-p ty) (fx= (xal-proper-list-len ty) 3) (eq (car ty) 'array)))
+    (cons nil (cat "Alien-S: " what " type must be (array elem-ty N)"))
+    (let* ((ety (nth 1 ty))
+           (w (xal-as-slice-elem-width ety allow-fp)))
+      (if (fx= w 0)
+        (cons nil (cat "Alien-S: " what " type must be (array "
+                       (if allow-fp "u8|u16|u32|u64|i64|f32|f64" "u8|u16|u32|u64|i64") " N)"))
+        (xal-let-ok ((n (xal-as-slice-lit (nth 2 ty) nil)))
+          (cond
+            ((not (and (>= n 1) (<= (* n w) maxb)))
+             (cons nil (cat "Alien-S: " what " " nm " byte size must be in 1.." (str maxb))))
+            ((not (and (pairp vals) (xal-proper-list-p vals)))
+             (cons nil (cat "Alien-S: " what " initializer must be a non-empty list")))
+            ((not (= (xal-proper-list-len vals) n))
+             (cons nil (cat "Alien-S: " what " " nm " declared length " (str n)
+                            " != initializer count " (str (xal-proper-list-len vals)))))
+            (t (xal-let-ok ((_e (xal-as-slice-elems vals ety w what))) (cons t w)))))))))
+
+;; Trailing `:keyword [value]` options of a static, as a map, with duplicates and strangers refused.
+(def- xal-as-slice-opts ((xs (list any)) (allowed (list str)) (m (map str any))) -> xal-ResPair
+  (if (null xs)
+    (cons t m)
+    (let* ((k (car xs))
+           (ks (if (and (symbolp k) (not (null k)) (not (eq k t))) (symbol-to-string k) "")))
+      (cond
+        ((null (member ks allowed)) (cons nil (cat "Alien-S: unsupported static option " (format-sexp k))))
+        ((has m ks) (cons nil (cat "Alien-S: duplicate static option " ks)))
+        ((or (equal ks ":align") (equal ks ":section"))
+         (if (null (cdr xs))
+           (cons nil (cat "Alien-S: missing value for static option " ks))
+           (xal-as-slice-opts (cdr (cdr xs)) allowed (put m ks (nth 1 xs)))))
+        (t (xal-as-slice-opts (cdr xs) allowed (put m ks t)))))))
+
+;; A static's `:align` is a power of two that covers its natural alignment, and its `:section`, when it
+;; names one, stays inside the prefixes the native compiler allows that kind of storage.
+(def- xal-as-slice-align-section ((om (map str any)) (min-al i64) (pfxs (list str)) (nm str)) -> xal-ResPair
+  (xal-let-ok ((_a (if (not (has om ":align"))
+                     (cons t nil)
+                     (xal-let-ok ((a (xal-as-slice-lit (get om ":align") nil)))
+                       (cond
+                         ((or (< a 1) (> a 4096) (not (fx= (fxand a (fx- a 1)) 0)))
+                          (cons nil (cat "Alien-S: static " nm " :align must be a power of two in 1..4096")))
+                         ((< a min-al)
+                          (cons nil (cat "Alien-S: static " nm " :align is below its natural alignment")))
+                         (t (cons t nil)))))))
+    (if (not (has om ":section"))
+      (cons t nil)
+      (let ((sec (get om ":section")))
+        (if (and (stringp sec) (fx<= (len sec) 64) (xal-as-slice-chars-p sec 1 "_.-") (xal-as-slice-section-p sec pfxs)
+                 (not (xal-as-slice-pfx-p sec (list ".data.rel.ro" ".bss.rel.ro"))))
+          (cons t nil)
+          (cons nil (cat "Alien-S: static " nm " has an invalid :section name: " (format-sexp sec))))))))
+
+;; True when `sec` extends one of `pfxs` with at least one more byte.
+(def- xal-as-slice-section-p ((sec str) (pfxs (list str))) -> bool
+  (and (pairp pfxs)
+       (or (and (xal-as-pfx-p sec (car pfxs)) (fx> (len sec) (len (car pfxs))))
+           (xal-as-slice-section-p sec (cdr pfxs)))))
+
+;; True when a return type mentions a floating-point word, which an interrupt leaf may never return.
+(def- xal-as-slice-ret-fp-p ((ty any)) -> bool
+  (if (pairp ty)
+    (or (eq (nth 1 ty) 'f32) (eq (nth 1 ty) 'f64) (eq (nth 2 ty) 'f32) (eq (nth 2 ty) 'f64))
+    (or (eq ty 'f32) (eq ty 'f64))))
+
+;; True for a 64-bit general-register word of an exported two-word return.
+(def- xal-as-slice-gpr64-p ((ty any)) -> bool
+  (or (eq ty 'i64) (eq ty 'u64) (eq ty 'usize) (eq ty 'isize) (eq ty 'c-ptr)
+      (xal-as-slice-compound-ty-p ty 'ptr '(u8 u16 u32 u64 i64 f32 f64))))
+
+;; The header-only return rules the native scan applies whatever the target flags say: an interrupt or
+;; state-transfer leaf returns no floating point, and an exported pair is homogeneous and 64-bit.
+(def- xal-as-slice-ret-policy ((nm str) (rty any) (priv-p bool) (kind str)) -> xal-ResPair
+  (cond
+    ((and (xal-as-slice-ret-fp-p rty) (not (equal kind "")))
+     (cons nil (cat "Alien-S: FP return type requires --allow-fp-simd and non-(attrs isr) leaf in " nm)))
+    ((and (pairp rty) (not priv-p)
+          (not (or (and (xal-as-slice-gpr64-p (nth 1 rty)) (xal-as-slice-gpr64-p (nth 2 rty)))
+                   (and (eq (nth 1 rty) 'f64) (eq (nth 2 rty) 'f64)))))
+     (cons nil (cat "freestanding: exported C-ABI (values ...) in " nm
+                    " requires homogeneous 64-bit pair ({i64,u64,usize,isize,ptr,c-ptr}x2 or (f64,f64))")))
+    (t (cons t nil))))
+
+;; A hardware interrupt signature, which the native scan pins exactly: a read-only frame pointer, an
+;; integer error code where the hardware pushes one, and an i64 or u64 answer.
+(def- xal-as-slice-hw-sig ((nm str) (kind str) (ps (list any)) (rty any)) -> xal-ResPair
+  (if (not (or (equal kind "hw") (equal kind "hw-err")))
+    (cons t nil)
+    (let ((label (if (equal kind "hw") "hw-isr" "hw-isr-err"))
+          (frame-p (and (pairp ps) (equal (nth 1 (car ps)) '(ptr u64)))))
+      (cond
+        ((not (or (eq rty 'i64) (eq rty 'u64)))
+         (cons nil (cat "Alien-S: (attrs " label ") requires -> i64|u64 return type on " nm)))
+        ((equal kind "hw")
+         (if (and (fx= (xal-proper-list-len ps) 1) frame-p)
+           (cons t nil)
+           (cons nil (cat "Alien-S: (attrs hw-isr) requires exactly 1 read-only frame parameter"
+                          " ((frame (ptr u64))) on " nm " (use hw-isr-set-gpr! for GPRs 0..14)"))))
+        ((and (fx= (xal-proper-list-len ps) 2) frame-p
+              (or (eq (nth 1 (nth 1 ps)) 'i64) (eq (nth 1 (nth 1 ps)) 'u64)))
+         (cons t nil))
+        (t (cons nil (cat "Alien-S: (attrs hw-isr-err) requires 2 parameters"
+                          " ((frame (ptr u64)) (err i64|u64)) on " nm
+                          " (use hw-isr-set-gpr! for GPRs 0..14)")))))))
+
+;; A leaf's header, checked in full. Its body stays unmodelled here, because modelling dead bodies is
+;; exactly what slicing exists to avoid.
+(def- xal-as-slice-def ((f (list any)) (standalone-p bool) (st vec)) -> xal-ResPair
+  (if (not (and (fx>= (xal-proper-list-len f) 6) (xal-proper-list-p (nth 2 f))
+                (eq (nth 3 f) '->) (xal-as-slice-ret-p (nth 4 f))))
+    (cons nil "Alien-S: expected (def name (params...) -> i64|u64|f32|f64|(values T0 T1) statements...)")
+    (xal-let-ok ((_h (xal-as-slice-name (nth 1 f)))
+                 (nm (xal-as-check-leaf-name (nth 1 f) standalone-p))
+                 (_y (if (and (fx> (len nm) 0) (xal-as-slice-chars-p nm 0 "_.-"))
+                       (cons t nil)
+                       (cons nil (cat "freestanding: leaf name is not a valid ELF symbol ([A-Za-z0-9_.-]+): " nm))))
+                 (st1 (xal-as-slice-reg st nm))
+                 (st2 (xal-as-slice-reg-emitted st1 (xal-as-slice-key nm 0 nil)))
+                 (_p (xal-as-slice-params (nth 2 f) standalone-p (map) 0 0))
+                 (kind (xal-as-slice-def-tail (cdr (cdr (cdr (cdr (cdr f)))))))
+                 (_r (xal-as-slice-ret-policy nm (nth 4 f) (eq (car f) 'def-) kind))
+                 (_w (xal-as-slice-hw-sig nm kind (nth 2 f) (nth 4 f))))
+      (cons t st2))))
+
+;; Width and alignment of a layout field, or nil for a type the native compiler does not know. Target-width
+;; fields count as eight bytes here, which is the wider of the two widths a target may give them.
+(def- xal-as-slice-field-size ((ty any) (st vec)) -> any
+  (cond
+    ((member ty '(u8 i8)) (cons 1 1))
+    ((member ty '(u16 i16)) (cons 2 2))
+    ((member ty '(u32 i32 f32)) (cons 4 4))
+    ((member ty '(u64 i64 f64 usize isize c-ptr)) (cons 8 8))
+    ((and (symbolp ty) (has (at st 3) (symbol-to-string ty))) (get (at st 3) (symbol-to-string ty)))
+    (t nil)))
+
+;; Layout fields: each one named once, with a type the native compiler knows or a layout already declared,
+;; and a total size inside the native cap. Returns `(state . (size . align))`.
+(def- xal-as-slice-fields ((fs (list any)) (key str) (st vec) (packed-p bool) (off i64) (maxa i64)) -> xal-ResPair
+  (if (null fs)
+    (let ((tot (if packed-p off (xal-as-align-up off maxa))))
+      (if (fx> tot 65536)
+        (cons nil "Alien-S: struct-layout exceeds 65536-byte limit")
+        (cons t (cons st (cons tot maxa)))))
+    (let ((f (car fs)))
+      (if (not (and (pairp f) (xal-proper-list-p f) (fx= (xal-proper-list-len f) 2)))
+        (cons nil "Alien-S: expected (field type) in struct-layout")
+        (xal-let-ok ((fnm (xal-as-slice-name (car f))))
+          (let ((ty (nth 1 f))
+                (sz (xal-as-slice-field-size (nth 1 f) st)))
+            (cond
+              ((not (and (symbolp ty) (not (null ty)) (not (eq ty t))))
+               (cons nil "Alien-S: invalid struct-layout field type"))
+              ((null sz)
+               (cons nil (cat "Alien-S: unknown struct-layout field type " (symbol-to-string ty))))
+              (t (xal-let-ok ((st1 (xal-as-slice-reg-emitted st (cat key "_off_" (xal-as-slice-key fnm 0 nil)))))
+                   (let* ((fa (if packed-p 1 (cdr sz)))
+                          (aoff (xal-as-align-up off fa)))
+                     (xal-as-slice-fields (cdr fs) key st1 packed-p (fx+ aoff (car sz))
+                       (if (fx> fa maxa) fa maxa))))))))))))
+
+;; A layout, with the Lean names it would emit reserved before anything else may take them.
+(def- xal-as-slice-struct ((f (list any)) (st vec)) -> xal-ResPair
+  (let* ((rest (cdr f))
+         (packed-p (and (pairp rest) (symbolp (car rest)) (equal (symbol-to-string (car rest)) ":packed")))
+         (after (if packed-p (cdr rest) rest)))
+    (if (not (and (pairp after) (pairp (cdr after))))
+      (cons nil "Alien-S: expected (struct-layout [:packed] Name (field ty) ...)")
+      (xal-let-ok ((nm (xal-as-slice-name (car after)))
+                   (st1 (xal-as-slice-reg st nm))
+                   (st2 (xal-as-slice-reg-emitted st1 (cat (xal-as-slice-key nm 0 nil) "_sizeof")))
+                   (res (xal-as-slice-fields (cdr after) (xal-as-slice-key nm 0 nil) st2 packed-p 0 1)))
+        (let ((st3 (car res)))
+          (cons t (vec (at st3 0) (at st3 1) (at st3 2) (put (at st3 3) nm (cdr res)))))))))
+
+;; An external leaf, whose link symbol counts as a name the module has taken.
+(def- xal-as-slice-extern ((f (list any)) (standalone-p bool) (st vec)) -> xal-ResPair
+  (let* ((n (xal-proper-list-len f))
+         (aliased (and (fx= n 6) (stringp (nth 2 f)))))
+    (if (not (or (fx= n 5) aliased))
+      (cons nil "Alien-S: expected (extern-leaf name [\"sym\"] (params...) -> i64|u64|f32|f64)")
+      (xal-let-ok ((_h (xal-as-slice-name (nth 1 f)))
+                   (nm (xal-as-check-leaf-name (nth 1 f) standalone-p)))
+        (let* ((link (if aliased (nth 2 f) nm))
+               (ps (if aliased (nth 3 f) (nth 2 f)))
+               (arr (if aliased (nth 4 f) (nth 3 f)))
+               (rty (if aliased (nth 5 f) (nth 4 f))))
+          (cond
+            ((not (and (xal-as-slice-ident-p link "_")
+                       (not (xal-as-slice-pfx-p link (list "rt_" "_" "xa_" "m4b_" "acr_" "xfn_" "xfn:" "alien_"
+                                                           "xbx_" "xjtbl_" "xstr_" "xglb_" "xpc_" "l_xa_")))
+                       (not (equal link "main"))))
+             (cons nil (cat "Alien-S: invalid or reserved extern-leaf symbol " link)))
+            ((not (and (xal-proper-list-p ps) (eq arr '->) (xal-as-slice-scalar-p rty)))
+             (cons nil "Alien-S: expected (extern-leaf name [\"sym\"] (params...) -> i64|u64|f32|f64)"))
+            ((has (at st 2) link) (cons nil (cat "Alien-S: duplicate extern-leaf symbol " link)))
+            (t (xal-let-ok ((_p (xal-as-slice-params ps nil (map) 0 0))
+                            (st1 (xal-as-slice-reg st nm)))
+                 (cons t (vec (at st1 0) (at st1 1) (put (at st1 2) link nm) (at st1 3)))))))))))
+
+;; A static name, which becomes an object symbol and so keeps to a narrower spelling than a leaf.
+(def- xal-as-slice-static-name ((x any)) -> xal-ResPair
+  (xal-let-ok ((nm (xal-as-slice-name x)))
+    (cond
+      ((or (fx> (len nm) 128) (not (xal-as-slice-ident-p nm "_.-")))
+       (cons nil (cat "Alien-S: invalid static name (expected [A-Za-z][A-Za-z0-9_.-]*, <= 128 bytes): " nm)))
+      ((xal-as-slice-pfx-p nm (list "_" "rt_" "xa_" "xa-" "xbx_" "xba_" "xglb_" "xstr_" "xfn_" "xfn:" "xsd_"
+                                    "xclo" "xjtbl_" "xsym_" "xq_" "xpc_" "xbig_" "m4b_" "acr_" "alien_" "."))
+       (cons nil (cat "Alien-S: static name uses a reserved compiler prefix: " nm)))
+      (t (cons t nm)))))
+
+;; Module storage in its three shapes, options and initializers included. A static word reads its
+;; initializer through the signed literal path first, which is why -0x0 is a plain zero there.
+(def- xal-as-slice-static ((f (list any)) (st vec)) -> xal-ResPair
+  (let ((head (car f))
+        (n (xal-proper-list-len f)))
+    (cond
+      ((eq head 'static-buf)
+       (if (fx< n 3)
+         (cons nil "Alien-S: expected (static-buf name size [:align N] [:section \"sec\"] [:mut] [:export])")
+         (xal-let-ok ((nm (xal-as-slice-static-name (nth 1 f)))
+                      (size (xal-as-slice-lit (nth 2 f) nil))
+                      (om (xal-as-slice-opts (cdr (cdr (cdr f))) (list ":align" ":section" ":mut" ":export") (map)))
+                      (st1 (xal-as-slice-reg st nm)))
+           (if (not (and (>= size 1) (<= size 67108864)))
+             (cons nil (cat "Alien-S: static-buf " nm " size must be an integer literal in 1..67108864"))
+             (xal-let-ok ((_o (xal-as-slice-align-section om 1 (list ".bss." ".alien.") nm)))
+               (cons t st1))))))
+      ((eq head 'static-data)
+       (if (fx< n 4)
+         (cons nil "Alien-S: expected (static-data name (array elem-ty N) (v0 ...) [:align N] [:section \"sec\"] [:mut] [:export])")
+         (xal-let-ok ((nm (xal-as-slice-static-name (nth 1 f)))
+                      (w (xal-as-slice-array (nth 2 f) (nth 3 f) t 4194304 "static-data" nm))
+                      (om (xal-as-slice-opts (cdr (cdr (cdr (cdr f))))
+                            (list ":align" ":section" ":mut" ":export") (map)))
+                      (_o (xal-as-slice-align-section om w (list ".data." ".alien.") nm)))
+           (xal-as-slice-reg st nm))))
+      (t
+       (if (fx< n 3)
+         (cons nil "Alien-S: expected (static-i64|static-u32|static-u16|static-u8 name init [:align N] [:atomic] [:tls] [:export])")
+         (let ((w (cond ((eq head 'static-u8) 1) ((eq head 'static-u16) 2) ((eq head 'static-u32) 4) (t 8))))
+           (xal-let-ok ((nm (xal-as-slice-static-name (nth 1 f)))
+                        (v (xal-as-slice-lit (nth 2 f) nil))
+                        (om (xal-as-slice-opts (cdr (cdr (cdr f)))
+                              (list ":align" ":atomic" ":tls" ":export") (map)))
+                        (_o (xal-as-slice-align-section om w nil nm)))
+             (if (and (not (eq head 'static-i64))
+                      (or (< v 0) (> v (cond ((fx= w 1) 255) ((fx= w 2) 65535) (t 4294967295)))))
+               (cons nil (cat "Alien-S: " (symbol-to-string head) " " nm " initializer out of range"))
+               (xal-as-slice-reg st nm)))))))))
+
+;; One top-level form, whichever declaration it turns out to be.
+(def- xal-as-slice-decl ((f any) (standalone-p bool) (st vec)) -> xal-ResPair
+  (if (not (and (pairp f) (xal-proper-list-p f)))
+    (cons nil "Alien-S: --slice-roots cannot classify a top-level form")
+    (let ((head (car f))
+          (n (xal-proper-list-len f)))
+      (cond
+        ((or (eq head 'def) (eq head 'def-)) (xal-as-slice-def f standalone-p st))
+        (standalone-p
+         (cons nil (cat "Alien-S: " (format-sexp head) " is not allowed in --standalone-leaves mode")))
+        ((eq head 'struct-layout) (xal-as-slice-struct f st))
+        ((eq head 'extern-leaf) (xal-as-slice-extern f standalone-p st))
+        ((not (null (member head '(static-buf static-data static-i64 static-u32 static-u16 static-u8))))
+         (xal-as-slice-static f st))
+        ((eq head 'const-table)
+         (if (not (fx= n 4))
+           (cons nil "Alien-S: expected (const-table name (array elem-ty N) (v0 ...))")
+           (xal-let-ok ((nm (xal-as-slice-name (nth 1 f)))
+                        (_w (xal-as-slice-array (nth 2 f) (nth 3 f) nil 65536 "const-table" nm)))
+             (xal-as-slice-reg st nm))))
+        ((eq head 'const-bytes)
+         (if (not (and (fx= n 3) (stringp (nth 2 f)) (fx<= (len (nth 2 f)) 65536)))
+           (cons nil "Alien-S: expected (const-bytes name \"literal\") of at most 65536 bytes")
+           (xal-let-ok ((nm (xal-as-slice-name (nth 1 f)))) (xal-as-slice-reg st nm))))
+        ((eq head 'extern-blob)
+         (if (not (fx= n 2))
+           (cons nil "Alien-S: expected top-level (extern-blob sym)")
+           (xal-let-ok ((nm (xal-as-slice-name (nth 1 f))))
+             (if (and (fx<= (len nm) 64) (xal-as-slice-ident-p nm "_-")
+                      (not (xal-as-slice-pfx-p nm (list "_" "rt_" "xa_" "xbx_" "xba_" "xraw_" "xbig_" "xsym_"
+                                                        "xquo_" "xf64_" "xclo_" "xrt_" "xq_" "xfn_" "xfn:"
+                                                        "m4b_" "acr_" "alien_"))))
+               (xal-as-slice-reg st nm)
+               (cons nil (cat "Alien-S: invalid or reserved extern-blob symbol " nm))))))
+        (t (cons nil "Alien-S: --slice-roots cannot classify a top-level form"))))))
+
+;; Link symbols are settled last, since the leaf one of them names may be declared after it.
+(def- xal-as-slice-links ((syms (list str)) (st vec)) -> xal-ResPair
+  (if (null syms)
+    (cons t st)
+    (let* ((sym (car syms))
+           (key (xal-as-slice-key sym 0 nil))
+           (names (at st 0)))
+      (if (and (has names key) (not (equal (get names key) (get (at st 2) sym))))
+        (cons nil (cat "Alien-S: declaration " (get names key) " collides with extern-leaf link symbol " sym))
+        (xal-as-slice-links (cdr syms) st)))))
+
+;; Every declaration in the sources, checked before anything is pruned. Module storage may not share a
+;; module with an external leaf, which the native compiler refuses however well shaped each one is.
+(def- xal-as-slice-decls ((forms (list any)) (standalone-p bool) (st vec)
+                          (static-p bool) (extern-p bool)) -> xal-ResPair
+  (if (null forms)
+    (if (and static-p extern-p)
+      (cons nil "Alien-S: module-level static storage cannot be combined with extern-leaf")
+      (xal-as-slice-links (map-keys (at st 2)) st))
+    (xal-let-ok ((st1 (xal-as-slice-decl (car forms) standalone-p st)))
+      (let ((head (car (car forms))))
+        (xal-as-slice-decls (cdr forms) standalone-p st1
+          (or static-p (not (null (member head '(static-buf static-data static-i64 static-u32 static-u16 static-u8)))))
+          (or extern-p (eq head 'extern-leaf)))))))
+
+;; Rejects a `--slice-roots` root the sources do not define, before the closure walk names callees.
+(def- xal-as-slice-check-roots ((roots (list str)) (dmap (map str any))) -> xal-ResPair
+  (cond
+    ((null roots) (cons t nil))
+    ((not (has dmap (car roots))) (cons nil (cat "Alien-S: unknown --roots leaf " (car roots))))
+    (t (xal-as-slice-check-roots (cdr roots) dmap))))
+
+;; Walks `call-leaf` edges from the roots and returns `(kept-leaves . referenced-layouts)`. The walk reads
+;; bodies without validating them, so a callee the extractor cannot model stays in and fails analysis later.
+;; It reads only bodies, too: a parameter may well be named `call-leaf` or `sizeof`.
+(def- xal-as-slice-close ((stk (list str)) (dmap (map str any))
+                          (keep (map str bool)) (structs (map str bool))) -> xal-ResPair
+  (if (null stk)
+    (cons t (cons keep structs))
+    (let ((nm (car stk)))
+      (cond
+        ((has keep nm) (xal-as-slice-close (cdr stk) dmap keep structs))
+        ((not (has dmap nm)) (cons nil (cat "Alien-S: unknown call-leaf callee " nm)))
+        (t
+         (let ((refs (xal-as-collect-refs (xal-as-slice-def-body (get dmap nm)) (map) nil (map))))
+           (xal-as-slice-close (xal-append-fast (car refs) (cdr stk)) dmap (put keep nm t)
+             (xal-as-merge-bool-map (map-keys (cdr refs)) structs))))))))
+
+;; Keeps sliced leaves and the layouts they reference, in source order.
+(def- xal-as-slice-filter ((forms (list any)) (keep (map str bool)) (structs (map str bool))
+                           (acc (list any))) -> xal-ResPair
+  (if (null forms)
+    (cons t (reverse acc))
+    (let* ((f (car forms))
+           (dnm (xal-as-def-form-name f))
+           (snm (xal-as-struct-form-name f))
+           (kept-p (or (and dnm (has keep dnm)) (and snm (has structs snm)))))
+      (xal-as-slice-filter (cdr forms) keep structs (if kept-p (cons f acc) acc)))))
+
+;; `--slice-roots`: prune sources to the `--roots` closure before validation. Shipped leaves mix extractable
+;; code with raw pointers, constant tables and statics the Lean model has no semantics for, and validating
+;; those bodies first would block every proof about their neighbours. Their declarations still get checked,
+;; and anything the closure reaches still faces the whole analyzer, so an unsupported root or callee fails
+;; exactly as it would without the flag.
+(def- xal-as-slice-roots ((forms (list any)) (roots (list str)) (standalone-p bool)) -> xal-ResPair
+  (xal-let-ok ((_d (xal-as-slice-decls forms standalone-p (vec (map) (map) (map) (map)) nil nil)))
+    (let ((dmap (car (xal-as-index-top-defs forms (map) (map)))))
+      (xal-let-ok ((_r (xal-as-slice-check-roots roots dmap))
+                   (closed (xal-as-slice-close roots dmap (map) (map))))
+        (xal-as-slice-filter forms (car closed) (cdr closed) nil)))))
+
+;; Analyzes one form list, validating every leaf in it first, then shaking to `--roots` when they are given.
+(def- xal-as-analyze-kept ((forms (list any)) (cfg (map str any))) -> xal-ResPair
   (cond
     ((xal-has-f64-p forms) (cons nil "Alien-S: f64 literals are not supported"))
     ((xal-has-non-utf8-p forms) (cons nil "Alien-S: non-UTF-8 strings or symbols are not supported"))
@@ -1030,3 +1649,14 @@
 ;; Indexes a list of struct records into a name-to-record map.
 (def- xal-as-structs-to-map ((slist (list vec)) (acc (map str vec))) -> (map str vec)
   (if (null slist) acc (xal-as-structs-to-map (cdr slist) (put acc (at (car slist) 0) (car slist)))))
+
+;; Returns the analyzed Typed Alien-S module. The default validates ALL module leaves first and only then
+;; shakes, so a broken dead leaf still fails; `--slice-roots` checks declarations, then prunes to the closure.
+(def xal-as-analyze-module ((forms (list any)) (cfg (map str any))) -> xal-ResPair
+  (let ((roots (get-or cfg "roots" nil)))
+    (if (get-or cfg "slice-roots" nil)
+      (if (null roots)
+        (cons nil "Alien-S: --slice-roots requires --roots")
+        (xal-let-ok ((kept (xal-as-slice-roots forms roots (get-or cfg "standalone-leaves" nil))))
+          (xal-as-analyze-kept kept cfg)))
+      (xal-as-analyze-kept forms cfg))))
