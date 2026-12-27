@@ -4,8 +4,8 @@
 (module touch.layout
   (import touch.proto_ids :as p)
   (import touch.ui :as ui)
-  (import touch.codec :as cod)
   (import result :as res)
+  (import json_scan :as scan)
   (export Frame make-frame frame-p frame-x-q4 frame-y-q4 frame-w-q4 frame-h-q4
           ListScrollState make-listscrollstate listscrollstate-p
           listscrollstate-list-id listscrollstate-effective-scroll-y-q4
@@ -136,7 +136,7 @@
   ;; Deterministic monospace text measurer (8*font_size/16 per codepoint, 5/4 line height; bit-exact shift fast path).
   (def default-measure-text ((text str) (font-id i64) (font-weight i64)
                              (font-size-q4 i64) (max-w-q4 i64)) -> (pair i64 i64)
-    (let* ((cp (cod/utf8-codepoints text))
+    (let* ((cp (p/utf8-codepoints text))
            (in-rng (and (fx>= font-size-q4 0) (fx< font-size-q4 144115188075855872)))
            (raw-cw (if in-rng (fxshr font-size-q4 1) (fx/ (fx* 8 font-size-q4) 16)))
            (char-w (if (and (fx> font-size-q4 0) (fx<= raw-cw 0)) 1 raw-cw))
@@ -347,7 +347,7 @@
   (def- vnode-props-utf8-err ((ps (list ui/PropStr))) -> i64
     (cond
       ((null ps) 0)
-      ((cod/utf8-valid? (ui/propstr-val (car ps))) (vnode-props-utf8-err (cdr ps)))
+      ((scan/valid-utf8-p (ui/propstr-val (car ps))) (vnode-props-utf8-err (cdr ps)))
       (t (p/AM-ERR-UTF8))))
 
   ;; Validate one (already UTF-8 checked) string prop: profile membership, the 65,535 B cap, and the
@@ -357,9 +357,9 @@
       (cond
         ((or (not (p/am-profile-prop-str-p profile pid)) (fx> (len s) 65535)) (p/AM-ERR-INVALID))
         ((fx= pid (p/AM-PROP-NATIVE-KIND))
-         (if (and native (cod/ascii-id-valid? s (p/AM-NATIVE-KIND-MAX-BYTES))) 0 (p/AM-ERR-INVALID)))
+         (if (and native (p/ascii-id-valid? s (p/AM-NATIVE-KIND-MAX-BYTES))) 0 (p/AM-ERR-INVALID)))
         ((not (fx= pid (p/AM-PROP-NATIVE-CONFIG))) 0)
-        ((or (not native) (fx> (len s) (p/AM-NATIVE-CONFIG-MAX-BYTES)) (cod/bytes-have-nul? s))
+        ((or (not native) (fx> (len s) (p/AM-NATIVE-CONFIG-MAX-BYTES)) (p/bytes-have-nul? s))
          (p/AM-ERR-INVALID))
         (t 0))))
 
@@ -434,7 +434,7 @@
                          t
                          (let* ((s (ui/propstr-val (car ps)))
                                 (sl (len s)))
-                           (if (fx= (bytes-find-non-ascii s 0) sl) t (cod/utf8-valid? s))))))
+                           (if (fx= (bytes-find-non-ascii s 0) sl) t (scan/valid-utf8-p s))))))
             (if (not ps-ok)
               (p/AM-ERR-UTF8)
               (let ((cs (ui/vnode-children n)))
@@ -601,7 +601,7 @@
   (def- pres-build-err ((profile i64) (ps (list ui/PresentEntry))) -> i64
     (cond
       ((null ps) 0)
-      ((not (cod/utf8-valid? (ui/presententry-title (car ps)))) (p/AM-ERR-UTF8))
+      ((not (scan/valid-utf8-p (ui/presententry-title (car ps)))) (p/AM-ERR-UTF8))
       (t (let ((e (tree-admit-err profile (ui/presententry-root (car ps)))))
            (if (fx= e 0) (pres-build-err profile (cdr ps)) e)))))
 
