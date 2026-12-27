@@ -510,15 +510,28 @@
 (def- first-cpu ((p int) (i i64) (limit i64)) -> i64 !ffi
   (cond ((fx>= i limit) -1) ((cpu-isset? p i) i) (t (first-cpu p (fx+ i 1) limit))))
 
-;; Pins the process to CPU fc, calls rt_hr_numa_place(node 0), and checks the pin was not widened.
+;; True when no CPU of the first n bytes of a lies outside b.
+(def- set-subset? ((a int) (b int) (i i64) (n i64)) -> bool !ffi
+  (or (fx>= i n)
+      (and (= (u64-and (ffi-read-u8 a i) (u64-not (ffi-read-u8 b i))) 0) (set-subset? a b (fx+ i 1) n))))
+
+;; Pins the thread to CPU fc, calls rt_hr_numa_place(node 0), and checks the mask was not widened. The comparison
+;; uses the mask the pin actually left, because a container's seccomp filter can answer sched_setaffinity with
+;; success while changing nothing (it accepts even a CPU the cpuset excludes). Where the pin takes effect that
+;; mask is {fc}, so a non-empty subset of it is exactly {fc}; where it does not, placement still must not widen
+;; the mask it found.
 (def- hr-affinity-probe! ((orig int) (pin int) (after int) (sz i64) (fc i64)) -> bool (!io !ffi)
   (ffi-write-u8 pin (u64-shr fc 3) (u64-shl 1 (u64-and fc 7)))
-  (if (= (wb-setaff pin sz) 0)
+  (if (and (= (wb-setaff pin sz) 0) (= (wb-getaff pin sz) 0))
     (progn
+      (if (> (set-popcount pin 0 sz 0) 1)
+        (print "[SKIP] singleton CPU pin: sched_setaffinity had no effect, so only the no-widening half runs")
+        nil)
       (wb-hr-numa-place 0 0 0)
       (let ((got-rc (wb-getaff after sz)))
         (wb-setaff orig sz)
-        (check! (and (= got-rc 0) (= (set-popcount after 0 sz 0) 1) (cpu-isset? after fc))
+        (check! (and (= got-rc 0) (> (set-popcount after 0 sz 0) 0) (set-subset? after pin 0 sz)
+                     (or (> (set-popcount pin 0 sz 0) 1) (cpu-isset? after fc)))
                 "rt_hr_numa_place preserves tighter caller affinity mask")))
     nil))
 
