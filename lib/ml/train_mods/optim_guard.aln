@@ -22,7 +22,6 @@
 
 (module ml.optim_guard
   (import str :as s)
-  (import common_util :as _cu)
   (import ml.cuda_optim_guard_fused :as ogf)
   (export AdamCfg make-adamcfg adamcfg-p adamcfg-lr adamcfg-beta1 adamcfg-beta2 adamcfg-eps adamcfg-wd
           AdagradCfg make-adagradcfg adagradcfg-p adagradcfg-lr adagradcfg-wd adagradcfg-eps
@@ -157,13 +156,11 @@
 
   ;; One verdict: a skipped step backs the scale off and resets the tracker, an applied one counts toward growth.
   (def scaler-update ((sc Scaler) (skipped bool)) -> Scaler
-    (cond
-      (skipped (make-scaler (f64* (scaler-scale sc) (scaler-backoff sc)) (scaler-growth sc) (scaler-backoff sc)
-                            (scaler-interval sc) 0))
-      ((fx>= (fx+ (scaler-tracker sc) 1) (scaler-interval sc))
-       (make-scaler (f64* (scaler-scale sc) (scaler-growth sc)) (scaler-growth sc) (scaler-backoff sc) (scaler-interval sc) 0))
-      (t (make-scaler (scaler-scale sc) (scaler-growth sc) (scaler-backoff sc) (scaler-interval sc)
-                      (fx+ (scaler-tracker sc) 1)))))
+    (let* ((scale (scaler-scale sc)) (growth (scaler-growth sc)) (backoff (scaler-backoff sc))
+           (interval (scaler-interval sc)) (next (if skipped 0 (fx+ (scaler-tracker sc) 1)))
+           (grow-p (and (not skipped) (fx>= next interval))))
+      (make-scaler (cond (skipped (f64* scale backoff)) (grow-p (f64* scale growth)) (t scale))
+                   growth backoff interval (if grow-p 0 next))))
 
   ;; Wire poll state as a symbol: 'applied, 'skipped, 'pending, 'expired or 'none.
   (def poll-state-sym ((w str)) -> sym
@@ -226,11 +223,15 @@
       (let ((v (s/parse-int-strict (car toks))))
         (if (or (null v) (fx<= v 0)) nil (parse-handles (cdr toks) (cons v acc))))))
 
+  ;; Formats handles onto the reversed command without copying a completed list segment.
+  (def- push-plan-ints ((xs (list i64)) (out (list str))) -> (list str)
+    (if (null xs) out (push-plan-ints (cdr xs) (cons (str (car xs)) out))))
+
   ;; PLAN_RUN command with donated handles (freed by the run) and optional ASYNC (no join on a graph replay).
   (def plan-run-cmd ((plan i64) (ins (list i64)) (donate (list i64)) (async bool)) -> str
-    (string-join (append (list "PLAN_RUN" (str plan) (str (length ins))) (_cu/join-ints-loop ins nil)
-                         (cons (str (length donate)) (_cu/join-ints-loop donate nil)) (if async (list "ASYNC") nil))
-                 " "))
+    (let* ((inputs (push-plan-ints ins (list (str (length ins)) (str plan) "PLAN_RUN")))
+           (donated (push-plan-ints donate (cons (str (length donate)) inputs))))
+      (string-join (reverse (if async (cons "ASYNC" donated) donated)) " ")))
 
   ;; Runs a plan; returns (ok . output handles).
   (def (og-plan-run! !e) ((rpc (fn (str) (pair sym any) !e)) (plan i64) (ins (list i64)) (donate (list i64)) (async bool))

@@ -57,14 +57,6 @@
   (def- offset-code ((dtype sym)) -> i64
     (cond ((eq dtype 'i32) 2) ((eq dtype 'i64) 4) (t -1)))
 
-  ;; Marshal native-endian words without taking addresses of movable Alien objects.
-  (def- write-words ((p i64) (off i64) (xs (list i64))) -> i64 !ffi
-    (if (null xs)
-      off
-      (progn
-        (ffi-write-i64 p off (car xs))
-        (write-words p (fx+ off 8) (cdr xs)))))
-
   ;; Read the thread-local runtime detail before any other runtime entry point.
   (def- ffi-error ((op str) (rc i64)) -> (pair sym any) !ffi
     (let ((msg (ffi-read-cstr (c-last-error) 512)))
@@ -75,12 +67,13 @@
     (let* ((id-cell (fx+ buf 104))
            (rows (fx+ buf 112))
            (norm (fx+ rows (fx* nr 8))))
-      (write-words buf 0
-                   (list (aldwconfig-batch-size c) (fx/ nn 2) nr (aldwconfig-history-count c)
-                         (aldwconfig-history-max-len c) (aldwconfig-label-count c)
-                         (backend-code (aldwconfig-backend c)) (if (aldwconfig-repeat c) 1 0)
-                         (offset-code (aldwconfig-offset-dtype c)) (aldwconfig-max-sparse-ids c)
-                         (aldwconfig-max-history-ids c) (aldwconfig-max-frame-bytes c) (aldwconfig-hash-seed c)))
+      (ffi-write-i64-vec buf 13
+                         (i64-vec-from-list
+                           (list (aldwconfig-batch-size c) (fxshr nn 1) nr (aldwconfig-history-count c)
+                            (aldwconfig-history-max-len c) (aldwconfig-label-count c)
+                            (backend-code (aldwconfig-backend c)) (if (aldwconfig-repeat c) 1 0)
+                            (offset-code (aldwconfig-offset-dtype c)) (aldwconfig-max-sparse-ids c)
+                            (aldwconfig-max-history-ids c) (aldwconfig-max-frame-bytes c) (aldwconfig-hash-seed c))))
       (if (fx> nr 0) (ffi-write-i64-vec rows nr (aldwconfig-table-rows c)) 0)
       (if (fx> nn 0) (ffi-write-f64-vec norm nn (aldwconfig-normalization c)) 0)
       (let ((rc (c-open st path buf rows nr norm nn id-cell)))
@@ -97,7 +90,7 @@
          (cons 'err "aldw-open: invalid path"))
         ((or (fx< (backend-code (aldwconfig-backend config)) 0)
              (fx< (offset-code (aldwconfig-offset-dtype config)) 0)
-             (fx> nr 4294967295) (fx> nn 8589934590) (not (fx= (fxmod nn 2) 0)))
+             (fx> nr 4294967295) (fx> nn 8589934590) (fx= (fxand nn 1) 1))
          (cons 'err "aldw-open: invalid backend, offset dtype or option length"))
         (t
          (let ((buf (c-malloc (fx+ 112 (fx* (fx+ nr nn) 8)))))
@@ -109,10 +102,11 @@
 
   ;; Poll and distinguish backpressure from end of input without leaking a slab lease or exposing a raw buffer pointer to Alien.
   (def- next-with ((stream AldwStream) (targets AldwTargets) (buf i64)) -> (pair sym any) !ffi
-    (write-words buf 0
-                 (list (aldwtargets-dense targets) (aldwtargets-sparse-offsets targets)
-                       (aldwtargets-sparse-ids targets) (aldwtargets-history-ids targets)
-                       (aldwtargets-labels targets) (aldwtargets-weights targets)))
+    (ffi-write-i64-vec buf 6
+                       (i64-vec-from-list
+                         (list (aldwtargets-dense targets) (aldwtargets-sparse-offsets targets)
+                          (aldwtargets-sparse-ids targets) (aldwtargets-history-ids targets)
+                          (aldwtargets-labels targets) (aldwtargets-weights targets))))
     (let* ((out (fx+ buf 48))
            (rc (c-next (aldwstream-session-token stream) (aldwstream-id stream) buf 6 out)))
       (cond
