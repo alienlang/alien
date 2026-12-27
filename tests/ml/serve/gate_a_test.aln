@@ -46,12 +46,18 @@
 (def- fails-p ((f (fn () bool !try))) -> bool !try
   (eq (at (xa-try f) 0) 'err))
 
+;; The letter e with an acute accent, two bytes in UTF-8.
+(def- e-acute () -> str (bytes-concat (list (bytes-byte 195) (bytes-byte 169))))
+
 ;; Checks of text, numbers, streams, structured output and metrics.
 (def- check-core () -> bool !try
-  (require (and (equal (core/repr "it's\n") "\"it's\\n\"") (equal (core/repr "a'b\"\\") "'a\\'b\"\\\\'") (equal (core/repr (cat (bytes-byte 1) "é")) "'\\x01é'")) "repr")
+  (require (and (equal (core/repr "it's\n") "\"it's\\n\"") (equal (core/repr "a'b\"\\") "'a\\'b\"\\\\'")
+                (equal (core/repr (cat (bytes-byte 1) (e-acute))) (cat "'\\x01" (e-acute) "'"))) "repr")
   (require (and (equal (core/fixed 0.00125 4) "0.0013") (equal (core/fixed 0.9999996 6) "1.000000") (equal (core/fixed 12.345 2) "12.35")
                 (equal (core/fixed -0.5 1) "-0.5") (equal (core/fixed 0.000004 5) "0.00000")) "fixed")
-  (require (and (equal (core/tenths-ms 1250000) "1.3") (equal (core/whole-ms 499999) "0") (equal (core/first-chars "日本語" 2) "日本")) "durations and characters")
+  (require (and (equal (core/tenths-ms 1250000) "1.3") (equal (core/whole-ms 499999) "0")
+                (equal (core/first-chars (core/unescaped "\\u65e5\\u672c\\u8a9e") 2) (core/unescaped "\\u65e5\\u672c")))
+    "durations and characters")
   (require (equal (core/object (list (cons "a" "1") (cons "b" (core/object (list (cons "c" "\"x\"")))))) "{\n  \"a\": 1,\n  \"b\": {\n    \"c\": \"x\"\n  }\n}") "object")
   (let ((event "data: {\"choices\":[{\"text\":\"a\",\"finish_reason\":null}]}\n\n"))
     (require (equal (sse (cat event event "data: {\"choices\":[{\"text\":\"\",\"finish_reason\":\"stop\"}]}\r\n\r\ndata: [DONE]\n\n")) "aa|stop|done") "stream")
@@ -94,7 +100,12 @@
                                                     (list (core/employee-body "Output JSON for engineer #0 named Alice in Seattle." ", \"temperature\": 0.2, \"seed\": 50")
                                                           (core/employee-body "JSON for user #0." ", \"temperature\": 0.0"))))))
                     "fe263efd18fbcddf0f5c67ff18aa7678f792b6326bcdfbeb9806b5541394bfb1") "request bodies of the Python gate"))
-  (require (and (fx= (utf8/count-cps "ロンドン" 0 (len "ロンドン") 0) 4) (fx= (utf8/count-cps "aé" 0 (len "aé") 0) 2) (core/non-ascii-p "aé") (not (core/non-ascii-p "London"))) "characters")
+  (require (and (equal (core/unescaped "\\u00e9") (e-acute))
+                (fails-p (lambda () -> bool (progn (core/unescaped "\\u12") t))))
+    "escaped characters")
+  (let ((london (core/unescaped "\\u30ed\\u30f3\\u30c9\\u30f3")) (accented (cat "a" (e-acute))))
+    (require (and (fx= (utf8/count-cps london 0 (len london) 0) 4) (fx= (utf8/count-cps accented 0 (len accented) 0) 2)
+                  (core/non-ascii-p accented) (not (core/non-ascii-p "London"))) "characters"))
   (require (and (fails-p (lambda () -> bool (progn (core/number-of (core/program-of "{\"cos\": \"bad\"}") "cos") t)))
                 (fails-p (lambda () -> bool (progn (core/numbers-of (core/program-of "{\"cos\": [\"bad\"]}") "cos") t)))
                 (fails-p (lambda () -> bool (progn (core/ids-in (core/program-of "{\"gen\": [\"bad\", null, 1.5]}") "gen") t)))

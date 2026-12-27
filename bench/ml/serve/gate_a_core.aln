@@ -14,7 +14,7 @@
           Sse sse-text sse-finish sse-done parse-sse health-count
           employee-error object-p order-p nullable-p
           lines metric kv-metrics kv-object conserved-p distance count-id
-          has-text repr first-chars non-ascii-p repeat fixed tenths-ms whole-ms f64-json object ints
+          has-text unescaped repr first-chars non-ascii-p repeat fixed tenths-ms whole-ms f64-json object ints
           projection-shape vocabulary Program program-of count-in result-of number-of numbers-of ids-in nested-ids text-in array quote-all)
 
   (type StrList (list str))
@@ -58,24 +58,39 @@
   (def- repeat-into ((s str) (n i64) (out !strbuf)) -> str
     (if (fx<= n 0) (strbuf-to-str out) (repeat-into s (fx- n 1) (strbuf-push-str! out s))))
 
-  ;; Prompts.
+  ;; Text of a JSON string without its quotes. Source files stay ASCII and write other characters as \uXXXX escapes.
+  (def unescaped ((s str)) -> str
+    (let ((r (j/decode (cat "\"" s "\""))))
+      (if (eq (car r) 'ok) (node (cdr r)) (error (cat "unescaped: " (node (cdr r)))))))
+
+  ;; Prompts. The Japanese one says "The capital of Japan is Tokyo. The capital of France is Paris. The capital of the
+  ;; UK is", and cjk-stop is the end of such a sentence.
   (def france-prompt () -> str "The capital of France is Paris, and the capital of Japan is")
   (def count-prompt () -> str "Count slowly: 1, 2, 3, 4, 5, 6, 7,")
-  (def cjk-prompt () -> str "日本の首都は東京です。フランスの首都はパリです。イギリスの首都は")
-  (def cjk-stop () -> str "です。")
+  (def cjk-prompt () -> str
+    (unescaped
+      (cat "\\u65e5\\u672c\\u306e\\u9996\\u90fd\\u306f\\u6771\\u4eac\\u3067\\u3059\\u3002"
+           "\\u30d5\\u30e9\\u30f3\\u30b9\\u306e\\u9996\\u90fd\\u306f\\u30d1\\u30ea\\u3067\\u3059\\u3002"
+           "\\u30a4\\u30ae\\u30ea\\u30b9\\u306e\\u9996\\u90fd\\u306f")))
+  (def cjk-stop () -> str (unescaped "\\u3067\\u3059\\u3002"))
 
   ;; Prompt with a prefix of about 2,000 tokens.
   (def shared-prompt () -> str
     (cat (repeat "System policy document on distributed GPU serving and KV paging. " 194)
          "System policy document on distributed GPU serving and KV paging. Question: what is 6*7?"))
 
-  ;; Prompts for which the server and the reference tokenizer must count the same tokens.
+  ;; Prompts for which the server and the reference tokenizer must count the same tokens. The fourth one mixes Japanese,
+  ;; Chinese and Korean, and the fifth one accents, emoji, a long dash and Greek letters.
   (def diverse-prompts () -> StrList
     (list "Hello world!"
           "def fib(n): return n if n < 2 else fib(n-1) + fib(n-2)"
           "SELECT user_id, COUNT(*) FROM events WHERE dt >= '2026-01-01' GROUP BY 1;"
-          "日本語のテストと中文测试以及한국어!"
-          (cat "Café résumé naïve 🚀🔥🧠 " (bytes-concat (list (bytes-byte 226) (bytes-byte 128) (bytes-byte 148))) " math: α + β = γ")
+          (unescaped
+            (cat "\\u65e5\\u672c\\u8a9e\\u306e\\u30c6\\u30b9\\u30c8\\u3068"
+                 "\\u4e2d\\u6587\\u6d4b\\u8bd5\\u4ee5\\u53ca\\ud55c\\uad6d\\uc5b4!"))
+          (cat (unescaped "Caf\\u00e9 r\\u00e9sum\\u00e9 na\\u00efve \\ud83d\\ude80\\ud83d\\udd25\\ud83e\\udde0 ")
+               (bytes-concat (list (bytes-byte 226) (bytes-byte 128) (bytes-byte 148)))
+               (unescaped " math: \\u03b1 + \\u03b2 = \\u03b3"))
           "1234567890 !@#$%^&*()_+-=[]{}|;':,./<>?"))
 
   ;; Prompt of more than one prefill chunk.
