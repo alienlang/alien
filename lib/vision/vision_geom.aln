@@ -60,8 +60,7 @@
   (def- mode-radius ((mode ResampleMode)) -> f64
     (cond
       ((eq mode 'bilinear) 1.0)
-      ((eq mode 'bicubic) 2.0)
-      ((eq mode 'mitchell) 2.0)
+      ((or (eq mode 'bicubic) (eq mode 'mitchell)) 2.0)
       ((eq mode 'lanczos3) 3.0)
       (t 0.5)))
 
@@ -154,8 +153,9 @@
              (build-table-fast mode src-len dst-len ratio support inv-scale max-taps fast2 (fx+ i 1)
                l1 c1 (f64-vec-set w1 base 1.0))))))))
 
-  ;; Constructs a validated 1D ResampleTable checking Alien vector caps before allocating weight storage.
-  (def- make-resample-table ((mode ResampleMode) (src-len i64) (dst-len i64)) -> (res/Result ResampleTable str)
+  ;; Constructs a 1D ResampleTable, or nil when its weights would exceed Alien vector caps, before allocating storage.
+  ;; Nil rather than a Result, because the compiler emits a second copy of a function whose Result gets unpacked.
+  (def- make-resample-table ((mode ResampleMode) (src-len i64) (dst-len i64)) -> (? ResampleTable)
     (let* ((ratio (f64/ (f64 src-len) (f64 dst-len)))
            (fscale (c/f64-max 1.0 ratio))
            (support (f64* (mode-radius mode) fscale))
@@ -165,9 +165,9 @@
            (wt-len (c/checked-mul-max dst-len max-taps (c/vision-max-vec-elems)))
            (fast2 (and (eq mode 'lanczos3) (fx= src-len (fxshl dst-len 1)) (fx>= dst-len 8) (fx>= max-taps 14))))
       (if (fx< wt-len 0)
-        (res/Err "vision: resample weight table exceeds runtime vector limit")
-        (res/Ok (build-table-fast mode src-len dst-len ratio support inv-scale max-taps fast2 0
-                  (i32-vec-make dst-len 0) (i32-vec-make dst-len 0) (f64-vec-make wt-len 0.0))))))
+        nil
+        (build-table-fast mode src-len dst-len ratio support inv-scale max-taps fast2 0
+          (i32-vec-make dst-len 0) (i32-vec-make dst-len 0) (f64-vec-make wt-len 0.0)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Dual-AVX2 Separable Resampling Engine (Nearest, Bilinear, Bicubic, Mitchell, Lanczos-3)
@@ -351,19 +351,10 @@
   (def- resize-strip-off ((src u8-vec) (sw i64) (sh i64) (sy0 i64) (dw i64) (dh i64) (mode ResampleMode)
                           (xtab ResampleTable) (ytab ResampleTable) (y0 i64) (y1 i64)) -> u8-vec
     (let* ((slots (c/max-i64 1 (resampletable-max-taps ytab)))
-           (step (if (fx<= (c/checked-mul-max slots dw 1048576) 1048576)
-                   (if (fx< (c/checked-mul-max slots dw 1048576) 0)
-                     (c/clamp-i64 (fx/ 1048576 slots) 64 dw)
-                     dw)
-                   (c/clamp-i64 (fx/ 1048576 slots) 64 dw)))
+           (step (if (fx< (c/checked-mul-max slots dw 1048576) 0) (c/clamp-i64 (fx/ 1048576 slots) 64 dw) dw))
            (h2-lz (and (eq mode 'lanczos3) (fx= sw (fxshl dw 1)) (fx>= dw 8) (fx>= (resampletable-max-taps xtab) 14)))
            (v2-lz (and (eq mode 'lanczos3) (fx= sh (fxshl dh 1)) (fx>= dh 8) (fx>= (resampletable-max-taps ytab) 14))))
       (resize-strip-cols src sw sy0 dw dh xtab ytab y0 y1 0 step slots h2-lz v2-lz (u8-vec-make (fx* (fx- y1 y0) dw) 0))))
-
-  ;; Computes one resampled strip [y0, y1) from full-frame src (sy0 = 0).
-  (def- resize-strip ((src u8-vec) (sw i64) (sh i64) (dw i64) (dh i64) (mode ResampleMode)
-                      (xtab ResampleTable) (ytab ResampleTable) (y0 i64) (y1 i64)) -> u8-vec
-    (resize-strip-off src sw sh 0 dw dh mode xtab ytab y0 y1))
 
   ;; Shared validated separable image resize implementation (par-p selects bit-exact pmap-vec).
   (def- resize-gray-impl ((g GrayImg) (dw i64) (dh i64) (mode ResampleMode) (lim VisionLimits)
@@ -378,29 +369,29 @@
             (if (eq mode 'nearest)
               (let* ((xlut (build-nearest-lut sw dw (f64/ (f64 sw) (f64 dw)) 0 (i32-vec-make dw 0)))
                      (ylut (build-nearest-lut sh dh (f64/ (f64 sh) (f64 dh)) 0 (i32-vec-make dh 0))))
-                (if (and par-p (fx>= dh 32) (fx>= dpx 32768))
-                  (let* ((nb (c/choose-par-strips dh dpx 16 2097152))
-                         (ranges (c/make-strip-ranges dh nb))
-                         (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
-                                             (nearest-strip src sw dw xlut ylut (car rg) (cdr rg) (car rg)
-                                               (u8-vec-make (fx* (fx- (cdr rg) (car rg)) dw) 0)))
-                                           ranges)))
-                    (res/Ok (c/make-grayimg dw dh (c/concat-u8-strips strips dpx))))
-                  (res/Ok (c/make-grayimg dw dh (nearest-strip src sw dw xlut ylut 0 dh 0 (u8-vec-make dpx 0))))))
-              (match (make-resample-table mode sw dw)
-                ((res/Err e) (res/Err e))
-                ((res/Ok xtab)
-                 (match (if (and (fx= sw sh) (fx= dw dh)) (res/Ok xtab) (make-resample-table mode sh dh))
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok ytab)
-                    (if (and par-p (fx>= dh 32) (fx>= dpx 16384))
-                      (let* ((nb (c/choose-par-strips dh dpx 16 524288))
-                             (ranges (c/make-strip-ranges dh nb))
-                             (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
-                                                 (resize-strip src sw sh dw dh mode xtab ytab (car rg) (cdr rg)))
-                                               ranges)))
-                        (res/Ok (c/make-grayimg dw dh (c/concat-u8-strips strips dpx))))
-                      (res/Ok (c/make-grayimg dw dh (resize-strip src sw sh dw dh mode xtab ytab 0 dh)))))))))))))))
+                (res/Ok (c/make-grayimg dw dh
+                  (if (and par-p (fx>= dh 32) (fx>= dpx 32768))
+                    (let* ((nb (c/choose-par-strips dh dpx 16 2097152))
+                           (ranges (c/make-strip-ranges dh nb))
+                           (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
+                                               (nearest-strip src sw dw xlut ylut (car rg) (cdr rg) (car rg)
+                                                 (u8-vec-make (fx* (fx- (cdr rg) (car rg)) dw) 0)))
+                                             ranges)))
+                      (c/concat-u8-strips strips dpx))
+                    (nearest-strip src sw dw xlut ylut 0 dh 0 (u8-vec-make dpx 0))))))
+              (let* ((xtab (make-resample-table mode sw dw))
+                     (ytab (if (or (null xtab) (and (fx= sw sh) (fx= dw dh))) xtab (make-resample-table mode sh dh))))
+                (cond
+                  ((or (null xtab) (null ytab)) (res/Err "vision: resample weight table exceeds runtime vector limit"))
+                  (t (res/Ok (c/make-grayimg dw dh
+                       (if (and par-p (fx>= dh 32) (fx>= dpx 16384))
+                         (let* ((nb (c/choose-par-strips dh dpx 16 524288))
+                                (ranges (c/make-strip-ranges dh nb))
+                                (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
+                                                    (resize-strip-off src sw sh 0 dw dh mode xtab ytab (car rg) (cdr rg)))
+                                                  ranges)))
+                           (c/concat-u8-strips strips dpx))
+                         (resize-strip-off src sw sh 0 dw dh mode xtab ytab 0 dh))))))))))))))
 
   ;; Separable high-quality image resampling under explicit VisionLimits.
   (def vision-resize-opts ((g GrayImg) (new-w i64) (new-h i64) (mode ResampleMode)
@@ -481,29 +472,29 @@
               (if (eq mode 'nearest)
                 (let* ((xlut (build-nearest-lut sw dw (f64/ (f64 sw) (f64 dw)) 0 (i32-vec-make dw 0)))
                        (ylut (build-nearest-lut sh dh (f64/ (f64 sh) (f64 dh)) 0 (i32-vec-make dh 0))))
-                  (if (and par-p (fx>= dh 32) (fx>= dpx 32768))
-                    (let* ((nb (c/choose-par-strips dh dpx 16 524288))
-                           (ranges (c/make-strip-ranges dh nb))
-                           (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
-                                               (nearest-rgba-strip src sw dw xlut ylut (car rg) (cdr rg) (car rg)
-                                                 (u8-vec-make (fxshl (fx* (fx- (cdr rg) (car rg)) dw) 2) 0)))
-                                             ranges)))
-                      (res/Ok (c/make-rgbaimg dw dh (c/concat-u8-strips strips dnb))))
-                    (res/Ok (c/make-rgbaimg dw dh (nearest-rgba-strip src sw dw xlut ylut 0 dh 0 (u8-vec-make dnb 0))))))
-                (match (make-resample-table mode sw dw)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok xtab)
-                   (match (if (and (fx= sw sh) (fx= dw dh)) (res/Ok xtab) (make-resample-table mode sh dh))
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok ytab)
-                      (if (and par-p (fx>= dh 32) (fx>= dpx 16384))
-                        (let* ((nb (c/choose-par-strips dh dpx 16 524288))
-                               (ranges (c/make-strip-ranges dh nb))
-                               (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
-                                                   (resize-rgba-strip src sw sh dw dh mode xtab ytab (car rg) (cdr rg)))
-                                                 ranges)))
-                          (res/Ok (c/make-rgbaimg dw dh (c/concat-u8-strips strips dnb))))
-                        (res/Ok (c/make-rgbaimg dw dh (resize-rgba-strip src sw sh dw dh mode xtab ytab 0 dh))))))))))))))))
+                  (res/Ok (c/make-rgbaimg dw dh
+                    (if (and par-p (fx>= dh 32) (fx>= dpx 32768))
+                      (let* ((nb (c/choose-par-strips dh dpx 16 524288))
+                             (ranges (c/make-strip-ranges dh nb))
+                             (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
+                                                 (nearest-rgba-strip src sw dw xlut ylut (car rg) (cdr rg) (car rg)
+                                                   (u8-vec-make (fxshl (fx* (fx- (cdr rg) (car rg)) dw) 2) 0)))
+                                               ranges)))
+                        (c/concat-u8-strips strips dnb))
+                      (nearest-rgba-strip src sw dw xlut ylut 0 dh 0 (u8-vec-make dnb 0))))))
+                (let* ((xtab (make-resample-table mode sw dw))
+                       (ytab (if (or (null xtab) (and (fx= sw sh) (fx= dw dh))) xtab (make-resample-table mode sh dh))))
+                  (cond
+                    ((or (null xtab) (null ytab)) (res/Err "vision: resample weight table exceeds runtime vector limit"))
+                    (t (res/Ok (c/make-rgbaimg dw dh
+                         (if (and par-p (fx>= dh 32) (fx>= dpx 16384))
+                           (let* ((nb (c/choose-par-strips dh dpx 16 524288))
+                                  (ranges (c/make-strip-ranges dh nb))
+                                  (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
+                                                      (resize-rgba-strip src sw sh dw dh mode xtab ytab (car rg) (cdr rg)))
+                                                    ranges)))
+                             (c/concat-u8-strips strips dnb))
+                           (resize-rgba-strip src sw sh dw dh mode xtab ytab 0 dh)))))))))))))))
 
   ;; Separable high-quality RGBA resampling.
   (def vision-resize-rgba ((im RgbaImg) (new-w i64) (new-h i64) (mode ResampleMode)) -> (res/Result RgbaImg str)
@@ -524,56 +515,53 @@
       ((not (c/f64-finite? (f64-vec-ref v i))) nil)
       (t (all-finite? v (fx+ i 1) n))))
 
-  ;; Reads one pixel with border mode (0.0 when out of bounds in 'zero mode).
-  (def- sample-px ((src u8-vec) (w i64) (h i64) (x i64) (y i64) (border BorderMode)) -> f64
-    (let ((sx (c/border-idx x w border))
-          (sy (c/border-idx y h border)))
-      (if (or (fx< sx 0) (fx< sy 0)) 0.0 (f64 (u8-vec-ref src (fx+ (fx* sy w) sx))))))
+  ;; Floor of a finite f64, matching c/f64-floor on the inputs sample-bilinear lets through.
+  (def- warp-floor ((x f64)) -> f64
+    (if (or (not (f64< x 4503599627370496.0)) (not (f64> x -4503599627370496.0)))
+      x
+      (let* ((ti (f64->int x)) (ft (f64 ti))) (if (f64< x ft) (f64- ft 1.0) ft))))
+
+  ;; Converts an integral coordinate to a source index, clamped to [-100000000, 100000000].
+  (def- warp-int ((x f64)) -> i64
+    (cond ((not (f64> x -100000000.0)) -100000000) ((not (f64< x 100000000.0)) 100000000) (t (f64->int x))))
+
+  ;; Interpolates between columns x0 and x1 of the source row at r; a negative row or column reads as 0.0.
+  (def- warp-lerp ((src u8-vec) (r i64) (x0 i64) (x1 i64) (dx f64)) -> f64
+    (let ((v0 (if (fx< (fxor r x0) 0) 0.0 (f64 (u8-vec-ref src (fx+ r x0)))))
+          (v1 (if (fx< (fxor r x1) 0) 0.0 (f64 (u8-vec-ref src (fx+ r x1))))))
+      (f64+ v0 (f64* dx (f64- v1 v0)))))
+
+  ;; Interpolates between two row samples and rounds into a byte.
+  (def- warp-mix ((top f64) (bot f64) (dy f64)) -> i64
+    (let* ((v0 (f64+ top (f64* dy (f64- bot top))))
+           (v1 (if (f64> v0 0.0) v0 0.0))
+           (v2 (if (f64< v1 255.0) v1 255.0)))
+      (f64->int (f64+ v2 0.5))))
 
   ;; Bilinearly samples src at continuous coordinates (sx, sy) under border mode; zero raises on NaN/Inf.
+  ;; Warps reach this for every edge or outside pixel, so it maps each axis once instead of once per corner
+  ;; and keeps the float work local, where it cannot box.
   (def- sample-bilinear ((src u8-vec) (w i64) (h i64) (sx f64) (sy f64) (border BorderMode)) -> i64
     (cond
-      ((or (not (c/f64-finite? sx)) (not (c/f64-finite? sy))) 0)
+      ((or (not (f64= (f64- sx sx) 0.0)) (not (f64= (f64- sy sy) 0.0))) 0)
       ((and (eq border 'zero) (or (f64< sx -1.0) (f64> sx (f64 w)) (f64< sy -1.0) (f64> sy (f64 h))))
        0)
       (t
-       (let* ((fx0 (c/f64-floor sx))
-              (fy0 (c/f64-floor sy))
-              (dx (f64- sx fx0))
-              (dy (f64- sy fy0))
-              (ix0 (c/safe-floor-i64 sx -100000000 100000000))
-              (iy0 (c/safe-floor-i64 sy -100000000 100000000))
-              (ix1 (fx+ ix0 1))
-              (iy1 (fx+ iy0 1))
-              (v00 (sample-px src w h ix0 iy0 border))
-              (v10 (sample-px src w h ix1 iy0 border))
-              (v01 (sample-px src w h ix0 iy1 border))
-              (v11 (sample-px src w h ix1 iy1 border))
-              (top (f64+ v00 (f64* dx (f64- v10 v00))))
-              (bot (f64+ v01 (f64* dx (f64- v11 v01)))))
-         (c/safe-round-u8 (f64+ top (f64* dy (f64- bot top))))))))
+       (let* ((fx0 (warp-floor sx)) (fy0 (warp-floor sy)) (dx (f64- sx fx0))
+              (ix (warp-int fx0)) (iy (warp-int fy0))
+              (x0 (c/border-idx ix w border)) (x1 (c/border-idx (fx+ ix 1) w border)))
+         (warp-mix (warp-lerp src (fx* (c/border-idx iy h border) w) x0 x1 dx)
+                   (warp-lerp src (fx* (c/border-idx (fx+ iy 1) h border) w) x0 x1 dx)
+                   (f64- sy fy0))))))
 
   ;; Fast interior bilinear sample for 0 <= sx < w-1 and 0 <= sy < h-1 (bit-exact with sample-bilinear); falls back on edges.
-  (def- sample-bilinear-fast ((src u8-vec) (w i64) (h i64) (maxx f64) (maxy f64)
-                              (sx f64) (sy f64) (border BorderMode)) -> i64
-    (if (and (f64< sx maxx) (not (f64< sx 0.0)) (f64< sy maxy) (not (f64< sy 0.0)))
-      (let* ((ix0 (f64->int sx))
-             (iy0 (f64->int sy))
-             (dx (f64- sx (f64 ix0)))
-             (dy (f64- sy (f64 iy0)))
-             (o0 (fx+ (fx* iy0 w) ix0))
-             (o1 (fx+ o0 w))
-             (v00 (f64 (u8-vec-ref src o0)))
-             (v10 (f64 (u8-vec-ref src (fx+ o0 1))))
-             (v01 (f64 (u8-vec-ref src o1)))
-             (v11 (f64 (u8-vec-ref src (fx+ o1 1))))
-             (top (f64+ v00 (f64* dx (f64- v10 v00))))
-             (bot (f64+ v01 (f64* dx (f64- v11 v01))))
-             (v0 (f64+ top (f64* dy (f64- bot top))))
-             (v1 (if (f64> v0 0.0) v0 0.0))
-             (v2 (if (f64< v1 255.0) v1 255.0)))
-        (f64->int (f64+ v2 0.5)))
-      (sample-bilinear src w h sx sy border)))
+  ;; A macro, because both warps run it once per output pixel and the call alone cost about a sixth of their time.
+  ;; Every argument must be a variable.
+  (defmacro sample-bilinear-fast (src w h maxx maxy sx sy border)
+    `(if (and (f64< ,sx ,maxx) (not (f64< ,sx 0.0)) (f64< ,sy ,maxy) (not (f64< ,sy 0.0)))
+       (let* ((x0# (f64->int ,sx)) (y0# (f64->int ,sy)) (r0# (fx* y0# ,w)) (x1# (fx+ x0# 1)) (dx# (f64- ,sx (f64 x0#))))
+         (warp-mix (warp-lerp ,src r0# x0# x1# dx#) (warp-lerp ,src (fx+ r0# ,w) x0# x1# dx#) (f64- ,sy (f64 y0#))))
+       (sample-bilinear ,src ,w ,h ,sx ,sy ,border)))
 
   ;; Single-latch inner row loop for affine warp with hoisted row terms and #505 BCE on dst.
   (def- warp-affine-row ((src u8-vec) (sw i64) (sh i64) (maxx f64) (maxy f64)
@@ -627,17 +615,18 @@
                                    (c/f64-finite? ic) (c/f64-finite? id) (c/f64-finite? ity)))
                        (res/Err "vision: affine matrix inverse overflow")
                        (let ((sw (c/grayimg-w g)) (sh (c/grayimg-h g)) (src (c/grayimg-data g)))
-                         (if (and par-p (fx>= oh 32) (fx>= opx 32768))
-                           (let* ((nb (c/choose-par-strips oh opx 16 524288))
-                                  (ranges (c/make-strip-ranges oh nb))
-                                  (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
-                                                      (warp-affine-strip src sw sh ow (car rg) (cdr rg) (car rg) 0
-                                                        ia ib itx ic id ity border
-                                                        (u8-vec-make (fx* (fx- (cdr rg) (car rg)) ow) 0)))
-                                                    ranges)))
-                             (res/Ok (c/make-grayimg ow oh (c/concat-u8-strips strips opx))))
-                           (res/Ok (c/make-grayimg ow oh (warp-affine-strip src sw sh ow 0 oh 0 0
-                                                           ia ib itx ic id ity border (u8-vec-make opx 0)))))))))))))))))
+                         (res/Ok (c/make-grayimg ow oh
+                           (if (and par-p (fx>= oh 32) (fx>= opx 32768))
+                             (let* ((nb (c/choose-par-strips oh opx 16 524288))
+                                    (ranges (c/make-strip-ranges oh nb))
+                                    (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
+                                                        (warp-affine-strip src sw sh ow (car rg) (cdr rg) (car rg) 0
+                                                          ia ib itx ic id ity border
+                                                          (u8-vec-make (fx* (fx- (cdr rg) (car rg)) ow) 0)))
+                                                      ranges)))
+                               (c/concat-u8-strips strips opx))
+                             (warp-affine-strip src sw sh ow 0 oh 0 0
+                               ia ib itx ic id ity border (u8-vec-make opx 0)))))))))))))))))
 
   ;; Affine warp under explicit VisionLimits (m is forward 2x3 [a b tx c d ty]).
   (def vision-warp-affine-opts ((g GrayImg) (m f64-vec) (ow i64) (oh i64) (border BorderMode)
@@ -748,16 +737,16 @@
             ((res/Err e) (res/Err e))
             ((res/Ok ih)
              (let ((sw (c/grayimg-w g)) (sh (c/grayimg-h g)) (src (c/grayimg-data g)))
-               (if (and par-p (fx>= oh 32) (fx>= opx 32768))
-                 (let* ((nb (c/choose-par-strips oh opx 16 524288))
-                        (ranges (c/make-strip-ranges oh nb))
-                        (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
-                                            (warp-persp-strip src sw sh ow (car rg) (cdr rg) (car rg) 0 ih border
-                                              (u8-vec-make (fx* (fx- (cdr rg) (car rg)) ow) 0)))
-                                          ranges)))
-                   (res/Ok (c/make-grayimg ow oh (c/concat-u8-strips strips opx))))
-                 (res/Ok (c/make-grayimg ow oh (warp-persp-strip src sw sh ow 0 oh 0 0 ih border
-                                                 (u8-vec-make opx 0)))))))))))))
+               (res/Ok (c/make-grayimg ow oh
+                 (if (and par-p (fx>= oh 32) (fx>= opx 32768))
+                   (let* ((nb (c/choose-par-strips oh opx 16 524288))
+                          (ranges (c/make-strip-ranges oh nb))
+                          (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
+                                              (warp-persp-strip src sw sh ow (car rg) (cdr rg) (car rg) 0 ih border
+                                                (u8-vec-make (fx* (fx- (cdr rg) (car rg)) ow) 0)))
+                                            ranges)))
+                     (c/concat-u8-strips strips opx))
+                   (warp-persp-strip src sw sh ow 0 oh 0 0 ih border (u8-vec-make opx 0)))))))))))))
 
   ;; Perspective homography warp under explicit VisionLimits (hmat is forward 3x3 row-major).
   (def vision-warp-perspective-opts ((g GrayImg) (hmat f64-vec) (ow i64) (oh i64) (border BorderMode)
@@ -778,16 +767,27 @@
   ;; Color Space Conversions: RGB <-> Grayscale (BT.709), RGB <-> HSV, RGB <-> CIE Lab
   ;; ---------------------------------------------------------------------------
 
+  ;; Rounds a float into a byte exactly as c/safe-round-u8 does, without a cross-module call per channel.
+  (def- geom-round-u8 ((x f64)) -> i64
+    (cond
+      ((not (f64= (f64- x x) 0.0)) (if (f64> x 0.0) 255 0))
+      ((not (f64> x 0.0)) 0)
+      ((not (f64< x 255.0)) 255)
+      (t (f64->int (f64+ x 0.5)))))
+
   ;; Converts RGBA pixels to BT.709 grayscale luminance Y = round(0.2126*R + 0.7152*G + 0.0722*B).
+  ;; One 32-bit load carries the whole pixel, and the rounding stays local because the cross-module
+  ;; call boxed the float every pixel. The coefficients and their order are untouched, so the exact
+  ;; half-integer cases still round the way the float sum rounds them.
   (def- bt709-loop ((src u8-vec) (i i64) (px i64) (dst !u8-vec)) -> u8-vec
     (if (fx>= i px)
       dst
-      (let* ((o (fxshl i 2))
-             (r (f64 (u8-vec-ref src o)))
-             (g (f64 (u8-vec-ref src (fx+ o 1))))
-             (b (f64 (u8-vec-ref src (fx+ o 2))))
-             (y (c/safe-round-u8 (f64+ (f64+ (f64* 0.2126 r) (f64* 0.7152 g)) (f64* 0.0722 b)))))
-        (bt709-loop src (fx+ i 1) px (u8-vec-set dst i y)))))
+      (let* ((w32 (u8-vec-u32-at src (fxshl i 2)))
+             (r (f64 (fxand w32 255)))
+             (g (f64 (fxand (fxshr w32 8) 255)))
+             (b (f64 (fxand (fxshr w32 16) 255)))
+             (v0 (f64+ (f64+ (f64* 0.2126 r) (f64* 0.7152 g)) (f64* 0.0722 b))))
+        (bt709-loop src (fx+ i 1) px (u8-vec-set dst i (geom-round-u8 v0))))))
 
   ;; Converts an RgbaImg to GrayImg using exact ITU-R BT.709 luma coefficients.
   (def vision-rgb-to-gray ((im RgbaImg)) -> (res/Result GrayImg str)
@@ -822,22 +822,22 @@
 
   ;; Converts one 8-bit RGB triple to HSV (H in [0, 360), S in [0, 1], V in [0, 1]).
   (def rgb-to-hsv-px ((r i64) (g i64) (b i64)) -> (values f64 f64 f64)
-    (let* ((rf (f64/ (f64 (c/clamp-i64 r 0 255)) 255.0))
-           (gf (f64/ (f64 (c/clamp-i64 g 0 255)) 255.0))
-           (bf (f64/ (f64 (c/clamp-i64 b 0 255)) 255.0))
-           (mx (c/f64-max rf (c/f64-max gf bf)))
-           (mn (c/f64-min rf (c/f64-min gf bf)))
+    (let* ((rf (f64/ (f64 (if (fx< r 0) 0 (if (fx> r 255) 255 r))) 255.0))
+           (gf (f64/ (f64 (if (fx< g 0) 0 (if (fx> g 255) 255 g))) 255.0))
+           (bf (f64/ (f64 (if (fx< b 0) 0 (if (fx> b 255) 255 b))) 255.0))
+           (mx (let ((m (if (f64> gf bf) gf bf))) (if (f64> rf m) rf m)))
+           (mn (let ((m (if (f64< gf bf) gf bf))) (if (f64< rf m) rf m)))
            (d (f64- mx mn))
            (s (if (f64> mx 0.0) (f64/ d mx) 0.0))
            (h0 (cond
-                 ((c/f64-le d 0.0) 0.0)
+                 ((not (f64> d 0.0)) 0.0)
                  ((f64= mx rf) (f64* 60.0 (f64/ (f64- gf bf) d)))
                  ((f64= mx gf) (f64* 60.0 (f64+ (f64/ (f64- bf rf) d) 2.0)))
                  (t (f64* 60.0 (f64+ (f64/ (f64- rf gf) d) 4.0)))))
            (h
              (cond
                ((f64< h0 0.0) (f64+ h0 360.0))
-               ((c/f64-ge h0 360.0) (f64- h0 360.0))
+               ((not (f64< h0 360.0)) (f64- h0 360.0))
                (t h0))))
       (values h s mx)))
 
@@ -863,27 +863,35 @@
 
   ;; Converts one HSV triple back to packed 24-bit RGB (r<<16 | g<<8 | b) with zero heap boxing.
   (def- hsv-to-rgb-packed ((h f64) (s f64) (v f64)) -> i64
-    (if (or (not (c/f64-finite? h)) (not (c/f64-finite? s)) (not (c/f64-finite? v)))
+    (if (or (not (f64= (f64- h h) 0.0)) (not (f64= (f64- s s) 0.0)) (not (f64= (f64- v v) 0.0)))
       0
-      (let* ((sc (c/f64-clamp s 0.0 1.0))
-             (vc (c/f64-clamp v 0.0 1.0))
+      (let* ((sc
+               (cond
+                 ((f64< s 0.0) 0.0)
+                 ((f64> s 1.0) 1.0)
+                 (t s)))
+             (vc
+               (cond
+                 ((f64< v 0.0) 0.0)
+                 ((f64> v 1.0) 1.0)
+                 (t v)))
              (h0 (if (and (f64> h -36028797018963968.0) (f64< h 36028797018963968.0))
-                   (let* ((r0 (f64- h (f64* 360.0 (c/f64-floor (f64/ h 360.0)))))
+                   (let* ((r0 (f64- h (f64* 360.0 (warp-floor (f64/ h 360.0)))))
                           (r1 (if (f64< r0 0.0) 0.0 r0)))
                      (if (f64< r1 360.0) r1 0.0))
                    (f64 (hue-mod-360-big (f64->bits h)))))
              (hp (f64/ h0 60.0))
-             (sec (fxmod (c/safe-floor-i64 hp 0 6) 6))
-             (f (f64- hp (c/f64-floor hp)))
+             (sec (fxmod (f64->int hp) 6))
+             (f (f64- hp (warp-floor hp)))
              (p (f64* vc (f64- 1.0 sc)))
              (q (f64* vc (f64- 1.0 (f64* sc f))))
              (t1 (f64* vc (f64- 1.0 (f64* sc (f64- 1.0 f)))))
              (rv (cond ((fx= sec 0) vc) ((fx= sec 1) q) ((fx= sec 2) p) ((fx= sec 3) p) ((fx= sec 4) t1) (t vc)))
              (gv (cond ((fx= sec 0) t1) ((fx= sec 1) vc) ((fx= sec 2) vc) ((fx= sec 3) q) ((fx= sec 4) p) (t p)))
              (bv (cond ((fx= sec 0) p) ((fx= sec 1) p) ((fx= sec 2) t1) ((fx= sec 3) vc) ((fx= sec 4) vc) (t q))))
-        (fxor (fxshl (c/safe-round-u8 (f64* rv 255.0)) 16)
-              (fxor (fxshl (c/safe-round-u8 (f64* gv 255.0)) 8)
-                    (c/safe-round-u8 (f64* bv 255.0)))))))
+        (fxor (fxshl (geom-round-u8 (f64* rv 255.0)) 16)
+              (fxor (fxshl (geom-round-u8 (f64* gv 255.0)) 8)
+                    (geom-round-u8 (f64* bv 255.0)))))))
 
   ;; Converts one HSV triple (H degrees, S in [0, 1], V in [0, 1]) back to 8-bit RGB.
   (def hsv-to-rgb-px ((h f64) (s f64) (v f64)) -> (values i64 i64 i64)
@@ -894,8 +902,8 @@
   (def- rgb-to-hsv-loop ((src u8-vec) (i i64) (px i64) (dst !f64-vec)) -> f64-vec
     (if (fx>= i px)
       dst
-      (let ((o (fxshl i 2)) (doff (fx* i 3)))
-        (bind (h s v) (rgb-to-hsv-px (u8-vec-ref src o) (u8-vec-ref src (fx+ o 1)) (u8-vec-ref src (fx+ o 2)))
+      (let ((w32 (u8-vec-u32-at src (fxshl i 2))) (doff (fx* i 3)))
+        (bind (h s v) (rgb-to-hsv-px (fxand w32 255) (fxand (fxshr w32 8) 255) (fxand (fxshr w32 16) 255))
           (let* (((d1 !f64-vec) (f64-vec-set dst doff h))
                  ((d2 !f64-vec) (f64-vec-set d1 (fx+ doff 1) s)))
             (rgb-to-hsv-loop src (fx+ i 1) px (f64-vec-set d2 (fx+ doff 2) v)))))))
@@ -917,10 +925,10 @@
       dst
       (let* ((so (fx* i 3)) (doff (fxshl i 2))
              (p (hsv-to-rgb-packed (f64-vec-ref hsv so) (f64-vec-ref hsv (fx+ so 1)) (f64-vec-ref hsv (fx+ so 2))))
-             ((d1 !u8-vec) (u8-vec-set dst doff (fxshr p 16)))
-             ((d2 !u8-vec) (u8-vec-set d1 (fx+ doff 1) (fxand (fxshr p 8) 255)))
-             ((d3 !u8-vec) (u8-vec-set d2 (fx+ doff 2) (fxand p 255))))
-        (hsv-to-rgb-loop hsv (fx+ i 1) px (u8-vec-set d3 (fx+ doff 3) 255)))))
+             ((d1 !u8-vec) (u8-vec-set-u32 dst doff
+                             (fxor (fxshr p 16) (fxor (fxand p 65280)
+                               (fxor (fxshl (fxand p 255) 16) 4278190080))))))
+        (hsv-to-rgb-loop hsv (fx+ i 1) px d1))))
 
   ;; Converts a packed (3 * w * h) HSV f64-vec back into an RgbaImg (alpha = 255).
   (def vision-hsv-to-rgb ((w i64) (h i64) (hsv f64-vec)) -> (res/Result RgbaImg str)
@@ -978,9 +986,9 @@
 
   ;; Converts one 8-bit sRGB pixel to CIE L*a*b* (D65).
   (def rgb-to-lab-px ((r i64) (g i64) (b i64)) -> (values f64 f64 f64)
-    (lin-rgb-to-lab (srgb-to-lin (f64/ (f64 (c/clamp-i64 r 0 255)) 255.0))
-                    (srgb-to-lin (f64/ (f64 (c/clamp-i64 g 0 255)) 255.0))
-                    (srgb-to-lin (f64/ (f64 (c/clamp-i64 b 0 255)) 255.0))))
+    (lin-rgb-to-lab (srgb-to-lin (f64/ (f64 (if (fx< r 0) 0 (if (fx> r 255) 255 r))) 255.0))
+                    (srgb-to-lin (f64/ (f64 (if (fx< g 0) 0 (if (fx> g 255) 255 g))) 255.0))
+                    (srgb-to-lin (f64/ (f64 (if (fx< b 0) 0 (if (fx> b 255) 255 b))) 255.0))))
 
   ;; Evaluates lab-finv(u) scaled by sc^3 without overflowing u^3 when max(fx, fy, fz) > 1e50.
   (def- lab-finv-scaled ((u f64) (sc f64) (sc3 f64)) -> f64
@@ -1005,9 +1013,9 @@
              (rl (f64+ (f64+ (f64* 3.2404542 x) (f64* -1.5371385 y)) (f64* -0.4985314 z)))
              (gl (f64+ (f64+ (f64* -0.9692660 x) (f64* 1.8760108 y)) (f64* 0.0415560 z)))
              (bl (f64+ (f64+ (f64* 0.0556434 x) (f64* -0.2040259 y)) (f64* 1.0572252 z))))
-        (fxor (fxshl (c/safe-round-u8 (f64* (lin-to-srgb rl) 255.0)) 16)
-              (fxor (fxshl (c/safe-round-u8 (f64* (lin-to-srgb gl) 255.0)) 8)
-                    (c/safe-round-u8 (f64* (lin-to-srgb bl) 255.0)))))))
+        (fxor (fxshl (geom-round-u8 (f64* (lin-to-srgb rl) 255.0)) 16)
+              (fxor (fxshl (geom-round-u8 (f64* (lin-to-srgb gl) 255.0)) 8)
+                    (geom-round-u8 (f64* (lin-to-srgb bl) 255.0)))))))
 
   ;; Converts one CIE L*a*b* (D65) triple back to 8-bit sRGB.
   (def lab-to-rgb-px ((l f64) (a f64) (b f64)) -> (values i64 i64 i64)

@@ -5904,6 +5904,7 @@
     ;; Section vision: zero-caps strict compiles of all 5 modules, deterministic conformance & seq==par parity across
     ;; all modes + AArch64 (pinned SHA-256), live NumPy/SciPy differential oracle, and 50,000-trial hostile fuzz gates.
     (sec "vision" '((rat run-pdf-compiles ("vision.vision_core" "vision.vision_conv" "vision.vision_geom" "vision.vision_feat" "vision.vision"))
+      (ra run-opt-fallback-dual-fn "vision template kernels" "lib/vision/vision_feat.aln" "vision.vision_feat/ncc-dot1,vision.vision_feat/ncc-put")
       (ra run-modes "vision --strict-types --caps none" "tests/stdlib/media/vision_test.aln" strict
         "VISION_SHA256=c5c05aa9369b5c45548b72a7f3ade8d3233062bbf00f642afcf6a6a8a31e9571 ALL_TESTS_PASSED" all)
       (rat run-a64-cases "vision" "tests/stdlib/media/vision_test.aln" ("main")
