@@ -188,6 +188,24 @@
       ((t/XEmpty) (t/xempty-p b))
       (_ nil)))
 
+  ;; Wildcard class (see wc-class) of a text needle in an exact match, or 0 for any other comparison. Each lookup
+  ;; scans its needle once here, so a long needle cannot multiply the scan cost.
+  (def- needle-wc-class ((needle t/XlsxCellVal) (exact bool)) -> i64
+    (match needle ((t/XStr pat) (if exact (wc-class pat 0 (len pat) 0) 0)) (_ 0)))
+
+  ;; Exact lookup match under the visit budget: a wildcard needle matches text
+  ;; candidates as a pattern, and every other needle keeps strict same-type
+  ;; equality. A spent budget comes back as a negative vrem.
+  (def- exact-lookup-match? ((needle t/XlsxCellVal) (wc i64) (cand t/XlsxCellVal) (vrem i64)) -> (values bool i64)
+    (match needle
+      ((t/XStr pat)
+       (if (fx> wc 0)
+         (match cand
+           ((t/XStr txt) (wc-match-budget pat wc txt vrem))
+           (_ (values nil vrem)))
+         (values (excel-eq? needle cand) vrem)))
+      (_ (values (excel-eq? needle cand) vrem))))
+
   ;; True iff a and b belong to the same Excel comparison family (both numeric, both string, or both bool).
   (def- same-family? ((a t/XlsxCellVal) (b t/XlsxCellVal)) -> bool
     (let ((ra (val-rank a)) (rb (val-rank b)))
@@ -281,7 +299,7 @@
 
   ;; Scan populated cells in column c1 over rows [r1 .. r2] via column-major col-cells for VLOOKUP.
   (def- vlookup-sparse ((ctx EvalCtx) (sidx i64) (col-cells (vec t/XlsxCell)) (i i64) (n i64)
-                        (c1 i64) (r2 i64) (ret-col i64) (needle t/XlsxCellVal) (approx bool)
+                        (c1 i64) (r2 i64) (ret-col i64) (needle t/XlsxCellVal) (wc i64) (approx bool)
                         (best-row i64) (vrem i64)) -> (values t/XlsxCellVal i64)
     (cond
       ((fx<= vrem 0) (values (t/XErr "#NUM!") -1))
@@ -292,17 +310,21 @@
              (values (if (and approx (fx>= best-row 1)) (eval-cell-at ctx sidx best-row ret-col) (t/XErr "#N/A")) vrem)
              (let ((cand (cell-live-val ctx sidx cell)) (nv (fx- vrem 1)))
                (cond
-                 ((and (not approx) (excel-eq? needle cand))
-                  (values (eval-cell-at ctx sidx rr ret-col) nv))
-                 ((and approx (same-family? needle cand))
+                 ((not approx)
+                  (bind (hit nv2) (exact-lookup-match? needle wc cand nv)
+                    (cond
+                      ((fx< nv2 0) (values (t/XErr "#NUM!") -1))
+                      (hit (values (eval-cell-at ctx sidx rr ret-col) nv2))
+                      (t (vlookup-sparse ctx sidx col-cells (fx+ i 1) n c1 r2 ret-col needle wc approx best-row nv2)))))
+                 ((same-family? needle cand)
                   (match (excel-cmp cand needle)
                     ((r/Ok cmp)
                      (cond
                        ((fx= cmp 0) (values (eval-cell-at ctx sidx rr ret-col) nv))
-                       ((fx< cmp 0) (vlookup-sparse ctx sidx col-cells (fx+ i 1) n c1 r2 ret-col needle approx rr nv))
+                       ((fx< cmp 0) (vlookup-sparse ctx sidx col-cells (fx+ i 1) n c1 r2 ret-col needle wc approx rr nv))
                        (t (values (if (fx>= best-row 1) (eval-cell-at ctx sidx best-row ret-col) (t/XErr "#N/A")) nv))))
-                    ((r/Err _) (vlookup-sparse ctx sidx col-cells (fx+ i 1) n c1 r2 ret-col needle approx best-row nv))))
-                 (t (vlookup-sparse ctx sidx col-cells (fx+ i 1) n c1 r2 ret-col needle approx best-row nv)))))))))
+                    ((r/Err _) (vlookup-sparse ctx sidx col-cells (fx+ i 1) n c1 r2 ret-col needle wc approx best-row nv))))
+                 (t (vlookup-sparse ctx sidx col-cells (fx+ i 1) n c1 r2 ret-col needle wc approx best-row nv)))))))))
 
   ;; Evaluate VLOOKUP(lookup_val, table_range, col_idx [, range_lookup]) with clamped col_idx and sparse column scan.
   (def fn-vlookup ((ctx EvalCtx) (needle t/XlsxCellVal) (sidx i64) (r1 i64) (c1 i64) (r2 i64) (c2 i64)
@@ -328,22 +350,22 @@
                            (t (let* ((col-cells (at (evalctx-col-sheets ctx) sidx))
                                      (n (len col-cells))
                                      (st (t/xlsx-col-lower-bound col-cells c1 r1))
-                                     (ret-col (fx+ c1 (fx- ci 1))))
+                                     (ret-col (fx+ c1 (fx- ci 1))) (wc (needle-wc-class needle (not approx))))
                                 (if (not approx)
-                                  (vlookup-sparse ctx sidx col-cells st n c1 r2 ret-col needle nil -1 vrem)
+                                  (vlookup-sparse ctx sidx col-cells st n c1 r2 ret-col needle wc nil -1 vrem)
                                   (let ((end (col-upper-bound col-cells st n c1 r2)))
                                     (if (fx<= (fx- end st) 8)
-                                      (vlookup-sparse ctx sidx col-cells st end c1 r2 ret-col needle t -1 vrem)
+                                      (vlookup-sparse ctx sidx col-cells st end c1 r2 ret-col needle wc t -1 vrem)
                                       (bind ((hit i64) (nv i64)) (approx-resolve ctx sidx col-cells st end needle nil vrem)
                                         (cond
                                           ((fx= hit -3) (values (t/XErr "#NUM!") -1))
                                           ((fx= hit -1) (values (t/XErr "#N/A") nv))
-                                          ((fx= hit -2) (vlookup-sparse ctx sidx col-cells st end c1 r2 ret-col needle t -1 vrem))
+                                          ((fx= hit -2) (vlookup-sparse ctx sidx col-cells st end c1 r2 ret-col needle wc t -1 vrem))
                                           (t (values (eval-cell-at ctx sidx (t/xlsxcell-row (at col-cells hit)) ret-col) nv))))))))))))))))))))))
 
   ;; Scan populated cells in row r1 over columns [c1 .. c2] via row-major cells for HLOOKUP.
   (def- hlookup-sparse ((ctx EvalCtx) (sidx i64) (cells (vec t/XlsxCell)) (i i64) (n i64)
-                        (r1 i64) (c2 i64) (ret-row i64) (needle t/XlsxCellVal) (approx bool)
+                        (r1 i64) (c2 i64) (ret-row i64) (needle t/XlsxCellVal) (wc i64) (approx bool)
                         (best-col i64) (vrem i64)) -> (values t/XlsxCellVal i64)
     (cond
       ((fx<= vrem 0) (values (t/XErr "#NUM!") -1))
@@ -354,17 +376,21 @@
              (values (if (and approx (fx>= best-col 1)) (eval-cell-at ctx sidx ret-row best-col) (t/XErr "#N/A")) vrem)
              (let ((cand (cell-live-val ctx sidx cell)) (nv (fx- vrem 1)))
                (cond
-                 ((and (not approx) (excel-eq? needle cand))
-                  (values (eval-cell-at ctx sidx ret-row cc) nv))
-                 ((and approx (same-family? needle cand))
+                 ((not approx)
+                  (bind (hit nv2) (exact-lookup-match? needle wc cand nv)
+                    (cond
+                      ((fx< nv2 0) (values (t/XErr "#NUM!") -1))
+                      (hit (values (eval-cell-at ctx sidx ret-row cc) nv2))
+                      (t (hlookup-sparse ctx sidx cells (fx+ i 1) n r1 c2 ret-row needle wc approx best-col nv2)))))
+                 ((same-family? needle cand)
                   (match (excel-cmp cand needle)
                     ((r/Ok cmp)
                      (cond
                        ((fx= cmp 0) (values (eval-cell-at ctx sidx ret-row cc) nv))
-                       ((fx< cmp 0) (hlookup-sparse ctx sidx cells (fx+ i 1) n r1 c2 ret-row needle approx cc nv))
+                       ((fx< cmp 0) (hlookup-sparse ctx sidx cells (fx+ i 1) n r1 c2 ret-row needle wc approx cc nv))
                        (t (values (if (fx>= best-col 1) (eval-cell-at ctx sidx ret-row best-col) (t/XErr "#N/A")) nv))))
-                    ((r/Err _) (hlookup-sparse ctx sidx cells (fx+ i 1) n r1 c2 ret-row needle approx best-col nv))))
-                 (t (hlookup-sparse ctx sidx cells (fx+ i 1) n r1 c2 ret-row needle approx best-col nv)))))))))
+                    ((r/Err _) (hlookup-sparse ctx sidx cells (fx+ i 1) n r1 c2 ret-row needle wc approx best-col nv))))
+                 (t (hlookup-sparse ctx sidx cells (fx+ i 1) n r1 c2 ret-row needle wc approx best-col nv)))))))))
 
   ;; Evaluate HLOOKUP(lookup_val, table_range, row_idx [, range_lookup]) with clamped row_idx and sparse row scan.
   (def fn-hlookup ((ctx EvalCtx) (needle t/XlsxCellVal) (sidx i64) (r1 i64) (c1 i64) (r2 i64) (c2 i64)
@@ -391,17 +417,17 @@
                                      (cells (t/xlsxsheet-cells sh))
                                      (n (len cells))
                                      (st (t/xlsx-sheet-lower-bound sh r1 c1))
-                                     (ret-row (fx+ r1 (fx- ri 1))))
+                                     (ret-row (fx+ r1 (fx- ri 1))) (wc (needle-wc-class needle (not approx))))
                                 (if (not approx)
-                                  (hlookup-sparse ctx sidx cells st n r1 c2 ret-row needle nil -1 vrem)
+                                  (hlookup-sparse ctx sidx cells st n r1 c2 ret-row needle wc nil -1 vrem)
                                   (let ((end (row-upper-bound cells st n r1 c2)))
                                     (if (fx<= (fx- end st) 8)
-                                      (hlookup-sparse ctx sidx cells st end r1 c2 ret-row needle t -1 vrem)
+                                      (hlookup-sparse ctx sidx cells st end r1 c2 ret-row needle wc t -1 vrem)
                                       (bind ((hit i64) (nv i64)) (approx-resolve ctx sidx cells st end needle nil vrem)
                                         (cond
                                           ((fx= hit -3) (values (t/XErr "#NUM!") -1))
                                           ((fx= hit -1) (values (t/XErr "#N/A") nv))
-                                          ((fx= hit -2) (hlookup-sparse ctx sidx cells st end r1 c2 ret-row needle t -1 vrem))
+                                          ((fx= hit -2) (hlookup-sparse ctx sidx cells st end r1 c2 ret-row needle wc t -1 vrem))
                                           (t (values (eval-cell-at ctx sidx ret-row (t/xlsxcell-col (at cells hit))) nv))))))))))))))))))))))
 
   ;; Evaluate INDEX(range, row_num [, col_num]) with clamped integer coercions (never raises on 1E300).
@@ -437,7 +463,7 @@
   ;; Sparse scan of a 1D row or column range for MATCH using row-major or column-major index.
   (def- match-sparse-loop ((ctx EvalCtx) (sidx i64) (cells (vec t/XlsxCell)) (i i64) (n i64)
                            (r1 i64) (c1 i64) (r2 i64) (c2 i64) (is-row bool)
-                           (needle t/XlsxCellVal) (mtype i64) (best i64) (vrem i64)) -> (values t/XlsxCellVal i64)
+                           (needle t/XlsxCellVal) (wc i64) (mtype i64) (best i64) (vrem i64)) -> (values t/XlsxCellVal i64)
     (cond
       ((fx<= vrem 0) (values (t/XErr "#NUM!") -1))
       ((fx>= i n) (values (if (fx>= best 1) (t/XNum (f64 best)) (t/XErr "#N/A")) vrem))
@@ -449,23 +475,25 @@
                    (nv (fx- vrem 1)))
                (cond
                  ((fx= mtype 0)
-                  (if (excel-eq? needle cand)
-                    (values (t/XNum (f64 pos)) nv)
-                    (match-sparse-loop ctx sidx cells (fx+ i 1) n r1 c1 r2 c2 is-row needle mtype best nv)))
+                  (bind (hit nv2) (exact-lookup-match? needle wc cand nv)
+                    (cond
+                      ((fx< nv2 0) (values (t/XErr "#NUM!") -1))
+                      (hit (values (t/XNum (f64 pos)) nv2))
+                      (t (match-sparse-loop ctx sidx cells (fx+ i 1) n r1 c1 r2 c2 is-row needle wc mtype best nv2)))))
                  ((same-family? needle cand)
                   (match (excel-cmp cand needle)
                     ((r/Ok cmp)
                      (cond
                        ((fx= cmp 0) (values (t/XNum (f64 pos)) nv))
                        ((and (fx> mtype 0) (fx< cmp 0))
-                        (match-sparse-loop ctx sidx cells (fx+ i 1) n r1 c1 r2 c2 is-row needle mtype pos nv))
+                        (match-sparse-loop ctx sidx cells (fx+ i 1) n r1 c1 r2 c2 is-row needle wc mtype pos nv))
                        ((and (fx> mtype 0) (fx> cmp 0))
                         (values (if (fx>= best 1) (t/XNum (f64 best)) (t/XErr "#N/A")) nv))
                        ((and (fx< mtype 0) (fx> cmp 0))
-                        (match-sparse-loop ctx sidx cells (fx+ i 1) n r1 c1 r2 c2 is-row needle mtype pos nv))
+                        (match-sparse-loop ctx sidx cells (fx+ i 1) n r1 c1 r2 c2 is-row needle wc mtype pos nv))
                        (t (values (if (fx>= best 1) (t/XNum (f64 best)) (t/XErr "#N/A")) nv))))
-                    ((r/Err _) (match-sparse-loop ctx sidx cells (fx+ i 1) n r1 c1 r2 c2 is-row needle mtype best nv))))
-                 (t (match-sparse-loop ctx sidx cells (fx+ i 1) n r1 c1 r2 c2 is-row needle mtype best nv)))))))))
+                    ((r/Err _) (match-sparse-loop ctx sidx cells (fx+ i 1) n r1 c1 r2 c2 is-row needle wc mtype best nv))))
+                 (t (match-sparse-loop ctx sidx cells (fx+ i 1) n r1 c1 r2 c2 is-row needle wc mtype best nv)))))))))
 
   ;; Evaluate MATCH(lookup_val, lookup_range [, match_type]) with clamped match_type and sparse 1D scan.
   (def fn-match ((ctx EvalCtx) (needle t/XlsxCellVal) (sidx i64) (r1 i64) (c1 i64) (r2 i64) (c2 i64)
@@ -482,47 +510,50 @@
                  (match (t/xlsx-f64-to-clamped-i64 mf)
                    ((r/Err e) (values (t/XErr e) vrem))
                    ((r/Ok mt)
-                    (let ((is-row (fx= r1 r2)))
+                    (let ((is-row (fx= r1 r2)) (wc (needle-wc-class needle (fx= mt 0))))
                       (if is-row
                         (let* ((sh (at (t/xlsxworkbook-sheets (evalctx-wb ctx)) sidx))
                                (cells (t/xlsxsheet-cells sh))
                                (n (len cells))
                                (st (t/xlsx-sheet-lower-bound sh r1 c1)))
                           (if (fx= mt 0)
-                            (match-sparse-loop ctx sidx cells st n r1 c1 r2 c2 t needle mt -1 vrem)
+                            (match-sparse-loop ctx sidx cells st n r1 c1 r2 c2 t needle wc mt -1 vrem)
                             (let ((end (row-upper-bound cells st n r1 c2)))
                               (if (fx<= (fx- end st) 8)
-                                (match-sparse-loop ctx sidx cells st end r1 c1 r2 c2 t needle mt -1 vrem)
+                                (match-sparse-loop ctx sidx cells st end r1 c1 r2 c2 t needle wc mt -1 vrem)
                                 (bind ((hit i64) (nv i64)) (approx-resolve ctx sidx cells st end needle (fx< mt 0) vrem)
                                   (cond
                                     ((fx= hit -3) (values (t/XErr "#NUM!") -1))
                                     ((fx= hit -1) (values (t/XErr "#N/A") nv))
-                                    ((fx= hit -2) (match-sparse-loop ctx sidx cells st end r1 c1 r2 c2 t needle mt -1 vrem))
+                                    ((fx= hit -2) (match-sparse-loop ctx sidx cells st end r1 c1 r2 c2 t needle wc mt -1 vrem))
                                     (t (values (t/XNum (f64 (fx+ (fx- (t/xlsxcell-col (at cells hit)) c1) 1))) nv))))))))
                         (let* ((ccells (at (evalctx-col-sheets ctx) sidx))
                                (n (len ccells))
                                (st (t/xlsx-col-lower-bound ccells c1 r1)))
                           (if (fx= mt 0)
-                            (match-sparse-loop ctx sidx ccells st n r1 c1 r2 c2 nil needle mt -1 vrem)
+                            (match-sparse-loop ctx sidx ccells st n r1 c1 r2 c2 nil needle wc mt -1 vrem)
                             (let ((end (col-upper-bound ccells st n c1 r2)))
                               (if (fx<= (fx- end st) 8)
-                                (match-sparse-loop ctx sidx ccells st end r1 c1 r2 c2 nil needle mt -1 vrem)
+                                (match-sparse-loop ctx sidx ccells st end r1 c1 r2 c2 nil needle wc mt -1 vrem)
                                 (bind ((hit i64) (nv i64)) (approx-resolve ctx sidx ccells st end needle (fx< mt 0) vrem)
                                   (cond
                                     ((fx= hit -3) (values (t/XErr "#NUM!") -1))
                                     ((fx= hit -1) (values (t/XErr "#N/A") nv))
-                                    ((fx= hit -2) (match-sparse-loop ctx sidx ccells st end r1 c1 r2 c2 nil needle mt -1 vrem))
+                                    ((fx= hit -2) (match-sparse-loop ctx sidx ccells st end r1 c1 r2 c2 nil needle wc mt -1 vrem))
                                     (t (values (t/XNum (f64 (fx+ (fx- (t/xlsxcell-row (at ccells hit)) r1) 1))) nv)))))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Criteria matcher with Excel wildcards (*, ?, ~) and sparse SUMIF / COUNTIF
   ;; ---------------------------------------------------------------------------
 
-  ;; True iff pattern string contains Excel wildcard or escape characters (*, ?, ~).
-  (def- has-wildcard? ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n) nil
-      (let ((b (byte s i)))
-        (if (or (fx= b 42) (fx= b 63) (fx= b 126)) t (has-wildcard? s (fx+ i 1) n)))))
+  ;; Classify pattern pat[i .. n): 0 plain text, 1 wildcards or escapes without an unescaped '?', 2 an unescaped '?'.
+  (def- wc-class ((pat str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let ((b (byte pat i)))
+        (cond
+          ((fx= b 63) 2)
+          ((fx= b 126) (wc-class pat (fx+ i 2) n 1))
+          (t (wc-class pat (fx+ i 1) n (if (fx= b 42) 1 acc)))))))
 
   ;; Advance byte offset by one UTF-8 scalar codepoint in s[i .. n).
   (def- next-cp ((s str) (i i64) (n i64)) -> i64
@@ -531,15 +562,6 @@
              (step (cond ((fx< b 128) 1) ((fx< b 224) 2) ((fx< b 240) 3) (t 4)))
              (nxt (fx+ i step)))
         (if (fx> nxt n) n nxt))))
-
-  ;; True iff pattern contains an unescaped '?' wildcard.
-  (def- wc-has-qmark? ((pat str) (i i64) (n i64)) -> bool
-    (if (fx>= i n) nil
-      (let ((b (byte pat i)))
-        (cond
-          ((and (fx= b 126) (fx< (fx+ i 1) n)) (wc-has-qmark? pat (fx+ i 2) n))
-          ((fx= b 63) t)
-          (t (wc-has-qmark? pat (fx+ i 1) n))))))
 
   ;; Extract one ASCII-lowercased literal segment from pat[i .. n) up to the next unescaped '*' or end.
   (def- wc-next-seg ((pat str) (i i64) (n i64) (sb !strbuf)) -> (values str i64)
@@ -636,15 +658,16 @@
       (t (values nil (fx- vrem 1)))))
 
   ;; Budget-aware wildcard match dispatching '?' -free patterns to O(N + M) search and '?' patterns to budgeted scan.
-  (def- wc-match-budget ((pat str) (txt str) (vrem i64)) -> (values bool i64)
-    (if (not (wc-has-qmark? pat 0 (len pat)))
+  ;; The caller passes the pattern's wc-class, because rescanning pat for every candidate would bypass the budget.
+  (def- wc-match-budget ((pat str) (wc i64) (txt str) (vrem i64)) -> (values bool i64)
+    (if (fx< wc 2)
       (let* ((cost (fx+ 1 (fxshr (fx+ (len pat) (len txt)) 4)))
              (nv (fx- vrem cost)))
         (if (fx< nv 0) (values nil -1) (values (wc-match-stars-only pat txt) nv)))
       (wc-match-loop pat 0 (len pat) txt 0 (len txt) -1 -1 vrem)))
 
-  ;; Parsed SUMIF/COUNTIF criterion: operator, target value, and wildcard flag.
-  (struct CritSpec (op sym) (target t/XlsxCellVal) (wildcard bool))
+  ;; Parsed SUMIF/COUNTIF criterion: operator, target value, and the target's wc-class.
+  (struct CritSpec (op sym) (target t/XlsxCellVal) (wildcard i64))
 
   ;; Parse criteria string RHS after operator into numeric, boolean, or string target.
   (def- parse-crit-rhs ((s str)) -> t/XlsxCellVal
@@ -658,9 +681,7 @@
 
   ;; Build a CritSpec with automatic wildcard detection for '=' and '<>' string targets.
   (def- mk-crit ((op sym) (tgt t/XlsxCellVal)) -> CritSpec
-    (let ((wc (and (or (eq op '=) (eq op '<>))
-                   (match tgt ((t/XStr s) (has-wildcard? s 0 (len s))) (_ nil)))))
-      (make-critspec op tgt wc)))
+    (make-critspec op tgt (needle-wc-class tgt (or (eq op '=) (eq op '<>)))))
 
   ;; Parse an Excel SUMIF/COUNTIF criteria value (">10", "<=5", "<>0", "*bar*", "a?c", "a~*b", 42, TRUE).
   (def- parse-criteria ((crit t/XlsxCellVal)) -> CritSpec
@@ -675,7 +696,7 @@
            ((and (fx>= n 1) (fx= (byte s 0) 62)) (mk-crit '> (parse-crit-rhs (sub s 1 n))))
            ((and (fx>= n 1) (fx= (byte s 0) 61)) (mk-crit '= (parse-crit-rhs (sub s 1 n))))
            (t (mk-crit '= (parse-crit-rhs s))))))
-      (_ (make-critspec '= crit nil))))
+      (_ (make-critspec '= crit 0))))
 
   ;; Test whether one cell value satisfies a parsed CritSpec under visit budget vrem, returning (values matched? nv).
   (def- crit-matches-budget? ((spec CritSpec) (cell-val t/XlsxCellVal) (vrem i64)) -> (values bool i64)
@@ -683,11 +704,11 @@
       (match cell-val
         ((t/XErr _) (values nil vrem))
         (_ (cond
-             ((critspec-wildcard spec)
+             ((fx> (critspec-wildcard spec) 0)
               (let ((pat (match tgt ((t/XStr p) p) (_ ""))))
                 (match cell-val
                   ((t/XStr txt)
-                   (bind (m nv) (wc-match-budget pat txt vrem)
+                   (bind (m nv) (wc-match-budget pat (critspec-wildcard spec) txt vrem)
                      (if (fx< nv 0) (values nil -1) (values (if (eq op '=) m (not m)) nv))))
                   (_ (values (eq op '<>) vrem)))))
              ((eq op '=)
