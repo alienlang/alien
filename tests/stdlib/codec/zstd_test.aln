@@ -2530,9 +2530,225 @@
          (expect "4-stream x1 u16 pairs" (z/decompress (car q4-p)) (cdr q4-p))
          q4-wk c-ll-unchanged c-ml-adv3)))
 
+;; Builds an 8B-stride columnar block (>8000 seqs, dist=8, l in 1..5, lm=8) exercising `seq-u8-fast`'s fused dist==8 path.
+(def- mk-dist8-col ((i i64) (n i64) (acc !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str acc)
+    (let* ((k (fxand i 7))
+           (v (cond ((fx= k 0) (fxor (fxand (fx* i 131) 255) 144115188075855872))
+                    ((fx= k 1) (fxor (fxand (fx* i 65521) 65535) 144115188075855872))
+                    ((fx= k 2) (fxor (fxand (fx* i 2654435761) 16777215) 144115188075855872))
+                    ((fx= k 3) (fxor (fxand (fx* i 2654435761) 4294967295) 144115188075855872))
+                    (t (fxor (fxand (fx* i 17) 255) 144115188075855872)))))
+      (mk-dist8-col (fx+ i 1) n (strbuf-push-u64! acc v)))))
+
+;; Builds a literal-heavy block crossing 64/128/192/256B literal boundaries and m>16 match boundaries (`seq-u8-lit`).
+(def- mk-lit256-payload ((i i64) (n i64) (st i64) (acc !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str acc)
+    (let* ((s1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (ch (fx+ 65 (fxmod (fxshr s1 16) 26)))
+           ((a1 !strbuf) (strbuf-push-byte! acc ch))
+           ((a2 !strbuf)
+            (cond ((fx= (fxmod i 311) 64) (strbuf-push-str! a1 "MATCH_16_BOUNDARY_"))
+                  ((fx= (fxmod i 311) 193) (strbuf-push-str! a1 "LONG_MATCH_OVER_16_BYTES_BOUNDARY_CHECK!"))
+                  ((fx= (fxmod i 311) 310) (strbuf-push-str! a1 "M12_LITERAL!"))
+                  (t a1))))
+      (mk-lit256-payload (fx+ i 1) n s1 a2))))
+
+;; Computes one bitstream byte for `nseq` RLE `of_sym == 3` (`dist == 8`, 3 bits `0b011` each) plus top sentinel bit.
+(def- mk-rle-of3-byte ((b0 i64) (tot i64) (k i64) (w i64)) -> i64
+  (if (fx>= k 8) w
+    (let* ((bit (fx+ b0 k))
+           (on (cond ((fx= bit tot) 1) ((and (fx< bit tot) (not (fx= (fxmod bit 3) 2))) 1) (t 0))))
+      (mk-rle-of3-byte b0 tot (fx+ k 1) (fxor w (fxshl on k))))))
+
+;; Fills all `nbytes` of an RLE `of_sym == 3` (`dist == 8`) sequence bitstream.
+(def- mk-rle-of3-bs ((i i64) (nbytes i64) (tot i64) (acc !strbuf)) -> str
+  (if (fx>= i nbytes) (strbuf-to-str acc)
+    (mk-rle-of3-bs (fx+ i 1) nbytes tot (strbuf-push-byte! acc (mk-rle-of3-byte (fxshl i 3) tot 0 0)))))
+
+;; Builds an RLE-FSE sequence bitstream (`of_sym == 0` for `rep_1`/`rep_2`, or `of_sym == 3` for `dist == 8`).
+(def- mk-rle-seq-bs ((nseq i64) (of-sym i64)) -> str
+  (if (fx= of-sym 0)
+    (bytes-byte 1)
+    (let* ((tot (fx* nseq 3))
+           (nbytes (fxshr (fx+ tot 8) 3)))
+      (mk-rle-of3-bs 0 nbytes tot (strbuf-new nbytes)))))
+
+;; Builds a valid 2-block Zstd frame (raw seed `seed` + `nseq` RLE sequences `(ll-sym, ml-sym, of-sym)` with raw literals `lits`).
+(def- mk-rle-2blk-frame ((seed str) (nseq i64) (ll-sym i64) (ml-sym i64) (of-sym i64) (lits str) (fcs i64)) -> str
+  (let* ((b0 (cat (le24 (fxshl (len seed) 3)) seed))
+         (lsz (len lits))
+         (lh (cat (bytes-byte (fxor (fxshl (fxand lsz 15) 4) 12))
+                  (bytes-byte (fxand (fxshr lsz 4) 255))
+                  (bytes-byte (fxand (fxshr lsz 12) 255))))
+         (sc (cat (bytes-byte (fx+ (fxshr nseq 8) 128)) (bytes-byte (fxand nseq 255))))
+         (mode (cat (bytes-byte 84) (bytes-byte ll-sym) (bytes-byte of-sym) (bytes-byte ml-sym)))
+         (bs (mk-rle-seq-bs nseq of-sym))
+         (pay (cat lh lits sc mode bs))
+         (b1 (cat (le24 (fxor 5 (fxshl (len pay) 3))) pay)))
+    (cat (hex "28b52ffda0") (le24 (fxand fcs 16777215)) (bytes-byte (fxand (fxshr fcs 24) 255)) b0 b1)))
+
+;; Repeats byte pattern `pat` `n` times into a string.
+(def- rep-pat ((pat str) (n i64) (acc !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str acc) (rep-pat pat (fx- n 1) (strbuf-push-str! acc pat))))
+
+;; Builds a 3-block frame priming `r1 = 8` via explicit `of_sym = 3` then emitting `nseq` RLE `v == 1` (`of_sym = 0`, `l = 4, m = 4`) sequences.
+(def- mk-fused-v1-r8-frame ((seed str) (nseq i64) (lits str) (fcs i64)) -> str
+  (let* ((b0 (cat (le24 (fxshl (len seed) 3)) seed))
+         ;; Block 1: 1 sequence with `l = 0, m = 4, of_sym = 3 (dist = 8)` -> primes `r1 = 8` and emits `"ABCD"`.
+         (p1 (cat (bytes-byte 0) (bytes-byte 1) (bytes-byte 84) (bytes-byte 0) (bytes-byte 3) (bytes-byte 1) (bytes-byte 11)))
+         (b1 (cat (le24 (fxor 4 (fxshl (len p1) 3))) p1))
+         ;; Block 2: `nseq` RLE sequences with `of_sym = 0 (v == 1 -> r1 = 8)`, `ll_sym = 4 (l = 4)`, `ml_sym = 1 (m = 4)`.
+         (lsz (len lits))
+         (lh (cat (bytes-byte (fxor (fxshl (fxand lsz 15) 4) 12))
+                  (bytes-byte (fxand (fxshr lsz 4) 255))
+                  (bytes-byte (fxand (fxshr lsz 12) 255))))
+         (sc (cat (bytes-byte (fx+ (fxshr nseq 8) 128)) (bytes-byte (fxand nseq 255))))
+         (p2 (cat lh lits sc (bytes-byte 84) (bytes-byte 4) (bytes-byte 0) (bytes-byte 1) (bytes-byte 1)))
+         (b2 (cat (le24 (fxor 5 (fxshl (len p2) 3))) p2)))
+    (cat (hex "28b52ffda0") (le24 (fxand fcs 16777215)) (bytes-byte (fxand (fxshr fcs 24) 255)) b0 b1 b2)))
+
+;; Packs `nseq` identical `w`-bit patterns `pat` (LSB-first) + sentinel bit into a reverse bitstream.
+(def- mk-const-pat-byte ((b0 i64) (tot i64) (w i64) (pat i64) (k i64) (acc i64)) -> i64
+  (if (fx>= k 8) acc
+    (let* ((bit (fx+ b0 k))
+           (on (cond ((fx= bit tot) 1)
+                     ((fx< bit tot) (fxand (fxshr pat (fxmod bit w)) 1))
+                     (t 0))))
+      (mk-const-pat-byte b0 tot w pat (fx+ k 1) (fxor acc (fxshl on k))))))
+
+;; Fills all bytes for `mk-const-pat-byte`.
+(def- mk-const-pat-bs ((i i64) (nbytes i64) (tot i64) (w i64) (pat i64) (acc !strbuf)) -> str
+  (if (fx>= i nbytes) (strbuf-to-str acc)
+    (mk-const-pat-bs (fx+ i 1) nbytes tot w pat (strbuf-push-byte! acc (mk-const-pat-byte (fxshl i 3) tot w pat 0 0)))))
+
+;; Checks a hand-built `seq-u8-lit` exact boundary frame (`nseq = 8`, `dist = 29` via `of_sym = 5`, exact `l` and `m`).
+(def- check-lit-boundary ((label str) (ll-sym i64) (ll-nb i64) (ll-eb i64) (l i64) (m i64)) -> bool
+  (let* ((seed "0123456789abcdefghijklmnopqrs")
+         (lit1 (sub (rep-pat "XYZQ" 65 (strbuf-new 260)) 0 l))
+         (lits (rep-pat lit1 8 (strbuf-new (fx* l 8))))
+         (lsz (len lits))
+         (lh (cat (bytes-byte (fxor (fxshl (fxand lsz 15) 4) 12))
+                  (bytes-byte (fxand (fxshr lsz 4) 255))
+                  (bytes-byte (fxand (fxshr lsz 12) 255))))
+         (w (fx+ ll-nb 5)) (tot (fx* 8 w)) (nbytes (fxshr (fx+ tot 8) 3))
+         (bs (mk-const-pat-bs 0 nbytes tot w ll-eb (strbuf-new nbytes)))
+         (pay (cat lh lits (bytes-byte 8) (bytes-byte 84) (bytes-byte ll-sym) (bytes-byte 5) (bytes-byte (fx- m 3)) bs))
+         (b0 (cat (le24 (fxshl (len seed) 3)) seed))
+         (b1 (cat (le24 (fxor 5 (fxshl (len pay) 3))) pay))
+         (fcs (fx+ 29 (fx* 8 (fx+ l m))))
+         (frame (cat (hex "28b52ffda0") (le24 (fxand fcs 16777215)) (bytes-byte (fxand (fxshr fcs 24) 255)) b0 b1))
+         ;; `dist = 29`: each sequence appends `lit1` then copies `m` bytes starting 29 bytes back inside `lit1` (`l >= 128`).
+         (tail29 (sub lit1 (fx- l 29) l))
+         (mstr (if (fx<= m 29) (sub tail29 0 m) (cat tail29 (sub tail29 0 (fx- m 29)))))
+         (exp (cat seed (rep-pat (cat lit1 mstr) 8 (strbuf-new fcs)))))
+    (expect label (z/decompress frame) exp)))
+
+;; Builds an oracle-verified (`zstd -dc 1.5.5`) log-6 FSE frame (`count=7168`, `2*count < ll <= 5*count`) using a 1,808-byte reverse bitstream.
+(def- mk-log6-s63-frame ((ll-sz i64) (fcs i64) (mode i64) (tbl str)) -> str
+  (let* ((lits (sub (rep-pat "ABCDEFGH" (fx+ (fxshr ll-sz 3) 1) (strbuf-new (fx+ ll-sz 8))) 0 ll-sz))
+         (lh (fxor (fxshl ll-sz 4) 12))
+         (lhb (cat (bytes-byte (fxand lh 255)) (bytes-byte (fxand (fxshr lh 8) 255)) (bytes-byte (fxand (fxshr lh 16) 255))))
+         (bs (cat (rep-pat (bytes-byte 0) 1807 (strbuf-new 1807)) (bytes-byte 254)))
+         (blk (cat lhb lits (bytes-byte 156) (bytes-byte 0) (bytes-byte mode) tbl bs))
+         (bh (fxor (fxshl (len blk) 3) 5))
+         (bhb (cat (bytes-byte (fxand bh 255)) (bytes-byte (fxand (fxshr bh 8) 255)) (bytes-byte (fxand (fxshr bh 16) 255)))))
+    (cat (hex "28b52ffda0") (bytes-u32 fcs) bhb blk)))
+
+;; Verifies end-to-end `z/decompress` on real log-6 FSE frames (`count=7168`, `2*count < ll <= 5*count`, oracle-verified
+;; with `zstd -dc 1.5.5`) whose sole extra-bit symbol sits at state 63 (LL `LL3=63, LL16=-1` via `11e8ef17` and ML
+;; `ML1=63, ML32=-1` via `11e0efff7f01`). Both exercise all 64 slots of private `tab-no-eb?` end-to-end (`seq-u8-fast`
+;; independently retains the runtime `63488` extra-bit fallback guard to `seq-u8-exit-58`, so `tab-no-eb?` is a pure
+;; routing predicate rather than a sole safety guard).
+(def- check-log6-state63 () -> bool
+  (let* ((f-ll (mk-log6-s63-frame 21517 50189 148 (cat (hex "11e8ef17") (bytes-byte 2) (bytes-byte 1))))
+         (f-ml (mk-log6-s63-frame 21504 50207 88 (cat (bytes-byte 3) (bytes-byte 2) (hex "11e0efff7f01")))))
+    (and (match (z/decompress f-ll)
+           ((res/Ok s) (and (fx= (len s) 50189) (equal (sub s 0 32) "ABCDEFGHABCDEFGHHHHHABCCCCCDEFFF") (equal (sub s 50173 50189) "GGHABBBBBCDEEEEE")))
+           ((res/Err _) nil))
+         (match (z/decompress f-ml)
+           ((res/Ok s) (and (fx= (len s) 50207) (equal (sub s 0 48) "ABCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCDEFFFFFGHA") (equal (sub s 50191 50207) "BBCDEEEEEFGHHHHH")))
+           ((res/Err _) nil)))))
+
+;; Builds reverse bitstream for 8192 `l==0, dist==8` sequences alternating log-5 ML states 31 (`m=18`, 5-bit `0`) and 0 (`m=4`, 1-bit `1`).
+(def- mk-l0d8-m18-bs ((idx i64) (bacc i64) (blen i64) (out !strbuf)) -> str
+  (cond
+    ((fx>= blen 8) (mk-l0d8-m18-bs idx (fxshr bacc 8) (fx- blen 8) (strbuf-push-byte! out (fxand bacc 255))))
+    ((fx< idx 0)
+     (let* ((a1 (fxor bacc (fxshl 63 blen))) (l1 (fx+ blen 6))
+            ((o1 !strbuf) (if (fx>= l1 8) (strbuf-push-byte! out (fxand a1 255)) out))
+            (a2 (if (fx>= l1 8) (fxshr a1 8) a1)) (l2 (if (fx>= l1 8) (fx- l1 8) l1)))
+       (strbuf-to-str (if (fx> l2 0) (strbuf-push-byte! o1 a2) o1))))
+    (t (let* ((even? (fx= (fxand idx 1) 0))
+              (upd-nb (cond ((fx= idx 8191) 0) (even? 5) (t 1)))
+              (upd-val (cond ((fx= idx 8191) 0) (even? 0) (t 1)))
+              (w (fx+ upd-nb 3))
+              (pat (fxor upd-val (fxshl 3 upd-nb))))
+         (mk-l0d8-m18-bs (fx- idx 1) (fxor bacc (fxshl pat blen)) (fx+ blen w) out)))))
+
+;; Builds a `count = 8192` frame (`ll = 0`, `fcs = 90120 <= 16*8192`) routing 4,096 `l==0, dist==8, m=18` seqs through `seq-u8-fast`/`emit-dist8-u64`.
+(def- mk-l0d8-m18-fast-frame () -> str
+  (let* ((seed "ABCDEFGH")
+         (sc (cat (bytes-byte (fx+ (fxshr 8192 8) 128)) (bytes-byte 0)))
+         (mode (cat (bytes-byte 88) (bytes-byte 0) (bytes-byte 3) (hex "10f0fb07")))
+         (bs (mk-l0d8-m18-bs 8191 0 0 (strbuf-new 6200)))
+         (pay (cat (bytes-byte 0) sc mode bs))
+         (b0 (cat (le24 (fxshl 8 3)) seed))
+         (b1 (cat (le24 (fxor 5 (fxshl (len pay) 3))) pay))
+         (fcs 90120))
+    (cat (hex "28b52ffda0") (le24 (fxand fcs 16777215)) (bytes-byte (fxand (fxshr fcs 24) 255)) b0 b1)))
+
+;; Regressions for `seq-u8-fast` (fused `v==1`/`r1==8`, `l==0`/`m=18`, exact `7168`-seq & log-6 state-63 route) and `seq-u8-lit` exact boundaries.
+(def- zstd-seq-fast-lit-regressions () -> bool
+  (let* ((col (mk-dist8-col 0 12000 (strbuf-new 96000)))
+         (c-col (match (z/zstd-compress-opts-par col 6 131072 1) ((res/Ok c) c) ((res/Err e) (error e))))
+         (lit (mk-lit256-payload 0 40000 987654321 (strbuf-new 50000)))
+         (c-lit (match (z/zstd-compress-opts-par lit 1 131072 1) ((res/Ok c) c) ((res/Err e) (error e))))
+         ((d1 !u8-vec) (z/decompress-into-u8! (z/make-dctx (len col)) c-col))
+         (n1 (z/dctx-decoded-len d1))
+         (got1 (if (fx< n1 0) "" (bytes-from-tvec d1 0 n1)))
+         ((d2 !u8-vec) (z/decompress-into-u8! (z/make-dctx (len lit)) c-lit))
+         (n2 (z/dctx-decoded-len d2))
+         (got2 (if (fx< n2 0) "" (bytes-from-tvec d2 0 n2)))
+         (seed8 "ABCDEFGH")
+         (lits-r7 (rep-pat "1234" 7168 (strbuf-new 28672)))
+         (f-r7 (mk-rle-2blk-frame seed8 7168 4 1 3 lits-r7 (fx+ 8 (fx* 7168 8))))
+         (exp-r7 (cat seed8 (rep-pat "1234EFGH" 7168 (strbuf-new 57344))))
+         ;; 3-block hand-built frame priming `r1 = 8` then running `7,168` `v == 1` (`of_sym = 0`), `l = 4, m = 4` fused arm!
+         (f-v1 (mk-fused-v1-r8-frame seed8 7168 lits-r7 (fx+ 12 (fx* 7168 8))))
+         (exp-v1 (cat "ABCDEFGHABCD" (rep-pat "1234ABCD" 7168 (strbuf-new 57344))))
+         ;; Exact 7,168-seq `dist == 8, l = 5, m = 11 (lm = 16 > 8)` hitting `emit-dist8-u64` multi-store arm.
+         (lits-lm16 (rep-pat "abcde" 7168 (strbuf-new 35840)))
+         (f-lm16 (mk-rle-2blk-frame seed8 7168 5 8 3 lits-lm16 (fx+ 8 (fx* 7168 16))))
+         (exp-lm16 (cat seed8 (rep-pat "abcdeFGHabcdeFGH" 7168 (strbuf-new 114688))))
+         ;; `count = 8192` alternating `m = 18 / m = 4` (`fcs = 90120`) routing 4,096 `l == 0, dist == 8, m = 18` seqs into `seq-u8-fast`/`emit-dist8-u64`.
+         (f-l0d8 (mk-l0d8-m18-fast-frame))
+         (exp-l0d8 (rep-pat seed8 11265 (strbuf-new 90120)))
+         ;; Exact 7,168-seq `l == 0, m = 8, of_sym = 0 (v == 1 -> swaps r2=4 / r1=1)` exercising `l == 0` repeat-offset shift.
+         (f-l0 (mk-rle-2blk-frame seed8 7168 0 5 0 "" (fx+ 8 (fx* 7168 8))))
+         (exp-l0 (cat "ABCDEFGHEFGHEFGH" (rep-pat "HHHHHHHH" 7167 (strbuf-new 57336)))))
+    (and (expect "seq-u8-fast dist8 columnar stateless" (z/decompress c-col) col)
+         (equal got1 col)
+         (expect "seq-u8-lit 256B boundaries stateless" (z/decompress c-lit) lit)
+         (equal got2 lit)
+         (expect "seq-u8-fast exact 7168-seq lm<=8 dist==8" (z/decompress f-r7) exp-r7)
+         (expect "seq-u8-fast fused v==1 r1==8 l>0 lm<=8" (z/decompress f-v1) exp-v1)
+         (expect "seq-u8-fast exact 7168-seq lm>8 dist==8" (z/decompress f-lm16) exp-lm16)
+         (expect "seq-u8-fast l==0 dist==8 m=18 inline" (z/decompress f-l0d8) exp-l0d8)
+         (expect "seq-u8-fast exact 7168-seq l==0 rep2" (z/decompress f-l0) exp-l0)
+         (check-lit-boundary "seq-u8-lit l=128 m=17" 26 7 0 128 17)
+         (check-lit-boundary "seq-u8-lit l=129 m=24" 26 7 1 129 24)
+         (check-lit-boundary "seq-u8-lit l=192 m=32" 26 7 64 192 32)
+         (check-lit-boundary "seq-u8-lit l=193 m=17" 26 7 65 193 17)
+         (check-lit-boundary "seq-u8-lit l=256 m=24" 27 8 0 256 24)
+         (check-lit-boundary "seq-u8-lit l=257 m=32" 27 8 1 257 32)
+         (check-log6-state63))))
+
+;; Tests unsigned XXH64 values as well as parsing and history semantics.
+
 ;; Tests unsigned XXH64 values as well as parsing and history semantics.
 (def main () -> str
-  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds) (wave13-regressions) (dctx-and-fse1280-regressions) (wave3-huff-fse-dctx-regressions) (wave15-regressions) (wave16-regressions) (wave20-regressions) (wksp-fast1-lg6-reuse-ok?) (wave2-hot-loop-regressions) (w3f4-zstd-par-regressions) (w3f4-zstd-r3-mutants) (p9-pair-regressions) (huff-fse-tail-regressions)
+  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds) (wave13-regressions) (dctx-and-fse1280-regressions) (wave3-huff-fse-dctx-regressions) (wave15-regressions) (wave16-regressions) (wave20-regressions) (wksp-fast1-lg6-reuse-ok?) (wave2-hot-loop-regressions) (w3f4-zstd-par-regressions) (w3f4-zstd-r3-mutants) (p9-pair-regressions) (zstd-seq-fast-lit-regressions) (huff-fse-tail-regressions)
            (= (z/xxh64 "") 17241709254077376921) (= (z/xxh64 "hello") 2794345569481354659)
            (= (z/xxh64 "123456789") 10139926970967174787)
            (= (z/xxh64 "0123456789abcdef0123456789abcdef:xxxxx") 12564517234210189167)
