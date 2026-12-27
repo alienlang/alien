@@ -535,6 +535,9 @@
     (sys-mkdir (sh/path-join work "sync_doc_checks"))
     (write-file (sh/path-join work "sync_doc_checks/tables.aln")
       (read-file (sh/path-join root "tools/scripts/sync_doc_checks/tables.aln")))
+    (sys-mkdir (sh/path-join work "oss_hygiene"))
+    (write-file (sh/path-join work "oss_hygiene/ip.aln")
+      (read-file (sh/path-join root "tools/scripts/oss_hygiene/ip.aln")))
     (write-file drv
       (cat (s/replace-all src "(def xa-cli-main" "(def probe-old-main") "\n" main))
     (write-file docs (tg-html-docs (tg-html-cases) nil))

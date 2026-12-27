@@ -1142,6 +1142,8 @@
   ;; real crypto/sealing/capability modules, Perf-Guard/Debt-Bank/verify tooling, GNUmakefile, & bench SVGs.
   (def- test-unified-review-paths ((fails i64)) -> i64 !io
     (let* ((t3-ok (and (fx= (pgt/review-tier-for-path "src/foo.aln") 3)
+                       (fx= (pgt/review-tier-for-path "tools/scripts/oss_hygiene/ip.aln") 3)
+                       (fx= (pgt/review-tier-for-path "tools/scripts/oss_hygiene/gate_ip_test.aln") 3)
                        (fx= (pgt/review-tier-for-path "src/air/rt/xa_air_rt_w1_data_hmac.aln") 3)
                        (fx= (pgt/review-tier-for-path "src/air/rt/xa_air_rt_w1_data_modexp.aln") 3)
                        (fx= (pgt/review-tier-for-path "src/air/rt/xa_air_rt_w1_data_blake2b.aln") 3)

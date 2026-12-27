@@ -1725,7 +1725,8 @@
          (bench-fs (exp-manifest/xrt-fmt-check-bench-files))
          (script-fs (xrt-list-pillar-files repo-root
                       (list "tools/scripts" "tools/scripts/bench_docs" "tools/scripts/games" "tools/scripts/history" "tools/scripts/interop"
-                            "tools/scripts/ptx" "tools/scripts/release" "tools/scripts/sync_doc_checks") nil))
+                            "tools/scripts/ptx" "tools/scripts/release" "tools/scripts/sync_doc_checks"
+                            "tools/scripts/oss_hygiene") nil))
          (test-fs (cons "tests/pgo/run_pgo_tests.aln" (exp-manifest/xrt-fmt-check-test-files))))
     (append src-fs tool-fs tool-main-fs lib-fs ml-fs pillar-fs ex-fs bench-fs script-fs test-fs)))
 
