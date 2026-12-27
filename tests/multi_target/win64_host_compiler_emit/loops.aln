@@ -1,0 +1,23 @@
+;;; tests/multi_target/win64_host_compiler_emit/loops.aln -- loops, vectors and floats across modules
+(import hce_base :as b)
+(import hce_left :as l)
+
+;; Integer vector filled by a loop the optimizer can see whole.
+(def- fill ((v i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) v (fill (i64-vec-set v i (b/mix i 3)) (fx+ i 1) n)))
+
+;; Sum the vector.
+(def- total ((v i64-vec) (i i64) (acc i64)) -> i64
+  (if (fx>= i (i64-vec-len v)) acc (total v (fx+ i 1) (fx+ acc (i64-vec-ref v i)))))
+
+;; Float recurrence with exact binary fractions, so printing is stable.
+(def- decay ((n i64) (x f64)) -> f64 (if (fx<= n 0) x (decay (fx- n 1) (f64+ (f64/ x 2.0) 0.25))))
+
+;; Allocation churn that keeps the collector in the object.
+(def- churn ((n i64) (acc i64)) -> i64 (if (fx<= n 0) acc (churn (fx- n 1) (fx+ acc (len (list n n n n))))))
+
+;; Entry with a distinctive status.
+(def xa-cli-main () -> i64 !io
+  (print (cat "loops:" (str (total (fill (i64-vec-make 512 0) 0 512) 0 0)) ":" (str (decay 8 64.0)) ":"
+              (str (churn 20000 0)) ":" (str (l/left-value))))
+  3)

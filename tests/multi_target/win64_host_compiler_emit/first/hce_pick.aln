@@ -1,0 +1,2 @@
+;;; tests/multi_target/win64_host_compiler_emit/first/hce_pick.aln -- shadowed module, first root
+(module hce_pick (export who) (def who () -> str "first-root"))

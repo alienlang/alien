@@ -1,0 +1,8 @@
+;;; tests/multi_target/win64_host_compiler_emit/beta/hce_left.aln -- one side of the diamond
+(module hce_left
+  (export left-value)
+  (import hce_base :as b)
+  ;; Tail loop over the shared leaf.
+  (def- loop ((n i64) (acc i64)) -> i64 (if (fx<= n 0) acc (loop (fx- n 1) (b/mix acc n))))
+  ;; Deterministic value the entry prints.
+  (def left-value () -> i64 (loop 400 (b/seed))))

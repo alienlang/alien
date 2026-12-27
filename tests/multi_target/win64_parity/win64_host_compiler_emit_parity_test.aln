@@ -1,0 +1,806 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/win64_parity/win64_host_compiler_emit_parity_test.aln -- what alien-compiler.exe emits
+;;; The native Windows compiler has a deliberately closed contract (tools/cli/xa_windows_compiler.aln): the
+;;; stock and ACR object entries, target x86-64-pc-windows-msvc, -O1 or -O2, --file and --out-obj. The
+;;; driver alien.exe resolves --lib-dir imports and bundles them before it calls alien-compiler.exe.
+;;; Everything else, like -O0, -Os, --emit-air, --check-only and the Linux, AArch64 and wasm32 targets,
+;;; works in the Linux compiler and gets an exact refusal with status 2 on Windows. This suite pins both
+;;; halves, because an emit-parity test that asks the Windows compiler for a wasm module would only prove
+;;; that the test was wrong.
+;;;
+;;; The neighboring suites cover other ground. win64_host_tools_parity_test.aln checks the four tools on
+;;; small programs, win64_cli_flags_errors_parity_test.aln checks command lines and diagnostics at -O1,
+;;; win64_native_host_test.aln checks the package build, and win64_host_live.aln runs on real Windows.
+;;; This suite compiles four programs at -O1 and -O2, with diamond imports across two library roots
+;;; plus the installed lib/. pick.aln checks library root shadowing at -O2. The suite also checks
+;;; CRLF sources and the raw compiler on a bundled source with permuted arguments. Linked programs
+;;; from both hosts' objects run under Wine at one level each, with actors at both levels and both
+;;; root orders of pick.aln from the Windows objects.
+;;;
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target \
+;;;          tests/multi_target/win64_parity/win64_host_compiler_emit_parity_test.aln [--no-skip]
+;;; Env: ALIEN_REPO (checkout), ALIEN_WINE or WINE, WINESERVER, ALIEN_WINDOWS_HOST_DIR or
+;;; ALIEN_WINDOWS_HOST (installed tree of make windows-host, default build/windows-host/alien),
+;;; WIN64_LINK (a program run as $WIN64_LINK <obj> <exe>), or ALIEN_LLD_LINK with ALIEN_WIN_LIBS.
+;;; Linux builds, Linux emission checks and controls always run. Missing Wine or a Windows package
+;;; skips Windows checks. A missing linker skips linked runs. --no-skip and ALIEN_NO_SKIP fail on
+;;; skips, except hosted CI=true tolerates missing tools under ALIEN_NO_SKIP. Packages that exist
+;;; must pass --check-package. Wine always gets its own absolute prefix beside the scratch directory.
+;;; Nonempty overrides must name valid tools or paths. The supervisor limits the run to 390s.
+;;;
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :only (env-or tally3-check tally3-skip-reason))
+
+;; Where things are. `work` is drive T:, the package is drive P:, and `link` is ("script" path) for
+;; WIN64_LINK or ("lld" path libs) for an lld with its import libraries.
+(struct Rig (repo str) (tmp str) (work str) (wine str) (server str) (pkg str) (timeout str) (link (list str)))
+
+;; One program of the matrix: fixture name, actor runtime or not, and what running it must print.
+(struct Prog (name str) (acr bool) (code i64) (out str))
+
+;; Record one check and show the detail when it fails.
+(def- check ((st (list i64)) (name str) (ok bool) (detail str)) -> (list i64) !io
+  (let ((st2 (tally3-check st name ok)))
+    (if ok nil (print (cat "    " (s/replace-all (s/trim detail) "\n" "\n    "))))
+    st2))
+
+;; Combined output of a run, for failure detail.
+(def- out-of (r) -> str (cat (at r 1) (at r 2)))
+
+;;; Running ----------------------------------------------------------------------------------------------------
+
+;; Every timeout and its children carry the scratch marker. The supervisor uses it to stop work
+;; even when the suite itself is interrupted while waiting for a subprocess.
+(def- command-env ((rig Rig)) -> (list (pair str str))
+  (list (cons "ALIEN_PARITY_DIR" (rig-tmp rig)) (cons "TMPDIR" (cat (rig-work rig) "/tmp"))
+        (cons "ALIEN_SCRIPT_NO_CACHE" "1") (cons "ALIEN_NO_MOD_CACHE" "1")
+        (cons "ALIEN_NO_DERIVED_CACHE" "1")))
+
+;; Run a bounded command after changing directories. exec-env applies the marker to timeout itself.
+(def- run-command ((rig Rig) (dir str) (secs str) (vars (list (pair str str))) (cmd (list str))) !exec
+  (sh/exec-env (append (command-env rig) vars)
+    (append (list "/bin/sh" "-c" "cd -- \"$1\" || exit 1; shift; exec \"$@\"" "sh" dir
+                  (rig-timeout rig) "-k" "5" secs)
+            cmd) ""))
+
+;; Run a Linux command in the private workspace with caches disabled.
+(def- on-linux ((rig Rig) (secs str) (cmd (list str))) !exec
+  (run-command rig (rig-work rig) secs nil cmd))
+
+;; The private Wine prefix is an absolute sibling of the scratch directory.
+(def- wine-prefix ((rig Rig)) -> str (cat (rig-tmp rig) "-wine"))
+
+;; Run Wine with fresh capture files. Services Wine starts could otherwise keep pipes open.
+(def- to-files ((rig Rig) (secs str) (cmd (list str))) -> (tuple i64 str str) (!io !fs-ro !exec !try)
+  (let* ((base (cat (rig-tmp rig) "/cap-" (str (sys-time-ns)))) (out (cat base ".out")) (err (cat base ".err"))
+         (vars (list (cons "WINEPREFIX" (wine-prefix rig)) (cons "WINESERVER" (rig-server rig))
+                     (cons "WINEDEBUG" "-all") (cons "WINEDLLOVERRIDES" "winedbg.exe=d")))
+         (r (run-command rig (rig-work rig) secs vars
+              (append (list "/bin/sh" "-c" "o=$1 e=$2; shift 2; exec \"$@\" </dev/null >\"$o\" 2>\"$e\"" "sh" out err) cmd))))
+    (vec (at r 0) (sh/read-file-or out "(no stdout file)") (cat (at r 2) (sh/read-file-or err "(no stderr file)")))))
+
+;; A successful compiler invocation that writes neither stdout nor stderr.
+(def- quiet-ok-p (r) -> bool
+  (and (fx= (at r 0) 0) (equal (at r 1) "") (equal (at r 2) "")))
+
+;; True for a crash of Wine 11.22 itself while it starts a program: it loads the program elsewhere than
+;; planned and still jumps to the planned address, so the faulting address equals the instruction address
+;; and no code of ours ran. The CLI parity suite found this shape; anything close to it still fails here.
+(def- start-crash-p (r) -> bool
+  (let* (((err str) (at r 2)) (key "wine: Unhandled page fault on execute access to ") (a (len key))
+         (mid " at address ") (b (fx+ a (fx+ 16 (len mid)))) (end (fx+ b 16)))
+    (and (fx= (at r 0) 5) (equal (at r 1) "") (fx> (len err) end) (s/starts-with err key)
+         (equal (sub err (fx+ a 16) end) (cat mid (sub err a (fx+ a 16)))) (string-eq-at err end " (thread ")
+         (fx= (string-find err "\n" 0) (fx- (len err) 1)) (s/ends-with err "), starting debugger...\n"))))
+
+;; Run a Windows program, again after a crash at its start. A program that always crashes still fails.
+(def- on-windows ((rig Rig) (secs str) (cmd (list str))) (!io !fs-ro !exec !try)
+  (windows-try rig secs cmd 2))
+(def- windows-try ((rig Rig) (secs str) (cmd (list str)) (tries i64)) (!io !fs-ro !exec !try)
+  (let ((r (to-files rig secs (cons (rig-wine rig) cmd))))
+    (if (or (fx= tries 0) (not (start-crash-p r))) r
+      (progn (print "  [NOTE] Wine crashed while starting a program, running it again")
+             (windows-try rig secs cmd (fx- tries 1))))))
+
+;;; Objects ----------------------------------------------------------------------------------------------------
+
+;; AMD64 COFF object with sections, judged from its own header.
+(def- coff-p ((b str)) -> bool
+  (and (fx> (len b) 60) (fx= (bytes-u16-at b 0) 34404) (fx> (bytes-u16-at b 2) 0)))
+
+;; The same real object, byte for byte. Equal files alone could both be empty, so the header counts too,
+;; and the digest is part of the verdict rather than decoration.
+(def- same-obj-p ((a str) (b str)) -> bool
+  (and (coff-p a) (coff-p b) (fx= (len a) (len b)) (equal a b) (equal (sha256 a) (sha256 b))))
+
+;; Short digest for a check label, so the log shows which bytes agreed.
+(def- digest ((b str)) -> str (if (equal b "") "missing" (sub (s/bytes-to-hex (sha256 b)) 0 12)))
+
+;; Contents of a file, or "" when it is not there.
+(def- slurp ((path str)) -> str (!fs-ro !try) (sh/read-file-or path ""))
+
+;; One object path below the work directory.
+(def- obj ((rig Rig) (name str)) -> str (cat (rig-work rig) "/out/" name))
+
+;; Check that two object files hold the same bytes, naming the size and digest.
+(def- check-same ((st (list i64)) (rig Rig) (label str) (a str) (b str) (detail str))
+  -> (list i64) (!io !fs-ro !try)
+  (let ((x (slurp a)) (y (slurp b)))
+    (check st (cat label " (" (str (len x)) " B, sha256 " (digest x) ")") (same-obj-p x y)
+      (cat "first " (str (len x)) " B sha256 " (digest x) ", second " (str (len y)) " B sha256 " (digest y) "\n" detail))))
+
+;;; Sources ----------------------------------------------------------------------------------------------------
+
+;; Fixture files, relative to the fixture tree.
+(def- fixture-files () -> (list str)
+  (list "alpha/hce_base.aln" "alpha/hce_data.aln" "beta/hce_left.aln" "beta/hce_right.aln"
+        "first/hce_pick.aln" "second/hce_pick.aln" "stock.aln" "loops.aln" "actors.aln" "ffi.aln" "pick.aln"))
+
+;; Copy the fixtures below `dst`, with CRLF endings when asked. Returns "" or the first problem.
+(def- copy-fixtures ((rig Rig) (dst str) (crlf bool) (files (list str))) -> str (!fs !fs-ro !exec)
+  (if (null files) ""
+    (let* ((f (car files)) (src (cat (rig-repo rig) "/tests/multi_target/win64_host_compiler_emit/" f))
+           (text (if (sh/file-p src) (read-file src) "")))
+      (if (equal text "") (cat "missing fixture " src)
+        (progn (sh/mkdir-p (sh/dirname (cat dst "/" f)))
+               (write-file (cat dst "/" f) (if crlf (s/replace-all text "\n" "\r\n") text))
+               (copy-fixtures rig dst crlf (cdr files)))))))
+
+;; The stock program bundled by hand in dependency order, which is the shape the raw compiler accepts.
+;; The installed library's str.aln goes in first, exactly as a driver bundle would hold it.
+(def- bundle-text ((rig Rig) (files (list str)) (acc (list str))) -> str !fs-ro
+  (if (null files) (bytes-concat (reverse acc))
+    (bundle-text rig (cdr files) (cons (read-file (car files)) acc))))
+(def- write-bundle ((rig Rig)) -> any (!fs !fs-ro)
+  (let ((f (cat (rig-work rig) "/src/")))
+    (write-file (cat (rig-work rig) "/bundle.aln")
+      (bundle-text rig (list (cat (rig-repo rig) "/lib/str.aln") (cat f "alpha/hce_base.aln")
+                             (cat f "beta/hce_left.aln") (cat f "beta/hce_right.aln")
+                             (cat f "alpha/hce_data.aln") (cat f "stock.aln")) nil))))
+
+;;; Compiling --------------------------------------------------------------------------------------------------
+
+;; Library roots for a source tree on Linux, in search order.
+(def- linux-libs ((rig Rig) (tree str)) -> (list str)
+  (list "--lib-dir" (cat (rig-work rig) "/" tree "/alpha") "--lib-dir" (cat (rig-work rig) "/" tree "/beta")
+        "--lib-dir" (cat (rig-repo rig) "/lib")))
+
+;; The same roots as Windows sees them. The installed lib/ stands in for the checkout's, which is the
+;; point of the exercise, and a check below proves the module both sides use is the same text.
+(def- windows-libs ((tree str)) -> (list str)
+  (list "--lib-dir" (cat "T:\\" tree "\\alpha") "--lib-dir" (cat "T:\\" tree "\\beta") "--lib-dir" "P:\\lib"))
+
+;; Compile one fixture with the Linux driver.
+(def- linux-compile ((rig Rig) (tree str) (name str) (opt str) (acr bool) (out str)) !exec
+  (on-linux rig "300"
+    (append (list (cat (rig-repo rig) "/build/alien")) (if acr (list "--acr") nil)
+            (list "--target" "x86-64-pc-windows-msvc" "--no-macro-cache" opt)
+            (linux-libs rig tree)
+            (list "--file" (cat (rig-work rig) "/" tree "/" name ".aln") "--out-obj" out))))
+
+;; Compile one fixture with alien.exe, which bundles the imports for alien-compiler.exe.
+(def- windows-compile ((rig Rig) (tree str) (name str) (opt str) (acr bool) (out str))
+  (!io !fs-ro !exec !try)
+  (on-windows rig "300"
+    (append (list "P:\\bin\\alien.exe") (if acr (list "--acr") nil)
+            (list "--file" (cat "T:\\" tree "\\" name ".aln"))
+            (windows-libs tree)
+            (list "--out-obj" (cat "T:\\out\\" out) opt))))
+
+;; Programs of the matrix, with the output running them must produce.
+(def- programs () -> (list Prog)
+  (list (make-prog "stock" nil 7 "stock:832902:diamond:426155:empty,full:1104:13088:caught\n")
+        (make-prog "loops" nil 3 "loops:17163008:0.748046875:80000:832902\n")
+        (make-prog "ffi" nil 5 "ffi:live:2880\n")
+        (make-prog "actors" t 0 "actors:(answer 5456 \"diamond\")\n")))
+
+;; The Windows driver prints one exact build summary, using the path and object size we gave it.
+(def- windows-driver-ok-p ((rig Rig) (out str) (r (tuple i64 str str))) -> bool !fs-ro
+  (let ((size (sh/file-size (obj rig out))))
+    (and (fx= (at r 0) 0) (equal (at r 2) "") (numberp size)
+         (equal (at r 1) (cat "Built T:/out/" out " (" (str size) " B, target=x86-64-pc-windows-msvc)\n")))))
+
+;; The Windows driver must report the build and reproduce the existing Linux object.
+(def- check-program ((st (list i64)) (rig Rig) (p Prog) (opt str) (tag str))
+  -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((name (prog-name p)) (stem (cat name "-" tag)) (win (cat stem "-win.obj"))
+         (w (windows-compile rig "src" name opt (prog-acr p) win))
+         (label (cat (if (prog-acr p) "--acr " "") name " " opt " multi-module object matches Linux byte for byte")))
+    (if (windows-driver-ok-p rig win w)
+      (check-same st rig label (obj rig win) (obj rig (cat stem "-lin.obj")) (out-of w))
+      (check st label nil (cat "windows " (str (at w 0)) " " (out-of w))))))
+
+;; Every program at both levels.
+(def- check-matrix ((st (list i64)) (rig Rig) (ps (list Prog))) -> (list i64) (!io !fs-ro !exec !try)
+  (if (null ps) st
+    (check-matrix (check-program (check-program st rig (car ps) "-O1" "o1") rig (car ps) "-O2" "o2") rig (cdr ps))))
+
+;; CRLF copies of the whole tree, entry and modules alike, must give the LF objects at both levels.
+(def- check-crlf ((st (list i64)) (rig Rig)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((w1 (windows-compile rig "crlf" "stock" "-O1" nil "stock-crlf-o1.obj"))
+         (w2 (windows-compile rig "crlf" "stock" "-O2" nil "stock-crlf-o2.obj"))
+         (wa (windows-compile rig "crlf" "actors" "-O2" t "actors-crlf-o2.obj"))
+         (detail (cat (out-of w1) (out-of w2) (out-of wa))))
+    (if (not (and (windows-driver-ok-p rig "stock-crlf-o1.obj" w1)
+                  (windows-driver-ok-p rig "stock-crlf-o2.obj" w2)
+                  (windows-driver-ok-p rig "actors-crlf-o2.obj" wa)))
+      (check st "CRLF trees compile on Windows with the expected build summaries" nil detail)
+      (check-same
+        (check-same
+          (check-same st rig "CRLF stock -O1 equals the LF Windows object" (obj rig "stock-crlf-o1.obj") (obj rig "stock-o1-win.obj") detail)
+          rig "CRLF stock -O2 equals the LF Windows object" (obj rig "stock-crlf-o2.obj") (obj rig "stock-o2-win.obj") detail)
+        rig "CRLF --acr actors -O2 equals the LF Windows object" (obj rig "actors-crlf-o2.obj") (obj rig "actors-o2-win.obj") detail))))
+
+;; Compile the shadowed pick on Windows with roots a then b.
+(def- pick-windows ((rig Rig) (a str) (b str) (out str)) (!io !fs-ro !exec !try)
+  (on-windows rig "300" (list "P:\\bin\\alien.exe" "--file" "T:\\src\\pick.aln" "--lib-dir" (cat "T:\\src\\" a) "--lib-dir" (cat "T:\\src\\" b) "--out-obj" (cat "T:\\out\\" out) "-O2")))
+
+;; Compile the shadowed pick on Linux with roots a then b.
+(def- pick-linux ((rig Rig) (a str) (b str) (out str)) !exec
+  (let ((src (cat (rig-work rig) "/src")))
+    (on-linux rig "300" (list (cat (rig-repo rig) "/build/alien") "--target" "x86-64-pc-windows-msvc" "--no-macro-cache" "-O2" "--lib-dir" (cat src "/" a) "--lib-dir" (cat src "/" b) "--file" (cat src "/pick.aln") "--out-obj" (obj rig out)))))
+
+;; Run the raw Windows compiler.
+(def- raw-windows ((rig Rig) (args (list str))) (!io !fs-ro !exec !try)
+  (on-windows rig "300" (append (list "P:\\bin\\alien-compiler.exe") args)))
+
+;; Compare the Windows driver's selected module with the Linux result for each root order.
+(def- check-shadow ((st (list i64)) (rig Rig)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((wf (pick-windows rig "first" "second" "pick-first-win.obj"))
+         (ws (pick-windows rig "second" "first" "pick-second-win.obj"))
+         (detail (cat (out-of wf) (out-of ws))))
+    (if (and (windows-driver-ok-p rig "pick-first-win.obj" wf) (windows-driver-ok-p rig "pick-second-win.obj" ws))
+      (check-same (check-same st rig "first root wins, same object on both hosts"
+                    (obj rig "pick-first-win.obj") (obj rig "pick-first-lin.obj") detail)
+        rig "second root wins when it comes first, same object on both hosts"
+        (obj rig "pick-second-win.obj") (obj rig "pick-second-lin.obj") detail)
+      (check st "shadowed module compiles in both Windows root orders with the expected build summaries" nil detail))))
+
+;; The raw compiler, without the driver: a bundled source at both levels, then -O2 again with the
+;; arguments in another order and another output name. Paths and order must not reach the bytes.
+(def- check-direct ((st (list i64)) (rig Rig)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((entry (list "--call" "xa-compile-air-obj-cli" "--"))
+         (w1 (raw-windows rig (append entry (list "--target" "x86-64-pc-windows-msvc" "-O1" "--file" "T:\\bundle.aln" "--out-obj" "T:\\out\\direct-o1.obj"))))
+         (w2 (raw-windows rig (append entry (list "--target" "x86-64-pc-windows-msvc" "-O2" "--file" "T:\\bundle.aln" "--out-obj" "T:\\out\\direct-o2.obj"))))
+         (wp (raw-windows rig (append entry (list "--out-obj" "T:\\out\\elsewhere.obj" "--file" "T:\\bundle.aln" "-O2" "--target" "x86-64-pc-windows-msvc"))))
+         (detail (cat (out-of w1) (out-of w2) (out-of wp)))
+         (st1 (check st "alien-compiler.exe accepts all three raw requests quietly"
+                (and (quiet-ok-p w1) (quiet-ok-p w2) (quiet-ok-p wp)) detail))
+         (st2 (check-same st1 rig "raw alien-compiler.exe -O1 bundle matches the Linux compiler" (obj rig "direct-o1.obj") (obj rig "direct-lin-o1.obj") detail))
+         (st3 (check-same st2 rig "raw alien-compiler.exe -O2 bundle matches the Linux compiler" (obj rig "direct-o2.obj") (obj rig "direct-lin.obj") detail)))
+    (check-same st3 rig "argument order and output name do not reach the bytes" (obj rig "elsewhere.obj") (obj rig "direct-o2.obj") detail)))
+
+;; Compiling the same program again, from a copy in another directory, must repeat the object exactly.
+(def- check-repeat ((st (list i64)) (rig Rig)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((e (copy-fixtures rig (cat (rig-work rig) "/again") nil (fixture-files)))
+         (w (if (equal e "") (windows-compile rig "again" "stock" "-O2" nil "stock-again.obj") (vec 1 "" e))))
+    (if (windows-driver-ok-p rig "stock-again.obj" w)
+      (check-same st rig "a second Windows compile elsewhere repeats the -O2 object" (obj rig "stock-again.obj") (obj rig "stock-o2-win.obj") (out-of w))
+      (check st "a second Windows compile elsewhere repeats the -O2 object" nil (out-of w)))))
+
+;;; Linking and running --------------------------------------------------------------------------------
+
+;; Link one object. A WIN64_LINK program knows its own libraries; a bare lld gets the recipe the
+;; Windows driver uses, shadow stacks and synchronization.lib included for actor programs.
+(def- link-obj ((rig Rig) (acr bool) (object str) (exe str)) -> str (!fs-ro !exec)
+  (let* ((l (rig-link rig))
+         (cmd (if (equal (car l) "script") (list (cadr l) object exe)
+                (append (list (cadr l)) (if (s/contains (sh/basename (cadr l)) "lld-link") nil (list "-flavor" "link"))
+                        (list "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib" "/stack:8388608")
+                        (if acr (list "/cetcompat") nil)
+                        (list (cat "/libpath:" (nth 2 l)) (cat "/out:" exe) object
+                              "kernel32.lib" "ws2_32.lib" "bcrypt.lib")
+                        (if acr (list "synchronization.lib") nil))))
+         (r (on-linux rig "300" cmd)))
+    (if (and (fx= (at r 0) 0) (sh/file-p exe)) "" (cat "cannot link " object ": " (out-of r)))))
+
+;; Link and run one object stem.
+(def- link-run ((rig Rig) (acr bool) (object str) (exe str)) (!io !fs-ro !exec !try)
+  (let ((e (link-obj rig acr (obj rig object) (obj rig exe))))
+    (if (equal e "") (on-windows rig "120" (list (cat "T:\\out\\" exe))) (vec 1 "" e))))
+
+;; Link the Windows-hosted and Linux-hosted objects of one program and run both under Wine. Equal
+;; objects could still be equal nonsense, so the programs have to print what the fixtures compute.
+(def- check-run ((st (list i64)) (rig Rig) (p Prog) (tag str)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((stem (cat (prog-name p) "-" tag))
+         (w (link-run rig (prog-acr p) (cat stem "-win.obj") (cat stem "-win.exe"))) (l (link-run rig (prog-acr p) (cat stem "-lin.obj") (cat stem "-lin.exe"))))
+    (check st (cat (if (prog-acr p) "--acr " "") (prog-name p) " " tag " runs the same from both hosts' objects")
+      (and (fx= (at w 0) (prog-code p)) (fx= (at l 0) (prog-code p))
+           (equal (at w 1) (prog-out p)) (equal (at l 1) (prog-out p)) (equal (at w 2) "") (equal (at l 2) ""))
+      (cat "windows " (str (at w 0)) " " (out-of w) "\nlinux " (str (at l 0)) " " (out-of l) "\nwant " (str (prog-code p)) " " (prog-out p)))))
+
+;; Run each program at one level, plus the actor program at the other, and both shadowed picks.
+(def- check-runs ((st (list i64)) (rig Rig)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((ps (programs))
+         (st1 (check-run st rig (nth 0 ps) "o2")) (st2 (check-run st1 rig (nth 1 ps) "o1"))
+         (st3 (check-run st2 rig (nth 2 ps) "o2")) (st4 (check-run st3 rig (nth 3 ps) "o1"))
+         (st5 (check-run st4 rig (nth 3 ps) "o2"))
+         (a (link-run rig nil "pick-first-win.obj" "pick-first.exe")) (b (link-run rig nil "pick-second-win.obj" "pick-second.exe")))
+    (check st5 "the shadowed picks run with the module their root order chose"
+      (and (fx= (at a 0) 0) (fx= (at b 0) 0) (equal (at a 1) "pick:first-root\n") (equal (at b 1) "pick:second-root\n")
+           (equal (at a 2) "") (equal (at b 2) ""))
+      (cat (out-of a) (out-of b)))))
+
+;;; The closed contract --------------------------------------------------------------------------------
+
+;; One refused command line: what to call it, the arguments, and the exact reason after the prefix.
+(struct Refusal (label str) (args (list str)) (why str))
+
+;; Arguments that would compile, so each refusal below differs from a working line in one way.
+(def- good-args ((out str)) -> (list str)
+  (list "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-pc-windows-msvc" "-O1"
+        "--file" "T:\\bundle.aln" "--out-obj" out))
+
+;; A working line with `extra` added, or with its target or level replaced.
+(def- plus ((n i64) (extra (list str))) -> (list str) (append (good-args (cat "T:\\out\\refused-" (str n) ".obj")) extra))
+(def- instead ((n i64) (target str) (opt str)) -> (list str)
+  (list "--call" "xa-compile-air-obj-cli" "--" "--target" target opt
+        "--file" "T:\\bundle.aln" "--out-obj" (cat "T:\\out\\refused-" (str n) ".obj")))
+
+;; Everything the Linux compiler offers that this host does not, plus the malformed lines around them.
+(def- refusals () -> (list Refusal)
+  (list (make-refusal "-O0" (instead 1 "x86-64-pc-windows-msvc" "-O0") "unsupported argument: -O0")
+        (make-refusal "-Os" (instead 2 "x86-64-pc-windows-msvc" "-Os") "unsupported argument: -Os")
+        (make-refusal "--emit-air" (plus 3 (list "--emit-air")) "unsupported argument: --emit-air")
+        (make-refusal "--emit-air-l" (plus 4 (list "--emit-air-l")) "unsupported argument: --emit-air-l")
+        (make-refusal "--check-only" (plus 5 (list "--check-only")) "unsupported argument: --check-only")
+        (make-refusal "--check" (plus 6 (list "--check")) "unsupported argument: --check")
+        (make-refusal "--lib" (plus 7 (list "--lib")) "unsupported argument: --lib")
+        (make-refusal "--lib-dir on the raw compiler" (plus 8 (list "--lib-dir" "T:\\src\\alpha")) "unsupported argument: --lib-dir")
+        (make-refusal "debug information" (plus 9 (list "-g")) "unsupported argument: -g")
+        (make-refusal "--caps" (plus 10 (list "--caps" "none")) "unsupported argument: --caps")
+        (make-refusal "--no-macro-cache" (plus 11 (list "--no-macro-cache")) "unsupported argument: --no-macro-cache")
+        (make-refusal "the Linux target" (instead 12 "x86-64-linux" "-O1") "--target must be x86-64-pc-windows-msvc")
+        (make-refusal "the wasm32 target" (instead 13 "wasm32-unknown-unknown" "-O1") "--target must be x86-64-pc-windows-msvc")
+        (make-refusal "the AArch64 target" (instead 14 "aarch64-linux" "-O1") "--target must be x86-64-pc-windows-msvc")
+        (make-refusal "the win64 alias" (instead 15 "win64" "-O1") "--target must be x86-64-pc-windows-msvc")
+        (make-refusal "an invented COFF triple" (instead 16 "x86_64-pc-windows-coff" "-O1") "--target must be x86-64-pc-windows-msvc")
+        (make-refusal "two levels" (plus 17 (list "-O2")) "duplicate argument: -O2")
+        (make-refusal "two files" (plus 18 (list "--file" "T:\\bundle.aln")) "duplicate argument: --file")
+        (make-refusal "no output" (list "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-pc-windows-msvc" "-O1" "--file" "T:\\bundle.aln")
+          "--file, --out-obj and one of -O1 or -O2 are required")
+        (make-refusal "no level" (list "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-pc-windows-msvc" "--file" "T:\\bundle.aln" "--out-obj" "T:\\out\\refused-20.obj")
+          "--file, --out-obj and one of -O1 or -O2 are required")
+        (make-refusal "a missing value" (list "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-pc-windows-msvc" "-O1" "--out-obj" "T:\\out\\refused-21.obj" "--file")
+          "missing value for --file")
+        (make-refusal "an empty value" (list "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-pc-windows-msvc" "-O1" "--file" "" "--out-obj" "T:\\out\\refused-22.obj")
+          "missing value for --file")
+        (make-refusal "another compiler entry" (list "--call" "xa-compile-air-m4b-elf-packed" "--" "--target" "x86-64-pc-windows-msvc" "-O1" "--file" "T:\\bundle.aln" "--out-obj" "T:\\out\\refused-23.obj")
+          "--call xa-compile-air-m4b-elf-packed is not available on a Windows host")
+        (make-refusal "the ACR entry with a Linux target"
+          (list "--call" "xa-acr-compile-x64-obj-cli" "--" "--target" "x86-64-linux" "-O1" "--file" "T:\\bundle.aln" "--out-obj" "T:\\out\\refused-24.obj")
+          "--target must be x86-64-pc-windows-msvc")
+        (make-refusal "driver arguments" (list "--file" "T:\\bundle.aln" "--out-obj" "T:\\out\\refused-25.obj")
+          "expected --call <entry> -- <arguments> from alien.exe")
+        (make-refusal "no arguments at all" nil "expected --call <entry> -- <arguments> from alien.exe")))
+
+;; Each refusal: status 2, nothing on stdout, the exact reason, and no object left behind.
+(def- check-refusals ((st (list i64)) (rig Rig) (rs (list Refusal)) (n i64))
+  -> (list i64) (!io !fs-ro !exec !try)
+  (if (null rs)
+    (let ((left (sh/exec-cmd (list "/bin/sh" "-c" "ls \"$1\"/refused-*.obj 2>/dev/null" "_" (cat (rig-work rig) "/out")) "")))
+      (check st "no refused command line left an object behind" (equal (at left 1) "") (out-of left)))
+    (let* ((r (car rs)) (run (on-windows rig "120" (cons "P:\\bin\\alien-compiler.exe" (refusal-args r)))))
+      (check-refusals
+        (check st (cat "alien-compiler.exe refuses " (refusal-label r))
+          (and (fx= (at run 0) 2) (equal (at run 1) "")
+               (equal (at run 2) (cat "alien-compiler: " (refusal-why r) "\n")))
+          (cat (str (at run 0)) " " (format-sexp (at run 1)) " " (format-sexp (at run 2))))
+        rig (cdr rs) (fx+ n 1)))))
+
+;; The Linux driver reports the output and a variable elapsed time on one line.
+(def- linux-driver-ok-p ((out str) (r (tuple i64 str str))) -> bool !fs-ro
+  (let ((size (sh/file-size out)) (summary (at r 1)))
+    (and (fx= (at r 0) 0) (equal (at r 2) "") (numberp size)
+         (s/starts-with summary (cat "Built " out " (" (str size) " B, target=x86-64-pc-windows-msvc) in "))
+         (s/ends-with summary " ms\n") (fx= (string-find summary "\n" 0) (fx- (len summary) 1)))))
+
+;; Compile one matrix cell and check the Linux driver's COFF output.
+(def- check-linux-program ((st (list i64)) (rig Rig) (p Prog) (opt str) (tag str))
+  -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((name (prog-name p)) (out (obj rig (cat name "-" tag "-lin.obj")))
+         (r (linux-compile rig "src" name opt (prog-acr p) out)))
+    (check st (cat "Linux " name " " opt " emits COFF")
+      (and (linux-driver-ok-p out r) (coff-p (slurp out))) (out-of r))))
+
+;; Compile the entire matrix without depending on the Windows tools.
+(def- check-linux-matrix ((st (list i64)) (rig Rig) (ps (list Prog))) -> (list i64) (!io !fs-ro !exec !try)
+  (if (null ps) st
+    (check-linux-matrix
+      (check-linux-program (check-linux-program st rig (car ps) "-O1" "o1") rig (car ps) "-O2" "o2")
+      rig (cdr ps))))
+
+;; Compare Linux CRLF and LF objects and confirm each root order chooses a distinct module.
+(def- check-linux-fixtures ((st (list i64)) (rig Rig)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((out (obj rig "stock-crlf-lin.obj")) (lf (obj rig "stock-o2-lin.obj"))
+         (crlf (linux-compile rig "crlf" "stock" "-O2" nil out))
+         (st1 (check st "Linux CRLF stock -O2 equals the LF object"
+                (and (linux-driver-ok-p out crlf) (same-obj-p (slurp out) (slurp lf))) (out-of crlf)))
+         (f (pick-linux rig "first" "second" "pick-first-lin.obj"))
+         (r (pick-linux rig "second" "first" "pick-second-lin.obj"))
+         (a (slurp (obj rig "pick-first-lin.obj"))) (b (slurp (obj rig "pick-second-lin.obj"))))
+    (check st1 "Linux picks distinct modules in the two root orders"
+      (and (linux-driver-ok-p (obj rig "pick-first-lin.obj") f) (linux-driver-ok-p (obj rig "pick-second-lin.obj") r) (coff-p a) (coff-p b) (not (equal a b)))
+      (cat (out-of f) (out-of r)))))
+
+;; Compile the bundled stock source directly at one level for comparison with the Windows raw entry.
+(def- check-linux-direct ((st (list i64)) (rig Rig) (opt str) (out str)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((dst (obj rig out))
+         (r (on-linux rig "300" (list (cat (rig-repo rig) "/build/alien-compiler") "--call" "xa-compile-air-obj-cli" "--"
+                                  "--target" "x86-64-pc-windows-msvc" opt "--file" (cat (rig-work rig) "/bundle.aln") "--out-obj" dst))))
+    (check st (cat "raw Linux compiler " opt " emits COFF and reports zero")
+      (and (fx= (at r 0) 0) (equal (at r 1) "0\n") (equal (at r 2) "") (coff-p (slurp dst))) (out-of r))))
+
+;; One Linux driver emission for the bundle.
+(def- linux-emit ((rig Rig) (flag str) (out str)) !exec
+  (on-linux rig "300" (list (cat (rig-repo rig) "/build/alien") flag "--no-macro-cache" "--file" (cat (rig-work rig) "/bundle.aln") "--out" (obj rig out))))
+
+;; One Linux driver object build for the bundle.
+(def- linux-build ((rig Rig) (args (list str)) (out str)) !exec
+  (on-linux rig "300" (append (list (cat (rig-repo rig) "/build/alien")) args (list "--no-macro-cache" "--file" (cat (rig-work rig) "/bundle.aln") "--out-obj" (obj rig out)))))
+
+;; The same source on Linux, where the refused emissions really exist. Without this half, a refusal
+;; could just mean the flag was invented. Magic bytes judge the objects, not the driver's word for them.
+(def- check-linux-surface ((st (list i64)) (rig Rig)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((alien (cat (rig-repo rig) "/build/alien")) (src (cat (rig-work rig) "/bundle.aln"))
+         (chk (on-linux rig "300" (list alien "--check-only" "--no-macro-cache" "--file" src)))
+         (air (linux-emit rig "--emit-air" "bundle.air")) (airl (linux-emit rig "--emit-air-l" "bundle.airl"))
+         (o0 (linux-build rig (list "--target" "x86-64-pc-windows-msvc" "-O0") "linux-o0.obj"))
+         (os (linux-build rig (list "--target" "x86-64-pc-windows-msvc" "-Os") "linux-os.obj"))
+         (elf (linux-build rig (list "--target" "x86-64-linux" "-O1") "linux.o"))
+         (a64 (linux-build rig (list "--target" "aarch64-linux" "-O1") "a64.o"))
+         (wasm (linux-build rig (list "--target" "wasm32" "-O1") "bundle.wasm"))
+         (detail (cat (out-of air) (out-of airl) (out-of chk) (out-of o0) (out-of os) (out-of elf) (out-of a64) (out-of wasm)))
+         (ir (slurp (obj rig "bundle.air"))) (irl (slurp (obj rig "bundle.airl")))
+         (st1 (check st "Linux --emit-air and --emit-air-l print the module the Windows compiler will not"
+                (and (fx= (at air 0) 0) (fx= (at airl 0) 0) (s/starts-with ir "(air-module")
+                     (s/starts-with irl "(air-module") (s/contains ir "xa-cli-main") (s/contains irl "xa-cli-main")
+                     (not (equal ir irl))) detail))
+         (st2 (check st1 "Linux --check-only accepts the same source and writes no artifact"
+                (and (fx= (at chk 0) 0) (s/contains (at chk 1) "no errors, no artifact")) detail))
+         (st3 (check st2 "Linux -O0 and -Os write real COFF for the same source"
+                (and (fx= (at o0 0) 0) (fx= (at os 0) 0) (coff-p (slurp (obj rig "linux-o0.obj")))
+                     (coff-p (slurp (obj rig "linux-os.obj")))) detail))
+         (e (slurp (obj rig "linux.o"))) (a (slurp (obj rig "a64.o"))) (w (slurp (obj rig "bundle.wasm"))))
+    (check st3 "Linux x86-64, AArch64 and wasm32 objects carry their own magic"
+      (and (fx= (at elf 0) 0) (fx= (at a64 0) 0) (fx= (at wasm 0) 0)
+           (fx> (len e) 1000) (fx= (byte e 0) 127) (equal (sub e 1 4) "ELF") (fx= (bytes-u16-at e 18) 62)
+           (fx> (len a) 1000) (fx= (byte a 0) 127) (equal (sub a 1 4) "ELF") (fx= (bytes-u16-at a 18) 183)
+           (fx> (len w) 1000) (fx= (byte w 0) 0) (equal (sub w 1 4) "asm")) detail)))
+
+;;; Controls ---------------------------------------------------------------------------------------------------
+
+;; `b` with one byte flipped in the middle, well past the header the comparator reads first.
+(def- flipped ((b str)) -> str
+  (let ((i (fx/ (len b) 2)))
+    (cat (sub b 0 i) (bytes-byte (fxxor (byte b i) 1)) (sub b (fx+ i 1) (len b)))))
+
+;; A crash-shaped result with one difference each time.
+(def- crash ((rc i64) (out str) (a str) (b str) (more str)) -> (tuple i64 str str)
+  (vec rc out (cat "wine: Unhandled page fault on execute access to 00007FF" a " at address 00007FF" b
+                   " (thread 0158), starting debugger...\n" more)))
+
+;; The rules that accept something must refuse everything close to it. A comparator that waved a
+;; flipped byte through would make every parity check above meaningless.
+(def- check-controls ((st (list i64)) (rig Rig)) -> (list i64) (!io !fs-ro !try)
+  (let* ((b (slurp (obj rig "stock-o2-lin.obj")))
+         (st1 (check st "one flipped byte in an object is rejected"
+                (and (same-obj-p b b) (not (same-obj-p b (flipped b)))
+                     (not (equal (sha256 b) (sha256 (flipped b))))
+                     (not (same-obj-p b (sub b 0 (fx- (len b) 1)))) (not (same-obj-p b (cat b "x")))
+                     (not (same-obj-p "" "")) (not (same-obj-p b ""))) "same-obj-p")))
+    (check st1 "only a silent crash of Wine at a start is run again"
+      (and (start-crash-p (crash 5 "" "6DC4A4000" "6DC4A4000" ""))
+           (not (start-crash-p (crash 5 "" "6DC4A4000" "6DC4A4008" "")))
+           (not (start-crash-p (crash 5 "x" "6DC4A4000" "6DC4A4000" "")))
+           (not (start-crash-p (crash 1 "" "6DC4A4000" "6DC4A4000" "")))
+           (not (start-crash-p (crash 5 "" "6DC4A4000" "6DC4A4000" "more\n")))
+           (not (start-crash-p (vec 5 "" "")))) "start-crash-p")))
+
+;;; Setup ------------------------------------------------------------------------------------------------------
+
+;; Absolute path of a program given as a path or a bare name, or "".
+(def- program ((name str)) -> str (!fs-ro !exec)
+  (if (equal name "") ""
+    (let ((p (if (s/contains name "/") (or (sh/abs-path name) name) (or (sh/which name) ""))))
+      (if (sh/exec-p p) p ""))))
+
+;; The explicit wineserver takes precedence over autodetection.
+(def- find-server ((wine str)) -> str (!fs-ro !exec)
+  (let ((given (env-or "WINESERVER" "")))
+    (cond
+      ((not (equal given "")) (program given))
+      ((equal wine "") "")
+      (t (let ((beside (cat (sh/dirname (or (sh/realpath wine) wine)) "/wineserver")))
+           (if (sh/exec-p beside) beside (program "wineserver")))))))
+
+;; Import libraries an lld link needs, actor programs included.
+(def- link-libs () -> (list str)
+  (list "kernel32.lib" "ws2_32.lib" "bcrypt.lib" "synchronization.lib"))
+
+;; Check that each required import library is a file.
+(def- libs-p ((dir str) (names (list str))) -> bool !fs-ro
+  (or (null names) (and (not (equal dir "")) (sh/file-p (cat dir "/" (car names))) (libs-p dir (cdr names)))))
+
+;; Check the layout of either package override. The selected package also gets --check-package.
+(def- package-layout-p ((dir str)) -> bool !fs-ro
+  (and (sh/dir-p (cat dir "/lib")) (sh/file-p (cat dir "/bin/alien.exe"))
+       (sh/file-p (cat dir "/bin/alien-compiler.exe"))))
+
+;; Explicit overrides must be valid even when another tool or route takes precedence.
+(def- check-overrides ((st (list i64)) (names (list str))) -> (list i64) (!io !fs-ro !exec)
+  (if (null names) st
+    (let* ((name (car names)) (value (env-or name ""))
+           (why (cond ((equal value "") "")
+                      ((equal name "ALIEN_WIN_LIBS")
+                       (if (libs-p value (link-libs)) "" (cat "a directory containing " (string-join (link-libs) ", "))))
+                      ((or (equal name "ALIEN_WINDOWS_HOST_DIR") (equal name "ALIEN_WINDOWS_HOST"))
+                       (if (package-layout-p value) "" "an installed Windows host package directory"))
+                      ((equal (program value) "") "an executable")
+                      (t "")))
+           (st1 (if (equal why "") st (check st (cat name " must name " why) nil value))))
+      (check-overrides st1 (cdr names)))))
+
+;; How to link, or nil when neither route is complete.
+(def- find-link () -> (list str) (!fs-ro !exec)
+  (let* ((script (program (env-or "WIN64_LINK" "")))
+         (given (env-or "ALIEN_LLD_LINK" ""))
+         (lld (if (equal given "")
+                (let ((p (program "lld-link"))) (if (equal p "") (program "lld") p))
+                (program given)))
+         (libs (let ((d (env-or "ALIEN_WIN_LIBS" ""))) (if (equal d "") "" (or (sh/abs-path d) d)))))
+    (cond ((not (equal script "")) (list "script" script))
+          ((and (not (equal lld "")) (libs-p libs (link-libs)))
+           (list "lld" lld libs))
+          (t nil))))
+
+;; A timeout that really runs its command and passes the status through, or "".
+(def- find-timeout () -> str (!fs-ro !exec)
+  (let* ((p (let ((x (program "/usr/bin/timeout"))) (if (equal x "") (program "timeout") x)))
+         (r (if (equal p "") (vec 0 "" "") (sh/exec-cmd (list p "-k" "10" "60" "/bin/sh" "-c" "printf probe; exit 37") ""))))
+    (if (and (fx= (at r 0) 37) (equal (at r 1) "probe")) p "")))
+
+;; Report which prerequisites block the Windows compiler itself.
+(def- missing-windows ((rig Rig) (has-package bool)) -> (list str)
+  (append (if (equal (rig-wine rig) "") (list "wine (set ALIEN_WINE)") nil)
+          (if (and (not (equal (rig-wine rig) "")) (equal (rig-server rig) ""))
+            (list "wineserver of this Wine (set WINESERVER)") nil)
+          (if has-package nil (list (cat "a Windows host package at " (rig-pkg rig)
+                                         " (make windows-host, or set ALIEN_WINDOWS_HOST_DIR)")))))
+
+;; Verify package provenance and integrity using the same packager that produced it.
+(def- check-package ((st (list i64)) (rig Rig)) -> (list i64) (!io !fs-ro !exec)
+  (let* ((pkg (rig-pkg rig)) (repo (rig-repo rig))
+         (lld (program (env-or "ALIEN_LLD_LINK" ""))) (libs (env-or "ALIEN_WIN_LIBS" ""))
+         (out (sh/dirname pkg))
+         (r (if (equal (sh/basename pkg) "alien")
+              (run-command rig repo "60"
+                (list (cons "ALIEN_LLD_LINK" lld) (cons "ALIEN_WIN_LIBS" (or (sh/abs-path libs) libs)))
+                (list (cat repo "/build/alien-run") "--lib-dir" (cat repo "/lib")
+                      (cat repo "/tools/scripts/prepare_windows_host.aln") "--" "--out" out "--check-package"))
+              (vec 1 "" (cat "expected the packager's alien directory, got " pkg)))))
+    (check st "the Windows host package passes --check-package"
+      (fx= (at r 0) 0) (cat (out-of r) "\nPackage: " pkg "\nRebuild it with make windows-host."))))
+
+;; Create and populate the workspace independently of Wine.
+(def- prepare-linux ((rig Rig)) -> str (!fs !fs-ro !exec)
+  (if (not (and (sh/mkdir-p (cat (rig-work rig) "/tmp")) (sh/mkdir-p (cat (rig-work rig) "/out"))))
+    (cat "cannot create workspace under " (rig-tmp rig))
+    (let ((e1 (copy-fixtures rig (cat (rig-work rig) "/src") nil (fixture-files)))
+          (e2 (copy-fixtures rig (cat (rig-work rig) "/crlf") t (fixture-files))))
+      (if (not (and (equal e1 "") (equal e2 ""))) (cat e1 e2) (progn (write-bundle rig) "")))))
+
+;; Wine sets TEMP and TMP itself. Configure the private prefix so GetTempPath uses the checked TMPDIR.
+(def- set-windows-temp ((rig Rig) (name str)) (!io !fs-ro !exec !try)
+  (on-windows rig "20" (list "reg" "add" "HKCU\\Environment" "/v" name "/t" "REG_SZ" "/d" "T:\\tmp" "/f")))
+
+;; Bootstrap the private prefix and make the fixture tree and package available as drives.
+(def- prepare-windows ((rig Rig)) -> str (!io !fs-ro !exec !try)
+  (let* ((prefix (wine-prefix rig))
+         (made (sh/exec-cmd (list "mkdir" "-m" "700" "--" prefix) "")))
+    (if (not (fx= (at made 0) 0)) (cat "cannot create Wine prefix: " (out-of made))
+      (let ((boot (on-windows rig "90" (list "cmd" "/c" "exit 0"))))
+        (if (not (fx= (at boot 0) 0)) (cat "Wine does not start: " (out-of boot))
+          (let ((t1 (sh/exec-cmd (list "ln" "-s" "--" (rig-work rig) (cat prefix "/dosdevices/t:")) ""))
+                (p1 (sh/exec-cmd (list "ln" "-s" "--" (rig-pkg rig) (cat prefix "/dosdevices/p:")) "")))
+            (if (not (and (fx= (at t1 0) 0) (fx= (at p1 0) 0)))
+              (cat "cannot map drives: " (out-of t1) (out-of p1))
+              (let ((temp (set-windows-temp rig "TEMP")) (tmp (set-windows-temp rig "TMP")))
+                (if (and (fx= (at temp 0) 0) (fx= (at tmp 0) 0)) ""
+                  (cat "cannot set the Windows temporary directory: " (out-of temp) (out-of tmp)))))))))))
+
+;; Compare compiler results and exercise the closed contract even when linking is unavailable.
+(def- check-windows ((st (list i64)) (rig Rig)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((e (prepare-windows rig))
+         (st1 (check st "Wine starts and the drives map" (equal e "") e)))
+    (if (not (equal e "")) st1
+      (let* ((a (check-matrix st1 rig (programs))) (b (check-crlf a rig)) (c (check-shadow b rig))
+             (d (check-direct c rig)) (f (check-repeat d rig)) (g (check-refusals f rig (refusals) 1)))
+        (if (pairp (rig-link rig)) (check-runs g rig)
+          (tally3-skip-reason g "win64_host_compiler_emit_parity"
+            "linked runs need WIN64_LINK, or ALIEN_LLD_LINK with ALIEN_WIN_LIBS"))))))
+
+;; Always build the Linux references, then run the Windows checks that this host supports.
+(def- check-all ((rig Rig)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((e (prepare-linux rig)) (st (check (list 0 0 0) "the fixtures and raw bundle are ready" (equal e "") e)))
+    (if (not (equal e "")) st
+      (let* ((a (check-linux-matrix st rig (programs))) (b (check-linux-fixtures a rig))
+             (c (check-linux-direct (check-linux-direct b rig "-O1" "direct-lin-o1.obj") rig "-O2" "direct-lin.obj"))
+             (d (check-controls (check-linux-surface c rig) rig))
+             (has-package (not (null (sys-lstat (rig-pkg rig)))))
+             (checked (if has-package (check-package d rig) d))
+             (parts (missing-windows rig has-package)))
+        (cond ((pairp parts) (skip-all checked parts))
+              ((fx> (nth 1 checked) 0) checked)
+              (t (check-windows checked rig)))))))
+
+;; Wait synchronously before removing the private prefix. A failed wait keeps it for inspection.
+(def- stop-prefix-script () -> str
+  (cat "stop_prefix() {\n"
+       "  [ -d \"$prefix\" ] || return 0\n"
+       "  export WINEPREFIX=\"$prefix\" WINESERVER=\"$server\" TMPDIR=\"$dir/t/tmp\"\n"
+       "  \"$timer\" -k 5 20 \"$server\" -k </dev/null >/dev/null 2>&1; k=$?\n"
+       "  \"$timer\" -k 5 20 \"$server\" -w </dev/null >/dev/null 2>&1; w=$?\n"
+       "  case \"$k $w\" in '0 0' | '1 0') rm -rf -- \"$prefix\" && [ ! -e \"$prefix\" ] && return 0 ;; esac\n"
+       "  echo \"preserved Wine prefix $prefix: wineserver -k rc=$k, -w rc=$w\"; return 1\n"
+       "}\n"))
+
+;; This session outlives the suite and its launcher. A 390s run limit leaves time for shutdown
+;; under the supervisor's outer 480s deadline, including time for marked timeouts to exit.
+;; On launcher death, also remove its --no-cache directory when it contains this suite's binary.
+(def- supervisor-script () -> str
+  (cat "trap '' HUP INT TERM PIPE\n"
+       "unset ALIEN_PARITY_DIR\n"
+       "suite=$1 parent=$2 dir=$3 prefix=$4 server=$5 timer=$6\n"
+       (stop-prefix-script)
+       "field() { v=$(sed -n \"s/^$2:[[:space:]]*\\([^[:space:]]*\\).*/\\1/p\" \"/proc/$1/status\"); } 2>/dev/null\n"
+       "alive() { field \"$1\" State; case $v in '' | [ZXx]*) return 1 ;; esac; }\n"
+       "called() { field \"$suite\" PPid; [ \"$v\" = \"$parent\" ] && alive \"$parent\"; }\n"
+       "say() { if alive \"$parent\"; then printf '%s\\n' \"$1\" >&2 || printf '%s\\n' \"$1\" >&3;\n"
+       "  else printf '%s\\n' \"$1\" >&3 || printf '%s\\n' \"$1\" >&2; fi; }\n"
+       "start=$(date +%s); deadline=$((start+390))\n"
+       "watch() { while alive \"$suite\" && [ -d \"$dir\" ] && [ ! -e \"$1\" ]; do\n"
+       "  if ! called; then kill -KILL \"$suite\" 2>/dev/null;\n"
+       "  elif [ \"$(date +%s)\" -ge \"$deadline\" ]; then\n"
+       "    say '[FAIL] win64_host_compiler_emit_parity: suite exceeded the 390s run limit'; kill -KILL \"$suite\" 2>/dev/null; fi\n"
+       "  sleep 0.2; done; }\n"
+       "ours() { for e in $(grep -lszxF \"ALIEN_PARITY_DIR=$dir\" /proc/[0-9]*/environ 2>/dev/null); do\n"
+       "  p=${e#/proc/}; p=${p%/environ}; case $(cat \"/proc/$p/comm\" 2>/dev/null) in sh | timeout | gtimeout) echo \"$p\" ;; esac\n"
+       "  done; }\n"
+       "launcher_tmp=; case $(readlink \"/proc/$parent/exe\" 2>/dev/null) in */alien-run)\n"
+       "  script=$(readlink \"/proc/$suite/exe\" 2>/dev/null); case $script in \"${dir%/*}\"/alien-run.??????/script) launcher_tmp=\"${script%/*}\" ;; esac ;; esac\n"
+       "called && echo watching\nexec >/dev/null\n"
+       "watch \"$dir/stop\"\n"
+       "if alive \"$suite\" && [ -e \"$dir/stop\" ]; then\n"
+       "  why=$(stop_prefix); [ -z \"$why\" ] || say \"$why\"\n"
+       "  printf '%s' \"$why\" >\"$dir/stopping\"; mv -- \"$dir/stopping\" \"$dir/stopped\"; watch '';\n"
+       "else\n"
+       "  n=0; while [ $n -lt 50 ]; do p=$(ours); [ -n \"$p\" ] || break;\n"
+       "    kill -TERM $p 2>/dev/null; sleep 0.2; n=$((n+1)); done\n"
+       "  p=$(ours); for pid in $p; do /bin/kill -KILL -- \"-$pid\" \"$pid\" 2>/dev/null; done\n"
+       "  why=$(stop_prefix); [ -z \"$why\" ] || say \"$why\"\n"
+       "fi\n"
+       "[ -z \"$launcher_tmp\" ] || alive \"$parent\" || rm -rf -- \"$launcher_tmp\"\n"
+       "[ ! -d \"$dir\" ] || rm -rf -- \"$dir\"\n"))
+
+;; Read the launcher's PID when /proc is available.
+(def- parent-pid () -> str (!fs-ro !try)
+  (let* ((text (sh/read-file-or "/proc/self/status" "")) (i (s/index-of text "\nPPid:")))
+    (if (fx< i 0) "" (car (s/split-ws (sub text (fx+ i 6) (len text)))))))
+
+;; The launcher can pass the canonical script path or one relative to its cwd.
+(def- script-arg-p ((args (list str)) (cwd str) (script str)) -> bool !exec
+  (and (pairp args)
+       (or (equal (car args) script) (equal (sh/realpath-existing (sh/path-join cwd (car args))) script)
+           (script-arg-p (cdr args) cwd script))))
+
+;; Require a live parent and, for script launches, confirm it names this suite.
+(def- suite-parent-p ((caller str)) -> bool (!fs-ro !exec !try)
+  (let* ((proc (cat "/proc/" caller)) (script (env-or "ALIEN_SCRIPT_PATH" ""))
+         (status (sh/read-file-or (cat proc "/status") "")) (state (s/index-of status "\nState:\t")))
+    (and (not (equal caller "1")) (fx>= state 0) (null (member (byte status (fx+ state 8)) (list 90 88 120)))
+         (or (not (equal (sh/basename script) "win64_host_compiler_emit_parity_test.aln"))
+             (script-arg-p (s/split-char (sh/read-file-or (cat proc "/cmdline") "") 0) (cat proc "/cwd") script)))))
+
+;; Start a supervisor outside the suite's session and wait until it has seen its parent.
+(def- start-supervisor ((caller str) (rig Rig) (setsid str)) !exec
+  (sh/exec-cmd
+    (list "/bin/sh" "-c"
+      (cat "unset ALIEN_PARITY_DIR; { exec 3>/dev/null 4>/dev/null; command exec 5<>\"/proc/$PPID/fd/2\" && exec 3>>/proc/self/fd/5; "
+           "command exec 5<>\"/proc/$2/fd/2\" && exec 4>>/proc/self/fd/5; exec 5>&-; } 2>/dev/null; "
+           "script=$1; suite=$PPID; shift; timer=$5; session=$6; "
+           "{ \"$session\" \"$timer\" -k 5 480 /bin/sh -c \"$script\" sh \"$suite\" \"$1\" \"$2\" \"$3\" \"$4\" \"$timer\" "
+           "</dev/null 2>&3 3>&4 4>&- & } | read -r _")
+      "sh" (supervisor-script) caller (rig-tmp rig) (wine-prefix rig) (rig-server rig) (rig-timeout rig) setsid) ""))
+
+;; Ask the supervisor to stop Wine and wait for its answer.
+(def- stop-wine ((rig Rig)) -> str !exec
+  (let ((r (sh/exec-cmd (list "/bin/sh" "-c"
+             "echo stop >\"$1/stop\" || exit 1; n=0; until [ -e \"$1/stopped\" ] || [ $n -ge 270 ]; do sleep 0.2; n=$((n+1)); done; cat \"$1/stopped\""
+             "sh" (rig-tmp rig)) "")))
+    (if (fx= (at r 0) 0) (at r 1) (cat "cleanup supervisor did not respond for " (wine-prefix rig) ": " (out-of r)))))
+
+;; Any entry in the dedicated TMPDIR is a leak. The driver also stages publication next to its output.
+(def- leftovers ((rig Rig)) -> str !exec
+  (let* ((r (sh/exec-cmd (list "find" (cat (rig-work rig) "/tmp") "-mindepth" "1" "-print") ""))
+         (side (sh/exec-cmd (list "find" (cat (rig-work rig) "/out") "-name" ".alien-*" "-print") "")))
+    (if (and (fx= (at r 0) 0) (fx= (at side 0) 0))
+      (cat (at r 1) (at side 1))
+      (cat "find failed: " (out-of r) (out-of side)))))
+
+;; Keep cleanup failures in the tally and verify both scratch paths after removal.
+(def- run-in ((rig Rig) (caller str) (setsid str)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((dir (rig-tmp rig)) (prefix (wine-prefix rig))
+         (prefix-free (null (sys-lstat prefix)))
+         (start (cond ((not prefix-free) (vec 1 "" (cat "scratch sibling already exists: " prefix)))
+                      ((equal setsid "") (vec 1 "" "setsid not found"))
+                      (t (start-supervisor caller rig setsid))))
+         (ready (fx= (at start 0) 0))
+         (run (if ready (xa-try (lambda () -> (list i64) (check-all rig))) nil))
+         (st (cond ((not ready) (check (list 0 0 0) "start cleanup supervisor" nil (out-of start)))
+                   ((eq (at run 0) 'ok) (at run 1))
+                   (t (check (list 0 0 0) "run the parity checks" nil (str (at run 1))))))
+         (had-prefix (not (null (sys-lstat prefix))))
+         (why (if ready (stop-wine rig) ""))
+         (w (if (or had-prefix (not (equal why "")))
+              (check st "the private Wine prefix is removed after its server stops"
+                (and (equal why "") (null (sys-lstat prefix)))
+                (if (equal why "") (cat "Wine prefix remains at " prefix) why))
+              st))
+         (left (if ready (leftovers rig) ""))
+         (_ (sh/rm-rf dir)))
+    (check w "scratch is removed and the child TMPDIR had no leftovers"
+      (and (equal left "") (null (sys-lstat dir))) (cat dir "\n" left))))
+
+;; Print the totals and choose the status.
+(def- finish ((st (list i64)) (fatal bool)) -> i64 !io
+  (let ((bad (or (fx> (nth 1 st) 0) (and fatal (fx> (nth 2 st) 0)))))
+    (print (cat (cond (bad "FAILED") ((fx> (nth 2 st) 0) "PASSED-WITH-SKIPS") (t "PASSED"))
+                " win64_host_compiler_emit_parity_test PASS=" (str (nth 0 st))
+                " FAIL=" (str (nth 1 st)) " SKIP=" (str (nth 2 st))))
+    (if bad 1 0)))
+
+;; One skip per missing part.
+(def- skip-all ((st (list i64)) (parts (list str))) -> (list i64) !io
+  (if (null parts) st (skip-all (tally3-skip-reason st "win64_host_compiler_emit_parity" (car parts)) (cdr parts))))
+
+;; Whether a missing prerequisite is a failure. Exactly CI=true marks a hosted runner, which has
+;; neither Wine nor a Windows package and still sets ALIEN_NO_SKIP=1 for every suite. A flag always counts.
+(def- fatal-p ((flag bool) (no-skip str) (ci str)) -> bool
+  (or flag (and (not (equal ci "true"))
+                (or (null (member no-skip (list "" "0"))) (null (member ci (list "" "0" "false")))))))
+
+;; First argument that is not --no-skip, or nil.
+(def- unknown-flag ((args (list str))) -> (? str)
+  (cond ((null args) nil) ((equal (car args) "--no-skip") (unknown-flag (cdr args))) (t (car args))))
+
+;; Read PPid before resolving tools so a script orphaned at launch cannot start work.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((caller (parent-pid)))
+    (if (suite-parent-p caller) (run-suite caller)
+      (progn (print-err "[FAIL] win64_host_compiler_emit_parity: no matching live parent at suite entry") 1))))
+
+;; Handle arguments and overrides before running the checks.
+(def- run-suite ((caller str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((av (cdr (sys-argv))) (args (if (and (pairp av) (equal (car av) "--")) (cdr av) av))
+         (bad (unknown-flag args))
+         (fatal (fatal-p (not (null (member "--no-skip" args))) (env-or "ALIEN_NO_SKIP" "") (env-or "CI" ""))))
+    (if (stringp bad)
+      (progn (print-err (cat "win64_host_compiler_emit_parity_test: unknown argument: " bad " (expected --no-skip)")) 2)
+      (let* ((st (check-overrides (list 0 0 0) (list "WIN64_LINK" "ALIEN_LLD_LINK" "WINESERVER" "ALIEN_WINE" "WINE"
+                                                   "ALIEN_WIN_LIBS" "ALIEN_WINDOWS_HOST_DIR" "ALIEN_WINDOWS_HOST")))
+             (timer (if (fx> (nth 1 st) 0) "" (find-timeout))))
+        (cond
+          ((fx> (nth 1 st) 0) (finish st fatal))
+          ((equal timer "") (finish (check st "a working timeout program is available" nil "install coreutils") fatal))
+          (t
+           (let* ((repo (or (sh/abs-path (env-or "ALIEN_REPO" (or (sh/cwd) "."))) "."))
+                  (wine (program (env-or "ALIEN_WINE" (env-or "WINE" "wine"))))
+                  (given (env-or "ALIEN_WINDOWS_HOST_DIR" (env-or "ALIEN_WINDOWS_HOST" (cat repo "/build/windows-host/alien"))))
+                  (pkg (or (sh/realpath given) (sh/abs-path given) given))
+                  (dir (sh/mktemp-dir "alien-win64-host-compiler")))
+             (if (null dir) (finish (check st "create a scratch directory under TMPDIR" nil (env-or "TMPDIR" "/tmp")) fatal)
+               (let* ((tmp (or (sh/realpath dir) (sh/abs-path dir) dir))
+                      (rig (make-rig repo tmp (cat tmp "/t") wine (find-server wine) pkg timer (find-link))))
+                 (finish (run-in rig caller (program "setsid")) fatal))))))))))

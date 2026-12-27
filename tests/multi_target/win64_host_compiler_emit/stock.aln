@@ -1,0 +1,13 @@
+;;; tests/multi_target/win64_host_compiler_emit/stock.aln -- multi-module stock program
+(import hce_left :as l)
+(import hce_right :as r)
+(import hce_data :as d)
+
+;; Sum a list without overflow.
+(def- sum ((xs (list i64)) (acc i64)) -> i64 (if (null xs) acc (sum (cdr xs) (fx+ acc (car xs)))))
+
+;; Print every module's contribution and return a distinctive status.
+(def xa-cli-main () -> i64 (!io !try)
+  (print (cat "stock:" (str (l/left-value)) ":" (r/right-text) ":" (str (sum (r/scores) 0)) ":"
+              (d/describe) ":" (str (funcall (d/total-adder 99) 7)) ":" (d/guarded)))
+  7)

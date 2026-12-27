@@ -1,0 +1,2 @@
+;;; tests/multi_target/win64_host_compiler_emit/second/hce_pick.aln -- shadowed module, second root
+(module hce_pick (export who) (def who () -> str "second-root"))

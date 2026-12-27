@@ -1,0 +1,8 @@
+;;; tests/multi_target/win64_host_compiler_emit/ffi.aln -- Win32 import plus a library module
+(import hce_base :as b)
+(extern-c hce-pid "GetCurrentProcessId" () -> u32)
+
+;; The pid itself varies, so only its presence is printed.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (print (cat "ffi:" (if (fx> (hce-pid) 0) "live" "dead") ":" (str (b/mix 19 23))))
+  5)
