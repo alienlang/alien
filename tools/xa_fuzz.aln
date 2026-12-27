@@ -2511,6 +2511,7 @@
     (print "  --keep-workspace      Preserve temporary workspace directory on failure (also ALIEN_FUZZ_KEEP_WORK=1)")
     (print "  --self-test           Run deterministic curated + random + batch JIT fuzz suite")
     (print "  --help, -h            Show this help message")
+    (print "At least one curated, random, or JIT batch case is required.")
     0))
 
 ;; Default helper binaries are siblings of this executable (kernel view via /proc, symlinks
@@ -2787,6 +2788,8 @@
                  (air-eval-bin (get cfg0 "air-eval"))
                  (jobs (get cfg0 "jobs")))
             (cond
+              ((and (not self-test) (fx= count 0) (fx= jit-n 0))
+               (progn (print "alien-fuzz: error: no fuzz cases requested") 2))
               (exp-lean-bin-bad
                (progn (print (cat "alien-fuzz: --lean-bin not executable: " exp-lean-bin)) 1))
               (exp-lean-tool-bad
