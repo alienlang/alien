@@ -29,6 +29,11 @@
   (def- native-hkdf-expand-32 ((prk sl/SealKey) (info str)) -> sl/SealKey
     (sl/make-sealkey (secret-slot-hkdf-expand 1 (slot32 prk) info 32) no-box))
 
+  ;; Run use with a 32-byte subkey of prk for info, and wipe the subkey however use ends.
+  (def- native-use-key ((prk sl/SealKey) (info str) (use (fn (sl/SealKey) sl/KeyUse))) -> sl/KeyUse
+    (let ((id (secret-slot-hkdf-expand 1 (slot32 prk) info 32)))
+      (unwind-protect (funcall use (sl/make-sealkey id no-box)) (secret-slot-wipe! id))))
+
   ;; ChaCha20-Poly1305 (alg 3) AEAD seal directly from SecretSlot.
   (def- native-aead-seal ((k sl/SealKey) (nonce str) (aad str) (pt str)) -> str
     (secret-slot-aead-seal 3 (sl/sealkey-id k) nonce aad pt))
@@ -51,4 +56,4 @@
   ;; Construct the native SecretSlot-backed SealBackend vtable.
   (def seal-backend-native () -> sl/SealBackend
     (sl/make-sealbackend native-from-bytes native-hkdf-expand-32 native-aead-seal native-aead-open
-                         native-ct-eq native-wipe! native-live-p sl/new-ring-guarded)))
+                         native-ct-eq native-wipe! native-live-p sl/new-ring-guarded native-use-key)))

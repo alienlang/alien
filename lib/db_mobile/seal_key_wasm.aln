@@ -49,6 +49,10 @@
   (def- wasm-hkdf-expand-32 ((prk sl/SealKey) (info str)) -> sl/SealKey
     (wrap-key (wasm-hmac-ct (key32 prk) (cat info (bytes-byte 1)))))
 
+  ;; Run use with a 32-byte subkey of prk for info. There is nothing to wipe: see wasm-wipe!.
+  (def- wasm-use-key ((prk sl/SealKey) (info str) (use (fn (sl/SealKey) sl/KeyUse))) -> sl/KeyUse
+    (funcall use (wasm-hkdf-expand-32 prk info)))
+
   ;; ChaCha20-Poly1305 AEAD seal using direct runtime primitive.
   (def- wasm-aead-seal ((k sl/SealKey) (nonce str) (aad str) (pt str)) -> str
     (bytes-chacha20-poly1305-seal (key32 k) nonce aad pt))
@@ -72,7 +76,7 @@
   ;; Construct the Wasm32 Option 6A SealBackend vtable (minimal size; does not erase key bytes).
   (def seal-backend-wasm () -> sl/SealBackend
     (sl/make-sealbackend wasm-from-bytes wasm-hkdf-expand-32 wasm-aead-seal wasm-aead-open
-                         wasm-ct-eq wasm-wipe! wasm-live-p sl/new-ring-plain))
+                         wasm-ct-eq wasm-wipe! wasm-live-p sl/new-ring-plain wasm-use-key))
 
   ;; Empty closure for Option 6B SecretSlot handles (key bytes live strictly in SecretSlot, never on GC heap).
   (def- no-box-6b () -> str "")
@@ -95,6 +99,12 @@
   (def- wasm6b-hkdf-expand-32 ((prk sl/SealKey) (info str)) -> sl/SealKey
     (sl/make-sealkey (secret-slot-hkdf-expand 1 (slot32-6b prk) info 32) no-box-6b))
 
+  ;; Run use with a 32-byte subkey of prk for info, then wipe the subkey. It stays when use raises, as said below.
+  (def- wasm6b-use-key ((prk sl/SealKey) (info str) (use (fn (sl/SealKey) sl/KeyUse))) -> sl/KeyUse
+    (let* ((k (wasm6b-hkdf-expand-32 prk info)) (r (funcall use k)))
+      (secret-slot-wipe! (sl/sealkey-id k))
+      r))
+
   ;; Option 6B Wasm32 ChaCha20-Poly1305 AEAD seal directly from SecretSlot.
   (def- wasm6b-aead-seal ((k sl/SealKey) (nonce str) (aad str) (pt str)) -> str
     (secret-slot-aead-seal 3 (sl/sealkey-id k) nonce aad pt))
@@ -113,8 +123,9 @@
       (if (fx> id 0) (secret-slot-wipe! id) nil)))
 
   ;; Construct the Wasm32 Option 6B SealBackend vtable (explicit in-Worker zeroization via SecretSlot).
-  ;; Keys derived before the SecretSlot table filled up stay live until the host resets the instance, as it must after a
-  ;; trap: new-ring-guarded in a --wasm-no-eh module would make uncaught errors return 0 to the host instead of trapping.
+  ;; Keys derived before the SecretSlot table filled up, or before another error, stay live until the host resets the
+  ;; instance, as it must after a trap: new-ring-guarded in a --wasm-no-eh module would make uncaught errors return 0 to
+  ;; the host instead of trapping.
   (def seal-backend-wasm-6b () -> sl/SealBackend
     (sl/make-sealbackend wasm6b-from-bytes wasm6b-hkdf-expand-32 wasm6b-aead-seal wasm6b-aead-open
-                         wasm6b-ct-eq wasm6b-wipe! wasm6b-live-p sl/new-ring-plain)))
+                         wasm6b-ct-eq wasm6b-wipe! wasm6b-live-p sl/new-ring-plain wasm6b-use-key)))
