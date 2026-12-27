@@ -602,7 +602,7 @@
     "             (scfg (samp/make-samplingconfig 0.0 0 1.0 0.0 1.0 0.0 0.0 1 nil nil))\n"
     "             (req (eng/make-inferrequest 1 p64 \"\" scfg nil 128 1 0 'prefill nil (map) 0 0 nil 'none 1 0))\n"
     "             (mcfg (mdl/make-infermodelconfig 'llama 1 1 1 16 16 32 64 256 1e-5 10000.0 1 '(2) nil))\n"
-    "             (e0 (eng/make-inferenginerep sess mcfg pg0 nil nil nil nil (put (map) 1 req) nil 2 2 8 32 8 nil (vec nil (map) (map))))\n"
+    "             (e0 (eng/make-inferenginerep sess mcfg pg0 nil nil nil nil (put (map) 1 req) nil 2 2 8 32 8 nil (vec nil (map) (map) 0)))\n"
     "             (got (run-prefill-chunks e0 1 1 0 8 nil))\n"
     "             (skip-dec (eng/batch-skips-logits-p e0 '(1) '(decode) (list (cons 1 1))))\n"
     "             (skip-pre (eng/batch-skips-logits-p e0 '(1) '(prefill) (list (cons 1 8))))\n"
