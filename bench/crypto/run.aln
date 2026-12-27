@@ -52,6 +52,11 @@
   (let ((k (string-find raw " cpus=" 0)))
     (and (fx>= k 0) (equal (s/trim (sub raw (fx+ k 6) (len raw))) cpu))))
 
+;; True iff cpu is one plain CPU number. A list or range such as 0-3 would let a process move between CPUs and still match.
+(def- one-cpu-p ((cpu str)) -> bool
+  (let ((n (s/parse-uint cpu)))
+    (and (not (null n)) (equal (str n) cpu))))
+
 ;; Parse the positive millisecond f64 at the start of an arm's "<ms> cpus=<list>" output.
 (def- parse-ms ((raw str)) -> f64
   (let ((v (car (parse-lisp raw))))
@@ -422,7 +427,8 @@
              (taskset (sh/which "taskset"))
              (uptime (sh/which "uptime")))
         (cond
-          ((fx= (len cpu) 0) (usage))
+          ((not (one-cpu-p cpu))
+           (progn (print (cat "error: <cpu-pin> must be one CPU number, got " cpu)) (usage)))
           ((not (or (sh/dir-p dir) (sh/mkdir-p dir)))
            (progn (print (cat "error: cannot create scratch dir " dir)) 2))
           ((or (null taskset) (null uptime))

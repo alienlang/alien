@@ -51,7 +51,23 @@
     ((equal w "noise_xx_aesgcm_10m") 20)
     (t (error (cat "tls_arm: unknown workload " w)))))
 
-;; Build self-signed Ed25519 X.509v3 certificate valid for [1700000000, 1900000000].
+;; Build a server certificate for srv-seed signed by a separate root: (leaf-der . root-der). The client gets only the leaf in
+;; the handshake and holds the root, so it verifies one certificate signature, as the OpenSSL arm does.
+(def- mk-ca-leaf ((ca-seed str) (srv-seed str) (cn str)) -> (pair str str)
+  (let* ((ca-key (x509/PrivEd25519 ca-seed (ok! (c/ed25519-public-key ca-seed))))
+         (ca-name (list (cons "CN" "Bench Root")))
+         (root (ok! (x509/x509-build-self-signed
+                      (x509/make-certbuildspec 1 ca-name ca-name 1700000000 1900000000 t nil 0 (xext/ku-key-cert-sign)
+                                               nil nil nil nil nil nil nil nil nil)
+                      ca-key)))
+         (leaf (ok! (x509/x509-build-cert
+                      (x509/make-certbuildspec 7 (list (cons "CN" cn)) ca-name 1700000000 1900000000 nil nil 0
+                                               (xext/ku-digital-signature) (list (xext/oid-eku-server-auth)) (list cn)
+                                               nil nil nil nil nil nil nil)
+                      (xext/PkEd25519 (ok! (c/ed25519-public-key srv-seed))) ca-key))))
+    (cons leaf root)))
+
+;; Build self-signed Ed25519 X.509v3 certificate valid for [1700000000, 1900000000] (the mTLS client certificate).
 (def- mk-cert ((seed32 str) (cn str) (eku-oid str)) -> str
   (let* ((pub (ok! (c/ed25519-public-key seed32)))
          (spec (x509/make-certbuildspec
@@ -332,7 +348,8 @@
 ;; Setup fixtures once outside timing, optionally warm up `wu` rounds, then run `n` TLS 1.3 handshakes.
 (def- run-tls-hs ((wu i64) (n i64) (cipher i64) (kex-pol i64) (hrr-p bool) (mtls-p bool)) -> (pair str f64) !io
   (let* ((srv-seed (gen 32 37 1))
-         (srv-der (mk-cert srv-seed "bench.example" (xext/oid-eku-server-auth)))
+         (srv-pair (mk-ca-leaf (gen 32 29 4) srv-seed "bench.example"))
+         (srv-der (car srv-pair))
          (ed-key (ok! (c/ed25519-expand-key srv-seed)))
          (ck-key (gen 32 59 13))
          (cli-seed (gen 32 43 2))
@@ -343,7 +360,7 @@
                    (let ((sa (mk-ext 13 (cat (tc/bytes-u16-be 2) (tc/bytes-u16-be 2055)))))
                      (mk-hs 13 (cat (bytes-byte 0) (cat (tc/bytes-u16-be (len sa)) sa))))
                    ""))
-         (cfg (tls/make-sansiocfg 1 kex-pol "bench.example" "" (list srv-der) nil 100))
+         (cfg (tls/make-sansiocfg 1 kex-pol "bench.example" "" (list (cdr srv-pair)) nil 100))
          (seed0 (gen 32 53 7))
          (_wu (if (fx> wu 0)
                 (bench-tls-hs-loop 0 wu cipher kex-pol hrr-p cfg srv-der ed-key ck-key cred cli-roots cr-msg seed0 "" 0)
@@ -394,11 +411,12 @@
     (t (tvec-eq a b (fx+ i 1) n))))
 
 ;; Zero-allocation QUIC 1-RTT packet seal + open + optional HP mask loop over cached Qso1RttKeys.
-;; When `chk-p` is true (verify mode), asserts byte-for-byte round-trip plaintext equality on every packet.
+;; When `chk-p` is true (verify mode), asserts byte-for-byte round-trip plaintext equality on every packet. Each ciphertext is
+;; the next plaintext, so the returned last ciphertext, tag and mask depend on every packet.
 (def- quic-1rtt-loop ((i i64) (end i64) (ek qso/Qso1RttKeys) (hdr str) (sample str) (do-hp bool)
                       (pt !u8-vec) (ct !u8-vec) (bk !u8-vec) (plen i64) (last-hp str) (chk-p bool)) -> str
   (if (fx>= i end)
-    (cat (bytes-from-tvec ct 0 32) last-hp)
+    (cat (bytes-from-tvec ct 0 (fx+ plen 16)) last-hp)
     (let* (((ct1 !u8-vec) (qso/qso-epoch-seal-1rtt-into ct ek i hdr pt plen))
            (hp (if do-hp (qso/qso-epoch-hp-mask! ek t sample) ""))
            ((bk1 !u8-vec) (qso/qso-epoch-open-1rtt-into! bk ek i hdr ct1 (fx+ plen 16)))
@@ -433,10 +451,11 @@
     (cons (c/sha256-hex out) (f64/ (f64 (fx- t1 t0)) 1000000.0))))
 
 ;; Run Noise_XX_25519_AESGCM_SHA256 transport encrypt+decrypt (640 x 16 KiB frames per round) via zero-alloc FBIP NoiseSlotTransport.
+;; Returns the last ciphertext with its tag.
 (def- noise-aesgcm-chunks ((i i64) (chunks i64) (st ns/NoiseSlotTransport)
                            (pt &u8-vec) (ct !u8-vec) (bk !u8-vec) (plen i64) (chk-p bool)) -> (pair ns/NoiseSlotTransport str)
   (if (fx>= i chunks)
-    (cons st (bytes-from-tvec bk 0 plen))
+    (cons st (bytes-from-tvec ct 0 (fx+ plen 16)))
     (let* (((ct1 !u8-vec) (ns/noise-slot-encrypt-into ct st pt plen))
            (st1 (ns/noise-slot-next-send st))
            ((bk1 !u8-vec) (ns/noise-slot-decrypt-into! bk st1 ct1 (fx+ plen 16)))
@@ -490,7 +509,8 @@
         "tls13_rec_aes128gcm_16k" "tls13_rec_aes128gcm_1200b" "tls13_rec_aes256gcm_16k" "tls13_rec_chacha20_16k"
         "quic_1rtt_1200b" "quic_1rtt_16k" "noise_xx_aesgcm_10m"))
 
-;; Smoke-test every workload end-to-end (`vn` actual verified iterations) and print `<workload>/<vn>=<sha256>`.
+;; Smoke-test every workload end-to-end (`vn` actual verified iterations) and print
+;; `<workload>/<vn> of <timed iterations>=<sha256>`.
 (def- verify-loop ((ws (list str)) (acc (list str))) -> str !io
   (if (null ws)
     (string-join (reverse acc) "\n")
@@ -498,7 +518,7 @@
            (n (iters w))
            (vn (if (fx> n 50) 10 n))
            (res (run-workload w 0 vn t)))
-      (verify-loop (cdr ws) (cons (cat w "/" (str vn) "=" (car res)) acc)))))
+      (verify-loop (cdr ws) (cons (cat w "/" (str vn) " of " (str n) "=" (car res)) acc)))))
 
 ;; CPUs this process may use, read back from the kernel: some containers accept a taskset request and ignore it.
 (def- cpus () -> str !fs-ro

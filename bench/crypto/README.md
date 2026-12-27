@@ -94,7 +94,11 @@ With a new key for every operation:
 [`run_tls.aln`](run_tls.aln) compares 11 more workloads with OpenSSL only ([`tls_arm.aln`](tls_arm.aln), [`tls_baseline_openssl.c`](tls_baseline_openssl.c)):
 
 - **`tls13_client_*` (200 iterations):** the client side of a full handshake with an Ed25519 server certificate: X25519, `X25519MLKEM768`, X25519 after a HelloRetryRequest with a cookie, and `X25519MLKEM768` with a client certificate.
-  - **On the clock:** creating the connection, building and processing every client message, the checks of chain, host name, purpose, validity and signature, and releasing the connection.
+  - **On the clock:** creating the connection, building and processing every client message, all certificate checks and the signature of the server, and releasing the connection.
+  - **Certificates:** the server sends one certificate, signed by a separate root that the client holds. Both clients verify that signature, the host name, the purpose and the validity. The client certificate of `tls13_client_mtls_pq` is self-signed, and the server trusts it directly.
+  - **Not kept between handshakes by Alien:** its client parses the root certificate in every handshake, and in `tls13_client_mtls_pq` it also expands the key of the client certificate. OpenSSL loads both once.
+  - **ClientHello:** the messages of the two clients are not identical.
+  - **OpenSSL setting:** its middlebox compatibility mode is off, because Alien does not use one
   - **Off the clock:** the server. OpenSSL runs its own, and Alien a minimal one that exists only for the benchmark. Garbage that the Alien client leaves is sometimes collected while its server runs.
   - **Randomness:** OpenSSL generates its keys from its random generator, Alien from a given seed.
 - **`tls13_rec_*`:** encrypt a record, copy it once as a read from a socket does, decrypt it.
@@ -106,12 +110,16 @@ With a new key for every operation:
 ## Verification Invariants
 
 - **Bit-exact digest parity before any timing.** Each arm's `verify` action runs every workload at its timed iteration count and prints `<workload>/<iters>=<SHA-256 of final output>`. The runner takes Alien as the reference and fails closed on any digest, workload-name or iteration-count mismatch. Only an explicit `SKIP` is tolerated, and it is reported. All 20 workloads match OpenSSL, and 19 match Go: ChaCha20-Poly1305 is skipped.
+- **What `run_tls.aln` compares before timing.** Its `verify` action runs 10 iterations (20 for Noise) and checks every decrypted text. Both arms also print the iteration count of their timed run, and the runner compares it.
+  - **QUIC and Noise:** both arms use the same keys, nonces and plaintexts, and the runner compares a digest of the last ciphertext with its tag, and for `quic_1rtt_1200b` also the header protection mask.
+  - **TLS records:** the keys differ, because those of OpenSSL come from a handshake. Only the decrypted text is compared.
+  - **Handshakes:** the keys differ, so only the iteration counts are compared. Each client checks the server, and each server checks the client's Finished message.
 - **Three loops differ between `verify` and the timed run,** because the fast mode of the other library uses its own randomness: `p256_sign` in OpenSSL, and `mlkem768_encaps` with its `_new_key` form in Go. `verify` runs the mode with fixed randomness, and for ML-KEM in Go that is a test helper which loads the key again for every call.
 - **Known-answer anchor.** The `x25519_new_key` loop is the RFC 7748 1,000-iteration test. The first 32 bytes of its output are the published `684cf59b...532c51` value in every arm.
 - **Fail-closed loops.** AEAD opens, decapsulations and every signature verification are checked inside the timed loop. A rejection aborts the arm, so a broken verifier cannot be timed as fast.
-- **Setup in the timed region.** The timed region is one call of the workload function, after a 10% warmup call. It includes the one-time setup (inputs, loading the key, one reference signature or encapsulation) in every arm.
+- **Setup in the timed region (`run.aln`).** The timed region is one call of the workload function, after a 10% warmup call. It includes the one-time setup (inputs, loading the key, one reference signature or encapsulation) in every arm. In `run_tls.aln` the setup is outside the timed region.
 - **Interleaved.** Each round measures every workload on every arm, and the arm order rotates per workload and per round. Cells report the median over rounds, with the interquartile range as a percentage of the median time.
-- **Pinning is checked, not assumed.** Every timed process runs under `taskset -c <cpu-pin>` and then reads back from the kernel which CPUs it may use. Some containers accept the request and ignore it. The report then starts with `NOT PINNED`, and the JSON file has `"pinned": false`.
+- **Pinning is checked, not assumed.** `<cpu-pin>` must be one CPU number; a list or range is refused. Every timed process runs under `taskset -c <cpu-pin>` and then reads back from the kernel which CPUs it may use. Some containers accept the request and ignore it. The report then starts with `NOT PINNED`, and the JSON file has `"pinned": false`.
 - **OpenSSL is the installed library,** as its distribution built it. `-O3 -march=native` applies only to the small driver program around it.
 
 ## Baseline Measurements

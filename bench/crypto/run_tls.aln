@@ -36,6 +36,11 @@
   (let ((k (string-find raw " cpus=" 0)))
     (if (and (fx>= k 0) (equal (s/trim (sub raw (fx+ k 6) (len raw))) cpu)) 0.0 1.0)))
 
+;; True iff cpu is one plain CPU number. A list or range such as 0-3 would let a process move between CPUs and still match.
+(def- one-cpu-p ((cpu str)) -> bool
+  (let ((n (s/parse-uint cpu)))
+    (and (not (null n)) (equal (str n) cpu))))
+
 ;; Parse the positive f64 milliseconds at the start of an arm's "<ms> cpus=<list>" output.
 (def- parse-ms ((raw str)) -> f64
   (let ((v (car (parse-lisp raw))))
@@ -161,7 +166,7 @@
                   (if win " [#1 WIN]" " [GAP]")))
       (report-rows (cdr ws) s (if win (fx+ wins 1) wins)))))
 
-;; Parse `<workload>/<vn>=<hex>` verify lines into a map `workload -> "<vn>=<hex>"`.
+;; Parse `<workload>/<vn> of <timed>=<hex>` verify lines into a map `workload -> "<vn> of <timed>=<hex>"`.
 (def- parse-verify-lines ((lines (list str)) (m (map str str))) -> (map str str)
   (if (null lines)
     m
@@ -171,11 +176,14 @@
         (parse-verify-lines (cdr lines) (map-put m (sub ln 0 si) (sub ln (fx+ si 1) (len ln))))
         (parse-verify-lines (cdr lines) m)))))
 
-;; Workloads whose verify SHA-256 hashes a shared round-trip decrypted plaintext invariant across both arms.
+;; Workloads whose verify digest must be the same in both arms. For quic_1rtt_* and noise_* it covers the last ciphertext with its
+;; tag, because key, nonce and plaintext are the same. For tls13_rec_* it covers only the decrypted plaintext, because the keys
+;; of the OpenSSL arm come from its handshake. The tls13_client_* arms use different keys, so only their counts are compared.
 (def- shared-digest-p ((w str)) -> bool
-  (or (s/starts-with w "tls13_rec_") (equal w "noise_xx_aesgcm_10m")))
+  (not (s/starts-with w "tls13_client_")))
 
-;; Validate verify smoke-test output from both arms: identical smoke counts on all 11 rows + identical shared plaintext digests.
+;; Validate verify output from both arms: identical verified and timed iteration counts on all 11 rows, the timed
+;; count of this runner, and identical digests where they are shared.
 (def- check-verify ((ws (list str)) (ma (map str str)) (mo (map str str))) -> bool
   (if (null ws)
     t
@@ -193,19 +201,23 @@
           (cond
             ((or (not (equal ca co)) (not (fx= (len ha) 64)) (not (fx= (len ho) 64)))
              (error (cat "run_tls: verify count/format mismatch on " w ": alien=" va " openssl=" vo)))
+            ((not (s/ends-with ca (cat " of " (str (iters-of w)))))
+             (error (cat "run_tls: timed count mismatch on " w ": arms " ca ", runner " (str (iters-of w)))))
             ((and (shared-digest-p w) (not (equal ha ho)))
-             (error (cat "run_tls: shared plaintext digest mismatch on " w ": alien=" ha " openssl=" ho)))
+             (error (cat "run_tls: digest mismatch on " w ": alien=" ha " openssl=" ho)))
             (t (check-verify (cdr ws) ma mo))))))))
 
-;; Entry point: compile both arms, verify all 11 workloads (asserting shared plaintext invariants), run pinned interleaved rounds.
+;; Entry point: compile both arms, verify all 11 workloads (counts and shared digests), run pinned interleaved rounds.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((args (cdr (sys-argv)))
          (nargs (len args)))
-    (if (or (fx< nargs 2) (fx> nargs 4))
-      (progn (print "usage: ./bench/crypto/run_tls.aln <scratch-dir> <cpu-pin> [rounds] [json-out]") 2)
+    (if (or (fx< nargs 2) (fx> nargs 4) (not (one-cpu-p (nth 1 args))))
+      (progn (print "usage: ./bench/crypto/run_tls.aln <scratch-dir> <cpu-pin> [rounds] [json-out]")
+             (print "       <cpu-pin> is one CPU number") 2)
       (let* ((dir (nth 0 args))
              (cpu (nth 1 args))
-             (n-rounds (if (fx>= nargs 3) (or (s/parse-uint (nth 2 args)) 5) 5))
+             (rounds-arg (if (fx>= nargs 3) (s/parse-uint (nth 2 args)) 5))
+             (n-rounds (if (or (null rounds-arg) (fx< rounds-arg 1)) 5 rounds-arg))
              (alien (or (sh/getenv "ALIEN_BIN") "build/alien"))
              (gcc (or (sh/which "gcc") (error "gcc not found")))
              (ts (or (sh/which "taskset") (error "taskset not found")))
@@ -221,10 +233,10 @@
                (ma (parse-verify-lines (s/split-lines va) (map)))
                (mo (parse-verify-lines (s/split-lines vo) (map))))
           (print (cat "[INFO] Linked OpenSSL version: " ossl-ver))
-          (print "[VERIFY] alien tls_arm (smoke counts + shared plaintext digests):\n") (print va)
-          (print "[VERIFY] openssl tls_baseline (smoke counts + shared plaintext digests):\n") (print vo)
+          (print "[VERIFY] alien tls_arm:\n") (print va)
+          (print "[VERIFY] openssl tls_baseline:\n") (print vo)
           (check-verify (all-workloads) ma mo)
-          (print "[VERIFY] PASS: all 11 smoke-test counts match and all 5 shared plaintext digests (4 TLS record + Noise) are byte-identical.")
+          (print "[VERIFY] PASS: the verified and the timed iteration counts of all 11 workloads match. Last ciphertext and tag are identical for 2 QUIC and 1 Noise workloads, the decrypted plaintext for 4 TLS record workloads.")
           (let* ((samples (run-rounds ts cpu abin obin 1 n-rounds (map)))
                  (wins (report-rows (all-workloads) samples 0))
                  (bad (int (sum-of (get-or samples (unpinned-key) nil) 0.0)))

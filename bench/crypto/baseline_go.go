@@ -242,17 +242,20 @@ func wKemEncaps(n int) []byte {
 	return append(ct, m...)
 }
 
-// wKemEncapsNew loads the public key from its bytes for every message.
+// wKemEncapsNew loads the public key from its bytes for every message. In `verify` the shared secret is the next message.
 func wKemEncapsNew(n int) []byte {
 	raw := kemKey(gen(32, 37, 9), gen(32, 37, 10)).EncapsulationKey().Bytes()
-	if deterministic {
-		return wKemEncaps(n)
-	}
-	var ct, ss []byte
+	ss := gen(32, 37, 11)
+	var ct []byte
 	for i := 0; i < n; i++ {
 		ek, err := mlkem.NewEncapsulationKey768(raw)
 		must(err, "mlkem ek")
-		ss, ct = ek.Encapsulate()
+		if deterministic {
+			ss, ct, err = mlkemtest.Encapsulate768(ek, ss)
+			must(err, "mlkem encaps")
+		} else {
+			ss, ct = ek.Encapsulate()
+		}
 	}
 	return append(ct, ss...)
 }
