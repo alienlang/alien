@@ -173,6 +173,28 @@
       (chk "huge-range-countif-fast" (fx< us-countif 5000))
       (chk "huge-fref-name" huge-fref-ok))))
 
+;; Build n text cells "b" in column A.
+(def- b-cells ((n i64) (acc (list xt/XlsxCell))) -> (list xt/XlsxCell)
+  (if (fx<= n 0) acc (b-cells (fx- n 1) (cons (xw/xlsx-str-cell n 1 "b") acc))))
+
+;; A 30,002-byte pattern whose only '?' comes last must not be rescanned for each of 100,000 candidates, because
+;; that scan is not charged to the visit budget. One lookup then took seconds instead of milliseconds.
+(def- test-late-qmark () -> bool !io
+  (let* ((sh (xw/xlsx-make-sheet "S1" (apply vec (b-cells 100000 nil)) nil))
+         (wb (match (xw/xlsx-make-workbook (list sh)) ((r/Ok w) w) ((r/Err e) (error e))))
+         (pat (cat "\"z" (rep-str "a" 30000) "?\""))
+         (na (xt/XErr "#N/A"))
+         (run (lambda ((nm str) (form str) (exp xt/XlsxCellVal)) -> bool !io
+                (let ((us (best-us 3 (lambda () -> bool
+                                       (chk nm (match (xf/xlsx-eval-formula wb "S1" form)
+                                                 ((r/Ok v) (xlsx/xlsx-cell-val-equal? v exp)) (_ nil)))) -1)))
+                  (print (cat "LATE_QMARK " nm "_us=" (str us)))
+                  (chk (cat nm "-fast") (fx< us 250000))))))
+    (and (run "match" (cat "=MATCH(" pat ", A1:A100000, 0)") na)
+         (run "vlookup" (cat "=VLOOKUP(" pat ", A1:A100000, 1, FALSE)") na)
+         (run "countif" (cat "=COUNTIF(A1:A100000, " pat ")") (xt/XNum 0.0))
+         (run "sumif" (cat "=SUMIF(A1:A100000, " pat ")") (xt/XNum 0.0)))))
+
 ;; ---------------------------------------------------------------------------
 ;; Deterministic xorshift64* PRNG and mutation fuzzer (>= 50,000 inputs)
 ;; ---------------------------------------------------------------------------
@@ -318,6 +340,7 @@
 ;; Run crafted hostile suite + n-zip raw ZIP mutants + n-xml inner-XML mutants + n-form formula mutants.
 (def run-hostile ((n-zip i64) (n-xml i64) (n-form i64)) -> str (!io !fs-ro !try)
   (let* ((_c (test-crafted-hostile))
+         (_q (test-late-qmark))
          (zseeds (xlsx-seed-corpus))
          (fseeds (formula-seed-corpus))
          (wb0 (match (xlsx/xlsx-open (at zseeds 0)) ((r/Ok w) w) ((r/Err e) (error e))))
