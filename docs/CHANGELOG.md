@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Hosted `--lib` exports can now take C structs by value on x86-64 SysV and AArch64 AAPCS64, including a
+  128-byte struct between pointer and integer arguments in a function that also calls back into C. A small
+  adapter decodes the exact C signature and then calls the ordinary hosted trampoline, so GC, threads,
+  reentrancy and `:on-error` keep their usual behavior; struct returns still require `--freestanding`.
+
 - AArch64 `-O2` programs no longer allocate a closure per iteration for a local lambda that never escapes, matching
   x86-64. Bounds checks on a plain vector's window inside a loop now merge again, and 8-lane `f32` copy loops keep their
   paired 128-bit code on Wasm32.

@@ -1101,7 +1101,7 @@
        (let ((nm (nth 1 f)))
          (and (not (fx= (char-code-at nm 0) 46))
               (not (string-eq-at nm 0 "xa_lf_fast_"))
-              (not (string-eq-at nm 0 "xa_lf_slow_"))))))
+              (not (string-eq-at nm 0 "xa_lf_slow_")) (not (string-eq-at nm 0 "__xa_hcs_"))))))
 
 ;; Flush one structured trampoline slice `cur-rev` into `acc`, prepending a live OTel ABI relocation on every export entry
 ;; and a zero-byte local `__xa_exp_eh_<idx>` marker when it enters the shared runtime.
@@ -2848,6 +2848,7 @@
 ;; Try preparing a native `--lib` module for zero-GC leaf `c-ptr` shaking: returns `(cons lmod-out nogc-p)`.
 (def xa-lrt-nogc-prep-mod (lib-p uses-jit-p cmod lmod exps exts cbs bclo-flbls td data-map isa)
   (let* ((cand (and lib-p (not uses-jit-p) (pairp exps) (null exts) (null cbs) (null bclo-flbls)
+                    (not (xa-ffi-exps-has-cstruct-p exps))
                     (not (xa-tgt-shared-rt-p td)) (not (xa-tgt-coff-p td))
                     (not (xa-cmod-sandbox-p cmod)) (null (xa-cmod-xcmprof cmod)) (not (xa-cmod-otel-p cmod))
                     (not (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "freestanding")) (xa-lrt-cmod-no-init-p cmod)))
