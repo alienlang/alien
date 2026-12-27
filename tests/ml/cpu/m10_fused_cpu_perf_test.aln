@@ -2,7 +2,7 @@
 ;;; tests/ml/cpu/m10_fused_cpu_perf_test.aln -- CPU native whole-graph ml-compile-plan perf & parity gate
 ;;;
 ;;; Verifies public ml-compile-plan on CPU fused f32 graphs (daemon: --rt, ALIEN_ML_RT, or the ext/ml build cache):
-;;;   1. Benchmark RMSNorm+GELU (64, 256) block (recreated from bench/ml/bench_ml.aln):
+;;;   1. Benchmark RMSNorm+GELU (64, 256) block (recreated from bench/ml/standalone/bench_ml.aln):
 ;;;      - 1 launch in both FusedPlan and daemon PLAN_INFO (ops=1, cgraph=0), zero JIT kernel ids,
 ;;;        and zero JIT artifacts written into a fresh XDG_CACHE_HOME.
 ;;;      - Cold compile time printed and gated under a generous anti-flake upper bound (<50.0ms;
@@ -426,10 +426,10 @@
     fv))
 
 ;; ---------------------------------------------------------------------------
-;; Benchmark and test graph builders (recreated verbatim from bench/ml/bench_ml.aln)
+;; Benchmark and test graph builders (recreated verbatim from bench/ml/standalone/bench_ml.aln)
 ;; ---------------------------------------------------------------------------
 
-;; Recreates bench/ml/bench_ml.aln's 13-op Transformer RMSNorm + GELU/SiLU/Tanh/ReLU block.
+;; Recreates bench/ml/standalone/bench_ml.aln's 13-op Transformer RMSNorm + GELU/SiLU/Tanh/ReLU block.
 (def- make-rmsnorm-gelu-block-fn () -> any
   (lambda (ins)
     (let* ((x (nth 0 ins))
@@ -451,7 +451,7 @@
            (out (ops/t-add t11 x)))
       out)))
 
-;; Recreates bench/ml/bench_ml.aln's distinct cold-compile block (adds sub and sigmoid).
+;; Recreates bench/ml/standalone/bench_ml.aln's distinct cold-compile block (adds sub and sigmoid).
 (def- make-cold-compile-block-fn () -> any
   (lambda (ins)
     (let* ((x (nth 0 ins))

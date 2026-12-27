@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; bench/ml/run_bench.aln -- Pure Alien runner for Alien-ML vs PyTorch benchmarks
 ;;;
-;;; Builds bench/ml/bench_ml.aln (-O2), runs the Alien-ML JSON benchmark, optionally
-;;; runs bench/ml/bench_pytorch.py, parses both JSON artifacts with sjson, and
+;;; Builds bench/ml/standalone/bench_ml.aln (-O2), runs the Alien-ML JSON benchmark, optionally
+;;; runs bench/ml/standalone/bench_pytorch.py, parses both JSON artifacts with sjson, and
 ;;; prints the side-by-side Markdown comparison and Peak Memory & Handle Hygiene tables.
 
 (import str :as s)
@@ -36,9 +36,9 @@
            (ap (if (not (null rp)) rp (sh/abs-path path))))
       (if (null ap) nil (find-repo-up (sh/dirname ap) marker-rel)))))
 
-;; Locates the repository root containing bench/ml/bench_ml.aln.
+;; Locates the repository root containing bench/ml/standalone/bench_ml.aln.
 (def- resolve-repo-dir ((argv0 str)) -> (? str) (!io !fs-ro !exec)
-  (let* ((marker "bench/ml/bench_ml.aln")
+  (let* ((marker "bench/ml/standalone/bench_ml.aln")
          (source-root (find-repo-from-file (env-nonempty-nil "ALIEN_SCRIPT_PATH") marker)))
     (if (not (null source-root))
       source-root
@@ -319,7 +319,7 @@
               (cons 'err (cat "invalid inference benchmark report (" path "): missing or invalid field '" missing "'"))
               dec)))))))
 
-;; Builds and runs bench/ml/bench_infer.aln in scratch to capture structured quantized inference metrics.
+;; Builds and runs bench/ml/standalone/bench_infer.aln in scratch to capture structured quantized inference metrics.
 (def- run-infer-bench ((repo-dir str) (alien-bin str) (threads (? i64))
                        (infer-bin str) (json-path str))
   -> (pair sym i64) (!io !fs-ro !exec)
@@ -327,7 +327,7 @@
   (print (cat "==> Step 3b: Build and run Alien-ML quantized inference benchmark"
               (if (null threads) "" (cat " (threads=" (str threads) ")"))))
   (let* ((bres (sh/exec-in-dir repo-dir nil
-                 (list alien-bin "--file" "bench/ml/bench_infer.aln"
+                 (list alien-bin "--file" "bench/ml/standalone/bench_infer.aln"
                        "-O2" "--lib-dir" "lib" "--bin" infer-bin) ""))
          (brc (at bres 0)))
     (print-child-output (at bres 1) (at bres 2))
@@ -564,7 +564,7 @@
     (list "alien-json" 'str nil "" "Optional explicit output path for Alien-ML JSON results")
     (list "pytorch-json" 'str nil "" "Optional explicit output path for PyTorch JSON results")
     (list "out-json" 'str nil "" "Optional explicit output path for combined ML results JSON")
-    (list "with-infer" 'flag nil nil "Also run bench/ml/bench_infer.aln and include inference metrics in --out-json")
+    (list "with-infer" 'flag nil nil "Also run bench/ml/standalone/bench_infer.aln and include inference metrics in --out-json")
     (list "infer-json" 'str nil "" "Optional path to pre-computed bench_infer.aln --json output to merge into --out-json")
     (list "skip-build" 'flag nil nil "Reuse existing --bin binary instead of recompiling")))
 
@@ -598,7 +598,7 @@
                              (list (cons "OMP_NUM_THREADS" (str threads))
                                    (cons "MKL_NUM_THREADS" (str threads)))))
                    (res (sh/exec-in-dir repo-dir pt-env
-                          (list py-bin "bench/ml/bench_pytorch.py" "--backend" backend
+                          (list py-bin "bench/ml/standalone/bench_pytorch.py" "--backend" backend
                                 "--device" (str device) "--iters" (str iters)
                                 "--warmup" (str warmup) "--json" json-path) ""))
                    (rc (at res 0)))
@@ -789,17 +789,17 @@
      (print-err (cat "Error: failed to create output directory: " out-dir))
      1)
     (t
-     (print "==> Step 1: Build bench/ml/bench_ml.aln (-O2)")
+     (print "==> Step 1: Build bench/ml/standalone/bench_ml.aln (-O2)")
      (let ((build-rc (if skip-build
                        (progn (print (cat "    Reusing existing binary: " bench-bin)) 0)
                        (let ((res (sh/exec-in-dir repo-dir nil
-                                    (list alien-bin "--file" "bench/ml/bench_ml.aln"
+                                    (list alien-bin "--file" "bench/ml/standalone/bench_ml.aln"
                                           "-O2" "--lib-dir" "lib" "--bin" bench-bin) "")))
                          (print-child-output (at res 1) (at res 2))
                          (at res 0)))))
        (if (not (fx= build-rc 0))
          (progn
-           (print-err (cat "Error: failed to build bench/ml/bench_ml.aln (rc=" (str build-rc) ")"))
+           (print-err (cat "Error: failed to build bench/ml/standalone/bench_ml.aln (rc=" (str build-rc) ")"))
            build-rc)
          (sh/with-temp-dir "alien-ml-bench-json"
            (lambda ((dir str)) -> i64
@@ -935,6 +935,6 @@
             (let ((repo-dir (resolve-repo-dir argv0)))
               (if (null repo-dir)
                 (progn
-                  (print-err "Error: could not locate repository root (missing bench/ml/bench_ml.aln)")
+                  (print-err "Error: could not locate repository root (missing bench/ml/standalone/bench_ml.aln)")
                   1)
                 (run-with-output-paths repo-dir opts))))))))))

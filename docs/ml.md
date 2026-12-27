@@ -1268,7 +1268,7 @@ Per-rep rates, loads, CPU lists and token ids of this run: [`bench/ml/results/re
 
 ### Measured Inference & RLVR Benchmarks (AMD EPYC Genoa AVX-512F, POSIX SHM SPSC Ring IPC)
 
-- **Quantized Inference, Radix Prefix Cache, CoW Fork & Speculative Decode ([`bench/ml/bench_infer.aln`](../bench/ml/bench_infer.aln))**:
+- **Quantized Inference, Radix Prefix Cache, CoW Fork & Speculative Decode ([`bench/ml/standalone/bench_infer.aln`](../bench/ml/standalone/bench_infer.aln))**:
   - See the auto-generated breakdown in [Measured CPU Benchmarks](#measured-cpu-benchmarks-amd-epyc-genoa-avx-512f) for current FP32 / `Q8_0` / `Q8_VNNI` / `Q4_G32` decode latencies, weight footprint, radix prefix cache speedup, CoW fork rollouts, and speculative decode (greedy token parity against FP32 verified).
 - **Closed-Loop Online RLVR ([`examples/ml/rlvr_loop_demo.aln`](../examples/ml/rlvr_loop_demo.aln))**:
   - Raises reward from `0.563` baseline to **`0.875` (`+0.313` gain)** over 12 online GRPO + Schulman `k3` KL steps (`fork_shared = 3`, `adapter_ver = 1..13`).
@@ -1277,7 +1277,7 @@ Per-rep rates, loads, CPU lists and token ids of this run: [`bench/ml/results/re
 ```bash
 # Run closed-loop online RLVR/GRPO demo, inference benchmark, or serving/RLVR E2E suites
 ./build/alien-run examples/ml/rlvr_loop_demo.aln
-./build/alien-run -O2 bench/ml/bench_infer.aln
+./build/alien-run -O2 bench/ml/standalone/bench_infer.aln
 ./tests/ml/run_ml_tests.aln m9
 ```
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; bench/ml/bench_whisper.aln -- Whisper-Large-v3 End-to-End GPU Benchmark (B=1,4,8,16,32)
+;;; bench/ml/standalone/bench_whisper.aln -- Whisper-Large-v3 End-to-End GPU Benchmark (B=1,4,8,16,32)
 ;;;
 ;;; Measures 30-second audio clip Encoder ms (including 32-layer static Cross-KV precompute),
 ;;; Decoder ms/tok & tok/s (68 steps = 4 prefix + 64 generated tokens, CUDA-Graph-captured),

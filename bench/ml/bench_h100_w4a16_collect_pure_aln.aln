@@ -383,7 +383,43 @@
 (def- core-source-map ((xs (list str)) (m any)) -> any
   (if (null xs) m (core-source-map (cdr xs) (put m (car xs) t))))
 
-;; Parses and verifies every "<rel_repo_path> <64-hex>" line in source_manifest_file in O(n) via map dedup (M5).
+;; Folders under bench/ml/ that can hold a bench/ml/<name> source. Source manifests keep the bench/ml/<name> key.
+(def- source-folders () -> (list str)
+  '("" "msl/" "h100/" "a100/" "standalone/" "multi_gpu/" "recsys_p1b/" "results_archive/"))
+
+;; Real folders among the entries of bench/ml/. A link among them is an error, since it could hide a second copy.
+(def- real-folders! ((ml str) (names (list str)) (acc (list str))) -> (list str) (!fs-ro !try)
+  (if (null names) acc
+    (let* ((p (cat ml "/" (car names))) (st (sys-lstat p)))
+      (req! (not (null st)) (cat "folder entry changed during scan: " p))
+      (let ((ft (fxand (nth 2 st) 61440)))
+        (req! (not (fx= ft 40960)) (cat "symlink not permitted: " p))
+        (real-folders! ml (cdr names) (if (fx= ft 16384) (cons (cat (car names) "/") acc) acc))))))
+
+;; "" for bench/ml/ itself, then every direct subfolder of it. An unreadable bench/ml/ is an error.
+(def- all-folders! ((root str)) -> (list str) (!fs-ro !try)
+  (let* ((ml (cat root "/bench/ml")) (names (sys-readdir-result ml)))
+    (req! (not (numberp names)) (cat "cannot list " ml ": " (str names)))
+    (cons "" (real-folders! ml names nil))))
+
+;; Folders in dirs that have an entry for name, of any file type.
+(def- source-matches! ((root str) (name str) (dirs (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null dirs) (reverse acc)
+    (source-matches! root name (cdr dirs)
+                     (if (null (sys-lstat (cat root "/bench/ml/" (car dirs) name))) acc (cons (car dirs) acc)))))
+
+;; Repo path of the one live file behind a source key. No match, a second copy in any direct subfolder, or a file outside the
+;; fixed folders is an error, never a guess. The caller reads the path through read-confined!, which refuses links.
+(def- live-source-rel! ((root str) (key str)) -> str (!fs-ro !try)
+  (let ((name (if (s/starts-with key "bench/ml/") (sub key 9 (len key)) "/")))
+    (if (s/contains name "/") key
+      (let ((hits (source-matches! root name (all-folders! root) nil)))
+        (req! (not (null hits)) (cat "missing source file: " key))
+        (req! (null (cdr hits)) (cat "ambiguous source file: " key " is in folders '" (string-join hits "', '") "'"))
+        (req! (not (null (member (car hits) (source-folders)))) (cat "source file outside the allowed folders: " key))
+        (cat "bench/ml/" (car hits) name)))))
+
+;; Parses and verifies every "<source key> <64-hex>" line in source_manifest_file in O(n) via map dedup (M5).
 (def- verify-source-lines! ((repo-root str) (ls (list str)) (allowed any) (seen any)) -> any (!io !fs-ro !fs !try)
   (cond
     ((null ls) seen)
@@ -397,7 +433,7 @@
            (req! (not (null (get allowed rel))) (cat "unexpected extra source manifest entry: " rel))
            (req! (valid-sha256? dig) (cat "invalid source file SHA-256 for " rel))
            (req! (null (get seen rel)) (cat "duplicate source manifest entry: " rel))
-           (let ((got (s/bytes-to-hex (sha256 (read-confined! repo-root rel (cat "source:" rel))))))
+           (let ((got (s/bytes-to-hex (sha256 (read-confined! repo-root (live-source-rel! repo-root rel) (cat "source:" rel))))))
              (req! (equal got dig) (cat "source file SHA-256 mismatch on disk: " rel))
              (verify-source-lines! repo-root (cdr ls) allowed (put seen rel t))))))))
 

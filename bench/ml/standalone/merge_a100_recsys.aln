@@ -1,11 +1,11 @@
 #!/usr/bin/env alien-run
-;;; bench/ml/merge_a100_recsys.aln -- Merges one or more raw Alien, PyTorch, optional --parity,
+;;; bench/ml/standalone/merge_a100_recsys.aln -- Merges one or more raw Alien, PyTorch, optional --parity,
 ;;; and interleaved RecSys JSONs (computing exact cell-wise medians in O(R) time via deterministic
 ;;; BFPRT selection and unordered hash bucketing) into bench/ml/results/results_a100_recsys.json with
 ;;; strict per-pass validation, tie-rule winners, live parity summaries, and dual-scope provenance.
 ;;;
 ;;; Usage:
-;;;   build/alien-run --lib-dir lib bench/ml/merge_a100_recsys.aln \
+;;;   build/alien-run --lib-dir lib bench/ml/standalone/merge_a100_recsys.aln \
 ;;;     --alien /tmp/aln_recsys_r1.json --alien /tmp/aln_recsys_r2.json --alien /tmp/aln_recsys_r3.json \
 ;;;     --pytorch /tmp/pt_recsys_r1.json --pytorch /tmp/pt_recsys_r2.json --pytorch /tmp/pt_recsys_r3.json \
 ;;;     --parity /tmp/pt_parity.json \
@@ -1015,7 +1015,7 @@
          "      \"fused_alien\": \"for r in $(seq 1 " (str n-aln) "); do ALIEN_ML_PLAN_CGRAPH=1 ALIEN_ML_TF32=0 LD_LIBRARY_PATH=ext/ml/build:/usr/local/cuda/lib64 /tmp/bench_a100_recsys_inproc --windows " (str wins) " --warmup 5 --k-model " (str km) " --k-seq " (str ks) " --out /tmp/aln_recsys_r${r}.json; done\",\n"
          "      \"fused_pytorch\": \"for r in $(seq 1 " (str n-pt) "); do ${ALIEN_TORCH_PYTHON:-python3} bench/ml/bench_a100_recsys_pt.py --windows " (str wins) " --warmup 5 --k-model " (str km) " --k-seq " (str ks) " --out /tmp/pt_recsys_r${r}.json; done\",\n"
          "      \"fused_parity\": " (jstr par-cmd) ",\n"
-         "      \"merge\": \"build/alien-run --lib-dir lib bench/ml/merge_a100_recsys.aln"
+         "      \"merge\": \"build/alien-run --lib-dir lib bench/ml/standalone/merge_a100_recsys.aln"
          (fmt-rep-flags "--alien" "/tmp/aln_recsys" n-aln nil 1 nil)
          (fmt-rep-flags "--pytorch" "/tmp/pt_recsys" n-pt nil 1 nil)
          (fmt-rep-flags "--parity" "/tmp/pt_parity" n-par t 1 nil)

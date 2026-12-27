@@ -11,6 +11,7 @@
 (import str :as s)
 (import sh :as sh)
 (import sjson :as sj)
+(import h100_cert_sources :as src)
 
 ;; ---------------------------------------------------------------------------
 ;; Test Helpers
@@ -44,16 +45,16 @@
 (def- file-sha! ((path str)) -> str (!fs-ro !try)
   (s/bytes-to-hex (sha256 (read-file path))))
 
-;; Builds canonical source_manifest.txt lines from live repo files, optionally corrupting one file digest.
-(def- mk-source-manifest-loop! ((xs (list str)) (bad-src bool) (acc (list str))) -> str (!fs-ro !try)
+;; Builds canonical source_manifest.txt lines from the live files under root, optionally corrupting one file digest.
+(def- mk-source-manifest-loop! ((root str) (xs (list str)) (bad-src bool) (acc (list str))) -> str (!fs-ro !try)
   (if (null xs) (cat (string-join (reverse acc) "\n") "\n")
     (let* ((rel (car xs))
-           (h0 (file-sha! rel))
+           (h0 (s/bytes-to-hex (sha256 (src/live-bytes! root rel))))
            (h (if (and bad-src (equal rel "bench/ml/cuda_h100_oss_fw_ptx.aln"))
                 "0000000000000000000000000000000000000000000000000000000000000000" h0)))
-      (mk-source-manifest-loop! (cdr xs) bad-src (cons (cat h "  " rel) acc)))))
+      (mk-source-manifest-loop! root (cdr xs) bad-src (cons (cat h "  " rel) acc)))))
 
-;; Returns canonical ordered list of Wave B core execution source paths for live source_tree_sha256 tie-back.
+;; Returns canonical ordered list of Wave B core execution source keys for live source_tree_sha256 tie-back.
 (def- core-source-paths () -> (list str)
   (list "bench/ml/cuda_h100_oss_fw_w8_ptx.aln"
         "bench/ml/cuda_h100_oss_fw_bf16_ptx.aln"
@@ -66,6 +67,12 @@
         "bench/ml/cuda_h100_oss_fw_ptx.aln"
         "bench/ml/bench_h100_oss_frameworks_pure_aln.aln"
         "bench/ml/bench_h100_oss_frameworks_pt_ref.py"))
+
+;; Requires the live source tree under root to hash to the recorded source_tree_sha256, and returns that digest.
+(def- check-source-tree! ((root str) (recorded str)) -> str (!fs-ro !try)
+  (let ((live (s/bytes-to-hex (sha256 (mk-source-manifest-loop! root (core-source-paths) nil nil)))))
+    (assert! (equal live recorded) (cat "source_tree_sha256 mismatch: recorded " recorded ", live " live))
+    live))
 
 ;; ---------------------------------------------------------------------------
 ;; Part 1: Dual-Arch PTX Emission, Ordered Schema Checking & Mutation Rejection
@@ -96,8 +103,8 @@
 (def- test-dual-arch-ptx! () -> (list str) (!io !fs !fs-ro !exec !try)
   (let* ((tmp (sh/mktemp-dir "wave_b_ptx"))
          (drv (cat tmp "/drv_os"))
-         (bc (sh/exec-cmd (list "build/alien" "-Os" "--lib-dir" "lib" "--file"
-                                "bench/ml/bench_h100_oss_frameworks_pure_aln.aln" "--bin" drv) nil)))
+         (bc (sh/exec-cmd (list "build/alien" "-Os" "--lib-dir" "lib" "--lib-dir" "bench/ml" "--file"
+                                "bench/ml/h100/bench_h100_oss_frameworks_pure_aln.aln" "--bin" drv) nil)))
     (assert! (fx= (at bc 0) 0) (cat "Wave B driver compile failed: " (at bc 2)))
     (let ((rc (sh/exec-cmd (list drv "--call" "main" "--" "--mode" "dump-ptx" "--out-dir" tmp) nil)))
       (assert! (fx= (at rc 0) 0) (cat "Wave B dump-ptx failed: " (at rc 2))))
@@ -225,7 +232,7 @@
 
 ;; Verifies single-writer cutover in bench_h100_batch2.py (Suite B2-4 redirected to legacy JSON).
 (def- test-single-writer-cutover! () -> bool (!io !fs-ro !try)
-  (let ((b2 (read-file "bench/ml/bench_h100_batch2.py")))
+  (let ((b2 (read-file "bench/ml/h100/bench_h100_batch2.py")))
     (assert! (s/contains b2 "results_h100_oss_frameworks_legacy_batch2.json")
              "bench_h100_batch2.py missing legacy cutover filename")
     (assert! (not (s/contains b2 "\"results_h100_oss_frameworks.json\""))
@@ -492,7 +499,7 @@
          (_ok (assert! (eq (car r) 'ok) "results_h100_oss_frameworks.json invalid JSON"))
          (j (cdr r))
          (sv (sj/jget-int j "schema_version" 0))
-         (live-src-sha (s/bytes-to-hex (sha256 (mk-source-manifest-loop! (core-source-paths) nil nil)))))
+         (live-src-sha (check-source-tree! "." (sj/jget-str (get j "provenance") "source_tree_sha256" ""))))
     (assert! (fx= sv 2) (cat "expected Wave B schema_version=2, got " (str sv)))
     (assert! (equal (sj/jget-str j "kernel_location" "") "benchmark_local_kernels")
              "missing benchmark_local_kernels disclosure")
@@ -605,8 +612,8 @@
 ;; Builds valid bound artifact files and manifest JSON inside dir for single-field tamper mutation tests.
 (def- write-valid-bound-dir! ((dir str) (torch-ver str) (base-c str) (gpu-s str) (bad-src bool) (bad-riv bool)) -> bool (!io !fs !fs-ro !try)
   (sh/mkdir-p dir)
-  (let* ((sm-txt (mk-source-manifest-loop! (core-source-paths) bad-src nil))
-         (riv-txt (if bad-riv "# tampered rival\n" (read-file "bench/ml/bench_h100_oss_frameworks_pt_ref.py")))
+  (let* ((sm-txt (mk-source-manifest-loop! "." (core-source-paths) bad-src nil))
+         (riv-txt (if bad-riv "# tampered rival\n" (src/live-bytes! "." "bench/ml/bench_h100_oss_frameworks_pt_ref.py")))
          (drv-txt "stub-drv") (rt-txt "stub-rt") (wa-txt "stub-wa") (w8-txt "stub-w8") (w9-txt "stub-w9")
          (sha-of (lambda ((x str)) (s/bytes-to-hex (sha256 x)))))
     (write-file (cat dir "/driver_os") drv-txt)
@@ -849,6 +856,58 @@
     (write-valid-bound-dir! d31 "2.11.0+" bc-ok "NVIDIA H100" nil nil)
     (vec d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17 d18 d19 d20 d21 d22 d23 d24 d25 d26 d27 d28 d29 d30 d31)))
 
+;; Report of the recorded digest against the source tree under root, empty when they match.
+(def- tree-report! ((root str) (recorded str)) -> str (!fs-ro !try)
+  (let ((r (xa-try (lambda () (check-source-tree! root recorded)))))
+    (if (eq (at r 0) 'ok) "" (str (at r 1)))))
+
+;; Requires the expected digest report in each tamper state of key.
+(def- tamper-tree! ((root str) (key str) (text str) (recorded str) (sts (list (list str)))) -> bool (!fs !fs-ro !exec !try)
+  (if (null sts) t
+    (progn
+      (src/enter-state! (car sts) text)
+      (src/check-report! (car sts) key "" "source_tree_sha256 mismatch" (tree-report! root recorded))
+      (src/leave-state! (car sts) text)
+      (tamper-tree! root key text recorded (cdr sts)))))
+
+;; Runs tamper-tree! on every key.
+(def- tamper-tree-keys! ((root str) (recorded str) (keys (list str))) -> bool (!fs !fs-ro !exec !try)
+  (if (null keys) t
+    (progn
+      (tamper-tree! root (car keys) (src/live-bytes! root (car keys)) recorded (src/tamper-states root (car keys)))
+      (tamper-tree-keys! root recorded (cdr keys)))))
+
+;; Requires collector bin to report each tamper state of key. With an intact tree it gets as far as the cell files.
+(def- tamper-collector! ((bin str) (root str) (raw str) (key str) (text str) (sts (list (list str)))) -> bool (!fs !fs-ro !exec !try)
+  (if (null sts) t
+    (progn
+      (src/enter-state! (car sts) text)
+      (let ((r (sh/exec-cmd (list bin "--call" "main" "--" "--raw-dir" raw "--repo-root" root "--out" (cat root "/out.json")) nil)))
+        (assert! (not (fx= (at r 0) 0)) "collector accepted a dataset without cell files")
+        (src/check-report! (car sts) key "llama3_1b_bf16_s128_p0_pytorch_native_cg_aln.json" (cat "source digest mismatch for " key) (cat (at r 1) (at r 2))))
+      (src/leave-state! (car sts) text)
+      (tamper-collector! bin root raw key text (cdr sts)))))
+
+;; Proves that every tamper state of a source (see h100_cert_sources) fails closed. The recorded digest is
+;; checked for every key that can move. Both collector builds are checked for one moved file.
+(def- test-source-tamper! ((b-os str) (b-o2 str) (tmp str) (raw str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((root (cat tmp "/repo_src"))
+         (key "bench/ml/cuda_h100_oss_fw_ptx.aln")
+         (gd (sh/exec-cmd (list "git" "rev-parse" "--absolute-git-dir") nil))
+         (_g (assert! (fx= (at gd 0) 0) (cat "git rev-parse --absolute-git-dir failed: " (at gd 2))))
+         (_c (src/copy-sources! root (core-source-paths)))
+         ;; The collector also looks up base_commit, so the scratch tree borrows the history of this checkout.
+         (_l (write-file (cat root "/.git") (cat "gitdir: " (at gd 1))))
+         (doc (cdr (sj/decode (read-file "bench/ml/results_h100_oss_frameworks.json"))))
+         (recorded (sj/jget-str (get doc "provenance") "source_tree_sha256" ""))
+         (text (src/live-bytes! root key))
+         (sts (src/tamper-states root key)))
+    (tamper-tree-keys! root recorded (src/movable-keys (core-source-paths) nil))
+    (tamper-collector! b-os root raw key text sts)
+    (tamper-collector! b-o2 root raw key text sts)
+    (print "  [PASS] Part 4 sources: changed, deleted, misplaced, linked and second-copy sources all fail closed\n")
+    t))
+
 ;; Compiles collector at -Os and -O2 and verifies exact-error fail-closed rejection across all 72 tamper cases.
 (def- test-collector-fail-closed! () -> bool (!io !fs !fs-ro !exec !try)
   (let* ((tmp (sh/mktemp-dir "wave_b_col"))
@@ -865,6 +924,8 @@
     (write-file out-ok "{}\n") (sh/exec-cmd (list "ln" "-s" out-ok out-sym) nil)
     (run-tamper-suite! b-os "os" tmp repo-abs ds out-ok out-sym)
     (run-tamper-suite! b-o2 "o2" tmp repo-abs ds out-ok out-sym)
+    (write-valid-bound-dir! (cat tmp "/r_src") "2.11.0+cu128" (s/trim (at (sh/exec-cmd (list "git" "rev-parse" "HEAD") nil) 1)) "NVIDIA H100" nil nil)
+    (test-source-tamper! b-os b-o2 tmp (cat tmp "/r_src"))
     (sh/rm-rf tmp)
     (print "  [PASS] Part 4: Collector -Os and -O2 exact-error fail-closed tamper checks (72 cases) passed\n")
     t))

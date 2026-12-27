@@ -41,4 +41,13 @@ Read [`AGENTS.md`](../../AGENTS.md) for universal invariants, then follow this p
   `make verify-train`, `make verify-moe`, `make verify-vlm`, `make verify-diffusion`, `make verify-fsm`,
   `make verify-dw-gpu`, `make test-ml-cpu`, `make test-ml-serve`, `make test-ml-train`, `make test-moe` and
   `make check-diffusion`.
+- **Moved Benchmark Sources:** Some files named `bench/ml/<name>` in results now sit in `bench/ml/h100/`,
+  `bench/ml/a100/` or `bench/ml/standalone/`. The result files keep the old name as a key. A cert or collector must
+  scan `bench/ml/` and every direct subfolder, hash the bytes on disk, and fail if it finds no copy, more than one, or a
+  link. Use `h100_cert_sources.aln` in the H100 certs. Moved files that a recorded digest lists stay byte for
+  byte the same, so their own usage text and the commands they write into new results still show the old path.
+- **Building H100 Drivers:** The H100 drivers and the collector in `bench/ml/infer/`, and the H100 drivers in
+  `bench/ml/multimodal/`, import modules from `bench/ml/h100/`. Build them with
+  `--lib-dir lib --lib-dir bench/ml --lib-dir bench/ml/h100`. Their headers do not say so, because result files record
+  a hash of them.
 - **Matched Benchmarking & Honest Provenance:** Refresh CPU ML benchmarks with matched threads (`./bench/ml/run_bench.aln --threads 8 --iters 20 --warmup 5 --out-json bench/ml/results.json --with-infer`), use interleaved A-B-B-A sampling on GPU benchmarks, declare `execution_mode` honestly in JSON metadata, mark trailing cells `Active WIP (optimization in progress)`, and regenerate charts with `make update-bench-docs`.

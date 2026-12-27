@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; bench/ml/bench_infer.aln -- Measured inference benchmark across FP32, INT8 (q8_0),
+;;; bench/ml/standalone/bench_infer.aln -- Measured inference benchmark across FP32, INT8 (q8_0),
 ;;; INT8 AVX-512 VNNI (q8_vnni), INT4 groupwise (q4_g32), Radix prefix caching,
 ;;; CoW fork-rollouts, and lossless speculative decoding on a compact 2-layer Llama model.
 ;;;
@@ -7,8 +7,8 @@
 ;;; linear projection storage bytes directly from loaded ModelWeights / QuantWeight.
 ;;;
 ;;; Run from repo root (alien-run forwards every argument after the script verbatim):
-;;;   build/alien-run -O2 bench/ml/bench_infer.aln [--out <path>] [--json <path>]
-;;;   build/alien -O2 --lib-dir lib --file bench/ml/bench_infer.aln --run xa-cli-main
+;;;   build/alien-run -O2 bench/ml/standalone/bench_infer.aln [--out <path>] [--json <path>]
+;;;   build/alien -O2 --lib-dir lib --file bench/ml/standalone/bench_infer.aln --run xa-cli-main
 
 (import str :as strx)
 (import sjson :as sjson)
@@ -591,7 +591,7 @@
 
 ;; Returns the usage text for the benchmark script.
 (def- bench-usage () -> str
-  (cat "Usage: build/alien-run -O2 bench/ml/bench_infer.aln [--rt-bin <path>] [--out <path>] [--json <path>]\n"
+  (cat "Usage: build/alien-run -O2 bench/ml/standalone/bench_infer.aln [--rt-bin <path>] [--out <path>] [--json <path>]\n"
        "  --rt-bin <path>  use an existing alien-ml-rt daemon binary (fail closed if missing/non-executable)\n"
        "  --out <path>     also write the Markdown report atomically to <path> (its directory must exist)\n"
        "  --json <path>    also write the structured metrics JSON atomically to <path> (its directory must exist)\n"

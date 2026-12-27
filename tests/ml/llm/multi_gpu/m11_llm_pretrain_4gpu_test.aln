@@ -381,7 +381,7 @@
          (_t (write-tokens! md opts dir 0 nil nil))
          (out (cat dir "/pt_" fam))
          (_m (sys-exec (list "/usr/bin/mkdir" "-p" out) ""))
-         (r (sys-exec (list python "bench/ml/llm_pretrain_ref_pt.py" "parity" "--cfg-json" (cfg-json md)
+         (r (sys-exec (list python "bench/ml/standalone/llm_pretrain_ref_pt.py" "parity" "--cfg-json" (cfg-json md)
                                    "--params" (cat dir "/pt_init_" fam ".f32") "--x" (cat dir "/pt_x.i64")
                                    "--y" (cat dir "/pt_y.i64") "--steps" "5" "--B" "8" "--S" "32"
                                    "--lr" "0.001" "--out" out) "")))

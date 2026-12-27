@@ -1,7 +1,7 @@
-;;; bench/ml/bench_ml.aln -- Reproducible Alien-ML (ml) benchmark harness
+;;; bench/ml/standalone/bench_ml.aln -- Reproducible Alien-ML (ml) benchmark harness
 ;;;
 ;;; Run from repo root:
-;;;   build/alien -O2 --lib-dir lib --file bench/ml/bench_ml.aln --out-elf /tmp/bench_ml_bin
+;;;   build/alien -O2 --lib-dir lib --file bench/ml/standalone/bench_ml.aln --out-elf /tmp/bench_ml_bin
 ;;;   /tmp/bench_ml_bin --call main -- --backend cpu --iters 5 --warmup 2 --json /tmp/alien_ml.json
 
 (import str :as strx)

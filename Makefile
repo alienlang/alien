@@ -1502,7 +1502,7 @@ test-ml-dw-gpu: build/alien-compiler build/alien build/alien-run build/alien-ir-
 
 ml-h100-vit-mm-check: build/alien-compiler build/alien build/alien-run $(ML_RT_BUILD)/alien-ml-rt
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
-	build/alien-run --lib-dir lib --lib-dir bench/ml --lib-dir bench/ml/multimodal tests/ml/vlm/test_h100_vit_mm_pure_aln.aln -- --rt $(ML_RT_BUILD)/alien-ml-rt --trap-check
+	build/alien-run --lib-dir lib --lib-dir bench/ml --lib-dir bench/ml/h100 --lib-dir bench/ml/multimodal tests/ml/vlm/test_h100_vit_mm_pure_aln.aln -- --rt $(ML_RT_BUILD)/alien-ml-rt --trap-check
 
 # Optional CUDA gate. Check shipped PTX images even when a generator is unavailable or drifts.
 ptx-check: build/alien-run

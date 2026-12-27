@@ -1,4 +1,4 @@
-;;; bench/ml/w4t_parity.aln -- Alien side of the S18 W4T (W4T_PACK[_V2] / W4T_GEMV[_V2]) parity suite.
+;;; bench/ml/standalone/w4t_parity.aln -- Alien side of the S18 W4T (W4T_PACK[_V2] / W4T_GEMV[_V2]) parity suite.
 ;;;
 ;;; Interprets an S-expression manifest written by w4t_parity_pt.py (path in $W4T_MANIFEST):
 ;;;   ("up"    name dtype numel path)   upload raw little-endian bytes from path into a new slot
