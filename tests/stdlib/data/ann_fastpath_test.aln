@@ -409,9 +409,143 @@
          (_3 (check! (batch-bit-eq? b1 bd 0) "HNSW overflow build encode/decode bit-exact")))
     t))
 
+;; Quantizes lanes to small integers so many centroid distances tie exactly.
+(def- quantize! ((src f32-vec) (i i64) (tot i64) (dst !f32-vec)) -> f32-vec
+  (if (fx>= i tot) dst
+    (quantize! src (fx+ i 1) tot (f32-vec-set dst i (f64 (f64->int (f32-vec-ref src i)))))))
+
+;; Adds eps * src lanes to base so centroid pairs differ below f32 slab resolution.
+(def- perturb! ((base f32-vec) (src f32-vec) (eps f64) (i i64) (tot i64) (dst !f32-vec)) -> f32-vec
+  (if (fx>= i tot) dst
+    (perturb! base src eps (fx+ i 1) tot
+      (f32-vec-set dst i (f64+ (f32-vec-ref base (fxmod i (fx/ tot 2))) (f64* eps (f32-vec-ref src i)))))))
+
+;; True iff a is the prefix of b.
+(def- hits-prefix? ((a (vec ann/AnnHit)) (b (vec ann/AnnHit)) (i i64)) -> bool
+  (or (fx>= i (len a))
+      (and (= (ann/annhit-id (vec-ref a i)) (ann/annhit-id (vec-ref b i))) (hits-prefix? a b (fx+ i 1)))))
+
+;; hits-prefix? over whole batches.
+(def- batch-prefix? ((a (vec (vec ann/AnnHit))) (b (vec (vec ann/AnnHit))) (i i64)) -> bool
+  (or (fx>= i (len a)) (and (hits-prefix? (vec-ref a i) (vec-ref b i) 0) (batch-prefix? a b (fx+ i 1)))))
+
+;; Naive left-to-right f64 L2 between f32 lanes a[ao..ao+d) and f64 lanes b[bo..bo+d).
+(def- naive-l2-f64 ((a f32-vec) (ao i64) (b f64-vec) (bo i64) (j i64) (d i64) (acc f64)) -> f64
+  (if (fx>= j d) acc
+    (let ((e (f64- (f32-vec-ref a (fx+ ao j)) (f64-vec-ref b (fx+ bo j)))))
+      (naive-l2-f64 a ao b bo (fx+ j 1) d (f64+ acc (f64* e e))))))
+
+;; Naive nearest centroid of cents[co..co+k*d) (lowest id wins ties).
+(def- naive-nearest ((a f32-vec) (ao i64) (cents f64-vec) (co i64) (k i64) (d i64) (c i64) (best i64) (bd f64)) -> i64
+  (if (fx>= c k) best
+    (let ((v (naive-l2-f64 a ao cents (fx+ co (fx* c d)) 0 d 0.0)))
+      (if (f64< v bd) (naive-nearest a ao cents co k d (fx+ c 1) c v) (naive-nearest a ao cents co k d (fx+ c 1) best bd)))))
+
+;; True iff every PQ code byte is the naive nearest centroid of its subvector.
+(def- pq-codes-exact? ((x ann/PqIndex) (data f32-vec) (n i64) (m i64) (ds i64) (ks i64) (i i64) (s i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx>= s m) (pq-codes-exact? x data n m ds ks (fx+ i 1) 0))
+    ((fx= (u8-vec-ref (ann/pqindex-codes x) (fx+ (fx* i m) s))
+          (naive-nearest data (fx* (fx+ (fx* i m) s) ds) (ann/pqindex-centroids x) (fx* (fx* s ks) ds) ks ds 0 0 1.0e308))
+     (pq-codes-exact? x data n m ds ks i (fx+ s 1)))
+    (t nil)))
+
+;; True iff lut[s*256 + c] matches the naive left-to-right table bit for bit.
+(def- lut-exact? ((lut f64-vec) (q f32-vec) (cents f64-vec) (m i64) (ds i64) (ks i64) (s i64) (c i64)) -> bool
+  (cond
+    ((fx>= s m) t)
+    ((fx>= c ks) (lut-exact? lut q cents m ds ks (fx+ s 1) 0))
+    ((= (f64->bits (f64-vec-ref lut (fx+ (fx* s 256) c)))
+        (f64->bits (naive-l2-f64 q (fx* s ds) cents (fx* (fx+ (fx* s ks) c) ds) 0 ds 0.0)))
+     (lut-exact? lut q cents m ds ks s (fx+ c 1)))
+    (t nil)))
+
+;; Digest of f64 lanes scaled to 2^-40 fixed point.
+(def- hash-f64-vec ((v f64-vec) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h
+    (hash-f64-vec v (fx+ i 1) n
+      (fxand (fx* (fxxor h (f64->int (f64* (f64-vec-ref v i) 1099511627776.0))) 1099511628211) 1152921504606846975))))
+
+;; Builds PQ over data and checks codes, a query lookup table and the pinned codebook digest.
+(def- check-codebook! ((tag str) (data f32-vec) (n i64) (m i64) (ds i64) (ks i64) (it i64) (want i64)) -> bool
+  (let* ((d (fx* m ds))
+         (x (must-ok tag (ann/pq-build data d (ann/pq-config m ks it 42))))
+         (cents (ann/pqindex-centroids x))
+         (h (hash-f64-vec cents 0 (f64-vec-len cents) 146959810393466560))
+         (q (slice-f32 data 0 0 d (f32-vec-make d 0.0)))
+         (lut (must-ok tag (ann/pq-build-lut x q))))
+    (and (check! (fx= h want) (cat tag " codebook digest mismatch: " (str h)))
+         (check! (pq-codes-exact? x data n m ds ks 0 0) (cat tag " codes are not exact nearest centroids"))
+         (check! (lut-exact? lut q cents m ds ks 0 0) (cat tag " lookup table is not bit-exact")))))
+
+;; True iff every coarse list id is the naive nearest coarse centroid.
+(def- lists-exact? ((x ann/IvfPqIndex) (data f32-vec) (n i64) (d i64) (nl i64) (i i64)) -> bool
+  (or (fx>= i n)
+      (and (fx= (i32-vec-ref (ann/ivfpqindex-vec-list x) i)
+                (naive-nearest data (fx* i d) (ann/ivfpqindex-coarse-cents x) 0 nl d 0 0 1.0e308))
+           (lists-exact? x data n d nl (fx+ i 1)))))
+
+;; Column scan (small k * d) and slab scan (k > 48, k * d > 32768) codebooks: exact, tie-stable, early-stop safe.
+(def- test-codebook-oracles () -> bool
+  (let* ((g (fill-gauss! 0 39000 60606 (f32-vec-make 39000 0.0)))
+         (raw (cdr g))
+         (qz (quantize! raw 0 39000 (f32-vec-make 39000 0.0)))
+         (_1 (check-codebook! "dsub3" raw 500 4 3 17 5 1145991677444703885))
+         (_2 (check-codebook! "dsub5-ties" qz 300 4 5 200 60 601101196332850418))
+         (_3 (check-codebook! "slab130" raw 300 1 130 256 3 963189733988416106))
+         (_4 (check-codebook! "slab130-ties" qz 300 1 130 256 3 560857972622220925))
+         (nd (perturb! qz raw 2.0e-6 0 39000 (f32-vec-make 39000 0.0)))
+         (_n (check-codebook! "slab130-near" nd 300 1 130 256 3 572947730389412979))
+         (c350 (slice-f32 qz 0 0 38500 (f32-vec-make 38500 0.0)))
+         (x (must-ok "ivf300" (ann/ivfpq-build c350 110 (ann/ivfpq-config 300 11 16 2 2 42))))
+         (_5 (check! (lists-exact? x c350 350 110 300 0) "IVF coarse lists are not exact"))
+         ;; One list per row (zero residuals): integer ADC distances tie across lists probed out of id order.
+         (x1 (must-ok "ivf1" (ann/ivfpq-build (slice-f32 qz 0 0 33000 (f32-vec-make 33000 0.0)) 110 (ann/ivfpq-config 300 11 16 2 2 42))))
+         (qs (slice-f32 qz 33000 0 4400 (f32-vec-make 4400 0.0)))
+         (_6 (check! (batch-prefix? (must-ok "ivf-k" (ann/ivfpq-search-batch x1 qs 10 300 0))
+                       (must-ok "ivf-all" (ann/ivfpq-search-batch x1 qs 300 300 0)) 0) "IVF top-k tie order depends on k")))
+    t))
+
+;; True iff hit distances equal naive L2 to the stored row bit for bit.
+(def- hits-naive-l2? ((hs (vec ann/AnnHit)) (q f32-vec) (data f32-vec) (d i64) (i i64)) -> bool
+  (or (fx>= i (len hs))
+      (let* ((h (vec-ref hs i)) (id (ann/annhit-id h)))
+        (and (= (f64->bits (ann/annhit-dist h))
+                (f64->bits (naive-l2 q 0 data (if (fixnump id) (fx* id d) 0) 0 d 0.0)))
+             (hits-naive-l2? hs q data d (fx+ i 1))))))
+
+;; Checks HNSW and PQ rerank distances for k in [k..9] (4-row kernel plus every tail length).
+(def- rescore-exact? ((h ann/HnswIndex) (p ann/PqIndex) (q f32-vec) (data f32-vec) (d i64) (k i64)) -> bool
+  (or (fx> k 9)
+      (and (hits-naive-l2? (must-ok "hs" (ann/hnsw-search h q k)) q data d 0)
+           (hits-naive-l2? (must-ok "pr" (ann/pq-search p q k k)) q data d 0)
+           (rescore-exact? h p q data d (fx+ k 1)))))
+
+;; Inserts rows [i..n) of data one at a time.
+(def- insert-rows ((h ann/HnswIndex) (data f32-vec) (d i64) (i i64) (n i64)) -> ann/HnswIndex
+  (if (fx>= i n) h
+    (insert-rows (must-ok "ins" (ann/hnsw-insert h (slice-f32 data (fx* i d) 0 d (f32-vec-make d 0.0)))) data d (fx+ i 1) n)))
+
+;; O(1) level jump-ahead matches batch level assignment; rescored distances are exact for every tail length.
+(def- test-insert-and-rescore () -> bool
+  (let* ((d 13) (n 90)
+         (data (cdr (fill-gauss! 0 (fx* n d) 4242 (f32-vec-make (fx* n d) 0.0))))
+         (cfg (ann/hnsw-config 'l2 4 40 20 -977))
+         (full (must-ok "full" (ann/hnsw-build data d cfg)))
+         (part (insert-rows (must-ok "part" (ann/hnsw-build (slice-f32 data 0 0 (fx* 40 d) (f32-vec-make (fx* 40 d) 0.0)) d cfg)) data d 40 n))
+         (lf (ann/hnswindex-levels full))
+         (_1 (check! (fx= (hash-i32-vec lf 0 n 7) (hash-i32-vec (ann/hnswindex-levels part) 0 n 7)) "insert levels differ from batch levels"))
+         (pq (must-ok "pq" (ann/pq-build data d (ann/pq-config 13 16 2 1))))
+         (q (slice-f32 data (fx* 7 d) 0 d (f32-vec-make d 0.0)))
+         (_2 (check! (rescore-exact? part pq q data d 1) "rescored distances are not bit-exact")))
+    t))
+
 ;; Runs all fast-path, guard, fallback, overflow/tail-parity, tiny-scale, and HNSW graph-digest regression suites.
 (def main () -> str
   (let* ((_1 (test-exact-fastpaths))
          (_2 (test-pq-fastpaths))
-         (_3 (test-hnsw-fastpaths)))
+         (_3 (test-hnsw-fastpaths))
+         (_4 (test-codebook-oracles))
+         (_5 (test-insert-and-rescore)))
     "ANN_FASTPATH_OK ALL_TESTS_PASSED"))

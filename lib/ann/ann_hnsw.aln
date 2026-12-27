@@ -17,8 +17,8 @@
           ann-metric-code ann-code-to-metric ann-finite? ann-fits-mul?
           ann-in-range? ann-fix ann-row-stride ann-vec-finite? ann-pow2-scale
           ann-row-norm2-f64 ann-build-slab ann-qform ann-qform-into!
-          ann-exact-dist-slab ann-exact-l2-at ann-exact-dot-at
-          ann-sort-hits ann-rng-step ann-rng-unit ann-ln ann-chunk-ranges
+          ann-exact-dist-slab ann-exact-l2-at ann-exact-l2x4! ann-exact-dot-at
+          ann-sort-hits ann-beam-hits ann-rng-step ann-rng-unit ann-ln ann-chunk-ranges
           ann-par-chunks ann-pack-hits-list! ann-unpack-hits-all
           HnswConfig make-hnswconfig hnswconfig-p
           hnswconfig-metric hnswconfig-m hnswconfig-ef-construction
@@ -312,6 +312,10 @@
       v
       (div-f64-vec! (f64-vec-set v j (f64/ (f64-vec-ref v j) denom)) denom (fx+ j 1) dim)))
 
+  ;; Row weight: 1 / sqrt(sq) for non-zero rows when unit? is true, else 1.0.
+  (def- unit-weight ((sq f64) (unit? bool)) -> f64
+    (if (and unit? (f64> sq 0.0)) (f64/ 1.0 (f64sqrt sq)) 1.0))
+
   ;; Computes sample mean of ns evenly-spaced rows (unit-normalized when unit? is true).
   (def- sample-mean-loop ((data f32-vec) (norms2 f64-vec) (n i64) (dim i64) (ns i64)
                           (k i64) (unit? bool) (acc !f64-vec)) -> f64-vec
@@ -319,7 +323,7 @@
       (div-f64-vec! acc (f64 ns) 0 dim)
       (let* ((row (fx/ (fx* k n) ns))
              (sq (f64-vec-ref norms2 row))
-             (w (if (and unit? (f64> sq 0.0)) (f64/ 1.0 (f64sqrt sq)) 1.0)))
+             (w (unit-weight sq unit?)))
         (sample-mean-loop data norms2 n dim ns (fx+ k 1) unit?
           (accum-row-f64! data (fx* row dim) w 0 dim acc)))))
 
@@ -331,26 +335,16 @@
       (let ((df (f64- (f64* w (f32-vec-ref data (fx+ roff j))) (f64-vec-ref center j))))
         (shifted-norm2-f64 data roff w center (fx+ j 1) dim (f64+ acc (f64* df df))))))
 
-  ;; Max shifted squared norm over ns evenly-spaced sample rows.
+  ;; Max shifted squared norm over ns evenly-spaced sample rows (every row when ns = n).
   (def- sample-max-var ((data f32-vec) (norms2 f64-vec) (center f64-vec) (n i64) (dim i64)
                         (ns i64) (k i64) (unit? bool) (mx f64)) -> f64
     (if (fx>= k ns)
       mx
       (let* ((row (fx/ (fx* k n) ns))
              (sq (f64-vec-ref norms2 row))
-             (w (if (and unit? (f64> sq 0.0)) (f64/ 1.0 (f64sqrt sq)) 1.0))
+             (w (unit-weight sq unit?))
              (v (shifted-norm2-f64 data (fx* row dim) w center 0 dim 0.0)))
         (sample-max-var data norms2 center n dim ns (fx+ k 1) unit? (if (f64> v mx) v mx)))))
-
-  ;; Max shifted squared norm over all n rows (unit-normalized when unit? is true).
-  (def- all-max-shifted-n2 ((data f32-vec) (norms2 f64-vec) (center f64-vec) (i i64) (n i64)
-                            (dim i64) (unit? bool) (mx f64)) -> f64
-    (if (fx>= i n)
-      mx
-      (let* ((sq (f64-vec-ref norms2 i))
-             (w (if (and unit? (f64> sq 0.0)) (f64/ 1.0 (f64sqrt sq)) 1.0))
-             (v (shifted-norm2-f64 data (fx* i dim) w center 0 dim 0.0)))
-        (all-max-shifted-n2 data norms2 center (fx+ i 1) n dim unit? (if (f64> v mx) v mx)))))
 
   ;; @opt-hot Keep the whole span in one counted map so SIMD can guard the f64 scale and handle the tail.
   (def- scale-span! ((data f32-vec) (src i64) (slab !f32-vec) (dst i64) (j i64) (dim i64)
@@ -382,7 +376,7 @@
     (if (fx>= i n)
       (cons slab tnorms)
       (let* ((sq (f64-vec-ref raw-norms i))
-             (w (if (and unit? (f64> sq 0.0)) (f64/ 1.0 (f64sqrt sq)) 1.0))
+             (w (unit-weight sq unit?))
              ((slab1 !f32-vec) (copy-row-centered! data (fx* i dim) w center scale slab (fx* i stride) 0 dim 0.0))
              (n2 (f32-vec-ref slab1 (fx+ (fx* i stride) dim))))
         (build-centered-slab! data raw-norms center scale unit? (fx+ i 1) n dim stride slab1
@@ -430,7 +424,7 @@
                           (mu-n2 (f64-vec-dot mu mu))
                           (var-est (sample-max-var data raw-norms mu n dim ns 0 nil 0.0)))
                      (if (f64> mu-n2 (f64* 4.0 var-est))
-                       (let* ((max-cn2 (all-max-shifted-n2 data raw-norms mu 0 n dim nil 0.0))
+                       (let* ((max-cn2 (sample-max-var data raw-norms mu n dim n 0 nil 0.0))
                               (sc (ann-pow2-scale max-cn2))
                               (s2 (f64* sc sc)))
                          (if (or (not (ann-finite? s2)) (not (f64> s2 0.0)) (f64> (f64* max-cn2 s2) 1.0e34))
@@ -449,7 +443,7 @@
                    (let* ((mu-u (if all-nz (sample-mean-loop data raw-norms n dim ns 0 t (f64-vec-make dim 0.0)) empty-c))
                           (mu-un2 (if all-nz (f64-vec-dot mu-u mu-u) 0.0)))
                      (if (and all-nz (f64> mu-un2 0.81))
-                       (let* ((max-un2 (all-max-shifted-n2 data raw-norms mu-u 0 n dim t 0.0))
+                       (let* ((max-un2 (sample-max-var data raw-norms mu-u n dim n 0 t 0.0))
                               (sc-raw (ann-pow2-scale max-un2))
                               (sc (if (f64> sc-raw 1125899906842624.0) 1125899906842624.0 sc-raw))
                               (pr (build-centered-slab! data raw-norms mu-u sc t 0 n dim stride
@@ -505,18 +499,19 @@
        (qform-zero-pad! (fx+ dim 1) stride (f32-vec-set dst dim (if (fx= mc 0) 1.0 0.0))))
       (t (qform-zero-pad! j stride dst))))
 
-  ;; Writes centered-and-scaled augmented query form -2 * (w * src[soff+j] - center[j]) * scale into dst[0..stride).
+  ;; @opt-hot Writes centered-and-scaled query lanes -2 * (w * src[soff+j] - center[j]) * scale into dst[j..dim).
+  (def- qform-centered-span! ((src f32-vec) (soff i64) (w f64) (center f64-vec) (scale f64)
+                              (j i64) (dim i64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= j dim)
+      dst
+      (let ((v (f64* -2.0 (f64* (f64- (f64* w (f32-vec-ref src (fx+ soff j))) (f64-vec-ref center j)) scale))))
+        (qform-centered-span! src soff w center scale (fx+ j 1) dim (f32-vec-set dst j v)))))
+
+  ;; Writes the centered-and-scaled augmented query form (norm lane 1.0, zero padding) into dst[0..stride).
   (def- qform-centered-into! ((src f32-vec) (soff i64) (w f64) (center f64-vec) (scale f64)
-                              (dim i64) (stride i64) (j i64) (dst !f32-vec)) -> !f32-vec
-    (cond
-      ((fx>= j stride) dst)
-      ((fx< j dim)
-       (let ((v (f64* -2.0 (f64* (f64- (f64* w (f32-vec-ref src (fx+ soff j))) (f64-vec-ref center j)) scale))))
-         (qform-centered-into! src soff w center scale dim stride (fx+ j 1) (f32-vec-set dst j v))))
-      ((fx= j dim)
-       (qform-centered-into! src soff w center scale dim stride (fx+ j 1) (f32-vec-set dst j 1.0)))
-      (t
-       (qform-centered-into! src soff w center scale dim stride (fx+ j 1) (f32-vec-set dst j 0.0)))))
+                              (dim i64) (stride i64) (dst !f32-vec)) -> !f32-vec
+    (qform-zero-pad! (fx+ dim 1) stride
+      (f32-vec-set (qform-centered-span! src soff w center scale 0 dim dst) dim 1.0)))
 
   ;; Builds an augmented query form f32-vec of length stride for query q[qoff..qoff+dim) with squared norm qn2.
   (def ann-qform ((mc i64) (q f32-vec) (qoff i64) (dim i64) (stride i64) (qn2 f64)) -> f32-vec
@@ -536,12 +531,12 @@
           (scale (searchctx-scale sc)))
       (cond
         ((and (fx= mc 0) (fx> (f64-vec-len ctr) 0))
-         (qform-centered-into! q qoff 1.0 ctr scale d stride 0 qbuf))
+         (qform-centered-into! q qoff 1.0 ctr scale d stride qbuf))
         ((fx= mc 0)
          (ann-qform-into! 0 q qoff d stride (f64* -2.0 scale) 0 qbuf))
         ((and (fx= mc 1) (fx= smc 0))
          (if (f64> qn2 0.0)
-           (qform-centered-into! q qoff (f64/ 1.0 (f64sqrt qn2)) ctr scale d stride 0 qbuf)
+           (qform-centered-into! q qoff (f64/ 1.0 (f64sqrt qn2)) ctr scale d stride qbuf)
            (qform-zero-pad! 0 stride qbuf)))
         ((fx= mc 1)
          (let ((scq (if (f64> qn2 0.0) (f64/ -1.0 (f64sqrt qn2)) 0.0)))
@@ -584,7 +579,31 @@
     (if (fx>= j dim)
       acc
       (let ((end4 (fx+ j (fxand (fx- dim j) -4))))
-        (exact-l2-loop1 a ao b bo end4 dim (exact-l2-loop4 a ao b bo j end4 acc)))))
+        (f64- (exact-l2-loop1 a ao b bo end4 dim (exact-l2-loop4 a ao b bo j end4 acc)) 0.0))))
+
+  ;; @opt-hot Interleaved exact f64 L2 of q[j..qe) to 4 rows of raw (row lane = r + j, left-to-right sums), stored at
+  ;; s[o], s[o+2], s[o+4], s[o+6].
+  (def- l2x4-loop! ((s !f64-vec) (o i64) (q &f32-vec) (raw &f32-vec) (r0 i64) (r1 i64) (r2 i64) (r3 i64)
+                    (j i64) (qe i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64)) -> !f64-vec
+    (if (fx>= j qe)
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set s o a0) (fx+ o 2) a1) (fx+ o 4) a2) (fx+ o 6) a3)
+      (let* ((x (f32-vec-ref q j))
+             (e0 (f64- x (f32-vec-ref raw (fx+ r0 j))))
+             (e1 (f64- x (f32-vec-ref raw (fx+ r1 j))))
+             (e2 (f64- x (f32-vec-ref raw (fx+ r2 j))))
+             (e3 (f64- x (f32-vec-ref raw (fx+ r3 j)))))
+        (l2x4-loop! s o q raw r0 r1 r2 r3 (fx+ j 1) qe
+          (f64+ a0 (f64* e0 e0)) (f64+ a1 (f64* e1 e1)) (f64+ a2 (f64* e2 e2)) (f64+ a3 (f64* e3 e3))))))
+
+  ;; First lane of the row whose id is stored at s[i] (the id itself for stride 1).
+  (def- id-row ((s &f64-vec) (i i64) (stride i64)) -> i64
+    (fx* stride (f64->int (f64-vec-ref s i))))
+
+  ;; Replaces the keys of 4 consecutive (key, id) pairs at s[o..o+8) with exact f64 L2 from q[qo..qo+d) to rows id*stride.
+  (def ann-exact-l2x4! ((s !f64-vec) (o i64) (q &f32-vec) (qo i64) (raw &f32-vec) (stride i64) (d i64)) -> !f64-vec
+    (let ((r0 (fx- (id-row s (fx+ o 1) stride) qo)) (r1 (fx- (id-row s (fx+ o 3) stride) qo))
+          (r2 (fx- (id-row s (fx+ o 5) stride) qo)) (r3 (fx- (id-row s (fx+ o 7) stride) qo)))
+      (l2x4-loop! s o q raw r0 r1 r2 r3 qo (fx+ qo d) 0.0 0.0 0.0 0.0)))
 
   ;; 4x-unrolled #505-BCE exact f64 dot loop preserving exact left-to-right summation order.
   (def- exact-dot-loop4 ((a f32-vec) (ao i64) (b f32-vec) (bo i64) (j i64) (end4 i64) (acc f64)) -> f64
@@ -611,7 +630,17 @@
     (if (fx>= j dim)
       acc
       (let ((end4 (fx+ j (fxand (fx- dim j) -4))))
-        (exact-dot-loop1 a ao b bo end4 dim (exact-dot-loop4 a ao b bo j end4 acc)))))
+        (f64- (exact-dot-loop1 a ao b bo end4 dim (exact-dot-loop4 a ao b bo j end4 acc)) 0.0))))
+
+  ;; Unboxed read-only exact f64 dot of q[qo..qo+d) and slab[so..so+d) for private callers.
+  (def- row-dot ((q f32-vec) (qo i64) (slab f32-vec) (so i64) (d i64)) -> f64
+    (let ((e4 (fxand d -4)))
+      (exact-dot-loop1 q qo slab so e4 d (exact-dot-loop4 q qo slab so 0 e4 0.0))))
+
+  ;; Unboxed read-only exact f64 squared L2 of q[qo..qo+d) and slab[so..so+d) for private callers.
+  (def- row-l2 ((q f32-vec) (qo i64) (slab f32-vec) (so i64) (d i64)) -> f64
+    (let ((e4 (fxand d -4)))
+      (exact-l2-loop1 q qo slab so e4 d (exact-l2-loop4 q qo slab so 0 e4 0.0))))
 
   ;; Exact f64 squared L2 between transformed query (w * q[qoff+j] - center[j]) * scale and slab row [soff..).
   (def- exact-l2-centered ((q f32-vec) (qoff i64) (w f64) (center f64-vec) (scale f64)
@@ -636,16 +665,16 @@
     (let ((soff (fx* u stride)))
       (cond
         ((fx= mc 0)
-         (ann-exact-l2-at q qoff slab soff 0 dim 0.0))
+         (row-l2 q qoff slab soff dim))
         ((fx= mc 1)
          (let ((vn2 (f64-vec-ref norms2 u)))
            (if (or (not (f64> qn2 0.0)) (not (f64> vn2 0.0)))
              1.0
-             (let* ((dot (f64/ (ann-exact-dot-at q qoff slab soff 0 dim 0.0) (f64sqrt qn2)))
+             (let* ((dot (f64/ (row-dot q qoff slab soff dim) (f64sqrt qn2)))
                     (c (cond ((f64> dot 1.0) 1.0) ((f64< dot -1.0) -1.0) (t dot))))
                (f64- 1.0 c)))))
         (t
-         (f64- 0.0 (ann-exact-dot-at q qoff slab soff 0 dim 0.0))))))
+         (f64- 0.0 (row-dot q qoff slab soff dim))))))
 
   ;; Exact reported distance for a candidate row u under SearchCtx's (mc, slab-mc, center, scale).
   (def- search-exact-dist ((sc SearchCtx) (q f32-vec) (qoff i64) (qn2 f64) (u i64)) -> f64
@@ -663,7 +692,7 @@
         ((and (fx= mc 0) (not (f64= scale 1.0)))
          (f64/ (exact-l2-scaled q qoff scale slab soff 0 d 0.0) (f64* scale scale)))
         ((fx= mc 0)
-         (ann-exact-l2-at q qoff slab soff 0 d 0.0))
+         (row-l2 q qoff slab soff d))
         ((and (fx= mc 1) (fx= smc 0))
          (if (not (f64> qn2 0.0))
            1.0
@@ -673,11 +702,11 @@
          (let ((vn2 (f64-vec-ref (searchctx-norms2 sc) u)))
            (if (or (not (f64> qn2 0.0)) (not (f64> vn2 0.0)))
              1.0
-             (let* ((dot (f64/ (ann-exact-dot-at q qoff slab soff 0 d 0.0) (f64sqrt qn2)))
+             (let* ((dot (f64/ (row-dot q qoff slab soff d) (f64sqrt qn2)))
                     (c (cond ((f64> dot 1.0) 1.0) ((f64< dot -1.0) -1.0) (t dot))))
                (f64- 1.0 c)))))
         (t
-         (f64/ (f64- 0.0 (ann-exact-dot-at q qoff slab soff 0 d 0.0)) scale)))))
+         (f64/ (f64- 0.0 (row-dot q qoff slab soff d)) scale)))))
 
   ;; Query-side additive constant matching augmented-slab dot keys (||q||^2 for L2, 1.0 for cosine, 0.0 for dot).
   (def- query-const ((mc i64) (qn2 f64)) -> f64
@@ -919,17 +948,17 @@
 
   ;; Greedy descent above new node u's level (strictly self-tail-recursive); stores final (cur, ckey, layer) in s[0..2].
   (def- hb-greedy ((g &i32-vec) (s !f64-vec) (ctx BuildCtx) (qu &f32-vec) (ulvl i64)
-                   (cur i64) (ckey f64) (layer i64) (hops i64) (eu u8-vec)) -> !f64-vec
+                   (cur i64) (ckey f64) (layer i64) (hops i64)) -> !f64-vec
     (cond
       ((fx<= layer ulvl) (f64-vec-set (f64-vec-set (f64-vec-set s 0 (f64 cur)) 1 ckey) 2 (f64 layer)))
       ((fx< (i32-vec-ref (buildctx-levels ctx) cur) layer)
-       (hb-greedy g s ctx qu ulvl cur ckey (fx- layer 1) 0 eu))
+       (hb-greedy g s ctx qu ulvl cur ckey (fx- layer 1) 0))
       (t
        (let* ((b (graph-blk (buildctx-n ctx) (buildctx-b0 ctx) (buildctx-bu ctx)
                    (buildctx-up-off ctx) cur layer))
               (cnt (imin (buildctx-m ctx) (imax 0 (i32-vec-ref g b)))))
          (if (or (fx<= cnt 0) (fx>= hops (buildctx-n ctx)))
-           (hb-greedy g s ctx qu ulvl cur ckey (fx- layer 1) 0 eu)
+           (hb-greedy g s ctx qu ulvl cur ckey (fx- layer 1) 0)
            (let* (((sd !f64-vec) (f32-vec-dot-batch qu (buildctx-slab ctx) (buildctx-stride ctx)
                                    (buildctx-stride ctx) g (fx+ b 1) cnt s))
                   (bi (argmin-hop sd 0 cnt -1 ckey)))
@@ -937,9 +966,9 @@
                (let ((bu (i32-vec-ref g (fx+ b (fx+ 1 bi))))
                      (bk (f64-vec-ref sd bi)))
                  (if (fx>= (i32-vec-ref (buildctx-levels ctx) bu) layer)
-                   (hb-greedy g sd ctx qu ulvl bu bk layer (fx+ hops 1) eu)
-                   (hb-greedy g sd ctx qu ulvl cur ckey (fx- layer 1) 0 eu)))
-               (hb-greedy g sd ctx qu ulvl cur ckey (fx- layer 1) 0 eu))))))))
+                   (hb-greedy g sd ctx qu ulvl bu bk layer (fx+ hops 1))
+                   (hb-greedy g sd ctx qu ulvl cur ckey (fx- layer 1) 0)))
+               (hb-greedy g sd ctx qu ulvl cur ckey (fx- layer 1) 0))))))))
 
   ;; Runs layer-0 search in one native f32-beam-search call, or steps upper layers via f32-beam-step, returning sorted s.
   (def- hb-search ((g &i32-vec) (s !f64-vec) (ctx BuildCtx) (qu &f32-vec) (layer i64) (ef i64) (eu u8-vec)) -> !f64-vec
@@ -983,7 +1012,7 @@
                       ((qu1 !f32-vec) (slab-row-qform-into! (buildctx-mc ctx) (buildctx-slab ctx) u
                                         (buildctx-dim ctx) stride qu))
                       (key (f32-vec-dot-at qu1 0 (buildctx-slab ctx) (fx* ep stride) stride))
-                      ((s1 !f64-vec) (hb-greedy g s ctx qu1 nlvl ep key maxl 0 eu))
+                      ((s1 !f64-vec) (hb-greedy g s ctx qu1 nlvl ep key maxl 0))
                       (c1 (f64->int (f64-vec-ref s1 0)))
                       (k1 (f64-vec-ref s1 1))
                       (l1 (f64->int (f64-vec-ref s1 2))))
@@ -1145,13 +1174,11 @@
   (def- copy-u8-prefix! ((src u8-vec) (dst !u8-vec) (i i64) (cnt i64)) -> !u8-vec
     (if (fx>= i cnt) dst (copy-u8-prefix! src (u8-vec-set dst i (u8-vec-ref src i)) (fx+ i 1) cnt)))
 
-  ;; Deterministically derives the level of slot u from seed and M (matching sequential assign-levels).
-  (def- level-for-slot ((seed i64) (m i64) (slot i64) (i i64)) -> i64
-    (let ((st (ann-rng-unit seed)))
-      (if (fx= i slot)
-        (let ((raw (f64->int (f64* (f64- 0.0 (ann-ln (cdr st))) (f64/ 1.0 (ann-ln (f64 m)))))))
-          (imin 64 (imax 0 (if (fixnump raw) raw 0))))
-        (level-for-slot (car st) m slot (fx+ i 1)))))
+  ;; Derives the level of slot from seed and M by O(1) PRNG jump-ahead (matching sequential assign-levels).
+  (def- level-for-slot ((seed i64) (m i64) (slot i64)) -> i64
+    (let* ((st (ann-rng-unit (fxand (fx+ seed (fx* slot 704602925438635313)) 1152921504606846975)))
+           (raw (f64->int (f64* (f64- 0.0 (ann-ln (cdr st))) (f64/ 1.0 (ann-ln (f64 m)))))))
+      (imin 64 (imax 0 (if (fixnump raw) raw 0)))))
 
   ;; Prepares one transformed slab row and stored norm2 for incremental insertion into idx.
   (def- prep-insert-row ((mc i64) (smc i64) (ctr f64-vec) (scale f64) (dim i64) (stride i64)
@@ -1177,10 +1204,10 @@
            (let ((row (copy-row-scaled! v 0 (f32-vec-make stride 0.0) 0 0 dim sc (if (fx= mc 0) tsq 0.0))))
              (res/Ok (cons row tsq))))))))
 
-  ;; Appends one prepared row of length stride onto an existing augmented slab via bulk memcpy.
+  ;; Appends one prepared row of length stride onto an existing augmented slab.
   (def- append-slab-prepared ((old f32-vec) (n i64) (stride i64) (row f32-vec)) -> f32-vec
-    (let ((raw (bytes-concat (list (bytes-from-tvec old 0 (fx* n stride)) (bytes-from-tvec row 0 stride)))))
-      (bytes-to-f32-vec raw 0 (fx* (fx+ n 1) stride))))
+    (let ((tot (fx* n stride)))
+      (scale-span! row 0 (scale-span! old 0 (f32-vec-make (fx+ tot stride) 0.0) 0 0 tot 1.0) tot 0 stride 1.0)))
 
   ;; Incrementally inserts one vector v into an existing HNSW index, returning a new immutable HnswIndex.
   (def hnsw-insert ((idx HnswIndex) (v f32-vec)) -> (res/Result HnswIndex str)
@@ -1212,7 +1239,7 @@
              (match (prep-insert-row mc smc ctr sc d stride v sq)
                ((res/Err e) (res/Err e))
                ((res/Ok rn)
-                (let* ((ulvl (level-for-slot (ann-fix (hnswindex-seed idx)) m n 0))
+                (let* ((ulvl (level-for-slot (ann-fix (hnswindex-seed idx)) m n))
                        (us0 (ann-fix (hnswindex-up-slots idx)))
                        (us1 (fx+ us0 ulvl)))
                   (if (or (not (ann-fits-mul? n1 b0 max-l))
@@ -1294,18 +1321,18 @@
   ;; Greedy upper-layer descent from max-layer down to layer 1, using zero-beam argmin-hop directly on dot scores.
   (def- hq-greedy-l0 ((s !f64-vec) (sc SearchCtx) (qf &f32-vec) (cur i64) (ckey f64)
                       (layer i64) (hops i64) (k i64) (ef i64) (ccap i64)
-                      (tb i64) (sl i64) (eu u8-vec) (tmp i32-vec)) -> !f64-vec
+                      (sl i64) (tmp i32-vec)) -> !f64-vec
     (cond
       ((fx<= layer 0) (search-one-beam-l0 s sc qf cur k ef ccap sl tmp))
       ((fx< (i32-vec-ref (searchctx-levels sc) cur) layer)
-       (hq-greedy-l0 s sc qf cur ckey (fx- layer 1) 0 k ef ccap tb sl eu tmp))
+       (hq-greedy-l0 s sc qf cur ckey (fx- layer 1) 0 k ef ccap sl tmp))
       (t
        (let* ((g (searchctx-graph sc))
               (b (graph-blk (searchctx-n sc) (searchctx-b0 sc) (searchctx-bu sc)
                    (searchctx-up-off sc) cur layer))
               (cnt (imin (searchctx-m sc) (imax 0 (i32-vec-ref g b)))))
          (if (or (fx<= cnt 0) (fx>= hops (searchctx-n sc)))
-           (hq-greedy-l0 s sc qf cur ckey (fx- layer 1) 0 k ef ccap tb sl eu tmp)
+           (hq-greedy-l0 s sc qf cur ckey (fx- layer 1) 0 k ef ccap sl tmp)
            (let* (((sd !f64-vec) (f32-vec-dot-batch qf (searchctx-slab sc) (searchctx-stride sc)
                                    (searchctx-stride sc) g (fx+ b 1) cnt s))
                   (bi (argmin-hop sd 0 cnt -1 ckey)))
@@ -1314,38 +1341,51 @@
                      (bk (f64-vec-ref sd bi)))
                  (if (and (fx>= bu 0) (fx< bu (searchctx-n sc))
                           (fx>= (i32-vec-ref (searchctx-levels sc) bu) layer))
-                   (hq-greedy-l0 sd sc qf bu bk layer (fx+ hops 1) k ef ccap tb sl eu tmp)
-                   (hq-greedy-l0 sd sc qf cur ckey (fx- layer 1) 0 k ef ccap tb sl eu tmp)))
-               (hq-greedy-l0 sd sc qf cur ckey (fx- layer 1) 0 k ef ccap tb sl eu tmp))))))))
-
-  ;; Extracts up to k sorted hits from beam 520, refining distances in exact f64 and sorting by (dist asc, id asc).
-  (def- extract-hits ((s f64-vec) (sc SearchCtx) (q f32-vec) (qoff i64) (qn2 f64)
-                      (j i64) (k i64) (acc (list AnnHit))) -> (vec AnnHit)
-    (if (fx>= j k)
-      (ann-sort-hits acc)
-      (let ((key (f64-vec-ref s (fx+ 524 (fx* 2 j)))))
-        (if (not (f64< key 1.0e299))
-          (ann-sort-hits acc)
-          (let* ((id (f64->int (f64-vec-ref s (fx+ 525 (fx* 2 j)))))
-                 (d (search-exact-dist sc q qoff qn2 id)))
-            (extract-hits s sc q qoff qn2 (fx+ j 1) k (cons (make-annhit id d) acc)))))))
+                   (hq-greedy-l0 sd sc qf bu bk layer (fx+ hops 1) k ef ccap sl tmp)
+                   (hq-greedy-l0 sd sc qf cur ckey (fx- layer 1) 0 k ef ccap sl tmp)))
+               (hq-greedy-l0 sd sc qf cur ckey (fx- layer 1) 0 k ef ccap sl tmp))))))))
 
   ;; Runs greedy descent + layer-0 beam search for one query into affine scratch s using prefilled query form qf.
   (def- search-one-beam ((s !f64-vec) (sc SearchCtx) (qf &f32-vec)
-                         (k i64) (ef i64) (ccap i64) (tb i64) (sl i64)
-                         (eu u8-vec) (tmp i32-vec)) -> !f64-vec
+                         (k i64) (ef i64) (ccap i64) (sl i64)
+                         (tmp i32-vec)) -> !f64-vec
     (let* ((stride (searchctx-stride sc))
            (ep (searchctx-ep sc))
            (epk (f32-vec-dot-at qf 0 (searchctx-slab sc) (fx* ep stride) stride)))
-      (hq-greedy-l0 s sc qf ep epk (searchctx-max-layer sc) 0 k ef ccap tb sl eu tmp)))
+      (hq-greedy-l0 s sc qf ep epk (searchctx-max-layer sc) 0 k ef ccap sl tmp)))
+
+  ;; Rescores the first k sorted hits of beam 520 in exact f64 and re-sorts them by (dist asc, id asc); s[523] = hit count.
+  (def- rescore-beam! ((s !f64-vec) (sc SearchCtx) (q f32-vec) (qoff i64) (qn2 f64) (j i64) (k i64)) -> !f64-vec
+    (let ((o (fx+ 524 (fxshl j 1))) (d (searchctx-dim sc)) (st (searchctx-stride sc)))
+      (cond
+        ((or (fx>= j k) (not (f64< (f64-vec-ref s o) 1.0e299)))
+         (f64-beam-sort (f64-vec-set s 523 (f64 j)) 520 k))
+        ((and (fx= (searchctx-mc sc) 0) (fx<= (fx+ j 4) k) (f64< (f64-vec-ref s (fx+ o 6)) 1.0e299)
+              (fx= (f64-vec-len (searchctx-center sc)) 0) (f64= (searchctx-scale sc) 1.0))
+         (rescore-beam! (ann-exact-l2x4! s o q qoff (searchctx-slab sc) st d) sc q qoff qn2 (fx+ j 4) k))
+        (t
+         (let ((dist (search-exact-dist sc q qoff qn2 (id-row s (fx+ o 1) 1))))
+           (rescore-beam! (f64-vec-set s o dist) sc q qoff qn2 (fx+ j 1) k))))))
+
+  ;; Prepends pairs [0..j) of the sorted beam at b onto acc and returns the hit vector.
+  (def- beam-hits-loop ((s &f64-vec) (b i64) (j i64) (acc (list AnnHit))) -> (vec AnnHit)
+    (if (fx<= j 0)
+      (apply vec acc)
+      (let ((o (fx+ (fx+ b 2) (fxshl j 1))))
+        (beam-hits-loop s b (fx- j 1)
+          (cons (make-annhit (id-row s (fx+ o 1) 1) (f64-vec-ref s o)) acc)))))
+
+  ;; Materializes the first min(k, result count) hits of the sorted beam at b.
+  (def ann-beam-hits ((s &f64-vec) (b i64) (k i64)) -> (vec AnnHit)
+    (beam-hits-loop s b (imin k (id-row s (fx+ b 3) 1)) nil))
 
   ;; Executes one single query and returns its canonically sorted AnnHit vector.
   (def- search-one-hits ((sc SearchCtx) (q f32-vec) (qn2 f64) (k i64) (ef i64)
-                         (ccap i64) (tb i64) (sl i64)) -> (vec AnnHit)
+                         (ccap i64) (sl i64)) -> (vec AnnHit)
     (let* ((qf (search-qform sc q 0 qn2))
-           (s (search-one-beam (make-scratch (searchctx-n sc) sl) sc qf k ef ccap tb sl
-                (u8-vec-make 0 0) (i32-vec-make 1 0))))
-      (extract-hits s sc q 0 qn2 0 k nil)))
+           ((s !f64-vec) (search-one-beam (make-scratch (searchctx-n sc) sl) sc qf k ef ccap sl (i32-vec-make 1 0)))
+           ((s1 !f64-vec) (rescore-beam! s sc q 0 qn2 0 k)))
+      (ann-beam-hits s1 520 k)))
 
   ;; Builds SearchCtx using empty skip mask when live-count == n (enables fastest pool walk).
   (def- make-search-ctx ((idx HnswIndex) (skip u8-vec)) -> SearchCtx
@@ -1428,7 +1468,7 @@
                        (sc (make-search-ctx idx skip)))
                   (if (fx> (scratch-lanes n (cdr lay)) (ann-fix (annlimits-max-lanes lim)))
                     (res/Err "hnsw: query scratch exceeds AnnLimits max-lanes")
-                    (res/Ok (search-one-hits sc query qn2 ki efi ccap (car lay) (cdr lay)))))))))))))
+                    (res/Ok (search-one-hits sc query qn2 ki efi ccap (cdr lay)))))))))))))
 
   ;; Searches idx using the index's configured default ef-search.
   (def hnsw-search ((idx HnswIndex) (query f32-vec) (k int)) -> (res/Result (vec AnnHit) str)
@@ -1476,82 +1516,33 @@
                            (sc (make-search-ctx idx (car fp))))
                       (if (fx> (scratch-lanes n (cdr lay)) (ann-fix (annlimits-max-lanes lim)))
                         (res/Err "hnsw: query scratch exceeds AnnLimits max-lanes")
-                        (res/Ok (search-one-hits sc query qn2 ki efi ccap (car lay) (cdr lay)))))))))))))))
+                        (res/Ok (search-one-hits sc query qn2 ki efi ccap (cdr lay)))))))))))))))
 
-  ;; Inserts one exact (dist, id) pair into sorted scratch slice s[2..2+2*p) in canonical (dist asc, id asc) order.
-  (def- insert-hit-pair! ((s !f64-vec) (p i64) (dist f64) (id i64)) -> !f64-vec
-    (if (fx<= p 0)
-      (f64-vec-set (f64-vec-set s 2 dist) 3 (f64 id))
-      (let* ((po (fx+ 2 (fxshl (fx- p 1) 1)))
-             (dp (f64-vec-ref s po))
-             (ip (f64->int (f64-vec-ref s (fx+ po 1)))))
-        (if (or (f64< dist dp) (and (f64= dist dp) (fx< id ip)))
-          (let ((no (fx+ po 2)))
-            (insert-hit-pair! (f64-vec-set (f64-vec-set s no dp) (fx+ no 1) (f64 ip)) (fx- p 1) dist id))
-          (let ((no (fx+ po 2)))
-            (f64-vec-set (f64-vec-set s no dist) (fx+ no 1) (f64 id)))))))
-
-  ;; Refines top-k beam hits in exact f64 and insertion-sorts (dist, id) into s[2..2+2*got), storing got in s[0].
-  (def- rescore-sort-beam! ((s !f64-vec) (sc SearchCtx) (queries f32-vec) (qoff i64) (qn2 f64)
-                            (j i64) (k i64)) -> !f64-vec
-    (if (fx>= j k)
-      (f64-vec-set s 0 (f64 j))
-      (let ((key (f64-vec-ref s (fx+ 524 (fx* 2 j)))))
-        (if (not (f64< key 1.0e299))
-          (f64-vec-set s 0 (f64 j))
-          (let* ((id (f64->int (f64-vec-ref s (fx+ 525 (fx* 2 j)))))
-                 (dist (search-exact-dist sc queries qoff qn2 id)))
-            (rescore-sort-beam! (insert-hit-pair! s j dist id) sc queries qoff qn2 (fx+ j 1) k))))))
-
-  ;; Materializes sorted (dist, id) pairs from s[2..2+2*cnt) into a compact (vec AnnHit) with zero list churn.
-  (def- pairs-to-annhits ((s &f64-vec) (j i64) (cnt i64) (out (!vec AnnHit))) -> (vec AnnHit)
-    (if (fx>= j cnt) out
-      (let ((o (fx+ 2 (fxshl j 1))))
-        (pairs-to-annhits s (fx+ j 1) cnt
-          (vec-set out j (make-annhit (f64->int (f64-vec-ref s (fx+ o 1))) (f64-vec-ref s o)))))))
-
-  ;; Copies sorted (dist, id) pairs from s[2..2+2*cnt) into flat worker buffer out[base+1..base+1+2*cnt) as (id, dist).
+  ;; Copies cnt sorted (dist, id) pairs of beam 520 into flat worker buffer out[base+1..base+1+2*cnt) as (id, dist).
   (def- copy-pairs-flat! ((s &f64-vec) (j i64) (cnt i64) (base i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= j cnt) out
-      (let ((so (fx+ 2 (fxshl j 1)))
+      (let ((so (fx+ 524 (fxshl j 1)))
             (oo (fx+ (fx+ base 1) (fxshl j 1))))
         (copy-pairs-flat! s (fx+ j 1) cnt base
           (f64-vec-set (f64-vec-set out oo (f64-vec-ref s (fx+ so 1))) (fx+ oo 1) (f64-vec-ref s so))))))
 
-  ;; Extracts query i's top-k sorted hits from borrowed scratch s without consuming affine ownership.
-  (def- extract-chunk-hits ((s &f64-vec) (sc SearchCtx) (queries f32-vec) (qnorms f64-vec)
-                            (i i64) (d i64) (k i64) (j i64) (hacc (list AnnHit))) -> (vec AnnHit)
-    (if (fx>= j k)
-      (ann-sort-hits hacc)
-      (let ((key (f64-vec-ref s (fx+ 524 (fx* 2 j)))))
-        (if (not (f64< key 1.0e299))
-          (ann-sort-hits hacc)
-          (let* ((id (f64->int (f64-vec-ref s (fx+ 525 (fx* 2 j)))))
-                 (dist (search-exact-dist sc queries (fx* i d) (f64-vec-ref qnorms i) id)))
-            (extract-chunk-hits s sc queries qnorms i d k (fx+ j 1) (cons (make-annhit id dist) hacc)))))))
-
   ;; Runs queries[i..hi) sequentially in O(1) stack on Wasm32 --wasm-no-tail-call, reusing affine s and qbuf.
   (def- search-chunk-loop ((s !f64-vec) (qbuf !f32-vec) (sc SearchCtx) (queries f32-vec) (qnorms f64-vec)
-                          (i i64) (hi i64) (d i64) (k i64) (ef i64) (ccap i64) (tb i64) (sl i64)
-                          (eu u8-vec) (tmp i32-vec) (acc (list (vec AnnHit)))) -> (list (vec AnnHit))
+                          (i i64) (hi i64) (d i64) (k i64) (ef i64) (ccap i64) (sl i64)
+                          (tmp i32-vec) (acc (list (vec AnnHit)))) -> (list (vec AnnHit))
     (if (fx>= i hi)
       (reverse acc)
       (let* ((qoff (fx* i d))
              (qn2 (f64-vec-ref qnorms i))
              ((qb1 !f32-vec) (search-qform-into! sc queries qoff qn2 qbuf))
-             ((s1 !f64-vec) (search-one-beam s sc qb1 k ef ccap tb sl eu tmp)))
-        (if (fx<= k 250)
-          (let* (((s2 !f64-vec) (rescore-sort-beam! s1 sc queries qoff qn2 0 k))
-                 (got (f64->int (f64-vec-ref s2 0)))
-                 (hits (pairs-to-annhits s2 0 got (vec-make got (make-annhit 0 0.0)))))
-            (search-chunk-loop s2 qb1 sc queries qnorms (fx+ i 1) hi d k ef ccap tb sl eu tmp (cons hits acc)))
-          (let ((hits (extract-chunk-hits s1 sc queries qnorms i d k 0 nil)))
-            (search-chunk-loop s1 qb1 sc queries qnorms (fx+ i 1) hi d k ef ccap tb sl eu tmp (cons hits acc)))))))
+             ((s1 !f64-vec) (rescore-beam! (search-one-beam s sc qb1 k ef ccap sl tmp) sc queries qoff qn2 0 k))
+             (hits (ann-beam-hits s1 520 k)))
+        (search-chunk-loop s1 qb1 sc queries qnorms (fx+ i 1) hi d k ef ccap sl tmp (cons hits acc)))))
 
   ;; Runs queries[lo..hi) in parallel worker with inline query validation and zero-box flat f64-vec packing.
   (def- search-chunk-flat-loop! ((s !f64-vec) (qbuf !f32-vec) (idx HnswIndex) (sc SearchCtx) (queries f32-vec)
-                                 (lo i64) (i i64) (hi i64) (d i64) (k i64) (ef i64) (ccap i64) (tb i64) (sl i64)
-                                 (rstr i64) (eu u8-vec) (tmp i32-vec) (out !f64-vec)) -> f64-vec
+                                 (lo i64) (i i64) (hi i64) (d i64) (k i64) (ef i64) (ccap i64) (sl i64)
+                                 (rstr i64) (tmp i32-vec) (out !f64-vec)) -> f64-vec
     (if (fx>= i hi)
       out
       (let* ((qoff (fx* i d))
@@ -1559,12 +1550,11 @@
         (if (f64< qn2 0.0)
           (f64-vec-make 1 qn2)
           (let* (((qb1 !f32-vec) (search-qform-into! sc queries qoff qn2 qbuf))
-                 ((s1 !f64-vec) (search-one-beam s sc qb1 k ef ccap tb sl eu tmp))
-                 ((s2 !f64-vec) (rescore-sort-beam! s1 sc queries qoff qn2 0 k))
-                 (got (f64->int (f64-vec-ref s2 0)))
+                 ((s2 !f64-vec) (rescore-beam! (search-one-beam s sc qb1 k ef ccap sl tmp) sc queries qoff qn2 0 k))
+                 (got (f64->int (f64-vec-ref s2 523)))
                  (base (fx* (fx- i lo) rstr))
                  ((o1 !f64-vec) (copy-pairs-flat! s2 0 got base (f64-vec-set out base (f64 got)))))
-            (search-chunk-flat-loop! s2 qb1 idx sc queries lo (fx+ i 1) hi d k ef ccap tb sl rstr eu tmp o1))))))
+            (search-chunk-flat-loop! s2 qb1 idx sc queries lo (fx+ i 1) hi d k ef ccap sl rstr tmp o1))))))
 
   ;; Scans worker flat outputs in chunk order and returns the first validation error code (< 0.0) or 0.0 if all ok.
   (def- first-flat-err ((parts (vec f64-vec)) (w i64) (nw i64)) -> f64
@@ -1627,7 +1617,7 @@
                     (let* ((nc (if (or (fx<= nt 1) (fx<= nq 1)) 1 (ann-par-chunks nq nt)))
                            (rstr (fx+ 1 (fxshl ki 1)))
                            (max-m (fx+ (fx/ nq nc) 1))
-                           (use-flat (and (fx> nc 1) (fx<= ki 250) (ann-fits-mul? max-m rstr max-l))))
+                           (use-flat (and (fx> nc 1) (ann-fits-mul? max-m rstr max-l))))
                       (cond
                         (use-flat
                          (let* ((ranges (ann-chunk-ranges nq nc))
@@ -1636,8 +1626,8 @@
                                            (let* ((lo (car rg)) (hi (cdr rg)) (m (fx- hi lo)))
                                              (search-chunk-flat-loop! (make-scratch n (cdr lay))
                                                (f32-vec-make (searchctx-stride sc) 0.0) idx sc queries
-                                               lo lo hi d ki efi ccap (car lay) (cdr lay) rstr
-                                               (u8-vec-make 0 0) (i32-vec-make 1 0)
+                                               lo lo hi d ki efi ccap (cdr lay) rstr
+                                               (i32-vec-make 1 0)
                                                (f64-vec-make (fx* m rstr) 0.0))))
                                          ranges))
                                 (ec (first-flat-err parts 0 (len parts))))
@@ -1652,15 +1642,15 @@
                             (if (fx<= nc 1)
                               (res/Ok (apply vec (search-chunk-loop (make-scratch n (cdr lay))
                                                    (f32-vec-make (searchctx-stride sc) 0.0) sc queries qnorms
-                                                   0 nq d ki efi ccap (car lay) (cdr lay)
-                                                   (u8-vec-make 0 0) (i32-vec-make 1 0) nil)))
+                                                   0 nq d ki efi ccap (cdr lay)
+                                                   (i32-vec-make 1 0) nil)))
                               (let* ((ranges (ann-chunk-ranges nq nc))
                                      (parts (pmap-vec
                                               (lambda ((rg (pair i64 i64))) -> (list (vec AnnHit))
                                                 (search-chunk-loop (make-scratch n (cdr lay))
                                                   (f32-vec-make (searchctx-stride sc) 0.0) sc queries qnorms
-                                                  (car rg) (cdr rg) d ki efi ccap (car lay) (cdr lay)
-                                                  (u8-vec-make 0 0) (i32-vec-make 1 0) nil))
+                                                  (car rg) (cdr rg) d ki efi ccap (cdr lay)
+                                                  (i32-vec-make 1 0) nil))
                                               ranges)))
                                 (res/Ok (flatten-hit-chunks parts 0 (len parts) nil)))))))))))))))))))
 
