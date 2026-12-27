@@ -85,6 +85,19 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   transition over every held and wanted pair, and kills twelve planted faults. Every test assertion stayed
   where it was, and the release image still carries none of these symbols. The live KVM modes were skipped
   on the KVM-less build host, which had no `/dev/kvm`, so this entry doesn't claim they ran.
+- The AlienFS store authority in the unified x86-64 kernel now makes its wrapper decisions in Typed
+  Alien-S too. Live-domain scans, ticket and reply routing, grant and policy word packing, user-range
+  bounds, Space operation prechecks and the small non-atomic slice updates moved from
+  `kcapstone_afs.inc` (579 to 541 lines) to `capstone_afs_leaves.aln`, which verifies under
+  `--strict-unpriv` on x86-64 and AArch64, while the test-only expiry hook lives in its own module
+  that only test kernels link. C keeps every lock, atomic operation and external hook, because
+  externally defined objects wait on S3-8a, and lock order didn't change. Atomic snapshots now land
+  in explicit locals in their original order, since argument evaluation order isn't specified. Leaf
+  struct layouts join the build's ABI-LEAF-LAYOUT gate (195 to 342 checked fields), with
+  `_Static_assert`s for the strides it can't see. A Cut-1 slot outside the mask still sets the
+  emergency fence, and a device submission naming no real ticket fails closed instead of handing
+  back an unbacked token. The differential suite covers 19,057 boundary and fuzz cases and kills
+  twelve planted mutations, but no live KVM kernel boot was run on this host.
 - The ML runtime no longer carries C that production never runs. This removes callerless helpers, macros, enum
   names, leaf prototypes and build-flag guards, including two retired FP8 headers, while tests now call the
   production functions directly where a test-only wrapper used to hide them. Apart from one Alien-S leaf that

@@ -1,0 +1,474 @@
+;;; examples/alien_os/unified_x64/capstone_kernel/capstone_afs_leaves.aln
+;;; Freestanding MIR-verified Typed Alien-S wrapper leaves for the Ring-0
+;;; kernel AlienFS store authority (examples/alien_os/unified_x64/kcapstone_afs.inc).
+;;;
+;;; The store-authority state machines live in capstone_kafs_s.als. This module
+;;; owns the pure decisions that used to sit between those leaves and the C
+;;; locks: live-domain scans, ticket and reply routing, grant and policy word
+;;; packing, user-range bounds, Space operation prechecks, and the small
+;;; non-atomic slice updates that need no external object. C still acquires
+;;; every spinlock, performs every atomic load and store, and calls the
+;;; crypto, IPC, device and user-copy hooks, because externally defined
+;;; objects and their lock words wait on S3-8a.
+;;;
+;;; Compiled for x86-64-none and aarch64-none with --alien-s -Os --verify-ir
+;;; (slices and i64 scalars only, so no leaf loads a pointer, names an
+;;; undefined symbol, or touches SIMD/x87 state). Every C struct field below
+;;; goes through a struct-layout whose compiler-emitted offsets and size
+;;; build_unified.aln cross-checks against kabi_kernel.aln and kabi_spec.aln
+;;; in its ABI-LEAF-LAYOUT gate, so a field that moves in the ABI tables
+;;; breaks the build instead of quietly changing what a leaf reads. The gate
+;;; cannot see table strides and extents or the raw slices that have no C
+;;; struct (the scheduler state words, the moved-page payload and the
+;;; 36-byte Space epoch slice), so kcapstone_afs.inc pins those with
+;;; _Static_assert against the generated ABI headers.
+
+;; Boot information (struct boot_info_cap, 88 B; array fields split into words).
+(struct-layout BootInfoCap
+  (magic u64) (version u32) (flags u32) (kernel_size u64)
+  (kernel_sha256 u64) (sha1 u64) (sha2 u64) (sha3 u64)
+  (test_mode u64) (floor_init_svn u64) (reserved u64) (reserved1 u64))
+
+;; Domain record prefix (the first 408 B of struct dom, whose 1256-byte stride
+;; the C caller pins; arg and ring are split into words).
+(struct-layout AfsWDomHdr
+  (pml4 u64) (pdpt u64) (pd u64) (pt u64) (cr3 u64) (entry u64)
+  (arg u64) (arg1 u64) (arg2 u64)
+  (used i32) (parent i32) (end i32) (exit_code i32) (irq_wait i32) (ipc_wait i32)
+  (moved i32) (cpu_mask u32) (loaded_cpu_mask u32) (move_slots u32)
+  (move_pending u32) (caps_granted u32)
+  (fvec u64) (ferr u64) (fcr2 u64) (frip u64) (pages u64)
+  (ring u64) (ring1 u64) (ring2 u64) (ring3 u64) (ring4 u64) (ring5 u64)
+  (ring6 u64) (ring7 u64) (ring8 u64) (ring9 u64) (ring10 u64) (ring11 u64)
+  (ring12 u64) (ring13 u64) (ring14 u64) (ring15 u64) (ring16 u64) (ring17 u64)
+  (ring18 u64) (ring19 u64) (ring20 u64) (ring21 u64) (ring22 u64) (ring23 u64)
+  (ring24 u64) (ring25 u64)
+  (dom_id u32) (role_kind u32) (untrusted u32) (ipc_closed u32)
+  (ipc_in_flight u32) (ring_reserved u32) (svc_ready u32) (quarantined u32)
+  (dom_gen u64))
+
+;; Reply ticket (struct reply_ticket, 208 B; digest and reply split into words).
+(struct-layout ReplyTicket
+  (state u8) (err_code u8) (opcode u16) (req_tag u16) (req_tx_id u16)
+  (req_dom_id u32) (dst_dom_id u32)
+  (boot_id u64) (req_dom_gen u64) (dst_dom_gen u64) (reply_tok u64)
+  (slot_ep u64) (expires_ns u64) (lease_exp_ms u64)
+  (req_prov_pending u8) (pending_obj_cls u8) (pending_obj_foreign u8)
+  (pending_obj_sinks u8) (pending_peer_cls u8) (pending_peer_sinks u8) (res_prov u16)
+  (afs_sid u8) (afs_committed u8) (afs_resv u8) (afs_rflush u8) (afs_attach u8)
+  (afs_hwm u8) (afs_fhwm u8) (afs_sinks u8) (afs_req_digest_ok u8) (afs_wadm u8)
+  (afs_dev_issued u8) (afs_dev_done u8) (afs_fold_apply u8) (afs_fold_cls u8)
+  (afs_fold_fhwm u8) (afs_fold_sinks u8) (afs_fold_res u8) (pad0 u8)
+  (afs_rep_len u16) (afs_lba u32)
+  (afs_sep u64) (afs_sgen u64) (afs_resv_id u64)
+  (afs_req_digest u64) (digest1 u64) (digest2 u64) (digest3 u64)
+  (afs_rep u64) (rep1 u64) (rep2 u64) (rep3 u64) (rep4 u64) (rep5 u64))
+
+;; Signed Files grant row (struct cap_fs_grant_row, 16 B).
+(struct-layout CapFsGrantRow
+  (dom_id u32) (space_id u32) (cap_kind u8) (op_mask u8) (type_mask u16)
+  (sink_mask u8) (meta_mask u8) (max_cls u8) (flags u8))
+
+;; Publication reservation (struct afs_resv, 184 B), as in capstone_kafs_s.als.
+(struct-layout AfsResv
+  (active u8) (issued u8) (canceled u8) (prov_broken u8)
+  (mask u32)
+  (id u64)
+  (files_gen u64)
+  (t_idx u32) (pad0 u32)
+  (rtok u64)
+  (writer_slot u32) (pad1 u32)
+  (writer_gen u64)
+  (base_gen u64)
+  (blk_gen u64)
+  (opcode u16) (rep_len u16)
+  (rep0 u32) (rep1 u32) (rep2 u32) (rep3 u32) (rep4 u32) (rep5 u32)
+  (rep6 u32) (rep7 u32) (rep8 u32) (rep9 u32) (rep10 u32) (rep11 u32)
+  (nr0 u32) (nr1 u32) (nr2 u32) (nr3 u32) (nr4 u32) (nr5 u32) (nr6 u32) (nr7 u32)
+  (writes_admitted u32)
+  (flushes_admitted u32)
+  (dev_inflight u32)
+  (dev_writes_ok u32)
+  (dev_flushes_ok u32)
+  (dev_unflushed u8) (dev_failed u8) (pad2 u16) (pad3 u32))
+
+;; Reply provenance fold (struct afs_fold, 48 B), as in capstone_kafs_s.als.
+(struct-layout AfsFold
+  (apply u32) (cls u32) (fhwm u32) (sinks u32)
+  (settle_frontier u32) (pad0 u32)
+  (frontier_gen u64)
+  (ks_attached_gen u64)
+  (queue u32) (is_attach u32))
+
+;; Normalizes any scalar snapshot to 1 when nonzero and 0 otherwise.
+(def- kafs_w_nz ((x i64)) -> i64
+  (return (if (!= x 0) 1 0)))
+
+;; Finds the first live domain slot with dom_id in doms/st, or returns -1.
+(def- kafs_w_find_live ((doms (slice u8)) (st (slice u8)) (dom_id i64)) -> i64
+  (if (or (slice-null? doms) (< (len doms) 20096) (slice-null? st) (< (len st) 4096))
+    (return -1))
+  (let ((s i64 0))
+    (while (< s 16)
+      (let ((o i64 (* s 1256))
+            (sv i64 (load-u32 st (shl s 8))))
+        (if (and (!= (field-get AfsWDomHdr used doms o) 0)
+                 (= (field-get AfsWDomHdr dom_id doms o) dom_id)
+                 (or (= sv 1) (= sv 2) (= sv 4)))
+          (return s)))
+      (set! s (+ s 1)))
+    (return -1)))
+
+;; Packs a present grant row as op_mask, sink_mask and max_cls above bit 8.
+(def- kafs_w_grant_word ((g (slice u8))) -> i64
+  (if (or (slice-null? g) (< (len g) (sizeof CapFsGrantRow)))
+    (return 0))
+  (return (bit-or (shl (field-get CapFsGrantRow op_mask g 0) 8)
+            (bit-or (shl (field-get CapFsGrantRow sink_mask g 0) 16)
+              (shl (field-get CapFsGrantRow max_cls g 0) 24)))))
+
+;; Returns 1 when a grant slice really names a full signed grant row.
+(def- kafs_w_grant_present ((g (slice u8))) -> i64
+  (return (if (or (slice-null? g) (< (len g) (sizeof CapFsGrantRow))) 0 1)))
+
+;; Reports the V2.1 TPM boot flag from a boot_info_cap slice.
+(def kafs_w_tpm_mode ((bi (slice u8))) -> i64
+  (if (or (slice-null? bi) (< (len bi) (sizeof BootInfoCap)))
+    (return 0))
+  (return (call-leaf kafs_w_nz (bit-and (field-get BootInfoCap flags bi 0) 4))))
+
+;; Finds a live domain slot by ID so C can take atomic snapshots from it.
+(def kafs_w_live_slot ((doms (slice u8)) (st (slice u8)) (dom_id i64)) -> i64
+  (return (call-leaf kafs_w_find_live doms st dom_id)))
+
+;; Reads a domain generation, returning 0 for an absent or out-of-range slot.
+(def kafs_w_dom_gen ((doms (slice u8)) (slot i64)) -> i64
+  (if (or (slice-null? doms) (< (len doms) 20096) (< slot 0) (>= slot 16))
+    (return 0))
+  (return (field-get AfsWDomHdr dom_gen doms (* slot 1256))))
+
+;; Returns the live, IPC-open block driver generation, or 0 when there is none.
+(def kafs_w_live_blk_gen ((doms (slice u8)) (st (slice u8))) -> i64
+  (let ((bs i64 (call-leaf kafs_w_find_live doms st 40)))
+    (if (< bs 0)
+      (return 0))
+    (let ((o i64 (* bs 1256)))
+      (if (= (field-get AfsWDomHdr ipc_closed doms o) 0)
+        (return (field-get AfsWDomHdr dom_gen doms o)))
+      (return 0))))
+
+;; Returns the Cut-1 mask bit for a domain slot, or 0 outside the 32-bit mask.
+(def kafs_w_slot_bit ((d i64)) -> i64
+  (if (or (< d 0) (>= d 32))
+    (return 0))
+  (return (shl 1 d)))
+
+;; Gates Cut-1 halts to Files and the block driver. The result is 0 when the
+;; domain can't halt the store, the mask bit to latch for a slot inside the
+;; 32-bit mask, and -1 for a halting domain whose slot the mask can't name.
+;; That last case stays distinct on purpose, because the caller must still
+;; set the emergency fence even when no mask bit exists for the slot.
+(def kafs_w_cut1_action ((d i64) (dom_id i64)) -> i64
+  (if (and (!= dom_id 3) (!= dom_id 40))
+    (return 0))
+  (let ((bit i64 (call-leaf kafs_w_slot_bit d)))
+    (return (if (= bit 0) -1 bit))))
+
+;; Decides a lost reservation: 0 none, 1 canceled here before issue, 2 fence it.
+(def kafs_w_resv_lost ((resv (slice u8 mut))) -> i64
+  (if (or (slice-null? resv) (< (len resv) (sizeof AfsResv))
+          (= (field-get AfsResv active resv 0) 0))
+    (return 0))
+  (if (= (field-get AfsResv issued resv 0) 0)
+    (progn (field-put! AfsResv canceled resv 0 1) (return 1)))
+  (return 2))
+
+;; Reads the requested Space ID from a moved Files page, or 0 without such a page.
+(def kafs_w_admit_sid ((dst (slice u8)) (page (slice u8))) -> i64
+  (if (or (slice-null? dst) (< (len dst) 1256)
+          (slice-null? page) (< (len page) 80)
+          (!= (field-get AfsWDomHdr dom_id dst 0) 3))
+    (return 0))
+  (return (load-u64 page 72)))
+
+;; Packs ticket-admission flags: bit 0 is the keystore attach, bit 1 a moved page.
+(def kafs_w_admit_flags ((is_ks i64) (moved_pa i64)) -> i64
+  (return (bit-or (call-leaf kafs_w_nz is_ks)
+            (shl (call-leaf kafs_w_nz moved_pa) 1))))
+
+;; Extracts the 16-bit request payload length from an IPC message word.
+(def kafs_w_digest_len ((msg i64)) -> i64
+  (return (bit-and (shr msg 32) 0xffff)))
+
+;; Marks a ticket digest valid only after the external hash reports success.
+(def kafs_w_mark_digest ((nt (slice u8 mut)) (sha_rc i64)) -> i64
+  (if (or (slice-null? nt) (< (len nt) (sizeof ReplyTicket)) (!= sha_rc 0))
+    (return 0))
+  (field-put! ReplyTicket afs_req_digest_ok nt 0 1)
+  (return 1))
+
+;; Packs the request-gate descriptor word from raw atomic and caller snapshots.
+(def kafs_w_request_word ((d i64) (opcode i64) (commit i64) (tpm i64) (fence i64)
+                          (cut1 i64) (poison i64) (rver i64) (srdy i64) (va i64)
+                          (moved_pa i64)) -> i64
+  (return
+    (bit-or (bit-and d 0xff)
+      (bit-or (shl (bit-and opcode 0xffff) 8)
+        (bit-or (shl (call-leaf kafs_w_nz commit) 24)
+          (bit-or (shl (call-leaf kafs_w_nz tpm) 25)
+            (bit-or (shl (call-leaf kafs_w_nz fence) 26)
+              (bit-or (shl (call-leaf kafs_w_nz cut1) 27)
+                (bit-or (shl (call-leaf kafs_w_nz poison) 28)
+                  (bit-or (shl (call-leaf kafs_w_nz rver) 29)
+                    (bit-or (shl (call-leaf kafs_w_nz srdy) 30)
+                      (bit-or (shl (call-leaf kafs_w_nz va) 31)
+                        (shl (call-leaf kafs_w_nz moved_pa) 32)))))))))))))
+
+;; Returns 1 when the request gate needs a clock reading for a reserved block write.
+(def kafs_w_request_now ((resv (slice u8)) (opcode i64)) -> i64
+  (if (or (slice-null? resv) (< (len resv) (sizeof AfsResv)))
+    (return 0))
+  (return (if (and (!= (field-get AfsResv active resv 0) 0) (= opcode 0x0401)) 1 0)))
+
+;; Packs device-submission flags from the TPM mode and raw halt snapshots.
+(def kafs_w_submit_flags ((tpm i64) (fence i64) (cut1 i64) (poison i64)) -> i64
+  (return (bit-or (call-leaf kafs_w_nz tpm)
+            (bit-or (shl (call-leaf kafs_w_nz fence) 1)
+              (bit-or (shl (call-leaf kafs_w_nz cut1) 2)
+                (shl (call-leaf kafs_w_nz poison) 3))))))
+
+;; Finishes a device submission through its output slices, translating a lost
+;; reservation to EPERM and an admitted one-based ticket to its token and ID.
+;; A ticket index outside the table, or a table that isn't really there, fails
+;; closed with EINVAL and both outputs cleared, so the caller can never act on
+;; a token that no ticket backs.
+(def kafs_w_submit_finish ((tickets (slice u8)) (out_tok (slice u8 mut))
+                           (out_resv (slice u8 mut)) (out_lost (slice u8 mut))
+                           (rc i64) (rtok i64)) -> i64
+  (if (or (slice-null? out_tok) (< (len out_tok) 8)
+          (slice-null? out_resv) (< (len out_resv) 8))
+    (return -22))
+  (put-u64! out_tok 0 0)
+  (put-u64! out_resv 0 0)
+  (if (and (not (slice-null? out_lost)) (>= (len out_lost) 4))
+    (put-u32! out_lost 0 0))
+  (if (> rc 0)
+    (progn
+      (if (or (> rc 64) (slice-null? tickets)
+              (< (len tickets) (* 64 (sizeof ReplyTicket))))
+        (return -22))
+      (put-u64! out_tok 0 rtok)
+      (put-u64! out_resv 0
+        (field-get ReplyTicket afs_resv_id tickets (* (- rc 1) (sizeof ReplyTicket))))
+      (return 0)))
+  (if (= rc -2)
+    (progn
+      (if (and (not (slice-null? out_lost)) (>= (len out_lost) 4))
+        (put-u32! out_lost 0 1))
+      (return -1)))
+  (return rc))
+
+;; Packs device-completion flags: bit 0 is success, bit 1 reached the device.
+(def kafs_w_complete_flags ((ok i64) (reached_dev i64)) -> i64
+  (return (bit-or (call-leaf kafs_w_nz ok)
+            (shl (call-leaf kafs_w_nz reached_dev) 1))))
+
+;; Routes a reply: 0 done with a zeroed fold, 1 driver, 2 driver needing an idle
+;; probe, and 3 Files. C alone can probe device idleness between routes 2 and 1.
+(def kafs_w_reply_route ((src (slice u8)) (tk (slice u8)) (fo (slice u8 mut))
+                         (msg i64)) -> i64
+  (if (or (slice-null? fo) (< (len fo) (sizeof AfsFold)))
+    (return 0))
+  (if (or (slice-null? src) (< (len src) 1256) (slice-null? tk) (< (len tk) (sizeof ReplyTicket)))
+    (progn
+      (let ((i i64 0))
+        (while (< i (sizeof AfsFold))
+          (put! fo i 0)
+          (set! i (+ i 1))))
+      (return 0)))
+  (let ((src_id i64 (field-get AfsWDomHdr dom_id src 0))
+        (req_id i64 (field-get ReplyTicket req_dom_id tk 0))
+        (dst_id i64 (field-get ReplyTicket dst_dom_id tk 0)))
+    (if (and (= src_id 40) (= req_id 3))
+      (return (if (and (!= (field-get ReplyTicket afs_rflush tk 0) 0)
+                       (= (bit-and (shr msg 16) 0xffff) 0)
+                       (= (field-get ReplyTicket opcode tk 0) 0x0402))
+                2 1)))
+    (if (or (!= src_id 3) (!= dst_id 3) (= req_id 1))
+      (progn
+        (let ((i i64 0))
+          (while (< i (sizeof AfsFold))
+            (put! fo i 0)
+            (set! i (+ i 1))))
+        (return 0)))
+    (return 3)))
+
+;; Packs driver-reply flags from the idle probe and raw halt snapshots.
+(def kafs_w_driver_flags ((idle i64) (poison i64) (cut1 i64)) -> i64
+  (return (bit-or (call-leaf kafs_w_nz idle)
+            (bit-or (shl (call-leaf kafs_w_nz poison) 1)
+              (shl (call-leaf kafs_w_nz cut1) 2)))))
+
+;; Packs Files-reply flags and any signed grant row the caller looked up.
+(def kafs_w_reply_flags ((g (slice u8)) (tpm i64) (halted i64) (cut1 i64)
+                         (rver i64) (sr i64)) -> i64
+  (let ((has_g i64 (call-leaf kafs_w_grant_present g)))
+    (return
+      (bit-or (call-leaf kafs_w_nz tpm)
+        (bit-or (shl (call-leaf kafs_w_nz halted) 1)
+          (bit-or (shl (call-leaf kafs_w_nz cut1) 2)
+            (bit-or (shl (call-leaf kafs_w_nz rver) 3)
+              (bit-or (shl (if (= sr 1) 1 0) 4)
+                (bit-or (shl (if (= sr 0) 1 0) 5)
+                  (bit-or (shl has_g 6) (call-leaf kafs_w_grant_word g)))))))))))
+
+;; Finishes an accepted Files reply, clearing provenance and asking for a retry
+;; when the writer froze, otherwise marking the fold ready to apply.
+(def kafs_w_reply_finish ((fo (slice u8 mut)) (frozen i64)) -> i64
+  (if (or (slice-null? fo) (< (len fo) (sizeof AfsFold)))
+    (return -22))
+  (if (!= frozen 0)
+    (progn
+      (field-put! AfsFold cls fo 0 0)
+      (field-put! AfsFold fhwm fo 0 0)
+      (field-put! AfsFold sinks fo 0 0)
+      (return -11)))
+  (field-put! AfsFold apply fo 0 1)
+  (return 0))
+
+;; Returns the live Files generation only when a fold settles the frontier.
+(def kafs_w_commit_fs_gen ((fo (slice u8)) (doms (slice u8)) (st (slice u8))) -> i64
+  (if (or (slice-null? fo) (< (len fo) (sizeof AfsFold)) (= (field-get AfsFold settle_frontier fo 0) 0))
+    (return 0))
+  (return (call-leaf kafs_w_dom_gen doms (call-leaf kafs_w_find_live doms st 3))))
+
+;; Converts a one-based receive ticket index to a slot, or -1 for a final result.
+(def kafs_w_recv_index ((f i64)) -> i64
+  (if (or (< f 1) (> f 64))
+    (return -1))
+  (return (- f 1)))
+
+;; Reads the store generation from a receive descriptor.
+(def kafs_w_recv_sgen ((desc (slice u8))) -> i64
+  (if (or (slice-null? desc) (< (len desc) 24))
+    (return 0))
+  (return (load-u64 desc 16)))
+
+;; Returns 1 when C must look up a grant for a queued mutation ticket.
+(def kafs_w_recv_grant_wanted ((tk (slice u8)) (is_mutator i64)) -> i64
+  (if (or (slice-null? tk) (< (len tk) (sizeof ReplyTicket)))
+    (return 0))
+  (return (if (and (= (field-get ReplyTicket afs_attach tk 0) 0) (!= is_mutator 0)) 1 0)))
+
+;; Checks that a signed grant row carries every operation bit a ticket needs.
+(def kafs_w_recv_grant_ok ((g (slice u8)) (need i64)) -> i64
+  (if (= (call-leaf kafs_w_grant_present g) 0)
+    (return 0))
+  (return (if (= (bit-and (field-get CapFsGrantRow op_mask g 0) need) need) 1 0)))
+
+;; Packs the receive-check word from a descriptor and raw atomic snapshots.
+(def kafs_w_recv_word ((desc (slice u8)) (ti i64) (d i64) (halted i64) (cut1 i64)
+                       (fs i64) (fs_sr i64) (grant_ok i64)) -> i64
+  (if (or (slice-null? desc) (< (len desc) 32))
+    (return 0))
+  (let ((msg i64 (load-u64 desc 0)))
+    (return
+      (bit-or (bit-and ti 63)
+        (bit-or (shl (bit-and d 15) 6)
+          (bit-or (shl (bit-and msg 0xffff) 10)
+            (bit-or (shl (bit-and (shr msg 48) 0x3fff) 26)
+              (bit-or (shl (call-leaf kafs_w_nz halted) 40)
+                (bit-or (shl (call-leaf kafs_w_nz cut1) 41)
+                  (bit-or (shl (if (>= fs 0) 1 0) 42)
+                    (bit-or (shl (if (and (>= fs 0) (= fs_sr 1)) 1 0) 43)
+                      (shl (call-leaf kafs_w_nz grant_ok) 44))))))))))))
+
+;; Returns 1 when an expired ticket still owns the active reservation token.
+(def kafs_w_ticket_expired ((resv (slice u8)) (tk (slice u8))) -> i64
+  (if (or (slice-null? resv) (< (len resv) (sizeof AfsResv)) (slice-null? tk)
+          (< (len tk) (sizeof ReplyTicket)))
+    (return 0))
+  (return (if (and (!= (field-get ReplyTicket afs_resv tk 0) 0)
+                   (!= (field-get AfsResv active resv 0) 0)
+                   (= (field-get AfsResv rtok resv 0) (field-get ReplyTicket reply_tok tk 0)))
+            1 0)))
+
+;; Packs signed ticket and writer slots as two 32-bit halves for installation.
+(def kafs_w_install_word ((ti i64) (ws i64)) -> i64
+  (return (bit-or (bit-and ti 0xffffffff)
+            (shl (bit-and ws 0xffffffff) 32))))
+
+;; Packs plan flags and any signed grant row for the writer C looked up.
+(def kafs_w_plan_flags ((g (slice u8)) (ws i64) (nb_busy i64) (bump i64)) -> i64
+  (return
+    (bit-or (if (>= ws 0) 1 0)
+      (bit-or (shl (call-leaf kafs_w_grant_present g) 1)
+        (bit-or (shl (call-leaf kafs_w_nz nb_busy) 2)
+          (bit-or (shl (call-leaf kafs_w_nz bump) 3)
+            (call-leaf kafs_w_grant_word g)))))))
+
+;; Returns 1 when END must recheck reservation authority against the clock.
+(def kafs_w_end_auth_wanted ((resv (slice u8)) (aux i64)) -> i64
+  (if (or (slice-null? resv) (< (len resv) (sizeof AfsResv)))
+    (return 0))
+  (return (if (and (!= aux 0) (!= (field-get AfsResv active resv 0) 0)
+                   (!= (field-get AfsResv rtok resv 0) 0)) 1 0)))
+
+;; Packs the Space mask with halted and authority bits for END.
+(def kafs_w_end_word ((mask i64) (halted i64) (auth_ok i64)) -> i64
+  (return (bit-or (bit-and mask 0xff)
+            (bit-or (shl (call-leaf kafs_w_nz halted) 8)
+              (shl (call-leaf kafs_w_nz auth_ok) 9)))))
+
+;; Packs raw fence and Cut-1 snapshots as bits 0 and 1.
+(def kafs_w_halt_flags ((fence i64) (cut1 i64)) -> i64
+  (return (bit-or (call-leaf kafs_w_nz fence)
+            (shl (call-leaf kafs_w_nz cut1) 1))))
+
+;; Bounds a user range to the heap window without letting its size wrap.
+(def kafs_w_user_range_ok ((va i64) (size i64)) -> i64
+  (if (or (u< va 0x40100000) (u>= va 0x40180000) (< size 0))
+    (return 0))
+  (return (if (u> size (- 0x40180000 va)) 0 1)))
+
+;; Prechecks a Space operation: a negative errno, 0 ready, or 1 copy the plan.
+(def kafs_w_space_precheck ((op i64) (arg i64) (mask i64) (aux i64)
+                            (plan_size i64)) -> i64
+  (if (or (= mask 0)
+          (and (= op 7) (not (and (u>= arg 1) (u<= arg 3)))))
+    (return -22))
+  (if (= op 11)
+    (return (if (= (call-leaf kafs_w_user_range_ok aux plan_size) 1) 1 -14)))
+  (return 0))
+
+;; Replaces a successful single-Space result with that Space epoch, except recovery.
+(def kafs_w_space_result ((sp (slice u8)) (ret i64) (arg i64) (op i64)) -> i64
+  (if (or (slice-null? sp) (< (len sp) 36)
+          (!= ret 0) (u< arg 1) (u> arg 3) (= op 6))
+    (return ret))
+  (return (load-u64 sp (shl arg 3))))
+
+;; Returns 1 when a keystore operation needs a clock reading inside a reservation.
+(def kafs_w_keystore_now ((resv (slice u8)) (op i64)) -> i64
+  (if (or (slice-null? resv) (< (len resv) (sizeof AfsResv))
+          (= (field-get AfsResv active resv 0) 0))
+    (return 0))
+  (return (if (or (= op 6) (= op 9) (= op 10)) 1 0)))
+
+;; Installs verified policy digests and clears the reservation ticket index.
+(def kafs_w_boot_policy ((aosp1 (slice u8 mut)) (aosbs1 (slice u8 mut))
+                         (resv (slice u8 mut)) (d_aosp1 (slice u8))
+                         (d_aosbs1 (slice u8))) -> i64
+  (if (or (slice-null? aosp1) (< (len aosp1) 32)
+          (slice-null? aosbs1) (< (len aosbs1) 32)
+          (slice-null? resv) (< (len resv) (sizeof AfsResv))
+          (slice-null? d_aosp1) (< (len d_aosp1) 32)
+          (slice-null? d_aosbs1) (< (len d_aosbs1) 32))
+    (return -22))
+  (let ((i i64 0))
+    (while (< i 32)
+      (put! aosp1 i (at d_aosp1 i))
+      (put! aosbs1 i (at d_aosbs1 i))
+      (set! i (+ i 1))))
+  (field-put! AfsResv t_idx resv 0 0xffffffff)
+  (return 0))

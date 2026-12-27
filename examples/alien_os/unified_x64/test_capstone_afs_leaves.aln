@@ -1,0 +1,469 @@
+#!/usr/bin/env alien-run
+;; Tests the Typed Alien-S wrapper leaves of the kernel AlienFS store authority
+;; (capstone_kernel/capstone_afs_leaves.aln) that kcapstone_afs.inc calls between its locks.
+;;   1. Both targets compile with --alien-s -Os --verify-ir, and alien-ir-verify then rechecks
+;;      each MIR dump against its object under --strict-unpriv, without a static-storage allowance.
+;;   2. A C reference harness, written from the caller's original contract, differentially covers
+;;      boundary tables and deterministic fuzz over table scans, routing, grant and policy words,
+;;      user ranges, Space prechecks, and every leaf that updates a slice. It requires 2,000 cases
+;;      at minimum and compares mutated buffers byte for byte, not just return values.
+;;   3. Twelve planted mutations of the shipped leaf source must each make that harness fail its
+;;      runtime assertions (a compile or link error doesn't count). They cover the boot flag, live
+;;      scan, heap window, reply route, descriptor words, grant fields, recovery result, lost
+;;      reservation, policy installation and both fail-closed paths.
+;;   4. The compiler-emitted layouts pass the same ABI-LEAF-LAYOUT cross-check the kernel build
+;;      runs, and swapping boot_info_cap's version and flags in the ABI index makes that check
+;;      report drift. The actual afs_cut1_halt C function, extracted from kcapstone_afs.inc, must
+;;      still set the emergency fence for a slot the 32-bit mask can't name.
+;; The test-kernel hook compiles as its own module here, just as it links only into test kernels.
+;; The leaves take slices and i64 scalars only, so no leaf can load a caller pointer. This test
+;; pins that shape too, and linking every export into the harness proves none needs an undefined
+;; symbol. Usage: build/alien-run --lib-dir lib examples/alien_os/unified_x64/test_capstone_afs_leaves.aln
+
+(import sh :as sh)
+(import str :as s)
+(import kabi_spec :as abi)
+
+;; Prints one check result.
+(def- check ((name str) (ok bool) (why str)) -> bool !io
+  (progn (if ok (print (cat "[PASS] " name)) (print-err (cat "[FAIL] " name ": " why))) ok))
+
+;; Runs a bounded command; returns #(rc stdout stderr).
+(def- run ((argv (list str))) -> (vec any) (!fs-ro !exec)
+  (sh/exec-timeout 120 nil argv ""))
+
+;; Shipped leaf source path, relative to the checkout.
+(def- leaf-src () -> str
+  "examples/alien_os/unified_x64/capstone_kernel/capstone_afs_leaves.aln")
+
+;; Test-kernel hook source path, relative to the checkout.
+(def- test-leaf-src () -> str
+  "examples/alien_os/unified_x64/capstone_ktest/capstone_afs_test_leaves.aln")
+
+;; Declarations, buffers and reference helpers of the C differential harness.
+(def- harness-head () -> str
+  (cat
+       "#include <stdint.h>\n"
+       "#include <stdio.h>\n"
+       "#include <string.h>\n"
+       "typedef int64_t i64;\n"
+       "typedef uint64_t u64;\n"
+       "typedef uint32_t u32;\n"
+       "typedef uint8_t u8;\n"
+       "#define V const void *\n"
+       "#define M void *\n"
+       "i64 kafs_w_tpm_mode(V,i64);\n"
+       "i64 kafs_w_live_slot(V,i64,V,i64,i64);\n"
+       "i64 kafs_w_dom_gen(V,i64,i64);\n"
+       "i64 kafs_w_live_blk_gen(V,i64,V,i64);\n"
+       "i64 kafs_w_slot_bit(i64);\n"
+       "i64 kafs_w_cut1_action(i64,i64);\n"
+       "i64 kafs_w_resv_lost(M,i64);\n"
+       "i64 kafs_w_admit_sid(V,i64,V,i64);\n"
+       "i64 kafs_w_admit_flags(i64,i64);\n"
+       "i64 kafs_w_digest_len(i64);\n"
+       "i64 kafs_w_mark_digest(M,i64,i64);\n"
+       "i64 kafs_w_request_word(i64,i64,i64,i64,i64,i64,i64,i64,i64,i64,i64);\n"
+       "i64 kafs_w_request_now(V,i64,i64);\n"
+       "i64 kafs_w_submit_flags(i64,i64,i64,i64);\n"
+       "i64 kafs_w_submit_finish(V,i64,M,i64,M,i64,M,i64,i64,i64);\n"
+       "i64 kafs_w_complete_flags(i64,i64);\n"
+       "i64 kafs_w_reply_route(V,i64,V,i64,M,i64,i64);\n"
+       "i64 kafs_w_driver_flags(i64,i64,i64);\n"
+       "i64 kafs_w_reply_flags(V,i64,i64,i64,i64,i64,i64);\n"
+       "i64 kafs_w_reply_finish(M,i64,i64);\n"
+       "i64 kafs_w_commit_fs_gen(V,i64,V,i64,V,i64);\n"
+       "i64 kafs_w_recv_index(i64);\n"
+       "i64 kafs_w_recv_sgen(V,i64);\n"
+       "i64 kafs_w_recv_grant_wanted(V,i64,i64);\n"
+       "i64 kafs_w_recv_grant_ok(V,i64,i64);\n"
+       "i64 kafs_w_recv_word(V,i64,i64,i64,i64,i64,i64,i64,i64);\n"
+       "i64 kafs_w_ticket_expired(V,i64,V,i64);\n"
+       "i64 kafs_w_install_word(i64,i64);\n"
+       "i64 kafs_w_plan_flags(V,i64,i64,i64,i64);\n"
+       "i64 kafs_w_end_auth_wanted(V,i64,i64);\n"
+       "i64 kafs_w_end_word(i64,i64,i64);\n"
+       "i64 kafs_w_expire_after_end(M,i64,i64,i64);\n"
+       "i64 kafs_w_halt_flags(i64,i64);\n"
+       "i64 kafs_w_user_range_ok(i64,i64);\n"
+       "i64 kafs_w_space_precheck(i64,i64,i64,i64,i64);\n"
+       "i64 kafs_w_space_result(V,i64,i64,i64,i64);\n"
+       "i64 kafs_w_keystore_now(V,i64,i64);\n"
+       "i64 kafs_w_boot_policy(M,i64,M,i64,M,i64,V,i64,V,i64);\n"
+       "static u8 doms[20096], st[8192], tickets[13312];\n"
+       "static u64 rng = 0x9e3779b97f4a7c15ull, rng_seen, ncase, nbad;\n"
+       "/* SplitMix64: every bit varies, including bits 53..63 of the message words. */\n"
+       "static u64 rnd(void) { u64 z = (rng += 0x9e3779b97f4a7c15ull);\n"
+       "  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull; z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;\n"
+       "  z ^= z >> 31; rng_seen |= z; return z; }\n"
+       "static void p32(u8 *b, int o, u32 v) { memcpy(b + o, &v, 4); }\n"
+       "static void p64(u8 *b, int o, u64 v) { memcpy(b + o, &v, 8); }\n"
+       "static u32 g32(const u8 *b, int o) { u32 v; memcpy(&v, b + o, 4); return v; }\n"
+       "static u64 g64(const u8 *b, int o) { u64 v; memcpy(&v, b + o, 8); return v; }\n"
+       "static void chk(i64 got, i64 want, const char *what, long it) {\n"
+       "  ++ncase;\n"
+       "  if (got != want && ++nbad <= 8) printf(\"BAD %s it=%ld got=%lld want=%lld\\n\", what, it, (long long)got, (long long)want);\n"
+       "}\n"
+       "static void chkbuf(const u8 *a, const u8 *b, int n, const char *what, long it) {\n"
+       "  ++ncase;\n"
+       "  if (memcmp(a, b, n) && ++nbad <= 8) printf(\"BADBUF %s it=%ld\\n\", what, it);\n"
+       "}\n"
+       "/* Reference live scan, written from the C caller's contract. */\n"
+       "static int ref_live(u32 did) {\n"
+       "  for (int s = 0; s < 16; s++) {\n"
+       "    u32 sv = g32(st, s * 256);\n"
+       "    if (g32(doms, s * 1256 + 72) && g32(doms, s * 1256 + 368) == did && (sv == 1 || sv == 2 || sv == 4)) return s;\n"
+       "  }\n"
+       "  return -1;\n"
+       "}\n"
+       "static i64 ref_grant(const u8 *g) { return g ? ((i64)g[9] << 8) | ((i64)g[12] << 16) | ((i64)g[14] << 24) : 0; }\n"
+       "static int ref_range(u64 va, u64 size) { return va >= 0x40100000ull && va < 0x40180000ull && size <= 0x40180000ull - va; }\n"
+       "int main(void) {\n"
+       "  static const u32 ids[] = {0,1,2,3,6,9,13,14,40,46};\n"
+       "  for (long it = 0; it < 420; it++) {\n"
+       "    memset(doms, 0, sizeof doms); memset(st, 0, sizeof st);\n"
+       "    for (int s = 0; s < 16; s++) {\n"
+       "      p32(doms, s*1256+72, (u32)(rnd() % 3));\n"
+       "      p32(doms, s*1256+368, ids[rnd() % 10]);\n"
+       "      p32(doms, s*1256+380, (u32)(rnd() % 2));\n"
+       "      p64(doms, s*1256+400, rnd());\n"
+       "      p32(st, s*256, (u32)(rnd() % 7));\n"
+       "    }\n"
+       "    for (int k = 0; k < 4; k++) {\n"
+       "      u32 did = ids[(it + k) % 10];\n"
+       "      chk(kafs_w_live_slot(doms, sizeof doms, st, sizeof st, did), ref_live(did), \"live\", it);\n"
+       "    }\n"
+       "    int bs = ref_live(40), fs = ref_live(3);\n"
+       "    chk(kafs_w_live_blk_gen(doms, sizeof doms, st, sizeof st),\n"
+       "        (i64)(bs >= 0 && !g32(doms, bs*1256+380) ? g64(doms, bs*1256+400) : 0), \"blkgen\", it);\n"
+       "    i64 slot = (i64)(rnd() % 20) - 2;\n"
+       "    chk(kafs_w_dom_gen(doms, sizeof doms, slot), (i64)(slot >= 0 && slot < 16 ? g64(doms, (int)slot*1256+400) : 0), \"domgen\", it);\n"
+       "    u8 fo[48]; memset(fo, 0, sizeof fo); p32(fo, 16, (u32)(rnd() % 3));\n"
+       "    chk(kafs_w_commit_fs_gen(fo, 48, doms, sizeof doms, st, sizeof st),\n"
+       "        (i64)(g32(fo,16) && fs >= 0 ? g64(doms, fs*1256+400) : 0), \"fsgen\", it);\n"))
+
+;; Table-scan, scalar-word, routing and grant cases of the C differential harness.
+(def- harness-mid () -> str
+  (cat
+       "  }\n"
+       "  for (long it = 0; it < 420; it++) {\n"
+       "    u64 a=rnd(), b=rnd(), c=rnd(), e=rnd();\n"
+       "    unsigned d=(unsigned)(a>>8); unsigned op=(unsigned)(b & 0xffff);\n"
+       "    i64 commit=(i64)(a&1?7:0), tpm=(i64)(b&2), fen=(i64)(c&1?255:0), cut=(i64)(e&8);\n"
+       "    i64 poi=(i64)(a&16), rv=(i64)(b&32?~0ull:0), sr=(i64)(c&64);\n"
+       "    chk(kafs_w_request_word(d,op,commit,tpm,fen,cut,poi,rv,sr,(i64)(e&1?a:0),(i64)(e&2?b:0)),\n"
+       "        (i64)(d&0xffu)|((i64)op<<8)|((i64)(commit!=0)<<24)|((i64)(tpm!=0)<<25)|((i64)(fen!=0)<<26)|\n"
+       "        ((i64)(cut!=0)<<27)|((i64)(poi!=0)<<28)|((i64)(rv!=0)<<29)|((i64)(sr!=0)<<30)|\n"
+       "        ((i64)((e&1?a:0)!=0)<<31)|((i64)((e&2?b:0)!=0)<<32), \"reqword\", it);\n"
+       "    chk(kafs_w_admit_flags(tpm,cut), (tpm?1:0)|(cut?2:0), \"admitf\", it);\n"
+       "    chk(kafs_w_submit_flags(tpm,fen,cut,poi), (tpm?1:0)|(fen?2:0)|(cut?4:0)|(poi?8:0), \"submitf\", it);\n"
+       "    chk(kafs_w_complete_flags(tpm,cut), (tpm?1:0)|(cut?2:0), \"completef\", it);\n"
+       "    chk(kafs_w_driver_flags(tpm,poi,cut), (tpm?1:0)|(poi?2:0)|(cut?4:0), \"driverf\", it);\n"
+       "    chk(kafs_w_halt_flags(fen,cut), (fen?1:0)|(cut?2:0), \"haltf\", it);\n"
+       "    chk(kafs_w_digest_len((i64)a), (i64)((a>>32)&0xffff), \"diglen\", it);\n"
+       "    int ti=(int)b, ws=(int)c;\n"
+       "    chk(kafs_w_install_word(ti,ws), (i64)((u64)(u32)ti|((u64)(u32)ws<<32)), \"install\", it);\n"
+       "    chk(kafs_w_end_word((i64)(a&0xffffff),fen,tpm), (i64)(a&0xff)|((i64)(fen!=0)<<8)|((i64)(tpm!=0)<<9), \"endword\", it);\n"
+       "    u8 desc[32]; p64(desc,0,a); p64(desc,16,c); p64(desc,8,b); p64(desc,24,e);\n"
+       "    int t2=(int)(rnd()%70), f2=(int)(rnd()%20)-2; i64 fsr=(i64)(rnd()%4);\n"
+       "    i64 want=(i64)(t2&63)|((i64)(d&15u)<<6)|((i64)(a&0xffff)<<10)|((i64)(((a>>48)&0x3fff))<<26)|\n"
+       "      ((i64)(fen!=0)<<40)|((i64)(cut!=0)<<41)|((i64)(f2>=0)<<42)|((i64)(f2>=0&&fsr==1)<<43)|((i64)(tpm!=0)<<44);\n"
+       "    chk(kafs_w_recv_word(desc,32,t2,d,fen,cut,f2,fsr,tpm), want, \"recvword\", it);\n"
+       "    chk(kafs_w_recv_sgen(desc,32), (i64)c, \"recvsgen\", it);\n"
+       "    /* Heap-window values clustered on both edges, with wrapping sizes. */\n"
+       "    u64 va = 0x40100000ull + (rnd() % 0x90000) - 0x8000;\n"
+       "    u64 size = (it % 5 == 0) ? rnd() : (rnd() % 0x90000);\n"
+       "    chk(kafs_w_user_range_ok((i64)va,(i64)size), size <= (u64)INT64_MAX ? ref_range(va,size) : 0, \"range\", it);\n"
+       "    u64 sop = rnd() % 14, arg = (it % 4 == 0) ? rnd() : rnd() % 6, mask = (rnd() % 4) ? (rnd() & 14) : 0;\n"
+       "    u64 aux = 0x40100000ull + (rnd() % 0x90000) - 0x8000;\n"
+       "    i64 pre = (!mask || (sop==7 && !(arg>=1 && arg<=3))) ? -22 : sop==11 ? (ref_range(aux,176)?1:-14) : 0;\n"
+       "    chk(kafs_w_space_precheck((i64)sop,(i64)arg,(i64)mask,(i64)aux,176), pre, \"spacepre\", it);\n"
+       "    u8 sp[36]; for(int k=0;k<4;k++) p64(sp,k*8,rnd()); p32(sp,32,(u32)rnd());\n"
+       "    i64 ret = (it%3==0)?0:(i64)(rnd()%7)-3;\n"
+       "    chk(kafs_w_space_result(sp,36,ret,(i64)arg,(i64)sop),\n"
+       "        ret==0&&arg>=1&&arg<=3&&sop!=6 ? (i64)g64(sp,(int)arg*8) : ret, \"spaceres\", it);\n"
+       "    u8 resv[184]; memset(resv,0,sizeof resv); resv[0]=(u8)(rnd()%3); p64(resv,32,(it%3)?a:0);\n"
+       "    chk(kafs_w_request_now(resv,184,op), resv[0]&&op==0x401, \"reqnow\", it);\n"
+       "    chk(kafs_w_keystore_now(resv,184,(i64)sop), resv[0]&&(sop==6||sop==9||sop==10), \"ksnow\", it);\n"
+       "    chk(kafs_w_end_auth_wanted(resv,184,(i64)(it%4?a:0)), (it%4?a:0)&&resv[0]&&g64(resv,32), \"auth\", it);\n"
+       "  }\n"
+       "  for (long it = 0; it < 420; it++) {\n"
+       "    u8 src[1256], tk[208], g[16], fo[48], wantfo[48], page[4096], bi[88];\n"
+       "    memset(src,0,sizeof src); memset(tk,0,sizeof tk); memset(page,0,256); memset(bi,0,sizeof bi);\n"
+       "    for(int k=0;k<16;k++) g[k]=(u8)rnd();\n"
+       "    for(int k=0;k<48;k++) fo[k]=(u8)rnd();\n"
+       "    memcpy(wantfo,fo,48);\n"
+       "    u32 sid=ids[rnd()%10], req=ids[rnd()%10], dst=ids[rnd()%10];\n"
+       "    /* Bias half the cases onto the driver and Files routes. */\n"
+       "    if(it%4==0){sid=40;req=3;} if(it%4==1){sid=3;dst=3;req=6;}\n"
+       "    p32(src,368,sid); p32(tk,8,req); p32(tk,12,dst);\n"
+       "    tk[83]=(u8)(rnd()%2); tk[84]=(u8)(rnd()%2); tk[82]=(u8)(rnd()%2);\n"
+       "    memcpy(tk+2, &(uint16_t){(uint16_t)((it%3==0)?0x402:(rnd()&0xffff))}, 2);\n"
+       "    u64 msg=rnd(); if(it%3==0) msg &= ~(0xffffull<<16);\n"
+       "    i64 route;\n"
+       "    if(sid==40&&req==3) route=(tk[83]&&((msg>>16)&0xffff)==0&&(tk[2]|(tk[3]<<8))==0x402)?2:1;\n"
+       "    else if(sid!=3||dst!=3||req==1){route=0;memset(wantfo,0,48);} else route=3;\n"
+       "    chk(kafs_w_reply_route(src,1256,tk,208,fo,48,(i64)msg), route, \"route\", it);\n"
+       "    chkbuf(fo,wantfo,48,\"routefo\",it);\n"
+       "    const u8 *gp=(it%3)?g:0; i64 tpm=rnd()%2, halt=rnd()%3, cut=rnd()%9, rv=rnd()%2, sr=rnd()%4;\n"
+       "    chk(kafs_w_reply_flags(gp,gp?16:0,tpm,halt,cut,rv,sr),\n"
+       "        (tpm?1:0)|(halt?2:0)|(cut?4:0)|(rv?8:0)|(sr==1?16:0)|(sr==0?32:0)|(gp?64:0)|ref_grant(gp), \"replyf\", it);\n"
+       "    int ws=(int)(rnd()%20)-2;\n"
+       "    chk(kafs_w_plan_flags(gp,gp?16:0,ws,halt,cut), (ws>=0?1:0)|(gp?2:0)|(halt?4:0)|(cut?8:0)|ref_grant(gp), \"planf\", it);\n"
+       "    u32 need=(u32)((it%4==0)?0xffff:(rnd()&0x3f));\n"
+       "    chk(kafs_w_recv_grant_ok(gp,gp?16:0,need), gp&&(g[9]&need)==need, \"grantok\", it);\n"
+       "    chk(kafs_w_recv_grant_wanted(tk,208,halt), !tk[84]&&halt, \"grantwant\", it);\n"
+       "    u8 resv[184]; memset(resv,0,sizeof resv); resv[0]=(u8)(rnd()%2);\n"
+       "    p64(resv,32,msg); p64(tk,40,(it%3)?msg:msg+1);\n"
+       "    chk(kafs_w_ticket_expired(resv,184,tk,208), tk[82]&&resv[0]&&g64(resv,32)==g64(tk,40), \"expired\", it);\n"
+       "    p64(page,72,rnd());\n"
+       "    chk(kafs_w_admit_sid(src,1256,(it%3)?page:0,(it%3)?4096:0), (i64)(sid==3&&(it%3)?g64(page,72):0), \"sid\", it);\n"
+       "    p32(bi,12,(u32)rnd());\n"
+       "    chk(kafs_w_tpm_mode(bi,88), (g32(bi,12)&4)!=0, \"tpm\", it);\n"
+       "  }\n"
+       "  for (long it = 0; it < 300; it++) {\n"
+       "    u8 resv[184], want[184], tk[208], wantk[208], fo[48], wantfo[48];\n"
+       "    for(unsigned k=0;k<184;k++) resv[k]=(u8)rnd();\n"
+       "    for(unsigned k=0;k<208;k++) tk[k]=(u8)rnd();\n"
+       "    for(unsigned k=0;k<48;k++) fo[k]=(u8)rnd();\n"
+       "    resv[0]=(u8)(rnd()%3); resv[1]=(u8)(rnd()%2);\n"
+       "    memcpy(want,resv,184); memcpy(wantk,tk,208); memcpy(wantfo,fo,48);\n"
+       "    i64 act=!resv[0]?0:!resv[1]?1:2; if(act==1) want[2]=1;\n"
+       "    chk(kafs_w_resv_lost(resv,184), act, \"resvlost\", it);\n"
+       "    chkbuf(resv,want,184,\"resvbuf\",it);\n"
+       "    i64 sha=(i64)(rnd()%4)-1; if(sha==0) wantk[88]=1;\n"
+       "    chk(kafs_w_mark_digest(tk,208,sha), sha==0, \"markdig\", it);\n"
+       "    chkbuf(tk,wantk,208,\"digbuf\",it);\n"
+       "    i64 frozen=rnd()%2;\n"
+       "    if(frozen){p32(wantfo,4,0);p32(wantfo,8,0);p32(wantfo,12,0);} else p32(wantfo,0,1);\n"
+       "    chk(kafs_w_reply_finish(fo,48,frozen), frozen?-11:0, \"replyfin\", it);\n"
+       "    chkbuf(fo,wantfo,48,\"finbuf\",it);\n"
+       "    memset(tickets,0,sizeof tickets);\n"
+       "    for(int k=0;k<64;k++) p64(tickets,k*208+120,rnd());\n"))
+
+;; Slice-update and exact-boundary cases of the C differential harness.
+(def- harness-tail () -> str
+  (cat
+       "    i64 rc=(i64)(rnd()%72)-4; u64 tok=99, rv=98; int lost=97;\n"
+       "    i64 wr = rc>64?-22:rc>0?0:rc==-2?-1:rc;\n"
+       "    chk(kafs_w_submit_finish(tickets,sizeof tickets,&tok,8,&rv,8,&lost,4,rc,(i64)(1000+it)), wr, \"submitfin\", it);\n"
+       "    chk((i64)tok, rc>=1&&rc<=64?1000+it:0, \"subtok\", it);\n"
+       "    chk((i64)rv, (i64)(rc>=1&&rc<=64?g64(tickets,(int)(rc-1)*208+120):0), \"subresv\", it);\n"
+       "    chk(lost, rc==-2, \"sublost\", it);\n"
+       "    static u8 wt[13312]; memcpy(wt,tickets,sizeof wt);\n"
+       "    i64 armed=rnd()%2, erc=(i64)(rnd()%72)-2;\n"
+       "    int hit=armed&&erc>=2&&erc<=65; if(hit) p64(wt,(int)(erc-2)*208+56,1);\n"
+       "    chk(kafs_w_expire_after_end(tickets,sizeof tickets,erc,armed), hit, \"expire\", it);\n"
+       "    chkbuf(tickets,wt,sizeof tickets,\"expirebuf\",it);\n"
+       "    u8 a1[32],a2[32],d1[32],d2[32];\n"
+       "    for(int k=0;k<32;k++){a1[k]=a2[k]=0xaa;d1[k]=(u8)rnd();d2[k]=(u8)rnd();}\n"
+       "    memset(resv,0x5a,184); memcpy(want,resv,184); p32(want,24,0xffffffffu);\n"
+       "    chk(kafs_w_boot_policy(a1,32,a2,32,resv,184,d1,32,d2,32), 0, \"boot\", it);\n"
+       "    chkbuf(a1,d1,32,\"boot1\",it); chkbuf(a2,d2,32,\"boot2\",it); chkbuf(resv,want,184,\"bootresv\",it);\n"
+       "  }\n"
+       "  /* Exact boundaries the fuzz clusters may miss, including null and short slices. */\n"
+       "  for (i64 d=-2; d<36; d++) {\n"
+       "    chk(kafs_w_slot_bit(d), d>=0&&d<32?(i64)(1ull<<d):0, \"slotbit\", (long)d);\n"
+       "    chk(kafs_w_cut1_action(d,3), d>=0&&d<32?(i64)(1ull<<d):-1, \"cut3\", (long)d);\n"
+       "    chk(kafs_w_cut1_action(d,40), d>=0&&d<32?(i64)(1ull<<d):-1, \"cut40\", (long)d);\n"
+       "    chk(kafs_w_cut1_action(d,6), 0, \"cutother\", (long)d);\n"
+       "  }\n"
+       "  for (i64 f=-3; f<72; f++) chk(kafs_w_recv_index(f), f>=1&&f<=64?f-1:-1, \"recvidx\", (long)f);\n"
+       "  chk(kafs_w_recv_index((i64)0x4000000000000000ull), -1, \"recvbig\", 0);\n"
+       "  static const u64 vas[]={0,0x400fffffull,0x40100000ull,0x4017ffffull,0x40180000ull,0xffffffffffffffffull};\n"
+       "  static const i64 sizes[]={0,1,64,72,176,0x80000,0x80001,-1};\n"
+       "  for(int i=0;i<6;i++) for(int j=0;j<8;j++)\n"
+       "    chk(kafs_w_user_range_ok((i64)vas[i],sizes[j]), sizes[j]>=0&&ref_range(vas[i],(u64)sizes[j]), \"rangeedge\", i*8+j);\n"
+       "  for(u64 op=0;op<14;op++) for(u64 arg=0;arg<7;arg++) {\n"
+       "    chk(kafs_w_space_precheck((i64)op,(i64)arg,arg?2:0,0x40100000,176),\n"
+       "        (!arg||(op==7&&!(arg>=1&&arg<=3)))?-22:op==11?1:0, \"spaceedge\", (long)(op*7+arg));\n"
+       "  }\n"
+       "  chk(kafs_w_tpm_mode(0,88),0,\"nulltpm\",0);\n"
+       "  chk(kafs_w_live_slot(0,20096,st,8192,3),-1,\"nulllive\",0);\n"
+       "  chk(kafs_w_live_slot(doms,20095,st,8192,3),-1,\"shortlive\",0);\n"
+       "  chk(kafs_w_reply_route(0,0,0,0,0,0,0),0,\"nullroute\",0);\n"
+       "  chk(kafs_w_boot_policy(0,0,0,0,0,0,0,0,0,0),-22,\"nullboot\",0);\n"
+       "  chk(kafs_w_reply_finish(0,0,1),-22,\"nullfin\",0);\n"
+       "  chk(kafs_w_submit_finish(tickets,sizeof tickets,0,0,0,0,0,0,1,7),-22,\"nullout\",0);\n"
+       "  u64 tok=1,rv=2; int lost=3;\n"
+       "  chk(kafs_w_submit_finish(tickets,sizeof tickets,&tok,8,&rv,8,0,0,-2,7),-1,\"nolost\",0);\n"
+       "  /* An index past the table, and a null or short table, fail closed with both outputs cleared. */\n"
+       "  tok=99; rv=98; lost=97;\n"
+       "  chk(kafs_w_submit_finish(tickets,sizeof tickets,&tok,8,&rv,8,&lost,4,65,7),-22,\"submit65\",0);\n"
+       "  chk((i64)tok,0,\"submit65tok\",0); chk((i64)rv,0,\"submit65rv\",0); chk(lost,0,\"submit65lost\",0);\n"
+       "  tok=99; rv=98; lost=97;\n"
+       "  chk(kafs_w_submit_finish(0,0,&tok,8,&rv,8,&lost,4,1,7),-22,\"submitnull\",0);\n"
+       "  chk((i64)tok,0,\"submitnulltok\",0); chk((i64)rv,0,\"submitnullrv\",0); chk(lost,0,\"submitnulllost\",0);\n"
+       "  tok=99; rv=98; lost=97;\n"
+       "  chk(kafs_w_submit_finish(tickets,sizeof tickets-1,&tok,8,&rv,8,&lost,4,64,7),-22,\"submitshort\",0);\n"
+       "  chk((i64)tok,0,\"submitshorttok\",0); chk((i64)rv,0,\"submitshortrv\",0); chk(lost,0,\"submitshortlost\",0);\n"
+       "  chk(kafs_w_cut1_action(32,3),-1,\"cut32\",0); chk(kafs_w_cut1_action(4096,40),-1,\"cutbig\",0);\n"
+       "  chk((i64)(rng_seen>>53),2047,\"rngbits53_63\",0);\n"
+       "  printf(\"CAPSTONE-AFS-DIFF: cases=%llu failed=%llu\\n\", (unsigned long long)ncase, (unsigned long long)nbad);\n"
+       "  return nbad || ncase < 2000 ? 1 : 0;\n"
+       "}\n"))
+
+;; Whole C reference harness.
+(def- harness-c () -> str
+  (cat (harness-head) (harness-mid) (harness-tail)))
+
+;; Compiles one module for one target with --verify-ir and its layout header, then rechecks its
+;; dump and object under --strict-unpriv.
+(def- build-strict ((work str) (src str) (target str) (stem str)) -> bool (!fs-ro !exec !io)
+  (let* ((obj (cat work "/" stem ".o"))
+         (mir (cat work "/" stem ".airdump"))
+         (b (run (list "build/alien" "--target" target "--alien-s" "-Os" "--verify-ir"
+                       "--file" src "--out-obj" obj "--emit-mir" mir
+                       "--emit-header" (cat work "/" stem ".h"))))
+         (v (if (fx= (at b 0) 0)
+              (run (list "build/alien-ir-verify" "--strict-unpriv" "--target" target
+                         "--air-file" mir "--obj-file" obj))
+              b)))
+    (check (cat "AFS leaves " stem ": " target " --verify-ir and --strict-unpriv object check")
+      (and (fx= (at b 0) 0) (fx= (at v 0) 0) (s/contains (at v 1) "IR-VERIFY PASS"))
+      (cat (at b 1) (at b 2) (at v 1) (at v 2)))))
+
+;; The layouts must pass the kernel build's ABI-LEAF-LAYOUT cross-check exactly, and swapping
+;; boot_info_cap's version and flags in the ABI index must make that same check report drift.
+(def- check-layouts ((work str)) -> bool (!fs-ro !io)
+  (let* ((idx (abi/leaf-layout-index))
+         (prod (s/split-lines (read-file (cat work "/x64.h"))))
+         (tst (s/split-lines (read-file (cat work "/test-x64.h"))))
+         (swapped (put (put idx "boot_info_cap.version" "12") "boot_info_cap.flags" "8"))
+         (drift (str (at (abi/leaf-layout-drift swapped prod) 2))))
+    (and (check "AFS leaves: struct layouts match kabi_*.aln in the ABI gate"
+           (and (equal (abi/leaf-layout-drift idx prod) (vec 133 65 ""))
+                (equal (abi/leaf-layout-drift idx tst) (vec 14 0 "")))
+           (cat (str (abi/leaf-layout-drift idx prod)) " " (str (abi/leaf-layout-drift idx tst))))
+         (check "AFS leaves: swapping boot_info_cap version and flags fails the ABI gate"
+           (s/contains drift "bootinfocap_OFF_version = 8 in the leaf, 12 in kabi_*.aln")
+           (cat "drift was: " drift)))))
+
+;; The shipped afs_cut1_halt function text, taken from the C include itself.
+(def- cut1-halt-src () -> str !fs-ro
+  (let* ((src (read-file "examples/alien_os/unified_x64/kcapstone_afs.inc"))
+         (i (string-find src "void afs_cut1_halt" 0))
+         (j (if (fx< i 0) -1 (string-find src "\n}\n" i))))
+    (if (or (fx< i 0) (fx< j 0)) "" (sub src i (fx+ j 3)))))
+
+;; Runs that C function against the leaf: a slot outside the mask still sets the fence.
+(def- check-cut1-fence ((work str) (cc str)) -> bool (!fs-ro !fs !exec !io)
+  (let ((fn (cut1-halt-src)))
+    (progn
+      (write-file (cat work "/cut1.c")
+        (cat "#define CAPSTONE_W1_TESTS 1\n#include <stdint.h>\n#include <stdio.h>\n"
+             "typedef int64_t i64; typedef uint32_t u32; typedef uint8_t u8;\n"
+             "static u8 g_afs_fence; static u32 g_afs_cut1_mask;\n"
+             "static volatile int g_test_afs_cut1_pause;\n"
+             "i64 kafs_w_cut1_action(i64,i64);\n"
+             fn
+             "static int bad;\n"
+             "static void want(u8 f, u32 m, int p, const char *w) {\n"
+             "  if (g_afs_fence != f || g_afs_cut1_mask != m || g_test_afs_cut1_pause != p) {\n"
+             "    printf(\"BAD %s fence=%u mask=%x pause=%d\\n\", w, g_afs_fence, g_afs_cut1_mask,\n"
+             "           g_test_afs_cut1_pause); bad = 1; } }\n"
+             "int main(void) {\n"
+             "  g_test_afs_cut1_pause = 1; afs_cut1_halt(40, 6); want(0, 0, 1, \"other\");\n"
+             "  afs_cut1_halt(32, 3); want(1, 0, 0, \"files32\");\n"
+             "  g_afs_fence = 0; g_test_afs_cut1_pause = 1;\n"
+             "  afs_cut1_halt(4096, 40); want(1, 0, 0, \"blkbig\");\n"
+             "  g_afs_fence = 0; afs_cut1_halt(31, 3); want(1, 0x80000000u, 0, \"files31\");\n"
+             "  g_afs_fence = 0; afs_cut1_halt(0, 40); want(1, 0x80000001u, 0, \"blk0\");\n"
+             "  printf(\"CAPSTONE-AFS-CUT1: %s\\n\", bad ? \"FAIL\" : \"PASS\"); return bad; }\n"))
+      (let* ((l (run (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
+                           (cat work "/cut1.c") (cat work "/x64.o") "-o" (cat work "/cut1"))))
+             (r (if (fx= (at l 0) 0) (run (list (cat work "/cut1"))) l)))
+        (check "afs_cut1_halt: slot >= 32 still sets the emergency fence"
+          (and (fx> (len fn) 0) (fx= (at r 0) 0) (s/contains (at r 1) "CAPSTONE-AFS-CUT1: PASS"))
+          (cat (at r 1) (at r 2)))))))
+
+;; Links the harness against the production and test leaf objects; returns #(rc stdout stderr).
+(def- run-harness ((work str) (cc str) (obj str) (stem str)) -> (vec any) (!fs-ro !exec)
+  (let* ((exe (cat work "/" stem))
+         (l (run (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
+                       (cat work "/h.c") obj (cat work "/test-x64.o") "-o" exe))))
+    (if (fx= (at l 0) 0) (run (list exe)) l)))
+
+;; Planted mutations as (name shipped-text mutated-text); each shipped text must occur in the source.
+(def- mutants () -> (list (list str))
+  (list (list "tpm flag bit" "(bit-and (field-get BootInfoCap flags bi 0) 4)"
+              "(bit-and (field-get BootInfoCap flags bi 0) 2)")
+        (list "live scan state 4" "(= sv 4)" "(= sv 3)")
+        (list "heap window end" "(u>= va 0x40180000)" "(u> va 0x40180000)")
+        (list "driver flush opcode" "(= (field-get ReplyTicket opcode tk 0) 0x0402)"
+              "(= (field-get ReplyTicket opcode tk 0) 0x0401)")
+        (list "request page bit" "moved_pa) 32" "moved_pa) 33")
+        (list "receive tag shift" "(shl (bit-and (shr msg 48) 0x3fff) 26)"
+              "(shl (bit-and (shr msg 48) 0x3fff) 25)")
+        (list "grant class field" "(shl (field-get CapFsGrantRow max_cls g 0) 24)"
+              "(shl (field-get CapFsGrantRow flags g 0) 24)")
+        (list "recovery keeps result" "(u> arg 3) (= op 6)" "(u> arg 3) (= op 7)")
+        (list "lost reservation code" "(if (= rc -2)" "(if (= rc -3)")
+        (list "policy ticket index" "(field-put! AfsResv t_idx resv 0 0xffffffff)"
+              "(field-put! AfsResv t_idx resv 0 0)")
+        (list "cut1 fence without mask bit" "(return (if (= bit 0) -1 bit))" "(return bit)")
+        (list "submit fails closed"
+              "(* 64 (sizeof ReplyTicket))))\n        (return -22))"
+              "(* 64 (sizeof ReplyTicket))))\n        (return 0))")))
+
+;; One mutant must compile and link, then fail the harness's own runtime assertions: requiring
+;; the harness summary line means a compile or link error can't pass as a killed mutant.
+(def- mutant-dies ((work str) (cc str) (src str) (m (list str)) (i i64)) -> bool
+  (!fs-ro !fs !exec !io)
+  (let* ((stem (cat "mut" (str i)))
+         (path (cat work "/" stem ".aln"))
+         (obj (cat work "/" stem ".o")))
+    (progn
+      (write-file path (s/replace-all src (nth 1 m) (nth 2 m)))
+      (let* ((b (run (list "build/alien" "--target" "x86-64-none" "--alien-s" "-Os" "--verify-ir"
+                           "--file" path "--out-obj" obj)))
+             (r (if (fx= (at b 0) 0) (run-harness work cc obj stem) b)))
+        (check (cat "planted mutation killed: " (nth 0 m))
+          (and (fx>= (string-find src (nth 1 m) 0) 0) (fx= (at b 0) 0) (fx= (at r 0) 1)
+               (s/contains (at r 1) "CAPSTONE-AFS-DIFF: cases=")
+               (s/contains (at r 1) "BAD") (not (s/contains (at r 1) "failed=0")))
+          (cat "build rc=" (str (at b 0)) " harness rc=" (str (at r 0)) " " (at r 1) (at r 2)))))))
+
+;; Runs every planted mutant in order.
+(def- mutants-die ((work str) (cc str) (src str) (ms (list (list str))) (i i64)) -> bool
+  (!fs-ro !fs !exec !io)
+  (if (null ms) t
+    (and (mutant-dies work cc src (car ms) i) (mutants-die work cc src (cdr ms) (fx+ i 1)))))
+
+;; Builds both modules for both targets, checks layouts and the C fence, runs the differential,
+;; then kills every planted mutation.
+(def- check-all ((work str) (cc str)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((src (read-file (leaf-src)))
+         (both (cat src (read-file (test-leaf-src)))))
+    (progn
+      (write-file (cat work "/h.c") (harness-c))
+      (let* ((shape (check "AFS leaves: slices and scalars, no pointers, test hook apart"
+                      (and (not (s/contains both "(ptr ")) (not (s/contains both "extern-leaf"))
+                           (not (s/contains both "static-"))
+                           (not (s/contains src "kafs_w_expire_after_end")))
+                      "leaf source gained a raw pointer or static storage, or the hook came back"))
+             (x (build-strict work (leaf-src) "x86-64-none" "x64"))
+             (a (build-strict work (leaf-src) "aarch64-none" "a64"))
+             (tx (build-strict work (test-leaf-src) "x86-64-none" "test-x64"))
+             (ta (build-strict work (test-leaf-src) "aarch64-none" "test-a64"))
+             (lay (if (and x tx) (check-layouts work) nil))
+             (fence (if x (check-cut1-fence work cc) nil))
+             (r (if (and x tx) (run-harness work cc (cat work "/x64.o") "h") (vec 1 "" "")))
+             (diff (check "AFS wrapper leaves: differential boundary and fuzz cases"
+                     (and (fx= (at r 0) 0) (s/contains (at r 1) "CAPSTONE-AFS-DIFF: cases=")
+                          (s/contains (at r 1) "failed=0"))
+                     (cat (at r 1) (at r 2)))))
+        (progn
+          (if diff (print (s/trim (at r 1))))
+          (and shape x a tx ta lay fence diff (mutants-die work cc src (mutants) 0)))))))
+
+;; Runs the suite in a private directory, skipping only when no C compiler can link the harness.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
+  (let ((cc (sh/which "cc")))
+    (if (null cc)
+      (progn (print "[SKIP] test_capstone_afs_leaves: cc not found") 77)
+      (sh/with-temp-dir "os-afs-leaves"
+        (lambda ((work str)) -> i64
+          (if (check-all work (cat cc ""))
+            (progn (print "CAPSTONE-AFS-LEAVES: PASS") 0)
+            (progn (print "CAPSTONE-AFS-LEAVES: FAIL") 1)))))))
