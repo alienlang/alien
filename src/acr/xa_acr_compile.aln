@@ -1524,7 +1524,7 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
       "try_send" "link" "unlink" "monitor" "demonitor" "trap_exit" "exit_signal" "pid_alive" "make_ref" "future" "force"
       "pmap" "pmap_vec" "pfold" "par_run" "monotonic_ns" "dns_local_only" "dns_udp_bind" "dns_udp_close"
       "tcp_listen" "tcp6_listen" "tcp_listen_reuseport" "tcp6_listen_reuseport" "tcp_accept" "tcp_connect"
-      "tcp6_connect" "tcp_read" "tcp_write" "tcp_peer_addr" "tcp_owner_cas" "tcp_close" "udp_bind" "udp_send_to"
+      "tcp6_connect" "tcp_read" "tcp_write" "tcp_sendfile" "tcp_peer_addr" "tcp_owner_cas" "tcp_close" "udp_bind" "udp_send_to"
       "udp_recv_from" "udp_close" "read_file" "write_file" "append_file" "bytes_write_file" "sys_stat" "sys_mkdir"
       "sys_rename" "sys_unlink" "sys_lstat" "sys_readlink" "sys_getcwd" "sys_readdir" "sys_exec"
       "proc_spawn" "proc_write" "proc_read_line" "proc_wait" "fd_fdatasync" "fd_open" "fd_close"
@@ -1573,8 +1573,16 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
 
 ;; Inspect resolved machine references, not source spellings: tails, closure labels and optional hooks
 ;; share the same policy, but a user function named like a builtin has its own mangled label.
+;; Naming every unsupported target at once turns a porting effort into one list instead of a
+;; fix-and-recompile loop. A single target keeps the exact message it always had.
 (def- xa-acr-coff-check-refs (refs hooks)
-  (if (null refs) t
+  (let ((bad (xa-acr-coff-bad-refs refs hooks nil)))
+    (if (null bad) t (error (cat "acr-coff: unsupported Windows user target: " (bytes-concat (reverse (cdr bad))))))))
+
+;; Unsupported references among refs, newest first, each under its own ", " so that one join, linear in
+;; the message, prints them in reference order. The outermost separator is the caller's to drop.
+(def- xa-acr-coff-bad-refs (refs hooks acc)
+  (if (null refs) acc
     (let* ((s (car refs)) (n (len s))
            (bad (cond
                   ((string-eq-at s 0 "rt_acr_") (not (xa-acr-has hooks s)))
@@ -1582,8 +1590,8 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
                   ((string-eq-at s 0 "rt_b_") (xa-acr-coff-stock-denied (sub s 5 n)))
                   ((string-eq-at s 0 "rt_clo_") (xa-acr-coff-stock-denied (sub s 7 n)))
                   (t nil))))
-      (if bad (error (cat "acr-coff: unsupported Windows user target: " s))
-        (xa-acr-coff-check-refs (cdr refs) hooks)))))
+      (xa-acr-coff-bad-refs (cdr refs) hooks
+        (if bad (cons ", " (cons s acc)) acc)))))
 
 ;; Replaced stock imports are neither available for external calls nor reusable as internal labels.
 (def- xa-acr-coff-replaced-imports ()

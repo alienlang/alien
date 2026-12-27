@@ -1378,6 +1378,8 @@
 (def- shared-cases () -> (list LiveCase)
   (let ((steal "PASS t09_work_stealing: actors=8 chunks=12 iters=15000000 checksum=134220144 ping_rounds=50 ping_max_us=# serial_est_ms=# elapsed_ms=# speedup_x=#\n")
         (scale "PASS t07_multicore_mn_scale: ring_hops=5000 live_barrier=2000 churn=2000 elapsed_ms=#\n")
+        (web-ok "PASS t_web_sendfile_live: mode=live ranges=12 refusals=5 shrink=# web=0,1,65536,20971520 post=5000\n")
+        (cold-ok "PASS t_web_sendfile_live: mode=cold transfers=13\n")
         (par (cat "t15: futures-main ok\nt15: futures-in-actor ok\nt15: par-let ok\nt15: pmap-pfold ok\nt15: errors ok\n"
                   "t15: map-cache-park-gc ok\nPASS t15_acr_par_future: futures=ok par_let=ok pmap_pfold=ok errors=ok\n"))
         (otp "PASS t33_acr_otp_ets_wss: gen_srv=1000 dyn_sup=6 task_pool=32 pub_sub=10 ets_ops=1600 wss_checks=13 total_ms=#\n")
@@ -1412,7 +1414,19 @@
       (plain "t16/w2" "t16_guard_headroom.exe" nil (sched 2 0 0 0) 60000
         "PASS t16_guard_headroom: deep-equal and big-frame probes completed or overflowed cleanly at every depth\n")
       (plain "t27/w2" "t27_large_frame_stack_guard.exe" nil (cons (cons "ALIEN_ACR_STACK_KB" "64") (sched 2 0 0 0)) 60000
-        "PASS t27_large_frame_stack_guard: rec=error d_small=# d_big=# delta=# sibling=ok\n"))))
+        "PASS t27_large_frame_stack_guard: rec=error d_small=# d_big=# delta=# sibling=ok\n")
+      ;; A small AlienWeb server over the runtime file transfer, unchanged from the Linux suite that
+      ;; runs the same source. One scheduler is the case that matters: file reads and slow clients have
+      ;; to leave it free. The memory case bounds the peak working set over 1,000 requests.
+      (plain "web-sendfile/w1" "t_web_sendfile_live.exe" '("@dir" "live") (sched 1 0 0 0) 180000 web-ok)
+      (plain "web-sendfile/w8-budget1" "t_web_sendfile_live.exe" '("@dir" "live") (sched 8 1 64 0) 180000 web-ok)
+      ;; Transfers as the first file operations of a process, with the default workers and with one.
+      (plain "web-sendfile/cold-w1" "t_web_sendfile_live.exe" '("@links" "cold") (sched 1 0 0 0) 60000 cold-ok)
+      (plain "web-sendfile/cold-one-dirty-w1" "t_web_sendfile_live.exe" '("@links" "cold")
+        (cons (cons "ALIEN_ACR_DIRTY_WORKERS" "1") (sched 1 0 0 0)) 60000 cold-ok)
+      (make-LiveCase "web-sendfile/memory" "t_web_sendfile_live.exe" '("@dir" "memory" "@memory-done" "@memory-sampled")
+        (sched 2 0 64 0) 180000 0
+        "PASS t_web_sendfile_live: mode=memory requests=1000 bytes=65536000\n" "" 'mem 0))))
 
 ;; Programs rebuilt with one fault or detector inside the runtime (see win64_acr_build.aln). Each control must be caught.
 (def- injected-cases () -> (list LiveCase)

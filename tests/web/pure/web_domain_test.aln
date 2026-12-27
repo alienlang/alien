@@ -39,15 +39,15 @@
 ;; 1. Headers, statuses, paths, hints
 ;; ---------------------------------------------------------------------------
 
-;; Byte b in a header value: tab, or no control byte (RFC 9110 Section 5.5). In a path of a file: no control byte and no
-;; backslash.
+;; Byte b in a header value: tab, or no control byte (RFC 9110 Section 5.5). In a path of a file: no control byte, no
+;; backslash, and none of the seven other bytes that no Windows file name can hold.
 (def- all-bytes ((b i64)) -> bool
   (or (fx= b 256)
       (let* ((s (cat "a" (bytes-byte b) "z")) (ctl (or (fx< b 32) (fx= b 127))))
         (check (cat "header value byte " (str b)) (eq (wt/valid-header-val-p s) (or (fx= b 9) (not ctl))))
         (check (cat "path byte " (str b))
           (eq (good (wt/verified-asset-create "/srv" (cat "/" s) "text/plain" 1 "\"e\"" nil))
-              (not (or ctl (fx= b 92)))))
+              (not (or ctl (fx= b 92) (fx>= (bytes-find-byte "\"*:<>?|" 0 b) 0)))))
         (all-bytes (fx+ b 1)))))
 
 ;; Statuses: 200 to 599 are final. 1xx, 204 and 304 have no body (RFC 9110 Section 6.4.1).

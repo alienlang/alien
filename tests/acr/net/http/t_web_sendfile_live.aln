@@ -1,0 +1,571 @@
+;;; tests/acr/net/http/t_web_sendfile_live.aln -- A small AlienWeb server and the runtime file
+;;; transfer under it, as one actor program that runs unchanged on Linux and on Windows.
+;;;
+;;;   Linux:   the ACR runner builds and runs it at O1/O2 with one and four workers, no arguments
+;;;   Windows: the win64 live suite builds it as COFF and runs it with -- <dir> live, and with
+;;;            -- <dir> memory <done-file> <sampled-file> for the memory case below, and with
+;;;            -- <links> cold, where transfers are the first file operations of the process
+;;;
+;;; The web half serves manifest assets of 0 bytes, 1 byte, 64 KiB and 20 MiB, a dynamic page, the
+;;; request clock and one POST, then loses a client in the middle of the large asset and serves the
+;;; next request anyway. Disk assets answer a full 200 and ignore Range, which RFC 9110 allows, so
+;;; the ranges live in the raw half: offsets and counts at both ends of a file and across every chunk
+;;; boundary, refusals that write nothing, a file that shrinks while it goes out, a peer that closes,
+;;; a whole-transfer deadline, a zero timeout, and an actor killed while its transfer is parked.
+;;; Tick actors run through the slow cases, because a case with one scheduler proves nothing about
+;;; blocking unless something else gets to run. The memory mode asks for the 64 KiB asset 1,000 times
+;;; on one keep-alive connection and checks every byte; the Windows runner bounds its peak working set.
+;;; It creates the first file when the work is over and waits for the second, so the runner can take its
+;;; last sample while the process is still there.
+;;;
+;;; Around the whole live mode the suite opens a file of its own. On Windows its id tells how many file
+;;; slots everything in between used up, and that has to be none: a transfer that spent one slot
+;;; generation, as an earlier version did, stops a server for good after 4,190,208 responses.
+;;;
+;;; Clients check bytes as they arrive and keep none of them, so a test of bounded memory is not
+;;; itself the thing holding the file. A read that times out fails its case; only an empty read is an
+;;; end of stream.
+
+(import result :as res)
+(import acr_net :as net)
+(import acr_supervisor :as sup)
+(import web.types :as wt)
+(import web.html :as html)
+(import web.server :as server)
+
+;; Abort with a label that names the failed check.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t_web_sendfile_live FAIL: " label))))
+
+;; Block this actor for ms milliseconds without taking a mailbox message.
+(def- sleep-ms ((ms i64)) -> bool !actors
+  (recv-match ((:after ms) t)))
+
+;; Whole milliseconds since t0.
+(def- ms-since ((t0 i64)) -> i64 !io
+  (fx/ (fx- (sys-time-ns) t0) 1000000))
+
+;; Count ticks until stopped, so a slow transfer can prove the scheduler kept running other actors.
+(def- ticker ((parent (pid (pair sym i64))) (n i64)) -> bool (!io !actors)
+  (let ((r (recv-timeout 10)))
+    (if (pairp r) (progn (send parent (cons 'ticks n)) t) (ticker parent (fx+ n 1)))))
+
+;;; Files --------------------------------------------------------------------------------------------
+
+;; Where the test files live: an existing directory, and a prefix that keeps their names apart from
+;; anything else in it. No hook can remove a directory, so the Linux run puts prefixed names straight
+;; into /tmp and leaves nothing behind.
+(type Files (pair str str))
+
+;; URL path of one file, which is also its path below the root.
+(def- url-of ((fs Files) (name str)) -> str (cat "/" (cdr fs) name))
+
+;; Full path of one file.
+(def- path-of ((fs Files) (name str)) -> str (cat (car fs) (url-of fs name)))
+
+;; Remove every file either mode may have made.
+(def- remove-files ((fs Files) (names (list str))) -> bool !fs
+  (if (null names) t
+    (progn (sys-unlink (path-of fs (car names))) (remove-files fs (cdr names)))))
+
+;;; File contents -----------------------------------------------------------------------------------
+
+;; The byte at absolute offset i. The slow term means no two 64 KiB blocks match, so a seek landing a
+;; whole block away still fails the check.
+(def- byte-at ((i i64)) -> i64
+  (fx+ 33 (mod (fx+ (fx* i 31) (fx/ i 4096)) 94)))
+
+;; Append n pattern bytes starting at pos to sb.
+(def- fill! ((sb !strbuf) (pos i64) (n i64) (i i64)) -> !strbuf
+  (if (fx>= i n) sb (fill! (strbuf-push-byte! sb (byte-at (fx+ pos i))) pos n (fx+ i 1))))
+
+;; n pattern bytes starting at pos.
+(def- pattern ((pos i64) (n i64)) -> str
+  (strbuf-to-str (fill! (strbuf-new (if (fx> n 0) n 1)) pos n 0)))
+
+;; Append pattern pieces to an empty file, holding one 64 KiB piece at a time.
+(def- append-pattern ((path str) (n i64) (pos i64)) -> bool !fs
+  (if (fx>= pos n) t
+    (let ((k (if (fx> (fx- n pos) 65536) 65536 (fx- n pos))))
+      (append-file path (pattern pos k))
+      (append-pattern path n (fx+ pos k)))))
+
+;; Require s to be exactly the pattern from pos on.
+(def- check-bytes ((label str) (s str) (pos i64) (i i64)) -> bool
+  (cond
+    ((fx>= i (len s)) t)
+    ((fx= (byte s i) (byte-at (fx+ pos i))) (check-bytes label s pos (fx+ i 1)))
+    (t (check (cat label ": byte " (str (fx+ pos i)) " is " (str (byte s i))) nil))))
+
+;;; Sockets -------------------------------------------------------------------------------------------
+
+;; A listener on a free loopback port.
+(def- listener () -> (pair i64 i64) !io
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp) (error "t_web_sendfile_live FAIL: listen") lp)))
+
+;; A connection to port.
+(def- connect ((port i64)) -> i64 !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 10000)))
+    (if (null fd) (error "t_web_sendfile_live FAIL: connect") fd)))
+
+;; One read of at most n bytes, or a failure naming the case.
+(def- read-some ((label str) (fd i64) (n i64)) -> str !io
+  (let ((s (net/acr-tcp-read-opt fd n 30000)))
+    (if (or (null s) (fx= (len s) 0)) (error (cat "t_web_sendfile_live FAIL: " label ": read stopped early")) s)))
+
+;; Read exactly n pattern bytes from pos, checking and dropping each piece as it arrives.
+(def- read-pattern ((label str) (fd i64) (n i64) (pos i64)) -> bool !io
+  (if (fx<= n 0) t
+    (let ((s (read-some label fd (if (fx> n 65536) 65536 n))))
+      (check-bytes label s pos 0)
+      (read-pattern label fd (fx- n (len s)) (fx+ pos (len s))))))
+
+;; Read pattern bytes from pos until the peer closes, returning how many arrived. Nil is a timeout or a
+;; broken connection, never the end of a stream.
+(def- read-to-eof ((label str) (fd i64) (pos i64) (got i64)) -> i64 !io
+  (let ((s (net/acr-tcp-read-opt fd 65536 30000)))
+    (cond
+      ((null s) (error (cat "t_web_sendfile_live FAIL: " label ": no end of stream after " (str got) " bytes")))
+      ((fx= (len s) 0) got)
+      (t (check-bytes label s (fx+ pos got) 0)
+        (read-to-eof label fd pos (fx+ got (len s)))))))
+
+;; Read exactly n bytes and keep them. Only heads and small bodies go through here.
+(def- read-exact ((label str) (fd i64) (n i64) (acc (list str))) -> str !io
+  (if (fx<= n 0) (bytes-concat (reverse acc))
+    (let ((s (read-some label fd n)))
+      (read-exact label fd (fx- n (len s)) (cons s acc)))))
+
+;;; Raw transfers ---------------------------------------------------------------------------------------
+
+;; Local hook for the socket-only transfer specs, of which this suite uses the half-close.
+(def- __acr_rt_tcp_write ((fd i64) (spec (tuple i64 str i64 i64 str)) (timeout-ms i64)) -> (? i64) !io
+  (if (fx= (sys-time-ns) timeout-ms) (fx+ fd (at spec 0)) nil))
+
+;; Accept one client, run one transfer and report its result, then close the socket. Nil travels as
+;; -2, which no transfer can answer: -1 is the refused file and every other answer is a byte count.
+(def- transfer-actor ((lfd i64) (parent (pid (pair sym i64))) (path str) (head str) (off i64) (cnt i64) (tmo i64))
+                     -> bool (!io !actors !fs-ro)
+  (let ((fd (net/acr-tcp-accept-opt lfd 15000)))
+    (if (null fd) (progn (send parent (cons 'sent -3)) t)
+      (let ((r (net/acr-net-sendfile-status fd head path off cnt tmo)))
+        (send parent (cons 'sent (if (null r) -2 r)))
+        (net/acr-tcp-close fd)
+        t))))
+
+;; Start a transfer actor on its own listener and connect to it, returning (listener . client).
+(def- start-transfer ((path str) (head str) (off i64) (cnt i64) (tmo i64)) -> (pair i64 i64) (!io !actors !fs-ro)
+  (let* ((lp (listener)) (me (self)))
+    (spawn transfer-actor (list (car lp) me path head off cnt tmo))
+    (cons (car lp) (connect (cdr lp)))))
+
+;; The transfer result, which must arrive within ms.
+(def- sent ((label str) (ms i64)) -> i64 !actors
+  (recv-match ((cons 'sent r) r) ((:after ms) (error (cat "t_web_sendfile_live FAIL: " label " timed out")))))
+
+;; One whole range: the head, then cnt pattern bytes from off, then a clean end of stream.
+(def- range-case ((label str) (path str) (head str) (off i64) (cnt i64) (want i64)) -> bool (!io !actors !fs-ro)
+  (let* ((lc (start-transfer path head off cnt 30000)) (fd (cdr lc)))
+    (check (cat label ": head") (equal (read-exact label fd (len head) nil) head))
+    (read-pattern label fd want off)
+    (check (cat label ": bytes after the range") (fx= (read-to-eof label fd (fx+ off want) 0) 0))
+    (check (cat label ": result") (fx= (sent label 30000) (fx+ (len head) want)))
+    (net/acr-tcp-close fd)
+    (net/acr-tcp-close (car lc))
+    t))
+
+;; A file that cannot be served answers -1 and writes nothing at all, head included.
+(def- refused-case ((label str) (path str) (off i64) (cnt i64)) -> bool (!io !actors !fs-ro)
+  (let* ((lc (start-transfer path "HTTP/1.1 200 OK\r\n\r\n" off cnt 10000)) (fd (cdr lc)))
+    (check (cat label ": wrote something") (fx= (read-to-eof label fd 0 0) 0))
+    (check (cat label ": result") (fx= (sent label 15000) -1))
+    (net/acr-tcp-close fd)
+    (net/acr-tcp-close (car lc))
+    t))
+
+;; Ranges and refusals against a 20 MiB file and its smaller siblings.
+(def- raw-ranges ((fs Files) (big str)) -> bool (!io !actors !fs-ro)
+  (range-case "empty file" (path-of fs "zero.bin") "h" 0 -1 0)
+  (range-case "one byte" (path-of fs "one.bin") "" 0 -1 1)
+  (range-case "64 KiB" (path-of fs "mid.bin") "" 0 -1 65536)
+  (range-case "20 MiB with head" big "HEAD-BYTES\n" 0 -1 20971520)
+  (range-case "first byte" big "" 0 1 1)
+  (range-case "last byte" big "" 20971519 1 1)
+  (range-case "empty tail" big "h" 20971520 -1 0)
+  (range-case "zero count" big "h" 123456 0 0)
+  (range-case "unaligned range" big "" 1000 5000 5000)
+  (range-case "across read chunks" big "" 262000 600000 600000)
+  (range-case "range to end" big "" 20000000 -1 971520)
+  (range-case "large head" (path-of fs "mid.bin") (pattern 0 300000) 0 65536 65536)
+  (refused-case "missing file" (path-of fs "nope.bin") 0 -1)
+  (refused-case "directory" (car fs) 0 -1)
+  (refused-case "count past end" big 20971000 5000)
+  (refused-case "offset past end" big 20971521 -1)
+  (refused-case "negative offset" big -1 10)
+  ;; A bad handle is a socket failure, not a file one, so it answers nil.
+  (check "bad handle" (null (net/acr-net-sendfile-status 123456789 "h" big 0 1 1000)))
+  ;; A malformed path is refused before the handle is looked at.
+  (check "NUL in the path of a bad handle"
+    (equal (net/acr-net-sendfile-status 123456789 "h" (cat "a" (bytes-byte 0) "b") 0 1 1000) -1))
+  ;; The socket-only specs must answer, not raise a type error, on a platform without them.
+  (check "uring probe" (let ((p (net/acr-net-uring-probe))) (or (fx= p 1) (fx< p 0))))
+  (check "uring shards" (fx>= (net/acr-net-uring-shards) 0))
+  t)
+
+;; A reader that takes nothing: the whole-transfer deadline ends the transfer, and a zero timeout
+;; refuses to wait at all. The ticker proves the scheduler was free throughout.
+(def- raw-deadlines ((big str)) -> bool (!io !actors !fs-ro)
+  (let* ((tick (spawn ticker (list (self) 0))) (t0 (sys-time-ns))
+         (lc (start-transfer big "" 0 -1 600)) (r (sent "deadline" 30000)) (ms (ms-since t0)))
+    (check (cat "deadline result " (str r)) (fx= r -2))
+    (check (cat "deadline took " (str ms) " ms") (and (fx>= ms 400) (fx< ms 10000)))
+    (net/acr-tcp-close (cdr lc))
+    (net/acr-tcp-close (car lc))
+    (let* ((t1 (sys-time-ns)) (z (start-transfer big "" 0 -1 0)) (rz (sent "zero timeout" 30000)))
+      (check (cat "zero timeout result " (str rz)) (fx= rz -2))
+      (check (cat "zero timeout took " (str (ms-since t1)) " ms") (fx< (ms-since t1) 10000))
+      (net/acr-tcp-close (cdr z))
+      (net/acr-tcp-close (car z)))
+    (send tick 'stop)
+    (let ((n (recv-match ((cons 'ticks k) k) ((:after 10000) -1))))
+      (check (cat "scheduler ticks " (str n)) (fx>= n 10)))
+    t))
+
+;; A peer that closes with most of the file still to come, and an actor killed while parked in a
+;; transfer. After the kill the same file must serve again, which is what a leaked handle or a lane
+;; left pinned would spoil.
+(def- raw-cancellation ((big str)) -> bool (!io !actors !fs-ro)
+  (let ((lc (start-transfer big "" 0 -1 30000)))
+    (read-pattern "peer close" (cdr lc) 65536 0)
+    (sleep-ms 200)
+    (net/acr-tcp-close (cdr lc))
+    (check "peer close result" (fx= (sent "peer close" 30000) -2))
+    (net/acr-tcp-close (car lc)))
+  (let* ((lp (listener)) (me (self))
+         (w (spawn transfer-actor (list (car lp) me big "" 0 -1 60000))) (fd (connect (cdr lp))))
+    (monitor w)
+    (read-pattern "killed actor" fd 65536 0)
+    (sleep-ms 200)
+    (let ((t0 (sys-time-ns)))
+      (sup/exit-actor w 'kill)
+      (check "kill notice" (recv-match ((list 'down q _) :when (equal q w) t) ((:after 30000) nil)))
+      (check (cat "kill took " (str (ms-since t0)) " ms") (fx< (ms-since t0) 10000)))
+    (net/acr-tcp-close fd)
+    (net/acr-tcp-close (car lp)))
+  ;; A killed actor may still report nil on its way out, and that answer is not the next case's.
+  (recv-match ((cons 'sent _) t) ((:after 0) t))
+  (range-case "after the kill" big "" 4096 131072 131072)
+  t)
+
+;; Truncate the file while a slow reader holds the transfer up. What arrived is a true prefix, the
+;; result counts exactly that, and it is less than the file was.
+(def- raw-shrink ((path str)) -> i64 (!io !actors !fs)
+  (let* ((lc (start-transfer path "" 0 -1 60000)) (fd (cdr lc)))
+    (read-pattern "shrink" fd 65536 0)
+    (sleep-ms 300)
+    (write-file path "")
+    (let* ((rest (read-to-eof "shrink" fd 65536 0)) (got (fx+ 65536 rest)) (r (sent "shrink" 30000)))
+      (check (cat "shrink result " (str r) " for " (str got) " bytes") (fx= r got))
+      (check (cat "shrink sent " (str got) " bytes") (fx< got 20971520))
+      (net/acr-tcp-close fd)
+      (net/acr-tcp-close (car lc))
+      got)))
+
+;; Half-close the sending side and keep reading. Before this, a vector spec on Windows raised a
+;; type error out of the runtime instead of reaching the dispatcher at all.
+(def- half-close-actor ((lfd i64) (parent (pid (pair sym i64)))) -> bool (!io !actors)
+  (let ((fd (net/acr-tcp-accept-opt lfd 15000)))
+    (if (null fd) (progn (send parent (cons 'sent -3)) t)
+      (let* ((_w (net/acr-tcp-write-opt fd "hi" 10000))
+             (shut (__acr_rt_tcp_write fd (vec 6 "" 0 0 "") 0))
+             (back (net/acr-tcp-read-opt fd 10 15000)))
+        (send parent (cons 'sent (if (and (equal shut 0) (equal back "x")) 1 -2)))
+        (net/acr-tcp-close fd)
+        t))))
+
+;; The client half of the half-close: the bytes, then end of stream, then a write that still lands.
+(def- raw-half-close () -> bool (!io !actors)
+  (let* ((lp (listener)) (me (self)) (_w (spawn half-close-actor (list (car lp) me))) (fd (connect (cdr lp))))
+    (check "half-close bytes" (equal (read-exact "half-close" fd 2 nil) "hi"))
+    (check "half-close end of stream" (let ((s (net/acr-tcp-read-opt fd 10 15000))) (and (stringp s) (fx= (len s) 0))))
+    (net/acr-tcp-write-opt fd "x" 10000)
+    (check "half-close still readable" (fx= (sent "half-close" 30000) 1))
+    (net/acr-tcp-close fd)
+    (net/acr-tcp-close (car lp))
+    t))
+
+;; One-byte transfers on one connection. Each is a whole transfer: its own open, read and close.
+(def- repeat-actor ((lfd i64) (parent (pid (pair sym i64))) (path str) (n i64)) -> bool (!io !actors !fs-ro)
+  (let ((fd (net/acr-tcp-accept-opt lfd 15000)))
+    (if (null fd) (progn (send parent (cons 'sent -3)) t)
+      (progn (send parent (cons 'sent (repeat-transfers fd path n 0))) (net/acr-tcp-close fd) t))))
+
+;; Bytes sent by n of them, or -2 when one fails.
+(def- repeat-transfers ((fd i64) (path str) (n i64) (acc i64)) -> i64 (!io !fs-ro)
+  (if (fx<= n 0) acc
+    (let ((r (net/acr-net-sendfile fd path 0 1 30000)))
+      (if (equal r 1) (repeat-transfers fd path (fx- n 1) (fx+ acc 1)) -2))))
+
+;; More transfers than one file slot has generations (1,023), from one open file each.
+(def- raw-repeat ((path str) (n i64)) -> bool (!io !actors !fs-ro)
+  (let* ((lp (listener)) (me (self)) (_w (spawn repeat-actor (list (car lp) me path n))) (fd (connect (cdr lp))))
+    (check "repeated transfers: bytes" (equal (read-exact "repeated transfers" fd n nil) (strbuf-to-str (same-byte! (strbuf-new n) (byte-at 0) n))))
+    (check "repeated transfers: result" (fx= (sent "repeated transfers" 60000) n))
+    (net/acr-tcp-close fd)
+    (net/acr-tcp-close (car lp))
+    t))
+
+;; Append one byte n times.
+(def- same-byte! ((sb !strbuf) (b i64) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (same-byte! (strbuf-push-byte! sb b) b (fx- n 1))))
+
+;; The id of a file opened and closed here. On Windows it carries the generation of the slot it took.
+(def- file-id ((path str)) -> i64 !fs
+  (let ((fd (fd-open path 0 0)))
+    (check (cat "open of " path " gave " (str fd)) (fx>= fd 0))
+    (check "close" (fx= (fd-close fd) 0))
+    fd))
+
+;; Windows reuses the slot closed last, one generation (2^21) up. The first id is this suite's own, so
+;; exactly one step means that nothing in between took a slot. Other platforms number files from 0.
+(def- check-file-slots ((before i64) (after i64)) -> bool
+  (check (cat "file ids " (str before) " and " (str after) ": transfers used file slots")
+    (or (fx< before 2097152) (fx= (fx- after before) 2097152))))
+
+;;; The web server --------------------------------------------------------------------------------------
+
+;; One manifest asset, or a failure naming what the validator refused.
+(def- asset ((fs Files) (name str) (size i64)) -> wt/VerifiedAsset
+  (match (wt/verified-asset-create (car fs) (url-of fs name) "application/octet-stream" size "\"v1\"" nil)
+    ((res/Ok a) a)
+    ((res/Err e) (error (cat "t_web_sendfile_live FAIL: asset " name ": " e)))))
+
+;; Asset roots: a drive path is absolute, while a per-drive relative one and backslashes are not. The
+;; paths Windows reads as shares, devices and streams have their own table in fuzz_proto_huff_test.
+(def- root-checks () -> bool
+  (check "drive root" (match (wt/verified-asset-create "C:/srv/assets" "/a.bin" "application/octet-stream" 1 "\"v\"" nil)
+                        ((res/Ok a) (equal (wt/verifiedasset-file-path a) "C:/srv/assets/a.bin")) (_ nil)))
+  (check "drive-relative root refused"
+    (match (wt/verified-asset-create "C:assets" "/a.bin" "application/octet-stream" 1 "\"v\"" nil)
+      ((res/Err _) t) (_ nil)))
+  (check "backslash root refused"
+    (match (wt/verified-asset-create "C:\\srv" "/a.bin" "application/octet-stream" 1 "\"v\"" nil)
+      ((res/Err _) t) (_ nil)))
+  t)
+
+;; Static assets, a dynamic page, the request clock and a POST echo. Default options on purpose:
+;; four acceptors are what a reader of the guide gets, on a platform that cannot share a port too.
+(def- start-web ((fs Files) (big bool)) -> server/WebServer (!io !fs-ro !actors)
+  (let* ((assets (if big
+                     (map "/zero.bin" (asset fs "zero.bin" 0) "/one.bin" (asset fs "one.bin" 1)
+                          "/mid.bin" (asset fs "mid.bin" 65536) "/big.bin" (asset fs "big.bin" 20971520))
+                     (map "/mid.bin" (asset fs "mid.bin" 65536))))
+         (opts (server/web-opts-with-assets (server/default-web-opts) assets)))
+    (match (server/web-server-start-opts 0
+             (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+               (let ((path (wt/webreq-path req)))
+                 (cond
+                   ((and (equal (wt/webreq-method req) "POST") (equal path "/echo"))
+                    (wt/resp-text 200 (match (wt/webreq-body req) ((wt/ReqBytes b) b) (_ ""))))
+                   ((equal path "/time") (wt/resp-text 200 (str (wt/reqenv-now-unix env))))
+                   ((equal path "/")
+                    (wt/resp-html-safe 200 nil
+                      (html/html-render-safe (html/h-el 'h1 nil (list (html/h-text "Hello <AlienWeb>"))))))
+                   ((or (equal path "/zero.bin") (equal path "/one.bin") (equal path "/mid.bin")
+                        (equal path "/big.bin"))
+                    (wt/resp-asset-id 200 path))
+                   (t (wt/resp-text 404 "Not Found")))))
+             opts)
+      ((res/Ok srv) srv)
+      ((res/Err e) (error (cat "t_web_sendfile_live FAIL: web-server-start: " e))))))
+
+;; Decimal value of the digits at s[i..], stopping at the first other byte.
+(def- dec-at ((s str) (i i64) (acc i64)) -> i64
+  (if (or (fx>= i (len s)) (fx< (byte s i) 48) (fx> (byte s i) 57)) acc
+    (dec-at s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+;; Read a response head, returning it with whatever body bytes came in the same reads.
+(def- read-head ((label str) (fd i64) (acc str)) -> (pair str str) !io
+  (let ((hit (string-find acc "\r\n\r\n" 0)))
+    (if (fx>= hit 0) (cons (sub acc 0 hit) (sub acc (fx+ hit 4) (len acc)))
+      (read-head label fd (cat acc (read-some label fd 4096))))))
+
+;; Send one request and check its status and length. A pattern body is checked as it streams past
+;; and answers "" for the body; a small one comes back whole.
+(def- request ((label str) (fd i64) (wire str) (status str) (want i64) (stream bool)) -> str !io
+  (check (cat label ": write") (equal (net/acr-tcp-write-opt fd wire 10000) (len wire)))
+  (let* ((hb (read-head label fd "")) (head (car hb)) (extra (cdr hb))
+         (cl (string-find head "content-length: " 0)))
+    (check (cat label ": head was " head) (and (fx>= (string-find head status 0) 0) (fx>= cl 0)))
+    (check (cat label ": content-length") (fx= (dec-at head (fx+ cl 16) 0) want))
+    (check (cat label ": body past its length") (fx<= (len extra) want))
+    (if stream
+      (progn (check-bytes label extra 0 0)
+        (read-pattern label fd (fx- want (len extra)) (len extra))
+        "")
+      (cat extra (read-exact label fd (fx- want (len extra)) nil)))))
+
+;; A request on its own connection.
+(def- fetch ((label str) (port i64) (wire str) (status str) (want i64) (stream bool)) -> str !io
+  (let* ((fd (connect port)) (body (request label fd wire status want stream)))
+    (net/acr-tcp-close fd)
+    body))
+
+;; GET wire for path, closing or keeping the connection.
+(def- get-wire ((path str) (close bool)) -> str
+  (cat "GET " path " HTTP/1.1\r\nHost: 127.0.0.1\r\n" (if close "Connection: close\r\n" "") "\r\n"))
+
+;; The server a reader of the guide would write, exercised the way a browser would.
+(def- web-checks ((fs Files)) -> bool (!io !fs-ro !actors)
+  (let* ((srv (start-web fs t)) (port (server/web-server-port srv)))
+    (fetch "web zero" port (get-wire "/zero.bin" t) "200" 0 t)
+    (fetch "web one" port (get-wire "/one.bin" t) "200" 1 t)
+    (fetch "web 64 KiB" port (get-wire "/mid.bin" t) "200" 65536 t)
+    (fetch "web 20 MiB" port (get-wire "/big.bin" t) "200" 20971520 t)
+    ;; A Range request for a disk asset answers the whole 200, which RFC 9110 allows.
+    (fetch "web range ignored" port
+      "GET /mid.bin HTTP/1.1\r\nHost: x\r\nRange: bytes=100-199\r\nConnection: close\r\n\r\n" "200" 65536 t)
+    (let ((page (fetch "web page" port (get-wire "/" t) "200" 31 nil)))
+      (check (cat "web page body " page) (equal page "<h1>Hello &lt;AlienWeb&gt;</h1>")))
+    (let* ((fd (connect port))
+           (t1 (request "web clock" fd (get-wire "/time" nil) "200" 10 nil)))
+      (check (cat "web clock " t1) (fx> (dec-at t1 0 0) 1700000000))
+      (let ((body (pattern 7 5000)))
+        (check "web POST echo"
+          (equal (request "web POST" fd
+                   (cat "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n" body)
+                   "200" 5000 nil)
+                 body)))
+      (net/acr-tcp-close fd))
+    (fetch "web missing" port (get-wire "/nope" t) "404" 9 nil)
+    ;; Kill a client in the middle of the large asset. The connection actor has to end on its own,
+    ;; and the server has to serve the next request at full size.
+    (let ((fd (connect port)))
+      (net/acr-tcp-write-opt fd (get-wire "/big.bin" t) 10000)
+      (let ((hb (read-head "web killed client" fd "")))
+        (read-pattern "web killed client" fd 65536 (len (cdr hb))))
+      (sleep-ms 200)
+      (net/acr-tcp-close fd))
+    (fetch "web after the killed client" port (get-wire "/big.bin" t) "200" 20971520 t)
+    (server/web-server-stop srv)
+    (sleep-ms 700)
+    (check "web port after stop" (null (net/acr-tcp-connect-opt "127.0.0.1" port 1000)))
+    t))
+
+;; 1,000 requests for the 64 KiB asset on one connection.
+(def- many-requests ((fd i64) (i i64) (n i64)) -> bool !io
+  (if (fx>= i n) t
+    (progn (request "web keep-alive" fd (get-wire "/mid.bin" (fx= (fx+ i 1) n)) "200" 65536 t)
+      (many-requests fd (fx+ i 1) n))))
+
+;;; Entry points -----------------------------------------------------------------------------------------
+
+;; Forward slashes throughout, and absolute: a manifest root has to be, and the runner may hand over
+;; a relative directory with either separator in it.
+(def- slashes ((s str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len s)) (strbuf-to-str sb)
+    (slashes s (fx+ i 1) (strbuf-push-byte! sb (if (fx= (byte s i) 92) 47 (byte s i))))))
+
+;; dir as an absolute forward-slash path, without a trailing slash.
+(def- absolute ((dir str)) -> str (!io !fs-ro)
+  (let* ((d (slashes dir 0 (strbuf-new 64))) (cwd (slashes (sys-getcwd) 0 (strbuf-new 64)))
+         (full (if (or (fx= (byte d 0) 47) (and (fx>= (len d) 3) (fx= (byte d 1) 58))) d (cat cwd "/" d))))
+    (if (and (fx> (len full) 1) (fx= (byte full (fx- (len full) 1)) 47)) (sub full 0 (fx- (len full) 1)) full)))
+
+;; Create the assets the mode needs. The memory mode skips the large ones, so its peak is the
+;; requests and nothing else.
+(def- make-files ((fs Files) (big bool)) -> bool !fs
+  (write-file (path-of fs "mid.bin") "")
+  (append-pattern (path-of fs "mid.bin") 65536 0)
+  (if big
+    (progn
+      (write-file (path-of fs "zero.bin") "")
+      (write-file (path-of fs "one.bin") (pattern 0 1))
+      (write-file (path-of fs "big.bin") "")
+      (append-pattern (path-of fs "big.bin") 20971520 0)
+      (write-file (path-of fs "shrink.bin") "")
+      (append-pattern (path-of fs "shrink.bin") 20971520 0)
+      t)
+    t))
+
+;; Wait for the runner's last sample, at most n times ten milliseconds.
+(def- await-sampled ((path str) (n i64)) -> bool (!fs !actors)
+  (cond
+    ((pairp (sys-stat path)) t)
+    ((fx= n 0) nil)
+    (t (sleep-ms 10) (await-sampled path (fx- n 1)))))
+
+;; 1,000 keep-alive requests. files is empty, or the done and sampled files of the runner.
+(def- run-memory ((fs Files) (files (list str))) -> i64 (!io !fs !actors)
+  (make-files fs nil)
+  (let* ((srv (start-web fs nil)) (fd (connect (server/web-server-port srv))))
+    (many-requests fd 0 1000)
+    (net/acr-tcp-close fd)
+    (server/web-server-stop srv)
+    (if (null files) t
+      (progn (write-file (car files) "done")
+        (check "runner took its last sample" (await-sampled (nth 1 files) 3000))))
+    (print "PASS t_web_sendfile_live: mode=memory requests=1000 bytes=65536000")
+    0))
+
+;; Start n whole-file transfers at once, newest first.
+(def- start-many ((path str) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64)) (!io !actors !fs-ro)
+  (if (fx<= n 0) acc (start-many path (fx- n 1) (cons (start-transfer path "" 0 -1 30000) acc))))
+
+;; Require the four bytes of the file, its result and the end of the stream from every transfer.
+(def- finish-many ((lcs (list (pair i64 i64)))) -> bool (!io !actors)
+  (if (null lcs) t
+    (let ((fd (cdr (car lcs))))
+      (check "cold: bytes" (equal (read-exact "cold" fd 4 nil) "keep"))
+      (check "cold: more bytes" (fx= (read-to-eof "cold" fd 0 0) 0))
+      (let ((r (sent "cold" 30000))) (check (cat "cold: result " (str r)) (fx= r 4)))
+      (net/acr-tcp-close fd)
+      (net/acr-tcp-close (car (car lcs)))
+      (finish-many (cdr lcs)))))
+
+;; Transfers before the runtime has any file worker, of a file the runner made. On Windows they start the
+;; workers themselves without waiting for them. The first has a zero timeout, which must not refuse it.
+(def- run-cold ((path str)) -> i64 (!io !fs-ro !actors)
+  (finish-many (list (start-transfer path "" 0 -1 0)))
+  (finish-many (start-many path 12 nil))
+  (print "PASS t_web_sendfile_live: mode=cold transfers=13")
+  0)
+
+;; Raw transfers, then the server.
+(def- run-live ((fs Files)) -> i64 (!io !fs !actors)
+  (make-files fs t)
+  (let* ((big (path-of fs "big.bin")) (id (file-id big)))
+    (raw-ranges fs big)
+    (raw-repeat (path-of fs "one.bin") 1500)
+    (raw-deadlines big)
+    (raw-cancellation big)
+    (raw-half-close)
+    (root-checks)
+    (let ((shrunk (raw-shrink (path-of fs "shrink.bin"))))
+      (web-checks fs)
+      (check-file-slots id (file-id big))
+      (print (cat "PASS t_web_sendfile_live: mode=live ranges=12 refusals=5 shrink=" (str shrunk)
+                  " web=0,1,65536,20971520 post=5000"))
+      0)))
+
+;; Both modes in /tmp, leaving nothing there whether they pass or fail.
+(def- run-both () -> i64 (!io !fs !actors)
+  (let ((fs (cons "/tmp" (cat "web-sendfile-" (str (sys-time-ns)) "-"))))
+    (unwind-protect (progn (run-live fs) (run-memory fs nil))
+      (remove-files fs (list "zero.bin" "one.bin" "mid.bin" "big.bin" "shrink.bin")))))
+
+;; Entry point. The Linux runner passes nothing, so both modes run and clean up after themselves; the
+;; Windows runner passes a directory of its own and one mode, which is what lets it bound the memory
+;; case on its own.
+(def xa-cli-main () -> i64 (!io !fs !actors)
+  (let* ((av (cli-args)) (n (length av)))
+    (cond
+      ((fx= n 0) (run-both))
+      ((and (fx= n 2) (equal (nth 1 av) "cold")) (run-cold (cat (car av) "/real/keep")))
+      ((or (and (fx= n 2) (equal (nth 1 av) "live"))
+           (and (or (fx= n 2) (fx= n 4)) (equal (nth 1 av) "memory")))
+       (sys-mkdir (car av))
+       (let ((fs (cons (absolute (car av)) "")))
+         (if (equal (nth 1 av) "live") (run-live fs) (run-memory fs (cdr (cdr av))))))
+      (t (error "t_web_sendfile_live: expected no arguments, or -- <dir> live, -- <links> cold, or -- <dir> memory [<done-file> <sampled-file>]")))))

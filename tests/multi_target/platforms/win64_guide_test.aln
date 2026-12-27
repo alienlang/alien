@@ -618,7 +618,7 @@
                       "89a38f17cd0be184e68d24284349de5b7a72d9bbddbdc81ae6e5e3918361ef41")))
          (acr-build (pin-problem acr
                       (list "cross-build" "Emit COFF objects via public CLI" "bash"
-                        "60f7550011884b13fbbccae8e1884cb2be139fb94878e53ce7e7052842ad7731")))
+                        "3b81725b810c018e8591f17eb805719be3d7572b2aa14cab44c4c24673d0063b")))
          (acr-link (first-problem
                      (list acr-matrix
                            (pin-problem acr
@@ -1152,18 +1152,23 @@
       (list "" 1 "" "Thread spawn/pool error")
       (list "" 0 "(t t)"))
     (list "AlienWeb server" ""
-      "(import result :as res)
+      "(import acr_http :as http)
+(import result :as res)
 (import web.types :as web)
 (import web.server :as server)
-(def xa-cli-main () -> i64 (!io !fs-ro !actors)
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !try)
   (match (server/web-server-start 0
            (lambda ((req web/WebReq) (env web/ReqEnv)) -> web/WebResp
              (web/resp-text 200 \"hi\")))
     ((res/Err e) (print 'err) 1)
-    ((res/Ok srv) (print (> (server/web-server-port srv) 0)) 0)))
+    ((res/Ok srv)
+     (let ((r (http/acr-http-request \"127.0.0.1\" (server/web-server-port srv) \"GET\" \"/\" (map) \"\" 5000)))
+       (server/web-server-stop srv)
+       (print (if (null r) 'no-answer (list 'web-result (get r ':status) (get r ':body))))
+       0))))
 "
       (list "" 1 "" "Thread spawn/pool error")
-      (list "unsupported Windows user target: rt_acr_tcp_sendfile" 0 ""))
+      (list "" 0 "(web-result 200 \"hi\")"))
     (list "signal arm" ""
       "(import acr_net)
 (def xa-cli-main () -> i64 !io
@@ -1180,12 +1185,18 @@
       (list "unsupported Windows user target: rt_acr_signal_wait" 0 ""))
     (list "sendfile" ""
       "(import acr_net)
-(def xa-cli-main () -> i64 (!io !fs-ro)
-  (let ((lp (acr_net/acr-tcp-listen 0)))
-    (print (list 'sendfile-result (acr_net/acr-net-sendfile (car lp) \"missing.txt\" 0 1 100))) 0))
+(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+  (let* ((_w (write-file \"asset.txt\" \"0123456789\"))
+         (lp (acr_net/acr-tcp-listen 0))
+         (fd (acr_net/acr-tcp-connect \"127.0.0.1\" (cdr lp) 10000))
+         (to (acr_net/acr-tcp-accept (car lp) 10000))
+         (gone (acr_net/acr-net-sendfile to \"missing.txt\" 0 1 10000))
+         (n (acr_net/acr-net-sendfile to \"asset.txt\" 2 5 10000)))
+    (print (list 'sendfile-result gone n (acr_net/acr-tcp-read fd 100 10000)))
+    0))
 "
-      (list "" 0 "(sendfile-result 0)")
-      (list "unsupported Windows user target: rt_acr_tcp_sendfile" 0 ""))
+      (list "" 0 "(sendfile-result 0 0 \"\")")
+      (list "" 0 "(sendfile-result nil 5 \"23456\")"))
     (list "distributed actors" ""
       "(def xa-cli-main () -> i64 (!io !net !actors !try)
   (print (xa-try (lambda () (node-listen 7 0)))) 0)

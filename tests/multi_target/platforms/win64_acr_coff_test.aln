@@ -833,7 +833,12 @@
     (wac-reject-opt '((def main () !ffi (ffi-read-bytes-into! (u8-vec-make 16 0) 0 0))) man
       (cat bad "rt_fbip_ffi_read_bytes_into") o2)
     (wac-reject-opt '((def main () (!dyn !ffi) ffi-read-i64)) man (cat bad "rt_clo_ffi_read_i64") o2)
-    (wac-reject-opt '((def main () (!io !dyn) print)) man (cat bad "rt_clo_print") o2)))
+    (wac-reject-opt '((def main () (!io !dyn) print)) man (cat bad "rt_clo_print") o2)
+    ;; One refusal names every unsupported target, so porting a program is one list to work through.
+    (wac-reject-opt '((def __acr_rt_signal_wait (x) !io (+ x 1))
+                      (def waiter (x) !io (if (< x 1) (__acr_rt_signal_wait x) (waiter (- x 1))))
+                      (def main () (!io !ffi) (list (waiter 3) (ffi-alloc-buf 16))))
+      man (cat bad "rt_acr_signal_wait, rt_ffi_alloc_buf") o2)))
 
 ;; Exercise the same disallowed hook and I/O behind an unreachable helper. Neither should prevent
 ;; compiling the live loop or leak into the resolved object. No Windows program runs in this suite.
@@ -866,11 +871,14 @@
 
 (def- wah-syscall () (cat (bytes-byte 15) (bytes-byte 5)))
 
-;; Report an import the test programs are not expected to reach.
+;; Name an import the test programs are not expected to reach, and stop with status 99.
 (def- wah-stubs (names defs acc)
   (cond ((null names) acc)
         ((has defs (car names)) (wah-stubs (cdr names) defs acc))
-        (t (wah-stubs (cdr names) defs (xa-asm acc (label (car names)) (mov-ri 7 99) (mov-ri 0 231) (ascii (wah-syscall)))))))
+        (t (let ((text (cat ".Lwah_n_" (car names))))
+             (wah-stubs (cdr names) defs
+               (xa-asm acc (label (car names)) (mov-ri 7 2) (lea-rip 6 text) (mov-ri 2 (len (car names))) (mov-ri 0 1) (ascii (wah-syscall))
+                 (mov-ri 7 99) (mov-ri 0 231) (ascii (wah-syscall)) (label text) (ascii (car names))))))))
 
 ;; Win64 import shims. Arguments arrive in rcx, rdx, r8 and r9; rdi and rsi are nonvolatile.
 (def- wah-shims (acc)
@@ -884,7 +892,9 @@
     (label "VirtualAlloc") (mov-rr 0 1) (test-rr 1 1) (jcc "ne" ".Lwah_va")
     ;; wah_va_fail = n fails the n-th reservation from now.
     (mov-rrip 10 "wah_va_fail") (test-rr 10 10) (jcc "e" ".Lwah_vg") (sub-ri 10 1) (mov-ripr "wah_va_fail" 10) (test-rr 10 10)
-    (jcc "ne" ".Lwah_vg") (mov-ri 0 0) (ret) (label ".Lwah_vg") (push 7) (push 6) (push 2) (mov-rr 6 2) (add-ri 6 131072)
+    (jcc "ne" ".Lwah_vg") (mov-ri 0 0) (ret) (label ".Lwah_vg")
+    (mov-rrip 10 "wah_akill") (test-rr 10 10) (jcc "e" ".Lwah_ak") (mov-mi64 10 0 0) (mov-ri 10 0) (mov-ripr "wah_akill" 10)
+    (label ".Lwah_ak") (push 7) (push 6) (push 2) (mov-rr 6 2) (add-ri 6 131072)
     (mov-ri 7 0) (mov-ri 2 3) (mov-ri 10 34) (mov-ri 8 -1) (mov-ri 9 0) (mov-ri 0 9) (ascii (wah-syscall)) (add-ri 0 131071)
     (and-ri 0 -65536) (pop 2) (mov-mr 0 -8 2) (pop 6) (pop 7) (label ".Lwah_va") (ret)
     ;; Unmap a released reservation, so a pointer the collector failed to update faults instead of reading old bytes.
@@ -907,7 +917,9 @@
     (label "GetStdHandle") (mov-ri 0 -10) (sub-rr 0 1) (and-ri 0 3) (jcc "ne" ".Lwah_sh") (mov-ri 0 3) (label ".Lwah_sh") (ret)
     (label "GetCurrentThreadStackLimits") (lea-rm 0 4 -1048576) (mov-mr 1 0 0) (lea-rm 0 4 4096) (mov-mr 2 0 0) (ret)
     (label "QueryPerformanceFrequency") (mov-mi64 1 0 1000000000) (mov-ri 0 1) (ret)
-    (label "QueryPerformanceCounter") (push 7) (push 6) (push 1) (sub-ri 4 16) (mov-ri 7 1) (mov-rr 6 4) (mov-ri 0 228) (ascii (wah-syscall))
+    ;; The time of day, unless wah_vclk holds a scripted one.
+    (label "QueryPerformanceCounter") (mov-rrip 10 "wah_vclk") (test-rr 10 10) (jcc "e" ".Lwah_qp") (mov-mr 1 0 10) (mov-ri 0 1)
+    (ret) (label ".Lwah_qp") (push 7) (push 6) (push 1) (sub-ri 4 16) (mov-ri 7 1) (mov-rr 6 4) (mov-ri 0 228) (ascii (wah-syscall))
     (mov-rm 0 4 0) (imul-rri 0 0 1000000000) (mov-rm 2 4 8) (add-rr 0 2) (add-ri 4 16) (pop 1) (mov-mr 1 0 0)
     (pop 6) (pop 7) (mov-ri 0 1) (ret)
     ;; wah_wf_full makes a pipe look full: success with no byte written.
@@ -917,9 +929,38 @@
     (label ".Lwah_wf_go") (mov-rrip 10 "wah_wf_calls") (add-ri 10 1) (mov-ripr "wah_wf_calls" 10)
     (push 7) (push 6) (push 9) (mov-rr 7 1) (mov-rr 6 2) (mov-rr 2 8) (mov-ri 0 1) (ascii (wah-syscall))
     (pop 9) (mov-mr32 9 0 0) (pop 6) (pop 7) (mov-ri 0 1) (ret)
+    ;; While wah_fsize is not 0, one regular file, always handle 64: its size, its offset and how often it was opened. A
+    ;; read or a seek of it ends in Sleep, so it can be the moment of a kill. An open clears the word at wah_okill
+    ;; instead, and the word at wah_oarm is cleared by the first reservation after an open. While wah_fsize is 0, every
+    ;; directory opens as handle 5.
+    (label "GetFullPathNameW") (mov-ri 0 5) (ret)
+    (label "CreateFileW") (mov-rrip 10 "wah_fsize") (test-rr 10 10) (jcc "ne" ".Lwah_co") (mov-ri 0 5) (ret) (label ".Lwah_co")
+    (mov-rrip 10 "wah_oarm") (mov-ripr "wah_akill" 10) (mov-rrip 10 "wah_fopen") (add-ri 10 1) (mov-ripr "wah_fopen" 10) (mov-ri 10 0) (mov-ripr "wah_fpos" 10)
+    (mov-rrip 10 "wah_okill") (test-rr 10 10) (jcc "e" ".Lwah_cf") (mov-mi64 10 0 0) (label ".Lwah_cf") (mov-ri 0 64) (ret)
+    (label "GetFileType") (mov-ri 0 1) (ret)
+    (label "GetFileInformationByHandle") (mov-mi64 2 0 128) (mov-mi64 2 8 0) (mov-mi64 2 16 0) (mov-mi64 2 24 0) (mov-mi64 2 32 0)
+    (mov-mi64 2 40 0) (mov-rrip 10 "wah_fsize") (mov-mr32 2 36 10) (mov-ri 0 1) (ret)
+    (label "SetFilePointerEx") (mov-ripr "wah_fpos" 2) (jmp "Sleep")
+    (label ".Lwah_rd") (mov-rrip 10 "wah_fsize") (mov-rrip 11 "wah_fpos") (sub-rr 10 11) (cmp-rr 8 10) (jcc "be" ".Lwah_rd1")
+    (mov-rr 8 10) (label ".Lwah_rd1") (add-rr 11 8) (mov-ripr "wah_fpos" 11) (mov-mr32 9 0 8) (jmp "Sleep")
+    ;; Every wait wakes at once and spuriously, so that only a deadline can end one, or a kill: the first wait marks the
+    ;; actor at wah_wkill as dead. On the scripted clock a wait takes its timeout plus wah_vover, and once the clock has
+    ;; passed wah_vlate, the thread whose record is at the address wah_vslot reports in. A wait without a timeout would
+    ;; never end there, so it stops the process with status 96.
+    (label "WaitOnAddress") (mov-rrip 10 "wah_wkill") (test-rr 10 10) (jcc "e" ".Lwah_wa") (mov-mi64 10 192 2)
+    (mov-ri 10 0) (mov-ripr "wah_wkill" 10) (label ".Lwah_wa") (mov-rrip 10 "wah_vclk") (test-rr 10 10) (jcc "e" ".Lwah_wr")
+    (mov-ri 11 4294967295) (cmp-rr 9 11) (jcc "e" ".Lwah_wi") (imul-rri 9 9 1000000) (add-rr 10 9) (mov-rrip 11 "wah_vover")
+    (add-rr 10 11) (mov-ripr "wah_vclk" 10) (mov-rrip 11 "wah_vlate") (test-rr 11 11) (jcc "e" ".Lwah_wr") (cmp-rr 10 11)
+    (jcc "be" ".Lwah_wr") (mov-rrip 10 "wah_vslot") (mov-rm 10 10 0) (mov-mi64 10 24 1) (jmp ".Lwah_wr")
+    (label ".Lwah_wi") (mov-ri 7 96) (jmp ".Lwah_exit") (label ".Lwah_wr") (mov-ri 0 1) (ret)
+    ;; No thread ever runs. wah_thr is what a start reports in its record at once: 0 nothing yet, 1 ready, -1 failed.
+    ;; At 2 there is no thread at all. The start itself takes wah_vthr on the scripted clock.
+    (label "CreateThread") (mov-rrip 10 "wah_thrs") (add-ri 10 1) (mov-ripr "wah_thrs" 10) (mov-ri 0 0)
+    (mov-rrip 10 "wah_vclk") (mov-rrip 11 "wah_vthr") (add-rr 10 11) (mov-ripr "wah_vclk" 10) (mov-rrip 10 "wah_thr")
+    (cmp-ri 10 2) (jcc "e" ".Lwah_ct") (mov-mr 9 24 10) (mov-ri 0 65) (label ".Lwah_ct") (ret)
     ;; Scripted one-byte pipe reads: NUL is an empty message. Sleep, DuplicateHandle and UpdateProcThreadAttribute
     ;; clear the word at wah_kill, as a kill would.
-    (label "ReadFile") (mov-rrip 10 "wah_rf_next") (movzx-rm8 0 10 0) (add-ri 10 1) (mov-ripr "wah_rf_next" 10) (mov-mr8 2 0 0)
+    (label "ReadFile") (cmp-ri 1 64) (jcc "e" ".Lwah_rd") (mov-rrip 10 "wah_rf_next") (movzx-rm8 0 10 0) (add-ri 10 1) (mov-ripr "wah_rf_next" 10) (mov-mr8 2 0 0)
     (test-rr 0 0) (jcc "e" ".Lwah_rf") (mov-ri 0 1) (label ".Lwah_rf") (mov-mr32 9 0 0) (mov-ri 0 1) (ret)
     (label "GetNamedPipeInfo") (mov-ri 0 1) (ret)
     (label "CloseHandle") (mov-rrip 10 "wah_closes") (add-ri 10 1) (mov-ripr "wah_closes" 10) (mov-ri 0 1) (ret)
@@ -947,8 +988,7 @@
     (label "InitializeProcThreadAttributeList") (mov-ri 0 1) (ret)
     (label "DeleteProcThreadAttributeList") (ret)
     (label "GetFileAttributesW") (mov-rrip 0 "wah_attr") (ret)
-    ;; Every directory opens. Its volume has no letter, so only the second kind of final path (r9 = 1) exists.
-    (label "CreateFileW") (mov-ri 0 5) (ret)
+    ;; An opened directory's volume has no letter, so only the second kind of final path (r9 = 1) exists.
     (label "GetFinalPathNameByHandleW") (mov-ri 0 0) (test-rr 9 9) (jcc "e" ".Lwah_fe") (mov-rrip 11 "wah_final") (label ".Lwah_fn")
     (movzx-rm8 10 11 0) (mov-mr8 2 0 10) (mov-ri 9 0) (mov-mr8 2 1 9) (test-rr 10 10) (jcc "e" ".Lwah_fe") (add-ri 11 2) (add-ri 2 2)
     (add-ri 0 1) (jmp ".Lwah_fn") (label ".Lwah_fe") (ret)
@@ -986,7 +1026,11 @@
                                       (0 "wah_resumes") (46 0) (0 "wah_kills") (46 0) (0 "wah_starts") (46 0)
                                       (0 "wah_hook") (46 0) (0 "wah_hook_r") (46 0) (0 "wah_hook_id") (46 0) (0 "wah_gle") (46 0)
                                       (0 "wah_attr") (46 0) (0 "wah_final") (46 0) (0 "wah_waits") (46 0) (0 "wah_first") (46 0)
-                                      (0 "wah_resume_hook") (46 0) (0 "wah_resume_act") (46 0) (0 "wah_resume_ok") (46 0))) 0 49)))
+                                      (0 "wah_resume_hook") (46 0) (0 "wah_resume_act") (46 0) (0 "wah_resume_ok") (46 0)
+                                      (0 "wah_okill") (46 0) (0 "wah_oarm") (46 0) (0 "wah_akill") (46 0) (0 "wah_wkill") (46 0)
+                                      (0 "wah_thr") (46 0) (0 "wah_thrs") (46 0) (0 "wah_fopen") (46 0) (0 "wah_fsize") (46 0)
+                                      (0 "wah_fpos") (46 0) (0 "wah_vclk") (46 0) (0 "wah_vover") (46 0) (0 "wah_vlate") (46 0)
+                                      (0 "wah_vslot") (46 0) (0 "wah_vthr") (46 0))) 0 49)))
     (xa-obj-coff-emit (xa-obj-mark-ro-ok
       (xa-emit-x64-obj-bundle-opts code (car sp) (cadr sp) '("wah_start") nil
         (list (cons 'lib-p nil) (cons 'lib-pfx "") (cons 'rt-bss-labels (cddr sp)) (cons 'tc-r15 t) (cons 'win64 t) (cons 'target td)))))))
@@ -1662,6 +1706,267 @@
          (call-void "rt_acr_win_dio_free" (load i64 (i64->ptr r) 56)) (store i64 (i64->ptr r) 56 0) (set! gle (if (== gle 740) 216 0)))
        (store i64 (i64->ptr (sym-addr "wah_gle")) 0 0) (store i64 (i64->ptr r) 104 0) (store i64 (i64->ptr r) 160 0)
        (call-void "rt_acr_win_dio_drop" r) (call "rt_acr_win_dio_proc_drain_all")
+       (ret (call "rt_acr_win_dio_xfer_probe")))))
+
+;; File transfers over the emitted code, with this thread as actor and worker in turn. Every way a transfer can end
+;; must close its private handle exactly once, on the lane, and must leave the file table alone.
+(def- wah-xfer-probe ()
+  (list
+    ;; A request for bytes [2, 12) of a 12-byte file in chunks of 4.
+    '(routine "rt_acr_win_dio_xfer_make" ((off i64) (cnt i64)) -> (i64) (attrs noguard)
+       (let ((r i64 (call "rt_acr_win_dio_new" 31)) (w i64 (call "rt_pal_mmap_anon_raw" 16)))
+         (store i64 (i64->ptr w) 0 27303467881726019) (store i64 (i64->ptr r) 24 w) (store i64 (i64->ptr r) 40 4)
+         (store i64 (i64->ptr r) 192 off) (store i64 (i64->ptr r) 200 cnt)
+         (store i64 (i64->ptr (sym-addr "wah_fsize")) 0 12) (ret r)))
+    ;; Submit without waiting: attach the job by hand, keep the caller's reference, register.
+    '(routine "rt_acr_win_dio_xfer_put" ((act i64) (job i64) (r i64)) -> () (attrs noguard)
+       (memset (i64->ptr job) 0 128) (store i64 (i64->ptr act) 208 1000)
+       (store i64 (i64->ptr r) 96 act) (store i64 (i64->ptr r) 104 job) (call-void "rt_acr_win_dio_register" r))
+    ;; One turn of the worker loop.
+    '(routine "rt_acr_win_dio_xfer_pop" () -> () (attrs noguard)
+       (let* ((q i64 (+ (sym-addr "acr_win_dio") 64)) (r i64 (load i64 (i64->ptr q) 0)))
+         (call-void "rt_acr_win_dio_dequeue" r) (store i64 (i64->ptr q) 32 (+ (load i64 (i64->ptr q) 32) 1))
+         (call-void "rt_acr_win_dio_complete" r (call "rt_acr_win_dio_exec" r))))
+    ;; 0 when the counters hold: opens, closes, file offset, queue length.
+    '(routine "rt_acr_win_dio_xfer_seen" ((opens i64) (closes i64) (pos i64) (queued i64)) -> (i64) (attrs noguard)
+       (ret (if (and (== (load i64 (i64->ptr (sym-addr "wah_fopen")) 0) opens) (== (load i64 (i64->ptr (sym-addr "wah_closes")) 0) closes)
+                  (== (load i64 (i64->ptr (sym-addr "wah_fpos")) 0) pos)
+                  (== (load i64 (i64->ptr (+ (sym-addr "acr_win_dio") 88)) 0) queued)) 0 1)))
+    ;; Kill the actor around the end of the first of two chunks and answer how often the file was closed. With early = 0
+    ;; the worker completes, then the kill lands and the actor detaches. With early = 1 the kill cancels the request
+    ;; and the actor is long gone when the worker completes, so nobody else may queue it. 8 and 9 are other faults.
+    '(routine "rt_acr_win_dio_xfer_race" ((act i64) (job i64) (early i64)) -> (i64) (attrs noguard)
+       (let* ((slow i64 (+ (sym-addr "acr_win_dio") 64)) (r i64 (call "rt_acr_win_dio_xfer_make" 0 8)) (rc i64 0) (st i64 0) (fault i64 0)
+              (opens i64 (load i64 (i64->ptr (sym-addr "wah_fopen")) 0)) (closes i64 (load i64 (i64->ptr (sym-addr "wah_closes")) 0)))
+         (memset (i64->ptr job) 0 128) (store i64 (i64->ptr job) 16 31) (store i64 (i64->ptr act) 208 1000)
+         (if (== (call "rt_acr_win_dio_attach" act job r) 0) (ret 9))
+         (call-void "rt_acr_win_dio_register" r)
+         (call-void "rt_acr_win_dio_dequeue" r) (store i64 (i64->ptr slow) 32 (+ (load i64 (i64->ptr slow) 32) 1))
+         (set! rc (call "rt_acr_win_dio_exec" r))
+         (if (== early 0) (call-void "rt_acr_win_dio_complete" r rc)
+           (progn (xadd i64 (i64->ptr r) 120 1) (call-void "rt_acr_win_dio_cancel" r)))
+         (if (or (!= (load i64 (i64->ptr job) 120) 1) (!= (load i64 (i64->ptr job) 88) (if (== early 0) 0 -125))
+               (== (call "rt_acr_win_dio_owned" r) 0)) (set! fault 9))
+         (store i64 (i64->ptr act) 192 2)
+         (set! st (call "rt_acr_win_dio_detach" act job r))
+         (if (!= early 0) (if (!= (load i64 (i64->ptr slow) 24) 0) (set! fault 8)))
+         (call-void "rt_acr_win_dio_xend" r (if (== st 0) 1 0))
+         (if (!= early 0) (call-void "rt_acr_win_dio_complete" r rc))
+         (while (!= (load i64 (i64->ptr slow) 0) 0) (call-void "rt_acr_win_dio_xfer_pop"))
+         (store i64 (i64->ptr act) 192 0)
+         (if (or (!= rc 0) (!= st -125) (!= (load i64 (i64->ptr slow) 24) 0) (!= (load i64 (i64->ptr slow) 32) 0)
+               (!= (load i64 (i64->ptr (sym-addr "wah_fpos")) 0) 4) (!= (load i64 (i64->ptr (sym-addr "wah_fopen")) 0) (+ opens 1)))
+           (set! fault 9))
+         (ret (if (!= fault 0) fault (- (load i64 (i64->ptr (sym-addr "wah_closes")) 0) closes)))))
+    '(routine "rt_acr_win_dio_xfer_probe" () -> (i64) (attrs noguard)
+       (let* ((s i64 (sym-addr "acr_win_dio")) (slow i64 (+ s 64)) (act i64 (ptr->i64 (alloca 256))) (job i64 (ptr->i64 (alloca 128)))
+              (kill i64 (sym-addr "wah_kill")) (r i64 0) (i i64 0) (tc i64 (tc-load base)))
+         (memset (i64->ptr act) 0 256) (store i64 (i64->ptr act) 8 -1)
+         ;; At its cap the lane starts no thread.
+         (store i64 (i64->ptr slow) 40 64) (store i64 (i64->ptr slow) 56 1)
+         (store i64 (i64->ptr (sym-addr "wah_fopen")) 0 0) (store i64 (i64->ptr (sym-addr "wah_closes")) 0 0)
+         ;; Three chunks of one transfer: one open, one buffer, and the last read closes.
+         (set! r (call "rt_acr_win_dio_xfer_make" 2 -1))
+         (call-void "rt_acr_win_dio_xfer_put" act job r) (call-void "rt_acr_win_dio_xfer_pop")
+         (if (or (!= (load i64 (i64->ptr job) 88) 0) (!= (load i64 (i64->ptr job) 56) 4) (!= (load i64 (i64->ptr job) 64) 10)) (ret 181))
+         (if (or (!= (call "rt_acr_win_dio_xfer_seen" 1 0 6 0) 0) (== (call "rt_acr_win_dio_owned" r) 0)) (ret 182))
+         (let ((buf i64 (load i64 (i64->ptr r) 32)))
+           (call-void "rt_acr_win_dio_xfer_put" act job r) (call-void "rt_acr_win_dio_xfer_pop")
+           (if (or (!= (load i64 (i64->ptr job) 56) 4) (!= (load i64 (i64->ptr r) 32) buf)) (ret 183)))
+         (call-void "rt_acr_win_dio_xfer_put" act job r) (call-void "rt_acr_win_dio_xfer_pop")
+         (if (or (!= (load i64 (i64->ptr job) 56) 2) (!= (load i64 (i64->ptr job) 64) 2)) (ret 184))
+         (if (or (!= (call "rt_acr_win_dio_xfer_seen" 1 1 12 0) 0) (!= (call "rt_acr_win_dio_owned" r) 0)) (ret 185))
+         (call-void "rt_acr_win_dio_xend" r 1)
+         (if (!= (call "rt_acr_win_dio_xfer_seen" 1 1 12 0) 0) (ret 186))
+         ;; Ended early by its owner: the close goes to the lane and nobody waits for it.
+         (set! r (call "rt_acr_win_dio_xfer_make" 0 8))
+         (call-void "rt_acr_win_dio_xfer_put" act job r) (call-void "rt_acr_win_dio_xfer_pop") (call-void "rt_acr_win_dio_xend" r 1)
+         (if (!= (call "rt_acr_win_dio_xfer_seen" 2 1 4 1) 0) (ret 187))
+         (call-void "rt_acr_win_dio_xfer_pop")
+         (if (!= (call "rt_acr_win_dio_xfer_seen" 2 2 4 0) 0) (ret 188))
+         ;; Cancelled in the queue. An open leaves it; a request with a handle stays, reads nothing and closes.
+         (set! r (call "rt_acr_win_dio_xfer_make" 0 8)) (call-void "rt_acr_win_dio_xfer_put" act job r)
+         (xadd i64 (i64->ptr r) 120 1) (call-void "rt_acr_win_dio_cancel" r)
+         (if (or (!= (load i64 (i64->ptr job) 88) -125) (!= (call "rt_acr_win_dio_xfer_seen" 2 2 4 0) 0)) (ret 189))
+         (call-void "rt_acr_win_dio_xend" r 0)
+         (set! r (call "rt_acr_win_dio_xfer_make" 0 8))
+         (call-void "rt_acr_win_dio_xfer_put" act job r) (call-void "rt_acr_win_dio_xfer_pop") (call-void "rt_acr_win_dio_xfer_put" act job r)
+         (xadd i64 (i64->ptr r) 120 1) (call-void "rt_acr_win_dio_cancel" r)
+         (if (or (!= (load i64 (i64->ptr job) 88) -125) (!= (call "rt_acr_win_dio_xfer_seen" 3 2 4 1) 0)) (ret 190))
+         (call-void "rt_acr_win_dio_xend" r 0) (call-void "rt_acr_win_dio_xfer_pop")
+         (if (!= (call "rt_acr_win_dio_xfer_seen" 3 3 4 0) 0) (ret 191))
+         ;; Detached while the worker reads: the worker closes on its way out.
+         (set! r (call "rt_acr_win_dio_xfer_make" 0 8)) (call-void "rt_acr_win_dio_xfer_put" act job r)
+         (store i64 (i64->ptr kill) 0 (+ r 104)) (call-void "rt_acr_win_dio_xfer_pop") (store i64 (i64->ptr kill) 0 0)
+         (if (or (!= (load i64 (i64->ptr job) 120) 0) (!= (call "rt_acr_win_dio_xfer_seen" 4 4 4 0) 0)) (ret 192))
+         (call-void "rt_acr_win_dio_xend" r 0)
+         ;; Detached while the open runs, and between the open and the first read: closed without reading.
+         (set! r (call "rt_acr_win_dio_xfer_make" 0 8)) (call-void "rt_acr_win_dio_xfer_put" act job r)
+         (store i64 (i64->ptr (sym-addr "wah_okill")) 0 (+ r 104)) (call-void "rt_acr_win_dio_xfer_pop") (store i64 (i64->ptr (sym-addr "wah_okill")) 0 0)
+         (if (or (!= (load i64 (i64->ptr job) 120) 0) (!= (load i64 (i64->ptr r) 32) 0) (!= (call "rt_acr_win_dio_xfer_seen" 5 5 0 0) 0)) (ret 178))
+         (call-void "rt_acr_win_dio_xend" r 0)
+         (set! r (call "rt_acr_win_dio_xfer_make" 2 8)) (call-void "rt_acr_win_dio_xfer_put" act job r)
+         (store i64 (i64->ptr kill) 0 (+ r 104)) (call-void "rt_acr_win_dio_xfer_pop") (store i64 (i64->ptr kill) 0 0)
+         (if (or (!= (load i64 (i64->ptr job) 120) 0) (!= (load i64 (i64->ptr r) 32) 0) (!= (call "rt_acr_win_dio_xfer_seen" 6 6 2 0) 0)) (ret 179))
+         (call-void "rt_acr_win_dio_xend" r 0)
+         ;; Detached while the first read's buffer is being reserved: the buffer exists, but the file offset has not moved.
+         (set! r (call "rt_acr_win_dio_xfer_make" 0 8)) (call-void "rt_acr_win_dio_xfer_put" act job r)
+         (store i64 (i64->ptr (sym-addr "wah_oarm")) 0 (+ r 104)) (call-void "rt_acr_win_dio_xfer_pop") (store i64 (i64->ptr (sym-addr "wah_oarm")) 0 0)
+         (if (or (!= (load i64 (i64->ptr job) 120) 0) (== (load i64 (i64->ptr r) 32) 0) (!= (load i64 (i64->ptr r) 104) 0)) (ret 226))
+         (if (!= (call "rt_acr_win_dio_xfer_seen" 7 7 0 0) 0) (ret 227))
+         (call-void "rt_acr_win_dio_xend" r 0)
+         (store i64 (i64->ptr (sym-addr "wah_fopen")) 0 4) (store i64 (i64->ptr (sym-addr "wah_closes")) 0 4) (store i64 (i64->ptr (sym-addr "wah_fpos")) 0 4)
+         ;; A full lane refuses an open and takes a request that has a handle. So does a lane whose actor is dead.
+         (set! r (call "rt_acr_win_dio_xfer_make" 0 8)) (store i64 (i64->ptr slow) 24 1024)
+         (call-void "rt_acr_win_dio_xfer_put" act job r)
+         (if (or (!= (load i64 (i64->ptr job) 88) -11) (!= (call "rt_acr_win_dio_xfer_seen" 4 4 4 1024) 0)) (ret 193))
+         (store i64 (i64->ptr slow) 24 1023) (call-void "rt_acr_win_dio_xfer_put" act job r) (call-void "rt_acr_win_dio_xfer_pop")
+         (store i64 (i64->ptr slow) 24 1024) (call-void "rt_acr_win_dio_xfer_put" act job r)
+         (if (!= (call "rt_acr_win_dio_xfer_seen" 5 4 4 1025) 0) (ret 194))
+         (call-void "rt_acr_win_dio_xfer_pop") (store i64 (i64->ptr slow) 24 0)
+         (if (or (!= (load i64 (i64->ptr job) 56) 4) (!= (call "rt_acr_win_dio_xfer_seen" 5 5 8 0) 0)) (ret 195))
+         (call-void "rt_acr_win_dio_xend" r 1)
+         (set! r (call "rt_acr_win_dio_xfer_make" 0 8)) (call-void "rt_acr_win_dio_xfer_put" act job r) (call-void "rt_acr_win_dio_xfer_pop")
+         (store i64 (i64->ptr act) 192 2)
+         (if (or (!= (call "rt_acr_win_dio_xstep" act job r 0 0) -125) (!= (call "rt_acr_win_dio_xfer_seen" 6 5 4 1) 0)) (ret 196))
+         (call-void "rt_acr_win_dio_xend" r 0) (call-void "rt_acr_win_dio_xfer_pop") (store i64 (i64->ptr act) 192 0)
+         (if (!= (call "rt_acr_win_dio_xfer_seen" 6 6 4 0) 0) (ret 197))
+         ;; A range outside the file is refused before a byte is read. A file that shrank reads short, then empty.
+         (set! r (call "rt_acr_win_dio_xfer_make" 5 8)) (call-void "rt_acr_win_dio_xfer_put" act job r) (call-void "rt_acr_win_dio_xfer_pop")
+         (if (or (!= (load i64 (i64->ptr job) 88) -22) (!= (call "rt_acr_win_dio_xfer_seen" 7 7 0 0) 0)) (ret 198))
+         (call-void "rt_acr_win_dio_xend" r 0)
+         (set! r (call "rt_acr_win_dio_xfer_make" 1 9)) (call-void "rt_acr_win_dio_xfer_put" act job r) (call-void "rt_acr_win_dio_xfer_pop")
+         (store i64 (i64->ptr (sym-addr "wah_fsize")) 0 5)
+         (call-void "rt_acr_win_dio_xfer_put" act job r) (call-void "rt_acr_win_dio_xfer_pop")
+         (if (or (!= (load i64 (i64->ptr job) 88) 0) (!= (load i64 (i64->ptr job) 56) 0) (!= (call "rt_acr_win_dio_xfer_seen" 8 8 5 0) 0)) (ret 199))
+         (call-void "rt_acr_win_dio_xend" r 1)
+         ;; Deadlines, through the real wait. No worker runs now, so only the deadline can end these. A step that
+         ;; holds a handle leaves it on the lane, and a refused open is retried until the time is up, or not at all.
+         (set! r (call "rt_acr_win_dio_xfer_make" 0 8))
+         (if (or (!= (call "rt_acr_win_dio_xstep" act job r (+ (call "rt_acr_now_ns") 3000000) 0) -125) (!= (call "rt_acr_win_dio_xfer_seen" 8 8 5 0) 0)) (ret 200))
+         (store i64 (i64->ptr slow) 24 1024)
+         (if (!= (call "rt_acr_win_dio_xstep" act job r 0 1) -11) (ret 201))
+         (let ((dl i64 (+ (call "rt_acr_now_ns") 20000000)))
+           (if (!= (call "rt_acr_win_dio_xstep" act job r dl 0) -125) (ret 202))
+           (if (< (call "rt_acr_now_ns") dl) (ret 203)))
+         (store i64 (i64->ptr slow) 24 0)
+         (call-void "rt_acr_win_dio_xfer_put" act job r) (call-void "rt_acr_win_dio_xfer_pop")
+         (if (or (!= (call "rt_acr_win_dio_xstep" act job r 1 0) -125) (!= (call "rt_acr_win_dio_xfer_seen" 9 8 4 1) 0)) (ret 204))
+         (call-void "rt_acr_win_dio_xend" r 0) (call-void "rt_acr_win_dio_xfer_pop")
+         (if (!= (call "rt_acr_win_dio_xfer_seen" 9 9 4 0) 0) (ret 205))
+         ;; One slot has 1,023 generations. More transfers than that must leave no table, free list or index behind.
+         (while (< i 3000)
+           (set! r (call "rt_acr_win_dio_xfer_make" 0 4)) (call-void "rt_acr_win_dio_xfer_put" act job r) (call-void "rt_acr_win_dio_xfer_pop")
+           (if (!= (load i64 (i64->ptr job) 56) 4) (ret 206))
+           (call-void "rt_acr_win_dio_xend" r 1) (set! i (+ i 1)))
+         (if (!= (call "rt_acr_win_dio_xfer_seen" 3009 3009 4 0) 0) (ret 207))
+         (if (or (!= (load i64 (i64->ptr s) 24) 0) (!= (load i64 (i64->ptr s) 32) 0) (!= (load i64 (i64->ptr s) 40) 0)) (ret 208))
+         (if (or (!= (load i64 (i64->ptr slow) 0) 0) (!= (load i64 (i64->ptr slow) 32) 0) (!= (load i64 (i64->ptr act) 248) 0)
+               (!= (load i64 (i64->ptr tc) 122984) 0)) (ret 209))
+         ;; A kill on either side of a completed chunk closes the file exactly once. Status 233 is 0 closes, 243 the same.
+         (set! i (call "rt_acr_win_dio_xfer_race" act job 0)) (if (!= i 1) (ret (+ 233 i)))
+         (set! i (call "rt_acr_win_dio_xfer_race" act job 1)) (if (!= i 1) (ret (+ 243 i)))
+         (store i64 (i64->ptr slow) 40 0) (store i64 (i64->ptr slow) 56 0)
+         ;; With a coordinator recorded, the exit would wait for it and lose the code.
+         (let ((rc i64 (call "rt_acr_win_dio_start_probe"))) (store i64 (i64->ptr (sym-addr "acr_win_coord")) 0 0) (ret rc))))))
+
+;; Transfers that find no file worker, against threads that start late, never or not at all. The scheduler must get
+;; every one of these calls back: only the deadline, a kill or the zero timeout's own second may end the wait.
+(def- wah-start-probe ()
+  '(routine "rt_acr_win_dio_start_probe" () -> (i64) (attrs noguard)
+     (let* ((s i64 (sym-addr "acr_win_dio")) (slow i64 (+ s 64)) (aslot i64 (+ s 320)) (joins i64 (sym-addr "acr_win_dirty_thr"))
+            (coord i64 (sym-addr "acr_win_coord")) (thr i64 (sym-addr "wah_thr")) (thrs i64 (sym-addr "wah_thrs"))
+            (act i64 (ptr->i64 (alloca 256))) (job i64 (ptr->i64 (alloca 128))) (r i64 (call "rt_acr_win_dio_xfer_make" 0 4))
+            (opens i64 (load i64 (i64->ptr (sym-addr "wah_fopen")) 0)) (dl i64 0) (rec i64 0)
+            (clk i64 (sym-addr "wah_vclk")) (t0 i64 1000000000000))
+       (memset (i64->ptr act) 0 256) (store i64 (i64->ptr act) 8 -1) (store i64 (i64->ptr act) 208 1000)
+       (store i64 (i64->ptr coord) 0 2) (store i64 (i64->ptr slow) 56 1) (store i64 (i64->ptr thrs) 0 0)
+       ;; A thread that never reports: the deadline, a kill without any deadline, and a zero timeout. One launch serves all.
+       (set! dl (+ (call "rt_acr_now_ns") 20000000))
+       (if (!= (call "rt_acr_win_dio_xstep" act job r dl 0) -125) (ret 210))
+       (set! rec (load i64 (i64->ptr aslot) 0))
+       (if (or (< (call "rt_acr_now_ns") dl) (<= rec 1) (!= (load i64 (i64->ptr slow) 40) 0)) (ret 211))
+       (store i64 (i64->ptr (sym-addr "wah_wkill")) 0 act)
+       (if (!= (call "rt_acr_win_dio_xstep" act job r 0 0) -125) (ret 212))
+       (store i64 (i64->ptr act) 192 0)
+       (set! dl (+ (call "rt_acr_now_ns") 1000000000))
+       (if (!= (call "rt_acr_win_dio_xstep" act job r 0 1) -11) (ret 213))
+       (if (or (< (call "rt_acr_now_ns") dl) (!= (load i64 (i64->ptr thrs) 0) 1) (!= (load i64 (i64->ptr aslot) 0) rec)) (ret 214))
+       ;; An ordinary request still never queues behind a start that is not confirmed.
+       (let ((plain i64 (call "rt_acr_win_dio_new" 1)))
+         (store i64 (i64->ptr plain) 96 act) (store i64 (i64->ptr plain) 104 job)
+         (if (!= (call "rt_acr_win_dio_admit" plain) -5) (ret 215))
+         (call-void "rt_acr_win_dio_drop" plain))
+       ;; It reports at last: the next step queues, and the worker is counted once.
+       (store i64 (i64->ptr rec) 24 1)
+       (if (!= (call "rt_acr_win_dio_xstep" act job r (+ (call "rt_acr_now_ns") 2000000) 0) -125) (ret 216))
+       (if (or (!= (load i64 (i64->ptr slow) 40) 1) (!= (load i64 (i64->ptr aslot) 0) 0) (!= (load i64 (i64->ptr joins) 0) rec)
+               (!= (load i64 (i64->ptr slow) 24) 0) (!= (load i64 (i64->ptr thrs) 0) 1)) (ret 217))
+       ;; A start that fails is an answer, not a reason to try for ever. Its thread is joined if it has ended, else listed.
+       (store i64 (i64->ptr joins) 0 0) (store i64 (i64->ptr slow) 40 0) (store i64 (i64->ptr thr) 0 -1)
+       (if (or (!= (call "rt_acr_win_dio_xstep" act job r 0 0) -5) (!= (load i64 (i64->ptr aslot) 0) 0) (!= (load i64 (i64->ptr joins) 0) 0)) (ret 218))
+       (store i64 (i64->ptr (sym-addr "wah_wait")) 0 258)
+       (if (or (!= (call "rt_acr_win_dio_xstep" act job r 0 0) -5) (!= (load i64 (i64->ptr aslot) 0) 0) (== (load i64 (i64->ptr joins) 0) 0)) (ret 219))
+       (store i64 (i64->ptr (sym-addr "wah_wait")) 0 0) (store i64 (i64->ptr joins) 0 0) (store i64 (i64->ptr thr) 0 2)
+       (if (or (!= (call "rt_acr_win_dio_xstep" act job r 0 0) -5) (!= (load i64 (i64->ptr aslot) 0) 0) (!= (load i64 (i64->ptr slow) 40) 0)) (ret 220))
+       ;; A zero timeout on a scripted clock. No pause outlasts its second, so it ends after exactly that long. When the last
+       ;; pause oversleeps and the thread reports in only then, the step still ends: a request queued now would wait
+       ;; without limit. The same goes for a deadline, and for a thread that an ordinary request is starting.
+       (store i64 (i64->ptr thr) 0 0) (store i64 (i64->ptr thrs) 0 0)
+       (store i64 (i64->ptr (sym-addr "wah_vslot")) 0 aslot) (store i64 (i64->ptr clk) 0 t0)
+       (if (or (!= (call "rt_acr_win_dio_xstep" act job r 0 1) -11) (!= (load i64 (i64->ptr clk) 0) (+ t0 1000000000))) (ret 228))
+       (set! rec (load i64 (i64->ptr aslot) 0)) (store i64 (i64->ptr (sym-addr "wah_vover")) 0 5000000)
+       (store i64 (i64->ptr (sym-addr "wah_vlate")) 0 (+ t0 1000000000)) (store i64 (i64->ptr clk) 0 t0)
+       (if (!= (call "rt_acr_win_dio_xstep" act job r 0 1) -11) (ret 229))
+       (if (or (!= (load i64 (i64->ptr rec) 24) 1) (!= (load i64 (i64->ptr aslot) 0) rec) (!= (load i64 (i64->ptr slow) 40) 0)
+               (!= (load i64 (i64->ptr slow) 24) 0)) (ret 230))
+       (store i64 (i64->ptr rec) 24 0) (store i64 (i64->ptr clk) 0 t0)
+       (if (or (!= (call "rt_acr_win_dio_xstep" act job r (+ t0 1000000000) 0) -125) (!= (load i64 (i64->ptr rec) 24) 1)
+               (!= (load i64 (i64->ptr aslot) 0) rec) (!= (load i64 (i64->ptr slow) 40) 0)) (ret 231))
+       (store i64 (i64->ptr (sym-addr "wah_vover")) 0 0) (store i64 (i64->ptr (sym-addr "wah_vlate")) 0 0) (store i64 (i64->ptr aslot) 0 0)
+       (store i64 (i64->ptr slow) 48 1) (store i64 (i64->ptr clk) 0 t0)
+       (if (or (!= (call "rt_acr_win_dio_xstep" act job r 0 1) -11) (!= (load i64 (i64->ptr clk) 0) (+ t0 1000000000))
+               (!= (load i64 (i64->ptr thrs) 0) 1) (!= (load i64 (i64->ptr slow) 24) 0)) (ret 232))
+       ;; The start itself outlasts the second and its thread is ready before the request is queued: refused, not admitted.
+       (store i64 (i64->ptr slow) 48 0) (store i64 (i64->ptr clk) 0 t0) (store i64 (i64->ptr thr) 0 1)
+       (store i64 (i64->ptr (sym-addr "wah_vthr")) 0 1200000000)
+       (if (!= (call "rt_acr_win_dio_xstep" act job r 0 1) -11) (ret 100))
+       (if (or (!= (load i64 (i64->ptr thrs) 0) 2) (!= (load i64 (i64->ptr clk) 0) (+ t0 1200000000)) (!= (load i64 (i64->ptr slow) 40) 1)
+               (!= (load i64 (i64->ptr slow) 0) 0) (!= (load i64 (i64->ptr slow) 24) 0) (!= (load i64 (i64->ptr r) 104) 0)) (ret 101))
+       ;; The limit is the exact nanosecond, and a request that already has its file is past it.
+       (store i64 (i64->ptr r) 96 act) (store i64 (i64->ptr r) 104 job) (store i64 (i64->ptr clk) 0 (+ t0 999999999))
+       (if (!= (call "rt_acr_win_dio_admit" r) 0) (ret 102))
+       (store i64 (i64->ptr clk) 0 (+ t0 1000000000)) (if (!= (call "rt_acr_win_dio_admit" r) -11) (ret 103))
+       (store i64 (i64->ptr r) 48 64) (if (!= (call "rt_acr_win_dio_admit" r) 0) (ret 104))
+       (store i64 (i64->ptr r) 48 0) (store i64 (i64->ptr r) 96 0) (store i64 (i64->ptr r) 104 0)
+       (store i64 (i64->ptr (sym-addr "wah_vthr")) 0 0) (store i64 (i64->ptr joins) 0 0) (store i64 (i64->ptr slow) 40 0) (store i64 (i64->ptr thr) 0 0)
+       ;; Half a second before the clock ends, the second is cut short instead of turning into no limit.
+       (store i64 (i64->ptr clk) 0 9223372036354775807)
+       (if (or (!= (call "rt_acr_win_dio_xstep" act job r 0 1) -11) (!= (load i64 (i64->ptr clk) 0) 9223372036854775807)) (ret 105))
+       (store i64 (i64->ptr clk) 0 0)
+       ;; A dead actor's transfer that has its file goes to the lane. The start left over from above has failed since, but its
+       ;; thread still runs, so it is listed for the shutdown and not joined here.
+       (set! rec (load i64 (i64->ptr aslot) 0)) (store i64 (i64->ptr rec) 24 -1) (store i64 (i64->ptr (sym-addr "wah_wait")) 0 258)
+       (store i64 (i64->ptr slow) 40 1) (store i64 (i64->ptr act) 192 2) (store i64 (i64->ptr r) 48 64)
+       (if (or (!= (call "rt_acr_win_dio_xstep" act job r 0 0) -125) (!= (load i64 (i64->ptr slow) 0) r) (!= (load i64 (i64->ptr joins) 0) rec)
+               (!= (load i64 (i64->ptr aslot) 0) 0)) (ret 106))
+       (call-void "rt_acr_win_dio_xfer_pop") (if (!= (call "rt_acr_win_dio_owned" r) 0) (ret 107))
+       (store i64 (i64->ptr (sym-addr "wah_wait")) 0 0) (store i64 (i64->ptr joins) 0 0) (store i64 (i64->ptr slow) 40 0) (store i64 (i64->ptr act) 192 0)
+       ;; Growth reaches the base size and no more, and a worker that a transfer started goes on with it. One that an
+       ;; ordinary request started does not. The stop flag makes the worker loop return on its empty lane.
+       (store i64 (i64->ptr thr) 0 1) (store i64 (i64->ptr slow) 56 3) (call-void "rt_acr_win_dio_xgrow" slow)
+       (if (or (!= (load i64 (i64->ptr slow) 40) 3) (!= (load i64 (i64->ptr aslot) 0) 0)) (ret 221))
+       (store i64 (i64->ptr s) 16 1) (store i64 (i64->ptr slow) 40 1) (call-void "rt_acr_win_dio_worker" slow)
+       (if (!= (load i64 (i64->ptr slow) 40) 1) (ret 222))
+       (call-void "rt_acr_win_dio_worker" (+ slow 1))
+       (if (!= (load i64 (i64->ptr slow) 40) 3) (ret 223))
+       ;; A backlog grows the lane past its base, up to 64 workers. A sealed lane starts nobody.
+       (store i64 (i64->ptr slow) 24 200) (call-void "rt_acr_win_dio_xgrow" slow)
+       (if (!= (load i64 (i64->ptr slow) 40) 64) (ret 224))
+       (store i64 (i64->ptr slow) 40 0) (store i64 (i64->ptr s) 8 1) (store i64 (i64->ptr thrs) 0 0) (call-void "rt_acr_win_dio_xgrow" slow)
+       (if (or (!= (load i64 (i64->ptr thrs) 0) 0) (!= (load i64 (i64->ptr (sym-addr "wah_fopen")) 0) opens)) (ret 225))
+       (call-void "rt_acr_win_dio_xend" r 0) (store i64 (i64->ptr s) 8 0) (store i64 (i64->ptr s) 16 0) (store i64 (i64->ptr slow) 24 0)
+       (store i64 (i64->ptr slow) 56 0) (store i64 (i64->ptr joins) 0 0) (store i64 (i64->ptr thr) 0 0) (store i64 (i64->ptr (sym-addr "wah_fsize")) 0 0)
        (ret 0))))
 
 (def- wah-dio-std-serial () (!jit !io !fs !exec !try)
@@ -1747,12 +2052,14 @@
                 (ret (call "rt_acr_win_dio_stdin_probe")))))
          (m0 (xa-acr-win-full-manifest))
          (m1 (wac-set m0 1 (xa-append-fast (wah-drop-rt (nth 1 m0) "rt_acr_make_ref" nil)
-               (list (wah-stop-probe) (wah-path-probe) (wah-walk-probe) (wah-resolve-probe) (wah-pick-probe) (wah-launch-hook) (wah-resume-hook) (wah-yield-probe) (wah-slot-probe) (wah-dead-probe) (wah-launch-probe) (wah-subproc-probe) (wah-credit-probe) (wah-stdin-probe) probe '(routine "rt_acr_make_ref" () -> (val) (attrs noguard)
-                              (ret (i64->val (shl (call "rt_acr_win_dio_serial_probe") 3)))))) nil))
+               (append (wah-xfer-probe) (list (wah-start-probe) (wah-stop-probe) (wah-path-probe) (wah-walk-probe) (wah-resolve-probe) (wah-pick-probe) (wah-launch-hook) (wah-resume-hook) (wah-yield-probe) (wah-slot-probe) (wah-dead-probe) (wah-launch-probe) (wah-subproc-probe) (wah-credit-probe) (wah-stdin-probe) probe '(routine "rt_acr_make_ref" () -> (val) (attrs noguard)
+                              (ret (i64->val (shl (call "rt_acr_win_dio_serial_probe") 3))))))) nil))
          (m2 (wac-set m1 2 (xa-append-fast (nth 2 m1) (xa-acr-parse-sigs (cat "rt_acr_win_dio_serial_probe::i rt_acr_win_dio_stdin_probe::i rt_acr_win_dio_credit_probe::i rt_acr_win_dio_subproc_probe::i rt_acr_win_dio_launch_probe::i "
                                                                  "rt_acr_win_dio_launch_hook:: rt_acr_win_dio_dead_probe::i rt_acr_win_dio_slot_probe::i rt_acr_win_dio_yield_probe:ii:i "
                                                                  "rt_acr_win_dio_resume_hook:: rt_acr_win_dio_pick_probe::i rt_acr_win_dio_path_probe::i rt_acr_win_dio_stop_probe::i "
-                                                                 "rt_acr_win_dio_resolve_probe:i:i rt_acr_win_dio_walk_probe:iii:i"))) nil))
+                                                                 "rt_acr_win_dio_resolve_probe:i:i rt_acr_win_dio_walk_probe:iii:i "
+                                                                 "rt_acr_win_dio_xfer_make:ii:i rt_acr_win_dio_xfer_put:iii: rt_acr_win_dio_xfer_pop:: rt_acr_win_dio_xfer_race:iii:i "
+                                                                 "rt_acr_win_dio_xfer_seen:iiii:i rt_acr_win_dio_xfer_probe::i rt_acr_win_dio_start_probe::i"))) nil))
          (m3 (wac-set m2 6 (xa-append-fast (nth 6 m2)
                (reverse (xa-asm nil (align8) (label "wah_d_line1") (ascii "LINE1_PAYLOAD\n")
                           (align8) (label "wah_d_line2") (ascii "LINE2_PAYLOAD\n")
@@ -1786,7 +2093,7 @@
                    td nil 65536 "off" nil m4 (xa-acr-win-fiber-ir))))
          (got (wah-exec (car r) (cadr r) td)))
     (wac-check (equal got '(0 "LINE1_PAYLOAD\nLINE2_PAYLOAD\n" ""))
-      (cat "stdout serialization, stdin cancellation, stdin credit or subprocess probe failed: " (format-sexp got)))))
+      (cat "stdout serialization, stdin cancellation, stdin credit, subprocess, file transfer or worker start probe failed: " (format-sexp got)))))
 
 ;; Verify Win64 ACR COFF emission for sys-readlink (op 11), sys-exec (op 15), and proc-* (ops 16-19),
 ;; both direct calls and first-class closures, at -O1 and -O2.
@@ -1952,7 +2259,59 @@
                    (equal got '(((if (== role 1) 1048576 262144) "rt_acr_win_native_start" 65536) (2097152 "rt_acr_win_scheduler_start" 65536))))
       (cat "thread stack reservations: " (format-sexp got)))))
 
-;; Verify that Win64 hashing uses portable leaves, both read-line forms use the dirty pool and try-send is a hook.
+;; The smallest program that reaches the file transfer.
+(def- wac-sendfile-prog ()
+  '((def __acr_rt_tcp_sendfile (fd spec tmo) (!io !fs-ro) (let ((_t (sys-time-ns))) (if (fx= _t 0) nil fd)))
+    (def main () (!io !fs-ro) (__acr_rt_tcp_sendfile 1 (vec 1 "x" 0 1 "") 1000))))
+
+;; Names of routines missing from the image, or that reach a target in `bad`, among those that own a transfer.
+(def- wac-xfer-leaks (names labels bad acc)
+  (if (null names) (reverse acc)
+    (wac-xfer-leaks (cdr names) labels bad
+      (if (and (has labels (car names)) (not (has bad (car names)))) acc (cons (car names) acc)))))
+
+;; Every label an image defines.
+(def- wac-labels (units m)
+  (if (null units) m (wac-labels (cdr units) (xa-acr-esc-labels (at (car units) 2) "" m))))
+
+;; Compile the transfer against man and return #(labels, escaping routines, routines that touch files or file slots).
+(def- wac-xfer-image (man o2) (!jit !io !try)
+  (let* ((r (car (xa-acr-win64-units (wac-sendfile-prog) (xa-tgt-lookup "win64") o2 65536 "off" nil man (xa-acr-win-fiber-ir)))) (us (car r)))
+    (vec (wac-labels us (map)) (xa-acr-win-esc-verify us (nth 2 r))
+      (xa-acr-esc-reach '("CreateFileW" "ReadFile" "SetFilePointerEx" "GetFileType" "GetFileInformationByHandle" "GetFileSizeEx"
+                          "rt_acr_win_dio_offer" "rt_acr_win_dio_recycle" "rt_acr_win_dio_table") (xa-acr-esc-all-edges us (map)) (map)))))
+
+;; The routine list with one substitution inside the named routine, which must change it.
+(def- wac-form-sub (fs nm from to acc)
+  (cond ((null fs) (reverse acc))
+        ((and (pairp (car fs)) (equal (cadr (car fs)) nm))
+         (wac-form-sub (cdr fs) nm from to (cons (xa-acr-win-rewrite-steps (car fs) nm (list (cons from to))) acc)))
+        (t (wac-form-sub (cdr fs) nm from to (cons (car fs) acc)))))
+
+;; A manifest with that substitution.
+(def- wac-man-sub (man nm from to) (wac-set man 1 (wac-form-sub (nth 1 man) nm from to nil) nil))
+
+;; A transfer owns a request, a 256 KiB buffer, a file handle and, during an operation, the actor's wait slot. An escape
+;; is an ordinary return on this route, so one that starts anywhere below would drop them all. Its only stack check is the
+;; guard of rt_acr_tcp_sendfile, before the first of them exists. Nothing on the actor's side may touch a file or a file slot.
+(def- wac-xfer-owned (o2) (!jit !io !try)
+  (let* ((own '("rt_acr_win_net_xfer_new" "rt_acr_win_net_xfer_run" "rt_acr_win_net_send_piece" "rt_acr_win_net_send_buf" "rt_acr_win_net_send"
+                "rt_acr_win_net_start" "rt_acr_win_net_turn" "rt_acr_win_net_done" "rt_acr_win_net_finish" "rt_acr_win_net_xfer_live"
+                "rt_acr_win_dio_xstep" "rt_acr_win_dio_xpause" "rt_acr_win_dio_submit" "rt_acr_win_dio_wait" "rt_acr_win_dio_detach"
+                "rt_acr_win_dio_xend" "rt_acr_win_dio_register" "rt_acr_win_dio_drop" "rt_acr_win_dio_xgrow" "rt_acr_win_dio_xreap"))
+         (man (xa-acr-win-full-manifest)) (im (wac-xfer-image man o2)) (esc (at im 1)) (files (at im 2))
+         (leak (lambda (m) (has (at (wac-xfer-image m o2) 1) "rt_acr_win_net_xfer_run"))))
+    (wac-check (equal (wac-xfer-leaks own (at im 0) esc nil) nil)
+      (cat "a routine that owns a file transfer can escape: " (format-sexp (wac-xfer-leaks own (at im 0) esc nil))))
+    (wac-check (equal (wac-xfer-leaks (cons "rt_acr_tcp_sendfile" own) (at im 0) files nil) nil)
+      (cat "a scheduler thread can touch a file during a transfer: " (format-sexp (wac-xfer-leaks (cons "rt_acr_tcp_sendfile" own) (at im 0) files nil))))
+    ;; Controls: the entry does check the stack, the worker does touch files, and undoing either repair is noticed.
+    (wac-check (and (has esc "rt_acr_tcp_sendfile") (has files "rt_acr_win_dio_xfer") (has files "rt_acr_win_dio_worker")) "transfer reachability controls")
+    (wac-check (leak (wac-man-sub man "rt_acr_win_net_send" '(attrs noguard) '(progn))) "a stack guard below a transfer was not noticed")
+    (wac-check (leak (wac-man-sub man "rt_acr_win_dio_wait" "rt_acr_win_switch" "rt_acr_win_handback")) "a raising wait below a transfer was not noticed")))
+
+;; Verify that Win64 hashing uses portable leaves, both read-line forms use the dirty pool, try-send is a hook, and
+;; a file transfer reaches the dirty lane and the reactor rather than TransmitFile.
 (def- wac-builtins (man) (!jit !io !try)
   (let* ((full (xa-acr-win-full-manifest))
          (crc (wac-read (wac-build '((def main () (crc32c-str 0 "123456789" 0 9))) man nil)))
@@ -1967,7 +2326,9 @@
          (rl-c (wac-read (wac-build '((def main () (!io !dyn) read-line)) full t)))
          (rl-cs (at rl-c 1))
          (ts (wac-read (wac-build '((def __acr_rt_try_send (p m) !actors t) (def __acr_rt_self () !actors 0)
-                                     (def main () !actors (__acr_rt_try_send (__acr_rt_self) 1))) full t))))
+                                     (def main () !actors (__acr_rt_try_send (__acr_rt_self) 1))) full t)))
+         (sf (wac-read (wac-build (wac-sendfile-prog) full nil)))
+         (sf-s (at sf 1)))
     ;; A tail-jump edge out of the user function, not just a retained symbol: the manifest could keep the
     ;; routine while the hook went somewhere else entirely.
     (wac-edge ts "xfn_3" "rt_acr_try_send" 233 nil)
@@ -1989,7 +2350,12 @@
     (wac-edge rl "rt_acr_win_dio_read1" "ReadFile" 232 t)
     (wac-check (and (has rl-cs "rt_acr_io_read_line") (has rl-cs "rt_acr_clo_io_read_line")
                     (not (has rl-cs "rt_clo_read_line")))
-      "first-class read-line must use Windows dirty-I/O closure")))
+      "first-class read-line must use Windows dirty-I/O closure")
+    (wac-check (and (has sf-s "rt_acr_tcp_sendfile") (has sf-s "rt_acr_win_dio_xstep")
+                    (has sf-s "rt_acr_win_dio_xfer") (has sf-s "rt_acr_win_net_send_buf")
+                    (not (has sf-s "TransmitFile")))
+      "sendfile must alternate the dirty file lane and the Winsock reactor")
+    t))
 
 ;; Structural coverage of the object, then execution of the escape paths on Linux. Native scheduling, races and actual
 ;; unwinding still require Windows.
@@ -2023,6 +2389,8 @@
                    ("mmap_file" "acr-pass: unsupported runtime call in main: rt_b_mmap_file")))
     (wac-reject '((def main () !ffi (secret-slot-from-ffi 0 0))) man (cat bad "rt_b_secret_slot_from_ffi"))
     (wac-builtins man)
+    (wac-xfer-owned nil)
+    (wac-xfer-owned t)
     (wae-liveness)
     (wae-verifier)
     (wae-consumer-entry-cases)

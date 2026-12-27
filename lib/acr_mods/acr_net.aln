@@ -1145,30 +1145,34 @@
          (dns-resolve-posix host timeout-ms)))))
 
   ;; ============================================================================
-  ;; 7. Zero-Copy Transfers (sendfile, splice) and io_uring Probe
+  ;; 7. File and Socket Transfers (sendfile, splice) and io_uring Probe
   ;; ============================================================================
 
-  ;; Zero-copy transfer spec #(op path a b head): __acr_rt_tcp_sendfile takes op 1 (write head, then
+  ;; Transfer spec #(op path a b head): __acr_rt_tcp_sendfile takes op 1 (write head, then
   ;; sendfile b bytes of path from offset a); __acr_rt_tcp_write accepts op 2 (splice b bytes from TCP
   ;; handle a), op 3 (probe io_uring) and op 4 (count io_uring shards) in place of bytes.
   (type XferSpec (tuple i64 str i64 i64 str))
 
-  ;; Run a spec through the write hook. The Windows hook accepts only strings and raises on a spec, because Windows
-  ;; has neither splice(2) nor io_uring, so there this returns nil (not available) without calling it.
+  ;; Run a socket-only spec through the write hook. Windows has neither splice(2) nor io_uring, so there this returns
+  ;; nil (not available) without calling the hook.
   (def- net-xfer ((fd i64) (spec XferSpec) (timeout-ms i64)) -> (? i64) !io
     (if (__acr_rt_dns_local_only) nil (__acr_rt_tcp_write fd spec timeout-ms)))
 
-  ;; Zero-copy send of count bytes (count < 0 = to EOF) of regular file path from byte offset onto TCP
-  ;; socket fd via sendfile(2), with one timeout-ms deadline for the whole transfer (< 0 infinite).
+  ;; Send count bytes (count < 0 = to EOF) of regular file path from byte offset onto TCP socket fd,
+  ;; with one timeout-ms deadline for the whole transfer (< 0 infinite, 0 never waits for the socket).
   ;; Returns bytes sent (fewer only if the file shrank meanwhile), or nil when path cannot be opened as a
   ;; regular file holding count bytes past offset (nothing is sent then), or the socket fails, times
-  ;; out or the actor is killed. FIFOs and devices are rejected without blocking; cold files may still
-  ;; block the worker on disk reads, as with any sendfile(2) server.
+  ;; out or the actor is killed. Linux and Apple use sendfile(2), so FIFOs and devices are rejected
+  ;; without blocking while cold files may still block the worker on disk reads. Windows has no drop-in
+  ;; equivalent that fits a readiness reactor, so its runtime reads at most 256 KiB at a time on the
+  ;; dirty file lane and sends each buffer through the reactor: the same contract and the same bounded
+  ;; memory, at the cost of one copy and one file job per 256 KiB. There the deadline also ends a wait
+  ;; for a stuck disk. Give a socket one writer at a time: another write can land between two pieces.
   (def acr-net-sendfile ((fd i64) (path str) (offset i64) (count i64) (timeout-ms i64)) -> (? i64) (!io !fs-ro)
     (acr-net-sendfile-with-head fd "" path offset count timeout-ms))
 
-  ;; Like acr-net-sendfile, but first writes head (e.g. HTTP response headers) corked with MSG_MORE so
-  ;; it shares packets with the file bytes. head is only written once path proved to be a regular file
+  ;; Like acr-net-sendfile, but first writes head (e.g. HTTP response headers), corked with MSG_MORE on
+  ;; Linux so it shares packets with the file bytes. head is only written once path proved to be a regular file
   ;; holding count bytes past offset. Returns head length plus file bytes sent, or nil.
   (def acr-net-sendfile-with-head ((fd i64) (head str) (path str) (offset i64) (count i64) (timeout-ms i64))
                                   -> (? i64) (!io !fs-ro)
@@ -1195,8 +1199,8 @@
       (net-xfer dst-fd (vec 2 "" src-fd count "") timeout-ms)))
 
   ;; Probe whether the kernel grants io_uring rings to this process: 1 when it does, else the negative
-  ;; errno io_uring_setup(2) returned (-38 ENOSYS, -1 EPERM under a sysctl/seccomp policy, ...). Always -38 on Windows.
-  ;; This does not select the backend; use acr-net-uring-shards to check what is running.
+  ;; errno io_uring_setup(2) returned (-38 ENOSYS, -1 EPERM under a sysctl/seccomp policy, ...). Always -38 on Windows
+  ;; and Apple. This does not select the backend; use acr-net-uring-shards to check what is running.
   (def acr-net-uring-probe () -> i64 !io
     (let ((r (net-xfer 0 (vec 3 "" 0 0 "") 0)))
       (if (null r) -38 r)))

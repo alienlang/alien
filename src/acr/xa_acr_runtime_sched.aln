@@ -1627,21 +1627,25 @@ base) (set! i 0) (while (< i nw) (let ((w i64 (+ base (shl i 8)))) (@sr w 120 1)
 
 ;; Intent only on the actor stack. Never requeue, transfer a lock or change worker ownership here.
 ;; A migrated fiber resumes with its own r15, but the scheduler it returned to may be gone.
+;; rt_acr_win_switch never raises. An operation's wait (reason 5) calls it directly, because its caller
+;; still holds the operation, and a kill reaches it as a completed wait. Every other reason polls here.
 (def- xa-acr-win-sched-yield ()
   (xa-std-parse-lisp
-"(routine \"rt_acr_win_handback\" ((reason i64) (deadline i64)) -> () (attrs noguard) (let* ((tc i64 (
+"(routine \"rt_acr_win_switch\" ((reason i64) (deadline i64)) -> () (attrs noguard) (let* ((tc i64 (
 tc-load base)) (act i64 (@l tc 122888)) (w i64 (@l tc 122896))) (if (or (== act 0) (== w 0) (< reason 1) (
 > reason 6)) (progn (call-void \"rt_pal_exit\" 125) (ret))) (let ((dl i64 (if (and (or (== reason 2) (==
 reason 6)) (<= deadline -2)) (call \"rt_acr_dl_after\" (call \"rt_acr_now_ns\") (- -2 deadline)) deadline)
 )) (@s tc 122936 dl) (@s tc 122928 reason)) (call-void \"rt_acr_ctx_switch\" (+ act 24) (@l w 40) (@l w 48
 )) (if (or (== reason 3) (== reason 4)) (progn (call-void \"rt_pal_exit\" 124) (ret))) (let ((current i64
 (@la (tc-load base) 122896))) (if (or (== current 0) (!= (@l current 88) act) (!= (@l act 16) 1)) (progn (
-call-void \"rt_pal_exit\" 125) (ret)))) (if (and (!= reason 5) (== (@la act 192) 2)) (call-void
-\"rt_acr_win_force_poll\" act)))) (routine \"rt_acr_win_handback_exit\" ((reason i64)) -> () (attrs
-noguard) (let* ((tc i64 (tc-load base)) (act i64 (@l tc 122888)) (w i64 (@l tc 122896))) (if (or (== act 0
-) (== w 0) (and (!= reason 3) (!= reason 4))) (progn (call-void \"rt_pal_exit\" 125) (ret))) (@s tc 122936
-0) (@s tc 122928 reason) (call-void \"rt_acr_ctx_switch\" (+ act 24) (@l w 40) (@l w 48)) (call-void
-\"rt_pal_exit\" 124))) (routine \"rt_acr_poll_slow\" () -> () (attrs noguard) (let* ((tc i64 (tc-load base
+call-void \"rt_pal_exit\" 125) (ret)))))) (routine \"rt_acr_win_handback\" ((reason i64) (deadline i64))
+-> () (attrs noguard) (let ((act i64 (@l (tc-load base) 122888))) (call-void \"rt_acr_win_switch\" reason
+deadline) (if (and (!= reason 5) (== (@la act 192) 2)) (call-void \"rt_acr_win_force_poll\" act))))
+(routine \"rt_acr_win_handback_exit\" ((reason i64)) -> () (attrs noguard) (let* ((tc i64 (tc-load base))
+(act i64 (@l tc 122888)) (w i64 (@l tc 122896))) (if (or (== act 0) (== w 0) (and (!= reason 3) (!= reason
+4))) (progn (call-void \"rt_pal_exit\" 125) (ret))) (@s tc 122936 0) (@s tc 122928 reason) (call-void
+\"rt_acr_ctx_switch\" (+ act 24) (@l w 40) (@l w 48)) (call-void \"rt_pal_exit\" 124))) (routine
+\"rt_acr_poll_slow\" () -> () (attrs noguard) (let* ((tc i64 (tc-load base
 )) (act i64 (@l tc 122888))) (if (== act 0) (progn (@s tc 122880 1125899906842624) (ret))) (if (> (@l tc
 122904) 0) (progn (@s tc 122912 1) (ret))) (if (== (@la act 192) 2) (progn (call-void
 \"rt_acr_win_force_poll\" act) (ret))) (@s tc 122912 0) (call-void \"rt_acr_win_handback\" 1 0)))"))
@@ -1823,7 +1827,7 @@ nursery-size)) (aligned i64 (and (if (and (> main_nur 0) (< main_nur cap)) main_
 "(routine \"rt_acr_park_wait_io\" ((act i64)) -> () (attrs noguard) (let ((mlk i64 (+ act 64))) (while (
 == 1 1) (@spin mlk) (@sr act 216 0) (if (!= (call \"rt_acr_win_io_done_locked\" act) 0) (progn (@unspin
 mlk) (ret))) (@unspin mlk) (if (< (@la act 8) 0) (progn (call-void \"rt_acr_sim_release\") (call
-\"rt_acr_win_wait_until\" (+ act 216) 0 -1 8)) (call-void \"rt_acr_win_handback\" 5 0))))) (routine
+\"rt_acr_win_wait_until\" (+ act 216) 0 -1 8)) (call-void \"rt_acr_win_switch\" 5 0))))) (routine
 \"rt_acr_wake_from_io\" ((act i64)) -> () (attrs noguard) (let ((mlk i64 (+ act 64)) (wake i64 0) (w i64
 0)) (@spin mlk) (if (== (@la act 88) 0) (progn (@unspin mlk) (ret))) (@sr act 216 1) (if (< (@la act 8)
 0) (progn (@unspin mlk) (call \"rt_pal_futex_wake\" (+ act 216) 1) (ret))) (if (and (== (@la act 16) 5)
@@ -2142,7 +2146,7 @@ call-void \"rt_acr_win_shutdown_begin\" status) (call-void \"rt_acr_win_diag_sta
          "rt_acr_win_join_array:ii: rt_acr_win_stop_workers:: rt_acr_win_start_workers:ii:i rt_acr_win_start_admitted:ii:i "
          "rt_acr_ensure_sched:: "
          "rt_acr_win_number:iiiii:i rt_acr_parse_env_u64:iiiii:i rt_acr_parse_sim_seed::i rt_acr_sim_rand::i "
-         "rt_acr_probe_pagesz::i rt_acr_vdso_init:: rt_acr_win_configure::i rt_acr_win_handback:ii: rt_acr_win_handback_exit:i: rt_acr_poll_slow:: "
+         "rt_acr_probe_pagesz::i rt_acr_vdso_init:: rt_acr_win_configure::i rt_acr_win_switch:ii: rt_acr_win_handback:ii: rt_acr_win_handback_exit:i: rt_acr_poll_slow:: "
          "rt_acr_win_push_own_locked:ii:i rt_acr_win_commit_park:iiii: rt_acr_reap_actor:iii: rt_acr_win_dispatch:ii: rt_acr_win_expire:i:i "
          "rt_acr_win_pick:ii:ii rt_acr_claim_worker_wake_ex:i:i rt_acr_signal_worker:ii: rt_acr_win_idle:i:i "
          "rt_acr_worker_entry:i: rt_acr_park_wait_io:i: rt_acr_wake_from_io:i: rt_acr_sim_release:: "

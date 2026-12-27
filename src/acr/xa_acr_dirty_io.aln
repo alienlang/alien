@@ -516,7 +516,8 @@ call\"rt_acr_dio_fd_job\"act 25 buf 0)))(call-void\"rt_acr_dio_free_buf\"buf cap
 ;;; Windows only. No references from the ordinary ACR manifest, pass, or public dispatcher.
 ;;; The job is stack-local. The submitter owns it even while a worker owns the operation.
 ;;; The only shared stack reference is the lock-protected attachment in the native request.
-;;; Windows extensions: 26 open, 27 close, 28 read-bytes, 29 write-bytes (including stdout/err).
+;;; Windows extensions: 26 open, 27 close, 28 read-bytes, 29 write-bytes (including stdout/err),
+;;; 31 one step of a file transfer over a private handle.
 
 ;; Pack at most seven lowercase ASCII characters for the reserved DOS basename checks.
 (def- xa-acr-win-dio-key (s n)
@@ -949,6 +950,9 @@ data \"acr_win_nl\" \"string\" \"\\n\") (data \"acr_win_rl_toolarge\" \"string\"
       "rt_acr_win_dio_worker:i: rt_acr_win_dio_errno::i rt_acr_win_dio_bool:i:i rt_acr_win_dio_close:ii:i "
       "rt_acr_win_dio_disk:i:i rt_acr_win_dio_metadata:iii:i rt_acr_win_dio_read:iiii:i "
       "rt_acr_win_dio_write:iii:i rt_acr_win_dio_std:iii:i rt_acr_win_dio_open:iiii:i rt_acr_win_dio_fd:ii:i "
+      "rt_acr_win_dio_owned:i:i rt_acr_win_dio_xpause:iiii:i rt_acr_win_dio_xstep:iiiii:i rt_acr_win_dio_xend:ii: "
+      "rt_acr_win_dio_xreap:i: rt_acr_win_dio_xgrow:i: "
+      "rt_acr_win_dio_xclose:ii:i rt_acr_win_dio_xopen:i:i rt_acr_win_dio_xread:i:i rt_acr_win_dio_xfer:i:i "
       "rt_acr_win_dio_utf8:iii:i rt_acr_win_dio_cwd:i:i rt_acr_win_dio_read1:ii:i rt_acr_win_dio_rl_grow:ii:i "
       "rt_acr_win_dio_rl_loop:ii:i rt_acr_win_dio_stdin:i:i rt_acr_win_dio_name:ii:i rt_acr_win_dio_dir:ii:i "
       "rt_acr_win_dio_exec:i:i rt_acr_win_dio_device:iii:i rt_acr_win_dio_check_path:ii:i rt_acr_win_dio_path:iivi:i "

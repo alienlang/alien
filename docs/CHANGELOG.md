@@ -359,6 +359,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - PNG output no longer links the DEFLATE encoders it can't use. The filtered encoder has its own block loop again, so the
   full media Wasm bundle drops from 792,985 to 780,320 bytes. Output bytes and native instruction counts are effectively
   unchanged in the measured cases, and the web SDK audit now fails if PNG output reaches one of those encoders again.
+- AlienWeb servers now build and run on Windows, static assets included. The runtime file transfer keeps the Linux contract there by reading at most 256 KiB at a time on the dirty file lane and sending each buffer through the Winsock reactor, since `TransmitFile` does not fit a readiness reactor; acceptors share one exclusive listener, asset roots may be drive paths, and request timestamps come from the portable wall clock instead of `/proc`. One live suite serves assets from 0 bytes to 20 MiB, ranges, shrinking files, killed clients and actors, and 1,000 keep-alive requests on Linux and in the Windows suite. `verified-asset-create` now refuses UNC, device and stream paths, reserved device names, names that Windows cannot hold (such as `a*b` or `trailing.`) and the root `/` on every platform.
 - Hyper-dual sine keeps its four lanes unboxed and shares one large-angle reduction
   across the sine and cosine kernels. The autodiff benchmark checks allocation on
   both sine ranges and the Hessian workload.

@@ -34,11 +34,15 @@ before release. The mechanisms and tests below are proposals, not results.
 - Support the file subset below and nonblocking [ACR networking](../../../lib/acr_mods/acr_net.aln):
   TCP listen, connect, accept, string write, read, peer address, owner CAS
   and close; UDP bind, send-to, receive-from and close; monotonic time.
-  Include IPv4 and IPv6. Reject reuse-port, sendfile, splice, UDP batch
-  send/receive, GRO and GSO. Reject transfer tuples at the write boundary
-  even when the value's shape is known only at runtime. The library sends none
-  there: `acr-net-uring-probe` returns -38, `acr-net-uring-shards` 0 and
-  `acr-net-splice` nil.
+  Include IPv4 and IPv6. Reject reuse-port, splice, UDP batch
+  send/receive, GRO and GSO. Transfer tuples reach a dispatcher at the write
+  boundary even when the value's shape is known only at runtime, so a
+  half-close works and the rest answer rather than raising a type error. The
+  library sends no splice or io_uring tuple there: `acr-net-uring-probe`
+  returns -38, `acr-net-uring-shards` 0 and `acr-net-splice` nil.
+  Sendfile came later, once a web server needed it: bounded reads on the
+  dirty file lane, sent through the reactor, because TransmitFile does not
+  fit a readiness reactor.
 - Accept numeric addresses and the API's local `localhost` shortcut (family
   loopback), not implicit hostname lookup. Keep explicit `acr-dns-query-server`
   over UDP. Split platform discovery out of `acr-dns-resolve` behind a
