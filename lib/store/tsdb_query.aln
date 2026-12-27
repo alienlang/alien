@@ -965,13 +965,30 @@
       (let* ((bt (floor-to (i64-vec-ref ts i) size)) (j (bucket-end ts i n (+ bt size))))
         (bucket-loop ts vs j n size c (cons (cons (bucket-start bt) (agg-value vs i j c)) acc)))))
 
+  ;; Count, first or last values in reverse from packed bucket counts, starting at sample i0.
+  ;; The starts and counts come from bucket-avg-max, whose single scan already handles the
+  ;; sequential bucket order, NaNs and the general fallback, so rollups don't need another scan.
+  (def- agg-counted-values ((vs f64-vec) (bc i64-vec) (k i64) (n i64) (i0 i64) (c i64) (acc (list f64))) -> (list f64)
+    (if (fx>= k n) acc
+      (let* ((cnt (let ((x (i64-vec-ref bc k))) (if (fixnump x) x 0))) (b (fx+ i0 cnt)))
+        (agg-counted-values vs bc (fx+ k 1) n b c
+                            (cons (cond ((fx= c 4) (f64 cnt)) ((fx= c 5) (f64-vec-ref vs i0)) (t (f64-vec-ref vs (fx- b 1)))) acc)))))
+
   ;; Tumbling-bucket rollup of sm with aggregation code c (agg-code) over buckets of the positive size: one
   ;; sample per non-empty bucket, at its aligned start (empty when size <= 0 or sm is malformed).
   (def bucket-agg ((sm g/Samples) (size int) (c i64)) -> g/Samples
-    (if (or (<= size 0) (not (samples-ok? sm))) (no-samples)
-      (let* ((ts (g/samples-ts sm)) (n (i64-vec-len ts))
-             (ps (reverse (bucket-loop ts (g/samples-vals sm) 0 n size c nil))))
-        (pairs-samples ps (length ps)))))
+    (cond
+      ((or (<= size 0) (not (samples-ok? sm))) (no-samples))
+      ((or (fx= c 0) (fx= c 2) (fx= c 4) (fx= c 5) (fx= c 6))
+       (bind ((k i64) (bs i64-vec) (bc i64-vec) (ba f64-vec) (bm f64-vec)) (bucket-avg-max sm size)
+         (g/make-samples bs (cond
+                              ((fx= c 0) ba)
+                              ((fx= c 2) bm)
+                              (t (f64-vec-from-list (reverse (agg-counted-values (g/samples-vals sm) bc 0 k 0 c nil))))))))
+      (t
+       (let* ((ts (g/samples-ts sm)) (n (i64-vec-len ts))
+              (ps (reverse (bucket-loop ts (g/samples-vals sm) 0 n size c nil))))
+         (pairs-samples ps (length ps))))))
 
   ;; Collects (start . (i . j)) for each non-empty bucket from sample i (reversed).
   (def- bounds-loop ((ts i64-vec) (i i64) (n i64) (size int) (acc (list (pair int (pair i64 i64))))) -> (list (pair int (pair i64 i64)))

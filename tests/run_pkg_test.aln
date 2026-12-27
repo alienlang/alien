@@ -5285,7 +5285,7 @@
           "store.tsdb_bits/gorilla-enc-raw-u8-cold" "--opt-notes-fn" "store.tsdb_bits/gorilla-enc-vec-u8-cold" "--opt-notes-fn"
           "store.tsdb_bits/gorilla-dec-go" "--opt-notes-fn" "store.tsdb_query/bkt-scan-fx!" "--opt-notes-fn" "store.tsdb_query/bkt-scan-neg!"
           "--opt-notes-fn" "store.tsdb_query/steps-fast-fx" "--opt-notes-fn" "store.tsdb_query/steps-fast-neg" "--opt-notes-fn"
-          "store.tsdb_query/range-summary" "--lib-dir" "lib" "--file" "tests/stdlib/data/tsdb_test.aln") nil nil)
+          "store.tsdb_query/range-summary" "--opt-notes-fn" "store.tsdb_index/tally-lists" "--opt-notes-fn" "store.tsdb_gorilla/varint-loop-fx" "--lib-dir" "lib" "--file" "tests/stdlib/data/tsdb_test.aln") nil nil)
       (ra run-modes "tsdb bit-exact codec + engine model --strict-types --caps none" "tests/stdlib/data/tsdb_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "tsdb" "tests/stdlib/data/tsdb_test.aln")
       (rat run-tsdb-wasm32-fc "tsdb" "tests/stdlib/data/tsdb_test.aln" "ALL_TESTS_PASSED" t nil)
