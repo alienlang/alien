@@ -1167,65 +1167,89 @@
   ;; FAST-9 Corner Detector (16-pixel Bresenham Circle, >=2 Cardinal Pre-Filter)
   ;; ---------------------------------------------------------------------------
 
-  ;; Precomputes the 16 Bresenham circle linear offsets around center pixel for row width w.
-  (def- fast9-ring-offs ((w i64)) -> i32-vec
-    (let ((w2 (fxshl w 1)) (w3 (fx* 3 w)))
-      (i32-vec-from-list
-        (list (fx- 0 w3) (fx+ (fx- 0 w3) 1) (fx+ (fx- 0 w2) 2) (fx+ (fx- 0 w) 3)
-              3 (fx+ w 3) (fx+ w2 2) (fx+ w3 1)
-              w3 (fx- w3 1) (fx- w2 2) (fx- w 3)
-              -3 (fx- (fx- 0 w) 3) (fx- (fx- 0 w2) 2) (fx- (fx- 0 w3) 1)))))
+  ;; Appends one ring pixel to a mask: the new low bit is set iff the (optionally complemented) pixel exceeds lim.
+  ;; Both operands stay below 1024, so the sign of the difference is the comparison.
+  (defmacro fast9-bit (m v flip lim)
+    `(fx+ (fxshl ,m 1) (fxand (fxshr (fx- ,lim (fxxor ,v ,flip)) 10) 1)))
 
-  ;; Scans 24 wrapped steps around the 16-pixel ring to detect >= 9 contiguous bright or dark pixels and compute SAD score.
-  (def- fast9-arc-scan ((src u8-vec) (c i64) (offs i32-vec) (hi i64) (lo i64) (p i64)
-                        (step i64) (br i64) (dr i64) (ok bool) (sad i64)) -> i64
-    (if (fx>= step 24)
-      (if ok sad 0)
-      (let* ((ri (fxand step 15))
-             (v (u8-vec-ref src (fx+ c (i32-vec-ref offs ri))))
-             (nbr (if (fx> v hi) (fx+ br 1) 0))
-             (ndr (if (fx< v lo) (fx+ dr 1) 0))
-             (nok (or ok (fx>= nbr 9) (fx>= ndr 9)))
-             (nsad (if (fx< step 16)
-                     (let ((d (fx- v p))) (fx+ sad (if (fx< d 0) (fx- 0 d) d)))
-                     sad)))
-        (fast9-arc-scan src c offs hi lo p (fx+ step 1) nbr ndr nok nsad))))
+  ;; True iff nine consecutive ring pixels around c are all brighter than lim, or with flip = 255 all darker than
+  ;; 255 - lim. Complementing a byte turns the dark test into the bright one, so both share this body.
+  ;; The ring becomes a doubled 16-bit mask; each step then keeps the starts of runs twice as long, up to nine.
+  (def- fast9-arc? ((src u8-vec) (c i64) (w i64) (lim i64) (flip i64)) -> bool
+    (let* ((w2 (fxshl w 1)) (w3 (fx+ w2 w))
+           (n (fx- c w3)) (s (fx+ c w3))
+           (a0 (fast9-bit 0 (u8-vec-ref src (fx- n 1)) flip lim))
+           (a1 (fast9-bit a0 (u8-vec-ref src n) flip lim))
+           (a2 (fast9-bit a1 (u8-vec-ref src (fx+ n 1)) flip lim))
+           (a3 (fast9-bit a2 (u8-vec-ref src (fx+ (fx- c w2) 2)) flip lim))
+           (a4 (fast9-bit a3 (u8-vec-ref src (fx+ (fx- c w) 3)) flip lim))
+           (a5 (fast9-bit a4 (u8-vec-ref src (fx+ c 3)) flip lim))
+           (a6 (fast9-bit a5 (u8-vec-ref src (fx+ (fx+ c w) 3)) flip lim))
+           (a7 (fast9-bit a6 (u8-vec-ref src (fx+ (fx+ c w2) 2)) flip lim))
+           (b0 (fast9-bit 0 (u8-vec-ref src (fx+ s 1)) flip lim))
+           (b1 (fast9-bit b0 (u8-vec-ref src s) flip lim))
+           (b2 (fast9-bit b1 (u8-vec-ref src (fx- s 1)) flip lim))
+           (b3 (fast9-bit b2 (u8-vec-ref src (fx- (fx+ c w2) 2)) flip lim))
+           (b4 (fast9-bit b3 (u8-vec-ref src (fx- (fx+ c w) 3)) flip lim))
+           (b5 (fast9-bit b4 (u8-vec-ref src (fx- c 3)) flip lim))
+           (b6 (fast9-bit b5 (u8-vec-ref src (fx- (fx- c w) 3)) flip lim))
+           (b7 (fast9-bit b6 (u8-vec-ref src (fx- (fx- c w2) 2)) flip lim))
+           (m (fx+ (fxshl a7 8) b7))
+           (r1 (fx+ m (fxshl m 16)))
+           (r2 (fxand r1 (fxshr r1 1)))
+           (r4 (fxand r2 (fxshr r2 2)))
+           (r8 (fxand r4 (fxshr r4 4))))
+      (fx> (fxand r8 (fxshr r8 1)) 0)))
 
-  ;; Evaluates FAST-9 score at interior pixel c (0 if not a FAST-9 corner; uses >= 2 cardinal check for FAST-9).
-  (def- fast9-score-at ((src u8-vec) (c i64) (offs i32-vec) (thresh i64)) -> i64
-    (let* ((p (u8-vec-ref src c))
-           (hi (fx+ p thresh))
-           (lo (fx- p thresh))
-           (v0 (u8-vec-ref src (fx+ c (i32-vec-ref offs 0))))
-           (v4 (u8-vec-ref src (fx+ c (i32-vec-ref offs 4))))
-           (v8 (u8-vec-ref src (fx+ c (i32-vec-ref offs 8))))
-           (v12 (u8-vec-ref src (fx+ c (i32-vec-ref offs 12))))
+  ;; Sums absolute ring differences from p for a confirmed corner. dx and dy pack the 16 ring offsets, plus 3, in
+  ;; three bits each, relative to the ring's top-left corner c. Few pixels get here, so this stays a compact loop.
+  (def- fast9-sad ((src u8-vec) (c i64) (w i64) (p i64) (dx i64) (dy i64) (k i64) (acc i64)) -> i64
+    (if (fx<= k 0)
+      acc
+      (let ((d (fx- (u8-vec-ref src (fx+ (fx+ c (fx* (fxand dy 7) w)) (fxand dx 7))) p)))
+        (fast9-sad src c w p (fxshr dx 3) (fxshr dy 3) (fx- k 1) (fx+ acc (if (fx< d 0) (fx- 0 d) d))))))
+
+  ;; Scores interior pixel c, whose brightness is p, once its top and bottom ring pixels v0 and v8 leave an arc
+  ;; possible; 0 for non-corners. A nine-pixel arc covers at least two of the four cardinal ring pixels.
+  (def- fast9-corner ((src u8-vec) (c i64) (w i64) (thresh i64) (p i64) (v0 i64) (v8 i64)) -> i64
+    (let* ((hi (fx+ p thresh)) (lo (fx- p thresh))
+           (v4 (u8-vec-ref src (fx+ c 3))) (v12 (u8-vec-ref src (fx- c 3)))
            (cb (fx+ (fx+ (if (fx> v0 hi) 1 0) (if (fx> v4 hi) 1 0))
                     (fx+ (if (fx> v8 hi) 1 0) (if (fx> v12 hi) 1 0))))
            (cd (fx+ (fx+ (if (fx< v0 lo) 1 0) (if (fx< v4 lo) 1 0))
                     (fx+ (if (fx< v8 lo) 1 0) (if (fx< v12 lo) 1 0)))))
-      (if (and (fx< cb 2) (fx< cd 2))
-        0
-        (fast9-arc-scan src c offs hi lo p 0 0 0 nil 0))))
+      (if (or (and (fx>= cb 2) (fast9-arc? src c w hi 0))
+              (and (fx>= cd 2) (fast9-arc? src c w (fx- 255 lo) 255)))
+        (fast9-sad src (fx- (fx- c (fx* 3 w)) 3) w p 74768193121635 5744365024320 16 0)
+        0)))
 
-  ;; Single-latch inner row FAST-9 score loop with #505 BCE on scores[ro + x].
-  (def- fast9-score-row ((src u8-vec) (offs i32-vec) (thresh i64) (ro i64) (x i64) (xend i64)
-                         (scores !i32-vec)) -> !i32-vec
+  ;; Evaluates the FAST-9 score at interior pixel c, 0 for non-corners. Every nine-pixel arc contains the top or the
+  ;; bottom ring pixel, so smooth pixels stop after those two. Inline, because that test runs once per pixel.
+  (defmacro fast9-score-at (src c w thresh)
+    `(let* ((p# (u8-vec-ref ,src ,c))
+            (v0# (u8-vec-ref ,src (fx- ,c (fx* 3 ,w))))
+            (v8# (u8-vec-ref ,src (fx+ ,c (fx* 3 ,w)))))
+       (if (and (fx<= v0# (fx+ p# ,thresh)) (fx>= v0# (fx- p# ,thresh))
+                (fx<= v8# (fx+ p# ,thresh)) (fx>= v8# (fx- p# ,thresh)))
+         0
+         (fast9-corner ,src ,c ,w ,thresh p# v0# v8#))))
+
+  ;; Writes the FAST-9 scores of interior columns [x, xend) of the row at ro into the zeroed map scores[ro + x].
+  (def- fast9-score-row ((src u8-vec) (w i64) (thresh i64) (ro i64) (x i64) (xend i64) (scores !i32-vec)) -> !i32-vec
     (if (fx>= x xend)
       scores
-      (let* ((c (fx+ ro x)) (sc (fast9-score-at src c offs thresh)))
-        (fast9-score-row src offs thresh ro (fx+ x 1) xend (if (fx> sc 0) (i32-vec-set scores c sc) scores)))))
+      (let* ((c (fx+ ro x)) (sc (fast9-score-at src c w thresh)))
+        (fast9-score-row src w thresh ro (fx+ x 1) xend (if (fx> sc 0) (i32-vec-set scores c sc) scores)))))
 
   ;; Populates dense FAST-9 integer score map over interior [3..w-4] x [3..h-4].
-  (def- fast9-score-map ((src u8-vec) (w i64) (h i64) (offs i32-vec) (thresh i64) (y i64) (x i64)
-                         (scores !i32-vec)) -> i32-vec
+  (def- fast9-score-map ((src u8-vec) (w i64) (h i64) (thresh i64) (y i64) (scores !i32-vec)) -> !i32-vec
     (if (fx>= y (fx- h 3))
       scores
-      (fast9-score-map src w h offs thresh (fx+ y 1) 3
-        (fast9-score-row src offs thresh (fx* y w) x (fx- w 3) scores))))
+      (fast9-score-map src w h thresh (fx+ y 1)
+        (fast9-score-row src w thresh (fx* y w) 3 (fx- w 3) scores))))
 
   ;; True iff (x, y) is a 3x3 local maximum in integer FAST-9 score map with raster tie-break.
-  (def- fast9-nms-ok? ((sc i32-vec) (w i64) (c i64) (v i64)) -> bool
+  (def- fast9-nms-ok? ((sc &i32-vec) (w i64) (c i64) (v i64)) -> bool
     (and (fx> v (i32-vec-ref sc (fx- (fx- c w) 1)))
          (fx> v (i32-vec-ref sc (fx- c w)))
          (fx> v (i32-vec-ref sc (fx+ (fx- c w) 1)))
@@ -1235,47 +1259,29 @@
          (fx>= v (i32-vec-ref sc (fx+ c w)))
          (fx>= v (i32-vec-ref sc (fx+ (fx+ c w) 1)))))
 
-  ;; Streams FAST-9 score-map local maxima directly into a bounded O(cap) min-heap.
-  (def- fast9-collect-nms-heap ((sc i32-vec) (w i64) (h i64) (y i64) (x i64)
-                                (hp !f64-vec) (sz i64) (cap i64)) -> (vec Corner)
+  ;; Streams FAST-9 corners in raster order into a bounded O(cap) min-heap; ro is the offset of row y.
+  ;; With nms-p, sc holds the full score map. Without, sc is unused and pixels are scored as they are visited, so
+  ;; suppression-free detection allocates nothing that grows with the image.
+  (def- fast9-collect ((src u8-vec) (w i64) (h i64) (thresh i64) (nms-p bool) (sc !i32-vec) (y i64) (ro i64) (x i64)
+                       (hp !f64-vec) (sz i64) (cap i64)) -> (vec Corner)
     (cond
       ((fx>= y (fx- h 3)) (heap-to-sorted-vec hp sz))
-      ((fx>= x (fx- w 3)) (fast9-collect-nms-heap sc w h (fx+ y 1) 3 hp sz cap))
+      ((fx>= x (fx- w 3)) (fast9-collect src w h thresh nms-p sc (fx+ y 1) (fx+ ro w) 3 hp sz cap))
       (t
-       (let* ((c (fx+ (fx* y w) x))
-              (v (i32-vec-ref sc c)))
+       (let* ((c (fx+ ro x))
+              (v (if nms-p (i32-vec-ref sc c) (fast9-score-at src c w thresh))))
          (if (and (fx> v 0)
                   (or (fx< sz cap) (not (f64< (f64 v) (f64-vec-ref hp 0))))
-                  (fast9-nms-ok? sc w c v))
+                  (or (not nms-p) (fast9-nms-ok? sc w c v)))
            (let ((fv (f64 v))
                  (xy (f64 (fxor (fxshl y 16) x))))
              (cond
                ((fx< sz cap)
-                (fast9-collect-nms-heap sc w h y (fx+ x 1) (heap-insert-grow hp sz fv xy) (fx+ sz 1) cap))
+                (fast9-collect src w h thresh nms-p sc y ro (fx+ x 1) (heap-insert-grow hp sz fv xy) (fx+ sz 1) cap))
                ((heap-worse? (f64-vec-ref hp 0) (f64-vec-ref hp 1) fv xy)
-                (fast9-collect-nms-heap sc w h y (fx+ x 1) (heap-replace-root hp cap fv xy) sz cap))
-               (t (fast9-collect-nms-heap sc w h y (fx+ x 1) hp sz cap))))
-           (fast9-collect-nms-heap sc w h y (fx+ x 1) hp sz cap))))))
-
-  ;; Streams FAST-9 corners directly from src into bounded O(cap) min-heap when nms-p is nil (zero score-map allocation).
-  (def- fast9-stream-heap ((src u8-vec) (w i64) (h i64) (offs i32-vec) (thresh i64) (y i64) (x i64)
-                           (hp !f64-vec) (sz i64) (cap i64)) -> (vec Corner)
-    (cond
-      ((fx>= y (fx- h 3)) (heap-to-sorted-vec hp sz))
-      ((fx>= x (fx- w 3)) (fast9-stream-heap src w h offs thresh (fx+ y 1) 3 hp sz cap))
-      (t
-       (let ((v (fast9-score-at src (fx+ (fx* y w) x) offs thresh)))
-         (if (and (fx> v 0) (or (fx< sz cap) (not (f64< (f64 v) (f64-vec-ref hp 0)))))
-           (let ((fv (f64 v))
-                 (xy (f64 (fxor (fxshl y 16) x))))
-             (cond
-               ((fx< sz cap)
-                (fast9-stream-heap src w h offs thresh y (fx+ x 1) (heap-insert-grow hp sz fv xy) (fx+ sz 1) cap))
-               ((heap-worse? (f64-vec-ref hp 0) (f64-vec-ref hp 1) fv xy)
-                (fast9-stream-heap src w h offs thresh y (fx+ x 1) (heap-replace-root hp cap fv xy) sz cap))
-               (t
-                (fast9-stream-heap src w h offs thresh y (fx+ x 1) hp sz cap))))
-           (fast9-stream-heap src w h offs thresh y (fx+ x 1) hp sz cap))))))
+                (fast9-collect src w h thresh nms-p sc y ro (fx+ x 1) (heap-replace-root hp cap fv xy) sz cap))
+               (t (fast9-collect src w h thresh nms-p sc y ro (fx+ x 1) hp sz cap))))
+           (fast9-collect src w h thresh nms-p sc y ro (fx+ x 1) hp sz cap))))))
 
   ;; FAST-9 corner detector under explicit corner cap (<= 100,000) and VisionLimits.
   (def vision-fast9-corners-opts ((g c/GrayImg) (thresh i64) (nms-p bool) (max-corners i64)
@@ -1290,13 +1296,12 @@
          ((or (fx= max-corners 0) (fx> thresh 255) (fx< (c/grayimg-w g) 7) (fx< (c/grayimg-h g) 7))
           (res/Ok (vec)))
          (t (let* ((w (c/grayimg-w g)) (h (c/grayimg-h g))
-                   (offs (fast9-ring-offs w))
                    (cap (c/min-i64 max-corners px)))
-              (if nms-p
-                (let ((sc (fast9-score-map (c/grayimg-data g) w h offs thresh 3 3 (i32-vec-make px 0))))
-                  (res/Ok (fast9-collect-nms-heap sc w h 3 3 (f64-vec-make 64 0.0) 0 cap)))
-                (res/Ok (fast9-stream-heap (c/grayimg-data g) w h offs thresh 3 3
-                                           (f64-vec-make 64 0.0) 0 cap)))))))))
+              (res/Ok (fast9-collect (c/grayimg-data g) w h thresh nms-p
+                        (if nms-p
+                          (fast9-score-map (c/grayimg-data g) w h thresh 3 (i32-vec-make px 0))
+                          (i32-vec-make 1 0))
+                        3 (fx* 3 w) 3 (f64-vec-make 64 0.0) 0 cap))))))))
 
   ;; FAST-9 corner detector under default limits (up to 100,000 corners).
   (def vision-fast9-corners ((g c/GrayImg) (thresh i64) (nms-p bool)) -> (res/Result (vec Corner) str)
@@ -1306,71 +1311,137 @@
   ;; Zero-Mean Normalized Cross-Correlation (ZNCC) Template Matching
   ;; ---------------------------------------------------------------------------
 
-  ;; Builds 2D integral images S1 (sum of I) and S2 (sum of I^2) of size (w+1) x (h+1).
-  (def- build-integrals ((src u8-vec) (w i64) (h i64) (stride i64) (y i64) (x i64)
-                         (r1 f64) (r2 f64) (s1 !f64-vec) (s2 !f64-vec)) -> (pair f64-vec f64-vec)
-    (cond
-      ((fx>= y h) (cons s1 s2))
-      ((fx>= x w) (build-integrals src w h stride (fx+ y 1) 0 0.0 0.0 s1 s2))
-      (t (let* ((v (f64 (u8-vec-ref src (fx+ (fx* y w) x))))
-                (nr1 (f64+ r1 v))
-                (nr2 (f64+ r2 (f64* v v)))
-                (up (fx+ (fx* y stride) (fx+ x 1)))
-                (cur (fx+ (fx* (fx+ y 1) stride) (fx+ x 1))))
-           (build-integrals src w h stride y (fx+ x 1) nr1 nr2
-             (f64-vec-set s1 cur (f64+ (f64-vec-ref s1 up) nr1))
-             (f64-vec-set s2 cur (f64+ (f64-vec-ref s2 up) nr2)))))))
-
-  ;; Sums pixel intensities of template buffer.
-  (def- u8-sum-f64 ((src u8-vec) (i i64) (n i64) (acc f64)) -> f64
-    (if (fx>= i n) acc (u8-sum-f64 src (fx+ i 1) n (f64+ acc (f64 (u8-vec-ref src i))))))
-
-  ;; Builds zero-mean template f64-vec and returns (pair tz sum-sq).
-  (def- build-zero-mean ((src u8-vec) (mean f64) (i i64) (n i64) (dst !f64-vec) (ssq f64)) -> (pair f64-vec f64)
+  ;; Sums the pixels [i, n) of a template into acc, or returns -1 when they all equal the first pixel p0. Equal pixels
+  ;; are exactly the zero-variance case: their mean is exact, and any other template has a sum of squares near 0.5
+  ;; or more. Finding that here means a flat template never needs the float passes or the image scan.
+  (def- template-sum ((src u8-vec) (p0 i64) (i i64) (n i64) (acc i64) (diff i64)) -> i64
     (if (fx>= i n)
-      (cons dst ssq)
-      (let ((d (f64- (f64 (u8-vec-ref src i)) mean)))
-        (build-zero-mean src mean (fx+ i 1) n (f64-vec-set dst i d) (f64+ ssq (f64* d d))))))
+      (if (fx= diff 0) -1 acc)
+      (let ((v (u8-vec-ref src i)))
+        (template-sum src p0 (fx+ i 1) n (fx+ acc v) (fxor diff (fxxor v p0))))))
 
-  ;; Computes inner dot product between zero-mean template tz and image patch at (px, py).
-  (def- ncc-patch-dot ((src u8-vec) (w i64) (px i64) (py i64) (tz f64-vec) (tw i64) (th i64)
-                       (ty i64) (tx i64) (acc f64)) -> f64
-    (cond
-      ((fx>= ty th) acc)
-      ((fx>= tx tw) (ncc-patch-dot src w px py tz tw th (fx+ ty 1) 0 acc))
-      (t (let ((iv (f64 (u8-vec-ref src (fx+ (fx* (fx+ py ty) w) (fx+ px tx)))))
-               (tv (f64-vec-ref tz (fx+ (fx* ty tw) tx))))
-           (ncc-patch-dot src w px py tz tw th ty (fx+ tx 1) (f64+ acc (f64* iv tv)))))))
+  ;; Builds the zero-mean template.
+  (def- build-zero-mean ((src u8-vec) (mean f64) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= i n)
+      dst
+      (build-zero-mean src mean (fx+ i 1) n (f64-vec-set dst i (f64- (f64 (u8-vec-ref src i)) mean)))))
 
-  ;; Evaluates ZNCC over all (ow, oh) placements using O(1) integral-image patch variance.
-  (def- ncc-scan ((src u8-vec) (w i64) (s1 f64-vec) (s2 f64-vec) (stride i64)
-                  (tz f64-vec) (tw i64) (th i64) (inv-m f64) (t-norm f64)
-                  (ow i64) (oh i64) (y i64) (x i64)
-                  (scores !f64-vec) (bx i64) (by i64) (bs f64)) -> TemplateMatchResult
+  ;; Sums squares left to right, the order the template norm has always used.
+  (def- sum-squares ((v f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) acc
+      (let ((d (f64-vec-ref v i))) (sum-squares v (fx+ i 1) n (f64+ acc (f64* d d))))))
+
+  ;; Writes the patch variance of placements [x, ow) into scores[o + x], or 0.0 when a patch is flat.
+  ;; a, b, d and e index the four integral-image corners of placement 0. Writing s1 = m*q + r with integer q gives
+  ;; sum((p-mean)^2) = (s2 - q*(m*q + 2*r)) - r^2/m, which avoids cancellation. Every product but r^2 stays below
+  ;; 2^53, so floats carry the integers exactly. Adding and removing 2^52 rounds the reciprocal quotient to an
+  ;; integer that is right or one too large, and a negative remainder tells which, so nothing divides.
+  (def- ncc-var-row ((s1 f64-vec) (s2 f64-vec) (a i64) (b i64) (d i64) (e i64) (m f64) (inv-m f64)
+                     (x i64) (ow i64) (o i64) (scores !f64-vec)) -> !f64-vec
+    (if (fx>= x ow)
+      scores
+      (let* ((sum1 (f64- (f64+ (f64-vec-ref s1 (fx+ e x)) (f64-vec-ref s1 (fx+ a x)))
+                         (f64+ (f64-vec-ref s1 (fx+ d x)) (f64-vec-ref s1 (fx+ b x)))))
+             (sum2 (f64- (f64+ (f64-vec-ref s2 (fx+ e x)) (f64-vec-ref s2 (fx+ a x)))
+                         (f64+ (f64-vec-ref s2 (fx+ d x)) (f64-vec-ref s2 (fx+ b x)))))
+             (q0 (f64- (f64+ (f64* sum1 inv-m) 4503599627370496.0) 4503599627370496.0))
+             (r0 (f64- sum1 (f64* q0 m)))
+             (q (if (f64< r0 0.0) (f64- q0 1.0) q0))
+             (r (if (f64< r0 0.0) (f64+ r0 m) r0))
+             (v (f64- (f64- sum2 (f64* q (f64+ (f64* m q) (f64+ r r)))) (f64* (f64* r r) inv-m))))
+        (ncc-var-row s1 s2 a b d e m inv-m (fx+ x 1) ow o
+          (f64-vec-set scores (fx+ o x) (if (f64> v 1.0e-12) v 0.0))))))
+
+  ;; Replaces the patch variance in scores[i] with the clamped ZNCC score of its dot product (0.0 for a flat patch).
+  (def- ncc-put ((scores !f64-vec) (i i64) (dot f64) (t-norm f64)) -> !f64-vec
+    (let ((var-p (f64-vec-ref scores i)))
+      (f64-vec-set scores i
+        (if (f64> var-p 0.0) (c/f64-clamp (f64/ dot (f64* t-norm (f64sqrt var-p))) -1.0 1.0) 0.0))))
+
+  ;; Dot product of one placement whose next source pixel is s, in the original template order.
+  ;; k walks the packed template, kend ends its current row, and skip moves s to the next patch row. Testing the
+  ;; template length first proves every tz read in bounds, which frees the register its own check would need.
+  (def- ncc-dot1 ((src u8-vec) (tz f64-vec) (s i64) (k i64) (kend i64) (tw i64) (skip i64) (acc f64)) -> f64
     (cond
-      ((fx>= y oh) (make-templatematchresult ow oh scores bx by bs))
-      ((fx>= x ow) (ncc-scan src w s1 s2 stride tz tw th inv-m t-norm ow oh (fx+ y 1) 0 scores bx by bs))
-      (t (let* ((r0 (fx* y stride)) (r1 (fx* (fx+ y th) stride)) (x1 (fx+ x tw))
-                (sum1 (f64- (f64+ (f64-vec-ref s1 (fx+ r1 x1)) (f64-vec-ref s1 (fx+ r0 x)))
-                            (f64+ (f64-vec-ref s1 (fx+ r1 x)) (f64-vec-ref s1 (fx+ r0 x1)))))
-                (sum2 (f64- (f64+ (f64-vec-ref s2 (fx+ r1 x1)) (f64-vec-ref s2 (fx+ r0 x)))
-                            (f64+ (f64-vec-ref s2 (fx+ r1 x)) (f64-vec-ref s2 (fx+ r0 x1)))))
-                ;; Exact integer-quotient variance decomposition: s1 = m*q + r => sum((p-mean)^2) = (s2 - q*(m*q + 2*r)) - r^2/m.
-                (m (fx* tw th))
-                (s1i (f64->int sum1))
-                (s2i (f64->int sum2))
-                (q (fx/ s1i m))
-                (r (fx- s1i (fx* q m)))
-                (d (fx- s2i (fx* q (fx+ (fx* m q) (fxshl r 1)))))
-                (var-p (f64- (f64 d) (f64* (f64 (fx* r r)) inv-m)))
-                (sc (if (c/f64-le var-p 1.0e-12)
-                      0.0
-                      (let ((dot (ncc-patch-dot src w x y tz tw th 0 0 0.0)))
-                        (c/f64-clamp (f64/ dot (f64* t-norm (f64sqrt var-p))) -1.0 1.0))))
-                ((s-next !f64-vec) (f64-vec-set scores (fx+ (fx* y ow) x) sc)))
-           (if (f64> sc bs)
-             (ncc-scan src w s1 s2 stride tz tw th inv-m t-norm ow oh y (fx+ x 1) s-next x y sc)
-             (ncc-scan src w s1 s2 stride tz tw th inv-m t-norm ow oh y (fx+ x 1) s-next bx by bs))))))
+      ((fx>= k (f64-vec-len tz)) acc)
+      ((fx>= k kend) (ncc-dot1 src tz (fx+ s skip) k (fx+ kend tw) tw skip acc))
+      (t
+       (ncc-dot1 src tz (fx+ s 1) (fx+ k 1) kend tw skip (f64+ acc (f64* (f64 (u8-vec-ref src s)) (f64-vec-ref tz k)))))))
+
+  ;; Scores four neighbouring placements in one template pass. Neighbours share every template value, and four
+  ;; independent sums give the core work it can overlap. Each sum still adds its own products in the order
+  ;; ncc-dot1 uses, so scores do not move.
+  (def- ncc-dot4 ((src u8-vec) (tz f64-vec) (s i64) (k i64) (kend i64) (n i64) (tw i64) (skip i64)
+                  (a0 f64) (a1 f64) (a2 f64) (a3 f64) (o i64) (t-norm f64) (scores !f64-vec)) -> !f64-vec
+    (cond
+      ((fx< k kend)
+       (let ((tv (f64-vec-ref tz k)))
+         (ncc-dot4 src tz (fx+ s 1) (fx+ k 1) kend n tw skip
+           (f64+ a0 (f64* (f64 (u8-vec-ref src s)) tv))
+           (f64+ a1 (f64* (f64 (u8-vec-ref src (fx+ s 1))) tv))
+           (f64+ a2 (f64* (f64 (u8-vec-ref src (fx+ s 2))) tv))
+           (f64+ a3 (f64* (f64 (u8-vec-ref src (fx+ s 3))) tv)) o t-norm scores)))
+      ((fx< k n) (ncc-dot4 src tz (fx+ s skip) k (fx+ kend tw) n tw skip a0 a1 a2 a3 o t-norm scores))
+      (t (ncc-put (ncc-put (ncc-put (ncc-put scores o a0 t-norm) (fx+ o 1) a1 t-norm) (fx+ o 2) a2 t-norm)
+                  (fx+ o 3) a3 t-norm))))
+
+  ;; Turns the variances in scores[i, iend) into ZNCC scores; s is the source offset of placement i.
+  ;; Flat placements cost one load. A textured one starts a group of four only when the second and fourth are
+  ;; textured too, so a group always replaces at least three single passes, more than it costs.
+  (def- ncc-row ((src u8-vec) (tz f64-vec) (s i64) (n i64) (tw i64) (skip i64) (t-norm f64)
+                 (i i64) (iend i64) (scores !f64-vec)) -> !f64-vec
+    (if (fx>= i iend)
+      scores
+      (let* ((flat (not (f64> (f64-vec-ref scores i) 0.0)))
+             (four (and (not flat) (fx< (fx+ i 3) iend) (f64> (f64-vec-ref scores (fx+ i 1)) 0.0)
+                       (f64> (f64-vec-ref scores (fx+ i 3)) 0.0)))
+             (step (if four 4 1)))
+        (ncc-row src tz (fx+ s step) n tw skip t-norm (fx+ i step) iend
+          (cond
+            (flat scores)
+            (four (ncc-dot4 src tz s 0 tw n tw skip 0.0 0.0 0.0 0.0 i t-norm scores))
+            (t (ncc-put scores i (ncc-dot1 src tz s 0 tw tw skip 0.0) t-norm)))))))
+
+  ;; Evaluates ZNCC over all (ow, oh) placements, one row of O(1) integral-image variances at a time.
+  (def- ncc-scan ((src u8-vec) (w i64) (h i64) (s1 f64-vec) (s2 f64-vec) (tz f64-vec) (tw i64) (th i64) (t-norm f64)
+                  (y i64) (scores !f64-vec)) -> f64-vec
+    (if (fx> (fx+ y th) h)
+      scores
+      (let* ((n (fx* tw th)) (ow (fx+ (fx- w tw) 1)) (o (fx* y ow))
+             (a (fx* y (fx+ w 1))) (d (fx+ a (fx* th (fx+ w 1))))
+             ((v !f64-vec) (ncc-var-row s1 s2 a (fx+ a tw) d (fx+ d tw) (f64 n) (f64/ 1.0 (f64 n)) 0 ow o scores)))
+        (ncc-scan src w h s1 s2 tz tw th t-norm (fx+ y 1)
+          (ncc-row src tz (fx* y w) n tw (fx- w tw) t-norm o (fx+ o ow) v)))))
+
+  ;; Builds the (w+1) x (h+1) integral images s1 of I and s2 of I^2, then scans every placement with them.
+  ;; i is the next source pixel, iend ends its row, and u = i + du is the integral cell above it. The scan is the
+  ;; loop's exit, because returning the pair would make the compiler keep a second copy for the unpacked result.
+  (def- ncc-integrate ((src u8-vec) (w i64) (h i64) (i i64) (iend i64) (du i64) (r1 f64) (r2 f64)
+                       (s1 !f64-vec) (s2 !f64-vec) (tz f64-vec) (tw i64) (th i64) (t-norm f64)
+                       (scores !f64-vec)) -> f64-vec
+    (cond
+      ((fx< i iend)
+       (let* ((v (f64 (u8-vec-ref src i))) (u (fx+ i du)) (c (fx+ (fx+ u w) 1))
+              (nr1 (f64+ r1 v)) (nr2 (f64+ r2 (f64* v v))))
+         (ncc-integrate src w h (fx+ i 1) iend du nr1 nr2
+           (f64-vec-set s1 c (f64+ (f64-vec-ref s1 u) nr1)) (f64-vec-set s2 c (f64+ (f64-vec-ref s2 u) nr2))
+           tz tw th t-norm scores)))
+      ((fx< du h) (ncc-integrate src w h i (fx+ iend w) (fx+ du 1) 0.0 0.0 s1 s2 tz tw th t-norm scores))
+      (t (ncc-scan src w h s1 s2 tz tw th t-norm 0 scores))))
+
+  ;; Index of the first raster-order maximum of v[0, n), given that bi is the best index below i.
+  (def- ncc-best ((v f64-vec) (i i64) (n i64) (bi i64)) -> i64
+    (if (fx>= i n) bi (ncc-best v (fx+ i 1) n (if (f64> (f64-vec-ref v i) (f64-vec-ref v bi)) i bi))))
+
+  ;; Matches the validated n-pixel template t0, whose pixels add up to sum, over the px = ow * oh placements in src,
+  ;; using len-element integral images.
+  (def- ncc-match ((src u8-vec) (w i64) (h i64) (t0 u8-vec) (tw i64) (th i64) (n i64) (sum i64) (len i64)
+                   (ow i64) (oh i64) (px i64)) -> TemplateMatchResult
+    (let* ((tz (build-zero-mean t0 (f64/ (f64 sum) (f64 n)) 0 n (f64-vec-make n 0.0)))
+           (sc (ncc-integrate src w h 0 w 1 0.0 0.0 (f64-vec-make len 0.0) (f64-vec-make len 0.0)
+                 tz tw th (f64sqrt (sum-squares tz 0 n 0.0)) (f64-vec-make px 0.0)))
+           (bi (ncc-best sc 1 px 0)))
+      (make-templatematchresult ow oh sc (fxmod bi ow) (fx/ bi ow) (f64-vec-ref sc bi))))
 
   ;; Zero-mean normalized cross-correlation (ZNCC) template matching under explicit VisionLimits.
   (def vision-match-template-opts ((g c/GrayImg) (templ c/GrayImg)
@@ -1394,16 +1465,10 @@
                    (cond
                      ((fx< work 0) (res/Err "vision: template matching work exceeds budget (300,000,000 MACs)"))
                      ((fx< int-len 0) (res/Err "vision: template matching integral buffer exceeds vector limit"))
-                     (t (let* ((tmean (f64/ (u8-sum-f64 (c/grayimg-data templ) 0 tpx 0.0) (f64 tpx)))
-                               (tzp (build-zero-mean (c/grayimg-data templ) tmean 0 tpx (f64-vec-make tpx 0.0) 0.0))
-                               (tvar (cdr tzp)))
-                          (if (c/f64-le tvar 1.0e-12)
-                            (res/Ok (make-templatematchresult ow oh (f64-vec-make opx 0.0) 0 0 0.0))
-                            (let* ((ip (build-integrals (c/grayimg-data g) w h stride 0 0 0.0 0.0
-                                         (f64-vec-make int-len 0.0) (f64-vec-make int-len 0.0))))
-                              (res/Ok (ncc-scan (c/grayimg-data g) w (car ip) (cdr ip) stride
-                                        (car tzp) tw th (f64/ 1.0 (f64 tpx)) (f64sqrt tvar)
-                                        ow oh 0 0 (f64-vec-make opx 0.0) 0 0 -2.0))))))))))))))))
+                     (t (let* ((t0 (c/grayimg-data templ)) (sum (template-sum t0 (u8-vec-ref t0 0) 0 tpx 0 0)))
+                          (res/Ok (if (fx< sum 0)
+                                    (make-templatematchresult ow oh (f64-vec-make opx 0.0) 0 0 0.0)
+                                    (ncc-match (c/grayimg-data g) w h t0 tw th tpx sum int-len ow oh opx)))))))))))))))
 
   ;; Zero-mean normalized cross-correlation (ZNCC) template matching under default VisionLimits.
   (def vision-match-template ((g c/GrayImg) (templ c/GrayImg)) -> (res/Result TemplateMatchResult str)
