@@ -619,10 +619,10 @@
   (let ((ms (get-or bmap '__xaf_mac_set__ nil)))
     (put bmap '__xaf_mac_set__ (put (if (null ms) (map) ms) name t))))
 
-;; Record one local top-level def name into `bound`'s `"__xaf_ldef_set__"` sub-map.
+;; Record one local top-level def name into `bound`'s `'__xaf_ldef_set__` sub-map.
 (def- xaf-put-ldef ((bmap map) (name str)) -> map
-  (let ((ls (get bmap "__xaf_ldef_set__")))
-    (put bmap "__xaf_ldef_set__" (put (if (null ls) (map) ls) name t))))
+  (let ((ls (get bmap '__xaf_ldef_set__)))
+    (put bmap '__xaf_ldef_set__ (put (if (null ls) (map) ls) name t))))
 
 ;; Identify calls to user-defined, compiler-internal, or opaque imported macros to block unsafe rewrites.
 (def xaf-is-user-mac-p (hn bound)
@@ -632,7 +632,7 @@
                     (equal hn "xa-cmod-upd") (equal hn "xa-fnctx-upd")))
            (xaf-has-mac-p hn bound)
            (and (not (null (get-or bound '__xaf_ext_imp__ nil)))
-                (let ((ls (get bound "__xaf_ldef_set__")))
+                (let ((ls (get bound '__xaf_ldef_set__)))
                   (or (null ls) (not (has ls hn))))
                 (not (xaf-thread-bad-head-p hn))
                 (not (xaf-is-core-fn-p hn))))))
@@ -925,14 +925,14 @@
       bmap
       (let* ((top-tmap (xaf-apply-type-imports items raw-mtypes mexports top-raw))
              (all-tmaps (xaf-build-mod-type-maps items top-raw raw-mtypes mexports (put (map) "" top-tmap))))
-        (put (put bmap "__xaf_types__" top-tmap) "__xaf_mtypes__" all-tmaps)))))
+        (put (put bmap '__xaf_types__ top-tmap) '__xaf_mtypes__ all-tmaps)))))
 
 ;; Run both collection passes to build the macro/def/type-alias map alongside per-module macro and export tables.
 (def xaf-collect-macros-with-mods (items acc)
   (bind (b1 mmods mexports) (xaf-collect-top-pass1 items acc (map) (map))
     (let* ((b2 (xaf-collect-imports-pass2 items mmods b1))
            (evars (xaf-collect-evars-items items (map)))
-           (b2e (if (fx= (map-len evars) 0) b2 (put b2 "__xaf_evars__" evars)))
+           (b2e (if (fx= (map-len evars) 0) b2 (put b2 '__xaf_evars__ evars)))
            (b3 (xaf-attach-type-maps items mexports b2e)))
       (values b3 mmods mexports))))
 
@@ -1468,10 +1468,10 @@
   (and (eq (at lhs-nd 0) 'list)
        (pairp (at lhs-nd 1))
        (pairp (cdr (at lhs-nd 1)))
-       (let ((tmap (if (null bmap) nil (get bmap "__xaf_types__")))
-             (all-tmaps (if (null bmap) nil (get bmap "__xaf_mtypes__")))
-             (fn-tps (if (null bmap) nil (get bmap "__xaf_fn_tparams__")))
-             (evars (if (null bmap) nil (get bmap "__xaf_evars__")))
+       (let ((tmap (if (null bmap) nil (get bmap '__xaf_types__)))
+             (all-tmaps (if (null bmap) nil (get bmap '__xaf_mtypes__)))
+             (fn-tps (if (null bmap) nil (get bmap '__xaf_fn_tparams__)))
+             (evars (if (null bmap) nil (get bmap '__xaf_evars__)))
              (has-ext (and (not (null bmap)) (not (null (get-or bmap '__xaf_ext_imp__ nil))))))
          (xaf-node-has-bang-type-loop
            (list (vec (xaf-item-node (cadr (at lhs-nd 1))) tmap fn-tps t))
@@ -1800,7 +1800,7 @@
     (values nil nil)
     (let* ((bnds-nd (xaf-item-node bnds-it))
            (bitems (at bnds-nd 1))
-           (allow-unwrap (null (get bound "__xaf_uq_file__"))))
+           (allow-unwrap (null (get bound '__xaf_uq_file__))))
       (if (or (null bitems) (null (cdr bitems)))
         (values nil nil)
         (let* ((rbitems (reverse bitems))

@@ -67,7 +67,7 @@
 
 ;; Force a declaration rebuild only where a comment-free effect header is not already canonical.
 (def xaf-t18b-trait-hdr-change-p ((hdr (list vec)) bound) -> bool
-  (let ((src (get-or bound "__xaf_src__" "")))
+  (let ((src (get-or bound '__xaf_src__ "")))
     (and (fx> (len src) 0)
          (xaf-any-p hdr
            (lambda (it)

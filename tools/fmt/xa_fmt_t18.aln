@@ -164,7 +164,7 @@
       (if (null items)
         (values nil pat-nd)
         (let ((hn (xaf-sym-low (xaf-item-node (car items))))
-              (src (get bound "__xaf_src__")))
+              (src (get bound '__xaf_src__)))
           (cond
             ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (values nil pat-nd))
             ((equal hn "record")
@@ -251,7 +251,7 @@
 ;; Transform `if-some`, `when-some`, `if-match`, or `when-match` with exact binder scoping.
 (def xaf-t18-xform-form (nd (hn str) items bound flags)
   (let ((n (xaf-list-len items))
-        (src (get bound "__xaf_src__")))
+        (src (get bound '__xaf_src__)))
     (cond
       ((and (or (equal hn "if-some") (equal hn "when-some")) (fx>= n 3))
        (let ((is-if (equal hn "if-some")))
