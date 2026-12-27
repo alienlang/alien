@@ -365,15 +365,24 @@
           ((fx>= i stop) acc)
           (t (values-size-strs-dense xs (fx+ i 1) stop (fx+ acc (fx+ 4 (len (at xs i))))))))
 
-  ;; PLAIN size of present rows in [i, stop), stopping early once it passes the string limit.
-  (def- values-size ((d ColData) (v (? (vec bool))) (i i64) (stop i64) (k i64) (acc i64)) -> i64
-    (cond
-      ((fx> acc (w/string-limit)) acc)
-      ((fx= i stop) (match d ((Bools _x) (fxshr (fx+ k 7) 3)) (_ acc)))
-      ((not (valid? v i)) (values-size d v (fx+ i 1) stop k acc))
-      (t (values-size d v (fx+ i 1) stop (fx+ k 1)
-                      (fx+ acc (match d ((Int32s _x) 4) ((Floats _x) 4) ((Int64s _x) 8) ((Doubles _x) 8)
-                                 ((Strings x _u) (fx+ 4 (len (at x i)))) ((Fixed wd _x) wd) (_ 0)))))))
+  ;; PLAIN size of present BYTE_ARRAY rows, stopping early once it passes the string limit.
+  (def- values-size-strs ((xs (vec str)) (v (? (vec bool))) (i i64) (stop i64) (acc i64)) -> i64
+    (cond ((or (fx> acc (w/string-limit)) (fx= i stop)) acc)
+          ((valid? v i) (values-size-strs xs v (fx+ i 1) stop (fx+ acc (fx+ 4 (len (at xs i))))))
+          (t (values-size-strs xs v (fx+ i 1) stop acc))))
+
+  ;; PLAIN size of present rows in [lo, hi). Fixed-width columns need only the present count, so they
+  ;; avoid dispatching on the column type for every row; the product cannot overflow a fixnum, since
+  ;; a vector holds at most 33,554,432 rows and a fixed width is at most the 64 MiB string limit.
+  (def- values-size ((d ColData) (v (? (vec bool))) (lo i64) (hi i64)) -> i64
+    (match d
+      ((Strings xs _u) (values-size-strs xs v lo hi 0))
+      (_ (let ((k (fx- (fx- hi lo) (null-count v lo hi 0))))
+           (match d
+             ((Bools _x) (fxshr (fx+ k 7) 3))
+             ((Int32s _x) (fxshl k 2)) ((Floats _x) (fxshl k 2))
+             ((Fixed wd _x) (fx* k wd))
+             (_ (fxshl k 3)))))))
 
   ;; Precomputes per-column NaN-free flag once via AVX2 f64-vec-sum so multi-row-group FLOAT/DOUBLE writes stay O(N).
   (def- col-nan-free ((cs (list WColumn)) (acc (list bool))) -> (list bool)
@@ -403,7 +412,7 @@
                     ((Int64s _x) (fxshl cnt 3)) ((Doubles _x) (fxshl cnt 3))
                     ((Strings xs _u) (values-size-strs-dense xs lo hi 0))
                     ((Fixed wd _x) (if (and (fx> cnt 0) (fx> wd (fx/ (w/string-limit) cnt))) (fx+ (w/string-limit) 1) (fx* cnt wd))))
-                  (values-size d v lo hi 0 0)))
+                  (values-size d v lo hi)))
            (tot (fx+ llen vsz)))
       (cond
         ((fx> tot (w/string-limit)) (r/Err (w/string-limit-error)))
@@ -441,37 +450,22 @@
       ((7) (lz4/block-compress body))
       (else (r/Ok body))))
 
-  ;; One encoded column chunk: its separate header + payload bytes (avoiding an intermediate cat copy), metadata, and raw size.
-  (struct Encoded (hdr str) (body str) (meta tc/Compact) (raw i64))
+  ;; Position-independent encoded chunk (sequential or parallel) before assigning its file offset; the header
+  ;; and payload stay separate so no intermediate cat copy is needed.
+  (struct ParChunk (hdr str) (body str) (raw i64) (cnt i64) (phys i64) (name str) (stats tc/Compact))
 
-  ;; Encodes one column chunk at file offset off.
-  (def- chunk ((c WColumn) (nf bool) (lo i64) (hi i64) (codec i64) (off i64) (tab f64-vec)) -> (r/Result Encoded str)
-    (match (page-body c nf lo hi tab)
-      ((r/Err e) (r/Err e))
-      ((r/Ok body) (chunk-of-body c nf lo hi codec off tab body))))
-
-  ;; Compresses a page body and wraps it in its page header and ColumnChunk metadata without copying body via cat.
-  (def- chunk-of-body ((c WColumn) (nf bool) (lo i64) (hi i64) (codec i64) (off i64) (tab f64-vec) (body str)) -> (r/Result Encoded str)
-    (let ((packed (pack body codec)))
-      (match packed
-        ((r/Err e) (r/Err e))
-        ((r/Ok z)
-         (let* ((dph (fields (list (cons 1 (i32f (fx- hi lo))) (cons 2 (i32f 0)) (cons 3 (i32f 3)) (cons 4 (i32f 3))) (map)))
-                (ph (tc/encode (fields (list (cons 1 (i32f 0)) (cons 2 (i32f (len body))) (cons 3 (i32f (len z))) (cons 5 dph)) (map)))))
-           (match ph
-             ((r/Err e) (r/Err e))
-             ((r/Ok h)
-              (let ((csize (fx+ (len h) (len z))))
-                (if (fx> csize (w/string-limit)) (r/Err (w/string-limit-error))
-                  (let* ((d (wcolumn-data c))
-                         (meta (fields (list (cons 1 (i32f (physical d)))
-                                             (cons 2 (tc/Seq 9 5 (list (i32f 0) (i32f 3))))
-                                             (cons 3 (tc/Seq 9 8 (list (tc/Binary (wcolumn-name c)))))
-                                             (cons 4 (i32f codec)) (cons 5 (i64f (fx- hi lo)))
-                                             (cons 6 (i64f (fx+ (len h) (len body)))) (cons 7 (i64f csize))
-                                             (cons 9 (i64f off)) (cons 12 (chunk-stats c nf lo hi tab)))
-                                       (map))))
-                    (r/Ok (make-encoded h z (fields (list (cons 2 (i64f off)) (cons 3 meta)) (map)) (fx+ (len h) (len body))))))))))))))
+  ;; ColumnChunk Thrift metadata for an encoded chunk placed at file offset off, shared by both write paths
+  ;; so sequential and parallel files stay bit-identical by construction.
+  (def- chunk-meta ((pc ParChunk) (codec i64) (off i64)) -> tc/Compact
+    (let ((meta (fields (list (cons 1 (i32f (parchunk-phys pc)))
+                              (cons 2 (tc/Seq 9 5 (list (i32f 0) (i32f 3))))
+                              (cons 3 (tc/Seq 9 8 (list (tc/Binary (parchunk-name pc)))))
+                              (cons 4 (i32f codec)) (cons 5 (i64f (parchunk-cnt pc)))
+                              (cons 6 (i64f (parchunk-raw pc)))
+                              (cons 7 (i64f (fx+ (len (parchunk-hdr pc)) (len (parchunk-body pc)))))
+                              (cons 9 (i64f off)) (cons 12 (parchunk-stats pc)))
+                        (map))))
+      (fields (list (cons 2 (i64f off)) (cons 3 meta)) (map))))
 
   ;; The chunks of one row group: their bytes and metadata in order and their total uncompressed size.
   (struct GroupOut (parts (list str)) (metas (list tc/Compact)) (raw i64))
@@ -480,18 +474,15 @@
   (def- group-chunks ((cs (list WColumn)) (nfs (list bool)) (lo i64) (hi i64) (codec i64) (off i64) (tab f64-vec)
                       (parts (list str)) (metas (list tc/Compact)) (raw i64)) -> (r/Result GroupOut str)
     (if (null cs) (r/Ok (make-groupout (reverse parts) (reverse metas) raw))
-      (match (chunk (car cs) (car nfs) lo hi codec off tab)
+      (match (encode-par-chunk (car cs) (car nfs) lo hi codec tab)
         ((r/Err e) (r/Err e))
         ((r/Ok x)
-         (let* ((h (encoded-hdr x)) (z (encoded-body x)) (sz (fx+ (len h) (len z))))
+         (let* ((h (parchunk-hdr x)) (z (parchunk-body x)) (sz (fx+ (len h) (len z))))
            (group-chunks (cdr cs) (cdr nfs) lo hi codec (fx+ off sz) tab
-                         (cons z (cons h parts)) (cons (encoded-meta x) metas) (fx+ raw (encoded-raw x))))))))
+                         (cons z (cons h parts)) (cons (chunk-meta x codec off) metas) (fx+ raw (parchunk-raw x))))))))
 
   ;; Sums the byte lengths of a list of strings.
   (def- total-len ((xs (list str)) (acc i64)) -> i64 (if (null xs) acc (total-len (cdr xs) (fx+ acc (len (car xs))))))
-
-  ;; Position-independent encoded chunk produced in parallel before assigning file offsets.
-  (struct ParChunk (hdr str) (body str) (raw i64) (cnt i64) (phys i64) (name str) (stats tc/Compact))
 
   ;; One parallel write task: column index, NaN-free flag, and row slice [lo, hi).
   (struct WriteTask (ci i64) (nf bool) (lo i64) (hi i64))
@@ -531,17 +522,15 @@
       (match (at rs idx)
         ((r/Err e) (r/Err e))
         ((r/Ok pc)
-         (let* ((h (parchunk-hdr pc)) (z (parchunk-body pc)) (csize (fx+ (len h) (len z)))
-                (meta (fields (list (cons 1 (i32f (parchunk-phys pc)))
-                                    (cons 2 (tc/Seq 9 5 (list (i32f 0) (i32f 3))))
-                                    (cons 3 (tc/Seq 9 8 (list (tc/Binary (parchunk-name pc)))))
-                                    (cons 4 (i32f codec)) (cons 5 (i64f (parchunk-cnt pc)))
-                                    (cons 6 (i64f (parchunk-raw pc))) (cons 7 (i64f csize))
-                                    (cons 9 (i64f off)) (cons 12 (parchunk-stats pc)))
-                              (map))))
+         (let* ((h (parchunk-hdr pc)) (z (parchunk-body pc)) (csize (fx+ (len h) (len z))))
            (assemble-par-rg rs (fx+ idx 1) stop codec (fx+ off csize) (cons z (cons h parts))
-                            (cons (fields (list (cons 2 (i64f off)) (cons 3 meta)) (map)) metas)
-                            (fx+ raw (parchunk-raw pc))))))))
+                            (cons (chunk-meta pc codec off) metas) (fx+ raw (parchunk-raw pc))))))))
+
+  ;; RowGroup Thrift metadata for a finished group of cnt rows at file offset off, shared by both write paths.
+  (def- group-meta ((x GroupOut) (cnt i64) (off i64) (size i64)) -> tc/Compact
+    (fields (list (cons 1 (tc/Seq 9 12 (groupout-metas x))) (cons 2 (i64f (groupout-raw x)))
+                  (cons 3 (i64f cnt)) (cons 5 (i64f off)) (cons 6 (i64f size)))
+            (map)))
 
   ;; Walks parallel ParChunk results group-by-group into exact bit-identical file parts and RowGroup metadata.
   (def- assemble-par-groups ((rs (vec (r/Result ParChunk str))) (g i64) (ng i64) (nc i64) (codec i64) (off i64)
@@ -556,12 +545,7 @@
                ((r/Err e) (r/Err e))
                ((r/Ok pc0)
                 (assemble-par-groups rs (fx+ g 1) ng nc codec (fx+ off size) (rev-prepend (groupout-parts x) parts)
-                                     (cons (fields (list (cons 1 (tc/Seq 9 12 (groupout-metas x)))
-                                                         (cons 2 (i64f (groupout-raw x)))
-                                                         (cons 3 (i64f (parchunk-cnt pc0)))
-                                                         (cons 5 (i64f off)) (cons 6 (i64f size)))
-                                                   (map))
-                                           gs))))))))))
+                                     (cons (group-meta x (parchunk-cnt pc0) off size) gs))))))))))
 
   ;; Encodes all row groups of at most per rows each, using pmap-vec across chunks when parallel encoding pays off.
   ;; Rejects impossible chunk counts (> 1,500,000, which always exceed the 64 MiB string limit at >= 51 B/chunk)
@@ -592,10 +576,7 @@
           ((r/Err e) (r/Err e))
           ((r/Ok x) (let ((size (total-len (groupout-parts x) 0)))
                       (groups-seq cs nfs hi n per codec (fx+ off size) tab (rev-prepend (groupout-parts x) parts)
-                                  (cons (fields (list (cons 1 (tc/Seq 9 12 (groupout-metas x))) (cons 2 (i64f (groupout-raw x)))
-                                                      (cons 3 (i64f (fx- hi lo))) (cons 5 (i64f off)) (cons 6 (i64f size)))
-                                                (map))
-                                        gs))))))))
+                                  (cons (group-meta x (fx- hi lo) off size) gs))))))))
 
   ;; One leaf schema element.
   (def- element ((c WColumn)) -> tc/Compact

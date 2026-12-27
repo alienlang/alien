@@ -66,11 +66,10 @@
 
   ;; Decodes a Statistics struct, preferring min_value/max_value over the deprecated signed-order fields.
   (def parse-stats ((v t/Compact)) -> Stats
-    (let ((mn (t/binary-field v 6)) (mx (t/binary-field v 5)))
-      (if (or mn mx)
-        (make-stats (opt-count v 3) (opt-count v 4) mn mx nil)
-        (make-stats (opt-count v 3) (opt-count v 4) (t/binary-field v 2) (t/binary-field v 1)
-                    (or (not (null (t/binary-field v 2))) (not (null (t/binary-field v 1))))))))
+    (let* ((mn (t/binary-field v 6)) (mx (t/binary-field v 5))
+           (lmn (if (or mn mx) mn (t/binary-field v 2))) (lmx (if (or mn mx) mx (t/binary-field v 1))))
+      (make-stats (opt-count v 3) (opt-count v 4) lmn lmx
+                  (and (not (or mn mx)) (or (not (null lmn)) (not (null lmx)))))))
 
   ;; Builds 2^(e - 1075) for e in [1, 2046] (index 0 repeats 2^-1074 for subnormals), then +inf at 2047 and the
   ;; canonical NaN at 2048; constructed directly from IEEE-754 bit patterns (zero runtime string-to-f64 bignum parse!).
