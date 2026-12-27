@@ -179,6 +179,25 @@
               (intact? nodes 104 "W4") (intact? nodes 106 "x7") (intact? nodes 308 "VERIFIED")
               (intact? nodes 404 "OFFLINE")))))))
 
+;; Long titles and names wrap before the short badges beside them do.
+(def- long-labels () -> bool
+  (let* ((tok (th/theme-dark)) (width (fx* 358 16))
+         (boss (gh/game-boss-gauge 200 tok
+                 (gh/make-bossgaugeprops "Guardian of the Shattered Rift" 12 16 500 1000 3200)))
+         (row (gh/game-leaderboard-row 300 tok
+                (gh/make-leaderboardrowprops 123 "Alexandria Nightingale" "NIGHT" 98765432 "W128" t "Replay" 21)))
+         (tall (gh/game-leaderboard-row 400 tok
+                 (gh/make-leaderboardrowprops 123 "Alexandria Nightingale of the Broken Rift" "" 1 "" t "Replay" 21)))
+         (root (th/kit-root-box 1 tok (list boss row tall))))
+    (match (lay/layout-tree root width 13504 (lay/make-default-layout-ctx 16 t (res/None)))
+      ((res/Err _) nil)
+      ((res/Ok tree)
+       (let ((nodes (lay/layoutnode-children tree)))
+         (and (tree-valid? root) (contained? nodes width)
+              (intact? nodes 204 "P12/16") (intact? nodes 306 "#123")
+              (intact? nodes 308 "VERIFIED") (intact? nodes 406 "#123")
+              (intact? nodes 408 "VERIFIED")))))))
+
 ;; Return the index of the first failed group.
 (def main () -> i64
   (cond
@@ -188,4 +207,5 @@
     ((not (test-leaderboard-and-sync-pill)) 4)
     ((not (viewport 358)) 5)
     ((not (viewport 390)) 6)
+    ((not (long-labels)) 7)
     (t 0)))
