@@ -101,17 +101,19 @@
       (blend-add-model mk vk (f64-vec-set out i (f64+ (f64-vec-ref out i) (f64* vk (clamp-logit-local (f64-vec-ref mk i)))))
         (fx+ i 1) n)))
 
-  ;; Adds scalar bias and clamps each row of affine !f64-vec out sequentially.
+  ;; Accumulates the final model and applies the bias before writing each row.
   ;; @opt-hot
-  (def- blend-add-bias ((bias f64) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+  (def- blend-add-bias ((mk f64-vec) (vk f64) (bias f64) (out !f64-vec) (i i64) (n i64)) -> f64-vec
     (if (fx>= i n) out
-      (blend-add-bias bias (f64-vec-set out i (clamp-logit-local (f64+ (f64-vec-ref out i) bias))) (fx+ i 1) n)))
+      (let ((sum (f64+ (f64-vec-ref out i) (f64* vk (clamp-logit-local (f64-vec-ref mk i))))))
+        (blend-add-bias mk vk bias (f64-vec-set out i (clamp-logit-local (f64+ sum bias))) (fx+ i 1) n))))
 
   ;; Outer loop over models k=0..nm-1 (bit-identical addition order to row-major dot, zero per-row vec-ref).
   ;; @opt-hot
   (def- apply-blend-loop ((models vec) (weights f64-vec) (bias f64) (out !f64-vec) (k i64) (n i64) (nm i64)) -> f64-vec
-    (if (fx>= k nm) (blend-add-bias bias out 0 n)
-      (apply-blend-loop models weights bias (blend-add-model (at models k) (f64-vec-ref weights k) out 0 n) (fx+ k 1) n nm)))
+    (let ((mk (at models k)) (vk (f64-vec-ref weights k)) (next (fx+ k 1)))
+      (if (fx= next nm) (blend-add-bias mk vk bias out 0 n)
+        (apply-blend-loop models weights bias (blend-add-model mk vk out 0 n) next n nm))))
 
   ;; Applies a weighted sum of model logits plus scalar bias.
   (def apply-logit-blend ((models vec) (weights f64-vec) (bias f64)) -> f64-vec
