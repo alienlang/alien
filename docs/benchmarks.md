@@ -2617,8 +2617,8 @@ the 112 scientific and engineering suites live in
 
 Measured on a single pinned AMD EPYC Genoa x86-64 core (`taskset -c 91`, 1 thread/core, 11 interleaved
 rounds, SHA-256 digest-matched across all 16 OpenSSL and 15 Go workloads, Go built with `GOFIPS140=off`).
-Without the withdrawn comparisons, Alien is **faster than OpenSSL 3.5.9 on 13 of 14 workloads (`1.04x-3.50x`) and faster than
-Go 1.27.3 on 12 of 13 (`1.18x-3.97x`), with SHA-NI hardware-floor parity on `sha256_64k`** (`1,449` MB/s
+Without the withdrawn comparisons, Alien is **faster than OpenSSL 3.5.9 on 10 of 11 workloads (`1.04x-3.50x`) and faster than
+Go 1.27.3 on 10 of 11 (`1.18x-3.97x`), with SHA-NI hardware-floor parity on `sha256_64k`** (`1,449` MB/s
 Alien vs `1,451` OpenSSL and `1,448` Go, `1.00x`). See
 [`bench/crypto/results.json`](../bench/crypto/results.json),
 [`bench/crypto/tls_results.json`](../bench/crypto/tls_results.json),
@@ -2630,10 +2630,10 @@ Alien vs `1,451` OpenSSL and `1,448` Go, `1.00x`). See
 </p>
 
 - **Post-quantum ML-KEM-768 & ML-DSA-65 (`bench/crypto/results.json`, ops/s, expanded keys matching OpenSSL `EVP_PKEY` and Go key objects):**
-  - ML-KEM-768 keygen: **39,628 ops/s** (**1.98x** OpenSSL, **2.65x** Go)
+  - ML-KEM-768 keygen: **39,628 ops/s** (**2.65x** Go). The comparison with OpenSSL was withdrawn because the OpenSSL loop created a new context for every operation; a corrected measurement follows.
   - ML-KEM-768 encapsulation: **73,392 ops/s** (**2.51x** OpenSSL). The comparison with Go was withdrawn because the Go loop used a test-only entry point that loads the key for every call; a corrected measurement follows.
   - ML-KEM-768 decapsulation: **47,822 ops/s** (**2.47x** OpenSSL, **3.22x** Go)
-  - ML-DSA-65 sign: **1,907 ops/s** (**1.90x** OpenSSL, **1.38x** Go)
+  - ML-DSA-65 sign: **1,907 ops/s** (**1.38x** Go). The comparison with OpenSSL was withdrawn because the OpenSSL loop created a new context for every operation; a corrected measurement follows.
   - ML-DSA-65 verify: **18,943 ops/s** (**3.50x** OpenSSL, **3.97x** Go) for a key that is kept; when the key arrives as bytes the advantage is smaller
 - **Classical hashes, AEAD & ECC (`bench/crypto/results.json`, MB/s or ops/s; AEAD rows time 16 KiB seal + open pairs with pre-expanded keys and reused buffers):**
   - AES-128-GCM / AES-256-GCM: **8,503 / 7,187 MB/s** (**1.14x / 1.10x** OpenSSL; **3.67x / 3.38x** Go)
@@ -2641,7 +2641,7 @@ Alien vs `1,451` OpenSSL and `1,448` Go, `1.00x`). See
   - SHA-256 / SHA-512 / SHA3-256: **1,449 / 861 / 495 MB/s** (SHA-256 `1.00x` OpenSSL `1,451` / `1.00x` Go `1,448`, parity at the SHA-NI `sha256rnds2` dependency-chain floor; SHA-512 **1.04x** OpenSSL / **1.19x** Go via 4.0-cycle/round dependency-schedule staggered AVX-512VL; SHA3-256 **1.14x** OpenSSL / **1.58x** Go)
   - X25519: The X25519 comparison was withdrawn because the OpenSSL and Go loops also loaded a new private key for every multiplication and computed its public key; a corrected measurement follows.
   - Ed25519: **63,670 ops/s** sign (**2.07x** OpenSSL, **1.37x** Go) and **23,168 ops/s** verify (**2.02x** OpenSSL, **1.18x** Go)
-  - P-256: **54,920 ops/s** sign (**1.48x** Go) and **19,779 ops/s** verify (**1.16x** OpenSSL, **1.35x** Go). For signing, the comparison with OpenSSL was withdrawn because OpenSSL was forced into deterministic nonces and decoded each signature again; a corrected measurement follows.
+  - P-256: **54,920 ops/s** sign and **19,779 ops/s** verify. For signing, the comparison with OpenSSL was withdrawn because OpenSSL was forced into deterministic nonces and decoded each signature again, and the comparison with Go because the Go loop decoded each signature again. For verification, the comparison with OpenSSL was withdrawn because the Alien loop started from an already decoded signature, while OpenSSL decoded it in every call, and the comparison with Go because the Go loop encoded the signature again for every call. Corrected measurements follow.
 - **TLS 1.3 SansIO, QUIC 1-RTT, Noise & protocol suites:**
   - TLS 1.3 SansIO, QUIC 1-RTT & Noise AESGCM
     ([`bench/crypto/tls_results.json`](../bench/crypto/tls_results.json), **11/11 `#1`** vs OpenSSL 3.5.9,
