@@ -3,8 +3,9 @@
 ;;; Covers every construct (literals, escapes, classes, anchors, alternation, groups, greedy and lazy repeats,
 ;;; inline flags), Perl/Python leftmost-first capture semantics including empty loop iterations, zero-length match
 ;;; iteration, binary and NUL bytes, malformed and oversized patterns, replacement templates, splitting, the
-;;; prefilter, the lazy DFA, the review 0a686e96 regressions and the classic ReDoS patterns on 5000-byte inputs
-;;; (results only; tests/stdlib/text/regex_redos_test.aln times them). Prints "ALL_TESTS_PASSED <n> checks" when every
+;;; prefilter, the lazy DFA with its state runs, byte classes and cache growth, block-copied repeats, the review
+;;; 0a686e96 regressions and the classic ReDoS patterns on 5000-byte inputs (results only;
+;;; tests/stdlib/text/regex_redos_test.aln times them). Prints "ALL_TESTS_PASSED <n> checks" when every
 ;;; check holds, otherwise "FAIL: <labels>".
 
 (import regex :as rx)
@@ -736,6 +737,298 @@
       (th/ck "dfa-find-kind3 short pre returns -1" "-1" (str k3))
       (th/ck "dfa-find-kind3 OOB bounds returns -1" "-1" (str k3-oob)))))
 
+;; ---------------------------------------------------------------------------
+;; DFA walks, byte classes and block-copied repeats
+;; ---------------------------------------------------------------------------
+
+;; Compiled syntax of pattern p.
+(def- syn ((p str)) -> sx/Compiled
+  (match (sx/compile-pattern p)
+    ((r/Ok v) v)
+    ((r/Err e) (error (cat "regex_test: cannot parse " (format-sexp p) ": " e)))))
+
+;; DFA of pattern p.
+(def- dfa-pat ((p str)) -> dfa/Dfa
+  (dfa/dfa-of (syn p)))
+
+;; True when the first match of re in s spans st to e (nil for no match when st is -1), and match-p agrees.
+(def- span-ok? ((re rx/Regex) (s str) (st i64) (e i64)) -> bool
+  (let ((m (rx/regex-find re s)))
+    (and (eq (rx/regex-match-p re s) (fx>= st 0))
+         (if m (and (fx= (rx/regexmatch-start m) st) (fx= (rx/regexmatch-end m) e)) (fx< st 0)))))
+
+;; True when the DFA kernels alone (no Pike VM fallback, no prefilter) find the span st..e: a forward search of s from
+;; offset 0 ends at e, and a reversed one from there that stops at offset lo finds the start st.
+(def- kernel-ok? ((d dfa/Dfa) (s str) (lo i64) (st i64) (e i64)) -> bool
+  (let* ((b0 (dfa/dfa-base)) ((m0 !i32-vec) (dfa/dfa-setup d (i32-vec-make (fx+ b0 (dfa/dfa-words d)) 0) b0 nil))
+         ((m1 !i32-vec) (dfa/dfa-find d s m0 0 nil)) (e1 (at m1 33)))
+    (and (fx= e1 e) (let (((m2 !i32-vec) (dfa/dfa-match-start d s m1 e lo))) (fx= (at m2 33) st)))))
+
+;; Runs of l bytes from offset p on in one DFA state, plain and accepting in each direction (greedy and lazy), then in a
+;; loop over several states, for every length up to 44 at every offset p up to 40. The walks look for runs by offset, so
+;; this ends and starts runs at each place of a look and of the blocks around it. Two of the reversed walks stop inside
+;; the run, and the last two patterns accept inside a run but not where it ends.
+(def- kernel-runs-ok? ((ds (vec dfa/Dfa)) (p i64) (l i64)) -> bool
+  (cond
+    ((fx> p 40) t)
+    ((fx> l 44) (kernel-runs-ok? ds (fx+ p 1) 1))
+    (t (let* ((pad (th/rep "." p)) (run (sub (th/rep "abm" (fx+ (fx/ l 3) 1)) 0 l)) (n (fx+ p l)))
+         (and (kernel-ok? (at ds 0) (cat pad "x" run "y.") 0 p (fx+ n 2))
+              (kernel-ok? (at ds 0) (cat pad "x" run "y.") p p (fx+ n 2))
+              (kernel-ok? (at ds 1) (cat pad "x" run "1") 0 p (fx+ n 1))
+              (kernel-ok? (at ds 2) (cat pad run "9") 0 p (fx+ n 1))
+              (kernel-ok? (at ds 0) (cat pad "xabmab" run "y.") (fx+ p 6) -1 (fx+ n 7))
+              (kernel-ok? (at ds 2) (cat pad "abmab" run "9") (fx+ p 5) (fx+ p 5) (fx+ n 6))
+              (kernel-ok? (at ds 3) (cat pad run "9") 0 p (fx+ n 1))
+              (kernel-ok? (at ds 4) (cat pad "ab1ab1" run "2ab3!") 0 p (fx+ n 11))
+              (kernel-ok? (at ds 5) (cat pad "x" (th/rep "abc" l) "y.") 0 p (fx+ (fx+ p 2) (fx* 3 l)))
+              (kernel-ok? (at ds 6) (cat pad "xa" run ".") 0 p (fx+ n 1))
+              (kernel-ok? (at ds 7) (cat pad "a" run "9") 0 (fx+ p 1) (fx+ n 2))
+              (kernel-runs-ok? ds p (fx+ l 1)))))))
+
+;; Runs of l bytes that stay in one DFA state, 300 to 331 bytes into the subject (the walks look for runs once every 32
+;; bytes): plain in both directions, accepting forwards and accepting backwards, each also with one foreign byte at
+;; offset i of the run.
+(def- stay-run-ok? ((res (vec rx/Regex)) (l i64) (i i64)) -> bool
+  (let* ((p (fx+ 300 (fxand (fx* 7 (fx+ l i)) 31))) (pad (th/rep "." p)) (run (th/rep "abm" (fx+ (fx/ l 3) 1)))
+         (r1 (sub run 0 l)) (cut (cat (sub r1 0 i) "1" (sub r1 i l))) (end (fx+ p (fx+ l 2))))
+    (and (span-ok? (at res 0) (cat pad "x" r1 "y.") p end)
+         (span-ok? (at res 0) (cat pad "x" cut "y.") -1 -1)
+         (span-ok? (at res 1) (cat pad "x" r1 "z.") p end)
+         (span-ok? (at res 1) (cat pad "x" cut "y.") -1 -1)
+         (span-ok? (at res 2) (cat pad "x" r1 "1") p (fx- end 1))
+         (span-ok? (at res 2) (cat pad "x" cut "a") (if (fx= i 0) -1 p) (fx+ p (fx+ i 1)))
+         (span-ok? (at res 3) (cat pad r1 "9") (if (fx= l 0) -1 p) (fx+ p (fx+ l 1)))
+         (span-ok? (at res 3) (cat pad cut "9") (if (fx= i l) -1 (fx+ p (fx+ i 1))) (fx+ p (fx+ l 2))))))
+
+;; stay-run-ok? for every run length l..hi with the foreign byte at every offset.
+(def- stay-runs-ok? ((res (vec rx/Regex)) (l i64) (i i64) (hi i64)) -> bool
+  (cond
+    ((fx> l hi) t)
+    ((fx> i l) (stay-runs-ok? res (fx+ l 1) 0 hi))
+    (t (and (stay-run-ok? res l i) (stay-runs-ok? res l (fx+ i 1) hi)))))
+
+;; A run of l bytes after k short runs, which move it against the offsets the walks look for runs at, then more short runs.
+(def- mixed-runs-ok? ((re rx/Regex) (k i64) (l i64) (hi i64)) -> bool
+  (or (fx> l hi)
+      (let* ((s (cat (th/rep "ab1" k) (th/rep "k" l) "2" (th/rep "abc3" 5))) (n (len s)) (pad (th/rep "." 260)))
+        (and (rx/regex-full-match-p re (cat s "!")) (not (rx/regex-full-match-p re (cat s "?")))
+             (span-ok? re (cat pad s "!") (if (fx= l 0) (fx+ 261 (fx* 3 k)) 260) (fx+ 261 n))
+             (span-ok? re (cat pad s "?") -1 -1)
+             (mixed-runs-ok? re k (fx+ l 1) hi)))))
+
+;; Walks over long and short runs of one state give the spans a byte-by-byte walk gives, at every length around the
+;; blocks of 4 and 6 and the 16 and 32 bytes between two looks for a run.
+(def- t-dfa-walks ((tl th/Tally)) -> th/Tally
+  (let ((res (vec (re "x[a-m]*y") (re "x[a-z]*[yz]") (re "x[a-m]+") (re "[a-m]+9"))) (mixed (re "(?:[a-m]+[0-9])+!")))
+    (->> tl
+      (th/ckb "stay runs 1..72 with a foreign byte at every offset" (stay-runs-ok? res 1 0 72))
+      (th/ckb "stay runs 100..104" (stay-runs-ok? res 100 97 101))
+      (th/ckb "long run after 1 short run" (mixed-runs-ok? mixed 1 1 70))
+      (th/ckb "long run after 90 short runs" (mixed-runs-ok? mixed 90 1 70))
+      (th/ckb "long run after 700 short runs" (mixed-runs-ok? mixed 700 60 68))
+      (th/ckb "runs at every offset in both directions" (kernel-runs-ok? (vec (dfa-pat "x[a-m]*y") (dfa-pat "x[a-m]+")
+          (dfa-pat "[a-m]+[0-9]") (dfa-pat "[a-m]+?[0-9]") (dfa-pat "(?:[a-m]+[0-9])+!") (dfa-pat "x(?:abc)*y")
+          (dfa-pat "x[a-m]+\\B") (dfa-pat "\\B[a-m]+9")) 0 1))
+      (th/ck "acceptance kept over a long failed attempt" "300,301|358,359"
+          (fa "x(?:[a-m0-9]{60}y)?" (cat (th/rep "." 300) (th/rep (cat "x" (th/rep "a1b2" 14) ".") 2))))
+      (th/ck "accepting run to the end of the text" "300,340" (fg "x[a-m]+" (cat (th/rep "." 300) "x" (th/rep "a" 39))))
+      (th/ck "run back to offset 0" "0,301" (fg "[a-m]*9" (cat (th/rep "b" 300) "9" (th/rep "." 9))))
+      (th/ck "line start after a newline no set names" "302,303" (fg "(?m)^a" (cat (th/rep "." 300) "a\na")))
+      (th/ck "runs before a final newline" "0,300" (fg "[a-m]+$" (cat (th/rep "c" 300) "\n"))))))
+
+;; True when byte b lies in one of the byte ranges lo0 hi0 lo1 hi1 ..
+(def- in-ranges? ((rs (list i64)) (b i64)) -> bool
+  (and (pairp rs) (or (and (fx>= b (car rs)) (fx<= b (cadr rs))) (in-ranges? (cdr (cdr rs)) b))))
+
+;; \xHH escape of byte b.
+(def- hex-esc ((b i64)) -> str
+  (let ((h "0123456789abcdef"))
+    (cat "\\x" (bytes-byte (byte h (fxshr b 4))) (bytes-byte (byte h (fxand b 15))))))
+
+;; Class body of the byte ranges rs.
+(def- ranges-body ((rs (list i64)) (out str)) -> str
+  (if (null rs) out
+    (ranges-body (cdr (cdr rs)) (cat out (hex-esc (car rs)) (if (fx= (car rs) (cadr rs)) "" (cat "-" (hex-esc (cadr rs))))))))
+
+;; For every byte from b on, a long subject ending in it matches the class and not its complement exactly when the
+;; byte is in rs (the DFA's byte classes), and so does a one-byte subject (the class table).
+(def- class-bytes-ok? ((yes rx/Regex) (no rx/Regex) (rs (list i64)) (b i64)) -> bool
+  (or (fx> b 255)
+      (let* ((c (bytes-byte b)) (long (cat (th/rep "k" 300) c)) (want (in-ranges? rs b)))
+        (and (eq (rx/regex-full-match-p yes long) want) (not (eq (rx/regex-full-match-p no long) want))
+             (eq (rx/regex-full-match-p yes c) want) (not (eq (rx/regex-full-match-p no c) want))
+             (class-bytes-ok? yes no rs (fx+ b 1))))))
+
+;; For every byte from b on after 300 word bytes, \b before it holds exactly for the bytes that are not word bytes.
+(def- word-bytes-ok? ((yes rx/Regex) (no rx/Regex) (b i64)) -> bool
+  (or (fx> b 255)
+      (let ((s (cat (th/rep "k" 300) (bytes-byte b))) (word (in-ranges? (list 48 57 65 90 95 95 97 122) b)))
+        (and (eq (rx/regex-full-match-p yes s) (not word)) (eq (rx/regex-full-match-p no s) word)
+             (word-bytes-ok? yes no (fx+ b 1))))))
+
+;; Class i of a pattern of many classes: a range of 5 bytes and one more byte, negated when i is odd.
+(def- many-body ((i i64)) -> str
+  (cat (if (fx= (fxand i 1) 1) "[^" "[") (ranges-body (list (fx+ 1 i) (fx+ 5 i) (fx+ 100 i) (fx+ 100 i)) "") "]"))
+
+;; Bytes i..n-1 of a subject that matches the classes many-body gives, with byte c at offset k.
+(def- many-text ((i i64) (n i64) (k i64) (c i64) (out !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str out)
+    (many-text (fx+ i 1) n k c (strbuf-push-byte! out (cond ((fx= i k) c) ((fx= (fxand i 1) 1) 255) (t (fx+ i 3)))))))
+
+;; Classes i..n-1 of many-body, one after the other.
+(def- many-pat ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (string-join (reverse acc) "") (many-pat (fx+ i 1) n (cons (many-body i) acc))))
+
+;; End of the first match a forward DFA search of s finds, or -1.
+(def- dfa-end ((d dfa/Dfa) (s str)) -> i64
+  (let* ((b0 (dfa/dfa-base)) ((m0 !i32-vec) (dfa/dfa-setup d (i32-vec-make (fx+ b0 (dfa/dfa-words d)) 0) b0 nil))
+         ((m1 !i32-vec) (dfa/dfa-find d s m0 0 nil)))
+    (at m1 33)))
+
+;; Offsets from class k of many-body to the bytes on and next to its edges (-1 for byte 255).
+(def- edge-bytes () -> (list i64)
+  (list 0 1 3 5 6 99 100 101 -1))
+
+;; For classes k..n-1 of a pattern of n classes, the bytes cs (see edge-bytes) match at offset k exactly when class k
+;; holds them. The DFA has to tell the bytes of all n classes apart at once.
+(def- many-classes-ok? ((d dfa/Dfa) (n i64) (k i64) (cs (list i64))) -> bool
+  (or (fx>= k n)
+      (let* ((c (if (fx< (car cs) 0) 255 (fx+ k (car cs)))) (neg (fx= (fxand k 1) 1))
+             (in (in-ranges? (list (fx+ 1 k) (fx+ 5 k) (fx+ 100 k) (fx+ 100 k)) c)))
+        (and (eq (fx>= (dfa-end d (many-text 0 n k c (strbuf-new 128))) 0) (if neg (not in) in))
+             (if (cdr cs) (many-classes-ok? d n k (cdr cs)) (many-classes-ok? d n (fx+ k 1) (edge-bytes)))))))
+
+;; class-bytes-ok? for the ranges rs next to literals and a second class, which cut the same byte range elsewhere.
+(def- class-ok? ((rs (list i64))) -> bool
+  (let ((body (ranges-body rs "")))
+    (class-bytes-ok? (re (cat "k*(?:[" body "]|\\x20\\xff\\x00[\\x1e-\\x41]Q)")) (re (cat "k*[^" body "]")) rs 0)))
+
+;; Byte classes of sets whose edges fall on and next to the 32-byte words they are computed in.
+(def- t-byte-classes ((tl th/Tally)) -> th/Tally
+  (->> tl
+    (th/ckb "class at word edges" (class-ok? (list 0 0 31 32 63 63 64 64 95 96 127 128 159 160 223 224 255 255)))
+    (th/ckb "class of whole words" (class-ok? (list 32 63 96 127 192 255)))
+    (th/ckb "class over several words" (class-ok? (list 1 30 33 94 97 254)))
+    (th/ckb "class of single bytes" (class-ok? (list 2 2 4 4 6 6 8 8 107 107 200 200 202 202)))
+    (th/ckb "empty-complement class" (class-ok? (list 0 255)))
+    (th/ckb "7 classes at once" (many-classes-ok? (dfa-pat (many-pat 0 7 nil)) 7 0 (edge-bytes)))
+    (th/ckb "120 classes at once" (many-classes-ok? (dfa-pat (many-pat 0 120 nil)) 120 0 (edge-bytes)))
+    (th/ckb "literals at word edges" (class-bytes-ok? (re "k*(?:\\x1f|\\x3f|\\x5f|\\x9f|\\xff|k)") (re "k*[^\\x1f\\x3f\\x5f\\x9f\\xffk]")
+                                       (list 31 31 63 63 95 95 107 107 159 159 255 255) 0))
+    (th/ckb "word boundary at every byte" (word-bytes-ok? (re "k*\\b(?s:.)") (re "k*\\B(?s:.)") 0))
+    (th/ck "classes that differ in one high byte" "300,303 -"
+        (let ((p "[ab\\xe0][ab\\xe1][ab\\xe0]") (at300 (lambda ((x i64) (y i64)) -> str
+                                                    (cat (th/rep "." 300) (bytes-byte x) (bytes-byte y) (bytes-byte x)))))
+          (cat (ft-span p (funcall at300 224 225)) " " (ft-span p (funcall at300 225 224)))))
+    (th/ck "separated classes that differ in one high byte" "300,303 -"
+        (let ((p "[ab\\xe0][cd][ab\\xe1]") (at300 (lambda ((x i64) (y i64)) -> str
+                                                   (cat (th/rep "." 300) (bytes-byte x) "c" (bytes-byte y)))))
+          (cat (ft-span p (funcall at300 224 225)) " " (ft-span p (funcall at300 225 224)))))
+    (th/ck "case folding reaches only letters" "0,300 300,306"
+        (string-join (list (ft-span "(?i)k+" (th/rep "Kk" 150)) (ft-span "(?i)[@-c]{6}" (cat (th/rep "9" 300) "@aBc[`"))) " "))
+    (th/ckb "case folding leaves neighbours" (and (not (mp "(?i)[a-z]" (cat (th/rep "9" 300) "@[`{")))
+                                                  (not (mp "(?i)[@A]" (cat (th/rep "9" 300) "`[{")))
+                                                  (not (mp "(?i)[\\[z]" (cat (th/rep "9" 300) "{@`")))))))
+
+;; "start,end" of the first match of p in s, or "-".
+(def- ft-span ((p str) (s str)) -> str
+  (let ((m (rx/regex-find (re p) s))) (if m (span m 0) "-")))
+
+;; True when patterns a and b compile to the same forward code and, if both, the same reversed code.
+(def- same-code? ((a str) (b str) (both bool)) -> bool
+  (let ((x (syn a)) (y (syn b)))
+    (and (equal (sx/prog-code (sx/compiled-fwd x)) (sx/prog-code (sx/compiled-fwd y)))
+         (or (not both) (equal (sx/prog-code (sx/compiled-rev x)) (sx/prog-code (sx/compiled-rev y)))))))
+
+;; A counted repeat of body x (never empty) compiles to the code of its copies written out, required and optional.
+(def- repeat-ok? ((x str)) -> bool
+  (let ((g (cat "(?:" x ")")))
+    (and (same-code? (cat g "{5}") (th/rep g 5) t)
+         (same-code? (cat "(?:" g "{4}|y){3}") (th/rep (cat "(?:" (th/rep g 4) "|y)") 3) t)
+         (same-code? (cat g "{3,}") (cat (th/rep g 2) g "+") nil)
+         (same-code? (cat g "{2,5}") (cat g g "(?:" g "(?:" g g "?)?)?") nil)
+         (same-code? (cat g "{0,3}?") (cat "(?:" g "(?:" g g "??)??)??") nil))))
+
+;; Full matches of (a|b)*a(a|b){6} against the prefixes of s of n to hi bytes, which end in every state of a cache that
+;; has grown twice, hold exactly when the seventh byte from the end is an a.
+(def- grown-states-ok? ((re rx/Regex) (s str) (n i64) (hi i64)) -> bool
+  (or (fx> n hi)
+      (and (eq (rx/regex-full-match-p re (sub s 0 n)) (fx= (byte s (fx- n 7)) 97)) (grown-states-ok? re s (fx+ n 1) hi))))
+
+;; Block-copied repeats and DFA caches that outgrow their first state, key and index areas.
+(def- t-repeat-code ((tl th/Tally)) -> th/Tally
+  (let* ((unit "(?:[a-z]{3}-[0-9]{2}-)") (long (re (cat unit "{60}[a-z]+ *"))) (hit (cat (th/rep "abc-12-" 60) "xyz"))
+         (keys (re "[ab]{0,300}c")))
+    (->> tl
+      (th/ckb "repeat of a byte" (repeat-ok? "a"))
+      (th/ckb "repeat of a class" (repeat-ok? "[a-c]"))
+      (th/ckb "repeat of alternatives" (repeat-ok? "a|bc|[d-f]+|g{2,3}"))
+      (th/ckb "repeat of loops" (repeat-ok? "ab*c+?(?:de|f)*g"))
+      (th/ckb "repeat of a nullable body" (same-code? "(?:a*b?){5}" (th/rep "(?:a*b?)" 5) t))
+      (th/ckb "repeat inside a nullable loop" (same-code? "(?:(?:a*){3}b?)*" "(?:(?:a*)(?:a*)(?:a*)b?)*" t))
+      (th/ck "nullable repeat span" "0,3" (fg "(?:a*b?){4}" "aab"))
+      (th/ck "nullable optional repeat groups" "0,4 2,4" (fg "(a*b?){0,3}?$" "abab"))
+      (th/ckb "states up to the limit" (equal (err-of "(?:ab){498}c") "ok"))
+      (th/ckb "states past the limit" (not (equal (err-of "(?:ab){498}cd") "ok")))
+      (th/ckb "grown cache states" (grown-states-ok? (re "(a|b)*a(a|b){6}") (ab-string 1400 11 nil) 400 1400))
+      (th/ckb "grown cache full match" (rx/regex-full-match-p long hit))
+      (th/ckb "grown cache full miss" (not (rx/regex-full-match-p long (cat (sub hit 0 417) "x" (sub hit 418 (len hit))))))
+      (th/ck "grown cache span" "8,431" (span (must-find long (cat "....... " hit) 7) 0))
+      (th/ck "long keys span" "300,601" (span (must-find keys (cat (th/rep "d" 300) (th/rep "ab" 150) "c") 0) 0))
+      (th/ckb "long keys miss" (not (rx/regex-match-p keys (cat (th/rep "ab" 400) "d")))))))
+
+;; First match of re in s, whose start must be past offset lo (raises otherwise).
+(def- must-find ((re rx/Regex) (s str) (lo i64)) -> rx/RegexMatch
+  (let ((m (rx/regex-find re s)))
+    (if (and m (fx> (rx/regexmatch-end m) lo)) m (error "regex_test: expected a match"))))
+
+;; "states/cap words/size clears" of the DFA cache after a forward search of the first n bytes of s for p.
+(def- cache-row ((p str) (s str) (n i64)) -> str
+  (let* ((d (dfa-pat p)) (b0 (dfa/dfa-base))
+         ((m0 !i32-vec) (dfa/dfa-setup d (i32-vec-make (fx+ b0 (dfa/dfa-words d)) 0) b0 nil))
+         ((m1 !i32-vec) (dfa/dfa-find d (sub s 0 n) m0 0 nil)))
+    (cat (str (at m1 16)) "/" (str (at m1 17)) " " (str (at m1 18)) "/" (str (at m1 19)) " " (str (at m1 34)))))
+
+;; The cache fills, grows and is cleared at the same byte as before its regions were reordered, both when the 2048
+;; states run out and when the key words do.
+(def- t-cache-limits ((tl th/Tally)) -> th/Tally
+  (let* ((s (ab-string 3000 7 nil)) (states "[ab]*a[ab]{13}") (words "[ab]*a[ab]{400}"))
+    (->> tl
+      (th/ck "cache before the state cap" "2048/2048 20379/24576 0" (cache-row states s 2159))
+      (th/ck "cache after the state cap" "1/2048 9/24576 1" (cache-row states s 2160))
+      (th/ck "cache before the key word cap" "1570/2048 278411/278528 0" (cache-row words s 1569))
+      (th/ck "cache after the key word cap" "1/2048 210/278528 1" (cache-row words s 1570))
+      (th/ck "cache with leaves reached twice" "25/32 544/1088 0" (cache-row "(?:(?:a|[ab])[ab]){12}c?" s 600)))))
+
+;; "v0,v1,.." of a fixed-capture table.
+(def- caps-str ((v i64-vec) (i i64) (acc (list str))) -> str
+  (if (fx>= i (len v)) (string-join (reverse acc) ",") (caps-str v (fx+ i 1) (cons (str (at v i)) acc))))
+
+;; Members of the prefix table t from byte b on, as text.
+(def- table-text ((t str) (b i64) (out !strbuf)) -> str
+  (if (fx>= b (len t)) (strbuf-to-str out)
+    (table-text t (fx+ b 1) (if (fx= (byte t b) 1) (strbuf-push-byte! out b) out))))
+
+;; Capture offsets fixed from either end around unbounded items, and the bytes a prefix-walking prefilter may cross.
+(def- t-analysis ((tl th/Tally)) -> th/Tally
+  (let ((caps (lambda ((p str)) -> str (caps-str (sx/compiled-fixed-caps (syn p)) 0 nil)))
+        (pre (lambda ((p str)) -> str (table-text (sx/pfspec-pre (sx/compiled-pf (syn p))) 0 (strbuf-new 64)))))
+    (->> tl
+      (th/ck "caps fixed length" "0,1,1,3,4,5" (funcall caps "(a)(bc)d(e)"))
+      (th/ck "caps around one unbounded item" "0,1,-5,-3,-3,-2" (funcall caps "(a)b+(cd)(e)"))
+      (th/ck "caps between two unbounded items" "0,1,-1,-1,-3,-2" (funcall caps "(a)b+(c)d*(e)"))
+      (th/ck "caps of an unbounded group" "0,1,1,-3,-3,-2" (funcall caps "(a)(b+)(c)"))
+      (th/ck "caps after a bounded range" "0,1,-3,-2" (funcall caps "(a)b?(c)"))
+      (th/ck "caps none fixed" "" (funcall caps "a*(b)c*"))
+      (th/ck "caps spans on a long subject" "300,306 300,301 304,305 305,306"
+          (fg "(a)b+(c)(e)" (cat (th/rep "." 300) "abbbce.")))
+      (th/ck "one-pass captures with three part-fixed groups" "300,310 300,301 301,304 307,310"
+          (fg "(k)([0-9]+)x*([a-c]+)" (cat (th/rep "." 300) "k123xxxabc.")))
+      (th/ck "prefix bytes of a loose literal" "abcdefq" (funcall pre "[a-c]+q[d-f]*zz[0-9]"))
+      (th/ck "prefix bytes after two loose literals" "abq" (funcall pre "[ab]*q{70,}zz"))
+      (th/ck "loose literal span" "300,309" (fg "[a-c]+q[d-f]*zz[0-9]" (cat (th/rep "." 300) "abqdefzz7."))))))
+
 ;; Erases a static type for forged-struct copy regressions without allocating.
 (def- (re-as-any a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
 
@@ -756,7 +1049,11 @@
          (th/ck "forged regex find-at safe" "nil" (str (rx/regex-find-at frx "aaa" 0)))
          (th/ck "forged regex find-all safe" "0" (str (length (rx/regex-find-all frx "aaa"))))
          (th/ck "forged regex replace safe" "aaa" (rx/regex-replace frx "aaa" "b"))
-         (th/ck "forged regex split safe" "1" (str (length (rx/regex-split frx "aaa")))))))))
+         (th/ck "forged regex split safe" "1" (str (length (rx/regex-split frx "aaa"))))
+         (th/ck "forged DFA size leaves memory alone" "0"
+             (let* (((d dfa/Dfa) (re-vput (dfa-pat "a+") 23 8)) (b0 (dfa/dfa-base))
+                    ((m !i32-vec) (dfa/dfa-setup d (i32-vec-make (fx+ b0 8) 0) b0 nil)))
+               (str (at m 22)))))))))
 
 ;; Pins P24 fast paths: ts5 RFC-3339 scan + colon-dense miss skip, u13-4 IPv4 chain, and 6-byte emit3! replace.
 (def- t-p24-fastpaths ((tl th/Tally)) -> th/Tally
@@ -800,6 +1097,11 @@
               (t-review-fallbacks)
               (t-wide-scans)
               (t-dfa-hostile)
+              (t-dfa-walks)
+              (t-byte-classes)
+              (t-repeat-code)
+              (t-cache-limits)
+              (t-analysis)
               (t-forged-regex)
               (t-p24-fastpaths))))
     (if (null (th/tally-fails tl))

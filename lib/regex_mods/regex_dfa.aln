@@ -32,92 +32,96 @@
   ;; ---------------------------------------------------------------------------
   ;; Byte classes
   ;; ---------------------------------------------------------------------------
-  ;; The class vector holds the class of each byte (0..255), the class count at 256, a renumbering scratch area at
-  ;; 257..768, seen-byte flags at 769..1024 and seen-table flags from 1025.
+  ;; Bytes that no set of the program tells apart form one class. The bytes are first cut into intervals that every
+  ;; set holds or excludes whole (a few dozen for most patterns), and each set then splits classes of intervals, not of
+  ;; bytes. Literal bytes and cuts (the bytes an interval starts at) are 256-bit sets like the class sets themselves.
+  ;; The work vector holds the class of the interval starting at byte b in word b, the finished intervals from 256 (first
+  ;; byte + 512 * class, ended by 256), their count at 513, the next class number at 514 and, from 515, the class each
+  ;; class was last split or renumbered into.
 
-  ;; True when byte b is in the set of a refinement: kind 0 the class table at off of ctab, 1 the byte off, 2 words.
-  (def- in-set ((kind i64) (ctab str) (off i64) (b i64)) -> bool
+  ;; Adds the byte of every BYTE instruction from pc on to lits: each literal gets an interval and a class of its own.
+  ;; Word 8 becomes 1 when the program has an assertion.
+  (def- mark-bytes ((lits !i64-vec) (code i64-vec) (pc i64) (m i64)) -> !i64-vec
+    (if (fx>= pc m) lits
+      (let* ((o (fx* 3 pc)) (op (at code o)))
+        (mark-bytes (cond ((fx= op 0) (sx/set-add lits (at code (fx+ o 1)))) ((fx= op 6) (put lits 8 1)) (t lits))
+                    code (fx+ pc 1) m))))
+
+  ;; @opt-hot Cuts where membership in st changes and, with lit = -1, before and after every member; last is the membership
+  ;; of the byte before word w.
+  (def- cut-set ((cuts !i64-vec) (st i64-vec) (w i64) (last i64) (lit i64)) -> !i64-vec
+    (if (fx>= w (len cuts)) cuts
+      (let* ((v (at st w)) (x (fxand (fxxor v (fxor (fxshl v 1) last)) 4294967295)) (old (at cuts w)))
+        (cut-set (put cuts w (fxor old (fxor x (fxand v lit)))) st (fx+ w 1) (fxshr v 31) lit))))
+
+  ;; Cuts for every set of sets.
+  (def- cut-sets ((cuts !i64-vec) (sets (list i64-vec))) -> !i64-vec
+    (if (null sets) cuts (cut-sets (cut-set cuts (car sets) 0 0 0) (cdr sets))))
+
+  ;; @opt-hot Moves every interval inside st (outside it when flip is all ones) to a new class shared with the others that
+  ;; leave its class: the starts left in v, bits of word w, then the later words. Classes from base on are new in this pass.
+  (def- split-class ((cv !i32-vec) (cuts i64-vec) (st i64-vec) (flip i64) (w i64) (v i64) (base i64) (next i64))
+    -> !i32-vec
     (cond
-      ((fx= kind 0) (fx= (byte ctab (fx+ off b)) 1))
-      ((fx= kind 1) (fx= b off))
-      (t (_cu/ds-char-ok? b))))
+      ((fx> v 0)
+       (let* ((b (fx+ (fxshl w 5) (i64-ctz v))) (k (fx+ 515 (i32-vec-ref cv b))) (to (i32-vec-ref cv k)) (v1 (fxand v (fx- v 1))))
+         (if (fx>= to base)
+           (split-class (put cv b to) cuts st flip w v1 base next)
+           (split-class (put (put cv b next) k next) cuts st flip w v1 base (fx+ next 1)))))
+      ((fx>= w 7) (put cv 514 next))
+      (t (let ((w1 (fx+ w 1)))
+           (split-class cv cuts st flip w1 (fxand (at cuts w1) (fxxor (at st w1) flip)) base next)))))
 
-  ;; Clears only the active renumbering scratch range [i, end) (2 * ncls words instead of all 512).
-  (def- scratch-reset ((cv !i64-vec) (i i64) (end i64)) -> !i64-vec
-    (if (fx>= i end) cv (scratch-reset (put cv i -1) (fx+ i 1) end)))
-
-  ;; Splits every class at byte b and above into its members inside and outside one set, numbering the new classes
-  ;; in order of their smallest byte; next is the next new class number.
-  (def- refine-loop ((cv !i64-vec) (kind i64) (ctab str) (off i64) (b i64) (next i64)) -> !i64-vec
-    (if (fx> b 255)
-      (put cv 256 next)
-      (let* ((key (fx+ 257 (fx+ (fx* 2 (at cv b)) (if (in-set kind ctab off b) 1 0))))
-             (id (at cv key)))
-        (if (fx>= id 0)
-          (refine-loop (put cv b id) kind ctab off (fx+ b 1) next)
-          (refine-loop (put (put cv key next) b next) kind ctab off (fx+ b 1) (fx+ next 1))))))
-
-  ;; Classes refined by one set, resetting only the 2 * ncls scratch entries that refine-loop can index.
-  (def- refine ((cv !i64-vec) (kind i64) (ctab str) (off i64)) -> !i64-vec
-    (let ((ncls (at cv 256)))
-      (refine-loop (scratch-reset cv 257 (fx+ 257 (fx* 2 ncls))) kind ctab off 0 0)))
-
-  ;; @opt-hot Splits all marked single-byte literals (cv[769+b] == 1) into singleton classes and compacts classes in one O(256) pass.
-  (def- compact-singles ((cv !i64-vec) (b i64) (next i64)) -> !i64-vec
+  ;; @opt-hot Numbers the classes in order of their smallest byte, giving each literal interval a class of its own, and
+  ;; lists the intervals: n are done, then come the starts left in v, bits of word w, then the later words.
+  (def- renumber ((cv !i32-vec) (cuts i64-vec) (lits i64-vec) (w i64) (v i64) (n i64) (next i64)) -> !i32-vec
     (cond
-      ((fx> b 255) (put cv 256 next))
-      ((fx= (at cv (fx+ 769 b)) 1)
-       (compact-singles (put cv b next) (fx+ b 1) (fx+ next 1)))
-      (t
-       (let* ((key (fx+ 257 (at cv b)))
-              (id (at cv key)))
-         (if (fx>= id 0)
-           (compact-singles (put cv b id) (fx+ b 1) next)
-           (compact-singles (put (put cv key next) b next) (fx+ b 1) (fx+ next 1)))))))
+      ((fx> v 0)
+       (let* ((v1 (fxand v (fx- v 1))) (b (fx+ (fxshl w 5) (i64-ctz v))) (k (fx+ 515 (i32-vec-ref cv b)))
+              (lit (fx> (fxand (at lits w) (fx- v v1)) 0)) (to (if lit -1 (i32-vec-ref cv k))) (c (if (fx< to 0) next to))
+              ((m1 !i32-vec) (put (put cv b c) (fx+ 256 n) (fxor b (fxshl c 9)))))
+         (renumber (if lit m1 (put m1 k c)) cuts lits w v1 (fx+ n 1) (if (fx< to 0) (fx+ next 1) next))))
+      ((fx>= w 7) (put (put (put cv (fx+ 256 n) 256) 513 n) 514 next))
+      (t (let ((w1 (fx+ w 1))) (renumber cv cuts lits w1 (at cuts w1) n next)))))
 
-  ;; Refines classes by each distinct class table (op 1) immediately, and records every literal byte (op 0) for a
-  ;; single O(256) compaction pass instead of running a full 256-byte refinement per literal byte.
-  (def- refine-prog ((cv !i64-vec) (code i64-vec) (ctab str) (pc i64) (m i64) (has-byte bool)) -> !i64-vec
-    (if (fx>= pc m)
-      (if has-byte
-        (let ((ncls (at cv 256)))
-          (compact-singles (scratch-reset cv 257 (fx+ 257 ncls)) 0 0))
-        cv)
-      (let* ((o (fx* 3 pc))
-             (op (at code o))
-             (a (at code (fx+ o 1))))
-        (cond
-          ((fx= op 0)
-           (refine-prog (put cv (fx+ 769 a) 1) code ctab (fx+ pc 1) m t))
-          ((and (fx= op 1) (fx= (at cv (fx+ 1025 (fxshr a 8))) 0))
-           (refine-prog (refine (put cv (fx+ 1025 (fxshr a 8)) 1) 0 ctab a) code ctab (fx+ pc 1) m has-byte))
-          (t (refine-prog cv code ctab (fx+ pc 1) m has-byte))))))
+  ;; Splits the classes by every set of sets, then renumbers them, also whenever another pass could run out of class
+  ;; numbers. A set that holds byte 255, as negated classes do, splits like its complement but has more to move.
+  (def- split-classes ((cv !i32-vec) (cuts i64-vec) (lits i64-vec) (sets (list i64-vec))) -> !i32-vec
+    (let ((next (at cv 514)))
+      (cond
+        ((or (null sets) (fx> next 256))
+         (let (((c1 !i32-vec) (renumber (dfa-fill cv 515 (fx+ 515 next) -1) cuts lits -1 0 0 0)))
+           (if (null sets) c1 (split-classes c1 cuts lits sets))))
+        (t (let* ((st (car sets)) (flip (if (fx> (at st 7) 2147483647) 4294967295 0)))
+             (split-classes (split-class cv cuts st flip -1 0 next next) cuts lits (cdr sets)))))))
 
-  ;; Byte classes of a program: splits by newline and word-bytes only when assertions exist (no-assert avoids unused
-  ;; context classes and shrinks every transition table row).
-  (def- classes ((code i64-vec) (ctab str) (m i64) (no-assert bool)) -> !i64-vec
-    (let* (((cv0 !i64-vec) (i64-vec-make (fx+ 1025 (fx+ (fxshr (len ctab) 8) 1)) 0))
-           ((cv1 !i64-vec) (put cv0 256 1))
-           ((cv2 !i64-vec) (if no-assert cv1 (refine (refine cv1 1 ctab 10) 2 ctab 0))))
-      (refine-prog cv2 code ctab 0 m nil)))
+  ;; Classes of the intervals that the literals lits and the class sets of a program cut.
+  (def- classes ((lits i64-vec) (sets (list i64-vec))) -> !i32-vec
+    (let ((cuts (let ((cs (cut-sets (cut-set (i64-vec-make 8 0) lits 0 1 -1) sets))) cs)))
+      (split-classes (put (i32-vec-make 1027 0) 514 1) cuts lits sets)))
 
-  ;; The class of each byte as a 256-byte string (4 bytes per step).
-  (def- cls-string ((cv &i64-vec) (b i64) (out !strbuf)) -> str
-    (if (fx> b 255)
-      (strbuf-to-str out)
-      (cls-string cv (fx+ b 4)
-                  (strbuf-push-u32! out (fxor (at cv b)
-                                              (fxor (fxshl (at cv (fx+ b 1)) 8)
-                                                    (fxor (fxshl (at cv (fx+ b 2)) 16)
-                                                          (fxshl (at cv (fx+ b 3)) 24))))))))
-
-  ;; Representative bytes of the classes: the smallest member of each, in class order (stopping as soon as next == nbc),
-  ;; then a newline for the final-newline symbol and 0 for the edge symbol.
-  (def- rep-string ((bcls str) (b i64) (next i64) (nbc i64) (out !strbuf)) -> str
+  ;; Appends k copies of byte c.
+  (def- push-run ((out !strbuf) (c i64) (k i64)) -> !strbuf
     (cond
-      ((or (fx>= next nbc) (fx> b 255)) (strbuf-to-str (strbuf-push-u16! out 10)))
-      ((fx= (byte bcls b) next) (rep-string bcls (fx+ b 1) (fx+ next 1) nbc (strbuf-push-byte! out b)))
-      (t (rep-string bcls (fx+ b 1) next nbc out))))
+      ((fx>= k 8) (push-run (strbuf-push-u64! out (u64* c 72340172838076673)) c (fx- k 8)))
+      ((fx> k 0) (push-run (strbuf-push-byte! out c) c (fx- k 1)))
+      (t out)))
+
+  ;; The class of each byte as a 256-byte string, one run per interval from the one at i on.
+  (def- cls-string ((cv i32-vec) (i i64) (out !strbuf)) -> str
+    (let* ((iv (i32-vec-ref cv i)) (b (fxand iv 511)))
+      (if (fx> b 255)
+        (strbuf-to-str out)
+        (cls-string cv (fx+ i 1) (push-run out (fxshr iv 9) (fx- (fxand (i32-vec-ref cv (fx+ i 1)) 511) b))))))
+
+  ;; Representative bytes of the classes from next on: the smallest member of each, in class order, then a newline for
+  ;; the final-newline symbol and 0 for the edge symbol.
+  (def- rep-string ((cv i32-vec) (i i64) (next i64) (out !strbuf)) -> str
+    (let* ((iv (i32-vec-ref cv i)) (b (fxand iv 511)))
+      (cond
+        ((fx> b 255) (strbuf-to-str (strbuf-push-u16! out 10)))
+        ((fx= (fxshr iv 9) next) (rep-string cv (fx+ i 1) (fx+ next 1) (strbuf-push-byte! out b)))
+        (t (rep-string cv (fx+ i 1) next out)))))
 
   ;; Context class of each symbol: 1 newline, 2 word byte, 3 other byte, then 4 for the final newline and 0 for the
   ;; edge of the text.
@@ -142,11 +146,14 @@
     (let* ((fw (sx/compiled-fwd c))
            (rv (sx/compiled-rev c))
            (pf (sx/compiled-pf c))
-           (no-assert (not (has-assert-p (sx/prog-code fw) 0 (sx/prog-m fw))))
-           ((cv !i64-vec) (classes (sx/prog-code fw) (sx/prog-ctab fw) (sx/prog-m fw) no-assert))
-           (nbc (at cv 256))
-           (bcls (cls-string cv 0 (strbuf-new 256)))
-           (rep (rep-string bcls 0 0 nbc (strbuf-new (fx+ nbc 2))))
+           (sets (sx/compiled-sets c))
+           ((marks !i64-vec) (mark-bytes (i64-vec-make 9 0) (sx/prog-code fw) 0 (sx/prog-m fw)))
+           (no-assert (fx= (at marks 8) 0))
+           (lits (let ((ls (if no-assert marks (sx/set-add marks 10)))) ls))
+           (cv (let ((done (classes lits (if no-assert sets (cons (sx/word-set) sets))))) done))
+           (nbc (at cv 514))
+           (bcls (cls-string cv 256 (strbuf-new 256)))
+           (rep (rep-string cv 256 0 (strbuf-new (fx+ nbc 2))))
            (sctx (if no-assert "" (ctx-string rep 0 nbc (strbuf-new (fx+ nbc 2)))))
            (pf1 (sx/prog-pf1 fw))
            (fmask (cond
@@ -158,24 +165,23 @@
       (make-dfa (sx/prog-code fw) (sx/prog-ctab fw) (sx/prog-code rv) (sx/prog-ctab rv) bcls (fx+ nbc 2) rep sctx
                 (sx/pfspec-kind pf) (sx/pfspec-lit pf) (sx/pfspec-b1 pf) (sx/pfspec-min pf) (sx/pfspec-max pf)
                 (sx/pfspec-b2 pf) (sx/pfspec-d2 pf) (sx/pfspec-pre pf) (sx/prog-lit fw)
-                (sx/prog-anch fw) no-assert fmask (sx/compiled-fixed-caps c) mm
-                (fx+ (fixed-words mm) (grow-words 32 (asz0 mm) (fx+ nbc 2))))))
+                (sx/prog-anch fw) no-assert fmask (sx/compiled-fixed-caps c) mm (initial-words mm (fx+ nbc 2)))))
 
   ;; Placeholder DFA for pure-literal Regex values that execute directly on SIMD string-find without DFA tables.
-  ;; Its 404 words are fixed-words(0) plus grow-words(32, asz0(0), 2), the count dfa-words gave before caching.
   (def dfa-empty () -> Dfa
     (let ((ev (i64-vec-make 0 0)))
-      (make-dfa ev "" ev "" "" 2 "" "" 0 "" -1 0 0 -1 0 "" "" nil t 0 ev 0 404)))
+      (make-dfa ev "" ev "" "" 2 "" "" 0 "" -1 0 0 -1 0 "" "" nil t 0 ev 0 (initial-words 0 2))))
 
   ;; ---------------------------------------------------------------------------
   ;; Memory layout
   ;; ---------------------------------------------------------------------------
-  ;; The DFA lives in its caller's unique i64-vec: words 16..95 are its header and its regions start at the offset
+  ;; The DFA lives in its caller's unique i32-vec: words 16..95 are its header and its regions start at the offset
   ;; passed to dfa-setup: two stamp areas (the offset being left and the next one), the closure stack, the state
-  ;; under construction (its key), the open-addressing state index, per-state (key offset, key length), the key
-  ;; arena and the transition table (one row of nsym entries per state). A key is a header word (bit 0 reversed
-  ;; program, bit 1 full match, bit 2 no empty match, context class from bit 3) and the state's leaves in priority
-  ;; order, the restart mark last for an unanchored search. A table entry is -1 when unknown, the target row's
+  ;; under construction (its key), the transition table (one row of nsym entries per state), per-state (key offset, key
+  ;; length, key hash), the open-addressing state index and the key arena. The table comes first of the growable
+  ;; regions, so rows never move and cached entries stay valid when the cache grows. A key is a header word (bit 0
+  ;; reversed program, bit 1 full match, bit 2 no empty match, context class from bit 3) and the state's leaves in
+  ;; priority order, the restart mark last for an unanchored search. A table entry is -1 when unknown, the target row's
   ;; offset when plain, or -2 - (row * 8 + flags) when the transition accepts (1), dies (2) or enters an idle start
   ;; state the prefilter may skip (4).
 
@@ -212,7 +218,7 @@
   ;; Header word: offset of the state index.
   (def- h-hash () -> i64 26)
 
-  ;; Header word: offset of the per-state key offsets and lengths.
+  ;; Header word: offset of the per-state key offsets, lengths and hashes.
   (def- h-info () -> i64 27)
 
   ;; Header word: offset of the key arena.
@@ -241,6 +247,9 @@
 
   ;; Header word: index slot found by probe.
   (def- h-t2 () -> i64 38)
+
+  ;; Header word: symbols per table row.
+  (def- h-nsym () -> i64 89)
 
   ;; Header word: first word of the start-state cache (40 forward slots, then 5 reverse ones).
   (def- h-start () -> i64 40)
@@ -272,35 +281,40 @@
 
   ;; Words of the growable regions for cap states, asz arena words and nsym symbols.
   (def- grow-words ((cap i64) (asz i64) (nsym i64)) -> i64
-    (fx+ (fx* 6 cap) (fx+ asz (fx* cap nsym))))
+    (fx+ (fx* cap (fx+ nsym 7)) asz))
 
   ;; Initial key arena size for program size mm.
   (def- asz0 ((mm i64)) -> i64
     (fx* 32 (if (fx< mm 30) (fx+ mm 4) 34)))
 
+  ;; Words the DFA regions take initially for program size mm and nsym symbols.
+  (def- initial-words ((mm i64) (nsym i64)) -> i64
+    (fx+ (fixed-words mm) (grow-words 32 (asz0 mm) nsym)))
+
   ;; @opt-hot Sets words from i up to end of mem to v.
   (def dfa-fill ((mem !i32-vec) (i i64) (end i64) (v i64)) -> !i32-vec
     (if (fx>= i end) mem (dfa-fill (put mem i v) (fx+ i 1) end v)))
 
-  ;; Writes the offsets of the growable regions after fixed-end for cap states and asz arena words.
-  (def- set-grow-offsets ((mem !i32-vec) (fixed-end i64) (cap i64) (asz i64)) -> !i32-vec
+  ;; Writes the offsets of the growable regions after the table at tab for cap states, asz arena words and nsym symbols.
+  (def- set-grow-offsets ((mem !i32-vec) (tab i64) (cap i64) (asz i64) (nsym i64)) -> !i32-vec
     (let* ((hsz (fx* 4 cap))
-           (info (fx+ fixed-end hsz))
-           (arena (fx+ info (fx* 2 cap))))
-      (put (put (put (put (put (put (put mem (h-cap) cap) (h-asz) asz) (h-hsz) hsz) (h-hash) fixed-end) (h-info) info)
-                (h-arena) arena)
-           (h-tab) (fx+ arena asz))))
+           (info (fx+ tab (fx* cap nsym)))
+           (hash (fx+ info (fx* 3 cap))))
+      (put (put (put (put (put (put (put (put mem (h-cap) cap) (h-asz) asz) (h-hsz) hsz) (h-info) info) (h-hash) hash)
+                     (h-nsym) nsym)
+                (h-arena) (fx+ hash hsz))
+           (h-tab) tab)))
 
-  ;; Initializes the DFA header and regions of mem from offset base (no-op on undersized mem or invalid base).
+  ;; Initializes the DFA header and regions of mem from offset base (no-op on undersized mem or invalid base); the cache
+  ;; starts as a cleared one that counts no clears.
   (def dfa-setup ((d Dfa) (mem !i32-vec) (base i64) (pf bool)) -> !i32-vec
-    (let ((w (dfa-words d)) (ml (len mem)))
+    (let ((w (initial-words (dfa-mm d) (dfa-nsym d))) (ml (len mem)))
       (if (or (fx< base (dfa-base)) (fx< w 0) (fx< ml base) (fx> w (fx- ml base)))
         mem
         (let* ((mm (dfa-mm d))
                (st2 (fx+ base mm))
                (stk (fx+ st2 mm))
                (nw (fx+ stk (fx+ (fx* 3 mm) 16)))
-               (fixed-end (fx+ nw (fx+ mm 4)))
                ((m1 !i32-vec) (put (put (put (put (put (put (put (put (put (put mem (h-nst) 0) (h-aused) 0) (h-gen) 0)
                                                        (h-st1) base)
                                                   (h-st2) st2)
@@ -309,8 +323,9 @@
                                    (h-pf) (if pf 1 0))
                                    85 -1)
                                    86 -1))
-               ((m2 !i32-vec) (dfa-fill (set-grow-offsets m1 fixed-end 32 (asz0 mm)) (h-start) 85 (no-entry))))
-          (dfa-fill m2 fixed-end (fx+ fixed-end 128) -1)))))
+               ((m2 !i32-vec) (set-grow-offsets m1 (fx+ nw (fx+ mm 4)) 32 (asz0 mm) (dfa-nsym d)))
+               (hash (at m2 (h-hash))))
+          (dfa-fill (dfa-fill m2 (h-start) 85 (no-entry)) hash (fx+ hash 128) -1)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Cache: index, growth and clearing
@@ -323,19 +338,20 @@
       (let ((w (at mem i)))
         (key-hash mem (fx+ i 1) end (fxand (fx+ (fx* h 1000003) w) 1073741823)))))
 
-  ;; @opt-hot Sets h-t2 to the index slot holding the state whose key is the n words at k, or the empty slot where it
-  ;; belongs, probing from slot i (j < 0 inspects slot i; j >= 0 compares word j against stored key at ko; O(1) stack).
+  ;; @opt-hot Sets h-t2 to the index slot holding the state whose key is the n words at k with hash h-t1, or the empty
+  ;; slot where it belongs, probing from slot i (j < 0 inspects slot i; j >= 0 compares word j against the stored key at
+  ;; ko; O(1) stack).
   (def- probe ((mem !i32-vec) (k i64) (n i64) (i i64) (ko i64) (j i64)) -> !i32-vec
     (cond
       ((fx< j 0)
        (let ((id (at mem (fx+ (at mem (h-hash)) i))))
          (if (fx< id 0)
            (put mem (h-t2) i)
-           (let* ((io (fx+ (at mem (h-info)) (fx* 2 id)))
-                  (same-len (fx= (at mem (fx+ io 1)) n))
+           (let* ((io (fx+ (at mem (h-info)) (fx* 3 id)))
+                  (same (and (fx= (at mem (fx+ io 2)) (at mem (h-t1))) (fx= (at mem (fx+ io 1)) n)))
                   (ko1 (fx+ (at mem (h-arena)) (at mem io)))
                   (mask (fx- (at mem (h-hsz)) 1)))
-             (if same-len (probe mem k n i ko1 0) (probe mem k n (fxand (fx+ i 1) mask) 0 -1))))))
+             (if same (probe mem k n i ko1 0) (probe mem k n (fxand (fx+ i 1) mask) 0 -1))))))
       ((fx>= j n) (put mem (h-t2) i))
       ((fx= (at mem (fx+ k j)) (at mem (fx+ ko j))) (probe mem k n i ko (fx+ j 1)))
       (t (let ((mask (fx- (at mem (h-hsz)) 1)))
@@ -348,35 +364,23 @@
            (mask (fx- (at m1 (h-hsz)) 1)))
       (probe m1 k n (fxand h mask) 0 -1)))
 
-  ;; @opt-hot Re-enters states id..nst-1 into a fresh index.
+  ;; First empty slot at or after slot i of the index at hash (which always has one).
+  (def- empty-slot ((mem &i32-vec) (hash i64) (i i64) (mask i64)) -> i64
+    (if (fx< (i32-vec-ref mem (fx+ hash i)) 0) i (empty-slot mem hash (fxand (fx+ i 1) mask) mask)))
+
+  ;; @opt-hot Enters states id..nst-1 into a clear index by their stored hashes.
   (def- reindex ((mem !i32-vec) (id i64) (nst i64)) -> !i32-vec
     (if (fx>= id nst)
       mem
-      (let* ((io (fx+ (at mem (h-info)) (fx* 2 id)))
-             (ko (fx+ (at mem (h-arena)) (at mem io)))
-             (kn (at mem (fx+ io 1)))
-             ((m1 !i32-vec) (slot-of mem ko kn))
-             (sl (fx+ (at m1 (h-hash)) (at m1 (h-t2)))))
-        (reindex (put m1 sl id) (fx+ id 1) nst))))
+      (let* ((mask (fx- (at mem (h-hsz)) 1))
+             (hash (at mem (h-hash)))
+             (h (fxand (at mem (fx+ (at mem (h-info)) (fx+ (fx* 3 id) 2))) mask))
+             (sl (empty-slot mem hash h mask)))
+        (reindex (put mem (fx+ hash sl) id) (fx+ id 1) nst))))
 
-  ;; Entry e with its row moved by delta.
-  (def- move-entry ((e i64) (delta i64)) -> i64
-    (cond
-      ((fx>= e 0) (fx+ e delta))
-      ((fx>= e -5) e)
-      (t (let ((v (fx- -2 e))) (fx- -2 (fx+ (fx* (fx+ (fxshr v 3) delta) 8) (fxand v 7)))))))
-
-  ;; Copies n words from offset from of src to offset to of dst (moving table entries by delta when it is not 0),
-  ;; then the regions listed in rs as (from to n delta) quadruples.
-  (def- copy-regions ((src !i32-vec) (dst !i32-vec) (rs (list i64)) (from i64) (to i64) (n i64) (delta i64)) -> !i32-vec
-    (cond
-      ((fx> n 0)
-       (let ((w (at src from)))
-         (copy-regions src (put dst to (if (fx= delta 0) w (move-entry w delta))) rs (fx+ from 1) (fx+ to 1) (fx- n 1)
-                       delta)))
-      ((null rs) dst)
-      (t (let ((r2 (cdr rs)))
-           (copy-regions src dst (cdr (cdr (cdr r2))) (car rs) (car r2) (car (cdr r2)) (car (cdr (cdr r2))))))))
+  ;; @opt-hot Copies words i..end-1 of src to dst, each moved up by off.
+  (def- copy-words ((src &i32-vec) (dst !i32-vec) (i i64) (end i64) (off i64)) -> !i32-vec
+    (if (fx>= i end) dst (copy-words src (put dst (fx+ i off) (i32-vec-ref src i)) (fx+ i 1) end off)))
 
   ;; @opt-hot Copies n words of mem from offset from to the non-overlapping offset to.
   (def- copy-within ((mem !i32-vec) (from i64) (to i64) (n i64)) -> !i32-vec
@@ -385,31 +389,23 @@
       (let ((w (at mem from)))
         (copy-within (put mem to w) (fx+ from 1) (fx+ to 1) (fx- n 1)))))
 
-  ;; Moves the 45 start-cache entries (slots 40..84) by delta without touching slot 85 (h-pf-j).
-  (def- move-starts ((mem !i32-vec) (i i64) (delta i64)) -> !i32-vec
-    (if (fx>= i 85)
-      mem
-      (let ((e (at mem i)))
-        (move-starts (if (fx= e (no-entry)) mem (put mem i (move-entry e delta))) (fx+ i 1) delta))))
-
-  ;; mem with room for cap2 states and asz2 arena words: a new compact i32-vec with regions copied and index rebuilt.
-  (def- grow ((d Dfa) (mem !i32-vec) (cap2 i64) (asz2 i64)) -> !i32-vec
-    (let* ((nsym (dfa-nsym d))
-           (fixed-end (at mem (h-hash)))
+  ;; mem with room for cap2 states and asz2 arena words: a new compact i32-vec holding the same rows at the same
+  ;; offsets, the same keys and a rebuilt index.
+  (def- grow ((mem !i32-vec) (cap2 i64) (asz2 i64)) -> !i32-vec
+    (let* ((nsym (at mem (h-nsym)))
+           (tab (at mem (h-tab)))
+           (arena (at mem (h-arena)))
+           (aused (at mem (h-aused)))
            (nst (at mem (h-nst)))
            (info (at mem (h-info)))
-           (arena (at mem (h-arena)))
-           (tab (at mem (h-tab)))
-           (aused (at mem (h-aused)))
-           (info2 (fx+ fixed-end (fx* 4 cap2)))
-           (arena2 (fx+ info2 (fx* 2 cap2)))
-           (tab2 (fx+ arena2 asz2))
-           (delta (fx- tab2 tab))
-           ((m0 !i32-vec) (i32-vec-make (fx+ fixed-end (grow-words cap2 asz2 nsym)) 0))
-           ((m1 !i32-vec) (copy-regions mem m0 (list info info2 (fx* 2 nst) 0 arena arena2 aused 0 tab tab2 (fx* nst nsym) delta)
-                                        0 0 fixed-end 0))
-           ((m2 !i32-vec) (dfa-fill (set-grow-offsets m1 fixed-end cap2 asz2) fixed-end info2 -1)))
-      (reindex (move-starts m2 (h-start) delta) 0 nst)))
+           ((m0 !i32-vec) (i32-vec-make (fx+ tab (grow-words cap2 asz2 nsym)) 0))
+           ((m1 !i32-vec) (set-grow-offsets (copy-words mem m0 0 (fx+ tab (fx* nst nsym)) 0) tab cap2 asz2 nsym))
+           (info2 (at m1 (h-info)))
+           (hash2 (at m1 (h-hash)))
+           (arena2 (at m1 (h-arena)))
+           ((m2 !i32-vec) (copy-words mem m1 info (fx+ info (fx* 3 nst)) (fx- info2 info)))
+           ((m3 !i32-vec) (copy-words mem m2 arena (fx+ arena aused) (fx- arena2 arena))))
+      (reindex (dfa-fill m3 hash2 arena2 -1) 0 nst)))
 
   ;; Resets the 32-bit generation counter (word 20) to 0 and zeroes both stamp arrays [st1, stk) before overflow.
   (def- reset-gen ((mem !i32-vec)) -> !i32-vec
@@ -427,24 +423,24 @@
            ((m1 !i32-vec) (put (put (put m0 (h-nst) 0) (h-aused) 0) (h-clr) clr)))
       (dfa-fill (dfa-fill m1 hash (fx+ hash hsz) -1) (h-start) 85 (no-entry))))
 
-  ;; Adds the state under construction (n key words) as a new state in index slot sl and sets h-res to its row.
-  (def- add-state ((d Dfa) (mem !i32-vec) (n i64) (sl i64)) -> !i32-vec
+  ;; Adds the state under construction (n key words, hash h-t1) as a new state in index slot sl and sets h-res to its row.
+  (def- add-state ((mem !i32-vec) (n i64) (sl i64)) -> !i32-vec
     (let* ((id (at mem (h-nst)))
-           (nsym (dfa-nsym d))
+           (nsym (at mem (h-nsym)))
            (row (fx+ (at mem (h-tab)) (fx* id nsym)))
-           (io (fx+ (at mem (h-info)) (fx* 2 id)))
+           (io (fx+ (at mem (h-info)) (fx* 3 id)))
            (au (at mem (h-aused)))
            (nw (at mem (h-new)))
            (ar (at mem (h-arena)))
            (hs (at mem (h-hash)))
-           ((m1 !i32-vec) (copy-within (put (put mem io au) (fx+ io 1) n) nw (fx+ ar au) n))
-           ((m2 !i32-vec) (put (put (put m1 (fx+ hs sl) id) (h-nst) (fx+ id 1)) (h-aused) (fx+ au n)))
-           ((m3 !i32-vec) (dfa-fill m2 row (fx+ row nsym) -1)))
-      (put m3 (h-res) row)))
+           (h (at mem (h-t1)))
+           ((m1 !i32-vec) (copy-within (put (put (put mem io au) (fx+ io 1) n) (fx+ io 2) h) nw (fx+ ar au) n))
+           ((m2 !i32-vec) (put (put (put m1 (fx+ hs sl) id) (h-nst) (fx+ id 1)) (h-aused) (fx+ au n))))
+      (put (dfa-fill m2 row (fx+ row nsym) -1) (h-res) row)))
 
   ;; Interns the state under construction: finds it or adds it, growing the cache or clearing it when full; sets
   ;; h-res to its row.
-  (def- intern ((d Dfa) (mem !i32-vec)) -> !i32-vec
+  (def- intern ((mem !i32-vec)) -> !i32-vec
     (let* ((k (at mem (h-new)))
            (n (at mem (h-nnew)))
            ((m1 !i32-vec) (slot-of mem k n))
@@ -453,14 +449,13 @@
            (nst (at m1 (h-nst)))
            (cap (at m1 (h-cap)))
            (au (at m1 (h-aused)))
-           (asz (at m1 (h-asz)))
-           (tab (at m1 (h-tab))))
+           (asz (at m1 (h-asz))))
       (cond
-        ((fx>= id 0) (put m1 (h-res) (fx+ tab (fx* id (dfa-nsym d)))))
-        ((and (fx< nst cap) (fx<= (fx+ au n) asz)) (add-state d m1 n sl))
-        ((fx>= nst cap) (if (fx< cap (max-cap)) (intern d (grow d m1 (fx* 2 cap) asz)) (intern d (clear m1))))
-        ((fx< asz (max-arena)) (intern d (grow d m1 cap (fx* 2 asz))))
-        (t (intern d (clear m1))))))
+        ((fx>= id 0) (put m1 (h-res) (fx+ (at m1 (h-tab)) (fx* id (at m1 (h-nsym))))))
+        ((and (fx< nst cap) (fx<= (fx+ au n) asz)) (add-state m1 n sl))
+        ((fx>= nst cap) (if (fx< cap (max-cap)) (intern (grow m1 (fx* 2 cap) asz)) (intern (clear m1))))
+        ((fx< asz (max-arena)) (intern (grow m1 cap (fx* 2 asz))))
+        (t (intern (clear m1))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Closures and transitions
@@ -603,20 +598,21 @@
 
   ;; Entry of the state under construction (header word hw) after a step with flags fl: dead when it has no leaf,
   ;; else interned with the accepted and idle flags folded in.
-  (def- finish ((d Dfa) (mem !i32-vec) (hw i64) (fl i64) (idle bool)) -> !i32-vec
+  (def- finish ((mem !i32-vec) (hw i64) (fl i64) (idle bool)) -> !i32-vec
     (let ((acc (fxand fl 1))
           (nn (at mem 31))
           (nw (at mem 25)))
       (if (fx<= nn 1)
         (put mem 30 (fx- -4 acc))
-        (let* (((m1 !i32-vec) (intern d (put mem nw hw)))
+        (let* (((m1 !i32-vec) (intern (put mem nw hw)))
                (row (at m1 30))
                (f2 (fxor acc (if idle 4 0))))
           (if (fx= f2 0) m1 (put m1 30 (fx- -2 (fx+ (fx* row 8) f2))))))))
 
-  ;; Header word of a next state: program, full-match bit and, when it holds a pending assertion, context ctx.
-  (def- next-hw ((hw i64) (ctx i64) (fl i64)) -> i64
-    (fxor (fxand hw 3) (if (fx= (fxand fl 8) 8) (fxshl ctx 3) 0)))
+  ;; Context class of the byte a step over sym leaves behind (a forward step over the final newline is past a newline).
+  (def- next-ctx ((d Dfa) (sym i64) (fwd bool)) -> i64
+    (let ((sc (byte (dfa-sctx d) sym)))
+      (if (and fwd (fx= sc 4)) 1 sc)))
 
   ;; @opt-hot Fast assertion-free epsilon closure with all hot scalars in registers (6 args, zero Tx loads or op-6 checks).
   (def- closure-plain ((code i64-vec) (mem !i32-vec) (base i64) (sp i64) (st2 i64) (g2 i64)) -> !i32-vec
@@ -648,10 +644,15 @@
           (copy-start-leaves mem (fx+ i 1) end st2 g2 nw nn)
           (copy-start-leaves (put (put mem si g2) (fx+ nw nn) q) (fx+ i 1) end st2 g2 nw (fx+ nn 1))))))
 
-  ;; Fast assertion-free forward accepting walk: zero Tx allocation, zero st1/g1 stamps, direct op 0/1/2 handling,
-  ;; and cached start-state leaf copying at restart-mark.
+  ;; Offset of the key offset, length and hash of the state at row.
+  (defmacro info-of (mem row)
+    `(fx+ (at ,mem 27) (fx* 3 (fx/ (fx- ,row (at ,mem 29)) (at ,mem 89)))))
+
+  ;; Fast assertion-free walk: zero Tx allocation, zero st1/g1 stamps, direct op 0/1/2 handling, targets that are leaves
+  ;; appended without a closure, and cached start-state leaf copying at restart-mark.
+  ;; mflag is what a MATCH does: 3 accepts and cuts (forward), 1 accepts (reversed), 0 nothing (full match before the end).
   (def- walk-plain ((code i64-vec) (ctab str) (mem !i32-vec) (i i64) (end i64) (st2 i64) (g2 i64)
-                    (sym-b i64) (nsym i64)) -> !i32-vec
+                    (sym-b i64) (mflag i64)) -> !i32-vec
     (if (fx>= i end)
       mem
       (let ((leaf (at mem i)))
@@ -664,8 +665,7 @@
                    ((m0 !i32-vec) (put mem 32 (fxor fl (if (fx> nn 1) 20 16))))
                    (e60 (at m0 60)))
               (if (and (not (fx= e60 -3)) (not (dead-p e60)))
-                (let* ((id0 (fx/ (fx- (row-of e60) (at m0 29)) nsym))
-                       (io0 (fx+ (at m0 27) (fx* 2 id0)))
+                (let* ((io0 (info-of m0 (row-of e60)))
                        (ko0 (fx+ (at m0 28) (at m0 io0)))
                        (kn0 (at m0 (fx+ io0 1)))
                        ((m1 !i32-vec) (copy-start-leaves m0 (fx+ ko0 1) (fx- (fx+ ko0 kn0) 1) st2 g2 nw nn)))
@@ -673,56 +673,61 @@
                 (let ((stk (at m0 24)))
                   (add-leaf (closure-plain code (put m0 stk 0) stk (fx+ stk 1) st2 g2) (restart-mark))))))
           (let* ((o (fx* 3 leaf))
-                 (op (at code o)))
+                 (op (at code o))
+                 (a (at code (fx+ o 1))))
             (cond
-              ((fx= op 0)
-               (if (fx= (at code (fx+ o 1)) sym-b)
-                 (let ((stk (at mem 24)))
-                   (walk-plain code ctab (closure-plain code (put mem stk (at code (fx+ o 2))) stk (fx+ stk 1) st2 g2)
-                               (fx+ i 1) end st2 g2 sym-b nsym))
-                 (walk-plain code ctab mem (fx+ i 1) end st2 g2 sym-b nsym)))
-              ((fx= op 1)
-               (if (and (fx>= sym-b 0) (fx= (byte ctab (fx+ (at code (fx+ o 1)) sym-b)) 1))
-                 (let ((stk (at mem 24)))
-                   (walk-plain code ctab (closure-plain code (put mem stk (at code (fx+ o 2))) stk (fx+ stk 1) st2 g2)
-                               (fx+ i 1) end st2 g2 sym-b nsym))
-                 (walk-plain code ctab mem (fx+ i 1) end st2 g2 sym-b nsym)))
-              (t (put mem 32 (fxor (at mem 32) 3)))))))))
+              ((if (fx= op 0) (fx= a sym-b) (and (fx= op 1) (fx>= sym-b 0) (fx= (byte ctab (fx+ a sym-b)) 1)))
+               (let* ((nx (at code (fx+ o 2))) (si (fx+ st2 nx)))
+                 (cond
+                   ((fx> (at code (fx* 3 nx)) 2)
+                    (let ((stk (at mem 24)))
+                      (walk-plain code ctab (closure-plain code (put mem stk nx) stk (fx+ stk 1) st2 g2)
+                                  (fx+ i 1) end st2 g2 sym-b mflag)))
+                   ((fx= (at mem si) g2) (walk-plain code ctab mem (fx+ i 1) end st2 g2 sym-b mflag))
+                   (t (let ((nn (at mem 31)) (nw (at mem 25)))
+                        (walk-plain code ctab (put (put (put mem si g2) (fx+ nw nn) nx) 31 (fx+ nn 1))
+                                    (fx+ i 1) end st2 g2 sym-b mflag))))))
+              ((or (fx< op 2) (fx= mflag 0)) (walk-plain code ctab mem (fx+ i 1) end st2 g2 sym-b mflag))
+              (t
+               (let* ((fl (at mem 32)) ((m0 !i32-vec) (put mem 32 (fxor fl mflag))))
+                 (if (fx= mflag 3) m0 (walk-plain code ctab m0 (fx+ i 1) end st2 g2 sym-b mflag))))))))))
+
+  ;; Steps the leaves i..end-1 of a key with header word hw over sym in a program with assertions (see walk).
+  (def- step-assert ((d Dfa) (mem !i32-vec) (hw i64) (sym i64) (acc bool) (i i64) (end i64)) -> !i32-vec
+    (let* ((fwd (fx= (fxand hw 1) 0))
+           (ctx (fxshr hw 3))
+           (sc (byte (dfa-sctx d) sym))
+           (g1 (fx+ (at mem 20) 1))
+           (tx (make-tx (if fwd (dfa-fcode d) (dfa-rcode d)) (if fwd (dfa-fctab d) (dfa-rctab d)) (dfa-rep d) sym
+                        (if fwd ctx sc) (if fwd sc ctx) (next-ctx d sym fwd) fwd acc g1 (fx+ g1 1))))
+      (walk tx (put (put (put mem 20 (fx+ g1 1)) 31 1) 32 0) i end)))
 
   ;; Computes the transition of the state at row over symbol sym, records it in the table (unless the cache was
   ;; cleared meanwhile) and sets h-res to the entry.
   (def- step ((d Dfa) (mem !i32-vec) (row i64) (sym i64)) -> !i32-vec
     (let* ((nsym (dfa-nsym d))
-           (id (fx/ (fx- row (at mem 29)) nsym))
-           (io (fx+ (at mem 27) (fx* 2 id)))
+           (io (info-of mem row))
            (ko (fx+ (at mem 28) (at mem io)))
-           (kn (at mem (fx+ io 1)))
+           (end (fx+ ko (at mem (fx+ io 1))))
            (hw (at mem ko))
            (fwd (fx= (fxand hw 1) 0))
-           (ctx (fxshr hw 3))
-           (sc (if (dfa-no-assert d) 0 (byte (dfa-sctx d) sym)))
-           (nctx (if (and fwd (fx= sc 4)) 1 sc))
+           (edge (fx= sym (fx- nsym 1)))
+           (acc (and (fx= (fxand hw 4) 0) (or (fx= (fxand hw 2) 0) edge)))
+           (clr (at mem 34))
            ((m0 !i32-vec) (if (fx>= (at mem 20) 1073741824) (reset-gen mem) mem))
-           (gen (at m0 20))
-           (clr (at m0 34))
-           (pfon (fx= (at m0 35) 1))
-           (acc (and (fx= (fxand hw 4) 0) (or (fx= (fxand hw 2) 0) (fx= sym (fx- nsym 1)))))
            ((m1 !i32-vec)
-            (if (and (dfa-no-assert d) fwd acc)
-              (let ((st2 (at m0 23))
-                    (sym-b (if (fx< sym (fx- nsym 1)) (byte (dfa-rep d) sym) -1)))
-                (walk-plain (dfa-fcode d) (dfa-fctab d) (put (put (put m0 20 (fx+ gen 1)) 31 1) 32 0)
-                            (fx+ ko 1) (fx+ ko kn) st2 (fx+ gen 1) sym-b nsym))
-              (let ((tx (make-tx (if fwd (dfa-fcode d) (dfa-rcode d)) (if fwd (dfa-fctab d) (dfa-rctab d)) (dfa-rep d) sym
-                                 (if fwd ctx sc) (if fwd sc ctx) nctx fwd acc (fx+ gen 1) (fx+ gen 2))))
-                (walk tx (put (put (put m0 20 (fx+ gen 2)) 31 1) 32 0) (fx+ ko 1) (fx+ ko kn)))))
+            (if (dfa-no-assert d)
+              (let ((g2 (fx+ (at m0 20) 1)) (st2 (at m0 23)) (sym-b (if edge -1 (byte (dfa-rep d) sym))))
+                (walk-plain (if fwd (dfa-fcode d) (dfa-rcode d)) (if fwd (dfa-fctab d) (dfa-rctab d))
+                            (put (put (put m0 20 g2) 31 1) 32 0)
+                            (fx+ ko 1) end st2 g2 sym-b (cond ((not acc) 0) (fwd 3) (t 1))))
+              (step-assert d m0 hw sym acc (fx+ ko 1) end)))
            (fl (at m1 32))
-           (idle (and fwd pfon (fx= (fxand fl 20) 16)))
-           ((m2 !i32-vec) (finish d m1 (next-hw hw nctx fl) fl idle))
-           (res (at m2 30))
-           (tab2 (at m2 29))
-           (clr2 (at m2 34)))
-      (if (fx= clr2 clr) (put m2 (fx+ (fx+ tab2 (fx* id nsym)) sym) res) m2)))
+           (idle (and (fx= (fxand fl 20) 16) (fx= (at m1 35) 1)))
+           (hw2 (fxor (fxand hw 3) (if (fx= (fxand fl 8) 8) (fxshl (next-ctx d sym fwd) 3) 0)))
+           ((m2 !i32-vec) (finish m1 hw2 fl idle))
+           (res (at m2 30)))
+      (if (fx= (at m2 34) clr) (put m2 (fx+ row sym) res) m2)))
 
   ;; Start state of the forward (prog 0) or reverse (prog 1) program at offset pos: the closure of pc 0 in the
   ;; context the program knows there, plus the restart mark when restart; cached per kind and context. Sets h-res
@@ -747,7 +752,7 @@
                ((m2 !i32-vec) (if restart (add-leaf m1 (restart-mark)) m1))
                (fl (at m2 32))
                (hw (fxor prog (fxor (if full 2 0) (fxor (if noempty 4 0) (if (fx= (fxand fl 8) 8) (fxshl ctx 3) 0)))))
-               ((m3 !i32-vec) (finish d m2 hw 0 (and restart (not noempty) pfon)))
+               ((m3 !i32-vec) (finish m2 hw 0 (and restart (not noempty) pfon)))
                (e (at m3 30)))
           (put m3 slot e)))))
 
@@ -893,68 +898,72 @@
            j)
           (t (find-b1-win s (fx+ j 1) n b1 wb dlo dhi))))))
 
-  ;; Pure 6-param read-only leaf scanner for accepting self-loops (rc = (row<<8)|c0; single-latch #505 BCE!).
-  (def- f-acc-scan ((s str) (cls str) (mem &i32-vec) (pos i64) (n1 i64) (rc i64)) -> i64
-    (if (fx>= pos n1)
-      pos
-      (let ((c1 (byte cls (byte s pos))))
-        (if (fx= c1 (fxand rc 255))
-          (f-acc-scan s cls mem (fx+ pos 1) n1 rc)
-          (let ((row (fxshr rc 8)))
-            (if (fx= (at mem (fx+ row c1)) (fx- -3 (fxshl row 3)))
-              (f-acc-scan s cls mem (fx+ pos 1) n1 rc)
-              pos))))))
+  ;; Table entry for the class of the byte at p out of row.
+  (defmacro entry-at (mem row cls s p)
+    `(i32-vec-ref ,mem (fx+ ,row (byte ,cls (byte ,s ,p)))))
 
-  ;; @opt-hot Walks four cached plain transitions per iteration (pn = (n1<<28)|pos).
-  ;; last = -2 requests a stop at the first acceptance, without testing the mode on plain transitions.
+  ;; Row that entry e, plain or accepting, leads to.
+  (defmacro stay-row (e)
+    `(if (fx>= ,e 0) ,e (fxshr (fx- -3 ,e) 3)))
+
+  ;; @opt-hot First offset from pos on whose transition out of the row of want is not want itself, the plain or accepting
+  ;; entry that stays in that row. Unlike a walk, no step waits for the row the previous one loaded.
+  (def- stay-scan ((s str) (cls str) (mem &i32-vec) (pos i64) (n1 i64) (want i64)) -> i64
+    (if (fx>= pos n1) pos
+      (let ((row (stay-row want)))
+        (cond
+          ((not (fx= (entry-at mem row cls s pos) want)) pos)
+          ((fx> (fx+ pos 3) n1) (stay-scan s cls mem (fx+ pos 1) n1 want))
+          ((not (fx= (entry-at mem row cls s (fx+ pos 1)) want)) (fx+ pos 1))
+          ((not (fx= (entry-at mem row cls s (fx+ pos 2)) want)) (fx+ pos 2))
+          (t (stay-scan s cls mem (fx+ pos 3) n1 want))))))
+
+  ;; @opt-hot Lowest offset down to lo that backward steps from pos reach while each transition is want (see stay-scan).
+  (def- back-scan ((s str) (cls str) (mem &i32-vec) (pos i64) (lo i64) (want i64)) -> i64
+    (if (fx<= pos lo) pos
+      (let ((row (stay-row want)))
+        (cond
+          ((not (fx= (entry-at mem row cls s (fx- pos 1)) want)) pos)
+          ((fx< (fx- pos 3) lo) (back-scan s cls mem (fx- pos 1) lo want))
+          ((not (fx= (entry-at mem row cls s (fx- pos 2)) want)) (fx- pos 1))
+          ((not (fx= (entry-at mem row cls s (fx- pos 3)) want)) (fx- pos 2))
+          (t (back-scan s cls mem (fx- pos 3) lo want))))))
+
+  ;; One more step of f-fast-plain, k bytes in: loads entry e out of row r and goes on with body, or restarts the loop at
+  ;; that byte when e is not plain.
+  (defmacro plain-step (k r e body)
+    `(let ((,e (entry-at mem ,r cls s (fx+ pos ,k))))
+       (if (fx< ,e 0) (f-fast-plain s cls mem (fx+ pn ,k) ,r last) ,body)))
+
+  ;; @opt-hot Walks six cached plain transitions per iteration (pn = (n1<<28)|pos). Once every 32 bytes a block that is in the
+  ;; same row at its start, middle and end hands the rest of that run to stay-scan; testing by offset needs no state and
+  ;; bounds what text of short runs pays. last = -2 requests a stop at the first acceptance, without testing the mode on
+  ;; plain transitions.
   (def- f-fast-plain ((s str) (cls str) (mem !i32-vec) (pn i64) (row i64) (last i64)) -> !i32-vec
     (let ((pos (fxand pn 268435455)) (n1 (fxshr pn 28)))
-      (cond
-        ((fx<= (fx+ pos 4) n1)
-         (let* ((c0 (byte cls (byte s pos))) (e0 (at mem (fx+ row c0))))
-           (cond
-             ((fx>= e0 0)
-              (let ((e1 (at mem (fx+ e0 (byte cls (byte s (fx+ pos 1)))))))
-                (if (fx< e1 0)
-                  (f-fast-plain s cls mem (fx+ pn 1) e0 last)
-                  (let ((e2 (at mem (fx+ e1 (byte cls (byte s (fx+ pos 2)))))))
-                    (if (fx< e2 0)
-                      (f-fast-plain s cls mem (fx+ pn 2) e1 last)
-                      (let ((e3 (at mem (fx+ e2 (byte cls (byte s (fx+ pos 3)))))))
-                        (if (fx< e3 0)
-                          (f-fast-plain s cls mem (fx+ pn 3) e2 last)
-                          (f-fast-plain s cls mem (fx+ pn 4) e3 last))))))))
-             ((fx= e0 -1) (f-exit mem pos row last -1))
-             (t
-              (let* ((v (fx- -2 e0)) (fl (fxand v 7)))
-                (cond
-                  ((and (fx= last -2) (fx= (fxand fl 1) 1)) (f-exit mem pos row pos -7))
-                  ((fx= fl 1)
-                   (let ((nr (fxshr v 3)))
-                     (if (fx= nr row)
-                       (let ((p2 (f-acc-scan s cls mem (fx+ pos 1) n1 (fxor (fxshl row 8) c0))))
-                         (f-fast-plain s cls mem (fxor (fxshl n1 28) p2) row (fx- p2 1)))
-                       (f-fast-plain s cls mem (fx+ pn 1) nr pos))))
-                  ((and (fx= fl 4) (fx<= (fx+ pos 1) (at mem 86)))
-                   (f-fast-plain s cls mem (fx+ pn 1) (fxshr v 3) last))
-                  ((fx= (fxand fl 2) 2)
-                   (f-exit mem (fx+ pos 1) row (if (fx= (fxand fl 1) 1) pos last) -7))
-                  (t (f-exit mem pos row last e0))))))))
-        ((fx>= pos n1) (f-exit mem pos row last -6))
-        (t
-         (let* ((c0 (byte cls (byte s pos))) (e0 (at mem (fx+ row c0))))
-           (cond
-             ((fx>= e0 0) (f-fast-plain s cls mem (fx+ pn 1) e0 last))
-             ((fx= e0 -1) (f-exit mem pos row last -1))
-             (t (let* ((v (fx- -2 e0)) (fl (fxand v 7)))
-                  (cond
-                    ((and (fx= last -2) (fx= (fxand fl 1) 1)) (f-exit mem pos row pos -7))
-                    ((fx= fl 1) (f-fast-plain s cls mem (fx+ pn 1) (fxshr v 3) pos))
-                    ((and (fx= fl 4) (fx<= (fx+ pos 1) (at mem 86)))
-                     (f-fast-plain s cls mem (fx+ pn 1) (fxshr v 3) last))
-                    ((fx= (fxand fl 2) 2)
-                     (f-exit mem (fx+ pos 1) row (if (fx= (fxand fl 1) 1) pos last) -7))
-                    (t (f-exit mem pos row last e0)))))))))))
+      (if (fx>= pos n1) (f-exit mem pos row last -6)
+        (let ((e0 (entry-at mem row cls s pos)))
+          (cond
+            ((fx>= e0 0)
+             (if (fx> (fx+ pos 6) n1) (f-fast-plain s cls mem (fx+ pn 1) e0 last)
+               (plain-step 1 e0 e1 (plain-step 2 e1 e2 (plain-step 3 e2 e3 (plain-step 4 e3 e4 (plain-step 5 e4 e5
+                 (if (and (fx< (fxand pos 31) 6) (fx= e5 row) (fx= e2 row))
+                   (let ((p2 (stay-scan s cls mem (fx+ pos 6) n1 row)))
+                     (f-fast-plain s cls mem (fxor (fxshl n1 28) p2) row last))
+                   (f-fast-plain s cls mem (fx+ pn 6) e5 last)))))))))
+            ((fx= e0 -1) (f-exit mem pos row last -1))
+            (t
+             (let* ((v (fx- -2 e0)) (fl (fxand v 7)) (nr (fxshr v 3)))
+               (cond
+                 ((and (fx= last -2) (fx= (fxand fl 1) 1)) (f-exit mem pos row pos -7))
+                 ((fx= fl 1)
+                  (let ((p2 (if (fx= nr row) (stay-scan s cls mem (fx+ pos 1) n1 e0) (fx+ pos 1))))
+                    (f-fast-plain s cls mem (fxor (fxshl n1 28) p2) nr (fx- p2 1))))
+                 ((and (fx= fl 4) (fx<= (fx+ pos 1) (at mem 86)))
+                  (f-fast-plain s cls mem (fx+ pn 1) nr last))
+                 ((fx= (fxand fl 2) 2)
+                  (f-exit mem (fx+ pos 1) row (if (fx= (fxand fl 1) 1) pos last) -7))
+                 (t (f-exit mem pos row last e0))))))))))
 
   ;; @opt-hot Pure 6-param read-only 4x-unrolled tracking scanner (pn = (n1<<28)|pos, n1 < 2^28; O(1) Wasm32 stack, ZERO LICM spill!).
   (def- f-track-scan ((s str) (cls str) (mem &i32-vec) (pn i64) (row i64) (fmask i64)) -> (values i64 i64 bool)
@@ -1072,7 +1081,7 @@
                (if (fx>= need n)
                  (put mem 30 -1)
                  (let* ((pre (dfa-pf-pre d))
-                        (j (dfa-find-kind3 s (dfa-pf-lit d) (dfa-pf-b1 d) pre need n mn (dfa-pf-b2 d) (dfa-pf-d2 d))))
+                        (j (find-kind3-loop s (dfa-pf-lit d) (dfa-pf-b1 d) pre need n mn (dfa-pf-b2 d) (dfa-pf-d2 d))))
                    (if (fx< j 0)
                      (put mem 30 -1)
                      (let ((k (if (fx= (len pre) 0) pos (dfa-back-prefix s pre j pos))))
@@ -1271,23 +1280,38 @@
       (put (put mem 33 last) 30 -7)
       (put (put (put (put mem 33 last) 37 pos) 38 row) 30 st)))
 
-  ;; Compact 6-param zero-spill single-step backward leaf loop (last in mem[33] only on accept -> ZERO stack spill & compact Wasm32!).
-  (def- r-fast ((s str) (cls str) (mem !i32-vec) (pos i64) (lo i64) (row i64)) -> !i32-vec
+  ;; @opt-hot Steps back from pos over cached transitions, four plain ones at a time, last being the last acceptance. A walk
+  ;; that stays in its row hands the rest of that run to back-scan, tested once every 32 bytes on plain transitions and
+  ;; once every 16 on accepting ones (a backward entry that is not plain accepts unless it is dead).
+  (def- r-fast ((s str) (cls str) (mem !i32-vec) (pos i64) (lo i64) (row i64) (last i64)) -> !i32-vec
     (if (fx<= pos lo)
-      (let ((last (at mem 33))) (r-exit mem pos row last -6))
-      (let ((e0 (at mem (fx+ row (byte cls (byte s (fx- pos 1)))))))
+      (r-exit mem pos row last -6)
+      (let ((e0 (entry-at mem row cls s (fx- pos 1))))
         (cond
-          ((fx>= e0 0) (r-fast s cls mem (fx- pos 1) lo e0))
-          ((fx= e0 -1) (let ((last (at mem 33))) (r-exit mem pos row last -1)))
-          (t (let* ((v (fx- -2 e0))
-                    ((m1 !i32-vec) (if (fx= (fxand v 1) 1) (put mem 33 pos) mem)))
-               (if (fx= (fxand v 2) 2)
-                 (let ((last1 (at m1 33))) (r-exit m1 pos row last1 -7))
-                 (r-fast s cls m1 (fx- pos 1) lo (fxshr v 3)))))))))
+          ((fx>= e0 0)
+           (if (fx< (fx- pos 4) lo) (r-fast s cls mem (fx- pos 1) lo e0 last)
+             (let ((e1 (entry-at mem e0 cls s (fx- pos 2))))
+               (if (fx< e1 0) (r-fast s cls mem (fx- pos 1) lo e0 last)
+                 (let ((e2 (entry-at mem e1 cls s (fx- pos 3))))
+                   (if (fx< e2 0) (r-fast s cls mem (fx- pos 2) lo e1 last)
+                     (let ((e3 (entry-at mem e2 cls s (fx- pos 4))))
+                       (cond
+                         ((fx< e3 0) (r-fast s cls mem (fx- pos 3) lo e2 last))
+                         ((and (fx= e3 row) (fx= (fxand pos 28) 0) (fx= e0 row))
+                          (let ((p2 (back-scan s cls mem (fx- pos 4) lo row))) (r-fast s cls mem p2 lo row last)))
+                         (t (r-fast s cls mem (fx- pos 4) lo e3 last))))))))))
+          ((fx= e0 -1) (r-exit mem pos row last -1))
+          (t (let* ((v (fx- -2 e0)) (nr (fxshr v 3)))
+               (cond
+                 ((fx= (fxand v 2) 2) (r-exit mem pos row (if (fx= (fxand v 1) 1) pos last) -7))
+                 ((and (fx= nr row) (fx= (fxand pos 15) 0))
+                  (let ((p2 (back-scan s cls mem (fx- pos 1) lo e0))) (r-fast s cls mem p2 lo row (fx+ p2 1))))
+                 (t (r-fast s cls mem (fx- pos 1) lo nr pos)))))))))
 
   ;; Self-tail-recursive backward loop at pos in the state at row, stepping over s[pos - 1] down to offset lo.
   (def- r-run ((d Dfa) (s str) (cls str) (mem !i32-vec) (pos i64) (lo i64) (row i64)) -> !i32-vec
-    (let* (((m1 !i32-vec) (r-fast s cls mem pos lo row))
+    (let* ((last (at mem 33))
+           ((m1 !i32-vec) (r-fast s cls mem pos lo row last))
            (st (at m1 30)))
       (cond
         ((fx= st -7) m1)
@@ -1577,13 +1601,10 @@
               (fx< st 0) (fx< e st) (fx>= e 134217728) (fx> e (len s)) (fx> (fx+ 2 nc) k))
         mem
         (let* (((m0 !i32-vec) (put (put mem best st) (fx+ best 1) e))
-               ((m1 !i32-vec) (cond
-                                ((fx= nc 0) (dfa-fill m0 (fx+ best 2) (fx+ best k) -1))
-                                ((fx= nc 2) (op-put2! fcaps m0 (fx+ best 2) 0 st e))
-                                ((fx= nc 4) (op-put2! fcaps (op-put2! fcaps m0 (fx+ best 2) 0 st e) (fx+ best 4) 2 st e))
-                                ((fx= nc 6) (op-put2! fcaps (op-put2! fcaps (op-put2! fcaps m0 (fx+ best 2) 0 st e) (fx+ best 4) 2 st e) (fx+ best 6) 4 st e))
-                                (t (op-init-slots m0 fcaps (fx+ best 2) st e 0 nc)))))
+               ((m1 !i32-vec) (if (fx= nc 0) (dfa-fill m0 (fx+ best 2) (fx+ best k) -1) (op-put2! fcaps m0 (fx+ best 2) 0 st e)))
+               ((m2 !i32-vec) (if (fx> nc 2) (op-put2! fcaps m1 (fx+ best 4) 2 st e) m1))
+               ((m3 !i32-vec) (if (fx> nc 4) (op-init-slots m2 fcaps (fx+ best 2) st e 4 nc) m2)))
           (if (onepass-init-done op)
-            (put m1 2 1)
-            (op-loop (onepass-tab op) (onepass-bcls op) s m1 st 0
+            (put m3 2 1)
+            (op-loop (onepass-tab op) (onepass-bcls op) s m3 st 0
               (fxor (fxshl best 34) (fxor (fxshl (onepass-nbc op) 27) e)))))))))
