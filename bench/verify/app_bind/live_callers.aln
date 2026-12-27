@@ -12,6 +12,11 @@
 ;;; may not mention the root anywhere else, where a local binding could replace it.
 ;;; The callers come from production, not from this list: every module under lib/ and examples/ that can name a root is read,
 ;;; and a use in a function without a row is an error. A chain of `through` rows has to end at a root with a call.
+;;; Rows name a library file by its flat path, without any topic folder, and the index keys production files the same
+;;; way. Moving a module into a topic folder therefore doesn't rewrite the rows, and a trusted copy of this gate can
+;;; still judge the move against a snapshot stored in the trusted layout. The index refuses to build at all when two
+;;; production files share one flat path, whether one of them is flat or both sit in topic folders, because the
+;;; compiler could pick either one and the pinned text would describe only one of them.
 ;;;
 ;;; What this is worth: it is an alarm for edits, moves and new callers of the pinned text. It compares source text, so it is
 ;;; no proof that a caller acts on the answer. A dead branch around the pinned form, arguments swapped further away or
@@ -21,7 +26,8 @@
   (import str :as s)
   (import sh :as sh)
   (import bind_lint :as bl)
-  (export Index root-modules index-production reindex caller-errors duplicate-defs)
+  (import devtools.mod_path :as mp)
+  (export Index root-modules index-production reindex caller-errors duplicate-defs stored)
 
   ;; Name that a definition form introduces, or "".
   (def- def-name ((f any)) -> str
@@ -127,11 +133,22 @@
         (root-modules (cdr roots) source (if (member m acc) acc (cons m acc))))))
   ;; True when a text holds one of the words.
   (def- holds-any-p ((txt str) (words (list str))) -> bool (and (not (null words)) (or (s/contains txt (car words)) (holds-any-p txt (cdr words)))))
-  ;; Index of the files whose text holds one of the module names, or that a row names.
-  (def- index-files ((paths (list str)) (mods (list str)) (named (map str bool)) (acc Index)) -> Index (!fs-ro !try)
+  ;; Path a row uses for a file: a library file without its topic folder, anything else as it is.
+  (def- logical ((p str)) -> str (if (s/starts-with p "lib/") (mp/flat-path p) p))
+  ;; Where this checkout stores the file a row names. A file that isn't there keeps its logical path, so the
+  ;; caller's own read reports it.
+  (def stored ((p str)) -> str !fs-ro (mp/locate "." (logical p)))
+  ;; Index of the files whose text holds one of the module names, or that a row names. seen maps every production
+  ;; file's logical path to the place it was found, indexed or not, so a second file for one logical path stops the
+  ;; gate here even when that file is too small to hold a pinned call or a module name of its own.
+  (def- index-files ((paths (list str)) (mods (list str)) (named (map str bool)) (seen (map str str)) (acc Index)) -> Index (!fs-ro !try)
     (if (null paths) acc
-      (let ((txt (sh/read-file-or (car paths) "")))
-        (index-files (cdr paths) mods named (if (or (has named (car paths)) (holds-any-p txt mods)) (put acc (car paths) (scopes-of (parse-lisp txt) nil nil)) acc)))))
+      (let* ((p (car paths)) (k (logical p)) (first (get-or seen k "")))
+        (if (not (equal first ""))
+          (error (cat "two production files hold " k ": " first " and " p))
+          (let ((txt (sh/read-file-or p "")))
+            (index-files (cdr paths) mods named (put seen k p)
+              (if (or (has named p) (has named k) (holds-any-p txt mods)) (put acc k (scopes-of (parse-lisp txt) nil nil)) acc)))))))
   ;; Strings of a form, added to a set.
   (def- strings ((x any) (acc (map str bool))) -> (map str bool)
     (cond ((pairp x) (strings (cdr x) (strings (car x) acc))) ((stringp x) (put acc x t)) (t acc)))
@@ -139,9 +156,9 @@
   ;; the roots, and forms are the rows.
   (def index-production ((mods (list str)) (forms any)) -> Index (!fs-ro !exec !try)
     (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "find lib examples -name '*.aln' -type f | sort") "")))
-      (if (fx= (at r 0) 0) (index-files (s/split-ws (at r 1)) mods (strings forms (map)) (map)) (map))))
-  ;; Read one file again.
-  (def reindex ((idx Index) (path str)) -> Index (!fs-ro !try) (put idx path (scopes-of (parse-lisp (sh/read-file-or path "")) nil nil)))
+      (if (fx= (at r 0) 0) (index-files (s/split-ws (at r 1)) mods (strings forms (map)) (map) (map)) (map))))
+  ;; Read one file again, at the place this checkout stores it and under its logical path.
+  (def reindex ((idx Index) (path str)) -> Index (!fs-ro !try) (put idx (logical path) (scopes-of (parse-lisp (sh/read-file-or (stored path) "")) nil nil)))
 
   ;; ---- Names ----
 
@@ -177,7 +194,7 @@
   ;; Append a message unless it is empty.
   (def- note ((msg str) (acc (list str))) -> (list str) (if (equal msg "") acc (cons msg acc)))
   ;; Key of a use: subject, file and function.
-  (def- use-key ((what str) (row any)) -> str (cat what " " (str (nth 0 row)) " " (str (nth 1 row))))
+  (def- use-key ((what str) (row any)) -> str (cat what " " (logical (str (nth 0 row))) " " (str (nth 1 row))))
   ;; What the rows of a suite pin, indexed once: how often each (subject FILE FUNCTION PATTERN) occurs, and the patterns by
   ;; subject, file and function.
   (struct Pins (rows (map str i64)) (sites (map str (list any))))
@@ -208,7 +225,7 @@
   ;; Complaint about one (FILE FUNCTION PATTERN) row of a subject, or "". names are the ways to refer to the function that the
   ;; pattern has to use. nil means that the row is a copy, which uses none.
   (def- site-error ((idx Index) (ps Pins) (what str) (row any) (names (fn (Scope) (list str)))) -> str
-    (let* ((file (str (nth 0 row))) (fn (str (nth 1 row))) (pat (nth 2 row)) (ds (defs-in (get-or idx file nil) fn nil))
+    (let* ((file (logical (str (nth 0 row)))) (fn (str (nth 1 row))) (pat (nth 2 row)) (ds (defs-in (get-or idx file nil) fn nil))
            (where (cat what " in " file " " fn ": ")) (want (get-or (Pins-rows ps) (cat what " " (format-sexp row)) 0)))
       (cond
         ((null (get-or idx file nil)) (cat where "the file does not exist"))
@@ -358,7 +375,7 @@
     (cond
       ((not (pairp forms)) (list (cat suite ": no pinned callers")))
       ((not (equal (str (car (car forms))) suite)) (caller-errors idx (cdr forms) suite source roots proof))
-      (t (let* ((rows (cdr (car forms))) (ps (pins-of rows (make-Pins (map) (map)))) (scs (get-or idx source nil)) (home (if (null scs) "" (Scope-name (car scs))))
+      (t (let* ((source (logical source)) (rows (cdr (car forms))) (ps (pins-of rows (make-Pins (map) (map)))) (scs (get-or idx source nil)) (home (if (null scs) "" (Scope-name (car scs))))
                 (set (plain-set roots (map))) (kinds (list "root" "through" "helper")) (named (row-names rows kinds nil)) (helpers (plain-set (row-names rows (list "helper") nil) (map)))
                 (files (cons "" (map-keys idx))))
            (append (reverse (row-errors idx ps rows source home set proof (statements proof (bl/public-theorems proof) "") nil))

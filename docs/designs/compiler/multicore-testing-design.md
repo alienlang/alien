@@ -343,7 +343,7 @@ Target modules: [`src/air/rt/xa_air_rt_w2_par_pool.aln`](../../../src/air/rt/xa_
 ### 3.4 AlienWeb and AlienOS (`uk_web`, HTTP/1.1, HTTP/2, QUIC, VirtIO-Net, SPSC)
 
 Target modules: [`lib/web/h1.aln`](../../../lib/web/h1.aln),
-[`lib/acr_http.aln`](../../../lib/acr_http.aln),
+[`lib/acr_web_mods/acr_http.aln`](../../../lib/acr_web_mods/acr_http.aln),
 [`lib/acr_h2.aln`](../../../lib/acr_h2.aln),
 [`lib/acr_quic.aln`](../../../lib/acr_quic.aln),
 [`bench/alien_os/uk_web/uk_wire_probe.aln`](../../../bench/alien_os/uk_web/uk_wire_probe.aln),

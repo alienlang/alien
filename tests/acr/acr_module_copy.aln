@@ -8,6 +8,7 @@
   (export Edit make-edit Run make-run copy-run script-args)
   (import sh :as sh)
   (import str :as s)
+  (import devtools.mod_path :as mp)
 
   ;; In file, the text old, which occurs once, is new instead.
   (struct Edit (file str) (old str) (new str))
@@ -25,14 +26,16 @@
       (check "usage: ALIEN COMPILER [LIB-DIR]" (and (not (null av)) (not (null (cdr av)))))
       (vec (car av) (car (cdr av)) (if (null (cdr (cdr av))) "lib" (car (cdr (cdr av)))))))
 
-  ;; Write the changed copies to d.
+  ;; Write the changed copies to d, at their flat paths: d has no topic folders.
   (def- copies ((lib str) (d str) (es (list Edit))) -> bool (!io !fs !fs-ro)
     (or (null es)
         (let* ((e (car es)) (src (read-file (cat lib "/" (edit-file e))))
+               (dst (cat d "/" (mp/flat-path (edit-file e))))
                (copy (s/replace-all src (edit-old e) (edit-new e))) (more (fx- (len (edit-new e)) (len (edit-old e)))))
           (check (cat "one place for the change in " (edit-file e))
             (and (fx> (string-find src (edit-old e) 0) 0) (fx= (len copy) (fx+ (len src) more))))
-          (write-file (cat d "/" (edit-file e)) copy)
+          (sh/mkdir-p (sh/dirname dst))
+          (write-file dst copy)
           (copies lib d (cdr es)))))
 
   ;; True when the words ws are as many numbers as least has, none of them smaller.

@@ -2424,13 +2424,13 @@ Compile with `--acr --lib-dir lib`. These are imports, not additional builtins:
 - [`acr_net`](../lib/acr_mods/acr_net.aln) (`!io`; peer lookup also requires `!net` under `--caps`):
   - `acr-tcp-peer-addr(fd)` returns `"127.0.0.1:54321"` / `"[::1]:54321"` or `nil`.
   - `acr-signal-arm()` opts a standalone ACR process into SIGINT/SIGTERM; `acr-signal-wait(timeout-ms)` returns `2` or `15` (or `nil` on timeout/error; `0` polls, `< 0` waits indefinitely).
-- [`acr_ws`](../lib/acr_ws.aln):
+- [`acr_ws`](../lib/acr_web_mods/acr_ws.aln):
   - Server/connect: `acr-ws-serve(port, handler)` -> `(? WsServer)`, `acr-ws-port` (`0` = ephemeral), `acr-ws-stop`, `acr-ws-connect(host, port, path)`, `acr-ws-upgrade(fd, opts)`.
   - Frames: `acr-ws-send-text`, `acr-ws-send-binary`, `acr-ws-send-fragment`, `acr-ws-ping`, `acr-ws-recv`, `acr-ws-recv-timeout` (`nil` on EOF/timeout; inspect `wsmessage-kind`/`-data`/`-code`), `acr-ws-close(conn, code, reason)`.
-- [`acr_http`](../lib/acr_http.aln):
+- [`acr_http`](../lib/acr_web_mods/acr_http.aln):
   - TLS 1.3 servers: `acr-https-serve` / `acr-https-serve-routes` (Ed25519 cert + seed; `:tls-session-tickets t` in `acr-https-serve-opts` enables ephemeral per-instance tickets).
   - Pinned clients: `acr-https-fetch-pinned` (one-shot) and `acr-https-connect-pinned` / `acr-https-session-request` (pass returned updated session to next call) / `acr-https-session-close`.
-- [`acr_http_pool`](../lib/acr_http_pool.aln): `http-pool-request-pinned-ex(pool, scheme, dial, port, method, path, headers, body, opts)` is the typed variant of `http-pool-request-pinned` for `"http"` and `"https"`. It returns `(res/Result HttpPoolRespEx HttpPoolErr)` with the status, raw headers in wire order, final head byte count and body on success.
+- [`acr_http_pool`](../lib/acr_web_mods/acr_http_pool.aln): `http-pool-request-pinned-ex(pool, scheme, dial, port, method, path, headers, body, opts)` is the typed variant of `http-pool-request-pinned` for `"http"` and `"https"`. It returns `(res/Result HttpPoolRespEx HttpPoolErr)` with the status, raw headers in wire order, final head byte count and body on success.
   - `HttpPoolReqOpts` sets one absolute monotonic deadline, a cumulative wire head cap (`64 B` to `1 MiB`), and a body cap (`0` means `16 MiB`, at most `1 GiB`, subject to the dial's `max-response-bytes`). Build default options with `http-pool-req-opts-default`.
   - `no-reuse` opens a fresh connection without offering or storing TLS tickets. Reuse also requires an empty HTTP remainder and no buffered TLS read-ahead. An empty local buffer cannot rule out bytes sent later by an upstream, so use `no-reuse` if the upstream cannot be trusted to sequence HTTP/1.1 responses.
   - `PoolErrReset0` reports a transport failure before any response byte. `PoolErrReset` reports a transport failure or premature EOF after the response started and is never retried. Other failures are `PoolErrInvalid`, `PoolErrTrust`, `PoolErrConnect` (plaintext dial), `PoolErrTlsOrConnect` (TLS connector, never retried), `PoolErrTimeout`, `PoolErrHeadTooLarge`, `PoolErrBodyTooLarge`, `PoolErrProtocol` (including `101 Switching Protocols`), `PoolErrBusy`, and `PoolErrClosed`.
