@@ -260,7 +260,7 @@
   (let* ((hdr (read-file (sh/path-join ptx-dir "rt_cuda_swish_ln_ptx.h")))
          (mod (extract-sm80-ptx-lines (s/split-lines hdr) nil (strbuf-new 262144)))
          (drv (sh/path-join tmp "probe_sw_fp8_gen.aln"))
-         (_c1 (write-file (sh/path-join tmp "emit_swish_ln_util.aln") (read-file "ext/ml/kernels/emit_swish_ln_util.aln")))
+         (_c1 (write-file (sh/path-join tmp "emit_swish_ln_util.aln") (read-file "ext/ml/kernels/emit_serve_mods/emit_swish_ln_util.aln")))
          (_c2 (write-file (sh/path-join tmp "emit_ptx_common.aln") (read-file "ext/ml/kernels/emit_ptx_common.aln")))
          (_wd (write-file drv (probe-sw-fp8-gen-src)))
          (pr (sh/exec-cmd (list alien-bin "-O1" "--lib-dir" "lib" "--file" drv "--run" "main") ""))

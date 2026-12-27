@@ -1,6 +1,6 @@
 /* C11 CUDA Driver runtime wrapper for Hopper sm_90a WGMMA+TMA & sm_80/sm_89 fallbacks.
- * Build-time PTX overlay (rt_cuda_sm90a_wgmma_ptx.h) is emitted by ext/ml/kernels/emit_ml_ptx.aln
- * from Pure-Alien emitter ext/ml/kernels/emit_sm90a_wgmma.aln.
+ * PTX overlay rt_cuda_sm90a_wgmma_ptx.h from ext/ml/kernels/emit_ml_ptx.aln
+ * uses ext/ml/kernels/emit_serve_mods/emit_sm90a_wgmma.aln.
  *
  * Self-contained zero-Python C11 CUDA Driver runtime for:
  *   - P1: Hopper sm_90a WGMMA + 3D-TMA Fused Jagged Attention (D in {64, 128, 192, 256},

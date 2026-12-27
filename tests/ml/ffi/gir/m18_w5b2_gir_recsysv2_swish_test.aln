@@ -449,9 +449,9 @@
   (check-emitters-hygiene!
     '("ext/ml/kernels/emit_train_mods/emit_recsys_v2.aln"
       "ext/ml/kernels/emit_train_mods/emit_recsys_v2_tbe.aln"
-      "ext/ml/kernels/emit_swish_ln.aln"
-      "ext/ml/kernels/emit_swish_ln_fast.aln"
-      "ext/ml/kernels/emit_swish_ln_util.aln"))
+      "ext/ml/kernels/emit_serve_mods/emit_swish_ln.aln"
+      "ext/ml/kernels/emit_serve_mods/emit_swish_ln_fast.aln"
+      "ext/ml/kernels/emit_serve_mods/emit_swish_ln_util.aln"))
   (print "[PASS] Gate 1: all 5 converted emitters have 0 B raw PTX literals and <= 1,500 LOC")
   (test-cabi-primitives!)
   (sh/with-temp-dir "m18_w5b2_gir"
