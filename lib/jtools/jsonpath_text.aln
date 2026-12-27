@@ -362,10 +362,14 @@
   (def- (vec-blit v) ((src (vec v)) (lo i64) (hi i64) (dst (!vec v)) (dst-off i64)) -> (!vec v)
     (if (fx>= lo hi) dst (vec-blit src (fx+ lo 1) hi (put dst dst-off (at src lo)) (fx+ dst-off 1))))
 
-  ;; Inserts val at index i of xs using a single unique vector allocation (zero cons cells).
+  ;; Appends with the vector primitive, or fills a unique vector for an interior insert.
   (def- (vec-insert-at v) ((xs (vec v)) (i i64) (val v)) -> (vec v)
-    (let* ((n (len xs)) ((d0 (!vec v)) (vec-make (fx+ n 1) val))
-           ((d1 (!vec v)) (vec-blit xs 0 i d0 0)) ((d2 (!vec v)) (vec-blit xs i n d1 (fx+ i 1)))) d2))
+    (let ((n (vec-len xs)))
+      (if (and (fx= i n) (fx< n 33554432))
+        (vec-push xs val)
+        (let* (((d0 (!vec v)) (vec-make (fx+ n 1) val))
+               ((d1 (!vec v)) (vec-blit xs 0 i d0 0)))
+          (vec-blit xs i n d1 (fx+ i 1))))))
 
   ;; Removes element at index i of xs using a single unique vector allocation (zero cons cells).
   (def- (vec-remove-at v) ((xs (vec v)) (i i64)) -> (vec v)

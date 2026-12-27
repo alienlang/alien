@@ -390,23 +390,29 @@
 
   ;; Edit codes (0 keep, 1 remove a-element, 2 add b-element) of an LCS of a[off, off+n) and b[off, off+m).
   (def- lcs-codes ((a i64-vec) (b i64-vec) (off i64) (n i64) (m i64)) -> (list i64)
-    (let ((tab (lcs-fill a b off n m (fx- n 1) (fx- m 1) (i64-vec-make (fx* (fx+ n 1) (fx+ m 1)) 0))))
+    (let ((tab (lcs-fill a b off (fx+ m 1) (fx- n 1) (i64-vec-make (fx* (fx+ n 1) (fx+ m 1)) 0))))
       (reverse (lcs-walk a b off n m tab 0 0 nil))))
 
-  ;; Fills tab[i * (m + 1) + j] with the LCS length of a[off+i, off+n) and b[off+j, off+m), bottom-right first.
-  (def- lcs-fill ((a i64-vec) (b i64-vec) (off i64) (n i64) (m i64) (i i64) (j i64) (tab !i64-vec)) -> !i64-vec
-    (cond
-      ((fx< i 0) tab)
-      ((fx< j 0) (lcs-fill a b off n m (fx- i 1) (fx- m 1) tab))
-      (t
-       (let* ((w (fx+ m 1))
-              (k (fx+ (fx* i w) j))
-              (v (if (fx= (i64-vec-ref a (fx+ off i)) (i64-vec-ref b (fx+ off j)))
-                   (fx+ (i64-vec-ref tab (fx+ k (fx+ w 1))) 1)
-                   (let ((down (i64-vec-ref tab (fx+ k w)))
-                         (right (i64-vec-ref tab (fx+ k 1))))
-                     (if (fx>= down right) down right)))))
-         (lcs-fill a b off n m i (fx- j 1) (i64-vec-set tab k v))))))
+  ;; Fills one row right to left, carrying both right neighbors from the previous column.
+  (def- lcs-fill-row ((id i64) (b i64-vec) (j i64) (off i64) (k i64) (w i64)
+                     (right i64) (diag i64) (tab !i64-vec)) -> !i64-vec
+    (if (fx< j off)
+      tab
+      (let* ((down (i64-vec-ref tab (fx+ k w)))
+             (v
+               (cond
+                 ((fx= id (i64-vec-ref b j)) (fx+ diag 1))
+                 ((fx>= down right) down)
+                 (t right))))
+        (lcs-fill-row id b (fx- j 1) off (fx- k 1) w v down (i64-vec-set tab k v)))))
+
+  ;; Fills the LCS suffix lengths from the last row up. The sentinel row and column stay zero.
+  (def- lcs-fill ((a i64-vec) (b i64-vec) (off i64) (w i64) (i i64) (tab !i64-vec)) -> !i64-vec
+    (if (fx< i 0) tab
+      (let* ((id (i64-vec-ref a (fx+ off i)))
+             (j (fx- w 2)))
+        (lcs-fill a b off w (fx- i 1)
+          (lcs-fill-row id b (fx+ off j) off (fx+ (fx* i w) j) w 0 0 tab)))))
 
   ;; Reads an edit script off the filled table from (i, j), consing codes onto acc in reverse.
   (def- lcs-walk ((a i64-vec) (b i64-vec) (off i64) (n i64) (m i64) (tab i64-vec) (i i64) (j i64) (acc (list i64))) -> (list i64)
