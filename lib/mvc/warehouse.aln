@@ -245,17 +245,20 @@
   (def mvc-dw-result->lines ((res0 aql/DwAqlResult)) -> (list str)
     (format-rows-loop (aql/dwaqlresult-rows res0) nil))
 
-  ;; Build TxnDel ops for targets belonging to proj.table-id.
+  ;; Build TxnDel ops for non-reserved targets belonging to proj.table-id.
   (def- intent-targets->dels ((ts (list era/CleanupTarget)) (tid i64) (acc (list st/TxnOp)))
       -> (list st/TxnOp)
-    (if (null ts)
-      (reverse acc)
-      (let ((tg (car ts)))
-        (intent-targets->dels
-          (cdr ts) tid
-          (if (fx= (era/cleanuptarget-table-id tg) tid)
-            (cons (st/TxnDel tid (era/cleanuptarget-pk tg)) acc)
-            acc)))))
+    (cond
+      ((era/privacy-reserved-table-p tid) nil)
+      ((null ts) (reverse acc))
+      (t
+       (let* ((tg (car ts))
+              (tg-tid (era/cleanuptarget-table-id tg)))
+         (intent-targets->dels
+           (cdr ts) tid
+           (if (and (fx= tg-tid tid) (not (era/privacy-reserved-table-p tg-tid)))
+             (cons (st/TxnDel tid (era/cleanuptarget-pk tg)) acc)
+             acc))))))
 
   ;; Apply one CleanupIntent to MvcWhView (idempotent, per-purpose-bit consent check).
   (def mvc-dw-view-apply-cleanup-intent ((wh MvcWhView) (it era/CleanupIntent)
