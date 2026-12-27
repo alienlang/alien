@@ -5,6 +5,8 @@
 ;;; driver's Fake, which refuses stale handles, so the checks need no native library and can hold a call halfway.
 ;;; Needs kotlinc (whose lib folder has the coroutines jar) and java; prints [SKIP] without them.
 
+(import db_mobile.proto :as pr)
+(import result :as res)
 (import sh :as sh)
 (import str :as s)
 
@@ -97,6 +99,7 @@ object Fake {
   @Volatile var cancelGate = CountDownLatch(0)
   @Volatile var entered = CountDownLatch(1)
   @Volatile var reply = ByteArray(0)
+  @Volatile var request = ByteArray(0)
   @Volatile var closeStatus = 0
   @Volatile var destroyStatus = 0
   @Volatile var execStatus = 0
@@ -154,7 +157,11 @@ object Fake {
         \"nativePollDurabilityLoss\" ->
           if (losses == 0L) 0 else { longArrayOf(losses, losses + 1L).copyInto(args[1] as LongArray); 1 }
         \"nativeDbManifestGeneration\" -> { (args[1] as LongArray)[0] = 42L; 0 }
-        \"nativeDbExecRaw\" -> { (args[2] as IntArray)[0] = execStatus; reply }
+        \"nativeDbExecRaw\", \"nativeDbSyncStepDurable\" -> {
+          request = (args[1] as ByteArray).copyOf()
+          (args[2] as IntArray)[0] = execStatus
+          reply
+        }
         \"nativeRandomBytes\" -> null
         else -> 0
       }
@@ -488,13 +495,137 @@ suspend fun slowCollectors() = withTimeout(20_000) {
   db.shutdown()
 }
 
-/** An ADMR answer with this engine status and the text \"why\". */
-fun answer(status: Int): ByteArray {
-  val m = AdmqValue.encodeRequest(status, AdmqValue.StringVal(\"why\"))
+/** Frame a test-only ADMR response, including status codes the Alien encoder declines. */
+fun response(body: AdmqValue, status: Int = 0): ByteArray {
+  val m = AdmqValue.encodeRequest(status, body)
   m[3] = 'R'.code.toByte()
+  refreshCrc(m)
+  return m
+}
+
+fun refreshCrc(m: ByteArray) {
   val crc = AdmqValue.crc32c(m, 0, m.size - 4)
   for (i in 0..3) m[m.size - 4 + i] = (crc ushr (8 * i)).toByte()
+}
+
+fun answer(status: Int) = response(AdmqValue.StringVal(\"why\"), status)
+
+/** Give deliberately malformed bodies valid outer framing and CRC. */
+fun rawResponse(body: ByteArray): ByteArray {
+  val m = response(AdmqValue.Null).copyOf(20 + body.size)
+  body.copyInto(m, 16)
+  java.nio.ByteBuffer.wrap(m).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(8, m.size)
+  refreshCrc(m)
   return m
+}
+
+suspend fun badBody(body: ByteArray, what: String) {
+  need(fails { AdmrCodec.decodeResponse(rawResponse(body)) }?.status == AlienDBStatus.BAD_RECORD, what)
+}
+
+/** Check exact wire limits and reject malformed fields inside a valid envelope. */
+suspend fun wireBounds() {
+  val requestPayload = AlienDB.MAX_REQUEST_BYTES - 25
+  need(AdmqValue.encodeRequest(AlienDBOp.QUERY, AdmqValue.BytesVal(ByteArray(requestPayload))).size ==
+    AlienDB.MAX_REQUEST_BYTES, \"exact request budget\")
+  need(fails { AdmqValue.encodeBody(AdmqValue.BytesVal(ByteArray(requestPayload + 1))) }?.status ==
+    AlienDBStatus.BAD_ARG, \"one over request budget\")
+  val responsePayload = AlienDB.MAX_RESPONSE_BYTES - 25
+  need(AdmrCodec.decodeOkBody(response(AdmqValue.BytesVal(ByteArray(responsePayload)))).asBytes()?.size ==
+    responsePayload, \"exact response budget\")
+  need(fails { AdmrCodec.decodeResponse(response(AdmqValue.BytesVal(ByteArray(responsePayload + 1)))) }?.status ==
+    AlienDBStatus.BAD_RECORD, \"one over response budget\")
+
+  badBody(byteArrayOf(3, 0, 0, 0, 0, 0, 0, 0), \"cut integer\")
+  badBody(byteArrayOf(5, 1, 0, 0), \"cut string length\")
+  badBody(byteArrayOf(6, 2, 0, 0, 0, 1), \"cut bytes payload\")
+  badBody(byteArrayOf(7, 2, 0, 0, 0, 0), \"cut list payload\")
+  badBody(byteArrayOf(0, 0), \"trailing bytes\")
+
+  val fullList = List(65_536) { AdmqValue.Null }
+  need(AdmrCodec.decodeOkBody(response(AdmqValue.ListVal(fullList))).asList()?.size == 65_536, \"exact list cap\")
+  need(fails { AdmqValue.encodeBody(AdmqValue.ListVal(fullList + AdmqValue.Null)) }?.status ==
+    AlienDBStatus.BAD_ARG, \"one over request list cap\")
+  val overList = ByteArray(5 + 65_537)
+  overList[0] = 7
+  java.nio.ByteBuffer.wrap(overList).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(1, 65_537)
+  badBody(overList, \"one over response list cap\")
+
+  for (tag in byteArrayOf(5, 6)) {
+    val field = byteArrayOf(tag, 0, 0, 0, 0, 0)
+    for (length in listOf(Int.MAX_VALUE, Int.MAX_VALUE - 8)) {
+      java.nio.ByteBuffer.wrap(field).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(1, length)
+      badBody(field, \"overflowing length $length for tag $tag\")
+      badBody(byteArrayOf(7, 1, 0, 0, 0) + field, \"nested overflowing length $length for tag $tag\")
+    }
+  }
+}
+
+/** Exercise all value tags against packets emitted by the Pure Alien codec. */
+suspend fun wireContract(fixtures: java.io.File) {
+  val bytes = byteArrayOf(0, 0x80.toByte(), 0xff.toByte())
+  val text = \"caf\\u00e9\"
+  val n = -72623859790382856L
+  val value = AdmqValue.ListVal(listOf(AdmqValue.Null, AdmqValue.BoolVal(false), AdmqValue.BoolVal(true),
+    AdmqValue.IntVal(n), AdmqValue.DoubleVal(1.25), AdmqValue.StringVal(text), AdmqValue.BytesVal(bytes)))
+  val request = java.io.File(fixtures, \"request.bin\").readBytes()
+  need(AdmqValue.encodeRequest(AlienDBOp.QUERY, value).contentEquals(request), \"canonical ADMQ packet\")
+  need(AdmqValue.encodeBody(value).contentEquals(request.copyOfRange(16, request.size - 4)), \"raw ADMP body\")
+  val response = java.io.File(fixtures, \"response.bin\").readBytes()
+  val items = AdmrCodec.decodeOkBody(response).asList()!!
+  need(items.subList(0, 6) == listOf(AdmrValue.Null, AdmrValue.BoolVal(false), AdmrValue.BoolVal(true),
+    AdmrValue.IntVal(n), AdmrValue.DoubleVal(1.25), AdmrValue.StringVal(text)), \"ADMR scalar values\")
+  need(items[6].asBytes()!!.contentEquals(bytes), \"ADMR bytes\")
+  val crcInput = \"_123456789_\".toByteArray()
+  need(AdmqValue.crc32c(crcInput, 1, 9).toUInt() == 0xe3069283u, \"CRC32C known answer with offset\")
+  val corrupt = response.copyOf().also { it[16] = 0 }
+  val crcError = fails { AdmrCodec.decodeResponse(corrupt) }
+  need(crcError?.status == AlienDBStatus.BAD_RECORD && crcError.message == \"ADMR CRC32C mismatch\", \"CRC rejection\")
+  val badUtf8 = response(AdmqValue.BytesVal(byteArrayOf(0xff.toByte()))).also { it[16] = 5; refreshCrc(it) }
+  need(fails { AdmrCodec.decodeResponse(badUtf8) }?.message == \"ADMR invalid UTF-8\", \"malformed ADMR text\")
+  need(fails { AdmrCodec.decodeResponse(response.copyOf().also { it[4] = 2 }) }?.message ==
+    \"ADMR bad version or total length\", \"version rejected before CRC\")
+  need(fails { AdmrCodec.decodeResponse(response.copyOf().also { it[0] = 0 }) }?.message == \"ADMR bad magic\", \"magic rejection\")
+  need(fails { AdmqValue.encodeBody(AdmqValue.DoubleVal(Double.NaN)) }?.message == \"ADMQ requires finite f64 values\", \"NaN\")
+  need(AdmqValue.encodeBody(AdmqValue.DoubleVal(-0.0)).drop(1).all { it == 0.toByte() }, \"canonical negative zero\")
+  val depth = (1..8).fold(AdmqValue.Null as AdmqValue) { child, _ -> AdmqValue.ListVal(listOf(child)) }
+  need(fails { AdmqValue.encodeBody(depth) }?.message == \"ADMQ nesting exceeds depth 8\", \"request nesting cap\")
+  wireBounds()
+}
+
+/** Keep the durable routes and byte-specific diagnostics visible to Kotlin callers. */
+suspend fun wireRouting() {
+  val db = newDb()
+  need(fails { db.open(\"bad.c\") }?.message == \"database name contains invalid ASCII byte 46\", \"database name grammar\")
+  need(fails { AlienDB.validateBridgeStoreId(\"bad\\u00e9\") }?.message == \"store-id contains invalid ASCII byte 195\", \"store ID bytes\")
+  need(fails { AlienDB.validateBridgeQueryTag(\"q..a\") }?.message == \"query-tag cannot contain '..'\", \"query tag dots\")
+  AlienDB.validateBridgeQueryTag(\"q.a:b_c-9\")
+  db.open(\"a\")
+  val empty = AdmqValue.Null
+  for (op in listOf(16, 48, 49, 50, 51, 64, 65, 66, 67, 68, 69)) {
+    val e = fails { db.execRaw(AdmqValue.encodeRequest(op, empty)) }
+    need(e?.message == \"raw storage-pump/storage-report opcode $op disallowed in execRaw\", \"raw opcode $op\")
+  }
+  for (action in 1L..2L) {
+    val e = fails { db.execRaw(AdmqValue.encodeRequest(AlienDBOp.MAINTAIN, AdmqValue.ListVal(listOf(AdmqValue.IntVal(action))))) }
+    need(e?.message == \"raw OP-MAINTAIN action $action disallowed in execRaw; use maintainCheckpoint()\", \"checkpoint action $action\")
+  }
+  need(Fake.count(\"nativeDbExecRaw\") == 0, \"blocked requests stopped before JNI\")
+  Fake.reply = response(empty)
+  need(fails { db.syncJoin(11L, 22L) }?.message == \"invalid syncJoin response\", \"sync join response type\")
+  need(fails { db.syncCreateGroup(11L, 22L) }?.message == \"invalid syncCreateGroup response\", \"sync create response type\")
+  Fake.reply = response(AdmqValue.ListVal(listOf(AdmqValue.IntVal(11L), AdmqValue.IntVal(3L), empty, AdmqValue.BoolVal(true))))
+  val expected = AlienDBSyncBindResult(11L, 3L, true)
+  need(db.syncCreateGroup(11L, 22L) == expected && Fake.request[12].toInt() == 48, \"durable sync create\")
+  need(db.syncJoin(11L, 22L) == expected && Fake.request[12].toInt() == 49, \"durable sync join\")
+  Fake.reply = response(AdmqValue.ListVal(listOf(AdmqValue.IntVal(2L), empty, AdmqValue.BoolVal(true),
+    AdmqValue.IntVal(3L), empty, empty)))
+  need(db.syncPass(\"peer\", 11L) == AlienDBSyncPassStep(2L, null, true, 3L) && Fake.request[12].toInt() == 50,
+    \"durable sync pass\")
+  need(db.syncStep(1L, \"peer\", byteArrayOf(1), 22L, freeBytes = 33L)[3].asInt() == 3L &&
+    Fake.request[12].toInt() == 51, \"durable sync step\")
+  need(Fake.count(\"nativeDbSyncStepDurable\") == 6, \"durable sync native entry point\")
+  db.shutdown()
 }
 
 /** An app may react to CORRUPT by deleting its data, so only the engine's own corruption status may say so. */
@@ -528,9 +659,10 @@ fun oldConstructors() {
   need(d.message == \"AlienDB error: IO (-16)\" && d.engineStatus == 0, \"the constructor with a default message: ${d.message}\")
 }
 
-fun main() = runBlocking {
+fun main(args: Array<String>) = runBlocking {
+  wireContract(java.io.File(args.single()))
   val checks = listOf<suspend () -> Unit>({ standIn() }, ::cancelledCallers, ::allOpens, { joinedTeardown { it.shutdown() } },
-    { joinedTeardown { it.close() } }, ::closeOnDatabaseThread, ::closeBeforeTeardownStarts, ::deadExecutor, ::races, ::slowCollectors, ::engineStatuses)
+    { joinedTeardown { it.close() } }, ::closeOnDatabaseThread, ::closeBeforeTeardownStarts, ::deadExecutor, ::races, ::slowCollectors, ::engineStatuses, ::wireRouting)
   for (check in checks) { check(); Fake.reset() }
   oldConstructors()
   println(\"KOTLIN_HOST_OK\")
@@ -542,17 +674,34 @@ fun main() = runBlocking {
   (let ((r (sh/exec-timeout 140 nil argv "")))
     (need (and (fx= (at r 0) 0) (s/contains (at r 1) want)) (cat what " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2)))))
 
+;; Write independently encoded ADMQ and ADMR fixtures for the JVM driver's wire checks.
+(def- write-wire-fixtures ((wd str)) -> bool (!fs !io)
+  (let ((body (pr/MvList (vec (pr/MvNull) (pr/MvBool nil) (pr/MvBool t) (pr/MvInt -72623859790382856)
+                           (pr/MvReal 1.25) (pr/MvStr (cat "caf" (bytes-byte 195) (bytes-byte 169)))
+                           (pr/MvBytes (cat (bytes-byte 0) (bytes-byte 128) (bytes-byte 255)))))))
+    (match (pr/admq-encode (pr/OP-QUERY) body)
+      ((res/Ok req)
+       (match (pr/admr-encode 0 body)
+         ((res/Ok resp)
+          (progn (write-file (sh/path-join wd "request.bin") req)
+                 (write-file (sh/path-join wd "response.bin") resp)
+                 t))
+         (_ nil)))
+      (_ nil))))
+
 ;; Build and run both programs in wd.
 (def- run ((root str) (wd str) (kotlinc str) (java str) (jar str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((src (sh/path-join root (sdk-file))) (p (lambda ((n str)) -> str (sh/path-join wd n)))
          (_c (write-file (p "Context.kt") (context-stub)))
          (_f (write-file (p "AlienDB.kt") (s/join-nonempty (fake-lines (s/split-lines (read-file src)) nil "" nil nil) "\n")))
          (_d (write-file (p "Driver.kt") (cat (driver-core) (driver-stand-in) (driver-teardown) (driver-races) (driver-observe))))
+         (fixtures (write-wire-fixtures wd))
          (bad (step "kotlinc -Werror AlienDB.kt" (list kotlinc "-Werror" "-cp" jar "-d" (p "sdk.jar") (p "Context.kt") src) "")))
-    (cond ((fx> bad 0) bad)
+    (cond ((not fixtures) (need nil "cannot encode Alien wire fixtures"))
+          ((fx> bad 0) bad)
           ((fx> (step "kotlinc driver" (list kotlinc "-nowarn" "-include-runtime" "-cp" jar "-d" (p "t.jar") (p "Context.kt")
                                              (p "AlienDB.kt") (p "Driver.kt")) "") 0) 1)
-          (t (step "driver" (list java "-cp" (cat (p "t.jar") ":" jar) "com.alien.dbmobile.DriverKt") "KOTLIN_HOST_OK")))))
+          (t (step "driver" (list java "-cp" (cat (p "t.jar") ":" jar) "com.alien.dbmobile.DriverKt" wd) "KOTLIN_HOST_OK")))))
 
 ;; The coroutines jar: $KOTLINX_COROUTINES_JAR, else the one beside the compiler. With JAVACMD=echo the kotlinc
 ;; launcher prints its java command, whose -cp names the jars of its lib folder. "" when neither is a file.
@@ -583,6 +732,6 @@ fun main() = runBlocking {
           ((null java) (skip "java"))
           ((equal jar "") (skip "kotlinx-coroutines-core-jvm.jar"))
           (t (let ((bad (sh/with-temp-dir "dbm-kotlin-host" (lambda ((wd str)) (run (checkout) wd kotlinc java jar)))))
-               (if (fx= bad 0) (print "[PASS] kotlin_host_test: AlienDB.kt compiles; opens, cancellation, observers, statuses") 0)
+               (if (fx= bad 0) (print "[PASS] kotlin_host_test: AlienDB.kt compiles; opens, cancellation, observers, statuses, wire parity and routing") 0)
                (print bad)
                bad)))))

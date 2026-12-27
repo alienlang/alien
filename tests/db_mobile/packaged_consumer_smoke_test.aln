@@ -157,6 +157,14 @@
                (progn (print-err "[FAIL] build_xcframework.aln did not reject bad/empty --out or positional arg with rc=2") 1))))
     (fx+ f4b (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ f5 f6) (fx+ f7 f8))))))
 
+;; Check the Kotlin declarations against the Alien codec even when kotlinc is unavailable.
+(def- check-kotlin-wire ((root str)) -> i64 (!io !fs-ro !exec)
+  (let* ((dir (sh/realpath root))
+         (r (sh/exec-in-dir dir nil
+              (list (sh/path-join dir "build/alien-run") "--lib-dir" "lib"
+                    "tests/db_mobile/host/gen_kotlin_admp.aln" "--check") "")))
+    (emit-script-result "Kotlin ADMP freshness" (at r 0) (at r 1) (at r 2))))
+
 ;; Validate structural contracts of Android JNI C glue, Kotlin wrapper, and .so build script.
 (def- check-android-files ((root str)) -> i64 (!io !fs-ro !exec)
   (let* ((f1 (audit-file root "ext/db_mobile/android/adm_jni.c"
@@ -193,7 +201,7 @@
                      "enum class MmapOverride" "data class SearchDef" "data class OpenOptions"
                      "encodeOpenDefs(" "MAX_FIELD_WEIGHT" "INDEX_UNAVAILABLE"
                      "UNSUPPORTED_PROFILE(-17)" "115 -> AlienDBStatus.UNSUPPORTED_PROFILE\n"
-                     "MAX_INLINE_VECTOR_EXPORT_BYTES" "tableId: Long? = null" "request[21] == 3.toByte()"
+                     "MAX_INLINE_VECTOR_EXPORT_BYTES" "tableId: Long? = null" "request[actionTagAt].toInt() == AdmpWire.TAG_INT"
                      "suspend fun setMmapEnabled(" "suspend fun mmapEnabled("
                      "fun requestCheckpointCancel()" "suspend fun mappedSegmentCount("
                      "suspend fun saveVectorIndex(" "suspend fun loadVectorIndex("
@@ -231,7 +239,7 @@
          (f5 (if (and (fx= (at bad-api 0) 2) (fx= (at bad-empty 0) 2) (fx= (at bad-pos 0) 2))
                0
                (progn (print-err "[FAIL] build_android_so.aln did not reject bad --api, empty --out, or positional arg with rc=2") 1))))
-    (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) f5)))
+    (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ f5 (check-kotlin-wire root)))))
 
 ;; C compiler for the adm_jni mock-JNI pass: $ALIEN_ML_SAN_CC when it names an executable (it carries the sanitizer
 ;; runtime that a host's system compiler may lack), else the system clang or cc.
