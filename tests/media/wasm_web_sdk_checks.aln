@@ -149,7 +149,7 @@
          "  return seen;\n"
          "}\n"))
 
-  ;; JS command-line modes of the reachability audit: mutate-export-test, forbid and require.
+  ;; JS command-line modes of the reachability audit: mutate-export-test, forbid, exact and require.
   (def- wasm-reach-modes-js () -> str
     (cat "const [mode, pS, pU, ...targets] = process.argv.slice(2);\n"
          "const bS = fs.readFileSync(pS), bU = fs.readFileSync(pU);\n"
@@ -192,6 +192,12 @@
          "process.exit(1); } }\n"
          "  if (targets.length > 1) checkStoredEof(bS);\n"
          "  console.log('REACH_FORBID_OK reachable=' + reach.size + ' checked=' + targets.length);\n"
+         "} else if (mode === 'exact') {\n"
+         "  const [prefix, ...want] = targets, got = [...reachNames].filter(n => n.startsWith(prefix));\n"
+         "  const extra = got.filter(n => !want.includes(n)), missing = want.filter(n => !got.includes(n));\n"
+         "  if (extra.length + missing.length > 0) { console.error('MODULE_SET_DIFF: extra ' + "
+         "[...extra.sort(), '; missing', ...missing.sort()].join(' ')); process.exit(1); }\n"
+         "  console.log('REACH_EXACT_OK functions=' + got.length);\n"
          "} else if (mode === 'require') {\n"
          "  for (const t of targets) { if (!reachNames.has(t)) { console.error('REQUIRED_MISSING: ' + t); "
          "process.exit(1); } }\n"
@@ -209,6 +215,40 @@
                                (list "--file" src "--out-obj" out-path))))
            (r (sh/exec-cmd cmd "")))
       (at r 0)))
+
+  ;; Functions of deflate_enc_ext that PNG output needs. The other encoders of that module add 11 KB of dead Wasm.
+  (def- filtered-encoder-fns () -> (list str)
+    (list "deflate_enc_ext/enc-filt-run" "deflate_enc_ext/filt-blks-str" "deflate_enc_ext/scan-filt"
+          "deflate_enc_ext/search-filt" "deflate_enc_ext/ins-filt"))
+
+  ;; Runs the audit's exact mode: the deflate_enc_ext functions reachable in wasm must be filtered-encoder-fns. It reads
+  ;; the names the compiler emits, not the source, so a renamed scanner fails and a comment can't satisfy it. A scanner
+  ;; inlined into another function is seen through that function, unless that is one of the five allowed ones.
+  (def- run-filtered-only ((eng str) (js str) (stripped str) (named str)) -> (vec any) (!exec !fs-ro)
+    (sh/exec-cmd (append (list eng js "exact" stripped named "deflate_enc_ext/") (filtered-encoder-fns)) ""))
+
+  ;; Positive controls for run-filtered-only, one for each other scanner: (label, call that reaches it, emitted name of the
+  ;; scanner that must be in the reported set). The name goes away with the scanner's path, so a dead control fails.
+  (def- idle-encoder-controls () -> (list (list str))
+    (list (list "dense" "(ext/enc-dense-l6-str s \"\" \"\")" "deflate_enc_ext/scan-dense-l6")
+          (list "multi" "(ext/enc-multi-run-str s 5 \"\" \"\")" "deflate_enc_ext/scan-multi")
+          (list "2way" "(ext/enc-2way-run-str s 1 \"\" \"\")" "deflate_enc_ext/scan-2way")
+          (list "direct" "(ext/enc-2way-run-str s 6 \"\" \"\")" "deflate_enc_ext/d2-scan")))
+
+  ;; Builds each control with the SDK flags and requires run-filtered-only to report exactly the scanner's name (names in
+  ;; the report are separated by spaces). Returns "" or the first failure.
+  (def- idle-control-failure ((alien str) (tmp str) (eng str) (js str) (cs (list (list str)))) -> str (!exec !fs !fs-ro)
+    (if (null cs) ""
+      (let* ((c (car cs))
+             (src (sh/path-join tmp (cat "idle_enc_" (car c) ".aln"))) (out (sh/path-join tmp (cat "idle_enc_" (car c) ".wasm")))
+             (_ (write-file src (cat "(import deflate_enc_ext :as ext)\n"
+                                     "(def leak-call () -> i64 (let ((s (bytes-from-tvec (u8-vec-make 70000 7) 0 70000))) (len "
+                                     (at c 1) ")))\n(export-c \"leak_call\" leak-call () -> i64)\n"))))
+        (if (not (= (build-sdk-wasm-opt alien src out nil) 0)) (cat "control " (car c) ": build failed")
+          (let ((r (run-filtered-only eng js out out)))
+            (if (and (= (at r 0) 1) (s/contains (at r 2) "MODULE_SET_DIFF: extra ") (s/contains (at r 2) (cat " " (at c 2) " ")))
+              (idle-control-failure alien tmp eng js (cdr cs))
+              (cat "control " (car c) ": " (at c 2) " was not reported: " (s/trim (cat (at r 2) (at r 1))))))))))
 
   ;; Runs W13-D Section 6.2 emitted-Wasm non-custom-section identity & call-graph reachability audit
   ;; + 2 negative self-tests.
@@ -244,6 +284,8 @@
             (progn (print "[FAIL] wasm32 reachability audit: unstripped/neg1 build failed") 1)
             (let* ((r-dec (sh/exec-cmd (append (list eng js "forbid" dec-s dec-u) targets) ""))
                    (r-full (sh/exec-cmd (append (list eng js "require" full-s full-u) targets) ""))
+                   (r-filt (run-filtered-only eng js full-s full-u))
+                   (ctl (idle-control-failure alien tmp eng js (idle-encoder-controls)))
                    (r-neg1 (sh/exec-cmd (list eng js "forbid" neg-s neg-u "jpeg_enc/jpeg-encode-opts") ""))
                    (r-neg2 (sh/exec-cmd (list eng js "mutate-export-test" dec-s dec-u) "")))
               (cond
@@ -253,6 +295,9 @@
                 ((not (= (at r-full 0) 0))
                  (progn (print (cat "[FAIL] wasm32 reachability audit (full require): "
                                     (s/trim (cat (at r-full 2) (at r-full 1))))) 1))
+                ((not (and (= (at r-filt 0) 0) (equal ctl "")))
+                 (progn (print (cat "[FAIL] wasm32 reachability audit (idle DEFLATE encoders): "
+                                    (if (equal ctl "") (s/trim (cat (at r-filt 2) (at r-filt 1))) ctl))) 1))
                 ((or (= (at r-neg1 0) 0)
                      (not (s/contains (at r-neg1 2) "FORBIDDEN_REACHABLE: jpeg_enc/jpeg-encode-opts")))
                  (progn (print (cat "[FAIL] wasm32 reachability audit (neg1 leak did not fail closed): "
