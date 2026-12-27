@@ -58,24 +58,20 @@
   (def html-local-single-slash-p ((u str)) -> bool
     (let ((n (len u))) (and (fx>= n 1) (fx= (byte u 0) 47) (or (fx= n 1) (and (not (fx= (byte u 1) 47)) (not (fx= (byte u 1) 92)))))))
   ;; Validate URL against strict allowlist; rejects controls, backslash, and protocol-relative //.
-  (def html-safe-url ((u str)) -> str
-    (let ((n (len u))) (if (and (fx> n 0) (fx>= (url-scheme-prefix-len u n) 0) (not (url-has-bad-fast-p u n))) u "#blocked-url")))
+  (def html-safe-url ((u str)) -> str (let ((n (len u))) (if (fx= n 0) "#blocked-url"
+        (let ((plen (url-scheme-prefix-len u n))) (if (and (fx>= plen 0) (or (and (fx>= n 8) (url-clean-swar-p u plen n))
+              (and (fx>= n 8) (fx< n 32) (url-ascii-safe-short32-p u n)) (not (url-has-bad-fast-p u n)))) u "#blocked-url")))))
   ;; Nonzero iff some byte of the 7-byte word v is zero; its lowest set bit is bit 7 of the lowest zero byte.
   (defmacro swar-zero (v) `(let ((v# ,v)) (fxand (fxand (fx- v# 282578800148737) (fxxor v# 72057594037927935)) 36170086419038336)))
 
   ;; Inline flush of a short clean run s[rs..i) (0..8 bytes as at most two word stores, zero u64 boxing; longer as one slice).
-  (defmacro flush-short! (s rs i sb)
-    `(let ((s# ,s) (rs# ,rs) (k# (fx- ,i ,rs)))
-       (cond
-         ((fx= k# 0) ,sb)
-         ((fx= k# 1) (strbuf-push-byte! ,sb (byte s# rs#)))
-         ((fx< k# 4) (let (((sb# !strbuf) (strbuf-push-u16! ,sb (bytes-u16-at s# rs#)))) (if (fx= k# 2) sb# (strbuf-push-byte! sb# (byte s# (fx+ rs# 2))))))
-         ((fx< k# 7)
-          (let (((sb# !strbuf) (strbuf-push-u32! ,sb (bytes-u32-at s# rs#))))
-            (cond ((fx= k# 4) sb#) ((fx= k# 5) (strbuf-push-byte! sb# (byte s# (fx+ rs# 4)))) (t (strbuf-push-u16! sb# (bytes-u16-at s# (fx+ rs# 4)))))))
-         ((fx= k# 7) (strbuf-push-u56! ,sb (bytes-u56-at s# rs#)))
-         ((fx= k# 8) (strbuf-push-u32! (strbuf-push-u32! ,sb (bytes-u32-at s# rs#)) (bytes-u32-at s# (fx+ rs# 4))))
-         (t (strbuf-push-slice! ,sb s# rs# (fx+ rs# k#))))))
+  (defmacro flush-short! (s rs i sb) `(let ((s# ,s) (rs# ,rs) (k# (fx- ,i ,rs))) (cond ((fx= k# 0) ,sb)
+        ((fx= k# 1) (strbuf-push-byte! ,sb (byte s# rs#)))
+        ((fx< k# 4) (let (((sb# !strbuf) (strbuf-push-u16! ,sb (bytes-u16-at s# rs#)))) (if (fx= k# 2) sb# (strbuf-push-byte! sb# (byte s# (fx+ rs# 2))))))
+        ((fx< k# 7) (let (((sb# !strbuf) (strbuf-push-u32! ,sb (bytes-u32-at s# rs#))))
+           (cond ((fx= k# 4) sb#) ((fx= k# 5) (strbuf-push-byte! sb# (byte s# (fx+ rs# 4)))) (t (strbuf-push-u16! sb# (bytes-u16-at s# (fx+ rs# 4)))))))
+        ((fx= k# 7) (strbuf-push-u56! ,sb (bytes-u56-at s# rs#)))
+        ((fx= k# 8) (strbuf-push-u32! (strbuf-push-u32! ,sb (bytes-u32-at s# rs#)) (bytes-u32-at s# (fx+ rs# 4)))) (t (strbuf-push-slice! ,sb s# rs# (fx+ rs# k#))))))
 
   ;; Flush clean slice s[rs..i) into sb (sb FIRST -> PWF!).
   (def- flush-run! ((sb !strbuf) (s str) (rs i64) (i i64)) -> !strbuf (if (fx<= i rs) sb (flush-short! s rs i sb)))
@@ -99,20 +95,25 @@
             (y3# (u64-or (u64+ (u64-and t3# m7f#) m7f#) t3#))
             (u# (u64-and (u64-shr (u64-not (u64-and (u64-and y1# y2#) y3#)) 7) m01#)))
        (if (fixnump u#) u# 1)))
-  ;; Exact 8-byte u64 SWAR predicate: true iff all 8 bytes of w are printable ASCII [32..126] (zero C0, DEL, or high-bit).
-  (defmacro attr-ascii-u64-p (w)
-    `(let ((aw# ,w))
-       (u64= (u64-and (u64-or (u64-or aw# (u64- aw# 2314885530818453536)) (u64+ aw# 72340172838076673))
-                      (u64-or (u64-shl 2155905152 32) 2155905152)) 0)))
-  ;; True iff every byte of s[0..n) (8 <= n < 32) is printable ASCII [32..126] (zero C0/DEL/UTF-8, single 1..4-word SWAR).
-  (def- attr-ascii-short32-p ((s str) (n i64)) -> bool
-    (let ((w0 (bytes-u64-at s 0)) (wn (bytes-u64-at s (fx- n 8))))
-      (and (attr-ascii-u64-p w0)
-           (or (fx= n 8)
-               (and (attr-ascii-u64-p wn)
-                    (or (fx<= n 16)
-                        (and (attr-ascii-u64-p (bytes-u64-at s 8))
-                             (or (fx<= n 24) (attr-ascii-u64-p (bytes-u64-at s 16))))))))))
+  ;; Nonzero iff any byte of u64 word w is C0 (<= 31), DEL (127), or non-ASCII (>= 128).
+  (defmacro attr-ctl-bad-u64 (w) `(let ((aw# ,w)) (u64-or (u64-or aw# (u64- aw# 2314885530818453536)) (u64+ aw# 72340172838076673))))
+  ;; Single-pass 1..4-word u64 SWAR classifier for 8 <= n < 32 attrs: -1=C0/DEL/UTF-8, 0=clean, else mask64|(widx<<1) (bits 1..2 disjoint from 0x0101...!).
+  (def- attr-scan-short32 ((s str) (n i64)) -> i64
+    (let ((w0 (bytes-u64-at s 0)) (wn (bytes-u64-at s (fx- n 8))) (m80 (u64-or (u64-shl 2155905152 32) 2155905152))) (cond
+        ((fx= n 8) (if (not (u64= (u64-and (attr-ctl-bad-u64 w0) m80) 0)) -1 (html-special-mask64 w0)))
+        ((fx<= n 16) (if (not (u64= (u64-and (u64-or (attr-ctl-bad-u64 w0) (attr-ctl-bad-u64 wn)) m80) 0)) -1
+           (let ((m0 (html-special-mask64 w0))) (if (not (fx= m0 0)) m0
+               (let ((mn (fxand (html-special-mask64 wn) (fx- 0 (fxshl 1 (fxshl (fx- 16 n) 3)))))) (if (fx= mn 0) 0 (fxor mn 6)))))))
+        (t (let* ((w1 (bytes-u64-at s 8)) (w2 (if (fx<= n 24) wn (bytes-u64-at s 16)))
+                  (bad (u64-or (u64-or (attr-ctl-bad-u64 w0) (attr-ctl-bad-u64 w1)) (u64-or (attr-ctl-bad-u64 w2) (attr-ctl-bad-u64 wn)))))
+             (if (not (u64= (u64-and bad m80) 0)) -1 (let ((m0 (html-special-mask64 w0))) (if (not (fx= m0 0)) m0
+                   (let ((m1 (html-special-mask64 w1))) (if (not (fx= m1 0)) (fxor m1 2)
+                       (let ((m2 (if (fx<= n 24) 0 (html-special-mask64 w2)))) (if (not (fx= m2 0)) (fxor m2 4)
+                           (let ((mn (fxand (html-special-mask64 wn) (fx- 0 (fxshl 1 (fxshl (fx- (if (fx<= n 24) 24 32) n) 3))))))
+                             (if (fx= mn 0) 0 (fxor mn 6)))))))))))))))
+  ;; Decode packed attr-scan-short32 hit (> 0) into push-text-swar! word offset and mask (bits 1..2 hold widx 0..3).
+  (defmacro push-swar-hit! (sb s n pk) `(let* ((pa--pk ,pk) (pa--wi (fxand (fxshr pa--pk 1) 3)) (pa--m (fxand pa--pk -7))
+       (pa--off (case pa--wi (0 0) (1 8) (2 16) (else (fx- ,n 8))))) (push-text-swar! ,sb ,s 0 pa--off pa--m ,n)))
   ;; Non-boxing 8-byte SWAR mask at s[pos..pos+8) (inlineable -> zero calls inside push-text-swar!).
   (def- html-special-mask64-at ((s str) (pos i64)) -> i64 (html-special-mask64 (bytes-u64-at s pos)))
   ;; Non-boxing SWAR mask for 1..7 byte short string s (inlineable -> zero call for clean short strings!).
@@ -157,27 +158,21 @@
            (if (fx< p 0) (flush-run! sb s i n)
              (push-text-loop (push-entity! (if (fx= i p) sb (flush-run! sb s i p)) (byte s p)) s (fx+ p 1) n))))))
 
-  ;; Stream HTML-escaped text directly into !strbuf for s with 8 <= n < 32 via inline 8-byte SWAR windows (compact -> small .text + Wasm32!).
-  (def- push-text-short32! ((sb !strbuf) (s str) (n i64)) -> !strbuf
-    (let ((m0 (html-special-mask64-at s 0)))
-      (cond
-        ((not (fx= m0 0)) (push-text-swar! sb s 0 0 m0 n))
-        ((fx= n 8) (flush-run! sb s 0 8))
-        ((fx<= n 16)
-         (let* ((w1 (fx- n 8)) (m1 (fxand (html-special-mask64-at s w1) (fx- 0 (fxshl 1 (fxshl (fx- 8 w1) 3))))))
+  ;; Stream HTML-escaped text directly into !strbuf for s with 8 <= n < 32 via inline 1..4-word SWAR (0 push-text-swar! calls on clean!).
+  (def- push-text-short32! ((sb !strbuf) (s str) (n i64)) -> !strbuf (let ((m0 (html-special-mask64-at s 0))) (cond
+        ((not (fx= m0 0)) (push-text-swar! sb s 0 0 m0 n)) ((fx= n 8) (flush-run! sb s 0 8))
+        ((fx<= n 16) (let* ((w1 (fx- n 8)) (m1 (fxand (html-special-mask64-at s w1) (fx- 0 (fxshl 1 (fxshl (fx- 8 w1) 3))))))
            (if (fx= m1 0) (strbuf-push-str! sb s) (push-text-swar! sb s 0 w1 m1 n))))
-        (t (push-text-swar! sb s 0 8 (html-special-mask64-at s 8) n)))))
+        (t (let ((m1 (html-special-mask64-at s 8))) (if (not (fx= m1 0)) (push-text-swar! sb s 0 8 m1 n)
+             (let ((m2 (if (fx<= n 24) 0 (html-special-mask64-at s 16)))) (if (not (fx= m2 0)) (push-text-swar! sb s 0 16 m2 n)
+                 (let* ((w (fx- n 8)) (mw (fxand (html-special-mask64-at s w) (fx- 0 (fxshl 1 (fxshl (fx- (if (fx<= n 24) 16 24) w) 3))))))
+                   (if (fx= mw 0) (strbuf-push-str! sb s) (push-text-swar! sb s 0 w mw n)))))))))))
 
-  ;; Stream HTML-escaped text directly into !strbuf with zero intermediate string allocations: short text (< 32 bytes)
-  ;; is escaped inline via SWAR windows, longer text skips clean spans via SIMD bytes-find-html-special.
-  (def strbuf-push-html-text! ((sb !strbuf) (s str)) -> !strbuf
-    (let ((n (len s)))
-      (cond
-        ((fx= n 0) sb)
+  ;; Stream HTML-escaped text directly into !strbuf with zero intermediate string allocations (< 32 B SWAR, >= 32 B SIMD).
+  (def strbuf-push-html-text! ((sb !strbuf) (s str)) -> !strbuf (let ((n (len s))) (cond ((fx= n 0) sb)
         ((fx< n 8) (let ((m (html-special-mask64-short s n))) (if (fx= m 0) (flush-run! sb s 0 n) (push-text-swar! sb s 0 0 m n))))
         ((fx< n 32) (push-text-short32! sb s n))
-        (t (let ((p (bytes-find-html-special s 0)))
-             (if (fx< p 0) (strbuf-push-str! sb s)
+        (t (let ((p (bytes-find-html-special s 0))) (if (fx< p 0) (strbuf-push-str! sb s)
                (push-text-loop (push-entity! (if (fx= p 0) sb (flush-run! sb s 0 p)) (byte s p)) s (fx+ p 1) n)))))))
 
   ;; True iff 7-byte word w contains no C0 control byte (<= 31).
@@ -252,23 +247,16 @@
                (if (fx< p 0) (push-attr-span! sb s i n)
                  (push-attr-loop (push-entity! (push-attr-span! sb s i p) (byte s p)) s (fx+ p 1) n))))))
 
-  ;; Stream an escaped HTML attribute value into !strbuf (single-pass 8B SWAR for clean printable ASCII < 32 B).
-  (def strbuf-push-html-attr! ((sb !strbuf) (s str)) -> !strbuf
-    (let ((n (len s)))
-      (cond
-        ((fx= n 0) sb)
-        ((fx< n 8)
-         (let ((k (find-attr-short s 0 n))) (if (fx< k 0) (flush-run! sb s 0 n) (push-attr-tail! (flush-run! sb s 0 k) s k n))))
-        ((and (fx< n 32) (attr-ascii-short32-p s n)) (push-text-short32! sb s n))
-        ((fx< n 16)
-         (let ((k (find-attr-short s 0 n))) (if (fx< k 0) (strbuf-push-str! sb s) (push-attr-tail! (flush-run! sb s 0 k) s k n))))
-        (t (let ((p (bytes-find-html-special s 0)))
-             (if (fx< p 0)
-               (if (fx< n 32)
-                 (let ((c (find-ctl-swar s 0 n)))
-                   (if (fx< c 0) (strbuf-push-str! sb s) (push-attr-span-swar! (flush-run! sb s 0 c) s (fx+ c 1) n)))
-                 (let ((c0 (find-c0-simd s 0 n nil 0)) (del (find-del s 0 n)))
-                   (if (and (fx>= c0 n) (fx>= del n)) (strbuf-push-str! sb s) (push-attr-span-loop! sb s 0 n c0 del))))
+  ;; Stream an escaped HTML attribute value into !strbuf (single-pass 8B SWAR for printable ASCII < 32 B: 0 double scan!).
+  (def strbuf-push-html-attr! ((sb !strbuf) (s str)) -> !strbuf (let ((n (len s))) (cond ((fx= n 0) sb)
+        ((fx< n 8) (let ((k (find-attr-short s 0 n))) (if (fx< k 0) (flush-run! sb s 0 n) (push-attr-tail! (flush-run! sb s 0 k) s k n))))
+        ((fx< n 32) (let ((pk (attr-scan-short32 s n))) (cond ((fx= pk 0) (strbuf-push-str! sb s)) ((fx> pk 0) (push-swar-hit! sb s n pk))
+             ((fx< n 16) (let ((k (find-attr-short s 0 n))) (if (fx< k 0) (strbuf-push-str! sb s) (push-attr-tail! (flush-run! sb s 0 k) s k n))))
+             (t (let ((p (bytes-find-html-special s 0))) (if (fx< p 0) (let ((c (find-ctl-swar s 0 n)))
+                      (if (fx< c 0) (strbuf-push-str! sb s) (push-attr-span-swar! (flush-run! sb s 0 c) s (fx+ c 1) n)))
+                    (push-attr-loop (push-entity! (push-attr-span! sb s 0 p) (byte s p)) s (fx+ p 1) n)))))))
+        (t (let ((p (bytes-find-html-special s 0))) (if (fx< p 0) (let ((c0 (find-c0-simd s 0 n nil 0)) (del (find-del s 0 n)))
+                 (if (and (fx>= c0 n) (fx>= del n)) (strbuf-push-str! sb s) (push-attr-span-loop! sb s 0 n c0 del)))
                (push-attr-loop (push-entity! (push-attr-span! sb s 0 p) (byte s p)) s (fx+ p 1) n)))))))
 
   ;; Stream a "u-" namespaced, control-stripped, attribute-escaped user ID directly into !strbuf (zero allocations).
@@ -306,94 +294,74 @@
             ((fx>= i n) t)
             (t (u64= (u64-and (url-clean-u64-bad-k (bytes-u64-at u (fx- n 8)) lo40 one m9d m1c) hi) 0)))))
 
-  ;; Single-pass 8-byte u64 SWAR check that u[i..n) (n >= 8) has zero bad URL bytes and zero HTML specials.
-  ;; Loop-free 1..4-word fast path for n - i <= 32 (zero loop-versioning prologue on common <= 40 B https:// URLs!).
+  ;; Single-pass 8-byte u64 SWAR check that u[i..n) (n >= 8) has zero bad URL bytes and zero HTML specials (loop-free <= 32 B).
   (def- url-clean-swar-p ((u str) (i i64) (n i64)) -> bool
     (let ((hi 9259542123273814144) (lo40 2893606913523066920) (one 72340172838076673)
-          (m9d 11357407135578037661) (m1c 2025524839466146844) (rem (fx- n i)))
-      (cond
-        ((fx<= rem 0) t)
+          (m9d 11357407135578037661) (m1c 2025524839466146844) (rem (fx- n i))) (cond ((fx<= rem 0) t)
         ((fx<= rem 8) (u64= (u64-and (url-clean-u64-bad-k (bytes-u64-at u (fx- n 8)) lo40 one m9d m1c) hi) 0))
-        ((fx<= rem 16)
-         (u64= (u64-and (u64-or (url-clean-u64-bad-k (bytes-u64-at u i) lo40 one m9d m1c)
-                                (url-clean-u64-bad-k (bytes-u64-at u (fx- n 8)) lo40 one m9d m1c)) hi) 0))
-        ((fx<= rem 24)
-         (u64= (u64-and (u64-or (u64-or (url-clean-u64-bad-k (bytes-u64-at u i) lo40 one m9d m1c)
-                                        (url-clean-u64-bad-k (bytes-u64-at u (fx+ i 8)) lo40 one m9d m1c))
-                                (url-clean-u64-bad-k (bytes-u64-at u (fx- n 8)) lo40 one m9d m1c)) hi) 0))
-        ((fx<= rem 32)
-         (u64= (u64-and (u64-or (u64-or (url-clean-u64-bad-k (bytes-u64-at u i) lo40 one m9d m1c)
-                                        (url-clean-u64-bad-k (bytes-u64-at u (fx+ i 8)) lo40 one m9d m1c))
-                                (u64-or (url-clean-u64-bad-k (bytes-u64-at u (fx+ i 16)) lo40 one m9d m1c)
-                                        (url-clean-u64-bad-k (bytes-u64-at u (fx- n 8)) lo40 one m9d m1c))) hi) 0))
+        ((fx<= rem 16) (u64= (u64-and (u64-or (url-clean-u64-bad-k (bytes-u64-at u i) lo40 one m9d m1c) (url-clean-u64-bad-k (bytes-u64-at u (fx- n 8)) lo40 one m9d m1c)) hi) 0))
+        ((fx<= rem 24) (u64= (u64-and (u64-or (u64-or (url-clean-u64-bad-k (bytes-u64-at u i) lo40 one m9d m1c) (url-clean-u64-bad-k (bytes-u64-at u (fx+ i 8)) lo40 one m9d m1c)) (url-clean-u64-bad-k (bytes-u64-at u (fx- n 8)) lo40 one m9d m1c)) hi) 0))
+        ((fx<= rem 32) (u64= (u64-and (u64-or (u64-or (url-clean-u64-bad-k (bytes-u64-at u i) lo40 one m9d m1c) (url-clean-u64-bad-k (bytes-u64-at u (fx+ i 8)) lo40 one m9d m1c))
+              (u64-or (url-clean-u64-bad-k (bytes-u64-at u (fx+ i 16)) lo40 one m9d m1c) (url-clean-u64-bad-k (bytes-u64-at u (fx- n 8)) lo40 one m9d m1c))) hi) 0))
         (t (url-clean-swar-loop u i n)))))
 
   ;; First-byte dispatched allowlist check returning the known-clean prefix length (>= 0) or -1 if blocked.
-  ;; Checks 'h' (https:// / http:// via single 7-byte u56 loads) and '/' first; rejects disallowed schemes in 1 byte.
-  (def- url-scheme-prefix-len ((u str) (n i64)) -> i64
-    (let ((b0 (byte u 0)))
-      (cond
-        ((fx= b0 104)
-         (cond ((and (fx>= n 8) (u64= (bytes-u64-at u 0) (u64-or (u64-shl 791624307 32) 1886680168))) 8)
-               ((and (fx>= n 7) (fx= (bytes-u56-at u 0) 13281251946689640)) 7)
-               ((starts-ci-p u "https://") 8) ((starts-ci-p u "http://") 7) (t -1)))
+  (def- url-scheme-prefix-len ((u str) (n i64)) -> i64 (let ((b0 (byte u 0))) (cond
+        ((fx= b0 104) (cond ((and (fx>= n 8) (u64= (bytes-u64-at u 0) (u64-or (u64-shl 791624307 32) 1886680168))) 8)
+               ((and (fx>= n 7) (fx= (bytes-u56-at u 0) 13281251946689640)) 7) ((starts-ci-p u "https://") 8) ((starts-ci-p u "http://") 7) (t -1)))
         ((fx= b0 47) (if (or (fx= n 1) (and (not (fx= (byte u 1) 47)) (not (fx= (byte u 1) 92)))) 1 -1))
         ((fx= b0 72) (cond ((starts-ci-p u "https://") 8) ((starts-ci-p u "http://") 7) (t -1)))
         ((or (fx= b0 109) (fx= b0 77)) (if (starts-ci-p u "mailto:") 7 -1))
         ((fx= b0 46) (cond ((and (fx>= n 2) (fx= (byte u 1) 47)) 2) ((and (fx>= n 3) (fx= (byte u 1) 46) (fx= (byte u 2) 47)) 3) (t -1)))
-        ((or (fx= b0 35) (fx= b0 63)) 1)
-        (t -1))))
+        ((or (fx= b0 35) (fx= b0 63)) 1) (t -1))))
 
   ;; Append "#blocked-url" (12 bytes) via three shadow-safe inline u32 stores (zero bare u64!).
   (def- push-blocked-url! ((sb !strbuf)) -> !strbuf
     (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb 1869373987) 1684368227) 1819440429))
 
-  ;; Single-pass validated URL emitter into !strbuf (output equals html-safe-url + attr escaping).
-  (def strbuf-push-safe-url! ((sb !strbuf) (u str)) -> !strbuf
-    (let ((n (len u)))
-      (if (fx= n 0) (push-blocked-url! sb)
-        (let ((b0 (byte u 0)))
-          (cond
-            ((and (fx>= n 8) (u64= (bytes-u64-at u 0) (u64-or (u64-shl 791624307 32) 1886680168)))
-             (cond ((url-clean-swar-p u 8 n) (strbuf-push-str! sb u))
-                   ((url-has-bad-fast-p u n) (push-blocked-url! sb)) (t (strbuf-push-html-text! sb u))))
-            ((not (or (fx= b0 104) (fx= b0 47) (fx= b0 72) (fx= b0 109) (fx= b0 77) (fx= b0 46) (fx= b0 35) (fx= b0 63)))
-             (push-blocked-url! sb))
-            (t (let ((plen (url-scheme-prefix-len u n)))
-                 (cond
-                   ((fx< plen 0) (push-blocked-url! sb))
-                   ((and (fx>= n 8) (url-clean-swar-p u plen n)) (strbuf-push-str! sb u))
-                   ((fx< n 16)
-                    (let ((cls (url-short-class u 0 n 0)))
-                      (cond ((fx>= cls 2) (push-blocked-url! sb)) ((fx= cls 1) (strbuf-push-html-text! sb u)) (t (strbuf-push-str! sb u)))))
-                   ((url-has-bad-fast-p u n) (push-blocked-url! sb))
-                   (t (strbuf-push-html-text! sb u))))))))))
+  ;; Nonzero iff any byte of u64 word w is C0 (<= 31), DEL (127), backslash (92), or non-ASCII (>= 128).
+  (defmacro url-bad-ascii-u64 (w) `(let* ((ub--w ,w) (ub--x (u64-xor ub--w 6655295901103053916)))
+       (u64-or (attr-ctl-bad-u64 ub--w) (u64-and (u64- ub--x 72340172838076673) (u64-not ub--x)))))
+  ;; Loop-free 1..4-word u64 SWAR sufficient check that 8 <= n < 32 URL has zero C0/DEL/backslash (falls back on UTF-8).
+  (def- url-ascii-safe-short32-p ((u str) (n i64)) -> bool
+    (let ((w0 (bytes-u64-at u 0)) (wn (bytes-u64-at u (fx- n 8))) (m80 (u64-or (u64-shl 2155905152 32) 2155905152))) (cond
+        ((fx<= n 16) (u64= (u64-and (u64-or (url-bad-ascii-u64 w0) (url-bad-ascii-u64 wn)) m80) 0))
+        ((fx<= n 24) (u64= (u64-and (u64-or (u64-or (url-bad-ascii-u64 w0) (url-bad-ascii-u64 (bytes-u64-at u 8))) (url-bad-ascii-u64 wn)) m80) 0))
+        (t (u64= (u64-and (u64-or (u64-or (url-bad-ascii-u64 w0) (url-bad-ascii-u64 (bytes-u64-at u 8))) (u64-or (url-bad-ascii-u64 (bytes-u64-at u 16)) (url-bad-ascii-u64 wn))) m80) 0)))))
+  ;; Shared tail for validated URLs that failed url-clean-swar-p (fast 8B SWAR for 8..31 B query URLs with &).
+  (def- push-url-checked-tail! ((sb !strbuf) (u str) (n i64)) -> !strbuf (cond
+      ((and (fx>= n 8) (fx< n 32) (url-ascii-safe-short32-p u n)) (push-text-short32! sb u n))
+      ((url-has-bad-fast-p u n) (push-blocked-url! sb)) (t (strbuf-push-html-text! sb u))))
 
-  ;; Escape text for HTML text context; text with no special byte is returned unchanged (zero copy, inline SWAR < 32 B).
-  (def html-escape-text ((s str)) -> str
-    (let ((n (len s)))
-      (cond
-        ((fx= n 0) s)
+  ;; Single-pass validated URL emitter into !strbuf (output equals html-safe-url + attr escaping).
+  (def strbuf-push-safe-url! ((sb !strbuf) (u str)) -> !strbuf (let ((n (len u))) (if (fx= n 0) (push-blocked-url! sb)
+        (let ((b0 (byte u 0))) (cond
+            ((and (fx>= n 8) (u64= (bytes-u64-at u 0) (u64-or (u64-shl 791624307 32) 1886680168)))
+             (if (url-clean-swar-p u 8 n) (strbuf-push-str! sb u) (push-url-checked-tail! sb u n)))
+            ((fx= b0 47) (cond ((fx= n 1) (strbuf-push-byte! sb 47)) ((let ((b1 (byte u 1))) (or (fx= b1 47) (fx= b1 92))) (push-blocked-url! sb))
+               ((and (fx>= n 8) (url-clean-swar-p u 1 n)) (strbuf-push-str! sb u))
+               ((fx< n 8) (let ((cls (url-short-class u 1 n 0))) (cond ((fx>= cls 2) (push-blocked-url! sb)) ((fx= cls 1) (strbuf-push-html-text! sb u)) (t (flush-run! sb u 0 n)))))
+               (t (push-url-checked-tail! sb u n))))
+            ((not (or (fx= b0 104) (fx= b0 72) (fx= b0 109) (fx= b0 77) (fx= b0 46) (fx= b0 35) (fx= b0 63))) (push-blocked-url! sb))
+            (t (let ((plen (url-scheme-prefix-len u n))) (cond ((fx< plen 0) (push-blocked-url! sb))
+                   ((and (fx>= n 8) (url-clean-swar-p u plen n)) (strbuf-push-str! sb u))
+                   ((fx< n 16) (let ((cls (url-short-class u 0 n 0))) (cond ((fx>= cls 2) (push-blocked-url! sb)) ((fx= cls 1) (strbuf-push-html-text! sb u)) (t (strbuf-push-str! sb u)))))
+                   (t (push-url-checked-tail! sb u n))))))))))
+
+  ;; Escape text for HTML text context; text with no special byte is returned unchanged (zero copy, inline 8B SWAR < 32 B).
+  (def html-escape-text ((s str)) -> str (let ((n (len s))) (cond ((fx= n 0) s)
         ((fx= n 1) (case (byte s 0) (60 "&lt;") (62 "&gt;") (38 "&amp;") (34 "&quot;") (39 "&#x27;") (else s)))
         ((fx< n 8) (let ((m (html-special-mask64-short s n))) (if (fx= m 0) s (strbuf-to-str (push-text-swar! (strbuf-new (fx+ n 16)) s 0 0 m n)))))
-        ((fx< n 32)
-         (let ((m0 (html-special-mask64-at s 0)))
-           (cond
-             ((not (fx= m0 0)) (strbuf-to-str (push-text-swar! (strbuf-new (fx+ n 16)) s 0 0 m0 n)))
-             ((fx= n 8) s)
-             ((fx<= n 16)
-              (let* ((w1 (fx- n 8)) (m1 (fxand (html-special-mask64-at s w1) (fx- 0 (fxshl 1 (fxshl (fx- 8 w1) 3))))))
-                (if (fx= m1 0) s (strbuf-to-str (push-text-swar! (strbuf-new (fx+ n 16)) s 0 w1 m1 n)))))
-             (t (let ((m1 (html-special-mask64-at s 8)))
-                  (if (not (fx= m1 0)) (strbuf-to-str (push-text-swar! (strbuf-new (fx+ n 16)) s 0 8 m1 n))
-                    (let ((m2 (if (fx<= n 24) 0 (html-special-mask64-at s 16))))
-                      (if (not (fx= m2 0)) (strbuf-to-str (push-text-swar! (strbuf-new (fx+ n 16)) s 0 16 m2 n))
-                        (let* ((w (fx- n 8)) (sh (fx- (if (fx<= n 24) 16 24) w))
-                               (mw (fxand (html-special-mask64-at s w) (fx- 0 (fxshl 1 (fxshl sh 3))))))
-                          (if (fx= mw 0) s (strbuf-to-str (push-text-swar! (strbuf-new (fx+ n 16)) s 0 w mw n))))))))))))
+        ((fx< n 32) (let ((m0 (html-special-mask64-at s 0))) (cond
+           ((not (fx= m0 0)) (strbuf-to-str (push-text-swar! (strbuf-new (fx+ n 16)) s 0 0 m0 n))) ((fx= n 8) s)
+           ((fx<= n 16) (let* ((w1 (fx- n 8)) (m1 (fxand (html-special-mask64-at s w1) (fx- 0 (fxshl 1 (fxshl (fx- 8 w1) 3))))))
+              (if (fx= m1 0) s (strbuf-to-str (push-text-swar! (strbuf-new (fx+ n 16)) s 0 w1 m1 n)))))
+           (t (let ((m1 (html-special-mask64-at s 8))) (if (not (fx= m1 0)) (strbuf-to-str (push-text-swar! (strbuf-new (fx+ n 16)) s 0 8 m1 n))
+                (let ((m2 (if (fx<= n 24) 0 (html-special-mask64-at s 16)))) (if (not (fx= m2 0)) (strbuf-to-str (push-text-swar! (strbuf-new (fx+ n 16)) s 0 16 m2 n))
+                    (let* ((w (fx- n 8)) (mw (fxand (html-special-mask64-at s w) (fx- 0 (fxshl 1 (fxshl (fx- (if (fx<= n 24) 16 24) w) 3))))))
+                      (if (fx= mw 0) s (strbuf-to-str (push-text-swar! (strbuf-new (fx+ n 16)) s 0 w mw n))))))))))))
         (t (let ((p (bytes-find-html-special s 0)))
-             (if (fx< p 0) s
-               (strbuf-to-str (push-text-loop (push-entity! (flush-run! (strbuf-new (fx+ n 16)) s 0 p) (byte s p)) s (fx+ p 1) n))))))))
+             (if (fx< p 0) s (strbuf-to-str (push-text-loop (push-entity! (flush-run! (strbuf-new (fx+ n 16)) s 0 p) (byte s p)) s (fx+ p 1) n))))))))
 
   ;; Byte length of html-escape-text s counted with zero allocations, one SIMD skip per special byte (< and > add 3, & adds 4, " and ' add 5).
   (def- escaped-len-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
@@ -414,22 +382,16 @@
   ;; html-escape-text s when it is at most max-bytes long, else nil (without building it).
   (def html-escape-text-bounded ((s str) (max-bytes i64)) -> (? str) (if (html-escaped-fit-p nil s max-bytes) (html-escape-text s) nil))
 
-  ;; Escape text for double-quoted HTML attribute context; clean text is returned unchanged (zero copy, 8B SWAR < 32 B).
-  (def html-escape-attr ((s str)) -> str
-    (let ((n (len s)))
-      (cond
-        ((and (fx>= n 8) (fx< n 32) (attr-ascii-short32-p s n)) (html-escape-text s))
-        ((fx< n 16)
-         (let ((k (find-attr-short s 0 n)))
-           (if (fx< k 0) s (strbuf-to-str (push-attr-tail! (flush-run! (strbuf-new (fx+ n 16)) s 0 k) s k n)))))
-        (t (let ((p (bytes-find-html-special s 0)))
-             (cond
-               ((fx>= p 0) (strbuf-to-str (push-attr-loop (push-entity! (push-attr-span! (strbuf-new (fx+ n 16)) s 0 p) (byte s p)) s (fx+ p 1) n)))
-               ((fx< n 32)
-                (let ((c (find-ctl-swar s 0 n)))
-                  (if (fx< c 0) s (strbuf-to-str (push-attr-span-swar! (flush-run! (strbuf-new n) s 0 c) s (fx+ c 1) n)))))
-               (t (let ((c0 (find-c0-simd s 0 n nil 0)) (del (find-del s 0 n)))
-                    (if (and (fx>= c0 n) (fx>= del n)) s (strbuf-to-str (push-attr-span-loop! (strbuf-new n) s 0 n c0 del)))))))))))
+  ;; Escape text for double-quoted HTML attribute context; clean text is returned unchanged (zero copy, single-pass 8B SWAR < 32 B).
+  (def html-escape-attr ((s str)) -> str (let ((n (len s))) (cond ((fx= n 0) s)
+        ((and (fx>= n 8) (fx< n 32)) (let ((pk (attr-scan-short32 s n))) (cond ((fx= pk 0) s)
+             ((fx> pk 0) (strbuf-to-str (push-swar-hit! (strbuf-new (fx+ n 16)) s n pk)))
+             ((fx< n 16) (let ((k (find-attr-short s 0 n))) (if (fx< k 0) s (strbuf-to-str (push-attr-tail! (flush-run! (strbuf-new (fx+ n 16)) s 0 k) s k n)))))
+             (t (let ((p (bytes-find-html-special s 0))) (if (fx>= p 0) (strbuf-to-str (push-attr-loop (push-entity! (push-attr-span! (strbuf-new (fx+ n 16)) s 0 p) (byte s p)) s (fx+ p 1) n))
+                    (let ((c (find-ctl-swar s 0 n))) (if (fx< c 0) s (strbuf-to-str (push-attr-span-swar! (flush-run! (strbuf-new n) s 0 c) s (fx+ c 1) n))))))))))
+        ((fx< n 8) (let ((k (find-attr-short s 0 n))) (if (fx< k 0) s (strbuf-to-str (push-attr-tail! (flush-run! (strbuf-new (fx+ n 16)) s 0 k) s k n)))))
+        (t (let ((p (bytes-find-html-special s 0))) (if (fx>= p 0) (strbuf-to-str (push-attr-loop (push-entity! (push-attr-span! (strbuf-new (fx+ n 16)) s 0 p) (byte s p)) s (fx+ p 1) n))
+               (let ((c0 (find-c0-simd s 0 n nil 0)) (del (find-del s 0 n))) (if (and (fx>= c0 n) (fx>= del n)) s (strbuf-to-str (push-attr-span-loop! (strbuf-new n) s 0 n c0 del))))))))))
 
   ;; Render escaped <form action=... method="POST"> plus hidden _method (when override) and _csrf inputs into one string.
   (def fmt-form-open ((action str) (method str) (csrf str)) -> str
@@ -709,9 +671,10 @@
                                    (alt-stride i64) (alt-url str) (tail-mid str) (tail-last str) (max-bytes i64)) -> !strbuf
     (let* ((am (cond ((fx<= alt-stride 0) -1) ((fx= (fxand alt-stride (fx- alt-stride 1)) 0) (fx- alt-stride 1)) (t (fx- 0 alt-stride))))
            (mx (fx- max-bytes 32))
-           (alt-esc (cond ((or (fx= am -1) (fx<= rows 0)) "")
-                          ((html-escaped-fit-p alt-url "" mx) (let ((su (html-safe-url alt-url))) (if (eq su "#blocked-url") su (html-escape-text su))))
-                          (t nil)))
+           (alt-esc (cond ((or (fx= am -1) (fx<= rows 0)) "") ((not (html-escaped-fit-p alt-url "" mx)) nil)
+                          (t (let ((un (len alt-url))) (if (fx= un 0) "#blocked-url" (let ((plen (url-scheme-prefix-len alt-url un)))
+                               (cond ((fx< plen 0) "#blocked-url") ((and (fx>= un 8) (url-clean-swar-p alt-url plen un)) alt-url)
+                                     ((url-has-bad-fast-p alt-url un) "#blocked-url") (t (html-escape-text alt-url)))))))))
            (room (fx- mx (strbuf-len sb))))
       (cond
         ((or (null alt-esc) (fx= (strbuf-len sb) 0) (fx< room 0)) (strbuf-clear! sb))

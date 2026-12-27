@@ -310,20 +310,28 @@
   ;; Apply cold FnEmit fixups (oldest-to-newest via reverse) directly into affine i64-vec (words FIRST -> PWF!).
   (def- flush-fixups! ((words !i64-vec) (fxs (list (pair i64 i64)))) -> !i64-vec (if (null fxs) words
       (let ((p (car fxs))) (flush-fixups! (i64-vec-set words (car p) (cdr p)) (cdr fxs)))))
-  ;; Pack register index (0..63) with inline 1-byte/2-byte name tag into (cdr e) for zero-deref shadowing-exact lookup.
-  (defmacro pack-slot (nm reg) `(let* ((ps--s ,nm) (ps--n (len ps--s))) (cond ((fx= ps--n 1) (fxor ,reg (fxor 16777216 (fxshl (byte ps--s 0) 8))))
-             ((fx= ps--n 2) (fxor ,reg (fxor 33554432 (fxshl (bytes-u16-at ps--s 0) 8)))) (t ,reg))))
-  ;; Zero-deref innermost-first tagged register lookup for all 1-byte and 2-byte names (100% shadowing-exact!).
+  ;; Pack 3..6-byte identifier tag into bits 6..56 (out-of-line cold helper; 1..2-byte names stay 100% inline!).
+  (def- slot-name-tag-36 ((s str) (n i64)) -> i64 (case n
+      (3 (fxor 54043195528445952 (fxshl (fxor (bytes-u16-at s 0) (fxshl (byte s 2) 16)) 6)))
+      (4 (fxor 72057594037927936 (fxshl (bytes-u32-at s 0) 6)))
+      (5 (fxor 90071992547409920 (fxshl (fxor (bytes-u32-at s 0) (fxshl (byte s 4) 32)) 6)))
+      (6 (fxor 108086391056891904 (fxshl (fxor (bytes-u32-at s 0) (fxshl (bytes-u16-at s 4) 32)) 6))) (else 0)))
+  (defmacro pack-slot (nm reg) `(let* ((ps--s ,nm) (ps--n (len ps--s)))
+      (cond ((fx= ps--n 1) (fxor ,reg (fxor 18014398509481984 (fxshl (byte ps--s 0) 6))))
+            ((fx= ps--n 2) (fxor ,reg (fxor 36028797018963968 (fxshl (bytes-u16-at ps--s 0) 6))))
+            ((fx<= ps--n 6) (fxor ,reg (slot-name-tag-36 ps--s ps--n))) (t ,reg))))
+  ;; Zero-deref innermost-first tagged register lookup for all 1..6-byte names (100% shadowing-exact!).
   (def- lookup-slot-tag ((env (list (pair str i64))) (tag i64)) -> i64 (if (null env) -1
-      (let ((v (cdr (car env)))) (if (fx= (fxand v 67108608) tag) (fxand v 255) (lookup-slot-tag (cdr env) tag)))))
-  ;; Innermost-first general register lookup for len 0 or >= 3 (uses string-eq-at, zero rt_b_equal!).
+      (let ((v (cdr (car env)))) (if (fx= (fxand v -64) tag) (fxand v 63) (lookup-slot-tag (cdr env) tag)))))
+  ;; Innermost-first general register lookup for len 0 or >= 7 (uses string-eq-at, zero rt_b_equal!).
   (def- lookup-slot-in ((env (list (pair str i64))) (nm str) (n i64) (b0 i64)) -> i64 (if (null env) -1
       (let* ((e (car env)) (k (car e))) (if (or (eq k nm) (and (fx= (len k) n) (or (fx= n 0) (and (fx= (byte k 0) b0) (string-eq-at k 0 nm)))))
-          (fxand (cdr e) 255) (lookup-slot-in (cdr env) nm n b0)))))
-  ;; Fast tagged lexical register lookup (0-call car pointer-eq hit + zero-deref 1B/2B tag loop).
-  (def- lookup-slot ((env (list (pair str i64))) (nm str)) -> i64 (if (null env) -1 (let ((e (car env))) (if (eq (car e) nm) (fxand (cdr e) 255)
-          (let ((n (len nm))) (cond ((fx= n 1) (lookup-slot-tag env (fxor 16777216 (fxshl (byte nm 0) 8))))
-                  ((fx= n 2) (lookup-slot-tag env (fxor 33554432 (fxshl (bytes-u16-at nm 0) 8))))
+          (fxand (cdr e) 63) (lookup-slot-in (cdr env) nm n b0)))))
+  ;; Fast tagged lexical register lookup (0-call car pointer-eq hit + zero-deref 1..6-byte tag loop).
+  (def- lookup-slot ((env (list (pair str i64))) (nm str)) -> i64 (if (null env) -1 (let ((e (car env))) (if (eq (car e) nm) (fxand (cdr e) 63)
+          (let ((n (len nm))) (cond ((fx= n 1) (lookup-slot-tag env (fxor 18014398509481984 (fxshl (byte nm 0) 6))))
+                  ((fx= n 2) (lookup-slot-tag env (fxor 36028797018963968 (fxshl (bytes-u16-at nm 0) 6))))
+                  ((and (fx>= n 3) (fx<= n 6)) (lookup-slot-tag env (slot-name-tag-36 nm n)))
                   (t (lookup-slot-in env nm n (if (fx> n 0) (byte nm 0) 0)))))))))
   ;; Pure leaf instruction encoder for MEVar / s16 MEInt / MENil / MEBool: >=0 word, -2 no-op, -1 non-leaf.
   (def- leaf-word ((e fe/MirExpr) (env (list (pair str i64))) (dst i64)) -> i64 (if (fx< dst 0) (leaf-word e env 0)
@@ -409,12 +417,6 @@
   ;; Misaligned sentinels signalling fallback: len&3==1 unsupported/err -> bc-compile-cold; len&3==2 missing pool const -> intern+retry.
   (def- sb-fail! () -> !strbuf (strbuf-push-byte! (strbuf-new 1) 0))
   (def- sb-need-pool! () -> !strbuf (strbuf-push-u16! (strbuf-new 2) 0))
-  ;; Emit one VNode field inline (zero out-of-line call on MENil / s16 MEInt!).
-  (defmacro sb-vfield! (sb e env pools reg d1s) `(let (((vf--s !strbuf) ,sb)) (if (not (fx= (fxand (strbuf-len vf--s) 3) 0)) vf--s (match ,e
-           ((fe/MENil) (strbuf-push-u32! vf--s (enc-abc (p/AM-OP-LOAD-NIL) ,reg 0 0))) ((fe/MEInt vf--v)
-            (if (and (fx>= vf--v -32768) (fx<= vf--v 32767)) (strbuf-push-u32! vf--s (enc-ad-s16 (p/AM-OP-LOAD-IMM) ,reg vf--v))
-              (sb-emit! vf--s ,e ,env ,pools (fxor (fxor ,reg (fxshl (fx+ ,reg 1) 8)) ,d1s))))
-           (_ (sb-emit! vf--s ,e ,env ,pools (fxor (fxor ,reg (fxshl (fx+ ,reg 1) 8)) ,d1s)))))))
   ;; True iff s equals "vec" (typed str helper -> zero rt_b_len/rt_b_equal under non-strict callers).
   (def- bc-op-vec? ((s str)) -> bool (and (fx= (len s) 3) (fx= (bytes-u16-at s 0) 25974) (fx= (byte s 2) 99)))
   ;; True iff s equals "cons" via inline u32 word compare.
@@ -431,51 +433,66 @@
       ((fe/MEPrim pop pargs) (if (and (bc-op-vec? pop) (pairp pargs) (null (cdr pargs))) (match (car pargs) ((fe/MEPrim cop cargs)
             (if (and (bc-op-cons? cop) (pairp cargs) (pairp (cdr cargs)) (null (cdr (cdr cargs))))
               (match (car cargs) ((fe/MEInt kv) (if (and (fx>= kv -32768) (fx<= kv 32767)) cargs nil)) (_ nil)) nil)) (_ nil)) nil)) (_ nil)))
+  ;; Look up pre-interned AM_CONST_STR index for string s (car-eq fast hit on newly interned string, else HAMT), or -1.
+  (def- lookup-str-ci ((pools BcPools) (s str)) -> i64 (let ((ns (bcpools-new-strs pools)) (nc (bcpools-new-consts pools)))
+      (if (and (pairp ns) (eq (car ns) s) (pairp nc) (fx= (bcconst-kind (car nc)) (p/AM-CONST-STR)) (fx= (bcconst-payload (car nc)) (fx- (bcpools-str-count pools) 1)))
+        (fx- (bcpools-const-count pools) 1) (let ((si (get (bcpools-str-map pools) s)))
+          (if (null si) -1 (let ((c0 (get (bcpools-const-map pools) (fx+ (fxshl si 2) (p/AM-CONST-STR))))) (if (null c0) -1 c0)))))))
+  ;; Typed MirExpr list length helper (zero polymorphic rt_b_len in sb-emit-vfield! / sb-emit!).
+  (def- me-list-len ((xs (list fe/MirExpr)) (acc i64)) -> i64 (if (null xs) acc (me-list-len (cdr xs) (fx+ acc 1))))
+  ;; Emit one VNode field into !strbuf (inline MENil, s16 MEInt, and MEPrim "vec" -> zero sb-emit! on children/style!).
+  (def- sb-emit-vfield! ((sb !strbuf) (e fe/MirExpr) (env (list (pair str i64))) (pools BcPools) (reg i64) (d1 i64)) -> !strbuf (match e
+      ((fe/MENil) (strbuf-push-u32! sb (enc-abc (p/AM-OP-LOAD-NIL) reg 0 0)))
+      ((fe/MEInt v) (if (and (fx>= v -32768) (fx<= v 32767)) (strbuf-push-u32! sb (enc-ad-s16 (p/AM-OP-LOAD-IMM) reg v))
+         (sb-emit! sb e env pools (fxor (fxor reg (fxshl (fx+ reg 1) 8)) (fxshl d1 17)))))
+      ((fe/MEPrim op args) (if (and (bc-op-vec? op) (fx> d1 0)) (let ((cnt (me-list-len args 0))) (if (fx> cnt 63) (sb-fail!)
+            (let (((s1 !strbuf) (sb-emit-args! sb args env pools (fx+ reg 1) (fx- d1 1))))
+              (if (not (fx= (fxand (strbuf-len s1) 3) 0)) s1 (strbuf-push-u32! s1 (enc-abc (p/AM-OP-MAKE-VEC) reg (fx+ reg 1) cnt))))))
+         (sb-emit! sb e env pools (fxor (fxor reg (fxshl (fx+ reg 1) 8)) (fxshl d1 17)))))
+      (_ (sb-emit! sb e env pools (fxor (fxor reg (fxshl (fx+ reg 1) 8)) (fxshl d1 17))))))
   ;; Inline MENil check macro (zero function call!).
   (defmacro is-menil! (e) `(match ,e ((fe/MENil) t) (_ nil)))
-  ;; Compact MEMkVNode emitter with zero-boxing fixnum paired u64 writes for (kind,key), (nil,nil), and (extra=nil,MAKE_VNODE).
+  ;; Inline VNode tail `(children, style, extra, MAKE_VNODE)` into valid !strbuf (zero out-of-line tail call!).
+  (defmacro sb-vtail! (sb ch st ex env pools dst top d1)
+    `(if (and (is-menil! ,ch) (is-menil! ,st) (is-menil! ,ex))
+       (let (((vt--5 !strbuf) (strbuf-push-u64! ,sb (fxor (enc-abc (p/AM-OP-LOAD-NIL) (fx+ ,top 4) 0 0) (fxshl (enc-abc (p/AM-OP-LOAD-NIL) (fx+ ,top 5) 0 0) 32)))))
+         (strbuf-push-u64! vt--5 (fxor (enc-abc (p/AM-OP-LOAD-NIL) (fx+ ,top 6) 0 0) (fxshl (enc-abc (p/AM-OP-MAKE-VNODE) ,dst ,top 7) 32))))
+       (let (((vt--4 !strbuf) (sb-emit-vfield! ,sb ,ch ,env ,pools (fx+ ,top 4) ,d1))) (if (not (fx= (fxand (strbuf-len vt--4) 3) 0)) vt--4
+           (let (((vt--5 !strbuf) (sb-emit-vfield! vt--4 ,st ,env ,pools (fx+ ,top 5) ,d1))) (cond ((not (fx= (fxand (strbuf-len vt--5) 3) 0)) vt--5)
+               ((is-menil! ,ex) (strbuf-push-u64! vt--5 (fxor (enc-abc (p/AM-OP-LOAD-NIL) (fx+ ,top 6) 0 0) (fxshl (enc-abc (p/AM-OP-MAKE-VNODE) ,dst ,top 7) 32))))
+               (t (let (((vt--6 !strbuf) (sb-emit-vfield! vt--5 ,ex ,env ,pools (fx+ ,top 6) ,d1)))
+                    (if (not (fx= (fxand (strbuf-len vt--6) 3) 0)) vt--6 (strbuf-push-u32! vt--6 (enc-abc (p/AM-OP-MAKE-VNODE) ,dst ,top 7)))))))))))
+  ;; Compact MEMkVNode emitter with zero out-of-line rt_b_strbuf_len calls & paired u64 writes for nil fields.
   (def- sb-emit-vnode! ((sb !strbuf) (e fe/MirExpr) (env (list (pair str i64))) (pools BcPools) (dtt i64)) -> !strbuf (if (fx< dtt 0)
       (sb-emit-vnode! sb e env pools 0) (match e ((fe/MEMkVNode kind key props binds children style extra) (let ((dst (fxand dtt 255))
-                (top (fxand (fxshr dtt 8) 255)) (d1s (fxand dtt 8257536)))
-            (if (or (fx>= (fx+ top 6) 64) (fx< kind -32768) (fx> kind 32767)) (sb-fail!)
-              (let* ((w-kind (enc-ad-s16 (p/AM-OP-LOAD-IMM) top kind)) ((s1 !strbuf) (match key ((fe/MEInt kv)
-                         (if (and (fx>= kv -32768) (fx<= kv 32767)) (push-2w! sb w-kind (enc-ad-s16 (p/AM-OP-LOAD-IMM) (fx+ top 1) kv))
-                           (sb-vfield! (strbuf-push-u32! sb w-kind) key env pools (fx+ top 1) d1s)))
-                        (_ (sb-vfield! (strbuf-push-u32! sb w-kind) key env pools (fx+ top 1) d1s)))) (pr (fx+ top 2))
-                     (d1 (fxshr d1s 17)) ((s3 !strbuf) (cond ((not (fx= (fxand (strbuf-len s1) 3) 0)) s1) ((and (is-menil! props) (is-menil! binds))
-                          (strbuf-push-u64! s1 (fxor (enc-abc (p/AM-OP-LOAD-NIL) pr 0 0) (fxshl (enc-abc (p/AM-OP-LOAD-NIL) (fx+ top 3) 0 0) 32)))) (t
-                          (let (((s2 !strbuf) (match props ((fe/MENil) (strbuf-push-u32! s1 (enc-abc (p/AM-OP-LOAD-NIL) pr 0 0)))
-                                   (_ (let ((pa (if (and (fx>= d1 3) (fx< (fx+ pr 4) 64)) (match-vprop-1-args props) nil)))
-                                        (if (null pa) (sb-emit! s1 props env pools (fxor (fxor pr (fxshl (fx+ pr 1) 8)) d1s)) (match (car pa)
-                                            ((fe/MEInt kv) (let* (((p0 !strbuf) (strbuf-push-u32! s1 (enc-ad-s16 (p/AM-OP-LOAD-IMM) (fx+ pr 2) kv)))
-                                                    ((p1 !strbuf) (sb-emit! p0 (car (cdr pa)) env pools (fxor (fxor (fx+ pr 3) (fxshl (fx+ pr 4) 8)) (fxshl (fx- d1 2) 17)))))
-                                               (if (not (fx= (fxand (strbuf-len p1) 3) 0)) p1
-                                                 (strbuf-push-u64! p1 (fxor (enc-abc (p/AM-OP-PRIM) (fx+ pr 1) (fx+ pr 2) (p/AM-PRIM-CONS))
-                                                                            (fxshl (enc-abc (p/AM-OP-MAKE-VEC) pr (fx+ pr 1) 1) 32))))))
-                                            (_ (sb-fail!))))))))) (cond ((not (fx= (fxand (strbuf-len s2) 3) 0)) s2) ((is-menil! binds)
-                               (strbuf-push-u32! s2 (enc-abc (p/AM-OP-LOAD-NIL) (fx+ top 3) 0 0))) (t
-                               (sb-emit! s2 binds env pools (fxor (fxor (fx+ top 3) (fxshl (fx+ top 4) 8)) d1s))))))))) (cond
-                  ((not (fx= (fxand (strbuf-len s3) 3) 0)) s3) ((and (is-menil! children) (is-menil! style) (is-menil! extra))
-                   (let (((s5 !strbuf) (strbuf-push-u64! s3 (fxor (enc-abc (p/AM-OP-LOAD-NIL) (fx+ top 4) 0 0) (fxshl (enc-abc (p/AM-OP-LOAD-NIL) (fx+ top 5) 0 0) 32)))))
-                     (strbuf-push-u64! s5 (fxor (enc-abc (p/AM-OP-LOAD-NIL) (fx+ top 6) 0 0) (fxshl (enc-abc (p/AM-OP-MAKE-VNODE) dst top 7) 32)))))
-                  (t (let* (((s4 !strbuf) (sb-vfield! s3 children env pools (fx+ top 4) d1s))
-                          ((s5 !strbuf) (sb-vfield! s4 style env pools (fx+ top 5) d1s))) (cond
-                       ((not (fx= (fxand (strbuf-len s5) 3) 0)) s5) ((is-menil! extra)
-                        (strbuf-push-u64! s5 (fxor (enc-abc (p/AM-OP-LOAD-NIL) (fx+ top 6) 0 0) (fxshl (enc-abc (p/AM-OP-MAKE-VNODE) dst top 7) 32))))
-                       (t (let (((s6 !strbuf) (sb-vfield! s5 extra env pools (fx+ top 6) d1s)))
-                          (if (not (fx= (fxand (strbuf-len s6) 3) 0)) s6 (strbuf-push-u32! s6 (enc-abc (p/AM-OP-MAKE-VNODE) dst top 7)))))))))))))
-        (_ (sb-fail!)))))
+                (top (fxand (fxshr dtt 8) 255)) (d1 (fxshr (fxand dtt 8257536) 17)))
+            (if (or (fx>= (fx+ top 6) 64) (fx< kind -32768) (fx> kind 32767)) (sb-fail!) (let* ((w-kind (enc-ad-s16 (p/AM-OP-LOAD-IMM) top kind))
+                     ((s1 !strbuf) (match key ((fe/MEInt kv) (if (and (fx>= kv -32768) (fx<= kv 32767))
+                            (push-2w! sb w-kind (enc-ad-s16 (p/AM-OP-LOAD-IMM) (fx+ top 1) kv)) (sb-emit-vfield! (strbuf-push-u32! sb w-kind) key env pools (fx+ top 1) d1)))
+                           (_ (sb-emit-vfield! (strbuf-push-u32! sb w-kind) key env pools (fx+ top 1) d1)))) (pr (fx+ top 2)))
+                (cond ((not (fx= (fxand (strbuf-len s1) 3) 0)) s1) ((and (is-menil! props) (is-menil! binds))
+                   (sb-vtail! (strbuf-push-u64! s1 (fxor (enc-abc (p/AM-OP-LOAD-NIL) pr 0 0) (fxshl (enc-abc (p/AM-OP-LOAD-NIL) (fx+ top 3) 0 0) 32)))
+                     children style extra env pools dst top d1))
+                  (t (let* ((pa (if (and (fx>= d1 3) (fx< (fx+ pr 4) 64)) (match-vprop-1-args props) nil)) ((s2 !strbuf) (if (null pa) (sb-emit-vfield! s1 props env pools pr d1)
+                                   (match (car pa) ((fe/MEInt kv) (let (((p1 !strbuf) (sb-emit! (strbuf-push-u32! s1 (enc-ad-s16 (p/AM-OP-LOAD-IMM) (fx+ pr 2) kv))
+                                              (car (cdr pa)) env pools (fxor (fxor (fx+ pr 3) (fxshl (fx+ pr 4) 8)) (fxshl (fx- d1 2) 17)))))
+                                         (if (not (fx= (fxand (strbuf-len p1) 3) 0)) p1
+                                           (strbuf-push-u64! p1 (fxor (enc-abc (p/AM-OP-PRIM) (fx+ pr 1) (fx+ pr 2) (p/AM-PRIM-CONS)) (fxshl (enc-abc (p/AM-OP-MAKE-VEC) pr (fx+ pr 1) 1) 32))))))
+                                     (_ (sb-fail!)))))) (cond ((not (fx= (fxand (strbuf-len s2) 3) 0)) s2)
+                         ((and (is-menil! binds) (is-menil! children) (is-menil! style) (is-menil! extra))
+                          (let* (((s4 !strbuf) (strbuf-push-u64! s2 (fxor (enc-abc (p/AM-OP-LOAD-NIL) (fx+ top 3) 0 0) (fxshl (enc-abc (p/AM-OP-LOAD-NIL) (fx+ top 4) 0 0) 32))))
+                                 ((s6 !strbuf) (strbuf-push-u64! s4 (fxor (enc-abc (p/AM-OP-LOAD-NIL) (fx+ top 5) 0 0) (fxshl (enc-abc (p/AM-OP-LOAD-NIL) (fx+ top 6) 0 0) 32)))))
+                            (strbuf-push-u32! s6 (enc-abc (p/AM-OP-MAKE-VNODE) dst top 7))))
+                         ((is-menil! binds) (sb-vtail! (strbuf-push-u32! s2 (enc-abc (p/AM-OP-LOAD-NIL) (fx+ top 3) 0 0)) children style extra env pools dst top d1))
+                         (t (let (((s3 !strbuf) (sb-emit-vfield! s2 binds env pools (fx+ top 3) d1)))
+                              (if (not (fx= (fxand (strbuf-len s3) 3) 0)) s3 (sb-vtail! s3 children style extra env pools dst top d1)))))))))))) (_ (sb-fail!)))))
   ;; Out-of-line cold MEIf branch emitter (non-simple then/else subtrees; propagates len&3==2 pool-miss sentinel cleanly!).
   (def- sb-emit-if-cold! ((s1 !strbuf) (te fe/MirExpr) (ee fe/MirExpr) (env (list (pair str i64))) (pools BcPools) (bdtt i64)) -> !strbuf
-    (if (fx< bdtt 0) (sb-emit-if-cold! s1 te ee env pools 0)
-      (let* ((top (fxand (fxshr bdtt 8) 255)) ((st !strbuf) (sb-emit! (strbuf-new 64) te env pools bdtt)) (tl (strbuf-len st)))
-        (cond ((not (fx= (fxand tl 3) 0)) st) ((fx> tl 131064) (sb-fail!))
-              (t (let* (((se !strbuf) (sb-emit! (strbuf-new 64) ee env pools bdtt)) (el (strbuf-len se)))
-                   (cond ((not (fx= (fxand el 3) 0)) se) ((fx> el 131068) (sb-fail!))
-                         (t (let* (((s2 !strbuf) (strbuf-push-u32! s1 (enc-ad-s16 (p/AM-OP-JMP-IF-FALSE) top (fx+ (fxshr tl 2) 1))))
-                                   ((s3 !strbuf) (strbuf-push-str! s2 (strbuf-to-str st)))
-                                   ((s4 !strbuf) (strbuf-push-u32! s3 (enc-ad-s16 (p/AM-OP-JMP) 0 (fxshr el 2)))))
-                              (strbuf-push-str! s4 (strbuf-to-str se)))))))))))
+    (if (fx< bdtt 0) (sb-emit-if-cold! s1 te ee env pools 0) (let* ((top (fxand (fxshr bdtt 8) 255)) ((st !strbuf) (sb-emit! (strbuf-new 64) te env pools bdtt)) (tl (strbuf-len st)))
+        (cond ((not (fx= (fxand tl 3) 0)) st) ((fx> tl 131064) (sb-fail!)) (t (let* (((se !strbuf) (sb-emit! (strbuf-new 64) ee env pools bdtt)) (el (strbuf-len se)))
+              (cond ((not (fx= (fxand el 3) 0)) se) ((fx> el 131068) (sb-fail!))
+                    (t (let* (((s3 !strbuf) (strbuf-push-str! (strbuf-push-u32! s1 (enc-ad-s16 (p/AM-OP-JMP-IF-FALSE) top (fx+ (fxshr tl 2) 1))) (strbuf-to-str st)))
+                              ((s4 !strbuf) (strbuf-push-u32! s3 (enc-ad-s16 (p/AM-OP-JMP) 0 (fxshr el 2))))) (strbuf-push-str! s4 (strbuf-to-str se)))))))))))
   ;; Emit consecutive argument expressions into contiguous registers reg..reg+k-1 directly into !strbuf (sb FIRST -> 100% PWF!).
   (def- sb-emit-args! ((sb !strbuf) (args (list fe/MirExpr)) (env (list (pair str i64))) (pools BcPools) (reg i64) (depth i64)) -> !strbuf (cond
       ((null args) sb) ((fx>= reg 64) (sb-fail!)) (t (match (car args) ((fe/MEInt v) (cond ((and (fx>= v -32768) (fx<= v 32767))
@@ -500,17 +517,33 @@
                       (if (not (fx= (fxand (strbuf-len s1) 3) 0)) s1 (sb-emit-args! s1 (cdr args) env pools top1 depth))))))))
            ((fe/MENil) (sb-emit-args! (strbuf-push-u32! sb (enc-abc (p/AM-OP-LOAD-NIL) reg 0 0)) (cdr args) env pools (fx+ reg 1) depth))
            ((fe/MEBool v) (sb-emit-args! (strbuf-push-u32! sb (enc-abc (p/AM-OP-LOAD-BOOL) reg (if v 1 0) 0)) (cdr args) env pools (fx+ reg 1) depth))
+           ((fe/MEStr s) (let ((ci (lookup-str-ci pools s))) (if (fx< ci 0) (sb-need-pool!)
+                (sb-emit-args! (strbuf-push-u32! sb (enc-ad-u16 (p/AM-OP-LOAD-CONST) reg ci)) (cdr args) env pools (fx+ reg 1) depth))))
+           ((fe/MEMkVNode _ _ _ _ _ _ _) (if (fx<= depth 0) (sb-fail!)
+              (let (((s1 !strbuf) (sb-emit-vnode! sb (car args) env pools (fxor (fxor reg (fxshl (fx+ reg 1) 8)) (fxshl (fx- depth 1) 17)))))
+                (if (not (fx= (fxand (strbuf-len s1) 3) 0)) s1 (sb-emit-args! s1 (cdr args) env pools (fx+ reg 1) depth)))))
+           ((fe/MEStrOp op sa) (let ((vnm (if (and (fx> depth 0) (bc-op-from-int? op) (pairp sa) (null (cdr sa))) (match (car sa) ((fe/MEVar nm) nm) (_ nil)) nil)))
+              (if (not (null vnm)) (let ((r (lookup-slot env vnm)) (t1 (fx+ reg 1))) (cond ((or (fx< r 0) (fx>= t1 64)) (sb-fail!))
+                    ((fx= r t1) (sb-emit-args! (strbuf-push-u32! sb (enc-abc (p/AM-OP-STR-OP) reg t1 (p/AM-STR-FROM-INT))) (cdr args) env pools t1 depth))
+                    (t (sb-emit-args! (strbuf-push-u64! sb (fxor (enc-abc (p/AM-OP-MOV) t1 r 0) (fxshl (enc-abc (p/AM-OP-STR-OP) reg t1 (p/AM-STR-FROM-INT)) 32))) (cdr args) env pools t1 depth))))
+                (let (((s1 !strbuf) (sb-emit! sb (car args) env pools (fxor (fxor reg (fxshl (fx+ reg 1) 8)) (fxshl depth 17)))))
+                  (if (not (fx= (fxand (strbuf-len s1) 3) 0)) s1 (sb-emit-args! s1 (cdr args) env pools (fx+ reg 1) depth))))))
            (a0 (let (((s1 !strbuf) (sb-emit! sb a0 env pools (fxor (fxor reg (fxshl (fx+ reg 1) 8)) (fxshl depth 17)))))
                  (if (not (fx= (fxand (strbuf-len s1) 3) 0)) s1 (sb-emit-args! s1 (cdr args) env pools (fx+ reg 1) depth))))))))
-  ;; Emit sequential let/let* bindings directly into !strbuf (sb FIRST -> PWF!, inlines 2-leaf MEBinOp!).
+  ;; Emit sequential let/let* bindings directly into !strbuf (sb FIRST -> PWF!, inlines MEBinOp & MECall!).
   (def- sb-emit-let! ((sb !strbuf) (bs (list fe/MirBind)) (body fe/MirExpr) (env (list (pair str i64))) (pools BcPools) (dtt i64)) -> !strbuf
     (if (null bs) (sb-emit! sb body env pools dtt) (let ((top (fxand (fxshr dtt 8) 255)))
-        (if (fx>= top 64) (sb-fail!) (let* ((b (car bs)) (top1 (fx+ top 1)) (dep (fxand dtt 8257536)) (ve (fe/mirbind-val b)) ((s1 !strbuf) (match ve
-                    ((fe/MEBinOp op l r) (let ((top2 (fx+ top 2))) (if (and (fx> dep 0) (fx< top2 64))
+        (if (fx>= top 64) (sb-fail!) (let* ((b (car bs)) (top1 (fx+ top 1)) (dep (fxand dtt 8257536)) (d1 (fxshr dep 17)) (ve (fe/mirbind-val b)) ((s1 !strbuf) (match ve
+                    ((fe/MEBinOp op l r) (let ((top2 (fx+ top 2))) (if (and (fx> d1 0) (fx< top2 64))
                          (let ((w (binop-word op top top1 top2)) (lw (leaf-word l env top1)) (rw (leaf-word r env top2)))
-                           (if (and (fx>= w 0) (not (fx= lw -1)) (not (fx= rw -1)))
-                             (sb-push-3! sb lw rw w) (sb-emit! sb ve env pools (fxor (fxor top (fxshl top1 8)) dep))))
+                           (cond ((and (fx>= w 0) (not (fx= lw -1)) (not (fx= rw -1))) (sb-push-3! sb lw rw w))
+                                 ((and (fx>= w 0) (not (fx= lw -1))) (let (((sr !strbuf) (sb-emit! (if (fx>= lw 0) (strbuf-push-u32! sb lw) sb) r env pools
+                                                        (fxor (fxor top2 (fxshl (fx+ top 3) 8)) (fxshl (fx- d1 1) 17)))))
+                                    (if (not (fx= (fxand (strbuf-len sr) 3) 0)) sr (strbuf-push-u32! sr w))))
+                                 (t (sb-emit! sb ve env pools (fxor (fxor top (fxshl top1 8)) dep)))))
                          (sb-emit! sb ve env pools (fxor (fxor top (fxshl top1 8)) dep)))))
+                    ((fe/MECall _ fn-idx cargs _ _) (if (fx<= d1 0) (sb-fail!) (let (((sa !strbuf) (sb-emit-args! sb cargs env pools top1 (fx- d1 1))))
+                         (if (not (fx= (fxand (strbuf-len sa) 3) 0)) sa (strbuf-push-u32! sa (enc-call (p/AM-OP-CALL) top top1 fn-idx))))))
                     (_ (sb-emit! sb ve env pools (fxor (fxor top (fxshl top1 8)) dep)))))) (if (not (fx= (fxand (strbuf-len s1) 3) 0)) s1
               (let ((bnm (fe/mirbind-name b)))
                 (sb-emit-let! s1 (cdr bs) body (cons (cons bnm (pack-slot bnm top)) env) pools (fxor (fxand dtt 8323327) (fxshl top1 8))))))))))
@@ -523,12 +556,8 @@
                ((not (p/am-i-mob-in-range v)) (sb-fail!)) (t (let ((ci (get (bcpools-const-map pools) (fx+ (fxshl v 2) (p/AM-CONST-I59)))))
                     (if (null ci) (sb-need-pool!) (strbuf-push-u32! sb (enc-ad-u16 (p/AM-OP-LOAD-CONST) dst ci)))))))
             ((fe/MENil) (strbuf-push-u32! sb (enc-abc (p/AM-OP-LOAD-NIL) dst 0 0)))
-            ((fe/MEBool v) (strbuf-push-u32! sb (enc-abc (p/AM-OP-LOAD-BOOL) dst (if v 1 0) 0))) ((fe/MEStr s)
-             (let* ((ns (bcpools-new-strs pools)) (nc (bcpools-new-consts pools)) (ci (if (and (pairp ns) (eq (car ns) s) (pairp nc)
-                                 (fx= (bcconst-kind (car nc)) (p/AM-CONST-STR)) (fx= (bcconst-payload (car nc)) (fx- (bcpools-str-count pools) 1)))
-                          (fx- (bcpools-const-count pools) 1) (let ((si (get (bcpools-str-map pools) s))) (if (null si) -1
-                              (let ((c0 (get (bcpools-const-map pools) (fx+ (fxshl si 2) (p/AM-CONST-STR))))) (if (null c0) -1 c0)))))))
-               (if (fx< ci 0) (sb-need-pool!) (strbuf-push-u32! sb (enc-ad-u16 (p/AM-OP-LOAD-CONST) dst ci)))))
+            ((fe/MEBool v) (strbuf-push-u32! sb (enc-abc (p/AM-OP-LOAD-BOOL) dst (if v 1 0) 0)))
+            ((fe/MEStr s) (let ((ci (lookup-str-ci pools s))) (if (fx< ci 0) (sb-need-pool!) (strbuf-push-u32! sb (enc-ad-u16 (p/AM-OP-LOAD-CONST) dst ci)))))
             ((fe/MELet bs body) (sb-emit-let! sb bs body env pools (fxor (fxand dtt 131071) d1s))) ((fe/MEBinOp op lhs rhs)
              (let* ((top1 (fx+ top 1)) (w (binop-word op dst top top1))) (if (or (fx< w 0) (fx>= top1 64)) (sb-fail!)
                  (let ((lw (leaf-word lhs env top)) (rw (leaf-word rhs env top1))) (if (and (not (fx= lw -1)) (not (fx= rw -1)))
@@ -538,14 +567,16 @@
                          (let (((s2 !strbuf) (if (not (fx= rw -1)) (if (fx>= rw 0) (strbuf-push-u32! s1 rw) s1)
                                                (sb-emit! s1 rhs env pools (fxor (fxor top1 (fxshl (fx+ top 2) 8)) d1s)))))
                            (if (not (fx= (fxand (strbuf-len s2) 3) 0)) s2 (strbuf-push-u32! s2 w)))))))))) ((fe/MEIf ce te ee)
-             (bind ((tw0 i64) (tw1 i64) (tw2 i64) (tpk i64)) (simple-expr-words te env dst top)
-               (bind ((ew0 i64) (ew1 i64) (ew2 i64) (epk i64)) (if (fx< tpk 0) (values 0 0 0 -1) (simple-expr-words ee env dst top))
-                 (let (((s1 !strbuf) (sb-emit! sb ce env pools (fxor (fxor top (fxshl (fx+ top 1) 8)) d1s)))) (cond
-                     ((not (fx= (fxand (strbuf-len s1) 3) 0)) s1) ((and (fx>= epk 0) (fx< (fxshr tpk 8) 64) (fx< (fxshr epk 8) 64))
-                      (let* ((tcnt (fxand tpk 255)) (ecnt (fxand epk 255))
-                             ((s2 !strbuf) (strbuf-push-u32! s1 (enc-ad-s16 (p/AM-OP-JMP-IF-FALSE) top (fx+ tcnt 1))))
-                             ((s3 !strbuf) (sb-push-3! s2 tw0 tw1 tw2)) ((s4 !strbuf) (strbuf-push-u32! s3 (enc-ad-s16 (p/AM-OP-JMP) 0 ecnt))))
-                        (sb-push-3! s4 ew0 ew1 ew2))) (t (sb-emit-if-cold! s1 te ee env pools (fxor (fxand dtt 131071) d1s))))))))
+             (bind ((cw0 i64) (cw1 i64) (cw2 i64) (cpk i64)) (simple-expr-words ce env top (fx+ top 1))
+               (bind ((tw0 i64) (tw1 i64) (tw2 i64) (tpk i64)) (simple-expr-words te env dst top)
+                 (bind ((ew0 i64) (ew1 i64) (ew2 i64) (epk i64)) (if (fx< tpk 0) (values 0 0 0 -1) (simple-expr-words ee env dst top))
+                   (let (((s1 !strbuf) (if (and (fx>= cpk 0) (fx< (fxshr cpk 8) 64)) (sb-push-3! sb cw0 cw1 cw2)
+                                         (sb-emit! sb ce env pools (fxor (fxor top (fxshl (fx+ top 1) 8)) d1s))))) (cond
+                       ((not (fx= (fxand (strbuf-len s1) 3) 0)) s1) ((and (fx>= epk 0) (fx< (fxshr tpk 8) 64) (fx< (fxshr epk 8) 64))
+                        (let* ((tcnt (fxand tpk 255)) (ecnt (fxand epk 255))
+                               ((s2 !strbuf) (strbuf-push-u32! s1 (enc-ad-s16 (p/AM-OP-JMP-IF-FALSE) top (fx+ tcnt 1))))
+                               ((s3 !strbuf) (sb-push-3! s2 tw0 tw1 tw2)) ((s4 !strbuf) (strbuf-push-u32! s3 (enc-ad-s16 (p/AM-OP-JMP) 0 ecnt))))
+                          (sb-push-3! s4 ew0 ew1 ew2))) (t (sb-emit-if-cold! s1 te ee env pools (fxor (fxand dtt 131071) d1s)))))))))
             ((fe/MEStructGet obj fidx _) (let ((ow (leaf-word obj env top)))
                (if (not (fx= ow -1)) (strbuf-push-u32! (if (fx>= ow 0) (strbuf-push-u32! sb ow) sb) (enc-abc (p/AM-OP-STRUCT-GET) dst top fidx))
                  (let (((s1 !strbuf) (sb-emit! sb obj env pools (fxor (fxor top (fxshl (fx+ top 1) 8)) d1s))))
@@ -593,10 +624,11 @@
   (def- enc-words-vec ((sb !strbuf) (v i64-vec) (i i64) (n i64)) -> str (cond
       ((fx<= (fx+ i 2) n) (enc-words-vec (push-2w! sb (i64-vec-ref v i) (i64-vec-ref v (fx+ i 1))) v (fx+ i 2) n))
       ((fx< i n) (strbuf-to-str (strbuf-push-u32! sb (i64-vec-ref v i)))) (t (strbuf-to-str sb))))
-  ;; Run sb-emit! once: returns final LE bytecode str (len>=4) on hit, "P" (len=1) on missing pool const, or "" on cold fallback.
+  ;; Run sb-emit! once (entering sb-emit-let! directly for top-level let/let*): returns LE bytecode str (len>=4), "P", or "".
   (def- try-sb-emit ((body fe/MirExpr) (env (list (pair str i64))) (pools BcPools) (arity i64)) -> str
-    (let* (((sb !strbuf) (sb-emit! (strbuf-new 256) body env pools (fxor (fxor arity (fxshl (fx+ arity 1) 8)) 1376256)))
-           (r (fxand (strbuf-len sb) 3)))
+    (let* ((dtt (fxor (fxor arity (fxshl (fx+ arity 1) 8)) 1376256))
+           ((sb !strbuf) (match body ((fe/MELet bs b) (sb-emit-let! (strbuf-new 256) bs b env pools (fxor (fxand dtt 131071) 1179648)))
+                           (_ (sb-emit! (strbuf-new 256) body env pools dtt)))) (r (fxand (strbuf-len sb) 3)))
       (cond ((fx= r 0) (strbuf-to-str (strbuf-push-u32! sb (enc-abc (p/AM-OP-RET) arity 0 0)))) ((fx= r 2) "P") (t ""))))
   ;; Pre-intern + emit helper shared by VNode views and pool-miss retries (keeps bc-compile-one-fn-fast compact!).
   (def- compile-with-intern ((f fe/MirFn) (body fe/MirExpr) (senv (list (pair str i64))) (pools BcPools) (arity i64))
