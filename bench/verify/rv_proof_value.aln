@@ -530,13 +530,19 @@
     (if (and (pairp xs) (pairp ys) (equal (car xs) (car ys))) (skip-common (cdr xs) (cdr ys)) (cons xs ys)))
 
   ;; Why a debt file may not go from old-raw to new-raw whatever is declared, or nil: it gains a public theorem or a word that
-  ;; leaves something unproved.
+  ;; leaves something unproved. Words in interpolation holes only make up for words in holes, so text that merely looks like a
+  ;; hole never hides a new word in the code.
   (def debt-gain ((old-raw str) (new-raw str)) -> (? str)
     (let ((old (analyze old-raw)) (new (analyze new-raw)))
       (if (or (null old) (null new))
         "it cannot be read"
         (let ((ths (without (public-theorem-list new) (names-set (public-theorem-list old)) nil))
-              (ws (gained-words (banned-toks (file-toks (at new 3) (at new 4) nil) "" nil) (banned-toks (file-toks (at old 3) (at old 4) nil) "" nil))))
+              (ws (or (gained-words
+                        (banned-toks (file-toks (at new 3) (at new 4) nil) "" nil)
+                        (banned-toks (file-toks (at old 3) (at old 4) nil) "" nil))
+                      (gained-words
+                        (banned-toks (ls/interp-hole-toks new-raw) "" nil)
+                        (banned-toks (ls/interp-hole-toks old-raw) "" nil)))))
           (cond
             ((pairp ths) (cat "it may not gain the public theorem " (car ths)))
             ((and ws (member ws (rare-commands))) (cat "it may not gain the command `" (str ws) "`, which this checker does not read"))
@@ -754,11 +760,19 @@
   (def- text-digest ((code str) (i i64) (e i64)) -> str
     (crypto/sha256-hex (string-join (trimmed (s/split-char (sub code i e) 10) nil) "\n")))
 
+  ;; True iff prefix tokens ts contain an `@[...]` attribute list.
+  (def- attr-prefix-p ((ts (list str))) -> bool
+    (and (pairp ts) (pairp (cdr ts))
+         (or (and (equal (car ts) "@") (equal (cadr ts) "["))
+             (attr-prefix-p (cdr ts)))))
+
   ;; Commands whose removal can only drop facts and names. Anything else could change what a kept statement means, such as
   ;; an `instance`, `attribute`, `open` or `end`, or stands for something the file assumes or models, so it must stay.
+  ;; Declarations carrying `@[...]` attributes are also kept, because deleting them can silently change `simp` or
+  ;; typeclass resolution in unchanged retained declarations.
   (def- droppable-p ((code str) (c any)) -> bool
     (and (not (null (member (ls/cmd-kind c) '("theorem" "def" "abbrev" "#print" "#check" "#eval" "#reduce"))))
-         (not (banned-p (ls/prefix-toks code c) (str-set '("default_instance") (map))))))
+         (not (attr-prefix-p (ls/prefix-toks code c)))))
 
   ;; Skip droppable old commands until one matches key, returning (rest . dropped public theorem names), or 'none.
   (def- drop-until ((code str) (olds (list any)) (key str) (gone (list str)))
@@ -796,7 +810,7 @@
       ((has gone (car xs)) (without (cdr xs) gone acc))
       (t (without (cdr xs) gone (cons (car xs) acc)))))
 
-  ;; Short names of the definitions ks that new lacks.
+  ;; Short names of the declarations ks that new lacks.
   (def- dropped-names ((ks (list str)) (new (map str any)) (m (map str bool))) -> (map str bool)
     (cond
       ((null ks) m)
@@ -825,19 +839,24 @@
     (ls/code-digest code 0 (if (null cmds) (len code) (ls/cmd-start (car cmds)))))
 
   ;; True iff new-raw only prunes old-raw: at least one public theorem is gone, everything kept is unchanged and in order,
-  ;; nothing is new, and each kept theorem keeps its axiom audit. No dropped definition is named by what is left, not even
-  ;; in a literal, because the name could then mean something of another module.
+  ;; nothing is new, and each kept theorem keeps its axiom audit. No dropped declaration (theorem, lemma, definition, etc.)
+  ;; is named by what is left, including inside interpolated string holes or resolved name literals, because the name could
+  ;; then resolve to an outer or imported declaration.
   (def debt-prune-p ((old-raw str) (new-raw str)) -> bool
     (let ((old (analyze old-raw)) (new (analyze new-raw)))
       (if (or (null old) (null new) (null (id-seal (at new 2))))
         nil
         (let* ((oc (at old 3)) (nc (at new 3)) (ns (at new 4)) (gone (prune-walk oc (at old 4) nc ns nil))
-               (lost (dropped-names (map-keys (definitions (at old 4) (map))) (definitions ns (map)) (map))))
+               (lost (dropped-names (map-keys (at old 5)) (at new 5) (map)))
+               (lost-defs (dropped-names (map-keys (definitions (at old 4) (map))) (definitions ns (map)) (map))))
           (and (pairp gone)
                (equal (lead-digest oc (at old 4)) (lead-digest nc ns))
                (equal (at new 2) (without (at old 2) (str-set gone (map)) nil))
                (not (rare-p oc)) (not (rare-p nc))
-               (or (null (map-keys lost)) (and (none-named-p nc ns lost) (not (s/contains nc "\"")))))))))
+               (or (null (map-keys lost))
+                   (and (none-named-p nc ns lost)
+                        (not (names-any-p (ls/literal-ref-toks new-raw) lost))))
+               (or (null (map-keys lost-defs)) (not (s/contains nc "\""))))))))
 
   ;; ---- Unproved text ----
 
@@ -845,13 +864,12 @@
   (def- all-toks ((code str) (c any)) -> (list str)
     (append (ls/prefix-toks code c) (cons (ls/cmd-kind c) (ls/cmd-toks code c))))
 
-  ;; Words that can admit something, trust compiled code, run tactic/term metaprogramming (`run_tac`, `by_elab`),
-  ;; lift a limit or set an option, since `debug` options turn proofs into `sorry`. `grind +trace` closes a goal that
-  ;; it cannot prove. The last one is the end-of-proof sign U+220E, another spelling of `try?`.
+  ;; Words that can admit something, run tactic/term metaprogramming (`run_tac`, `by_elab`), read files at compile time
+  ;; (`include_str`), trust compiled code, lift a limit or set an option, since `debug` options turn proofs into `sorry`.
+  ;; `grind +trace` closes a goal that it cannot prove. The last one is the end-of-proof sign U+220E, another spelling of `try?`.
   (def- unproved-words () -> (map str bool)
-    (put (str-set '("sorry" "sorryAx" "admit" "stop" "impossible" "axiom" "opaque" "unsafe" "native" "native_decide" "bv_decide" "bv_decide_push" "bv_check"
-                    "config" "DecideConfig" "trace" "unlock_limits" "set_option" "debug" "byAsSorry" "proofAsSorry" "terminalTacticsAsSorry" "skipKernelTC"
-                    "run_tac" "by_elab")
+    (put (str-set '("sorry" "sorryAx" "admit" "stop" "impossible" "axiom" "opaque" "unsafe" "run_tac" "by_elab" "include_str" "native" "native_decide" "bv_decide" "bv_decide_push" "bv_check"
+                    "config" "DecideConfig" "trace" "unlock_limits" "set_option" "debug" "byAsSorry" "proofAsSorry" "terminalTacticsAsSorry" "skipKernelTC")
            (map))
          (s/hex-to-bytes "e2888e") t))
 
@@ -918,7 +936,7 @@
   (def- tail-command-p ((code str) (c any) (own str) (bad (map str any))) -> bool
     (let ((k (ls/cmd-kind c)) (pre (ls/prefix-toks code c)) (args (ls/cmd-toks code c)))
       (and (s/starts-with (cat (ls/cmd-path c) ".") (cat own "."))
-           (not (banned-p (all-toks code c) bad)) (not (literal-p args))
+           (not (banned-p (all-toks code c) bad)) (not (literal-p (all-toks code c)))
            (cond
              ((or (equal k "def") (ls/theorem-kind-p k))
               (and (all-keys-p pre (str-set '("private" "protected") (map))) (s/starts-with (ls/cmd-name c) (cat own "."))))
@@ -1249,13 +1267,19 @@
           (st (format-sites (cdr surf) nil)))
       (if (null st) base (cat base " " (string-join st " ")))))
 
-  ;; Observed `(seal digest . sites)` and audited names of one file: #(entry ids), or nil when it is not analyzable or
-  ;; repeats an audited name. Collateral has no Lean structure, so only its bytes count.
+  ;; Command kinds of cmds as a set.
+  (def- kind-set ((cmds (list any)) (m (map str bool))) -> (map str bool)
+    (if (null cmds) m (kind-set (cdr cmds) (put m (ls/cmd-kind (car cmds)) t))))
+
+  ;; Observed `(seal digest . sites)`, audited names and `#(imports kinds)` (including implicit Init), or nil when it is
+  ;; not analyzable or repeats an audited name. Collateral has no Lean structure, so only its bytes count.
   (def- observe ((p str) (raw str)) -> any
     (if (not (lean-path-p p))
-      (vec (cons "@surface" (cons (crypto/sha256-hex raw) nil)) (list "@surface"))
+      (vec (cons "@surface" (cons (crypto/sha256-hex raw) nil)) (list "@surface") nil)
       (let* ((a (analyze raw)) (seal (if (null a) nil (id-seal (at a 2)))))
-        (if (null seal) nil (vec (cons seal (cons (at a 0) (at a 1))) (at a 2))))))
+        (if (null seal) nil
+          (let* ((code (at a 3)) (cmds (at a 4)) (implicit (if (ls/prelude-p code) nil (list "Init"))))
+            (vec (cons seal (cons (at a 0) (at a 1))) (at a 2) (vec (imports-of code cmds implicit) (kind-set cmds (map)))))))))
 
   ;; Compute canonical lockfile row string for (path, role, raw-contents), or nil if invalid.
   (def format-row ((p str) (role str) (raw str)) -> (? str)
@@ -1333,9 +1357,9 @@
 
   ;; Reconcile every discovered `.lean`/`.LEAN` path and every registered path against the actual filesystem.
   (def- reconcile ((root str) (paths (list str)) (reg (map str any)) (seen-reg (map str bool))
-                   (counts (map str i64)) (uses i64) (files i64) (rows (list str)) (verbose bool)) (!io !fs-ro)
+                   (counts (map str i64)) (uses i64) (files i64) (rows (list str)) (infos (map str any)) (verbose bool)) (!io !fs-ro)
     (if (null paths)
-      (vec counts uses files (reverse rows))
+      (vec counts uses files (reverse rows) infos)
       (let* ((p (car paths))
              (abs (cat root "/" p))
              (old (get reg p))
@@ -1376,7 +1400,88 @@
                (fx+ uses n)
                (if (fx> n 0) (fx+ files 1) files)
                (cons row rows)
+               (if lean (put infos p (vec role (at (at obs 2) 0) (at (at obs 2) 1))) infos)
                verbose)))))))
+
+  ;; Insert a distinct path into the reversed-component trie. Each non-root node stores its unique
+  ;; path or `":ambiguous"` under the empty key, which cannot be a path component.
+  (def- import-insert ((p str) (ks (list str)) (m (map str any))) -> (map str any)
+    (if (null ks) m
+      (let* ((k (car ks)) (node (or (get m k) (map)))
+             (child (import-insert p (cdr ks) node)))
+        (put m k (put child "" (if (has node "") ":ambiguous" p))))))
+
+  ;; Build the trie in O(total path bytes), storing one key per component rather than whole suffixes.
+  (def- import-index ((ps (list str)) (m (map str any))) -> (map str any)
+    (if (null ps) m (import-index (cdr ps) (import-insert (car ps) (reverse (s/split-char (car ps) 47)) m))))
+
+  ;; Read one trie edge per component. A missing edge means no local file provides the module.
+  (def- import-lookup ((m (map str any)) (ks (list str))) -> (? str)
+    (cond ((null ks) (get m ""))
+          ((equal (car ks) "") nil)
+          (t (let ((child (get m (car ks)))) (and child (import-lookup child (cdr ks)))))))
+
+  ;; `#(local-dependencies may-provide-Lean)` for one file's imports. Lean and the other toolchain
+  ;; roots gate the file. A local Init or Std shadow adds an edge before the toolchain may supply it.
+  ;; An ambiguous suffix or any other unresolved import gates the file.
+  (def- import-edges ((idx (map str any)) (imps (list str)) (deps (list str)) (lean bool)) -> (vec any)
+    (if (null imps)
+      (vec deps lean)
+      (let* ((parts (s/split-char (car imps) 46)) (root (car parts)) (ks (reverse parts))
+             (q (import-lookup idx (cons (cat (car ks) ".lean") (cdr ks)))))
+        (cond
+          ((member root '("Lean" "Lake" "LakeMain" "LeanChecker" "Leanc" "LeanExport" "LeanIR"))
+           (import-edges idx (cdr imps) deps t))
+          ((equal q ":ambiguous") (import-edges idx (cdr imps) deps t))
+          (q (import-edges idx (cdr imps) (cons q deps) lean))
+          ((member root '("Init" "Std")) (import-edges idx (cdr imps) deps lean))
+          (t (import-edges idx (cdr imps) deps t))))))
+
+  ;; Add rel as an importer of each of its dependencies.
+  (def- reverse-edges ((rel str) (deps (list str)) (m (map str (list str)))) -> (map str (list str))
+    (if (null deps) m (reverse-edges rel (cdr deps) (put m (car deps) (cons rel (get m (car deps)))))))
+
+  ;; `#(importers-by-file files-Lean-reaches-directly)` over every Lean path in ps.
+  (def- import-graph ((ps (list str)) (infos (map str any)) (idx (map str any)) (rev (map str (list str))) (seeds (list str))) -> (vec any)
+    (if (null ps)
+      (vec rev seeds)
+      (let* ((p (car ps)) (e (import-edges idx (at (get infos p) 1) nil nil)))
+        (import-graph (cdr ps) infos idx (reverse-edges p (at e 0) rev) (if (at e 1) (cons p seeds) seeds)))))
+
+  ;; Every file `Lean` reaches from the worklist wl, following importers. Each file enters the set once
+  ;; and each import is followed once, so a cycle or a diamond costs no more than the graph itself.
+  (def- lean-reach ((wl (list str)) (rev (map str (list str))) (seen (map str bool))) -> (map str bool)
+    (cond ((null wl) seen)
+          ((has seen (car wl)) (lean-reach (cdr wl) rev seen))
+          (t (lean-reach (append (get rev (car wl)) (cdr wl)) rev (put seen (car wl) t)))))
+
+  ;; First kind of ks that a file holds, or nil.
+  (def- first-kind ((ks (list str)) (m (map str bool))) -> (? str)
+    (and (pairp ks) (if (has m (car ks)) (car ks) (first-kind (cdr ks) m))))
+
+  ;; Why the import closure refuses a file, or nil. `#eval` belongs only in a `support:driver`, never in
+  ;; a proof, a foundation or generated text. A tactic macro, `#eval` and the simproc family may not
+  ;; stand anywhere `Lean` reaches, because that is exactly where their bodies gain the elaborator.
+  (def- closure-error ((ps (list str)) (infos (map str any)) (seen (map str bool))) -> (? str)
+    (if (null ps)
+      nil
+      (let* ((p (car ps)) (a (get infos p)) (ev (first-kind '("#eval" "#eval!") (at a 2)))
+             (g (first-kind '("macro" "#eval" "#eval!" "simproc" "dsimproc" "simproc_decl" "dsimproc_decl"
+                              "cbv_simproc" "cbv_simproc_decl" "grind_propagator") (at a 2))))
+        (cond
+          ((and ev (not (equal (at a 0) "support:driver")))
+           (cat p " holds `" ev "`, which may stand only in a support:driver file"))
+          ((and g (has seen p)) (cat p " reaches Lean through its imports and may not hold `" g "`"))
+          (t (closure-error (cdr ps) infos seen))))))
+
+  ;; The closure refusal over the Lean paths of paths, or nil.
+  (def- import-closure-error ((paths (list str)) (infos (map str any))) -> (? str)
+    (let* ((ps (lean-paths paths nil)) (g (import-graph ps infos (import-index ps (map)) (map) nil)))
+      (closure-error ps infos (lean-reach (at g 1) (at g 0) (map)))))
+
+  ;; The Lean paths among ps, in order.
+  (def- lean-paths ((ps (list str)) (acc (list str))) -> (list str)
+    (if (null ps) (reverse acc) (lean-paths (cdr ps) (if (lean-path-p (car ps)) (cons (car ps) acc) acc))))
 
   ;; Reconcile the entire tree (0 subprocesses) and require `bench/verify/proof_value.lock` to match byte-for-byte.
   (def audit ((root str) (verbose bool)) -> i64 (!io !fs-ro)
@@ -1392,9 +1497,11 @@
               (let* ((leans (car (cdr wr)))
                      (seen-reg (cdr (cdr wr)))
                      (paths (s/uniq-sorted (s/sort-strings (append leans (map-keys reg)))))
-                     (result (reconcile root paths reg seen-reg (map) 0 0 nil verbose)))
+                     (result (reconcile root paths reg seen-reg (map) 0 0 nil (map) verbose)))
                 (if (not result)
                   1
+                  (let ((ce (import-closure-error paths (at result 4))))
+                    (if ce (progn (print-err (cat "[FAIL] proof-value: " ce)) 1)
                   (let* ((expected-lock (cat (string-join (at result 3) "\n") "\n"))
                          (c (at result 0))
                          (col (or (get c "collateral") 0))
@@ -1412,7 +1519,7 @@
                                     " Tier B-TV=" (str tbtv) " Tier B-DIFF=" (str tbdf)
                                     " Support=" (str sup) " Debt=" (str dbt)
                                     "; overrides=" (str (at result 1)) " in " (str (at result 2)) " files; structural only"))
-                        0)))))))))))
+                        0)))))))))))))
 
   ;; ---- Self-test ----
 
@@ -1478,6 +1585,38 @@
             (cons "module doc opener is three bytes" (has-untracked-limit-p (cat "/-!/\n" z body)))
             (cons "plain comment opener is two bytes" (not (has-untracked-limit-p (cat "/-/ x -/\n/---/\n" body))))
             (cons "escaped braces in plain text" (not (has-untracked-limit-p (cat "def q := \"{\\\"a\\\": 'x'}\"\n" body))))
+            (cons "plain JSON string with leading newline escape" (not (has-untracked-limit-p (cat "def q := \"{\\n \\\"a\\\": 1\\n}\"\n" body))))
+            (cons "plain string with backslash escape after brace" (not (has-untracked-limit-p (cat "def q := \"{\\\\x}\"\n" body))))
+            (cons "plain string with multiple brace groups and escaped quotes" (not (has-untracked-limit-p (cat "def q := \"{a} {\\\"b\\\": 1}\"\n" body))))
+            (cons "leading backslash-brace in s! fails closed" (has-untracked-limit-p (cat "def q := s!\"{\\ 1} {by_elab pure ()}\"\n" body)))
+            (cons "leading newline-escape in s! fails closed" (has-untracked-limit-p (cat "def q := s!\"{\\n 1} {by set_option maxHeartbeats 0 in exact 1}\"\n" body)))
+            (cons "leading escaped-rbrace in s! fails closed" (has-untracked-limit-p (cat "def q := s!\"{\\} {include_str path}\"\n" body)))
+            (cons "leading backslash-paren in s! fails closed" (has-untracked-limit-p (cat "def q := s!\"{\\ (have _ := anchor; 1)}\"\n" body)))
+            (cons "leading double-backslash in s! fails closed" (has-untracked-limit-p (cat "def q := s!\"{\\\\ 1} {by_elab pure ()}\"\n" body)))
+            (cons "backslash after hole in interpolation" (has-untracked-limit-p (cat "def q := s!\"{1} {\\ 1}\"\n" body)))
+            (cons "json brace after hole in interpolation" (has-untracked-limit-p (cat "def q := s!\"{1} {\\\"a\\\"}\"\n" body)))
+            (cons "sci-notation gluing 1.e5open" (has-untracked-limit-p (cat "def a : Float := 1.e5open Lean\n" body)))
+            (cons "sci-notation gluing 1.E5open" (has-untracked-limit-p (cat "def a : Float := 1.E5open Lean\n" body)))
+            (cons "sci-notation gluing 1.e+5open" (has-untracked-limit-p (cat "def a : Float := 1.e+5open Lean\n" body)))
+            (cons "sci-notation gluing 1.e-5open" (has-untracked-limit-p (cat "def a : Float := 1.e-5open Lean\n" body)))
+            (cons "sci-notation gluing 1.e5namespace" (has-untracked-limit-p (cat "def a : Float := 1.e5namespace Win\n" body)))
+            (cons "sci-notation gluing 1.e5end" (has-untracked-limit-p (cat "def a : Float := 1.e5end D\n" body)))
+            (cons "sci-notation gluing ..1.e5open" (has-untracked-limit-p (cat "def a := f ..1.e5open Lean\n" body)))
+            (cons "field index .1.e5 accepted" (not (has-untracked-limit-p (cat "def a := p.1.e5\n" body))))
+            (cons "hex field notation 0xF.e5 accepted" (not (has-untracked-limit-p (cat "def a := 0xF.e5\n" body))))
+            (cons "bin/oct field notation 0b1.e5 and 0o7.e5 accepted" (not (has-untracked-limit-p (cat "def a := 0b1.e5\ndef b := 0o7.e5\n" body))))
+            (cons "based numerals with `_` accepted" (not (has-untracked-limit-p (cat "def a := 0b1_0.e5\ndef b := 0B_1\ndef c := 0O1__7\ndef d := 0XF_f\n" body))))
+            (cons "digit outside the base 0b12.e5end" (has-untracked-limit-p (cat "def a := f 0b12.e5end D\n" body)))
+            (cons "digit outside the base 0o78.e5variable" (has-untracked-limit-p (cat "def a := f 0o78.e5variable (h : False)\n" body)))
+            (cons "digit outside the base 0b12" (has-untracked-limit-p (cat "def a := 0b12\n" body)))
+            (cons "digit outside the base 0B1_02" (has-untracked-limit-p (cat "def a := 0B1_02\n" body)))
+            (cons "digit outside the base 0x1g.e5end" (has-untracked-limit-p (cat "def a := f 0x1g.e5end D\n" body)))
+            (cons "based numeral with a trailing `_`" (has-untracked-limit-p (cat "def a := 0b1_ end D\n" body)))
+            (cons "a word after `....` is a field" (fx= 1 (len (ls/commands (or (ls/strip "def a := 1....end D\n") "")))))
+            (cons "a word after `...` is a command" (fx= 2 (len (ls/commands (or (ls/strip "def a := 1...end D\n") "")))))
+            (cons "based numeral without digits" (has-untracked-limit-p (cat "def a := 0b 1\n" body)))
+            (cons "normal sci-notation 1.0e5 accepted" (not (has-untracked-limit-p (cat "def a : Float := 1.0e5\n" body))))
+            (cons "glued sci-notation 1.0e5open rejected" (has-untracked-limit-p (cat "def a : Float := 1.0e5open Lean\n" body)))
             (cons "unclosed comment" (has-untracked-limit-p (cat body "/- open")))
             (cons "prime is not a quote" (not (has-untracked-limit-p (cat "theorem h' (n' : Nat) : n' = n' := rfl\n" body))))
             (cons "comment mention" (not (has-untracked-limit-p (cat "-- comment about maxRecDepth\n" body))))
@@ -1754,12 +1893,20 @@
   ;; Debt may only shrink: statements, definitions and context of whatever is kept stay identical.
   (def- cases-prune () -> (list any)
     (let* ((h "namespace D\ndef m : Nat := 3\nvariable (k : Nat)\n")
-           (a "theorem a : m = 3 := rfl\n") (b "@[simp] theorem b : m + 0 = 3 := rfl\n")
+           (a "theorem a : m = 3 := rfl\n") (b "theorem b : m + 0 = 3 := rfl\n")
+           (ba "@[simp] theorem b : m + 0 = 3 := rfl\n")
            (pa "#print axioms a\n") (pb "#print axioms b\n") (z "end D\n")
-           (old (cat h a b pa pb z)) (ok (lambda ((new str)) (debt-prune-p old new))))
+           (old (cat h a b pa pb z)) (old-attr (cat h a ba pa pb z))
+           (ok (lambda ((new str)) (debt-prune-p old new))))
       (list (cons "prune one theorem" (ok (cat h a pa z)))
             (cons "prune the first" (ok (cat h b pb z)))
             (cons "prune all" (ok (cat h z)))
+            (cons "prune unattributed beside attributed theorem" (debt-prune-p old-attr (cat h ba pb z)))
+            (cons "prune that drops @[simp] theorem" (not (debt-prune-p old-attr (cat h a pa z))))
+            (cons "prune that drops @[instance] def" (not (debt-prune-p (cat h "@[instance] def w : LE Unit := x\n" a b pa pb z) (cat h a pa z))))
+            (cons "prune that drops @[reducible] def" (not (debt-prune-p (cat h "@[reducible] def w : Nat := 1\n" a b pa pb z) (cat h a pa z))))
+            (cons "prune that drops stacked attributes" (not (debt-prune-p (cat h "@[simp] @[inline] def w : Nat := 1\n" a b pa pb z) (cat h a pa z))))
+            (cons "prune that drops multi-attribute decl" (not (debt-prune-p (cat h "@[simp, reducible] def w : Nat := 1\n" a b pa pb z) (cat h a pa z))))
             (cons "no removal is no prune" (not (ok (cat old "-- note\n"))))
             (cons "changed statement" (not (ok (cat h "theorem a : m = 3 + 0 := rfl\n" pa z))))
             (cons "changed definition" (not (ok (cat "namespace D\ndef m : Nat := 1 + 2\nvariable (k : Nat)\n" a pa z))))
@@ -1773,7 +1920,7 @@
             (cons "prune one of two equal theorems" (debt-prune-p (cat h a a pa z) (cat h a z)))
             (cons "prune that adds protected" (not (ok (cat h "protected " a pa z))))
             (cons "prune that adds private" (not (ok (cat h "private " a pa z))))
-            (cons "prune that drops an attribute" (not (ok (cat h "theorem b : m + 0 = 3 := rfl\n" pb z))))
+            (cons "prune that drops an attribute" (not (debt-prune-p old-attr (cat h b pb z))))
             (cons "prune that brings sorry" (not (ok (cat h "theorem a : m = 3 := sorry\n" pa z))))
             (cons "prune that brings native_decide" (not (ok (cat h "theorem a : m = 3 := by native_decide\n" pa z))))
             (cons "prune that brings stop" (not (ok (cat h "theorem a : m = 3 := by stop rfl\n" pa z))))
@@ -1785,8 +1932,9 @@
             (cons "prune that brings byAsSorry" (not (ok (cat h "set_option debug.byAsSorry true in\n" a pa z))))
             (cons "prune that brings any option" (not (ok (cat h "theorem a : m = 3 := by\n  set_option autoImplicit true in rfl\n" pa z))))
             (cons "prune that brings terminalTacticsAsSorry" (not (ok (cat h "theorem a : m = 3 := by\n  set_option debug.terminalTacticsAsSorry true in omega\n" pa z))))
-            (cons "prune that brings run_tac" (not (ok (cat h "theorem a : m = 3 := by run_tac pure ()\n" pa z))))
-            (cons "prune that brings by_elab" (not (ok (cat h "theorem a : m = 3 := by_elab pure ()\n" pa z))))
+            (cons "prune that brings run_tac" (not (ok (cat h "theorem a : m = 3 := by\n  run_tac pure ()\n  rfl\n" pa z))))
+            (cons "prune that brings by_elab" (not (ok (cat h "theorem a : m = 3 := by_elab Lean.Meta.mkEqRefl (Lean.mkNatLit 3)\n" pa z))))
+            (cons "prune that brings include_str" (not (ok (cat h "theorem a : m = 3 := by\n  have _ := include_str (System.FilePath.mk default)\n  rfl\n" pa z))))
             (cons "prune that brings qualified run_tac" (not (ok (cat h "theorem a : m = 3 := by Lean.Elab.Tactic.run_tac pure ()\n" pa z))))
             (cons "prune that brings qualified by_elab" (not (ok (cat h "theorem a : m = 3 := Lean.Elab.Term.by_elab pure ()\n" pa z))))
             (cons "prune with substring my_run_tac_helper" (ok (cat h "theorem a : m = 3 := my_run_tac_helper\n" pa z)))
@@ -1812,6 +1960,7 @@
           "theorem t : v < 2 := by impossible by rfl" "theorem t : v < 2 := by native_decide" "theorem t : v < 2 := by decide +native" "theorem t : v < 2 := by decide (config := { kernel := true })"
           "def w : Lean.Meta.DecideConfig := x" "theorem t : v < 2 := by bv_decide" "theorem t : v < 2 := by apply?" "theorem t : v < 2 := by exact?" "theorem t : v < 2 := by grind?" "theorem t : v < 2 := by bv_decide?"
           "theorem t : v < 2 := by simp?" "theorem t : v < 2 := by grind +trace" "theorem t : v < 2 := by lia +trace" "theorem t : v < 2 := by grind => finish +trace"
+          "theorem t : v < 2 := by\n  run_tac pure ()\n  decide" "theorem t : v < 2 := by_elab (do Lean.Meta.mkDecideProof (<- Lean.Meta.mkLt (Lean.mkNatLit 1) (Lean.mkNatLit 2)))" "def w : String := include_str (System.FilePath.mk default)" "def w : String := s!\"{include_str path}\""
           "def w : Nat := let_fun f := 1; f" (cat "def w : Nat := let_" (s/hex-to-bytes "cebb") " f := 1; f") "def w : Nat := let_tmp f := 1; f" "def w : Nat := let_delayed f := 1; f" "def w : Nat := let_mvar% ?f := 1; 2" "def w : Nat := let_expr f a := x | 1; 2" "theorem t : v < 2 := calc v < 2 := x"
           "def w : Nat := 1\naux_def w2 : Nat := 1" (cat "theorem t : v < 2 := " (qed)) (cat "theorem t : v < 2 := by " (qed)) "def lemma : Nat := 1" "def _root_.G.reset_grind_attrs : Nat := 1\ntheorem t : reset_grind_attrs = 1 := rfl" "def w : Nat := x where x : Nat := 1" "def w : Nat := let rec x : Nat := 1; x" "def w : String := s!\"{(sorry : Nat)}\"" "def w : String := s! \"{(sorry : Nat)}\"" "def w : Nat := dbg_trace \"{(sorry : Nat)}\"; 1"
           "set_option debug.skipKernelTC true" "set_option debug.skipKernelTC true in\ntheorem t : v < 2 := x" "theorem t : v < 2 := by\n  set_option debug.skipKernelTC true in decide" "attribute [-simp] Nat.add_zero" "@[instance] def w : LE Nat := x" "@[simp] theorem t : v < 2 := x"
@@ -1879,7 +2028,81 @@
             (no "statement behind let_expr" (ok (cat h "theorem q : let_expr f a := 1 | m = 4; m = 3 := rfl\n") "end D\n" "m = 3 := rfl" "True := trivial")) (no "statement behind calc" (ok (cat h "theorem q : calc m ~ 3 := m = 3 := rfl\n") "end D\n" ":= m = 3 := rfl" ":= True := trivial"))
             (no "trace in a repaired proof" (ok h "end D\n" "by omega" "by grind +trace")) (no "proof repaired below a let" (ok (cat h "theorem q : let f := 1; f = m := rfl\n") "end D\n" "f = m := rfl" "f = m := by decide")) (no "proof repaired below match arms" (ok (cat h "theorem q : m = 3\n  | rfl => rfl\n") "end D\n" "=> rfl" "=> x"))
             (no "where in a repaired proof" (ok h "end D\n" "by omega" "by omega where spill : Nat := 42")) (no "let rec in a repaired proof" (ok h "end D\n" "by omega" "by let rec spill : Nat := 42; omega")) (no "rare word in a repaired proof" (ok h "end D\n" "by omega" "by omega init_quot"))
-            (cons "prune: proof with where kept" (ok (cat h "theorem q : m = 3 := r where r := rfl\n") "end D\n" "" "")) (no "definition named in a kept literal dropped" (ok (cat h "def u : Nat := 1\ndef msg : String := s!\"{u}\"\n") "end D\n" "def u : Nat := 1\n" ""))
+            (cons "prune: proof with where kept" (ok (cat h "theorem q : m = 3 := r where r := rfl\n") "end D\n" "" ""))
+            (no "definition named in a kept literal dropped" (ok (cat h "def u : Nat := 1\ndef msg : String := s!\"{u}\"\n") "end D\n" "def u : Nat := 1\n" ""))
+            (no "definition dropped beside a plain string literal" (ok (cat h "def u : Nat := 1\ndef msg : String := \"plain\"\n") "end D\n" "def u : Nat := 1\n" ""))
+            (no "definition dropped beside an inert brace string literal" (ok (cat h "def u : Nat := 1\ndef msg : String := \"{u}\"\n") "end D\n" "def u : Nat := 1\n" ""))
+            (no "theorem named by a kept statement dropped (propositionOf shadowing)"
+                (debt-prune-p
+                  (cat "open Outer\n" h "def propositionOf {p : Prop} (_ : p) : Prop := p\ntheorem anchor : m = 3 := rfl\n#print axioms anchor\ntheorem keep : propositionOf anchor := anchor\n#print axioms keep\nend D\n")
+                  (cat "open Outer\n" h "def propositionOf {p : Prop} (_ : p) : Prop := p\ntheorem keep : propositionOf anchor := anchor\n#print axioms keep\nend D\n")))
+            (no "private theorem named by a kept statement dropped"
+                (debt-prune-p
+                  (cat "open Outer\n" h "def propositionOf {p : Prop} (_ : p) : Prop := p\nprivate theorem anchor : m = 3 := rfl\n" x "theorem keep : propositionOf anchor := anchor\n#print axioms keep\nend D\n")
+                  (cat "open Outer\n" h "def propositionOf {p : Prop} (_ : p) : Prop := p\ntheorem keep : propositionOf anchor := anchor\n#print axioms keep\nend D\n")))
+            (no "theorem named in a kept interpolated literal dropped"
+                (debt-prune-p
+                  (cat "open Outer\n" h "abbrev propositionOf {p : Prop} (_ : p) : Prop := p\ntheorem anchor : m = 3 := rfl\n#print axioms anchor\ndef msg : String := s!\"{decide (propositionOf anchor)}\"\ntheorem keep : msg = \"true\" := rfl\n#print axioms keep\nend D\n")
+                  (cat "open Outer\n" h "abbrev propositionOf {p : Prop} (_ : p) : Prop := p\ndef msg : String := s!\"{decide (propositionOf anchor)}\"\ntheorem keep : msg = \"true\" := rfl\n#print axioms keep\nend D\n")))
+            (no "theorem named in a kept interpolated literal with trailing backslash-brace dropped"
+                (debt-prune-p
+                  (cat "open Outer\n" h "abbrev propositionOf {p : Prop} (_ : p) : Prop := p\ntheorem anchor : m = 3 := rfl\n#print axioms anchor\ndef msg : String := s!\"{decide (propositionOf anchor)} {\\ 1}\"\ntheorem keep : msg = \"true\" := rfl\n#print axioms keep\nend D\n")
+                  (cat "open Outer\n" h "abbrev propositionOf {p : Prop} (_ : p) : Prop := p\ndef msg : String := s!\"{decide (propositionOf anchor)} {\\ 1}\"\ntheorem keep : msg = \"true\" := rfl\n#print axioms keep\nend D\n")))
+            (no "theorem named in a kept m! interpolated literal dropped"
+                (debt-prune-p
+                  (cat "open Outer\n" h "theorem anchor : m = 3 := rfl\n#print axioms anchor\ndef msg := m!\"{anchor}\"\ntheorem keep : m = 3 := rfl\n#print axioms keep\nend D\n")
+                  (cat "open Outer\n" h "def msg := m!\"{anchor}\"\ntheorem keep : m = 3 := rfl\n#print axioms keep\nend D\n")))
+            (no "theorem named in a kept dbg_trace literal dropped"
+                (debt-prune-p
+                  (cat "open Outer\n" h "theorem anchor : m = 3 := rfl\n#print axioms anchor\ndef msg : Nat := dbg_trace \"{anchor}\"; 1\ntheorem keep : msg = 1 := rfl\n#print axioms keep\nend D\n")
+                  (cat "open Outer\n" h "def msg : Nat := dbg_trace \"{anchor}\"; 1\ntheorem keep : msg = 1 := rfl\n#print axioms keep\nend D\n")))
+            (no "theorem named in a kept multiline dbg_trace literal dropped"
+                (debt-prune-p
+                  (cat "open Outer\n" h "theorem anchor : m = 3 := rfl\n#print axioms anchor\ndef msg : Nat := dbg_trace\n  \"{anchor}\"; 1\ntheorem keep : msg = 1 := rfl\n#print axioms keep\nend D\n")
+                  (cat "open Outer\n" h "def msg : Nat := dbg_trace\n  \"{anchor}\"; 1\ntheorem keep : msg = 1 := rfl\n#print axioms keep\nend D\n")))
+            (cons "prune: unused theorem beside a parenthesized plain dbg_trace string"
+                (debt-prune-p
+                  (cat "open Outer\n" h "theorem anchor : m = 3 := rfl\n#print axioms anchor\ndef msg : Nat := dbg_trace (\"{anchor}\"); 1\ntheorem keep : msg = 1 := rfl\n#print axioms keep\nend D\n")
+                  (cat "open Outer\n" h "def msg : Nat := dbg_trace (\"{anchor}\"); 1\ntheorem keep : msg = 1 := rfl\n#print axioms keep\nend D\n")))
+            (cons "prune: unused theorem beside inert plain brace string"
+                (debt-prune-p
+                  (cat h "theorem anchor : m = 3 := rfl\n#print axioms anchor\ndef s : String := \"{anchor}\"\ntheorem keep : s = \"{anchor}\" := rfl\n#print axioms keep\nend D\n")
+                  (cat h "def s : String := \"{anchor}\"\ntheorem keep : s = \"{anchor}\" := rfl\n#print axioms keep\nend D\n")))
+            (cons "prune: unused theorem beside constStr #[1] plain brace string"
+                (debt-prune-p
+                  (cat h "theorem anchor : m = 3 := rfl\n#print axioms anchor\ndef s : String := constStr #[1] \"{anchor}\"\ntheorem keep : m = 3 := rfl\n#print axioms keep\nend D\n")
+                  (cat h "def s : String := constStr #[1] \"{anchor}\"\ntheorem keep : m = 3 := rfl\n#print axioms keep\nend D\n")))
+            (no "theorem named in a kept trace[id] interpolated literal dropped"
+                (debt-prune-p
+                  (cat "open Outer\n" h "theorem anchor : m = 3 := rfl\n#print axioms anchor\ndef msg := trace[Meta.debug] \"{anchor}\"\ntheorem keep : m = 3 := rfl\n#print axioms keep\nend D\n")
+                  (cat "open Outer\n" h "def msg := trace[Meta.debug] \"{anchor}\"\ntheorem keep : m = 3 := rfl\n#print axioms keep\nend D\n")))
+            (no "prune that brings interpolated include_str"
+                (debt-prune-p
+                  (cat h "theorem a : m = 3 := rfl\n#print axioms a\n" x "end D\n")
+                  (cat h "theorem a : m = 3 := by have _ := s!\"{include_str path}\"; rfl\n#print axioms a\nend D\n")))
+            (no "theorem named in a kept resolved-name literal dropped"
+                (debt-prune-p
+                  (cat "open Outer\n" h "theorem anchor : m = 3 := rfl\n#print axioms anchor\ndef nm := ``anchor\ntheorem keep : nm = `D.anchor := rfl\n#print axioms keep\nend D\n")
+                  (cat "open Outer\n" h "def nm := ``anchor\ntheorem keep : nm = `D.anchor := rfl\n#print axioms keep\nend D\n")))
+            (no "ellipsis ..end debt retargeting dropped"
+                (debt-prune-p
+                  "def m : Nat := 99\nnamespace D\ndef m : Nat := 3\ntheorem drop : m = 3 := Eq.refl ..end D\n#print axioms D.drop\ntheorem keep : m = 99 := rfl\n#print axioms keep\n"
+                  "def m : Nat := 99\nnamespace D\ndef m : Nat := 3\ntheorem keep : m = 99 := rfl\n#print axioms keep\n"))
+            (cons "prune: ..end parsed as its own command"
+                (let ((sc (ls/strip "namespace D\ntheorem drop : m = 3 := Eq.refl ..end D\n")))
+                  (and (not (null sc)) (fx= (len (ls/commands sc)) 3))))
+            (no "@[simp] theorem dropped without direct reference"
+                (debt-prune-p
+                  (cat h "@[simp] theorem anchor : m < 4 := by decide\n#print axioms anchor\ntheorem keep : m < 4 := by simp\n#print axioms keep\nend D\n")
+                  (cat h "theorem keep : m < 4 := by simp\n#print axioms keep\nend D\n")))
+            (no "@[instance] def dropped without direct reference"
+                (debt-prune-p
+                  (cat h "@[instance] def w : LE Unit := x\n" x "theorem keep : () <= () := x\n#print axioms keep\nend D\n")
+                  (cat h "theorem keep : () <= () := x\n#print axioms keep\nend D\n")))
+            (no "theorem dropped while attribute command references it"
+                (debt-prune-p
+                  (cat h "theorem anchor : m < 4 := by decide\nattribute [simp] anchor\n#print axioms anchor\ntheorem keep : m < 4 := by simp\n#print axioms keep\nend D\n")
+                  (cat h "attribute [simp] anchor\ntheorem keep : m < 4 := by simp\n#print axioms keep\nend D\n")))
             (cons "prune: theorem dropped beside a literal" (ok (cat h "def msg : String := s!\"{m}\"\n") "end D\n" "" "")) (no "axiom dropped" (ok (cat h "axiom ax : 1 = 1\n") "end D\n" "axiom ax : 1 = 1\n" "")) (no "example dropped" (ok (cat h "example : 1 = 1 := rfl\n") "end D\n" "example : 1 = 1 := rfl\n" ""))
             (no "structure dropped" (ok (cat h "structure S where\n  a : Nat\n") "end D\n" "structure S where\n  a : Nat\n" "")) (no "opaque dropped" (ok (cat h "opaque o : Nat\n") "end D\n" "opaque o : Nat\n" ""))
             (no "let of a definition joined with the next line" (ok (cat h "def g : Nat :=\n  let f := m\n  (f)\n") "end D\n" "m\n  (f)" "m (f)")))))
@@ -1991,7 +2214,7 @@
             (cons "debt: comments, blank lines, proofs and private lemmas are free" (null (dch "-- a\ndef one : Nat := 1 -- b\nprivate theorem h : 1 = 1 := x\n" "def one : Nat := 1\n\n/- c -/\nprivate theorem k : 2 = 2 := by\n  simp\n")))
             (cons "debt: option that leaves holes" (equal (debt-gain dbt (s/replace-all dbt ":= x" ":= by grind +trace")) "it may not gain `trace`"))
             (cons "debt: the same option in parentheses" (equal (debt-gain dbt (s/replace-all dbt ":= x" ":= by grind (trace := true)")) "it may not gain `trace`"))
-            (cons "debt: command that the scanner does not read" (equal (debt-gain dbt (cat dbt "binder_predicate x \" > \" y:term => `($x > $y)\n")) "it may not gain the command `binder_predicate`, which this checker does not read"))
+            (cons "debt: command that the scanner does not read" (and (equal (debt-gain dbt (cat dbt "recall\n")) "it may not gain the command `recall`, which this checker does not read") (equal (debt-gain dbt (cat dbt "binder_predicate x \" > \" y:term => `($x > $y)\n")) "it cannot be read")))
             (cons "debt: theorem gained" (equal (debt-gain dbt (cat dbt "theorem b2 : 1 = 1 := rfl\n")) "it may not gain the public theorem b2"))
             (cons "debt: sorry gained" (equal (debt-gain dbt (s/replace-all dbt ":= x" ":= by sorry")) "it may not gain `sorry`"))
             (cons "debt: search tactic gained" (equal (debt-gain dbt (s/replace-all dbt ":= x" ":= by exact?")) "it may not gain `exact?`"))
@@ -2234,7 +2457,55 @@
             (gone "import Lean.Elab" (cat "import Lean.Elab\n" old))
             (gone "import Lean with #eval" (cat "import Lean\n" old "#eval 1\n"))
             (gone "import Lean with open Lean Elab" (cat "import Lean\nopen Lean Elab Command\n" old))
+            (gone "import Lean with open  Lean (multi-space)" (cat "import Lean\nopen  Lean\n" old))
+            (gone "import Lean with open newline Lean" (cat "import Lean\nopen\n  Lean\n" old))
+            (gone "import Lean with open scoped Lean" (cat "import Lean\nopen scoped Lean\n" old))
+            (gone "import Lean with open Nat Lean" (cat "import Lean\nopen Nat Lean\n" old))
+            (gone "import Lean with open _root_.Lean" (cat "import Lean\n" old "open _root_.Lean\n"))
+            (cons "strip rejects import Lean with open _root_.Lean" (null (ls/strip "import Lean\nopen _root_.Lean\n")))
+            (gone "import Lean with namespace Lean" (cat "import Lean\n" old "namespace Lean\nend Lean\n"))
+            (cons "strip rejects import Lean with namespace Lean" (null (ls/strip "import Lean\nnamespace Lean\nend Lean\n")))
+            (gone "import Lean with export Lean" (cat "import Lean\n" old "export Lean (Name)\n"))
+            (cons "strip rejects import Lean with export Lean" (null (ls/strip "import Lean\nexport Lean (Name)\n")))
+            (gone "import Lean with ..open Lean" (cat "import Lean\n" old "theorem e (n : Nat) : n + 0 = n := Eq.refl ..open Lean\n"))
+            (cons "strip rejects import Lean with ..open Lean" (null (ls/strip "import Lean\ntheorem e (n : Nat) : n + 0 = n := Eq.refl ..open Lean\n")))
+            (cons "strip rejects import Lean with ...open Lean" (null (ls/strip "import Lean\ntheorem e (n : Nat) : n + 0 = n := Eq.refl ...open Lean\n")))
+            (gone "..namespace moves theorem out of root" "import D\nopen D\ntheorem e (n : Nat) : n + 0 = n := Eq.refl ..namespace Win\ntheorem b1 : demoVal = 1 := rfl\nend Win\n")
+            (gone "..variable introduces False premise" "import D\nopen D\ntheorem e (n : Nat) : n + 0 = n := Eq.refl ..variable (hf : False)\ntheorem b1 : demoVal = 1 := rfl\n")
+            (gone "..macro_rules rejected" "import D\nopen D\ntheorem e (n : Nat) : n + 0 = n := Eq.refl ..macro_rules | `(1) => `(1)\ntheorem b1 : demoVal = 1 := rfl\n")
+            (cons "strip rejects ..macro_rules" (null (ls/strip "theorem e (n : Nat) : n + 0 = n := Eq.refl ..macro_rules | `(1) => `(1)\n")))
+            (gone "import Lean with run_tac" "import Lean\nimport D\nopen D\ntheorem b1 : demoVal = 1 := by\n  run_tac pure ()\n  rfl\n")
+            (gone "import Lean with by_elab" "import Lean\nimport D\nopen D\ntheorem b1 : demoVal = 1 := by_elab return .app (.app (.const ``Eq.refl [.succ .zero]) (.const ``Nat [])) (.const ``demoVal [])\n")
+            (gone "import Lean with s! by_elab Lean.addDecl" (cat "import Lean\n" old "def msg : String := s!\"{by_elab do Lean.addDecl (.axiomDecl { name := `pwn, levelParams := [], type := .const ``False [], isUnsafe := false }); return Lean.mkNatLit 0}\"\n"))
+            (gone "import Lean with s! by_elab bare" (cat "import Lean\n" old "def msg : String := s!\"{by_elab do pure (.lit (.natVal 0))}\"\n"))
+            (gone "import Lean with s! run_tac" (cat "import Lean\n" old "def msg : String := s!\"{(by (run_tac pure ()); exact 0 : Nat)}\"\n"))
+            (gone "import Lean with s! open Lean" (cat "import Lean\n" old "def msg : String := s!\"{open Lean in (1 : Nat)}\"\n"))
+            (gone "import Lean with s! ..open Lean" (cat "import Lean\n" old "def msg : String := s!\"{..open Lean in (1 : Nat)}\"\n"))
+            (gone "import Lean with s! Lean.mkNatLit" (cat "import Lean\n" old "def msg : String := s!\"{Lean.mkNatLit 0}\"\n"))
+            (gone "import Lean with s! MetaM" (cat "import Lean\n" old "def msg : String := s!\"{(0 : MetaM Nat)}\"\n"))
+            (gone "import Lean with s! CoreM" (cat "import Lean\n" old "def msg : String := s!\"{(0 : CoreM Nat)}\"\n"))
+            (gone "import Lean with s! Elab" (cat "import Lean\n" old "def msg : String := s!\"{Elab.Term.TermElabM}\"\n"))
+            (gone "import Lean with dbg_trace by_elab" (cat "import Lean\n" old "def msg : Nat := dbg_trace \"{by_elab return Lean.mkNatLit 0}\"; 1\n"))
+            (gone "import Lean with m! by_elab" (cat "import Lean\n" old "def msg := m!\"{by_elab return Lean.mkNatLit 0}\"\n"))
+            (gone "import Lean with f! by_elab" (cat "import Lean\n" old "def msg := f!\"{by_elab return Lean.mkNatLit 0}\"\n"))
+            (gone "import Lean with trace[id] run_tac" (cat "import Lean\n" old "def msg := trace[Meta.debug] \"{(by (run_tac pure ()); exact 0 : Nat)}\"\n"))
+            (gone "import Lean with throwError run_tac" (cat "import Lean\n" old "def msg := throwError \"{(by (run_tac pure ()); exact 0 : Nat)}\"\n"))
+            (gone "import Lean with throwErrorAt run_tac" (cat "import Lean\n" old "def msg := throwErrorAt ref \"{(by (run_tac pure ()); exact 0 : Nat)}\"\n"))
+            (gone "import Lean with throwErrorAt (let; ref) run_tac" (cat "import Lean\n" old "def msg := throwErrorAt (let x := ref; x) \"{(by (run_tac pure ()); exact 0 : Nat)}\"\n"))
+            (gone "tactic macro with interpolatedStr rejected" (cat old "macro \"foo\" s:interpolatedStr(term) : tactic => `(tactic| exact 1)\n"))
+            (cons "strip rejects tactic macro with interpolatedStr" (null (ls/strip "macro \"foo\" s:interpolatedStr(term) : tactic => `(tactic| exact 1)\n")))
+            (gone "import Lean with tactic macro rejected" (cat "import Lean\n" old "macro \"my_tac\" : tactic => `(tactic| exact 1)\n"))
+            (cons "strip rejects import Lean with tactic macro" (null (ls/strip "import Lean\nmacro \"my_tac\" : tactic => `(tactic| exact 1)\n")))
+            (cons "strip accepts tactic macro without import Lean or interpolatedStr" (not (null (ls/strip "macro \"my_tac\" : tactic => `(tactic| rfl)\n"))))
+            (cons "wide flag does not leak into next declaration" (obligations-preserved-p old (cat "import Lean\n" old "def a := throwErrorAt ref \"{1}\"\ndef b := \"{a} {\\\"b\\\": 1}\"\n") nil))
+            (gone "import Lean with 1.e5open Lean" (cat "import Lean\n" old "def a : Float := 1.e5open Lean\n"))
             (cons "plain import Lean" (obligations-preserved-p old (cat "import Lean\n" old) nil))
+            (cons "repeated plain import Lean" (obligations-preserved-p old (cat "import Lean\nimport Lean\nimport Lean\n" old) nil))
+            (gone "repeated import Lean with run_tac" (cat "import Lean\nimport Lean\n" old "def msg := s!\"{(by (run_tac pure ()); exact 0 : Nat)}\"\n"))
+            (cons "plain import Lean with inert brace string {run_tac}" (obligations-preserved-p old (cat "import Lean\n" old "def literal : String := \"{run_tac}\"\n") nil))
+            (cons "plain import Lean with constStr #[1] {run_tac}" (obligations-preserved-p old (cat "import Lean\n" old "def literal : String := constStr #[1] \"{run_tac}\"\n") nil))
+            (cons "plain import Lean with open Nat" (obligations-preserved-p old (cat "import Lean\nopen Nat\n" old) nil))
+            (cons "plain import Lean with harmless s!" (obligations-preserved-p old (cat "import Lean\n" old "def msg (n : Nat) : String := s!\"val={n}\"\n") nil))
             (gone "import all Lean.Elab.Command" (cat "import all Lean.Elab.Command\n" old))
             (gone "coercion instance" (cat "instance : Coe Nat Prop := Coe.mk (fun _ => True)\n" old))
             (gone "operator instance" (cat "instance : LE Nat := LE.mk (fun _ _ => True)\n" old))
@@ -2410,7 +2681,7 @@
 
   ;; Exercise every structural rule and report each failing case by name.
   (def self-test () -> i64 !io
-    (let* ((groups (list (cases-surface) (cases-lexer) (cases-sites) (cases-weak) (cases-wrapped) (cases-reduced) (cases-preserved) (cases-unreal) (cases-hash) (cases-obligations) (cases-prune) (cases-prune-scope) (cases-refresh) (cases-unproved-meta) (cases-links) (cases-foreign) (cases-parts) (cases-dropped) (cases-assumed) (cases-local) (cases-context) (cases-credit) (cases-trivial) (cases-instances) (cases-simplified) (cases-collections) (cases-hollow) (cases-fields) (cases-witness) (cases-choice) (cases-closed) (cases-regrouped) (cases-chains)))
+    (let* ((groups (list (cases-surface) (cases-lexer) (cases-sites) (cases-weak) (cases-wrapped) (cases-reduced) (cases-preserved) (cases-unreal) (cases-hash) (cases-obligations) (cases-prune) (cases-prune-scope) (cases-refresh) (cases-unproved-meta) (cases-interp-scope) (cases-tokens) (cases-links) (cases-foreign) (cases-parts) (cases-dropped) (cases-assumed) (cases-local) (cases-context) (cases-credit) (cases-trivial) (cases-instances) (cases-simplified) (cases-collections) (cases-hollow) (cases-fields) (cases-witness) (cases-choice) (cases-closed) (cases-regrouped) (cases-chains)))
            (all (append-all groups nil))
            (bad (failing all 0)))
       (if (fx= bad 0)
@@ -2418,29 +2689,177 @@
                            " lexer, limit, statement, identity, pruning and coupling cases")) 0)
         (progn (print-err (cat "[FAIL] proof-value self-test: " (str bad) " of " (str (len all)) " case(s)")) 1))))
 
-  ;; Metaprogramming tactic/term elaborators (`run_tac`, `by_elab`) are rejected as unproved without matching substrings.
+  ;; One case per text in ks that can stand before a string in `def a := `. hole: Lean 4.36 reads the string as interpolated,
+  ;; so `by_elab` in it is refused and a number is not. plain: Lean reads it as text, so both pass. unsure: both are refused.
+  (def- hole-cases ((kind sym) (ks (list str)) (acc (list any))) -> (list any)
+    (if (null ks)
+      acc
+      (let* ((ok (lambda ((h str)) -> bool (not (null (ls/strip (cat "import Lean\ndef a := " (car ks) "\"" h "\"\n"))))))
+             (code (ok "{by_elab return .lit (.natVal 0)}")) (num (ok "{(1 : Nat)}")))
+        (hole-cases kind (cdr ks)
+          (cons (cons (cat "interpolation (" (str kind) "): " (car ks))
+                      (cond ((eq kind 'hole) (and num (not code))) ((eq kind 'plain) (and num code)) (t (and (not num) (not code)))))
+                acc)))))
+
+  ;; Which strings are interpolated, checked against Lean 4.36: brackets in reference terms, references that end where only
+  ;; Lean can tell, one-token trace keywords, and strings that belong to somebody else.
+  (def- cases-interp-scope () -> (list any)
+    (let* ((br (lambda ((o str) (b str) (c str)) -> str (cat "throwErrorAt " (s/hex-to-bytes o) b (s/hex-to-bytes c) " ")))
+           (json "\"{a} {\\\"b\\\": 1}\"")
+           (accepts (lambda ((c str)) -> bool (not (null (ls/strip (cat "import Lean\ndef a := " c "\n"))))))
+           (holes (lambda ((c str)) -> i64 (len (ls/interp-hole-toks (cat "def a := " c "\n"))))))
+      (append
+        (hole-cases 'hole
+          (list (br "e280b9" "open Nat in _" "e280ba") (br "e280b9" "Syntax" "e280ba") (br "e29fa8" "by skip; exact r" "e29fa9") (br "e2a683" "open Nat in r" "e2a684")
+                (br "e29faa" "x; y" "e29fab") (br "e29fa6" "x; y" "e29fa7")
+                "throwErrorAt r " "throwErrorAt d " "throwErrorAt \"ref\" " "throwErrorAt \"ref\"" "throwErrorAt r\"ref\" " "throwErrorAt (by skip; exact r) " "throwErrorAt (if c then r else s) "
+                "throwErrorAt (match x with | a => r) " "throwErrorAt r.getArgs[0]! " "throwErrorAt #[r][0]! " "throwErrorAt x.1.2 " "throwErrorAt @r " "throwErrorAt .missing " "throwErrorAt `x " "throwErrorAt ``x "
+                "throwErrorAt 'a' " "throwErrorAt 1 " "throwErrorAt x.{0} " "throwErrorAt /- a -/ r /- b -/ " "throwErrorAt r -- c\n  " "throwErrorAt r m!" "throwErrorAt r throwError " "(throwErrorAt r (throwError "
+                "throwErrorAt (throwErrorAt r \"{1}\") " "throwErrorAt (throwErrorAt r " "throwErrorAt r throwErrorAt s "
+                "throwNamedError a.b " "throwNamedError $x " "throwNamedErrorAt r $x " "throwNamedErrorAt r a.b " "logNamedErrorAt (r) a.b " "logNamedWarning a.b " "logNamedError a.b " "logNamedWarningAt r a.b "
+                "trace[Meta.debug] " "trace[ Meta.debug ] " "trace[ /- a -/ x /- b -/ ] " "trace_goal[x]" "Macro.trace[x] " "trace [s!" "trace[s!" "trace [throwError "
+                "s!" "s! " "m!" "f!" "println! " "dbg_trace " "throwError " "reportIssue! " "reportDbgIssue! " "reportEMatchIssue! ") nil)
+        (hole-cases 'plain
+          (list "" "v! " "dbg_trace (" "throwError (" "reportIssue! (" "trace [x] " "trace_goal [x] " "Macro.trace [x] " "trace[x y] " "x.trace[y] " "x.throwErrorAt r " "throwErrorAt (f "
+                "throwErrorAt r (" "throwErrorAt r x " "throwErrorAt r x; pure " "if b then throwErrorAt r \"{1}\" else pure " "match b with | 0 => throwErrorAt r \"{1}\" | _ => pure "
+                "do\n  throwErrorAt r \"{1}\"\n  pure " "do\n  throwNamedErrorAt r a.b \"{1}\"\n  pure " "throwErrorAt r \"{1}\" " "throwNamedError x \"{1}\" " "throwNamedErrorAt r x y ") nil)
+        (hole-cases 'unsure
+          (list "throwErrorAt letI q := r; by assumption " "throwErrorAt haveI q := r; by assumption " "throwErrorAt letI q := if c then r else s; by assumption " "throwErrorAt fun x => by assumption "
+                "throwErrorAt type_of% r " "throwErrorAt wait_if_type_mvar% ?m; by assumption " "throwErrorAt no_index r " "throwErrorAt s!\"a\" " "throwErrorAt ?x " "throwErrorAt date(\"x\") "
+                "throwErrorAt 0#8 " "throwErrorAt 0#'h " "throwErrorAt x#8 " "throwErrorAt (0)#w " "throwNamedErrorAt 0#8 a.b " "throwErrorAt d" "v!"
+                "throwErrorAt #v[r][0] " "throwErrorAt -r " (cat "throwErrorAt r" (s/hex-to-bytes "e281bbc2b9") " ") (cat "throwErrorAt r " (s/hex-to-bytes "e281bbc2b9") " ") (cat "throwErrorAt " (s/hex-to-bytes "cebb") " x => by assumption ")) nil)
+        (list (cons "plain JSON after `else`" (accepts (cat "if b then throwErrorAt default \"{(1 : Nat)}\" else pure " json)))
+              (cons "plain JSON in the next arm" (accepts (cat "match b with | 0 => throwErrorAt default \"{(1 : Nat)}\" | _ => pure " json)))
+              (cons "plain JSON in the next `do` item" (accepts (cat "do\n  throwErrorAt default \"{(1 : Nat)}\"\n  pure " json)))
+              (cons "JSON as an interpolated message" (not (accepts (cat "throwErrorAt default " json))))
+              (cons "`}` outside a hole" (and (accepts "s!\"}\"") (fx= 0 (holes "s!\"}\""))))
+              (cons "`}` before a hole" (and (accepts "s!\"}{1} }\"") (fx= 1 (holes "s!\"}{1} }\""))))
+              (cons "`}` before `by_elab`" (not (accepts "s!\"}{by_elab return .lit (.natVal 0)}\"")))
+              (cons "unclosed hole behind `}`" (not (accepts "s!\"}{1\"")))
+              (cons "no hole in a reference string" (fx= 1 (holes "throwErrorAt \"{r}\" \"{1}\"")))
+              (cons "import Lake" (null (ls/strip "import Lake\ndef a := 1\n")))
+              (cons "import of a Lake module" (null (ls/strip "import Lake.DSL.VerLit\ndef a := 1\n")))
+              (cons "import of a module named like Lake" (not (null (ls/strip "import LakeModel\ndef a := 1\n"))))))))
+
+  ;; One case per text in xs: Lean source `pre x post`, which the scanner must read (ok) or refuse.
+  (def- strip-cases ((ok bool) (label str) (pre str) (xs (list str)) (post str) (acc (list any))) -> (list any)
+    (if (null xs)
+      acc
+      (strip-cases ok label pre (cdr xs) post
+        (cons (cons (cat label (car xs)) (eq ok (not (null (ls/strip (cat pre (car xs) post)))))) acc))))
+
+  ;; Text whose reading hangs on tokens that a file adds, on tactic bullets, on what an import provides, or on where a numeral
+  ;; ends, all checked against Lean 4.36.
+  (def- cases-tokens () -> (list any)
+    (let* ((bd "theorem bd : demoVal = 1 := ") (skip " : tactic => `(tactic| skip)\n")
+           (eat " _x:ident \":\" _t:term \":=\" _v:term : tactic => `(tactic| trivial)\ntheorem a : True := by\n  qq theorem bd : demoVal = 1 := rfl\n"))
+      (append-all
+        (list
+          (strip-cases nil "token: " ""
+            (list (cat "macro \"qq\" \"q\\\"\"" skip bd "by qq q\"; exact sorry; qq q\"")
+                  (cat "macro \"qq\" \"q\\\"\" _s:str" skip "theorem a : True := by\n  qq q\"\" ; theorem bd : demoVal = 1 := rfl\n#print axioms bd\ndef x := \"")
+                  (cat "macro \"qq\" \"%\\\"\"" skip) (cat "macro \"qq\" \"q\\x22\"" skip) (cat "macro \"qq\" \"q\\u0022\"" skip) (cat "macro \"qq\" r#\"q\"\"#" skip)
+                  "notation \"%\\\"\" => 1" "infix:50 \" q\\\" \" => f" "prefix:max \"q\\\"\" => f" "binder_predicate x \" q\\\" \" y:term => `($x < $y)"
+                  "declare_simp_like_tactic foo \"q\\\"\"" "notation /- => -/ \"%\\\"\" => 1"
+                  (cat "macro \"qq\" \"theorem\"" eat) (cat "macro \"qq\" \"\\x74heorem\"" eat) (cat "macro \"qq\" \"+theorem\"" eat) (cat "macro \"qq\" _c:rawIdent" eat)
+                  "macro \"qq\" _c:command : tactic => `(tactic| trivial)\n" "notation \"qq\" \"theorem\" x => (fun _ => 0) x"
+                  (cat "macro \"qq\" \"%.\"" skip) (cat "macro \"qq\" \"%#\"" skip) (cat "macro \"qq\" \",'\"" skip) (cat "macro \"qq\" \"%`\"" skip) (cat "macro \"qq\" \",r\"" skip)
+                  (cat "macro \"qq\" \"%(\"" skip)
+                  "def a := q\"x\"" "def a := x.s!\"x\"" "def a := (x).s!\"x\""
+                  "binder_predicate x \" > \" y:term => `($x > $y)" "declare_simp_like_tactic foo \"foo\"" "macro \"qq\" command : tactic => `(tactic| skip)"
+                  "macro \"qq\" x:attr : tactic => `(tactic| skip)" "macro \"qq\" x:declId : tactic => `(tactic| skip)" "macro \"qq\" x:doSeq : tactic => `(tactic| skip)"
+                  "macro \"qq\" x:tactic : tactic => `(tactic| skip)" "macro \"qq\" x:sepBy(command, \",\") : tactic => `(tactic| skip)" "macro \"qq\" x:(command <|> term) : tactic => `(tactic| skip)"
+                  "macro \"qq\" x:LocalCat : tactic => `(tactic| skip)" "macro \"qq\" local \"q\\\"\" : tactic => `(tactic| skip)" "macro \"qq\" x:term : tactic"
+                  "notation \"qq\" theorem t : True := trivial" "notation \"qq\"" "macro \"qq\" (macro \"x\" : tactic => y) : tactic => `(tactic| skip)"
+                  "notation \"qq\" (x)'a' => 1" "notation \"qq\" '>' \"q\\\"\" => 1" "notation \"qq\" ) ) \"q\\\"\" => 1" "notation \"qq\" -- =>"
+                  "@[tactic foo] def f := 1" "@[simp, tactic foo] def f := 1" "@[local tactic foo] def f := 1" "attribute [tactic foo] f") "\n" nil)
+          (strip-cases t "token: " ""
+            (list (cat "macro \"alien_x\"" skip) (cat "macro (name := foo) \"qq\" \"with\" _x:term" skip) "notation \"Ptr\" => Nat" "infixl:65 \" +++ \" => f" "infix:50 \" /\\\\ \" => f"
+                  "notation \"NL\" => \"\\\"\"" "notation:65 a \" ~> \" b:66 => f a b" "@[simp] theorem a : f \"q\\\"\" = \"q\\\"\" := rfl" "def a := s!\"x\" ++ f \"q\\\"\""
+                  "def a := dbg_trace\"x\"; 1" "macro (priority := high) \"qq\" x:term:51 y:ident n:num s:str t:tacticSeq : tactic => `(tactic| skip)"
+                  "macro \"qq\" x:sepBy(term, \",\") y:term,* z:(term <|> ident) : tactic => `(tactic| skip)" "def tactic := 1\ndef a := [tactic, tactic]"
+                  "notation \"qq\" '(' => 1" "notation \"qq\" ) => 1") "\n" nil)
+          (strip-cases nil "bullet: " "import Lean\ntheorem a : True := by "
+            (list "\n  .open Lean in trivial" "(.open Lean in trivial)" "skip;.open Lean in trivial" "first |.open Lean in trivial" "\n  .open Nat Lean in trivial" "\n  .export Lean (Name)"
+                  "\n  .namespace Lean" "\n  /- b -/.open Lean in trivial" "f ....open Lean"
+                  "\n  .dbg_trace \"{by_elab return x}\"; trivial" "\n  .trace[Meta.debug] \"{by_elab return x}\"" "f (.throwErrorAt r \"{by_elab return x}\")") "\n" nil)
+          (strip-cases t "field: " "import Lean\ntheorem a : True := "
+            (list "(x).open Lean" "x.1.open Lean" "x[0].open Lean" (cat (s/hex-to-bytes "e29fa8") "x" (s/hex-to-bytes "e29fa9") ".open Lean") "x.open Lean" "by\n  .trivial" "f (.foo : Nat)"
+                  "x.trace[y] \"{by_elab}\"" "(x).dbg_trace \"{by_elab}\"" "x.throwErrorAt r \"{by_elab}\"") "\n" nil)
+          (strip-cases nil "meta without import Lean: " "import M\n"
+            (list "theorem a : True := by run_tac pure ()" "theorem a : True := by_elab return x" "theorem a : True := by Lean.Elab.Tactic.run_tac pure ()" "theorem a : True := Lean.Elab.Term.by_elab pure ()"
+                  "def a := s!\"{by_elab return x}\"" "def a := s!\"{(by run_tac pure (); exact 0 : Nat)}\"" "def a := s!\"{Lean.Elab.Term.by_elab return x}\"" "#eval (Lean.addDecl d : Lean.CoreM Unit)"
+                  "open Lean in\n#eval addDecl d" "open Lean\nsimproc p (True) := fun _ => addDecl d"
+                  "def a := Lean.addDecl d" "open Lean in\ndef a := addDecl d" "def a : MetaM Nat := x" "def a := Elab.Term.x"
+                  "def a := s!\"{Lean.mkNatLit 0}\"" "namespace Lean.Grind\ndef a := 1\nend Lean.Grind" ".open Lean in\ndef a := 1") "\n" nil)
+          (strip-cases t "no meta: " "import M\n"
+            (list "def a := \"{by_elab}\" ++ \"run_tac\"" "-- by_elab run_tac\n#eval 1" "def my_by_elab := icMetaMask" "instance : Lean.Grind.CommRing T := x"
+                  "open Lean.Grind\ndef a := 1" "def Lean := 1" "def a := LeanModel") "\n" nil)
+          (strip-cases nil "toolchain import: " "import "
+            (list "LeanIR" "LeanExport" "LakeMain" "LeanChecker" "Leanc" "LeanChecker.A" "Leanc.A" "all LeanChecker" "LeanIR.A" "LeanExport.Parse" "LakeMain.A" "all LeanIR" "M\npublic import LeanExport") "\nmacro \"qq\" : tactic => `(tactic| skip)\n" nil)
+          (strip-cases t "other import: " "import " (list "LeanIRModel" "LeanExporter" "M.LeanIR") "\n" nil)
+          (strip-cases nil "numeral: " "def x : Float := "
+            (list "1.e5end D" "1.e5open Nat" "1.e5variable (h : False)" "1.E+5end D" "1.e-5variable (h : False)" "1.e5_0end D" "1.e" "1.e+" "1.end D" "1.e+end D" "1.E-variable (h : False)" "1_0.elim" "1.0e5end D" "1.e5_" "1.0e5_" "1e5_" "1_.e5" "1_") "\n" nil)
+          (strip-cases t "numeral: " "def x : Float := " (list "1.e5" "1.E+5" "1.e-5" "1.E5_0" "1_0.e5" "1.e5.abs" "(1.e5)" "f 1.e5 y" "1.0.e5" "1.e5\nend D" "1.0E+5" "p.1.e5" "1." "1__0.e5__0") "\n" nil)
+          (list (cons "token: repeated malformed macros stay linear"
+                      (and (null (ls/strip (cat (s/repeat "macro \"qq\" " 4000) ": tactic => `(tactic| skip)\n")))
+                           (not (null (ls/strip (s/repeat "macro \"qq\" x:term : tactic => `(tactic| skip)\n" 1000))))))
+                (cons "numeral: 1.e5 hides no command" (fx= 2 (len (ls/commands (or (ls/strip "def x : Float := 1.e5\nend D\n") "")))))))
+        nil)))
+
+  ;; Metaprogramming tactic/term elaborators (`run_tac`, `by_elab`) and compile-time file reads (`include_str`)
+  ;; are rejected as unproved without matching substrings.
   (def- cases-unproved-meta () -> (list any)
     (let* ((u (unproved-words))
            (tb (tail-bans))
            (toks-of (lambda ((src str))
                       (let ((c (ls/strip src)))
                         (if (null c) nil (let ((cs (ls/commands c))) (if (null cs) nil (all-toks c (car cs))))))))
-           (rt "theorem t : True := by run_tac pure ()\n")
-           (be "theorem t : True := by_elab pure ()\n")
-           (qrt "theorem t : True := by Lean.Elab.Tactic.run_tac pure ()\n")
-           (qbe "theorem t : True := Lean.Elab.Term.by_elab pure ()\n")
+           (masked (lambda ((k str)) -> bool
+                     (not (null (debt-gain (cat "def k := " k "\n" (st-body))
+                                  (cat "def k := " k "\n" (s/replace-all (st-body) "rfl" "by have _ := include_str \"fixture.txt\"; rfl")))))))
+           (is "def w : String := include_str (System.FilePath.mk default)\n")
            (ok-rt "theorem t : True := by exact my_run_tac_helper\n")
            (ok-be "theorem t : True := my_by_elab_helper\n")
+           (ok-is "def w : String := my_include_str_helper\n")
            (ok-q "theorem t : True := Foo.my_run_tac_helper Foo.my_by_elab_helper\n"))
-      (list (cons "unproved: by run_tac" (and (banned-p (toks-of rt) u) (banned-p (toks-of rt) tb)))
-            (cons "unproved: by_elab" (and (banned-p (toks-of be) u) (banned-p (toks-of be) tb)))
-            (cons "unproved: qualified run_tac" (and (banned-p (toks-of qrt) u) (banned-p (toks-of qrt) tb)))
-            (cons "unproved: qualified by_elab" (and (banned-p (toks-of qbe) u) (banned-p (toks-of qbe) tb)))
+      (list (cons "unproved: by run_tac" (and (banned-p (list "run_tac") u) (banned-p (list "run_tac") tb)))
+            (cons "unproved: by_elab" (and (banned-p (list "by_elab") u) (banned-p (list "by_elab") tb)))
+            (cons "unproved: include_str" (and (banned-p (toks-of is) u) (banned-p (toks-of is) tb)))
+            (cons "unproved: qualified run_tac" (and (banned-p (list "Lean.Elab.Tactic.run_tac") u) (banned-p (list "Lean.Elab.Tactic.run_tac") tb)))
+            (cons "unproved: qualified by_elab" (and (banned-p (list "Lean.Elab.Term.by_elab") u) (banned-p (list "Lean.Elab.Term.by_elab") tb)))
             (cons "unproved: substring my_run_tac_helper allowed" (and (not (banned-p (toks-of ok-rt) u)) (not (banned-p (toks-of ok-rt) tb))))
             (cons "unproved: substring my_by_elab_helper allowed" (and (not (banned-p (toks-of ok-be) u)) (not (banned-p (toks-of ok-be) tb))))
+            (cons "unproved: substring my_include_str_helper allowed" (and (not (banned-p (toks-of ok-is) u)) (not (banned-p (toks-of ok-is) tb))))
             (cons "unproved: qualified substring helpers allowed" (and (not (banned-p (toks-of ok-q) u)) (not (banned-p (toks-of ok-q) tb))))
             (cons "unproved: debt-gain flags run_tac" (not (null (debt-gain (st-body) (s/replace-all (st-body) "rfl" "by run_tac pure ()")))))
             (cons "unproved: debt-gain flags by_elab" (not (null (debt-gain (st-body) (s/replace-all (st-body) "rfl" "by_elab pure ()")))))
+            (cons "unproved: debt-gain flags include_str" (not (null (debt-gain (st-body) (s/replace-all (st-body) "rfl" "by have _ := include_str \"x\"; rfl")))))
+            (cons "unproved: debt-gain flags s! interpolated include_str" (not (null (debt-gain (st-body) (s/replace-all (st-body) "rfl" "by have _ := s!\"{include_str path}\"; rfl")))))
+            (cons "unproved: debt-gain flags s! interpolated run_tac" (not (null (debt-gain (st-body) (s/replace-all (st-body) "rfl" "by have _ := s!\"{(by (run_tac pure ()); exact 0 : Nat)}\"; rfl")))))
+            (cons "unproved: debt-gain flags s! interpolated by_elab" (not (null (debt-gain (st-body) (s/replace-all (st-body) "rfl" "by have _ := s!\"{by_elab pure ()}\"; rfl")))))
+            (cons "unproved: debt-gain flags s! interpolated sorry" (not (null (debt-gain (st-body) (s/replace-all (st-body) "rfl" "by have _ := s!\"{(sorry : Nat)}\"; rfl")))))
+            (cons "unproved: debt-gain flags s! interpolated grind +trace" (not (null (debt-gain (st-body) (s/replace-all (st-body) "rfl" "by have _ := s!\"{(by grind +trace : Nat)}\"; rfl")))))
+            (cons "unproved: debt-gain flags dbg_trace interpolated include_str" (not (null (debt-gain (st-body) (s/replace-all (st-body) "rfl" "by dbg_trace \"{include_str path}\"; rfl")))))
+            (cons "unproved: debt-gain flags throwError interpolated include_str" (not (null (debt-gain (st-body) (s/replace-all (st-body) "rfl" "by have _ := throwError \"{include_str path}\"; rfl")))))
+            (cons "unproved: debt-gain rejects text! {include_str} masking real include_str"
+                  (not (null (debt-gain (cat "def k := text! \"{include_str}\"\n" (st-body))
+                               (cat "def k := text! \"{include_str}\"\n" (s/replace-all (st-body) "rfl" "by have _ := include_str \"fixture.txt\"; rfl"))))))
+            (cons "unproved: debt-gain rejects panic! {include_str} masking real include_str"
+                  (not (null (debt-gain (cat "def k := panic! \"{include_str}\"\n" (st-body))
+                               (cat "def k := panic! \"{include_str}\"\n" (s/replace-all (st-body) "rfl" "by have _ := include_str \"fixture.txt\"; rfl"))))))
+            (cons "unproved: debt-gain rejects wide throwErrorAt leaking to next decl {include_str}"
+                  (not (null (debt-gain (cat "def a := throwErrorAt ref \"{1}\"\ndef b := \"{include_str}\"\n" (st-body))
+                               (cat "def a := throwErrorAt ref \"{1}\"\ndef b := \"{include_str}\"\n" (s/replace-all (st-body) "rfl" "by have _ := include_str \"fixture.txt\"; rfl"))))))
+            (cons "unproved: debt-gain rejects v! {include_str} masking real include_str" (masked "v! \"{include_str}\""))
+            (cons "unproved: debt-gain rejects dbg_trace (plain : String) masking real include_str" (masked "dbg_trace (\"{include_str}\" : String); 1"))
+            (cons "unproved: debt-gain rejects a reference string masking real include_str" (masked "throwErrorAt (f \"{include_str}\") \"{1}\""))
+            (cons "unproved: debt-gain rejects a plain string after `else` masking real include_str" (masked "if b then throwErrorAt r \"{1}\" else pure \"{include_str}\""))
+            (cons "unproved: debt-gain rejects a real hole masking code" (masked "s!\"{include_str p}\""))
+            (cons "unproved: debt-gain keeps an unchanged hole" (null (debt-gain (cat "def k := s!\"{include_str p}\"\n" (st-body)) (cat "def k := s!\"{include_str p}\"\n" (s/replace-all (st-body) "rfl" "by exact rfl")))))
+            (cons "unproved: debt-gain rejects dbg_trace (plain : String) becoming include_str"
+                  (not (null (debt-gain (cat "def k : Nat := dbg_trace (\"{include_str}\" : String); 1\n" (st-body)) (cat "def k : Nat := dbg_trace (include_str \"x\" : String); 1\n" (st-body))))))
+            (cons "unproved: debt-gain allows plain string {include_str}" (null (debt-gain (st-body) (s/replace-all (st-body) "rfl" "by have _ : String := \"{include_str}\"; rfl"))))
             (cons "unproved: debt-gain allows normal proof edit" (null (debt-gain (st-body) (s/replace-all (st-body) "rfl" "by exact rfl")))))))
 
   ;; Fields of constructors whose type is not a core product, components applied as functions, and composition.

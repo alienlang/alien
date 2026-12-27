@@ -1,0 +1,386 @@
+;;; tests/tooling/lean_provenance_helpers.aln -- Shared tally, child-script and fixture helpers for
+;;; tests/tooling/lean_provenance_test.aln, plus the scanner cases, the import-closure cases that judge
+;;; whole audit trees of their own (shadowed `Std` and `Init` modules included), and the
+;;; pinned-toolchain-root coverage.
+
+(module lean_provenance_helpers
+  (export fail-unit check check-cmd run-aln-env run-aln parse-audit-json test-toolchain-pin live-harness
+          mk-lock-text mk-lock-row apply-edits test-import-closure)
+  (import str :as s)
+  (import sh :as sh)
+  (import sjson :as j)
+  (import crypto :as crypto)
+
+  ;; Packed tally helpers: low 6 digits = passed count, high digits = fail count (1000000 per failure).
+  (def fail-unit () -> i64 1000000)
+
+  ;; Assert condition ok for label, returning 1 on pass or 1000000 on failure (for dynamic pass/fail tallying).
+  (def check ((label str) (ok bool) (detail str)) -> i64 !io
+    (if ok
+      (progn (print (cat "  [OK] " label)) 1)
+      (progn (print-err (cat "  [FAIL] " label ": " detail)) (fail-unit))))
+
+  ;; Assert process result `res` exited with exact code `want-rc` and combined output contains `want-sub`.
+  (def check-cmd ((label str) (res (vec any)) (want-rc i64) (want-sub str)) -> i64 !io
+    (let* ((rc (at res 0))
+           (out (cat (at res 1) "\n" (at res 2)))
+           (ok (and (fx= rc want-rc)
+                    (or (fx= (len want-sub) 0) (s/contains out want-sub)))))
+      (check label ok (cat "rc=" (str rc) " (want " (str want-rc) "), missing '" want-sub "', out=" (s/trim out)))))
+
+  ;; Run an Alien script inside workdir with custom env pairs (zero PATH dependency).
+  (def run-aln-env ((root str) (workdir str) (env (list (pair str str))) (script-rel str) (args (list str))) (!exec)
+    (let ((arun (sh/path-join root "build/alien-run"))
+          (ldir (sh/path-join root "lib"))
+          (sc (sh/path-join root script-rel)))
+      (sh/exec-in-dir workdir env (append (list arun "--lib-dir" ldir sc) args) "")))
+
+  ;; Run an Alien script inside workdir via `<root>/build/alien-run --lib-dir <root>/lib` (zero PATH dependency).
+  (def run-aln ((root str) (workdir str) (script-rel str) (args (list str))) (!exec)
+    (run-aln-env root workdir nil script-rel args))
+
+  ;; Decode the `PROVENANCE_AUDIT_JSON=...` stdout line using lib/sjson, returning ('ok . map) or ('err . msg).
+  (def parse-audit-json ((stdout str))
+    (let ((idx (string-find stdout "PROVENANCE_AUDIT_JSON=" 0)))
+      (if (fx< idx 0)
+        (cons 'err "missing PROVENANCE_AUDIT_JSON= line")
+        (let* ((tail (sub stdout (fx+ idx 22) (len stdout)))
+               (nl (bytes-find-byte tail 0 10))
+               (js (if (fx< nl 0) tail (sub tail 0 nl))))
+          (j/decode js)))))
+
+  ;; Verify root lean-toolchain pin matches leanprover/lean4:v4.36.0 and live lean --version (with [SKIP] on Lean-free hosts).
+  (def test-toolchain-pin ((root str)) -> i64 (!io !fs-ro !exec)
+    (let* ((tc-path (sh/path-join root "lean-toolchain"))
+           (f0 (check "root lean-toolchain exists" (sh/file-p tc-path) tc-path))
+           (tc-val (if (sh/file-p tc-path) (s/trim (read-file tc-path)) ""))
+           (f1 (fx+ f0 (check "lean-toolchain pins leanprover/lean4:v4.36.0"
+                         (equal tc-val "leanprover/lean4:v4.36.0") tc-val)))
+           (lean-bin (sh/find-lean)))
+      (if (null lean-bin)
+        (progn
+          (print "  [SKIP] lean_provenance_test: lean binary not found; skipping live lean --version check")
+          f1)
+        (let ((r (sh/exec-in-dir root nil (list lean-bin "--version") "")))
+          (fx+ f1 (check-cmd "lean --version inside repo resolves to 4.36.0" r 0 "version 4.36.0"))))))
+
+  ;; Minimal harness that reads rel and compares it, followed by extra definitions.
+  (def live-harness ((rel str) (extra str)) -> str
+    (cat "(def xa-cli-main () -> i64 !fs-ro (if (equal (read-file \"" rel "\") \"\") 1 0))\n" extra))
+
+  ;; Build one canonical sorted proof_value.lock string from a list of `(path role seal raw sites-suffix)` entries.
+  (def mk-lock-text ((rows (list str))) -> str
+    (cat (string-join (s/sort-strings rows) "\n") "\n"))
+
+  ;; Format one simple lock row `(path role seal raw sites-suffix)` where `body-raw` already omits canonical limit lines.
+  (def mk-lock-row ((p str) (role str) (seal str) (body-raw str) (sites-sfx str)) -> str
+    (let ((base (cat p " " role " " seal " " (crypto/sha256-hex body-raw))))
+      (if (fx= (len sites-sfx) 0) base (cat base " " sites-sfx))))
+
+  ;; Write (path . text) edits; a nil text deletes the file.
+  (def apply-edits ((tmp str) (edits (list any))) -> i64 (!io !fs !exec)
+    (if (null edits)
+      0
+      (let* ((e (car edits)) (f (sh/path-join tmp (car e)))
+             (_d (sh/mkdir-p (sh/dirname f)))
+             (_w (if (null (cdr e)) (sh/rm-rf f) (write-file f (cdr e)))))
+        (apply-edits tmp (cdr edits)))))
+
+  ;; Root module names among directory entries xs: the stem of each `.olean`, not its `.olean.private` twin.
+  (def- olean-roots ((xs (list str)) (acc (list str))) -> (list str)
+    (cond ((null xs) (s/sort-strings acc))
+          ((s/ends-with (car xs) ".olean") (olean-roots (cdr xs) (cons (sub (car xs) 0 (fx- (len (car xs)) 6)) acc)))
+          (t (olean-roots (cdr xs) acc))))
+
+  ;; Roots as one quoted, space-separated list body.
+  (def- quoted ((xs (list str)) (acc (list str))) -> str
+    (if (null xs) (string-join (reverse acc) " ") (quoted (cdr xs) (cons (cat "\"" (car xs) "\"") acc))))
+
+  ;; A probe that judges every toolchain root in roots with the real scanner. Init and Std pass freely,
+  ;; `Lean` passes only without a tactic macro and without a submodule, and every other installed root
+  ;; fails in every spelling, so each `.olean` in the directory is Init, Std, plain `Lean` under that
+  ;; one rule, or refused outright. Reading the directory is the point: a root a later toolchain adds
+  ;; fails here until the scanner names it.
+  (def- roots-probe ((roots (list str))) -> str
+    (cat "(import rv_lean_scan :as ls)\n"
+         "(def- ok ((r str)) -> bool\n"
+         "  (let* ((plain (ls/strip (cat \"import \" r \"\\ndef a := 1\\n\"))) (sub (ls/strip (cat \"import \" r \".A\\ndef a := 1\\n\")))\n"
+         "         (mac (ls/strip (cat \"import \" r \"\\nmacro \\\"qq\\\" : tactic => `(tactic| skip)\\n\"))))\n"
+         "    (cond ((or (equal r \"Init\") (equal r \"Std\")) (and (not (null plain)) (not (null mac))))\n"
+         "          ((equal r \"Lean\") (and (not (null plain)) (null sub) (null mac)))\n"
+         "          (t (and (null plain) (null sub) (null mac))))))\n"
+         "(def- all-ok ((xs (list str))) -> bool (or (null xs) (and (ok (car xs)) (all-ok (cdr xs)))))\n"
+         "(def xa-cli-main () -> i64 !io (if (all-ok (list "
+         (quoted roots nil)
+         ")) (progn (print \"ROOTS-OK\") 0) 1))\n"))
+
+  ;; Coverage of the pinned toolchain's root `.olean` directory, when Lean is available. A minimal
+  ;; Lean 4.36.0 install need not ship `LeanChecker` or `Leanc`, so only Init, `Lean` and Std must be
+  ;; there; whatever else the install holds still goes through the probe above. Pinning the six known
+  ;; host roots does not depend on the install at all, because `scan-bad` below names
+  ;; `Lake`, `LakeMain`, `LeanChecker`, `Leanc`, `LeanExport` and `LeanIR` one by one.
+  (def- test-toolchain-roots ((root str)) -> i64 (!io !fs !exec)
+    (let ((lean-bin (sh/find-lean)) (tmp (sh/mktemp-dir "pv_roots")))
+      (cond
+        ((null tmp) (fail-unit))
+        ((null lean-bin) (progn (print "  [SKIP] toolchain roots: lean binary not found") (sh/rm-rf tmp) 0))
+        (t (let* ((r (sh/exec-in-dir root nil (list lean-bin "--print-libdir") "")) (libdir (s/trim (at r 1)))
+                  (roots (if (fx= (at r 0) 0) (olean-roots (sys-readdir libdir) nil) nil))
+                  (_w (write-file (sh/path-join tmp "probe.aln") (roots-probe roots)))
+                  (f (check-cmd (cat "scanner covers every pinned toolchain root (" (string-join roots " ") ")")
+                       (sh/exec-in-dir root nil (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                                      "--lib-dir" (sh/path-join root "bench/verify") (sh/path-join tmp "probe.aln")) "")
+                       0 "ROOTS-OK"))
+                  (_rm (sh/rm-rf tmp)))
+             (if (and (member "Init" roots) (member "Lean" roots) (member "Std" roots)) f (fx+ f (check "pinned toolchain ships Init, Lean and Std" nil (string-join roots " ")))))))))
+
+  ;; File edits and lock rows for fixture files, each `#(path role text)`.
+  (def- fixture-edits ((fs (list any)) (acc (list any))) -> (list any)
+    (if (null fs) (reverse acc) (fixture-edits (cdr fs) (cons (cons (at (car fs) 0) (at (car fs) 2)) acc))))
+  (def- fixture-rows ((fs (list any)) (acc (list str))) -> (list str)
+    (if (null fs) acc (fixture-rows (cdr fs) (cons (mk-lock-row (at (car fs) 0) (at (car fs) 1) "@surface" (at (car fs) 2) "") acc))))
+
+  ;; Write one audit fixture: the toolchain pin, the Lean files fs and a lock that matches them exactly.
+  (def- write-audit-fixture ((tmp str) (fs (list any))) -> any (!io !fs !exec)
+    (let* ((tc "leanprover/lean4:v4.36.0\n") (_e (apply-edits tmp (cons (cons "lean-toolchain" tc) (fixture-edits fs nil)))))
+      (write-file (sh/path-join tmp "bench/verify/proof_value.lock")
+        (mk-lock-text (cons (mk-lock-row "lean-toolchain" "contract:domain" "@surface" tc "") (fixture-rows fs nil))))))
+
+  ;; Audit one fixture of its own and check the exact exit code and refusal.
+  (def- audit-case ((root str) (label str) (fs (list any)) (rc i64) (sub str)) -> i64 (!io !fs !exec)
+    (let ((tmp (sh/mktemp-dir "pv_closure")))
+      (if (null tmp)
+        (fail-unit)
+        (let* ((_w (write-audit-fixture tmp fs))
+               (f (check-cmd label (run-aln root tmp "bench/verify/audit_proof_value.aln" nil) rc sub)) (_rm (sh/rm-rf tmp)))
+          f))))
+
+  ;; Each name in xs inside pre and post, so a family of attributes or roots gets one case per name
+  ;; instead of one case that the first refusal could satisfy for all of them.
+  (def- wrap-cases ((pre str) (xs (list str)) (post str) (acc (list str))) -> (list str)
+    (if (null xs) acc (wrap-cases pre (cdr xs) post (cons (cat pre (car xs) post) acc))))
+
+  ;; Lean texts the scanner must refuse on its own. Notation atoms may not carry statement delimiters, an
+  ;; incomplete header may not borrow the `=>` of a later `#` command, no command may declare under
+  ;; `Lean.` (priority groups and notation name options included), every extension attribute and
+  ;; host root fails by name, and a macro header fails for an unbalanced group, a missing atom or a
+  ;; refused category however deep it nests.
+  (def- scan-bad () -> (list str)
+    (append (list
+              "infix:20 \" :=: \" => rel\n" "infix:20 \" |= \" => rel\n" "notation \"qq\" \" := \" => 1\n"
+              "infix:20 \" +: \" => Nat.add\n#check 3 +:= 3\n"
+              "infix:20 \" +: \" => Nat.add\n#check 3 +: = 3\n"
+              "notation \" where \" => 1\n" "notation \" termination_by \" => 1\n" "notation \" decreasing_by \" => 1\n"
+              "macro \"qq\" \" | \" x:term : tactic => `(tactic| skip)\n" "infixl:65 \" <|> \" => f\n"
+              "prefix:20 \" := \" => f\n" "infix:20 \" :== \" => f\n" "infix:20 \" || \" => f\n"
+              "postfix:20 \" | \" => f\n" "notation \"qq\"\n#check fun x => x\n"
+              "infix:20 \" +++ \"\n#check fun x => x\n" "macro \"qq\" x:term\n#check fun x => x\n"
+              "notation \"qq\" #check fun x => x\n" "notation \"qq\"#check fun x => x\n"
+              "notation \"qq\"\n#eval fun x => x\n" "notation#check fun x => x\n" "def Lean.Grind.foo : Nat := 1\n"
+              "def _root_.Lean.foo : Nat := 1\n" "def _root_.Lean.Grind.foo : Nat := 1\n"
+              "theorem Lean.Grind.t : True := trivial\n" "abbrev Lean.Grind.a : Nat := 1\n"
+              "structure Lean.Grind.S where x : Nat\n" "class Lean.Grind.C where x : Nat\n"
+              "inductive Lean.Grind.I where | a : Lean.Grind.I\n" "opaque Lean.Grind.o : Nat\n"
+              "structure Lean where Grind : Nat\n" "class _root_.Lean where Grind : Nat\n" "inductive Lean where | Grind\n"
+              "coinductive Lean : Prop where | Grind\n" "class abbrev Lean := Inhabited Nat\n"
+              "class inductive Lean where | Grind\n"
+              "axiom Lean.Grind.ax : True\n" "instance Lean.Grind.i : Inhabited Nat := x\n"
+              "instance (priority := 100) Lean.Grind.i : Inhabited Nat := x\n"
+              "class abbrev Lean.Grind.CA := Inhabited Nat\n" "class inductive Lean.Grind.CI where | a\n"
+              "coinductive Lean.Grind.S : Prop where | a\n" "universe Lean.Grind.u\n"
+              "protected def Lean.Grind.x : Nat := 1\n" "@[simp] def Lean.Grind.x : Nat := 1\n"
+              "namespace Foo\ndef Lean.Grind.x : Nat := 1\nend Foo\n"
+              "notation (name := Lean.Grind.n) \"myTokXYZ\" => Nat\n"
+              "notation:20 (name := Lean.Grind.n) \"myTokB\" => Nat\n"
+              "infix:20 (name := Lean.Grind.i) \" +~+ \" => f\n"
+              "infix:(20+1) (name := Lean.Grind.i) \" +~+ \" => f\n"
+              "notation:(20) (name := Lean.Grind.n1) \"myTokB\" => Nat\n"
+              "postfix:(max) (name := Lean.Grind.p1) \" ~~ \" => f\n"
+              "unif_hint Lean.Grind.hh where |- Nat =?= Nat\n"
+              "simproc [simp] Lean.Grind.sp (True) := fun _ => return .continue\n"
+              "dsimproc [simp] _root_.Lean.Grind.sp (True) := f\n" "cbv_simproc [simp] Lean.Grind.sp (True) := f\n"
+              (cat "simproc " (s/hex-to-bytes "e28693") " Lean.Grind.sp (True) := f\n")
+              (cat "simproc " (s/hex-to-bytes "e28693") " [simp] Lean.Grind.sp (True) := f\n")
+              (cat "dsimproc " (s/hex-to-bytes "e28691") " [simp] Lean.Grind.sp (True) := f\n")
+              (cat "infix:(" (s/repeat "(" 300) "20" (s/repeat ")" 300) ") \" +~+ \" => f\n")
+              (cat "simproc [" (s/repeat "x " 300) "] sp (True) := f\n")
+              "macro (name := Lean.Grind.m) \"qq\" : tactic => `(tactic| skip)\n" "prefix:20 (name := Lean.Grind.p) \" ~~ \" => f\n" "def Lean.foo : Nat := 1\n"
+              "lemma Lean.Grind.t : True := trivial\n" "instance (priority := ((100))) Lean.Grind.i : Inhabited Nat := x\n"
+              (cat "instance (priority := " (s/repeat "(" 400) "100" (s/repeat ")" 400) ") myI : Inhabited Nat := x\n") "macro \"qq\" x:(term)) : tactic => `(tactic| skip)\n"
+              "macro \"qq\" x:((term) : tactic => `(tactic| skip)\n"
+              "macro \"qq\" x:(((command))) : tactic => `(tactic| skip)\n"
+              "macro \"qq\" x: , : tactic => `(tactic| skip)\n" "macro \"qq\" x:(y:) : tactic => `(tactic| skip)\n"
+              "macro \"qq\" x:sepBy term : tactic => `(tactic| skip)\n"
+              "macro (name := ) ) \"qq\" : tactic => `(tactic| skip)\n"
+              "macro (foo := x) \"qq\" : tactic => `(tactic| skip)\n"
+              "macro \"qq\" x:term \"s\" :20 : tactic => `(tactic| skip)\n"
+              "macro \"qq\" x: : tactic => `(tactic| skip)\n" "@ [init] def f : Nat := 1\n"
+              "@[simp, init] def f : Nat := 1\n" "@[local init] def f : Nat := 1\n"
+              "@[scoped sym_simp] def f : Nat := 1\n" "attribute [init] f\n" "attribute[init] f\n"
+              "@[doElem_elab foo] def f : Nat := 1\n" "import Lean\n@[init] def f : IO Unit := pure ()\n"
+              "def f : Nat := doElem_elab\n" "macro \"qq\" x:sepBy:term : tactic => `(tactic| skip)\n"
+              (cat "macro \"qq\" x:" (s/repeat "(" 2000) "term" (s/repeat ")" 1999) " : tactic => `(tactic| skip)\n")
+              (cat "macro \"qq\" x:" (s/repeat "(" 2000) "command" (s/repeat ")" 2000) " : tactic => `(tactic| skip)\n"))
+            (append (wrap-cases "@["
+                      '("init" "builtin_init" "doElem_elab" "builtin_doElem_elab" "doElem_control_info" "builtin_doElem_control_info"
+                        "grind_tactic" "try_tactic" "inductive_elab" "builtin_inductive_elab" "builtin_tactic" "builtin_tactic_parser"
+                        "builtin_app_elab" "builtin_category_parser" "sym_simp" "sym_pattern" "sym_x" "command_parser" "builtin_macro"
+                        "doElem_parser" "attr_parser" "prec_parser" "prio_parser" "stx_parser" "conv_parser"
+                        "builtin_sym_simproc" "builtin_sym_discharger" "builtin_sym_dsimproc" "builtin_grind_tactic" "builtin_try_tactic"
+                        "run_parser_attribute_hooks" "run_builtin_parser_attribute_hooks"
+                        "Custom_parser" "custom_elab" "custom_tactic" "custom_simproc"
+                        "custom_dsimproc" "custom_discharger" "builtin_sym_custom")
+                      "] def f : Nat := 1\n" nil)
+                    (wrap-cases "import " '("Lake" "LakeMain" "LeanChecker" "Leanc" "LeanExport" "LeanIR")
+                                "\ndef a : Nat := 1\n" nil))))
+
+  ;; The neighbours of those cases that must keep passing. Tracked proofs name ordinary things
+  ;; `init` and `sym_equal`, use `Lean.Grind.*` as a type in every binder and instance shape, and
+  ;; write notation with a name of their own. The nested macro headers are the linear-time
+  ;; regression: 2,000 and 4,000 groups, plus 500 nested combinators, all through the real scanner.
+  (def- scan-good () -> (list str)
+    (list
+      "infixl:65 \" +++ \" => f\n" "infix:20 \" ~> \" => f\n" "notation \"Ptr\" => Nat\n"
+      "notation \"qq\" => Nat\n#check fun x => x\n"
+      "macro \"qq\" x:term : tactic => `(tactic| skip)\n#check fun x => x\n"
+      "def init : Nat := 1\ndef a := [init, sym_equal]\n"
+      "theorem sym_equal : True := by simp only [sym_equal, init]\n" "@[simp] theorem t : True := trivial\n"
+      "instance : Lean.Grind.CommRing T := x\n" "instance (n : Nat) : Lean.Grind.CommRing T := x\n"
+      "instance {n : Nat} : Lean.Grind.CommRing T := x\n" "instance myI : Lean.Grind.CommRing T := x\n"
+      "instance (priority := 100) myI : Lean.Grind.CommRing T := x\n"
+      "instance (priority := 100) (n : Nat) : Lean.Grind.CommRing T := x\n"
+      "instance (priority := ((100))) myI : Lean.Grind.CommRing T := x\n"
+      "def f (x : Lean.Grind.CommRing Nat) : Nat := 1\n" "def Lean := 1\n" "open Lean.Grind\ndef a : Nat := 1\n"
+      "notation (name := myN) \"myTokA\" => Nat\n" "infix:20 (name := myI) \" +~+ \" => f\n"
+      "infix:(20+1) (name := myI) \" +~+ \" => f\n" "simproc [simp] sp (True) := f\n"
+      "def custom_parser := 1\ndef builtin_sym_custom := custom_parser\n"
+      "def f (name : Nat) : Nat := name\ndef a := f (name := 1)\n" "example : Lean.Grind.CommRing Nat := x\n"
+      "macro \"qq\" x:term:51 y:ident n:num s:str t:tacticSeq : tactic => `(tactic| skip)\n"
+      "macro (name := foo) \"qq\" x:(term <|> ident):20 y:sepBy(term, \",\") : tactic => `(tactic| skip)\n"
+      "macro (priority := 100) \"qq\" x:sepBy(sepBy(term, \",\"), \";\") : tactic => `(tactic| skip)\n"
+      "macro \"qq\" colGt x:term,* : tactic => `(tactic| skip)\n" "import Init\ndef a : Nat := 1\n"
+      "import Std\nmacro \"qq\" : tactic => `(tactic| skip)\n" "import Lean\ndef a : Nat := 1\n"
+      "attribute [simp] sym_equal\n" "@[simp] def sym_equal : Nat := 1\n"
+      (cat "macro \"qq\" x:" (s/repeat "(" 2000) "term" (s/repeat ")" 2000) " : tactic => `(tactic| skip)\n")
+      (cat "macro \"qq\" x:" (s/repeat "(" 4000) "term" (s/repeat ")" 4000) " : tactic => `(tactic| skip)\n")
+      (cat "macro \"qq\" x:" (s/repeat "sepBy(" 500) "term" (s/repeat ", \",\")" 500) " : tactic => `(tactic| skip)\n")))
+
+  ;; A probe that judges bad.txt and good.txt, one `<<<CASE>>>`-separated Lean text at a time, with
+  ;; the real scanner. The cases travel as data rather than as generated code, so no case needs a
+  ;; second layer of escaping, and a failure prints the case that went the wrong way.
+  (def- scan-probe () -> str
+    (cat "(import rv_lean_scan :as ls)\n"
+         "(import str :as s)\n"
+         "(def- run ((xs (list str)) (label str) (want-nil bool) (k i64) (bad i64)) -> i64 !io\n"
+         "  (if (null xs) bad\n"
+         "    (let ((ok (if want-nil (null (ls/strip (car xs))) (not (null (ls/strip (car xs)))))))\n"
+         "      (if ok (run (cdr xs) label want-nil (fx+ k 1) bad)\n"
+         "        (progn (print-err (cat label \" \" (str k) \": \" (sub (car xs) 0 (if (fx> (len (car xs)) 160) 160 (len (car xs))))))\n"
+         "               (run (cdr xs) label want-nil (fx+ k 1) (fx+ bad 1)))))))\n"
+         "(def- cases ((p str)) -> (list str) !fs-ro (s/split-str (read-file p) \"\\n<<<CASE>>>\\n\"))\n"
+         "(def xa-cli-main () -> i64 (!io !fs-ro)\n"
+         "  (let* ((bad (cases \"bad.txt\")) (good (cases \"good.txt\"))\n"
+         "         (f (fx+ (run bad \"accepted bad case\" t 0 0) (run good \"refused good case\" nil 0 0))))\n"
+         "    (if (fx= f 0) (progn (print (cat \"SCAN-OK \" (str (len bad)) \" \" (str (len good)))) 0) 1)))\n"))
+
+  ;; Run every scanner case through one child process, which keeps the suite fast while each case
+  ;; still stands or falls on its own.
+  (def- test-scanner-cases ((root str)) -> i64 (!io !fs !exec)
+    (let ((tmp (sh/mktemp-dir "pv_scan")))
+      (if (null tmp)
+        (fail-unit)
+        (let* ((bad (scan-bad)) (good (scan-good))
+               (_b (write-file (sh/path-join tmp "bad.txt") (string-join bad "\n<<<CASE>>>\n")))
+               (_g (write-file (sh/path-join tmp "good.txt") (string-join good "\n<<<CASE>>>\n")))
+               (_p (write-file (sh/path-join tmp "probe.aln") (scan-probe)))
+               (f (check-cmd (cat "scanner refuses " (str (len bad)) " texts and keeps " (str (len good)) " neighbours")
+                    (sh/exec-in-dir tmp nil (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                                 "--lib-dir" (sh/path-join root "bench/verify") (sh/path-join tmp "probe.aln")) "")
+                    0 (cat "SCAN-OK " (str (len bad)) " " (str (len good)))))
+               (_rm (sh/rm-rf tmp)))
+          f))))
+
+  ;; A local module can shadow the toolchain's own names. `Std/LocalMid.lean` in the tree is the
+  ;; `Std.LocalMid` a search path that puts the tree first resolves to, and the audit has to judge
+  ;; the tree as written rather than trust how one Lean happens to merge module prefixes. The first
+  ;; cases put a tactic macro and then a driver `#eval` behind a shadow that imports `Lean`. The rest
+  ;; pin the edges around them: an `Init` shadow, a shadow buried deeper in the tree, ambiguous
+  ;; suffixes with and without a shadow, and the benign local modules that must keep passing.
+  ;; Imported files are also checked for refused notation atoms and `@[init]`.
+  (def- test-shadowed-imports ((root str)) -> i64 (!io !fs !exec)
+    (let* ((found "support:foundation") (debt "debt:uncoupled") (drv "support:driver")
+           (mac "macro \"qq\" : tactic => `(tactic| trivial)\ntheorem t : True := by qq\n")
+           (stdmid (vec "bench/verify/Std/LocalMid.lean" found "import Lean\ndef stdMidVal : Nat := 1\n"))
+           (one (lambda ((label str) (fs (list any)) (rc i64) (sub str)) -> i64 (audit-case root label fs rc sub)))
+           (p (lambda ((role str) (txt str)) (vec "bench/verify/Proof.lean" role txt)))
+           (v (lambda ((path str) (txt str)) (vec path found txt)))
+           (f0 (fx+ (one "closure: macro behind a local Std/LocalMid.lean that imports Lean" (list stdmid (p debt (cat "import Std.LocalMid\n" mac))) 1 "reaches Lean through its imports and may not hold `macro`")
+                         (one "closure: eval in a driver behind a shadowed Std module" (list stdmid (p drv "import Std.LocalMid\n#eval stdMidVal\n")) 1 "may not hold `#eval`")))
+           (f1 (fx+ f0 (one "closure: macro behind a shadowed Init module"
+                         (list (v "bench/verify/Init/LocalMid.lean" "import Lean\ndef initMidVal : Nat := 1\n") (p debt (cat "import Init.LocalMid\n" mac))) 1 "may not hold `macro`")))
+           (f2 (fx+ f1 (one "closure: macro behind a shadow buried deeper in the tree"
+                         (list (v "bench/verify/deep/nest/Std/LocalMid.lean" "import Lean\ndef deepVal : Nat := 1\n") (p debt (cat "import Std.LocalMid\n" mac))) 1 "may not hold `macro`")))
+           (f3 (fx+ f2 (one "closure: macro behind an ambiguous shadowed suffix"
+                         (list (v "bench/verify/a/Std/LocalMid.lean" "import Lean\ndef aVal : Nat := 1\n")
+                               (v "bench/verify/b/Std/LocalMid.lean" "def bVal : Nat := 1\n") (p debt (cat "import Std.LocalMid\n" mac))) 1 "may not hold `macro`")))
+           (f4 (fx+ f3 (one "closure: macro behind an ambiguous benign suffix"
+                         (list (v "bench/verify/a/Mid.lean" "def aVal : Nat := 1\n") (v "bench/verify/b/Mid.lean" "def bVal : Nat := 1\n")
+                               (p debt (cat "import Mid\n" mac))) 1 "may not hold `macro`")))
+           (f5 (fx+ f4 (one "closure: macro behind a benign local Std module"
+                         (list (v "bench/verify/Std/LocalMid.lean" "def stdMidVal : Nat := 1\n") (p debt (cat "import Std.LocalMid\n" mac))) 0 "[PASS]")))
+           (f6 (fx+ f5 (one "closure: benign proof behind a shadow that reaches Lean" (list stdmid (p debt "import Std.LocalMid\ntheorem t : stdMidVal = 1 := rfl\n")) 0 "[PASS]")))
+           (f7 (fx+ f6 (one "closure: imported notation carrying a statement delimiter"
+                         (list (v "bench/verify/Mid.lean" "infix:20 \" :=: \" => Nat.add\ndef midVal : Nat := 1\n")
+                               (p debt "import Mid\ntheorem t : True := trivial\n")) 1 "ambiguous Lean lexing")))
+           (f8 (fx+ f7 (one "closure: imported notation carrying where"
+                         (list (v "bench/verify/Mid.lean" "notation \" where \" => 1\n")
+                               (p debt "import Mid\ntheorem t : True := trivial\n")) 1 "ambiguous Lean lexing")))
+           (init (v "bench/verify/Init.lean" "prelude\nimport Lean\ndef initVal : Nat := 1\n"))
+           (f9 (fx+ f8 (one "closure: implicit Init resolves to a local Init.lean that imports Lean"
+                         (list init (p debt (cat "-- prelude in a comment\n" mac))) 1 "may not hold `macro`")))
+           (f10 (fx+ f9 (one "closure: implicit Init has ambiguous local paths"
+                          (list (v "bench/verify/a/Init.lean" "prelude\ndef aVal : Nat := 1\n")
+                                (v "bench/verify/b/Init.lean" "prelude\ndef bVal : Nat := 1\n")
+                                (p debt mac)) 1 "may not hold `macro`")))
+           (f11 (fx+ f10 (one "closure: prelude suppresses implicit Init"
+                           (list init (p debt (cat "/- header -/\nmodule\nprelude\n" mac))) 0 "[PASS]"))))
+      (fx+ (fx+ f11 (one "closure: macro behind a local Std.lean that imports Lean"
+                         (list (v "bench/verify/Std.lean" "import Lean\ndef stdVal : Nat := 1\n") (p debt (cat "import Std\n" mac))) 1 "may not hold `macro`"))
+           (one "closure: imported init attribute behind import Lean"
+                (list (v "bench/verify/Mid.lean" "import Lean\n@[init] def setup : IO Unit := pure ()\ndef midVal : Nat := 1\n")
+                      (p debt "import Mid\ntheorem t : True := trivial\n")) 1 "ambiguous Lean lexing"))))
+
+  ;; A real local import first: Lean compiles `Mid`, which imports `Lean`, and then the proof that imports
+  ;; `Mid` and defines a tactic macro, so the bypass is genuine rather than a spelling the scanner imagines.
+  ;; The audit must still refuse that same tree. The rest of the cases pin what the closure gates and what
+  ;; it leaves alone, including a cycle, an unresolved import and `#eval` by role.
+  (def test-import-closure ((root str)) -> i64 (!io !fs !exec)
+    (let* ((mid (vec "bench/verify/Mid.lean" "support:foundation" "import Lean\ndef midVal : Nat := 1\n"))
+           (mac "macro \"qq\" : tactic => `(tactic| trivial)\ntheorem t : True := by qq\n")
+           (proof (vec "bench/verify/Proof.lean" "debt:uncoupled" (cat "import Mid\n" mac)))
+           (tmp (sh/mktemp-dir "pv_closure_live")) (lean-bin (sh/find-lean))
+           (live (if (or (null tmp) (null lean-bin))
+                   (progn (if tmp (sh/rm-rf tmp) 0) (print "  [SKIP] local import compile: lean binary not found") 0)
+                   (let* ((_w (write-audit-fixture tmp (list mid proof))) (dir (sh/path-join tmp "bench/verify"))
+                          (r1 (sh/exec-in-dir tmp nil (list lean-bin "-R" dir "-o" (sh/path-join dir "Mid.olean") (sh/path-join dir "Mid.lean")) ""))
+                          (r2 (sh/exec-in-dir tmp (list (cons "LEAN_PATH" dir)) (list lean-bin "-R" dir (sh/path-join dir "Proof.lean")) ""))
+                          (f0 (check "Lean compiles a tactic macro behind a local import of Lean" (and (fx= (at r1 0) 0) (fx= (at r2 0) 0)) (cat (at r1 2) (at r2 2))))
+                          (f1 (fx+ f0 (check-cmd "audit refuses that compiled tree" (run-aln root tmp "bench/verify/audit_proof_value.aln" nil) 1 "reaches Lean through its imports and may not hold `macro`")))
+                          (_rm (sh/rm-rf tmp)))
+                     f1)))
+           (one (lambda ((label str) (fs (list any)) (rc i64) (sub str)) -> i64 (audit-case root label fs rc sub)))
+           (p (lambda ((role str) (txt str)) (vec "bench/verify/Proof.lean" role txt))) (debt "debt:uncoupled") (drv "support:driver")
+           (f0 (fx+ live (one "closure: simproc behind a local import" (list mid (p debt "import Mid\nsimproc q (True) := fun _ => return .continue\n")) 1 "may not hold `simproc`")))
+           (f1 (fx+ f0 (one "closure: benign proof behind a local import" (list mid (p debt "import Mid\ntheorem t : midVal = 1 := rfl\n")) 0 "[PASS]")))
+           (f2 (fx+ f1 (one "closure: macro behind an unresolved import" (list (p debt (cat "import Ghost\n" mac))) 1 "may not hold `macro`")))
+           (f3 (fx+ f2 (one "closure: macro with Std only" (list (p debt (cat "import Std.Tactic\n" mac))) 0 "[PASS]")))
+           (f4 (fx+ f3 (one "closure: macro behind a cycle that reaches Lean"
+                         (list (vec "bench/verify/A.lean" "support:foundation" "import B\ndef aVal : Nat := 1\n")
+                               (vec "bench/verify/B.lean" "support:foundation" "import Lean\nimport A\ndef bVal : Nat := 1\n")
+                               (p debt (cat "import A\n" mac))) 1 "may not hold `macro`")))
+           (f5 (fx+ f4 (one "eval: proof file" (list (p debt "def a : Nat := 1\n#eval a\n")) 1 "may stand only in a support:driver file")))
+           (f6 (fx+ f5 (one "eval: driver without Lean" (list (p drv "def a : Nat := 1\n#eval a\n")) 0 "[PASS]")))
+           (f7 (fx+ f6 (one "eval: driver behind a local import of Lean" (list mid (p drv "import Mid\n#eval midVal\n")) 1 "may not hold `#eval`"))))
+      (fx+ f7 (fx+ (one "closure: Init grind mathematics" (list (p debt "import Init\ninstance : Lean.Grind.CommRing T := x\n")) 0 "[PASS]")
+                   (fx+ (test-scanner-cases root) (fx+ (test-shadowed-imports root) (test-toolchain-roots root)))))))
+)

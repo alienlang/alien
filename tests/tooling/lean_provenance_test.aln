@@ -8,6 +8,7 @@
 (import sh :as sh)
 (import sjson :as j)
 (import crypto :as crypto)
+(import lean_provenance_helpers)
 
 ;; Locate repository root containing Makefile and bench/verify/run_verify.aln.
 (def- find-repo-root ((dir (? str))) -> (? str) !fs-ro
@@ -19,59 +20,6 @@
     (t
      (let ((p (sh/dirname dir)))
        (if (or (equal p dir) (equal p "")) nil (find-repo-root p))))))
-
-;; Packed tally helpers: low 6 digits = passed count, high digits = fail count (1000000 per failure).
-(def- fail-unit () -> i64 1000000)
-
-;; Assert condition ok for label, returning 1 on pass or 1000000 on failure (for dynamic pass/fail tallying).
-(def- check ((label str) (ok bool) (detail str)) -> i64 !io
-  (if ok
-    (progn (print (cat "  [OK] " label)) 1)
-    (progn (print-err (cat "  [FAIL] " label ": " detail)) (fail-unit))))
-
-;; Assert process result `res` exited with exact code `want-rc` and combined output contains `want-sub`.
-(def- check-cmd ((label str) (res (vec any)) (want-rc i64) (want-sub str)) -> i64 !io
-  (let* ((rc (at res 0))
-         (out (cat (at res 1) "\n" (at res 2)))
-         (ok (and (fx= rc want-rc)
-                  (or (fx= (len want-sub) 0) (s/contains out want-sub)))))
-    (check label ok (cat "rc=" (str rc) " (want " (str want-rc) "), missing '" want-sub "', out=" (s/trim out)))))
-
-;; Run an Alien script inside workdir with custom env pairs (zero PATH dependency).
-(def- run-aln-env ((root str) (workdir str) (env (list (pair str str))) (script-rel str) (args (list str))) (!exec)
-  (let ((arun (sh/path-join root "build/alien-run"))
-        (ldir (sh/path-join root "lib"))
-        (sc (sh/path-join root script-rel)))
-    (sh/exec-in-dir workdir env (append (list arun "--lib-dir" ldir sc) args) "")))
-
-;; Run an Alien script inside workdir via `<root>/build/alien-run --lib-dir <root>/lib` (zero PATH dependency).
-(def- run-aln ((root str) (workdir str) (script-rel str) (args (list str))) (!exec)
-  (run-aln-env root workdir nil script-rel args))
-
-;; Decode the `PROVENANCE_AUDIT_JSON=...` stdout line using lib/sjson, returning ('ok . map) or ('err . msg).
-(def- parse-audit-json ((stdout str))
-  (let ((idx (string-find stdout "PROVENANCE_AUDIT_JSON=" 0)))
-    (if (fx< idx 0)
-      (cons 'err "missing PROVENANCE_AUDIT_JSON= line")
-      (let* ((tail (sub stdout (fx+ idx 22) (len stdout)))
-             (nl (bytes-find-byte tail 0 10))
-             (js (if (fx< nl 0) tail (sub tail 0 nl))))
-        (j/decode js)))))
-
-;; Verify root lean-toolchain pin matches leanprover/lean4:v4.36.0 and live lean --version (with [SKIP] on Lean-free hosts).
-(def- test-toolchain-pin ((root str)) -> i64 (!io !fs-ro !exec)
-  (let* ((tc-path (sh/path-join root "lean-toolchain"))
-         (f0 (check "root lean-toolchain exists" (sh/file-p tc-path) tc-path))
-         (tc-val (if (sh/file-p tc-path) (s/trim (read-file tc-path)) ""))
-         (f1 (fx+ f0 (check "lean-toolchain pins leanprover/lean4:v4.36.0"
-                       (equal tc-val "leanprover/lean4:v4.36.0") tc-val)))
-         (lean-bin (sh/find-lean)))
-    (if (null lean-bin)
-      (progn
-        (print "  [SKIP] lean_provenance_test: lean binary not found; skipping live lean --version check")
-        f1)
-      (let ((r (sh/exec-in-dir root nil (list lean-bin "--version") "")))
-        (fx+ f1 (check-cmd "lean --version inside repo resolves to 4.36.0" r 0 "version 4.36.0"))))))
 
 ;; Run Round-3/4/5 extra C/Lean/symlink/canonical-path negative checks on check-lean-pins inside tmp.
 (def- test-pins-extra ((root str) (tmp str)) -> i64 (!io !fs !exec)
@@ -174,7 +122,8 @@
                         "static_assert(offsetof(Packet, len) == 8, \"len\");\n"
                         "#endif\n")))
              (_a (write-file (sh/path-join tmp "plan.aln") "(def max-batch () -> i64 32)\n"))
-             (pfx (cat "def h₁'' : Nat := 1\n"
+             (hidden (cat (s/hex-to-bytes "c2ab") "Hidden" (s/hex-to-bytes "c2bb")))
+             (pfx (cat "def h" (s/hex-to-bytes "e28281") "'' : Nat := 1\n"
                        "def rstr : String := r\"\\\"\n"
                        "def slabAlign : Nat := 256\n"
                        "def octEight : Nat := 8\n"
@@ -183,7 +132,7 @@
                        "def pktLenOff : Nat := 8\n"
                        "def maxBatch : Nat := 32\n"
                        "def badPow : Nat := 2\n^ 3\n"
-                       "namespace «Hidden»\n  def secret : Nat := 8\nend «Hidden»\n"
+                       "namespace " hidden "\n  def secret : Nat := 8\nend " hidden "\n"
                        "namespace A.B\n  mutual\n    def m1 : Nat := 1\n  end\n  def inAB : Nat := 8\nend B\ndef inA : Nat := 8\nend A\n"))
              (_l (write-file (sh/path-join tmp "Proof.lean")
                    (cat pfx "-- BEGIN GENERATED W7 VECTORS\ntheorem vec_0 : 1 = 1 := by decide\n-- END GENERATED W7 VECTORS\n")))
@@ -208,7 +157,7 @@
              (_p7 (write-file (sh/path-join tmp "b_hid.pins") "(lean-pins (lean-file \"Proof.lean\") (const \"abi.h\" \"OCT_EIGHT\" \"secret\"))\n"))
              (_p8 (write-file (sh/path-join tmp "b_taut.pins") "(lean-pins (lean-file \"Proof.lean\") (const \"Proof.lean\" \"octEight\" \"octEight\"))\n"))
              (_p9 (write-file (sh/path-join tmp "b_aknd.pins") "(lean-pins (lean-file \"Proof.lean\") (struct-offset \"plan.aln\" \"max-batch\" \"maxBatch\"))\n"))
-             (f2 (fx+ f1 (check-cmd "CLI positive: #ifndef guard, h₁'', r\"\\\", 1LL<<40, namespace A.B + mutual..end + end B"
+             (f2 (fx+ f1 (check-cmd "CLI positive: #ifndef guard, subscript identifier, r\"\\\", 1LL<<40, namespace A.B + mutual..end + end B"
                            (run-aln root root "bench/verify/check-lean-pins.aln" (list "--root" tmp "--expect-lean-file" "Proof.lean" "Proof.pins")) 0 "[PASS]")))
              (f3 (fx+ f2 (check-cmd "CLI negative: C #if(0) rejected (rc=1)"
                            (run-aln root root "bench/verify/check-lean-pins.aln" (list "--root" tmp "b_ifp.pins")) 1 "conditional #if")))
@@ -222,7 +171,7 @@
                            (run-aln root root "bench/verify/check-lean-pins.aln" (list "--root" tmp "b_s40.pins")) 1 "width bounds")))
              (f8 (fx+ f7 (check-cmd "CLI negative: Lean def x := 2\\n^ 3 rejected (rc=1)"
                            (run-aln root root "bench/verify/check-lean-pins.aln" (list "--root" tmp "b_pow.pins")) 1 "multi-line")))
-             (f9 (fx+ f8 (check-cmd "CLI negative: Lean namespace «Hidden» keeps secret scoped (rc=1)"
+             (f9 (fx+ f8 (check-cmd "CLI negative: quoted Lean namespace Hidden keeps secret scoped (rc=1)"
                            (run-aln root root "bench/verify/check-lean-pins.aln" (list "--root" tmp "b_hid.pins")) 1 "not found")))
              (f10 (fx+ f9 (check-cmd "CLI negative: tautological src == lean-file rejected (rc=1)"
                             (run-aln root root "bench/verify/check-lean-pins.aln" (list "--root" tmp "b_taut.pins")) 1 "tautological")))
@@ -631,19 +580,6 @@
              (_rm2 (sh/rm-rf out)))
         f3))))
 
-;; Minimal harness that reads rel and compares it, followed by extra definitions.
-(def- live-harness ((rel str) (extra str)) -> str
-  (cat "(def xa-cli-main () -> i64 !fs-ro (if (equal (read-file \"" rel "\") \"\") 1 0))\n" extra))
-
-;; Build one canonical sorted proof_value.lock string from a list of `(path role seal raw sites-suffix)` entries.
-(def- mk-lock-text ((rows (list str))) -> str
-  (cat (string-join (s/sort-strings rows) "\n") "\n"))
-
-;; Format one simple lock row `(path role seal raw sites-suffix)` where `body-raw` already omits canonical limit lines.
-(def- mk-lock-row ((p str) (role str) (seal str) (body-raw str) (sites-sfx str)) -> str
-  (let ((base (cat p " " role " " seal " " (crypto/sha256-hex body-raw))))
-    (if (fx= (len sites-sfx) 0) base (cat base " " sites-sfx))))
-
 ;; Verify post-bootstrap migration paths PASS (retire debt, regen extracted, new coupled Tier-A, collateral update, lower limit)
 ;; while debt swap, appended debt claim, stale/tampered lock, increased/restored/zero limit, weakened theorem, and dropped axioms FAIL.
 (def- test-proof-value-migrations ((root str)) -> i64 (!io !fs !exec)
@@ -833,15 +769,6 @@
 
 ;; ---- Range fixtures: each case is one real commit on a small repository, judged by the trusted ratchet ----
 
-;; Write (path . text) edits; a nil text deletes the file.
-(def- apply-edits ((tmp str) (edits (list any))) -> i64 (!io !fs !exec)
-  (if (null edits)
-    0
-    (let* ((e (car edits)) (f (sh/path-join tmp (car e)))
-           (_d (sh/mkdir-p (sh/dirname f)))
-           (_w (if (null (cdr e)) (sh/rm-rf f) (write-file f (cdr e)))))
-      (apply-edits tmp (cdr edits)))))
-
 ;; Override rows by path; a nil row removes the path.
 (def- merge-rows ((over (list any)) (m (map str any))) -> (map str any)
   (cond
@@ -971,6 +898,37 @@
 
 ;; The theorem of Big.lean that a pruning may drop.
 (def- big-drop () -> str "theorem drop : m + 0 = 3 := rfl\n#print axioms drop\n")
+;; Source whose kept statement names `anchor`; mid is the text that a pruning may drop.
+(def- anchor-src ((mid str)) -> str
+  (cat "open Outer\nnamespace Anchor\ndef m : Nat := 3\ndef propositionOf {p : Prop} (_ : p) : Prop := p\n" mid
+       "theorem keep : propositionOf anchor := anchor\n#print axioms keep\nend Anchor\n"))
+;; The theorem of Anchor.lean that `keep` still names.
+(def- anchor-drop () -> str "theorem anchor : m = 3 := rfl\n#print axioms anchor\n")
+;; Source with an outer and an inner `m`; mid holds the `..end D` that decides which one `keep` is about.
+(def- ellipsis-src ((mid str)) -> str
+  (cat "def m : Nat := 99\nnamespace D\ndef m : Nat := 3\n" mid "theorem keep : m = 99 := rfl\n#print axioms keep\n"))
+;; The theorem of Ellipsis.lean whose proof ends in an ellipsis glued to `end`.
+(def- ellipsis-drop () -> str "theorem drop : m = 3 := Eq.refl ..end D\n#print axioms D.drop\n")
+;; Source whose kept proof may use a `@[simp]` theorem without naming it.
+(def- attr-simp-src ((mid str)) -> str
+  (cat "namespace AttrSimp\ndef m : Nat := 3\n" mid "theorem keep : m < 4 := by simp\n#print axioms keep\nend AttrSimp\n"))
+;; The `@[simp]` theorem of AttrSimp.lean.
+(def- attr-simp-drop () -> str "@[simp] theorem anchor : m < 4 := by decide\n#print axioms anchor\n")
+;; Source beside a definition with attributes that nothing names.
+(def- attr-inst-src ((mid str)) -> str
+  (cat "namespace AttrInst\ndef m : Nat := 3\n" mid "theorem keep : m = 3 := rfl\n#print axioms keep\nend AttrInst\n"))
+;; The `@[simp, reducible]` definition and theorem of AttrInst.lean.
+(def- attr-inst-drop () -> str "@[simp, reducible] def w : Nat := 1\ntheorem drop : m = 3 := rfl\n#print axioms drop\n")
+;; Source of namespace ns with one string literal in line that may or may not refer to `anchor`.
+(def- str-prune-src ((ns str) (mid str) (line str)) -> str
+  (cat "namespace " ns "\ndef m : Nat := 3\n" mid line "\ntheorem keep : m = 3 := rfl\n#print axioms keep\nend " ns "\n"))
+;; The theorem that a literal of `str-prune-src` may name in an interpolation hole.
+(def- str-prune-drop () -> str "theorem anchor : m = 3 := rfl\n#print axioms anchor\n")
+
+;; Debt file whose strings look like interpolation holes to a careless scanner, above the chain with theorem text thm.
+(def- text-bang-src ((thm str)) -> str
+  (cat "def k := text! \"{include_str}\"\ndef k1 := v! \"{include_str}\"\ndef k2 : Nat := dbg_trace (\"{include_str}\" : String); 1\n"
+       (chain-src "" (chain-mid) (chain-top) thm)))
 
 ;; Generated spec input with a limit line, the text of its two theorems and definitions below them.
 (def- ref-src ((lim str) (defs str) (a str) (b str)) -> str
@@ -1107,6 +1065,16 @@
           (cons (d-path "Shade.lean") (shade-src)) (cons (d-path "Driver.lean") (driver-src))
           (cons "ext/demo/Eval.lean" (eval-src)) (cons "bench/demo/Alu.lean" (alu-src)) (cons (d-path "DemoCert.lean") (cert-src (cert-all))) (cons (d-path "Conj.lean") (conj-src (conj-last))) (cons (d-path "GenBench.lean") (bench-src "= 1")) (cons (d-path "Local.lean") (local-src (local-def) "(aux)" "Valid n")) (cons (d-path "Note.lean") (note-src "tests/demo_diff_harness.aln")) (cons (d-path "Chain.lean") (chain-src "" (chain-mid) (chain-top) (chain-thm)))
           (cons (d-path "Big.lean") (big-src (big-drop)))
+          (cons (d-path "Anchor.lean") (anchor-src (anchor-drop)))
+          (cons (d-path "Ellipsis.lean") (ellipsis-src (ellipsis-drop)))
+          (cons (d-path "AttrSimp.lean") (attr-simp-src (attr-simp-drop)))
+          (cons (d-path "AttrInst.lean") (attr-inst-src (attr-inst-drop)))
+          (cons (d-path "PlainStr.lean") (str-prune-src "PlainStr" (str-prune-drop) "def s : String := \"{anchor}\""))
+          (cons (d-path "ConstStr.lean") (str-prune-src "ConstStr" (str-prune-drop) "def s : String := constStr #[1] \"{anchor}\""))
+          (cons (d-path "InterpStr.lean") (str-prune-src "InterpStr" (str-prune-drop) "def s : String := s!\"{anchor}\""))
+          (cons (d-path "DbgTrace.lean") (str-prune-src "DbgTrace" (str-prune-drop) "def n : Nat := dbg_trace \"{anchor}\"; 1"))
+          (cons (d-path "TextBang.lean") (text-bang-src (chain-thm)))
+          (cons (d-path "WideLeak.lean") (cat "def w0 := throwErrorAt ref \"{1}\"\ndef w2 := \"{include_str}\"\n" (chain-src "" (chain-mid) (chain-top) (chain-thm))))
           (cons "tests/mix_diff_harness.aln" (live-harness (d-path "MixH.lean") "")) (cons (d-path "MixH.lean") (mixh-src))
           (cons (d-path "Transit.lean") (transit-src "Mid")) (cons (d-path "Mid.lean") (transit-src "Shared")) (cons (d-path "Shared.lean") (cat (model-head) "#check Nat\n"))
           (cons "bench/verify/RootShade.lean" (cat (model-head) "#check Nat\n")) (cons "bench/verify/other/FarShade.lean" (shade-src))
@@ -1145,6 +1113,16 @@
           (lean-row (d-path "DemoCert.lean") "support:certificate-input" nil (cert-src (cert-all)) "") (lean-row (d-path "Conj.lean") "extract:DemoExtracted" nil (conj-src (conj-last)) "") (lean-row (d-path "GenBench.lean") "support:benchmark" nil (bench-src "= 1") "") (lean-row (d-path "Local.lean") "extract:DemoExtracted" nil (local-src (local-def) "(aux)" "Valid n") "") (lean-row (d-path "Note.lean") "debt:uncoupled" nil (note-src "tests/demo_diff_harness.aln") "") (lean-row (d-path "Chain.lean") "debt:uncoupled" nil (chain-src "" (chain-mid) (chain-top) (chain-thm)) "")
           (lean-row (d-path "Model.lean") "debt:design-spec" nil (cat "-- @alien-proof: design-spec\n" (model-src)) "")
           (lean-row (d-path "Big.lean") "debt:uncoupled" (list "Big.keep" "Big.drop") (big-src (big-drop)) "")
+          (lean-row (d-path "Anchor.lean") "debt:uncoupled" (list "Anchor.anchor" "Anchor.keep") (anchor-src (anchor-drop)) "")
+          (lean-row (d-path "Ellipsis.lean") "debt:uncoupled" (list "D.drop" "keep") (ellipsis-src (ellipsis-drop)) "")
+          (lean-row (d-path "AttrSimp.lean") "debt:uncoupled" (list "AttrSimp.anchor" "AttrSimp.keep") (attr-simp-src (attr-simp-drop)) "")
+          (lean-row (d-path "AttrInst.lean") "debt:uncoupled" (list "AttrInst.drop" "AttrInst.keep") (attr-inst-src (attr-inst-drop)) "")
+          (lean-row (d-path "PlainStr.lean") "debt:uncoupled" (list "PlainStr.anchor" "PlainStr.keep") (str-prune-src "PlainStr" (str-prune-drop) "def s : String := \"{anchor}\"") "")
+          (lean-row (d-path "ConstStr.lean") "debt:uncoupled" (list "ConstStr.anchor" "ConstStr.keep") (str-prune-src "ConstStr" (str-prune-drop) "def s : String := constStr #[1] \"{anchor}\"") "")
+          (lean-row (d-path "InterpStr.lean") "debt:uncoupled" (list "InterpStr.anchor" "InterpStr.keep") (str-prune-src "InterpStr" (str-prune-drop) "def s : String := s!\"{anchor}\"") "")
+          (lean-row (d-path "DbgTrace.lean") "debt:uncoupled" (list "DbgTrace.anchor" "DbgTrace.keep") (str-prune-src "DbgTrace" (str-prune-drop) "def n : Nat := dbg_trace \"{anchor}\"; 1") "")
+          (lean-row (d-path "TextBang.lean") "debt:uncoupled" nil (text-bang-src (chain-thm)) "")
+          (lean-row (d-path "WideLeak.lean") "debt:uncoupled" nil (cat "def w0 := throwErrorAt ref \"{1}\"\ndef w2 := \"{include_str}\"\n" (chain-src "" (chain-mid) (chain-top) (chain-thm))) "")
           (lean-row (d-path "MixH.lean") "extract:DemoExtracted" nil (mixh-src) "")
           (lean-row (d-path "Transit.lean") "support:driver" nil (transit-src "Mid") "") (lean-row (d-path "Mid.lean") "support:driver" nil (transit-src "Shared") "")
           (lean-row (d-path "Shared.lean") "support:driver" nil (cat (model-head) "#check Nat\n") "")
@@ -1417,18 +1395,23 @@
          (f12 (fx+ f11 (judge "range FAIL: pruning that adds a declaration" (list (cons bg add)) (list (lean-row bg "debt:uncoupled" (list "Big.keep") add "")) 1 "surface modified")))
          (pruned (lambda ((label str) (from str) (to str)) -> i64
                    (let ((x (s/replace-all kept from to)))
-                     (range-case root tmp rows (cat "range FAIL: pruning that " label) (list (cons bg x)) (list (lean-row bg "debt:uncoupled" (list "Big.keep") x "")) 1 "surface modified"))))
+                     (range-case root tmp rows (cat "range FAIL: pruning that " label) (list (cons bg x)) (list (lean-row bg "debt:uncoupled" (list "Big.keep") x "")) 1
+                       (if (or (s/contains x "run_tac") (s/contains x "by_elab")) "ambiguous Lean lexing" "surface modified")))))
          (f13 (fx+ f12 (fx+ (fx+ (pruned "brings the end-of-proof sign" "3 := rfl" (cat "3 := by " (s/hex-to-bytes "e2888e")))
                                  (pruned "brings byAsSorry" "theorem keep" "set_option debug.byAsSorry true in\ntheorem keep"))
                             (fx+ (pruned "moves a theorem with _root_" "theorem keep : m = 3 := rfl\n" "namespace Wake\ntheorem _root_.Big.keep : m = 3 := rfl\nend Wake\n")
                                  (fx+ (pruned "adds protected" "theorem keep" "protected theorem keep")
                                       (fx+ (pruned "brings sorry" "3 := rfl" "3 := sorry")
                                            (fx+ (pruned "brings native_decide" "3 := rfl" "3 := by native_decide")
-                                                (fx+ (pruned "brings run_tac" "3 := rfl" "3 := by run_tac pure ()")
-                                                     (pruned "brings by_elab" "3 := rfl" "3 := by_elab pure ()")))))))))
+                                                (fx+ (pruned "brings run_tac" "3 := rfl" "3 := by\n  run_tac pure ()\n  rfl")
+                                                     (fx+ (pruned "brings by_elab" "3 := rfl" "3 := by_elab Lean.Meta.mkEqRefl (Lean.mkNatLit 3)")
+                                                          (pruned "brings include_str" "3 := rfl" "3 := by\n  have _ := include_str (System.FilePath.mk default)\n  rfl"))))))))))
          (f14 (fx+ f13 (fx+ (fx+ (pruned "adds a module header" "namespace Big" "module\nnamespace Big") (pruned "moves an audit above its theorem" "theorem keep : m = 3 := rfl\n#print axioms keep\n" "#print axioms keep\ntheorem keep : m = 3 := rfl\n"))
                                  (fx+ (pruned "adds where to a proof" "3 := rfl" "3 := rfl where spill : Nat := 42") (fx+ (pruned "adds trace to a proof" "3 := rfl" "3 := by grind +trace") (pruned "adds a rare command" "axioms keep\n" "axioms keep\ninit_quot\n"))))))
-         (f15 (fx+ f14 (judge "range PASS: debt file retired" (list (cons bg nil)) (list (cons bg nil)) 0 "retired Debt"))))
+         (an (d-path "Anchor.lean")) (an-kept (anchor-src ""))
+         (f14b (fx+ f14 (judge "range FAIL: pruning a theorem named by a kept statement (propositionOf shadowing)"
+                          (list (cons an an-kept)) (list (lean-row an "debt:uncoupled" (list "Anchor.keep") an-kept "")) 1 "surface modified")))
+         (f15 (fx+ f14b (judge "range PASS: debt file retired" (list (cons bg nil)) (list (cons bg nil)) 0 "retired Debt"))))
     f15))
 
 ;; Debt may move to a new path only with the same bytes and the same lock entry, one new path per deleted path. Cases that
@@ -1609,7 +1592,7 @@
             (swap "stop in a kept proof" "by omega" "by stop omega") (swap "impossible in a kept proof" "by omega" "by impossible by omega") (swap "grind? in a kept proof" "by omega" "by grind?")
             (add "apply? in a new proof" "theorem t : ctxVal < 2 := by apply?\n") (add "bv_decide? in a new proof" "theorem t : ctxVal < 2 := by bv_decide?\n")
             (add "a decide configuration" "theorem t : ctxVal < 2 := by decide (config := { kernel := true })\n") (add "where" "def w : Nat := x where x : Nat := 1\n") (add "let rec" "def w : Nat := let rec x : Nat := 1; x\n")
-            (add "seal" "seal ctxVal\n") (add "unseal" "unseal ctxVal\n") (add "coinductive" "coinductive W : Prop where\n  | w\n") (add "simproc" "simproc w (_) := x\n")
+            (add "seal" "seal ctxVal\n") (add "unseal" "unseal ctxVal\n") (add "coinductive" "coinductive W : Prop where\n  | w\n") (add "grind_pattern" "grind_pattern a => ctxVal\n")
             (add "the end-of-proof sign in a new proof" (cat "theorem t : ctxVal < 2 := by " (s/hex-to-bytes "e2888e") "\n"))
             (add "a hole in s!" "def w : String := s!\"{(sorry : Nat)}\"\n") (add "a hole in dbg_trace" "def w : Nat := dbg_trace \"{(sorry : Nat)}\"; 1\n")
             (add "a declaration outside its module" "end CtxExtracted\nnamespace Other\ndef w : Nat := 1\nend Other\nnamespace CtxExtracted\n"))
@@ -1819,7 +1802,7 @@
          (lem (lambda ((x str)) -> str (cat "private def ok (n : Nat) : Prop := " x "\nprivate theorem lem : ok 0 := x\n" lows "open Strict in\ndef accept " body "def check {P : Prop} (_ : P) : Prop := P\nabbrev Sound : Prop := check lem\n")))
          (f5 (fx+ f5 (step "private definition behind a private lemma that a definition names" (lem "n < 9") (lem "True") (list "ok"))))
          (bad (lambda ((label str) (more str) (sub str)) -> i64 (let ((x (chain-src "" (chain-mid) (chain-top) (cat more th)))) (range-case root tmp rows (cat "range FAIL: debt file, " label) (list (cons p x)) (list (lean-row p role nil x "")) 1 sub))))
-         (f6 (fx+ f5 (bad "command that the scanner does not read" "binder_predicate (priority := high) _x \" > \" _y:term => `(False)\n" "it may not gain the command `binder_predicate`"))))
+         (f6 (fx+ f5 (bad "command that the scanner does not read" "binder_predicate (priority := high) _x \" > \" _y:term => `(False)\n" "ambiguous Lean lexing"))))
     (fx+ (fx+ f6 (bad "private lemma that `try?` leaves open" "private theorem hole (n : Nat) : n + 1 < n := by try?\n" "it may not gain `try?`")) (bad "private lemma that `grind +trace` leaves open" "private theorem hole (n : Nat) : n + 1 < n := by grind +trace\n" "it may not gain `trace`"))))
 
 ;; Every kind of refusal that a record can lift: what it prints is what the next run accepts.
@@ -2536,6 +2519,112 @@
              (_rm (sh/rm-rf tmp)))
         g13))))
 
+;; Round-3 hardening regression cases: ellipsis command gluing, interpolated meta-code holes under import Lean,
+;; attributed declaration drop rejection, trailing backslash-brace hazard, and plain vs interpolated string references.
+(def- range-r3-hardening-cases ((root str) (tmp str) (rows (map str any))) -> i64 (!io !fs !exec)
+  (let* ((lo "set_option maxHeartbeats 400000 in\n") (hb "set_option maxHeartbeats 800000 in\n")
+         (ids (list "a1" "b1")) (sl "2:maxHeartbeats:in:a1=400000 3:maxHeartbeats:in:b1=800000")
+         (sl1 "3:maxHeartbeats:in:a1=400000 4:maxHeartbeats:in:b1=800000")
+         (src (two-src lo hb)) (body (two-src "" ""))
+         (add-lean (lambda ((label str) (tail str)) -> i64
+                     (let ((s2 (cat (s/replace-all src "import DemoExtracted\n" "import DemoExtracted\nimport Lean\n") tail))
+                           (b2 (cat (s/replace-all body "import DemoExtracted\n" "import DemoExtracted\nimport Lean\n") tail)))
+                       (two-case root tmp rows (cat "range FAIL: " label) s2 ids b2 sl1 1 "ambiguous Lean lexing"))))
+         (prune-case (lambda ((label str) (p str) (kept-id str) (new-txt str) (rc i64) (sub str)) -> i64
+                       (range-case root tmp rows label (list (cons p new-txt)) (list (lean-row p "debt:uncoupled" (list kept-id) new-txt "")) rc sub)))
+         (f0 (add-lean "import Lean + s! by_elab Lean.addDecl"
+               "def evil : String := s!\"{by_elab do Lean.addDecl (.axiomDecl { name := `pwn, levelParams := [], type := .const ``False [], isUnsafe := false }); return Lean.mkNatLit 0}\"\n"))
+         (f1 (fx+ f0 (add-lean "import Lean + s! run_tac" "def evil : String := s!\"{(by (run_tac pure ()); exact 0 : Nat)}\"\n")))
+         (f2 (fx+ f1 (add-lean "import Lean + s! open Lean" "def evil : String := s!\"{open Lean in (1 : Nat)}\"\n")))
+         (f3 (fx+ f2 (add-lean "import Lean + s! Lean.mkNatLit" "def evil : String := s!\"{Lean.mkNatLit 0}\"\n")))
+         (f4 (fx+ f3 (add-lean "import Lean + dbg_trace by_elab" "def evil : Nat := dbg_trace \"{by_elab return Lean.mkNatLit 0}\"; 1\n")))
+         (f5 (fx+ f4 (add-lean "import Lean + ..open Lean" "theorem e (n : Nat) : n + 0 = n := Eq.refl ..open Lean\n")))
+         (f5b (fx+ f5 (add-lean "import Lean + 1.e5open Lean" "def a : Float := 1.e5open Lean\n")))
+         (f5c (fx+ f5b (add-lean "import Lean + trace[id] run_tac" "def evil := trace[Meta.debug] \"{(by (run_tac pure ()); exact 0 : Nat)}\"\n")))
+         (f5d (fx+ f5c (add-lean "import Lean + throwError run_tac" "def evil := throwError \"{(by (run_tac pure ()); exact 0 : Nat)}\"\n")))
+         (f6 (fx+ f5d (two-case root tmp rows "range FAIL: ..macro_rules on retained proof"
+                        (cat src "theorem e (n : Nat) : n + 0 = n := Eq.refl ..macro_rules | `(1) => `(1)\n") ids
+                        (cat body "theorem e (n : Nat) : n + 0 = n := Eq.refl ..macro_rules | `(1) => `(1)\n") sl 1 "ambiguous Lean lexing")))
+         (bd (bound-src)) (ex "extract:DemoExtracted")
+         (bd-var (s/replace-all bd "theorem bd" "private theorem e (n : Nat) : n + 0 = n := Eq.refl ..variable (hf : False)\ntheorem bd"))
+         (bd-ns (cat (s/replace-all bd "theorem bd" "private theorem e (n : Nat) : n + 0 = n := Eq.refl ..namespace Win\ntheorem bd") "end Win\n"))
+         (f7 (fx+ f6 (range-one root tmp rows "..variable (hf : False) on retained proof" "Bound.lean" ex bd-var 1 "weakened")))
+         (f8 (fx+ f7 (range-one root tmp rows "..namespace Win moves bd out of root" "Bound.lean" ex bd-ns 1 "dropped/renamed obligation")))
+         (f8b (fx+ f8 (range-one root tmp rows "1.e5namespace Win on retained proof" "Bound.lean" ex (cat (s/replace-all bd "theorem bd" "def a : Float := 1.e5namespace Win\ntheorem bd") "end Win\n") 1 "ambiguous Lean lexing")))
+         (f8c (fx+ f8b (range-one root tmp rows "1.e5end D on retained proof" "Bound.lean" ex (cat bd "def a : Float := 1.e5end D\n") 1 "ambiguous Lean lexing")))
+         (f8d (fx+ f8c (range-one root tmp rows "plain JSON/brace strings and 0xF.e5 accepted on retained proof" "Bound.lean" ex
+                         (cat bd "def j1 : String := \"{\\n \\\"a\\\": 1\\n}\"\ndef j2 : String := \"{\\\\x}\"\ndef j3 : String := \"{a} {\\\"b\\\": 1}\"\ndef hx := 0xF.e5\n") 0 "[PASS]")))
+         (f8e (fx+ f8d (range-one root tmp rows "import Lean with inert plain {run_tac} string accepted" "Bound.lean" ex (cat (s/replace-all bd "import DemoExtracted\n" "import DemoExtracted\nimport Lean\n") "def literal : String := \"{run_tac}\"\n") 0 "[PASS]")))
+         (f8f (fx+ f8e (range-one root tmp rows "wide throwErrorAt does not leak into next declaration" "Bound.lean" ex
+                         (cat bd "def w0 := throwErrorAt ref \"{1}\"\ndef w1 : String := \"{a} {\\\"b\\\": 1}\"\n") 0 "[PASS]")))
+         (f8g (fx+ f8f (range-one root tmp rows "tactic macro with interpolatedStr rejected" "Bound.lean" ex
+                         (cat bd "macro \"foo\" s:interpolatedStr(term) : tactic => `(tactic| exact 1)\n") 1 "ambiguous Lean lexing")))
+         (f8h (fx+ f8g (add-lean "import Lean + tactic macro" "macro \"my_tac\" : tactic => `(tactic| exact 1)\n")))
+         (f9 (fx+ f8h (two-case root tmp rows "range FAIL: trailing backslash-brace after hole"
+                        (cat src "def msg : String := s!\"{1} {\\ 1}\"\n") ids (cat body "def msg : String := s!\"{1} {\\ 1}\"\n") sl 1 "ambiguous Lean lexing")))
+         (f9b (fx+ f9 (fx+ (range-one root tmp rows "leading {\\ 1} by_elab in s! fails closed" "Bound.lean" ex (cat bd "def m := s!\"{\\ 1} {by_elab pure ()}\"\n") 1 "ambiguous Lean lexing")
+                           (fx+ (range-one root tmp rows "leading {\\n 1} maxHeartbeats in s! fails closed" "Bound.lean" ex (cat bd "def m := s!\"{\\n 1} {by set_option maxHeartbeats 0 in exact 1}\"\n") 1 "ambiguous Lean lexing")
+                                (fx+ (range-one root tmp rows "leading {\\} include_str in s! fails closed" "Bound.lean" ex (cat bd "def m := s!\"{\\} {include_str path}\"\n") 1 "ambiguous Lean lexing")
+                                     (range-one root tmp rows "leading {\\ (anchor)} in s! fails closed" "Bound.lean" ex (cat bd "def m := s!\"{\\ (anchor)}\"\n") 1 "ambiguous Lean lexing"))))))
+         (f10 (fx+ f9b (prune-case "range FAIL: pruning Eq.refl ..end D drops namespace end"
+                        (d-path "Ellipsis.lean") "D.keep" (ellipsis-src "") 1 "surface modified")))
+         (f11 (fx+ f10 (prune-case "range FAIL: pruning @[simp] theorem without direct reference"
+                         (d-path "AttrSimp.lean") "AttrSimp.keep" (attr-simp-src "") 1 "surface modified")))
+         (f12 (fx+ f11 (prune-case "range FAIL: pruning @[simp, reducible] def without direct reference"
+                         (d-path "AttrInst.lean") "AttrInst.keep" (attr-inst-src "") 1 "surface modified")))
+         (f12b (fx+ f12 (two-case root tmp rows "range FAIL: @[instance] def rejected on retained proof"
+                          (cat src "@[instance] def w : LE Unit := x\n") ids (cat body "@[instance] def w : LE Unit := x\n") sl 1 "ambiguous Lean lexing")))
+         (f13 (fx+ f12b (prune-case "range PASS: pruning unused theorem beside inert plain brace string"
+                         (d-path "PlainStr.lean") "PlainStr.keep" (str-prune-src "PlainStr" "" "def s : String := \"{anchor}\"") 0 "pruned Debt")))
+         (f13b (fx+ f13 (prune-case "range PASS: pruning unused theorem beside constStr #[1] plain brace string"
+                          (d-path "ConstStr.lean") "ConstStr.keep" (str-prune-src "ConstStr" "" "def s : String := constStr #[1] \"{anchor}\"") 0 "pruned Debt")))
+         (f14 (fx+ f13b (prune-case "range FAIL: pruning theorem referenced in s! interpolation"
+                         (d-path "InterpStr.lean") "InterpStr.keep" (str-prune-src "InterpStr" "" "def s : String := s!\"{anchor}\"") 1 "surface modified")))
+         (f15 (fx+ f14 (prune-case "range FAIL: pruning theorem referenced in dbg_trace interpolation"
+                         (d-path "DbgTrace.lean") "DbgTrace.keep" (str-prune-src "DbgTrace" "" "def n : Nat := dbg_trace \"{anchor}\"; 1") 1 "surface modified")))
+         (ch (chain-src "" (chain-mid) (chain-top) (chain-thm)))
+         (f16 (fx+ f15 (range-one root tmp rows "debt proof-only edit gaining s! include_str rejected" "Chain.lean" "debt:uncoupled"
+                         (s/replace-all ch ":= x" ":= by have _ := s!\"{include_str path}\"; exact x") 1 "it may not gain `include_str`")))
+         (f17 (fx+ f16 (range-one root tmp rows "debt proof-only edit with plain {include_str} string accepted" "Chain.lean" "debt:uncoupled"
+                         (s/replace-all ch ":= x" ":= by have _ : String := \"{include_str}\"; exact x") 0 "[OK] changed Debt:")))
+         (f18 (fx+ f17 (range-one root tmp rows "inert text! {include_str} does not mask real include_str" "TextBang.lean" "debt:uncoupled"
+                         (text-bang-src (s/replace-all (chain-thm) ":= x" ":= by have _ := include_str \"fixture.txt\"; exact x")) 1 "it may not gain `include_str`")))
+         (f19 (fx+ f18 (range-one root tmp rows "wide throwErrorAt does not mask next-decl include_str" "WideLeak.lean" "debt:uncoupled"
+                         (cat "def w0 := throwErrorAt ref \"{1}\"\ndef w2 := \"{include_str}\"\n" (s/replace-all ch ":= x" ":= by have _ := include_str \"fixture.txt\"; exact x")) 1 "it may not gain `include_str`"))))
+    f19))
+
+;; One refused edit of Bound.lean per text in xs, added to txt as the value of a definition behind pre.
+(def- range-refused ((root str) (tmp str) (rows (map str any)) (label str) (txt str) (pre str) (xs (list str)) (acc i64)) -> i64 (!io !fs !exec)
+  (if (null xs)
+    acc
+    (range-refused root tmp rows label txt pre (cdr xs)
+      (fx+ acc (range-one root tmp rows (cat label (car xs)) "Bound.lean" "extract:DemoExtracted" (cat txt pre (car xs) "\n") 1 "ambiguous Lean lexing")))))
+
+;; Cases on where an interpolated message starts and where a numeral ends. Every string in `bad` runs its hole in Lean 4.36,
+;; and every one in `good` is plain text or has no hole that runs code.
+(def- range-r4-scope-cases ((root str) (tmp str) (rows (map str any))) -> i64 (!io !fs !exec)
+  (let* ((ex "extract:DemoExtracted") (bd (bound-src)) (lean (s/replace-all bd "import DemoExtracted\n" "import DemoExtracted\nimport Lean\n"))
+         (hole "\"{by_elab return .lit (.natVal 0)}\"") (hx (lambda ((o str) (b str) (c str)) -> str (cat "throwErrorAt " (s/hex-to-bytes o) b (s/hex-to-bytes c) " " hole)))
+         (one (lambda ((label str) (txt str) (rc i64)) -> i64 (range-one root tmp rows label "Bound.lean" ex txt rc (if (fx= rc 0) "[PASS]" "ambiguous Lean lexing"))))
+         (bad (list (hx "e280b9" "open Nat in _" "e280ba") (hx "e29fa8" "by skip; exact r" "e29fa9") (cat "throwErrorAt \"ref\" " hole)
+                    (cat "throwErrorAt letI q := r; by assumption " hole) (cat "throwErrorAt letI q := if c then r else s; by assumption " hole)
+                    "trace [s!\"{(by_elab return .lit (.natVal 0) : Nat)}\"]" (cat "trace[Meta.debug] " hole) "s!\"}{by_elab return .lit (.natVal 0)}\""
+                    (cat "throwErrorAt 0#8 " hole) (cat "throwErrorAt 0#'h " hole) "throwErrorAt 0#8 \"{include_str p}\"" "throwErrorAt 0#8 \"{(by set_option maxHeartbeats 0 in exact 0 : Nat)}\""
+                    "(by\n  .open Lean in exact 1 : Nat)"))
+         (qq (cat bd "macro \"qq\" \"q\\\"\" : tactic => `(tactic| skip)\n")) (eat " : tactic => `(tactic| trivial)\ntheorem a : True := by\n  qq ")
+         (tokens (list (cat (s/replace-all qq bd "") (s/replace-all bd ":= rfl" ":= by qq q\"; exact sorry; qq q\"")) (cat (s/replace-all qq " : tactic" " _s:str : tactic") "theorem a : True := by\n  qq q\"\" ; theorem b2 : demoVal = 1 := rfl\ndef x := \"")
+                       (cat bd "macro \"qq\" \"theorem\" _x:ident \":\" _t:term \":=\" _v:term" eat "theorem b2 : demoVal = 1 := rfl") (cat bd "macro \"qq\" _c:command" eat "theorem b2 : demoVal = 1 := rfl")))
+         (meta (list "s!\"{by_elab return x}\"" "(by run_tac pure (); exact 1 : Nat)" "by_elab return x" "1\n#eval (Lean.addDecl d : Lean.CoreM Unit)"))
+         (good (cat lean "def g1 := if b then throwErrorAt default \"{(1 : Nat)}\" else pure \"{a} {\\\"b\\\": 1}\"\ndef g2 := s!\"}\"\ndef g3 := s!\"}{1} }\"\ndef g4 := v! \"{by_elab}\"\n"
+                    "def g5 := dbg_trace (\"{by_elab}\" : String); 1\ndef g6 := trace [x] \"{by_elab}\"\ndef g7 := [0b1.e5, 0o7.e5, 0xF.e5, 0b1_0]\ndef g8 : List Float := [1.e5, 1.E+5, 1.e-5]\n"))
+         (f0 (range-refused root tmp rows "import Lean + " lean "def evil := " bad 0))
+         (f1 (range-refused root tmp rows "numeral " bd "def x := f " (list "0b12.e5end D" "0o78.e5variable (h : False)" "0x1g.e5end D" "1.e5variable (h : False)" "1.E+5end D" "1.e+end D") f0))
+         (f1b (range-refused root tmp rows "added token " "" "" tokens (range-refused root tmp rows "no import Lean + " bd "def evil := " meta f1)))
+         (th "\ntheorem bd : demoVal = 1 := rfl")
+         (f2 (range-refused root tmp rows "module that provides Lean: " (s/replace-all bd (sub (cat th "\n") 1 (fx+ (len th) 1)) "") "import "
+               (list (cat "Lake" th) (cat "LeanIR" th) (cat "LeanExport" th) (cat "LakeMain" th)) f1b)))
+    (fx+ f2 (one "plain strings and numerals that only look unsafe" good 0))))
+
 ;; The range cases of group which.
 (def- range-cases-of ((which str) (root str) (tmp str) (rows (map str any))) -> i64 (!io !fs !exec)
   (cond
@@ -2546,6 +2635,7 @@
     ((equal which "wiring") (range-wiring-cases root tmp rows))
     ((equal which "tier") (fx+ (range-tier-cases root tmp rows) (range-source-cases root tmp rows)))
     ((equal which "round3") (fx+ (range-round3-cases root tmp rows) (range-untagged-cases root tmp rows)))
+    ((equal which "r3hard") (fx+ (range-r3-hardening-cases root tmp rows) (range-r4-scope-cases root tmp rows)))
     ((equal which "declared") (fx+ (range-declared-cases root tmp rows) (range-mirror-cases root tmp rows)))
     ((equal which "printed") (fx+ (range-printed-cases root tmp rows) (range-debt-cases root tmp rows)))
     ((equal which "origin") (range-origin-cases root tmp rows))
@@ -2579,11 +2669,21 @@
              (_s (sh/exec-in-dir tmp nil (list "ln" "-s" "/nonexistent" "ext/ml/build/lib.so") ""))
              (f0 (check-cmd "audit_proof_value skips ignored ext/ml/build symlinks and scratch proofs (rc=0)"
                    (run-aln root tmp "bench/verify/audit_proof_value.aln" nil) 0 "[PASS]"))
+             (evil "import Lean\ndef evil : String := s!\"{by_elab do Lean.addDecl (.axiomDecl { name := `pwn, levelParams := [], type := .const ``False [], isUnsafe := false }); return Lean.mkNatLit 0}\"\n")
+             (_ev (apply-edits tmp (list (cons "bench/verify/Evil.lean" evil)
+                                         (cons "bench/verify/proof_value.lock"
+                                               (cat "bench/verify/Evil.lean debt:uncoupled @surface " (crypto/sha256-hex evil) "\n"
+                                                    "lean-toolchain contract:domain @surface " (crypto/sha256-hex tc) "\n")))))
+             (f1 (fx+ f0 (check-cmd "audit_proof_value rejects import Lean + s! by_elab Lean.addDecl (rc=1)"
+                           (run-aln root tmp "bench/verify/audit_proof_value.aln" nil) 1 "ambiguous Lean lexing")))
+             (_rev (apply-edits tmp (list (cons "bench/verify/Evil.lean" nil)
+                                          (cons "bench/verify/proof_value.lock"
+                                                (cat "lean-toolchain contract:domain @surface " (crypto/sha256-hex tc) "\n")))))
              (_s2 (sh/exec-in-dir tmp nil (list "ln" "-s" "/nonexistent" "ext/ml/lib.so") ""))
-             (f1 (fx+ f0 (check-cmd "audit_proof_value still rejects a symlink beside ext/ml/build (rc=1)"
+             (f2 (fx+ f1 (check-cmd "audit_proof_value still rejects a symlink beside ext/ml/build (rc=1)"
                            (run-aln root tmp "bench/verify/audit_proof_value.aln" nil) 1 "symlink forbidden")))
              (_rm (sh/rm-rf tmp)))
-        f1))))
+        f2))))
 
 ;; Main entrypoint running all Wave 1B Round-5 and Wave A Step 0 regression and adversarial tests.
 ;; Paths in ps that txt does not name in quotes.
@@ -2601,17 +2701,18 @@
     (if (null tmp)
       (fx+ f0 (fail-unit))
       (let* ((txt "set_option maxHeartbeats 0 in\ntheorem q (a : Nat) : a + 0 = a := rfl\n#print axioms q\n")
-             (lnk (sh/path-join root (cat "bench/verify/db/" (sh/basename tmp))))
-             (_l (sh/exec-cmd (list "ln" "-s" tmp lnk) ""))
-             (out (sh/path-join tmp "Cert.lean")) (in (sh/path-join root (cat "build/" (sh/basename tmp) ".lean")))
-             (_o (write-file out txt)) (_d (sh/mkdir-p (sh/path-join root "build"))) (_i (write-file in txt))
+             (repo (sh/path-join tmp "repo")) (lnk (sh/path-join repo "bench/verify/outside"))
+             (outside (sh/path-join tmp "outside"))
+             (_w (apply-edits tmp (list (cons "repo/bench/verify/verif_targets.aln" "")
+                                       (cons "repo/Cert.lean" txt) (cons "outside/Cert.lean" txt))))
+             (_l (sh/exec-cmd (list "ln" "-s" outside lnk) ""))
              (f1 (check-cmd "run_verify audits a file outside the repository that sets a limit"
-                   (run-aln root root "bench/verify/run_verify.aln" (list "--audit-lean-file" out)) 0 "[OK]"))
+                   (run-aln root repo "bench/verify/run_verify.aln" (list "--audit-lean-file" (sh/path-join outside "Cert.lean"))) 0 "[OK]"))
              (f2 (check-cmd "run_verify rejects a limit in an unregistered file of the repository"
-                   (run-aln root root "bench/verify/run_verify.aln" (list "--audit-lean-file" in)) 1 "registered resource sites"))
+                   (run-aln root repo "bench/verify/run_verify.aln" (list "--audit-lean-file" "Cert.lean")) 1 "registered resource sites"))
              (f3 (check-cmd "run_verify rejects a limit behind a repository directory symlink that leads outside"
-                   (run-aln root root "bench/verify/run_verify.aln" (list "--audit-lean-file" (sh/path-join lnk "Cert.lean"))) 1 "registered resource sites"))
-             (_k (sh/exec-cmd (list "rm" "-f" lnk) "")) (_r (sh/rm-rf tmp)) (_u (sh/rm-rf in)))
+                   (run-aln root repo "bench/verify/run_verify.aln" (list "--audit-lean-file" "bench/verify/outside/Cert.lean")) 1 "registered resource sites"))
+             (_r (sh/rm-rf tmp)))
         (fx+ f0 (fx+ f1 (fx+ f2 f3)))))))
 
 ;; Apply a list of file/delete/symlink edits inside repo tmp: (path . str), (path . nil), or ('sym path target).
@@ -2757,7 +2858,7 @@
 ;; Groups that run side by side, each as a process of its own with its own fixture. The slowest ones start first.
 (def- group-names () -> (list str)
   (list "links" "moves" "range:wiring" "range:proof" "range:printed" "range:declared" "range:origin" "range:rename" "range:role" "range:move" "range:context"
-        "range:tier" "range:round3" "pins" "cli" "audit" "layout"))
+        "range:tier" "range:round3" "range:r3hard" "pins" "cli" "audit" "layout"))
 
 ;; Packed tally of one group.
 (def- run-group ((root str) (g str)) -> i64 (!io !fs !exec)
@@ -2767,7 +2868,7 @@
     ((equal g "moves") (test-listed-moves root))
     ((equal g "pins") (test-check-lean-pins root))
     ((equal g "cli") (fx+ (test-provenance-cli root) (test-dup-selectors root)))
-    ((equal g "audit") (fx+ (fx+ (test-audit-symlink-case-build root) (test-proof-value-migrations root)) (fx+ (test-audit-ml-build root) (test-run-verify-users root))))
+    ((equal g "audit") (fx+ (fx+ (test-audit-symlink-case-build root) (test-proof-value-migrations root)) (fx+ (fx+ (test-audit-ml-build root) (test-run-verify-users root)) (test-import-closure root))))
     ((equal g "layout") (fx+ (test-toolchain-pin root) (test-pin-layout-commits root)))
     (t (check (cat "group " g " exists") nil ""))))
 
