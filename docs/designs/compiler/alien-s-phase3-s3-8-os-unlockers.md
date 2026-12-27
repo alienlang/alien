@@ -731,6 +731,15 @@ FP environment. `with-fp-ctrl` cannot do that, because it bans calls.
 - **CPUID/XCR0 probes in `adsp_oracle_x64.h`:** `adsp_x64_has_usable_fma()` and `adsp_x64_has_usable_avx2_fma()` do
   not need a new S3-8d primitive; they migrate directly to S3-3's cached `isa-dispatch` (whose cold probe already checks
   `CPUID` leaf 1 `ECX` `AVX|FMA|OSXSAVE`, `XGETBV(0) & 6 == 6`, and leaf 7 `EBX[5]` `AVX2`).
+- **What exists today does not cover either header.** The AArch64 system-register allowlist in
+  [`xa_fs_s3_priv.aln`](../../../src/comp/xa_fs_s3_priv.aln) has no `FPCR` or `FPSR`, so `(a64-mrs FPCR)` fails even on
+  `aarch64-none --allow-priv-isa`. `(x64-cpuid ...)` does compile on `x86-64-none --allow-priv-isa`, but that flag
+  rejects every hosted target, and there is no surface `XGETBV` form at all: the `x64-xgetbv0` ISA kind appears only
+  inside the `x64-xsave64!` and `x64-xrstor64!` expansions, which trap instead of returning `0` when `XSAVE` is
+  missing. Nothing in `src/` names `STMXCSR`, `LDMXCSR`, `with-fp-ctrl`, `fp-env-enter!`, or `isa-dispatch` yet.
+  The freestanding `(attrs fpu-state-transfer)` `FXSAVE64`/`FXRSTOR64` pair is not a substitute either, because it
+  is call-free, restricted to `x86-64-none`, needs a 512-byte area, and restores all of `x87` and `XMM` to change one
+  control word. Linking such an object into a hosted oracle would only route around the target gate.
 
 ### 6.4 Tests
 
@@ -1066,9 +1075,9 @@ One file here needs nothing from S3-8, and it stays C on purpose.
 
 ### 12.3 Audio
 
-**Deletable after S3-8a with S3-1, 19 files and `3,675` lines:**
+**Deletable after S3-8a with S3-1, 19 files and `3,686` lines:**
 
-- `android/`: `adsp_aaudio.h` (202), `adsp_aaudio_core.c` (349), `adsp_aaudio_duplex.c` (290), `adsp_aaudio_duplex.h`
+- `android/`: `adsp_aaudio.h` (210), `adsp_aaudio_core.c` (352), `adsp_aaudio_duplex.c` (290), `adsp_aaudio_duplex.h`
   (166), and `adsp_aaudio_host.c` (165).
 - `apple/`: `adsp_auv3.h` (316), `adsp_auv3_render_c.c` (318), `adsp_coreaudio.h` (173), `adsp_coreaudio_core.c`
   (265), `adsp_coreaudio_duplex.c` (196), `adsp_coreaudio_duplex.h` (99), and `adsp_coreaudio_host.c` (218).
@@ -1083,6 +1092,22 @@ Conditions:
 - The Oboe C++ host and the AUv3 Objective-C wrapper still include some of these headers. Builds generate them with
   `--emit-struct-defs`, plus a small Alien generator for constants, as
   [`kabi_render.aln`](../../../examples/alien_os/unified_x64/kabi_render.aln) does for the kernel.
+- The Oboe host itself, [`adsp_oboe_host.hpp`](../../../ext/audio_rt/android/adsp_oboe_host.hpp), stays C++ for the
+  same reason the AUv3 wrapper stays Objective-C. It derives from `oboe::AudioStreamDataCallback` and
+  `oboe::AudioStreamErrorCallback`, overrides their virtuals, and calls methods on `oboe::AudioStream`, and Typed
+  Alien-S has no C++ classes, no vtables, and not yet even `extern-fn` or function-pointer calls. The comparator arm
+  therefore also keeps its render call, the `adsp_aa_*` and gate calls, and the `__atomic_*` gate and counters in C++,
+  where the sanitizers can see them. Its pure parts already run in Alien-S: the comparator validates callbacks with
+  `adsp_aa_validate_cb` and zeroes output with `adsp_aa_zero_u32`. Those are thin exported wrappers in the AAudio
+  core around `adsp_s_sh_aa_validate_cb` and `adsp_s_sh_zero_u32`, the same leaves the core itself uses, so both arms
+  share one validator instead of carrying a C++ copy. The wrappers matter because the leaves are hidden: inline code
+  in a public header cannot reference a hidden symbol across a shared-library boundary, and it should not depend on
+  where a private leaf header happens to sit either. Crossing that boundary cannot wait for the audio thread, so the
+  comparator constructor runs each wrapper, and the frame-range recorder beside them, once on the control thread. A
+  lazily linked application has then resolved every call the callback makes before the first callback arrives.
+  Zero frames, a zero count, and null stats make those constructor calls no-ops, and a volatile sink keeps the
+  optimizer from discarding them. Linking with `-Wl,-z,now` is still worth doing, because it also covers libc and
+  the render function's own dependencies, but the host no longer depends on the application doing so.
 - The host files call AAudio, CoreAudio, and pthread through `extern-c`. Each needs a run on its real platform before
   the C version is deleted.
 - `adsp_linux_periodic.c` has an optional RTSan annotation with no Alien-S form. That lane must keep working from a

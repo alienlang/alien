@@ -3,7 +3,9 @@
 ;;;   1. Plain + LD_PRELOAD=libadsp_rt_interpose.so (zero malloc/lock/sleep/I/O inside every callback);
 ;;;   2. AddressSanitizer + UndefinedBehaviorSanitizer (-fsanitize=address,undefined);
 ;;;   3. ThreadSanitizer (-fsanitize=thread) over real multi-threaded gate/producer/restart races;
-;;;   4. Oboe C++17 comparator host (clang++ -std=c++17 -Wall -Wextra -Werror).
+;;;   4. Oboe C++17 comparator host (clang++ -std=c++17 -Wall -Wextra -Werror);
+;;;   5. The same host against a shared libaudio.so under -Wl,-z,lazy and LD_DEBUG=bindings, where the
+;;;      constructor has to resolve every callback call before the first dispatch runs.
 ;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 6.7, 8.1, 8.2, and 8.6). Prints `[SKIP]` when tools are absent.
 
 (import result :as res)
@@ -235,6 +237,113 @@
          (if (fx= (at rr 0) 0)
            (progn (print "[OK] native_oboe_test (C++17)") 0)
            (progn (print-err (cat "[FAIL] oboe_test run:\n" (at rr 1) (at rr 2))) 1)))))))
+
+;; C++17 consumer for the lazy-binding run below. One mode per process, so the dispatch it measures is always the
+;; first one: `0` is a zero-frame closed gate, `c` a closed gate that zeroes a full buffer, and `e` an open gate
+;; whose render fills the buffer and then fails. Markers go to stderr with write(2), which the first marker has
+;; already resolved, and nothing between the dispatch markers calls libc, so any binding the dynamic linker prints
+;; there belongs to the callback itself.
+(def- lazy-consumer-source () -> str
+  (cat
+    "#include <unistd.h>\n"
+    "#include \"android/adsp_oboe_host.hpp\"\n"
+    "static void mark(const char *s, unsigned long n) { (void)write(2, s, n); }\n"
+    "#define MARK(s) mark(s, sizeof(s) - 1)\n"
+    "static int32_t bad_render(void *, float *out, uint32_t chans, uint32_t frames) {\n"
+    "  for (uint32_t i = 0; i < chans * frames; i++) out[i] = 1.0f + static_cast<float>(i);\n"
+    "  return 1;\n"
+    "}\n"
+    "int main(int argc, char **argv) {\n"
+    "  if (argc < 2) return 2;\n"
+    "  char mode = argv[1][0];\n"
+    "  struct adsp_gate gate;\n"
+    "  struct adsp_shim_stats stats;\n"
+    "  adsp_gate_init(&gate);\n"
+    "  adsp_shim_stats_init(&stats);\n"
+    "  adsp_gate_publish_ready(&gate);\n"
+    "  if (mode == 'e') adsp_gate_open(&gate);\n"
+    "  float buf[32];\n"
+    "  for (int i = 0; i < 32; i++) buf[i] = 2.0f + static_cast<float>(i);\n"
+    "  MARK(\"ADSP_LAZY_CTOR_BEGIN\\n\");\n"
+    "  adsp::OboeComparatorCallback cb(bad_render, nullptr, &gate, &stats, 512u, 2u);\n"
+    "  MARK(\"ADSP_LAZY_CTOR_END\\n\");\n"
+    "  MARK(\"ADSP_LAZY_DISPATCH_BEGIN\\n\");\n"
+    "  int32_t rc = cb.dispatch(buf, mode == '0' ? 0 : 16);\n"
+    "  MARK(\"ADSP_LAZY_DISPATCH_END\\n\");\n"
+    "  if (rc != ADSP_AA_CONTINUE) return 3;\n"
+    "  if (mode == '0' && buf[0] != 2.0f) return 4;\n"
+    "  if (mode != '0') { for (int i = 0; i < 32; i++) if (buf[i] != 0.0f) return 5; }\n"
+    "  if (mode == 'e' && (stats.chunk_errors != 1u || stats.max_callback_frames != 16u)) return 6;\n"
+    "  if (mode != 'e' && stats.callbacks_rejected_closed != 1u) return 7;\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Position of `needle` in `text` at or after `pos`, or -1 when there is none or `pos` is already missing.
+(def- lazy-find ((text str) (needle str) (pos i64)) -> i64
+  (if (fx< pos 0) -1 (string-find text needle pos)))
+
+;; True when `pos` sits strictly between the two markers.
+(def- lazy-between-p ((pos i64) (lo i64) (hi i64)) -> bool
+  (and (fx> pos lo) (fx< pos hi)))
+
+;; Run one lazy-binding mode and read the dynamic linker's own account of it: the validator, the zero-fill, and the
+;; frame-range recorder must all bind between the constructor markers, and no binding at all may fall between the
+;; dispatch markers. A build the linker resolved up front binds nothing in the constructor either, so it fails here
+;; instead of passing quietly.
+(def- check-lazy-mode ((bin str) (mode str) (label str)) -> i64 (!io !exec)
+  (let* ((r (sh/exec-cmd (list "env" "-u" "LD_BIND_NOW" "-u" "LD_DEBUG_OUTPUT" "-u" "LD_PRELOAD" "-u" "GLIBC_TUNABLES"
+                               "LD_DEBUG=bindings" bin mode)
+                         ""))
+         (err (at r 2))
+         (c0 (lazy-find err "ADSP_LAZY_CTOR_BEGIN" 0))
+         (c1 (lazy-find err "ADSP_LAZY_CTOR_END" c0))
+         (d0 (lazy-find err "ADSP_LAZY_DISPATCH_BEGIN" c1))
+         (d1 (lazy-find err "ADSP_LAZY_DISPATCH_END" d0))
+         (val (lazy-find err "adsp_aa_validate_cb" c0))
+         (zero (lazy-find err "adsp_aa_zero_u32" c0))
+         (rec (lazy-find err "adsp_shim_stats_record_frames" c0))
+         (late (lazy-find err "binding file" d0)))
+    (if (and (fx= (at r 0) 0) (fx>= c0 0) (lazy-between-p c1 c0 (len err)) (fx> d0 c1) (fx> d1 d0)
+             (lazy-between-p val c0 c1) (lazy-between-p zero c0 c1) (lazy-between-p rec c0 c1)
+             (not (lazy-between-p late d0 d1)))
+      (progn (print (cat "[OK] native_shim_test (lazy ELF " label ": constructor binds the callback calls, dispatch binds none)")) 0)
+      (progn (print-err (cat "[FAIL] lazy ELF " label " rc=" (str (at r 0)) " ctor=" (str c0) ".." (str c1)
+                             " dispatch=" (str d0) ".." (str d1) " validate=" (str val) " zero=" (str zero)
+                             " record_frames=" (str rec) " first-binding-after-dispatch=" (str late)))
+             1))))
+
+;; Build libaudio.so with `-shared -fPIC -Wl,-z,defs`, link a C++17 consumer against it with `-Wl,-z,lazy` at -O2,
+;; and check all three callback shapes under LD_DEBUG=bindings. The trace format is glibc's, so other hosts and
+;; other C libraries skip the run rather than reporting a pass they never measured.
+(def- check-lazy-elf-prebind ((clangxx str) (clang str) (root str) (tmp str) (leaf-obj str) (shim-obj str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((ldd (find-tool "ldd"))
+         (ver
+           (if-some (p ldd)
+             (let ((r (sh/exec-cmd (list p "--version") ""))) (cat (at r 1) (at r 2)))
+             ""))
+         (glibc (or (s/contains ver "GNU libc") (s/contains ver "glibc") (s/contains ver "GLIBC"))))
+    (if (or (not (s/contains (host-alien-target) "-linux")) (not glibc))
+      (progn (print "[SKIP] native_shim_test (lazy ELF prebind): needs Linux with the glibc dynamic linker") 0)
+      (let* ((inc (sh/path-join root "ext/audio_rt"))
+             (src (sh/path-join tmp "lazy_consumer.cc"))
+             (so (sh/path-join tmp "libaudio.so"))
+             (bin (sh/path-join tmp "lazy_consumer"))
+             (_ (write-file src (lazy-consumer-source)))
+             (r-so (sh/exec-cmd (list clang "-std=c11" "-O2" "-shared" "-fPIC" "-Wl,-z,defs" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp)
+                                      (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
+                                      (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c")
+                                      leaf-obj shim-obj "-pthread" "-lm" "-o" so)
+                                ""))
+             (r-bin (if (fx= (at r-so 0) 0)
+                      (sh/exec-cmd (list clangxx "-std=c++17" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) src
+                                         (cat "-L" tmp) "-laudio" (cat "-Wl,-rpath," tmp) "-Wl,-z,lazy" "-o" bin)
+                                   "")
+                      (list 1 "" "libaudio.so failed"))))
+        (if (or (not (fx= (at r-so 0) 0)) (not (fx= (at r-bin 0) 0)))
+          (progn (print-err (cat "[FAIL] lazy ELF compile:\n" (at r-so 2) (at r-bin 2))) 1)
+          (fx+ (check-lazy-mode bin "0" "zero-frame closed gate")
+               (fx+ (check-lazy-mode bin "c" "closed-gate zero-fill")
+                    (check-lazy-mode bin "e" "render-error zero-fill"))))))))
 
 ;; Run `bin` under `valgrind --error-exitcode=42 --leak-check=full` when valgrind is available. Emulated time is not
 ;; native latency, so `ADSP_SHIM_UNTIMED=1` skips the 1 us bound here only; every other run unsets it.
@@ -556,7 +665,8 @@
                         (r-oboe (if-some (cxx (find-tool "clang++"))
                                   (if (or (null leaf-obj) (null shim-obj)) 1
                                     (fx+ (build-and-run-oboe cxx clang root abs-tmp kpath leaf-obj shim-obj)
-                                         (check-swap-rack-cxx17 cxx root abs-tmp)))
+                                         (fx+ (check-lazy-elf-prebind cxx clang root abs-tmp leaf-obj shim-obj)
+                                              (check-swap-rack-cxx17 cxx root abs-tmp))))
                                   (progn (print "[SKIP] native_oboe_test: clang++ not found") 0)))
                         (r-sdk (probe-host-sdks root abs-tmp))
                         (r-plt (check-swap-rack-zero-plt clang root abs-tmp)))
