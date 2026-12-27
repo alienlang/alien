@@ -256,6 +256,11 @@ build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target <target>
   --file ext/audio_rt/native/adsp_plugin_leaf_s.aln \
   --out-obj <out>/adsp_plugin_leaf_s.o --emit-header <out>/adsp_plugin_leaf_s.h
 
+# Linux periodic runner only. Link this object alongside adsp_shim_leaf_s.o.
+build/alien --alien-s --hidden -O2 --verify-ir --target <linux-target> \
+  --file ext/audio_rt/linux/adsp_linux_periodic_leaf_s.aln --emit-struct-defs \
+  --out-obj <out>/adsp_linux_periodic_leaf_s.o --emit-header <out>/adsp_linux_periodic_leaf_s.h
+
 # Then compile the shim against those headers, for example the Android duplex core:
 aarch64-linux-android29-clang -std=c11 -O2 -Wall -Wextra -Werror -Iext/audio_rt -I<out> \
   -c ext/audio_rt/android/adsp_aaudio_duplex.c -o <out>/adsp_aaudio_duplex.o

@@ -1375,7 +1375,7 @@ module is added to all `COMPILER_MODULES` / `IR_VERIFY_MODULES` mirrors.
     policy formats of Section 7.2, `extern-c`, Win64 variadic duplication,
     `call-fn-ptr`, `leaf-addr`, over-aligned slots, typed `c-fn` fields and initializers, `atomic-fetch-or-u64!`, and
     pointer atomics.
-  - Build `adsp_shim_leaf_s.aln` for Windows. `adsp_swap_rack.c` uses 5 of its 48 leaves (lines 13-17).
+  - Build `adsp_shim_leaf_s.aln` for Windows. `adsp_swap_rack.c` uses 5 of its 44 leaves (lines 13-17).
   - Convert the Windows builds of `adsp_fifo`, `adsp_gate`, `adsp_swap_rack`, and `adsp_clap_adapter`. The CRT formatting
     wrapper `adsp_clap_fmt.c` stays in C (Section 5.2).
   - After the native gate passes with both linkers, delete the inline `_WIN32` leaf copies from the shim headers and stop

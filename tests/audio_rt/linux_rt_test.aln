@@ -202,6 +202,16 @@
                          "")))
     (progn (assert-true (fx= (at r 0) 0) (cat "compile adsp_shim_leaf_s.aln failed:\n" (at r 1) (at r 2))) 0)))
 
+;; Generate the Linux-only leaf object and its C ABI declarations.
+(def- compile-periodic-leaf-obj ((root str) (obj str)) -> i64 (!io !fs-ro !exec)
+  (let* ((r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir"
+                               "--target" (host-alien-target)
+                               "--file" (sh/path-join root "ext/audio_rt/linux/adsp_linux_periodic_leaf_s.aln")
+                               "--out-obj" obj "--emit-struct-defs"
+                               "--emit-header" (sh/path-join (sh/dirname obj) "adsp_linux_periodic_leaf_s.h"))
+                         "")))
+    (progn (assert-true (fx= (at r 0) 0) (cat "compile adsp_linux_periodic_leaf_s.aln failed:\n" (at r 1) (at r 2))) 0)))
+
 ;; Expected 13 hidden Typed Alien-S leaves in `ext/audio_rt/native/adsp_interpose_s.aln`.
 (def- interpose-s-syms () -> (list str)
   (list "adsp_s_ip_boot_in_range" "adsp_s_ip_boot_alloc" "adsp_s_ip_boot_size" "adsp_s_ip_copy_u8"
@@ -300,6 +310,38 @@
                     (assert-true (not (ip-a64-bad-p (at ro 1))) "forbidden x18/x28 or __atomic_ in adsp_interpose_s_a64.o")
                     (list "A64 0 x18/x28/__atomic_")))))
     (append l-nm (append l-re l-a64))))
+
+;; Audit the exact Linux periodic leaf object used by the host adapter.
+(def- audit-periodic-leaf ((clang str) (tdir str) (obj str)) -> i64 (!io !fs-ro !exec)
+  (let ((nm (sh/which "nm"))
+        (re (or (sh/which "readelf") (sh/which "llvm-readelf"))))
+    (if (null nm)
+      (print "[SKIP] linux_rt_test (periodic leaf nm -u): nm not found")
+      (let ((r (sh/exec-cmd (list nm "-u" obj) "")))
+        (assert-true (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) ""))
+                     (cat "periodic leaf nm -u failed:\n" (at r 1) (at r 2)))
+        (print "[OK] linux_rt_test (periodic leaf: 0 UND)")))
+    (if (null re)
+      (print "[SKIP] linux_rt_test (periodic leaf visibility and exports): readelf not found")
+      (let* ((want (list "adsp_s_periodic_validate_cfg" "adsp_s_periodic_validate_frames" "adsp_s_periodic_slab_align"
+                         "adsp_s_periodic_to_ns" "adsp_s_periodic_to_timespec" "adsp_s_periodic_fault_delta"
+                         "adsp_s_periodic_status" "adsp_s_periodic_record" "adsp_s_sh_period_off"
+                         "adsp_s_sh_periodic_base_ns" "adsp_s_sh_periodic_step" "adsp_s_sh_periodic_stats"))
+             (syms (sh/exec-cmd (list re "-sW" obj) ""))
+             (missing (ip-first-missing (s/split-lines (at syms 1)) "" want nil))
+             (so (sh/path-join tdir "libadsp_periodic_leaf.so")))
+        (assert-true (fx= (at syms 0) 0) (cat "readelf -sW periodic leaf failed:\n" (at syms 2)))
+        (assert-true (equal missing "") (cat "periodic leaf missing GLOBAL HIDDEN symbol: " missing))
+        (let ((link (sh/exec-cmd (list clang "-shared" "-nostdlib" obj "-o" so) "")))
+          (assert-true (fx= (at link 0) 0) (cat "link periodic leaf DSO failed:\n" (at link 2))))
+        (let ((dyn (sh/exec-cmd (list re "--dyn-syms" "-W" so) ""))
+              (rel (sh/exec-cmd (list re "-rW" so) "")))
+          (assert-true (and (fx= (at dyn 0) 0) (equal (ip-first-def-dynsym (s/split-lines (at dyn 1))) ""))
+                       (cat "periodic leaf DSO dynamic symbol audit failed:\n" (at dyn 1) (at dyn 2)))
+          (assert-true (and (fx= (at rel 0) 0) (not (s/contains (at rel 1) "JUMP_SLOT")))
+                       (cat "periodic leaf DSO relocation audit failed:\n" (at rel 1) (at rel 2))))
+        (print "[OK] linux_rt_test (periodic leaf: 12 GLOBAL HIDDEN, 0 JUMP_SLOT, 0 defined .dynsym)")))
+    0))
 
 ;; The oracle's `main` on its own, with no includes, so both builds below run the very same checks.
 ;; The Alien-S unit puts its headers in front of it, while the standalone unit appends it to the
@@ -537,7 +579,7 @@
 
 ;; Run full RealtimeSanitizer positive + negative verification when clang -fsanitize=realtime is available,
 ;; otherwise emit an explicit [SKIP] per section 6.7.
-(def- check-rtsan ((root str) (clang str) (tdir str) (emit-dir str) (drv-obj str) (shim-obj str)) -> i64 (!io !fs !fs-ro !exec)
+(def- check-rtsan ((root str) (clang str) (tdir str) (emit-dir str) (drv-obj str) (shim-obj str) (periodic-obj str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((probe-c (sh/path-join tdir "rtsan_probe.c"))
          (probe-bin (sh/path-join tdir "rtsan_probe"))
          (_ (write-file probe-c "int main(void) { return 0; }\n"))
@@ -551,7 +593,7 @@
                                     "-ffp-contract=off" "-fsanitize=realtime" "-DADSP_USE_RTSAN=1"
                                     (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir)
                                     (cat "-I" emit-dir)
-                                    drv-obj shim-obj
+                                    drv-obj shim-obj periodic-obj
                                     (sh/path-join root "tests/audio_rt/linux_rt_driver.c")
                                     (sh/path-join root "ext/audio_rt/linux/adsp_linux_periodic.c")
                                     (sh/path-join emit-dir "adsp_w1_gain_mix.c")
@@ -616,7 +658,7 @@
 
 ;; Build and run exact oracle verifying O(1) incremental period scheduler parity (4,408 cases) and
 ;; worst-case O(n) BFPRT `adsp_s_sh_periodic_stats` parity vs `qsort` (duplicates, unsigned extremes, ranks).
-(def- run-periodic-oracle ((root str) (clang str) (tdir str) (shim-obj str)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-periodic-oracle ((root str) (clang str) (tdir str) (periodic-obj str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((src (sh/path-join tdir "periodic_oracle.c"))
          (bin (sh/path-join tdir "periodic_oracle"))
          (code (cat
@@ -624,7 +666,7 @@
                  "#include <stdio.h>\n"
                  "#include <stdlib.h>\n"
                  "#include <string.h>\n"
-                 "#include <adsp_shim_leaf_s.h>\n"
+                 "#include <adsp_linux_periodic_leaf_s.h>\n"
                  "#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__\n"
                  "#error \"periodic_oracle requires a little-endian target\"\n#endif\n"
                  "typedef struct { uint64_t rel, st, fin, dl, cpu; int32_t rc; } smp_t;\n"
@@ -636,7 +678,7 @@
                  "  smp_t *smps = (smp_t *)calloc(n ? n : 1u, sizeof(smp_t));\n"
                  "  uint64_t *ex = (uint64_t *)calloc(n ? n : 1u, sizeof(uint64_t));\n"
                  "  uint64_t *ref = (uint64_t *)calloc(n ? n : 1u, sizeof(uint64_t));\n"
-                 "  uint64_t sum[6], stk[48], exp_cpu = 0, exp_jit = 0;\n"
+                 "  uint64_t sum[8], stk[48], exp_cpu = 0, exp_jit = 0;\n"
                  "  for (uint32_t i = 0; i < n; i++) {\n"
                  "    uint64_t jit = (i * 13u) % 97u; uint64_t cpu = (i + 1u) * 7u;\n"
                  "    smps[i] = (smp_t){ 1000ull, 1000ull + jit, 1000ull + jit + vals[i], 0ull, cpu, 0 };\n"
@@ -658,8 +700,7 @@
                  "  uint64_t cfgs[8][3] = {{48000,128,0},{44100,128,0},{44100,64,0},{44099,37,0},{96000,480,0},{16000,960,0},{48000,1,0},{48000,128,2500000}};\n"
                  "  for (int c = 0; c < 8; c++) {\n"
                  "    uint64_t sr = cfgs[c][0], fr = cfgs[c][1], ov = cfgs[c][2], sched[5] = {0};\n"
-                 "    int64_t sr_fr = (int64_t)(sr | (fr << 32));\n"
-                 "    if (adsp_s_sh_periodic_base_ns(sr_fr, 551, (int64_t)ov, 123456789ull, sched) != 0) return 10 + c;\n"
+                 "    if (adsp_s_sh_periodic_base_ns((int64_t)sr, (int64_t)fr, 551, (int64_t)ov, 123456789ull, sched) != 0) return 10 + c;\n"
                  "    uint64_t base = sched[0];\n"
                  "    for (uint64_t p = 0; p < 551; p++) {\n"
                  "      uint64_t ref_rel = 0, ref_dl = 0;\n"
@@ -690,7 +731,7 @@
          (_ (write-file src code))
          (rc (sh/exec-cmd (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
                                 (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir)
-                                src shim-obj "-o" bin) "")))
+                                src periodic-obj "-o" bin) "")))
     (progn
       (assert-true (fx= (at rc 0) 0) (cat "compile periodic_oracle failed:\n" (at rc 2)))
       (let ((rr (sh/exec-cmd (list bin) "")))
@@ -699,7 +740,7 @@
         0))))
 
 ;; Build and run Pure-Alien periodic_probe_driver.aln + minimal periodic_probe.c bridge to verify NaN poisoning and span-overflow rejection.
-(def- run-periodic-probe ((root str) (clang str) (tdir str) (shim-obj str)) -> i64 (!io !fs-ro !exec)
+(def- run-periodic-probe ((root str) (clang str) (tdir str) (shim-obj str) (periodic-obj str)) -> i64 (!io !fs-ro !exec)
   (let* ((probe-obj (sh/path-join tdir "periodic_probe_driver.o"))
          (cb-obj (sh/path-join tdir "audio_test_cb_s.o"))
          (probe-bin (sh/path-join tdir "periodic_probe"))
@@ -711,7 +752,7 @@
          (_ (assert-true (fx= (at rcb 0) 0) (cat "compile audio_test_cb_s.aln failed:\n" (at rcb 2))))
          (rc (sh/exec-cmd (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off"
                                 (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir)
-                                probe-obj shim-obj cb-obj (sh/path-join root "tests/audio_rt/periodic_probe.c")
+                                probe-obj shim-obj periodic-obj cb-obj (sh/path-join root "tests/audio_rt/periodic_probe.c")
                                 "-lm" "-ldl" "-pthread" "-o" probe-bin)
                           "")))
     (progn
@@ -779,10 +820,13 @@
       (print "[OK] linux_rt_test: LD_PRELOAD interposer passed positive + forwarding checks and caught all 32 fortified RT violations")
 
       ;; 4b. Compile shared Typed Alien-S shim leaf object and run NaN poisoning + span-overflow regression checks.
-      (let ((shim-obj (sh/path-join tdir "adsp_shim_leaf_s.o")))
+      (let ((shim-obj (sh/path-join tdir "adsp_shim_leaf_s.o"))
+            (periodic-obj (sh/path-join tdir "adsp_linux_periodic_leaf_s.o")))
         (compile-shim-leaf-obj root shim-obj)
-        (run-periodic-oracle root clang tdir shim-obj)
-        (run-periodic-probe root clang tdir shim-obj)
+        (compile-periodic-leaf-obj root periodic-obj)
+        (audit-periodic-leaf clang tdir periodic-obj)
+        (run-periodic-oracle root clang tdir periodic-obj)
+        (run-periodic-probe root clang tdir shim-obj periodic-obj)
 
         ;; 5. Build and run Pure-Alien linux_rt_driver.aln (it builds the vtables from the hidden kernel addresses) on all 4 emitted Wave 1 kernels + bracketing negative test.
         (let* ((drv-obj (sh/path-join tdir "linux_rt_driver.o"))
@@ -790,7 +834,7 @@
                (r-drv (sh/exec-cmd (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off"
                                          (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir)
                                          (cat "-I" emit-dir)
-                                         drv-obj shim-obj
+                                         drv-obj shim-obj periodic-obj
                                          (sh/path-join root "tests/audio_rt/linux_rt_driver.c")
                                          (sh/path-join root "ext/audio_rt/linux/adsp_linux_periodic.c")
                                          (sh/path-join emit-dir "adsp_w1_gain_mix.c")
@@ -844,7 +888,7 @@
             (print "[OK] linux_rt_test: bench/audio_rt/probe/run_probe.aln per-row and negative checks passed")))
 
         ;; 7. Run RealtimeSanitizer positive + negative verification when runtime is present (section 6.7).
-        (check-rtsan root clang tdir emit-dir (sh/path-join tdir "linux_rt_driver.o") shim-obj))
+        (check-rtsan root clang tdir emit-dir (sh/path-join tdir "linux_rt_driver.o") shim-obj periodic-obj))
       0)))
 
 ;; Suite entry point: skips cleanly on non-Linux hosts or without clang; returns 0 when all checks pass.

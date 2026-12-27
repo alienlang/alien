@@ -210,14 +210,13 @@
   (if (null ks) acc
     (emit-kernel-list dir (cdr ks) (fx+ acc (emit-one-kernel dir (car ks))))))
 
-;; Expected 48 hidden Typed Alien-S leaves in `ext/audio_rt/native/adsp_shim_leaf_s.aln`.
+;; Expected 44 hidden Typed Alien-S leaves in `ext/audio_rt/native/adsp_shim_leaf_s.aln`.
 (def- shim-leaf-expected-syms () -> (list str)
   (list "adsp_s_sh_core_cfg_ok" "adsp_s_sh_duplex_cfg_ok" "adsp_s_sh_fifo_ok" "adsp_s_sh_slab_reusable"
         "adsp_s_sh_aa_validate_cb" "adsp_s_sh_aa_stream_info_ok" "adsp_s_sh_aa_stop_step" "adsp_s_sh_aa_wait_rem"
         "adsp_s_sh_ca_bufs_check" "adsp_s_sh_val_fill" "adsp_s_sh_val_count" "adsp_s_sh_zero_u32" "adsp_s_sh_copy_u32"
         "adsp_s_sh_deinterleave" "adsp_s_sh_interleave" "adsp_s_sh_fill_ptrs" "adsp_s_sh_aa_dup_xrun_step"
         "adsp_s_sh_aa_dup_plan" "adsp_s_sh_aa_dup_val_finish" "adsp_s_sh_fnv1a_f32"
-        "adsp_s_sh_period_off" "adsp_s_sh_periodic_base_ns" "adsp_s_sh_periodic_step" "adsp_s_sh_periodic_stats"
         "adsp_s_sh_swap_slot_reusable" "adsp_s_sh_swap_abort_finish" "adsp_s_sh_swap_push_fanout"
         "adsp_s_sh_ca_ts_step"
         "adsp_s_sh_aa_ctx_init" "adsp_s_sh_ca_ctx_init" "adsp_s_sh_aa_mgr_init" "adsp_s_sh_ca_mgr_init"

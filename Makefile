@@ -2472,7 +2472,7 @@ test-db-mobile: build/alien-compiler build/alien build/alien-run build/alien-fmt
 # Run the audio_rt suites and Lean gate in tests/audio_rt/ (docs/designs/audio/alien-audio-dsp-design.md). Without lean the
 # Lean proofs are skipped with a [SKIP] line; make verify-audio-rt fails closed instead.
 AUDIO_RT_TEST_JOBS ?= 4
-test-audio-rt: build/alien-compiler build/alien build/alien-run build/alien-lean
+test-audio-rt: build/alien-compiler build/alien build/alien-run build/alien-lean build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir tools/scripts tests/audio_rt/run_audio_rt_tests.aln --jobs $(AUDIO_RT_TEST_JOBS)
 
 # Verify the audio_rt Lean 4 gate (docs/designs/audio/alien-audio-dsp-design.md section 6.4): the generated
