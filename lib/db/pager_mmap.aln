@@ -35,10 +35,10 @@
   (defmacro fxw (v) `(let ((fxw-v ,v)) (if (fixnump fxw-v) fxw-v (FIXMAX))))
   ;; True when bounds lo, hi fit safely inside 60-bit span arithmetic (hi - lo < 2^60).
   (defmacro in-span-p (lo hi) `(and (fx>= ,lo -576460752303423488) (fx<= ,hi 576460752303423487)))
-  ;; Unsigned-div interpolation slot guess for lo <= key < hi over n <= 1024 entries (1-cycle shifts on stride 1/8/16, u64-div else!).
+  ;; Unsigned-div interpolation slot guess for lo <= key < hi over n <= 1024 entries (1-cycle shifts on stride 1/16, u64-div else!).
   (defmacro interp-g (key lo hi n)
-    `(let* ((sp# (fx- ,hi ,lo)) (dk# (fx- ,key ,lo)) (g0# (cond ((fx= sp# ,n) dk#)
-                       ((fx= sp# (fxshl ,n 4)) (fxshr dk# 4)) ((fx= sp# (fxshl ,n 3)) (fxshr dk# 3))
+    `(let* ((sp# (fx- ,hi ,lo)) (dk# (fx- ,key ,lo))
+            (g0# (cond ((fx= sp# ,n) dk#) ((fx= sp# (fxshl ,n 4)) (fxshr dk# 4))
                        ((fx<= sp# 1125899906842624) (let ((u# (u64->i64 (u64-and (u64-div (u64* (u64+ dk# 0) (u64+ ,n 0)) (u64+ sp# 0)) 2047)))) (if (fixnump u#) u# 0)))
                        (t (let ((u# (u64->i64 (u64-and (u64-div (u64* (u64+ (fxshr dk# 10) 0) (u64+ ,n 0)) (u64+ (fxshr sp# 10) 0)) 2047)))) (if (fixnump u#) u# 0))))))
        (if (fx>= g0# ,n) (fx- ,n 1) g0#)))
@@ -82,18 +82,12 @@
   ;; == 3. 6-arg zero-spill descent, point lookup, inline row run and range scan ==
   ;; Write mapped leaf lookup result (serv=1, found=f, val=v) into state registers.
   (defmacro mleaf-ret (st f v) `(wr (wr (wr ,st (mx serv) 1) (pg/pager-ix-found) ,f) (pg/pager-ix-val) ,v))
-  ;; Non-inlined fallback for non-dense rleaf-get (keeps hot rleaf-get 1-load dense path tiny in L1I & Wasm32!).
+  ;; Non-inlined fallback for non-dense rleaf-get-in (keeps hot mdesc-get 1-load dense path tiny in L1I & Wasm32!).
   (def- rleaf-get-slow ((st !i64-vec) (peb i64) (n i64) (key i64) (lo i64) (hi i64)) -> !i64-vec
     (if (fx< peb -1) (rleaf-get-slow st 0 n key lo hi)
       (let* ((pos (gp/lb-bounded-ix st peb n key lo hi)) (w (fx+ peb (fxshl pos 1)))
              (hit (and (fx< pos n) (fx= (rd-fx st w) key))) (v (if hit (rd-fx st (fx+ w 1)) 0)))
         (mleaf-ret st (if hit 1 0) v))))
-  ;; 6-arg zero-TLS-spill point lookup on resident leaf at entry base peb (1-load dense fast path, else rleaf-get-slow).
-  (def- rleaf-get ((st !i64-vec) (peb i64) (n i64) (key i64) (lo i64) (hi i64)) -> !i64-vec
-    (if (and (fx<= lo key) (fx< key hi) (in-span-p lo hi) (fx= (fx- hi lo) n))
-      (let ((w (fx+ peb (fxshl (fx- key lo) 1))))
-        (if (fx= (rd-fx st w) key) (let ((v (rd-fx st (fx+ w 1)))) (mleaf-ret st 1 v)) (rleaf-get-slow st peb n key lo hi)))
-      (rleaf-get-slow st peb n key lo hi)))
   ;; Mapped leaf point lookup: single 16-entry (32-word) window read + win-lb (3 locks vs 6..16; dense hits skip this completely).
   (def- mleaf-get-near ((st !i64-vec) (h i64) (poff i64) (eb i64) (n i64) (key i64) (lo i64) (hi i64)) -> !i64-vec (!fs-ro)
     (if (not (and (fx>= n 16) (fx<= n 1024) (fx<= lo key) (fx< key hi) (in-span-p lo hi)))
@@ -202,6 +196,12 @@
                 (clo# (if (fx= i# 0) (FIXMIN) (rd-fx ,st (fx+ peb# (fxshl (fx- i# 1) 1)))))
                 (chi# (if (fx< i# n#) (rd-fx ,st (fx+ peb# (fxshl i# 1))) (FIXMAX))))
            (,desc ,st c# ,key (fx+ ,base-d 1) clo# chi#)) (,desc ,st root# ,key ,base-d (FIXMIN) (FIXMAX)))))
+  ;; Direct O(1) resident leaf probe for dense contiguous mmap key ranges, falling back to rleaf-get-slow.
+  (def- rleaf-get ((st !i64-vec) (peb i64) (n i64) (key i64) (lo i64) (hi i64)) -> !i64-vec
+    (if (and (fx<= lo key) (fx< key hi) (in-span-p lo hi) (fx= (fx- hi lo) n))
+      (let ((w (fx+ peb (fxshl (fx- key lo) 1))))
+        (if (fx= (rd-fx st w) key) (let ((v (rd-fx st (fx+ w 1)))) (mleaf-ret st 1 v)) (rleaf-get-slow st peb n key lo hi)))
+      (rleaf-get-slow st peb n key lo hi)))
   ;; Shared 6-arg zero-TLS-spill resident/gapped/mapped descent body (lazy-ep skips mcache-ep-once on 95% resident hits!).
   (defmacro mdesc-body (st pid key dep lo hi desc lazy-ep on-res on-gap on-hit on-miss)
     `(if (fx> (fxand ,dep 63) 30) (wr ,st (mx serv) 0) (let ((b (pg/pager-res-base-d ,st ,pid))) (cond ((fx>= b 0)
