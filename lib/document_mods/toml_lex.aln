@@ -141,11 +141,6 @@
        (u64-and (u64-and (u64-not cu--w) (u64-or (u64+ cu--lo 72340172838076673) (u64-not (u64+ cu--lo (swar8-u64 96)))))
                 9259542123273814144)))
 
-  ;; Carry-free lane-exact 4B u32 fixnum mask for control/DEL/non-ASCII bytes (< 32 or >= 127).
-  (defmacro ctrl-del-u32 (w)
-    `(let* ((cd4--w ,w) (cd4--lo (fxand cd4--w 2139062143)))
-       (fxand (fxor (fxor cd4--w (fx+ cd4--lo 16843009)) (fxxor (fx+ cd4--lo 1616928864) -1)) 2155905152)))
-
   ;; Builds a 256-byte RO-data table: 1 for TOML bare key bytes [A-Za-z0-9_-], 0 otherwise.
   (defmacro make-bare-lut ()
     (let ((go (lambda (self i acc)
@@ -298,19 +293,9 @@
       (skip-ws s (fx+ i 1) n)
       i))
 
-  ;; Carry-free 16B/8B/4B UTF-8-transparent SWAR scanner for disallowed ASCII control bytes (< 32 except tab/opt-LF, or DEL 127).
+  ;; Carry-free 8B/1B UTF-8-transparent SWAR scanner for disallowed ASCII control bytes (< 32 except tab/opt-LF, or DEL 127).
   (def- scan-ctrl-swar ((s str) (i i64) (end i64) (allow-lf? bool)) -> i64
     (cond
-      ((fx<= 16 (fx- end i))
-       (let ((m0 (ctrl-del-utf8-u64 (bytes-u64-at s i)))
-             (m1 (ctrl-del-utf8-u64 (bytes-u64-at s (fx+ i 8)))))
-         (if (u64= (u64-or m0 m1) 0)
-           (scan-ctrl-swar s (fx+ i 16) end allow-lf?)
-           (let* ((hit (if (not (u64= m0 0)) (fx+ i (swar8-hit m0)) (fx+ (fx+ i 8) (swar8-hit m1))))
-                  (b (byte s hit)))
-             (if (or (fx= b 9) (and allow-lf? (fx= b 10)))
-               (scan-ctrl-swar s (fx+ hit 1) end allow-lf?)
-               hit)))))
       ((fx<= 8 (fx- end i))
        (let ((m (ctrl-del-utf8-u64 (bytes-u64-at s i))))
          (if (u64= m 0)
@@ -319,15 +304,6 @@
              (if (or (fx= b 9) (and allow-lf? (fx= b 10)))
                (scan-ctrl-swar s (fx+ hit 1) end allow-lf?)
                hit)))))
-      ((fx<= 4 (fx- end i))
-       (let ((m (ctrl-del-u32 (bytes-u32-at s i))))
-         (if (fx= m 0)
-           (scan-ctrl-swar s (fx+ i 4) end allow-lf?)
-           (let* ((hit (fx+ i (fxshr (i64-ctz m) 3))) (b (byte s hit)))
-             (cond
-               ((fx>= b 128) (scan-ctrl-swar s (skip-hi-bytes s (fx+ hit 1) end) end allow-lf?))
-               ((or (fx= b 9) (and allow-lf? (fx= b 10))) (scan-ctrl-swar s (fx+ hit 1) end allow-lf?))
-               (t hit))))))
       ((fx>= i end) end)
       (t (let ((b (byte s i)))
            (if (or (fx= b 9) (and allow-lf? (fx= b 10)) (and (fx>= b 32) (not (fx= b 127))))
@@ -407,14 +383,8 @@
          (fx>= sec 0) (fx<= sec 59)
          (fx>= ns 0) (fx<= ns 999999999)))
 
-  ;; Pads a non-negative integer v with leading ASCII zeros to exact width w.
-  (def- pad-zero ((v i64) (w i64)) -> str
-    (let* ((s (str v)) (k (fx- w (len s))))
-      (if (fx<= k 0) s (pad-zero-loop s k))))
-
-  ;; Prepends k zero characters onto s.
-  (def- pad-zero-loop ((s str) (k i64)) -> str
-    (if (fx<= k 0) s (pad-zero-loop (cat "0" s) (fx- k 1))))
+  ;; Pads the decimal text s with leading zeros to at least w bytes.
+  (def- pad-zero ((s str) (w i64)) -> str (if (fx>= (len s) w) s (pad-zero (cat "0" s) w)))
 
   ;; Strips trailing ASCII '0' bytes from fractional-second string s[0 .. end).
   (def- rstrip-zeros ((s str) (end i64)) -> str
@@ -422,21 +392,10 @@
       (rstrip-zeros s (fx- end 1))
       (sub s 0 end)))
 
-  ;; Formats fractional nanoseconds (0..999999999) as "" when zero or ".digits" without trailing zeros.
-  (def- format-nanos ((ns i64)) -> str
-    (if (fx<= ns 0)
-      ""
-      (let ((raw (pad-zero ns 9)))
-        (cat "." (rstrip-zeros raw (len raw))))))
-
   ;; Reads two exact ASCII digits at s[i..i+2) via one u16 load (caller ensures i+2 <= n), returning 0..99 or -1.
-  (defmacro r2d (s i)
-    `(let* ((r2--w (bytes-u16-at ,s ,i))
-            (r2--d0 (fx- (fxand r2--w 255) 48))
-            (r2--d1 (fx- (fxshr r2--w 8) 48)))
-       (if (and (fx<= (fxand r2--d0 255) 9) (fx<= (fxand r2--d1 255) 9))
-         (fx+ (fx* r2--d0 10) r2--d1)
-         -1)))
+  (def- r2d ((s str) (i i64)) -> i64
+    (let* ((w (bytes-u16-at s i)) (d0 (fx- (fxand w 255) 48)) (d1 (fx- (fxshr w 8) 48)))
+      (if (and (fx<= (fxand d0 255) 9) (fx<= (fxand d1 255) 9)) (fx+ (fx* d0 10) d1) -1)))
 
   ;; Reads four exact ASCII digits at s[i .. i+4) via one u32 load + carry-free 4B SWAR check, returning 0..9999 or -1.
   (def- read-4digits ((s str) (i i64) (n i64)) -> i64
@@ -479,25 +438,19 @@
   ;; Inner loop for scan-radix-fast with hoisted hex-lut reference (zero per-digit LUT reloads).
   (def- scan-radix-loop ((s str) (i i64) (n i64) (shift i64) (base i64) (max-d i64)
                           (acc i64) (digs i64) (prev-us bool) (lut str)) -> (values i64 i64 str)
-    (if (fx>= i n)
-      (cond
-        ((fx= digs 0) (values 0 0 "toml: missing digits in integer"))
-        (prev-us (values 0 0 "toml: trailing underscore in integer"))
-        (t (values i (if (fx<= digs max-d) acc -1) "")))
-      (let ((b (byte s i)))
-        (if (fx= b 95)
-          (if (or (fx= digs 0) prev-us)
-            (values 0 0 "toml: invalid underscore placement in integer")
-            (scan-radix-loop s (fx+ i 1) n shift base max-d acc digs t lut))
-          (let ((d (byte lut b)))
-            (cond
-              ((fx>= d base)
-               (cond
-                 ((fx= digs 0) (values 0 0 "toml: missing digits in integer"))
-                 (prev-us (values 0 0 "toml: trailing underscore in integer"))
-                 (t (values i acc ""))))
-              ((fx>= digs max-d) (values i -1 ""))
-              (t (scan-radix-loop s (fx+ i 1) n shift base max-d (fxor (fxshl acc shift) d) (fx+ digs 1) nil lut))))))))
+    (let ((b (if (fx< i n) (byte s i) 0)))
+      (if (fx= b 95)
+        (if (or (fx= digs 0) prev-us)
+          (values 0 0 "toml: invalid underscore placement in integer")
+          (scan-radix-loop s (fx+ i 1) n shift base max-d acc digs t lut))
+        (let ((d (byte lut b)))
+          (cond
+            ((fx>= d base)
+             (cond (prev-us (values 0 0 "toml: trailing underscore in integer"))
+                   ((fx= digs 0) (values 0 0 "toml: missing digits in integer"))
+                   (t (values i acc ""))))
+            ((fx>= digs max-d) (values i -1 ""))
+            (t (scan-radix-loop s (fx+ i 1) n shift base max-d (fxor (fxshl acc shift) d) (fx+ digs 1) nil lut)))))))
 
   ;; Fast single-pass fixnum scanner for 0x/0o/0b integers (shift 4/3/1, max-digs 14/18/56).
   ;; Returns (values end-pos acc-or-neg1-if-wide err-or-empty).
@@ -507,81 +460,57 @@
       (values 0 0 "toml: missing digits in integer")
       (scan-radix-loop s i (clamp-n s n) shift base max-d acc digs prev-us (hex-lut))))
 
+  ;; True when magnitude hi * 2^32 + lo does not fit a signed 64-bit integer of the given sign.
+  (def- int64-over? ((neg bool) (hi i64) (lo i64)) -> bool
+    (or (fx> hi 2147483648) (and (fx= hi 2147483648) (or (not neg) (not (fx= lo 0))))))
+
   ;; Accumulates base-B digits with strict single-underscore-between-digits rules and signed 64-bit range checks.
   (def- scan-int-radix-loop ((s str) (i i64) (n i64) (base i64) (neg bool)
                              (hi i64) (lo i64) (prev-us bool) (started bool)) -> IntAccRes
-    (let ((lim (clamp-n s n)))
-      (if (or (fx< i 0) (fx>= i lim))
-        (cond
-          ((not started) (IntAccErr "toml: missing digits in integer"))
-          (prev-us (IntAccErr "toml: trailing underscore in integer"))
-          (t (IntAccOk hi lo i)))
-        (let ((b (byte s i)))
-          (if (fx= b 95)
-            (if (or (not started) prev-us)
-              (IntAccErr "toml: invalid underscore placement in integer")
-              (scan-int-radix-loop s (fx+ i 1) lim base neg hi lo t t))
-            (let ((d (radix-digit b base)))
-              (if (fx< d 0)
-                (cond
-                  ((not started) (IntAccErr "toml: missing digits in integer"))
-                  (prev-us (IntAccErr "toml: trailing underscore in integer"))
-                  (t (IntAccOk hi lo i)))
-                (let* ((nlo (fx+ (fx* lo base) d))
-                       (carry (fxshr nlo 32))
-                       (lo2 (fxand nlo 4294967295))
-                       (nhi (fx+ (fx* hi base) carry))
-                       (overflow? (if neg
-                                    (or (fx> nhi 2147483648)
-                                        (and (fx= nhi 2147483648) (not (fx= lo2 0))))
-                                    (fx> nhi 2147483647))))
-                  (if overflow?
-                    (IntAccErr "toml: integer out of 64-bit signed range")
-                    (scan-int-radix-loop s (fx+ i 1) lim base neg nhi lo2 nil t))))))))))
+    (let* ((lim (clamp-n s n)) (b (if (and (fx>= i 0) (fx< i lim)) (byte s i) 0)))
+      (if (fx= b 95)
+        (if (or (not started) prev-us)
+          (IntAccErr "toml: invalid underscore placement in integer")
+          (scan-int-radix-loop s (fx+ i 1) lim base neg hi lo t t))
+        (let ((d (radix-digit b base)))
+          (cond
+            ((fx>= d 0)
+             (let* ((nlo (fx+ (fx* lo base) d))
+                    (lo2 (fxand nlo 4294967295))
+                    (nhi (fx+ (fx* hi base) (fxshr nlo 32))))
+               (if (int64-over? neg nhi lo2)
+                 (IntAccErr "toml: integer out of 64-bit signed range")
+                 (scan-int-radix-loop s (fx+ i 1) lim base neg nhi lo2 nil t))))
+            ((not started) (IntAccErr "toml: missing digits in integer"))
+            (prev-us (IntAccErr "toml: trailing underscore in integer"))
+            (t (IntAccOk hi lo i)))))))
 
   ;; Scans decimal digits without underscores for toml-int-from-str while enforcing signed 64-bit bounds.
   (def- scan-plain-dec-loop ((s str) (i i64) (n i64) (neg bool) (hi i64) (lo i64)) -> IntAccRes
-    (let ((lim (clamp-n s n)))
+    (let* ((lim (clamp-n s n)) (b (if (and (fx>= i 0) (fx< i lim)) (byte s i) 0)))
       (cond
-        ((fx< i 0) (IntAccErr "toml: invalid integer string"))
-        ((fx>= i lim) (IntAccOk hi lo i))
-        (t
-         (let ((d (fx- (byte s i) 48)))
-           (if (or (fx< d 0) (fx> d 9))
-             (IntAccErr "toml: invalid integer string")
-             (let* ((nlo (fx+ (fx* lo 10) d))
-                    (carry (fxshr nlo 32))
-                    (lo2 (fxand nlo 4294967295))
-                    (nhi (fx+ (fx* hi 10) carry))
-                    (overflow? (if neg
-                                 (or (fx> nhi 2147483648)
-                                     (and (fx= nhi 2147483648) (not (fx= lo2 0))))
-                                 (fx> nhi 2147483647))))
-               (if overflow?
-                 (IntAccErr "toml: integer out of 64-bit signed range")
-                 (scan-plain-dec-loop s (fx+ i 1) lim neg nhi lo2)))))))))
+        ((digit? b)
+         (let* ((nlo (fx+ (fx* lo 10) (fx- b 48)))
+                (lo2 (fxand nlo 4294967295))
+                (nhi (fx+ (fx* hi 10) (fxshr nlo 32))))
+           (if (int64-over? neg nhi lo2)
+             (IntAccErr "toml: integer out of 64-bit signed range")
+             (scan-plain-dec-loop s (fx+ i 1) lim neg nhi lo2))))
+        ((and (fx>= i 0) (fx>= i lim)) (IntAccOk hi lo i))
+        (t (IntAccErr "toml: invalid integer string")))))
 
   ;; Scans decimal digits with strict single-underscore rules for float fraction/exponent segments.
   ;; Returns (values end-pos err-or-empty).
   (def- scan-dec-seg-loop ((s str) (i i64) (n i64) (prev-us bool) (started bool)) -> (values i64 str)
-    (let ((lim (clamp-n s n)))
-      (if (or (fx< i 0) (fx>= i lim))
-        (cond
-          ((not started) (values 0 "toml: missing digits in number"))
-          (prev-us (values 0 "toml: trailing underscore in number"))
-          (t (values i "")))
-        (let ((b (byte s i)))
-          (cond
-            ((and (fx>= b 48) (fx<= b 57)) (scan-dec-seg-loop s (fx+ i 1) lim nil t))
-            ((fx= b 95)
-             (if (or (not started) prev-us)
-               (values 0 "toml: invalid underscore placement in number")
-               (scan-dec-seg-loop s (fx+ i 1) lim t t)))
-            (t
-             (cond
-               ((not started) (values 0 "toml: missing digits in number"))
-               (prev-us (values 0 "toml: trailing underscore in number"))
-               (t (values i "")))))))))
+    (let* ((lim (clamp-n s n)) (b (if (and (fx>= i 0) (fx< i lim)) (byte s i) 0)))
+      (cond
+        ((digit? b) (scan-dec-seg-loop s (fx+ i 1) lim nil t))
+        ((fx= b 95)
+         (if (or (not started) prev-us) (values 0 "toml: invalid underscore placement in number")
+           (scan-dec-seg-loop s (fx+ i 1) lim t t)))
+        (prev-us (values 0 "toml: trailing underscore in number"))
+        (started (values i ""))
+        (t (values 0 "toml: missing digits in number")))))
 
   ;; Copies s[start..end) omitting '_' bytes into a clean string; zero-copy sub when no underscore is present.
   (def- strip-num-fast ((s str) (start i64) (end i64)) -> str
@@ -604,12 +533,8 @@
 
   ;; Returns t when s contains '.', 'e', or 'E' so it parses back as a TOML float rather than an int.
   (def- has-float-mark? ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      nil
-      (let ((b (byte s i)))
-        (if (or (fx= b 46) (fx= b 101) (fx= b 69))
-          t
-          (has-float-mark? s (fx+ i 1) n)))))
+    (and (fx< i n)
+         (or (let ((b (byte s i))) (or (fx= b 46) (fx= b 101) (fx= b 69))) (has-float-mark? s (fx+ i 1) n))))
 
   ;; Signals a formatter error code (1=size, 2=utf8, 3=datetime, 4=depth, 5=dup, 6=aot-type) in a 1-byte sentinel strbuf.
   (def- fmt-err! ((sb !strbuf) (code i64)) -> !strbuf
@@ -617,24 +542,17 @@
 
   ;; Appends canonical TOML v1.0.0 float text directly into sb without intermediate ".0" concatenation; emits code 1 on overflow.
   (def- push-f64-sb ((sb !strbuf) (max-out i64) (x f64)) -> !strbuf
-    (let ((left (fx- max-out (strbuf-len sb))))
-      (cond
-        ((not (f64= x x)) (if (fx< left 3) (fmt-err! sb 1) (strbuf-push-str! sb "nan")))
-        ((not (f64= (f64- x x) 0.0))
-         (cond
-           ((f64> x 0.0)
-            (if (fx< left 3) (fmt-err! sb 1) (strbuf-push-str! sb "inf")))
-           ((fx< left 4) (fmt-err! sb 1))
-           (t (strbuf-push-str! sb "-inf"))))
-        ((and (f64= x 0.0) (f64< (f64/ 1.0 x) 0.0))
-         (if (fx< left 4) (fmt-err! sb 1) (strbuf-push-str! sb "-0.0")))
-        (t
-         (let* ((s (f64->str x)) (sn (len s)) (mark? (has-float-mark? s 0 sn))
-                (need (if mark? sn (fx+ sn 2))))
-           (if (fx> need left)
-             (fmt-err! sb 1)
-             (let (((s1 !strbuf) (strbuf-push-str! sb s)))
-               (if mark? s1 (strbuf-push-u16! s1 12334)))))))))
+    (let* ((finite? (f64= (f64- x x) 0.0))
+           (s (cond ((not (f64= x x)) "nan")
+                    ((not finite?) (if (f64> x 0.0) "inf" "-inf"))
+                    ((and (f64= x 0.0) (f64< (f64/ 1.0 x) 0.0)) "-0.0")
+                    (t (f64->str x))))
+           (sn (len s))
+           (mark? (or (not finite?) (has-float-mark? s 0 sn))))
+      (if (fx> (if mark? sn (fx+ sn 2)) (fx- max-out (strbuf-len sb)))
+        (fmt-err! sb 1)
+        (let (((s1 !strbuf) (strbuf-push-str! sb s)))
+          (if mark? s1 (strbuf-push-u16! s1 12334))))))
 
   ;; Structural equality for f64 treating NaN == NaN and keeping -0.0 distinct from +0.0 for round-trip parity.
   (def- f64-toml-eq? ((a f64) (b f64)) -> bool
@@ -712,16 +630,9 @@
              i
              (scan-basic-spec-del s (fx+ i 1) n))))))
 
-  ;; Carry-free 16B/8B/1B UTF-8-transparent SWAR scanner for pre-validated parser basic strings (skips >= 128).
+  ;; Carry-free 8B/1B UTF-8-transparent SWAR scanner for pre-validated parser basic strings (skips >= 128).
   (def- scan-basic-del-utf8 ((s str) (i i64) (n i64)) -> i64
     (cond
-      ((fx<= 16 (fx- n i))
-       (let ((m0 (basic-spec-del-utf8-u64 (bytes-u64-at s i)))
-             (m1 (basic-spec-del-utf8-u64 (bytes-u64-at s (fx+ i 8)))))
-         (cond
-           ((u64= (u64-or m0 m1) 0) (scan-basic-del-utf8 s (fx+ i 16) n))
-           ((not (u64= m0 0)) (fx+ i (swar8-hit m0)))
-           (t (fx+ (fx+ i 8) (swar8-hit m1))))))
       ((fx<= 8 (fx- n i))
        (let ((m (basic-spec-del-utf8-u64 (bytes-u64-at s i))))
          (if (u64= m 0) (scan-basic-del-utf8 s (fx+ i 8) n) (fx+ i (swar8-hit m)))))
@@ -830,25 +741,17 @@
       ((fx= (byte s i) 92)
        (if (and (fx<= 8 (fx- n i)) (u64= (bytes-u64-at s i) 7952352385297051228))
          (scan-basic-sb (strbuf-push-u32! sb 168430090) s (fx+ i 8) n no-del?)
-         (let ((k (fx+ i 1)))
-           (if (fx>= k n)
-             (values nil "toml: unterminated escape sequence" 0)
-             (let ((ac (ascii-esc (byte s k))))
-               (if (fx>= ac 0)
-                 (scan-basic-sb (strbuf-push-byte! sb ac) s (fx+ k 1) n no-del?)
-                 (bind (cp err nxt) (decode-escape-cp s k n)
-                   (if (fx< cp 0) (values nil err 0) (scan-basic-sb (push-utf8-cp! sb cp) s nxt n no-del?)))))))))
+         (let* ((k (fx+ i 1)) (ac (if (fx< k n) (ascii-esc (byte s k)) -1)))
+           (if (fx>= ac 0)
+             (scan-basic-sb (strbuf-push-byte! sb ac) s (fx+ k 1) n no-del?)
+             (bind (cp err nxt) (decode-escape-cp s k n)
+               (if (fx< cp 0) (values nil err 0) (scan-basic-sb (push-utf8-cp! sb cp) s nxt n no-del?)))))))
       (t
        (let ((j (scan-basic-stop s i n no-del?)))
-         (if (fx>= j n)
-           (values nil "toml: unterminated basic string" 0)
-           (let ((b (byte s j)))
-             (cond
-               ((fx= b 34)
-                (values t (strbuf-to-str (if (fx> j i) (strbuf-push-slice! sb s i j) sb)) (fx+ j 1)))
-               ((fx= b 92)
-                (scan-basic-sb (if (fx> j i) (strbuf-push-slice! sb s i j) sb) s j n no-del?))
-               (t (values nil "toml: unescaped control character in basic string" 0)))))))))
+         (cond
+           ((fx>= j n) (values nil "toml: unterminated basic string" 0))
+           ((fx> j i) (scan-basic-sb (strbuf-push-slice! sb s i j) s j n no-del?))
+           (t (values nil "toml: unescaped control character in basic string" 0)))))))
 
   ;; Entry for clean-lf? escaped basic string when caller already found first '\' at j after start (one-way call to scan-basic-sb).
   (def- parse-basic-escaped ((s str) (start i64) (j i64) (n i64)) -> (values bool str i64)
@@ -878,27 +781,23 @@
       (count-run s (fx+ i 1) n ch (fx+ acc 1))
       acc))
 
+  ;; Length of the run of quote bytes ch that starts at i.
+  (def- quote-run ((s str) (i i64) (n i64) (ch i64)) -> i64
+    (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) ch)) (count-run s (fx+ i 2) n ch 2) 1))
+
   ;; Skips horizontal whitespace and newlines after a line-ending backslash (inline non-ws fast exit avoids SIMD call).
   (def- skip-line-ending-ws ((s str) (i i64) (n i64)) -> i64
     (if (or (fx>= i n) (fx> (byte s i) 32)) i (bytes-skip-json-ws s i n)))
 
-  ;; 16B/8B/1B SWAR scanner for multiline basic string specials (skips LF and UTF-8 >= 128; stops on '"', '\\', CR, bad ctrl).
+  ;; 8B/1B SWAR scanner for multiline basic string specials (skips LF and UTF-8 >= 128; stops on '"', '\\', CR, bad ctrl).
   (def- scan-ml-basic-swar ((s str) (i i64) (n i64)) -> i64
     (cond
-      ((fx<= 16 (fx- n i))
-       (let ((m0 (ml-basic-spec-u64 (bytes-u64-at s i)))
-             (m1 (ml-basic-spec-u64 (bytes-u64-at s (fx+ i 8)))))
-         (if (u64= (u64-or m0 m1) 0)
-           (scan-ml-basic-swar s (fx+ i 16) n)
-           (let* ((hit (if (not (u64= m0 0)) (fx+ i (swar8-hit m0)) (fx+ (fx+ i 8) (swar8-hit m1))))
-                  (b (byte s hit)))
-             (if (fx= b 9) (scan-ml-basic-swar s (fx+ hit 1) n) hit)))))
       ((fx<= 8 (fx- n i))
        (let ((m (ml-basic-spec-u64 (bytes-u64-at s i))))
          (if (u64= m 0)
            (scan-ml-basic-swar s (fx+ i 8) n)
-           (let* ((hit (fx+ i (swar8-hit m))) (b (byte s hit)))
-             (if (fx= b 9) (scan-ml-basic-swar s (fx+ hit 1) n) hit)))))
+           (let ((hit (fx+ i (swar8-hit m))))
+             (if (fx= (byte s hit) 9) (scan-ml-basic-swar s (fx+ hit 1) n) hit)))))
       ((fx>= i n) n)
       (t (let ((b (byte s i)))
            (if (or (fx= b 34) (fx= b 92) (and (fx< b 32) (not (fx= b 9)) (not (fx= b 10))) (fx= b 127))
@@ -996,7 +895,7 @@
         (let ((b (byte s j)))
           (cond
             ((fx= b 34)
-             (let ((q (count-run s j n 34 0)))
+             (let ((q (quote-run s j n 34)))
                (cond
                  ((fx< q 3) (scan-ml-basic-fast s start (fx+ j q) n mode))
                  ((fx> q 5) (values nil "toml: too many consecutive quotes in multiline basic string" 0))
@@ -1040,37 +939,28 @@
 
   ;; Scans multiline literal string body into one !strbuf once CRLF normalization is needed, with 8B CRLF-run fast path.
   (def- scan-ml-lit-sb ((sb !strbuf) (s str) (i i64) (n i64) (qpos i64)) -> (values bool str i64)
-    (cond
-      ((and (fx< i n) (fx= (byte s i) 13))
-       (cond
-         ((and (fx<= 8 (fx- n i)) (u64= (bytes-u64-at s i) 724246166195997197))
-          (scan-ml-lit-sb (strbuf-push-u32! sb 168430090) s (fx+ i 8) n qpos))
-         ((and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 10))
-          (scan-ml-lit-sb (strbuf-push-byte! sb 10) s (fx+ i 2) n qpos))
-         (t (values nil "toml: invalid control character in multiline literal string" 0))))
-      (t
-       (let* ((qp (if (and (fx>= qpos 0) (fx< qpos i)) (bytes-find-byte-in s i n 39) qpos))
-              (lim (if (fx< qp 0) n qp))
-              (cpos (scan-ml-lit-ctrl s i lim)))
-         (cond
-           ((fx< cpos lim)
-            (if (and (fx= (byte s cpos) 13) (fx< (fx+ cpos 1) n) (fx= (byte s (fx+ cpos 1)) 10))
-              (let (((sb1 !strbuf) (if (fx> cpos i) (strbuf-push-slice! sb s i cpos) sb)))
-                (scan-ml-lit-sb (strbuf-push-byte! sb1 10) s (fx+ cpos 2) n qp))
-              (values nil "toml: invalid control character in multiline literal string" 0)))
-           ((fx< qp 0) (values nil "toml: unterminated multiline literal string" 0))
-           (t
-            (let ((q (count-run s qp n 39 0)))
-              (cond
-                ((fx< q 3)
-                 (let ((nxt (fx+ qp q)))
-                   (scan-ml-lit-sb (strbuf-push-slice! sb s i nxt) s nxt n (bytes-find-byte-in s nxt n 39))))
-                ((fx> q 5)
-                 (values nil "toml: too many consecutive quotes in multiline literal string" 0))
-                (t
-                 (let ((end-run (fx+ qp (fx- q 3))))
-                   (values t (strbuf-to-str (if (fx> end-run i) (strbuf-push-slice! sb s i end-run) sb))
-                           (fx+ qp q))))))))))))
+    (if (and (fx< i n) (fx= (byte s i) 13))
+      (cond
+        ((and (fx<= 8 (fx- n i)) (u64= (bytes-u64-at s i) 724246166195997197))
+         (scan-ml-lit-sb (strbuf-push-u32! sb 168430090) s (fx+ i 8) n qpos))
+        ((and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 10))
+         (scan-ml-lit-sb (strbuf-push-byte! sb 10) s (fx+ i 2) n qpos))
+        (t (values nil "toml: invalid control character in multiline literal string" 0)))
+      (let* ((qp (if (and (fx>= qpos 0) (fx< qpos i)) (bytes-find-byte-in s i n 39) qpos))
+             (lim (if (fx< qp 0) n qp))
+             (cpos (scan-ml-lit-ctrl s i lim)))
+        (cond
+          ((and (fx< cpos lim) (fx= (byte s cpos) 13)) (scan-ml-lit-sb (strbuf-push-slice! sb s i cpos) s cpos n qp))
+          ((fx< cpos lim) (values nil "toml: invalid control character in multiline literal string" 0))
+          ((fx< qp 0) (values nil "toml: unterminated multiline literal string" 0))
+          (t
+           (let ((q (quote-run s qp n 39)))
+             (cond
+               ((fx< q 3) (scan-ml-lit-sb (strbuf-push-slice! sb s i (fx+ qp q)) s (fx+ qp q) n qp))
+               ((fx> q 5) (values nil "toml: too many consecutive quotes in multiline literal string" 0))
+               (t
+                (let ((end-run (fx+ qp (fx- q 3))))
+                  (values t (strbuf-to-str (if (fx> end-run i) (strbuf-push-slice! sb s i end-run) sb)) (fx+ qp q)))))))))))
 
   ;; Zero-strbuf fast scan for multiline literal strings without CRLF, caching qpos for O(N) time.
   (def- scan-ml-lit-fast ((s str) (start i64) (i i64) (n i64) (qpos i64)) -> (values bool str i64)
@@ -1078,18 +968,14 @@
            (lim (if (fx< qp 0) n qp))
            (cpos (scan-ml-lit-ctrl s i lim)))
       (cond
-        ((fx< cpos lim)
-         (if (and (fx= (byte s cpos) 13) (fx< (fx+ cpos 1) n) (fx= (byte s (fx+ cpos 1)) 10))
-           (let (((sb0 !strbuf) (strbuf-push-byte! (strbuf-push-slice! (strbuf-new (fx+ (fx- cpos start) 64)) s start cpos) 10)))
-             (scan-ml-lit-sb sb0 s (fx+ cpos 2) n qp))
-           (values nil "toml: invalid control character in multiline literal string" 0)))
+        ((and (fx< cpos lim) (fx= (byte s cpos) 13))
+         (scan-ml-lit-sb (strbuf-push-slice! (strbuf-new (fx+ (fx- cpos start) 64)) s start cpos) s cpos n qp))
+        ((fx< cpos lim) (values nil "toml: invalid control character in multiline literal string" 0))
         ((fx< qp 0) (values nil "toml: unterminated multiline literal string" 0))
         (t
-         (let ((q (count-run s qp n 39 0)))
+         (let ((q (quote-run s qp n 39)))
            (cond
-             ((fx< q 3)
-              (let ((nxt (fx+ qp q)))
-                (scan-ml-lit-fast s start nxt n (bytes-find-byte-in s nxt n 39))))
+             ((fx< q 3) (scan-ml-lit-fast s start (fx+ qp q) n qp))
              ((fx> q 5) (values nil "toml: too many consecutive quotes in multiline literal string" 0))
              (t (values t (sub s start (fx+ qp (fx- q 3))) (fx+ qp q)))))))))
 
@@ -1099,24 +985,17 @@
            (start (if (or (fx< i 0) (fx< (fx- hi i) 3)) hi (trim-leading-nl s (fx+ i 3) hi))))
       (scan-ml-lit-fast s start start hi (bytes-find-byte-in s start hi 39))))
 
-  ;; Carry-free 8B/4B wrap-free SWAR scanner for [a-z0-9_-] bare keys falling back to 256B LUT on [A-Z].
+  ;; Carry-free 8B wrap-free SWAR scanner for [a-z0-9_-] bare keys falling back to 256B LUT on [A-Z].
   (def- scan-bare-swar ((s str) (i i64) (n i64) (lut str)) -> i64
-    (cond
-      ((fx<= 8 (fx- n i))
-       (let ((m (bare-nonaz-u64 (bytes-u64-at s i))))
-         (if (u64= m 0)
-           (scan-bare-swar s (fx+ i 8) n lut)
-           (let ((hit (fx+ i (swar8-hit m))))
-             (if (fx= (byte lut (byte s hit)) 0) hit (scan-bare-key-lut s (fx+ hit 1) n lut))))))
-      ((fx<= 4 (fx- n i))
-       (let ((m (bare-nonaz-u32 (bytes-u32-at s i))))
-         (if (fx= m 0)
-           (scan-bare-swar s (fx+ i 4) n lut)
-           (let ((hit (fx+ i (fxshr (i64-ctz m) 3))))
-             (if (fx= (byte lut (byte s hit)) 0) hit (scan-bare-key-lut s (fx+ hit 1) n lut))))))
-      (t (scan-bare-key-lut s i n lut))))
+    (if (fx<= 8 (fx- n i))
+      (let ((m (bare-nonaz-u64 (bytes-u64-at s i))))
+        (if (u64= m 0)
+          (scan-bare-swar s (fx+ i 8) n lut)
+          (let ((hit (fx+ i (swar8-hit m))))
+            (if (fx= (byte lut (byte s hit)) 0) hit (scan-bare-key-lut s (fx+ hit 1) n lut)))))
+      (scan-bare-key-lut s i n lut)))
 
-  ;; Fast 1-byte LUT bare-key tail scanner for [A-Z] and final < 4 bytes.
+  ;; Fast 1-byte LUT bare-key tail scanner for [A-Z] and final < 8 bytes.
   (def- scan-bare-key-lut ((s str) (i i64) (n i64) (lut str)) -> i64
     (if (and (fx< i n) (not (fx= (byte lut (byte s i)) 0)))
       (scan-bare-key-lut s (fx+ i 1) n lut)
@@ -1183,49 +1062,34 @@
               (fmt-err! sb 2)
               (let ((nxt (fx+ j ulen)))
                 (esc-loop-sb s i (scan-basic-spec-del s nxt n) n max-out sb))))
-          (let ((seg (fx- j i)) (left (fx- max-out (strbuf-len sb))))
-            (cond
-              ((or (fx= b 34) (fx= b 92) (fx= b 8) (fx= b 9) (fx= b 10) (fx= b 12) (fx= b 13))
-               (if (fx> (fx+ seg 3) left)
-                 (fmt-err! sb (if (utf8-valid? s) 1 2))
-                 (let* (((sb1 !strbuf) (if (fx> seg 0) (strbuf-push-slice! sb s i j) sb))
-                        (w (cond ((fx= b 34) 8796) ((fx= b 92) 23644) ((fx= b 10) 28252) ((fx= b 9) 29788)
-                                 ((fx= b 13) 29276) ((fx= b 8) 25180) (t 26204)))
-                        (nxt (fx+ j 1)))
-                   (esc-loop-sb s nxt (scan-basic-spec-del s nxt n) n max-out (strbuf-push-u16! sb1 w)))))
-              ((fx> (fx+ seg 7) left)
-               (fmt-err! sb (if (utf8-valid? s) 1 2)))
-              (t
-               (let* (((sb1 !strbuf) (if (fx> seg 0) (strbuf-push-slice! sb s i j) sb))
-                      ((sb2 !strbuf) (strbuf-push-u32! sb1 808482140))
-                      (hi (fxshr b 4))
-                      (lo (fxand b 15))
-                      (h0 (if (fx< hi 10) (fx+ 48 hi) (fx+ 55 hi)))
-                      (h1 (if (fx< lo 10) (fx+ 48 lo) (fx+ 55 lo)))
-                      (nxt (fx+ j 1))
-                      (nj (if (and (fx< nxt n) (let ((nb (byte s nxt))) (or (fx< nb 32) (fx= nb 34) (fx= nb 92) (fx>= nb 127))))
-                            nxt (scan-basic-spec-del s nxt n))))
-                 (esc-loop-sb s nxt nj n max-out
-                              (strbuf-push-u16! sb2 (fxor h0 (fxshl h1 8))))))))))))
+          (let* ((seg (fx- j i)) (nxt (fx+ j 1)) (lo (fxand b 15))
+                 (w (cond ((fx= b 34) 8796) ((fx= b 92) 23644) ((fx= b 10) 28252) ((fx= b 9) 29788)
+                          ((fx= b 13) 29276) ((fx= b 8) 25180) ((fx= b 12) 26204) (t 0))))
+            (if (fx> (fx+ seg (if (fx= w 0) 7 3)) (fx- max-out (strbuf-len sb)))
+              (fmt-err! sb (if (utf8-valid? s) 1 2))
+              (let (((sb1 !strbuf) (if (fx> seg 0) (strbuf-push-slice! sb s i j) sb)))
+                (esc-loop-sb s nxt (scan-basic-spec-del s nxt n) n max-out
+                             (if (fx= w 0)
+                               (strbuf-push-u16! (strbuf-push-u32! sb1 808482140)
+                                                 (fxor (fx+ 48 (fxshr b 4)) (fxshl (fx+ lo (if (fx< lo 10) 48 55)) 8)))
+                               (strbuf-push-u16! sb1 w))))))))))
 
   ;; Escapes s directly into sb as a TOML basic string "..." using inline overlapping 8B/4B carry-free SWAR.
   (def- push-basic-str-sb ((sb !strbuf) (max-out i64) (s str)) -> !strbuf
     (let ((n (len s)))
-      (cond
-        ((fx> (fx+ n 2) (fx- max-out (strbuf-len sb))) (fmt-err! sb (if (utf8-valid? s) 1 2)))
-        ((and (fx>= n 8) (fx<= n 16)
-              (u64= (u64-or (basic-spec-del-u64 (bytes-u64-at s 0))
-                            (basic-spec-del-u64 (bytes-u64-at s (fx- n 8)))) 0))
-         (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! sb 34) s) 34))
-        ((and (fx>= n 4) (fx< n 8)
-              (fx= (fxor (basic-spec-del-u32 (bytes-u32-at s 0))
-                         (basic-spec-del-u32 (bytes-u32-at s (fx- n 4)))) 0))
-         (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! sb 34) s) 34))
-        (t
-         (let ((j (scan-basic-spec-del s 0 n)))
-           (if (fx>= j n)
-             (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! sb 34) s) 34)
-             (esc-loop-sb s 0 j n max-out (strbuf-push-byte! sb 34))))))))
+      (if (fx> (fx+ n 2) (fx- max-out (strbuf-len sb))) (fmt-err! sb (if (utf8-valid? s) 1 2))
+        (let ((j (cond
+                   ((and (fx>= n 8) (fx<= n 16)
+                         (u64= (u64-or (basic-spec-del-u64 (bytes-u64-at s 0))
+                                       (basic-spec-del-u64 (bytes-u64-at s (fx- n 8)))) 0)) n)
+                   ((and (fx>= n 4) (fx< n 8)
+                         (fx= (fxor (basic-spec-del-u32 (bytes-u32-at s 0))
+                                    (basic-spec-del-u32 (bytes-u32-at s (fx- n 4)))) 0)) n)
+                   (t (scan-basic-spec-del s 0 n))))
+              ((sb1 !strbuf) (strbuf-push-byte! sb 34)))
+          (if (fx>= j n)
+            (strbuf-push-byte! (strbuf-push-str! sb1 s) 34)
+            (esc-loop-sb s 0 j n max-out sb1))))))
 
   ;; Returns t when k can be emitted unquoted as a TOML bare key using inline overlapping 8B/4B carry-free SWAR.
   (def- bare-key? ((k str)) -> bool
@@ -1248,87 +1112,75 @@
   (def- lx-term? ((b i64)) -> bool
     (or (fx= b 10) (fx= b 44) (fx= b 32) (fx= b 93) (fx= b 125) (fx= b 9) (fx= b 13) (fx= b 35)))
 
-  ;; Self-contained HH:MM:SS[.frac] parser returning (values ok err h mi sc ns next-pos) with zero cross-module calls.
-  (def- parse-pt-local ((s str) (i i64) (n i64)) -> (values bool str i64 i64 i64 i64 i64)
+  ;; True when a token may end at p: end of input or a terminator byte.
+  (def- end-ok? ((s str) (p i64) (hi i64)) -> bool (or (fx>= p hi) (lx-term? (byte s p))))
+
+  ;; Self-contained HH:MM:SS[.frac] parser returning (values err packed-hms nanos next-pos) with packed-hms =
+  ;; h | mi<<6 | sc<<12 and next-pos -1 on error.
+  (def- parse-pt-local ((s str) (i i64) (n i64)) -> (values str i64 i64 i64)
     (if (fx< (fx- n i) 8)
-      (values nil "toml: truncated time literal" 0 0 0 0 0)
-      (let ((h (r2d s i)) (c1 (byte s (fx+ i 2)))
-            (mi (r2d s (fx+ i 3))) (c2 (byte s (fx+ i 5)))
-            (sc (r2d s (fx+ i 6))))
+      (values "toml: truncated time literal" 0 0 -1)
+      (let* ((h (r2d s i)) (mi (r2d s (fx+ i 3))) (sc (r2d s (fx+ i 6)))
+             (hms (fxor h (fxor (fxshl mi 6) (fxshl sc 12))))
+             (p (fx+ i 8)))
         (cond
-          ((or (fx< h 0) (not (fx= c1 58)) (fx< mi 0) (not (fx= c2 58)) (fx< sc 0))
-           (values nil "toml: malformed time literal" 0 0 0 0 0))
-          ((or (fx> h 23) (fx> mi 59) (fx> sc 59))
-           (values nil "toml: time field out of range" 0 0 0 0 0))
-          (t
-           (let ((p (fx+ i 8)))
-             (if (and (fx< p n) (fx= (byte s p) 46))
-               (bind (p2 cnt ns) (scan-secfrac s (fx+ p 1) n 0 0)
-                 (if (fx= cnt 0)
-                   (values nil "toml: missing digits after decimal point in time" 0 0 0 0 0)
-                   (values t "" h mi sc ns p2)))
-               (values t "" h mi sc 0 p))))))))
+          ((or (fx< h 0) (not (fx= (byte s (fx+ i 2)) 58)) (fx< mi 0) (not (fx= (byte s (fx+ i 5)) 58)) (fx< sc 0))
+           (values "toml: malformed time literal" 0 0 -1))
+          ((or (fx> h 23) (fx> mi 59) (fx> sc 59)) (values "toml: time field out of range" 0 0 -1))
+          ((and (fx< p n) (fx= (byte s p) 46))
+           (bind (p2 cnt ns) (scan-secfrac s (fx+ p 1) n 0 0)
+             (if (fx= cnt 0) (values "toml: missing digits after decimal point in time" 0 0 -1) (values "" hms ns p2))))
+          (t (values "" hms 0 p))))))
 
   ;; Parses HH:MM:SS[.frac] local time; returns (values err packed-hms nanos next-pos) with packed-hms = h | mi<<6 | sc<<12.
   (def- parse-time-packed ((s str) (i i64) (n i64)) -> (values str i64 i64 i64)
     (let ((hi (clamp-n s n)))
-      (if (or (fx< i 0) (fx< (fx- hi i) 8))
-        (values "toml: truncated time literal" 0 0 0)
-        (bind (ok err h mi sc ns p) (parse-pt-local s i hi)
-          (cond
-            ((not ok) (values err 0 0 0))
-            ((and (fx< p hi) (not (lx-term? (byte s p)))) (values "toml: trailing characters after local time" 0 0 0))
-            (t (values "" (fxor h (fxor (fxshl mi 6) (fxshl sc 12))) ns p)))))))
+      (bind (err hms ns p) (if (fx< i 0) (values "toml: truncated time literal" 0 0 -1) (parse-pt-local s i hi))
+        (cond
+          ((fx< p 0) (values err 0 0 0))
+          ((end-ok? s p hi) (values "" hms ns p))
+          (t (values "toml: trailing characters after local time" 0 0 0))))))
+
+  ;; Parses the optional zone at p after a date-time. Returns (values err kind-tz next-pos) with next-pos -1 on error:
+  ;; kind 1 local, 2 offset, with zone 1 Z, 2 +, 3 - in bits 2..3 and the offset minutes above.
+  (def- parse-zone ((s str) (p i64) (hi i64)) -> (values str i64 i64)
+    (let ((b (if (fx< p hi) (byte s p) 10)))
+      (cond
+        ((lx-term? b) (values "" 1 p))
+        ((or (fx= b 90) (fx= b 122)) (values "" 6 (fx+ p 1)))
+        ((not (or (fx= b 43) (fx= b 45))) (values "toml: trailing characters after local date-time" 0 -1))
+        ((fx< (fx- hi p) 6) (values "toml: truncated timezone offset" 0 -1))
+        (t
+         (let ((oh (r2d s (fx+ p 1))) (om (r2d s (fx+ p 4))))
+           (cond
+             ((or (fx< oh 0) (not (fx= (byte s (fx+ p 3)) 58)) (fx< om 0)) (values "toml: malformed timezone offset" 0 -1))
+             ((or (fx> oh 23) (fx> om 59)) (values "toml: timezone offset out of range" 0 -1))
+             (t (values "" (fxor (if (fx= b 45) 14 10) (fxshl (fx+ (fx* oh 60) om) 4)) (fx+ p 6)))))))))
 
   ;; Parses YYYY-MM-DD[T/t/ HH:MM:SS[.frac][Z/+HH:MM/-HH:MM]] in one self-contained call.
-  ;; Returns (values err kind-tz ymd hms nanos next-pos) with bit-packed kind/tz/date/time fields.
+  ;; Returns (values err kind-tz ymd hms nanos next-pos) with bit-packed kind/tz/date/time fields. The `cat` on an error
+  ;; keeps err a known string in the caller, which then reads its length inline.
   (def- parse-dt-packed ((s str) (i i64) (n i64)) -> (values str i64 i64 i64 i64 i64)
     (let ((hi (clamp-n s n)))
       (if (or (fx< i 0) (fx< (fx- hi i) 10))
         (values "toml: truncated date literal" 0 0 0 0 0)
-        (let ((y (read-4digits s i hi)) (d1 (byte s (fx+ i 4)))
-              (mo (r2d s (fx+ i 5))) (d2 (byte s (fx+ i 7)))
-              (d (r2d s (fx+ i 8))))
+        (let* ((y (read-4digits s i hi)) (mo (r2d s (fx+ i 5))) (d (r2d s (fx+ i 8))) (p (fx+ i 10))
+               (ymd (fxor y (fxor (fxshl mo 14) (fxshl d 18))))
+               (sep (if (fx< p hi) (byte s p) 10)))
           (cond
-            ((or (fx< y 0) (not (fx= d1 45)) (fx< mo 0) (not (fx= d2 45)) (fx< d 0))
+            ((or (fx< y 0) (not (fx= (byte s (fx+ i 4)) 45)) (fx< mo 0) (not (fx= (byte s (fx+ i 7)) 45)) (fx< d 0))
              (values "toml: malformed date literal" 0 0 0 0 0))
             ((not (valid-date? y mo d)) (values "toml: invalid calendar date" 0 0 0 0 0))
-            (t
-             (let ((p (fx+ i 10)) (ymd (fxor y (fxor (fxshl mo 14) (fxshl d 18)))))
-               (if (fx>= p hi)
-                 (values "" 0 ymd 0 0 p)
-                 (let ((sep (byte s p)))
+            ((or (fx= sep 84) (fx= sep 116) (and (fx= sep 32) (fx< (fx+ p 1) hi) (digit? (byte s (fx+ p 1)))))
+             (bind (err hms ns p2) (parse-pt-local s (fx+ p 1) hi)
+               (if (fx< p2 0) (values (cat err "") 0 0 0 0 0)
+                 (bind (zerr kt p3) (parse-zone s p2 hi)
                    (cond
-                     ((or (fx= sep 84) (fx= sep 116)
-                          (and (fx= sep 32) (fx< (fx+ p 1) hi) (digit? (byte s (fx+ p 1)))))
-                      (bind (ok err h mi sc ns p2) (parse-pt-local s (fx+ p 1) hi)
-                        (if (not ok) (values err 0 0 0 0 0)
-                          (let ((hms (fxor h (fxor (fxshl mi 6) (fxshl sc 12)))))
-                            (if (fx>= p2 hi) (values "" 1 ymd hms ns p2)
-                              (let ((b (byte s p2)))
-                                (cond
-                                  ((or (fx= b 90) (fx= b 122))
-                                   (let ((p3 (fx+ p2 1)))
-                                     (if (and (fx< p3 hi) (not (lx-term? (byte s p3))))
-                                       (values "toml: trailing characters after offset date-time" 0 0 0 0 0)
-                                       (values "" (fxor 2 (fxshl 1 2)) ymd hms ns p3))))
-                                  ((or (fx= b 43) (fx= b 45))
-                                   (if (fx< (fx- hi p2) 6) (values "toml: truncated timezone offset" 0 0 0 0 0)
-                                     (let ((oh (r2d s (fx+ p2 1))) (col (byte s (fx+ p2 3)))
-                                           (om (r2d s (fx+ p2 4))) (p3 (fx+ p2 6)))
-                                       (cond
-                                         ((or (fx< oh 0) (not (fx= col 58)) (fx< om 0))
-                                          (values "toml: malformed timezone offset" 0 0 0 0 0))
-                                         ((or (fx> oh 23) (fx> om 59))
-                                          (values "toml: timezone offset out of range" 0 0 0 0 0))
-                                         ((and (fx< p3 hi) (not (lx-term? (byte s p3))))
-                                          (values "toml: trailing characters after offset date-time" 0 0 0 0 0))
-                                         (t (values "" (fxor 2 (fxor (fxshl (if (fx= b 45) 3 2) 2) (fxshl (fx+ (fx* oh 60) om) 4)))
-                                                    ymd hms ns p3))))))
-                                  ((lx-term? b) (values "" 1 ymd hms ns p2))
-                                  (t (values "toml: trailing characters after local date-time" 0 0 0 0 0)))))))))
-                     ((lx-term? sep) (values "" 0 ymd 0 0 p))
-                     (t (values "toml: trailing characters after local date" 0 0 0 0 0))))))))))))
+                     ((fx< p3 0) (values (cat zerr "") 0 0 0 0 0))
+                     ((end-ok? s p3 hi) (values "" kt ymd hms ns p3))
+                     (t (values "toml: trailing characters after offset date-time" 0 0 0 0 0)))))))
+            ((lx-term? sep) (values "" 0 ymd 0 0 p))
+            (t (values "toml: trailing characters after local date" 0 0 0 0 0)))))))
 
   ;; Scans to the end of a datetime/time token starting at i (supporting optional space between YYYY-MM-DD and HH:MM:SS).
   (def- scan-dt-end-loop ((s str) (i i64) (lim i64) (start i64)) -> i64
@@ -1358,39 +1210,25 @@
       (19 10000000000000000000.0) (20 100000000000000000000.0) (21 1000000000000000000000.0)
       (else 10000000000000000000000.0)))
 
+  ;; Reads at most k decimal digits from p on; returns their value and end offset.
+  (def- exp-digits ((s str) (p i64) (n i64) (k i64) (acc i64)) -> (values i64 i64)
+    (if (and (fx> k 0) (fx< p n) (digit? (byte s p)))
+      (exp-digits s (fx+ p 1) n (fx- k 1) (fx+ (fx* acc 10) (fx- (byte s p) 48)))
+      (values acc p)))
+
   ;; Scans 1..3 exponent digits after 'e'/'E'[+/-] and applies exact Clinger scaling when |exp - fdig| <= 22.
   (def- parse-exp-clinger ((s str) (e-pos i64) (n i64) (mant i64) (fdig i64)) -> (values i64 f64 i64)
-    (let ((p0 (fx+ e-pos 1)))
-      (if (fx>= p0 n)
-        (values 0 0.0 e-pos)
-        (let* ((sb (byte s p0))
-               (eneg? (fx= sb 45))
-               (p1 (if (or eneg? (fx= sb 43)) (fx+ p0 1) p0)))
-          (if (fx>= p1 n)
-            (values 0 0.0 e-pos)
-            (let ((d0 (fx- (byte s p1) 48)))
-              (if (or (fx< d0 0) (fx> d0 9))
-                (values 0 0.0 e-pos)
-                (let* ((p2 (fx+ p1 1))
-                       (d1 (if (fx< p2 n) (fx- (byte s p2) 48) -1))
-                       (has1 (and (fx>= d1 0) (fx<= d1 9)))
-                       (p3 (if has1 (fx+ p2 1) p2))
-                       (d2 (if (and has1 (fx< p3 n)) (fx- (byte s p3) 48) -1))
-                       (has2 (and (fx>= d2 0) (fx<= d2 9)))
-                       (ep (if has2 (fx+ p3 1) p3))
-                       (ev (cond (has2 (fx+ (fx* d0 100) (fx+ (fx* d1 10) d2)))
-                                 (has1 (fx+ (fx* d0 10) d1))
-                                 (t d0))))
-                  (if (and (fx< ep n) (not (lx-term? (byte s ep))))
-                    (values 0 0.0 e-pos)
-                    (let ((e10 (fx- (if eneg? (fx- 0 ev) ev) fdig)))
-                      (cond
-                        ((and (fx= mant 0) (fx>= e10 -300) (fx<= e10 300)) (values 1 0.0 ep))
-                        ((and (fx>= e10 0) (fx<= e10 22))
-                         (values 1 (if (fx= e10 0) (f64 mant) (f64* (f64 mant) (lx-pow10 e10))) ep))
-                        ((and (fx>= e10 -22) (fx< e10 0))
-                         (values 1 (f64/ (f64 mant) (lx-pow10 (fx- 0 e10))) ep))
-                        (t (values 0 0.0 e-pos)))))))))))))
+    (let* ((p0 (fx+ e-pos 1))
+           (sb (if (fx< p0 n) (byte s p0) 0))
+           (p1 (if (or (fx= sb 45) (fx= sb 43)) (fx+ p0 1) p0)))
+      (bind (ev ep) (exp-digits s p1 n 3 0)
+        (let ((e10 (fx- (if (fx= sb 45) (fx- 0 ev) ev) fdig)))
+          (cond
+            ((or (fx= ep p1) (not (end-ok? s ep n))) (values 0 0.0 e-pos))
+            ((and (fx= mant 0) (fx>= e10 -300) (fx<= e10 300)) (values 1 0.0 ep))
+            ((and (fx>= e10 0) (fx<= e10 22)) (values 1 (f64* (f64 mant) (lx-pow10 e10)) ep))
+            ((and (fx>= e10 -22) (fx< e10 0)) (values 1 (f64/ (f64 mant) (lx-pow10 (fx- 0 e10))) ep))
+            (t (values 0 0.0 e-pos)))))))
 
   ;; Public Clinger exact float helper for integer+exponent literals without '.' (e.g. 1e5, -2E-3); ok=1 exact, ok=0 fallback.
   (def- parse-exp-f64-fast ((s str) (e-pos i64) (n i64) (acc i64) (ndig i64) (neg? bool)) -> (values i64 f64 i64)
@@ -1402,20 +1240,14 @@
 
   ;; 6-param zero-spill Clinger exact fractional digit loop after '.' with exponent support (sign applied in caller).
   (def- scan-f64-frac-fast ((s str) (i i64) (n i64) (mant i64) (ndig i64) (fdig i64)) -> (values i64 f64 i64)
-    (if (fx>= i n)
-      (if (or (fx= fdig 0) (fx> ndig 15)) (values 0 0.0 i)
-        (values 1 (f64/ (f64 mant) (lx-pow10 fdig)) i))
-      (let ((b (byte s i)))
-        (cond
-          ((fx<= (fxand (fx- b 48) 255) 9)
-           (if (fx>= ndig 15) (values 0 0.0 i)
-             (scan-f64-frac-fast s (fx+ i 1) n (fx+ (fx* mant 10) (fx- b 48)) (fx+ ndig 1) (fx+ fdig 1))))
-          ((lx-term? b)
-           (if (fx= fdig 0) (values 0 0.0 i)
-             (values 1 (f64/ (f64 mant) (lx-pow10 fdig)) i)))
-          ((and (or (fx= b 101) (fx= b 69)) (fx> fdig 0))
-           (parse-exp-clinger s i n mant fdig))
-          (t (values 0 0.0 i))))))
+    (let ((b (if (fx< i n) (byte s i) 10)))
+      (cond
+        ((and (fx<= (fxand (fx- b 48) 255) 9) (fx< ndig 15))
+         (scan-f64-frac-fast s (fx+ i 1) n (fx+ (fx* mant 10) (fx- b 48)) (fx+ ndig 1) (fx+ fdig 1)))
+        ((fx= fdig 0) (values 0 0.0 i))
+        ((lx-term? b) (values 1 (f64/ (f64 mant) (lx-pow10 fdig)) i))
+        ((or (fx= b 101) (fx= b 69)) (parse-exp-clinger s i n mant fdig))
+        (t (values 0 0.0 i)))))
 
   ;; Public Clinger exact float helper after '.' when integer part acc has ndig <= 15 digits; ok=1 exact, ok=0 fallback.
   ;; Inlines 1..2 fractional digits via one bytes-u32-at load before falling back to scan-f64-frac-fast.
@@ -1451,11 +1283,7 @@
   (def- scan-ml-lit-clean-loop ((s str) (start i64) (i i64) (n i64)) -> (values bool str i64)
     (let ((qp (find-1byte-u64 s i n 39)))
       (if (fx< qp 0) (values nil "toml: unterminated multiline literal string" 0)
-        (let ((q (cond
-                   ((or (fx>= (fx+ qp 1) n) (not (fx= (byte s (fx+ qp 1)) 39))) 1)
-                   ((and (fx<= 3 (fx- n qp)) (fx= (bytes-u16-at s (fx+ qp 1)) 10023)
-                         (or (fx= (fx+ qp 3) n) (not (fx= (byte s (fx+ qp 3)) 39)))) 3)
-                   (t (count-run s (fx+ qp 2) n 39 2)))))
+        (let ((q (quote-run s qp n 39)))
           (cond
             ((fx< q 3) (scan-ml-lit-clean-loop s start (fx+ qp q) n))
             ((fx> q 5) (values nil "toml: too many consecutive quotes in multiline literal string" 0))
@@ -1602,7 +1430,7 @@
   (def- push-2d! ((sb !strbuf) (v i64) (d2 str)) -> !strbuf
     (if (and (fx>= v 0) (fx< v 100))
       (strbuf-push-u16! sb (bytes-u16-at d2 (fxshl v 1)))
-      (strbuf-push-str! sb (pad-zero v 2))))
+      (strbuf-push-str! sb (pad-zero (str v) 2))))
 
   ;; Appends 3-digit group v (0..999) onto sb via reciprocal multiply + 200B LUT, trimming trailing zeros when trim? holds.
   (def- push-3d! ((sb !strbuf) (v i64) (trim? bool) (d2 str)) -> !strbuf
@@ -1636,7 +1464,7 @@
                         (let* ((hi (fxshr (fx* y 10486) 20)) (lo (fx- y (fx* hi 100))))
                           (strbuf-push-u32! sb (fxor (bytes-u16-at d2 (fxshl hi 1))
                                                      (fxshl (bytes-u16-at d2 (fxshl lo 1)) 16))))
-                        (strbuf-push-str! sb (pad-zero y 4))))
+                        (strbuf-push-str! sb (pad-zero (str y) 4))))
                      ((d1 !strbuf) (strbuf-push-byte! (push-2d! (strbuf-push-byte! d0 45) mo d2) 45))
                      ((d2b !strbuf) (push-2d! d1 d d2)))
                 (if has-t (strbuf-push-byte! d2b 84) d2b))
@@ -1648,7 +1476,7 @@
                      ((t3 !strbuf) (push-2d! t2 sc d2)))
                 (cond ((fx<= ns 0) t3)
                       ((fx<= ns 999999999) (push-nanos-sb! (strbuf-push-byte! t3 46) ns d2))
-                      (t (strbuf-push-str! t3 (format-nanos ns)))))
+                      (t (let ((raw (str ns))) (strbuf-push-str! (strbuf-push-byte! t3 46) (rstrip-zeros raw (len raw)))))))
               s1)))
       (cond
         ((or (eq k 'local-date) (eq k 'local-time) (eq k 'local-datetime)) s2)

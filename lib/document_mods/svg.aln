@@ -80,17 +80,13 @@
       (svglimits-max-segments lim)
       (svglimits-max-edges lim)))
 
-  ;; Strips an optional XML namespace prefix (e.g. "svg:rect" -> "rect", "xlink:href" -> "href").
-  (def- local-name ((nm str)) -> str
-    (let ((c (bytes-find-byte nm 0 58)))
-      (if (fx< c 0) nm (sub nm (fx+ c 1) (len nm)))))
-
   ;; Returns the raw element tag name of an XmlNode without scanning for ':' (or "" if not an element).
   (def- raw-node-tag ((nd xml/XmlNode)) -> str
     (match (xml/xml-name nd) ((res/Some nm) nm) ((res/None) "")))
 
-  ;; Returns the local element tag name of an XmlNode (or "" if not an element).
-  (def- node-tag ((nd xml/XmlNode)) -> str (local-name (raw-node-tag nd)))
+  ;; True iff element tag nm without its optional namespace prefix ("svg:rect" -> "rect") equals key.
+  (def- tag-eq? ((nm str) (key str)) -> bool
+    (let ((s (fx+ (bytes-find-byte nm 0 58) 1))) (and (fx= (fx- (len nm) s) (len key)) (string-eq-at nm s key))))
 
   ;; Returns the text/CDATA payload of a leaf XmlNode (or "" if absent).
   (def- node-body ((nd xml/XmlNode)) -> str
@@ -132,212 +128,132 @@
     (let* ((n (len s)) (a (svg-skip-ws s 0 n)) (b (svg-rskip-ws s a n)) (m (len lit)))
       (and (fx= (fx- b a) m) (_cu/ci-match? s a lit 0 m))))
 
-  ;; Gradient definition stored in the document's defs table.
+  ;; One gradient coordinate: its value, whether it was written as a percentage and whether the element specified it.
+  (struct GradCoord (v f64) (pct bool) (set bool))
+
+  ;; Gradient definition stored in the document's defs table. Units, spread and xform are nil when unspecified; the
+  ;; center of a radial gradient is kept in x1 and y1.
   (struct GradDef
-    (kind sym)
-    (has-units bool) (units sym)
-    (has-spread bool) (spread sym)
-    (has-xform bool) (xform m/Matrix)
-    (has-x1 bool) (x1 f64) (x1-pct bool)
-    (has-y1 bool) (y1 f64) (y1-pct bool)
-    (has-x2 bool) (x2 f64) (x2-pct bool)
-    (has-y2 bool) (y2 f64) (y2-pct bool)
-    (has-r bool) (r f64) (r-pct bool)
-    (has-fx bool) (fx f64) (fx-pct bool)
-    (has-fy bool) (fy f64) (fy-pct bool)
-    (stops (list sc/GradStop))
-    (href str))
+    (radial bool) (units (? sym)) (spread (? sym)) (xform (? m/Matrix))
+    (x1 GradCoord) (y1 GradCoord) (x2 GradCoord) (y2 GradCoord) (r GradCoord) (fx GradCoord) (fy GradCoord)
+    (stops (list sc/GradStop)) (href str))
 
-  ;; Parses a gradient coordinate attribute, tracking whether it is present and whether it used '%'.
-  (def- parse-grad-coord ((raw (? str)) (def-val f64) (def-pct bool)) -> (values bool f64 bool)
-    (if (null raw)
-      (values nil def-val def-pct)
-      (let* ((s (sp/trim-ws raw)) (n (len s)))
-        (if (fx= n 0)
-          (values nil def-val def-pct)
-          (bind (ok v np) (m/parse-f64-scan s 0 n)
-            (if (not ok)
-              (values nil def-val def-pct)
-              (let ((is-pct (and (fx< np n) (fx= (byte s np) 37))))
-                (values t (if is-pct (f64* v 0.01) v) is-pct))))))))
+  ;; Scans the number that starts trimmed raw, scaled by 0.01 when a '%' follows. Returns (values state value percent?)
+  ;; with state 0 for no number, 1 for a number before trailing junk and 2 when the whole string was consumed.
+  (def- scan-num-pct ((raw str)) -> (values i64 f64 bool)
+    (let* ((s (sp/trim-ws raw)) (n (len s)))
+      (bind (ok v np) (m/parse-f64-scan s 0 n)
+        (if (not ok) (values 0 0.0 nil)
+          (let* ((pct (and (fx< np n) (fx= (byte s np) 37))) (e (if pct (fx+ np 1) np)))
+            (values (if (fx= e n) 2 1) (if pct (f64* v 0.01) v) pct))))))
 
-  ;; Parses an SVG/CSS opacity value (<number> 0..1 or <percentage> 0%..100%), rejecting trailing junk.
+  ;; Parses gradient coordinate attribute key; an absent or malformed one is an unspecified percentage def-val.
+  (def- grad-coord ((attrs (list xml/XmlAttr)) (key str) (def-val f64)) -> GradCoord
+    (let ((raw (attr-get attrs key)))
+      (bind (st v pct) (if (null raw) (values 0 0.0 nil) (scan-num-pct raw))
+        (if (fx= st 0) (make-gradcoord def-val t nil) (make-gradcoord v pct t)))))
+
+  ;; Parses an SVG/CSS opacity value (<number> 0..1 or <percentage> 0%..100%) as 1.0 when it has trailing junk.
   ;; Fast-paths plain non-percentage numbers through svg_parse's zero-alloc decimal scanner.
-  (def- parse-opacity ((raw str) (default-val f64)) -> f64
+  (def- parse-opacity ((raw str)) -> f64
     (let ((rn (len raw)))
-      (cond
-        ((fx= rn 0) default-val)
-        ((fx> (byte raw (fx- rn 1)) 37)
-         (m/f64-clamp (sp/svg-parse-f64-default raw default-val) 0.0 1.0))
-        (t
-         (let* ((a (svg-skip-ws raw 0 rn)) (b (svg-rskip-ws raw a rn)))
-           (if (fx>= a b)
-             default-val
-             (bind (ok v np) (m/parse-f64-scan raw a b)
-               (cond
-                 ((not ok) default-val)
-                 ((fx= np b) (m/f64-clamp v 0.0 1.0))
-                 ((and (fx= (fx+ np 1) b) (fx= (byte raw np) 37)) (m/f64-clamp (f64* v 0.01) 0.0 1.0))
-                 (t default-val)))))))))
+      (m/f64-clamp
+        (if (and (fx> rn 0) (fx> (byte raw (fx- rn 1)) 37))
+          (sp/svg-parse-f64-default raw 1.0)
+          (bind (st v _) (scan-num-pct raw) (if (fx= st 2) v 1.0)))
+        0.0 1.0)))
+
+  ;; Parses a paint attribute value, or returns fallback when it is invalid.
+  (def- paint-or ((raw str) (fallback sp/SvgPaint)) -> sp/SvgPaint
+    (let ((p (sp/svg-parse-color raw))) (if (null p) fallback p)))
+
+  ;; Parses a plain color attribute value, or returns fallback when it is invalid or not a color.
+  (def- color-or ((raw str) (fallback sc/Color)) -> sc/Color
+    (match (paint-or raw (sp/SvgPaintNone)) ((sp/SvgPaintColor c) c) (_ fallback)))
 
   ;; Parses <stop> children of a <linearGradient> or <radialGradient>, capped at rem stops (512 default).
   (def- parse-grad-stops ((kids (list xml/XmlNode)) (rem i64) (acc (list sc/GradStop))) -> (list sc/GradStop)
     (if (or (null kids) (fx<= rem 0))
       (reverse acc)
       (let ((nd (car kids)))
-        (if (and (eq (xml/xml-kind nd) 'element) (se? (node-tag nd) "stop"))
+        (if (and (eq (xml/xml-kind nd) 'element) (tag-eq? (raw-node-tag nd) "stop"))
           (let* ((attrs (xml/xml-attrs nd))
                  (st-raw (attr-get attrs "style"))
                  (smap (if (null st-raw) nil (sp/svg-parse-style-attr st-raw)))
-                 (off-raw (attr-get attrs "offset"))
-                 (off
-                   (if (null off-raw)
-                     0.0
-                     (let* ((on (len off-raw)) (oa (svg-skip-ws off-raw 0 on)) (ob (svg-rskip-ws off-raw oa on)))
-                       (bind (ok v np) (m/parse-f64-scan off-raw oa ob)
-                         (cond
-                           ((not ok) 0.0)
-                           ((and (fx< np ob) (fx= (byte off-raw np) 37))
-                            (f64* v 0.01))
-                           (t v))))))
-                 (col-raw (prop-get-masked attrs smap 1 0 "stop-color"))
-                 (col (if (null col-raw)
-                        (sc/rgb 0 0 0)
-                        (let ((sp1 (sp/svg-parse-color col-raw)))
-                          (if (null sp1)
-                            (sc/rgb 0 0 0)
-                            (match sp1 ((sp/SvgPaintColor c) c) (_ (sc/rgb 0 0 0)))))))
-                 (op-raw (prop-get-masked attrs smap 1 0 "stop-opacity"))
-                 (op (if (null op-raw) 1.0 (parse-opacity op-raw 1.0)))
-                 (c1 (sc/color-with-alpha col op)))
-            (parse-grad-stops (cdr kids) (fx- rem 1) (cons (sc/grad-stop off c1) acc)))
+                 (col-raw (prop-lookup attrs smap t "stop-color"))
+                 (op-raw (prop-lookup attrs smap t "stop-opacity"))
+                 (black (sc/rgb 0 0 0))
+                 (c1 (sc/color-with-alpha (if (null col-raw) black (color-or col-raw black))
+                                          (if (null op-raw) 1.0 (parse-opacity op-raw)))))
+            (parse-grad-stops (cdr kids) (fx- rem 1)
+                              (cons (sc/grad-stop (gradcoord-v (grad-coord attrs "offset" 0.0)) c1) acc)))
           (parse-grad-stops (cdr kids) rem acc)))))
 
   ;; Parses a <linearGradient> or <radialGradient> XML element into a GradDef.
-  (def- parse-grad-elem ((kind sym) (attrs (list xml/XmlAttr)) (kids (list xml/XmlNode))) -> GradDef
+  (def- parse-grad-elem ((radial bool) (attrs (list xml/XmlAttr)) (kids (list xml/XmlNode))) -> GradDef
     (let* ((u-raw (attr-get attrs "gradientUnits"))
-           (has-u (not (null u-raw)))
-           (units (if (and (not (null u-raw)) (se? (sp/trim-ws u-raw) "userSpaceOnUse"))
-                    'userSpaceOnUse 'objectBoundingBox))
            (sp-raw (attr-get attrs "spreadMethod"))
-           (has-sp (not (null sp-raw)))
-           (spread (cond
-                     ((and (not (null sp-raw)) (se? (sp/trim-ws sp-raw) "reflect")) 'reflect)
-                     ((and (not (null sp-raw)) (se? (sp/trim-ws sp-raw) "repeat")) 'repeat)
-                     (t 'pad)))
            (xf-raw (attr-get attrs "gradientTransform"))
-           (has-xf (not (null xf-raw)))
-           (xform (if (not (null xf-raw)) (sp/svg-parse-transform xf-raw) (m/mat-id)))
            (hr-raw (attr-get attrs "href"))
-           (hr1 (if (null hr-raw) "" (sp/trim-ws hr-raw)))
-           (href (if (and (fx>= (len hr1) 2) (fx= (byte hr1 0) 35)) (sub hr1 1 (len hr1)) ""))
-           (stops (parse-grad-stops kids 512 nil)))
-      (if (eq kind 'linear)
-        (bind (hx1 x1 x1p) (parse-grad-coord (attr-get attrs "x1") 0.0 t)
-          (bind (hy1 y1 y1p) (parse-grad-coord (attr-get attrs "y1") 0.0 t)
-            (bind (hx2 x2 x2p) (parse-grad-coord (attr-get attrs "x2") 1.0 t)
-              (bind (hy2 y2 y2p) (parse-grad-coord (attr-get attrs "y2") 0.0 t)
-                (make-graddef 'linear has-u units has-sp spread has-xf xform
-                              hx1 x1 x1p hy1 y1 y1p hx2 x2 x2p hy2 y2 y2p
-                              nil 0.5 t nil 0.5 t nil 0.5 t stops href)))))
-        (bind (hcx cx cxp) (parse-grad-coord (attr-get attrs "cx") 0.5 t)
-          (bind (hcy cy cyp) (parse-grad-coord (attr-get attrs "cy") 0.5 t)
-            (bind (hr r rp1) (parse-grad-coord (attr-get attrs "r") 0.5 t)
-              (bind (hfx fx fxp) (parse-grad-coord (attr-get attrs "fx") cx cxp)
-                (bind (hfy fy fyp) (parse-grad-coord (attr-get attrs "fy") cy cyp)
-                  (make-graddef 'radial has-u units has-sp spread has-xf xform
-                                hcx cx cxp hcy cy cyp nil 0.0 nil nil 0.0 nil
-                                hr r rp1 hfx fx fxp hfy fy fyp stops href)))))))))
+           (href (if (null hr-raw) "" (sp/trim-ws hr-raw)))
+           (c0 (if radial 0.5 0.0)))
+      (make-graddef
+        radial
+        (cond ((null u-raw) nil) ((se? (sp/trim-ws u-raw) "userSpaceOnUse") 'userSpaceOnUse) (t 'objectBoundingBox))
+        (if (null sp-raw) nil
+          (let ((v (sp/trim-ws sp-raw))) (cond ((se? v "reflect") 'reflect) ((se? v "repeat") 'repeat) (t 'pad))))
+        (if (null xf-raw) nil (sp/svg-parse-transform xf-raw))
+        (grad-coord attrs (if radial "cx" "x1") c0) (grad-coord attrs (if radial "cy" "y1") c0)
+        (grad-coord attrs "x2" 1.0) (grad-coord attrs "y2" 0.0) (grad-coord attrs "r" 0.5)
+        (grad-coord attrs "fx" 0.0) (grad-coord attrs "fy" 0.0)
+        (parse-grad-stops kids 512 nil)
+        (if (and (fx>= (len href) 2) (fx= (byte href 0) 35)) (sub href 1 (len href)) ""))))
 
   ;; Collects gradient definitions across the XML tree in O(1) Wasm32 stack using an explicit worklist stk.
-  ;; Skips local-name and xml-attrs on all elements whose raw tag is shorter than 14 bytes (99% of SVG elements).
-  (def- collect-defs-work ((nodes (list xml/XmlNode)) (depth i64) (stk (list (pair (list xml/XmlNode) i64)))
-                           (max-d i64) (max-n i64) (acc (map str GradDef)) (cnt i64)) -> (values (map str GradDef) i64)
+  ;; Skips name matching and xml-attrs on all elements whose raw tag is shorter than 14 bytes (99% of SVG elements).
+  (def- collect-defs ((nodes (list xml/XmlNode)) (depth i64) (stk (list (pair (list xml/XmlNode) i64)))
+                      (max-d i64) (max-n i64) (acc (map str GradDef)) (cnt i64)) -> (map str GradDef)
     (cond
-      ((fx>= cnt max-n) (values acc cnt))
+      ((fx>= cnt max-n) acc)
       ((or (null nodes) (fx> depth max-d))
-       (if (null stk)
-         (values acc cnt)
-         (let ((top (car stk)))
-           (collect-defs-work (car top) (cdr top) (cdr stk) max-d max-n acc cnt))))
+       (if (null stk) acc (collect-defs (car (car stk)) (cdr (car stk)) (cdr stk) max-d max-n acc cnt)))
+      ((not (eq (xml/xml-kind (car nodes)) 'element)) (collect-defs (cdr nodes) depth stk max-d max-n acc cnt))
       (t
-       (let ((nd (car nodes))
-             (rest (cdr nodes)))
-         (if (not (eq (xml/xml-kind nd) 'element))
-           (collect-defs-work rest depth stk max-d max-n acc cnt)
-           (let* ((nm (raw-node-tag nd))
-                  (n0 (len nm))
-                  (kids (xml/xml-children nd))
-                  (gkind
-                    (if (fx< n0 14)
-                      0
-                      (let* ((c (if (fx= n0 14) -1 (bytes-find-byte nm 0 58)))
-                             (s (if (fx>= c 0) (fx+ c 1) 0))
-                             (n (fx- n0 s)))
-                        (cond
-                          ((not (fx= n 14)) 0)
-                          ((and (fx= (byte nm s) 108) (string-eq-at nm s "linearGradient")) 1)
-                          ((and (fx= (byte nm s) 114) (string-eq-at nm s "radialGradient")) 2)
-                          (t 0))))))
-             (cond
-               ((fx> gkind 0)
-                (let* ((attrs (xml/xml-attrs nd))
-                       (id (attr-get attrs "id")))
-                  (cond
-                    ((null id)
-                     (collect-defs-work rest depth stk max-d max-n acc cnt))
-                    ((fx> (len id) 0)
-                     (collect-defs-work rest depth stk max-d max-n
-                                        (put acc id (parse-grad-elem (if (fx= gkind 1) 'linear 'radial) attrs kids))
-                                        (fx+ cnt 1)))
-                    (t (collect-defs-work rest depth stk max-d max-n acc cnt)))))
-               ((null kids)
-                (collect-defs-work rest depth stk max-d max-n acc cnt))
-               (t
-                (let ((stk1 (if (null rest) stk (cons (cons rest depth) stk))))
-                  (collect-defs-work kids (fx+ depth 1) stk1 max-d max-n acc cnt))))))))))
+       (let* ((nd (car nodes))
+              (rest (cdr nodes))
+              (nm (raw-node-tag nd))
+              (long (fx>= (len nm) 14))
+              (radial (and long (tag-eq? nm "radialGradient")))
+              (kids (xml/xml-children nd)))
+         (cond
+           ((or radial (and long (tag-eq? nm "linearGradient")))
+            (let* ((attrs (xml/xml-attrs nd)) (id (attr-get attrs "id")))
+              (if (or (null id) (fx= (len id) 0))
+                (collect-defs rest depth stk max-d max-n acc cnt)
+                (collect-defs rest depth stk max-d max-n (put acc id (parse-grad-elem radial attrs kids)) (fx+ cnt 1)))))
+           ((null kids) (collect-defs rest depth stk max-d max-n acc cnt))
+           (t (collect-defs kids (fx+ depth 1) (if (null rest) stk (cons (cons rest depth) stk)) max-d max-n acc cnt)))))))
 
-  ;; Collects gradient definitions across the XML tree with depth and max-defs limits.
-  (def- collect-defs-list ((nodes (list xml/XmlNode)) (depth i64) (max-d i64) (max-n i64)
-                           (acc (map str GradDef)) (cnt i64)) -> (values (map str GradDef) i64)
-    (collect-defs-work nodes depth nil max-d max-n acc cnt))
+  ;; The first specified coordinate of c and p, or p when neither is.
+  (def- coord-or ((c GradCoord) (p GradCoord)) -> GradCoord (if (gradcoord-set c) c p))
 
   ;; Merges child GradDef c with inherited parent template p per SVG gradient href inheritance.
   ;; Cross-kind href inherits units, spreadMethod, gradientTransform, and stops only, never geometry.
   (def- merge-grad-parent ((c GradDef) (p GradDef)) -> GradDef
-    (let* ((same (eq (graddef-kind c) (graddef-kind p)))
-           (is-rad (eq (graddef-kind c) 'radial))
-           (hx1 (or (graddef-has-x1 c) (and same (graddef-has-x1 p))))
-           (x1 (cond ((graddef-has-x1 c) (graddef-x1 c)) (same (graddef-x1 p)) (t (graddef-x1 c))))
-           (x1p (cond ((graddef-has-x1 c) (graddef-x1-pct c)) (same (graddef-x1-pct p)) (t (graddef-x1-pct c))))
-           (hy1 (or (graddef-has-y1 c) (and same (graddef-has-y1 p))))
-           (y1 (cond ((graddef-has-y1 c) (graddef-y1 c)) (same (graddef-y1 p)) (t (graddef-y1 c))))
-           (y1p (cond ((graddef-has-y1 c) (graddef-y1-pct c)) (same (graddef-y1-pct p)) (t (graddef-y1-pct c))))
-           (hx2 (or (graddef-has-x2 c) (and same (graddef-has-x2 p))))
-           (x2 (cond ((graddef-has-x2 c) (graddef-x2 c)) (same (graddef-x2 p)) (t (graddef-x2 c))))
-           (x2p (cond ((graddef-has-x2 c) (graddef-x2-pct c)) (same (graddef-x2-pct p)) (t (graddef-x2-pct c))))
-           (hy2 (or (graddef-has-y2 c) (and same (graddef-has-y2 p))))
-           (y2 (cond ((graddef-has-y2 c) (graddef-y2 c)) (same (graddef-y2 p)) (t (graddef-y2 c))))
-           (y2p (cond ((graddef-has-y2 c) (graddef-y2-pct c)) (same (graddef-y2-pct p)) (t (graddef-y2-pct c))))
-           (hr (or (graddef-has-r c) (and same (graddef-has-r p))))
-           (r (cond ((graddef-has-r c) (graddef-r c)) (same (graddef-r p)) (t (graddef-r c))))
-           (rp1 (cond ((graddef-has-r c) (graddef-r-pct c)) (same (graddef-r-pct p)) (t (graddef-r-pct c))))
-           (hfx (or (graddef-has-fx c) (and same (graddef-has-fx p))))
-           (fx (cond ((graddef-has-fx c) (graddef-fx c)) ((and same (graddef-has-fx p)) (graddef-fx p)) (is-rad x1) (t (graddef-fx c))))
-           (fxp (cond ((graddef-has-fx c) (graddef-fx-pct c)) ((and same (graddef-has-fx p)) (graddef-fx-pct p)) (is-rad x1p) (t (graddef-fx-pct c))))
-           (hfy (or (graddef-has-fy c) (and same (graddef-has-fy p))))
-           (fy (cond ((graddef-has-fy c) (graddef-fy c)) ((and same (graddef-has-fy p)) (graddef-fy p)) (is-rad y1) (t (graddef-fy c))))
-           (fyp (cond ((graddef-has-fy c) (graddef-fy-pct c)) ((and same (graddef-has-fy p)) (graddef-fy-pct p)) (is-rad y1p) (t (graddef-fy-pct c)))))
+    (let ((g (if (eq (graddef-radial c) (graddef-radial p)) p c)))
       (make-graddef
-        (graddef-kind c)
-        (or (graddef-has-units c) (graddef-has-units p))
-        (if (graddef-has-units c) (graddef-units c) (graddef-units p))
-        (or (graddef-has-spread c) (graddef-has-spread p))
-        (if (graddef-has-spread c) (graddef-spread c) (graddef-spread p))
-        (or (graddef-has-xform c) (graddef-has-xform p))
-        (if (graddef-has-xform c) (graddef-xform c) (graddef-xform p))
-        hx1 x1 x1p hy1 y1 y1p hx2 x2 x2p hy2 y2 y2p hr r rp1 hfx fx fxp hfy fy fyp
-        (if (not (null (graddef-stops c))) (graddef-stops c) (graddef-stops p))
+        (graddef-radial c)
+        (or (graddef-units c) (graddef-units p))
+        (or (graddef-spread c) (graddef-spread p))
+        (or (graddef-xform c) (graddef-xform p))
+        (coord-or (graddef-x1 c) (graddef-x1 g))
+        (coord-or (graddef-y1 c) (graddef-y1 g))
+        (coord-or (graddef-x2 c) (graddef-x2 g))
+        (coord-or (graddef-y2 c) (graddef-y2 g))
+        (coord-or (graddef-r c) (graddef-r g))
+        (coord-or (graddef-fx c) (graddef-fx g))
+        (coord-or (graddef-fy c) (graddef-fy g))
+        (if (null (graddef-stops c)) (graddef-stops p) (graddef-stops c))
         "")))
 
   ;; Resolves full gradient inheritance chain along href with visited cycle guard (max 16 hops).
@@ -362,11 +278,8 @@
         (precompute-grads-loop (cdr keys) raw rdefs1 luts1))))
 
   ;; Resolves one coordinate value in userSpaceOnUse or objectBoundingBox units.
-  (def- eval-grad-val ((v f64) (is-pct bool) (obb bool) (ref-span f64)) -> f64
-    (cond
-      (obb v)
-      (is-pct (f64* v ref-span))
-      (t v)))
+  (def- eval-coord ((c GradCoord) (obb bool) (ref-span f64)) -> f64
+    (if (and (gradcoord-pct c) (not obb)) (f64* (gradcoord-v c) ref-span) (gradcoord-v c)))
 
   ;; Builds a canvas-space raster Paint from a precomputed gradient LUT, element CTM, local Bounds, and opacity.
   (def- resolve-grad-paint ((defs (map str GradDef)) (luts (map str i64-vec)) (id str) (ctm m/Matrix)
@@ -374,39 +287,29 @@
     (if (or (not (has defs id)) (not (has luts id)))
       nil
       (let* ((g (get defs id))
-             (obb (eq (graddef-units g) 'objectBoundingBox))
-             (bw (if (rp/bounds-valid b) (f64- (rp/bounds-max-x b) (rp/bounds-min-x b)) 0.0))
-             (bh (if (rp/bounds-valid b) (f64- (rp/bounds-max-y b) (rp/bounds-min-y b)) 0.0)))
-        (if (and obb (or (m/f64-le bw 0.0) (m/f64-le bh 0.0)))
+             (obb (not (eq (graddef-units g) 'userSpaceOnUse)))
+             (bx0 (rp/bounds-min-x b)) (by0 (rp/bounds-min-y b))
+             (bw (f64- (rp/bounds-max-x b) bx0)) (bh (f64- (rp/bounds-max-y b) by0)))
+        (if (and obb (or (not (rp/bounds-valid b)) (m/f64-le bw 0.0) (m/f64-le bh 0.0)))
           nil
           (let* ((lut (sc/grad-lut-scale-alpha (get luts id) op))
+                 (spread (or (graddef-spread g) 'pad))
                  (base-mat (if obb
-                             (m/make-matrix bw 0.0 0.0 bh (rp/bounds-min-x b) (rp/bounds-min-y b))
+                             (m/make-matrix bw 0.0 0.0 bh bx0 by0)
                              (m/mat-id)))
-                 (gmat (m/mat-mul ctm (m/mat-mul base-mat (graddef-xform g)))))
-            (if (eq (graddef-kind g) 'linear)
-              (let* ((lx1 (eval-grad-val (graddef-x1 g) (graddef-x1-pct g) obb vb-w))
-                     (ly1 (eval-grad-val (graddef-y1 g) (graddef-y1-pct g) obb vb-h))
-                     (lx2 (eval-grad-val (graddef-x2 g) (graddef-x2-pct g) obb vb-w))
-                     (ly2 (eval-grad-val (graddef-y2 g) (graddef-y2-pct g) obb vb-h)))
-                (sc/paint-linear-lut
-                  (m/mat-apply-x gmat lx1 ly1) (m/mat-apply-y gmat lx1 ly1)
-                  (m/mat-apply-x gmat lx2 ly2) (m/mat-apply-y gmat lx2 ly2)
-                  lut (graddef-spread g)))
-              (let* ((ref-d (f64* 0.7071067811865476 (m/f64-hypot vb-w vb-h)))
-                     (lcx (eval-grad-val (graddef-x1 g) (graddef-x1-pct g) obb vb-w))
-                     (lcy (eval-grad-val (graddef-y1 g) (graddef-y1-pct g) obb vb-h))
-                     (lr (eval-grad-val (graddef-r g) (graddef-r-pct g) obb ref-d))
-                     (lfx (if (graddef-has-fx g)
-                            (eval-grad-val (graddef-fx g) (graddef-fx-pct g) obb vb-w) lcx))
-                     (lfy (if (graddef-has-fy g)
-                            (eval-grad-val (graddef-fy g) (graddef-fy-pct g) obb vb-h) lcy))
-                     (cx (m/mat-apply-x gmat lcx lcy))
-                     (cy (m/mat-apply-y gmat lcx lcy))
-                     (fx (m/mat-apply-x gmat lfx lfy))
-                     (fy (m/mat-apply-y gmat lfx lfy))
-                     (r-scaled (f64* lr (m/mat-max-scale gmat))))
-                (sc/paint-radial-lut cx cy r-scaled fx fy lut (graddef-spread g)))))))))
+                 (gmat (m/mat-mul ctm (m/mat-mul base-mat (or (graddef-xform g) (m/mat-id)))))
+                 (radial (graddef-radial g))
+                 (lx1 (eval-coord (graddef-x1 g) obb vb-w))
+                 (ly1 (eval-coord (graddef-y1 g) obb vb-h))
+                 (lx2 (eval-coord (if radial (coord-or (graddef-fx g) (graddef-x1 g)) (graddef-x2 g)) obb vb-w))
+                 (ly2 (eval-coord (if radial (coord-or (graddef-fy g) (graddef-y1 g)) (graddef-y2 g)) obb vb-h))
+                 (ax (m/mat-apply-x gmat lx1 ly1)) (ay (m/mat-apply-y gmat lx1 ly1))
+                 (bx (m/mat-apply-x gmat lx2 ly2)) (by (m/mat-apply-y gmat lx2 ly2)))
+            (if radial
+              (sc/paint-radial-lut ax ay
+                (f64* (eval-coord (graddef-r g) obb (f64* 0.7071067811865476 (m/f64-hypot vb-w vb-h))) (m/mat-max-scale gmat))
+                bx by lut spread)
+              (sc/paint-linear-lut ax ay bx by lut spread)))))))
 
   ;; Inherited SVG presentation style state.
   (struct SvgStyle
@@ -493,6 +396,10 @@
     (let ((hit (not (fx= (fxand mask (fxshl 1 bit)) 0))))
       (if (or hit (not (null smap))) (prop-lookup attrs smap hit key) nil)))
 
+  ;; Maps a trimmed keyword attribute value to s1 or s2 when it matches k1 or k2 case-insensitively, else to other.
+  (def- kw-sym ((raw str) (k1 str) (s1 sym) (k2 str) (s2 sym) (other sym)) -> sym
+    (cond ((ci-trim-eq? raw k1) s1) ((ci-trim-eq? raw k2) s2) (t other)))
+
   ;; Resolves inherited SvgStyle against element presentation attributes and inline style="..." using precomputed mask.
   (def- inherit-style-masked ((parent SvgStyle) (attrs (list xml/XmlAttr)) (vb-ref f64) (mask i64)) -> SvgStyle
     (if (fx= (fxand mask 262143) 0)
@@ -500,43 +407,31 @@
       (let* ((st-raw (if (not (fx= (fxand mask 131072) 0)) (attr-get attrs "style") nil))
              (smap (if (null st-raw) nil (sp/svg-parse-style-attr st-raw)))
              (c-raw (prop-get-masked attrs smap mask 0 "color"))
-             (col (if (null c-raw) (svgstyle-color parent)
-                    (let ((cp (sp/svg-parse-color c-raw)))
-                      (if (null cp) (svgstyle-color parent)
-                        (match cp ((sp/SvgPaintColor c) c) (_ (svgstyle-color parent)))))))
+             (pc (svgstyle-color parent))
+             (col (if (null c-raw) pc (color-or c-raw pc)))
              (f-raw (prop-get-masked attrs smap mask 1 "fill"))
-             (fill (if (null f-raw) (svgstyle-fill parent)
-                     (let ((fp (sp/svg-parse-color f-raw))) (if (null fp) (svgstyle-fill parent) fp))))
+             (pf (svgstyle-fill parent))
+             (fill (if (null f-raw) pf (paint-or f-raw pf)))
              (fr-raw (prop-get-masked attrs smap mask 2 "fill-rule"))
-             (fr (cond ((null fr-raw) (svgstyle-fill-rule parent))
-                       ((ci-trim-eq? fr-raw "evenodd") 'evenodd)
-                       (t 'nonzero)))
+             (fr
+               (cond
+                 ((null fr-raw) (svgstyle-fill-rule parent))
+                 ((ci-trim-eq? fr-raw "evenodd") 'evenodd)
+                 (t 'nonzero)))
              (fo-raw (prop-get-masked attrs smap mask 3 "fill-opacity"))
-             (fo (if (null fo-raw) (svgstyle-fill-opacity parent)
-                   (parse-opacity fo-raw 1.0)))
+             (fo (if (null fo-raw) (svgstyle-fill-opacity parent) (parse-opacity fo-raw)))
              (s-raw (prop-get-masked attrs smap mask 4 "stroke"))
-             (stroke (if (null s-raw) (svgstyle-stroke parent)
-                       (let ((stp (sp/svg-parse-color s-raw))) (if (null stp) (svgstyle-stroke parent) stp))))
+             (ps (svgstyle-stroke parent))
+             (stroke (if (null s-raw) ps (paint-or s-raw ps)))
              (sw-raw (prop-get-masked attrs smap mask 5 "stroke-width"))
-             (sw (if (null sw-raw) (svgstyle-stroke-width parent)
-                   (m/f64-max 0.0 (sp/svg-parse-length sw-raw vb-ref (svgstyle-stroke-width parent)))))
+             (pw (svgstyle-stroke-width parent))
+             (sw (if (null sw-raw) pw (m/f64-max 0.0 (sp/svg-parse-length sw-raw vb-ref pw))))
              (sc-raw (prop-get-masked attrs smap mask 6 "stroke-linecap"))
-             (scap
-               (cond
-                 ((null sc-raw) (svgstyle-stroke-cap parent))
-                 ((ci-trim-eq? sc-raw "round") 'round)
-                 ((ci-trim-eq? sc-raw "square") 'square)
-                 (t 'butt)))
+             (scap (if (null sc-raw) (svgstyle-stroke-cap parent) (kw-sym sc-raw "round" 'round "square" 'square 'butt)))
              (sj-raw (prop-get-masked attrs smap mask 7 "stroke-linejoin"))
-             (sjoin
-               (cond
-                 ((null sj-raw) (svgstyle-stroke-join parent))
-                 ((ci-trim-eq? sj-raw "round") 'round)
-                 ((ci-trim-eq? sj-raw "bevel") 'bevel)
-                 (t 'miter)))
+             (sjoin (if (null sj-raw) (svgstyle-stroke-join parent) (kw-sym sj-raw "round" 'round "bevel" 'bevel 'miter)))
              (sm-raw (prop-get-masked attrs smap mask 8 "stroke-miterlimit"))
-             (sm (if (null sm-raw) (svgstyle-stroke-miter parent)
-                   (m/f64-max 1.0 (sp/svg-parse-f64-default sm-raw 4.0))))
+             (sm (if (null sm-raw) (svgstyle-stroke-miter parent) (m/f64-max 1.0 (sp/svg-parse-f64-default sm-raw 4.0))))
              (da-raw (prop-get-masked attrs smap mask 9 "stroke-dasharray"))
              (dash (cond ((null da-raw) (svgstyle-stroke-dash parent))
                          ((ci-trim-eq? da-raw "none") nil)
@@ -544,32 +439,21 @@
              (do-raw (prop-get-masked attrs smap mask 10 "stroke-dashoffset"))
              (doff (if (null do-raw) (svgstyle-stroke-doff parent) (sp/svg-parse-length do-raw vb-ref 0.0)))
              (so-raw (prop-get-masked attrs smap mask 11 "stroke-opacity"))
-             (so (if (null so-raw) (svgstyle-stroke-opacity parent)
-                   (parse-opacity so-raw 1.0)))
+             (so (if (null so-raw) (svgstyle-stroke-opacity parent) (parse-opacity so-raw)))
              (op-raw (prop-get-masked attrs smap mask 12 "opacity"))
-             (op (if (null op-raw) (svgstyle-opacity parent)
-                   (f64* (svgstyle-opacity parent) (parse-opacity op-raw 1.0))))
+             (po (svgstyle-opacity parent))
+             (op (if (null op-raw) po (f64* po (parse-opacity op-raw))))
              (fs-raw (prop-get-masked attrs smap mask 13 "font-size"))
-             (fs (if (null fs-raw) (svgstyle-font-size parent)
-                   (m/f64-max 0.1 (sp/svg-parse-length fs-raw (svgstyle-font-size parent) (svgstyle-font-size parent)))))
+             (pfs (svgstyle-font-size parent))
+             (fs (if (null fs-raw) pfs (m/f64-max 0.1 (sp/svg-parse-length fs-raw pfs pfs))))
              (ta-raw (prop-get-masked attrs smap mask 14 "text-anchor"))
-             (ta
-               (cond
-                 ((null ta-raw) (svgstyle-text-anchor parent))
-                 ((ci-trim-eq? ta-raw "middle") 'middle)
-                 ((ci-trim-eq? ta-raw "end") 'end)
-                 (t 'start)))
+             (ta (if (null ta-raw) (svgstyle-text-anchor parent) (kw-sym ta-raw "middle" 'middle "end" 'end 'start)))
              (vis-raw (prop-get-masked attrs smap mask 15 "visibility"))
              (vis (if (null vis-raw) (svgstyle-visible parent)
                     (not (or (ci-trim-eq? vis-raw "hidden") (ci-trim-eq? vis-raw "collapse")))))
              (disp-raw (prop-get-masked attrs smap mask 16 "display"))
-             (dnone (or (svgstyle-display-none parent)
-                        (and (not (null disp-raw)) (ci-trim-eq? disp-raw "none")))))
+             (dnone (or (svgstyle-display-none parent) (and (not (null disp-raw)) (ci-trim-eq? disp-raw "none")))))
         (make-svgstyle fill fr fo stroke sw scap sjoin sm dash doff so op col fs ta vis dnone))))
-
-  ;; Resolves inherited SvgStyle against element presentation attributes and inline style="..." declarations.
-  (def- inherit-style ((parent SvgStyle) (attrs (list xml/XmlAttr)) (vb-ref f64)) -> SvgStyle
-    (inherit-style-masked parent attrs vb-ref (style-attr-mask attrs 0)))
 
   ;; Shared immutable document rendering context passed across the SVG tree walk.
   (struct SvgCtx
@@ -636,11 +520,11 @@
                             (st SvgStyle) (allow-fill bool) (may-have-arc bool)) -> (list sc/FillOp)
     (if (or (not (svgstyle-visible st)) (svgstyle-display-none st) (not (m/mat-finite? ctm)))
       ops
-      (let* ((f-op (f64* (svgstyle-opacity st) (svgstyle-fill-opacity st)))
-             (f-paint (if allow-fill (resolve-paint ctx (svgstyle-fill st) st f-op ctm local-path) nil))
-             (s-op (f64* (svgstyle-opacity st) (svgstyle-stroke-opacity st)))
-             (s-paint (if (f64> (svgstyle-stroke-width st) 0.0)
-                        (resolve-paint ctx (svgstyle-stroke st) st s-op ctm local-path) nil)))
+      (let* ((op (svgstyle-opacity st))
+             (sw (svgstyle-stroke-width st))
+             (f-paint (if allow-fill (resolve-paint ctx (svgstyle-fill st) st (f64* op (svgstyle-fill-opacity st)) ctm local-path) nil))
+             (s-paint (if (f64> sw 0.0)
+                        (resolve-paint ctx (svgstyle-stroke st) st (f64* op (svgstyle-stroke-opacity st)) ctm local-path) nil)))
         (if (and (null f-paint) (null s-paint))
           ops
           (let* ((rlim (svgctx-rlim ctx))
@@ -655,38 +539,23 @@
                      (match (rp/path-flatten-edges xformed 0.15 rlim)
                        ((res/Err _) ops)
                        ((res/Ok ed) (cons (sc/make-fillop ed (svgstyle-fill-rule st) f-paint clip) ops))))))
-            (cond
-              ((null s-paint) ops1)
-              (is-id
-               (let ((ss (rs/stroke-style (svgstyle-stroke-width st)
+            (if (null s-paint)
+              ops1
+              (let* ((uni (or is-id (uniform-ctm? ctm)))
+                     (k (if (or is-id (not uni)) 1.0 (m/f64-hypot (m/matrix-a ctm) (m/matrix-b ctm))))
+                     (dash (svgstyle-stroke-dash st))
+                     (ss (rs/stroke-style (f64* sw k)
                                           (svgstyle-stroke-cap st) (svgstyle-stroke-join st)
                                           (svgstyle-stroke-miter st)
-                                          (svgstyle-stroke-dash st) (svgstyle-stroke-doff st))))
-                 (match (rs/stroke-path-edges xformed ss rlim)
-                   ((res/Err _) ops1)
-                   ((res/Ok ed) (cons (sc/make-fillop ed 'nonzero s-paint clip) ops1)))))
-              ((uniform-ctm? ctm)
-               (let* ((sc-f (m/f64-hypot (m/matrix-a ctm) (m/matrix-b ctm)))
-                      (dash0 (svgstyle-stroke-dash st))
-                      (ss (rs/stroke-style (f64* (svgstyle-stroke-width st) sc-f)
-                                           (svgstyle-stroke-cap st) (svgstyle-stroke-join st)
-                                           (svgstyle-stroke-miter st)
-                                           (if (null dash0) nil (scale-dashes dash0 sc-f nil))
-                                           (f64* (svgstyle-stroke-doff st) sc-f))))
-                 (match (rs/stroke-path-edges xformed ss rlim)
-                   ((res/Err _) ops1)
-                   ((res/Ok ed) (cons (sc/make-fillop ed 'nonzero s-paint clip) ops1)))))
-              (t
-               (let ((ss (rs/stroke-style (svgstyle-stroke-width st)
-                                          (svgstyle-stroke-cap st) (svgstyle-stroke-join st)
-                                          (svgstyle-stroke-miter st)
-                                          (svgstyle-stroke-dash st) (svgstyle-stroke-doff st))))
-                 (match (rs/stroke-path local-path ss rlim)
-                   ((res/Err _) ops1)
-                   ((res/Ok spath)
-                    (match (rp/path-flatten-edges (rp/path-transform spath ctm) 0.15 rlim)
-                      ((res/Err _) ops1)
-                      ((res/Ok ed) (cons (sc/make-fillop ed 'nonzero s-paint clip) ops1)))))))))))))
+                                          (if (f64= k 1.0) dash (scale-dashes dash k nil))
+                                          (f64* (svgstyle-stroke-doff st) k))))
+                (match (if uni
+                         (rs/stroke-path-edges xformed ss rlim)
+                         (match (rs/stroke-path local-path ss rlim)
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok spath) (rp/path-flatten-edges (rp/path-transform spath ctm) 0.15 rlim))))
+                  ((res/Err _) ops1)
+                  ((res/Ok ed) (cons (sc/make-fillop ed 'nonzero s-paint clip) ops1))))))))))
 
   ;; Looks up an SVG length attribute by local name: absent is returned when missing, 0.0 when present but invalid.
   (def- attr-len ((attrs (list xml/XmlAttr)) (key str) (ref f64) (absent f64)) -> f64
@@ -707,33 +576,20 @@
         (rp/path-rect (rp/path-empty) x y w h)
         (rp/path-rounded-rect (rp/path-empty) x y w h rx1 ry1))))
 
-  ;; Appends direct and nested text content of a <text>/<tspan> subtree directly into sb in O(n) single-pass memory.
-  ;; Collects text and nested <tspan> content in O(1) call stack using an explicit worklist of node lists.
-  (def- collect-text-work ((work (list (list xml/XmlNode))) (sb !strbuf)) -> !strbuf
+  ;; Appends direct and nested text content of <text>/<tspan> node lists into sb in one O(n) pass and O(1) call stack.
+  (def- collect-text ((work (list (list xml/XmlNode))) (sb !strbuf)) -> str
     (if (null work)
-      sb
+      (strbuf-to-str sb)
       (let ((nodes (car work))
             (rest-w (cdr work)))
         (if (null nodes)
-          (collect-text-work rest-w sb)
+          (collect-text rest-w sb)
           (let* ((nd (car nodes))
                  (k (xml/xml-kind nd))
                  (rem-w (if (null (cdr nodes)) rest-w (cons (cdr nodes) rest-w))))
-            (cond
-              ((or (eq k 'text) (eq k 'cdata))
-               (collect-text-work rem-w (strbuf-push-str! sb (node-body nd))))
-              ((eq k 'element)
-               (let ((kids (xml/xml-children nd)))
-                 (collect-text-work (if (null kids) rem-w (cons kids rem-w)) sb)))
-              (t (collect-text-work rem-w sb))))))))
-
-  ;; Appends direct and nested text content of a <text>/<tspan> node list into sb in O(1) call stack.
-  (def- collect-text-into ((nodes (list xml/XmlNode)) (sb !strbuf)) -> !strbuf
-    (collect-text-work (list nodes) sb))
-
-  ;; Concatenates direct and nested text content of a <text>/<tspan> node.
-  (def- collect-text ((nodes (list xml/XmlNode)) (sb !strbuf)) -> str
-    (strbuf-to-str (collect-text-into nodes sb)))
+            (if (or (eq k 'text) (eq k 'cdata))
+              (collect-text rem-w (strbuf-push-str! sb (node-body nd)))
+              (collect-text (cons (xml/xml-children nd) rem-w) sb)))))))
 
   ;; Extracts text content of a <text> element, bypassing strbuf allocation for the common single-text-child case.
   (def- extract-text ((nodes (list xml/XmlNode))) -> str
@@ -742,7 +598,7 @@
       ((and (null (cdr nodes))
             (let ((k (xml/xml-kind (car nodes)))) (or (eq k 'text) (eq k 'cdata))))
        (node-body (car nodes)))
-      (t (collect-text nodes (strbuf-new 32)))))
+      (t (collect-text (list nodes) (strbuf-new 32)))))
 
   ;; Collects FillOps for a <text> element using ctx's optional TrueType font (no-op when font is nil).
   (def- collect-text-ops ((ctx SvgCtx) (ops (list sc/FillOp)) (attrs (list xml/XmlAttr)) (kids (list xml/XmlNode))
@@ -804,45 +660,31 @@
   ;; Collects FillOps for one non-container SVG leaf element (tk in 1..8) onto reversed accumulator ops.
   (def- collect-leaf-ops ((ctx SvgCtx) (ops (list sc/FillOp)) (tk i64) (attrs (list xml/XmlAttr)) (kids (list xml/XmlNode))
                           (ctm1 m/Matrix) (st SvgStyle)) -> (list sc/FillOp)
-    (let ((vb-w (svgctx-vb-w ctx)) (vb-h (svgctx-vb-h ctx)) (vb-ref (svgctx-vb-ref ctx)))
+    (let ((vb-w (svgctx-vb-w ctx)) (vb-h (svgctx-vb-h ctx)) (max-segs (svglimits-max-segments (svgctx-lim ctx)))
+          (p0 (rp/path-empty)))
       (case tk
         (1
          (let ((da (attr-get attrs "d")))
            (if (null da)
              ops
-             (match (sp/svg-parse-path-d da (svglimits-max-segments (svgctx-lim ctx)))
+             (match (sp/svg-parse-path-d da max-segs)
                ((res/Err _) ops)
                ((res/Ok p) (collect-shape-ops ctx ops p ctm1 st t t))))))
-        (2 (collect-shape-ops ctx ops (build-rect-path attrs vb-w vb-h) ctm1 st t nil))
-        (3 (collect-shape-ops ctx ops
-                              (rp/path-circle (rp/path-empty)
-                                              (attr-len attrs "cx" vb-w 0.0)
-                                              (attr-len attrs "cy" vb-h 0.0)
-                                              (attr-len attrs "r" vb-ref 0.0))
-                              ctm1 st t nil))
-        (4 (collect-shape-ops ctx ops
-                              (rp/path-ellipse (rp/path-empty)
-                                               (attr-len attrs "cx" vb-w 0.0)
-                                               (attr-len attrs "cy" vb-h 0.0)
-                                               (attr-len attrs "rx" vb-w 0.0)
-                                               (attr-len attrs "ry" vb-h 0.0))
-                              ctm1 st t nil))
-        (5 (collect-shape-ops ctx ops
-                              (rp/path-line (rp/path-empty)
-                                            (attr-len attrs "x1" vb-w 0.0)
-                                            (attr-len attrs "y1" vb-h 0.0)
-                                            (attr-len attrs "x2" vb-w 0.0)
-                                            (attr-len attrs "y2" vb-h 0.0))
-                              ctm1 st nil nil))
-        (6
-         (let* ((pa (attr-get attrs "points"))
-                (pts (if (null pa) nil (sp/svg-parse-points pa (svglimits-max-segments (svgctx-lim ctx))))))
-           (collect-shape-ops ctx ops (rp/path-polyline (rp/path-empty) pts) ctm1 st t nil)))
-        (7
-         (let* ((pa (attr-get attrs "points"))
-                (pts (if (null pa) nil (sp/svg-parse-points pa (svglimits-max-segments (svgctx-lim ctx))))))
-           (collect-shape-ops ctx ops (rp/path-polygon (rp/path-empty) pts) ctm1 st t nil)))
-        (t (collect-text-ops ctx ops attrs kids ctm1 st)))))
+        (8 (collect-text-ops ctx ops attrs kids ctm1 st))
+        (t
+         (collect-shape-ops
+           ctx ops
+           (case tk
+             (2 (build-rect-path attrs vb-w vb-h))
+             (3 (rp/path-circle p0 (attr-len attrs "cx" vb-w 0.0) (attr-len attrs "cy" vb-h 0.0)
+                                (attr-len attrs "r" (svgctx-vb-ref ctx) 0.0)))
+             (4 (rp/path-ellipse p0 (attr-len attrs "cx" vb-w 0.0) (attr-len attrs "cy" vb-h 0.0)
+                                 (attr-len attrs "rx" vb-w 0.0) (attr-len attrs "ry" vb-h 0.0)))
+             (5 (rp/path-line p0 (attr-len attrs "x1" vb-w 0.0) (attr-len attrs "y1" vb-h 0.0)
+                              (attr-len attrs "x2" vb-w 0.0) (attr-len attrs "y2" vb-h 0.0)))
+             (t (let* ((pa (attr-get attrs "points")) (pts (if (null pa) nil (sp/svg-parse-points pa max-segs))))
+                  (if (fx= tk 6) (rp/path-polyline p0 pts) (rp/path-polygon p0 pts)))))
+           ctm1 st (not (fx= tk 5)) nil)))))
 
   ;; Counts newly prepended FillOps in ops1 before tail ops0 and sums their edge counts (packed as n | edges << 16).
   (def- count-new-ops ((ops1 (list sc/FillOp)) (ops0 (list sc/FillOp)) (n i64) (e i64)) -> i64
@@ -860,45 +702,35 @@
         (if (null ops) px (sc/px32-fill-ops px (svgctx-w ctx) (svgctx-h ctx) (reverse ops)))
         (let ((fr (car stk)))
           (render-loop! ctx px ops nops nedges (renderframe-nodes fr) (renderframe-ctm fr) (renderframe-st fr) (renderframe-depth fr) (cdr stk))))
-      (let ((nd (car nodes))
-            (rest (cdr nodes)))
-        (if (not (eq (xml/xml-kind nd) 'element))
+      (let* ((nd (car nodes))
+             (rest (cdr nodes))
+             (tk (if (eq (xml/xml-kind nd) 'element) (let ((nm (raw-node-tag nd))) (classify-tag-at nm 0 (len nm))) 0)))
+        (if (or (fx= tk 0) (and (fx= tk 8) (null (svgctx-font ctx))))
           (render-loop! ctx px ops nops nedges rest ctm st depth stk)
-          (let* ((nm (raw-node-tag nd))
-                 (tk (classify-tag-at nm 0 (len nm))))
-            (if (or (fx= tk 0) (and (fx= tk 8) (null (svgctx-font ctx))))
-              (render-loop! ctx px ops nops nedges rest ctm st depth stk)
-              (let* ((attrs (xml/xml-attrs nd))
-                     (kids (xml/xml-children nd))
-                     (mask (style-attr-mask attrs 0))
-                     (st1 (inherit-style-masked st attrs (svgctx-vb-ref ctx) mask))
-                     (xf-a (if (not (fx= (fxand mask 262144) 0)) (attr-get attrs "transform") nil))
-                     (ctm1 (if (null xf-a)
-                             ctm
-                             (let ((prod (m/mat-mul ctm (sp/svg-parse-transform xf-a))))
-                               (if (m/mat-finite? prod) prod ctm)))))
-                (cond
-                  ((svgstyle-display-none st1)
-                   (render-loop! ctx px ops nops nedges rest ctm st depth stk))
-                  ((fx< tk 9)
-                   (let* ((ops1 (collect-leaf-ops ctx ops tk attrs kids ctm1 st1))
-                          (pk (count-new-ops ops1 ops 0 0))
-                          (n1 (fx+ nops (fxand pk 65535)))
-                          (e1 (fx+ nedges (fxshr pk 16))))
-                     (if (or (fx>= n1 64) (fx>= e1 32768))
-                       (render-loop! ctx (sc/px32-fill-ops px (svgctx-w ctx) (svgctx-h ctx) (reverse ops1))
-                                     nil 0 0 rest ctm st depth stk)
-                       (render-loop! ctx px ops1 n1 e1 rest ctm st depth stk))))
-                  ((null kids)
-                   (render-loop! ctx px ops nops nedges rest ctm st depth stk))
-                  (t
-                   (let ((stk1 (if (null rest) stk (cons (make-renderframe rest ctm st depth) stk))))
-                     (render-loop! ctx px ops nops nedges kids ctm1 st1 (fx+ depth 1) stk1)))))))))))
-
-  ;; Renders a sibling list of XML nodes into affine packed RGBA !i32-vec px in O(1) call stack.
-  (def- render-children! ((ctx SvgCtx) (px !i32-vec) (nodes (list xml/XmlNode)) (ctm m/Matrix)
-                          (st SvgStyle) (depth i64)) -> !i32-vec
-    (render-loop! ctx px nil 0 0 nodes ctm st depth nil))
+          (let* ((attrs (xml/xml-attrs nd))
+                 (kids (xml/xml-children nd))
+                 (mask (style-attr-mask attrs 0))
+                 (st1 (inherit-style-masked st attrs (svgctx-vb-ref ctx) mask))
+                 (xf-a (if (not (fx= (fxand mask 262144) 0)) (attr-get attrs "transform") nil))
+                 (ctm1 (if (null xf-a)
+                         ctm
+                         (let ((prod (m/mat-mul ctm (sp/svg-parse-transform xf-a))))
+                           (if (m/mat-finite? prod) prod ctm)))))
+            (cond
+              ((or (svgstyle-display-none st1) (and (fx= tk 9) (null kids)))
+               (render-loop! ctx px ops nops nedges rest ctm st depth stk))
+              ((fx< tk 9)
+               (let* ((ops1 (collect-leaf-ops ctx ops tk attrs kids ctm1 st1))
+                      (pk (count-new-ops ops1 ops 0 0))
+                      (n1 (fx+ nops (fxand pk 65535)))
+                      (e1 (fx+ nedges (fxshr pk 16))))
+                 (if (or (fx>= n1 64) (fx>= e1 32768))
+                   (render-loop! ctx (sc/px32-fill-ops px (svgctx-w ctx) (svgctx-h ctx) (reverse ops1))
+                                 nil 0 0 rest ctm st depth stk)
+                   (render-loop! ctx px ops1 n1 e1 rest ctm st depth stk))))
+              (t
+               (let ((stk1 (if (null rest) stk (cons (make-renderframe rest ctm st depth) stk))))
+                 (render-loop! ctx px ops nops nedges kids ctm1 st1 (fx+ depth 1) stk1)))))))))
 
   ;; Resolved root SVG viewport dimensions and root transform matrix.
   (struct SvgViewport
@@ -907,6 +739,10 @@
     (vbw f64)
     (vbh f64)
     (mat m/Matrix))
+
+  ;; Offset of the view box within extra space ex: none for keyword lo, all of it for keyword hi, else centered.
+  (def- align-shift ((par str) (lo str) (hi str) (ex f64)) -> f64
+    (cond ((fx>= (string-find par lo 0) 0) 0.0) ((fx>= (string-find par hi 0) 0) ex) (t (f64* 0.5 ex))))
 
   ;; Computes viewport transform mapping viewBox [vbx, vby, vbw, vbh] into [0, out-w] x [0, out-h] per preserveAspectRatio.
   (def- viewbox-matrix ((out-w f64) (out-h f64) (vbx f64) (vby f64) (vbw f64) (vbh f64)
@@ -920,20 +756,14 @@
                (sc (if slice (m/f64-max sx0 sy0) (m/f64-min sx0 sy0)))
                (ex-x (f64- out-w (f64* vbw sc)))
                (ex-y (f64- out-h (f64* vbh sc)))
-               (tx (cond
-                     ((fx>= (string-find par "xMin" 0) 0) 0.0)
-                     ((fx>= (string-find par "xMax" 0) 0) ex-x)
-                     (t (f64* 0.5 ex-x))))
-               (ty (cond
-                     ((fx>= (string-find par "YMin" 0) 0) 0.0)
-                     ((fx>= (string-find par "YMax" 0) 0) ex-y)
-                     (t (f64* 0.5 ex-y)))))
+               (tx (align-shift par "xMin" "xMax" ex-x))
+               (ty (align-shift par "YMin" "YMax" ex-y)))
           (m/mat-mul (m/mat-translate tx ty)
                      (m/mat-mul (m/mat-scale sc sc) (m/mat-translate (f64- 0.0 vbx) (f64- 0.0 vby))))))))
 
   ;; Parses root <svg> dimensions, viewBox, and viewport matrix, validating all sizes against lim.
   (def- resolve-svg-viewport ((attrs (list xml/XmlAttr)) (req-w i64) (req-h i64) (lim SvgLimits))
-    -> (res/Result SvgViewport str)
+    -> (values (? SvgViewport) str)
     (let* ((vb-raw (attr-get attrs "viewBox"))
            (vb-nums (if (null vb-raw) nil (sp/svg-parse-number-list vb-raw 4)))
            (has-vb (fx= (length vb-nums) 4))
@@ -944,16 +774,18 @@
       (if (and has-vb (or (m/f64-le vbw 0.0) (m/f64-le vbh 0.0)
                           (not (m/f64-finite? vbx)) (not (m/f64-finite? vby))
                           (not (m/f64-finite? vbw)) (not (m/f64-finite? vbh))))
-        (res/Err "svg: invalid viewBox dimensions")
+        (values nil "svg: invalid viewBox dimensions")
         (let* ((wa (attr-get attrs "width"))
                (ha (attr-get attrs "height"))
-               (aw (if (null wa) (if has-vb vbw 300.0) (sp/svg-parse-length wa (if has-vb vbw 300.0) 300.0)))
-               (ah (if (null ha) (if has-vb vbh 150.0) (sp/svg-parse-length ha (if has-vb vbh 150.0) 150.0)))
+               (dw (if has-vb vbw 300.0))
+               (dh (if has-vb vbh 150.0))
+               (aw (if (null wa) dw (sp/svg-parse-length wa dw 300.0)))
+               (ah (if (null ha) dh (sp/svg-parse-length ha dh 150.0)))
                (ow (if (fx> req-w 0) req-w (m/safe-ceil-i64 aw 0 1000000)))
                (oh (if (fx> req-h 0) req-h (m/safe-ceil-i64 ah 0 1000000)))
                (rlim (to-raster-limits lim)))
           (match (rp/raster-check-canvas-dims ow oh rlim)
-            ((res/Err e) (res/Err (cat "svg: " e)))
+            ((res/Err e) (values nil (cat "svg: " e)))
             ((res/Ok _)
              (let* ((eff-vbw (if has-vb vbw (f64 ow)))
                     (eff-vbh (if has-vb vbh (f64 oh)))
@@ -963,8 +795,8 @@
                            (m/mat-scale (f64/ (f64 ow) (m/f64-max 1.0e-6 aw))
                                         (f64/ (f64 oh) (m/f64-max 1.0e-6 ah))))))
                (if (not (m/mat-finite? mat))
-                 (res/Err "svg: non-finite viewport transform")
-                 (res/Ok (make-svgviewport ow oh eff-vbw eff-vbh mat))))))))))
+                 (values nil "svg: non-finite viewport transform")
+                 (values (make-svgviewport ow oh eff-vbw eff-vbh mat) "")))))))))
 
   ;; Clamps any SvgLimits (including raw make-svglimits) to hard security ceilings.
   (def- clamp-svg-limits ((lim SvgLimits)) -> SvgLimits
@@ -990,30 +822,32 @@
           (match (xml/xml-parse-opts xml-str xopts)
             ((res/Err e) (res/Err (cat "svg: " e)))
             ((res/Ok doc)
-             (let ((root (xml/xmldoc-root doc)))
-               (if (not (and (eq (xml/xml-kind root) 'element) (se? (node-tag root) "svg")))
-                 (res/Err "svg: root element must be <svg>")
-                 (let ((attrs (xml/xml-attrs root))
-                       (kids (xml/xml-children root)))
-                   (match (resolve-svg-viewport attrs width height lim)
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok vp)
-                      (let* ((ow (svgviewport-w vp)) (oh (svgviewport-h vp))
-                             (vbw (svgviewport-vbw vp)) (vbh (svgviewport-vbh vp))
-                             (vmat (svgviewport-mat vp))
-                             (rlim (to-raster-limits lim)))
-                        (bind (raw-defs _) (collect-defs-list kids 0 (svglimits-max-depth lim)
-                                                              (svglimits-max-defs lim) (make-map) 0)
+              (let ((root (xml/xmldoc-root doc)))
+                (if (not (and (eq (xml/xml-kind root) 'element) (tag-eq? (raw-node-tag root) "svg")))
+                  (res/Err "svg: root element must be <svg>")
+                  (let ((attrs (xml/xml-attrs root))
+                        (kids (xml/xml-children root)))
+                    (bind (vp err) (resolve-svg-viewport attrs width height lim)
+                      (if (null vp)
+                        (res/Err err)
+                        (let* ((ow (svgviewport-w vp))
+                               (oh (svgviewport-h vp))
+                               (vbw (svgviewport-vbw vp))
+                               (vbh (svgviewport-vbh vp))
+                               (vmat (svgviewport-mat vp))
+                               (rlim (to-raster-limits lim))
+                               (raw-defs (collect-defs kids 0 nil (svglimits-max-depth lim) (svglimits-max-defs lim)
+                                                       (make-map) 0)))
                           (bind (defs luts) (if (fx= (len raw-defs) 0)
                                               (values raw-defs (make-map))
                                               (precompute-grads-loop (map-keys raw-defs) raw-defs (make-map) (make-map)))
                             (let* ((clip (sc/clip-full ow oh))
                                    (vb-ref (f64* 0.7071067811865476 (m/f64-hypot vbw vbh)))
                                    (ctx (make-svgctx ow oh clip vbw vbh vb-ref defs luts lim rlim font))
-                                   (root-st (inherit-style (default-style) attrs vb-ref))
+                                   (root-st (inherit-style-masked (default-style) attrs vb-ref (style-attr-mask attrs 0)))
                                    ((px !i32-vec) (i32-vec-make (fx* ow oh) 0))
-                                   ((px1 !i32-vec) (render-children! ctx px kids vmat root-st 1)))
-                              (res/Ok (r/make-canvas-u8 ow oh (sc/px32-to-u8vec px1) rlim)))))))))))))))))
+                                   ((px1 !i32-vec) (render-loop! ctx px nil 0 0 kids vmat root-st 1 nil)))
+                              (res/Ok (r/make-canvas-u8 ow oh (sc/px32-to-u8vec px1) rlim))))))))))))))))
 
   ;; Parses and renders an SVG document string using default SvgLimits and automatic dimensions.
   (def- svg-render ((xml-str str)) -> (res/Result r/Canvas str)

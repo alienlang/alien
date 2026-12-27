@@ -142,50 +142,14 @@
 
   ;; Parses the indirect object at offset off, which must be object num.
   (def- parse-at ((d Doc) (num i64) (off i64)) -> po/Obj
-    (let* ((s (doc-src d)) (n (len s)))
-      (if (or (fx< off 0) (fx>= off n)) (perr "pdf: object offset out of range")
-        (bind ((hn i64) (p i64)) (obj-header s off n)
-          (if (not (fx= hn num)) (perr (cat "pdf: object " (str num) " not found at offset " (str off)))
-            (bind ((o po/Obj) (q i64)) (po/parse-value s p n 0 (doc-limits d))
-              (match o
-                ((po/PDict kv) (let ((k (po/skip-ws s q n)))
-                                 (if (kw-at? s k n "stream") (make-stream d kv (stream-start s k n)) o)))
-                ((po/POp w) (if (se? w "endobj") (po/PNull) (perr "pdf: unexpected keyword in object")))
-                (_ o))))))))
+    (bind ((o po/Obj) (stm bool) (k i64)) (head-at d num off)
+      (if stm (let ((s (doc-src d))) (make-stream d (kv-of o) (stream-start s k (len s)))) o)))
 
-  ;; Loads an indirect object by number through the cross-reference data (PNull for free or unknown objects, PErr on failure).
-  (def load ((d Doc) (num i64)) -> po/Obj
-    (let ((e (get (doc-xref d) num)))
-      (if (null e) (get-or (doc-objstm d) num (po/PNull))
-        (match e
-          ((XFree) (po/PNull))
-          ((XAt off _) (parse-at d num off))
-          ((XIn _ _) (get-or (doc-objstm d) num (po/PNull)))))))
+  ;; The object number of a reference, or -1 for any other object.
+  (def- ref-num ((o po/Obj)) -> i64 (match o ((po/PRef n _) n) (_ -1)))
 
-  ;; Follows references until a direct object (at most 32 links); PErr on a longer chain or failed load.
-  (def resolve ((d Doc) (o po/Obj)) -> po/Obj (resolve-n d o 0))
-
-  ;; Reference-chain loop of resolve.
-  (def- resolve-n ((d Doc) (o po/Obj) (k i64)) -> po/Obj
-    (match o
-      ((po/PRef num _) (if (fx> k 32) (perr "pdf: reference chain too long") (resolve-n d (load d num) (fx+ k 1))))
-      (_ o)))
-
-  ;; Like resolve, but a stream object yields only its dictionary (as a PDict) with no extent search and no data copy, for callers that just read keys (an XObject's /Subtype on every Do).
-  (def resolve-dict ((d Doc) (o po/Obj)) -> po/Obj (rdict-n d o 0))
-
-  ;; Reference-chain loop of resolve-dict.
-  (def- rdict-n ((d Doc) (o po/Obj) (k i64)) -> po/Obj
-    (match o
-      ((po/PRef num _) (if (fx> k 32) (perr "pdf: reference chain too long") (rdict-n d (load-head d num) (fx+ k 1))))
-      ((po/PStream kv _) (po/PDict kv))
-      (_ o)))
-
-  ;; load without stream bodies: an indirect stream object comes back as its dictionary.
-  (def- load-head ((d Doc) (num i64)) -> po/Obj
-    (match (get (doc-xref d) num)
-      ((XAt off _) (bind ((o po/Obj) (_stm bool) (_e i64)) (head-at d num off) o))
-      (_ (load d num))))
+  ;; The entries of a dictionary or stream object (nil for any other).
+  (def- kv-of ((o po/Obj)) -> (list (pair str po/Obj)) (match o ((po/PDict kv) kv) ((po/PStream kv _) kv) (_ nil)))
 
   ;; The value of object num at offset off without its stream body, whether "stream" follows a dictionary value, and the offset just past the value (and the keyword probe). PErr when the header does not match.
   (def- head-at ((d Doc) (num i64) (off i64)) -> (values po/Obj bool i64)
@@ -194,11 +158,33 @@
         (bind ((hn i64) (p i64)) (obj-header s off n)
           (if (not (fx= hn num)) (values (perr (cat "pdf: object " (str num) " not found at offset " (str off))) nil p)
             (bind ((o po/Obj) (q i64)) (po/parse-value s p n 0 (doc-limits d))
-              (let ((k (po/skip-ws s q n)))
-                (match o
-                  ((po/PDict _) (values o (kw-at? s k n "stream") k))
-                  ((po/POp w) (values (if (se? w "endobj") (po/PNull) (perr "pdf: unexpected keyword in object")) nil k))
-                  (_ (values o nil k))))))))))
+              (match o
+                ((po/PDict _) (let ((k (po/skip-ws s q n))) (values o (kw-at? s k n "stream") k)))
+                ((po/POp w) (values (if (se? w "endobj") (po/PNull) (perr "pdf: unexpected keyword in object")) nil q))
+                (_ (values o nil q)))))))))
+
+  ;; Loads an indirect object by number through the cross-reference data (PNull for free or unknown objects, PErr on failure).
+  (def load ((d Doc) (num i64)) -> po/Obj (load-as d num nil))
+
+  ;; load; with head? an indirect stream object comes back as its dictionary, with no extent search and no data copy.
+  (def- load-as ((d Doc) (num i64) (head? bool)) -> po/Obj
+    (match (get (doc-xref d) num)
+      ((XFree) (po/PNull))
+      ((XAt off _) (if head? (bind ((o po/Obj) (_stm bool) (_e i64)) (head-at d num off) o) (parse-at d num off)))
+      (_ (get-or (doc-objstm d) num (po/PNull)))))
+
+  ;; Follows references until a direct object (at most 32 links); PErr on a longer chain or failed load.
+  (def resolve ((d Doc) (o po/Obj)) -> po/Obj (resolve-n d o 0 nil))
+
+  ;; Like resolve, but a stream object yields only its dictionary (as a PDict) with no extent search and no data copy, for callers that just read keys (an XObject's /Subtype on every Do).
+  (def resolve-dict ((d Doc) (o po/Obj)) -> po/Obj (resolve-n d o 0 t))
+
+  ;; Reference-chain loop of resolve and resolve-dict (head?).
+  (def- resolve-n ((d Doc) (o po/Obj) (k i64) (head? bool)) -> po/Obj
+    (match o
+      ((po/PRef num _) (if (fx> k 32) (perr "pdf: reference chain too long") (resolve-n d (load-as d num head?) (fx+ k 1) head?)))
+      ((po/PStream kv _) (if head? (po/PDict kv) o))
+      (_ o)))
 
   ;; Resolves a dictionary value by key (PNull when absent).
   (def dict-res ((d Doc) (o po/Obj) (key str)) -> po/Obj (resolve d (po/dict-get-or-null o key)))
@@ -226,21 +212,21 @@
 
   ;; The (filter . parms) steps of a stream dictionary; resolves at most 17 steps (one past the 16-filter cap) via resolve-dict so crafted /Filter or /DecodeParms arrays referencing large streams cannot amplify memory.
   (def- filter-steps ((d Doc) (o po/Obj)) -> (list (pair str po/Obj))
-    (let* ((f (resolve-dict d (po/dict-get-or-null o "Filter")))
-           (p (resolve-dict d (po/dict-get-or-null o "DecodeParms"))))
+    (let ((f (resolve-dict d (po/dict-get-or-null o "Filter")))
+          (p (resolve-dict d (po/dict-get-or-null o "DecodeParms"))))
       (match f
-        ((po/PName nm) (list (cons nm (match p ((po/PArr xs) (if (fx> (len xs) 0) (resolve-deep d (at xs 0)) (po/PNull))) (_ (resolve-deep d p))))))
+        ((po/PName nm) (list (cons nm (step-parm d p 0))))
         ((po/PArr xs) (steps-loop d xs p 0 nil))
         (_ nil))))
+
+  ;; Resolved parameter dictionary of step i: element i of an array, or a lone dictionary for the first step.
+  (def- step-parm ((d Doc) (p po/Obj) (i i64)) -> po/Obj
+    (resolve-deep d (match p ((po/PArr ps) (if (fx< i (len ps)) (at ps i) (po/PNull))) (_ (if (fx= i 0) p (po/PNull))))))
 
   ;; Pairs each filter name in xs (capped at 17 entries) with its resolved parameter dictionary.
   (def- steps-loop ((d Doc) (xs (vec po/Obj)) (p po/Obj) (i i64) (acc (list (pair str po/Obj)))) -> (list (pair str po/Obj))
     (if (or (fx>= i (len xs)) (fx>= i 17)) (reverse acc)
-      (let* ((fnm (po/obj-name (resolve-dict d (at xs i))))
-             (parm (match p
-                     ((po/PArr ps) (if (fx< i (len ps)) (resolve-deep d (at ps i)) (po/PNull)))
-                     (_ (if (fx= i 0) (resolve-deep d p) (po/PNull))))))
-        (steps-loop d xs p (fx+ i 1) (cons (cons fnm parm) acc)))))
+      (steps-loop d xs p (fx+ i 1) (cons (cons (po/obj-name (resolve-dict d (at xs i))) (step-parm d p i)) acc))))
 
   ;; Decodes the data of a stream object (references allowed) through its filter chain within the per-stream cap.
   (def stream-data ((d Doc) (o po/Obj)) -> (r/Result str str)
@@ -248,9 +234,9 @@
 
   ;; Decodes a stream bounded by the smaller of the document's per-stream cap and cap.
   (def- stream-data-cost-cap ((d Doc) (o po/Obj) (cap i64)) -> (values (r/Result str str) i64)
-    (let* ((ms (po/limits-max-stream (doc-limits d))) (eff (if (fx< cap ms) cap ms)))
-      (match (resolve d o)
-        ((po/PStream kv raw) (pf/decode-chain-cost raw (filter-steps d (po/PStream kv raw)) eff))
+    (let ((ms (po/limits-max-stream (doc-limits d))) (so (resolve d o)))
+      (match so
+        ((po/PStream _ raw) (pf/decode-chain-cost raw (filter-steps d so) (if (fx< cap ms) cap ms)))
         ((po/PErr m) (values (r/Err m) 0))
         (_ (values (r/Err "pdf: not a stream") 0)))))
 
@@ -258,18 +244,9 @@
   (def stream-data-cost ((d Doc) (o po/Obj)) -> (values (r/Result str str) i64)
     (stream-data-cost-cap d o (po/limits-max-stream (doc-limits d))))
 
-  ;; Decodes a stream up to (not including) a trailing image codec; returns the bytes and the codec name ("" when fully decoded).
-  (def- stream-data-image ((d Doc) (o po/Obj)) -> (r/Result (pair str str) str)
-    (match (resolve d o)
-      ((po/PStream kv raw)
-       (let* ((steps (filter-steps d (po/PStream kv raw)))
-              (last (if (null steps) "" (pf/canonical-filter (car (car (reverse steps))))))
-              (img (and (not (null steps)) (pf/image-filter? last))))
-         (match (pf/decode-chain raw (if img (reverse (cdr (reverse steps))) steps) (po/limits-max-stream (doc-limits d)))
-           ((r/Ok b) (r/Ok (cons b (if img last ""))))
-           ((r/Err e) (r/Err e)))))
-      ((po/PErr m) (r/Err m))
-      (_ (r/Err "pdf: not a stream"))))
+  ;; The trailing image codec of a filter chain, or "".
+  (def- steps-codec ((steps (list (pair str po/Obj)))) -> str
+    (if (null steps) "" (let ((l (pf/canonical-filter (car (car (reverse steps)))))) (if (pf/image-filter? l) l ""))))
 
   ;; Cross-reference tables
 
@@ -304,21 +281,19 @@
   (struct Section (entries (map i64 XRef)) (trailer po/Obj) (prev i64) (decoded i64) (xstm i64))
 
   ;; Parses a classic "xref" section at offset p (just after the keyword); a /XRefStm entry is merged under it, unless a newer section already read that stream (done): its entries are then all merged already.
-  (def- classic-section ((d Doc) (p i64) (done (map i64 bool))) -> (r/Result Section str)
+  (def- classic-section ((d Doc) (p i64) (done (map i64 bool))) -> (values (? Section) str)
     (let* ((s (doc-src d)) (n (len s)) (lim (doc-limits d)))
       (bind ((m (map i64 XRef)) (tp i64)) (table-subsections s p n (map) 0 lim)
         (cond
-          ((fx= tp -2) (r/Err "pdf: too many cross-reference entries"))
-          ((fx< tp 0) (r/Err "pdf: malformed cross-reference table"))
+          ((fx= tp -2) (values nil "pdf: too many cross-reference entries"))
+          ((fx< tp 0) (values nil "pdf: malformed cross-reference table"))
           (t (bind ((tr po/Obj) (q i64)) (po/parse-value s tp n 0 lim)
                (match tr
-                 ((po/PDict _) (let ((xs (po/dict-int tr "XRefStm" -1)) (prev (po/dict-int tr "Prev" -1)))
-                                 (if (or (fx< xs 0) (has done xs)) (r/Ok (make-section m tr prev 0 -1))
-                                   (bind ((res (r/Result Section str)) (w i64)) (stream-section d xs)
-                                     (match res
-                                       ((r/Ok sec) (r/Ok (make-section (overlay (section-entries sec) m) tr prev w xs)))
-                                       ((r/Err _) (r/Ok (make-section m tr prev w xs))))))))
-                 (_ (r/Err "pdf: missing or malformed trailer dictionary")))))))))
+                 ((po/PDict _)
+                  (let* ((x (po/dict-int tr "XRefStm" -1)) (xs (if (or (fx< x 0) (has done x)) -1 x)))
+                    (bind ((sec (? Section)) (_e str) (w i64)) (if (fx< xs 0) (values nil "" 0) (stream-section d xs))
+                      (values (make-section (if (null sec) m (overlay (section-entries sec) m)) tr (po/dict-int tr "Prev" -1) w xs) ""))))
+                 (_ (values nil "pdf: missing or malformed trailer dictionary")))))))))
 
   ;; Hybrid merge: entries of the cross-reference stream replace the classic table's free entries.
   (def- overlay ((stm (map i64 XRef)) (classic (map i64 XRef))) -> (map i64 XRef)
@@ -363,48 +338,42 @@
           ((or (fx< (po/obj-int (at idx (fx+ i 1)) -1) 0) (fx< (po/obj-int (at idx i) -1) 0)) -1)
           (t (index-total idx (fx+ i 2) (fx+ acc (po/obj-int (at idx (fx+ i 1)) 0))))))
 
-  ;; Integer elements of an array (-1 for anything that is not an integer-valued number below 1e15).
-  (def- int-vec ((o po/Obj)) -> (vec i64)
-    (match o ((po/PArr xs) (apply vec (iv-loop xs 0 nil))) (_ (vec))))
+  ;; Field width i of a three-element /W array, or -1 when it is not an integer in 0..8.
+  (def- field-w ((w po/Obj) (i i64)) -> i64
+    (match w ((po/PArr xs) (let ((v (if (fx= (len xs) 3) (po/obj-int (at xs i) -1) -1))) (if (fx> v 8) -1 v))) (_ -1)))
 
-  ;; Collects array integers.
-  (def- iv-loop ((xs (vec po/Obj)) (i i64) (acc (list i64))) -> (list i64)
-    (if (fx>= i (len xs)) (reverse acc) (iv-loop xs (fx+ i 1) (cons (po/obj-int (at xs i) -1) acc))))
-
-  ;; Parses a cross-reference stream object at offset off; also returns its decoding work (failed decodes included), which the section chain charges to the total limit.
-  (def- stream-section ((d Doc) (off i64)) -> (values (r/Result Section str) i64)
-    (let* ((s (doc-src d)) (n (len s)) (lim (doc-limits d)))
+  ;; Parses a cross-reference stream object at offset off (nil and an error text on failure); also returns its decoding work (failed decodes included), which the section chain charges to the total limit.
+  (def- stream-section ((d Doc) (off i64)) -> (values (? Section) str i64)
+    (let* ((s (doc-src d)) (n (len s)))
       (bind ((num i64) (_p i64)) (if (and (fx>= off 0) (fx< off n)) (obj-header s off n) (values -1 0))
-        (if (fx< num 0) (values (r/Err "pdf: no cross-reference section at startxref offset") 0)
+        (if (fx< num 0) (values nil "pdf: no cross-reference section at startxref offset" 0)
           (match (parse-at d num off)
-            ((po/PStream kv raw) (xref-stream-body d (po/PStream kv raw) lim))
-            ((po/PErr m) (values (r/Err m) 0))
-            (_ (values (r/Err "pdf: cross-reference object is not a stream") 0)))))))
+            ((po/PErr m) (values nil m 0))
+            (st (match st
+                  ((po/PStream _ _) (xref-stream-body d st))
+                  (_ (values nil "pdf: cross-reference object is not a stream" 0)))))))))
 
   ;; Validates /W and /Index of a parsed xref stream and decodes its entries.
-  (def- xref-stream-body ((d Doc) (st po/Obj) (lim po/Limits)) -> (values (r/Result Section str) i64)
-    (let* ((w (int-vec (resolve d (po/dict-get-or-null st "W"))))
+  (def- xref-stream-body ((d Doc) (st po/Obj)) -> (values (? Section) str i64)
+    (let* ((lim (doc-limits d)) (w (dict-res d st "W")) (w0 (field-w w 0)) (w1 (field-w w 1)) (w2 (field-w w 2))
            (size (po/dict-int st "Size" 0))
-           (idx (match (resolve d (po/dict-get-or-null st "Index")) ((po/PArr xs) xs) (_ (vec (po/PInt 0) (po/PInt size)))))
+           (idx (match (dict-res d st "Index") ((po/PArr xs) xs) (_ (vec (po/PInt 0) (po/PInt size)))))
            (total (index-total idx 0 0)))
       (cond
-        ((not (se? (po/dict-name st "Type" "") "XRef")) (values (r/Err "pdf: cross-reference stream lacks /Type /XRef") 0))
-        ((not (fx= (len w) 3)) (values (r/Err "pdf: malformed /W in cross-reference stream") 0))
-        ((or (fx< (at w 0) 0) (fx< (at w 1) 0) (fx< (at w 2) 0) (fx> (at w 0) 8) (fx> (at w 1) 8) (fx> (at w 2) 8)
-             (fx= (fx+ (fx+ (at w 0) (at w 1)) (at w 2)) 0))
-         (values (r/Err "pdf: malformed /W in cross-reference stream") 0))
-        ((or (fx< total 0) (fx> total (po/limits-max-xref lim))) (values (r/Err "pdf: too many cross-reference entries") 0))
+        ((not (se? (po/dict-name st "Type" "") "XRef")) (values nil "pdf: cross-reference stream lacks /Type /XRef" 0))
+        ((or (fx< w0 0) (fx< w1 0) (fx< w2 0) (fx= (fx+ (fx+ w0 w1) w2) 0))
+         (values nil "pdf: malformed /W in cross-reference stream" 0))
+        ((or (fx< total 0) (fx> total (po/limits-max-xref lim))) (values nil "pdf: too many cross-reference entries" 0))
         (t (bind ((res (r/Result str str)) (cost i64)) (stream-data-cost d st)
-             (values
-               (match res
-                 ((r/Err e) (r/Err e))
-                 ((r/Ok data)
-                  (let ((w0 (at w 0)) (w1 (at w 1)) (w2 (at w 2)))
-                    (if (fx< (len data) (fx* total (fx+ (fx+ w0 w1) w2))) (r/Err "pdf: cross-reference stream data too short")
-                      (r/Ok (make-section (xs-index data idx 0 0 w0 w1 w2 (map) lim)
-                                          (po/PDict (po/kv-del (po/kv-del (match st ((po/PStream kv _) kv) (_ nil)) "Length") "Filter"))
-                                          (po/dict-int st "Prev" -1) cost -1))))))
-               cost))))))
+             (match res
+               ((r/Err e) (values nil e cost))
+               ((r/Ok data)
+                (if (fx< (len data) (fx* total (fx+ (fx+ w0 w1) w2)))
+                  (values nil "pdf: cross-reference stream data too short" cost)
+                  (values (make-section (xs-index data idx 0 0 w0 w1 w2 (map) lim)
+                                        (po/PDict (po/kv-del (po/kv-del (kv-of st) "Length") "Filter"))
+                                        (po/dict-int st "Prev" -1) cost -1)
+                          "" cost)))))))))
 
   ;; Numbers of an array as f64 values (empty for non-arrays; non-numbers become 0).
   (def num-vec ((o po/Obj)) -> (vec f64)
@@ -415,51 +384,40 @@
     (if (fx>= i (len xs)) (reverse acc) (nv-loop xs (fx+ i 1) (cons (po/obj-num (at xs i) 0.0) acc))))
 
   ;; Parses the section at offset off (classic table or xref stream); done tracks /XRefStm streams already read in O(1).
-  (def- section-at ((d Doc) (off i64) (done (map i64 bool))) -> (r/Result Section str)
+  (def- section-at ((d Doc) (off i64) (done (map i64 bool))) -> (values (? Section) str)
     (let* ((s (doc-src d)) (n (len s)) (p (if (and (fx>= off 0) (fx< off n)) (po/skip-ws s off n) n)))
-      (cond ((fx>= p n) (r/Err "pdf: startxref offset out of range"))
+      (cond ((fx>= p n) (values nil "pdf: startxref offset out of range"))
             ((kw-at? s p n "xref") (classic-section d (fx+ p 4) done))
-            (t (bind ((res (r/Result Section str)) (_w i64)) (stream-section d off) res)))))
+            (t (bind ((sec (? Section)) (err str) (_w i64)) (stream-section d off) (values sec err))))))
 
   ;; Prepends entries of xs in reverse order onto acc in O(|xs|) time without re-copying acc.
   (def- rev-onto-kv ((xs (list (pair str po/Obj))) (acc (list (pair str po/Obj)))) -> (list (pair str po/Obj))
     (if (null xs) acc (rev-onto-kv (cdr xs) (cons (car xs) acc))))
 
-  ;; Appends older trailer dictionary entries onto reversed accumulator tr-rev so newer keys precede older ones.
-  (def- push-trailer ((tr-rev (list (pair str po/Obj))) (has-tr bool) (older po/Obj))
-    -> (values (list (pair str po/Obj)) bool)
-    (match older
-      ((po/PDict kv2) (values (rev-onto-kv kv2 tr-rev) t))
-      (_ (values tr-rev has-tr))))
-
-  ;; Materializes reversed trailer accumulator into a single PDict (or PNull when no trailer dictionary was seen).
-  (def- finish-trailer ((tr-rev (list (pair str po/Obj))) (has-tr bool)) -> po/Obj
-    (if has-tr (po/PDict (reverse tr-rev)) (po/PNull)))
+  ;; The document with the merged entries m and the reversed trailer entries tr-rev.
+  (def- chain-doc ((d Doc) (m (map i64 XRef)) (tr-rev (list (pair str po/Obj)))) -> (values Doc str)
+    (values (doc-with-trailer (doc-with-xref d m) (po/PDict (reverse tr-rev))) ""))
 
   ;; Follows the /Prev chain newest first, merging entries and trailers in O(total-keys) time; offsets already seen
   ;; stop the chain in O(1) via hash sets, and so does cross-reference stream decoding past the total limit (used bytes
   ;; so far, checked first so that the last section counts too; an error when strict).
-  (def- chain ((d Doc) (off i64) (seen (map i64 bool)) (m (map i64 XRef)) (tr-rev (list (pair str po/Obj))) (has-tr bool)
-               (k i64) (strict bool) (done (map i64 bool)) (used i64)) -> (r/Result Doc str)
+  (def- chain ((d Doc) (off i64) (seen (map i64 bool)) (m (map i64 XRef)) (tr-rev (list (pair str po/Obj)))
+               (k i64) (strict bool) (done (map i64 bool)) (used i64)) -> (values Doc str)
     (cond
       ((fx> used (po/limits-max-total (doc-limits d)))
-       (if strict (r/Err "pdf: decoded cross-reference streams exceed limit")
-         (r/Ok (doc-with-trailer (doc-with-xref d m) (finish-trailer tr-rev has-tr)))))
-      ((fx< off 0) (r/Ok (doc-with-trailer (doc-with-xref d m) (finish-trailer tr-rev has-tr))))
-      ((has seen off)
-       (if strict (r/Err "pdf: cyclic /Prev chain")
-         (r/Ok (doc-with-trailer (doc-with-xref d m) (finish-trailer tr-rev has-tr)))))
-      ((fx> k 1024) (r/Err "pdf: too many cross-reference sections"))
-      (t (match (section-at (doc-with-xref d m) off done)
-           ((r/Err e) (if (or strict (fx= k 0)) (r/Err e)
-                        (r/Ok (doc-with-trailer (doc-with-xref d m) (finish-trailer tr-rev has-tr)))))
-           ((r/Ok sec)
-            (let ((m2 (fold-entries (map-keys (section-entries sec)) (section-entries sec) m (doc-limits d))))
-              (if (fx> (len m2) (po/limits-max-xref (doc-limits d))) (r/Err "pdf: too many cross-reference entries")
-                (bind ((tr2 (list (pair str po/Obj))) (has2 bool)) (push-trailer tr-rev has-tr (section-trailer sec))
-                  (chain d (section-prev sec) (put seen off t) m2 tr2 has2 (fx+ k 1) strict
-                         (if (fx< (section-xstm sec) 0) done (put done (section-xstm sec) t))
-                         (fx+ used (section-decoded sec)))))))))))
+       (if strict (values d "pdf: decoded cross-reference streams exceed limit") (chain-doc d m tr-rev)))
+      ((fx< off 0) (chain-doc d m tr-rev))
+      ((has seen off) (if strict (values d "pdf: cyclic /Prev chain") (chain-doc d m tr-rev)))
+      ((fx> k 1024) (values d "pdf: too many cross-reference sections"))
+      (t (bind ((sec (? Section)) (err str)) (section-at (doc-with-xref d m) off done)
+           (if (null sec)
+             (if (or strict (fx= k 0)) (values d err) (chain-doc d m tr-rev))
+             (let ((m2 (fold-entries (map-keys (section-entries sec)) (section-entries sec) m (doc-limits d))))
+               (if (fx> (len m2) (po/limits-max-xref (doc-limits d))) (values d "pdf: too many cross-reference entries")
+                 (chain d (section-prev sec) (put seen off t) m2 (rev-onto-kv (kv-of (section-trailer sec)) tr-rev)
+                        (fx+ k 1) strict
+                        (if (fx< (section-xstm sec) 0) done (put done (section-xstm sec) t))
+                        (fx+ used (section-decoded sec))))))))))
 
   ;; Adds a section's entries to the merged map (older sections never override newer ones).
   (def- fold-entries ((ks (list i64)) (sec (map i64 XRef)) (m (map i64 XRef)) (lim po/Limits)) -> (map i64 XRef)
@@ -525,22 +483,20 @@
       (cond
         ((not (or root catalog?)) (values best 0))
         ((not stm) (values as-root 0))
-        (t (let* ((s (doc-src d)) (q (stream-start s k (len s))) (kv (match o ((po/PDict kv) kv) (_ nil))))
+        (t (let* ((s (doc-src d)) (q (stream-start s k (len s))) (kv (kv-of o)))
              (bind ((e i64) (cost i64)) (stream-end d kv q)
                (values (cond ((or (fx< e q) (fx> (fx- e q) (po/limits-max-stream (doc-limits d)))) best) (root (po/PDict kv)) (t as-root))
                        cost)))))))
 
   ;; Rebuilds the cross-reference data by scanning the whole file.
-  (def- repair ((d Doc)) -> (r/Result Doc str)
+  (def- repair ((d Doc)) -> (values Doc str)
     (let* ((s (doc-src d))
            (m (scan-objs s 0 (len s) (map) (doc-limits d)))
            (d2 (doc-with-repaired (doc-with-xref d m) t))
            (tr (scan-trailers d2 0 (po/PNull) (repair-budget s)))
            (tr2 (if (po/dict-has? tr "Root") tr (synth-trailer d2 (map-keys m) (po/PNull) (repair-budget s)))))
-      (cond
-        ((fx= (len m) 0) (r/Err "pdf: no objects found"))
-        ((po/dict-has? tr2 "Root") (r/Ok (doc-with-trailer d2 tr2)))
-        (t (r/Err "pdf: no document catalog found")))))
+      (values (doc-with-trailer d2 tr2)
+              (cond ((fx= (len m) 0) "pdf: no objects found") ((po/dict-has? tr2 "Root") "") (t "pdf: no document catalog found")))))
 
   ;; Object streams
 
@@ -560,8 +516,7 @@
   (def- objstm-objects ((d Doc) (stm i64) (data str) (first i64) (ps (list (pair i64 i64))) (m (map i64 po/Obj))) -> (map i64 po/Obj)
     (if (or (null ps) (fx>= (len m) (po/limits-max-objects (doc-limits d)))) m
       (let* ((num (car (car ps))) (off (fx+ first (cdr (car ps)))) (e (get (doc-xref d) num))
-             (keep (if (doc-repaired d) (and (null e) (not (has m num)))
-                     (and (not (null e)) (match e ((XIn s2 _) (fx= s2 stm)) (_ nil)) (not (has m num))))))
+             (keep (and (not (has m num)) (if (doc-repaired d) (null e) (match e ((XIn s2 _) (fx= s2 stm)) (_ nil))))))
         (if (and keep (fx>= off 0) (fx< off (len data)))
           (bind ((o po/Obj) (_q i64)) (po/parse-value data off (region-end data first (cdr ps)) 0 (doc-limits d))
             (objstm-objects d stm data first (cdr ps) (match o ((po/PErr _) m) ((po/POp _) m) (_ (put m num o)))))
@@ -571,24 +526,18 @@
   (def- region-end ((data str) (first i64) (rest (list (pair i64 i64)))) -> i64
     (if (null rest) (len data) (let ((e (fx+ first (cdr (car rest))))) (if (fx> e (len data)) (len data) e))))
 
-  ;; Decodes the given object streams into the document's object map; streams that fail to decode are skipped, and decoding stops once the object streams' decoding work (failed decodes included) passes the total limit.
-  (def- load-objstms ((d Doc) (stms (list i64)) (m (map i64 po/Obj))) -> (map i64 po/Obj) (los-loop d stms m 0))
-
-  ;; Loop of load-objstms charging decoded bytes.
-  (def- los-loop ((d Doc) (stms (list i64)) (m (map i64 po/Obj)) (used i64)) -> (map i64 po/Obj)
-    (if (or (null stms) (fx> used (po/limits-max-total (doc-limits d)))) m
-      (let ((o (match (get (doc-xref d) (car stms)) ((XAt off _) (parse-at d (car stms) off)) (_ (po/PNull)))))
-        (if (not (se? (po/dict-name o "Type" "") "ObjStm")) (los-loop d (cdr stms) m used)
-          (bind ((res (r/Result str str)) (w i64))
-                (stream-data-cost-cap d o (fx- (po/limits-max-total (doc-limits d)) used))
-            (match res
-              ((r/Ok data)
-               (let ((count (po/dict-int o "N" 0)) (first (po/dict-int o "First" 0)) (dlen (len data)) (used2 (fx+ used w)))
-                 (cond
-                   ((fx> used2 (po/limits-max-total (doc-limits d))) m)
-                   ((or (fx< count 0) (fx> count 1000000) (fx< first 0) (fx> first dlen)) (los-loop d (cdr stms) m used2))
-                   (t (los-loop d (cdr stms) (objstm-objects d (car stms) data first (objstm-pairs data 0 first 0 count -1 nil) m) used2)))))
-              ((r/Err _) (los-loop d (cdr stms) m (fx+ used w)))))))))
+  ;; Decodes the given object streams into the document's object map; streams that fail to decode are skipped, and decoding stops once the object streams' decoding work used (failed decodes included) passes the total limit.
+  (def- load-objstms ((d Doc) (stms (list i64)) (m (map i64 po/Obj)) (used i64)) -> (map i64 po/Obj)
+    (let ((room (fx- (po/limits-max-total (doc-limits d)) used)))
+      (if (or (null stms) (fx< room 0)) m
+        (let ((o (match (get (doc-xref d) (car stms)) ((XAt off _) (parse-at d (car stms) off)) (_ (po/PNull)))))
+          (if (not (se? (po/dict-name o "Type" "") "ObjStm")) (load-objstms d (cdr stms) m used)
+            (bind ((res (r/Result str str)) (w i64)) (stream-data-cost-cap d o room)
+              (let ((data (match res ((r/Ok b) b) ((r/Err _) ""))) (count (po/dict-int o "N" 0)) (first (po/dict-int o "First" 0)))
+                (load-objstms d (cdr stms)
+                              (if (or (fx> w room) (fx< count 0) (fx> count 1000000) (fx< first 0) (fx> first (len data))) m
+                                (objstm-objects d (car stms) data first (objstm-pairs data 0 first 0 count -1 nil) m))
+                              (fx+ used w)))))))))
 
   ;; Object streams found by the repair scan (stream objects with /Type /ObjStm).
   (def- repaired-objstms ((d Doc) (ks (list i64)) (acc (list i64))) -> (list i64)
@@ -621,19 +570,26 @@
   (def- open-with ((s str) (lim po/Limits) (repair? bool)) -> (r/Result Doc str)
     (let ((ver (header-version s)))
       (if (fx= (len ver) 0) (r/Err "pdf: missing %PDF header")
-        (let* ((d0 (make-doc s (map) (po/PNull) (map) lim ver nil (end-index s))) (sx (find-startxref s))
-               (off (if (fx< sx 0) -1 (bind ((v i64) (_e i64)) (uint-tok s (fx+ sx 9) (len s)) v)))
-               (first (if (fx< off 0) (r/Err "pdf: startxref not found") (chain d0 off (map) (map) nil nil 0 (not repair?) (map) 0)))
-               (opened (match first
-                         ((r/Ok d) (cond ((po/dict-has? (doc-trailer d) "Root") (r/Ok d)) (repair? (repair d0)) (t (r/Err "pdf: trailer has no /Root"))))
-                         ((r/Err e) (if (or (not repair?) (se? e "pdf: too many cross-reference entries")) (r/Err e) (repair d0))))))
-          (match opened
-            ((r/Err e) (r/Err e))
-            ((r/Ok d) (match (finish-open d)
-                        ((r/Ok d2) (r/Ok d2))
-                        ((r/Err e) (if (and repair? (not (doc-repaired d)))
-                                     (match (repair d0) ((r/Ok d3) (finish-open d3)) ((r/Err _) (r/Err e)))
-                                     (r/Err e))))))))))
+        (bind ((d Doc) (err str)) (open-doc (make-doc s (map) (po/PNull) (map) lim ver nil (end-index s)) repair?)
+          (if (fx= (len err) 0) (r/Ok d) (r/Err err))))))
+
+  ;; Reads the cross-reference data and object streams of the bare document d0; the text is "" on success.
+  (def- open-doc ((d0 Doc) (repair? bool)) -> (values Doc str)
+    (let* ((s (doc-src d0)) (sx (find-startxref s))
+           (off (if (fx< sx 0) -1 (bind ((v i64) (_e i64)) (uint-tok s (fx+ sx 9) (len s)) v))))
+      (bind ((d1 Doc) (e1 str))
+            (if (fx< off 0) (values d0 "pdf: startxref not found") (chain d0 off (map) (map) nil 0 (not repair?) (map) 0))
+        (bind ((d Doc) (err str))
+              (cond
+                ((and (fx= (len e1) 0) (po/dict-has? (doc-trailer d1) "Root")) (values d1 ""))
+                ((or (not repair?) (se? e1 "pdf: too many cross-reference entries"))
+                 (values d1 (if (fx= (len e1) 0) "pdf: trailer has no /Root" e1)))
+                (t (repair d0)))
+          (if (fx> (len err) 0) (values d err)
+            (bind ((d2 Doc) (e2 str)) (finish-open d)
+              (if (or (fx= (len e2) 0) (not repair?) (doc-repaired d)) (values d2 e2)
+                (bind ((d3 Doc) (e3 str)) (repair d0)
+                  (if (fx= (len e3) 0) (finish-open d3) (values d3 e2))))))))))
 
   ;; Opens a document from its bytes under the given limits, repairing broken cross-reference data when needed.
   (def open-limited ((s str) (lim po/Limits)) -> (r/Result Doc str) (open-with s lim t))
@@ -642,16 +598,13 @@
   (def open-strict ((s str) (lim po/Limits)) -> (r/Result Doc str) (open-with s lim nil))
 
   ;; Decodes object streams, rejects encrypted files and checks that the catalog resolves to a dictionary.
-  (def- finish-open ((d Doc)) -> (r/Result Doc str)
+  (def- finish-open ((d Doc)) -> (values Doc str)
     (let* ((stms (if (doc-repaired d) (repaired-objstms d (map-keys (doc-xref d)) nil)
                    (objstm-nums (doc-xref d) (map-keys (doc-xref d)) (map))))
-           (d2 (doc-with-objstm d (load-objstms d stms (map)))))
-      (cond
-        ((po/dict-has? (doc-trailer d2) "Encrypt") (r/Err "pdf: encrypted documents are not supported"))
-        (t (match (catalog d2)
-             ((po/PDict _) (r/Ok d2))
-             ((po/PErr m) (r/Err m))
-             (_ (r/Err "pdf: document catalog is not a dictionary")))))))
+           (d2 (doc-with-objstm d (load-objstms d stms (map) 0))))
+      (values d2
+              (if (po/dict-has? (doc-trailer d2) "Encrypt") "pdf: encrypted documents are not supported"
+                (match (catalog d2) ((po/PDict _) "") ((po/PErr m) m) (_ "pdf: document catalog is not a dictionary"))))))
 
   ;; Opens a document with the default limits.
   (def open ((s str)) -> (r/Result Doc str) (open-limited s (po/default-limits)))
@@ -669,17 +622,20 @@
 
   ;; Overrides inherited attributes with the ones a node defines.
   (def- inherit ((n po/Obj) (h Inh)) -> Inh
-    (make-inh (if (po/dict-has? n "Resources") (po/dict-get-or-null n "Resources") (inh-res h))
-              (if (po/dict-has? n "MediaBox") (po/dict-get-or-null n "MediaBox") (inh-media h))
-              (if (po/dict-has? n "CropBox") (po/dict-get-or-null n "CropBox") (inh-crop h))
-              (if (po/dict-has? n "Rotate") (po/dict-get-or-null n "Rotate") (inh-rot h))))
+    (make-inh (own-or n "Resources" (inh-res h)) (own-or n "MediaBox" (inh-media h)) (own-or n "CropBox" (inh-crop h))
+              (own-or n "Rotate" (inh-rot h))))
+
+  ;; The value of key in dictionary n, or the inherited one when n has no such key.
+  (def- own-or ((n po/Obj) (key str) (inherited po/Obj)) -> po/Obj (or (po/dict-get n key) inherited))
+
+  ;; Resolved number i of an array (0 for anything else).
+  (def- num-at ((d Doc) (xs (vec po/Obj)) (i i64)) -> f64 (po/obj-num (resolve-dict d (at xs i)) 0.0))
 
   ;; A rectangle as four resolved numbers, or the fallback when it is not an array of four numbers.
   (def- rect-of ((d Doc) (o po/Obj) (fallback (vec f64))) -> (vec f64)
     (match (resolve-dict d o)
       ((po/PArr xs) (if (fx= (len xs) 4)
-                      (vec (po/obj-num (resolve-dict d (at xs 0)) 0.0) (po/obj-num (resolve-dict d (at xs 1)) 0.0)
-                           (po/obj-num (resolve-dict d (at xs 2)) 0.0) (po/obj-num (resolve-dict d (at xs 3)) 0.0))
+                      (vec (num-at d xs 0) (num-at d xs 1) (num-at d xs 2) (num-at d xs 3))
                       fallback))
       (_ fallback)))
 
@@ -692,69 +648,53 @@
   (struct Work (xs (vec po/Obj)) (idx i64) (inh Inh) (depth i64))
 
   ;; Iterative depth-first walk of the page tree (no recursion, so depth is bounded only by the limits); a node or
-  ;; /Kids array reached twice is a cycle and fails the walk (seen maps visited node refs to 1 and /Kids array refs
+  ;; /Kids array reached twice is a cycle and fails the walk with an error text (seen maps visited node refs to 1 and /Kids array refs
   ;; to 2, so repeated /Kids references fail before re-parsing the shared array).
-  (def- walk ((d Doc) (ws (list Work)) (seen (map i64 i64)) (acc (list Page)) (count i64) (steps i64)) -> (r/Result (list Page) str)
+  (def- walk ((d Doc) (ws (list Work)) (seen (map i64 i64)) (acc (list Page)) (count i64) (steps i64)) -> (values (list Page) str)
     (if (null ws)
-      (r/Ok (reverse acc))
-      (let* ((w (car ws))
-             (xs (work-xs w))
-             (idx (work-idx w)))
+      (values (reverse acc) "")
+      (let* ((w (car ws)) (xs (work-xs w)) (idx (work-idx w)) (depth (work-depth w)))
         (if (fx>= idx (len xs))
           (walk d (cdr ws) seen acc count steps)
-          (let* ((obj (at xs idx))
-                 (num (match obj ((po/PRef n _) n) (_ -1)))
-                 (ws1 (if (fx< (fx+ idx 1) (len xs))
-                        (cons (make-work xs (fx+ idx 1) (work-inh w) (work-depth w)) (cdr ws))
-                        (cdr ws)))
-                 (lim (doc-limits d)))
+          (let* ((obj (at xs idx)) (num (ref-num obj))
+                 (max-pages (po/limits-max-pages (doc-limits d))) (max-steps (fx+ (fx* 4 max-pages) 1024)))
             (cond
-              ((fx> steps (fx+ (fx* 4 (po/limits-max-pages lim)) 1024)) (r/Err "pdf: page tree too large"))
-              ((and (fx>= num 0) (has seen num)) (r/Err "pdf: page tree cycle"))
-              ((fx> (work-depth w) 256) (r/Err "pdf: page tree too deep"))
+              ((fx> steps max-steps) (values nil "pdf: page tree too large"))
+              ((and (fx>= num 0) (has seen num)) (values nil "pdf: page tree cycle"))
+              ((fx> depth 256) (values nil "pdf: page tree too deep"))
               (t
                (let ((node (resolve-dict d obj))
-                     (seen2 (if (fx>= num 0) (put seen num 1) seen)))
+                     (seen2 (if (fx>= num 0) (put seen num 1) seen))
+                     (ws1 (cons (make-work xs (fx+ idx 1) (work-inh w) depth) (cdr ws))))
                  (match node
-                   ((po/PErr m) (r/Err m))
+                   ((po/PErr m) (values nil m))
                    ((po/PDict _)
-                     (let* ((ty (po/dict-name node "Type" ""))
-                            (is-pages (se? ty "Pages"))
-                            (is-page (se? ty "Page"))
-                            (kraw (if is-page (po/PNull) (po/dict-get-or-null node "Kids")))
-                            (kref (match kraw ((po/PRef n _) n) (_ -1))))
-                       (if (and (fx>= kref 0) (or (and is-pages (has seen2 kref)) (and (not is-page) (fx= (get-or seen2 kref 0) 2))))
-                         (r/Err "pdf: page tree cycle")
-                         (let* ((kids (if is-page (po/PNull) (resolve d kraw)))
-                                (is-node (or is-pages (and (not is-page) (match kids ((po/PArr _) t) (_ nil)))))
-                                (h (inherit node (work-inh w))))
-                           (cond
-                             (is-node
-                              (cond
-                                ((and (fx>= kref 0) (has seen2 kref)) (r/Err "pdf: page tree cycle"))
-                                (t (match kids
-                                     ((po/PArr kxs)
-                                      (if (fx> (fx+ steps (len kxs)) (fx+ (fx* 4 (po/limits-max-pages lim)) 1024))
-                                        (r/Err "pdf: page tree too large")
-                                        (let ((ws2 (if (fx> (len kxs) 0)
-                                                     (cons (make-work kxs 0 h (fx+ (work-depth w) 1)) ws1)
-                                                     ws1)))
-                                          (walk d ws2 (if (fx>= kref 0) (put seen2 kref 2) seen2) acc count
-                                                (fx+ steps (len kxs))))))
-                                     (_ (walk d ws1 seen2 acc count (fx+ steps 1)))))))
-                             ((fx>= count (po/limits-max-pages lim))
-                              (r/Err "pdf: too many pages"))
-                             (t
-                              (walk d ws1 seen2 (cons (make-leaf d count num node h) acc) (fx+ count 1) (fx+ steps 1))))))))
+                    (let* ((ty (po/dict-name node "Type" "")) (is-pages (se? ty "Pages"))
+                           (kraw (if (se? ty "Page") (po/PNull) (po/dict-get-or-null node "Kids")))
+                           (kref (ref-num kraw)) (mark (if (fx>= kref 0) (get-or seen2 kref 0) 0)))
+                      (if (or (fx= mark 2) (and is-pages (fx> mark 0)))
+                        (values nil "pdf: page tree cycle")
+                        (let ((h (inherit node (work-inh w))))
+                          (match (resolve d kraw)
+                            ((po/PArr kxs)
+                             (cond
+                               ((fx> mark 0) (values nil "pdf: page tree cycle"))
+                               ((fx> (fx+ steps (len kxs)) max-steps) (values nil "pdf: page tree too large"))
+                               (t (walk d (cons (make-work kxs 0 h (fx+ depth 1)) ws1) (if (fx>= kref 0) (put seen2 kref 2) seen2)
+                                        acc count (fx+ steps (len kxs))))))
+                            (_
+                             (cond
+                               (is-pages (walk d ws1 seen2 acc count (fx+ steps 1)))
+                               ((fx>= count max-pages) (values nil "pdf: too many pages"))
+                               (t (walk d ws1 seen2 (cons (make-leaf d count num node h) acc) (fx+ count 1) (fx+ steps 1))))))))))
                    (_ (walk d ws1 seen2 acc count (fx+ steps 1))))))))))))
 
   ;; All pages in document order.
   (def pages ((d Doc)) -> (r/Result (vec Page) str)
-    (let ((root (po/dict-get-or-null (catalog d) "Pages")))
-      (match (walk d (list (make-work (vec root) 0 (make-inh (po/PNull) (po/PNull) (po/PNull) (po/PNull)) 0))
-                   (map) nil 0 0)
-        ((r/Ok ps) (r/Ok (apply vec ps)))
-        ((r/Err e) (r/Err e)))))
+    (let ((none (po/PNull)))
+      (bind ((ps (list Page)) (err str))
+            (walk d (list (make-work (vec (po/dict-get-or-null (catalog d) "Pages")) 0 (make-inh none none none none) 0)) (map) nil 0 0)
+        (if (fx= (len err) 0) (r/Ok (apply vec ps)) (r/Err err)))))
 
   ;; Number of pages.
   (def page-count ((d Doc)) -> (r/Result i64 str)
@@ -767,17 +707,9 @@
   (def- pi-loop ((ps (vec Page)) (num i64) (i i64)) -> i64
     (cond ((fx>= i (len ps)) -1) ((fx= (page-num (at ps i)) num) i) (t (pi-loop ps num (fx+ i 1)))))
 
-  ;; Builds an O(P) object-number -> first-page-index map preserving pi-loop's first-match semantics.
-  (def- page-index-map-loop ((ps (vec Page)) (i i64) (m (map i64 i64))) -> (map i64 i64)
-    (if (fx>= i (len ps))
-      m
-      (let ((num (page-num (at ps i))))
-        (page-index-map-loop ps (fx+ i 1)
-          (if (not (has m num)) (put m num i) m)))))
-
-  ;; Returns an object-number -> page-index lookup map for ps.
-  (def- page-index-map ((ps (vec Page))) -> (map i64 i64)
-    (page-index-map-loop ps 0 (map)))
+  ;; Adds the object numbers of pages 0..i to map m from the last page back, so the first page with a number wins.
+  (def- page-index-map ((ps (vec Page)) (i i64) (m (map i64 i64))) -> (map i64 i64)
+    (if (fx< i 0) m (page-index-map ps (fx- i 1) (put m (page-num (at ps i)) i))))
 
   ;; Lazy page-object-number lookup state over ps: scans ps linearly while accumulating scan steps, and builds an
   ;; O(1) first-match map once cumulative scan work reaches 32 * |ps| so early-page lookups stay O(1) per page while
@@ -792,7 +724,7 @@
     (cond
       ((pageidx-has-map pi) (values (get-or (pageidx-pmap pi) num -1) pi))
       ((fx>= (pageidx-work pi) (fx* 32 (len ps)))
-       (let ((pm (page-index-map ps)))
+       (let ((pm (page-index-map ps (fx- (len ps) 1) (map))))
          (values (get-or pm num -1) (make-pageidx ps pm t (pageidx-work pi)))))
       (t
        (let* ((idx (page-index-of ps num))
@@ -809,17 +741,18 @@
   (def page-contents-cost ((d Doc) (p Page) (room i64)) -> (values (r/Result str str) i64)
     (let* ((cc (content-cap (doc-limits d))) (eff (if (fx< room cc) room cc)))
       (match (dict-res d (page-dict p) "Contents")
-        ((po/PStream kv raw)
-         (bind ((res (r/Result str str)) (w i64)) (stream-data-cost-cap d (po/PStream kv raw) eff)
-           (match res
-             ((r/Err e)
-              (if (and (se? e "pdf: decoded stream exceeds limit") (fx< eff (po/limits-max-stream (doc-limits d))))
-                (values (r/Err "pdf: decoded content exceeds limit") w)
-                (values (r/Err e) w)))
-             (_ (values res w)))))
         ((po/PArr xs) (contents-join d xs 0 (strbuf-new 4096) 0 room 0))
         ((po/PErr m) (values (r/Err m) 0))
-        (_ (values (r/Ok "") 0)))))
+        (so (match so
+              ((po/PStream _ _)
+               (bind ((res (r/Result str str)) (w i64)) (stream-data-cost-cap d so eff)
+                 (values (match res ((r/Err e) (r/Err (content-err d e eff))) (_ res)) w)))
+              (_ (values (r/Ok "") 0)))))))
+
+  ;; Decode error e under cap, reported against the content cap when that was the tighter limit.
+  (def- content-err ((d Doc) (e str) (cap i64)) -> str
+    (if (and (se? e "pdf: decoded stream exceeds limit") (fx< cap (po/limits-max-stream (doc-limits d))))
+      "pdf: decoded content exceeds limit" e))
 
   ;; The most decoded content one page may produce: the total limit, at most the 64 MiB runtime string cap.
   (def content-cap ((lim po/Limits)) -> i64 (let ((t1 (po/limits-max-total lim))) (if (fx< t1 67108863) t1 67108863)))
@@ -839,17 +772,19 @@
                  (if (or (fx> t2 (content-cap (doc-limits d))) (fx> s2 room)) (values (r/Err "pdf: decoded content exceeds limit") s2)
                    (contents-join d xs (fx+ i 1) (if (fx= nl 0) (strbuf-push-str! sb b) (strbuf-push-byte! (strbuf-push-str! sb b) 10)) t2 room s2))))
               ((r/Err e)
-               (cond
-                 ((se? e "pdf: not a stream") (contents-join d xs (fx+ i 1) sb total room (fx+ spent w)))
-                 ((and (se? e "pdf: decoded stream exceeds limit") (fx< step-cap (po/limits-max-stream (doc-limits d))))
-                  (values (r/Err "pdf: decoded content exceeds limit") (fx+ spent w)))
-                 (t (values (r/Err e) (fx+ spent w)))))))))))
+               (if (se? e "pdf: not a stream")
+                 (contents-join d xs (fx+ i 1) sb total room (fx+ spent w))
+                 (values (r/Err (content-err d e step-cap)) (fx+ spent w))))))))))
 
   ;; Metadata
 
   ;; A decoded Info field (Title, Author, Subject, Keywords, Creator, Producer, CreationDate, ModDate) as UTF-8, or nil when absent or not a string. Undecodable byte strings come back as "<hex>".
   (def info-field ((d Doc) (key str)) -> (? str)
-    (match (dict-res d (dict-res d (doc-trailer d) "Info") key)
+    (text-field d (dict-res d (doc-trailer d) "Info") key))
+
+  ;; A text string entry of dictionary o decoded as info-field does, or nil.
+  (def- text-field ((d Doc) (o po/Obj) (key str)) -> (? str)
+    (match (dict-res d o key)
       ((po/PStr v) (bind ((txt str) (ok bool)) (pe/decode-text-string v) (if ok txt (po/hex-encode v))))
       (_ nil)))
 
@@ -891,7 +826,7 @@
                    (acc (list Image)) (rem i64)) -> (values (list Image) i64)
     (if (or (null kv) (fx<= rem 0))
       (values acc rem)
-      (let* ((nm (car (car kv))) (ref (cdr (car kv))) (num (match ref ((po/PRef n _) n) (_ -1)))
+      (let* ((nm (car (car kv))) (ref (cdr (car kv))) (num (ref-num ref))
              (hdr (resolve-dict d ref)) (sub-type (po/dict-name hdr "Subtype" "")) (rem1 (fx- rem 1)))
         (cond
           ((se? sub-type "Image")
@@ -900,7 +835,7 @@
                         (if (se? (po/dict-name o "Subtype" "") "Image")
                           (cons (make-image (cat prefix nm) (po/obj-int (dict-res d o "Width") 0) (po/obj-int (dict-res d o "Height") 0)
                                             (cs-label d (po/dict-get-or-null o "ColorSpace")) (po/obj-int (dict-res d o "BitsPerComponent") 8)
-                                            (image-codec d o) (po/dict-has? o "SMask") o)
+                                            (steps-codec (filter-steps d o)) (po/dict-has? o "SMask") o)
                                 acc)
                           acc)
                         rem1)))
@@ -910,11 +845,6 @@
              (images-kv d (cdr kv) prefix seen depth acc1 rem2)))
           (t (images-kv d (cdr kv) prefix seen depth acc rem1))))))
 
-  ;; The trailing image codec of a stream's filter chain, or "".
-  (def- image-codec ((d Doc) (o po/Obj)) -> str
-    (let ((steps (filter-steps d o)))
-      (if (null steps) "" (let ((l (pf/canonical-filter (car (car (reverse steps)))))) (if (pf/image-filter? l) l "")))))
-
   ;; The image XObjects reachable from a page's resources (form XObjects included), in resource order.
   (def page-images ((d Doc) (p Page)) -> (list Image)
     (bind ((acc (list Image)) (_rem i64))
@@ -923,7 +853,14 @@
 
   ;; The image's stream bytes with every non-codec filter applied (raw JPEG bytes for DCTDecode).
   (def image-data ((d Doc) (img Image)) -> (r/Result str str)
-    (match (stream-data-image d (image-obj img)) ((r/Ok pr) (r/Ok (car pr))) ((r/Err e) (r/Err e))))
+    (let ((so (resolve d (image-obj img))))
+      (match so
+        ((po/PStream _ raw)
+         (let ((steps (filter-steps d so)))
+           (pf/decode-chain raw (if (fx> (len (steps-codec steps)) 0) (reverse (cdr (reverse steps))) steps)
+                            (po/limits-max-stream (doc-limits d)))))
+        ((po/PErr m) (r/Err m))
+        (_ (r/Err "pdf: not a stream")))))
 
   ;; Fully decoded samples of an image without a codec filter (Err for DCT/JPX/CCITT/JBIG2 data).
   (def image-decoded ((d Doc) (img Image)) -> (r/Result str str)
@@ -934,28 +871,33 @@
   ;; One annotation: subtype, rectangle, URI of a /URI action ("" when none) and destination page index (-1).
   (struct Annot (subtype str) (rect (vec f64)) (uri str) (dest-page i64))
 
-  ;; Page index of an explicit destination array using lazy O(1) page-index state pi (at most 8 nested /D dicts).
+  ;; Page index named by the first element of explicit destination array xs.
+  (def- dest-array ((ps (vec Page)) (pi PageIdx) (xs (vec po/Obj))) -> (values i64 PageIdx)
+    (match (if (fx= (len xs) 0) (po/PNull) (at xs 0))
+      ((po/PRef n _) (pageidx-lookup pi ps n))
+      ((po/PInt i) (values (if (and (fx>= i 0) (fx< i (len ps))) i -1) pi))
+      (_ (values -1 pi))))
+
+  ;; The destination object of an annotation or outline item a with action act: its /Dest, or the /D of a GoTo action.
+  (def- dest-obj ((a po/Obj) (act po/Obj)) -> po/Obj
+    (cond ((po/dict-has? a "Dest") (po/dict-get-or-null a "Dest"))
+          ((se? (po/dict-name act "S" "") "GoTo") (po/dict-get-or-null act "D"))
+          (t (po/PNull))))
+
+  ;; Page index of a destination using lazy O(1) page-index state pi (at most 8 nested /D dicts).
   (def- dest-page-k ((d Doc) (ps (vec Page)) (pi PageIdx) (dest po/Obj) (k i64)) -> (values i64 PageIdx)
     (if (fx> k 8) (values -1 pi)
       (let ((r (resolve-dict d dest)))
         (match r
-          ((po/PArr xs)
-           (if (fx= (len xs) 0) (values -1 pi)
-             (match (at xs 0)
-               ((po/PRef n _) (pageidx-lookup pi ps n))
-               ((po/PInt i) (values (if (and (fx>= i 0) (fx< i (len ps))) i -1) pi))
-               (_ (values -1 pi)))))
+          ((po/PArr xs) (dest-array ps pi xs))
           ((po/PDict _) (dest-page-k d ps pi (po/dict-get-or-null r "D") (fx+ k 1)))
           (_ (values -1 pi))))))
 
   ;; The annotations of a page, in /Annots order (at most max-n, clamped to 0..100000).
   (def page-annots-limit ((d Doc) (ps (vec Page)) (p Page) (max-n i64)) -> (list Annot)
-    (let ((cap (cond ((fx<= max-n 0) 0) ((fx> max-n 100000) 100000) (t max-n))))
-      (if (fx= cap 0)
-        nil
-        (match (dict-res d (page-dict p) "Annots")
-          ((po/PArr xs) (annots-loop d ps (pageidx-empty ps) xs 0 cap nil))
-          (_ nil)))))
+    (match (dict-res d (page-dict p) "Annots")
+      ((po/PArr xs) (annots-loop d ps (pageidx-empty ps) xs 0 (if (fx> max-n 100000) 100000 max-n) nil))
+      (_ nil)))
 
   ;; The annotations of a page, in /Annots order (at most 100000).
   (def page-annots ((d Doc) (ps (vec Page)) (p Page)) -> (list Annot)
@@ -981,15 +923,14 @@
   (def- rect-m ((d Doc) (m (map i64 po/Obj)) (o po/Obj)) -> (values (vec f64) (map i64 po/Obj))
     (bind ((r po/Obj) (m1 (map i64 po/Obj))) (mres d m o 0)
       (match r
-        ((po/PArr xs)
-         (if (fx= (len xs) 4)
-           (bind ((a po/Obj) (m2 (map i64 po/Obj))) (mres d m1 (at xs 0) 0)
-             (bind ((b po/Obj) (m3 (map i64 po/Obj))) (mres d m2 (at xs 1) 0)
-               (bind ((c po/Obj) (m4 (map i64 po/Obj))) (mres d m3 (at xs 2) 0)
-                 (bind ((e po/Obj) (m5 (map i64 po/Obj))) (mres d m4 (at xs 3) 0)
-                   (values (vec (po/obj-num a 0.0) (po/obj-num b 0.0) (po/obj-num c 0.0) (po/obj-num e 0.0)) m5)))))
-           (values (vec 0.0 0.0 0.0 0.0) m1)))
+        ((po/PArr xs) (if (fx= (len xs) 4) (rect-loop d m1 xs 0 nil) (values (vec 0.0 0.0 0.0 0.0) m1)))
         (_ (values (vec 0.0 0.0 0.0 0.0) m1)))))
+
+  ;; Collects the resolved numbers of xs from element i on.
+  (def- rect-loop ((d Doc) (m (map i64 po/Obj)) (xs (vec po/Obj)) (i i64) (acc (list f64))) -> (values (vec f64) (map i64 po/Obj))
+    (if (fx>= i (len xs)) (values (apply vec (reverse acc)) m)
+      (bind ((v po/Obj) (m1 (map i64 po/Obj))) (mres d m (at xs i) 0)
+        (rect-loop d m1 xs (fx+ i 1) (cons (po/obj-num v 0.0) acc)))))
 
   ;; Memoized destination page (at most 8 nested /D dictionaries) using lazy O(1) page-index state pi.
   (def- dest-m ((d Doc) (ps (vec Page)) (pi PageIdx) (m (map i64 po/Obj)) (dest po/Obj) (k i64))
@@ -997,23 +938,9 @@
     (if (fx> k 8) (values -1 pi m)
       (bind ((r po/Obj) (m1 (map i64 po/Obj))) (mres d m dest 0)
         (match r
-          ((po/PArr xs)
-           (if (fx= (len xs) 0) (values -1 pi m1)
-             (match (at xs 0)
-               ((po/PRef n _)
-                (bind ((pg i64) (pi2 PageIdx)) (pageidx-lookup pi ps n)
-                  (values pg pi2 m1)))
-               ((po/PInt i) (values (if (and (fx>= i 0) (fx< i (len ps))) i -1) pi m1))
-               (_ (values -1 pi m1)))))
+          ((po/PArr xs) (bind ((pg i64) (pi2 PageIdx)) (dest-array ps pi xs) (values pg pi2 m1)))
           ((po/PDict _) (dest-m d ps pi m1 (po/dict-get-or-null r "D") (fx+ k 1)))
           (_ (values -1 pi m1))))))
-
-  ;; Destination page of annotation a with action act.
-  (def- annot-dest ((d Doc) (ps (vec Page)) (pi PageIdx) (m (map i64 po/Obj)) (a po/Obj) (act po/Obj))
-      -> (values i64 PageIdx (map i64 po/Obj))
-    (cond ((po/dict-has? a "Dest") (dest-m d ps pi m (po/dict-get-or-null a "Dest") 0))
-          ((se? (po/dict-name act "S" "") "GoTo") (dest-m d ps pi m (po/dict-get-or-null act "D") 0))
-          (t (values -1 pi m))))
 
   ;; Scans a page's /Annots under budget n: every visited entry is charged, an entry reference already resolved is skipped, and every indirect object resolves at most once per document through the memo carried by prev.
   (def page-annots-scan ((d Doc) (ps (vec Page)) (p Page) (n i64) (prev AnnotScan)) -> AnnotScan
@@ -1041,7 +968,7 @@
                (bind ((act po/Obj) (m2 (map i64 po/Obj))) (mres d m1 (po/dict-get-or-null a "A") 0)
                  (bind ((uri po/Obj) (m3 (map i64 po/Obj))) (mres d m2 (po/dict-get-or-null act "URI") 0)
                    (bind ((rc (vec f64)) (m4 (map i64 po/Obj))) (rect-m d m3 (po/dict-get-or-null a "Rect"))
-                     (bind ((dp i64) (pi2 PageIdx) (m5 (map i64 po/Obj))) (annot-dest d ps pi m4 a act)
+                     (bind ((dp i64) (pi2 PageIdx) (m5 (map i64 po/Obj))) (dest-m d ps pi m4 (dest-obj a act) 0)
                        (scan-loop d ps pi2 xs (fx+ i 1) stop m5
                                   (cons (make-annot (po/dict-name a "Subtype" "") rc (po/obj-str uri "") dp) acc)))))))
               (_ (scan-loop d ps pi xs (fx+ i 1) stop m1 acc))))))))
@@ -1102,11 +1029,7 @@
         (match a
           ((po/PDict _)
            (let* ((act (dict-res d a "A")) (uri (dict-res d act "URI")))
-             (bind ((dp i64) (pi2 PageIdx))
-                   (cond
-                     ((po/dict-has? a "Dest") (dest-page-k d ps pi (po/dict-get-or-null a "Dest") 0))
-                     ((se? (po/dict-name act "S" "") "GoTo") (dest-page-k d ps pi (po/dict-get-or-null act "D") 0))
-                     (t (values -1 pi)))
+             (bind ((dp i64) (pi2 PageIdx)) (dest-page-k d ps pi (dest-obj a act) 0)
                (annots-loop d ps pi2 xs (fx+ i 1) cap
                             (cons (make-annot (po/dict-name a "Subtype" "")
                                               (rect-of d (po/dict-get-or-null a "Rect") (vec 0.0 0.0 0.0 0.0))
@@ -1117,12 +1040,6 @@
   ;; One outline (bookmark) item: decoded title, nesting level (0 for top level) and destination page index (-1).
   (struct Outline (title str) (level i64) (page i64))
 
-  ;; Outline title decoded as UTF-8.
-  (def- title-of ((d Doc) (o po/Obj)) -> str
-    (match (dict-res d o "Title")
-      ((po/PStr v) (bind ((txt str) (ok bool)) (pe/decode-text-string v) (if ok txt (po/hex-encode v))))
-      (_ "")))
-
   ;; Pending outline traversal item: a node reference and its level.
   (struct OWork (ref po/Obj) (level i64))
 
@@ -1130,8 +1047,8 @@
   (def- outline-walk ((d Doc) (ps (vec Page)) (pi PageIdx) (ws (list OWork)) (seen (map i64 bool))
                       (acc (list Outline)) (cnt i64)) -> (list Outline)
     (if (or (null ws) (fx> cnt 100000)) (reverse acc)
-      (let* ((w (car ws)) (ref (owork-ref w)) (num (match ref ((po/PRef n _) n) (_ -1))))
-        (if (or (match ref ((po/PNull) t) (_ nil)) (and (fx>= num 0) (has seen num)))
+      (let* ((w (car ws)) (ref (owork-ref w)) (num (ref-num ref)))
+        (if (and (fx>= num 0) (has seen num))
           (outline-walk d ps pi (cdr ws) seen acc cnt)
           (let* ((o (resolve-dict d ref)) (seen2 (if (fx>= num 0) (put seen num t) seen))
                  (rest (cons (make-owork (po/dict-get-or-null o "Next") (owork-level w)) (cdr ws)))
@@ -1139,19 +1056,12 @@
             (match o
               ((po/PDict _)
                (bind ((pg i64) (pi2 PageIdx))
-                     (if (po/dict-has? o "Dest")
-                       (dest-page-k d ps pi (po/dict-get-or-null o "Dest") 0)
-                       (let ((act (dict-res d o "A")))
-                         (if (se? (po/dict-name act "S" "") "GoTo")
-                           (dest-page-k d ps pi (po/dict-get-or-null act "D") 0)
-                           (values -1 pi))))
-                 (outline-walk d ps pi2 rest2 seen2 (cons (make-outline (title-of d o) (owork-level w) pg) acc) (fx+ cnt 1))))
+                     (dest-page-k d ps pi (dest-obj o (if (po/dict-has? o "Dest") (po/PNull) (dict-res d o "A"))) 0)
+                 (outline-walk d ps pi2 rest2 seen2
+                               (cons (make-outline (or (text-field d o "Title") "") (owork-level w) pg) acc) (fx+ cnt 1))))
               (_ (outline-walk d ps pi (cdr ws) seen2 acc cnt))))))))
 
   ;; The document outline flattened in pre-order with levels.
   (def outlines ((d Doc) (ps (vec Page))) -> (list Outline)
-    (let* ((root (dict-res d (catalog d) "Outlines"))
-           (first (po/dict-get-or-null root "First")))
-      (if (match first ((po/PNull) t) (_ nil))
-        nil
-        (outline-walk d ps (pageidx-empty ps) (list (make-owork first 0)) (map) nil 0)))))
+    (outline-walk d ps (pageidx-empty ps) (list (make-owork (po/dict-get-or-null (dict-res d (catalog d) "Outlines") "First") 0))
+                  (map) nil 0)))

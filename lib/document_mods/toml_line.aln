@@ -21,21 +21,17 @@
     (if (and (fx< i n) (not (fx= (byte lut (byte s i)) 0))) (l-scan-bare s (fx+ i 1) n lut) i))
   ;; Local single-pass 2-digit-unrolled decimal integer scanner after the first digit (1..17 digits fit in a fixnum).
   (def- l-scan-dec ((s str) (i i64) (n i64) (acc i64) (digits i64) (prev-us bool)) -> (values i64 i64 str)
-    (if (fx>= i n)
-      (if prev-us (values 0 0 "toml: trailing underscore in number") (values i (if (fx<= digits 17) acc -1) ""))
-      (let* ((b (byte s i)) (d (fx- b 48)))
-        (cond
-          ((and (fx>= d 0) (fx<= d 9))
-           (if (and (fx< (fx+ i 1) n) (fx< digits 16))
-             (let ((d1 (fx- (byte s (fx+ i 1)) 48)))
-               (if (and (fx>= d1 0) (fx<= d1 9))
-                 (l-scan-dec s (fx+ i 2) n (fx+ (fx* acc 100) (fx+ (fx* d 10) d1)) (fx+ digits 2) nil)
-                 (l-scan-dec s (fx+ i 1) n (fx+ (fx* acc 10) d) (fx+ digits 1) nil)))
-             (l-scan-dec s (fx+ i 1) n (if (fx< digits 17) (fx+ (fx* acc 10) d) 0) (fx+ digits 1) nil)))
-          ((fx= b 95)
-           (if prev-us (values 0 0 "toml: invalid underscore placement in number")
-             (l-scan-dec s (fx+ i 1) n acc digits t)))
-          (t (if prev-us (values 0 0 "toml: trailing underscore in number") (values i (if (fx<= digits 17) acc -1) "")))))))
+    (let* ((b (if (fx< i n) (byte s i) 0)) (d (fx- b 48)))
+      (cond
+        ((and (fx>= d 0) (fx<= d 9))
+         (let ((d1 (if (and (fx< (fx+ i 1) n) (fx< digits 16)) (fx- (byte s (fx+ i 1)) 48) -1)))
+           (if (and (fx>= d1 0) (fx<= d1 9))
+             (l-scan-dec s (fx+ i 2) n (fx+ (fx* acc 100) (fx+ (fx* d 10) d1)) (fx+ digits 2) nil)
+             (l-scan-dec s (fx+ i 1) n (if (fx< digits 17) (fx+ (fx* acc 10) d) 0) (fx+ digits 1) nil))))
+        ((fx= b 95)
+         (if prev-us (values 0 0 "toml: invalid underscore placement in number") (l-scan-dec s (fx+ i 1) n acc digits t)))
+        (prev-us (values 0 0 "toml: trailing underscore in number"))
+        (t (values i (if (fx<= digits 17) acc -1) "")))))
   ;; Returns t when s[i..] looks like YYYY-... (4 digits followed by '-', 1-load carry-free 4B SWAR check).
   (def- looks-like-date? ((s str) (i i64) (n i64)) -> bool
     (and (fx<= 5 (fx- n i)) (fx= (byte s (fx+ i 4)) 45)

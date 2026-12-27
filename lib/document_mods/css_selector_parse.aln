@@ -111,20 +111,28 @@
   (def- escape-at? ((s str) (i i64) (n i64)) -> bool
     (and (fx< (fx+ i 1) n) (fx= (byte s i) 92) (not (newline? (byte s (fx+ i 1))))))
 
-  ;; Carry-free 8-byte u64 SWAR loop finding the end of a plain CSS identifier run ([A-Za-z0-9_-] or >= 0x80).
-  (def- ident-run-end ((s str) (i i64) (n i64)) -> i64
+  ;; Finds the end of a plain CSS identifier run ([A-Za-z0-9_-] or >= 0x80): bytes first, since most names are short.
+  (def- ident-run-end ((s str) (i i64) (n i64)) -> i64 (ident-bytes s i n (fx+ i 8)))
+
+  ;; Byte loop of ident-run-end up to offset lim, then ident-swar.
+  (def- ident-bytes ((s str) (i i64) (n i64) (lim i64)) -> i64
     (cond
-      ((fx<= 8 (fx- n i))
-       (let* ((w (bytes-u64-at s i))
-              (l (u64-and w (swar8-u64 127)))
-              (wl (u64-or l (swar8-u64 32)))
-              (ok (u64-or (u64-or w (swar8-range7 wl 97 122)) (swar8-range7 l 48 57)))
-              (nd (u64+ (u64-xor l (swar8-u64 45)) (swar8-u64 127)))
-              (nu (u64+ (u64-xor l (swar8-u64 95)) (swar8-u64 127)))
-              (bad (u64-and (u64-and (u64-not ok) (u64-and nd nu)) (swar8-u64 128))))
-         (if (u64= bad 0) (ident-run-end s (fx+ i 8) n) (fx+ i (fxshr (i64-ctz bad) 3)))))
-      ((and (fx< i n) (name-char? (byte s i))) (ident-run-end s (fx+ i 1) n))
-      (t i)))
+      ((or (fx>= i n) (not (name-char? (byte s i)))) i)
+      ((fx< i lim) (ident-bytes s (fx+ i 1) n lim))
+      (t (ident-swar s i n))))
+
+  ;; Carry-free 8-byte u64 SWAR loop of ident-run-end over the rest of a long name.
+  (def- ident-swar ((s str) (i i64) (n i64)) -> i64
+    (if (fx> 8 (fx- n i))
+      (ident-bytes s i n n)
+      (let* ((w (bytes-u64-at s i))
+             (l (u64-and w (swar8-u64 127)))
+             (wl (u64-or l (swar8-u64 32)))
+             (ok (u64-or (u64-or w (swar8-range7 wl 97 122)) (swar8-range7 l 48 57)))
+             (nd (u64+ (u64-xor l (swar8-u64 45)) (swar8-u64 127)))
+             (nu (u64+ (u64-xor l (swar8-u64 95)) (swar8-u64 127)))
+             (bad (u64-and (u64-and (u64-not ok) (u64-and nd nu)) (swar8-u64 128))))
+        (if (u64= bad 0) (ident-swar s (fx+ i 8) n) (fx+ i (fxshr (i64-ctz bad) 3))))))
 
   ;; Reads up to six hex digits from i, returning (values value end).
   (def- hex-run ((s str) (i i64) (n i64) (k i64) (acc i64)) -> (values i64 i64)
@@ -172,7 +180,7 @@
   (def- cap-sb ((n i64)) -> i64
     (let ((k (fx+ n 16))) (if (fx> k 268435456) 268435456 k)))
 
-  ;; Slow-path check for identifier start when first byte b is '-' or '\' (CSS Syntax 4.3.10).
+  ;; Slow-path check for identifier start when first byte b is '-' or '\\' (CSS Syntax 4.3.10).
   (def- ident-start-slow? ((s str) (i i64) (n i64) (b i64)) -> bool
     (cond
       ((fx= b 45)
@@ -183,61 +191,31 @@
 
   ;; Reads an identifier at i, returning (values text end) or end -1 when none starts there (single-copy when unescaped).
   (def- ident ((s str) (i i64) (n i64)) -> (values str i64)
-    (if (fx>= i n)
-      (values "" -1)
-      (let ((b (byte s i)))
+    (if (fx>= i n) (values "" -1)
+      (let* ((b (byte s i))
+             (e (cond ((name-start? b) (ident-run-end s (fx+ i 1) n)) ((ident-start-slow? s i n b) (ident-run-end s i n)) (t -1))))
         (cond
-          ((name-start? b)
-           (let ((e (ident-run-end s (fx+ i 1) n)))
-             (if (escape-at? s e n)
-               (ident-esc s e n (strbuf-push-slice! (strbuf-new (cap-sb (fx- e i))) s i e))
-               (values (sub s i e) e))))
-          ((ident-start-slow? s i n b)
-           (let ((e (ident-run-end s i n)))
-             (if (escape-at? s e n)
-               (ident-esc s e n (strbuf-push-slice! (strbuf-new (cap-sb (fx- e i))) s i e))
-               (values (sub s i e) e))))
-          (t (values "" -1))))))
+          ((fx< e 0) (values "" -1))
+          ((escape-at? s e n) (ident-esc s e n (strbuf-push-slice! (strbuf-new (cap-sb (fx- e i))) s i e)))
+          (t (values (sub s i e) e))))))
 
-  ;; Carry-free 8-byte u64 SWAR scanner finding the next double-quote, backslash, or CSS newline in s[i..n).
-  (def- str-scan-dq ((s str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx<= 8 (fx- n i))
-       (let* ((w (bytes-u64-at s i))
-              (l (u64-and w (swar8-u64 127)))
-              (nohit (u64-and (u64-and (u64+ (u64-xor l (swar8-u64 34)) (swar8-u64 127))
-                                       (u64+ (u64-xor l (swar8-u64 92)) (swar8-u64 127)))
-                              (u64+ l (swar8-u64 114))))
-              (hit (u64-and (u64-not (u64-or nohit w)) (swar8-u64 128))))
-         (if (u64= hit 0)
-           (str-scan-dq s (fx+ i 8) n)
-           (let* ((j (fx+ i (fxshr (i64-ctz hit) 3))) (b (byte s j)))
-             (if (or (fx= b 34) (fx= b 92) (newline? b)) j (str-scan-dq s (fx+ j 1) n))))))
-      ((fx>= i n) n)
-      (t (let ((b (byte s i)))
-           (if (or (fx= b 34) (fx= b 92) (newline? b)) i (str-scan-dq s (fx+ i 1) n))))))
-
-  ;; Carry-free 8-byte u64 SWAR scanner finding the next single-quote, backslash, or CSS newline in s[i..n).
-  (def- str-scan-sq ((s str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx<= 8 (fx- n i))
-       (let* ((w (bytes-u64-at s i))
-              (l (u64-and w (swar8-u64 127)))
-              (nohit (u64-and (u64-and (u64+ (u64-xor l (swar8-u64 39)) (swar8-u64 127))
-                                       (u64+ (u64-xor l (swar8-u64 92)) (swar8-u64 127)))
-                              (u64+ l (swar8-u64 114))))
-              (hit (u64-and (u64-not (u64-or nohit w)) (swar8-u64 128))))
-         (if (u64= hit 0)
-           (str-scan-sq s (fx+ i 8) n)
-           (let* ((j (fx+ i (fxshr (i64-ctz hit) 3))) (b (byte s j)))
-             (if (or (fx= b 39) (fx= b 92) (newline? b)) j (str-scan-sq s (fx+ j 1) n))))))
-      ((fx>= i n) n)
-      (t (let ((b (byte s i)))
-           (if (or (fx= b 39) (fx= b 92) (newline? b)) i (str-scan-sq s (fx+ i 1) n))))))
-
-  ;; Dispatches SWAR string scanning to the double-quote or single-quote specialized loop.
+  ;; Carry-free 8-byte u64 SWAR scanner finding the next quote byte q, backslash, or CSS newline in s[i..n).
   (def- str-scan ((s str) (i i64) (n i64) (q i64)) -> i64
-    (if (fx= q 34) (str-scan-dq s i n) (str-scan-sq s i n)))
+    (cond
+      ((fx<= 8 (fx- n i))
+       (let* ((w (bytes-u64-at s i))
+              (l (u64-and w (swar8-u64 127)))
+              (nohit (u64-and (u64-and (u64+ (u64-xor l (u64* q (swar8-u64 1))) (swar8-u64 127))
+                                       (u64+ (u64-xor l (swar8-u64 92)) (swar8-u64 127)))
+                              (u64+ l (swar8-u64 114))))
+              (hit (u64-and (u64-not (u64-or nohit w)) (swar8-u64 128))))
+         (if (u64= hit 0)
+           (str-scan s (fx+ i 8) n q)
+           (let* ((j (fx+ i (fxshr (i64-ctz hit) 3))) (b (byte s j)))
+             (if (or (fx= b q) (fx= b 92) (newline? b)) j (str-scan s (fx+ j 1) n q))))))
+      ((fx>= i n) n)
+      (t (let ((b (byte s i)))
+           (if (or (fx= b q) (fx= b 92) (newline? b)) i (str-scan s (fx+ i 1) n q))))))
 
   ;; Escaped-string loop decoding backslash escapes and copying literal runs via SWAR str-scan + strbuf-push-slice!.
   (def- str-esc ((s str) (i i64) (n i64) (q i64) (sb !strbuf)) -> (values str i64)
@@ -324,16 +302,16 @@
     (let ((h (fnv-u32-raw v 0 (len v) 2166136261)))
       (fxor (fxshl 1 (mod60-u32 h)) (fxshl 1 (mod60-u24 (fxshr h 8))))))
 
-  ;; Parses the inside of an attribute selector after `[`, returning (values simple next err).
+  ;; Parses the inside of an attribute selector after `[`, returning (values simple next err) with next -1 on err.
   (def- parse-attr ((s str) (i i64) (n i64)) -> (values CssSimple i64 str)
     (bind (name e) (ident s (skip-ws s i n) n)
-      (if (fx< e 0) (values (SUniversal) 0 "css: expected attribute name")
+      (if (fx< e 0) (values (SUniversal) -1 "css: expected attribute name")
         (let* ((j (skip-ws s e n)) (lname (downcase-fast name)))
           (cond
-            ((fx>= j n) (values (SUniversal) 0 "css: unterminated attribute selector"))
+            ((fx>= j n) (values (SUniversal) -1 "css: unterminated attribute selector"))
             ((fx= (byte s j) 93) (values (SAttr lname 0 "" 0) (fx+ j 1) ""))
             (t (let ((op (attr-op s j n)))
-                 (if (fx< op 0) (values (SUniversal) 0 "css: bad attribute operator")
+                 (if (fx< op 0) (values (SUniversal) -1 "css: bad attribute operator")
                    (attr-value s (skip-ws s (fx+ j (if (fx= op 1) 1 2)) n) n lname op)))))))))
 
   ;; Decodes an attribute operator at j: 1 =, 2 ~=, 3 |=, 4 ^=, 5 $=, 6 *= or -1.
@@ -351,9 +329,9 @@
 
   ;; Parses the value and optional i/s flag of an attribute selector.
   (def- attr-value ((s str) (j i64) (n i64) (name str) (op i64)) -> (values CssSimple i64 str)
-    (if (fx>= j n) (values (SUniversal) 0 "css: missing attribute value")
+    (if (fx>= j n) (values (SUniversal) -1 "css: missing attribute value")
       (bind (v e) (if (or (fx= (byte s j) 34) (fx= (byte s j) 39)) (css-string s j n) (ident s j n))
-        (if (fx< e 0) (values (SUniversal) 0 "css: bad attribute value")
+        (if (fx< e 0) (values (SUniversal) -1 "css: bad attribute value")
           (let* ((k (skip-ws s e n))
                  (flag (cond
                          ((fx>= k n) -1)
@@ -362,32 +340,44 @@
                          (t 0)))
                  (k2 (if (fx> flag 0) (skip-ws s (fx+ k 1) n) k)))
             (if (and (fx< k2 n) (fx= (byte s k2) 93)) (values (SAttr name op v (if (fx> flag 0) flag 0)) (fx+ k2 1) "")
-              (values (SUniversal) 0 "css: unterminated attribute selector")))))))
+              (values (SUniversal) -1 "css: unterminated attribute selector")))))))
 
-  ;; True when s[i..i+m) equals lowercase ASCII literal lit (letters and '-') case-insensitively (zero alloc).
-  (def- ci-lit-at? ((s str) (i i64) (lit str) (k i64) (m i64)) -> bool
-    (if (fx>= k m) t
-      (let ((lb (byte lit k)) (b (byte s (fx+ i k))))
-        (if (if (fx= lb 45) (fx= b 45) (fx= (fxor b 32) lb))
-          (ci-lit-at? s i lit (fx+ k 1) m)
-          nil))))
+  ;; Lane-exact case-insensitive equality of 8-byte word w with lowercase literal word lit (letters and '-'); the second
+  ;; term keeps a carriage return from matching '-'.
+  (defmacro ci-eq8 (w lit)
+    `(let* ((w# ,w) (l# ,lit))
+       (u64= (u64-or (u64-xor (u64-or w# (swar8-u64 32)) l#)
+                     (u64-and (swar8-u64 32) (u64-not (u64-or w# (u64-shr l# 1)))))
+             0)))
 
-  ;; Maps a pseudo-class name in s[i..i+m) to its kind (1..14) via length dispatch without allocating, or 0.
+  ;; True when the 2..16 bytes s[i..i+m) equal the lowercase literal lit of length m case-insensitively, by two
+  ;; overlapping loads. Literals shorter than 8 bytes hold letters only.
+  (def- ci-lit-at? ((s str) (i i64) (lit str) (m i64)) -> bool
+    (cond
+      ((fx>= m 8)
+       (let ((k (fx- m 8)))
+         (and (ci-eq8 (bytes-u64-at s i) (bytes-u64-at lit 0)) (ci-eq8 (bytes-u64-at s (fx+ i k)) (bytes-u64-at lit k)))))
+      ((fx>= m 4)
+       (let ((k (fx- m 4)))
+         (and (fx= (fxor (bytes-u32-at s i) 538976288) (bytes-u32-at lit 0))
+              (fx= (fxor (bytes-u32-at s (fx+ i k)) 538976288) (bytes-u32-at lit k)))))
+      (t
+       (let ((k (fx- m 2)))
+         (and (fx= (fxor (bytes-u16-at s i) 8224) (bytes-u16-at lit 0))
+              (fx= (fxor (bytes-u16-at s (fx+ i k)) 8224) (bytes-u16-at lit k)))))))
+
+  ;; Maps a pseudo-class name in s[i..i+m) to its kind (1..14) via length dispatch without allocating, or -1.
   (def- pseudo-kind-at ((s str) (i i64) (m i64)) -> i64
     (case m
-      ((4) (cond ((ci-lit-at? s i "root" 0 4) 1) ((ci-lit-at? s i "link" 0 4) 9) (t 0)))
-      ((5) (cond ((ci-lit-at? s i "empty" 0 5) 2) ((ci-lit-at? s i "scope" 0 5) 13) (t 0)))
-      ((7) (cond ((ci-lit-at? s i "checked" 0 7) 10) ((ci-lit-at? s i "enabled" 0 7) 12) ((ci-lit-at? s i "defined" 0 7) 14) (t 0)))
-      ((8) (cond ((ci-lit-at? s i "any-link" 0 8) 9) ((ci-lit-at? s i "disabled" 0 8) 11) (t 0)))
-      ((10) (cond ((ci-lit-at? s i "last-child" 0 10) 4) ((ci-lit-at? s i "only-child" 0 10) 5) (t 0)))
-      ((11) (if (ci-lit-at? s i "first-child" 0 11) 3 0))
-      ((12) (cond ((ci-lit-at? s i "last-of-type" 0 12) 7) ((ci-lit-at? s i "only-of-type" 0 12) 8) (t 0)))
-      ((13) (if (ci-lit-at? s i "first-of-type" 0 13) 6 0))
-      (else 0)))
-
-  ;; Maps a lowercase pseudo-class name to its kind (1..14) via length dispatch, or 0 when unknown.
-  (def- pseudo-kind ((nm str)) -> i64
-    (pseudo-kind-at nm 0 (len nm)))
+      ((4) (cond ((ci-lit-at? s i "root" m) 1) ((ci-lit-at? s i "link" m) 9) (t -1)))
+      ((5) (cond ((ci-lit-at? s i "empty" m) 2) ((ci-lit-at? s i "scope" m) 13) (t -1)))
+      ((7) (cond ((ci-lit-at? s i "checked" m) 10) ((ci-lit-at? s i "enabled" m) 12) ((ci-lit-at? s i "defined" m) 14) (t -1)))
+      ((8) (cond ((ci-lit-at? s i "any-link" m) 9) ((ci-lit-at? s i "disabled" m) 11) (t -1)))
+      ((10) (cond ((ci-lit-at? s i "last-child" m) 4) ((ci-lit-at? s i "only-child" m) 5) (t -1)))
+      ((11) (if (ci-lit-at? s i "first-child" m) 3 -1))
+      ((12) (cond ((ci-lit-at? s i "last-of-type" m) 7) ((ci-lit-at? s i "only-of-type" m) 8) (t -1)))
+      ((13) (if (ci-lit-at? s i "first-of-type" m) 6 -1))
+      (else -1)))
 
   ;; Clamps an integer to the int32 range browsers use for An+B.
   (def- clamp32 ((v i64)) -> i64
@@ -440,9 +430,10 @@
   (def- ident-more? ((s str) (i i64) (n i64)) -> bool
     (and (fx< i n) (name-char? (byte s i))))
 
-  ;; Saved outer parser state when descending into a functional pseudo-class argument list.
+  ;; Saved outer parser state when descending into the functional pseudo-class with parse-pseudo-step tag 2..6 (x holds
+  ;; the An+B of an SNth awaiting its "of" list).
   (struct CssPFrame
-    (kind i64) (nk i64) (na i64) (nb i64) (st i64) (lead i64) (pcnt i64)
+    (tag i64) (x CssSimple) (st i64) (lead i64) (pcnt i64)
     (list-acc (list CssComplex)) (parts (list (list CssSimple))) (combs (list i64)) (sub-acc (list CssSimple)))
 
   ;; Parses :nth-*(...) after '(', returning (tag x next err): tag 0/1=leaf(fl=tag), 6=nth-of(x=SNth), -1=err.
@@ -463,68 +454,40 @@
   ;; Maps a functional pseudo-class name in s[i..i+m) to its code (0..7) without allocating, or -1.
   (def- func-kind-at ((s str) (i i64) (m i64)) -> i64
     (case m
-      ((2) (if (ci-lit-at? s i "is" 0 2) 5 -1))
-      ((3) (cond ((ci-lit-at? s i "not" 0 3) 4) ((ci-lit-at? s i "has" 0 3) 7) (t -1)))
-      ((5) (if (ci-lit-at? s i "where" 0 5) 6 -1))
-      ((7) (if (ci-lit-at? s i "matches" 0 7) 5 -1))
-      ((9) (if (ci-lit-at? s i "nth-child" 0 9) 0 -1))
-      ((11) (cond ((ci-lit-at? s i "nth-of-type" 0 11) 2) ((ci-lit-at? s i "-webkit-any" 0 11) 5) (t -1)))
-      ((14) (if (ci-lit-at? s i "nth-last-child" 0 14) 1 -1))
-      ((16) (if (ci-lit-at? s i "nth-last-of-type" 0 16) 3 -1))
+      ((2) (if (ci-lit-at? s i "is" m) 5 -1))
+      ((3) (cond ((ci-lit-at? s i "not" m) 4) ((ci-lit-at? s i "has" m) 7) (t -1)))
+      ((5) (if (ci-lit-at? s i "where" m) 6 -1))
+      ((7) (if (ci-lit-at? s i "matches" m) 5 -1))
+      ((9) (if (ci-lit-at? s i "nth-child" m) 0 -1))
+      ((11) (cond ((ci-lit-at? s i "nth-of-type" m) 2) ((ci-lit-at? s i "-webkit-any" m) 5) (t -1)))
+      ((14) (if (ci-lit-at? s i "nth-last-child" m) 1 -1))
+      ((16) (if (ci-lit-at? s i "nth-last-of-type" m) 3 -1))
       (else -1)))
 
-  ;; Maps a lowercase functional pseudo-class name to its code (0..7) via length dispatch, or -1 when unknown.
-  (def- func-kind ((nm str)) -> i64
-    (func-kind-at nm 0 (len nm)))
+  ;; Parses the pseudo-class named nm[a..a+m) that ends at s[e], functional when '(' follows.
+  (def- parse-pseudo-named ((s str) (e i64) (n i64) (depth i64) (nm str) (a i64) (m i64)) -> (values i64 CssSimple i64 str)
+    (let* ((fn? (and (fx< e n) (fx= (byte s e) 40)))
+           (k (if fn? (func-kind-at nm a m) (pseudo-kind-at nm a m))))
+      (cond
+        ((and fn? (fx> depth (max-depth))) (values -1 (SUniversal) 0 "css: selector nesting too deep"))
+        ((fx< k 0)
+         (values -1 (SUniversal) 0 (cat "css: unsupported pseudo-class :" (downcase-fast (sub nm a (fx+ a m))) (if fn? "()" ""))))
+        ((not fn?) (values (if (and (fx>= k 6) (fx<= k 8)) 1 0) (SPseudo k) e ""))
+        ((fx< k 4) (parse-nth-step s (fx+ e 1) n k))
+        (t (values (fx- k 2) (SUniversal) (fx+ e 1) "")))))
 
-  ;; Dispatches a functional pseudo-class code k (0..7) at argument start i.
-  (def- parse-func-code ((s str) (i i64) (n i64) (k i64) (depth i64)) -> (values i64 CssSimple i64 str)
-    (cond
-      ((fx> depth (max-depth)) (values -1 (SUniversal) 0 "css: selector nesting too deep"))
-      ((fx< k 4) (parse-nth-step s i n k))
-      (t (values (fx- k 2) (SUniversal) i ""))))
-
-  ;; Slow path for escaped pseudo-class names after ':'.
-  (def- parse-pseudo-esc ((s str) (i i64) (e i64) (n i64) (depth i64)) -> (values i64 CssSimple i64 str)
-    (bind (nm e2) (ident-esc s e n (strbuf-push-slice! (strbuf-new (cap-sb (fx- e i))) s i e))
-      (let ((lnm (downcase-fast nm)))
-        (if (and (fx< e2 n) (fx= (byte s e2) 40))
-          (if (fx> depth (max-depth))
-            (values -1 (SUniversal) 0 "css: selector nesting too deep")
-            (let ((k (func-kind lnm)))
-              (if (fx< k 0)
-                (values -1 (SUniversal) 0 (cat "css: unsupported pseudo-class :" lnm "()"))
-                (parse-func-code s (fx+ e2 1) n k depth))))
-          (let ((k (pseudo-kind lnm)))
-            (if (fx= k 0)
-              (values -1 (SUniversal) 0 (cat "css: unsupported pseudo-class :" lnm))
-              (values (if (and (fx>= k 6) (fx<= k 8)) 1 0) (SPseudo k) e2 "")))))))
-
-  ;; Parses a pseudo-class after ':' with zero string allocation for unescaped valid names.
+  ;; Parses a pseudo-class after ':' with zero string allocation for unescaped valid names. Returns (values tag simple
+  ;; next err): tag 0/1 for a finished simple (1 sets the of-type flag), 2..6 for a pending argument list, -1 for err.
   (def- parse-pseudo-step ((s str) (i i64) (n i64) (depth i64)) -> (values i64 CssSimple i64 str)
-    (cond
-      ((fx>= i n) (values -1 (SUniversal) 0 "css: expected pseudo-class name"))
-      ((fx= (byte s i) 58) (values -1 (SUniversal) 0 "css: pseudo-elements are not supported"))
-      (t (let ((b (byte s i)))
-           (if (or (name-start? b) (ident-start-slow? s i n b))
-             (let ((e (ident-run-end s (if (name-start? b) (fx+ i 1) i) n)))
-               (if (escape-at? s e n)
-                 (parse-pseudo-esc s i e n depth)
-                 (let ((m (fx- e i)))
-                   (if (and (fx< e n) (fx= (byte s e) 40))
-                     (if (fx> depth (max-depth))
-                       (values -1 (SUniversal) 0 "css: selector nesting too deep")
-                       (let ((k (func-kind-at s i m)))
-                         (if (fx< k 0)
-                           (values -1 (SUniversal) 0
-                             (cat "css: unsupported pseudo-class :" (downcase-fast (sub s i e)) "()"))
-                           (parse-func-code s (fx+ e 1) n k depth))))
-                     (let ((k (pseudo-kind-at s i m)))
-                       (if (fx= k 0)
-                         (values -1 (SUniversal) 0
-                           (cat "css: unsupported pseudo-class :" (downcase-fast (sub s i e))))
-                         (values (if (and (fx>= k 6) (fx<= k 8)) 1 0) (SPseudo k) e "")))))))
-             (values -1 (SUniversal) 0 "css: expected pseudo-class name"))))))
+    (let ((b (if (fx< i n) (byte s i) 0)))
+      (cond
+        ((fx= b 58) (values -1 (SUniversal) 0 "css: pseudo-elements are not supported"))
+        ((or (name-start? b) (ident-start-slow? s i n b))
+         (let ((e (ident-run-end s i n)))
+           (if (escape-at? s e n)
+             (bind (nm e2) (ident s i n) (parse-pseudo-named s e2 n depth nm 0 (len nm)))
+             (parse-pseudo-named s e n depth s i (fx- e i)))))
+        (t (values -1 (SUniversal) 0 "css: expected pseudo-class name")))))
 
   ;; Reads a combinator at i, returning (values comb next) with comb -1 at selector end or -2 on unexpected byte.
   (def- combinator ((s str) (i i64) (n i64)) -> (values i64 i64)
@@ -541,13 +504,12 @@
 
   ;; Wraps a completed inner selector list into the CssSimple described by frame fr.
   (def- wrap-frame-simple ((fr CssPFrame) (sels (list CssComplex))) -> CssSimple
-    (let ((k (csspframe-kind fr)))
+    (let ((tag (csspframe-tag fr)))
       (cond
-        ((fx= k 0) (SNot sels))
-        ((fx= k 1) (SIs sels nil))
-        ((fx= k 2) (SIs sels t))
-        ((fx= k 3) (SHas sels))
-        (t (SNth (csspframe-nk fr) (csspframe-na fr) (csspframe-nb fr) sels)))))
+        ((fx= tag 2) (SNot sels))
+        ((fx= tag 5) (SHas sels))
+        ((fx< tag 5) (SIs sels (fx= tag 4)))
+        (t (match (csspframe-x fr) ((SNth k a b _) (SNth k a b sels)) (x x))))))
 
   ;; Reverses sub-acc with 0-alloc fast path for length 1 and 0-call fast path for length 2.
   (def- finish-sub ((sub-acc (list CssSimple))) -> (list CssSimple)
@@ -557,318 +519,148 @@
         ((null (cdr t1)) (cons (car t1) (cons (car sub-acc) nil)))
         (t (reverse sub-acc)))))
 
-  ;; Builds a CssPFrame for descending into a functional pseudo-class (tag 2..6).
-  (def- make-desc-frame ((tag i64) (x CssSimple) (st-hi i64) (lead i64) (pcnt i64)
-                         (list-acc (list CssComplex)) (parts (list (list CssSimple)))
-                         (combs (list i64)) (sub-acc (list CssSimple))) -> CssPFrame
-    (if (fx= tag 6)
-      (match x
-        ((SNth nk na nb _) (make-csspframe 4 nk na nb st-hi lead pcnt list-acc parts combs sub-acc))
-        (_ (make-csspframe 4 0 0 0 st-hi lead pcnt list-acc parts combs sub-acc)))
-      (make-csspframe (fx- tag 2) 0 0 0 st-hi lead pcnt list-acc parts combs sub-acc)))
+  ;; State bits inside the argument list of pseudo-class tag entered from st: :has (5) sets has, nested-has, in-has, rel?.
+  (def- desc-st ((st i64) (tag i64)) -> i64
+    (if (fx= tag 5) (fxor (fxor (fxand st 7) 24) (if (fx= (fxand st 8) 0) 2 6)) (fxand st 15)))
+
+  ;; True when byte b starts a .class, #id or [attr] simple selector.
+  (def- simple-start? ((b i64)) -> bool (or (fx= b 46) (fx= b 35) (fx= b 91)))
+
+  ;; Parses the simple selector other than a pseudo-class that byte b at i starts, returning (values simple next err)
+  ;; with next -1 on err.
+  (def- parse-simple ((s str) (i i64) (n i64) (b i64)) -> (values CssSimple i64 str)
+    (cond
+      ((fx= b 91) (parse-attr s (fx+ i 1) n))
+      ((fx= b 42) (values (SUniversal) (fx+ i 1) ""))
+      (t
+       (bind (nm e) (ident s (if (simple-start? b) (fx+ i 1) i) n)
+         (cond
+           ((fx= b 46) (values (SClass nm (css-class-bits nm)) e "css: expected class name"))
+           ((fx= b 35) (values (SId nm) e "css: expected id name"))
+           (t (values (SType nm -2) e "css: expected a selector")))))))
 
   ;; Self-tail-recursive selector-list parser VM in O(1) stack; tracks compound count and of-type/has/nested-has bits.
+  ;; start? marks the start of a complex selector and a nil sub-acc the start of a compound.
   ;; st bits: 0=of-type, 1=has, 2=nested-has, 3=in-has, 4=rel?.
-  (def- parse-vm ((s str) (i i64) (n i64) (phase i64) (depth i64) (pcnt i64) (lead i64) (st i64)
+  (def- parse-vm ((s str) (i i64) (n i64) (start? bool) (depth i64) (pcnt i64) (lead i64) (st i64)
                   (list-acc (list CssComplex)) (parts (list (list CssSimple))) (combs (list i64))
                   (sub-acc (list CssSimple)) (stk (list CssPFrame))) -> (values (list CssComplex) i64 i64 str)
-    (cond
-      ((fx= phase 0)
-       (let* ((j (skip-ws s i n))
-              (rel? (not (fx= (fxand st 16) 0)))
-              (ld (if (and rel? (fx< j n))
-                    (cond ((fx= (byte s j) 62) 1) ((fx= (byte s j) 43) 2) ((fx= (byte s j) 126) 3) (t 0)) -1))
-              (k (if (fx> ld 0) (skip-ws s (fx+ j 1) n) j)))
-         (parse-vm s k n 1 depth 0 ld st list-acc nil nil nil stk)))
-      ((fx= phase 1)
-       (if (fx>= i n)
-         (values nil 0 0 "css: expected a selector")
-         (let ((b (byte s i)))
-           (cond
-             ((fx= b 42)
-              (parse-vm s (fx+ i 1) n 2 depth pcnt lead st list-acc parts combs (list (SUniversal)) stk))
-             ((fx= b 46)
-              (bind (nm e) (ident s (fx+ i 1) n)
-                (if (fx< e 0) (values nil 0 0 "css: expected class name")
-                  (parse-vm s e n 2 depth pcnt lead st list-acc parts combs (list (SClass nm (css-class-bits nm))) stk))))
-             ((fx= b 35)
-              (bind (nm e) (ident s (fx+ i 1) n)
-                (if (fx< e 0) (values nil 0 0 "css: expected id name")
-                  (parse-vm s e n 2 depth pcnt lead st list-acc parts combs (list (SId nm)) stk))))
-             ((fx= b 91)
-              (bind (x e err) (parse-attr s (fx+ i 1) n)
-                (if (fx> (len err) 0) (values nil 0 0 err)
-                  (parse-vm s e n 2 depth pcnt lead st list-acc parts combs (list x) stk))))
-             ((fx= b 58)
-              (parse-vm s i n 2 depth pcnt lead st list-acc parts combs nil stk))
-             (t
-              (bind (nm e) (ident s i n)
-                (if (fx>= e 0)
-                  (parse-vm s e n 2 depth pcnt lead st list-acc parts combs (list (SType nm -2)) stk)
-                  (values nil 0 0 "css: expected a selector"))))))))
-      (t
-       (let ((b (if (fx< i n) (byte s i) -1)))
-         (cond
-           ((fx= b 46)
-            (bind (nm e) (ident s (fx+ i 1) n)
-              (if (fx< e 0) (values nil 0 0 "css: expected class name")
-                (parse-vm s e n 2 depth pcnt lead st list-acc parts combs (cons (SClass nm (css-class-bits nm)) sub-acc) stk))))
-           ((fx= b 35)
-            (bind (nm e) (ident s (fx+ i 1) n)
-              (if (fx< e 0) (values nil 0 0 "css: expected id name")
-                (parse-vm s e n 2 depth pcnt lead st list-acc parts combs (cons (SId nm) sub-acc) stk))))
-           ((fx= b 91)
-            (bind (x e err) (parse-attr s (fx+ i 1) n)
-              (if (fx> (len err) 0) (values nil 0 0 err)
-                (parse-vm s e n 2 depth pcnt lead st list-acc parts combs (cons x sub-acc) stk))))
-           ((fx= b 58)
-            (bind (tag x next err) (parse-pseudo-step s (fx+ i 1) n depth)
-              (cond
-                ((fx<= tag 1)
-                 (if (fx< tag 0)
-                   (values nil 0 0 err)
-                   (parse-vm s next n 2 depth pcnt lead (fxor st tag) list-acc parts combs (cons x sub-acc) stk)))
-                (t
-                 (let* ((fk (fx- tag 2))
-                        (fl0 (fxand st 7))
-                        (inh (fxand st 8))
-                        (fl1 (if (fx= fk 3) (fxor fl0 (if (fx= inh 0) 2 6)) fl0))
-                        (inh2 (if (fx= fk 3) 8 inh))
-                        (st2 (fxor fl1 (fxor inh2 (if (fx= fk 3) 16 0)))))
-                   (parse-vm s next n 0 (fx+ depth 1) 0 -1 st2 nil nil nil nil
-                     (cons (make-desc-frame tag x (fxand st 24) lead pcnt list-acc parts combs sub-acc) stk)))))))
-           ((null sub-acc) (values nil 0 0 "css: expected a selector"))
-           (t
-            (let ((xs (finish-sub sub-acc)))
-              (bind (c k) (if (fx>= i n) (values -1 i) (combinator s i n))
-                (cond
-                  ((fx= c -2) (values nil 0 0 "css: unexpected character in selector"))
-                  ((fx>= c 0)
-                   (if (fx> pcnt 512)
-                     (values nil 0 0 "css: selector has too many compounds")
-                     (parse-vm s k n 1 depth (fx+ pcnt 1) lead st list-acc (cons xs parts) (cons c combs) nil stk)))
-                  (t
-                   (let ((cx (make-csscomplex (cons xs parts) combs (if (fx= (fxand st 16) 0) -1 lead))))
-                     (if (and (fx< k n) (fx= (byte s k) 44))
-                       (parse-vm s (fx+ k 1) n 0 depth 0 -1 st (cons cx list-acc) nil nil nil stk)
-                       (let ((sels (if (null list-acc) (list cx) (reverse (cons cx list-acc)))))
-                         (cond
-                           ((null stk) (values sels k (fxand st 7) ""))
-                           ((and (fx< k n) (fx= (byte s k) 41))
-                            (let ((fr (car stk)))
-                              (parse-vm s (fx+ k 1) n 2 (fx- depth 1) (csspframe-pcnt fr) (csspframe-lead fr)
-                                (fxor (fxand st 7) (csspframe-st fr))
-                                (csspframe-list-acc fr) (csspframe-parts fr) (csspframe-combs fr)
-                                (cons (wrap-frame-simple fr sels) (csspframe-sub-acc fr)) (cdr stk))))
-                           (t (values nil 0 0 "css: expected )"))))))))))))))))
-
-  ;; Finalizes parse-vm results into a Result CssSelector str.
-  (def- finish-vm ((src str) (n i64) (sels (list CssComplex)) (e i64) (fl i64) (err str)) -> (res/Result CssSelector str)
-    (cond
-      ((fx> (len err) 0) (res/Err err))
-      ((fx< (skip-ws src e n) n) (res/Err "css: unexpected trailing characters"))
-      ((not (fx= (fxand fl 4) 0)) (res/Err "css: :has() cannot be nested"))
-      (t (res/Ok (make-cssselector src sels (not (fx= (fxand fl 1) 0)) (not (fx= (fxand fl 2) 0)))))))
-
-  ;; Hands off partially parsed flat state to parse-vm upon encountering a functional pseudo-class descent.
-  (def- handoff-vm ((s str) (next i64) (n i64) (tag i64) (x CssSimple) (pf i64)
-                    (parts (list (list CssSimple))) (combs (list i64)) (sub-acc (list CssSimple)))
-                    -> (res/Result CssSelector str)
-    (let* ((fk (fx- tag 2))
-           (fl0 (fxand pf 1))
-           (pcnt (fxshr pf 1))
-           (fl1 (if (fx= fk 3) (fxor fl0 2) fl0))
-           (st2 (fxor fl1 (if (fx= fk 3) 24 0)))
-           (fr (make-desc-frame tag x 0 -1 pcnt nil parts combs sub-acc)))
-      (bind (sels e fl err) (parse-vm s next n 0 1 0 -1 st2 nil nil nil nil (list fr))
-        (finish-vm s n sels e fl err))))
-
-  ;; Advances to the next flat compound or hands off to O(1)-stack self-tail-recursive parse-vm after 8 compounds.
-  (def- parse-flat-next ((s str) (k i64) (n i64) (pf i64) (parts (list (list CssSimple)))
-                         (combs (list i64)) (xs (list CssSimple)) (c i64)) -> (res/Result CssSelector str)
-    (let ((pcnt (fxshr pf 1)))
-      (if (fx>= pcnt 8)
-        (bind (sels e fl err) (parse-vm s k n 1 0 (fx+ pcnt 1) -1 (fxand pf 1) nil (cons xs parts) (cons c combs) nil nil)
-          (finish-vm s n sels e fl err))
-        (parse-flat-head s k n (fx+ pf 2) (cons xs parts) (cons c combs)))))
-
-  ;; Handles combinator or selector end after one flat compound xs, handing off to parse-vm on ',' or >= 8 compounds.
-  (def- parse-flat-comb ((s str) (i i64) (n i64) (pf i64) (parts (list (list CssSimple)))
-                         (combs (list i64)) (xs (list CssSimple))) -> (res/Result CssSelector str)
-    (if (and (fx< (fx+ i 1) n) (fx= (byte s i) 32))
-      (let ((b2 (byte s (fx+ i 1))))
+    (if start?
+      (let* ((j (skip-ws s i n))
+             (ld (if (fx= (fxand st 16) 0) -1
+                   (let ((b (if (fx< j n) (byte s j) 0))) (cond ((fx= b 62) 1) ((fx= b 43) 2) ((fx= b 126) 3) (t 0))))))
+        (parse-vm s (if (fx> ld 0) (skip-ws s (fx+ j 1) n) j) n nil depth 0 ld st list-acc nil nil nil stk))
+      (let ((b (if (fx< i n) (byte s i) 0)))
         (cond
-          ((and (fx> b2 32) (not (fx= b2 47)) (not (fx= b2 62)) (not (fx= b2 43))
-                (not (fx= b2 126)) (not (fx= b2 44)) (not (fx= b2 41)))
-           (parse-flat-next s (fx+ i 1) n pf parts combs xs 0))
-          ((and (fx= b2 62) (fx< (fx+ i 3) n) (fx= (byte s (fx+ i 2)) 32)
-                (let ((b3 (byte s (fx+ i 3)))) (and (fx> b3 32) (not (fx= b3 47)))))
-           (parse-flat-next s (fx+ i 3) n pf parts combs xs 1))
-          (t (parse-flat-comb-slow s i n pf parts combs xs))))
-      (parse-flat-comb-slow s i n pf parts combs xs)))
-
-  ;; General combinator and selector-end handler for parse-flat-comb.
-  (def- parse-flat-comb-slow ((s str) (i i64) (n i64) (pf i64) (parts (list (list CssSimple)))
-                              (combs (list i64)) (xs (list CssSimple))) -> (res/Result CssSelector str)
-    (bind (c k) (combinator s i n)
-      (cond
-        ((fx= c -2) (res/Err "css: unexpected character in selector"))
-        ((fx>= c 0) (parse-flat-next s k n pf parts combs xs c))
-        ((fx>= k n)
-         (res/Ok (make-cssselector s (list (make-csscomplex (cons xs parts) combs -1)) (fx= (fxand pf 1) 1) nil)))
-        ((fx= (byte s k) 44)
-         (let ((cx (make-csscomplex (cons xs parts) combs -1)))
-           (bind (sels e fl err) (parse-vm s (fx+ k 1) n 0 0 0 -1 (fxand pf 1) (list cx) nil nil nil nil)
-             (finish-vm s n sels e fl err))))
-        (t (res/Err "css: unexpected trailing characters")))))
-
-  ;; Parses 3+ simple selectors in a flat compound before calling parse-flat-comb.
-  (def- parse-flat-sn ((s str) (i i64) (n i64) (pf i64) (parts (list (list CssSimple)))
-                       (combs (list i64)) (sub-acc (list CssSimple))) -> (res/Result CssSelector str)
-    (if (fx>= i n)
-      (res/Ok (make-cssselector s (list (make-csscomplex (cons (reverse sub-acc) parts) combs -1)) (fx= (fxand pf 1) 1) nil))
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 46)
-           (bind (nm e) (ident s (fx+ i 1) n)
-             (if (fx< e 0) (res/Err "css: expected class name")
-               (parse-flat-sn s e n pf parts combs (cons (SClass nm (css-class-bits nm)) sub-acc)))))
-          ((fx= b 35)
-           (bind (nm e) (ident s (fx+ i 1) n)
-             (if (fx< e 0) (res/Err "css: expected id name")
-               (parse-flat-sn s e n pf parts combs (cons (SId nm) sub-acc)))))
-          ((fx= b 91)
-           (bind (x e err) (parse-attr s (fx+ i 1) n)
-             (if (fx> (len err) 0) (res/Err err)
-               (parse-flat-sn s e n pf parts combs (cons x sub-acc)))))
           ((fx= b 58)
-           (bind (tag x next err) (parse-pseudo-step s (fx+ i 1) n 0)
+           (bind (tag x next err) (parse-pseudo-step s (fx+ i 1) n depth)
              (cond
+               ((fx< tag 0) (values nil 0 0 err))
                ((fx<= tag 1)
-                (if (fx< tag 0) (res/Err err)
-                  (parse-flat-sn s next n (fxor pf tag) parts combs (cons x sub-acc))))
-               (t (handoff-vm s next n tag x pf parts combs sub-acc)))))
-          (t (parse-flat-comb s i n pf parts combs (reverse sub-acc)))))))
-
-  ;; Fast path after 2 simples (s0, s1) in a flat compound: builds (cons s0 (cons s1 nil)) with zero reverse.
-  (def- parse-flat-s2 ((s str) (i i64) (n i64) (pf i64) (parts (list (list CssSimple)))
-                       (combs (list i64)) (s0 CssSimple) (s1 CssSimple)) -> (res/Result CssSelector str)
-    (if (fx>= i n)
-      (res/Ok (make-cssselector s (list (make-csscomplex (cons (cons s0 (cons s1 nil)) parts) combs -1))
-                (fx= (fxand pf 1) 1) nil))
-      (let ((b (byte s i)))
-        (if (or (fx= b 46) (fx= b 35) (fx= b 91) (fx= b 58))
-          (parse-flat-sn s i n pf parts combs (cons s1 (cons s0 nil)))
-          (parse-flat-comb s i n pf parts combs (cons s0 (cons s1 nil)))))))
-
-  ;; Fast path after 1 simple s0 in a flat compound: avoids reverse for 1- and 2-element compounds.
-  (def- parse-flat-s1 ((s str) (i i64) (n i64) (pf i64) (parts (list (list CssSimple)))
-                       (combs (list i64)) (s0 CssSimple)) -> (res/Result CssSelector str)
-    (if (fx>= i n)
-      (res/Ok (make-cssselector s (list (make-csscomplex (cons (list s0) parts) combs -1)) (fx= (fxand pf 1) 1) nil))
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 46)
-           (bind (nm e) (ident s (fx+ i 1) n)
-             (if (fx< e 0) (res/Err "css: expected class name")
-               (parse-flat-s2 s e n pf parts combs s0 (SClass nm (css-class-bits nm))))))
-          ((fx= b 35)
-           (bind (nm e) (ident s (fx+ i 1) n)
-             (if (fx< e 0) (res/Err "css: expected id name")
-               (parse-flat-s2 s e n pf parts combs s0 (SId nm)))))
-          ((fx= b 91)
-           (bind (x e err) (parse-attr s (fx+ i 1) n)
-             (if (fx> (len err) 0) (res/Err err)
-               (parse-flat-s2 s e n pf parts combs s0 x))))
-          ((fx= b 58)
-           (bind (tag x next err) (parse-pseudo-step s (fx+ i 1) n 0)
-             (cond
-               ((fx<= tag 1)
-                (if (fx< tag 0) (res/Err err)
-                  (parse-flat-s2 s next n (fxor pf tag) parts combs s0 x)))
-               (t (handoff-vm s next n tag x pf parts combs (list s0))))))
-          (t (parse-flat-comb s i n pf parts combs (list s0)))))))
-
-  ;; Direct zero-VM parser for flat complex selectors; hands off to parse-vm on ',' or nested functional pseudo-classes.
-  (def- parse-flat-head ((s str) (i i64) (n i64) (pf i64) (parts (list (list CssSimple)))
-                         (combs (list i64))) -> (res/Result CssSelector str)
-    (if (fx>= i n)
-      (res/Err "css: expected a selector")
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 42) (parse-flat-s1 s (fx+ i 1) n pf parts combs (SUniversal)))
-          ((fx= b 46)
-           (bind (nm e) (ident s (fx+ i 1) n)
-             (if (fx< e 0) (res/Err "css: expected class name")
-               (parse-flat-s1 s e n pf parts combs (SClass nm (css-class-bits nm))))))
-          ((fx= b 35)
-           (bind (nm e) (ident s (fx+ i 1) n)
-             (if (fx< e 0) (res/Err "css: expected id name")
-               (parse-flat-s1 s e n pf parts combs (SId nm)))))
-          ((fx= b 91)
-           (bind (x e err) (parse-attr s (fx+ i 1) n)
-             (if (fx> (len err) 0) (res/Err err)
-               (parse-flat-s1 s e n pf parts combs x))))
-          ((fx= b 58)
-           (bind (tag x next err) (parse-pseudo-step s (fx+ i 1) n 0)
-             (cond
-               ((fx<= tag 1)
-                (if (fx< tag 0) (res/Err err)
-                  (parse-flat-s1 s next n (fxor pf tag) parts combs x)))
-               (t (handoff-vm s next n tag x pf parts combs nil)))))
+                (parse-vm s next n nil depth pcnt lead (fxor st tag) list-acc parts combs (cons x sub-acc) stk))
+               (t
+                (parse-vm s next n t (fx+ depth 1) 0 -1 (desc-st st tag) nil nil nil nil
+                  (cons (make-csspframe tag x (fxand st 24) lead pcnt list-acc parts combs sub-acc) stk))))))
+          ((or (null sub-acc) (simple-start? b))
+           (bind (x e err) (parse-simple s i n b)
+             (if (fx< e 0) (values nil 0 0 err)
+               (parse-vm s e n nil depth pcnt lead st list-acc parts combs (cons x sub-acc) stk))))
           (t
-           (bind (nm e) (ident s i n)
-             (if (fx>= e 0)
-               (parse-flat-s1 s e n pf parts combs (SType nm -2))
-               (res/Err "css: expected a selector"))))))))
+           (let ((xs (finish-sub sub-acc)))
+             (bind (c k) (combinator s i n)
+               (cond
+                 ((fx= c -2) (values nil 0 0 "css: unexpected character in selector"))
+                 ((fx>= c 0)
+                  (if (fx> pcnt 512)
+                    (values nil 0 0 "css: selector has too many compounds")
+                    (parse-vm s k n nil depth (fx+ pcnt 1) lead st list-acc (cons xs parts) (cons c combs) nil stk)))
+                 (t
+                  (let ((cx (make-csscomplex (cons xs parts) combs (if (fx= (fxand st 16) 0) -1 lead)))
+                        (b2 (if (fx< k n) (byte s k) 0)))
+                    (if (fx= b2 44)
+                      (parse-vm s (fx+ k 1) n t depth 0 -1 st (cons cx list-acc) nil nil nil stk)
+                      (let ((sels (if (null list-acc) (list cx) (reverse (cons cx list-acc)))))
+                        (cond
+                          ((null stk) (values sels k (fxand st 7) ""))
+                          ((fx= b2 41)
+                           (let ((fr (car stk)))
+                             (parse-vm s (fx+ k 1) n nil (fx- depth 1) (csspframe-pcnt fr) (csspframe-lead fr)
+                               (fxor (fxand st 7) (csspframe-st fr))
+                               (csspframe-list-acc fr) (csspframe-parts fr) (csspframe-combs fr)
+                               (cons (wrap-frame-simple fr sels) (csspframe-sub-acc fr)) (cdr stk))))
+                          (t (values nil 0 0 "css: expected )")))))))))))))))
 
-  ;; Fast entry for single-token and flat complex selectors before falling back to parse-vm.
-  (def- parse-str ((src str) (n i64)) -> (res/Result CssSelector str)
-    (if (fx> n 0)
-      (let ((b0 (byte src 0)))
-        (cond
-          ((name-start? b0)
-           (let ((e (ident-run-end src 1 n)))
+  ;; Runs parse-vm over a comma list or the argument list of the pending frame in stk to a Result.
+  (def- run-vm ((s str) (i i64) (n i64) (st i64) (list-acc (list CssComplex)) (stk (list CssPFrame)))
+               -> (res/Result CssSelector str)
+    (bind (sels e fl err) (parse-vm s i n t (if (null stk) 0 1) 0 -1 st list-acc nil nil nil stk)
+      (cond
+        ((fx> (len err) 0) (res/Err err))
+        ((fx< (skip-ws s e n) n) (res/Err "css: unexpected trailing characters"))
+        ((not (fx= (fxand fl 4) 0)) (res/Err "css: :has() cannot be nested"))
+        (t (res/Ok (make-cssselector s sels (not (fx= (fxand fl 1) 0)) (not (fx= (fxand fl 2) 0))))))))
+
+  ;; Parses a flat complex selector in one self-tail-recursive loop, handing off to parse-vm on ',' and on functional
+  ;; pseudo-classes with a selector list. pf packs the of-type flag (bit 0) and the compound count; a nil sub-acc marks
+  ;; the start of a compound.
+  (def- parse-flat ((s str) (i i64) (n i64) (pf i64) (parts (list (list CssSimple)))
+                    (combs (list i64)) (sub-acc (list CssSimple))) -> (res/Result CssSelector str)
+    (let ((b (if (fx< i n) (byte s i) 0)))
+      (cond
+        ((fx= b 58)
+         (bind (tag x next err) (parse-pseudo-step s (fx+ i 1) n 0)
+           (cond
+             ((fx< tag 0) (res/Err err))
+             ((fx<= tag 1) (parse-flat s next n (fxor pf tag) parts combs (cons x sub-acc)))
+             (t (run-vm s next n (desc-st (fxand pf 1) tag) nil
+                        (list (make-csspframe tag x 0 -1 (fxshr pf 1) nil parts combs sub-acc)))))))
+        ((or (null sub-acc) (simple-start? b))
+         (bind (x e err) (parse-simple s i n b)
+           (cond
+             ((fx>= e 0) (parse-flat s e n pf parts combs (cons x sub-acc)))
+             ((fx> (skip-ws s i n) i) (parse-flat s (skip-ws s i n) n pf parts combs sub-acc))
+             (t (res/Err err)))))
+        (t
+         (let ((ps (cons (finish-sub sub-acc) parts)))
+           (bind (c k) (combinator s i n)
              (cond
-               ((fx= e n)
-                (res/Ok (make-cssselector src (list (make-csscomplex (list (list (SType src -2))) nil -1)) nil nil)))
-               ((escape-at? src e n)
-                (bind (nm e2) (ident-esc src e n (strbuf-push-slice! (strbuf-new (cap-sb e)) src 0 e))
-                  (parse-flat-s1 src e2 n 0 nil nil (SType nm -2))))
-               (t (parse-flat-s1 src e n 0 nil nil (SType (sub src 0 e) -2))))))
-          ((fx= b0 46)
-           (if (and (fx> n 1) (name-start? (byte src 1)))
-             (let ((e (ident-run-end src 2 n)))
-               (cond
-                 ((fx= e n)
-                  (let ((nm (sub src 1 n)))
-                    (res/Ok (make-cssselector src (list (make-csscomplex (list (list (SClass nm (css-class-bits nm)))) nil -1)) nil nil))))
-                 ((escape-at? src e n)
-                  (bind (nm e2) (ident-esc src e n (strbuf-push-slice! (strbuf-new (cap-sb (fx- e 1))) src 1 e))
-                    (parse-flat-s1 src e2 n 0 nil nil (SClass nm (css-class-bits nm)))))
-                 (t (let ((nm (sub src 1 e)))
-                      (parse-flat-s1 src e n 0 nil nil (SClass nm (css-class-bits nm)))))))
-             (parse-flat-head src 0 n 0 nil nil)))
-          ((fx= b0 35)
-           (if (and (fx> n 1) (name-start? (byte src 1)))
-             (let ((e (ident-run-end src 2 n)))
-               (cond
-                 ((fx= e n)
-                  (res/Ok (make-cssselector src (list (make-csscomplex (list (list (SId (sub src 1 n)))) nil -1)) nil nil)))
-                 ((escape-at? src e n)
-                  (bind (nm e2) (ident-esc src e n (strbuf-push-slice! (strbuf-new (cap-sb (fx- e 1))) src 1 e))
-                    (parse-flat-s1 src e2 n 0 nil nil (SId nm))))
-                 (t (parse-flat-s1 src e n 0 nil nil (SId (sub src 1 e))))))
-             (parse-flat-head src 0 n 0 nil nil)))
-          ((and (fx= b0 42) (fx= n 1))
-           (res/Ok (make-cssselector src (list (make-csscomplex (list (list (SUniversal))) nil -1)) nil nil)))
-          (t (parse-flat-head src (skip-ws src 0 n) n 0 nil nil))))
-      (res/Err "css: expected a selector")))
+               ((fx>= c 0)
+                (if (fx> pf 1025) (res/Err "css: selector has too many compounds")
+                  (parse-flat s k n (fx+ pf 2) ps (cons c combs) nil)))
+               ((fx= c -2) (res/Err "css: unexpected character in selector"))
+               (t
+                (let ((cs (list (make-csscomplex ps combs -1))))
+                  (cond
+                    ((fx>= k n) (res/Ok (make-cssselector s cs (fx= (fxand pf 1) 1) nil)))
+                    ((fx= (byte s k) 44) (run-vm s (fx+ k 1) n (fxand pf 1) cs nil))
+                    (t (res/Err "css: unexpected trailing characters"))))))))))))
+
+  ;; Result for a selector that is the one compound xs.
+  (def- one-compound ((s str) (xs (list CssSimple))) -> (res/Result CssSelector str)
+    (res/Ok (make-cssselector s (list (make-csscomplex (list xs) nil -1)) nil nil)))
+
+  ;; Entry of parse-flat that reads up to two leading simple selectors directly (often the whole selector).
+  (def- parse-str ((s str) (n i64)) -> (res/Result CssSelector str)
+    (let ((b (if (fx> n 0) (byte s 0) 0)))
+      (if (fx= b 58)
+        (parse-flat s 0 n 0 nil nil nil)
+        (bind (x e _)
+          (let ((e0 (if (name-start? b) (ident-run-end s 1 n) 0)))
+            (if (or (fx= e0 0) (escape-at? s e0 n)) (parse-simple s 0 n b)
+              (values (SType (if (fx>= e0 n) s (sub s 0 e0)) -2) e0 "")))
+          (cond
+            ((fx< e 0) (parse-flat s 0 n 0 nil nil nil))
+            ((fx>= e n) (one-compound s (list x)))
+            ((simple-start? (byte s e))
+             (bind (x2 e2 err) (parse-simple s e n (byte s e))
+               (cond ((fx< e2 0) (res/Err err)) ((fx>= e2 n) (one-compound s (list x x2)))
+                     (t (parse-flat s e2 n 0 nil nil (list x2 x))))))
+            (t (parse-flat s e n 0 nil nil (list x))))))))
 
   ;; Parses a selector list of at most max-bytes bytes.
   (def css-parse-limited ((src str) (max-bytes int)) -> (res/Result CssSelector str)
     (if (> (len src) max-bytes) (res/Err "css: selector exceeds max-bytes")
-      (parse-str src (len src))))
+      (let ((n (len src))) (parse-str src n))))
 
   ;; Parses a selector list (at most 64 KiB).
   (def (css-parse-selector a) ((src a)) -> (res/Result CssSelector str)
@@ -888,50 +680,52 @@
     (SFMax (rem (list CssComplex)) (ba i64) (bb i64) (bc i64))
     (SFAdd (xs (list CssSimple)) (ps (list (list CssSimple))) (a i64) (b i64) (c i64)))
 
-  ;; Self-tail-recursive specificity evaluator over explicit SpecFrame stack (O(1) Wasm32 stack).
-  ;; mode=0: evaluating compound list ps + simple list xs accumulating (a b c); mode=1: returning (a b c) to top frame.
-  (def- spec-vm ((mode i64) (xs (list CssSimple)) (ps (list (list CssSimple)))
-                 (a i64) (b i64) (c i64) (stk (list SpecFrame))) -> (values i64 i64 i64)
+  ;; Self-tail-recursive specificity evaluator over explicit SpecFrame stack (O(1) Wasm32 stack): sums the simple
+  ;; selectors xs and compounds ps into (a b c), then returns the sum to the top frame. sels is the argument list of a
+  ;; :nth/:not/:is/:has just read; a list of one compound is spliced into ps without a frame.
+  (def- spec-vm ((sels (list CssComplex)) (xs (list CssSimple)) (ps (list (list CssSimple))) (a i64) (b i64) (c i64)
+                 (stk (list SpecFrame))) -> (values i64 i64 i64)
     (cond
-      ((fx= mode 1)
-       (if (null stk) (values a b c)
-         (let ((rest (cdr stk)))
-           (match (car stk)
-             ((SFMax rem ba bb bc)
-              (let* ((better (spec-gt? a b c ba bb bc))
-                     (na (if better a ba)) (nb (if better b bb)) (nc (if better c bc)))
-                (if (null rem)
-                  (spec-vm 1 nil nil na nb nc rest)
-                  (spec-vm 0 nil (csscomplex-parts (car rem)) 0 0 0 (cons (SFMax (cdr rem) na nb nc) rest)))))
-             ((SFAdd rxs rps ra rb rc)
-              (spec-vm 0 rxs rps (fx+ ra a) (fx+ rb b) (fx+ rc c) rest))))))
+      ((pairp sels)
+       (let ((ips (csscomplex-parts (car sels))))
+         (if (and (null (cdr sels)) (null (cdr ips)))
+           (spec-vm nil (car ips) (if (null xs) ps (cons xs ps)) a b c stk)
+           (spec-vm nil nil ips 0 0 0 (cons (SFMax (cdr sels) 0 0 0) (cons (SFAdd xs ps a b c) stk))))))
       ((pairp xs)
        (let ((rxs (cdr xs)))
          (match (car xs)
-           ((SType _ _) (spec-vm 0 rxs ps a b (fx+ c 1) stk))
-           ((SUniversal) (spec-vm 0 rxs ps a b c stk))
-           ((SId _) (spec-vm 0 rxs ps (fx+ a 1) b c stk))
-           ((SNth _ _ _ of)
-            (if (null of) (spec-vm 0 rxs ps a (fx+ b 1) c stk)
-              (spec-vm 0 nil (csscomplex-parts (car of)) 0 0 0
-                (cons (SFMax (cdr of) 0 0 0) (cons (SFAdd rxs ps a (fx+ b 1) c) stk)))))
-           ((SNot sels)
-            (if (null sels) (spec-vm 0 rxs ps a b c stk)
-              (spec-vm 0 nil (csscomplex-parts (car sels)) 0 0 0
-                (cons (SFMax (cdr sels) 0 0 0) (cons (SFAdd rxs ps a b c) stk)))))
-           ((SIs sels zero)
-            (if (or zero (null sels)) (spec-vm 0 rxs ps a b c stk)
-              (spec-vm 0 nil (csscomplex-parts (car sels)) 0 0 0
-                (cons (SFMax (cdr sels) 0 0 0) (cons (SFAdd rxs ps a b c) stk)))))
-           ((SHas rels)
-            (if (null rels) (spec-vm 0 rxs ps a b c stk)
-              (spec-vm 0 nil (csscomplex-parts (car rels)) 0 0 0
-                (cons (SFMax (cdr rels) 0 0 0) (cons (SFAdd rxs ps a b c) stk)))))
-           (_ (spec-vm 0 rxs ps a (fx+ b 1) c stk)))))
-      ((pairp ps) (spec-vm 0 (car ps) (cdr ps) a b c stk))
-      (t (spec-vm 1 nil nil a b c stk))))
+           ((SType _ _) (spec-vm nil rxs ps a b (fx+ c 1) stk))
+           ((SUniversal) (spec-vm nil rxs ps a b c stk))
+           ((SId _) (spec-vm nil rxs ps (fx+ a 1) b c stk))
+           ((SNth _ _ _ of) (spec-vm of rxs ps a (fx+ b 1) c stk))
+           ((SNot of) (spec-vm of rxs ps a b c stk))
+           ((SIs of zero) (spec-vm (if zero nil of) rxs ps a b c stk))
+           ((SHas of) (spec-vm of rxs ps a b c stk))
+           (_ (spec-vm nil rxs ps a (fx+ b 1) c stk)))))
+      ((pairp ps) (spec-vm nil (car ps) (cdr ps) a b c stk))
+      ((null stk) (values a b c))
+      (t
+       (match (car stk)
+         ((SFMax rem ba bb bc)
+          (let* ((better (spec-gt? a b c ba bb bc))
+                 (na (if better a ba)) (nb (if better b bb)) (nc (if better c bc)))
+            (if (null rem)
+              (spec-vm nil nil nil na nb nc (cdr stk))
+              (spec-vm nil nil (csscomplex-parts (car rem)) 0 0 0 (cons (SFMax (cdr rem) na nb nc) (cdr stk))))))
+         ((SFAdd rxs rps ra rb rc)
+          (spec-vm nil rxs rps (fx+ ra a) (fx+ rb b) (fx+ rc c) (cdr stk)))))))
 
-  ;; Fast 5-register specificity loop for flat compounds and 1-selector :not/:is/:has/:nth(of) (zero SpecFrame alloc).
+  ;; The only compound of an argument list, or nil when it holds anything else.
+  (def- sole-compound ((sels (list CssComplex))) -> (list CssSimple)
+    (let ((ps (if (and (pairp sels) (null (cdr sels))) (csscomplex-parts (car sels)) nil)))
+      (if (and (pairp ps) (null (cdr ps))) (car ps) nil)))
+
+  ;; Goes on in spec-flat with argument list sels spliced in as one compound, or in spec-vm when it is anything else.
+  (defmacro spec-arg (sels b)
+    `(let ((one# (sole-compound ,sels)))
+       (if (pairp one#) (spec-flat one# (if (null rxs) ps (cons rxs ps)) a ,b c) (spec-vm ,sels rxs ps a ,b c nil))))
+
+  ;; Specificity loop for selectors without argument lists of more than one compound, which it hands to spec-vm.
   (def- spec-flat ((xs (list CssSimple)) (ps (list (list CssSimple))) (a i64) (b i64) (c i64)) -> (values i64 i64 i64)
     (cond
       ((pairp xs)
@@ -940,57 +734,18 @@
            ((SType _ _) (spec-flat rxs ps a b (fx+ c 1)))
            ((SUniversal) (spec-flat rxs ps a b c))
            ((SId _) (spec-flat rxs ps (fx+ a 1) b c))
-           ((SNth _ _ _ of)
-            (cond
-              ((null of) (spec-flat rxs ps a (fx+ b 1) c))
-              ((null (cdr of))
-               (let ((ips (csscomplex-parts (car of))))
-                 (if (null (cdr ips))
-                   (if (null rxs) (spec-flat (car ips) ps a (fx+ b 1) c) (spec-flat rxs (cons (car ips) ps) a (fx+ b 1) c))
-                   (spec-vm 0 nil ips 0 0 0 (list (SFAdd rxs ps a (fx+ b 1) c))))))
-              (t (spec-vm 0 nil (csscomplex-parts (car of)) 0 0 0
-                   (cons (SFMax (cdr of) 0 0 0) (list (SFAdd rxs ps a (fx+ b 1) c)))))))
-           ((SNot sels)
-            (cond
-              ((null sels) (spec-flat rxs ps a b c))
-              ((null (cdr sels))
-               (let ((ips (csscomplex-parts (car sels))))
-                 (if (null (cdr ips))
-                   (if (null rxs) (spec-flat (car ips) ps a b c) (spec-flat rxs (cons (car ips) ps) a b c))
-                   (spec-vm 0 nil ips 0 0 0 (list (SFAdd rxs ps a b c))))))
-              (t (spec-vm 0 nil (csscomplex-parts (car sels)) 0 0 0
-                   (cons (SFMax (cdr sels) 0 0 0) (list (SFAdd rxs ps a b c)))))))
-           ((SIs sels zero)
-            (cond
-              ((or zero (null sels)) (spec-flat rxs ps a b c))
-              ((null (cdr sels))
-               (let ((ips (csscomplex-parts (car sels))))
-                 (if (null (cdr ips))
-                   (if (null rxs) (spec-flat (car ips) ps a b c) (spec-flat rxs (cons (car ips) ps) a b c))
-                   (spec-vm 0 nil ips 0 0 0 (list (SFAdd rxs ps a b c))))))
-              (t (spec-vm 0 nil (csscomplex-parts (car sels)) 0 0 0
-                   (cons (SFMax (cdr sels) 0 0 0) (list (SFAdd rxs ps a b c)))))))
-           ((SHas rels)
-            (cond
-              ((null rels) (spec-flat rxs ps a b c))
-              ((null (cdr rels))
-               (let ((ips (csscomplex-parts (car rels))))
-                 (if (null (cdr ips))
-                   (if (null rxs) (spec-flat (car ips) ps a b c) (spec-flat rxs (cons (car ips) ps) a b c))
-                   (spec-vm 0 nil ips 0 0 0 (list (SFAdd rxs ps a b c))))))
-              (t (spec-vm 0 nil (csscomplex-parts (car rels)) 0 0 0
-                   (cons (SFMax (cdr rels) 0 0 0) (list (SFAdd rxs ps a b c)))))))
+           ((SNth _ _ _ of) (if (null of) (spec-flat rxs ps a (fx+ b 1) c) (spec-arg of (fx+ b 1))))
+           ((SNot of) (spec-arg of b))
+           ((SIs of zero) (if zero (spec-flat rxs ps a b c) (spec-arg of b)))
+           ((SHas of) (spec-arg of b))
            (_ (spec-flat rxs ps a (fx+ b 1) c)))))
       ((pairp ps) (spec-flat (car ps) (cdr ps) a b c))
       (t (values a b c))))
 
-  ;; Sums compound specificities unboxed across all compounds of a complex selector in O(1) call stack.
-  (def- parts-spec-v ((ps (list (list CssSimple))) (a i64) (b i64) (c i64)) -> (values i64 i64 i64)
-    (if (pairp ps) (spec-flat (car ps) (cdr ps) a b c) (values a b c)))
-
   ;; Returns the (a b c) specificity of a complex selector.
   (def css-complex-specificity ((c CssComplex)) -> (list i64)
-    (bind (a b sc) (parts-spec-v (csscomplex-parts c) 0 0 0) (list a b sc)))
+    (let ((ps (csscomplex-parts c)))
+      (bind (a b sc) (if (pairp ps) (spec-flat (car ps) (cdr ps) 0 0 0) (values 0 0 0)) (list a b sc))))
 
   ;; Returns the specificity of each complex selector of a parsed list, in order.
   (def css-selector-specificity ((sel CssSelector)) -> (list (list i64))
