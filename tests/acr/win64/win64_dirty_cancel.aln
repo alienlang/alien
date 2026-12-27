@@ -3,6 +3,7 @@
 ;;; Usage: win64_dirty_cancel.exe -- files <empty-directory> [<link-directory>] | cleanup <empty-directory> | stall <empty-directory> <release-file>
 ;;;        | subproc <empty-directory> <self-exe>
 ;;;   files    contents, Unicode names, errors, descriptors and first-class calls beside a ping pair
+;;;   positional  shared-descriptor positional I/O and read-only maps across workers
 ;;;   cleanup  kills with looping, waiting, closing and unlinking cleanups, then a kill storm
 ;;;   stall    a write to a full standard output pipe blocks until <release-file> exists. Pings and stat must
 ;;;            progress meanwhile, and the blocked writer must die with bounded cleanup
@@ -720,11 +721,183 @@
     (print "PASS win64_dirty_cancel: mode=subproc exec=ok proc=ok readlink=ok cancel=ok")
     0))
 
+;; Each actor writes and reads its own bytes through the same open description.
+(def- positional-rounds ((fd i64) (worker i64) (round i64)) -> bool !fs
+  (if (fx= round 16) t
+    (let* ((idx (fx+ (fx* worker 16) round)) (off (fx+ 4096 idx))
+           (b (bytes-byte (fxmod idx 251))))
+      (check "positional worker write" (fx= (fd-pwrite fd b off) 1))
+      (check "positional worker read" (equal (fd-pread fd 1 off) b))
+      (positional-rounds fd worker (fx+ round 1)))))
+
+;; Wait on a common start barrier so callers contend for the descriptor.
+(def- positional-worker ((parent pid) (fd i64) (worker i64)) (!fs !actors)
+  (check "positional worker start" (eq (recv) 'go))
+  (positional-rounds fd worker 0)
+  (send parent worker))
+
+;; Create the whole group before releasing the barrier.
+(def- positional-spawn ((parent pid) (fd i64) (i i64) (workers (list pid))) -> (list pid) (!actors !fs)
+  (if (fx= i 16) workers
+    (positional-spawn parent fd (fx+ i 1) (cons (spawn positional-worker (list parent fd i)) workers))))
+
+;; Release each actor's start message.
+(def- positional-go ((workers (list pid))) -> bool !actors
+  (if (null workers) t
+    (progn (send (car workers) 'go) (positional-go (cdr workers)))))
+
+;; Verify a distinct completion from every worker.
+(def- positional-wait ((left i64) (mask i64)) -> bool !actors
+  (if (fx= left 0) (check "positional worker mask" (fx= mask 65535))
+    (let ((idx (next "positional worker" 30000)))
+      (check "positional worker id" (and (fixnump idx) (fx>= idx 0) (fx< idx 16)))
+      (let ((bit (fxshl 1 idx)))
+        (check "duplicate positional worker" (fx= (fxand mask bit) 0))
+        (positional-wait (fx- left 1) (fxor mask bit))))))
+
+;; Exercise wrong-access descriptors in addition to the shared error table.
+(def- positional-permissions ((path str)) -> bool (!fs !try)
+  (let ((ro (fd-open path 0 0)) (wo (fd-open path 1 0)))
+    (check "positional access opens" (and (fx>= ro 0) (fx>= wo 0)))
+    (let ((bad-read (xa-try (lambda () (fd-pread wo 1 0)))))
+      (check "positional permissions" (and (fx= (fd-pwrite ro "x" 0) -9)
+                                            (eq (at bad-read 0) 'err) (equal (at bad-read 1) "File I/O error\n"))))
+    (check "positional permissions close" (and (fx= (fd-close ro) 0) (fx= (fd-close wo) 0)))))
+
+;; Positional reads and writes must preserve the cursor shared with sequential I/O.
+(def- positional-cursor ((fd i64)) -> bool (!io !fs !actors)
+  (check "sequential prefix" (fx= (sys-fd-write-bytes fd "HEAD" 0 4) 4))
+  (check "positional prefix" (fx= (fd-pwrite fd "tail" 4) 4))
+  (positional-go (positional-spawn (self) fd 0 nil))
+  (let ((b (sys-fd-read-bytes fd 4)))
+    (check "sequential read cursor" (and (fx= (len b) 4) (fx= (at b 0) 116) (fx= (at b 3) 108))))
+  (positional-wait 16 0)
+  (check "sequential write cursor" (fx= (sys-fd-write-bytes fd "!" 0 1) 1))
+  (check "sequential contents" (equal (fd-pread fd 9 0) "HEADtail!")))
+
+;; Mark the path read-only after opening and before the first positional transfer.
+;; ReOpenFile requests the original write access, so the open handle has to be used.
+(def- positional-fallback ((dir str)) -> bool (!io !fs !exec !actors)
+  (let* ((path (cat dir "/positional-fallback.bin")) (fd (fd-open path 22 420))
+         (win-path (s/replace-all path "/" "\\")))
+    (check "fallback open" (fx>= fd 0))
+    (check "set read-only attribute" (fx= (nth 0 (sys-exec (list "cmd.exe" "/c" "attrib" "+r" win-path) "")) 0))
+    (let* ((new (fd-open path 2 0)) (ok (if (fx< new 0) t (progn (fd-close new) nil))))
+      (check "read-only attribute refuses new write access" ok))
+    (positional-cursor fd)
+    (check "fallback close" (fx= (fd-close fd) 0))
+    (check "clear read-only attribute" (fx= (nth 0 (sys-exec (list "cmd.exe" "/c" "attrib" "-r" win-path) "")) 0))
+    (check "fallback unlink" (sys-unlink path))))
+
+;; A live view prevents Windows from truncating even after its descriptor is closed.
+(def- positional-truncate ((path str) (m i64)) -> bool !fs
+  (check "live mapping prevents truncation" (fx= (fd-open path 18 0) -5))
+  (check "unmap before truncation" (fx= (fd-munmap m) 0))
+  (let ((fd (fd-open path 18 0)))
+    (check "truncation after unmap" (and (fx>= fd 0) (fx= (fd-size fd) 0)))
+    (check "close truncated file" (fx= (fd-close fd) 0))))
+
+;; Use a nonzero low offset and a nonzero view delta above 4 GiB.
+(def- positional-high-offset ((dir str)) -> bool !fs
+  (let* ((path (cat dir "/positional-high.bin")) (fd (fd-open path 22 420))
+         (off 4295036928) (marker "high"))
+    (check "high-offset open" (fx>= fd 0))
+    (check "high-offset pwrite" (fx= (fd-pwrite fd marker off) 4))
+    (check "high-offset size and pread" (and (fx= (fd-size fd) (fx+ off 4)) (equal (fd-pread fd 4 off) marker)))
+    (let ((m (fd-mmap-ro fd 4 off)))
+      (check "high-offset mmap and length" (and (fx> m 0) (fx= (fd-mmap-len m) 4)))
+      (check "high-offset mapped bytes" (equal (bytes-from-tvec (fd-mmap-read-u8 m 0 4) 0 4) marker))
+      (check "high-offset unmap" (fx= (fd-munmap m) 0)))
+    (check "high-offset close and unlink" (and (fx= (fd-close fd) 0) (sys-unlink path)))))
+
+;; A mapping that returns to this actor is released before its next poll. A
+;; mapping whose dirty request is cancelled has to be released by the runtime.
+(def- positional-map-loop ((fd i64)) !fs
+  (let* ((m (fd-mmap-ro fd 4 0)) (rc (fd-munmap m)))
+    (check "live map/unmap in cancellation loop" (and (fx> m 0) (fx= rc 0)))
+    (positional-map-loop fd)))
+
+;; Keep the actor alive until monitoring is installed, then contend on the descriptor.
+(def- positional-map-victim ((parent pid) (fd i64)) (!fs !actors)
+  (check "map victim start" (eq (recv) 'go))
+  (send parent (self))
+  (positional-map-loop fd))
+
+;; Wait for each actor to enter the mapping loop while the earlier actors keep mapping.
+(def- positional-start-map-victims ((fd i64) (left i64) (victims (list pid))) -> (list pid) (!fs !actors)
+  (if (fx= left 0) victims
+    (let ((victim (spawn positional-map-victim (list (self) fd))))
+      (monitor victim)
+      (send victim 'go)
+      (check "map victim entered" (equal (next "map victim start" 10000) victim))
+      (positional-start-map-victims fd (fx- left 1) (cons victim victims)))))
+
+;; Kill each actor and wait for it to stop before testing the descriptor queue.
+(def- positional-stop-map-victims ((victims (list pid))) -> bool !actors
+  (if (null victims) t
+    (let ((victim (car victims)))
+      (sup/exit-actor victim 'kill)
+      (check "map victim down" (equal (next "map victim down" 10000) (list 'down victim 'error)))
+      (positional-stop-map-victims (cdr victims)))))
+
+;; A cancelled syscall can finish disposing of its view after the close is promoted.
+;; Allow that worker to finish. A leaked view keeps truncation blocked until timeout.
+(def- positional-await-truncate ((path str) (retries i64)) -> i64 (!fs !actors)
+  (let ((fd (fd-open path 18 0)))
+    (if (and (fx= fd -5) (fx> retries 0))
+      (progn (recv-timeout 10) (positional-await-truncate path (fx- retries 1)))
+      fd)))
+
+;; Drain the descriptor queue after killing the callers and verify no native view survives.
+(def- positional-kill-maps ((dir str)) -> bool (!fs !actors)
+  (let* ((path (cat dir "/positional-kill.bin")) (fd (fd-open path 22 420)))
+    (check "map cancellation setup" (and (fx>= fd 0) (fx= (fd-pwrite fd "maps" 0) 4)))
+    (positional-stop-map-victims (positional-start-map-victims fd 8 nil))
+    (check "close after cancelled maps" (fx= (fd-close fd) 0))
+    (let ((trunc (positional-await-truncate path 100)))
+      (check "cancelled mappings released" (fx>= trunc 0))
+      (check "map cancellation cleanup" (and (fx= (fd-close trunc) 0) (sys-unlink path))))))
+
+;; Check all bytes through the mapping, independently of the worker reads.
+(def- positional-mapped-bytes (mapped (i i64)) -> bool
+  (if (fx= i 256) t
+    (progn
+      (check "mapped positional byte" (fx= (at mapped i) (fxmod i 251)))
+      (positional-mapped-bytes mapped (fx+ i 1)))))
+
+;; Check cursor, EOF and mapping lifetime, then exercise forced fallback and large offsets.
+(def- run-positional ((dir str)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((path (cat dir "/positional.bin")) (fd (fd-open path 22 420)))
+    (check "positional open" (fx>= fd 0))
+    (positional-cursor fd)
+    (check "short read" (equal (fd-pread fd 4 4351) (bytes-byte 4)))
+    (check "positional EOF" (and (equal (fd-pread fd 1 4352) "") (equal (fd-pread fd 1 4294967296) "")))
+    (check "zero length read/write" (and (equal (fd-pread fd 0 0) "") (fx= (fd-pwrite fd "" 0) 0)))
+    (check "file size" (fx= (fd-size fd) 4352))
+    (positional-permissions path)
+    (let ((m (fd-mmap-ro fd 256 4096)))
+      (check "mapping length" (and (fx> m 0) (fx= (fd-mmap-len m) 256)))
+      (check "close with live mapping" (fx= (fd-close fd) 0))
+      (positional-mapped-bytes (fd-mmap-read-u8 m 0 256) 0)
+      (check "unmap" (fx= (fd-munmap m) 0))
+      (let* ((ro (fd-open path 0 0)) (m2 (fd-mmap-ro ro 8 0)))
+        (check "stale mapping" (and (fx> m2 0) (fx= (fd-mmap-len m) -22) (fx= (fd-munmap m) -22)
+                                    (fx= (fd-mmap-len m2) 8)))
+        (check "close second mapping descriptor" (fx= (fd-close ro) 0))
+        (positional-truncate path m2)))
+    (check "positional unlink" (sys-unlink path))
+    (positional-fallback dir)
+    (positional-kill-maps dir)
+    (positional-high-offset dir)
+    (print "PASS win64_dirty_cancel: mode=positional workers=16 rounds=16 truncate=ok fallback=ok cancel=ok high=ok")
+    0))
+
 ;; Select the mode. Unknown modes and missing arguments fail instead of passing an empty run.
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try !dyn)
   (let* ((av (cli-args)) (n (length av)) (mode (list-head-or av "")))
     (cond
       ((and (fx>= n 2) (fx<= n 3) (equal mode "files")) (run-files (nth 1 av) (if (fx= n 3) (nth 2 av) nil)))
+      ((and (fx= n 2) (equal mode "positional")) (run-positional (nth 1 av)))
       ((and (fx= n 2) (equal mode "cleanup")) (run-cleanup (nth 1 av)))
       ((and (fx= n 3) (equal mode "stall")) (run-stall (nth 1 av) (nth 2 av)))
       ((and (fx= n 1) (equal mode "stdin")) (run-stdin))
@@ -738,4 +911,4 @@
       ((equal mode "emit-lines")
        (write-stdout (cat (repeat-to "abcdefgh" 2047) "\r\n\r\n" (repeat-to "0123456789" 10000) "\nno_newline_eof")) 0)
       ((equal mode "slow-child") (recv-timeout 30000) 0)
-      (t (error "win64_dirty_cancel: expected -- files <dir> [<links>], cleanup|many <dir>, stall <dir> <release-file>, subproc <dir> <self-exe>, or stdin|message|limit|nil|file")))))
+      (t (error "win64_dirty_cancel: expected -- files <dir> [<links>], cleanup|many|positional <dir>, stall <dir> <release-file>, subproc <dir> <self-exe>, or stdin|message|limit|nil|file")))))

@@ -1373,15 +1373,28 @@
         (cat "(def xa-cli-main () -> i64 (!io !fs !fs-ro) (print " call ") 0)\n")
         nil (list (cat "unsupported Windows user target: " routine) 0 "")))
 
-;; Each call also appears in the grouped stock checks, which exercise the runtime behavior.
+;; Keep the descriptor probes together so the guide tracks both runtimes' descriptor coverage.
 (def- probes-acr-descriptors () -> (list any)
   (list
-    (rejected-descriptor "fd-pread" "(fd-pread 3 4 2)" "rt_b_fd_pread")
-    (rejected-descriptor "fd-pwrite" "(fd-pwrite 3 \"XY\" 2)" "rt_b_fd_pwrite")
+    (list "positioned descriptor I/O and read-only maps" ""
+      "(def xa-cli-main () -> i64 (!io !fs)
+  (let* ((fd (fd-open \"mapped.txt\" 22 420))
+         (w1 (fd-pwrite fd \"abcdef\" 0))
+         (w2 (fd-pwrite fd \"XY\" 2))
+         (n (fd-size fd))
+         (short (fd-pread fd 8 4))
+         (m (fd-mmap-ro fd n 0))
+         (close (fd-close fd))
+         (size (fd-mmap-len m))
+         (bytes (bytes-from-tvec (fd-mmap-read-u8 m 0 size) 0 size))
+         (unmap (fd-munmap m)))
+    (print (list 'positional w1 w2 n short size bytes close unmap))
+    0))
+"
+      nil (list "" 0 "(positional 6 2 6 \"ef\" 6 \"abXYef\" 0 0)"))
     (rejected-descriptor "fd-fstat" "(fd-fstat 3)" "rt_b_fd_fstat")
     (rejected-descriptor "fd-fstatat" "(fd-fstatat -100 \"a.txt\" 0)" "rt_b_fd_fstatat")
     (rejected-descriptor "fd-ftruncate" "(fd-ftruncate 3 4)" "rt_b_fd_ftruncate")
-    (rejected-descriptor "fd-size" "(fd-size 3)" "rt_b_fd_size")
     (rejected-descriptor "fd-renameat2" "(fd-renameat2 -100 \"a.txt\" -100 \"b.txt\" 0)" "rt_b_fd_renameat2")
     (rejected-descriptor "fd-unlinkat" "(fd-unlinkat -100 \"sub\" 512)" "rt_b_fd_unlinkat")
     (rejected-descriptor "sys-eaccess-x" "(sys-eaccess-x \"b.txt\")" "rt_b_sys_eaccess_x")
@@ -1390,7 +1403,6 @@
     (rejected-descriptor "fd-fsync-dir" "(fd-fsync-dir \"sub\")" "rt_acr_io_fd_fsync_dir")
     (rejected-descriptor "fd-fallocate" "(fd-fallocate 3 0 100)" "rt_b_fd_fallocate")
     (rejected-descriptor "fd-flock" "(fd-flock 3 2)" "rt_acr_io_fd_flock")
-    (rejected-descriptor "fd-mmap-ro" "(fd-mmap-ro 3 5 0)" "rt_b_fd_mmap_ro")
     (rejected-descriptor "fd-readdir" "(fd-readdir 3)" "rt_b_fd_readdir")))
 
 ;; Every probe, in the order the guide discusses the groups.
@@ -1425,8 +1437,10 @@
   (let ((stderr-text (nth 3 want))
         (windows-text (nth 4 want)))
     (and (fx= (at r 0) (nth 1 want))
-         (or (equal (nth 2 want) "") (s/contains (at r 1) (nth 2 want))
-             (and (not (null windows-text)) (s/contains (at r 1) windows-text)))
+         (if (nth 5 want)
+           (equal (at r 1) (nth 2 want))
+           (or (equal (nth 2 want) "") (s/contains (at r 1) (nth 2 want))
+               (and (not (null windows-text)) (s/contains (at r 1) windows-text))))
          (or (null stderr-text) (s/contains (at r 2) stderr-text)))))
 
 ;; True when the ACR getenv probe may raise or answer nil, but may not answer a value or exit with another status.
@@ -1485,6 +1499,34 @@
         (probe-one ctx (car probes) t stem)
         (probe-all ctx (cdr probes) (fx+ i 1))))))
 
+;; Run the same error table as the Wine probes on the two native Linux runtimes.
+(def- linux-descriptor-probe ((ctx (list any)) (src str) (want any) (acr bool) (st (list i64))) -> (list i64)
+  (!io !fs !exec)
+  (let* ((name (if acr "Linux ACR" "Linux stock"))
+         (dir (cat (ctx-dir ctx) "/run/" (if acr "fd-linux-acr" "fd-linux-stock")))
+         (exe (cat dir "/probe"))
+         (_dir (sh/mkdir-p dir))
+         (comp (alien-cmd ctx (append (if acr (list "--acr") nil)
+                                     (list "--target" "x86-64-linux" "--file" src "--out-elf" exe)))))
+    (if (fx= (at comp 0) 0)
+      (let ((run (sh/exec-in-dir dir nil (list "timeout" "60" exe) "")))
+        (check st (cat "positional descriptor errors: " name) (run-ok run want) (brief run)))
+      (check st (cat "positional descriptor errors: " name " compiles") nil (brief comp)))))
+
+;; Build one source with four runtimes, all using the same exact stdout expectation.
+(def- descriptor-errors ((ctx (list any)) (st (list i64))) -> (list i64) (!io !fs-ro !fs !exec !try)
+  (let* ((source (read-file (cat (ctx-repo ctx) "/tests/multi_target/fixtures/fd_positional_errors.aln")))
+         (want (list "" 0 "PASS positional descriptor errors\n" "" nil t))
+         (stem "fd-errors")
+         (src (cat (ctx-dir ctx) "/probes/" stem ".aln"))
+         (probe (list "positional descriptor errors" "" source want want)))
+    (write-file src source)
+    (->> st
+      (linux-descriptor-probe ctx src want nil)
+      (linux-descriptor-probe ctx src want t)
+      (probe-one ctx probe nil stem)
+      (probe-one ctx probe t stem))))
+
 ;; ---- Entry point ------------------------------------------------------------
 
 ;; Run the checks and report whether Wine coverage was skipped.
@@ -1510,7 +1552,7 @@
                   "update the Compiler Flags section alongside the Typed Alien-S flag cases"))
          (st4 (flag-checks ctx (flag-cases ctx) 0 flags))
          (st5 (dll-check ctx st4))
-         (res (probe-all ctx (all-probes) 0 st5))
+         (res (descriptor-errors ctx (probe-all ctx (all-probes) 0 st5)))
          (status (cond ((fx> (nth 1 res) 0) "FAILED")
                        ((fx> (nth 2 res) 0) "PASSED-WITH-SKIPS")
                        (t "PASSED"))))

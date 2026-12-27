@@ -157,6 +157,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Split the POSIX leaf and UIKit parity fixtures while preserving their import paths.
 - Restored ML Mobile Lean verification by refreshing the typed prelude and two quantization proof digests, with a negative test that a changed typed prelude is rejected.
 - Split the iOS UIKit parity fixtures into two files under 1,400 lines each, preserving all references and checks.
+- Win64 ACR descriptors now support positional reads and writes without moving the sequential file
+  cursor, and read-only mappings retain their length and contents after the descriptor closes.
 - The OS media gate's decisions moved from C to Typed Alien-S (`ext/audio_rt/native/adsp_os_media_gate.c`:
   118 to 96 lines, and the public header didn't change). Gate steps chase the ring's stored permit pointer and
   own every argument check, authorization, frame cap, and mute around the caller callbacks, because Alien-S

@@ -1,0 +1,44 @@
+;;; Shared Linux and Win64 probe for positional I/O and mapping errors, with and without ACR.
+
+;; Expose the error message as a value so the same rows also check the exception text.
+(def- read-result ((fd i64) (n i64) (off i64)) -> any (!fs !try)
+  (let ((r (xa-try (lambda () (fd-pread fd n off)))))
+    (if (eq (at r 0) 'err) (list 'raised (at r 1)) (at r 1))))
+
+;; Check the complete row value, including the error message and its newline.
+(def- check-rows ((rows (list any))) -> bool
+  (if (null rows) t
+    (let ((row (car rows)))
+      (if (equal (nth 1 row) (nth 2 row))
+        (check-rows (cdr rows))
+        (error (cat (car row) " got " (format-sexp (nth 1 row)) ", expected " (format-sexp (nth 2 row))))))))
+
+;; Compare each result before any subsequent file open can reuse the closed descriptor.
+(def xa-cli-main () -> i64 (!io !fs !try)
+  (let* ((path "fd-positional-errors.bin")
+         (fd (fd-open path 22 420))
+         (_written (if (and (fx>= fd 0) (fx= (fd-pwrite fd "abcdef" 0) 6)) t (error "fixture write")))
+         (closed (fd-open path 0 0))
+         (_closed (if (and (fx>= closed 0) (fx= (fd-close closed) 0)) t (error "fixture close")))
+         (io-error (list 'raised "File I/O error\n"))
+         (rows (list
+           (list "pread negative offset" (read-result fd 1 -1) io-error)
+           (list "pread oversized length" (read-result fd 67108865 0) io-error)
+           (list "pread negative length" (read-result fd -1 0) io-error)
+           (list "pread closed descriptor" (read-result closed 1 0) io-error)
+           (list "pread zero bytes on closed descriptor" (read-result closed 0 0) "")
+           (list "pread zero bytes at negative offset" (read-result fd 0 -1) io-error)
+           (list "pread zero bytes on out-of-range descriptor" (read-result -1 0 0) io-error)
+           (list "pwrite no bytes on closed descriptor" (fd-pwrite closed "" 0) 0)
+           (list "pwrite closed descriptor" (fd-pwrite closed "x" 0) -9)
+           (list "pwrite negative offset" (fd-pwrite fd "x" -1) -22)
+           (list "pwrite descriptor range first" (fd-pwrite -1 "x" -1) -9)
+           (list "mmap closed descriptor" (fd-mmap-ro closed 1 0) -22)
+           (list "mmap descriptor range first" (fd-mmap-ro -1 0 0) -9)
+           (list "mmap empty length" (fd-mmap-ro fd 0 0) -22)
+           (list "mmap unaligned offset" (fd-mmap-ro fd 1 1) -22)
+           (list "mmap beyond EOF" (fd-mmap-ro fd 7 0) -22))))
+    (check-rows rows)
+    (if (and (fx= (fd-close fd) 0) (sys-unlink path)) t (error "fixture cleanup"))
+    (print "PASS positional descriptor errors")
+    0))
