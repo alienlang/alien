@@ -2874,6 +2874,29 @@ static inline W4cSlot w4c_pack_slot(const RtSlot *s, bool tag) {
                      1u | ((s->is_cuda && s->dev_ptr) ? 2u : 0u) | (tag ? 4u : 0u)};
 }
 
+/* Finishes a module load: r is what cuModuleLoadDataEx(mod, ...) returned, with *mod NULL before the call. Looks up
+ * names[0..n) into out_fn, which holds n >= 0 handles. On failure clears *mod and out_fn and reports ERR_CUDA: load_fmt
+ * takes the result code (0 when the driver returned no module), fn_fmt the kernel name and the result code. Only a failed
+ * lookup unloads the module: what a failed load wrote is undefined, so it is ignored. The caller names the image in its own
+ * cuModuleLoadDataEx call, because tools/scripts/ptx/pack-ptx.aln compresses only images that it finds there. */
+static __attribute__((unused)) bool rt_cu_module_fns(RtState *st, CUresult r, CUmodule *mod, const char *const *names, int n,
+                                                     CUfunction *out_fn, const char *load_fmt, const char *fn_fmt,
+                                                     char *errcode, char *errbuf, size_t errsz) {
+    int i = 0;
+    const bool loaded = r == CUDA_SUCCESS && *mod;
+    if (loaded) {
+        while (i < n && (r = st->cu.cuModuleGetFunction(&out_fn[i], *mod, names[i])) == CUDA_SUCCESS) ++i;
+        if (i >= n) return true;
+        (void)st->cu.cuModuleUnload(*mod);
+    }
+    *mod = NULL;
+    strcpy(errcode, "ERR_CUDA");
+    if (loaded) snprintf(errbuf, errsz, fn_fmt, names[i], (int)r);
+    else snprintf(errbuf, errsz, load_fmt, (int)r);
+    while (n > 0) out_fn[--n] = NULL;
+    return false;
+}
+
 #endif /* ALIEN_ML_RT_COMMON_H */
 
 /* Forward declarations shared between modules, defined in alien_ml_rt.c and rt_cuda_streams.h.
