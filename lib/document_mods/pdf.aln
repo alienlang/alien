@@ -24,6 +24,7 @@
           make-column default-table make-tablestyle table bar-chart line-chart writer-y writer-error)
 
   (import result :as r)
+  (import macros :only (let-result))
   (import pdf_obj :as po)
   (import pdf_read :as rd)
   (import pdf_text :as tx)
@@ -90,11 +91,8 @@
 
   ;; Opens a document and extracts the text of every page.
   (def document-text ((s str)) -> (r/Result (list str) str)
-    (match (rd/open s)
-      ((r/Err e) (r/Err e))
-      ((r/Ok d) (match (rd/pages d)
-                  ((r/Err e) (r/Err e))
-                  ((r/Ok ps) (tx/pages-text d ps))))))
+    (let-result (r/Ok r/Err) ((d (rd/open s)) (ps (rd/pages d)))
+      (tx/pages-text d ps)))
 
   ;; The standard Info fields that are present, as (key . UTF-8 value) pairs.
   (def metadata ((d rd/Doc)) -> (list (pair str str)) (rd/metadata d))
@@ -112,7 +110,8 @@
   ;; Keeps annotations with a URI.
   (def- links-of ((xs (list rd/Annot)) (acc (list (pair str (vec f64))))) -> (list (pair str (vec f64)))
     (if (null xs) (reverse acc)
-      (links-of (cdr xs) (if (fx> (len (rd/annot-uri (car xs))) 0) (cons (cons (rd/annot-uri (car xs)) (rd/annot-rect (car xs))) acc) acc))))
+      (let* ((a (car xs)) (uri (rd/annot-uri a)))
+        (links-of (cdr xs) (if (fx> (len uri) 0) (cons (cons uri (rd/annot-rect a)) acc) acc)))))
 
   ;; The outline as (title level page-index) records in pre-order.
   (def outline ((d rd/Doc) (ps (vec rd/Page))) -> (list rd/Outline) (rd/outlines d ps))

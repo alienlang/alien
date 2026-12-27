@@ -7,28 +7,22 @@
   (import html5_tags :as tg)
   (import html5_body :as bd)
 
-  ;; Pops until the current node is an HTML element whose tag is one of t1, t2, t3, template or html.
-  (def- clear-back ((m !i64-vec) (t1 i64) (t2 i64) (t3 i64)) -> !i64-vec
+  ;; Pops to a table, section or row context, stopping at template or html in all three modes.
+  (def- clear-back ((m !i64-vec) (tag i64)) -> !i64-vec
     (let* ((cur (d/stack-top m)) (t0 (d/nd-tag m cur)))
       (if (or (fx<= (d/reg m sp) 1)
-              (and (d/html-elem? m cur) (or (fx= t0 t1) (fx= t0 t2) (fx= t0 t3) (fx= t0 (tg/tag template)) (fx= t0 (tg/tag html)))))
-        m (clear-back (d/pop-open m) t1 t2 t3))))
-
-  ;; Clears the stack back to a table context.
-  (def- clear-table ((m !i64-vec)) -> !i64-vec
-    (clear-back m (tg/tag table) (tg/tag table) (tg/tag table)))
-
-  ;; Clears the stack back to a table body context.
-  (def- clear-tbody ((m !i64-vec)) -> !i64-vec
-    (clear-back m (tg/tag tbody) (tg/tag tfoot) (tg/tag thead)))
-
-  ;; Clears the stack back to a table row context.
-  (def- clear-row ((m !i64-vec)) -> !i64-vec
-    (clear-back m (tg/tag tr) (tg/tag tr) (tg/tag tr)))
+              (and (d/html-elem? m cur)
+                   (or (fx= t0 tag) (fx= t0 (tg/tag template)) (fx= t0 (tg/tag html))
+                       (and (fx= tag (tg/tag tbody)) (section-tag? t0)))))
+        m (clear-back (d/pop-open m) tag))))
 
   ;; True when an HTML element with tag t0 is in table scope.
   (def- in-table-scope? ((m &i64-vec) (t0 i64)) -> bool
     (d/in-scope? m t0 3))
+
+  ;; Switches insertion modes and reprocesses the current token.
+  (def- redo-mode ((m !i64-vec) (md i64)) -> !i64-vec
+    (d/set-redo (d/set-reg m mode md)))
 
   ;; In table "anything else": process with in body rules while foster parenting is enabled.
   (def- table-else ((m !i64-vec)) -> !i64-vec
@@ -50,11 +44,13 @@
   ;; Start tags in table.
   (def- table-start ((m !i64-vec) (ps d/ParseSrc) (t0 i64)) -> !i64-vec
     (tg/tag-case t0
-      ((caption) (d/set-reg (bd/ins (d/afl-push-marker (clear-table m)) ps t0) mode (d/md in-caption)))
-      ((colgroup) (d/set-reg (bd/ins (clear-table m) ps t0) mode (d/md in-column-group)))
-      ((col) (d/set-redo (d/set-reg (bd/ins-empty (clear-table m) ps (tg/tag colgroup)) mode (d/md in-column-group))))
-      ((tbody tfoot thead) (d/set-reg (bd/ins (clear-table m) ps t0) mode (d/md in-table-body)))
-      ((td th tr) (d/set-redo (d/set-reg (bd/ins-empty (clear-table m) ps (tg/tag tbody)) mode (d/md in-table-body))))
+      ((caption) (d/set-reg (bd/ins (d/afl-push-marker (clear-back m (tg/tag table))) ps t0) mode (d/md in-caption)))
+      ((colgroup tbody tfoot thead)
+       (d/set-reg (bd/ins (clear-back m (tg/tag table)) ps t0) mode (if (fx= t0 (tg/tag colgroup)) (d/md in-column-group) (d/md in-table-body))))
+      ((col td th tr)
+       (let ((col? (fx= t0 (tg/tag col))))
+         (redo-mode (bd/ins-empty (clear-back m (tg/tag table)) ps (if col? (tg/tag colgroup) (tg/tag tbody)))
+                    (if col? (d/md in-column-group) (d/md in-table-body)))))
       ((table) (close-table m t))
       ((style script template) (d/set-use m (d/md in-head)))
       ((input) (if (d/tattr-is-ci? m ps "type" "hidden") (d/pop-open (bd/ins m ps t0)) (table-else m)))
@@ -80,8 +76,8 @@
       ((or (fx= k (d/tt chars)) (fx= k (d/tt nul)))
        (let* ((cur (d/stack-top m)) (ct (d/nd-tag m cur)) (mode (d/reg m mode)))
          (if (and (d/html-elem? m cur) (or (fx= ct (tg/tag table)) (fx= ct (tg/tag template)) (fx= ct (tg/tag tr)) (section-tag? ct)))
-           (d/set-redo (d/set-reg (d/set-reg (d/set-reg (d/set-reg (d/set-reg m ptt-head -1) ptt-tail -1) ptt-nonws 0)
-                                              omode mode) mode (d/md in-table-text)))
+           (redo-mode (d/set-reg (d/set-reg (d/set-reg (d/set-reg m ptt-head -1) ptt-tail -1) ptt-nonws 0) omode mode)
+                      (d/md in-table-text))
            (table-else m))))
       ((fx= k (d/tt start)) (table-start m ps t0))
       ((fx= k (d/tt end))
@@ -114,7 +110,7 @@
       (t
        (let* ((head (d/reg m ptt-head)) (nonws (d/reg m ptt-nonws)) (om (d/reg m omode))
               ((m1 !i64-vec) (flush-pieces (if (fx= nonws 0) m (d/reconstruct-afe (d/set-reg (d/set-reg m foster 1) fsok 0))) head)))
-         (d/set-redo (d/set-reg (d/set-reg m1 foster 0) mode om))))))
+         (redo-mode (d/set-reg m1 foster 0) om)))))
 
   ;; Closes the caption when one is in table scope (redo? reprocesses the token in table).
   (def- close-caption ((m !i64-vec) (redo? bool)) -> !i64-vec
@@ -135,7 +131,7 @@
   ;; In column group "anything else": leaves the colgroup and reprocesses in table (ignored without one).
   (def- colgroup-else ((m !i64-vec)) -> !i64-vec
     (let ((cur (d/stack-top m)))
-      (if (d/is-tag? m cur (tg/tag colgroup)) (d/set-redo (d/set-reg (d/pop-open m) mode (d/md in-table))) m)))
+      (if (d/is-tag? m cur (tg/tag colgroup)) (d/set-redo (colgroup-leave m)) m)))
 
   ;; Leaves the colgroup for the whitespace-prefix splitter (the caller sets up the redo).
   (def- colgroup-leave ((m !i64-vec)) -> !i64-vec
@@ -169,41 +165,35 @@
   ;; Leaves the current table section and reprocesses in table, when a section is in table scope.
   (def- leave-section ((m !i64-vec)) -> !i64-vec
     (if (or (in-table-scope? m (tg/tag tbody)) (in-table-scope? m (tg/tag thead)) (in-table-scope? m (tg/tag tfoot)))
-      (d/set-redo (d/set-reg (d/pop-open (clear-tbody m)) mode (d/md in-table))) m))
-
-  ;; The in table body insertion mode (13.2.6.4.13).
-  (def- in-table-body-mode ((m !i64-vec) (ps d/ParseSrc) (k i64) (t0 i64)) -> !i64-vec
-    (cond
-      ((and (fx= k (d/tt start)) (fx= t0 (tg/tag tr))) (d/set-reg (bd/ins (clear-tbody m) ps t0) mode (d/md in-row)))
-      ((and (fx= k (d/tt start)) (or (fx= t0 (tg/tag th)) (fx= t0 (tg/tag td))))
-       (d/set-redo (d/set-reg (bd/ins-empty (clear-tbody m) ps (tg/tag tr)) mode (d/md in-row))))
-      ((and (fx= k (d/tt end)) (section-tag? t0)) (leave-scoped m t0 1 (d/md in-table) nil))
-      ((or (and (fx= k (d/tt start)) (table-tag? t0)) (and (fx= k (d/tt end)) (fx= t0 (tg/tag table))))
-       (leave-section m))
-      ((and (fx= k (d/tt end)) (body-or-table-tag? t0)) m)
-      (t (d/set-use m (d/md in-table)))))
+      (redo-mode (d/pop-open (clear-back m (tg/tag tbody))) (d/md in-table)) m))
 
   ;; When t0 is in table scope, clears back, pops and sets the mode with optional `redo?`.
   (def- leave-scoped ((m !i64-vec) (t0 i64) (clr i64) (md i64) (redo? bool)) -> !i64-vec
     (if (not (in-table-scope? m t0)) m
-      (let (((m3 !i64-vec) (d/set-reg (d/pop-open (if (fx= clr 1) (clear-tbody m) (clear-row m))) mode md)))
+      (let (((m3 !i64-vec) (d/set-reg (d/pop-open (if (fx= clr 1) (clear-back m (tg/tag tbody)) (clear-back m (tg/tag tr)))) mode md)))
         (if redo? (d/set-redo m3) m3))))
 
   ;; Leaves the current row when a tr is in table scope (redo? reprocesses in table body).
   (def- leave-row ((m !i64-vec) (redo? bool)) -> !i64-vec
     (leave-scoped m (tg/tag tr) 2 (d/md in-table-body) redo?))
 
-  ;; The in row insertion mode (13.2.6.4.14).
-  (def- in-row-mode ((m !i64-vec) (ps d/ParseSrc) (k i64) (t0 i64)) -> !i64-vec
+  ;; In table body and in row (13.2.6.4.13-14) share token dispatch and defer other tokens to in table.
+  (def- in-rows-mode ((m !i64-vec) (ps d/ParseSrc) (k i64) (t0 i64) (row? bool)) -> !i64-vec
     (cond
-      ((and (fx= k (d/tt start)) (or (fx= t0 (tg/tag th)) (fx= t0 (tg/tag td))))
-       (d/afl-push-marker (d/set-reg (bd/ins (clear-row m) ps t0) mode (d/md in-cell))))
-      ((and (fx= k (d/tt end)) (fx= t0 (tg/tag tr))) (leave-row m nil))
-      ((or (and (fx= k (d/tt start)) (table-tag? t0)) (and (fx= k (d/tt end)) (fx= t0 (tg/tag table))))
-       (leave-row m t))
-      ((and (fx= k (d/tt end)) (section-tag? t0))
-       (if (in-table-scope? m t0) (leave-row m t) m))
-      ((and (fx= k (d/tt end)) (body-or-table-tag? t0)) m)
+      ((fx= k (d/tt start))
+       (cond ((or (fx= t0 (tg/tag th)) (fx= t0 (tg/tag td)))
+              (if row? (d/afl-push-marker (d/set-reg (bd/ins (clear-back m (tg/tag tr)) ps t0) mode (d/md in-cell)))
+                (redo-mode (bd/ins-empty (clear-back m (tg/tag tbody)) ps (tg/tag tr)) (d/md in-row))))
+             ((and (not row?) (fx= t0 (tg/tag tr))) (d/set-reg (bd/ins (clear-back m (tg/tag tbody)) ps t0) mode (d/md in-row)))
+             ((table-tag? t0) (if row? (leave-row m t) (leave-section m)))
+             (t (d/set-use m (d/md in-table)))))
+      ((fx= k (d/tt end))
+       (cond ((and row? (fx= t0 (tg/tag tr))) (leave-row m nil))
+             ((fx= t0 (tg/tag table)) (if row? (leave-row m t) (leave-section m)))
+             ((section-tag? t0) (if row? (if (in-table-scope? m t0) (leave-row m t) m)
+                                  (leave-scoped m t0 1 (d/md in-table) nil)))
+             ((body-or-table-tag? t0) m)
+             (t (d/set-use m (d/md in-table)))))
       (t (d/set-use m (d/md in-table)))))
 
   ;; Closes the current cell: implied end tags, pop through td or th, clear formatting to the marker.
@@ -235,7 +225,6 @@
       ((9) (in-table-text-mode m ps k src a b))
       ((10) (in-caption-mode m k t0))
       ((11) (in-column-group-mode m ps k t0 src a b))
-      ((12) (in-table-body-mode m ps k t0))
-      ((13) (in-row-mode m ps k t0))
+      ((12 13) (in-rows-mode m ps k t0 (fx= mode 13)))
       ((14) (in-cell-mode m k t0))
       (else m))))

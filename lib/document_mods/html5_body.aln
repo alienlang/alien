@@ -45,15 +45,15 @@
 
   ;; True when the current node is an HTML element with tag t0.
   (def- top-is? ((m &i64-vec) (t0 i64)) -> bool
-    (let ((cur (d/stack-top m))) (d/is-tag? m cur t0)))
+    (d/is-tag? m (d/stack-top m) t0))
 
   ;; Character tokens: reconstruct the active formatting elements, insert, and clear frameset-ok on non-whitespace
   ;; (the scan is skipped once frameset-ok is already cleared).
   (def- body-chars ((m !i64-vec) (ps d/ParseSrc) (src i64) (a i64) (b i64)) -> !i64-vec
     (let* (((m1 !i64-vec) (d/reconstruct-afe m))
-           (nonws (and (not (fx= (d/reg m1 fsok) 0)) (fx< (d/first-non-ws ps src a b) b)))
-           ((m2 !i64-vec) (d/insert-chars m1 src a b)))
-      (if nonws (d/set-reg m2 fsok 0) m2)))
+           ((m2 !i64-vec) (if (and (not (fx= (d/reg m1 fsok) 0)) (fx< (d/first-non-ws ps src a b) b))
+                          (d/set-reg m1 fsok 0) m1)))
+      (d/insert-chars m2 src a b)))
 
   ;; True when the c 3-word attribute records at blk include the name reference (ns na nb).
   (def- has-attr? ((m &i64-vec) (ps d/ParseSrc) (blk i64) (c i64) (ns i64) (na i64) (nb i64)) -> bool
@@ -95,6 +95,10 @@
   (def- pop-to-root ((m !i64-vec)) -> !i64-vec
     (if (fx<= (d/reg m sp) 1) m (pop-to-root (d/pop-open m))))
 
+  ;; Generates implied end tags, then pops the named element.
+  (def- pop-implied ((m !i64-vec) (tag i64) (except i64)) -> !i64-vec
+    (d/pop-until-tag (d/gen-implied m except) tag))
+
   ;; A start tag frameset in body replaces the body when frameset-ok still holds.
   (def- start-frameset ((m !i64-vec) (ps d/ParseSrc)) -> !i64-vec
     (let ((body (d/stack-at m 1)))
@@ -109,7 +113,7 @@
       (let* ((node (i64-vec-ref m (fx+ (d/reg m stack) i))) (nt (d/nd-tag m node)) (html (d/html-elem? m node)))
         (cond
           ((and html (if dd? (or (fx= nt (tg/tag dd)) (fx= nt (tg/tag dt))) (fx= nt (tg/tag li))))
-           (d/pop-until-tag (d/gen-implied m nt) nt))
+           (pop-implied m nt nt))
           ((and (d/special? m node)
                 (not (and html (or (fx= nt (tg/tag address)) (fx= nt (tg/tag div)) (fx= nt (tg/tag p))))))
            m)
@@ -131,7 +135,7 @@
 
   ;; Start tag button closes an open button first.
   (def- start-button ((m !i64-vec) (ps d/ParseSrc)) -> !i64-vec
-    (let (((m2 !i64-vec) (if (d/in-scope? m (tg/tag button) 0) (d/pop-until-tag (d/gen-implied m 0) (tg/tag button)) m)))
+    (let (((m2 !i64-vec) (if (d/in-scope? m (tg/tag button) 0) (pop-implied m (tg/tag button) 0) m)))
       (d/set-reg (ins (d/reconstruct-afe m2) ps (tg/tag button)) fsok 0)))
 
   ;; Active formatting index of the last element with tag t0 after the last marker, or -1.
@@ -207,7 +211,7 @@
   (def- hidden-input? ((m &i64-vec) (ps d/ParseSrc)) -> bool
     (d/tattr-is-ci? m ps "type" "hidden"))
 
-  ;; Dispatches start tags in body, part one (structure, lists, forms and formatting).
+  ;; Dispatches start tags in body, including foreign roots and raw-text elements.
   (def- body-start ((m !i64-vec) (ps d/ParseSrc) (t0 i64) (self i64)) -> !i64-vec
     (tg/tag-case t0
       ((html) (start-html m ps))
@@ -216,7 +220,7 @@
       ((frameset) (start-frameset m ps))
       ((address article aside blockquote center details dialog dir div dl fieldset figcaption figure footer header
         hgroup main menu nav ol p search section summary ul)
-       (ins (if (fx< (i64-vec-ref m (fx+ 1088 (tg/tag p))) 0) m (close-p-if m)) ps t0))
+       (ins (close-p-if m) ps t0))
       ((h1 h2 h3 h4 h5 h6) (start-heading m ps t0))
       ((pre listing) (d/set-reg (d/set-reg (ins (close-p-if m) ps t0) skiplf 1) fsok 0))
       ((form) (start-form m ps))
@@ -226,34 +230,25 @@
       ((a) (start-a m ps))
       ((b big code em font i s small strike strong tt u) (start-formatting m ps t0))
       ((nobr) (start-nobr m ps))
-      (else (body-start2 m ps t0 self))))
-
-  ;; Dispatches start tags in body, part two (objects, tables, void and raw-text elements, foreign roots).
-  (def- body-start2 ((m !i64-vec) (ps d/ParseSrc) (t0 i64) (self i64)) -> !i64-vec
-    (tg/tag-case t0
       ((applet marquee object) (d/set-reg (d/afl-push-marker (ins (d/reconstruct-afe m) ps t0)) fsok 0))
       ((table)
        (let* (((m1 !i64-vec) (if (fx= (d/reg m quirks) 1) m (close-p-if m)))
               ((m2 !i64-vec) (d/set-reg (ins m1 ps t0) fsok 0)))
          (d/set-reg m2 mode (d/md in-table))))
-      ((area br embed img keygen wbr) (start-void m ps t0 t t t))
+      ((area br embed img keygen wbr image) (start-void m ps (if (fx= t0 (tg/tag image)) (tg/tag img) t0) t t t))
       ((input) (if (select-context? m) m
                  (let ((hid (hidden-input? m ps)))
                    (start-void (close-select-if m) ps t0 t t (not hid)))))
       ((param source track) (start-void m ps t0 t nil nil))
-      ((hr) (let* (((m1 !i64-vec) (close-p-if m)) )
+      ((hr) (let (((m1 !i64-vec) (close-p-if m)))
               (start-void (if (d/in-scope? m1 (tg/tag select) 0) (d/gen-implied m1 0) m1) ps t0 t nil t)))
-      ((image) (start-void m ps (tg/tag img) t t t))
       ((textarea) (d/set-reg (d/set-reg (raw-text m ps t0 1) skiplf 1) fsok 0))
       ((xmp) (raw-text (d/set-reg (d/reconstruct-afe (close-p-if m)) fsok 0) ps t0 2))
-      ((iframe) (raw-text (d/set-reg m fsok 0) ps t0 2))
-      ((noembed) (raw-text m ps t0 2))
+      ((iframe noembed) (raw-text (if (fx= t0 (tg/tag iframe)) (d/set-reg m fsok 0) m) ps t0 2))
       ((select) (start-select m ps))
       ((optgroup option) (start-option m ps t0))
-      ((rb rtc) (start-ruby m ps t0 0))
-      ((rp rt) (start-ruby m ps t0 (tg/tag rtc)))
-      ((math) (start-foreign m ps t0 2 self))
-      ((svg) (start-foreign m ps t0 1 self))
+      ((rb rtc rp rt) (start-ruby m ps t0 (if (or (fx= t0 (tg/tag rp)) (fx= t0 (tg/tag rt))) (tg/tag rtc) 0)))
+      ((math svg) (start-foreign m ps t0 (if (fx= t0 (tg/tag math)) 2 1) self))
       ((caption col colgroup frame head tbody td tfoot th thead tr) m)
       (else (ins (if (fx= (d/reg m afn) 0) m (d/reconstruct-afe m)) ps t0))))
 
@@ -264,8 +259,7 @@
       ((not (if (fx= kind 2) (d/heading-in-scope? m) (d/in-scope? m t0 (if (fx= t0 (tg/tag li)) 1 0))))
        m)
       (t
-       (let (((m2 !i64-vec) (d/gen-implied m (if (fx= kind 1) t0 0))))
-         (if (fx= kind 2) (d/pop-until-heading m2) (d/pop-until-tag m2 t0))))))
+       (if (fx= kind 2) (d/pop-until-heading (d/gen-implied m 0)) (pop-implied m t0 (if (fx= kind 1) t0 0))))))
 
   ;; End tag form: inside template contents the nearest form in scope closes, elsewhere the form element pointer.
   (def- end-form ((m !i64-vec)) -> !i64-vec
@@ -280,7 +274,7 @@
 
   ;; End tags applet, marquee and object also clear the formatting list to the last marker.
   (def- end-applet ((m !i64-vec) (t0 i64)) -> !i64-vec
-    (if (d/in-scope? m t0 0) (d/afl-clear-to-marker (d/pop-until-tag (d/gen-implied m 0) t0)) m))
+    (if (d/in-scope? m t0 0) (d/afl-clear-to-marker (pop-implied m t0 0)) m))
 
   ;; End tags body and html switch to after body when a body is in scope (html reprocesses).
   (def- end-body ((m !i64-vec) (html? bool)) -> !i64-vec
@@ -291,8 +285,7 @@
   (def- body-end ((m !i64-vec) (ps d/ParseSrc) (t0 i64)) -> !i64-vec
     (tg/tag-case t0
       ((template) (d/set-use m (d/md in-head)))
-      ((body) (end-body m nil))
-      ((html) (end-body m t))
+      ((body html) (end-body m (fx= t0 (tg/tag html))))
       ((address article aside blockquote button center details dialog dir div dl fieldset figcaption figure footer
         header hgroup listing main menu nav ol pre search section select summary ul)
        (end-scoped m t0 0))
@@ -345,22 +338,19 @@
   ;; Adoption agency inner loop (step 4.13) walking up from stack index ni toward the formatting element fe; leaves
   ;; the last node in tmp1 and the bookmark node (insert after it) in tmp2.
   (def- aaa-inner ((m !i64-vec) (fe i64) (fb i64) (ni i64) (last i64) (bm i64) (inner i64)) -> !i64-vec
-    (if (or (fx<= ni 0) (not (fx= (d/reg m err) 0)))
-      (d/set-reg (d/set-reg m tmp1 last) tmp2 bm)
-      (let* ((ni2 (fx- ni 1))
-             (node (d/stack-at m ni2))
-             (inner2 (fx+ inner 1)))
-        (if (fx= node fe)
-          (d/set-reg (d/set-reg m tmp1 last) tmp2 bm)
-          (let* ((ai (d/afl-pos m node)) (drop (and (fx> inner2 3) (fx>= ai 0)))
-                 ((m2 !i64-vec) (if drop (d/afl-remove m node) m)))
-            (if (or drop (fx< ai 0))
-              (aaa-inner (d/remove-from-stack m2 node) fe fb ni2 last bm inner2)
-              (let* (((m3 !i64-vec) (d/clone-element m2 node))
-                     (nn (d/reg m3 tmp0))
-                     ((m4 !i64-vec) (d/stack-replace (d/afl-set m3 ai nn) ni2 nn))
-                     ((m5 !i64-vec) (d/append-child m4 nn last)))
-                (aaa-inner m5 fe fb ni2 nn (if (fx= last fb) nn bm) inner2))))))))
+    (let* ((ni2 (fx- ni 1))
+           (node (if (or (fx<= ni 0) (not (fx= (d/reg m err) 0))) fe (d/stack-at m ni2))))
+      (if (fx= node fe)
+        (d/set-reg (d/set-reg m tmp1 last) tmp2 bm)
+        (let* ((inner2 (fx+ inner 1)) (ai (d/afl-pos m node)) (drop (and (fx> inner2 3) (fx>= ai 0)))
+               ((m2 !i64-vec) (if drop (d/afl-remove m node) m)))
+          (if (or drop (fx< ai 0))
+            (aaa-inner (d/remove-from-stack m2 node) fe fb ni2 last bm inner2)
+            (let* (((m3 !i64-vec) (d/clone-element m2 node))
+                   (nn (d/reg m3 tmp0))
+                   ((m4 !i64-vec) (d/stack-replace (d/afl-set m3 ai nn) ni2 nn))
+                   ((m5 !i64-vec) (d/append-child m4 nn last)))
+              (aaa-inner m5 fe fb ni2 nn (if (fx= last fb) nn bm) inner2)))))))
 
   ;; Adoption agency steps 4.10-4.19 once the formatting element (stack index si) and furthest block (fbi) are known.
   (def- aaa-core ((m !i64-vec) (subject i64) (outer i64) (fe i64) (si i64) (fbi i64))
