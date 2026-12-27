@@ -99,13 +99,19 @@
                (fxand (fxor (inputframe-tx f) (inputframe-ty f)) -65536))
          0))
 
+  ;; Repeat count of a valid span, or zero when any field is out of range.
+  (defmacro span-ticks (r b x y)
+    `(if (fx= (fxor (fxand (fxor ,r ,b) -256) (fxand (fxor ,x ,y) -65536)) 0) ,r 0))
+
   ;; Validate repeat in [1, 255], buttons in [0, 255], and tx, ty in [0, 65535].
   (def rle-span-valid? ((sp RleSpan)) -> bool
     (let ((r (rlespan-repeat sp)))
-      (and (fx= (fxor (fxand (fxor r (rlespan-buttons sp)) -256)
-                      (fxand (fxor (rlespan-tx sp) (rlespan-ty sp)) -65536))
-                0)
-           (not (fx= r 0)))))
+      (not (fx= (span-ticks r (rlespan-buttons sp) (rlespan-tx sp) (rlespan-ty sp)) 0))))
+
+  ;; Read all four fields once for the tick counter.
+  (def- checked-span-ticks ((sp RleSpan)) -> i64
+    (let ((r (rlespan-repeat sp)))
+      (span-ticks r (rlespan-buttons sp) (rlespan-tx sp) (rlespan-ty sp))))
 
   ;; Clamp the requested budget to [0, wire limit] so every recording can be encoded.
   (def recorder-new-capped ((max-spans i64)) -> ReplayRecorder
@@ -179,10 +185,8 @@
   (def- total-ticks-loop ((spans (vec RleSpan)) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n)
       acc
-      (let ((sp (at spans i)))
-        (if (rle-span-valid? sp)
-          (total-ticks-loop spans (fx+ i 1) n (fx+ acc (rlespan-repeat sp)))
-          -1))))
+      (let ((rep (checked-span-ticks (at spans i))))
+        (if (fx= rep 0) -1 (total-ticks-loop spans (fx+ i 1) n (fx+ acc rep))))))
 
   ;; Return -1 on invalid or over-budget input, including hand-built span vectors.
   (def replay-total-ticks ((spans (vec RleSpan))) -> i64
@@ -192,10 +196,10 @@
 
   ;; Pack a validated span into its six wire bytes, or return zero on error.
   (def- pack-span ((sp RleSpan)) -> i64
-    (if (rle-span-valid? sp)
-      (fxor (fxor (rlespan-repeat sp) (fxshl (rlespan-buttons sp) 8))
-            (fxor (fxshl (rlespan-tx sp) 16) (fxshl (rlespan-ty sp) 32)))
-      0))
+    (let ((r (rlespan-repeat sp)) (b (rlespan-buttons sp)) (x (rlespan-tx sp)) (y (rlespan-ty sp)))
+      (if (fx= (span-ticks r b x y) 0)
+        0
+        (fxor (fxor r (fxshl b 8)) (fxor (fxshl x 16) (fxshl y 32))))))
 
   ;; Append one packed record after its source fields have been read.
   (def- push-record! ((sb !strbuf) (word i64)) -> !strbuf
@@ -256,7 +260,7 @@
       (res/Ok (strbuf-to-str sb))
       (let* ((sp (at spans i))
              (r (rlespan-repeat sp)) (b (rlespan-buttons sp)) (x (rlespan-tx sp)) (y (rlespan-ty sp)))
-        (if (rle-span-valid? sp)
+        (if (not (fx= (span-ticks r b x y) 0))
           (encode-hex-loop spans (fx+ i 1) n
             (push-hex4!
               (push-hex4!
@@ -314,10 +318,11 @@
 
   ;; Fold one simulation tick's input and domain state summary into a running 60-bit state hash.
   (def replay-state-hash-step ((acc i64) (tick i64) (f InputFrame) (sim-digest i64)) -> i64
-    (let* ((h1 (replay-mix-u60 acc tick))
-           (h2 (replay-mix-u60 h1 (fxor (inputframe-buttons f) (fxshl (inputframe-tx f) 8))))
-           (h3 (replay-mix-u60 h2 (inputframe-ty f))))
-      (replay-mix-u60 h3 sim-digest)))
+    (mix-tick acc tick (fxor (inputframe-buttons f) (fxshl (inputframe-tx f) 8)) (inputframe-ty f) sim-digest))
+
+  ;; replay-state-hash-step on unpacked input: bx holds buttons + (tx << 8).
+  (def- mix-tick ((acc i64) (tick i64) (bx i64) (ty i64) (sim-digest i64)) -> i64
+    (replay-mix-u60 (replay-mix-u60 (replay-mix-u60 (replay-mix-u60 acc tick) bx) ty) sim-digest))
 
   ;; Render the 60-bit checksum with one leading zero and 15 lowercase hex digits, 16 bits at a time from the top.
   (def- u60-to-hex16-loop ((x i64) (shift i64) (sb !strbuf)) -> str
@@ -361,7 +366,7 @@
 
   ;; Sample the InputFrame active at the cursor's current tick, or None when finished.
   (def ghost-cursor-sample ((cur GhostCursor)) -> (res/Option InputFrame)
-    (if (or (ghostcursor-done cur) (fx>= (ghostcursor-span-idx cur) (len (ghostcursor-spans cur))))
+    (if (ghostcursor-done cur)
       (res/None)
       (let ((sp (at (ghostcursor-spans cur) (ghostcursor-span-idx cur))))
         (res/Some (make-inputframe (rlespan-buttons sp) (rlespan-tx sp) (rlespan-ty sp))))))
@@ -380,10 +385,7 @@
                  (nxt-sub (fx+ (ghostcursor-sub-tick cur) 1)))
             (if (fx< nxt-sub (rlespan-repeat sp))
               (make-ghostcursor spans sidx nxt-sub nxt-tick tot nil)
-              (let ((nxt-sidx (fx+ sidx 1)))
-                (if (fx>= nxt-sidx (len spans))
-                  (make-ghostcursor spans nxt-sidx 0 tot tot t)
-                  (make-ghostcursor spans nxt-sidx 0 nxt-tick tot nil)))))))))
+              (make-ghostcursor spans (fx+ sidx 1) 0 nxt-tick tot nil)))))))
 
   ;; Seek GhostCursor forward across spans to locate target-tick in O(spans).
   (def- seek-loop ((spans (vec RleSpan)) (i i64) (n i64) (rem i64) (target i64) (tot i64)) -> GhostCursor
@@ -403,21 +405,20 @@
         ((fx>= target-tick tot) (make-ghostcursor spans (len spans) 0 tot tot t))
         (t (seek-loop spans 0 (len spans) target-tick target-tick tot)))))
 
-  ;; Tail-recursive playback over validated spans: left counts the ticks remaining in the span before index i, and
-  ;; every tick of a span shares its one immutable InputFrame, so ticks allocate nothing beyond the callbacks.
-  (def- (run-det-loop s) ((st s) (spans (vec RleSpan)) (i i64) (left i64) (frame InputFrame) (tk i64)
+  ;; Each tick shares the span's immutable frame and its packed hash inputs (buttons:u8, tx:u16, ty:u16).
+  ;; Left counts ticks remaining in the span before index i.
+  (def- (run-det-loop s) ((st s) (spans (vec RleSpan)) (i i64) (left i64) (frame InputFrame) (packed i64) (tk i64)
                           (step-fn (fn (s InputFrame i64) s)) (digest-fn (fn (s) i64)) (h i64)) -> (pair s i64)
     (cond
       ((fx> left 0)
        (let ((st1 (step-fn st frame tk)))
-         (run-det-loop st1 spans i (fx- left 1) frame (fx+ tk 1) step-fn digest-fn
-                       (replay-state-hash-step h tk frame (digest-fn st1)))))
+         (run-det-loop st1 spans i (fx- left 1) frame packed (fx+ tk 1) step-fn digest-fn
+                       (mix-tick h tk (fxand packed 16777215) (fxshr packed 24) (digest-fn st1)))))
       ((fx>= i (len spans)) (cons st h))
       (t
-       (let ((sp (at spans i)))
-         (run-det-loop st spans (fx+ i 1) (rlespan-repeat sp)
-                       (make-inputframe (rlespan-buttons sp) (rlespan-tx sp) (rlespan-ty sp))
-                       tk step-fn digest-fn h)))))
+       (let* ((sp (at spans i)) (b (rlespan-buttons sp)) (x (rlespan-tx sp)) (y (rlespan-ty sp))
+              (input (fxor (fxor b (fxshl x 8)) (fxshl y 24))))
+         (run-det-loop st spans (fx+ i 1) (rlespan-repeat sp) (make-inputframe b x y) input tk step-fn digest-fn h)))))
 
   ;; Validate before invoking callbacks, then compare score and state hash exactly.
   (def (replay-run-deterministic s) ((init-state s) (step-fn (fn (s InputFrame i64) s))
@@ -432,7 +433,7 @@
          (match (replay-verify-checksum hdr)
            ((res/Err e) (res/Err e))
            ((res/Ok _)
-            (let* ((pr (run-det-loop init-state spans 0 0 (make-inputframe 0 0 0) 0 step-fn digest-fn 0))
+            (let* ((pr (run-det-loop init-state spans 0 0 (make-inputframe 0 0 0) 0 0 step-fn digest-fn 0))
                    (final-score (score-fn (car pr))))
               (cond
                 ((not (fx= final-score (replayheader-score hdr)))

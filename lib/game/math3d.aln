@@ -487,13 +487,13 @@
               ((sb !strbuf) (emit-burst-k (strbuf-new 144) 0 wx wy sc dist (f64* age 0.12) brad col cx cy cr sr)))
          (gdraw/agdl-append-chunk db 6 144 (strbuf-to-str sb))))))
 
-  ;; Quantizes camera-space depth wz in [0.5, 64.0] to 16-bit hardware Z-buffer value [1, 65535].
+  ;; Quantizes camera-space depth wz in [0.5, 64.0] to 16-bit hardware Z-buffer value [1, 65535]. Two branchless clamps
+  ;; keep the scaled depth in [0, 65534]; NaN takes the near value 1.
   (def m3-depth-u16 ((wz f64)) -> i64
-    (if (not (f64> wz 0.5))
-      1
-      (let* ((t (m3-clamp01 (f64/ (f64- wz 0.5) 63.5)))
-             (q (fx+ 1 (f64->int (f64* t 65534.0)))))
-        (if (fx< q 1) 1 (if (fx> q 65535) 65535 q)))))
+    (let* ((d (f64- wz 0.5))
+           (d0 (if (f64> d 0.0) d 0.0))
+           (d1 (if (f64< d0 63.5) d0 63.5)))
+      (fx+ 1 (f64->int (f64* (f64/ d1 63.5) 65534.0)))))
 
   ;; Hardware Z-buffered 3D quad split into two depth-tested triangles in one fused 64-byte AGDL chunk.
   (def m3-emit-quad-z ((db gdraw/AgDrawBuf) (flags i64) (z16 i64)

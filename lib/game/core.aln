@@ -9,7 +9,6 @@
   (import game.core_step :as gstep)
   (import game.agin_frame :as gagin)
   (import game.agst_frame :as gagst)
-  (import game.agmp_guard :as gguard)
   (export ag-err-internal ag-err-bad-input ag-err-uninit ag-err-limit ag-err-schema
           ag-err-buf-too-small ag-err-corrupt ag-err-fuel ag-err-depth
           ag-param-count ag-param-contract-bytes
@@ -76,39 +75,27 @@
   (def- u16-at ((b str) (off i64)) -> i64
     (if (fx< (len b) 0) (u16-at b off) (bytes-u16-at b off)))
 
+  ;; Share the checked f64 load across the parsers.
   (def- f64-at ((b str) (off i64)) -> f64
     (if (fx< (len b) 0) (f64-at b off) (bytes-f64-at b off)))
 
   (def- f32-at ((b str) (off i64)) -> f64
     (if (fx< (len b) 0) (f32-at b off) (bytes-f32-at b off)))
 
-  ;; Copy byte slice `[i..end)` of `s` into `sb` in 4-byte words (avoids `rt_b_substring` / `rt_w1d_substring_alloc`).
-  (def- copy-sub-loop ((sb !strbuf) (s str) (i i64) (end i64)) -> !strbuf
-    (cond
-      ((fx>= i end) sb)
-      ((fx<= (fx+ i 4) end) (copy-sub-loop (push-u32! sb (u32-at s i)) s (fx+ i 4) end))
-      (t (copy-sub-loop (strbuf-push-byte! sb (byte s i)) s (fx+ i 1) end))))
-
-  ;; Extract `[off..off+n)` from `s` without pulling in `rt_b_substring`.
-  (def- copy-sub ((s str) (off i64) (n i64)) -> str
-    (if (fx<= n 0) "" (strbuf-to-str (copy-sub-loop (strbuf-new n) s off (fx+ off n)))))
-
-  ;; Check whether LE f64 at `b[off..off+8)` is canonical (finite, not -0.0); barrier keeps one copy in Wasm32.
-  (def- f64-slot-canon? ((b str) (off i64)) -> bool
-    (if (fx< (len b) 0)
-      (f64-slot-canon? b off)
-      (gguard/agmp-sanitize-f64-unchanged? (u32-at b (fx+ off 4)) (u32-at b off))))
-
   ;; Normalize already-finite `x` (`-0.0 -> +0.0`).
   (def- norm0-fin ((x f64)) -> f64
-    (if (f64= x 0.0) 0.0 x))
+    (f64+ x 0.0))
+
+  ;; Inline ag-norm0 for the encoder loops: adding +0.0 turns -0.0 into +0.0 and keeps every other finite value.
+  (def- norm0-fast ((x f64)) -> f64
+    (if (f64= (f64- x x) 0.0) (f64+ x 0.0) 0.0))
 
   ;; Exact byte-slice equality using pure fixnum indexing (avoids `rt_w1d_eq_rec`).
   (def- bytes-eq-loop ((a str) (ao i64) (b str) (bo i64) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
       ((fx<= (fx+ i 4) n)
-       (if (fx= (u32-at a (fx+ ao i)) (u32-at b (fx+ bo i)))
+       (if (fx= (bytes-u32-at a (fx+ ao i)) (bytes-u32-at b (fx+ bo i)))
          (bytes-eq-loop a ao b bo (fx+ i 4) n)
          nil))
       ((fx= (byte a (fx+ ao i)) (byte b (fx+ bo i)))
@@ -141,59 +128,42 @@
       (and (u64< (u64-and bits 9223372036854775807) 9218868437227405312)
            (not (u64= bits 9223372036854775808)))))
 
-  ;; Fast finite check using IEEE self-equality (x - x == 0.0 iff finite).
-  (def- fast-finite? ((x f64)) -> bool
-    (f64= (f64- x x) 0.0))
-
-  ;; Normalizes -0.0 -> +0.0 and non-finite -> +0.0.
+  ;; Normalize non-finite values and signed zeros to +0.0.
   (def ag-norm0 ((x f64)) -> f64
-    (cond
-      ((not (fast-finite? x)) 0.0)
-      ((f64= x 0.0) 0.0)
-      (t x)))
+    (norm0-fast x))
 
   (def ag-f64-abs ((x f64)) -> f64
     (let ((v (ag-norm0 x)))
       (if (f64< v 0.0) (f64- 0.0 v) v)))
 
+  ;; A non-finite operand yields +0.0. Adding +0.0 also canonicalizes a selected -0.0.
   (def ag-f64-min ((a f64) (b f64)) -> f64
-    (cond
-      ((or (not (fast-finite? a)) (not (fast-finite? b))) 0.0)
-      ((f64< a b) (ag-norm0 a))
-      (t (ag-norm0 b))))
+    (if (f64= (f64- a a) (f64- b b)) (f64+ (if (f64< a b) a b) 0.0) 0.0))
 
   (def ag-f64-max ((a f64) (b f64)) -> f64
-    (cond
-      ((or (not (fast-finite? a)) (not (fast-finite? b))) 0.0)
-      ((f64> a b) (ag-norm0 a))
-      (t (ag-norm0 b))))
+    (if (f64= (f64- a a) (f64- b b)) (f64+ (if (f64> a b) a b) 0.0) 0.0))
 
   (def ag-f64-clamp ((x f64) (lo f64) (hi f64)) -> f64
-    (if (or (not (fast-finite? x)) (not (fast-finite? lo)) (not (fast-finite? hi)) (f64> lo hi))
-      0.0
-      (ag-f64-min hi (ag-f64-max lo x))))
+    (if (and (f64= (f64- x x) (f64+ (f64- lo lo) (f64- hi hi))) (not (f64> lo hi)))
+      (let ((m (if (f64> lo x) lo x)))
+        (f64+ (if (f64< hi m) hi m) 0.0))
+      0.0))
 
   ;; Section 3.2 safe-div: zero quotient on non-finite or |den| < 1e-12; clamped to [-1e12, 1e12].
   (def ag-safe-div ((num f64) (den f64)) -> f64
-    (if (or (not (fast-finite? num)) (not (fast-finite? den))
-            (f64< (ag-f64-abs den) 1.0e-12))
-      0.0
-      (let ((q (f64/ num den)))
-        (if (not (fast-finite? q))
-          0.0
-          (ag-f64-clamp q -1.0e12 1.0e12)))))
+    (let ((q (f64/ num den)))
+      (if (or (not (ag-f64-finite? q)) (and (f64> den -1.0e-12) (f64< den 1.0e-12)))
+        0.0
+        (let ((m (if (f64< q -1.0e12) -1.0e12 q)))
+          (f64+ (if (f64> m 1.0e12) 1.0e12 m) 0.0)))))
 
   ;; Section 3.2 safe-sqrt: zero on non-finite or <= 0.0.
   (def ag-safe-sqrt ((x f64)) -> f64
-    (if (or (not (fast-finite? x)) (not (f64> x 0.0)))
-      0.0
-      (ag-norm0 (f64sqrt x))))
+    (if (and (f64> x 0.0) (ag-f64-finite? x)) (f64sqrt x) 0.0))
 
   ;; Section 3.2 tiny-magnitude zeroing floor (|x| < 1e-30 -> 0.0).
   (def ag-tiny-floor ((x f64)) -> f64
-    (if (or (not (fast-finite? x)) (f64< (ag-f64-abs x) 1.0e-30))
-      0.0
-      (ag-norm0 x)))
+    (if (or (not (ag-f64-finite? x)) (and (f64> x -1.0e-30) (f64< x 1.0e-30))) 0.0 x))
 
   ;; Section 3.2 domain clamp to [-1e6, 1e6] + tiny floor (|x| < 1e-30 -> +0.0) + -0.0/non-finite normalization.
   (def ag-clamp-domain ((x f64)) -> f64
@@ -262,7 +232,7 @@
     (f64* (f64 (fxand s 16777215)) 5.9604644775390625e-8))
 
   (def ag-rng-range ((s i64) (lo f64) (hi f64)) -> f64
-    (ag-norm0 (f64+ lo (f64* (ag-rng-f64 s) (f64- hi lo)))))
+    (norm0-fast (f64+ lo (f64* (ag-rng-f64 s) (f64- hi lo)))))
 
   ;; Canonical 1,544-byte ag_param_contract ("AGPC" v1 + 64 x (min, max, default))
 
@@ -270,9 +240,9 @@
                              (i i64) (n i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i 64)
       sb
-      (let ((lo (if (fx< i n) (ag-norm0 (f64-vec-ref mins i)) 0.0))
-            (hi (if (fx< i n) (ag-norm0 (f64-vec-ref maxs i)) 0.0))
-            (dv (if (fx< i n) (ag-norm0 (f64-vec-ref defs i)) 0.0)))
+      (let ((lo (if (fx< i n) (norm0-fast (f64-vec-ref mins i)) 0.0))
+            (hi (if (fx< i n) (norm0-fast (f64-vec-ref maxs i)) 0.0))
+            (dv (if (fx< i n) (norm0-fast (f64-vec-ref defs i)) 0.0)))
         (let* (((sb1 !strbuf) (strbuf-push-f64! sb lo))
                ((sb2 !strbuf) (strbuf-push-f64! sb1 hi))
                ((sb3 !strbuf) (strbuf-push-f64! sb2 dv)))
@@ -299,9 +269,7 @@
              (lo (f64-at c off))
              (hi (f64-at c (fx+ off 8)))
              (dv (f64-at c (fx+ off 16))))
-        (if (and (f64-slot-canon? c off)
-                 (f64-slot-canon? c (fx+ off 8))
-                 (f64-slot-canon? c (fx+ off 16))
+        (if (and (ag-f64-canonical? lo) (ag-f64-canonical? hi) (ag-f64-canonical? dv)
                  (not (f64> lo hi)) (not (f64< dv lo)) (not (f64> dv hi)))
           (valid-contract-slots? c (fx+ i 1))
           nil))))
@@ -351,8 +319,8 @@
              (tx (f32-at buf (fx+ off 8)))
              (ty (f32-at buf (fx+ off 12))))
         (if (or (not (gagin/agin-valid-touch-phase? pf))
-                (not (fast-finite? tx))
-                (not (fast-finite? ty)))
+                (not (ag-f64-finite? tx))
+                (not (ag-f64-finite? ty)))
           (r/None)
           (let ((trec (make-agtouch tid (fxand pf 3) (not (fx= (fxand pf 4) 0)) (norm0-fin tx) (norm0-fin ty))))
             (parse-agin-touches buf (fx- i 1) (cons trec acc)))))))
@@ -377,8 +345,8 @@
           (if (or (not (gagin/agin-valid-header? ver flags tcnt n pad0))
                   (not (fx= res0 0))
                   (not (fx= (fxand pflags 7) pflags))
-                  (not (fast-finite? px))
-                  (not (fast-finite? py))
+                  (not (ag-f64-finite? px))
+                  (not (ag-f64-finite? py))
                   (fx<= vw 0) (fx> vw 8192)
                   (fx<= vh 0) (fx> vh 8192)
                   (fx< dpr 65536))
@@ -456,10 +424,10 @@
              (hi (f64-at contract (fx+ coff 8))))
         (cond
           (strict-canon
-           (if (and (f64-slot-canon? buf p) (not (f64< raw lo)) (not (f64> raw hi)))
+           (if (and (ag-f64-canonical? raw) (not (f64< raw lo)) (not (f64> raw hi)))
              (parse-agov-params buf off (fx+ i 1) strict-canon contract (f64-vec-set v i raw))
              (r/None)))
-          ((not (fast-finite? raw)) (r/None))
+          ((not (ag-f64-finite? raw)) (r/None))
           (t
            (parse-agov-params buf off (fx+ i 1) strict-canon contract
              (f64-vec-set v i (ag-f64-clamp (norm0-fin raw) lo hi))))))))
@@ -476,8 +444,8 @@
              (vx (f64-at buf (fx+ p 24)))
              (vy (f64-at buf (fx+ p 32)))
              (aux (f64-at buf (fx+ p 40))))
-        (if (and (fast-finite? x) (fast-finite? y) (fast-finite? vx)
-                 (fast-finite? vy) (fast-finite? aux))
+        (if (and (ag-f64-finite? x) (ag-f64-finite? y) (ag-f64-finite? vx)
+                 (ag-f64-finite? vy) (ag-f64-finite? aux))
           (parse-agov-spawns buf off (fx- i 1)
             (cons (make-agspawn kind flags (norm0-fin x) (norm0-fin y)
                                 (norm0-fin vx) (norm0-fin vy) (norm0-fin aux)) acc))
@@ -493,7 +461,7 @@
              (x (f64-at buf (fx+ p 8)))
              (y (f64-at buf (fx+ p 16)))
              (sz (f64-at buf (fx+ p 24))))
-        (if (and (fast-finite? x) (fast-finite? y) (fast-finite? sz))
+        (if (and (ag-f64-finite? x) (ag-f64-finite? y) (ag-f64-finite? sz))
           (parse-agov-fx buf off (fx- i 1)
             (cons (make-agfx kind rgba (norm0-fin x) (norm0-fin y) (norm0-fin sz)) acc))
           (r/None)))))
@@ -534,7 +502,7 @@
   (def- push-f64-vec ((v f64-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i 64)
       sb
-      (let ((val (if (fx< i n) (ag-norm0 (f64-vec-ref v i)) 0.0)))
+      (let ((val (if (fx< i n) (norm0-fast (f64-vec-ref v i)) 0.0)))
         (push-f64-vec v (fx+ i 1) n (strbuf-push-f64! sb val)))))
 
   (def ag-encode-agov-params-only ((gen i64) (params f64-vec)) -> str
@@ -577,11 +545,15 @@
                (crc (crc32-ieee-str 0 payload 0 (len payload))))
           (strbuf-to-str (push-u32! sb5 crc))))))
 
+  ;; Copy a span whose bounds the snapshot reader has already checked.
+  (def- snapshot-slice ((buf str) (start i64) (end i64)) -> str
+    (strbuf-to-str (strbuf-push-slice! (strbuf-new (fx- end start)) buf start end)))
+
   (def ag-decode-agst-header ((buf str)) -> (r/Option AgSnapshotHeader)
     (if (or (fx< (len buf) 72) (not (fx= (u32-at buf 0) (magic-agst))))
       (r/None)
       (let* ((flags (u16-at buf 6))
-             (sh (copy-sub buf 8 32))
+             (sh (snapshot-slice buf 8 40))
              (tick (u32-at buf 40))
              (score (u32-at buf 44))
              (wid (u16-at buf 48))
@@ -614,14 +586,14 @@
                (cond
                  ((not (fx= stored-crc calc-crc)) -7)
                  ((fx= (fxand flags 1) 1)
-                  (match (ag-parse-agov (copy-sub buf 68 528) contract t)
+                  (match (ag-parse-agov (snapshot-slice buf 68 596) contract t)
                     ((r/None) -2)
                     ((r/Some _) 0)))
                  (t 0)))))))))
 
   (def ag-agst-extract-params-agov ((buf str)) -> str
     (if (and (fx>= (len buf) 600) (fx= (fxand (u16-at buf 6) 1) 1))
-      (copy-sub buf 68 528)
+      (snapshot-slice buf 68 596)
       ""))
 
   (def ag-agst-body ((buf str)) -> str
@@ -634,7 +606,7 @@
                (end (fx+ off blen)))
           (if (or (fx< off 68) (fx< blen 0) (fx> end (fx- n 4)))
             ""
-            (copy-sub buf off blen))))))
+            (snapshot-slice buf off end))))))
 
   ;; Zero-Option binary unpack/pack helpers shared across games to avoid per-field ADT match bloat.
   (def- read-u8-loop ((b str) (off i64) (i i64) (n i64) (mx i64) (v !u8-vec)) -> u8-vec
@@ -655,7 +627,7 @@
     (if (fx>= i n) v
       (let* ((p (fx+ off (fx* i 8)))
              (x (f64-at b p)))
-        (if (or (not (f64-slot-canon? b p))
+        (if (or (not (ag-f64-canonical? x))
                 (f64< x lo) (f64> x hi))
           (f64-vec-make 0 0.0)
           (read-f64-loop b off (fx+ i 1) n lo hi (f64-vec-set v i x))))))

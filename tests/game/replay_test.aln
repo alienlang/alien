@@ -193,6 +193,8 @@
          (res/err-p (rpl/replay-verify-checksum (header 0 0 -1)))
          (res/err-p (rpl/replay-encode-bytes bad))
          (res/err-p (rpl/replay-encode-hex (vec (rpl/make-rlespan 256 0 0 0))))
+         (res/err-p (rpl/replay-encode-bytes (vec (rpl/make-rlespan 1 0 0 0) (rpl/make-rlespan 0 1 2 3))))
+         (res/err-p (rpl/replay-encode-hex (vec (rpl/make-rlespan 1 0 0 0) (rpl/make-rlespan 0 1 2 3))))
          (not (rpl/rle-span-valid? (rpl/make-rlespan 1 -1 0 0)))
          (not (rpl/rle-span-valid? (rpl/make-rlespan 1 256 0 0)))
          (not (rpl/input-frame-valid? (rpl/make-inputframe 0 65536 0)))
