@@ -7,7 +7,7 @@
 ;; @fs-prelude: udiv urem mul3 w4t device-slot planner slots fits
 
 ;; Returns the Typed Alien-S module forms for Qwen3-Omni and Mamba-2 host validators/planners.
-(def xa-w4c-omni-mamba2-leaves-src ()
+(def- xa-w4c-omni-mamba2-base-src ()
   '(
     ;; 24-byte RIFF/WAVE parse result (pinned by _Static_assert in rt_cuda_omni.h).
     (struct-layout W4cWavOut
@@ -659,3 +659,89 @@
         (if (< rc 0) (field-put! W4cPlan gx out 0 0))
         (return rc)))
   ))
+
+;; Mamba-2 verb table.
+(def- xa-w4c-m2-verb-src ()
+  '(
+    ;; Contract of a M2_* verb, or -1 for an unknown one. From the low byte: planner op, tensors, integers, trailing
+    ;; argument kind (1 epsilon, 2 u64 count, 3 tensor), mask of the tensors that may be 0 (two bytes), argument count,
+    ;; zero. A name is compared by its length, its first and its last 8 bytes, and by the words between them.
+    (def w4c_m2_verb ((v (slice u8))) -> i64
+      (let ((n i64 (len v)))
+        (if (or (< n 9) (> n 32)) (return -1))
+        (let ((a i64 (load-u64 v 0)) (z i64 (load-u64 v (- n 8))))
+          (cond
+            ;; M2_PREPARE
+            ((and (= a 0x41504552505f324d) (= z 0x455241504552505f) (= n 10)) (return 0x7f))
+            ;; M2_CONV1D_SILU_PREFILL proj conv_w bias? state out B S C stride x_off has_init
+            ((and (= a 0x31564e4f435f324d) (= z 0x4c4c49464552505f) (= n 22) (= (load-u64 v 8) 0x505f554c49535f44)) (return 0xb000400060500))
+            ;; M2_CONV1D_SILU_STEP proj conv_w bias? state out B C stride x_off
+            ((and (= a 0x31564e4f435f324d) (= z 0x504554535f554c49) (= n 19) (= (load-u64 v 8) 0x535f554c49535f44)) (return 0x9000400040501))
+            ;; M2_SSD_SCAN_PREFILL xbc proj a_log dt_bias d_skip state y B S H P N G stride dt_off init_zero
+            ((and (= a 0x535f4453535f324d) (= z 0x4c4c49464552505f) (= n 19) (= (load-u64 v 8) 0x464552505f4e4143)) (return 0x10000000090702))
+            ;; M2_GROUP_RMSNORM_GATED y z norm_w out M D groups z_stride z_off eps
+            ((and (= a 0x50554f52475f324d) (= z 0x44455441475f4d52) (= n 22) (= (load-u64 v 8) 0x4d524f4e534d525f)) (return 0xa000001050403))
+            ;; M2_SSD_STEP xbc proj a_log dt_bias d_skip norm_w state out ws? sem? B H P N G stride z_off dt_off eps
+            ((and (= a 0x535f4453535f324d) (= z 0x504554535f445353) (= n 11)) (return 0x13030001080a04))
+            ;; M2_RELU2_BF16 x out numel
+            ((and (= a 0x32554c45525f324d) (= z 0x363146425f32554c) (= n 13)) (return 0x3000002000205))
+            ;; M2_NOPE_KV_WRITE_BF16 qkv slots q_out k_cache v_cache B Hq Hkv D block
+            ((and (= a 0x5f45504f4e5f324d) (= z 0x363146425f455449) (= n 21) (= (load-u64 v 8) 0x45544952575f564b)) (return 0xa000000050506))
+            ;; M2_NOPE_PREFILL_QKV_BF16 qkv slots q k v k_cache v_cache B S Hq Hkv D block
+            ((and (= a 0x5f45504f4e5f324d) (= z 0x363146425f564b51) (= n 24) (= (load-u64 v 8) 0x5f4c4c4946455250)) (return 0xd000000060707))
+            ;; M2_BHSD_TO_BSD_BF16 src dst B H S D
+            ((and (= a 0x5f445348425f324d) (= z 0x363146425f445342) (= n 19) (= (load-u64 v 8) 0x425f4453425f4f54)) (return 0x6000000040208))
+            ;; M2_STEP_PREP ctx block_table slots attn_len B max_blocks err
+            ((and (= a 0x5f504554535f324d) (= z 0x504552505f504554) (= n 12)) (return 0x7000003020409))
+            ;; M2_BF16_GEMV x w out N K
+            ((and (= a 0x5f363146425f324d) (= z 0x564d45475f363146) (= n 12)) (return 0x500000002030a))
+            (else (return -1))))))))
+
+;; Mamba-2 planning with the launch queue.
+(def- xa-w4c-m2-run-src ()
+  '(
+    ;; Plans the Mamba-2 op in req and queues its launch in q as one step: kernel and grid, block, then a byte list of the
+    ;; parameters. The first byte is their number, the others index the parameter words of the caller in PTX order: the
+    ;; tensors, the integers, then one word for the epsilon, count, extra tensor or the value that this function returns.
+    ;; That is the byte count to clear (op 0), a value of the plan that is a parameter (ops 6, 7, 10), or 0. Returns a
+    ;; negative number for a refused request.
+    (def w4c_m2_run ((req (slice u8)) (slots (slice u8)) (plan (slice u8 mut)) (q (slice u8 mut))) -> i64
+      (if (or (< (len req) 128) (< (len plan) 96) (< (len q) 48)) (return -1))
+      (let ((op i64 (field-get W4cReq op req 0)) (rc i64 -1) (aux i64 0) (lo i64 0) (mid i64 0) (hi i64 0))
+        (if (<= op 3)
+          (set! rc (call-leaf w4c_m2_plan_conv_scan req slots plan))
+          (if (<= op 5)
+            (set! rc (call-leaf w4c_m2_plan_step_relu req slots plan))
+            (if (<= op 10) (set! rc (call-leaf w4c_m2_plan_kv_gemv req slots plan)))))
+        (if (< rc 0) (return rc))
+        (let ((flags i64 (field-get W4cPlan flags plan 0)) (split i64 0) (fn i64 (field-get W4cPlan fn plan 0)) (v0 i64 (field-get W4cPlan v0 plan 0))
+              (gx i64 (field-get W4cPlan gx plan 0)) (gy i64 (field-get W4cPlan gy plan 0)) (gz i64 (field-get W4cPlan gz plan 0)))
+          (cond
+            ((= op 0) (set! lo 0x60504030201000a) (set! mid 0x90807)
+              (if (!= (bit-and flags 1) 0) (set! aux v0)))
+            ((= op 1) (set! lo 0x605040302010009) (set! mid 0x807))
+            ((= op 2) (set! lo 0x605040302010010) (set! mid 0xe0d0c0b0a090807) (set! hi 0xf))
+            ((= op 3) (set! lo 0x60504030201000a) (set! mid 0x90807))
+            ((= op 4) (set! lo 0x605040302010011) (set! mid 0x100f0e0d0c0b0a07) (set! hi 0x1211)
+              (if (!= flags 0)
+                (progn (set! split 1) (set! lo 0x605040302010013) (set! mid 0xe0d0c0b0a090807) (set! hi 0x1211100f))))
+            ((= op 5) (set! lo 0x2010003))
+            ((= op 6) (set! lo 0x60504030201000b) (set! mid 0xa090807) (set! aux v0))
+            ((= op 7) (set! lo 0x60504030201000e) (set! mid 0xd0c0b0a090807) (set! aux v0))
+            ((= op 8) (set! lo 0x5040302010006))
+            ((= op 9) (set! lo 0x504060302010007))
+            ((= op 10) (set! lo 0x5040302010006) (set! aux flags))
+            (else (return -1)))
+          ;; A grid dimension that the planner leaves at 0 is 1.
+          (put-u64! q 0 (bit-or (if (= op 0) fn (+ (+ op split) (if (> op 4) 2 1)))
+                                (shl (if (= gx 0) 1 gx) 32)))
+          (put-u64! q 8 (bit-or (if (= gy 0) 1 gy) (shl (if (= gz 0) 1 gz) 32)))
+          (put-u64! q 16 (if (= op 10) 128 256))
+          (put-u64! q 24 lo)
+          (put-u64! q 32 mid)
+          (put-u64! q 40 hi)
+          (return aux))))))
+
+;; Composes the private groups above in source order.
+(def xa-w4c-omni-mamba2-leaves-src ()
+  (append (xa-w4c-omni-mamba2-base-src) (xa-w4c-m2-verb-src) (xa-w4c-m2-run-src)))

@@ -8,7 +8,7 @@
 ;; @fs-prelude: dims mul
 
 ;; Returns the Typed Alien-S module forms for ext/ml/rt_cuda_w8a8.h.
-(def xa-w4b-w8a8-leaves-src ()
+(def- xa-w4b-w8a8-base-src ()
   '(
     ;; Slot descriptor (40 bytes; pinned by _Static_assert in ext/ml/rt_cuda_w8a8.h).
     (struct-layout W4bW8Slot
@@ -346,3 +346,69 @@
             (set! rc (call-leaf w4b_w8a8_plan_gemm req out))))
         (if (= rc 0) (field-put! W4bW8Plan pad1 out 0 0))
         (return rc)))))
+
+;; W8A8 verb table.
+(def- xa-w4b-w8a8-verb-src ()
+  '(
+    ;; Contract of a W8A8_* verb, or -1 for an unknown one. From the low byte: planner op, tensors, integers, float kind
+    ;; (1 in [0, 1], 2 >= 0) plus 16 when capture records the tensors, mask of the tensors that may be 0 (two bytes),
+    ;; argument count, further optional arguments. A name is compared by its length, its first and its last 8 bytes, and by
+    ;; the words between them.
+    (def w4b_w8a8_verb ((v (slice u8))) -> i64
+      (let ((n i64 (len v)))
+        (if (or (< n 9) (> n 32)) (return -1))
+        (let ((a i64 (load-u64 v 0)) (z i64 (load-u64 v (- n 8))))
+          (cond
+            ;; W8A8_PREPARE
+            ((and (= a 0x4552505f38413857) (= z 0x455241504552505f) (= n 12)) (return 0x100000000000000))
+            ;; W8A8_QUANT_WEIGHT_PC w smooth? out scales N K
+            ((and (= a 0x4155515f38413857) (= z 0x43505f5448474945) (= n 20) (= (load-u64 v 8) 0x48474945575f544e)) (return 0x6000210020401))
+            ;; W8A8_CALIB_ABSMAX x absmax N K
+            ((and (= a 0x4c41435f38413857) (= z 0x58414d5342415f42) (= n 17) (= (load-u64 v 8) 0x414d5342415f4249)) (return 0x4000000020202))
+            ;; W8A8_SMOOTH_FOLD_NORM gamma? act w scale inv_scale? gamma_out? N K alpha
+            ((and (= a 0x4f4d535f38413857) (= z 0x4d524f4e5f444c4f) (= n 21) (= (load-u64 v 8) 0x444c4f465f48544f)) (return 0x9003101020603))
+            ;; W8A8_RMSNORM_QUANT_TOKEN x delta? gamma? x_out? out scales M K eps
+            ((and (= a 0x534d525f38413857) (= z 0x4e454b4f545f544e) (= n 24) (= (load-u64 v 8) 0x4155515f4d524f4e)) (return 0x9000e12020604))
+            ;; W8A8_SILU_MUL_QUANT_TOKEN x inv_scale? out scales M K
+            ((and (= a 0x4c49535f38413857) (= z 0x4e454b4f545f544e) (= n 25) (= (load-u64 v 8) 0x55515f4c554d5f55) (= (load-u64 v 16) 0x454b4f545f544e41)) (return 0x6000210020405))
+            ;; W8A8_QUANT_TOKEN x inv_scale? out scales M K
+            ((and (= a 0x4155515f38413857) (= z 0x4e454b4f545f544e) (= n 16)) (return 0x6000210020406))
+            ;; W8A8_GEMM_S8_DEQUANT_BF16 xq wq x_scale w_scale res? out M N K
+            ((and (= a 0x4d45475f38413857) (= z 0x363146425f544e41) (= n 25) (= (load-u64 v 8) 0x5145445f38535f4d) (= (load-u64 v 16) 0x3146425f544e4155)) (return 0x109001010030607))
+            (else (return -1))))))))
+
+;; W8A8 planning with the launch queue.
+(def- xa-w4b-w8a8-run-src ()
+  '(
+    ;; Plans the W8A8 op in req into the W4bW8Plan at q + 48 and queues its launch in q as one step: kernel and grid, block,
+    ;; then a byte list of the parameters. The first byte is their number, the others index the parameter words of the
+    ;; caller in PTX order: the tensors, the integers, then six words: float, two dtype flags, scratch, semaphores and
+    ;; splits. W8A8_PREPARE (op 0) queues nothing. Returns 0 or the w4b_w8a8_plan_op error.
+    (def w4b_w8a8_run ((req (slice u8)) (q (slice u8 mut))) -> i64
+      (if (or (< (len req) 304) (< (len q) 112)) (return -1))
+      (slice-sub plan q 48 64)
+      (let ((op i64 (field-get W4bW8Req op req 0)) (rc i64 (call-leaf w4b_w8a8_plan_op req plan)) (lo i64 0) (mid i64 0)
+            (path i64 (field-get W4bW8Plan path plan 0)) (fn i64 (field-get W4bW8Plan fn_id plan 0)))
+        (if (!= rc 0) (return rc))
+        (cond
+          ((= op 0) (return 0))
+          ((= op 1) (set! lo 0x705040302010007))
+          ((= op 2) (set! lo 0x302010004))
+          ((= op 3) (set! lo 0x60504030201000b) (set! mid 0xa090807))
+          ((= op 4) (set! lo 0x60504030201000a) (set! mid 0x90807))
+          ((< op 7) (set! lo 0x5040302010006))
+          ((= path 2) (set! lo 0x706050403020c08) (set! mid 0xa)) ;; dequantizes the cuBLASLt product
+          ((= path 1) (set! lo 0xc0504030201000d) (set! mid 0xe0a0807060d))
+          ((= fn 6) (set! lo 0x705040302010009) (set! mid 0xa08))
+          (else (set! lo 0x60504030201000a) (set! mid 0xa0807)))
+        (put-u64! q 0 (bit-or fn (shl (field-get W4bW8Plan gx plan 0) 32)))
+        (put-u64! q 8 (bit-or (field-get W4bW8Plan gy plan 0) (shl 1 32)))
+        (put-u64! q 16 (field-get W4bW8Plan bx plan 0))
+        (put-u64! q 24 lo)
+        (put-u64! q 32 mid)
+        (put-u64! q 40 0)
+        (return 0)))))
+
+;; Composes the private groups above in source order.
+(def xa-w4b-w8a8-leaves-src ()
+  (append (xa-w4b-w8a8-base-src) (xa-w4b-w8a8-verb-src) (xa-w4b-w8a8-run-src)))

@@ -10,7 +10,11 @@
  * Pure-Alien PTX overlay (rt_cuda_quant_suite_ptx.h) is emitted by emit_ml_ptx.aln.
  * ------------------------------------------------------------------------- */
 
-#include "rt_common.h"
+#ifndef ALIEN_ML_HAVE_W2F_LEAVES
+#error "rt_cuda_quant_suite.h requires -DALIEN_ML_HAVE_W2F_LEAVES and rt_quant_suite_leaves.o"
+#endif
+
+#include "rt_cuda_mamba2.h" /* RtCuVerb, RtCuStep, rt_cu_verb_* */
 #include <math.h>
 #include <float.h>
 #include <stddef.h>
@@ -54,14 +58,19 @@ _Static_assert(sizeof(RtQsArgsDesc) == 96 && offsetof(RtQsArgsDesc, d) == 8, "Rt
 _Static_assert(sizeof(RtQsPlanDesc) == 96 && offsetof(RtQsPlanDesc, scratch_a) == 32 &&
                offsetof(RtQsPlanDesc, err_code) == 88, "RtQsPlanDesc must match QsPlan");
 
-#ifndef ALIEN_ML_HAVE_W2F_LEAVES
-#error "rt_cuda_quant_suite.h requires -DALIEN_ML_HAVE_W2F_LEAVES and rt_quant_suite_leaves.o"
-#endif
-extern int64_t qs_as_slot_fits(const uint8_t *slot, int64_t slot_len, int64_t dt, int64_t need, int64_t align);
-extern int64_t qs_as_slot_overlap(const uint8_t *sa, int64_t sa_len, const uint8_t *sb, int64_t sb_len);
 extern int64_t qs_as_chol_strip(int64_t n, int64_t is_hinv);
-extern int64_t qs_as_plan_op(const uint8_t *args, int64_t args_len, const uint8_t *slots, int64_t slots_len,
-                             uint8_t *plan, int64_t plan_len);
+extern int64_t qs_as_verb(const uint8_t *verb, int64_t verb_len);
+extern int64_t qs_as_plan_c(const uint8_t *req, int64_t req_len, const uint8_t *slots, int64_t slots_len, uint8_t *plan, int64_t plan_len);
+extern int64_t qs_as_run(const uint8_t *req, int64_t req_len, const uint8_t *slots, int64_t slots_len, uint8_t *q, int64_t q_len);
+
+/* The launches that qs_as_run queues for a verb. Its plan has the place of the second and third one. */
+typedef union { RtCuStep step[3]; struct { RtCuStep first; RtQsPlanDesc plan; } p; } RtQsQueue;
+_Static_assert(sizeof(RtQsQueue) == 144 && offsetof(RtQsQueue, p.plan) == 48, "RtQsQueue must match qs_as_run");
+
+/* Words of a verb after its tensors and integers: float, then n_valid, 1 / n_valid, scratch or the tensor maximum, then aux0
+ * to aux2 of the plan or the element count. The ops that run from C have both scratch sizes, aux0, aux1 and gx after the
+ * float. No queued verb has more than RT_QS_WORDS words. */
+enum { RT_QS_W_N_VALID = 1, RT_QS_W_SCRATCH = 1, RT_QS_W_AUX = 2, RT_QS_WORDS = 13, RT_QS_C_SCRATCH = 1, RT_QS_C_AUX = 3, RT_QS_C_GX = 5 };
 
 typedef struct {
     CUmodule mod;
@@ -102,15 +111,9 @@ static RtQsState *rt_qs_ensure(RtState *st, char *errcode, char *errbuf, size_t 
 #else
     RtQsState *qs = (RtQsState *)calloc(1, sizeof(*qs));
     if (!qs) { RT_QS_ERR("ERR_OOM", "quant suite state alloc failed"); return NULL; }
-    CUresult r = st->cu.cuModuleLoadDataEx(&qs->mod, RT_QS_PTX, 0, NULL, NULL);
-    if (r != CUDA_SUCCESS) { free(qs); RT_QS_ERR("ERR_CUDA", "RT_QS_PTX load: %d", (int)r); return NULL; }
-    for (int i = 0; i < RT_QS_FN_COUNT; ++i) {
-        r = st->cu.cuModuleGetFunction(&qs->fn[i], qs->mod, RT_QS_FN_NAMES[i]);
-        if (r != CUDA_SUCCESS) {
-            (void)st->cu.cuModuleUnload(qs->mod); free(qs);
-            RT_QS_ERR("ERR_CUDA", "RT_QS_PTX missing %s: %d", RT_QS_FN_NAMES[i], (int)r); return NULL;
-        }
-    }
+    const CUresult r = st->cu.cuModuleLoadDataEx(&qs->mod, RT_QS_PTX, 0, NULL, NULL);
+    if (!rt_cu_module_fns(st, r, &qs->mod, RT_QS_FN_NAMES, RT_QS_FN_COUNT, qs->fn, "RT_QS_PTX load: %d", "RT_QS_PTX missing %s: %d",
+                          errcode, errbuf, errsz)) { free(qs); return NULL; }
     if (st->cu.cuMemAlloc_v2(&qs->small_dev, 64u) != CUDA_SUCCESS) {
         (void)st->cu.cuModuleUnload(qs->mod); free(qs);
         RT_QS_ERR("ERR_OOM", "quant suite scalar scratch alloc failed"); return NULL;
@@ -137,26 +140,6 @@ static bool rt_qs_ensure_scratch(RtState *st, RtQsState *qs, size_t need_a, size
     return true;
 }
 
-static bool rt_qs_load_slots(RtState *st, char **a, int n, uint32_t opt_mask, RtQsSlotDesc *ds, CUdeviceptr *p) {
-    for (int i = 0; i < n; ++i) {
-        uint64_t h = 0; memset(&ds[i], 0, sizeof(ds[i])); p[i] = 0;
-        if (!rt_parse_u64(a[i], &h)) return false;
-        if (h == 0) { if (((opt_mask >> i) & 1u) == 0u) return false; continue; }
-        RtSlot *s = rt_lookup_handle(st, h);
-        if (!s || !s->dev_ptr) return false;
-        ds[i].dev_ptr = (int64_t)(uint64_t)s->dev_ptr; ds[i].numel = s->numel;
-        ds[i].nbytes = (int64_t)(uint64_t)s->nbytes; ds[i].alloc_bytes = (int64_t)(uint64_t)s->alloc_bytes;
-        ds[i].dtype = (int64_t)s->dtype; ds[i].present = 1; ds[i].slot_id = (int64_t)(uintptr_t)s;
-        p[i] = s->dev_ptr;
-    }
-    return true;
-}
-
-static bool rt_qs_parse_ints(char **a, int n, int64_t *out) {
-    for (int i = 0; i < n; ++i) { int v = 0; if (!rt_parse_int(a[i], &v)) return false; out[i] = v; }
-    return true;
-}
-
 static bool rt_qs_parse_f32(const char *s, float *out) {
     if (!s || !s[0]) return false;
     char *end = NULL; double d = strtod(s, &end);
@@ -170,17 +153,6 @@ static int rt_qs_launch(RtState *st, RtQsState *qs, int fn_idx, unsigned gx, uns
     CUresult r = st->cu.cuLaunchKernel(qs->fn[fn_idx], gx, gy, 1u, bx, 1u, 1u, 0u, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) { RT_QS_ERR("ERR_CUDA", "quant suite %s failed: %d", RT_QS_FN_NAMES[fn_idx], (int)r); return -1; }
     st->cuda_launches++; return 1;
-}
-
-static bool rt_qs_plan(int64_t op, RtQsArgsDesc *ar, const RtQsSlotDesc *ds, int n, RtQsPlanDesc *pl,
-                       const char *tag, char *errcode, char *errbuf, size_t errsz) {
-    ar->op = op; memset(pl, 0, sizeof(*pl));
-    if (qs_as_plan_op((const uint8_t *)ar, (int64_t)sizeof(*ar), (const uint8_t *)ds,
-                      (int64_t)((size_t)n * sizeof(RtQsSlotDesc)), (uint8_t *)pl, (int64_t)sizeof(*pl)) != 0) {
-        RT_QS_ERR("ERR_INVALID_ARG", "%s: invalid args, dtype, alignment, shape, or alias", tag);
-        return false;
-    }
-    return true;
 }
 
 static cublasStatus_t rt_qs_sgemm_fast(RtState *st, cublasOperation_t opA, cublasOperation_t opB,
@@ -226,23 +198,19 @@ static int rt_qs_blocked_cholesky(RtState *st, RtQsState *qs, CUdeviceptr pA, ui
     *pd_ok = (zf == 0u); return 1;
 }
 
-static int rt_qs_hessian_cholesky_inv(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtQsSlotDesc ds[2]; CUdeviceptr p[2]; RtQsArgsDesc ar = {0}; RtQsPlanDesc pl; float damp_pct = 0.01f;
-    if (!rt_qs_load_slots(st, a, 2, 0u, ds, p) || !rt_qs_parse_ints(a + 2, 1, ar.d) ||
-        !rt_qs_parse_f32(a[3], &damp_pct) || damp_pct < 0.0f || damp_pct > 10.0f ||
-        !rt_qs_plan(7, &ar, ds, 2, &pl, "QS_HESSIAN_CHOLESKY_INV", errcode, errbuf, errsz)) {
-        if (!errcode[0]) RT_QS_ERR("ERR_INVALID_ARG", "QS_HESSIAN_CHOLESKY_INV: bad args");
-        return -1;
-    }
+static RT_NOINLINE int rt_qs_hessian_cholesky_inv(RtState *st, const uint64_t *w, const uint64_t *e, char *errcode, char *errbuf, size_t errsz) {
     if (st->cu.is_capturing) { RT_QS_ERR("ERR_INVALID_ARG", "QS_HESSIAN_CHOLESKY_INV outside capture"); return -1; }
     if (!rt_cublas_init(st)) { RT_QS_ERR("ERR_UNSUPPORTED", "QS_HESSIAN_CHOLESKY_INV requires cuBLAS"); return -1; }
     RtQsState *qs = rt_qs_ensure(st, errcode, errbuf, errsz);
-    if (!qs || !rt_qs_ensure_scratch(st, qs, (size_t)pl.scratch_a, (size_t)pl.scratch_b, errcode, errbuf, errsz)) return -1;
-    uint32_t uK = (uint32_t)ar.d[0]; unsigned gx_kk = (unsigned)pl.aux0, gt = (unsigned)pl.aux1;
-    CUdeviceptr pH = p[0], pU = p[1], pL = qs->scratch_a, pX = qs->scratch_b, pSum = qs->small_dev;
+    if (!qs || !rt_qs_ensure_scratch(st, qs, (size_t)e[RT_QS_C_SCRATCH], (size_t)e[RT_QS_C_SCRATCH + 1], errcode, errbuf, errsz)) return -1;
+    float cur_damp;
+    memcpy(&cur_damp, e, sizeof(cur_damp));
+    if (!(cur_damp > 0.0f)) cur_damp = 1e-4f;
+    uint32_t uK = (uint32_t)w[2]; unsigned gx_kk = (unsigned)e[RT_QS_C_AUX], gt = (unsigned)e[RT_QS_C_AUX + 1];
+    CUdeviceptr pH = (CUdeviceptr)w[0], pU = (CUdeviceptr)w[1], pL = qs->scratch_a, pX = qs->scratch_b, pSum = qs->small_dev;
     void *pdsum[] = {&pH, &pSum, &uK};
     if (rt_qs_launch(st, qs, RT_QS_FN_DIAG_SUM, 1u, 1u, 256u, pdsum, errcode, errbuf, errsz) < 0) return -1;
-    bool pd_ok = false; float cur_damp = (damp_pct > 0.0f) ? damp_pct : 1e-4f;
+    bool pd_ok = false;
     for (int att = 0; att < 6; ++att) {
         void *pdamp[] = {&pH, &pL, &pSum, &uK, &cur_damp};
         if (rt_qs_launch(st, qs, RT_QS_FN_HESSIAN_DAMP, gx_kk, 1u, 256u, pdamp, errcode, errbuf, errsz) < 0 ||
@@ -284,28 +252,24 @@ static int rt_qs_hessian_cholesky_inv(RtState *st, char **a, char *errcode, char
     return rt_qs_launch(st, qs, RT_QS_FN_TRANSPOSE, gt, gt, 256u, ptr, errcode, errbuf, errsz);
 }
 
-static int rt_qs_gptq_quant_w4(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtQsSlotDesc ds[4]; CUdeviceptr p[4]; RtQsArgsDesc ar = {0}; RtQsPlanDesc pl;
-    if (!rt_qs_load_slots(st, a, 4, 1u << 1, ds, p) || !rt_qs_parse_ints(a + 4, 4, ar.d) ||
-        !rt_qs_plan(9, &ar, ds, 4, &pl, "QS_GPTQ_QUANT_W4", errcode, errbuf, errsz)) {
-        if (!errcode[0]) RT_QS_ERR("ERR_INVALID_ARG", "QS_GPTQ_QUANT_W4: bad args");
-        return -1;
-    }
+static RT_NOINLINE int rt_qs_gptq_quant_w4(RtState *st, const uint64_t *w, const uint64_t *e, char *errcode, char *errbuf, size_t errsz) {
+    CUdeviceptr p[4];
+    for (int i = 0; i < 4; ++i) p[i] = (CUdeviceptr)w[i];
     RtQsState *qs = rt_qs_ensure(st, errcode, errbuf, errsz); if (!qs) return -1;
-    uint32_t uN = (uint32_t)ar.d[0], uK = (uint32_t)ar.d[1], uGrid = (uint32_t)ar.d[3];
-    if (!ds[1].present) {
+    uint32_t uN = (uint32_t)w[4], uK = (uint32_t)w[5], uGrid = (uint32_t)w[7];
+    if (!p[1]) {
         void *prtn[] = {&p[0], &p[2], &p[3], &uN, &uK};
-        return rt_qs_launch(st, qs, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 256u, prtn, errcode, errbuf, errsz);
+        return rt_qs_launch(st, qs, RT_QS_FN_QUANT_W4_RTN, (unsigned)e[RT_QS_C_GX], 1u, 256u, prtn, errcode, errbuf, errsz);
     }
     if (!rt_cublas_init(st)) { RT_QS_ERR("ERR_UNSUPPORTED", "QS_GPTQ_QUANT_W4 requires cuBLAS"); return -1; }
-    if (!rt_qs_ensure_scratch(st, qs, (size_t)pl.scratch_a, (size_t)pl.scratch_b, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr pww = qs->scratch_a, peb = qs->scratch_b; uint64_t nk = (uint64_t)pl.aux0;
+    if (!rt_qs_ensure_scratch(st, qs, (size_t)e[RT_QS_C_SCRATCH], (size_t)e[RT_QS_C_SCRATCH + 1], errcode, errbuf, errsz)) return -1;
+    CUdeviceptr pww = qs->scratch_a, peb = qs->scratch_b; uint64_t nk = e[RT_QS_C_AUX];
     void *pcv[] = {&p[0], &pww, &nk};
-    if (rt_qs_launch(st, qs, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 256u, pcv, errcode, errbuf, errsz) < 0) return -1;
+    if (rt_qs_launch(st, qs, RT_QS_FN_BF16_TO_F32, (unsigned)e[RT_QS_C_GX], 1u, 256u, pcv, errcode, errbuf, errsz) < 0) return -1;
     (void)rt_cublas_set_stream(st, st->cu.stream);
     for (uint32_t col_off = 0u; col_off < uK; col_off += 128u) {
         void *pb[] = {&pww, &p[1], &p[2], &p[3], &peb, &uN, &uK, &col_off, &uGrid};
-        if (rt_qs_launch(st, qs, RT_QS_FN_GPTQ_BLK128, (unsigned)pl.aux1, 1u, 128u, pb, errcode, errbuf, errsz) < 0) return -1;
+        if (rt_qs_launch(st, qs, RT_QS_FN_GPTQ_BLK128, (unsigned)e[RT_QS_C_AUX + 1], 1u, 128u, pb, errcode, errbuf, errsz) < 0) return -1;
         if (col_off + 128u < uK) {
             uint32_t rem = uK - (col_off + 128u);
             CUdeviceptr pU12 = p[1] + ((uint64_t)col_off * (uint64_t)uK + (uint64_t)(col_off + 128u)) * 4ULL;
@@ -324,132 +288,158 @@ static void rt_cuda_qs_prepare_capture(RtState *st) {
     if (rt_qs_supported(st)) (void)rt_qs_ensure(st, ec, eb, sizeof(eb));
 }
 
-static int rt_cuda_qs_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
-                                   char *payload, size_t psz, char *errcode, char *errbuf, size_t errsz) {
-    static const struct { const char *name; int nargs; int op; } k_verbs[] = {
-        {"QS_PREPARE", 0, 0}, {"QS_ACCUM_L2_SQ", 4, 1}, {"QS_COL_SQRT", 4, 2},
-        {"QS_WANDA_24_PRUNE_COMPRESS", 6, 3}, {"QS_SP24_APPLY_LORA", 9, 4}, {"QS_SP24_MASK_GRAD", 4, 5},
-        {"QS_HESSIAN_ACCUM", 4, 6}, {"QS_HESSIAN_CHOLESKY_INV", 4, 7}, {"QS_GPTQ_COL_UPDATE", 9, 8},
-        {"QS_GPTQ_QUANT_W4", 8, 9}, {"QS_AWQ_SCALE_WEIGHT", 7, 10}, {"QS_AWQ_FOLD_NORM", 4, 11},
-        {"QS_QUANT_MXFP4", 5, 12}, {"QS_QUANT_NVFP4", 6, 13}, {"QS_MXFP4_GEMV_BF16", 8, 14},
-        {"QS_EVAL_LOGITS", 6, 15}, {"QS_KL_DISTILL_BWD", 9, 16},
-    };
-    if (strncmp(verb, "QS_", 3) != 0) return 0;
+/* Parses the arguments of a verb in their order: tensors, integers, then a float in the range named by kind. Fills the words,
+ * with slots for the tensors, and the integers of the request. */
+static inline bool rt_qs_args(RtState *st, RtCuVerb v, char **a, RtQsArgsDesc *req, uint64_t *w) {
+    static const float k_min[6] = {0.0f, -FLT_MAX}, k_max[6] = {0.0f, FLT_MAX, FLT_MAX, 2.0f, 1.0f, 10.0f};
+    const int ns = v.ns, x = ns + v.ni;
+    float f;
+    req->op = v.op;
+    if (!rt_cu_verb_slots(st, a, v, RT_CU_HAS_PTR, w) || !rt_cu_verb_req_ints(a + ns, v.ni, req->d, w + ns)) return false;
+    if (!v.kind) {
+        if (v.op == 14 && st->cu.is_capturing) /* its slots are gone when the capture records them */
+            for (int i = 0; i < ns; ++i) w[x + i] = rt_slot_handle(st, rt_cu_verb_at(&w[i]));
+        return true;
+    }
+    if (!rt_qs_parse_f32(a[x], &f) || f < k_min[v.kind] || f > k_max[v.kind]) return false;
+    memcpy(&w[x], &f, sizeof(f));
+    return v.kind != 4 || rt_cu_verb_req_ints(a + x + 1, 1, &req->d[2], &w[x + RT_QS_W_N_VALID]);
+}
+
+/* Describes the tensors to the planner and turns their words into device pointers. */
+static inline void rt_qs_slots(int ns, RtQsSlotDesc *slots, uint64_t *w) {
+    for (int i = 0; i < ns; ++i) {
+        const RtSlot *s = rt_cu_verb_at(&w[i]);
+        if (!s) { slots[i] = (RtQsSlotDesc){0}; continue; } /* w[i] is 0 */
+        volatile RtQsSlotDesc *o = &slots[i]; /* plain stores are cheaper here than building vectors */
+        o->dev_ptr = (int64_t)(uint64_t)s->dev_ptr; o->numel = s->numel; o->nbytes = (int64_t)(uint64_t)s->nbytes;
+        o->alloc_bytes = (int64_t)(uint64_t)s->alloc_bytes; o->dtype = (int64_t)s->dtype; o->present = 1; o->slot_id = (int64_t)(uintptr_t)s;
+        w[i] = (uint64_t)s->dev_ptr;
+    }
+}
+
+static RT_NOINLINE int rt_qs_hessian_accum(RtState *st, const uint64_t *w, char *errcode, char *errbuf, size_t errsz) {
+    if (!rt_cublas_init(st) || !st->cublas.cublasGemmEx) { RT_QS_ERR("ERR_UNSUPPORTED", "QS_HESSIAN_ACCUM requires cuBLAS GemmEx"); return -1; }
+    (void)rt_cublas_set_stream(st, st->cu.stream);
+    const float al = 1.0f, bt = 1.0f;
+    const int M = (int)w[2], K = (int)w[3];
+    const void *x = (const void *)(uintptr_t)w[0];
+    if (st->cublas.cublasGemmEx(st->cublas.handle, CUBLAS_OP_N, CUBLAS_OP_T, K, K, M, &al, x, CUDA_R_16BF, K, x, CUDA_R_16BF, K, &bt,
+                                (void *)(uintptr_t)w[1], CUDA_R_32F, K, CUBLAS_COMPUTE_32F,
+                                CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) { RT_QS_ERR("ERR_CUDA", "QS_HESSIAN_ACCUM failed"); return -1; }
+    st->cublas_calls++; return 1;
+}
+
+/* Prepares what the launches of ops 10 to 16 need: scratch, a cleared maximum, capture records, dtype flags or 1 / n_valid.
+ * need is the scratch size or element count, e holds the words after the integers. */
+static RT_NOINLINE bool rt_qs_prologue(RtState *st, RtQsState *qs, int op, const RtQsPlanDesc *pl, int64_t need, uint64_t *e,
+                                       char *errcode, char *errbuf, size_t errsz) {
+    if (op == 10) {
+        if (!rt_qs_ensure_scratch(st, qs, (size_t)need, 0u, errcode, errbuf, errsz)) return false;
+        e[RT_QS_W_SCRATCH] = (uint64_t)qs->scratch_a;
+    } else if (op == 13) {
+        e[RT_QS_W_SCRATCH] = (uint64_t)qs->small_dev + 16u;
+        e[RT_QS_W_AUX] = (uint64_t)need;
+        if (st->cu.cuMemsetD32Async((CUdeviceptr)e[RT_QS_W_SCRATCH], 0u, 1u, st->cu.stream) != CUDA_SUCCESS) { RT_QS_ERR("ERR_CUDA", "memset"); return false; }
+    } else if (op == 14) {
+        return rt_cuda_flash_capture_slots(st, e, 5, errcode, errbuf, errsz); /* the handles from rt_qs_args */
+    } else if (op >= 15) {
+        e[RT_QS_W_AUX] = (uint64_t)pl->aux0; e[RT_QS_W_AUX + 1] = (uint64_t)pl->aux1;
+        if (op == 16) {
+            e[RT_QS_W_AUX + 2] = (uint64_t)pl->aux2;
+            const float inv = 1.0f / (float)(int64_t)e[RT_QS_W_N_VALID];
+            memcpy(&e[RT_QS_W_N_VALID], &inv, sizeof(inv));
+        }
+    }
+    return true;
+}
+
+/* Reports a request with bad arguments, or one that the planner refused. */
+static RT_NOINLINE int rt_qs_refuse(int op, bool parsed, const char *verb, char *errcode, char *errbuf, size_t errsz) {
+    if (parsed) { RT_QS_ERR("ERR_INVALID_ARG", "%s: invalid args, dtype, alignment, shape, or alias", verb); return -1; }
+    if (errcode[0]) return -1;
+    strcpy(errcode, "ERR_INVALID_ARG");
+    rt_cu_verb_text(errbuf, errsz, verb, op == 7 || op == 9 ? ": bad args" : "");
+    return -1;
+}
+
+/* Plans one of the ops that run from C, for rt_qs_exec_c. Returns false for a request that the planner refuses. */
+static RT_NOINLINE bool rt_qs_plan_c(int ns, int ni, const RtQsArgsDesc *req, uint64_t *w) {
+    uint64_t *e = w + ns + ni;
+    RtQsPlanDesc pl;
+    RtQsSlotDesc slots[ns];
+    rt_qs_slots(ns, slots, w);
+    memset(&pl, 0, sizeof(pl));
+    if (qs_as_plan_c((const uint8_t *)req, (int64_t)sizeof(*req), (const uint8_t *)slots, (int64_t)sizeof(slots), (uint8_t *)&pl, (int64_t)sizeof(pl)) != 0) return false;
+    e[RT_QS_C_SCRATCH] = (uint64_t)pl.scratch_a; e[RT_QS_C_SCRATCH + 1] = (uint64_t)pl.scratch_b;
+    e[RT_QS_C_AUX] = (uint64_t)pl.aux0; e[RT_QS_C_AUX + 1] = (uint64_t)pl.aux1; e[RT_QS_C_GX] = (uint64_t)pl.gx;
+    return true;
+}
+
+/* Runs one of the ops 6, 7 and 9, whose driver calls stay in C. */
+static RT_NOINLINE int rt_qs_exec_c(RtState *st, int64_t word, char **toks, char *errcode, char *errbuf, size_t errsz) {
+    const RtCuVerb v = rt_cu_verb(word);
+    const int x = v.ns + v.ni;
+    uint64_t w[x + 6];
+    bool parsed, ok = false;
+    {
+        RtQsArgsDesc req[rt_cu_verb_one(v)];
+        parsed = rt_qs_args(st, v, toks + 3, req, w);
+        if (parsed) ok = rt_qs_plan_c(v.ns, v.ni, req, w);
+    }
+    if (!ok) return rt_qs_refuse(v.op, parsed, toks[2], errcode, errbuf, errsz);
+    return v.op == 6 ? rt_qs_hessian_accum(st, w, errcode, errbuf, errsz)
+         : v.op == 7 ? rt_qs_hessian_cholesky_inv(st, w, &w[x], errcode, errbuf, errsz)
+                     : rt_qs_gptq_quant_w4(st, w, &w[x], errcode, errbuf, errsz);
+}
+
+/* Plans one verb, then submits the launches that the leaf queued. */
+static RT_NOINLINE int rt_qs_exec(RtState *st, int64_t word, char **toks, char *errcode, char *errbuf, size_t errsz) {
+    const RtCuVerb v = rt_cu_verb(word);
+    RtQsQueue q;
+    RtQsArgsDesc req;
+    uint64_t w[RT_QS_WORDS];
+    int64_t n = -1; /* launches, plus 256 times what rt_qs_prologue needs */
+    const bool parsed = rt_qs_args(st, v, toks + 3, &req, w);
+    if (parsed) {
+        RtQsSlotDesc slots[v.ns];
+        rt_qs_slots(v.ns, slots, w);
+        n = qs_as_run((const uint8_t *)&req, (int64_t)sizeof(req), (const uint8_t *)slots, (int64_t)sizeof(slots), (uint8_t *)&q, (int64_t)sizeof(q));
+    }
+    if (n < 0) return rt_qs_refuse(v.op, parsed, toks[2], errcode, errbuf, errsz);
+    RtQsState *qs = rt_qs_ensure(st, errcode, errbuf, errsz);
+    if (!qs) return -1;
+    if (v.op >= 10 && !rt_qs_prologue(st, qs, v.op, &q.p.plan, n >> 8, &w[v.ns + v.ni], errcode, errbuf, errsz)) return -1;
+    const RtCuStep *s = q.step;
+    do {
+        CUresult r = rt_cu_verb_submit(st, qs->fn, w, s, 12);
+        if (r != CUDA_SUCCESS) { RT_QS_ERR("ERR_CUDA", "quant suite %s failed: %d", RT_QS_FN_NAMES[s->fn], (int)r); return -1; }
+        ++s;
+    } while ((--n & 255) != 0);
+    return 1;
+}
+
+/* Runs a QS_* request. */
+static RT_NOINLINE int rt_qs_request(RtState *st, const char *verb, char **toks, int ntoks,
+                                     char *payload, size_t psz, char *errcode, char *errbuf, size_t errsz) {
     payload[0] = '\0';
     if (!rt_qs_supported(st)) { RT_QS_ERR("ERR_UNSUPPORTED", "QS requires sm_80+ CUDA"); return -1; }
-    int op = -1, nargs = ntoks - 3; char **a = toks + 3;
-    for (size_t i = 0; i < sizeof(k_verbs) / sizeof(k_verbs[0]); ++i) {
-        if (strcmp(verb, k_verbs[i].name) != 0) continue;
-        if (nargs != k_verbs[i].nargs) { RT_QS_ERR("ERR_PARSE", "%s expects %d args", verb, k_verbs[i].nargs); return -1; }
-        op = k_verbs[i].op; break;
+    if (ntoks == 3 && strcmp(verb, "QS_PREPARE") == 0) {
+        if (!rt_qs_ensure(st, errcode, errbuf, errsz)) return -1;
+        (void)rt_cublas_init(st); snprintf(payload, psz, "ready"); return 1;
     }
-    if (op < 0) { RT_QS_ERR("ERR_PARSE", "unknown QS verb"); return -1; }
-    if (op == 0) { if (!rt_qs_ensure(st, errcode, errbuf, errsz)) return -1; (void)rt_cublas_init(st); snprintf(payload, psz, "ready"); return 1; }
-    if (op == 7) return rt_qs_hessian_cholesky_inv(st, a, errcode, errbuf, errsz);
-    if (op == 9) return rt_qs_gptq_quant_w4(st, a, errcode, errbuf, errsz);
-    RtQsSlotDesc ds[5]; CUdeviceptr p[5]; RtQsArgsDesc ar = {0}; RtQsPlanDesc pl; float fv = 0.0f;
-    switch (op) {
-        case 1: {
-            if (!rt_qs_load_slots(st, a, 2, 0u, ds, p) || !rt_qs_parse_ints(a + 2, 2, ar.d) || !rt_qs_plan(1, &ar, ds, 2, &pl, verb, errcode, errbuf, errsz)) { if (!errcode[0]) RT_QS_ERR("ERR_INVALID_ARG", "%s", verb); return -1; }
-            RtQsState *qs = rt_qs_ensure(st, errcode, errbuf, errsz); if (!qs) return -1;
-            uint32_t u0 = (uint32_t)ar.d[0], u1 = (uint32_t)ar.d[1]; void *pr[] = {&p[0], &p[1], &u0, &u1};
-            return rt_qs_launch(st, qs, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 256u, pr, errcode, errbuf, errsz);
-        }
-        case 2: {
-            if (!rt_qs_load_slots(st, a, 2, 0u, ds, p) || !rt_qs_parse_ints(a + 2, 1, ar.d) || !rt_qs_parse_f32(a[3], &fv) || fv < 0.0f || !rt_qs_plan(2, &ar, ds, 2, &pl, verb, errcode, errbuf, errsz)) { if (!errcode[0]) RT_QS_ERR("ERR_INVALID_ARG", "%s", verb); return -1; }
-            RtQsState *qs = rt_qs_ensure(st, errcode, errbuf, errsz); if (!qs) return -1;
-            uint32_t uK = (uint32_t)ar.d[0]; void *pr[] = {&p[0], &p[1], &uK, &fv};
-            return rt_qs_launch(st, qs, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 256u, pr, errcode, errbuf, errsz);
-        }
-        case 3: {
-            if (!rt_qs_load_slots(st, a, 4, 0u, ds, p) || !rt_qs_parse_ints(a + 4, 2, ar.d) || !rt_qs_plan(3, &ar, ds, 4, &pl, verb, errcode, errbuf, errsz)) { if (!errcode[0]) RT_QS_ERR("ERR_INVALID_ARG", "%s", verb); return -1; }
-            RtQsState *qs = rt_qs_ensure(st, errcode, errbuf, errsz); if (!qs) return -1;
-            int N = (int)ar.d[0], K = (int)ar.d[1]; void *pr[] = {&p[0], &p[1], &p[2], &p[3], &N, &K};
-            return rt_qs_launch(st, qs, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 256u, pr, errcode, errbuf, errsz);
-        }
-        case 4: {
-            if (!rt_qs_load_slots(st, a, 5, 0u, ds, p) || !rt_qs_parse_ints(a + 5, 3, ar.d) || !rt_qs_parse_f32(a[8], &fv) || !rt_qs_plan(4, &ar, ds, 5, &pl, verb, errcode, errbuf, errsz)) { if (!errcode[0]) RT_QS_ERR("ERR_INVALID_ARG", "%s", verb); return -1; }
-            RtQsState *qs = rt_qs_ensure(st, errcode, errbuf, errsz); if (!qs) return -1;
-            int N = (int)ar.d[0], K = (int)ar.d[1], R = (int)ar.d[2]; void *pr[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &N, &K, &R, &fv};
-            return rt_qs_launch(st, qs, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 256u, pr, errcode, errbuf, errsz);
-        }
-        case 5: {
-            if (!rt_qs_load_slots(st, a, 2, 0u, ds, p) || !rt_qs_parse_ints(a + 2, 2, ar.d) || !rt_qs_plan(5, &ar, ds, 2, &pl, verb, errcode, errbuf, errsz)) { if (!errcode[0]) RT_QS_ERR("ERR_INVALID_ARG", "%s", verb); return -1; }
-            RtQsState *qs = rt_qs_ensure(st, errcode, errbuf, errsz); if (!qs) return -1;
-            int N = (int)ar.d[0], K = (int)ar.d[1]; void *pr[] = {&p[0], &p[1], &N, &K};
-            return rt_qs_launch(st, qs, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 256u, pr, errcode, errbuf, errsz);
-        }
-        case 6: {
-            if (!rt_qs_load_slots(st, a, 2, 0u, ds, p) || !rt_qs_parse_ints(a + 2, 2, ar.d) || !rt_qs_plan(6, &ar, ds, 2, &pl, verb, errcode, errbuf, errsz)) { if (!errcode[0]) RT_QS_ERR("ERR_INVALID_ARG", "%s", verb); return -1; }
-            if (!rt_cublas_init(st) || !st->cublas.cublasGemmEx) { RT_QS_ERR("ERR_UNSUPPORTED", "QS_HESSIAN_ACCUM requires cuBLAS GemmEx"); return -1; }
-            (void)rt_cublas_set_stream(st, st->cu.stream); float al = 1.0f, bt = 1.0f; int M = (int)ar.d[0], K = (int)ar.d[1];
-            if (st->cublas.cublasGemmEx(st->cublas.handle, CUBLAS_OP_N, CUBLAS_OP_T, K, K, M, &al, (const void *)(uintptr_t)p[0], CUDA_R_16BF, K, (const void *)(uintptr_t)p[0], CUDA_R_16BF, K, &bt, (void *)(uintptr_t)p[1], CUDA_R_32F, K, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) { RT_QS_ERR("ERR_CUDA", "QS_HESSIAN_ACCUM failed"); return -1; }
-            st->cublas_calls++; return 1;
-        }
-        case 8: {
-            if (!rt_qs_load_slots(st, a, 5, 0u, ds, p) || !rt_qs_parse_ints(a + 5, 4, ar.d) || !rt_qs_plan(8, &ar, ds, 5, &pl, verb, errcode, errbuf, errsz)) { if (!errcode[0]) RT_QS_ERR("ERR_INVALID_ARG", "%s", verb); return -1; }
-            RtQsState *qs = rt_qs_ensure(st, errcode, errbuf, errsz); if (!qs) return -1;
-            uint32_t u0 = (uint32_t)ar.d[0], u1 = (uint32_t)ar.d[1], u2 = (uint32_t)ar.d[2], u3 = (uint32_t)ar.d[3];
-            void *pr[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &u0, &u1, &u2, &u3};
-            return rt_qs_launch(st, qs, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 128u, pr, errcode, errbuf, errsz);
-        }
-        case 10: {
-            if (!rt_qs_load_slots(st, a, 4, 0u, ds, p) || !rt_qs_parse_ints(a + 4, 2, ar.d) || !rt_qs_parse_f32(a[6], &fv) || fv < 0.0f || fv > 2.0f || !rt_qs_plan(10, &ar, ds, 4, &pl, verb, errcode, errbuf, errsz)) { if (!errcode[0]) RT_QS_ERR("ERR_INVALID_ARG", "%s", verb); return -1; }
-            RtQsState *qs = rt_qs_ensure(st, errcode, errbuf, errsz);
-            if (!qs || !rt_qs_ensure_scratch(st, qs, (size_t)pl.scratch_a, 0u, errcode, errbuf, errsz)) return -1;
-            CUdeviceptr psc = qs->scratch_a; uint32_t uN = (uint32_t)ar.d[0], uK = (uint32_t)ar.d[1];
-            void *p1[] = {&p[1], &psc, &p[3], &uK, &fv}, *p2[] = {&p[0], &psc, &p[2], &uN, &uK};
-            if (rt_qs_launch(st, qs, RT_QS_FN_AWQ_SCALES, 1u, 1u, 256u, p1, errcode, errbuf, errsz) < 0) return -1;
-            return rt_qs_launch(st, qs, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 256u, p2, errcode, errbuf, errsz);
-        }
-        case 11: {
-            if (!rt_qs_load_slots(st, a, 3, 0u, ds, p) || !rt_qs_parse_ints(a + 3, 1, ar.d) || !rt_qs_plan(11, &ar, ds, 3, &pl, verb, errcode, errbuf, errsz)) { if (!errcode[0]) RT_QS_ERR("ERR_INVALID_ARG", "%s", verb); return -1; }
-            RtQsState *qs = rt_qs_ensure(st, errcode, errbuf, errsz); if (!qs) return -1;
-            uint32_t uK = (uint32_t)ar.d[0]; void *pr[] = {&p[0], &p[1], &p[2], &uK};
-            return rt_qs_launch(st, qs, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 256u, pr, errcode, errbuf, errsz);
-        }
-        case 12: {
-            if (!rt_qs_load_slots(st, a, 3, 0u, ds, p) || !rt_qs_parse_ints(a + 3, 2, ar.d) || !rt_qs_plan(12, &ar, ds, 3, &pl, verb, errcode, errbuf, errsz)) { if (!errcode[0]) RT_QS_ERR("ERR_INVALID_ARG", "%s", verb); return -1; }
-            RtQsState *qs = rt_qs_ensure(st, errcode, errbuf, errsz); if (!qs) return -1;
-            uint32_t uN = (uint32_t)ar.d[0], uK = (uint32_t)ar.d[1]; void *pr[] = {&p[0], &p[1], &p[2], &uN, &uK};
-            return rt_qs_launch(st, qs, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 256u, pr, errcode, errbuf, errsz);
-        }
-        case 13: {
-            if (!rt_qs_load_slots(st, a, 4, 0u, ds, p) || !rt_qs_parse_ints(a + 4, 2, ar.d) || !rt_qs_plan(13, &ar, ds, 4, &pl, verb, errcode, errbuf, errsz)) { if (!errcode[0]) RT_QS_ERR("ERR_INVALID_ARG", "%s", verb); return -1; }
-            RtQsState *qs = rt_qs_ensure(st, errcode, errbuf, errsz); if (!qs) return -1;
-            if (st->cu.cuMemsetD32Async(qs->small_dev + 16u, 0u, 1u, st->cu.stream) != CUDA_SUCCESS) { RT_QS_ERR("ERR_CUDA", "memset"); return -1; }
-            CUdeviceptr pa = qs->small_dev + 16u; uint64_t nk = (uint64_t)pl.aux0; uint32_t uN = (uint32_t)ar.d[0], uK = (uint32_t)ar.d[1];
-            void *p1[] = {&p[0], &pa, &nk}, *p2[] = {&pa, &p[3]}, *p3[] = {&p[0], &p[1], &p[2], &p[3], &uN, &uK};
-            if (rt_qs_launch(st, qs, RT_QS_FN_TENSOR_AMAX, 256u, 1u, 256u, p1, errcode, errbuf, errsz) < 0 ||
-                rt_qs_launch(st, qs, RT_QS_FN_NVFP4_SET_S2, 1u, 1u, 1u, p2, errcode, errbuf, errsz) < 0) return -1;
-            return rt_qs_launch(st, qs, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 256u, p3, errcode, errbuf, errsz);
-        }
-        case 14: {
-            if (!rt_qs_load_slots(st, a, 5, 1u << 3, ds, p) || !rt_qs_parse_ints(a + 5, 3, ar.d) || !rt_qs_plan(14, &ar, ds, 5, &pl, verb, errcode, errbuf, errsz)) { if (!errcode[0]) RT_QS_ERR("ERR_INVALID_ARG", "%s", verb); return -1; }
-            RtQsState *qs = rt_qs_ensure(st, errcode, errbuf, errsz); if (!qs) return -1;
-            uint64_t hs[5] = {0}; for (int i = 0; i < 5; ++i) (void)rt_parse_u64(a[i], &hs[i]);
-            if (!rt_cuda_flash_capture_slots(st, hs, 5, errcode, errbuf, errsz)) return -1;
-            uint32_t uM = (uint32_t)ar.d[0], uN = (uint32_t)ar.d[1], uK = (uint32_t)ar.d[2];
-            if (uM == 1u) { void *pr[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &uN, &uK}; return rt_qs_launch(st, qs, (int)pl.fn_idx, (unsigned)pl.gx, (unsigned)pl.gy, 128u, pr, errcode, errbuf, errsz); }
-            void *pr[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &uM, &uN, &uK};
-            return rt_qs_launch(st, qs, (int)pl.fn_idx, (unsigned)pl.gx, (unsigned)pl.gy, 128u, pr, errcode, errbuf, errsz);
-        }
-        case 15: {
-            if (!rt_qs_load_slots(st, a, 4, 0u, ds, p) || !rt_qs_parse_ints(a + 4, 2, ar.d) || !rt_qs_plan(15, &ar, ds, 4, &pl, verb, errcode, errbuf, errsz)) { if (!errcode[0]) RT_QS_ERR("ERR_INVALID_ARG", "%s", verb); return -1; }
-            RtQsState *qs = rt_qs_ensure(st, errcode, errbuf, errsz); if (!qs) return -1;
-            uint32_t uT = (uint32_t)ar.d[0], uV = (uint32_t)ar.d[1], rf = (uint32_t)pl.aux0, cf = (uint32_t)pl.aux1;
-            void *pr[] = {&p[0], &p[1], &p[2], &p[3], &uT, &uV, &rf, &cf};
-            return rt_qs_launch(st, qs, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 256u, pr, errcode, errbuf, errsz);
-        }
-        default: {
-            if (!rt_qs_load_slots(st, a, 5, 0u, ds, p) || !rt_qs_parse_ints(a + 5, 2, ar.d) || !rt_qs_parse_f32(a[7], &fv) || fv < 0.0f || fv > 1.0f || !rt_qs_parse_ints(a + 8, 1, &ar.d[2]) || !rt_qs_plan(16, &ar, ds, 5, &pl, verb, errcode, errbuf, errsz)) { if (!errcode[0]) RT_QS_ERR("ERR_INVALID_ARG", "%s", verb); return -1; }
-            RtQsState *qs = rt_qs_ensure(st, errcode, errbuf, errsz); if (!qs) return -1;
-            uint32_t uT = (uint32_t)ar.d[0], uV = (uint32_t)ar.d[1], sf = (uint32_t)pl.aux0, tf = (uint32_t)pl.aux1, df = (uint32_t)pl.aux2;
-            float inv_tv = 1.0f / (float)ar.d[2];
-            void *pr[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &uT, &uV, &sf, &tf, &df, &fv, &inv_tv};
-            return rt_qs_launch(st, qs, (int)pl.fn_idx, (unsigned)pl.gx, 1u, 256u, pr, errcode, errbuf, errsz);
-        }
-    }
+    const int64_t word = qs_as_verb((const uint8_t *)verb, (int64_t)strlen(verb));
+    if (word < 0) { RT_QS_ERR("ERR_PARSE", "unknown QS verb"); return -1; }
+    const RtCuVerb v = rt_cu_verb(word);
+    if (ntoks != 3 + v.nargs) { RT_QS_ERR("ERR_PARSE", "%s expects %d args", verb, (int)v.nargs); return -1; }
+    if (v.extra) return rt_qs_exec_c(st, word, toks, errcode, errbuf, errsz);
+    return rt_qs_exec(st, word, toks, errcode, errbuf, errsz);
+}
+
+static int rt_cuda_qs_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
+                                   char *payload, size_t psz, char *errcode, char *errbuf, size_t errsz) {
+    if (verb[0] != 'Q' || verb[1] != 'S' || verb[2] != '_') return 0;
+    return rt_qs_request(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
 }
 
 #endif /* ALIEN_ML_RT_CUDA_QUANT_SUITE_H */
