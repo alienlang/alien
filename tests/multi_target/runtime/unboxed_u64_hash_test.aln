@@ -27,6 +27,7 @@
 ;;;       and verified AIR-L backing-field slice-view parity on string ops (Sol R4 M1),
 ;;;       plus per-function u64 gating of h.refine fix-narrowing so u64-free formatting keeps
 ;;;       rt_b_number_to_string & compact Wasm32 sizes while rot32-chain keeps l.rotr32 (Opus R7 M1).
+;;;   (5) Unboxed `u64` parameters of 10/11-parameter self-tail loops above 32 AIR blocks, including Inflate.
 
 (import sh :as sh)
 (import str :as s)
@@ -1290,6 +1291,300 @@
     (print "  [R9 M1/M2] bits->f64/popcnt/same-fn-u64xor fmt + (fixnump (f64->bits x)) l.select PASS")
     0))
 
+;; `u64` loop-parameter corpus: a 10-parameter `tco10` and an 11-parameter `gc-tco` loop (both > 32 AIR blocks), wrapped
+;; and high-bit states whose low 3 bits look like tagged pointers, GC inside the loop, and signed/boxed uses that must
+;; keep the caller's exact integer (`-5`, `2^64`, `-2^127`).
+(def- src-tco-params () -> str
+  (cat "(def- lo16 ((x int)) -> i64 (let ((m (u64-and x 65535))) (if (fixnump m) m 0)))\n"
+       "(def- tco10 ((i i64) (n i64) (bb int) (bc i64) (tab u8-vec) (a i64) (b i64) (c i64) (d i64) (e i64)) -> i64\n"
+       "  (if (fx>= i n) (fx+ (fx+ a b) (fx+ (fx+ c d) (fx+ e bc)))\n"
+       "    (let ((k (fxand (fx+ (lo16 bb) i) 7)) (x (u8-vec-ref tab (fxand (lo16 (u64-shr bb 58)) 63))))\n"
+       "      (cond\n"
+       "        ((fx= k 0) (tco10 (fx+ i 1) n (u64* (u64-or bb 1) 6364136223846793005) (fxand (fx+ bc x) 63) tab (fxxor a (lo16 bb)) b c d e))\n"
+       "        ((fx= k 1) (tco10 (fx+ i 1) n (u64-xor (u64-rotl bb 23) 18446744073709551615) bc tab a (fxxor b (lo16 bb)) c d e))\n"
+       "        ((fx= k 2) (tco10 (fx+ i 1) n (u64+ bb 9223372036854775815) bc tab a b (fxxor c x) d e))\n"
+       "        ((fx= k 3) (tco10 (fx+ i 1) n (u64-or (u64-shr bb 1) 9223372036854775808) bc tab a b c (fxxor d (lo16 (u64-shr bb 48))) e))\n"
+       "        ((fx= k 4) (tco10 (fx+ i 1) n (u64- bb 11400714819323198485) (fxand (fx+ bc 3) 63) tab a b c d (fxxor e x)))\n"
+       "        ((fx= k 5) (tco10 (fx+ i 1) n (u64-or bb (u64-shl (u64 (fx+ i 1)) (u64 bc))) bc tab b a c d e))\n"
+       "        ((fx= k 6) (tco10 (fx+ i 1) n (u64-rotr bb (u64 bc)) bc tab a c b d e))\n"
+       "        (t (tco10 (fx+ i 1) n (u64-xor bb 16045690981097340929) (fxand (fx+ bc 1) 63) tab a b d c e))))))\n"
+       "(def run ((n i64)) -> i64 (tco10 0 n 18446744073709551615 7 (u8-vec-make 64 37) 1 2 3 4 5))\n"
+       "(def- gc-tco ((i i64) (n i64) (w1 int) (w2 int) (w3 int) (out !u8-vec) (acc (list any)) (a i64) (b i64) (c i64) (d i64)) -> (list any)\n"
+       "  (if (fx>= i n) (list w1 w2 w3 (u8-vec-ref out 0) (length acc) a b c d)\n"
+       "    (let* ((g (cons (cat \"gc_\" (str (fxand i 255))) (list i (fx+ i 1) (fx+ i 2))))\n"
+       "           (acc1 (if (fx= (fxand i 31) 0) (list g) (cons g acc)))\n"
+       "           ((o1 !u8-vec) (u8-vec-set out (fxand i 63) (fxand (lo16 w1) 255)))\n"
+       "           (k (fxand i 7)))\n"
+       "      (cond\n"
+       "        ((fx= k 0) (gc-tco (fx+ i 1) n (u64-xor (u64-rotl w1 7) 18446744073709551615) (u64+ w2 9223372036854775815)\n"
+       "                           (u64-or (u64-and w3 18446744073709551608) 1) o1 acc1 (fx+ a 1) b c d))\n"
+       "        ((fx= k 1) (gc-tco (fx+ i 1) n (u64-or (u64-shr w1 1) 9223372036854775815) (u64-xor w2 16045690981097340929)\n"
+       "                           (u64-or (u64-and w3 18446744073709551608) 2) o1 acc1 a (fx+ b 1) c d))\n"
+       "        ((fx= k 2) (gc-tco (fx+ i 1) n (u64* (u64-or w1 1) 6364136223846793005) (u64-or (u64-and w2 18446744073709551608) 5)\n"
+       "                           (u64-xor w3 16045690981097340934) o1 acc1 a b (fx+ c 1) d))\n"
+       "        ((fx= k 3) (gc-tco (fx+ i 1) n (u64-or (u64-and (u64-xor w1 w2) 18446744073709551608) 6) (u64-rotl w2 13)\n"
+       "                           (u64+ w3 18446744073709551615) o1 acc1 a b c (fx+ d 1)))\n"
+       "        ((fx= k 4) (gc-tco (fx+ i 1) n (u64- w1 9223372036854775815) (u64-or (u64-and w2 18446744073709551608) 3)\n"
+       "                           (u64-xor w3 w1) o1 acc1 b a c d))\n"
+       "        ((fx= k 5) (gc-tco (fx+ i 1) n (u64-or (u64-shr w1 3) 16045690981097340929) (u64* (u64-or w2 1) 11400714819323198485)\n"
+       "                           (u64-rotr w3 11) o1 acc1 a c b d))\n"
+       "        (t (gc-tco (fx+ i 1) n (u64+ w1 (u64-xor w2 w3)) (u64-or w2 4611686018427387904) (u64-xor w3 w2) o1 acc1 a b d c))))))\n"
+       "(def- neg-use ((i i64) (n i64) (w int) (acc i64)) -> i64\n"
+       "  (if (fx>= i n) acc (neg-use (fx+ i 1) n (u64-shr (u64-xor w 18446744073709551615) 1) (fx+ acc (lo16 w)))))\n"
+       "(def- neg-ret ((i i64) (n i64) (w int)) -> int (if (fx>= i n) w (neg-ret (fx+ i 1) n (u64+ w 1))))\n"
+       "(def- neg-cmp ((i i64) (n i64) (w int) (acc i64)) -> i64\n"
+       "  (if (fx>= i n) acc (neg-cmp (fx+ i 1) n (u64+ w 1) (if (< w 0) (fx+ acc 1) acc))))\n"
+       "(def- keep ((i i64) (n i64) (w int) (acc (list any))) -> (list any)\n"
+       "  (if (fx>= i n) acc (keep (fx+ i 1) n (u64* w 3) (cons w acc))))\n"
+       "(def- swp ((i i64) (n i64) (a int) (b int)) -> (list any)\n"
+       "  (if (fx>= i n) (list a b) (swp (fx+ i 1) n b (u64+ a 1))))\n"
+       "(def- big-sh ((i i64) (n i64) (w int)) -> int\n"
+       "  (if (fx>= i n) w\n"
+       "    (let* ((a (u64-or (u64-shr (u64-xor w 255) 4611686018427387912) (u64-shl w 9223372036854775816)))\n"
+       "           (b (u64-xor (u64-shr a -1) (u64-shl a -5))))\n"
+       "      (big-sh (fx+ i 1) n (u64-xor b (u64-shr a 18446744073709551616))))))\n"
+       "(def- loop-ret ((i i64) (n i64) (w int)) -> int\n"
+       "  (if (fx>= i n) w\n"
+       "    (let ((k (fxand i 7)))\n"
+       "      (cond ((fx= k 0) (loop-ret (fx+ i 1) n (u64+ w 1))) ((fx= k 1) (loop-ret (fx+ i 1) n (u64-xor w 3)))\n"
+       "            ((fx= k 2) (loop-ret (fx+ i 1) n (u64* w 5))) ((fx= k 3) (loop-ret (fx+ i 1) n (u64-rotl w 7)))\n"
+       "            ((fx= k 4) (loop-ret (fx+ i 1) n (u64-rotr w 11))) ((fx= k 5) (loop-ret (fx+ i 1) n (u64- w 13)))\n"
+       "            ((fx= k 6) (loop-ret (fx+ i 1) n (u64-or w 17)))\n"
+       "            (t (loop-ret (fx+ i 1) n (u64-and w 18446744073709551615)))))))\n"
+       "(def- loop-eq ((i i64) (n i64) (w int) (orig int)) -> bool\n"
+       "  (if (fx>= i n) (eq w orig)\n"
+       "    (let ((k (fxand i 7)))\n"
+       "      (cond ((fx= k 0) (loop-eq (fx+ i 1) n (u64+ w 1) orig)) ((fx= k 1) (loop-eq (fx+ i 1) n (u64-xor w 3) orig))\n"
+       "            ((fx= k 2) (loop-eq (fx+ i 1) n (u64* w 5) orig)) ((fx= k 3) (loop-eq (fx+ i 1) n (u64-rotl w 7) orig))\n"
+       "            ((fx= k 4) (loop-eq (fx+ i 1) n (u64-rotr w 11) orig)) ((fx= k 5) (loop-eq (fx+ i 1) n (u64- w 13) orig))\n"
+       "            ((fx= k 6) (loop-eq (fx+ i 1) n (u64-or w 17) orig))\n"
+       "            (t (loop-eq (fx+ i 1) n (u64-and w 18446744073709551615) orig))))))\n"
+       "(def- loop-ret-fix ((i i64) (n i64) (w int)) -> int\n"
+       "  (if (fx>= i n) w\n"
+       "    (let ((k (fxand i 7)))\n"
+       "      (cond ((fx= k 0) (loop-ret-fix (fx+ i 1) n (u64+ w 1))) ((fx= k 1) (loop-ret-fix (fx+ i 1) n (u64-xor w 3)))\n"
+       "            ((fx= k 2) (loop-ret-fix (fx+ i 1) n (u64* w 5))) ((fx= k 3) (loop-ret-fix (fx+ i 1) n (u64-rotl w 7)))\n"
+       "            ((fx= k 4) (loop-ret-fix (fx+ i 1) n (u64-rotr w 11))) ((fx= k 5) (loop-ret-fix (fx+ i 1) n (u64- w 13)))\n"
+       "            ((fx= k 6) (loop-ret-fix (fx+ i 1) n (u64-or w 17)))\n"
+       "            (t (loop-ret-fix (fx+ i 1) n (u64-and w 18446744073709551615)))))))\n"
+       "(def- eq-id-checks () -> (list any)\n"
+       "  (let ((x (u64- 0 1)))\n"
+       "    (list (eq (loop-ret 0 0 x) x) (loop-eq 0 0 x x)\n"
+       "          (eq (loop-ret 0 0 18446744073709551615) 18446744073709551615)\n"
+       "          (loop-eq 0 0 18446744073709551615 18446744073709551615)\n"
+       "          (eq (loop-ret-fix 0 0 0) 0) (loop-ret 0 9 x) (loop-eq 0 9 x x) (loop-ret-fix 0 9 0))))\n"
+       "(def- edges ((w int)) -> (list any)\n"
+       "  (list (neg-use 0 9 w 0) (neg-ret 0 0 w) (neg-ret 0 3 w) (neg-cmp 0 9 w 0) (keep 0 3 w nil) (swp 0 3 w w) (big-sh 0 3 w)))\n"
+       "(def main () -> (list any)\n"
+       "  (list (eq-id-checks) (run 5000) (run 0)\n"
+       "        (gc-tco 0 6000 18446744073709551615 9223372036854775815 16045690981097340929 (u8-vec-make 64 0) nil 1 2 3 4)\n"
+       "        (gc-tco 0 0 4611686018427387904 9223372036854775808 1152921504606846976 (u8-vec-make 64 9) nil 1 2 3 4)\n"
+       "        (edges -5) (edges 4611686018427387903) (edges 4611686018427387904) (edges 9223372036854775808) (edges 18446744073709551615)\n"
+       "        (edges 18446744073709551616) (edges -170141183460469231731687303715884105728)))\n"))
+
+;; Assert every kernel in `fns` of AIR-L text `ir` never boxes a `u64` and converts it from a tagged value at most once.
+(def- check-tco-pins ((ir str) (fns (list str))) -> i64
+  (if (null fns)
+    0
+    (let ((body (ir-func-body ir (car fns))))
+      (cond
+        ((equal body "") (error (cat "u64 TCO pin: missing " (car fns))))
+        ((fx> (count-substr body "rt_w1d_u64_to_val" 0 0) 0) (error (cat "u64 TCO pin: " (car fns) " boxes a u64")))
+        ((fx> (count-substr body "rt_w1d_val_to_low_u64" 0 0) 1) (error (cat "u64 TCO pin: " (car fns) " unboxes in its loop")))
+        (t (check-tco-pins ir (cdr fns)))))))
+
+;; Run `cmd` and return its first output line.
+(def- run-line ((cmd (list str)) (label str)) -> str !exec (first-line (run-ok cmd label)))
+
+;; Unboxed `u64` parameters of large self-tail loops: parity on x86-64 -O1/-O2/-Os/GC64K, AArch64, Wasm32 and both
+;; evaluators, machine IR verification, 0 B/iter, and no boxing in `tco10` or the Inflate `fused-loop-lm!` kernels.
+(def- run-tco-param-units ((td str) (p-wasi str) (qemu str) (node str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((p (cat td "/tco_params.aln")) (ir (cat td "/tco_params.airl")) (b1 (cat td "/tco_params_o1"))
+         (b2 (cat td "/tco_params_o2")) (bs (cat td "/tco_params_os")) (ba (cat td "/tco_params_a64"))
+         (pw (cat td "/tco_params_w.aln")) (bw (cat td "/tco_params.wasm")) (pd (cat td "/tco_inflate.aln"))
+         (id1 (cat td "/tco_inflate_o1.airl")) (id2 (cat td "/tco_inflate_o2.airl")) (ids (cat td "/tco_inflate_os.airl"))
+         (al (list "build/alien" "--file" p "--caps" "none")) (src (src-tco-params))
+         (inf-fns (list "deflate_inf/fused-loop-lm!" "deflate_inf/fused-loop-short!" "deflate_inf/loop-lit!")))
+    (write-file p src)
+    (write-file pw (cat (sub src 0 (string-find src "(def main ()" 0)) "(def main () -> i64 !io (progn (print (tco-main)) 0))\n"
+                        "(def- tco-main " (sub src (fx+ (string-find src "(def main ()" 0) 10) (len src))))
+    (write-file pd "(import deflate :as z)\n(def main ((s str)) (z/deflate-decompress-into! s (u8-vec-make 4096 0) 2048))\n")
+    (run-ok (append al (list "-O1" "--verify-ir" "--bin" b1)) "tco x64 -O1")
+    (run-ok (append al (list "-O2" "--verify-ir" "--bin" b2)) "tco x64 -O2")
+    (run-ok (append al (list "-Os" "--verify-ir" "--bin" bs)) "tco x64 -Os")
+    (run-ok (append al (list "-O2" "--target" "aarch64-linux" "--verify-ir" "--bin" ba)) "tco a64 -O2")
+    (run-ok (append al (list "-O2" "--emit-air-l" "--out" ir)) "tco AIR-L")
+    (run-ok (list "build/alien" "--file" pw "-O2" "--target" "wasm32-wasi" "--out-obj" bw) "tco wasm32 -O2")
+    (run-ok (list "build/alien" "--lib-dir" "lib" "--file" pd "-O1" "--emit-air-l" "--out" id1) "tco inflate -O1 AIR-L")
+    (run-ok (list "build/alien" "--lib-dir" "lib" "--file" pd "-O2" "--emit-air-l" "--out" id2) "tco inflate -O2 AIR-L")
+    (run-ok (list "build/alien" "--lib-dir" "lib" "--file" pd "-Os" "--emit-air-l" "--out" ids) "tco inflate -Os AIR-L")
+    (run-ok (list "build/alien-ir-verify" "--strict-unpriv" "--file" p) "tco irv x64")
+    (run-ok (list "build/alien-ir-verify" "--strict-unpriv" "--target" "aarch64-linux" "--file" p) "tco irv a64")
+    (check-tco-pins (read-file ir) (list "tco10"))
+    (check-tco-pins (read-file id1) inf-fns)
+    (check-tco-pins (read-file id2) (cons "deflate_inf/fused-loop!__pwf" inf-fns))
+    (check-tco-pins (read-file ids) inf-fns)
+    (let ((ref (first-line (run-ok (list "build/alien-eval" "--eval-file" p "--call" "main") "tco eval"))))
+      (if (fx< (string-find ref "((t t t t t " 0) 0)
+        (error (cat "u64 TCO eq-identity pin failed: " ref))
+        0)
+      (assert-eq "tco x64 -O1" (run-line (list b1 "--call" "main") "tco run -O1") ref)
+      (assert-eq "tco x64 -O2" (run-line (list b2 "--call" "main") "tco run -O2") ref)
+      (assert-eq "tco x64 -Os" (run-line (list bs "--call" "main") "tco run -Os") ref)
+      (assert-eq "tco x64 GC64K" (run-line (list b2 "--gc-size" "65536" "--call" "main") "tco run GC64K") ref)
+      (assert-eq "tco air-eval" (run-line (list "build/alien-air-eval" "--file" ir "--call" "main") "tco air-eval") ref)
+      (if (equal qemu "") (print "[SKIP] u64 TCO params aarch64 exec: qemu-aarch64 not found")
+        (progn (assert-eq "tco a64 -O2" (run-line (list qemu ba "--call" "main") "tco run a64") ref)
+               (assert-eq "tco a64 GC64K" (run-line (list qemu ba "--gc-size" "65536" "--call" "main") "tco run a64 GC64K") ref)))
+      (if (equal node "") (print "[SKIP] u64 TCO params wasm32 exec: node not found")
+        (assert-eq "tco wasm32 -O2" (run-line (list node p-wasi bw) "tco run wasm32") ref)))
+    (check-wide-zero-alloc b2 "u64 tco10")
+    (print "  [TCO] 10/11-param u64 loops: parity (-O1/-O2/-Os), eq-id, 0 B/iter, no boxing in tco10 or Inflate PASS")
+    0))
+
+;; Wide-register 14-lane `u64` GC fixture (> 32 AIR blocks, 14 high-bit pointer-like raw `i64` loop-header lanes
+;; live across heap allocations triggering GC under `--gc-size 65536` at `-O1`, `-O2`, and `-Os`).
+(def- src-gc-wide14 () -> str
+  (cat "(def- gc-wide14 ((i i64) (n i64) (w0 int) (w1 int) (w2 int) (w3 int) (w4 int) (w5 int) (w6 int)\n"
+       "                 (w7 int) (w8 int) (w9 int) (w10 int) (w11 int) (w12 int) (w13 int) (acc (list any))) -> (list any)\n"
+       "  (if (fx>= i n)\n"
+       "    (list (u64-xor (u64+ (u64-xor w0 (u64-rotl w1 5)) (u64+ (u64-rotl w2 11) (u64-xor w3 w4)))\n"
+       "                   (u64+ (u64-rotl w5 19) (u64-rotr w6 7)))\n"
+       "          (u64-xor (u64+ (u64-xor w7 (u64-rotl w8 5)) (u64+ (u64-rotl w9 11) (u64-xor w10 w11)))\n"
+       "                   (u64+ (u64-rotl w12 19) (u64-rotr w13 7)))\n"
+       "          (length acc) (car (car acc)))\n"
+       "    (let* ((g (cons (cat \"w14_\" (str (fxand i 255))) (list i (fx+ i 1) (fx+ i 2))))\n"
+       "           (acc1 (if (fx= (fxand i 31) 0) (list g) (cons g acc)))\n"
+       "           (k (fxand i 7)))\n"
+       "      (cond\n"
+       "        ((fx= k 0)\n"
+       "         (gc-wide14 (fx+ i 1) n\n"
+       "           (u64-or (u64-and (u64+ w0 w1) 18446744073709551608) 1) (u64-xor (u64-rotl w1 7) 18446744073709551615)\n"
+       "           (u64+ w2 9223372036854775815) (u64-or (u64-and (u64-xor w3 w2) 18446744073709551608) 2)\n"
+       "           (u64* (u64-or w4 1) 6364136223846793005) (u64-or (u64-and w5 18446744073709551608) 3)\n"
+       "           (u64-xor w6 16045690981097340929) (u64-or (u64-and (u64+ w7 w6) 18446744073709551608) 5)\n"
+       "           (u64-rotl (u64-xor w8 w0) 13) (u64-or (u64-and w9 18446744073709551608) 6)\n"
+       "           (u64- w10 11400714819323198485) (u64-or (u64-shr w11 1) 9223372036854775815)\n"
+       "           (u64-xor w12 w13) (u64+ w13 18446744073709551615) acc1))\n"
+       "        ((fx= k 1)\n"
+       "         (gc-wide14 (fx+ i 1) n\n"
+       "           (u64-xor w1 w0) (u64+ w2 16045690981097340931) (u64-rotr w3 9) (u64-or w4 9223372036854775809)\n"
+       "           (u64- w5 w4) (u64-xor w6 11400714819323198485) (u64+ w7 4611686018427387909)\n"
+       "           (u64-rotl w8 17) (u64-xor w9 w7) (u64* (u64-or w10 1) 11400714819323198485)\n"
+       "           (u64-or (u64-and w11 18446744073709551608) 7) (u64+ w12 9223372036854775813)\n"
+       "           (u64-shr (u64-xor w13 18446744073709551615) 1) (u64-xor w0 w12) acc1))\n"
+       "        ((fx= k 2)\n"
+       "         (gc-wide14 (fx+ i 1) n\n"
+       "           (u64+ w0 9223372036854775811) (u64-or (u64-shr w1 3) 16045690981097340933)\n"
+       "           (u64-xor w2 w13) (u64+ w3 w12) (u64-rotl w4 21) (u64-xor w5 18446744073709551613)\n"
+       "           (u64* (u64-or w6 1) 6364136223846793005) (u64- w7 9223372036854775815)\n"
+       "           (u64-or (u64-and (u64+ w8 w9) 18446744073709551608) 6) (u64-rotr w9 11)\n"
+       "           (u64-xor w10 w11) (u64+ w11 4611686018427387910) (u64-or w12 9223372036854775814)\n"
+       "           (u64-xor w13 16045690981097340934) acc1))\n"
+       "        ((fx= k 3)\n"
+       "         (gc-wide14 (fx+ i 1) n\n"
+       "           (u64-rotl w0 3) (u64-xor w1 w2) (u64+ w2 w4) (u64-rotr w3 15)\n"
+       "           (u64-xor w4 w6) (u64+ w5 w7) (u64-rotl w6 23) (u64-xor w7 w9)\n"
+       "           (u64+ w8 w10) (u64-rotr w9 5) (u64-xor w10 w12) (u64+ w11 w13)\n"
+       "           (u64-rotl w12 11) (u64-xor w13 w0) acc1))\n"
+       "        ((fx= k 4)\n"
+       "         (gc-wide14 (fx+ i 1) n\n"
+       "           (u64+ w1 w3) (u64-xor w2 w0) (u64-rotr w3 7) (u64+ w4 w5)\n"
+       "           (u64-xor w5 w7) (u64-rotl w6 19) (u64+ w7 w8) (u64-xor w8 w10)\n"
+       "           (u64-rotr w9 13) (u64+ w10 w11) (u64-xor w11 w13) (u64-rotl w12 29)\n"
+       "           (u64+ w13 w1) (u64-xor w0 w2) acc1))\n"
+       "        ((fx= k 5)\n"
+       "         (gc-wide14 (fx+ i 1) n\n"
+       "           (u64-xor w0 w7) (u64+ w1 w8) (u64-xor w2 w9) (u64+ w3 w10)\n"
+       "           (u64-xor w4 w11) (u64+ w5 w12) (u64-xor w6 w13) (u64+ w7 w0)\n"
+       "           (u64-xor w8 w1) (u64+ w9 w2) (u64-xor w10 w3) (u64+ w11 w4)\n"
+       "           (u64-xor w12 w5) (u64+ w13 w6) acc1))\n"
+       "        ((fx= k 6)\n"
+       "         (gc-wide14 (fx+ i 1) n\n"
+       "           (u64- w0 w13) (u64-rotl w1 11) (u64- w2 w11) (u64-rotr w3 17)\n"
+       "           (u64- w4 w9) (u64-rotl w5 23) (u64- w6 w7) (u64-rotr w7 3)\n"
+       "           (u64- w8 w5) (u64-rotl w9 13) (u64- w10 w3) (u64-rotr w11 27)\n"
+       "           (u64- w12 w1) (u64-xor w13 9223372036854775815) acc1))\n"
+       "        (t\n"
+       "         (gc-wide14 (fx+ i 1) n\n"
+       "           (u64-xor w13 w1) (u64+ w0 4611686018427387907) (u64-xor w1 w3) (u64-rotl w2 3)\n"
+       "           (u64+ w3 w5) (u64-xor w4 w6) (u64-rotr w5 15) (u64+ w6 w8)\n"
+       "           (u64-xor w7 w9) (u64-rotl w8 25) (u64+ w9 w11) (u64-xor w10 w12)\n"
+       "           (u64-rotr w11 5) (u64+ w12 w0) acc1))))))\n"
+       "(def main () -> (list any)\n"
+       "  (gc-wide14 0 4000 18446744073709551615 9223372036854775815 16045690981097340929 4611686018427387909\n"
+       "             11400714819323198485 13835058055282163718 16140901064495857667 18446744073709551613\n"
+       "             9223372036854775810 11529215046068469766 13835058055282163713 16140901064495857669\n"
+       "             4611686018427387905 9223372036854775814 nil))\n"))
+
+;; Find matching closing paren index in `s` starting at `i` with open depth `d`, or -1.
+(def- find-paren-end ((s str) (i i64) (n i64) (d i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (byte s i) 40) (find-paren-end s (fx+ i 1) n (fx+ d 1)))
+    ((fx= (byte s i) 41) (if (fx= d 1) i (find-paren-end s (fx+ i 1) n (fx- d 1))))
+    (t (find-paren-end s (fx+ i 1) n d))))
+
+;; Assert `gc-wide14`'s AIR-L loop header block `entry` carries >= 14 raw `i64` parameter lanes.
+(def- check-gc-wide14-lanes ((ir str) (label str)) -> i64
+  (let* ((body (ir-func-body ir "gc-wide14"))
+         (tag "(block entry (")
+         (p0 (string-find body tag 0)))
+    (if (or (equal body "") (fx< p0 0))
+      (error (cat label ": missing gc-wide14 loop header block entry"))
+      (let* ((ps (fx+ p0 (len tag)))
+             (pe (find-paren-end body ps (len body) 1))
+             (hdr (if (fx< pe 0) "" (sub body ps pe)))
+             (lanes (fx+ (count-substr hdr " i64)" 0 0) (count-substr hdr " i64 (" 0 0))))
+        (if (fx< lanes 14)
+          (error (cat label ": expected >= 14 raw i64 loop-header lanes, got " (str lanes) " in " hdr))
+          lanes)))))
+
+;; Run binary `cmd-pfx` under `--gc-size 65536 --gc-stats`, assert output == `ref` and `GC_COLLECTIONS >= 1`.
+(def- run-gc64-check ((cmd-pfx (list str)) (ref str) (label str)) -> i64 !exec
+  (let* ((r (run-raw (append cmd-pfx (list "--gc-size" "65536" "--gc-stats" "--call" "main"))))
+         (rc (nth 0 r)) (out (nth 1 r)) (err (nth 2 r)))
+    (if (not (fx= rc 0))
+      (error (cat label " exited rc=" (str rc) ": " out err))
+      (let ((gc (parse-gc-field (cat out "\n" err) "GC_COLLECTIONS")))
+        (assert-eq label (first-line out) ref)
+        (if (fx< gc 1)
+          (error (cat label ": expected >= 1 GC collection under --gc-size 65536, got " (str gc)))
+          gc)))))
+
+;; Wide-register 14-lane GC stress matrix across x86-64 and AArch64 (`-O1`, `-O2`, `-Os`) with `--gc-size 65536`.
+(def- run-gc-wide14-units ((td str) (qemu str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((p (cat td "/gc_wide14.aln")) (al (list "build/alien" "--file" p "--caps" "none"))
+         (i1 (cat td "/gc_wide14_o1.airl")) (i2 (cat td "/gc_wide14_o2.airl")) (is (cat td "/gc_wide14_os.airl"))
+         (x1 (cat td "/gc_wide14_x64_o1")) (x2 (cat td "/gc_wide14_x64_o2")) (xs (cat td "/gc_wide14_x64_os"))
+         (a1 (cat td "/gc_wide14_a64_o1")) (a2 (cat td "/gc_wide14_a64_o2")) (as (cat td "/gc_wide14_a64_os")))
+    (write-file p (src-gc-wide14))
+    (run-ok (append al (list "-O1" "--emit-air-l" "--out" i1)) "gc-wide14 AIR-L -O1")
+    (run-ok (append al (list "-O2" "--emit-air-l" "--out" i2)) "gc-wide14 AIR-L -O2")
+    (run-ok (append al (list "-Os" "--emit-air-l" "--out" is)) "gc-wide14 AIR-L -Os")
+    (run-ok (append al (list "-O1" "--verify-ir" "--bin" x1)) "gc-wide14 x64 -O1")
+    (run-ok (append al (list "-O2" "--verify-ir" "--bin" x2)) "gc-wide14 x64 -O2")
+    (run-ok (append al (list "-Os" "--verify-ir" "--bin" xs)) "gc-wide14 x64 -Os")
+    (run-ok (append al (list "-O1" "--target" "aarch64-linux" "--verify-ir" "--bin" a1)) "gc-wide14 a64 -O1")
+    (run-ok (append al (list "-O2" "--target" "aarch64-linux" "--verify-ir" "--bin" a2)) "gc-wide14 a64 -O2")
+    (run-ok (append al (list "-Os" "--target" "aarch64-linux" "--verify-ir" "--bin" as)) "gc-wide14 a64 -Os")
+    (let* ((l1 (check-gc-wide14-lanes (read-file i1) "gc-wide14 -O1"))
+           (l2 (check-gc-wide14-lanes (read-file i2) "gc-wide14 -O2"))
+           (ls (check-gc-wide14-lanes (read-file is) "gc-wide14 -Os"))
+           (ref (first-line (run-ok (list "build/alien-eval" "--eval-file" p "--call" "main") "gc-wide14 eval")))
+           (gx1 (run-gc64-check (list x1) ref "gc-wide14 x64 -O1 GC64K"))
+           (gx2 (run-gc64-check (list x2) ref "gc-wide14 x64 -O2 GC64K"))
+           (gxs (run-gc64-check (list xs) ref "gc-wide14 x64 -Os GC64K")))
+      (if (equal qemu "")
+        (print "[SKIP] gc-wide14 aarch64 GC64K exec: qemu-aarch64 not found")
+        (let ((ga1 (run-gc64-check (list qemu a1) ref "gc-wide14 a64 -O1 GC64K"))
+              (ga2 (run-gc64-check (list qemu a2) ref "gc-wide14 a64 -O2 GC64K"))
+              (gas (run-gc64-check (list qemu as) ref "gc-wide14 a64 -Os GC64K")))
+          (print (cat "  [GC14] 14-lane raw i64 loop header (" (str l1) "/" (str l2) "/" (str ls)
+                      " lanes) GC64K x64=(" (str gx1) "," (str gx2) "," (str gxs)
+                      ") a64=(" (str ga1) "," (str ga2) "," (str gas) ") across -O1/-O2/-Os PASS"))))
+      0)))
+
 ;; Run all parity, exact-zero-allocation, trap, R1/R2/R4 regression, and verifier checks inside scratch directory `td`.
 (def- run-suite ((td str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((p-pure (cat td "/u64_hash_parity.aln"))
@@ -1380,10 +1675,12 @@
       (run-r5-slice-view-units td)
       (run-r8-m1-refine-units td)
       (run-r9-refine-parity-units td)
+      (run-tco-param-units td p-wasi qemu node)
+      (run-gc-wide14-units td qemu)
       (let ((targets (cat "x64" (if ran-a64 "/a64" "") (if ran-wasm "/wasm32" "") "/eval/air-eval"))
             (alloc-desc (cat "x64 hi=1M (+0B; cases 0..8: 0 GCs, case 9 setup: +0 extra GCs; batch cases scaled 1/64 or 1/8)"
                              (if ran-a64 ", a64 hi=100k (+0B; cases 0..8: 0 GCs, case 9: +0 extra GCs)" " (a64 exec skipped)"))))
-        (print (cat "[PASS] unboxed_u64_hash_test: bit-exact parity (" targets "), exact +0B marginal loop alloc (" alloc-desc "), strict-unpriv IRV (x64+a64), 11/11 traps, R1+R2+R4+R5+R7+R8+R9 regressions")))
+        (print (cat "[PASS] unboxed_u64_hash_test: bit-exact parity (" targets "), exact +0B marginal loop alloc (" alloc-desc "), strict-unpriv IRV (x64+a64), 11/11 traps, R1+R2+R4+R5+R7+R8+R9 and u64 TCO-param regressions")))
       0)))
 
 ;; CLI entrypoint executed by `alien-run`.

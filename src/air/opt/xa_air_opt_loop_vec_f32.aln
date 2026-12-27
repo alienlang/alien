@@ -2055,12 +2055,6 @@
         (let* ((e (xa-air-ipa-hrel-push nm tgt blkidx blks cands vr1 st1 np1 nbrng nr1 widen-p ch1)) (tbi (nth 3 e)))
           (xa-air-ipa-hrel-push-sw (cdr ops) nm blkidx blks cands vr1 st1 (nth 0 e) (nth 1 e) (nth 2 e) (if (null tbi) tbis (cons tbi tbis)) widen-p (car (cddr (cddr e)))))))))
 
-;; Parses canonical decimal digits `s[i..n)` into `[0, lim)` or returns `-1` on non-digit/overflow.
-(def- xa-air-opt-dce-digits ((s str) (i i64) (n i64) (acc i64) (lim i64)) -> i64
-  (if (fx>= i n) acc
-    (let ((d (fx- (byte s i) 48)))
-      (if (or (fx< d 0) (fx> d 9)) -1
-        (let ((nv (fx+ (fx* acc 10) d))) (if (fx>= nv lim) -1 (xa-air-opt-dce-digits s (fx+ i 1) n nv lim)))))))
 ;; True when `blocks` has identical block IDs (`bid == b`), pointer-equal names as `old-blks`, and `obi[name] == b` (`0..nb-1`).
 (def xa-air-opt-same-blkidx-p ((old-blks vec) (blocks vec) obi (b i64) (nb i64)) -> bool
   (if (fx>= b nb) t
@@ -2089,14 +2083,6 @@
                      (pairp ds) (null (cdr ds)) (equal (xa-air-v-dst-name (car ds)) av)
                      (xa-air-v-dom-p db b idom))
               (xa-air-v-op-arg1 (car as)) nil)))))))
-;; Find an existing `(= (dn i64) (l.sar (var bn) (i 3)))` in instruction vector `iv[i..n)`, else nil.
-(def- xa-air-uiv2-find-sar3 ((iv vec) (i i64) (n i64) bn)
-  (if (fx>= i n) nil
-    (let* ((ins (vec-ref iv i)) (as (xa-air-inst-args ins)) (ds (xa-air-inst-dsts ins)))
-      (if (and (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.sar") (pairp ds) (pairp as) (pairp (cdr as))
-               (eq (xa-air-v-op-tag (car as)) 'var) (equal (xa-air-v-op-arg1 (car as)) bn)
-               (eq (xa-air-v-op-tag (cadr as)) 'imm-i) (equal (xa-air-v-op-arg1 (cadr as)) 3))
-        (xa-air-v-dst-name (car ds)) (xa-air-uiv2-find-sar3 iv (fx+ i 1) n bn)))))
 
 ;; Extend `xa-air-opt-sf-track-fit61` with `l.shr >= 7` (`'f57`), `l.xor` with `[0, 2^57-1]`, and `l.add`/`l.sub` of `fit60` with `|k| <= 2^58-1`.
 (def xa-air-opt-sf-track-f61-ex (d0 op args blocks valtbl f61 f60 lt-m ge0)

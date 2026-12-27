@@ -1838,25 +1838,6 @@
                 (if (or (eq ep 'bad) (null ep)) rm1 (xa-air-r20rf-join-bparams-go bps ep def-m rm1)))
               rm1))))
       (t (xa-air-r20rf-refine-edge rm0 (vec-ref blks (car ps)) tnm def-m vt)))))
-;; Extend object-length map `m` with `(l.shl ln (i 3))` byte-lengths (`0 <= len*8 < 2^56`) from raw-load map `m0`.
-(def- xa-air-bp-objlen-shl3-u ((blocks vec) (b i64) (nb i64) iv (i i64) (ni i64) m0 m)
-  (cond
-    ((fx< i ni)
-      (let* ((ins (vec-ref iv i))
-             (op0 (xa-air-inst-op ins))
-             (ok
-               (and (or (eq op0 'l.shl) (and (stringp op0) (equal op0 "l.shl")))
-                    (let ((ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins)))
-                      (and (pairp ds) (null (cdr ds))
-                           (let ((ty (xa-air-v-param-type (car ds)))) (or (eq ty 'i64) (equal ty "i64")))
-                           (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 0 as)) 'var)
-                           (has m0 (xa-air-v-op-arg1 (nth 0 as))) (equal (nth 1 as) '(imm-i 3)))))))
-        (xa-air-bp-objlen-shl3-u blocks b nb iv (fx+ i 1) ni m0
-          (if ok (put m (xa-air-v-dst-name (car (xa-air-inst-dsts ins))) (fx- b 1)) m))))
-    ((fx>= b nb) m)
-    (t
-      (let ((niv (xa-air-blk-insts (vec-ref blocks b))))
-        (xa-air-bp-objlen-shl3-u blocks (fx+ b 1) nb niv 0 (vec-len niv) m0 m)))))
 ;; Scan child block `iv[i..n)` for an `l.ult` check with base and lim available on entry to `b0` (O(1) Euler dominance).
 (def- xa-air-r3wg-child-iv ((iv vec) (i i64) (n i64) (b0 i64) dpos-m (tin i64-vec) (tout i64-vec) def-m len-m)
   (if (fx>= i n)

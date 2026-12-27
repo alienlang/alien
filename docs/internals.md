@@ -759,7 +759,7 @@ Alien-S v2 -->  AIR-L (portable machine words, explicit traps/safepoints/effects
   lexically nested closures/`par-let`; `--acr` builds apply the same checks, and their green-actor branches
   read private capture copies (`rt_acr_copy_capture`). The qualifier adds no runtime tag; verified borrow
   masks travel as `UNIQ_BORROW` / `UNIQ_BORROW_CHECKED` (binary `XAO8`) and annotate direct AIR-H `call`
-  sites as `(attr bmask B)` (dropped on H->L) so [`xa-air-sbf-fn`](../src/air/opt/xa_air_opt_pwf.aln#L1327)
+  sites as `(attr bmask B)` (dropped on H->L) so [`xa-air-sbf-fn`](../src/air/opt/xa_air_opt_pwf.aln#L1324)
   preserves zero-copy `rt_fbip_strbuf_to_str` after `&strbuf` borrows.
 - **Counted Loops (AIR-L):** On user definitions only
   ([`xa-air-opt-loop-fn`](../src/air/opt/xa_air_opt_loop.aln),
@@ -1308,7 +1308,7 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
   compound linear-length `(vec T (+ M N))` guards qualify too, since their arithmetic aliases are in the
   pure guard set (Wave-T23: a `(+ M N)` read loop bounded by its own length, 2.99 -> 1.21 ns per element,
   the plain `i64-vec` loop's speed). Closed-world parameter kind hypotheses (Wave-T18F1,
-  [`xa-cwh-solve`](../src/comp/types/xa_comp_rec.aln)) also infer an unguarded (or `map`-guarded) `def-`
+  [`xa-air-l-cwh-solve-fast`](../src/air/xa_air_lower_dual.aln)) also infer an unguarded (or `map`-guarded) `def-`
   parameter's record kind from its call sites: a first walk seeds the record every record-passing call
   agrees on, later walks assume it inside the helper and check every direct call, self calls included,
   dropping it when any call passes `any`, a plain map or another shape, or when the helper escapes.

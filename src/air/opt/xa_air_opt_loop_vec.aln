@@ -3,7 +3,7 @@
 ;;; Zero defvar, setq, while, macros, lambda, or non-tail self-recursion.
 ;;; Namespace: xa-air-opt-lv-* (helpers), xa-air-opt-loop-vec-phase (driver entry).
 ;;;
-;;; Runs in `xa-air-opt-loop-phases` right after affine BCE versioning and core cleanup, before LSR/unrolling.
+;;; Runs in `xa-air-opt-loop-phases-on` right after affine BCE versioning and core cleanup, before LSR/unrolling.
 ;;; Recognizes unit-stride counted innermost loops (closed, single latch, no early exits) in seven families:
 ;;;   1. Byte-equal-count reduction (`u8-vec` / `string`, 16-wide `v16i8`: `v.load` + `v.cmpeq` + `v.movemask` + `l.popcnt`).
 ;;;   2. `i64-vec` integer reductions (`+`, `xor`, `and`, `or`, 2-wide `v2i64`), supporting both direct unboxed `i64`

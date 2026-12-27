@@ -1695,23 +1695,7 @@
       (if (xa-air-opt-kd-has-div-insts insts 0 (vec-len insts))
         t
         (xa-air-opt-kd-has-div-blks blocks (fx+ b 1) nb)))))
-;; Predecessor count map across all reachable blocks `rpo` (counting every `blk-ref`/`sw-arm` terminator target).
-(def- xa-air-opt-kd-pred-args (args blkidx pm)
-  (if (null args)
-    pm
-    (let* ((a (car args))
-           (tag (xa-air-v-op-tag a))
-           (bref (cond ((eq tag 'blk-ref) a) ((eq tag 'sw-arm) (nth 2 a)) (t nil)))
-           (s (if (and (pairp bref) (eq (car bref) 'blk-ref)) (get blkidx (xa-air-v-op-arg1 bref)) nil)))
-      (xa-air-opt-kd-pred-args (cdr args) blkidx
-        (if (null s) pm (put pm s (fx+ (if (has pm s) (get pm s) 0) 1)))))))
 
-(def- xa-air-opt-kd-preds (rpo blocks blkidx pm)
-  (if (null rpo)
-    pm
-    (let ((term (xa-air-blk-term (vec-ref blocks (car rpo)))))
-      (xa-air-opt-kd-preds (cdr rpo) blocks blkidx
-        (if (null term) pm (xa-air-opt-kd-pred-args (xa-air-term-args term) blkidx pm))))))
 ;; Apply an alist of single-predecessor branch refinements `((var . rng) ...)` onto `rng-m` (intersection).
 (def- xa-air-opt-kd-apply-refs (refs rng-m)
   (if (null refs)

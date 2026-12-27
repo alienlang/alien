@@ -27,14 +27,14 @@ General-purpose, size-disciplined improvements to the AIR-L loop optimizer, SIMD
 
 ### 2.1 AIR-L Loop Pipeline Order
 
-`-O2` order inside `xa-air-opt-loop-phases`:
+`-O2` order inside `xa-air-opt-loop-phases-on`:
 
 1. Nested fact propagation (`xa-air-opt-loop-prop-facts-fx`).
 2. Counted-loop affine BCE + writability hoisting (`bce`), then `xa-air-opt-l-fn-core` and `xa-word-l-bce-sar-fn` if `bce` changed the function.
 3. **NEW: early `f64` accumulator unboxing + `cell-prom`**, gated on `(not (or sz-p no-vec (xa-air-opt-licm-tag-p attrs "wasm-compact") (xa-air-opt-licm-tag-p attrs "acr-preempt")))` (explicit, never inherited):
    - `xa-air-opt-lv-unbox-f64-fn` runs once (records `"ubx"` in `done` so `xa-air-opt-loop-vec-phase` skips it); on change run `xa-air-opt-l-fn-core`, `ubx-cnt` = `1`. Both `--pwf` unboxed and polymorphic boxed-`f64` loops are `l.alloc`-free before `cell-prom`, and unboxing-only rewrites are NEVER discarded by `xa-air-opt-loop-fn`.
    - `xa-air-opt-cp-phase` with its own `cp-cnt` and fresh `fx = (xa-air-opt-loop-fcx fn)` whenever `fn` changed; `cp-cnt > 0` runs `xa-air-opt-l-fn-core`. `ubx-cnt` + `cp-cnt` add to the phase change count WITHOUT setting `vd` (no rewrite discarded, `mbce` not suppressed).
-4. SIMD vectorization (`xa-air-opt-loop-vec-phase-all`, skipped when `no-vec`) with **Overlapping-Lap Vector Tails** on eligible Path 1A/1B loops, then `xa-air-opt-l-fn-core` when `vd`.
+4. SIMD vectorization (`xa-air-opt-loop-vec-phase-all-on`, skipped when `no-vec`) with **Overlapping-Lap Vector Tails** on eligible Path 1A/1B loops, then `xa-air-opt-l-fn-core` when `vd`.
 5. `mbce` (skipped when `vd`), `wbce` (skipping `lv-wfh`, `lv-bce-fh`, `lv-cp-fh`), `lsr`, `unroll` (skipped when `wasm-compact`).
 
 ### 2.2 Module Layout & File-Size Headroom
@@ -43,7 +43,7 @@ General-purpose, size-disciplined improvements to the AIR-L loop optimizer, SIMD
 - **New [`src/xa_air_opt_vec_alias.aln`](../../../src/xa_air_opt_vec_alias.aln):** overlap predicates and 1-block tail builders (`xa-air-opt-lv-ovl-*`, shared by Path 1A/1B); cell promotion analysis, allowlist, retained-access span checker, guard builder, exit write-back cloning, phase driver (`xa-air-opt-cp-*`).
 - **Hooks:** [`src/air/opt/xa_air_opt_loop_vec.aln`](../../../src/air/opt/xa_air_opt_loop_vec.aln) (2,999 LOC): `xa-air-opt-lv-emit-map-w2`, `xa-air-opt-lv-emit-map-dual` (`chk256` before `pre_256`, pass `ml`). [`src/air/opt/xa_air_opt_loop_slp.aln`](../../../src/air/opt/xa_air_opt_loop_slp.aln) (2,990 LOC): `xa-air-opt-lv-s-try`, `xa-air-opt-lv-u-d1`, `xa-air-opt-lv-u-arm`, `xa-air-opt-lv-u-build`, `xa-air-opt-lv-u-dual`.
   - [`src/air/opt/xa_air_opt_r6.aln`](../../../src/air/opt/xa_air_opt_r6.aln) (2,999 LOC): pass `ml` into `xa-air-opt-lv-map-avx512` AND `xa-air-opt-lv-u-avx512` so post-D1 `chk512` computes `lim_512 = ml - W512*S` via plain `l.sub` (`xa-air-opt-lv-ovl-sub`) with valid SSA dominance; hosts `xa-air-ptw-finish-wdisp` and `xa-air-ptw-rev-reach` (partial PTW `lv-wfh` cleanup).
-  - [`src/air/opt/xa_air_opt_loop.aln`](../../../src/air/opt/xa_air_opt_loop.aln) (2,996 LOC): export `xa-air-opt-loop-lcssa`; `"lv-cp-fh"` in BCE/WBCE/domtree skip checks; `ubx + cell-prom` in `xa-air-opt-loop-phases`. [`src/air/opt/xa_air_opt_pwf.aln`](../../../src/air/opt/xa_air_opt_pwf.aln): `"lv-cp-fh"` alongside `"lv-wfh"` in `xa-air-pwf-versioned-p`.
+  - [`src/air/opt/xa_air_opt_loop.aln`](../../../src/air/opt/xa_air_opt_loop.aln) (2,996 LOC): export `xa-air-opt-loop-lcssa`; `"lv-cp-fh"` in BCE/WBCE/domtree skip checks; `ubx + cell-prom` in `xa-air-opt-loop-phases-on`. [`src/air/opt/xa_air_opt_pwf.aln`](../../../src/air/opt/xa_air_opt_pwf.aln): `"lv-cp-fh"` alongside `"lv-wfh"` in `xa-air-pwf-versioned-p`.
   - [`src/be/a64/xa_be_a64_api_b.aln`](../../../src/be/a64/xa_be_a64_api_b.aln): `'overlap` 256-bit recognizer/rewriter and `xa-be-a64-fq-*`, dispatched from `xa-be-a64-w256-one-sel` and `xa-be-a64-w256-apply-cfg` in [`src/be/a64/xa_be_a64_api_a.aln`](../../../src/be/a64/xa_be_a64_api_a.aln).
 - Sync `COMPILER_MODULES` in all six Phase-0-checked locations:
   - `Makefile`, [`tools/xa_cli.aln`](../../../tools/xa_cli.aln), [`tools/self_test/xa_st_core.aln`](../../../tools/self_test/xa_st_core.aln), [`tools/xa_run_tests.aln`](../../../tools/xa_run_tests.aln), [`tests/air/run_air_m5b_selftest.aln`](../../../tests/air/run_air_m5b_selftest.aln), [`tests/alien_s/run_alien_s_num_selftest.aln`](../../../tests/alien_s/run_alien_s_num_selftest.aln); verify with `./build/alien-test --only 0` and `./tools/scripts/sync-doc-links.aln --check`.
@@ -152,7 +152,7 @@ Reject `lp` if ANY instruction or terminator in `lp[1]` is off this allowlist:
 
 - **Mode RO:** cell `(base, off_spec, ety, kind, sc)` has `>= 1` invariant load, `0` stores, and some store in `lp[1]` hits a same-kind base `other_j` (`other_j != base`).
   - `dblk` guards: (1) `trip >= 2` + Section 4.2 span checks; (2) `0 <= elem_idx < len(base)` per cell, ALWAYS emitted (never assumed from `lv-bce-fh`), so the preheader `load(base, off_spec)` cannot fault even for conditional loads; (3) `(l.ne (l.val.bits base) (l.val.bits other_j))` per distinct same-kind stored base (RO cells on one base share one `base != other_j` guard).
-  - Fast clone: load `v_c` once in `fast_pre`, substitute matching loads, run `xa-air-opt-l-fn-core`; `xa-air-opt-loop-vec-phase-all` then vectorizes `ro-coeff` with overlap tails.
+  - Fast clone: load `v_c` once in `fast_pre`, substitute matching loads, run `xa-air-opt-l-fn-core`; `xa-air-opt-loop-vec-phase-all-on` then vectorizes `ro-coeff` with overlap tails.
 - **Mode RMW:** cell(s) on `base` have `>= 1` store and **every** payload access to `base` in `lp[1]` is a promoted cell (offset-`3` length loads excepted); two cells on one base MUST have distinct constant `K_0, K_1 >= 11`, `((K_i - 11) mod sc) == 0`, `|K_0 - K_1| >= sc`. `dblk` guards:
   1. `trip >= 4` + Section 4.2 span checks.
   2. `0 <= elem_idx < len(base)` per cell AND writability via `xa-air-opt-lv-map-wr-chks`'s probe builder (`sandbox != 2` and `rt_w1d_vec_writable((l.sub (l.val.bits base) 5))`, the **untagged object address**).

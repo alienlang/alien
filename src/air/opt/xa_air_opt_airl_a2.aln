@@ -252,27 +252,6 @@
     ((null names) (cons want nw))
     ((has want (car names)) (xa-air-opt-l-cbr-want-names (cdr names) want nw))
     (t (xa-air-opt-l-cbr-want-names (cdr names) (put want (car names) nw) (fx+ nw 1)))))
-;; Counts the uses of wanted names into their slots of `cnt` in place, gating `want` HAMT probes with 32-bit Bloom mask `wbm`.
-(def xa-air-opt-l-cbr-count-ops (wl want (wbm i64) (cnt !i64-vec)) -> !i64-vec
-  (if (null wl) cnt
-    (let* ((op (car wl)) (rem (cdr wl)))
-      (if (not (pairp op)) (xa-air-opt-l-cbr-count-ops rem want wbm cnt)
-        (let ((tag (car op)))
-          (cond
-            ((eq tag 'var)
-             (let* ((nm (cadr op))
-                    (k (if (and (not (fx= wbm -1)) (stringp nm))
-                         (let ((nl (len nm)))
-                           (if (and (fx>= nl 2) (fx= (fxand wbm (fxshl 1 (fxand (fxxor (byte nm (fx- nl 1)) (fxshl (byte nm (fx- nl 2)) 3)) 31))) 0))
-                             nil (get want nm)))
-                         (get want nm))))
-               (xa-air-opt-l-cbr-count-ops rem want wbm (if (null k) cnt (i64-vec-set cnt k (fx+ (i64-vec-ref cnt k) 1))))))
-            ((or (eq tag 'blk-ref) (and (eq tag 'sw-arm) (pairp (car (cddr op))) (eq (car (car (cddr op))) 'blk-ref)))
-             (let ((args (car (cddr (if (eq tag 'blk-ref) op (car (cddr op)))))))
-               (xa-air-opt-l-cbr-count-ops (cond ((null rem) args) ((null args) rem) (t (xa-rev-prepend args rem))) want wbm cnt)))
-            ((eq tag 'imm-fact)
-             (xa-air-opt-l-cbr-count-ops (xa-air-opt-fact-peers-wl (cadr op) rem) want wbm cnt))
-            (t (xa-air-opt-l-cbr-count-ops rem want wbm cnt))))))))
 ;; Counts wanted-name uses over every block's param/inst facts, operands, and terminator, early-exiting when `cnt[nw] == 0`.
 (def- xa-air-opt-l-cbr-count-blks (blocks (b i64) (nb i64) want (wbm i64) (bf i64-vec) (nw i64) (cnt !i64-vec)) -> !i64-vec
   (if (or (fx>= b nb) (fx<= (i64-vec-ref cnt nw) 0)) cnt
@@ -2358,7 +2337,7 @@
            (rv (if (xa-air-ipa-lr-big-p fns 0 0) (pmap-vec xa-air-ipa-lr-round-one (xa-air-ipa-lr-round-mk fns sh nil)) (xa-air-ipa-lr-round-map-seq fns sh nil))))
       (xa-air-ipa-lr-round-merge rv 0 (vec-len rv) nplen nrlen nblen nprng nbrng nrrng nil chg))
     (xa-air-ipa-lr-round-seq fns pris cands lpres plen rlen blen prng brng rrng nplen nrlen nblen nprng nbrng nrrng widen-p chg)))
-;; Unordered `map-fold` Cousot narrowing intersection (exact equivalent of `xa-air-ipa-lr-narrow-inter`, zero `map-keys`).
+;; Unordered `map-fold` Cousot narrowing intersection (zero `map-keys`).
 (def xa-air-ipa-lr-narrow-inter-fold (m-old m-new)
   (map-fold (lambda (out k ov)
               (if (null out) nil

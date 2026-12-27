@@ -870,9 +870,6 @@
 ;; Thread writable-container proofs (relocated single core `xa-air-opt-pwf-fn-ro-on` lives in `src/comp/xa_opt_notes.aln`).
 (def xa-air-opt-pwf-fn-ro (fn ro-fns) (xa-air-opt-pwf-fn-ro-on fn ro-fns nil))
 
-;; Apply writable-check elision without assuming any read-only callees.
-(def- xa-air-opt-pwf-fn (fn) (xa-air-opt-pwf-fn-ro fn nil))
-
 ;; True when the terminator of some block of `b..nb-1` names the entry block `ename` (a loop through the entry).
 (def- xa-air-pwf-entry-loop-p (blocks b nb ename)
   (cond

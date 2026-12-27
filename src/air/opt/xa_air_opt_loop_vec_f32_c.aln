@@ -2987,4 +2987,4 @@
     (xa-air-r3mb-edge-budget (cdr rpo) preds-m
       (fx+ acc (fx+ 8 (fx* 8 (xa-list-len (get preds-m (car rpo)))))))))
 
-;; (`xa-lvf-fp-emit` and `xa-lvf-inl-try-fast` live in `src/air/opt/xa_air_opt_loop_inv.aln`.)
+;; (`xa-lvf-fp-emit` lives in `src/air/opt/xa_air_opt_loop_inv.aln`.)

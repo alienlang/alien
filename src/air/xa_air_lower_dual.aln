@@ -226,7 +226,7 @@
 ;; Replay the logs `ps` of `xa-air-l-cwh-pass-inc`, restricted to the functions in `only` unless nil.
 (def- xa-air-l-cwh-pass-scan (defs sqs ir ext (ps vec) only)
   (xa-air-l-cw-scan-logged2 defs sqs (car ir) (car ext) (vec-ref ps 0) (vec-ref ps 1) (vec-ref ps 2) only (map)))
-;; Fast drop-in replacement for `xa-cwh-solve` caching both `dm` and return-guarded `ext-dm` event logs.
+;; Closed-world parameter kind hypothesis solver caching both `dm` and return-guarded `ext-dm` event logs.
 (def xa-air-l-cwh-solve-fast (defs sqs cands fn-sigs elig)
   (let* ((ir (xa-air-l-cw-infer-defs defs sqs (map) nil))
          (ext (xa-air-l-cwh-ext-defs defs sqs (car ir) (map) (map) nil))

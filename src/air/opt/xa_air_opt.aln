@@ -1309,18 +1309,6 @@
              (cond ((and mt (not mf)) (car (cddr t1))) ((and mf (not mt)) (car (cddr f1))) (t nil))))
           (t nil))))))
 
-;; Gather `(cons pred-ptr-map edge-arg-vec)` once per predecessor for a join block, or nil if any pred lacks a sole edge.
-(def- xa-air-opt-dp-join-gather (ps tname blocks exit-m acc)
-  (if (null ps)
-    acc
-    (let* ((pid (car ps))
-           (est (if (vecp exit-m) (vec-ref exit-m pid) (get exit-m pid)))
-           (ea (if (null est) nil (xa-air-opt-dp-pred-eargs pid tname blocks))))
-      (if (not (pairp ea))
-        nil
-        (xa-air-opt-dp-join-gather (cdr ps) tname blocks exit-m
-          (cons (cons (at est 4) (xa-air-list-to-vec ea)) acc))))))
-
 ;; Common dominating `ref:` root for parameter index `j` across pre-gathered `(pm . ea-vec)` preds `gps`, or nil.
 (def- xa-air-opt-dp-join-param-root (gps (j i64) root)
   (if (null gps)

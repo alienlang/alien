@@ -1331,7 +1331,7 @@
 ;; box sinking (xa-air-opt-licm-sink-fn), branchless f64 min/max fusion (xa-air-opt-l-fminmax-fn), natural-loop
 ;; invariant code motion (xa-air-opt-licm-fn), on `loop-opt` functions the counted-loop pass (xa-air-opt-loop-fn) and
 ;; straight-line bounds-check window coalescing (xa-air-opt-bw-fn), writable-flag threading between chained in-place
-;; FBIP updates (xa-air-opt-pwf-fn) and back-edge identity trampoline collapse (xa-air-opt-lv-id-tramp-fn, final CFG);
+;; FBIP updates (xa-air-opt-pwf-fn-ro) and back-edge identity trampoline collapse (xa-air-opt-lv-id-tramp-fn, final CFG);
 ;; W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
 ;; First stage of `xa-air-opt-l-fn` (relocated single implementation `xa-air-opt-l-fn-pre-ex-on` lives in `src/comp/xa_opt_notes.aln`).
 (def- xa-air-opt-l-fn-pre-ex (fn0 allow-ml-p) (xa-air-opt-l-fn-pre-ex-on fn0 allow-ml-p nil))

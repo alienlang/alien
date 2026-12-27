@@ -70,6 +70,14 @@ A guard-free self-tail-recursive AIR-H function uses `block 0` (`entry`) as its 
 - **Iteration-0 trap ordering**: iteration 0 runs the original `block 0..nb-1` sequence, validating and unboxing entry `val` operands at their original sites before jumping to block `nb`, whose incoming edges are 100% canonical `u64`.
 - **Profitability gate (`xa-air-h2l-fn-core`)**: if Pass B selects no unboxed `u64` block parameter (`(null up)`), H-to-L discards the peel and lowers the unpeeled `fn-base`.
 
+**Zero-clone preheader (`xa-air-u64pre-try-b0`, `src/air/opt/xa_air_opt_r3.aln`).** Self-tail loops of any block count and parameter count are tried first with a new `entry` block that converts each selected parameter once with `rt_b_u64` and jumps to the original header, which then carries only loop-variant parameters.
+It clones nothing, so it also runs at `-Os`. The clone peel above stays the fallback for public exits.
+
+- **A parameter `p` qualifies** when every back-edge passes a canonical `u64`, a constant or `p` itself, at least one passes a new `u64`, and either:
+  - every caller already passes a non-negative fixnum constant `< 2^60` (`xa-air-u64pre-cu-solve`, whole-module builds only; immediate fixnums have value-based `eq`, so wrapping preserves pointer identity even at boxed uses), or
+  - `p` is a proven integer, or the header consumes it with a `u64` operation before any branch, and no use observes more than its low 64 bits. Boxed uses (`ret`, `eq`, containers, signed compares, another parameter slot) disqualify it, so a caller's `-5`, `2^64`, or boxed BigInt identity is never altered.
+- **`-O1` builds compile functions in separate chunks** and have no caller analysis. Reading the parameter first, as in `(let ((b0 (u64 bb))) ...)`, satisfies the header rule and costs no instruction once the parameter is raw. The Inflate kernels in `lib/compressors_mods/deflate_inf.aln` do this.
+
 ### 4.4 Pass B: Block-Parameter Unboxing, Exit Materialization, and `eq`-Identity Closure
 
 Mirrors `xa-air-h2l-fp-select` over cold H2L state slots `12: u64-unbox-map` and `13: elide-u64-set`:

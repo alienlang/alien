@@ -2221,10 +2221,6 @@
                      (xa-air-mk-term "jump" (list (xa-air-bref cont-nm (cdr crd))) nil nil) (list "cold"))))
       (list (cat pfx (cat "b_" (xa-air-blk-name (vec-ref cblks 0)))) (xa-append-fast (car cl) (list b-cpre b-crem)) (fx+ nid1 2) callee))))
 
-;; Fast-path partial inlining wrapper (analyzes & emits in one call for standalone callers / selftests).
-(def- xa-lvf-inl-try-fast (callee gp-m orig-ins (pfx str) (cont-nm str) (next-id i64) (lp-room i64))
-  (xa-lvf-fp-emit (xa-lvf-fp-analyze callee gp-m) callee orig-ins pfx cont-nm next-id lp-room))
-
 ;; Fast O(1) length+byte-gated instruction target counter for `xa-air-opt-dp-pc-full-v`
 ;; (relocated from `src/air/opt/xa_air_opt_loop_vec_f32.aln` to keep every shard <= 3,000 LOC).
 (def- xa-air-opt-dp-pc-insts-v ((insts vec) (i i64) (n i64) blkidx (pc !i64-vec)) -> !i64-vec

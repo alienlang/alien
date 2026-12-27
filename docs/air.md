@@ -1686,7 +1686,7 @@ The runtime uses the asm-generic syscall set, which exists on both targets:
     (`'lp-rec`) never full-clone heavy `'lp` callees. For heavy `'lp` callees (`> 16` blocks) at non-tail
     `call` sites when `lp0 >= 2`, [`xa-lvf-fp-analyze`](../src/air/opt/xa_air_opt_vec_outer.aln) /
     [`xa-lvf-fp-emit`](../src/air/opt/xa_air_opt_vec_outer.aln) (memoized per callee across call sites and
-    callers, wrapped by [`xa-lvf-inl-try-fast`](../src/air/opt/xa_air_opt_vec_outer.aln)) performs fast-path
+    callers) performs fast-path
     partial inlining (cost `1`), cloning only the pure acyclic entry/guard chain (`pre-set`), store-free
     8-wide vector loop (`vec-set`), post-vector exit check (`href`), and immediate `ret` exit while
     out-of-lining guard failures (`cold_pre`) and non-multiple-of-8 scalar remainders (`cold_rem`) to
@@ -1799,7 +1799,7 @@ The runtime uses the asm-generic syscall set, which exists on both targets:
   copies the whole vector); block environments live in a persistent map, the fact list of each queried SSA
   value is classified in one pass (its `range`, `fix` and length kinds together) and cached once per SSA
   name, and each interval query expands at most 48 operands on an explicit stack.
-- **Packed-put writable flags** ([`xa-air-opt-pwf-fn`](../src/air/opt/xa_air_opt_pwf.aln), followed only by
+- **Packed-put writable flags** ([`xa-air-opt-pwf-fn-ro`](../src/air/opt/xa_air_opt_pwf.aln), followed only by
   the back-edge trampoline collapse below): an in-place `put` on a unique `!i64-vec`, `!f64-vec`,
   `!i32-vec`, `!f32-vec` or `!u8-vec` (and a `strbuf-push-*!`, whose value check comes first and whose
   header-subtag guards are skipped when the builder's kind is proven) is lowered as a sandbox-mode check,

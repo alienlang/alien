@@ -574,7 +574,7 @@
 ;; an f64 for the float appends, integers included) branch to the cold `rt_fbip_strbuf_push_*` routine, which owns
 ;; those cases. `kf` proves the value a fixnum (integer) or an f64 (`float`), and `ksb` the builder (its tag and
 ;; subtag guards are skipped). The value check comes first, so the sandbox check heads the checks the writable-flag
-;; pass (xa-air-opt-pwf-fn) elides.
+;; pass (xa-air-opt-pwf-fn-ro) elides.
 (def- xa-air-h2l-word-emit-push (args k kf float ksb dst st)
   (let* ((sb-op (nth 1 args)) (x-op (nth 2 args))
          (uv (if float (xa-air-h2l-lookup-unboxed-f64 x-op st) nil))

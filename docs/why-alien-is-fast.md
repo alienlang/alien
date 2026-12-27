@@ -109,7 +109,7 @@ Alien's type system is not a separate linter bolted onto a dynamic runtime; it d
 - **Closed-world guard elision, self-tail bypass, and parameter-kind inference ([`xa_comp_rec.aln`](../src/comp/types/xa_comp_rec.aln), [`internals.md`](internals.md)):**
   - Public entry guards enforce safety once at module boundaries, while closed-world `def-` helpers drop parameter and return guards that every call site provably satisfies.
   - Self-recursive guarded functions compile a second loop header (`xa-air-l-s1-*`) entered by self-tail calls that forward guarded struct, record, or length-indexed vector parameters unchanged, running entry checks once per outer call instead of once per iteration.
-  - Closed-world hypothesis solving (`xa-cwh-solve`) infers canonical record and plain-vector kinds even for unannotated `def-` loops from their typed call sites:
+  - Closed-world hypothesis solving (`xa-air-l-cwh-solve-fast`) infers canonical record and plain-vector kinds even for unannotated `def-` loops from their typed call sites:
     - An untyped 8-field record loop calling a typed helper drops from **164M** to **35M** instructions (**4.69x** fewer, matching the fully typed loop's `33M`).
     - A `(vec i64 N)` dot-product loop (`N = 1024`, 50k reps) drops from **1,488M** to **771M** instructions (**1.93x** fewer) by hoisting the `__xa_plain_vec_p` check out of the loop.
 - **Length-indexed vectors and shared length variables driving BCE ([`xa_air_lower_tvec.aln`](../src/air/xa_air_lower_tvec.aln), [`xa_air_lower_h2l_flow.aln`](../src/air/xa_air_lower_h2l_flow.aln)):**

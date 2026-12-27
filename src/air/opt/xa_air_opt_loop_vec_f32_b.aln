@@ -2805,10 +2805,6 @@
                        (or (eq op0 '|l.ge|) (eq op0 '|l.le|) (eq op0 '|l.ule|) (eq op0 '|l.ult|))) 4)
                     (t 0))))
       (xa-air-r2rb-iv-gate iv (fx+ i 1) n vt has-ipa (fxor m b)))))
-;; Zero-alloc pre-gate across `blks[b..nb)`: true iff len-load, variable `l.sub` / `shr3` / `ipa-sar3`, and bounds cmp appear.
-(def- xa-air-r2rb-gate-p ((blks vec) (b i64) (nb i64) vt (m i64)) -> bool
-  (cond ((fx= m 7) t) ((fx>= b nb) nil)
-        (t (let ((iv (xa-air-blk-insts (vec-ref blks b)))) (xa-air-r2rb-gate-p blks (fx+ b 1) nb vt (xa-air-r2rb-iv-gate iv 0 (vec-len iv) vt nil m))))))
 (def- xa-air-r2rb-gate-ex-p ((blks vec) (b i64) (nb i64) vt has-ipa (m i64)) -> bool
   (cond ((fx= m 7) t) ((fx>= b nb) nil)
         (t (let ((iv (xa-air-blk-insts (vec-ref blks b)))) (xa-air-r2rb-gate-ex-p blks (fx+ b 1) nb vt has-ipa (xa-air-r2rb-iv-gate iv 0 (vec-len iv) vt has-ipa m))))))
