@@ -1,0 +1,219 @@
+#!/usr/bin/env alien-run
+;;; Compile and audit the bridge objects, then exercise the actual Wasm exports and source mutations.
+
+(import sh)
+(import str :as s)
+(import leaf_obj_audit :as oa)
+(import wasm_bridge_trace :as trace)
+
+;; Return command output or raise with the diagnostic.
+(def- command ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (= (at r 0) 0) (at r 1)
+      (error (cat (car argv) " failed: " (at r 1) (at r 2))))))
+
+;; Sources needed to build an isolated set of Wasm bridge objects.
+(def- sources () -> (vec str)
+  (vec "am_wasm_exports_s.als" "am_wasm_memory_s.als" "am_wasm_exports.c" "am_wasm_aot_exports.c" "build_wasm.aln"))
+
+;; The allowlist distinguishes local helpers and hidden leaf entries from undeclared symbols.
+(def- leaves ((mem bool)) -> (tuple str (list str))
+  (vec "am_wasm_s_"
+    (if mem (list "am_wasm_s_plan" "am_wasm_s_region")
+      (list "am_wasm_s_state" "am_wasm_s_admit" "am_wasm_s_tier" "am_wasm_s_seed" "am_wasm_s_buffer" "am_wasm_s_pending" "am_wasm_s_output" "am_wasm_s_replay" "am_wasm_s_aot" "am_wasm_s_spring_valid"
+            "am_wasm_s_handle" "am_wasm_s_varlist_valid" "am_wasm_s_window" "am_wasm_s_varlist_clear" "am_wasm_s_tape_stage" "am_wasm_s_tape_commit" "am_wasm_s_tape_info" "am_wasm_s_sticky"))))
+
+;; Verify the compiled object and its exact hidden symbols. The memory leaf uses Wasm instructions.
+(def- audit ((tmp str) (target str) (mach i64) (mem bool)) -> i64 (!exec !fs-ro !io)
+  (let* ((stem (if mem "am_wasm_memory_s" "am_wasm_exports_s"))
+         (obj (cat tmp "/" stem "-" target ".o"))
+         (mir (cat obj ".mir"))
+         (wasm (= mach 0))
+         (grow (if mem (list "--allow-wasm-grow") nil))
+         (_ (command
+              (append (list "build/alien" "--alien-s" "--hidden" "-Os" "--verify-ir" "--target" target
+                            "--file" (cat "ext/touch/web/" stem ".als") "--out-obj" obj)
+                      (append grow (if wasm nil (list "--emit-mir" mir))))))
+         (_ (command
+              (append (list "build/alien-ir-verify" "--strict-unpriv" "--target" target)
+                      (if wasm (append (list "--verify-wasm-fs" obj) grow)
+                        (list "--air-file" mir "--obj-file" obj)))))
+         (bytes (read-file obj))
+         (rc (if wasm (oa/audit-wasm (leaves mem) bytes) (oa/audit-elf (leaves mem) bytes mach))))
+    (if (= rc 0) (print (cat "[OK] " stem " " target ": verified, exact hidden leaf set, 0 UND"))
+      (error (cat "Unexpected symbols in " obj)))
+    0))
+
+;; Use the production builder for untouched and mutated sources.
+(def- build-one ((web str) (out str) (mode str)) -> (tuple i64 str str) !exec
+  (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" (cat web "/build_wasm.aln")
+                    (if (equal mode "aot") "--aot-core" (cat "--" mode)) "--out-dir" out) ""))
+
+;; Only an explicit missing-tool exit from the builder can skip the runtime test.
+(def- build-ok ((web str) (out str) (mode str)) -> bool (!exec !io)
+  (let ((r (build-one web out mode)))
+    (cond
+      ((= (at r 0) 0) (print (s/trim (at r 1))) t)
+      ((and (= (at r 0) 1) (s/contains (at r 2) "[SKIP] Wasm build: "))
+       (print (s/trim (at r 2))) nil)
+      (t (error (cat "Wasm " mode " build failed: " (at r 1) (at r 2)))))))
+
+;; Generate deterministic counter and effects bytecode fixtures with the standard emitter.
+(def- fixtures ((tmp str)) -> (list str) (!fs !exec)
+  (let* ((emit (cat tmp "/emit-bytecode"))
+         (counter (cat tmp "/counter.ambc"))
+         (src (cat tmp "/effects.aln"))
+         (effects (cat tmp "/effects.ambc")))
+    (write-file src
+      (cat "(caps log)\n(def init () -> i64 0)\n"
+           "(def update ((s i64) (ev Event)) (cons s (vec (make-effect 2 \"wire log\"))))\n"
+           "(def view ((s i64)) (v-spacer 1 (default-style)))\n"))
+    (command (list "build/alien" "--lib-dir" "lib" "--file" "examples/touch/emit_bytecode.aln" "--bin" emit))
+    (command (list emit "examples/touch/counter.aln" counter))
+    (command (list emit src effects))
+    (list counter effects)))
+
+;; Each fault edits one source site and still has to pass the normal compilation and Wasm audits.
+(def- mutations () -> (list (tuple str str i64 str str))
+  (list
+    (vec "wrong effects rejection" "release" 0 "(return -17)" "(return -1)")
+    (vec "truncated commit token" "release" 0 "((= op 2) (!= x (ptr-load-u64 a 24406)))"
+         "((= op 2) (!= (bit-and x 4294967295) (bit-and (ptr-load-u64 a 24406) 4294967295)))")
+    (vec "wrapping delta length" "dev" 0 "(u> (+ x y) (ptr-load-u32 b 4))"
+         "(u> (bit-and (+ x y) 4294967295) (ptr-load-u32 b 4))")
+    (vec "wrong pending flags" "release" 0 "(shl (- 3 rc) 32)" "(shl (- 4 rc) 32)")
+    (vec "exclusive list maximum" "release" 0 "(u<= count 4096)" "(u< count 4096)")
+    (vec "wrong handle generation shift" "release" 0 "(shl gen 16)" "(shl gen 15)")
+    (vec "stale tape event accepted" "dev" 0 "(or (= n 0) (!= token (ptr-load-u64 tape 24644)))" "(= n 0)")
+    (vec "exclusive AOT capability maximum" "aot" 0 "(u> cap 4294967295)" "(u> cap 4294967294)")
+    (vec "stale region reuse" "release" 1 "(>= at end)" "(< at end)")
+    (vec "step reads bytecode buffer" "release" 2 "am_app_step(app, input(AM_WASM_BUF_AMEV)"
+         "am_app_step(app, input(AM_WASM_BUF_BC)")
+    (vec "wrong measure reply buffer" "release" 2 "am_app_provide_measures(app, token, input(AM_WASM_BUF_AMMR)"
+         "am_app_provide_measures(app, token, input(AM_WASM_BUF_AMEV)")
+    (vec "wrong delta output buffer" "dev" 2 "rc, 0, buf.ptrs[AM_WASM_BUF_BC], len"
+         "rc, 0, buf.ptrs[AM_WASM_BUF_AMEV], len")
+    (vec "wrong animation slot passed to encoder" "release" 2 "am_wasm_s_handle(h.slot, h.generation)"
+         "am_wasm_s_handle(0, h.generation)")
+    (vec "shifted window overscan" "release" 2 "viewport_h_q4, overscan, win" "viewport_h_q4, overscan + 1U, win")
+    (vec "measures admitted during patch" "release" 0 "0x0502040518100805" "0x0502040518101805")
+    (vec "delta admitted without code" "dev" 0 "0x1e1e0504" "0x1e1e0506")
+    (vec "stream feed denied during patch" "release" 0 "0x1e1e0504" "0x0e1e0504")
+    (vec "abort reason three passed to core" "release" 0 "(u> y 2)" "(u> y 3)")
+    (vec "step rejects exact capacity" "dev" 0
+         "((or (= op 0) (= op 10)) (u> x (ptr-load-u32 b 4)))"
+         "((= op 0) (u>= x (ptr-load-u32 b 4)))
+           ((= op 10) (u> x (ptr-load-u32 b 4)))")
+    (vec "step accepts one byte past capacity" "dev" 0
+         "((or (= op 0) (= op 10)) (u> x (ptr-load-u32 b 4)))"
+         "((= op 0) (u> x (+ 1 (ptr-load-u32 b 4))))
+           ((= op 10) (u> x (ptr-load-u32 b 4)))")
+    (vec "live reload runs plain reload" "dev" 2
+         "reload_turn(bc_len, vp_len, true, flags)" "reload_turn(bc_len, vp_len, false, flags)")
+    (vec "delta rejects exact capacity" "dev" 0 "(u> (+ x y) (ptr-load-u32 b 4))" "(u>= (+ x y) (ptr-load-u32 b 4))")
+    (vec "delta accepts one byte past capacity" "dev" 0
+         "(u> (+ x y) (ptr-load-u32 b 4))" "(u> (+ x y) (+ 1 (ptr-load-u32 b 4)))")
+    (vec "measure-pending turn omitted from tape" "dev" 0 "(and (!= rc 1) (!= rc 2))" "(!= rc 2)")
+    (vec "tape rejects exact capacity" "dev" 0 "(u> n 65536)" "(u>= n 65536)")
+    (vec "tape accepts one byte past capacity" "dev" 0 "(u> n 65536)" "(u> n 65537)")
+    (vec "wrong render-row metadata selector" "aot" 3 "am_aot_app_meta(4U)" "am_aot_app_meta(2U)")
+    (vec "swapped AOT capability and row values" "aot" 3 "(int64_t)cap, (int64_t)rrow"
+         "(int64_t)rrow, (int64_t)cap")))
+
+;; Prefix all staged filenames with the original source directory.
+(def- source-paths ((dir str) (names (vec str)) (i i64)) -> (list str)
+  (if (= i (len names)) nil
+    (cons (cat dir (at names i)) (source-paths dir names (+ i 1)))))
+
+;; Use a private miniature source tree for mutants, sharing the unchanged core and driver by symlink.
+(def- mutation-tree ((root str) (dir str)) -> str (!exec !fs)
+  (let ((web (cat dir "/ext/touch/web")) (original (cat root "/ext/touch/web/")))
+    (command (list "mkdir" "-p" web (cat dir "/lib")))
+    (command (list "ln" "-s" (cat root "/ext/touch/core") (cat dir "/ext/touch/core")))
+    (command (list "ln" "-s" (cat root "/lib/touch") (cat dir "/lib/touch")))
+    (command (list "ln" "-s" (cat root "/build") (cat dir "/build")))
+    (command (append (cons "cp" (source-paths original (sources) 0)) (list web)))
+    web))
+
+;; Count a fault only when a verified, linkable mutant fails a parity assertion with the reserved exit code.
+(def- plant ((path str) (out str) (normal str) (node str) (bc (list str)) (m (tuple str str i64 str str))) -> i64 (!fs !fs-ro !io !exec)
+  (let* ((file (cat path "/" (at (sources) (at m 2))))
+         (original (read-file file))
+         (text (at m 3))
+         (site (string-find original text 0)))
+    (if (or (< site 0) (>= (string-find original text (+ site (len text))) 0))
+      (error (cat "Expected exactly one mutation site: " (at m 0))) nil)
+    (write-file file (s/replace-all original text (at m 4)))
+    (let* ((build (build-one path out (at m 1)))
+           (_ (write-file file original)))
+      (if (not (= (at build 0) 0))
+        (error (cat "Mutation failed to build " (at m 0) ": " (at build 1) (at build 2))) nil)
+      (let ((rc (cond
+                  ((equal (at m 0) "step reads bytecode buffer") (trace/probe node out normal (car bc) nil))
+                  ((equal (at m 0) "wrong measure reply buffer") (trace/probe node out normal (car bc) t))
+                  (t (trace/run node out bc (at m 1) "")))))
+        (if (= rc 42)
+          (progn (print (cat "[OK] mutation detected: " (at m 0))) 0)
+          (error (cat "Mutation was not detected by parity checks " (at m 0))))))))
+
+;; Reuse the private tree sequentially to keep compilation and memory bounded.
+(def- plant-all ((path str) (out str) (normal str) (node str) (bc (list str)) (ms (list (tuple str str i64 str str))))
+  -> i64 (!fs !fs-ro !io !exec)
+  (if (null ms) 0
+    (progn (plant path out normal node bc (car ms)) (plant-all path out normal node bc (cdr ms)))))
+
+;; Resolve an executable named by the environment, as the production builder does.
+(def- env-exe ((name str)) -> (? str) (!fs-ro !exec)
+  (let ((v (sh/getenv-or name "")))
+    (cond
+      ((equal v "") nil)
+      ((s/contains v "/") (if (sh/exec-p v) v nil))
+      (t (oa/find-tool v)))))
+
+;; Find the same linker family as the production build: an override, wasm-ld beside
+;; the selected clang, or the conventional PATH and LLVM prefixes.
+(def- wasm-linker () -> (? str) (!fs-ro !exec)
+  (let* ((cc (or (env-exe "ALIEN_WASM_CLANG") (env-exe "CLANG") (oa/find-tool "clang") (oa/find-tool "clang.par")))
+         (near (if cc (sh/path-join (sh/dirname cc) "wasm-ld") "")))
+    (or (env-exe "ALIEN_WASM_LD") (if (and (not (equal near "")) (sh/exec-p near)) near nil) (oa/find-tool "wasm-ld"))))
+
+;; Link the verified production object with just its admission entry and scratch memory exported.
+(def- admission-table ((tmp str) (node str)) -> i64 (!fs-ro !exec !io)
+  (let ((wasm (cat tmp "/admission.wasm")) (ld (wasm-linker)))
+    (if (null ld)
+      (progn (print "[SKIP] Wasm admission table: wasm-ld not found") 0)
+      (progn
+        (command (list ld "--no-entry" "--export-memory" "--export=__heap_base"
+                       "--export=am_wasm_s_admit" "--initial-memory=327680"
+                       (cat tmp "/am_wasm_exports_s-wasm32-none.o") "-o" wasm))
+        (trace/policy node wasm)))))
+
+;; Build and exercise the three production modes, then confirm the mutations are rejected.
+(def- parity ((tmp str) (node str)) -> i64 (!fs !fs-ro !io !exec)
+  (let* ((out (cat tmp "/normal"))
+         (web "ext/touch/web")
+         (ref (sh/getenv-or "ALIEN_TOUCH_WASM_REFERENCE_DIR" "")))
+    (if (not (and (build-ok web out "release") (build-ok web out "dev") (build-ok web out "aot"))) 0
+      (let* ((bc (fixtures tmp))
+             (check (lambda ((mode str)) -> i64
+                      (let ((rc (trace/run node out bc mode ref)))
+                        (if (= rc 0) 0 (error (cat "Wasm trace differed: " mode))))))
+             (_ (check "release")) (_ (check "dev")) (_ (check "aot"))
+             (path (mutation-tree (or (sh/cwd) ".") (cat tmp "/variants"))))
+        (admission-table tmp node)
+        (let ((ms (mutations)))
+          (plant-all path (cat tmp "/mutants") out node bc ms)
+          (print (cat "[PASS] Wasm bridge parity and " (str (len ms)) " detected source mutations")))
+        0))))
+
+;; Always audit all applicable objects, even on hosts without a Wasm linker or Node.
+(def xa-cli-main () -> i64 (!fs !fs-ro !io !exec !try)
+  (sh/with-temp-dir "touch-wasm-bridge"
+    (lambda ((tmp str))
+      (audit tmp "x86-64-none" 62 nil)
+      (audit tmp "aarch64-none" 183 nil)
+      (audit tmp "wasm32-none" 0 nil)
+      (audit tmp "wasm32-none" 0 t)
+      (let ((node (oa/find-tool "node")))
+        (if node (parity tmp node)
+          (progn (print "[SKIP] Wasm bridge runtime parity and mutations: node not found") 0))))))
