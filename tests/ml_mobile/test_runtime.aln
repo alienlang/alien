@@ -1595,23 +1595,20 @@
         fo)
       1)))
 
-;; Build all host variants and compare their outputs on the validated fixture set.
-(def- run-runtime-checks ((dir str) (nv i64) (full bool)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((is-linux (equal (car (tc/host-os-arch)) "Linux"))
-         (llama-p (cat dir "/synth_llama.ampk")) (llama2-p (cat dir "/synth_llama_l2.ampk"))
-         (q8kv-p (cat dir "/synth_q8kv.ampk")) (kq0-p (cat dir "/synth_kquant_l0.ampk"))
-         (kq3-p (cat dir "/synth_kquant_l3.ampk")) (q4e-p (cat dir "/oracle_q4k_emb.ampk"))
-         (q6e-p (cat dir "/oracle_q6k_emb.ampk")) (p0-p (cat dir "/pad261_l0.ampk"))
-         (p2-p (cat dir "/pad261_l2.ampk")) (nan-p (cat dir "/synth_nan.ampk"))
-         (merge-p (cat dir "/synth_merges.ampk")) (btok-p (cat dir "/bad_tok.ampk"))
-         (btail-p (cat dir "/bad_tail.ampk")) (bwkey-p (cat dir "/bad_tail_wkey.ampk"))
-         (novf-p (cat dir "/norm_ovf.ampk")) (govf-p (cat dir "/gelu_ovf.ampk"))
-         (samp-p (cat dir "/sampler_vectors.txt"))
-         (tgt (tc/host-alien-target))
-         (cl-opt (or (sh/sys-which "clang") (sh/sys-which "cc")))
-         (gcc-opt (sh/sys-which "gcc"))
-         (cl (if (null cl-opt) "" cl-opt))
-         (ub-extra (list "-fsanitize=undefined" "-fno-sanitize-recover=undefined" "-fsanitize-trap=undefined"))
+;; Host binaries of the runtime suite: the Alien harness object and, as (built? . path), its clang, trapping UBSan and GCC builds,
+;; the state machine harness with and without UBSan, and the hot-interval allocation counter.
+(struct RtBins
+  (aobj str)
+  (main (pair bool str))
+  (main-ub (pair bool str))
+  (gcc (pair bool str))
+  (state (pair bool str))
+  (state-ub (pair bool str))
+  (hot (pair bool str)))
+
+;; Build them all for `tgt`. A variant this host can't build has an empty path.
+(def- build-runtime-bins ((cl str) (gcc-opt (? str)) (tgt str) (is-linux bool) (dir str)) -> RtBins (!io !fs-ro !exec)
+  (let* ((ub-extra (list "-fsanitize=undefined" "-fno-sanitize-recover=undefined" "-fsanitize-trap=undefined"))
          (op-r (if (or (equal cl "") (equal tgt "")) (vec 0 "" "")
                  (tc/build-open-native-pair (input-of "open-native") (input-of "metal-native") tgt dir)))
          (op-ok (fx= (at op-r 0) 0))
@@ -1638,13 +1635,55 @@
              "st_clang_ubsan")))
          (bh-cl (if (equal hobj "") (cons nil "") (build-alien-rt-harness cl "-O2" nil nil t hobj dir
              "hot_clang_o2"))))
+    (make-rtbins aobj ba-cl ba-ub ba-gcc bs-cl bs-ub bh-cl)))
+
+;; Check the stack, prefix and memory margin constants of the C runtime headers.
+(def- check-runtime-constants () -> i64 (!io !fs-ro)
+  (let ((rt-hdr (read-file "ext/ml_mobile/include/ampk_rt_internal.h"))
+        (fmt-hdr (read-file "ext/ml_mobile/include/ampk_format.h")))
+    (fx+ (tc/check-header-constants "runtime stack touch" rt-hdr
+                                    (list (cons "AMPK_STACK_TOUCH_BYTES" 16384) (cons "AMPK_MIN_WORKER_STACK" 65536)) nil)
+         (fx+ (tc/check-header-constants "runtime prefix" fmt-hdr (list (cons "AMPK_PREFIX_BYTES" 1152)) nil)
+              (if (s/contains (cat "\n" rt-hdr) "\n#define AMPK_MARGIN_FLOOR (32ull * 1024ull * 1024ull)\n")
+                0
+                (progn (print-err "[FAIL] AMPK_MARGIN_FLOOR != 32 MiB in ampk_rt_internal.h") 1))))))
+
+;; Print the verdict over all runtime checks and return the exit code.
+(def- report-runtime ((tot-f i64) (tot-s i64) (nv i64)) -> i64 !io
+  (if (fx= tot-f 0)
+    (if (fx> tot-s 0)
+      (progn (print (cat "[PASS-WITH-SKIPS] runtime: all executed checks passed (" (cat (str nv) (cat
+          " sampler vectors, synthetic E2E, state, admission, zero-alloc, stack; " (cat (str tot-s)
+          " skipped checks above are NOT verified)"))))) 0)
+      (progn (print (cat "[PASS] runtime: all checks passed (" (cat (str nv)
+          " sampler vectors, synthetic E2E, state, admission, zero-alloc, stack, AArch64 parity)"))) 0))
+    (progn (print-err (cat "[FAIL] runtime: " (cat (str tot-f) " check(s) failed"))) 1)))
+
+;; Build all host variants and compare their outputs on the validated fixture set.
+(def- run-runtime-checks ((dir str) (nv i64) (full bool)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((is-linux (equal (car (tc/host-os-arch)) "Linux"))
+         (llama-p (cat dir "/synth_llama.ampk")) (llama2-p (cat dir "/synth_llama_l2.ampk"))
+         (q8kv-p (cat dir "/synth_q8kv.ampk")) (kq0-p (cat dir "/synth_kquant_l0.ampk"))
+         (kq3-p (cat dir "/synth_kquant_l3.ampk")) (q4e-p (cat dir "/oracle_q4k_emb.ampk"))
+         (q6e-p (cat dir "/oracle_q6k_emb.ampk")) (p0-p (cat dir "/pad261_l0.ampk"))
+         (p2-p (cat dir "/pad261_l2.ampk")) (nan-p (cat dir "/synth_nan.ampk"))
+         (merge-p (cat dir "/synth_merges.ampk")) (btok-p (cat dir "/bad_tok.ampk"))
+         (btail-p (cat dir "/bad_tail.ampk")) (bwkey-p (cat dir "/bad_tail_wkey.ampk"))
+         (novf-p (cat dir "/norm_ovf.ampk")) (govf-p (cat dir "/gelu_ovf.ampk"))
+         (samp-p (cat dir "/sampler_vectors.txt"))
+         (tgt (tc/host-alien-target))
+         (cl-opt (or (sh/sys-which "clang") (sh/sys-which "cc")))
+         (gcc-opt (sh/sys-which "gcc"))
+         (cl (if (null cl-opt) "" cl-opt))
+         (b (build-runtime-bins cl gcc-opt tgt is-linux dir)))
     (if (or (equal cl "")
             (and (not (equal tgt ""))
-                 (or (not (car ba-cl)) (not (car ba-ub)) (not (car bs-cl)) (not (car bs-ub))
-                     (and is-linux (not (car bh-cl))))))
+                 (or (not (car (rtbins-main b))) (not (car (rtbins-main-ub b))) (not (car (rtbins-state b)))
+                     (not (car (rtbins-state-ub b))) (and is-linux (not (car (rtbins-hot b)))))))
       1
-      (let* ((abin (cdr ba-cl)) (aubin (cdr ba-ub))
-             (sbin (cdr bs-cl)) (subin (cdr bs-ub)) (hbin (cdr bh-cl))
+      (let* ((abin (cdr (rtbins-main b))) (aubin (cdr (rtbins-main-ub b)))
+             (gbin (if (car (rtbins-gcc b)) (cdr (rtbins-gcc b)) ""))
+             (sbin (cdr (rtbins-state b))) (subin (cdr (rtbins-state-ub b))) (hbin (cdr (rtbins-hot b)))
              (has-al (not (equal abin "")))
              (has-hot (and is-linux (not (equal hbin ""))))
              (fw2 (run-rt-ffi-checks cl dir nv q4e-p q6e-p p0-p p2-p btok-p btail-p novf-p govf-p bwkey-p samp-p))
@@ -1670,17 +1709,7 @@
                  (cat "state machine, admission, pool-audit, runtime E2E, opt-level, gqa5,"
                       " AArch64, evidence, cgroup & negatives: unsupported host target for Alien"
                       " native object link"))))
-             (rt-hdr (read-file "ext/ml_mobile/include/ampk_rt_internal.h"))
-             (fmt-hdr (read-file "ext/ml_mobile/include/ampk_format.h"))
-             (f-touch (fx+ (tc/check-header-constants "runtime stack touch" rt-hdr
-                                                      (list (cons "AMPK_STACK_TOUCH_BYTES" 16384)
-                                                            (cons "AMPK_MIN_WORKER_STACK" 65536)) nil)
-                           (fx+ (tc/check-header-constants "runtime prefix" fmt-hdr
-                                                           (list (cons "AMPK_PREFIX_BYTES" 1152)) nil)
-                             (if (s/contains (cat "\n" rt-hdr)
-                                 "\n#define AMPK_MARGIN_FLOOR (32ull * 1024ull * 1024ull)\n")
-                                  0
-                             (progn (print-err "[FAIL] AMPK_MARGIN_FLOOR != 32 MiB in ampk_rt_internal.h") 1)))))
+             (f-touch (check-runtime-constants))
              (f-ev (if has-al (run-evidence-check abin llama-p) 0))
              (f-aneg (if has-al
                        (fx+ (check-alien-rt-negatives abin llama-p dir)
@@ -1705,7 +1734,7 @@
              (sig-k (if (car r-ek) (extract-sig (cdr r-ek)) ""))
              (f-gcc-skip (if (null gcc-opt) (tc/skip "runtime GCC-O2 parity: gcc not found") 0))
              (fe (if has-al
-                   (run-e2e-parity-matrix abin aubin (if (car ba-gcc) (cdr ba-gcc) "") (not (null gcc-opt))
+                   (run-e2e-parity-matrix abin aubin gbin (not (null gcc-opt))
                                           llama-p llama2-p q8kv-p kq3-p sig-a sig-b sig-k)
                    0))
              (_pe (if (and has-al (car r-ea) (car r-eb) (fx= fe 0))
@@ -1715,12 +1744,12 @@
                              " path/fd/forward-reader, prefill/append/reset, clang/gcc and trapping"
                              " UBSan"))))))
                     nil))
-             (fopt (if (and full has-al) (run-opt-level-parity cl aobj dir llama-p sig-a) 0))
+             (fopt (if (and full has-al) (run-opt-level-parity cl (rtbins-aobj b) dir llama-p sig-a) 0))
              (g5-refs (s/split-lines (read-file (cat dir "/gqa5_ref.txt"))))
              (g5f-p (cat dir "/synth_gqa5_f16.ampk"))
              (g5q-p (cat dir "/synth_gqa5_q8.ampk"))
              (rg5 (if has-al
-                    (run-gqa5-native abin aubin (if (car ba-gcc) (cdr ba-gcc) "") g5f-p g5q-p (car g5-refs) (cadr
+                    (run-gqa5-native abin aubin gbin g5f-p g5q-p (car g5-refs) (cadr
                         g5-refs))
                     (cons 0 (cons "" ""))))
              (fa64 (if has-al
@@ -1740,14 +1769,7 @@
              (tot-s (fx+ (fx+ (tc/skips-of (fx+ fw2 fxh)) (fx+ (tc/skips-of f-al-skip) (tc/skips-of f-ev)))
                          (fx+ (fx+ (tc/skips-of f-hot-skip) (tc/skips-of f-sealed-skip))
                               (fx+ (tc/skips-of f-gcc-skip) (fx+ (tc/skips-of fa64) (tc/skips-of fcg)))))))
-        (if (fx= tot-f 0)
-          (if (fx> tot-s 0)
-            (progn (print (cat "[PASS-WITH-SKIPS] runtime: all executed checks passed (" (cat (str nv) (cat
-                " sampler vectors, synthetic E2E, state, admission, zero-alloc, stack; " (cat (str tot-s)
-                " skipped checks above are NOT verified)"))))) 0)
-            (progn (print (cat "[PASS] runtime: all checks passed (" (cat (str nv)
-                " sampler vectors, synthetic E2E, state, admission, zero-alloc, stack, AArch64 parity)"))) 0))
-          (progn (print-err (cat "[FAIL] runtime: " (cat (str tot-f) " check(s) failed"))) 1))))))
+        (report-runtime tot-f tot-s nv)))))
 
 ;; Main test suite runner (supports `--emit DIR` for tests/tooling/run_sanitizers_test.aln).
 (def- run-cli () -> i64 (!io !fs !fs-ro !exec)

@@ -464,7 +464,8 @@
       (cons (if (equal (car srcs) orig) mut (car srcs))
             (swap-src (cdr srcs) orig mut))))
 
-  ;; Compile one 1-line mutant of orig-path replacing pat with repl at -O0 and confirm diff-ops fails with needle.
+  ;; Compile one mutant of orig-path replacing pat with repl at -O0 and confirm diff-ops fails with needle. It must build without
+  ;; warnings in GCC too, which rejects a second statement on the line of an if.
   (def- check-one-poison-canary ((cl str) (harness str) (rt-obj str) (orig str) (pat str) (repl str)
                                  (tag str) (needle str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((src (read-file orig))
@@ -497,7 +498,7 @@
                          "(int64_t)(4u * (uint64_t)total_len),\n"
                          "                                       mask, (int64_t)mbytes, io, 32);"))))
       (fx+ (check-one-poison-canary cl harness rt-obj whisper-c
-                                    w-pat (cat "if (!m->wpg_tent.valid) return AMPK_OK; " w-pat)
+                                    w-pat (cat "if (!m->wpg_tent.valid) return AMPK_OK;\n    " w-pat)
                                     "mask" "got 0xa5 want 0x00" dir)
            (check-one-poison-canary cl harness rt-obj ops-c unary
                                     (cat "if (op == AMPK_OP_RELU) { for (uint32_t j = 0u; j < ii[0]; j++) "
