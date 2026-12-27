@@ -1,0 +1,83 @@
+;;; Compares codec transcripts across native media dispatch tiers.
+
+(module codec_parity_driver
+  (import sh :as sh)
+  (import str :as s)
+  (export run-tier check)
+
+  ;; Run the requested dispatch mask independently of the caller's environment.
+  (def run-tier ((timeout str) (bin str) (tier str)) -> (tuple i64 str str) !exec
+    (let ((mode (if (equal tier "") (list "-u" "ALIEN_NO_HW_MEDIA")
+                    (list (cat "ALIEN_NO_HW_MEDIA=" tier)))))
+      (sh/exec-cmd (append (list timeout "-k" "5" "180" "env") (append mode (list bin "--call" "main"))) "")))
+
+  ;; Require both dispatch probes, all 416 codec records, and the success marker.
+  (def- transcript ((timeout str) (bin str) (tier str)) -> (list str) (!io !exec)
+    (let* ((r (run-tier timeout bin tier))
+           (rows (s/split-lines (at r 1))))
+      (if (and (= (at r 0) 0) (fx= (length rows) 419)
+               (or (equal (car rows) "MEDIA_CODEC_NATIVE_ROW=0") (equal (car rows) "MEDIA_CODEC_NATIVE_ROW=1"))
+               (or (equal (cadr rows) "MEDIA_CODEC_JPEG_ROW=0") (equal (cadr rows) "MEDIA_CODEC_JPEG_ROW=1"))
+               (equal (nth 418 rows) "\"MEDIA_CODEC_PARITY_OK\""))
+        rows
+        (progn
+          (print (cat "[FAIL] codec dispatch parity, tier " (if (equal tier "") "auto" tier)))
+          (print (at r 1))
+          (print-err (at r 2))
+          nil))))
+
+  ;; Return the first changed fixture record, or a length mismatch for an incomplete transcript.
+  (def- first-difference ((want (list str)) (got (list str))) -> str
+    (cond
+      ((and (null want) (null got)) "")
+      ((or (null want) (null got)) "different transcript lengths")
+      ((equal (car want) (car got)) (first-difference (cdr want) (cdr got)))
+      (t (cat "expected " (car want) "\n     got " (car got)))))
+
+  ;; Show the first divergent encoded byte or pixel digest for this tier.
+  (def- compare-tier ((auto (list str)) (other (list str)) (tier str)) -> i64 !io
+    (if (or (null auto) (null other)) 1
+      (let ((difference (first-difference (cdr (cdr auto)) (cdr (cdr other)))))
+        (if (fx= (len difference) 0) 0
+          (progn (print (cat "[FAIL] codec parity auto versus tier " tier ": " difference)) 1)))))
+
+  ;; Require the measured row states for each mask and show both when a tier differs.
+  (def- check-rows ((rows (list str)) (tier str) (vp8l str) (jpeg str)) -> i64 !io
+    (if (and (equal (car rows) vp8l) (equal (cadr rows) jpeg)) 0
+      (progn
+        (print (cat "[FAIL] codec dispatch tier " tier ": expected " vp8l " " jpeg ", got " (car rows) " " (cadr rows)))
+        1)))
+
+  ;; Tier 1 disables native rows. On x86-64, tier 2 also masks AVX2 and tier 3 retains it when available.
+  (def- check-probes ((auto (list str)) (scalar (list str)) (tier2 (list str)) (tier3 (list str))) -> i64 (!io !exec)
+    (if (or (null auto) (null scalar) (null tier2) (null tier3)) 1
+      (let* ((arch (sh/exec-cmd (list "uname" "-m") ""))
+             (x64 (equal (s/trim (at arch 1)) "x86_64"))
+             (vp8l (car auto))
+             (jpeg (cadr auto))
+             (portable-jpeg "MEDIA_CODEC_JPEG_ROW=0"))
+        (cond
+          ((not (fx= (at arch 0) 0)) (progn (print "[FAIL] codec dispatch: uname -m failed") 1))
+          (t
+           (if (equal vp8l "MEDIA_CODEC_NATIVE_ROW=0")
+             (print "[INFO] Automatic dispatch used the portable fallback for the VP8L row probe on this host")
+             nil)
+           (if (and x64 (equal jpeg "MEDIA_CODEC_JPEG_ROW=1")) nil
+             (print "[INFO] This host has no distinct AVX2 tier for the JPEG row probe"))
+           (+ (+ (check-rows scalar "1" "MEDIA_CODEC_NATIVE_ROW=0" portable-jpeg)
+                 (check-rows tier2 "2" vp8l (if x64 portable-jpeg jpeg)))
+              (check-rows tier3 "3" vp8l jpeg)))))))
+
+  ;; Compare dispatch probes and codec records with automatic dispatch of the same binary.
+  (def check ((timeout str) (bin str)) -> (list i64) (!io !exec)
+    (let* ((auto (transcript timeout bin ""))
+           (scalar (transcript timeout bin "1"))
+           (tier2 (transcript timeout bin "2"))
+           (tier3 (transcript timeout bin "3"))
+           (probe-fail (check-probes auto scalar tier2 tier3))
+           (fail (+ (+ probe-fail (compare-tier auto scalar "1"))
+                    (+ (compare-tier auto tier2 "2") (compare-tier auto tier3 "3")))))
+      (if (fx= fail 0)
+        (print "[PASS] codec dispatch parity: 416 encodes and decodes agree across auto and tiers 1, 2, and 3")
+        nil)
+      (list (if (fx= fail 0) 0 1) 0))))

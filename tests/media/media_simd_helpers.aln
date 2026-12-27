@@ -1,7 +1,8 @@
 ;;; Deterministic fixture buffers and digest encoding shared by the SIMD suites.
 
 (module media_simd_helpers
-  (export rng-next make-rand-u8-loop make-rand-u8 u8->str to-hex-loop put-i64-le! fill-m1f-qzz flat-jpeg-row-table)
+  (export rng-next make-rand-u8-loop make-rand-u8 u8->str to-hex-loop put-i64-le! fill-m1f-qzz flat-jpeg-row-table
+          vp8l-row-probe)
 
   ;; Helper: builds a minimal valid 19456-byte R5 flt=16 table (all-zero Huffman codes -> DC=0/AC=EOB, q=16).
   (def- fill-flat-jpeg-huffman ((i i64) (dst !u8-vec)) -> !u8-vec
@@ -40,6 +41,26 @@
   ;; Allocate a deterministic pseudo-random u8-vec.
   (def make-rand-u8 ((n i64) (seed i64)) -> u8-vec
     (make-rand-u8-loop 0 n seed (u8-vec-make n 0)))
+
+  ;; Map each 10-bit table index to a one-bit code for green 10 or 200.
+  (def- flt17-g-tab ((v !u8-vec) (off i64) (k i64)) -> !u8-vec
+    (if (fx>= k 1024)
+      v
+      (flt17-g-tab (u8-vec-set-u32 v (fx+ off (fxshl k 2)) (if (fx= (fxand k 1) 0) 161 3201)) off (fx+ k 1))))
+
+  ;; Exercise the VP8L mode-1 row kernel on a 128x128 green-only stream.
+  (def vp8l-row-probe () -> (tuple u8-vec str i64 i64)
+    (let* ((n 16384) (st-off (fxshl n 2))
+           (raw (bytes-from-tvec (make-rand-u8 2112 1717) 0 2112))
+           ((v0 !u8-vec) (u8-vec-make (fx+ 136 20480) 0))
+           ((v1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 v0 120 1) 124 136))
+           ((v2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 v1 128 1) 132 4278190250))
+           (vt (flt17-g-tab v2 136 0))
+           ((d0 !u8-vec) (u8-vec-make (fx+ st-off 80) 0))
+           ((d1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 d0 (fx+ st-off 32) n) (fx+ st-off 48) 128))
+           ((d2 !u8-vec) (u8-vec-set-u32 d1 (fx+ st-off 64) 128))
+           (out (u8-vec-png-unfilter-row 17 0 d2 st-off raw 2112 vt 136 0)))
+      (vec out raw n st-off)))
 
   ;; Convert u8-vec to str for sha256 digesting.
   (def- u8->str-loop ((v u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
