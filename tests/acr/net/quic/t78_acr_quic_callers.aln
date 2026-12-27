@@ -399,6 +399,12 @@
     (same "4 active peer CIDs with retire_prior_to=1 allowed" (nth 0 r4-ret) -1)
     (same "4 active peer CIDs, each frame received twice" (nth 0 (q/quic-debug-frames (cfg) t 2 (append fs4 fs4))) -1)
     (same "9 CIDs in turn, at most 4 active at a time" (nth 0 (q/quic-debug-frames (cfg) t 2 (rolling-cids 1 10 nil))) -1)
+    ;; Each CID after the third retires one. All retires wait until the next send, and leave with it.
+    (same "60 CIDs in turn before we send" (nth 0 (q/quic-debug-frames (cfg) t 2 (rolling-cids 1 61 nil))) -1)
+    (same "their retires wait" (nth 8 (q/quic-debug-frames (cfg) t 2 (rolling-cids 1 61 nil))) 57)
+    (same "and are all sent" (nth 8 (q/quic-debug-frames (cfg) t 3 (rolling-cids 1 61 nil))) 0)
+    (same "the last retire that may wait" (nth 0 (q/quic-debug-frames (cfg) t 2 (rolling-cids 1 (fx+ 4 (qcc/pendq-cap)) nil))) -1)
+    (same "one more is refused" (nth 0 (q/quic-debug-frames (cfg) t 2 (rolling-cids 1 (fx+ 5 (qcc/pendq-cap)) nil))) 9)
     (same "the enforced limit is the announced one"
       (byte (get (need-map (w/decode-tp (w/encode-tp-raw t "" "scid" 30000 1 1 1 nil) 0 (map))) 14) 0) (qcc/cids-limit))
     (check (cat "RFC 9000 Section 5.1.1: 5th active peer CID (> active_connection_id_limit=4) must fail with CONNECTION_ID_LIMIT_ERROR 9, got "
