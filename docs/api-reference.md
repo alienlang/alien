@@ -3066,88 +3066,88 @@ build/alien --lib-dir lib --file app.aln --run main
 
 Pure, bounded RFC 8259 JSON parser and serializer (`--caps none` compatible). When object keys repeat, `parse` keeps the last decoded value; use `parse-unique` (or [`sjson`](../lib/SCRIPTING.md#opt-in-scripting-modules-lib)) to reject duplicates.
 
-- **[`parse`](../lib/json.aln#L676):**
+- **[`parse`](../lib/json.aln#L684):**
   - **Signature:** `(parse s)`
   - **Cap:** `pure`
   - **Description:** Parse JSON string into `(cons t val)` or `(cons nil err-msg)`. Enforces strict RFC 8259 (rejects leading zeros, non-finite floats, unpaired surrogates, control characters; nesting limit 128).
-- **[`parse-unique`](../lib/json.aln#L680):**
+- **[`parse-unique`](../lib/json.aln#L688):**
   - **Signature:** `(parse-unique s)`
   - **Cap:** `pure`
   - **Description:** Like `parse`, rejecting duplicate decoded object member names at any nesting depth.
-- **[`parse-array-item`](../lib/json.aln#L678):**
+- **[`parse-array-item`](../lib/json.aln#L686):**
   - **Signature:** `(parse-array-item s)`
   - **Cap:** `pure`
   - **Description:** Like `parse`, reserving one level of the 128-container nesting limit for an enclosing array.
-- **[`parse-unique-array-item`](../lib/json.aln#L682):**
+- **[`parse-unique-array-item`](../lib/json.aln#L690):**
   - **Signature:** `(parse-unique-array-item s)`
   - **Cap:** `pure`
   - **Description:** Enforces unique object member names while reserving one nesting level for an enclosing array.
-- **[`parse-capped`](../lib/json.aln#L1552):**
+- **[`parse-capped`](../lib/json.aln#L1565):**
   - **Signature:** `(parse-capped s cap)`
   - **Cap:** `pure`
   - **Description:** Like `parse`, bounding container nesting to `cap` (clamped to `0..128`) without a pre-scan for small-stack callers such as compact Wasm32.
-- **[`parse-unique-capped`](../lib/json.aln#L1556):**
+- **[`parse-unique-capped`](../lib/json.aln#L1569):**
   - **Signature:** `(parse-unique-capped s cap)`
   - **Cap:** `pure`
   - **Description:** Like `parse-unique`, rejecting duplicate decoded object member names while bounding container nesting to `cap` (clamped to `0..128`).
-- **[`parse-range`](../lib/json.aln#L706):**
+- **[`parse-range`](../lib/json.aln#L714):**
   - **Signature:** `(parse-range s start end)`
   - **Cap:** `pure`
   - **Description:** Exactly `(parse (sub s start end))`, error offsets included, without copying the range (one line of a larger text); a bad range raises as `sub` does.
-- **[`stringify`](../lib/json.aln#L1484):**
+- **[`stringify`](../lib/json.aln#L1497):**
   - **Signature:** `(stringify val)`
   - **Cap:** `pure`
   - **Description:** Serialize Alien values (maps, vectors, strings, numbers, booleans, null) to RFC 8259 JSON string (non-finite floats serialize to `null`). One affine string builder holds the whole result; the rows of an array share their first row's sorted key order when their key sets match.
-- **[`stringify-lines`](../lib/json.aln#L1503):**
+- **[`stringify-lines`](../lib/json.aln#L1516):**
   - **Signature:** `(stringify-lines vals)`
   - **Cap:** `pure`
   - **Description:** JSON Lines text: each value as `stringify` writes it plus LF (`""` for no values), with the errors of stringifying each value in order, written into one builder.
-- **[`get-str`](../lib/json.aln#L1512):**
+- **[`get-str`](../lib/json.aln#L1525):**
   - **Signature:** `(get-str m key fallback)`
   - **Cap:** `pure`
   - **Description:** Safe string lookup from JSON map `m` returning `fallback` if key is missing or not a string.
-- **[`get-int`](../lib/json.aln#L1518):**
+- **[`get-int`](../lib/json.aln#L1531):**
   - **Signature:** `(get-int m key fallback)`
   - **Cap:** `pure`
   - **Description:** Safe integer lookup with 61-bit fixnum bounds protection `[-1152921504606846976, 1152921504606846975]`, avoiding runtime integer conversion overflow.
-- **[`get-bool`](../lib/json.aln#L1527):**
+- **[`get-bool`](../lib/json.aln#L1540):**
   - **Signature:** `(get-bool m key fallback)`
   - **Cap:** `pure`
   - **Description:** Safe boolean lookup returning native `t` or `nil` (recognizes `'json-true`, `'json-false`, `t`, `nil`).
-- **[`quote-str`](../lib/json.aln#L744):**
+- **[`quote-str`](../lib/json.aln#L752):**
   - **Signature:** `(quote-str s)`
   - **Cap:** `pure`
   - **Description:** Escape and quote raw string `s` as a JSON string literal.
-- **[`json-null`](../lib/json.aln#L1537):**
+- **[`json-null`](../lib/json.aln#L1550):**
   - **Signature:** `(json-null)`
   - **Cap:** `pure`
   - **Description:** Returns canonical JSON null sentinel `'json-null`.
-- **[`json-true`](../lib/json.aln#L1539):**
+- **[`json-true`](../lib/json.aln#L1552):**
   - **Signature:** `(json-true)`
   - **Cap:** `pure`
   - **Description:** Returns canonical JSON true sentinel `'json-true`.
-- **[`json-false`](../lib/json.aln#L1541):**
+- **[`json-false`](../lib/json.aln#L1554):**
   - **Signature:** `(json-false)`
   - **Cap:** `pure`
   - **Description:** Returns canonical JSON false sentinel `'json-false`.
-- **[`json-null-p`](../lib/json.aln#L1543):**
+- **[`json-null-p`](../lib/json.aln#L1556):**
   - **Signature:** `(json-null-p v)`
   - **Cap:** `pure`
   - **Description:** Predicate testing if `v` equals `'json-null`.
-- **[`json-true-p`](../lib/json.aln#L1545):**
+- **[`json-true-p`](../lib/json.aln#L1558):**
   - **Signature:** `(json-true-p v)`
   - **Cap:** `pure`
   - **Description:** Predicate testing if `v` equals `'json-true`.
-- **[`json-false-p`](../lib/json.aln#L1547):**
+- **[`json-false-p`](../lib/json.aln#L1560):**
   - **Signature:** `(json-false-p v)`
   - **Cap:** `pure`
   - **Description:** Predicate testing if `v` equals `'json-false`.
-- **[`json-bool-p`](../lib/json.aln#L1549):**
+- **[`json-bool-p`](../lib/json.aln#L1562):**
   - **Signature:** `(json-bool-p v)`
   - **Cap:** `pure`
   - **Description:** Predicate testing if `v` is `'json-true` or `'json-false`.
 
-*Aliases*: [`json-parse`](../lib/json.aln#L684), [`json-stringify`](../lib/json.aln#L1488), [`json-get-str`](../lib/json.aln#L1515), [`json-get-int`](../lib/json.aln#L1524), [`json-get-bool`](../lib/json.aln#L1534), and [`json-quote-str`](../lib/json.aln#L748) are exported aliases.
+*Aliases*: [`json-parse`](../lib/json.aln#L692), [`json-stringify`](../lib/json.aln#L1501), [`json-get-str`](../lib/json.aln#L1528), [`json-get-int`](../lib/json.aln#L1537), [`json-get-bool`](../lib/json.aln#L1547), and [`json-quote-str`](../lib/json.aln#L756) are exported aliases.
 
 ### `path` ([`lib/path.aln`](../lib/path.aln))
 
@@ -3191,23 +3191,23 @@ Pure lexical path manipulation and directory confinement (`100% pure`, `--caps n
 
 Pure JSON Lines (JSONL) parser and formatter (`--caps none` compatible, depends on `json`).
 
-- **[`parse-lines`](../lib/jtools/jsonl.aln#L72):**
+- **[`parse-lines`](../lib/jtools/jsonl.aln#L71):**
   - **Signature:** `(parse-lines text)`
   - **Cap:** `pure`
   - **Description:** Parse newline-delimited JSON into `(cons t records)` or `(cons nil err-msg)`. Blank lines are skipped and errors count physical lines from 1.
-- **[`parse-lines-recover`](../lib/jtools/jsonl.aln#L76):**
+- **[`parse-lines-recover`](../lib/jtools/jsonl.aln#L75):**
   - **Signature:** `(parse-lines-recover text)`
   - **Cap:** `pure`
   - **Description:** Return `(values result tail)`. Only a malformed final line without a terminating LF is returned verbatim as `tail` alongside the preceding valid records. Otherwise `tail` is `nil` and a malformed record returns a line error.
-- **[`fold-lines`](../lib/jtools/jsonl.aln#L97):**
+- **[`fold-lines`](../lib/jtools/jsonl.aln#L96):**
   - **Signature:** `(fold-lines text init f)`
   - **Cap:** `pure` (inherits `f`'s effects)
   - **Description:** Streaming fold: calls `(f acc record line)` for each record in order (1-based physical line), returning `(cons t acc)` or the `parse-lines` error `(cons nil err-msg)`; no record list is built.
-- **[`encode-line`](../lib/jtools/jsonl.aln#L102):**
+- **[`encode-line`](../lib/jtools/jsonl.aln#L101):**
   - **Signature:** `(encode-line val)`
   - **Cap:** `pure`
   - **Description:** Serialize `val` to JSON string terminated by newline `\n`.
-- **[`encode-lines`](../lib/jtools/jsonl.aln#L119):**
+- **[`encode-lines`](../lib/jtools/jsonl.aln#L118):**
   - **Signature:** `(encode-lines vals)`
   - **Cap:** `pure`
   - **Description:** Serialize list of values into multi-line JSONL document string.
