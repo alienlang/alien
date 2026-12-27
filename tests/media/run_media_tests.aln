@@ -2,27 +2,16 @@
 ;;; tests/media/run_media_tests.aln -- mobile media test runner (design Sections 7.3, 7.5, 9.5, and 10.2 W1).
 ;;; Usage (from the repository root):
 ;;;   build/alien-run --lib-dir lib --lib-dir tools/scripts tests/media/run_media_tests.aln [--fast|--full] [--oracles] [--part NAME] SCRATCH_DIR [ALIEN]
-;;; Without --part this runs everything below in one process, exactly as `make test-media` always has. The five
-;;; parts (suites-a, suites-b, wasm-a, wasm-b, sdk) partition that same work -- no check moves or drops -- so a
-;;; parallel runner such as `make test-lib` can put each part in its own section and shard instead of timing the
-;;; whole media suite out as one section that shares a small machine with three other sections. A part runs at
-;;; most two suite children at once, because one Alien compile already uses several threads and up to about
-;;; 2 GiB, and it ends with MEDIA_PART_OK <name> in place of MEDIA_TESTS_OK.
-;;; Tiers: the fast tier is the default (-O2 and -O2 GC64K, 2,000 mutants per codec); --full or MEDIA_TIER=full (an
-;;; explicit --fast wins) adds -O1, -O1 GC64K, and AArch64 -O2 under qemu-aarch64, and runs the 100,000-mutant tier.
-;;; Each suite runs in its own child (in parallel, each with an isolated scratch directory) that compiles the suite per
-;;; mode and runs the binary under a per-process timeout (600 s for every build and run in the full tier; 60 s in the
-;;; fast tier, where each mutant suite's modes, builds included, also share one 60 s wall-clock deadline, the presubmit
-;;; budget of Section 7.3 for its codec) and memory cap, through the timeout executable resolved before any suite starts. A mode passes only with exit 0 and an exact
-;;; terminal record whose schema and values the runner validates (golden counts from the manifest; n, seed, ok + err,
-;;; the deterministic Huffman-limit cases, and a SHA-256 transcript for the mutant suites); every mode of a suite must
-;;; report the same per-input transcript digest as x86-64 -O2. Then the wasm32 build check (a known pool-free module
-;;; through the allowlist path, the allowlist, and each scored entry point for wasm32-wasi and wasm32-web, with and
-;;; without SIMD128, where only the known codec blocker counts as [BLOCKED]), chart freshness, the bench and classifier
-;;; self-tests, the results-validator negative cases, and the golden inventory. --oracles also runs the oracle job of
-;;; bench/media/run.aln against a prebuilt ALIEN_MEDIA_DEPS_DIR ([SKIP] without one; it never fetches or builds).
-;;; Any [SKIP] line on either stream of any child (suites, wasm32 probe builds, validators) makes the result
-;;; PASSED-WITH-SKIPS; the last line is MEDIA_TESTS_OK on success.
+;;; The suites-a, suites-b, wasm-a, wasm-b and sdk parts partition make test-media and end with
+;;; MEDIA_PART_OK <name>. Suite children use isolated scratch directories and time and memory caps.
+;;; Fast runs -O2 and -O2 GC64K with 2,000 mutants per codec. --full or MEDIA_TIER=full adds -O1,
+;;; -O1 GC64K and AArch64 -O2 under qemu-aarch64, with 100,000 mutants per codec. --fast overrides the environment.
+;;; A suite must exit 0, emit its exact terminal record, and match the x86-64 -O2 transcript in each mode.
+;;; The fast mutant modes share one 60 s deadline per codec, including builds.
+;;; The remaining checks cover wasm32 build and runtime parity, chart and extraction freshness,
+;;; SDK and validator self-tests, the golden inventory, and size caps. --oracles uses prebuilt
+;;; ALIEN_MEDIA_DEPS_DIR only and reports [SKIP] when unavailable.
+;;; A child [SKIP] makes the result PASSED-WITH-SKIPS. A successful full run ends with MEDIA_TESTS_OK.
 ;;; ALIEN defaults to build/alien and ALIEN_RUN to build/alien-run.
 
 (import codec_parity_driver :as dispatch)
@@ -69,6 +58,7 @@
         (list "tests/media/meta_test.aln" "MEDIA_META_OK")
         (list "tests/media/tile_test.aln" "MEDIA_TILE_OK")
         (list "tests/media/png_rows_test.aln" "MEDIA_PNG_ROWS_OK")
+        (list "tests/media/webp/webp_rows_test.aln" "MEDIA_WEBP_ROWS_OK")
         (list "tests/media/jpeg_thumb_test.aln" "MEDIA_JPEG_THUMB_OK")
         (list "tests/media/photo_thumbnail_test.aln" "MEDIA_PHOTO_THUMBNAIL_OK")
         (list "tests/media/gif_bmp_hardening_test.aln" "MEDIA_GIF_BMP_HARDENING_OK")
@@ -112,7 +102,7 @@
 
 ;; Test files this runner runs outside (suites), each in its own named check below: the core leaves, the
 ;; SDK build and JNI fault scripts, dispatch parity, Lean mutants, full-tier routing scale, and wasm32 parity. A new
-;; tests/media/*_test.aln file must join (suites) or this list, or the partition check fails.
+;; tests/media/**/*_test.aln file must join (suites) or this list, or the partition check fails.
 (def- suites-elsewhere () -> (list str)
   (list "tests/media/codec_parity_test.aln" "tests/media/core_leaf_s_test.aln" "tests/media/jni_fault_test.aln" "tests/media/media_lean_mutants_test.aln"
         "tests/media/routing_scale_test.aln" "tests/media/sdk_build_test.aln" "tests/media/wasm_parity_test.aln"))
@@ -133,21 +123,23 @@
 (def- suite-column ((ss (list (list str))) (k i64)) -> (list str)
   (if (null ss) nil (cons (nth k (car ss)) (suite-column (cdr ss) k))))
 
-;; "" when full paths make the suites plus (suites-elsewhere) exactly the tests/media/*_test.aln files on
+;; "" when full paths make the suites plus (suites-elsewhere) exactly the tests/media/**/*_test.aln files on
 ;; disk, with no duplicate across or within either list, unique markers and suites-a stems, and suites-a
 ;; and suites-b together cover the suites exactly. Comparing stems or a count would accept a suite
 ;; swapped into the elsewhere list or a path outside tests/media; a dropped or duplicated suite (two
 ;; children writing one binary), a duplicated marker or an unclassified new test file all fail here too,
 ;; before any compile starts.
-(def- suites-partition-problem () -> str (!fs-ro !exec)
+(def- suites-partition-problem () -> str (!fs-ro !exec !try)
   (let* ((ss (suites))
          (stems (suite-stems ss))
          (markers (suite-column ss 1))
          (paths (suite-column ss 0))
-         (disk (dir-files "tests/media" "_test.aln"))
+         (walk (tt/walk "tests/media"))
+         (disk (with-ext "tests/media" "_test.aln" (car walk) nil))
          (a (suite-stems (filter-suites ss "a" nil nil)))
          (b (suite-stems (filter-suites ss "b" nil nil))))
-    (cond ((not (unique-strs? stems)) "a suite appears twice in (suites)")
+    (cond ((not (null (cdr walk))) "could not walk tests/media completely")
+          ((not (unique-strs? stems)) "a suite appears twice in (suites)")
           ((not (unique-strs? markers)) "two suites share a success marker")
           ((not (unique-strs? (suites-a-stems))) "a suites-a stem repeats")
           ((not (strs-in? (suites-a-stems) stems)) "a suites-a stem names no suite")
@@ -316,14 +308,15 @@
            (equal marker "MEDIA_JPEG_ENC_OK") (equal marker "MEDIA_EXIF_OK")
            (equal marker "MEDIA_WEBP_VP8_ENC_OK") (equal marker "MEDIA_WEBP_ANIM_ENC_OK")
            (equal marker "MEDIA_META_OK") (equal marker "MEDIA_TILE_OK") (equal marker "MEDIA_PNG_ROWS_OK")
+           (equal marker "MEDIA_WEBP_ROWS_OK")
            (equal marker "MEDIA_JPEG_THUMB_OK") (equal marker "MEDIA_GIF_BMP_HARDENING_OK")
            (equal marker "MEDIA_WEBP_META_HARDENING_OK") (equal marker "MEDIA_SDK_CONTRACT_OK"))
        (if (fx= (length ws) 1) "" (cat "malformed " marker " record")))
       ((equal marker "MEDIA_PHOTO_THUMBNAIL_OK")
        (if (and (keys-exact? (cdr ws) (list "works" "total"))
-                (equal (field rec "works") "26") (equal (field rec "total") "38"))
+                (equal (field rec "works") "34") (equal (field rec "total") "38"))
          ""
-         "expected MEDIA_PHOTO_THUMBNAIL_OK works=26 total=38"))
+         "expected MEDIA_PHOTO_THUMBNAIL_OK works=34 total=38"))
       ((equal marker "MEDIA_WEBP_VP8_OK")
        (if (and (keys-exact? (cdr ws) (list "n" "transcript"))
                 (equal (field rec "n") (str (if full 100000 2000)))
@@ -671,8 +664,8 @@
         ((equal part "wasm-b")
          (or (equal rec "MEDIA_WASM_PART_OK wasm-b websdk=rt")
              (and (not req-rt) (equal rec "MEDIA_WASM_PART_OK wasm-b websdk=build-only"))))
-        (t (or (equal rec "MEDIA_WASM_PARITY_ALL_OK modules=50 cells=4 h4=1 websdk=rt neg=4")
-               (and (not req-rt) (equal rec "MEDIA_WASM_PARITY_ALL_OK modules=50 cells=4 h4=1 websdk=build-only neg=4"))))))
+        (t (or (equal rec "MEDIA_WASM_PARITY_ALL_OK modules=52 cells=4 h4=1 websdk=rt neg=4")
+               (and (not req-rt) (equal rec "MEDIA_WASM_PARITY_ALL_OK modules=52 cells=4 h4=1 websdk=build-only neg=4"))))))
 
 ;; Runs one selection of the Wave 5 Wasm32 promoted parity suite in its own scratch directory and validates
 ;; its exact terminal record. Returns (failures skips).

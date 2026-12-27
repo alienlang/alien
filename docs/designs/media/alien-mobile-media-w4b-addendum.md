@@ -14,7 +14,7 @@
   1. **Inflate token chaining (`lib/compressors_mods/deflate.aln`):** after 4A's 4-literal `strbuf-push-u32!` packing and secondary lookups in `inf-codes` (now [`sw-fast-inflate!`](../../../lib/compressors_mods/deflate.aln#L532) / `inf-huff-run`), every literal-then-match and every secondary literal (`e0 < 0`) recurses with a fresh `bytes-u56-at` load and entry guard despite 34 to 39 clean unread bits.
   2. **Whole-frame joined IDAT + filtered buffer on 12 MP PNG (`lib/image_mods/png.aln`, `lib/image_mods/png_zlib.aln`, `lib/image_mods/png_filter.aln`):** `photo12mp_rgb8` joins ~17.1 MiB of IDAT and inflates a 36.58 MiB filtered string before unfiltering row 0 (~53.7 MiB extra peak transient memory).
   3. **Per-row `strbuf` + `str` copy (`lib/image_mods/png_unfilter.aln`, `lib/image_mods/png_filter.aln`):** `decode-direct-str-rows` (now [`png-decode-direct-str`](../../../lib/image_mods/png_filter.aln#L258) / `decode-direct-u8-rows`) called [`unfilter-str-row`](../../../lib/image_mods/png_unfilter.aln#L97) per row, allocating a `strbuf`, a `str`, and copying via `u8-vec-copy-str` (73.16 MiB garbage on `photo12mp_rgb8`).
-  4. **VP8L (`lib/webp_mods/webp_pixels.aln`, `lib/webp_mods/webp_transform.aln`, `lib/webp_mods/webp_lossless.aln`):** cache hits reload `bytes-u56-at` per pixel, match exits via [`resume-after-leaf`](../../../lib/webp_mods/webp_pixels.aln#L633) re-lookup `g-tab`, `fill-match-i32` / `copy-match-nc` copy 1 pixel per iteration, as do transform/pack loops.
+  4. **VP8L (`lib/webp_mods/webp_pixels.aln`, `lib/webp_mods/webp_transform.aln`, `lib/webp_mods/webp_lossless.aln`):** cache hits reload `bytes-u56-at` per pixel, match exits via [`resume-after-leaf`](../../../lib/webp_mods/webp_pixels.aln#L663) re-lookup `g-tab`, `fill-match-i32` / `copy-match-nc` copy 1 pixel per iteration, as do transform/pack loops.
 
 ## 2. W4B-A: Flat-Path Chained Inflate Fast Loop (`lib/compressors_mods/deflate.aln`)
 
@@ -128,7 +128,7 @@
 
 ### 5.1 Multi-Token Pixel Loops, Match Handoff, and Bulk Copies (`lib/webp_mods/webp_pixels.aln`)
 
-- Wave 7 landed 2-pixel RGB literal and 2-token chaining (`kind == 2`), now in [`fast-tile-gen`](../../../lib/webp_mods/webp_pixels.aln#L585) / `fast-chan-prim`. 4B closes the rest of the entropy gap toward G3 Stage 2:
+- Wave 7 landed 2-pixel RGB literal and 2-token chaining (`kind == 2`), now in [`fast-tile-gen`](../../../lib/webp_mods/webp_pixels.aln#L615) / `fast-chan-prim`. 4B closes the rest of the entropy gap toward G3 Stage 2:
 - **Color-cache hit 2-token chaining with explicit tile-boundary guard** (`kind == 1`, folded `kind == 0`, and separately `kind == 2` with singleton R/B/A): when `sym0 >= 280` and `gn <= 10`, emit `v1` at `i` (RFC 9649 Section 3.6.2.3 reinsertion `cache[hash(v1)] = v1`), set `i1 = (fx+ i 1)`, and **require `(fx< i1 i-end)` BEFORE inspecting any 2nd token**.
   - Then `>= 49 - 10 = 39` clean bits remain in `wa = (fxshr w0 gn)`: decode a 2nd primary token (cache hit `<= 10` bits; for `kind in {0, 1}` an RGB literal `gn2 + rn2 + bn2 <= 30 <= 39`; for `kind == 2` a green literal `<= 10`) before reloading `bytes-u56-at`.
 - **Single-reload literal fast paths for `kind == 1` and `kind == 3`:** extend the 2-pixel `b1 <= 19` (`19 + 30 = 49`, guarded by `(fx< i1 i-end)`) chain to `kind == 1`; in `kind == 3` (already skipping mid-pixel reload when `u3 <= 34`), elide per-channel `fast-sym-inl` fallback checks on 4-channel root hits (`gn, rn, bn, an <= 10`).
@@ -139,7 +139,7 @@
 
 ### 5.2 Unrolled Inverse Transforms and RGBA Pack (`lib/webp_mods/webp_transform.aln`, `lib/webp_mods/webp_lossless.aln`)
 
-- **Predictor hot modes ([`undo-predict!`](../../../lib/webp_mods/webp_transform.aln#L141)):** unroll 2x/4x data-independent `pred-m0!`, `pred-m2!`, `pred-m3!`, `pred-m4!`, `pred-m8!`, `pred-m9!` and 2x pixel-serial `pred-m1!`, `pred-m5!`, `pred-m7!`, `pred-m11!`, `pred-m12!`, `pred-m13!` (later consolidated into R5 `i32-vec-vp8l-xform`), keeping sequential dependencies and the rightmost-column `TR = buf[y * w]` invariant.
+- **Predictor hot modes ([`undo-predict!`](../../../lib/webp_mods/webp_transform.aln#L143)):** unroll 2x/4x data-independent `pred-m0!`, `pred-m2!`, `pred-m3!`, `pred-m4!`, `pred-m8!`, `pred-m9!` and 2x pixel-serial `pred-m1!`, `pred-m5!`, `pred-m7!`, `pred-m11!`, `pred-m12!`, `pred-m13!` (later consolidated into R5 `i32-vec-vp8l-xform`), keeping sequential dependencies and the rightmost-column `TR = buf[y * w]` invariant.
 - **Cross-color & subtract-green (`color-row-tiles!`, `undo-color!`, `undo-green!`):** 2x unrolled `color-tile-run!` specialized for `g2r == 0` or `r2b == 0`, and 2x unrolled `undo-green!`. **RGBA pack (`rgba-u8!`, `rgba-green-u8!`, `rgba-pal-u8!`):** 2x unrolled `u8-vec-set-u32` + 1-pixel tail.
 - **Hard invariants preserved verbatim:** CVE-2023-4863 `8,388,608`-entry (`32 MiB`) aggregate LUT cap in [`read-tree`](../../../lib/webp_mods/webp_huffman.aln#L348) (`lib/webp_mods/webp_huffman.aln`) and `decode-pixels-owned` / `decode-pixels-lim`, `safe_end = bitinput-end - 128` 58-bit match / 60-bit literal reload safety, deferred single-owner `!i32-vec` allocation, 100% verbatim transcript parity across 100,000 VP8L mutants.
 

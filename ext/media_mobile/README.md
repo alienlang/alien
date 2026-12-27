@@ -13,14 +13,14 @@ With default limits, baseline JPEG gives 256 px and 512 px thumbnails in the
 12 MP and 48 MP tests for 4:2:0 with EXIF orientation, grouped 4:4:4
 (`1x2, 1x2, 1x2`), and grouped 4:2:2 (`2x2, 1x2, 1x2`). Ordinary baseline
 4:4:4 (`1x1, 1x1, 1x1`) works in the 12 MP control. Baseline 4:2:2 with
-`2x1, 1x1, 1x1` factors can also use scaled decoding. PNG files that are not
-interlaced are decoded row by row and work at both sizes. At phone sizes,
-progressive JPEG and lossy and lossless WebP can exceed the 16 MiB
-working-memory budget. HEIC is unsupported.
+`2x1, 1x1, 1x1` factors can also use scaled decoding. WebP files and PNG files
+that are not interlaced are decoded row by row and work at both sizes. At phone
+sizes, progressive JPEG can exceed the 16 MiB working-memory budget. HEIC is
+unsupported.
 
-The SDK reports `AMM_ERR_LIMIT_EXCEEDED` for all 12 rejections out of 38
-requests. Row-wise decoding of progressive JPEG and WebP is in progress under
-the same budgets. For now, try a full decode and resize the pixels.
+The SDK reports `AMM_ERR_LIMIT_EXCEEDED` for all four rejections out of 38
+requests. Row-wise decoding of progressive JPEG is in progress under the same
+budgets. For now, try a full decode and resize the pixels.
 
 - **C11 and Swift** use native full-decode defaults of 16,777,216 pixels and
   64 MiB. The 12 MP progressive JPEG fixture requires a higher `max_bytes`

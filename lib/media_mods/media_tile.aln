@@ -33,8 +33,10 @@
   (import jpeg_scan :as jscan)
   (import webp_huffman :as wh)
   (import webp_transform :as wtr)
+  (import webp_rows :as wr)
   (import webp_vp8_decode :as vp8d)
   (import webp_vp8_tile :as vp8t)
+  (import row_sample :as rs)
 
   ;; Header-only container probe descriptor (pure container facts; orientation 1..8, default 1).
   (struct MediaProbe
@@ -316,13 +318,20 @@
                               (probe-jpeg-loop data n end lim w h nf-fl (if (fx> r 0) r -1) (fx+ segs 1) rw2)))
                            (t (probe-jpeg-loop data n end lim w h nf-fl ori (fx+ segs 1) rw2)))))))))))))
 
-  ;; Unified VP8X chunk walker for both probe (region?=nil) and region decode (region?=t). Returns WebpChunk with kind in {'none, 'vp8, 'vp8l}, payload [start..end), and resolved EXIF orientation.
+  ;; Refusal of an animated file, for thumbnails or for regions, which take no ALPH plane either.
+  (def- still-only-err ((thumb? bool)) -> (res/Result WebpChunk str)
+    (err-r (if thumb? "tile: animated WebP has no thumbnail" "tile: VP8X+ALPH and animated WebP are unsupported in region mode")))
+
+  ;; Unified VP8X chunk walker for both probe (region?=nil) and region decode (region?=t). Returns WebpChunk with kind in
+  ;; {'none, 'vp8, 'vp8l}, payload [start..end), and resolved EXIF orientation. Region mode does not check the canvas size:
+  ;; there cw is 1 to accept one ALPH chunk right before VP8, or 2 for a thumbnail whose VP8X flags name no alpha, and ch is the
+  ;; position of the chunk seen, or 0.
   (def- webp-walk-vp8x ((data str) (riff-end i64) (pos i64) (cw i64) (ch i64) (anim bool) (region? bool)
                         (kind sym) (s0 i64) (e0 i64) (ori i64) (chunks i64) (rw i64)) -> (res/Result WebpChunk str)
     (cond
       ((fx>= pos riff-end)
        (if (and region? (eq kind 'none)) (err-r "tile: WebP VP8X missing image chunk")
-         (res/Ok (make-webpchunk kind s0 e0 (if (fx> ori 0) ori 1)))))
+         (res/Ok (make-webpchunk kind s0 e0 (if (fx> ori 0) ori 1) (if region? ch 0)))))
       ((fx>= chunks 65536) (err-r (if region? "tile: truncated WebP chunk" "tile: too many WebP chunks")))
       ((and (not region?) (fx< rw 8)) (err-r "tile: work budget exceeded"))
       ((fx> (fx+ pos 8) riff-end) (err-r "tile: truncated WebP chunk"))
@@ -331,8 +340,16 @@
            (cond
              ((or (fx< clen 0) (fx> nxt riff-end)) (err-r "tile: truncated WebP chunk"))
              ((fx= tag 1448097880) (err-r "tile: duplicate WebP VP8X chunk"))
-             ((and region? (or (fx= tag 1095520328) (fx= tag 1095649613) (fx= tag 1095650630)))
-              (err-r "tile: VP8X+ALPH and animated WebP are unsupported in region mode"))
+             ((and region? (or (and (fx= tag 1095520328) (fx= cw 0)) (fx= tag 1095649613) (fx= tag 1095650630)))
+              (still-only-err (fx> cw 0)))
+             ((and region? (if (fx= tag 1095520328) (or (fx= cw 2) (fx> ch 0) (not (eq kind 'none)) (fx= clen 0))
+                             ;; The chunk after ALPH must be VP8.
+                             (and (fx> ch 0) (eq kind 'none)
+                                  (not (and (fx= tag 1448097824)
+                                            (fx= pos (let ((n (le32 data (fx+ ch 4)))) (fx+ (fx+ ch 8) (fx+ n (fxand n 1))))))))))
+              (err-r "tile: invalid WebP ALPH chunk placement or flag"))
+             ((and region? (fx= tag 1095520328))
+              (webp-walk-vp8x data riff-end nxt cw pos anim t kind s0 e0 ori nc rw1))
              ((or (fx= tag 1448097824) (fx= tag 1448097868))
               (let ((is-vp8 (fx= tag 1448097824)))
                 (cond
@@ -1256,8 +1273,8 @@
 
   ;; WebP (VP8 lossy & VP8L lossless) bounded region decode
 
-  ;; Parsed WebP RIFF image chunk locator (rejects VP8X+ALPH and animated WebP for region decode).
-  (struct WebpChunk (kind sym) (start i64) (end i64) (ori i64))
+  ;; Parsed WebP RIFF image chunk locator; alph is the position of its ALPH chunk, or 0.
+  (struct WebpChunk (kind sym) (start i64) (end i64) (ori i64) (alph i64))
 
   ;; Validates that a VP8X canvas (cw x ch) matches the enclosed VP8 or VP8L chunk dimensions.
   (def- webp-check-vp8x-dims ((data str) (ck WebpChunk) (cw i64) (ch i64)) -> (res/Result WebpChunk str)
@@ -1275,8 +1292,9 @@
             ((and (fx= iw cw) (fx= ih ch)) (res/Ok ck))
             (t (err-r "tile: VP8X canvas dimension mismatch")))))))
 
-  ;; Locates the unique still VP8 or VP8L chunk inside a WebP RIFF container (rejecting ALPH, animation, and VP8X dim mismatch).
-  (def- webp-locate-still-chunk ((data str) (n i64)) -> (res/Result WebpChunk str)
+  ;; Locates the unique still VP8 or VP8L chunk inside a WebP RIFF container (rejecting animation, VP8X dim mismatch, and
+  ;; ALPH unless alph?).
+  (def- webp-locate-still-chunk ((data str) (n i64) (alph? bool)) -> (res/Result WebpChunk str)
     (if (fx< n 20)
       (err-r "tile: truncated WebP header")
       (let* ((rlen (le32 data 4))
@@ -1288,16 +1306,16 @@
                  (end (fx+ 20 clen)))
             (cond
               ((or (fx< clen 0) (fx> end riff-end)) (err-r "tile: truncated WebP chunk"))
-              ((fx= tag 1448097824) (res/Ok (make-webpchunk 'vp8 20 end 1)))
-              ((fx= tag 1448097868) (res/Ok (make-webpchunk 'vp8l 20 end 1)))
+              ((fx= tag 1448097824) (res/Ok (make-webpchunk 'vp8 20 end 1 0)))
+              ((fx= tag 1448097868) (res/Ok (make-webpchunk 'vp8l 20 end 1 0)))
               ((fx= tag 1448097880)
                (cond
                  ((or (not (fx= clen 10)) (not (fx= (fxand (byte data 20) 193) 0)) (not (fx= (le24 data 21) 0)))
                   (err-r "tile: invalid WebP VP8X header"))
                  ((not (fx= (fxand (byte data 20) 2) 0))
-                  (err-r "tile: VP8X+ALPH and animated WebP are unsupported in region mode"))
+                  (still-only-err alph?))
                  (t
-                  (let ((cr (webp-walk-vp8x data riff-end (fx+ 20 (fx+ clen (fxand clen 1))) 0 0 nil t 'none 0 0 0 1 0)))
+                  (let ((cr (webp-walk-vp8x data riff-end (fx+ 20 (fx+ clen (fxand clen 1))) (cond ((not alph?) 0) ((fx= (fxand (byte data 20) 16) 0) 2) (t 1)) 0 nil t 'none 0 0 0 1 0)))
                     (if (res/err-p cr) (re-err cr)
                       (webp-check-vp8x-dims data (ok-get cr) (fx+ 1 (le24 data 24)) (fx+ 1 (le24 data 27))))))))
               (t (err-r "tile: unsupported WebP chunk"))))))))
@@ -1451,7 +1469,7 @@
   ;; Dispatches WebP region decode (VP8 lossy or VP8L lossless; rejects VP8X+ALPH and animated WebP).
   (def- decode-webp-region ((data str) (n i64) (rx i64) (ry i64) (rw-px i64) (rh i64)
                             (lim TileLimits)) -> (res/Result mf/Frame str)
-    (let ((ckr (webp-locate-still-chunk data n)))
+    (let ((ckr (webp-locate-still-chunk data n nil)))
       (if (res/err-p ckr) (re-err ckr)
         (let ((ck (ok-get ckr)))
           (if (eq (webpchunk-kind ck) 'vp8)
@@ -1759,10 +1777,43 @@
                     ;; An error of this route names the limit that keeps the picture from it, which may be another one than in ad.
                     (t (thumb-png-rows data bud tw th ori (and auto-orient (fx> ori 1)) lim)))))))))))
 
-  ;; WebP (VP8 / VP8L) thumbnail route: composed working-memory + work admission + orient + ResizeBilinear.
+  ;; Decodes a WebP thumbnail from rows. Memory: three macroblock rows (lossy), or 4 bytes for each of the last 1,048,456 pixels,
+  ;; which a back-reference may name, plus the file's tile images and Huffman tables (lossless and lossless alpha); never the raster.
+  ;; Alpha comes first and leaves one byte per output pixel, so that its memory and that of the colours do not add up.
+  (def- thumb-webp-rows ((data str) (ck WebpChunk) (w i64) (h i64) (tw i64) (th i64) (turn bool) (lim TileLimits)) -> (res/Result ThumbResult str)
+    (let* ((s0 (webpchunk-start ck)) (e0 (webpchunk-end ck)) (ap (webpchunk-alph ck)) (ori (webpchunk-ori ck)) (is-vp8 (eq (webpchunk-kind ck) 'vp8))
+           (px (fx* w h)) (out (fxshl (fx* tw th) 2)) (a0 (fx+ ap 8)) (a1 (if (fx> ap 0) (fx+ a0 (le32 data (fx+ ap 4))) 0))
+           ;; Output with alpha, taps, headers; then the words that are left for the tables of a lossless stream.
+           (mem (fx- (tilelimits-max-working-bytes lim) (fx+ (fx+ 65536 (if (fx> ap 0) (fx* 5 (fx* tw th)) out)) (fxshl (fx+ tw th) 5))))
+           (words (fx- (fxshr mem 2) (wr/vp8l-row-words w h)))
+           ;; Units per pixel: 4 for lossy colours, which also pay 8 per byte, 8 for lossless ones, 4 for alpha.
+           (work (fx- (tilelimits-max-work lim) (fx+ (fx+ (fxshl out 4) (if is-vp8 (fx+ (fxshl px 2) (fxshl (fx- e0 s0) 3)) (fxshl px 3))) (if (fx> ap 0) (fxshl px 2) 0))))
+           (pl (rs/row-sample-plan w h tw th (if turn ori 1) 0 (if is-vp8 3 4))))
+      (cond
+        ((or (fx< mem (if is-vp8 (fx* 1536 (fxshr (fx+ w 15) 4)) 0)) (and (or (not is-vp8) (and (fx> ap 0) (fx= (fxand (byte data a0) 3) 1))) (fx< words 0)))
+         (err-r "tile: working memory budget exceeded"))
+        ((fx< work 0) (err-r "tile: work budget exceeded"))
+        (t (let* ((wd (imin words 8388608))
+                  (r (cond
+                       ((not is-vp8)
+                        (wr/vp8l-rows-thumb (wh/make-bitinput data (fxshl e0 3)) (fxshl (fx+ s0 5) 3) w h -1 pl wd work))
+                       ((fx= ap 0) (vp8d/vp8-rows-thumb data s0 e0 pl (u8-vec-make 0 0)))
+                       (t (match (wr/alph-rows-thumb data a0 a1 w h (rs/row-sample-plan w h tw th (if turn ori 1) 3 4) wd work)
+                            ((res/Err e) (err-r e))
+                            ((res/Ok al) (vp8d/vp8-rows-thumb data s0 e0 pl al)))))))
+             (match r
+               ((res/Err e) (err-r (cond ((string-eq-at e 0 "webp: Huffman tables exceed") "tile: working memory budget exceeded")
+                                         ((string-eq-at e 0 "webp: animation work limit") "tile: work budget exceeded")
+                                         (t e))))
+               ((res/Ok buf)
+                (let ((fr (mf/frame-make-packed tw th 'rgba8 buf (mf/frame-limits tw th (fx* tw th) out))))
+                  (if (res/err-p fr) (re-err fr) (res/Ok (make-thumbresult (ok-get fr) ori turn)))))))))))
+
+  ;; WebP (VP8 / VP8L) thumbnail route: composed working-memory + work admission + orient + ResizeBilinear, or from rows when
+  ;; the raster does not fit or has an ALPH plane.
   (def- thumb-webp ((data str) (n i64) (max-w i64) (max-h i64) (auto-orient bool)
                     (lim TileLimits)) -> (res/Result ThumbResult str)
-    (let ((ckr (webp-locate-still-chunk data n)))
+    (let ((ckr (webp-locate-still-chunk data n t)))
       (if (res/err-p ckr) (re-err ckr)
         (let* ((ck (ok-get ckr)) (is-vp8 (eq (webpchunk-kind ck) 'vp8))
                (s0 (webpchunk-start ck)) (e0 (webpchunk-end ck)) (ori (webpchunk-ori ck))
@@ -1791,9 +1842,10 @@
                  (cond
                    ((not (mtg/roi-admit? tw th 4 (tilelimits-max-roi-pixels lim) (tilelimits-max-roi-bytes lim)))
                     (err-r "tile: thumbnail exceeds pixel or byte limit"))
-                   ((not dec-ok) (err-r "tile: working memory budget exceeded"))
-                   (t (let ((ad (thumb-admit-composed dw dh tw th 4 (fx+ dec-wb ori-c) (fx+ dec-wrk ori-c) mwrk lim)))
-                        (if (res/err-p ad) (re-err ad)
+                   (t (let ((ad (if (and dec-ok (fx= (webpchunk-alph ck) 0))
+                                  (thumb-admit-composed dw dh tw th 4 (fx+ dec-wb ori-c) (fx+ dec-wrk ori-c) mwrk lim)
+                                  (err-r "tile: working memory budget exceeded"))))
+                        (if (res/err-p ad) (thumb-webp-rows data ck w h tw th (and auto-orient (fx> ori 1)) lim)
                           (let* ((rlim (make-tilelimits (tilelimits-max-input-bytes lim) (tilelimits-max-img-w lim)
                                                         (tilelimits-max-img-h lim) (fx* w h) dec-out mwb mwrk
                                                         (tilelimits-validate-tail lim)))

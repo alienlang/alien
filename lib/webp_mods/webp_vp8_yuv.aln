@@ -2,7 +2,7 @@
 
 (module webp_vp8_yuv
   (export vp8-yuv-to-rgba vp8-yuv-to-rgba-nearest
-          vp8-pack-uv-scr! vp8-save-prev-uv! vp8-emit-s3-rows!)
+          vp8-pack-uv-scr! vp8-save-prev-uv! vp8-emit-s3-rows! vp8-row-uv! vp8-row-rgba!)
 
   ;; ---------------------------------------------------------------------------
   ;; R5 SIMD bit-exact VP8YuvToRgb_C + fancy and nearest chroma upsampling kernels
@@ -104,4 +104,17 @@
            (hn (if has-next 65536 0))
            (nf (if fancy 0 262144))
            (meta (fxor slot-idx (fxor (fxshl rend 8) (fxor hn (fxor ht (fxor nf (fxshl y-st 24))))))))
-      (u8-vec-png-unfilter-row 10 15 rgba (fxshl (fx* (fxshl my-out 4) w) 2) y-buf meta uv-scr uv-st w))))
+      (u8-vec-png-unfilter-row 10 15 rgba (fxshl (fx* (fxshl my-out 4) w) 2) y-buf meta uv-scr uv-st w)))
+
+  ;; Copies the chroma rows that fancy upsampling of luma row y of an image of height h reads from pl to uvb at o: the nearer and the
+  ;; farther row of U, then of V, cw = ceil(w/2) bytes each. Chroma row 0 starts at u0 and v0 of pl (negative when pl lacks it).
+  (def vp8-row-uv! ((uvb !u8-vec) (o i64) (pl &u8-vec) (u0 i64) (v0 i64) (uv-st i64) (w i64) (h i64) (y i64)) -> !u8-vec
+    (let* ((cw (fxshr (fx+ w 1) 1)) (cy (fxshr y 1)) (far (if (fx= (fxand y 1) 0) (fx- cy 1) (fx+ cy 1)))
+           (ny (if (or (fx< far 0) (fx>= far (fxshr (fx+ h 1) 1))) cy far)) (a (fx* cy uv-st)) (b (fx* ny uv-st))
+           ((c1 !u8-vec) (u8-vec-copy uvb o pl (fx+ u0 a) cw)) ((c2 !u8-vec) (u8-vec-copy c1 (fx+ o cw) pl (fx+ u0 b) cw))
+           ((c3 !u8-vec) (u8-vec-copy c2 (fx+ o (fx* 2 cw)) pl (fx+ v0 a) cw)))
+      (u8-vec-copy c3 (fx+ o (fx* 3 cw)) pl (fx+ v0 b) cw)))
+
+  ;; Converts one luma row at yo of pl with the chroma rows of vp8-row-uv! to w opaque RGBA words at ro of out.
+  (def vp8-row-rgba! ((out !u8-vec) (ro i64) (pl &u8-vec) (yo i64) (uvb &u8-vec) (o i64) (w i64)) -> !u8-vec
+    (u8-vec-png-unfilter-row 10 5 out ro pl yo uvb o w)))

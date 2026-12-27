@@ -7,7 +7,9 @@
           decode-transforms decode-transforms-for-rgba decode-transforms-for-rgba-lim
           decode-transforms-u8-lim decode-transforms-u8-budget decode-transforms-u8-hw decode-alph-u8-hw
           decode-transforms-for-rgba-budget bundle-bits
-          vp8l-pack-rgba vp8l-pack-rgba-u8 alph-unfilter!)
+          vp8l-pack-rgba vp8l-pack-rgba-u8 alph-unfilter!
+          Transform TrList trlist-bit trlist-w trlist-trs trlist-rem-lut trlist-rem-work
+          vp8l-read-transforms vp8l-pred-depth vp8l-drop-transforms vp8l-undo-row!)
   (import result :as res)
   (import webp_lossless_geom :as wlg)
   (import webp_huffman :as h)
@@ -264,6 +266,7 @@
     (if bud (fxor (i32-vec-ref v (fx- n 2)) (fxshl (i32-vec-ref v (fx- n 1)) 31)) rw))
 
   ;; Unified VP8L transform header list decoder shared by both i32 and R5 u8 decoders (10 register params: sb=(seen<<1)|bud).
+  ;; With bit 32 of sb, rem-lut is a budget of 4-byte words, which also pays for the tile images.
   (def- read-transforms-list ((in h/BitInput) (bit0 i64) (w i64) (height i64) (sb i64) (trs (list Transform))
                               (limit i64) (max-pixels i64) (rem-lut i64) (rem-work i64)) -> (res/Result TrList str)
     (let* ((flag (h/read-bits in bit0 1)) (q (fx+ bit0 1))
@@ -298,7 +301,8 @@
                 (if (fx< v 0)
                   (res/Err "webp: truncated spatial transform")
                   (let* ((shift (fx+ v 2)) (sw (wlg/vp8l-subsample-size w shift)) (sh (wlg/vp8l-subsample-size height shift))
-                         (spix (sub-pix in (fx+ adv 3) sw sh limit max-pixels rem-lut rem-work bud))
+                         (spix (sub-pix in (fx+ adv 3) sw sh limit max-pixels
+                                        (if (fx= (fxand sb 32) 0) rem-lut (fx- rem-lut (fx+ (fx* sw sh) 2053))) rem-work bud))
                          (slen (i32-vec-len spix)) (sst (i32-vec-ref spix (fx- slen ts))))
                     (cond
                       ((fx< sst 0) (res/Err (p/code-err-msg sst)))
@@ -837,4 +841,47 @@
         ((fx> (i32-vec-len pal) 0)
          (rgba-pal-u8! src (swizzle-pal-rgba pal 0 (i32-vec-make 256 0)) 0 npx (u8-vec-make nbytes 0)))
         ((rgbaready-defer-green rd) (rgba-green-u8! src 0 npx (u8-vec-make nbytes 0)))
-        (t (rgba-u8! src 0 npx (u8-vec-make nbytes 0)))))))
+        (t (rgba-u8! src 0 npx (u8-vec-make nbytes 0))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Inverse transforms of single rows (webp_rows)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Reads the transform list of a w x h image at bit0; mem words of 4 bytes pay for tile images and Huffman tables.
+  (def vp8l-read-transforms ((in h/BitInput) (bit0 i64) (w i64) (h i64) (mem i64) (work i64)) -> (res/Result TrList str)
+    (read-transforms-list in bit0 w h 33 nil 4096 33554432 mem work))
+
+  ;; Expands a row of bundled palette indices in place, from the right: pixel x reads word x >> wb, which is not behind it.
+  (def- unbundle-row! ((buf !i32-vec) (tab i32-vec) (base i64) (wb i64) (x i64)) -> !i32-vec
+    (if (fx< x 0) buf
+      (let* ((bpp (fxshr 8 wb)) (g (fxand (fxshr (i32-vec-ref buf (fx+ base (fxshr x wb))) 8) 255))
+             (k (fxand (fxshr g (fx* (fxand x (fx- (fxshl 1 wb) 1)) bpp)) (fx- (fxshl 1 bpp) 1))))
+        (unbundle-row! (i32-vec-set buf (fx+ base x) (i32-vec-ref tab k)) tab base wb (fx- x 1)))))
+
+  ;; Undoes the predictor on row y at base, right behind the w finished words of the row above.
+  (def- unpredict-row! ((buf !i32-vec) (tab i32-vec) (trow i64) (base i64) (w i64) (shift i64) (tw i64) (y i64)) -> !i32-vec
+    (let* ((p0 (add-argb-s32 (i32-vec-ref buf base) (if (fx= y 0) -16777216 (i32-vec-ref buf (fx- base w)))))
+           ((b0 !i32-vec) (i32-vec-set buf base p0)))
+      (cond ((fx= w 1) b0) ((fx= y 0) (pred-m1! b0 (fx+ base 1) (fx+ base w) p0))
+            (t (pred-row-tiles! b0 tab trow base w shift 0 tw)))))
+
+  ;; Undoes the first k of the transforms trs on row y at base.
+  (def vp8l-undo-row! ((buf !i32-vec) (trs (list Transform)) (k i64) (y i64) (base i64)) -> !i32-vec
+    (if (or (null trs) (fx<= k 0)) buf
+      (let* ((tr (car trs)) (w (transform-width tr)) (shift (transform-shift tr)) (tab (transform-aux tr)) (kind (transform-kind tr))
+             (tw (p/ceil-shift w shift)) (trow (fx* (fxshr y shift) tw)) (end (fx+ base w)))
+        (vp8l-undo-row! (cond
+                          ((fx= kind 0) (unpredict-row! buf tab trow base w shift tw y))
+                          ((fx= kind 1) (color-row-tiles! buf tab trow base end (fxshl 1 shift)))
+                          ((fx= kind 2) (undo-green! buf base end))
+                          ((fx= shift 0) (unbundle-in-place! buf tab base end))
+                          (t (unbundle-row! buf tab base shift (fx- w 1))))
+                        (cdr trs) (fx- k 1) y base))))
+
+  ;; Transforms up to the predictor, which every row needs: (count . width of the predictor's rows), or (0 . 0) without one.
+  (def vp8l-pred-depth ((trs (list Transform)) (i i64)) -> (pair i64 i64)
+    (cond ((null trs) (cons 0 0)) ((fx= (transform-kind (car trs)) 0) (cons i (transform-width (car trs)))) (t (vp8l-pred-depth (cdr trs) (fx+ i 1)))))
+
+  ;; The transforms behind the first k.
+  (def vp8l-drop-transforms ((trs (list Transform)) (k i64)) -> (list Transform)
+    (if (fx<= k 0) trs (vp8l-drop-transforms (cdr trs) (fx- k 1)))))
