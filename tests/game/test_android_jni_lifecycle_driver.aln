@@ -1,17 +1,19 @@
 ;;; tests/game/test_android_jni_lifecycle_driver.aln -- Pure-Alien full-lifecycle & value-level test driver
 ;;; exercising Android JNI (alien_game_jni.c), GLES3 host (alien_game_gles3.c), and freestanding
 ;;; Typed Alien-S AGDL v1 validator/scanner/tessellator/FM-SFX (ext/game/native/ag_agdl_s.aln).
+;;; This driver also supplies the mock JNI function table (ffi-callback) and the game C-ABI fixture
+;;; (export-c), following tests/media/jni_fault_driver.aln. The only C left in the harness is the
+;;; fixture state slot and alien_lib_init, a lifecycle symbol the compiler reserves.
 ;;; Compiled with `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io`.
 
 (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
 (extern-c c-sin "sin" ((x f64)) -> f64)
-(extern-c c-jni-env "jni_mock_env" () -> c-ptr)
-(extern-c c-jni-free-all "jni_mock_free_all" () -> void)
-(extern-c c-arr-len "jni_arr_len" ((a c-ptr)) -> i32)
-(extern-c c-arr-data "jni_arr_data" ((a c-ptr)) -> c-ptr)
-(extern-c c-stub-get "jni_stub_get" ((f i32)) -> i32)
-(extern-c c-stub-large "jni_stub_set_large" ((on i32)) -> void)
+(extern-c c-state "jni_test_state" () -> c-ptr)
+(extern-c fix-init "ag_fixture_init_s" ((seed i64) (vw i64) (vh i64)) -> i64)
+(extern-c fix-step "ag_fixture_step_s" ((st c-ptr) (sz i64) (il i64) (ol i64) (dt i64)) -> i64)
+(extern-c fix-render "ag_fixture_render_s" ((st c-ptr) (sz i64) (out c-ptr) (cap i64)) -> i64)
 
 (extern-c c-parse-agdl "ag_gles3_parse_agdl" ((ren c-ptr) (dl c-ptr) (n u32)) -> i32)
 (extern-c c-agdl-scan-sfx "ag_agdl_scan_sfx" ((dl c-ptr) (n i64)) -> i64)
@@ -32,6 +34,140 @@
 (extern-c jni-sfx "Java_org_alienlang_games_AlienGameBridge_nativeSynthSfxPcm"
           ((env c-ptr) (cls c-ptr) (id i32) (sr i32) (pcm c-ptr)) -> void)
 
+;; Mock JNIEnv block (352 bytes): +0 function table, +8 live NewByteArray count, +16 pending
+;; exception, +24 recorded faults, the 7-entry table at +32, and 32 allocation pointers at +96.
+(def- wd ((p int) (o i64)) -> i64 !ffi (ffi-read-i64-fx p o))
+
+;; Writes one 64-bit word of a mock or fixture block.
+(def- wd! ((p int) (o i64) (v i64)) -> i64 !ffi (progn (ffi-write-i64 p o v) v))
+
+;; Records one fault at offset o. A callback cannot abort the way a C assert can, because the
+;; trampoline would turn that into a sentinel, so main checks the fault count instead.
+(def- bump! ((p int) (o i64)) -> i64 !ffi (wd! p o (fx+ (wd p o) 1)))
+
+;; Length of the 16-byte mock array at a (int32 at +0, data at +8), or 0 for null.
+(def- arr-len ((a int)) -> i64 !ffi (if (= a 0) 0 (ffi-read-i32 a 0)))
+
+;; Data pointer of the mock array at a, or null for null.
+(def- arr-data ((a int)) -> int !ffi (if (= a 0) 0 (ffi-read-ptr a 8)))
+
+;; Copies l elements of unit bytes between a mock array and buf through libc memcpy, so
+;; AddressSanitizer sees both ends and catches undersized engine buffers. Anything outside
+;; the array, and any null buffer, records a fault and copies nothing.
+(def- mock-copy ((env int) (a int) (s i64) (l i64) (buf int) (unit i64) (to-buf bool)) -> i64 !ffi
+  (if (and (not (= a 0)) (not (= buf 0)) (not (= (arr-data a) 0))
+           (fx>= s 0) (fx>= l 0) (fx<= (fx+ s l) (arr-len a)))
+    (let ((span (ffi-ptr-add (arr-data a) (fx* s unit))) (n (fx* l unit)))
+      (if (fx> n 0)
+        (progn (if to-buf (c-memcpy buf span n) (c-memcpy span buf n)) n)
+        0))
+    (bump! env 24)))
+
+;; JNI table entries, in the order tests/game/mock_jni/jni.h declares them.
+(def mock-get-array-length ((env int) (a int)) -> i64 !ffi (progn env (arr-len a)))
+
+;; Copies bytes out of a mock array.
+(def mock-get-byte-region ((env int) (a int) (s i64) (l i64) (buf int)) -> i64 !ffi
+  (mock-copy env a s l buf 1 t))
+
+;; Copies bytes into a mock array.
+(def mock-set-byte-region ((env int) (a int) (s i64) (l i64) (buf int)) -> i64 !ffi
+  (mock-copy env a s l buf 1 nil))
+
+;; Copies 16-bit elements into a mock array.
+(def mock-set-short-region ((env int) (a int) (s i64) (l i64) (buf int)) -> i64 !ffi
+  (mock-copy env a s l buf 2 nil))
+
+;; Allocates a tracked zeroed byte array of l bytes, or records a fault for a negative length
+;; or past 32 live arrays.
+(def mock-new-byte-array ((env int) (l i64)) -> int !ffi
+  (if (or (fx< l 0) (fx>= (wd env 8) 32))
+    (progn (bump! env 24) 0)
+    (let ((a (c-calloc 1 16)))
+      (if (= a 0)
+        (progn (bump! env 24) 0)
+        (let ((data (c-calloc (if (fx> l 0) l 1) 1)))
+          (if (= data 0)
+            (progn (c-free a) (bump! env 24) 0)
+            (progn
+              (ffi-write-i32 a 0 l)
+              (ffi-write-ptr a 8 data)
+              (ffi-write-ptr env (fx+ 96 (fx* 8 (wd env 8))) a)
+              (bump! env 8)
+              a)))))))
+
+;; Reports whether an exception is pending. Returning bool keeps any nonzero
+;; flag true where the header declares jboolean.
+(def mock-exception-check ((env int)) -> bool !ffi (not (fx= (wd env 16) 0)))
+
+;; Clears the mock pending-exception flag.
+(def mock-exception-clear ((env int)) -> i64 !ffi (wd! env 16 0))
+
+;; Builds a zeroed JNIEnv block whose table holds the mock callbacks, or null on allocation failure.
+(def- mk-env () -> int !ffi
+  (let ((env (c-calloc 1 352)))
+    (if (= env 0)
+      0
+      (let ((v (ffi-ptr-add env 32)))
+        (ffi-write-ptr env 0 v)
+        (ffi-write-ptr v 0 (ffi-callback mock-get-array-length ((e c-ptr) (a c-ptr)) -> i32))
+        (ffi-write-ptr v 8 (ffi-callback mock-get-byte-region
+                             ((e c-ptr) (a c-ptr) (s i32) (l i32) (b c-ptr)) -> void))
+        (ffi-write-ptr v 16 (ffi-callback mock-set-byte-region
+                              ((e c-ptr) (a c-ptr) (s i32) (l i32) (b c-ptr)) -> void))
+        (ffi-write-ptr v 24 (ffi-callback mock-set-short-region
+                              ((e c-ptr) (a c-ptr) (s i32) (l i32) (b c-ptr)) -> void))
+        (ffi-write-ptr v 32 (ffi-callback mock-new-byte-array ((e c-ptr) (l i32)) -> c-ptr))
+        (ffi-write-ptr v 40 (ffi-callback mock-exception-check ((e c-ptr)) -> bool))
+        (ffi-write-ptr v 48 (ffi-callback mock-exception-clear ((e c-ptr)) -> void))
+        env))))
+
+;; Frees every tracked NewByteArray result from slot i on, then resets the live count.
+(def- free-allocs ((env int) (i i64)) -> i64 !ffi
+  (if (fx>= i (wd env 8))
+    (wd! env 8 0)
+    (let ((a (ffi-read-ptr env (fx+ 96 (fx* 8 i)))))
+      (c-free (arr-data a))
+      (c-free a)
+      (free-allocs env (fx+ i 1)))))
+
+;; Fixture state words: booted +0, steps +8, overrides +16, render mode +24, last needed +32,
+;; recorded faults +40. Reads booted for f=0, overrides for f=1, and steps otherwise.
+(def- stub-get ((f i64)) -> i64 !ffi
+  (wd (c-state) (cond ((fx= f 0) 0) ((fx= f 1) 16) (t 8))))
+
+;; Selects the fixture render mode: 0 ordinary, 1 past 8 KiB, 2 mismatched total.
+(def- stub-large ((on i64)) -> i64 !ffi (wd! (c-state) 24 on))
+
+;; Game C-ABI fixture that alien_game_jni.c calls. The Typed Alien-S fixture leaf owns the AGDL
+;; bytes and the state transitions, so these entries only adapt pointers and widths.
+(def stub-abi-version () -> i64 1)
+
+;; Validates the boot arguments through the fixture leaf.
+(def stub-init ((seed i64) (vw i64) (vh i64)) -> i64 !ffi (fix-init seed vw vh))
+
+;; Advances the fixture, passing length zero for a null input or override.
+(def stub-step ((ib int) (il i64) (ob int) (ol i64) (dt i64)) -> i64 !ffi
+  (fix-step (c-state) 40 (if (= ib 0) 0 il) (if (= ob 0) 0 ol) dt))
+
+;; Returns the byte count the last render needed.
+(def stub-last-needed () -> i64 !ffi (wd (c-state) 32))
+
+;; Renders through the fixture leaf, and records a fault when the result is not the exact byte
+;; count or AG_ERR_BUF_TOO_SMALL (-6) for a null or short buffer.
+(def stub-render ((out int) (cap i64)) -> i64 !ffi
+  (let* ((st (c-state))
+         (wrote (fix-render st 40 out (if (and (not (= out 0)) (fx> cap 0)) cap 0)))
+         (want (if (or (fx< cap (wd st 32)) (= out 0)) -6 (wd st 32))))
+    (if (fx= wrote want) nil (bump! st 40))
+    wrote))
+
+(export-c "ag_abi_version" stub-abi-version () -> i32)
+(export-c "ag_init" stub-init ((seed i32) (vw i32) (vh i32)) -> i32)
+(export-c "ag_step" stub-step ((ib c-ptr) (il i32) (ob c-ptr) (ol i32) (dt i32)) -> i32)
+(export-c "ag_last_needed" stub-last-needed () -> i32)
+(export-c "ag_render" stub-render ((out c-ptr) (cap i32)) -> i32)
+
 (def- chk ((ok bool) (msg str)) -> i64 !io
   (if ok 0 (progn (print-err (cat "[FAIL] test_android_jni_lifecycle: " msg)) 1)))
 
@@ -41,6 +177,68 @@
     0
     (let ((a (c-calloc 1 16)))
       (if (= a 0) 0 (progn (ffi-write-i32 a 0 n) (ffi-write-ptr a 8 buf) a)))))
+
+;; Allocates tracked byte arrays until the mock holds n of them, stopping at the first failure.
+(def- fill-allocs ((env int) (n i64)) -> i64 !ffi
+  (if (or (fx>= (wd env 8) n) (= (mock-new-byte-array env 1) 0)) 0 (fill-allocs env n)))
+
+;; Checks the mock itself on a throwaway JNIEnv: exact copies at an offset, a fault for each of
+;; six bad ranges with nothing copied, short elements, the 32-array cap, and the exception flag.
+(def- verify-mock-jni () -> i64 (!io !ffi)
+  (let* ((env (mk-env))
+         (raw (c-calloc 8 1)) (arr (mk-mock-arr 8 raw))
+         (sraw (c-calloc 4 2)) (sarr (mk-mock-arr 4 sraw))
+         (buf (c-calloc 16 1))
+         (out (c-calloc 192 1)))
+    (if (or (= env 0) (= arr 0) (= sarr 0) (= buf 0) (= out 0))
+      (progn
+        (c-free out) (c-free buf) (c-free sarr) (c-free sraw) (c-free arr) (c-free raw) (c-free env)
+        (chk (fx= 1 0) "mock JNI alloc"))
+      (let* ((_ (ffi-write-u8 raw 2 11)) (_ (ffi-write-u8 raw 4 13)) (_ (ffi-write-u8 buf 3 99))
+             (_ (mock-get-byte-region env arr 2 3 buf))
+             (copied (and (fx= (ffi-read-u8 buf 0) 11) (fx= (ffi-read-u8 buf 2) 13) (fx= (ffi-read-u8 buf 3) 99)))
+             (_ (mock-get-byte-region env arr 0 9 buf))
+             (_ (mock-get-byte-region env arr -1 1 buf))
+             (_ (mock-get-byte-region env arr 0 -1 buf))
+             (_ (mock-get-byte-region env 0 0 1 buf))
+             (_ (mock-get-byte-region env arr 0 1 0))
+             (_ (mock-set-byte-region env arr 8 1 buf))
+             (bad-ranges (and (fx= (wd env 24) 6) (fx= (ffi-read-u8 buf 0) 11) (fx= (ffi-read-u8 raw 2) 11)))
+             (_ (ffi-write-u16 buf 0 513)) (_ (ffi-write-u16 buf 2 1027))
+             (_ (mock-set-short-region env sarr 1 2 buf))
+             (shorts (and (fx= (ffi-read-u16 sraw 2) 513) (fx= (ffi-read-u16 sraw 4) 1027) (fx= (ffi-read-u16 sraw 0) 0)))
+             (empty (mock-new-byte-array env 0))
+             (_ (fill-allocs env 32))
+             (past-cap (mock-new-byte-array env 1))
+             (neg-len (mock-new-byte-array env -1))
+             (_ (wd! env 16 256))
+             (raised (mock-exception-check env))
+             (_ (mock-exception-clear env))
+             (render-ok (and (fx= (stub-render 0 192) -6) (fx= (stub-render out 191) -6)
+                             (fx= (stub-render out -1) -6) (fx= (stub-render out 192) 192)
+                             (fx= (stub-last-needed) 192) (fx= (wd (c-state) 40) 0)))
+             (ok (and copied render-ok bad-ranges shorts (fx= (mock-get-array-length env 0) 0)
+                      (fx= (mock-get-array-length env arr) 8)
+                      (not (= empty 0)) (fx= (arr-len empty) 0) (not (= (arr-data empty) 0))
+                      (= past-cap 0) (= neg-len 0) (fx= (wd env 24) 8)
+                      raised (not (mock-exception-check env))
+                      (not (= (ffi-read-ptr env 0) 0)))))
+        (free-allocs env 0)
+        (c-free out) (c-free buf) (c-free sarr) (c-free sraw) (c-free arr) (c-free raw) (c-free env)
+        (chk ok "mock JNI copies, ranges, cap, exception flag")))))
+
+;; Touches the last byte of the renderer and of its 3 x 49152 x 28-byte vertex buffer through
+;; libc memcpy. The Typed Alien-S leaf writes those vertices and this driver reads them back, so
+;; a plain foreign read would leave an undersized allocation invisible to AddressSanitizer.
+(def- verify-renderer-bounds ((glh int)) -> i64 (!io !ffi)
+  (let ((buf (c-calloc 1 1)) (vp (ffi-read-ptr glh 56)))
+    (if (or (= buf 0) (= vp 0))
+      (progn (c-free buf) (chk (fx= 1 0) "renderer bounds alloc"))
+      (progn
+        (c-memcpy buf (ffi-ptr-add glh 63) 1)
+        (c-memcpy buf (ffi-ptr-add vp 4128767) 1)
+        (c-free buf)
+        (chk t "renderer bounds")))))
 
 ;; Write an AGDL v1 40-byte header into zeroed buffer b.
 (def- wr-hdr ((b int) (cc i64) (tot i64) (vw i64) (vh i64)) -> i64 !ffi
@@ -257,29 +455,31 @@
 ;; Entry point verifying all 7 JNI symbols, Typed Alien-S AGDL leaves, >8KiB retry, corrupt reject, and R2 value checks.
 (def main () -> i64 (!io !ffi)
   (let* ((nilp (ffi-null-ptr))
-         (env (c-jni-env))
+         (env (mk-env))
          (agin-raw (c-calloc 64 1)) (agin (mk-mock-arr 64 agin-raw))
          (agov-raw (c-calloc 32 1)) (agov (mk-mock-arr 32 agov-raw))
          (bad-raw (c-calloc 40 1)) (bad (mk-mock-arr 40 bad-raw))
          (badv-raw (c-calloc 40 1)) (badv (mk-mock-arr 40 badv-raw))
          (trunc-raw (c-calloc 16 1)) (trunc (mk-mock-arr 16 trunc-raw))
          (pcm-raw (c-calloc 512 2)) (pcm (mk-mock-arr 512 pcm-raw))
-         (alloc-ok (and (not (= agin 0)) (not (= agov 0)) (not (= bad 0))
+         (alloc-ok (and (not (= env 0)) (not (= agin 0)) (not (= agov 0)) (not (= bad 0))
                         (not (= badv 0)) (not (= trunc 0)) (not (= pcm 0)))))
     (if (not alloc-ok)
       (progn
         (c-free pcm) (c-free pcm-raw) (c-free trunc) (c-free trunc-raw)
         (c-free badv) (c-free badv-raw) (c-free bad) (c-free bad-raw)
-        (c-free agov) (c-free agov-raw) (c-free agin) (c-free agin-raw)
+        (c-free agov) (c-free agov-raw) (c-free agin) (c-free agin-raw) (c-free env)
         (chk (fx= 1 0) "fixture alloc"))
-      (let* ((e1 (chk (and (fx= (jni-boot nilp nilp 1337 360 560) -1)
+      (let* ((e0 (verify-mock-jni))
+             (e1 (chk (and (fx= (jni-boot nilp nilp 1337 360 560) -1)
                            (fx= (jni-boot env nilp 1337 360 560) 0)
-                           (fx= (c-stub-get 0) 1)) "nativeBoot"))
+                           (fx= (stub-get 0) 1)) "nativeBoot"))
              (glh (jni-gl-init env nilp))
              (e2 (chk (not (= glh 0)) "nativeGlInit"))
+             (eb (if (= glh 0) 1 (verify-renderer-bounds glh)))
              (f1 (jni-step env nilp agin 16667))
-             (f1-len (if (= f1 0) 0 (c-arr-len f1)))
-             (f1-dat (if (= f1 0) 0 (c-arr-data f1)))
+             (f1-len (arr-len f1))
+             (f1-dat (arr-data f1))
              (f1-ok (and (not (= glh 0)) (not (= f1 0)) (not (= f1-dat 0)) (fx>= f1-len 40)))
              (v1 (if f1-ok (c-parse-agdl glh f1-dat f1-len) -99))
              (sfx1 (if f1-ok (c-agdl-scan-sfx f1-dat f1-len) -99))
@@ -289,10 +489,10 @@
                            (fx= (c-agdl-cmd-bytes (fx+ 6 (fxshl 5 16))) 32)
                            (fx= (c-agdl-cmd-bytes (fx+ 6 (fxshl 129 16))) 0)
                            (fx= (c-agdl-cmd-bytes 99) 0)) "frame1 51 verts + Typed Alien-S AGDL"))
-             (_ (c-stub-large 1))
+             (_ (stub-large 1))
              (f2 (jni-step-ovr env nilp agin agov 16667))
-             (f2-len (if (= f2 0) 0 (c-arr-len f2)))
-             (f2-dat (if (= f2 0) 0 (c-arr-data f2)))
+             (f2-len (arr-len f2))
+             (f2-dat (arr-data f2))
              (f2-ok (and (not (= glh 0)) (not (= f2 0)) (not (= f2-dat 0)) (fx> f2-len 8192)))
              (v2 (if f2-ok (c-parse-agdl glh f2-dat f2-len) -99))
              (sfx2 (if f2-ok (c-agdl-scan-sfx f2-dat f2-len) -99))
@@ -302,7 +502,7 @@
                            (= (ffi-read-u32 f2-dat 2244) 1092616192) (= (ffi-read-u32 f2-dat 2252) 1109393408) (= (ffi-read-u32 f2-dat 2260) 1103626240)
                            (= (ffi-read-u32 f2-dat 2276) 1093664768) (= (ffi-read-u32 f2-dat 2284) 1109655552) (= (ffi-read-u32 f2-dat 2292) 1104150528)))
              (_ (if f2-ok (jni-gl-draw env nilp glh f2 360 560) nil))
-             (e4 (chk (and f2-ok wrap-ok (fx= (c-stub-get 1) 1)
+             (e4 (chk (and f2-ok wrap-ok (fx= (stub-get 1) 1)
                            (fx= v2 (fx+ 51 (fx* 260 3))) (fx= sfx2 7)) "frame2 >8KiB resize + AGOV + 64-tri wrap"))
              (_ (ffi-write-i32 badv-raw 0 1279543105)) (_ (ffi-write-i32 badv-raw 4 2)) (_ (ffi-write-i32 badv-raw 12 40))
              (_ (ffi-write-i32 trunc-raw 0 1279543105)) (_ (ffi-write-i32 trunc-raw 4 1))
@@ -315,9 +515,9 @@
              (_ (if f1-ok (jni-gl-draw env nilp 0 f1 360 560) nil))
              (e5 (chk (and (fx< vmag 0) (fx= smag -2) (fx< vver 0) (fx= sver -2)
                            (fx< vtrn 0) (fx= strn -1)) "corrupt magic + bad version + truncated AGDL reject"))
-             (_ (c-stub-large 2))
+             (_ (stub-large 2))
              (f-badtot (jni-step env nilp agin 16667))
-             (_ (c-stub-large 0))
+             (_ (stub-large 0))
              (e6 (chk (= f-badtot 0) "M4 JNI total!=n reject"))
              (e7 (if (= glh 0) 1 (verify-rgba-and-viewports glh)))
              (e8 (if (= glh 0) 1 (verify-m1-and-m2 env glh)))
@@ -325,13 +525,23 @@
              (peak (pcm-peak-loop pcm-raw 0 512 0))
              (_ (jni-sfx env nilp 999 44100 pcm))
              (e9 (chk (and (fx> peak 100) (fx<= peak 32767)) "FM SFX PCM peak"))
+             ;; A pending exception through the real C table, with a flag whose low byte is zero:
+             ;; the step must return null and leave it set, then the SFX path must clear it.
+             (_ (wd! env 16 256))
+             (f-exc (jni-step env nilp agin 16667))
+             (exc-held (= (wd env 16) 256))
+             (_ (jni-sfx env nilp 7 44100 pcm))
+             (e10 (chk (and (= f-exc 0) exc-held (fx= (wd env 16) 0))
+                       "pending exception through the JNI table"))
              (_ (if (not (= glh 0)) (jni-gl-destroy env nilp glh) nil))
              (_ (jni-gl-destroy env nilp 0))
-             (_ (c-jni-free-all))
-             (fails (fx+ (fx+ (fx+ e1 e2) (fx+ e3 e4)) (fx+ (fx+ e5 e6) (fx+ (fx+ e7 e8) e9)))))
+             (e11 (chk (and (fx= (wd env 24) 0) (fx= (wd (c-state) 40) 0))
+                       "mock JNI ranges + fixture render contract"))
+             (_ (free-allocs env 0))
+             (fails (fx+ (fx+ e0 eb) (fx+ (fx+ (fx+ e1 e2) (fx+ e3 e4)) (fx+ (fx+ e5 e6) (fx+ (fx+ e7 e8) (fx+ e9 (fx+ e10 e11))))))))
         (c-free pcm) (c-free pcm-raw) (c-free trunc) (c-free trunc-raw)
         (c-free badv) (c-free badv-raw) (c-free bad) (c-free bad-raw)
-        (c-free agov) (c-free agov-raw) (c-free agin) (c-free agin-raw)
+        (c-free agov) (c-free agov-raw) (c-free agin) (c-free agin-raw) (c-free env)
         (if (fx= fails 0)
           (progn
             (print (cat "[PASS] test_android_jni_lifecycle: 7 JNI symbols, Typed Alien-S AGDL, golden RGBA/NDC/1x1/huge/halo/disc/line/16k-PCM/total!=n, peak="

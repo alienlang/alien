@@ -66,6 +66,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   private header decode. All three modes write byte-identical files and manifest, libpng warnings now fail the run
   instead of leaving a fixture the manifest misdescribes, and the build checks every struct layout, field type,
   constant, and lowered C declaration against the pinned headers.
+- The Android game lifecycle test now supplies its mock JNI table and game fixture from the Pure-Alien driver, deleting 55 net C lines while the shipped JNI, GLES3, and iOS bridge objects stay byte-identical.
 - The pure-Alien Zstandard encoder gained its FSE sequence writer, covering all four RFC 8878 modes in
   every combination at about 105 million sequences per second for packed blocks, with 0 bytes allocated
   per warm block and no size change for decompress-only programs. Repeat tables commit only after a block

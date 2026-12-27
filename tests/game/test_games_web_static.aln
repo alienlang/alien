@@ -6,6 +6,7 @@
 (import deflate :as z)
 (import sjson :as j)
 (import sh :as sh)
+(import san_probe :as sp)
 (import str :as s)
 
 ;; Fail loudly on any broken static, CLI, or cross-compile invariant.
@@ -425,6 +426,49 @@
       (progn (print "[SKIP] test_games_web_static (JNI version script): Linux, ld.lld, readelf or cmake not found") t)
       (sh/with-temp-dir "ag-jni-vs-" (lambda ((wd str)) -> bool (run-jni-version-script ld re wd))))))
 
+
+;; Build the lifecycle test with the draw buffer one byte short. AddressSanitizer must catch it,
+;; which it only does while the mock copies through libc memcpy instead of a foreign-memory copy.
+(def- run-jni-asan-mutant ((cc str) (wd str) (fs-tgt str) (host-tgt str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((src (read-file "ext/game/android/jni/alien_game_jni.c"))
+         (mutant (s/replace-all src "malloc((size_t)len);" "malloc((size_t)len - 1);"))
+         (mut-c (sh/path-join wd "alien_game_jni_mutant.c"))
+         (_w (write-file mut-c mutant))
+         (_m (chk (not (equal mutant src)) "draw buffer mutant no longer matches alien_game_jni.c"))
+         (ag-o (sh/path-join wd "ag_agdl_s.o"))
+         (fix-o (sh/path-join wd "ag_render_fixture_s.o"))
+         (drv-o (sh/path-join wd "jni_drv.o"))
+         (bin (sh/path-join wd "test_android_jni_mutant"))
+         (r1 (sh/exec-cmd (list "./build/alien" "--target" fs-tgt "-O2" "--verify-ir" "--hidden"
+                                "--file" "ext/game/native/ag_agdl_s.aln" "--out-obj" ag-o) ""))
+         (r2 (sh/exec-cmd (list "./build/alien" "--target" fs-tgt "-O2" "--verify-ir"
+                                "--file" "tests/game/ag_render_fixture_s.aln" "--out-obj" fix-o) ""))
+         (r3 (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
+                                "--caps" "ffi,io" "--target" host-tgt
+                                "--file" "tests/game/test_android_jni_lifecycle_driver.aln" "--out-obj" drv-o) ""))
+         (_b (chk (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at r3 0) 0))
+                  (cat "JNI mutant Alien objects failed: " (at r1 2) (at r2 2) (at r3 2))))
+         (rl (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-g"
+                                "-fsanitize=address,undefined" "-fno-sanitize-recover=all"
+                                "-Itests/game/mock_jni" "-Iext/game/native" drv-o ag-o fix-o mut-c
+                                "ext/game/android/jni/alien_game_gles3.c"
+                                "tests/game/test_android_jni_lifecycle.c" "-pthread" "-lm" "-o" bin) ""))
+         (_l (chk (fx= (at rl 0) 0) (cat "JNI mutant link failed: " (at rl 2))))
+         (r (sh/exec-timeout 120 (list (cons "ASAN_OPTIONS" "detect_leaks=0")) (list bin) "")))
+    (chk (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "heap-buffer-overflow"))
+         (cat "ASan must catch the one-byte-short draw buffer, rc=" (str (at r 0)) ": " (at r 1) (at r 2)))))
+
+;; Run the ASan mutant in a private temp dir on Linux hosts with a working sanitizer compiler.
+(def- check-jni-asan-mutant () -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+         (fs-tgt (cond ((equal arch "x86_64") "x86-64-none") ((equal arch "aarch64") "aarch64-none") (t "")))
+         (host-tgt (cond ((equal arch "x86_64") "x86-64-linux") ((equal arch "aarch64") "aarch64-linux") (t "")))
+         (san (sp/probe-sanitizer-cc 'asan-ubsan nil)))
+    (if (or (not (equal os "Linux")) (equal fs-tgt "") (not (eq (car san) 'ok)))
+      (progn (print "[SKIP] test_games_web_static (JNI ASan mutant): Linux host or sanitizer compiler not available") t)
+      (sh/with-temp-dir "ag-jni-asan-" (lambda ((wd str)) -> bool (run-jni-asan-mutant (cdr san) wd fs-tgt host-tgt))))))
+
 ;; Verify signed AGMP1 mutator CLI signs a valid Ed25519 envelope from ALIEN_GAMES_ED25519_SEED.
 (def- check-signed-mutator-cli () -> bool !exec
   (let* ((rr (sh/exec-env (list (cons "ALIEN_GAMES_ED25519_SEED" "0123456789abcdef0123456789abcdef"))
@@ -452,6 +496,7 @@
   (check-android-jni)
   (check-mobile-cross-objs)
   (check-jni-version-script)
+  (check-jni-asan-mutant)
   (check-signed-mutator-cli)
   (print "[PASS] test_games_web_static: gzip-9 budgets + worker zero-net + 8 HTML/CSP/PWA/SW guards + 7/7 Android JNI + iOS Mach-O / Android ELF + signed AGMP1 CLI")
   0)

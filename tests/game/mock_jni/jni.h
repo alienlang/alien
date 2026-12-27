@@ -1,4 +1,5 @@
-/* Minimal pure-C11 JNI mock header for host-side ASan/UBSan testing of alien_game_jni.c. */
+/* Minimal pure-C11 JNI mock header for host-side ASan/UBSan testing of alien_game_jni.c.
+ * Arrays stay opaque here, because the Pure-Alien driver owns their layout. */
 #ifndef ALIEN_TEST_MOCK_JNI_H
 #define ALIEN_TEST_MOCK_JNI_H
 
@@ -21,16 +22,6 @@ typedef void *jarray;
 typedef struct MockByteArray *jbyteArray;
 typedef struct MockShortArray *jshortArray;
 
-struct MockByteArray {
-    jsize len;
-    jbyte *data;
-};
-
-struct MockShortArray {
-    jsize len;
-    jshort *data;
-};
-
 struct JNINativeInterface_;
 typedef const struct JNINativeInterface_ *JNIEnv;
 
@@ -43,5 +34,17 @@ struct JNINativeInterface_ {
     jboolean (*ExceptionCheck)(JNIEnv *env);
     void (*ExceptionClear)(JNIEnv *env);
 };
+
+/* The Pure-Alien driver fills this table by byte offset. */
+_Static_assert(sizeof(struct JNINativeInterface_) == 56, "mock JNI table must hold seven pointers");
+_Static_assert(offsetof(struct JNINativeInterface_, GetArrayLength) == 0 &&
+               offsetof(struct JNINativeInterface_, GetByteArrayRegion) == 8 &&
+               offsetof(struct JNINativeInterface_, SetByteArrayRegion) == 16 &&
+               offsetof(struct JNINativeInterface_, SetShortArrayRegion) == 24,
+               "mock JNI array slots moved");
+_Static_assert(offsetof(struct JNINativeInterface_, NewByteArray) == 32 &&
+               offsetof(struct JNINativeInterface_, ExceptionCheck) == 40 &&
+               offsetof(struct JNINativeInterface_, ExceptionClear) == 48,
+               "mock JNI allocation and exception slots moved");
 
 #endif
