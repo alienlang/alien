@@ -1122,13 +1122,15 @@
       ((equal (imp-mod (car imps)) m) (r/Some (car imps)))
       (t (imp-by-mod (cdr imps) m))))
 
-  ;; Definition name in module m (loaded or open), as a resolution carrying m's exact source snapshot.
+  ;; Exported definition name in module m (loaded or open), as a resolution carrying m's exact source snapshot.
   (def- module-def ((srv Server) (m str) (name str)) -> Res
     (match (find-module srv m)
       ((r/Some lm)
-       (match (index-lookup (lmod-idx lm) name)
-         ((r/Some d) (RDef d m (lmod-uri lm) (lmod-text lm) (lmod-ls lm)))
-         (_ (RNone))))
+       (if (str-member name (index-exports (lmod-idx lm)))
+         (match (index-lookup (lmod-idx lm) name)
+           ((r/Some d) (RDef d m (lmod-uri lm) (lmod-text lm) (lmod-ls lm)))
+           (_ (RNone)))
+         (RNone)))
       (_ (RNone))))
 
   ;; Resolves name through the unqualified imports (respecting :only lists).
@@ -1666,14 +1668,10 @@
       (reverse acc)
       (names-defs m (cdr ks) (match (r/map-get-opt m (car ks)) ((r/Some d) (cons d acc)) (_ acc)))))
 
-  ;; Exported definitions of a module (every definition when it has no export list), restricted to only.
+  ;; Exported definitions of a module (none when it exports nothing), restricted to only.
   (def- module-exports ((lm Lmod) (only (list str))) -> (list Def)
-    (let* ((idx (lmod-idx lm))
-           (names (cond
-                    ((not (null only)) only)
-                    ((not (null (index-exports idx))) (index-exports idx))
-                    (t (map-keys (index-names idx))))))
-      (names-defs (index-names idx) names nil)))
+    (let ((idx (lmod-idx lm)))
+      (names-defs (index-names idx) (if (null only) (index-exports idx) (strs-in only (index-exports idx) nil)) nil)))
 
   ;; Candidates from every import of the document (both unqualified and mod/sym for unaliased imports).
   (def- cands-imports ((srv Server) (imps (list Imp)) (pfx str) (acc (pair (map str bool) (list Cand)))) -> (pair (map str bool) (list Cand))
