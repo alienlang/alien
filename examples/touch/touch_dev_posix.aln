@@ -73,11 +73,17 @@
 ;; Maximum live authenticated broadcast clients.
 (def- PUSH-MAX-CLIENTS () -> i64 16)
 
-;; Maximum concurrent unauthenticated pending sockets.
+;; Maximum concurrent unauthenticated pending sockets that have not been evicted.
 (def- PUSH-MAX-PENDING () -> i64 16)
 
-;; Hard upper bound on total concurrent connections (clients + pending + catching-up).
-(def- PUSH-MAX-TOTAL () -> i64 32)
+;; Maximum handshake actors at once, counting evicted ones until each reports that it let go.
+(def- PUSH-MAX-HANDSHAKES () -> i64 32)
+
+;; Maximum frames queued behind SYNC for one client that is still syncing.
+(def- PUSH-QUEUE-FRAMES () -> i64 64)
+
+;; Maximum payload bytes queued behind SYNC for one client that is still syncing (8 MiB).
+(def- PUSH-QUEUE-BYTES () -> i64 8388608)
 
 ;; Pending AUTH handshake deadline in milliseconds.
 (def- PUSH-AUTH-MS () -> i64 2000)
@@ -591,14 +597,16 @@
           (fd-close fd)
           (if (and (not (null data)) (fx= (len data) (AMDV-KEY-BYTES))) data nil))))))
 
-;; Authenticated push-hub broadcast client record.
-(struct PushClient (fd i64) (ctr U64) (kc str))
-
-;; Unauthenticated pending handshake record.
-(struct PushPending (id i64) (fd i64))
-
 ;; Stored broadcast frame or catch-up snapshot record.
 (struct PushRec (kind i64) (seq U64) (data str) (digest str))
+
+;; Authenticated push-hub broadcast client record. A syncing client has a worker sending SYNC and
+;; then whatever frames the coordinator queued behind it, so broadcasts never write to it directly.
+(struct PushClient (fd i64) (ctr U64) (kc str) (syncing bool) (queued (list PushRec)) (queued-bytes i64))
+
+;; Unauthenticated handshake record. An evicted record stays here, with live nil, until its worker
+;; reports in, so the cap counts sockets and actors the process really still holds.
+(struct PushPending (id i64) (fd i64) (live bool))
 
 ;; O(1)-amortized two-list catch-up ring queue holding up to 64 frames / 8 MiB.
 (struct RingQ (front (list PushRec)) (back (list PushRec)) (count i64) (bytes i64) (floor U64))
@@ -645,6 +653,9 @@
 ;; Control message for shutting down accept actors cleanly.
 (data AcceptCtrl (AcceptStop))
 
+;; Control messages for the hub accept actor: stop, or the coordinator took the last socket.
+(data HubAcceptCtrl (HubAcceptStop) (HubAcceptAck))
+
 ;; Control message pacing hub-stdin-actor with the latest head-seq.
 (data StdinAck (HubCmdAck (head-seq U64)))
 
@@ -654,7 +665,6 @@
 ;; Immutable catch-up snapshot passed to hub-catchup-actor off the coordinator loop.
 (struct CatchupSnap
   (sid str)
-  (empty-digest str)
   (head-seq U64)
   (ring-floor U64)
   (snap (? PushRec))
@@ -663,7 +673,7 @@
 ;; Mutable-by-recursion push-hub coordinator state.
 (struct PushHub
   (lfd i64)
-  (accept-pid (pid AcceptCtrl))
+  (accept-pid (pid HubAcceptCtrl))
   (key str)
   (sid str)
   (empty-digest str)
@@ -680,6 +690,7 @@
   (HubAccepted (cfd i64))
   (HubAuthDone (id i64) (ok bool) (cfd i64) (nh str) (nc str) (prev-sid str) (resume U64))
   (HubCatchupDone (ok bool) (c PushClient) (at-seq U64) (round i64))
+  (HubSyncDone (ok bool) (c PushClient))
   (HubWatch (lag-us i64))
   (HubCmdFrame (snap-only bool) (kind i64) (seq U64) (payload str) (img str) (ack-pid (pid StdinAck)))
   (HubCmdQuit)
@@ -741,18 +752,26 @@
                        (vec nil (U64-lo kind-u) seq (U64-lo plen-u) (U64-lo ilen-u)))))
                   (t nil))))))))))
 
-;; Actor accepting loopback TCP connections with EMFILE/ENFILE 10 ms backoff recovery and clean AcceptStop.
+;; Actor accepting loopback TCP connections with EMFILE/ENFILE 10 ms backoff recovery and clean stop.
+;; It waits for the coordinator to take each socket before accepting another, the way the stdin actor
+;; waits for HubCmdAck, so a coordinator that cannot drain leaves the rest in the kernel backlog
+;; instead of in its mailbox. The opt-in io_uring backend accepts in multishot mode below this actor:
+;; 128 queued descriptors is where it stops prefetching, not a hard bound, because accepts already in
+;; flight can add more to a queue that holds 65,536. A hub running with ALIEN_ACR_IO_URING=1 therefore
+;; doesn't get this pacing below the actor; the default epoll backend prefetches nothing.
 (def- hub-accept-actor ((lfd i64) (hub-pid (pid HubMsg))) -> i64 (!io !actors)
   (recv-match
-    ((AcceptStop) 0)
+    ((HubAcceptStop) 0)
     ((:after 0)
      (let ((cfd (net/acr-tcp-accept-opt lfd 250)))
        (if (not (null cfd))
          (progn
            (send hub-pid (HubAccepted cfd))
-           (hub-accept-actor lfd hub-pid))
+           (recv-match
+             ((HubAcceptStop) 0)
+             ((HubAcceptAck) (hub-accept-actor lfd hub-pid))))
          (recv-match
-           ((AcceptStop) 0)
+           ((HubAcceptStop) 0)
            ((:after 10) (hub-accept-actor lfd hub-pid))))))))
 
 ;; Stat-first watch actor: 2 ms stat-only when idle (~2% CPU), 1 ms tie-break during active 1s edit window,
@@ -903,7 +922,8 @@
          (hdr (amdv-header (PushRec-kind r) (PushRec-seq r) (len pl)))
          (tag (amdv-frame-tag (PushClient-kc c) (PushClient-ctr c) hdr (PushRec-digest r))))
     (if (write-tagged-frame (PushClient-fd c) hdr pl tag dl-ns)
-      (make-PushClient (PushClient-fd c) (u64-inc (PushClient-ctr c)) (PushClient-kc c))
+      (make-PushClient (PushClient-fd c) (u64-inc (PushClient-ctr c)) (PushClient-kc c)
+                        (PushClient-syncing c) (PushClient-queued c) (PushClient-queued-bytes c))
       nil)))
 
 ;; Replay ring entries strictly newer than from-seq onto client c before dl-ns.
@@ -917,7 +937,8 @@
         (catchup-ring-loop c (cdr ring) from-seq dl-ns)))))
 
 ;; Execute contiguous catch-up replay for one authenticated client off hub-loop; enforces gap safety
-;; (requires snapshot when resume < ring-floor, closing client if no snapshot exists).
+;; (requires snapshot when resume < ring-floor, closing client if no snapshot exists). A sync worker
+;; sends SYNC after promotion, and broadcasts queue behind it, so SYNC can never be overtaken.
 (def- hub-catchup-actor ((snap CatchupSnap) (c PushClient) (prev-sid str) (resume U64) (round i64)
                           (hub-pid (pid HubMsg))) -> i64 (!io !actors)
   (let* ((dl-ns (fx+ (net/acr-monotonic-ns) (fx* (PUSH-CATCHUP-MS) 1000000)))
@@ -940,14 +961,7 @@
              (c1 (car step1))
              (from1 (cdr step1))
              (contig-ok (not (u64-lt from1 rfloor)))
-             (c2 (if (or (null c1) (not contig-ok)) nil (catchup-ring-loop c1 (CatchupSnap-ring snap) from1 dl-ns)))
-             (c3 (cond
-                   ((null c2) nil)
-                   ((fx= round 0)
-                    (send-rec-client c2
-                                     (make-PushRec (AMDV-KIND-PING) head-seq "" (CatchupSnap-empty-digest snap))
-                                     dl-ns))
-                   (t c2))))
+             (c3 (if (or (null c1) (not contig-ok)) nil (catchup-ring-loop c1 (CatchupSnap-ring snap) from1 dl-ns))))
         (if (null c3)
           (progn
             (net/acr-tcp-close (PushClient-fd c))
@@ -956,6 +970,22 @@
           (progn
             (send hub-pid (HubCatchupDone t c3 head-seq round))
             0))))))
+
+;; Send frames to client c in order before dl-ns, returning the updated client or nil.
+(def- send-recs-loop ((c PushClient) (frames (list PushRec)) (dl-ns i64)) -> (? PushClient) !io
+  (if (null frames)
+    c
+    (let ((c1 (send-rec-client c (car frames) dl-ns)))
+      (if (null c1) nil (send-recs-loop c1 (cdr frames) dl-ns)))))
+
+;; Worker that owns one syncing client's socket: it sends SYNC, and later batches the coordinator
+;; queued behind SYNC, under the catch-up deadline. Nothing else writes to that socket meanwhile.
+(def- hub-sync-actor ((c PushClient) (frames (list PushRec)) (hub-pid (pid HubMsg))) -> i64 (!io !actors)
+  (let* ((dl-ns (fx+ (net/acr-monotonic-ns) (fx* (PUSH-CATCHUP-MS) 1000000)))
+         (c1 (send-recs-loop c frames dl-ns)))
+    (if (null c1)
+      (progn (net/acr-tcp-close (PushClient-fd c)) (send hub-pid (HubSyncDone nil c)) 0)
+      (progn (send hub-pid (HubSyncDone t c1)) 0))))
 
 ;; Drain up to 64 unexpected inbound chunks on an idle client socket; return t if still alive, nil to evict.
 (def- drain-idle-client ((fd i64) (chunks i64)) -> bool !io
@@ -985,7 +1015,9 @@
   (if (null cs)
     idx
     (progn
-      (spawn rst-probe-worker (list idx (PushClient-fd (car cs)) me))
+      (if (PushClient-syncing (car cs))
+        (send me (WRes idx t))
+        (spawn rst-probe-worker (list idx (PushClient-fd (car cs)) me)))
       (spawn-rst-probes (cdr cs) (fx+ idx 1) me))))
 
 ;; Collect rem WorkerRes replies into a (map i64 bool).
@@ -1013,7 +1045,7 @@
   (if (null cs)
     (reverse acc)
     (let ((c (car cs)))
-      (if (drain-idle-client (PushClient-fd c) 0)
+      (if (or (PushClient-syncing c) (drain-idle-client (PushClient-fd c) 0))
         (prune-clients-fast (cdr cs) (cons c acc))
         (progn
           (net/acr-tcp-close (PushClient-fd c))
@@ -1055,29 +1087,82 @@
           (ok (get rm idx)))
       (if (and (not (null ok)) ok)
         (apply-broadcast-res (cdr cs) (fx+ idx 1) rm
-                             (cons (make-PushClient (PushClient-fd c) (u64-inc (PushClient-ctr c)) (PushClient-kc c)) acc)
+                             (cons (make-PushClient (PushClient-fd c) (u64-inc (PushClient-ctr c)) (PushClient-kc c)
+                        (PushClient-syncing c) (PushClient-queued c) (PushClient-queued-bytes c)) acc)
                              (fx+ sent 1))
         (progn
           (net/acr-tcp-close (PushClient-fd c))
           (apply-broadcast-res (cdr cs) (fx+ idx 1) rm acc sent))))))
 
-;; Broadcast one frame concurrently across all clients under ONE shared deadline-ms (zero 64 MiB concat).
+;; Queue rec behind SYNC for every syncing client, dropping one whose queue is already full in
+;; frames or bytes. Returns (cons kept-clients queued-count).
+(def- queue-syncing-loop ((cs (list PushClient)) (rec PushRec) (acc (list PushClient)) (sent i64))
+    -> (pair (list PushClient) i64) !io
+  (if (null cs)
+    (cons (reverse acc) sent)
+    (let ((c (car cs)))
+      (cond
+        ((not (PushClient-syncing c)) (queue-syncing-loop (cdr cs) rec acc sent))
+        ((or (fx>= (len (PushClient-queued c)) (PUSH-QUEUE-FRAMES))
+             (fx> (fx+ (PushClient-queued-bytes c) (len (PushRec-data rec))) (PUSH-QUEUE-BYTES)))
+         (net/acr-tcp-close (PushClient-fd c))
+         (queue-syncing-loop (cdr cs) rec acc sent))
+        (t (queue-syncing-loop (cdr cs) rec
+                               (cons (make-PushClient (PushClient-fd c) (PushClient-ctr c) (PushClient-kc c) t
+                                                      (append (PushClient-queued c) (list rec))
+                                                      (fx+ (PushClient-queued-bytes c) (len (PushRec-data rec))))
+                                     acc)
+                               (fx+ sent 1)))))))
+
+;; Keep only the clients a broadcast may write to directly.
+(def- live-clients-loop ((cs (list PushClient)) (acc (list PushClient))) -> (list PushClient)
+  (cond
+    ((null cs) (reverse acc))
+    ((PushClient-syncing (car cs)) (live-clients-loop (cdr cs) acc))
+    (t (live-clients-loop (cdr cs) (cons (car cs) acc)))))
+
+;; Broadcast one frame across live clients under ONE shared deadline-ms (zero 64 MiB concat), and
+;; queue it behind SYNC for syncing ones. A queued frame counts as sent: the client is a member
+;; already, and the frame follows SYNC on its socket in order.
 (def- broadcast-clients-concurrent ((cs (list PushClient)) (hdr str) (payload str) (digest str)
                                     (timeout-ms i64)) -> (pair (list PushClient) i64) (!io !actors)
-  (if (null cs)
-    (cons nil 0)
-    (let* ((dl-ns (fx+ (net/acr-monotonic-ns) (fx* timeout-ms 1000000)))
-           (me (self))
-           (n (spawn-broadcasts cs 0 hdr payload digest dl-ns me))
-           (rm (collect-worker-res n (map))))
-      (apply-broadcast-res cs 0 rm nil 0))))
+  (let* ((rec (make-PushRec (byte hdr 4) (rd-u64 hdr 5) payload digest))
+         (qs (queue-syncing-loop cs rec nil 0))
+         (live (live-clients-loop cs nil)))
+    (if (null live)
+      qs
+      (let* ((dl-ns (fx+ (net/acr-monotonic-ns) (fx* timeout-ms 1000000)))
+             (me (self))
+             (n (spawn-broadcasts live 0 hdr payload digest dl-ns me))
+             (rm (collect-worker-res n (map)))
+             (br (apply-broadcast-res live 0 rm nil 0)))
+        (cons (append (car br) (car qs)) (fx+ (cdr br) (cdr qs)))))))
 
-;; Remove pending entry with id from list, returning (cons found-p remaining-list).
-(def- remove-pending-loop ((ps (list PushPending)) (id i64) (acc (list PushPending))) -> (pair bool (list PushPending))
+;; Remove pending entry with id from list, returning (cons entry-or-nil remaining-list).
+(def- remove-pending-loop ((ps (list PushPending)) (id i64) (acc (list PushPending)))
+    -> (pair (? PushPending) (list PushPending))
   (cond
     ((null ps) (cons nil (reverse acc)))
-    ((fx= (PushPending-id (car ps)) id) (cons t (append (reverse acc) (cdr ps))))
+    ((fx= (PushPending-id (car ps)) id) (cons (car ps) (append (reverse acc) (cdr ps))))
     (t (remove-pending-loop (cdr ps) id (cons (car ps) acc)))))
+
+;; Count pending handshakes that have not been evicted.
+(def- live-pending-loop ((ps (list PushPending)) (n i64)) -> i64
+  (cond
+    ((null ps) n)
+    ((PushPending-live (car ps)) (live-pending-loop (cdr ps) (fx+ n 1)))
+    (t (live-pending-loop (cdr ps) n))))
+
+;; Close the oldest live pending socket and mark its record evicted. The record itself stays until
+;; its worker reports in, because until then the process still holds that actor.
+(def- evict-oldest-live ((ps (list PushPending)) (acc (list PushPending))) -> (list PushPending) !io
+  (cond
+    ((null ps) (reverse acc))
+    ((PushPending-live (car ps))
+     (net/acr-tcp-close (PushPending-fd (car ps)))
+     (append (reverse acc)
+             (cons (make-PushPending (PushPending-id (car ps)) (PushPending-fd (car ps)) nil) (cdr ps))))
+    (t (evict-oldest-live (cdr ps) (cons (car ps) acc)))))
 
 ;; Record a broadcast frame in O(1)-amortized ring and update snap and head-seq.
 (def- hub-record-frame ((h PushHub) (kind i64) (seq U64) (payload str) (digest str) (img str)) -> PushHub
@@ -1095,33 +1180,29 @@
                     (PushHub-empty-digest h) (PushHub-clients h) (PushHub-pending h)
                     (PushHub-catching-up h) nring seq nsnap (PushHub-next-id h)))))
 
-;; Handle a newly accepted TCP connection with hard total admission cap, zero blocking on hub-loop,
-;; and exclusive fd ownership (evicted pending actors close their own fd on finish -- never double-closed).
-(def- hub-on-accepted ((h PushHub) (cfd i64) (self-pid (pid HubMsg))) -> PushHub (!io !fs-ro !actors)
+;; Take one accepted socket the coordinator has room for, closing the oldest live handshake first
+;; when the live list is full, and only then let the accept actor take another socket. Closing wakes
+;; that handshake worker out of its read or write and retires the handle, so its own later close is a
+;; no-op, but its record keeps counting against PUSH-MAX-HANDSHAKES until it reports in.
+(def- hub-admit ((h PushHub) (cfd i64) (self-pid (pid HubMsg))) -> PushHub (!io !fs-ro !actors)
   (let* ((ps0 (PushHub-pending h))
-         (ps1 (if (fx>= (len ps0) (PUSH-MAX-PENDING)) (cdr ps0) ps0))
-         (tot (fx+ (fx+ (len (PushHub-clients h)) (len ps1)) (PushHub-catching-up h))))
-    (if (fx>= tot (PUSH-MAX-TOTAL))
-      (progn
-        (net/acr-tcp-close cfd)
-        (make-PushHub (PushHub-lfd h) (PushHub-accept-pid h) (PushHub-key h) (PushHub-sid h)
-                      (PushHub-empty-digest h) (PushHub-clients h) ps1 (PushHub-catching-up h)
-                      (PushHub-ring h) (PushHub-head-seq h) (PushHub-snap h) (PushHub-next-id h)))
-      (let* ((id (PushHub-next-id h))
-             (_sp (spawn hub-pending-auth-actor
-                         (list id cfd (PushHub-key h) (PushHub-sid h) (PushHub-head-seq h) self-pid)))
-             (ps2 (append ps1 (list (make-PushPending id cfd)))))
-        (make-PushHub (PushHub-lfd h) (PushHub-accept-pid h) (PushHub-key h) (PushHub-sid h)
-                      (PushHub-empty-digest h) (PushHub-clients h) ps2 (PushHub-catching-up h)
-                      (PushHub-ring h) (PushHub-head-seq h) (PushHub-snap h) (fx+ id 1))))))
+         (ps1 (if (fx>= (live-pending-loop ps0 0) (PUSH-MAX-PENDING)) (evict-oldest-live ps0 nil) ps0))
+         (id (PushHub-next-id h)))
+    (spawn hub-pending-auth-actor (list id cfd (PushHub-key h) (PushHub-sid h) (PushHub-head-seq h) self-pid))
+    (send (PushHub-accept-pid h) (HubAcceptAck))
+    (make-PushHub (PushHub-lfd h) (PushHub-accept-pid h) (PushHub-key h) (PushHub-sid h)
+                  (PushHub-empty-digest h) (PushHub-clients h)
+                  (append ps1 (list (make-PushPending id cfd t)))
+                  (PushHub-catching-up h) (PushHub-ring h) (PushHub-head-seq h)
+                  (PushHub-snap h) (fx+ id 1))))
 
 ;; Handle completion of one pending AUTH actor: prune FIN/RST dead clients if full, spawn catch-up off hub-loop.
 (def- hub-on-auth-done ((h PushHub) (id i64) (ok bool) (cfd i64) (nh str) (nc str)
                         (prev-sid str) (resume U64) (self-pid (pid HubMsg))) -> PushHub (!io !actors)
   (let* ((rem (remove-pending-loop (PushHub-pending h) id nil))
-         (found (car rem))
+         (entry (car rem))
          (ps1 (cdr rem)))
-    (if (or (not found) (not ok))
+    (if (or (null entry) (not (PushPending-live entry)) (not ok))
       (progn
         (if ok (net/acr-tcp-close cfd) nil)
         (make-PushHub (PushHub-lfd h) (PushHub-accept-pid h) (PushHub-key h) (PushHub-sid h)
@@ -1141,8 +1222,8 @@
                           (PushHub-empty-digest h) cs2 ps1 cu (PushHub-ring h) (PushHub-head-seq h)
                           (PushHub-snap h) (PushHub-next-id h)))
           (let* ((kc (amdv-conn-key (PushHub-key h) nh nc))
-                 (c0 (make-PushClient cfd (u64-zero) kc))
-                 (csnap (make-CatchupSnap (PushHub-sid h) (PushHub-empty-digest h) (PushHub-head-seq h)
+                 (c0 (make-PushClient cfd (u64-zero) kc nil nil 0))
+                 (csnap (make-CatchupSnap (PushHub-sid h) (PushHub-head-seq h)
                                           (RingQ-floor (PushHub-ring h)) (PushHub-snap h)
                                           (ring-to-list (PushHub-ring h)))))
             (spawn hub-catchup-actor (list csnap c0 prev-sid resume 0 self-pid))
@@ -1150,8 +1231,11 @@
                           (PushHub-empty-digest h) cs2 ps1 (fx+ cu 1) (PushHub-ring h)
                           (PushHub-head-seq h) (PushHub-snap h) (PushHub-next-id h))))))))
 
-;; Promote a caught-up client into the live broadcast list ONLY when contiguous with head-seq;
-;; any frames arrived mid-replay are replayed off hub-loop in a follow-up catch-up actor (max 8 rounds).
+;; Promote a caught-up client ONLY when contiguous with head-seq; any frames arrived mid-replay are
+;; replayed off hub-loop in a follow-up catch-up actor (max 8 rounds). Promotion makes the client a
+;; member at once and hands its socket to a sync worker that sends SYNC, so the coordinator never
+;; waits on a clogged client, and a broadcast that lands meanwhile queues behind SYNC instead of
+;; passing the client by -- a PING included, which the ring would not replay.
 (def- hub-on-catchup-done ((h PushHub) (ok bool) (c PushClient) (at-seq U64) (round i64)
                            (self-pid (pid HubMsg))) -> PushHub (!io !actors)
   (let ((cu1 (let ((x (fx- (PushHub-catching-up h) 1))) (if (fx< x 0) 0 x))))
@@ -1161,21 +1245,53 @@
                      (PushHub-empty-digest h) (PushHub-clients h) (PushHub-pending h) cu1
                      (PushHub-ring h) (PushHub-head-seq h) (PushHub-snap h) (PushHub-next-id h)))
       ((u64-eq at-seq (PushHub-head-seq h))
-       (make-PushHub (PushHub-lfd h) (PushHub-accept-pid h) (PushHub-key h) (PushHub-sid h)
-                     (PushHub-empty-digest h) (append (PushHub-clients h) (list c))
-                     (PushHub-pending h) cu1 (PushHub-ring h) (PushHub-head-seq h)
-                     (PushHub-snap h) (PushHub-next-id h)))
+       (let ((c1 (make-PushClient (PushClient-fd c) (PushClient-ctr c) (PushClient-kc c) t nil 0)))
+         (spawn hub-sync-actor
+                (list c1 (list (make-PushRec (AMDV-KIND-PING) at-seq "" (PushHub-empty-digest h))) self-pid))
+         (make-PushHub (PushHub-lfd h) (PushHub-accept-pid h) (PushHub-key h) (PushHub-sid h)
+                       (PushHub-empty-digest h) (append (PushHub-clients h) (list c1))
+                       (PushHub-pending h) cu1 (PushHub-ring h) (PushHub-head-seq h)
+                       (PushHub-snap h) (PushHub-next-id h))))
       ((fx>= round 8)
        (net/acr-tcp-close (PushClient-fd c))
        (make-PushHub (PushHub-lfd h) (PushHub-accept-pid h) (PushHub-key h) (PushHub-sid h)
                      (PushHub-empty-digest h) (PushHub-clients h) (PushHub-pending h) cu1
                      (PushHub-ring h) (PushHub-head-seq h) (PushHub-snap h) (PushHub-next-id h)))
       (t
-       (let ((csnap (make-CatchupSnap (PushHub-sid h) (PushHub-empty-digest h) (PushHub-head-seq h)
+       (let ((csnap (make-CatchupSnap (PushHub-sid h) (PushHub-head-seq h)
                                       (RingQ-floor (PushHub-ring h)) (PushHub-snap h)
                                       (ring-to-list (PushHub-ring h)))))
          (spawn hub-catchup-actor (list csnap c (PushHub-sid h) at-seq (fx+ round 1) self-pid))
          h)))))
+
+;; Take the client with fd out of the list, returning (cons client-or-nil remaining-list).
+(def- take-client-loop ((cs (list PushClient)) (fd i64) (acc (list PushClient)))
+    -> (pair (? PushClient) (list PushClient))
+  (cond
+    ((null cs) (cons nil (reverse acc)))
+    ((fx= (PushClient-fd (car cs)) fd) (cons (car cs) (append (reverse acc) (cdr cs))))
+    (t (take-client-loop (cdr cs) fd (cons (car cs) acc)))))
+
+;; A sync worker finished a batch. Frames that queued meanwhile go out in another batch, an empty
+;; queue makes the client live for direct broadcasts, and a failed write drops it.
+(def- hub-on-sync-done ((h PushHub) (ok bool) (c PushClient) (self-pid (pid HubMsg))) -> PushHub (!io !actors)
+  (let* ((took (take-client-loop (PushHub-clients h) (PushClient-fd c) nil))
+         (found (car took))
+         (rest (cdr took))
+         (cs1 (cond
+                ((or (null found) (not ok))
+                 (net/acr-tcp-close (PushClient-fd c))
+                 rest)
+                ((null (PushClient-queued found))
+                 (append rest (list (make-PushClient (PushClient-fd c) (PushClient-ctr c)
+                                                     (PushClient-kc c) nil nil 0))))
+                (t
+                 (let ((c1 (make-PushClient (PushClient-fd c) (PushClient-ctr c) (PushClient-kc c) t nil 0)))
+                   (spawn hub-sync-actor (list c1 (PushClient-queued found) self-pid))
+                   (append rest (list c1)))))))
+    (make-PushHub (PushHub-lfd h) (PushHub-accept-pid h) (PushHub-key h) (PushHub-sid h)
+                  (PushHub-empty-digest h) cs1 (PushHub-pending h) (PushHub-catching-up h)
+                  (PushHub-ring h) (PushHub-head-seq h) (PushHub-snap h) (PushHub-next-id h))))
 
 ;; Close all authenticated client sockets.
 (def- hub-close-clients ((cs (list PushClient))) -> i64 !io
@@ -1183,11 +1299,19 @@
     0
     (progn (net/acr-tcp-close (PushClient-fd (car cs))) (hub-close-clients (cdr cs)))))
 
-;; Close live client sockets and listener owned by PushHub and signal hub-accept-actor to exit
-;; (in-flight pending auth fds remain owned by their actors / reclaimed on process exit; never double-closed).
-(def- hub-close-all ((h PushHub)) -> i64 (!io !actors)
-  (send (PushHub-accept-pid h) (AcceptStop))
+;; Close every pending handshake socket; a retired handle makes the worker's own close a no-op.
+(def- hub-close-pending ((ps (list PushPending))) -> i64 !io
+  (if (null ps)
+    0
+    (progn (net/acr-tcp-close (PushPending-fd (car ps))) (hub-close-pending (cdr ps)))))
+
+;; Close client, pending, waiting and listener sockets and signal hub-accept-actor to exit. A close
+;; wakes whichever worker was parked on a socket, and the retired handle rejects any later close.
+(def- hub-close-all ((h PushHub) (waiting i64)) -> i64 (!io !actors)
+  (send (PushHub-accept-pid h) (HubAcceptStop))
   (hub-close-clients (PushHub-clients h))
+  (hub-close-pending (PushHub-pending h))
+  (if (fx>= waiting 0) (net/acr-tcp-close waiting) nil)
   (net/acr-tcp-close (PushHub-lfd h))
   0)
 
@@ -1219,37 +1343,47 @@
        (print (cat "OK " (str (cdr br)) " " (str push-us)))
        (cons t h2)))))
 
-;; Main push-hub coordinator actor event loop with periodic 500 ms idle FIN/RST client eviction.
-(def- hub-loop ((h PushHub) (self-pid (pid HubMsg))) -> i64 (!io !fs-ro !actors)
+;; Main push-hub coordinator event loop with periodic 500 ms idle FIN/RST client eviction. Waiting
+;; holds at most one accepted socket, taken when every handshake slot is in use and admitted as soon
+;; as a worker reports in; the accept actor takes nothing else meanwhile, so the kernel backlog, not
+;; this mailbox, holds a flood the coordinator cannot drain yet.
+(def- hub-loop ((h PushHub) (waiting i64) (self-pid (pid HubMsg))) -> i64 (!io !fs-ro !actors)
   (recv-match
     ((HubAccepted cfd)
-     (hub-loop (hub-on-accepted h cfd self-pid) self-pid))
+     (if (fx< (len (PushHub-pending h)) (PUSH-MAX-HANDSHAKES))
+       (hub-loop (hub-admit h cfd self-pid) waiting self-pid)
+       (hub-loop h cfd self-pid)))
     ((HubAuthDone id ok cfd nh nc prev-sid resume)
-     (hub-loop (hub-on-auth-done h id ok cfd nh nc prev-sid resume self-pid) self-pid))
+     (let ((h1 (hub-on-auth-done h id ok cfd nh nc prev-sid resume self-pid)))
+       (if (and (fx>= waiting 0) (fx< (len (PushHub-pending h1)) (PUSH-MAX-HANDSHAKES)))
+         (hub-loop (hub-admit h1 waiting self-pid) -1 self-pid)
+         (hub-loop h1 waiting self-pid))))
     ((HubCatchupDone ok c at-seq round)
-     (hub-loop (hub-on-catchup-done h ok c at-seq round self-pid) self-pid))
+     (hub-loop (hub-on-catchup-done h ok c at-seq round self-pid) waiting self-pid))
+    ((HubSyncDone ok c)
+     (hub-loop (hub-on-sync-done h ok c self-pid) waiting self-pid))
     ((HubWatch lag-us)
      (print (cat "W " (str lag-us)))
-     (hub-loop h self-pid))
+     (hub-loop h waiting self-pid))
     ((HubCmdFrame snap-only kind seq payload img ack-pid)
      (let ((r (hub-on-cmd-frame h snap-only kind seq payload img)))
        (if (car r)
          (let ((h2 (cdr r)))
            (send ack-pid (HubCmdAck (PushHub-head-seq h2)))
-           (hub-loop h2 self-pid))
-         (progn (hub-close-all h) 1))))
+           (hub-loop h2 waiting self-pid))
+         (progn (hub-close-all h waiting) 1))))
     ((HubCmdQuit)
-     (hub-close-all h)
+     (hub-close-all h waiting)
      0)
     ((HubCmdErr)
-     (hub-close-all h)
+     (hub-close-all h waiting)
      1)
     ((:after 500)
      (let ((cs1 (prune-clients-rst (PushHub-clients h))))
        (hub-loop (make-PushHub (PushHub-lfd h) (PushHub-accept-pid h) (PushHub-key h) (PushHub-sid h)
                                (PushHub-empty-digest h) cs1 (PushHub-pending h) (PushHub-catching-up h)
                                (PushHub-ring h) (PushHub-head-seq h) (PushHub-snap h) (PushHub-next-id h))
-                 self-pid)))))
+                 waiting self-pid)))))
 
 ;; Parse push-hub CLI options (--watch, --key, --key-out), each at most once.
 (def- parse-push-hub-opts ((args (list str)) (watch (? str)) (key-in (? str)) (key-out (? str)))
@@ -1303,7 +1437,7 @@
                       self-pid)
                     (spawn hub-stdin-actor (list (stdin-buf-new) (u64-zero) self-pid))
                     (print (cat "LISTEN " (str bport)))
-                    (hub-loop h self-pid)))))))))))
+                    (hub-loop h -1 self-pid)))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 5. Authenticated Hot-Reload Bridge (`bridge PORT SOURCE`)

@@ -17,7 +17,7 @@
 (extern-c c-hmac "am_t_hmac_sha256" ((k c-ptr) (kn u64) (d c-ptr) (dn u64) (out c-ptr)) -> void)
 (extern-abi c-apply-delta "am_bc_apply_delta")
 (extern-c p-ns-now "am_t_posix_ns_now" () -> i64)
-(extern-c p-dial "am_t_posix_dial" ((port u32)) -> i32)
+(extern-c p-dial-rcvbuf "am_t_posix_dial" ((port u32) (n i32)) -> i32)
 (extern-c p-listen "am_t_posix_listen_loopback" ((out-port c-ptr)) -> i32)
 (extern-c p-accept "am_t_posix_accept" ((lfd i32) (timeout-ms i32)) -> i32)
 (extern-c p-set-rst "am_t_posix_set_rst" ((fd i32)) -> void)
@@ -42,9 +42,15 @@
 (extern-c c-exit-now "_exit" ((rc i32)) -> void)
 (extern-c c-waitpid "waitpid" ((pid i32) (st c-ptr) (flags i32)) -> i32)
 (extern-c c-kill "kill" ((pid i32) (sig i32)) -> i32)
+(extern-c c-opendir "opendir" ((p c-str)) -> c-ptr)
+(extern-c c-readdir "readdir" ((d c-ptr)) -> c-ptr)
+(extern-c c-closedir "closedir" ((d c-ptr)) -> i32)
 
 ;; Libc calls of the harness. EINTR (4), WNOHANG (1), POLLIN (1), SIGPIPE (13), SIGKILL (9), SIGTERM (15) and SIG_IGN (1) have
 ;; the same values on Linux and macOS. What differs between them stays in touch_test_abi.c.
+
+;; Dial with the platform's default receive buffer.
+(def- p-dial ((port i64)) -> i64 !ffi (p-dial-rcvbuf port 0))
 
 ;; Leave a write to a closed pipe or socket to its return value.
 (def- p-ign-sigpipe () -> i64 !ffi (progn (c-signal 13 1) 0))
@@ -313,7 +319,7 @@
     0))
 
 ;; Perform AMDV v2 HELLO + AUTH handshake on port into Cli c; returns fd >= 0 or -1.
-(def- auth-as ((port i64) (key int) (prev-sid-in int) (r int) (mac-r int) (c int)) -> i64 (!io !ffi)
+(def- auth-as-fd ((fd i64) (key int) (prev-sid-in int) (r int) (mac-r int) (c int)) -> i64 (!io !ffi)
   (let* ((psid (fc/xalloc 8))
          (h (fc/xalloc 61))
          (a (fc/xalloc 89))
@@ -322,7 +328,7 @@
          (m (fc/xalloc 90)))
     (fc/c-memcpy psid prev-sid-in 8)
     (ffi-memset c 0 56)
-    (let ((fd (p-dial port)))
+    (progn
       (fc/wr-i32! c 0 fd)
       (let ((res
               (if (or (< fd 0) (not (fx= (rd-all fd h 61 1000) 1))
@@ -350,6 +356,10 @@
         (fc/xfree m) (fc/xfree k) (fc/xfree nc) (fc/xfree a) (fc/xfree h) (fc/xfree psid)
         res))))
 
+;; Dial port and perform the AMDV v2 handshake.
+(def- auth-as ((port i64) (key int) (prev-sid int) (r int) (mac-r int) (c int)) -> i64 (!io !ffi)
+  (auth-as-fd (p-dial port) key prev-sid r mac-r c))
+
 ;; Perform normal AMDV v2 AUTH where resume == mac_resume.
 (def- auth ((port i64) (key int) (prev-sid int) (r int) (c int)) -> i64 (!io !ffi)
   (auth-as port key prev-sid r r c))
@@ -365,7 +375,7 @@
              (seq (fc/rd-u64 h 5))
              (flen (fc/rd-u32 h 13)))
         (fc/wr-u8! f 0 kind) (fc/wr-u32! f 4 flen) (ffi-write-u64 f 8 seq)
-        (if (or (not (fx= (fc/rd-u32 h 0) 1447316801)) (fx> flen 1048576))
+        (if (or (not (fx= (fc/rd-u32 h 0) 1447316801)) (fx> flen 4194304))
           (progn (fc/xfree h) -2)
           (let* ((oldp (ffi-read-ptr f 16))
                  (_ (if (not (= oldp 0)) (fc/xfree oldp) 0))
@@ -535,18 +545,51 @@
     (progn (fc/wr-i32! fds (fx* i 4) (p-dial port))
            (dial-silent-loop port fds (fx+ i 1) n))))
 
-;; Verify all n silent sockets receive HELLO and close quietly before AUTH deadline.
-(def- check-silent-loop ((fds int) (b int) (i i64) (n i64) (ok bool)) -> bool (!io !ffi)
+;; Verify all n silent sockets have closed quietly by the AUTH deadline.
+(def- check-silent-loop ((fds int) (i i64) (n i64) (ok bool)) -> bool (!io !ffi)
   (if (fx>= i n)
     ok
     (let ((fd (fc/rd-i32 fds (fx* i 4))))
       (if (< fd 0)
-        (check-silent-loop fds b (fx+ i 1) n nil)
-        (let ((q (and ok (not (fx= (rd-all fd b 61 3000) 0)) (closed-quiet fd 3000))))
+        (check-silent-loop fds (fx+ i 1) n nil)
+        (let ((q (and ok (closed-quiet fd 3000))))
           (p-close fd)
-          (check-silent-loop fds b (fx+ i 1) n q))))))
+          (check-silent-loop fds (fx+ i 1) n q))))))
 
-;; Hub refusal checks: wrong key, forged resume MAC, garbage/HTTP peers, 20 silent sockets.
+;; Wait until the hub has taken every socket: each one shows its HELLO or the hub has already closed it.
+;; This is the condition a fixed sleep only guessed at, so what follows never queues behind the backlog.
+(def- wait-taken-loop ((fds int) (b int) (i i64) (n i64) (ok bool)) -> bool (!io !ffi)
+  (if (fx>= i n)
+    ok
+    (let ((fd (fc/rd-i32 fds (fx* i 4))))
+      (wait-taken-loop fds b (fx+ i 1) n
+                       (and ok (>= fd 0) (not (fx= (rd-all fd b 61 3000) 0)))))))
+
+;; Dial n sockets that each send a buffer of junk, storing them in fds.
+(def- dial-junk-loop ((port i64) (fds int) (junk int) (i i64) (n i64) (ok bool)) -> bool !ffi
+  (if (fx>= i n)
+    ok
+    (let ((fd (p-dial port)))
+      (fc/wr-i32! fds (fx* i 4) fd)
+      (dial-junk-loop port fds junk (fx+ i 1) n (and ok (>= fd 0) (> (p-write fd junk 20480) 0))))))
+
+;; Verify every socket in fds drains to EOF, closing each one.
+(def- check-drained-loop ((fds int) (i i64) (n i64) (ok bool)) -> bool (!io !ffi)
+  (if (fx>= i n)
+    ok
+    (let* ((fd (fc/rd-i32 fds (fx* i 4)))
+           (q (and ok (>= fd 0) (drains-to-eof fd 3000))))
+      (if (>= fd 0) (p-close fd) nil)
+      (check-drained-loop fds (fx+ i 1) n q))))
+
+;; Drip one AUTH byte every 100 ms until the hub closes fd or dl passes; returns t iff it closed quietly.
+(def- drip-until-closed ((fd i64) (buf int) (i i64) (dl i64)) -> bool (!io !ffi)
+  (cond
+    ((or (>= (p-ns-now) dl) (fx>= i 89)) nil)
+    ((fx> (p-poll-in fd 100) 0) (closed-quiet fd 1000))
+    (t (progn (p-write fd (fc/ptr-add buf i) 1) (drip-until-closed fd buf (fx+ i 1) dl)))))
+
+;; Hub refusal checks: wrong key, forged resume MAC, garbage/HTTP peers, and unauthenticated floods.
 (def- refusal-checks ((h int) (port i64) (key int) (c2 int) (zsid int)) -> i64 (!io !ffi)
   (let ((bad (cli-new)) (late (cli-new)) (junk (fc/xalloc 20480)) (hello (fc/xalloc 61))
         (silent (fc/xalloc 80)))
@@ -565,16 +608,38 @@
                     (closed-quiet spam 1000) (closed-quiet web 1000))))
       (if (>= spam 0) (p-close spam) nil) (if (>= web 0) (p-close web) nil)
       (tcheck ok "garbage and HTTP peers are dropped without frames and never counted"))
-    (dial-silent-loop port silent 0 20)
-    (p-sleep-ms 20)
-    (tcheck (and (>= (auth port key (fc/ptr-add c2 48) 104 late) 0) (expect-sync late 104)
-                 (= (push-cmd h 5 107 0 0 0 0) 2)
-                 (expect-fr c2 5 107 0 0) (expect-fr late 5 107 0 0))
-            "20 unauthenticated sockets do not keep a keyed client out")
-    (let* ((t0 (p-ns-now))
-           (q (check-silent-loop silent hello 0 20 t))
-           (dt (/ (- (p-ns-now) t0) 1000000)))
-      (tcheck (and q (< dt 3500)) "silent sockets are closed by the AUTH deadline"))
+    (let ((t-dial (p-ns-now)))
+      (dial-silent-loop port silent 0 20)
+      (let* ((taken (wait-taken-loop silent hello 0 20 t))
+             (evicted (and taken (closed-quiet (fc/rd-i32 silent 0) 1000)))
+             (evict-ms (/ (- (p-ns-now) t-dial) 1000000)))
+        ;; The earliest AUTH deadline any of these sockets can have is 2 s after the first dial,
+        ;; because the clock starts no sooner than HELLO. An EOF inside that window is the eviction;
+        ;; outside it the check fails rather than mistaking a timeout for one.
+        (tcheck (and evicted (< evict-ms 2000))
+                "a full pending list closes its oldest unauthenticated socket before its deadline")
+        (tcheck (and taken (>= (auth port key (fc/ptr-add c2 48) 104 late) 0) (expect-sync late 104)
+                     (= (push-cmd h 5 107 0 0 0 0) 2)
+                     (expect-fr c2 5 107 0 0) (expect-fr late 5 107 0 0))
+                "20 unauthenticated sockets do not keep a keyed client out"))
+      (let* ((slow (p-dial port)) (frame (fc/xalloc 89))
+             (_ (ffi-memset frame 0 89)) (_2 (put-hdr frame 7 0 72))
+             (hello-ok (and (>= slow 0) (fx= (rd-all slow hello 61 1000) 1)))
+             (t0 (p-ns-now))
+             (q (and hello-ok (drip-until-closed slow frame 0 (+ t0 3500000000))))
+             (dt (/ (- (p-ns-now) t0) 1000000)))
+        (if (>= slow 0) (p-close slow) nil) (fc/xfree frame)
+        (tcheck (and q (> dt 1000)) "a slow writer dripping AUTH bytes cannot extend the AUTH deadline"))
+      (let* ((q (check-silent-loop silent 0 20 t))
+             (dt (/ (- (p-ns-now) t-dial) 1000000)))
+        (tcheck (and q (< dt 5000)) "silent sockets are closed by the AUTH deadline")))
+    (cli-close late)
+    (let ((junked (dial-junk-loop port silent junk 0 20 t)))
+      (tcheck (and junked (check-drained-loop silent 0 20 t)
+                   (>= (auth port key (fc/ptr-add c2 48) 104 late) 0) (expect-sync late 104)
+                   (= (push-cmd h 5 108 0 0 0 0) 2)
+                   (expect-fr c2 5 108 0 0) (expect-fr late 5 108 0 0))
+              "20 garbage-sending sockets are dropped and do not keep a keyed client out"))
     (cli-close late)
     (fc/xfree silent) (fc/xfree hello) (fc/xfree junk) (fc/xfree late) (fc/xfree bad)
     0))
@@ -1025,6 +1090,324 @@
       (fc/xfree gc) (fc/xfree d1) (fc/xfree zsid) (fc/xfree wkey)
       0)))
 
+;; Count directory entries below dp, which opendir returned.
+(def- count-entries-loop ((dp int) (n i64)) -> i64 !ffi
+  (if (= (c-readdir dp) 0) n (count-entries-loop dp (fx+ n 1))))
+
+;; Descriptors pid holds, from /proc, or -1 where the platform has no such directory.
+(def- proc-fd-count ((pid i64)) -> i64 !ffi
+  (let ((dp (c-opendir (cat "/proc/" (str pid) "/fd"))))
+    (if (= dp 0)
+      -1
+      (let ((n (count-entries-loop dp 0)))
+        (c-closedir dp)
+        (- n 2)))))
+
+;; True iff this platform lists a process's descriptors, so a count that fails is a failure, not a skip.
+(def- proc-fds? () -> bool !ffi
+  (let ((dp (c-opendir "/proc/self/fd")))
+    (if (= dp 0) nil (progn (c-closedir dp) t))))
+
+;; True iff pid holds fewer descriptors than before, which needs two valid counts. Without /proc it prints a skip.
+(def- fd-back? ((pid i64) (before i64)) -> bool (!io !ffi)
+  (if (not (proc-fds?))
+    (progn (print "[SKIP] descriptor of a dropped client: /proc not found") t)
+    (let ((now (proc-fd-count pid)))
+      (and (fx> before 0) (fx> now 0) (fx< now before)))))
+
+;; Fork a child that samples pid's descriptor count until dl and exits 0 iff every valid count stays within
+;; limit. The full comparison happens here because an exit status can't carry a large count safely.
+(def- spawn-fd-sampler ((pid i64) (dl i64) (limit i64)) -> i64 !ffi
+  (let ((child (c-fork)))
+    (if (fx= child 0)
+      (let ((best (sample-fds-loop pid dl 0))) (c-exit-now (if (and (> best 0) (<= best limit)) 0 1)) 0)
+      child)))
+
+;; Largest descriptor count seen for pid before dl, sampling about every millisecond, or -1 if a read fails.
+(def- sample-fds-loop ((pid i64) (dl i64) (best i64)) -> i64 !ffi
+  (if (>= (p-ns-now) dl)
+    best
+    (let ((n (proc-fd-count pid)))
+      (if (<= n 0)
+        -1
+        (progn (p-sleep-ms 1) (sample-fds-loop pid dl (if (> n best) n best)))))))
+
+;; Dial n sockets and hold them, for a flooding child.
+(def- hold-sockets-loop ((port i64) (fds int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn (fc/wr-i32! fds (fx* i 4) (p-dial port)) (hold-sockets-loop port fds (fx+ i 1) n))))
+
+;; Fork n children that each dial and hold 250 silent sockets for about two seconds.
+(def- spawn-flooders ((port i64) (pids int) (i i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx>= i n)
+    0
+    (let ((child (c-fork)))
+      (if (fx= child 0)
+        (progn (hold-sockets-loop port (fc/xalloc 1000) 0 250) (p-sleep-ms 2000) (c-exit-now 0) 0)
+        (progn (fc/wr-i32! pids (fx* i 4) child) (spawn-flooders port pids (fx+ i 1) n))))))
+
+;; Reap the n children in pids.
+(def- reap-loop ((pids int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn (p-wait-exit (fc/rd-i32 pids (fx* i 4)) 5000) (reap-loop pids (fx+ i 1) n))))
+
+;; Start a hub with a fresh key and return (cons hub port), or port 0 when it did not start.
+(def- start-hub ((tool str) (keyp str)) -> (pair int i64) (!io !ffi)
+  (let* ((hub (spawn-proc (list tool "push-hub" "0" "--key-out" keyp)))
+         (ln (if (> (fc/rd-i32 hub 0) 0) (rd-line (fc/rd-i32 hub 8) 3000) (cons nil ""))))
+    (cons hub (if (car ln) (parse-listen (cdr ln)) 0))))
+
+;; One fresh hub where an immediate PING follows SYNC. SYNC seen has to mean the client is a member,
+;; so the ping must count it and reach it, with no waiting in between.
+(def- sync-ping-once ((tool str) (dir str) (i i64) (key int) (zsid int) (c int)) -> bool
+    (!io !fs-ro !ffi)
+  (let* ((keyp (cat dir "/sync" (str i) ".key"))
+         (st (start-hub tool keyp))
+         (hub (car st))
+         (port (cdr st))
+         (ok (and (> port 0) (read-key keyp key)
+                  (>= (auth port key zsid 0 c) 0) (expect-sync c 0)
+                  (= (push-cmd hub 5 7 0 0 0 0) 1) (expect-fr c 5 7 0 0))))
+    (cli-close c) (stop-proc hub)
+    ok))
+
+;; Repeat the SYNC-then-PING order on n fresh hubs, so a scheduling race has many chances to show.
+(def- sync-ping-loop ((tool str) (dir str) (i i64) (n i64) (key int) (zsid int) (c int) (ok bool))
+    -> bool (!io !fs-ro !ffi)
+  (if (fx>= i n)
+    ok
+    (sync-ping-loop tool dir (fx+ i 1) n key zsid c (and ok (sync-ping-once tool dir i key zsid c)))))
+
+;; Auth a client whose receive buffer was clamped before it connected, so it stops taking bytes soon.
+(def- auth-clogged ((port i64) (key int) (zsid int) (c int)) -> i64 (!io !ffi)
+  (auth-as-fd (p-dial-rcvbuf port 2048) key zsid 0 0 c))
+
+;; True iff a clamped client that never reads still gets promoted past a snapshot of size bytes.
+(def- clog-promoted? ((tool str) (dir str) (size i64) (key int) (zsid int) (c int) (big int)) -> bool
+    (!io !fs-ro !ffi)
+  (let* ((keyp (cat dir "/search" (str size) ".key")) (st (start-hub tool keyp))
+         (hub (car st)) (port (cdr st))
+         (up (and (> port 0) (read-key keyp key)
+                  (let ((sr (hub-cmd hub (cat "S 1 " (str size) "\n") big size 0 0))) (car sr))
+                  (>= (auth-clogged port key zsid c) 0))))
+    (p-sleep-ms 100)
+    (let ((ok (and up (= (push-cmd hub 5 100 0 0 0 0) 1))))
+      (cli-close c) (stop-proc hub)
+      ok)))
+
+;; Binary-search the largest snapshot a clamped, non-reading client can still be promoted past.
+;; Socket buffers differ by host, so the test finds the size instead of assuming one. It has to get closer
+;; than the 49 bytes of SYNC: with that much room left, SYNC would still fit and block nothing.
+(def- clog-search ((tool str) (dir str) (lo i64) (hi i64) (key int) (zsid int) (c int) (big int)) -> i64
+    (!io !fs-ro !ffi)
+  (if (<= (- hi lo) 32)
+    lo
+    (let ((mid (/ (+ lo hi) 2)))
+      (if (clog-promoted? tool dir mid key zsid c big)
+        (clog-search tool dir mid hi key zsid c big)
+        (clog-search tool dir lo mid key zsid c big)))))
+
+;; Set up a blocked sync worker. The snapshot is the largest a clamped client can be promoted
+;; past, so SYNC itself doesn't fit in the socket and the worker blocks writing it. A 256 KiB frame
+;; sent after that is the positive sign: taken for both clients and back well inside the broadcast
+;; deadline, where a live client with a full socket would have cost that deadline and been evicted,
+;; and a client still catching up wouldn't have counted. Returns the hub, or 0 when the sign is absent.
+(def- clog-setup ((tool str) (dir str) (tag str) (size i64) (key int) (zsid int)
+                  (live int) (slow int) (big int)) -> int (!io !fs-ro !ffi)
+  (let* ((keyp (cat dir "/" tag ".key")) (st (start-hub tool keyp)) (hub (car st)) (port (cdr st))
+         (up (and (> port 0) (read-key keyp key)
+                  (>= (auth-as-fd (p-dial-rcvbuf port 16777216) key zsid 0 0 live) 0) (expect-sync live 0)
+                  (let ((sr (hub-cmd hub (cat "S 1 " (str size) "\n") big size 0 0))) (car sr))
+                  (>= (auth-clogged port key zsid slow) 0))))
+    (p-sleep-ms 100)
+    (let* ((t0 (p-ns-now))
+           (sent (if up (push-cmd hub 1 2 big 262144 0 0) -1))
+           (ms (/ (- (p-ns-now) t0) 1000000)))
+      (if (and (= sent 2) (< ms 100))
+        hub
+        (progn (cli-close live) (cli-close slow) (stop-proc hub) 0)))))
+
+;; Repeat the same setup up to six times, since a loaded host can keep the catch-up from finishing inside
+;; the wait. After every second failure, search for the size again: how much a socket takes can change while
+;; the test runs. Every attempt still has to show the positive sign before any check uses it. Returns the
+;; hub, or 0, and the size it was set up with.
+(def- find-clog ((tool str) (dir str) (tag str) (size i64) (i i64) (key int) (zsid int)
+                 (live int) (slow int) (big int)) -> (pair int i64) (!io !fs-ro !ffi)
+  (let ((hub (clog-setup tool dir (cat tag (str i)) size key zsid live slow big)))
+    (cond
+      ((or (not (= hub 0)) (fx>= i 5)) (cons hub size))
+      ((fx= (fxand i 1) 0) (find-clog tool dir tag size (fx+ i 1) key zsid live slow big))
+      (t (find-clog tool dir tag (clog-search tool dir 131072 4194304 key zsid slow big) (fx+ i 1)
+                    key zsid live slow big)))))
+
+;; Read tag-verified frames until kind/seq arrives, allowing at most n frames before it.
+(def- read-until-loop ((c int) (f int) (kind i64) (seq int) (n i64)) -> bool (!io !ffi)
+  (if (fx<= n 0)
+    nil
+    (and (fx= (next-fr c f 3000) 1)
+         (or (and (fx= (fc/rd-u8 f 0) kind) (= (fc/rd-u64 f 8) seq))
+             (read-until-loop c f kind seq (fx- n 1))))))
+
+;; Read tag-verified frames until kind/seq arrives.
+(def- read-until ((c int) (kind i64) (seq int)) -> bool (!io !ffi)
+  (let* ((f (fc/xalloc 24)) (_ (ffi-memset f 0 24))
+         (ok (read-until-loop c f kind seq 100)))
+    (fr-free f)
+    ok))
+
+;; Write n pings from seq 300 without reading replies, so load can't stretch them past a deadline.
+(def- write-cap-pings-loop ((hub int) (i i64) (n i64)) -> bool (!io !ffi)
+  (if (fx>= i n)
+    t
+    (and (wr-str (fc/rd-i32 hub 4) (cat "P 5 " (str (+ 300 i)) " 0\n"))
+         (write-cap-pings-loop hub (fx+ i 1) n))))
+
+;; Read n OK replies, requiring every one to count want clients.
+(def- ping-count-loop ((hub int) (i i64) (n i64) (want i64) (ok bool)) -> bool (!io !ffi)
+  (if (fx>= i n)
+    ok
+    (let ((r (hub-wait-ok (fc/rd-i32 hub 8))))
+      (ping-count-loop hub (fx+ i 1) n want (and ok (car r) (= (cdr r) want))))))
+
+;; Drain fd until EOF, counting bytes, for a reader child keeping a live client moving.
+(def- drain-fd-loop ((fd i64) (buf int) (n i64)) -> i64 !ffi
+  (let ((got (p-read fd buf 65536)))
+    (if (fx<= got 0) n (drain-fd-loop fd buf (+ n got)))))
+
+;; Fork a child that drains fd until the hub closes it, then exits 0 iff it got exactly want bytes.
+(def- spawn-reader ((fd i64) (want i64)) -> i64 (!io !ffi)
+  (let ((child (c-fork)))
+    (if (fx= child 0)
+      (progn (c-exit-now (if (= (drain-fd-loop fd (fc/xalloc 65536) 0) want) 0 1)) 0)
+      child)))
+
+;; Push 4 MiB as frame seq and read the live client up to it before the reply, because the live client
+;; cannot hold that much unread. True iff the hub counted both clients.
+(def- push-big-both ((hub int) (live int) (seq int) (big int)) -> bool (!io !ffi)
+  (and (wr-str (fc/rd-i32 hub 4) (cat "P 1 " (str seq) " 4194304\n")) (wr-all (fc/rd-i32 hub 4) big 4194304)
+       (read-until live 1 seq)
+       (let ((r (hub-wait-ok (fc/rd-i32 hub 8)))) (and (car r) (= (cdr r) 2)))))
+
+;; True iff a PING got through within 2 s. That is far below the 3 s a blocked worker may take and far above
+;; a pause of this test program, which counts here too. At or over 100 ms it only prints a warning.
+(def- ping-in-time? ((got bool) (ms i64) (what str)) -> bool !io
+  (if (and got (>= ms 100))
+    (print (cat "[WARN] PING while " what " is blocked took " (str ms) " ms, target 100 ms"))
+    nil)
+  (and got (< ms 2000)))
+
+;; Order and progress while SYNC is blocked, then the paused client reading on. The step after SYNC
+;; matters as much as the first: the worker is by then blocked on the queued batch instead, and the
+;; coordinator still has to stay free. Reading frame 2 shows that the batch has started, and its 4 MiB
+;; frame 3 does not fit in the socket. The positive sign that it was still blocked during the ping comes
+;; right after: 4 MiB more count for both clients. They can only have queued behind the batch, since a
+;; client the hub writes to directly would have run into the broadcast deadline and been dropped.
+;; Returns the snapshot size that worked, or 0 after a failure when no client could be held.
+(def- clog-order-checks ((tool str) (dir str) (size0 i64) (key int) (zsid int) (live int) (slow int)
+                         (big int)) -> i64 (!io !fs-ro !ffi)
+  (let* ((found (find-clog tool dir "order" size0 0 key zsid live slow big)) (hub (car found)) (size (cdr found)))
+    (if (= hub 0)
+      (progn (tcheck nil "a clamped client can be held with SYNC blocked") 0)
+      (let* ((t0 (p-ns-now))
+             (sent (push-cmd hub 5 301 0 0 0 0))
+             (got (and (= sent 2) (read-until live 5 301)))
+             (ms (/ (- (p-ns-now) t0) 1000000))
+             (more (and (push-big-both hub live 3 big) (= (push-cmd hub 5 302 0 0 0 0) 2)
+                        (read-until live 5 302))))
+        (tcheck (ping-in-time? got ms "SYNC")
+                "a live client gets a PING while another client's SYNC is blocked")
+        (p-sleep-ms 700)
+        (let* ((head (and more (expect-fr slow 1 1 big size) (expect-sync slow 1)
+                          (expect-fr slow 1 2 big 262144)))
+               (t1 (p-ns-now))
+               (sent2 (if head (push-cmd hub 5 303 0 0 0 0) -1))
+               (got2 (and (= sent2 2) (read-until live 5 303)))
+               (ms2 (/ (- (p-ns-now) t1) 1000000))
+               (held (and got2 (push-big-both hub live 4 big)))
+               ;; Read before printing: a print that stalls would let the hub's 3 s deadline pass.
+               (order (and head (expect-fr slow 5 301 0 0)
+                           (expect-fr slow 1 3 big 4194304) (expect-fr slow 5 302 0 0)
+                           (expect-fr slow 5 303 0 0) (expect-fr slow 1 4 big 4194304))))
+          (tcheck (ping-in-time? got2 ms2 "the batch behind SYNC")
+                  "a live client gets a PING while the batch behind SYNC is blocked")
+          (tcheck held "that batch was still blocked: 4 MiB more queue behind it")
+          (tcheck order
+                  "after pausing, the client reads its image, SYNC and the queued frames in order, tags valid"))
+        (cli-close live) (cli-close slow) (stop-proc hub)
+        size))))
+
+;; The frame cap and the byte cap behind a blocked SYNC. Each overflow has to close the slow socket,
+;; give its descriptor back, and still deliver to the live client. Setup leaves one 256 KiB frame in the
+;; queue, so 63 more frames, or 4 MiB and 3.75 MiB more, fill it exactly.
+(def- clog-cap-checks ((tool str) (dir str) (size i64) (key int) (zsid int) (live int) (slow int)
+                       (big int)) -> i64 (!io !fs-ro !ffi)
+  (let ((hub (car (find-clog tool dir "frames" size 0 key zsid live slow big))))
+    (if (= hub 0)
+      (progn (tcheck nil "the frame cap behind SYNC can be reached") 0)
+      (let* ((pid (fc/rd-i32 hub 0)) (before (proc-fd-count pid))
+             (kept (and (write-cap-pings-loop hub 0 64) (ping-count-loop hub 0 63 2 t)))
+             (dropped (let ((r (hub-wait-ok (fc/rd-i32 hub 8)))) (and (car r) (= (cdr r) 1))))
+             (_ (p-sleep-ms 50))
+             (back (fd-back? pid before))
+             (delivered (and dropped (read-until live 5 363))))
+        (tcheck (and kept delivered back (drains-to-eof (fc/rd-i32 slow 0) 700))
+                "64 frames queue behind SYNC, the next drops and closes the client, the live one still gets it")
+        (cli-close live) (cli-close slow) (stop-proc hub)
+        0)))
+  (let ((hub (car (find-clog tool dir "bytes" size 0 key zsid live slow big))))
+    (if (= hub 0)
+      (progn (tcheck nil "the byte cap behind SYNC can be reached") 0)
+      (let* ((pid (fc/rd-i32 hub 0)) (before (proc-fd-count pid))
+             (reader (spawn-reader (fc/rd-i32 live 0) 8388805))
+             (kept (and (= (push-cmd hub 1 3 big 4194304 0 0) 2) (= (push-cmd hub 1 4 big 3932160 0 0) 2)))
+             (dropped (= (push-cmd hub 1 5 big 1 0 0) 1))
+             (_ (p-sleep-ms 50))
+             (back (fd-back? pid before))
+             (closed (and dropped (drains-to-eof (fc/rd-i32 slow 0) 700))))
+        (progn
+          (cli-close slow) (stop-proc hub)
+          (tcheck (and kept closed back (= (p-wait-exit reader 5000) 0))
+                  "exactly 8 MiB of payloads queue behind SYNC, one byte more drops and closes the client, the live one gets every byte"))
+        (cli-close live)
+        0))))
+
+;; Hardening part 4: hard limits under a parallel flood, a clogged client, and SYNC order.
+(def- harden-limits ((tool str) (dir str)) -> i64 (!io !fs-ro !ffi)
+  (let ((key (fc/xalloc 32)) (zsid (fc/xalloc 8)) (c (cli-new)) (c2 (cli-new))
+        (pids (fc/xalloc 16)) (big (fc/xalloc 4194304)))
+    (ffi-memset zsid 0 8) (ffi-memset big 66 4194304)
+    (tcheck (sync-ping-loop tool dir 0 20 key zsid c t)
+            "a PING sent the moment SYNC arrives counts that client, 20 fresh hubs in a row")
+    (let* ((size0 (clog-search tool dir 131072 4194304 key zsid c big))
+           (size (clog-order-checks tool dir size0 key zsid c c2 big)))
+      (if (> size 0) (clog-cap-checks tool dir size key zsid c c2 big) 0))
+    (let* ((keyp (cat dir "/flood.key")) (st (start-hub tool keyp)) (hub (car st)) (port (cdr st))
+           (pid (fc/rd-i32 hub 0))
+           (up (and (> port 0) (read-key keyp key)
+                    (>= (auth port key zsid 0 c) 0) (expect-sync c 0)))
+           (listed (proc-fds?))
+           (base (if up (proc-fd-count pid) -1))
+           (sampler (if (> base 0) (spawn-fd-sampler pid (+ (p-ns-now) 1500000000) (+ base 33)) -1)))
+      (if up (spawn-flooders port pids 0 4) 0)
+      ;; The 4 MiB broadcast to a client that has stopped reading is what keeps the coordinator
+      ;; busy while four children dial 1,000 sockets at it. The backlog has to hold them. The
+      ;; bound allows 32 handshake records, evicted workers included, plus the one accepted socket
+      ;; waiting for a record to free up. The record cap is not reached by this test.
+      (let* ((pushed (and up (>= (push-cmd hub 1 1 big 4194304 0 0) 0)))
+             (rc (p-wait-exit sampler 5000))
+             (keyed (and pushed (>= (auth port key (fc/ptr-add c 48) 1 c2) 0) (expect-sync c2 1))))
+        (if listed
+          (tcheck (and (> base 0) (= rc 0))
+                  "descriptors stay bounded while a broadcast keeps the coordinator busy")
+          (print "[SKIP] descriptor bound: /proc not found"))
+        (tcheck keyed "a keyed client still gets in after four parallel flooders dial 1,000 sockets")
+        (reap-loop pids 0 4)
+        (cli-close c) (cli-close c2) (stop-proc hub)))
+    (fc/xfree big) (fc/xfree pids) (fc/xfree c2) (fc/xfree c) (fc/xfree zsid) (fc/xfree key)
+    0))
+
 ;; CLI entrypoint matching test_touch_dev_push {hub|daemon|hardening} ...
 (def main () -> i64 (!io !fs-ro !fs-rw !ffi)
   (p-ign-sigpipe)
@@ -1041,6 +1424,7 @@
                 (progn (harden-host-reload (at args 1) (at args 2) (at args 3))
                        (harden-rst-and-slow (at args 1) (at args 3))
                        (harden-http-and-watch (at args 1) (at args 3))
+                       (harden-limits (at args 1) (at args 3))
                        (if (= (fc/c-slot-get 10) 0) 0 1)))
                (t (progn (print-err "usage: test_touch_dev_push hub TOOL DIR | daemon DAEMON TOOL APP DIR | hardening TOOL AMBC DIR") 2))))
          (frc (if (and (= rc 0) (> (fc/c-slot-get 10) 0)) 1 rc)))
