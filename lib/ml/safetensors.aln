@@ -276,7 +276,8 @@
   ;; @opt-hot
   (def- esc-first-special ((raw str) (i i64) (n i64)) -> i64
     (if (fx>= i n) n
-      (let ((b (byte raw i))) (if (or (fx< b 32) (fx= b 34) (fx= b 92)) i (esc-first-special raw (fx+ i 1) n)))))
+      (let ((b (byte raw i)))
+        (if (or (fx< b 32) (fx= b 34) (fx= b 92)) i (esc-first-special raw (fx+ i 1) n)))))
 
   ;; Prepends JSON-escaped chunks of raw[i..n) onto reverse chunk list acc, skipping plain ASCII spans in bulk.
   ;; @opt-hot
@@ -296,11 +297,11 @@
   ;; Prepends header JSON chunks for (name dtype shape raw) entries onto reverse chunk list acc.
   (def- header-chunks ((entries (list any)) (off i64) (acc (list str))) -> (list str)
     (if (null entries) acc
-      (let* ((e (car entries)) (nb (len (nth 3 e)))
-             (a1 (esc-chunks (nth 0 e) 0 (len (nth 0 e)) (cons ",\"" acc)))
+      (let* ((e (car entries)) (name (nth 0 e)) (end (fx+ off (len (nth 3 e))))
+             (a1 (esc-chunks name 0 (len name) (cons ",\"" acc)))
              (a2 (join-dims-acc (nth 2 e) "," t (cons "\",\"shape\":[" (cons (nth 1 e) (cons "\":{\"dtype\":\"" a1)))))
-             (a3 (cons "]}" (cons (str (fx+ off nb)) (cons "," (cons (str off) (cons "],\"data_offsets\":[" a2)))))))
-        (header-chunks (cdr entries) (fx+ off nb) a3))))
+             (a3 (cons "]}" (cons (str end) (cons "," (cons (str off) (cons "],\"data_offsets\":[" a2)))))))
+        (header-chunks (cdr entries) end a3))))
 
   ;; Header JSON (with a small __metadata__ block) for (name dtype shape raw-bytes) entries.
   ;; Uses bytes-concat directly so >64 MiB headers enforce the exact runtime string-length cap without strbuf templates.
@@ -317,7 +318,7 @@
 
   ;; Spaces that pad a header of hl bytes so the data section starts 8-byte aligned.
   (def- pad-len ((hl i64)) -> i64
-    (fxmod (fx- 8 (fxmod (fx+ 8 hl) 8)) 8))
+    (fxand (fx- 0 hl) 7))
 
   ;; Byte cap of one tensor name in the native loader (RT_ST_MAX_NAME).
   (def- max-name-bytes () -> i64 4096)
@@ -338,8 +339,13 @@
 
   ;; True when e is a proper four-element (name dtype shape raw-bytes) list.
   (def- entry4-p ((e any)) -> bool
-    (and (pairp e) (pairp (cdr e)) (pairp (cdr (cdr e))) (pairp (cdr (cdr (cdr e))))
-         (null (cdr (cdr (cdr (cdr e)))))))
+    (and (pairp e)
+         (let ((r1 (cdr e)))
+           (and (pairp r1)
+                (let ((r2 (cdr r1)))
+                  (and (pairp r2)
+                       (let ((r3 (cdr r2)))
+                         (and (pairp r3) (null (cdr r3))))))))))
 
   ;; True when a tensor name survives the loader: valid UTF-8 (escaped NUL is refused), at most 4096 bytes,
   ;; not the reserved "__metadata__" member and not already used by an earlier entry.
@@ -372,18 +378,21 @@
 
   ;; Why the loader would refuse entry e (whose name must not be in seen), or nil when it is valid.
   (def- entry-error ((e any) (seen (&map str bool))) -> (? str)
-    (cond
-      ((not (entry4-p e)) "not a (name dtype shape raw-bytes) list")
-      ((not (name-ok (car e) seen))
-       "name must be valid UTF-8 without NUL, at most 4096 bytes, unique and not __metadata__")
-      ((not (and (stringp (nth 1 e)) (fx> (st-dtype-size (nth 1 e)) 0))) "unknown dtype")
-      ((not (dims-ok (nth 2 e) 0)) "shape must be a list of at most 8 nonnegative fixnum dims")
-      ((not (stringp (nth 3 e))) "raw bytes must be a string")
-      (t (let ((nb (nbytes-u64 (st-dtype-size (nth 1 e)) (nth 2 e))))
-           (cond
-             ((< nb 0) "shape element count or byte size overflows uint64")
-             ((not (= (len (nth 3 e)) nb)) "payload length does not match dtype and shape")
-             (t nil))))))
+    (if (not (entry4-p e))
+      "not a (name dtype shape raw-bytes) list"
+      (let* ((dt (nth 1 e)) (sh (nth 2 e)) (raw (nth 3 e))
+             (es (if (stringp dt) (st-dtype-size dt) 0)))
+        (cond
+          ((not (name-ok (car e) seen))
+           "name must be valid UTF-8 without NUL, at most 4096 bytes, unique and not __metadata__")
+          ((fx<= es 0) "unknown dtype")
+          ((not (dims-ok sh 0)) "shape must be a list of at most 8 nonnegative fixnum dims")
+          ((not (stringp raw)) "raw bytes must be a string")
+          (t (let ((nb (nbytes-u64 es sh)))
+               (cond
+                 ((< nb 0) "shape element count or byte size overflows uint64")
+                 ((not (= (len raw) nb)) "payload length does not match dtype and shape")
+                 (t nil))))))))
 
   ;; Decimal digits of a nonnegative fixnum (acc starts at 1).
   ;; @opt-hot
@@ -394,32 +403,31 @@
   (def- dims-json-len ((xs (list any)) (acc i64)) -> i64
     (if (null xs) acc (dims-json-len (cdr xs) (fx+ acc (fx+ (dec-len (car xs) 1) (if (null (cdr xs)) 0 1))))))
 
-  ;; Bytes esc-chunks writes for raw[i..n), skipping plain ASCII runs in bulk.
+  ;; Counts the bytes esc-chunks writes for raw[i..n).
   ;; @opt-hot
   (def- esc-len ((raw str) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n) acc
-      (let* ((p (esc-first-special raw i n)) (a1 (fx+ acc (fx- p i))))
+      (let* ((p (esc-first-special raw i n))
+             (a1 (fx+ acc (fx- p i))))
         (if (fx>= p n) a1
           (let ((b (byte raw p)))
             (esc-len raw (fx+ p 1) n (fx+ a1 (if (or (fx= b 34) (fx= b 92)) 2 6))))))))
 
-  ;; Bytes header-chunks writes for a validated entry whose data starts at off, with its separating comma.
-  (def- member-len ((e any) (off i64) (nb i64)) -> i64
-    (fx+ (fx+ 41 (esc-len (nth 0 e) 0 (len (nth 0 e)) 0))
-         (fx+ (fx+ (len (nth 1 e)) (fx+ 2 (dims-json-len (nth 2 e) 0)))
-              (fx+ 3 (fx+ (dec-len off 1) (dec-len (fx+ off nb) 1))))))
-
   ;; Validates entries[idx..] like rt_st_parse_header: (ok . (hb . exact-total)) or (err . why).
   (def- scan-entries ((xs any) (idx i64) (seen (!map str bool)) (hb i64) (db i64)) -> (pair sym any)
     (cond
-      ((null xs) (cons 'ok (cons hb (fx+ (fx+ 8 (fx+ hb (pad-len hb))) db))))
+      ((null xs) (cons 'ok (cons hb (fx+ (fx+ 8 (fxand (fx+ hb 7) -8)) db))))
       ((not (pairp xs)) (cons 'err "st-encode-raw: entries must be a proper list"))
       (t
        (let* ((e (car xs)) (why (entry-error e seen)))
          (if (stringp why)
            (cons 'err (cat "st-encode-raw: entry " (str idx) ": " why))
-           (let ((nb (len (nth 3 e))))
-             (scan-entries (cdr xs) (fx+ idx 1) (put seen (nth 0 e) t) (fx+ hb (member-len e db nb)) (fx+ db nb))))))))
+           (let* ((name (nth 0 e)) (end (fx+ db (len (nth 3 e))))
+                  (ml (fx+ 46 (fx+ (esc-len name 0 (len name) 0)
+                                   (fx+ (len (nth 1 e))
+                                        (fx+ (dims-json-len (nth 2 e) 0)
+                                             (fx+ (dec-len db 1) (dec-len end 1))))))))
+             (scan-entries (cdr xs) (fx+ idx 1) (put seen name t) (fx+ hb ml) end)))))))
 
   ;; Validates entries and returns (ok . (hb . total-bytes)) or (err . why).
   (def- encoded-size-info ((entries (list any))) -> (pair sym any)

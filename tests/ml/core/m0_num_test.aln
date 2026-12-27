@@ -514,6 +514,22 @@
     (assert-eq "unpack-f64-vec-le len" 8 (f64-vec-len fv64-rt))
     (check-f64-vec-rt-loop fv64 fv64-rt 0 8)))
 
+;; Check exact little-endian output for signed zeros, subnormals and noncanonical NaNs.
+(def- test-bin-codec-packed-lanes () -> bool
+  (let* ((a (f32-vec-set (f32-vec-make 17 -0.0) 16 (f32-bits->f64 1)))
+         (b (f64-vec-set (f64-vec-make 9 -0.0) 8 (bits->f64 1)))
+         (a-bytes (bc/pack-f32-vec-le a))
+         (b-bytes (bc/pack-f64-vec-le b))
+         (a-nan (bc/pack-f32-vec-le (f32-vec-set a 0 (f32-bits->f64 4290772993))))
+         (b-nan (bc/pack-f64-vec-le (f64-vec-set b 0 (bits->f64 18444492273895866369)))))
+    (assert-eq "packed f32 negative zero" 2147483648 (bc/unpack-u32-le a-bytes 0))
+    (assert-eq "packed f32 subnormal tail" 1 (bc/unpack-u32-le a-bytes 64))
+    (assert-eq "packed f64 negative zero" (cons 0 2147483648) (bc/unpack-u64-le b-bytes 0))
+    (assert-eq "packed f64 subnormal tail" (cons 1 0) (bc/unpack-u64-le b-bytes 64))
+    (assert-eq "f32 NaN is canonical in packed bytes" 2143289344 (bc/unpack-u32-le a-nan 0))
+    (assert-eq "f64 NaN is canonical in packed bytes" (cons 0 2146959360) (bc/unpack-u64-le b-nan 0))
+    t))
+
 ;; ---------------------------------------------------------------------------
 ;; 4b. Bulk vector pack edge pins: NaN guard, chunk boundaries, large vectors
 ;; ---------------------------------------------------------------------------
@@ -1501,6 +1517,7 @@
         (test-bin-codec-exhaustive)
         (print "M0-4b: ml.bin_codec bulk pack edge vectors + 262,144-lane parity...")
         (test-bulk-pack-edge-vectors)
+        (test-bin-codec-packed-lanes)
         (print "M0-5: ml.math_pure 60-digit libm fixtures + special cases...")
         (test-math-pure-golden golden)
         (print "M0-6: ml.philox Random123 vectors + uniform/normal f32-vec...")

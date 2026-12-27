@@ -282,7 +282,8 @@
 
 ;; A name with every JSON escape class the writer emits (quote, backslash, control bytes) plus DEL and UTF-8.
 (def- esc-name () -> str
-  (cat "q\"" (bytes-byte 1) "\\" (bytes-byte 31) (bytes-byte 127) "e" (bytes-byte 195) (bytes-byte 169)))
+  (cat "q\"" (bytes-byte 1) "\\" (bytes-byte 31) (bytes-byte 127)
+       "e" (bytes-byte 195) (bytes-byte 169) "\"tail\\" (bytes-byte 3)))
 
 ;; Entry sets the native loader refuses: st-encode-raw must return Err, never a malformed image (R87).
 (def- bad-encodes () -> (list any)
