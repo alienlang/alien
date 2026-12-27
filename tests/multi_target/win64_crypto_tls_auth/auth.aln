@@ -1,0 +1,325 @@
+;;; Web and MVC authentication cases for win64_crypto_tls_auth_parity_test.aln.
+;;; PKCE, CSRF tokens, OIDC discovery and ID tokens, signed webhooks, sealed auth envelopes,
+;;; recovery codes, lockout arithmetic and the WebAuthn CBOR subset are all pure logic with
+;;; fixed clocks and fixed keys, which makes them exactly comparable.
+
+(import ca_show :as w)
+(import crypto :as c)
+(import mvc.auth_cbor :as cb)
+(import mvc.auth_core :as ac)
+(import mvc.auth_mfa_core :as mf)
+(import mvc.auth_oidc :as ao)
+(import result :as res)
+(import web.auth :as auth)
+(import web.oidc :as oidc)
+(import web.ratelimit_core :as rlc)
+(import web.webhook_core :as wh)
+(import webauth :as wa)
+
+;; Public test keys and the RFC 7636 verifier.
+(def- key32 () -> str "0123456789abcdef0123456789abcdef")
+(def- verifier () -> str "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+(def- issuer () -> str "https://id.example.com")
+(def- nonce () -> str "n-0123456789abcdef")
+(def- state () -> str "s-0123456789abcdefXYZ")
+
+;; Rate limiter decision as one line of integers.
+(def- rate ((r auth/RateLimitRes)) -> str
+  (cat (if (auth/ratelimitres-allowed r) "1" "0") "/" (str (auth/ratelimitres-retry-after-ms r))
+       "/" (str (auth/ratelimitres-remaining r))))
+
+;; PKCE, CSRF and the token bucket.
+(def- web-auth-cases () -> str
+  (let* ((tok (w/must (auth/csrf-token-make (key32) "sess-99" "nonce-0123456789abcdef")))
+         (rl (w/must (auth/rate-limiter-new (auth/make-ratelimitcfg 2 2 3))))
+         (r1 (auth/rate-limiter-check rl "k1" 1000 1))
+         (r2 (auth/rate-limiter-check (auth/ratelimitres-limiter r1) "k1" 1000 1))
+         (r3 (auth/rate-limiter-check (auth/ratelimitres-limiter r2) "k1" 1000 1))
+         (r4 (auth/rate-limiter-check (auth/ratelimitres-limiter r3) "k1" 1500 1))
+         (r5 (auth/rate-limiter-check (auth/ratelimitres-limiter r4) "k1" 900 1)))
+    (cat (w/check-text "pkce rfc7636" (w/must (auth/pkce-code-challenge-s256 (verifier)))
+           "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+      (w/check-ints "pkce verdicts" (list (if (auth/pkce-verify-s256 (verifier) "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM") 1 0)
+              (if (auth/pkce-verify-s256 (verifier) "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cN") 1 0)
+              (if (auth/pkce-verifier-valid-p (verifier)) 1 0)
+              (if (auth/pkce-verifier-valid-p (sub (verifier) 0 42)) 1 0)
+              (if (auth/pkce-verifier-valid-p (cat (sub (verifier) 0 42) "+")) 1 0)
+              (if (auth/pkce-verifier-valid-p (cat (verifier) (verifier) (sub (verifier) 0 42))) 1 0)) (list 1 0 1 0 0 1))
+      (w/check-text "csrf token" tok "bm9uY2UtMDEyMzQ1Njc4OWFiY2RlZg.rACTqWagrHJCipz01nSsvZPteiPH653qvtk2mns-2H0")
+      (w/check-ints "csrf verdicts" (list (if (auth/csrf-verify (key32) "sess-99" tok tok) 1 0)
+              (if (auth/csrf-verify (key32) "sess-other" tok tok) 1 0)
+              (if (auth/csrf-verify (key32) "sess-99" tok "bad") 1 0)
+              (if (auth/csrf-verify (key32) "sess-99" "" "") 1 0)
+              (if (auth/csrf-safe-method-p "GET") 1 0) (if (auth/csrf-safe-method-p "POST") 1 0)) (list 1 0 0 0 1 0))
+      (w/check-text "rate limiter" (cat (rate r1) " " (rate r2) " " (rate r3) " " (rate r4) " " (rate r5))
+        "1/0/1 1/0/0 0/500/0 1/0/0 0/500/0")
+      (w/check-err "rate limiter bad config" (match (auth/rate-limiter-new (auth/make-ratelimitcfg 0 10 100))
+          ((res/Ok _) (res/Ok "accepted")) ((res/Err e) (res/Err e))) "rate-limit: capacity must be in 1..1000000000"))))
+
+;; Discovery document with the given issuer and token endpoint.
+(def- discovery ((iss str) (token str)) -> str
+  (cat "{\"issuer\":\"" iss "\",\"authorization_endpoint\":\"https://id.example.com/authorize\","
+       "\"token_endpoint\":\"" token "\",\"jwks_uri\":\"https://id.example.com/jwks\","
+       "\"response_types_supported\":[\"code\"],\"code_challenge_methods_supported\":[\"S256\"]}"))
+
+;; ID token claims with the given nonce and expiry.
+(def- id-claims ((nc str) (exp i64)) -> str
+  (cat "{\"iss\":\"" (issuer) "\",\"sub\":\"user-42\",\"aud\":\"client-abc\",\"exp\":" (str exp)
+       ",\"iat\":1699999990,\"nonce\":\"" nc "\"}"))
+
+;; Verified claims or the refusal, as text.
+(def- id-token ((tok str)) -> str
+  (match (oidc/oidc-verify-id-token tok (oidc/OidcKeyHs256 (key32))
+           (oidc/make-oidcverifycfg (issuer) "client-abc" (nonce) 1700000000 30 nil 3600))
+    ((res/Ok v) (cat (oidc/oidcidtokenclaims-iss v) " " (oidc/oidcidtokenclaims-sub v) " "
+                     (str (oidc/oidcidtokenclaims-exp v)) " " (str (oidc/oidcidtokenclaims-iat v))))
+    ((res/Err e) (cat "Err " e))))
+
+;; Discovery, authorization URL, callback, token response and ID token.
+(def- oidc-cases () -> str
+  (let* ((d (w/must (oidc/oidc-parse-discovery (discovery (issuer) "https://id.example.com/token") (issuer))))
+         (client (w/must (oidc/oidc-client-cfg-build "client-abc" "https://app.example.com/cb"
+                                                          (list "profile" "email"))))
+         (good (w/must (wa/jwt-sign-hs256 (key32) (id-claims (nonce) 1700000600))))
+         (d1 (bytes-find-byte good 0 46))
+         (tampered (let ((i (fx+ (bytes-find-byte good (fx+ d1 1) 46) 1)))
+                     (cat (sub good 0 i) (if (fx= (byte good i) 65) "B" "A") (sub good (fx+ i 1) (len good))))))
+    (cat (w/check-text "oidc discovery" (cat (oidc/oidcdiscovery-issuer d) " " (oidc/oidcdiscovery-token-endpoint d) " "
+                (str (oidc/oidcdiscovery-code-challenge-methods d)))
+                  "https://id.example.com https://id.example.com/token (\"S256\")")
+      (w/check-text "oidc auth url" (w/must (oidc/oidc-build-auth-url client d (state) (nonce) (verifier))) (cat
+        "https://id.example.com/authorize?response_type=code&client_id=client-abc&redirect_uri=https%3A%2"
+        "F%2Fapp.example.com%2Fcb&scope=openid%20profile%20email&state=s-0123456789abcdefXYZ&nonce=n-0123"
+        "456789abcdef&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S2" "56"))
+      (w/check-err "oidc discovery mixup" (match (oidc/oidc-parse-discovery (discovery "https://evil.example.com"
+        "https://id.example.com/t") (issuer))
+          ((res/Ok _) (res/Ok "accepted")) ((res/Err e) (res/Err e))) "oidc: discovery issuer mismatch (mix-up attack refused)")
+      (w/check-err "oidc discovery downgrade" (match (oidc/oidc-parse-discovery (discovery (issuer) "http://id.example.com/t")
+        (issuer))
+          ((res/Ok _) (res/Ok "accepted")) ((res/Err e) (res/Err e))) "oidc: token_endpoint must use https://")
+      (w/check-text "oidc callback" (match (oidc/oidc-validate-callback (cat "code=abc123&state=" (state)) (state))
+          ((res/Ok v) (cat (oidc/oidccallback-code v) " " (oidc/oidccallback-state v)))
+          ((res/Err e) (cat "Err " e))) "abc123 s-0123456789abcdefXYZ")
+      (w/check-text "oidc callback wrong state" (match (oidc/oidc-validate-callback (cat "code=abc123&state=" (nonce)) (state))
+          ((res/Ok _) "accepted") ((res/Err e) (cat "Err " e))) "Err oidc: callback state mismatch (CSRF refused)")
+      (w/check-text "oidc callback duplicate" (match (oidc/oidc-validate-callback (cat "code=a&code=b&state=" (state)) (state))
+          ((res/Ok _) "accepted") ((res/Err e) (cat "Err " e))) "Err oidc: duplicate callback parameter code")
+      (w/check-text "oidc token response" (match (oidc/oidc-parse-token-response
+                 (cat "{\"access_token\":\"at-1\",\"token_type\":\"Bearer\",\"expires_in\":3600,"
+                      "\"id_token\":\"" good "\",\"refresh_token\":\"rt-1\",\"scope\":\"openid email\"}"))
+          ((res/Ok v) (cat (oidc/oidctokenresp-access-token v) " " (oidc/oidctokenresp-token-type v) " "
+                           (str (oidc/oidctokenresp-expires-in v)) " " (str (len (oidc/oidctokenresp-id-token v)))))
+          ((res/Err e) (cat "Err " e))) "at-1 Bearer 3600 255")
+      (w/check-text "oidc token response mac" (match (oidc/oidc-parse-token-response
+        "{\"access_token\":\"a\",\"token_type\":\"MAC\",\"id_token\":\"x.y.z\"}")
+          ((res/Ok _) "accepted") ((res/Err e) (cat "Err " e))) "Err oidc: token_type must be Bearer")
+      (w/check-text "oidc id token" (id-token good) "https://id.example.com user-42 1700000600 1699999990")
+      (w/check-text "oidc id token tampered" (id-token tampered) "Err oidc: id_token rejected: webauth: JWT signature mismatch")
+      (w/check-text "oidc id token wrong nonce" (id-token (w/must (wa/jwt-sign-hs256 (key32) (id-claims "n-other000000000"
+        1700000600)))) "Err oidc: nonce mismatch (replay refused)")
+      (w/check-text "oidc id token expired" (id-token (w/must (wa/jwt-sign-hs256 (key32) (id-claims (nonce) 1699999000))))
+        "Err oidc: id_token rejected: webauth: expired token"))))
+
+;; Name of a webhook error. The printed tag of a data value is not a stable answer.
+(def- wh-error ((e wh/WebhookError)) -> str
+  (match e
+    ((wh/WebhookErrNoClock) "no-clock") ((wh/WebhookErrInvalidPolicy) "invalid-policy")
+    ((wh/WebhookErrWeakKey) "weak-key") ((wh/WebhookErrInvalidId) "invalid-id")
+    ((wh/WebhookErrInvalidSignature) "invalid-signature") ((wh/WebhookErrReplayExpired) "replay-expired")
+    ((wh/WebhookErrReplayFuture) "replay-future") ((wh/WebhookErrInvalidUrl) "invalid-url")
+    ((wh/WebhookErrDnsFailed) "dns-failed") ((wh/WebhookErrSsrfBlocked) "ssrf-blocked")
+    ((wh/WebhookErrIpv6TlsUnsupported) "ipv6-tls-unsupported")))
+
+;; Name of a deduplication decision.
+(def- wh-decision ((d wh/WebhookDedupDecision)) -> str
+  (match d ((wh/WebhookNew) "new") ((wh/WebhookDuplicate) "duplicate") ((wh/WebhookDedupRejected) "rejected")))
+
+;; Webhook verdict as text, because its errors are a closed data type.
+(def- wh-verdict ((r (res/Result i64 wh/WebhookError))) -> str
+  (match r ((res/Ok v) (str v)) ((res/Err e) (cat "Err " (wh-error e)))))
+
+;; The URL stage checks syntax and scheme only, and it keeps a literal address beside the
+;; host so the address stage can classify it. A loopback URL is therefore accepted here
+;; by design, and the resolved-address cases below are where it must be refused.
+(def- wh-url ((url str)) -> str
+  (match (wh/webhook-validate-url (wh/webhook-default-ssrf-policy) url)
+    ((res/Ok v) (cat (wh/webhookurl-authority v) ":" (str (wh/webhookurl-port v)) (wh/webhookurl-target v)
+                     (if (null (wh/webhookurl-ip v)) " dns" " literal")))
+    ((res/Err e) (cat "Err " (wh-error e)))))
+
+;; Addresses offered for dialing, or the SSRF refusal. One bad address refuses the set.
+(def- wh-ips ((answers (list str))) -> str
+  (match (wh/webhook-validate-resolved-ips (wh/webhook-default-ssrf-policy) answers)
+    ((res/Ok v) (cat "ok " (str (len v)))) ((res/Err e) (wh-error e))))
+
+;; Signed webhooks, replay windows, rotation, URL policy, backoff and deduplication.
+(def- webhook-cases () -> str
+  (let* ((keys (wh/make-webhookkeyset (key32) nil 0))
+         (old (wh/make-webhookkeyset "fedcba9876543210fedcba9876543210" nil 0))
+         (cfg (wh/webhook-default-verify-cfg))
+         (sig (w/must (wh/webhook-sign keys "evt-1" 1000 "hello" nil)))
+         (meta (w/must (wh/webhook-sign keys "evt-1" 1000 "hello" "event-type")))
+         (old-sig (w/must (wh/webhook-sign old "evt-1" 1000 "hello" nil)))
+         (cache (or (wh/webhook-dedup-new 10 300) (error "dedup cache")))
+         (first (wh/webhook-dedup-check cache "scope" "evt-1" 1000)))
+    (cat (w/check-text "webhook signature" sig
+           "t=1000,v1=407facc137a4af586a63727fbeddd2d7a0a679d15f9a58fdbd990d8182bb0273")
+      (w/check-text "webhook metadata signature" meta "t=1000,v1=364bcf6b61abe7faf49f5c520f5cb592aa6b9f11252c211c288090c3c88ccc9d")
+      (w/check-text "webhook verify" (wh-verdict (wh/webhook-verify-signature keys cfg 1300 "evt-1" sig "hello" nil)) "1000")
+      (w/check-text "webhook expired" (wh-verdict (wh/webhook-verify-signature keys cfg 1301 "evt-1" sig "hello" nil))
+        "Err replay-expired")
+      (w/check-text "webhook future" (wh-verdict (wh/webhook-verify-signature keys cfg 969 "evt-1" sig "hello" nil))
+        "Err replay-future")
+      (w/check-text "webhook tampered" (wh-verdict (wh/webhook-verify-signature keys cfg 1000 "evt-1" sig "helloo" nil))
+        "Err invalid-signature")
+      (w/check-text "webhook metadata mismatch" (wh-verdict (wh/webhook-verify-signature keys cfg 1000 "evt-1" meta "hello" nil))
+        "Err invalid-signature")
+      (w/check-text "webhook rotated" (wh-verdict (wh/webhook-verify-signature (wh/make-webhookkeyset (key32)
+        "fedcba9876543210fedcba9876543210" 1000)
+                                     cfg 1000 "evt-1" old-sig "hello" nil)) "1000")
+      (w/check-text "webhook retired" (wh-verdict (wh/webhook-verify-signature (wh/make-webhookkeyset (key32)
+        "fedcba9876543210fedcba9876543210" 999)
+                                     cfg 1000 "evt-1" old-sig "hello" nil)) "Err invalid-signature")
+      (w/check-text "webhook url" (wh-url "https://hooks.example.com/a?b=1") "hooks.example.com:443/a?b=1 dns")
+      (w/check-text "webhook url http refusal" (wh-url "http://hooks.example.com/a") "Err ssrf-blocked")
+      (w/check-text "webhook loopback urls syntax accepted"
+        (cat (wh-url "https://127.0.0.1/a") " | " (wh-url "https://[::1]/a"))
+        "127.0.0.1:443/a literal | [::1]:443/a literal")
+      (w/check-text "webhook loopback ssrf refusals"
+        (cat (wh-ips (list "127.0.0.1")) " | " (wh-ips (list "::1")) " | "
+             (wh-ips (list "8.8.8.8" "127.0.0.1")) " | " (wh-ips (list "8.8.8.8" "::1")))
+        "ssrf-blocked | ssrf-blocked | ssrf-blocked | ssrf-blocked")
+      (w/check-text "webhook resolved addresses"
+        (cat (wh-ips (list "8.8.8.8")) " | " (wh-ips (list "10.0.0.7"))) "ok 1 | ssrf-blocked")
+      (w/check-ints "webhook backoff" (list (wh/webhook-backoff-ms 0 100 1000 576460752303423488 nil)
+              (wh/webhook-backoff-ms 3 100 1000 576460752303423488 nil)
+              (wh/webhook-backoff-ms 10 100 1000 576460752303423488 nil)
+              (wh/webhook-backoff-ms 2 100 10000 576460752303423488 5)
+              (wh/webhook-backoff-ms 2 100 10000 576460752303423488 20)) (list 50 400 500 5000 10000))
+      (w/check-text "webhook dedup"
+        (cat "1000=" (wh-decision (car first))
+             " 1299=" (wh-decision (car (wh/webhook-dedup-check (cdr first) "scope" "evt-1" 1299)))
+             " 1300=" (wh-decision (car (wh/webhook-dedup-check (cdr first) "scope" "evt-1" 1300)))
+             " 1301=" (wh-decision (car (wh/webhook-dedup-check (cdr first) "scope" "evt-1" 1301)))
+             " 1302=" (wh-decision (car (wh/webhook-dedup-check (cdr first) "scope" "evt-1" 1302)))
+             " other=" (wh-decision (car (wh/webhook-dedup-check (cdr first) "other" "evt-1" 1000))))
+        "1000=new 1299=duplicate 1300=duplicate 1301=new 1302=new other=new"))))
+
+;; Decoded CBOR subset value, rendered without maps or floats.
+(def- cbor-show ((v cb/CborV)) -> str
+  (match v
+    ((cb/CbInt n) (cat "i" (str n)))
+    ((cb/CbBytes b) (cat "b" (w/hex b)))
+    ((cb/CbText s) (cat "t" s))
+    ((cb/CbArr xs) (cat "[" (cbor-items xs "") "]"))
+    ((cb/CbMap kvs) (cat "{" (cbor-pairs kvs "") "}"))
+    ((cb/CbBool b) (if b "true" "false"))
+    ((cb/CbNull) "null")))
+(def- cbor-items ((xs (list cb/CborV)) (acc str)) -> str
+  (if (null xs) acc (cbor-items (cdr xs) (cat acc (if (equal acc "") "" " ") (cbor-show (car xs))))))
+(def- cbor-pairs ((kvs (list (pair cb/CborV cb/CborV))) (acc str)) -> str
+  (if (null kvs) acc
+    (cbor-pairs (cdr kvs) (cat acc (if (equal acc "") "" " ") (cbor-show (car (car kvs))) "="
+                               (cbor-show (cdr (car kvs)))))))
+
+;; Lockout decision as text.
+(def- lock ((v mf/LockOutcome)) -> str
+  (match v ((mf/LkCharge n) (cat "charge " (str n))) ((mf/LkDeny n) (cat "deny " (str n)))))
+
+;; Sealed envelopes, challenge slots, recovery codes, lockout and CBOR.
+(def- mvc-cases () -> str
+  (let* ((ks (w/must (ac/auth-keys-derive (key32) 1 nil 0)))
+         (ks2 (w/must (ac/auth-keys-derive (w/rep 8 32) 2 (key32) 1)))
+         (env (w/must (ac/auth-totp-seal ks 7 3 (w/rep 4 12) (w/rep 6 20))))
+         (code (w/must (mf/rc-code-from-bytes (w/rep 9 10))))
+         (k (ac/authkeyset-rc (ac/authkeys-cur ks)))
+         (salt (w/rep 5 16))
+         (rows (list (mf/make-rcrow 1 1 1 salt (mf/rc-digest k 7 1 salt code) 1)
+                     (mf/make-rcrow 3 2 1 salt (mf/rc-digest k 7 2 salt code) 1)))
+         (g (w/must (mf/auth-mfa-params (rlc/make-ratepolicy "aw8-mfa" 1 60000 5 1 1))))
+         (seed "12345678901234567890123456789012"))
+    (cat (w/check-hex "auth envelope" env
+      "415738450101040404040404040404040404bfda64fa1c66995de0578a3164c57d858641e1ed456653b8dbcd6b95c31b7adcdaf9b054")
+      (w/check-text "auth envelope open" (match (ac/auth-totp-open ks 7 3 env)
+          ((res/Ok v) (cat (if (car v) "prev " "current ") (w/hex (cdr v)))) ((res/Err e) (cat "Err " e)))
+            "current 0606060606060606060606060606060606060606")
+      (w/check-text "auth envelope prev key" (match (ac/auth-totp-open ks2 7 3 env)
+          ((res/Ok v) (if (car v) "prev" "current")) ((res/Err e) (cat "Err " e))) "prev")
+      (w/check-text "auth envelope wrong uid" (match (ac/auth-totp-open ks 8 3 env) ((res/Ok _) "accepted") ((res/Err e) (cat "Err "
+        e))) "Err auth: envelope open failed")
+      (w/check-text "auth envelope tampered" (match (ac/auth-totp-open ks 7 3 (w/flip env (fx- (len env) 1)))
+          ((res/Ok _) "accepted") ((res/Err e) (cat "Err " e))) "Err auth: envelope open failed")
+      (w/check-ints "auth slots" (list (ac/auth-chal-pk ks "pk-reg" "sid-1") (ac/auth-chal-pk ks "pk-auth" "sid-1")
+              (ac/auth-shard 7) (ac/auth-env-kid env)) (list 60216573651486826 3887687443843124 8 1))
+      (w/check-hex "auth challenge owner" (ac/auth-chal-owner ks "pk-reg" "sid-1")
+        "423eabbe82823e331ca2218f24855cec5ba339b945a5350d16eb7bb9f9b87522")
+      (w/check-hex "auth challenge tag" (ac/auth-chal-bind ks "pk-reg" "sid-1" (w/rep 1 16) 5)
+        "c6ae058d19fc781bfd77c0bf99c1ce6f7f0a38d22ba12c8791b64c726f11eb81")
+      (w/check-hex "auth live key" (w/must (ac/auth-live-key-derive (key32) 1))
+        "7fe7b0c4ff2348ac2683f616e74e991a49f256a8809c1f0369421625f96de94c")
+      (w/check-text "recovery code" (cat code " " (mf/rc-display code) " " (or (mf/rc-normalize "abcd-efgh ijkl-mnop") "refused"))
+        "BEEQSCIJBEEQSCIJ BEEQ-SCIJ-BEEQ-SCIJ ABCDEFGHIJKLMNOP")
+      (w/check-ints "recovery matches" (list (mf/rc-match ks 7 2 rows code) (mf/rc-match ks 7 3 rows code) (mf/rc-match ks 8 2 rows
+        code)) (list 3 -1 -1))
+      (w/check-hex "recovery digest" (mf/rc-digest k 7 2 salt code)
+        "c42ce32f2d32afb06b394d32e4cd05c7e5110d20cc41e6571a59f466c42a2761")
+      (w/check-ints "mfa totp steps" (list (w/must (mf/totp-match-step seed 59 "119246"))
+              (w/must (mf/totp-match-step seed 1234567890 "819424"))
+              (w/must (mf/totp-match-step seed 90 "119246"))
+              (if (mf/totp-accept-p 1 0) 1 0) (if (mf/totp-accept-p 1 1) 1 0)) (list 1 41152263 -1 1 0))
+      (w/check-text "mfa enrollment" (match (mf/totp-enroll-uri "Acme Corp" "alice@example.com" (w/rep 3 20))
+          ((res/Ok v) (cdr v)) ((res/Err e) (cat "Err " e))) (cat
+            "otpauth://totp/Acme%20Corp:alice%40example.com?secret=AMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYD&issuer=Ac"
+            "me%20Corp&algorithm=SHA256&digits=6&period=30"))
+      (w/check-text "lockout" (cat (lock (mf/lockout-charge g 1767225600000 1767225600000)) " | "
+             (lock (mf/lockout-charge g 1767225600000 1700000000000)) " | "
+             (str (mf/lockout-refund g 1767225720000 1767225600000))) "charge 1767225660000 | deny 60 | 1767225660000")
+      (w/check-text "auth cbor" (match (cb/cbor-sub-decode-strict (w/hx "a4016369737302820102034361626304f5") 65536)
+          ((res/Ok v) (cbor-show v)) ((res/Err e) (cat "Err " e))) "{i1=tiss i2=[i1 i2] i3=b616263 i4=true}")
+      (w/check-text "auth cbor refusals" (cat (match (cb/cbor-sub-decode-strict (w/hx "f93c00") 65536) ((res/Ok _) "float accepted")
+        ((res/Err e) e))
+             " | " (match (cb/cbor-sub-decode-strict (w/hx "a201010102") 65536) ((res/Ok _) "duplicate accepted") ((res/Err e) e))
+             " | " (match (cb/cbor-sub-decode-strict (w/hx "0102") 65536) ((res/Ok _) "trailing accepted") ((res/Err e) e))
+             " | " (match (cb/cbor-sub-decode-strict (w/hx "9fff") 65536) ((res/Ok _) "indefinite accepted") ((res/Err e) e))) (cat
+               "cbor-sub: float, undefined or unassigned simple value | cbor-sub: rejected by deterministic chec"
+               "ked CBOR validator | cbor-sub: rejected by deterministic checked CBOR validator | cbor-sub: reje"
+               "cted by deterministic checked CBOR validator")))))
+
+;; Name of an MVC OIDC linking decision.
+(def- link-show ((d ao/OidcLink)) -> str
+  (match d
+    ((ao/LnLogin n) (cat "login " (str n))) ((ao/LnLinkSession n) (cat "link " (str n)))
+    ((ao/LnTryEmail) "try-email") ((ao/LnCreate) "create") ((ao/LnRefuse n) (cat "refuse " (str n)))))
+
+;; MVC OIDC flow blobs, client authentication and the linking table.
+(def- mvc-oidc-cases () -> str
+  (let* ((f (ao/make-oidcflow 'link 7 3 11 12 "tag" "state-0123456789abcdef" "nonce-0123456789abcdef"
+                              "verifier-0123456789abcdef0123456789abcdef" "google" "/home"))
+         (enc (ao/oidc-flow-encode f))
+         (d (ao/oidc-flow-decode enc)))
+    (cat (w/check-hex "mvc oidc flow" enc (cat
+      "030200000000000000070000000000000003000000000000000b000000000000000c0003746167001673746174652d30"
+      "31323334353637383961626364656600166e6f6e63652d30313233343536373839616263646566002976657269666965"
+      "722d30313233343536373839616263646566303132333435363738396162636465660006676f6f676c6500052f686f6d" "65"))
+      (w/check-text "mvc oidc flow back" (if (null d) "refused"
+          (cat (str (ao/oidcflow-intent d)) " " (str (ao/oidcflow-uid d)) " " (ao/oidcflow-return-to d))) "link 7 /home")
+      (w/check-ints "mvc oidc flow refusals" (list (if (null (ao/oidc-flow-decode (cat (bytes-byte 2) (sub enc 1 (len enc))))) 1 0)
+              (if (null (ao/oidc-flow-decode (sub enc 0 (fx- (len enc) 1)))) 1 0)
+              (if (ao/oidc-provider-id-ok-p "google_1") 1 0)
+              (if (ao/oidc-provider-id-ok-p "Google") 1 0)) (list 1 1 1 0))
+      (w/check-text "mvc oidc basic auth" (w/must (ao/oidc-basic-auth "client" "s3cr:t")) "Basic Y2xpZW50OnMzY3IlM0F0")
+      (w/check-err "mvc oidc basic auth empty" (ao/oidc-basic-auth "" "sec") "oidc: empty basic auth credentials")
+      (w/check-text "mvc oidc linking" (cat (link-show (ao/oidc-link-decision 'login 5 0 nil nil nil t)) " | "
+             (link-show (ao/oidc-link-decision 'link nil 7 nil nil nil t)) " | "
+             (link-show (ao/oidc-link-decision 'link 5 7 nil nil nil t)) " | "
+             (link-show (ao/oidc-link-decision 'link nil 0 t t t t)) " | "
+             (link-show (ao/oidc-link-decision 'login nil 0 t nil t t)) " | "
+             (link-show (ao/oidc-link-decision 'login nil 0 t t t t)))
+               "login 5 | link 7 | refuse 409 | refuse 403 | create | try-email")
+      (w/check-text "mvc oidc tenant" (cat (or (ao/oidc-host-tenant (list (cons "a.example" "t1")) "a.example") "none") " "
+             (or (ao/oidc-host-tenant (list (cons "a.example" "t1")) "b.example") "none") " "
+             (or (ao/oidc-token-kid (cat (c/base64url-nopad-encode "{\"alg\":\"EdDSA\",\"kid\":\"k9\"}") ".e30.sig")) "none"))
+               "t1 none k9"))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (web-auth-cases) (oidc-cases) (webhook-cases) (mvc-cases) (mvc-oidc-cases))))

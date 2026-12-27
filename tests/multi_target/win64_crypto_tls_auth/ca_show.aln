@@ -1,0 +1,106 @@
+;;; Lossless text form of crypto results, for win64_crypto_tls_auth_parity_test.aln.
+;;; Bytes carry their length and their hex, so a difference in either target shows at one byte
+;;; offset. This module exports no unchecked printer: a program can only print a case by
+;;; checking it first. Published vectors keep their published answers, refusals keep the exact
+;;; reason, and deterministic constructions with no published answer are pinned in full, so
+;;; an error shared by both targets cannot pass merely because the targets agree.
+
+(module ca_show
+  (export must hx hex check-text check-hex check-int check-ints check-err
+          flip rep pattern u8-of str-of finish)
+  (import result :as res)
+  (import str :as s)
+
+  ;; Value of a call that must succeed.
+  (def (must a b) ((r (res/Result a b))) -> a (match r ((res/Ok v) v) ((res/Err e) (error (str e)))))
+
+  ;; Bytes of an even-length hex string. Every caller passes a published test vector.
+  (def hx ((text str)) -> str (s/hex-to-bytes text))
+
+  ;; Lowercase hex of bytes.
+  (def hex ((v str)) -> str (s/bytes-to-hex v))
+
+  ;; One named case holding text with its byte length.
+  (def- text ((name str) (v str)) -> str (cat name " = " (str (len v)) ":" v "\n"))
+
+  ;; One named case holding bytes with their length and hex.
+  (def- bytes ((name str) (v str)) -> str (cat name " = " (str (len v)) ":" (hex v) "\n"))
+
+  ;; One named integer.
+  (def- int ((name str) (v i64)) -> str (cat name " = " (str v) "\n"))
+
+  ;; Integers separated by spaces, in order.
+  (def- ints-loop ((xs (list i64)) (acc str)) -> str
+    (if (null xs) acc (ints-loop (cdr xs) (cat acc (if (equal acc "") "" " ") (str (car xs))))))
+
+  ;; One named case holding several integers, such as error codes in a fixed order.
+  (def- ints ((name str) (xs (list i64))) -> str (cat name " = (" (ints-loop xs "") ")\n"))
+
+  ;; Record text against its expected answer, and stop the program when it is wrong.
+  (def check-text ((name str) (got str) (want str)) -> str
+    (if (equal got want) (text name got)
+      (error (cat "wrong " name ": " got ", expected " want))))
+
+  ;; Record bytes against their expected hex, and stop the program when they differ.
+  (def check-hex ((name str) (got str) (want str)) -> str
+    (if (equal (hex got) want) (bytes name got)
+      (error (cat "wrong " name ": " (hex got) ", expected " want))))
+
+  ;; Record an integer against its known value.
+  (def check-int ((name str) (got i64) (want i64)) -> str
+    (if (fx= got want) (int name got)
+      (error (cat "wrong " name ": " (str got) ", expected " (str want)))))
+
+  ;; Record integers against their expected values, in order. Verdict lists therefore pin
+  ;; every acceptance and refusal, rather than leaving both targets to agree on a wrong one.
+  (def check-ints ((name str) (got (list i64)) (want (list i64))) -> str
+    (if (equal got want) (ints name got)
+      (error (cat "wrong " name ": (" (ints-loop got "") "), expected (" (ints-loop want "") ")"))))
+
+  ;; Record a refusal against its exact reason. An accepted tamper is an error here, and so
+  ;; is a refusal for a different reason than the check under test should give.
+  (def check-err ((name str) (r (res/Result str str)) (want str)) -> str
+    (match r
+      ((res/Ok _) (error (cat "wrong " name ": accepted, expected refusal " want)))
+      ((res/Err e)
+       (if (equal e want) (cat name " = Err " (str (len e)) ":" e "\n")
+         (error (cat "wrong " name ": Err " e ", expected refusal " want))))))
+
+  ;; Copy of v with one bit of byte i changed. Tamper cases start from a valid value, so a
+  ;; refusal proves the check rather than an accident of framing.
+  (def flip ((v str) (i i64)) -> str
+    (cat (sub v 0 i) (bytes-byte (fxxor (byte v i) 1)) (sub v (fx+ i 1) (len v))))
+
+  ;; Push n copies of byte b onto a buffer.
+  (def- rep-loop ((b i64) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (rep-loop b (fx- n 1) (strbuf-push-byte! sb b))))
+
+  ;; n copies of byte b.
+  (def rep ((b i64) (n i64)) -> str (rep-loop b n (strbuf-new n)))
+
+  ;; Deterministic bytes that reach tails and block boundaries without a random source.
+  (def- pattern-loop ((i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (pattern-loop (fx+ i 1) n (strbuf-push-byte! sb (fxand (fx+ (fx* i 37) 11) 255)))))
+
+  ;; n deterministic bytes.
+  (def pattern ((n i64)) -> str (pattern-loop 0 n (strbuf-new n)))
+
+  ;; Copy bytes into the vector form that the checked wire validators take.
+  (def- u8-loop ((out !u8-vec) (v str) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n) out (u8-loop (u8-vec-set out i (byte v i)) v (fx+ i 1) n)))
+
+  ;; Vector form of bytes.
+  (def u8-of ((v str)) -> u8-vec (u8-loop (u8-vec-make (len v) 0) v 0 (len v)))
+
+  ;; Copy a checked validator buffer back to bytes.
+  (def- str-loop ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+  ;; Bytes of a vector.
+  (def str-of ((v &u8-vec)) -> str (str-loop v 0 (u8-vec-len v) (strbuf-new (u8-vec-len v))))
+
+  ;; Print the cases and a last line that shows that nothing is missing.
+  (def finish ((cases str)) -> i64 (!io !exec)
+    (progn (write-stdout cases) (write-stdout "complete\n") 0)))

@@ -1,0 +1,209 @@
+;;; Checked X.509 structure and certificate revocation cases for
+;;; win64_crypto_tls_auth_parity_test.aln. The certificate parser and chain verifier already
+;;; run on Windows, while the zero-allocation RFC 5280 validator and the CRL parser, builder
+;;; and verifier did not.
+
+(import ca_show :as w)
+(import crypto :as c)
+(import result :as res)
+(import x509 :as x509)
+(import x509_checked :as xc)
+(import x509_crl :as crl)
+(import x509_ext :as xext)
+
+;; Canonical DER length.
+(def- dlen ((n i64)) -> str
+  (cond ((fx< n 128) (bytes-byte n))
+        ((fx< n 256) (cat (bytes-byte 129) (bytes-byte n)))
+        (t (cat (bytes-byte 130) (bytes-byte (fxshr n 8)) (bytes-byte (fxand n 255))))))
+
+;; One DER tag, length and body.
+(def- tlv ((tag i64) (body str)) -> str (cat (bytes-byte tag) (dlen (len body)) body))
+
+;; AlgorithmIdentifier for SHA-256 or SHA-384 with RSA.
+(def- alg ((last i64)) -> str
+  (tlv 48 (cat (tlv 6 (cat (w/hx "2a864886f70d0101") (bytes-byte last))) (w/hx "0500"))))
+
+;; Name with one common name.
+(def- name-of ((cn str)) -> str (tlv 48 (tlv 49 (tlv 48 (cat (tlv 6 (w/hx "550403")) (tlv 19 cn))))))
+
+;; Validity from a leap day to 2050, the first year that needs GeneralizedTime.
+(def- validity () -> str (tlv 48 (cat (tlv 23 "240229000000Z") (tlv 24 "20500101000000Z"))))
+
+;; Small certificate with the given version, serial, optional fields and outer algorithm.
+;; The key and signature are placeholders, because this validator is structural by design.
+(def- cert ((ver str) (serial str) (opt str) (outer str)) -> str
+  (tlv 48 (cat (tlv 48 (cat ver serial (alg 11) (name-of "CA") (validity) (name-of "Leaf")
+                            (tlv 48 (cat (alg 11) (tlv 3 (w/hx "0001020304")))) opt))
+               outer (tlv 3 (w/hx "00aabbcc")))))
+
+;; One extension.
+(def- ext ((oid str) (crit str) (value str)) -> str (tlv 48 (cat (tlv 6 oid) crit (tlv 4 value))))
+(def- v3 () -> str (tlv 160 (w/hx "020102")))
+(def- exts ((es str)) -> str (tlv 163 (tlv 48 es)))
+(def- bc-ca () -> str (ext (w/hx "551d13") (w/hx "0101ff") (tlv 48 (cat (w/hx "0101ff") (w/hx "020101")))))
+(def- bc-leaf () -> str (ext (w/hx "551d13") (w/hx "0101ff") (w/hx "3000")))
+(def- ku ((bits str)) -> str (ext (w/hx "551d0f") (w/hx "0101ff") (tlv 3 bits)))
+(def- v ((der str) (flags i64)) -> i64 (xc/x509-validate (w/u8-of der) 0 (len der) flags 4096 32))
+
+;; Structural verdicts, metadata and the checked encoders.
+(def- checked-cases () -> str
+  (let* ((ca (cert (v3) (w/hx "020101") (exts (cat (bc-ca) (ku (w/hx "0106")))) (alg 11)))
+         (san (ext (w/hx "551d11") "" (tlv 48 (cat (tlv 130 "good.example.com") (tlv 135 (w/hx "c0000201"))
+                                                   (tlv 135 (w/hx "20010db8000000000000000000000001"))))))
+         (leaf (cert (v3) (w/hx "02020080") (exts (cat (bc-leaf) (ku (w/hx "05a0")) san)) (alg 11)))
+         (v1 (cert "" (w/hx "020107") "" (alg 11)))
+         (meta (xc/x509-validate-into (w/u8-of leaf) 0 (len leaf) 1 4096 32 (xc/x509-meta-new)))
+         (dn (w/u8-of "good.example.com"))
+         (san-n (xc/x509-encode-san-dns-size 16))
+         (bc-n (xc/x509-encode-basic-constraints-size t 1))
+         (ku-n (xc/x509-encode-key-usage-size 1536)))
+    (cat (w/check-hex "checked ca certificate" ca (cat
+      "3081b1308199a003020102020101300d06092a864886f70d01010b0500300d310b30090603550403130243413020170d"
+      "3234303232393030303030305a180f32303530303130313030303030305a300f310d300b060355040313044c65616630"
+      "16300d06092a864886f70d01010b050003050001020304a326302430120603551d130101ff040830060101ff02010130"
+      "0e0603551d0f0101ff040403020106300d06092a864886f70d01010b0500030400aabbcc"))
+      (w/check-hex "checked leaf certificate" leaf (cat
+        "3081e13081c9a00302010202020080300d06092a864886f70d01010b0500300d310b3009060355040313024341302017"
+        "0d3234303232393030303030305a180f32303530303130313030303030305a300f310d300b060355040313044c656166"
+        "3016300d06092a864886f70d01010b050003050001020304a3553053300c0603551d130101ff04023000300e0603551d"
+        "0f0101ff0404030205a030330603551d11042c302a8210676f6f642e6578616d706c652e636f6d8704c0000201871020"
+        "010db8000000000000000000000001300d06092a864886f70d01010b0500030400aabbcc"))
+      (w/check-ints "checked leaf meta" (list (xc/x509-meta-rc meta) (i64-vec-ref meta 1) (i64-vec-ref meta 6) (i64-vec-ref meta 7)
+              (i64-vec-ref meta 14) (i64-vec-ref meta 15)) (list 228 2 20240229000000 20500101000000 -1 237568))
+      (w/check-ints "checked verdicts" (list (v ca 1) (v leaf 1) (v v1 0) (v v1 1) (v "" 0) (v (sub ca 0 (fx- (len ca) 1)) 0)
+              (v (w/hx "30800000") 0) (v (w/hx "3100") 0) (v (cat v1 "xy") 0) (v (cat v1 "xy") 4)
+              (v (cert (tlv 160 (w/hx "020100")) (w/hx "020101") "" (alg 11)) 0)
+              (v (cert (v3) (w/hx "020101") "" (alg 12)) 0)
+              (v (cert "" (w/hx "020101") (tlv 129 (w/hx "0001")) (alg 11)) 0)
+              (v (cert "" (w/hx "020100") "" (alg 11)) 0)
+              (v (cert "" (w/hx "020180") "" (alg 11)) 0)
+              (v (cert "" (w/hx "02020001") "" (alg 11)) 0)
+              (v (cert (v3) (w/hx "020101") (exts (cat (bc-leaf) (bc-ca))) (alg 11)) 0)
+              (v (cert (v3) (w/hx "020101") (exts (ext (w/hx "551d13") (w/hx "010100") (w/hx "3000"))) (alg 11)) 0)
+              (v (cert (v3) (w/hx "020101") (exts (cat (bc-leaf) (ku (w/hx "0204")))) (alg 11)) 0)
+              (v (cert (v3) (w/hx "020101") (exts (ext (w/hx "551d63") (w/hx "0101ff") (w/hx "0500"))) (alg 11)) 0)
+              (v (cert (v3) (w/hx "020101")
+                       (exts (ext (w/hx "551d11") "" (tlv 48 (tlv 130 (cat "g.com" (bytes-byte 0) "e"))))) (alg 11)) 0)
+              (v (cert (v3) (w/hx "020101")
+                       (exts (ext (w/hx "551d11") "" (tlv 48 (tlv 135 (w/hx "0102030405"))))) (alg 11)) 0)) (list 180 228 134 -6 -2
+                         -2 -3 -4 -4 134 -6 -7 -8 -9 -9 -9 -11 -12 -13 -14 -15 -15))
+      (w/check-hex "checked san encoder" (w/str-of (xc/x509-encode-san-dns-into dn 0 16 (u8-vec-make san-n 0) 0))
+        "30128210676f6f642e6578616d706c652e636f6d")
+      (w/check-hex "checked basic constraints encoder" (w/str-of (xc/x509-encode-basic-constraints-into t 1 (u8-vec-make bc-n 0) 0))
+        "30060101ff020101")
+      (w/check-hex "checked key usage encoder" (w/str-of (xc/x509-encode-key-usage-into 1536 (u8-vec-make ku-n 0) 0)) "03020106")
+      (w/check-ints "checked times" (list (xc/x509-days-in-month 2024 2) (xc/x509-days-in-month 2100 2) (xc/x509-days-in-month 2000
+        2)
+              (xc/x509-parse-time-utc (w/u8-of "240229000000Z") 0 13)
+              (xc/x509-parse-time-gen (w/u8-of "20500101000000Z") 0 15)
+              (xc/x509-der-len-size 0) (xc/x509-der-len-size 127) (xc/x509-der-len-size 128)
+              (xc/x509-der-len-size 65536)) (list 29 28 29 20240229000000 20500101000000 1 1 2 4)))))
+
+;; Test PKI with a CRL signer, a CA without cRLSign, another CA and two leaves. The seeds
+;; come from labelled public strings, so every byte is the same on both targets.
+(struct Pki (seed str) (ca xext/X509Cert) (nocrl xext/X509Cert) (other xext/X509Cert)
+            (revoked xext/X509Cert) (good xext/X509Cert))
+
+;; Parsed certificate from a specification and key.
+(def- built ((spec x509/CertBuildSpec) (pub str) (priv x509/X509PrivateKey)) -> xext/X509Cert
+  (w/must (x509/x509-parse-der (w/must (x509/x509-build-cert spec (xext/PkEd25519 pub) priv)))))
+
+;; The test PKI described above.
+(def- pki () -> Pki
+  (let* ((seed (c/sha256 "x509-crl-parity-ca"))
+         (pub (w/must (c/ed25519-public-key seed)))
+         (dn (list (cons "O" "Alien") (cons "CN" "Parity CRL Root CA")))
+         (priv (x509/PrivEd25519 seed pub))
+         (ca-spec (x509/make-certbuildspec 1 dn dn 1700000000 1900000000 t t 1
+                    (fxor (xext/ku-key-cert-sign) (xext/ku-crl-sign))
+                    nil nil nil nil nil (c/sha256 pub) nil nil nil))
+         (nocrl-spec (x509/make-certbuildspec 2 dn dn 1700000000 1900000000 t t 1
+                       (xext/ku-key-cert-sign) nil nil nil nil nil (c/sha256 pub) nil nil nil))
+         (other-seed (c/sha256 "x509-crl-parity-other"))
+         (other-pub (w/must (c/ed25519-public-key other-seed)))
+         (other-dn (list (cons "O" "Alien") (cons "CN" "Other CA")))
+         (other-spec (x509/make-certbuildspec 3 other-dn other-dn 1700000000 1900000000 t t 1
+                       (fxor (xext/ku-key-cert-sign) (xext/ku-crl-sign)) nil nil nil nil nil nil nil nil nil))
+         (leaf (lambda ((serial i64) (host str)) -> x509/CertBuildSpec
+                 (x509/make-certbuildspec serial (list (cons "CN" host)) dn 1700000000 1900000000
+                   nil nil 0 (xext/ku-digital-signature) (list (xext/oid-eku-server-auth))
+                   (list host) nil nil nil nil nil nil nil))))
+    (make-pki seed (built ca-spec pub priv) (built nocrl-spec pub priv)
+      (built other-spec other-pub (x509/PrivEd25519 other-seed other-pub))
+      (built (leaf 1001 "revoked.example") (w/must (c/ed25519-public-key (c/sha256 "leaf1"))) priv)
+      (built (leaf 1002 "good.example") (w/must (c/ed25519-public-key (c/sha256 "leaf2"))) priv))))
+
+;; Result of a verification as text, because its success value is only a boolean.
+(def- verdict ((r (res/Result bool str))) -> str
+  (match r ((res/Ok v) (if v "ok" "refused")) ((res/Err e) (cat "Err " e))))
+
+;; CRL building, PEM, lookup and every issuer and freshness refusal.
+(def- crl-cases () -> str
+  (let* ((p (pki))
+         (der (w/must (crl/x509-crl-build-ed25519 (pki-ca p) (pki-seed p) 7 1750000000 1760000000
+                        (list (cons 1001 (cons 1749000000 1))
+                              (cons 99999999999999999999 (cons 1749500000 4))))))
+         (pem (w/must (crl/x509-crl-to-pem der)))
+         (parsed (w/must (crl/x509-crl-parse-der der)))
+         (from-pem (w/must (crl/x509-crl-parse-pem pem)))
+         (empty (w/must (crl/x509-crl-build-ed25519 (pki-ca p) (pki-seed p) 8 1750000000 1760000000 nil)))
+         (opts (crl/x509-crl-verify-opts 1755000000))
+         (hit (crl/x509-crl-lookup-serial parsed 99999999999999999999))
+         (bad-sig (w/must (crl/x509-crl-parse-der (w/flip der (fx- (len der) 1))))))
+    (cat (w/check-hex "crl der" der (cat
+        "308201303081e3020101300506032b6570302d310e300c060355040a0c05416c69656e311b301906035504030c125061"
+        "726974792043524c20526f6f74204341170d3235303631353135303634305a170d3235313030393038353332305a304d"
+        "3021020203e9170d3235303630343031323030305a300c300a0603551d1504030a010130280209056bc75e2d630fffff"
+        "170d3235303630393230313332305a300c300a0603551d1504030a0104a03b3039300a0603551d140403020107302b06"
+        "03551d23042430228020595a6caa1c7a46c8674d4e47e32d0918b0570c32193d4ef4f94c48e68128255a300506032b65"
+        "70034100c3400ddf9aacd86982f4d3f6f61100ef0d5f9b861dca50b232deec690d22373b8e1ad01669ececfc63b60d0b"
+        "5c9d94cf05234d07a452f20e8553d83ca6a10b03"))
+      (w/check-text "crl pem" pem (cat
+        "-----BEGIN X509 CRL-----\nMIIBMDCB4wIBATAFBgMrZXAwLTEOMAwGA1UECgwFQWxpZW4xGzAZBgNVBAMMElBh\ncml0"
+        "eSBDUkwgUm9vdCBDQRcNMjUwNjE1MTUwNjQwWhcNMjUxMDA5MDg1MzIwWjBN\nMCECAgPpFw0yNTA2MDQwMTIwMDBaMAwwCg"
+        "YDVR0VBAMKAQEwKAIJBWvHXi1jD///\nFw0yNTA2MDkyMDEzMjBaMAwwCgYDVR0VBAMKAQSgOzA5MAoGA1UdFAQDAgEHMCsG"
+        "\nA1UdIwQkMCKAIFlabKocekbIZ01OR+MtCRiwVwwyGT1O9PlMSOaBKCVaMAUGAytl\ncANBAMNADd+arNhpgvTT9vYRAO8N"
+        "X5uGHcpQsjLe7GkNIjc7jhrQFmns7Pxjtg0L\nXJ2UzwUjTQekUvIOhVPYPKahCwM=\n-----END X509 CRL-----\n"))
+      (w/check-hex "crl pem roundtrip" (crl/x509crl-raw-der from-pem) (cat
+        "308201303081e3020101300506032b6570302d310e300c060355040a0c05416c69656e311b301906035504030c125061"
+        "726974792043524c20526f6f74204341170d3235303631353135303634305a170d3235313030393038353332305a304d"
+        "3021020203e9170d3235303630343031323030305a300c300a0603551d1504030a010130280209056bc75e2d630fffff"
+        "170d3235303630393230313332305a300c300a0603551d1504030a0104a03b3039300a0603551d140403020107302b06"
+        "03551d23042430228020595a6caa1c7a46c8674d4e47e32d0918b0570c32193d4ef4f94c48e68128255a300506032b65"
+        "70034100c3400ddf9aacd86982f4d3f6f61100ef0d5f9b861dca50b232deec690d22373b8e1ad01669ececfc63b60d0b"
+        "5c9d94cf05234d07a452f20e8553d83ca6a10b03"))
+      (w/check-ints "crl fields" (list (crl/x509crl-version parsed) (len (crl/x509crl-entries parsed))
+              (crl/x509crl-this-update-unix parsed) (crl/x509crl-next-update-unix parsed)
+              (if (null hit) -1 (crl/crlentry-reason hit))
+              (if (null (crl/x509-crl-lookup-serial parsed 1002)) 0 1)) (list 2 2 1750000000 1760000000 4 0))
+      (w/check-text "crl number" (str (crl/x509crl-crl-number parsed)) "7")
+      (w/check-text "crl revoked" (match (w/must (crl/x509-crl-check-cert parsed (pki-revoked p) (pki-ca p) opts))
+          ((crl/CrlRevoked e) (cat (str (crl/crlentry-serial e)) " " (crl/x509-crl-reason-name (crl/crlentry-reason e))
+                                   " " (str (crl/crlentry-revocation-unix e))))
+          (_ "good")) "1001 keyCompromise 1749000000")
+      (w/check-text "crl good" (match (w/must (crl/x509-crl-check-cert parsed (pki-good p) (pki-ca p) opts))
+          ((crl/CrlGood) "good") (_ "revoked")) "good")
+      (w/check-hex "crl empty" empty (cat
+        "3081e1308194020101300506032b6570302d310e300c060355040a0c05416c69656e311b301906035504030c12506172"
+        "6974792043524c20526f6f74204341170d3235303631353135303634305a170d3235313030393038353332305aa03b30"
+        "39300a0603551d140403020108302b0603551d23042430228020595a6caa1c7a46c8674d4e47e32d0918b0570c32193d"
+        "4ef4f94c48e68128255a300506032b6570034100e53d3a0d72d341616b489f960b6143a30fb35568328e08919271b797"
+        "74055ef751e02109d7f59996f1b93acb3e0a168ef40466d7a966ad6d29727a1ae9297f01"))
+      (w/check-text "crl verify" (verdict (crl/x509-crl-verify parsed (pki-ca p) opts)) "ok")
+      (w/check-text "crl tampered" (verdict (crl/x509-crl-verify bad-sig (pki-ca p) opts))
+        "Err x509_crl: issuer signature verification failed")
+      (w/check-text "crl early" (verdict (crl/x509-crl-verify parsed (pki-ca p) (crl/x509-crl-verify-opts 1749999999)))
+        "Err x509_crl: CRL is not yet valid (now < thisUpdate)")
+      (w/check-text "crl expired" (verdict (crl/x509-crl-verify parsed (pki-ca p) (crl/x509-crl-verify-opts 1760000000)))
+        "Err x509_crl: CRL has expired (now >= nextUpdate)")
+      (w/check-text "crl no crlsign" (verdict (crl/x509-crl-verify parsed (pki-nocrl p) opts))
+        "Err x509_crl: issuer certificate KeyUsage lacks cRLSign")
+      (w/check-text "crl wrong issuer" (verdict (crl/x509-crl-verify parsed (pki-other p) opts))
+        "Err x509_crl: CRL issuer DN does not match issuer certificate subject")
+      (w/check-err "crl truncated" (match (crl/x509-crl-parse-der (sub der 0 40)) ((res/Ok _) (res/Ok "accepted")) ((res/Err e)
+        (res/Err e))) "x509_crl: DER length non-minimal or out of bounds")
+      (w/check-err "crl trailing" (match (crl/x509-crl-parse-der (cat der "x")) ((res/Ok _) (res/Ok "accepted")) ((res/Err e)
+        (res/Err e))) "x509_crl: trailing bytes after DER structure"))))
+
+(def xa-cli-main () -> i64 (!io !exec) (w/finish (cat (checked-cases) (crl-cases))))

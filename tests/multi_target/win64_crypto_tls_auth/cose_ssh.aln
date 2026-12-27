@@ -1,0 +1,198 @@
+;;; COSE, CWT and SSH wire cases for win64_crypto_tls_auth_parity_test.aln.
+;;; Both checked validators are structural, so this program also signs what it builds and
+;;; verifies the signature or tag. A tampered payload then fails for a cryptographic reason
+;;; and not only because its framing changed.
+
+(import ca_show :as w)
+(import cose_checked :as cose)
+(import crypto :as c)
+(import ssh_checked :as ssh)
+
+;; RFC 8032 test 2 seed and a public HMAC test key.
+(def- seed () -> str (w/hx "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"))
+(def- key32 () -> str "0123456789abcdef0123456789abcdef")
+
+;; COSE_Sign1 with a given algorithm, kid, payload and signature.
+(def- sign1 ((alg i64) (kid str) (pay str) (sig str)) -> str
+  (let ((n (cose/cose-encode-sign1-size t alg (len kid) nil (len pay) (len sig))))
+    (w/str-of (cose/cose-encode-sign1-into t alg (w/u8-of kid) 0 (len kid) nil (w/u8-of pay) 0 (len pay)
+                                           (w/u8-of sig) 0 (len sig) (u8-vec-make n 0) 0))))
+
+;; COSE_Mac0 with a given algorithm, kid, payload and tag.
+(def- mac0 ((alg i64) (kid str) (pay str) (tag str)) -> str
+  (let ((n (cose/cose-encode-mac0-size t alg (len kid) nil (len pay) (len tag))))
+    (w/str-of (cose/cose-encode-mac0-into t alg (w/u8-of kid) 0 (len kid) nil (w/u8-of pay) 0 (len pay)
+                                          (w/u8-of tag) 0 (len tag) (u8-vec-make n 0) 0))))
+
+;; Protected header bytes of a built message, read through the validator metadata.
+(def- protected ((msg str) (sign bool)) -> str
+  (let ((m (if sign (cose/cose-validate-sign1-into (w/u8-of msg) 0 (len msg) 1 1023 4096 (cose/cose-meta-new))
+              (cose/cose-validate-mac0-into (w/u8-of msg) 0 (len msg) 1 1023 4096 (cose/cose-meta-new)))))
+    (sub msg (i64-vec-ref m 4) (fx+ (i64-vec-ref m 4) (i64-vec-ref m 5)))))
+
+;; RFC 9052 Sig_structure or MAC_structure for a protected header and payload.
+(def- structure ((sign bool) (prot str) (aad str) (pay str)) -> str
+  (let ((n (if sign (cose/cose-encode-sig-structure-size (len prot) (len aad) (len pay))
+              (cose/cose-encode-mac-structure-size (len prot) (len aad) (len pay)))))
+    (w/str-of (if sign
+                (cose/cose-encode-sig-structure-into (w/u8-of prot) 0 (len prot) (w/u8-of aad) 0 (len aad)
+                                                     (w/u8-of pay) 0 (len pay) (u8-vec-make n 0) 0)
+                (cose/cose-encode-mac-structure-into (w/u8-of prot) 0 (len prot) (w/u8-of aad) 0 (len aad)
+                                                     (w/u8-of pay) 0 (len pay) (u8-vec-make n 0) 0)))))
+
+;; Validator verdicts keep their exact error codes.
+(def- v-sign1 ((msg str) (flags i64) (mask i64)) -> i64
+  (cose/cose-validate-sign1 (w/u8-of msg) 0 (len msg) flags mask 4096))
+(def- v-mac0 ((msg str) (flags i64) (mask i64)) -> i64
+  (cose/cose-validate-mac0 (w/u8-of msg) 0 (len msg) flags mask 4096))
+
+;; Deterministic CWT map with integer claims, as RFC 8392 requires.
+(def- cwt () -> str (w/hx "a40163697373041a6553f100061a6553c9f008a101a201022001"))
+
+;; Signed and authenticated COSE messages, then the refusals that matter.
+(def- cose-cases () -> str
+  (let* ((pay "This is the content.")
+         (draft (sign1 -8 "11" pay (w/rep 0 64)))
+         (prot (protected draft t))
+         (sig-struct (structure t prot "" pay))
+         (sig (w/must (c/ed25519-sign (seed) sig-struct)))
+         (pub (w/must (c/ed25519-public-key (seed))))
+         (msg (sign1 -8 "11" pay sig))
+         (cwt-draft (sign1 -7 "" (cwt) (w/pattern 64)))
+         (mac-draft (mac0 5 "k1" pay (w/rep 0 32)))
+         (mac-struct (structure nil (protected mac-draft nil) "aad" pay))
+         (tag (c/hmac-sha256 (key32) mac-struct))
+         (mac (mac0 5 "k1" pay tag))
+         (detached (let ((n (cose/cose-encode-sign1-size nil -8 0 t 0 64)))
+                     (w/str-of (cose/cose-encode-sign1-into nil -8 (w/u8-of "") 0 0 t (w/u8-of "") 0 0
+                                                           (w/u8-of sig) 0 64 (u8-vec-make n 0) 0)))))
+    (cat (w/check-hex "cose sig structure" (structure t (w/hx "a10127") "" "hi")
+           "846a5369676e61747572653143a1012740426869")
+      (w/check-hex "cose mac structure" (structure nil (w/hx "a10105") "" "hi")
+        "84644d41433043a1010540426869")
+      (w/check-hex "cose protected" prot "a10127")
+      (w/check-hex "cose sign1 eddsa" msg (cat
+        "d28443a10127a10442313154546869732069732074686520636f6e74656e742e58400ef0ab97968c4ef30295debce651"
+        "53723054929c45ace0165513b84bc3cdae210368904524e2cf64e9aeee07f22d20b1288ce18df8410dcdb92fe86e4787" "cc00"))
+      (w/check-ints "cose signature checks" (list (if (c/ed25519-verify pub sig-struct sig) 1 0)
+              (if (c/ed25519-verify pub (structure t prot "" (w/flip pay 0)) sig) 1 0)
+              (if (c/ed25519-verify pub (structure t prot "aad" pay) sig) 1 0)
+              (if (c/ed25519-verify pub sig-struct (w/flip sig 40)) 1 0)
+              (if (c/ct-eq tag (c/hmac-sha256 (key32) mac-struct)) 1 0)
+              (if (c/ct-eq tag (c/hmac-sha256 (key32) (structure nil (protected mac nil) "aad" (w/flip pay 0)))) 1 0)) (list 1 0 0 0
+                1 0))
+      (w/check-hex "cose mac0 hmac256" mac (cat
+        "d18443a10105a104426b3154546869732069732074686520636f6e74656e742e5820211fc1e63f65cd56569dcc90517e"
+        "f7f8e996cd4a28b004764fefb40671fba598"))
+      (w/check-hex "cose cwt es256" cwt-draft (cat
+        "d28443a10126a0581aa40163697373041a6553f100061a6553c9f008a101a20102200158400b30557a9fc4e90e33587d"
+        "a2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d" "92b7dc0126"))
+      (w/check-hex "cose detached" detached (cat
+        "8443a10127a0f658400ef0ab97968c4ef30295debce65153723054929c45ace0165513b84bc3cdae210368904524e2cf"
+        "64e9aeee07f22d20b1288ce18df8410dcdb92fe86e4787cc00"))
+      (w/check-ints "cose verdicts" (list (v-sign1 msg 1 8) (v-sign1 msg 1 1) (v-mac0 mac 1 128) (v-sign1 mac 0 1023)
+              (v-mac0 msg 0 1023) (v-sign1 cwt-draft 5 1) (v-sign1 cwt-draft 1 1)
+              (v-sign1 detached 2 8) (v-sign1 detached 0 8)
+              (v-sign1 "" 0 1) (v-sign1 (sub msg 0 (fx- (len msg) 1)) 0 8)
+              (v-sign1 (cat msg (bytes-byte 0)) 0 8)
+              (v-sign1 (w/hx "d29fff") 0 1) (v-sign1 (w/hx "d28340a040") 0 1)
+              (cose/cose-encode-sign1-size t -7 0 nil (len pay) 63)
+              (v-mac0 (mac0 5 "" pay (w/pattern 32)) 0 128)
+              (cose/cose-encode-sign1-size t 5 0 nil 2 32)
+              (cose/cose-encode-sign1-size t -7 65 nil 2 64)
+              (cose/cose-encode-mac0-size t -7 0 nil 2 64)
+              (cose/cose-alg-bit -7) (cose/cose-alg-bit -8) (cose/cose-alg-bit 5) (cose/cose-alg-bit 99)) (list 98 -9 66 -3 -3 101
+                101 73 -10 -2 -2 -4 -2 -3 -14 62 -14 -14 -14 1 8 128 0))
+      (w/check-hex "cose large payload digest" (c/sha256 (sign1 -8 "11" (w/pattern 4097) sig))
+        "bc5f667ba45975a1db594c5ee951b85e46b1f5bb69ec6f548c2e4e0f681fe3c9"))))
+
+;; SSH wire string.
+(def- wire ((v str)) -> str
+  (w/str-of (ssh/ssh-encode-string-into (w/u8-of v) 0 (len v) (u8-vec-make (fx+ 4 (len v)) 0) 0)))
+
+;; Binary packet around a payload, with no MAC.
+(def- packet ((pay str) (block i64)) -> str
+  (w/str-of (ssh/ssh-encode-packet-into (w/u8-of pay) 0 (len pay) block 0
+                                        (u8-vec-make (ssh/ssh-encode-packet-size (len pay) block) 0) 0)))
+
+;; KEXINIT with ten name lists. The cookie is a fixed pattern, because no clock or random
+;; source may reach the output.
+(def- kexinit ((kex str) (cipher str) (reserved i64)) -> str
+  (cat (bytes-byte 20) (w/pattern 16) (wire kex) (wire "ssh-ed25519,rsa-sha2-256")
+       (wire cipher) (wire cipher) (wire "hmac-sha2-256") (wire "hmac-sha2-512")
+       (wire "none") (wire "none") (wire "") (wire "")
+       (bytes-byte 0) (w/rep 0 3) (bytes-byte reserved)))
+
+;; Validator wrappers that keep the exact error code.
+(def- v-banner ((v str) (flags i64)) -> i64 (ssh/ssh-validate-banner (w/u8-of v) 0 (len v) flags))
+(def- v-packet ((v str) (block i64) (flags i64)) -> i64
+  (ssh/ssh-validate-packet (w/u8-of v) 0 (len v) block 0 8192 flags))
+(def- v-kex ((v str) (flags i64)) -> i64 (ssh/ssh-validate-kexinit (w/u8-of v) 0 (len v) flags))
+
+;; Banner, packets with strict key exchange, KEXINIT, keys and signatures.
+(def- ssh-cases () -> str
+  (let* ((banner (w/str-of (ssh/ssh-encode-banner-into (w/u8-of "Alien_1.0") 0 9 (w/u8-of "parity") 0 6
+                                                       (u8-vec-make (ssh/ssh-encode-banner-size 9 6) 0) 0)))
+         (strict (kexinit "curve25519-sha256,kex-strict-c-v00@openssh.com,ext-info-c"
+                          "chacha20-poly1305@openssh.com" 0))
+         (none-cipher (kexinit "curve25519-sha256" "none" 0))
+         (newkeys (packet (cat (bytes-byte 21) "keys") 8))
+         (ignore (packet (cat (bytes-byte 2) "junk") 8))
+         (pub (w/must (c/ed25519-public-key (seed))))
+         (blob (w/str-of (ssh/ssh-encode-ed25519-pubkey-into (w/u8-of pub) 0 32 (u8-vec-make 51 0) 0)))
+         (sig (w/must (c/ed25519-sign (seed) "ssh parity message")))
+         (sig-blob (cat (wire "ssh-ed25519") (wire sig)))
+         (ec (cat (wire "ecdsa-sha2-nistp256") (wire "nistp256")
+                  (wire (w/hx (cat "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+                                   "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")))))
+         (meta (ssh/ssh-validate-kexinit-into (w/u8-of strict) 0 (len strict) 0 (ssh/ssh-meta-new))))
+    (cat (w/check-text "ssh banner" banner "SSH-2.0-Alien_1.0 parity\r\n")
+      (w/check-hex "ssh wire string" (wire "ssh-ed25519") "0000000b7373682d65643235353139")
+      (w/check-ints "ssh banner verdicts" (list (v-banner banner 0) (v-banner "SSH-2.0-a\r\n" 0) (v-banner "SSH-1.99-a\r\n" 0)
+              (v-banner "SSH-2.0-a\n" 0) (v-banner "SSH-2.0-\r\n" 0) (v-banner "SSH-2.0-a-b\r\n" 0)
+              (v-banner (cat banner "X") 0) (v-banner (cat banner "X") 4) (v-banner "" 0)
+              (v-banner (cat "SSH-2.0-" (w/rep 97 247)) 0)) (list 26 11 -5 -5 -5 -5 -4 26 -2 -3))
+      (w/check-hex "ssh kexinit" strict (cat
+        "140b30557a9fc4e90e33587da2c7ec113600000039637572766532353531392d7368613235362c6b65782d7374726963"
+        "742d632d763030406f70656e7373682e636f6d2c6578742d696e666f2d63000000187373682d656432353531392c7273"
+        "612d736861322d3235360000001d63686163686132302d706f6c7931333035406f70656e7373682e636f6d0000001d63"
+        "686163686132302d706f6c7931333035406f70656e7373682e636f6d0000000d686d61632d736861322d323536000000"
+        "0d686d61632d736861322d353132000000046e6f6e65000000046e6f6e6500000000000000000000000000"))
+      (w/check-hex "ssh kexinit packet" (packet strict 8) (cat
+        "000000f408140b30557a9fc4e90e33587da2c7ec113600000039637572766532353531392d7368613235362c6b65782d"
+        "7374726963742d632d763030406f70656e7373682e636f6d2c6578742d696e666f2d63000000187373682d6564323535"
+        "31392c7273612d736861322d3235360000001d63686163686132302d706f6c7931333035406f70656e7373682e636f6d"
+        "0000001d63686163686132302d706f6c7931333035406f70656e7373682e636f6d0000000d686d61632d736861322d32"
+        "35360000000d686d61632d736861322d353132000000046e6f6e65000000046e6f6e6500000000000000000000000000" "0000000000000000"))
+      (w/check-ints "ssh kexinit meta" (list (ssh/ssh-meta-rc meta) (i64-vec-ref meta 7) (i64-vec-ref meta 8)) (list 235 5 0))
+      (w/check-ints "ssh packet verdicts" (list (v-packet newkeys 8 1) (v-packet ignore 8 1) (v-packet ignore 8 0)
+              (v-packet (packet (cat (bytes-byte 50) "auth") 8) 8 1)
+              (v-packet (sub newkeys 0 (fx- (len newkeys) 1)) 8 0)
+              (v-packet (cat newkeys (bytes-byte 0)) 8 0)
+              (v-packet newkeys 16 0)
+              (v-kex strict 0) (v-kex none-cipher 0) (v-kex none-cipher 2)
+              (v-kex (kexinit "curve25519-sha256" "aes256-ctr" 1) 0)
+              (v-kex (kexinit "" "aes256-ctr" 0) 0)
+              (v-kex (kexinit "a,,b" "aes256-ctr" 0) 0)) (list 16 -7 16 -7 -2 -4 16 235 -10 145 -8 -9 -9))
+      (w/check-hex "ssh ed25519 key" blob
+        "0000000b7373682d65643235353139000000203d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
+      (w/check-hex "ssh ed25519 signature" sig-blob (cat
+        "0000000b7373682d6564323535313900000040bc38df46255091f1b72b8eb3539174ddfaabc192142488f417e76747fb"
+        "72fed6b0537c32ea5c09d813657c2a1c7dc0962fb117ea5260f3cb25131924ef147105"))
+      (w/check-ints "ssh signature checks" (list (if (c/ed25519-verify pub "ssh parity message" sig) 1 0)
+              (if (c/ed25519-verify pub "ssh parity message!" sig) 1 0)
+              (if (c/ed25519-verify pub "ssh parity message" (w/flip sig 10)) 1 0)) (list 1 0 0))
+      (w/check-ints "ssh key verdicts" (list (ssh/ssh-validate-pubkey (w/u8-of blob) 0 (len blob) 0)
+              (ssh/ssh-validate-pubkey (w/u8-of ec) 0 (len ec) 0)
+              (ssh/ssh-validate-sig (w/u8-of sig-blob) 0 (len sig-blob) 0)
+              (ssh/ssh-validate-pubkey (w/u8-of (cat (wire "ssh-dss") (wire (w/pattern 32)))) 0 47 31)
+              (ssh/ssh-validate-pubkey (w/u8-of (cat (wire "ssh-ed25519") (wire (w/pattern 31)))) 0 50 0)
+              (ssh/ssh-validate-sig (w/u8-of (cat (wire "ssh-rsa") (wire (w/rep 7 256)))) 0 271 0)
+              (ssh/ssh-validate-sig (w/u8-of (cat (wire "ssh-rsa") (wire (w/rep 7 256)))) 0 271 8)
+              (ssh/ssh-validate-mpint (w/u8-of (w/rep 0 4)) 0 4 0)
+              (ssh/ssh-validate-mpint (w/u8-of (wire (bytes-byte 0))) 0 5 0)
+              (ssh/ssh-validate-mpint (w/u8-of (wire (bytes-byte 255))) 0 5 1)
+              (ssh/ssh-encode-packet-size 5 8) (ssh/ssh-encode-packet-size 4097 16)
+              (ssh/ssh-encode-ed25519-pubkey-size 31)) (list 51 104 83 -12 -13 -12 271 4 -11 -11 16 4112 -14)))))
+
+(def xa-cli-main () -> i64 (!io !exec) (w/finish (cat (cose-cases) (ssh-cases))))

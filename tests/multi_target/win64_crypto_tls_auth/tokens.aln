@@ -1,0 +1,219 @@
+;;; JWT, JWS, JWKS and one-time password cases for win64_crypto_tls_auth_parity_test.aln.
+;;; The checked wire validator, the signing and verifying library above it, and the key set
+;;; parser had no Windows coverage. Keys here are published test keys or obvious patterns.
+
+(import ca_show :as w)
+(import crypto :as c)
+(import jwt_checked :as jwtc)
+(import result :as res)
+(import webauth :as wa)
+
+;; Claims used by every signer, inside the window that the verifiers are given.
+(def- claims () -> str
+  "{\"iss\":\"https://id.example.com\",\"sub\":\"42\",\"aud\":\"app\",\"exp\":2000,\"nbf\":900,\"iat\":950}")
+
+;; Public 32 and 64 byte HMAC test keys.
+(def- key32 () -> str "0123456789abcdef0123456789abcdef")
+(def- key64 () -> str "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+
+;; RFC 8032 test 2 seed, and the P-256 scalar one, whose public key is the generator.
+(def- seed () -> str (w/hx "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"))
+(def- one () -> str (cat (w/rep 0 31) (bytes-byte 1)))
+(def- generator () -> str
+  (w/hx (cat "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+             "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")))
+
+;; Options that pin the clock and every identity claim.
+(def- opts () -> wa/JwtVerifyOpts (wa/make-jwtverifyopts 1000 0 "https://id.example.com" "42" "app" nil 4096))
+
+;; Copy of a token with another Base64url character at i, so framing stays valid and only
+;; the signature check can refuse it.
+(def- swap ((v str) (i i64)) -> str
+  (cat (sub v 0 i) (if (fx= (byte v i) 65) "B" "A") (sub v (fx+ i 1) (len v))))
+
+;; Token with its first signature character changed.
+(def- tampered ((tok str)) -> str
+  (let ((d1 (bytes-find-byte tok 0 46))) (swap tok (fx+ (bytes-find-byte tok (fx+ d1 1) 46) 1))))
+
+;; Compact token built without the encoder policy, for headers a signer would never emit.
+(def- raw-token ((header str) (payload str) (sig str)) -> str
+  (cat (c/base64url-nopad-encode header) "." (c/base64url-nopad-encode payload) "."
+       (c/base64url-nopad-encode sig)))
+
+;; Checked validator result for one token under the usual limits.
+(def- checked ((tok str) (flags i64) (mask i64)) -> i64
+  (let ((v (w/u8-of tok))) (jwtc/jwt-validate-compact v 0 (u8-vec-len v) flags mask 4096 1024 2048 16)))
+
+;; Base64url spans and the checked compact validator, including algorithm confusion.
+(def- wire-cases () -> str
+  (let* ((header "{\"alg\":\"HS256\"}")
+         (enc (w/str-of (w/must (jwtc/b64url-encode-checked (w/u8-of header) 0 (len header)))))
+         (rfc "{\"typ\":\"JWT\",\r\n \"alg\":\"HS256\"}")
+         (good (raw-token header "{\"sub\":\"42\"}" (w/pattern 32)))
+         (sp (jwtc/jwt-split-compact (w/u8-of good) 0 (len good)))
+         (built (w/str-of (w/must (jwtc/jwt-encode-compact-checked (w/u8-of header) (w/u8-of "{\"sub\":\"42\"}")
+                                                                  (w/u8-of (w/pattern 32)) 4 8191 16)))))
+    (cat (w/check-text "b64url header" enc "eyJhbGciOiJIUzI1NiJ9")
+      (w/check-text "b64url rfc7515 header"
+        (w/str-of (w/must (jwtc/b64url-encode-checked (w/u8-of rfc) 0 (len rfc))))
+        "eyJ0eXAiOiJKV1QiLA0KICJhbGciOiJIUzI1NiJ9")
+      (w/check-ints "b64url spans" (list (jwtc/b64url-validate-span (w/u8-of "AQ") 0 2) (jwtc/b64url-validate-span (w/u8-of "AB") 0
+        2)
+              (jwtc/b64url-validate-span (w/u8-of "A") 0 1) (jwtc/b64url-validate-span (w/u8-of "AA==") 0 4)
+              (jwtc/b64url-validate-span (w/u8-of "AB+D") 0 4) (jwtc/b64url-validate-span (w/u8-of "AAE") 0 3)
+              (jwtc/b64url-encoded-len 0) (jwtc/b64url-encoded-len 1) (jwtc/b64url-encoded-len 32)
+              (jwtc/b64url-decoded-len 43) (jwtc/jwt-alg-mask 1) (jwtc/jwt-alg-mask 13)) (list 1 -4 -3 -2 -2 2 0 2 43 32 1 4096))
+      (w/check-text "checked built token" built "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiI0MiJ9.CzBVep_E6Q4zWH2ix-wRNluApcrvFDleg6jN8hc8YYY")
+      (w/check-ints "checked split" (list (jwtc/jwtsplitres-dot1 sp) (jwtc/jwtsplitres-dot2 sp) (jwtc/jwtsplitres-err sp)) (list 20
+        37 0))
+      (w/check-ints "checked verdicts" (list (checked good 4 8191) (checked built 4 8191) (checked good 4 0)
+              (checked "abc.def" 0 8191) (checked "a.b.c.d" 0 8191) (checked ".AQ.AQ" 0 8191)
+              (checked (raw-token header "{\"sub\":\"42\"}" "") 0 8191)
+              (checked (raw-token header "{\"sub\":\"42\"}" "") 1 8191)
+              (checked (raw-token header "" "sig!") 0 8191)
+              (checked (raw-token "{\"alg\":\"none\"}" "{\"sub\":\"42\"}" "sig!") 4 -1)
+              (checked (raw-token "{\"alg\":\"NoNe\"}" "{\"sub\":\"42\"}" "sig!") 4 -1)
+              (checked (raw-token "{\"\\u0061lg\":\"\\u004eone\"}" "{\"sub\":\"42\"}" "sig!") 4 -1)
+              (checked (raw-token "{\"typ\":\"JWT\"}" "{\"sub\":\"42\"}" "sig!") 4 8191)
+              (checked (raw-token "{\"alg\":123}" "{\"sub\":\"42\"}" "sig!") 4 8191)
+              (checked (raw-token "{\"alg\":\"HS256\",\"alg\":\"RS256\"}" "{\"sub\":\"42\"}" "sig!") 4 8191)
+              (checked (raw-token "{\"alg\":\"MD5\"}" "{\"sub\":\"42\"}" "sig!") 4 8191)
+              (checked (raw-token "{\"alg\":\"HS256\",\"crit\":[\"exp\"]}" "{\"sub\":\"42\"}" "sig!") 8 8191)
+              (checked (raw-token "[1,2]" "{\"sub\":\"42\"}" "sig!") 4 8191)
+              (checked (raw-token header "[1,2]" "sig!") 4 8191)
+              (checked (cat good "\n") 4 8191) (checked (cat good "=") 4 8191)) (list 1 1 -17 -6 -7 -8 -9 1 -10 -13 -13 -13 -14 -15
+                -16 -17 -12 -12 -12 -2 -2)))))
+
+;; Signers and verifiers for HS256, HS512, EdDSA and ES256, with tamper and clock refusals.
+;; The alg=none token carries a valid-shaped 32-byte signature, so framing cannot refuse it
+;; before the header check runs; empty signatures stay a separate case.
+(def- signing-cases () -> str
+  (let* ((hs (w/must (wa/jwt-sign-hs256 (key32) (claims))))
+         (hs5 (w/must (wa/jwt-sign-hs512 (key64) (claims))))
+         (ed (w/must (wa/jwt-sign-ed25519 (seed) (claims))))
+         (pub (w/must (c/ed25519-public-key (seed))))
+         (es (w/must (wa/jwt-sign-es256 (one) (claims)))))
+    (cat (w/check-hex "rfc8032 public key" pub
+           "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
+      (w/check-text "hs256 token" hs (cat
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJodHRwczovL2lkLmV4YW1wbGUuY29tIiwic3ViIjoiNDIiLCJ"
+        "hdWQiOiJhcHAiLCJleHAiOjIwMDAsIm5iZiI6OTAwLCJpYXQiOjk1MH0.k4zbbBA4Jfd-FHDaYFLFWd5tZt3OeYP_qtdTAlu" "3DjE"))
+      (w/check-text "hs256 verify" (w/must (wa/jwt-verify-hs256-opts (key32) hs (opts)))
+        "{\"iss\":\"https://id.example.com\",\"sub\":\"42\",\"aud\":\"app\",\"exp\":2000,\"nbf\":900,\"iat\":950}")
+      (w/check-err "hs256 tampered" (wa/jwt-verify-hs256-opts (key32) (tampered hs) (opts)) "webauth: JWT signature mismatch")
+      (w/check-err "hs256 wrong key" (wa/jwt-verify-hs256 (key64) hs 1000) "webauth: JWT signature mismatch")
+      (w/check-err "hs256 expired" (wa/jwt-verify-hs256 (key32) hs 2000) "webauth: expired token")
+      (w/check-err "hs256 early" (wa/jwt-verify-hs256 (key32) hs 899) "webauth: token not yet valid")
+      (w/check-err "hs256 none"
+        (wa/jwt-verify-hs256 (key32) (raw-token "{\"alg\":\"none\"}" (claims) (w/pattern 32)) 1000)
+        "webauth: invalid JOSE header or algorithm mismatch")
+      (w/check-err "hs256 empty signature"
+        (wa/jwt-verify-hs256 (key32) (raw-token "{\"alg\":\"HS256\"}" (claims) "") 1000)
+        "webauth: expected three nonempty JWT segments")
+      (w/check-err "hs256 none empty signature"
+        (wa/jwt-verify-hs256 (key32) (raw-token "{\"alg\":\"none\"}" (claims) "") 1000)
+        "webauth: expected three nonempty JWT segments")
+      (w/check-text "hs512 token" hs5 (cat
+        "eyJhbGciOiJIUzUxMiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJodHRwczovL2lkLmV4YW1wbGUuY29tIiwic3ViIjoiNDIiLCJ"
+        "hdWQiOiJhcHAiLCJleHAiOjIwMDAsIm5iZiI6OTAwLCJpYXQiOjk1MH0.x-kdiUA258jHN1_8lpl-3tcvLGLSAQsag_pfQGp"
+        "Mi7Hjm2yPvDe5v9r69sfX-hRuNFnNEsfFLGCBZlaRRIY2RQ"))
+      (w/check-text "hs512 verify" (w/must (wa/jwt-verify-hs512-opts (key64) hs5 (opts)))
+        "{\"iss\":\"https://id.example.com\",\"sub\":\"42\",\"aud\":\"app\",\"exp\":2000,\"nbf\":900,\"iat\":950}")
+      (w/check-err "hs512 tampered" (wa/jwt-verify-hs512-opts (key64) (tampered hs5) (opts))
+        "webauth: JWT signature mismatch")
+      (w/check-err "hs512 as hs256" (wa/jwt-verify-hs256 (key32) hs5 1000) "webauth: invalid JOSE header or algorithm mismatch")
+      (w/check-text "eddsa token" ed (cat
+        "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJodHRwczovL2lkLmV4YW1wbGUuY29tIiwic3ViIjoiNDIiLCJ"
+        "hdWQiOiJhcHAiLCJleHAiOjIwMDAsIm5iZiI6OTAwLCJpYXQiOjk1MH0._Gf83UjlW25kALxVJ0hIJwDZKoyz0AQZxxOrJcy"
+        "5CbIJjudRBDZ-qSkUfyJRCIpux8HlVnIQCiYecoI2j6nBCA"))
+      (w/check-text "eddsa verify" (w/must (wa/jwt-verify-ed25519-opts pub ed (opts)))
+        "{\"iss\":\"https://id.example.com\",\"sub\":\"42\",\"aud\":\"app\",\"exp\":2000,\"nbf\":900,\"iat\":950}")
+      (w/check-err "eddsa tampered" (wa/jwt-verify-ed25519 pub (tampered ed) 1000) "webauth: JWT signature mismatch")
+      (w/check-text "es256 token" es (cat
+        "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJodHRwczovL2lkLmV4YW1wbGUuY29tIiwic3ViIjoiNDIiLCJ"
+        "hdWQiOiJhcHAiLCJleHAiOjIwMDAsIm5iZiI6OTAwLCJpYXQiOjk1MH0.Jc2g0ohgzy0D1ao8dFg8QaMtHcjdRmq22LrMSOk"
+        "oeEjpMskqjQ0fmI14hcirJvRaTGcLr_D0iXjfL1LA1SgVEA"))
+      (w/check-text "es256 verify at generator" (w/must (wa/jwt-verify-es256 (generator) es 1000))
+        "{\"iss\":\"https://id.example.com\",\"sub\":\"42\",\"aud\":\"app\",\"exp\":2000,\"nbf\":900,\"iat\":950}")
+      (w/check-err "es256 tampered" (wa/jwt-verify-es256 (generator) (tampered es) 1000) "webauth: JWT signature mismatch")
+      (w/check-err "es256 bad point" (wa/jwt-verify-es256 (w/flip (generator) 64) es 1000) "webauth: invalid ES256 public key")
+      (w/check-err "short hmac key" (wa/jwt-sign-hs256 "short" (claims)) "webauth: invalid JWT key")
+      (w/check-err "duplicate claims" (wa/jwt-sign-hs256 (key32) "{\"x\":0,\"x\":1}") "webauth: invalid JWT claims object"))))
+
+;; A key set holding the Ed25519 key, a symmetric key that must be refused, and an unknown
+;; curve that must be skipped. The token names no kid, so only one usable key may remain.
+(def- jwks-doc ((pub str)) -> str
+  (cat "{\"keys\":[{\"kty\":\"OKP\",\"kid\":\"ed-1\",\"use\":\"sig\",\"alg\":\"EdDSA\",\"crv\":\"Ed25519\",\"x\":\""
+       (c/base64url-nopad-encode pub)
+       "\"},{\"kty\":\"oct\",\"kid\":\"sym\",\"k\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"},"
+       "{\"kty\":\"OKP\",\"kid\":\"x\",\"crv\":\"X25519\",\"x\":\""
+       (c/base64url-nopad-encode pub) "\"}]}"))
+
+;; JWKS parsing and verification, including a private member and a symmetric allow list.
+(def- jwks-cases () -> str
+  (let* ((pub (w/must (c/ed25519-public-key (seed))))
+         (ed (w/must (wa/jwt-sign-ed25519 (seed) (claims))))
+         (doc (jwks-doc pub))
+         (ks (w/must (wa/jwks-parse doc))))
+    (cat (w/check-text "jwks document" doc (cat
+      "{\"keys\":[{\"kty\":\"OKP\",\"kid\":\"ed-1\",\"use\":\"sig\",\"alg\":\"EdDSA\",\"crv\":\"Ed25519"
+      "\",\"x\":\"PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw\"},{\"kty\":\"oct\",\"kid\":\"sym\",\"k\""
+      ":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"},{\"kty\":\"OKP\",\"kid\":\"x\",\"crv\":\"X2551"
+      "9\",\"x\":\"PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw\"}]}"))
+      (w/check-int "jwks usable keys" (wa/jwks-key-count ks) 1)
+      (w/check-text "jwks usable kids" (str (wa/jwks-usable-kids ks)) "(\"ed-1\")")
+      (w/check-text "jwks verify" (w/must (wa/jwt-verify-jwks ks (list "EdDSA") ed (opts)))
+        "{\"iss\":\"https://id.example.com\",\"sub\":\"42\",\"aud\":\"app\",\"exp\":2000,\"nbf\":900,\"iat\":950}")
+      (w/check-err "jwks tampered" (wa/jwt-verify-jwks ks (list "EdDSA") (tampered ed) (opts)) "webauth: JWT signature mismatch")
+      (w/check-err "jwks hs256 allow list" (wa/jwt-verify-jwks ks (list "HS256") ed (opts))
+        "webauth: unsupported or non-asymmetric algorithm in allowed-algs")
+      (w/check-err "jwks none allow list" (wa/jwt-verify-jwks ks (list "none") ed (opts))
+        "webauth: unsupported or non-asymmetric algorithm in allowed-algs")
+      (w/check-err "jwks private member" (match (wa/jwks-parse (cat
+        "{\"keys\":[{\"kty\":\"OKP\",\"kid\":\"ed-1\",\"crv\":\"Ed25519\",\"x\":\""
+                                   (c/base64url-nopad-encode pub) "\",\"d\":\"AAAA\"}]}"))
+          ((res/Ok _) (res/Ok "accepted")) ((res/Err e) (res/Err e)))
+            "webauth: JWKS publishes a private key, so the whole set is refused")
+      (w/check-err "jwks empty" (match (wa/jwks-parse "{\"keys\":[]}") ((res/Ok _) (res/Ok "accepted")) ((res/Err e) (res/Err e)))
+        "webauth: JWKS keys array is empty")
+      (w/check-ints "kid syntax" (list (if (wa/jwks-kid-valid-p "ed-1") 1 0) (if (wa/jwks-kid-valid-p "") 1 0)
+              (if (wa/jwks-kid-valid-p "a b") 1 0) (if (wa/jwks-kid-valid-p "a/b") 1 0)) (list 1 0 0 1)))))
+
+;; Codes at several counters or instants, joined so one line holds the whole sweep.
+(def- codes ((f (fn (i64) (res/Result str str))) (xs (list i64)) (acc str)) -> str
+  (if (null xs) acc
+    (codes f (cdr xs)
+      (cat acc (if (equal acc "") "" " ") (str (car xs)) "="
+           (match (f (car xs)) ((res/Ok v) v) ((res/Err e) (cat "Err:" e)))))))
+
+;; Base32, HOTP and TOTP against the published vectors, then boundary behaviour.
+(def- otp-cases () -> str
+  (let ((k1 "12345678901234567890")
+        (k256 "12345678901234567890123456789012")
+        (k512 "1234567890123456789012345678901234567890123456789012345678901234")
+        (times (list 59 1111111109 1111111111 1234567890 2000000000 20000000000)))
+    (cat (w/check-text "base32 foobar" (w/must (wa/base32-encode "foobar")) "MZXW6YTBOI======")
+      (w/check-text "base32 f" (w/must (wa/base32-encode "f")) "MY======")
+      (w/check-hex "base32 decode" (w/must (wa/base32-decode "MZXW6YTBOI======")) "666f6f626172")
+      (w/check-err "base32 noncanonical" (wa/base32-decode "MZ======") "webauth: nonzero Base32 trailing bits")
+      (w/check-err "base32 lowercase" (wa/base32-decode "My======") "webauth: invalid Base32 character")
+      (w/check-text "hotp rfc4226"
+        (codes (lambda ((n i64)) -> (res/Result str str) (wa/hotp-sha1 k1 n 6)) (list 0 1 2 3 4 5 6 7 8 9) "")
+        "0=755224 1=287082 2=359152 3=969429 4=338314 5=254676 6=287922 7=162583 8=399871 9=520489")
+      (w/check-text "totp rfc6238 sha1"
+        (codes (lambda ((n i64)) -> (res/Result str str) (wa/totp-sha1 k1 n 30 8)) times "")
+        "59=94287082 1111111109=07081804 1111111111=14050471 1234567890=89005924 2000000000=69279037 20000000000=65353130")
+      (w/check-text "totp rfc6238 sha256"
+        (codes (lambda ((n i64)) -> (res/Result str str) (wa/totp-sha256 k256 n 30 8)) times "")
+        "59=46119246 1111111109=68084774 1111111111=67062674 1234567890=91819424 2000000000=90698825 20000000000=77737706")
+      (w/check-text "totp rfc6238 sha512"
+        (codes (lambda ((n i64)) -> (res/Result str str) (wa/totp-sha512 k512 n 30 8)) times "")
+        "59=90693936 1111111109=25091201 1111111111=99943326 1234567890=93441116 2000000000=38618901 20000000000=47863826")
+      (w/check-ints "totp windows" (list (if (w/must (wa/totp-verify-sha1 k1 0 30 6 1 "287082")) 1 0)
+              (if (w/must (wa/totp-verify-sha1 k1 0 30 6 0 "287082")) 1 0)
+              (if (w/must (wa/totp-verify-sha1 k1 59 30 8 0 "46119246")) 1 0)) (list 1 0 0))
+      (w/check-err "totp short key" (wa/totp-sha1 "short-15-bytes!" 59 30 6) "webauth: invalid HOTP key, counter, or digits")
+      (w/check-err "hotp negative" (wa/hotp-sha256 k256 -1 6) "webauth: invalid HOTP key, counter, or digits"))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (wire-cases) (signing-cases) (jwks-cases) (otp-cases))))
