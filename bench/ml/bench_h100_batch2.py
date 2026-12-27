@@ -5,7 +5,7 @@ Covers all 4 Batch 2 suites on NVIDIA H100 (sm_90a) with verified numerical pari
 within BF16/FP32 tolerance, adversarial edge-case assertions, fresh NaN sentinels,
 post-replay CUDA Graph parity checks on both Alien and PyTorch, and interleaved
 256 MiB L2-evicted counterbalanced A-B-B-A timing:
-  1. m40_moe_gate_dispatch       -> results_h100_m40_moe_gate_dispatch.json
+  1. m40_moe_gate_dispatch       -> results_archive/results_h100_m40_moe_gate_dispatch.json
   2. embed (Zero-KV varlen)      -> embed/results_h100.json
   3. w4a16_llama3_8b_oss         -> results_h100_w4a16_llama3_8b_oss_legacy_batch2.json (canonical writer cut over to Pure-Alien bench_h100_w4a16_collect_pure_aln.aln)
   4. oss_frameworks (1B/3B/8B)   -> results_h100_oss_frameworks_legacy_batch2.json (canonical writer cut over to Pure-Alien bench_h100_oss_frameworks_collect_pure_aln.aln)
@@ -509,7 +509,8 @@ def run_suite_moe(lib2, l2_buf, prov, compile_ok: bool, out_dir: str):
         "summary_vs_pt_compile_cg": tally_comp,
         "shapes": rows,
     }
-    p = os.path.join(out_dir, "results_h100_m40_moe_gate_dispatch.json" if compile_ok else "results_h100_m40_moe_gate_dispatch_no_compile_partial.json")
+    os.makedirs(os.path.join(out_dir, "results_archive"), exist_ok=True)
+    p = os.path.join(out_dir, "results_archive", "results_h100_m40_moe_gate_dispatch.json" if compile_ok else "results_h100_m40_moe_gate_dispatch_no_compile_partial.json")
     with open(p, "w") as f:
         json.dump(out_obj, f, indent=2)
     print(f"Wrote {p} (CG={tally_cg}, CompileCG={tally_comp})", flush=True)

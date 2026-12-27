@@ -1021,7 +1021,7 @@ On `NVIDIA A100-SXM4-80GB` (`sm_80`, TF32 disabled, 3 independent processes per 
     - Narrowest 4 JAX margins: **1.034x-1.045x**
     - Minimum margin (`1B FP32 S=128` and `8B BF16 B=8`): **1.034x** faster
 - **Parity & leak gate**: **7/7** parity cases PASS (`f32`/`bf16`/`w8a16`/`w4a16` on `1B`, `f32`/`bf16` on `3B`, `bf16` on `8B`), `active_handles == 0` on every run. See the full 60-cell breakdown in [`docs/benchmarks.md`](benchmarks.md#51-nvidia-a100-80gb-60-cell-llama-3-inference-scorecard).
-- **Single-GPU A100-80GB LLM pre-training scorecard ([`bench/ml/results_a100_train.json`](../bench/ml/results_a100_train.json), `1.053x-1.262x` faster across all 8 cells, `8/8` parity-verified wins, `24/24` fresh-process reps PASS vs PyTorch `max-autotune-no-cudagraphs` + CUDA Graph + fused AdamW; `EFFICIENT_ATTENTION` on FP32, FA2 on BF16)**:
+- **Single-GPU A100-80GB LLM pre-training scorecard ([`bench/ml/results_archive/results_a100_train.json`](../bench/ml/results_archive/results_a100_train.json), `1.053x-1.262x` faster across all 8 cells, `8/8` parity-verified wins, `24/24` fresh-process reps PASS vs PyTorch `max-autotune-no-cudagraphs` + CUDA Graph + fused AdamW; `EFFICIENT_ATTENTION` on FP32, FA2 on BF16)**:
   - **`gpt-f32` (strict IEEE FP32, `3/3` exact 5-step reps PASS vs same-host PyTorch `2.8.0+cu128`):** **123.55 ms** (`85.1%` MFU) vs `130.05 ms` (**1.053x**; `1.033x` vs retained PyTorch `2.15`, step-1 FP64-gold rel-L2 `2.09e-6` vs PyTorch `2.78e-6`, 5-step grad cosine `> 0.99999999`, gnorm self-consistency `<= 2.9e-7`).
   - **`gpt-bf16`:** **15.55 ms** (`42.3%` MFU) vs `16.94 ms` (**1.089x**).
   - **`350m-b4`:** **36.46 ms** (`38.2%` MFU) vs `41.75 ms` (**1.145x**).
