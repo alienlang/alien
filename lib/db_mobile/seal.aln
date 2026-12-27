@@ -1484,10 +1484,19 @@
                 ((SLogNextFrame _) t)
                 (_ (scan-any-sealed-frame-p be k-log did lseq salt scrc raw (fx+ off 1) n nc nb)))))))))
 
+  ;; True iff raw is what a power cut can leave of a log that was still being created: shorter than the header, or exactly
+  ;; the header's size with a header that fails its CRC32C. Frames follow the header, so such a file holds none. A header with a
+  ;; good CRC32C was written whole and is never torn, whatever else is wrong with it.
+  (def- torn-log-header-p ((raw str)) -> bool
+    (or (fx< (len raw) (ADME-LOG-HEADER-BYTES))
+        (and (fx= (len raw) (ADME-LOG-HEADER-BYTES))
+             (not (fx= (bytes-crc32c raw 0 96) (bytes-u32-at raw 96))))))
+
   ;; Verify a higher unlisted sealed log against expected-seq (from filename) with optional pending-new-kr for
   ;; crash-safe recovery of an interrupted rekey rotation: if pending-new-kr is provided and raw is an exact
-  ;; 100-byte header-only log authenticated under pending-new-kr with matching seq, returns (Ok nil); otherwise
-  ;; fails closed on bad/tampered header, log_seq mismatch, oversized file, CRC budget exhaustion, or ANY frame.
+  ;; 100-byte header-only log authenticated under pending-new-kr with matching seq, returns (Ok nil). A torn header
+  ;; (torn-log-header-p) also is (Ok nil), an empty log. Otherwise fails closed on a bad/tampered header, an unsupported
+  ;; version, suite or role, log_seq mismatch, oversized file, CRC budget exhaustion, or ANY frame.
   (def check-sealed-higher-unlisted-log-rekey ((kr SealKeyRing) (pending-new-kr (? SealKeyRing))
                                                (expected-seq i64) (raw str)) -> (res/Result bool SealErr)
     (let ((ae (check-atrest-live kr))
@@ -1496,7 +1505,7 @@
         ((not (null ae)) (res/Err ae))
         ((not (log-lsn-valid-p expected-seq)) (res/Err (SealBadHeader)))
         ((fx> n (ADME-MAX-LOG-BYTES)) (res/Err (SealBadLength)))
-        ((fx< n (ADME-LOG-HEADER-BYTES)) (res/Ok nil))
+        ((torn-log-header-p raw) (res/Ok nil))
         (t (match (open-log-header kr raw)
              ((res/Err e)
               (if (and (not (null pending-new-kr)) (fx= n (ADME-LOG-HEADER-BYTES)))
@@ -1519,8 +1528,9 @@
                                                          (ADME-LOG-HEADER-BYTES) n 1024 budget))))
                   (if found (res/Err (SealLogCorrupt)) (res/Ok nil))))))))))
 
-  ;; Verify a higher unlisted sealed log against expected-seq (from filename): fails closed on bad/tampered
-  ;; header, log_seq mismatch, oversized file, CRC budget exhaustion, or ANY authentic frame at any offset.
+  ;; Verify a higher unlisted sealed log against expected-seq (from filename): (Ok nil) for a torn header, and fails closed
+  ;; on any other bad/tampered header, log_seq mismatch, oversized file, CRC budget exhaustion, or ANY authentic frame at
+  ;; any offset. This is the one rule for torn headers: a host must refuse every error, whatever the size of the file.
   (def check-sealed-higher-unlisted-log ((kr SealKeyRing) (expected-seq i64)
                                          (raw str)) -> (res/Result bool SealErr)
     (check-sealed-higher-unlisted-log-rekey kr nil expected-seq raw))

@@ -162,6 +162,18 @@
       (116 21 "(if (= p 6) (return (if (> n 512) -1" "(if (= p 6) (return (if (> n 513) -1")
       (53 17 "(if (= p 7) (ptr-load-i64 ws 16) cnt)" "(if (= p 7) (ptr-load-i64 ws 26) cnt)")
       (78 50 "(and (!= sl 0) (!= got 36))" "(and (!= sl 0) (!= got 35))")
+      (179 47 "(if (!= rc 0) (return (call-leaf adm_s_os_st rc)))\n    (if (= ph 10)"
+        "(if (and (= ph 11) (= rc -6) (<= (ptr-load-i64 ws (+ 32 j)) 100)) (progn (ptr-put-i64! ws 9 36) (return 13)))\n    (if (!= rc 0) (return (call-leaf adm_s_os_st rc)))\n    (if (= ph 10)")
+      (180 47 "(if (!= rc 0) (return (call-leaf adm_s_os_st rc)))\n    (if (= ph 10)"
+        "(if (and (= ph 11) (= rc -17) (<= (ptr-load-i64 ws (+ 32 j)) 100)) (progn (ptr-put-i64! ws 9 36) (return 13)))\n    (if (!= rc 0) (return (call-leaf adm_s_os_st rc)))\n    (if (= ph 10)")
+      (181 44 "(if (!= rc 0) (return (call-leaf adm_s_os_st rc)))\n    (if (= ph 10)"
+        "(if (and (= ph 10) (= rc -6) (<= (ptr-load-i64 ws (+ 32 j)) 100)) (progn (ptr-put-i64! ws 9 36) (return 13)))\n    (if (!= rc 0) (return (call-leaf adm_s_os_st rc)))\n    (if (= ph 10)")
+      (182 44 "(if (!= rc 0) (return (call-leaf adm_s_os_st rc)))\n    (if (= ph 10)"
+        "(if (and (= ph 10) (= rc -17) (<= (ptr-load-i64 ws (+ 32 j)) 100)) (progn (ptr-put-i64! ws 9 36) (return 13)))\n    (if (!= rc 0) (return (call-leaf adm_s_os_st rc)))\n    (if (= ph 10)")
+      (183 56 "(if (!= rc 0) (return (call-leaf adm_s_os_st rc)))\n    (if (= ph 10)"
+        "(if (and (= ph 16) (= rc -6) (<= (ptr-load-i64 ws (+ 32 j)) 100)) (progn (ptr-put-i64! ws 9 36) (return 13)))\n    (if (!= rc 0) (return (call-leaf adm_s_os_st rc)))\n    (if (= ph 10)")
+      (184 63 "(if (!= rc 0) (return (call-leaf adm_s_os_st rc)))\n    (if (= ph 10)"
+        "(if (and (= ph 16) (= rc -17) (<= (ptr-load-i64 ws (+ 32 j)) 100)) (progn (ptr-put-i64! ws 9 36) (return 13)))\n    (if (!= rc 0) (return (call-leaf adm_s_os_st rc)))\n    (if (= ph 10)")
       (152 23 "(!= (ptr-load-i64 ws 26) 0) (< hm -1) (> hm 1)" "(< hm -1) (> hm 1)")
       (153 23 "((> (ptr-load-i64 ws 3) 1152921504606846974) 2)" "((> (ptr-load-i64 ws 3) 1152921504606846975) 2)")
       (153 23 "(if (!= f 1)\n" "(if (= f 0)\n")

@@ -213,17 +213,17 @@
 (def- chosen ((ds (list str)) (n i64) (acc (map str bool))) -> (map str bool)
   (if (null ds) acc (chosen (cdr ds) (fxshr n 1) (if (fx= (fxand n 1) 1) (put acc (car ds) t) acc))))
 ;; Everything that a power cut can leave: each subset of the unflushed files written back whole (of the first five), and each
-;; of them written back in part. `skip` leaves out new sealed logs in part.
-(def- leftovers ((d Disk) (mix i64) (skip bool)) -> (list Disk)
+;; of them written back in part.
+(def- leftovers ((d Disk) (mix i64)) -> (list Disk)
   (let ((ds (dirty (map-keys (disk-files d)) (disk-files d) nil)))
-    (parts d ds mix skip (subsets d ds (fx- (fxshl 1 (if (fx> (len ds) 5) 5 (len ds))) 1) mix nil))))
+    (parts d ds mix (subsets d ds (fx- (fxshl 1 (if (fx> (len ds) 5) 5 (len ds))) 1) mix nil))))
 (def- subsets ((d Disk) (ds (list str)) (n i64) (mix i64) (acc (list Disk))) -> (list Disk)
   (if (fx< n 0) acc (subsets d ds (fx- n 1) mix (cons (power-cut d (chosen ds n (map)) "" (if (fx= n 0) 0 (fx+ mix n))) acc))))
-(def- parts ((d Disk) (ds (list str)) (mix i64) (skip bool) (acc (list Disk))) -> (list Disk)
+(def- parts ((d Disk) (ds (list str)) (mix i64) (acc (list Disk))) -> (list Disk)
   (if (null ds) acc
     (let ((f (get (disk-files d) (car ds))))
-      (parts d (cdr ds) mix skip
-             (if (or (equal (file-seen f) (or (file-kept f) "")) (and skip (null (file-kept f)) (tf/str-starts-with (base-of (car ds)) "log-"))) acc
+      (parts d (cdr ds) mix
+             (if (equal (file-seen f) (or (file-kept f) "")) acc
                (cons (power-cut d (map) (car ds) mix) acc))))))
 
 ;; Make the directories, shortest path first, and write the files.
@@ -419,7 +419,7 @@
 ;; Cut the power after events i, i + 1, ... of a session on disk d that found the files `old`.
 (def- cuts ((u Setup) (old (map str File)) (d Disk) (evs (list Ev)) (told0 Told) (i i64) (at str) (s Sum)) -> Sum (!io !fs-ro !ffi !try)
   (let* ((lbl (cat at " cut " (str i)))
-         (s1 (if (not (cut-here evs)) s (check-all u (leftovers d (fx* 17 i) (not (= (setup-seal u) 0))) told0 lbl s))))
+         (s1 (if (not (cut-here evs)) s (check-all u (leftovers d (fx* 17 i)) told0 lbl s))))
     (if (null evs) s1
       (cuts u old (after d (car evs)) (cdr evs) (told told0 (car evs)) (fx+ i 1) at
             (failed s1 lbl (order-rule old d (car evs)))))))
@@ -582,6 +582,52 @@
     (tf/chk-ok chk (and (not (null (cdr e))) (open-stops chk u (after (car (car e)) (car (cdr e))) (nothing) 1)) "power: an open stops when the flush of its slot fails")
     (tf/chk-ok chk (open-stops chk u (car (car a)) (cdr (car a)) 2) "power: an open stops when the flush of its log fails")
     (tf/chk-ok chk (and (open-stops chk u (car (car b)) (cdr (car b)) 2) (open-stops chk u (car (car b)) (cdr (car b)) 3)) "power: an open stops when the flush of any listed log fails")))
+;; Status of an open of disk d with other bytes in file p, 1 for a broken promise. An open that succeeds shows row 1 and deletes
+;; the file, and the next open succeeds too. One that fails writes, creates and deletes nothing.
+(def- open-with ((u Setup) (d Disk) (p str) (bytes str)) -> i64 (!io !fs-ro !ffi !try)
+  (restore (setup-dir u) (make-disk (put (disk-files d) p (make-file bytes bytes t)) (disk-dirs d) (disk-gone d)))
+  (let* ((out (tf/xalloc 24)) (r (recorded (lambda () (row-one u out)))) (rc (ffi-read-i32 out 16))
+         (ok (if (fx= rc 0) (and (car r) (not (tf/file-exists-p p)) (row-one u out)) (and (null (cdr r)) (tf/file-exists-p p)))))
+    (tf/xfree out) (if ok rc 1)))
+;; True when an open for writing succeeds and shows row 1. Its status goes to byte 16 of out.
+(def- row-one ((u Setup) (out int)) -> bool !ffi
+  (let* ((rc (try-open u out)) (db (ffi-read-ptr out 0)) (ok (and (fx= rc 0) (eng/row-is (setup-e u) db 1 (title 1) 1))))
+    (if (= db 0) 0 (raw-close db))
+    (ffi-write-i32 out 16 rc) ok))
+;; First length from k on at which a cut in the write of header h keeps the database shut, -1 for none. The rest of the file
+;; is missing or zero.
+(def- shut-at ((u Setup) (d Disk) (p str) (h str) (k i64)) -> i64 (!io !fs-ro !ffi !try)
+  (let ((n (len h)))
+    (cond ((fx> k n) -1)
+          ((and (fx= (open-with u d p (sub h 0 k)) 0) (fx= (open-with u d p (cat (sub h 0 k) (zeros (fx- n k)))) 0)) (shut-at u d p h (fx+ k 1)))
+          (t k))))
+;; The log of ks that m does not have.
+(def- new-log ((ks (list str)) (m (map str File))) -> str
+  (cond ((null ks) "") ((and (tf/str-starts-with (base-of (car ks)) "log-") (not (has m (car ks)))) (car ks)) (t (new-log (cdr ks) m))))
+;; True when an open of disk d with other bytes in file p ends with status rc, and keeps the rules of open-with.
+(def- gives ((u Setup) (d Disk) (p str) (bytes str) (rc i64)) -> bool (!io !fs-ro !ffi !try) (fx= (open-with u d p bytes) rc))
+;; An open is cut while it writes the header of its new log, which no slot names yet: every part of the header may be there.
+;; A longer file with a damaged header may hold rows, and stays refused. So does a whole header that is not right for this log:
+;; its checksum is good, so no power cut made it.
+(def- torn-header ((chk int) (u Setup)) -> bool (!io !fs-ro !ffi !try)
+  (let* ((d (after-all (make-disk (map) (map) (map)) (cdr (created u)))) (a (progn (restore (setup-dir u) d) (session u (list 1)))) (d1 (after-all d (cdr a)))
+         (b (progn (restore (setup-dir u) d1) (session u (list 500)))) (d2 (car (car (from-slot d1 (cdr b) (nothing))))) (p (new-log (map-keys (disk-files d2)) (disk-files d1)))
+         (h (file-seen (get (disk-files d2) p))) (at (shut-at u d2 p h 0)))
+    (tf/chk-ok chk (and (car a) (car b) (not (equal p "")) (fx= (len h) (if (= (setup-seal u) 0) 36 100))) "power: a new log that no slot names")
+    (tf/chk-ok chk (fx= at -1) (cat "power: a new log with " (str at) " bytes of its header keeps the database shut"))
+    (if (= (setup-seal u) 0) t
+      (progn
+        (tf/chk-ok chk (gives u d2 p (cat (sub h 0 60) (zeros 41)) -6) "power: a longer log with a damaged header is refused")
+        (tf/chk-ok chk (gives u d2 p (cat (sub h 0 96) (bytes-u32 (fxxor (bytes-u32-at h 96) 1))) 0) "power: a header with a wrong checksum is an empty log")
+        (tf/chk-ok chk (gives u d2 p (sub (file-seen (get (disk-files d1) (new-log (map-keys (disk-files d1)) (map)))) 0 100) -6) "power: the header of another log is refused")
+        (tf/chk-ok chk (and (gives u d2 p (header-with h 4 2) -6) (gives u d2 p (header-with h 5 1) -6) (gives u d2 p (header-with h 6 2) -6) (gives u d2 p (header-with h 6 0) -6))
+          "power: a whole header of another version, role or suite is refused")
+        (tf/chk-ok chk (and (gives u d2 p (header-with h 8 (fxxor (byte h 8) 1)) -6) (gives u d2 p (header-with h 80 (fxxor (byte h 80) 1)) -18))
+          "power: a whole header of another database or with a wrong tag is refused")))))
+;; Header h with byte i set to b and a checksum that fits.
+(def- header-with ((h str) (i i64) (b i64)) -> str
+  (let ((x (cat (sub h 0 i) (bytes-byte b) (sub h (fx+ i 1) 96)))) (cat x (bytes-u32 (bytes-crc32c x 0 96)))))
+
 ;; First file that the events flush, "" for none.
 (def- first-flushed ((evs (list Ev))) -> str (cond ((null evs) "") ((fx= (ev-kind (car evs)) 83) (base-of (ev-path (car evs)))) (t (first-flushed (cdr evs)))))
 ;; First slot that the events write, "" for none.
@@ -633,6 +679,8 @@
     (rotation chk (make-setup e dir seal 1 level))
     (tf/chk-ok chk (tf/rm-rf-ok (cat dir "/AlienDB-Mobile-v1")) "power: clean store")
     (update chk (make-setup e dir seal 1 level))
+    (tf/chk-ok chk (tf/rm-rf-ok (cat dir "/AlienDB-Mobile-v1")) "power: clean store")
+    (torn-header chk (make-setup e dir seal 1 level))
     (tf/chk-ok chk (tf/rm-rf-ok (cat dir "/AlienDB-Mobile-v1")) "power: clean store")
     (flush-fails chk (make-setup e dir seal 1 level))
     (tf/chk-ok chk (tf/rm-rf-ok (cat dir "/AlienDB-Mobile-v1")) "power: clean store")
