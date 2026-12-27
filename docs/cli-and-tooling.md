@@ -2799,7 +2799,12 @@ All 18 native tools are written in pure-by-default Alien, compile to zero-libc s
   - **Constant-Time Taint (`--ct-check` / `--ct-check-all`):** Audits AIR-L and post-RA x86-64/AArch64 MIR (`--arch aarch64`, `--ct-declassify <fn>`, `--ct-level a\|b\|both`, per-field struct specs `<fn>:<i[s\|v\|n\|x\|[fields]\|r[fields]],...>`, or `;; ct-check:` docblocks) with remediation hints and `CT-CHECK SUMMARY` (see [Constant-Time Taint Verification](cryptography.md#constant-time-taint-verification---ct-check)).
   - **Machine-Code Leaf Audit, H2 Validators & Misc:** `--ct-leaf <elf>` / `--ct-leaf-hex <hex>` with
     `--leaf <sym>` audits hand-emitted crypto leaves (see
-    [Machine-Code Leaf Audit](cryptography.md#machine-code-leaf-audit---ct-leaf)). `--check-alloc <pair>`
+    [Machine-Code Leaf Audit](cryptography.md#machine-code-leaf-audit---ct-leaf)). `--open-paths` with them also checks
+    every path of an x86-64 AEAD open leaf: one check of the whole tag decides, 1 is returned only after a
+    match, and a mismatch zeroes output that was written before the check. It is an aid for the review of `rt_aead_aes256_gcm_siv_hw`
+    and `rt_aead_chacha20_avx2`, beside their pins, and fails on any instruction form that they do not have. The value compared
+    with the tag must depend, by data flow, on loaded data and not on the tag except through a keyed AES round; that it is
+    the right tag is not checked. `--check-alloc <pair>`
     validates standalone `(tv-alloc-pair-v1 ...)` Rideau-Leroy register allocation pairs,
     `--check-reshape <pair>` validates same-IR `(tv-reshape-pair-v1 ...)` CFG reshaping pairs, and
     `--validator-tests` runs the native 36-AM + 24-RM mutant and Big-O scaling suite (also run by

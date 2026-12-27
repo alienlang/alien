@@ -975,6 +975,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - On AArch64 the register allocator now keeps values in place on the way from an unrolled loop into its remainder loop
   when some loop variables restart from a constant there. A 14-variable test loop needs 1 register move instead of 5.
 - Fixed zstd decoding of Huffman literals that start 256 MiB or more into the input. They were rejected as corrupt.
+- `alien-ir-verify --ct-leaf` accepts the tag branch of a hardware AEAD leaf only in reviewed builds, by SHA-256, for the
+  three AArch64 leaves and for four of the seven x86-64 ones; the self-test names the other three. The range checks in
+  the AVX2 NTT leaves need a policy that names the leaf and its limits, and `--ct-check` prints those limits when secret
+  lanes reach the NTT builtins.
+- `alien-ir-verify --ct-leaf --open-paths` is a new aid for the review of the x86-64 AES-256-GCM-SIV and AVX2
+  ChaCha20-Poly1305 leaves. On every path of an open it checks that one comparison of the whole tag decides the result
+  and that a mismatch zeroes output that was already written. It accepts only the 128 instruction forms that these
+  leaves have. It does not check that the compared value is the right tag; that rests on the pins, review and tests.
 - `alien-ir-verify` no longer rejects valid AArch64 code that builds large constants with `movk`.
 - **Smaller RecSys example binaries:** `train_dlrm` is `18%` smaller (`2,487,232` to `2,045,328` bytes) and
   `serve_recsys` is `10%` smaller (`2,312,312` to `2,089,096` bytes), with identical training output. DLRM programs can

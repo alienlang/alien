@@ -91,24 +91,38 @@
                 (cat arch " default leaf set passes")))))
     (cons (leaf-lines (car r) arch names f) (fx+ 3 (len names)))))
 
-;; Path facts of the AES-256-GCM-SIV leaf that its pin rests on, the same program in the executable and in both objects, and a
-;; copy of the executable without the wipe, which must fail. The other groups have built the files.
-(def- check-open-paths ((ivf str) (dir str)) -> (pair (list str) i64) (!fs !exec)
-  (let* ((leaf "rt_aead_aes256_gcm_siv_hw") (exe (cat dir "/fixture_x86-64")) (cut (cat dir "/fixture_nowipe")) (s (read-file exe))
-         (go (lambda ((f str)) -> (pair str i64) (run (list ivf "--ct-leaf" f "--leaf" leaf "--open-paths"))))
-         (want (lambda ((r (pair str i64))) -> bool
-                 (and (fx= (cdr r) 0) (str-has (car r) (cat "OPEN-PATHS PASS " leaf " is_decrypt=1: ")) (str-has (car r) (cat "OPEN-PATHS PASS " leaf " is_decrypt=2: "))
-                      (fx= (count-of (car r) ", output stores before it 10, after a match 0, wiped on a mismatch yes, program 54ade225e5d6e65e\n" 0) 2))))
-         ;; xor rax, rax; rep stosb; xor r8, r8
-         (k (string-find s (hex-bytes "4831c0f3aa4d31c0" 0 nil) 0)) (_w (write-file cut (if (fx< k 0) "" (patch-at s (fx+ k 3) (hex-bytes "6690" 0 nil)))))
-         (a (go exe)) (b (go (cat dir "/cabi_gs.o"))) (c (go (cat dir "/cabi_r15.o"))) (d (go cut)))
-    (cons (->> nil
-            (chk (want a) (cat "open paths, executable: " (car a)))
-            (chk (want b) (cat "open paths, gs object: " (car b)))
-            (chk (want c) (cat "open paths, r15 object: " (car c)))
-            (chk (and (fx= (cdr d) 1) (str-has (car d) (cat "OPEN-PATHS FAIL " leaf " is_decrypt=1")) (str-has (car d) "a mismatch returns with output not wiped"))
-                 (cat "open paths, wipe removed: " (car d))))
-      4)))
+;; Path facts that the pin of an x86-64 open leaf rests on, and an edit (hex bytes and their replacement, of one length) that must
+;; make it fail with message why.
+(struct OpenLeaf (leaf str) (facts str) (from str) (to str) (why str))
+
+;; Every leaf that is pinned with path facts: the wipe of GCM-SIV replaced by a `test al, 16`, a form that the leaf has, and the tag
+;; branch of ChaCha20 turned round.
+(def- open-leaves () -> (list OpenLeaf)
+  (list
+    (make-openleaf "rt_aead_aes256_gcm_siv_hw" "output stores before it 10, after a match 0, wiped on a mismatch yes, program 54ade225e5d6e65e"
+      "4831c0f3aa4d31c0" "4831c0a8104d31c0" "a mismatch returns with output not wiped")
+    (make-openleaf "rt_aead_chacha20_avx2" "output stores before it 0, after a match 34, wiped on a mismatch no, program 22adca561753e2aa"
+      "48335a084d31c04909de0f84" "48335a084d31c04909de0f85" "output written after a tag mismatch")))
+
+;; s with every occurrence of a from index i on replaced by b.
+(def- patch-all ((s str) (a str) (b str) (i i64)) -> str
+  (let ((k (string-find s a i))) (if (fx< k 0) s (patch-all (patch-at s k b) a b (fx+ k (len b))))))
+
+;; Path facts of every leaf of ls: they must hold, for the same program, in the executable and in both objects, and must fail in a
+;; copy of the executable with the leaf's edit. The other groups have built the files.
+(def- check-open-paths ((ivf str) (dir str) (ls (list OpenLeaf)) (fs (list str)) (n i64)) -> (pair (list str) i64) (!fs !exec)
+  (if (null ls) (cons fs n)
+    (let* ((l (car ls)) (leaf (openleaf-leaf l)) (exe (cat dir "/fixture_x86-64")) (cut (cat dir "/fixture_edited"))
+           (go (lambda ((f str)) -> (pair str i64) (run (list ivf "--ct-leaf" f "--leaf" leaf "--open-paths"))))
+           (ok (lambda ((what str) (r (pair str i64)) (acc (list str))) -> (list str)
+                 (chk (and (fx= (cdr r) 0) (str-has (car r) (cat "OPEN-PATHS PASS " leaf " is_decrypt=1: ")) (str-has (car r) (cat "OPEN-PATHS PASS " leaf " is_decrypt=2: "))
+                           (fx= (count-of (car r) (cat ", " (openleaf-facts l) "\n") 0) 2)) (cat "open paths of " leaf ", " what ": " (car r)) acc)))
+           (_w (write-file cut (patch-all (read-file exe) (hex-bytes (openleaf-from l) 0 nil) (hex-bytes (openleaf-to l) 0 nil) 0))) (d (go cut)))
+      (check-open-paths ivf dir (cdr ls)
+        (->> fs (ok "executable" (go exe)) (ok "gs object" (go (cat dir "/cabi_gs.o"))) (ok "r15 object" (go (cat dir "/cabi_r15.o")))
+             (chk (and (fx= (cdr d) 1) (str-has (car d) (cat "OPEN-PATHS FAIL " leaf " is_decrypt=1")) (str-has (car d) (openleaf-why l)))
+                  (cat "open paths of " leaf ", edited: " (car d))))
+        (fx+ n 4)))))
 
 ;; Number of times needle occurs in s from index i.
 (def- count-of ((s str) (needle str) (i i64)) -> i64
@@ -2627,7 +2641,7 @@
               (check-cabi-r3d-r37-elf ivf dir)
               (check-cabi-r3d-r38-elf ivf dir)
               (check-cabi-r3d-r39-elf ivf dir)
-              (check-open-paths ivf dir)
+              (check-open-paths ivf dir (open-leaves) nil 0)
               (check-cabi-guarded-zc-elf alien ivf dir)
               (check-hex ivf "x86-64" (x64-cases) nil 0)
               (check-hex ivf "x86-64" (x64-shim-hardening-cases) nil 0)

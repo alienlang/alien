@@ -60,9 +60,20 @@
     ;; once, in src/comp/xa_comp_aead_simd_x64.aln. The copies of the kernels in the machine code were not read one by one.
     ;; Checked by `--open-paths`: on every path of either open mode one tag check decides, 1 follows only a match, the wipe follows
     ;; every mismatch, nothing else is written outside the frame, and both encodings are the same program. The arithmetic rests on
-    ;; tests/crypto/gcm_siv_leaf_test.aln, which calls both encodings directly (needs x86-64, gcc and OpenSSL).
+    ;; tests/crypto/x64_aead_leaf_test.aln, which calls both encodings directly (needs x86-64, gcc and OpenSSL).
     ((x64-aes256-gcm-siv)
      (list "d116ddb73a0eb1f217ecd4056434504fe7165f1cc40f7498a966c688d76db90b" "47396446f43fad92ca0ef149923a667d7a6c97513dd732c6775beeed5361ee97"))
+    ;; x86-64 ChaCha20-Poly1305 with AVX2: 4230 instructions, the same two encodings. Open hashes the AAD and the whole ciphertext,
+    ;; checks the tag, and only then decrypts, in both open modes: a mismatch leaves the output as it was.
+    ;; Read: every branch, comparison, length, pointer and context load, every store outside the frame, the comparison of all 16
+    ;; tag bytes, and the exit; and each arithmetic kernel once, in src/xa_comp_aead_x64.aln and xa_comp_aead_simd_x64.aln: block 0
+    ;; on general registers, the 8-block batch, both Poly1305 forms, and the 4-way hash with its carries. The copies of the
+    ;; kernels in the machine code were not read one by one.
+    ;; Checked by `--open-paths`: on every path of either open mode one tag check decides, no output is written before it or after
+    ;; a mismatch, 1 follows only a match, and both encodings are the same program. The arithmetic rests on
+    ;; tests/crypto/x64_aead_leaf_test.aln, except carries that need a 64-bit word of ones and that no test meets: those were read.
+    ((x64-chacha20-poly1305)
+     (list "e4893cf86a88558abb11d7c2c3480b74f9b981bcff4a0afc914fdffbf7bfe4ba" "4193a4b3426386be4a77e874a57450c1e7a2b5ece746f261e39e1a46472a6488"))
     (else nil)))
 
 ;; True when the third policy element x pins the leaf: `(sha256 leaf-or-hash...)`, whether or not the leaf name is known.
@@ -465,7 +476,7 @@
          (not (cov (vec 2 2 '(range-gate)))) (not (cov (vec 2 2 '(range-gate "rt_ntt_avx2")))) (not (xcl-verdicts-covered-p (vec 2 1 '(range-gate "rt_keccak1x_hw")) "rt_keccak1x_hw"))
          ;; Every AArch64 leaf that may branch on a verdict is pinned, and on x86-64 all but the ones named here.
          (null (xcl-unpinned "aarch64"))
-         (equal (xcl-unpinned "x86-64") '("rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2" "rt_aead_chacha20_avx512"))
+         (equal (xcl-unpinned "x86-64") '("rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx512"))
          ;; Notes of the two levels of --ct-check: one that both give appears once, and none is lost.
          (equal (xct-range-note-lines "  note: a" "  note: b") '("  note: a" "  note: b")) (equal (xct-range-note-lines "  note: a" "  note: a") '("  note: a"))
          (equal (xct-range-note-lines "  note: a\n  note: b" "  note: b") '("  note: a\n  note: b")) (equal (xct-range-note-lines "  note: a" "  note: a\n  note: b") '("  note: a\n  note: b"))
