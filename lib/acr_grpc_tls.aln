@@ -70,12 +70,19 @@
         (grpctlsdir-with-seq-lo d lo))))
 
   ;; KeyUpdate installs the next traffic secret directly SecretSlot -> SecretSlot (wiping old slots) and restarts at seq 0.
+  ;; It raises when too few SecretSlots are free; d keeps its slots then.
   (def tls-dir-rotate ((d GrpcTlsDir)) -> GrpcTlsDir
     (if (fx> (grpctlsdir-sec-slot d) 0)
       (let ((nx (tpq/tls-slot-next-traffic (grpctlsdir-cipher d) (grpctlsdir-sec-slot d) (grpctlsdir-key-slot d))))
         (make-grpctlsdir "" "" (at nx 2) 0 0 (grpctlsdir-cipher d) (at nx 1) (at nx 0)))
       (let ((nx (tpq/tls-next-traffic (grpctlsdir-secret d) (grpctlsdir-key d))))
         (make-grpctlsdir (at nx 0) (at nx 1) (at nx 2) 0 0 (grpctlsdir-cipher d) 0 0))))
+
+  ;; The same for an actor that owns d: nil when it fails. The peer has changed its keys by then, so the caller ends the
+  ;; connection as after any other failed read or write. That wipes d, and whoever waits for the actor gets an answer.
+  (def- tls-dir-rotate-opt ((d GrpcTlsDir)) -> (? GrpcTlsDir) !try
+    (let ((r (xa-try (lambda () -> GrpcTlsDir (tls-dir-rotate d)))))
+      (if (and (vecp r) (eq (at r 0) 'ok)) (at r 1) nil)))
 
   ;; XOR the TLS static IV and padded sequence number into sb without secret-indexed table lookups.
   (def- tls-nonce-xor ((iv str) (seq str) (i i64) (sb !strbuf)) -> str
@@ -133,10 +140,10 @@
           (and (not (fx= wleft 0))
                (equal (net/acr-tcp-write-opt fd wire wleft) (len wire)))))))
 
-  ;; Emit one KeyUpdate under the old key; return the next write epoch only on success.
-  (def tls-write-update ((fd i64) (d GrpcTlsDir) (request bool) (until i64)) -> (? GrpcTlsDir) !io
+  ;; Emit one KeyUpdate under the old key; return the next write epoch only on success. After a failure d keeps its slots.
+  (def tls-write-update ((fd i64) (d GrpcTlsDir) (request bool) (until i64)) -> (? GrpcTlsDir) (!io !try)
     (if (tls-record-write fd d 22 (cat (bytes-byte 24) (gc/u32-be (if request 257 256))) until)
-      (tls-dir-rotate d) nil))
+      (tls-dir-rotate-opt d) nil))
 
   ;; Read-ahead chunk: the largest read acr-tcp-read serves from its stack buffer (larger reads map and unmap a
   ;; temporary buffer every call).
@@ -267,7 +274,7 @@
     (GrpcTlsRefuse (reply-to (pid h2/H2TransportReply)) (until i64)))
 
   ;; Give each authenticated requested KeyUpdate priority over the next application record.
-  (def- tls-write-owed ((fd i64) (d GrpcTlsDir) (until i64)) -> (? GrpcTlsDir) (!io !actors)
+  (def- tls-write-owed ((fd i64) (d GrpcTlsDir) (until i64)) -> (? GrpcTlsDir) (!io !actors !try)
     (recv-match
       ((GrpcTlsPeerUpdated)
        (let* ((next (tls-write-update fd d nil until))
@@ -278,7 +285,7 @@
 
   ;; Chunk a transport write into TLS records in O(1) stack, sharing the same deadline throughout, and rotate
   ;; with an unrequested KeyUpdate before a key reaches its record budget; wipe slots before returning nil on failure.
-  (def- tls-write-data ((fd i64) (d GrpcTlsDir) (data str) (off i64) (until i64)) -> (? GrpcTlsDir) (!io !actors)
+  (def- tls-write-data ((fd i64) (d GrpcTlsDir) (data str) (off i64) (until i64)) -> (? GrpcTlsDir) (!io !actors !try)
     (if (fx= off (len data))
       d
       (let* ((end (gc/imin (len data) (fx+ off 16384)))
@@ -384,7 +391,7 @@
                  (cond
                    ((not (fx= end (len body))) (cons d (make-grpctlspost nil 0 -1)))
                    ((and (fx<= request 1) (or (fx= request 0) (grpc-send writer (GrpcTlsPeerUpdated))))
-                    (cons (tls-dir-rotate d) empty))
+                    (let ((next (tls-dir-rotate-opt d))) (if (null next) nil (cons next empty))))
                    (t nil))))))))))
 
   ;; Read through post-handshake records while reporting updates immediately, even without HTTP/2 data.
