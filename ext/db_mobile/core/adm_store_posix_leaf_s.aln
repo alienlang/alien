@@ -460,6 +460,85 @@
       (if (or (= (call-leaf adm_sp_s_boot_ok b) 0) (>= n (len out))) (return -1))
       (return (call-leaf adm_sp_s_put_staged out 0 b n)))))
 
+;; Match a C fault selector. The adapter supplies valid borrowed NUL-terminated names.
+(def- adm_sp_s_fault_match ((name (ptr u8)) (pattern (ptr u8))) -> i64
+  (if (ptr-null? pattern) (return 1))
+  (let ((first i64 (ptr-load-u8 pattern 0)) (i i64 0))
+    (if (= first 0) (return 1))
+    (if (ptr-null? name) (return 0))
+    (while (!= (ptr-load-u8 name i) 0)
+      (let ((j i64 0))
+        (while (= (ptr-load-u8 pattern j) (ptr-load-u8 name (+ i j)))
+          (set! j (+ j 1))
+          (if (= (ptr-load-u8 pattern j) 0) (return 1))))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Return zero on a miss or countdown, and the configured error (or EIO) when the rule fires.
+(def adm_sp_s_fault ((countdown (ptr u32 mut)) (name (ptr u8)) (pattern (ptr u8)) (err i64)) -> i64
+  (if (or (ptr-null? countdown) (= (call-leaf adm_sp_s_fault_match name pattern) 0)) (return 0))
+  (let ((count i64 (ptr-load-u32 countdown 0)))
+    (if (and (!= count 0) (<= count 2147483647))
+      (progn (ptr-put-u32! countdown 0 (- count 1)) (return 0))))
+  (return (if (= err 0) 5 err)))
+
+;; Reset the cache at open (1) or close (0), publish the creation barrier (2/3),
+;; release the name scope (4), or clear the manifest products (5). Close returns the detached log fd.
+(def adm_sp_s_handle_state ((h (slice u8 mut)) (op i64)) -> i64
+  (if (or (slice-null? h) (< (len h) 4736) (u> op 5)) (return -1))
+  (if (= op 5)
+    (progn
+      (put-u64! h 2552 0)
+      (put-u64! h 2560 0)
+      (put-u64! h 2568 0)
+      (put-u64! h 2576 0)
+      (put! h 2586 0)
+      (return 0)))
+  (if (= op 4)
+    (progn
+      (put! h 419 0)
+      (put-u64! h 420 -1)
+      (put-u64! h 1896 0)
+      (return 0)))
+  (if (= op 2) (progn (put! h 403 1) (return 0)))
+  (if (= op 3)
+    (progn
+      (if (!= (at h 402) 0) (return -7))
+      (put! h 400 0)
+      (put! h 401 1)
+      (return -9)))
+  (if (= op 1)
+    (progn
+      (put-u64! h 420 -1)
+      (put-u64! h 428 -1)
+      (put-u64! h 436 -1)
+      (let ((i i64 0))
+        (while (< i 16)
+          (put-u32! h (+ 484 (* 88 i)) 4294967295)
+          (set! i (+ i 1))))
+      (return 0)))
+  ;; Clear each 88-byte cache row with fixed stores, leaving its fd at -1.
+  (let ((i i64 0))
+    (while (< i 16)
+      (let ((p i64 (+ 480 (* 88 i))))
+        (put-u64! h p -4294967296)
+        (put-u64! h (+ p 8) 0)
+        (put-u64! h (+ p 16) 0)
+        (put-u64! h (+ p 24) 0)
+        (put-u64! h (+ p 32) 0)
+        (put-u64! h (+ p 40) 0)
+        (put-u64! h (+ p 48) 0)
+        (put-u64! h (+ p 56) 0)
+        (put-u64! h (+ p 64) 0)
+        (put-u64! h (+ p 72) 0)
+        (put-u64! h (+ p 80) 0)
+        (put! h (+ 1912 (* 40 i)) 0))
+      (set! i (+ i 1))))
+  (let ((fd i64 (sar (shl (load-u32 h 440) 32) 32)))
+    (put-u32! h 440 4294967295)
+    (put-u64! h 448 0)
+    (return fd)))
+
 ;; Wave 13H zero-GC evidence of use + 6-state verdict replacing classify_edition_internal's adm_s_store_policy mode 0
 ;; vector, unreadable-flag fold, and adm_s_ed_classify_state 10-value vector, once the log-1.adml header read and the
 ;; engine-file scan are done. cls is the classified 944-byte AdmEdClass row (offsets pinned by _Static_assert in

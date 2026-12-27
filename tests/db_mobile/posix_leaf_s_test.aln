@@ -1,9 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; tests/db_mobile/posix_leaf_s_test.aln -- Typed Alien-S adm_store_posix_leaf_s.aln cross-target gate (Waves 10F,
-;;; 11D, 12F, 12L, 12S, 12Z, 13C, 13H, 13S, 14F, 14S, 14W, 15D, 16E, 16K, 16R, 16X; [SKIP] if tools missing): (1) the 28
+;;; 11D, 12F, 12L, 12S, 12Z, 13C, 13H, 13S, 14F, 14S, 14W, 15D, 16E, 16K, 16R, 16X; [SKIP] if tools missing): (1) the 30
 ;;; --emit-header prototypes are the uncommented adm_leaf_s.h lines and strict C11; (2) unit +
 ;;; parity + NULL/bounds + guard pages on x86-64 (ASan/UBSan, Valgrind) and (3) freestanding AArch64 under qemu; (4)
-;;; whitebox adm_store_posix.c paths on a real tree under ASan/UBSan and Clang UBSan traps; (5) W12F to W16X generated
+;;; whitebox adm_store_posix.c paths on a real tree, plain and under ASan/UBSan and Clang UBSan traps; (5) W12F to W16X generated
 ;;; inputs vs Alien models, the real GC store.aln functions, retired GC validators, and legacy oracles, a plain-build
 ;;; baseline, and a leaf mutant-kill gate (separate build, raw exit 3, exact first [MISMATCH] line); (6) a W12Z to W16X
 ;;; C adapter mutant-kill gate (each mutated adm_store_posix.c rebuilt into the slim whitebox driver: raw exit 1, exact
@@ -14,7 +14,8 @@
 ;;; The W12L errno_status / comp_next, W12S boot_ok / intent_active, W12Z intent_name, and W13C boot_take
 ;;; tables, their C bridges, whitebox C, and mutant lists live in the imported posix_leaf_s_fixtures.aln, the W13H
 ;;; through W15D cases in posix_leaf_s_fixtures_b.aln and posix_leaf_s_mutants.aln.
-;;; The W16K/R file admission and W16X record fixtures and mutants share posix_leaf_s_stat.aln.
+;;; The W16K/R file admission and W16X record fixtures and mutants share posix_leaf_s_stat.aln, and the fault selector
+;;; and handle state ones host/posix_leaf_s_state.aln.
 
 (import sh :as sh)
 (import str :as s)
@@ -26,6 +27,7 @@
 (import posix_leaf_s_fixtures :as plf)
 (import posix_leaf_s_fixtures_b :as plb)
 (import posix_leaf_s_stat :as pst)
+(import host.posix_leaf_s_state :as ps)
 
 ;; Locate the Alien checkout root containing ext/db_mobile/core/adm_types.h.
 (def- find-root ((dir (? str))) -> (? str) !fs-ro
@@ -272,6 +274,7 @@
        "static int scan_run(void);\n"
        "static int vec_stat_run(void);\n"
        "static int reg_stat_run(void);\n"
+       "static int state_run(void);\n"
        "static int64_t g_wchecks = 0;\n"
        "static int w_bad(const char *leaf, int64_t i, int64_t got, int64_t want) {\n"
        "  out_s(\"[MISMATCH] posix_leaf_s \");\n"
@@ -368,6 +371,7 @@
        "  if (rc == 0) rc = scan_run();\n"
        "  if (rc == 0) rc = vec_stat_run();\n"
        "  if (rc == 0) rc = reg_stat_run();\n"
+       "  if (rc == 0) rc = state_run();\n"
        "  if (rc == 0) rc = extra_tests();\n"
        "  if (rc != 0) return rc;\n"
        "  out_s(\"[PASS] posix_leaf_s w12f+w12l+w12s+w12z+w13c+w13h+w13s+"
@@ -379,7 +383,7 @@
 ;; W12F/W12L/W12S/W12Z hosted extra: every borrowed name/source/boot slice and the marker name output end flush
 ;; against a PROT_NONE page.
 (def- w-bridge-guard () -> str
-  (cat (plf/z-guard) (plf/q-guard) (plb/h-guard) (plb/n-guard)
+  (cat (plf/z-guard) (plf/q-guard) (plb/h-guard) (plb/n-guard) (ps/state-guard)
        "static int w_guard_names(uint8_t *m, size_t pg) {\n"
        "  static const char *const nm[4] = { \"log-5.adml\", \"seg-1-0.adms\", \"ed-0123456789abcdef\",\n"
        "      \"manifest.1\" };\n"
@@ -473,6 +477,7 @@
        "  if (rc == 0) rc = q_guard(m, pg, o);\n"
        "  if (rc == 0) rc = h_guard(m, pg);\n"
        "  if (rc == 0) rc = n_guard(m, pg);\n"
+       "  if (rc == 0) rc = state_guard(m, pg, o);\n"
        "  if (o != NULL) munmap(o, pg2 * 2u);\n"
        "  if (m != NULL) munmap(m, pg * 2u);\n"
        "  return rc;\n}\n"))
@@ -480,10 +485,10 @@
 ;; Full W12F/W12L/W12S/W12Z driver source for one prelude (the hosted guard-page extra, or "" with the freestanding
 ;; prelude).
 (def- w-drv-src ((prelude str) (extra str)) -> str
-  (cat prelude (w-tables) (plf/l-tables) (plf/s-tables) (plf/z-tables) (plf/q-tables) (plb/h-tables) (plb/n-tables)
+  (cat prelude (w-tables) (plf/l-tables) (plf/s-tables) (plf/z-tables) (plf/q-tables) (plb/h-tables) (plb/n-tables) (ps/state-tables)
        (w-bridge-a)
        (plf/l-bridge-a) (plf/l-bridge-b) (plf/s-bridge) (plf/z-bridge) (plf/q-bridge) (plb/h-bridge)
-       (plb/n-bridge) (plf/scan-bridge) (pst/vec-stat-bridge) (pst/reg-bridge) extra))
+       (plb/n-bridge) (plf/scan-bridge) (pst/vec-stat-bridge) (pst/reg-bridge) (ps/state-bridge) extra))
 
 ;; Compile the leaf for target into wd/<name>.o with --emit-header wd/<name>.h; returns the exec result.
 (def- compile-leaf ((root str) (wd str) (tgt str) (name str)) -> (tuple i64 str str) !exec
@@ -552,7 +557,7 @@
            (_w (write-file scratch (s/replace-all hdr p (cat (car (car forms)) p (cadr (car forms)))))))
       (commented-accepted protos hdr scratch (cdr forms) (if (equal protos (sp-protos scratch)) (fx+ n 1) n)))))
 
-;; Strict C11 TU redeclaring all 28 leaves (emitted header around adm_leaf_s.h) plus typed function-pointer bindings.
+;; Strict C11 TU redeclaring every leaf (emitted header around adm_leaf_s.h) plus typed function-pointer bindings.
 (def- header-tu ((hdr str)) -> str
   (cat "#include \"" hdr "\"\n"
        "#include \"adm_leaf_s.h\"\n"
@@ -587,7 +592,9 @@
        "int64_t (*const g_p24)(uint8_t *, int64_t, int64_t, int64_t, const uint8_t *, int64_t) = adm_sp_s_list;\n"
        "int64_t (*const g_p25)(int64_t, int64_t, int64_t, int64_t) = adm_sp_s_vec_stat;\n"
        "int64_t (*const g_p26)(int64_t, int64_t, int64_t, int64_t, uint64_t *) = adm_sp_s_reg_stat;\n"
-       "int64_t (*const g_p27)(uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t) = adm_sp_s_record;\n"))
+       "int64_t (*const g_p27)(uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t) = adm_sp_s_record;\n"
+       "int64_t (*const g_p28)(uint32_t *, const uint8_t *, const uint8_t *, int64_t) = adm_sp_s_fault;\n"
+       "int64_t (*const g_p29)(uint8_t *, int64_t, int64_t) = adm_sp_s_handle_state;\n"))
 
 ;; Check (1): the uncommented adm_sp_s_* lines of adm_leaf_s.h equal the emitted ones and redeclare under strict C11.
 (def- check-header-parity ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
@@ -604,8 +611,8 @@
          (rc (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-I" core-dir)
                                 "-fsyntax-only" tu) "")))
     (cond
-      ((not (fx= (len protos) 28))
-       (progn (print-err (cat "[FAIL] posix_leaf_s header: expected 28 adm_sp_s_* prototypes, got "
+      ((not (fx= (len protos) 30))
+       (progn (print-err (cat "[FAIL] posix_leaf_s header: expected 30 adm_sp_s_* prototypes, got "
                               (str (len protos))))
               1))
       ((not same)
@@ -615,7 +622,7 @@
               1))
       ((not (fx= (at rc 0) 0)) (progn (print-err (cat "[FAIL] posix_leaf_s header C11 redeclaration: " (at rc 2))) 1))
       (t (progn (print (cat "[PASS] posix_leaf_s --emit-header verbatim in adm_leaf_s.h (4 commented-out forms "
-                            "rejected); strict C11 redeclaration of all 28"))
+                            "rejected); strict C11 redeclaration of all 30"))
                 0)))))
 
 ;; Build drv.c + leaf object with flags into exe and run it (optionally under a runner prefix); 0 on [PASS].
@@ -1406,7 +1413,8 @@
        "  if (rc != 0) return rc;\n"
        "  AdmStore st;\n"
        "  if (adm_store_init(&st, root, cont) != ADM_OK) return 26;\n"
-       "  rc = wb_store(&st, argv[1], root, ed);\n"
+       "  rc = wb_fault_and_close(&st, root);\n"
+       "  if (rc == 0) rc = wb_store(&st, argv[1], root, ed);\n"
        "  if (rc == 0) rc = wb_w16e(argv[1]);\n"
        "  if (rc == 0) rc = wb_w16k(&st, argv[1]);\n"
        "  if (rc == 0) rc = wb_w16r(argv[1]);\n"
@@ -1460,7 +1468,7 @@
   (cat (whitebox-src) (w-cls-table) (whitebox-w11d-a) (whitebox-w11d-b)
        (whitebox-w12f-a) (whitebox-w12f-b) (whitebox-w12f-c) (plf/l-bridge-a) (whitebox-w12l-a) (whitebox-w12l-c)
        (plf/s-tables) (plf/s-wb) (plf/z-wb) (plf/q-wb) (plb/h-wb) (plb/n-wb)
-       (pst/vec-stat-wb) (pst/reg-wb) (whitebox-batch-a) (whitebox-main)))
+       (pst/vec-stat-wb) (pst/reg-wb) (whitebox-batch-a) (ps/state-wb) (whitebox-main)))
 
 ;; Build the whitebox driver drv with cc and the sanitizer mode, then run it on a fresh tree; 0 on [PASS].
 (def- wb-run ((root str) (wd str) (cc str) (mode (list str)) (tag str)) -> i64 (!io !fs !exec)
@@ -1495,9 +1503,9 @@
           cc
           (progn (print (cat "[SKIP] posix_leaf_s whitebox Clang UBSan-trap: probe failed " (at rc 2))) nil))))))
 
-;; Check (4): each supported sanitizer runs independently. The plain Clang 23 build holds the 65 KiB C frame budget
+;; Check (4): cc always runs the plain build, each supported sanitizer runs independently. The plain Clang 23 build holds the 65 KiB C frame budget
 ;; (Clang inlining once overflowed the 72 KiB pthread) and runs the real destroy codec on a 192 KiB pthread.
-(def- check-whitebox ((root str) (wd str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
+(def- check-whitebox ((root str) (wd str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((flags (list "-fsanitize=undefined" "-fsanitize-trap=undefined"))
          (clang (trap-cc wd flags))
          (san (sp/san-cc-or-skip! 'asan-ubsan nil "posix_leaf_s whitebox ASan/UBSan"))
@@ -1505,13 +1513,14 @@
     (if err
       (progn (print-err (cat "[FAIL] posix_leaf_s whitebox deps compile: " err)) 1)
       (let* ((_w (write-file (sh/path-join wd "pleaf_wb.c") (whitebox-driver)))
+             (p (wb-run root wd cc nil "plain"))
              (asan (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
              (a (if (null san) 0 (wb-run root wd san asan "")))
              (b (if (null clang) 0 (wb-run root wd clang flags "Clang-UBSan-trap")))
              (cc23 (sh/sys-which "clang-23"))
              (c (if cc23 (wb-run root wd cc23 nil "Clang23-plain-192KiB")
                   (progn (print "[SKIP] posix_leaf_s 192 KiB plain: clang-23 not found") 0))))
-        (fx+ a (fx+ b c))))))
+        (fx+ (fx+ p a) (fx+ b c))))))
 
 ;; Wave 12F/12L/12S leaf mutants (label, fragment occurring exactly once in the leaf source, replacement, and the exact
 ;; "<wave> <check> case <i> got <g> want <w>" tail of the first [MISMATCH] line the bridge must print for it).
@@ -1667,7 +1676,7 @@
                                     (append (pm/h-leaf-mutants)
                                             (append (pm/n-leaf-mutants)
                                                     (append (pm/f-leaf-mutants) (pm/io-leaf-mutants))))))))
-                (all (append ms (append (pst/vec-stat-mutants) (pst/reg-mutants))))
+                (all (append ms (append (pst/vec-stat-mutants) (append (pst/reg-mutants) (ps/state-mutants)))))
                 (bad (run-mutants root wd cc tgt src all 0 0)))
            (if (fx= bad 0)
              (progn (print (cat "[PASS] posix_leaf_s W12F to W16X leaf mutants: plain bridge build + "
@@ -1816,9 +1825,9 @@
                     0)
              1))))))
 
-;; Check (10): one changed field of adm_store.h for each field that adm_s_file_step reaches by offset, and the assertion
-;; term of adm_store_posix.c that must refuse it. The type changes keep every offset and size; the two swaps keep every
-;; type and so need the offset comparison.
+;; Check (10): change fields addressed by the file, fault and handle leaves and pin the exact assertion that rejects
+;; each change. Padding holds offsets and aggregate sizes constant for the narrowed handle fields. The two cached slots,
+;; and their two lengths, change together: the adapter picks between them, so C already refuses a change to one alone.
 (def- layout-faults () -> (list (vec any))
   (list (vec "slot used" "bool used;\n    int fd;" "uint8_t used;\n    int fd;" "AT(AdmCacheSlot, used, 0, bool *)")
         (vec "slot fd" "bool used;\n    int fd;" "bool used;\n    unsigned fd;" "AT(AdmCacheSlot, fd, 4, int *)")
@@ -1826,14 +1835,31 @@
         (vec "slot dirty" "    bool dirty;" "    uint8_t dirty;" "AT(AdmCacheSlot, dirty, 9, bool *)")
         (vec "slot lru_tick" "uint64_t lru_tick;" "int64_t lru_tick;" "AT(AdmCacheSlot, lru_tick, 16, uint64_t *)")
         (vec "slot name" "char name[64];\n} AdmCacheSlot;" "char name[63];\n} AdmCacheSlot;" "AT(AdmCacheSlot, name, 24, char (*)[64])")
-        (vec "poisoned" "    bool poisoned;" "    uint8_t poisoned;" "AT(AdmStoreHandle, poisoned, 417, bool *)")
-        (vec "dir_dirty" "    bool dir_dirty;" "    uint8_t dir_dirty;" "AT(AdmStoreHandle, dir_dirty, 418, bool *)")
-        (vec "ed_fd" "    int ed_fd;" "    unsigned ed_fd;" "AT(AdmStoreHandle, ed_fd, 428, int *)")
-        (vec "m0_fd" "    int m0_fd;" "    volatile int m0_fd;" "AT(AdmStoreHandle, m0_fd, 432, int *)")
-        (vec "m1_fd" "    int m1_fd;" "    volatile int m1_fd;" "AT(AdmStoreHandle, m1_fd, 436, int *)")
-        (vec "active_log_fd" "    int active_log_fd;" "    unsigned active_log_fd;" "AT(AdmStoreHandle, active_log_fd, 440, int *)")
-        (vec "cache" "AdmCacheSlot cache[ADM_HANDLE_CACHE_CAP];" "AdmCacheSlot cache[15]; AdmCacheSlot spare;" "AT(AdmStoreHandle, cache, 480, AdmCacheSlot (*)[16])")
-        (vec "lru_clock" "uint64_t lru_clock;" "int64_t lru_clock;" "AT(AdmStoreHandle, lru_clock, 1888, uint64_t *)")
+        (vec "poisoned" "    bool poisoned;" "    uint8_t poisoned;" "H_AT(poisoned, 417, bool *)")
+        (vec "dir_dirty" "    bool dir_dirty;" "    uint8_t dir_dirty;" "H_AT(dir_dirty, 418, bool *)")
+        (vec "ed_fd" "    int ed_fd;" "    unsigned ed_fd;" "H_AT(ed_fd, 428, int *)")
+        (vec "m0_fd" "    int m0_fd;" "    volatile int m0_fd;" "H_AT(m0_fd, 432, int *)")
+        (vec "m1_fd" "    int m1_fd;" "    volatile int m1_fd;" "H_AT(m1_fd, 436, int *)")
+        (vec "active_log_fd" "    int active_log_fd;" "    unsigned active_log_fd;" "H_AT(active_log_fd, 440, int *)")
+        (vec "cache" "AdmCacheSlot cache[ADM_HANDLE_CACHE_CAP];" "AdmCacheSlot cache[15]; AdmCacheSlot spare;" "H_AT(cache, 480, AdmCacheSlot (*)[16])")
+        (vec "lru_clock" "uint64_t lru_clock;" "int64_t lru_clock;" "H_AT(lru_clock, 1888, uint64_t *)")
+        (vec "fault countdown widened" "int fail_countdown;" "int64_t fail_countdown;" "AT(AdmFaultHooks, fail_countdown, 180, int *)")
+        (vec "fault countdown narrowed" "int fail_countdown;" "int16_t fail_countdown; int16_t extra_field;" "AT(AdmFaultHooks, fail_countdown, 180, int *)")
+        (vec "active_log_seq narrowed" "uint64_t active_log_seq;" "_Alignas(8) uint32_t active_log_seq; uint32_t extra_after_seq;" "H_AT(active_log_seq, 448, uint64_t *)")
+        (vec "cached lengths narrowed" "size_t cached_m0_len;\n    uint8_t *cached_m1;\n    size_t cached_m1_len;" "uint32_t cached_m0_len, extra_m0;\n    uint8_t *cached_m1;\n    uint32_t cached_m1_len, extra_m1;" "H_AT(cached_m0_len, 2560, size_t *) && H_AT(cached_m1_len, 2576, size_t *)")
+        (vec "cached slots" "uint8_t *cached_m0;\n    size_t cached_m0_len;\n    uint8_t *cached_m1;" "void *cached_m0;\n    size_t cached_m0_len;\n    void *cached_m1;" "H_AT(cached_m0, 2552, uint8_t **) && H_AT(cached_m1, 2568, uint8_t **)")
+        (vec "writable" "bool writable;\n    bool dur_degraded;" "uint8_t writable;\n    bool dur_degraded;" "H_AT(writable, 400, bool *)")
+        (vec "dur_degraded" "bool dur_degraded;" "uint8_t dur_degraded;" "H_AT(dur_degraded, 401, bool *)")
+        (vec "was_unstable" "bool was_unstable;" "uint8_t was_unstable;" "H_AT(was_unstable, 402, bool *)")
+        (vec "stable_valid" "bool stable_valid;" "uint8_t stable_valid;" "H_AT(stable_valid, 403, bool *)")
+        (vec "lock_held" "bool lock_held;" "uint8_t lock_held;" "H_AT(lock_held, 419, bool *)")
+        (vec "cached_eng_valid" "bool cached_eng_valid;" "uint8_t cached_eng_valid;" "H_AT(cached_eng_valid, 2586, bool *)")
+        (vec "root_fd" "int root_fd;" "int16_t root_fd; int16_t extra_after_root_fd;" "H_AT(root_fd, 420, int *)")
+        (vec "name_fd" "int name_fd;" "int16_t name_fd; int16_t extra_after_name_fd;" "H_AT(name_fd, 424, int *)")
+        (vec "early_flushed" "AdmEarlyFlushEntry *early_flushed;" "volatile AdmEarlyFlushEntry *early_flushed;" "H_AT(early_flushed, 1896, AdmEarlyFlushEntry **)")
+        (vec "logs" "AdmLogLedger logs[ADM_MAX_LOGS];" "AdmLogLedger logs[15]; AdmLogLedger spare_log;" "H_AT(logs, 1912, AdmLogLedger (*)[16])")
+        (vec "log active" "bool active;\n    uint64_t log_seq;" "uint8_t active;\n    uint64_t log_seq;" "AT(AdmLogLedger, active, 0, bool *)")
+        (vec "log sequence signed" "bool active;\n    uint64_t log_seq;" "bool active;\n    int64_t log_seq;" "AT(AdmLogLedger, log_seq, 8, uint64_t *)")
         (vec "swapped pins" "    int m1_fd;\n    int active_log_fd;" "    int active_log_fd;\n    int m1_fd;" "offsetof(t, field) == (byte)")
         (vec "swapped slot flags" "    bool writable;\n    bool dirty;" "    bool dirty;\n    bool writable;" "offsetof(t, field) == (byte)")))
 
@@ -2100,7 +2126,7 @@
       (t (let* ((r1 (check-header-parity root wd cc))
                 (r2 (check-hosted root wd tgt))
                 (r3 (check-a64 root wd))
-                (r4 (check-whitebox root wd tgt))
+                (r4 (check-whitebox root wd cc tgt))
                 (r5 (if (fx= r2 0) (check-mutants root wd cc tgt) 1))
                 (r6 (check-zmutants root wd cc tgt))
                 (r7 (check-delete root wd cc))

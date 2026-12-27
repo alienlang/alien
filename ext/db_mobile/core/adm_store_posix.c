@@ -57,13 +57,10 @@ uint8_t adm_store_strongest_root_class(void) { return ADM_DUR_CLASS_TERM; }
 static bool fault_should_fail(AdmStore *store, AdmFaultOp op, const char *name, int *out_err) {
     if (!store || store->faults.fail_op != op) return false;
     AdmFaultHooks *f = &store->faults;
-    const char *m = f->fail_match_name;
-    int64_t v[] = {op, f->fail_countdown, f->fail_errno, f->fail_once, !m || !*m || (name && strstr(name, m))};
-    bool fire = adm_s_fault_check(op, v);
-    f->fail_op = v[0];
-    f->fail_countdown = v[1];
-    if (fire && out_err) *out_err = v[2];
-    return fire;
+    int err = adm_sp_s_fault((uint32_t *)&f->fail_countdown, (const uint8_t *)name, (const uint8_t *)f->fail_match_name, f->fail_errno);
+    if (err && f->fail_once) f->fail_op = ADM_FAULT_NONE;
+    if (err && out_err) *out_err = err;
+    return err != 0;
 }
 
 /* All descriptor-relative storage opens reject symlinks; nonexclusive file opens add O_NONBLOCK for FIFOs. */
@@ -357,14 +354,13 @@ _Static_assert(sizeof(AdmQuarEntry) == 259u && offsetof(AdmQuarEntry, enc_name) 
 _Static_assert(sizeof(AdmLockEntry) == 242u && offsetof(AdmLockEntry, enc_name) == 1u, "AdmLockEntry layout");
 /* ptr is the type of a pointer to the field: unlike the field itself, it keeps the length of an array. */
 #define AT(t, field, byte, ptr) (offsetof(t, field) == (byte) && _Generic(&((t *)0)->field, ptr: 1, default: 0))
+#define H_AT(field, byte, ptr) AT(AdmStoreHandle, field, byte, ptr)
 _Static_assert(AT(AdmCacheSlot, used, 0, bool *) && AT(AdmCacheSlot, fd, 4, int *) && AT(AdmCacheSlot, writable, 8, bool *) &&
                AT(AdmCacheSlot, dirty, 9, bool *) && AT(AdmCacheSlot, lru_tick, 16, uint64_t *) &&
                AT(AdmCacheSlot, name, 24, char (*)[64]), "AdmCacheSlot layout"); /* 88 bytes: cache and lru_clock below */
-_Static_assert(AT(AdmStoreHandle, poisoned, 417, bool *) && AT(AdmStoreHandle, dir_dirty, 418, bool *) &&
-               AT(AdmStoreHandle, ed_fd, 428, int *) && AT(AdmStoreHandle, m0_fd, 432, int *) &&
-               AT(AdmStoreHandle, m1_fd, 436, int *) && AT(AdmStoreHandle, active_log_fd, 440, int *) &&
-               AT(AdmStoreHandle, cache, 480, AdmCacheSlot (*)[16]) && AT(AdmStoreHandle, lru_clock, 1888, uint64_t *), "adm_s_file_step layout");
-#undef AT
+_Static_assert(H_AT(poisoned, 417, bool *) && H_AT(dir_dirty, 418, bool *) && H_AT(ed_fd, 428, int *) &&
+               H_AT(m0_fd, 432, int *) && H_AT(m1_fd, 436, int *) && H_AT(active_log_fd, 440, int *) &&
+               H_AT(cache, 480, AdmCacheSlot (*)[16]) && H_AT(lru_clock, 1888, uint64_t *), "adm_s_file_step layout");
 _Static_assert(ADM_MAX_INPROC_LOCKS == 128u && EIO == 5 && ADM_FAULT_NONE == 0, "POSIX lock and fault constants");
 
 void adm_store_quar_mark(AdmQuarEntry *tab, bool *overflow, const char *enc_name, const char *ed_id) {
@@ -977,8 +973,7 @@ static AdmStatus open_and_run(EdFlow *f, int64_t kind, int64_t flags) {
 static void handle_init(AdmStoreHandle *h, AdmStore *store) {
     memset(h, 0, sizeof(*h));
     h->store = store;
-    h->root_fd = h->name_fd = h->ed_fd = h->m0_fd = h->m1_fd = h->active_log_fd = -1;
-    for (size_t i = 0; i < ADM_HANDLE_CACHE_CAP; i++) h->cache[i].fd = -1;
+    (void)adm_sp_s_handle_state((uint8_t *)h, sizeof(*h), 1);
 }
 
 /* Name-dir scope of S4 create, S7 open, and S9 destroy: name lock + root/name dir fds (enc_name: caller storage). */
@@ -1069,9 +1064,7 @@ static void handle_drop_products(AdmStoreHandle *h) {
     adm_store_handle_discard_premmap(h);
     adm_store_release_slot_buf(h->store, h->cached_m0);
     adm_store_release_slot_buf(h->store, h->cached_m1);
-    h->cached_m0 = h->cached_m1 = NULL;
-    h->cached_m0_len = h->cached_m1_len = 0u;
-    h->cached_eng_valid = false;
+    (void)adm_sp_s_handle_state((uint8_t *)h, sizeof(*h), 5);
     close_fd_p(&h->ed_fd);
 }
 
@@ -1242,13 +1235,8 @@ AdmStatus adm_store_handle_prepare_mutation(AdmStoreHandle *h) {
     strcpy(dir + 3, h->ed_id);
     EdFlow f = { h->store, h->enc_name, dir, { h->ed_fd, h->name_fd, h->root_fd }, h->dur_mode, h->dur_class,
                  h->heap_budget, NULL };
-    if (run_flow(&f, FLOW_PREPARE, pm) != ADM_OK) {
-        if (h->was_unstable) return ADM_ERR_PERSIST_FAILED;
-        h->writable = false;
-        h->dur_degraded = true;
-        return ADM_ERR_DURABILITY_DEGRADED;
-    }
-    h->stable_valid = true;
+    AdmStatus st = adm_sp_s_handle_state((uint8_t *)h, sizeof(*h), 2 + (run_flow(&f, FLOW_PREPARE, pm) != ADM_OK));
+    if (st != ADM_OK) return st;
     bool diff_boot = false; /* pm bit 8: drop a .write-failed proven to come from a different boot */
     if ((pm & 8) != 0 && !check_disk_write_failed(h->store, h->ed_fd, h->enc_name, h->ed_id, &diff_boot) && diff_boot)
         (void)safe_unlinkat(h->store, h->ed_fd, ".write-failed", false);
@@ -1362,10 +1350,9 @@ AdmStatus adm_store_handle_write_file(AdmStoreHandle *h, const char *name, uint6
     return run_io(h, name, (int64_t[7]){ create ? IO_CREATE : IO_WRITE }, buf, len, off);
 }
 
-_Static_assert(sizeof(AdmLogLedger) == 40u && offsetof(AdmLogLedger, active) == 0u &&
-               offsetof(AdmLogLedger, log_seq) == 8u && offsetof(AdmLogLedger, end_offset) == 16u &&
-               offsetof(AdmLogLedger, appended_lsn) == 24u && offsetof(AdmLogLedger, flushed_lsn) == 32u &&
-               _Generic(((AdmLogLedger *)0)->end_offset, uint64_t: 1, default: 0) == 1, "AdmLogLedger layout");
+_Static_assert(sizeof(AdmLogLedger) == 40u && AT(AdmLogLedger, active, 0, bool *) && AT(AdmLogLedger, log_seq, 8, uint64_t *) &&
+               AT(AdmLogLedger, end_offset, 16, uint64_t *) && AT(AdmLogLedger, appended_lsn, 24, uint64_t *) &&
+               AT(AdmLogLedger, flushed_lsn, 32, uint64_t *), "AdmLogLedger layout");
 
 /* NULL frame requests a flush. Only append rotates the single pin (<= 23 fds), and only success moves the ledger. An
  * append to the pinned log finds its row and writes without a step of the leaf. */
@@ -1454,18 +1441,14 @@ uint32_t adm_store_handle_open_fd_count(const AdmStoreHandle *h) {
 
 void adm_store_handle_close(AdmStoreHandle *h) {
     if (h == NULL) return;
-    for (size_t i = 0; i < ADM_HANDLE_CACHE_CAP; i++) {
+    for (size_t i = 0; i < ADM_HANDLE_CACHE_CAP; i++)
         if (h->cache[i].used) close(h->cache[i].fd);
-        h->cache[i] = (AdmCacheSlot){ .fd = -1 };
-    }
-    for (size_t i = 0; i < ADM_MAX_LOGS; i++) h->logs[i].active = false;
-    close_fd_p(&h->active_log_fd); h->active_log_seq = 0u;
+    close_result(adm_sp_s_handle_state((uint8_t *)h, sizeof(*h), 0), 0);
     handle_drop_products(h);
-    free(h->early_flushed); h->early_flushed = NULL;
+    free(h->early_flushed);
     AdmNameDirScope nd = { h->store, h->enc_name, h->root_fd, h->name_fd, h->lock_held };
     name_dir_scope_close(&nd);
-    h->root_fd = h->name_fd = -1;
-    h->lock_held = false;
+    (void)adm_sp_s_handle_state((uint8_t *)h, sizeof(*h), 4);
 }
 
 /* S9 destruction (section 5.3). */
@@ -1485,21 +1468,24 @@ _Static_assert(sizeof(AdmEdClass) == 944 && ED_AT(state, 0) && ED_AT(has_destroy
                ADM_ED_DESTROYING == 1 && ADM_ED_UNREADABLE_META == 2 && ADM_ED_STABLE == 3 &&
                ADM_ED_UNSTABLE == 4 && ADM_ED_CORRUPT == 5 && ADM_ED_GARBAGE == 6 && ADM_MMAP_FLAG_RANDOM == 0x0200 &&
                ADM_ERR_DURABILITY_UNAVAILABLE == -8 && sizeof(void *) == 8u && sizeof(long) == 8u &&
-               _Generic(((AdmSlotHeader *)0)->generation, uint64_t: 1, default: 0) == 1 &&
-               _Generic(((AdmSlotHeader *)0)->heap_budget, int64_t: 1, default: 0) == 1 &&
-               _Generic(((AdmCreationRec *)0)->heap_budget, uint64_t: 1, default: 0) == 1 &&
-               _Generic(((AdmLogLedger *)0)->appended_lsn, uint64_t: 1, default: 0) == 1 &&
-               _Generic(((AdmLogLedger *)0)->flushed_lsn, uint64_t: 1, default: 0) == 1,
+               AT(AdmSlotHeader, generation, 0, uint64_t *) && AT(AdmSlotHeader, heap_budget, 16, int64_t *) &&
+               AT(AdmCreationRec, heap_budget, 8, uint64_t *),
                "AdmEdClass & store_leaf_s constants + LP64 signedness");
+_Static_assert(sizeof(AdmStoreHandle) == 4736 && H_AT(ed_id, 370, char (*)[17]) && H_AT(dur_mode, 387, uint8_t *) &&
+               H_AT(dur_class, 388, uint8_t *) && H_AT(heap_budget, 392, uint64_t *) &&
+               H_AT(selected_manifest_gen, 408, uint64_t *) && H_AT(mutation_prepared, 416, bool *) &&
+               H_AT(ed_stat_valid, 456, bool *) && H_AT(ed_dev, 464, uint64_t *) && H_AT(ed_ino, 472, uint64_t *) &&
+               H_AT(had_diff_boot_wf, 2584, bool *) && H_AT(had_garbage_eds, 2585, bool *) && ED_AT(ed_id, 4) &&
+               ED_AT(ed_stat_valid, 920) && ED_AT(ed_dev, 928) && ED_AT(ed_ino, 936), "S7 admission layout");
+_Static_assert(AT(AdmFaultHooks, fail_countdown, 180, int *) && sizeof(int) == 4 && sizeof(size_t) == 8 && ADM_MAX_LOGS == 16 &&
+               H_AT(writable, 400, bool *) && H_AT(dur_degraded, 401, bool *) && H_AT(was_unstable, 402, bool *) && H_AT(stable_valid, 403, bool *) &&
+               H_AT(lock_held, 419, bool *) && H_AT(root_fd, 420, int *) && H_AT(name_fd, 424, int *) &&
+               H_AT(active_log_seq, 448, uint64_t *) && H_AT(early_flushed, 1896, AdmEarlyFlushEntry **) &&
+               H_AT(logs, 1912, AdmLogLedger (*)[16]) && H_AT(cached_m0, 2552, uint8_t **) && H_AT(cached_m1, 2568, uint8_t **) &&
+               H_AT(cached_m0_len, 2560, size_t *) && H_AT(cached_m1_len, 2576, size_t *) && H_AT(cached_eng_valid, 2586, bool *),
+               "POSIX fault and handle layout");
 #undef ED_AT
-#define H_AT(field, byte) (offsetof(AdmStoreHandle, field) == (byte))
-_Static_assert(sizeof(AdmStoreHandle) == 4736 && H_AT(ed_id, 370) && H_AT(dur_mode, 387) && H_AT(dur_class, 388) &&
-               H_AT(heap_budget, 392) && H_AT(writable, 400) && H_AT(dur_degraded, 401) && H_AT(was_unstable, 402) &&
-               H_AT(stable_valid, 403) && H_AT(selected_manifest_gen, 408) && H_AT(mutation_prepared, 416) &&
-               H_AT(poisoned, 417) && H_AT(ed_stat_valid, 456) && H_AT(ed_dev, 464) && H_AT(ed_ino, 472) &&
-               H_AT(had_diff_boot_wf, 2584) && H_AT(had_garbage_eds, 2585) && H_AT(cached_eng_valid, 2586) &&
-               offsetof(AdmEdClass, ed_id) == 4 && offsetof(AdmEdClass, ed_stat_valid) == 920 &&
-               offsetof(AdmEdClass, ed_dev) == 928 && offsetof(AdmEdClass, ed_ino) == 936, "S7 admission layout");
+#undef AT
 #undef H_AT
 
 /* S4 refuses live editions immediately and preflights each inherited intent in FLOW_DESTROY. S9 checks

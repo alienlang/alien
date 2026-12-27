@@ -1509,9 +1509,6 @@
 ;; Build part 7 of C11 unit/edge-case parity driver (Wave 6A store/core lifecycle, ckpt meta, seal seg lookup leaves).
 (def- leaf-s-unit-src-g () -> str
   (c-fn "static int chk_w6a(void)"
-    "{ int64_t fv[5]={3,1,0,1,1};"
-    "  R(301, adm_s_fault_check(3,NULL)!=0 || adm_s_fault_check(3,fv)!=0 || fv[1]!=0);"
-    "  R(302, adm_s_fault_check(3,fv)!=1 || fv[2]!=5 || fv[0]!=0); }"
     "{ AdmEdClass eds[2]; memset(eds,0,sizeof(eds)); eds[0].state=ADM_ED_GARBAGE; eds[1].state=ADM_ED_DESTROYING;"
     "  const uint8_t *ep=(const uint8_t*)eds;"
     "  R(303, adm_s_create_check_editions(NULL,sizeof(eds),1)!=-1 || adm_s_create_check_editions(ep,sizeof(eds),2)!=0);"
