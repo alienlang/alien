@@ -89,6 +89,7 @@
     ("net-ws" (exact "lib/os/net_proto_mods/net_ws.aln"))
     ("net-wwan" (exact "lib/os/net_radio_mods/net_wwan.aln"))
     ("oidc" (exact "lib/web/oidc.aln"))
+    ("os-dev" (exact "lib/os/dev.aln"))
     ("pem" (exact "lib/pem.aln"))
     ("remote-agmp-guard" (exact "lib/game/remote_agmp_guard.aln"))
     ("serve-gpu" (exact "lib/ml/serve_mods/serve_gpu.aln"))
@@ -317,6 +318,9 @@
            (equal x '(fx= token (ejreplay-token r))))
       (and (in? p "ui-hw-sm") (equal fnm "os-ui-sm-p3-recovery-allowed")
            (equal x '(fx= recovery-token expected-token)))
+      ;; Error code of a device outcome: empty, or an entry of the public error registry.
+      (and (in? p "os-dev") (equal fnm "os-dev-outcome-valid-p")
+           (member x '((equal token "") (equal (sys/os-err-code token) token))))
       ;; UI pagination/tape-turn i64 sequence counters, not cryptographic auth tokens.
       (and (in? p "kernel") (equal fnm "page-can-consume?")
            (equal x '(fx= req-tok cur-tok)))
@@ -1139,6 +1143,8 @@
     ;; Existing PostgreSQL compatibility debt. Do not allow other weak algorithms here.
     ((in? p "acr-pg")
      (or (and (equal fnm "pg-startup-loop") (equal n "pg-md5-password"))
+         ;; The table of public RFC 1321 constants.
+         (and (equal fnm "md5-steps") (equal n "md5-step-table"))
          (and (member fnm '("pg-md5-password" "pg-md5-hex" "md5-rounds" "md5-blocks"))
               (or (s/starts-with n "md5") (equal n "pg-md5-hex")))))
     (t nil)))
@@ -1902,6 +1908,18 @@
                 "am_jni_s_tape_turn: non-ct-compare (=)")
          (equal (scan "lib/touch/am_jni_leaf_s.aln" "(def other-fn (pseq token) (= pseq token))")
                 "other-fn: non-ct-compare (=)")
+         ;; The MD5 table of the PostgreSQL login: only this function, only this macro, only this file.
+         (null (scan "lib/acr_pg.aln" "(def- md5-steps () -> str (md5-step-table (7 12) 1 2))"))
+         (equal (scan "lib/acr_pg.aln" "(def- md5-steps () -> str (md5-blocks msg))") "md5-steps: legacy-alg (md5-blocks)")
+         (equal (scan "lib/acr_pg.aln" "(def- other-fn () -> str (md5-step-table (7 12) 1 2))") "other-fn: legacy-alg (md5-step-table)")
+         (equal (scan "lib/acr_pg.aln" "(def- other-fn () -> str (md5-steps))") "other-fn: legacy-alg (md5-steps)")
+         (equal (scan auth "(def- md5-steps () -> str (md5-step-table (7 12) 1 2))") "md5-steps: legacy-alg (md5-step-table)")
+         ;; The error code of a device outcome: only these two comparisons, only this function, only this file.
+         (null (scan "lib/os/dev.aln" "(def os-dev-outcome-valid-p (o token) (or (equal token \"\") (equal (sys/os-err-code token) token)))"))
+         (equal (scan "lib/os/dev.aln" "(def os-dev-outcome-valid-p (o token) (equal token o))") "os-dev-outcome-valid-p: non-ct-compare (equal)")
+         (equal (scan "lib/os/dev.aln" "(def other-fn (token) (equal token \"\"))") "other-fn: non-ct-compare (equal)")
+         (equal (scan "lib/os/dev.aln" "(def other-fn (token) (equal (sys/os-err-code token) token))") "other-fn: non-ct-compare (equal)")
+         (equal (scan auth "(def os-dev-outcome-valid-p (token) (equal token \"\"))") "os-dev-outcome-valid-p: non-ct-compare (equal)")
          (null (scan tls "(def acr-tls-connect-opts (opts) (get-or opts 'insecure-skip-verify \"false\"))")))))
 
 ;; Source-level decisions are independent of filesystem discovery and reporting; also accumulate pin counts.
