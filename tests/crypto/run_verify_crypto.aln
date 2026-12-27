@@ -20,7 +20,8 @@
 ;;;      the P-256 fast path, SHA-256 and SHA-512/384 HW parity and linked dudect smoke across -O1, -O2, GC64K and AArch64 (qemu-aarch64).
 ;;;   3. Remaining *_test.aln suites in tests/crypto/ and its folders (`adversarial_cve_suite.aln` across -O1/-O2/GC64K,
 ;;;      `aes_ct_test.aln` across -O1/-O2/GC64K, `x25519_ladder_state_test.aln` across -O1/-O2/GC64K, each with the hardware
-;;;      leaf and with `ALIEN_NO_HW_ECC=1`, `csprng_secret_test.aln` with automatic `--qemu` discovery,
+;;;      leaf and with `ALIEN_NO_HW_ECC=1`, then the same two at -O2 on AArch64 under qemu-aarch64 ([SKIP] without it),
+;;;      `csprng_secret_test.aln` with automatic `--qemu` discovery,
 ;;;      `secret_slot_residue_test.aln` (live `/proc/self/mem` SecretSlot zero-residue scans),
 ;;;      `hw_aead_v2_test.aln` through `hw_aead_v2_driver.aln` (hardware dispatch, `ALIEN_NO_HW_AEAD=1`,
 ;;;      -O1/-O2/GC64K and `qemu-aarch64` against live OpenSSL), `pqc_x509_ssh_test.aln` at -O1/-O2 with live
@@ -576,6 +577,27 @@
              (list runner "--lib-dir" "lib" "--lib-dir" "bench/verify" "bench/verify/crypto/test-crypto-mutants.aln")
              "[PASS] crypto mutants: 206/206 killed across 14 outputs, 0 survived, 0 invalid")))))))
 
+;; The X25519 ladder states on AArch64: one -O2 binary under qemu-aarch64, with the hardware leaf and without. The marker
+;; names the code that ran, so a probe that no longer selects the leaf fails here.
+(def- ladder-a64-into ((f str) (alien str) (g Gate)) -> Gate (!io !fs-ro !exec !try)
+  (let ((qemu (sh/find-qemu-aarch64)))
+    (if (null qemu)
+      (skip g (cat "[SKIP] " f " [aarch64]: qemu-aarch64 not found"))
+      (sh/with-temp-dir "verify-crypto-ladder"
+        (lambda (td)
+          (let* ((bin (sh/path-join td "ladder_a64"))
+                 (run (list "/usr/bin/timeout" "900" qemu bin "--call" "main"))
+                 (g1 (step g (cat f " -O2 [aarch64] build")
+                       (list alien "-O2" "--strict-types" "--caps" "io,fs-ro,exec" "--target" "aarch64-linux" "--lib-dir" "lib"
+                             "--file" f "--bin" bin)
+                       "target=aarch64-linux")))
+            (if (not (sh/file-p bin)) g1
+              (->> g1
+                (step-into (cat f " -O2 [aarch64, qemu-aarch64]")
+                  (append (list "/usr/bin/env" "-u" "ALIEN_NO_HW_ECC") run) "X25519_LADDER_STATES_PASSED 21 checks, path=leaf")
+                (step-into (cat f " -O2 [aarch64, qemu-aarch64, ALIEN_NO_HW_ECC=1]")
+                  (append (list "/usr/bin/env" "ALIEN_NO_HW_ECC=1") run) "X25519_LADDER_STATES_PASSED 21 checks, path=portable")))))))))
+
 ;; Step 3 body for one extra suite: enforce its success marker or run the generic test modes.
 (def- extra-suite ((g Gate) (runner str) (alien str) (name str)) -> Gate (!io !fs-ro !exec !try)
   (let ((f (cat "tests/crypto/" name)))
@@ -636,7 +658,8 @@
          (->> g
            (step-into (cat f " -O1") (cons alien (cons "-O1" base)) "X25519_LADDER_STATES_PASSED")
            (step-into (cat f " -O2") (cons alien (cons "-O2" base)) "X25519_LADDER_STATES_PASSED")
-           (step-into (cat f " -O2 GC64K") (append (list alien "-O2" "--gc-size" "65536") base) "X25519_LADDER_STATES_PASSED"))))
+           (step-into (cat f " -O2 GC64K") (append (list alien "-O2" "--gc-size" "65536") base) "X25519_LADDER_STATES_PASSED")
+           (ladder-a64-into f alien))))
       ((equal name "x509_crl_test.aln")
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "PASS x509_crl_test"))
       ((equal name "acr_tls_sansio_test.aln")

@@ -134,7 +134,7 @@ It provides reusable conditional refinement and dispatch laws that future and re
   - **Live Harness Check:** [`tests/crypto/sha512_hw_parity_test.aln`](../tests/crypto/sha512_hw_parity_test.aln) (`hw-auto` == `=2` BMI2 == `=1` portable, 4,101 lengths)
 - **`crypto-ecc-25519-p256`** (bit-exact):
   - **Ref:** [`lib/crypto_field25519.aln`](../lib/crypto_field25519.aln), [`lib/crypto_scalar25519.aln`](../lib/crypto_scalar25519.aln), [`lib/crypto_p256.aln`](../lib/crypto_p256.aln), [`lib/crypto_xeddsa.aln`](../lib/crypto_xeddsa.aln)
-  - **Fast:** `src/xa_comp_aead_x64.aln`, `src/air/rt/xa_air_rt_w1_data_aead.aln`
+  - **Fast:** `src/xa_comp_aead_x64.aln`, `src/comp/xa_comp_aead_a64.aln` (X25519 ladder only), `src/air/rt/xa_air_rt_w1_data_aead.aln`
   - **Probe / Switch:** `rt_ecc_hw_probe` (`ALIEN_NO_HW_ECC={unset,1}`)
   - **Domain Lean Proofs:** `Field25519ExtractedProof.lean`, `Scalar25519ExtractedProof.lean`, `P256ExtractedProof.lean` (via `make verify-crypto`)
   - **Live Harness Check:** [`tests/crypto/p256_fast_test.aln`](../tests/crypto/p256_fast_test.aln) (`hw-auto` == `ALIEN_NO_HW_ECC=1`, `ALL_TESTS_PASSED`); [`tests/crypto/x25519_ladder_state_test.aln`](../tests/crypto/x25519_ladder_state_test.aln) (raw words of `rt_x25519_ladder_hw` and of the portable ladder == pinned digests, 136 crafted states)
