@@ -173,6 +173,59 @@
 (def json-stringify-dag-wrap () -> str
   (verdict (fx= (enc-total (dag-wrap) 32 0 nil) 12260183) "json dag-wrap presize"))
 
+;; Adds the members pre<i>..pre<k-1>, each with its index as value, to m.
+(def- keyed ((pre str) (k i64) (i i64) (m (map str any))) -> (map str any)
+  (if (fx>= i k) m (keyed pre k (fx+ i 1) (put m (cat pre (str i)) i))))
+
+;; The JSON text of keyed's members i..k-1, given pre already escaped, the text before each member and the colon.
+(def- keyed-text ((esc str) (k i64) (i i64) (sep str) (colon str) (acc str)) -> str
+  (if (fx>= i k) acc
+    (keyed-text esc k (fx+ i 1) sep colon (cat acc (if (fx= i 0) "" ",") sep "\"" esc (str i) "\"" colon (str i)))))
+
+;; Encodes [m, 1, m] in both formats, where m has k <= 10 keys of u repeated r times, compares both with text joined
+;; from esc, the escape of u, and decodes the compact text back. Then encodes [m, i, 1] for i = 1..24, so the run
+;; allocates far more when the encoder keeps an escaped copy of each long key beside its output.
+(def- keys-verdict ((u str) (esc str) (r i64) (k i64) (label str)) -> str
+  (let* ((m (keyed (rep u r) k 0 (map))) (v (vec m 1 m)) (e (rep esc r))
+         (c (cat "{" (keyed-text e k 0 "" ":" "") "}"))
+         (p (cat "\n  {" (keyed-text e k 0 "\n    " ": " "") "\n  }"))
+         (enc (sj/encode v)) (res (sj/decode enc)))
+    (verdict (and (equal enc (cat "[" c ",1," c "]")) (eq (car res) 'ok) (equal (cdr res) v)
+                  (equal (sj/encode-pretty v) (cat "[" p ",\n  1," p "\n]"))
+                  (fx= (enc-total (put v 2 1) 24 0 t) (fx+ (fx* 24 (fx+ (len c) 6)) 15)))
+             label)))
+
+;; sjson round-trips one shared 500 KB key of quotes, control bytes and two-byte characters (1.25 MB escaped).
+(def sjson-long-key () -> str
+  (let ((e2 (cat (bytes-byte 195) (bytes-byte 169))))
+    (keys-verdict (cat "\"" (bytes-byte 1) e2) (cat "\\\"\\u0001" e2) 125000 1 "sjson 500 KB escaped key")))
+
+;; sjson round-trips ten shared 20 KB keys of control bytes (120 KB escaped each).
+(def sjson-many-long-keys () -> str
+  (keys-verdict (bytes-byte 1) "\\u0001" 20000 10 "sjson ten 20 KB escaped keys"))
+
+;; Whether k encodes of v all equal text.
+(def- enc-same (v (text str) (k i64)) -> bool
+  (if (fx<= k 0) t (and (equal (sj/encode v) text) (enc-same v text (fx- k 1)))))
+
+;; sjson encodes, 64 times, 31 scalars and one sampled record of two nested maps, each with a key that escapes to 60 KB.
+;; The maps share one 64 KiB prefix budget, so only the outer key gets a prefix; one budget per map breaks the cap.
+(def sjson-nested-long-keys () -> str
+  (let* ((u (bytes-byte 1)) (k1 (cat (rep u 9999) "a")) (k2 (cat (rep u 9999) "b")) (e (rep "\\u0001" 9999))
+         ((v0 (!vec any)) (vec-make 32 7)) (v (put v0 31 (map k1 (map k2 1)))))
+    (verdict (enc-same v (cat "[" (rep "7," 31) "{\"" e "a\":{\"" e "b\":1}}]") 64) "sjson nested 60 KB escaped keys")))
+
+;; sjson encodes, 20 times, 31 scalars and one sampled record of 8 short keys, each holding a one-element array around a
+;; map whose key escapes to 60 KB. The sibling maps share one 64 KiB prefix budget, so only the first key gets a prefix;
+;; passing a sibling the unspent budget, or restoring it after an array, breaks the cap.
+(def sjson-sibling-long-keys () -> str
+  (let* ((e (cat "[{\"" (rep "\\u0001" 10000) "\":1}]")) (x (vec (map (rep (bytes-byte 1) 10000) 1)))
+         (m (map "a" x "b" x "c" x "d" x "e" x "f" x "g" x "h" x))
+         ((v0 (!vec any)) (vec-make 32 7)) (v (put v0 31 m)))
+    (verdict (enc-same v (cat "[" (rep "7," 31) "{\"a\":" e ",\"b\":" e ",\"c\":" e ",\"d\":" e ",\"e\":" e ",\"f\":" e
+                              ",\"g\":" e ",\"h\":" e "}]") 20)
+             "sjson sibling 60 KB escaped keys")))
+
 ;; The first failing case's message, or JSON_MEM_OK when every case passes.
 (def- run-all ((cases (list (fn () str)))) -> str
   (if (null cases)
@@ -185,4 +238,5 @@
   (run-all (list sjson-escapes sjson-unicode json-escapes json-unique-unicode jsonl-escapes jsonrpc-escapes
                  lsp-escapes lsp-unicode lsp-reader-escapes sjson-encode sjson-encode-pretty sjson-json-escape
                  json-quote-str json-stringify json-invalid-key lsp-json-quote lsp-json-encode jsonrpc-encode-result
-                 sjson-encode-skewed json-stringify-skewed sjson-encode-dag-wrap json-stringify-dag-wrap)))
+                 sjson-encode-skewed json-stringify-skewed sjson-encode-dag-wrap json-stringify-dag-wrap
+                 sjson-long-key sjson-many-long-keys sjson-nested-long-keys sjson-sibling-long-keys)))
