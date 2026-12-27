@@ -323,48 +323,6 @@
           ((MetricCosine) (if (cosine-unit-norm2-p dim n2) (res/Ok t) (res/Err (VecDegenerate))))
           (_ (res/Ok t))))))
 
-  ;; Accumulate fixed-order L2 squared distance in f64 over canonical f32 lanes (4x unrolled, exact left-to-right
-  ;; f64 association order, 100% tail-recursive).
-  (def- l2-loop ((a f32-vec) (b f32-vec) (i i64) (dim i64) (acc f64)) -> f64
-    (cond
-      ((fx<= (fx+ i 4) dim)
-       (let* ((d0 (f64- (f32-vec-ref a i) (f32-vec-ref b i)))
-              (d1 (f64- (f32-vec-ref a (fx+ i 1)) (f32-vec-ref b (fx+ i 1))))
-              (d2 (f64- (f32-vec-ref a (fx+ i 2)) (f32-vec-ref b (fx+ i 2))))
-              (d3 (f64- (f32-vec-ref a (fx+ i 3)) (f32-vec-ref b (fx+ i 3))))
-              (a0 (f64+ acc (f64* d0 d0)))
-              (a1 (f64+ a0 (f64* d1 d1)))
-              (a2 (f64+ a1 (f64* d2 d2)))
-              (a3 (f64+ a2 (f64* d3 d3))))
-         (l2-loop a b (fx+ i 4) dim a3)))
-      ((fx>= i dim) (canon-zero acc))
-      (t
-       (let ((d (f64- (f32-vec-ref a i) (f32-vec-ref b i))))
-         (l2-loop a b (fx+ i 1) dim (f64+ acc (f64* d d)))))))
-
-  ;; Accumulate fixed-order dot product in f64 over canonical f32 lanes (4x unrolled, exact left-to-right order).
-  (def- dot-loop ((a f32-vec) (b f32-vec) (i i64) (dim i64) (acc f64)) -> f64
-    (cond
-      ((fx<= (fx+ i 4) dim)
-       (let* ((a0 (f64+ acc (f64* (f32-vec-ref a i) (f32-vec-ref b i))))
-              (a1 (f64+ a0 (f64* (f32-vec-ref a (fx+ i 1)) (f32-vec-ref b (fx+ i 1)))))
-              (a2 (f64+ a1 (f64* (f32-vec-ref a (fx+ i 2)) (f32-vec-ref b (fx+ i 2)))))
-              (a3 (f64+ a2 (f64* (f32-vec-ref a (fx+ i 3)) (f32-vec-ref b (fx+ i 3))))))
-         (dot-loop a b (fx+ i 4) dim a3)))
-      ((fx>= i dim) acc)
-      (t
-       (dot-loop a b (fx+ i 1) dim (f64+ acc (f64* (f32-vec-ref a i) (f32-vec-ref b i)))))))
-
-  ;; Single deterministic scalar reporting kernel (section 8.3):
-  ;; L2: sum((a[i]-b[i])^2); IP: -dot(a,b); Cosine: 1.0 - dot(a,b) over pre-normalized canonical lanes.
-  (def vec-scalar-dist ((metric VecMetric) (dim i64) (a f32-vec) (b f32-vec)) -> f64
-    (if (or (fx< dim 0) (fx> dim (f32-vec-len a)) (fx> dim (f32-vec-len b)))
-      0.0
-      (match metric
-        ((MetricL2) (l2-loop a b 0 dim 0.0))
-        ((MetricIP) (canon-zero (f64- 0.0 (dot-loop a b 0 dim 0.0))))
-        ((MetricCosine) (canon-zero (f64- 1.0 (dot-loop a b 0 dim 0.0)))))))
-
   ;; Zero-copy L2 squared distance between query `q` and HNSW slab row starting at `base` (4x unrolled, exact order).
   (def- l2-slab-loop ((q f32-vec) (slab f32-vec) (base i64) (i i64) (dim i64) (acc f64)) -> f64
     (cond
@@ -404,6 +362,12 @@
       ((MetricL2) (l2-slab-loop q slab base 0 dim 0.0))
       ((MetricIP) (canon-zero (f64- 0.0 (dot-slab-loop q slab base 0 dim 0.0))))
       ((MetricCosine) (canon-zero (f64- 1.0 (dot-slab-loop q slab base 0 dim 0.0))))))
+
+  ;; Check public vector lengths before using the same fixed-order kernel as slab rescoring.
+  (def vec-scalar-dist ((metric VecMetric) (dim i64) (a f32-vec) (b f32-vec)) -> f64
+    (if (or (fx< dim 0) (fx> dim (f32-vec-len a)) (fx> dim (f32-vec-len b)))
+      0.0
+      (vec-scalar-dist-slab metric dim a b 0)))
 
   ;; Copy `dim` canonical lanes from HNSW slab starting at `base` into affine `!f32-vec` (tail-rec).
   (def- copy-slab-row ((slab f32-vec) (base i64) (i i64) (dim i64) (out !f32-vec)) -> f32-vec
@@ -1068,59 +1032,71 @@
   ;; Filtered HNSW Search (O(n/8) Bitmap), Exact Scan, Rescoring & Hybrid RRF
   ;; ---------------------------------------------------------------------------
 
-  ;; Compare two VecHits for distance ASC, PK ASC (-1, 0, +1).
-  (def- cmp-hit-dist ((a VecHit) (b VecHit)) -> i64
-    (cond
-      ((f64< (vechit-score a) (vechit-score b)) -1)
-      ((f64> (vechit-score a) (vechit-score b)) 1)
-      ((fx< (vechit-pk a) (vechit-pk b)) -1)
-      ((fx> (vechit-pk a) (vechit-pk b)) 1)
-      (t 0)))
-
-  ;; Compare two VecHits for RRF score DESC, PK ASC (-1, 0, +1).
-  (def- cmp-hit-rrf ((a VecHit) (b VecHit)) -> i64
-    (cond
-      ((f64> (vechit-score a) (vechit-score b)) -1)
-      ((f64< (vechit-score a) (vechit-score b)) 1)
-      ((fx< (vechit-pk a) (vechit-pk b)) -1)
-      ((fx> (vechit-pk a) (vechit-pk b)) 1)
-      (t 0)))
+  ;; Compare scores in the requested direction, breaking ties by PK and then by input order.
+  (def- hit-before-p ((a VecHit) (b VecHit) (desc bool)) -> bool
+    (let ((sa (vechit-score a)) (sb (vechit-score b)))
+      (cond
+        ((f64< sa sb) (not desc))
+        ((f64> sa sb) desc)
+        (t (fx<= (vechit-pk a) (vechit-pk b))))))
 
   ;; Prepend rev in reverse onto tail for VecHit lists (100% tail-recursive).
   (def- rev-app-hits ((rev (list VecHit)) (tail (list VecHit))) -> (list VecHit)
     (if (null rev) tail (rev-app-hits (cdr rev) (cons (car rev) tail))))
 
-  ;; Merge two sorted VecHit runs (`desc=nil` -> dist ASC, PK ASC; `desc=t` -> RRF DESC, PK ASC).
-  (def- merge-hits ((a (list VecHit)) (b (list VecHit)) (desc bool) (acc (list VecHit))) -> (list VecHit)
+  ;; Merge two runs up to the remaining hit limit. Negative left permits sharing the whole suffix.
+  (def- merge-hits ((a (list VecHit)) (b (list VecHit)) (desc bool) (left i64) (acc (list VecHit))) -> (list VecHit)
     (cond
-      ((null a) (rev-app-hits acc b))
-      ((null b) (rev-app-hits acc a))
-      ((fx<= (if desc (cmp-hit-rrf (car a) (car b)) (cmp-hit-dist (car a) (car b))) 0)
-       (merge-hits (cdr a) b desc (cons (car a) acc)))
-      (t (merge-hits a (cdr b) desc (cons (car b) acc)))))
+      ((fx= left 0) (rev-app-hits acc nil))
+      ((null a)
+       (if (or (fx< left 0) (null b)) (rev-app-hits acc b)
+         (merge-hits nil (cdr b) desc (fx- left 1) (cons (car b) acc))))
+      ((null b) (merge-hits nil a desc left acc))
+      ((hit-before-p (car a) (car b) desc)
+       (merge-hits (cdr a) b desc (fx- left 1) (cons (car a) acc)))
+      (t (merge-hits a (cdr b) desc (fx- left 1) (cons (car b) acc)))))
 
-  ;; Wrap each VecHit into a singleton sorted run (100% tail-recursive).
-  (def- hits-to-runs ((xs (list VecHit)) (acc (list (list VecHit)))) -> (list (list VecHit))
-    (if (null xs) (reverse acc) (hits-to-runs (cdr xs) (cons (list (car xs)) acc))))
+  ;; Seed the bottom-up merge with adjacent pairs, avoiding a separate singleton pass.
+  (def- hits-to-runs ((xs (list VecHit)) (desc bool) (one bool) (acc (list (list VecHit)))) -> (list (list VecHit))
+    (cond
+      ((null xs) (reverse acc))
+      ((null (cdr xs)) (reverse (cons xs acc)))
+      (t (let* ((a (car xs))
+                (b (car (cdr xs)))
+                (ab (hit-before-p a b desc))
+                (first (if ab a b))
+                (run (if one (list first) (list first (if ab b a)))))
+           (hits-to-runs (cdr (cdr xs)) desc one (cons run acc))))))
 
-  ;; Merge adjacent pairs of sorted VecHit runs in one O(n) pass (100% tail-recursive).
-  (def- hits-merge-pairs ((runs (list (list VecHit))) (desc bool) (acc (list (list VecHit)))) -> (list (list VecHit))
+  ;; Merge adjacent runs, preserving only the prefix any later merge can read.
+  (def- hits-merge-pairs ((runs (list (list VecHit))) (desc bool) (left i64) (acc (list (list VecHit)))) -> (list (list VecHit))
     (cond
       ((null runs) (reverse acc))
       ((null (cdr runs)) (reverse (cons (car runs) acc)))
-      (t (hits-merge-pairs (cdr (cdr runs)) desc (cons (merge-hits (car runs) (car (cdr runs)) desc nil) acc)))))
+      (t (hits-merge-pairs (cdr (cdr runs)) desc left
+            (cons (merge-hits (car runs) (car (cdr runs)) desc left nil) acc)))))
 
-  ;; Repeatedly merge VecHit runs until one sorted list remains (O(n log n), 100% tail-recursive).
-  (def- sort-hits-runs ((runs (list (list VecHit))) (desc bool)) -> (list VecHit)
-    (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (sort-hits-runs (hits-merge-pairs runs desc nil) desc))))
+  ;; Run width bounds the merge length so whole suffixes can be reused below the cap.
+  (def- sort-hits-runs ((runs (list (list VecHit))) (desc bool) (k i64) (width i64)) -> (list VecHit)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (let ((n (fx+ width width)))
+           (sort-hits-runs (hits-merge-pairs runs desc (if (fx<= n k) -1 k) nil) desc k n)))))
 
-  ;; Bottom-up O(n log n) merge sort for VecHits.
-  (def- sort-hits ((xs (list VecHit)) (desc bool)) -> (list VecHit)
-    (sort-hits-runs (hits-to-runs xs nil) desc))
-
-  ;; Take leading k VecHits (100% tail-recursive).
-  (def- take-vechits ((xs (list VecHit)) (k i64) (acc (list VecHit))) -> (list VecHit)
-    (if (or (null xs) (fx<= k 0)) (reverse acc) (take-vechits (cdr xs) (fx- k 1) (cons (car xs) acc))))
+  ;; Stable bottom-up top-k, with O(n log(k + 1)) merge work.
+  (def- sort-hits ((xs (list VecHit)) (desc bool) (k i64)) -> (list VecHit)
+    (cond
+      ((or (null xs) (null (cdr xs))) xs)
+      ((null (cdr (cdr xs)))
+       (let* ((tail (cdr xs))
+              (a (car xs))
+              (b (car tail)))
+         (cond
+           ((hit-before-p a b desc) (if (fx= k 1) (list a) xs))
+           ((fx= k 1) tail)
+           (t (list b a)))))
+      (t (sort-hits-runs (hits-to-runs xs desc (fx= k 1) nil) desc k 2))))
 
   ;; Re-score HNSW candidate `(slot . approx-dist)` pairs directly from the shard slab (zero copy, tail-rec).
   (def- rescore-shard-cands ((cands (list (pair i64 f64))) (pks (vec i64)) (metric VecMetric) (dim i64)
@@ -1137,9 +1113,9 @@
                           (slab f32-vec) (q f32-vec) (allowed (? (map i64 bool))) (acc (list VecHit))) -> (list VecHit)
     (cond
       ((fx>= i n) acc)
-      ((has del i) (scan-shard-exact pks del (fx+ i 1) n metric dim rw slab q allowed acc))
+      ((map-has del i) (scan-shard-exact pks del (fx+ i 1) n metric dim rw slab q allowed acc))
       (t (let ((pk (vec-ref pks i)))
-           (if (or (null allowed) (has allowed pk))
+           (if (or (null allowed) (map-has allowed pk))
              (let ((d (vec-scalar-dist-slab metric dim q slab (fx* i rw))))
                (scan-shard-exact pks del (fx+ i 1) n metric dim rw slab q allowed (cons (make-vechit pk d) acc)))
              (scan-shard-exact pks del (fx+ i 1) n metric dim rw slab q allowed acc))))))
@@ -1190,7 +1166,7 @@
                     (query-shards-loop (cdr shs) metric dim rw q k ef nil allowed acc1)))
                  (t
                   (let* ((bmp (dv/hnsw-bitmap-from-pred n
-                                (lambda (u) (and (not (has del u)) (or (null allowed) (has allowed (vec-ref pks u)))))))
+                                (lambda (u) (and (not (map-has del u)) (or (null allowed) (map-has allowed (vec-ref pks u)))))))
                          (cnt (cdr bmp)))
                     (if (fx<= cnt 0)
                       (query-shards-loop (cdr shs) metric dim rw q k ef nil allowed acc)
@@ -1200,20 +1176,31 @@
                              (acc1 (rescore-shard-cands raw-c pks metric dim rw slab q acc)))
                         (query-shards-loop (cdr shs) metric dim rw q k ef nil allowed acc1)))))))))))))
 
-  ;; Exact scan over all live & allowed entries in flat delta (100% tail-recursive).
-  (def- scan-delta-exact ((d VecDelta) (sl i64) (end-sl i64) (metric VecMetric) (dim i64) (q f32-vec)
-                          (allowed (? (map i64 bool))) (acc (list VecHit))) -> (list VecHit)
+  ;; Score live slots of an already-resolved delta chunk, keeping reverse slot order.
+  (def- scan-delta-chunk ((ch DeltaChunk) (deleted (? (map i64 bool))) (base i64) (i i64) (n i64)
+                          (metric VecMetric) (dim i64) (q f32-vec) (allowed (? (map i64 bool)))
+                          (acc (list VecHit))) -> (list VecHit)
     (cond
-      ((fx>= sl end-sl) acc)
-      ((has (vecdelta-deleted d) sl) (scan-delta-exact d (fx+ sl 1) end-sl metric dim q allowed acc))
-      (t (let* ((cid (fx/ sl (VEC-CHUNK-CAP)))
-                (off (fxmod sl (VEC-CHUNK-CAP)))
-                (ch (get (vecdelta-chunks d) cid))
-                (pk (vec-ref (deltachunk-pks ch) off)))
-           (if (or (null allowed) (has allowed pk))
-             (let ((dist (vec-scalar-dist metric dim q (vec-ref (deltachunk-vecs ch) off))))
-               (scan-delta-exact d (fx+ sl 1) end-sl metric dim q allowed (cons (make-vechit pk dist) acc)))
-             (scan-delta-exact d (fx+ sl 1) end-sl metric dim q allowed acc))))))
+      ((fx>= i n) acc)
+      ((and (not (null deleted)) (map-has deleted (fx+ base i)))
+       (scan-delta-chunk ch deleted base (fx+ i 1) n metric dim q allowed acc))
+      (t (let ((pk (vec-ref (deltachunk-pks ch) i)))
+           (if (or (null allowed) (map-has allowed pk))
+             (let ((dist (vec-scalar-dist metric dim q (vec-ref (deltachunk-vecs ch) i))))
+               (scan-delta-chunk ch deleted base (fx+ i 1) n metric dim q allowed (cons (make-vechit pk dist) acc)))
+             (scan-delta-chunk ch deleted base (fx+ i 1) n metric dim q allowed acc))))))
+
+  ;; Resolve each delta chunk once, including the partially occupied final chunk.
+  (def- scan-delta-exact ((chunks (map i64 DeltaChunk)) (deleted (? (map i64 bool)))
+                          (base i64) (end-sl i64) (metric VecMetric) (dim i64) (q f32-vec)
+                          (allowed (? (map i64 bool))) (acc (list VecHit))) -> (list VecHit)
+    (let* ((cap (VEC-CHUNK-CAP))
+           (remaining (fx- end-sl base))
+           (n (if (fx< remaining cap) remaining cap))
+           (ch (map-get chunks (fx/ base cap)))
+           (hits (scan-delta-chunk ch deleted base 0 n metric dim q allowed acc)))
+      (if (fx<= remaining cap) hits
+        (scan-delta-exact chunks deleted (fx+ base cap) end-sl metric dim q allowed hits))))
 
   ;; Validate `dim` tagged MvReal (`[0x04, f64_le8]`) lanes directly from `raw[qpos..qpos+dim*9)` and accumulate f64 norm2.
   (def- check-mv-lanes-norm2 ((raw str) (pos i64) (i i64) (dim i64) (n2 f64)) -> (res/Result f64 VecErr)
@@ -1260,13 +1247,23 @@
   ;; Search local vector sidecar `vs` using a pre-canonicalized `f32-vec` query `qv`.
   (def- vec-search-canon ((vs VecSidecar) (qv f32-vec) (k i64) (ef-search i64) (exact bool)
                           (allowed (? (map i64 bool)))) -> (res/Result (list VecHit) VecErr)
-    (let* ((m (vecsidecar-metric vs))
-           (dim (vecsidecar-dim vs))
-           (rw (padded-row-width dim))
-           (d (vecsidecar-delta vs)))
-      (with-ok h1 (query-shards-loop (vecsidecar-shards vs) m dim rw qv k ef-search exact allowed nil)
-        (let ((h2 (scan-delta-exact d 0 (vecdelta-next-slot d) m dim qv allowed h1)))
-          (res/Ok (take-vechits (sort-hits h2 nil) k nil))))))
+    (let* ((shards (vecsidecar-shards vs))
+           (d (vecsidecar-delta vs))
+           (end-sl (vecdelta-next-slot d)))
+      (if (and (null shards) (fx= end-sl 0))
+        (res/Ok nil)
+        (let* ((m (vecsidecar-metric vs))
+               (dim (vecsidecar-dim vs))
+               (rw (padded-row-width dim)))
+          (with-ok h1 (query-shards-loop shards m dim rw qv k ef-search exact allowed nil)
+            (let ((tombs (vecdelta-deleted d)))
+              (res/Ok
+                (sort-hits
+                  (if (fx= end-sl 0)
+                    h1
+                    (scan-delta-exact (vecdelta-chunks d) (if (fx= (map-len tombs) 0) nil tombs)
+                      0 end-sl m dim qv allowed h1))
+                  nil k))))))))
 
   ;; Zero-intermediate search directly from ADMQ tagged `MvReal` bytes at `raw[qpos..qpos+dim*9)`.
   (def vec-search-mv-reals ((vs VecSidecar) (raw str) (qpos i64) (qdim i64) (k i64) (ef-search i64)
@@ -1296,17 +1293,17 @@
     (if (or (null pks) (fx> pos (VEC-RRF-MAX-INPUT)))
       acc
       (let ((pk (car pks)))
-        (if (has seen pk)
+        (if (map-has seen pk)
           (rrf-add-list (cdr pks) (fx+ pos 1) rank rrf-k seen acc)
           (let ((add (f64/ 1.0 (f64+ rrf-k (f64 (fx+ rank 0)))))
-                (old (get-or acc pk 0.0)))
-            (rrf-add-list (cdr pks) (fx+ pos 1) (fx+ rank 1) rrf-k (put seen pk t) (put acc pk (f64+ old add))))))))
+                (old (map-get-or acc pk 0.0)))
+            (rrf-add-list (cdr pks) (fx+ pos 1) (fx+ rank 1) rrf-k (map-put seen pk t) (map-put acc pk (f64+ old add))))))))
 
   ;; Convert RRF score map into VecHit list (100% tail-recursive).
   (def- rrf-map-to-hits ((ks (list i64)) (m (map i64 f64)) (acc (list VecHit))) -> (list VecHit)
     (if (null ks)
       acc
-      (let ((pk (car ks))) (rrf-map-to-hits (cdr ks) m (cons (make-vechit pk (get m pk)) acc)))))
+      (let ((pk (car ks))) (rrf-map-to-hits (cdr ks) m (cons (make-vechit pk (map-get m pk)) acc)))))
 
   ;; Hybrid ranking fusing BM25 and vector PK lists with deterministic Reciprocal Rank Fusion (section 8.3/8.4):
   ;; scans at most 100 raw positions per list, deduplicates per list, scores `sum(1 / (rrf-k + rank))`, DESC/PK ASC.
@@ -1317,7 +1314,7 @@
       (let* ((m1 (rrf-add-list bm25-pks 1 1 rrf-k (map) (map)))
              (m2 (rrf-add-list vec-pks 1 1 rrf-k (map) m1))
              (hs (rrf-map-to-hits (map-keys m2) m2 nil)))
-        (res/Ok (take-vechits (sort-hits hs t) k nil)))))
+        (res/Ok (sort-hits hs t k)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Canonical 4-Byte f32 Logical Vector Segment Codec (`ADMV` v1, section 8.4)
