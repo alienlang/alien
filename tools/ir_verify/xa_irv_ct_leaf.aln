@@ -1481,15 +1481,15 @@
                  ("rt_aead_chacha20_avx2" 1 1) ("rt_aead_chacha20_avx512" 1 1) ("rt_aead_aes256_gcm_siv_hw" 1 1)
                  ("rt_argon2_fill_block_avx512" 2 0) ("rt_argon2_fill_block_avx2" 2 0)
                  ("rt_sha512_blocks_hw" 2 0) ("rt_sha512_blocks_avx512" 2 0) ("rt_keccak1x_hw" 2 0)
-                 ("rt_keccak1x_avx512" 2 0) ("rt_keccak1x_absorb_avx512" 2 0) ("rt_keccak4x_hw" 2 0) ("rt_ntt_avx2" 2 4)
-                 ("rt_pqmul_avx2" 2 2) ("rt_sha256_blocks_shani" 2 0) ("rt_sha1_blocks_shani" 2 0)))))
+                 ("rt_keccak1x_avx512" 2 0) ("rt_keccak1x_absorb_avx512" 2 0) ("rt_keccak4x_hw" 2 0) ("rt_ntt_avx2" 2 4 (range-gate "rt_ntt_avx2"))
+                 ("rt_pqmul_avx2" 2 2 (range-gate "rt_pqmul_avx2")) ("rt_sha256_blocks_shani" 2 0) ("rt_sha1_blocks_shani" 2 0)))))
     (cond
       ((and (equal arch "x86-64") (or (equal name "rt_ecc_hw_probe") (equal name "rt_modexp_hw_probe"))) (vec 0 0))
       ((and (equal arch "x86-64") (xcl-x64-ecc-leaf-p name emap)) (vec 3 0))
       (t (let ((p (xcl-policy-find tbl name)))
            (if (null p) (xcl-shim-policy-with arch name smap) p))))))
 
-;; Policy of a known leaf: (vec kind max-verdicts [(sha256 hash...) of a pinned leaf, or GPR wipe list]), or nil
+;; Policy of a known leaf: (vec kind max-verdicts [(sha256 hash...), (range-gate leaf) or GPR wipe list]), or nil
 ;; for unknown symbols. Kind 0 is a probe (public inputs only), 1 is a context pointer in the first argument, 2 is pointer
 ;; arguments, and 3 is pointer arguments with the ECC register and flag scrub.
 (def xcl-policy ((arch str) (name str))
@@ -1585,8 +1585,11 @@
          (r (xcl-resolve-ex (at d 0) (at d 1) n addr 0 (put (map) 0 t) (at d 3) arch pol asym))
          (rc (xcl-shim-check-relas relas sym-shndx (at r 0) (at d 1) n addr size arch pk asym))
          (pin-p (and (fx< pk 4) (fx> (len pol) 2) (xcl-pinned-p (at pol 2))))
-         (r-errs (xav-append-fast (if pin-p (xcl-pin-rela-errs relas sym-shndx addr size arch) nil) (xav-append-fast (at rc 2) (at r 2))))
+         (rg-p (and (fx< pk 4) (fx> (len pol) 2) (xcl-range-gate-p (at pol 2))))
          (lead (xcl-add-leaders (at r 1) (at rc 1)))
+         (r-errs (xav-append-fast (cond (pin-p (xcl-pin-rela-errs relas sym-shndx addr size arch))
+                                        (rg-p (xcl-range-gate-errs (at pol 2) sym (at r 0) n code p lead)) (t nil))
+                   (xav-append-fast (at rc 2) (at r 2))))
          (av (xcl-av-pol arch pol))
          (ctxk (if (equal arch "aarch64") 0 7))
          (cs-init (xav-append-fast (xcl-shim-undef-init arch pol) (xcl-shim-cs-init arch pol)))
@@ -1614,7 +1617,7 @@
          (st0 (xcl-init-st (at av 0) init-regs))
          (extra (if (and (fx< pk 4) (fx> (len pol) 2)) (at pol 2) nil))
          (unrev (if pin-p (xcl-unreviewed (sub code p (fx+ p size)) arch (xcl-pin-of (at pol 2))) nil))
-         (cx0 (xcl-cx-new (list "unreviewed" unrev "wipe-gprs" (if pin-p nil extra)
+         (cx0 (xcl-cx-new (list "unreviewed" unrev "wipe-gprs" (if (or pin-p rg-p) nil extra)
                             "code" code "base" p "addr" addr "asym" asym "catch-map" (at rc 0)
                             "ins" (at r 0) "n" n "lead" lead "st" (put (map) 0 st0) "vis" (map) "wl" (list 0)
                             "errs" nil "eset" (map) "vd" (map) "seen" (map) "exits" 0 "pol" pol "av" av "arch" arch "sym" sym "size" size)

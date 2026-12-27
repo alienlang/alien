@@ -124,7 +124,7 @@
         "tls_handshake_order_test.aln" "tls_sansio_openssl_test.aln" "tls_socket_leak_test.aln" "wasm32_crypto_test.aln" "x25519_ladder_state_test.aln" "x509_crl_test.aln" "zc_runtime_test.aln" "constant_time/aes_ct_test.aln"
         "constant_time/crypto_ct_audit_test.aln" "constant_time/slhdsa_ct_taint_test.aln" "constant_time/x509_rsa_ct_test.aln"
         "constant_time/user_ct_ergonomics_test.aln" "constant_time/ct_trace_test.aln" "constant_time/rt_ct_taint_test.aln"
-        "constant_time/secret_codec_ct_test.aln" "pqc/mldsa65_leaf_test.aln"
+        "constant_time/secret_codec_ct_test.aln" "constant_time/pq_range_gate_test.aln" "pqc/mldsa65_leaf_test.aln"
         "pqc/pqc_x509_ssh_test.aln" "pqc/slhdsa_test.aln"))
 
 ;; Every *_suite.aln: step 3 runs the first, `tests/run_pkg_test.aln crypto` the others. The *_test.aln sweep never finds
@@ -650,6 +650,9 @@
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "X509_RSA_CT_PASSED"))
       ((equal name "constant_time/secret_codec_ct_test.aln")
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "SECRET_CODEC_CT_PASSED"))
+      ((equal name "constant_time/pq_range_gate_test.aln")
+       (step g (cat f " (trap in the range gate exits)")
+         (list alien "--strict-types" "--lib-dir" "lib" "-O2" "--file" f "--run" "main") "PQ_RANGE_GATE_PASSED"))
       ((equal name "pqc/mldsa65_leaf_test.aln")
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "PASS mldsa65_leaf_test"))
       ((equal name "constant_time/x509_p256_key_ct_test.aln")
