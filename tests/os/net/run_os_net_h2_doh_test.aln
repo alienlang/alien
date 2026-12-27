@@ -1375,6 +1375,26 @@
                ((res/Err _) t) (_ nil))))
     (and r1 r2)))
 
+;; Verify response completion while the request body is still blocked by a zero send window: the stream half-closes
+;; (state 3) and keeps its active slot, and only the later body flush closes it and releases the slot.
+(def- test-h2-early-response-keeps-slot () -> bool !io
+  (let* ((c0 (res/ok-val (h2/os-net-h2-client-new 0 1000000)))
+         (c1 (h2/h2feedresult-conn (h2/os-net-h2-feed c0 (h2/os-net-h2-encode-settings (list (cons 4 0))) 1)))
+         (o (res/ok-val (h2/os-net-h2-open-request c1 "POST" "a.b" "/" nil "body" 1024)))
+         (c2 (car (h2/os-net-h2-take-tx (car o))))
+         (rx (cat (h2/os-net-h2-encode-headers 1 (bytes-byte 136) nil t) (h2/os-net-h2-encode-data 1 "hi" nil)
+                  (h2/os-net-h2-encode-headers 1 (cat (bytes-byte 0) (bytes-byte 3) "x-t" (bytes-byte 1) "v") t t)))
+         (f (h2/os-net-h2-feed c2 rx 2))
+         (c3 (h2/h2feedresult-conn f))
+         (s3 (h2/os-net-h2-get-stream c3 1))
+         (c4 (h2/h2feedresult-conn (h2/os-net-h2-feed c3 (h2/os-net-h2-encode-window-update 1 100) 3)))
+         (tx (h2/os-net-h2-take-tx c4)))
+    (chk (and (h2/h2feedresult-ok f) (not (null s3)) (fx= (h2/h2stream-state s3) 3)
+              (equal (h2/h2stream-resp-body s3) "hi") (fx= (h2/h2conn-active-streams c3) 1)
+              (equal (cdr tx) (h2/os-net-h2-encode-data 1 "body" t))
+              (fx= (h2/h2conn-active-streams (car tx)) 0))
+         "H2 early response with trailers keeps the active slot until the blocked request body is flushed" t)))
+
 ;; Entry point for Wave anet-v3-4 HTTP/2 + DoH/DoT + T2-Native-TLS test suite.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec)
   (let* ((ok t)
@@ -1384,6 +1404,7 @@
          (ok (and (test-h2-security-and-wasm-stack-regressions) ok))
          (ok (and (test-h2-fatal-closed-feed-regression) ok))
          (ok (and (test-h2-forged-max-frame-size) ok))
+         (ok (and (test-h2-early-response-keeps-slot) ok))
          (ok (and (test-h2-state-machine) ok))
          (ok (and (test-alpn-and-wave3-4a-combined) ok))
          (ok (and (test-doh-age-accounting) ok))

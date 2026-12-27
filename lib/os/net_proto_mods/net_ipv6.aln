@@ -189,6 +189,15 @@
   (def- push-u16-be ((sb !strbuf) (v i64)) -> !strbuf
     (strbuf-push-u16! sb (fxor (fxand (fxshr v 8) 255) (fxshl (fxand v 255) 8))))
 
+  ;; Append unsigned 32-bit big-endian integer to an affine strbuf in one u32 store.
+  (def- push-u32-be ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-u32! sb (fxor (fxor (fxand (fxshr v 24) 255) (fxshl (fxand (fxshr v 16) 255) 8))
+                               (fxor (fxshl (fxand (fxshr v 8) 255) 16) (fxshl (fxand v 255) 24)))))
+
+  ;; Append n zero bytes to an affine strbuf.
+  (def- push-zero-bytes ((sb !strbuf) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (push-zero-bytes (strbuf-push-byte! sb 0) (fx- n 1))))
+
   ;; Read big-endian 16-bit hextet idx (0..7) from 16-byte IPv6 address b.
   (def- v6-hextet ((b str) (idx i64)) -> i64
     (bytes-u16be-at b (fxshl idx 1)))
@@ -234,15 +243,14 @@
   (def os-net-ipv6-link-local-p ((ip str)) -> bool
     (and (fx= (len ip) 16) (v6a/os-net-v6-link-local-p (v6-hextet ip 0))))
 
-  ;; Compare top rem bits of 16-byte addresses a and b starting at byte index i.
+  ;; Compare top rem bits of 16-byte addresses a and b starting at 4-byte-aligned index i, one big-endian word per step.
   (def- v6-pfx-eq-loop ((a str) (b str) (i i64) (rem i64)) -> bool
-    (cond
-      ((fx<= rem 0) t)
-      ((fx>= rem 8)
-       (and (fx= (byte a i) (byte b i)) (v6-pfx-eq-loop a b (fx+ i 1) (fx- rem 8))))
-      (t
-       (let ((mask (fxand 255 (fxshl 255 (fx- 8 rem)))))
-         (fx= (fxand (byte a i) mask) (fxand (byte b i) mask))))))
+    (if (fx<= rem 0)
+      t
+      (let ((x (fxxor (bytes-u32be-at a i) (bytes-u32be-at b i))))
+        (if (fx>= rem 32)
+          (and (fx= x 0) (v6-pfx-eq-loop a b (fx+ i 4) (fx- rem 32)))
+          (fx= (fxshr x (fx- 32 rem)) 0)))))
 
   ;; True iff 16-byte target lies inside IPv6 prefix (own, plen).
   (def os-net-ipv6-on-link-p ((target str) (own str) (plen i64)) -> bool
@@ -250,18 +258,28 @@
          (v6-pfx-eq-loop target own 0 plen)))
 
   ;; Derive solicited-node multicast address ff02::1:ffXX:XXXX for 16-byte unicast ip
-  ;; (one u64 and one u32 store cover the fixed prefix, then the low 24 bits are copied in one go).
+  ;; as four strbuf-push-u32! stores, the last carrying the low 24 bits of ip.
   (def os-net-ipv6-solicited-node-mcast ((ip str)) -> str
     (if (not (fx= (len ip) 16))
       ""
-      (strbuf-to-str (strbuf-push-str! (strbuf-push-byte!
-                       (strbuf-push-u32! (strbuf-push-u64! (strbuf-new 16) 767) 16777216) 255) (sub ip 13 16)))))
+      (let* (((sb !strbuf) (strbuf-new 17))
+             ((s1 !strbuf) (strbuf-push-u32! sb 767))
+             ((s2 !strbuf) (strbuf-push-u32! s1 0))
+             ((s3 !strbuf) (strbuf-push-u32! s2 16777216))
+             ((s4 !strbuf) (strbuf-push-u32! s3 (fxor (fxand (bytes-u32-at ip 12) 4294967040) 255))))
+        (strbuf-to-str s4))))
+
+  ;; True iff 16-byte dst is the solicited-node multicast address of 16-byte ip (zero allocation).
+  (def- solicited-node-of-p ((dst str) (ip str)) -> bool
+    (and (fx= (len ip) 16) (fx= (len dst) 16)
+         (fx= (bytes-u32-at dst 12) (fxor (fxand (bytes-u32-at ip 12) 4294967040) 255))
+         (fx= (bytes-u32-at dst 0) 767) (fx= (bytes-u32-at dst 4) 0) (fx= (bytes-u32-at dst 8) 16777216)))
 
   ;; Derive RFC 2464 Ethernet multicast MAC 33:33:XX:XX:XX:XX from a 16-byte IPv6 multicast address.
   (def os-net-ipv6-mcast-mac ((ip str)) -> str
     (if (not (fx= (len ip) 16))
       ""
-      (strbuf-to-str (strbuf-push-str! (strbuf-push-u16! (strbuf-new 6) 13107) (sub ip 12 16)))))
+      (strbuf-to-str (strbuf-push-u32! (strbuf-push-u16! (strbuf-new 7) 13107) (bytes-u32-at ip 12)))))
 
   ;; True iff 16-byte ip is admitted on the native IPv6 wire (rejects ::ffff:0:0/96 and 64:ff9b::/96).
   (def- wire-addr-admit-p ((ip str)) -> bool
@@ -284,7 +302,15 @@
   (def os-net-ipv6-pmtu-mss ((on-link bool) (ifc-mtu i64)) -> i64
     (v6a/os-net-v6-pmtu-mss (if on-link 1 0) ifc-mtu))
 
-  ;; Accumulate little-endian 32-bit words over s[i..end) in 16-byte strides (high-offset-first BCE, zero bswap).
+  ;; Accumulate the final 0..15 bytes of s[i..end) as little-endian words onto acc.
+  (def- csum-sum-le-tail ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (cond
+      ((fx<= (fx+ i 4) end) (csum-sum-le-tail s (fx+ i 4) end (fx+ acc (bytes-u32-at s i))))
+      ((fx<= (fx+ i 2) end) (csum-sum-le-tail s (fx+ i 2) end (fx+ acc (bytes-u16-at s i))))
+      ((fx< i end) (fx+ acc (byte s i)))
+      (t acc)))
+
+  ;; Accumulate little-endian 32-bit words over s[i..end) in 16-byte strides (single-latch loop: bounds checks hoist).
   (def- csum-sum-le-chunk ((s str) (i i64) (end i64) (acc i64)) -> i64
     (cond
       ((fx<= (fx+ i 16) end)
@@ -293,12 +319,7 @@
               (w1 (bytes-u32-at s (fx+ i 4)))
               (w0 (bytes-u32-at s i)))
          (csum-sum-le-chunk s (fx+ i 16) end (fx+ acc (fx+ (fx+ w0 w1) (fx+ w2 w3))))))
-      ((fx<= (fx+ i 4) end)
-       (csum-sum-le-chunk s (fx+ i 4) end (fx+ acc (bytes-u32-at s i))))
-      ((fx<= (fx+ i 2) end)
-       (csum-sum-le-chunk s (fx+ i 2) end (fx+ acc (bytes-u16-at s i))))
-      ((fx< i end) (fx+ acc (byte s i)))
-      (t acc)))
+      (t (csum-sum-le-tail s i end acc))))
 
   ;; Fold a < 2^58 little-endian one's-complement sum into a big-endian 16-bit sum (0..65535).
   (def- csum-le-to-be16 ((le i64)) -> i64
@@ -324,10 +345,15 @@
            (s3 (fx+ (fxand s2 65535) (fxshr s2 16))))
       (fxand (fxxor s3 65535) 65535)))
 
+  ;; Sum little-endian 32-bit words of address a: straight-line for 16 bytes, checksum loop for any other length.
+  (def- addr-le-sum ((a str)) -> i64
+    (if (fx= (len a) 16)
+      (fx+ (fx+ (bytes-u32-at a 12) (bytes-u32-at a 8)) (fx+ (bytes-u32-at a 4) (bytes-u32-at a 0)))
+      (csum-sum-le-chunk a 0 (len a) 0)))
+
   ;; Compute RFC 8200 IPv6 pseudo-header sum (before folding) for upper-layer length plen.
   (def- ipv6-pseudo-sum ((src-ip str) (dst-ip str) (next-hdr i64) (plen i64)) -> i64
-    (let* ((s0 (csum-sum-loop src-ip 0 (len src-ip) 0))
-           (s1 (csum-sum-loop dst-ip 0 (len dst-ip) s0)))
+    (let ((s1 (csum-le-to-be16 (fx+ (addr-le-sum src-ip) (addr-le-sum dst-ip)))))
       (fx+ s1 (fx+ (fxand (fxshr plen 16) 65535) (fx+ (fxand plen 65535) (fxand next-hdr 255))))))
 
   ;; Compute RFC 8200 IPv6 pseudo-header + upper-layer payload one's-complement checksum.
@@ -362,6 +388,13 @@
             (res/Ok (make-ipv6packet src dst nh hlim plen
                                      (sub buf (IPV6-HDR-LEN) (fx+ (IPV6-HDR-LEN) plen)))))))))
 
+  ;; Append a fixed 40-byte IPv6 header (version 6, zero traffic class and flow label) for 16-byte addresses.
+  (def- push-ip6-hdr! ((sb !strbuf) (src-ip str) (dst-ip str) (nh i64) (hop i64) (plen i64)) -> !strbuf
+    (let* (((s1 !strbuf) (strbuf-push-u32! sb 96))
+           ((s2 !strbuf) (strbuf-push-u32! s1 (fxor (fxor (fxshr plen 8) (fxshl (fxand plen 255) 8))
+                                                    (fxor (fxshl nh 16) (fxshl hop 24))))))
+      (strbuf-push-str! (strbuf-push-str! s2 src-ip) dst-ip)))
+
   ;; Build a fixed 40-byte IPv6 packet (delegates wire address & header checks to os.net_ipv6_access).
   (def os-net-ipv6-build ((src-ip str) (dst-ip str) (next-hdr i64) (hop-limit i64)
                           (payload str)) -> (res/Result str str)
@@ -371,12 +404,27 @@
              (not (v6a/os-net-v6-hdr-ok 6 next-hdr hop-limit 1))) (res/Err "ERR_ARG"))
         ((fx> plen 65535) (res/Err "ERR_SIZE"))
         (t
-         ;; Header validation above bounds next-hdr and hop-limit to one byte each.
-         (let* (((sb !strbuf) (strbuf-push-u32! (strbuf-new (fx+ 40 plen)) 96))
-                ((sb !strbuf) (strbuf-push-u16! (push-u16-be sb plen)
-                                                (fxor next-hdr (fxshl hop-limit 8))))
-                ((sb !strbuf) (strbuf-push-str! (strbuf-push-str! sb src-ip) dst-ip)))
-           (res/Ok (strbuf-to-str (strbuf-push-str! sb payload))))))))
+         (res/Ok (strbuf-to-str (strbuf-push-str! (push-ip6-hdr! (strbuf-new (fx+ 41 plen)) src-ip dst-ip next-hdr
+                                                                 hop-limit plen)
+                                                  payload)))))))
+
+  ;; First error of an Ethernet + IPv6 build of plen payload bytes ("" if none), in address, size, MAC, frame order.
+  (def- eth-ip6-err ((dst-mac str) (src-mac str) (src-ip str) (dst-ip str) (plen i64)) -> str
+    (cond
+      ((or (not (wire-addr-admit-p src-ip)) (not (wire-addr-admit-p dst-ip))) "ERR_ARG")
+      ((fx> plen 65535) "ERR_SIZE")
+      ((or (not (fx= (len dst-mac) 6)) (not (fx= (len src-mac) 6))) "eth_mac")
+      ((fx> plen 1460) "eth_len")
+      (t "")))
+
+  ;; Start a pre-sized Ethernet II frame (EtherType 0x86dd) and fixed IPv6 header for admitted addresses.
+  (def- eth-ip6-start! ((dst-mac str) (src-mac str) (src-ip str) (dst-ip str) (nh-hop i64) (plen i64)) -> !strbuf
+    (let* (((sb !strbuf) (strbuf-new (fx+ 61 plen)))
+           ((s1 !strbuf) (strbuf-push-u32! sb (bytes-u32-at dst-mac 0)))
+           ((s2 !strbuf) (strbuf-push-u32! s1 (fxor (bytes-u16-at dst-mac 4) (fxshl (bytes-u16-at src-mac 0) 16))))
+           ((s3 !strbuf) (strbuf-push-u32! s2 (bytes-u32-at src-mac 2)))
+           ((s4 !strbuf) (strbuf-push-u16! s3 56710)))
+      (push-ip6-hdr! s4 src-ip dst-ip (fxshr nh-hop 8) (fxand nh-hop 255) plen)))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. IPv6 UDP (Zero-Checksum Rejected) & TCP Ethernet Frame Builders
@@ -398,6 +446,16 @@
             (res/Ok (make-ipv6udpdatagram src-ip dst-ip sport dport ulen csum
                                           (sub payload 8 ulen))))))))
 
+  ;; Append a checksummed UDP header (0xffff when the one's-complement sum is 0) and data for validated arguments.
+  (def- push-udp6! ((sb !strbuf) (src-ip str) (dst-ip str) (src-port i64) (dst-port i64) (data str)) -> !strbuf
+    (let* ((ulen (fx+ 8 (len data)))
+           (ps (fx+ (ipv6-pseudo-sum src-ip dst-ip (IPV6-NEXT-UDP) ulen) (fx+ (fx+ src-port dst-port) ulen)))
+           (cs0 (csum-fold (csum-sum-loop data 0 (len data) ps)))
+           (cs (if (fx= cs0 0) 65535 cs0))
+           ((s1 !strbuf) (push-u32-be sb (fxor (fxshl src-port 16) dst-port)))
+           ((s2 !strbuf) (push-u32-be s1 (fxor (fxshl ulen 16) cs))))
+      (strbuf-push-str! s2 data)))
+
   ;; Build a UDP datagram over IPv6, writing 0xffff when the one's-complement sum is 0.
   (def os-net-ipv6-udp-build ((src-ip str) (dst-ip str) (src-port i64) (dst-port i64)
                               (data str)) -> (res/Result str str)
@@ -408,39 +466,31 @@
          (res/Err "ERR_ARG"))
         ((fx> ulen 65535) (res/Err "ERR_SIZE"))
         (t
-         (let* ((ps (ipv6-pseudo-sum src-ip dst-ip (IPV6-NEXT-UDP) ulen))
-                (hsum (fx+ (fx+ (fxand src-port 65535) (fxand dst-port 65535)) (fxand ulen 65535)))
-                (cs0 (csum-fold (csum-sum-loop data 0 (len data) (fx+ ps hsum))))
-                (cs (if (fx= cs0 0) 65535 cs0))
-                ((sb1 !strbuf) (strbuf-new ulen))
-                ((b1 !strbuf) (push-u16-be sb1 src-port))
-                ((b2 !strbuf) (push-u16-be b1 dst-port))
-                ((b3 !strbuf) (push-u16-be b2 ulen))
-                ((b4 !strbuf) (push-u16-be b3 cs))
-                ((b5 !strbuf) (strbuf-push-str! b4 data)))
-           (res/Ok (strbuf-to-str b5)))))))
-
-  ;; Wrap one validated IPv6 payload in a zero-padded Ethernet II frame (EtherType 0x86dd),
-  ;; propagating the IPv6 builder's error unchanged.
-  (def- ipv6-eth-frame ((dst-mac str) (src-mac str) (src-ip str) (dst-ip str)
-                        (next-hdr i64) (hop-limit i64) (payload str)) -> (res/Result str str)
-    (match (os-net-ipv6-build src-ip dst-ip next-hdr hop-limit payload)
-      ((res/Err e) (res/Err e))
-      ((res/Ok ip6-bytes) (l2/l2l3-eth-build-padded dst-mac src-mac (l2/ETH-TYPE-IPV6) ip6-bytes))))
+         (res/Ok (strbuf-to-str (push-udp6! (strbuf-new (fx+ ulen 1)) src-ip dst-ip src-port dst-port data)))))))
 
   ;; Build a zero-padded Ethernet II frame carrying IPv6 + UDP (EtherType 0x86dd).
   (def os-net-ipv6-build-udp-eth-frame ((dst-mac str) (src-mac str) (src-ip str) (dst-ip str)
                                         (src-port i64) (dst-port i64) (data str))
     -> (res/Result str str)
-    (match (os-net-ipv6-udp-build src-ip dst-ip src-port dst-port data)
-      ((res/Err e) (res/Err e))
-      ((res/Ok ubytes)
-       (ipv6-eth-frame dst-mac src-mac src-ip dst-ip (IPV6-NEXT-UDP) (IPV6-TX-HOP-LIMIT) ubytes))))
+    (let* ((ulen (fx+ 8 (len data)))
+           (e (cond
+                ((or (not (fx= (len src-ip) 16)) (not (fx= (len dst-ip) 16)) (fx< src-port 1) (fx> src-port 65535)
+                     (fx< dst-port 1) (fx> dst-port 65535))
+                 "ERR_ARG")
+                ((fx> ulen 65535) "ERR_SIZE")
+                (t (eth-ip6-err dst-mac src-mac src-ip dst-ip ulen)))))
+      (if (fx> (len e) 0) (res/Err e)
+        (res/Ok (strbuf-to-str (push-udp6! (eth-ip6-start! dst-mac src-mac src-ip dst-ip 4416 ulen)
+                                           src-ip dst-ip src-port dst-port data))))))
 
   ;; Build a zero-padded Ethernet II frame carrying IPv6 + pre-built TCP segment (EtherType 0x86dd).
   (def os-net-ipv6-build-tcp-eth-frame ((dst-mac str) (src-mac str) (src-ip str) (dst-ip str)
                                         (tcp-seg str)) -> (res/Result str str)
-    (ipv6-eth-frame dst-mac src-mac src-ip dst-ip (IPV6-NEXT-TCP) (IPV6-TX-HOP-LIMIT) tcp-seg))
+    (let* ((n (len tcp-seg)) (e (eth-ip6-err dst-mac src-mac src-ip dst-ip n)))
+      (if (fx> (len e) 0) (res/Err e)
+        (res/Ok (strbuf-to-str (push-zero-bytes (strbuf-push-str! (eth-ip6-start! dst-mac src-mac src-ip dst-ip 1600 n)
+                                                                  tcp-seg)
+                                                (fx- 6 n)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. ICMPv6 & NDP Packet Codecs
@@ -467,24 +517,25 @@
         (error "Index out of bounds\n")
         (let* ((tc (fxor (fxshl (fxand icmp-type 255) 8) (fxand code 255)))
                (ps (ipv6-pseudo-sum src-ip dst-ip (IPV6-NEXT-ICMPV6) total))
-               (cs (csum-fold (csum-sum-loop body 0 blen (fx+ ps tc)))))
-          (strbuf-to-str (strbuf-push-str!
-                           (push-u16-be (push-u16-be (strbuf-new total) tc) cs) body))))))
+               (cs (csum-fold (csum-sum-loop body 0 blen (fx+ ps tc))))
+               ((sb1 !strbuf) (push-u32-be (strbuf-new total) (fxor (fxshl tc 16) cs))))
+          (strbuf-to-str (strbuf-push-str! sb1 body))))))
 
-  ;; Build one NDP Ethernet frame from already-validated inputs: a 28-byte body holding the
-  ;; flags word, the 16-byte target, and the 8-byte link-layer option (SLLA or TLLA, len = 1),
-  ;; carried as ICMPv6 at hop_limit = 255.
-  (def- ndp-eth-frame ((dst-mac str) (src-mac str) (src-ip str) (dst-ip str) (target-ip str)
-                       (icmp-type i64) (flags i64) (opt-type i64)) -> (res/Result str str)
-    (let* (((sb !strbuf) (strbuf-push-str! (strbuf-push-u32! (strbuf-new 28)
-                              (fxor (fxor (fxand (fxshr flags 24) 255)
-                                          (fxshl (fxand (fxshr flags 16) 255) 8))
-                                    (fxor (fxshl (fxand (fxshr flags 8) 255) 16)
-                                          (fxshl (fxand flags 255) 24)))) target-ip))
-           ((sb !strbuf) (strbuf-push-str!
-                           (push-u16-be sb (fxor (fxshl (fxand opt-type 255) 8) 1)) src-mac))
-           (icmp (os-net-icmpv6-build src-ip dst-ip icmp-type 0 (strbuf-to-str sb))))
-      (ipv6-eth-frame dst-mac src-mac src-ip dst-ip (IPV6-NEXT-ICMPV6) 255 icmp)))
+  ;; Build the zero-padded Ethernet II frame of one 32-byte NDP message (hop limit 255): type, code 0, checksum, flags,
+  ;; 16-byte target and one 8-byte link-layer address option for src-mac. Callers validate MACs, addresses and target.
+  (def- build-ndp-frame ((dst-mac str) (src-mac str) (src-ip str) (dst-ip str) (type-opt i64) (flags i64) (target-ip str))
+    -> (res/Result str str)
+    (if (fx> (len (eth-ip6-err dst-mac src-mac src-ip dst-ip 32)) 0)
+      (res/Err "ERR_ARG")
+      (let* ((tp (fxshl (fxshr type-opt 8) 8)) (opt (fxor (fxshl (fxand type-opt 255) 8) 1))
+             (mac-sum (fx+ (bytes-u16be-at src-mac 0) (bytes-u32be-at src-mac 2)))
+             (ps (fx+ (ipv6-pseudo-sum src-ip dst-ip (IPV6-NEXT-ICMPV6) 32)
+                      (fx+ (fx+ tp flags) (fx+ opt (csum-le-to-be16 (addr-le-sum target-ip))))))
+             (cs (csum-fold (fx+ ps mac-sum)))
+             ((s0 !strbuf) (eth-ip6-start! dst-mac src-mac src-ip dst-ip 15103 32))
+             ((s1 !strbuf) (push-u32-be (push-u32-be s0 (fxor (fxshl tp 16) cs)) flags))
+             ((s2 !strbuf) (push-u16-be (strbuf-push-str! s1 target-ip) opt)))
+        (res/Ok (strbuf-to-str (strbuf-push-str! s2 src-mac))))))
 
   ;; True iff 16-byte ip is invalid as an NDP target (wrong len, multicast, ::, ::1, ::ffff:0:0/96, or 64:ff9b::/96).
   (def- ndp-target-invalid-p ((ip str)) -> bool
@@ -503,8 +554,8 @@
   ;; Build an NS frame assuming src-mac, src-ll-ip, and target-ip have already been validated.
   (def- build-ns-frame-raw ((src-mac str) (src-ll-ip str) (target-ip str)) -> (res/Result str str)
     (let ((dst-ip (os-net-ipv6-solicited-node-mcast target-ip)))
-      (ndp-eth-frame (os-net-ipv6-mcast-mac dst-ip) src-mac src-ll-ip dst-ip target-ip
-                     (ICMPV6-TYPE-NS) 0 (NDP-OPT-SLLA))))
+      (build-ndp-frame (os-net-ipv6-mcast-mac dst-ip) src-mac src-ll-ip dst-ip
+                       (fxor (fxshl (ICMPV6-TYPE-NS) 8) (NDP-OPT-SLLA)) 0 target-ip)))
 
   ;; Build a zero-padded Ethernet II Neighbor Solicitation frame (hop_limit = 255) for target-ip.
   (def os-net-ndp-build-ns-frame ((src-mac str) (src-ll-ip str) (target-ip str)) -> (res/Result str str)
@@ -521,8 +572,8 @@
             (not (fx= (len src-ip) 16)) (not (fx= (len dst-ip) 16))
             (ndp-target-invalid-p target-ip))
       (res/Err "ERR_ARG")
-      (ndp-eth-frame dst-mac src-mac src-ip dst-ip target-ip (ICMPV6-TYPE-NA)
-                     (fxor (NDP-FLAG-SOLICITED) (NDP-FLAG-OVERRIDE)) (NDP-OPT-TLLA))))
+      (build-ndp-frame dst-mac src-mac src-ip dst-ip (fxor (fxshl (ICMPV6-TYPE-NA) 8) (NDP-OPT-TLLA))
+                       (fxor (NDP-FLAG-SOLICITED) (NDP-FLAG-OVERRIDE)) target-ip)))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. Bounded Neighbor Cache & Rate-Limited Solicitation
@@ -887,14 +938,13 @@
           ((res/Err _e) (Ipv6RxDrop "ipv6_bad_hdr" c))
           ((res/Ok pkt)
            ;; Own ipv6 always counts, and ICMPv6 also counts the link-local address and
-           ;; either solicited-node group, deriving those only once the cheaper checks miss.
+           ;; either solicited-node group, matched in place without building those addresses.
            (if (not (let ((dst (ipv6packet-dst-ip pkt)))
                       (or (equal dst (linkfactsv6-ipv6 lf))
                           (and (fx= (ipv6packet-next-hdr pkt) (IPV6-NEXT-ICMPV6))
                                (or (equal dst (linkfactsv6-link-local-ipv6 lf))
-                                   (equal dst (os-net-ipv6-solicited-node-mcast (linkfactsv6-ipv6 lf)))
-                                   (equal dst (os-net-ipv6-solicited-node-mcast
-                                                (linkfactsv6-link-local-ipv6 lf))))))))
+                                   (solicited-node-of-p dst (linkfactsv6-ipv6 lf))
+                                   (solicited-node-of-p dst (linkfactsv6-link-local-ipv6 lf)))))))
              (Ipv6RxDrop "ipv6_dst_mismatch" c)
              (let ((nh (ipv6packet-next-hdr pkt)))
                (cond
