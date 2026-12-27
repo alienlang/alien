@@ -515,6 +515,15 @@
         (cons "w3_num_parse_fuzz" (cat (bytes-byte 1) "-1.5e308"))
         (cons "w3_num_parse_fuzz" (cat (bytes-byte 3) "w:2x3"))
         (cons "w3_num_parse_fuzz" (cat (bytes-byte 4) "nan"))
+        ;; Every option of the jagged verbs, a list that only HSTU forward or LayerNorm backward takes, and a bad value.
+        (cons "w3_num_parse_fuzz" (cat (bytes-byte 5) "pos_w=0 ts_w=0 ts=0 ts_q=0 u=0 y=0 mean=0 rstd=0 gamma=0 beta=0 P=4 NB=3 ts_div=0.5 eps=0.5"))
+        (cons "w3_num_parse_fuzz"
+              (cat (bytes-byte 5) "pos_w=0 ts_w=0 ts=0 ts_q=0 dpos_w=0 dts_w=0 u=0 mean=0 rstd=0 gamma=0 beta=0 attn=0 dy=0 du=0"
+                   " dgamma=0 dbeta=0 P=2e9 NB=-7 ts_div=1 eps=1e-6"))
+        (cons "w3_num_parse_fuzz" (cat (bytes-byte 5) "gamma=0 beta=0 mean=0 rstd=0 u=0"))
+        (cons "w3_num_parse_fuzz" (cat (bytes-byte 5) "gamma=0 beta=0 dgamma=0 dbeta=0 u=0 du=0 eps=1e-3"))
+        (cons "w3_num_parse_fuzz" (cat (bytes-byte 5) "u=0 y=0 P=4"))
+        (cons "w3_num_parse_fuzz" (cat (bytes-byte 5) "u=7 NB=2.5"))
         (cons "w3_ipc_line_fuzz" "FILL f32 4 2.0\nFREE @15\nSTATS\n")
         (cons "w3_ipc_line_fuzz" "PROF_BEGIN\nCOPY @0 @12\nPROF_REPORT\nSAFETENSORS_OPEN %S/../x\n")
         (cons "w3_ipc_line_fuzz" (wire-script))
