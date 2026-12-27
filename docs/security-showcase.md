@@ -106,16 +106,16 @@ build/alien-run --lib-dir lib tests/crypto/crypto_footgun_audit.aln --caps
 
 - **Complete NIST post-quantum triad:** FIPS 203 ML-KEM (`lib/crypto_mlkem*.aln`), FIPS 204 ML-DSA (`lib/crypto_mldsa*.aln`), and FIPS 205 SLH-DSA (`lib/crypto_slhdsa*.aln`, all 12 SHA2/SHAKE parameter sets, Pure + Pre-Hash `HashSLH-DSA`, 344/344 bit-exact OpenSSL 3.5.9 differential checks). TLS 1.3 and QUIC negotiate `X25519MLKEM768` (`0x11EC`) by default with ML-DSA-44/65/87 certificate support.
 - **Native throughput vs OpenSSL 3.5.9 & Go 1.27.3** (single-source [`bench/crypto/results.json`](../bench/crypto/results.json) & [`bench/crypto/tls_results.json`](../bench/crypto/tls_results.json), plus separate pinned measurements noted below):
-  - **Core suite of 15 compared workloads (pinned core 91, 11 interleaved rounds): faster than OpenSSL 3.5.9 on 14/15
-    (`1.04x-3.50x`) and faster than Go 1.27.3 on 13/14 (`1.18x-5.01x`), with SHA-NI hardware-floor parity on
-    SHA-256 (`1,449` vs `1,451` OpenSSL / `1,448 MB/s` Go, `1.00x`):** 5/5 PQC (`1.90x-3.50x` OpenSSL,
-    `1.38x-5.01x` Go), 4/4 ECC (`1.16x-2.07x` OpenSSL, `1.18x-1.48x` Go; X25519 [withdrawn](../bench/crypto/README.md#baseline-measurements)), and AEAD & hashes (`1.04x-1.33x`
+  - **Core suite without the [withdrawn](../bench/crypto/README.md#baseline-measurements) comparisons (pinned core 91, 11 interleaved rounds): faster than OpenSSL 3.5.9 on 13/14
+    (`1.04x-3.50x`) and faster than Go 1.27.3 on 12/13 (`1.18x-3.97x`), with SHA-NI hardware-floor parity on
+    SHA-256 (`1,449` vs `1,451` OpenSSL / `1,448 MB/s` Go, `1.00x`):** PQC (`1.90x-3.50x` OpenSSL on 5/5,
+    `1.38x-3.97x` Go on 4/4; the ML-DSA-65 verification ratios are for a key that is kept; when the key arrives as bytes the advantage is smaller), ECC (`1.16x-2.07x` OpenSSL on 3/3, `1.18x-1.48x` Go on 4/4), and AEAD & hashes (`1.04x-1.33x`
     OpenSSL on 5/6 and `1.19x-3.67x` Go on 4/5, plus SHA-256 parity at the `sha256rnds2` dependency-chain
     floor).
   - **11/11 = 100% TLS 1.3 SansIO, QUIC 1-RTT & Noise AESGCM workloads faster than OpenSSL 3.5.9
     (`1.05x-2.32x`, pinned core 91, 11 interleaved rounds,
     setup/certgen/handshake-for-record-rows/warmup/teardown outside timing on both arms, OpenSSL swapping
-    two plaintext buffer pointers with zero extra `memcpy` and Alien feeding `sansio-open-app` plaintext
+    two plaintext buffer pointers instead of copying the plaintext and Alien feeding `sansio-open-app` plaintext
     directly into the next iteration; handshake rows pair Alien's production SansIO client against a minimal
     bench responder doing full server crypto, cookie-only stateless HMAC-SHA256 HRR verification + CH1-hash
     reconstruction, strict RFC 8446 mTLS Certificate/CertificateVerify validation with empty per-entry
@@ -125,7 +125,7 @@ build/alien-run --lib-dir lib tests/crypto/crypto_footgun_audit.aln --caps
     across AES-128-GCM, AES-256-GCM, and ChaCha20-Poly1305 (`1.34x-2.32x`, verified by cross-arm plaintext
     SHA-256 equality and **7/7** live OpenSSL 3.5.9 `libssl` interop cases), QUIC 1-RTT 1200 B with cached
     AES-128-ECB HP (`2,876 MB/s`, `1.12x`), QUIC 1-RTT 16 KiB (`8,288 MB/s`, `1.11x`), and
-    `Noise_XX_25519_AESGCM_SHA256` 10 MiB (`7,315 MB/s`, `1.05x`).
+    `Noise_XX_25519_AESGCM_SHA256` 10 MiB (`7,315 MB/s`, `1.05x`). The four handshake ratios compare different amounts of work, because OpenSSL runs its full server and Alien a minimal one; a client-only measurement follows. In the TLS record rows OpenSSL copied each record twice in its transport and Alien not at all, which favors Alien; the corrected runner copies once on both sides.
   - **6/6 protocol workloads faster than C/Go/Node/Python ([`bench/crypto_proto`](../bench/crypto_proto), 4 distinct quiet cores `163,19,161,165`, 11 interleaved rounds, 6/6 SHA-256 digests matched across all arms):** `age` 10 MiB (`7.49x` enc / `7.94x` dec vs C), `Noise` XX ChaChaPoly (`1.10x` 1k HS / `10.70x` 10 MiB enc+dec vs C), and Argon2id 64 MiB (`1.52x` `p=1` / `1.39x` `p=4` vs C).
   - **Separate pinned head-to-head measurements (outside `results.json` and `tls_results.json`):** `AES-256-GCM-SIV` **7,743 MB/s** (**22.6x** OpenSSL 3.5.9) and `SLH-DSA` (`1.22x-1.89x` OpenSSL 3.5.9).
 - **Zero-bloat opt-in Wasm32 parity:**
