@@ -911,6 +911,183 @@
                                "<circle cx='10' cy='8' r='5'/>" "exponent geometry")))
     (assert-same-svg! "<:polygon :points='2,2 20,5 9,21'/>" "<polygon points='2,2 20,5 9,21'/>" "colon polygon")))
 
+;; Fills the byte range with a pattern that distinguishes adjacent copy positions.
+(def- patterned-rgba ((pixels !u8-vec) (i i64) (n i64)) -> u8-vec
+  (if (fx= i n)
+    pixels
+    (patterned-rgba (u8-vec-set pixels i (fxand (fx+ (fx* 37 i) 11) 255)) (fx+ i 1) n)))
+
+;; Checks source immutability and the handling of extra pixels and partial pixel words.
+(def- check-canvas-copy ((sizes (list i64)) (lim r/RasterLimits)) -> bool
+  (if (null sizes)
+    t
+    (let* ((n (car sizes))
+           (pixels (patterned-rgba (u8-vec-make n 0) 0 n))
+           (whole-pixels (fx/ n 4))
+           (w (if (fx> whole-pixels 1) (fx- whole-pixels 1) 1))
+           (size (fx* whole-pixels 4))
+           (cv (r/make-canvas-u8 w 1 pixels lim))
+           (dot (r/path-rect (r/path-empty) 0.0 0.0 1.0 1.0))
+           (paint (r/paint-solid (r/rgb 2 3 4)))
+           (blank (ok-cv (r/canvas-fill-path cv (r/path-empty) 'nonzero paint) "empty fill"))
+           (fill (ok-cv (r/canvas-fill-path cv dot 'nonzero paint) "single-pixel fill"))
+           ((expected !u8-vec) (u8-vec-make size 0))
+           ((expected !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set expected 0 2) 1 3) 2 4) 3 255))
+           (expected (patterned-rgba expected 4 size)))
+      (assert! (equal (r/canvas-pixels cv) (patterned-rgba (u8-vec-make n 0) 0 n)) "painting leaves source bytes intact")
+      (assert! (equal (r/canvas-pixels blank) (patterned-rgba (u8-vec-make size 0) 0 size))
+               "empty fill preserves complete pixel words")
+      (assert! (equal (r/canvas-pixels fill) expected) "one-pixel fill keeps the unpainted bytes")
+      (check-canvas-copy (cdr sizes) lim))))
+
+;; Rejects an undersized backing buffer before path validation or painting.
+(def- test-short-canvas () -> bool
+  (let* ((cv (r/make-canvas-u8 2 1 (u8-vec-make 7 255) (r/raster-default-limits)))
+         (bad (r/path-move-to (r/path-empty) (f64/ 0.0 0.0) 0.0))
+         (paint (r/paint-solid (r/rgb 2 3 4))))
+    (assert! (match (r/canvas-fill-path cv bad 'nonzero paint)
+               ((res/Err e) (equal e "raster: canvas buffer size mismatch")) (_ nil))
+             "short backing buffer takes precedence over non-finite path")))
+
+;; Checks command order across an existing path, empty input, and open/closed point lists.
+(def- test-path-build-order () -> bool
+  (let* ((empty (rp/path-empty))
+         (p (rp/path-line empty 0.0 1.0 2.0 3.0))
+         (pt (cons 5.0 6.0))
+         (pts (list pt (cons 7.0 8.0)))
+         (polyline (rp/path-polyline p pts))
+         (polygon (rp/path-polygon p pts))
+         (one (rp/path-polygon p (list pt)))
+         (joined (rp/path-append p (rp/path-polygon empty pts))))
+    (assert! (and (equal (rp/path-cmds (rp/path-append p empty)) (rp/path-cmds p))
+                  (equal (rp/path-cmds (rp/path-polyline p nil)) (rp/path-cmds p))
+                  (equal (rp/path-cmds (rp/path-polygon p nil)) (rp/path-cmds p)))
+             "empty append and point lists preserve existing commands")
+    (assert! (and (fx= (rp/path-count one) 4)
+                  (equal (rp/path-cmds one) (list (rp/PMove 0.0 1.0) (rp/PLine 2.0 3.0) (rp/PMove 5.0 6.0) (rp/PClose))))
+             "single-vertex polygon closes its new subpath")
+    (assert! (and (fx= (rp/path-count polyline) 4)
+                  (fx= (rp/path-count polygon) 5)
+                  (fx= (rp/path-count joined) 5)
+                  (equal (rp/path-cmds polyline)
+                         (list (rp/PMove 0.0 1.0) (rp/PLine 2.0 3.0) (rp/PMove 5.0 6.0) (rp/PLine 7.0 8.0)))
+                  (equal (rp/path-cmds polygon) (rp/path-cmds joined)))
+             "append and polygon construction preserve draw order and exact counts")))
+
+;; Exercises the command-cap boundary and validation order on rewritten and transformed paths.
+(def- test-path-validation-order () -> bool
+  (let* ((empty (rp/path-empty))
+         (lead (rp/path-line-to empty 1.0 2.0))
+         (arc (rp/path-arc-to lead 0.0 5.0 0.0 nil t 3.0 4.0))
+         (bad (rp/path-line-to arc (f64/ 0.0 0.0) 0.0))
+         (xf (rp/path-transform arc (m/make-matrix 2.0 3.0 5.0 7.0 11.0 13.0)))
+         (bad-xf (rp/path-transform arc (m/mat-scale (f64/ 1.0 0.0) 1.0)))
+         (lim1 (rp/raster-limits 16 16 256 1 8))
+         (lim2 (rp/raster-limits 16 16 256 2 8))
+         (lim3 (rp/raster-limits 16 16 256 3 8)))
+    (assert! (and (fx= (rp/path-count xf) 2)
+                  (equal (rp/path-cmds xf) (list (rp/PLine 23.0 30.0) (rp/PLine 37.0 50.0))))
+             "zero-radius arc becomes a transformed line after the leading line")
+    (assert! (match (rp/path-flatten-edges arc 0.15 lim1)
+               ((res/Err e) (equal e "raster: path exceeds segment limit")) (_ nil))
+             "command cap counts the arc replacement")
+    (assert! (match (rp/path-flatten-edges arc 0.15 lim2)
+               ((res/Ok ed) (fx= (rp/edges-count ed) 2)) (_ nil))
+             "leading line becomes a move and exactly two edges fit")
+    (assert! (match (rp/path-flatten-edges bad 0.15 lim2)
+               ((res/Err e) (equal e "raster: non-finite path coordinate")) (_ nil))
+             "non-finite coordinate is validated at the cap")
+    (assert! (match (rp/path-flatten-edges bad 0.15 lim1)
+               ((res/Err e) (equal e "raster: path exceeds segment limit")) (_ nil))
+             "earlier command cap takes precedence over later NaN")
+    (assert! (match (rp/path-flatten-subpaths bad-xf 0.15 lim3)
+               ((res/Err e) (equal e "raster: non-finite path coordinate")) (_ nil))
+             "transformed infinity is rejected by subpath validation")))
+
+;; Advances the deterministic scene generator.
+(def- raster-prng ((seed i64)) -> i64
+  (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+
+;; Hashes direct strokes and filled stroke outlines for varied paths, widths and joins.
+(def- stroke-scene-digests ((cv r/Canvas) (i i64) (seed i64) (acc !strbuf)) -> str
+  (if (fx= i 96)
+    (let ((digest (sha256 (strbuf-to-str acc))))
+      (bytes-hex-loop digest 0 (len digest) (strbuf-new 64)))
+    (let* ((s1 (raster-prng seed)) (s2 (raster-prng s1)) (s3 (raster-prng s2))
+           (x (f64/ (f64 (fxand (fxshr s1 12) 127)) 8.0))
+           (y (f64/ (f64 (fxand (fxshr s2 12) 127)) 8.0))
+           (dx (f64+ x 8.0))
+           (dy (f64+ y 9.0))
+           (p (rp/path-move-to (rp/path-empty) x y))
+           (p (rp/path-line-to p x y))
+           (p (case (fxmod i 4)
+                (0 (rp/path-line-to p dx dy))
+                (1 (rp/path-quad-to p x dy dx y))
+                (2 (rp/path-cubic-to p dx y x dy dx dy))
+                (else (rp/path-arc-to p 4.0 7.0 33.0 (fx= (fxand s3 256) 0) t dx dy))))
+           (p (rp/path-line-to p (f64+ x 3.0) dy))
+           (p (if (fx= (fxmod i 7) 0) (rp/path-close p) p))
+           (p (if (fx= (fxmod i 19) 0)
+                (rp/path-append p (rp/path-line (rp/path-empty) -1.0e19 8.5 10.0 8.5))
+                (rp/path-transform p (m/make-matrix 0.75 -0.25 0.125 1.5 2.0 3.0))))
+           (width (case (fxmod i 5) (0 1.0e-7) (1 0.125) (2 1.0) (3 3.0) (else 9.0)))
+           (cap (case (fxmod i 3) (0 'round) (1 'butt) (else 'square)))
+           (join (case (fxmod (fx/ i 3) 3) (0 'miter) (1 'round) (else 'bevel)))
+           (dashes (if (and (fx= (fxmod i 7) 0) (fx> (fxmod i 19) 0)) (list 2.0 0.0 3.0) nil))
+           (style (r/stroke-style width cap join (if (fx= (fxmod i 2) 0) 1.0 4.0) dashes -2.0))
+           (paint (r/paint-solid (r/rgba 20 (fxand s3 255) 210 171)))
+           (direct (ok-cv (r/canvas-stroke-path cv p style paint) "direct stroke"))
+           (outline (ok-path (r/stroke-path p style (r/canvas-limits cv)) "stroke outline"))
+           (filled (ok-cv (r/canvas-fill-path cv outline 'nonzero paint) "filled stroke outline"))
+           ((acc !strbuf) (strbuf-push-str! acc (canvas-sha256-hex direct))))
+      (stroke-scene-digests cv (fx+ i 1) s3 (strbuf-push-str! acc (canvas-sha256-hex filled))))))
+
+;; Hashes the same deterministic set on each backend so changed pixels fail the suite.
+(def- raster-scene-digest () -> str
+  (let ((cv (r/canvas-clear (ok-cv (r/canvas-new 32 32) "stroke scene") (r/rgba 128 61 13 207))))
+    (stroke-scene-digests cv 0 12345 (strbuf-new 12288))))
+
+;; Captures every result, including the full error with its location.
+(def- svg-result-text ((src str) (lim svg/SvgLimits)) -> str
+  (match (svg/svg-render-opts src 0 0 lim nil)
+    ((res/Ok cv) (canvas-sha256-hex cv))
+    ((res/Err msg) msg)))
+
+;; Hashes the exact outputs after truncation or single-byte damage at each position.
+(def- svg-damage-digest ((src str) (i i64) (n i64) (lim svg/SvgLimits) (acc !strbuf)) -> str
+  (if (fx= i n)
+    (let ((digest (sha256 (strbuf-to-str acc))))
+      (bytes-hex-loop digest 0 (len digest) (strbuf-new 64)))
+    (let* ((short (sub src 0 i))
+           (damaged (cat short (cat "?" (sub src (fx+ i 1) n))))
+           ((acc !strbuf) (strbuf-push-str! acc (cat (svg-result-text short lim) "\n")))
+           ((acc !strbuf) (strbuf-push-str! acc (cat (svg-result-text damaged lim) "\n"))))
+      (svg-damage-digest src (fx+ i 1) n lim acc))))
+
+;; Includes line breaks and multibyte text to exercise parser error locations.
+(def- raster-damage-digest () -> str
+  (let ((src "<svg width='16' height='16'>\n<g transform='skewX(20)'>\n<path d='M 2 3 L 9 6 Q 10 2 8 8 Z'/>\n<!-- \xc3\xa9 -->\n</g>\n</svg>"))
+    (svg-damage-digest src 0 (len src) (svg/svg-default-limits) (strbuf-new 8192))))
+
+;; Exercises exact and exceeded byte, node, and line-command limits.
+(def- test-svg-resource-boundaries () -> bool
+  (let* ((d "M 2 3 L 9 6 12 8 Z")
+         (src (cat "<svg width='16' height='16'>\n<path d='" (cat d "'/>\n</svg>")))
+         (n (len src))
+         (exact (svg-result-text src (svg/svg-limits n 4 7 16 16 256 4 16 8)))
+         (bytes (svg-result-text src (svg/svg-limits (fx- n 1) 4 7 16 16 256 4 16 8)))
+         (nodes (svg-result-text src (svg/svg-limits n 4 6 16 16 256 4 16 8))))
+    (assert! (equal exact "a2df82ef8ceb924c4c32ae8118ba5a360d279bf9d25941f9a28f0d96f6c45995")
+             "SVG renders at the exact byte and node caps")
+    (assert! (equal bytes "svg: input XML exceeds max-xml-bytes limit") "SVG byte limit error")
+    (assert! (equal nodes "svg: xml: input exceeds max-nodes") "SVG node limit error")
+    (assert! (match (sp/svg-parse-path-d d 4)
+               ((res/Ok p) (fx= (rp/path-count p) 4)) (_ nil))
+             "implicit line fits exactly at the segment cap")
+    (assert! (match (sp/svg-parse-path-d d 3)
+               ((res/Err e) (equal e "svg: path exceeds segment limit")) (_ nil))
+             "implicit line counts toward the exact segment limit error")))
+
 ;; Pure zero-capability test entry point; prints deterministic PIXEL_SHA256 and ALL_TESTS_PASSED.
 (def main () -> str
   (let* ((_1 (test-analytic-coverage))
@@ -929,7 +1106,16 @@
          (_13 (test-math-stroke-grad-regress))
          (_14 (test-atan-accuracy))
          (_15 (test-raster-parallel-w3f5))
-         (_16 (test-svg-colon-names)))
+         (_16 (test-svg-colon-names))
+         (_17 (check-canvas-copy (list 4 7 15 16 17 31 32 33 63 64 65 127 128 129) (r/raster-default-limits)))
+         (_18 (test-path-build-order))
+         (_19 (test-path-validation-order))
+         (_20 (test-short-canvas))
+         (_21 (assert! (equal (raster-scene-digest) "680913a04e88e121e29e070eb6b5a8066eb1a6962f2c0745cb2ffe09151e4fa6")
+                       "direct strokes and filled outlines match base pixels"))
+         (_22 (assert! (equal (raster-damage-digest) "fec26b49c5909d1133eefac8d8f05b63abf0bbd1e99d2696b62c13da89dd2c76")
+                       "truncated and corrupted SVG pixels and errors match base"))
+         (_23 (test-svg-resource-boundaries)))
     (cat "PIXEL_SHA256=" (cat sha " ALL_TESTS_PASSED"))))
 
 ;; Real-world asset test entry point receiving (svg-bytes ttf-bytes) via --file-arg.

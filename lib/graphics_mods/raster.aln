@@ -271,15 +271,6 @@
     (clip ClipRect)
     (limits RasterLimits))
 
-  ;; Copies shared u8-vec src into a fresh affine !u8-vec of length n.
-  (def- clone-u8-loop ((src u8-vec) (dst !u8-vec) (i i64) (n i64)) -> !u8-vec
-    (if (fx>= i n) dst (clone-u8-loop src (u8-vec-set dst i (u8-vec-ref src i)) (fx+ i 1) n)))
-
-  ;; Clones a shared u8-vec into a unique affine !u8-vec for in-place modification.
-  (def- clone-u8 ((src u8-vec)) -> !u8-vec
-    (let ((n (u8-vec-len src)))
-      (clone-u8-loop src (u8-vec-make n 0) 0 n)))
-
   ;; Allocates a fresh zero-initialized affine RGBA buffer of w*h*4 bytes (empty buffer if dims invalid or > 64M px).
   (def buf-make ((w i64) (h i64)) -> !u8-vec
     (if (or (fx<= w 0) (fx<= h 0) (fx> w 65536) (fx> h 65536) (fx> (fx* w h) 67108864))
@@ -373,17 +364,22 @@
              ((buf !u8-vec) (sc/raster-clear-buf (u8-vec-make nbytes 0) c)))
         (canvas-with-pixels cv buf))))
 
+  ;; Packs the shared source directly into fresh storage for the scanline pass.
+  (def- fill-edges-canvas ((cv Canvas) (ed Edges) (fill-rule sym) (paint Paint)) -> Canvas
+    (let* ((src (canvas-pixels cv))
+           (n (fxshr (u8-vec-len src) 2))
+           ((px !i32-vec) (ras-u8-slice-px32 src 0 0 n (i32-vec-make n 0)))
+           ((px !i32-vec) (sc/px32-fill-edges px (canvas-width cv) (canvas-height cv)
+                                             (canvas-clip cv) ed fill-rule paint)))
+      (canvas-with-pixels cv (sc/px32-to-u8vec px))))
+
   ;; Fills path p onto cv with fill-rule ('nonzero|'evenodd) and paint, returning updated Canvas.
   (def canvas-fill-path ((cv Canvas) (p Path) (fill-rule sym) (paint Paint)) -> (res/Result Canvas str)
     (if (not (canvas-buf-valid? cv))
       (res/Err "raster: canvas buffer size mismatch")
       (match (rp/path-flatten-edges p 0.15 (canvas-limits cv))
         ((res/Err e) (res/Err e))
-        ((res/Ok ed)
-         (let* (((buf !u8-vec) (clone-u8 (canvas-pixels cv)))
-                ((buf !u8-vec) (sc/raster-fill-edges-buf buf (canvas-width cv) (canvas-height cv)
-                                                         (canvas-clip cv) ed fill-rule paint)))
-           (res/Ok (canvas-with-pixels cv buf)))))))
+        ((res/Ok ed) (res/Ok (fill-edges-canvas cv ed fill-rule paint))))))
 
   ;; Strokes path p onto cv with StrokeStyle and paint, returning updated Canvas.
   (def canvas-stroke-path ((cv Canvas) (p Path) (style StrokeStyle) (paint Paint)) -> (res/Result Canvas str)
@@ -391,11 +387,7 @@
       (res/Err "raster: canvas buffer size mismatch")
       (match (rs/stroke-path-edges p style (canvas-limits cv))
         ((res/Err e) (res/Err e))
-        ((res/Ok ed)
-         (let* (((buf !u8-vec) (clone-u8 (canvas-pixels cv)))
-                ((buf !u8-vec) (sc/raster-fill-edges-buf buf (canvas-width cv) (canvas-height cv)
-                                                         (canvas-clip cv) ed 'nonzero paint)))
-           (res/Ok (canvas-with-pixels cv buf)))))))
+        ((res/Ok ed) (res/Ok (fill-edges-canvas cv ed 'nonzero paint))))))
 
   ;; Executes DrawCmd list into a single affine packed !i32-vec with zero canvas copies, converting once to u8-vec.
   (def- exec-scene-loop ((cmds (list DrawCmd)) (px !i32-vec) (w i64) (h i64)
@@ -476,12 +468,9 @@
   (def- ras-u8-slice-px32 ((src u8-vec) (boff i64) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
     (if (fx>= i n) dst
       (let* ((o (fx+ boff (fxshl i 2)))
-             (a (u8-vec-ref src (fx+ o 3)))
-             (w (fxor (u8-vec-ref src o)
-                      (fxor (fxshl (u8-vec-ref src (fx+ o 1)) 8)
-                            (fxor (fxshl (u8-vec-ref src (fx+ o 2)) 16)
-                                  (fxshl (fx- (fxxor a 128) 128) 24))))))
-        (ras-u8-slice-px32 src boff (fx+ i 1) n (i32-vec-set dst i w)))))
+             (word (u8-vec-u32-at src o))
+             (pixel (fx- (fxxor word 2147483648) 2147483648)))
+        (ras-u8-slice-px32 src boff (fx+ i 1) n (i32-vec-set dst i pixel)))))
 
   ;; Renders one band of a pre-existing canvas pixel buffer with one FillOp, returning tight w*(y1-y0)*4 u8-vec.
   (def- render-existing-band ((src u8-vec) (w i64) (h i64) (y0 i64) (y1 i64) (ops (list sc/FillOp))) -> u8-vec
@@ -552,9 +541,7 @@
                (wr0 (fx/ 4194304 row-b))
                (wave-rows (if (fx< wr0 1) 1 wr0)))
           (if (or (fx>= ey0 ey1) (fx< (fx- ey1 ey0) 2) (fx< (fx* w (fx- ey1 ey0)) 4096) (fx> w 33554429))
-            (let* (((buf !u8-vec) (clone-u8 src))
-                   ((buf1 !u8-vec) (sc/raster-fill-edges-buf buf w h cl ed fill-rule paint)))
-              (canvas-with-pixels cv (freeze-u8-ras buf1)))
+            (fill-edges-canvas cv ed fill-rule paint)
             (let* (((dst0 !u8-vec) (u8-vec-make tot-b 0))
                    ((dst1 !u8-vec) (if (fx> ey0 0) (u8-vec-copy dst0 0 src 0 (fx* ey0 row-b)) dst0))
                    ((dst2 !u8-vec) (if (fx< ey1 h) (u8-vec-copy dst1 (fx* ey1 row-b) src (fx* ey1 row-b) (fx* (fx- h ey1) row-b)) dst1))
