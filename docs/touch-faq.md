@@ -101,7 +101,11 @@ Mutable object graphs make live code replacement tricky because closures, hidden
   (36-opcode fixed-frame ISA, register bounds, capability subset check) and compares canonical schema
   descriptors. With `AM_RELOAD_FLAG_AUTO_MIGRATE`, adding, removing, or reordering fields in `State`
   migrates live values structurally by field name without resetting mounted views. Any verification error
-  leaves the previous valid code and state untouched and surfaces a non-destructive dev HUD overlay.
+  leaves the previous valid code and state untouched. So does a migration that runs out of memory, work or nesting
+  levels: such a reload starts the whole state over only when it also sets `AM_RELOAD_FLAG_FORCE_RESET`. The UIKit
+  host shows the error code of a failed reload in a HUD above the running app, but not of an error it returns before the
+  reload starts, such as a delta that does not apply. The Android push client shows it if the app gave it a HUD root.
+  The web reload functions return the code to their caller; the web push client can drop it without a message.
 - **Honest trade-off:** That determinism comes directly from a restricted programming model. Because `State` cannot hold closures, reference-counted service handles, or arbitrary mutable singletons, developers must model stateful resources explicitly as data IDs and side-effect commands rather than capturing objects directly in view closures.
 - **Same model on the server:** Alien applies the same explicit-state hot-reload discipline to tail-recursive server actors in [`lib/acr_mods/acr_reload.aln`](../lib/acr_mods/acr_reload.aln) (see the [ACR Concurrency Guide](acr.md)).
 

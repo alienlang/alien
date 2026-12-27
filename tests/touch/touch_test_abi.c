@@ -96,7 +96,7 @@ S(AmPrimSection, 24) S(AmPrimPinned, 16) S(AmVarListWindow, 40) M(AmVarListWindo
 M(AmVarListWindow, content_h_q4, 16, i64) M(AmVarListWindow, clamped_scroll_q4, 32, i64)
 S(AmAppStats, 32) M(AmAppStats, frame_arena_peak, 8, u32)
 S(AmApp, 197936) S(AmExecCtx, 120) S(AmSlabConfig, 68) S(AmVNodeObj, 152) S(AmLayoutStyle, 60) S(AmBindEntry, 8)
-A(magic, 0, u32) A(host_policy_mask, 4, u32) A(busy, 16, u32) M(AmApp, owns_slab, 20, bool) A(gc_runs, 40, u32)
+A(magic, 0, u32) A(host_policy_mask, 4, u32) A(owner_tid, 8, size_t) A(busy, 16, u32) M(AmApp, owns_slab, 20, bool) A(gc_runs, 40, u32)
 A(gc_compactions, 44, u32) A(cfg.tree_snapshot_bytes, 72, u32) A(cfg.patch_buf_bytes, 64, u32)
 A(cfg.mcache_max_entries, 84, u32) A(cfg.bc_max_strs, 104, u32) A(cfg.code_str_arena_bytes, 108, u32)
 A(slab_bytes, 120, size_t) A(frame, 128, AmArena) A(frame.cap, 136, size_t) A(frame.used, 144, size_t)
@@ -326,7 +326,7 @@ static void *am_t_thr_entry(void *p) {
     am_app_destroy(t->app); return NULL;
 }
 int32_t am_t_offthread_probe(AmApp *app, const uint8_t *ev, uint64_t len, int32_t out_rcs[3]) {
-    AmTThr t; memset(&t, 0, sizeof(t)); t.app = app; t.ev = ev; t.len = (size_t)len;
+    AmTThr t = {app, ev, (size_t)len, {0}};
     pthread_t th; if (pthread_create(&th, NULL, am_t_thr_entry, &t) != 0) return -1;
     if (pthread_join(th, NULL) != 0) return -2;
     memcpy(out_rcs, t.rcs, sizeof(t.rcs));

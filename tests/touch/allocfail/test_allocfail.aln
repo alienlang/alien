@@ -1,11 +1,14 @@
-;;; tests/touch/allocfail/test_allocfail.aln -- Every allocation of a turn fails once, and nothing is lost.
+;;; tests/touch/allocfail/test_allocfail.aln -- Turns that run out of memory, and nothing is lost.
 ;;;
 ;;;   test_allocfail <dir of emit.aln> [edges|fast]
 ;;;
 ;;; For each arena and buffer of the engine, the sweep shrinks that one until the turn's first allocation fails,
-;;; then grows it eight bytes at a time until the turn succeeds, so every allocation that sets a new high mark is
-;;; once the one that fails. The turns are the boot of a module, a step with four events, layout and reconcile on
-;;; their own, four reloads, a tape replay and a recovery reset, on the bytecode VM and on the C11 AOT module.
+;;; then grows it until the turn succeeds. It keeps each size at which the high mark of the failed turn changes, to
+;;; eight bytes, so it finds the allocations that can be the first to fail. It leaps over sizes that fail with the
+;;; same high mark, and an allocation that never sets a new one is not made to fail. The turns are the boot of a
+;;; module, a step with four events, layout and reconcile on their own, four reloads, a tape replay and a recovery
+;;; reset, on the bytecode VM and on the C11 AOT module. Of the reloads, an AOT app runs only the one to the same
+;;; schema and the tape replay.
 ;;;
 ;;; After each failure the exact error code has to match, the memory past the shrunk capacity has to be untouched,
 ;;; every committed byte (state, tree, code, epochs, queues) has to be the same, and the same turn with enough
@@ -254,13 +257,21 @@
     (measured env (fc/measure-cell (Env-app env) (Env-pe env) (Env-me env) nil) (fx+ rounds 1))
     rc))
 
+;; rc of a reload or replay call, whose reload report is empty if it failed.
+(def- reported! ((env Env) (rc i64)) -> i64 (!io !ffi)
+  (need! env (or (fx>= rc 0) (and (= (fc/rd-u64 (Env-rep env) 8) 0) (= (fc/rd-u64 (Env-rep env) 16) 0)))
+         (cat "reports a reload that failed with " (str rc)))
+  rc)
+
 ;; Run the turn: 2 for a staged patch, else its error.
 (def- run-turn ((env Env) (tn Turn)) -> i64 (!io !ffi)
   (let ((app (Env-app env)) (pe (Env-pe env)) (me (Env-me env)) (bc (car (Turn-code tn))) (n (cdr (Turn-code tn))))
     (cond
       ((fx= (Turn-kind tn) 0) (measured env (fc/c-am-step app (fc/ev-buf (Turn-ev tn)) (fc/ev-len (Turn-ev tn)) pe me) 0))
-      ((fx= (Turn-kind tn) 1) (measured env (c-reload-live app bc n 0 0 (Turn-flags tn) pe me (Env-rep env)) 0))
-      ((fx= (Turn-kind tn) 2) (measured env (c-tape-replay app (Env-tape env) bc n (Turn-flags tn) pe me (Env-rep env)) 0))
+      ((fx= (Turn-kind tn) 1)
+       (measured env (reported! env (c-reload-live app bc n 0 0 (Turn-flags tn) pe me (fc/ptr-add (Env-rep env) 8))) 0))
+      ((fx= (Turn-kind tn) 2)
+       (measured env (reported! env (c-tape-replay app (Env-tape env) bc n (Turn-flags tn) pe me (Env-rep env))) 0))
       (t (fc/c-am-recovery-reset app pe)))))
 
 ;; Keep the staged patch as the expected one, or compare it with that.
@@ -687,6 +698,33 @@
     (check-turn! env (make-Turn "tape" 2 same 1 ev) some)
     (free-all! (list (car same) (car auto) (car migrate)))))
 
+;; A replay that migrates, runs its one tap and only then fails, because the last view does not fit in 1,576 bytes of
+;; frame: the turn counts and none failed, but the report is empty. With all the frame the same replay commits.
+(def- check-last-view! ((env Env) (vt int) (code (pair int i64)) (dir str)) -> i64 (!io !ffi)
+  (let* ((auto (module-of dir "auto")) (app (Env-app env)) (tape (Env-tape env)) (rep (Env-rep env)) (vp (viewport!))
+         (tn (make-Turn "last view" 2 auto 3 0)) (l (nth 0 (arena-limits app nil))))
+    (fresh! env)
+    (need! env (and (fx= (load app vt code) 0) (fx= (run-turn env (make-Turn "mount" 0 code 0 vp)) 2)) "mounts for a replay")
+    (commit! env)
+    (let ((ev (fc/ev-new 64)))
+      (fc/ev-sync! ev app 0)
+      (fc/ev-ui! ev 2 (node-id env 5 3) 1 0 0 (fc/c-am-ve app))
+      (c-tape-init tape)
+      (need! env (and (fx= (c-tape-ckpt tape app) 0) (fx= (c-tape-rec tape (fc/ev-buf ev) (fc/ev-len ev)) 0)) "records one tap")
+      (fc/ev-free ev))
+    (save! (committed app) (Env-saved env))
+    (set-limit! app l 1576)
+    (let ((rc (run-turn env tn)))
+      (set-limit! app l (Limit-full l))
+      (need! env (and (fx= rc -7) (fx= (fc/rd-u32 rep 0) 1) (fx= (fc/rd-i32 rep 4) -1))
+             (cat "last view gives " (str rc) " after " (str (fc/rd-u32 rep 0)) " turns, failed " (str (fc/rd-i32 rep 4)))))
+    (idle! env "last view")
+    (intact! env "last view")
+    (need! env (and (fx= (run-turn env tn) 2) (fx= (fc/rd-u32 rep 0) 1) (fx= (fc/rd-u32 rep 8) 1)) "replays and migrates with all the frame")
+    (commit! env)
+    (fc/ev-free vp)
+    (fc/xfree (car auto))))
+
 ;; All of it on one engine: vt is the AOT module, or 0 for bytecode.
 (def- check-engine ((dir str) (vt int) (label str) (edges int)) -> i64 (!io !ffi)
   (let* ((cfg (small-config))
@@ -710,6 +748,7 @@
       (check-turn! env (make-Turn "step back" 0 code 0 ev) (turn-limits app))
       (check-reloads! env dir ev)
       (fc/ev-free ev))
+    (check-last-view! env vt code dir)
     (if (= vt 0) (check-small! env dir) 0)
     (fc/c-am-destroy app)
     (fc/xfree (car code))

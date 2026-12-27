@@ -319,8 +319,9 @@ static int tape_run_one(AmApp *app, AmCodeSlot *slot, const AmEvRec *r, AmVal *s
     return rc;
 }
 
-/* Carry the old State (AMST bytes of schema `old_hash`) over to the staged slot, or reset it. */
-static int reload_migrate_state(AmApp *app, AmCodeSlot *ns, uint32_t flags, bool live, const uint8_t *amst,
+/* Carry the old State (AMST bytes of schema `old_hash`) over to the staged slot, or reset it when force_reset asks.
+ * Running short is an error like any other: the caller rolls back and the State stays. */
+static int reload_migrate_state(AmApp *app, AmCodeSlot *ns, uint32_t flags, const uint8_t *amst,
                                 uint32_t amst_len, uint64_t old_hash, bool same_schema, bool force_reset,
                                 AmLiveReloadReport *rep, AmVal *st) {
     AmExecCtx *ctx = &app->ctx;
@@ -341,24 +342,13 @@ static int reload_migrate_state(AmApp *app, AmCodeSlot *ns, uint32_t flags, bool
         rep->mode = AM_RELOAD_MODE_EXPLICIT_MIGRATE;
     } else if ((flags & AM_RELOAD_FLAG_AUTO_MIGRATE) != 0U) {
         rc = am_amst_decode_amstval(ctx, amst, amst_len, &tree);
-        if (rc == AM_OK || live) rep->mode = AM_RELOAD_MODE_AUTO_MIGRATED;
+        if (rc == AM_OK) rep->mode = AM_RELOAD_MODE_AUTO_MIGRATED;
         if (rc == AM_OK) rc = am_engine_init(app, ns, &aux);
         if (rc == AM_OK) rc = structural_migrate(ctx, ns, tree, aux, rep, st);
     } else {
         return AM_ERR_SCHEMA_MISMATCH;
     }
     if (rc == AM_OK) rc = am_state_conforms(ctx, *st, ns->desc, ns->desc_len);
-    if (rc != AM_OK && rep->mode == AM_RELOAD_MODE_AUTO_MIGRATED) {
-        am_arena_reset(&app->frame);
-        ctx->fuel = AM_MAX_FUEL_INSTR;
-        ctx->work = AM_MAX_WORK_UNITS;
-        ctx->depth = 0;
-        ctx->trap = 0;
-        rc = am_engine_init(app, ns, st);
-        if (rc == AM_OK) rc = am_state_conforms(ctx, *st, ns->desc, ns->desc_len);
-        rep->mode = AM_RELOAD_MODE_RESET;
-        rep->fields_preserved = rep->fields_defaulted = 0U;
-    }
     return rc;
 }
 
@@ -394,7 +384,7 @@ static bool tape_ok(const AmDevTape *tape) {
 
 static int reload_inner(AmApp *app, const uint8_t *ambc, size_t len, const uint8_t *vp, size_t vp_len,
                         uint32_t flags, const AmDevTape *tape, AmPatchEnvelope *out_patch,
-                        AmMeasureEnvelope *out_measure, AmLiveReloadReport *live, AmTapeReplayReport *rep) {
+                        AmMeasureEnvelope *out_measure, AmTapeReplayReport *rep) {
     int rc = am_app_guard_turn(app);
     if (rc != AM_OK) return rc;
     AmCodeSlot *old = &app->code[app->code_active], *ns = &app->code[1U - app->code_active];
@@ -443,14 +433,13 @@ static int reload_inner(AmApp *app, const uint8_t *ambc, size_t len, const uint8
                             app->reload_buf, app->cfg.reload_amst_bytes, &amst_len);
     }
     AmVal st = AM_NIL;
-    if (rc == AM_OK) rc = reload_migrate_state(app, ns, flags, tape == NULL, amst, amst_len, hash,
+    if (rc == AM_OK) rc = reload_migrate_state(app, ns, flags, amst, amst_len, hash,
                                                same_schema, force_reset, &rep->reload, &st);
     if (rc == AM_OK && tape != NULL) rc = tape_replay_turns(app, ns, tape, rep, &st);
     if (rc == AM_OK) {
         t->want_full_reset = (flags & AM_RELOAD_FLAG_DIFF) == 0U || !app->has_tree || app->force_full_reset ||
                              vp_len != 0U || rep->reload.mode > AM_RELOAD_MODE_AUTO_MIGRATED;
         rep->reload.was_full_reset = t->want_full_reset ? 1U : 0U;
-        if (live != NULL) *live = rep->reload;
         rc = am_turn_view_and_pipeline(app, st, true, out_patch, out_measure);
     } else {
         am_turn_rollback(app);
@@ -466,15 +455,17 @@ static int reload_inner(AmApp *app, const uint8_t *ambc, size_t len, const uint8
 static int reload_dispatch(AmApp *app, const uint8_t *ambc, size_t len, const uint8_t *vp, size_t vp_len,
                            uint32_t flags, const AmDevTape *tape, AmPatchEnvelope *out_patch,
                            AmMeasureEnvelope *out_measure, AmLiveReloadReport *live, AmTapeReplayReport *replay) {
+    AmTapeReplayReport rep = {.failed_turn_idx = -1};
     int rc = am_app_enter(app);
-    if (rc != AM_OK) return rc;
-    AmTapeReplayReport rep = {0U, -1, {0U, 0U, 0U, 0U}};
-    if (out_patch != NULL) am_memset(out_patch, 0, sizeof(*out_patch));
-    if (out_measure != NULL) am_memset(out_measure, 0, sizeof(*out_measure));
+    if (rc == AM_OK) {
+        if (out_patch != NULL) am_memset(out_patch, 0, sizeof(*out_patch));
+        if (out_measure != NULL) am_memset(out_measure, 0, sizeof(*out_measure));
+        rc = reload_inner(app, ambc, len, vp, vp_len, flags, tape, out_patch, out_measure, &rep);
+        if (rc < 0) am_memset(&rep.reload, 0, sizeof(rep.reload));
+        am_app_leave(app);
+    }
     if (live != NULL) *live = rep.reload;
-    rc = reload_inner(app, ambc, len, vp, vp_len, flags, tape, out_patch, out_measure, live, &rep);
     if (replay != NULL) *replay = rep;
-    am_app_leave(app);
     return rc;
 }
 
@@ -548,7 +539,7 @@ int am_dev_tape_replay_reload(AmApp *app, const AmDevTape *tape,
                               AmPatchEnvelope *out_patch,
                               AmMeasureEnvelope *out_measure,
                               AmTapeReplayReport *out_report) {
-    if (app == NULL || tape == NULL || !tape->has_ckpt) return AM_ERR_INVALID;
+    if (tape == NULL || !tape->has_ckpt) app = NULL; /* refused with an empty report */
     return reload_dispatch(app, ambc, len, NULL, 0U, flags & ~(RELOAD_INSETS | RELOAD_RESET_MISMATCH), tape,
                            out_patch, out_measure, NULL, out_report);
 }

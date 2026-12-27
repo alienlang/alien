@@ -11,7 +11,7 @@
     desc-unused-i59 desc-list-i59 desc-rec-v1 desc-rec-v2 desc-mut-adt-v2 desc-mut-adt-wide-v2 desc-adt-struct-v2
     build-v2-schema build-v3-migrating build-v1-trap-view
     build-theme-mod build-scalar-mod build-nested-mod build-wrap-mod build-adt-mod build-counter-mod build-rec-mod
-    build-ret-ambc
+    build-list-mod build-endless-mod build-ret-ambc
     snap-take snap-assert-unchanged snap-free check-struct-i59-str
     amdp-hdr-init! amdp-append-fn)
 
@@ -194,6 +194,42 @@
       (let ((f (bc/bc-fn b 0 4 0)))
         (if-some (n v) (bc/bc-ld! f 0 n) (bc/bc-nil! f 0))
         (bc/bc-ret! f 0))
+      (bc/bc-emit-update-id! (bc/bc-fn b 2 8 1))
+      (bc/bc-emit-box-view! (bc/bc-fn b 1 16 2) 100)
+      (let ((out (bc/bc-build b))) (bc/bc-free b) out)))
+
+  ;; Build a module whose State is a list of `n` i59, made by a loop. `extra` changes the schema but not the State, and
+  ;; `burn` makes init first compare a 64 KiB string with itself that many times, for 4,096 work units each.
+  (def build-list-mod ((n i64) (extra bool) (burn i64)) -> (pair int i64) (!io !ffi)
+    (let ((b (bc/bc-new)))
+      (bc/bc-desc-list! b (append (if extra (list 1 0 6 1 0 85 0 0) (list 0 0)) (list 4 2)))
+      (let ((f (bc/bc-fn b 0 12 0)))
+        (if (fx> burn 0)
+          (let ((s (fc/xalloc 65535)))
+            (ffi-memset s 97 65535)
+            (bc/bc-ldc! f 1 (bc/bc-str-raw b s 65535))
+            (bc/bc-mov! f 2 1)
+            (emit-times! f (bc/enc-abc 27 3 1 2) burn)
+            (fc/xfree s))
+          0)
+        (bc/bc-nil! f 0) (bc/bc-ld! f 1 n) (bc/bc-ld! f 4 1) (bc/bc-ld! f 6 0)
+        (bc/bc-mov! f 2 1) (bc/bc-mov! f 3 0) (bc/bc-cons! f 0 2)
+        (bc/bc-op3! f 7 1 1 4) (bc/bc-op3! f 17 5 1 6)
+        (bc/bc-emit! f (bc/enc-ad-s16 22 5 -6))
+        (bc/bc-ret! f 0))
+      (bc/bc-emit-update-id! (bc/bc-fn b 2 8 1))
+      (bc/bc-emit-box-view! (bc/bc-fn b 1 16 2) 100)
+      (let ((out (bc/bc-build b))) (bc/bc-free b) out)))
+
+  ;; Emit instruction word w `n` times.
+  (def- emit-times! ((f (pair int i64)) (w i64) (n i64)) -> i64 (!io !ffi)
+    (if (fx= n 0) 0 (progn (bc/bc-emit! f w) (emit-times! f w (fx- n 1)))))
+
+  ;; Build a module whose State is a vec of a struct that holds itself, which has no finite default. init() is empty.
+  (def build-endless-mod () -> (pair int i64) (!io !ffi)
+    (let ((b (bc/bc-new)))
+      (bc/bc-desc-list! b (list 1 0 6 1 0 84 1 0 1 0 97 8 0 0 5 8 0 0))
+      (let ((f (bc/bc-fn b 0 4 0))) (bc/bc-mkvec! f 0 1 0) (bc/bc-ret! f 0))
       (bc/bc-emit-update-id! (bc/bc-fn b 2 8 1))
       (bc/bc-emit-box-view! (bc/bc-fn b 1 16 2) 100)
       (let ((out (bc/bc-build b))) (bc/bc-free b) out)))

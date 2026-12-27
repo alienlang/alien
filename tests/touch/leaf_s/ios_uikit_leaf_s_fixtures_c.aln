@@ -1067,6 +1067,18 @@
            (out (s/index-of body write)))
       (and (fx>= guard 0) (fx>= out 0) (fx< guard out))))
 
+  ;; Each reload ends in reloadTail, which shows the error: the tail, its two callers, and the ways into the first.
+  (def- reload-hud-pinned ((m str)) -> bool
+    (and (s/contains m (cat "static int reloadTail(AMUIKitViewController *vc, int rc) {\n  if (rc == AM_OK) {\n"
+                            "    [vc clearDevErrorHud];\n    [vc dispatchCommittedEffects];\n"
+                            "  } else if (rc != AM_ERR_THREAD) {\n    [vc showDevErrorHud:"
+                            "[NSString stringWithFormat:@\"reload failed (rc=%d)\", rc]];\n  }\n  return rc;\n}"))
+         (s/contains m "  int rc = load();\n  [CATransaction commit];\n  return reloadTail(vc, rc);\n}")
+         (s/contains m "  return reloadBytes(self, d, ^{ return am_ios_host_hot_reload_diff(_alienHost, ")
+         (s/contains m "  return reloadBytes(self, d, ^{ return am_ios_host_hot_reload_live(_alienHost, ")
+         (s/contains m "  rc = [self hotReloadLiveWithBytecodeData:patched flags:flags];\n")
+         (s/contains m "  int rc = reloadTail(self, am_ios_host_tape_replay_reload(_alienHost, ")))
+
   ;; Pin the actual setter sites as well as the model: attach before begin and no shared rebind tail.
   (def- refresh-pinned ((m str)) -> bool
     (and (s/contains m "am_uikit_s_bind(ev, n.kind, hd, n->_ps, ev == AM_EV_REFRESH && n.refreshControl, gc);")
@@ -1115,6 +1127,7 @@
            (s/contains m "UIPanGestureRecognizer *pg = k == 3 ? (UIPanGestureRecognizer *)g : nil;")
            (s/contains m "CGFloat sc = k == 2 ? ((UIPinchGestureRecognizer *)g).scale : 1.0;")
            (s/contains m "AmTapeReplayReport rep = {.failed_turn_idx = -1};")
+           (reload-hud-pinned m)
            (s/contains m (cat "- (UIScrollView *)primaryScrollView {\n  AMUIKitNode *n;\n"
                               "  for (uint32_t i = 0; (n = node_map_next(&_nodes, &i));)\n"
                               "    if (n.kind == AM_VIEW_SCROLL_VIEW || n.kind == AM_VIEW_LAZY_LIST)\n"

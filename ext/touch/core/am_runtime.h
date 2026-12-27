@@ -853,7 +853,10 @@ typedef struct AmLiveReloadReport {
 } AmLiveReloadReport;
 
 /* Flagged hot reload dispatch used by the dev live-reload server. flags is
- * a bitmask of AM_RELOAD_FLAG_*; out_report is optional (may be NULL). */
+ * a bitmask of AM_RELOAD_FLAG_*; out_report is optional (may be NULL), all 0
+ * if this call fails. Only AM_RELOAD_FLAG_FORCE_RESET drops the State: a
+ * migration short of memory, work or levels returns AM_ERR_OOM, AM_ERR_FUEL
+ * or AM_ERR_STATE_TOO_LARGE and leaves the app as it was. */
 int am_app_hot_reload_live(AmApp *app, const uint8_t *ambc, size_t len,
                            const uint8_t *opt_viewport_amev, size_t opt_vp_len,
                            uint32_t flags,
@@ -884,8 +887,8 @@ typedef struct AmDevTape {
 
 typedef struct AmTapeReplayReport {
     uint32_t turns_replayed;
-    int32_t  failed_turn_idx; /* -1 iff every recorded turn applied cleanly */
-    AmLiveReloadReport reload;
+    int32_t  failed_turn_idx; /* -1 if no recorded turn failed */
+    AmLiveReloadReport reload; /* all 0 if the call fails */
 } AmTapeReplayReport;
 
 void am_dev_tape_init(AmDevTape *tape);

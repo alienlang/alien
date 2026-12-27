@@ -688,7 +688,164 @@
       (fc/check-eq! (fc/val-to-i59 (fc/rd-u64 th 32)) 0 "s6 th2 0")
       (chk-wrap-themes ctx iv (fx+ i 1) in))))
 
-;; Suite 6 part B: (vec Theme) + OOM fallback + ADT + iOS live + Wave 3 / UI_V1 paired insets.
+;; An AUTO_MIGRATE reload that cannot carry the State over, live or by tape (0 for live), with at most cap bytes of frame
+;; (0 for all of it): it answers want-rc with an empty report, runs no turn of the tape, and keeps the running code,
+;; State and tree. The frame and the staged arenas are empty at once, since a later turn would empty them anyway.
+(def- refused ((app int) (tape int) (m (pair int i64)) (cap i64) (want-rc i64) (msg str)) -> i64 (!io !ffi)
+  (let* ((pe (fc/xalloc 72)) (me (fc/xalloc 32)) (rep (fc/xalloc 24)) (s (dm/snap-take app)) (full (fc/c-app-get app 36)))
+    (ffi-memset rep 165 24)
+    (if (fx= cap 0) 0 (progn (fc/c-app-set app 4 cap) 0))
+    (let ((rc (if (= tape 0) (c-reload-live app (car m) (cdr m) 0 0 3 pe me (fc/ptr-add rep 8))
+                (c-tape-replay app tape (car m) (cdr m) 3 pe me rep))))
+      (fc/c-app-set app 4 full)
+      (fc/check-eq! rc want-rc (cat msg " rc")))
+    (fc/check-eq! (abi-field "AmApp" "frame.used" app) 0 (cat msg " frame given back"))
+    (fc/check-eq! (if (fx= (fc/c-app-get app 8) 0) (abi-field "AmApp" "nursery[1].used" app)
+                    (abi-field "AmApp" "nursery[0].used" app)) 0 (cat msg " staged nursery given back"))
+    (fc/check-eq! (if (fx= (fc/c-app-get app 7) 0) (abi-field "AmApp" "code[1].str_arena.used" app)
+                    (abi-field "AmApp" "code[0].str_arena.used" app)) 0 (cat msg " staged strings given back"))
+    (if (= tape 0) nil
+      (progn (fc/require! (= (c-tape-get tape 3) 1) (cat msg " has a turn to run"))
+             (fc/check-eq! (fc/rd-u32 rep 0) 0 (cat msg " turns run"))
+             (fc/check-eq! (fc/rd-i32 rep 4) -1 (cat msg " failed turn"))))
+    (empty-report (fc/ptr-add rep 8) msg)
+    (fc/check! (= (fc/rd-u64 pe 0) 0) (cat msg " no patch"))
+    (dm/snap-assert-unchanged app s) (dm/snap-free s)
+    (fc/xfree rep) (fc/xfree me) (fc/xfree pe)
+    0))
+
+;; All four words of the AmLiveReloadReport at rep are 0, as after every failed reload.
+(def- empty-report ((rep int) (msg str)) -> i64 (!io !ffi)
+  (fc/check-eq! (fc/rd-u32 rep 0) 0 (cat msg " report mode"))
+  (fc/check-eq! (fc/rd-u32 rep 4) 0 (cat msg " report preserved"))
+  (fc/check-eq! (fc/rd-u32 rep 8) 0 (cat msg " report defaulted"))
+  (fc/check-eq! (fc/rd-u32 rep 12) 0 (cat msg " report full reset"))
+  0)
+
+;; A reload refused before it starts, on a report that still holds an earlier one: rc is want-rc and the report is empty,
+;; for a live reload (tape -1) and for a replay of tape.
+(def- refused-at-entry ((app int) (tape int) (m (pair int i64)) (want-rc i64) (msg str)) -> i64 (!io !ffi)
+  (let* ((pe (fc/xalloc 72)) (me (fc/xalloc 32)) (rep (fc/xalloc 24)) (live (= tape -1)))
+    (seed-words! rep (list 5 6 1 2 3 4) 0)
+    (fc/check-eq! (if live (c-reload-live app (car m) (cdr m) 0 0 3 pe me (fc/ptr-add rep 8))
+                    (c-tape-replay app tape (car m) (cdr m) 3 pe me rep)) want-rc (cat msg " rc"))
+    (if live nil
+      (progn (fc/check-eq! (fc/rd-u32 rep 0) 0 (cat msg " turns run"))
+             (fc/check-eq! (fc/rd-i32 rep 4) -1 (cat msg " failed turn"))))
+    (empty-report (fc/ptr-add rep 8) msg)
+    (fc/check-eq! (if live (c-reload-live app (car m) (cdr m) 0 0 3 pe me 0)
+                    (c-tape-replay app tape (car m) (cdr m) 3 pe me 0)) want-rc (cat msg " rc without a report"))
+    (fc/xfree rep) (fc/xfree me) (fc/xfree pe)
+    0))
+(def- seed-words! ((p int) (ws (list i64)) (i i64)) -> i64 !ffi
+  (if (null ws) 0 (progn (fc/wr-u32! p (fx* 4 i) (car ws)) (seed-words! p (cdr ws) (fx+ i 1)))))
+
+;; No app, an app that is busy, one of another thread and one without code, live and by tape; then no tape, and a tape
+;; without a checkpoint. None of it changes the app, and the same replay works afterwards.
+(def- test-suite-7-entry () -> i64 (!io !ffi)
+  (let* ((old (dm/build-counter-mod 1 0)) (new (dm/build-counter-mod 2 0)) (app (fc/c-am-create 0)) (bare (fc/c-am-create 0))
+         (empty (fc/c-calloc 1 (c-tape-sizeof))))
+    (fc/require! (fx= (fc/c-am-load-bc app (car old) (cdr old)) 0) "s7 entry base")
+    (dr/mount-viewport app)
+    (let* ((tape (one-turn-tape app)) (s (dm/snap-take app)) (tid (abi-field "AmApp" "owner_tid" app)))
+      (refused-at-entry 0 -1 new -1 "s7 live without an app")
+      (refused-at-entry 0 tape new -1 "s7 tape without an app")
+      (abi-set "AmApp" "busy" app 1)
+      (refused-at-entry app -1 new -21 "s7 live on a busy app")
+      (refused-at-entry app tape new -21 "s7 tape on a busy app")
+      (abi-set "AmApp" "busy" app 0)
+      (abi-set "AmApp" "owner_tid" app (+ tid 1))
+      (refused-at-entry app -1 new -20 "s7 live on another thread")
+      (refused-at-entry app tape new -20 "s7 tape on another thread")
+      (abi-set "AmApp" "owner_tid" app tid)
+      (refused-at-entry bare -1 new -1 "s7 live without code")
+      (refused-at-entry bare tape new -1 "s7 tape without code")
+      (c-tape-init empty)
+      (refused-at-entry app 0 new -1 "s7 without a tape")
+      (refused-at-entry app empty new -1 "s7 tape without a checkpoint")
+      (fc/c-memcpy empty tape (c-tape-sizeof))
+      (abi-set "AmDevTape" "has_ckpt" empty 0)
+      (refused-at-entry app empty new -1 "s7 tape whose checkpoint does not count")
+      (dm/snap-assert-unchanged app s) (dm/snap-free s)
+      (let ((pe (fc/xalloc 72)) (me (fc/xalloc 32)) (rep (fc/xalloc 24)))
+        (fc/check-eq! (dr/drive-measures app (c-tape-replay app tape (car new) (cdr new) 3 pe me rep) pe me) 2 "s7 entry then replays")
+        (fc/check-eq! (fc/rd-u32 rep 0) 1 "s7 entry then runs the turn")
+        (fc/xfree rep) (fc/xfree me) (fc/xfree pe))
+      (fc/xfree tape))
+    (fc/xfree empty) (fc/c-am-destroy bare) (fc/c-am-destroy app) (fc/xfree (car new)) (fc/xfree (car old))
+    (print "[PASS] Suite 7: a reload refused at entry empties an old report")
+    0))
+
+;; A new tape with the committed State of app and one recorded turn.
+(def- one-turn-tape ((app int)) -> int (!io !ffi)
+  (let ((tape (fc/c-calloc 1 (c-tape-sizeof))) (ev (fc/ev-new 256)))
+    (fc/require! (not (= tape 0)) "tape alloc")
+    (c-tape-init tape)
+    (fc/require! (fx= (c-tape-ckpt tape app) 0) "tape checkpoint")
+    (record-taps tape app ev 0 1)
+    (fc/ev-free ev)
+    tape))
+
+;; Replay the one-turn tape into m, which has room now: the turn runs and the State migrates.
+(def- replay-migrates ((app int) (tape int) (m (pair int i64)) (msg str)) -> i64 (!io !ffi)
+  (let ((pe (fc/xalloc 72)) (me (fc/xalloc 32)) (rep (fc/xalloc 24)))
+    (fc/check-eq! (dr/drive-measures app (c-tape-replay app tape (car m) (cdr m) 3 pe me rep) pe me) 2 (cat msg " rc"))
+    (fc/check-eq! (fc/rd-u32 rep 0) 1 (cat msg " turns run"))
+    (fc/check-eq! (fc/rd-u32 rep 8) 1 (cat msg " report mode"))
+    (fc/require! (fx= (fc/c-am-commit app (fc/rd-u64 pe 0)) 0) (cat msg " commit"))
+    (fc/xfree rep) (fc/xfree me) (fc/xfree pe)
+    0))
+
+;; Length of the list at v.
+(def- list-len ((ctx int) (v int) (n i64)) -> i64 !ffi
+  (let ((o (fc/c-val-obj ctx v 6))) (if (= o 0) n (list-len ctx (fc/rd-u64 o 16) (fx+ n 1)))))
+
+;; A migration that runs short, on a list of 2,000 i59 with a small view: of frame memory, and of work although init of
+;; the new code alone stays within the budget. A reset would succeed both times, so only the flag that asks for it may do
+;; it.
+(def- test-suite-6-shortages () -> i64 (!io !ffi)
+  (let* ((old (dm/build-list-mod 2000 nil 0)) (new (dm/build-list-mod 1 t 0)) (slow (dm/build-list-mod 1 t 242))
+         (app (fc/c-am-create 0)) (rep (fc/xalloc 16)))
+    (fc/require! (fx= (fc/c-am-load-bc app (car old) (cdr old)) 0) "s6 short base")
+    (dr/mount-viewport app)
+    (let ((tape (one-turn-tape app)))
+      (refused app 0 new 65536 -7 "s6 short of memory")
+      (refused app tape new 65536 -7 "s6 tape short of memory")
+      (refused app 0 slow 0 -5 "s6 short of work")
+      (refused app tape slow 0 -5 "s6 tape short of work")
+      (fc/xfree tape))
+    (fc/check-eq! (list-len (fc/c-app-ptr app 3) (fc/c-app-u64 app 0) 0) 2000 "s6 short keeps 2,000 elements")
+    (live-reload-and-commit app (car new) (cdr new) 3 rep 0)
+    (fc/check-eq! (fc/rd-u32 rep 0) 1 "s6 short then migrates")
+    (fc/check-eq! (list-len (fc/c-app-ptr app 3) (fc/c-app-u64 app 0) 0) 2000 "s6 short migrates 2,000 elements")
+    (live-reload-and-commit app (car old) (cdr old) 3 rep 0)
+    (live-reload-and-commit app (car slow) (cdr slow) 7 rep 0)
+    (fc/check-eq! (fc/rd-u32 rep 0) 3 "s6 short resets when asked")
+    (fc/check-eq! (list-len (fc/c-app-ptr app 3) (fc/c-app-u64 app 0) 0) 1 "s6 short reset state")
+    (fc/c-am-destroy app)
+    (test-s6-levels rep)
+    (fc/xfree rep) (fc/xfree (car slow)) (fc/xfree (car new)) (fc/xfree (car old))
+    (print "[PASS] Suite 6: AUTO_MIGRATE short of memory, work or levels keeps code and State")
+    0))
+
+;; The same for the 64 levels of the migration's own stack: the i59 in a one-element vec becomes a type that holds
+;; itself, whose default never ends, while init of the new code gives an empty vec.
+(def- test-s6-levels ((rep int)) -> i64 (!io !ffi)
+  (let* ((old (dm/build-nested-mod 1 5 nil)) (endless (dm/build-endless-mod)) (app (fc/c-am-create 0)))
+    (fc/require! (fx= (fc/c-am-load-bc app (car old) (cdr old)) 0) "s6 levels base")
+    (dr/mount-viewport app)
+    (let ((tape (one-turn-tape app)))
+      (refused app 0 endless 0 -9 "s6 short of levels")
+      (refused app tape endless 0 -9 "s6 tape short of levels")
+      (fc/xfree tape))
+    (fc/check-eq! (nested-i59 (fc/c-app-ptr app 3) (fc/c-app-u64 app 0) 1) 5 "s6 levels state")
+    (live-reload-and-commit app (car endless) (cdr endless) 7 rep 0)
+    (fc/check-eq! (fc/rd-u32 rep 0) 3 "s6 levels resets when asked")
+    (fc/c-am-destroy app)
+    (fc/xfree (car endless)) (fc/xfree (car old))
+    0))
+
+;; Suite 6 part B: (vec Theme) + refused OOM + ADT + iOS live + Wave 3 / UI_V1 paired insets.
 (def- test-suite-6-part-b () -> i64 (!io !ffi)
   (let* ((pe (fc/xalloc 72)) (me (fc/xalloc 32)) (rep (fc/xalloc 16))
          (w2 (dm/build-wrap-mod nil)) (w3 (dm/build-wrap-mod t))
@@ -709,14 +866,9 @@
     (let ((a4 (fc/c-am-create 0)))
       (fc/require! (and (not (= a4 0)) (fx= (fc/c-am-load-bc a4 (car w2) (cdr w2)) 0)) "s6 a4")
       (dr/mount-viewport a4)
-      (let ((ocap (fc/c-app-get a4 36)))
-        (fc/c-app-set a4 4 1024)
-        (let ((rc (dr/drive-measures a4 (c-reload-live a4 (car w3) (cdr w3) 0 0 3 pe me rep) pe me)))
-          (fc/c-app-set a4 4 ocap)
-          (fc/check-eq! rc 2 "s6 oom fallback rc")
-          (fc/check-eq! (fc/rd-u32 rep 0) 3 "s6 oom reset mode")
-          (fc/check-eq! (fc/rd-u32 rep 12) 1 "s6 oom full_reset")
-          (fc/require! (fx= (fc/c-am-commit a4 (fc/rd-u64 pe 0)) 0) "s6 oom commit")))
+      (refused a4 0 w3 1024 -7 "s6 oom")
+      (live-reload-and-commit a4 (car w3) (cdr w3) 3 rep 0)
+      (fc/check-eq! (fc/rd-u32 rep 0) 1 "s6 oom then migrates")
       (fc/c-am-destroy a4))
     (fc/xfree (car w3)) (fc/xfree (car w2))
     (let ((aa (dm/build-adt-mod (dm/desc-adt-st-a) 2))
@@ -795,14 +947,17 @@
     0))
 
 ;; AUTO_MIGRATE live reload of app from its i59 5 to module m with the frame arena capped at cap bytes (0 = whole
-;; frame). Checks the return code and all four report words, then that a failed reload left the State alone.
-(def- s6-frame-step ((app int) (m (pair int i64)) (cap i64) (want-rc i64) (want (vec i64)) (msg str)) -> i64 (!io !ffi)
-  (let* ((pe (fc/xalloc 72)) (me (fc/xalloc 32)) (rep (fc/xalloc 16)) (full (fc/c-app-get app 36)))
+;; frame). Checks the return code, that the migrated State reached the GC (gcs = 1) or not (0), and the report, which is
+;; empty after a failure. A failed reload leaves the State alone.
+(def- s6-frame-step ((app int) (m (pair int i64)) (cap i64) (want-rc i64) (gcs i64) (want (vec i64)) (msg str))
+  -> i64 (!io !ffi)
+  (let* ((pe (fc/xalloc 72)) (me (fc/xalloc 32)) (rep (fc/xalloc 16)) (full (fc/c-app-get app 36)) (g0 (fc/c-app-get app 32)))
     (fc/check-eq! (fc/val-to-i59 (fc/c-app-u64 app 0)) 5 (cat msg " state before"))
     (if (fx= cap 0) 0 (progn (fc/c-app-set app 4 cap) 0))
     (let ((rc (dr/drive-measures app (c-reload-live app (car m) (cdr m) 0 0 3 pe me rep) pe me)))
       (fc/c-app-set app 4 full)
       (fc/check-eq! rc want-rc (cat msg " rc"))
+      (fc/check-eq! (fx- (fc/c-app-get app 32) g0) gcs (cat msg " migrated"))
       (fc/check-eq! (fc/rd-u32 rep 0) (at want 0) (cat msg " mode"))
       (fc/check-eq! (fc/rd-u32 rep 4) (at want 1) (cat msg " preserved"))
       (fc/check-eq! (fc/rd-u32 rep 8) (at want 2) (cat msg " defaulted"))
@@ -814,18 +969,19 @@
 
 ;; A schema without named types needs no default heights, so migrating to it allocates nothing. The frame is empty when
 ;; a turn begins and an i59 State decodes to one 24-byte object (8 B header, tag and count, one field), so a 24-byte
-;; frame must migrate and 16 bytes must fall back to init(). The view then runs out of frame either way (-7), after
-;; the report is final. One more 8-byte allocation would turn the 24-byte rows into a reset.
+;; frame must migrate and 16 bytes must not. Both answer -7, because the view then runs out of frame, but only a migrated
+;; State goes through the GC. One more 8-byte allocation would stop the 24-byte rows before it.
 (def- test-suite-6-exact-frame () -> i64 (!io !ffi)
   (let* ((old (dm/build-scalar-mod (dm/desc-unused-i59) 5)) (same (dm/build-scalar-mod (dr/desc-v1-i59) 9))
          (other (dm/build-scalar-mod (dm/desc-list-i59) nil)) (app (fc/c-am-create 0)))
     (fc/require! (and (not (= app 0)) (fx= (fc/c-am-load-bc app (car old) (cdr old)) 0)) "s6 frame base")
     (dr/mount-viewport app)
-    (s6-frame-step app same 16 -7 (vec 3 0 0 1) "s6 frame 16")
-    (s6-frame-step app same 24 -7 (vec 1 1 0 0) "s6 frame 24 preserved")
-    (s6-frame-step app other 24 -7 (vec 1 0 1 0) "s6 frame 24 defaulted")
-    (s6-frame-step app same 0 2 (vec 1 1 0 0) "s6 frame full")
+    (s6-frame-step app same 16 -7 0 (vec 0 0 0 0) "s6 frame 16")
+    (s6-frame-step app same 24 -7 1 (vec 0 0 0 0) "s6 frame 24 preserved")
+    (s6-frame-step app other 24 -7 1 (vec 0 0 0 0) "s6 frame 24 defaulted")
+    (s6-frame-step app same 0 2 1 (vec 1 1 0 0) "s6 frame full preserved")
     (fc/check-eq! (fc/val-to-i59 (fc/c-app-u64 app 0)) 5 "s6 frame migrated state")
+    (s6-frame-step app other 0 2 1 (vec 1 0 1 0) "s6 frame full defaulted")
     (fc/c-am-destroy app)
     (fc/xfree (car other)) (fc/xfree (car same)) (fc/xfree (car old))
     (print "[PASS] Suite 6: AUTO_MIGRATE to a schema without named types in an exact 24-byte frame")
@@ -871,10 +1027,11 @@
     (s6-struct-step app (dm/desc-theme-ty) 2 (vec 999 888 0) t "initfg" 5 3 99 0 1 (vec 999 0 0) 4)
     (fc/c-am-destroy app) (fc/xfree (car base))
     (test-suite-6-part-b)
+    (test-suite-6-shortages)
     (test-suite-6-exact-frame)
     (test-suite-6-deep 40)
     (test-suite-6-deep 63)
-    (print "[PASS] Suite 6: hot_reload_live + AUTO_MIGRATE (add/remove/reorder/type/vec/ADT/iOS/OOM-fallback/UI_V1-insets)")
+    (print "[PASS] Suite 6: hot_reload_live + AUTO_MIGRATE (add/remove/reorder/type/vec/ADT/iOS/OOM/UI_V1-insets)")
     0))
 
 ;; Assert wfc i59 fields of struct e0 are all 0.
@@ -951,6 +1108,7 @@
     (let ((s3 (dm/snap-take app)))
       (fc/check-eq! (c-tape-replay app tp3 (car huge) (cdr huge) 1 pe me rep) -5 "s7 huge fuel")
       (fc/check-eq! (abi-field "AmTapeReplayReport" "failed_turn_idx" rep) 0 "s7 fail turn 0")
+      (empty-report (abi-field "AmTapeReplayReport" "reload" rep) "s7 huge fuel")
       (dm/snap-assert-unchanged app s3)
       (dm/snap-free s3))
     (fc/xfree rep) (fc/xfree me) (fc/xfree pe) (fc/ev-free ev)
@@ -1016,19 +1174,15 @@
         (dm/amdp-hdr-init! amdp badb lb badb lb 0)
         (fc/check-eq! (c-apply-delta badb lb amdp 84 out (fx+ lb 256) olp) -22 "s7 inv fn_table"))
       (fc/xfree olp) (fc/xfree amdp) (fc/xfree out) (fc/xfree badb))
-    ;; (g) & (h) Tape AUTO_MIGRATE OOM fallback + corrupt/truncated checkpoint
+    ;; (g) & (h) Tape AUTO_MIGRATE OOM + corrupt/truncated checkpoint
     (let ((w2 (dm/build-wrap-mod nil)) (w3 (dm/build-wrap-mod t)) (tpw (fc/c-calloc 1 tsz)))
       (let ((at (fc/c-am-create 0)))
         (fc/require! (and (not (= at 0)) (fx= (fc/c-am-load-bc at (car w2) (cdr w2)) 0)) "s7 at")
-        (dr/mount-viewport at) (c-tape-init tpw) (fc/require! (fx= (c-tape-ckpt tpw at) 0) "s7 tpw ckpt")
-        (let ((oc (fc/c-app-get at 36)))
-          (fc/c-app-set at 4 1024)
-          (let ((rc (dr/drive-measures at (c-tape-replay at tpw (car w3) (cdr w3) 3 pe me rep) pe me)))
-            (fc/c-app-set at 4 oc)
-            (fc/check-eq! rc 2 "s7 tpw oom rc")
-            (fc/check-eq! (fc/rd-u32 rep 8) 3 "s7 tpw reset")
-            (fc/check-eq! (fc/rd-u32 rep 20) 1 "s7 tpw fr")
-            (fc/require! (fx= (fc/c-am-commit at (fc/rd-u64 pe 0)) 0) "s7 tpw commit")))
+        (dr/mount-viewport at)
+        (let ((one (one-turn-tape at)))
+          (refused at one w3 1024 -7 "s7 tape oom")
+          (replay-migrates at one w3 "s7 tape retry")
+          (fc/xfree one))
         (fc/c-am-destroy at))
       (let ((at2 (fc/c-am-create 0)))
         (fc/require! (and (not (= at2 0)) (fx= (fc/c-am-load-bc at2 (car w2) (cdr w2)) 0)) "s7 at2")
@@ -1042,9 +1196,10 @@
         (fc/c-am-destroy at2))
       (fc/xfree tpw) (fc/xfree (car w3)) (fc/xfree (car w2)))
     (test-s7-rec-and-budget)
+    (test-suite-7-entry)
     (fc/xfree rep) (fc/xfree me) (fc/xfree pe) (fc/ev-free ev)
     (fc/xfree tp2) (fc/xfree tape) (fc/xfree (car trapm)) (fc/xfree (car tgt)) (fc/xfree (car base))
-    (print "[PASS] Suite 7: AmDevTape checkpoint + record 10/64 events + replay + trap rollback + OOM fallback + per-turn budget")
+    (print "[PASS] Suite 7: AmDevTape checkpoint + record 10/64 events + replay + trap rollback + refused OOM + per-turn budget")
     0))
 
 ;; CLI entrypoint running all 7 DEV suites.
