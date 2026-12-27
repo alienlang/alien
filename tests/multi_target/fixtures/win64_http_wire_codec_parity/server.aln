@@ -1,0 +1,222 @@
+;;; Sealed cookies, form tokens, policies, compressed bodies, static files and redirects for
+;;; win64_http_wire_codec_parity_test.aln. Times, nonces and random draws are arguments, so that every run is the same.
+
+(import deflate :as df)
+(import web.auth :as auth)
+(import web.cache_http :as cache)
+(import web.client_core :as client)
+(import web.compress_req :as dec)
+(import web.mw :as mw)
+(import web.static_bundle :as files)
+(import web.types :as wt)
+(import result :as res)
+(import wire_show :as w)
+
+;; ---- Requests ----
+
+;; A request with the given fields and body.
+(def- request ((method str) (path str) (fields (list (pair str str))) (body str)) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) method path "" "a.test" fields #() (if (equal body "") (wt/ReqEmpty) (wt/ReqBytes body)) "" "" 0 ""))
+
+;; Second 1000 of the clock, without a user.
+(def- env () -> wt/ReqEnv (wt/make-reqenv 1000 1000000 "bm9uY2Utbm9uY2Utbm9uY2U" nil "" ""))
+
+;; Keys of 32 bytes.
+(def- secret () -> str "0123456789abcdef0123456789abcdef")
+(def- other-secret () -> str "fedcba9876543210fedcba9876543210")
+
+;; ---- Cookies and tokens ----
+
+;; Set-Cookie fields with every SameSite value, and those that must be refused.
+(def- sealed ((name str) (tls bool) (age i64) (same-site str) (payload str)) -> str
+  (w/show (mw/cookie-seal (mw/make-cookiecfg name "k1" (map "k1" (secret)) "a.test" tls age same-site) "nonce-12byte" payload
+                          1000)))
+
+;; Value of a Set-Cookie field: the text between the first equals sign and the first semicolon.
+(def- cookie-value ((field str)) -> str (sub field (fx+ (string-find field "=" 0) 1) (string-find field ";" 0)))
+
+;; A cookie sealed at second 1000 for 60 seconds, opened in time, late, by another host, with a rotated key, and damaged.
+(def- cookies () -> str
+  (let* ((keys (map "k1" (secret) "k2" (other-secret))) (cfg (mw/make-cookiecfg "sid" "k1" keys "a.test" t 60 "Lax"))
+         (field (w/must (mw/cookie-seal cfg "nonce-12byte" "user=7" 1000))) (value (cookie-value field))
+         (open (lambda ((c mw/CookieCfg) (now i64) (v str)) -> str (w/show (mw/cookie-open-with-exp c v now))))
+         (req (request "GET" "/" (list (cons "cookie" (cat "a=1; __Host-sid=" value)) (cons "cookie" "a=2; b=\"3\"")) "")))
+    (cat (w/line "set cookie" field)
+         (w/check "cookie attributes" (sub field (string-find field ";" 0) (len field))
+           "; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=60")
+         (w/check "cookie in time" (mw/cookie-open-with-exp cfg value 1059) (res/Ok (cons 1060 "user=7")))
+         (w/note "cookie late" (funcall open cfg 1060 value))
+         (w/note "cookie of another host" (funcall open (mw/make-cookiecfg "sid" "k1" keys "b.test" t 60 "Lax") 1001 value))
+         (w/note "cookie after a new key" (funcall open (mw/make-cookiecfg "sid" "k2" keys "a.test" t 60 "Lax") 1001 value))
+         (w/note "cookie without its key" (funcall open (mw/make-cookiecfg "sid" "k2" (map "k2" (other-secret)) "a.test" t 60 "Lax")
+                                                   1001 value))
+         (w/check "cookie of a request" (list (mw/req-cookie-get req "__Host-sid") (mw/req-cookie-get req "b")
+                                              (mw/req-cookie-get req "c"))
+           (list value "\"3\"" nil))
+         (w/line "cookie sent twice" (mw/req-cookie-get-unique req "a"))
+         (w/note "cookie SameSite=Strict" (sealed "sid" t 5 "Strict" "x"))
+         (w/note "cookie SameSite=None" (sealed "sid" t 5 "None" "x"))
+         (w/note "plain cookie SameSite=None" (sealed "sid" nil 5 "None" "x"))
+         (w/note "cookie SameSite=lax" (sealed "sid" t 5 "lax" "x"))
+         (w/note "cookie name with a semicolon" (sealed "s;d" t 5 "Lax" "x"))
+         (w/note "cookie for no time" (sealed "sid" t 0 "Lax" "x"))
+         (w/edits "sealed cookie" value (lambda ((s str)) -> str (funcall open cfg 1001 s))))))
+
+;; Form tokens of both kinds, code challenges and forms. The challenge is the example of RFC 7636 Appendix B.
+(def- tokens () -> str
+  (let ((plain (w/must (auth/csrf-token-make (secret) "session" "0123456789abcdef")))
+        (masked (w/must (mw/csrf-make-token (secret) "session" (other-secret)))))
+    (cat (w/line "form tokens" (list plain masked))
+         (w/check "form token checks" (list (auth/csrf-verify (secret) "session" plain plain)
+                                            (auth/csrf-verify (secret) "other" plain plain)
+                                            (auth/csrf-verify (secret) "session" plain (cat plain "A"))
+                                            (mw/csrf-verify-token (secret) "session" masked)
+                                            (mw/csrf-verify-token (secret) "other" masked))
+           (list t nil nil t nil))
+         (w/edits "form token" plain (lambda ((s str)) -> str (str (auth/csrf-verify (secret) "session" s s))))
+         (w/edits "masked form token" masked (lambda ((s str)) -> str (str (mw/csrf-verify-token (secret) "session" s))))
+         (w/check "code challenge" (auth/pkce-code-challenge-s256 "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+           (res/Ok "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"))
+         (w/check "form body" (mw/web-parse-form "a=x+y&b=%26%0d%0A&c=" nil) (res/Ok (map "a" "x y" "b" "&\r\n" "c" "")))
+         (w/edits "form body" "a=1&b=%41+c" (lambda ((s str)) -> str (w/show (mw/web-parse-form-unique s nil)))))))
+
+;; Requests at the given milliseconds against one bucket of tokens.
+(def- bucket ((l auth/RateLimiter) (times (list i64))) -> (list any)
+  (if (null times)
+    nil
+    (let ((r (auth/rate-limiter-check l "k" (car times) 1)))
+      (cons
+        (list (auth/ratelimitres-allowed r) (auth/ratelimitres-remaining r) (auth/ratelimitres-retry-after-ms r))
+        (bucket (auth/ratelimitres-limiter r) (cdr times))))))
+
+;; ---- Policies ----
+
+;; Answer of a server that allows one origin, behind the security fields.
+(def- answered ((method str) (fields (list (pair str str)))) -> wt/WebResp
+  (let* ((cfg (w/must (mw/cors-cfg-build (list "https://a.test") "GET, PUT" "x-trace" t 60)))
+         (page (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ok"))))
+    (mw/apply-security-headers (funcall (funcall (mw/mw-cors cfg) page) (request method "/" fields "") (env)) (env) t)))
+
+;; Two tokens and one more each second: two pass, the third waits a second, and half a second is not enough for a fourth.
+(def- policies () -> str
+  (cat (w/check "bucket" (bucket (w/must (auth/rate-limiter-new (auth/make-ratelimitcfg 2 1 4))) (list 0 0 0 1000 1500))
+         (list (list t 1 0) (list t 0 0) (list nil 0 1000) (list t 0 0) (list nil 0 500)))
+       (w/line "cors" (answered "GET" (list (cons "origin" "https://a.test"))))
+       (w/line "cors other origin" (answered "GET" (list (cons "origin" "https://b.test"))))
+       (w/line "cors preflight" (answered "OPTIONS"
+                                          (list (cons "origin" "https://a.test") (cons "access-control-request-method" "PUT"))))
+       (w/line "cors for all with credentials" (res/err-p (mw/cors-cfg-build (list "*") "GET" "x" t 0)))
+       (w/line "content policy" (list (mw/csp-policy-str-opt "" (mw/default-csp-cfg))
+                                      (mw/csp-policy-str-opt "" (mw/wasm-csp-cfg 8080))))))
+
+;; ---- Bodies and files ----
+
+;; Outcome of decoding a compressed request body.
+(def- decode-body ((plan dec/ReqDecodePlan) (coding str) (body str)) -> str
+  (match (dec/req-decode plan (request "POST" "/" (list (cons "content-encoding" coding)) body))
+    ((dec/ReqDecodePass _) "passed")
+    ((dec/ReqDecoded r) (w/show (list (wt/webreq-body r) (wt/webreq-headers r))))
+    ((dec/ReqDecodeReject status _ msg) (cat "rejected " (str status) " " msg))))
+
+;; Append n zero bytes.
+(def- zeros! ((b !strbuf) (n i64)) -> !strbuf (if (fx<= n 0) b (zeros! (strbuf-push-byte! b 0) (fx- n 1))))
+
+;; Bodies in each coding, one that would grow too much, damaged ones, and a stored response.
+(def- bodies () -> str
+  (let* ((plan (w/must (dec/req-decode-cfg-validate (dec/req-decode-cfg-default))))
+         (text "{\"a\": \"aaaaaaaaaaaaaaaaaaaaaaaa\"}\r\n") (gz (df/gzip-compress text))
+         (resp (wt/resp-with-header (wt/resp-bytes 200 "text/plain" (w/unhex "000d0a1aff")) "x-a" "1"))
+         (kept (or (cache/resp-envelope-encode resp) (error "response not stored"))))
+    (cat (w/line "gzip bytes" (w/hex gz))
+         (w/note "gzip body" (decode-body plan "gzip" gz))
+         (w/note "deflate body" (decode-body plan "deflate" (df/zlib-compress text)))
+         (w/note "plain body" (decode-body plan "identity" text))
+         (w/note "unknown coding" (decode-body plan "lzma" text))
+         (w/note "body that grows too much" (decode-body plan "gzip"
+                                                         (df/gzip-compress (strbuf-to-str (zeros! (strbuf-new 200000) 200000)))))
+         (w/cuts "gzip body" gz (lambda ((s str)) -> str (decode-body plan "gzip" s)))
+         (w/edits "gzip body" gz (lambda ((s str)) -> str (decode-body plan "gzip" s)))
+         (w/line "stored response" (w/hex kept))
+         (w/check "stored response read" (cache/resp-envelope-decode kept) resp)
+         (w/edits "stored response" kept (lambda ((s str)) -> str (w/show (cache/resp-envelope-decode s)))))))
+
+;; Files of a small site.
+(def- site () -> files/StaticBundle
+  (let ((js (w/must (files/static-bundle-add-asset (files/static-bundle-new) "/srv" "/app.js" "let a = 1;\r\n" "\"v1\"" nil))))
+    (w/must (files/static-bundle-add-encoded js "/app.js" "gzip" "zipped"))))
+
+;; Answers for whole files, parts, matching tags, codings, and paths that leave the site, also in Windows spelling.
+(def- serve () -> str
+  (let* ((b (site))
+         (get-file (lambda ((method str) (path str) (fields (list (pair str str)))) -> str
+                     (w/show (files/static-bundle-serve b (request method path fields "") (env)))))
+         (add (lambda ((path str)) -> bool
+                (res/err-p (files/static-bundle-add-asset (files/static-bundle-new) "/srv" path "x" "\"v1\"" nil)))))
+    (cat (w/note "file" (funcall get-file "GET" "/app.js" nil))
+         (w/note "file head" (funcall get-file "HEAD" "/app.js" nil))
+         (w/note "file part" (funcall get-file "GET" "/app.js" (list (cons "range" "bytes=4-6"))))
+         (w/note "file beyond its end" (funcall get-file "GET" "/app.js" (list (cons "range" "bytes=99-"))))
+         (w/note "file unchanged" (funcall get-file "GET" "/app.js" (list (cons "if-none-match" "\"v1\""))))
+         (w/note "file in gzip" (funcall get-file "GET" "/app.js" (list (cons "accept-encoding" "br, gzip"))))
+         (w/note "file posted" (funcall get-file "POST" "/app.js" nil))
+         (w/check "paths refused" (list (funcall add "/../a.js") (funcall add "/a\\..\\b.js") (funcall add "a.js")
+                                        (funcall add "/a.js"))
+           (list t t t nil))
+         (w/edits "file path" "/app.js" (lambda ((s str)) -> str (funcall get-file "GET" s nil)))
+         (w/line "file types" (list (files/static-bundle-mime-for-path "/a/B.HTML") (files/static-bundle-mime-for-path "/a.wasm")
+                                    (files/static-bundle-mime-for-path "/a\\b.js") (files/static-bundle-mime-for-path "/noext"))))))
+
+;; ---- Outbound requests ----
+
+;; Next step after an answer with a status and a Location.
+(def- redirect ((plan client/ClientPlan) (hop client/ClientHopReq) (status i64) (location str)) -> client/RedirectStep
+  (client/client-redirect-next plan hop status (list (cons "Location" location))))
+
+;; Print a followed redirect and assert how it treats the method, body and credentials.
+(def- check-follow ((name str) (step client/RedirectStep) (method str) (body str) (credentialed bool)) -> str
+  (match step
+    ((client/RedirectFollow next)
+     (cat (w/check (cat name " request") (list (client/clienthopreq-method next) (client/clienthopreq-body next)
+                                               (client/clienthopreq-credentialed next))
+            (list method body credentialed))
+          (w/line name step)))
+    (_ (error (cat name " was not followed: " (w/show step))))))
+
+;; Admit one call to an origin each second, from second i on. Five failures open the breaker for 30 seconds, then one call tries
+;; again. Every call before second 40 fails.
+(def- breaker ((plan client/ClientPlan) (b client/Breaker) (i i64) (n i64)) -> str
+  (if (fx>= i n) ""
+    (let ((now (fx* i 1000)))
+      (match (client/breaker-admit plan b i now)
+        ((client/BrRejected wait next) (cat (w/line (cat "breaker " (str i)) (list "wait" wait)) (breaker plan next (fx+ i 1) n)))
+        ((client/BrAdmitted next gen probe)
+         (let ((after (client/breaker-record plan next gen i (if (fx< i 40) (client/BrFailure) (client/BrSuccess)) now)))
+           (cat (w/line (cat "breaker " (str i)) (list gen probe after)) (breaker plan after (fx+ i 1) n))))))))
+
+;; Redirects keep or drop the method, the body and the credentials, and never leave HTTPS. Retries wait longer each time.
+(def- outbound () -> str
+  (let* ((plan (w/must (client/client-cfg-validate (client/client-cfg-default)))) (half 576460752303423488)
+         (hop (w/must (client/client-req-validate plan
+                                                  (client/make-clientreq "POST" "https://a.test/x?y"
+                                                                         (list (cons "Authorization" "t") (cons "Accept" "a/b"))
+                                                                         "body" nil "s" nil))))
+         (retry (lambda ((method str) (out client/HopOutcome) (used i64)) -> str
+                  (w/show (client/client-retry-next plan method out used half 30000)))))
+    (cat (w/line "request" hop)
+         (check-follow "redirect 303" (redirect plan hop 303 "/z") "GET" "" t)
+         (check-follow "redirect 307" (redirect plan hop 307 "../z?q") "POST" "body" t)
+         (w/check "redirect to another host" (redirect plan hop 307 "https://b.test/")
+           (client/RedirectRefuse (client/ClientErrRedirect "unsafe-resend")))
+         (w/check "redirect to HTTP" (redirect plan hop 302 "http://a.test/")
+           (client/RedirectRefuse (client/ClientErrRedirect "downgrade")))
+         (check-follow "cross-origin redirect plan" (redirect plan hop 302 "https://127.0.0.1/") "GET" "" nil)
+         (w/check "no redirect" (redirect plan hop 200 "/z") (client/RedirectNone))
+         (w/edits "redirect" "https://b.test/a?b" (lambda ((s str)) -> str (w/show (redirect plan hop 302 s))))
+         (w/note "retry 503" (funcall retry "GET" (client/HopStatus 503 nil) 0))
+         (w/note "retry 503 again" (funcall retry "GET" (client/HopStatus 503 nil) 1))
+         (w/note "retry after 7" (funcall retry "GET" (client/HopStatus 429 7) 0))
+         (w/note "no third retry" (funcall retry "GET" (client/HopStatus 503 nil) 2))
+         (w/note "no retry of a POST" (funcall retry "POST" (client/HopErrConnect) 0))
+         (breaker plan (client/breaker-new) 0 80))))
+
+(def xa-cli-main () -> i64 (!io !exec) (w/finish (cat (cookies) (tokens) (policies) (bodies) (serve) (outbound))))

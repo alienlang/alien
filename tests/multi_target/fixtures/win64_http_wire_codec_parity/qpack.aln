@@ -1,0 +1,154 @@
+;;; QPACK tables, instructions and field sections, and HTTP/3 frames for win64_http_wire_codec_parity_test.aln.
+;;; The vectors are those of RFC 9204 Appendix B, and frames laid out as in RFC 9114 Section 7.
+
+(import acr_h3 :as h3)
+(import acr_h3_qpack :as qp)
+(import acr_huff :as huff)
+(import wire_show :as w)
+
+;; Headers as pairs.
+(type Pairs (list (pair str str)))
+
+;; Table of the decoder after some bytes of the encoder stream, which must be whole and valid.
+(def- fed ((t qp/QpackTable) (code str)) -> qp/QpackTable
+  (let ((r (qp/qpack-apply-encoder-stream t (w/unhex code))))
+    (if (and (fx= (qp/qpackstreamres-err r) 0) (equal (qp/qpackstreamres-rest r) "")) (qp/qpackstreamres-tbl r)
+      (error (cat "encoder stream refused: " code)))))
+
+;; Capacity, size, and counts of inserted and dropped entries.
+(def- state ((t qp/QpackTable)) -> (list i64)
+  (list (qp/qpacktable-cap t) (qp/qpacktable-size t) (qp/qpacktable-insert-count t) (qp/qpacktable-dropped-count t)
+        (qp/qpacktable-known-received t)))
+
+;; Live entries from index i on.
+(def- entries ((t qp/QpackTable) (i i64)) -> Pairs
+  (if (fx>= i (qp/qpacktable-insert-count t)) nil
+    (let ((e (qp/qpack-table-get-abs t i)))
+      (if (null e) (entries t (fx+ i 1)) (cons (cons (qp/qpackentry-name e) (qp/qpackentry-value e)) (entries t (fx+ i 1)))))))
+
+;; Status, fields, required insert count and error of a decoded section.
+(def- section ((t qp/QpackTable) (block str)) -> str
+  (let ((r (qp/qpack-decode-section-dyn t block)))
+    (w/show (list (qp/qpackdecres-status r) (qp/qpackdecres-fields r) (qp/qpackdecres-ric r) (qp/qpackdecres-err r)))))
+
+;; Fields of a section that must decode.
+(def- decoded ((t qp/QpackTable) (block str)) -> Pairs
+  (let ((r (qp/qpack-decode-section-dyn t block)))
+    (if (fx= (qp/qpackdecres-status r) 0) (qp/qpackdecres-fields r) (error (cat "section refused: " (w/hex block))))))
+
+;; Table, entries and error after damaged bytes of the encoder stream or the decoder stream.
+(def- stream ((r qp/QpackStreamRes)) -> str
+  (let ((t (qp/qpackstreamres-tbl r))) (w/show (list (state t) (entries t 0) (qp/qpackstreamres-rest r) (qp/qpackstreamres-err r)))))
+
+;; Entries that the example uses.
+(def- authority () -> (pair str str) (cons ":authority" "www.example.com"))
+(def- sample () -> (pair str str) (cons ":path" "/sample/path"))
+(def- custom () -> (pair str str) (cons "custom-key" "custom-value"))
+
+;; The exchange of RFC 9204 Appendix B: a literal, two inserts, one more, a duplicate, and an insert that evicts.
+(def- example () -> str
+  (let* ((t0 (qp/qpack-table-new 220 8)) (t2 (fed t0 "3fbd01c00f7777772e6578616d706c652e636f6dc10c2f73616d706c652f70617468"))
+         (t3 (fed t2 "4a637573746f6d2d6b65790c637573746f6d2d76616c7565")) (t4 (fed t3 "02"))
+         (t5 (fed t4 "810d637573746f6d2d76616c756532")) (s1 (w/unhex "0000510b2f696e6465782e68746d6c")) (s2 (w/unhex "03811011"))
+         (s4 (w/unhex "050080c181")) (code (w/unhex "3fbd01c00f7777772e6578616d706c652e636f6d4a637573746f6d2d6b65790161")))
+    (cat (w/check "B.1" (decoded t0 s1) (list (cons ":path" "/index.html")))
+         (w/check "B.2 table" (state t2) (list 220 106 2 0 0))
+         (w/check "B.2" (decoded t2 s2) (list (authority) (sample)))
+         (w/check "B.3 table" (state t3) (list 220 160 3 0 0))
+         (w/check "B.4 table" (state t4) (list 220 217 4 0 0))
+         (w/check "B.4" (decoded t4 s4) (list (authority) (cons ":path" "/") (custom)))
+         (w/check "B.5 table" (state t5) (list 220 215 5 1 0))
+         (w/check "B.5 entries" (entries t5 0) (list (sample) (custom) (authority) (cons "custom-key" "custom-value2")))
+         (w/note "blocked" (section t0 s2))
+         (w/note "evicted" (section t5 s2))
+         (w/cuts "literal section" s1 (lambda ((s str)) -> str (section t0 s)))
+         (w/edits "literal section" s1 (lambda ((s str)) -> str (section t0 s)))
+         (w/cuts "table section" s4 (lambda ((s str)) -> str (section t4 s)))
+         (w/edits "table section" s4 (lambda ((s str)) -> str (section t4 s)))
+         (w/cuts "encoder stream" code (lambda ((s str)) -> str (stream (qp/qpack-apply-encoder-stream t0 s))))
+         (w/edits "encoder stream" code (lambda ((s str)) -> str (stream (qp/qpack-apply-encoder-stream t0 s)))))))
+
+;; Instructions as in the example, built by the encoder.
+(def- instructions () -> str
+  (let ((ht (huff/acr-huff-rfc-table)))
+    (cat (w/check "set capacity" (w/hex (qp/qpack-enc-set-cap 220)) "3fbd01")
+         (w/check "insert with a static name" (w/hex (qp/qpack-enc-insert-name-ref t 0 "www.example.com" nil ht))
+           "c00f7777772e6578616d706c652e636f6d")
+         (w/check "insert with a literal name" (w/hex (qp/qpack-enc-insert-literal "custom-key" "custom-value" nil ht))
+           "4a637573746f6d2d6b65790c637573746f6d2d76616c7565")
+         (w/line "insert with Huffman text" (w/hex (qp/qpack-enc-insert-literal "custom-key" "custom-value" t ht)))
+         (w/check "duplicate" (w/hex (qp/qpack-enc-duplicate 2)) "02")
+         (w/check "acknowledge" (w/hex (qp/qpack-enc-section-ack 4)) "84")
+         (w/check "cancel" (w/hex (qp/qpack-enc-stream-cancel 8)) "48")
+         (w/check "increment" (w/hex (qp/qpack-enc-ic-inc 1)) "01")
+         (w/check "insert count on the wire" (list (qp/qpack-encode-ric 220 2) (qp/qpack-decode-ric 220 2 3)
+                                                   (qp/qpack-encode-ric 220 0) (qp/qpack-encode-ric 220 12))
+           (list 3 2 0 1)))))
+
+;; Encode header lists for streams 0, 4, ... with one table, give the instructions to a decoder, decode each section there,
+;; and acknowledge it.
+(def- exchange ((enc qp/QpackTable) (dec qp/QpackTable) (sid i64) (lists (list Pairs))) -> str
+  (if (null lists)
+    (w/line "last tables" (list (state enc) (state dec) (entries enc 0)))
+    (let* ((r (qp/qpack-encode-section-stream enc sid (car lists) (fx= (fxand sid 4) 4))) (code (qp/qpackencres-enc-insts r))
+           (block (qp/qpackencres-block r)) (dec2 (if (equal code "") dec (fed dec (w/hex code))))
+           (ack (if (fx= (qp/qpackencres-ric r) 0) "" (qp/qpack-enc-section-ack sid)))
+           (back (qp/qpack-apply-decoder-stream (qp/qpackencres-tbl r) ack)))
+      (cat (w/line (cat "stream " (str sid)) (list (w/hex code) (w/hex block) (qp/qpackencres-ric r) (qp/qpackstreamres-err back)))
+           (w/check (cat "stream " (str sid) " fields") (decoded dec2 block) (car lists))
+           (exchange (qp/qpackstreamres-tbl back) dec2 (fx+ sid 4) (cdr lists))))))
+
+;; Header lists that repeat, change and evict entries.
+(def- lists () -> (list Pairs)
+  (let ((base (list (cons ":method" "GET") (cons ":scheme" "https") (authority) (sample) (custom))))
+    (list base base (append base (list (cons "cookie" "a=1; b=2") (cons "x-long" "0123456789012345678901234567890123456789")))
+          (list (custom) (cons "custom-key" "") (cons "x" (w/unhex "c3a9"))) base)))
+
+;; Integers, static entries and the table-free codec.
+(def- basics () -> str
+  (let ((fields (list (cons ":method" "POST") (cons ":status" "404") (cons "x-a" "b\tc"))))
+    (cat (w/check "static entries" (list (qp/qpack-static-count) (qp/qpack-static-entry 0) (qp/qpack-static-entry 17)
+                                         (qp/qpack-static-entry 98))
+           (list 99 (cons ":authority" "") (cons ":method" "GET") (cons "x-frame-options" "sameorigin")))
+         (w/check "static section" (qp/qpack-decode-field-section-static (qp/qpack-encode-field-section-static fields)) fields)
+         (w/line "static section wire" (w/hex (qp/qpack-encode-field-section-static fields)))
+         (w/check "integer" (w/hex (qp/qpack-encode-int 0 5 1337)) "1f9a0a")
+         (w/check "integer read" (qp/qpack-decode-int (w/unhex "1f9a0a") 0 5) (cons 1337 3))
+         (w/cuts "integer" (w/unhex "1fffffffff7f") (lambda ((s str)) -> str (w/show (qp/qpack-decode-int s 0 5)))))))
+
+;; HTTP/3 frames of every type with their bytes, the rules of a control stream, and a request of a header and a body frame.
+(def- frames () -> str
+  (let* ((all (list (h3/H3Data "ab") (h3/H3Headers (w/unhex "0000d1")) (h3/H3CancelPush 1)
+                    (h3/H3Settings (list (cons 1 220) (cons 7 8))) (h3/H3Goaway 4) (h3/H3MaxPushId 16384) (h3/H3Unknown 33 "x")))
+         (wire (h3/h3-encode-frames all))
+         (request (h3/h3-encode-frames (list (h3/H3Headers (qp/qpack-encode-field-section-static (list (cons ":method" "POST")
+                                                                                                       (cons ":scheme" "https")
+                                                                                                       (authority) (sample)
+                                                                                                       (cons "x" "1"))))
+                                             (h3/H3Data "ab") (h3/H3Data "c"))))
+         (control (h3/h3-encode-frames (list (h3/H3Settings (list (cons 1 220) (cons 7 8))) (h3/H3Goaway 4)))))
+    (cat (w/check "frames" (w/hex wire) "0002616201030000d103010104050140dc07080701040d0480004000210178")
+         (w/check "frames read" (h3/h3-decode-frames wire) all)
+         (w/check "request" (h3/h3-parse-request request)
+           (h3/make-h3request "POST" "/sample/path" "www.example.com" (list (cons "x" "1")) "abc"))
+         (w/check "control stream" (h3/h3-control-check control) 0)
+         (w/check "control stream without settings" (h3/h3-control-check (w/unhex "070104")) 266)
+         (w/check "second settings" (h3/h3-control-check (w/unhex "04000400")) 261)
+         (w/line "streams" (list (h3/h3-uni-check nil 0) (h3/h3-uni-check (list 0) 0) (h3/h3-uni-check nil 1)
+                                 (h3/h3-uni-check (list 2) 33)))
+         (w/cuts "frames" wire (lambda ((s str)) -> str (w/show (h3/h3-decode-frames s))))
+         (w/edits "frames" wire (lambda ((s str)) -> str (w/show (h3/h3-decode-frames s))))
+         (w/edits "request" request (lambda ((s str)) -> str (w/show (h3/h3-parse-request s))))
+         (w/edits "control stream" control (lambda ((s str)) -> str (str (h3/h3-control-check s)))))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (let ((enc (qp/qpack-table-new-encoder 220 220 4)))
+    (if (null enc)
+      (error "no encoder table")
+      (w/finish (cat (basics)
+                     (example)
+                     (instructions)
+                     (frames)
+                     (exchange enc (fed (qp/qpack-table-new 220 4) "3fbd01") 0 (lists))
+                     (w/edits "decoder stream" (w/unhex "018448")
+                       (lambda ((s str)) -> str (stream (qp/qpack-apply-decoder-stream enc s)))))))))

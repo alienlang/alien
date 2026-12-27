@@ -1,0 +1,141 @@
+;;; Media types, dispositions, encoded words and multipart forms for win64_http_wire_codec_parity_test.aln.
+;;; Three independent form parsers read the same bodies, whole, cut, damaged and in two parts.
+
+(import http.mime :as mime)
+(import multipart_checked :as mp)
+(import web.upload :as up)
+(import result :as res)
+(import wire_show :as w)
+
+;; Boundary and content type of the forms below.
+(def- boundary () -> str "AaB03x")
+(def- form-type () -> str "multipart/form-data; boundary=AaB03x")
+
+;; A form with a text field, a file with line ends and a line that is nearly the boundary, and an empty field.
+(def- file-body () -> str (cat (w/unhex "000d0a1a0aff") "\r\n--AaB03\r\n"))
+(def- form () -> str
+  (cat "--AaB03x\r\nContent-Disposition: form-data; name=\"submit\"\r\n\r\nLarry\r\n"
+       "--AaB03x\r\nContent-Disposition: form-data; name=\"file\"; filename=\"f 1.txt\"\r\nContent-Type: text/plain\r\n\r\n"
+       (file-body) "\r\n" "--AaB03x\r\nContent-Disposition: form-data; name=\"none\"\r\n\r\n\r\n--AaB03x--\r\n"))
+
+;; A form whose file name comes from input.
+(def- named-form ((attrs str)) -> str (cat "--AaB03x\r\nContent-Disposition: form-data; name=\"a\"; " attrs "\r\n\r\nx\r\n--AaB03x--\r\n"))
+
+;; Results of the three parsers. The checked one gives offsets into the body.
+(def- std ((body str)) -> str (w/show (mime/multipart-parse (form-type) body)))
+(def- web ((body str)) -> str (w/show (up/multipart-parse (up/multipart-default-cfg) (boundary) body)))
+(def- slots ((v &i64-vec) (i i64)) -> (list i64) (if (fx>= i (i64-vec-len v)) nil (cons (i64-vec-ref v i) (slots v (fx+ i 1)))))
+(def- strict ((flags i64) (body str)) -> str
+  (let* ((b (w/bytes body)) (bnd (w/bytes (boundary))))
+    (w/show (slots (mp/mp-parse-into b 0 (u8-vec-len b) bnd flags 4 256 1024 4096 (mp/mp-buf-new 4)) 0))))
+(def- strict-form ((body str)) -> str (strict 0 body))
+
+;; A form that arrives in two parts, in the web server.
+(def- two-parts ((a str) (b str)) -> str
+  (match (up/multipart-stream-new (up/multipart-default-cfg) (boundary))
+    ((res/Err e) (w/show (res/Err e)))
+    ((res/Ok s0)
+     (match (up/multipart-stream-feed s0 a)
+       ((res/Err e) (w/show (res/Err e)))
+       ((res/Ok s1)
+        (match (up/multipart-stream-feed s1 b)
+          ((res/Err e) (w/show (res/Err e)))
+          ((res/Ok s2) (w/show (up/multipart-stream-finish s2)))))))))
+
+;; Name, file name, type and body of each part.
+(def- fields ((parts (list mime/Part))) -> (list any)
+  (if (null parts)
+    nil
+    (let ((p (car parts)))
+      (cons
+        (list (mime/multipart-part-name p) (mime/multipart-part-filename p) (mime/multipart-part-content-type p)
+              (mime/multipart-part-body p))
+        (fields (cdr parts))))))
+
+;; The form in every parser and as the encoder writes it.
+(def- known () -> str
+  (let ((some (lambda ((s str)) -> (res/Option str) (res/Some s))) (parts (w/must (mime/multipart-parse (form-type) (form)))))
+    (cat (w/check "form" (fields parts)
+           (list (list (funcall some "submit") (res/None) (res/None) "Larry")
+                 (list (funcall some "file") (funcall some "f 1.txt") (funcall some "text/plain") (file-body))
+                 (list (funcall some "none") (res/None) (res/None) "")))
+         (w/check "web form" (up/multipart-parse (up/multipart-default-cfg) (boundary) (form))
+           (res/Ok (list (up/make-multipartpart "submit" "" "text/plain" "Larry")
+                         (up/make-multipartpart "file" "f 1.txt" "text/plain" (file-body))
+                         (up/make-multipartpart "none" "" "text/plain" ""))))
+         (w/note "checked form" (strict-form (form)))
+         (w/check "encoded form" (mime/multipart-parse (form-type) (w/must (mime/multipart-encode parts (boundary))))
+           (res/Ok parts))
+         (w/line "encoded form wire" (mime/multipart-encode parts (boundary)))
+         (w/line "boundary inside a body" (mime/multipart-encode (list (w/must (mime/multipart-part-new "a" nil nil
+                                                                                                        "x\r\n--AaB03x--")))
+                                                                 (boundary)))
+         (w/line "line end in a name" (mime/multipart-part-new "a\r\nX: 1" nil nil "x")))))
+
+;; Text before the first boundary and after the last, limits, and file names that would leave a directory.
+(def- edge-cases () -> str
+  (let ((around (cat "before\r\n" (form) "after"))
+        (each (lambda ((name str) (body str)) -> str
+                (cat (w/note name (std body))
+                     (w/note (cat "web " name) (web body))
+                     (w/note (cat "checked " name) (strict-form body))))))
+    (cat (funcall each "text around" around)
+         (w/note "checked text around allowed" (strict 3 around))
+         (funcall each "empty body" "")
+         (funcall each "only the end" "--AaB03x--\r\n")
+         (funcall each "line feeds only" "--AaB03x\nContent-Disposition: form-data; name=\"a\"\n\nx\n--AaB03x--\n")
+         (funcall each "path name" (named-form "filename=\"../../etc/passwd\""))
+         (funcall each "Windows path name" (named-form "filename=\"C:\\\\dir\\\\a.txt\""))
+         (funcall each "extended name" (named-form "filename*=UTF-8''%e2%82%ac%20rates"))
+         (funcall each "two names" (named-form "name=\"b\""))
+         (w/line "too many parts" (mime/multipart-parse-opts (form-type) (form) (mime/mime-opts 65536 2 8 1024)))
+         (w/line "web part too large" (up/multipart-parse (up/make-multipartcfg 8 8 4096 1024 nil) (boundary) (form)))
+         (w/line "web type refused" (up/multipart-parse (up/make-multipartcfg 8 1024 4096 1024 (list "image/png")) (boundary)
+                                                        (form)))
+         (w/check "safe names" (list (up/upload-sanitize-filename "../../etc/passwd" 64)
+                                     (up/upload-sanitize-filename "C:\\dir\\a.txt" 64))
+           (list "passwd" "a.txt"))
+         ;; Both sanitizers prefix Windows device names like CON with an underscore (_).
+         (w/check "upload and MIME filename policy" (list (up/upload-sanitize-filename "CON" 64) (up/upload-sanitize-filename "a.txt:s" 64)
+                                            (up/upload-sanitize-filename "a.txt. ." 64) (mime/mime-safe-filename "C:\\dir\\nul.txt")
+                                            (mime/mime-safe-filename "a\r\nb"))
+           (list "_CON" "a.txts" "a.txt" "_nul.txt" "ab")))))
+
+;; Media types, negotiation, dispositions, quoted-printable text and encoded words.
+(def- mail () -> str
+  (cat (w/check "media type" (mime/media-type-format (w/must (mime/media-type-parse "Text/HTML;Charset=\"utf-8\"")))
+         (res/Ok "text/html; charset=utf-8"))
+       (w/check "negotiate" (mime/accept-negotiate "text/*;q=0.3, text/html;q=0.7, */*;q=0.5"
+                                                   (list "text/plain" "image/jpeg" "text/html"))
+         (res/Ok (res/Some "text/html")))
+       (w/check "negotiate nothing" (mime/accept-negotiate "text/html, image/*;q=0" (list "image/png")) (res/Ok (res/None)))
+       (w/check "disposition" (mime/content-disposition-filename (w/must (mime/content-disposition-parse "attachment; filename=\"EURO rates\"; filename*=utf-8''%e2%82%ac%20rates")))
+         (res/Some (cat (w/unhex "e282ac") " rates")))
+       (w/check "quoted-printable" (mime/qp-decode "a=3Db=\r\nc =C3=A9") (res/Ok (cat "a=bc " (w/unhex "c3a9"))))
+       (w/line "quoted-printable wire" (mime/qp-encode (cat "a=b \r\n"
+                                                            (w/unhex "c3a900")
+                                                            "0123456789012345678901234567890123456789012345678901234567890123456789012345678")))
+       (w/check "encoded word" (mime/rfc2047-decode "=?ISO-8859-1?Q?a?= =?ISO-8859-1?Q?b?= c =?UTF-8?B?w6k=?=")
+         (res/Ok (cat "ab c " (w/unhex "c3a9"))))
+       (w/edits "media type" "a/b; c=\"d\\\"e\"" (lambda ((s str)) -> str (w/show (mime/media-type-parse s))))
+       (w/edits "accept" "a/b;q=0.5, c/*;q=1" (lambda ((s str)) -> str (w/show (mime/accept-parse s))))
+       (w/edits "disposition" "form-data; name=\"a\"; filename*=UTF-8''%41"
+         (lambda ((s str)) -> str (w/show (mime/content-disposition-parse s))))
+       (w/edits "quoted-printable" "a=3D=\r\nb" (lambda ((s str)) -> str (w/show (mime/qp-decode s))))
+       (w/edits "encoded word" "=?UTF-8?B?w6k=?=" (lambda ((s str)) -> str (w/show (mime/rfc2047-decode s))))
+       (w/edits "boundary" "multipart/form-data; boundary=\"a b\""
+         (lambda ((s str)) -> str
+           (w/show (list (mime/multipart-boundary s) (up/multipart-extract-boundary s)
+                         (mp/mp-extract-boundary-len (w/bytes s) 0 (len s))))))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (known)
+                 (edge-cases)
+                 (mail)
+                 (w/cuts "form" (form) std)
+                 (w/edits "form" (form) std)
+                 (w/cuts "web form" (form) web)
+                 (w/edits "web form" (form) web)
+                 (w/cuts "checked form" (form) strict-form)
+                 (w/edits "checked form" (form) strict-form)
+                 (w/splits "web form" (form) two-parts))))

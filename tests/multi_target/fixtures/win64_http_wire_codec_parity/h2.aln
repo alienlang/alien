@@ -1,0 +1,257 @@
+;;; HPACK, Huffman text, HTTP/2 frames and gRPC messages for win64_http_wire_codec_parity_test.aln.
+;;; The vectors are those of RFC 7541 Appendix C and RFC 9113. Independent codecs read the same bytes.
+
+(import http.hpack :as hp)
+(import http.hpack_huff :as huff)
+(import http.huff_rfc :as rfc)
+(import http.http2_fields :as fields)
+(import http.http2_frame :as fr)
+(import hpack_checked :as strict)
+(import http2_checked :as wire)
+(import acr_h2_hpack :as acr)
+(import acr_huff :as ah)
+(import acr_grpc_codec :as grpc)
+(import result :as res)
+(import wire_show :as w)
+
+;; Headers as pairs.
+(type Pairs (list (pair str str)))
+
+;; The three requests of RFC 7541 C.3 and C.4.
+(def- requests () -> (list Pairs)
+  (let ((first (list (cons ":method" "GET") (cons ":scheme" "http") (cons ":path" "/") (cons ":authority" "www.example.com"))))
+    (list first (append first (list (cons "cache-control" "no-cache")))
+          (list (cons ":method" "GET") (cons ":scheme" "https") (cons ":path" "/index.html") (cons ":authority" "www.example.com")
+                (cons "custom-key" "custom-value")))))
+
+;; Their blocks without Huffman codes, and with them.
+(def- plain-blocks () -> (list str)
+  (list (w/unhex "828684410f7777772e6578616d706c652e636f6d") (w/unhex "828684be58086e6f2d6361636865")
+    (w/unhex "828785bf400a637573746f6d2d6b65790c637573746f6d2d76616c7565")))
+(def- coded-blocks () -> (list str)
+  (list (w/unhex "828684418cf1e3c2e5f23a6ba0ab90f4ff") (w/unhex "828684be5886a8eb10649cbf")
+    (w/unhex "828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf")))
+
+;; The three responses of RFC 7541 C.6, for a table of 256 bytes, which evicts entries.
+(def- responses () -> (list Pairs)
+  (let ((rest (list (cons "cache-control" "private") (cons "date" "Mon, 21 Oct 2013 20:13:21 GMT")
+                    (cons "location" "https://www.example.com"))))
+    (list (cons (cons ":status" "302") rest) (cons (cons ":status" "307") rest)
+          (list (cons ":status" "200") (cons "cache-control" "private") (cons "date" "Mon, 21 Oct 2013 20:13:22 GMT")
+                (cons "location" "https://www.example.com") (cons "content-encoding" "gzip")
+                (cons "set-cookie" "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1")))))
+(def- response-blocks () -> (list str)
+  (list (w/unhex "488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3")
+    (w/unhex "4883640effc1c0bf")
+    (w/unhex (cat "88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab77ad94e7821dd7f2e6c7b335dfdfcd5b3960"
+                  "d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007"))))
+
+;; Decode blocks in turn in the standard decoder, whose table must grow to each of sizes.
+(def- std-decode ((name str) (d hp/HpackDecoder) (blocks (list str)) (want (list Pairs)) (sizes (list i64))) -> str
+  (if (null blocks) ""
+    (let* ((r (w/must (hp/hpack-decode d (car blocks)))) (next (car r)))
+      (cat (w/check (cat name " fields") (hp/hpack-fields-to-pairs (cdr r)) (car want))
+           (w/check (cat name " table") (hp/hpack-decoder-table-size next) (car sizes))
+           (std-decode name next (cdr blocks) (cdr want) (cdr sizes))))))
+
+;; Decode blocks in turn in the actor decoder.
+(def- acr-decode ((name str) (d acr/HpackCtx) (blocks (list str)) (want (list Pairs))) -> str
+  (if (null blocks) ""
+    (match (acr/hpack-decode-block d (car blocks))
+      ((acr/HpDecErr why) (error (cat name ": " why)))
+      ((acr/HpDecOk got next) (cat (w/check name got (car want)) (acr-decode name next (cdr blocks) (cdr want)))))))
+
+;; Encode header lists in turn in both encoders.
+(def- std-encode ((name str) (e hp/HpackEncoder) (lists (list Pairs)) (want (list str))) -> str
+  (if (null lists) ""
+    (bind ((next hp/HpackEncoder) (block str)) (hp/hpack-encode-pairs e (car lists))
+      (cat (w/check name (w/hex block) (w/hex (car want))) (std-encode name next (cdr lists) (cdr want))))))
+(def- acr-encode ((name str) (e acr/HpackCtx) (coded bool) (lists (list Pairs)) (want (list str))) -> str
+  (if (null lists) ""
+    (let ((r (acr/acr-h2-hpack-encode e (car lists) coded)))
+      (cat (w/check name (w/hex (car r)) (w/hex (car want))) (acr-encode name (cdr r) coded (cdr lists) (cdr want))))))
+
+;; Decoder with a table of n bytes.
+(def- decoder ((n i64)) -> hp/HpackDecoder (hp/hpack-decoder-new-limits (hp/hpack-limits n 65536 100 65536)))
+
+;; HPACK sessions of RFC 7541.
+(def- sessions () -> str
+  (cat (std-decode "C.3" (decoder 4096) (plain-blocks) (requests) (list 57 110 164))
+       (std-decode "C.4" (decoder 4096) (coded-blocks) (requests) (list 57 110 164))
+       (std-decode "C.6" (decoder 256) (response-blocks) (responses) (list 222 222 215))
+       (acr-decode "acr C.3" (acr/acr-h2-hpack-new 4096) (plain-blocks) (requests))
+       (acr-decode "acr C.4" (acr/acr-h2-hpack-new 4096) (coded-blocks) (requests))
+       (acr-decode "acr C.6" (acr/acr-h2-hpack-new 256) (response-blocks) (responses))
+       (std-encode "encode C.3" (hp/hpack-encoder-new-opts 4096 4096 (hp/hpack-huffman-never)) (requests) (plain-blocks))
+       (std-encode "encode C.4" (hp/hpack-encoder-new-opts 4096 4096 (hp/hpack-huffman-always)) (requests) (coded-blocks))
+       (acr-encode "acr encode C.3" (acr/acr-h2-hpack-new 4096) nil (requests) (plain-blocks))
+       (acr-encode "acr encode C.4" (acr/acr-h2-hpack-new 4096) t (requests) (coded-blocks))))
+
+;; Decoders for damaged blocks. The state of the actor decoder is not shown.
+(def- std-block ((block str)) -> str
+  (match (hp/hpack-decode (decoder 4096) block)
+    ((res/Ok r) (w/show (hp/hpack-fields-to-pairs (cdr r))))
+    ((res/Err e) (cat "Err " (str (hp/hpackerror-kind e)) " " (hp/hpackerror-msg e)))))
+(def- acr-block ((block str)) -> str
+  (match (acr/hpack-decode-block (acr/acr-h2-hpack-new 4096) block)
+    ((acr/HpDecOk got _) (w/show got))
+    ((acr/HpDecErr why) (cat "Err " why))))
+
+;; Read an integer with a prefix of n bits in three codecs.
+(def- read-int ((n i64) (s str)) -> str
+  (bind ((v i64) (next i64)) (hp/hpack-int-decode s 0 n)
+    (let ((b (w/bytes s))) (w/show (list v next (acr/hpack-int-decode s 0 n) (strict/hpack-read-int b 0 (u8-vec-len b) n))))))
+
+;; Write v with a prefix of n bits in three codecs, which must agree, and read it back.
+(def- int-case ((n i64) (v i64) (want str)) -> str
+  (let ((name (cat "integer " (str v) " prefix " (str n))) (size (strict/hpack-int-size n v)))
+    (cat (w/check name (w/hex (hp/hpack-int-encode 0 n v)) want)
+         (w/check name (w/hex (acr/acr-h2-hpack-int-encode v 0 n)) want)
+         (w/check name (w/hex (w/text (strict/hpack-write-int (u8-vec-make size 0) 0 0 n v))) want)
+         (w/note (cat name " read") (read-int n (w/unhex want))))))
+
+;; Integers of RFC 7541 C.1 and at the edges of the prefix, the continuation bytes and 31 bits.
+(def- integers () -> str
+  (cat (int-case 5 10 "0a")
+       (int-case 5 1337 "1f9a0a")
+       (int-case 8 42 "2a")
+       (int-case 5 30 "1e")
+       (int-case 5 31 "1f00")
+       (int-case 7 254 "7f7f")
+       (int-case 7 255 "7f8001")
+       (int-case 1 0 "00")
+       (int-case 8 2147483647 "ff80feffff07")
+       (w/note "integer above 31 bits" (read-int 5 (w/unhex "1fffffffff7f")))
+       (w/note "integer with idle bytes" (read-int 5 (w/unhex "1f80808080808000")))
+       (w/cuts "integer" (w/unhex "1fffffff7f") (lambda ((s str)) -> str (read-int 5 s)))))
+
+;; Every byte value from i on.
+(def- all-bytes ((i i64)) -> str (if (fx> i 255) "" (cat (bytes-byte i) (all-bytes (fx+ i 1)))))
+
+;; Huffman text in four encoders and three decoders, which must agree.
+(def- huffman ((name str) (text str)) -> str
+  (let* ((code (huff/huff-encode text)) (n (len code)))
+    (cat (w/line (cat name " code") (w/hex code))
+         (w/check (cat name " encoders") (list (rfc/huff-encode text) (ah/acr-huff-encode text) (hp/hpack-huffman-encode text)
+                                               (huff/huff-encoded-len text 0 (len text)))
+           (list code code code n))
+         (w/check (cat name " decoders") (list (hp/hpack-huffman-decode code) (rfc/huff-decode-range code 0 n (len text))
+                                               (ah/acr-huff-decode-limit code (len text)))
+           (list (res/Ok text) (res/Ok text) (res/Ok text))))))
+
+;; Huffman decoders for damaged text.
+(def- decode-huffman ((code str)) -> str
+  (w/show (list (hp/hpack-huffman-decode code) (rfc/huff-decode-range code 0 (len code) 64) (ah/acr-huff-decode-limit code 64))))
+
+;; One frame in each of three readers.
+(def- frame-results ((s str)) -> (list any)
+  (let* ((b (w/bytes s)) (n (u8-vec-len b)))
+    (list (fr/h2-frame-parse s 0 16384) (wire/http2-validate-frame b 0 n 16384 0 nil)
+          (strict/h2-read-frame-hdr b 0 n 16384))))
+
+;; Printable results for byte-for-byte comparison.
+(def- frame ((s str)) -> str (w/show (frame-results s)))
+
+;; One encoded frame with its bytes, known from the layout in RFC 9113 Section 6: a head of 9 bytes, then the payload.
+(struct Known (name str) (got str) (head str) (payload str))
+
+;; Frames of every type.
+(def- frames () -> (list Known)
+  (list (make-known "DATA" (fr/h2-encode-data 1 "ab" t) "000002000100000001" "6162")
+        (make-known "padded DATA" (fr/h2-encode-data-padded 1 "ab" nil 3) "000006000800000001" "036162000000")
+        (make-known "HEADERS with priority" (fr/h2-encode-headers 3 (w/unhex "82") t t 1 16 t) "000006012500000003" "800000011082")
+        (make-known "PRIORITY" (fr/h2-encode-priority 5 3 255 nil) "000005020000000005" "00000003ff")
+        (make-known "RST_STREAM" (fr/h2-encode-rst-stream 5 8) "000004030000000005" "00000008")
+        (make-known "SETTINGS" (fr/h2-encode-settings (list (cons 1 0) (cons 4 65536) (cons 9 1))) "000012040000000000"
+                    "000100000000000400010000000900000001")
+        (make-known "PUSH_PROMISE" (fr/h2-encode-push-promise 1 2 (w/unhex "82") t) "000005050400000001" "0000000282")
+        (make-known "PING" (fr/h2-encode-ping "12345678" nil) "000008060000000000" "3132333435363738")
+        (make-known "GOAWAY" (fr/h2-encode-goaway 7 11 "calm") "00000c070000000000" "000000070000000b63616c6d")
+        (make-known "WINDOW_UPDATE" (fr/h2-encode-window-update 0 2147483647) "000004080000000000" "7fffffff")
+        (make-known "CONTINUATION" (fr/h2-encode-continuation 1 (w/unhex "8286") nil) "000002090000000001" "8286")))
+
+;; Check the bytes of each frame, then read it whole, cut and damaged.
+(def- frame-cases ((cases (list Known))) -> str
+  (if (null cases) ""
+    (let* ((c (car cases)) (name (known-name c)) (got (known-got c)))
+      (cat (w/check name (w/hex got) (cat (known-head c) (known-payload c))) (w/note (cat name " read") (frame got))
+           (w/cuts name got frame) (w/edits name got frame) (frame-cases (cdr cases))))))
+
+;; RFC 9113 Section 6 cases for the checked reader: frame size (-2), protocol (-3), flow control (-4), and an
+;; unknown type, which the reader must ignore (advance ten bytes). Self-dependency is from RFC 7540
+;; Section 5.3.1. Print the other readers' results for parity.
+(def- bad-frames ((cases (list (tuple str str i64)))) -> str
+  (if (null cases) ""
+    (let* ((c (car cases)) (name (at c 0)) (got (frame-results (w/unhex (at c 1)))))
+      (cat (w/check (cat name " validation") (nth 1 got) (at c 2)) (w/line name got) (bad-frames (cdr cases))))))
+
+;; Wire bytes with invalid sizes, stream IDs or payload values, plus one extension frame.
+(def- bad-frame-cases () -> (list (tuple str str i64))
+  (list (vec "DATA on stream 0" "00000100000000000061" -3)
+        (vec "length above the limit" "004001000000000001" -2)
+        (vec "padding longer than the frame" "0000020008000000010561" -3)
+        (vec "PING of 7 bytes" "00000706000000000031323334353637" -2)
+        (vec "SETTINGS of 5 bytes" "0000050400000000000001000000" -2)
+        (vec "SETTINGS reply with a body" "000006040100000000000100000000" -2)
+        (vec "window of 0" "00000408000000000100000000" -3)
+        (vec "window above the limit" "000006040000000000000480000000" -4)
+        (vec "push value 2" "000006040000000000000200000002" -3)
+        (vec "own dependency (RFC 7540 Section 5.3.1)" "0000050200000000030000000310" -3)
+        (vec "unknown type" "0000017f0000000005aa" 10)))
+
+;; Field lists that RFC 9113 Section 8 allows or refuses.
+(def- request-check ((ps Pairs)) -> str
+  (bind ((err str) (protocol str) (n i64)) (fields/h2-validate-request (hp/hpack-pairs-to-fields ps) nil)
+    (w/show (list err protocol n))))
+(def- field-cases () -> str
+  (let ((base (list (cons ":method" "GET") (cons ":scheme" "https") (cons ":path" "/") (cons ":authority" "a.test"))))
+    (cat (w/note "fields" (request-check (append base (list (cons "content-length" "5")))))
+         (w/note "upper case name" (request-check (append base (list (cons "X-A" "1")))))
+         (w/note "connection field" (request-check (append base (list (cons "connection" "close")))))
+         (w/note "late pseudo field" (request-check (append (cons (cons "x" "1") nil) base)))
+         (w/note "no path" (request-check (list (cons ":method" "GET") (cons ":scheme" "https"))))
+         (w/note "two methods" (request-check (cons (cons ":method" "GET") base)))
+         (w/note "line end in a value" (request-check (append base (list (cons "x" "a\r\nb: c")))))
+         (w/note "te" (request-check (append base (list (cons "te" "trailers")))))
+         (w/note "te gzip" (request-check (append base (list (cons "te" "gzip"))))))))
+
+;; gRPC messages, deadlines, metadata and status text.
+(def- grpc-cases () -> str
+  (let ((two (cat (fr/grpc-frame-encode "hi" nil) (fr/grpc-frame-encode (w/unhex "000a0d1a") nil)))
+        (all (lambda ((s str)) -> str (w/show (fr/grpc-frame-decode-all s 1024 "identity")))))
+    (cat (w/check "grpc messages" (w/hex two) "000000000268690000000004000a0d1a")
+         (w/cuts "grpc" two all)
+         (w/edits "grpc" two all)
+         (w/check "grpc gzip" (fr/grpc-frame-decode-all (fr/grpc-frame-encode-compressed "aaaaaaaaaaaaaaaa" "gzip") 1024 "gzip")
+           (res/Ok (list (fr/make-grpcmessage t "aaaaaaaaaaaaaaaa"))))
+         (w/line "grpc bomb" (fr/grpc-frame-decode-all (fr/grpc-frame-encode-compressed "aaaaaaaaaaaaaaaa" "gzip") 8 "gzip"))
+         (w/check "grpc percent" (grpc/grpc-pct-encode (w/unhex "61250ac3a9")) "a%25%0A%C3%A9")
+         (w/check "grpc percent decode" (grpc/grpc-pct-decode "%00%0D%0A%FF") (w/unhex "000d0aff"))
+         (w/edits "grpc percent" "a%25%0A" (lambda ((s str)) -> str (w/show (grpc/grpc-pct-decode s))))
+         (w/check "grpc base64" (grpc/grpc-base64-decode (grpc/grpc-base64-encode (w/unhex "00ff0a"))) (w/unhex "00ff0a"))
+         (w/check "grpc deadline" (list (grpc/grpc-parse-timeout "5S") (grpc/grpc-parse-timeout "100m")
+                                        (grpc/grpc-parse-timeout "2H"))
+           (list 5000 100 7200000))
+         (w/edits "grpc deadline" "12M" (lambda ((s str)) -> str (str (grpc/grpc-parse-timeout s)))))))
+
+;; Damaged header blocks and Huffman text.
+(def- broken () -> str
+  (let ((plain (nth 2 (plain-blocks))) (first (car (coded-blocks))) (code (huff/huff-encode "no-cache")))
+    (cat (w/cuts "block" first std-block)
+         (w/edits "block" first std-block)
+         (w/cuts "acr block" first acr-block)
+         (w/edits "acr block" first acr-block)
+         (w/edits "plain block" plain std-block)
+         (w/edits "acr plain block" plain acr-block)
+         (w/cuts "huffman" code decode-huffman)
+         (w/edits "huffman" code decode-huffman)
+         (w/note "index 0" (std-block (w/unhex "80")))
+         (w/note "index beyond the table" (std-block (w/unhex "be")))
+         (w/note "table update" (std-block (w/unhex "3fe11f82")))
+         (w/note "table update above the limit" (std-block (w/unhex "3fe21f82")))
+         (w/note "late table update" (std-block (w/unhex "8220"))))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (sessions) (integers) (huffman "address" "www.example.com") (huffman "empty" "")
+                 (huffman "all bytes" (all-bytes 0)) (broken) (frame-cases (frames)) (bad-frames (bad-frame-cases)) (field-cases)
+                 (grpc-cases))))
