@@ -469,7 +469,7 @@
       (uri-scan s (fx+ i 1) n mask lut)
       i))
 
-  ;; Scans path (mask 4) or query/fragment (mask 8) allowing valid non-%00 percent-escapes, returning stop index or -1.
+  ;; Scans reg-name (mask 2), path (mask 4) or query/fragment (mask 8) allowing valid non-%00 percent-escapes, returning stop index or -1.
   (def- uri-scan-pct ((s str) (i i64) (n i64) (mask i64) (lut str) (hlut str)) -> i64
     (let ((j (uri-scan s i n mask lut)))
       (if (and (fx< j n) (fx= (byte s j) 37))
@@ -559,7 +559,8 @@
                   ((res/Ok u) (not (null (uri/uri-scheme u))))
                   ((res/Err _) nil)))))))
 
-  ;; RFC 3986 parse of s with RFC 3986 numeric reg-name fallback when WHATWG IPv4 check rejects.
+  ;; RFC 3986 parse of s. The uri module also rejects registered names that a WHATWG parser could read as IPv4 numbers
+  ;; (every non-ASCII final label once escaped); RFC 3986 and RFC 3987 allow them, so they are parsed again as "h".
   (def- uri-struct ((s str)) -> (res/Result uri/Uri str)
     (match (uri/uri-parse s)
       ((res/Ok u) (res/Ok u))
@@ -573,20 +574,13 @@
                    ((and (fx>= at (fx+ a 2)) (fx< at ae)) (fx+ at 1))
                    (t (fx+ a 2))))
                (h1 (if (fx< h0 0) -1 (let ((c (bytes-find-byte-in s h0 ae 58))) (if (fx>= c 0) c ae)))))
-          (if (and (fx> h1 h0) (all-num-dots? s h0 h1))
+          (if (and (fx> h1 h0) (fx= (uri-scan-pct s h0 h1 2 (uri-lut) (v6-lut)) h1))
             (uri/uri-parse (cat (sub s 0 h0) "h" (sub s h1 (len s))))
             (res/Err e))))))
 
   ;; End of the authority starting at i.
   (def- auth-end ((s str) (i i64) (n i64)) -> i64
     (if (or (fx>= i n) (let ((b (byte s i))) (or (fx= b 47) (fx= b 63) (fx= b 35)))) i (auth-end s (fx+ i 1) n)))
-
-  ;; True when s[i, j) holds only digits and dots.
-  (def- all-num-dots? ((s str) (i i64) (j i64)) -> bool
-    (cond
-      ((fx>= i j) t)
-      ((let ((b (byte s i))) (or (_cu/digit? b) (fx= b 46))) (all-num-dots? s (fx+ i 1) j))
-      (t nil)))
 
   ;; Percent-encodes the non-ASCII bytes of an IRI so it can be checked as a URI.
   (def- iri-escape ((s str)) -> str
