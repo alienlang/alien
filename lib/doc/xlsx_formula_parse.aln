@@ -5,7 +5,7 @@
 (module doc.xlsx_formula_parse
   (export FRef make-fref fref-p fref-sheet fref-row fref-col
           FExpr FLit FRefExpr FRangeExpr FUnary FPostfixPct FBin FCall FEmptyArg
-          fexpr-p
+          fexpr-p frefexpr-p frangeexpr-p femptyarg-p
           xlsx-parse-formula-ast)
 
   (import result :as r)
@@ -259,8 +259,11 @@
         ((and (fx= (fxand cnt 127) 0) (fx> cnt 0) (fx> (strbuf-len toks) 0))
          (tokenize-loop s j n cnt md (cons (strbuf-to-str toks) chunks) (strbuf-new 1048)))
         (t
-         (let ((b (byte s j)))
+         (let* ((b (byte s j)) (pk (scan-punct s j n b)))
            (cond
+             ((fx> pk 0)
+              (tokenize-loop s (fx+ j (if (and (fx>= pk 24) (fx<= pk 26)) 2 1)) n
+                             (fx+ cnt 1) md chunks (push-tok toks pk 0 0)))
              ((or (fx= b 34) (fx= b 39))
               (let ((qr (scan-quoted s (fx+ j 1) n b 0)))
                 (if (fx< qr 0)
@@ -284,22 +287,16 @@
                      (k (classify-ident s j e n)))
                 (tokenize-loop s e n (fx+ cnt 1) md chunks
                                (if (fx= k 15) (push-tok toks 15 j e) (push-tok toks k 0 0)))))
-             (t
-              (let ((pk (scan-punct s j n b)))
-                (if (fx> pk 0)
-                  (tokenize-loop s (fx+ j (if (and (fx>= pk 24) (fx<= pk 26)) 2 1)) n
-                                 (fx+ cnt 1) md chunks (push-tok toks pk 0 0))
-                  (finish-tok-err s chunks toks md
-                                  (cat "xlsx: unexpected character in formula at offset " (str j))))))))))))
+             (t (finish-tok-err s chunks toks md
+                                (cat "xlsx: unexpected character in formula at offset " (str j))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Slice helpers for cell refs, column refs, and function name normalization
   ;; ---------------------------------------------------------------------------
 
-  ;; Parse a column-only token ("A", "$A", "XFD", "$XFD") in s[start .. end) into 1..16384 or -1.
-  (def- parse-col-only-slice ((s str) (start i64) (end i64)) -> i64
-    (if (fx>= start end) -1
-      (t/xlsx-name-to-col-slice s (if (fx= (byte s start) 36) (fx+ start 1) start) end)))
+  ;; Column number of the non-empty token s[a .. b), a column name with an optional leading '$', or -1.
+  (defmacro col-token (s a b)
+    `(let ((_a# ,a)) (t/xlsx-name-to-col-slice ,s (if (fx= (byte ,s _a#) 36) (fx+ _a# 1) _a#) ,b)))
 
   ;; Parse positive row digits in s[i .. end) into 1..1048576, or -1 if invalid.
   (def- parse-row-digits ((s str) (i i64) (end i64) (acc i64)) -> i64
@@ -355,20 +352,14 @@
 
   ;; Explicit heap continuation frame for O(1)-stack formula parsing under Wasm32 --wasm-no-tail-call.
   (data PFrame
-    (PFUnary (op sym) (prev-depth i64))
     (PFParen (saved-min i64) (saved-depth i64))
     (PFBinRhs (op sym) (lhs FExpr) (outer-min i64) (next-depth i64))
     (PFCallArg (fn-name str) (acc (list FExpr)) (saved-min i64) (call-depth i64)))
 
-  ;; Binary operator precedence by packed token kind (1=cmp, 2=&, 3=+/-, 4=*//, 5=^, 0=non-binary).
+  ;; Binary operator precedence of token kind k (1=cmp, 2=&, 3=+/-, 4=*//, 5=^, 0=non-binary), one packed nibble per kind
+  ;; 21..32 from the low end.
   (def- bin-prec ((k i64)) -> i64
-    (cond
-      ((or (fx< k 21) (fx> k 32)) 0)
-      ((fx<= k 26) 1)
-      ((fx= k 27) 2)
-      ((fx<= k 29) 3)
-      ((fx<= k 31) 4)
-      (t 5)))
+    (if (or (fx< k 21) (fx> k 32)) 0 (fxand (fxshr 92647579521297 (fxshl (fx- k 21) 2)) 15)))
 
   ;; Complete parsing the right endpoint of a range (sh2 non-nil validates same-sheet 3D-rejection at toks[p2]).
   (def- finish-range ((s str) (toks str) (sheet (? str)) (sh2 (? str)) (r1 i64) (c1 i64) (p2 i64)) -> PRes
@@ -390,12 +381,12 @@
   (def- parse-cell-or-range ((s str) (toks str) (pos i64) (sheet (? str)) (a1 i64) (b1 i64)) -> PRes
     (let ((rc1 (parse-ref-loop s a1 b1 -1)))
       (if (fx= rc1 0)
-        (let ((col1 (parse-col-only-slice s a1 b1)))
+        (let ((col1 (col-token s a1 b1)))
           (if (or (fx< col1 1) (not (fx= (fxand (tlo toks pos) 63) 19)))
             (POk (FLit (t/XErr "#NAME?")) pos)
             (let ((lo2 (tlo toks (fx+ pos 1))))
               (if (fx= (fxand lo2 63) 15)
-                (let ((col2 (parse-col-only-slice s (fxshr lo2 6) (thi toks (fx+ pos 1)))))
+                (let ((col2 (col-token s (fxshr lo2 6) (thi toks (fx+ pos 1)))))
                   (if (fx< col2 1)
                     (POk (FLit (t/XErr "#NAME?")) (fx+ pos 2))
                     (POk (FRangeExpr sheet 1 (if (fx<= col1 col2) col1 col2)
@@ -445,8 +436,15 @@
         ((fx= k 8) (POk (FLit (t/XErr (sub s a b))) p1))
         (t (PErr "xlsx: unexpected token in formula")))))
 
-  ;; Strictly self-tail-recursive precedence-climbing parser over explicit PFrame stack (O(1) Wasm32 stack, zero PFHead).
-  ;; Phases: 0=unary/primary, 1=postfix '%' + unwind PFUnary, 2=binary precedence loop, 3=call arg after comma.
+  ;; Consume the empty call arguments from toks[pos] on, one per ',' and one before ')', onto the reversed list acc.
+  (def- empty-args ((toks str) (pos i64) (acc (list FExpr))) -> (values i64 (list FExpr))
+    (let ((k (fxand (tlo toks pos) 63)))
+      (cond ((fx= k 18) (empty-args toks (fx+ pos 1) (cons (FEmptyArg) acc)))
+            ((fx= k 17) (values pos (cons (FEmptyArg) acc)))
+            (t (values pos acc)))))
+
+  ;; Self-tail-recursive precedence climbing over explicit PFrames (O(1) Wasm32 stack). Phase 0 reads an operand, 1 follows it.
+  ;; A unary operator is a PFBinRhs with an FEmptyArg lhs and min-prec 6, so it applies right after its operand and any '%'.
   (def- parse-loop ((s str) (toks str) (pos i64) (min-prec i64) (depth i64) (max-d i64)
                     (stk (list PFrame)) (phase i64) (val FExpr)) -> (r/Result FExpr str)
     (cond
@@ -456,47 +454,19 @@
          (let* ((lo (tlo toks pos)) (k (fxand lo 63)) (p1 (fx+ pos 1)))
            (cond
              ((or (fx= k 28) (fx= k 29))
-              (parse-loop s toks p1 min-prec (fx+ depth 1) max-d
-                          (cons (PFUnary (if (fx= k 28) '+ '-) depth) stk) 0 val))
+              (parse-loop s toks p1 6 (fx+ depth 1) max-d
+                          (cons (PFBinRhs (if (fx= k 28) '+ '-) (FEmptyArg) min-prec depth) stk) 0 val))
              ((fx= k 16)
               (parse-loop s toks p1 1 (fx+ depth 1) max-d (cons (PFParen min-prec depth) stk) 0 val))
              ((and (fx= k 15) (fx= (fxand (tlo toks p1) 63) 16))
-              (let* ((fn-name (normalize-fn-name-slice s (fxshr lo 6) (thi toks pos)))
-                     (a0 (fx+ pos 2)) (ak (fxand (tlo toks a0) 63)))
-                (cond
-                  ((fx= ak 17) (parse-loop s toks (fx+ a0 1) min-prec depth max-d stk 1 (FCall fn-name nil)))
-                  ((fx= ak 18)
-                   (parse-loop s toks (fx+ a0 1) 1 depth max-d
-                               (cons (PFCallArg fn-name (list (FEmptyArg)) min-prec depth) stk) 3 val))
-                  (t (parse-loop s toks a0 1 (fx+ depth 1) max-d
-                                 (cons (PFCallArg fn-name nil min-prec depth) stk) 0 val)))))
+              (let* ((fn-name (normalize-fn-name-slice s (fxshr lo 6) (thi toks pos))) (a0 (fx+ pos 2)))
+                (bind (p1 acc) (if (fx= (fxand (tlo toks a0) 63) 18) (empty-args toks a0 nil) (values a0 nil))
+                  (if (fx= (fxand (tlo toks p1) 63) 17)
+                    (parse-loop s toks (fx+ p1 1) min-prec depth max-d stk 1 (FCall fn-name (reverse acc)))
+                    (parse-loop s toks p1 1 (fx+ depth 1) max-d (cons (PFCallArg fn-name acc min-prec depth) stk) 0 val)))))
              (t (match (parse-leaf-primary s toks pos lo k)
                   ((PErr e) (r/Err e))
                   ((POk e1 nxt) (parse-loop s toks nxt min-prec depth max-d stk 1 e1))))))))
-      ((fx= phase 1)
-       (cond
-         ((fx= (fxand (tlo toks pos) 63) 33)
-          (match (parse-pct-tail toks val pos depth max-d)
-            ((PErr e) (r/Err e))
-            ((POk e1 nxt) (parse-loop s toks nxt min-prec depth max-d stk 1 e1))))
-         ((null stk) (parse-loop s toks pos min-prec depth max-d stk 2 val))
-         (t
-          (match (car stk)
-            ((PFUnary op prev-d) (parse-loop s toks pos min-prec prev-d max-d (cdr stk) 1 (FUnary op val)))
-            (_ (parse-loop s toks pos min-prec depth max-d stk 2 val))))))
-      ((fx= phase 3)
-       (match (car stk)
-         ((PFCallArg fn-name acc sm call-d)
-          (let ((k (fxand (tlo toks pos) 63)))
-            (cond
-              ((fx= k 17)
-               (parse-loop s toks (fx+ pos 1) sm call-d max-d (cdr stk) 1
-                           (FCall fn-name (reverse (cons (FEmptyArg) acc)))))
-              ((fx= k 18)
-               (parse-loop s toks (fx+ pos 1) 1 call-d max-d
-                           (cons (PFCallArg fn-name (cons (FEmptyArg) acc) sm call-d) (cdr stk)) 3 val))
-              (t (parse-loop s toks pos 1 (fx+ call-d 1) max-d stk 0 val)))))
-         (_ (r/Err "xlsx: internal formula parser state"))))
       (t
        (let* ((k (fxand (tlo toks pos) 63)) (prec (bin-prec k)))
          (cond
@@ -505,6 +475,10 @@
               (r/Err "xlsx: formula nesting exceeds max-formula-depth")
               (parse-loop s toks (fx+ pos 1) (fx+ prec 1) (fx+ depth 1) max-d
                           (cons (PFBinRhs (op-kind-sym k) val min-prec (fx+ depth 1)) stk) 0 val)))
+           ((fx= k 33)
+            (match (parse-pct-tail toks val pos depth max-d)
+              ((PErr e) (r/Err e))
+              ((POk e1 nxt) (parse-loop s toks nxt min-prec depth max-d stk 1 e1))))
            ((null stk)
             (if (fx= k 0) (r/Ok val) (r/Err "xlsx: unexpected trailing token in formula")))
            (t (match (car stk)
@@ -513,17 +487,14 @@
                    (parse-loop s toks (fx+ pos 1) sm saved-d max-d (cdr stk) 1 val)
                    (r/Err "xlsx: missing closing ')' in formula")))
                 ((PFBinRhs bop blhs outer-min next-d)
-                 (parse-loop s toks pos outer-min next-d max-d (cdr stk) 2 (FBin bop blhs val)))
+                 (parse-loop s toks pos outer-min next-d max-d (cdr stk) 1
+                             (match blhs ((FEmptyArg) (FUnary bop val)) (_ (FBin bop blhs val)))))
                 ((PFCallArg fn-name acc sm call-d)
-                 (cond
-                   ((fx= k 18)
-                    (parse-loop s toks (fx+ pos 1) 1 call-d max-d
-                                (cons (PFCallArg fn-name (cons val acc) sm call-d) (cdr stk)) 3 val))
-                   ((fx= k 17)
-                    (parse-loop s toks (fx+ pos 1) sm call-d max-d (cdr stk) 1
-                                (FCall fn-name (reverse (cons val acc)))))
-                   (t (r/Err "xlsx: expected ',' or ')' in function call"))))
-                (_ (r/Err "xlsx: internal formula parser state")))))))))
+                 (if (not (or (fx= k 18) (fx= k 17))) (r/Err "xlsx: expected ',' or ')' in function call")
+                   (bind (p1 acc1) (if (fx= k 18) (empty-args toks (fx+ pos 1) (cons val acc)) (values pos (cons val acc)))
+                     (if (fx= (fxand (tlo toks p1) 63) 17)
+                       (parse-loop s toks (fx+ p1 1) sm call-d max-d (cdr stk) 1 (FCall fn-name (reverse acc1)))
+                       (parse-loop s toks p1 1 (fx+ call-d 1) max-d (cons (PFCallArg fn-name acc1 sm call-d) (cdr stk)) 0 val))))))))))))
 
   ;; Parse an Excel formula string (with or without leading '=') into FExpr under max-depth (capped at 64).
   (def xlsx-parse-formula-ast ((src str) (max-depth i64)) -> (r/Result FExpr str)
