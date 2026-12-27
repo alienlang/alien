@@ -50,7 +50,7 @@
   (def (copy-row-vec v) ((src (vec v)) (i i64) (n i64) (dst (!vec v))) -> (!vec v)
     (if (fx>= i n) dst (copy-row-vec src (fx+ i 1) n (vec-set dst i (at src i)))))
   ;; Non-NULL values with duplicates removed (first occurrences, in order).
-  (def (distinct-vals v) ((vs (list v)) (null-p (fn (v) bool)) (vkey (fn (v) v)) (seen (map v bool)) (acc (list v))) -> (list v)
+  (def (distinct-vals v) ((vs (list v)) (null-p (fn (v) bool)) (vkey (fn (v) v)) (seen (!map v bool)) (acc (list v))) -> (list v)
     (cond
       ((null vs) (reverse acc))
       ((funcall null-p (car vs)) (distinct-vals (cdr vs) null-p vkey seen acc))
@@ -65,7 +65,7 @@
   ;; First n values of a vector (zero-copy when n >= len).
   (def (vtake-vec v) ((a (vec v)) (n i64)) -> (vec v)
     (cond
-      ((fx>= n (len a)) a)
+      ((fx>= n (vec-len a)) a)
       ((fx<= n 0) (vec))
       (t (apply vec (vlist-pre a (fx- n 1) nil)))))
   ;; True when a bound expression has no column references at any depth and no subqueries.
@@ -312,7 +312,16 @@
 
   ;; Key of the first n values of a row, each normalized by kf.
   (def- (eval-prefix-key v) ((row (vec v)) (i i64) (n i64) (kf (fn (v) v)) (acc (list v))) -> (list v)
-    (if (fx>= i n) (reverse acc) (eval-prefix-key row (fx+ i 1) n kf (cons (funcall kf (at row i)) acc))))
+    (cond
+      ((fx= i 0)
+       (case n
+         (1 (list (funcall kf (at row 0))))
+         (2 (list (funcall kf (at row 0)) (funcall kf (at row 1))))
+         (3 (list (funcall kf (at row 0)) (funcall kf (at row 1)) (funcall kf (at row 2))))
+         (else (if (fx<= n 0) nil (eval-prefix-key row 1 n kf (cons (funcall kf (at row 0)) acc))))))
+      ((fx>= i n) (reverse acc))
+      (t
+       (eval-prefix-key row (fx+ i 1) n kf (cons (funcall kf (at row i)) acc)))))
 
   ;; Rows with duplicates (on the first n columns) removed, keeping first occurrences in order.
   (def (eval-dedupe v) ((rows (list (vec v))) (n i64) (kf (fn (v) v)) (seen (!map (list v) bool)) (acc (list (vec v)))) -> (list (vec v))
@@ -363,7 +372,7 @@
 
   ;; Row count of a partial result.
   (def- (comp-count v) ((st (CompAcc v))) -> i64
-    (match st ((CSet m) (len m)) ((CBag _r c) c)))
+    (match st ((CSet m) (map-len m)) ((CBag _r c) c)))
 
   ;; Applies the compound operators to the remaining terms in O(rows read) per step.
   (def- (comp-loop tm v) ((st (CompAcc v)) (terms (list tm)) (ops (list i64)) (sets i64) (n i64) (srt bool) (need i64)
@@ -428,7 +437,7 @@
     (if (null vals) (reverse acc) (eval-values-rows (cdr vals) mk (cons (funcall mk (car vals)) acc))))
 
   ;; Accumulates rows by group key (each bucket in reverse input order).
-  (def- (group-collect-g v) ((rows (list (vec v))) (gk (fn ((vec v)) (list v))) (m (map (list v) (list (vec v))))) -> (map (list v) (list (vec v)))
+  (def- (group-collect-g v) ((rows (list (vec v))) (gk (fn ((vec v)) (list v))) (m (!map (list v) (list (vec v))))) -> (map (list v) (list (vec v)))
     (if (null rows) m
       (let ((k (funcall gk (car rows))))
         (group-collect-g (cdr rows) gk (put m k (cons (car rows) (get-or m k nil)))))))
@@ -509,7 +518,7 @@
   ;; Converts all verified literal VALUES rows into typed vectors.
   (def (eval-lit-rows e v) ((rows (list (list e))) (affs (vec i64)) (nul v) (cv (fn (e i64) v)) (acc (list (vec v)))) -> (list (vec v))
     (if (null rows) (reverse acc)
-      (eval-lit-rows (cdr rows) affs nul cv (cons (lit-row-fill-g (car rows) affs 0 (vec-make (len affs) nul) cv) acc))))
+      (eval-lit-rows (cdr rows) affs nul cv (cons (lit-row-fill-g (car rows) affs 0 (vec-make (vec-len affs) nul) cv) acc))))
 
   ;; Replaces assigned columns in an affine row vector via set1.
   (def- (set-vals-g e v) ((row (!vec v)) (pos (list i64)) (exprs (list e)) (old (vec v)) (set1 (fn (i64 e (vec v)) v))) -> (vec v)
@@ -519,7 +528,7 @@
   (def (eval-updated-rows e v) ((slots (list i64)) (pos (list i64)) (exprs (list e)) (rd (fn (i64) (vec v)))
                                 (set1 (fn (i64 e (vec v)) v)) (acc (list (vec v)))) -> (list (vec v))
     (if (null slots) (reverse acc)
-      (let* ((old (funcall rd (car slots))) (n (len old))
+      (let* ((old (funcall rd (car slots))) (n (vec-len old))
              (row (if (or (null pos) (fx= n 0)) old (set-vals-g (copy-row-vec old 0 n (vec-make n (at old 0))) pos exprs old set1))))
         (eval-updated-rows (cdr slots) pos exprs rd set1 (cons row acc)))))
 
@@ -957,7 +966,7 @@
                        (match pix
                          ((IntUniqIndex _n col _a lo hi nh ents)
                           (let ((rn (colbank-nlen rcb)))
-                            (if (and (fx= col 0) (fx= lo 1) (fx= hi rn) (fx= nh 0) (fx= (len ents) 0) (fx> rn 0) (fx<= rn 16384) (fx> base-n rn))
+                            (if (and (fx= col 0) (fx= lo 1) (fx= hi rn) (fx= nh 0) (fx= (map-len ents) 0) (fx> rn 0) (fx<= rn 16384) (fx> base-n rn))
                               (let ((rch (col-flatten-cb rcb)) (rks (colbank-kinds rcb)))
                                 (if (null rfc)
                                   (values t l lkc rks rch nil em (fxor (fxshl rw 16) lw))

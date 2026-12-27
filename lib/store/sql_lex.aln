@@ -292,7 +292,17 @@
 
   ;; Words that cannot be used as bare identifiers.
   (def reserved-p ((w str)) -> bool
-    (fx>= (string-find
-            "|select|from|where|group|by|having|order|limit|offset|union|all|intersect|except|join|inner|left|right|full|outer|cross|natural|on|using|as|and|or|not|null|is|in|between|like|escape|case|when|then|else|end|exists|distinct|insert|into|values|update|set|delete|create|table|drop|index|primary|unique|default|check|references|foreign|constraint|with|asc|desc|cast|collate|glob|isnull|notnull|true|false|"
-            (cat "|" w "|") 0)
-          0)))
+    (let ((ln (string-length w)))
+      (if (or (fx< ln 2) (fx> ln 10)) nil
+        (case ln
+          (2 (case (byte w 0) ((97) (equal w "as")) ((98) (equal w "by")) ((105) (or (equal w "is") (equal w "in"))) ((111) (or (equal w "on") (equal w "or"))) (else nil)))
+          (3 (case (byte w 0) ((97) (or (equal w "all") (equal w "and") (equal w "asc"))) ((101) (equal w "end")) ((110) (equal w "not")) ((115) (equal w "set")) (else nil)))
+          (4 (case (byte w 0) ((99) (or (equal w "case") (equal w "cast"))) ((100) (or (equal w "drop") (equal w "desc"))) ((101) (equal w "else")) ((102) (or (equal w "from") (equal w "full"))) ((103) (equal w "glob")) ((105) (equal w "into")) ((106) (equal w "join")) ((108) (or (equal w "left") (equal w "like"))) ((110) (equal w "null")) ((116) (or (equal w "then") (equal w "true"))) ((119) (or (equal w "when") (equal w "with"))) (else nil)))
+          (5 (case (byte w 0) ((99) (or (equal w "cross") (equal w "check"))) ((102) (equal w "false")) ((103) (equal w "group")) ((105) (or (equal w "inner") (equal w "index"))) ((108) (equal w "limit")) ((111) (or (equal w "order") (equal w "outer"))) ((114) (equal w "right")) ((116) (equal w "table")) ((117) (or (equal w "union") (equal w "using"))) ((119) (equal w "where")) (else nil)))
+          (6 (case (byte w 0) ((99) (equal w "create")) ((100) (equal w "delete")) ((101) (or (equal w "except") (equal w "escape") (equal w "exists"))) ((104) (equal w "having")) ((105) (or (equal w "insert") (equal w "isnull"))) ((111) (equal w "offset")) ((115) (equal w "select")) ((117) (or (equal w "update") (equal w "unique"))) ((118) (equal w "values")) (else nil)))
+          (7 (case (byte w 0) ((98) (equal w "between")) ((99) (equal w "collate")) ((100) (equal w "default")) ((102) (equal w "foreign")) ((110) (or (equal w "natural") (equal w "notnull"))) ((112) (equal w "primary")) (else nil)))
+          (8 (case (byte w 0) ((100) (equal w "distinct")) (else nil)))
+          (9 (case (byte w 0) ((105) (equal w "intersect")) (else nil)))
+          (10 (case (byte w 0) ((99) (equal w "constraint")) ((114) (equal w "references")) (else nil)))
+          (else nil)))))
+)

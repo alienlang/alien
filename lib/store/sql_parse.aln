@@ -101,7 +101,7 @@
   ;; Token at index i (the end token past the last).
   (def tk ((p Ps) (i i64)) -> Tok
     (let ((ts (ps-toks p)))
-      (if (fx< i (len ts)) (at ts i) (at ts (fx- (len ts) 1)))))
+      (if (fx< i (vec-len ts)) (at ts i) (at ts (fx- (vec-len ts) 1)))))
 
   ;; Raises SQLite's syntax error naming the token at i.
   (def perr ((p Ps) (i i64)) -> i64
@@ -190,12 +190,33 @@
       (check-depth p (fx+ d 1))
       (fx+ d 1)))
 
-  ;; True when token t1 ends an expression (',', ')', ';', or EOF), so no binary/postfix operator can follow.
+  ;; True when token t1 cannot continue an expression: only a binary operator (codes 10..28) or a hot
+  ;; expression keyword (OR..COLLATE, codes 30..39) can, so FROM, AS, an alias, a comma and EOF all stop it.
   (def- expr-stop-p ((t1 Tok)) -> bool
-    (let ((k (tok-kind t1)))
-      (or (fx= k 8) (and (fx= k 6) (let ((c (tok-num t1))) (or (fx= c 1) (fx= c 2) (fx= c 3)))))))
+    (let ((c (tok-code t1)))
+      (not (or (and (fx>= c 10) (fx<= c 28)) (and (fx>= c 30) (fx<= c 39))))))
 
-  ;; expr := or-expr (with fast literal shortcut when the next token is ',', ')', ';', or EOF).
+  ;; Simple column, star or parameter expression at i when the next token ends it, else nil. This is the
+  ;; exact tree the full precedence chain builds, without walking nine levels that all decline.
+  (def- p-simple ((p Ps) (i i64) (t0 Tok)) -> (values (? Expr) i64)
+    (let ((k (tok-kind t0)) (t1 (tk p (fx+ i 1))))
+      (cond
+        ((fx= k 7) (if (expr-stop-p t1) (values (EParam (tok-num t0)) (fx+ i 1)) (values nil i)))
+        ((and (fx= k 6) (fx= (tok-num t0) 12))
+         (if (expr-stop-p t1) (values (EStar nil "") (fx+ i 1)) (values nil i)))
+        ((not (and (or (fx= k 1) (fx= k 2)) (fx= (tok-code t0) 0) (ident-p p i))) (values nil i))
+        ((and (fx= (tok-kind t1) 6) (fx= (tok-num t1) 5))
+         (let ((t2 (tk p (fx+ i 2))))
+           (cond ((and (fx= (tok-kind t2) 6) (fx= (tok-num t2) 12) (expr-stop-p (tk p (fx+ i 3))))
+                  (values (EStar t (string-downcase (tok-text t0))) (fx+ i 3)))
+                 ((and (ident-p p (fx+ i 2)) (expr-stop-p (tk p (fx+ i 3))))
+                  (values (ECol t (string-downcase (tok-text t0)) (string-downcase (tok-text t2))) (fx+ i 3)))
+                 (t (values nil i)))))
+        ((and (expr-stop-p t1) (not (and (fx= (tok-kind t1) 6) (fx= (tok-num t1) 4))))
+         (values (ECol nil "" (string-downcase (tok-text t0))) (fx+ i 1)))
+        (t (values nil i)))))
+
+  ;; expr := or-expr (with fast literal and simple-column shortcuts when no operator can follow).
   (def- p-expr ((p Ps) (i i64) (d i64)) -> (values Expr i64)
     (progn
       (check-depth p d)
@@ -213,7 +234,8 @@
                 (let ((k1 (tok-kind (tk p (fx+ i 1))))) (or (fx= k1 3) (fx= k1 4)))
                 (expr-stop-p (tk p (fx+ i 2))))
            (values (neg-num-expr (tk p (fx+ i 1))) (fx+ i 2)))
-          (t (p-or p i (fx+ d 1)))))))
+          (t (bind (simple j) (p-simple p i t0)
+               (if simple (values simple j) (p-or p i (fx+ d 1)))))))))
 
   ;; OR chains.
   (def- p-or ((p Ps) (i i64) (d i64)) -> (values Expr i64)
@@ -712,7 +734,7 @@
   ;; VALUES rows: (e, ...), (e, ...)
   (def- p-rows ((p Ps) (i i64) (d i64) (acc (list (list Expr)))) -> (values (list (list Expr)) i64)
     (let* ((ts (ps-toks p))
-           (n (len ts)))
+           (n (vec-len ts)))
       (if (and (fx< i n) (fx= (tok-code (at ts i)) 4))
         (bind (xs j1 ok) (p-lit-row ts n (fx+ i 1) nil)
           (if ok

@@ -105,7 +105,7 @@
                  (values (fxor (fxshl acc 7) b) (fx+ p 1))
                  (varint-more s (fx+ p 1) end (fxor (fxshl acc 7) (fxand b 127)) (fx+ n 1)))))))
 
-  ;; Decode the common one- and two-byte forms in the caller before entering the general loop.
+  ;; Decode the common one- to three-byte forms in the caller before entering the general loop.
   (defmacro short-varint (s p end more)
     `(if (or (fx< ,p 0) (fx>= ,p ,end) (fx> ,end (len ,s))) (values 0 -1)
        (let* ((b# (byte ,s ,p)) (q# (fx+ ,p 1)))
@@ -113,7 +113,12 @@
                ((fx>= q# ,end) (values 0 -1))
                (t (let* ((c# (byte ,s q#)) (v# (fxor (fxshl (fxand b# 127) 7) (fxand c# 127)))
                          (r# (fx+ q# 1)))
-                    (if (fx< c# 128) (values v# r#) (,more ,s r# ,end v# 2))))))))
+                    (cond ((fx< c# 128) (values v# r#))
+                          ((fx>= r# ,end) (values 0 -1))
+                          (t (let ((e# (byte ,s r#)))
+                               (if (fx< e# 128)
+                                 (values (fxor (fxshl v# 7) e#) (fx+ r# 1))
+                                 (,more ,s (fx+ r# 1) ,end (fxor (fxshl v# 7) (fxand e# 127)) 3)))))))))))
 
   ;; SQLite big-endian varint at p (1 to 9 bytes, the ninth contributing 8 bits) as an exact signed
   ;; 64-bit integer; returns (value next) or (0 -1) when it runs past end.
@@ -147,7 +152,7 @@
   ;; Exact f64 of binary64 bits given as unsigned 32-bit halves (sign, -0.0, subnormals, infinities;
   ;; every NaN payload becomes the native quiet NaN).
   (def f64-from-bits ((tab f64-vec) (hi i64) (lo i64)) -> f64
-    (let* ((tb (if (fx>= (len tab) 2099) tab (pow2-table)))
+    (let* ((tb (if (fx>= (f64-vec-len tab) 2099) tab (pow2-table)))
            (e (fxand (fxshr hi 20) 2047))
            (m (fxor (fxshl (fxand hi 1048575) 32) lo))
            (mag (cond ((fx= e 0) (f64* (f64 m) (at tb 0)))
@@ -163,7 +168,7 @@
   (def- u64-to-f64 ((tab f64-vec) (hi i64) (lo i64)) -> f64
     (if (fx< hi 2097152)
       (f64 (fxor (fxshl hi 32) lo))
-      (let* ((tb (if (fx>= (len tab) 2099) tab (pow2-table)))
+      (let* ((tb (if (fx>= (f64-vec-len tab) 2099) tab (pow2-table)))
              (s (fx- (fx+ 32 (bit-length hi 0)) 53))
              (top (fxor (fxshl hi (fx- 32 s)) (fxshr lo s)))
              (rem (fxand lo (fx- (fxshl 1 s) 1)))
@@ -276,10 +281,10 @@
       (if (or (fx< ps 512) (fx> ps 65536) (not (fx= (fxand ps (fx- ps 1)) 0))
               (fx< u 480) (fx> u ps)
               (fx< np 0) (fx< rd 0) (fx> rd 2147483647)
-              (fx< (len (pager-pow2 pg)) 2099))
+              (fx< (f64-vec-len (pager-pow2 pg)) 2099))
         nil
-        (let* ((dp (fx/ (len (pager-data pg)) ps))
-               (fl (len (pager-frames pg)))
+        (let* ((dp (fx/ (string-length (pager-data pg)) ps))
+               (fl (i64-vec-len (pager-frames pg)))
                (fp (if (fx> fl 0) (fx- fl 1) 0))
                (max-rd (if (fx> fp dp) fp dp)))
           (and (fx<= rd max-rd)
@@ -291,36 +296,36 @@
     (let ((ps (pg-psize pg)))
       (cond ((or (fx< ps 512) (fx< pgno 1) (fx> pgno (pg-npages pg)) (fx= pgno (pg-lock pg))) -1)
             ((fx<= pgno (pg-readable pg))
-             (let* ((fr (pg-frames pg)) (w (if (fx> (len fr) pgno) (at fr pgno) -1)))
+             (let* (((fr i64-vec) (pg-frames pg)) (w (if (fx> (i64-vec-len fr) pgno) (i64-vec-ref fr pgno) -1)))
                (if (fx>= w 0)
-                 (if (fx<= ps (fx- (len (pg-wal pg)) w)) w -1)
-                 (let ((dlen (len (pg-data pg))) (idx (fx- pgno 1)))
+                 (if (fx<= ps (fx- (string-length (pg-wal pg)) w)) w -1)
+                 (let ((dlen (string-length (pg-data pg))) (idx (fx- pgno 1)))
                    (if (or (fx< dlen ps) (fx> idx (fx/ (fx- dlen ps) ps))) -1 (fx* idx ps))))))
             (t (let ((k (get-or (pg-xmap pg) pgno -1)))
-                 (if (or (fx< k 0) (fx>= k (len (pg-xoffs pg))))
+                 (if (or (fx< k 0) (fx>= k (i64-vec-len (pg-xoffs pg))))
                    -1
-                   (let ((w (at (pg-xoffs pg) k)))
-                     (if (or (fx< w 0) (fx> w (len (pg-wal pg))) (fx> ps (fx- (len (pg-wal pg)) w))) -1 w))))))))
+                   (let ((w (i64-vec-ref (pg-xoffs pg) k)))
+                     (if (or (fx< w 0) (fx> w (string-length (pg-wal pg))) (fx> ps (fx- (string-length (pg-wal pg)) w))) -1 w))))))))
 
   ;; The string that holds page pgno (the WAL when a committed frame overlays it).
   (def page-src ((pg Pager) (pgno i64)) -> str
     (if (fx> pgno (pg-readable pg)) (pg-wal pg)
-      (let ((fr (pg-frames pg)))
-        (if (and (fx>= pgno 0) (fx> (len fr) pgno) (fx>= (at fr pgno) 0)) (pg-wal pg) (pg-data pg)))))
+      (let (((fr i64-vec) (pg-frames pg)))
+        (if (and (fx>= pgno 0) (fx> (i64-vec-len fr) pgno) (fx>= (i64-vec-ref fr pgno) 0)) (pg-wal pg) (pg-data pg)))))
 
   ;; Index of page pgno (one page-base accepts) in a per-scan visited bitmap: the page number inside the
   ;; dense range, else a slot after it.
   (def page-slot ((pg Pager) (pgno i64)) -> i64
     (if (fx<= pgno (pg-readable pg)) pgno
       (let ((k (get-or (pg-xmap pg) pgno 0)))
-        (if (or (fx< k 0) (fx>= k (len (pg-xmap pg)))) 0 (fx+ (fx+ (pg-readable pg) 1) k)))))
+        (if (or (fx< k 0) (fx>= k (map-len (pg-xmap pg)))) 0 (fx+ (fx+ (pg-readable pg) 1) k)))))
 
   ;; Largest index page-slot returns (bounded by the input size, always >= 0).
   (def slot-limit ((pg Pager)) -> i64
     (let* ((rd (if (fx< (pg-readable pg) 0) 0 (pg-readable pg)))
            (np (if (fx< (pg-npages pg) 0) 0 (pg-npages pg)))
            (d (if (fx< rd np) rd np)))
-      (if (fx= (len (pg-xmap pg)) 0) d (fx+ rd (len (pg-xmap pg))))))
+      (if (fx= (map-len (pg-xmap pg)) 0) d (fx+ rd (map-len (pg-xmap pg))))))
 
   ;; Offset of the B-tree page header within a page: 100 on page 1, else 0.
   (def page-hdr ((pgno i64)) -> i64

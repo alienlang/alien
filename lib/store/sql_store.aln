@@ -10,7 +10,7 @@
           table-cols table-rows table-indexes table-meta table-sorted-ok?
           table-live col-name col-aff find-table table-exists index-build find-index table-insert table-insert-batch
           bulk-insert-rows table-delete table-delete-batch table-update table-update-batch rowid-order scan-slots table-scan-rows table-scan-rows-mask table-scan-filter table-scan-filter-mask
-          table-matching-slots rows-at
+          table-matching-slots rows-at rows-at-mask
           pvec-filter-flat try-fast-insert try-fast-insert-c try-fast-insert-multi make-int-cache make-bulk-cache reserved-obj-p
           has-auto-index-p schema-put col-positions-map ctas-defs build-table remove-index table-with-indexes
           ddl-drop-table ddl-create-index ddl-drop-index)
@@ -175,7 +175,7 @@
 
   ;; Flushes 1..64 buffered tail rows into 512-row ColBank chunks in one shot (O(1) when empty, ~2 us for 64 rows!).
   (def- (cm-flush-tail v) ((cm (ColMat v)) (tl (vec (vec v)))) -> (ColMat v)
-    (let ((tn (len tl)))
+    (let ((tn (vec-len tl)))
       (if (fx= tn 0) cm
         (let* ((cb (colmat-cb cm)) (ks (colbank-kinds cb)) (nc (i32-vec-len ks)) (ext (colmat-ext cm))
                (chs (colbank-chunks cb)) (cbn (colbank-nlen cb)) (rem (fxand cbn 511))
@@ -221,13 +221,13 @@
   (def- (rs-set v) ((rs0 (RowStore v)) (slot i64) (row (vec v))) -> (RowStore v)
     (let ((cm (rowstore-cm rs0)) (nl (rowstore-nlen rs0)) (tl (rowstore-tail rs0)))
       (if (not (null cm))
-        (if (fx= (len row) 0)
+        (if (fx= (vec-len row) 0)
           (let* ((cb (colmat-cb cm)) (cbn (colbank-nlen cb)))
             (if (fx>= slot cbn)
               (make-rowstore (pvec-empty) (vec) nl (cm-set-del (cm-flush-tail cm tl) slot 1))
               (make-rowstore (pvec-empty) tl nl (cm-set-del cm slot 1))))
           (let* ((cb (colmat-cb cm)) (cbn (colbank-nlen cb)) (ks (colbank-kinds cb)) (nc (i32-vec-len ks)) (ext (colmat-ext cm)))
-            (if (and (fx= (len row) nc) (cm-row-fits? ext ks row 0 nc))
+            (if (and (fx= (vec-len row) nc) (cm-row-fits? ext ks row 0 nc))
               (if (fx>= slot cbn)
                 (make-rowstore (pvec-empty) (put tl (fx- slot cbn) row) nl cm)
                 (let* ((ci (fxshr slot 9)) (off (fxand slot 511)) (chs (colbank-chunks cb)) (ch (pvec-ref chs ci))
@@ -250,7 +250,7 @@
     (let ((cm (rowstore-cm rs0)) (nl (rowstore-nlen rs0)) (tl (rowstore-tail rs0)))
       (if (not (null cm))
         (let* ((cb (colmat-cb cm)) (ks (colbank-kinds cb)) (nc (i32-vec-len ks)) (ext (colmat-ext cm)))
-          (if (and (fx= (len row) nc) (cm-row-fits? ext ks row 0 nc))
+          (if (and (fx= (vec-len row) nc) (cm-row-fits? ext ks row 0 nc))
             (let ((t1 (rvec-append1 tl row)))
               (if (fx= (len t1) 64)
                 (make-rowstore (pvec-empty) (vec) (fx+ nl 1) (cm-flush-tail cm t1))
@@ -372,7 +372,7 @@
            ix
            (let ((iv (n-val (to-int v))))
              (cond
-               ((and (fixnump iv) (fx= iv (fx+ hi 1)) (fx= slot hi) (or (fx= (len ents) 0) (not (has ents iv))))
+               ((and (fixnump iv) (fx= iv (fx+ hi 1)) (fx= slot hi) (or (fx= (map-len ents) 0) (not (has ents iv))))
                 (IntUniqIndex name col auto lo iv nh ents))
                ((and (fixnump iv) (fx>= iv lo) (fx<= iv hi))
                 (let ((nh1 (if (fx= (get-or ents iv -2) -1) (fx- nh 1) nh))
@@ -395,12 +395,12 @@
              (if (and (fixnump iv) (fx>= iv lo) (fx<= iv hi))
                (cond
                  ((fx= iv hi)
-                  (let ((e1 (if (fx= (len ents) 0) ents (del ents iv))))
+                  (let ((e1 (if (fx= (map-len ents) 0) ents (del ents iv))))
                     (if (fx= lo hi)
                       (IntUniqIndex name col auto 1 0 0 e1)
                       (IntUniqIndex name col auto lo (fx- hi 1) nh e1))))
                  ((fx= iv lo)
-                  (IntUniqIndex name col auto (fx+ lo 1) hi nh (if (fx= (len ents) 0) ents (del ents iv))))
+                  (IntUniqIndex name col auto (fx+ lo 1) hi nh (if (fx= (map-len ents) 0) ents (del ents iv))))
                  (t (IntUniqIndex name col auto lo hi (fx+ nh 1) (put ents iv -1))))
                (IntUniqIndex name col auto lo hi nh (del ents iv)))))))
       ((Index name cols uq auto ents)
@@ -534,7 +534,7 @@
         ((fx>= i (rs-len rows)) ix)
         (t
          (let ((row (rs-ref rows i)))
-           (if (fx= (len row) 0)
+           (if (fx= (vec-len row) 0)
              (index-build null-p key to-int n-val ix rows (fx+ i 1) tb)
              (match ix
                ((IntUniqIndex _n col _a lo hi nh ents)
@@ -556,7 +556,7 @@
   (def- (check-notnull v n) ((null-p (fn (v) bool)) (tb (Table v n)) (row (vec v)) (i i64)) -> bool
     (let ((cols (table-cols tb)))
       (cond
-        ((fx>= i (len cols)) t)
+        ((fx>= i (vec-len cols)) t)
         ((match (at cols i) ((Column _n _l _a nn _d) (and nn (null-p (at row i)))))
          (fail (cat "NOT NULL constraint failed: " (table-name-of tb) "." (col-name (at cols i)))))
         (t (check-notnull null-p tb row (fx+ i 1))))))
@@ -566,7 +566,7 @@
     (if (fx>= i (rs-len rows))
       (if any best (make-n 0))
       (let ((row (rs-ref rows i)))
-        (if (fx= (len row) 0)
+        (if (fx= (vec-len row) 0)
           (scan-maxid to-int n-val make-n rows ipk (fx+ i 1) best any)
           (let ((v (to-int (at row ipk))))
             (scan-maxid to-int n-val make-n rows ipk (fx+ i 1) (if (or (not any) (> (n-val v) (n-val best))) v best) t))))))
@@ -631,7 +631,7 @@
            (match (car ixs)
              ((IntUniqIndex ixn col auto lo hi nh ents)
               (let* ((iv (if (fx= col ipk) (n-val v-ipk) (n-val (to-int (at row col)))))
-                     (seq-ok (and (fixnump iv) (fx= iv (fx+ hi 1)) (fx= slot hi) (or (fx= (len ents) 0) (not (has ents iv)))))
+                     (seq-ok (and (fixnump iv) (fx= iv (fx+ hi 1)) (fx= slot hi) (or (fx= (map-len ents) 0) (not (has ents iv)))))
                      (in-rng (and (not seq-ok) (fixnump iv) (fx>= iv lo) (fx<= iv hi)))
                      (dup (cond
                             (seq-ok nil)
@@ -691,7 +691,7 @@
              (vn (to-int (at row ipk)))
              (iv (n-val vn))
              (slot nlen)
-             (seq-ok (and (fixnump iv) (fx= iv (fx+ hi 1)) (fx= slot hi) (or (fx= (len ents) 0) (not (has ents iv)))))
+             (seq-ok (and (fixnump iv) (fx= iv (fx+ hi 1)) (fx= slot hi) (or (fx= (map-len ents) 0) (not (has ents iv)))))
              (in-rng (and (not seq-ok) (fixnump iv) (fx>= iv lo) (fx<= iv hi)))
              (dup (cond
                     (seq-ok nil)
@@ -778,7 +778,7 @@
                        (put row0 ipk (int-val (make-n (if (>= (n-val maxid) 9223372036854775807)
                                                         (free-rowid make-n int-val (IntUniqIndex ixn ipk auto lo hi nh ents) 1) (+ (n-val maxid) 1))))))
                       (t (fail "datatype mismatch")))))
-          (if (not (and (fx= (len row) nc) (cm-row-fits? (colmat-ext cm) ks row 0 nc)))
+          (if (not (and (fx= (vec-len row) nc) (cm-row-fits? (colmat-ext cm) ks row 0 nc)))
             (let* ((chs2 (funcall flush chs buf boff nlen))
                    (cm2 (colmat-with-dels (colmat-with-cb cm (make-colbank ks chs2 nlen)) (cm-dels-pad (colmat-dels cm) (pvec-len chs2))))
                    (rs1 (rs-ensure-rows (make-rowstore (pvec-empty) (vec) nlen cm2)))
@@ -786,7 +786,7 @@
               (table-insert-batch-ex null-p key int-p to-int n-val make-n int-val tb1 pending (null nn)))
             (let* ((_nn (if (pairp nn) (check-nn-list null-p tname cols nn row) t))
                    (vn (to-int (at row ipk))) (iv (n-val vn)) (slot nlen)
-                   (seq-ok (and (fixnump iv) (fx= iv (fx+ hi 1)) (fx= slot hi) (or (fx= (len ents) 0) (not (has ents iv)))))
+                   (seq-ok (and (fixnump iv) (fx= iv (fx+ hi 1)) (fx= slot hi) (or (fx= (map-len ents) 0) (not (has ents iv)))))
                    (in-rng (and (not seq-ok) (fixnump iv) (fx>= iv lo) (fx<= iv hi)))
                    (dup (cond (seq-ok nil) (in-rng (or (fx= nh 0) (not (fx= (get-or ents iv -2) -1)))) (t (has ents iv))))
                    (_uq (if dup (fail (cat "UNIQUE constraint failed: " tname "." (col-name (at cols ipk)))) t))
@@ -816,10 +816,10 @@
               (if (fx= col ipk)
                 (let* ((cm (rowstore-cm rows))
                        (curmax (if maxok maxid (scan-maxid to-int n-val make-n rows ipk 0 (make-n 0) nil)))
-                       (nn (if no-nulls nil (notnull-indices cols (fx- (len cols) 1) nil))))
+                       (nn (if no-nulls nil (notnull-indices cols (fx- (vec-len cols) 1) nil))))
                   (cond
                     ((null cm)
-                     (let* ((tl (rowstore-tail rows)) (tn (len tl)) ((blk0 (!vec (vec v))) (clone-svec tl 0 tn (vec-make 64 (vec)))))
+                     (let* ((tl (rowstore-tail rows)) (tn (vec-len tl)) ((blk0 (!vec (vec v))) (clone-svec tl 0 tn (vec-make 64 (vec)))))
                        (batch-ipk-loop null-p int-p to-int n-val make-n int-val name cols nn ipk ixn auto meta
                                        (rowstore-blocks rows) blk0 tn (rowstore-nlen rows) live curmax sorted lo hi nh ents pending)))
                     ((pairp (cdr pending))
@@ -852,7 +852,7 @@
   ;; Apply each destination column's storage affinity to one bulk-import row.
   (def- (bulk-affinity-row v) ((aff (fn (v i64) v)) (cols (vec Column)) (row (vec v)) (i i64) (acc (list v)))
       -> (vec v)
-    (if (fx>= i (len cols))
+    (if (fx>= i (vec-len cols))
       (apply vec (reverse acc))
       (bulk-affinity-row aff cols row (fx+ i 1)
                          (cons (aff (at row i) (col-aff (at cols i))) acc))))
@@ -863,7 +863,7 @@
       tb
       (let ((row (car rows))
             (cols (table-cols tb)))
-        (if (not (fx= (len row) (len cols)))
+        (if (not (fx= (vec-len row) (vec-len cols)))
           (fail "bulk insert row has wrong column count")
           (bulk-insert-rows null-p key int-p to-int n-val make-n int-val aff (table-insert null-p key int-p to-int n-val make-n int-val tb (bulk-affinity-row aff cols row 0 nil)) (cdr rows))))))
 
@@ -891,7 +891,7 @@
                  (lo1 (cond ((and in-rng (fx= iv hi) (fx= lo hi)) 1) ((and in-rng (fx= iv lo)) (fx+ lo 1)) (t lo)))
                  (nh1 (if (and in-rng (not (fx= iv hi)) (not (fx= iv lo))) (fx+ nh 1) nh))
                  (e1 (cond ((not in-rng) (del ents iv))
-                           ((or (fx= iv hi) (fx= iv lo)) (if (fx= (len ents) 0) ents (del ents iv)))
+                           ((or (fx= iv hi) (fx= iv lo)) (if (fx= (map-len ents) 0) ents (del ents iv)))
                            (t (put ents iv -1)))))
             (cm-del-batch-lp chs ipk maxv st2 (fx- live 1) lo1 hi1 nh1 e1 ds cur-ci (u8-vec-set cur-du off 1) cur-iv (cdr slots)))
           (let* ((ds1 (if (fx>= cur-ci 0) (pvec-set ds cur-ci cur-du) ds))
@@ -956,7 +956,7 @@
       (if (null slots) (funcall commit chs)
         (let* ((sl (car slots)) (row (car rows)) (ci (fxshr sl 9)) (off (fxand sl 511))
                (same-pk (and (int-p (at row ipk)) (= (n-val (to-int (at row ipk))) (i64-vec-ref (at (colchunk-icols (pvec-ref chs ci)) ipk) off)))))
-          (if (and same-pk (fx= (len row) nc) (cm-row-fits? (colmat-ext cm) ks row 0 nc))
+          (if (and same-pk (fx= (vec-len row) nc) (cm-row-fits? (colmat-ext cm) ks row 0 nc))
             (if (or (fx< cur-ci 0) (fx= ci cur-ci))
               (cm-upd-batch-lp null-p key int-p to-int n-val tb cm ks nc ipk chs ci (cons (cons off row) acc) (cdr slots) (cdr rows))
               (let ((chs1 (pvec-set chs cur-ci (cm-upd-chunk (colmat-ext cm) ks (pvec-ref chs cur-ci) (reverse acc) 0 nc
@@ -982,7 +982,7 @@
 
   ;; Live rows of a table in slot order, with their slots.
   (def- (live-slots v) ((rows (RowStore v)) (i i64) (acc (list i64))) -> (list i64)
-    (if (fx< i 0) acc (live-slots rows (fx- i 1) (if (fx= (len (rs-ref rows i)) 0) acc (cons i acc)))))
+    (if (fx< i 0) acc (live-slots rows (fx- i 1) (if (fx= (vec-len (rs-ref rows i)) 0) acc (cons i acc)))))
   (def- (blk-rows-direct v) ((blk (vec (vec v))) (j i64) (no-del bool) (acc (list (vec v)))) -> (list (vec v))
     (if (fx< j 0) acc (let ((r (at blk j))) (blk-rows-direct blk (fx- j 1) no-del (if (or no-del (fx> (vec-len r) 0)) (cons r acc) acc)))))
   (def- (blocks-rows-direct v) ((bs (pvec (vec (vec v)))) (bi i64) (no-del bool) (acc (list (vec v)))) -> (list (vec v))
@@ -1166,6 +1166,9 @@
   ;; Rows at the given slots, in order.
   (def (rows-at v) ((rows (RowStore v)) (slots (list i64)) (acc (list (vec v)))) -> (list (vec v))
     (if (null slots) (reverse acc) (rows-at rows (cdr slots) (cons (rs-ref rows (car slots)) acc))))
+  ;; Masked rows at slots (mask < 0 boxes every column), in slot order.
+  (def (rows-at-mask v) ((rows (RowStore v)) (slots (list i64)) (mask i64) (acc (list (vec v)))) -> (list (vec v))
+    (if (null slots) (reverse acc) (rows-at-mask rows (cdr slots) mask (cons (rs-ref-mask rows (car slots) mask) acc))))
 
   ;; Lowercased lookup names of a table's columns.
   (def- col-lnames ((cols (vec Column)) (i i64) (acc (list str))) -> (list str)
@@ -1303,7 +1306,7 @@
   ;; Builds a table from column definitions and constraints, precomputing its RelMeta once.
   (def (build-table v n) ((zero n) (name str) (defs (list ColDef)) (tcons (list TblCons))) -> (Table v n)
     (let* ((cols0 (apply vec (make-columns defs (map) nil)))
-           (nc (len cols0))
+           (nc (vec-len cols0))
            (meta (build-relmeta-lower (col-lnames cols0 (fx- nc 1) nil) (col-names cols0 (fx- nc 1) nil)
                                       (col-affs cols0 (fx- nc 1) nil)))
            (cm (relmeta-colmap meta)))
@@ -1358,7 +1361,7 @@
     (if (fx>= j m)
       dst
       (let ((r (at blk j)))
-        (if (and (fx> (len r) 0) (or (not has-pred) (funcall pred r)))
+        (if (and (fx> (vec-len r) 0) (or (not has-pred) (funcall pred r)))
           (rs-flat-blk blk (fx+ j 1) m base pred has-pred (vec-set dst (fx+ base j) r))
           (rs-flat-blk blk (fx+ j 1) m base pred has-pred dst)))))
 
@@ -1374,7 +1377,7 @@
   (def- (cm-flat-lp v) ((cm (ColMat v)) (i i64) (n i64) (pred (fn ((vec v)) bool)) (has-pred bool) (dst (!vec (vec v)))) -> (!vec (vec v))
     (if (fx>= i n) dst
       (let ((r (cm-row-at cm i)))
-        (cm-flat-lp cm (fx+ i 1) n pred has-pred (if (and (fx> (len r) 0) (or (not has-pred) (funcall pred r))) (vec-set dst i r) dst)))))
+        (cm-flat-lp cm (fx+ i 1) n pred has-pred (if (and (fx> (vec-len r) 0) (or (not has-pred) (funcall pred r))) (vec-set dst i r) dst)))))
 
   ;; Materializes RowStore rows[0..n) into a flat vector, keeping only live rows passing pred (empty vec for rejected).
   (def (pvec-filter-flat v) ((rows0 (RowStore v)) (pred (fn ((vec v)) bool)) (has-pred bool)) -> (vec (vec v))
@@ -1384,7 +1387,7 @@
         ((not (null cm)) (cm-flat-lp (cm-flush-tail cm (rowstore-tail rows0)) 0 n pred has-pred (vec-make n (vec))))
         (t (let* ((bs (rowstore-blocks rows0)) (nb (pvec-len bs)) (tl (rowstore-tail rows0))
                   ((d0 (!vec (vec v))) (rs-flat-blocks bs 0 nb pred has-pred (vec-make n (vec))))
-                  ((d1 (!vec (vec v))) (rs-flat-blk tl 0 (len tl) (fxshl nb 6) pred has-pred d0)))
+                  ((d1 (!vec (vec v))) (rs-flat-blk tl 0 (vec-len tl) (fxshl nb 6) pred has-pred d0)))
              d1)))))
 
   ;; ---------------------------------------------------------------------------
@@ -1636,9 +1639,9 @@
        (if (and (null (rowstore-cm rows)) (fx>= ipk 0) maxok sorted (fx= live (rs-len rows)) (pairp ixs) (null (cdr ixs)))
          (match (car ixs)
            ((IntUniqIndex ixn col auto lo hi nh ents)
-            (if (and (fx= col ipk) (fx= lo 1) (fx= nh 0) (fx= (len ents) 0) (fx= hi live)
+            (if (and (fx= col ipk) (fx= lo 1) (fx= nh 0) (fx= (map-len ents) 0) (fx= hi live)
                      (or (fx= live 0) (let ((mv (n-val maxid))) (and (fixnump mv) (fx= mv hi)))))
-              (let* ((tl (rowstore-tail rows)) (tn (len tl))
+              (let* ((tl (rowstore-tail rows)) (tn (vec-len tl))
                      ((blk0 (!vec (vec v))) (clone-svec tl 0 tn (vec-make 64 (vec)))))
                 (bind (ok blks1 blk1 boff1 hi1 nxt scv1) (fi-blk-loop cfg i0 (rowstore-blocks rows) blk0 tn hi maxr scv)
                   (if ok
@@ -1681,7 +1684,7 @@
                       (if (or (fx>= i4 n) (not (fx= (byte src i4) 40)))
                         (values nil sc 0 pos icache scache vcache)
                         (let* ((tb (find-table sc tname))
-                               (nc (len (table-cols tb))))
+                               (nc (vec-len (table-cols tb))))
                           (if (or (fx< nc 1) (fx> nc 16))
                             (values nil sc 0 pos icache scache vcache)
                             (let* ((affs (apply vec (relmeta-affs (table-meta tb))))
@@ -1753,7 +1756,7 @@
                       (if (or (fx>= i4 n) (not (fx= (byte src i4) 40)))
                         (values nil sc nil pos icache scache vcache)
                         (let* ((tb (find-table sc tname))
-                               (nc (len (table-cols tb)))
+                               (nc (vec-len (table-cols tb)))
                                ((sc0 (vec str)) (if (fx= (vec-len scache) 64) scache (vec-make 64 "")))
                                ((vc0 (vec v)) (if (fx= (vec-len vcache) 64) vcache (vec-make 64 dflt)))
                                (multi-ok (and (or (fx= nc 4) (fx= nc 6))
@@ -1762,7 +1765,7 @@
                                                  (and (fx= ipk 0) maxok sorted (fx= live (rs-len rows)) (pairp ixs) (null (cdr ixs))
                                                       (match (car ixs)
                                                         ((IntUniqIndex _ixn col _au lo hi nh ents)
-                                                         (and (fx= col 0) (fx= lo 1) (fx= nh 0) (fx= (len ents) 0) (fx= hi live)
+                                                         (and (fx= col 0) (fx= lo 1) (fx= nh 0) (fx= (map-len ents) 0) (fx= hi live)
                                                               (or (fx= live 0) (let ((mv (funcall n-val maxid))) (and (fixnump mv) (fx= mv hi))))))
                                                         (_ nil))))))))
                           (if multi-ok

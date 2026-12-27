@@ -192,6 +192,7 @@
   ;; Unified strictly self-tail-recursive B-tree walker (O(1) stack on Wasm32 --wasm-no-tail-call):
   ;; when cp >= 0, consumes the payload cell at cp in s and advances to leaf cell i+1;
   ;; otherwise visits leaf cell i (< n) or pops the next stack entry (index interior cell or page to open).
+  ;; Opening a leaf truncates n (and drops the stack) at the row cap, so cells need no cap check.
   ;; @opt-hot
   (def- (walk a b !e) ((cx Ctx) (s str) (base i64) (hdr i64) (first i64) (cp i64) (i i64) (n i64)
                        (stack (list i64)) (seen !i64-vec) (acc a)
@@ -199,7 +200,7 @@
                        (rows i64) (cells i64) (bytes i64)) -> (res/Result a str) !e
     (cond
       ((fx>= cp 0)
-       (let* ((u (cx-usable cx)) (lim (fx+ base u)) (idx (cx-index cx)))
+       (let* (((u i64) (cx-usable cx)) (lim (fx+ base u)) (idx (cx-index cx)))
          (bind ((rowid int) (plen i64) (lp i64) (lsz i64) (ovfl i64) (status i64))
                (cell-geom u (cx-maxpay cx) s cp lim (not idx))
            (let ((b2 (fx+ bytes plen)))
@@ -219,12 +220,11 @@
                                 (if (null item) (res/Err "sqlite: corrupt record")
                                   (walk cx s base hdr first -1 (fx+ i 1) n stack seen2 (f acc item) build f
                                         (fx+ rows 1) cells b2)))))))))))))
-      ((and (fx>= (cx-cap cx) 0) (fx>= rows (cx-cap cx))) (res/Ok acc))
       ((fx< i n)
        (let ((c (cell-offset (cx-usable cx) s hdr 8 first i)))
          (if (fx< c 0) (res/Err "sqlite: corrupt cell pointer")
            (walk cx s base hdr first (fx+ base c) i n stack seen acc build f rows cells bytes))))
-      ((null stack) (res/Ok acc))
+      ((or (null stack) (let (((cap i64) (cx-cap cx))) (and (fx>= cap 0) (fx>= rows cap)))) (res/Ok acc))
       (t
        (let ((e (car stack)))
          (if (fx< e 0)
@@ -248,7 +248,9 @@
                           (cond ((fx< status 0) (res/Err (page-error status)))
                                 ((fx> (fx+ cells (fx+ pn 1)) (cx-maxcells cx)) (res/Err "sqlite: cell limit exceeded"))
                                 ((or (fx= typ 13) (fx= typ 10))
-                                 (walk cx ps pb phdr pfirst -1 0 pn (cdr stack) seen1 acc build f rows (fx+ cells pn) bytes))
+                                 (let* (((cap i64) (cx-cap cx)) (room (if (fx>= cap 0) (fx- cap rows) -1)))
+                                   (walk cx ps pb phdr pfirst -1 0 (if (and (fx>= room 0) (fx< room pn)) room pn)
+                                         (if (and (fx>= room 0) (fx< room pn)) nil (cdr stack)) seen1 acc build f rows (fx+ cells pn) bytes)))
                                 (t (let ((next (push-kids cx ps pb pgno phdr pfirst (fx- pn 1) (fx+ d 1)
                                                           (cons (visit-entry (h/be32 ps (fx+ phdr 8)) (fx+ d 1)) (cdr stack)))))
                                      (if (null next) (res/Err "sqlite: corrupt cell pointer")
@@ -315,20 +317,20 @@
       (t (count-walk pg index (h/sqlitelimits-max-depth (h/pager-limits pg)) (list (visit-entry root 1)) (new-bitmap pg) 0))))
 
   ;; Key of table interior cell i (past its 4-byte child pointer), or nil when corrupt.
-  (def- interior-key ((pg h/Pager) (s str) (base i64) (hdr i64) (first i64) (i i64)) -> (? int)
-    (let ((c (cell-offset (h/pager-usable pg) s hdr 12 first i)))
+  (def- interior-key ((u i64) (s str) (base i64) (hdr i64) (first i64) (i i64)) -> (? int)
+    (let ((c (cell-offset u s hdr 12 first i)))
       (if (fx< c 0) nil
-        (bind ((k int) (q i64)) (h/varint s (fx+ (fx+ base c) 4) (fx+ base (h/pager-usable pg)))
+        (bind ((k int) (q i64)) (h/varint s (fx+ (fx+ base c) 4) (fx+ base u))
           (if (fx< q 0) nil k)))))
 
   ;; Smallest cell index in [lo, hi) whose key is >= key (hi when none); -1 when a probed cell is corrupt.
   ;; @opt-hot
-  (def- interior-search ((pg h/Pager) (s str) (base i64) (hdr i64) (first i64) (lo i64) (hi i64) (key int)) -> i64
+  (def- interior-search ((u i64) (s str) (base i64) (hdr i64) (first i64) (lo i64) (hi i64) (key int)) -> i64
     (if (fx>= lo hi) lo
-      (let* ((mid (fxshr (fx+ lo hi) 1)) (k (interior-key pg s base hdr first mid)))
+      (let* ((mid (fxshr (fx+ lo hi) 1)) (k (interior-key u s base hdr first mid)))
         (cond ((null k) -1)
-              ((< k key) (interior-search pg s base hdr first (fx+ mid 1) hi key))
-              (t (interior-search pg s base hdr first lo mid key))))))
+              ((< k key) (interior-search u s base hdr first (fx+ mid 1) hi key))
+              (t (interior-search u s base hdr first lo mid key))))))
 
   ;; Binary search of a table leaf for key; Ok nil when absent.
   ;; @opt-hot
@@ -359,7 +361,7 @@
                  (bind ((typ i64) (n i64) (hdr i64) (first i64) (status i64)) (page-info pg s pgno base nil)
                    (cond ((fx< status 0) (res/Err (page-error status)))
                          ((fx= typ 13) (leaf-search dc sh u (h/sqlitelimits-max-payload-bytes lm) s base hdr first 0 n key))
-                         (t (let ((i (interior-search pg s base hdr first 0 n key)))
+                         (t (let ((i (interior-search u s base hdr first 0 n key)))
                               (cond ((fx< i 0) (res/Err "sqlite: corrupt cell pointer"))
                                     ((fx= i n) (descend dc sh (h/be32 s (fx+ hdr 8)) (fx+ d 1) key))
                                     (t (let ((c (cell-offset u s hdr 12 first i)))
