@@ -37,7 +37,7 @@
       (build-leaves dir (cdr xs) tgt (cons out acc) (+ bad rc)))))
 
 ;; Decimal integer starting at i, as #(value next-offset). A leading minus
-;; belongs to the integer, which the little-endian encoder then masks.
+;; belongs to the integer.
 (def- parse-int-digits ((txt str) (i i64) (acc i64)) -> (vec i64)
   (if (and (< i (len txt)) (>= (byte txt i) 48) (<= (byte txt i) 57))
     (parse-int-digits txt (+ i 1) (+ (* acc 10) (- (byte txt i) 48)))
@@ -48,9 +48,8 @@
     (let ((r (parse-int-digits txt (+ i 1) 0))) (vec (- 0 (at r 0)) (at r 1)))
     (parse-int-digits txt i 0)))
 
-;; Every integer in txt[i..end), consed onto acc in reverse. Separators and
-;; brackets are skipped, which covers both the C packet line and a Swift
-;; byte literal.
+;; Every integer in the C packet line txt[i..end), consed onto acc in reverse.
+;; Separators and brackets are skipped.
 (def- ints-in ((txt str) (i i64) (end i64) (acc (list i64))) -> (list i64)
   (cond
     ((>= i end) acc)
@@ -58,10 +57,43 @@
      (let ((r (parse-int txt i))) (ints-in txt (at r 1) end (cons (at r 0) acc))))
     (t (ints-in txt (+ i 1) end acc))))
 
-;; One value as width little-endian bytes, consed onto acc in reverse.
-(def- le-bytes ((v i64) (width i64) (acc (list i64))) -> (list i64)
+;; Value of the decimal digits txt[i..end), or -1 when any byte is not a digit.
+(def- digits-value ((txt str) (i i64) (end i64) (acc int)) -> int
+  (cond
+    ((>= i end) acc)
+    ((or (< (byte txt i) 48) (> (byte txt i) 57)) -1)
+    (t (digits-value txt (+ i 1) end (+ (* acc 10) (- (byte txt i) 48))))))
+
+;; v as width little-endian bytes, consed onto acc in reverse. A negative v arrives in two's complement.
+(def- le-bytes ((v int) (width i64) (acc (list i64))) -> (list i64)
   (if (<= width 0) acc
-    (le-bytes (fxshr v 8) (- width 1) (cons (fxand v 255) acc))))
+    (le-bytes (/ v 256) (- width 1) (cons (mod v 256) acc))))
+
+;; 256 to the power n.
+(def- pow256 ((n i64)) -> int (if (<= n 0) 1 (* 256 (pow256 (- n 1)))))
+
+;; txt[i..end) without its spaces at both ends, when it is one decimal literal that Swift accepts for an integer
+;; of width bytes, consed onto acc as bytes. Anything else gives -1, which no packet byte equals: a hex literal, a
+;; fraction or an expression would otherwise read as its decimal prefix, and 257 as the UInt8 1. Swift has
+;; no minus sign for an unsigned type, and refuses a literal outside the type's range.
+(def- swift-lit ((txt str) (i i64) (end i64) (width i64) (signed bool) (acc (list i64))) -> (list i64)
+  (cond
+    ((and (< i end) (= (byte txt i) 32)) (swift-lit txt (+ i 1) end width signed acc))
+    ((and (< i end) (= (byte txt (- end 1)) 32)) (swift-lit txt i (- end 1) width signed acc))
+    (t
+     (let* ((neg (and (< i end) (= (byte txt i) 45))) (from (if neg (+ i 1) i)) (all (pow256 width))
+            (mag (if (< from end) (digits-value txt from end 0) -1))
+            (top (cond ((not signed) (- all 1)) (neg (/ all 2)) (t (- (/ all 2) 1)))))
+       (if (or (< mag 0) (> mag top) (and neg (not signed)))
+         (cons -1 acc)
+         (le-bytes (if (and neg (> mag 0)) (- all mag) mag) width acc))))))
+
+;; The UInt8 literals between the commas of txt[i..end), consed onto acc in reverse.
+(def- swift-lits ((txt str) (i i64) (end i64) (acc (list i64))) -> (list i64)
+  (let ((comma (string-find txt "," i)))
+    (if (or (< comma 0) (>= comma end))
+      (swift-lit txt i end 1 nil acc)
+      (swift-lits txt (+ comma 1) end (swift-lit txt i comma 1 nil acc)))))
 
 ;; Bytes one ByteBuf scalar call writes, or -1 for a call this test doesn't
 ;; know. An unknown call must fail the comparison rather than pass unread.
@@ -82,16 +114,41 @@
       (reverse acc)
       (let* ((name-start (+ hit 7))
              (paren (string-find txt "(" name-start))
+             (close (if (< paren 0) -1 (string-find txt ")" paren)))
              (name (if (< paren 0) "" (sub txt name-start paren))))
         (cond
-          ((< paren 0) (list -1))
+          ((< close 0) (list -1))
           ((equal name "put")
-           (let ((close (string-find txt "]" paren)))
-             (if (< close 0) (list -1)
-               (swift-packet txt (+ close 1) (ints-in txt (+ paren 1) close acc)))))
+           (if (and (= (byte txt (+ paren 1)) 91) (= (byte txt (- close 1)) 93))
+             (swift-packet txt close (swift-lits txt (+ paren 2) (- close 1) acc))
+             (list -1)))
           ((< (call-width name) 0) (list -1))
-          (t (let ((r (parse-int txt (+ paren 1))))
-               (swift-packet txt (at r 1) (le-bytes (at r 0) (call-width name) acc)))))))))
+          (t (swift-packet txt close (swift-lit txt (+ paren 1) close (call-width name) (= (byte name 0) 105) acc))))))))
+
+;; Number of ByteBuf calls among xs that read back as bytes although Swift refuses their argument, or it isn't a
+;; plain decimal literal. The generated host is right today, so these planted ones show that a wrong one gets noticed.
+(def- bad-calls-read ((xs (list str)) (n i64)) -> i64
+  (cond
+    ((null xs) n)
+    ((member -1 (swift-packet (cat "_ = try? b." (car xs) "; _ = try? b.u8(7)") 0 nil)) (bad-calls-read (cdr xs) n))
+    (t (bad-calls-read (cdr xs) (+ n 1)))))
+
+;; True when the first and last value of every type read exactly, and their neighbors and malformed literals don't.
+(def- reader-ok () -> bool
+  (and (equal (swift-packet "try? b.put([0, 65, 255]); try? b.u8(255); try? b.u16( 258 ); try? b.u16(65535)" 0 nil)
+              (list 0 65 255 255 2 1 255 255))
+       (equal (swift-packet "try? b.u32(4294967295); try? b.i32(2147483647); try? b.i32(-2147483648); try? b.i32(-2)" 0 nil)
+              (list 255 255 255 255 255 255 255 127 0 0 0 128 254 255 255 255))
+       (equal (swift-packet "try? b.u64(18446744073709551615); try? b.i64(9223372036854775807)" 0 nil)
+              (list 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 127))
+       (equal (swift-packet "try? b.i64(-9223372036854775808); try? b.i64(-1)" 0 nil)
+              (list 0 0 0 0 0 0 0 128 255 255 255 255 255 255 255 255))
+       (= 0 (bad-calls-read
+              (list "u8(256)" "u8(257)" "u8(-1)" "u16(65536)" "u16(-1)" "u32(4294967296)" "u32(-4294967296)" "u32(-1)"
+                    "i32(2147483648)" "i32(-2147483649)" "u64(18446744073709551616)" "u64(-1)" "i64(9223372036854775808)"
+                    "i64(-9223372036854775809)" "put([256])" "put([65, 257])" "put([-1, 65])" "u32(0x1)" "u32(0b1)"
+                    "u32(1_000)" "u32(1.5)" "u32(1 + 2)" "u32(1e3)" "u32()" "u32(-)" "i32(--1)" "i32(-)" "u32(1, 2)"
+                    "u32(UInt32(1))" "u32(1" "put([0x41])" "put([65, 6_5])" "put(65)" "f32(1)") 0))))
 
 ;; The packet the C host printed, which its own fixture already checked
 ;; against the benchmark scripts' mount.
@@ -138,8 +195,8 @@
              (r (if (= c 0) (sh/exec-cmd (list bin) "") (vec 1 "" "")))
              (want (c-packet (at r 1)))
              (got (swift-packet (generated-swift-host dir) 0 nil)))
-        (if (and (= c 0) (= (at r 0) 0) (> (len want) 0) (equal got want))
+        (if (and (= c 0) (= (at r 0) 0) (> (len want) 0) (equal got want) (reader-ok))
           (progn (print (cat "[PASS] test_app_host_frame: " (str (len want))
                              " mount bytes identical in C and generated Swift, " (at r 1))) 0)
           (progn (print-err (cat "[FAIL] test_app_host_frame c=" (str want) " swift=" (str got)
-                                 " " (at r 1) (at r 2))) 1))))))
+                                 " reader=" (str (reader-ok)) " " (at r 1) (at r 2))) 1))))))

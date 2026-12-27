@@ -1,12 +1,16 @@
 ;;; Pure tests for lib/db_mobile/live.aln: exact 256-slot capacity & 64-target bounds, O(k) DoS-safe target dedup,
 ;;; slot reuse, conservative table & structure invalidation (unrelated subs stay clean, unsorted written-tids),
 ;;; LSN-fenced SHA-256 re-eval dedup (stale LSN rejected, changed sets dirty & preserves last-digest), and 3-state
-;;; Open -> Closing -> Closed close fence (section 6.12). Pure (--caps none --strict-types).
+;;; Open -> Closing -> Closed close fence (section 6.12), plus the part of a result envelope that the digest covers
+;;; (live-visible-bytes in step_local.aln). Pure (--caps none --strict-types).
 ;;; Prints 0 when every group passes, else 1-based failing group index.
 
 (import result :as res)
 (import db.types :as dbt)
 (import db_mobile.live :as lv)
+(import db_mobile.proto :as pr)
+(import db_mobile.step_codec :as sc)
+(import db_mobile.step_local :as loc)
 
 ;; Fail-closed assertion helper.
 (def- chk ((_name str) (ok bool)) -> bool ok)
@@ -274,10 +278,24 @@
                                                          (fx= (err-code (lv/live-deliver rf 1 3 "x"))
                                                               2))))))))))))))))))))))))))
 
+;; True when the digest input of the envelope [1 .. n] is [from .. to].
+(def- visible-is ((n i64) (from i64) (to i64)) -> bool
+  (equal (loc/live-visible-bytes (sc/i64-list-to-mv (mk-id-range 1 n nil)))
+         (sc/mv-ok-resp (sc/i64-list-to-mv (mk-id-range from to nil)))))
+
+;; Group 4: a row envelope (7 fields) counts by fields 3..5 and an aggregate or group envelope (5) by field 3. Every
+;; other length and a value that isn't a list count as a whole, so a changed envelope can't hide a change.
+(def- g-visible-bytes () -> bool
+  (and (visible-is 7 3 5) (visible-is 5 3 3)
+       (visible-is 0 1 0) (visible-is 1 1 1) (visible-is 2 1 2) (visible-is 3 1 3) (visible-is 4 1 4)
+       (visible-is 6 1 6) (visible-is 8 1 8) (visible-is 9 1 9)
+       (equal (loc/live-visible-bytes (pr/MvInt 7)) (sc/mv-ok-resp (pr/MvInt 7)))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
     ((not (g-sub-bounds)) 1)
     ((not (g-invalidate-dedup)) 2)
     ((not (g-close-fence)) 3)
+    ((not (g-visible-bytes)) 4)
     (t 0)))
