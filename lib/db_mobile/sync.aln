@@ -26,6 +26,7 @@
     syncreplica-hlc syncreplica-tables syncreplica-table-ids
     SyncMergeResult syncmergeresult-replica
     sync-replica-new sync-create-group sync-join-group sync-confirm-group sync-set-read-only sync-set-hlc
+    sync-replica-extend
     sync-local-upsert-cell sync-local-delete-cell sync-local-upsert-row sync-local-delete-row
     sync-replica-read-row sync-replica-root-summary sync-replica-merge-rows sync-replica-est-bytes
     SyncMsgHdr make-syncmsghdr syncmsghdr-version syncmsghdr-group-id syncmsghdr-schema-fp
@@ -48,6 +49,7 @@
   (import db_mobile.scalar :as sl)
   (import db.types :as dbt)
   (import db_mobile.validate :as val)
+  (import db_mobile.codec :as cd)
   (import db_mobile.registers :as rg)
   (import db_mobile.sync_tree :as ft)
 
@@ -390,6 +392,36 @@
   ;; Toggle read-only mode on a replica (e.g. to test degraded/RO responder precedence per section 9.6).
   (def sync-set-read-only ((rep SyncReplica) (ro bool)) -> SyncReplica
     (rep-upd rep (syncreplica-bind rep) ro (syncreplica-hlc rep) (syncreplica-tables rep)))
+
+  ;; Put the registers of every table in tids into the empty tables of a migrated schema: table target has the added column
+  ;; and version new-ver, every other one is unchanged (nil when that does not hold).
+  (def- extend-tables ((tids (list i64)) (target i64) (new-ver i64) (old (map i64 SyncTable)) (acc (map i64 SyncTable)))
+      -> (? (map i64 SyncTable))
+    (if (null tids) acc
+      (let* ((tid (car tids)) (a (get old tid)) (b (get-or acc tid nil)))
+        (if (or (null b) (not (if (fx= tid target) (cd/mig-table-ok-p (synctable-mt a) (synctable-mt b) new-ver)
+                                (cd/mt-exact-eq-p (synctable-mt a) (synctable-mt b)))))
+          nil
+          (extend-tables (cdr tids) target new-ver old
+                         (put acc tid (make-synctable (synctable-mt b) (synctable-pk-idx b) (synctable-cell-rows a)
+                                                      (synctable-row-rows a) (synctable-fp-tree a))))))))
+
+  ;; Move rep to the schema `tables` that a migration of table target to database version new-ver made, sharing all
+  ;; registers and digest trees: a register of the older schema is valid under the new one, and the added column reads as
+  ;; null. Accepts exactly one nullable column appended to target. Every other change of a synced table is refused with
+  ;; SyncSchemaMismatch, and a schema that is not valid in itself with SyncBadArg, as in sync-replica-new. rep knows no
+  ;; local tables: a local target changes nothing here, and the engine checks it.
+  (def sync-replica-extend ((rep SyncReplica) (target i64) (new-ver i64) (tables (list val/MobileTable)))
+      -> (res/Result SyncReplica SyncErr)
+    (match (sync-replica-new (syncreplica-replica-id rep) tables (syncreplica-read-only rep)
+                             (syncreplica-strict-clock rep) (syncreplica-max-skew-ms rep))
+      ((res/Err e) (sync-err e))
+      ((res/Ok new)
+       (let ((tbls (extend-tables (syncreplica-table-ids rep) target new-ver (syncreplica-tables rep)
+                                  (syncreplica-tables new))))
+         (if (or (null tbls) (not (fx= (len (syncreplica-table-ids new)) (len (syncreplica-table-ids rep)))))
+           (sync-err (SyncSchemaMismatch))
+           (res/Ok (rep-upd new (syncreplica-bind rep) (syncreplica-read-only rep) (syncreplica-hlc rep) tbls)))))))
 
   ;; Highest Hlc across a CellRow's liveness + all column registers (100% tail-recursive).
   (def- max-hlc-cell-cols ((cids (list i64)) (cols (map i64 rg/CellReg)) (has-h bool) (best rg/Hlc))

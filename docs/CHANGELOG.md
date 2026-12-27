@@ -44,6 +44,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
     128 bytes and 1.89x with a dictionary.
   - A program that uses the runner shrinks at `-Os`: `.text` falls by 512 B on x86-64 and 992 B on AArch64, and Wasm32
     code by 1,166 B. Standalone `zstd/decompress` and `decompress-limits` are unchanged.
+- **AlienDB Mobile reopens a migrated, synced database with its newest schema:** when a nullable column was added in a later
+  log than the table's sync data, an open kept the older sync schema, so writes to the table were refused and sync with an
+  upgraded device failed. The open path now replays migrations and sync data in log order, whatever order the files are
+  loaded in, and shares the existing registers instead of rebuilding them. Files that the earlier behavior left behind open
+  without loss.
 - **Hopper `sm_90a` WGMMA grouped GEMM, FA3 D=128 barrier reduction, and cuBLASLt autotuning:**
   Upgraded `wgmma_standalone_gemm.aln` from a 3-stage TMA ring (148 KB) to a 4-stage bitwise-indexed
   ring (216 KB, `GROUP_M=16` L2 super-tile swizzle), switched consumer `mbar_empty` arrivals to

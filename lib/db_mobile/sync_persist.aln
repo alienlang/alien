@@ -371,7 +371,19 @@
               ((res/Err se) (res/Err (sc/status-from-sync (sy/sync-err-code se))))
               ((res/Ok nr) (replay-sync-ops nr (cdr ops) pt))))))))
 
-  ;; Replay streamed (op . (lsn . payload)) sync frames into rep (100% tail-recursive, no raw WAL map retained).
+  ;; Move rep to the schema of a migrate frame.
+  (def- replay-migrate ((rep sy/SyncReplica) (pay str)) -> (res/Result sy/SyncReplica i64)
+    (match (cd/admm-decode pay)
+      ((res/Err _) (res/Err (sc/status-from-eng (en/EngBadPayload))))
+      ((res/Ok mp)
+       (let ((sch (cd/admmpayload-schema mp)))
+         (match (sy/sync-replica-extend rep (cd/admmpayload-target-tid mp) (cd/adscpayload-schema-version sch)
+                                        (cd/adscpayload-tables sch))
+           ((res/Err se) (res/Err (sc/status-from-sync (sy/sync-err-code se))))
+           ((res/Ok rep1) (res/Ok rep1)))))))
+
+  ;; Replay streamed (op . (lsn . payload)) sync and migrate frames into rep, each under the schema in force at its place
+  ;; in the log (100% tail-recursive, no raw WAL map retained).
   (def- replay-sync-frames ((rep sy/SyncReplica) (frs (list (pair i64 (pair i64 str))))
                             (fr i64)) -> (res/Result sy/SyncReplica i64)
     (if (null frs) (res/Ok rep)
@@ -398,6 +410,7 @@
                      (match (merge-row-pairs rep (syncmergeframe-rows mf) (syncmergeframe-pt-ms mf))
                        ((res/Err se) (res/Err (sc/status-from-sync (sy/sync-err-code se))))
                        ((res/Ok rep1) (res/Ok rep1))))))
+                 ((fx= op (lg/ADML-OP-MIGRATE)) (replay-migrate rep pay))
                  (t (res/Ok rep)))))
         (match step ((res/Err code) (res/Err code)) ((res/Ok rep1) (replay-sync-frames rep1 (cdr frs) fr))))))
 
@@ -429,13 +442,23 @@
              ((res/Err _) (res/Err (sc/status-from-eng (en/EngBadPayload))))))))
       (t (find-reg-seg-payload (cdr segs) smap))))
 
+  ;; Schema of the checkpoint snapshot cut-tbls in ascending table-id order.
+  (def- cut-mobile-tables ((tids (list i64)) (tbls (map i64 en/TableSnap)) (acc (list val/MobileTable)))
+      -> (list val/MobileTable)
+    (if (null tids) (reverse acc)
+      (cut-mobile-tables (cdr tids) tbls (cons (en/tablesnap-table (get tbls (car tids))) acc))))
+
   ;; Lazily initialize SyncReplica from ADRG or cut-tbls on first streaming open step and apply pending sync frames.
+  ;; It starts under the checkpoint's schema, not the one that eng has reached, so the result does not depend on how the
+  ;; frames were batched. cut-tbls is empty only without synced tables.
   (def sync-drain-open ((eng en/Engine) (m sg/Manifest) (smap (map str ext-bytes)) (cut-tbls (map i64 en/TableSnap))
                         (cur (? sy/SyncReplica)) (frs (list (pair i64 (pair i64 str)))))
       -> (res/Result (? sy/SyncReplica) i64)
     (let ((init-res
             (if (not (null cur)) (res/Ok cur)
-              (match (sy/sync-replica-new (en/engine-replica-id eng) (en/dbsnap-mobile-tables (en/engine-pub-snap eng))
+              (match (sy/sync-replica-new (en/engine-replica-id eng)
+                                          (if (fx= (map-len cut-tbls) 0) (en/dbsnap-mobile-tables (en/engine-pub-snap eng))
+                                            (cut-mobile-tables (map-keys cut-tbls) cut-tbls nil))
                                           nil nil (ss/DEFAULT-MAX-SKEW-MS))
                 ((res/Err _) (res/Ok nil))
                 ((res/Ok rep0)
