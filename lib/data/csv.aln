@@ -52,31 +52,30 @@
   ;; Validate dialect before reading any configuration or input byte by index.
   (def- valid-dialect? ((sep str) (q str)) -> bool
     (and (fx= (len sep) 1) (fx= (len q) 1) (not (equal sep q)) (not (line-byte? (byte sep 0))) (not (line-byte? (byte q 0)))))
-  ;; Test whether all 7 bytes of w lie in [45, 127] (guaranteed free of comma, quote, tab, LF, CR) in 3 ALU ops.
-  (defmacro swar7-ge45? (w)
-    (list 'fx= (list 'fxand (list 'fxor (list 'fx- w 12716046006693165) w) 36170086419038336) 0))
+  ;; If every lane's low seven bits are at least 45, no CSV syntax byte can occur.
+  (defmacro swar8-ge45? (w)
+    `(let ((csv-w ,w))
+       (u64= (u64-and (u64-xor (u64- csv-w 3255307777713450285) csv-w) (swar8-c80)) 0)))
   ;; Test whether all 4 bytes of w lie in [45, 127] in 3 ALU ops.
   (defmacro swar4-ge45? (w)
     (list 'fx= (list 'fxand (list 'fxor (list 'fx- w 757935405) w) 2155905152) 0))
-  ;; Compute bit-7 match mask for any byte in a 7-byte word matching sep, q, LF, or CR (single-eval w).
-  (defmacro swar7-hit-mask (w msep mq)
-    `(let* ((__w ,w) (__x0 (fxxor __w ,msep)) (__x1 (fxxor __w ,mq))
-            (__x2 (fxxor __w 2825788001487370)) (__x3 (fxxor __w 3673524401933581))
-            (__h0 (fxand (fx- __x0 282578800148737) (fxxor __x0 -1)))
-            (__h1 (fxand (fx- __x1 282578800148737) (fxxor __x1 -1)))
-            (__h2 (fxand (fx- __x2 282578800148737) (fxxor __x2 -1)))
-            (__h3 (fxand (fx- __x3 282578800148737) (fxxor __x3 -1))))
-       (fxand (fxor (fxor __h0 __h1) (fxor __h2 __h3)) 36170086419038336)))
-  ;; Test whether a 7-byte little-endian word contains none of sep, q, LF, or CR.
-  (defmacro swar7-clean? (w msep mq) `(fx= (swar7-hit-mask ,w ,msep ,mq) 0))
-  ;; Compute bit-7 match mask for any byte in a 7-byte word matching sep, LF, or CR (single-eval w).
-  (defmacro swar7-eol-mask (w msep)
-    `(let* ((__we ,w) (__e0 (fxxor __we ,msep))
-            (__e1 (fxxor __we 2825788001487370)) (__e2 (fxxor __we 3673524401933581))
-            (__k0 (fxand (fx- __e0 282578800148737) (fxxor __e0 -1)))
-            (__k1 (fxand (fx- __e1 282578800148737) (fxxor __e1 -1)))
-            (__k2 (fxand (fx- __e2 282578800148737) (fxxor __e2 -1))))
-       (fxand (fxor (fxor __k0 __k1) __k2) 36170086419038336)))
+  ;; Borrow can flag a later lane, so test only for zero or take the first flagged byte.
+  (defmacro swar8-match-raw (w mask)
+    `(let ((csv-x (u64-xor ,w ,mask)))
+       (u64-and (u64- csv-x 72340172838076673) (u64-not csv-x))))
+  ;; Flag the first delimiter, LF or CR, widening the cached 32-bit delimiter broadcast.
+  (defmacro swar8-eol-mask (w msep)
+    `(let ((csv-w ,w))
+       (u64-and (u64-or (swar8-match-raw csv-w (u64* ,msep 4294967297))
+                        (u64-or (swar8-match-raw csv-w 723401728380766730)
+                                (swar8-match-raw csv-w 940422246894996749))) (swar8-c80))))
+  ;; The bare-field scanner also stops at the dialect's quote byte.
+  (defmacro swar8-hit-mask (w msep mq)
+    `(let ((csv-w ,w))
+       (u64-and (u64-or (u64-or (swar8-match-raw csv-w (u64* ,msep 4294967297))
+                                (swar8-match-raw csv-w (u64* ,mq 4294967297)))
+                        (u64-or (swar8-match-raw csv-w 723401728380766730)
+                                (swar8-match-raw csv-w 940422246894996749))) (swar8-c80))))
   ;; Test whether a 7-byte little-endian word contains none of byte broadcast m.
   (defmacro swar7-no-byte? (w m)
     `(let ((__z (fxxor ,w ,m)))
@@ -93,53 +92,52 @@
             (__g2 (fxand (fx- __y2 16843009) (fxxor __y2 -1)))
             (__g3 (fxand (fx- __y3 16843009) (fxxor __y3 -1))))
        (fx= (fxand (fxor (fxor __g0 __g1) (fxor __g2 __g3)) 2155905152) 0)))
-  ;; Byte-by-byte finish for the final 1..6 bytes of an unquoted general field.
+  ;; Byte-by-byte finish for the final 1..7 bytes of an unquoted general field.
   (def- bare-end-tail ((s str) (i i64) (end i64) (sep i64) (q i64)) -> i64
     (if (fx>= i end) i
       (let ((b (byte s i)))
         (if (or (fx= b sep) (fx= b q) (fx= b 10) (fx= b 13)) i
           (bare-end-tail s (fx+ i 1) end sep q)))))
-  ;; Scan an unquoted field via branchless i64-ctz 7-byte SWAR.
+  ;; Scan an unquoted field via branchless i64-ctz 8-byte SWAR.
   (def- bare-end-swar ((s str) (i i64) (end i64) (sep i64) (q i64) (msep i64) (mq i64) (slen i64)) -> i64
     (cond
       ((fx>= i end) i)
-      ((fx<= (fx+ i 7) slen)
-       (let ((h (swar7-hit-mask (bytes-u56-at s i) msep mq)))
-         (if (fx= h 0)
-           (let ((i7 (fx+ i 7)))
-             (if (fx< i7 end) (bare-end-swar s i7 end sep q msep mq slen) end))
+      ((fx<= (fx+ i 8) slen)
+       (let ((h (swar8-hit-mask (bytes-u64-at s i) msep mq)))
+         (if (u64= h 0)
+           (let ((i8 (fx+ i 8)))
+             (if (fx< i8 end) (bare-end-swar s i8 end sep q msep mq slen) end))
            (let ((hit (fx+ i (fxshr (i64-ctz h) 3))))
              (if (fx< hit end) hit end)))))
       (t (bare-end-tail s i end sep q))))
-  ;; Overlapping 7-byte SWAR check for clean cells (n >= 7).
+  ;; Overlapping 8-byte SWAR check for clean cells (n >= 8).
   (def- cell-clean-long? ((s str) (i i64) (n i64) (msep i64) (mq i64)) -> bool
-    (if (fx< (fx+ i 7) n)
-      (if (swar7-clean? (bytes-u56-at s i) msep mq)
-        (cell-clean-long? s (fx+ i 7) n msep mq)
+    (if (fx< (fx+ i 8) n)
+      (if (u64= (swar8-hit-mask (bytes-u64-at s i) msep mq) 0)
+        (cell-clean-long? s (fx+ i 8) n msep mq)
         nil)
-      (swar7-clean? (bytes-u56-at s (fx- n 7)) msep mq)))
-  ;; Scan a quote-free CR-free line for sep via branchless 1-target i64-ctz SWAR7.
+      (u64= (swar8-hit-mask (bytes-u64-at s (fx- n 8)) msep mq) 0)))
+  ;; Scan a quote-free CR-free line for sep via branchless 1-target i64-ctz SWAR8.
   (def- find-sep-fast ((s str) (i i64) (lf i64) (sep i64) (msep i64) (n i64)) -> i64
     (cond
       ((fx>= i lf) lf)
-      ((fx<= (fx+ i 7) n)
-       (let* ((x (fxxor (bytes-u56-at s i) msep))
-              (m (fxand (fxand (fx- x 282578800148737) (fxxor x -1)) 36170086419038336)))
-         (if (fx= m 0)
-           (let ((i7 (fx+ i 7)))
-             (if (fx< i7 lf) (find-sep-fast s i7 lf sep msep n) lf))
+      ((fx<= (fx+ i 8) n)
+       (let ((m (u64-and (swar8-match-raw (bytes-u64-at s i) (u64* msep 4294967297)) (swar8-c80))))
+         (if (u64= m 0)
+           (let ((i8 (fx+ i 8)))
+             (if (fx< i8 lf) (find-sep-fast s i8 lf sep msep n) lf))
            (let ((hit (fx+ i (fxshr (i64-ctz m) 3))))
              (if (fx< hit lf) hit lf)))))
       (t (let ((j (bytes-find-byte-in s i lf sep))) (if (fx< j 0) lf j)))))
-  ;; Scan a quote-free field for sep, LF, or CR via branchless i64-ctz 7-byte SWAR.
+  ;; Scan a quote-free field for sep, LF, or CR via branchless i64-ctz 8-byte SWAR.
   (def- find-eol-swar ((s str) (i i64) (end i64) (sep i64) (msep i64) (slen i64)) -> i64
     (cond
       ((fx>= i end) i)
-      ((fx<= (fx+ i 7) slen)
-       (let ((m (swar7-eol-mask (bytes-u56-at s i) msep)))
-         (if (fx= m 0)
-           (let ((i7 (fx+ i 7)))
-             (if (fx< i7 end) (find-eol-swar s i7 end sep msep slen) end))
+      ((fx<= (fx+ i 8) slen)
+       (let ((m (swar8-eol-mask (bytes-u64-at s i) msep)))
+         (if (u64= m 0)
+           (let ((i8 (fx+ i 8)))
+             (if (fx< i8 end) (find-eol-swar s i8 end sep msep slen) end))
            (let ((hit (fx+ i (fxshr (i64-ctz m) 3))))
              (if (fx< hit end) hit end)))))
       (t (bare-end-tail s i end sep sep))))
@@ -265,29 +263,29 @@
                  (read-plain-more s (fx+ e 1) n sep msep max-field max-cols cell-budget count (cons val acc))
                  (values count (fill-rev-vec acc (vec-make count val) (fx- width 1)) (next-record s e n b) "")))
              (values -1 (vec) 0 "csv: field exceeds max-field-bytes"))))))
-  ;; Decode a 1..3 column short-cell quote-free CR-present row in one branchless SWAR7+ctz pass with zero cons cells.
+  ;; Decode a 1..3 column short-cell quote-free CR-present row in one branchless SWAR8+ctz pass with zero cons cells.
   (def- read-plain-1to3 ((s str) (i i64) (n i64) (sep i64) (msep i64) (max-field i64)
                          (max-cols i64) (cell-budget i64)) -> (values i64 Row i64 str)
-    (if (or (fx> (fx+ i 21) n) (fx< max-cols 3) (fx< cell-budget 3) (fx< max-field 6))
+    (if (or (fx> (fx+ i 24) n) (fx< max-cols 3) (fx< cell-budget 3) (fx< max-field 7))
       (read-plain-more s i n sep msep max-field max-cols cell-budget 0 nil)
-      (let ((m0 (swar7-eol-mask (bytes-u56-at s i) msep)))
-        (if (fx= m0 0)
+      (let ((m0 (swar8-eol-mask (bytes-u64-at s i) msep)))
+        (if (u64= m0 0)
           (read-plain-more s i n sep msep max-field max-cols cell-budget 0 nil)
           (let* ((e0 (fx+ i (fxshr (i64-ctz m0) 3)))
                  (b0 (byte s e0))
                  (c0 (sub s i e0)))
             (if (not (fx= b0 sep))
               (values 1 (vec c0) (next-record s e0 n b0) "")
-              (let* ((i1 (fx+ e0 1)) (m1 (swar7-eol-mask (bytes-u56-at s i1) msep)))
-                (if (fx= m1 0)
+              (let* ((i1 (fx+ e0 1)) (m1 (swar8-eol-mask (bytes-u64-at s i1) msep)))
+                (if (u64= m1 0)
                   (read-plain-more s i1 n sep msep max-field max-cols cell-budget 1 (list c0))
                   (let* ((e1 (fx+ i1 (fxshr (i64-ctz m1) 3)))
                          (b1 (byte s e1))
                          (c1 (sub s i1 e1)))
                     (if (not (fx= b1 sep))
                       (values 2 (vec c0 c1) (next-record s e1 n b1) "")
-                      (let* ((i2 (fx+ e1 1)) (m2 (swar7-eol-mask (bytes-u56-at s i2) msep)))
-                        (if (fx= m2 0)
+                      (let* ((i2 (fx+ e1 1)) (m2 (swar8-eol-mask (bytes-u64-at s i2) msep)))
+                        (if (u64= m2 0)
                           (read-plain-more s i2 n sep msep max-field max-cols cell-budget 2 (list c1 c0))
                           (let* ((e2 (fx+ i2 (fxshr (i64-ctz m2) 3)))
                                  (b2 (byte s e2))
@@ -296,15 +294,14 @@
                               (values 3 (vec c0 c1 c2) (next-record s e2 n b2) "")
                               (read-plain-more s (fx+ e2 1) n sep msep max-field max-cols cell-budget 3
                                 (list c2 c1 c0))))))))))))))))
-  ;; Inline 1-word 1-target SWAR7+ctz delimiter finder for a verified quote-free CR-free line with lf + 7 <= n.
+  ;; Inline 1-word 1-target SWAR8+ctz delimiter finder for a verified quote-free CR-free line with lf + 8 <= n.
   (defmacro scan-lf-end-m (s pos lf sep msep n)
-    `(let* ((__lx (fxxor (bytes-u56-at ,s ,pos) ,msep))
-            (__lm (fxand (fxand (fx- __lx 282578800148737) (fxxor __lx -1)) 36170086419038336)))
-       (if (fx= __lm 0)
-         (find-sep-fast ,s (fx+ ,pos 7) ,lf ,sep ,msep ,n)
+    `(let ((__lm (u64-and (swar8-match-raw (bytes-u64-at ,s ,pos) (u64* ,msep 4294967297)) (swar8-c80))))
+       (if (u64= __lm 0)
+         (find-sep-fast ,s (fx+ ,pos 8) ,lf ,sep ,msep ,n)
          (let ((__lh (fx+ ,pos (fxshr (i64-ctz __lm) 3))))
            (if (fx< __lh ,lf) __lh ,lf)))))
-  ;; Decode a quote-free CR-free line (fallback for >10 cols, tight limits, or final 6 bytes of input).
+  ;; Decode a quote-free CR-free line (fallback for >10 cols, tight limits, or final 7 bytes of input).
   (def- read-lf-more ((s str) (i i64) (lf i64) (sep i64) (msep i64) (max-field i64)
                       (max-cols i64) (cell-budget i64) (n i64) (width i64) (acc (list str))) -> (values i64 Row str)
     (cond
@@ -332,7 +329,7 @@
                       (if (fx= e9 lf) (values 10 (vec c0 c1 c2 c3 c4 c5 c6 c7 c8 c9) "")
                         (read-lf-more s (fx+ e9 1) lf sep msep max-field max-cols cell-budget n 10
                           (list c9 c8 c7 c6 c5 c4 c3 c2 c1 c0)))))))))))))
-  ;; Decode columns 1..5 of a verified fast CR-free line (lf + 7 <= n, lf - i <= max-field, cols/cells >= 5).
+  ;; Decode columns 1..5 of a verified fast CR-free line (lf + 8 <= n, lf - i <= max-field, cols/cells >= 5).
   (def- read-lf-1to5 ((s str) (i i64) (lf i64) (sep i64) (msep i64) (max-field i64)
                       (max-cols i64) (cell-budget i64) (n i64)) -> (values i64 Row str)
     (let* ((e0 (scan-lf-end-m s i lf sep msep n)) (c0 (sub s i e0)))
@@ -350,7 +347,7 @@
                          (read-lf-6to10 s (fx+ e4 1) lf sep msep max-field max-cols cell-budget n c0 c1 c2 c3 c4))
                         (t (read-lf-more s (fx+ e4 1) lf sep msep max-field max-cols cell-budget n 5
                              (list c4 c3 c2 c1 c0))))))))))))))
-  ;; Consume all records of a quote-free CR-free input using 1-target SWAR7+ctz and zero-alloc fill-rev-vec.
+  ;; Consume all records of a quote-free CR-free input using 1-target SWAR8+ctz and zero-alloc fill-rev-vec.
   (def- read-lf-rows ((s str) (i i64) (n i64) (sep i64) (msep i64) (lim i64)
                       (nrows i64) (budget i64) (expected i64) (acc (list Row))) -> (res/Result Rows str)
     (cond
@@ -362,7 +359,7 @@
                 (max-cols (fxand (fxshr lim 19) 8191))
                 (max-field (fxand (fxshr lim 32) 2097151)))
            (bind ((w i64) (row Row) (msg str))
-             (if (and (fx<= (fx+ lf 7) n) (fx<= (fx- lf i) max-field) (fx>= max-cols 5) (fx>= budget 5))
+             (if (and (fx<= (fx+ lf 8) n) (fx<= (fx- lf i) max-field) (fx>= max-cols 5) (fx>= budget 5))
                (read-lf-1to5 s i lf sep msep max-field max-cols budget n)
                (read-lf-more s i lf sep msep max-field max-cols budget n 0 nil))
              (cond
@@ -371,7 +368,7 @@
                (t (read-lf-rows s (if (fx< lf n) (fx+ lf 1) n) n sep msep lim
                     (fx+ nrows 1) (fx- budget w)
                     (if (fx> (fxand lim 9007199254740992) 0) w -1) (cons row acc)))))))))
-  ;; Consume all records of a quote-free CR-present input in one SWAR7+ctz pass with zero bytes-find-byte calls.
+  ;; Consume all records of a quote-free CR-present input in one SWAR8+ctz pass with zero bytes-find-byte calls.
   (def- read-plain-rows ((s str) (i i64) (n i64) (sep i64) (msep i64) (lim i64)
                          (nrows i64) (budget i64) (expected i64) (acc (list Row))) -> (res/Result Rows str)
     (cond
@@ -429,7 +426,7 @@
                (t (let* ((sb (byte sep 0)) (qb (byte q 0))
                          (lim (csv-pack-parse-lim max-rows (csvopts-limit-cols o)
                                 (csvopts-limit-field-bytes o) (csvopts-strict-cols o))))
-                    (read-rows-dispatch src i n sb qb (fx* sb 282578800148737) (fx* qb 282578800148737)
+                    (read-rows-dispatch src i n sb qb (fx* sb 16843009) (fx* qb 16843009)
                       lim (csvopts-limit-cells o) -1)))))))))
   ;; Compile-time constant 0x8080808080808080 (high-bit broadcast) for zero-alloc u64 SWAR.
   (defmacro swar8-c80 () (* 128 72340172838076673))
@@ -794,7 +791,7 @@
         ((fx> (string-length src) (csvopts-limit-bytes o)) (res/Err "csv: input exceeds max-bytes"))
         (t (let* ((i (if (and (csvopts-strip-bom o) (initial-bom? src)) 3 0))
                   (n (string-length src)) (sb (byte sep 0)) (qb (byte q 0))
-                  (msep (fx* sb 282578800148737)) (mq (fx* qb 282578800148737))
+                  (msep (fx* sb 16843009)) (mq (fx* qb 16843009))
                   (max-rows (csvopts-limit-rows o)) (max-cols (csvopts-limit-cols o))
                   (max-cells (csvopts-limit-cells o)) (max-field (csvopts-limit-field-bytes o)))
              (cond
@@ -827,14 +824,13 @@
     (cond
       ((fx= n 0) t)
       ((fx>= n 7)
-       (if (fx<= n 14)
-         (and (swar7-no-byte? (bytes-u56-at s 0) mq)
-              (or (fx= n 7) (swar7-no-byte? (bytes-u56-at s (fx- n 7)) mq)))
-         nil))
+       (and (fx<= n 14)
+            (let ((mq7 (fx* q 282578800148737)))
+              (and (swar7-no-byte? (bytes-u56-at s 0) mq7)
+                   (or (fx= n 7) (swar7-no-byte? (bytes-u56-at s (fx- n 7)) mq7))))))
       ((fx>= n 4)
-       (let ((mq4 (fxand mq 4294967295)))
-         (and (swar4-no-byte? (bytes-u32-at s 0) mq4)
-              (or (fx= n 4) (swar4-no-byte? (bytes-u32-at s (fx- n 4)) mq4)))))
+       (and (swar4-no-byte? (bytes-u32-at s 0) mq)
+            (or (fx= n 4) (swar4-no-byte? (bytes-u32-at s (fx- n 4)) mq))))
       (t (and (not (fx= (byte s 0) q)) (or (fx= n 1) (and (not (fx= (byte s 1) q)) (or (fx= n 2) (not (fx= (byte s 2) q)))))))))
   ;; Add the apostrophe before writing the original bytes, doubling it if it is the quote.
   (def- write-prefix ((prefix bool) (q i64) (out !strbuf)) -> !strbuf
@@ -859,15 +855,14 @@
       (fxor (fxor d (fxshl qb 8))
             (fxor (fxor (if qall 65536 0) (if escf 131072 0))
                   (fxor (fxor (if crlf 262144 0) (if strict 524288 0)) (fxor (fxshl f 21) (fxshl c 42)))))))
-  ;; Test whether a cell contains none of sep, q, LF, or CR via SWAR7/SWAR4 fast checks.
+  ;; Test whether a cell contains none of sep, q, LF, or CR via SWAR8/SWAR4 fast checks.
   (def- cell-clean-gen? ((cell str) (clen i64) (sep i64) (q i64) (msep i64) (mq i64)) -> bool
     (cond
       ((fx= clen 0) t)
-      ((fx>= clen 7) (cell-clean-long? cell 0 clen msep mq))
+      ((fx>= clen 8) (cell-clean-long? cell 0 clen msep mq))
       ((fx>= clen 4)
-       (let ((ms4 (fxand msep 4294967295)) (mq4 (fxand mq 4294967295)))
-         (and (swar4-clean? (bytes-u32-at cell 0) ms4 mq4)
-              (or (fx= clen 4) (swar4-clean? (bytes-u32-at cell (fx- clen 4)) ms4 mq4)))))
+       (and (swar4-clean? (bytes-u32-at cell 0) msep mq)
+            (or (fx= clen 4) (swar4-clean? (bytes-u32-at cell (fx- clen 4)) msep mq))))
       (t (let ((b0 (byte cell 0)))
            (and (not (or (fx= b0 sep) (fx= b0 q) (fx= b0 10) (fx= b0 13)))
                 (or (fx= clen 1) (let ((b1 (byte cell 1)))
@@ -923,7 +918,7 @@
                         (fmt-gen-rows rows hdr row r n pack msep mq w budget expected (fx- rem 4) (fx+ c 1)
                           (strbuf-push-byte! (strbuf-push-u32! out (fxor (fxand pack 65535) (fxshl (bytes-u16-at cell 0) 16))) q)))
                        ((and (not prefix) (fx= clen 4) (fx> c 0) (fx>= rem 6)
-                             (swar4-no-byte? (bytes-u32-at cell 0) (fxand mq 4294967295)))
+                             (swar4-no-byte? (bytes-u32-at cell 0) mq))
                         (fmt-gen-rows rows hdr row r n pack msep mq w budget expected (fx- rem 6) (fx+ c 1)
                           (strbuf-push-u56! out (fxor (fxand pack 65535) (fxor (fxshl (bytes-u32-at cell 0) 16) (fxshl q 48))))))
                        ((or (fx<= (fx+ (fxshl clen 1) 4) rem)
@@ -974,16 +969,16 @@
                (let ((clean
                        (cond
                          ((fx= clen 0) t)
-                         ((fx>= clen 7)
-                          (if (and (fx<= clen 14) (swar7-ge45? (bytes-u56-at cell 0))
-                                   (or (fx= clen 7) (swar7-ge45? (bytes-u56-at cell (fx- clen 7)))))
+                         ((fx>= clen 8)
+                          (if (and (fx<= clen 16) (swar8-ge45? (bytes-u64-at cell 0))
+                                   (or (fx= clen 8) (swar8-ge45? (bytes-u64-at cell (fx- clen 8)))))
                             t
-                            (cell-clean-long? cell 0 clen 12433467206544428 9607679205057058)))
+                            (cell-clean-long? cell 0 clen 741092396 572662306)))
                          ((fx>= clen 4)
                           (if (and (swar4-ge45? (bytes-u32-at cell 0))
                                    (or (fx= clen 4) (swar4-ge45? (bytes-u32-at cell (fx- clen 4)))))
                             t
-                            (cell-clean-gen? cell clen 44 34 12433467206544428 9607679205057058)))
+                            (cell-clean-gen? cell clen 44 34 741092396 572662306)))
                          (t (let ((b0 (byte cell 0)))
                               (and (csv-byte-clean? b0)
                                    (or (fx= clen 1)
@@ -1051,11 +1046,11 @@
                   ((fx= act 0)
                    (if std
                      (fmt-std-rows rows hdr (vec) start n pack mfb 0 budget -1 rem -1 out)
-                     (fmt-gen-rows rows hdr (vec) start n pack (fx* d 282578800148737)
-                       (fx* qb 282578800148737) 0 budget -1 rem -1 out)))
+                     (fmt-gen-rows rows hdr (vec) start n pack (fx* d 16843009)
+                       (fx* qb 16843009) 0 budget -1 rem -1 out)))
                   ((fx= act -1)
-                   (res/Err (row0-pfx-err rows hdr start pack (fx* d 282578800148737)
-                              (fx* qb 282578800148737) budget rem out)))
+                   (res/Err (row0-pfx-err rows hdr start pack (fx* d 16843009)
+                              (fx* qb 16843009) budget rem out)))
                   ((fx= act 1)
                    (let* ((r0 (row-at rows hdr start)) (w0 (vec-len r0))
                           (framing (fx+ (fx- w0 1) (if (fx> (fxand pack 262144) 0) 2 1)))
@@ -1063,16 +1058,16 @@
                      (cond
                        ((fx< need 0) (res/Err "csv: escaped field exceeds max-field-bytes"))
                        ((fx> need rem0) (res/Err "csv: output exceeds max-bytes"))
-                       (t (fmt-gen-rows rows hdr r0 start n pack (fx* d 282578800148737)
-                            (fx* qb 282578800148737) w0 (fx- budget w0)
+                       (t (fmt-gen-rows rows hdr r0 start n pack (fx* d 16843009)
+                            (fx* qb 16843009) w0 (fx- budget w0)
                             (if (fx> (fxand pack 524288) 0) w0 -1) (fx- rem0 need) 1
                             (csv-push-q0 c0 qb escf out))))))
                   (t
                    (let* ((rem1 (fx- rem 3))
                           ((out1 !strbuf)
                            (if (fx>= rem1 0) (strbuf-push-byte! (strbuf-push-u16! out 48111) 191) out)))
-                     (fmt-gen-rows rows hdr (vec) start n pack (fx* d 282578800148737)
-                       (fx* qb 282578800148737) 0 budget -1 rem1 -1 out1))))))))))))
+                     (fmt-gen-rows rows hdr (vec) start n pack (fx* d 16843009)
+                       (fx* qb 16843009) 0 budget -1 rem1 -1 out1))))))))))))
   ;; Validate dialect and row limit, then serialize directly in one SWAR-accelerated pass into a fresh strbuf.
   (def- format-doc ((rows Rows) (hdr (? Row)) (opts CsvOpts)) -> (res/Result str str)
     (let ((start (if (null hdr) 0 -1)) (n (if (vecp rows) (vec-len rows) 0)) (max-bytes (csvopts-limit-bytes opts)))
