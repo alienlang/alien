@@ -54,19 +54,21 @@
   (def- halve ((xs (list i64)) (n i64)) -> (pair (list i64) (list i64))
     (_cu/take-split xs (fx/ n 2) nil))
 
-  ;; Byte-wise comparison of strings: -1, 0 or 1.
+  ;; Byte-wise order, comparing four bytes at a time through the common prefix.
   (def- str-cmp ((a str) (b str)) -> i64
-    (str-cmp-at a b 0))
+    (str-cmp-at a b 0 (_cu/imin (len a) (len b))))
 
-  ;; str-cmp from byte i.
-  (def- str-cmp-at ((a str) (b str) (i i64)) -> i64
+  ;; Use the least significant differing byte of a little-endian word.
+  (def- str-cmp-at ((a str) (b str) (i i64) (end i64)) -> i64
     (cond
-      ((and (fx>= i (len a)) (fx>= i (len b))) 0)
-      ((fx>= i (len a)) -1)
-      ((fx>= i (len b)) 1)
-      ((fx< (byte a i) (byte b i)) -1)
-      ((fx> (byte a i) (byte b i)) 1)
-      (t (str-cmp-at a b (fx+ i 1)))))
+      ((fx<= (fx+ i 4) end)
+       (let ((x (bytes-u32-at a i)) (y (bytes-u32-at b i)))
+         (if (fx= x y) (str-cmp-at a b (fx+ i 4) end)
+           (let ((shift (fxand (i64-ctz (fxxor x y)) 24)))
+             (fx- (fxand (fxshr x shift) 255) (fxand (fxshr y shift) 255))))))
+      ((fx= i end) (fx- (len a) (len b)))
+      (t (let ((d (fx- (byte a i) (byte b i))))
+           (if (fx= d 0) (str-cmp-at a b (fx+ i 1) end) d)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Vector clocks
@@ -100,10 +102,14 @@
 
   ;; Pointwise maximum of a and b (the join).
   (def vc-merge ((a VClock) (b VClock)) -> VClock
-    (make-vclock
+    (make-vclock (max-clock-map (vclock-m a) (vclock-m b))))
+
+  ;; Fold the smaller clock into the larger to reuse more of its map.
+  (def- max-clock-map ((a (map i64 i64)) (b (map i64 i64))) -> (map i64 i64)
+    (let ((a-small (fx< (len a) (len b))))
       (map-fold (lambda ((acc (map i64 i64)) (k i64) (x i64)) -> (map i64 i64)
                   (if (fx> x (get-or acc k 0)) (put acc k x) acc))
-                (vclock-m a) (vclock-m b))))
+                (if a-small b a) (if a-small a b))))
 
   ;; True when every counter of a is at most b's.
   (def vc-leq ((a VClock) (b VClock)) -> bool
@@ -120,7 +126,10 @@
 
   ;; True when a and b hold the same counters.
   (def vc-equal ((a VClock) (b VClock)) -> bool
-    (and (vc-leq a b) (vc-leq b a)))
+    (let ((am (vclock-m a)) (bm (vclock-m b)))
+      (and (fx= (len am) (len bm))
+           (map-fold (lambda ((same bool) (r i64) (c i64)) -> bool
+                       (and same (fx= c (get-or bm r 0)))) t am))))
 
   ;; Entries as (replica . counter) pairs in ascending replica order.
   (def vc-entries ((v VClock)) -> (list (pair i64 i64))
@@ -298,19 +307,20 @@
   (def- merge-dots ((da (map i64 bool)) (db (map i64 bool)) (avv (map i64 i64)) (bvv (map i64 i64))) -> (map i64 bool)
     (keep-dots (map-keys db) da avv (keep-dots (map-keys da) db bvv (map))))
 
-  ;; Merged live map over the listed elements, skipping keys already visited on the first side.
-  (def- merge-live ((es (list str)) (a ORSet) (b ORSet) (second bool) (acc (map str (map i64 bool)))) -> (map str (map i64 bool))
-    (if (null es)
-      acc
-      (let* ((e (car es)) (da (get-or (orset-live a) e (map))))
-        (if (and second (fx> (len da) 0)) (merge-live (cdr es) a b second acc)
-          (let ((ds (merge-dots da (get-or (orset-live b) e (map)) (orset-vv a) (orset-vv b))))
-            (merge-live (cdr es) a b second (if (fx= (len ds) 0) acc (put acc e ds))))))))
+  ;; Merge one side's live entries, skipping shared keys on the second pass.
+  (def- merge-live ((a ORSet) (b ORSet) (second bool) (live (map str (map i64 bool)))) -> (map str (map i64 bool))
+    (let ((other (orset-live b)) (av (orset-vv a)) (bv (orset-vv b)))
+      (map-fold (lambda ((acc (map str (map i64 bool))) (e str) (da (map i64 bool))) -> (map str (map i64 bool))
+                  (let ((db (get other e)))
+                    (if (and second (not (null db))) acc
+                      (let ((ds (merge-dots da (if (null db) (map) db) av bv)))
+                        (if (fx= (len ds) 0) acc (put acc e ds))))))
+                live (orset-live a))))
 
-  ;; Join of two OR-sets; evaluate dots for overlapping keys only once.
+  ;; Join live elements, visiting shared keys only in the first fold.
   (def orset-merge ((a ORSet) (b ORSet)) -> ORSet
-    (make-orset (merge-live (map-keys (orset-live b)) a b t (merge-live (map-keys (orset-live a)) a b nil (map)))
-                (vclock-m (vc-merge (make-vclock (orset-vv a)) (make-vclock (orset-vv b))))))
+    (make-orset (merge-live b a t (merge-live a b nil (map)))
+                (max-clock-map (orset-vv a) (orset-vv b))))
 
   ;; True when the dot sets of the listed elements agree.
   (def- live-agree ((es (list str)) (a ORSet) (b ORSet)) -> bool
@@ -347,7 +357,7 @@
   (def lww-empty () -> LwwMap
     (make-lwwmap (map)))
 
-  ;; Total order of registers: timestamp, then replica, then removal over write, then value bytes (-1, 0 or 1),
+  ;; Total order of registers: timestamp, then replica, then removal over write, then value bytes (sign indicates order),
   ;; so every replica picks the same winner even for equal stamps.
   (def- entry-cmp ((a LwwEntry) (b LwwEntry)) -> i64
     (cond
