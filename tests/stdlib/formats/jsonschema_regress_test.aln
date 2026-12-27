@@ -1832,6 +1832,87 @@
     (:cq "abs(`-1.5`)" "null" "1.5")
     (:cq "abs(`-5`)" "null" "5")))
 
+;; Byte-wise order of x and y from offset i (independent oracle for the word-at-a-time compare).
+(def- byte-order ((x str) (y str) (i i64)) -> i64
+  (cond
+    ((fx>= i (len x)) (if (fx>= i (len y)) 0 -1))
+    ((fx>= i (len y)) 1)
+    ((fx= (byte x i) (byte y i)) (byte-order x y (fx+ i 1)))
+    (t (if (fx< (byte x i) (byte y i)) -1 1))))
+
+;; Sort key i of a family: long shared prefixes, short prefixes of each other, and numbers whose binary32 ranks tie.
+(def- sort-key ((family i64) (i i64)) -> jp/JVal
+  (let ((r (fxmod (fx+ (fx* i 7919) 13) 11)))
+    (case family
+      ((0) (jt (cat "shared-prefix-" (sub "bbabbbabbbabbb" (fxmod r 4) (fx+ (fxmod r 4) r)))))
+      ((1) (jt (sub "aaaaaaaaaaaa" 0 r)))
+      ((2) (if (fx= (fxmod r 3) 0) (jf (f64+ 16777216.0 (f64/ (f64 r) 4.0))) (ji (fx+ 16777216 (fxmod r 4)))))
+      ((3) (if (fx= (fxmod r 3) 0) (jf (f64 (fx- 9007199254740992 (fxmod r 2)))) (ji (fx+ 9007199254740988 r))))
+      (else (if (fx= r 5) (jf -0.0) (ji (fx- r 5)))))))
+
+;; Objects {k: key, i: index} for i in [0, n).
+(def- sort-rows ((family i64) (i i64) (n i64) (acc (list jp/JVal))) -> jp/JVal
+  (if (fx>= i n)
+    (jp/JArr (apply vec (reverse acc)))
+    (sort-rows family (fx+ i 1) n (cons (jobj! "k" (sort-key family i) "i" (ji i)) acc))))
+
+;; True when [k, i] rows are in key order, equal keys keep index order, and the indices sum to left.
+(def- sorted-stable? ((rows (vec jp/JVal)) (p i64) (pk jp/JVal) (pi i64) (left i64)) -> bool
+  (if (fx>= p (len rows))
+    (fx= left 0)
+    (match (at rows p)
+      ((jp/JArr row)
+       (match (at row 1)
+         ((jp/JInt i)
+          (let* ((k (at row 0))
+                 (c (cond
+                      ((fx< pi 0) -1)
+                      (t (match pk
+                           ((jp/JStr x) (match k ((jp/JStr y) (byte-order x y 0)) (_ 1)))
+                           (_ (jpt/json-compare pk k)))))))
+            (and (or (fx< c 0) (and (fx= c 0) (fx< pi i))) (sorted-stable? rows (fx+ p 1) k i (fx- left i)))))
+         (_ nil)))
+      (_ nil))))
+
+;; Checks sort_by over n rows of a key family.
+(def- c-ranked ((family i64) (n i64) (fails Fails)) -> Fails
+  (ck (match (jm/jmes-search "sort_by(@, &k)[*].[k, i]" (sort-rows family 0 n nil))
+        ((res/Ok (jp/JArr rows))
+         (and (fx= (len rows) n) (sorted-stable? rows 0 (jp/JNull) -1 (fx/ (fx* n (fx- n 1)) 2))))
+        (_ nil))
+      (cat "sort_by family " (str family) " of " (str n) " rows is ordered and stable") fails))
+
+;; Checks every key family at one size.
+(def- c-families ((n i64) (fails Fails)) -> Fails
+  (->> fails (c-ranked 0 n) (c-ranked 1 n) (c-ranked 2 n) (c-ranked 3 n) (c-ranked 4 n)))
+
+;; Ranked index sort: insertion runs, merges, equal ranks with different keys, and keys without a rank.
+(def case-jmes-ranked-sort () -> str
+  (let* ((inf (f64* 1.0e308 10.0)) (nan (jf (f64- inf inf))) (big (jp/JBig "123456789012345678901"))
+         (odd (jarr! big nan (ji 2) (jf inf) (ji -1) (jf (f64* inf -1.0)))))
+    (verdict! "jmes-ranked-sort"
+      (:all c-families (1) (2) (8) (9) (31) (32) (33) (64) (65) (200))
+      (:cq "length(sort(@))" "[3, 1e300, 123456789012345678901, -4]" "4")
+      (:cq "sort(@)" "[3, 1e300, 123456789012345678901, -4]" "[-4,3,123456789012345678901,1.0e+300]")
+      (:ck (equal (jm/jmes-search "length(sort(@))" odd) (res/Ok (ji 6))) "NaN and infinities sort without raising")
+      (:cq "max(@)" "['shared-prefix-a', 'shared-prefix-b', 'shared-prefix']" "'shared-prefix-b'")
+      (:cq "min(@)" "['shared-prefix-a', 'shared-prefix-b', 'shared-prefix']" "'shared-prefix'"))))
+
+;; Member-path projections charge what the evaluator would, one step short of the budget and at it.
+(def case-jmes-path-projection-budget () -> str
+  (let ((doc (pj "{'a':[{'x':{'y':1}},{'x':null},3,{'x':{'y':2}}]}")) (steps (res/Err "jmespath: evaluation exceeds max-steps")))
+    (verdict! "jmes-path-projection-budget"
+      (:all c-jmes-deep
+        ("a[*].x.y" doc 13 steps)
+        ("a[*].x.y" doc 14 (res/Ok (jarr! (ji 1) (ji 2))))
+        ("map(&x.y, a)" doc 13 steps)
+        ("map(&x.y, a)" doc 14 (res/Ok (jarr! (ji 1) (jp/JNull) (jp/JNull) (ji 2))))
+        ("a[*].x.y | length(@)" doc 15 steps)
+        ("a[*].x.y | length(@)" doc 17 (res/Ok (ji 2)))
+        ("n[*]" (pj "{'n':[1,null,2]}") 4 steps)
+        ("n[*]" (pj "{'n':[1,null,2]}") 5 (res/Ok (jarr! (ji 1) (ji 2))))
+        ("n[*]" (pj "{'n':[1,3,2]}") 5 (res/Ok (jarr! (ji 1) (ji 3) (ji 2))))))))
+
 ;; Runs every group.
 (def main () -> str
   (run-cases!
@@ -1843,4 +1924,5 @@
     case-idn-alabel-validation case-type-array-and-jbig-nonneg case-diff-jbig-identity case-fast-path-parity
     case-schema-fast-path-parity case-patch-jmes-fast-path-parity case-bv-fast-parity case-r2-bounds-and-parity
     case-r2-mutant-killers case-r3-seal case-r4-step-parity case-r5-seal case-wasi-h12 case-r3-collect-and-uri case-jmes-fusion-error-parity
-    case-jmes-length-pipe-budget case-jmes-aggregate-projection-order case-jmes-abs-negative-zero))
+    case-jmes-length-pipe-budget case-jmes-aggregate-projection-order case-jmes-abs-negative-zero
+    case-jmes-ranked-sort case-jmes-path-projection-budget))

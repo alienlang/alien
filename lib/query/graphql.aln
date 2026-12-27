@@ -310,22 +310,25 @@
             ((fx= (fxand b 192) 128) (g-line-col s (fx+ j 1) pos line c1))
             (t (g-line-col s (fx+ j 1) pos line (fx+ c1 1))))))))
 
-  ;; Formats a positioned GraphQL error message with 1-based line and column.
-  (def- g-err-msg ((c FastPx) (pos i64) (body str)) -> str
+  ;; Formats prefix and body with the 1-based line and column of pos.
+  (def- g-err-msg ((c FastPx) (pos i64) (prefix str) (body str)) -> str
     (bind ((line i64) (col i64)) (g-line-col (fastpx-s c) 0 pos 1 1)
-      (cat "graphql: " body " (line " (str line) ", column " (str col) ")")))
+      (cat prefix body " (line " (str line) ", column " (str col) ")")))
 
   ;; Formats a positioned syntax error string.
   (def- g-err ((c FastPx) (pos i64) (msg str)) -> str
-    (g-err-msg c pos (cat "Syntax Error: " msg)))
+    (g-err-msg c pos "graphql: Syntax Error: " msg))
 
   ;; Formats a positioned resource-limit error string.
   (def- g-err-limit ((c FastPx) (pos i64) (what str) (cap i64)) -> str
-    (g-err-msg c pos (cat "document exceeds " what " (" (str cap) ")")))
+    (g-err-msg c pos "graphql: " (cat "document exceeds " what " (" (str cap) ")")))
 
   ;; Shared max-nodes limit error helper (shrinks repeated call sites across parser rules).
   (def- g-max-nodes-err ((c FastPx) (pos i64)) -> str
     (g-err-limit c pos "max-nodes" (fastpx-nodes c)))
+
+  ;; acc2 = (cons x acc) in source order; a single item needs no copy.
+  (defmacro in-order (acc acc2) `(if (null ,acc) ,acc2 (reverse ,acc2)))
 
   ;; Shared unexpected-token error message helper (single-value, zero _rmv clone).
   (def- g-unexp-err ((c FastPx) (st i64)) -> str
@@ -949,7 +952,7 @@
                  (bind ((st1 i64) (err str)) (g-adv1 c st)
                    (if (fx< st1 0)
                      (values (no-val) -1 0 err)
-                     (p-value-go c 1 st1 cnt (fx- d 1) const (ast/VList (reverse acc2)) rest)))
+                     (p-value-go c 1 st1 cnt (fx- d 1) const (ast/VList (in-order acc acc2)) rest)))
                  (p-value-go c 0 st cnt d const (no-val) (cons (VFList acc2) rest)))))
             ((VFObj fname acc)
              (let ((acc2 (cons (ast/make-garg fname val) acc)))
@@ -957,7 +960,7 @@
                  (bind ((st1 i64) (err str)) (g-adv1 c st)
                    (if (fx< st1 0)
                      (values (no-val) -1 0 err)
-                     (p-value-go c 1 st1 cnt (fx- d 1) const (ast/VObj (reverse acc2)) rest)))
+                     (p-value-go c 1 st1 cnt (fx- d 1) const (ast/VObj (in-order acc acc2)) rest)))
                  (bind ((k2 str) (st1 i64) (cnt1 i64) (e1 str)) (p-obj-key c st cnt)
                    (if (fx< st1 0)
                      (values (no-val) -1 0 e1)
@@ -1179,7 +1182,7 @@
           (bind ((st2 i64) (e2 str)) (g-adv1 c st)
             (if (fx< st2 0)
               (values nil -1 0 e2)
-              (let ((sels (reverse acc2)))
+              (let ((sels (in-order acc acc2)))
                 (if (null stk)
                   (values sels st2 cnt "")
                   (let ((rest (cdr stk)))
@@ -1275,7 +1278,7 @@
                                 (let ((acc2 (cons (ast/make-gvardef name ty dv dirs) acc)))
                                   (if (fx= (g-peek c st4) 41)
                                     (bind ((st5 i64) (e5 str)) (g-adv1 c st4)
-                                      (if (fx< st5 0) (values nil -1 0 e5) (values (reverse acc2) st5 cnt4 "")))
+                                      (if (fx< st5 0) (values nil -1 0 e5) (values (in-order acc acc2) st5 cnt4 "")))
                                     (p-var-items c st4 cnt4 d acc2))))))))))))))))))
 
   ;; Parses an OperationDefinition, including the `{ ... }` shorthand.
@@ -1703,7 +1706,7 @@
   ;; Collects (kind . name) pairs of operation definitions.
   (def- ops-of ((ds (list ast/GDef)) (acc (list (pair str str)))) -> (list (pair str str))
     (if (null ds)
-      (reverse acc)
+      (if (null acc) nil (reverse acc))
       (ops-of (cdr ds) (match (car ds) ((ast/DOp kind name _ _ _) (cons (cons (op-word kind) name) acc)) (_ acc)))))
 
   ;; Fragment definition names of doc in source order.
@@ -1712,7 +1715,7 @@
 
   ;; Collects fragment definition names.
   (def- frag-names-of ((ds (list ast/GDef)) (acc (list str))) -> (list str)
-    (if (null ds) (reverse acc) (frag-names-of (cdr ds) (match (car ds) ((ast/DFrag name _ _ _) (cons name acc)) (_ acc)))))
+    (if (null ds) (if (null acc) nil (reverse acc)) (frag-names-of (cdr ds) (match (car ds) ((ast/DFrag name _ _ _) (cons name acc)) (_ acc)))))
 
   ;; Structural equality of two documents (names, values and flags; layout-free), safe at the maximum nesting.
   (def gql-equal? ((a GqlDoc) (b GqlDoc)) -> bool
@@ -1742,6 +1745,12 @@
               (_ m))
             m)))))
 
+  ;; Typed map lookup, nil when k is absent (no map here stores nil).
+  (def- (lookup v) ((m (&map str v)) (k str)) -> (? v) (get m k))
+
+  ;; Selection set of a fragment definition.
+  (defmacro frag-sel (d) `(match ,d ((ast/DFrag _ _ _ sel#) sel#) (_ nil)))
+
   ;; Continuation frame for O(1)-stack iterative selection-set analysis (prevents Wasm32 overflow at depth 512).
   (struct AFrame (rem (list ast/GSel)) (is-field bool) (al i64) (dl i64) (m i64)
                  (ad i64) (af i64) (aa i64) (adir i64) (ac i64))
@@ -1765,20 +1774,20 @@
               (s+ (aframe-ac fr) ac) rest))))
       (match (car sels)
         ((ast/SField alias _ args dirs sub)
-         (let ((al (if (fx> (len alias) 0) 1 0)) (dl (if (null dirs) 0 (len dirs))))
+         (let ((al (if (fx> (string-length alias) 0) 1 0)) (dl (if (null dirs) 0 (len dirs))))
            (if (null sub)
              (a-sels-go (cdr sels) memo (imax ad 1) (s+ af 1) (s+ aa al) (s+ adir dl) (s+ ac 1) stk)
              (let ((m (if (null args) 1 (mult args 1))))
                (a-sels-go sub memo 0 0 0 0 0
                  (cons (make-aframe (cdr sels) t al dl m ad af aa adir ac) stk))))))
         ((ast/SSpread name dirs)
-         (let ((dl (if (null dirs) 0 (len dirs))))
-           (if (has memo name)
-             (let ((m (get memo name)))
-               (a-sels-go (cdr sels) memo (imax ad (gqlanalysis-depth m)) (s+ af (gqlanalysis-fields m))
-                 (s+ aa (gqlanalysis-aliases m)) (s+ adir (s+ dl (gqlanalysis-directives m)))
-                 (s+ ac (gqlanalysis-complexity m)) stk))
-             (a-sels-go (cdr sels) memo ad af aa (s+ adir dl) ac stk))))
+         (let* ((dl (if (null dirs) 0 (len dirs)))
+                (m (lookup memo name)))
+           (if (null m)
+             (a-sels-go (cdr sels) memo ad af aa (s+ adir dl) ac stk)
+             (a-sels-go (cdr sels) memo (imax ad (gqlanalysis-depth m)) (s+ af (gqlanalysis-fields m))
+               (s+ aa (gqlanalysis-aliases m)) (s+ adir (s+ dl (gqlanalysis-directives m)))
+               (s+ ac (gqlanalysis-complexity m)) stk))))
         ((ast/SInline _ dirs sub)
          (let ((dl (if (null dirs) 0 (len dirs))))
            (a-sels-go sub memo 0 0 0 0 0
@@ -1798,27 +1807,26 @@
       (let* ((fr (car stack)) (f (car fr)) (rem (cdr fr)))
         (if (null rem)
           (a-topo (cdr stack) last (put state f 2) (if (fx= (len f) 0) order (cons f order)))
-          (let* ((c (car rem)) (stack2 (cons (cons f (cdr rem)) (cdr stack))) (sc (get-or state c 0)))
+          (let* ((c (car rem)) (stack2 (cons (cons f (cdr rem)) (cdr stack))) (st (lookup state c)) (sc (if (null st) 0 st)))
             (cond
               ((fx= sc 2) (a-topo stack2 last state order))
               ((fx= sc 1) (res/Err (cat "graphql: fragment cycle through " (qn c))))
-              (t (match (if (has last c) (get last c) (no-def))
-                   ((ast/DFrag _ _ _ sel) (a-topo (cons (cons c (spreads-of sel)) stack2) last (put state c 1) order))
-                   (_ (res/Err (cat "graphql: unknown fragment " (qn c))))))))))))
+              (t (let ((df (lookup last c)))
+                   (if (null df)
+                     (res/Err (cat "graphql: unknown fragment " (qn c)))
+                     (a-topo (cons (cons c (spreads-of (frag-sel df))) stack2) last (put state c 1) order))))))))))
 
   ;; Memoizes fragment metrics children first into an affine !map, so every fragment is measured once (O(V + E)).
   (def- a-memo ((names (list str)) (last (map str ast/GDef)) (memo (!map str GqlAnalysis))) -> (map str GqlAnalysis)
     (if (null names)
       memo
-      (let ((nm (car names)))
-        (if (has last nm)
-          (match (get last nm)
-            ((ast/DFrag _ _ dirs sel)
-             (bind ((sd i64) (sf i64) (sa i64) (sdir i64) (sc i64)) (a-sels-u sel memo 0 0 0 0 0)
-               (let ((dl (if (null dirs) 0 (len dirs))))
-                 (a-memo (cdr names) last (put memo nm (make-gqlanalysis sd sf sa (s+ dl sdir) sc))))))
-            (_ (a-memo (cdr names) last memo)))
-          (a-memo (cdr names) last memo)))))
+      (let ((df (lookup last (car names))))
+        (match (if (null df) (no-def) df)
+          ((ast/DFrag _ _ dirs sel)
+           (bind ((sd i64) (sf i64) (sa i64) (sdir i64) (sc i64)) (a-sels-u sel memo 0 0 0 0 0)
+             (let ((dl (if (null dirs) 0 (len dirs))))
+               (a-memo (cdr names) last (put memo (car names) (make-gqlanalysis sd sf sa (s+ dl sdir) sc))))))
+          (_ (a-memo (cdr names) last memo))))))
 
   ;; Counts directives attached to operation variable definitions.
   (def- var-dirs-count ((vs (list ast/GVarDef)) (acc i64)) -> i64
