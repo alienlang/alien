@@ -4,7 +4,7 @@
 ;;; tables (512, 1024, 1280), histograms (1792, 1828, 1860), candidate counts (1920), cumulative starts (1984), spread
 ;;; (2048), cached predefined tables (2560..2955), predefined counts (3904..4021), metadata from 4032: valid lanes,
 ;;; table logs (4033..4035), status (4039), mode byte (4040), lanes holding predefined tables (4041), RLE symbols
-;;; (4045..4047), histogram summaries (4048..4050), chosen modes (4055..4057), estimated bits / 8 (4058), parked states
+;;; (4045..4047), histogram summaries (4048..4050), extra bits (4051), chosen modes (4055..4057), estimated bits / 8 (4058), parked states
 ;;; (4061..4063), symbol masks of the tables (4064..4069) and of the block (4070..4075).
 (module compress.zstd_fse_enc
   (export fse-enc-init! fse-enc-reset! fse-enc-status fse-enc-mode-byte fse-enc-size-hint ml-to-code
@@ -81,14 +81,12 @@
   (def- lane-off ((kind i64) (a i64) (b i64) (c i64)) -> i64 (cond ((fx= kind 0) a) ((fx= kind 1) b) (t c)))
 
   ;; Zeroes n consecutive slots starting at off in ws.
-  (def- ws-zero! ((ws !u8-vec) (off i64) (i i64) (n i64)) -> !u8-vec
-    (if (fx>= i n) ws (ws-zero! (wset ws (fxand (fx+ off i) 4095) 0) off (fx+ i 1) n)))
+  (def- ws-zero! ((ws !u8-vec) (off i64) (n i64)) -> !u8-vec
+    (u8-vec-fill ws (fx+ (ctx/fse-base) (fxshl off 2)) (fxshl n 2) 0))
 
-  ;; Copies n consecutive slots from ws[src..src+n) to ws[dst..dst+n).
-  (def- ws-copy! ((ws !u8-vec) (dst i64) (src i64) (i i64) (n i64)) -> !u8-vec
-    (if (fx>= i n) ws
-      (ws-copy! (wset ws (fxand (fx+ dst i) 4095) (sget ws (fxand (fx+ src i) 4095)))
-                dst src (fx+ i 1) n)))
+  ;; Copies n consecutive slots from ws[src..src+n) to ws[dst..dst+n). The spans in use never overlap.
+  (def- ws-copy! ((ws !u8-vec) (dst i64) (src i64) (n i64)) -> !u8-vec
+    (u8-vec-copy ws (fx+ (ctx/fse-base) (fxshl dst 2)) ws (fx+ (ctx/fse-base) (fxshl src 2)) (fxshl n 2)))
 
   ;; Copies a static .rodata vector into ws[dst..dst+n).
   (def- ws-copy-ro! ((ws !u8-vec) (dst i64) (src (vec i64)) (i i64) (n i64)) -> !u8-vec
@@ -98,7 +96,7 @@
   ;; Places low-probability (-1) symbols at the top of spread_tmp[2048..2048+size) in ascending symbol order.
   (def- build-place-rare! ((ws !u8-vec) (noff i64) (s i64) (nsyms i64) (hi i64)) -> !u8-vec
     (cond
-      ((fx>= s nsyms) (wset ws 4052 hi))
+      ((or (fx>= s nsyms) (fx< (u8-vec-len ws) (ctx/tab-base))) (wset ws 4052 hi))
       ((fx= (sget ws (fxand (fx+ noff s) 4095)) -1)
        (build-place-rare! (wset ws (fxand (fx+ 2048 hi) 4095) s) noff (fx+ s 1) nsyms (fx- hi 1)))
       (t (build-place-rare! ws noff (fx+ s 1) nsyms hi))))
@@ -160,21 +158,21 @@
   ;; ws[noff..noff+nsyms).
   (def fse-build-ctable! ((ws !u8-vec) (noff i64) (nsyms i64) (lg i64)
                           (tt-dst i64) (init-dst i64) (st-dst i64) (st-base i64)) -> !u8-vec
-    (let* ((size (fxshl 1 lg)) (mask (fx- size 1))
+    (if (fx< (u8-vec-len ws) (ctx/tab-base)) ws (let* ((size (fxshl 1 lg)) (mask (fx- size 1))
            (step (fx+ (fx+ (fxshr size 1) (fxshr size 3)) 3))
            ((w1 !u8-vec) (build-place-rare! ws noff 0 nsyms mask))
            (hi (sget w1 4052))
            ((w2 !u8-vec) (build-spread! w1 noff -1 0 nsyms 0 step mask hi))
            ((w3 !u8-vec) (build-sym-tt! w2 noff 0 nsyms lg size tt-dst st-base 0))
            ((w4 !u8-vec) (build-state-table! w3 st-dst 0 size)))
-      (build-init-states! w4 noff 0 nsyms init-dst st-dst 0)))
+      (build-init-states! w4 noff 0 nsyms init-dst st-dst 0))))
 
   ;; Resets repeat-table state in ws; call at frame start or whenever a block falls back to raw/RLE.
   (def fse-enc-reset! ((ws !u8-vec)) -> !u8-vec
     (let* (((w1 !u8-vec) (wset (wset (wset (wset ws 4032 0) 4033 -1) 4034 -1) 4035 -1))
            ((w2 !u8-vec) (wset (wset (wset (wset w1 4039 0) 4040 0) 4041 0) 4042 -1))
            ((w3 !u8-vec) (wset (wset w2 4043 -1) 4044 -1)))
-      (ws-zero! w3 4064 0 12)))
+      (ws-zero! w3 4064 12)))
 
   ;; Fills the cached Appendix A tables. Run once per context.
   (def fse-enc-init! ((ws !u8-vec)) -> !u8-vec
@@ -230,7 +228,7 @@
   ;; is 0 afterwards, or negative when 2^lg slots cannot hold all symbols.
   (def fse-normalize-counts! ((ws !u8-vec) (hoff i64) (noff i64) (nsyms i64)
                               (total i64) (lg i64)) -> !u8-vec
-    (let* ((size (fxshl 1 lg))
+    (if (fx< (u8-vec-len ws) (ctx/tab-base)) ws (let* ((size (fxshl 1 lg))
            ((w1 !u8-vec) (norm-pass1! ws hoff noff 0 nsyms total size size -1 -1))
            (still (sget w1 4053)) (idx (fxand (fx+ noff (sget w1 4054)) 4095))
            (cur (sget w1 idx)))
@@ -240,7 +238,7 @@
         (t (let ((excess (fx- 0 still)))
              (if (and (fx> cur excess) (fx>= cur (fxshl excess 1)))
                (wset (wset w1 4053 0) idx (fx- cur excess))
-               (norm-trim! w1 hoff noff nsyms excess)))))))
+               (norm-trim! w1 hoff noff nsyms excess))))))))
 
   ;; Counts consecutive zero entries in ws[noff + s .. noff + nsyms) starting at s.
   (def- count-zero-run ((ws &u8-vec) (noff i64) (s i64) (nsyms i64) (acc i64)) -> i64
@@ -249,7 +247,7 @@
 
   ;; Computes exact RFC 8878 FSE table header size in bits (for auto mode cost comparison, zero writes).
   (def- hdr-bits-loop ((ws &u8-vec) (noff i64) (s i64) (nsyms i64) (left i64) (bits i64)) -> i64
-    (if (or (fx<= left 0) (fx>= s nsyms)) bits
+    (if (or (fx<= left 0) (fx>= s nsyms) (fx< (u8-vec-len ws) (ctx/tab-base))) bits
       (let* ((c (sget ws (fxand (fx+ noff s) 4095))) (val (fx+ c 1))
              (k (fxxor (i64-clz (fx+ left 1)) 63)) (half (fxshl 1 k))
              (short (fx- (fx- (fxshl half 1) 2) left))
@@ -274,16 +272,17 @@
                  (cost (fx- (fxshl (fx- lg k) 3) (fxshr (fxshl (fx- ac (fxshl 1 k)) 3) k))))
             (table-bitcost-x8 ws hoff noff (fx+ s 1) nsyms lg (fx+ acc (fx* f cost))))))))
 
-  ;; Scans histogram ws[hoff..hoff+nsyms), stamping (live | single<<8) at meta-slot and 60-bit mask at mask-slot.
+  ;; Scans histogram ws[hoff..hoff+nsyms) once, stamping (live | single<<8) at meta-slot, the 60-bit mask at
+  ;; mask-slot, and the lane extra bits onto the running total in lane 4051. The lane kind is meta-slot - 4048.
   (def- analyze-hist! ((ws !u8-vec) (hoff i64) (s i64) (nsyms i64)
-                       (live i64) (single i64) (mask i64) (meta-slot i64) (mask-slot i64)) -> !u8-vec
-    (cond
-      ((fx>= s nsyms)
-       (ws-set-mask! (wset ws meta-slot (fxor live (fxshl single 8))) mask-slot mask))
-      ((fx> (sget ws (fxand (fx+ hoff s) 4095)) 0)
-       (analyze-hist! ws hoff (fx+ s 1) nsyms (fx+ live 1) s (fxor mask (fxshl 1 s)) meta-slot mask-slot))
-      (t
-       (analyze-hist! ws hoff (fx+ s 1) nsyms live single mask meta-slot mask-slot))))
+                       (live i64) (single i64) (mask i64) (meta-slot i64) (mask-slot i64) (extra i64)) -> !u8-vec
+    (if (fx>= s nsyms)
+      (let ((all (fx+ (uget ws 4051) extra))) (wset (ws-set-mask! (wset ws meta-slot (fxor live (fxshl single 8))) mask-slot mask) 4051 all))
+      (let ((f (sget ws (fxand (fx+ hoff s) 4095))))
+        (if (fx> f 0)
+          (analyze-hist! ws hoff (fx+ s 1) nsyms (fx+ live 1) s (fxor mask (fxshl 1 s)) meta-slot mask-slot
+                         (fx+ extra (fx* f (extra-of (fx- meta-slot 4048) s))))
+          (analyze-hist! ws hoff (fx+ s 1) nsyms live single mask meta-slot mask-slot extra)))))
 
   ;; Extracts masked bits of a u64 as a fixnum without boxing.
   (defmacro u64-fx (w m) `(let ((x# (u64-and ,w ,m))) (if (fixnump x#) x# 0)))
@@ -297,6 +296,10 @@
   ;; Reads a counter as a fixnum; a block has fewer than 2^17 sequences.
   (defmacro tally-at (ws p) `(u64-fx (u8-vec-u64-at ,ws ,p) 131071))
 
+  ;; Adds one to a sequence counter. A block has fewer than 2^17 sequences, so the low word of the u64 counter
+  ;; holds the whole count even when a matcher filled the same counters with wide updates.
+  (defmacro count1! (ws p) `(u8-vec-set-u32 ,ws ,p (fx+ (u8-vec-u32-at ,ws ,p) 1)))
+
   ;; Counts the sequence words at [p, end): short lengths by value, and offsets and long lengths by code. Words with
   ;; long fields get their mark here.
   (def- hist-seqs! ((ws !u8-vec) (p i64) (end i64)) -> !u8-vec
@@ -304,7 +307,7 @@
       (let* ((w (u8-vec-u64-at ws p)) (oc (u64-shr w 58)))
         (if (and (u64= (u64-and w 17146445760) 0) (u64< oc 20))
           (let* ((pl (ctx/tally (ctx/ll-tally) w 63)) (pm (ctx/tally (ctx/ml-tally) (u64-shr w 17) 255)) (po (ctx/tally (ctx/of-tally) oc 31))
-                 ((w1 !u8-vec) (ctx/count! ws pl)) ((w2 !u8-vec) (ctx/count! w1 pm)) ((w3 !u8-vec) (ctx/count! w2 po)))
+                 ((w1 !u8-vec) (count1! ws pl)) ((w2 !u8-vec) (count1! w1 pm)) ((w3 !u8-vec) (count1! w2 po)))
             (hist-seqs! w3 (fx+ p 8) end))
           (hist-seqs! (hist-wide! ws p) (fx+ p 8) end)))))
 
@@ -314,15 +317,15 @@
   ;; Counts and marks one long or far sequence.
   (def- hist-wide! ((ws !u8-vec) (p i64)) -> !u8-vec
     (let* ((w (u8-vec-u64-at ws p)) (po (ctx/tally (ctx/of-tally) (u64-shr w 58) 31))
-           ((w0 !u8-vec) (u8-vec-set-u64 ws p (u64-or w (ctx/seq-wide)))) ((w1 !u8-vec) (ctx/count! w0 po)))
+           ((w0 !u8-vec) (u8-vec-set-u64 ws p (u64-or w (ctx/seq-wide)))) ((w1 !u8-vec) (count1! w0 po)))
       (fse-count-long! w1 (ctx/seq-ll w) (ctx/seq-ml1 w))))
 
   ;; Counts the lengths of one sequence with literal length ll and match length ml1 + 3 of any size: by value where the
   ;; value counters reach, because fill-cells! relies on them, and by code elsewhere.
   (def fse-count-long! ((ws !u8-vec) (ll i64) (ml1 i64)) -> !u8-vec
-    (let (((w1 !u8-vec) (if (fx< ll 64) (let ((p (fx+ (ctx/ll-tally) (fxshl ll 3)))) (ctx/count! ws p))
+    (let (((w1 !u8-vec) (if (fx< ll 64) (let ((p (fx+ (ctx/ll-tally) (fxshl ll 3)))) (count1! ws p))
                           (bump ws (fx+ 1792 (fxand (ll-to-code ll) 63)) 1))))
-      (if (fx< ml1 256) (let ((p (fx+ (ctx/ml-tally) (fxshl ml1 3)))) (ctx/count! w1 p))
+      (if (fx< ml1 256) (let ((p (fx+ (ctx/ml-tally) (fxshl ml1 3)))) (count1! w1 p))
         (bump w1 (fx+ 1860 (fxand (ml1-to-code ml1) 63)) 1))))
 
   ;; Moves the count of one match length (minus three) from `old` to `new`.
@@ -330,12 +333,12 @@
 
   ;; Adds n to the counter of match length ml1 + 3.
   (def- add-match! ((ws !u8-vec) (ml1 i64) (n i64)) -> !u8-vec
-    (if (fx< ml1 256) (let* ((p (fx+ (ctx/ml-tally) (fxshl ml1 3))) (v (u64+ (u8-vec-u64-at ws p) (u64 n)))) (u8-vec-set-u64 ws p v))
+    (if (fx< ml1 256) (let* ((p (fx+ (ctx/ml-tally) (fxshl ml1 3))) (v (fx+ (u8-vec-u32-at ws p) n))) (u8-vec-set-u32 ws p v))
       (bump ws (fx+ 1860 (fxand (ml1-to-code ml1) 63)) n)))
 
   ;; Clears all counters before a block. Matchers that count while they emit must call it first.
   (def fse-clear-counts! ((ws !u8-vec)) -> !u8-vec
-    (u8-vec-fill (u8-vec-fill (ws-zero! ws 1792 0 128) (ctx/ml-tally) 2048 0) (ctx/ll-tally) 768 0))
+    (u8-vec-fill (u8-vec-fill (ws-zero! ws 1792 128) (ctx/ml-tally) 2048 0) (ctx/ll-tally) 768 0))
 
   ;; True when four adjacent match lengths from i, a multiple of four, do not occur in the block.
   (defmacro unused-lengths? (ws i)
@@ -346,7 +349,7 @@
 
   ;; Adds the per-value counters to the code histograms.
   (def- fold-tallies! ((ws !u8-vec) (i i64)) -> !u8-vec
-    (cond ((fx>= i 256) ws) ((and (fx>= i 64) (unused-lengths? ws i)) (fold-tallies! ws (fx+ i 4))) (t
+    (cond ((or (fx>= i 256) (fx< (u8-vec-len ws) (ctx/tab-base))) ws) ((and (fx>= i 64) (unused-lengths? ws i)) (fold-tallies! ws (fx+ i 4))) (t
       (let* ((nm (tally-at ws (fx+ (ctx/ml-tally) (fxshl i 3)))) (nl (if (fx< i 64) (tally-at ws (fx+ (ctx/ll-tally) (fxshl i 3))) 0))
              (no (if (fx< i 32) (tally-at ws (fx+ (ctx/of-tally) (fxshl i 3))) 0))
              ((w0 !u8-vec) (if (fx= no 0) ws (bump ws (fx+ 1828 i) no)))
@@ -360,10 +363,10 @@
 
   ;; Fills the cells of all values that occur in the block from the active transforms.
   (def- fill-cells! ((ws !u8-vec) (i i64)) -> !u8-vec
-    (cond ((fx>= i 256) ws) ((and (fx>= i 64) (unused-lengths? ws i)) (fill-cells! ws (fx+ i 4))) (t
-      (let* ((nm (tally-at ws (fx+ (ctx/ml-tally) (fxshl i 3)))) (m (ml1-to-code i))
+    (cond ((or (fx>= i 256) (fx< (u8-vec-len ws) (ctx/tab-base))) ws) ((and (fx>= i 64) (unused-lengths? ws i)) (fill-cells! ws (fx+ i 4))) (t
+      (let* ((nm (tally-at ws (fx+ (ctx/ml-tally) (fxshl i 3))))
              ((w1 !u8-vec) (if (fx= nm 0) ws
-                             (let ((v (uget ws (fx+ 128 (fxand m 63))))) (u8-vec-set-u64 ws (fx+ (ml-cells) (fxshl i 3)) (cell v m))))))
+                             (let* ((m (ml1-to-code i)) (v (uget ws (fx+ 128 (fxand m 63))))) (u8-vec-set-u64 ws (fx+ (ml-cells) (fxshl i 3)) (cell v m))))))
         (if (or (fx>= i 64) (fx= (tally-at w1 (fx+ (ctx/ll-tally) (fxshl i 3))) 0)) (fill-cells! w1 (fx+ i 1))
           (let* ((l (ll-to-code i)) (v (uget w1 (fxand l 63))))
             (fill-cells! (u8-vec-set-u64 w1 (fx+ (ll-cells) (fxshl i 3)) (cell v l)) (fx+ i 1))))))))
@@ -374,6 +377,15 @@
            (n-lg (if (fx<= nseq 1) 5 (fx- (fxxor (i64-clz nseq) 63) 2)))
            (c1 (if (fx> n-lg max-log) max-log n-lg)))
       (if (fx< c1 min-lg) min-lg c1)))
+
+  ;; Records an activated lane table: validity, log, symbol mask, predefined ownership, and the RLE symbol (-1 for
+  ;; a coded table). The three table builders share this cold tail.
+  (def- lane-active! ((ws !u8-vec) (kind i64) (lg i64) (mask i64) (predef bool) (sym i64)) -> !u8-vec
+    (let* ((bit (fxshl 1 kind)) (pv (fxor (sget ws 4032) bit))
+           ((w1 !u8-vec) (ws-set-mask! (wset (wset ws 4032 pv) (fx+ 4033 kind) lg) (fx+ 4064 (fxshl kind 1)) mask))
+           (cp (if predef (fxor (sget w1 4041) bit) (fxand (sget w1 4041) (fxxor 7 bit))))
+           ((w2 !u8-vec) (wset (wset w1 4041 cp) (fx+ 4042 kind) sym)))
+      (if (fx< sym 0) w2 (wset w2 (fx+ 4045 kind) sym))))
 
   ;; Activates Predefined (mode 0) for one lane (kind 0=LL, 1=OF, 2=ML) from cached Appendix A tables.
   (def- activate-predef! ((ws !u8-vec) (kind i64)) -> !u8-vec
@@ -388,57 +400,42 @@
            (already? (not (fx= (fxand (sget ws 4041) bit) 0)))
            ((w1 !u8-vec)
             (if already? ws
-              (let* (((a1 !u8-vec) (ws-copy! ws tt-dst tt-src 0 nsyms))
-                     ((a2 !u8-vec) (ws-copy! a1 in-dst in-src 0 nsyms))
-                     ((a3 !u8-vec) (ws-copy! a2 st-dst st-src 0 sz)))
-                (ws-copy! a3 pn-dst (lane-off kind 3904 3940 3969) 0 nsyms))))
-           (pv (fxor (sget w1 4032) bit))
-           ((w2 !u8-vec) (wset (wset w1 4032 pv) (fx+ 4033 kind) lg))
-           ((w3 !u8-vec) (ws-set-mask! w2 (fx+ 4064 (fxshl kind 1)) (fx- (fxshl 1 nsyms) 1)))
-           (cp (fxor (sget w3 4041) bit))
-           ((w4 !u8-vec) (wset w3 4041 cp)))
-      (wset w4 (fx+ 4042 kind) -1)))
+              (let* (((a1 !u8-vec) (ws-copy! ws tt-dst tt-src nsyms))
+                     ((a2 !u8-vec) (ws-copy! a1 in-dst in-src nsyms))
+                     ((a3 !u8-vec) (ws-copy! a2 st-dst st-src sz)))
+                (ws-copy! a3 pn-dst (lane-off kind 3904 3940 3969) nsyms)))))
+      (lane-active! w1 kind lg (fx- (fxshl 1 nsyms) 1) t -1)))
 
   ;; Activates RLE (mode 1) for one lane (kind 0=LL, 1=OF, 2=ML) with single symbol sym.
   (def- activate-rle! ((ws !u8-vec) (kind i64) (sym i64)) -> !u8-vec
-    (let* ((bit (fxshl 1 kind)) (tt-dst (fxshl kind 6)) (in-dst (fx+ 192 tt-dst))
+    (let* ((tt-dst (fxshl kind 6)) (in-dst (fx+ 192 tt-dst))
            (st-dst (lane-off kind 512 1024 1280))
            (pn-dst (lane-off kind 384 420 452)) (nsyms (lane-off kind 36 32 53))
            (packed (fx- st-dst 1))
-           ((w0 !u8-vec) (ws-zero! ws pn-dst 0 nsyms))
+           ((w0 !u8-vec) (ws-zero! ws pn-dst nsyms))
            ((w1 !u8-vec) (wset (wset (wset (wset w0 (fx+ pn-dst sym) 1)
-                                                                        (fx+ tt-dst sym) packed) (fx+ in-dst sym) 1) st-dst 1))
-           (pv (fxor (sget w1 4032) bit))
-           ((w2 !u8-vec) (wset (wset w1 4032 pv) (fx+ 4033 kind) 0))
-           ((w3 !u8-vec) (ws-set-mask! w2 (fx+ 4064 (fxshl kind 1)) (fxshl 1 sym)))
-           (cp (fxand (sget w3 4041) (fxxor 7 bit)))
-           ((w4 !u8-vec) (wset w3 4041 cp)))
-      (wset (wset w4 (fx+ 4042 kind) sym) (fx+ 4045 kind) sym)))
+                                                                        (fx+ tt-dst sym) packed) (fx+ in-dst sym) 1) st-dst 1)))
+      (lane-active! w1 kind 0 (fxshl 1 sym) nil sym)))
 
   ;; Activates Custom FSE (mode 2) for one lane from already normalized counts at ws[1920..1920+nsyms).
   (def- activate-custom! ((ws !u8-vec) (kind i64) (lg i64) (mask i64)) -> !u8-vec
-    (let* ((bit (fxshl 1 kind)) (nsyms (lane-off kind 36 32 53))
+    (let* ((nsyms (lane-off kind 36 32 53))
            (tt-dst (fxshl kind 6)) (in-dst (fx+ 192 tt-dst))
            (st-dst (lane-off kind 512 1024 1280))
            (pn-dst (lane-off kind 384 420 452))
-           ((w1 !u8-vec) (ws-copy! ws pn-dst 1920 0 nsyms))
-           ((w2 !u8-vec) (fse-build-ctable! w1 pn-dst nsyms lg tt-dst in-dst st-dst st-dst))
-           (pv (fxor (sget w2 4032) bit))
-           ((w3 !u8-vec) (wset (wset w2 4032 pv) (fx+ 4033 kind) lg))
-           ((w4 !u8-vec) (ws-set-mask! w3 (fx+ 4064 (fxshl kind 1)) mask))
-           (cp (fxand (sget w4 4041) (fxxor 7 bit)))
-           ((w5 !u8-vec) (wset w4 4041 cp)))
-      (wset w5 (fx+ 4042 kind) -1)))
+           ((w1 !u8-vec) (ws-copy! ws pn-dst 1920 nsyms))
+           ((w2 !u8-vec) (fse-build-ctable! w1 pn-dst nsyms lg tt-dst in-dst st-dst st-dst)))
+      (lane-active! w2 kind lg mask nil -1)))
 
   ;; Adds a cost in eighths of a bit to the section estimate.
   (def- add-cost! ((ws !u8-vec) (x i64)) -> !u8-vec (let ((k (fx+ (uget ws 4058) x))) (wset ws 4058 k)))
 
   ;; Gives every code in mask m, none of which occurs in the block, a count of one, and leaves the new total in lane
-  ;; 4059. `quick` tables keep the codes of the table they replace this way, so that rare codes do not force new tables.
-  (def- keep-codes! ((ws !u8-vec) (hoff i64) (m i64) (s i64) (total i64)) -> !u8-vec
-    (cond ((fx= m 0) (wset ws 4059 total))
-          ((fx= (fxand m 1) 0) (keep-codes! ws hoff (fxshr m 1) (fx+ s 1) total))
-          (t (keep-codes! (wset ws (fx+ hoff s) 1) hoff (fxshr m 1) (fx+ s 1) (fx+ total 1)))))
+  ;; 4059 and its extra bits in lane 4051, matching a later histogram scan. `quick` tables keep the codes of the table they replace this way, so that rare codes do not force new tables.
+  (def- keep-codes! ((ws !u8-vec) (kind i64) (hoff i64) (m i64) (s i64) (total i64) (extra i64)) -> !u8-vec
+    (cond ((fx= m 0) (let ((all (fx+ (uget ws 4051) extra))) (wset (wset ws 4059 total) 4051 all)))
+          ((fx= (fxand m 1) 0) (keep-codes! ws kind hoff (fxshr m 1) (fx+ s 1) total extra))
+          (t (keep-codes! (wset ws (fx+ hoff s) 1) kind hoff (fxshr m 1) (fx+ s 1) (fx+ total 1) (fx+ extra (extra-of kind s))))))
 
   ;; Number of codes in mask m, plus acc.
   (def- mask-size ((m i64) (acc i64)) -> i64 (if (fx= m 0) acc (mask-size (fxand m (fx- m 1)) (fx+ acc 1))))
@@ -462,10 +459,6 @@
       ((fx< s 32) 0)
       ((fx< s 43) (vec-ref #(1 1 1 1 2 2 3 3 4 4 5) (fx- s 32)))
       (t (fx- s 36))))
-
-  ;; Extra bits of all sequences in one lane.
-  (def- extra-bits ((ws &u8-vec) (kind i64) (hoff i64) (s i64) (acc i64)) -> i64
-    (if (fx< s 0) acc (extra-bits ws kind hoff (fx- s 1) (fx+ acc (fx* (uget ws (fx+ hoff s)) (extra-of kind s))))))
 
   ;; Chooses and activates the lowest-cost RFC 8878 mode for one lane (kind 0=LL, 1=OF, 2=ML).
   (def- choose-lane-auto! ((ws !u8-vec) (kind i64) (nseq i64) (quick i64)) -> !u8-vec
@@ -493,7 +486,7 @@
                (clg (optimal-log nseq live max-lg)) (slack (if (fx= quick 0) 0 (fx+ 1024 nseq)))
                (old (if (and try-custom? (not (fx= quick 0)) (fx= (fxand (fxxor (uget ws 4041) 7) (fxand (uget ws 4032) bit)) bit)) (fxand pmask (fxxor cmask pmask)) 0))
                (seen (codes-to-keep old live clg))
-               ((w0 !u8-vec) (if (fx= seen 0) ws (keep-codes! ws hoff seen 0 nseq))) (total (if (fx= seen 0) nseq (uget w0 4059)))
+               ((w0 !u8-vec) (if (fx= seen 0) ws (keep-codes! ws kind hoff seen 0 nseq 0))) (total (if (fx= seen 0) nseq (uget w0 4059)))
                ((w1 !u8-vec) (if try-custom? (fse-normalize-counts! w0 hoff 1920 nsyms total clg) w0))
                (c-fse (if (and try-custom? (fx= (uget w1 4053) 0))
                         (fx+ (fxshl (fse-header-bytes w1 1920 nsyms clg) 6)
@@ -536,21 +529,21 @@
 
   ;; Runs histogram analysis on ws[1792..1913) for all three lanes and stamps meta/mask slots.
   (def- analyze-all-hists! ((ws !u8-vec)) -> !u8-vec
-    (let* (((w1 !u8-vec) (analyze-hist! ws 1792 0 36 0 0 0 4048 4070))
-           ((w2 !u8-vec) (analyze-hist! w1 1828 0 32 0 0 0 4049 4072)))
-      (analyze-hist! w2 1860 0 53 0 0 0 4050 4074)))
+    (let* (((w1 !u8-vec) (analyze-hist! ws 1792 0 36 0 0 0 4048 4070 0))
+           ((w2 !u8-vec) (analyze-hist! w1 1828 0 32 0 0 0 4049 4072 0)))
+      (analyze-hist! w2 1860 0 53 0 0 0 4050 4074 0)))
 
   ;; Packs the mode byte and turns the summed costs into bytes.
   (def- finish-prepare! ((ws !u8-vec)) -> !u8-vec
     (let* ((mb (fxor (fxshl (uget ws 4055) 6) (fxor (fxshl (uget ws 4056) 4) (fxshl (uget ws 4057) 2))))
-           (x (fx+ (extra-bits ws 0 1792 35 0) (fx+ (extra-bits ws 1 1828 31 0) (extra-bits ws 2 1860 52 0))))
+           (x (uget ws 4051))
            (size (fx+ (fxshr (fx+ (uget ws 4058) (fxshl x 3)) 6) 2)))
       (wset (wset ws 4040 mb) 4058 size)))
 
   ;; Counts the block's sequence words unless the matcher has done so, and summarizes all three lanes.
   (def- count-block! ((ws !u8-vec) (nseq i64)) -> !u8-vec
     (let* ((p (ctx/seq-base)) (counted (fx= (u8-vec-u32-at ws (ctx/slot-counted)) 1)) ((w1 !u8-vec) (if counted ws (hist-seqs! (fse-clear-counts! ws) p (fx+ p (fxshl nseq 3))))))
-      (analyze-all-hists! (fold-tallies! (wset (wset w1 4058 0) 4039 0) 0))))
+      (analyze-all-hists! (fold-tallies! (wset (wset (wset w1 4058 0) 4039 0) 4051 0) 0))))
 
   ;; Counts the nseq >= 1 sequence words of the shared region and picks the smallest table mode for each lane. Custom
   ;; tables are considered from 16 sequences up, or when nothing else can code the offsets. A nonzero `quick` keeps the
