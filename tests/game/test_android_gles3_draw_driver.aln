@@ -1,0 +1,115 @@
+;;; Drive the Android GLES3 shim with synthetic counts and compare the recorded host GL calls.
+
+(extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+(extern-c c-state "jni_test_state" () -> c-ptr)
+(extern-c c-gl-size "ag_gles3_struct_size" () -> u64)
+(extern-c c-gl-init-cpu "ag_gles3_init_cpu" ((ren c-ptr)) -> i32)
+(extern-c c-gl-init "ag_gles3_init_gl" ((ren c-ptr)) -> i32)
+(extern-c c-gl-draw "ag_gles3_draw_gl" ((ren c-ptr) (w i32) (h i32)) -> void)
+(extern-c c-gl-destroy "ag_gles3_destroy_gl" ((ren c-ptr)) -> void)
+(extern-c c-gl-destroy-cpu "ag_gles3_destroy_cpu" ((ren c-ptr)) -> void)
+
+;; Read one word from the recorder or packed call arguments.
+(def- wd ((p int) (o i64)) -> i64 !ffi (ffi-read-i64-fx p o))
+
+;; Store a recorder word and return it.
+(def- wd! ((p int) (o i64) (v i64)) -> i64 !ffi (progn (ffi-write-i64 p o v) v))
+
+;; Report a failed draw check and contribute one to the failure count.
+(def- chk ((ok bool) (msg str)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "[FAIL] test_android_gles3_draw: " msg)) 1)))
+
+;; Append the packed native call, converting the upload's source pointer to a byte offset.
+;; Recorder layout is used words +0, vertex base +8, then 128 words of transcript at +16.
+(def mock-gl-emit ((args int) (n i64)) -> i64 !ffi
+  (let ((rec (ffi-read-ptr (c-state) 8)))
+    (if (= rec 0)
+      0
+      (let* ((used (wd rec 0))
+             (next (fx+ used n))
+             (slot (fx+ 16 (fx* used 8))))
+        (if (fx<= next 128)
+          (progn
+            (c-memcpy (ffi-ptr-add rec slot) args (fx* n 8))
+            (if (fx= (wd args 0) (byte "U" 0))
+              (wd! rec (fx+ slot 32) (fx- (wd args 32) (wd rec 8)))
+              0))
+          0)
+        (wd! rec 0 next)))))
+
+(export-c "mock_gl_emit" mock-gl-emit ((args c-ptr) (n i64)) -> void)
+
+;; Compare the mock GLES3 transcript word for word, including the end of the draw.
+(def- gl-record-matches ((tape int) (want (list i64)) (i i64) (n i64)) -> bool !ffi
+  (if (null want)
+    (fx= i n)
+    (and (fx< i n) (fx= (wd tape (fx* i 8)) (car want))
+         (gl-record-matches tape (cdr want) (fx+ i 1) n))))
+
+;; Depth state, light position/color/enabled, vertex upload, draw, and depth cleanup.
+(def- gl-depth-events () -> (list i64)
+  (list (byte "+" 0) 2929 (byte "M" 0) 1 (byte "F" 0) 515 (byte "-" 0) 3042
+        (byte "2" 0) 1 1048576000 3204448256 (byte "3" 0) 2 1056964608 1048576000 1065353216
+        (byte "1" 0) 3 1065353216 (byte "U" 0) 34962 0 308 0 (byte "D" 0) 4 0 11 (byte "-" 0) 2929))
+
+;; Alpha and additive share state setup but differ in blend, source range, and draw count.
+(def- gl-blend-events ((dst i64) (offset i64) (bytes i64) (count i64)) -> (list i64)
+  (list (byte "-" 0) 2929 (byte "+" 0) 3042 (byte "f" 0) 770 dst (byte "1" 0) 3 0
+        (byte "U" 0) 34962 0 bytes offset (byte "D" 0) 4 0 count))
+
+;; Drive the Android draw loop with synthetic vertex counts and compare all its calls.
+(def- check-gl-draw ((glh int) (rec int) (depth i64) (alpha i64) (add i64)
+                     (passes (list i64)) (name str)) -> i64 (!io !ffi)
+  (ffi-write-i32 glh 36 depth)
+  (ffi-write-i32 glh 40 alpha)
+  (ffi-write-i32 glh 44 add)
+  (wd! rec 0 0)
+  (ffi-write-ptr (c-state) 8 rec)
+  (let (;; Viewport, clear color/depth/mask, shader, VAO and buffer binding.
+        (setup (list (byte "V" 0) 0 0 360 560 (byte "C" 0) 1048576000 1056964608 1065353216 1065353216
+                     (byte "Z" 0) 1065353216 (byte "c" 0) 16640
+                     (byte "P" 0) 7 (byte "A" 0) 8 (byte "B" 0) 34962 9)))
+    (c-gl-draw glh 360 560)
+    (ffi-write-ptr (c-state) 8 (ffi-null-ptr))
+    (let* ((n (wd rec 0))
+           (ok (and (fx<= n 128)
+                    (gl-record-matches (ffi-ptr-add rec 16) (append setup (append passes (list (byte "A" 0) 0))) 0 n))))
+      (chk ok (cat "GLES3 draw transcript: " name)))))
+
+;; Check all passes together, skipped passes, and no drawing on empty or invalid plans.
+(def- verify-gl-draw ((glh int)) -> i64 (!io !ffi)
+  (ffi-write-i32 glh 0 1048576000)  (ffi-write-i32 glh 4 3204448256)
+  (ffi-write-i32 glh 8 1056964608)  (ffi-write-i32 glh 12 1048576000)
+  (ffi-write-i32 glh 16 1065353216) (ffi-write-i32 glh 20 1065353216)
+  (ffi-write-i32 glh 24 1048576000) (ffi-write-i32 glh 28 1056964608)
+  (ffi-write-i32 glh 32 1065353216)
+  (let ((rec (c-calloc 130 8))
+        (depth (gl-depth-events))
+        (alpha (gl-blend-events 771 1376256 616 22))
+        (add (gl-blend-events 1 2752512 924 33)))
+    (if (= rec 0)
+      (chk nil "GLES3 recorder allocation")
+      (let* ((_ (ffi-write-ptr rec 8 (ffi-read-ptr glh 56)))
+             (all (check-gl-draw glh rec 11 22 33 (append depth (append alpha add)) "all passes"))
+             (skip (check-gl-draw glh rec 11 0 33 (append depth add) "skip alpha"))
+             (only (check-gl-draw glh rec 0 22 0 alpha "alpha only"))
+             (empty (check-gl-draw glh rec 0 0 0 nil "empty plan"))
+             (invalid (check-gl-draw glh rec 11 22 49153 nil "oversized additive pass")))
+        (c-free rec)
+        (fx+ (fx+ all skip) (fx+ only (fx+ empty invalid)))))))
+
+;; Initialize and release the real renderer while the stub supplies the GL context.
+(def main () -> i64 (!io !ffi)
+  (let ((ren (c-calloc 1 (c-gl-size))))
+    (if (= ren 0)
+      (chk nil "renderer allocation")
+      (let* ((init (and (fx= (c-gl-init-cpu ren) 0) (fx= (c-gl-init ren) 0)))
+             (fails (if init (verify-gl-draw ren) (chk nil "renderer initialization"))))
+        (c-gl-destroy ren)
+        (c-gl-destroy-cpu ren)
+        (c-free ren)
+        (if (fx= fails 0)
+          (progn (print "[PASS] test_android_gles3_draw") 0)
+          1)))))

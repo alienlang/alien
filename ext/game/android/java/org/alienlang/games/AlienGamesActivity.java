@@ -22,7 +22,12 @@ public final class AlienGamesActivity extends Activity implements GLSurfaceView.
     private final Object glLock = new Object();
     private AudioTrack audioTrack;
     private long glHandle = 0;
-    private final byte[] agin = new byte[64];
+    private final ByteBuffer agin = ByteBuffer.allocate(64).order(ByteOrder.LITTLE_ENDIAN)
+        .putInt(0, 0x4E494741) // "AGIN"
+        .putInt(4, 1)
+        .putInt(28, 390)
+        .putInt(32, 844)
+        .putInt(36, 65536);
     private final short[] sfxPcm = new short[2048];
     private volatile float ptrX = 195f, ptrY = 620f;
     private volatile boolean ptrDown = false;
@@ -105,19 +110,12 @@ public final class AlienGamesActivity extends Activity implements GLSurfaceView.
     @Override
     public void onDrawFrame(GL10 gl) {
         tick++;
-        ByteBuffer bb = ByteBuffer.wrap(agin).order(ByteOrder.LITTLE_ENDIAN);
-        for (int i = 0; i < 64; i++) agin[i] = 0;
-        bb.putInt(0, 0x4E494741); // "AGIN"
-        agin[4] = 1;
-        bb.putInt(8, ptrDown ? 16 : (((tick % 90) < 45) ? 8 : 4));
-        bb.putInt(12, ((tick % 18) == 0) ? 16 : 0);
-        bb.putFloat(16, ptrDown ? ptrX : (195f + (float)Math.sin(tick * 0.05) * 90f));
-        bb.putFloat(20, ptrY);
-        bb.putInt(24, ptrDown ? 1 : 0);
-        bb.putInt(28, 390);
-        bb.putInt(32, 844);
-        bb.putInt(36, 65536);
-        byte[] agdl = AlienGameBridge.nativeStepAndRender(agin, 16667);
+        agin.putInt(8, ptrDown ? 16 : (((tick % 90) < 45) ? 8 : 4));
+        agin.putInt(12, ((tick % 18) == 0) ? 16 : 0);
+        agin.putFloat(16, ptrDown ? ptrX : (195f + (float)Math.sin(tick * 0.05) * 90f));
+        agin.putFloat(20, ptrY);
+        agin.putInt(24, ptrDown ? 1 : 0);
+        byte[] agdl = AlienGameBridge.nativeStepAndRender(agin.array(), 16667);
         if (agdl != null && agdl.length >= 40) {
             synchronized (glLock) {
                 if (glHandle != 0) AlienGameBridge.nativeGlDrawAgdl(glHandle, agdl, viewW, viewH);

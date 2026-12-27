@@ -4,7 +4,6 @@
 #include <jni.h>
 #include <stdint.h>
 #include <stdlib.h>
-#include <string.h>
 #include "alien_game_abi.h"
 
 #if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__)
@@ -19,7 +18,7 @@ AG_HIDDEN extern size_t ag_gles3_struct_size(void);
 AG_HIDDEN extern int ag_gles3_init_cpu(AgGlesRenderer *ren);
 AG_HIDDEN extern void ag_gles3_destroy_cpu(AgGlesRenderer *ren);
 AG_HIDDEN extern int ag_gles3_parse_agdl(AgGlesRenderer *ren, const uint8_t *dl, uint32_t len);
-AG_HIDDEN extern int64_t ag_agdl_validate_hdr(const uint8_t *dl, int64_t dl_len, uint8_t *meta, int64_t meta_len);
+AG_HIDDEN extern int64_t ag_agdl_render_ready(const uint8_t *dl, int64_t n, int64_t cap);
 AG_HIDDEN extern int64_t ag_synth_sfx_pcm(int64_t sfx_id, int64_t sample_rate, uint8_t *out_pcm, int64_t out_bytes);
 #ifdef __ANDROID__
 AG_HIDDEN extern int ag_gles3_init_gl(AgGlesRenderer *ren);
@@ -38,7 +37,7 @@ Java_org_alienlang_games_AlienGameBridge_nativeBoot(JNIEnv *env, jclass cls, jin
 JNIEXPORT jlong JNICALL
 Java_org_alienlang_games_AlienGameBridge_nativeGlInit(JNIEnv *env, jclass cls) {
     (void)env; (void)cls;
-    AgGlesRenderer *ren = (AgGlesRenderer *)calloc(1, ag_gles3_struct_size());
+    AgGlesRenderer *ren = (AgGlesRenderer *)malloc(ag_gles3_struct_size());
     if (!ren) return 0;
     if (ag_gles3_init_cpu(ren) != 0) { free(ren); return 0; }
 #ifdef __ANDROID__
@@ -89,38 +88,30 @@ static jbyteArray step_and_render_impl(JNIEnv *env, jbyteArray aginArr, jbyteArr
     uint8_t inBuf[128], ovrBuf[2320];
     (*env)->GetByteArrayRegion(env, aginArr, 0, inLen, (jbyte *)inBuf);
     if ((*env)->ExceptionCheck(env)) return NULL;
-    const uint8_t *ovrPtr = NULL;
-    int32_t ovrLen = 0;
-    if (agovArr != NULL) {
-        jsize ol = (*env)->GetArrayLength(env, agovArr);
-        if (ol > 0) {
-            if (ol < 16 || ol > 2320) return NULL;
-            (*env)->GetByteArrayRegion(env, agovArr, 0, ol, (jbyte *)ovrBuf);
-            if ((*env)->ExceptionCheck(env)) return NULL;
-            ovrPtr = ovrBuf; ovrLen = (int32_t)ol;
-        }
+    jsize ol = agovArr ? (*env)->GetArrayLength(env, agovArr) : 0;
+    if (ol < 0) ol = 0;
+    if (ol > 0) {
+        if (ol < 16 || ol > 2320) return NULL;
+        (*env)->GetByteArrayRegion(env, agovArr, 0, ol, (jbyte *)ovrBuf);
+        if ((*env)->ExceptionCheck(env)) return NULL;
     }
-    if (ag_step(inBuf, (int32_t)inLen, ovrPtr, ovrLen, (int32_t)dtUs) < 0) return NULL;
-    uint8_t stackBuf[8192], *heapBuf = NULL, *out = stackBuf;
-    uint32_t meta[4] = {0, 0, 0, 0};
+    if (ag_step(inBuf, inLen, ol ? ovrBuf : NULL, ol, dtUs) < 0) return NULL;
+    uint8_t stackBuf[8192], *out = stackBuf;
     int32_t cap = (int32_t)sizeof(stackBuf), n = ag_render(out, cap);
     if (n == AG_ERR_BUF_TOO_SMALL) {
-        int32_t need = ag_last_needed();
-        if (need < 40 || need > 524288) return NULL;
-        heapBuf = (uint8_t *)malloc((size_t)need);
-        if (!heapBuf) return NULL;
-        out = heapBuf; cap = need; n = ag_render(out, cap);
+        cap = ag_last_needed();
+        if (cap < 40 || cap > 524288) return NULL;
+        out = (uint8_t *)malloc((size_t)cap);
+        if (!out) return NULL;
+        n = ag_render(out, cap);
     }
-    if (n < 40 || n > cap ||
-        ag_agdl_validate_hdr(out, (int64_t)n, (uint8_t *)meta, (int64_t)sizeof(meta)) < 0 ||
-        meta[1] != (uint32_t)n) {
-        free(heapBuf); return NULL;
+    jbyteArray res = NULL;
+    if (ag_agdl_render_ready(out, n, cap)) {
+        res = (*env)->NewByteArray(env, (jsize)n);
+        if (res) (*env)->SetByteArrayRegion(env, res, 0, (jsize)n, (const jbyte *)out);
     }
-    jbyteArray res = (*env)->NewByteArray(env, (jsize)n);
-    if (!res) { free(heapBuf); return NULL; }
-    (*env)->SetByteArrayRegion(env, res, 0, (jsize)n, (const jbyte *)out);
-    free(heapBuf);
-    return (*env)->ExceptionCheck(env) ? NULL : res;
+    if (out != stackBuf) free(out);
+    return res && !(*env)->ExceptionCheck(env) ? res : NULL;
 }
 
 JNIEXPORT jbyteArray JNICALL
