@@ -133,7 +133,8 @@
       (let ((nsvc (count-a64-svc obj)))
         (chk (fx= nsvc 0) (cat lbl " ELF64 .text scan has 0 AArch64 svc words") (cat "svc=" (str nsvc)) f1)))))
 
-;; Ordinary Alien workload source exercising GC, maps, strbuf, crypto, CRC32C, clocks, xa-try, and par forms.
+;; Ordinary Alien workload source exercising GC, maps, strbuf, crypto, CRC32C, clocks, xa-try, and par forms. `aos-ecc` runs
+;; the X25519 ladder of the field VM on the RFC 7748 Section 6.1 key of Alice and returns the CRC32C of its raw x2 and z2.
 (def- workload-src ((sym-pfx str)) -> str
   (cat
     "(def aos-gc-stress ((n i64) (acc i64)) -> i64\n"
@@ -145,6 +146,17 @@
     "           (k (strbuf-to-str sb))\n"
     "           (m (put (map) k (fx+ (car xs) (car (cdr xs))))))\n"
     "      (aos-gc-stress (fx- n 1) (fx+ acc (get m k))))))\n"
+    "(def aos-ecc-put ((v !i64-vec) (i i64) (xs (list i64))) -> !i64-vec\n"
+    "  (if (null xs) v (aos-ecc-put (put v i (car xs)) (fx+ i 1) (cdr xs))))\n"
+    "(def aos-ecc-out ((v i64-vec) (i i64) (sb !strbuf)) -> str\n"
+    "  (if (fx= i 12) (strbuf-to-str sb) (aos-ecc-out v (fx+ i 1) (strbuf-push-u64! sb (at v i)))))\n"
+    "(def aos-ecc () -> i64\n"
+    "  (let* (((v0 !i64-vec) (put (put (put (i64-vec-make 68 0) 0 9) 4 1) 12 9))\n"
+    "         ((v1 !i64-vec) (put (put v0 16 1) 56 121665))\n"
+    "         ((v2 !i64-vec) (aos-ecc-put v1 60 (list 174917488 2107971699 1925256764 1164358225\n"
+    "                                             2268024031 714719467 2784720817 1781315869)))\n"
+    "         (v (i64-vec-ecc v2 (bytes-concat (list (bytes-u32 31457308) (bytes-u32 0))) 0 1)))\n"
+    "    (bytes-crc32c (aos-ecc-out v 4 (strbuf-new 64)) 0 64)))\n"
     "(def aos-work ((n i64)) -> i64 (!io !try)\n"
     "  (let* ((m (put (put (map) \"a\" n) \"b\" (fx+ n 1)))\n"
     "         (sb (strbuf-new 32))\n"
@@ -163,7 +175,7 @@
     "         (ok1 (if (and (eq (at tr-ok 0) 'ok) (fx= (at tr-ok 1) (fx+ n 10))) 1 0))\n"
     "         (ok2 (if (eq (at tr-err 0) 'err) 1 0))\n"
     "         (ok3 (if (fx> t1 t0) 1 0))\n"
-    "         (ok4 (if (and (fx= (len h) 32) (fx= (len hm) 32) (not (fx= c 0))) 1 0))\n"
+    "         (ok4 (if (and (fx= (len h) 32) (fx= (len hm) 32) (not (fx= c 0)) (fx= (aos-ecc) 1759072898)) 1 0))\n"
     "         (ok5 (if (and (fx= (u8-vec-len u8v) 16) (fx= (f32-vec-len f32v) 8)) 1 0))\n"
     "         (_ (with-arena (print \"aos-ping\"))))\n"
     "    (fx+ (get m \"a\") (fx+ (fx* 1000 (fx+ ok1 (fx+ ok2 (fx+ ok3 (fx+ ok4 ok5))))) (get m \"b\")))))\n"
@@ -446,6 +458,26 @@
       (expect-cli-fail alien tgt (list "--check-only") ac-p "!actors cap")
       (expect-cli-fail alien tgt (list "--check-only") jt-p "!jit cap"))))
 
+;; Compile and audit the two ways to the field VM on one target: the public X25519 function, and the builtin alone. Its
+;; hardware flags must come from the PAL section, never from getenv or getauxval.
+(def- run-ecc-suite ((alien str) (tgt str) (isa str) (wd str) (nm (? str)) (objdump (? str)) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((psrc (sh/path-join wd "ecc_pub.aln"))
+         (vsrc (sh/path-join wd "ecc_vm.aln"))
+         (_ (write-file psrc (cat "(import crypto :as c)\n(import result :as res)\n"
+                                  "(def pub ((n i64)) -> i64 (match (c/x25519-base (sha256 (str n))) ((res/Ok k) (byte k 5)) ((res/Err _) -1)))\n"
+                                  "(export-c \"pub\" pub ((n i64)) -> i64)\n")))
+         (_ (write-file vsrc (cat "(def vm1 ((n i64)) -> i64\n"
+                                  "  (at (i64-vec-ecc (i64-vec-make 16 n) (bytes-concat (list (bytes-u32 0) (bytes-u32 0))) 0 1) 0))\n"
+                                  "(export-c \"vm1\" vm1 ((n i64)) -> i64)\n")))
+         (po (sh/path-join wd (cat "ecc_pub_" isa ".o")))
+         (vo (sh/path-join wd (cat "ecc_vm_" isa ".o")))
+         (rp (sh/exec-cmd (list alien "--target" tgt "--lib" "-O2" "--lib-dir" "lib" "--out-obj" po "--file" psrc) ""))
+         (f1 (chk (fx= (at rp 0) 0) (cat "compile " tgt " -O2 x25519-base") (cat (at rp 1) (at rp 2)) fail))
+         (f2 (if (fx= (at rp 0) 0) (audit-obj po isa "" "" nm objdump (cat tgt " x25519-base") f1) f1))
+         (rv (sh/exec-cmd (list alien "--target" tgt "--lib" "-O2" "--out-obj" vo "--file" vsrc) ""))
+         (f3 (chk (fx= (at rv 0) 0) (cat "compile " tgt " -O2 i64-vec-ecc alone") (cat (at rv 1) (at rv 2)) f2)))
+    (if (fx= (at rv 0) 0) (audit-obj vo isa "" "" nm objdump (cat tgt " i64-vec-ecc") f3) f3)))
+
 ;; Compile and audit both ISAs, aliases, pure-leaf disable, --no-shake, user extern-c, and --check-only.
 (def- run-cross-isa-suite ((alien str) (wd str) (nm (? str)) (objdump (? str)) (fail i64)) -> i64 (!io !fs !exec)
   (let* ((wsrc (sh/path-join wd "work.aln"))
@@ -499,6 +531,8 @@
       (chk (fx= (at r10 0) 0)
         "aarch64-alienos --check-only passes on valid workload"
         (cat (at r10 1) (at r10 2)))
+      (run-ecc-suite alien "x86-64-alienos" "x86-64" wd nm objdump)
+      (run-ecc-suite alien "aarch64-alienos" "aarch64" wd nm objdump)
       (run-reject-suite alien "x86-64-alienos" wd lsrc)
       (run-reject-suite alien "aarch64-alienos" wd lsrc))))
 

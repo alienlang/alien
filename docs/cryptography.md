@@ -150,7 +150,7 @@ Alien's cryptographic primitives fail closed on non-canonical encodings, malform
 
 ### Branch-Free, Table-Free Masked Core Paths
 
-- **X25519 & Ed25519:** Fixed 255-step Montgomery ladder (`fp-select`), masked fixed-base comb scans, BMI2+ADX hardware leaves (`rt_x25519_ladder_hw`, `rt_fe25519_ed_{dbl,add}_hw`, `rt_ecc_lookup_hw`), and CT fixed-limb `mod L` scalar reduction (`lib/crypto_scalar25519.aln`).
+- **X25519 & Ed25519:** Fixed 255-step Montgomery ladder (`fp-select`), masked fixed-base comb scans, one leaf for the whole ladder on x86-64 and AArch64 (`rt_x25519_ladder_hw`), BMI2+ADX hardware leaves (`rt_fe25519_ed_{dbl,add}_hw`, `rt_ecc_lookup_hw`), and CT fixed-limb `mod L` scalar reduction (`lib/crypto_scalar25519.aln`).
 - **ECDSA P-256:** 64-table fixed-base comb with masked full-table scans, BMI2+ADX hardware leaves (`rt_p256_{dbl,madd}_hw`), Co-Z Straus verification, constant-time SafeGCD inversions, and fixed-limb Montgomery `mod p` / `mod n` arithmetic (`lib/crypto_p256.aln`).
 - **Symmetric & MAC primitives:** Table-free Boyar-Peralta bitsliced AES (`lib/crypto_aes_ct.aln`), ARX ChaCha20, branch-free 5x26-bit Poly1305, Karatsuba GHASH, and full-length constant-time comparisons (`ct-eq`, `bytes-ct-eq`, `secret-slot-ct-eq`, `secret-ct-eq`).
 

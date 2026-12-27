@@ -14,7 +14,7 @@
 ;; Core AEAD/AES-ECB/CBC/CTR static data shared by `xa-air-rt-w1d-aead-data` and lazy MIR data selection.
 (def xa-air-rt-w1d-aead-base-data ()
   (let* ((da0 (cons '(data "rt_d_aead_hw_flags" "raw" (0 0 0 0 0 0 0 0)) nil))
-         (ds1 "rt_d_aead_no_hw\tALIEN_NO_HW_AEAD|rt_d_a64_sha2\tALIEN_A64_SHA2|")
+         (ds1 "rt_d_aead_no_hw\tALIEN_NO_HW_AEAD|rt_d_ecc_no_hw\tALIEN_NO_HW_ECC|rt_d_a64_sha2\tALIEN_A64_SHA2|")
          (da1 (xa-air-rt-parse-str-data-rev ds1 0 (len ds1) da0))
          (da2 (cons '(data "rt_d_sha_hw_probed" "raw" (0 0 0 0 0 0 0 0)) da1))
          (ds3 "rt_d_aead_bad_key\tAEAD: invalid key length\n|rt_d_aead_bad_nonce\tAEAD: invalid nonce length\n|rt_d_aead_bad_blk\tAES-128-ECB: block must be 16 bytes\n|rt_d_aes256_ecb_bad_key\tAES-256-ECB: key must be 32 bytes\n|rt_d_aes256_ecb_bad_blk\tAES-256-ECB: block must be 16 bytes\n|rt_d_aes128_dec_bad_key\tAES-128-ECB-decrypt: key must be 16 bytes\n|rt_d_aes128_dec_bad_blk\tAES-128-ECB-decrypt: block must be 16 bytes\n|rt_d_aes256_dec_bad_key\tAES-256-ECB-decrypt: key must be 32 bytes\n|rt_d_aes256_dec_bad_blk\tAES-256-ECB-decrypt: block must be 16 bytes\n|rt_d_aes128_cbc_bad_key\tAES-128-CBC-MAC: key must be 16 bytes\n|rt_d_aes128_cbc_bad_iv\tAES-128-CBC-MAC: iv must be 16 bytes\n|rt_d_aes128_cbc_bad_blks\tAES-128-CBC-MAC: blocks length must be a multiple of 16 bytes\n|rt_d_aes256_cbc_bad\tAES-256-CBC: key 32 bytes, iv 16 bytes, data multiple of 16 (<= 256 MiB)\n|rt_d_aes128_ctr_bad_key\tAES-128-CTR32BE: key must be 16 bytes\n|rt_d_aes128_ctr_bad_iv\tAES-128-CTR32BE: iv must be 16 bytes\n|rt_d_aes128_ccm_bad\tAES-128-CCM*: invalid key, nonce, tag-len, or length\n|rt_d_aead_too_long\tAEAD: plaintext exceeds the per-nonce length limit\n|"))
@@ -1493,7 +1493,27 @@
       (let*
         ((p ptr (i64->ptr (val->i64 (data "rt_d_ecc_hw_flags")))) (f i64 (load-acq i64 p 0)))
         (if (!= f 0) (ret f))
-        ($x9 (v (call "rt_ecc_hw_probe" 0)) (store-rel i64 p 0 v) (ret v))))
+        ;; An AArch64 probe finds the switch in the program's own environment. Without one (`--lib`) and on Apple the
+        ;; switch comes from getenv; `--lib` then passes the hardware capabilities to the probe. AlienOS has neither
+        ;; function, so xa_air_rt_pal_lib.aln replaces this routine there.
+        (let ((v i64 1))
+          (impl
+            (wasm32 (set! v 1))
+            (windows (set! v 1))
+            (x86-64-none (set! v (call "rt_ecc_hw_probe" 0)))
+            (freestanding (set! v 1))
+            (static (set! v (call "rt_ecc_hw_probe" 0)))
+            (apple
+              (let ((no i64 (call-ext-raw "getenv" 0 (+ (val->i64 (data "rt_d_ecc_no_hw")) 14))))
+                (if (and (!= no 0) (== ($x5 (i64->ptr no) 0) 49) (== ($x5 (i64->ptr no) 1) 0)) (set! v 1)
+                  (set! v (if (== (arch-id) 1) 5 1)))))
+            (aarch64
+              (if (!= ($x6 (sym-addr "rt_cli_envp") 0) 0) (set! v (call "rt_ecc_hw_probe" 0))
+                (let ((no i64 (call-ext-raw "getenv" 0 (+ (val->i64 (data "rt_d_ecc_no_hw")) 14))))
+                  (if (and (!= no 0) (== ($x5 (i64->ptr no) 0) 49) (== ($x5 (i64->ptr no) 1) 0)) (set! v 1)
+                    (let ((caps i64 (call-ext-raw "getauxval" 0 16))) (set! v (call "rt_ecc_hw_probe" (or (shl caps 1) 1))))))))
+            (portable (set! v (call "rt_ecc_hw_probe" 0))))
+          (store-rel i64 p 0 v) (ret v))))
     (parse-s "rt_w1d_ecc_ok" (($x7 w n cl)) (i64) (attrs noguard)
       "(routine\"rt_w1d_ecc_ok\"(($x7 w n cl))->(i64)(attrs noguard)($x8(op(and w 31)d(and(shr w 6)8191)a(
   and(shr w 19)65535)b(and(shr w 35)8191)c0(and(shr w 48)255)e(shr w 56)cn(shl(+ c0($x25(== c0 0)))2)dn(
@@ -1741,11 +1761,11 @@
         ("rt_aead_aes128_ecb_hw" 1 0 t t) ("rt_aead_aes128_gcm_hw" 1 0 t t) ("rt_aead_aes256_gcm_hw" 1 0 t t)
         ("rt_aead_chacha20_avx2" 1 0 t t) ("rt_pqc_hw_probe" 1 1 t nil) ("rt_keccak4x_hw" 2 0 nil nil)
         ("rt_keccak1x_hw" 2 0 t nil) ("rt_ntt_avx2" 4 0 t nil) ("rt_pqmul_avx2" 6 0 t nil)
-        ("rt_ecc_hw_probe" 1 1 nil nil) ("rt_fe25519_mul_hw" 3 0 nil nil) ("rt_fe25519_sq_hw" 3 0 nil nil)
+        ("rt_ecc_hw_probe" 1 1 t nil) ("rt_fe25519_mul_hw" 3 0 nil nil) ("rt_fe25519_sq_hw" 3 0 nil nil)
         ("rt_p256_mont_mul_hw" 3 0 nil nil) ("rt_p256_mont_sq_hw" 3 0 nil nil) ("rt_fe25519_add_hw" 3 0 nil nil)
         ("rt_fe25519_sub_hw" 3 0 nil nil) ("rt_p256_add_hw" 3 0 nil nil) ("rt_p256_sub_hw" 3 0 nil nil)
         ("rt_p256_dbl_hw" 2 0 nil nil) ("rt_p256_madd_hw" 4 0 nil nil) ("rt_fe25519_ed_dbl_hw" 3 0 nil nil)
-        ("rt_fe25519_ed_add_hw" 4 0 nil nil) ("rt_x25519_ladder_hw" 2 0 nil nil) ("rt_ecc_lookup_hw" 5 0 nil nil))
+        ("rt_fe25519_ed_add_hw" 4 0 nil nil) ("rt_x25519_ladder_hw" 2 0 t t) ("rt_ecc_lookup_hw" 5 0 nil nil))
       mode nil)))
 
 ;; Portable stubs for the 27 x86-64 HW leaf labels on targets without hand-written leaves (WASM, Windows).

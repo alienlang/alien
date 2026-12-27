@@ -5,9 +5,9 @@
 ;;; `alien-ir-verify --ct-check` takes a call to `bytes-modexp-ct`, `i64-vec-ecc`, `i64-vec-ntt`, `bytes-keccak-*`,
 ;;; `bytes-sha512`, `bytes-blake2b` and the other crypto builtins as constant-time on the word of a summary; nothing
 ;;; checks that the compiled routine deserves it. This suite does, for the portable code each of them falls back to (and
-;;; always uses on AArch64 for the field VM and modexp). It appends rt_ct_dump_drv.aln to build/xa_compiler_all.aln,
-;;; compiles that (about 20 s, 2 minutes of CPU), dumps the routines for x86-64 and AArch64 at -O1 and -O2 and checks each
-;;; with every pointed-to key, state, message and scratch byte secret.
+;;; always uses on AArch64 for modexp and for the field VM except its X25519 ladder). It appends rt_ct_dump_drv.aln to
+;;; build/xa_compiler_all.aln, compiles that (about 20 s, 2 minutes of CPU), dumps the routines for x86-64 and AArch64 at
+;;; -O1 and -O2 and checks each with every pointed-to key, state, message and scratch byte secret.
 ;;;   both     Level A (AIR-L) and Level B (post-RA MIR) pass in all four configurations.
 ;;;   a64      Level A passes in all four, Level B on AArch64; on x86-64 the MIR uses forms Level B does not model.
 ;;;   air      Level A passes in all four; Level B fails closed on unmodeled forms or lost pointer facts.
