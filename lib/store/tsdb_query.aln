@@ -1380,16 +1380,29 @@
       (let* ((d (f64- (f64* (f64-vec-ref vs i) 0.5) c-half)) (a (if (f64< d 0.0) (f64- 0.0 d) d)))
         (abs-dev-max-half vs (fx+ i 1) j c-half (if (f64> a m) a m)))))
 
+  ;; True when every value of vs[i..j) equals v (stops at the first that differs).
+  (def- all-equal-p ((vs f64-vec) (i i64) (j i64) (v f64)) -> bool
+    (cond ((fx>= i j) t) ((f64= (f64-vec-ref vs i) v) (all-equal-p vs (fx+ i 1) j v)) (t nil)))
+
+  ;; sd, or 0.0 when vs[i..j) (at most 32 values) are all equal: sd is then only the rounding error of the mean,
+  ;; below 32 * 2^-53 of its magnitude, so no wider sd needs the scan.
+  (def- flat-sd ((vs f64-vec) (i i64) (j i64) (mean f64) (sd f64)) -> f64
+    (cond
+      ((and (f64> sd (f64* mean 1.0e-14)) (f64> sd (f64* mean -1.0e-14))) sd)
+      ((all-equal-p vs (fx+ i 1) j (f64-vec-ref vs i)) 0.0)
+      (t sd)))
+
   ;; Population standard deviation of vs[i..j) without overflow or underflow: with s the largest deviation from
-  ;; the mean, s * sqrt(mean(((v - mean) / s)^2)); 0.0 when every deviation is 0 and NaN when the mean is not
-  ;; finite (a NaN or an infinity among the values). Half-scales when |v - mean| overflows f64 on extreme opposite signs.
+  ;; the mean, s * sqrt(mean(((v - mean) / s)^2)); 0.0 when all values are equal (their mean may still round away
+  ;; from them) and NaN when the mean is not finite (a NaN or an infinity among the values). Half-scales when
+  ;; |v - mean| overflows f64 on extreme opposite signs.
   (def- sd-of ((vs f64-vec) (i i64) (j i64)) -> f64
     (let ((mean (mean-of vs i j)))
       (if (not (finite-p mean)) (qnan)
         (let ((s (abs-dev-max vs i j mean 0.0)))
           (cond
             ((f64= s 0.0) 0.0)
-            ((finite-p s) (f64* s (f64sqrt (f64/ (sq-dev vs i j mean s 0.0) (f64 (fx- j i))))))
+            ((finite-p s) (flat-sd vs i j mean (f64* s (f64sqrt (f64/ (sq-dev vs i j mean s 0.0) (f64 (fx- j i)))))))
             (t (let* ((mh (f64* mean 0.5)) (sh (abs-dev-max-half vs i j mh 0.0)))
                  (f64* sh (f64* 2.0 (f64sqrt (f64/ (sq-dev-half vs i j mh sh 0.0) (f64 (fx- j i)))))))))))))
 
