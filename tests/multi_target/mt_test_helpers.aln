@@ -246,12 +246,15 @@
       ((and (stringp (car cands)) (fx> (len (car cands)) 0) (sh/exec-p (car cands))) (car cands))
       (t (first-exec (cdr cands)))))
 
-  ;; First non-empty executable path among `paths`, or "".
-  (def first-exe (paths) -> str !fs-ro
-    (cond
-      ((null paths) "")
-      ((and (stringp (car paths)) (not (equal (car paths) "")) (sh/exec-p (car paths))) (car paths))
-      (t (first-exe (cdr paths)))))
+  ;; First executable among explicit paths and bare tool names, or "".
+  (def first-exe (paths) -> str (!fs-ro !exec)
+    (if (null paths) ""
+      (let* ((path (car paths))
+             (exe (cond
+                    ((or (not (stringp path)) (equal path "")) nil)
+                    ((s/contains path "/") (if (sh/exec-p path) path nil))
+                    (t (sh/which path)))))
+        (or exe (first-exe (cdr paths))))))
 
   ;; Paths of the mingw import libraries lib<name>.a, or nil when gcc is "" or does not know one of them (gcc then echoes
   ;; the bare file name).

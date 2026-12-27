@@ -658,11 +658,18 @@
               (t (m-normalize-loop (strbuf-push-str! sb1 (encode-utf8-cp 65533)) s (fx+ j 1) n (fx- rem1 3) cr1 nul1))))))))
 
   ;; Normalizes line endings to LF and NUL to U+FFFD (zero-copy when clean); returns (values norm ok?).
-  (def m-normalize-input ((s str)) -> (values str bool)
+  (def- normalize-bytes ((s str)) -> (values str bool)
     (let* ((n (len s)) (cr (bytes-find-byte-in s 0 n 13)) (nul (bytes-find-byte-in s 0 n 0)))
       (if (and (fx< cr 0) (fx< nul 0)) (values s t)
         (let (((sb !strbuf) (m-normalize-loop (strbuf-new n) s 0 n (hard-max-output-bytes) cr nul)))
           (if (fx= (strbuf-len sb) 0) (values "" nil) (values (strbuf-to-str sb) t))))))
+
+  ;; Drop one leading UTF-8 signature (EF BB BF) before normalizing the body. Its little-endian tail is 49083.
+  (def m-normalize-input ((s str)) -> (values str bool)
+    (let ((n (len s)))
+      (if (and (fx>= n 3) (fx= (byte s 0) 239) (fx= (bytes-u16-at s 1) 49083))
+        (normalize-bytes (sub s 3 n))
+        (normalize-bytes s))))
 
   ;; Unboxed decimal entity digit scanner returning (values end-pos digit-count codepoint).
   (def- scan-dec-vals ((s str) (i i64) (n i64) (cnt i64) (acc i64) (max-d i64)) -> (values i64 i64 i64)
