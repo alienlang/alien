@@ -216,10 +216,9 @@
            (fcnt (len fxs))
            (total (fx+ 528 (fx+ (fx* scnt 48) (fx* fcnt 32))))
            ((s0 !strbuf) (strbuf-new total))
-           ((s1 !strbuf) (strbuf-push-u32! s0 1448036161)) ;; "AGOV"
-           ((s2 !strbuf) (strbuf-push-u16! (strbuf-push-u16! s1 1) 1))
+           ((s2 !strbuf) (strbuf-push-u64! s0 (fxor 1448036161 (fxshl 65537 32)))) ;; "AGOV", version 1, flags 1
            ((s3 !strbuf) (strbuf-push-u32! s2 (fxand gen 4294967295)))
-           ((s4 !strbuf) (strbuf-push-u16! (strbuf-push-u16! s3 scnt) fcnt))
+           ((s4 !strbuf) (strbuf-push-u32! s3 (fxor scnt (fxshl fcnt 16))))
            ((s5 !strbuf) (push-params64 params 0 s4))
            ((s6 !strbuf) (push-spawns (reverse spawns) s5))
            ((s7 !strbuf) (push-fxs (reverse fxs) s6)))

@@ -34,20 +34,15 @@
   ;; Checked buffer writer used ONLY by the 6 buffer-writing exports.
   ;; Sets last_needed = len(s), returns -1 on invalid ptr/cap, -6 if out_cap < len(s), else len(s).
   (def (ag-ffi-write-buf s) ((bytes str) (out-ptr int) (out-cap i64)) -> i64 !ffi
-    (let ((n (len bytes))
-          (slot (ag-ffi-get-slot)))
-      (cond
-        ((fx< out-cap 0) -1)
-        ((and (fx> out-cap 0) (ffi-ptr-null? out-ptr)) -1)
-        ((fx< out-cap n)
-         (progn
-           (ffi-state-set (make-aghostslot n (aghostslot-state slot)))
-           (gcore/ag-err-buf-too-small)))
-        (t
-         (progn
-           (ffi-state-set (make-aghostslot n (aghostslot-state slot)))
-           (if (fx> n 0) (ffi-write-bytes out-ptr out-cap bytes) 0)
-           n)))))
+    (if (or (fx< out-cap 0) (and (fx> out-cap 0) (ffi-ptr-null? out-ptr)))
+      -1
+      (let ((n (len bytes)) (slot (ag-ffi-get-slot)))
+        (ffi-state-set (make-aghostslot n (aghostslot-state slot)))
+        (if (fx< out-cap n)
+          (gcore/ag-err-buf-too-small)
+          (progn
+            (if (fx> n 0) (ffi-write-bytes out-ptr out-cap bytes) 0)
+            n)))))
 
   ;; Checked buffer reader returning (r/Some bytes) or (r/None) on invalid ptr/len.
   (def ag-ffi-read-buf ((in-ptr int) (in-len i64) (max-len i64)) -> (r/Option str) !ffi
