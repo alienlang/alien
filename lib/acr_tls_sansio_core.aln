@@ -1167,9 +1167,12 @@
                                     (cipher->suite-id cipher) nil eph-slot (encode-hs-blob bag0 hs1) nil 0)))
                        (SansStepOk ctx1 ch2-rec (SansEvNone)))))))))))))
 
-  ;; Process a plaintext ServerHello (or HelloRetryRequest) record (type 22) in stage CH_SENT or HRR_SENT.
-  (def- step-server-hello ((ctx SansIoCoreCtx) (cfg SansIoCfg) (bag0 SlotBag) (hs HsState)
-                           (rec str) (out-cap i64)) -> SansIoStep
+  ;; Process a plaintext ServerHello (or HelloRetryRequest) record (type 22) in stage CH_SENT or HRR_SENT. On success rest
+  ;; gets the new ctx and the output of this record and handles the records after it; more? tells whether there are any.
+  ;; The four handshake slots are taken before eph-slot is wiped. When that raises because no slot is free, ctx is as it was
+  ;; and the call can be repeated. When rest raises, nobody has the new ctx, so its slots are wiped here.
+  (def- step-server-hello ((ctx SansIoCoreCtx) (cfg SansIoCfg) (bag0 SlotBag) (hs HsState) (rec str) (out-cap i64)
+                           (more? bool) (rest (fn (SansIoCoreCtx str) SansIoStep))) -> SansIoStep
     (let* ((cid (sansiocorectx-ctx-id ctx))
            (eph-slot (slotbag-s0 bag0))
            (fail! (lambda ((code str)) -> SansIoStep
@@ -1182,7 +1185,8 @@
         (fail! "ERR_NET_PROTO")
         (let ((sh-msg (sub rec 5 (len rec))))
           (if (and (fx>= (len sh-msg) 38) (equal (sub sh-msg 6 38) (hrr-magic-random)))
-            (step-hrr ctx cfg bag0 hs sh-msg out-cap)
+            (let ((step (step-hrr ctx cfg bag0 hs sh-msg out-cap)))
+              (match step ((SansStepOk ctx1 out1 _) (rest ctx1 out1)) (_ step)))
             (let ((psh (parse-server-hello sh-msg (sansiocfg-kex-policy cfg))))
               (if (or (null psh)
                       (and (fx= (hsstate-stage hs) (SANSIO-STAGE-HRR-SENT))
@@ -1193,54 +1197,58 @@
                 (fail! "ERR_NET_PROTO")
                 (let ((seed-opt (secret-slot-aead-open 3 eph-slot (eph-wrap-nonce) (eph-wrap-aad)
                                                        (hsstate-wrapped-sec hs))))
-                  ;; Destroy the ephemeral seed wrapping slot immediately after opening.
-                  (progn
-                    (secret-slot-wipe! eph-slot)
-                    (if (or (null seed-opt) (not (fx= (len seed-opt) 32)))
-                      (SansStepFatal cid "ERR_STATE")
-                      (match (compute-kex-shared seed-opt (parsedsh-group psh) (parsedsh-share psh))
-                        ((r/Err _) (SansStepFatal cid "ERR_NET_PROTO"))
-                        ((r/Ok shared)
-                         (let* ((cipher (parsedsh-cipher psh))
-                                (ctag (cipher->ctag cipher))
-                                (hl (tc/tls-cipher-hash-len cipher))
-                                (halg (cipher->halg cipher))
-                                (kl (if (fx= cipher (SANSIO-CS-AES128-GCM)) 16 32))
-                                (tr1 (cat (hsstate-transcript hs) sh-msg))
-                                (slots-and-wrap
-                                 (with-arena
-                                   (let* ((th-sh (tc/tls-hash hl tr1))
-                                          (empty-h (tc/tls-hash hl ""))
-                                          (z (tc/zero-bytes hl))
-                                          (early (tc/hkdf-extract-h hl z z))
-                                          (d-early (tc/hkdf-expand-label-h hl early "derived" empty-h hl))
-                                          (hs-sec (tc/hkdf-extract-h hl d-early shared))
-                                          (c-hs (tc/hkdf-expand-label-h hl hs-sec "c hs traffic" th-sh hl))
-                                          (s-hs (tc/hkdf-expand-label-h hl hs-sec "s hs traffic" th-sh hl))
-                                          (d-hs (tc/hkdf-expand-label-h hl hs-sec "derived" empty-h hl))
-                                          (master (tc/hkdf-extract-h hl d-hs z))
-                                          (cf-wrap-k (tc/hkdf-expand-label-h hl c-hs "alien cf wrap" "" 32))
-                                          (key-info (sansio-hkdf-label kl "key" "")))
-                                     (ssl/fresh-slots
-                                       ((s-master (secret-slot-from-bytes master))
-                                        (s-cfw (secret-slot-from-bytes cf-wrap-k))
-                                        (s-shs (secret-slot-from-bytes s-hs))
-                                        (s-shk (secret-slot-hkdf-expand halg s-shs key-info kl)))
-                                       (cons (make-slotbag ctag s-master s-cfw s-shs s-shk)
-                                             (secret-slot-aead-seal 3 s-cfw (cf-wrap-nonce) (cf-wrap-aad) c-hs))))))
-                                (bag1 (car slots-and-wrap))
-                                (wrapped-chs (cdr slots-and-wrap)))
-                           (if (not (fx= (len wrapped-chs) (fx+ hl 16)))
-                             (progn (wipe-slot-bag! bag1) (SansStepFatal cid "ERR_STATE"))
-                             (let* ((hs1 (make-hsstate
-                                           (SANSIO-STAGE-SH-DONE)
-                                           (fx= (parsedsh-group psh) (GRP-X25519-MLKEM768))
-                                           0 wrapped-chs tr1 nil 0 "" nil "" ""))
-                                    (ctx1 (make-sansiocorectx
-                                            cid 0 0 0 (cipher->aead-limit cipher)
-                                            (cipher->suite-id cipher) nil (slotbag-s3 bag1)
-                                            (encode-hs-blob bag1 hs1) nil 0)))
-                               (SansStepOk ctx1 "" (SansEvNone)))))))))))))))))
+                  (if (or (null seed-opt) (not (fx= (len seed-opt) 32)))
+                    (fail! "ERR_STATE")
+                    (match (compute-kex-shared seed-opt (parsedsh-group psh) (parsedsh-share psh))
+                      ((r/Err _) (fail! "ERR_NET_PROTO"))
+                      ((r/Ok shared)
+                       (let* ((cipher (parsedsh-cipher psh))
+                              (ctag (cipher->ctag cipher))
+                              (hl (tc/tls-cipher-hash-len cipher))
+                              (halg (cipher->halg cipher))
+                              (kl (if (fx= cipher (SANSIO-CS-AES128-GCM)) 16 32))
+                              (tr1 (cat (hsstate-transcript hs) sh-msg))
+                              (slots-and-wrap
+                               (with-arena
+                                 (let* ((th-sh (tc/tls-hash hl tr1))
+                                        (empty-h (tc/tls-hash hl ""))
+                                        (z (tc/zero-bytes hl))
+                                        (early (tc/hkdf-extract-h hl z z))
+                                        (d-early (tc/hkdf-expand-label-h hl early "derived" empty-h hl))
+                                        (hs-sec (tc/hkdf-extract-h hl d-early shared))
+                                        (c-hs (tc/hkdf-expand-label-h hl hs-sec "c hs traffic" th-sh hl))
+                                        (s-hs (tc/hkdf-expand-label-h hl hs-sec "s hs traffic" th-sh hl))
+                                        (d-hs (tc/hkdf-expand-label-h hl hs-sec "derived" empty-h hl))
+                                        (master (tc/hkdf-extract-h hl d-hs z))
+                                        (cf-wrap-k (tc/hkdf-expand-label-h hl c-hs "alien cf wrap" "" 32))
+                                        (key-info (sansio-hkdf-label kl "key" "")))
+                                   (ssl/fresh-slots-until eph-slot
+                                     ((s-master (secret-slot-from-bytes master))
+                                      (s-cfw (secret-slot-from-bytes cf-wrap-k))
+                                      (s-shs (secret-slot-from-bytes s-hs))
+                                      (s-shk (secret-slot-hkdf-expand halg s-shs key-info kl))
+                                      ;; Live until the records after this one are done.
+                                      (guard (if more? (secret-slot-from-bytes "g") 0)))
+                                     (let ((made (vec (make-slotbag ctag s-master s-cfw s-shs s-shk)
+                                                      (secret-slot-aead-seal 3 s-cfw (cf-wrap-nonce) (cf-wrap-aad) c-hs) guard)))
+                                       (secret-slot-wipe! eph-slot)
+                                       made)))))
+                              (bag1 (at slots-and-wrap 0))
+                              (wrapped-chs (at slots-and-wrap 1))
+                              (guard (at slots-and-wrap 2)))
+                         (if (not (fx= (len wrapped-chs) (fx+ hl 16)))
+                           (progn (wipe-slot-bag! bag1) (ssl/slot-drop! guard) (SansStepFatal cid "ERR_STATE"))
+                           (let* ((hs1 (make-hsstate
+                                         (SANSIO-STAGE-SH-DONE)
+                                         (fx= (parsedsh-group psh) (GRP-X25519-MLKEM768))
+                                         0 wrapped-chs tr1 nil 0 "" nil "" ""))
+                                  (ctx1 (make-sansiocorectx
+                                          cid 0 0 0 (cipher->aead-limit cipher)
+                                          (cipher->suite-id cipher) nil (slotbag-s3 bag1)
+                                          (encode-hs-blob bag1 hs1) nil 0)))
+                             (if (fx= guard 0) (rest ctx1 "")
+                               (unwind-protect (let ((step (rest ctx1 ""))) (secret-slot-wipe! guard) step)
+                                 (if (secret-slot-live-p guard) (progn (sansio-wipe-ctx-slots! ctx1) (secret-slot-wipe! guard)) nil)))))))))))))))))
 
   ;; Verify server Finished verify_data in constant time directly inside SecretSlots.
   (def- verify-server-finished-slot ((cipher i64) (s-shs i64) (th-cv str) (verify-data str)) -> bool
@@ -1643,19 +1651,10 @@
                            (let ((bag0 (car cur)) (hs (cdr cur)))
                              (if (or (fx= (hsstate-stage hs) (SANSIO-STAGE-CH-SENT))
                                      (fx= (hsstate-stage hs) (SANSIO-STAGE-HRR-SENT)))
-                               ;; ctx1 has slots of its own: a later record that raises must not lose them.
-                               (ssl/with-temp-slots ((guard (secret-slot-from-bytes "g")))
-                                 (match (step-server-hello ctx cfg bag0 hs rec out-cap)
-                                   ((SansStepOk ctx1 out1 _)
-                                    (let ((out2 (cat out-acc out1)))
-                                      (defer (if (secret-slot-live-p guard) (sansio-wipe-ctx-slots! ctx1) nil))
-                                      (let ((step (on-hs-records-loop ctx1 cfg cred buf end out2 nil tq lo-ms hi-ms out-cap)))
-                                        (secret-slot-wipe! guard)
-                                        step)))
-                                   ((SansStepDone ctx-rdy _ _) (fail-step ctx-rdy "ERR_NET_PROTO"))
-                                   ;; A retry repeats all of buf, with the ChangeCipherSpec that may come first in it.
-                                   ((SansStepRetry ctx-r code) (SansStepRetry (if (fx> off 0) (ctx-with-hs ctx-r bag0 hs) ctx-r) code))
-                                   ((SansStepFatal fid code) (SansStepFatal fid code))))
+                               ;; A retry repeats all of buf, with the ChangeCipherSpec that may come first in it: ctx loses its note.
+                               (step-server-hello (if (fx> off 0) (ctx-with-hs ctx bag0 hs) ctx) cfg bag0 hs rec out-cap (fx< end n)
+                                 (lambda ((ctx1 SansIoCoreCtx) (out1 str)) -> SansIoStep
+                                   (on-hs-records-loop ctx1 cfg cred buf end (cat out-acc out1) nil tq lo-ms hi-ms out-cap)))
                                (match (step-enc-hs-record ctx cfg cred bag0 hs rec tq lo-ms hi-ms out-cap)
                                  ((r/Err e) (progn (wipe-slot-bag! bag0) (fail-step ctx e)))
                                  ((r/Ok pr)
