@@ -74,13 +74,9 @@
   (def os-inspector-view-empty () -> InspView
     (make-inspview nil nil nil 14 0 0 0))
 
-  ;; Keys forbidden from appearing in any Inspector row (Section 7.8 release policy).
-  (def- forbidden-keys () -> (list str)
-    '("cid" "pinned_cid" "label" "bound_label" "bytes" "payload" "pixels" "rgba" "passphrase"))
-
   ;; Check whether a single row map satisfies the Section 7.8 redaction invariant.
   (def os-inspector-row-redacted-p ((row (map str any))) -> bool
-    (redacted-keys-loop (forbidden-keys) row))
+    (redacted-keys-loop '("cid" "pinned_cid" "label" "bound_label" "bytes" "payload" "pixels" "rgba" "passphrase") row))
 
   ;; Scan forbidden keys against row map.
   (def- redacted-keys-loop ((ks (list str)) (row (map str any))) -> bool
@@ -91,11 +87,11 @@
 
   ;; Safely read integer field from a row map with default 0.
   (def- map-i64 ((m (map str any)) (k str)) -> i64
-    (if (and (has m k) (fixnump (get m k))) (get m k) 0))
+    (let ((v (get m k))) (if (fixnump v) v 0)))
 
   ;; Safely read string field from a row map with default "".
   (def- map-str ((m (map str any)) (k str)) -> str
-    (if (and (has m k) (stringp (get m k))) (get m k) ""))
+    (let ((v (get m k))) (if (stringp v) v "")))
 
   ;; Parse redacted domain rows from a ui_inspect(DOMAINS) page.
   (def os-inspector-parse-domains ((rows (list (map str any)))) -> (res/Result (list InspDomainRow) str)
