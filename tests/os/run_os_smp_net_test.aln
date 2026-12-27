@@ -20,8 +20,8 @@
 ;;; rejections before any KVM device is opened (rc=1 with --kvm-dev missing; exact same-page W^X fixture, executable
 ;;; PT_GNU_STACK, FIFO/directory/empty/missing paths), the build's MIR gate (anchored raw-stdout alien-ir-verify
 ;;; --strict-unpriv over all 45 AArch64 and 45 x86-64 leaf MIRs, a canonical leaf map and a byte-exact 21-export
-;;; wrapper bound to it, with tampered-artifact and fake-verifier rejections), stale-output cleanup and C-twin symbol
-;;; parity.
+;;; wrapper bound to it, with tampered-artifact and fake-verifier rejections), stale-output cleanup and C-twin symbol parity
+;;; with no imported leaf logic, so the rival can't quietly become a wrapper around the leaves it measures.
 
 (import os_kvm_test_helpers :only (apply-elf-patches field find-phdr host-cpu-flag-p ifield kvm-available-p patch-all patch-bytes report skip skip-host stale-files-p tally u16-le u32-le u64-le))
 (import sh :as sh)
@@ -393,16 +393,45 @@
            (c (string-find ln ", smp_net_leaves+" 0)))
       (leaf-aliases (cdr lines) (if (and (s/starts-with ln ".set ") (fx> c 5)) (cons (sub ln 5 c) acc) acc)))))
 
-;; The C -O3 twin defines (as global text) every leaf the Alien-S wrapper exports, so both guests link the same API.
+;; Undefined-symbol lines that name logic rather than a compiler memory intrinsic. `nm -u` prints one
+;; `U name` (or weak `w name`) line per import, and anything it can't parse that way counts as bad too.
+(def- bad-undef ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (let* ((w (s/split-ws (car lines)))
+           (ok (or (null w)
+                   (and (fx= (length w) 2) (not (null (member (car w) (list "U" "w"))))
+                        (not (null (member (cadr w) (list "memcpy" "memmove" "memset"))))))))
+      (bad-undef (cdr lines) (if ok acc (cons (s/trim (car lines)) acc))))))
+
+;; The import parser accepts only blank lines and the three memory intrinsics, and it rejects a strong or weak
+;; leaf import, an unknown symbol type, a trailing token and a line with no symbol at all.
+(def- bad-undef-ok-p () -> bool
+  (and (null (bad-undef (list "" "                 U memcpy" "                 w memset" " U memmove") nil))
+       (fx= (length (bad-undef (list " U net_leaf_csum_add" " w net_leaf_net_poll" " T memcpy" " U memcpy extra"
+                                     " U" "garbage" " U rt_prim_oob" " U __alien_leaf")
+                               nil))
+            8)))
+
+;; The C -O3 twin defines (as global text) every leaf the Alien-S wrapper exports, so both guests link the same
+;; API, and it imports no logic of its own. The second half is what keeps the comparison honest: net_c.c is the
+;; rival the Alien-S leaves in net_emit.aln are measured against, so a twin that called a leaf for its checksum,
+;; frame walk or ring arithmetic would still export all 21 names while the leaf benchmark and the security parity
+;; probe compared Alien-S against itself. Only the memory intrinsics a C compiler may emit for __builtin_memcpy
+;; may stay undefined, because the shared guest glue defines them for both images alike.
 (def- check-twin-symbols ((work str)) -> sym (!fs-ro !exec !io)
-  (let ((nm (sh/which "nm")))
-    (if (null nm) (skip "C twin exports every Alien-S leaf" "nm not found")
+  (let ((nm (sh/which "nm")) (name "C twin exports every Alien-S leaf and imports no leaf logic"))
+    (if (null nm) (skip name "nm not found")
       (let* ((r (sh/exec-cmd (list nm "-g" "--defined-only" (cat work "/net_c.o")) ""))
+             (u (sh/exec-cmd (list nm "-u" (cat work "/net_c.o")) ""))
              (syms (cat "\n" (at r 1)))
              (names (leaf-aliases (s/split-lines (read-file (cat work "/smp-net-leaves.S"))) nil))
-             (miss (keep-missing names syms)))
-        (report (and (fx= (at r 0) 0) (fx= (length names) 21) (null miss)) "C twin exports every Alien-S leaf"
-                (if (null miss) (cat (str (length names)) "/21 leaves defined in net_c.o") (cat "missing: " (str miss))))))))
+             (miss (keep-missing names syms))
+             (bad (bad-undef (s/split-lines (at u 1)) nil)))
+        (report (and (fx= (at r 0) 0) (fx= (at u 0) 0) (fx= (length names) 21) (null miss) (null bad) (bad-undef-ok-p)) name
+                (cond
+                  ((not (null miss)) (cat "missing: " (str miss)))
+                  ((not (null bad)) (cat "net_c.o is not an independent C twin, it imports: " (str bad)))
+                  (t (cat (str (length names)) "/21 leaves defined in net_c.o, no logic imported"))))))))
 
 ;; Names without a ` T NAME` line in nm output `syms`.
 (def- keep-missing ((names (list str)) (syms str)) -> (list str)

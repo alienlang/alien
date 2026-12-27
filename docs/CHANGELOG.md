@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **SMP network C rival:** The SMP network suite now checks that the `gcc -O3` twin imports no leaf logic, on top
+  of checking that it exports all 21 leaves. Exporting the names was never enough, since a twin that called a
+  Typed Alien-S leaf for its checksum or frame walk would pass that check while the benchmark compared Alien-S
+  against itself. The compiler's own memory intrinsics may still stay undefined, because the shared guest glue
+  defines them for both images.
 - The Capstone Wave-1 and Wave-2 kernel tests now plan every action in MIR-verified Typed Alien-S
   (`capstone_ktest/kcapstone_w1w2_leaves.aln`), so C keeps only the locks, privileged instructions and
   kernel calls (355 to 305 lines across both waves). The scripts and their assertions haven't changed.
