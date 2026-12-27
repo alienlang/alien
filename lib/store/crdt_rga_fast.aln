@@ -351,9 +351,15 @@
                  (utf8-short-loop s (fx+ i 4) n (fx+ acc 1)) -1))))
           (t -1)))))
 
-  ;; Code points in s from byte i (lead bytes counted).
+  ;; Count lead bytes four at a time. A continuation has bit 7 set and bit 6 clear.
   (def cp-count ((s str) (i i64) (acc i64)) -> i64
-    (if (fx>= i (string-length s)) acc (cp-count s (fx+ i 1) (if (fx= (fxand (byte s i) 192) 128) acc (fx+ acc 1)))))
+    (cond
+      ((and (fx>= i 0) (fx<= i (fx- (string-length s) 4)))
+       (let* ((w (bytes-u32-at s i))
+              (continuations (fxand (fxand w (fxshl (fxxor w 1077952576) 1)) 2155905152)))
+         (cp-count s (fx+ i 4) (fx+ acc (fx- 4 (i64-popcnt continuations))))))
+      ((fx>= i (string-length s)) acc)
+      (t (cp-count s (fx+ i 1) (if (fx= (fxand (byte s i) 192) 128) acc (fx+ acc 1))))))
 
   ;; Packs 1..7 UTF-8 bytes of s[i..n) into a positive 59-bit fixnum (byte 0 at bit 3, len in bits 0..2).
   (def- pack-utf8-7-loop ((s str) (i i64) (n i64) (acc i64)) -> i64

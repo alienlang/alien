@@ -1,7 +1,7 @@
 ;;; lib/store/crdt_rga.aln - Replicated Growable Array (RGA) collaborative UTF-8 text CRDT.
 ;;; Usage:
 ;;;   (import store.crdt_rga :as rga)
-;;;   (rga/rga-insert doc 0 "héllo")              ; -> (res/Ok (doc' . op)): the op to broadcast
+;;;   (rga/rga-insert doc 0 "hello")              ; -> (res/Ok (doc' . op)): the op to broadcast
 ;;;   (rga/rga-apply-op peer op)                  ; -> (res/Ok peer'): idempotent, any delivery order
 ;;;   (rga/rga-diff-since doc (rga/rga-vclock peer)) ; -> the ops peer lacks (delta sync)
 ;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types --file app.aln ...
@@ -1559,16 +1559,19 @@
           ((res/Err e) (res/Err e))
           ((res/Ok d2) (del-loop d2 (cdr xs) (cons op acc)))))))
 
-  ;; Scans up to rem live elements inside one block (54-bit dead mask), accumulating mask m, ops, and DelRec dops.
-  (def- del-blk-scan ((b u8-vec) (dm i64) (cnt i64) (off i64) (rem i64) (r i64) (s i64) (l i64)
+  ;; Visits only live bits in visible order, accumulating delete ops and their mask.
+  (def- del-blk-scan ((b u8-vec) (live i64) (rem i64) (r i64) (s i64) (l i64)
                       (m i64) (got i64) (ops (list RgaOp)) (dops (list DelRec)))
-    -> (values i64 i64 i64 (list RgaOp) (list DelRec))
-    (cond
-      ((or (fx<= rem 0) (fx>= off cnt)) (values m got off ops dops))
-      ((dead-at? dm off) (del-blk-scan b dm cnt (fx+ off 1) rem r s l m got ops dops))
-      (t (let* ((tgt (blk-id b off)) (op (RgaDel r s l tgt)))
-           (del-blk-scan b dm cnt (fx+ off 1) (fx- rem 1) r (fx+ s 1) (fx+ l 1)
-             (fxor m (fxshl 1 off)) (fx+ got 1) (cons op ops) (cons (make-delrec (pid r s) tgt l) dops))))))
+    -> (values i64 i64 (list RgaOp) (list DelRec))
+    (if (or (fx<= rem 0) (fx= live 0))
+      (values m got ops dops)
+      (let* ((j (i64-ctz live)) (tgt (blk-id b j)) (op (RgaDel r s l tgt)))
+        (del-blk-scan b (fxand live (fx- live 1)) (fx- rem 1) r (fx+ s 1) (fx+ l 1)
+          (fxor m (fxshl 1 j)) (fx+ got 1) (cons op ops) (cons (make-delrec (pid r s) tgt l) dops)))))
+
+  ;; Selects live elements in the block from off onward, ignoring metadata above cnt.
+  (def- del-live-from ((meta i64) (cnt i64) (off i64)) -> i64
+    (fxand (fx- (fxshl 1 cnt) (fxshl 1 off)) (fxxor -1 meta)))
 
   ;; Cold block-advance helper for del-direct: (values nci nbi ser b meta cv32) of the next block, nci < 0 at the end.
   (def- del-next-blk ((d RgaText) (ci i64) (bi i64) (b u8-vec)) -> (values i64 i64 i64 u8-vec i64 (? u8-vec))
@@ -1589,8 +1592,8 @@
       (if (fx<= n 0)
         (res/Ok (cons (mk-clean-doc clk vc0 rl0 nvna ndels cs cv dops
                         (rgaidx-with-cbvis (rgaidx-with-bmeta ix bm) cb)) (reverse acc)))
-        (bind ((m i64) (got i64) (noff i64) (acc1 (list RgaOp)) (dops1 (list DelRec)))
-              (del-blk-scan b meta (blk-cnt b) off n (rgaidx-replica ix) s0 l0 0 0 acc dops)
+        (bind ((m i64) (got i64) (acc1 (list RgaOp)) (dops1 (list DelRec)))
+              (del-blk-scan b (del-live-from meta (blk-cnt b) off) n (rgaidx-replica ix) s0 l0 0 0 acc dops)
           (cond
             ((fx= got 0)
              (bind ((nci i64) (nbi i64)) (next-blk cs ci bi)
@@ -1602,7 +1605,7 @@
                       ((bm1 !i64-vec) (i64-vec-set bm ser nm)) ((cb1 !u8-vec) (u8-vec-set cb (fxor (fxshl ci 6) bi) (fxshr nm 54)))
                       ((cv1 !i32-vec) (i32-vec-set cv ci (fx- (i32-vec-ref cv ci) got))))
                  (del-direct-bulk d1 last-l last-s last-l (fx- nvna got) (fx+ ndels got) dops1
-                   bm1 cb1 cv1 ci bi ser b nm noff (fx- n got) acc1))))))))
+                   bm1 cb1 cv1 ci bi ser b nm (blk-cnt b) (fx- n got) acc1))))))))
 
   ;; Slim single-commit local block delete (inline 11-field RgaText + affine bulk path for n > 256 or flush).
   (def- del-direct ((d RgaText) (ci i64) (bi i64) (ser i64) (b u8-vec) (meta i64) (off i64) (n i64)
@@ -1617,8 +1620,8 @@
             (rgatext-dops d1) bm cb cv ci bi ser (vec-ref bufs ser) m0 off n acc))
         (let* ((d1 (if fl (flush-local-doc d) d)) (cv32a (if fl nil cv32)) (ix1 (rgatext-idx d1))
                (s0 (fx+ (rgatext-vc0 d1) 1)) (l0 (fx+ (rgatext-clock d1) 1)) (lim-c (fx- (cr/crdt-max-counter) 1)))
-          (bind ((m i64) (got i64) (noff i64) (acc1 (list RgaOp)) (dops1 (list DelRec)))
-                (del-blk-scan b meta (blk-cnt b) off n (rgaidx-replica ix1) s0 l0 0 0 acc (rgatext-dops d1))
+          (bind ((m i64) (got i64) (acc1 (list RgaOp)) (dops1 (list DelRec)))
+                (del-blk-scan b (del-live-from meta (blk-cnt b) off) n (rgaidx-replica ix1) s0 l0 0 0 acc (rgatext-dops d1))
             (cond
               ((fx= got 0)
                (bind ((nci i64) (nbi i64) (ns i64) (nb u8-vec) (nmeta i64) (cvn (? u8-vec))) (del-next-blk d1 ci bi b)
@@ -1633,7 +1636,7 @@
                         (d2 (make-rgatext clk last-s last-l (fx- (rgatext-nvna d1) got) (fx+ (rgatext-ndels d1) got)
                               (rgatext-chunks d1) (cvis-bump1 (rgatext-cvis d1) ci (fx- 0 got))
                               (fx+ (fxor (rgatext-linfo d1) (ser-bit ser)) 18014398509481984) nld dops1 ix1)))
-                   (if (fx= got n) (res/Ok (cons d2 (reverse acc1))) (del-direct d2 ci bi ser b nm noff (fx- n got) acc1 ncv32))))))))))
+                   (if (fx= got n) (res/Ok (cons d2 (reverse acc1))) (del-direct d2 ci bi ser b nm (blk-cnt b) (fx- n got) acc1 ncv32))))))))))
 
   ;; 6-param zero-TLS-spill compact builder for 1- or 2-cp same-block local delete (unboxed ev + minimal live spills!).
   (def- del-commit-fast ((d RgaText) (vpg i64) (nm i64) (cv32 (? u8-vec)) (ldops1 (list i64)) (ops (list RgaOp)))
@@ -1761,13 +1764,19 @@
     (if (or (null xs) (null (cdr xs))) xs
       (let ((h (split-ops xs (fx/ (length xs) 2) nil))) (merge-ops (sort-ops (car h)) (sort-ops (cdr h)) nil))))
 
+  ;; Check the local counter first, and skip history only when the entire clock is covered.
+  (def- history-covered? ((d RgaText) (vc cr/VClock)) -> bool
+    (and (fx<= (rgatext-vc0 d) (cr/vc-get vc (rga-replica d)))
+         (cr/vc-leq (rga-vclock d) vc)))
+
   ;; Every integrated op the clock vc does not cover, in causal (Lamport) order, with insert runs of at most max-op-bytes.
   (def rga-diff-since-with ((d0 RgaText) (vc cr/VClock) (max-op-bytes i64)) -> (list RgaOp)
-    (let* ((d (flush-local-doc d0)) (ix (rgatext-idx d))
-           (omap (orig-map-build-since (rgaidx-olog ix) (rgaidx-blogs ix) (rgaidx-rm01 ix) (rgaidx-rm23 ix) vc))
-           (ins-ops (ins-chunks (rgatext-chunks d) (rgaidx-bufs ix) 0 vc omap max-op-bytes nil nil))
-           (drs (del-ops-collect (rgatext-dops d) (rgaidx-ldlog ix) (rgaidx-blogs ix) (rgaidx-replica ix) (rgaidx-rm01 ix) (rgaidx-rm23 ix) vc)))
-      (sort-ops (delrecs-to-ops drs ins-ops))))
+    (if (history-covered? d0 vc) nil
+      (let* ((d (flush-local-doc d0)) (ix (rgatext-idx d))
+             (omap (orig-map-build-since (rgaidx-olog ix) (rgaidx-blogs ix) (rgaidx-rm01 ix) (rgaidx-rm23 ix) vc))
+             (ins-ops (ins-chunks (rgatext-chunks d) (rgaidx-bufs ix) 0 vc omap max-op-bytes nil nil))
+             (drs (del-ops-collect (rgatext-dops d) (rgaidx-ldlog ix) (rgaidx-blogs ix) (rgaidx-replica ix) (rgaidx-rm01 ix) (rgaidx-rm23 ix) vc)))
+        (sort-ops (delrecs-to-ops drs ins-ops)))))
 
   ;; rga-diff-since-with under d's own max-op-bytes.
   (def rga-diff-since ((d RgaText) (vc cr/VClock)) -> (list RgaOp) (rga-diff-since-with d vc (crdtlimits-max-op-bytes (coldrga-lim (d-cold d)))))
