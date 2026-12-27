@@ -221,7 +221,8 @@
   ;; Power-of-2 free-list slab allocator inside the single affine arena
   ;; ---------------------------------------------------------------------------
 
-  ;; Grows arena m to at least need words (doubling up to h-max), checking ceiling BEFORE allocation.
+  ;; Grows arena m to at least need words, checking the ceiling first. A small arena triples,
+  ;; because the early copies are cheap to avoid, while a large one doubles to bound overshoot.
   (def- arena-ensure ((m !i32-vec) (need i64)) -> !i32-vec
     (let ((cap (i32-vec-ref m (h-cap)))
           (mx (i32-vec-ref m (h-max))))
@@ -229,7 +230,7 @@
         ((fx<= need cap) m)
         ((fx> need mx) (i32-vec-set (i32-vec-set m (h-err) (err-arena-cap)) (h-ret) -1))
         (t
-         (let* ((dbl (fxshl cap 1))
+         (let* ((dbl (if (fx<= cap 131072) (fx+ (fxshl cap 1) cap) (fxshl cap 1)))
                 (nc0 (if (fx> dbl need) dbl need))
                 (nc (if (fx> nc0 mx) mx nc0))
                 (top (i32-vec-ref m (h-top)))
@@ -984,12 +985,14 @@
             (fx+ pc (i64-popcnt (fxand s 4294967295)))
             (if (fx< w 30) (fxor wm (fxshl 1 w)) wm))))))
 
-  ;; Precomputes per-row popcounts aux[0..dom) and non-zero word masks aux[dom..2*dom) for snap-bm.
+  ;; Precomputes per-row popcounts and, for sparse rows only, nonzero-word masks for snap-bm.
+  ;; A zero mask tells the row-OR scan to use its full-stride difference scan instead.
   (def bm-build-stats ((m !i32-vec) (snap-bm i64) (aux i64) (k i64) (dom i64) (stride i64)) -> !i32-vec
     (if (fx>= k dom)
       m
       (bind ((pc i64) (wm i64)) (bm-row-stats-loop m (fx+ snap-bm (fx* k stride)) 0 stride 0 0)
-        (let (((m1 !i32-vec) (i32-vec-set (i32-vec-set m (fx+ aux k) pc) (fx+ aux (fx+ dom k)) wm)))
+        (let* ((swm (if (and (fx<= stride 30) (fx<= (i64-popcnt wm) (fxshr stride 1))) wm 0))
+               ((m1 !i32-vec) (i32-vec-set (i32-vec-set m (fx+ aux k) pc) (fx+ aux (fx+ dom k)) swm)))
           (bm-build-stats m1 snap-bm aux (fx+ k 1) dom stride)))))
 
   ;; Fallback word insert via rel-insert-full-2-core (used only if dynamic agg atom >= h-dom).
@@ -1688,24 +1691,23 @@
   (def bm-diff-scan4 ((m &i32-vec) (srow i64) (drow i64) (rem i64)) -> i64
     (bm-diff-scan4-core m srow drow rem))
 
-  ;; PWF 11-param call-free Regime-2 Pass-1 packer using TBM tdeg (bit2=0) or CSR offs (bit2=1); bit0=kcol0, bit1=hs1.
-  (def- ba-pack-fast-core ((m !i32-vec) (r0 i64) (end0 i64) (tups0 i64) (flags i64)
+  ;; PWF 10-param call-free Regime-2 Pass-1 packer over direct source pointers using TBM tdeg (bit2=0) or CSR offs (bit2=1); bit0=kcol0, bit1=hs1.
+  (def- ba-pack-fast-core ((m !i32-vec) (src i64) (src-end i64) (flags i64)
                            (meta i64) (dbm i64) (aux i64) (kdom i64) (stride i64) (nact i64)) -> !i32-vec
-    (if (fx>= r0 end0)
+    (if (fx>= src src-end)
       (i32-vec-set m (h-ret) nact)
-      (let* ((base0 (fx+ tups0 (fxshl r0 1)))
-             (c0 (i32-vec-ref m base0))
-             (c1 (i32-vec-ref m (fx+ base0 1)))
+      (let* ((c0 (i32-vec-ref m src))
+             (c1 (i32-vec-ref m (fx+ src 1)))
              (kval (if (fx= (fxand flags 1) 0) c0 c1))
              (cp (fx+ aux kval))
              (kc (i32-vec-ref m cp)))
         (cond
-          ((fx< kc 0) (ba-pack-fast-core m (fx+ r0 1) end0 tups0 flags meta dbm aux kdom stride nact))
+          ((fx< kc 0) (ba-pack-fast-core m (fx+ src 2) src-end flags meta dbm aux kdom stride nact))
           ((and (fx= kc 0)
                 (if (fx= (fxand flags 4) 0)
                   (fx<= (i32-vec-ref m (fx+ meta kval)) 0)
                   (fx= (i32-vec-ref m (fx+ meta kval)) (i32-vec-ref m (fx+ meta (fx+ kval 1))))))
-           (ba-pack-fast-core (i32-vec-set m cp -1) (fx+ r0 1) end0 tups0 flags meta dbm aux kdom stride nact))
+           (ba-pack-fast-core (i32-vec-set m cp -1) (fx+ src 2) src-end flags meta dbm aux kdom stride nact))
           (t
            (let* ((b (if (fx= (fxand flags 2) 0) c0 c1))
                   ((m1 !i32-vec)
@@ -1717,26 +1719,24 @@
                   (w (i32-vec-ref m1 wp))
                   ((m2 !i32-vec) (i32-vec-set m1 wp (bm-set w b)))
                   ((m3 !i32-vec)
-                   (if (fx<= stride 30)
-                     (let* ((mp (fx+ aux (fx+ kdom kval)))
-                            (wm (i32-vec-ref m2 mp))
-                            (bit (fxshl 1 wi)))
-                       (if (fx= (fxand wm bit) 0) (i32-vec-set m2 mp (fxand (fxor wm bit) 1073741823)) m2))
+                   (if (and (fx= w 0) (fx<= stride 30))
+                     (let ((mp (fx+ aux (fx+ kdom kval))))
+                       (i32-vec-set m2 mp (fxand (fxor (i32-vec-ref m2 mp) (fxshl 1 wi)) 1073741823)))
                      m2)))
-             (ba-pack-fast-core m3 (fx+ r0 1) end0 tups0 flags meta dbm aux kdom stride
+             (ba-pack-fast-core m3 (fx+ src 2) src-end flags meta dbm aux kdom stride
                (if (fx= kc 0) (fx+ nact 1) nact))))))))
 
   ;; Exported PWF-seeded entry for Regime-2 TBM Pass-1 packing.
   (def ba-pack-tbm ((m !i32-vec) (r0 i64) (end0 i64) (tups0 i64) (kcol0 i64) (hs1 i64)
                     (tdeg i64) (dbm i64) (aux i64) (kdom i64) (stride i64)) -> !i32-vec
     (let (((m0 !i32-vec) (i32-vec-set m (h-ret) 0)))
-      (ba-pack-fast-core m0 r0 end0 tups0 (fxor kcol0 (fxshl hs1 1)) tdeg dbm aux kdom stride 0)))
+      (ba-pack-fast-core m0 (fx+ tups0 (fxshl r0 1)) (fx+ tups0 (fxshl end0 1)) (fxor kcol0 (fxshl hs1 1)) tdeg dbm aux kdom stride 0)))
 
   ;; Exported PWF-seeded entry for Regime-2 CSR Pass-1 packing.
   (def ba-pack-csr ((m !i32-vec) (r0 i64) (end0 i64) (tups0 i64) (kcol0 i64) (hs1 i64)
                     (co i64) (dbm i64) (aux i64) (kdom i64) (stride i64)) -> !i32-vec
     (let (((m0 !i32-vec) (i32-vec-set m (h-ret) 0)))
-      (ba-pack-fast-core m0 r0 end0 tups0 (fxor 4 (fxor kcol0 (fxshl hs1 1))) co dbm aux kdom stride 0)))
+      (ba-pack-fast-core m0 (fx+ tups0 (fxshl r0 1)) (fx+ tups0 (fxshl end0 1)) (fxor 4 (fxor kcol0 (fxshl hs1 1))) co dbm aux kdom stride 0)))
 
   ;; Fallback Regime-2 Pass-1 packer using hash heads1 with explicit OOB domain checks.
   (def- ba-pack-hash-core ((m !i32-vec) (r0 i64) (end0 i64) (tups0 i64) (kcol0 i64) (hs1 i64)
@@ -1770,11 +1770,9 @@
                       (w (i32-vec-ref m1 wp))
                       ((m2 !i32-vec) (i32-vec-set m1 wp (bm-set w b)))
                       ((m3 !i32-vec)
-                       (if (fx<= stride 30)
-                         (let* ((mp (fx+ aux (fx+ kdom kval)))
-                                (wm (i32-vec-ref m2 mp))
-                                (bit (fxshl 1 wi)))
-                           (if (fx= (fxand wm bit) 0) (i32-vec-set m2 mp (fxor wm bit)) m2))
+                       (if (and (fx= w 0) (fx<= stride 30))
+                         (let ((mp (fx+ aux (fx+ kdom kval))))
+                           (i32-vec-set m2 mp (fxor (i32-vec-ref m2 mp) (fxshl 1 wi))))
                          m2)))
                  (ba-pack-hash-core m3 (fx+ r0 1) end0 tups0 kcol0 hs1 heads1 hmask1 dbm aux kdom h-dom stride
                    (if (fx= kc 0) (fx+ nact 1) nact))))))))))
@@ -1840,7 +1838,7 @@
           (i32-vec-set (i32-vec-set m (h-steps) rem) (h-ret) ai)
           (let* ((srow (fx+ dbm (fx* kval stride))) (wm (i32-vec-ref m (fx+ aux (fx+ kdom kval))))
                  (mode (cond ((and (fx<= stride 30) (fx= (fxand wm (fx- wm 1)) 0)) 0)
-                             ((and (fx<= stride 30) (fx<= (i64-popcnt wm) (fxshr stride 2))) 1) (t 2)))
+                             ((and (fx<= stride 30) (fx<= (i64-popcnt wm) (fxshr stride 1))) 1) (t 2)))
                  (trow (fx+ tbm (fx* kval stride))) (u0 (fxand (i32-vec-ref m trow) 4294967295))
                  ((m1 !i32-vec) (ba-tbm-row m trow 0 u0 hd h-bm stride srow wm mode)))
             (ba-run-tbm-core m1 (fx+ ai 1) nact aux kdom tbm tdeg dbm hd h-bm stride (fx- rem cost)))))))
@@ -1886,7 +1884,7 @@
                   (mode
                     (cond
                       ((and (fx<= stride 30) (fx= (fxand wm (fx- wm 1)) 0)) 0)
-                      ((and (fx<= stride 30) (fx<= (i64-popcnt wm) (fxshr stride 2))) 1)
+                      ((and (fx<= stride 30) (fx<= (i64-popcnt wm) (fxshr stride 1))) 1)
                       (t 2)))
                   ((m1 !i32-vec) (ba-csr-key m (fx+ ca s) (fx+ ca e) hd h-bm stride srow wm mode)))
              (ba-run-csr-core m1 (fx+ ai 1) nact aux kdom co ca dbm hd h-bm stride (fx- rem cost))))))))

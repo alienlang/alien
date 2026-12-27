@@ -264,10 +264,15 @@
              (vals (ast/dlfactrow-vals fr))
              (ar (i32-vec-len vals))
              ((m2 !i32-vec)
-              (if (fx= ar 2)
-                (ar/rel-insert-full-2 m pid (i32-vec-ref vals 0) (i32-vec-ref vals 1))
-                (let (((m1 !i32-vec) (ar/copy-slice-i32 vals 0 m 320 ar)))
-                  (ar/rel-insert-full-buf m1 pid 320)))))
+              (cond
+                ((fx= ar 2) (ar/rel-insert-full-2 m pid (i32-vec-ref vals 0) (i32-vec-ref vals 1)))
+                ((fx= ar 3)
+                 (let* ((v0 (i32-vec-ref vals 0)) (v1 (i32-vec-ref vals 1)) (v2 (i32-vec-ref vals 2))
+                        ((m1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set m 320 v0) 321 v1) 322 v2)))
+                   (ar/rel-insert-full-buf m1 pid 320)))
+                ((fx= ar 1) (ar/rel-insert-full-buf (i32-vec-set m 320 (i32-vec-ref vals 0)) pid 320))
+                (t (let (((m1 !i32-vec) (ar/copy-slice-i32 vals 0 m 320 ar)))
+                     (ar/rel-insert-full-buf m1 pid 320))))))
         (load-facts-loop m2 facts (fx+ i 1) n))))
 
   ;; Loads pre-interned EDB facts into arena m (direct fast path for binary facts).
@@ -419,7 +424,11 @@
       (if (fx= ent 0)
         slot
         (let ((base (fx+ gdata (fx* (fx- ent 1) stride))))
-          (if (gkeys-eq? m base 384 0 ngk)
+          (if (cond
+                ((fx= ngk 2) (and (fx= (i32-vec-ref m base) (i32-vec-ref m 384))
+                                  (fx= (i32-vec-ref m (fx+ base 1)) (i32-vec-ref m 385))))
+                ((fx= ngk 1) (fx= (i32-vec-ref m base) (i32-vec-ref m 384)))
+                (t (gkeys-eq? m base 384 0 ngk)))
             (fx- 0 ent)
             (ght-probe m gdata stride ngk ght mask (fxand (fx+ slot 1) mask)))))))
 
@@ -519,8 +528,10 @@
             (p (fx+ base (fxshl ai 1))))
         (cond
           ((fx= k 1)
-           (let ((nv (fx+ (load-i64 m p) 1)))
-             (update-group-aggs! (store-i64 m p nv) base (fx+ ai 1) nagg akinds asrcs vt)))
+           (let* ((lo (i32-vec-ref m p))
+                  ((m1 !i32-vec)
+                   (if (fx< lo 1073741823) (i32-vec-set m p (fx+ lo 1)) (let ((nv (fx+ (load-i64 m p) 1))) (store-i64 m p nv)))))
+             (update-group-aggs! m1 base (fx+ ai 1) nagg akinds asrcs vt)))
           ((fx= k 2)
            (let ((id (env-src m (i32-vec-ref asrcs ai))))
              (if (not (fx= (atom-kind vt id) 0))
@@ -988,6 +999,14 @@
   ;; Verifies every atom ID in an i32-vec lies in [0, nvals).
   (def- check-fact-ids ((v i32-vec) (i i64) (n i64) (nvals i64)) -> bool
     (cond
+      ((and (fx= i 0) (fx= n 2))
+       (let ((a (i32-vec-ref v 0)) (b (i32-vec-ref v 1)))
+         (and (fx>= a 0) (fx< a nvals) (fx>= b 0) (fx< b nvals))))
+      ((and (fx= i 0) (fx= n 3))
+       (let ((a (i32-vec-ref v 0)) (b (i32-vec-ref v 1)) (c (i32-vec-ref v 2)))
+         (and (fx>= a 0) (fx< a nvals) (fx>= b 0) (fx< b nvals) (fx>= c 0) (fx< c nvals))))
+      ((and (fx= i 0) (fx= n 1))
+       (let ((a (i32-vec-ref v 0))) (and (fx>= a 0) (fx< a nvals))))
       ((fx>= i n) t)
       (t (let ((id (i32-vec-ref v i)))
            (if (or (fx< id 0) (fx>= id nvals)) nil (check-fact-ids v (fx+ i 1) n nvals))))))
