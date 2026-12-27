@@ -1,0 +1,81 @@
+;;; tests/crypto/constant_time/ct_kem_specs.aln -- Constant-time probes for the ML-KEM loops over secret coefficients
+;;;
+;;; lib/crypto_mlkem_ntt.aln works on secret polynomials in key generation, encryption (also the re-encryption inside
+;;; decapsulation) and decryption. Each probe here runs one of these loops, with the public parameters the library uses, on
+;;; polynomials made from a secret string: compression of the ciphertext, ByteEncode of the ciphertext and of the secret
+;;; key, ByteDecode of the message and of the secret key, and the scalar and built-in products with 2 to 4 secret vectors.
+;;; Controls with one leak each must fail.
+;;; The probes are a program of their own. The checker joins all callers of a function, and next to whole-encryption
+;;; callers, whose lengths it cannot prove public, it would report these loops too.
+;;; Not covered, because the static check cannot follow them yet: the noise sampler, `add-at`, `tomont-add-freeze-at`,
+;;; ML-KEM-1024 decryption (its bit-by-bit ByteDecode) and whole encryption. ct_trace_test.aln compares execution traces of
+;;; whole decapsulation for all three sizes and of ML-KEM-768 encapsulation instead.
+;;; Imported by ct_taint_test.aln. Uses builtins only, so it passes --strict-types.
+
+(module ct_kem_specs
+  (export kem-exports kem-probes kem-pass-specs kem-calls kem-mutants kem-findings)
+
+  ;; One probe: the body of `(def <name>-probe ((s str)) -> i64 ...)` in the module scope of crypto_mlkem_ntt.
+  (struct Probe (name str) (body str))
+
+  ;; Coefficient 3 of a compression of the sum of two secret polynomials to d bits.
+  (def- compress ((d str)) -> Probe
+    (make-probe (cat "afc" d) (cat "(i64-vec-ref (add-freeze-compress-at (kpoly s) 0 (kpoly s) 0 256 " d ") 3)")))
+
+  ;; Byte 3 of a secret polynomial encoded with d bits a coefficient.
+  (def- encode ((d str)) -> Probe
+    (make-probe (cat "enc" d) (cat "(byte (byte-encode (kpoly s) 0 256 " d ") 3)")))
+
+  ;; Coefficient 3 of the inner product of k secret polynomials with k others.
+  (def- product ((k str)) -> Probe
+    (make-probe (cat "bm" k) (cat "(i64-vec-ref (basemul-acc-at (i64-vec-make 256 0) 0 (kpolys s) 0 256 (kpolys s) 0 " k ") 3)")))
+
+  ;; All probes. The bit counts are du and dv of the three parameter sets, 12 for keys and 1 for the message.
+  (def- probes () -> (list Probe)
+    (list (compress "4") (compress "5") (compress "10") (compress "11")
+          (make-probe "sfc1" "(i64-vec-ref (sub-freeze-compress-at (kpoly s) 0 (kpoly s) 0 256 1) 3)")
+          (encode "1") (encode "4") (encode "5") (encode "10") (encode "11") (encode "12")
+          (make-probe "msg" "(i64-vec-ref (decompress-at (byte-decode s 0 256 1 (i64-vec-make 256 0) 0) 0 256 1) 3)")
+          (make-probe "dec12" "(i64-vec-ref (byte-decode s 0 256 12 (i64-vec-make 256 0) 0) 3)")
+          (product "2") (product "3") (product "4")))
+
+  ;; Concatenate f over ps, separated by sep.
+  (def- over ((f (fn (Probe) str)) (sep str) (ps (list Probe))) -> str
+    (if (null ps) "" (cat (funcall f (car ps)) (if (null (cdr ps)) "" sep) (over f sep (cdr ps)))))
+
+  ;; Names the probes add to the export list of crypto_mlkem_ntt.
+  (def kem-exports () -> str
+    (over (lambda ((p Probe)) -> str (cat (probe-name p) "-probe")) " " (probes)))
+
+  ;; Probe definitions for the module scope of crypto_mlkem_ntt. `kpoly` and `kpolys` fill one and four polynomials with
+  ;; coefficients in -3000..3375 from the secret; the masks show the checker that the public index is in range.
+  (def kem-probes () -> str
+    (cat "  (def- kfill ((v !i64-vec) (s str) (i i64)) -> !i64-vec\n"
+         "    (if (fx>= i 256) v (kfill (put v (fxand i 255) (fx- (fx* 25 (byte s (fxand i 31))) 3000)) s (fx+ i 1))))\n"
+         "  (def- kfill4 ((v !i64-vec) (s str) (i i64)) -> !i64-vec\n"
+         "    (if (fx>= i 1024) v (kfill4 (put v (fxand i 1023) (fx- (fx* 25 (byte s (fxand i 31))) 3000)) s (fx+ i 1))))\n"
+         "  (def- kpoly ((s str)) -> !i64-vec (kfill (i64-vec-make 256 0) s 0))\n"
+         "  (def- kpolys ((s str)) -> !i64-vec (kfill4 (i64-vec-make 1024 0) s 0))\n"
+         (over (lambda ((p Probe)) -> str (cat "  (def " (probe-name p) "-probe ((s str)) -> i64\n    " (probe-body p) ")\n")) "" (probes))))
+
+  ;; Every probe with a secret string must PASS.
+  (def kem-pass-specs () -> (list str)
+    (specs (probes)))
+  (def- specs ((ps (list Probe))) -> (list str)
+    (if (null ps) nil (cons (cat "crypto_mlkem_ntt/" (probe-name (car ps)) "-probe:0s") (specs (cdr ps)))))
+
+  ;; Driver forms that keep the probes reachable (n = alias of crypto_mlkem_ntt, s = a string of 384 bytes).
+  (def kem-calls () -> str
+    (over (lambda ((p Probe)) -> str (cat "(print (n/" (probe-name p) "-probe s))")) " " (probes)))
+
+  ;; Mutants of crypto_mlkem_ntt: (module name, anchor, replacement). A secret store index in the compression, a secret
+  ;; load index in the product and an exit on a secret coefficient in ByteEncode_10.
+  (def kem-mutants () -> (list (list str))
+    (list (list "mut1_mlkem_ntt" "(afc-loop (put dst o c)" "(afc-loop (put dst (fxxor o (fxand c 1)) c)")
+          (list "mut2_mlkem_ntt" "(b21 (i64-vec-ref b (fx+ ib2 1)))" "(b21 (i64-vec-ref b (fxand (fxxor ib2 (fxand a20 255)) 1023)))")
+          (list "mut3_mlkem_ntt" "(enc-d10 sb v (fx+ i 4) end)" "(if (fx= c0 0) sb (enc-d10 sb v (fx+ i 4) end))")))
+
+  ;; The mutants must FAIL for their leak.
+  (def kem-findings () -> (list (list str))
+    (list (list "mut1_mlkem_ntt/afc10-probe:0s" "secret index") (list "mut2_mlkem_ntt/bm3-probe:0s" "secret index")
+          (list "mut3_mlkem_ntt/enc10-probe:0s" "secret branch"))))
