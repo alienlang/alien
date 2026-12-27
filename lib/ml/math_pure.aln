@@ -15,7 +15,7 @@
 ;;; (activation-apply) and a length-preserving (f64-vec N) map (activation-apply-n).
 
 (module ml.math_pure
-  (export exp2 exp log2 log sin cos with-oct0-sincos-m with-sincos-fast-m with-sincos-m with-sincos-split-m
+  (export exp2 exp log2 log sin cos twoopi-tab with-oct0-sincos-m with-sincos-fast-m with-sincos-m with-sincos-split-m
           tanh rsqrt pow erf sigmoid silu softmax-row-f32v softmax-inplace-f32v softmax-inplace-off-f32v
           exp-chunk-w log-chunk-w
           silu-f32v-into silu-f64v-into unary-f32v-into unary-f64v-into gelu-exact gelu-tanh
