@@ -567,6 +567,15 @@
                           "if (Number(e.adm_seal_is_sealed_manifest(p, 65536n)) !== 1) process.exit(7);\n"
                           "mem[p + 18] = 0;\n"
                           "if (Number(e.adm_seal_is_sealed_manifest(p, 65536n)) !== 0) process.exit(8);\n"
+                          ;; An uncaught error must end the call with a trap. An `unwind-protect` that got into this
+                          ;; --wasm-no-eh module would turn it into the return value 0. The last call spoils the instance.
+                          "const wild = 0xffff0000;\n"
+                          "for (const f of [() => e.adm_seal_is_sealed_manifest(wild, 65536n),\n"
+                          "                 () => e.adm_seal_keyring_open(wild, 32n, wild, 32n, 42n, wild, 32n)]) {\n"
+                          "  let end = 'returned';\n"
+                          "  try { end = 'returned ' + f(); } catch (x) { if (x instanceof WebAssembly.RuntimeError) end = 'trap'; }\n"
+                          "  if (end !== 'trap') { console.error('uncaught error did not trap: ' + end); process.exit(9); }\n"
+                          "}\n"
                           "console.log('wasm_bytes=' + bytes.length);\n"))
                  (_w (write-file mjs js))
                  (r-run (sh/exec-cmd (list node mjs wasm) nil)))
@@ -705,7 +714,7 @@
       (lambda ((k sl/SealKey)) -> bool
         (let ((live (secret-slot-live-p (sl/sealkey-id k))) (r ((sl/sealbackend-wipe! be) k)))
           (if live (plant-stranger (sl/sealkey-id k) nil) r)))
-      (sl/sealbackend-live-p be) (sl/sealbackend-finally be))))
+      (sl/sealbackend-live-p be) (sl/sealbackend-new-ring be))))
 
 ;; Live SecretSlots of n bytes created between the marker slots lo and hi.
 (def- live-of-len ((gen i64) (hi-gen i64) (idx i64) (n i64) (acc i64)) -> i64

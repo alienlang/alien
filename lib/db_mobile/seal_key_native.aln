@@ -4,7 +4,6 @@
 (module db_mobile.seal_key_native
   (export seal-backend-native)
 
-  (import result :as res)
   (import db_mobile.seal :as sl)
 
   ;; Empty closure used for native SealKey handles (key bytes live strictly in SecretSlot).
@@ -49,12 +48,7 @@
     (let ((id (sl/sealkey-id k)))
       (if (fx> id 0) (secret-slot-wipe! id) nil)))
 
-  ;; Run cleanup after body, also when body raises because no SecretSlot is left.
-  (def- native-finally ((body (fn () (res/Result sl/SealKeyRing sl/SealErr))) (cleanup (fn () bool)))
-    -> (res/Result sl/SealKeyRing sl/SealErr)
-    (unwind-protect (body) (cleanup)))
-
   ;; Construct the native SecretSlot-backed SealBackend vtable.
   (def seal-backend-native () -> sl/SealBackend
     (sl/make-sealbackend native-from-bytes native-hkdf-expand-32 native-aead-seal native-aead-open
-                         native-ct-eq native-wipe! native-live-p native-finally)))
+                         native-ct-eq native-wipe! native-live-p sl/new-ring-guarded)))
