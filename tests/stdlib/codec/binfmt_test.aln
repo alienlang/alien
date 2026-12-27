@@ -1217,6 +1217,20 @@
                               (equal (pe/peaddrentry-name (at es 1)) "alpha_fn")))))
               "pe64 addr index retains both aliased export names"))))))
 
+;; Verifies that a sized STT_TLS symbol never answers a virtual-address lookup. GNU readelf prints the
+;; motivating gcc PIE symbol as "0000000000000010 16000 TLS GLOBAL DEFAULT 20 tls_big" beside text at
+;; 0x1000, and addr2line prints "??" for 0x1800; the TLS value is an offset inside the TLS segment.
+(def- test-elf-tls-lookup ((fails (list str))) -> (list str)
+  (let ((idx (elf/elf-build-sym-index
+               (vec (elf/make-elfsym 1 1 "tls_big" 22 1 6 0 20 nil 16 16000)
+                    (elf/make-elfsym 2 9 "target_fn" 18 1 2 0 14 nil 4421 30)))))
+    (->> fails
+      (chk (r/none-p (elf/elf-addr-index-lookup idx 6144)) "elf TLS offset does not cover 0x1800")
+      (chk (r/none-p (elf/elf-addr-index-lookup idx 16)) "elf TLS symbol is not at virtual address 0x10")
+      (chk (match (elf/elf-addr-index-lookup idx 4450)
+             ((r/Some pr) (and (equal (elf/elfsym-name (car pr)) "target_fn") (= (cdr pr) 29)))
+             (_ nil)) "elf text lookup still finds the last byte of target_fn"))))
+
 ;; Entry point running all pure unit tests.
 (def main () -> str
   (let* ((f0 nil)
@@ -1229,7 +1243,8 @@
          (f7 (test-regressions f6))
          (f8 (test-dwarf-o1-stack f7))
          (f9 (test-dwarf5-v5-forms f8))
-         (f10 (test-pe-aliased-exports f9)))
-    (if (null f10)
+         (f10 (test-pe-aliased-exports f9))
+         (f11 (test-elf-tls-lookup f10)))
+    (if (null f11)
       "ALL_TESTS_PASSED"
-      (cat "FAIL: " (string-join (reverse f10) "; ")))))
+      (cat "FAIL: " (string-join (reverse f11) "; ")))))
