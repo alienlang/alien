@@ -42,6 +42,7 @@
     (height i64)
     (channels i64)
     (bit-depth i64)
+    ;; GIF: not determined; false there does not mean "not interlaced".
     (interlaced bool)
     (progressive bool)
     (orientation i64))
@@ -195,8 +196,26 @@
 
   ;; Header-only media-probe across PNG, JPEG, WebP, GIF, and BMP
 
-  ;; Scans PNG pre-IDAT chunks (header-only probe; full post-IDAT validation runs in png-scan-chunks).
-  (def- probe-png-chunks ((data str) (n i64) (pos i64) (ct i64) (has-trns bool) (ori i64)
+  ;; Orientation 1..8 of a PNG eXIf payload, or -1 when absent or invalid (the first eXIf still wins).
+  (def- png-exif-ori ((data str) (off i64) (clen i64)) -> i64
+    (match (mex/exif-parse-tiff-orientation-opt data off clen)
+      ((res/Ok o) (if (fx> o 0) o -1))
+      ((res/Err _) -1)))
+
+  ;; Finds the first eXIf after the first IDAT by chunk lengths alone, as exif-png-orientation does; 0 when none.
+  ;; A broken chunk, the chunk cap, or spent work also yields 0: this walk never turns a readable header into an error.
+  (def- probe-png-late-exif ((data str) (n i64) (pos i64) (chunks i64) (rw i64)) -> i64
+    (if (or (fx>= chunks 65536) (fx< rw 12) (fx> (fx+ pos 12) n))
+      0
+      (let* ((clen (be32 data pos)) (tag (be32 data (fx+ pos 4)))
+             (off (fx+ pos 8)) (nxt (fx+ (fx+ off clen) 4)))
+        (cond
+          ((or (fx< clen 0) (fx> clen 2147483647) (fx> nxt n) (fx= tag 1229278788)) 0)
+          ((fx= tag 1700284774) (png-exif-ori data off clen))
+          (t (probe-png-late-exif data n nxt (fx+ chunks 1) (fx- rw 12)))))))
+
+  ;; Scans PNG pre-IDAT chunks; with late, looks for a later eXIf if none was seen (png-scan-chunks validates fully).
+  (def- probe-png-chunks ((data str) (n i64) (late bool) (pos i64) (ct i64) (has-trns bool) (ori i64)
                           (chunks i64) (rw i64)) -> (res/Result (pair bool i64) str)
     (cond
       ((fx>= pos n) (res/Ok (cons has-trns ori)))
@@ -209,20 +228,20 @@
              ((or (fx< clen 0) (fx> clen 2147483647) (fx> nxt n)) (err-r "tile: truncated PNG chunk"))
              ((not (png-chunk-type-ok? data (fx+ pos 4))) (err-r "tile: invalid PNG chunk type"))
              ((fx= tag 1229472850) (err-r "tile: duplicate PNG IHDR chunk"))
-             ((or (fx= tag 1229209940) (fx= tag 1229278788)) (res/Ok (cons has-trns ori)))
+             ((fx= tag 1229278788) (res/Ok (cons has-trns ori)))
+             ((fx= tag 1229209940)
+              (res/Ok (cons has-trns (if (and late (fx= ori 0)) (probe-png-late-exif data n nxt (fx+ chunks 1) (fx- rw 12)) ori))))
              ((fx= tag 1951551059)
-              (probe-png-chunks data n nxt ct (or has-trns (if (fx= ct 3) (fx> clen 0) t)) ori (fx+ chunks 1) (fx- rw 12)))
+              (probe-png-chunks data n late nxt ct (or has-trns (if (fx= ct 3) (fx> clen 0) t)) ori (fx+ chunks 1) (fx- rw 12)))
              ((and (fx= tag 1700284774) (fx= ori 0))
-              (let ((o1 (match (mex/exif-parse-tiff-orientation-opt data off clen)
-                          ((res/Ok o) (if (fx> o 0) o -1))
-                          ((res/Err _) -1))))
-                (probe-png-chunks data n nxt ct has-trns o1 (fx+ chunks 1) (fx- rw 12))))
+              (probe-png-chunks data n late nxt ct has-trns (png-exif-ori data off clen) (fx+ chunks 1) (fx- rw 12)))
              ((and (fx= (fxand (fxshr tag 24) 32) 0) (not (fx= tag 1347179589)))
               (err-r "tile: unknown critical PNG chunk"))
-             (t (probe-png-chunks data n nxt ct has-trns ori (fx+ chunks 1) (fx- rw 12))))))))
+             (t (probe-png-chunks data n late nxt ct has-trns ori (fx+ chunks 1) (fx- rw 12))))))))
 
-  ;; Probes PNG header (IHDR + pre-IDAT tRNS/eXIf) returning pinned (channels, bit-depth) descriptor.
-  (def- probe-png ((data str) (n i64) (lim TileLimits)) -> (res/Result MediaProbe str)
+  ;; Probes PNG header (IHDR + pre-IDAT tRNS + first eXIf, before IEND with late, else before IDAT) returning pinned
+  ;; (channels, bit-depth) descriptor.
+  (def- probe-png ((data str) (n i64) (lim TileLimits) (late bool)) -> (res/Result MediaProbe str)
     (if (or (fx< n 33) (not (fx= (be32 data 12) 1229472850)) (not (fx= (be32 data 8) 13)))
       (err-r "tile: invalid PNG IHDR header")
       (let ((w (be32 data 16)) (h (be32 data 20)) (bd (byte data 24))
@@ -231,7 +250,7 @@
           ((not (dims-in-lim? w h lim)) (err-r "tile: PNG dimensions out of bounds"))
           ((or (not (png-valid-ct-bd? ct bd)) (not (fx= cm 0)) (not (fx= fm 0)) (not (or (fx= im 0) (fx= im 1))))
            (err-r "tile: invalid PNG IHDR parameters"))
-          (t (let ((cr (probe-png-chunks data n 33 ct nil 0 1 (tilelimits-max-work lim))))
+          (t (let ((cr (probe-png-chunks data n late 33 ct nil 0 1 (tilelimits-max-work lim))))
                (if (res/err-p cr) (re-err cr)
                  (let* ((pr (ok-get cr)) (tr (car pr)) (ori (if (fx> (cdr pr) 0) (cdr pr) 1))
                         (ch (cond ((fx= ct 0) (if tr 2 1)) ((or (fx= ct 2) (fx= ct 3)) (if tr 4 3))
@@ -407,7 +426,7 @@
       (if (res/err-p cr) (re-err cr)
         (let ((n (ok-get cr)))
           (cond
-            ((png-sig? data) (probe-png data n lim))
+            ((png-sig? data) (probe-png data n lim t))
             ((jpeg-sig? data)
              (if (fx< n 4)
                (err-r "tile: truncated JPEG header")
@@ -1565,17 +1584,19 @@
                          (thumb-jpeg-finish lay (car pr) ew eh out-ch dec-out ori auto-orient tw th lim (cdr pr)))))))))))))
 
   ;; PNG thumbnail route: composed admission via live media_decode_core/png-admit-budget-with + orient + ResizeBilinear.
+  ;; The orientation comes from the eXIf that the admission walk passed, so a late eXIf needs no second, uncharged walk.
   (def- thumb-png ((data str) (n i64) (max-w i64) (max-h i64) (auto-orient bool)
                    (lim TileLimits)) -> (res/Result ThumbResult str)
-    (let ((prbr (probe-png data n lim)))
+    (let ((prbr (probe-png data n lim nil)))
       (if (res/err-p prbr) (re-err prbr)
-        (let* ((prb (ok-get prbr)) (w (mediaprobe-width prb)) (h (mediaprobe-height prb)) (ori (mediaprobe-orientation prb))
+        (let* ((prb (ok-get prbr)) (w (mediaprobe-width prb)) (h (mediaprobe-height prb))
                (mwb (tilelimits-max-working-bytes lim)) (mwrk (tilelimits-max-work lim))
                (flim-full (mf/frame-limits (tilelimits-max-img-w lim) (tilelimits-max-img-h lim) 67108864 67108864))
                (mlim (mdc/media-limits (tilelimits-max-input-bytes lim) flim-full (mf/pipeline-limits mwb mwrk)))
                (br (mdc/png-admit-budget-with data mlim 16 nil)))
           (if (res/err-p br) (re-err br)
-            (let* ((bud (ok-get br)) (ch (mdc/pngbudget-norm-ch bud))
+            (let* ((bud (ok-get br)) (ch (mdc/pngbudget-norm-ch bud)) (ep (mdc/pngbudget-exif-pos bud))
+                   (ori (if (fx> ep 0) (imax 1 (png-exif-ori data (fx+ ep 8) (be32 data ep))) 1))
                    (swap (and auto-orient (fx>= ori 5) (fx<= ori 8)))
                    (dw (if swap h w)) (dh (if swap w h))
                    (tw (jtg/jpeg-thumb-fit-w dw dh max-w max-h)) (th (jtg/jpeg-thumb-fit-h dw dh max-w max-h))

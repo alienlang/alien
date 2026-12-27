@@ -11,7 +11,7 @@
           PngBudget pngbudget-p
           pngbudget-width pngbudget-height pngbudget-out-ch pngbudget-out-depth pngbudget-norm-ch
           pngbudget-expected-bytes pngbudget-tot-idat pngbudget-working-bytes pngbudget-work
-          pngbudget-preflight-work pngbudget-rem-work
+          pngbudget-preflight-work pngbudget-rem-work pngbudget-exif-pos
           sniff-format png-admit-budget png-admit-budget-with decode-png-to-frame
           decode-image decode-image-raster-limits-only-opts decode-image-raster-limits-only)
 
@@ -60,7 +60,8 @@
                       (mf/pipeline-limits 67108864 4294967296)
                       (ic/codeclimits-max-frames (ic/codec-default-limits))))
 
-  ;; Conservative PNG admission accounting summary returned by png-admit-budget.
+  ;; Conservative PNG admission accounting summary returned by png-admit-budget; exif-pos is the offset of the first eXIf
+  ;; chunk within the 65,536 chunks exif-png-orientation reads, or 0.
   (struct PngBudget
     (width i64)
     (height i64)
@@ -72,7 +73,8 @@
     (working-bytes i64)
     (work i64)
     (preflight-work i64)
-    (rem-work i64))
+    (rem-work i64)
+    (exif-pos i64))
 
   ;; Non-inlined Result Err builder for PngBudget admission (prevents -Os inlining & ret-sroa bloat).
   (def- err-pbud ((msg str)) -> (res/Result PngBudget str)
@@ -179,9 +181,10 @@
         (if (fx> b-join-pk b-inf-pk) b-join-pk b-inf-pk))
       (bsum4 (mf/sat-bytes-mul 2 (mf/cap-align (fxshl ne-idat-cnt 3))) b-pages 131072 0)))
 
-  ;; Computes conservative PNG working-bytes and work totals after zero-alloc chunk preflight (8 packed params).
+  ;; Computes conservative PNG working-bytes and work totals after zero-alloc chunk preflight (9 packed params).
   (def- finalize-png-budget ((flim mf/FrameLimits) (dlen-plte i64) (p-ihdr i64)
-                             (p-icnt i64) (exp-s i64) (tot-idat i64) (w-pf i64) (rem-work i64)) -> (res/Result PngBudget str)
+                             (p-icnt i64) (exp-s i64) (tot-idat i64) (w-pf i64) (rem-work i64)
+                             (exif-pos i64)) -> (res/Result PngBudget str)
     (let* ((dlen (fxand dlen-plte 34359738367))
            (plte-n (fxshr dlen-plte 35))
            (w (fxand p-ihdr 2097151))
@@ -244,11 +247,13 @@
                               (mf/sat-work-mul 24 exp-s)
                               (mf/sat-work-mul 16 (mf/sat-work-mul (mf/sat-work-mul w h) out-ch)) 0)))
            (res/Ok (make-PngBudget w h out-ch out-depth norm-ch exp-s tot-idat
-                                   b-png w-png w-pf rem-work)))))))
+                                   b-png w-png w-pf rem-work exif-pos)))))))
 
   ;; Debits 32 work units per PNG chunk and reads its four-byte type once after the header bounds check.
+  ;; exif packs the offset of the first eXIf (low 35 bits) and the number of chunks seen, which stops at 65,536.
   (def- walk-png-chunks ((data str) (flim mf/FrameLimits) (pos-plte i64) (p-ihdr i64)
-                         (p-icnt i64) (exp-s i64) (tot-idat i64) (w-pf i64) (rem i64)) -> (res/Result PngBudget str)
+                         (p-icnt i64) (exp-s i64) (tot-idat i64) (w-pf i64) (rem i64)
+                         (exif i64)) -> (res/Result PngBudget str)
     (let ((dlen (len data))
           (pos (fxand pos-plte 34359738367))
           (plte-hi (fxand pos-plte -34359738368)))
@@ -259,6 +264,7 @@
         (t
          (let* ((rem1 (fx- rem 32))
                 (wpf1 (fx+ w-pf 32))
+                (ex1 (if (fx< exif 2251799813685248) (fx+ exif 34359738368) exif))
                 (clen (u32be data pos))
                 (ctype (bytes-u32-at data (fx+ pos 4)))
                 (dpos (fx+ pos 8))
@@ -290,31 +296,34 @@
                                                      (fxor (fxshl ibd 45)
                                                            (fxor (fxshl iim 50)
                                                                  (fxor 2251799813685248 enf-bit))))))))
-                       (walk-png-chunks data flim next nihdr 0 es 0 wpf1 rem1)))))))
+                       (walk-png-chunks data flim next nihdr 0 es 0 wpf1 rem1 ex1)))))))
              ((fx= ctype 1380206665) (png-walk-err 8)) ; IHDR
              ((fx= ctype 1163152464) ; PLTE
               (if (or (fx< clen 3) (fx> clen 768) (not (fx= (fxmod clen 3) 0)))
                 (png-walk-err 9)
-                (walk-png-chunks data flim (fxor next (fxshl (fx/ clen 3) 35)) p-ihdr p-icnt exp-s tot-idat wpf1 rem1)))
+                (walk-png-chunks data flim (fxor next (fxshl (fx/ clen 3) 35)) p-ihdr p-icnt exp-s tot-idat wpf1 rem1 ex1)))
              ((fx= ctype 1397641844) ; tRNS
               (let* ((ct (fxand (fxshr p-ihdr 42) 7))
                      (eff-trns (or (fx= ct 0) (fx= ct 2) (and (fx= ct 3) (fx> clen 0))))
                      (nihdr (if eff-trns (fxor p-ihdr 4503599627370496) p-ihdr)))
-                (walk-png-chunks data flim (fxor next plte-hi) nihdr p-icnt exp-s tot-idat wpf1 rem1)))
+                (walk-png-chunks data flim (fxor next plte-hi) nihdr p-icnt exp-s tot-idat wpf1 rem1 ex1)))
              ((fx= ctype 1413563465) ; IDAT
               (let* ((ic1 (fx+ (fxand p-icnt 1073741823) 1))
                      (ne0 (fxshr p-icnt 30))
                      (ne1 (if (fx> clen 0) (fx+ ne0 1) ne0)))
                 (walk-png-chunks data flim (fxor next plte-hi) p-ihdr
-                                 (fxor ic1 (fxshl ne1 30)) exp-s (fx+ tot-idat clen) wpf1 rem1)))
+                                 (fxor ic1 (fxshl ne1 30)) exp-s (fx+ tot-idat clen) wpf1 rem1 ex1)))
              ((fx= ctype 1145980233) ; IEND
               (cond
                 ((not (fx= clen 0)) (png-walk-err 10))
                 ((not (fx= next dlen)) (png-walk-err 11))
                 ((fx= (fxand p-icnt 1073741823) 0) (png-walk-err 12))
                 ((fx= (fxshr p-icnt 30) 0) (png-walk-err 13))
-                (t (finalize-png-budget flim (fxor dlen plte-hi) p-ihdr p-icnt exp-s tot-idat wpf1 rem1))))
-             (t (walk-png-chunks data flim (fxor next plte-hi) p-ihdr p-icnt exp-s tot-idat wpf1 rem1))))))))
+                (t (finalize-png-budget flim (fxor dlen plte-hi) p-ihdr p-icnt exp-s tot-idat wpf1 rem1
+                                        (fxand exif 34359738367)))))
+             ((and (fx< exif 2251799813685248) (fx= (fxand exif 34359738367) 0) (fx= ctype 1716082789)) ; eXIf
+              (walk-png-chunks data flim (fxor next plte-hi) p-ihdr p-icnt exp-s tot-idat wpf1 rem1 (fxor ex1 pos)))
+             (t (walk-png-chunks data flim (fxor next plte-hi) p-ihdr p-icnt exp-s tot-idat wpf1 rem1 ex1))))))))
 
   ;; Shared PNG admission entry used by png-admit-budget, decode-image, and thumbnail.
   (def png-admit-budget-with ((data str) (mlim MediaLimits) (prior-work i64)
@@ -331,7 +340,7 @@
       (if (fx> (len err) 0)
         (err-pbud err)
         (walk-png-chunks data (medialimits-flim mlim) 8 (if enforce-flim? 9007199254740992 0)
-                         0 0 0 (mf/sat-work-add prior-work 8) (fx- rem0 8)))))
+                         0 0 0 (mf/sat-work-add prior-work 8) (fx- rem0 8) 0))))
 
   ;; Standalone conservative PNG admission bound (zero heap allocations during preflight).
   (def png-admit-budget ((data str) (mlim MediaLimits)) -> (res/Result PngBudget str)
