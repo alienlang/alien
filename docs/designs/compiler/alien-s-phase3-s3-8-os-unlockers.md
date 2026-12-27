@@ -704,6 +704,9 @@ leaves on its context-switch path.
 - The buffer holds 528 bytes and must be 16-byte aligned. Registers use `STP` and `LDP` of `q` pairs.
 - Restore traps if a reserved `FPCR` bit is set.
 - The leaf needs `(attrs fpu-state-transfer)`, and `CPACR_EL1` must allow FP access.
+- **Calling convention:** a restoring leaf overwrites `d8` to `d15`, which AAPCS64 callers keep live. In-module callers
+  save them. Its leaf-signature hash names the convention, so an ordinary `extern-leaf` import in another module does not
+  link, and the C header declares the leaf as data. Callers of a leaf that only saves pay nothing.
 
 ### 6.3 Control Words Alone
 
@@ -974,11 +977,23 @@ the existing worklist analyses.
 **State transfer and conversions (S3-8d, S3-8e)**
 
 - **D1, single writer:** each profile word has one store, inside the probe, fed by `CPUID`, `XGETBV`, or the probe's
-  own `FXSAVE64` buffer.
+  own `FXSAVE64` buffer. A store to a profile word in unreachable code is rejected. The probe also zeroes the
+  `MXCSR_MASK` field before `FXSAVE64`; the verifier trusts the compiler for that, because every x86-64 CPU writes the
+  field.
 - **D2, guarded transfer:** the length, alignment, mask, and reserved-bit checks control every save and restore (with
   hosted `fp-env-leave!` using either user-mode stack `FXSAVE64` `MXCSR_MASK` with `0x0000FFBF` zero-mask fallback or
   conservative static `0x0000FFBF` with `FXSAVE64` fallback whenever DAZ bit 6 is set, never static `0x0000FFFF`, and
-  AArch64 preserving non-clear `FPCR` bits).
+  AArch64 preserving non-clear `FPCR` bits), and every state word and `q`-pair access is bound to the guarded buffer
+  at its exact offset and width.
+  - One dataflow over symbolic values checks both architectures. A fact belongs to a value, not to a register, so copies,
+    spills, joins, and loops keep it, and overwriting a register or slot cannot leave a stale one.
+  - Any instruction that writes the stack pointer in a way the analysis does not model drops every fact about the stack.
+  - Buffers may be parameters, static rows, local buffers, or slices of them with constant or checked offsets.
+  - An AArch64 transfer that has started must move all 16 `q` pairs, `FPSR`, and `FPCR` on every path to a return.
+- **D3, constant-time boundary (fail closed):** Level B constant-time verification (`--ct-check`) intentionally fails
+  closed on FPU state transfer and FP-control instructions (`stmxcsr`, `ldmxcsr`, `fxsave64`, `xsave64`, and AArch64
+  FPCR/FPSR `mrs`/`msr`), rather than propagating hidden FP status/control taint. Constant-time cryptographic kernels
+  do not use these forms.
 - **E1, ISA tags:** `vcvttps2dq-yy` and `vpackssdw-xxx` appear only in leaves whose declared tags include `avx2`.
 
 **Trusted and not proven:** descriptor-table contents, model-specific register setup, interrupt-stack assignment (TSS

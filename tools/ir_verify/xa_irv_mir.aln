@@ -447,6 +447,11 @@
   (let ((b (if (pairp bopts) (car bopts) bopts)))
     (and (fixnump b) (not (fx= (fxand b 2) 0)))))
 
+;; True when x86-64 bounds-option value `bopts` enables `--allow-fp-simd`.
+(def- xav-bopts-fp-p (bopts) -> bool
+  (let ((b (if (pairp bopts) (car bopts) bopts)))
+    (and (fixnump b) (not (fx= (fxand b 16) 0)))))
+
 ;; Validate D4a privileged & entropy x86-64 MIR opcodes `227..237` (rejecting privileged ops under `--strict-unpriv`
 ;; unless `--allow-priv-isa` is also active).
 (def- xav-amir-check-d4a-isa (ins (fn-name str) (idx i64) (strict-p bool) (allow-priv bool) (op i64) (alen i64)) -> (? str)
@@ -525,8 +530,8 @@
     (cat fn-name "@" (str idx) ": MIR instruction is not a list")
     (let ((op (car ins))
           (alen (xav-list-len ins)))
-      (if (or (not (numberp op)) (< op 0) (> op 454) (fx= op 149) (fx= op 182))
-        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..454: " (str op))
+      (if (or (not (fixnump op)) (< op 0) (> op 477) (and (> op 454) (< op 476)) (fx= op 149) (fx= op 182))
+        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..454, 476..477: " (str op))
         (case op
           ((0 5 6 7 8 9 15 16 17 47 180 420)
            (xav-amir-check-inst-lbl-wrap ins fn-name idx local-lbls fn-entries code-lbls strict-p (if (pairp bopts) (cdr bopts) nil) op alen all-insts))
@@ -567,8 +572,8 @@
           (53 (or (xav-amir-op53-err fn-name idx strict-p bopts) (xav-check-inst-bounds ins fn-name idx local-lbls fn-entries)))
           ((227 228 229 230 231 232 233 234 235 236 237)
            (xav-amir-check-d4a-isa ins fn-name idx strict-p (xav-bopts-priv-p bopts) op alen))
-          ((421 422 423 424 425 426 427 428 429 430 431 432 433 434 435 436 437 438 439)
-           (xav-amir-check-p3-isa ins fn-name idx strict-p (xav-bopts-priv-p bopts) op alen))
+          ((421 422 423 424 425 426 427 428 429 430 431 432 433 434 435 436 437 438 439 476 477)
+           (xav-amir-check-p3-isa-fp ins fn-name idx strict-p (xav-bopts-priv-p bopts) (xav-bopts-fp-p bopts) op alen))
           ((279 280 281 282 283 284 285 286 287 288) (xav-amir-check-alu32 ins fn-name idx op alen))
           (else (xav-check-inst-bounds ins fn-name idx local-lbls fn-entries)))))))
 
@@ -1319,7 +1324,7 @@
                               (or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60) (fx= op 426) (fx= op 427)))
                        (fx+ idx 1)
                        blk-start)))
-       (if (or (not (numberp op)) (< op 0) (> op 454) (fx= op 149) (fx= op 182))
+       (if (or (not (fixnump op)) (< op 0) (> op 477) (and (> op 454) (< op 476)) (fx= op 149) (fx= op 182))
          (values nil 0)
          (bind (rmask wmask _xrm _xwm) (xav-amir-rw-masks ins)
            (bind (d1 tk1)

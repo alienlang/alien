@@ -141,6 +141,19 @@
          (xa-be-x64-emit '(1 2 11))
          (xa-be-x64-emit '(35 2 32))
          (xa-be-x64-emit (list op 1)))))
+    ((equal kind "x64-fp-env-enter")
+     (let* ((lp (xa-be-x64-new-lbl ".Lfpe" st))
+            (lbl (car lp)))
+       (->> (cdr lp)
+         (xa-be-x64-load-op-gpr (nth 0 args) 1 loc-map vmap fr nil data-map)
+         (xa-be-x64-emit-seq '((476 1 0) (135 0 1 0) (31 0 65472) (10 0 8064)))
+         (xa-be-x64-emit (list 6 "e" lbl))
+         (xa-be-x64-emit-seq '((12 4 16) (4 0 8064) (136 4 0 0) (477 4 0) (11 4 16)))
+         (xa-be-x64-emit (list 0 lbl)))))
+    ((equal kind "x64-fp-env-leave")
+     (->> st
+       (xa-be-x64-load-op-gpr (nth 0 args) 0 loc-map vmap fr nil data-map)
+       (xa-be-x64-emit-seq '((12 4 16) (136 4 0 0) (477 4 0) (11 4 16)))))
     ((equal kind "x64-iretq-enter")
      (->> st
        (xa-be-x64-load-op-gpr (nth 0 args) 11 loc-map vmap fr nil data-map)
@@ -297,17 +310,20 @@
 (def- xa-be-x64-hw-isr-swapgs-join ((join-lbl str))
   (list '(2 0 4 136) '(31 0 3) (list 6 "e" join-lbl) '(424) (list 0 join-lbl) '(186 0)))
 
+;; Prepend 15 GPR pushes or pops in the given order, omitting rsp.
+(def- xa-be-x64-hw-isr-gprs ((op i64) (r i64) (end i64) (step i64) tail)
+  (if (fx= r end) tail
+    (xa-be-x64-hw-isr-gprs op (fx+ r step) end step (if (fx= r 4) tail (cons (list op r) tail)))))
+
 ;; Canonical prologue after `(0 fn-lbl)` for `(attrs hw-isr)` (`err-p = nil`) or `(attrs hw-isr-err)` (`err-p = t`).
 ;; Uniform 16B stack alignment and `HwIsrFrame` layout: `[frame+0..112] = rax..r15`, `+120 = err_code`, `+128..160 = rip,cs,rflags,rsp,ss`.
 ;; Emits `cld` (`423`), optional SMAP `clac` (`439` when `smap-p` is true, before first memory access),
 ;; CS.RPL-conditional `swapgs` + post-branch join `lfence`, then `rdi = frame_ptr` (+ `rsi = err_code`).
 (def xa-be-x64-hw-isr-prologue (fn-lbl err-p smap-p)
-  (let* ((pushes0 '((18 15) (18 14) (18 13) (18 12) (18 11) (18 10) (18 9) (18 8)
-                    (18 7) (18 6) (18 5) (18 3) (18 2) (18 1) (18 0) (423)))
-         (pushes (if smap-p (xa-append-fast pushes0 '((439))) pushes0))
-         (sw (xa-be-x64-hw-isr-swapgs-join (cat ".Lswgs_in_" (str fn-lbl))))
-         (args (if err-p '((1 7 4) (2 6 4 120)) '((1 7 4))))
-         (body (xa-append-fast pushes (xa-append-fast sw args))))
+  (let* ((sw (xa-be-x64-hw-isr-swapgs-join (cat ".Lswgs_in_" (str fn-lbl))))
+         (args (if err-p (list '(1 7 4) (list 2 6 4 120)) (list '(1 7 4))))
+         (tail (xa-append-fast sw args))
+         (body (xa-be-x64-hw-isr-gprs 18 0 16 1 (cons '(423) (if smap-p (cons '(439) tail) tail)))))
     (if err-p body (cons '(20 0) body))))
 
 ;; Canonical epilogue for exit site `k`: symmetric CS.RPL-conditional `swapgs` + post-branch join `lfence`,
@@ -315,9 +331,7 @@
 (def xa-be-x64-hw-isr-epilogue (fn-lbl (k i64))
   (xa-append-fast
     (xa-be-x64-hw-isr-swapgs-join (cat ".Lswgs_out_" (str fn-lbl) "_" (str k)))
-    '((19 0) (19 1) (19 2) (19 3) (19 5) (19 6) (19 7)
-      (19 8) (19 9) (19 10) (19 11) (19 12) (19 13) (19 14) (19 15)
-      (11 4 8) (426))))
+    (xa-be-x64-hw-isr-gprs 19 15 -1 -1 (list '(11 4 8) '(426)))))
 
 ;; Replace every `(21)` (`ret`) in `xs` with a uniquely labeled symmetric `swapgs; lfence` + 15-GPR + `iretq` epilogue.
 (def- xa-be-x64-hw-isr-rewrite-rets (xs fn-lbl (k i64) acc)
@@ -367,9 +381,52 @@
     (mrs-sysreg (xa-be-a64-u32 (fxor 3576692736 (fxor (fxshl (xa-be-a64-chk-u a2 32767 "mrs-sysreg") 5) (xa-be-a64-chk-reg31 a1 "mrs-sysreg")))))
     (else (xa-be-a64-u32 (fxor 3574595584 (fxor (fxshl (xa-be-a64-chk-u a2 32767 "msr-sysreg") 5) (xa-be-a64-chk-reg31 a1 "msr-sysreg")))))))
 
-;; Lowers AArch64 EL1 `l.isa` instructions (`tlbi-vmalle1[is]`, `tlbi-vae1[is]`, `daifset/clr`, `wfe`).
+;; Emit the AArch64 instructions `xs`, replacing label placeholders bound in `m`.
+(def- xa-be-a64-emit-seq (xs m st)
+  (if (null xs) st (xa-be-a64-emit-seq (cdr xs) m (xa-be-a64-emit (if (null m) (car xs) (xa-fs-s3-tpl (car xs) m)) st))))
+
+;; Emit 16 AArch64 128-bit `q` register pair ops (`stp-q-off` or `ldp-q-off`) covering `q0..q31` at `[x16, #0..480]`.
+(def- xa-be-a64-emit-q-pairs (op (k i64) st)
+  (if (fx>= k 32) st
+    (xa-be-a64-emit-q-pairs op (fx+ k 2) (xa-be-a64-e5 op k (fx+ k 1) 16 k st))))
+
+;; Lowers AArch64 EL1 & FPU/FP-control `l.isa` instructions (`tlbi-*`, `daif*`, `wfe`, `a64-fpsimd-*`, `a64-fp-env-*`).
 (def xa-be-a64-lower-isa-s3 (kind attrs dsts args loc-map vmap fr data-map st)
   (cond
+    ((equal kind "a64-fpsimd-save")
+     (->> st
+       (xa-be-a64-load-op-gpr (nth 0 args) 16 loc-map vmap fr nil data-map)
+       (xa-be-a64-emit-q-pairs 'stp-q-off 0)
+       (xa-be-a64-emit-seq '((mrs-sysreg 17 23073) (str-x 17 16 512) (mrs-sysreg 17 23072) (str-x 17 16 520)) nil)))
+    ((equal kind "a64-fpsimd-restore")
+     (->> st
+       (xa-be-a64-load-op-gpr (nth 0 args) 16 loc-map vmap fr nil data-map)
+       (xa-be-a64-emit-q-pairs 'ldp-q-off 0)
+       (xa-be-a64-emit-seq '((ldr-x 17 16 512) (msr-sysreg 17 23073)) nil)
+       (xa-be-a64-load-op-gpr (nth 1 args) 17 loc-map vmap fr nil data-map)
+       (xa-be-a64-emit '(msr-sysreg 17 23072))))
+    ((equal kind "a64-fp-env-enter")
+     (let* ((lnc-r (xa-be-a64-new-lbl ".Lfpe_nc_" st)) (ldn-r (xa-be-a64-new-lbl ".Lfpe_dn_" (cdr lnc-r)))
+            (m (put (put (map) "$nc" (car lnc-r)) "$dn" (car ldn-r))))
+       (->> (cdr ldn-r)
+         (xa-be-a64-load-op-gpr (nth 0 args) 16 loc-map vmap fr nil data-map)
+         (xa-be-a64-emit-seq
+           '((mrs-sysreg 17 23073) (str-x 17 16 8) (mrs-sysreg 17 23072) (str-x 17 16 0) (movz 16 48903 0) (movk 16 1992 1)
+             (tst-r 17 16) (bcond "eq" $nc) (bic-r 17 17 16) (msr-sysreg 17 23072)) m)
+         (xa-be-a64-load-op-gpr (nth 0 args) 16 loc-map vmap fr nil data-map)
+         (xa-be-a64-emit-seq '((movz 17 1 0) (str-x 17 16 16) (b $dn) (lbl $nc)) m)
+         (xa-be-a64-load-op-gpr (nth 0 args) 16 loc-map vmap fr nil data-map)
+         (xa-be-a64-emit-seq '((movz 17 0 0) (str-x 17 16 16) (lbl $dn)) m))))
+    ((equal kind "a64-fp-env-leave")
+     (let* ((lsk-r (xa-be-a64-new-lbl ".Lfpl_sk_" st)) (lsk (car lsk-r)))
+       (->> (cdr lsk-r)
+         (xa-be-a64-load-op-gpr (nth 2 args) 16 loc-map vmap fr nil data-map)
+         (xa-be-a64-e3 'cbz 16 lsk)
+         (xa-be-a64-load-op-gpr (nth 0 args) 17 loc-map vmap fr nil data-map)
+         (xa-be-a64-emit '(msr-sysreg 17 23072))
+         (xa-be-a64-e2 'lbl lsk)
+         (xa-be-a64-load-op-gpr (nth 1 args) 17 loc-map vmap fr nil data-map)
+         (xa-be-a64-emit '(msr-sysreg 17 23073)))))
     ((equal kind "a64-tlbi-vmalle1") (xa-be-a64-e1 'tlbi-vmalle1 st))
     ((equal kind "a64-tlbi-vmalle1is") (xa-be-a64-e1 'tlbi-vmalle1is st))
     ((equal kind "a64-wfe") (xa-be-a64-e1 'wfe st))

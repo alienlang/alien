@@ -100,7 +100,7 @@
     ((equal op "shlx-rrr") 384)
     ((equal op "shrx-rrr") 385)
     ((equal op "sarx-rrr") 386)
-    (t (xa-op-id-str op "|sub-ri:12|sub-rr:24|sub32-rr:280|sbb-rr:30|shl-ri:34|shr-ri:35|sar-ri:36|shl32-ri:285|shr32-ri:286|syscall:53|shl-rcl:57|shr-rcl:58|sar-rcl:67|subsd-xx:87|subss-xx:413|subpd-xx:194|subps-xx:198|sqrtsd-xx:90|sqrtss-xx:415|sqrtpd-xx:209|sqrtps-xx:320|setcc:140|sha256rnds2-xx:158|sha256msg1-xx:159|sha256msg2-xx:160|sha1rnds4-xxi:239|sha1nexte-xx:240|sha1msg1-xx:241|sha1msg2-xx:242|shufps-xxi:221|sti:421|swapgs:424|sysretq:427|str-r:428|"))))
+    (t (xa-op-id-str op "|sub-ri:12|sub-rr:24|sub32-rr:280|sbb-rr:30|shl-ri:34|shr-ri:35|sar-ri:36|shl32-ri:285|shr32-ri:286|syscall:53|shl-rcl:57|shr-rcl:58|sar-rcl:67|subsd-xx:87|subss-xx:413|subpd-xx:194|subps-xx:198|sqrtsd-xx:90|sqrtss-xx:415|sqrtpd-xx:209|sqrtps-xx:320|setcc:140|sha256rnds2-xx:158|sha256msg1-xx:159|sha256msg2-xx:160|sha1rnds4-xxi:239|sha1nexte-xx:240|sha1msg1-xx:241|sha1msg2-xx:242|shufps-xxi:221|sti:421|swapgs:424|sysretq:427|str-r:428|stmxcsr-m:476|"))))
 ;; Map primary AVX/AVX2/FMA 'v'-prefixed f64 and vzeroupper IR mnemonics to opcode IDs.
 (def- xa-op-id-v ((op str)) -> i64
   (let ((id (xa-op-id-str-get op "|vzeroupper:105|vmovupd-ym:106|vmovupd-my:107|vaddpd-yyy:108|vmulpd-yyy:109|vfmadd231pd-yyy:110|vfmadd231sd-xxx:161|vbroadcastsd-ym:111|vextractf128-xyi:112|vpxor-yyy:113|vsubpd-yyy:212|vdivpd-yyy:213|vsqrtpd-yy:214|vfnmadd231sd-xxx:215|vfnmadd231ss-xxx:216|vcvtph2ps-xx:225|vcvtps2ph-xxi:226|"))) (if (fx>= id 0) id (xa-op-id-v2 op))))
@@ -134,8 +134,8 @@
        ;; Keep the highest opcode ID as an explicit `((equal op "...") N)` clause for `sde-extract-x64-max-opcode`.
        (107 (cond ((equal op "kmovq-rk") 383) (t (xa-op-id-bad op))))
        (108 (cond ((equal op "lea32-rm") 288)
-                  ((equal op "lock-cmpxchg-mr16") 446)
-                  (t (xa-op-id-str op "|label:0|lea-rm:14|lea-rip:15|lea-sib:148|lea32-sib:287|lock-xadd-mr:72|lock-xchg-mr:73|lock-cmpxchg-mr:74|lock-xadd-mr32:146|lock-cmpxchg-mr32:147|ltr-r:429|lidt-m:430|lgdt-m:431|lock-xadd-mr8:440|lock-xadd-mr16:441|lock-xchg-mr8:442|lock-xchg-mr16:443|lock-xchg-mr32:444|lock-cmpxchg-mr8:445|"))))
+                  ((equal op "ldmxcsr-m") 477)
+                  (t (xa-op-id-str op "|label:0|lea-rm:14|lea-rip:15|lea-sib:148|lea32-sib:287|lock-xadd-mr:72|lock-xchg-mr:73|lock-cmpxchg-mr:74|lock-xadd-mr32:146|lock-cmpxchg-mr32:147|ltr-r:429|lidt-m:430|lgdt-m:431|lock-xadd-mr8:440|lock-xadd-mr16:441|lock-xchg-mr8:442|lock-xchg-mr16:443|lock-xchg-mr32:444|lock-cmpxchg-mr8:445|lock-cmpxchg-mr16:446|"))))
        (109 (xa-op-id-m op)) (110 (cond ((equal op "neg-r") 61) ((equal op "not-r") 62) (t (xa-op-id-bad op))))
        (111 (cond ((equal op "or32-rm") 391) (t (xa-op-id-str op "|or-rr:25|or32-rr:281|or-ri:32|out-dx-al:230|out-dx-ax:231|out-dx-eax:232|"))))
        (112 (xa-op-id-p op))
@@ -1224,7 +1224,7 @@
       326 327 328 329 330 331 332 333 334 335 336 337 338 339 340 341 342 344 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361
       362 363 364 365 366 367 368 369 370 371 373 374 375 376 377 378 379 380 381 382 387 393 394 395 398 399 400 401 402 403 404 406 407 408 409 411 412 413 414 415 416 417 418 420 447 448 449 450 451 452 453 454)
      nil)
-    ((421 422 423 424 425 426 427 428 429 430 431 432 433 434 435 436 437 438 439) (xa-gcd-regpos-p3 op))
+    ((421 422 423 424 425 426 427 428 429 430 431 432 433 434 435 436 437 438 439 476 477) (xa-gcd-regpos-p3 op))
     (else 'unk)))
 ;; True when register r occupies one of the given operand positions of ins.
 (def- xa-gcd-reg-at-p (ins poss r)
@@ -1833,7 +1833,7 @@
     ((411 412 413 414 415 416 417 418 447 448 449 450 451 452 453 454)
      (xa-gas-xx (case op (411 "  paddusb ") (412 "  psubusb ") (413 "  subss ") (414 "  divss ") (415 "  sqrtss ") (416 "  ucomiss ") (417 "  minss ") (418 "  maxss ") (447 "  unpcklps ") (448 "  unpckhps ") (449 "  punpckhdq ") (450 "  punpcklwd ") (451 "  punpckhwd ") (452 "  packuswb ") (453 "  pmullw ") (else "  pmulhw ")) (nth 1 ins) (nth 2 ins)))
     (419 (xa-gas-vex-ym-op ins)) (420 (xa-gas-vbcast-yrip ins))
-    ((421 422 423 424 425 426 427 428 429 430 431 432 433 434 435 436 437 438 439) (xa-gas-inst-p3 op ins))
+    ((421 422 423 424 425 426 427 428 429 430 431 432 433 434 435 436 437 438 439 476 477) (xa-gas-inst-p3 op ins))
     (else (xa-x64-mir-unknown-err op))))
 ;; Render one normalized x86-64 IR instruction as an Intel-syntax GAS assembly line.
 (def xa-gas-inst (ins)

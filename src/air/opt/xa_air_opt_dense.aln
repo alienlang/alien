@@ -777,7 +777,7 @@
 (def xa-air-opt-l-f32-quiet-copy-fn (fn)
   (let ((fa (xa-air-fn-attrs fn)))
     (if (or (not (xa-air-o2-only-fn-p fn)) (xa-air-v-has-attr-p fa "tgt-wasm")
-            (xa-air-v-has-attr-p fa "tgt-a64") (xa-f32q-foreign-attr-p fa))
+            (xa-air-v-has-attr-p fa "tgt-a64") (xa-f32q-foreign-attr-p fa) (xa-air-v-has-attr-p fa "fp-ctrl-barrier"))
       fn
       (let* ((blks (xa-air-fn-blocks fn)) (nb (if (vecp blks) (vec-len blks) 0)))
         (if (or (fx<= nb 0) (not (xa-air-f32c-has-cvt-p blks 0 nb))) fn

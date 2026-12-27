@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Typed Alien-S adds an opt-in cached x86-64 FPU profile for relocatable objects, AArch64 FPSIMD state transfer,
+  and FP environment save and restore on hosted and freestanding native targets. The integration suite checks
+  transfer guards, FP operation ordering, and execution on x86-64 and AArch64. `alien-ir-verify` follows save buffers
+  as values, so static, local, and sliced buffers, loops, branches, and any form of length check verify, while edited
+  machine code that skips a guard does not. A module cannot import an AArch64 transfer leaf as an ordinary function.
 - Hyper-dual sine keeps its four lanes unboxed and shares one large-angle reduction
   across the sine and cosine kernels. The autodiff benchmark checks allocation on
   both sine ranges and the Hessian workload.

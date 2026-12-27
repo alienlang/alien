@@ -1655,7 +1655,11 @@
              (c (at v (fx- e 2)))
              (jop (car j))
              (cop (car c))
-             (n8 (cond ((eq cop 'cmp-i) (xav-i2 c)) ((eq cop 'cmp-i12) (fxshl (xav-i2 c) 12)) (else -1))))
+             ;; A bound above the compare immediate range is loaded right before the compare.
+             (mz (if (and (eq cop 'cmp-r) (fx>= (fx- e s) 3)) (at v (fx- e 3)) nil))
+             (big (and (pairp mz) (eq (car mz) 'movz) (equal (xav-i1 mz) (xav-i2 c)) (not (equal (xav-i1 mz) (xav-i1 c))) (equal (xav-i3 mz) 0)))
+             (e1 (if big (fx- e 3) (fx- e 2)))
+             (n8 (cond ((eq cop 'cmp-i) (xav-i2 c)) ((eq cop 'cmp-i12) (fxshl (xav-i2 c) 12)) (big (xav-i2 mz)) (else -1))))
         (if (not (and (or (eq jop 'bcond) (eq jop 'bcond-far))
                       (or (equal (xav-i1 j) "lo") (equal (xav-i1 j) "cc") (equal (xav-i1 j) "b"))
                       (fixnump (xav-i1 c)) (fx> n8 0) (fx<= n8 65536) (fx= (fxand n8 7) 0)))
@@ -1664,17 +1668,17 @@
                  (tblk (get-or l2b (xav-lbl-key (xav-i2 j)) -1))
                  (two-blk (fx= (fx+ tblk 1) blk)))
             (if (or (fx< tblk 0) (fx>= tblk nb) (has at-m tblk) (and (not (fx= tblk blk)) (not two-blk))
-                    (and two-blk (or (fx<= tblk 0) (not (xav-a64-hdr-clean-p v s (fx- e 2)))
+                    (and two-blk (or (fx<= tblk 0) (not (xav-a64-hdr-clean-p v s e1))
                                      (not (xav-zinit-preds-only-p (get-or preds tblk nil) reach blk)))))
               nil
               (let* ((ts (at bs tblk))
-                     (te (if (fx= tblk blk) (fx- e 2) (at be tblk)))
+                     (te (if (fx= tblk blk) e1 (at be tblk)))
                      (base (xav-a64-zinit-body-base v ts te ir -1 nil nil -1 0)))
                 (cond
                   ((not (xav-a64-preds-zero-list-p (get-or preds blk nil) reach v bs be tblk ir nil))
                    nil)
                   ((and (vecp base) (fx< (at base 1) -16)) (vec 'fp (at base 1) n8))
-                  ((and (fixnump base) (fx>= base 0)) (cons base n8))
+                  ((and (fixnump base) (fx>= base 0) (not (and big (equal base (xav-i1 mz))))) (cons base n8))
                   (t nil))))))))))
 ;; Scan blocks `blk..nb-1` once in O(B + I) populating verified AArch64 zero-init loop map `blk -> (base . n8)`.
 (def- xav-a64-precompute-zinit-loop ((v vec) (bs vec) (be vec) (l2b xai-str-int-map) (blk i64) (nb i64)

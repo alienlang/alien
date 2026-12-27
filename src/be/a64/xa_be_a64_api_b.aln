@@ -2329,6 +2329,15 @@
       (if ccsw-fl-p 0 (xa-be-a64-fr-n-tot fr)) noguard-p
       (if (or (xa-be-a64-fr-frameless-p fr) ccsw-fl-p) 0 (fx+ (xa-be-a64-fr-tot-below fr) 16)))))
 
+;; Thread late jumps, compact tail-branch stubs and strip fallthrough branches after the post-diet. This rewrites branch
+;; targets only, so it cannot elide or reorder the `d8..d15` saves of a transfer wrapper; frame passes stay gated below.
+(def- xa-be-a64-late-tail-ir (ir-dts ir-list0 bp-lbls cmod1 isr-p ev-p leaf-cabi-p)
+  (let* ((same-p (eq ir-dts ir-list0))
+         (ir1 (if (or isr-p ev-p same-p) ir-dts (xa-be-a64-peep-thread-jmps-late ir-dts bp-lbls)))
+         (ir2 (if (or isr-p ev-p leaf-cabi-p same-p) ir1
+                (xa-be-a64-compact-tail-bsym ir1 bp-lbls (and (not (xa-cmod-lib-mode-p cmod1)) (not (xa-cmod-acr-preempt-p cmod1)))))))
+    (if isr-p ir2 (xa-be-a64-peep-strip-ft-b-bp ir2 bp-lbls))))
+
 ;; Compile one AIR-L function body to peephole-optimized AArch64 IR with resolved NHR call facts `nhr` and optional IPRA state.
 (def- xa-be-a64-compile-air-fn-sv-ipra (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nhr ipra ev-p)
   (let* ((pgo (xa-cmod-pgo cmod))
@@ -2413,6 +2422,7 @@
              ;; peepholes) so caller-saved prologue saves and epilogue reloads are never elided or reordered.
              ;; Wave 4A-3 `"leaf-c-abi"` stack-arg clones skip frame-stripping/pairing passes while keeping peepholes.
              (isr-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "isr"))
+             (fxt-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "fpu-state-transfer-trans"))
              (raw-mv-p (xa-air-int-fn-raw-mv-p air-l-fn))
              (no-tc-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "no-tc"))
              (single-ret-p (and no-tc-p (not raw-mv-p) (fx<= (xa-list-len (xa-air-fn-rets air-l-fn)) 1)
@@ -2427,12 +2437,12 @@
              (no-stk16-p (and (mapp data-map) (has data-map 'xa-leaf-no-stk16-fwd)))
              (gc-floor (if (xa-be-a64-fr-counted-p fr) (fx- -8 (fx* 8 (xa-be-a64-fr-n-tot fr))) -8))
              (ir-peep (if isr-p ir-pre (xa-be-a64-peephole-core-sv-bp3 ir-pre safe-slot-min has-sw call-use-m sv-m raw-mv-p bp-lbls no-stk16-p gc-floor)))
-             (ir-tco (if (or isr-p raw-mv-p leaf-cabi-p) ir-peep (xa-be-a64-peep-sibling-tco ir-peep fr has-fp sv-m)))
+             (ir-tco (if (or isr-p fxt-p raw-mv-p leaf-cabi-p) ir-peep (xa-be-a64-peep-sibling-tco ir-peep fr has-fp sv-m)))
              (ir-rcs (if (or isr-p leaf-cabi-p) ir-tco (xa-be-a64-remap-callee-saved-ex ir-tco fr clo-self-vids has-fp call-use-m raw-mv-p)))
-             (ir-dss (if isr-p ir-rcs (xa-be-a64-dead-slot-stores ir-rcs fr safe-slot-min has-fp)))
+             (ir-dss (if (or isr-p fxt-p) ir-rcs (xa-be-a64-dead-slot-stores ir-rcs fr safe-slot-min has-fp)))
              (ir-trim (xa-be-a64-trim-frame ir-dss fr))
-             (ir-ccsw (if (or isr-p leaf-cabi-p) ir-trim (xa-be-a64-cold-call-sw-ex ir-trim fr clo-self-vids has-fp call-use-m raw-mv-p (cdr em))))
-             (sw-res (if (or isr-p leaf-cabi-p (and raw-mv-p (xa-be-a64-ir-has-exact-op-p ir-ccsw '(str-x 31 28 224))))
+             (ir-ccsw (if (or isr-p fxt-p leaf-cabi-p) ir-trim (xa-be-a64-cold-call-sw-ex ir-trim fr clo-self-vids has-fp call-use-m raw-mv-p (cdr em))))
+             (sw-res (if (or isr-p fxt-p leaf-cabi-p (and raw-mv-p (xa-be-a64-ir-has-exact-op-p ir-ccsw '(str-x 31 28 224))))
                        (cons ir-ccsw (cdr em))
                        (xa-be-a64-shrink-wrap ir-ccsw fr noguard-p has-fp (cdr em))))
              (ir-scm (if isr-p (car sw-res) (xa-be-a64-peep-sink-cold-mov (car sw-res))))
@@ -2441,7 +2451,7 @@
              (ir-post (if isr-p ir-thr (xa-be-a64-peep-post-ex ir-thr call-use-m)))
              (ir-sprel (if (or isr-p leaf-cabi-p ev-p) ir-post (xa-be-a64-sp-rel-deep-slots ir-post fr)))
              (ir-pair0 (if leaf-cabi-p ir-sprel (xa-be-a64-peep-pair-ldst-bp ir-sprel (or has-vol isr-p) bp-lbls)))
-             (ir-pair (if (or isr-p leaf-cabi-p fast-ra-p (not (xa-cmod-o2-p cmod1)) (xa-cmod-opt-size-p cmod1))
+             (ir-pair (if (or isr-p fxt-p leaf-cabi-p fast-ra-p (not (xa-cmod-o2-p cmod1)) (xa-cmod-opt-size-p cmod1))
                         ir-pair0
                         (let* ((nr (xa-list-len (xa-air-fn-rets air-l-fn)))
                                (ba-min-dead (if (or single-ret-p (and raw-mv-p (fx<= nr 8))) nr 8)))
@@ -2451,7 +2461,7 @@
                       (xa-be-a64-strip-sv-nomv (xa-be-a64-post-peep-fn ir-relo air-l-fn call-use-m single-ret-p raw-mv-p safe-slot-min (or has-vol isr-p)) air-l-fn)))
              (new-cmod (cdr sw-res))
              (ccsw-fl-p (and (not (eq ir-ccsw ir-trim)) (not (xa-be-a64-ir-uses-neg-fp-slot-p ir-ccsw))))
-             (ir-list0 (if (or isr-p leaf-cabi-p (xa-be-a64-fr-frameless-p fr)) ir-pp
+             (ir-list0 (if (or isr-p fxt-p leaf-cabi-p (xa-be-a64-fr-frameless-p fr)) ir-pp
                          (xa-be-a64-compact-raw-frame-fn ir-pp air-l-fn no-tc-p noguard-p (xa-be-a64-fr-counted-p fr) has-fp ipra-lbl-m)))
              (dt-uns (or leaf-cabi-p ev-p (xa-air-dt-unsafe-p blks 0 nblks)))
              (ir-dts0 (if (or isr-p dt-uns) ir-list0 (xa-be-a64-dedup-trap-stubs ir-list0)))
@@ -2459,10 +2469,7 @@
                        (xa-be-a64-post-diet-ex ir-dts0 (xa-be-a64-fn-lbl fname fn-lbl-map) air-l-fn
                          dt-uns
                          leaf-cabi-p safe-slot-min call-use-m raw-mv-p (and (xa-be-a64-fr-counted-p fr) (not ccsw-fl-p)) gc-floor)))
-             (ir-dts1 (if (or isr-p ev-p (eq ir-dts ir-list0)) ir-dts (xa-be-a64-peep-thread-jmps-late ir-dts bp-lbls)))
-             (ir-dts2 (if (or isr-p ev-p leaf-cabi-p (eq ir-dts ir-list0)) ir-dts1
-                        (xa-be-a64-compact-tail-bsym ir-dts1 bp-lbls (and (not (xa-cmod-lib-mode-p cmod1)) (not (xa-cmod-acr-preempt-p cmod1))))))
-             (ir-list (if isr-p ir-dts2 (xa-be-a64-peep-strip-ft-b-bp ir-dts2 bp-lbls)))
+             (ir-list (xa-be-a64-late-tail-ir ir-dts ir-list0 bp-lbls cmod1 isr-p ev-p leaf-cabi-p))
              (chk (xa-be-a64-chk-post-ccsw ir-list fr ccsw-fl-p noguard-p check-p))
              (dfin (xa-dws-a64-finish-fn ir-list (cdr em) (xa-be-a64-fn-lbl fname fn-lbl-map) air-l-fn loc-map vmap fr
                      (not (eq ir-rcs ir-tco)) (not (eq ir-list ir-pp)) new-cmod ev-p)))

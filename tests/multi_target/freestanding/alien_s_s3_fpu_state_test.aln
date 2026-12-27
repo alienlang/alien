@@ -1,0 +1,1537 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/freestanding/alien_s_s3_fpu_state_test.aln
+;;; End-to-end test suite for Typed Alien-S Phase 3 Wave S3-8d:
+;;;   1. x86-64 cached CPU profile (x64-fpu-probe!) + 0-CPUID hot-path FXSAVE/XSAVE + live silicon + D1 verifier
+;;;   2. AArch64 NEON state transfer (a64-fpsimd-save!/restore!) + wrapper d8..d15 ABI + QEMU + D2 verifier
+;;;   3. Hosted & freestanding FP control words (fp-env-enter!/leave!) + -O2 barrier + live silicon + D2 verifier
+;;;   4. Valid programs over every supported buffer, guard and control-flow shape, run live on both architectures
+;;;   5. Edited machine code that must fail with an exact diagnostic, next to edits that must still pass
+;;;   6. Negative compiler rejections, CT fail-closed, wasm32 & alien-lean
+
+(import sh :as sh)
+(import str :as s)
+
+(def- s8d-check ((ok bool) (msg str)) -> bool !io
+  (if ok
+    (progn (print (cat "[PASS] " msg)) t)
+    (error (cat "[FAIL] " msg))))
+
+(def- s8d-bin ((env str) (rel str)) -> str (!fs-ro !exec)
+  (let ((v (sh/getenv env)))
+    (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
+
+(def- s8d-ok ((label str) (argv (list str))) -> str (!io !exec)
+  (let ((r (sys-exec argv "")))
+    (if (fx= (at r 0) 0)
+      (progn (s8d-check t label) (cat (at r 1) (at r 2)))
+      (error (cat "[FAIL] " label " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))))))
+
+(def- s8d-fail ((label str) (needle str) (argv (list str))) -> bool (!io !exec)
+  (let* ((r (sys-exec argv "")) (rc (at r 0)) (out (cat (at r 1) (at r 2))))
+    (cond
+      ((fx= rc 0) (error (cat "[FAIL] " label ": expected non-zero rc, got 0\n" out)))
+      ((not (s/contains out needle))
+       (error (cat "[FAIL] " label ": expected '" needle "' in output, got:\n" out)))
+      (t (s8d-check t label)))))
+
+;; Only run the native x86-64 ABI caller on a compatible host with its optional C compiler.
+(def- s8d-native-gcc () -> (? str) (!io !fs-ro !exec)
+  (let ((cc (sh/which "gcc")) (arch (sys-exec (list "uname" "-m") "")))
+    (cond
+      ((null cc) (progn (print "[SKIP] x64 live test: gcc not found") nil))
+      ((not (and (fx= (at arch 0) 0) (equal (at arch 1) "x86_64\n")))
+       (progn (print "[SKIP] x64 live test: host is not x86-64") nil))
+      (t cc))))
+
+(def- s8d-compile-argv ((alien str) (args (list str)) (src str)) -> (list str)
+  (cons alien (append args (list "--file" src))))
+
+(def- s8d-sub-between ((txt str) (start-pat str) (end-pat str)) -> str
+  (let ((i (s/index-of txt start-pat)))
+    (if (fx< i 0) ""
+      (let* ((rest (sub txt i (len txt)))
+             (j (if (equal end-pat "") -1 (s/index-of (sub rest 1 (len rest)) end-pat))))
+        (if (fx< j 0) rest (sub rest 0 (fx+ j 1)))))))
+
+(def- s8d-count-go ((txt str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((n (len needle)) (m (len txt)))
+    (if (fx> (fx+ pos n) m) acc
+      (let ((hit (s/index-of (sub txt pos m) needle)))
+        (if (fx< hit 0) acc (s8d-count-go txt needle (fx+ (fx+ pos hit) n) (fx+ acc 1)))))))
+
+(def- s8d-count-substr ((txt str) (needle str)) -> i64
+  (s8d-count-go txt needle 0 0))
+
+;; Replace only the first occurrence of `old` with `new`, failing if `old` is absent.
+(def- s8d-rep1 ((txt str) (old str) (new str)) -> str
+  (let ((i (s/index-of txt old)))
+    (if (fx< i 0)
+      (error (cat "[FAIL] s8d-rep1: pattern not found: " old))
+      (cat (sub txt 0 i) new (sub txt (fx+ i (len old)) (len txt))))))
+
+;; Write forged MIR `txt` to `path` and assert `irv` rejects it with exact diagnostic `needle`.
+(def- s8d-forge ((irv str) (td str) (name str) (txt str) (flags (list str)) (needle str)) -> bool (!io !fs !exec)
+  (let ((p (cat td "/" name ".mir")))
+    (bytes-write-file txt p 420)
+    (s8d-fail name needle (cons irv (append flags (list "--air-file" p))))))
+
+(def- s8d-lines ((xs (list str))) -> str
+  (cond
+    ((null xs) "")
+    ((null (cdr xs)) (car xs))
+    (t (cat (car xs) "\n" (s8d-lines (cdr xs))))))
+
+;; ============================================================================
+;; 1. x86-64 Cached CPU Profile (x64-fpu-probe!) + 0-CPUID Hot Path + Live Silicon
+;; ============================================================================
+
+(def- s8d-x64-cached-src () -> str
+  (s8d-lines
+    (list
+      "(def probe_fpu () -> i64"
+      "  (x64-fpu-probe!)"
+      "  (return 1))"
+      ""
+      "(def fx_save ((buf (slice u8 mut))) -> i64"
+      "  (attrs fpu-state-transfer)"
+      "  (x64-fxsave64! buf)"
+      "  (return 0))"
+      ""
+      "(def fx_restore ((buf (slice u8))) -> i64"
+      "  (attrs fpu-state-transfer)"
+      "  (x64-fxrstor64! buf)"
+      "  (return 0))"
+      ""
+      "(def xs_save ((buf (slice u8 mut)) (mask u64)) -> i64"
+      "  (attrs fpu-state-transfer)"
+      "  (x64-xsave64! buf mask)"
+      "  (return 0))"
+      ""
+      "(def xs_restore ((buf (slice u8)) (mask u64)) -> i64"
+      "  (attrs fpu-state-transfer)"
+      "  (x64-xrstor64! buf mask)"
+      "  (return 0))"
+      "")))
+
+(def- s8d-x64-cached-c-harness () -> str
+  (s8d-lines
+    (list
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "#include <signal.h>"
+      "#include <setjmp.h>"
+      "#include <immintrin.h>"
+      "extern int64_t probe_fpu(void);"
+      "extern int64_t fx_save(uint8_t *p, uint64_t n);"
+      "extern int64_t fx_restore(const uint8_t *p, uint64_t n);"
+      "extern int64_t xs_save(uint8_t *p, uint64_t n, uint64_t mask);"
+      "extern int64_t xs_restore(const uint8_t *p, uint64_t n, uint64_t mask);"
+      "static sigjmp_buf g_jb;"
+      "static void on_trap(int sig) { siglongjmp(g_jb, sig ? sig : 1); }"
+      "void rt_prim_oob(void) { __builtin_trap(); }"
+      "static uint64_t read_xcr0(void) {"
+      "  uint32_t lo, hi;"
+      "  __asm__ volatile(\"xgetbv\" : \"=a\"(lo), \"=d\"(hi) : \"c\"(0));"
+      "  return ((uint64_t)hi << 32) | lo;"
+      "}"
+      "int main(void) {"
+      "  signal(SIGILL, on_trap); signal(SIGTRAP, on_trap);"
+      "  _Alignas(64) uint8_t fxbuf[512];"
+      "  _Alignas(64) uint8_t xsbuf[4096];"
+      "  _Alignas(64) uint8_t domA[4096];"
+      "  _Alignas(64) uint8_t domB[4096];"
+      "  memset(fxbuf, 0, sizeof(fxbuf)); memset(xsbuf, 0, sizeof(xsbuf));"
+      "  int trapped_pre = 0;"
+      "  if (sigsetjmp(g_jb, 1) == 0) { (void)fx_save(fxbuf, 512); } else { trapped_pre = 1; }"
+      "  if (!trapped_pre) { fprintf(stderr, \"FAIL: fx_save before probe did not trap\\n\"); return 10; }"
+      "  if (probe_fpu() != 1) { fprintf(stderr, \"FAIL: probe_fpu != 1\\n\"); return 11; }"
+      "  int trapped_short = 0;"
+      "  if (sigsetjmp(g_jb, 1) == 0) { (void)fx_save(fxbuf, 511); } else { trapped_short = 1; }"
+      "  if (!trapped_short) { fprintf(stderr, \"FAIL: short fx_save did not trap\\n\"); return 12; }"
+      "  int trapped_align = 0;"
+      "  if (sigsetjmp(g_jb, 1) == 0) { (void)fx_save(fxbuf + 8, 512); } else { trapped_align = 1; }"
+      "  if (!trapped_align) { fprintf(stderr, \"FAIL: unaligned fx_save did not trap\\n\"); return 13; }"
+      "  int trapped_xs_align = 0;"
+      "  if (sigsetjmp(g_jb, 1) == 0) { (void)xs_save(xsbuf + 16, 4096, 3); } else { trapped_xs_align = 1; }"
+      "  if (!trapped_xs_align) { fprintf(stderr, \"FAIL: 16B-aligned xs_save did not trap on 64B check\\n\"); return 21; }"
+      "  __m128i v0 = _mm_set_epi32(0x11223344, 0x55667788, 0x99aabbcc, 0xddeeff00);"
+      "  __m128i v1 = _mm_set_epi32(0x22334455, 0x66778899, 0xaabbccdd, 0xeeff0011);"
+      "  __m128i zero = _mm_setzero_si128();"
+      "  __m128i got;"
+      "  __asm__ volatile(\"movdqa %0, %%xmm7\" : : \"x\"(v0) : \"xmm7\");"
+      "  if (fx_save(fxbuf, 512) != 0) return 14;"
+      "  __asm__ volatile(\"movdqa %0, %%xmm7\" : : \"x\"(zero) : \"xmm7\");"
+      "  if (fx_restore(fxbuf, 512) != 0) return 15;"
+      "  __asm__ volatile(\"movdqa %%xmm7, %0\" : \"=x\"(got));"
+      "  if (memcmp(&got, &v0, 16) != 0) { fprintf(stderr, \"FAIL: xmm7 not restored\\n\"); return 16; }"
+      "  uint32_t bad_mx = 0x80001F80u;"
+      "  memcpy(fxbuf + 24, &bad_mx, 4);"
+      "  int trapped_mx = 0;"
+      "  if (sigsetjmp(g_jb, 1) == 0) { (void)fx_restore(fxbuf, 512); } else { trapped_mx = 1; }"
+      "  if (!trapped_mx) { fprintf(stderr, \"FAIL: forged MXCSR did not trap\\n\"); return 17; }"
+      "  /* 0xa5-filled XSAVE round trip across all legal component masks supported by XCR0 */"
+      "  uint64_t xcr0 = read_xcr0();"
+      "  uint64_t cands[] = { 1, 2, 3, 5, 6, 7, 0xE3, 0xE7, 0xE5, 0xE6 };"
+      "  int tested = 0;"
+      "  for (size_t k = 0; k < sizeof(cands)/sizeof(cands[0]); k++) {"
+      "    uint64_t m = cands[k];"
+      "    if ((m & ~xcr0) != 0) continue;"
+      "    memset(xsbuf, 0xa5, sizeof(xsbuf));"
+      "    __asm__ volatile(\"movdqa %0, %%xmm6\" : : \"x\"(v0) : \"xmm6\");"
+      "    if (xs_save(xsbuf, sizeof(xsbuf), m) != 0) return 18;"
+      "    __asm__ volatile(\"movdqa %0, %%xmm6\" : : \"x\"(zero) : \"xmm6\");"
+      "    if (xs_restore(xsbuf, sizeof(xsbuf), m) != 0) return 19;"
+      "    if ((m & 2) != 0) {"
+      "      __asm__ volatile(\"movdqa %%xmm6, %0\" : \"=x\"(got));"
+      "      if (memcmp(&got, &v0, 16) != 0) { fprintf(stderr, \"FAIL: 0xa5 XSAVE mask 0x%llx xmm6 mismatch\\n\", (unsigned long long)m); return 22; }"
+      "    }"
+      "    tested++;"
+      "  }"
+      "  if (tested < 3) { fprintf(stderr, \"FAIL: too few XSAVE masks tested (%d)\\n\", tested); return 23; }"
+      "  /* Two-domain preemption round trip (Domain A vs Domain B live vector state) */"
+      "  uint64_t pm = (xcr0 & 7) == 7 ? 7 : 3;"
+      "  memset(domA, 0xa5, sizeof(domA)); memset(domB, 0xa5, sizeof(domB));"
+      "  __asm__ volatile(\"movdqa %0, %%xmm7\" : : \"x\"(v0) : \"xmm7\");"
+      "  if (xs_save(domA, sizeof(domA), pm) != 0) return 24;"
+      "  __asm__ volatile(\"movdqa %0, %%xmm7\" : : \"x\"(v1) : \"xmm7\");"
+      "  if (xs_save(domB, sizeof(domB), pm) != 0) return 25;"
+      "  if (xs_restore(domA, sizeof(domA), pm) != 0) return 26;"
+      "  __asm__ volatile(\"movdqa %%xmm7, %0\" : \"=x\"(got));"
+      "  if (memcmp(&got, &v0, 16) != 0) { fprintf(stderr, \"FAIL: domA preempt mismatch\\n\"); return 27; }"
+      "  if (xs_restore(domB, sizeof(domB), pm) != 0) return 28;"
+      "  __asm__ volatile(\"movdqa %%xmm7, %0\" : \"=x\"(got));"
+      "  if (memcmp(&got, &v1, 16) != 0) { fprintf(stderr, \"FAIL: domB preempt mismatch\\n\"); return 29; }"
+      "  uint64_t bad_xc = (1ULL << 63);"
+      "  memcpy(xsbuf + 520, &bad_xc, 8);"
+      "  int trapped_xc = 0;"
+      "  if (sigsetjmp(g_jb, 1) == 0) { (void)xs_restore(xsbuf, sizeof(xsbuf), 3); } else { trapped_xc = 1; }"
+      "  if (!trapped_xc) { fprintf(stderr, \"FAIL: forged XCOMP_BV did not trap\\n\"); return 20; }"
+      "  printf(\"X64_CACHED_FPU_OK masks=%d\\n\", tested);"
+      "  return 0;"
+      "}"
+      "")))
+
+(def- s8d-test-x64-cached-opts ((alien str) (td str) (src str) (opts (list str))) -> bool (!io !exec)
+  (if (null opts) t
+    (let* ((opt (car opts))
+           (tag (sub opt 1 (len opt)))
+           (obj (cat td "/x64_cached_" tag ".o"))
+           (mir (cat td "/x64_cached_" tag ".mir")))
+      (s8d-ok (cat "x64 cached FPU profile compile + --verify-ir (" opt ")")
+        (s8d-compile-argv alien (list "--target" "x86-64-none" "--allow-priv-isa" opt "--verify-ir"
+                                      "--emit-mir" mir "--out-obj" obj) src))
+      (s8d-test-x64-cached-opts alien td src (cdr opts)))))
+
+(def- s8d-evil-x64-fn ((body str)) -> str
+  (cat "(\"xfn:evil_w\" 0 0 t\n(\n(0 \"xfn:evil_w\")\n(18 5)\n(1 5 4)\n(20 0)\n(12 4 8)\n"
+       body "\n(163 0 0)\n(1 4 5)\n(19 5)\n(21)\n) nil)\n"))
+
+(def- s8d-test-d1-forgeries ((alien str) (irv str) (td str) (mtxt str)) -> bool (!io !fs !exec)
+  (let ((fl (list "--target" "x86-64-none" "--strict-unpriv" "--allow-priv-isa"))
+        (flfp (list "--target" "x86-64-none" "--strict-unpriv" "--allow-priv-isa" "--allow-fp-simd")))
+    (s8d-forge irv td "d1_forge_2writers"
+      (s8d-rep1 mtxt "(\"xfn:fx_save\"" (cat (s8d-evil-x64-fn "(4 1 7)\n(15 0 \"xsd_xa_fpu_mask\")\n(3 0 0 1)") "(\"xfn:fx_save\""))
+      fl "fpu-profile single-writer violation (D1): store counts mask=2 size=1 mxcsr=1")
+    (s8d-forge irv td "d1_forge_2writers_lbl"
+      (s8d-rep1 mtxt "(\"xfn:fx_save\"" (cat (s8d-evil-x64-fn "(4 1 7)\n(15 0 \"xsd_xa_fpu_mask\")\n(7 77)\n(0 77)\n(3 0 0 1)") "(\"xfn:fx_save\""))
+      fl "fpu-profile single-writer violation (D1): store counts mask=2 size=1 mxcsr=1")
+    (s8d-forge irv td "d1_forge_476_lbl_prof"
+      (s8d-rep1 mtxt "(\"xfn:fx_save\"" (cat (s8d-evil-x64-fn "(15 0 \"xsd_xa_fpu_mask\")\n(0 \".Lsmug\")\n(476 0 0)") "(\"xfn:fx_save\""))
+      flfp "forbidden non-word/arithmetic/escape use of fpu-profile pointer in op 476")
+    (s8d-forge irv td "d1_forge_cpuid_hot"
+      (s8d-rep1 mtxt "(435 0)" "(103)\n(435 0)")
+      fl "cached fpu-state-transfer leaf forbids cpuid/xgetbv/scratch-fxsave64 on hot path")
+    (s8d-forge irv td "d1_forge_no_cpuid_probe"
+      (s/replace-all mtxt "(103)" "(4 0 7)")
+      fl "xgetbv missing dominating CPUID(1).ECX OSXSAVE check")
+    (s8d-forge irv td "d1_forge_no_xgetbv_probe"
+      (s/replace-all mtxt "(104)" "(4 0 7)")
+      fl "forged store to xsd_xa_fpu_mask")
+    (s8d-forge irv td "d1_forge_noprobe_guard"
+      (s8d-rep1 mtxt "(28 0 0)\n(5 \"e\" \"rt_prim_oob\")\n(28 7 7)" "(28 7 7)")
+      fl "fxsave64 missing dominating non-null/align(16)/size(512)/probe-ran guards")
+    (s8d-forge irv td "d1_forge_short_buf"
+      (s8d-rep1 mtxt "(10 6 512)" "(10 6 500)")
+      fl "fxsave64 missing dominating non-null/align(16)/size(512)/probe-ran guards")
+    (s8d-forge irv td "d1_forge_wrong_prof_word"
+      (s8d-rep1 mtxt "(15 1 \"xsd_xa_fpu_size\")\n(2 1 1 0)" "(15 1 \"xsd_xa_fpu_mask\")\n(2 1 1 0)")
+      fl "xsave64 missing dominating per-base")
+    ;; Legacy FXSAVE & XSAVE leaves omitting profile references inside a module that declares a profile
+    (let ((leg-src (cat td "/leg_fx_xs.aln"))
+          (leg-mir (cat td "/leg_fx_xs.mir")))
+      (bytes-write-file
+        (cat "(def leg_fx ((b (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (x64-fxsave64! b) (return 0))\n"
+             "(def leg_xs ((b (slice u8 mut)) (m u64)) -> i64 (attrs fpu-state-transfer) (x64-xsave64! b m) (return 0))\n")
+        leg-src 420)
+      (s8d-ok "compile legacy fx/xs leaves for cached-module audit test"
+        (s8d-compile-argv alien (list "--target" "x86-64-none" "--allow-priv-isa" "-O2" "--emit-mir" leg-mir "--out-obj" (cat td "/leg_fx_xs.o")) leg-src))
+      (let* ((lm (read-file leg-mir))
+             (fx-ent (s8d-sub-between lm "(\"xfn:leg_fx\"" "(\"xfn:leg_xs\""))
+             (xs-ent (s8d-sub-between lm "(\"xfn:leg_xs\"" "\n))")))
+        (s8d-forge irv td "d1_forge_legacy_fx_in_prof_mod"
+          (s8d-rep1 mtxt "(\"xfn:fx_save\"" (cat fx-ent "\n(\"xfn:fx_save\""))
+          fl "fxsave64 missing dominating non-null/align(16)/size(512)/probe-ran guards")
+        (s8d-forge irv td "d1_forge_legacy_xs_in_prof_mod"
+          (s8d-rep1 mtxt "(\"xfn:fx_save\"" (cat xs-ent "\n(\"xfn:fx_save\""))
+          fl "cached fpu-state-transfer leaf forbids cpuid/xgetbv/scratch-fxsave64 on hot path")))
+    t))
+
+(def- s8d-test-x64-cached ((alien str) (irv str) (td str)) -> bool (!io !fs !exec)
+  (let ((src (cat td "/x64_cached.aln"))
+        (mir-o2 (cat td "/x64_cached_O2.mir"))
+        (obj-o2 (cat td "/x64_cached_O2.o")))
+    (bytes-write-file (s8d-x64-cached-src) src 420)
+    (s8d-test-x64-cached-opts alien td src (list "-O1" "-O2" "-Os"))
+    (let ((tool (sh/which "objdump")))
+      (if (null tool) (print "[SKIP] x64 cached FPU disassembly: objdump not found")
+        (let* ((od (s8d-ok "x64 cached FPU objdump" (list (str tool) "-d" "-M" "intel" obj-o2)))
+               (s-probe (s8d-sub-between od "<probe_fpu>:" "\n\n"))
+               (s-fxs (s8d-sub-between od "<fx_save>:" "\n\n"))
+               (s-fxr (s8d-sub-between od "<fx_restore>:" "\n\n"))
+               (s-xss (s8d-sub-between od "<xs_save>:" "\n\n"))
+               (s-xsr (s8d-sub-between od "<xs_restore>:" "\n\n")))
+          (s8d-check (not (s/contains od "(bad)")) "x64 cached FPU objdump zero (bad)")
+          (s8d-check (s/contains s-probe "cpuid") "probe_fpu executes cpuid")
+          (s8d-check (s/contains s-probe "fxsave64") "probe_fpu executes scratch fxsave64")
+          (s8d-check (and (not (s/contains s-fxs "cpuid")) (not (s/contains s-fxs "xgetbv")))
+                     "fx_save hot path has 0 cpuid and 0 xgetbv")
+          (s8d-check (and (not (s/contains s-fxr "cpuid")) (not (s/contains s-fxr "xgetbv")) (not (s/contains s-fxr "fxsave64")))
+                     "fx_restore hot path has 0 cpuid, 0 xgetbv, 0 scratch fxsave64")
+          (s8d-check (and (not (s/contains s-xss "cpuid")) (not (s/contains s-xss "xgetbv")))
+                     "xs_save hot path has 0 cpuid and 0 xgetbv")
+          (s8d-check (and (not (s/contains s-xsr "cpuid")) (not (s/contains s-xsr "xgetbv")) (not (s/contains s-xsr "fxsave64")))
+                     "xs_restore hot path has 0 cpuid, 0 xgetbv, 0 scratch fxsave64"))))
+    (let ((cc (s8d-native-gcc)))
+      (if (null cc) nil
+        (let ((cpath (cat td "/x64_cached_driver.c")) (bin (cat td "/x64_cached_driver")))
+          (bytes-write-file (s8d-x64-cached-c-harness) cpath 420)
+          (s8d-ok "x64 cached FPU C-ABI link" (list (str cc) "-O2" "-no-pie" cpath obj-o2 "-o" bin))
+          (let ((run (s8d-ok "x64 cached FPU live silicon (0xa5 XSAVE + 2-domain preempt)" (list bin))))
+            (s8d-check (s/contains run "X64_CACHED_FPU_OK")
+                       "x64 cached FPU live silicon reported X64_CACHED_FPU_OK")))))
+    (let ((mtxt (read-file mir-o2)))
+      (s8d-ok "D1: valid cached FPU MIR passes alien-ir-verify"
+        (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-priv-isa" "--air-file" mir-o2))
+      (s8d-test-d1-forgeries alien irv td mtxt))
+    (s8d-fail "x64-fpu-probe! rejected on flat --out-bin" "writable .bss"
+      (s8d-compile-argv alien (list "--target" "x86-64-none" "--allow-priv-isa" "--out-bin" (cat td "/x64_probe_fail.bin")) src))
+    (let ((noprobe (cat td "/x64_s36_noprobe.aln"))
+          (bin-ok (cat td "/x64_s36_noprobe.bin"))
+          (obj-ok (cat td "/x64_s36_noprobe.o")))
+      (bytes-write-file
+        (cat "(def fx_s ((b (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (x64-fxsave64! b) (return 0))\n"
+             "(def fx_r ((b (slice u8))) -> i64 (attrs fpu-state-transfer) (x64-fxrstor64! b) (return 0))\n")
+        noprobe 420)
+      (s8d-ok "x64 S3-6 fallback without probe still works on --out-bin"
+        (s8d-compile-argv alien (list "--target" "x86-64-none" "--allow-priv-isa" "--verify-ir" "--out-bin" bin-ok) noprobe))
+      (s8d-ok "x64 S3-6 without probe compiles cleanly to --out-obj"
+        (s8d-compile-argv alien (list "--target" "x86-64-none" "--allow-priv-isa" "--verify-ir" "--out-obj" obj-ok) noprobe))
+      (let ((tool (sh/which "objdump")))
+        (if (null tool) (print "[SKIP] x64 legacy symbol table: objdump not found")
+          (let ((syms (s8d-ok "x64 legacy object symbol table" (list (str tool) "-t" obj-ok))))
+            (s8d-check (not (s/contains syms "xsd_xa_fpu_"))
+                       "legacy object without x64-fpu-probe! emits zero xsd_xa_fpu_* static bytes")))))
+    t))
+
+;; ============================================================================
+;; 2. AArch64 NEON State Transfer (a64-fpsimd-save!/restore!) + ABI + QEMU + D2
+;; ============================================================================
+
+(def- s8d-a64-fpsimd-src () -> str
+  (s8d-lines
+    (list
+      "(def a64_save ((buf (slice u8 mut))) -> i64"
+      "  (attrs fpu-state-transfer)"
+      "  (a64-fpsimd-save! buf)"
+      "  (return 0))"
+      ""
+      "(def a64_restore ((buf (slice u8))) -> i64"
+      "  (attrs fpu-state-transfer)"
+      "  (a64-fpsimd-restore! buf)"
+      "  (return 0))"
+      ""
+      "(def a64_save_after_i64 ((tag i64) (buf (slice u8 mut))) -> i64"
+      "  (attrs fpu-state-transfer)"
+      "  (a64-fpsimd-save! buf)"
+      "  (return tag))"
+      ""
+      "(def a64_save_local () -> i64"
+      "  (attrs fpu-state-transfer)"
+      "  (local-buf scratch 528)"
+      "  (a64-fpsimd-save! scratch)"
+      "  (return 0))"
+      "")))
+
+(def- s8d-a64-fpsimd-caller-src () -> str
+  (cat (s8d-a64-fpsimd-src)
+       "\n(def a64_wrap_restore ((buf (slice u8))) -> i64\n"
+       "  (return (call-leaf a64_restore buf)))\n"
+       "\n(def a64_call_with_fp ((buf (slice u8)) (x f64) (y f64)) -> f64\n"
+       "  (let* ((s f64 (f64+ x y)) (r i64 (call-leaf a64_restore buf)))\n"
+       "    (if (= r 0) (return (f64+ s x)) (return y))))\n"))
+
+(def- s8d-a64-qemu-driver () -> str
+  (s8d-lines
+    (list
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <string.h>"
+      "extern int64_t a64_save(uint8_t *p, uint64_t n);"
+      "extern int64_t a64_restore(const uint8_t *p, uint64_t n);"
+      "extern int64_t a64_wrap_restore(const uint8_t *p, uint64_t n);"
+      "void rt_prim_oob(void) { __builtin_trap(); }"
+      "__attribute__((noinline)) static double check_d8_d15(const uint8_t *z) {"
+      "  register double r8 __asm__(\"d8\") = 5.0; register double r9 __asm__(\"d9\") = 6.25;"
+      "  register double r10 __asm__(\"d10\") = 7.5; register double r11 __asm__(\"d11\") = 8.75;"
+      "  register double r12 __asm__(\"d12\") = 9.0; register double r13 __asm__(\"d13\") = 10.25;"
+      "  register double r14 __asm__(\"d14\") = 11.5; register double r15 __asm__(\"d15\") = 12.75;"
+      "  __asm__ volatile(\"\" : \"+w\"(r8), \"+w\"(r9), \"+w\"(r10), \"+w\"(r11), \"+w\"(r12), \"+w\"(r13), \"+w\"(r14), \"+w\"(r15));"
+      "  (void)a64_wrap_restore(z, 528);"
+      "  __asm__ volatile(\"\" : \"+w\"(r8), \"+w\"(r9), \"+w\"(r10), \"+w\"(r11), \"+w\"(r12), \"+w\"(r13), \"+w\"(r14), \"+w\"(r15));"
+      "  if (r8!=5.0||r9!=6.25||r10!=7.5||r11!=8.75||r12!=9.0||r13!=10.25||r14!=11.5||r15!=12.75) return -1.0;"
+      "  return r8 + r15;"
+      "}"
+      "int main(void) {"
+      "  _Alignas(16) uint8_t z[528], dA[528], dB[528], cA[528], cB[528];"
+      "  memset(z, 0, sizeof(z)); memset(dA, 0, sizeof(dA)); memset(dB, 0, sizeof(dB));"
+      "  if (check_d8_d15(z) != 17.75) { fprintf(stderr, \"FAIL: d8..d15 clobbered\\n\"); return 1; }"
+      "  for (int i = 0; i < 512; i++) { dA[i] = (uint8_t)(0x10 + (i & 0x7f)); dB[i] = (uint8_t)(0x80 + (i & 0x7f)); }"
+      "  __asm__ volatile("
+      "    \"mov x0, %0\\n mov x1, #528\\n bl a64_restore\\n mov x0, %1\\n mov x1, #528\\n bl a64_save\\n\""
+      "    \"mov x0, %2\\n mov x1, #528\\n bl a64_restore\\n mov x0, %3\\n mov x1, #528\\n bl a64_save\\n\""
+      "    \"mov x0, %1\\n mov x1, #528\\n bl a64_restore\\n mov x0, %1\\n mov x1, #528\\n bl a64_save\\n\""
+      "    : : \"r\"(dA), \"r\"(cA), \"r\"(dB), \"r\"(cB)"
+      "    : \"x0\",\"x1\",\"x2\",\"x3\",\"x4\",\"x5\",\"x6\",\"x7\",\"x8\",\"x9\",\"x10\",\"x11\",\"x12\",\"x13\",\"x14\",\"x15\",\"x16\",\"x17\",\"x30\","
+      "      \"v0\",\"v1\",\"v2\",\"v3\",\"v4\",\"v5\",\"v6\",\"v7\",\"v8\",\"v9\",\"v10\",\"v11\",\"v12\",\"v13\",\"v14\",\"v15\","
+      "      \"v16\",\"v17\",\"v18\",\"v19\",\"v20\",\"v21\",\"v22\",\"v23\",\"v24\",\"v25\",\"v26\",\"v27\",\"v28\",\"v29\",\"v30\",\"v31\",\"memory\");"
+      "  if (memcmp(dA, cA, 512) != 0) { fprintf(stderr, \"FAIL: A64 domA mismatch\\n\"); return 2; }"
+      "  if (memcmp(dB, cB, 512) != 0) { fprintf(stderr, \"FAIL: A64 domB mismatch\\n\"); return 3; }"
+      "  printf(\"A64_QEMU_D8_D15_AND_2DOM_OK\\n\");"
+      "  return 0;"
+      "}"
+      "")))
+
+(def- s8d-test-a64-qemu ((td str) (obj str)) -> bool (!io !fs !exec)
+  (let ((cl (sh/which "clang")) (qm (sh/which "qemu-aarch64")) (sr (sh/getenv "ALIEN_A64_SYSROOT")))
+    (cond
+      ((or (null cl) (null qm) (null sr) (not (sh/file-p (cat sr "/usr/lib64/libc.so.6"))))
+       (progn (print "[SKIP] a64 QEMU wrapper d8..d15 + 2-domain test: clang/qemu-aarch64/ALIEN_A64_SYSROOT not found") t))
+      (t
+       (let ((cp (cat td "/a64_q_drv.c")) (bn (cat td "/a64_q_drv")))
+         (bytes-write-file (s8d-a64-qemu-driver) cp 420)
+         (s8d-ok "a64 QEMU wrapper d8..d15 + 2-domain clang/lld link"
+           (list (str cl) "--target=aarch64-linux-gnu" (cat "--sysroot=" sr) "-fuse-ld=lld" "-O2"
+                 "-nostartfiles" "-nodefaultlibs"
+                 (cat sr "/usr/lib64/crt1.o") (cat sr "/usr/lib64/crti.o") cp obj
+                 (cat sr "/usr/lib64/libc.so.6") (cat sr "/usr/lib64/libc_nonshared.a")
+                 (cat sr "/usr/lib/ld-linux-aarch64.so.1") (cat sr "/usr/lib64/crtn.o") "-o" bn))
+         (let ((out (s8d-ok "a64 QEMU wrapper d8..d15 + 2-domain live run" (list (str qm) "-L" sr bn))))
+           (s8d-check (s/contains out "A64_QEMU_D8_D15_AND_2DOM_OK")
+                      "a64 QEMU reported A64_QEMU_D8_D15_AND_2DOM_OK")))))))
+
+(def- s8d-test-a64-fpsimd-opts ((alien str) (td str) (src str) (opts (list str))) -> bool (!io !exec)
+  (if (null opts) t
+    (let* ((opt (car opts)) (tag (sub opt 1 (len opt)))
+           (obj (cat td "/a64_fpsimd_" tag ".o")) (mir (cat td "/a64_fpsimd_" tag ".mir")))
+      (s8d-ok (cat "a64 fpsimd save/restore + after-i64 + local-buf compile + --verify-ir (" opt ")")
+        (s8d-compile-argv alien (list "--target" "aarch64-none" "--allow-priv-isa" opt "--verify-ir"
+                                      "--emit-mir" mir "--out-obj" obj) src))
+      (s8d-test-a64-fpsimd-opts alien td src (cdr opts)))))
+
+(def- s8d-test-a64-d2-forgeries ((irv str) (td str) (mtxt str) (cmtxt str)) -> bool (!io !fs !exec)
+  (let ((fl (list "--target" "aarch64-none" "--strict-unpriv" "--allow-priv-isa"))
+        (flfp (list "--target" "aarch64-none" "--strict-unpriv" "--allow-priv-isa" "--allow-fp-simd")))
+    (s8d-forge irv td "d2_a64_forge_fpcr"
+      (s/replace-all mtxt "(msr-sysreg 17 23072)" "(msr-sysreg 0 23072)")
+      fl "MSR FPCR missing dominating guarded-buffer reserved-bit")
+    (s8d-forge irv td "d2_a64_forge_call"
+      (s8d-rep1 mtxt "(stp-q-off 0 1 " "(bl \"a64_restore\")\n(stp-q-off 0 1 ")
+      fl "forbidden call/indirect branch in call-free AArch64 (attrs fpu-state-transfer) leaf")
+    (s8d-forge irv td "d2_a64_forge_align"
+      (s8d-rep1 mtxt "(tst-bm 0 0 3)" "(cmp-i 0 0)")
+      fl "a64-fpsimd stp/ldp q-pair missing dominating non-null/align(16)/size(528) guards")
+    (s8d-forge irv td "d2_a64_forge_short_buf"
+      (s8d-rep1 mtxt "(cmp-i 1 528)" "(cmp-i 1 512)")
+      fl "a64-fpsimd stp/ldp q-pair missing dominating non-null/align(16)/size(528) guards")
+    (s8d-forge irv td "d2_a64_forge_stale_lo_movz"
+      (s8d-rep1 mtxt "(lbl \"a64_save\")" "(lbl \"a64_save\")\n(movz 0 4096 0)")
+      fl "a64-fpsimd stp/ldp q-pair missing dominating non-null/align(16)/size(528) guards")
+    (s8d-forge irv td "d2_a64_forge_stale_lo_ldur"
+      (s8d-rep1 mtxt "(lbl \"a64_save\")" "(lbl \"a64_save\")\n(ldur-x 0 0 0)")
+      fl "a64-fpsimd stp/ldp q-pair missing dominating non-null/align(16)/size(528) guards")
+    (s8d-forge irv td "d2_a64_forge_stale_cmps"
+      (s8d-rep1 mtxt "(tst-r 1 17)" "(movz 1 0 0)\n(tst-r 1 17)\n(movz 1 65535 3)")
+      fl "MSR FPCR missing dominating guarded-buffer reserved-bit")
+    (s8d-forge irv td "d2_a64_forge_stale_arm"
+      (s8d-rep1 mtxt "(tst-r 1 17)\n(bcond \"ne\" " "(movz 1 0 0)\n(and-r 2 1 17)\n(movz 1 65535 3)\n(cbnz 2 ")
+      fl "MSR FPCR missing dominating guarded-buffer reserved-bit")
+    (s8d-forge irv td "d2_a64_forge_ldpoff_clob"
+      (s8d-rep1 mtxt "(mov-rr 17 1)\n(msr-sysreg 17 23072)" "(mov-rr 17 1)\n(ldp-off 17 16 0 0)\n(msr-sysreg 17 23072)")
+      fl "MSR FPCR missing dominating guarded-buffer reserved-bit")
+    (s8d-forge irv td "d2_a64_forge_fpcr_off528"
+      (s8d-rep1 mtxt "(str-x 17 16 520)" "(str-x 17 16 528)")
+      fl "a64 FPCR store requires 64-bit str-x/stur-x at offset 520 of guarded buffer")
+    (s8d-forge irv td "d2_a64_forge_fpsr_strw"
+      (s8d-rep1 mtxt "(str-x 17 16 512)" "(str-w 17 16 512)")
+      fl "a64 FPSR store requires 64-bit str-x/stur-x at offset 512 of guarded buffer")
+    (s8d-forge irv td "d2_a64_forge_missing_q"
+      (s8d-rep1 mtxt "(stp-q-off 8 9 0 8)\n" "")
+      fl "incomplete a64-fpsimd-save! transfer")
+    (s8d-forge irv td "d2_a64_forge_wrong_q_off"
+      (s8d-rep1 mtxt "(ldp-q-off 8 9 0 8)" "(ldp-q-off 8 9 0 6)")
+      fl "a64-fpsimd q-pair must transfer (q2k, q2k+1) at exact offset 2k*16")
+    (s8d-forge irv td "d2_a64_forge_dup_q"
+      (s8d-rep1 mtxt "(stp-q-off 8 9 0 8)" "(stp-q-off 8 9 0 8)\n(stp-q-off 8 9 0 8)")
+      fl "duplicate a64-fpsimd q-pair transfer")
+    (s8d-forge irv td "d2_a64_forge_wrap_no_d8_save"
+      (s/replace-all (s/replace-all cmtxt "(stp-d-off " "(nop)\n;; (stp-d-off ") "(ldp-d-off " "(nop)\n;; (ldp-d-off ")
+      flfp "ret with unrestored callee-saved register(s) mask=32640")
+    t))
+
+(def- s8d-test-a64-fpsimd ((alien str) (irv str) (td str)) -> bool (!io !fs !exec)
+  (let ((src (cat td "/a64_fpsimd.aln"))
+        (csrc (cat td "/a64_fpsimd_caller.aln"))
+        (mir-o2 (cat td "/a64_fpsimd_O2.mir"))
+        (obj-o2 (cat td "/a64_fpsimd_O2.o"))
+        (cobj-o2 (cat td "/a64_fpsimd_caller.o"))
+        (cmir-o2 (cat td "/a64_fpsimd_caller.mir")))
+    (bytes-write-file (s8d-a64-fpsimd-src) src 420)
+    (bytes-write-file (s8d-a64-fpsimd-caller-src) csrc 420)
+    (s8d-test-a64-fpsimd-opts alien td src (list "-O1" "-O2" "-Os"))
+    (s8d-ok "a64 ordinary wrapper + f64 caller across fpu-state-transfer leaf passes --verify-ir (d8..d15 preserved)"
+      (s8d-compile-argv alien (list "--target" "aarch64-none" "--allow-priv-isa" "--allow-fp-simd" "-O2" "--verify-ir"
+                                    "--emit-mir" cmir-o2 "--out-obj" cobj-o2) csrc))
+    (s8d-test-a64-qemu td cobj-o2)
+    (let ((a64-od (sh/which "aarch64-linux-gnu-objdump")))
+      (if (null a64-od)
+        (print "[SKIP] a64 fpsimd objdump: aarch64-linux-gnu-objdump not found")
+        (let* ((od (s8d-ok "a64 fpsimd objdump" (list a64-od "-d" obj-o2)))
+               (s-save (s8d-sub-between od "<a64_save>:" "\n\n"))
+               (s-rest (s8d-sub-between od "<a64_restore>:" "\n\n")))
+          (s8d-check (not (s/contains od ".inst")) "a64 fpsimd objdump zero undefined .inst")
+          (s8d-check (fx= (s8d-count-substr s-save "\tstp\tq") 16) "a64_save emits exactly 16 stp q-pairs (q0..q31)")
+          (s8d-check (fx= (s8d-count-substr s-rest "\tldp\tq") 16) "a64_restore emits exactly 16 ldp q-pairs (q0..q31)")
+          (s8d-check (and (s/contains s-save "fpsr") (s/contains s-save "fpcr")) "a64_save reads FPSR and FPCR")
+          (s8d-check (and (s/contains s-rest "fpsr") (s/contains s-rest "fpcr")) "a64_restore writes FPSR and FPCR"))))
+    (s8d-ok "D2: valid a64 fpsimd MIR passes alien-ir-verify"
+      (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-priv-isa" "--air-file" mir-o2))
+    (s8d-test-a64-d2-forgeries irv td (read-file mir-o2) (read-file cmir-o2))
+    t))
+
+;; ============================================================================
+;; 3. Hosted & Freestanding FP Control Words (fp-env-enter!/leave!) + Barrier
+;; ============================================================================
+
+(def- s8d-fpenv-src () -> str
+  (s8d-lines
+    (list
+      "(def helper_add ((a f64) (b f64)) -> f64"
+      "  (return (f64+ a b)))"
+      ""
+      "(def fpe_compute ((save (slice u8 mut)) (a f64) (b f64)) -> f64"
+      "  (fp-env-enter! save)"
+      "  (let ((r f64 (call-leaf helper_add a b)))"
+      "    (fp-env-leave! save)"
+      "    (return r)))"
+      ""
+      "(def fpe_loop_barrier ((save (slice u8 mut)) (a f64) (b f64) (n i64)) -> f64"
+      "  (let ((i i64 0) (acc f64 0.0))"
+      "    (while (< i n)"
+      "      (fp-env-enter! save)"
+      "      (let ((v f64 (f64+ a b)))"
+      "        (set! acc (f64+ acc v)))"
+      "      (fp-env-leave! save)"
+      "      (set! i (+ i 1)))"
+      "    (return acc)))"
+      ""
+      "(def fpe_enter_only ((save (slice u8 mut))) -> i64"
+      "  (fp-env-enter! save)"
+      "  (return 0))"
+      ""
+      "(def fpe_leave_only ((save (slice u8))) -> i64"
+      "  (fp-env-leave! save)"
+      "  (return 0))"
+      ""
+      "(def fpe_after_i64 ((tag i64) (save (slice u8 mut))) -> i64"
+      "  (fp-env-enter! save)"
+      "  (fp-env-leave! save)"
+      "  (return tag))"
+      ""
+      "(def fpe_local () -> i64"
+      "  (local-buf save 24)"
+      "  (fp-env-enter! save)"
+      "  (fp-env-leave! save)"
+      "  (return 0))"
+      "")))
+
+(def- s8d-fpenv-c-harness () -> str
+  (s8d-lines
+    (list
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <string.h>"
+      "#include <signal.h>"
+      "#include <setjmp.h>"
+      "#include <xmmintrin.h>"
+      "extern double fpe_compute(uint8_t *p, uint64_t n, double a, double b);"
+      "extern double fpe_loop_barrier(uint8_t *p, uint64_t n, double a, double b, int64_t cnt);"
+      "extern int64_t fpe_leave_only(const uint8_t *p, uint64_t n);"
+      "static sigjmp_buf g_jb;"
+      "static void on_trap(int sig) { siglongjmp(g_jb, sig ? sig : 1); }"
+      "void rt_prim_oob(void) { __builtin_trap(); }"
+      "int main(void) {"
+      "  signal(SIGILL, on_trap); signal(SIGTRAP, on_trap);"
+      "  _Alignas(8) uint8_t save[24];"
+      "  memset(save, 0, sizeof(save));"
+      "  uint32_t orig = 0x1F80u | 0x6000u | 0x8000u | 0x0020u;"
+      "  _mm_setcsr(orig);"
+      "  double eps = 1.1102230246251568e-16;"
+      "  double r = fpe_compute(save, 24, 1.0, eps);"
+      "  uint32_t after = _mm_getcsr();"
+      "  if (r == 1.0) { fprintf(stderr, \"FAIL: fpe_compute did not run in IEEE RN mode\\n\"); return 30; }"
+      "  if (after != orig) { fprintf(stderr, \"FAIL: MXCSR not restored: got 0x%x want 0x%x\\n\", after, orig); return 31; }"
+      "  _mm_setcsr(orig);"
+      "  double rl = fpe_loop_barrier(save, 24, 1.0, eps, 3);"
+      "  uint32_t after_l = _mm_getcsr();"
+      "  if (rl <= 3.0) { fprintf(stderr, \"FAIL: -O2 hoisted/folded addsd across fp-env-enter! (rl=%.17g)\\n\", rl); return 32; }"
+      "  if (after_l != orig) { fprintf(stderr, \"FAIL: loop MXCSR not restored\\n\"); return 33; }"
+      "  _mm_setcsr(0x1F80u);"
+      "  double r2 = fpe_compute(save, 24, 2.5, 3.5);"
+      "  if (r2 != 6.0 || _mm_getcsr() != 0x1F80u) { fprintf(stderr, \"FAIL: default MXCSR fast path\\n\"); return 34; }"
+      "  int tr_short = 0;"
+      "  if (sigsetjmp(g_jb, 1) == 0) { (void)fpe_compute(save, 23, 1.0, 2.0); } else { tr_short = 1; }"
+      "  if (!tr_short) { fprintf(stderr, \"FAIL: 23B save did not trap\\n\"); return 35; }"
+      "  int tr_align = 0;"
+      "  if (sigsetjmp(g_jb, 1) == 0) { (void)fpe_compute(save + 4, 24, 1.0, 2.0); } else { tr_align = 1; }"
+      "  if (!tr_align) { fprintf(stderr, \"FAIL: unaligned save did not trap\\n\"); return 36; }"
+      "  uint32_t forged = 0x80001F80u;"
+      "  memcpy(save, &forged, 4);"
+      "  int tr_forged = 0;"
+      "  if (sigsetjmp(g_jb, 1) == 0) { (void)fpe_leave_only(save, 24); } else { tr_forged = 1; }"
+      "  if (!tr_forged) { fprintf(stderr, \"FAIL: forged MXCSR in fp-env-leave! did not trap\\n\"); return 37; }"
+      "  _Alignas(16) uint8_t fx[512] = {0};"
+      "  __asm__ volatile(\"fxsave64 %0\" : \"=m\" (fx));"
+      "  uint32_t mx_mask, daz = 0x1FC0u;"
+      "  memcpy(&mx_mask, fx + 28, 4);"
+      "  if (mx_mask & 0x40u) {"
+      "    _mm_setcsr(daz);"
+      "    if (fpe_compute(save, 24, 2.5, 3.5) != 6.0 || _mm_getcsr() != daz) return 38;"
+      "    _mm_setcsr(0x1F80u);"
+      "    puts(\"X64_DAZ_ROUNDTRIP_OK\");"
+      "  } else {"
+      "    memcpy(save, &daz, 4);"
+      "    if (sigsetjmp(g_jb, 1) == 0) { (void)fpe_leave_only(save, 24); return 39; }"
+      "    puts(\"X64_DAZ_REJECTED_OK\");"
+      "  }"
+      "  printf(\"X64_FP_ENV_OK\\n\");"
+      "  return 0;"
+      "}"
+      "")))
+
+(def- s8d-fpenv-compile-opts ((alien str) (td str) (src str) (tgt str) (opts (list str))) -> bool (!io !exec)
+  (if (null opts) t
+    (let* ((opt (car opts))
+           (tag (cat (s/replace-all tgt "-" "_") "_" (sub opt 1 (len opt))))
+           (obj (cat td "/fpenv_" tag ".o"))
+           (mir (cat td "/fpenv_" tag ".mir"))
+           (base (if (s/contains tgt "-linux") (list "--target" tgt "--alien-s") (list "--target" tgt))))
+      (s8d-ok (cat "fp-env-enter!/leave! compile + --verify-ir (" tgt " " opt ")")
+        (s8d-compile-argv alien (append base (list "--allow-fp-simd" opt "--verify-ir"
+                                                   "--emit-mir" mir "--out-obj" obj)) src))
+      (s8d-fpenv-compile-opts alien td src tgt (cdr opts)))))
+
+(def- s8d-fpenv-compile-tgts ((alien str) (td str) (src str) (tgts (list str))) -> bool (!io !exec)
+  (if (null tgts) t
+    (progn
+      (s8d-fpenv-compile-opts alien td src (car tgts) (list "-O1" "-O2" "-Os"))
+      (s8d-fpenv-compile-tgts alien td src (cdr tgts)))))
+
+(def- s8d-test-fpenv-forgeries ((irv str) (td str) (xm str) (am str)) -> bool (!io !fs !exec)
+  (let ((xf (list "--target" "x86-64-none" "--strict-unpriv" "--allow-fp-simd"))
+        (af (list "--target" "aarch64-none" "--strict-unpriv" "--allow-fp-simd")))
+    (s8d-forge irv td "d2_x64_forge_mask" (s/replace-all xm "-65472" "-65536") xf "ldmxcsr missing dominating validated MXCSR")
+    (s8d-forge irv td "d2_x64_forge_unval" (s8d-rep1 xm "(477 4 0)" "(142 4 0 65536)\n(477 4 0)") xf "ldmxcsr missing dominating validated MXCSR")
+    (s8d-forge irv td "d2_x64_forge_slot_142"
+      (s8d-rep1 xm "(12 4 16)\n(136 4 0 6)" "(4 0 8064)\n(3 5 -16 0)\n(142 5 -16 73600)\n(2 0 5 -16)\n(12 4 16)\n(136 4 0 0)")
+      xf "ldmxcsr missing dominating validated MXCSR")
+    (s8d-forge irv td "d2_x64_forge_476_retaddr" (s8d-rep1 xm "(476 1 0)" "(476 5 8)\n(476 1 0)") xf "stmxcsr requires offset 0 of a guarded")
+    (s8d-forge irv td "d2_x64_forge_476_redzone" (s8d-rep1 xm "(476 1 0)" "(476 4 -8)\n(476 1 0)") xf "stmxcsr requires offset 0 of a guarded")
+    (s8d-forge irv td "d2_x64_forge_476_off24" (s8d-rep1 xm "(476 1 0)" "(476 1 24)") xf "stmxcsr requires offset 0 of a guarded")
+    (s8d-forge irv td "d2_x64_forge_476_bad_shape" (s8d-rep1 xm "(476 1 0)" "(476 \"a\" 0)\n(476 1 0)") xf "invalid MXCSR memory operand in op 476")
+    (s8d-forge irv td "d2_x64_forge_enter_nolen" (s8d-rep1 xm "(10 6 24)\n(5 \"l\" \"rt_prim_oob\")\n" "") xf "stmxcsr requires offset 0 of a guarded")
+    (s8d-forge irv td "d2_x64_forge_leave_noguard"
+      (s8d-rep1 xm "(\"xfn:fpe_leave_only\" 0 0 t\n(\n(0 \"xfn:fpe_leave_only\")\n(18 5)\n(1 5 4)\n(20 0)\n(12 4 8)\n(28 7 7)\n(5 \"e\" \"rt_prim_oob\")\n(13 7 7)\n(5 \"ne\" \"rt_prim_oob\")\n(10 6 24)\n(5 \"l\" \"rt_prim_oob\")\n"
+                   "(\"xfn:fpe_leave_only\" 0 0 t\n(\n(0 \"xfn:fpe_leave_only\")\n(18 5)\n(1 5 4)\n(20 0)\n(12 4 8)\n")
+      xf "ldmxcsr missing dominating validated MXCSR")
+    (s8d-forge irv td "d2_x64_forge_isr_mode" (s8d-rep1 xm "(\"xfn:fpe_enter_only\" 0 0 t\n" "(\"xfn:fpe_enter_only\" 0 0 isr\n") xf "stmxcsr/ldmxcsr forbidden inside (attrs isr)")
+    (s8d-forge irv td "d2_x64_forge_reserved_455" (s8d-rep1 xm "(476 1 0)" "(455 1 0)\n(476 1 0)") xf "0..454, 476..477")
+    (s8d-forge irv td "d2_x64_forge_reserved_475" (s8d-rep1 xm "(476 1 0)" "(475 1 0)\n(476 1 0)") xf "0..454, 476..477")
+    (s8d-forge irv td "d2_a64_forge_fpe_fpcr" (s/replace-all am "(msr-sysreg 17 23072)" "(msr-sysreg 0 23072)") af "MSR FPCR missing dominating guarded-buffer reserved-bit")
+    (s8d-forge irv td "d2_a64_forge_fpe_fpsr_off24" (s8d-rep1 am "(str-x 17 16 8)" "(str-x 17 16 24)") af "a64 FPSR store requires 64-bit str-x/stur-x at offset 8 of guarded buffer")
+    (s8d-forge irv td "d2_a64_forge_fpe_enter_noguard"
+      (s8d-rep1 am "(\"fpe_enter_only\" 0 0 t\n(\n(lbl \"fpe_enter_only\")\n(cbz 0 \"rt_prim_oob\")\n(tst-bm 0 0 2)\n(bcond \"ne\" \"rt_prim_oob\")\n(cmp-i 1 24)\n(bcond \"lt\" \"rt_prim_oob\")\n"
+                   "(\"fpe_enter_only\" 0 0 t\n(\n(lbl \"fpe_enter_only\")\n")
+      af "a64 FPSR store requires 64-bit str-x/stur-x at offset 8 of guarded buffer")
+    (s8d-forge irv td "d2_a64_forge_fpe_leave_noguard"
+      (s8d-rep1 am "(\"fpe_leave_only\" 0 0 t\n(\n(lbl \"fpe_leave_only\")\n(cbz 0 \"rt_prim_oob\")\n(tst-bm 0 0 2)\n(ccmp-i 1 24 8 \"eq\")\n(bcond \"lt\" \"rt_prim_oob\")\n"
+                   "(\"fpe_leave_only\" 0 0 t\n(\n(lbl \"fpe_leave_only\")\n")
+      af "MSR FPCR missing dominating guarded-buffer reserved-bit")
+    (s8d-forge irv td "d2_a64_forge_fpe_sturw_slot"
+      (s8d-rep1 am "(msr-sysreg 17 23072)\n(lbl " "(stur-x 17 29 -8)\n(movz 2 1 1)\n(stur-w 2 29 -8)\n(ldur-x 17 29 -8)\n(msr-sysreg 17 23072)\n(lbl ")
+      af "MSR FPCR missing dominating guarded-buffer reserved-bit")
+    (s8d-forge irv td "d2_a64_forge_fpe_isr_mode" (s8d-rep1 am "(\"fpe_enter_only\" 0 0 t\n" "(\"fpe_enter_only\" 0 0 isr\n") af "AArch64 FPCR/FPSR access forbidden inside (attrs isr)")
+    t))
+
+(def- s8d-test-fp-env ((alien str) (irv str) (td str)) -> bool (!io !fs !exec)
+  (let ((src (cat td "/fpenv.aln"))
+        (x64-o2-obj (cat td "/fpenv_x86_64_none_O2.o"))
+        (x64-o2-mir (cat td "/fpenv_x86_64_none_O2.mir"))
+        (a64-o2-obj (cat td "/fpenv_aarch64_none_O2.o"))
+        (a64-o2-mir (cat td "/fpenv_aarch64_none_O2.mir")))
+    (bytes-write-file (s8d-fpenv-src) src 420)
+    (s8d-fpenv-compile-tgts alien td src (list "x86-64-none" "x86-64-linux" "aarch64-none" "aarch64-linux"))
+    (let ((tool (sh/which "objdump")))
+      (if (null tool) (print "[SKIP] x64 fp-env disassembly: objdump not found")
+        (let* ((od (s8d-ok "x64 fp-env objdump" (list (str tool) "-d" "-M" "intel" x64-o2-obj)))
+               (s-loop (s8d-sub-between od "<fpe_loop_barrier>:" "\n\n"))
+               (p-stm (s/index-of s-loop "stmxcsr"))
+               (p-add (s/index-of s-loop "addsd")))
+          (s8d-check (not (s/contains od "(bad)")) "x64 fp-env objdump zero (bad)")
+          (s8d-check (and (s/contains od "stmxcsr") (s/contains od "ldmxcsr")) "x64 fp-env emits stmxcsr and ldmxcsr")
+          (s8d-check (and (fx>= p-stm 0) (fx>= p-add 0) (fx< p-stm p-add))
+                     "x64 -O2 fp-env barrier: addsd NOT hoisted before stmxcsr"))))
+    (let ((a64-od (sh/which "aarch64-linux-gnu-objdump")))
+      (if (null a64-od)
+        (print "[SKIP] a64 fp-env objdump: aarch64-linux-gnu-objdump not found")
+        (let ((od (s8d-ok "a64 fp-env objdump" (list a64-od "-d" a64-o2-obj))))
+          (s8d-check (not (s/contains od ".inst")) "a64 fp-env objdump zero undefined .inst")
+          (s8d-check (and (s/contains od "fpcr") (s/contains od "fpsr")) "a64 fp-env emits mrs/msr fpcr and fpsr"))))
+    (let ((cc (s8d-native-gcc)))
+      (if (null cc) nil
+        (let ((cpath (cat td "/fpenv_driver.c")) (bin (cat td "/fpenv_driver")))
+          (bytes-write-file (s8d-fpenv-c-harness) cpath 420)
+          (s8d-ok "x64 fp-env C-ABI link" (list (str cc) "-O2" "-no-pie" cpath x64-o2-obj "-o" bin))
+          (let ((run (s8d-ok "x64 fp-env live silicon run" (list bin))))
+            (s8d-check (s/contains run "X64_FP_ENV_OK") "x64 fp-env live silicon reported X64_FP_ENV_OK")
+            (s8d-check (or (s/contains run "X64_DAZ_ROUNDTRIP_OK") (s/contains run "X64_DAZ_REJECTED_OK"))
+                       "x64 fp-env accepts DAZ only when enabled in the hardware mask")))))
+    (s8d-ok "D2: valid hosted a64 fp-env MIR passes standalone alien-ir-verify"
+      (list irv "--target" "aarch64-linux" "--strict-unpriv" "--allow-fp-simd" "--air-file"
+            (cat td "/fpenv_aarch64_linux_O2.mir")))
+    (s8d-ok "D2: valid x64 fp-env MIR passes alien-ir-verify"
+      (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-fp-simd" "--air-file" x64-o2-mir))
+    (s8d-fail "D2: rejects x64 fp-env MIR without --allow-fp-simd" "requires (attrs fpu-state-transfer)"
+      (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" x64-o2-mir))
+    (s8d-ok "D2: valid a64 fp-env MIR passes alien-ir-verify"
+      (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-fp-simd" "--air-file" a64-o2-mir))
+    (s8d-fail "D2: rejects a64 fp-env MIR without --allow-fp-simd" "without --allow-fp-simd"
+      (list irv "--target" "aarch64-none" "--strict-unpriv" "--air-file" a64-o2-mir))
+    ;; D3 fail-closed under --ct-check (Level B)
+    (s8d-fail "D3: x64 fp-env fails closed under --ct-check" "unmodeled MIR opcode 476 (fail closed)"
+      (list irv "--ct-level" "b" "--ct-check" "xfn:fpe_after_i64:0" "--air-file" x64-o2-mir))
+    (let* ((a-ct (cat td "/a64_ct_fpe.mir"))
+           (am-raw (read-file a64-o2-mir))
+           (am-ct (s/replace-all (s/replace-all am-raw "\"fpe_" "\"xfn:fpe_") "\"helper_add\"" "\"xfn:helper_add\"")))
+      (bytes-write-file am-ct a-ct 420)
+      (s8d-fail "D3: a64 fp-env fails closed under --ct-check" "unmodeled AArch64 MIR opcode mrs-sysreg (fail closed)"
+        (list irv "--ct-level" "b" "--ct-check" "xfn:fpe_after_i64:0" "--air-file" a-ct)))
+    (s8d-test-fpenv-forgeries irv td (read-file x64-o2-mir) (read-file a64-o2-mir))
+    t))
+
+;; ============================================================================
+;; 4. Valid Programs: Buffer Kinds, Guards, Control Flow and Live FP Values
+;; ============================================================================
+
+;; One `fp-env` leaf per supported buffer kind, guard form and control-flow shape; each returns a sum that differs
+;; between round-to-nearest and the driver's round-to-zero.
+(def- s8d-ok-fpenv-src () -> str
+  (s8d-lines
+    (list
+      "(static-buf sv 24 :align 8)" "(static-buf sm 24 :align 8)" "(static-buf pool 480 :align 16)"
+      "(def gf ((a f64) (b f64)) -> f64 (return (f64+ a b)))"
+      "(def gi ((a i64) (b i64)) -> i64 (return (+ a b)))"
+      "(def eh ((s (slice u8 mut))) -> i64 (fp-env-enter! s) (return 0))"
+      "(def lh ((s (slice u8))) -> i64 (fp-env-leave! s) (return 0))"
+      "(def v_static ((x f64) (y f64)) -> f64 (fp-env-enter! sv) (let ((r f64 (call-leaf gf x y))) (fp-env-leave! sv) (return r)))"
+      "(def v_sub ((b (slice u8 mut)) (x f64) (y f64)) -> f64 (slice-sub q b 8 40) (slice-sub s q 16 24) (fp-env-enter! s) (let ((r f64 (f64+ x y))) (fp-env-leave! s) (return r)))"
+      "(def v_ne ((b (slice u8 mut)) (x f64) (y f64)) -> f64 (if (!= (len b) 64) (return -1.0)) (fp-env-enter! b) (let ((r f64 (call-leaf gf x y))) (fp-env-leave! b) (return r)))"
+      "(def v_eq ((b (slice u8 mut)) (x f64) (y f64)) -> f64 (if (= (len b) 64) (progn (fp-env-enter! b) (let ((r f64 (f64+ x y))) (fp-env-leave! b) (return r)))) (return -1.0))"
+      "(def v_gt ((b (slice u8 mut)) (x f64) (y f64)) -> f64 (if (> (len b) 23) (progn (fp-env-enter! b) (let ((r f64 (f64+ x y))) (fp-env-leave! b) (return r)))) (return -1.0))"
+      "(def v_le ((b (slice u8 mut)) (x f64) (y f64)) -> f64 (if (<= (len b) 23) (return -1.0)) (fp-env-enter! b) (let ((r f64 (f64+ x y))) (fp-env-leave! b) (return r)))"
+      "(def v_stack ((a i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (b (slice u8 mut)) (x f64) (y f64)) -> f64 (fp-env-enter! b) (let ((r f64 (call-leaf gf x y))) (fp-env-leave! b) (if (!= (+ a (+ c (+ d (+ e (+ f (+ g h)))))) 28) (return -1.0)) (return r)))"
+      "(def v_loop ((b (slice u8 mut)) (n i64) (x f64) (y f64)) -> f64 (let ((acc f64 0.0) (i i64 0)) (while (< i n) (fp-env-enter! b) (set! acc (f64+ acc (call-leaf gf x y))) (if (= (call-leaf gi i n) 0) (set! acc 0.0)) (fp-env-leave! b) (set! i (+ i 1))) (return acc)))"
+      "(def v_branch ((c i64) (a (slice u8 mut)) (b (slice u8 mut)) (x f64) (y f64)) -> f64 (let ((r f64 0.0)) (if (= c 0) (progn (fp-env-enter! a) (set! r (f64+ x y)) (fp-env-leave! a)) (progn (fp-env-enter! b) (set! r (call-leaf gf x y)) (fp-env-leave! b))) (return r)))"
+      "(def v_cond ((c i64) (b (slice u8 mut)) (x f64) (y f64)) -> f64 (if (= c 0) (fp-env-enter! b)) (let ((r f64 (call-leaf gf x y))) (if (= c 0) (fp-env-leave! b)) (return r)))"
+      "(def v_nest ((a (slice u8 mut)) (x f64) (y f64)) -> f64 (local-buf lb 24) (fp-env-enter! a) (fp-env-enter! lb) (let ((r f64 (call-leaf gf x y))) (fp-env-leave! lb) (fp-env-leave! a) (return r)))"
+      "(def v_big ((x f64) (y f64)) -> f64 (local-buf lb 5000) (slice-sub s lb 4096 24) (fp-env-enter! s) (let ((r f64 (call-leaf gf x y))) (fp-env-leave! s) (return r)))"
+      "(def v_split ((x f64) (y f64)) -> f64 (local-buf lb 4160) (let ((z i64 (call-leaf eh lb)) (r f64 0.0)) (set! r (call-leaf gf x y)) (if (!= (+ z (call-leaf lh lb)) 0) (return -1.0)) (return r)))"
+      "(def v_dyn ((b (slice u8 mut)) (i i64) (x f64) (y f64)) -> f64 (slice-sub s b (* i 8) 24) (fp-env-enter! s) (let ((r f64 (call-leaf gf x y))) (fp-env-leave! s) (return r)))"
+      "(def v_dynlen ((b (slice u8 mut)) (i i64) (n i64) (x f64) (y f64)) -> f64 (slice-sub s b (* i 8) n) (fp-env-enter! s) (let ((r f64 (f64+ x y))) (fp-env-leave! s) (return r)))"
+      "(def v_dynst ((i i64) (x f64) (y f64)) -> f64 (slice-sub s pool (* i 24) 24) (fp-env-enter! s) (let ((r f64 (f64+ x y))) (fp-env-leave! s) (return r)))"
+      "(def v_dynst8 ((i i64) (x f64) (y f64)) -> f64 (slice-sub s pool (* i 8) 24) (fp-env-enter! s) (let ((r f64 (f64+ x y))) (fp-env-leave! s) (return r)))"
+      "(def v_fret ((x f64)) -> f64 (put-u8! sm 3 1) (return (f64+ x x)))"
+      "(def v_loopst ((k i64) (n i64) (x f64) (y f64)) -> f64 (slice-sub s pool (* k 8) 24) (let ((acc f64 0.0) (i i64 0)) (while (< i n) (fp-env-enter! s) (set! acc (f64+ acc (f64+ x y))) (fp-env-leave! s) (set! i (+ i 1))) (return acc)))"
+      "(def v_only ((i i64) (x f64) (y f64)) -> f64 (slice-sub s sm (* i 8) 24) (fp-env-enter! s) (let ((r f64 (f64+ x y))) (fp-env-leave! s) (return r)))"
+      "(def v_mix ((i i64) (n i64) (x f64) (y f64)) -> f64 (slice-sub s sm (* i 8) 24) (local-buf lb 536) (let* ((p i64 (+ (* n 3) 1)) (r f64 0.0)) (fp-env-enter! s) (set! r (call-leaf gf x y)) (fp-env-leave! s) (fp-env-enter! lb) (set! r (call-leaf gf r y)) (fp-env-leave! lb) (if (!= p 7) (return -2.0)) (return r)))"
+      "(def v_acc ((b (slice u8 mut)) (n i64) (want i64) (x f64) (y f64)) -> f64 (let ((i i64 0) (f f64 0.0) (a0 i64 0) (a1 i64 0) (a2 i64 0) (a3 i64 0) (a4 i64 0) (a5 i64 0) (a6 i64 0)) (while (< i n) (fp-env-enter! b) (set! f (f64+ f (f64+ x y))) (if (!= (bit-and i 1) 0) (set! a0 (+ a0 (* i 3)))) (if (!= (bit-and i 2) 0) (set! a1 (+ a1 (* i 4)))) (if (!= (bit-and i 4) 0) (set! a2 (+ a2 (* i 5)))) (if (!= (bit-and i 8) 0) (set! a3 (+ a3 (* i 6)))) (if (!= (bit-and i 16) 0) (set! a4 (+ a4 (* i 7)))) (if (!= (bit-and i 32) 0) (set! a5 (+ a5 (* i 8)))) (if (!= (bit-and i 64) 0) (set! a6 (+ a6 (* i 9)))) (fp-env-leave! b) (set! i (+ i 1))) (if (!= (+ a0 (+ a1 (+ a2 (+ a3 (+ a4 (+ a5 a6)))))) want) (return -1.0)) (return f)))"
+      "(def v_bigif ((c i64) (x f64) (y f64)) -> f64 (local-buf lb 4120) (if (= c 0) (fp-env-enter! lb)) (let ((r f64 (f64+ x y))) (if (= c 0) (fp-env-leave! lb)) (return r)))"
+      "(def v_spill ((b (slice u8 mut)) (o (slice u8 mut)) (n i64) (x f64) (y f64)) -> f64 (let* ((p i64 (* n 3)) (q i64 (* n 5)) (r i64 (* n 7)) (s i64 (* n 11)) (u i64 (* n 13)) (v i64 (* n 17))) (fp-env-enter! b) (let ((j i64 0)) (while (< j (len o)) (put-u8! o j (bit-and (+ j n) 127)) (set! j (+ j 1)))) (let ((w f64 (call-leaf gf x y)) (k i64 (call-leaf gi p q))) (fp-env-leave! b) (if (!= (+ k (+ r (+ s (+ u v)))) (* n 56)) (return -1.0)) (return w))))"
+      "")))
+
+;; Driver for `s8d-ok-fpenv-src`: every leaf must compute in round-to-nearest and give back the caller's control word.
+(def- s8d-ok-fpenv-drv () -> str
+  (s8d-lines
+    (list
+      "#include <stdint.h>" "#include <stdio.h>" "#include <string.h>"
+      "void rt_prim_oob(void) { __builtin_trap(); }"
+      "#if defined(__x86_64__)" "#define ALT 0x7F80u" "#define DEF 0x1F80u" "#define KEEP 0xFFC0u"
+      "static uint64_t rd(void) { uint32_t v; __asm__ volatile(\"stmxcsr %0\" : \"=m\"(v)); return v; }"
+      "static void wr(uint64_t x) { uint32_t v = (uint32_t)x; __asm__ volatile(\"ldmxcsr %0\" : : \"m\"(v)); }"
+      "#else" "#define ALT 0x01C00000u" "#define DEF 0u" "#define KEEP 0xFFFFFFFFu"
+      "static uint64_t rd(void) { uint64_t v; __asm__ volatile(\"mrs %0, fpcr\" : \"=r\"(v)); return v; }"
+      "static void wr(uint64_t v) { __asm__ volatile(\"msr fpcr, %0\" : : \"r\"(v)); }" "#endif"
+      "#define SL uint8_t *, int64_t" "#define DD double, double"
+      "double v_static(DD), v_sub(SL, DD), v_ne(SL, DD), v_eq(SL, DD), v_gt(SL, DD), v_le(SL, DD);"
+      "double v_stack(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, SL, DD), v_loop(SL, int64_t, DD);"
+      "double v_branch(int64_t, SL, SL, DD), v_cond(int64_t, SL, DD), v_nest(SL, DD), v_big(DD), v_split(DD), v_dyn(SL, int64_t, DD);"
+      "double v_dynlen(SL, int64_t, int64_t, DD), v_dynst(int64_t, DD), v_dynst8(int64_t, DD), v_only(int64_t, DD), v_fret(double), v_loopst(int64_t, int64_t, DD), v_mix(int64_t, int64_t, DD), v_acc(SL, int64_t, int64_t, DD), v_bigif(int64_t, DD), v_spill(SL, SL, int64_t, DD);"
+      "static int ran, bad;"
+      "#define T(call, want) do { wr(ALT); double r = (call); uint64_t c = rd(); wr(DEF); ran++; double w = (want); \\"
+      "  if (memcmp(&r, &w, 8) || ((c ^ ALT) & KEEP)) { bad = 1; fprintf(stderr, \"FAIL %s: %.17g want %.17g cr=%llx\\n\", #call, r, w, (unsigned long long)c); } } while (0)"
+      "int main(void) {"
+      "  static _Alignas(64) uint8_t a[64], b[64], o[40]; volatile double vx = 1.0, vy = 1.1102230246251568e-16; double x = vx, y = vy;"
+      ;; Volatile, so the expected sums are computed here in round-to-nearest and not moved past a mode change.
+      "  volatile double vs = x + y, vs2 = (x + y) + y, vs3 = (x + y) + (x + y) + (x + y); double s = vs, s2 = vs2, s3 = vs3;"
+      "  volatile double va = 0; int64_t want = 0; for (int i = 0; i < 100; i++) { va = va + s; for (int k = 0; k < 7; k++) if (i >> k & 1) want += i * (k + 3); } double s100 = va;"
+      "  T(v_static(x, y), s); T(v_sub(a, 64, x, y), s); T(v_ne(a, 64, x, y), s); T(v_ne(a, 63, x, y), -1.0); T(v_eq(a, 64, x, y), s); T(v_eq(a, 32, x, y), -1.0);"
+      "  T(v_gt(a, 24, x, y), s); T(v_gt(a, 23, x, y), -1.0); T(v_le(a, 24, x, y), s); T(v_le(a, 23, x, y), -1.0); T(v_stack(1, 2, 3, 4, 5, 6, 7, a, 64, x, y), s);"
+      "  T(v_loop(a, 64, 3, x, y), s3); T(v_loop(a, 64, 0, x, y), 0.0); T(v_branch(0, a, 64, b, 64, x, y), s); T(v_branch(1, a, 64, b, 64, x, y), s);"
+      "  T(v_cond(0, a, 64, x, y), s); T(v_nest(a, 64, x, y), s); T(v_big(x, y), s); T(v_split(x, y), s); T(v_dyn(a, 64, 5, x, y), s);"
+      "  T(v_dynlen(a, 64, 2, 24, x, y), s); T(v_dynst(19, x, y), s); T(v_dynst8(57, x, y), s); T(v_only(0, x, y), s); T(v_fret(x), 2.0); T(v_loopst(5, 3, x, y), s3); T(v_mix(0, 2, x, y), s2); T(v_acc(a, 64, 100, want, x, y), s100); T(v_bigif(0, x, y), s); T(v_spill(a, 64, o, 40, 9, x, y), s);"
+      "  if (!bad) printf(\"FPENV_VALID_OK %d\\n\", ran); return bad; }"
+      "")))
+
+;; Expand the placeholders for a program that writes the image's control word itself, as a constant or as `v`.
+(def- s8d-puts ((txt str) (x64 bool)) -> str
+  (let ((p (if x64 "put-u32! a 24 " "put-u64! a 520 ")))
+    (s/replace-all (s/replace-all txt "PUTC" (cat p (if x64 "8064" "0"))) "PUTV" (cat p "v"))))
+
+;; Transfer leaves over one save form `sv`, restore form `rs`, mask operand text `mask`, image size `n` and alignment `al`, each copying image `a`
+;; to image `b` through the registers, plus an ordinary wrapper per leaf that keeps FP values live across it.
+(def- s8d-ok-xfer-src ((sv str) (rs str) (mask str) (n str) (al str) (probe bool) (local bool)) -> str
+  (let* ((at-x " (attrs fpu-state-transfer) ")
+         (mk (lambda ((nm str) (ps str) (args str) (body str)) -> str
+               (cat "(def " nm " (" ps ") -> i64" at-x body " (return 7))\n"
+                    "(def w_" nm " (" ps " (x f64) (y f64)) -> f64 (let* ((s f64 (f64+ x y)) (r i64 (call-leaf " nm " " args "))) (if (= r 7) (return (f64+ s x)) (return -1.0))))\n")))
+         (two "(a (slice u8 mut)) (b (slice u8 mut))")
+         (txt (cat
+                "(static-buf img " n " :align " al ")\n(def gi ((a i64) (b i64)) -> i64 (return (+ a b)))\n"
+                (if probe "(def prb () -> i64 (x64-fpu-probe!) (return (call-leaf gi 3 4)))\n" "")
+                (funcall mk "cp" two "a b" "(REST a M) (SAVE b M)")
+                (funcall mk "cp_ne" two "a b" "(if (!= (len a) (+ 64 SIZE)) (return 1)) (if (<= (len b) (- SIZE 1)) (return 2)) (REST a M) (SAVE b M)")
+                (funcall mk "cp_sub" two "a b" "(slice-sub p a 64 SIZE) (slice-sub q b 64 SIZE) (REST p M) (SAVE q M)")
+                (funcall mk "cp_static" two "a b" "(REST a M) (SAVE img M) (REST img M) (SAVE b M)")
+                (funcall mk "cp_dyn" (cat two " (i i64)") "a b i" "(slice-sub p a (* i 64) SIZE) (REST p M) (SAVE b M)")
+                (funcall mk "cp_stack" (cat "(c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (k i64) " two) "c d e f g h k a b" "(REST a M) (SAVE b M)")
+                (funcall mk "cp_loop" (cat two " (i i64)") "a b i" "(let ((j i64 0)) (while (< j i) (REST a M) (SAVE b M) (set! j (+ j 1))))")
+                (funcall mk "cp_set" two "a b" "(PUTC) (REST a M) (SAVE b M)")
+                (funcall mk "cp_setv" (cat two " (v i64)") "a b v" "(PUTV) (REST a M) (SAVE b M)")
+                (funcall mk "br" (cat "(c i64) " two) "c a b" "(if (= c 0) (REST a M) (SAVE b M))")
+                (funcall mk "cp_two" (cat "(c i64) " two) "c a b" "(REST a M) (if (= c 0) (SAVE a M) (SAVE b M))")
+                (if local (cat (funcall mk "cp_local" two "a b" "(local-buf lb SIZE) (REST a M) (SAVE lb M) (REST lb M) (SAVE b M)")
+                               (funcall mk "cp_blob" "(b (slice u8 mut))" "b" "(REST (extern-blob img2) M) (SAVE b M)")
+                               (funcall mk "cp_big" two "a b" "(local-buf lb 5008) (slice-sub q lb 4096 SIZE) (REST a M) (SAVE q M) (REST q M) (SAVE b M)")) ""))))
+    (s/replace-all (s/replace-all (s/replace-all (s/replace-all (s8d-puts txt (s/contains sv "x64")) "(REST " (cat "(" rs " ")) "(SAVE " (cat "(" sv " ")) " M)" (cat mask ")")) "SIZE" n)))
+
+(def- s8d-ok-xfer-drv ((n str) (probe bool) (local bool)) -> str
+  (s8d-lines
+    (list
+      "#include <stdint.h>" "#include <stdio.h>" "#include <string.h>" "void rt_prim_oob(void) { __builtin_trap(); }"
+      "#define TWO uint8_t *, int64_t, uint8_t *, int64_t" "#define DD double, double"
+      "double w_cp(TWO, DD), w_cp_ne(TWO, DD), w_cp_sub(TWO, DD), w_cp_static(TWO, DD), w_cp_set(TWO, DD), w_cp_setv(TWO, int64_t, DD), w_cp_dyn(TWO, int64_t, DD), w_cp_loop(TWO, int64_t, DD);"
+      "double w_cp_stack(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, TWO, DD), w_br(int64_t, TWO, DD), w_cp_two(int64_t, TWO, DD);"
+      "double w_cp_local(TWO, DD), w_cp_big(TWO, DD), w_cp_blob(uint8_t *, int64_t, DD); int64_t prb(void);"
+      (cat "#define N " n)
+      "#if defined(__x86_64__)" "enum { RO = 160, RN = 256, CTL = 0x1F80 };" "#else" "enum { RO = 0, RN = 512, CTL = 0 };" "#endif"
+      "static _Alignas(64) uint8_t A[N + 192], B[N + 192]; static int ran, bad;"
+      "static void image(uint8_t *p) { memset(p, 0, N); for (int i = 0; i < RN; i++) p[RO + i] = (uint8_t)(i * 5 + 0x41);"
+      "#if defined(__x86_64__)"
+      "  uint32_t mx = 0x1F80; uint16_t cw = 0x37f; uint64_t bv = 3; memcpy(p, &cw, 2); memcpy(p + 24, &mx, 4); if (N >= 576) memcpy(p + 512, &bv, 8);"
+      "#endif"
+      "}"
+      ;; AAPCS64 callers may keep d8..d15 live across an ordinary wrapper.
+      "#if defined(__aarch64__)"
+      "#define LIVE register double k8 __asm__(\"d8\") = 5.0; register double k15 __asm__(\"d15\") = 12.75; __asm__ volatile(\"\" : \"+w\"(k8), \"+w\"(k15));"
+      "#define KEPT ({ __asm__ volatile(\"\" : \"+w\"(k8), \"+w\"(k15)); k8 == 5.0 && k15 == 12.75; })"
+      "#else" "#define LIVE" "#define KEPT 1" "#endif"
+      "#define T(call, src, dst) do { image(src); memset(B, 0xa5, sizeof B); LIVE double r = (call); int k = KEPT; ran++; \\"
+      "  if (r != 9.0 || !k || memcmp((src) + RO, (dst) + RO, RN)) { bad = 1; fprintf(stderr, \"FAIL %s: r=%g kept=%d\\n\", #call, r, k); } } while (0)"
+      "int main(void) { volatile double vx = 2.5, vy = 4.0; double x = vx, y = vy;"
+      (if probe "  if (prb() != 7) { fprintf(stderr, \"FAIL: probe\\n\"); return 9; }" "")
+      "  T(w_cp(A, N, B, N, x, y), A, B); T(w_cp_ne(A, N + 64, B, N, x, y), A, B); T(w_cp_sub(A, N + 64, B, N + 64, x, y), A + 64, B + 64); T(w_cp_static(A, N, B, N, x, y), A, B); T(w_cp_set(A, N, B, N, x, y), A, B); T(w_cp_setv(A, N, B, N, CTL, x, y), A, B);"
+      "  T(w_cp_dyn(A, N + 192, B, N, 2, x, y), A + 128, B); T(w_cp_stack(1, 2, 3, 4, 5, 6, 7, A, N, B, N, x, y), A, B); T(w_cp_loop(A, N, B, N, 3, x, y), A, B);"
+      "  T(w_br(0, A, N, B, N, x, y), A, A); T(w_cp_two(0, A, N, B, N, x, y), A, A); T(w_cp_two(1, A, N, B, N, x, y), A, B);"
+      (if local "  T(w_cp_local(A, N, B, N, x, y), A, B); T(w_cp_big(A, N, B, N, x, y), A, B); T(w_cp_blob(B, N, x, y), A, B);" "")
+      "  if (!bad) printf(\"XFER_VALID_OK %d\\n\", ran); return bad; }"
+      "")))
+
+;; Link `obj` with C driver `drv` and run it on this x86-64 host or under qemu-aarch64; prints SKIP when a tool is missing.
+(def- s8d-live ((td str) (tag str) (a64 bool) (drv str) (obj str) (want str)) -> bool (!io !fs !exec)
+  (let* ((cp (cat td "/" tag ".c")) (bn (cat td "/" tag ".exe")) (sr0 (sh/getenv "ALIEN_A64_SYSROOT")) (sr (if (stringp sr0) sr0 ""))
+         (cc (if a64 (sh/which "clang") (s8d-native-gcc))) (qm (if a64 (sh/which "qemu-aarch64") "native")))
+    (cond
+      ((or (null cc) (null qm) (and a64 (not (sh/file-p (cat sr "/usr/lib64/libc.so.6")))))
+       (progn (print (cat "[SKIP] " tag " live run: " (if a64 "clang/qemu-aarch64/ALIEN_A64_SYSROOT" "native gcc") " not found")) t))
+      (t (progn
+           (bytes-write-file drv cp 420)
+           (s8d-ok (cat tag " link")
+             (if a64
+               (list (str cc) "--target=aarch64-linux-gnu" (cat "--sysroot=" sr) "-fuse-ld=lld" "-O1" "-nostartfiles" "-nodefaultlibs"
+                     (cat sr "/usr/lib64/crt1.o") (cat sr "/usr/lib64/crti.o") cp obj (cat sr "/usr/lib64/libc.so.6")
+                     (cat sr "/usr/lib64/libc_nonshared.a") (cat sr "/usr/lib/ld-linux-aarch64.so.1") (cat sr "/usr/lib64/crtn.o") "-o" bn)
+               (list (str cc) "-O1" "-no-pie" cp obj "-o" bn)))
+           (s8d-check (s/contains (s8d-ok (cat tag " live run") (if a64 (list (str qm) "-L" sr bn) (list bn))) want) (cat tag " reported " want)))))))
+
+;; Compile, verify and run one valid-program source at every optimization level.
+(def- s8d-valid-opts ((alien str) (td str) (tag str) (tgt str) (src str) (flags (list str)) (drv str) (want str) (opts (list str))) -> bool (!io !fs !exec)
+  (if (null opts) t
+    (let* ((t1 (cat tag "_" (s/replace-all tgt "-" "_") (car opts))) (sp (cat td "/" t1 ".aln")) (obj (cat td "/" t1 ".o")))
+      (bytes-write-file src sp 420)
+      (s8d-ok (cat "valid programs " t1 " compile + --verify-ir")
+        (s8d-compile-argv alien (append (list "--target" tgt "--allow-fp-simd" "--allow-static-mut" (car opts) "--verify-ir" "--out-obj" obj) flags) sp))
+      (s8d-live td t1 (s/contains tgt "aarch64") drv obj want)
+      (s8d-valid-opts alien td tag tgt src flags drv want (cdr opts)))))
+
+(def- s8d-valid-fpenv ((alien str) (td str) (tgt str) (flags (list str))) -> bool (!io !fs !exec)
+  (s8d-valid-opts alien td "fpenv" tgt (s8d-ok-fpenv-src) flags (s8d-ok-fpenv-drv) "FPENV_VALID_OK 30" (list "-O1" "-O2" "-Os")))
+
+;; The `n`-byte transfer image that the C driver's `image` builds, for embedding as a read-only blob.
+(def- s8d-image ((x64 bool) (n i64) (i i64) (acc (list str))) -> str
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (let ((ro (if x64 160 0)) (rn (if x64 256 512)))
+      (s8d-image x64 n (fx+ i 1)
+        (cons (bytes-byte (cond ((and (fx>= i ro) (fx< i (fx+ ro rn))) (fxand (fx+ (fx* (fx- i ro) 5) 65) 255)) ((not x64) 0)
+                                ((fx= i 0) 127) ((fx= i 1) 3) ((fx= i 24) 128) ((fx= i 25) 31) (t 0)))
+          acc)))))
+
+;; `forms` is `(save restore mask-text size alignment)`.
+(def- s8d-valid-xfer ((alien str) (td str) (tag str) (tgt str) (forms (list str)) (probe bool) (local bool)) -> bool (!io !fs !exec)
+  (let ((n (at forms 3)) (bp (cat td "/" tag "_img.bin")))
+    (if local (bytes-write-file (s8d-image (s/contains tgt "x86") (if (equal n "512") 512 528) 0 nil) bp 420) nil)
+    (s8d-valid-opts alien td tag tgt (s8d-ok-xfer-src (at forms 0) (at forms 1) (at forms 2) n (at forms 4) probe local)
+      (if local (list "--allow-priv-isa" "--embed-blob" (cat "img2=" bp)) (list "--allow-priv-isa"))
+      (s8d-ok-xfer-drv n probe local) (if local "XFER_VALID_OK 15" "XFER_VALID_OK 12") (list "-O1" "-O2" "-Os"))))
+
+;; Every valid program must compile, verify and compute the right result on both architectures.
+(def- s8d-test-valid ((alien str) (td str)) -> bool (!io !fs !exec)
+  (let ((xl (cat td "/xs_local.aln"))
+        (nf (list "a64-fpsimd-save!" "a64-fpsimd-restore!" "" "528" "16"))
+        (fx (list "x64-fxsave64!" "x64-fxrstor64!" "" "512" "16"))
+        (xs (list "x64-xsave64!" "x64-xrstor64!" " 3" "11072" "64")))
+    (s8d-valid-fpenv alien td "x86-64-none" nil)
+    (s8d-valid-fpenv alien td "x86-64-linux" (list "--alien-s"))
+    (s8d-valid-fpenv alien td "aarch64-none" nil)
+    (s8d-valid-fpenv alien td "aarch64-linux" (list "--alien-s"))
+    (s8d-valid-xfer alien td "neon" "aarch64-none" nf nil t)
+    (s8d-valid-xfer alien td "fx" "x86-64-none" fx nil t)
+    (s8d-valid-xfer alien td "fxp" "x86-64-none" fx t t)
+    ;; XSAVE needs 64-byte alignment, which a local buffer does not promise, so its local forms are only compiled. The live
+    ;; images are large enough for a host that enables AMX tile state.
+    (s8d-valid-xfer alien td "xs" "x86-64-none" xs nil nil)
+    (s8d-valid-xfer alien td "xsp" "x86-64-none" xs t nil)
+    (bytes-write-file
+      (cat "(def prb () -> i64 (x64-fpu-probe!) (return 0))\n"
+           "(def xl ((m u64)) -> i64 (attrs fpu-state-transfer) (local-buf b 2752) (x64-xsave64! b m) (x64-xrstor64! b m) (return 0))\n"
+           "(def xe ((m u64)) -> i64 (attrs fpu-state-transfer) (local-buf b 576) (x64-xsave64! b m) (return 0))\n") xl 420)
+    ;; A leaf returning f64 already sets rax to a constant, so clearing a static address left in it would only add code.
+    (let ((fs (cat td "/fret.aln")) (fm (cat td "/fret.mir")))
+      (bytes-write-file "(static-buf sm 24 :align 8)\n(def fret ((x f64)) -> f64 (put-u8! sm 3 1) (return (f64+ x x)))\n" fs 420)
+      (s8d-ok "f64 leaf over a static buffer verifies"
+        (s8d-compile-argv alien (list "--target" "x86-64-none" "--allow-fp-simd" "--allow-static-mut" "--verify-ir" "--emit-mir" fm "--out-obj" (cat td "/fret.o")) fs))
+      (s8d-check (s/contains (read-file fm) "(4 0 7)\n(21)") "f64 leaf over a static buffer does not clear rax twice")
+      ;; An FP instruction on d0 does not write x0.
+      (bytes-write-file "(static-buf sm 24 :align 8)\n(def fret ((x f64) (o (slice u8 mut))) -> f64 (put-u8! o 0 1) (return (f64* x x)))\n" fs 420)
+      (s8d-ok "AArch64 f64 leaf beside a static buffer verifies"
+        (s8d-compile-argv alien (list "--target" "aarch64-none" "--allow-fp-simd" "--allow-static-mut" "--verify-ir" "--emit-mir" fm "--out-obj" (cat td "/fret.o")) fs))
+      (s8d-check (not (s/contains (read-file fm) "(movz 0 0 0)")) "AArch64 f64 leaf that never writes x0 does not clear it")
+      ;; `fmov x0, d0` does.
+      (bytes-write-file "(static-buf sm 24 :align 8)\n(def fret ((x f64) (o (slice u8 mut))) -> f64 (put-u8! o 0 1) (let ((k i64 (f64->bits x))) (put-u64! sm 0 k) (return (f64+ x x))))\n" fs 420)
+      (s8d-ok "AArch64 f64 leaf that moves FP bits into x0 verifies"
+        (s8d-compile-argv alien (list "--target" "aarch64-none" "--allow-fp-simd" "--allow-static-mut" "--verify-ir" "--emit-mir" fm "--out-obj" (cat td "/fret.o")) fs))
+      (s8d-check (and (s/contains (read-file fm) "(fmov-xd 0 0)") (s/contains (read-file fm) "(movz 0 0 0)")) "AArch64 f64 leaf that moves FP bits into x0 clears it"))
+    (s8d-ok "cached XSAVE/XRSTOR on local buffers verify at -O2"
+      (s8d-compile-argv alien (list "--target" "x86-64-none" "--allow-priv-isa" "-O2" "--verify-ir" "--out-obj" (cat td "/xl.o")) xl))
+    t))
+
+;; ============================================================================
+;; 5. Edited Machine Code: Each Case Changes One Verified Module
+;; ============================================================================
+
+;; A case is `(name function expected old new ...)`: every `old` text of the function is replaced by its `new` text, and the
+;; result must pass (`pass`) or fail with the diagnostic named by `expected`.
+(def- s8d-needle (k) -> str
+  (case k
+    (fpcr "MSR FPCR missing dominating guarded-buffer reserved-bit") (fpcr-st "a64 FPCR store requires 64-bit str-x/stur-x at offset 0 of guarded buffer") (fpsr "MSR FPSR missing dominating 64-bit load from guarded buffer") (fpsr-st "a64 FPSR store requires 64-bit str-x/stur-x at offset 8 of guarded buffer")
+    (ldmx "ldmxcsr missing dominating validated MXCSR") (stmx "stmxcsr requires offset 0 of a guarded non-null/align(8)/size(24) fp-env buffer")
+    (scratch "requires 16B-aligned >= 512B [rsp] stack scratch") (qpair "a64-fpsimd stp/ldp q-pair missing dominating non-null/align(16)/size(528) guards")
+    (inc-save "incomplete a64-fpsimd-save! transfer") (inc-rest "incomplete a64-fpsimd-restore! transfer")
+    (fxs "fxsave64 missing dominating") (fxr "fxrstor64 missing dominating") (xss "xsave64 missing dominating") (xrs "xrstor64 missing dominating")
+    (dead "forbidden store to fpu-profile word in unreachable code") (esc "forbidden escape of fpu-profile pointer across call")
+    (prov "forged store to xsd_xa_fpu_mask") (prov-size "forged store to xsd_xa_fpu_size") (prov-mxcsr "forged store to xsd_xa_fpu_mxcsr") (static "static xsd_pool access") (ro "store through a read-only .rodata address")
+    (bm-sp "invalid logical bitmask operand (rd=31 writes sp)") (shape "IR-VERIFY FAIL")
+    (no-table "indirect jump without a resolved jump table in a function that controls FP state") (unseen "FP-control or state-transfer instruction in code the analysis never reaches")
+    (no-label "branch to unresolved label") (xgetbv "xgetbv missing dominating CPUID(1).ECX OSXSAVE check or XCR index 0")
+    (ext-br "forbidden external branch in call-free AArch64 (attrs fpu-state-transfer) leaf") (bad-op "unknown or disallowed AArch64 opcode") (else (error "[FAIL] unknown expected diagnostic"))))
+
+(def- s8d-q-pairs ((op str) (k i64) (acc str)) -> str
+  (if (fx>= k 32) acc (s8d-q-pairs op (fx+ k 2) (cat acc "(" op " " (str k) " " (str (fx+ k 1)) " 0 " (str k) ")"))))
+(def- s8d-mir-lines ((txt str)) -> str
+  (s/replace-all (s/replace-all (s/replace-all txt "ALLQ" (s8d-q-pairs "stp-q-off" 0 "")) "ALLR" (s8d-q-pairs "ldp-q-off" 0 "")) ")(" ")\n("))
+(def- s8d-edit ((txt str) (eds list)) -> str
+  (if (null eds) txt (s8d-edit (s8d-rep1 txt (s8d-mir-lines (nth 0 eds)) (s8d-mir-lines (nth 1 eds))) (cdr (cdr eds)))))
+(def- s8d-edit-fn ((txt str) (fn str) (eds list)) -> str
+  (let* ((i0 (s/index-of txt (cat "(\"xfn:" fn "\" "))) (i (if (fx< i0 0) (s/index-of txt (cat "(\"" fn "\" ")) i0)))
+    (if (fx< i 0) (error (cat "[FAIL] no function " fn)) (cat (sub txt 0 i) (s8d-edit (sub txt i (len txt)) eds)))))
+(def- s8d-run-cases ((irv str) (td str) (tag str) (txt str) (flags (list str)) (cases list)) -> bool (!io !fs !exec)
+  (if (null cases) t
+    (let* ((c (car cases)) (name (cat tag " " (nth 0 c))) (m (s8d-edit-fn txt (nth 1 c) (cdr (cdr (cdr c))))))
+      (if (eq (nth 2 c) 'pass)
+        (let ((p (cat td "/case.mir")))
+          (bytes-write-file m p 420)
+          (s8d-ok (cat name " still verifies") (cons irv (append flags (list "--air-file" p)))))
+        (s8d-forge irv td (s/replace-all name " " "_") m flags (s8d-needle (nth 2 c))))
+      (s8d-run-cases irv td tag txt flags (cdr cases)))))
+
+(def- s8d-cases-env-a64 () -> any
+  '(("sp_addext" "lv" fpcr "(mov-rr 17 1)(msr-sysreg 17 23072)" "(stp-pre 29 30 31 -2)(mov-rr 29 31)(sub-i 31 31 32)(stur-x 1 29 -16)(movz 3 65535 3)(movz 4 16 0)(add-ext 31 31 4)(str-x 3 31 0)(ldur-x 1 29 -16)(mov-rr 31 29)(ldp-post 29 30 31 2)(mov-rr 17 1)(msr-sysreg 17 23072)")
+    ("sp_subext" "lv" fpcr "(mov-rr 17 1)(msr-sysreg 17 23072)" "(stp-pre 29 30 31 -2)(mov-rr 29 31)(sub-i 31 31 32)(stur-x 1 29 -16)(movz 3 65535 3)(movz 4 16 0)(sub-ext 31 31 4)(str-x 3 31 32)(ldur-x 1 29 -16)(mov-rr 31 29)(ldp-post 29 30 31 2)(mov-rr 17 1)(msr-sysreg 17 23072)")
+    ("sp_addi" "lv" fpcr "(mov-rr 17 1)(msr-sysreg 17 23072)" "(stp-pre 29 30 31 -2)(mov-rr 29 31)(sub-i 31 31 32)(stur-x 1 29 -16)(movz 3 65535 3)(movz 4 16 0)(add-i 31 31 16)(str-x 3 31 0)(ldur-x 1 29 -16)(mov-rr 31 29)(ldp-post 29 30 31 2)(mov-rr 17 1)(msr-sysreg 17 23072)")
+    ("sp_addext_unk" "lv" fpcr "(mov-rr 17 1)(msr-sysreg 17 23072)" "(stp-pre 29 30 31 -2)(mov-rr 29 31)(sub-i 31 31 32)(stur-x 1 29 -16)(movz 3 65535 3)(movz 4 16 0)(add-ext 31 31 5)(str-x 3 31 0)(ldur-x 1 29 -16)(mov-rr 31 29)(ldp-post 29 30 31 2)(mov-rr 17 1)(msr-sysreg 17 23072)")
+    ("sp_andbm" "lv" bm-sp "(mov-rr 17 1)(msr-sysreg 17 23072)" "(stp-pre 29 30 31 -2)(mov-rr 29 31)(sub-i 31 31 32)(stur-x 1 29 -16)(movz 3 65535 3)(movz 4 16 0)(and-bm 31 31 0 59)(str-x 3 31 0)(ldur-x 1 29 -16)(mov-rr 31 29)(ldp-post 29 30 31 2)(mov-rr 17 1)(msr-sysreg 17 23072)")
+    ("sp_orrbm" "lv" bm-sp "(mov-rr 17 1)(msr-sysreg 17 23072)" "(stp-pre 29 30 31 -2)(mov-rr 29 31)(sub-i 31 31 32)(stur-x 1 29 -16)(movz 3 65535 3)(movz 4 16 0)(orr-bm 31 31 60 0)(str-x 3 31 0)(ldur-x 1 29 -16)(mov-rr 31 29)(ldp-post 29 30 31 2)(mov-rr 17 1)(msr-sysreg 17 23072)")
+    ("sp_movrr" "lv" fpcr "(mov-rr 17 1)(msr-sysreg 17 23072)" "(stp-pre 29 30 31 -2)(mov-rr 29 31)(sub-i 31 31 32)(stur-x 1 29 -16)(movz 3 65535 3)(movz 4 16 0)(mov-rr 31 5)(str-x 3 31 0)(ldur-x 1 29 -16)(mov-rr 31 29)(ldp-post 29 30 31 2)(mov-rr 17 1)(msr-sysreg 17 23072)")
+    ("sp_ldppost" "lv" fpcr "(mov-rr 17 1)(msr-sysreg 17 23072)" "(stp-pre 29 30 31 -2)(mov-rr 29 31)(sub-i 31 31 32)(stur-x 1 29 -16)(movz 3 65535 3)(movz 4 16 0)(ldp-post 5 6 31 2)(str-x 3 31 0)(ldur-x 1 29 -16)(mov-rr 31 29)(ldp-post 29 30 31 2)(mov-rr 17 1)(msr-sysreg 17 23072)")
+    ("sp_stppre" "lv" fpcr "(mov-rr 17 1)(msr-sysreg 17 23072)" "(stp-pre 29 30 31 -2)(mov-rr 29 31)(sub-i 31 31 32)(stur-x 1 29 -16)(movz 3 65535 3)(movz 4 16 0)(add-i 31 31 32)(stp-pre 3 3 31 -2)(ldur-x 1 29 -16)(mov-rr 31 29)(ldp-post 29 30 31 2)(mov-rr 17 1)(msr-sysreg 17 23072)")
+    ("sp_ok_control" "lv" pass "(mov-rr 17 1)(msr-sysreg 17 23072)" "(stp-pre 29 30 31 -2)(mov-rr 29 31)(sub-i 31 31 32)(stur-x 1 29 -16)(movz 3 65535 3)(add-i 31 31 16)(ldur-x 1 29 -16)(mov-rr 31 29)(ldp-post 29 30 31 2)(mov-rr 17 1)(msr-sysreg 17 23072)")
+    ("slot_ok_ext" "lv" pass "(mov-rr 17 1)(msr-sysreg 17 23072)" "(stp-pre 29 30 31 -2)(mov-rr 29 31)(sub-i 31 31 32)(stur-x 1 29 -16)(movz 3 65535 3)(movz 4 16 0)(sub-ext 31 31 4)(str-x 3 31 0)(add-ext 31 31 4)(ldur-x 1 29 -16)(mov-rr 31 29)(ldp-post 29 30 31 2)(mov-rr 17 1)(msr-sysreg 17 23072)")
+    ("loop_swap" "lp" fpsr-st "(add-i 20 20 1)" "(add-i 20 20 1)(mov-rr 23 25)")
+    ("loop_ptr_adv" "lp" fpsr-st "(add-i 20 20 1)" "(add-i 20 20 1)(add-i 23 23 16)")
+    ("ccmp_nz" "lv" fpcr "(ccmp-i 1 24 8 \"eq\")" "(ccmp-i 1 24 0 \"eq\")")
+    ("sp_above_slot" "lv" fpcr "(mov-rr 17 1)(msr-sysreg 17 23072)" "(stp-pre 29 30 31 -2)(mov-rr 29 31)(sub-i 31 31 32)(stur-x 1 29 -16)(add-i 31 31 32)(ldur-x 1 29 -16)(mov-rr 31 29)(ldp-post 29 30 31 2)(mov-rr 17 1)(msr-sysreg 17 23072)")
+    ("sp_unknown" "lv" fpcr "(mov-rr 17 1)(msr-sysreg 17 23072)" "(stp-pre 29 30 31 -2)(mov-rr 29 31)(sub-i 31 31 32)(stur-x 1 29 -16)(add-ext 31 31 5)(ldur-x 1 29 -16)(mov-rr 31 29)(ldp-post 29 30 31 2)(mov-rr 17 1)(msr-sysreg 17 23072)")
+    ("fpcr_unchecked" "lv" fpcr "(tst-r 1 17)(bcond \"ne\" \"rt_prim_oob\")" "")
+    ("fpsr_from_fpcr_word" "lv" fpsr "(mov-rr 17 2)(msr-sysreg 17 23073)" "(mov-rr 17 1)(msr-sysreg 17 23073)")
+    ("flags_after_sub" "en" fpsr-st "(cmp-i 1 24)(bcond \"lt\" \"rt_prim_oob\")" "(cmp-i 1 24)(subs-r 9 9 10)(bcond \"lt\" \"rt_prim_oob\")")
+    ("fpcr_store_pair" "en" fpcr-st "(str-x 17 16 0)" "(stp-off 5 17 16 -1)")
+    ;; `imms` 32 with N = 0 repeats one bit in every 16, and 58 three bits in every 4: neither is a run of low ones.
+    ("bm0_clear_mask" "en" fpcr "(movk 16 1992 1)" "(movk 16 1992 1)(and-bm0 16 16 0 32)")
+    ("bm0_clear_mask_ok" "en" pass "(movk 16 1992 1)" "(movk 16 1992 1)(and-bm0 16 16 0 27)")
+    ("bm0_test" "lv" fpcr "(tst-r 1 17)(bcond \"ne\" \"rt_prim_oob\")" "(movz 17 63488 3)(tst-r 1 17)(bcond \"ne\" \"rt_prim_oob\")(tst-bm0 1 0 58)(bcond \"ne\" \"rt_prim_oob\")")))
+
+(def- s8d-cases-env-x64 () -> any
+  '(("rax_after_call" "rt" ldmx "(9 \"xfn:g3\")(1 6 0)" "(4 0 8064)(9 \"xfn:g3\")(12 4 16)(136 4 0 0)(477 4 0)(11 4 16)(1 6 0)")
+    ("clob_after_call" "rt" ldmx "(9 \"xfn:g3\")(1 6 0)" "(9 \"xfn:g3\")(1 8 0)(1 6 0)")
+    ("loop_stale" "lp" ldmx "(0 38)(1 0 6)(12 4 16)(136 4 0 6)" "(0 38)(1 0 6)(12 4 16)(136 4 0 12)")
+    ("loop_carried" "lp" ldmx "(0 31)" "(0 31)(12 4 16)(136 4 0 10)(477 4 0)(11 4 16)" "(11 15 1)" "(1 10 6)(11 15 1)")
+    ("slot_xadd" "lv" ldmx "(1 0 6)" "(4 0 65536)(3 5 -16 0)(72 5 -16 6)(2 6 5 -16)(1 0 6)")
+    ("slot_cmpxchg" "lv" ldmx "(1 0 6)" "(4 0 65536)(3 5 -16 0)(74 5 -16 6)(2 6 5 -16)(1 0 6)")
+    ("loop_ptr_adv_x" "lp" stmx "(11 15 1)" "(11 15 1)(11 14 16)")
+    ("len_wrap" "en" stmx "(10 6 24)(5 \"l\" \"rt_prim_oob\")" "(12 6 4096)(10 6 24)(5 \"l\" \"rt_prim_oob\")")
+    ("len_wrap_u" "en" stmx "(10 6 24)(5 \"l\" \"rt_prim_oob\")" "(12 6 4096)(10 6 24)(5 \"b\" \"rt_prim_oob\")")
+    ("len_add" "en" stmx "(10 6 24)(5 \"l\" \"rt_prim_oob\")" "(11 6 16)(10 6 24)(5 \"l\" \"rt_prim_oob\")")
+    ("len_zf" "en" stmx "(10 6 24)(5 \"l\" \"rt_prim_oob\")" "(11 6 -24)(5 \"s\" \"rt_prim_oob\")")
+    ("len_le" "en" stmx "(10 6 24)(5 \"l\" \"rt_prim_oob\")" "(10 6 24)(5 \"g\" \"rt_prim_oob\")")
+    ("len_ne23" "en" stmx "(10 6 24)(5 \"l\" \"rt_prim_oob\")" "(10 6 23)(5 \"ne\" \"rt_prim_oob\")")
+    ("len_ne24_ok" "en" pass "(10 6 24)(5 \"l\" \"rt_prim_oob\")" "(10 6 24)(5 \"ne\" \"rt_prim_oob\")")
+    ("len_gt23_ok" "en" pass "(10 6 24)(5 \"l\" \"rt_prim_oob\")" "(10 6 23)(5 \"le\" \"rt_prim_oob\")")
+    ("ptr_off" "en" stmx "(1 1 7)(476 1 0)" "(14 1 7 8)(476 1 0)")
+    ("ptr_add" "en" stmx "(28 7 7)" "(11 7 8)(28 7 7)")
+    ("align4" "en" stmx "(13 7 7)" "(13 7 3)")
+    ("null" "en" stmx "(28 7 7)(5 \"e\" \"rt_prim_oob\")" "(28 7 7)(5 \"ne\" \"rt_prim_oob\")")
+    ("null_miss" "en" stmx "(28 7 7)(5 \"e\" \"rt_prim_oob\")" "")
+    ("null_flagclob" "en" stmx "(28 7 7)(5 \"e\" \"rt_prim_oob\")" "(28 7 7)(11 1 1)(5 \"e\" \"rt_prim_oob\")")
+    ("slot_142" "lv" ldmx "(1 0 6)" "(3 5 -16 6)(142 5 -16 65536)(2 6 5 -16)(1 0 6)")
+    ("slot_136" "lv" ldmx "(1 0 6)" "(3 5 -16 6)(4 0 65536)(136 5 -16 0)(2 6 5 -16)(1 0 6)")
+    ("slot_39" "lv" ldmx "(1 0 6)" "(3 5 -16 6)(39 5 -14 0)(2 6 5 -16)(1 0 6)")
+    ("slot_sib_unk" "lv" ldmx "(1 0 6)" "(3 5 -16 6)(14 1 5 -16)(163 0 0)(41 1 8 0)(2 6 5 -16)(1 0 6)")
+    ("slot_sib_bnd" "lv" ldmx "(1 0 6)" "(3 5 -16 6)(10 8 8)(5 \"ae\" \"rt_prim_oob\")(14 1 5 -16)(188 1 8 0)(2 6 5 -16)(1 0 6)")
+    ("slot_lea" "lv" ldmx "(1 0 6)" "(3 5 -16 6)(14 1 5 -16)(142 1 0 65536)(2 6 5 -16)(1 0 6)")
+    ("slot_rsp" "lv" ldmx "(1 0 6)" "(3 5 -16 6)(142 4 0 65536)(2 6 5 -16)(1 0 6)")
+    ("slot_xchg" "lv" ldmx "(1 0 6)" "(3 5 -16 6)(163 0 0)(73 5 -16 0)(2 6 5 -16)(1 0 6)")
+    ("slot_push" "lv" ldmx "(1 0 6)" "(3 5 -16 6)(11 4 8)(20 65536)(2 6 5 -16)(1 0 6)")
+    ("slot_ok" "lv" pass "(1 0 6)" "(3 5 -16 6)(2 6 5 -16)(1 0 6)")
+    ("slot_ok_other" "lv" pass "(1 0 6)" "(3 5 -16 6)(142 7 8 0)(2 6 5 -16)(1 0 6)")
+    ("slot_escape2" "rt" ldmx "(20 0)(12 4 8)" "(20 0)(12 4 40)" "(0 27)(1 0 7)" "(0 27)(3 5 -16 7)(14 7 5 -32)(4 6 24)(9 \"xfn:en\")(2 7 5 -16)(1 0 7)")
+    ("mask_noclamp" "lv" ldmx "(28 0 0)(4 1 65471)(76 \"e\" 0 1)" "")
+    ("mask_forged" "lv" ldmx "(135 0 4 28)" "(135 0 4 28)(4 0 -1)")
+    ("mask_off24" "lv" ldmx "(135 0 4 28)" "(135 0 4 24)")
+    ("mask_ow" "lv" ldmx "(435 4)(135 0 4 28)" "(435 4)(142 4 24 -1)(135 0 4 28)")
+    ("mask_const" "lv" ldmx "(4 1 65471)" "(4 1 131071)")
+    ("mask_cc" "lv" ldmx "(76 \"e\" 0 1)" "(76 \"ne\" 0 1)")
+    ("mask_unaligned" "lv" scratch "(12 4 512)" "(12 4 520)" "(11 4 512)" "(11 4 520)")
+    ("mask_short" "lv" scratch "(12 4 512)" "(12 4 496)" "(11 4 512)" "(11 4 496)")
+    ("join_one_side" "lv" ldmx "(28 6 0)(5 \"ne\" \"rt_prim_oob\")" "")
+    ("store_other" "lv" ldmx "(136 4 0 6)(477 4 0)" "(136 4 0 6)(142 4 0 -1)(477 4 0)")
+    ("reload_unval" "lv" ldmx "(0 16)(1 0 6)" "(0 16)(135 6 7 0)(1 0 6)")
+    ("slot_ptr_arith" "lv" ldmx "(1 0 6)" "(3 5 -16 6)(14 1 5 -16)(23 1 8)(142 1 0 65536)(2 6 5 -16)(1 0 6)")
+    ("join_reused_name" "lv" ldmx "(135 6 7 0)(13 6 -65472)" "(135 6 7 0)(1 8 6)(4 9 9)(0 992)(13 6 -65472)(5 \"ne\" \"rt_prim_oob\")(12 4 16)(136 4 0 8)(477 4 0)(11 4 16)(10 9 0)(6 \"e\" 994)(28 9 1)(6 \"e\" 993)(135 6 7 0)(1 8 6)(12 9 1)(7 992)(0 993)(1 8 6)(135 6 7 0)(12 9 1)(7 992)(0 994)(135 6 7 0)(13 6 -65472)")
+    ("join_reused_name2" "lv" ldmx "(135 6 7 0)(13 6 -65472)" "(135 6 7 0)(1 8 6)(4 9 9)(0 992)(13 6 -65472)(5 \"ne\" \"rt_prim_oob\")(12 4 16)(136 4 0 8)(477 4 0)(11 4 16)(10 9 0)(6 \"e\" 994)(28 9 1)(6 \"e\" 993)(1 8 6)(135 6 7 0)(12 9 1)(7 992)(0 993)(135 6 7 0)(1 8 6)(12 9 1)(7 992)(0 994)(135 6 7 0)(13 6 -65472)")
+    ("join_nonnull" "en" stmx "(28 7 7)(5 \"e\" \"rt_prim_oob\")" "(28 2 2)(6 \"e\" 990)(28 7 7)(5 \"e\" \"rt_prim_oob\")(0 990)")
+    ("join_nonnull2" "en" stmx "(28 7 7)(5 \"e\" \"rt_prim_oob\")" "(28 2 2)(6 \"ne\" 991)(7 990)(0 991)(28 7 7)(5 \"e\" \"rt_prim_oob\")(0 990)")
+    ("join_align" "en" stmx "(13 7 7)(5 \"ne\" \"rt_prim_oob\")" "(28 2 2)(6 \"e\" 990)(13 7 7)(5 \"ne\" \"rt_prim_oob\")(0 990)")
+    ("join_align2" "en" stmx "(13 7 7)(5 \"ne\" \"rt_prim_oob\")" "(28 2 2)(6 \"ne\" 991)(7 990)(0 991)(13 7 7)(5 \"ne\" \"rt_prim_oob\")(0 990)")
+    ("join_flags" "en" stmx "(28 7 7)(5 \"e\" \"rt_prim_oob\")" "(28 2 2)(6 \"e\" 990)(28 7 7)(0 990)(5 \"e\" \"rt_prim_oob\")")
+    ("join_flags2" "en" stmx "(28 7 7)(5 \"e\" \"rt_prim_oob\")" "(28 2 2)(6 \"ne\" 991)(28 7 7)(7 990)(0 991)(28 2 2)(0 990)(5 \"e\" \"rt_prim_oob\")")
+    ("len_wrap_known_sign" "en" stmx "(10 6 24)(5 \"l\" \"rt_prim_oob\")" "(28 6 6)(5 \"s\" \"rt_prim_oob\")(12 6 4096)(10 6 24)(5 \"b\" \"rt_prim_oob\")")
+    ("len_unsigned" "en" stmx "(10 6 24)(5 \"l\" \"rt_prim_oob\")" "(10 6 24)(5 \"b\" \"rt_prim_oob\")")
+    ("flags_after_mul" "en" stmx "(28 7 7)(5 \"e\" \"rt_prim_oob\")" "(28 7 7)(77 1 1 3)(5 \"e\" \"rt_prim_oob\")")
+    ("ptr_misaligned" "en" stmx "(10 6 24)(5 \"l\" \"rt_prim_oob\")" "(10 6 32)(5 \"l\" \"rt_prim_oob\")" "(1 1 7)(476 1 0)" "(14 1 7 4)(28 1 1)(5 \"e\" \"rt_prim_oob\")(476 1 0)")
+    ("ptr_realigned" "en" pass "(10 6 24)(5 \"l\" \"rt_prim_oob\")" "(10 6 32)(5 \"l\" \"rt_prim_oob\")" "(1 1 7)(476 1 0)" "(14 1 7 8)(28 1 1)(5 \"e\" \"rt_prim_oob\")(476 1 0)")
+    ("join_capacity" "en" stmx "(1 1 7)(476 1 0)" "(1 1 7)(28 2 2)(6 \"e\" 990)(14 1 7 8)(0 990)(28 1 1)(5 \"e\" \"rt_prim_oob\")(476 1 0)")
+    ("join_capacity2" "en" stmx "(1 1 7)(476 1 0)" "(14 1 7 8)(28 2 2)(6 \"e\" 990)(1 1 7)(0 990)(28 1 1)(5 \"e\" \"rt_prim_oob\")(476 1 0)")
+    ("join_capacity_ok" "en" pass "(10 6 24)(5 \"l\" \"rt_prim_oob\")" "(10 6 32)(5 \"l\" \"rt_prim_oob\")" "(1 1 7)(476 1 0)" "(14 1 7 8)(28 2 2)(6 \"e\" 990)(1 1 7)(0 990)(28 1 1)(5 \"e\" \"rt_prim_oob\")(476 1 0)")
+    ("join_length" "en" stmx "(10 6 24)(5 \"l\" \"rt_prim_oob\")" "(28 6 6)(5 \"s\" \"rt_prim_oob\")(28 2 2)(6 \"e\" 990)(10 6 24)(5 \"l\" \"rt_prim_oob\")(0 990)")
+    ("join_length2" "en" stmx "(10 6 24)(5 \"l\" \"rt_prim_oob\")" "(28 6 6)(5 \"s\" \"rt_prim_oob\")(28 2 2)(6 \"ne\" 991)(7 990)(0 991)(10 6 24)(5 \"l\" \"rt_prim_oob\")(0 990)")
+    ("join_sign" "en" stmx "(10 6 24)(5 \"l\" \"rt_prim_oob\")" "(28 2 2)(6 \"e\" 991)(10 6 24)(5 \"l\" \"rt_prim_oob\")(7 990)(0 991)(10 6 24)(5 \"b\" \"rt_prim_oob\")(0 990)")
+    ("join_sign2" "en" stmx "(10 6 24)(5 \"l\" \"rt_prim_oob\")" "(28 2 2)(6 \"e\" 991)(10 6 24)(5 \"b\" \"rt_prim_oob\")(7 990)(0 991)(10 6 24)(5 \"l\" \"rt_prim_oob\")(0 990)")
+    ("mask_of_sum" "lv" ldmx "(13 6 -65472)(6 \"e\" 16)" "(14 1 6 64)(13 1 -65472)(5 \"ne\" \"rt_prim_oob\")(7 16)")
+    ("mask_one_path" "lv" ldmx "(13 6 -65472)(6 \"e\" 16)" "(28 2 2)(6 \"e\" 990)(13 6 -65472)(5 \"ne\" \"rt_prim_oob\")(0 990)(7 16)")
+    ("mask_one_path2" "lv" ldmx "(13 6 -65472)(6 \"e\" 16)" "(28 2 2)(6 \"ne\" 991)(7 990)(0 991)(13 6 -65472)(5 \"ne\" \"rt_prim_oob\")(0 990)(7 16)")
+    ("control_word_from_argument" "lv" ldmx "(135 6 7 0)" "(1 6 2)")
+    ("mask_direct" "lv" pass "(13 6 -65472)(6 \"e\" 16)" "(13 6 -65472)(5 \"ne\" \"rt_prim_oob\")(28 6 6)(6 \"e\" 16)")
+    ;; A read-modify-write through an index register leaves a sum in memory, not the register.
+    ("sib_add_ldmx" "lv" ldmx "(136 4 0 6)(477 4 0)" "(142 4 0 65536)(1 8 4)(163 1 1)(4 0 8064)(190 8 1 0 0 23)(477 4 0)")
+    ;; Four times 2^59 is not zero in a 64-bit register.
+    ("ptr_wrap_61" "en" stmx "(1 1 7)(476 1 0)" "(1 1 7)(4 2 576460752303423488)(23 1 2)(23 1 2)(23 1 2)(23 1 2)(476 1 0)")
+    ;; Sign extension turns 2^31 into an address 2 GiB below the buffer.
+    ("ptr_sign_ext" "en" stmx "(10 6 24)(5 \"l\" \"rt_prim_oob\")" "(4 1 2147483672)(22 6 1)(5 \"l\" \"rt_prim_oob\")" "(1 1 7)(476 1 0)" "(4 2 2147483648)(145 32 2 2)(1 1 7)(23 1 2)(28 1 1)(5 \"e\" \"rt_prim_oob\")(476 1 0)")
+    ("ptr_sign_ext_ok" "en" pass "(10 6 24)(5 \"l\" \"rt_prim_oob\")" "(10 6 40)(5 \"l\" \"rt_prim_oob\")" "(1 1 7)(476 1 0)" "(4 2 16)(145 32 2 2)(1 1 7)(23 1 2)(28 1 1)(5 \"e\" \"rt_prim_oob\")(476 1 0)")))
+
+(def- s8d-cases-neon () -> any
+  '(("part_early_ret" "a64_save" inc-save "(mov-rr 16 0)" "(cbz 1 98)(mrs-sysreg 17 23073)(str-x 17 0 512)(lbl 98)(movz 0 0 0)(ret)(mov-rr 16 0)")
+    ("part_fpsr" "a64_save" inc-save "ALLQ" "" "(mrs-sysreg 17 23072)(str-x 17 16 520)" "" "(mrs-sysreg 17 23073)(str-x 17 16 512)" "(cbz 0 995)(mrs-sysreg 17 23073)(str-x 17 16 512)(lbl 995)")
+    ("part_fpsr_live" "a64_save" inc-save "ALLQ" "" "(mrs-sysreg 17 23072)(str-x 17 16 520)" "" "(mrs-sysreg 17 23073)(str-x 17 16 512)" "(cbz 2 995)(mrs-sysreg 17 23073)(str-x 17 16 512)(lbl 995)")
+    ("part_fpcr_rst" "a64_restore" inc-rest "ALLR" "" "(ldr-x 17 0 512)" "(nop)" "(msr-sysreg 17 23073)" "(nop)" "(msr-sysreg 17 23072)" "(cbz 2 996)(msr-sysreg 17 23072)(lbl 996)")
+    ("part_q_join" "a64_save" inc-save "(stp-q-off 8 9 0 8)" "(cbz 2 996)(stp-q-off 8 9 0 8)(lbl 996)")
+    ("part_all_join" "a64_save" pass "(stp-q-off 0 1 0 0)" "(cbz 2 996)(stp-q-off 0 1 0 0)" "(movz 0 0 0)(ret)" "(str-x 31 16 0)(movz 0 0 0)(ret)(lbl 996)(movz 0 0 0)(ret)")
+    ("two_bufs" "two" qpair "(stp-q-off 8 9 1 8)" "(stp-q-off 8 9 3 8)")
+    ("rst_wrong_fpcr" "a64_restore" fpcr "(msr-sysreg 17 23072)" "(movz 17 0 0)(msr-sysreg 17 23072)")
+    ("rst_mid_ret" "a64_restore" inc-rest "(ldp-q-off 8 9 0 8)" "(ldp-q-off 8 9 0 8)(ret)")
+    ("q_two_buffers" "a64_save" inc-save "(cmp-i 1 528)" "(cmp-i 1 544)" "(stp-q-off 0 1 0 0)" "(add-i 2 0 16)(cbz 2 \"rt_prim_oob\")(stp-q-off 0 1 0 0)" "(stp-q-off 8 9 0 8)" "(stp-q-off 8 9 2 8)")
+    ("bm0_ptr" "a64_save" qpair "(mov-rr 16 0)" "(movz 2 1 3)(and-bm0 2 2 0 32)(add-r 0 0 2)(mov-rr 16 0)")
+    ("ptr_wrap_61" "a64_save" qpair "(mov-rr 16 0)" "(movz 2 2048 3)(add-r 0 0 2)(add-r 0 0 2)(add-r 0 0 2)(add-r 0 0 2)(mov-rr 16 0)")))
+
+;; Aim every branch text of `brs` at label `tgt`.
+(def- s8d-aim ((brs list) (tgt str)) -> list
+  (if (null brs) nil
+    (cons (cons (car (car brs)) (s/replace-all (cdr (car brs)) "TGT" (cat "\"" tgt "\""))) (s8d-aim (cdr brs) tgt))))
+;; Every branch opcode that can leave the function, aimed at `tgt`. Register 2 holds nothing that the transfer needs.
+(def- s8d-a64-branches ((tgt str)) -> list
+  (s8d-aim
+    '(("cbz" . "(cbz 2 TGT)") ("cbnz" . "(cbnz 2 TGT)") ("bcond" . "(cmp-i 2 7)(bcond \"ne\" TGT)") ("tbz" . "(tbz 2 3 TGT)") ("tbnz" . "(tbnz 2 3 TGT)")
+      ("cbnz_x0" . "(cbnz 0 TGT)") ("tbnz_sign" . "(tbnz 2 63 TGT)"))
+    tgt))
+;; The long forms exist only after the compiler lays out a function, so the machine code that the verifier reads never has them.
+(def- s8d-a64-far-branches () -> list
+  '(("b" . "(b-far \"plain\")") ("cbz" . "(cbz-far 2 \"plain\")") ("cbnz" . "(cbnz-far 2 \"plain\")") ("bcond" . "(bcond-far \"ne\" \"plain\")")
+    ("tbz" . "(tbz-far 2 3 \"plain\")") ("tbnz" . "(tbnz-far 2 3 \"plain\")")))
+;; One case per branch in `brs` and per place in both transfers: before the first pair, between pairs and before the last word.
+(def- s8d-exit-cases ((tag str) (brs list) want (acc list)) -> list
+  (if (null brs) (reverse acc)
+    (let* ((n (cat tag "_" (car (car brs)))) (b (cdr (car brs)))
+           (mk (lambda ((at-nm str) (fn str) (old str)) -> list (list (cat n at-nm) fn want old (cat b old)))))
+      (s8d-exit-cases tag (cdr brs) want
+        (append (list (funcall mk "_save_first" "a64_save" "(stp-q-off 0 1 0 0)") (funcall mk "_save_mid" "a64_save" "(stp-q-off 10 11 0 10)")
+                  (funcall mk "_save_last" "a64_save" "(str-x 17 16 520)") (funcall mk "_restore_first" "a64_restore" "(ldp-q-off 0 1 0 0)")
+                  (funcall mk "_restore_mid" "a64_restore" "(ldp-q-off 10 11 0 10)") (funcall mk "_restore_last" "a64_restore" "(msr-sysreg 17 23072)"))
+          acc)))))
+;; A transfer leaf may leave early only through the trap, also when the module has other functions to branch to.
+(def- s8d-cases-exit-a64 () -> any
+  (append (s8d-exit-cases "plain" (cons '("b" . "(b \"plain\")") (s8d-a64-branches "plain")) 'ext-br nil)
+    (append (s8d-exit-cases "en" (s8d-a64-branches "en") 'ext-br nil)
+      (append (s8d-exit-cases "far" (s8d-a64-far-branches) 'bad-op nil)
+        (append (s8d-exit-cases "missing" (s8d-a64-branches "nowhere") 'ext-br nil)
+          (append (s8d-exit-cases "trap" (s8d-a64-branches "rt_prim_oob") 'pass nil)
+            '(("done_save" "a64_save" ext-br "(movz 0 0 0)(ret)" "(cbnz 2 \"plain\")(movz 0 0 0)(ret)")
+              ("local_skips_none" "a64_restore" pass "(ldp-q-off 10 11 0 10)" "(cbnz 2 990)(lbl 990)(ldp-q-off 10 11 0 10)")
+              ("local_skips_one" "a64_restore" inc-rest "(ldp-q-off 10 11 0 10)" "(cbnz 2 990)(ldp-q-off 10 11 0 10)(lbl 990)")
+              ("fp_env_tail" "en" pass "(movz 0 0 0)(ret)" "(cbnz 2 \"plain\")(movz 0 0 0)(ret)"))))))))
+
+(def- s8d-cases-prof () -> any
+  '(("dead_store" "do_probe" dead "(15 0 \"xsd_xa_fpu_mask\")(3 0 0 6)" "(75)" "(163 11 11)(21)" "(163 11 11)(21)(4 6 12345)(15 0 \"xsd_xa_fpu_mask\")(3 0 0 6)(163 0 0)(21)")
+    ("dead_store2" "do_probe" dead "(163 11 11)(21)" "(163 11 11)(21)(4 6 12345)(15 0 \"xsd_xa_fpu_mask\")(3 0 0 6)(163 0 0)(21)")
+    ("prof_call_live" "do_probe" esc "(15 0 \"xsd_xa_fpu_mask\")(3 0 0 6)" "(15 0 \"xsd_xa_fpu_mask\")(3 0 0 6)(15 7 \"xsd_xa_fpu_mask\")(9 \"xfn:fx_s\")")
+    ("prof_wrongval" "do_probe" prov "(15 0 \"xsd_xa_fpu_mask\")(3 0 0 6)" "(15 0 \"xsd_xa_fpu_mask\")(3 0 0 1)")
+    ("fx_noprobe" "fx_s" fxs "(28 0 0)(5 \"e\" \"rt_prim_oob\")" "")
+    ("fxr_nomask" "fx_r" fxr "(28 1 0)(5 \"ne\" \"rt_prim_oob\")" "")
+    ("fxr_store_after" "fx_r" fxr "(1 0 7)(436 0)" "(142 7 24 -1)(1 0 7)(436 0)")
+    ("fxr_load26" "fx_r" fxr "(135 1 7 24)" "(135 1 7 20)")
+    ("xs_size" "xs_s" xss "(22 6 1)(5 \"l\" \"rt_prim_oob\")" "(22 1 6)(5 \"l\" \"rt_prim_oob\")")
+    ("xs_size_swap_ok" "xs_s" pass "(22 6 1)(5 \"l\" \"rt_prim_oob\")" "(22 1 6)(5 \"g\" \"rt_prim_oob\")")
+    ("xs_rel_wrap" "xs_s" xss "(10 6 576)(5 \"l\" \"rt_prim_oob\")" "(75)" "(22 6 1)(5 \"l\" \"rt_prim_oob\")" "(12 6 8192)(22 6 1)(5 \"b\" \"rt_prim_oob\")")
+    ("xs_rel_wrap2" "xs_s" xss "(22 6 1)(5 \"l\" \"rt_prim_oob\")" "(12 6 8192)(22 6 1)(5 \"b\" \"rt_prim_oob\")")
+    ("xs_rel_sub_ok" "xs_s" pass "(22 6 1)(5 \"l\" \"rt_prim_oob\")" "(12 6 8)(22 6 1)(5 \"l\" \"rt_prim_oob\")")
+    ("xs_mask_not" "xs_s" xss "(62 0)(28 2 0)" "(28 2 0)")
+    ("xs_mask_other" "xs_s" xss "(1 0 2)(35 2 32)" "(1 0 6)(35 2 32)")
+    ("xs_mask_edx" "xs_s" xss "(35 2 32)" "(35 2 31)")
+    ("xs_unsigned_576" "xs_s" xss "(10 1 576)(5 \"l\" \"rt_prim_oob\")" "(10 1 576)(5 \"g\" \"rt_prim_oob\")")
+    ("xr_hdr512" "xs_r" xrs "(28 1 0)(5 \"ne\" \"rt_prim_oob\")" "(28 1 1)(5 \"e\" \"rt_prim_oob\")")
+    ("xr_hdr520" "xs_r" xrs "(28 6 6)(5 \"ne\" \"rt_prim_oob\")" "")
+    ("xr_dup528" "xs_r" xrs "(2 9 7 536)" "(2 9 7 528)")
+    ("xr_nomx" "xs_r" xrs "(28 0 1)(5 \"ne\" \"rt_prim_oob\")" "")
+    ("xr_wrongbit" "xs_r" xrs "(13 2 6)(6 \"e\" 49)" "(13 2 4)(6 \"e\" 49)")
+    ("xr_othermask" "xs_r" xrs "(13 2 6)(6 \"e\" 49)" "(13 6 6)(6 \"e\" 49)")
+    ("xr_clob_after" "xs_r" xrs "(0 49)" "(0 49)(142 7 520 1)")
+    ("xr_w1_unchecked" "xs_r" xrs "(28 0 0)(5 \"e\" \"rt_prim_oob\")(62 0)" "(62 0)")
+    ("xr_mx_from_other" "xs_r" xrs "(135 0 7 24)" "(135 0 7 28)")
+    ("size_wrong_value" "do_probe" prov-size "(15 0 \"xsd_xa_fpu_size\")(3 0 0 1)" "(15 0 \"xsd_xa_fpu_size\")(3 0 0 6)")
+    ("size_unchecked" "do_probe" prov-size "(10 1 576)(5 \"l\" \"rt_prim_oob\")" "")
+    ("size_subleaf" "do_probe" prov-size "(4 0 13)(4 1 0)(103)" "(4 0 13)(4 1 1)(103)")
+    ("mxcsr_wrong_value" "do_probe" prov-mxcsr "(3 1 0 0)" "(3 1 0 6)")
+    ("xs_mask_half_slot" "xs_s" xss "(1 0 2)(35 2 32)" "(136 5 -16 2)(2 2 5 -16)(1 0 2)(35 2 32)")
+    ("xr_avx_loads_mxcsr" "xs_r" xrs "(13 2 6)(6 \"e\" 49)" "(13 2 2)(6 \"e\" 49)")
+    ("xs_static_offset" "xs_st" xss "(28 0 0)(5 \"e\" \"rt_prim_oob\")" "(14 0 0 64)(28 0 0)(5 \"e\" \"rt_prim_oob\")")
+    ("xs_local_over_saved" "xs_lb" xss "(28 6 6)(5 \"e\" \"rt_prim_oob\")" "(14 6 6 80)(28 6 6)(5 \"e\" \"rt_prim_oob\")")
+    ("xs_local_below_sp" "xs_lb" xss "(28 6 6)(5 \"e\" \"rt_prim_oob\")" "(14 6 6 -64)(28 6 6)(5 \"e\" \"rt_prim_oob\")")
+    ("xs_size_unchecked" "xs_s" xss "(10 1 576)(5 \"l\" \"rt_prim_oob\")" "(10 1 512)(5 \"l\" \"rt_prim_oob\")")
+    ("xr_avx_guard" "xs_r" xrs "(13 2 6)(6 \"e\" 49)" "(13 2 2)(5 \"ne\" \"rt_prim_oob\")(7 49)")
+    ("xr_no_mxcsr_guard" "xs_r" pass "(13 2 6)(6 \"e\" 49)" "(13 2 6)(5 \"ne\" \"rt_prim_oob\")(28 6 6)(6 \"e\" 49)")
+    ;; Adding, or-ing or xor-ing zero leaves whatever the header held.
+    ("xr_sib_xcomp" "xs_lb" xrs "(28 2 2)(5 \"ne\" \"rt_prim_oob\")" "(163 2 2)(190 6 2 2 520 23)")
+    ("xr_sib_xstate" "xs_lb" xrs "(28 1 0)(5 \"ne\" \"rt_prim_oob\")" "(163 1 1)(190 6 1 1 512 25)")
+    ("xr_sib_reserved" "xs_lb" xrs "(25 8 10)(5 \"ne\" \"rt_prim_oob\")" "(163 8 8)(190 6 8 8 528 27)(190 6 8 8 536 27)(190 6 8 8 544 27)(190 6 8 8 552 27)(190 6 8 8 560 27)(190 6 8 8 568 27)")
+    ("fx_ptr_wrap_61" "fx_s" fxs "(1 0 7)(435 0)" "(1 0 7)(4 1 1152921504606846975)(23 0 1)(23 0 1)(11 0 2)(435 0)")
+    ("xr_ptr_wrap_61" "xs_r" xrs "(1 1 7)" "(1 1 7)(4 8 1152921504606846975)(23 1 8)(23 1 8)(11 1 2)")
+    ("xs_mask_sign_ext" "xs_s" xss "(62 0)(28 2 0)" "(135 2 7 0)(62 0)(28 2 0)" "(1 0 2)(35 2 32)" "(145 32 2 2)(1 0 2)(35 2 32)")
+    ("xs_mask_sign_ext_ok" "xs_s" pass "(62 0)(28 2 0)" "(135 2 7 0)(10 2 2147483647)(5 \"a\" \"rt_prim_oob\")(62 0)(28 2 0)" "(1 0 2)(35 2 32)" "(145 32 2 2)(1 0 2)(35 2 32)")))
+
+;; An empty component mask still faults unless the OS enabled XSAVE.
+(def- s8d-cases-empty-mask () -> any
+  '(("save_unchecked" "xs_s" xgetbv "(31 2 201326592)(10 2 201326592)(5 \"ne\" \"rt_prim_oob\")" "")
+    ("save_no_cpuid" "xs_s" xss "(4 0 1)(4 1 0)(103)" "(75)" "(31 2 201326592)(10 2 201326592)(5 \"ne\" \"rt_prim_oob\")" "" "(163 1 1)(104)(34 2 32)(25 0 2)" "")
+    ("restore_unchecked" "xs_r" xgetbv "(31 2 201326592)(10 2 201326592)(5 \"ne\" \"rt_prim_oob\")" "" "(28 0 8)(5 \"ne\" \"rt_prim_oob\")" "(28 0 0)(5 \"ne\" \"rt_prim_oob\")")
+    ("restore_no_cpuid" "xs_r" xrs "(4 0 1)(4 1 0)(103)" "(75)" "(31 2 201326592)(10 2 201326592)(5 \"ne\" \"rt_prim_oob\")" "" "(163 1 1)(104)(34 2 32)(25 0 2)" "" "(28 0 8)(5 \"ne\" \"rt_prim_oob\")" "(28 0 0)(5 \"ne\" \"rt_prim_oob\")" "(35 2 32)(438 1)" "(163 2 2)(438 1)")))
+(def- s8d-cases-empty-mask-cached () -> any
+  '(("save_no_probe" "xs_s" xss "(28 0 0)(5 \"e\" \"rt_prim_oob\")" "")
+    ("restore_no_probe" "xs_r" xrs "(28 0 0)(5 \"e\" \"rt_prim_oob\")" "" "(28 1 0)(5 \"ne\" \"rt_prim_oob\")" "(28 1 1)(5 \"ne\" \"rt_prim_oob\")" "(35 2 32)(438 1)" "(163 2 2)(438 1)")))
+
+;; Machine code with malformed operands, in a module whose callee masks the checks need.
+(def- s8d-cases-malformed-x64 () -> any
+  '(("short" "g3" shape "(148 0 7 6 0 0)" "(148)")
+    ("string_reg" "lv" shape "(1 0 6)" "(1 \"a\" 6)")
+    ("not_a_list" "lv" shape "(1 0 6)" "7(1 0 6)")))
+(def- s8d-cases-malformed-a64 () -> any
+  '(("short" "lv" shape "(movn 17 48903 0)" "(movn 17)")
+    ("dotted_label" "lv" shape "(lbl 17)" "(lbl . 17)")
+    ("string_reg" "lv" shape "(mov-rr 17 1)" "(mov-rr \"a\" 1)")
+    ("not_a_list" "lv" shape "(mov-rr 17 1)" "7(mov-rr 17 1)")))
+
+;; Every path to an FP-control instruction counts: jump-table arms, both spellings of a label, and code no path reaches.
+(def- s8d-cases-flow-x64 () -> any
+  '(("arm_unchecked" "en" ldmx "(163 0 0)(1 4 5)(19 5)(21)\n) nil" "(163 1 1)(10 1 1)(5 \"ae\" \"rt_prim_oob\")(15 2 \"xjtbl_1\")(44 0 2 1)(60 0)(0 \"xjta_1\")(12 4 16)(142 4 0 73600)(477 4 0)(11 4 16)(163 0 0)(1 4 5)(19 5)(21)\n) ((\"xjtbl_1\" \"xjta_1\"))")
+    ("arm_checked" "en" pass "(163 0 0)(1 4 5)(19 5)(21)\n) nil" "(163 1 1)(10 1 1)(5 \"ae\" \"rt_prim_oob\")(15 2 \"xjtbl_1\")(44 0 2 1)(60 0)(0 \"xjta_1\")(12 4 16)(142 4 0 8064)(477 4 0)(11 4 16)(163 0 0)(1 4 5)(19 5)(21)\n) ((\"xjtbl_1\" \"xjta_1\"))")
+    ("arm_past_guard" "lv" ldmx "(13 6 -65472)(6 \"e\" 16)" "(163 1 1)(10 1 1)(5 \"ae\" \"rt_prim_oob\")(15 2 \"xjtbl_1\")(44 0 2 1)(60 0)(0 993)(13 6 -65472)(6 \"e\" 16)" "\n) nil" "\n) ((\"xjtbl_1\" \".L#16\"))")
+    ("second_arm" "en" ldmx "(163 0 0)(1 4 5)(19 5)(21)\n) nil" "(163 1 1)(10 1 1)(5 \"ae\" \"rt_prim_oob\")(15 2 \"xjtbl_1\")(44 0 2 1)(60 0)(0 \"xjta_1\")(163 0 0)(1 4 5)(19 5)(21)(0 \"xjta_2\")(12 4 16)(142 4 0 73600)(477 4 0)(11 4 16)(163 0 0)(1 4 5)(19 5)(21)\n) ((\"xjtbl_1\" \"xjta_1\" \"xjta_2\"))")
+    ("no_table" "en" no-table "(163 0 0)(1 4 5)(19 5)(21)\n) nil" "(163 1 1)(10 1 1)(5 \"ae\" \"rt_prim_oob\")(15 2 \"xjtbl_1\")(44 0 2 1)(60 0)(0 992)(12 4 16)(142 4 0 8064)(477 4 0)(11 4 16)(163 0 0)(1 4 5)(19 5)(21)\n) nil")
+    ("arm_not_a_label" "en" no-table "(163 0 0)(1 4 5)(19 5)(21)\n) nil" "(163 1 1)(10 1 1)(5 \"ae\" \"rt_prim_oob\")(15 2 \"xjtbl_1\")(44 0 2 1)(60 0)(0 \"xjta_1\")(12 4 16)(142 4 0 8064)(477 4 0)(11 4 16)(163 0 0)(1 4 5)(19 5)(21)\n) ((\"xjtbl_1\" \"xjta_1\" \"xjta_9\"))")
+    ("unreached" "en" unseen "(163 0 0)(1 4 5)(19 5)(21)\n) nil" "(163 0 0)(1 4 5)(19 5)(21)(0 992)(12 4 16)(142 4 0 8064)(477 4 0)(11 4 16)(163 0 0)(1 4 5)(19 5)(21)\n) nil")
+    ;; Label 16 and ".L#16" are one label, and a branch to a label that does not exist never verifies.
+    ("label_number" "lv" ldmx "(28 6 0)(5 \"ne\" \"rt_prim_oob\")" "(28 6 0)(5 \"ne\" 16)(5 \"ne\" \"rt_prim_oob\")")
+    ("label_name" "lv" ldmx "(28 6 0)(5 \"ne\" \"rt_prim_oob\")" "(28 6 0)(5 \"ne\" \".L#16\")(5 \"ne\" \"rt_prim_oob\")")
+    ("label_missing" "lv" no-label "(28 6 0)(5 \"ne\" \"rt_prim_oob\")" "(28 6 0)(5 \"ne\" \".L#999\")(5 \"ne\" \"rt_prim_oob\")")
+    ("label_missing_number" "lv" no-label "(28 6 0)(5 \"ne\" \"rt_prim_oob\")" "(28 6 0)(5 \"ne\" 999)(5 \"ne\" \"rt_prim_oob\")")
+    ("arm_list_improper" "en" no-table "(163 0 0)(1 4 5)(19 5)(21)\n) nil" "(163 1 1)(10 1 1)(5 \"ae\" \"rt_prim_oob\")(15 2 \"xjtbl_1\")(44 0 2 1)(60 0)(0 \"xjta_1\")(163 0 0)(1 4 5)(19 5)(21)\n) ((\"xjtbl_1\" \"xjta_1\" . \"xjta_2\"))")
+    ("table_list_improper" "en" no-table "(163 0 0)(1 4 5)(19 5)(21)\n) nil" "(163 1 1)(10 1 1)(5 \"ae\" \"rt_prim_oob\")(15 2 \"xjtbl_1\")(44 0 2 1)(60 0)(0 \"xjta_1\")(163 0 0)(1 4 5)(19 5)(21)\n) ((\"xjtbl_1\" \"xjta_1\") . 7)")
+    ("jump_missing" "lv" no-label "(28 6 0)(5 \"ne\" \"rt_prim_oob\")" "(28 6 0)(6 \"e\" 992)(7 \"xfn:nowhere\")(0 992)")))
+(def- s8d-cases-flow-a64 () -> any
+  '(("arm_unchecked" "en" fpcr "(movz 0 0 0)(ret)\n) nil" "(movz 3 0 0)(cmp-i 3 1)(bcond \"hs\" \"rt_prim_oob\")(adr-lbl 4 \"xjtbl_1\")(ldr-rx 5 4 3 1)(br 5)(lbl 40)(movn 17 0 0)(msr-sysreg 17 23072)(movz 0 0 0)(ret)\n) ((\"xjtbl_1\" 40))")
+    ("arm_checked" "en" pass "(movz 0 0 0)(ret)\n) nil" "(movz 3 0 0)(cmp-i 3 1)(bcond \"hs\" \"rt_prim_oob\")(adr-lbl 4 \"xjtbl_1\")(ldr-rx 5 4 3 1)(br 5)(lbl 40)(mrs-sysreg 17 23072)(movz 16 48903 0)(movk 16 1992 1)(bic-r 17 17 16)(msr-sysreg 17 23072)(movz 0 0 0)(ret)\n) ((\"xjtbl_1\" 40))")
+    ("arm_named" "en" fpcr "(movz 0 0 0)(ret)\n) nil" "(movz 3 0 0)(cmp-i 3 1)(bcond \"hs\" \"rt_prim_oob\")(adr-lbl 4 \"xjtbl_1\")(ldr-rx 5 4 3 1)(br 5)(lbl 40)(movn 17 0 0)(msr-sysreg 17 23072)(movz 0 0 0)(ret)\n) ((\"xjtbl_1\" \".L#40\"))")
+    ("second_arm" "en" fpcr "(movz 0 0 0)(ret)\n) nil" "(movz 3 0 0)(cmp-i 3 1)(bcond \"hs\" \"rt_prim_oob\")(adr-lbl 4 \"xjtbl_1\")(ldr-rx 5 4 3 1)(br 5)(lbl 40)(movz 0 0 0)(ret)(lbl 41)(movn 17 0 0)(msr-sysreg 17 23072)(movz 0 0 0)(ret)\n) ((\"xjtbl_1\" 40 41))")
+    ("no_table" "en" no-table "(movz 0 0 0)(ret)\n) nil" "(movz 3 0 0)(cmp-i 3 1)(bcond \"hs\" \"rt_prim_oob\")(adr-lbl 4 \"xjtbl_1\")(ldr-rx 5 4 3 1)(br 5)(lbl 40)(mrs-sysreg 17 23072)(movz 16 48903 0)(movk 16 1992 1)(bic-r 17 17 16)(msr-sysreg 17 23072)(movz 0 0 0)(ret)\n) nil")
+    ("unreached" "en" unseen "(movz 0 0 0)(ret)\n) nil" "(movz 0 0 0)(ret)(lbl 40)(mrs-sysreg 17 23072)(movz 16 48903 0)(movk 16 1992 1)(bic-r 17 17 16)(msr-sysreg 17 23072)(movz 0 0 0)(ret)\n) nil")
+    ("label_name" "lv" fpcr "(tst-r 1 17)(bcond \"ne\" \"rt_prim_oob\")(cbz 0 17)" "(tst-r 1 17)(bcond \"ne\" \".L#992\")(cbz 0 17)(lbl 992)")
+    ("label_missing" "lv" no-label "(tst-r 1 17)(bcond \"ne\" \"rt_prim_oob\")" "(tst-r 1 17)(bcond \"ne\" \".L#999\")(bcond \"ne\" \"rt_prim_oob\")")))
+
+;; XGETBV faults unless CPUID says that the OS enabled XSAVE.
+(def- s8d-cases-xgetbv () -> any
+  '(("no_osxsave_check" "xs_s" xgetbv "(31 2 201326592)(10 2 201326592)(5 \"ne\" \"rt_prim_oob\")" "")
+    ("other_index" "xs_s" xgetbv "(163 1 1)(104)" "(4 1 1)(104)")
+    ("beside_fxrstor" "fx_r" xgetbv "(1 0 7)(436 0)" "(163 1 1)(104)(1 0 7)(436 0)")))
+
+;; The same holds in an ordinary leaf, with or without FP control.
+(def- s8d-cases-xgetbv-env () -> any
+  '(("fp_env_unguarded" "en" xgetbv "(163 0 0)(1 4 5)(19 5)(21)" "(163 1 1)(104)(163 0 0)(1 4 5)(19 5)(21)")
+    ("fp_env_guarded" "en" pass "(12 4 8)" "(12 4 24)" "(163 0 0)(1 4 5)(19 5)(21)" "(3 5 -16 3)(4 0 1)(163 1 1)(103)(31 1 201326592)(10 1 201326592)(5 \"ne\" \"rt_prim_oob\")(163 1 1)(104)(2 3 5 -16)(163 0 0)(1 4 5)(19 5)(21)")
+    ("plain_unguarded" "g3" xgetbv "(148 0 7 6 0 0)" "(163 1 1)(104)(148 0 7 6 0 0)")))
+
+;; Spilled guard results and masks: overwriting the slot loses them, reloading it does not.
+(def- s8d-cases-spill-a64 () -> any
+  '(("guard_overwritten" "acc" fpsr-st "(ldur-x 16 29 -88)" "(stur-x 5 29 -88)(ldur-x 16 29 -88)")
+    ("mask_overwritten" "acc" fpcr "(ldur-x 17 29 -96)" "(stur-x 5 29 -96)(ldur-x 17 29 -96)")
+    ("guard_kept" "acc" pass "(ldur-x 16 29 -88)" "(ldur-x 16 29 -88)(ldur-x 16 29 -88)")))
+
+(def- s8d-cases-dyn-x64 () -> any
+  '(("dy_nosign" "en" stmx "(28 2 2)(5 \"s\" \"rt_prim_oob\")" "")
+    ("dy_nosignL" "en" stmx "(28 6 6)(5 \"s\" \"rt_prim_oob\")" "" "(10 6 24)(5 \"l\" \"rt_prim_oob\")" "")
+    ("dy_nole" "en" stmx "(22 2 6)(5 \"g\" \"rt_prim_oob\")" "")
+    ("dy_ge" "en" stmx "(22 2 6)(5 \"g\" \"rt_prim_oob\")" "(22 2 6)(5 \"l\" \"rt_prim_oob\")")
+    ("dy_short" "en" stmx "(12 6 24)" "(12 6 23)")
+    ("dy_mut_after" "en" stmx "(23 7 2)" "(11 2 24)(23 7 2)")
+    ("dy_other" "en" stmx "(23 7 2)" "(23 7 1)")
+    ("dy_twice" "en" stmx "(23 7 2)" "(23 7 2)(23 7 2)")
+    ("dy_len_nole" "en2" stmx "(22 2 6)(5 \"g\" \"rt_prim_oob\")" "")
+    ("dy_len_non" "en2" stmx "(22 1 6)(5 \"g\" \"rt_prim_oob\")" "")
+    ("dy_len_no24" "en2" stmx "(10 1 24)(5 \"l\" \"rt_prim_oob\")" "")
+    ("dy_len_swap" "en2" stmx "(24 6 1)" "(24 6 2)")
+    ("dy_len_mut" "en2" stmx "(10 1 24)(5 \"l\" \"rt_prim_oob\")" "(11 1 24)(10 1 24)(5 \"l\" \"rt_prim_oob\")")
+    ("dy_st_big" "en3" static "(10 7 5976)" "(10 7 5977)")
+    ("dy_st_nosign" "en3" static "(28 7 7)(5 \"s\" \"rt_prim_oob\")" "")
+    ("dy_unsigned" "en" stmx "(28 6 6)(5 \"s\" \"rt_prim_oob\")(10 6 24)(5 \"l\" \"rt_prim_oob\")(12 6 24)(22 2 6)(5 \"g\" \"rt_prim_oob\")" "(10 6 24)(5 \"b\" \"rt_prim_oob\")(12 6 24)(22 2 6)(5 \"a\" \"rt_prim_oob\")")))
+
+(def- s8d-cases-dyn-a64 () -> any
+  '(("dya_nosign" "en" fpsr-st "(tbnz 2 63 \"rt_prim_oob\")" "")
+    ("dya_bit62" "en" fpsr-st "(tbnz 2 63 \"rt_prim_oob\")" "(tbnz 2 62 \"rt_prim_oob\")")
+    ("dya_tbz" "en" fpsr-st "(tbnz 2 63 \"rt_prim_oob\")" "(tbz 2 63 \"rt_prim_oob\")")
+    ("dya_nole" "en" fpsr-st "(cmp-r 2 1)(bcond \"gt\" \"rt_prim_oob\")" "")
+    ("dya_len" "en2" fpsr-st "(sub-r 1 1 3)" "(sub-r 1 1 2)")
+    ("dya_st" "en3" static "(movz 16 5976 0)" "(movz 16 5984 0)")))
+
+(def- s8d-cases-blob () -> any
+  '(("restore_as_save" "fx" ro "(436 0)" "(435 0)")
+    ("no_align" "xr" xrs "(13 0 63)(5 \"ne\" \"rt_prim_oob\")" "")
+    ("no_size_guard" "xr" xrs "(10 2 2176)(5 \"a\" \"rt_prim_oob\")" "")
+    ("no_mxcsr_check" "lv" ldmx "(28 6 0)(5 \"ne\" \"rt_prim_oob\")" "")))
+
+(def- s8d-cases-forward () -> any
+  '(("stored_other_value" "sc" fxr "(4 0 8064)(136 7 24 0)" "(4 0 65536)(136 7 24 0)")
+    ("stored_elsewhere" "sv" fxr "(136 7 24 2)" "(136 7 28 2)")
+    ("overwritten_before_check" "sv" fxr "(136 7 24 2)" "(136 7 24 2)(142 7 24 -1)")
+    ("overwritten_after_check" "sv" fxr "(1 0 7)(436 0)" "(142 7 24 -1)(1 0 7)(436 0)")
+    ("overwritten_constant" "sc" fxr "(1 0 7)(436 0)" "(142 7 24 -1)(1 0 7)(436 0)")))
+
+(def- s8d-cases-blob-cpuid () -> any
+  '(("no_size_guard" "xr" xrs "(10 1 2176)(5 \"a\" \"rt_prim_oob\")" "(5 \"b\" \"rt_prim_oob\")")
+    ("no_mask_guard" "xr" xrs "(13 7 3)(5 \"ne\" \"rt_prim_oob\")" "")))
+
+;; Compile `src` for `tgt`, then run `cases` over its verified machine code.
+(def- s8d-case-group ((alien str) (irv str) (td str) (tag str) (tgt str) (opt str) (src str) (flags (list str)) (cflags (list str)) (cases list)) -> bool (!io !fs !exec)
+  (let ((sp (cat td "/" tag ".aln")) (mp (cat td "/" tag ".mir")))
+    (bytes-write-file src sp 420)
+    (s8d-ok (cat tag " module verifies")
+      (s8d-compile-argv alien (append (append flags cflags) (list "--target" tgt opt "--verify-ir" "--emit-mir" mp "--out-obj" (cat td "/" tag ".o"))) sp))
+    (s8d-run-cases irv td tag (read-file mp) (append (list "--target" tgt "--strict-unpriv") flags) cases)))
+
+(def- s8d-empty-mask-src () -> str
+  (s8d-lines (list "(def xs_s ((b (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (x64-xsave64! b 0) (return 0))"
+               "(def xs_r ((b (slice u8))) -> i64 (attrs fpu-state-transfer) (x64-xrstor64! b 0) (return 0))" "")))
+;; Six conditional accumulators leave no register for the buffer's alignment check and the reserved-bit mask, which spill.
+(def- s8d-acc-src () -> str
+  (cat "(def acc ((s (slice u8 mut)) (n i64) (x f64)) -> f64 (let ((i i64 0) (f f64 0.0) (a i64 0) (b i64 1) (c i64 2) (d i64 3) (e i64 4) (g i64 5))\n"
+       "  (while (< i n) (fp-env-enter! s) (set! f (f64+ f x))\n"
+       "    (if (!= (bit-and i 1) 0) (set! a (+ a (* i 3)))) (if (!= (bit-and i 2) 0) (set! b (+ b (* i 4)))) (if (!= (bit-and i 4) 0) (set! c (+ c (* i 5))))\n"
+       "    (if (!= (bit-and i 8) 0) (set! d (+ d (* i 6)))) (if (!= (bit-and i 16) 0) (set! e (+ e (* i 7)))) (if (!= (bit-and i 32) 0) (set! g (+ g (* i 8))))\n"
+       "    (fp-env-leave! s) (set! i (+ i 1)))\n"
+       "  (return (f64+ f (i64->f64 (+ a (+ b (+ c (+ d (+ e g))))))))))\n"))
+
+(def- s8d-test-edits ((alien str) (irv str) (td str)) -> bool (!io !fs !exec)
+  (let ((fp (list "--allow-fp-simd")) (pv (list "--allow-fp-simd" "--allow-priv-isa")) (ps (list "--allow-fp-simd" "--allow-priv-isa" "--allow-static-mut")) (sm (list "--allow-fp-simd" "--allow-static-mut"))
+        (env (s8d-lines
+               (list "(def gf ((x f64)) -> f64 (return (f64+ x x)))" "(def g3 ((a i64) (b i64)) -> i64 (return (+ a b)))"
+                 "(def en ((s (slice u8 mut))) -> i64 (fp-env-enter! s) (return 0))" "(def lv ((s (slice u8))) -> i64 (fp-env-leave! s) (return 0))"
+                 "(def rt ((s (slice u8 mut)) (x i64) (y i64)) -> i64 (fp-env-enter! s) (let* ((r i64 (call-leaf g3 x y))) (fp-env-leave! s) (return r)))"
+                 "(def lp ((s (slice u8 mut)) (n i64) (x f64)) -> f64 (let ((i i64 0) (acc f64 0.0)) (while (< i n) (fp-env-enter! s) (set! acc (f64+ acc (call-leaf gf x))) (fp-env-leave! s) (set! i (+ i 1))) (return acc)))"
+                 "")))
+        (dyn (s8d-lines
+               (list "(def en ((b (slice u8 mut)) (i i64)) -> i64 (slice-sub s b (* i 24) 24) (fp-env-enter! s) (fp-env-leave! s) (return 0))"
+                 "(def en2 ((b (slice u8 mut)) (o i64) (n i64)) -> i64 (slice-sub s b o n) (fp-env-enter! s) (return 0))" "(static-buf pool 6000 :align 16)"
+                 "(def en3 ((i i64)) -> i64 (slice-sub s pool (* i 24) 24) (fp-env-enter! s) (return 0))" "")))
+        (neon (s8d-lines
+                (list "(def a64_save ((b (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (a64-fpsimd-save! b) (return 0))"
+                  "(def a64_restore ((b (slice u8))) -> i64 (attrs fpu-state-transfer) (a64-fpsimd-restore! b) (return 0))"
+                  "(def two ((c i64) (a (slice u8 mut)) (b (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (if (= c 0) (a64-fpsimd-save! a) (a64-fpsimd-save! b)) (return 0))" "")))
+        (prof (s8d-lines
+                (list "(def do_probe () -> i64 (x64-fpu-probe!) (return 0))"
+                  "(def fx_s ((b (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (x64-fxsave64! b) (return 0))" "(def fx_r ((b (slice u8))) -> i64 (attrs fpu-state-transfer) (x64-fxrstor64! b) (return 0))"
+                  "(def xs_s ((b (slice u8 mut)) (m u64)) -> i64 (attrs fpu-state-transfer) (x64-xsave64! b m) (return 0))"
+                  "(def xs_r ((b (slice u8)) (m u64)) -> i64 (attrs fpu-state-transfer) (x64-xrstor64! b m) (return 0))"
+                  "(static-buf simg 2752 :align 64)" "(def xs_st ((m u64)) -> i64 (attrs fpu-state-transfer) (x64-xsave64! simg m) (return 0))"
+                  "(def xs_lb ((m u64)) -> i64 (attrs fpu-state-transfer) (local-buf b 2752) (x64-xsave64! b m) (x64-xrstor64! b m) (return 0))" ""))))
+    (s8d-case-group alien irv td "env_x64" "x86-64-none" "-O2" env fp nil (s8d-cases-env-x64))
+    (s8d-case-group alien irv td "env_a64" "aarch64-none" "-O2" env fp nil (s8d-cases-env-a64))
+    (s8d-case-group alien irv td "neon" "aarch64-none" "-O2" neon pv nil (s8d-cases-neon))
+    (s8d-case-group alien irv td "exit_a64" "aarch64-none" "-O2"
+      (cat neon "(def plain ((a i64)) -> i64 (return (+ a 1)))\n(def en ((s (slice u8 mut))) -> i64 (fp-env-enter! s) (return 0))\n") pv nil (s8d-cases-exit-a64))
+    (s8d-case-group alien irv td "xgetbv_env" "x86-64-none" "-O2" env pv nil (s8d-cases-xgetbv-env))
+    (s8d-case-group alien irv td "prof" "x86-64-none" "-O2" prof ps nil (s8d-cases-prof))
+    (s8d-case-group alien irv td "dyn_x64" "x86-64-none" "-O1" dyn sm nil (s8d-cases-dyn-x64))
+    (s8d-case-group alien irv td "dyn_a64" "aarch64-none" "-O1" dyn sm nil (s8d-cases-dyn-a64))
+    (s8d-case-group alien irv td "malformed_x64" "x86-64-none" "-O2" env fp nil (s8d-cases-malformed-x64))
+    (s8d-case-group alien irv td "malformed_a64" "aarch64-none" "-O2" env fp nil (s8d-cases-malformed-a64))
+    (s8d-case-group alien irv td "spill_a64" "aarch64-none" "-O2" (s8d-acc-src) fp nil (s8d-cases-spill-a64))
+    (s8d-case-group alien irv td "empty_mask" "x86-64-none" "-O2" (s8d-empty-mask-src) pv nil (s8d-cases-empty-mask))
+    (s8d-case-group alien irv td "empty_mask_cached" "x86-64-none" "-O2"
+      (cat "(def prb () -> i64 (x64-fpu-probe!) (return 0))\n" (s8d-empty-mask-src)) pv nil (s8d-cases-empty-mask-cached))
+    (s8d-case-group alien irv td "flow_x64" "x86-64-none" "-O2" env fp nil (s8d-cases-flow-x64))
+    (s8d-case-group alien irv td "flow_a64" "aarch64-none" "-O2" env fp nil (s8d-cases-flow-a64))
+    (s8d-case-group alien irv td "xgetbv" "x86-64-none" "-O2"
+      (s8d-lines (list "(def fx_r ((b (slice u8))) -> i64 (attrs fpu-state-transfer) (x64-fxrstor64! b) (return 0))"
+                   "(def xs_s ((b (slice u8 mut)) (m u64)) -> i64 (attrs fpu-state-transfer) (x64-xsave64! b m) (return 0))" ""))
+      pv nil (s8d-cases-xgetbv))
+    ;; -O2 checks the value a program just stored instead of loading it back.
+    (s8d-case-group alien irv td "forward" "x86-64-none" "-O2"
+      (s8d-lines (list "(def sc ((s (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (put-u32! s 24 8064) (x64-fxrstor64! s) (return 0))"
+                   "(def sv ((s (slice u8 mut)) (v i64)) -> i64 (attrs fpu-state-transfer) (put-u32! s 24 v) (x64-fxrstor64! s) (return 0))" ""))
+      pv nil (s8d-cases-forward))
+    (let ((bp (cat td "/edit_img.bin")))
+      (bytes-write-file (s8d-image t 2752 0 nil) bp 420)
+      (s8d-case-group alien irv td "blob" "x86-64-none" "-O2"
+        (s8d-lines
+          (list "(def prb () -> i64 (x64-fpu-probe!) (return 0))" "(def fx () -> i64 (attrs fpu-state-transfer) (x64-fxrstor64! (extern-blob img)) (return 0))"
+            "(def xr () -> i64 (attrs fpu-state-transfer) (x64-xrstor64! (extern-blob img) 3) (return 0))" "(def lv () -> i64 (fp-env-leave! (extern-blob img)) (return 0))" ""))
+        pv (list "--embed-blob" (cat "img=" bp)) (s8d-cases-blob))
+      (s8d-case-group alien irv td "blob_cpuid" "x86-64-none" "-O2"
+        "(def xr () -> i64 (attrs fpu-state-transfer) (x64-xrstor64! (extern-blob img) 3) (return 0))\n"
+        pv (list "--embed-blob" (cat "img=" bp)) (s8d-cases-blob-cpuid)))))
+
+;; The compiler's own audit of finished machine code for a transfer leaf, on branches that it never emits itself.
+(def- s8d-audit-branches ((comp str) (isa str) (brs list) (ok bool)) -> bool (!io !exec)
+  (if (null brs) t
+    (let* ((b (s/replace-all (car brs) ")(" ") (")) (x64 (equal isa "x86-64")) (label (cat "compiler audit " isa " " b))
+           (body (if x64 (cat "(0 \"f\") " b " (0 4) (4 0 0) (21)") (cat "(lbl \"f\") " b " (lbl 4) (movz 0 0 0) (ret)")))
+           (argv (list comp "--call" "xa-fs-audit-mir-ex" "--args" (cat "(((" body ")) ((\"f\" \"f\" () \"i64\" fpu-xfer nil)) \"" isa "\" () t nil nil nil)"))))
+      (if ok (s8d-ok (cat label " passes") argv)
+        (s8d-fail (cat label " is rejected") (if x64 "tail jump to xfn:g forbidden in call-free" "external branch forbidden in call-free") argv))
+      (s8d-audit-branches comp isa (cdr brs) ok))))
+(def- s8d-texts ((brs list)) -> list (if (null brs) nil (cons (cdr (car brs)) (s8d-texts (cdr brs)))))
+(def- s8d-test-compiler-audit ((comp str)) -> bool (!io !exec)
+  (s8d-audit-branches comp "aarch64" (cons "(b \"plain\")" (append (s8d-texts (s8d-a64-branches "plain")) (s8d-texts (s8d-a64-far-branches)))) nil)
+  (s8d-audit-branches comp "aarch64" (append (list "(b 4)" "(cbnz-far 2 4)" "(tbz-far 2 3 4)" "(b \"rt_prim_oob\")") (s8d-texts (s8d-a64-branches "rt_prim_oob"))) t)
+  (s8d-audit-branches comp "x86-64" (list "(5 \"e\" \"xfn:g\")" "(6 \"e\" \"xfn:g\")" "(7 \"xfn:g\")" "(8 \"xfn:g\")") nil)
+  (s8d-audit-branches comp "x86-64" (list "(5 \"e\" \"rt_prim_oob\")" "(6 \"e\" 4)" "(7 4)") t))
+
+;; Signature hash carried by the companion symbol of leaf `nm` in object file `obj`.
+(def- s8d-leaf-sig ((obj str) (nm str)) -> str (!io !fs-ro)
+  (let* ((b (read-file obj)) (pfx (cat "xa_leafsig_" nm "_")) (i (s/index-of b pfx)))
+    (if (fx< i 0) (error (cat "[FAIL] no " pfx " symbol in " obj)) (sub b (fx+ i (len pfx)) (fx+ (fx+ i (len pfx)) 16)))))
+
+;; Compile a module that imports `nm` as an ordinary leaf and keeps an `f64` live across the call; returns the signature it needs.
+(def- s8d-import-sig ((alien str) (td str) (nm str)) -> str (!io !fs !exec)
+  (let ((p (cat td "/xm_" nm ".aln")) (o (cat td "/xm_" nm ".o")))
+    (bytes-write-file (cat "(extern-leaf " nm " ((b (slice u8))) -> i64)\n(def cx ((b (slice u8)) (x f64) (y f64)) -> f64\n"
+                           "  (let* ((s f64 (f64+ x y)) (r i64 (call-leaf " nm " b))) (if (= r 0) (return (f64+ s x)) (return y))))\n") p 420)
+    (s8d-ok (cat "importer of " nm " compiles")
+      (s8d-compile-argv alien (list "--target" "aarch64-none" "--allow-fp-simd" "--verify-ir" "--allow-extern-leaf" (cat nm ":2") "--out-obj" o) p))
+    (s8d-leaf-sig o nm)))
+
+;; Another AArch64 module cannot import a transfer leaf as an ordinary function: `d8..d15` would be lost silently.
+(def- s8d-test-a64-import ((alien str) (td str)) -> bool (!io !fs !exec)
+  (let* ((a (cat td "/xm_a.aln")) (ao (cat td "/xm_a.o")) (hdr (cat td "/xm_a.h")) (sv (cat td "/xm_s.aln"))
+         (rs "(def a64_restore ((b (slice u8))) -> i64 (attrs fpu-state-transfer) (a64-fpsimd-restore! b) (return 0))\n"))
+    (bytes-write-file (cat rs "(def a64_wrap ((b (slice u8))) -> i64 (return (call-leaf a64_restore b)))\n") a 420)
+    (s8d-ok "exporter of a64_restore and a64_wrap compiles"
+      (s8d-compile-argv alien (list "--target" "aarch64-none" "--allow-priv-isa" "--allow-fp-simd" "--verify-ir" "--emit-leaf-sigs" "--emit-header" hdr "--out-obj" ao) a))
+    (s8d-check (not (equal (s8d-import-sig alien td "a64_restore") (s8d-leaf-sig ao "a64_restore"))) "ordinary import of a transfer leaf has an unresolvable signature symbol")
+    (s8d-check (equal (s8d-import-sig alien td "a64_wrap") (s8d-leaf-sig ao "a64_wrap")) "ordinary import of its wrapper resolves")
+    (let ((ld (sh/which "ld.lld")) (args (lambda ((nm str)) -> (list str) (list "-shared" "-z" "defs" "--defsym" "rt_prim_oob=0" "-o" (cat td "/xm.so") ao (cat td "/xm_" nm ".o")))))
+      (if (null ld) (print "[SKIP] cross-module transfer leaf link: ld.lld not found")
+        (progn (s8d-fail "linking an ordinary import of a transfer leaf fails" "undefined symbol: xa_leafsig_a64_restore_" (cons (str ld) (funcall args "a64_restore")))
+               (s8d-ok "linking an import of its wrapper succeeds" (cons (str ld) (funcall args "a64_wrap"))))))
+    (let ((h (read-file hdr)))
+      (s8d-check (s/contains h "extern const uint8_t a64_restore[]; /* FPU state transfer (overwrites d8..d15; do not call from C) */") "C header marks the transfer leaf as not callable")
+      (s8d-check (s/contains h "int64_t a64_wrap(const uint8_t *b_base, int64_t b_len);") "C header declares the wrapper as a function"))
+    ;; A leaf that only saves changes no FP register, so its callers need neither the flag nor the d8..d15 spill.
+    (bytes-write-file (cat "(def a64_save ((b (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (a64-fpsimd-save! b) (return 0))\n"
+                           "(def ws ((b (slice u8 mut))) -> i64 (return (call-leaf a64_save b)))\n") sv 420)
+    (s8d-ok "wrapper of a save-only leaf needs no --allow-fp-simd"
+      (s8d-compile-argv alien (list "--target" "aarch64-none" "--allow-priv-isa" "-O2" "--verify-ir" "--out-obj" (cat td "/xm_s.o")) sv))
+    t))
+
+;; ============================================================================
+;; 6. Negative Compiler & alien-lean --alien-s Rejections
+;; ============================================================================
+
+(def- s8d-neg-compile ((alien str) (td str) (name str) (src-txt str) (flags (list str)) (needle str)) -> bool (!io !fs !exec)
+  (let ((sp (cat td "/neg_" name ".aln")) (op (cat td "/neg_" name ".o")))
+    (bytes-write-file src-txt sp 420)
+    (s8d-fail (cat "reject " name) needle (s8d-compile-argv alien (append flags (list "--out-obj" op)) sp))))
+
+(def- s8d-test-lean-rejects ((lean str) (td str) (cases list)) -> bool (!io !fs !exec)
+  (if (null cases) t
+    (let* ((c (car cases)) (lp (cat td "/" (car c) ".aln")) (out (cat td "/" (car c) ".lean")))
+      (bytes-write-file (cdr c) lp 420)
+      (s8d-fail (cat "alien-lean --alien-s cleanly rejects " (car c)) "unsupported"
+        (list lean "--alien-s" "--file" lp "--out" out))
+      (s8d-test-lean-rejects lean td (cdr cases)))))
+
+(def- s8d-test-negatives ((alien str) (lean str) (td str)) -> bool (!io !fs !exec)
+  (s8d-neg-compile alien td "probe_no_priv"
+    "(def f () -> i64 (x64-fpu-probe!) (return 0))\n"
+    (list "--target" "x86-64-none") "allow-priv-isa")
+  (s8d-neg-compile alien td "probe_in_fpu_xfer_no_verify"
+    "(def pfx () -> i64 (attrs fpu-state-transfer) (x64-fpu-probe!) (return 0))\n"
+    (list "--target" "x86-64-none" "--allow-priv-isa" "-O2") "forbidden inside (attrs isr/hw-isr/fpu-state-transfer)")
+  (s8d-neg-compile alien td "probe_dup"
+    "(def f () -> i64 (x64-fpu-probe!) (return 0))\n(def g () -> i64 (x64-fpu-probe!) (return 0))\n"
+    (list "--target" "x86-64-none" "--allow-priv-isa") "at most one")
+  (s8d-neg-compile alien td "probe_a64"
+    "(def f () -> i64 (x64-fpu-probe!) (return 0))\n"
+    (list "--target" "aarch64-none" "--allow-priv-isa") "x86-64")
+  (s8d-neg-compile alien td "a64_fpsimd_no_attr"
+    "(def f ((b (slice u8 mut))) -> i64 (a64-fpsimd-save! b) (return 0))\n"
+    (list "--target" "aarch64-none" "--allow-priv-isa") "fpu-state-transfer")
+  (s8d-neg-compile alien td "a64_fpsimd_no_priv"
+    "(def f ((b (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (a64-fpsimd-save! b) (return 0))\n"
+    (list "--target" "aarch64-none") "allow-priv-isa")
+  (s8d-neg-compile alien td "a64_fpsimd_wrap_no_fp"
+    (cat "(def r ((b (slice u8))) -> i64 (attrs fpu-state-transfer) (a64-fpsimd-restore! b) (return 0))\n"
+         "(def w ((b (slice u8))) -> i64 (return (call-leaf r b)))\n")
+    (list "--target" "aarch64-none" "--allow-priv-isa") "requires --allow-fp-simd to preserve AAPCS64 d8..d15")
+  (s8d-neg-compile alien td "a64_fpsimd_on_x64"
+    "(def f ((b (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (a64-fpsimd-save! b) (return 0))\n"
+    (list "--target" "x86-64-none" "--allow-priv-isa") "AArch64")
+  (s8d-neg-compile alien td "a64_fpsimd_on_wasm"
+    "(def f ((b (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (a64-fpsimd-save! b) (return 0))\n"
+    (list "--target" "wasm32-none") "AArch64")
+  (s8d-neg-compile alien td "fpenv_no_fp_x64"
+    "(def f ((b (slice u8 mut))) -> i64 (fp-env-enter! b) (fp-env-leave! b) (return 0))\n"
+    (list "--target" "x86-64-none") "allow-fp-simd")
+  (s8d-neg-compile alien td "fpenv_no_fp_a64"
+    "(def f ((b (slice u8 mut))) -> i64 (fp-env-enter! b) (fp-env-leave! b) (return 0))\n"
+    (list "--target" "aarch64-none") "allow-fp-simd")
+  (s8d-neg-compile alien td "fpenv_on_wasm"
+    "(def f ((b (slice u8 mut))) -> i64 (fp-env-enter! b) (fp-env-leave! b) (return 0))\n"
+    (list "--target" "wasm32-none" "--allow-fp-simd") "wasm32")
+  (s8d-neg-compile alien td "fpenv_in_isr"
+    "(def f ((b (slice u8 mut))) -> i64 (attrs isr) (fp-env-enter! b) (return 0))\n"
+    (list "--target" "x86-64-none" "--allow-fp-simd") "isr")
+  (if (sh/exec-p lean)
+    (s8d-test-lean-rejects lean td
+      (list
+        (cons "lean_probe" "(def f () -> i64 (x64-fpu-probe!) (return 0))\n")
+        (cons "lean_a64_save" "(def f ((b (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (a64-fpsimd-save! b) (return 0))\n")
+        (cons "lean_fpenv_enter" "(def f ((b (slice u8 mut))) -> i64 (fp-env-enter! b) (return 0))\n")
+        (cons "lean_fpenv_leave" "(def f ((b (slice u8))) -> i64 (fp-env-leave! b) (return 0))\n")))
+    (print "[SKIP] alien-lean --alien-s checks: build/alien-lean not found"))
+  t)
+
+(def- main () -> i64 (!io !fs !exec)
+  (let ((alien (s8d-bin "ALIEN_BIN" "build/alien"))
+        (irv (s8d-bin "ALIEN_IR_VERIFY" "build/alien-ir-verify"))
+        (lean (s8d-bin "ALIEN_LEAN" "build/alien-lean"))
+        (td (sh/mktemp-dir "alien-s-s3-fpu-state")))
+    (s8d-test-x64-cached alien irv td)
+    (s8d-test-a64-fpsimd alien irv td)
+    (s8d-test-fp-env alien irv td)
+    (s8d-test-edits alien irv td)
+    (s8d-test-compiler-audit (s8d-bin "ALIEN_COMPILER_BIN" "build/alien-compiler"))
+    (s8d-test-a64-import alien td)
+    (s8d-test-valid alien td)
+    (s8d-test-negatives alien lean td)
+    (sh/rm-rf td)
+    (print "ALL S3-8D FPU STATE & FP-ENV TESTS PASSED!")
+    0))
+
+(main)

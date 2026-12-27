@@ -991,13 +991,40 @@ Both freestanding bare-metal compilation and direct mechanized Lean 4 extraction
       callable C prototypes), and hardware-authenticated FPU/XSAVE transfers `(x64-fxsave64! buf)` /
       `(x64-fxrstor64! buf)` / `(x64-xsave64! buf mask)` / `(x64-xrstor64! buf mask)` restricted to call-free
       integer-only `(attrs fpu-state-transfer)` leaves with `--trap-mode inline` and transitive
-      interprocedural FP/SIMD/MXCSR kill + LICM barriers across wrapper callers.
+      interprocedural FP/SIMD/MXCSR kill + LICM barriers across wrapper callers. With `--out-obj`, an optional
+      `(x64-fpu-probe!)` site caches the enabled mask, save size, and valid MXCSR bits in private zero-initialized
+      words. Run the probe after enabling XSAVE and setting XCR0, before any state transfer. Do not change XCR0 or
+      share the profile across CPUs with different capabilities. With the probe present, the transfer leaves trap
+      until it runs and no longer probe the CPU themselves. Flat outputs keep the original inline checks.
+    - **AArch64 FPSIMD (`--allow-priv-isa`):** `(a64-fpsimd-save! buf)` and `(a64-fpsimd-restore! buf)` transfer
+      `q0` through `q31`, FPSR at byte 512, and FPCR at byte 520. Use a slice of at least 528 bytes aligned to 16
+      bytes, and a call-free `(attrs fpu-state-transfer)` leaf. Enable FP access before calling it. Restore rejects
+      reserved FPCR bits and restores all 32 `q0..q31` registers, including `d8` through `d15`, which an ordinary
+      caller expects a callee to keep. An ordinary leaf that calls a restoring leaf therefore saves and reloads `d8`
+      through `d15` itself and needs `--allow-fp-simd`. A leaf that only saves changes no FP register, so its callers
+      need neither. Do not call a transfer leaf from C or from another module on AArch64: call an ordinary wrapper.
+      `--emit-header` declares such a leaf as data with a comment, and its `--emit-leaf-sigs` symbol names the transfer
+      convention, so importing it as an ordinary `extern-leaf` fails to link.
+    - **Save buffers:** every transfer form and both FP-control forms below accept a slice parameter (in registers or on
+      the stack), a `static-buf`, a `local-buf`, or a `slice-sub` of one with a constant or computed offset and length.
+      `alien-ir-verify` accepts them inside branches and loops, across calls, and behind your own length checks written
+      with any comparison. A `local-buf` is only 16-byte aligned, so use a `static-buf` or a parameter for the 64-byte
+      alignment that XSAVE needs; a misaligned buffer traps. Restores also accept an `extern-blob`. At `-O2` a leaf that
+      computes a control word by adding or subtracting, stores it, and restores it in the same function may fail
+      verification with a `missing dominating` guard message; pass the word in or restore it in another leaf.
     - **AArch64 EL1 (`--target aarch64-none --allow-priv-isa` only; rejected on `aarch64-apple-none`):** 12
       EL1 system registers (`SCTLR_EL1`, `TCR_EL1`, `MAIR_EL1`, `TTBR0_EL1`, `TTBR1_EL1`, `ELR_EL1`,
       `SPSR_EL1`, `SP_EL0`, `TPIDR_EL0`, `TPIDR_EL1`, read-only `ESR_EL1`/`FAR_EL1`), local and
       inner-shareable SMP TLB invalidations `(a64-tlbi-vmalle1)`, `(a64-tlbi-vmalle1is)`,
       `(a64-tlbi-vae1! va asid)`, `(a64-tlbi-vae1is! va asid)`, `(a64-daifset! imm4)`, `(a64-daifclr! imm4)`,
       and `(a64-wfe)`.
+  - **FP control (`--allow-fp-simd`, hosted and freestanding x86-64 and AArch64):** Use `(fp-env-enter! save)`
+    and `(fp-env-leave! save)` with a 24-byte slice aligned to 8 bytes. Enter saves the prior state and sets the
+    FP controls for IEEE round-to-nearest. Leave validates and restores the saved controls and status. Keep the
+    save slice intact until leave (`alien-ir-verify` may reject a leave whose slice you wrote yourself, with `missing
+    dominating validated MXCSR` or `MSR FPCR missing`); use a separate slice per nested scope. The buffer rules above apply. Calls are allowed between enter and leave,
+    and the optimizer does not move FP operations across them. These forms do not need `--allow-priv-isa`, do not
+    work on Wasm32, fail closed under `--ct-check`, and are not modeled by `alien-lean --alien-s`.
 - **Related ordinary-Alien freestanding & FFI flags (outside `--alien-s`):**
   - Ordinary Alien `--target wasm32 --lib --wasm-embedded --wasm-reloc` (canonical `wasm32-unknown-unknown`)
     emits a standard LLVM Wasm32 relocatable `.o` (`linking` v2 + `reloc.CODE`) for `wasm-ld` (complementing

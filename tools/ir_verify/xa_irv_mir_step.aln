@@ -2416,8 +2416,9 @@
      (let* ((ins (car insts))
             (alen (if (pairp ins) (xav-list-len ins) -1)))
        (cond
-         ((not (and (fx> alen 0) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 454)))
-          (values (cat fname "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0..454): "
+         ((not (and (fx> alen 0) (fixnump (car ins)) (fx>= (car ins) 0)
+                    (or (fx<= (car ins) 454) (fx= (car ins) 476) (fx= (car ins) 477))))
+          (values (cat fname "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0..454, 476..477): "
                        (str ins))
                   code-lbls owners dup-err ll))
          ((or (not (eq (car ins) 0)) (fx< alen 2))
@@ -2545,7 +2546,7 @@
                                            (xav-amir-raw-alien-s-dump-p mode hmod lmod mir-fns llmaps fn-entries code-lbls rt-tbls)))
                            (ext-m (if (and strict-p raw-pre-p) (xav-rt-ext-leaves rt-tbls) nil))
                            (v2-p (equal (nth 1 (xav-mir-dump-root-of form "x64")) 2))
-                           (bopts0 (fxor (if need-sys-opt 8 0) (fxor (if allow-sys 4 0) (fxor (if (xav-rt-image-fpx-p rt-tbls) 1 0) (if (xav-rt-allow-priv-isa-p rt-tbls) 2 0)))))
+                           (bopts0 (fxor (if (xav-rt-allow-fp-simd-p rt-tbls) 16 0) (fxor (if need-sys-opt 8 0) (fxor (if allow-sys 4 0) (fxor (if (xav-rt-image-fpx-p rt-tbls) 1 0) (if (xav-rt-allow-priv-isa-p rt-tbls) 2 0))))))
                            (bopts (if (null ext-m) bopts0 (cons bopts0 ext-m)))
                            (d4a-err (or (if (and (not v2-p) (mapp ext-m) (fx> (map-len ext-m) 0))
                                           "-v1 xa-air-mir-dump root is disallowed with --allow-extern-leaf (use xa-air-mir-dump-v2)" nil)
