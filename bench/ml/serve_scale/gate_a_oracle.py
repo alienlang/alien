@@ -2,12 +2,14 @@
 """
 Gate A Certification Suite for AlienServe-Scale (v6 Section 8.1).
 
-Python is restricted strictly to the external PyTorch / transformers / safetensors
-oracle boundary and the C-ABI ctypes binding checks. The HTTP/SSE soak and
-fault-injection suites, the compute-sanitizer orchestration, the server lifecycle and
-the isolated-subtest launches are pure Alien in gate_a_http_process.aln, which this file
-compiles once per run (or takes from $ALIEN_GATE_A_HTTP_BIN). The command line, the
-suites, the report and the exit codes are unchanged.
+Python keeps the command line, report, tokenizer and external PyTorch / transformers /
+safetensors oracle, plus the BF16 and AWQ suites whose references are still interleaved
+with engine calls. HTTP, process and compute-sanitizer orchestration are pure Alien in
+gate_a_http_process.aln. Engine suites that need only token ids -- smoke, Llama, routing,
+the sampler and the isolated routing, sanitizer and timeout subtests -- are pure Alien in
+gate_a_engine.aln, on the raw frozen C ABI. For those suites this file tokenizes before the engine opens. It
+copies the library under test to a private file, hashes that copy, and points every suite
+at it, so the report can't name one build while a suite certifies another.
 
 Suites (--suite, comma-separated or repeated):
   smoke            Frozen legacy ABI + TP=2 Qwen3-8B quick parity + /health & /metrics
@@ -285,7 +287,7 @@ def make_tp_info():
 
 
 def load_cuda_lib(so_path):
-    lib = ctypes.CDLL(so_path)
+    lib = ctypes.CDLL(_library(so_path))
 
     lib.as_engine_create.argtypes = [
         ctypes.c_char_p,
@@ -557,15 +559,6 @@ def verify_tp_parity(lib, eng, num_hidden_rows, num_logits_rows, label=""):
     return mm.value, nf.value
 
 
-def get_selftest_info(lib, eng):
-    u64 = ctypes.c_int32(-1)
-    dmaq = ctypes.c_int32(-1)
-    mfr = ctypes.c_int32(-1)
-    rc = lib.as_engine_get_tp_selftest_info(eng, ctypes.byref(u64), ctypes.byref(dmaq), ctypes.byref(mfr))
-    assert rc == 0, f"as_engine_get_tp_selftest_info failed with rc={rc}"
-    return {"u64_atomic_ok": u64.value, "peer_dma_qualified": dmaq.value, "max_fused_rows": mfr.value}
-
-
 def get_tp_info(lib, eng):
     info = make_tp_info()
     rc = lib.as_engine_get_tp_info(eng, ctypes.byref(info))
@@ -633,43 +626,228 @@ def decode_batch(lib, eng, tok_ids, positions, seq_slots, blk_map, next_pb, slot
     return out, next_pb
 
 
-# The HTTP/SSE and process suites live in gate_a_http_process.aln. This file keeps the
-# C-ABI ctypes suites and the PyTorch reference, and it calls that program once per
-# operation with one JSON object on standard input. A failed check comes back as an
-# AssertionError with the program's message, so --keep-going records it like any other.
+# The HTTP and process suites live in gate_a_http_process.aln, and the engine suites that
+# need only token ids live in gate_a_engine.aln. This file tokenizes, compiles both programs
+# once per run, and turns a failed check into an AssertionError with the program's message,
+# so --keep-going records it like any other.
 _GATE_ALIEN_BIN = None
-_GATE_ALIEN_TMP = None
+_GATE_ENGINE_BIN = None
+_GATE_TMP = None
+_SO_SNAPSHOT = None
+
+CAPITAL_PROMPT = "The capital of France is Paris, and the capital of Japan is"
+# What each isolated subtest needs from the tokenizer: model and prompt. Racecheck takes its
+# model from the environment, as it always has.
+_SUBTEST_MODELS = {
+    "b24_min_bucket48_8b": ("b24_min_bucket48", "Qwen3-8B", CAPITAL_PROMPT),
+    "b24_min_bucket48_32b": ("b24_min_bucket48", "Qwen3-32B", CAPITAL_PROMPT),
+    "cabi_collective_timeout": ("cabi_collective_timeout", "Qwen3-8B", "The capital of France is"),
+    "sanitizer_step": ("sanitizer_step", "Qwen3-8B", "Hello world, this is a sanitizer run"),
+}
 
 
-def _gate_alien_bin():
-    """Compile gate_a_http_process.aln once per run, or use $ALIEN_GATE_A_HTTP_BIN."""
-    global _GATE_ALIEN_BIN, _GATE_ALIEN_TMP
-    if _GATE_ALIEN_BIN:
-        return _GATE_ALIEN_BIN
-    named = os.environ.get("ALIEN_GATE_A_HTTP_BIN")
-    if named:
-        _GATE_ALIEN_BIN = named
-        return named
-    here = Path(__file__).resolve()
-    repo = here.parents[3]
+def _subtest_spec(name):
+    if name == "racecheck_step":
+        model = os.environ.get("AS_RACECHECK_MODEL", "Qwen3-8B")
+        return name, model, "Hello world, this is a racecheck run"
+    return _SUBTEST_MODELS.get(name, (name, "Qwen3-8B", CAPITAL_PROMPT))
+
+
+def _gate_tmp():
+    global _GATE_TMP
+    if not _GATE_TMP:
+        # Resolved, because the engine program looks the library up by path in /proc/self/maps.
+        _GATE_TMP = os.path.realpath(tempfile.mkdtemp(prefix="as_gate_aln_"))
+        atexit.register(shutil.rmtree, _GATE_TMP, True)
+    return _GATE_TMP
+
+
+def _snapshot_library(path):
+    """Copy the library under test to a private file, once, before anything hashes it.
+
+    Suites used to reopen the named path all run long, so a rebuild partway through could
+    leave the report hashing one build while later suites certified another, rollback and
+    all. The copy is what gets hashed and what the ctypes and Alien suites open. The library
+    carries no $ORIGIN rpath, which is what makes a copy safe to load. The first call decides:
+    a library that only appears later was never hashed, so it can't be used.
+    """
+    global _SO_SNAPSHOT
+    if _SO_SNAPSHOT is None:
+        _SO_SNAPSHOT = ""
+        if os.path.isfile(path):
+            dst = os.path.join(_gate_tmp(), os.path.basename(path))
+            shutil.copyfile(path, dst)
+            shutil.copymode(path, dst)
+            _SO_SNAPSHOT = dst
+    return _SO_SNAPSHOT
+
+
+def _library(path):
+    """The private copy, which every suite has to open. There is no falling back to path."""
+    so = _snapshot_library(path)
+    if not so:
+        raise RuntimeError(f"engine library not found when the gate started: {path}")
+    return so
+
+
+def _alien_compiler():
+    repo = Path(__file__).resolve().parents[3]
     compiler = repo / "build" / "alien"
     if not compiler.is_file():
         compiler = Path(DEFAULT_ROOT) / "build" / "alien"
     if not compiler.is_file():
         raise RuntimeError(f"build/alien not found (looked in {repo} and {DEFAULT_ROOT}); "
-                           "run make compiler, or set ALIEN_GATE_A_HTTP_BIN")
-    tmp = tempfile.mkdtemp(prefix="as_gate_aln_")
-    _GATE_ALIEN_TMP = tmp
-    atexit.register(shutil.rmtree, tmp, True)
-    out = os.path.join(tmp, "gate_a_http_process")
-    cmd = [str(compiler), "--acr", "-O2", "--lib-dir", str(repo / "lib"),
-           "--lib-dir", str(repo / "bench" / "ml" / "serve"),
-           "--file", str(here.with_name("gate_a_http_process.aln")), "--bin", out]
+                           "run make compiler, or set ALIEN_GATE_A_HTTP_BIN and ALIEN_GATE_A_ENGINE_BIN")
+    return repo, compiler
+
+
+def _compile(cmd, what):
     p = subprocess.run(cmd, capture_output=True, text=True)
     if p.returncode != 0:
-        raise RuntimeError(f"cannot compile gate_a_http_process.aln (rc={p.returncode}):\n{p.stdout}{p.stderr}")
-    _GATE_ALIEN_BIN = out
-    return out
+        raise RuntimeError(f"cannot build {what} (rc={p.returncode}):\n{p.stdout}{p.stderr}")
+
+
+def _gate_alien_bin():
+    """Compile gate_a_http_process.aln once per run, or use $ALIEN_GATE_A_HTTP_BIN."""
+    global _GATE_ALIEN_BIN
+    if not _GATE_ALIEN_BIN:
+        _GATE_ALIEN_BIN = os.environ.get("ALIEN_GATE_A_HTTP_BIN")
+    if not _GATE_ALIEN_BIN:
+        repo, compiler = _alien_compiler()
+        out = os.path.join(_gate_tmp(), "gate_a_http_process")
+        _compile([str(compiler), "--acr", "-O2", "--lib-dir", str(repo / "lib"),
+                  "--lib-dir", str(repo / "bench" / "ml" / "serve"),
+                  "--file", str(Path(__file__).resolve().with_name("gate_a_http_process.aln")),
+                  "--bin", out], "gate_a_http_process.aln")
+        _GATE_ALIEN_BIN = out
+    return _GATE_ALIEN_BIN
+
+
+def _gate_engine_bin():
+    """Compile gate_a_engine.aln once per run, or use $ALIEN_GATE_A_ENGINE_BIN.
+
+    The program opens the library with dlopen, so cc links it, as the train gate links.
+    """
+    global _GATE_ENGINE_BIN
+    if not _GATE_ENGINE_BIN:
+        _GATE_ENGINE_BIN = os.environ.get("ALIEN_GATE_A_ENGINE_BIN")
+    if not _GATE_ENGINE_BIN:
+        repo, compiler = _alien_compiler()
+        cc = shutil.which("cc")
+        if not cc:
+            raise RuntimeError("cc not found, and the engine suites need it to link "
+                               "gate_a_engine.aln; or set ALIEN_GATE_A_ENGINE_BIN")
+        obj = os.path.join(_gate_tmp(), "gate_a_engine.o")
+        out = os.path.join(_gate_tmp(), "gate_a_engine")
+        _compile([str(compiler), "-O2", "--lib-dir", str(repo / "lib"),
+                  "--lib-dir", str(repo / "bench" / "ml" / "serve"),
+                  "--file", str(Path(__file__).resolve().with_name("gate_a_engine.aln")),
+                  "--out-obj", obj], "gate_a_engine.aln")
+        _compile([cc, "-O2", obj, "-ldl", "-lpthread", "-lm", "-o", out], "gate_a_engine")
+        _GATE_ENGINE_BIN = out
+    return _GATE_ENGINE_BIN
+
+
+def _token_ids(args, model, prompt):
+    tok = AutoTokenizer.from_pretrained(os.path.join(args.models_dir, model))
+    return ",".join(str(int(i)) for i in tok.encode(prompt))
+
+
+class _Cancelled(BaseException):
+    """TERM or INT arrived while a helper ran."""
+
+
+def _kill_session(sid):
+    """Kill what is left in a helper's session. timeout(1) gives its child a group of its own."""
+    for name in os.listdir("/proc"):
+        try:
+            if name.isdigit() and os.getsid(int(name)) == sid:
+                os.kill(int(name), signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def _run_gate_child(argv, stdin_text, timeout_s=None):
+    """Run one helper, forwarding cancellation and enforcing its one time limit.
+
+    The helper owns servers and GPU work, so cancellation has to reach it first. Forward
+    TERM or INT, give it a minute to clean up, then die by the same signal rather than letting
+    --keep-going record a cancelled suite and carry on. However the helper ends, whatever is
+    left in its session is killed.
+    """
+    child = []
+    received = []
+
+    def forward(signum, _frame):
+        if not received:
+            received.append(signum)
+            if child:
+                raise _Cancelled
+
+    previous = {}
+    try:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            previous[sig] = signal.signal(sig, forward)
+    except ValueError:  # not the main thread; the caller keeps its own handlers
+        previous = {}
+    try:
+        p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, errors="replace",
+                             start_new_session=True)
+        try:
+            try:
+                child.append(p)
+                if received:
+                    raise _Cancelled
+                p.stdout_text, p.stderr_text = p.communicate(stdin_text, timeout=timeout_s)
+            finally:
+                child.clear()  # from here on, a signal is only recorded
+        except _Cancelled:
+            p.send_signal(received[0])
+            try:
+                p.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                pass
+        except subprocess.TimeoutExpired:
+            _kill_session(p.pid)
+            p.communicate()
+            if not received:
+                raise AssertionError(f"{os.path.basename(argv[0])} {argv[1] if len(argv) > 1 else ''} "
+                                     f"exceeded its {timeout_s} s limit")
+        finally:
+            # Always, and while signals are still only recorded: checking for one first would leave a gap.
+            _kill_session(p.pid)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    if received:
+        if _GATE_TMP:
+            shutil.rmtree(_GATE_TMP, True)  # dying by signal skips atexit
+        signal.signal(received[0], signal.SIG_DFL)
+        os.kill(os.getpid(), received[0])
+    return p
+
+
+def _gate_result(p, what, tag="GATE_JSON:"):
+    result = None
+    for line in p.stdout_text.removesuffix("\n").split("\n") if p.stdout_text else []:
+        if line.startswith(tag):
+            result = line[len(tag):]
+        else:
+            print(line)
+    if p.returncode != 0:
+        raise AssertionError(p.stderr_text.strip() or f"{what} exited {p.returncode}")
+    if result is None:
+        raise RuntimeError(f"{what} reported no result:\n{p.stdout_text}{p.stderr_text}")
+    return json.loads(result)
+
+
+def _gate_engine(op, args, model, ids, extra=""):
+    """Run one engine operation. Two hours is its one limit, as for the PyTorch reference."""
+    argv = [_gate_engine_bin(), op, _library(args.so), args.models_dir, model,
+            args.tp_devices, ids, extra]
+    return _gate_result(_run_gate_child(argv, "", timeout_s=7200), f"gate_a_engine {op}",
+                        "GATE_JSON:" if op in ("smoke", "llama70b_smoke", "sampler_abi") else "SUBTEST_JSON:")
 
 
 def _detect_gpu_cc(dev_id=0):
@@ -702,13 +880,32 @@ def _detect_gpu_cc(dev_id=0):
 
 def _gate_alien(op, args, **extra):
     """Run one operation of gate_a_http_process.aln and return the result it reports."""
+    # Tokenize whatever the operation's engine children need, before any engine opens. A
+    # memcheck-only run doesn't touch the AWQ tokenizer, as it didn't before.
+    ids = {}
+    tools = [t for t in args.sanitizer_tools.split(",") if t]
+    if op == "routing_perturb":
+        ids["capital"] = _token_ids(args, "Qwen3-8B", CAPITAL_PROMPT)
+    elif op == "fault_injection":
+        ids["cabi"] = _token_ids(args, "Qwen3-8B", "The capital of France is")
+    elif op == "sanitizer":
+        if any(t != "racecheck" for t in tools):
+            ids["sanitizer"] = _token_ids(args, "Qwen3-8B", "Hello world, this is a sanitizer run")
+        if "racecheck" in tools:
+            ids["race8"] = _token_ids(args, "Qwen3-8B", "Hello world, this is a racecheck run")
+            ids["raceawq"] = _token_ids(args, "Qwen3-32B-AWQ", "Hello world, this is a racecheck run")
+    elif op == "subtest":
+        _op, model, prompt = _subtest_spec(extra["subtest"]["name"])
+        ids["subtest"] = _token_ids(args, model, prompt)
     cfg = {
         "op": op,
         "python": sys.executable,
         "oracle": os.path.abspath(__file__),
+        "engine_bin": _gate_engine_bin() if ids else "",
+        "ids": ids,
         "models_dir": args.models_dir,
         "bin": args.bin,
-        "so": args.so,
+        "so": _snapshot_library(args.so),
         "port": args.port,
         "tp_devices": args.tp_devices,
         "skip_sanitizer": args.skip_sanitizer,
@@ -723,49 +920,8 @@ def _gate_alien(op, args, **extra):
         devs = parse_device_ids(args.tp_devices) if args.tp_devices else [0, 1]
         cfg["gpu_ccs"] = {str(d): list(_detect_gpu_cc(d)) for d in devs}
     cfg.update(extra)
-    # The Alien program owns the server, so cancellation has to reach it first.
-    # Forward TERM and INT, wait for its cleanup, then die by the same signal
-    # rather than letting --keep-going record a cancelled suite and carry on.
-    child = []
-    received = []
-
-    def forward(signum, _frame):
-        received.append(signum)
-        if child and child[0].poll() is None:
-            child[0].send_signal(signum)
-
-    previous = {}
-    try:
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            previous[sig] = signal.signal(sig, forward)
-    except ValueError:  # not the main thread; the caller keeps its own handlers
-        previous = {}
-    try:
-        p = subprocess.Popen([_gate_alien_bin()], stdin=subprocess.PIPE,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
-        child.append(p)
-        if received and p.poll() is None:
-            p.send_signal(received[0])
-        p.stdout, p.stderr = p.communicate(json.dumps(cfg) + "\n")
-    finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
-    if received:
-        if _GATE_ALIEN_TMP:
-            shutil.rmtree(_GATE_ALIEN_TMP, True)  # dying by signal skips atexit
-        signal.signal(received[0], signal.SIG_DFL)
-        os.kill(os.getpid(), received[0])
-    result = None
-    for line in p.stdout.removesuffix("\n").split("\n") if p.stdout else []:
-        if line.startswith("GATE_JSON:"):
-            result = json.loads(line[len("GATE_JSON:"):])
-        else:
-            print(line)
-    if p.returncode != 0:
-        raise AssertionError(p.stderr.strip() or f"gate_a_http_process {op} exited {p.returncode}")
-    if result is None:
-        raise RuntimeError(f"gate_a_http_process {op} reported no result:\n{p.stdout}{p.stderr}")
-    return result
+    return _gate_result(_run_gate_child([_gate_alien_bin()], json.dumps(cfg) + "\n"),
+                        f"gate_a_http_process {op}")
 
 
 def run_isolated_subtest(subtest_name, args, env_extra=None, expect_rc=0, timeout_s=300):
@@ -786,41 +942,12 @@ def parse_device_ids(csv_str):
 # Suite 1: Smoke (Frozen ABI + Quick TP=2 Parity + /health & /metrics)
 # ============================================================================
 def suite_smoke(args):
-    lib = load_cuda_lib(args.so)
     mdir = os.path.join(args.models_dir, "Qwen3-8B")
     tok = AutoTokenizer.from_pretrained(mdir)
-    ids = tok.encode("The capital of France is Paris, and the capital of Japan is")
-
-    cfg = make_tp_config(tp_size=2, transport_mode=AS_TP_TRANSPORT_AUTO, device_ids=parse_device_ids(args.tp_devices))
-    minfo = AsModelInfo()
-    tpinfo = make_tp_info()
-    eng = lib.as_engine_create_ex(mdir.encode(), 0.85, 512, 1, ctypes.byref(cfg), ctypes.byref(minfo), ctypes.byref(tpinfo))
-    assert eng, "smoke: as_engine_create_ex TP=2 Qwen3-8B failed"
-    try:
-        assert tpinfo.tp_size == 2 and tpinfo.poisoned == 0
-        st_info = get_selftest_info(lib, eng)
-        assert st_info["u64_atomic_ok"] == 1 and 1 <= st_info["max_fused_rows"] <= AS_TP_MAX_FUSED_ROWS, f"smoke selftest info: {st_info}"
-        assert st_info["peer_dma_qualified"] == (1 if tpinfo.p2p_all_pairs else 0), f"smoke selftest info: {st_info}"
-        assert minfo.arch == AS_ARCH_QWEN3 and minfo.quant_mode == AS_QUANT_BF16
-        assert minfo.num_kv_blocks >= 64 and minfo.kv_capacity_tokens == minfo.num_kv_blocks * AS_BLOCK_SIZE
-        out0, blk_map, next_pb = prefill_batch(lib, eng, [ids], [0], 0, slot=0)
-        verify_tp_parity(lib, eng, len(ids), 1, label="smoke_prefill")
-        pos = len(ids)
-        tok_cur = out0[0]
-        gen = [tok_cur]
-        for step in range(4):
-            slot = (step + 1) & 1
-            out_d, next_pb = decode_batch(lib, eng, [tok_cur], [pos], [0], blk_map, next_pb, slot=slot)
-            verify_tp_parity(lib, eng, 1, 1, label=f"smoke_decode_{step}")
-            tok_cur = out_d[0]
-            gen.append(tok_cur)
-            pos += 1
-        assert "Tokyo" in tok.decode(gen), f"smoke incoherent output: {tok.decode(gen)!r}"
-    finally:
-        lib.as_engine_destroy(eng)
-
+    ids = ",".join(str(int(i)) for i in tok.encode(CAPITAL_PROMPT))
+    gen = _gate_engine("smoke", args, "Qwen3-8B", ids)["tokens"]
+    assert "Tokyo" in tok.decode(gen), f"smoke incoherent output: {tok.decode(gen)!r}"
     return _gate_alien("smoke_http", args, sample_text=tok.decode(gen))
-
 
 # ============================================================================
 # Suite 2 & 3: BF16 Parity (Qwen3-8B & Qwen3-32B), FP32-anchored with a PyTorch BF16 baseline
@@ -1156,34 +1283,6 @@ def suite_parity_8b(args):
         "tp2_vs_tp1_cos": round(cos_tp2_vs_tp1, 6),
         "mb1_vs_mb0_cos": round(cos_mb1_vs_mb0, 6),
     }
-
-
-def subtest_b24_min_bucket48(args, model_name="Qwen3-32B"):
-    """Runs inside subprocess with ALIEN_SERVE_TEST_MIN_BUCKET=48 to force B=24 into bucket 48 (empty B half)."""
-    lib = load_cuda_lib(args.so)
-    mdir = os.path.join(args.models_dir, model_name)
-    tok = AutoTokenizer.from_pretrained(mdir)
-    ids = tok.encode("The capital of France is Paris, and the capital of Japan is")
-    cfg = make_tp_config(tp_size=2, transport_mode=AS_TP_TRANSPORT_DMA, enable_mb_overlap=1, device_ids=parse_device_ids(args.tp_devices))
-    minfo = AsModelInfo()
-    tpinfo = make_tp_info()
-    eng = lib.as_engine_create_ex(mdir.encode(), 0.88, 1024, 1, ctypes.byref(cfg), ctypes.byref(minfo), ctypes.byref(tpinfo))
-    assert eng, f"subtest_b24_min_bucket48: create_ex failed for {model_name}"
-    try:
-        slots = list(range(24))
-        out_p, bmap, next_pb = prefill_batch(lib, eng, [ids] * 24, slots, 0, slot=0)
-        verify_tp_parity(lib, eng, 24 * len(ids), 24, label="b24_prefill")
-        assert len(set(out_p)) == 1
-        out_d, _ = decode_batch(lib, eng, [out_p[0]] * 24, [len(ids)] * 24, slots, bmap, next_pb, slot=1)
-        verify_tp_parity(lib, eng, 24, 24, label="b24_forced_bucket48")
-        info_after = get_tp_info(lib, eng)
-        assert info_after.last_step_schedule == AS_TP_SCHED_DMA_MB2, (
-            f"Expected AS_TP_SCHED_DMA_MB2 for B=24 forced into bucket 48, got {info_after.last_step_schedule}"
-        )
-        assert len(set(out_d)) == 1, f"B=24 forced bucket 48 diverged across rows: {set(out_d)}"
-        print("SUBTEST_JSON:" + json.dumps({"ok": True, "tok": out_d[0], "sched": info_after.last_step_schedule}))
-    finally:
-        lib.as_engine_destroy(eng)
 
 
 def suite_parity_32b(args):
@@ -1764,280 +1863,26 @@ def suite_awq_32b(args):
 # ============================================================================
 def suite_llama70b_smoke(args):
     mdir = os.path.join(args.models_dir, "Llama-3.1-70B-Instruct-AWQ")
-    lib = load_cuda_lib(args.so)
-    dev_ids = parse_device_ids(args.tp_devices)
     tok = AutoTokenizer.from_pretrained(mdir)
-    ids = tok.encode("The capital of France is Paris, and the capital of Japan is")
-    cfg = make_tp_config(tp_size=2, transport_mode=AS_TP_TRANSPORT_AUTO, enable_mb_overlap=1, device_ids=dev_ids)
-    minfo = AsModelInfo()
-    tpinfo = make_tp_info()
-    t0 = time.perf_counter()
-    eng = lib.as_engine_create_ex(mdir.encode(), 0.90, 0, 1, ctypes.byref(cfg), ctypes.byref(minfo), ctypes.byref(tpinfo))
-    create_s = time.perf_counter() - t0
-    assert eng, "llama70b_smoke: as_engine_create_ex TP=2 failed"
-    try:
-        assert minfo.arch == AS_ARCH_LLAMA3 and minfo.quant_mode == AS_QUANT_AWQ_INT4 and tpinfo.tp_size == 2
-        assert minfo.kv_capacity_tokens == minfo.num_kv_blocks * AS_BLOCK_SIZE and minfo.kv_capacity_tokens >= 8192
-        out0, bmap, next_pb = prefill_batch(lib, eng, [ids], [0], 0, slot=0)
-        verify_tp_parity(lib, eng, len(ids), 1, label="llama70b_prefill")
-        gen = [out0[0]]
-        pos = len(ids)
-        scheds = []
-        for step in range(8):
-            o, next_pb = decode_batch(lib, eng, [gen[-1]], [pos], [0], bmap, next_pb, slot=(step + 1) & 1)
-            verify_tp_parity(lib, eng, 1, 1, label=f"llama70b_decode_{step}")
-            lg = copy_logits(lib, eng, 0, minfo.vocab_size)
-            assert np.all(np.isfinite(lg))
-            scheds.append(get_tp_info(lib, eng).last_step_schedule)
-            gen.append(o[0])
-            pos += 1
-        text = tok.decode(gen)
-        assert "Tokyo" in text, f"Llama-3.1-70B-AWQ incoherent continuation: {text!r}"
-    finally:
-        lib.as_engine_destroy(eng)
-    print(f"[PASS] Gate A llama70b_smoke (stretch): KV={minfo.num_kv_blocks} blocks ({minfo.kv_capacity_tokens} tokens), "
+    ids = ",".join(str(int(i)) for i in tok.encode(CAPITAL_PROMPT))
+    r = _gate_engine("llama70b_smoke", args, "Llama-3.1-70B-Instruct-AWQ", ids)
+    text = tok.decode(r["tokens"])
+    assert "Tokyo" in text, f"Llama-3.1-70B-AWQ incoherent continuation: {text!r}"
+    print(f"[PASS] Gate A llama70b_smoke (stretch): KV={r['num_kv_blocks']} blocks ({r['kv_capacity_tokens']} tokens), "
           f"prefill + 8 decode mismatch_bits=0 nonfinite=0, text={text!r}")
-    return {"create_s": round(create_s, 1), "num_kv_blocks": minfo.num_kv_blocks, "kv_capacity_tokens": minfo.kv_capacity_tokens,
-            "weight_bytes_total": minfo.weight_bytes, "kv_cache_bytes_total": minfo.kv_cache_bytes,
-            "load_ms": round(minfo.load_time_ms), "graph_capture_ms": round(minfo.graph_capture_ms),
-            "text": text, "tokens": gen, "decode_schedules": scheds}
+    return {"create_s": r["create_s"], "num_kv_blocks": r["num_kv_blocks"],
+            "kv_capacity_tokens": r["kv_capacity_tokens"],
+            "weight_bytes_total": r["weight_bytes_total"], "kv_cache_bytes_total": r["kv_cache_bytes_total"],
+            "load_ms": r["load_ms"], "graph_capture_ms": r["graph_capture_ms"],
+            "text": text, "tokens": r["tokens"], "decode_schedules": r["decode_schedules"]}
 
 
 # ============================================================================
 # Suite 5: Routing, Perturbation, Padding & Sparse Logits-Gen Stress
 # ============================================================================
-def subtest_routing_matrix(args):
-    """Tests AUTO, P2P, HOST, DMA (mb=2 on/off), chunked prefill, padded buckets, eager M=33 dirtying, dup logits."""
-    lib = load_cuda_lib(args.so)
-    mdir = os.path.join(args.models_dir, "Qwen3-8B")
-    tok = AutoTokenizer.from_pretrained(mdir)
-    ids = tok.encode("The capital of France is Paris, and the capital of Japan is")
-    dev_ids = parse_device_ids(args.tp_devices)
-    verified_cells = []
-
-    # Reference token from AUTO B=1
-    ref_tok_prefill = None
-    ref_tok_dec1 = None
-
-    matrix = [
-        ("AUTO_mb1", AS_TP_TRANSPORT_AUTO, 1, 1, AS_TP_SCHED_FUSED, 48, AS_TP_SCHED_DMA_MB2),
-        ("P2P_mb1", AS_TP_TRANSPORT_P2P, 1, 1, AS_TP_SCHED_FUSED, 48, AS_TP_SCHED_DMA_MB2),
-        ("HOST_mb0", AS_TP_TRANSPORT_HOST, 0, 1, AS_TP_SCHED_FUSED, 64, AS_TP_SCHED_HOST_DMA),
-        ("DMA_mb1", AS_TP_TRANSPORT_DMA, 1, 4, AS_TP_SCHED_DMA_SINGLE, 48, AS_TP_SCHED_DMA_MB2),
-        ("DMA_mb0", AS_TP_TRANSPORT_DMA, 0, 4, AS_TP_SCHED_DMA_SINGLE, 48, AS_TP_SCHED_DMA_SINGLE),
-    ]
-
-    for label, tmode, mb, b_small, exp_small_sched, b_large, exp_large_sched in matrix:
-        cfg = make_tp_config(tp_size=2, transport_mode=tmode, enable_mb_overlap=mb, device_ids=dev_ids)
-        minfo = AsModelInfo()
-        tpinfo = make_tp_info()
-        eng = lib.as_engine_create_ex(mdir.encode(), 0.85, 1024, 1, ctypes.byref(cfg), ctypes.byref(minfo), ctypes.byref(tpinfo))
-        assert eng, f"routing_matrix {label}: create_ex failed"
-        try:
-            # 1. Chunked prefill (num_logits_rows == 0)
-            out_chunk, bmap_c, next_pb = prefill_batch(lib, eng, [ids], [0], 0, slot=0, emit_logits=False)
-            assert len(out_chunk) == 0
-            verify_tp_parity(lib, eng, len(ids), 0, label=f"{label}_chunked_zero_logits")
-            # Copy logits on row 0 must fail since last_completed_logits_rows == 0
-            dummy = np.zeros(minfo.vocab_size, dtype=np.float32)
-            rc_zero = lib.as_engine_copy_logits_fp32(eng, 0, dummy.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), minfo.vocab_size)
-            assert rc_zero != 0, f"{label}: copy_logits_fp32 should fail after zero-logit chunked prefill"
-            lib.as_engine_clear_seq_slot(eng, 0)
-
-            # 2. Small decode bucket
-            slots_s = list(range(b_small))
-            out_ps, bmap_s, next_pb = prefill_batch(lib, eng, [ids] * b_small, slots_s, 0, slot=0)
-            verify_tp_parity(lib, eng, b_small * len(ids), b_small, label=f"{label}_prefill_small")
-            if ref_tok_prefill is None:
-                ref_tok_prefill = out_ps[0]
-            assert all(t == ref_tok_prefill for t in out_ps), f"{label} small prefill mismatch: {set(out_ps)} vs {ref_tok_prefill}"
-
-            out_ds, _ = decode_batch(lib, eng, [ref_tok_prefill] * b_small, [len(ids)] * b_small, slots_s, bmap_s, next_pb, slot=1)
-            verify_tp_parity(lib, eng, b_small, b_small, label=f"{label}_decode_small")
-            info_s = get_tp_info(lib, eng)
-            assert info_s.last_step_schedule == exp_small_sched, (
-                f"{label} small B={b_small}: expected sched={exp_small_sched}, got {info_s.last_step_schedule}"
-            )
-            if ref_tok_dec1 is None:
-                ref_tok_dec1 = out_ds[0]
-            assert all(t == ref_tok_dec1 for t in out_ds), f"{label} small decode mismatch: {set(out_ds)} vs {ref_tok_dec1}"
-            for ss in slots_s:
-                lib.as_engine_clear_seq_slot(eng, ss)
-
-            # 3. Large decode bucket
-            slots_l = list(range(b_large))
-            out_pl, bmap_l, next_pb = prefill_batch(lib, eng, [ids] * b_large, slots_l, 0, slot=0)
-            verify_tp_parity(lib, eng, b_large * len(ids), b_large, label=f"{label}_prefill_large")
-            out_dl, next_pb = decode_batch(lib, eng, [ref_tok_prefill] * b_large, [len(ids)] * b_large, slots_l, bmap_l, next_pb, slot=1)
-            verify_tp_parity(lib, eng, b_large, b_large, label=f"{label}_decode_large")
-            info_l = get_tp_info(lib, eng)
-            assert info_l.last_step_schedule == exp_large_sched, (
-                f"{label} large B={b_large}: expected sched={exp_large_sched}, got {info_l.last_step_schedule}"
-            )
-            assert all(t == ref_tok_dec1 for t in out_dl), f"{label} large decode mismatch"
-
-            # 4. Eager M=33 (M_eff=48) right after M=64/48 dirties padding rows [33..48)
-            if label in ("AUTO_mb1", "HOST_mb0", "DMA_mb1"):
-                desc = lib.as_engine_get_desc_buf(eng, 0).contents
-                reset_desc(desc, 0, is_pure_decode=0)  # eager path (not pure decode graph)
-                for r in range(33):
-                    ss = slots_l[r]
-                    pos = len(ids) + 1
-                    need_b = (pos // AS_BLOCK_SIZE) + 1
-                    while len(bmap_l[ss]) < need_b:
-                        lb = len(bmap_l[ss])
-                        desc_add_delta(desc, ss, lb, next_pb)
-                        bmap_l[ss].append(next_pb)
-                        next_pb += 1
-                    desc_add_token(desc, ref_tok_dec1, pos, ss, -1)
-                    desc_add_decode(desc, ss, pos + 1)
-                    desc_add_logits(desc, r, temp=0.0, top_p=1.0, top_k=0, seed=42, abs_pos=pos)
-                assert lib.as_engine_launch_step(eng, 0) == 0
-                assert lib.as_engine_wait_step(eng, 0) == 0
-                verify_tp_parity(lib, eng, 33, 33, label=f"{label}_eager_M33_dirty_pad")
-                res33 = lib.as_engine_get_result_buf(eng, 0).contents
-                toks33 = [int(res33.sampled_tokens[i]) for i in range(33)]
-                assert len(set(toks33)) == 1, f"{label} eager M=33 diverged: {set(toks33)}"
-
-            # 5. Duplicate logits_tok_idx with num_logits_rows > num_tokens (num_tokens=1, num_logits_rows=2 in captured decode graph!)
-            if label in ("AUTO_mb1", "DMA_mb1"):
-                for ss in slots_l:
-                    lib.as_engine_clear_seq_slot(eng, ss)
-                out_p1, bmap_1, next_pb = prefill_batch(lib, eng, [ids], [0], 0, slot=0)
-                desc = lib.as_engine_get_desc_buf(eng, 1).contents
-                reset_desc(desc, 1, is_pure_decode=1)
-                pos = len(ids)
-                if (pos // AS_BLOCK_SIZE) + 1 > len(bmap_1[0]):
-                    desc_add_delta(desc, 0, len(bmap_1[0]), next_pb)
-                    bmap_1[0].append(next_pb)
-                    next_pb += 1
-                desc_add_token(desc, out_p1[0], pos, 0, -1)
-                desc_add_decode(desc, 0, pos + 1)
-                # Two logits rows pointing to the single token index 0!
-                desc_add_logits(desc, 0, temp=0.0, top_p=1.0, top_k=0, seed=101, abs_pos=pos)
-                desc_add_logits(desc, 0, temp=0.0, top_p=1.0, top_k=0, seed=102, abs_pos=pos)
-                assert lib.as_engine_launch_step(eng, 1) == 0
-                assert lib.as_engine_wait_step(eng, 1) == 0
-                assert lib.as_engine_last_step_used_graph(eng) == 1, (
-                    f"{label}_dup_logits_1to2_graph did NOT execute captured decode graph!"
-                )
-                verify_tp_parity(lib, eng, 1, 2, label=f"{label}_dup_logits_1to2_graph")
-                res_dup = lib.as_engine_get_result_buf(eng, 1).contents
-                assert res_dup.num_outputs == 2
-                assert int(res_dup.sampled_tokens[0]) == int(res_dup.sampled_tokens[1]) == ref_tok_dec1
-
-            verified_cells.append({
-                "label": label,
-                "small_sched": info_s.last_step_schedule,
-                "large_sched": info_l.last_step_schedule,
-                "small_transport": info_s.last_step_transport,
-                "large_transport": info_l.last_step_transport,
-            })
-        finally:
-            lib.as_engine_destroy(eng)
-
-    print("SUBTEST_JSON:" + json.dumps({"ok": True, "cells": verified_cells}))
-
-
-def subtest_no_p2p_and_no_dma_qual(args, mode):
-    """Verifies forced no-P2P and forced !peer_dma_qualified fail-closed rules."""
-    lib = load_cuda_lib(args.so)
-    mdir = os.path.join(args.models_dir, "Qwen3-8B")
-    tok = AutoTokenizer.from_pretrained(mdir)
-    ids = tok.encode("The capital of France is Paris, and the capital of Japan is")
-    dev_ids = parse_device_ids(args.tp_devices)
-    minfo = AsModelInfo()
-    tpinfo = make_tp_info()
-
-    # Forced P2P and forced DMA MUST BOTH fail closed when !p2p_all_pairs OR !peer_dma_qualified
-    for forced_mode, mname in [(AS_TP_TRANSPORT_P2P, "P2P"), (AS_TP_TRANSPORT_DMA, "DMA")]:
-        cfg = make_tp_config(tp_size=2, transport_mode=forced_mode, device_ids=dev_ids)
-        eng_bad = lib.as_engine_create_ex(mdir.encode(), 0.85, 256, 1, ctypes.byref(cfg), ctypes.byref(minfo), ctypes.byref(tpinfo))
-        assert not eng_bad, f"mode={mode}: forced {mname} must fail closed!"
-
-    # AUTO must succeed and route to HostFused (small) and StagedHostDMA (large)
-    cfg_auto = make_tp_config(tp_size=2, transport_mode=AS_TP_TRANSPORT_AUTO, device_ids=dev_ids)
-    eng = lib.as_engine_create_ex(mdir.encode(), 0.85, 512, 1, ctypes.byref(cfg_auto), ctypes.byref(minfo), ctypes.byref(tpinfo))
-    assert eng, f"mode={mode}: AUTO fallback failed!"
-    try:
-        st_info = get_selftest_info(lib, eng)
-        assert st_info["u64_atomic_ok"] == 1, f"mode={mode}: u64 atomicity self-test not OK: {st_info}"
-        assert st_info["peer_dma_qualified"] == 0, f"mode={mode}: expected peer_dma_qualified==0, got {st_info}"
-        if mode == "no_p2p":
-            assert tpinfo.p2p_all_pairs == 0, f"Expected p2p_all_pairs==0, got {tpinfo.p2p_all_pairs}"
-        else:
-            assert tpinfo.p2p_all_pairs == 1, f"mode={mode}: expected p2p_all_pairs==1 (only DMA qual forced off), got {tpinfo.p2p_all_pairs}"
-            assert tpinfo.mb_overlap_enabled == 0, f"mode={mode}: mb=2 must be disabled without PeerDMA qualification"
-        # Small B=1 -> FUSED (HostFused or P2PFused)
-        out_p, bmap, next_pb = prefill_batch(lib, eng, [ids], [0], 0, slot=0)
-        verify_tp_parity(lib, eng, len(ids), 1, label=f"{mode}_prefill")
-        decode_batch(lib, eng, [out_p[0]], [len(ids)], [0], bmap, next_pb, slot=1)
-        verify_tp_parity(lib, eng, 1, 1, label=f"{mode}_decode_small")
-        info_s = get_tp_info(lib, eng)
-        assert info_s.last_step_schedule == AS_TP_SCHED_FUSED
-        lib.as_engine_clear_seq_slot(eng, 0)
-
-        # Large B=64 -> StagedHostDMA (AS_TP_SCHED_HOST_DMA)
-        slots64 = list(range(64))
-        out_p64, bmap64, next_pb = prefill_batch(lib, eng, [ids] * 64, slots64, 0, slot=0)
-        decode_batch(lib, eng, [out_p64[0]] * 64, [len(ids)] * 64, slots64, bmap64, next_pb, slot=1)
-        verify_tp_parity(lib, eng, 64, 64, label=f"{mode}_decode_large")
-        info_l = get_tp_info(lib, eng)
-        assert info_l.last_step_schedule == AS_TP_SCHED_HOST_DMA, (
-            f"mode={mode}: expected AS_TP_SCHED_HOST_DMA for large B=64, got {info_l.last_step_schedule}"
-        )
-        print("SUBTEST_JSON:" + json.dumps({"ok": True, "mode": mode, "p2p": tpinfo.p2p_all_pairs, "large_sched": info_l.last_step_schedule}))
-    finally:
-        lib.as_engine_destroy(eng)
-
-
-def subtest_logits_gen_boundary(args):
-    """Tests seeded next_logits_gen crossing 2^31 and 2^32 with sparse idle rows & mixed greedy/stochastic steps."""
-    lib = load_cuda_lib(args.so)
-    mdir = os.path.join(args.models_dir, "Qwen3-8B")
-    tok = AutoTokenizer.from_pretrained(mdir)
-    ids = tok.encode("The capital of France is Paris, and the capital of Japan is")
-    dev_ids = parse_device_ids(args.tp_devices)
-
-    cfg = make_tp_config(tp_size=2, transport_mode=AS_TP_TRANSPORT_AUTO, enable_mb_overlap=1, device_ids=dev_ids)
-    minfo = AsModelInfo()
-    eng = lib.as_engine_create_ex(mdir.encode(), 0.85, 512, 1, ctypes.byref(cfg), ctypes.byref(minfo), None)
-    assert eng, "subtest_logits_gen_boundary: create_ex failed"
-    try:
-        out_p, bmap, next_pb = prefill_batch(lib, eng, [ids] * 4, [0, 1, 2, 3], 0, slot=0)
-        verify_tp_parity(lib, eng, 4 * len(ids), 4, label="gen_boundary_prefill")
-        pos = [len(ids)] * 4
-        cur = list(out_p)
-        # Step across 10 steps mixing sparse greedy (B=1, B=4), stochastic (temp=0.8), and pipelined prev_out
-        for step in range(10):
-            slot = (step + 1) & 1
-            if step % 3 == 0:
-                # Sparse single row (rows 1..3 idle!)
-                o, next_pb = decode_batch(lib, eng, [cur[0]], [pos[0]], [0], bmap, next_pb, slot=slot, temp=0.0)
-                verify_tp_parity(lib, eng, 1, 1, label=f"gen_boundary_sparse_{step}")
-                cur[0] = o[0]
-                pos[0] += 1
-            elif step % 3 == 1:
-                # Stochastic temp > 0 on 2 rows
-                o, next_pb = decode_batch(lib, eng, cur[:2], pos[:2], [0, 1], bmap, next_pb, slot=slot, temp=0.8, top_p=0.9, top_k=40, seed=700 + step)
-                verify_tp_parity(lib, eng, 2, 2, label=f"gen_boundary_stoch_{step}")
-                cur[0], cur[1] = o[0], o[1]
-                pos[0] += 1
-                pos[1] += 1
-            else:
-                # Full 4-row greedy step
-                o, next_pb = decode_batch(lib, eng, cur, pos, [0, 1, 2, 3], bmap, next_pb, slot=slot, temp=0.0)
-                verify_tp_parity(lib, eng, 4, 4, label=f"gen_boundary_full_{step}")
-                cur = list(o)
-                pos = [p + 1 for p in pos]
-        print("SUBTEST_JSON:" + json.dumps({"ok": True, "final_toks": cur}))
-    finally:
-        lib.as_engine_destroy(eng)
-
-
 def suite_routing_perturb(args):
-    # Every cell runs in its own child with a forced transport. The children are the
-    # subtests above; gate_a_http_process.aln launches them and checks what they report.
+    # Every cell runs in its own engine child with a forced transport.
+    # gate_a_http_process.aln launches them and checks what they report.
     return _gate_alien("routing_perturb", args)
 
 
@@ -2045,323 +1890,18 @@ def suite_routing_perturb(args):
 # Suite 6: Unified Finite Sampler & Negative ABI / Descriptor Certification
 # ============================================================================
 def suite_sampler_abi(args):
-    lib = load_cuda_lib(args.so)
     mdir = os.path.join(args.models_dir, "Qwen3-8B")
     tok = AutoTokenizer.from_pretrained(mdir)
-    ids = tok.encode("Write one random English word:")
-    dev_ids = parse_device_ids(args.tp_devices)
-    dev_csv = args.tp_devices.encode() if args.tp_devices else b""
-
-    # 1. CLI fail-closed checks: --tp 4, --port abc, --max-batch xyz MUST exit with code 2; --selftest-broker exits 0
+    ids = ",".join(str(int(i)) for i in tok.encode("Write one random English word:"))
+    # CLI fail-closed checks first, as before, then the engine suite. The RoPE directory is
+    # prepared here because patching a checkpoint is the safetensors boundary's job.
     cli = _gate_alien("sampler_cli", args)
-
-    # 1b. Adversarial k_sample_rows certification via as_engine_test_sample_rows
-    def f32_to_bf16_u16(val):
-        arr = np.array([val], dtype=np.float32).view(np.uint32)
-        return np.uint16((arr[0] >> 16) & 0xFFFF)
-
-    BF16_NAN  = np.uint16(0x7FC0)
-    BF16_PINF = np.uint16(0x7F80)
-    BF16_NINF = np.uint16(0xFF80)
-
-    def run_sample_rows(rows_u16, temps, top_ps, top_ks, seeds, abs_pos):
-        mat = np.ascontiguousarray(rows_u16, dtype=np.uint16)
-        nrows, v = mat.shape
-        t_a = np.ascontiguousarray(temps, dtype=np.float32)
-        p_a = np.ascontiguousarray(top_ps, dtype=np.float32)
-        k_a = np.ascontiguousarray(top_ks, dtype=np.int32)
-        s_a = np.ascontiguousarray(seeds, dtype=np.uint64)
-        a_a = np.ascontiguousarray(abs_pos, dtype=np.int32)
-        out = np.full(nrows, -999, dtype=np.int32)
-        rc = lib.as_engine_test_sample_rows(
-            mat.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
-            nrows, v,
-            t_a.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            p_a.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            k_a.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            s_a.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
-            a_a.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            out.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-        )
-        assert rc == 0, f"as_engine_test_sample_rows failed rc={rc}"
-        return [int(x) for x in out]
-
-    # (a) all-NaN, all-Inf, zero-mass (all non-finite across greedy & stochastic) -> -1
-    r_nonfin = np.array([
-        [BF16_NAN] * 16,
-        [BF16_PINF, BF16_NINF] * 8,
-        [BF16_NAN, BF16_PINF, BF16_NINF, BF16_NAN] * 4,
-    ], dtype=np.uint16)
-    assert run_sample_rows(r_nonfin, [0.0, 1.0, 0.7], [1.0, 0.9, 0.5], [0, 0, 8], [1, 2, 3], [0, 1, 2]) == [-1, -1, -1]
-
-    # (b) partial-NaN & +Inf/-Inf: skip non-finite, pick only finite surviving token
-    row_pnan = np.full(16, BF16_NAN, dtype=np.uint16)
-    row_pnan[0] = BF16_PINF
-    row_pnan[3] = BF16_NINF
-    row_pnan[11] = f32_to_bf16_u16(-5.0)
-    assert run_sample_rows(np.tile(row_pnan, (4, 1)), [0.0, 1.0, 1.0, 0.5], [1.0, 1.0, 0.5, 0.9], [0, 0, 4, 1], [10, 20, 30, 40], [1, 2, 3, 4]) == [11, 11, 11, 11]
-
-    # (c) u=0 / zero-weight underflow (L3): -1000.0 has exp == 0.0f and must NEVER be selected over
-    # multiple positive-weight tokens on BOTH fast path (V=64) and fallback path (V=512, top_k=0)
-    row_uf = np.full(64, f32_to_bf16_u16(-1000.0), dtype=np.uint16)
-    pos_fast = {10, 27, 42}
-    for idx in pos_fast:
-        row_uf[idx] = f32_to_bf16_u16(0.0)
-    out_uf = run_sample_rows(np.tile(row_uf, (64, 1)), [0.5] * 64, [1.0] * 64, [0] * 64, list(range(64)), list(range(64)))
-    assert set(out_uf).issubset(pos_fast) and len(set(out_uf)) >= 2, (
-        f"u=0 underflow fast path failed (selected zero-weight or degenerate): {set(out_uf)}"
-    )
-    row_uf_fb = np.full(512, f32_to_bf16_u16(-1000.0), dtype=np.uint16)
-    pos_fb = {17, 199, 411}
-    for idx in pos_fb:
-        row_uf_fb[idx] = f32_to_bf16_u16(0.0)
-    out_uf_fb = run_sample_rows(np.tile(row_uf_fb, (64, 1)), [0.5] * 64, [1.0] * 64, [0] * 64, [100 + i for i in range(64)], list(range(64)))
-    assert set(out_uf_fb).issubset(pos_fb) and len(set(out_uf_fb)) >= 2, (
-        f"u=0 underflow fallback path (V=512) failed (selected zero-weight or degenerate): {set(out_uf_fb)}"
-    )
-
-    # (d) extreme finite BF16 logits (+2e38, -2e38) across fast path (V=16) and fallback path (V=1024)
-    row_ext16 = np.full(16, f32_to_bf16_u16(-2e38), dtype=np.uint16)
-    row_ext16[9] = f32_to_bf16_u16(2e38)
-    assert run_sample_rows(np.tile(row_ext16, (4, 1)), [0.0, 1.0, 1.0, 100.0], [1.0, 0.9, 0.5, 0.95], [0, 0, 8, 4], [1, 2, 3, 4], [0, 1, 2, 3]) == [9, 9, 9, 9]
-    row_ext1k = np.full(1024, f32_to_bf16_u16(-2e38), dtype=np.uint16)
-    row_ext1k[777] = f32_to_bf16_u16(2e38)
-    assert run_sample_rows(np.tile(row_ext1k, (4, 1)), [0.0, 1.0, 1.0, 100.0], [1.0, 0.9, 0.5, 0.95], [0, 0, 512, 512], [1, 2, 3, 4], [0, 1, 2, 3]) == [777, 777, 777, 777]
-
-    # (e) equal-maxima top_p=0.49 shortest nucleus (MUST keep strictly 1 lowest-ID token, NEVER 2!)
-    # Verified on BOTH fast SMEM path (V=16 and V=1024 top_k=16) AND radix fallback (V=1024 top_k=0 and top_k=512)
-    row_eq16 = np.full(16, f32_to_bf16_u16(-100.0), dtype=np.uint16)
-    row_eq16[4] = f32_to_bf16_u16(0.0)
-    row_eq16[9] = f32_to_bf16_u16(0.0)
-    out_eq16 = run_sample_rows(np.tile(row_eq16, (32, 1)), [1.0] * 32, [0.49] * 32, [0] * 32, [100 + i for i in range(32)], list(range(32)))
-    assert all(x == 4 for x in out_eq16), f"equal-maxima top_p=0.49 fast path failed shortest nucleus: {set(out_eq16)}"
-
-    row_eq1k = np.full(1024, f32_to_bf16_u16(-100.0), dtype=np.uint16)
-    row_eq1k[5] = f32_to_bf16_u16(0.0)
-    row_eq1k[800] = f32_to_bf16_u16(0.0)
-    out_eq1k_k0 = run_sample_rows(np.tile(row_eq1k, (32, 1)), [1.0] * 32, [0.49] * 32, [0] * 32, [200 + i for i in range(32)], list(range(32)))
-    assert all(x == 5 for x in out_eq1k_k0), f"equal-maxima top_p=0.49 fallback (top_k=0) failed shortest nucleus: {set(out_eq1k_k0)}"
-    out_eq1k_k512 = run_sample_rows(np.tile(row_eq1k, (32, 1)), [1.0] * 32, [0.49] * 32, [512] * 32, [300 + i for i in range(32)], list(range(32)))
-    assert all(x == 5 for x in out_eq1k_k512), f"equal-maxima top_p=0.49 fallback (top_k=512) failed shortest nucleus: {set(out_eq1k_k512)}"
-
-    # (f) top_p=0.99995 on [0, -10] (MUST NOT skip top_p; p0 = 1/(1+e^-10) = 0.9999546 >= 0.99995 -> ONLY token 0!)
-    row_tp99995_fast = np.array([[f32_to_bf16_u16(0.0), f32_to_bf16_u16(-10.0)]], dtype=np.uint16)
-    out_99995_f = run_sample_rows(np.tile(row_tp99995_fast, (32, 1)), [1.0] * 32, [0.99995] * 32, [0] * 32, [400 + i for i in range(32)], list(range(32)))
-    assert all(x == 0 for x in out_99995_f), f"top_p=0.99995 fast path failed to filter -10: {set(out_99995_f)}"
-    row_tp99995_fb = np.full(1024, f32_to_bf16_u16(-1000.0), dtype=np.uint16)
-    row_tp99995_fb[0] = f32_to_bf16_u16(0.0)
-    row_tp99995_fb[1] = f32_to_bf16_u16(-10.0)
-    out_99995_fb = run_sample_rows(np.tile(row_tp99995_fb, (32, 1)), [1.0] * 32, [0.99995] * 32, [0] * 32, [500 + i for i in range(32)], list(range(32)))
-    assert all(x == 0 for x in out_99995_fb), f"top_p=0.99995 fallback failed to filter -10: {set(out_99995_fb)}"
-
-    # (g) top_k == 1, top_k == 256 (fast SMEM path), top_k == 512 (radix fallback), and ascending-ID tie-breaking
-    row_tie = np.full(1024, f32_to_bf16_u16(-50.0), dtype=np.uint16)
-    for idx in range(600):
-        row_tie[idx] = f32_to_bf16_u16(2.0)  # 600 equal ties at indices [0..599]
-    assert run_sample_rows(np.array([row_tie]), [1.0], [1.0], [1], [77], [0]) == [0], "top_k==1 ascending-ID tie-break failed"
-    # top_k == 256 with exactly 256 high logits (+2.0) in [10..265] and rest (-50.0) -> fast SMEM path (nc_all == 256)
-    row_k256 = np.full(1024, f32_to_bf16_u16(-50.0), dtype=np.uint16)
-    row_k256[10:266] = f32_to_bf16_u16(2.0)
-    out_k256 = run_sample_rows(np.tile(row_k256, (64, 1)), [1.0] * 64, [1.0] * 64, [256] * 64, [600 + i for i in range(64)], list(range(64)))
-    assert all(10 <= x < 266 for x in out_k256), f"top_k==256 fast path escaped set: {set(out_k256)}"
-    # top_k == 512 on 600 equal ties [0..599] -> radix fallback MUST keep strictly lowest 512 IDs [0..511]!
-    out_k512 = run_sample_rows(np.tile(row_tie, (64, 1)), [1.0] * 64, [1.0] * 64, [512] * 64, [700 + i for i in range(64)], list(range(64)))
-    assert all(0 <= x < 512 for x in out_k512), f"top_k==512 radix fallback violated ascending-ID tie-break: {max(out_k512)}"
-    # top_k == 2 on 8 equal ties [3..10] -> MUST keep strictly {3, 4}
-    row_t2 = np.full(32, f32_to_bf16_u16(-50.0), dtype=np.uint16)
-    row_t2[3:11] = f32_to_bf16_u16(2.0)
-    out_t2 = run_sample_rows(np.tile(row_t2, (64, 1)), [1.0] * 64, [1.0] * 64, [2] * 64, [800 + i for i in range(64)], list(range(64)))
-    assert set(out_t2).issubset({3, 4}) and len(set(out_t2)) == 2, f"top_k==2 ascending-ID tie-break failed: {set(out_t2)}"
-
-    # (h) Adversarial multi-level BF16 fallback test (M1): 128 logits at 0.0, 128 at -1e-7,
-    # 128 at -2e-7, 1 at -20.0 (V=385 > 256 -> fallback), temp=1.0, top_p=0.5, top_k=0.
-    # Exact 16-step bf16_to_ord binary search MUST cut strictly at shortest 192-token nucleus [0..191]
-    # (never leaking any token in [192..384], including the 128 tokens at -2e-7)!
-    row_ml = np.full(385, f32_to_bf16_u16(-20.0), dtype=np.uint16)
-    row_ml[0:128] = f32_to_bf16_u16(0.0)
-    row_ml[128:256] = f32_to_bf16_u16(-1e-7)
-    row_ml[256:384] = f32_to_bf16_u16(-2e-7)
-    out_ml = run_sample_rows(
-        np.tile(row_ml, (128, 1)),
-        [1.0] * 128, [0.5] * 128, [0] * 128,
-        [900 + i for i in range(128)], list(range(128)),
-    )
-    assert all(0 <= x < 192 for x in out_ml), (
-        f"multi-level BF16 fallback leaked outside exact 192-token shortest nucleus: max={max(out_ml)}"
-    )
-    assert any(x < 128 for x in out_ml) and any(128 <= x < 192 for x in out_ml), (
-        f"multi-level BF16 fallback did not draw across both 0.0 and -1e-7 nucleus tiers: {set(out_ml)}"
-    )
-
-    # 2. Invalid AsTpConfig struct_size, abi_version, tp_size in {0, 3, 4, 8}, invalid gpu_mem_util
-    minfo = AsModelInfo()
-    for bad_sz in (0, ctypes.sizeof(AsTpConfig) - 4, ctypes.sizeof(AsTpConfig) + 4):
-        c = make_tp_config(tp_size=2, device_ids=dev_ids)
-        c.struct_size = bad_sz
-        assert not lib.as_engine_create_ex(mdir.encode(), 0.85, 64, 0, ctypes.byref(c), ctypes.byref(minfo), None), (
-            f"Expected bad struct_size={bad_sz} to fail closed"
-        )
-    for bad_ver in (0, 2, 99):
-        c = make_tp_config(tp_size=2, device_ids=dev_ids)
-        c.abi_version = bad_ver
-        assert not lib.as_engine_create_ex(mdir.encode(), 0.85, 64, 0, ctypes.byref(c), ctypes.byref(minfo), None)
-    for bad_tp in (0, -1, 3, 4, 8):
-        c = make_tp_config(tp_size=bad_tp)
-        assert not lib.as_engine_create_ex(mdir.encode(), 0.85, 64, 0, ctypes.byref(c), ctypes.byref(minfo), None), (
-            f"Expected tp_size={bad_tp} to fail closed in v1"
-        )
-    for bad_util in (0.0, -0.5, 1.05, float("nan"), float("inf")):
-        c = make_tp_config(tp_size=2, device_ids=dev_ids)
-        assert not lib.as_engine_create_ex(mdir.encode(), bad_util, 64, 0, ctypes.byref(c), ctypes.byref(minfo), None), (
-            f"Expected gpu_mem_util={bad_util} to fail closed"
-        )
-
-    # 3. Raw int64_t FFI overflow BEFORE narrowing (4294967298 == (1<<32)+2 -> narrows to 2 if unchecked!)
-    assert lib.as_ffi_create_tp(mdir.encode(), 850, 64, 0, (1 << 32) + 2, 0, -1, dev_csv) == 0, "FFI tp_size int64 overflow accepted!"
-    assert lib.as_ffi_create_tp(mdir.encode(), (1 << 32) + 850, 64, 0, 2, 0, -1, dev_csv) == 0, "FFI util_milli int64 overflow accepted!"
-    assert lib.as_ffi_create_tp(mdir.encode(), 850, 64, 0, 2, (1 << 32), -1, dev_csv) == 0, "FFI transport int64 overflow accepted!"
-    assert lib.as_ffi_create_tp(mdir.encode(), 850, 64, 0, 2, 0, (1 << 32) + 1, dev_csv) == 0, "FFI enable_mb int64 overflow accepted!"
-
-    # 4. RoPE overflow config (rope_theta = 1e-38 -> inv_freq * max_position_emb non-finite -> fail closed)
     with tempfile.TemporaryDirectory(prefix="as_rope_neg_") as tmpd:
         bad_rope_dir = make_patched_model_dir(mdir, tmpd, cfg_patch=lambda c: c.__setitem__("rope_theta", 1e-38))
-        c = make_tp_config(tp_size=2, device_ids=dev_ids)
-        assert not lib.as_engine_create_ex(bad_rope_dir.encode(), 0.85, 64, 0, ctypes.byref(c), ctypes.byref(minfo), None), (
-            "Expected rope_theta=1e-38 overflow to fail closed"
-        )
-
-    # 5. Live TP=2 and TP=1 negative descriptor & unified sampler checks
-    checked_tps = []
-    for tp_sz in (1, 2):
-        cfg = make_tp_config(
-            tp_size=tp_sz,
-            transport_mode=AS_TP_TRANSPORT_AUTO,
-            enable_mb_overlap=1 if tp_sz == 2 else 0,
-            device_ids=dev_ids[:tp_sz] if dev_ids else None,
-        )
-        tpinfo = make_tp_info()
-        eng = lib.as_engine_create_ex(mdir.encode(), 0.85, 512, 1, ctypes.byref(cfg), ctypes.byref(minfo), ctypes.byref(tpinfo))
-        assert eng, f"sampler_abi tp={tp_sz}: create_ex failed"
-        try:
-            V = minfo.vocab_size
-            # Baseline valid prefill on seq_slot=0, phys blocks [0..nblks)
-            out0, bmap, next_pb = prefill_batch(lib, eng, [ids], [0], 0, slot=0)
-
-            # as_engine_copy_logits_fp32 prefix-length test (vocab_size = 1024 < V)
-            prefix_logits = copy_logits(lib, eng, 0, 1024)
-            full_logits = copy_logits(lib, eng, 0, V)
-            assert np.array_equal(prefix_logits, full_logits[:1024]), "copy_logits_fp32 prefix mismatch"
-
-            # Negative -7: duplicate block delta (seq_slot=1, logical_block=0)
-            desc = lib.as_engine_get_desc_buf(eng, 1).contents
-            reset_desc(desc, 1, 0)
-            desc_add_delta(desc, 1, 0, 100)
-            desc_add_delta(desc, 1, 0, 101)
-            desc_add_token(desc, int(ids[0]), 0, 1, -1)
-            desc_add_prefill(desc, 1, 0, 1, 1)
-            desc_add_logits(desc, 0, 0.0, 1.0, 0, 42, 0)
-            assert lib.as_engine_launch_step(eng, 1) == -7, "Expected rc=-7 for duplicate block delta"
-
-            # Negative -8: unmapped -1 KV write target (seq_slot=2 has no block delta)
-            reset_desc(desc, 1, 0)
-            desc_add_token(desc, int(ids[0]), 0, 2, -1)
-            desc_add_prefill(desc, 2, 0, 1, 1)
-            desc_add_logits(desc, 0, 0.0, 1.0, 0, 42, 0)
-            assert lib.as_engine_launch_step(eng, 1) == -8, "Expected rc=-8 for unmapped -1 KV write"
-
-            # Negative -10: prefill/decode span mismatch (token_pos != kv_len - tok_len + j)
-            reset_desc(desc, 1, 0)
-            desc_add_delta(desc, 3, 0, 110)
-            desc_add_token(desc, int(ids[0]), 5, 3, -1)  # pos=5 but kv_len=1, tok_len=1 expects pos=0!
-            desc_add_prefill(desc, 3, 0, 1, 1)
-            desc_add_logits(desc, 0, 0.0, 1.0, 0, 42, 0)
-            assert lib.as_engine_launch_step(eng, 1) == -10, "Expected rc=-10 for prefill pos mismatch"
-
-            # Negative -13: invalid / non-finite / out-of-range sampling params
-            for bad_temp, bad_top_p in [(float("nan"), 1.0), (float("inf"), 1.0), (-0.1, 1.0), (1e5, 1.0), (0.5, float("nan")), (0.5, 0.0), (0.5, 1.2)]:
-                reset_desc(desc, 1, 1)
-                desc_add_token(desc, out0[0], len(ids), 0, -1)
-                desc_add_decode(desc, 0, len(ids) + 1)
-                desc_add_logits(desc, 0, bad_temp, bad_top_p, 0, 42, len(ids))
-                rc13 = lib.as_engine_launch_step(eng, 1)
-                assert rc13 == -13, f"Expected rc=-13 for temp={bad_temp}, top_p={bad_top_p}, got {rc13}"
-
-            # Negative -14: invalid token_prev_out index (>= slot_num_outputs of prev slot)
-            reset_desc(desc, 1, 1)
-            desc_add_token(desc, 0, len(ids), 0, 5)  # prev slot 0 only produced 1 output (idx 0)!
-            desc_add_decode(desc, 0, len(ids) + 1)
-            desc_add_logits(desc, 0, 0.0, 1.0, 0, 42, len(ids))
-            assert lib.as_engine_launch_step(eng, 1) == -14, "Expected rc=-14 for out-of-bounds token_prev_out"
-
-            # Negative -15: live shared-prefix write (map same phys block pb=bmap[0][0] into seq_slot=4 -> phys_ref==2!)
-            shared_pb = bmap[0][0]
-            reset_desc(desc, 1, 0)
-            desc_add_delta(desc, 4, 0, shared_pb)
-            desc_add_token(desc, int(ids[0]), 0, 4, -1)  # attempts write into shared_pb with phys_ref==2!
-            desc_add_prefill(desc, 4, 0, 1, 1)
-            desc_add_logits(desc, 0, 0.0, 1.0, 0, 42, 0)
-            assert lib.as_engine_launch_step(eng, 1) == -15, "Expected rc=-15 for shared-prefix KV write (phys_ref > 1)"
-
-            # Clear seq_slot=0 -> phys_ref[shared_pb] drops 1 -> 0, then seq_slot=4 can write into shared_pb cleanly!
-            assert lib.as_engine_clear_seq_slot(eng, 0) == 0
-            reset_desc(desc, 1, 0)
-            desc_add_delta(desc, 4, 0, shared_pb)
-            desc_add_token(desc, int(ids[0]), 0, 4, -1)
-            desc_add_prefill(desc, 4, 0, 1, 1)
-            desc_add_logits(desc, 0, 0.0, 1.0, 0, 42, 0)
-            assert lib.as_engine_launch_step(eng, 1) == 0, "Write into released block failed after clear_seq_slot"
-            assert lib.as_engine_wait_step(eng, 1) == 0
-
-            # Negative -12: launching into InFlight slot AND clearing active InFlight seq_slot AND copy_logits -2 when InFlight
-            # (slot 0 is launched, so the descriptor MUST be written into slot 0's pinned buffer)
-            desc = lib.as_engine_get_desc_buf(eng, 0).contents
-            reset_desc(desc, 0, 1)
-            desc_add_token(desc, int(ids[0]), 1, 4, -1)
-            desc_add_decode(desc, 4, 2)
-            desc_add_logits(desc, 0, 0.0, 1.0, 0, 42, 1)
-            assert lib.as_engine_launch_step(eng, 0) == 0
-            # While slot 0 is InFlight:
-            rc_relaunch = lib.as_engine_launch_step(eng, 0)
-            assert rc_relaunch == -12, f"Expected rc=-12 launching into InFlight slot, got {rc_relaunch}"
-            rc_clr_active = lib.as_engine_clear_seq_slot(eng, 4)
-            assert rc_clr_active == -12, f"Expected rc=-12 clearing active InFlight seq_slot, got {rc_clr_active}"
-            tmp_buf = np.zeros(V, dtype=np.float32)
-            rc_copy_inflight = lib.as_engine_copy_logits_fp32(eng, 0, tmp_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), V)
-            assert rc_copy_inflight == -2, f"Expected rc=-2 calling copy_logits_fp32 while InFlight, got {rc_copy_inflight}"
-            assert lib.as_engine_wait_step(eng, 0) == 0
-
-            # Ensure NONE of the validation errors above poisoned the engine!
-            assert get_tp_info(lib, eng).poisoned == 0, "Non-poisoning validation error poisoned engine!"
-
-            # Stochastic 2D vocab gather & Philox determinism (verifying rank 0 and rank 1 columns for TP=2)
-            lib.as_engine_clear_seq_slot(eng, 4)
-            out_s1, bmap_s, next_pb = prefill_batch(lib, eng, [ids], [5], 10, slot=0, temp=1.0, top_p=0.95, top_k=50, seed=98765)
-            lib.as_engine_clear_seq_slot(eng, 5)
-            out_s2, _, _ = prefill_batch(lib, eng, [ids], [6], 10, slot=0, temp=1.0, top_p=0.95, top_k=50, seed=98765)
-            assert out_s1 == out_s2 and 0 <= out_s1[0] < V, f"Stochastic Philox determinism failed: {out_s1} vs {out_s2}"
-            # Verify high-temperature sampling can draw from across both shards when unconstrained
-            if tp_sz == 2:
-                v_half = ((V // 2 + 15) // 16) * 16
-                sampled_set = set()
-                for sd in range(1, 33):
-                    lib.as_engine_clear_seq_slot(eng, 7)
-                    o_sd, _, _ = prefill_batch(lib, eng, [ids], [7], 20, slot=0, temp=5.0, top_p=1.0, top_k=0, seed=sd * 17)
-                    sampled_set.add(o_sd[0])
-                has_r0 = any(t < v_half for t in sampled_set)
-                has_r1 = any(t >= v_half for t in sampled_set)
-                assert has_r0 and has_r1, f"TP=2 2D stochastic gather missed a vocab shard: r0={has_r0}, r1={has_r1}, samples={sorted(sampled_set)[:10]}"
-
-            checked_tps.append(tp_sz)
-        finally:
-            lib.as_engine_destroy(eng)
-
-    print(
-        f"[PASS] Gate A sampler_abi: TP={checked_tps} negative codes (-7,-8,-10,-12,-13,-14,-15), "
-        f"raw int64 FFI overflow, invalid struct_size/util/RoPE, CLI fail-closed exit 2 (--tp 4/--port abc/--max-batch xyz) + --selftest-broker, "
-        f"adversarial k_sample_rows (NaN/Inf/all-NaN/u=0/+-2e38/equal-maxima top_p=0.49/top_p=0.99995/top_k=1,256,512/tie-break), "
-        f"2D stochastic vocab gather & Philox determinism OK"
-    )
-    return {"checked_tp_sizes": checked_tps, "cli_tp4_rc": cli["cli_tp4_rc"], "adversarial_sampler_ok": True}
+        r = _gate_engine("sampler_abi", args, "Qwen3-8B", ids, bad_rope_dir)
+    assert r["checked_tp_sizes"] == [1, 2] and r["adversarial_sampler_ok"] is True, f"incomplete sampler suite: {r}"
+    return {"checked_tp_sizes": r["checked_tp_sizes"], "cli_tp4_rc": cli["cli_tp4_rc"],
+            "adversarial_sampler_ok": True}
 
 
 # ============================================================================
@@ -2377,212 +1917,6 @@ def suite_sanitizer(args):
         print("[SKIP] Gate A sanitizer (--skip-sanitizer)")
         return {"skipped": True}
     return _gate_alien("sanitizer", args)
-
-
-def subtest_racecheck_step(args):
-    """Bounded racecheck target (shared-memory hazards are per-CTA and transport-independent).
-    Graphs disabled (no 14-bucket capture warmup) so every AlienServe kernel with shared memory runs a
-    handful of times: BF16 Qwen3-8B (prefill GQA-8 flash, decode split-K/cascade flash, fused AR +
-    RMSNorm on P2P and host flags, multi-add RMSNorm, read-only final gather, local/global argmax,
-    stochastic sampler tail, StagedHostDMA) and Qwen3-32B-AWQ (Marlin V4 M-tiles 1..4, lop3 GEMV,
-    split-K reduce, dequant->BF16 prefill > 384 tokens)."""
-    lib = load_cuda_lib(args.so)
-    which = os.environ.get("AS_RACECHECK_MODEL", "Qwen3-8B")
-    mdir = os.path.join(args.models_dir, which)
-    tok = AutoTokenizer.from_pretrained(mdir)
-    ids = tok.encode("Hello world, this is a racecheck run")
-    covered = []
-
-    def make(tmode, mb):
-        cfg = make_tp_config(tp_size=2, transport_mode=tmode, enable_mb_overlap=mb, device_ids=parse_device_ids(args.tp_devices))
-        minfo = AsModelInfo()
-        eng = lib.as_engine_create_ex(mdir.encode(), 0.70, 256, 0, ctypes.byref(cfg), ctypes.byref(minfo), None)
-        assert eng, f"racecheck: create_ex({which}, transport={tmode}) failed"
-        return eng
-
-    def run_b(eng, B, label, temp=0.0, plen=None):
-        p_ids = ids if plen is None else (ids * (plen // len(ids) + 1))[:plen]
-        slots = list(range(B))
-        out_p, bmap, next_pb = prefill_batch(lib, eng, [p_ids] * B, slots, 0, slot=0)
-        decode_batch(lib, eng, [out_p[0]] * B, [len(p_ids)] * B, slots, bmap, next_pb, slot=1, temp=temp, top_p=0.9, top_k=40, seed=7)
-        verify_tp_parity(lib, eng, B, B, label=f"race_{label}")
-        for ss in slots:
-            assert lib.as_engine_clear_seq_slot(eng, ss) == 0
-        covered.append(label)
-
-    engines = os.environ.get("AS_RACECHECK_ENGINES", "auto,host,tp1").split(",")
-    if which == "Qwen3-8B" and "auto" in engines:
-        eng = make(AS_TP_TRANSPORT_AUTO, 1)
-        try:
-            run_b(eng, 1, "P2PFused_B1")
-            run_b(eng, 24, "P2PFused_B24")
-            run_b(eng, 48, "PeerDMA_B48")
-            run_b(eng, 2, "stochastic_B2", temp=0.8)
-            run_b(eng, 6, "decode_long_ctx600", plen=600)
-        finally:
-            lib.as_engine_destroy(eng)
-    if which == "Qwen3-8B" and "host" in engines:
-        eng = make(AS_TP_TRANSPORT_HOST, 0)
-        try:
-            run_b(eng, 1, "HostFused_B1")
-            run_b(eng, 64, "StagedHostDMA_B64")
-        finally:
-            lib.as_engine_destroy(eng)
-    if which == "Qwen3-8B" and "tp1" in engines:
-        cfg1 = make_tp_config(tp_size=1, device_ids=[parse_device_ids(args.tp_devices)[0]] if args.tp_devices else None)
-        eng = lib.as_engine_create_ex(mdir.encode(), 0.70, 256, 0, ctypes.byref(cfg1), ctypes.byref(AsModelInfo()), None)
-        assert eng, "racecheck: TP=1 create failed"
-        try:
-            # Cascade-eligible shared-prefix batch (B=16, 8 shared prefix blocks = 128 shared tokens,
-            # is_pure_decode=2) so TP=1-only kernels k_embed_tokens, k_add_rmsnorm, k_detect_shared_prefix,
-            # k_gqa_flash_decode_cascade, and k_sample_rows ALL genuinely launch!
-            shared_prefix = (ids * (144 // max(1, len(ids)) + 1))[:144]
-            out_lead, bmap, next_pb = prefill_batch(
-                lib, eng, [shared_prefix], [0], 0, slot=0, temp=0.8, top_p=0.9, top_k=40
-            )
-            desc = lib.as_engine_get_desc_buf(eng, 0).contents
-            reset_desc(desc, 0, is_pure_decode=0)
-            off = 0
-            for ss in range(1, 16):
-                bmap[ss] = list(bmap[0][:8]) + [next_pb]
-                for lb in range(8):
-                    desc_add_delta(desc, ss, lb, bmap[0][lb])
-                desc_add_delta(desc, ss, 8, next_pb)
-                next_pb += 1
-                desc_add_token(desc, int(ids[0]), 128, ss, -1)
-                desc_add_prefill(desc, ss, off, 1, 129)
-                desc_add_logits(desc, off, temp=0.8, top_p=0.9, top_k=40, seed=42 + ss, abs_pos=128)
-                off += 1
-            assert lib.as_engine_launch_step(eng, 0) == 0
-            assert lib.as_engine_wait_step(eng, 0) == 0
-            res_f = lib.as_engine_get_result_buf(eng, 0).contents
-            dec_toks = [out_lead[0]] + [int(res_f.sampled_tokens[i]) for i in range(15)]
-            dec_pos = [144] + [129] * 15
-            decode_batch(
-                lib, eng, dec_toks, dec_pos, list(range(16)), bmap, next_pb,
-                slot=1, temp=0.8, top_p=0.9, top_k=40, seed=7, is_pure_decode=2,
-            )
-            for ss in range(16):
-                assert lib.as_engine_clear_seq_slot(eng, ss) == 0
-            covered.append("TP1_cascade_sampler_B16")
-        finally:
-            lib.as_engine_destroy(eng)
-    if which != "Qwen3-8B":
-        eng = make(AS_TP_TRANSPORT_AUTO, 1)
-        try:
-            for B in (1, 16, 32, 48, 64):
-                run_b(eng, B, f"AWQ_M{B}")
-            run_b(eng, 1, "AWQ_prefill_192", plen=192)
-            run_b(eng, 1, "AWQ_prefill_dequant_385", plen=385)
-        finally:
-            lib.as_engine_destroy(eng)
-    print("SUBTEST_JSON:" + json.dumps({"ok": True, "covered": covered, "model": which}))
-
-
-def subtest_sanitizer_step(args):
-    """TP=2 compute-sanitizer target (memcheck & racecheck) covering every TP execution path:
-    eager prefill (PeerDMA single), P2PFused decode graph, PeerDMA mb=2 decode graph, PeerDMA
-    single-batch decode graph, HostFused decode graph, StagedHostDMA (eager prefill + B=64 decode),
-    stochastic sampler tail (2D vocab gather), and as_engine_clear_seq_slot."""
-    lib = load_cuda_lib(args.so)
-    mdir = os.path.join(args.models_dir, "Qwen3-8B")
-    tok = AutoTokenizer.from_pretrained(mdir)
-    ids = tok.encode("Hello world, this is a sanitizer run")
-    dev_ids = parse_device_ids(args.tp_devices)
-    covered = []
-
-    def make(tmode, mb):
-        cfg = make_tp_config(tp_size=2, transport_mode=tmode, enable_mb_overlap=mb, device_ids=dev_ids)
-        minfo = AsModelInfo()
-        tpinfo = make_tp_info()
-        eng = lib.as_engine_create_ex(mdir.encode(), 0.70, 256, 1, ctypes.byref(cfg), ctypes.byref(minfo), ctypes.byref(tpinfo))
-        assert eng, f"sanitizer: create_ex(transport={tmode}, mb={mb}) failed"
-        return eng, tpinfo
-
-    def expect_sched(eng, sched, label):
-        info = get_tp_info(lib, eng)
-        assert info.last_step_schedule == sched, f"sanitizer {label}: sched={info.last_step_schedule} != {sched}"
-        covered.append(label)
-
-    def run_b(eng, B, slot_base, sched, label, temp=0.0):
-        slots = list(range(slot_base, slot_base + B))
-        out_p, bmap, next_pb = prefill_batch(lib, eng, [ids] * B, slots, slot_base * 4, slot=0)
-        verify_tp_parity(lib, eng, B * len(ids), B, label=f"san_{label}_prefill")
-        decode_batch(lib, eng, [out_p[0]] * B, [len(ids)] * B, slots, bmap, next_pb, slot=1, temp=temp, top_p=0.9, top_k=40, seed=4242)
-        verify_tp_parity(lib, eng, B, B, label=f"san_{label}")
-        if sched is not None:
-            expect_sched(eng, sched, label)
-        else:
-            covered.append(label)
-        for ss in slots:
-            assert lib.as_engine_clear_seq_slot(eng, ss) == 0
-        return out_p
-
-    # Engine A: AUTO, mb=2 enabled -> eager PeerDMA prefill, P2PFused, PeerDMA mb=2, stochastic tail
-    eng, tpinfo = make(AS_TP_TRANSPORT_AUTO, 1)
-    try:
-        assert tpinfo.p2p_all_pairs == 1 and tpinfo.mb_overlap_enabled == 1, "sanitizer: PeerDMA mb=2 not qualified"
-        run_b(eng, 1, 0, AS_TP_SCHED_FUSED, "P2PFused_B1")
-        covered.append("prefill_PeerDMA_single_eager")
-        run_b(eng, 48, 0, AS_TP_SCHED_DMA_MB2, "PeerDMA_mb2_B48")
-        run_b(eng, 2, 0, None, "stochastic_sampler_B2", temp=0.8)
-        covered.append("clear_seq_slot")
-    finally:
-        lib.as_engine_destroy(eng)
-
-    # Engine B: forced DMA, mb=0 -> PeerDMA single-batch graph
-    eng, _ = make(AS_TP_TRANSPORT_DMA, 0)
-    try:
-        run_b(eng, 4, 0, AS_TP_SCHED_DMA_SINGLE, "PeerDMA_single_B4")
-    finally:
-        lib.as_engine_destroy(eng)
-
-    # Engine C: forced HOST -> HostFused graph + StagedHostDMA
-    eng, _ = make(AS_TP_TRANSPORT_HOST, 0)
-    try:
-        run_b(eng, 1, 0, AS_TP_SCHED_FUSED, "HostFused_B1")
-        run_b(eng, 64, 0, AS_TP_SCHED_HOST_DMA, "StagedHostDMA_B64")
-    finally:
-        lib.as_engine_destroy(eng)
-    print("SUBTEST_JSON:" + json.dumps({"ok": True, "covered": covered}))
-
-
-# ============================================================================
-# Suite 8: Split Fault-Injection Certification (Collective Timeout + GPU Stall)
-# ============================================================================
-def subtest_cabi_collective_timeout(args):
-    """Direct C-ABI check of collective timeout (-300), permanent poison (-301), and drain < 500 ms."""
-    lib = load_cuda_lib(args.so)
-    mdir = os.path.join(args.models_dir, "Qwen3-8B")
-    tok = AutoTokenizer.from_pretrained(mdir)
-    ids = tok.encode("The capital of France is")
-    cfg = make_tp_config(tp_size=2, transport_mode=AS_TP_TRANSPORT_AUTO, timeout_ms=200, device_ids=parse_device_ids(args.tp_devices))
-    minfo = AsModelInfo()
-    eng = lib.as_engine_create_ex(mdir.encode(), 0.85, 256, 1, ctypes.byref(cfg), ctypes.byref(minfo), None)
-    assert eng, "cabi_collective_timeout: create_ex failed"
-    try:
-        desc = lib.as_engine_get_desc_buf(eng, 0).contents
-        reset_desc(desc, 0, 0)
-        desc_add_delta(desc, 0, 0, 0)
-        for i, tid in enumerate(ids):
-            desc_add_token(desc, int(tid), i, 0, -1)
-        desc_add_prefill(desc, 0, 0, len(ids), len(ids))
-        desc_add_logits(desc, len(ids) - 1, 0.0, 1.0, 0, 42, len(ids) - 1)
-        t0 = time.perf_counter()
-        lrc = lib.as_engine_launch_step(eng, 0)
-        wrc = lib.as_engine_wait_step(eng, 0) if lrc == 0 else lrc
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        assert wrc == -300, f"Expected collective timeout rc=-300, got lrc={lrc}, wrc={wrc}"
-        info = get_tp_info(lib, eng)
-        assert info.poisoned == 1, f"Expected poisoned==1 after -300, got {info.poisoned}"
-        # Subsequent launch must fail immediately with -301
-        rc2 = lib.as_engine_launch_step(eng, 1)
-        assert rc2 == -301, f"Expected rc=-301 after poison, got {rc2}"
-        # Bounded drain check: timeout (200ms) + drain (<500ms) => well below 1000ms
-        assert elapsed_ms < 900.0, f"Collective timeout drain exceeded bound: {elapsed_ms:.1f}ms"
-        print("SUBTEST_JSON:" + json.dumps({"ok": True, "wrc": wrc, "rc2": rc2, "elapsed_ms": round(elapsed_ms, 1)}))
-    finally:
-        lib.as_engine_destroy(eng)
 
 
 def suite_fault_injection(args):
@@ -2607,29 +1941,17 @@ SUITE_REGISTRY = {
 
 
 def dispatch_subtest(args):
-    st = args.subtest
-    if st == "routing_matrix":
-        subtest_routing_matrix(args)
-    elif st == "no_p2p":
-        subtest_no_p2p_and_no_dma_qual(args, "no_p2p")
-    elif st == "no_dma_qual":
-        subtest_no_p2p_and_no_dma_qual(args, "no_dma_qual")
-    elif st == "b24_min_bucket48_8b":
-        subtest_b24_min_bucket48(args, "Qwen3-8B")
-    elif st == "b24_min_bucket48_32b":
-        subtest_b24_min_bucket48(args, "Qwen3-32B")
-    elif st == "logits_gen_boundary":
-        subtest_logits_gen_boundary(args)
-    elif st == "cabi_collective_timeout":
-        subtest_cabi_collective_timeout(args)
-    elif st == "sanitizer_step":
-        subtest_sanitizer_step(args)
-    elif st == "racecheck_step":
-        subtest_racecheck_step(args)
-    elif st == "pt_ref":
+    if args.subtest == "pt_ref":
         _pt_ref_worker(args.ref_model, args.ref_out)
-    else:
-        raise ValueError(f"Unknown internal subtest: {st}")
+        return
+    known = {"routing_matrix", "no_p2p", "no_dma_qual", "logits_gen_boundary"} | set(_SUBTEST_MODELS) | {"racecheck_step"}
+    if args.subtest not in known:
+        raise ValueError(f"Unknown internal subtest: {args.subtest}")
+    op, model, prompt = _subtest_spec(args.subtest)
+    extra = os.environ.get("AS_RACECHECK_ENGINES", "auto,host,tp1") if op == "racecheck_step" else ""
+    result = _gate_engine(op, args, model, _token_ids(args, model, prompt), extra)
+    # Key order follows the Alien encoder's alphabetical objects, as the reports already do.
+    print("SUBTEST_JSON:" + json.dumps(result))
 
 
 def parse_suites(raw_list):
@@ -2675,6 +1997,8 @@ def main():
     ap.add_argument("--ref-out", default="", help=argparse.SUPPRESS)
     ap.add_argument("--ref-cache-dir", default="", help="Cache directory for PyTorch BF16/FP32 reference logits")
     args = ap.parse_args()
+    if args.subtest != "pt_ref":  # the reference worker never opens the library
+        _snapshot_library(args.so)
 
     if args.subtest:
         dispatch_subtest(args)
@@ -2686,7 +2010,7 @@ def main():
         "bin": args.bin,
         "bin_sha256": sha256_file(args.bin),
         "so": args.so,
-        "so_sha256": sha256_file(args.so),
+        "so_sha256": sha256_file(_SO_SNAPSHOT) if _SO_SNAPSHOT else None,
         "models_dir": args.models_dir,
         "suites_requested": suites,
         "results": {},
@@ -2703,18 +2027,22 @@ def main():
 
     alien_suites = {"smoke", "parity_32b", "routing_perturb", "sampler_abi", "soak",
                     "fault_injection"} | (set() if args.skip_sanitizer else {"sanitizer"})
-    setup_error = None
-    if set(suites) & alien_suites:
-        try:
-            _gate_alien_bin()  # before timing, but a failure belongs to the affected suites
-        except Exception as e:  # noqa: BLE001
-            setup_error = e
+    engine_suites = {"smoke", "parity_32b", "llama70b_smoke", "routing_perturb", "sampler_abi",
+                     "fault_injection"} | (set() if args.skip_sanitizer else {"sanitizer"})
+    setup_errors = {}
+    for needed, build in ((alien_suites, _gate_alien_bin), (engine_suites, _gate_engine_bin)):
+        if set(suites) & needed:
+            try:
+                build()  # before timing, but a failure belongs to the affected suites
+            except Exception as e:  # noqa: BLE001
+                for name in set(suites) & needed:
+                    setup_errors.setdefault(name, e)
     failed = []
     for name in suites:
         t0 = time.perf_counter()
         try:
-            if setup_error is not None and name in alien_suites:
-                raise setup_error
+            if name in setup_errors:
+                raise setup_errors[name]
             res = SUITE_REGISTRY[name](args)
             status = "PASS"
         except Exception as e:  # noqa: BLE001

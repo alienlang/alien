@@ -1,0 +1,548 @@
+;;; tests/ml/serve_scale/gate_a_engine_mock.aln -- libalien_serve_cuda.so for
+;;; gate_a_engine_test.aln: the frozen C ABI without a GPU.
+;;;
+;;; The mock keeps the state the gate can observe. It owns pinned descriptors and results,
+;;; validates descriptors with the negative codes the sampler suite expects, tracks block
+;;; tables and physical references, routes schedules by transport and batch, poisons itself
+;;; on a stalled collective, and samples BF16 rows with a finite-only nucleus sampler.
+;;; Tokens are a deterministic function of the descriptor, so equal rows agree and stochastic
+;;; draws spread across the vocabulary. Environment:
+;;;   AS_GATE_LOG=<file>    append one line per call, with checksums of configs and descriptors
+;;;   AS_GATE_FAULT=<name>  misbehave in exactly one way, for the planted-defect cases
+;;; It also reads the library's own ALIEN_SERVE_TEST_* hooks, because the orchestrator sets
+;;; them for the real engine and the gate's expectations follow from them.
+;;; Build: build/alien --lib -O2 --lib-dir lib --file <this file> --link-shared <dir>/libalien_serve_cuda.so
+(import str :as s)
+
+(extern-c c-getenv "getenv" ((k c-str)) -> c-ptr)
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
+(extern-c c-exp "exp" ((x f64)) -> f64)
+(extern-c c-usleep "usleep" ((n u32)) -> i32)
+
+(def- env ((name str)) -> str !ffi
+  (let ((p (c-getenv name))) (if (= p 0) "" (or (ffi-read-cstr p 4096) ""))))
+(def- fault-p ((name str)) -> bool !ffi (equal (env "AS_GATE_FAULT") name))
+(def- log! ((line str)) -> bool (!ffi !fs)
+  (let ((path (env "AS_GATE_LOG"))) (if (equal path "") nil (append-file path (cat line "\n")))))
+(def- done! ((line str) (rc i64)) -> i64 (!ffi !fs) (log! (cat line " -> " (str rc))) rc)
+(def- crc ((b str)) -> str (str (crc32-ieee-str 0 b 0 (len b))))
+(def- bytes-of ((p int) (n i64)) -> str !ffi (if (or (= p 0) (fx<= n 0)) "" (ffi-read-str p n)))
+;; The last component of a path, which keeps temporary directories out of the call log.
+(def- base-name ((path str)) -> str
+  (let ((slash (s/last-index-of path "/"))) (sub path (fx+ slash 1) (len path))))
+(def- count-text ((text str) (part str) (i i64) (n i64)) -> i64
+  (let ((hit (string-find text part i)))
+    (if (fx< hit 0) n (count-text text part (fx+ hit 1) (fx+ n 1)))))
+;; Engines take their number from the log, which a test always asks for.
+(def- next-id () -> i64 (!ffi !fs-ro)
+  (let ((path (env "AS_GATE_LOG")))
+    (if (equal path "") 0 (count-text (read-file path) "create_ex " 0 0))))
+(def- alloc ((n i64)) -> int !ffi (c-calloc 1 n))
+(def- w32 ((p int) (off i64) (v i64)) -> bool !ffi (ffi-write-i32 p off v) t)
+(def- r32 ((p int) (off i64)) -> i64 !ffi (ffi-read-i32 p off))
+;; f over the integers below n, for side effects.
+(def- (times !e) ((n i64) (f (fn (i64) bool !e))) -> bool !e (times-from 0 n f))
+(def- (times-from !e) ((i i64) (n i64) (f (fn (i64) bool !e))) -> bool !e
+  (or (fx>= i n) (progn (funcall f i) (times-from (fx+ i 1) n f))))
+;; True when pred holds for some integer below n.
+(def- (any-below !e) ((n i64) (f (fn (i64) bool !e))) -> bool !e (any-from 0 n f))
+(def- (any-from !e) ((i i64) (n i64) (f (fn (i64) bool !e))) -> bool !e
+  (and (fx< i n) (or (funcall f i) (any-from (fx+ i 1) n f))))
+
+;; ---- Engine state ----
+;; id@0 tp@4 transport@8 mb@12 graphs@16 vocab@20 p2p@24 mb-on@28 poisoned@32 sched@36
+;; transport-last@40 logits@44 graph@48 timeout@52, descriptors@64, results@80, table@96,
+;; refs@104, in-flight@112, timed-out@120, launches@128.
+(def- id-of ((e int)) -> i64 !ffi (r32 e 0))
+(def- desc-of ((e int) (slot i64)) -> int !ffi (ffi-read-ptr e (fx+ 64 (fx* slot 8))))
+(def- result-of ((e int) (slot i64)) -> int !ffi (ffi-read-ptr e (fx+ 80 (fx* slot 8))))
+(def- table ((e int)) -> int !ffi (ffi-read-ptr e 96))
+(def- refs ((e int)) -> int !ffi (ffi-read-ptr e 104))
+(def- inflight ((e int) (slot i64)) -> i64 !ffi (r32 e (fx+ 112 (fx* slot 4))))
+(def- no-peer-p () -> bool !ffi
+  (or (not (equal (env "ALIEN_SERVE_TEST_FORCE_NO_P2P") ""))
+      (not (equal (env "ALIEN_SERVE_TEST_FORCE_NO_DMA_QUAL") ""))))
+;; Fill AsModelInfo for a model directory and a requested pool.
+(def- fill-minfo ((dir str) (blocks i64) (m int) (vocab i64)) -> bool !ffi
+  (let* ((llama (s/contains dir "Llama"))
+         (awq (s/contains dir "AWQ"))
+         (n (if (fx= blocks 0) 1024 blocks)))
+    (w32 m
+      0
+      (cond
+        ((fault-p "minfo-arch") (if llama 1 0))
+        (llama 0)
+        (t 1)))
+    (w32 m
+      4
+      (cond
+        ((fault-p "minfo-quant") (if awq 0 1))
+        (awq 1)
+        (t 0)))
+    (w32 m 16 36)
+    (w32 m 32 (if (fault-p "minfo-vocab") 12 vocab))
+    (w32 m 40 (cond ((fault-p "minfo-blocks") 32) ((fault-p "minfo-capacity-small") 256) (t n)))
+    (w32 m 44 (if (fault-p "minfo-capacity") (fx+ (fx* (r32 m 40) 16) 16) (fx* (r32 m 40) 16)))
+    (if (fault-p "minfo-weight-nowrite") t (ffi-write-i64 m 80 70000000000))
+    (if (fault-p "minfo-kv-nowrite") t (ffi-write-i64 m 88 8000000000))
+    (ffi-write-f64 m 104 (if (fault-p "minfo-load-nan") (f64/ 0.0 0.0) 1234.6))
+    (ffi-write-f64 m 112 56.7)
+    t))
+;; Fill AsTpInfo from state e, or from a fresh engine's parameters when e is the state block.
+(def- fill-tpinfo ((e int) (info int)) -> bool !ffi
+  (if (or (= info 0) (fault-p "tpinfo-nowrite")) t
+    (progn
+      (w32 info 4 1) (w32 info 8 (if (fault-p "tpinfo-tp") 1 (r32 e 4)))
+      (w32 info 12 (r32 e 8)) (w32 info 16 (r32 e 8)) (w32 info 20 1)
+      (w32 info 24 (if (fault-p "tpinfo-mb") (fx- 1 (r32 e 28)) (r32 e 28)))
+      (w32 info 28 102400)
+      (w32 info 32 (cond ((fault-p "tpinfo-p2p-nowrite") (r32 info 32)) ((fault-p "tpinfo-p2p") (fx- 1 (r32 e 24)))
+                         (t (r32 e 24))))
+      (w32 info 36 (cond ((fault-p "tpinfo-poisoned") 1) ((fault-p "poison-lost") 0) (t (r32 e 32))))
+      (w32 info 40 (r32 e 40))
+      (w32 info 44 (cond ((fault-p "sched") 0)
+                         ((and (fault-p "sched-small") (fx<= (r32 e 132) 4)) 0)
+                         ((and (fault-p "sched-large") (fx>= (r32 e 132) 24)) 0)
+                         (t (r32 e 36))))
+      (ffi-write-i64 info 48 160000000000) t)))
+;; A patched model directory whose config carries an overflowing RoPE theta.
+(def- bad-rope-p ((dir str)) -> bool (!ffi !fs-ro !try)
+  (let ((path (cat dir "/config.json")))
+    (and (not (null (sys-stat path)))
+         (s/contains (read-file path) "1e-38"))))
+;; Why creation must fail, or "" when it may succeed.
+(def- create-reject ((dir str) (util f64) (c int)) -> str (!ffi !fs-ro !try)
+  (cond ((and (not (fx= (r32 c 0) 64)) (not (fault-p "create-struct-size"))) "struct_size")
+        ((and (not (fx= (r32 c 4) 1)) (not (fault-p "create-abi"))) "abi_version")
+        ((and (not (member (r32 c 8) (list 1 2))) (not (fault-p "create-tp"))) "tp_size")
+        ((and (or (not (f64= (f64- util util) 0.0)) (not (f64> util 0.0)) (f64> util 1.0))
+              (not (fault-p "create-util"))) "gpu_mem_util")
+        ((and (no-peer-p) (member (r32 c 12) (list 1 3)) (not (fault-p "create-forced"))) "forced transport")
+        ((and (bad-rope-p dir) (not (fault-p "create-rope"))) "rope")
+        ((fault-p "create-fail") "planted")
+        (t "")))
+(export-c "as_engine_create_ex" mock-create-ex
+          ((dir c-str) (util f32) (blocks i32) (graphs i32) (cfg c-ptr) (minfo c-ptr) (tpinfo c-ptr))
+          -> c-ptr :on-error 0)
+(def mock-create-ex ((dir str) (util f64) (blocks i64) (graphs i64) (c int) (m int) (info int))
+     -> int (!ffi !fs !fs-ro !try)
+  (let* ((why (create-reject dir util c))
+         (line (cat "create_ex " (base-name dir) " util=" (str (f64->f32-bits util))
+                    " blocks=" (str blocks) " graphs=" (str graphs)
+                    " cfg=" (crc (bytes-of c 64)) " tpinfo=" (str (if (= info 0) 0 (r32 info 0))))))
+    (if (not (equal why ""))
+      (progn (log! (cat line " -> 0 " why)) 0)
+      (let* ((e (alloc 256)) (tp (r32 c 8)) (llama (s/contains dir "Llama"))
+             (vocab (if llama 128256 151936))
+             (p2p (if (and (fx= tp 2) (equal (env "ALIEN_SERVE_TEST_FORCE_NO_P2P") "")) 1 0)))
+        (w32 e 0 (next-id)) (w32 e 4 tp) (w32 e 8 (r32 c 12)) (w32 e 12 (r32 c 16))
+        (w32 e 16 graphs) (w32 e 20 vocab) (w32 e 24 p2p)
+        (w32 e 28 (if (and (fx= tp 2) (not (fx= (r32 c 16) 0)) (not (no-peer-p))) 1 0))
+        (w32 e 44 -1) (w32 e 52 (r32 c 60))
+        (ffi-write-ptr e 64 (alloc 179312)) (ffi-write-ptr e 72 (alloc 179312))
+        (ffi-write-ptr e 80 (alloc 1068)) (ffi-write-ptr e 88 (alloc 1068))
+        (ffi-write-ptr e 96 (alloc (fx* 256 1024))) (c-memset (table e) 255 (fx* 256 1024))
+        (ffi-write-ptr e 104 (alloc (fx* 8192 4)))
+        (fill-minfo dir blocks m vocab) (fill-tpinfo e info)
+        (log! (cat line " -> " (str (id-of e)))) e))))
+(export-c "as_engine_destroy" mock-destroy ((eng c-ptr)) -> void)
+(def mock-destroy ((e int)) -> bool (!ffi !fs) (log! (cat "destroy " (str (id-of e)))))
+(export-c "as_engine_get_desc_buf" mock-desc ((eng c-ptr) (slot i32)) -> c-ptr :on-error 0)
+(def mock-desc ((e int) (slot i64)) -> int (!ffi !fs)
+  (log! (cat "desc " (str (id-of e)) " " (str slot)))
+  (if (fault-p "desc-null") 0 (desc-of e slot)))
+(export-c "as_engine_get_result_buf" mock-result ((eng c-ptr) (slot i32)) -> c-ptr :on-error 0)
+(def mock-result ((e int) (slot i64)) -> int (!ffi !fs)
+  (log! (cat "result " (str (id-of e)) " " (str slot)))
+  (if (fault-p "result-null") 0 (result-of e slot)))
+(export-c "as_engine_get_tp_info" mock-tp-info ((eng c-ptr) (info c-ptr)) -> i32 :on-error -1)
+(def mock-tp-info ((e int) (info int)) -> i64 (!ffi !fs)
+  (if (fault-p "tp-info-rc") (done! (cat "tp_info " (str (id-of e))) -5)
+    (progn (if (fault-p "tp-info-nowrite") t (fill-tpinfo e info)) (done! (cat "tp_info " (str (id-of e))) 0))))
+(export-c "as_engine_get_tp_selftest_info" mock-selftest
+          ((eng c-ptr) (a c-ptr) (b c-ptr) (c c-ptr)) -> i32 :on-error -1)
+(def mock-selftest ((e int) (a int) (b int) (c int)) -> i64 (!ffi !fs)
+  (cond ((fault-p "selftest-rc") (done! (cat "selftest " (str (id-of e))) -5))
+        ((fault-p "selftest-nowrite") (done! (cat "selftest " (str (id-of e))) 0))
+        (t (w32 a 0 (if (fault-p "selftest-u64") 0 1))
+           (w32 b 0 (cond ((fault-p "selftest-dma0") 0) ((fault-p "selftest-dma") 1) ((no-peer-p) 0) (t (r32 e 24))))
+           (w32 c 0 (cond ((fault-p "selftest-fused-low") 0) ((fault-p "selftest-fused-high") 65) (t 64)))
+           (done! (cat "selftest " (str (id-of e))) 0))))
+(export-c "as_engine_verify_tp_parity" mock-parity
+          ((eng c-ptr) (hidden i32) (logits i32) (mm c-ptr) (nf c-ptr)) -> i32 :on-error -1)
+(def mock-parity ((e int) (hidden i64) (logits i64) (mm int) (nf int)) -> i64 (!ffi !fs)
+  (let ((line (cat "parity " (str (id-of e)) " " (str hidden) " " (str logits))))
+    (cond ((fault-p "parity-rc") (done! line -5))
+          ((fault-p "parity-nowrite") (done! line 0))
+          (t (w32 mm 0 (if (fault-p "parity-mismatch") 3 0))
+             (w32 nf 0 (if (fault-p "parity-nonfinite") 2 0))
+             (done! line 0)))))
+(export-c "as_engine_last_step_used_graph" mock-graph ((eng c-ptr)) -> i32 :on-error -1)
+(def mock-graph ((e int)) -> i64 (!ffi !fs)
+  (done! (cat "used_graph " (str (id-of e))) (if (fault-p "no-graph") 0 (r32 e 48))))
+
+;; ---- Descriptor validation and steps ----
+(def- d32 ((d int) (off i64) (i i64)) -> i64 !ffi (r32 d (fx+ off (fx* i 4))))
+(def- delta-field ((d int) (i i64) (k i64)) -> i64 !ffi (r32 d (fx+ 78960 (fx+ (fx* i 12) (fx* k 4)))))
+;; The physical block a descriptor maps a sequence block to, or -1 when it says nothing.
+(def- delta-of ((d int) (seq i64) (lb i64) (i i64)) -> i64 !ffi
+  (cond ((fx>= i (r32 d 24)) -1)
+        ((and (fx= (delta-field d i 0) seq) (fx= (delta-field d i 1) lb)) (delta-field d i 2))
+        (t (delta-of d seq lb (fx+ i 1)))))
+;; The block a token would write, through this descriptor's deltas and then the table.
+(def- mapped ((e int) (d int) (seq i64) (lb i64)) -> i64 !ffi
+  (let ((p (delta-of d seq lb 0)))
+    (if (fx>= p 0) p (r32 (table e) (fx+ (fx* seq 1024) (fx* lb 4))))))
+;; References a physical block would have once this descriptor's deltas land.
+(def- ref-after ((e int) (d int) (pb i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i (r32 d 24)) n
+    (ref-after e d pb (fx+ i 1)
+               (if (and (fx= (delta-field d i 2) pb)
+                        (not (fx= (r32 (table e) (fx+ (fx* (delta-field d i 0) 1024)
+                                                        (fx* (delta-field d i 1) 4))) pb)))
+                 (fx+ n 1) n))))
+(def- token-block ((e int) (d int) (i i64)) -> i64 !ffi
+  (mapped e d (d32 d 32876 i) (fx/ (d32 d 16492 i) 16)))
+;; A prefill sequence whose token positions don't match its span.
+(def- bad-prefill-p ((d int)) -> bool !ffi
+  (any-below (r32 d 16)
+             (lambda ((i i64)) -> bool
+               (let* ((off (d32 d 68716 i)) (n (d32 d 69740 i)) (kv (d32 d 70764 i)))
+                 (any-below n (lambda ((k i64)) -> bool
+                                (not (fx= (d32 d 16492 (fx+ off k)) (fx+ (fx- kv n) k)))))))))
+;; Sampling parameters outside what the engine accepts.
+(def- bad-sample-p ((d int)) -> bool !ffi
+  (any-below (r32 d 20)
+             (lambda ((i i64)) -> bool
+               (let ((temp (ffi-read-f32 d (fx+ 72812 (fx* i 4))))
+                     (top-p (ffi-read-f32 d (fx+ 73836 (fx* i 4)))))
+                 (or (not (f64= (f64- temp temp) 0.0)) (f64< temp 0.0) (f64> temp 100.0)
+                     (not (f64= (f64- top-p top-p) 0.0)) (not (f64> top-p 0.0)) (f64> top-p 1.0))))))
+;; The code a launch earns, or 0. Each negative suite isolates one defect, so the order here
+;; only has to be a plausible one. A planted fault named accept-<code> waves that code through.
+(def- validate ((e int) (d int) (slot i64)) -> i64 !ffi
+  (let ((tokens (r32 d 8)))
+    (cond
+      ((and (any-below (r32 d 24)
+                       (lambda ((i i64)) -> bool
+                         (any-below i (lambda ((k i64)) -> bool
+                                        (and (fx= (delta-field d i 0) (delta-field d k 0))
+                                             (fx= (delta-field d i 1) (delta-field d k 1)))))))
+            (not (fault-p "accept-7"))) -7)
+      ((and (any-below tokens (lambda ((i i64)) -> bool (fx< (token-block e d i) 0)))
+            (not (fault-p "accept-8"))) -8)
+      ((and (bad-prefill-p d) (not (fault-p "accept-10"))) -10)
+      ((and (bad-sample-p d) (not (fault-p "accept-13"))) -13)
+      ((and (any-below tokens
+                       (lambda ((i i64)) -> bool
+                         (let ((prev (d32 d 49260 i)))
+                           (and (fx>= prev 0)
+                                (fx>= prev (r32 (result-of e (fx- 1 slot)) 0))))))
+            (not (fault-p "accept-14"))) -14)
+      ((and (any-below tokens
+                       (lambda ((i i64)) -> bool
+                         (fx> (ref-after e d (token-block e d i) 0
+                                         (r32 (refs e) (fx* (token-block e d i) 4))) 1)))
+            (not (fault-p "accept-15"))) -15)
+      (t 0))))
+;; Land a descriptor's block deltas in the table.
+(def- apply-deltas ((e int) (d int)) -> bool !ffi
+  (times (r32 d 24)
+         (lambda ((i i64)) -> bool
+           (let* ((seq (delta-field d i 0)) (lb (delta-field d i 1)) (pb (delta-field d i 2))
+                  (off (fx+ (fx* seq 1024) (fx* lb 4))) (old (r32 (table e) off)))
+             (if (and (fx>= old 0) (not (fx= old pb)))
+               (w32 (refs e) (fx* old 4) (fx- (r32 (refs e) (fx* old 4)) 1)) t)
+             (if (not (fx= old pb)) (w32 (refs e) (fx* pb 4) (fx+ (r32 (refs e) (fx* pb 4)) 1)) t)
+             (w32 (table e) off pb)))))
+;; The schedule a step runs: fused for small decodes, PeerDMA or staged host for large ones,
+;; and a forced DMA engine never fuses.
+(def- schedule ((e int) (d int)) -> i64 !ffi
+  (let* ((b (r32 d 12)) (mode (r32 e 8)) (mb (r32 e 28))
+         (bucket48 (not (equal (env "ALIEN_SERVE_TEST_MIN_BUCKET") ""))))
+    (cond ((fx= b 0) (if (fx= mode 2) 4 2))
+          ((no-peer-p) (if (fx>= b 48) 4 1))
+          ((fx= mode 2) (if (fx>= b 48) 4 1))
+          ((fx= mode 3) (if (and (fx= mb 1) (or (fx>= b 48) (and bucket48 (fx>= b 24)))) 3 2))
+          ((and (fx= mb 1) (fx>= b 48)) 3)
+          (t 1))))
+;; The token one logits row samples. Greedy rows depend only on their token and position, so
+;; equal rows in any batch agree; stochastic rows hash their seed across the vocabulary.
+(def- sampled ((e int) (d int) (row i64)) -> i64 !ffi
+  (let* ((idx (d32 d 71788 row)) (tok (d32 d 108 idx)) (pos (d32 d 16492 idx))
+         (temp (ffi-read-f32 d (fx+ 72812 (fx* row 4))))
+         (seed (ffi-read-i64-fx d (fx+ 75888 (fx* row 8))))
+         (vocab (r32 e 20))
+         (base (if (f64= temp 0.0)
+                 (fx+ 100 (fxmod (fx+ (fx* tok 31) (fx* pos 7)) 1000))
+                 (fxmod (fx+ (fx* (fxmod seed 100000) 7919) 12345) vocab))))
+    (cond ((and (fault-p "token-small-prefill") (fx> (id-of e) 0) (fx= (r32 e 128) 1)) (fx+ base 1))
+          ((and (fault-p "token-small-decode") (fx> (id-of e) 0) (fx= (r32 e 128) 2)) (fx+ base 1))
+          ((and (fault-p "token-large-decode") (fx= (r32 e 128) 4) (fx> row 0)) (fx+ base 1))
+          ((and (fault-p "token-m33") (fx= (r32 d 12) 33) (fx> row 0)) (fx+ base 1))
+          ((and (fault-p "token-dup") (fx= (r32 d 8) 1) (fx= (r32 d 20) 2) (fx> row 0)) (fx+ base 1))
+          ((and (fault-p "token-dup-ref") (fx= (r32 d 8) 1) (fx= (r32 d 20) 2)) (fx+ base 1))
+          ((and (fault-p "token-b24-decode") (fx= (r32 e 128) 1) (fx> row 0)) (fx+ base 1))
+          ((fault-p "token-mismatch") (if (fx= row 0) base (fx+ base 1)))
+          ((fault-p "token-first") (fx+ base 1))
+          ((fault-p "token-oob") vocab)
+          ((fault-p "token-negative") -1)
+          ((and (fault-p "token-stochastic") (f64> temp 0.0)) (fxmod (fx+ base (fx+ (fx* row 13) (d32 d 32876 idx))) vocab))
+          ((and (fault-p "gather-r0") (f64> temp 0.0)) (fx+ (fx/ vocab 2) (fxmod base 1000)))
+          ((and (fault-p "gather-r1") (f64> temp 0.0)) (fxmod base 1000))
+          (t base))))
+;; Finish a launch into the result buffer.
+(def- produce ((e int) (d int) (slot i64)) -> bool !ffi
+  (let* ((r (result-of e slot)) (n (r32 d 20)))
+    (w32 r 0 (cond ((fault-p "outputs-nowrite") (r32 r 0))
+                   ((fault-p "outputs-short") (if (fx> n 0) (fx- n 1) 0))
+                   ((fault-p "outputs-long") (fx+ n 1))
+                   (t n)))
+    (times (if (fault-p "token-nowrite") (fx- n 1) n)
+           (lambda ((i i64)) -> bool (w32 r (fx+ 4 (fx* i 4)) (sampled e d i))))))
+;; A planted launch or wait failure for one raw descriptor shape, which the batch helpers
+;; don't cover: M=33, duplicate logits, the cascade, and the sampler's released and
+;; in-flight steps, known by their successful-launch count.
+(def- shape-fault-p ((e int) (d int) (kind str)) -> bool !ffi
+  (or (and (fault-p (cat kind "-m33")) (fx= (r32 d 12) 33))
+      (and (fault-p (cat kind "-dup")) (fx= (r32 d 8) 1) (fx= (r32 d 20) 2))
+      (and (fault-p (cat kind "-cascade")) (fx= (r32 d 16) 15))
+      (and (fault-p (cat kind "-released")) (fx= (r32 d 16) 1) (fx= (d32 d 32876 0) 4)
+           (fx<= (r32 e 128) 2) (fx= (r32 (table e) 0) -1))
+      (and (fault-p (cat kind "-inflight")) (fx= (r32 d 12) 1) (fx= (d32 d 32876 0) 4))))
+(export-c "as_engine_launch_step" mock-launch ((eng c-ptr) (slot i32)) -> i32 :on-error -1)
+(def mock-launch ((e int) (slot i64)) -> i64 (!ffi !fs)
+  (let* ((d (desc-of e slot))
+         (line (cat "launch " (str (id-of e)) " " (str slot) " desc=" (crc (bytes-of d 179312))))
+         (rc (cond ((and (fx= (r32 e 32) 1) (not (fault-p "accept-301"))) -301)
+                   ((and (fx= (inflight e slot) 1) (not (fault-p "accept-12"))) -12)
+                   ((or (fault-p "launch-rc") (shape-fault-p e d "launch")) -5)
+                   (t (validate e d slot)))))
+    (if (fx= rc 0)
+      (progn
+        (apply-deltas e d) (produce e d slot)
+        (w32 e 36 (schedule e d)) (w32 e 132 (r32 d 12)) (w32 e 40 (r32 e 8))
+        (w32 e 48 (if (and (fx= (r32 e 16) 1) (fx= (r32 d 4) 1)) 1 0))
+        (w32 e (fx+ 112 (fx* slot 4)) 1)
+        (w32 e (fx+ 120 (fx* slot 4))
+             (if (and (not (equal (env "ALIEN_SERVE_TEST_STALL_RANK1_MS") "")) (fx= (r32 e 52) 200)) 1 0))
+        (w32 e 128 (fx+ (r32 e 128) 1))))
+    (done! line rc)))
+(export-c "as_engine_wait_step" mock-wait ((eng c-ptr) (slot i32)) -> i32 :on-error -1)
+(def mock-wait ((e int) (slot i64)) -> i64 (!ffi !fs)
+  (let ((line (cat "wait " (str (id-of e)) " " (str slot))))
+    (w32 e (fx+ 112 (fx* slot 4)) 0)
+    (cond ((or (fault-p "wait-rc") (shape-fault-p e (desc-of e slot) "wait")) (done! line -5))
+          ((fx= (r32 e (fx+ 120 (fx* slot 4))) 1)
+           (w32 e (fx+ 120 (fx* slot 4)) 0)
+           (if (fault-p "timeout-slow") (c-usleep 1000000) 0)
+           (if (fault-p "timeout-ok") (done! line 0)
+             (progn (w32 e 32 1) (done! line -300))))
+          (t (w32 e 44 (r32 (desc-of e slot) 20)) (done! line 0)))))
+(export-c "as_engine_copy_logits_fp32" mock-copy
+          ((eng c-ptr) (row i32) (dst c-ptr) (n i32)) -> i32 :on-error -1)
+(def mock-copy ((e int) (row i64) (dst int) (n i64)) -> i64 (!ffi !fs)
+  (let ((line (cat "copy_logits " (str (id-of e)) " " (str row) " " (str n))))
+    (cond ((fault-p "logits-rc") (done! line -5))
+          ((and (or (fx= (inflight e 0) 1) (fx= (inflight e 1) 1)) (not (fault-p "accept-2")))
+           (done! line -2))
+          ((and (fx>= row (r32 e 44)) (not (fault-p "logits-zero-ok"))) (done! line -2))
+          ((fault-p "logits-nowrite") (done! line 0))
+          ((fault-p "logits-partial")
+           (times (fx/ n 2) (lambda ((i i64)) -> bool (ffi-write-f32 dst (fx* i 4) 1.0) t)) (done! line 0))
+          (t (times n (lambda ((i i64)) -> bool
+                        (ffi-write-f32 dst (fx* i 4)
+                                       (cond ((and (fault-p "logits-nan") (fx= i 3)) (f64/ 0.0 0.0))
+                                             ((and (fault-p "logits-inf") (fx= i 3)) (f64/ 1.0 0.0))
+                                             ((and (fault-p "logits-prefix") (fx= n 1024) (fx= i 3)) 9.0)
+                                             (t (f64/ (f64 (fx- (fxmod (fx+ (fx* i 37) (fx* row 101)) 2001) 1000)) 100.0))))
+                        t))
+             (done! line 0)))))
+(export-c "as_engine_clear_seq_slot" mock-clear ((eng c-ptr) (seq i32)) -> i32 :on-error -1)
+(def mock-clear ((e int) (seq i64)) -> i64 (!ffi !fs)
+  (let ((active (any-below 2 (lambda ((slot i64)) -> bool
+                               (and (fx= (inflight e slot) 1)
+                                    (any-below (r32 (desc-of e slot) 8)
+                                               (lambda ((i i64)) -> bool
+                                                 (fx= (d32 (desc-of e slot) 32876 i) seq))))))))
+    (if (and active (not (fault-p "accept-clear-12")))
+      (done! (cat "clear " (str (id-of e)) " " (str seq)) -12)
+      (progn
+        (times 256 (lambda ((lb i64)) -> bool
+                     (let* ((off (fx+ (fx* seq 1024) (fx* lb 4))) (pb (r32 (table e) off)))
+                       (if (fx>= pb 0) (w32 (refs e) (fx* pb 4) (fx- (r32 (refs e) (fx* pb 4)) 1)) t)
+                       (w32 (table e) off -1))))
+        (done! (cat "clear " (str (id-of e)) " " (str seq)) (if (fault-p "clear-rc") -5 0))))))
+
+;; ---- The finite-only nucleus sampler ----
+;; One BF16 logit.
+(def- logit ((row int) (i i64)) -> f64 !ffi (f32-bits->f64 (fxshl (ffi-read-u16 row (fx* i 2)) 16)))
+(def- finite-p ((x f64)) -> bool (f64= (f64- x x) 0.0))
+;; Distinct finite values of a row, largest first. The gate's rows hold a handful, so grouping
+;; by value keeps the ranking honest without sorting thousands of ties.
+(def- values-of ((row int) (v i64) (i i64) (acc (list f64))) -> (list f64) !ffi
+  (if (fx>= i v) acc
+    (let ((x (logit row i)))
+      (values-of row v (fx+ i 1)
+                 (if (or (not (finite-p x)) (member-f64 x acc)) acc (insert-desc x acc))))))
+(def- member-f64 ((x f64) (xs (list f64))) -> bool
+  (and (not (null xs)) (or (f64= x (car xs)) (member-f64 x (cdr xs)))))
+(def- insert-desc ((x f64) (xs (list f64))) -> (list f64)
+  (cond ((null xs) (list x))
+        ((f64> x (car xs)) (cons x xs))
+        (t (cons (car xs) (insert-desc x (cdr xs))))))
+;; Indices holding one value, in ascending order.
+(def- indices-of ((row int) (v i64) (x f64) (i i64) (acc (list i64))) -> (list i64) !ffi
+  (if (fx>= i v) (reverse acc)
+    (indices-of row v x (fx+ i 1) (if (f64= (logit row i) x) (cons i acc) acc))))
+;; Every finite index, by logit and then by id.
+(def- ranked ((row int) (v i64) (values (list f64))) -> (list i64) !ffi
+  (if (null values) nil
+    (append (indices-of row v (car values) 0 nil) (ranked row v (cdr values)))))
+(def- take-n ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+  (if (or (null xs) (fx= n 0)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+;; Weights of ranked indices at a temperature.
+(def- weights ((row int) (xs (list i64)) (top f64) (temp f64)) -> (list f64) !ffi
+  (if (null xs) nil
+    (cons (c-exp (f64/ (f64- (logit row (car xs)) top) temp)) (weights row (cdr xs) top temp))))
+(def- sum ((xs (list f64)) (n f64)) -> f64 (if (null xs) n (sum (cdr xs) (f64+ n (car xs)))))
+;; The shortest prefix whose mass reaches the limit.
+(def- nucleus ((xs (list i64)) (ws (list f64)) (limit f64) (seen f64) (acc (list i64))) -> (list i64)
+  (if (or (null xs) (and (not (null acc)) (not (f64< seen limit)))) (reverse acc)
+    (nucleus (cdr xs) (cdr ws) limit (f64+ seen (car ws)) (cons (car xs) acc))))
+;; Pick by cumulative weight, which never lands on a zero-weight token.
+(def- pick ((xs (list i64)) (ws (list f64)) (u f64) (seen f64)) -> i64
+  (cond ((null (cdr xs)) (car xs))
+        ((f64< u (f64+ seen (car ws))) (car xs))
+        (t (pick (cdr xs) (cdr ws) u (f64+ seen (car ws))))))
+;; Sample one row: -1 when nothing is finite, the argmax when greedy, otherwise a seeded
+;; draw from the top-k shortest nucleus.
+(def- sample-row ((row int) (v i64) (temp f64) (top-p f64) (top-k i64) (seed i64) (pos i64)) -> i64 !ffi
+  (let ((xs (ranked row v (values-of row v 0 nil))))
+    (cond ((null xs) -1)
+          ((f64= temp 0.0) (car xs))
+          (t (let* ((xs (if (fx> top-k 0) (take-n xs top-k nil) xs))
+                    (ws (weights row xs (logit row (car xs)) temp))
+                    (keep (nucleus xs ws (f64* top-p (sum ws 0.0)) 0.0 nil))
+                    (ws (take-w ws (len keep) nil))
+                    (u (f64* (f64/ (f64 (fxmod (fx+ (fx* (fxmod seed 100000) 7919)
+                                                     (fx+ (fx* pos 104729) 12345)) 100000)) 100000.0)
+                             (sum ws 0.0))))
+               (pick keep ws u 0.0))))))
+(def- take-w ((xs (list f64)) (n i64) (acc (list f64))) -> (list f64)
+  (if (or (null xs) (fx= n 0)) (reverse acc) (take-w (cdr xs) (fx- n 1) (cons (car xs) acc))))
+;; A planted sampler defect, recognized by the shape of the case it belongs to. The value is
+;; #(first-output all-outputs), with -9999 for no change.
+(def- sample-fault ((n i64) (v i64) (top-k i64) (seed i64)) -> any !ffi
+  (let ((f (env "AS_GATE_FAULT")))
+    (cond ((and (equal f "sample-nonfinite") (fx= n 3)) (vec 0 -9999))
+          ((and (equal f "sample-partial") (fx= n 4) (fx= v 16) (fx= seed 10)) (vec 0 -9999))
+          ((and (equal f "sample-uf-fast") (fx= v 64)) (vec 0 -9999))
+          ((and (equal f "sample-uf-fast-deg") (fx= v 64)) (vec -9999 10))
+          ((and (equal f "sample-uf-fb") (fx= v 512)) (vec 0 -9999))
+          ((and (equal f "sample-uf-fb-deg") (fx= v 512)) (vec -9999 17))
+          ((and (equal f "sample-ext16") (fx= n 4) (fx= v 16) (fx= seed 1)) (vec 0 -9999))
+          ((and (equal f "sample-ext1k") (fx= n 4) (fx= v 1024)) (vec 0 -9999))
+          ((and (equal f "sample-eq16") (fx= n 32) (fx= v 16)) (vec 9 -9999))
+          ((and (equal f "sample-eq1k0") (fx= seed 200)) (vec 800 -9999))
+          ((and (equal f "sample-eq1k512") (fx= seed 300)) (vec 800 -9999))
+          ((and (equal f "sample-tp-fast") (fx= v 2)) (vec 1 -9999))
+          ((and (equal f "sample-tp-fb") (fx= seed 500)) (vec 1 -9999))
+          ((and (equal f "sample-k1") (fx= n 1)) (vec 1 -9999))
+          ((and (equal f "sample-k256") (fx= top-k 256)) (vec 266 -9999))
+          ((and (equal f "sample-k512") (fx= n 64) (fx= top-k 512)) (vec 512 -9999))
+          ((and (equal f "sample-k2") (fx= v 32)) (vec 5 -9999))
+          ((and (equal f "sample-k2-deg") (fx= v 32)) (vec -9999 3))
+          ((and (equal f "sample-ml") (fx= v 385)) (vec 192 -9999))
+          ((and (equal f "sample-ml-tier0") (fx= v 385)) (vec -9999 150))
+          ((and (equal f "sample-ml-tier1") (fx= v 385)) (vec -9999 10))
+          (t (vec -9999 -9999)))))
+(export-c "as_engine_test_sample_rows" mock-sample-rows
+          ((mat c-ptr) (n i32) (v i32) (ts c-ptr) (ps c-ptr) (ks c-ptr) (seeds c-ptr)
+           (poss c-ptr) (out c-ptr)) -> i32 :on-error -1)
+(def mock-sample-rows ((mat int) (n i64) (v i64) (ts int) (ps int) (ks int) (seeds int)
+                       (poss int) (out int)) -> i64 (!ffi !fs)
+  (let ((line (cat "sample_rows " (str n) " " (str v) " mat=" (crc (bytes-of mat (fx* n (fx* v 2))))
+                   " t=" (crc (bytes-of ts (fx* n 4))) " p=" (crc (bytes-of ps (fx* n 4)))
+                   " k=" (crc (bytes-of ks (fx* n 4))) " s=" (crc (bytes-of seeds (fx* n 8)))
+                   " a=" (crc (bytes-of poss (fx* n 4))))))
+    (if (fault-p "sample-rc") (done! line -5)
+      (progn
+        (times n (lambda ((i i64)) -> bool
+                   (w32 out (fx* i 4)
+                        (sample-row (ffi-ptr-add mat (fx* i (fx* v 2))) v
+                                    (ffi-read-f32 ts (fx* i 4)) (ffi-read-f32 ps (fx* i 4))
+                                    (r32 ks (fx* i 4)) (ffi-read-i64-fx seeds (fx* i 8))
+                                    (r32 poss (fx* i 4))))))
+        (let ((f (sample-fault n v (r32 ks 0) (ffi-read-i64-fx seeds 0))))
+          (if (not (fx= (at f 1) -9999))
+            (times n (lambda ((i i64)) -> bool (w32 out (fx* i 4) (at f 1)))) t)
+          (if (not (fx= (at f 0) -9999)) (w32 out 0 (at f 0)) t))
+        (done! line 0)))))
+
+;; ---- Flat FFI creation and the rest of the surface ----
+;; Creation through the flat helpers must reject int64 values that wouldn't survive narrowing.
+(export-c "as_ffi_create_tp" mock-ffi-create-tp
+          ((dir c-str) (util i64) (blocks i64) (graphs i64) (tp i64) (mode i64) (mb i64) (devs c-str))
+          -> i64 :on-error 0)
+(def mock-ffi-create-tp ((dir str) (util i64) (blocks i64) (graphs i64) (tp i64) (mode i64)
+                         (mb i64) (devs str)) -> i64 (!ffi !fs)
+  (let ((line (cat "ffi_create_tp " (base-name dir) " " (str util) " " (str blocks) " " (str graphs)
+                   " " (str tp) " " (str mode) " " (str mb) " " devs)))
+    ;; One fault per argument, so a gate that drops one overflow call still fails its case.
+    (done! line (cond ((and (fault-p "ffi-tp") (fx> tp 4294967295)) 7)
+                      ((and (fault-p "ffi-util") (fx> util 4294967295)) 7)
+                      ((and (fault-p "ffi-mode") (fx> mode 4294967295)) 7)
+                      ((and (fault-p "ffi-mb") (fx> mb 4294967295)) 7)
+                      ((or (fx> util 2147483647) (fx> tp 2147483647) (fx> mode 2147483647)
+                           (fx> mb 2147483647) (fx< tp 1) (fx> tp 2)) 0)
+                      (t 7)))))
+;; Symbols the loader resolves but these suites don't call. They exist so a library missing
+;; one still fails at load, and they say so if anything does call them.
+(def- unused ((what str)) -> i64 (!ffi !fs) (done! (cat "unused " what) -99))
+(export-c "as_engine_create" mock-create ((a c-ptr) (b f32) (c i32) (d i32) (e c-ptr)) -> c-ptr :on-error 0)
+(def mock-create ((a int) (b f64) (c i64) (d i64) (e int)) -> int (!ffi !fs) (unused "create") 0)
+(export-c "as_engine_poll_step" mock-poll ((a c-ptr) (b i32)) -> i32 :on-error -1)
+(def mock-poll ((a int) (b i64)) -> i64 (!ffi !fs) (unused "poll"))
+(export-c "as_engine_verify_awq_dequant" mock-dequant
+          ((a c-ptr) (b i32) (c c-ptr) (d i32) (e i32)) -> f32)
+(def mock-dequant ((a int) (b i64) (c int) (d i64) (e i64)) -> f64 (!ffi !fs) (unused "dequant") -1.0)
+(export-c "as_engine_verify_awq_proj" mock-proj
+          ((a c-ptr) (b i32) (c i32) (d c-ptr) (e i32) (f i32)) -> f32)
+(def mock-proj ((a int) (b i64) (c i64) (d int) (e i64) (f i64)) -> f64 (!ffi !fs) (unused "proj") -1.0)
+(export-c "as_engine_verify_awq_gemm" mock-gemm
+          ((a c-ptr) (b i32) (c i32) (d i32) (e c-ptr) (f c-ptr)) -> i32 :on-error -1)
+(def mock-gemm ((a int) (b i64) (c i64) (d i64) (e int) (f int)) -> i64 (!ffi !fs) (unused "gemm"))
+(export-c "as_engine_graph_captures" mock-captures ((a c-ptr)) -> i64 :on-error -1)
+(def mock-captures ((a int)) -> i64 (!ffi !fs) (unused "captures"))
+(export-c "as_engine_gpu_mem_used" mock-mem ((a c-ptr)) -> i64 :on-error -1)
+(def mock-mem ((a int)) -> i64 (!ffi !fs) (unused "gpu_mem"))
+(export-c "as_ffi_get_tp_info" mock-ffi-info ((a i64) (b i64)) -> i64 :on-error -1)
+(def mock-ffi-info ((a i64) (b i64)) -> i64 (!ffi !fs) (unused "ffi_info"))
+(export-c "as_ffi_clear_seq_slot" mock-ffi-clear ((a i64) (b i64)) -> i64 :on-error -1)
+(def mock-ffi-clear ((a i64) (b i64)) -> i64 (!ffi !fs) (unused "ffi_clear"))
+(export-c "as_ffi_destroy" mock-ffi-destroy ((a i64)) -> void)
+(def mock-ffi-destroy ((a i64)) -> bool (!ffi !fs) (unused "ffi_destroy") t)
+(export-c "as_ffi_reset_step" mock-ffi-reset ((a i64) (b i64) (c i64)) -> void)
+(def mock-ffi-reset ((a i64) (b i64) (c i64)) -> bool (!ffi !fs) (unused "ffi_reset") t)
+(export-c "as_ffi_add_block_delta" mock-ffi-delta
+          ((a i64) (b i64) (c i64) (d i64) (e i64)) -> i64 :on-error -1)
+(def mock-ffi-delta ((a i64) (b i64) (c i64) (d i64) (e i64)) -> i64 (!ffi !fs) (unused "ffi_delta"))
+(export-c "as_ffi_add_token" mock-ffi-token
+          ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64 :on-error -1)
+(def mock-ffi-token ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64 (!ffi !fs) (unused "ffi_token"))
+(export-c "as_ffi_add_decode_row" mock-ffi-decode ((a i64) (b i64) (c i64) (d i64)) -> i64 :on-error -1)
+(def mock-ffi-decode ((a i64) (b i64) (c i64) (d i64)) -> i64 (!ffi !fs) (unused "ffi_decode"))
+(export-c "as_ffi_add_prefill_seq" mock-ffi-prefill
+          ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64 :on-error -1)
+(def mock-ffi-prefill ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64 (!ffi !fs) (unused "ffi_prefill"))
+(export-c "as_ffi_add_logits_row" mock-ffi-logits
+          ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64)) -> i64 :on-error -1)
+(def mock-ffi-logits ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64)) -> i64 (!ffi !fs) (unused "ffi_logits"))
+(export-c "as_ffi_launch" mock-ffi-launch ((a i64) (b i64)) -> i64 :on-error -1)
+(def mock-ffi-launch ((a i64) (b i64)) -> i64 (!ffi !fs) (unused "ffi_launch"))
+(export-c "as_ffi_wait" mock-ffi-wait ((a i64) (b i64)) -> i64 :on-error -1)
+(def mock-ffi-wait ((a i64) (b i64)) -> i64 (!ffi !fs) (unused "ffi_wait"))
+(export-c "as_ffi_get_sampled" mock-ffi-sampled ((a i64) (b i64) (c i64)) -> i64 :on-error -1)
+(def mock-ffi-sampled ((a i64) (b i64) (c i64)) -> i64 (!ffi !fs) (unused "ffi_sampled"))

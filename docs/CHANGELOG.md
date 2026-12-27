@@ -172,6 +172,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `KERNEL_LOAD` checks and the whole `KERNEL_LIST` reply now come from the daemon leaves, and request parsers read the
   tokens in place instead of copying them. This removes about 320 lines of C from `ext/ml/alien_ml_rt.c`. Replies are
   unchanged, `INFO` runs about 40% fewer instructions, and the kernel verbs need about 27 KB less stack.
+- **Gate A engine suites in pure Alien:** `bench/ml/serve_scale/gate_a_engine.aln` now runs smoke's C-ABI half,
+  the Llama smoke, routing, the adversarial sampler and negative ABI suite, and the isolated routing, sanitizer
+  and collective-timeout subtests on the raw frozen C ABI, so `gate_a_oracle.py` drops 672 lines and keeps the
+  driver, tokenizer, PyTorch reference and the BF16 and AWQ suites. The driver tokenizes for them before their
+  engine opens, copies the library under test to a private file and hashes that copy, and compute-sanitizer now
+  instruments the engine program directly. A mock-library test in `make test-ml-serve` pins the Python call
+  logs, descriptor checksums included, and plants a defect for each check, with no GPU. This isn't a new
+  certification result, because the program hasn't run on a GPU host.
 - `(f64 x)` on a multi-value return slot that the callee body proves to be a fixnum now converts inline at `-O1`,
   `-Os`, and `-O2` on every target, instead of calling the generic conversion that links the string-to-number parser.
   String, BigInt, mixed and unproven slots keep the full conversion. The AlienBrowser cold web module no longer links
