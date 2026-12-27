@@ -35,39 +35,44 @@
                (if (fx< v 0) (out/Invalid "bzip2: truncated alphabet")
                  (bitmap s (fx+ p 16) mask (fx+ i 1) (bitmap-add v (fxshl i 4) 0 out)))))))
 
-  ;; Inline small move-to-front update for 6-element selector list.
-  (def- move-front-sel ((mtf !u8-vec) (rank i64) (v i64)) -> !u8-vec
-    (cond ((fx= rank 0) (u8-vec-set mtf 0 v))
-          ((fx= rank 1) (let ((m0 (u8-vec-ref mtf 0))) (u8-vec-set-u16 mtf 0 (fxor v (fxshl m0 8)))))
-          ((fx= rank 2) (let ((w16 (u8-vec-u16-at mtf 0))) (u8-vec-set (u8-vec-set-u16 mtf 1 w16) 0 v)))
-          ((fx= rank 3) (let ((w32 (u8-vec-u32-at mtf 0))) (u8-vec-set-u32 mtf 0 (fxor v (fxshl (fxand w32 16777215) 8)))))
-          (t (let ((hi (u8-vec-u32-at mtf (fx- rank 4))) (lo (u8-vec-u32-at mtf 0)))
-               (u8-vec-set (u8-vec-set-u32 (u8-vec-set-u32 mtf (fx- rank 3) hi) 1 lo) 0 v)))))
-
   ;; Unary selectors never scan further than the configured number of tables.
   (def- unary ((s str) (p i64) (i i64) (n i64)) -> i64
-    (let ((v (bits/read-bits s p 1)))
-      (cond ((or (fx= i n) (fx< v 0)) -1) ((fx= v 0) i) (t (unary s (fx+ p 1) (fx+ i 1) n)))))
+    (let ((v (bits/read-bits s p 8)))
+      (if (fx< v 0)
+        (let ((b (bits/read-bits s p 1)))
+          (cond ((or (fx= i n) (fx< b 0)) -1) ((fx= b 0) i) (t (unary s (fx+ p 1) (fx+ i 1) n))))
+        (let ((j (fx- (i64-clz (fxxor v 255)) 56)))
+          (cond ((fx>= (fx+ i j) n) -1)
+                ((fx= j 8) (unary s (fx+ p 8) (fx+ i 8) n))
+                (t (fx+ i j)))))))
 
   ;; @opt-hot Expands selectors MTF ranks, leaving table numbers in a compact binary string.
-  (def- selectors ((s str) (p i64) (left i64) (n i64) (mtf !u8-vec) (out !strbuf)) -> out/Emit
-    (if (fx= left 0) (out/Decoded (strbuf-to-str out) p)
-      (let ((j (unary s p 0 n)))
+  (def- selectors ((s str) (p i64) (i i64) (total i64) (n i64) (mtf i64) (out !u8-vec)) -> out/Emit
+    (if (fx= i total) (out/Decoded (bytes-from-tvec out 0 total) p)
+      (let ((j (let ((q (fxshr p 3)) (off (fxand p 7)))
+                 (if (fx<= (fx+ q 4) (len s))
+                   (let* ((v (fxand (fxshr (bytes-u32be-at s q) (fx- 24 off)) 255))
+                          (k (fx- (i64-clz (fxxor v 255)) 56)))
+                     (if (fx>= k n) -1 k))
+                   (unary s p 0 n)))))
         (if (fx< j 0) (out/Invalid "bzip2: invalid selector")
-          (let* ((v (u8-vec-ref mtf j))
-                 ((out1 !strbuf) (strbuf-push-byte! out v))
-                 ((mtf1 !u8-vec) (move-front-sel mtf j v)))
-            (selectors s (fx+ (fx+ p j) 1) (fx- left 1) n mtf1 out1))))))
+          (let* ((sh (fxshl j 3)) (v (fxand (fxshr mtf sh) 255))
+                 ((out1 !u8-vec) (u8-vec-set out i v))
+                 (mtf1 (fxor (fxand mtf (fxxor (fx- (fxshl 256 sh) 1) -1))
+                             (fxor (fxshl (fxand mtf (fx- (fxshl 1 sh) 1)) 8) v))))
+            (selectors s (fx+ (fx+ p j) 1) (fx+ i 1) total n mtf1 out1))))))
 
   ;; Reads a length's signed deltas, checking each intermediate to bound work even on malformed input.
   (def- delta ((s str) (p i64) (now i64)) -> i64
     (if (or (fx< now 1) (fx> now 20)) -1
-      (let ((v (bits/read-bits s p 1)))
-        (cond ((fx= v 0) (fxor (fxshl (fx+ p 1) 5) now))
-              ((fx< v 0) -1)
-              (t (let ((sign (bits/read-bits s (fx+ p 1) 1)))
-                   (if (fx< sign 0) -1
-                     (delta s (fx+ p 2) (if (fx= sign 0) (fx+ now 1) (fx- now 1))))))))))
+      (let ((v (let ((q (fxshr p 3)) (off (fxand p 7)))
+                 (if (fx<= (fx+ q 4) (len s))
+                   (fxand (fxshr (bytes-u32be-at s q) (fx- 30 off)) 3)
+                   (bits/read-bits s p 2)))))
+        (cond ((and (fx>= v 0) (fx< v 2)) (fxor (fxshl (fx+ p 1) 5) now))
+              ((fx>= v 2) (delta s (fx+ p 2) (if (fx= v 2) (fx+ now 1) (fx- now 1))))
+              (t (let ((b (bits/read-bits s p 1)))
+                   (cond ((fx= b 0) (fxor (fxshl (fx+ p 1) 5) now)) (t -1))))))))
 
   ;; Stashes a table's lengths interleaved with its histogram and next cursor.
   (def- lengths ((s str) (p i64) (now i64) (i i64) (n i64) (v !i32-vec)) -> i32-vec
@@ -88,12 +93,18 @@
                  (low (if (and (fx= short 0) (fx> n 0)) k short)))
             (canonical v (fx+ k 1) (fxshl next 1) (fx+ seen n) low base tab))))))
 
-  ;; Writes the canonical permutation in increasing (length, symbol) order.
-  (def- permutation ((v i32-vec) (n i64) (i i64) (k i64) (out i64) (tab !i32-vec)) -> !i32-vec
-    (cond ((fx= k 21) tab)
-          ((or (fx= i n) (fx= (i32-vec-ref v k) 0)) (permutation v n 0 (fx+ k 1) out tab))
-          ((fx= (i32-vec-ref v (fx+ i 21)) k) (permutation v n (fx+ i 1) k (fx+ out 1) (i32-vec-set tab out i)))
-          (t (permutation v n (fx+ i 1) k out tab))))
+  ;; Seeds one write cursor per code length in the table's 21-slot scratch tail.
+  (def- perm-cursors ((v i32-vec) (k i64) (out i64) (tab !i32-vec)) -> !i32-vec
+    (if (fx= k 21) tab
+      (perm-cursors v (fx+ k 1) (fx+ out (i32-vec-ref v k))
+                    (i32-vec-set tab (fx+ (fx- (i32-vec-len tab) 21) k) out))))
+
+  ;; Writes the canonical permutation in increasing (length, symbol) order in one counting-sort pass.
+  (def- permutation ((v i32-vec) (n i64) (i i64) (tab !i32-vec)) -> !i32-vec
+    (if (fx= i n) tab
+      (let* ((c (fx+ (fx- (i32-vec-len tab) 21) (i32-vec-ref v (fx+ i 21))))
+             (p (i32-vec-ref tab c)))
+        (permutation v n (fx+ i 1) (i32-vec-set (i32-vec-set tab c (fx+ p 1)) p i)))))
 
   ;; Wide 4-byte/8-byte fill of u16 entries into the L1-resident 11-bit primary lookup table.
   (def- lut-fill-u32 ((lut !u8-vec) (p i64) (end i64) (v32 i64)) -> !u8-vec
@@ -125,7 +136,7 @@
         (if (fx< next 0) (values tab lut -1)
           (let (((tab !i32-vec) (canonical v 1 0 0 0 tbase tab)))
             (if (fx< (i32-vec-ref tab (fx+ tbase 300)) 0) (values tab lut -1)
-              (let* (((tab !i32-vec) (permutation v n 0 1 (fx+ tbase 42) tab))
+              (let* (((tab !i32-vec) (permutation v n 0 (perm-cursors v 1 (fx+ tbase 42) tab)))
                      ((lut1 !u8-vec) (if fast-p (fill-lut-group v tab 1 0 0 0 tbase lbase lut) lut)))
                 (build-tables s next (fx- g 1) (fx+ tbase 301) (fx+ lbase 4096) n fast-p tab lut1))))))))
 
@@ -140,14 +151,22 @@
           (t (let ((b (bits/read-bits s p 1)))
                (huff-more s (fx+ p 1) tab base (if (fx< b 0) -1 (fxor (fxshl code 1) b)) (fx+ k 1))))))
 
-  ;; Canonical fallback for codes > 11 bits or near end of stream.
-  (def- huff-slow ((s str) (p i64) (tab i32-vec) (base i64)) -> i64
-    (let ((k (i32-vec-ref tab (fx+ base 300))))
-      (huff-more s (fx+ p k) tab base (bits/read-bits s p k) k)))
+  ;; Resolves a canonical code from 20 already-buffered bits by widening the prefix; low nine bits encode the symbol.
+  (def- huff-word ((tab i32-vec) (base i64) (w i64) (k i64) (p i64)) -> i64
+    (if (fx> k 20) -1
+      (let ((code (fxshr w (fx- 20 k))))
+        (if (fx<= code (i32-vec-ref tab (fx+ base k)))
+          (let ((j (fx- code (i32-vec-ref tab (fx+ (fx+ base 21) k)))))
+            (if (or (fx< j 0) (fx>= j 258)) -1
+              (fxor (fxshl (fx+ p k) 9) (i32-vec-ref tab (fx+ (fx+ base 42) j)))))
+          (huff-word tab base w (fx+ k 1) p)))))
 
-  ;; Copies the initial alphabet into mtf[0..len(s)) (512 bytes: [0..255] active, [256..511] disjoint AVX2 scratch).
-  (def- alphabet-mtf ((s str) (i i64) (v !u8-vec)) -> !u8-vec
-    (if (fx= i (len s)) v (alphabet-mtf s (fx+ i 1) (u8-vec-set v i (byte s i)))))
+  ;; Canonical fallback for codes > 11 bits or near end of stream (one 20-bit word read when the stream has room).
+  (def- huff-slow ((s str) (p i64) (tab i32-vec) (base i64) (k0 i64)) -> i64
+    (let ((k (let ((m (i32-vec-ref tab (fx+ base 300)))) (if (fx> k0 m) k0 m))) (w (bits/read-bits s p 20)))
+      (if (fx< w 0)
+        (huff-more s (fx+ p k) tab base (bits/read-bits s p k) k)
+        (huff-word tab base w k p))))
 
   ;; Copies active alphabet bytes into out[base..base+len(alpha)) as the initial MTF table.
   (def- alphabet-mtf-at ((alpha str) (i i64) (base i64) (mtf !u8-vec)) -> !u8-vec
@@ -252,7 +271,7 @@
                        (out !u8-vec)) -> !u8-vec
     (let ((tail (fx- (u8-vec-len out) 1600)))
       (cond
-        ((or (fx< tail 8) (fx< (u8-vec-len lut) 32768)) out)
+        ((or (fx< tail 8) (fx< (u8-vec-len lut) 4096)) out)
         ((fx= (fxand wl 63) 0)
          (let ((which (fxand (fxshr wl 6) 67108863)))
            (if (fx>= which (len sel))
@@ -327,7 +346,7 @@
                     (let ((p1 (fx- pb (fxand fast 15))))
                       (values (fxshr fast 4) p1 bb (fx- (fxshl (fxshr p1 15) 3) (fxand p1 127))))
                     (let* ((grp (fxand (fxshr pb 12) 7))
-                           (rc (huff-slow s (fx- (fxshl pos0 3) bc0) (payctx-tab ctx) (fx+ 1 (fx* grp 301)))))
+                           (rc (huff-slow s (fx- (fxshl pos0 3) bc0) (payctx-tab ctx) (fx+ 1 (fx* grp 301)) (if (fx= fast 0) 12 0))))
                       (if (fx< rc 0)
                         (values -1 pb bb 0)
                         (let* ((q (fxshr rc 9)) (rem (fxand q 7)) (bpos (fxshr q 3))
@@ -357,7 +376,7 @@
         (if (fx= which (len sel)) (mark-sym-err out 1)
           (payload-small s q (fxor (fxshl (fx+ which 1) 6) 50) (fx+ 1 (fx* (byte sel which) 301))
                          ctx run step olen out)))
-      (let ((rc (huff-slow s q (payctx-tab ctx) base)))
+      (let ((rc (huff-slow s q (payctx-tab ctx) base 0)))
         (if (fx< rc 0) (mark-sym-err out 3)
           (let* ((v (fxand rc 511)) (q1 (fxshr rc 9)) (eob (payctx-eob ctx))
                  (cap (payctx-cap ctx)) (room (fx- cap olen)) (wl1 (fx- wl 1)))
@@ -395,14 +414,14 @@
              (if (or (fx= a 2) (fx< g 2) (fx> g 6) (fx< n 1) (fx> n 18002)
                      (fx> n (fx- (fxshl (len s) 3) q1)))
                (mark-sym-err reuse 6)
-               (match (selectors s q1 n g (alphabet-mtf (cat (bytes-u32 50462976) (bytes-byte 4) (bytes-byte 5)) 0 (u8-vec-make 6 0)) (strbuf-new n))
+               (match (selectors s q1 0 n g 5514788471040 (u8-vec-make n 0))
                  ((out/Invalid _) (mark-sym-err reuse 7))
                  ((out/Decoded sel end)
                   (let ((fast-p (and (fx>= n 16) (fx< bwt-cap 2097152))))
                     (bind (tab lut k)
                       (build-tables s end g 1 0 a fast-p
-                                    (i32-vec-make (fx+ 1 (fx* g 301)) 0)
-                                    (u8-vec-make (if fast-p 32768 0) 0))
+                                    (i32-vec-make (fx+ 22 (fx* g 301)) 0)
+                                    (u8-vec-make (if fast-p (fxshl g 12) 0) 0))
                       (if (fx< k 0) (mark-sym-err reuse 8)
                         (let* ((rem-b (fxand k 7)) (b0 (fxshr k 3))
                                (pos0 (if (fx= rem-b 0) b0 (fx+ b0 1)))

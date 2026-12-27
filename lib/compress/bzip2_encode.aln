@@ -40,14 +40,12 @@
                  (if wb-fl (push-be32 ,dst (fxand (fxshr wb-bb wb-sh) 4294967295)) ,dst)))
            ,body))))
 
-  ;; Copies the 17-word used bitmap produced by bzip2_sort at sa[base..base+17) into a compact i32-vec.
+  ;; Copies the 17-word used bitmap from sa[base..base+17), storing the distinct-symbol count at dst[17].
   (def- copy-used ((sa &i32-vec) (base i64) (i i64) (dst !i32-vec)) -> i32-vec
     (if (fx= i 17) dst
-      (copy-used sa base (fx+ i 1) (i32-vec-set dst i (i32-vec-ref sa (fx+ base i))))))
-
-  ;; Counts total distinct byte symbols set across used[1..16] using hardware popcnt.
-  (def- count-used ((used i32-vec) (i i64) (acc i64)) -> i64
-    (if (fx= i 17) acc (count-used used (fx+ i 1) (fx+ acc (i64-popcnt (i32-vec-ref used i))))))
+      (let* ((w (i32-vec-ref sa (fx+ base i)))
+             (acc (fx+ (i32-vec-ref dst 17) (if (fx= i 0) 0 (i64-popcnt w)))))
+        (copy-used sa base (fx+ i 1) (i32-vec-set (i32-vec-set dst i w) 17 acc)))))
 
   ;; Seeds the compact u8-vec MTF queue in ascending byte order (padded to >= 4 bytes for word loads).
   (def- init-mtf ((used i32-vec) (b i64) (i i64) (v !u8-vec)) -> !u8-vec
@@ -97,8 +95,10 @@
       (let* ((v0 (i32-vec-ref sa i)) (b (fxshr v0 20))
              (w4 (u8-vec-u32-at mtf 0)) (f0 (fxand w4 255)))
         (if (fx= b f0)
-          (let ((ni (skip-run-sa sa (fx+ i 1) dlen (fxshl f0 20))))
-            (mtf-from-packed-sa sa ni dlen q (fx+ run (fx- ni i)) eob mtf syms))
+          (if (or (fx>= (fx+ i 1) dlen) (fx>= (fxxor (i32-vec-ref sa (fx+ i 1)) (fxshl f0 20)) 1048576))
+            (mtf-from-packed-sa sa (fx+ i 1) dlen q (fx+ run 1) eob mtf syms)
+            (let ((ni (skip-run-sa sa (fx+ i 2) dlen (fxshl f0 20))))
+              (mtf-from-packed-sa sa ni dlen q (fx+ run (fx- ni i)) eob mtf syms)))
           (let* (((s1 !i32-vec) (if (fx= run 0) syms (run-symbols syms q run)))
                  (j (if (fx= run 0) q (i32-vec-ref s1 0)))
                  (m1 (fxand (fxshr w4 8) 255))
@@ -129,7 +129,8 @@
                  (mtf-from-packed-sa sa (fx+ i 1) dlen (fx+ j 1) 0 eob mf
                                      (i32-vec-set s1 j (fx+ rank 1)))))))))))
 
-  ;; Fallback MTF + RUNA/RUNB for oversized blocks > 1,048,575 B reading s[sa[i] - 1] directly.
+  ;; Cold fallback MTF + RUNA/RUNB for oversized blocks > 1,048,575 B (only a direct encode-block-range
+  ;; caller can ask for one, since levels cap blocks at 900,000 B), reading s[sa[i] - 1] directly.
   (def- mtf-from-sa ((s str) (sa &i32-vec) (i i64) (dlen i64) (q i64) (run i64)
                      (orig i64) (eob i64) (mtf !u8-vec) (syms !i32-vec)) -> !i32-vec
     (if (fx= i dlen)
@@ -138,33 +139,15 @@
         (i32-vec-set (i32-vec-set (i32-vec-set s1 j eob) 0 j) (fx+ dlen 2) orig))
       (let* ((p (i32-vec-ref sa i))
              (b (byte s (if (fx= p 0) (fx- dlen 1) (fx- p 1))))
-             (orig1 (if (fx= p 0) i orig))
-             (w4 (u8-vec-u32-at mtf 0)))
-        (if (fx= b (fxand w4 255))
+             (orig1 (if (fx= p 0) i orig)))
+        (if (fx= b (u8-vec-ref mtf 0))
           (mtf-from-sa s sa (fx+ i 1) dlen q (fx+ run 1) orig1 eob mtf syms)
           (let* (((s1 !i32-vec) (if (fx= run 0) (i32-vec-set syms 0 q) (run-symbols syms q run)))
                  (j (i32-vec-ref s1 0))
-                 (m1 (fxand (fxshr w4 8) 255))
-                 (m2 (fxand (fxshr w4 16) 255))
-                 (m3 (fxshr w4 24)))
-            (cond
-              ((fx= b m1)
-               (mtf-from-sa s sa (fx+ i 1) dlen (fx+ j 1) 0 orig1 eob
-                            (u8-vec-set-u16 mtf 0 (fxor b (fxshl (fxand w4 255) 8)))
-                            (i32-vec-set s1 j 2)))
-              ((fx= b m2)
-               (mtf-from-sa s sa (fx+ i 1) dlen (fx+ j 1) 0 orig1 eob
-                            (u8-vec-set (u8-vec-set-u16 mtf 1 (fxand w4 65535)) 0 b)
-                            (i32-vec-set s1 j 3)))
-              ((fx= b m3)
-               (mtf-from-sa s sa (fx+ i 1) dlen (fx+ j 1) 0 orig1 eob
-                            (u8-vec-set-u32 mtf 0 (fxor b (fxshl (fxand w4 16777215) 8)))
-                            (i32-vec-set s1 j 4)))
-              (t
-               (let* ((rank (u8-vec-find mtf b 4))
-                      ((mf !u8-vec) (u8-vec-set (u8-vec-copy mtf 1 mtf 0 rank) 0 b)))
-                 (mtf-from-sa s sa (fx+ i 1) dlen (fx+ j 1) 0 orig1 eob mf
-                              (i32-vec-set s1 j (fx+ rank 1)))))))))))
+                 (rank (u8-vec-find mtf b 1)))
+            (mtf-from-sa s sa (fx+ i 1) dlen (fx+ j 1) 0 orig1 eob
+                         (u8-vec-set (u8-vec-copy mtf 1 mtf 0 rank) 0 b)
+                         (i32-vec-set s1 j (fx+ rank 1))))))))
 
   ;; Direct self-tail-recursive Huffman data writer across all 50-symbol windows (O(1) stack on Wasm32).
   (def- write-data ((syms &i32-vec) (i i64) (wend i64) (end i64) (base i64)
@@ -240,12 +223,12 @@
             (write-map bp syms used (fx+ i 1) b1 c1 o1 cap d1))))))
 
   ;; Emits a short fixed sequence of packed (code << 6 | width) header fields using one shared with-bits loop.
-  (def- write-hdr-seq ((bp BlockPlan) (syms &i32-vec) (hdr i64-vec) (i i64) (n i64) (eos bool)
+  (def- write-hdr-seq ((bp BlockPlan) (syms &i32-vec) (hdr i32-vec) (i i64) (n i64) (eos bool)
                        (bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf)) -> (res/Result BlockOut str)
     (if (fx= i n)
       (if eos (res/Ok (make-blockout (strbuf-to-str dst) bb bc))
         (write-map bp syms (blockplan-used bp) 1 bb bc olen cap dst))
-      (let* ((item (i64-vec-ref hdr i)) (code (fxshr item 6)) (w (fxand item 63)))
+      (let* ((item (i32-vec-ref hdr i)) (code (fxshr item 6)) (w (fxand item 63)))
         (with-bits bb bc olen cap dst code w b1 c1 o1 d1
           (write-hdr-seq bp syms hdr (fx+ i 1) n eos b1 c1 o1 cap d1)))))
 
@@ -260,14 +243,14 @@
                                (h/model-selectors model) (h/model-lengths model) (h/model-codes model)
                                (h/model-groups model) alpha))
            (magic (bits/block-magic))
-           ((hdr !i64-vec) (i64-vec-make 7 0))
-           ((hdr !i64-vec) (i64-vec-set hdr 0 (fxor (fxshl (fxshr magic 24) 6) 24)))
-           ((hdr !i64-vec) (i64-vec-set hdr 1 (fxor (fxshl (fxand magic 16777215) 6) 24)))
-           ((hdr !i64-vec) (i64-vec-set hdr 2 (fxor (fxshl (fxshr check 16) 6) 16)))
-           ((hdr !i64-vec) (i64-vec-set hdr 3 (fxor (fxshl (fxand check 65535) 6) 16)))
-           ((hdr !i64-vec) (i64-vec-set hdr 4 1))
-           ((hdr !i64-vec) (i64-vec-set hdr 5 (fxor (fxshl orig 6) 24)))
-           ((hdr !i64-vec) (i64-vec-set hdr 6 (fxor (fxshl (i32-vec-ref used 0) 6) 16)))
+           ((hdr !i32-vec) (i32-vec-make 7 0))
+           ((hdr !i32-vec) (i32-vec-set hdr 0 (fxor (fxshl (fxshr magic 24) 6) 24)))
+           ((hdr !i32-vec) (i32-vec-set hdr 1 (fxor (fxshl (fxand magic 16777215) 6) 24)))
+           ((hdr !i32-vec) (i32-vec-set hdr 2 (fxor (fxshl (fxshr check 16) 6) 16)))
+           ((hdr !i32-vec) (i32-vec-set hdr 3 (fxor (fxshl (fxand check 65535) 6) 16)))
+           ((hdr !i32-vec) (i32-vec-set hdr 4 1))
+           ((hdr !i32-vec) (i32-vec-set hdr 5 (fxor (fxshl orig 6) 24)))
+           ((hdr !i32-vec) (i32-vec-set hdr 6 (fxor (fxshl (i32-vec-ref used 0) 6) 16)))
            (init (b/min-size (fx- cap olen) (fx+ 64 (fxshr raw-len 1)))))
       (write-hdr-seq bp syms hdr 0 7 nil bb bc olen cap (strbuf-new init))))
 
@@ -292,11 +275,11 @@
       ((fx= p (len s))
        (let* ((magic (bits/eos-magic)) (empty (i32-vec-make 0 0))
               (bp (make-blockplan empty 0 "" empty empty 0 0))
-              ((hdr !i64-vec) (i64-vec-make 4 0))
-              ((hdr !i64-vec) (i64-vec-set hdr 0 (fxor (fxshl (fxshr magic 24) 6) 24)))
-              ((hdr !i64-vec) (i64-vec-set hdr 1 (fxor (fxshl (fxand magic 16777215) 6) 24)))
-              ((hdr !i64-vec) (i64-vec-set hdr 2 (fxor (fxshl (fxshr crc 16) 6) 16)))
-              ((hdr !i64-vec) (i64-vec-set hdr 3 (fxor (fxshl (fxand crc 65535) 6) 16))))
+              ((hdr !i32-vec) (i32-vec-make 4 0))
+              ((hdr !i32-vec) (i32-vec-set hdr 0 (fxor (fxshl (fxshr magic 24) 6) 24)))
+              ((hdr !i32-vec) (i32-vec-set hdr 1 (fxor (fxshl (fxand magic 16777215) 6) 24)))
+              ((hdr !i32-vec) (i32-vec-set hdr 2 (fxor (fxshl (fxshr crc 16) 6) 16)))
+              ((hdr !i32-vec) (i32-vec-set hdr 3 (fxor (fxshl (fxand crc 65535) 6) 16))))
          (match (write-hdr-seq bp empty hdr 0 4 t bb bc olen cap (strbuf-new 16))
            ((res/Err e) (res/Err e))
            ((res/Ok bo)
@@ -310,8 +293,8 @@
               (rle-data (car rle-pair)) (end (cdr rle-pair)) (dlen (len rle-data))
               (check (bits/crc32 s p end tab))
               ((sa1 !i32-vec) (sort/bwt-order-into rle-data sa))
-              (used (copy-used sa1 (fx+ dlen 1) 0 (i32-vec-make 17 0)))
-              (letters (count-used used 1 0))
+              (used (copy-used sa1 (fx+ dlen 1) 0 (i32-vec-make 18 0)))
+              (letters (i32-vec-ref used 17))
               ((mtf !u8-vec) (init-mtf used 0 0 (u8-vec-make 512 0)))
               (need-s (fx+ dlen 3))
               ((syms0 !i32-vec) (if (fx< (i32-vec-len syms) need-s) (i32-vec-make need-s 0) syms))
@@ -343,8 +326,8 @@
               (rle-data (car rle-pair)) (end (cdr rle-pair)) (dlen (len rle-data))
               (check (bits/crc32 s p end tab))
               ((sa1 !i32-vec) (sort/bwt-order-into rle-data sa))
-              (used (copy-used sa1 (fx+ dlen 1) 0 (i32-vec-make 17 0)))
-              (letters (count-used used 1 0))
+              (used (copy-used sa1 (fx+ dlen 1) 0 (i32-vec-make 18 0)))
+              (letters (i32-vec-ref used 17))
               ((mtf !u8-vec) (init-mtf used 0 0 (u8-vec-make 512 0)))
               (need-s (fx+ dlen 3))
               ((syms0 !i32-vec) (if (fx< (i32-vec-len syms) need-s) (i32-vec-make need-s 0) syms))

@@ -393,7 +393,7 @@
                             (mk-cand-err "bzip2: block CRC mismatch" bwt-lim out-room)
                             (mk-cand-ok end1 got (if (fx= olen1 0) "" (bytes-from-tvec d1 0 olen1)) bwt-lim out-room)))))))
                 (t
-                 (let* ((k (if (fx>= n1 65536) 128 32))
+                 (let* ((k (if (fx>= n1 262144) 128 32))
                         (need-t (fx+ n1 (fxshl k 1)))
                         (need-r (fx+ 8208 (fxshl (fx+ (fx+ (fxshr n1 12) k) 2) 12)))
                         ((t1 !i32-vec) (bwt/mark-cuts (bwt/scatter-lf-u8-tail tr1 n1 0 (i32-vec-make need-t 0)) n1 o1 k))

@@ -21,7 +21,10 @@
     (let ((tot (fxshl (len s) 3)))
       (cond ((fx= n 0) 0)
             ((or (fx< p 0) (fx< n 0) (fx> n 60) (fx> p tot) (fx> n (fx- tot p))) -1)
-            (t (read-loop s p n 0)))))
+            (t (let ((q (fxshr p 3)) (off (fxand p 7)))
+                 (if (and (fx<= (fx+ n off) 32) (fx<= (fx+ q 4) (len s)))
+                   (fxand (fxshr (bytes-u32be-at s q) (fx- 32 (fx+ n off))) (fx- (fxshl 1 n) 1))
+                   (read-loop s p n 0)))))))
 
   ;; Reflected polynomial is 0x04C11DB7, evaluated MSB-first as Bzip2 specifies.
   (def- crc-entry ((v i64) (k i64)) -> i64
