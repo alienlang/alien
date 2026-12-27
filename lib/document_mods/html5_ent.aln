@@ -4,7 +4,8 @@
 (module html5_ent
   (export html-entity-match html-numeric-ref html-push-utf8 html-decode-refs html-ref-needs-decode?
           html-decode-refs-i64 html-ref-needs-decode-i64? html-decode-into-buf html-decode-into-u8 html-decode-into-u8-fast
-          html-decode-until-lt html-decode-until-lt-fast html-decode-until-lt-cold html-decode-until-lt-resume html-decode-esc-into-buf ent-eq?)
+          html-decode-until-lt html-decode-until-lt-fast html-decode-until-lt-cold html-decode-until-lt-resume html-decode-esc-into-buf ent-eq?
+          out-len out-set out-grow out-raw out-esc tail-word word-at zero-in! esc-hits! first-hit!)
 
   ;; First half of the packed named-reference table (names AElig through the midpoint, sorted by bytes).
   (def- ent-src-1 () -> str
@@ -269,14 +270,17 @@ zscr:1D4CF zwj:200D zwnj:200C")
 
   ;; Expands the packed text table (name, `=` for a legacy name that may omit `;`, else `:`, then one or two hex
   ;; code points joined by `.`) into a compact split-legacy + Upper/Lower-folded delta-varint blob (100% lossless):
-  ;;   [0..2)         u16le leg-end    (byte offset after the 106 legacy names)
+  ;;   [0..2)         u16le leg-end    (byte offset after the 106 legacy records)
   ;;   [2..4)         u16le ul-end     (byte offset after the 101 Char-0 Upper/Lower-paired names, d=+1 if cp<512 else +32)
   ;;   [4..6)         u16le d-base     (byte offset where 7-bit LEB128 cp1 deltas begin)
-  ;;   [6..8)         u16le leg-d-end  (delta offset where ul-pair deltas begin)
+  ;;   [6..8)         u16le ul-d-base  (delta offset where ul-pair deltas begin, equal to d-base)
   ;;   [8..10)        u16le ul-d-end   (delta offset where remaining single-cp deltas begin)
   ;;   [10..12)       u16le sing-d-end (delta offset where 2-cp pair deltas begin)
   ;;   [12..20)       8 counts for the 8 distinct cp2 values (sum = 93)
-  ;;   [20..d-base)   names (`nm0`, `nmu`, fixed buckets `0..6`, token-compressed `b=7` & `nm2`)
+  ;;   [20..56)       u16le name and delta offsets of the 8 length buckets and their end
+  ;;   [56..115)      number of legacy records whose first byte is below `A` + k, for k in 0..58
+  ;;   [115..leg-end) legacy records in name order: 6 name bytes padded with NUL, then the scalar (all are below 256)
+  ;;   [leg-end..d-base) names (`nmu` padded with NUL to 7 bytes, fixed buckets `0..6`, token-compressed `b=7` & `nm2`)
   ;;   [d-base..end)  7-bit LEB128 cp1 deltas within each sorted run.
   (defmacro ent-records ()
     (let* ((src (cat (ent-src-1) "\n" (ent-src-2)))
@@ -310,11 +314,12 @@ zscr:1D4CF zwj:200D zwnj:200C")
                             (t (cons (car xs) (self self e (cdr xs)))))))
            (sort-ents (lambda (self xs acc)
                         (if (null xs) acc (self self (cdr xs) (ins-ent ins-ent (car xs) acc)))))
+           (pad (lambda (self nm n) (if (>= (len nm) n) nm (self self (cat nm (bytes-byte 0)) n))))
            (emit-grp (lambda (self xs prev prev-g nms ds)
                        (if (null xs) (cons nms ds)
                          (let* ((e (car xs)) (g (car e)) (cp1 (car (cdr e))) (nm (cdr (cdr e)))
                                 (p0 (if (= g prev-g) prev 0)))
-                           (self self (cdr xs) cp1 g (cons (cat nm " ") nms)
+                           (self self (cdr xs) cp1 g (cons (pad pad nm 7) nms)
                                  (cons (enc-var enc-var (- cp1 p0) nil) ds))))))
            (cnt-g (lambda (self xs g acc)
                     (if (null xs) acc (self self (cdr xs) g (if (= (car (car xs)) g) (+ acc 1) acc)))))
@@ -368,7 +373,13 @@ zscr:1D4CF zwj:200D zwnj:200C")
                      (if (null xs) acc
                        (let* ((e (car xs)) (cp1 (car e)) (nm (cdr (cdr e))) (bk (bk-of nm)))
                          (self self (cdr xs) (cons (cons (+ (* bk 2097152) cp1) (cdr e)) acc))))))
-           (s-leg (sort-ents sort-ents (car cols) nil))
+           (c0-tag (lambda (self xs acc) (if (null xs) acc (self self (cdr xs) (cons (cons (byte (cdr (cdr (car xs))) 0) (cdr (car xs))) acc)))))
+           (s-leg (sort-ents sort-ents (c0-tag c0-tag (car cols) nil) nil))
+           (leg-recs (lambda (self xs acc)
+                       (if (null xs) (bytes-concat (reverse acc))
+                         (self self (cdr xs) (cons (cat (pad pad (cdr (cdr (car xs))) 6) (bytes-byte (car (cdr (car xs))))) acc)))))
+           (below (lambda (self xs c acc) (if (null xs) acc (self self (cdr xs) c (if (< (car (car xs)) c) (+ acc 1) acc)))))
+           (leg-idx (lambda (self c acc) (if (> c 123) (bytes-concat (reverse acc)) (self self (+ c 1) (cons (bytes-byte (below below s-leg c 0)) acc)))))
            (s-ul  (sort-ents sort-ents ul-raw nil))
            (s-sng (sort-ents sort-ents (tag-bk tag-bk (filt-rst filt-rst (car (cdr cols)) nil) nil) nil))
            (s-prs (sort-ents sort-ents (car (cdr (cdr cols))) nil))
@@ -390,19 +401,17 @@ zscr:1D4CF zwj:200D zwnj:200C")
                                 (p0 (if (= g prev-g) prev 0)))
                            (self self (cdr xs) cp1 g (cons (cat (enc-tail nm) " ") nms)
                                  (cons (enc-var enc-var (- cp1 p0) nil) ds))))))
-           (g0 (emit-grp emit-grp (retag retag s-leg 0 nil) 0 0 nil nil))
            (gu (emit-grp emit-grp (retag retag s-ul  0 nil) 0 0 nil nil))
            (g1 (emit-sng emit-sng t-sng 0 -1 nil nil))
            (g2 (emit-prs emit-prs t-prs 0 -1 nil nil))
-           (nm0 (bytes-concat (reverse (car g0)))) (nmu (bytes-concat (reverse (car gu))))
+           (nm0 (cat (leg-idx leg-idx 65 nil) (leg-recs leg-recs s-leg nil))) (nmu (bytes-concat (reverse (car gu))))
            (nm1 (bytes-concat (reverse (car g1)))) (nm2 (bytes-concat (reverse (car g2))))
-           (d0 (bytes-concat (reverse (cdr g0)))) (du (bytes-concat (reverse (cdr gu))))
+           (du (bytes-concat (reverse (cdr gu))))
            (d1 (bytes-concat (reverse (cdr g1)))) (d2 (bytes-concat (reverse (cdr g2))))
            (leg-end (+ 56 (len nm0)))
            (ul-end (+ leg-end (len nmu)))
            (d-base (+ ul-end (+ (len nm1) (len nm2))))
-           (leg-d-end (+ d-base (len d0)))
-           (ul-d-end (+ leg-d-end (len du)))
+           (ul-d-end (+ d-base (len du)))
            (sing-d-end (+ ul-d-end (len d1)))
            (vlen (lambda (d) (cond ((< d 128) 1) ((< d 16384) 2) (t 3))))
            (mk-bkts (lambda (self xs b no do prev acc)
@@ -415,9 +424,9 @@ zscr:1D4CF zwj:200D zwnj:200C")
                         (t (let ((a1 (cons (u16b do) (cons (u16b no) acc))))
                              (self self xs (+ b 1) no do 0 a1))))))
            (bkt-hdr (mk-bkts mk-bkts t-sng 0 ul-end ul-d-end 0 (list (u16b ul-d-end) (u16b ul-end)))))
-      (bytes-concat (list (u16b leg-end) (u16b ul-end) (u16b d-base) (u16b leg-d-end) (u16b ul-d-end) (u16b sing-d-end)
+      (bytes-concat (list (u16b leg-end) (u16b ul-end) (u16b d-base) (u16b d-base) (u16b ul-d-end) (u16b sing-d-end)
                           (mk-cnts mk-cnts t-prs 0 nil)
-                          bkt-hdr nm0 nmu nm1 nm2 d0 du d1 d2))))
+                          bkt-hdr nm0 nmu nm1 nm2 du d1 d2))))
 
   ;; Returns the static split-legacy Upper/Lower-folded delta-varint entity table.
   (def- ent-table () -> str
@@ -450,10 +459,14 @@ zscr:1D4CF zwj:200D zwnj:200C")
         (fxor (sum-var tb p rem 0 0)
               (fxshl (case g ((0) 106) ((1) 817) ((2) 819) ((3) 824) ((4) 8202) ((5) 8402) ((6) 8421) (else 65024)) 21)))))
 
-  ;; Return `k`-th `|`-delimited span `(start << 16) | len` in `ent-tok-dict` (`0`-based).
-  (def- ent-dict-span ((dict str) (i i64) (k i64)) -> i64
-    (let* ((p (bytes-find-byte dict i 124)) (e (if (fx< p 0) (len dict) p)))
-      (if (fx<= k 0) (fxor (fxshl i 16) (fx- e i)) (ent-dict-span dict (fx+ e 1) (fx- k 1)))))
+  ;; Builds the byte offsets of the `ent-tok-dict` tokens, one past the end last, so token k is [off k, off (k + 1) - 1).
+  (defmacro make-dict-offs ()
+    (let* ((d (ent-tok-dict)) (n (len d))
+           (go (lambda (self i acc)
+                 (cond ((>= i n) (bytes-concat (reverse (cons (bytes-byte (+ n 1)) acc))))
+                       ((= (byte d i) 124) (self self (+ i 1) (cons (bytes-byte (+ i 1)) acc)))
+                       (t (self self (+ i 1) acc))))))
+      (go go 0 (list (bytes-byte 0)))))
 
   ;; True when 1-level token-encoded `tb[off..end)` equals `s[i..i+ln)` starting at offset `k`.
   (def- ent-eq-tok? ((tb str) (off i64) (end i64) (s str) (i i64) (ln i64) (k i64)) -> bool
@@ -461,29 +474,57 @@ zscr:1D4CF zwj:200D zwnj:200C")
       (let ((b (b-at tb off)))
         (if (fx>= b 32)
           (and (fx< k ln) (fx= b (b-at s (fx+ i k))) (ent-eq-tok? tb (fx+ off 1) end s i ln (fx+ k 1)))
-          (let* ((d (ent-tok-dict)) (sp (ent-dict-span d 0 (fx- b 1))) (dl (fxand sp 65535)))
-            (and (fx<= (fx+ k dl) ln) (ent-eq? d (fxshr sp 16) s (fx+ i k) dl 0) (ent-eq-tok? tb (fx+ off 1) end s i ln (fx+ k dl))))))))
+          (let* ((d (ent-tok-dict)) (offs (make-dict-offs)) (a (b-at offs (fx- b 1))) (dl (fx- (fx- (b-at offs b) a) 1)))
+            (and (fx<= (fx+ k dl) ln) (ent-eq? d a s (fx+ i k) dl 0) (ent-eq-tok? tb (fx+ off 1) end s i ln (fx+ k dl))))))))
 
-  ;; Offset of the space that ends the name at tb[p..), seven bytes at a time: name bytes are ASCII, so nothing before that
-  ;; space sets a high bit, and the deltas after the names keep the reads in range.
-  (def- name-end ((tb str) (p i64)) -> i64
-    (let* ((x (fxxor (bytes-u56-at tb p) 9042521604759584)) (h (fxand (fx- x 282578800148737) 36170086419038336)))
-      (if (fx= h 0) (name-end tb (fx+ p 7)) (fx+ p (fxshr (i64-ctz h) 3)))))
+  ;; First name of the space-delimited names `tb[nm..hi)` that starts with byte `c0`, as `start | end << 16 | ordinal << 32` with
+  ;; ordinals from `idx` at nm, or -1. The space that ends the name at nm is sought from pos, seven bytes at a time: name bytes are
+  ;; ASCII, so nothing before that space sets a high bit, and the deltas after the names keep the reads in range.
+  (def- next-name ((tb str) (nm i64) (pos i64) (hi i64) (idx i64) (c0 i64)) -> i64
+    (if (fx>= nm hi) -1
+      (let ((h (fxand (fx- (fxxor (bytes-u56-at tb pos) 9042521604759584) 282578800148737) 36170086419038336)))
+        (if (fx= h 0) (next-name tb nm (fx+ pos 7) hi idx c0)
+          (let ((e (fx+ pos (fxshr (i64-ctz h) 3))))
+            (if (fx= (b-at tb nm) c0) (fxor nm (fxor (fxshl e 16) (fxshl idx 32)))
+              (next-name tb (fx+ e 1) (fx+ e 1) hi (fx+ idx 1) c0)))))))
 
-  ;; Zero-alloc search among the space-delimited token-encoded names `tb[pos..hi)` for first byte `c0` followed by
-  ;; `s[i+1..i+r)`, returning its 0-based ordinal or `-1`.
-  (def- find-ent-idx ((tb str) (pos i64) (hi i64) (idx i64) (s str) (i i64) (r i64) (c0 i64)) -> i64
-    (if (fx>= pos hi) -1
-      (let ((e (name-end tb pos)))
-        (if (and (fx= (b-at tb pos) c0) (ent-eq-tok? tb (fx+ pos 1) e s (fx+ i 1) (fx- r 1) 0)) idx
-          (find-ent-idx tb (fx+ e 1) hi (fx+ idx 1) s i r c0)))))
+  ;; Zero-alloc search among the token-encoded names `tb[nm..hi)` for first byte `c0` followed by `s[i+1..i+r)`, returning its
+  ;; ordinal (counted from `idx` at nm) or `-1`.
+  (def- find-ent-idx ((tb str) (nm i64) (hi i64) (idx i64) (s str) (i i64) (r i64) (c0 i64)) -> i64
+    (let ((w (next-name tb nm nm hi idx c0)))
+      (if (fx< w 0) -1
+        (let ((e (fxand (fxshr w 16) 65535)) (k (fxshr w 32)))
+          (if (ent-eq-tok? tb (fx+ (fxand w 65535) 1) e s (fx+ i 1) (fx- r 1) 0) k (find-ent-idx tb (fx+ e 1) hi (fx+ k 1) s i r c0))))))
 
-  ;; Zero-alloc search among the verbatim names of stride `r` in `tb[pos..hi)` whose first two bytes are `k2`, returning the
-  ;; offset of the one equal to `s[i..i+r)` or `-1`.
-  (def- find-fixed ((tb str) (pos i64) (hi i64) (s str) (i i64) (r i64) (k2 i64)) -> i64
-    (cond ((fx>= pos hi) -1)
-          ((and (fx= (bytes-u16-at tb pos) k2) (ent-eq? tb pos s i r 2)) pos)
-          (t (find-fixed tb (fx+ pos r) hi s i r k2))))
+  ;; Little-endian word of the r (at most 7) bytes of s[i..), with zero above them.
+  (def- name-key ((s str) (i i64) (r i64) (acc i64)) -> i64
+    (if (fx<= r 0) acc (name-key s i (fx- r 1) (fxor (fxshl acc 8) (b-at s (fx+ i (fx- r 1)))))))
+
+  ;; Zero-alloc search among the verbatim names of stride `r` in `tb[pos..hi)` for one whose first 7 bytes are `key` under `mask`,
+  ;; returning its offset or `-1`. More table follows every name region.
+  (def- find-fixed ((tb str) (pos i64) (hi i64) (r i64) (key i64) (mask i64)) -> i64
+    (cond ((fx>= pos hi) -1) ((fx= (fxand (fxxor (bytes-u56-at tb pos) key) mask) 0) pos) (t (find-fixed tb (fx+ pos r) hi r key mask))))
+
+  ;; find-fixed for the name `s[i..i+r)` of 2 to 8 bytes whose first bytes are `key`, comparing an 8th byte here.
+  (def- find-name ((tb str) (pos i64) (hi i64) (s str) (i i64) (r i64) (key i64)) -> i64
+    (let ((p (find-fixed tb pos hi r key (fx- (fxshl 1 (fxshl (if (fx< r 7) r 7) 3)) 1))))
+      (if (or (fx< p 0) (fx< r 8) (fx= (b-at tb (fx+ p 7)) (b-at s (fx+ i 7)))) p (find-name tb (fx+ p 8) hi s i r key))))
+
+  ;; Out-of-line 7-byte read that keeps leg-find one small loop.
+  (def- u56-at ((s str) (i i64)) -> i64 (if (fx< (len s) 0) (u56-at s i) (bytes-u56-at s i)))
+
+  ;; Record (name | scalar << 48) of the legacy name in tb[p..hi) that key starts with, or 0; no legacy name starts with another.
+  (def- leg-find ((tb str) (p i64) (hi i64) (key i64)) -> i64
+    (if (fx>= p hi) 0
+      (let* ((w (u56-at tb p)) (nm (fxand w 281474976710655)) (h (fxand (fx+ nm 140185576636287) 141289400074368)))
+        (if (fx= (fxand (fxxor key nm) (fxor h (fx- h (fxshr h 7)))) 0) w (leg-find tb (fx+ p 7) hi key)))))
+
+  ;; Expands to the offset of the legacy record whose number is at tb[i].
+  (defmacro leg-at (tb i) `(let ((la--k (b-at ,tb ,i))) (fx+ 115 (fx- (fxshl la--k 3) la--k))))
+
+  ;; leg-find over the names that start with letter c0, for the name word key of at most 6 bytes.
+  (def- leg-ref ((tb str) (key i64) (c0 i64)) -> i64
+    (leg-find tb (leg-at tb (fx- c0 9)) (leg-at tb (fx- c0 8)) key))
 
   ;; True when record name at `tb[off..off+ln)` equals `s[i..i+ln)`.
   (def- ent-eq? ((tb str) (off i64) (s str) (i i64) (ln i64) (k i64)) -> bool
@@ -503,20 +544,9 @@ zscr:1D4CF zwj:200D zwnj:200C")
   ;; True when ASCII letter `c0` is set in 52-bit first-letter mask `m` (`A..Z` in bits 0..25, `a..z` in bits 26..51).
   (def- c0-in-mask? ((m i64) (c0 i64)) -> bool
     (not (fx= (fxand m (fxshl 1 (if (fx>= c0 97) (fx- c0 71) (fx- c0 65)))) 0)))
-  (def- leg-c0? ((c0 i64)) -> bool (c0-in-mask? 1266525677513045 c0))
 
-  ;; Out-of-line u16 LE read helper deduplicating 10 inline bounds checks in `lookup-semi` & `legacy-scan`.
+  ;; Out-of-line u16 LE read helper deduplicating 10 inline bounds checks in `lookup-semi`.
   (def- u16-at ((s str) (i i64)) -> i64 (if (fx< (len s) 0) (u16-at s i) (bytes-u16-at s i)))
-
-  ;; Scan ONLY the 106 legacy (semicolon-optional) names at `tb[56..leg-end)` for longest prefix `<= maxln`.
-  ;; Returns packed `cp1 | (bln << 42)` (`0` when unmatched).
-  (def- legacy-scan ((tb str) (off i64) (hi i64) (idx i64) (s str) (i i64) (maxln i64) (bidx i64) (bln i64)) -> i64
-    (if (fx>= off hi)
-      (if (fx< bidx 0) 0 (fxor (sum-var tb (u16-at tb 4) bidx 0 0) (fxshl bln 42)))
-      (let* ((e (bytes-find-byte-in tb off hi 32)) (rl (fx- e off)))
-        (if (and (fx> rl bln) (fx<= rl maxln) (ent-eq? tb off s i rl 0))
-          (legacy-scan tb (fx+ e 1) hi (fx+ idx 1) s i maxln idx rl)
-          (legacy-scan tb (fx+ e 1) hi (fx+ idx 1) s i maxln bidx bln)))))
 
   ;; Matches the longest named reference at s[i..n) (i just after `&`), returning (values cp1 cp2 consumed) where
   ;; cp2 is 0 for single-scalar names and consumed (including any `;`) is 0 when nothing matches; indexes are
@@ -546,20 +576,22 @@ zscr:1D4CF zwj:200D zwnj:200C")
                     (t 0))))
       (if (fx= b 0) 0 (fx+ (if (fx< c0 97) b (fx- b 6)) c0))))
 
-  ;; Zero-alloc lookup of the exact semicolon-terminated named reference `s[i..i+r)`: length bucket, astral math pattern,
-  ;; legacy names, Upper/Lower-folded pairs, then two-scalar names.
-  (def- lookup-semi ((tb str) (s str) (i i64) (r i64) (c0 i64)) -> i64
-    (let* ((bk (if (fx> r 8) 7 (fx- r 2))) (bo (fx+ 20 (fxshl bk 2))) (b0 (u16-at tb bo)) (b1 (u16-at tb (fx+ bo 4)))
-           (k1 (if (fx= bk 7) (find-ent-idx tb b0 b1 0 s i r c0)
-                 (let ((p (find-fixed tb b0 b1 s i r (u16-at s i)))) (if (fx< p 0) p (fx/ (fx- p b0) r)))))
-           (am (if (fx>= k1 0) (sum-var tb (u16-at tb (fx+ bo 2)) k1 0 0) (astral-math-ref s i r c0))))
-      (if (fx> am 0) am
-        (let* ((le (u16-at tb 0)) (kl (if (and (fx<= r 6) (leg-c0? c0)) (find-ent-idx tb 56 le 0 s i r c0) -1)))
-          (if (fx>= kl 0) (sum-var tb (u16-at tb 4) kl 0 0)
-            (let* ((uc0 (if (fx>= c0 97) (fx- c0 32) c0))
-                   (ku (if (and (fx<= r 7) (not (fx= uc0 81))) (find-ent-idx tb le (u16-at tb 2) 0 s i r uc0) -1)))
+  ;; Zero-alloc lookup of the exact semicolon-terminated named reference `s[i..i+r)` with name word key: legacy names, length bucket, astral math
+  ;; pattern, Upper/Lower-folded pairs, then two-scalar names.
+  (def- lookup-semi ((tb str) (s str) (i i64) (r i64) (c0 i64) (key i64)) -> i64
+    (let ((lg (if (fx<= r 6) (leg-ref tb key c0) 0)))
+      (if (and (fx> lg 0) (fx= (fxand lg 281474976710655) key)) (fxshr lg 48)
+        (let* ((bk (if (fx> r 8) 7 (fx- r 2))) (bo (fx+ 20 (fxshl bk 2))) (b0 (u16-at tb bo)) (b1 (u16-at tb (fx+ bo 4)))
+               (k1 (if (fx= bk 7) (find-ent-idx tb b0 b1 0 s i r c0)
+                     (let ((p (find-name tb b0 b1 s i r key)))
+                       (if (fx< p 0) p (fx/ (fx- p b0) r)))))
+               (am (if (fx>= k1 0) (sum-var tb (u16-at tb (fx+ bo 2)) k1 0 0) (astral-math-ref s i r c0))))
+          (if (fx> am 0) am
+            (let* ((le (u16-at tb 0)) (uc0 (if (fx>= c0 97) (fx- c0 32) c0))
+                   (ku (if (fx<= r 7) (find-fixed tb le (u16-at tb 2) 7 (fxor (fxand key 72057594037927680) uc0) 72057594037927935) -1)))
               (if (fx>= ku 0)
-                (let ((c (sum-var tb (u16-at tb 6) ku 0 0))) (if (fx= c0 uc0) c (fx+ c (if (fx< c 512) 1 32))))
+                ;; The ordinal is the offset over 7, by a multiplication that is exact below 1024.
+                (let ((c (sum-var tb (u16-at tb 6) (fxshr (fx* (fxand (fx- ku le) 1023) 147) 10) 0 0))) (if (fx= c0 uc0) c (fx+ c (if (fx< c 512) 1 32))))
                 (let ((kp (if (and (fx>= r 3) (c0-in-mask? 167819874934784 c0)) (find-ent-idx tb (u16-at tb 52) (u16-at tb 4) 0 s i r c0) -1)))
                   (if (fx>= kp 0) (pair-cps tb (u16-at tb 10) kp 0) 0)))))))))
 
@@ -567,41 +599,39 @@ zscr:1D4CF zwj:200D zwnj:200C")
   (def- entity-match ((s str) (i i64) (n i64)) -> i64
     (let* ((r (alnum-run s i n 0))
            (semi (and (fx> r 0) (fx<= r 31) (fx< (fx+ i r) n) (fx= (b-at s (fx+ i r)) 59)))
-           (fast (if semi (common-ref s i r) -1)))
+           (key (if semi (name-key s i (if (fx< r 7) r 7) 0) 0)) (fast (if semi (common-ref key) -1)))
       (cond
         ((fx>= fast 0) (fxor fast (fxshl (fx+ r 1) 42)))
         ((fx< r 2) 0)
         (t
          (let ((c0 (b-at s i)))
            (if (or (fx< c0 65) (fx> c0 122) (and (fx> c0 90) (fx< c0 97))) 0
-             (let* ((tb (ent-table)) (cp (if semi (lookup-semi tb s i r c0) 0)))
+             (let* ((tb (ent-table)) (cp (if semi (lookup-semi tb s i r c0 key) 0)))
                (cond
                  ((fx> cp 0) (fxor cp (fxshl (fx+ r 1) 42)))
-                 ((leg-c0? c0) (legacy-scan tb 56 (u16-at tb 0) 0 s i (if (fx< r 6) r 6) -1 0))
-                 (t 0)))))))))
+                 (t (let* ((lg (leg-ref tb (name-key s i (if (fx< r 6) r 6) 0) c0)) (nm (fxand lg 281474976710655)))
+                      (if (fx= nm 0) 0
+                        ;; The highest nonzero byte of nm is its last letter, a name of 2 to 6.
+                        (fxor (fxshr lg 48) (fxshl (cond ((fx>= nm 1099511627776) 6) ((fx>= nm 4294967296) 5) ((fx>= nm 16777216) 4) ((fx>= nm 65536) 3) (t 2)) 42)))))))))))))
 
-  ;; Expands to a compact integer switch for the 8 hottest HTML5 named entities (zero string-eq-at calls);
-  ;; all other named entities resolve via O(1) bucket lookup in ent-table.
-  (defmacro make-common-ref (s i r)
+  ;; Expands a short ASCII literal into its little-endian integer word at macro-expansion time.
+  (defmacro lit-le (w)
+    (let ((go (lambda (me k acc) (if (< k 0) acc (me me (- k 1) (+ (* acc 256) (byte w k)))))))
+      (go go (- (len w) 1) 0)))
+
+  ;; Expands to an integer switch on the name word `key` for the hottest named entities.
+  (defmacro common-switch (key)
     (let* ((u-lit (lambda (w)
                     (let ((go (lambda (me k acc) (if (< k 0) acc (me me (- k 1) (+ (* acc 256) (byte w k)))))))
                       (go go (- (len w) 1) 0))))
-           (arms (lambda (xs)
-                   (let ((go (lambda (me ys acc)
-                               (if (null ys) (append (reverse acc) (list (list 'else -1)))
-                                 (me me (cdr ys)
-                                     (cons (list (list (u-lit (car (car ys)))) (cdr (car ys))) acc))))))
-                     (go go xs nil)))))
-      (list 'case r
-        (list '(2) (cons 'case (cons (list 'bytes-u16-at s i) (arms '(("lt" . 60) ("gt" . 62))))))
-        (list '(3) (list 'if (list 'and (list 'fx= (list 'bytes-u16-at s i) (u-lit "am")) (list 'fx= (list 'b-at s (list 'fx+ i 2)) 112)) 38 -1))
-        (list '(4) (cons 'case (cons (list 'bytes-u32-at s i)
-                     (arms '(("quot" . 34) ("nbsp" . 160) ("copy" . 169) ("apos" . 39))))))
-        '(else -1))))
+           (go (lambda (me ys acc)
+                 (if (null ys) (append (reverse acc) (list (list 'else -1)))
+                   (me me (cdr ys) (cons (list (list (u-lit (car (car ys)))) (cdr (car ys))) acc))))))
+      (cons 'case (cons key (go go '(("lt" . 60) ("gt" . 62) ("amp" . 38) ("quot" . 34) ("nbsp" . 160) ("copy" . 169) ("apos" . 39) ("mdash" . 8212)
+                                     ("ndash" . 8211) ("lsquo" . 8216) ("rsquo" . 8217) ("ldquo" . 8220) ("rdquo" . 8221)) nil)))))
 
-  ;; Scalar of the most common HTML entities when s[i..i+r) names one, else -1; single-word integer switch.
-  (def- common-ref ((s str) (i i64) (r i64)) -> i64
-    (make-common-ref s i r))
+  ;; Scalar of the most common HTML entities by the word name-key makes of the name, else -1.
+  (def- common-ref ((key i64)) -> i64 (common-switch key))
 
   ;; Static 32-entry u16 LE table mapping C1 bytes 128..159 to Windows-1252 scalars (WHATWG 13.2.5.80).
   (defmacro make-win1252 ()
@@ -705,12 +735,12 @@ zscr:1D4CF zwj:200D zwnj:200C")
   ;; Copies s[i..b) into sb decoding references and replacing NUL with U+FFFD.
   (def- decode-loop ((s str) (i i64) (b i64) (attr bool) (sb !strbuf)) -> !strbuf
     (if (fx>= i b) sb
-      (let* ((j (special-end s i b)) (p (fx+ j 1))
+      (let* ((j (special-end s i b)) (p (fx+ j 1)) (c1 (if (fx< p b) (b-at s p) 0))
              ((sb1 !strbuf) (if (fx> j i) (strbuf-push-slice! sb s i j) sb)))
         (cond
           ((fx>= j b) sb1)
           ((fx= (b-at s j) 0) (decode-loop s p b attr (push-utf8 sb1 65533)))
-          ((and (fx< p b) (fx= (b-at s p) 35))
+          ((fx= c1 35)
            (let* ((nr (numeric-ref s (fx+ p 1) b)) (used (fxand nr 4294967295)))
              (if (fx= used 0) (decode-loop s p b attr (strbuf-push-byte! sb1 38))
                (decode-loop s (fx+ (fx+ p 1) used) b attr (push-utf8 sb1 (fxshr nr 32))))))
@@ -730,11 +760,6 @@ zscr:1D4CF zwj:200D zwnj:200C")
   (def- html-decode-refs ((s str) (a int) (b int) (attr bool)) -> str
     (let* ((a1 (clamp-int a 0 (len s))) (b1 (clamp-int b a1 (len s))))
       (strbuf-to-str (decode-loop s a1 b1 attr (strbuf-new (fx+ (fx- b1 a1) 8))))))
-
-  ;; Expands a short ASCII literal into its little-endian integer word at macro-expansion time.
-  (defmacro lit-le (w)
-    (let ((go (lambda (me k acc) (if (< k 0) acc (me me (- k 1) (+ (* acc 256) (byte w k)))))))
-      (go go (- (len w) 1) 0)))
 
   ;; Fast single-word decoder for the 14 most frequent semicolon-terminated entities at j (just at `&`),
   ;; returning packed (consumed << 24) | cp, or 0 to fall back to name-ref.
@@ -1522,4 +1547,80 @@ zscr:1D4CF zwj:200D zwnj:200C")
                     (if (fx= er 0)
                       (html-decode-esc-into-buf (strbuf-push-str! sb1 "&amp;") s nx b -1 attr? esc-mode cap)
                       (let* ((cp2 (fxand (fxshr er 21) 2097151)) ((sb2 !strbuf) (push-esc-cp! sb1 (fxand er 2097151) attr?)))
-                        (html-decode-esc-into-buf (if (fx= cp2 0) sb2 (push-esc-cp! sb2 cp2 attr?)) s nx b -1 attr? esc-mode cap)))))))))))))
+                        (html-decode-esc-into-buf (if (fx= cp2 0) sb2 (push-esc-cp! sb2 cp2 attr?)) s nx b -1 attr? esc-mode cap))))))))))))
+
+  ;; Serializer output: an affine u8-vec whose last 4 bytes hold the length written so far, so a helper returns one value. A length
+  ;; past cap means the output limit was reached.
+  (def- out-len ((o &u8-vec)) -> i64 (u8-vec-u32-at o (fx- (u8-vec-len o) 4)))
+  (def- out-set ((o !u8-vec) (p i64)) -> !u8-vec (let ((e (fx- (u8-vec-len o) 4))) (u8-vec-set-u32 o e p)))
+
+  ;; Moves the first p bytes of o into a buffer twice as long, at most cap + 64 bytes, with room for need more (p + need <= cap).
+  (def- out-grow ((o !u8-vec) (p i64) (need i64) (cap i64)) -> !u8-vec
+    (let* ((c2 (fx* (u8-vec-len o) 2)) (rq (fx+ p (fx+ need 64))) (top (fx+ cap 64)))
+      (u8-vec-copy (u8-vec-make (cond ((fx> c2 top) top) ((fx> rq c2) rq) (t c2)) 0) 0 o 0 p)))
+
+  ;; Little-endian word of the last bytes x[i..n), at most 7, with zero above them.
+  (def- tail-word ((x str) (i i64) (n i64) (sh i64) (acc i64)) -> i64
+    (cond ((fx>= n 7) (fxshr (bytes-u56-at x (fx- n 7)) (fxshl (fx- (fx+ i 7) n) 3))) ((fx>= i n) acc)
+          (t (tail-word x (fx+ i 1) n (fx+ sh 8) (fxor acc (fxshl (b-at x i) sh))))))
+
+  ;; Little-endian word of the 8 bytes at x[i..), with zero for those past its end n.
+  (defmacro word-at (x i n) `(if (fx<= (fx+ ,i 8) ,n) (bytes-u64-at ,x ,i) (u64 (tail-word ,x ,i ,n 0 0))))
+
+  ;; Appends x[a..b) verbatim at p, 8 or 24 bytes at a time (the last word may run past it, inside the 24 spare bytes at the end of o).
+  (def- out-raw ((o !u8-vec) (p i64) (x str) (a i64) (b i64) (cap i64)) -> !u8-vec
+    (let* ((d (fx- b a)) (q (fx+ p d)) (n (len x)))
+      (cond
+        ((fx<= d 0) (out-set o p))
+        ((fx> q (fx- (u8-vec-len o) 24)) (if (fx> q cap) (out-set o (fx+ cap 1)) (out-raw (out-grow o p d cap) p x a b cap)))
+        ((or (fx<= d 8) (fx> (fx+ a 24) n))
+         (let (((o1 !u8-vec) (u8-vec-set-u64 o p (word-at x a n)))) (if (fx<= d 8) (out-set o1 q) (out-raw o1 (fx+ p 8) x (fx+ a 8) b cap))))
+        (t (let* ((w0 (bytes-u64-at x a)) (w1 (bytes-u64-at x (fx+ a 8))) (w2 (bytes-u64-at x (fx+ a 16)))
+                  ((o1 !u8-vec) (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 o (fx+ p 16) w2) (fx+ p 8) w1) p w0)))
+             (if (fx<= d 24) (out-set o1 q) (out-raw o1 (fx+ p 24) x (fx+ a 24) b cap)))))))
+
+  ;; Packs an ASCII reference of at most 6 bytes as `word | length << 56`.
+  (defmacro ref-pk (w) `(fxor (lit-le ,w) (fxshl ,(len w) 56)))
+
+  ;; Expands to the packed replacement of byte c, which stopped out-esc, where c2 is the byte after it: U+00A0 is the pair C2 A0.
+  (defmacro esc-pk! (c c2)
+    `(case ,c ((38) (ref-pk "&amp;")) ((60) (ref-pk "&lt;")) ((62) (ref-pk "&gt;")) ((34) (ref-pk "&quot;"))
+       (else (if (fx= ,c2 160) (ref-pk "&nbsp;") (fxor 194 (fxshl 1 56))))))
+
+  ;; Zero-byte test of word x: bit 7 of its lowest zero byte is the lowest bit 7 set in the result (the caller masks the rest).
+  (defmacro zero-in! (x) `(let ((zi--x ,x)) (u64-and (u64- zi--x (u64 72340172838076673)) (u64-not zi--x))))
+
+  ;; Finds & < > and C2 in w, with bit 7 of the lowest such byte as the lowest bit 7 set.
+  (defmacro esc-hits! (w)
+    `(let ((eh--w ,w))
+       (u64-or (zero-in! (u64-xor (u64-and eh--w (u64 18302063728033398269)) (u64 4340410370284600380)))
+         (u64-or (zero-in! (u64-xor eh--w (u64 2748926567846913574))) (zero-in! (u64-xor eh--w (u64 14033993530586874562)))))))
+
+  ;; Index of the lowest byte whose bit 7 is set in x, or 8.
+  (defmacro first-hit! (x)
+    `(let ((fh--h (u64-and ,x (u64 9259542123273814144)))) (if (u64= fh--h (u64 0)) 8 (fxshr (i64-ctz fh--h) 3))))
+
+  ;; @opt-hot
+  ;; Appends x[i..e) at p with & < > and U+00A0 (and `"` when attr is 1) replaced by references (13.3 escaping a string), or stores
+  ;; length 0 at the first byte that may need one when attr is 2. A step takes 24 bytes when the first 8 are plain. Whole words are
+  ;; written, so the last may run past the text, inside the 24 spare bytes kept at the end of o.
+  (def- out-esc ((o !u8-vec) (p i64) (x str) (i i64) (e i64) (attr i64) (cap i64)) -> !u8-vec
+    (let* ((d (fx- e i)) (n (len x)) (q (fx+ p d)))
+      (cond
+        ((fx<= d 0) (out-set o p))
+        ((fx> q (fx- (u8-vec-len o) 24)) (if (fx> q cap) (out-set o (fx+ cap 1)) (out-esc (out-grow o p d cap) p x i e attr cap)))
+        (t
+         (let* ((w (word-at x i n)) (h (esc-hits! w))
+                (k0 (first-hit! (if (fx= attr 1) (u64-or h (zero-in! (u64-xor w (u64 2459565876494606882)))) h)))
+                (wide? (and (fx= k0 8) (fx> d 8) (fx<= (fx+ i 24) n) (not (fx= attr 1))))
+                (w1 (if wide? (bytes-u64-at x (fx+ i 8)) (u64 0))) (w2 (if wide? (bytes-u64-at x (fx+ i 16)) (u64 0)))
+                (k1 (if wide? (first-hit! (esc-hits! w1)) 0))
+                (k (cond ((not wide?) k0) ((fx< k1 8) (fx+ k1 8)) (t (fx+ (first-hit! (esc-hits! w2)) 16))))
+                ((o1 !u8-vec) (if wide? (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 o (fx+ p 16) w2) (fx+ p 8) w1) p w) (u8-vec-set-u64 o p w))))
+           (cond
+             ((fx>= k d) (out-set o1 q))
+             ((fx= k (if wide? 24 8)) (out-esc o1 (fx+ p k) x (fx+ i k) e attr cap))
+             ((fx= attr 2) (out-set o1 0))
+             (t (let* ((j (fx+ i k)) (c (byte x j)) (c2 (if (fx< (fx+ j 1) e) (byte x (fx+ j 1)) 0)) (pk (esc-pk! c c2)) (pl (fxshr pk 56)))
+                  (out-esc (u8-vec-set-u56 o1 (fx+ p k) (fxand pk 72057594037927935)) (fx+ (fx+ p k) pl) x
+                    (fx+ j (if (and (fx= c 194) (fx> pl 1)) 2 1)) e attr cap))))))))))

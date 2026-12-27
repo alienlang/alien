@@ -88,7 +88,7 @@
           (if (fx>= hit 0) (values hit ctags names)
             (let ((id (fx+ (tg/tag-unknown-base) (d/strarr-len ctags))))
               (if (fx>= id 2097152) (values -1 ctags names)
-                (values id (d/strarr-push ctags nm) (put names nm id)))))))))
+                (values id (d/strarr-push ctags nm) (map-put names nm id)))))))))
 
   ;; Writes reversed 3-word packed attribute records from xs backwards into m[p-3..], preserving source order.
   (def- local-write-tattrs-rev ((m !i64-vec) (p i64) (xs (list i64))) -> !i64-vec
@@ -143,15 +143,24 @@
                       (w1 (d/attr-pack-span (if fix 0 na) (if fix (len key) nb)))
                       (w2 (d/attr-pack-span (if need-dec 0 va) (if need-dec (len v) vb))))
                  (collect-attrs-rest m q0 q1 s n ps2 nx (cons w2 (cons w1 (cons w0 acc)))
-                   (fx+ cnt 1) lim (if (and (fx< nx n) (fx= (b-at s nx) 62)) seen (put seen key t))))))))))
+                   (fx+ cnt 1) lim (if (and (fx< nx n) (fx= (b-at s nx) 62)) seen (map-put seen key t))))))))))
 
   ;; Finds the end of a value from i in s[i..e): quote q, or whitespace or `>` when q is 0; -1 when a reference, a NUL or e
   ;; comes first.
   (def- plain-val-end ((s str) (i i64) (e i64) (q i64) (lut str)) -> i64
+    (if (or (fx<= q 0) (fx> (fx+ i 8) e)) (plain-val-tail s i e q lut)
+      (let* ((w (bytes-u64-at s i)) (kq (ent/first-hit! (ent/zero-in! (u64-xor w (u64 (if (fx= q 34) 2459565876494606882 2821266740684990247))))))
+             (kr (ent/first-hit! (u64-or (ent/zero-in! w) (ent/zero-in! (u64-xor w (u64 2748926567846913574)))))))
+        (cond ((fx< kq kr) (fx+ i kq)) ((fx< kr 8) -1)
+              (t (let ((j (bytes-find-byte-in s (fx+ i 8) e q)))
+                   (if (or (fx< j 0) (fx>= (bytes-find-byte-in s (fx+ i 8) j 38) 0) (nul-in? s (fx+ i 8) j)) -1 j)))))))
+
+  ;; plain-val-end one byte at a time, for unquoted values and the last bytes before e.
+  (def- plain-val-tail ((s str) (i i64) (e i64) (q i64) (lut str)) -> i64
     (if (fx>= i e) -1
-      (let ((c (byte s i)))
+      (let ((c (b-at s i)))
         (cond ((if (fx= q 0) (fx= (fxand (byte lut c) 8) 8) (fx= c q)) i) ((or (fx= c 38) (fx= c 0)) -1)
-              (t (plain-val-end s (fx+ i 1) e q lut))))))
+              (t (plain-val-tail s (fx+ i 1) e q lut))))))
 
   ;; Stores the result of plain-attrs: count, next offset and end kind.
   (def- plain-done ((m !i64-vec) (cnt i64) (nx i64) (kind i64)) -> !i64-vec
@@ -390,7 +399,9 @@
                  (step s n (deliver-tok (d/set-reg m1 tstate 0) ps1 (d/tt end) last 0 0 0) ps1 ctags names nx raw?))))))
         ((fx= (b-at s pos) 60)
          (let* ((p0 (fx+ pos 1)) (c1 (if (fx< p0 n) (b-at s p0) -1)) (end? (fx= c1 47)) (p1 (if end? (fx+ pos 2) p0))
-                (fb (fast-tag-end s p1 n)) (fid (if (fx> fb 0) (tg/html-tag-id-i64 s p1 fb) 0)))
+                ;; The end tag of the current node with nothing after its name needs no name lookup.
+                (enx (if end? (tg/html-end-tag-at s p1 n (d/nd-tag m (d/stack-top m))) -1)) (fb (if (fx> enx 0) (fx- enx 1) (fast-tag-end s p1 n)))
+                (fid (cond ((fx> enx 0) (d/nd-tag m (d/stack-top m))) ((fx> fb 0) (tg/html-tag-id-i64 s p1 fb)) (t 0))))
            (if (and end? (fx> fid 0) (fx= (b-at s fb) 62)) (step s n (deliver-tag m ps (d/tt end) fid 0) ps ctags names (fx+ fb 1) raw?)
              (let* ((slow? (or end? (fx<= fid 0)))
                     (cdata? (and slow? (fx= c1 33) (fx> (d/reg m sp) 0) (fx> (d/nd-ns m (adjusted-node m)) 0))))
@@ -934,7 +945,7 @@
            (strs (if (fx> plen 8) (d/strarr-push (strs0) (bytes-from-tvec (u8-vec-set-u32 pool 0 plen) 0 plen)) (strs0)))
            ((m0 !i64-vec) (d/fp-fill-neg1 m heap end-cl))
            ((m1 !i64-vec) (d/set-reg (d/set-reg (d/set-reg (d/set-reg m0 heap heap) nodes nodes) mode mode) sp sp))
-           ((m2 !i64-vec) (d/set-reg (d/set-reg (d/set-reg m1 fsok (fxand flags 1)) quirks 0) tstate 0))
+           ((m2 !i64-vec) (d/set-reg (d/set-reg m1 fsok (fxand flags 1)) tstate 0))
            ((m3 !i64-vec) (d/set-reg (d/set-reg (d/set-reg (d/set-reg (d/set-reg (d/set-reg (d/set-reg m2 last 0) redo 0) foster 0) skiplf 0) ra -1) ptt-head -1) ptt-tail -1))
            ((m4 !i64-vec) (d/fp-rebuild-afl (d/fp-reset-tree (d/set-reg (d/set-reg m3 tacnt 0) frag 0) docid docid)
                                             (tg/html-fast-cat-table) 0 sp 0)))
@@ -1048,8 +1059,8 @@
                ((mf0 !i64-vec) (if (fx> cn 0) (i64-vec-set m (fx+ cur 1) (fxor (fxand (fp-get m (fx+ cur 1)) -67108864) cn)) m))
                ((mf1 !i64-vec) (fp-flush-stack-nch mf0 docid (fx- (fxand st 65535) 1)))
                (strs (if (fx> plen 8) (d/strarr-push (strs0) (fp-freeze-pool pool plen)) (strs0)))
-               ((m1 !i64-vec) (d/set-reg (d/set-reg (d/set-reg mf1 heap heap) nodes nodes) quirks 0)) (ord-ro ord))
-          (res/Ok (make-htmldoc s m1 strs (d/strarr-empty) (make-map) docid nil 0 ord-ro ok (d/fp-build-tidx ord-ro ok))))
+               ((m1 !i64-vec) (d/set-reg (d/set-reg mf1 heap heap) nodes nodes)) (q (d/reg m1 quirks)) (ord-ro ord))
+          (res/Ok (make-htmldoc s m1 strs (d/strarr-empty) (make-map) docid nil q ord-ro ok (d/fp-build-tidx ord-ro ok))))
         (fp-bail s m pool pos heap nodes st))))
 
   ;; Decodes the attribute value that made fp-attrs-clean stop (its record starts at blk + 3 * tmp1) into the entity pool at p0.
@@ -1363,19 +1374,28 @@
   (def- strs0 () -> d/StrArr
     (d/strarr-push (d/strarr-push (d/strarr-empty) (cat (bytes-byte 239) (cat (bytes-byte 191) (bytes-byte 189)))) (make-fffd-chunk)))
 
+  ;; True when s starts with an html start tag that ends within 256 bytes and is followed, after whitespace, by `<head`.
+  (def- html-head-start? ((s str) (n i64)) -> bool
+    (and (fx= (bytes-u32-at s 1) (fp-lit "html"))
+         (let ((k (bytes-find-byte-in s 5 (if (fx< n 261) n 261) 62)))
+           (and (fx> k 0) (string-eq-at s (tok/skip-ws-l s (fx+ k 1) (if (fx< (fx+ k 65) n) (fx+ k 65) n) (tok/class-lut)) "<head")))))
+
   ;; Compact fast-path launcher: allocates small pool/ord BEFORE arena m so m stays young in the nursery.
   (def- html-parse-opts-fast ((s str) (n i64) (ld i64) (ln i64) (la i64)) -> (res/Result HtmlDoc str)
-    (let* ((est0 (tok/tok-arena-estimate s ln 9))
+    (let* ((html? (if (fx= (byte s 1) 33) 0 1))
+           ;; Quirks documents stop the fast path more often, so their arena is sized for the standard one.
+           (est0 (tok/tok-arena-estimate s ln (if (fx= html? 0) 9 18)))
            (est (fx+ est0 (fxshr est0 7)))
-           (oest (let ((e (fx* (fx+ (fx/ est 18) 64) 3))) (if (fx< e 768) 768 e)))
+           (oest (let ((e (fx* (fx+ (fx/ est (if (fx= html? 0) 18 36)) 64) 3))) (if (fx< e 768) 768 e)))
            (pest (let ((p (fx+ (fx/ n 5) 4096))) (if (fx> p 2097152) 2097152 p)))
            ((pool !u8-vec) (u8-vec-set-u32 (u8-vec-make pest 0) 0 8))
            ((ord !i64-vec) (i64-vec-make oest 0))
            ((m !i64-vec) (d/mem-new est ld ln la (heap-cap)))
            ((m1 !i64-vec) (d/node-new m 0 0 0)) (docid (d/reg m1 tmp0))
            (plim (fxor (fxshl (if (fx> la 7) 7 la) 38) (fxor (fxshl (if (fx> ld 65535) 65535 ld) 21) (if (fx> ln 2097151) 2097151 ln))))
-           ((m2 !i64-vec) (d/set-reg (d/set-reg m1 doc docid) ptt-head plim))
-           (st0 (fxor (fxshl 1 24) (if (and (fx= ld 512) (fx= ln 2000000) (fx>= la 7)) 0 9007199254740992)))
+           ((m2 !i64-vec) (d/set-reg (d/set-reg (d/set-reg m1 doc docid) ptt-head plim) quirks html?))
+           ;; Without a DOCTYPE the parse starts in quirks mode at the html start tag (insertion mode 1, before html).
+           (st0 (fxor (fxor (fxshl 1 24) (fxshl html? 16)) (if (and (fx= ld 512) (fx= ln 2000000) (fx>= la 7)) 0 9007199254740992)))
            (heap0 (d/reg m2 heap)))
       (fp-loop s m2 pool ord 0 heap0 docid 0 0 1 0 st0)))
 
@@ -1403,7 +1423,7 @@
   (def- html-parse-opts ((src str) (lim HtmlLimits)) -> (res/Result HtmlDoc str)
     (if (fx> (len src) (htmllimits-bytes lim)) (res/Err "html5: input exceeds max-bytes")
       (let* ((s (tok/tok-normalize src)) (n (len s)) (ld (htmllimits-depth lim)) (ln (htmllimits-nodes lim)) (la (htmllimits-attrs lim))
-             (fast? (and (fx>= n 15) (fx< n 33554000) (fx= (byte s 0) 60) (fx= (byte s 1) 33) (fx>= ln 8) (fx>= ld 4) (fx< (bytes-find-byte s 0 0) 0))))
+             (fast? (and (fx>= n 15) (fx< n 33554000) (fx= (byte s 0) 60) (or (fx= (byte s 1) 33) (html-head-start? s n)) (fx>= ln 8) (fx>= ld 4) (fx< (bytes-find-byte s 0 0) 0))))
         (if fast? (html-parse-opts-fast s n ld ln la) (html-parse-std-go s n ld ln la (tok/tok-arena-estimate s ln 18))))))
 
   ;; Parses a complete document under the default limits.
@@ -1608,7 +1628,11 @@
 
   ;; Returns every element of the document or fragment in document order.
   (def- html-elements ((doc HtmlDoc)) -> (list i64)
-    (let* ((m (htmldoc-mem doc)) (r (htmldoc-root doc))) (walk-collect m r (d/nd-get m r first) t nil)))
+    (order-ids (htmldoc-order doc) (fx- (htmldoc-order-len doc) 3) nil))
+
+  ;; Conses the node ids of the element order triples from ord[k] down to the first onto acc.
+  (def- order-ids ((ord i64-vec) (k i64) (acc (list i64))) -> (list i64)
+    (if (fx< k 0) acc (order-ids ord (fx- k 3) (cons (fxshr (fxand (i64-vec-ref ord k) 1152921504606846975) 20) acc))))
 
   ;; Returns the first element child of the document (the html element), or -1.
   (def- html-root-element ((doc HtmlDoc)) -> i64
@@ -1727,144 +1751,132 @@
     (let* ((n (len x)) (e1 (if (fx< e 0) 0 e)) (e0 (if (fx> e1 n) n e1)) (i0 (if (fx< i 0) 0 i)))
       (esc-end-in x i0 e0 cls)))
 
-  ;; Appends x[a..b) into sb without exceeding cap + 1 bytes so oversized nodes fail fast without large allocations.
-  (def- push-slice-cap ((sb !strbuf) (x str) (a i64) (b i64) (cap i64)) -> !strbuf
-    (let ((cur (strbuf-len sb)) (n (fx- b a)))
-      (cond
-        ((or (fx<= n 0) (fx> cur cap)) sb)
-        ((fx> n (fx- cap cur)) (strbuf-push-slice! sb x a (fx+ a (fx+ (fx- cap cur) 1))))
-        (t (strbuf-push-slice! sb x a b)))))
+  ;; Resolves string source src of doc: the document source when negative, else an entry of the string table.
+  (def- src-str ((doc HtmlDoc) (src i64)) -> str (if (fx< src 0) (htmldoc-src doc) (d/strarr-ref (htmldoc-strs doc) src)))
 
-  ;; Appends literal string s into sb without exceeding cap + 1 bytes.
-  (def- push-str-cap ((sb !strbuf) (s str) (cap i64)) -> !strbuf
-    (if (fx<= (fx+ (strbuf-len sb) (len s)) cap) (strbuf-push-str! sb s) (push-slice-cap sb s 0 (len s) cap)))
+  ;; Appends the c attribute records at r of an element in namespace ns, restoring the case of foreign attribute names.
+  (def- out-attrs-each ((o !u8-vec) (p i64) (doc HtmlDoc) (m i64-vec) (r i64) (c i64) (ns i64) (cap i64)) -> !u8-vec
+    (if (or (fx<= c 0) (fx> p cap)) (ent/out-set o p)
+      (let* ((x0 (src-str doc (d/attr-nsrc m r))) (na0 (d/attr-na m r)) (nb0 (d/attr-nb m r))
+             (tb (if (fx= ns 1) (tg/html-svg-attr-cases) "definitionURL"))
+             (at (cond ((fx= ns 0) -1) ((fx= ns 1) (tg/html-case-at tb x0 na0 nb0)) ((and (fx= (fx- nb0 na0) 13) (string-eq-at x0 na0 "definitionurl")) 0) (t -1)))
+             (x (if (fx< at 0) x0 tb)) (na (if (fx< at 0) na0 at)) (nb (fx+ na (fx- nb0 na0))) (q (fx+ p (fx+ (fx- nb na) 1))))
+        (cond
+          ((fx> q cap) (ent/out-set o (fx+ cap 1)))
+          ((fx> q (fx- (u8-vec-len o) 24)) (out-attrs-each (ent/out-grow o p (fx- nb na) cap) p doc m r c ns cap))
+          (t (let* (((o0 !u8-vec) (u8-vec-set o p 32))
+                    ((o1 !u8-vec) (u8-vec-set-u16 (if (fx<= (fx- nb na) 8) (u8-vec-set-u64 o0 (fx+ p 1) (ent/word-at x na (len x))) (ent/out-raw o0 (fx+ p 1) x na nb cap)) q 8765))
+                    (vx (src-str doc (d/attr-vsrc m r))) (va (d/attr-va m r)) (d (fx- (d/attr-vb m r) va)) (w (ent/word-at vx va (len vx)))
+                    ;; A plain value of at most 8 bytes is copied right here.
+                    (tiny? (and (fx<= d 8) (fx>= (ent/first-hit! (u64-or (ent/esc-hits! w) (ent/zero-in! (u64-xor w (u64 2459565876494606882))))) d)))
+                    ((o2 !u8-vec) (if tiny? (u8-vec-set-u64 o1 (fx+ q 2) w) (ent/out-esc o1 (fx+ q 2) vx va (fx+ va d) 1 cap)))
+                    (p2 (if tiny? (fx+ (fx+ q 2) d) (ent/out-len o2))))
+               (if (fx> p2 cap) (ent/out-set o2 p2) (out-attrs-each (u8-vec-set o2 p2 34) (fx+ p2 1) doc m (fx+ r 3) (fx- c 1) ns cap))))))))
 
-  ;; Appends one byte c into sb unless sb has already passed cap.
-  (def- push-byte-cap ((sb !strbuf) (c i64) (cap i64)) -> !strbuf
-    (if (fx> (strbuf-len sb) cap) sb (strbuf-push-byte! sb c)))
+  ;; Offset just past the closing quote of the last of the c attribute records at r when the source already spells all of them the
+  ;; way the serializer does (`name="value"` from the source, one space apart), else -1. e is that offset for the record before r.
+  (def- attrs-end ((m i64-vec) (s str) (r i64) (c i64) (e i64)) -> i64
+    (if (fx<= c 0) e
+      (let* ((w1 (fp-get m (fx+ r 1))) (w2 (fp-get m (fx+ r 2))) (nb (fxshr w1 28)) (vb (fxshr w2 28)))
+        (if (and (fx< (i64-vec-ref m r) 0) (fx= (fxand w2 268435455) (fx+ nb 2)) (fx= (bytes-u16-at s nb) 8765)
+                 (or (fx< e 0) (and (fx= (fxand w1 268435455) (fx+ e 1)) (fx= (byte s e) 32))))
+          (attrs-end m s (fx+ r 3) (fx- c 1) (fx+ vb 1)) -1))))
 
-  ;; Appends x[i..e) escaped for text (cls 1) or a double-quoted attribute value (cls 2) (13.3 escaping a string),
-  ;; stopping as soon as the builder passes cap bytes (callers then report the output limit).
-  (def- push-escaped ((sb !strbuf) (x str) (i i64) (e i64) (cls i64) (cap i64)) -> !strbuf
-    (if (or (fx>= i e) (fx> (strbuf-len sb) cap)) sb
-      (let* ((j (esc-end-in x i e cls))
-             ((sb1 !strbuf) (if (fx> j i) (push-slice-cap sb x i j cap) sb)))
-        (if (or (fx>= j e) (fx> (strbuf-len sb1) cap)) sb1
-          (let ((c (byte x j)))
-            (cond
-              ((fx= c 38) (push-escaped (push-str-cap sb1 "&amp;" cap) x (fx+ j 1) e cls cap))
-              ((fx= c 60) (push-escaped (push-str-cap sb1 "&lt;" cap) x (fx+ j 1) e cls cap))
-              ((fx= c 62) (push-escaped (push-str-cap sb1 "&gt;" cap) x (fx+ j 1) e cls cap))
-              ((fx= c 34) (push-escaped (push-str-cap sb1 "&quot;" cap) x (fx+ j 1) e cls cap))
-              ((and (fx< (fx+ j 1) e) (fx= (byte x (fx+ j 1)) 160)) (push-escaped (push-str-cap sb1 "&nbsp;" cap) x (fx+ j 2) e cls cap))
-              (t (push-escaped (push-byte-cap sb1 c cap) x (fx+ j 1) e cls cap))))))))
+  ;; Appends the c > 0 attribute records at r: as one source slice when attrs-end allows it and nothing in it needs escaping.
+  (def- out-attrs ((o !u8-vec) (p i64) (doc HtmlDoc) (m i64-vec) (r i64) (c i64) (ns i64) (cap i64)) -> !u8-vec
+    (let* ((s (htmldoc-src doc)) (e (if (and (fx= ns 0) (fx<= p cap)) (attrs-end m s r c -1) -1)))
+      (if (fx< e 0) (out-attrs-each o p doc m r c ns cap)
+        (let* (((o1 !u8-vec) (ent/out-esc (u8-vec-set o p 32) (fx+ p 1) s (fxand (fp-get m (fx+ r 1)) 268435455) e 2 cap)))
+          (if (fx> (ent/out-len o1) 0) o1 (out-attrs-each o1 p doc m r c ns cap))))))
 
-  ;; Appends a string reference escaped with class cls under byte cap.
-  (def- push-ref-esc ((sb !strbuf) (s str) (st d/StrArr) (src i64) (a i64) (b i64) (cls i64) (cap i64)) -> !strbuf
-    (if (fx< src 0) (push-escaped sb s a b cls cap) (push-escaped sb (d/strarr-ref st src) a b cls cap)))
+  ;; Appends the comment x[a..b); needs 8 bytes of room.
+  (def- out-comment ((o !u8-vec) (p i64) (x str) (a i64) (b i64) (cap i64)) -> !u8-vec
+    (let* (((o1 !u8-vec) (ent/out-raw (u8-vec-set-u32 o p (fp-lit "<!--")) (fx+ p 4) x a b cap)) (p1 (ent/out-len o1)))
+      (if (fx> p1 cap) o1 (ent/out-set (u8-vec-set-u32 o1 p1 (fp-lit "-->")) (fx+ p1 3)))))
 
-  ;; Appends a string reference verbatim under byte cap.
-  (def- push-ref ((sb !strbuf) (s str) (st d/StrArr) (src i64) (a i64) (b i64) (cap i64)) -> !strbuf
+  ;; Serializer facts of node word w: name length (bits 0..3), void (16) and raw text (32) for a known HTML element, else 0.
+  (defmacro ser-facts! (w)
+    `(let ((sf--t (fxand (fxshr ,w 10) 2097151)))
+       (if (and (fx= (fxand ,w 63) 1) (fx< sf--t (tg/tag-count))) (byte (tg/html-ser-facts) sf--t) 0)))
+
+  ;; Appends the text pieces from piece on, verbatim when raw? holds, else escaped.
+  (def- out-pieces ((o !u8-vec) (p i64) (doc HtmlDoc) (m i64-vec) (piece i64) (raw? bool) (cap i64)) -> !u8-vec
+    (if (or (fx< piece 0) (fx> p cap)) (ent/out-set o p)
+      (let* ((x (src-str doc (d/mr m piece))) (a (d/mr m (fx+ piece 1))) (b (d/mr m (fx+ piece 2)))
+             ((o1 !u8-vec) (if raw? (ent/out-raw o p x a b cap) (ent/out-esc o p x a b 0 cap))) (p1 (ent/out-len o1)))
+        (out-pieces o1 p1 doc m (d/mr m (fx+ piece 3)) raw? cap))))
+
+  ;; Appends `<name` of element n (or `</name>` when close? holds) when its name is not in the short-name table; needs 10 bytes of room.
+  (def- out-name ((o !u8-vec) (p i64) (doc HtmlDoc) (m i64-vec) (n i64) (close? bool) (cap i64)) -> !u8-vec
+    (let* ((nm (elem-name doc m n)) (ln (len nm)) (q (fx+ p (if close? 2 1))) ((o0 !u8-vec) (u8-vec-set-u16 o p (if close? 12092 60)))
+           ((o1 !u8-vec) (if (fx<= ln 8) (u8-vec-set-u64 o0 q (ent/word-at nm 0 ln)) (ent/out-raw o0 q nm 0 ln cap))) (p1 (if (fx<= ln 8) (fx+ q ln) (ent/out-len o1))))
+      (if (or (fx> p1 cap) (not close?)) (ent/out-set o1 p1) (ent/out-set (u8-vec-set o1 p1 62) (fx+ p1 1)))))
+
+  ;; Appends node n of kind k that is neither an element nor one slice of text or comment: text pieces, a comment made by the standard
+  ;; path, or a DOCTYPE; needs 14 bytes of room.
+  (def- out-other ((o !u8-vec) (p i64) (doc HtmlDoc) (m i64-vec) (n i64) (k i64) (cap i64)) -> !u8-vec
     (cond
-      ((fx>= a b) sb)
-      ((fx< src 0) (push-slice-cap sb s a b cap))
-      (t (push-slice-cap sb (d/strarr-ref st src) a b cap))))
-
-  ;; Appends text pieces from p, escaped unless raw? holds, stopping past cap.
-  (def- push-text ((sb !strbuf) (m i64-vec) (s str) (st d/StrArr) (p i64) (raw? bool) (cap i64)) -> !strbuf
-    (if (or (fx< p 0) (fx> (strbuf-len sb) cap)) sb
-      (let ((src (d/mr m p)) (a (d/mr m (fx+ p 1))) (b (d/mr m (fx+ p 2))) (nx (d/mr m (fx+ p 3))))
-        (push-text (if raw? (push-ref sb s st src a b cap) (push-ref-esc sb s st src a b 1 cap)) m s st nx raw? cap))))
+      ((fx= k 2) (let ((pw (d/mr m (d/nd-get m n parent)))) (out-pieces o p doc m (d/nd-get m n x) (fx= (fxand (ser-facts! pw) 32) 32) cap)))
+      ((fx>= k 3)
+       (let ((x (src-str doc (d/nd-get m n x))) (a (d/nd-get m n y)) (b (d/nd-get m n z)))
+         (if (fx= k 3) (out-comment o p x a b cap)
+           (let* (((o1 !u8-vec) (ent/out-raw (u8-vec-set-u32 (u8-vec-set-u56 o p (fp-lit "<!DOCTY")) (fx+ p 7) (fp-lit "PE ")) (fx+ p 10) x a b cap)) (p1 (ent/out-len o1)))
+             (if (fx> p1 cap) o1 (ent/out-set (u8-vec-set o1 p1 62) (fx+ p1 1)))))))
+      (t (ent/out-set o p))))
 
   ;; Returns the serialized name of an element (SVG names regain their camel case).
   (def- elem-name ((doc HtmlDoc) (m i64-vec) (e i64)) -> str
     (let ((nm (tag-name-of doc (d/nd-tag m e))))
       (if (fx= (d/nd-ns m e) 1) (tg/html-svg-tag-case nm) nm)))
 
-  ;; Appends the attributes of element e (c 3-word records at r), restoring foreign attribute case, stopping past cap.
-  (def- push-attrs ((sb !strbuf) (doc HtmlDoc) (m i64-vec) (r i64) (c i64) (ns i64) (cap i64)) -> !strbuf
-    (if (or (fx<= c 0) (fx> (strbuf-len sb) cap)) sb
-      (let* ((s (htmldoc-src doc)) (st (htmldoc-strs doc))
-             (nsrc (d/attr-nsrc m r)) (na (d/attr-na m r)) (nb (d/attr-nb m r))
-             ((sb1 !strbuf) (push-byte-cap sb 32 cap))
-             ((sb2 !strbuf) (if (fx= ns 0) (push-ref sb1 s st nsrc na nb cap)
-                              (push-str-cap sb1 (tg/html-foreign-attr-case (d/ref-str-p (d/make-parsesrc s st) nsrc na nb) (fx= ns 1)) cap)))
-             ((sb3 !strbuf) (push-ref-esc (push-str-cap sb2 "=\"" cap) s st (d/attr-vsrc m r) (d/attr-va m r)
-                              (d/attr-vb m r) 2 cap)))
-        (push-attrs (push-byte-cap sb3 34 cap) doc m (fx+ r 3) (fx- c 1) ns cap))))
+  ;; Moves ser-loop on from a node whose output is complete: to its next sibling, else to the end tag of its parent.
+  (defmacro ser-next! (o p) `(if last? (ent/out-set ,o ,p) (ser-loop ,o ,p doc m s stop inner? to cap end?)))
 
-  ;; True when element e is an HTML void element (no end tag, no children serialized).
-  (def- void-elem? ((m i64-vec) (e i64)) -> bool
-    (and (d/html-elem? m e) (fx= (fxand (tg/html-tag-props-i64 (d/nd-tag m e)) (tg/pbit void)) (tg/pbit void))))
-
-  ;; True when text under parent p is serialized raw (HTML style, script, xmp, iframe, noembed, noframes, plaintext).
-  (def- raw-parent? ((m i64-vec) (p i64)) -> bool
-    (and (fx>= p 0) (d/html-elem? m p) (fx= (fxand (tg/html-tag-props-i64 (d/nd-tag m p)) (tg/pbit rawser)) (tg/pbit rawser))))
-
-  ;; Appends the opening part of node n: a start tag, escaped or raw text, a comment or a DOCTYPE, bounded by cap.
-  (def- emit-open ((sb !strbuf) (doc HtmlDoc) (m i64-vec) (n i64) (cap i64)) -> !strbuf
-    (if (fx> (strbuf-len sb) cap) sb
-      (let ((k (d/nd-kind m n)) (s (htmldoc-src doc)) (st (htmldoc-strs doc)))
-        (cond
-          ((fx= k 1)
-           (let (((sb1 !strbuf) (push-str-cap (push-byte-cap sb 60 cap) (elem-name doc m n) cap)))
-             (push-byte-cap (push-attrs sb1 doc m (d/nd-get m n y) (d/nd-get m n x) (d/nd-ns m n) cap) 62 cap)))
-          ((fx= k 2)
-           (let ((raw? (raw-parent? m (d/nd-get m n parent))))
-             (if (fx= (fxand (d/mr m n) 64) 64)
-               (if raw? (push-ref sb s st (d/text1-src m n) (d/text1-a m n) (d/text1-b m n) cap)
-                 (push-ref-esc sb s st (d/text1-src m n) (d/text1-a m n) (d/text1-b m n) 1 cap))
-               (push-text sb m s st (d/nd-get m n x) raw? cap))))
-          ((fx= k 3)
-           (if (fx= (fxand (at m n) 64) 64)
-             (push-str-cap (push-slice-cap (push-str-cap sb "<!--" cap) s (d/text1-a m n) (d/text1-b m n) cap) "-->" cap)
-             (push-str-cap (push-ref (push-str-cap sb "<!--" cap) s st (d/nd-get m n x) (d/nd-get m n y) (d/nd-get m n z) cap) "-->" cap)))
-          ((fx= k 4) (push-byte-cap (push-ref (push-str-cap sb "<!DOCTYPE " cap) s st (d/nd-get m n x) (d/nd-get m n y) (d/nd-get m n z) cap) 62 cap))
-          (t sb)))))
-
-  ;; Appends the end tag of element n (none for void elements and non-elements), bounded by cap.
-  (def- emit-close ((sb !strbuf) (doc HtmlDoc) (m i64-vec) (n i64) (cap i64)) -> !strbuf
-    (if (and (fx= (d/nd-kind m n) 1) (not (void-elem? m n)) (fx<= (strbuf-len sb) cap))
-      (push-byte-cap (push-str-cap (push-str-cap sb "</" cap) (elem-name doc m n) cap) 62 cap)
-      sb))
-
-  ;; Serializes the subtree walk from cur (inside stop) iteratively in one self-tail-recursive loop, failing once the
-  ;; output passes cap bytes; up? selects ascending to close parents and advance to the next sibling.
-  (def- ser-walk ((sb !strbuf) (doc HtmlDoc) (m i64-vec) (stop i64) (cur i64) (cap i64) (up? bool)) -> !strbuf
+  ;; @opt-hot
+  ;; Serializes from node cur in document order in one self-tail-recursive loop, ending once node stop is done: before its end tag
+  ;; when inner? holds, else after it. up? selects the end tag of cur, whose children are written. A known HTML name of at most 7
+  ;; bytes comes with its `>` from the close-tag table in one word.
+  (def- ser-loop ((o !u8-vec) (p i64) (doc HtmlDoc) (m i64-vec) (s str) (stop i64) (inner? bool) (cur i64) (cap i64) (up? bool)) -> !u8-vec
     (cond
-      ((or (fx< cur 0) (fx> (strbuf-len sb) cap)) sb)
-      (up?
-       (let ((nx (d/nd-get m cur next)))
-         (if (fx>= nx 0)
-           (ser-walk sb doc m stop nx cap nil)
-           (let ((p (d/nd-get m cur parent)))
-             (if (or (fx< p 0) (fx= p stop)) sb (ser-walk (emit-close sb doc m p cap) doc m stop p cap t))))))
-      (t (let* ((k (d/nd-kind m cur)) ((sb1 !strbuf) (emit-open sb doc m cur cap))
-                (f (if (fx<= k 1) (d/nd-get m cur first) -1)))
-           (if (and (fx>= f 0) (fx= k 1) (not (void-elem? m cur)))
-             (ser-walk sb1 doc m stop f cap nil)
-             (ser-walk (emit-close sb1 doc m cur cap) doc m stop cur cap t))))))
+      ((or (fx> p cap) (and inner? (fx= cur stop))) (ent/out-set o p))
+      ((fx> p (fx- (u8-vec-len o) 32)) (ser-loop (ent/out-grow o p 0 cap) p doc m s stop inner? cur cap up?))
+      (t
+       (let* ((w (fp-get m cur)) (nx (fp-get m (fx+ cur 3))) (pr (fx- (fxand (fp-get m (fx+ cur 2)) 67108863) 1)) (end? (fx>= nx 576460752303423488))
+              (to (if end? pr nx)) (last? (or (fx= cur stop) (fx< to 0))))
+         (if (and (not up?) (fx= (fxand w 78) 66))
+           ;; Text or a comment that is one slice, the common leaves: up to 8 plain bytes of text are copied right here.
+           (let* ((x (if (or (fx= (fxand w 72057591890444416) 0) (fx= (fxand w 1) 1)) s (src-str doc (d/text1-src m cur)))) (ab (fp-get m (fx+ cur 1)))
+                  (a (fxand ab 268435455)) (b (fxshr ab 28)) (d (fx- b a)) (cm? (fx= (fxand w 1) 1))
+                  (raw? (and (not cm?) (let ((pw (fp-get m pr))) (fx= (fxand (ser-facts! pw) 32) 32)))))
+             (if (and (fx<= d 8) (fx<= (fx+ a 8) (len x)) (not cm?) (not raw?) (fx>= (ent/first-hit! (ent/esc-hits! (bytes-u64-at x a))) d))
+               (ser-next! (u8-vec-set-u64 o p (bytes-u64-at x a)) (fx+ p d))
+               (let* (((o1 !u8-vec) (cond (cm? (out-comment o p x a b cap)) (raw? (ent/out-raw o p x a b cap)) (t (ent/out-esc o p x a b 0 cap)))) (p1 (ent/out-len o1)))
+                 (ser-next! o1 p1))))
+           (let* ((sf (ser-facts! w)) (ln (fxand sf 15)) (short? (and (fx> ln 0) (fx<= ln 7)))
+                  (nw (if short? (bytes-u64-at (tg/html-close-u64-table) (fxshl (fxand (fxshr w 10) 2097151) 3)) (u64 0))))
+             (cond
+               ((and up? short?) (ser-next! (u8-vec-set-u64 (u8-vec-set-u16 o p 12092) (fx+ p 2) nw) (fx+ p (fx+ ln 3))))
+               ((or up? (not (fx= (fxand w 15) 1)))
+                (let* (((o1 !u8-vec) (if up? (out-name o p doc m cur t cap) (out-other o p doc m cur (fxand w 15) cap))) (p1 (ent/out-len o1))) (ser-next! o1 p1)))
+               (t
+                (let* (((o1 !u8-vec) (if short? (u8-vec-set-u64 (u8-vec-set o p 60) (fx+ p 1) nw) (out-name o p doc m cur nil cap)))
+                       (p1 (if short? (fx+ (fx+ p 1) ln) (ent/out-len o1))) (xy (fp-get m (fx+ cur 5))) (c (fx- (fxand xy 67108863) 1))
+                       ((o2 !u8-vec) (if (fx> c 0) (out-attrs o1 p1 doc m (fx- (fxshr xy 26) 1) c (fxand (fxshr w 4) 3) cap) o1))
+                       (p2 (if (fx> c 0) (ent/out-len o2) p1)) (f (fp-get m (fx+ cur 4))))
+                  (cond ((fx> p2 cap) (ent/out-set o2 p2))
+                        ((fx= (fxand sf 16) 16) (ser-next! (u8-vec-set o2 p2 62) (fx+ p2 1)))
+                        ((fx< f 576460752303423488) (ser-loop (u8-vec-set o2 p2 62) (fx+ p2 1) doc m s stop inner? f cap nil))
+                        (t (ser-loop (u8-vec-set o2 p2 62) (fx+ p2 1) doc m s stop inner? cur cap t))))))))))))
 
   ;; Serializes the children of node (or the node itself when outer? holds) under an output byte cap.
   (def- serialize-node ((doc HtmlDoc) (node i64) (outer? bool) (cap i64)) -> (res/Result str str)
     (if (not (html-node? doc node)) (res/Err "html5: invalid node handle")
-      (let* ((m (htmldoc-mem doc))
-             (init-cap (if (fx= node (htmldoc-root doc))
-                         (let ((est (fx+ (len (htmldoc-src doc)) 256)))
-                           (cond ((fx< est cap) (if (fx< est 1024) 1024 est)) ((fx< cap 67108848) (fx+ cap 16)) (t 67108864)))
-                         1024))
-             ((sb !strbuf) (strbuf-new init-cap))
-             ((sb2 !strbuf) (cond (outer? (ser-outer sb doc m node cap))
-                                  ((fx<= (d/nd-kind m node) 1) (ser-walk sb doc m node (d/nd-get m node first) cap nil))
-                                  (t sb))))
-        (if (fx> (strbuf-len sb2) cap) (res/Err "html5: output exceeds max-output bytes") (res/Ok (strbuf-to-str sb2))))))
-
-  ;; Serializes node itself and its subtree.
-  (def- ser-outer ((sb !strbuf) (doc HtmlDoc) (m i64-vec) (node i64) (cap i64)) -> !strbuf
-    (let* ((k (d/nd-kind m node)) ((sb1 !strbuf) (emit-open sb doc m node cap))
-           (f (if (fx<= k 1) (d/nd-get m node first) -1))
-           ((sb2 !strbuf) (if (and (fx>= f 0) (fx= k 1) (not (void-elem? m node))) (ser-walk sb1 doc m node f cap nil) sb1)))
-      (emit-close sb2 doc m node cap)))
+      (let* ((m (htmldoc-mem doc)) (k (d/nd-kind m node)) (inner? (not outer?))
+             (from (cond (outer? (if (fx= k 0) -1 node)) ((fx<= k 1) (d/nd-get m node first)) (t -1)))
+             (est (if (fx= node (htmldoc-root doc)) (fx+ (len (htmldoc-src doc)) 1024) 1024))
+             ((o !u8-vec) (u8-vec-make (fx+ (if (fx< est cap) est cap) 64) 0))
+             ((o1 !u8-vec) (if (fx< from 0) (ent/out-set o 0) (ser-loop o 0 doc m (htmldoc-src doc) node inner? from cap nil))) (n (ent/out-len o1)))
+        (if (fx> n cap) (res/Err "html5: output exceeds max-output bytes") (res/Ok (bytes-from-tvec o1 0 n))))))
 
   ;; Serializes a document (or fragment) with the output limit of lim (13.3).
   (def- html-serialize-opts ((doc HtmlDoc) (lim HtmlLimits)) -> (res/Result str str) (serialize-node doc (htmldoc-root doc) nil (htmllimits-output lim)))
