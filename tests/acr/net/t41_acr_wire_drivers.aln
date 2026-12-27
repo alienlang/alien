@@ -1996,6 +1996,12 @@
          (lfd (car lp)))
     (cons (cdr lp) (spawn (lambda () (mock-pg-accept lfd auth-mode)) nil))))
 
+;; Concatenate the MD5 hex digests of "a" repeated n, n+1, ... hi times.
+(def- md5-run ((n i64) (hi i64) (acc (list str))) -> str
+  (if (fx> n hi)
+    (bytes-concat (reverse acc))
+    (md5-run (fx+ n 1) hi (cons (pg/pg-md5-hex (repeat-str "a" n nil)) acc))))
+
 ;; Run all PostgreSQL MD5, wire codec, malformed-input, and live mock server tests.
 (def- test-postgres () -> bool (!io !actors)
   ;; 3a. RFC 1321 MD5 test vectors
@@ -2004,6 +2010,12 @@
   (check "md5 abc" (equal (pg/pg-md5-hex "abc") "900150983cd24fb0d6963f7d28e17f72"))
   (check "md5 message digest" (equal (pg/pg-md5-hex "message digest") "f96b697d7cb7938d525a2f31aaf161d0"))
   (check "md5 alphabet" (equal (pg/pg-md5-hex "abcdefghijklmnopqrstuvwxyz") "c3fcd3d76192e4007dfb496cca67e13b"))
+  ;; Padding boundaries: the last block has room for the length up to 55 bytes, so 56..63 bytes need one more block.
+  (check "md5 55 bytes" (equal (pg/pg-md5-hex (repeat-str "a" 55 nil)) "ef1772b6dff9a122358552954ad0df65"))
+  (check "md5 56 bytes" (equal (pg/pg-md5-hex (repeat-str "a" 56 nil)) "3b0c8ac703f828b04c6c197006d17218"))
+  (check "md5 64 bytes" (equal (pg/pg-md5-hex (repeat-str "a" 64 nil)) "014842d480b571495a4a0363793f7367"))
+  (check "md5 of digests for lengths 0..200"
+    (equal (pg/pg-md5-hex (md5-run 0 200 nil)) "e3064b4a8a2aa7a755ef18f8faf582bb"))
   ;; 3b. Malformed / malicious Postgres wire frame fuzzing: message length 3 < 4 and 0x01000001 > 16 MiB
   (check "fuzz pg len < 4" (is-err (pg/pg-decode-msg (bytes-of (list 90 0 0 0 3) nil))))
   (check "fuzz pg len > 16MiB" (is-err (pg/pg-decode-msg (bytes-of (list 68 1 0 0 1) nil))))

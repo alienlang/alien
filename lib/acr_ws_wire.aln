@@ -16,18 +16,6 @@
   ;; 1. Big-Endian Wire Helpers & RFC 6455 Handshake SHA-1 (Legacy Compatibility)
   ;; ---------------------------------------------------------------------------
 
-  ;; Encode an unsigned 32-bit word as 4 big-endian bytes.
-  (def- bytes-u32-be ((v i64)) -> str
-    (cat (bytes-byte (fxand (fxshr v 24) 255))
-         (bytes-byte (fxand (fxshr v 16) 255))
-         (bytes-byte (fxand (fxshr v 8) 255))
-         (bytes-byte (fxand v 255))))
-
-  ;; Encode an unsigned 16-bit word as 2 big-endian bytes.
-  (def- bytes-u16-be ((v i64)) -> str
-    (cat (bytes-byte (fxand (fxshr v 8) 255))
-         (bytes-byte (fxand v 255))))
-
   ;; Read an unsigned 16-bit big-endian integer from s at byte offset i.
   (def u16-be-at ((s str) (i i64)) -> i64
     (fxor (fxshl (byte s i) 8)
@@ -46,46 +34,25 @@
   ;; 2. Pure-Alien Base64 (RFC 4648) & RFC 6455 Accept Key
   ;; ---------------------------------------------------------------------------
 
-  ;; Map a 6-bit index 0..63 to its RFC 4648 standard Base64 character byte.
-  (def- b64-char-byte ((idx i64)) -> str
-    (bytes-byte
-      (cond
-        ((fx< idx 26) (fx+ 65 idx))
-        ((fx< idx 52) (fx+ 71 idx))
-        ((fx< idx 62) (fx- idx 4))
-        ((fx= idx 62) 43)
-        (t 47))))
+  ;; Four Base64 characters of the 24-bit group w as a little-endian word.
+  (def- b64-quad ((w i64)) -> i64
+    (let ((a "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"))
+      (fxor (fxor (byte a (fxand (fxshr w 18) 63)) (fxshl (byte a (fxand (fxshr w 12) 63)) 8))
+            (fxor (fxshl (byte a (fxand (fxshr w 6) 63)) 16) (fxshl (byte a (fxand w 63)) 24)))))
 
-  ;; Encode 3-byte triplets from data[i..n) into reversed 4-char chunks.
-  (def- b64-enc-loop ((data str) (i i64) (n i64) (acc (list str))) -> str
-    (let ((rem (fx- n i)))
-      (cond
-        ((fx<= rem 0) (bytes-concat (reverse acc)))
-        ((fx>= rem 3)
-         (let* ((b0 (byte data i))
-                (b1 (byte data (fx+ i 1)))
-                (b2 (byte data (fx+ i 2)))
-                (c0 (b64-char-byte (fxshr b0 2)))
-                (c1 (b64-char-byte (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4))))
-                (c2 (b64-char-byte (fxor (fxshl (fxand b1 15) 2) (fxshr b2 6))))
-                (c3 (b64-char-byte (fxand b2 63))))
-           (b64-enc-loop data (fx+ i 3) n (cons (cat c0 c1 c2 c3) acc))))
-        ((fx= rem 2)
-         (let* ((b0 (byte data i))
-                (b1 (byte data (fx+ i 1)))
-                (c0 (b64-char-byte (fxshr b0 2)))
-                (c1 (b64-char-byte (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4))))
-                (c2 (b64-char-byte (fxshl (fxand b1 15) 2))))
-           (bytes-concat (reverse (cons (cat c0 c1 c2 "=") acc)))))
-        (t
-         (let* ((b0 (byte data i))
-                (c0 (b64-char-byte (fxshr b0 2)))
-                (c1 (b64-char-byte (fxshl (fxand b0 3) 4))))
-           (bytes-concat (reverse (cons (cat c0 c1 "==") acc))))))))
+  ;; Append the Base64 form of data[i..n) to sb, one 32-bit store per 3-byte group; '=' overwrites the unused characters.
+  (def- b64-enc-loop ((data str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (case (if (fx> (fx- n i) 2) 3 (fx- n i))
+      (3 (b64-enc-loop data (fx+ i 3) n
+           (strbuf-push-u32! sb (b64-quad (fxor (fxshl (bytes-u16be-at data i) 8) (byte data (fx+ i 2)))))))
+      (2 (strbuf-push-u32! sb (fxor (fxand (b64-quad (fxshl (bytes-u16be-at data i) 8)) 16777215) 1023410176)))
+      (1 (strbuf-push-u32! sb (fxor (fxand (b64-quad (fxshl (byte data i) 16)) 65535) 1027407872)))
+      (else sb)))
 
   ;; Encode raw byte string data using standard RFC 4648 Base64 with '=' padding.
   (def acr-ws-base64-encode ((data str)) -> str
-    (b64-enc-loop data 0 (len data) nil))
+    (let ((n (len data)))
+      (strbuf-to-str (b64-enc-loop data 0 n (strbuf-new (fx* 4 (fx/ (fx+ n 2) 3)))))))
 
   ;; Compute RFC 6455 Sec-WebSocket-Accept = Base64(SHA-1(key + GUID)).
   (def acr-ws-accept-key ((client-key str)) -> str
@@ -170,28 +137,27 @@
       hi
       (trim-right s lo (fx- hi 1))))
 
+  ;; Copy s[a..b) without its leading and trailing HTTP optional whitespace (s itself when nothing is dropped).
+  (def- sub-trimmed ((s str) (a i64) (b i64)) -> str
+    (let* ((lo (trim-left s a b))
+           (hi (trim-right s lo b)))
+      (if (and (fx= lo 0) (fx= hi (len s))) s (sub s lo hi))))
+
   ;; Trim leading and trailing HTTP optional whitespace from s.
   (def trim-ows ((s str)) -> str
-    (let* ((n (len s))
-           (lo (trim-left s 0 n))
-           (hi (trim-right s lo n)))
-      (if (and (fx= lo 0) (fx= hi n)) s (sub s lo hi))))
+    (sub-trimmed s 0 (len s)))
 
   ;; Return t if byte b is an uppercase ASCII letter.
   (def- ascii-upper-p ((b i64)) -> bool
     (and (fx>= b 65) (fx<= b 90)))
 
-  ;; Convert ASCII uppercase letters in s[i..n) to lowercase.
-  (def- ascii-lower-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n)
-      (bytes-concat (reverse acc))
-      (let ((b (byte s i)))
-        (ascii-lower-loop s (fx+ i 1) n
-          (cons (bytes-byte (if (ascii-upper-p b) (fx+ b 32) b)) acc)))))
+  ;; Convert ASCII uppercase letter b to lowercase; other bytes are unchanged.
+  (def- ascii-lower ((b i64)) -> i64
+    (if (ascii-upper-p b) (fx+ b 32) b))
 
-  ;; Convert s to ASCII lowercase.
-  (def- ascii-lower ((s str)) -> str
-    (ascii-lower-loop s 0 (len s) nil))
+  ;; Append s[i..] to sb in ASCII lowercase.
+  (def- push-lower ((sb !strbuf) (s str) (i i64)) -> !strbuf
+    (if (fx>= i (len s)) sb (push-lower (strbuf-push-byte! sb (ascii-lower (byte s i))) s (fx+ i 1))))
 
   ;; Return t if s contains no SP, HTAB, CTL, or DEL bytes (safe in request-target / Host).
   (def- wire-atom-loop ((s str) (i i64) (n i64)) -> bool
@@ -204,15 +170,23 @@
   (def wire-atom-p ((s str)) -> bool
     (and (fx> (len s) 0) (wire-atom-loop s 0 (len s))))
 
-  ;; Check whether comma-separated token list val contains token needle-lc (case-insensitive).
+  ;; Return t if s[i..] matches lowercase needle-lc[j..n), ignoring ASCII case in s.
+  (def- ci-match-loop ((s str) (i i64) (needle-lc str) (j i64) (n i64)) -> bool
+    (if (fx>= j n)
+      t
+      (and (fx= (ascii-lower (byte s i)) (byte needle-lc j))
+           (ci-match-loop s (fx+ i 1) needle-lc (fx+ j 1) n))))
+
+  ;; Check in place whether the comma-separated token list s[pos..n) contains token needle-lc (case-insensitive).
   (def- has-token-ci-loop ((s str) (pos i64) (n i64) (needle-lc str)) -> bool
     (if (fx>= pos n)
       nil
       (let* ((comma (bytes-find-byte s pos 44))
              (end (if (fx< comma 0) n comma))
-             (tok (ascii-lower (trim-ows (sub s pos end)))))
+             (lo (trim-left s pos end))
+             (nn (len needle-lc)))
         (cond
-          ((equal tok needle-lc) t)
+          ((and (fx= (fx- (trim-right s lo end) lo) nn) (ci-match-loop s lo needle-lc 0 nn)) t)
           ((fx< comma 0) nil)
           (t (has-token-ci-loop s (fx+ comma 1) n needle-lc))))))
 
@@ -220,15 +194,19 @@
   (def header-has-token-ci ((val str) (needle-lc str)) -> bool
     (has-token-ci-loop val 0 (len val) needle-lc))
 
-  ;; Return t if byte b is a control byte other than HTAB.
-  (def- ctl-byte-p ((b i64)) -> bool
-    (or (and (fx< b 32) (not (fx= b 9))) (fx= b 127)))
-
-  ;; Return t if s[i..n) contains no control bytes other than HTAB.
+  ;; Return t if s[i..n) contains no control bytes other than HTAB. The 7-byte step accepts a word whose lanes are all
+  ;; 32..126 or 128..255; any other word (HTAB included) goes through the byte step.
   (def- no-ctl-loop ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
-      ((ctl-byte-p (byte s i)) nil)
+      ((and (fx<= (fx+ i 7) n)
+            (let* ((w (bytes-u56-at s i))
+                   (x (fxand w 35887507618889599)))
+              (fx= (fxand (fxor w (fxand (fx+ x 27127564814278752) (fxxor (fx+ x 282578800148737) 36170086419038336)))
+                          36170086419038336)
+                   36170086419038336)))
+       (no-ctl-loop s (fx+ i 7) n))
+      ((let ((b (byte s i))) (or (and (fx< b 32) (not (fx= b 9))) (fx= b 127))) nil)
       (t (no-ctl-loop s (fx+ i 1) n))))
 
   ;; Return t if every LF in s from pos onward is preceded by CR.
@@ -258,15 +236,15 @@
     (if (fx= i end)
       t
       (let ((b (byte s i)))
-        (and (or (and (fx>= b 48) (fx<= b 57))
+        (and (or (and (fx>= b 97) (fx<= b 122))
                  (ascii-upper-p b)
-                 (and (fx>= b 97) (fx<= b 122))
+                 (and (fx>= b 48) (fx<= b 57))
                  (fx= b 33) (and (fx>= b 35) (fx<= b 39))
                  (fx= b 42) (fx= b 43) (fx= b 45) (fx= b 46)
                  (fx= b 94) (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126))
              (header-name-loop s (fx+ i 1) end)))))
 
-  ;; Join collected per-header value fragments in wire order into acc in O(N) total time.
+  ;; Append collected repeat-header values (reversed) to acc in wire order in O(N) total time.
   (def- join-header-frags ((frags (map str (list str))) (ks (list str)) (acc (map str str))) -> (map str str)
     (if (null ks)
       acc
@@ -276,30 +254,31 @@
              (v1 (if (has acc k) (cat (get acc k) ", " joined) joined)))
         (join-header-frags frags (cdr ks) (put acc k v1)))))
 
-  ;; Scan header lines within raw[pos..n) into reversed per-key value lists without crossing bound n.
-  (def- parse-headers-frags ((raw str) (pos i64) (n i64) (frags (map str (list str)))) -> (? (map str (list str)))
+  ;; Scan header lines within raw[pos..n) into acc, collecting the values of repeated keys in dups (joined once at the
+  ;; end, so repeats stay O(N)) and never reading a line past bound n.
+  (def- parse-headers-scan ((raw str) (pos i64) (n i64) (acc (map str str)) (dups (map str (list str)))) -> (? (map str str))
     (if (fx>= pos n)
-      frags
+      (join-header-frags dups (map-keys dups) acc)
       (let* ((crlf0 (string-find raw "\r\n" pos))
              (has-crlf (and (fx>= crlf0 0) (fx< crlf0 n)))
              (eol (if has-crlf crlf0 n))
              (next-pos (if has-crlf (fx+ crlf0 2) n))
              (colon (bytes-find-byte-in raw pos eol 58)))
-        (if (or (fx<= colon pos) (fx>= colon eol)
+        (if (or (fx<= colon pos)
                 (not (header-name-loop raw pos colon))
                 (not (no-ctl-loop raw (fx+ colon 1) eol)))
           nil
-          (let* ((k (ascii-lower (sub raw pos colon)))
-                 (v (trim-ows (sub raw (fx+ colon 1) eol)))
-                 (prev (if (has frags k) (get frags k) nil)))
-            (parse-headers-frags raw next-pos n (put frags k (cons v prev))))))))
+          (let ((k (strbuf-to-str (push-lower (strbuf-new (fx- colon pos)) (sub raw pos colon) 0)))
+                (v (sub-trimmed raw (fx+ colon 1) eol)))
+            (if (has acc k)
+              (parse-headers-scan raw next-pos n acc (put dups k (cons v (if (has dups k) (get dups k) nil))))
+              (parse-headers-scan raw next-pos n (put acc k v) dups)))))))
 
   ;; Parse HTTP header lines from raw[pos..n) into a lowercase-keyed map (joining duplicates with ", ").
   ;; Reject obs-fold, invalid field names, and control bytes in values without reading past n.
   (def parse-headers-loop ((raw str) (pos i64) (n i64) (acc (map str str))) -> (? (map str str))
-    (let* ((lim (let ((rlen (len raw))) (if (fx< n rlen) n rlen)))
-           (frags (parse-headers-frags raw pos lim (map))))
-      (if (null frags) nil (join-header-frags frags (map-keys frags) acc))))
+    (let ((rlen (len raw)))
+      (parse-headers-scan raw pos (if (fx< n rlen) n rlen) acc (map))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. RFC 6455 Wire Frame Encoding & Decoding (Masking, 7/16/64-bit Lengths)
@@ -410,90 +389,70 @@
             (let (((s1 !strbuf) (push-ws-hdr s0 b0 plen 0)))
               (strbuf-to-str (if (fx= plen 0) s1 (strbuf-push-slice! s1 payload 0 plen)))))))))
 
-  ;; Return t if byte b is a valid RFC 3629 UTF-8 continuation byte (0x80..0xBF).
-  (def- utf8-cont-p ((b i64)) -> bool
-    (and (fx>= b 128) (fx<= b 191)))
-
-  ;; Strictly validate s[i..n) as RFC 3629 UTF-8 (rejects invalid leads, truncations, overlongs, surrogates, >U+10FFFF).
-  (def- ws-valid-utf8-loop ((s str) (i i64) (n i64)) -> bool
+  ;; Validate the last 0..3 bytes s[i..n) as strict UTF-8 (no 4-byte sequence fits).
+  (def- ws-valid-utf8-tail ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
-      ;; Each high bit is clear iff all four bytes are ASCII.
-      ((and (fx>= (fx- n i) 4) (fx= (fxand (bytes-u32-at s i) 2155905152) 0))
-       (ws-valid-utf8-loop s (fx+ i 4) n))
+      ((fx<= (byte s i) 127) (ws-valid-utf8-tail s (fx+ i 1) n))
+      ((fx= (fx+ i 1) n) nil)
       (t
-       (let ((b0 (byte s i)))
+       (let ((h (bytes-u16-at s i)))
          (cond
-          ((fx<= b0 127)
-           (ws-valid-utf8-loop s (fx+ i 1) n))
-          ((and (fx>= b0 194) (fx<= b0 223))
-           (if (and (fx< (fx+ i 1) n) (utf8-cont-p (byte s (fx+ i 1))))
-             (ws-valid-utf8-loop s (fx+ i 2) n)
-             nil))
-          ((fx= b0 224)
-           (if (and (fx< (fx+ i 2) n)
-                    (let ((b1 (byte s (fx+ i 1)))) (and (fx>= b1 160) (fx<= b1 191)))
-                    (utf8-cont-p (byte s (fx+ i 2))))
-             (ws-valid-utf8-loop s (fx+ i 3) n)
-             nil))
-          ((or (and (fx>= b0 225) (fx<= b0 236))
-               (and (fx>= b0 238) (fx<= b0 239)))
-           (if (and (fx< (fx+ i 2) n)
-                    (utf8-cont-p (byte s (fx+ i 1)))
-                    (utf8-cont-p (byte s (fx+ i 2))))
-             (ws-valid-utf8-loop s (fx+ i 3) n)
-             nil))
-          ((fx= b0 237)
-           (if (and (fx< (fx+ i 2) n)
-                    (let ((b1 (byte s (fx+ i 1)))) (and (fx>= b1 128) (fx<= b1 159)))
-                    (utf8-cont-p (byte s (fx+ i 2))))
-             (ws-valid-utf8-loop s (fx+ i 3) n)
-             nil))
-          ((fx= b0 240)
-           (if (and (fx< (fx+ i 3) n)
-                    (let ((b1 (byte s (fx+ i 1)))) (and (fx>= b1 144) (fx<= b1 191)))
-                    (utf8-cont-p (byte s (fx+ i 2)))
-                    (utf8-cont-p (byte s (fx+ i 3))))
-             (ws-valid-utf8-loop s (fx+ i 4) n)
-             nil))
-          ((and (fx>= b0 241) (fx<= b0 243))
-           (if (and (fx< (fx+ i 3) n)
-                    (utf8-cont-p (byte s (fx+ i 1)))
-                    (utf8-cont-p (byte s (fx+ i 2)))
-                    (utf8-cont-p (byte s (fx+ i 3))))
-             (ws-valid-utf8-loop s (fx+ i 4) n)
-             nil))
-          ((fx= b0 244)
-           (if (and (fx< (fx+ i 3) n)
-                    (let ((b1 (byte s (fx+ i 1)))) (and (fx>= b1 128) (fx<= b1 143)))
-                    (utf8-cont-p (byte s (fx+ i 2)))
-                    (utf8-cont-p (byte s (fx+ i 3))))
-             (ws-valid-utf8-loop s (fx+ i 4) n)
-             nil))
-           (t nil))))))
+           ((fx= (fxand h 49376) 32960) (if (fx= (fxand h 30) 0) nil (ws-valid-utf8-tail s (fx+ i 2) n)))
+           ((fx= (fx+ i 2) n) nil)
+           (t (let ((m (fxand h 8207)))
+                (and (fx= (fxand h 49392) 32992) (fx= (fxand (byte s (fx+ i 2)) 192) 128)
+                     (not (fx= m 0)) (not (fx= m 8205))))))))))
+
+  ;; Strictly validate s[i..n) as RFC 3629 UTF-8 (rejects invalid leads, truncations, overlongs, surrogates, >U+10FFFF)
+  ;; from one 4-byte load per step. This loop makes no calls, so it needs no stack frame; ws-valid-utf8-p runs the
+  ;; native ASCII scan before it.
+  (def- ws-valid-utf8-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx< (fx- n i) 4)
+      (or (fx>= i n) (ws-valid-utf8-tail s i n))
+      (let ((w (bytes-u32-at s i)))
+        (cond
+          ;; Each high bit is clear iff all four bytes are ASCII.
+          ((fx= (fxand w 2155905152) 0) (ws-valid-utf8-loop s (fx+ i 4) n))
+          ((fx= (fxand w 128) 0) (ws-valid-utf8-loop s (fx+ i 1) n))
+          ;; C2..DF + 1 continuation (C0 and C1 are overlong).
+          ((fx= (fxand w 49376) 32960)
+           (if (fx= (fxand w 30) 0) nil (ws-valid-utf8-loop s (fx+ i 2) n)))
+          ;; E0..EF + 2 continuations: E0 needs a second byte of at least A0, and ED one below A0.
+          ((fx= (fxand w 12632304) 8421600)
+           (let ((m (fxand w 8207)))
+             (if (or (fx= m 0) (fx= m 8205)) nil (ws-valid-utf8-loop s (fx+ i 3) n))))
+          ;; F0..F7 + 3 continuations: the plane number must be 1..16.
+          ((fx= (fxand w 3233857784) 2155905264)
+           (let ((pl (fxor (fxshl (fxand w 7) 2) (fxand (fxshr w 12) 3))))
+             (if (or (fx= pl 0) (fx> pl 16)) nil (ws-valid-utf8-loop s (fx+ i 4) n))))
+          (t nil)))))
+
+  ;; Validate s of length n > 64, skipping a leading ASCII run (often the whole message) with the native scan.
+  (def- ws-valid-utf8-long ((s str) (n i64)) -> bool
+    (ws-valid-utf8-loop s (if (fx= (fxand (bytes-u56-at s 0) 36170086419038336) 0) (bytes-find-non-ascii s 0) 0) n))
 
   ;; Return t iff byte string s is valid RFC 3629 UTF-8.
   (def ws-valid-utf8-p ((s str)) -> bool
-    (ws-valid-utf8-loop s 0 (len s)))
+    (let ((n (len s)))
+      (if (fx> n 64) (ws-valid-utf8-long s n) (ws-valid-utf8-loop s 0 n))))
 
   ;; Retreat cut index past any trailing UTF-8 continuation bytes so s[0..cut) stays valid UTF-8.
   (def- utf8-truncate-loop ((s str) (cut i64)) -> i64
     (cond
       ((fx<= cut 0) 0)
-      ((utf8-cont-p (byte s cut)) (utf8-truncate-loop s (fx- cut 1)))
+      ((fx= (fxand (byte s cut) 192) 128) (utf8-truncate-loop s (fx- cut 1)))
       (t cut)))
-
-  ;; Truncate valid UTF-8 string s to at most max-bytes on a UTF-8 code-point boundary.
-  (def- utf8-truncate ((s str) (max-bytes i64)) -> str
-    (if (fx<= (len s) max-bytes)
-      s
-      (sub s 0 (utf8-truncate-loop s max-bytes))))
 
   ;; Encode a Close frame payload (2-byte big-endian code + UTF-8 reason truncated safely to <= 123 bytes).
   (def encode-close-payload ((code i64) (reason str)) -> str
     (if (fx<= code 0)
       ""
-      (cat (bytes-u16-be code) (utf8-truncate reason 123))))
+      (let* ((n (len reason))
+             (cut (if (fx<= n 123) n (utf8-truncate-loop reason 123)))
+             ((sb !strbuf) (strbuf-push-u16! (strbuf-new (fx+ cut 2))
+                             (fxor (fxand (fxshr code 8) 255) (fxshl (fxand code 255) 8)))))
+        (strbuf-to-str (strbuf-push-slice! sb reason 0 cut)))))
 
   ;; Return t iff opcode is a valid RFC 6455 opcode (0, 1, 2, 8, 9, 10).
   (def ws-valid-opcode-p ((op i64)) -> bool

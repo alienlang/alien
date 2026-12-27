@@ -27,18 +27,12 @@
   (def qos-parse-uint ((s (? str))) -> i64
     (if (or (null s) (fx= (len s) 0)) -1 (qos-parse-uint-loop s 0 (len s) -1)))
 
-  ;; Index of the first NUL byte at or after i in s, or n when none remains.
-  (def- qos-nul-at ((s str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx>= i n) n)
-      ((fx= (byte s i) 0) i)
-      (t (qos-nul-at s (fx+ i 1) n))))
-
   ;; Scan NUL-separated KEY=VALUE records from i for the exact prefix pfx.
   (def- qos-environ-scan ((env str) (pfx str) (i i64) (n i64)) -> (? str)
     (if (fx>= i n)
       nil
-      (let ((e (qos-nul-at env i n)))
+      (let* ((e0 (bytes-find-byte env i 0))
+             (e (if (fx< e0 0) n e0)))
         (if (string-eq-at env i pfx)
           (sub env (fx+ i (len pfx)) e)
           (qos-environ-scan env pfx (fx+ e 1) n)))))
@@ -107,9 +101,13 @@
       ((and (not (null acc)) (fx= (car xs) (car acc))) (qos-dedup (cdr xs) acc))
       (t (qos-dedup (cdr xs) (cons (car xs) acc)))))
 
+  ;; True when xs strictly descends, as the reversed accumulator of an ascending cpulist does.
+  (def- qos-descending-p ((xs (list i64))) -> bool
+    (or (null xs) (null (cdr xs)) (and (fx> (car xs) (car (cdr xs))) (qos-descending-p (cdr xs)))))
+
   ;; Canonical CPU set: ascending with duplicates removed, so procfs readback compares exactly.
   (def- qos-cpu-set ((xs (list i64))) -> (list i64)
-    (qos-dedup (qos-msort xs) nil))
+    (if (qos-descending-p xs) (reverse xs) (qos-dedup (qos-msort xs) nil)))
 
   ;; Parse a Linux cpulist (`0-3,8,10-11`, trailing newline allowed) into an ascending, duplicate-free
   ;; CPU id list; a malformed list (`-1`, `2x3`, `1--4`, empty fields, reversed ranges) yields nil.

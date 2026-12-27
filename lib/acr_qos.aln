@@ -296,11 +296,13 @@
   (def- (qos-q-push a r) ((q (QosQueue a r)) (t0 (QosTask a r))) -> (QosQueue a r)
     (make-qosqueue (qosqueue-front q) (cons t0 (qosqueue-back q)) (fx+ (qosqueue-n q) 1)))
 
+  ;; True unless a non-empty queue has an empty front.
+  (def- (qos-q-normal-p a r) ((q (QosQueue a r))) -> bool
+    (or (not (null (qosqueue-front q))) (null (qosqueue-back q))))
+
   ;; Normalize a queue so a non-empty queue always has a non-empty front.
   (def- (qos-q-norm a r) ((q (QosQueue a r))) -> (QosQueue a r)
-    (if (and (null (qosqueue-front q)) (not (null (qosqueue-back q))))
-      (make-qosqueue (reverse (qosqueue-back q)) nil (qosqueue-n q))
-      q))
+    (if (qos-q-normal-p q) q (make-qosqueue (reverse (qosqueue-back q)) nil (qosqueue-n q))))
 
   ;; Oldest queued task of a normalized queue, or nil (never reverses: callers persist qos-q-norm).
   (def- (qos-q-head a r) ((q (QosQueue a r))) -> (? (QosTask a r))
@@ -331,14 +333,24 @@
        (cons (car xs) (append (reverse pre) (cdr xs))))
       (t (qos-take-id-for (cdr xs) id owner (cons (car xs) pre)))))
 
+  ;; True when xs holds the task with id owned by owner (when owner is non-nil).
+  (def- (qos-has-id-for-p a r) ((xs (list (QosTask a r))) (id i64) (owner (? (pid (QosReply r))))) -> bool
+    (cond
+      ((null xs) nil)
+      ((and (fx= (qostask-id (car xs)) id) (or (null owner) (equal (qostask-reply-to (car xs)) owner))) t)
+      (t (qos-has-id-for-p (cdr xs) id owner))))
+
   ;; Remove the task with id owned by owner (when non-nil) from a queue, returning (pair found-task new-queue).
+  ;; A miss only scans: cancels of in-flight tasks probe every lane, so they must not copy a backlog.
   (def- (qos-q-remove-for a r) ((q (QosQueue a r)) (id i64) (owner (? (pid (QosReply r)))))
     -> (pair (? (QosTask a r)) (QosQueue a r))
-    (let* ((all (append (qosqueue-front q) (reverse (qosqueue-back q))))
-           (hit (qos-take-id-for all id owner nil)))
-      (if (null (car hit))
+    (let* ((front (qosqueue-front q)) (back (qosqueue-back q))
+           (in-front (qos-has-id-for-p front id owner)))
+      (if (not (or in-front (qos-has-id-for-p back id owner)))
         (cons nil q)
-        (cons (car hit) (make-qosqueue (cdr hit) nil (fx- (qosqueue-n q) 1))))))
+        (let ((hit (qos-take-id-for (if in-front front back) id owner nil)))
+          (cons (car hit)
+            (qos-q-norm (make-qosqueue (if in-front (cdr hit) front) (if in-front back (cdr hit)) (fx- (qosqueue-n q) 1))))))))
 
   ;; Add delta to one named counter.
   (def- qos-bump ((ctr (map str i64)) (k str) (delta i64)) -> (map str i64)
@@ -348,9 +360,9 @@
   (def- qos-raise ((ctr (map str i64)) (k str) (v i64)) -> (map str i64)
     (if (fx> v (get-or ctr k 0)) (put ctr k v) ctr))
 
-  ;; Short lane label used in counter keys.
-  (def- qos-lane-key ((lane sym)) -> str
-    (cond ((eq lane ':high) "high") ((eq lane ':low) "low") (t "normal")))
+  ;; Counter key "<kind>.<lane>" as a literal per lane, so bumping a lane counter builds no string.
+  (defmacro qos-lane-ctr (kind lane)
+    `(cond ((eq ,lane ':high) ,(cat kind ".high")) ((eq ,lane ':low) ,(cat kind ".low")) (t ,(cat kind ".normal"))))
 
   ;; Queue of one lane.
   (def- (qos-st-queue a r) ((st (QosSt a r)) (lane sym)) -> (QosQueue a r)
@@ -388,7 +400,8 @@
 
   ;; Persist normalized lane queues, so peeking a head never re-reverses a backlog (amortized O(1)).
   (def- (qos-st-norm a r) ((st (QosSt a r))) -> (QosSt a r)
-    (qos-st-set-queues st (qos-q-norm (qosst-hi st)) (qos-q-norm (qosst-nm st)) (qos-q-norm (qosst-lo st))))
+    (if (and (qos-q-normal-p (qosst-hi st)) (qos-q-normal-p (qosst-nm st)) (qos-q-normal-p (qosst-lo st))) st
+     (qos-st-set-queues st (qos-q-norm (qosst-hi st)) (qos-q-norm (qosst-nm st)) (qos-q-norm (qosst-lo st)))))
 
   ;; Replace the worker bookkeeping maps.
   (def- (qos-st-set-workers a r) ((st (QosSt a r)) (idle (map sym (list (pid (QosWorkerCmd a r)))))
@@ -467,9 +480,8 @@
         (qos-send-failed task)
         (qos-assign (qos-st-bump st "undeliverable") w (get-or (qosst-classes st) w ':any)))
       (let* ((lane (qostask-lane task))
-             (k (qos-lane-key lane))
-             (ctr (qos-raise (qos-bump (qosst-ctr st) (cat "dispatched." k) 1)
-                    (cat "maxwait_us." k) (fx/ (fx- now (qostask-submit-ns task)) 1000))))
+             (ctr (qos-raise (qos-bump (qosst-ctr st) (qos-lane-ctr "dispatched" lane) 1)
+                    (qos-lane-ctr "maxwait_us" lane) (fx/ (fx- now (qostask-submit-ns task)) 1000))))
         (qos-st-set-workers (qos-st-set-ctr st ctr (qosst-streak st))
           (qosst-idle st) (put (qosst-busy st) w task) (qosst-classes st)))))
 
@@ -574,7 +586,7 @@
            (lane (qostask-lane task))
            (id (qostask-id task))
            (from (qostask-reply-to task))
-           (st (qos-st-set-ids (qos-st-bump st0 (cat "submitted." (qos-lane-key lane))) id (qosst-abandoned st0)))
+           (st (qos-st-set-ids (qos-st-bump st0 (qos-lane-ctr "submitted" lane)) id (qosst-abandoned st0)))
            (hit (qos-find-idle st lane))
            (cls (car hit)))
       (cond
@@ -680,7 +692,7 @@
                (lane (qostask-lane tk)))
           (if (has abd id) nil (qos-send (qostask-reply-to tk) (QosDone (qos-me) id lane v wait run)))
           (cons t (qos-st-set-ids
-                    (qos-st-set-workers (qos-st-bump st (cat "done." (qos-lane-key lane)))
+                    (qos-st-set-workers (qos-st-bump st (qos-lane-ctr "done" lane))
                       (qosst-idle st) (del busy w) (qosst-classes st))
                     (qosst-seq st) (del abd id))))
         (cons nil st))))
