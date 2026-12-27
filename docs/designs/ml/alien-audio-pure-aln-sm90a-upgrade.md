@@ -6,7 +6,7 @@
   - `lib/ptx_models_mods/audio_gpu_ptx_*.aln` and `ext/ml/audio_gpu/{audio_drv.aln,audio_layout.aln,audio_lt_cache.aln,audio_pipeline.aln,audio_engine.aln,audio_ptx_mod.aln}`.
   - Pure-Alien certification/differential tests in `bench/ml/audio_gpu/` and `tests/ml/llm/multimodal/m34_audio_gpu_ptx_test.aln`.
   - A minimal `<= 902` LOC and `<= 48,562` B update to `bench/ml/audio_gpu/bench_whisper_v3_e2e.py`.
-  - Refreshed scorecards `bench/ml/audio_gpu/certified_{a100_sm80,h100_sm90a}.json` and `docs/ml-audio-gpu.md`.
+  - Refreshed scorecards `bench/ml/audio_gpu/certified_{a100_sm80,h100_sm90a}.json` and `docs/ml/ml-audio-gpu.md`.
 - Zero edits to `src/`, `tools/`, `lib/ml/`, `README.md`, `docs/README.md`, `bench/perf_guard/budgets.json`, or any `.c`/`.h`/`.cu`/`.cuh` files.
 - `docs/designs/README.md` keeps its existing `22 docs` heading anchor: `docs/README.md:93` links `#alien-ml--gpu-docsdesignsml-22-docs`, and `docs/README.md` stays untouched so `sync-doc-links --check` remains 0-error.
 
@@ -14,7 +14,7 @@
 
 `origin/main` already ships a 100% Pure-Alien `AlienAudio-GPU` Whisper-large-v3 engine (`ext/ml/audio_gpu/*.aln` + `lib/ptx_models_mods/audio_gpu_ptx_*.aln`, zero `.cu`/`.cuh`/`.c`/`.h`) that beats HuggingFace PyTorch Eager and CTranslate2. Four concrete gaps remain before full dual-architecture certification:
 
-1. **Historical H100 Scorecard Caveat:** `docs/ml-audio-gpu.md` explicitly flags `bench/ml/audio_gpu/certified_h100_sm90a.json` as an un-revalidated "Historical Pre-Upgrade Snapshot" captured before the 4-call counterbalanced A-B-B-A, exact paired sign-test, feature-matched HF boundary, and `gate_b_status` schema upgrade (its HF rows timed Alien from host PCM rather than feature-matched input).
+1. **Historical H100 Scorecard Caveat:** `docs/ml/ml-audio-gpu.md` explicitly flags `bench/ml/audio_gpu/certified_h100_sm90a.json` as an un-revalidated "Historical Pre-Upgrade Snapshot" captured before the 4-call counterbalanced A-B-B-A, exact paired sign-test, feature-matched HF boundary, and `gate_b_status` schema upgrade (its HF rows timed Alien from host PCM rather than feature-matched input).
 2. **Historical Hopper Target Gap vs External `.cu` Certification Snapshot:** The external read-only `.cu` certification snapshot (`../ref_cu_spec/certified_h100_sm90a.json`, SHA-256 `ae4d439ad797d3ef1a0710d0a077819b1423dff4b21aea467a73ad80b6abf21b`) records `W1 = 192.5 ms`, `W2 = 266.1 ms`, `W3 = 464.5 ms`, `W4 = 906.5 ms`.
    The historical Pure-Alien H100 snapshot (`209.2 / 275.7 / 505.3 / 1035.9 ms`) shows raw deltas of `+8.67%`, `+3.61%`, `+8.78%`, and `+14.27%`.
    These historical `.cu` latencies are explicit engineering targets; each optimization is validated empirically via matched per-change profiling and Pareto speed-vs-size reporting.

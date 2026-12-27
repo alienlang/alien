@@ -135,7 +135,7 @@ All core milestones M0 through M14 have landed on `main` with hard functional, n
 ## 10. Post-M5 Status, Pure-OSS Inference Engines & Remaining Work
 
 - **Landed since M5:** Certifying block-tile DSL ([`lib/ml/triton.aln`](../../../lib/ml/triton.aln) `deftile` + `mma.sync`), BF16/FP16/FP8 Tensor Core stack, Hopper `sm_90a` WGMMA+TMA, Blackwell `sm_100`/`sm_103` `tcgen05` FA4 + `multimem`:
-  - **[`AlienServe`](../../ml-serve.md) ([`ext/ml/serve/`](../../../ext/ml/serve/), [`bench/ml/serve/`](../../../bench/ml/serve/)):** `3.5 MiB` zero-Python binary (`108/108` 0-spill kernels on `sm_80`/`sm_90a`, **1.01x-2.35x** vs vLLM/SGLang).
-  - **[`AlienEmbed`](../../ml-embed.md) ([`ext/ml/embed/`](../../../ext/ml/embed/), [`results.json`](../../../bench/ml/embed/results.json)):** Zero-Python embedding server (`32/32` 0-spill kernels, ACR HTTP/1.1, parallel BPE).
-  - **[`AlienFSM`](../../ml-fsm.md) ([`ext/ml/fsm/`](../../../ext/ml/fsm/), [`results.json`](../../../bench/ml/fsm/results.json), [`bench/verify/fsm/`](../../../bench/verify/fsm/)):** Lean-verified (`0 sorry`, `make verify-fsm`) `VocabTrie` constrained decoding (`1.74-1.80 us` mask fill).
+  - **[`AlienServe`](../../ml/ml-serve.md) ([`ext/ml/serve/`](../../../ext/ml/serve/), [`bench/ml/serve/`](../../../bench/ml/serve/)):** `3.5 MiB` zero-Python binary (`108/108` 0-spill kernels on `sm_80`/`sm_90a`, **1.01x-2.35x** vs vLLM/SGLang).
+  - **[`AlienEmbed`](../../ml/ml-embed.md) ([`ext/ml/embed/`](../../../ext/ml/embed/), [`results.json`](../../../bench/ml/embed/results.json)):** Zero-Python embedding server (`32/32` 0-spill kernels, ACR HTTP/1.1, parallel BPE).
+  - **[`AlienFSM`](../../ml/ml-fsm.md) ([`ext/ml/fsm/`](../../../ext/ml/fsm/), [`results.json`](../../../bench/ml/fsm/results.json), [`bench/verify/fsm/`](../../../bench/verify/fsm/)):** Lean-verified (`0 sorry`, `make verify-fsm`) `VocabTrie` constrained decoding (`1.74-1.80 us` mask fill).
 - **Remaining / Active WIP:** `AlienServe` secondary Pillar 2/3/4 rows (`Llama-3.1` FSM `B=16`, MultiTurn TTFT, n-gram spec `code_edit`); multi-node InfiniBand RDMA & opt-in `:unsafe-ptx`; optional core `!ffi`/`shm` graduation hook.

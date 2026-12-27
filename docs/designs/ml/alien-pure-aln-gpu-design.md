@@ -3,7 +3,7 @@
 **Status:** Approved (v16; converged across 15 rounds of 3-way adversarial review with all Round-15 fixes folded in under [`DESIGN-REVIEW.md`](../../design-review.md) Section 2; `OPUS-R15-04` tracked in Section 8 Spike #1 and Wave `P2-W4`).
 **Scope:** `ext/ml/`, `lib/ml/`, `tools/`, `tests/ml/`, `bench/verify/ml/` (excluding `ext/ml_mobile/` and `tests/ml_mobile/`).
 **Baseline Commit:** `d26c234d09` (`2026-12-19`).
-**Companion Docs:** [ALIEN-FAST-GPU-INFER-DESIGN.md](alien-fast-gpu-infer-design.md), [ML-INTERNALS.md](../../ml-internals.md), [ALIEN-ML-MOBILE-DESIGN.md](alien-ml-mobile-design.md), [DESIGN-REVIEW.md](../../design-review.md).
+**Companion Docs:** [ALIEN-FAST-GPU-INFER-DESIGN.md](alien-fast-gpu-infer-design.md), [ML-INTERNALS.md](../../internals/ml-internals.md), [ALIEN-ML-MOBILE-DESIGN.md](alien-ml-mobile-design.md), [DESIGN-REVIEW.md](../../design-review.md).
 
 ---
 

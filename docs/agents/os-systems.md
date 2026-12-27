@@ -13,7 +13,7 @@ Read [`AGENTS.md`](../../AGENTS.md) for universal invariants, then follow this p
 - **Live KVM / QEMU & Proof Verification:** Run the relevant OS suites before pushing:
   - Boot, HAL & Unified Dual-Arch KVM/QEMU: `make test-os-hal`, `make test-os-unified`, `make test-os-unified-a64`, `make test-os-capstone`, `make test-os-capstone-dyn-pkg`, `make verify-alienboot`, `make verify-alienhal`, `make verify-os`, `make verify-os-capstone`.
   - AlienFS, AlienVault, Whole-Access & AlienNet: `make verify-alienfs`, `make test-os-vault`, `make verify-alienvault`, `make test-os-whole-access`, `make verify-os-whole-access`, `make verify-aliennet` (preserve CoW snapshot consistency, 64-cap bounds, and Lean 4.36.0 provenance bridges).
-  - AlienOS Desktop & Wasm Demo: `make test-os-desktop`, `make test-os-desktop-browser`, `make test-os-wasm`, `make verify-os-ui`, plus `./examples/alien_os/desktop/render_showcase_gif.aln --check` when desktop visuals change ([`docs/os-desktop.md`](../os-desktop.md)).
+  - AlienOS Desktop & Wasm Demo: `make test-os-desktop`, `make test-os-desktop-browser`, `make test-os-wasm`, `make verify-os-ui`, plus `./examples/alien_os/desktop/render_showcase_gif.aln --check` when desktop visuals change ([`docs/os/os-desktop.md`](../os/os-desktop.md)).
 
 ## 3. AlienBrowser Safety, Wasm32 Budgets & Showcase Gates
 

@@ -27,9 +27,9 @@ Read [`AGENTS.md`](../../AGENTS.md) for universal invariants, then follow this p
 
 ## 4. Serving Latency, Memory & Proof Guardrails
 
-- **Track End-to-End Serving Metrics:** Across [`AlienServe`](../ml-serve.md),
-  [`AlienServe-Scale`](../designs/ml/alien-serve-scale-design.md), [`AlienEmbed`](../ml-embed.md),
-  [`AlienFSM`](../ml-fsm.md), [`AlienVLM`](../ml-vlm.md), [`AlienDiffusion`](../ml-diffusion.md),
+- **Track End-to-End Serving Metrics:** Across [`AlienServe`](../ml/ml-serve.md),
+  [`AlienServe-Scale`](../designs/ml/alien-serve-scale-design.md), [`AlienEmbed`](../ml/ml-embed.md),
+  [`AlienFSM`](../ml/ml-fsm.md), [`AlienVLM`](../ml/ml-vlm.md), [`AlienDiffusion`](../ml/ml-diffusion.md),
   [`AlienMoE`](../designs/ml/alien-moe-design.md),
   [`AlienTrain-GPU`](../designs/ml/alien-train-gpu-design.md), and
   [`AlienDW-GPU`](../designs/ml/alien-dw-gpu-design.md), measure and protect steady-state throughput, TTFT

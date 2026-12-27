@@ -1,12 +1,12 @@
 # AlienServe: Single-Binary Pure-Alien + Direct CUDA LLM Serving Engine
 
 AlienServe is an end-to-end, single-binary, zero-Python continuous-batching LLM inference server written in
-compiled Pure Alien ([`ext/ml/serve/alien_serve.aln`](../ext/ml/serve/alien_serve.aln)) and linked directly
+compiled Pure Alien ([`ext/ml/serve/alien_serve.aln`](../../ext/ml/serve/alien_serve.aln)) and linked directly
 in-process with the Pure-Alien CUDA engine `libalien_serve_cuda` (Pure-Alien PTX emitters
 `ext/ml/serve/as_ptx_*.aln`, Pure-Alien host engine
-[`ext/ml/serve/as_host_engine.aln`](../ext/ml/serve/as_host_engine.aln), Typed Alien-S leaves, and the
-shared [`h100_cu_driver.c`](../ext/ml/hopper/h100_cu_driver.c) CUDA Driver API shim) behind the stable C11
-ABI [`alien_serve_cuda.h`](../ext/ml/serve/alien_serve_cuda.h). The legacy CUDA C++ engine
+[`ext/ml/serve/as_host_engine.aln`](../../ext/ml/serve/as_host_engine.aln), Typed Alien-S leaves, and the
+shared [`h100_cu_driver.c`](../../ext/ml/hopper/h100_cu_driver.c) CUDA Driver API shim) behind the stable C11
+ABI [`alien_serve_cuda.h`](../../ext/ml/serve/alien_serve_cuda.h). The legacy CUDA C++ engine
 (`alien_serve_cuda.cu` plus 9 `.cuh` headers and the C++ `as_fsm.h`, `16,414` LOC) was retired in the Wave
 C4 Phase 2 cutover: zero `nvcc`, zero `libcudart` / `libcublasLt`, zero `.cu` / `.cuh` under
 `ext/ml/serve/`.
@@ -32,7 +32,7 @@ C4 Phase 2 cutover: zero `nvcc`, zero `libcudart` / `libcublasLt`, zero `.cu` / 
   character-boundary cross-token stop withholding, fail-closed CUDA error handling, and `O(1)` incremental
   suffix n-gram speculative drafting (`--spec-ngram-k`, TP=1 only).
 - Pure-Alien CUDA engine `libalien_serve_cuda`: `99` emitted PTX kernels on `sm_90a` and `95` on
-  `sm_80` via [`emit_serve_ptx.aln`](../ext/ml/serve/emit_serve_ptx.aln), including FQ4 g=256,
+  `sm_80` via [`emit_serve_ptx.aln`](../../ext/ml/serve/emit_serve_ptx.aln), including FQ4 g=256,
   NVFP4 E2M1/E4M3FN, and Hybrid-GQA SWA/Q4_1 kernels, emitted by Pure-Alien
   GIR emitters (`as_ptx_*.aln`, `--caps none`) and statically verified by `ptx_emit_cabi_verify`,
   `ml.ptx_verify_o2`, `gpu_verify_sm90a`, `ml.ptx_verify_isa`, and `ml.ptx_parse` (with a `ptxas`
@@ -82,13 +82,13 @@ All 41 benchmark workloads were measured on a single idle `NVIDIA A100-SXM4-80GB
 ## Pillar 1: Core Serving and AWQ W4A16 Results (`bench/ml/serve/bench_harness.aln`)
 
 The concurrent HTTP/SSE benchmark harness runs in pure Alien
-([`bench/ml/serve/bench_harness.aln`](../bench/ml/serve/bench_harness.aln) with capability-free
-[`bench/ml/serve/bench_harness_core.aln`](../bench/ml/serve/bench_harness_core.aln)), using ACR non-blocking TCP
+([`bench/ml/serve/bench_harness.aln`](../../bench/ml/serve/bench_harness.aln) with capability-free
+[`bench/ml/serve/bench_harness_core.aln`](../../bench/ml/serve/bench_harness_core.aln)), using ACR non-blocking TCP
 and green actors for closed-loop (`W1`, `W2`, `W3`) and open-loop Poisson (`W4`) workloads, strict HTTP/1.1 + SSE
 `[DONE]` and `usage.completion_tokens` verification, streaming SHA-256 binary hashing, `/proc` RSS/CPU% and bounded
 `nvidia-smi` HBM sampling, linear-time percentile selection, and atomic mode-`0644` JSON publication. Pass
 `--prompts-json <file>` for zero-Python runs, or `--model-dir <dir>` to size prompts through the minimal
-[`bench/ml/serve/bench_harness.py`](../bench/ml/serve/bench_harness.py) `AutoTokenizer` helper.
+[`bench/ml/serve/bench_harness.py`](../../bench/ml/serve/bench_harness.py) `AutoTokenizer` helper.
 
 Llama-3.1-8B-Instruct BF16 (pre-AWQ-wave baseline release; cold ready `9.88 s` vs vLLM `85.55 s`, SGLang `80.43 s`; RSS `914` to `974 MB`):
 
@@ -141,7 +141,7 @@ Hopper H100 SXM5 80GB (`sm_90a`, 132 SMs, 228 KB SMEM) Native WGMMA + Outer-128 
 
 Completion-length disclosure: Because AlienFSM emits compact canonical JSON without pretty-printing whitespace, mean constrained completion lengths are shorter than vLLM/SGLang (Llama-3.1: AlienServe `54.1` tokens vs vLLM `86.7` and SGLang `86.8`; Qwen3-8B: AlienServe `70.3` tokens vs vLLM `82.5` and SGLang `82.5`). All throughput metrics are reported in generated output tokens per second on identical prompts and JSON schemas.
 
-[`bench/ml/serve/bench_fsm_structured.aln`](../bench/ml/serve/bench_fsm_structured.aln) launches a server, times the first
+[`bench/ml/serve/bench_fsm_structured.aln`](../../bench/ml/serve/bench_fsm_structured.aln) launches a server, times the first
 two requests with the schema (cold and cached grammar), and streams completions with and without it for
 `B=1, 4, 16, 32, 64`. It checks each constrained completion against the schema, then stops the server and writes the report:
 
@@ -179,7 +179,7 @@ Qwen3-8B BF16 Structured JSON (cold compile overhead `281.8 ms` vs vLLM `1,168.6
 - `B=32`: AlienServe `2,362.5 tok/s` (`64/64` valid, ITL p50 `12.46 ms`, `+4.6%` overhead) vs vLLM `2,026.3`, SGLang `1,859.3` (`+16.6%`)
 - `B=64`: AlienServe `4,140.7 tok/s` (`128/128` valid, ITL p50 `12.92 ms`, `+12.5%` overhead) vs vLLM `3,422.4`, SGLang `3,181.9` (`+21.0%`)
 
-## Pillar 3: Long-Prefix (2K/4K/8K) and Multi-Turn Radix KV ([`bench/ml/serve/bench_radix_multiturn.aln`](../bench/ml/serve/bench_radix_multiturn.aln))
+## Pillar 3: Long-Prefix (2K/4K/8K) and Multi-Turn Radix KV ([`bench/ml/serve/bench_radix_multiturn.aln`](../../bench/ml/serve/bench_radix_multiturn.aln))
 
 Build the pure-Alien Pillar 3 benchmark runner with `build/alien --acr --strict-types -O2 --lib-dir lib --lib-dir bench/ml/serve --file bench/ml/serve/bench_radix_multiturn.aln --bin build/bench_radix_multiturn` (no Python, `aiohttp`, NumPy, or `transformers` required; pass `--help` for options). `make test-ml-serve` verifies it end-to-end against a local mock OpenAI HTTP/SSE server.
 
@@ -198,7 +198,7 @@ Llama-3.1-8B-Instruct BF16 (`--spec-ngram-k 5`):
 - `rag_extract`: AlienServe target `94.7 tok/s` -> spec `K=5` `440.8 tok/s` (`4.65x` speedup, `3/3` exact cold case matches) vs vLLM `413.0`, SGLang `339.0` (`+6.7%`)
 - `summary`: AlienServe target `95.5 tok/s` -> spec `K=5` `224.4 tok/s` (`2.35x` speedup, `1/3` exact cold case matches) vs vLLM `132.0`, SGLang `143.0` (`+56.9%`)
 
-[`bench/ml/serve/bench_spec_decode.aln`](../bench/ml/serve/bench_spec_decode.aln) launches one server, measures three cold
+[`bench/ml/serve/bench_spec_decode.aln`](../../bench/ml/serve/bench_spec_decode.aln) launches one server, measures three cold
 cases of each workload, stops the server and writes a JSON report. Run the target first, then pass its report to compare
 every completion byte for byte. The exit status is `1` if any case differs, and the report is still written:
 
@@ -211,7 +211,7 @@ $run --engine spec --port 18142 --out spec.json --ref-json target.json --launch-
 `--launch-cmd` takes quotes, backslashes and leading `NAME=value` words, but runs no shell. The runner needs Linux.
 
 Historical replay result for cold-greedy BF16 tie-breaks, from the earlier Python version of the probe running on CUDA
-(the current probe is [`bench/ml/serve/probe_spec_tiebreak.aln`](../bench/ml/serve/probe_spec_tiebreak.aln)): Across all 9
+(the current probe is [`bench/ml/serve/probe_spec_tiebreak.aln`](../../bench/ml/serve/probe_spec_tiebreak.aln)): Across all 9
 unique cold greedy benchmark cases, faithful step-by-step replay through production `libalien_serve_cuda.so` reproduced
 `9/9` live target runs and `9/9` live speculative runs bit-for-bit, verified `0/1,078` non-argmax verify rows, and found
 every single divergence on the 3 diverging cases (`code_edit[2]`, `summary[1]`, `summary[2]`) to be a 1-ULP (`0.125`)
@@ -232,7 +232,7 @@ group still stops the server's group, since its supervisor and watchdog ignore t
 Killing only the `alien-run` process, even with SIGKILL, stops nothing at all: the probe is its child, and the probe,
 worker and server keep running. A SIGKILL to the whole group can likewise take the watchdog with it, and then the server
 may be left running. `make test-ml-serve` runs the probe without a GPU, with the real
-server and a toy engine ([`tests/ml/serve/probe_spec_tiebreak_test.aln`](../tests/ml/serve/probe_spec_tiebreak_test.aln)):
+server and a toy engine ([`tests/ml/serve/probe_spec_tiebreak_test.aln`](../../tests/ml/serve/probe_spec_tiebreak_test.aln)):
 
 ```bash
 ALIEN_SERVE_ROOT=DIR build/alien-run bench/ml/serve/probe_spec_tiebreak.aln
@@ -240,7 +240,7 @@ ALIEN_SERVE_ROOT=DIR build/alien-run bench/ml/serve/probe_spec_tiebreak.aln
 
 ## Verification Suite
 
-- **Gate A ([`bench/ml/serve/gate_a.aln`](../bench/ml/serve/gate_a.aln), `18/18 PASS` recorded with its Python predecessor):** Tokenizer broker
+- **Gate A ([`bench/ml/serve/gate_a.aln`](../../bench/ml/serve/gate_a.aln), `18/18 PASS` recorded with its Python predecessor):** Tokenizer broker
   selftest (`--selftest-broker`, including RF lane isolation, classifier `4/4`, and ownership/timeout/nores
   cleanup), Llama-3.1 and Qwen3-8B BF16 logit parity vs PyTorch (cosine `>= 0.999831`, tf8 min
   `>= 0.999798`, `32/32` greedy exact), AWQ exact dequant (`0.000000` max abs error) and cross-path
@@ -251,20 +251,20 @@ ALIEN_SERVE_ROOT=DIR build/alien-run bench/ml/serve/probe_spec_tiebreak.aln
   under 40-way 2K bursts, 68-way non-HOL cold coalescing, and forced deep-chain eviction.
   - Run `build/alien-run --lib-dir lib --lib-dir bench/ml/serve bench/ml/serve/gate_a.aln` on a GPU host, in a directory with
     `build/`, `models/` and `results/`. The gate needs Linux with `/proc`, plus `setsid`, `timeout` and `cc`, which links
-    its engine checks ([`gate_a_engine.aln`](../bench/ml/serve/gate_a_engine.aln)), which open the library under test by
+    its engine checks ([`gate_a_engine.aln`](../../bench/ml/serve/gate_a_engine.aln)), which open the library under test by
     absolute path with `dlopen` and resolve every function on that handle, as the Python gate did. A library preloaded to
     replace single functions, or a substituted one with the same SONAME, therefore supplies none of them. The checks also
     confirm in `/proc/self/maps` that the loader mapped that file. The gate copies the binary and both libraries into its
     private directory first, then hashes and uses only the copies, so a rebuild during the run can't change what it tests,
     even if the build directory is rolled back before the end. The shared guard finds a server's processes
     by their run tag, session and descent, so a child that escapes all three can outlive the run. Its only Python is
-    [`gate_a.py`](../bench/ml/serve/gate_a.py), which holds the independent reference that the gate compares the engine with: PyTorch
+    [`gate_a.py`](../../bench/ml/serve/gate_a.py), which holds the independent reference that the gate compares the engine with: PyTorch
     logits, Hugging Face token ids, and the AutoAWQ weights that NumPy dequantizes from each checkpoint. Cosine and median differences
     use binary64 sums, where the Python gate kept NumPy's float32 ones, so a value within float32 rounding of a limit can change sides.
     No certification run on a GPU has used the Alien gate yet.
   - `make test-ml-serve` runs it without a GPU, on the production library over the mock CUDA driver and with a stand-in for the
     server and PyTorch, and checks that it finds each of 81 planted defects, reusing one probed port range across its parallel batches. They cover the numeric limits as well as the shapes of answers: corrupted reference rows, a forwarding stub library that breaks one engine answer at a time, and server faults for the HTTP limits.
-- **Executable Invariants ([`bench/ml/serve/verify_invariants.aln`](../bench/ml/serve/verify_invariants.aln), `2/2 PASS`):**
+- **Executable Invariants ([`bench/ml/serve/verify_invariants.aln`](../../bench/ml/serve/verify_invariants.aln), `2/2 PASS`):**
   A pure Alien model of the host mathematics. It does not run the engine or PTX, which the suites below cover.
   - 50,000 random Radix KV operations with a check of the whole 5-state block partition, tree and pin counts after each
     (`0` violations).
@@ -272,28 +272,28 @@ ALIEN_SERVE_ROOT=DIR build/alien-run bench/ml/serve/probe_spec_tiebreak.aln
     distributions, 50,000 Monte Carlo draws, and extreme cases such as `p_d = 1 - 1e-6`.
   - Run it with `build/alien-run --lib-dir lib --lib-dir bench/ml/serve bench/ml/serve/verify_invariants.aln`. `--help`
     lists the options for sizes and seed. `make test-ml-serve` also checks that it finds planted defects.
-- **AlienServe-Scale TP=2 Calibration ([`bench/ml/serve_scale/calibrate_ar_cutoff.aln`](../bench/ml/serve_scale/calibrate_ar_cutoff.aln)):**
+- **AlienServe-Scale TP=2 Calibration ([`bench/ml/serve_scale/calibrate_ar_cutoff.aln`](../../bench/ml/serve_scale/calibrate_ar_cutoff.aln)):**
   Empirical AUTO `ar_cutoff_bytes` calibration runner (pure core `--caps none`, C-ABI FFI probe `--caps ffi,io`,
   and effectful CLI driver) measuring `FUSED`, `MB2`, and `SINGLE` decode latency across buckets and publishing
   JSON reports atomically (`0644`) under a single-writer trusted output directory contract. Child stdout/stderr
   capture uses non-blocking `pipe()` + `poll()` (16 MiB cap per stream, immune to `RLIMIT_FSIZE`), ties helper
   and probe lifetimes to the parent with `PR_SET_PDEATHSIG(SIGKILL)`, and enforces a default 10-minute
   (`600000` ms) per-probe timeout configurable via `ALIEN_CALIBRATE_TIMEOUT_MS`. Verified by
-  [`tests/ml/serve_scale/calibrate_ar_cutoff_test.aln`](../tests/ml/serve_scale/calibrate_ar_cutoff_test.aln)
+  [`tests/ml/serve_scale/calibrate_ar_cutoff_test.aln`](../../tests/ml/serve_scale/calibrate_ar_cutoff_test.aln)
   under `make test-ml-serve`.
-- **Concurrent Benchmark Harness Suite ([`tests/ml/serve/bench_harness_test.aln`](../tests/ml/serve/bench_harness_test.aln)):**
+- **Concurrent Benchmark Harness Suite ([`tests/ml/serve/bench_harness_test.aln`](../../tests/ml/serve/bench_harness_test.aln)):**
   Compiles the pure core (`--caps none --strict-types -O2 --verify-ir`) and ACR runner, drives a pure-Alien mock
   OpenAI HTTP/SSE server across `W1..W4`, and checks strict SSE framing, `/proc` RSS sampling, inherited-pipe
   child cleanup, unsearchable cwd safety, atomic `--out-json` fault probes, and `RLIMIT_FSIZE` / `SIGXFSZ` stdio guards.
 - **GPU-free Pure-Alien suites (`make test-ml-serve`, `make -C ext/ml/serve test-pure`):** M40
-  ([`tests/ml/llm/m40_serve_cuda_pure_aln_test.aln`](../tests/ml/llm/m40_serve_cuda_pure_aln_test.aln))
+  ([`tests/ml/llm/m40_serve_cuda_pure_aln_test.aln`](../../tests/ml/llm/m40_serve_cuda_pure_aln_test.aln))
   verifies all emitted PTX kernels on both targets, the nullable-pointer CFG gate over a strict line whitelist, and the full C11 ABI
   through the real driver shim and the strict mock `libcuda.so.1`
-  ([`tests/ml/llm/alien_serve_mock_libcuda.aln`](../tests/ml/llm/alien_serve_mock_libcuda.aln)); the
+  ([`tests/ml/llm/alien_serve_mock_libcuda.aln`](../../tests/ml/llm/alien_serve_mock_libcuda.aln)); the
   public-ABI host suite
-  ([`tests/ml/llm/alien_serve_host_test.aln`](../tests/ml/llm/alien_serve_host_test.aln)) runs against
+  ([`tests/ml/llm/alien_serve_host_test.aln`](../../tests/ml/llm/alien_serve_host_test.aln)) runs against
   `libalien_serve_cuda.so` natively and under Valgrind Memcheck; and the E2E suite
-  ([`tests/ml/llm/alien_serve_e2e_test.aln`](../tests/ml/llm/alien_serve_e2e_test.aln)) builds `make
+  ([`tests/ml/llm/alien_serve_e2e_test.aln`](../../tests/ml/llm/alien_serve_e2e_test.aln)) builds `make
   server`, smoke-tests the production binary, then drives the real HTTP / SSE server end to end over the
   mock driver.
 

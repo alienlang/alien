@@ -8,7 +8,7 @@
 
 # AlienTouch: Cross-Platform Native Mobile UI (`touch`)
 
-> **Start here:** **[Quickstart](touch-quickstart.md)** | **[Mobile FAQ](touch-faq.md)** | **[SwiftUI & Compose Native Codegen](designs/touch/touch-native-codegen.md)** | **[AlienTouch Kit (`touch_kit`)](touch-kit.md)** | **[Technical Internals & Binary Protocols](touch-internals.md)**
+> **Start here:** **[Quickstart](touch-quickstart.md)** | **[Mobile FAQ](touch-faq.md)** | **[SwiftUI & Compose Native Codegen](designs/touch/touch-native-codegen.md)** | **[AlienTouch Kit (`touch_kit`)](touch-kit.md)** | **[Technical Internals & Binary Protocols](internals/touch-internals.md)**
 
 AlienTouch compiles one pure `--strict-types` `.aln` UI codebase onto authentic native widgets across **iOS (`UIKit` + `SwiftUI`)**, **Android (`Views` + `Material 3` + `Compose`)**, and **Web/PWA (`wasm32`)** with **0 B** core Alien compiler overhead ([`lib/touch/`](../lib/touch/), [`ext/touch/`](../ext/touch/)). Develop with sub-2 ms authenticated live hot reload (`AMDP v1`), then ship as zero-VM native ARM64 AOT objects or standalone ejected Swift 6 / Kotlin Compose source.
 
@@ -185,7 +185,7 @@ Every widget takes a stable integer `key` (preserving native view identity and a
     storing in `super`, an explicit value equal to its computed default cannot be told apart from that default, and
     a decorated getter's reading is what gets restored (public UIKit limitation).
 - **Low-level `v-node` constructor:** For checked-frontend `.aln` files (`AM_PROFILE_UI_V1`), `(v-node kind key props binds children style extra)` builds any of the 13 `AM_VIEW_*` kinds directly with packed `(make-prop id val)` and `(make-bind ev-kind handler-id)` vectors (see [`examples/touch/widget_gallery.aln`](../examples/touch/widget_gallery.aln) for a complete, runnable template).
-  The [wire protocol reference](touch-internals.md#31-ambp-v1-alientouch-binary-patch-format-core---host), section 3.1,
+  The [wire protocol reference](internals/touch-internals.md#31-ambp-v1-alientouch-binary-patch-format-core---host), section 3.1,
   lists the numeric property IDs.
 - **Positional `make-style`:** Checked-frontend files pass 17 arguments in this order: `w`, `h`, `min-w`, `max-w`,
   `min-h`, `max-h`, `pad-top`, `pad-right`, `pad-bottom`, `pad-left`, `gap`, `flex-grow`, `flex-shrink`,
@@ -358,13 +358,13 @@ build/alien-run bench/touch/render_iteration_gif.aln --combine
 
 ---
 
-### Deep-Dive Technical Appendix ([`docs/touch-internals.md`](touch-internals.md))
+### Deep-Dive Technical Appendix ([`docs/internals/touch-internals.md`](internals/touch-internals.md))
 
-All low-level engine internals, wire framing, memory ownership invariants, host adapter C/ObjC/JNI contracts, and exhaustive proof lists live in **[`docs/touch-internals.md`](touch-internals.md)**:
+All low-level engine internals, wire framing, memory ownership invariants, host adapter C/ObjC/JNI contracts, and exhaustive proof lists live in **[`docs/internals/touch-internals.md`](internals/touch-internals.md)**:
 
-- **[Architecture, Execution Modes & Certification Tiers](touch-internals.md#1-executive-summary-architecture--honest-certification-boundaries):** Frozen thin native hosts, 3-way differential parity (`native_alien == am_vm == aot_c11`), and host vs device certification boundaries.
-- **[Checked Mobile Profile & Numeric Contract (`fe.aln`)](touch-internals.md#2-touch-pure-profile-checked-frontend--numeric-contract-fealn):** Exact `MIR-Mob` subset, fixed-point `i59` arithmetic, and `AmVal` representation.
-- **[Frozen Binary Wire Protocols (`AMBP v1`, `AMEV v1`, `AMBC v1`)](touch-internals.md#3-frozen-contracts--binary-protocols):** Patch opcodes, 44-byte event records, effect packets, and the 48-byte aligned register VM specification ([`am_bc_spec.h`](../ext/touch/core/am_bc_spec.h)).
-- **[Layout, Keyed Reconciler & Dual-Epoch Ownership FSM](touch-internals.md#4-layout-reconciler-commit-state-machine--memory-ownership):** Integer Flexbox algorithm, LIS keyed diffing, window-relative `LazyList`, and transitive two-space GC compaction.
-- **[Native Host Adapters & Authenticated Hot-Reload Security](touch-internals.md#5-frozen-native-host-adapters--hot-reload-security-exttouch):** iOS `AMUIKitHost` / Android `AndroidViewBackend` contracts, mutual-HMAC `AMDV v2` reload protocol, and `-DALIEN_TOUCH_RELEASE` exclusion.
-- **[Formal Verification, Benchmark Methodology & Production Engine Details](touch-internals.md#6-formal-verification-libtouchruntime_modsverify_touchaln):** Lean 4 proof inventory (`510` public theorems), [`bench/touch/`](../bench/touch/) arm definitions, incremental compiler ([`inc_compile.aln`](../lib/touch/inc_compile.aln)), `AmDevTape` replay, DevTools inspector, and `AlienPic Studio`.
+- **[Architecture, Execution Modes & Certification Tiers](internals/touch-internals.md#1-executive-summary-architecture--honest-certification-boundaries):** Frozen thin native hosts, 3-way differential parity (`native_alien == am_vm == aot_c11`), and host vs device certification boundaries.
+- **[Checked Mobile Profile & Numeric Contract (`fe.aln`)](internals/touch-internals.md#2-touch-pure-profile-checked-frontend--numeric-contract-fealn):** Exact `MIR-Mob` subset, fixed-point `i59` arithmetic, and `AmVal` representation.
+- **[Frozen Binary Wire Protocols (`AMBP v1`, `AMEV v1`, `AMBC v1`)](internals/touch-internals.md#3-frozen-contracts--binary-protocols):** Patch opcodes, 44-byte event records, effect packets, and the 48-byte aligned register VM specification ([`am_bc_spec.h`](../ext/touch/core/am_bc_spec.h)).
+- **[Layout, Keyed Reconciler & Dual-Epoch Ownership FSM](internals/touch-internals.md#4-layout-reconciler-commit-state-machine--memory-ownership):** Integer Flexbox algorithm, LIS keyed diffing, window-relative `LazyList`, and transitive two-space GC compaction.
+- **[Native Host Adapters & Authenticated Hot-Reload Security](internals/touch-internals.md#5-frozen-native-host-adapters--hot-reload-security-exttouch):** iOS `AMUIKitHost` / Android `AndroidViewBackend` contracts, mutual-HMAC `AMDV v2` reload protocol, and `-DALIEN_TOUCH_RELEASE` exclusion.
+- **[Formal Verification, Benchmark Methodology & Production Engine Details](internals/touch-internals.md#6-formal-verification-libtouchruntime_modsverify_touchaln):** Lean 4 proof inventory (`510` public theorems), [`bench/touch/`](../bench/touch/) arm definitions, incremental compiler ([`inc_compile.aln`](../lib/touch/inc_compile.aln)), `AmDevTape` replay, DevTools inspector, and `AlienPic Studio`.

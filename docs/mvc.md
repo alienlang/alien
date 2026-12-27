@@ -35,7 +35,7 @@ For a top-level overview of building apps in Alien, start with the **[Alien App 
 </p>
 
 - **Full-Stack MVC Throughput & Footprint ([`bench/web/mvc/results.json`](../bench/web/mvc/results.json)):** Leads Go, Bun, Node.js, Python, and Rails/Django-class stacks across M1 SSR Index, M2 JSON REST API, M3 Form POST Create, and M4 `422` validation SSR while cutting app LOC and peak RSS.
-- **Universal Verification:** Backed by **143** public machine-checked Lean 4.36.0 abstract-model theorems (`0 sorry`). Full testing, proof inventory, and per-arm metrics live in **[`docs/mvc-internals.md`](mvc-internals.md#13-benchmarks--performance-profile)**.
+- **Universal Verification:** Backed by **143** public machine-checked Lean 4.36.0 abstract-model theorems (`0 sorry`). Full testing, proof inventory, and per-arm metrics live in **[`docs/internals/mvc-internals.md`](internals/mvc-internals.md#13-benchmarks--performance-profile)**.
 
 ---
 
@@ -909,5 +909,5 @@ The pure core [`mvc.admin_core`](../lib/mvc/shell_mods/admin_core.aln) (`--caps 
 
 ## Technical Internals, Verification & Full Benchmarks Appendix
 
-- **[Testing & Formal Verification (143 Public Lean 4 Theorems)](mvc-internals.md#10-testing--formal-verification)**
-- **[Complete 6-Arm MVC Benchmark & Performance Profile](mvc-internals.md#13-benchmarks--performance-profile)**
+- **[Testing & Formal Verification (143 Public Lean 4 Theorems)](internals/mvc-internals.md#10-testing--formal-verification)**
+- **[Complete 6-Arm MVC Benchmark & Performance Profile](internals/mvc-internals.md#13-benchmarks--performance-profile)**

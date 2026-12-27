@@ -210,4 +210,4 @@ LD_LIBRARY_PATH="${CUDA_ROOT:-/usr/local/cuda}/lib64:${CUDA_ROOT:-/usr/local/cud
   --format srt
 ```
 
-See the full design specification in [ALIEN-AUDIO-GPU-DESIGN.md](designs/ml/alien-audio-gpu-design.md).
+See the full design specification in [ALIEN-AUDIO-GPU-DESIGN.md](../designs/ml/alien-audio-gpu-design.md).

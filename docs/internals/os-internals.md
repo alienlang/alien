@@ -1,35 +1,35 @@
 <a id="alienos-app-api-technical-internals--service-abi-os_sys--os_service"></a>
 # AlienOS App API Technical Internals & Service ABI (`os.sys` / `os.service`)
 
-> **Looking for the developer App API (`os`), Linear IPC, VFS, Sample Apps, and AlienMVC guide?** Start with the **[AlienOS App API Guide](os.md)** (plus **[Desktop Guide](os-desktop.md)** and **[Wireless Guide](os-wireless.md)**).
+> **Looking for the developer App API (`os`), Linear IPC, VFS, Sample Apps, and AlienMVC guide?** Start with the **[AlienOS App API Guide](../os.md)** (plus **[Desktop Guide](../os/os-desktop.md)** and **[Wireless Guide](../os/os-wireless.md)**).
 
-This technical appendix holds the low-level module layout, `os.sys` ABI conventions, `framed_ro` retention rules, stateful `os.service` binary ABI, host adapter/driver plumbing, file plan, and open risks extracted verbatim from [`docs/os.md`](os.md).
+This technical appendix holds the low-level module layout, `os.sys` ABI conventions, `framed_ro` retention rules, stateful `os.service` binary ABI, host adapter/driver plumbing, file plan, and open risks extracted verbatim from [`docs/os.md`](../os.md).
 
 ---
 
 ## 2. Module Architecture
 
-- **[`lib/os/sys.aln`](../lib/os/sys.aln)** *(Tier 2, caps `none`)*:
+- **[`lib/os/sys.aln`](../../lib/os/sys.aln)** *(Tier 2, caps `none`)*:
   - Rights, error codes, 52-bit counters, `Principal`, `OsDriver`, typed wrappers for the 15 syscalls and service calls, and `os-trap` immutability enforcement on failed traps.
   - Zero-cons `os-vec-push` backed by builtin `vec-push` (single allocation and block copy).
-- **[`lib/os.aln`](../lib/os.aln)** *(Tier 1, caps `none`)*:
+- **[`lib/os.aln`](../../lib/os.aln)** *(Tier 1, caps `none`)*:
   - Handles, `AppCtx`, `OsProg` programs, request constructors, sequencing macros, and role-intersecting launchers (`os-launch` / `os-launch-for`).
   - Scheduler `os-run` with O(1)-amortized effect and console accumulation.
-- **[`lib/os/vfs.aln`](../lib/os/vfs.aln)** *(driver, caps `none`)*:
+- **[`lib/os/vfs.aln`](../../lib/os/vfs.aln)** *(driver, caps `none`)*:
   - Single-pass strict canonicalizer (`segs-ok-p`), segment-exact scopes, immutable prefixes, order-independent manifest loader (`init-files`), fused 12-guard CAS writes, quotas, and list-only root.
-  - Single-pass segment scanning, ancestor-skip bounds, and affine map builds run [`bench/alien_os/os_ref/vfs.aln`](../bench/alien_os/os_ref/vfs.aln) (50 manifest boots + 1,500 CAS rewrites, digests `38400 2269`) in **1.138 ms** native `-O2` and **23.573 ms** on Node WASI.
-- **[`lib/os/ref.aln`](../lib/os/ref.aln), [`lib/os/ref_index.aln`](../lib/os/ref_index.aln), [`lib/os/ref_ipc.aln`](../lib/os/ref_ipc.aln), [`lib/os/ref_life.aln`](../lib/os/ref_life.aln)** *(driver, caps `none`)*:
+  - Single-pass segment scanning, ancestor-skip bounds, and affine map builds run [`bench/alien_os/os_ref/vfs.aln`](../../bench/alien_os/os_ref/vfs.aln) (50 manifest boots + 1,500 CAS rewrites, digests `38400 2269`) in **1.138 ms** native `-O2` and **23.573 ms** on Node WASI.
+- **[`lib/os/ref.aln`](../../lib/os/ref.aln), [`lib/os/ref_index.aln`](../../lib/os/ref_index.aln), [`lib/os/ref_ipc.aln`](../../lib/os/ref_ipc.aln), [`lib/os/ref_life.aln`](../../lib/os/ref_life.aln)** *(driver, caps `none`)*:
   - Reference microkernel: manifest boot, principals, slots, unified capability index (`ci/slot-valid-p`), one-shot caps, shifted 64-entry audit ring (`ref-audit` via `vec-tail`/`vec-push`), and first-byte op-family trap dispatch.
   - Affine vector IPC queues with single-pass sorted `evq-merge`, direct and staged IPC with sequence reservation and ceiling quarantine, frame tombstones, per-domain frame quota, per-sender reservation cap, effect-free recovery hydration, `framed_ro`, effects, and launcher.
-  - The 100-cycle crash, reclaim, and rehydration simulator in [`bench/alien_os/results/results.json`](../bench/alien_os/results/results.json) runs in **0.724 ms** native and **7.416 ms** on Wasm32.
-- **[`lib/os/service.aln`](../lib/os/service.aln)** *(service, caps `none`)*: Pure stateful dispatcher behind `os_k_boot` / `os_k_exec` / `os_k_read`, paginated snapshots.
-- **[`lib/os/host.aln`](../lib/os/host.aln)** *(adapter, caps `!fs-ro !fs !try`)*: Loads a scoped host directory into the reference kernel, runs an app, commits its VFS writes back.
-- **[`examples/alien_os/os_app_driver.aln`](../examples/alien_os/os_app_driver.aln)** *(driver, caps `none`)*: Trap binding for the AlienOS Layer-1 demo kernel (`os_kernel.aln`) and its launcher.
-- **[`examples/alien_os/os_apps.aln`](../examples/alien_os/os_apps.aln)** *(apps, caps `none`)*: `app-cat`, `app-pipe`, `app-monitor`, importing only `os` and `str`.
+  - The 100-cycle crash, reclaim, and rehydration simulator in [`bench/alien_os/results/results.json`](../../bench/alien_os/results/results.json) runs in **0.724 ms** native and **7.416 ms** on Wasm32.
+- **[`lib/os/service.aln`](../../lib/os/service.aln)** *(service, caps `none`)*: Pure stateful dispatcher behind `os_k_boot` / `os_k_exec` / `os_k_read`, paginated snapshots.
+- **[`lib/os/host.aln`](../../lib/os/host.aln)** *(adapter, caps `!fs-ro !fs !try`)*: Loads a scoped host directory into the reference kernel, runs an app, commits its VFS writes back.
+- **[`examples/alien_os/os_app_driver.aln`](../../examples/alien_os/os_app_driver.aln)** *(driver, caps `none`)*: Trap binding for the AlienOS Layer-1 demo kernel (`os_kernel.aln`) and its launcher.
+- **[`examples/alien_os/os_apps.aln`](../../examples/alien_os/os_apps.aln)** *(apps, caps `none`)*: `app-cat`, `app-pipe`, `app-monitor`, importing only `os` and `str`.
 
 Dependencies (acyclic): `os.sys <- os <- apps`; `os.sys <- os.vfs <- os.ref <- os.ref_ipc <- os.ref_life`; `os.ref* <- os.service`; `os.ref* + os <- os.host`; `os_kernel + os.sys + os <- os_app_driver`.
 
-The reference kernel keeps a private [capability index](../lib/os/ref_index.aln) on live state:
+The reference kernel keeps a private [capability index](../../lib/os/ref_index.aln) on live state:
 
 - Derive quota checks, durable receive lookups, and selection of the oldest invalid unreserved slot no longer sort or scan the capability table, and `ref-slot-valid-p` delegates directly to `ci/slot-valid-p` so validity scans avoid allocating error strings.
 - Revocation visits the affected slots and their descendants, and changing eviction eligibility can walk the ordered queue (at most 512 slots).
@@ -68,11 +68,11 @@ Every failure string is `CODE: detail` with one registry code. `(os-err-code s)`
 - **`ERR_NOSYS`:** Op not implemented by this driver profile (section 9.4).
 - **`ERR_KIND`:** Handle kind does not fit the request.
 - **`ERR_CORRUPT`:** On-media checksum, AEAD tag, wire framing, policy floor, or manifest integrity check failed.
-- **`ERR_SIG`:** A required signature is missing, below threshold, of a disabled role, or a trusted key's signature fails ([boot, packages & keystore design](designs/os/alien-os-boot-pkg-keystore-design.md)).
+- **`ERR_SIG`:** A required signature is missing, below threshold, of a disabled role, or a trusted key's signature fails ([boot, packages & keystore design](../designs/os/alien-os-boot-pkg-keystore-design.md)).
 - **`ERR_ROLLBACK`:** A floor, epoch or freshness record would move backwards, or a same-generation fork or an unauthorized successor was presented.
-- **`ERR_DEV_FAULT`:** Device-reported failure, bus or IOMMU fault, or quarantine ([HW-HAL design](designs/os/alien-os-hw-hal-design.md) Section 4.2).
+- **`ERR_DEV_FAULT`:** Device-reported failure, bus or IOMMU fault, or quarantine ([HW-HAL design](../designs/os/alien-os-hw-hal-design.md) Section 4.2).
 - **`ERR_DEV_TIMEOUT`:** A bounded device wait expired (HW-HAL design Section 4.2).
-- **`ERR_NET_RESET`:** A network transport, TLS handshake, or interface reset or refused the connection ([AlienNet](designs/os/alien-os-networking-design.md) Section 11).
+- **`ERR_NET_RESET`:** A network transport, TLS handshake, or interface reset or refused the connection ([AlienNet](../designs/os/alien-os-networking-design.md) Section 11).
 - **`ERR_NET_TIMEOUT`:** A network resolution, connect, handshake, read, write, or persist deadline expired.
 - **`ERR_NET_PROTO`:** A network peer or resolver violated a protocol or framing rule.
 
@@ -162,7 +162,7 @@ Per-principal shares of the shared tables, so no single domain can deny service 
 
 - `svc` holds the kernel state, boot inputs, sticky latch bit, `last_req_id` (initially `-1`), and a ring of the last 64 responses, each recorded with its submitting endpoint and a trusted `ok` boolean (checked via shared `endpoint-response` on lifecycle refreshes instead of substring-scanning JSON).
 - A failed boot (invalid `boot_id` or manifest) returns an **unbooted** `svc`, so `exec` answers `-5` and a corrected boot is accepted.
-- Live multi-domain binaries built on this service must never export the stateless `os_step_json`; [`examples/alien_os/os_wasm.aln`](../examples/alien_os/os_wasm.aln) keeps `os_boot_json` / `os_step_json` for the existing single-user demo only.
+- Live multi-domain binaries built on this service must never export the stateless `os_step_json`; [`examples/alien_os/os_wasm.aln`](../../examples/alien_os/os_wasm.aln) keeps `os_boot_json` / `os_step_json` for the existing single-user demo only.
 - `endpoint` is an opaque id supplied only by the trusted broker (never parsed from the request): exec records it with the response, and read answers `-2` unless the reading endpoint matches.
 - `(os-service-run svc reqs)` is the pure reference compartment: a tail-recursive loop over `#(endpoint request-json)` pairs, used by tests.
 
@@ -234,7 +234,7 @@ The manifest is parsed with `json/parse-unique` (duplicate keys rejected), and n
 
 ### 11.2 AlienOS Layer-1 Demo Driver
 
-[`examples/alien_os/os_app_driver.aln`](../examples/alien_os/os_app_driver.aln) maps traps onto `os_kernel` transitions only (no table writes), after its own checks:
+[`examples/alien_os/os_app_driver.aln`](../../examples/alien_os/os_app_driver.aln) maps traps onto `os_kernel` transitions only (no table writes), after its own checks:
 
 - **Principal**: boot id is the constant `1`; `gen` is the domain's restart count; checked on every trap.
 - **Slot checks**: reads the slot, requires `owner == principal.dom`, then calls `os-cap-check` with the needed rights (`G` for derive, `K` for `revoke-obj`, owner for `revoke-slot`) before invoking `os-cap-derive`, `os-cap-revoke-*`, `os-fs-*`. A forged `c1` from `sandbox` fails `ERR_PERM`.
@@ -303,7 +303,7 @@ Verification gates:
 - **`tests/os/os_ref_index_diff.aln`**: 0 diffs between the indexed kernel and the scan-based reference of section 6.3 and 9.3 rules, plus a scripted lockstep probe of every rule on indexed and unindexed states.
 - **Additional suites & lints**:
   - Runtime & Wasm: `test_os_native.aln`, `test_os_fuzz.aln`, `test_os_wasm.aln`, `tests/os/os_wasm_live_test.aln` (60-iteration GC-pressure stress).
-  - Formal & hygiene: `tests/run_os_formal_test.aln` (38/38 headline invariants, `0 sorry`, 451 source anchors for T19..T38; see [`docs/os-formal.md`](os-formal.md)), `alien-fmt --check`, `alien-test --only 0`, `sync-doc-links.aln --check`, and `node --check`.
+  - Formal & hygiene: `tests/run_os_formal_test.aln` (38/38 headline invariants, `0 sorry`, 451 source anchors for T19..T38; see [`docs/os-formal.md`](../os-formal.md)), `alien-fmt --check`, `alien-test --only 0`, `sync-doc-links.aln --check`, and `node --check`.
 
 ---
 

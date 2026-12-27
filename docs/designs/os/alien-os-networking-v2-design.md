@@ -1,7 +1,7 @@
 <a id="alienos-networking-v2-design-specification-os_net_-v2"></a>
 # AlienOS Networking v2 Design Specification (`os.net_*` v2)
 
-- **Status:** Shipped / Archived Historical Design Record (v16.0, 100% landed across `anet-v2-0..4`; extended by [Networking v3](alien-os-networking-v3-design.md); live guide: [`docs/os-networking.md`](../../os-networking.md)).
+- **Status:** Shipped / Archived Historical Design Record (v16.0, 100% landed across `anet-v2-0..4`; extended by [Networking v3](alien-os-networking-v3-design.md); live guide: [`docs/os/os-networking.md`](../../os/os-networking.md)).
 - **Builds On (Unmodified v1 Core Spine & Landed Foundations):**
   - [v1](alien-os-networking-design.md) (`lib/os/net_mods/net_access.aln`, `N1..N19`, `K1..K18`, `AOSN1` v3); [AlienFS](alien-fs-proven-access-design.md) (`ACC_MAX_ID`, 6-bit sink ABI, `DomainState`, `DomainProvLock`); [HW-HAL](alien-os-hw-hal-design.md) (`os.hal_core`, `os.hal_types`, `os.time`, `os.dev_access`); [Capstone](alien-os-capstone-design.md) (freestanding leaves & `C4b` bridge).
   - [`lib/browser/os_browser.aln`](../../../lib/browser/os_browser.aln) (`TabPolicy`), [`lib/browser/limits.aln`](../../../lib/browser/limits.aln), [`lib/browser/cors.aln`](../../../lib/browser/cors.aln), read-only [`docs/cryptography.md`](../../cryptography.md) / `acr_*` modules.

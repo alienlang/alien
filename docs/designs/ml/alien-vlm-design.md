@@ -104,4 +104,4 @@ Init-only Lean 4 (`0 sorry`, `0 admit`, `0 axiom`, `0 native_decide`, `-Dwarning
 - **Phase 0:** Unanimous 3-LLM design review (`0C/0H/0M`).
 - **Wave 1:** `bench/verify/vlm/` (Gate P), modular `ext/ml/vlm/` (`sm_80`, Gates C/S/M/Z/N), and A100 `W1..W6` `#1` sweep.
 - **Wave 2:** Exclusive H100 `sm_90a` TMA/FA3/FP8 tuning (`W1..W6`).
-- **Wave 3:** Read-only 3-LLM adversarial audit (`0C/0H/0M`), Gate I, consolidation review, `docs/ml-vlm.md`, and Light/Dark SVGs.
+- **Wave 3:** Read-only 3-LLM adversarial audit (`0C/0H/0M`), Gate I, consolidation review, `docs/ml/ml-vlm.md`, and Light/Dark SVGs.

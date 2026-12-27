@@ -7,7 +7,7 @@ Status: Approved (unanimous 3/3 adversarial Design Review sign-off on Draft v9: 
 AlienAudio-GPU is a standalone, zero-Python speech-to-text (ASR) inference engine for single-clip (`<= 30 s`, `B = 1..32`) and bounded-memory long-form (`> 30 s`, `B = 1`) transcription of `openai/whisper-large-v3` on Ampere (`sm_80`) and Hopper (`sm_90a`, `117 KiB` SMEM, optional CUDA `>= 12.9` FP8 E4M3).
 
 - **Reuse and Ownership Boundaries:**
-  - Zero edits to `src/` or `lib/` in the initial design; engine lives under `ext/ml/audio_gpu/`, benchmarks under `bench/ml/audio_gpu/`, docs in `docs/ml-audio-gpu.md`. Reuses pure-Alien `lib/sjson` for checkpoint configs, Safetensors headers, and BPE vocab. Standalone binary `alien-audio-gpu` (`< 10 MiB`), decoupled from legacy `ext/ml/rt_cuda_whisper.h` / `alien_ml_rt.c`.
+  - Zero edits to `src/` or `lib/` in the initial design; engine lives under `ext/ml/audio_gpu/`, benchmarks under `bench/ml/audio_gpu/`, docs in `docs/ml/ml-audio-gpu.md`. Reuses pure-Alien `lib/sjson` for checkpoint configs, Safetensors headers, and BPE vocab. Standalone binary `alien-audio-gpu` (`< 10 MiB`), decoupled from legacy `ext/ml/rt_cuda_whisper.h` / `alien_ml_rt.c`.
 - **Pinned Reference Oracle & Content-Addressed Manifest (`openai/whisper-large-v3`):**
   - Zero bundled model weights; users supply local HuggingFace `.safetensors` checkpoints.
   - Reference oracle: `transformers 5.27.1` on PyTorch `2.11.0+cu128`, pinned by 64-hex SHA-256:
@@ -136,7 +136,7 @@ Historical C11/CUDA prototypes are exported directly in production from `ext/ml/
 - **Wave 0 (Design Gate):** Unanimous 3-LLM adversarial design sign-off (`0C/0H/0M`).
 - **Wave 1 (A100 `sm_80` Engine & Gates A/P/S/Z/C/B):** Pure-Alien control plane + `sm_80` backend (`<= 350` lines/file), full gates, and A100 `W1..W5`.
 - **Wave 2 (Hopper `sm_90a` Tuning):** TMA/WGMMA FA3, `sm_count` decode GEMV, opt-in FP8 (`CUDA >= 12.9`), H100 `W1..W5`.
-- **Wave 3 (Docs, Audit & Pure-OSS Delivery):** `docs/ml-audio-gpu.md`, certified A100/H100 results, `3/3 APPROVE 0C/0H/0M`, `STRICT_IP_HITS = 0`.
+- **Wave 3 (Docs, Audit & Pure-OSS Delivery):** `docs/ml/ml-audio-gpu.md`, certified A100/H100 results, `3/3 APPROVE 0C/0H/0M`, `STRICT_IP_HITS = 0`.
 
 ## 10. Pure-Alien (`.aln -> PTX`) Realization Addendum
 

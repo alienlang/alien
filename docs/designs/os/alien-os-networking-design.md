@@ -1,7 +1,7 @@
 <a id="alienos-networking--proven-egress-specification-os_net_access--os_net_"></a>
 # AlienOS Networking & Proven Egress Specification (`os.net_access` + `os.net_*`)
 
-- **Status:** Shipped / Archived Historical Design Record (v31.0 landed on `main`; extended and superseded for newer transports by [AlienOS Networking v2](alien-os-networking-v2-design.md) and [v3](alien-os-networking-v3-design.md); live docs: [`docs/os-networking.md`](../../os-networking.md)).
+- **Status:** Shipped / Archived Historical Design Record (v31.0 landed on `main`; extended and superseded for newer transports by [AlienOS Networking v2](alien-os-networking-v2-design.md) and [v3](alien-os-networking-v3-design.md); live docs: [`docs/os/os-networking.md`](../../os/os-networking.md)).
 - **Scope:** capability-addressed, non-POSIX AlienOS networking: (1) zero-import decision kernel [`lib/os/net_mods/net_access.aln`](../../../lib/os/net_mods/net_access.aln) (44 functions) extracted via `build/alien-lean` into `bench/verify/os/net/OsNetAccessExtracted.lean` (**510 public / 532 total** theorems across `OsNetAccessSafety`, `OsNetAccessObligations`, `OsNetAccessBridge`, `AlienOsNetCert`).
   - (2) `NetBroker` (`lib/os/net_mods/net_core*.aln`) enforcing `K1..K18`; (3) backends `native`, `native-vmm`, `host`, `browser-live`, `mock`; (4) certified per-boot policy `AOSN1` v3.
 - **Companion specifications:** [AlienFS & Proven Access](alien-fs-proven-access-design.md) (shared spine), [AlienOS App API & SDK](../../os.md), Networking v2 and v3 (above).

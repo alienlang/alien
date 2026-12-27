@@ -54,42 +54,42 @@ generated examples under `docs/rendered/` preserve source filenames). Historical
 
 ## Web, Services, Browser & Games
 
-- **[AlienWeb (`web`)](web.md)** ([Internals](web-internals.md)): Native HTTP/1.1, TLS 1.3 + HTTP/2, `ALNR` v1 binary RPC, `SafeHtml`, WebSockets/SSE, `wasm32-web` browser RPC, live CDC, and Lean 4 safety models.
-- **[AlienMVC (`mvc`)](mvc.md)** ([Internals](mvc-internals.md)): Universal compile-time MVC across Web, AlienTouch, Native Desktop, and AlienOS (`defschema`, `defmodel`, `defview`, `deflive`, `defcontroller`, `defroutes`, `defapp`, `defadmin`, `defauth`).
+- **[AlienWeb (`web`)](web.md)** ([Internals](internals/web-internals.md)): Native HTTP/1.1, TLS 1.3 + HTTP/2, `ALNR` v1 binary RPC, `SafeHtml`, WebSockets/SSE, `wasm32-web` browser RPC, live CDC, and Lean 4 safety models.
+- **[AlienMVC (`mvc`)](mvc.md)** ([Internals](internals/mvc-internals.md)): Universal compile-time MVC across Web, AlienTouch, Native Desktop, and AlienOS (`defschema`, `defmodel`, `defview`, `deflive`, `defcontroller`, `defroutes`, `defapp`, `defadmin`, `defauth`).
 - **[OpenTelemetry (`--otel` & `lib/otel/`)](otel.md)**: Zero-cost compile-time tracing (`!trace`, `0 B` disabled), pure W3C Trace Context/Baggage, OTLP v1.3.2 HTTP/gRPC/Unix exporters, and pillar adapters.
 - **[AlienBrowser](browser.md)**: Pure-Alien HTML5/CSS/layout/paint browser engine spanning AlienOS, native desktop, AlienTouch, and `wasm32-web`.
 - **[AlienGames](games.md)**: Deterministic game engine, physics, audio, and cross-platform native + Wasm32 demos.
 
 ## Databases & Data Warehousing
 
-- **[AlienDB (`db`)](db.md)** ([Internals](db-internals.md)): Pure AlienQL embedded and distributed database with MVCC, WAL, 4 KiB pager, `jsonb_gin`, vector/FTS/graph, `ALNR` RPC, CDC, Zero-ETL HTAP into AlienDW, and 5-target `--lib` embedding.
+- **[AlienDB (`db`)](db.md)** ([Internals](internals/db-internals.md)): Pure AlienQL embedded and distributed database with MVCC, WAL, 4 KiB pager, `jsonb_gin`, vector/FTS/graph, `ALNR` RPC, CDC, Zero-ETL HTAP into AlienDW, and 5-target `--lib` embedding.
 - **[AlienDB Mobile (`db_mobile`)](db-mobile.md)**: On-device crash-safe storage, zero-copy `mmap` row and HNSW vector segments, opt-in `ADME v1` encryption, and iOS/Android/Wasm32 SDKs.
-- **[AlienDW (`dw`)](dw.md)** ([Internals](dw-internals.md)): Columnar lakehouse and vectorized AQL analytics engine with `ALNDW1` compression, direct Parquet/Iceberg pushdown, GPU OLAP kernels, and 4-oracle DuckDB differential fuzzing.
+- **[AlienDW (`dw`)](dw.md)** ([Internals](internals/dw-internals.md)): Columnar lakehouse and vectorized AQL analytics engine with `ALNDW1` compression, direct Parquet/Iceberg pushdown, GPU OLAP kernels, and 4-oracle DuckDB differential fuzzing.
 
 ## Machine Learning & GPU
 
-- **[Alien-ML (`ml`)](ml.md)** ([Internals](ml-internals.md), [hosted daemon prototype](designs/ml/daemon-control-plane-aln-proto.md)): Tensors, reverse-mode autodiff, kernel fusion, `.safetensors` checkpoints, direct `.aln -> PTX` GPU kernels, quantized CPU/mobile inference, and distributed DDP/ZeRO/FSDP/TP training.
-- **[AlienServe (`ext/ml/serve`)](ml-serve.md)**: Single-binary continuous-batching LLM inference server with ACR HTTP/SSE, Radix prefix caching, Paged FlashAttention, and dual-arch A100/H100 kernels.
-- **[AlienVLM (`ext/ml/vlm`)](ml-vlm.md)**: Pure-Alien + direct GPU Vision-Language multimodal inference engine (`Qwen2.5-VL`, `SigLIP`).
-- **[AlienDiffusion (`ext/ml/diffusion`)](ml-diffusion.md)**: Native Diffusion Transformer (`FLUX.1-lite-8B`, `DiT-XL-2`) engine with Pure-Alien tokenizers and whole-trajectory CUDA Graphs.
-- **[AlienEmbed (`ext/ml/embed`)](ml-embed.md)**: Zero-KV embedding and multimodal server (`Qwen3-Embedding`, `SigLIP2`, `Qwen3-VL`).
-- **[AlienAudio-GPU (`ext/ml/audio_gpu`)](ml-audio-gpu.md)**: 100% Pure-Alien (`.aln -> PTX`) dual-arch Ampere and Hopper Whisper-large-v3 ASR engine.
-- **[Recommendation Systems (`ml` RecSys)](ml-recsys.md)**: DLRM-V2, DCN-V2, MMoE/PLE, Flash-HSTU, GPU GBDT, and decomposed ACR serving.
-- **[AlienFSM](ml-fsm.md)**: Zero-stall verified constrained decoding and speculative draft-tree verification.
+- **[Alien-ML (`ml`)](ml.md)** ([Internals](internals/ml-internals.md), [hosted daemon prototype](designs/ml/daemon-control-plane-aln-proto.md)): Tensors, reverse-mode autodiff, kernel fusion, `.safetensors` checkpoints, direct `.aln -> PTX` GPU kernels, quantized CPU/mobile inference, and distributed DDP/ZeRO/FSDP/TP training.
+- **[AlienServe (`ext/ml/serve`)](ml/ml-serve.md)**: Single-binary continuous-batching LLM inference server with ACR HTTP/SSE, Radix prefix caching, Paged FlashAttention, and dual-arch A100/H100 kernels.
+- **[AlienVLM (`ext/ml/vlm`)](ml/ml-vlm.md)**: Pure-Alien + direct GPU Vision-Language multimodal inference engine (`Qwen2.5-VL`, `SigLIP`).
+- **[AlienDiffusion (`ext/ml/diffusion`)](ml/ml-diffusion.md)**: Native Diffusion Transformer (`FLUX.1-lite-8B`, `DiT-XL-2`) engine with Pure-Alien tokenizers and whole-trajectory CUDA Graphs.
+- **[AlienEmbed (`ext/ml/embed`)](ml/ml-embed.md)**: Zero-KV embedding and multimodal server (`Qwen3-Embedding`, `SigLIP2`, `Qwen3-VL`).
+- **[AlienAudio-GPU (`ext/ml/audio_gpu`)](ml/ml-audio-gpu.md)**: 100% Pure-Alien (`.aln -> PTX`) dual-arch Ampere and Hopper Whisper-large-v3 ASR engine.
+- **[Recommendation Systems (`ml` RecSys)](ml/ml-recsys.md)**: DLRM-V2, DCN-V2, MMoE/PLE, Flash-HSTU, GPU GBDT, and decomposed ACR serving.
+- **[AlienFSM](ml/ml-fsm.md)**: Zero-stall verified constrained decoding and speculative draft-tree verification.
 
 ## AlienOS & Systems
 
-- **[AlienOS App API & SDK (`os`)](os.md)** ([Internals](os-internals.md)): Three-layer capability OS SDK spanning microkernels, mobile, and desktop with zero ambient authority.
-- **[AlienOS Networking (`os.net_*`)](os-networking.md)**: Capability-enforced `AOSN1` v6-v7 networking, loopback provenance, pure IPv4/IPv6/TCP/TLS 1.3/QUIC/HTTP/2-3/DoH/DoT, HW-HAL link backend, browser `T3-Wasm` bridge, and `/dev/kvm` VirtIO-Net guests.
-- **[AlienKey Credential Vault (`os.vault_*`)](os-vault.md)**: Capability-isolated credential vault, blind agent authorization, hardware `UV = 1` unlock, `AOSVLT2` containers, and post-quantum hybrid `AOSVLTSYNC2` multi-device sync.
-- **[AlienOS Desktop Shell](os-desktop.md)**: Zero-import Wasm32 desktop kernel, compiled app Workers, TCB Launcher/Consent/SAK overlays, and live demo.
-- **[AlienOS Wireless Networking](os-wireless.md)**: Capability-isolated Wi-Fi, BLE, and cellular control plane and driver contracts.
+- **[AlienOS App API & SDK (`os`)](os.md)** ([Internals](internals/os-internals.md)): Three-layer capability OS SDK spanning microkernels, mobile, and desktop with zero ambient authority.
+- **[AlienOS Networking (`os.net_*`)](os/os-networking.md)**: Capability-enforced `AOSN1` v6-v7 networking, loopback provenance, pure IPv4/IPv6/TCP/TLS 1.3/QUIC/HTTP/2-3/DoH/DoT, HW-HAL link backend, browser `T3-Wasm` bridge, and `/dev/kvm` VirtIO-Net guests.
+- **[AlienKey Credential Vault (`os.vault_*`)](os/os-vault.md)**: Capability-isolated credential vault, blind agent authorization, hardware `UV = 1` unlock, `AOSVLT2` containers, and post-quantum hybrid `AOSVLTSYNC2` multi-device sync.
+- **[AlienOS Desktop Shell](os/os-desktop.md)**: Zero-import Wasm32 desktop kernel, compiled app Workers, TCB Launcher/Consent/SAK overlays, and live demo.
+- **[AlienOS Wireless Networking](os/os-wireless.md)**: Capability-isolated Wi-Fi, BLE, and cellular control plane and driver contracts.
 - **[AlienOS KVM Boot Guide](os-boot.md)**: Bare-metal x86-64 `/dev/kvm` boot, W^X paging, and minimal guest setup.
 - **[AlienOS Formal Verification](os-formal.md)**: Init-only Lean 4.36.0 microkernel proofs in [`bench/verify/os/`](../bench/verify/os/) (215 public / 389 total theorems covering 38/38 headline invariants, `0 sorry`, 100% `#print axioms` audited).
 
 ## Mobile, UI & Media
 
-- **[AlienTouch (`touch`)](touch.md)** ([Internals](touch-internals.md)): Cross-platform native mobile UI framework for iOS, Android, and Web PWA.
+- **[AlienTouch (`touch`)](touch.md)** ([Internals](internals/touch-internals.md)): Cross-platform native mobile UI framework for iOS, Android, and Web PWA.
 - **[AlienTouch Kit (`touch_kit`)](touch-kit.md)**: Opt-in native navigation, sheets, forms, charts, theming, and device service kit.
 - **[AlienTouch Quickstart](touch-quickstart.md)** & **[AlienTouch FAQ](touch-faq.md)**: Fast path to building and shipping iOS/Android/Web apps.
 - **[Mobile Media (`media`)](media.md)**: Pure-Alien PNG, WebP, 48 MP JPEG, GIF, BMP, EXIF, and 1080p camera pipeline codecs.

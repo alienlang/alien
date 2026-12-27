@@ -1,6 +1,6 @@
 # AlienWeb + AlienMVC Wave 8: AlienLive, Turnkey SaaS Auth & Admin, Resilient Client & Brotli Design Specification
 
-> **Status:** Shipped / Archived Historical Design Record (v7.2; 3/3 unanimous APPROVE; AlienLive, turnkey SaaS Auth & Admin, Resilient Outbound Client, pure RFC 7932 Brotli decoder, streaming compression, and Lean 4 safety models `W8-M1..W8-M5` landed on `main`; live docs: [`docs/web.md`](../../web.md), [`docs/mvc.md`](../../mvc.md), [`docs/web-internals.md`](../../web-internals.md), [`docs/internals.md`](../../internals.md)).
+> **Status:** Shipped / Archived Historical Design Record (v7.2; 3/3 unanimous APPROVE; AlienLive, turnkey SaaS Auth & Admin, Resilient Outbound Client, pure RFC 7932 Brotli decoder, streaming compression, and Lean 4 safety models `W8-M1..W8-M5` landed on `main`; live docs: [`docs/web.md`](../../web.md), [`docs/mvc.md`](../../mvc.md), [`docs/internals/web-internals.md`](../../internals/web-internals.md), [`docs/internals.md`](../../internals.md)).
 > **Related docs:** [Wave 7 Production Batteries](alien-web-wave7-design.md), [Wave 6 Production Batteries](alien-web-wave6-design.md), [AlienWeb Design](alien-web-design.md), [AlienMVC Design](alien-mvc-design.md), [Cryptography Architecture](../../cryptography.md), [ACR Runtime](../../acr.md), [Verification & Security](../../verification-and-security.md), [Codebase Size Policy](../compiler/refactoring-plan.md)
 
 Wave 8 adds three opt-in pillars to AlienWeb (`lib/web/`) and AlienMVC (`lib/mvc/`) plus five Init-only Lean 4 models (`W8-M1..W8-M5`):

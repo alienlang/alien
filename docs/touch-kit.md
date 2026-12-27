@@ -1,6 +1,6 @@
 # AlienTouch Kit (`touch_kit`): Opt-In UI and App Services Guide
 
-> **Start here:** **[Core AlienTouch Guide](touch.md)** | **[Quickstart](touch-quickstart.md)** | **[SwiftUI & Compose Codegen](designs/touch/touch-native-codegen.md)** | **[Architecture Spec](designs/touch/alien-touch-kit-design.md)** | **[Technical Internals](touch-internals.md)** | **[22 Lean 4 Proofs](../bench/verify/touch_kit/TouchKitExtractedProof.lean)**
+> **Start here:** **[Core AlienTouch Guide](touch.md)** | **[Quickstart](touch-quickstart.md)** | **[SwiftUI & Compose Codegen](designs/touch/touch-native-codegen.md)** | **[Architecture Spec](designs/touch/alien-touch-kit-design.md)** | **[Technical Internals](internals/touch-internals.md)** | **[22 Lean 4 Proofs](../bench/verify/touch_kit/TouchKitExtractedProof.lean)**
 
 **AlienTouch Kit ([`lib/touch_kit/`](../lib/touch_kit/), [`ext/touch_kit/`](../ext/touch_kit/))** is a strictly opt-in, pay-for-what-you-import batteries-included UI and App Services layer built directly on top of unmodified core AlienTouch ([`lib/touch/`](../lib/touch/), [`ext/touch/`](../ext/touch/)). Non-importing apps pay **0 B** of binary or compile overhead.
 

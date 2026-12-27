@@ -29,7 +29,7 @@
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/os/os-kvm-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/os/os-kvm-2-light.svg"><img src="assets/bench/os/os-kvm-2-light.svg" alt="AlienOS Bare-Metal KVM Benchmark 2" width="390"></picture>
 </p>
 
-- **Bare-metal `/dev/kvm` & Wasm32 parity:** Runs identically across the reference microkernel, scoped POSIX host, `/dev/kvm` bare-metal Ring-3 target ([Boot Guide](os-boot.md), [Bare-Metal Boot GIF](assets/alien-os-metal-boot-showcase.gif)), and a **96.2 KiB** gzip zero-import Wasm32 kernel ([Desktop Guide](os-desktop.md) | [Wireless Guide](os-wireless.md)).
+- **Bare-metal `/dev/kvm` & Wasm32 parity:** Runs identically across the reference microkernel, scoped POSIX host, `/dev/kvm` bare-metal Ring-3 target ([Boot Guide](os-boot.md), [Bare-Metal Boot GIF](assets/alien-os-metal-boot-showcase.gif)), and a **96.2 KiB** gzip zero-import Wasm32 kernel ([Desktop Guide](os/os-desktop.md) | [Wireless Guide](os/os-wireless.md)).
 - **Sub-microsecond capability IPC & proven access:** Mechanically extracted Lean 4 decision kernels (`0 sorry`) enforce provenance, filesystem (`AlienFS`), networking (`AlienNet`), and credential vault (`AlienKey`) isolation across every domain boundary.
 
 ---
@@ -493,8 +493,8 @@ Appendix C.
 
 ## Technical Internals & Service ABI Appendix
 
-Low-level module layouts, `framed_ro` conformance rules, stateful kernel-service wire ABIs, and host adapter plumbing live in **[`docs/os-internals.md`](os-internals.md)**:
+Low-level module layouts, `framed_ro` conformance rules, stateful kernel-service wire ABIs, and host adapter plumbing live in **[`docs/internals/os-internals.md`](internals/os-internals.md)**:
 
-- **[Module Architecture & Common `os.sys` Conventions](os-internals.md#2-module-architecture)**
-- **[`framed_ro`, Effects, Retention & Stateful `os.service` ABI](os-internals.md#9-framed_ro-effects-retention--conformance)**
-- **[Drivers, Host Adapter, File Plan, Verification & Risks](os-internals.md#11-drivers-host-adapter--shell-integration)**
+- **[Module Architecture & Common `os.sys` Conventions](internals/os-internals.md#2-module-architecture)**
+- **[`framed_ro`, Effects, Retention & Stateful `os.service` ABI](internals/os-internals.md#9-framed_ro-effects-retention--conformance)**
+- **[Drivers, Host Adapter, File Plan, Verification & Risks](internals/os-internals.md#11-drivers-host-adapter--shell-integration)**

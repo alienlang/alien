@@ -1,8 +1,8 @@
 # AlienMVC Technical Internals, Formal Verification & Full Benchmarks (`mvc`)
 
-> **Looking for the developer quickstart, schemas/models, compile-time views, live streams, Universal 4-platform apps, auth, and admin console?** Start with the **[AlienMVC User Guide](mvc.md)** (and **[Alien App Builder Guide](app-builder.md)**).
+> **Looking for the developer quickstart, schemas/models, compile-time views, live streams, Universal 4-platform apps, auth, and admin console?** Start with the **[AlienMVC User Guide](../mvc.md)** (and **[Alien App Builder Guide](../app-builder.md)**).
 
-This technical appendix holds the formal Lean 4 verification breakdown (`143` public abstract-model theorems, `0 sorry`) and the complete 6-arm Multi-User Board MVC benchmark profile extracted verbatim from [`docs/mvc.md`](mvc.md).
+This technical appendix holds the formal Lean 4 verification breakdown (`143` public abstract-model theorems, `0 sorry`) and the complete 6-arm Multi-User Board MVC benchmark profile extracted verbatim from [`docs/mvc.md`](../mvc.md).
 
 ---
 
@@ -10,13 +10,13 @@ This technical appendix holds the formal Lean 4 verification breakdown (`143` pu
 
 ### Pure & Full-Stack Test Suites
 
-- **[`mvc.test_pure`](../lib/mvc/test_pure.aln)** (`--caps none --strict-types`): socket-free `MvcTestClient` with deterministic `MvcEntropy`, cookie jar, auto-CSRF extraction, and clock travel (`test-with-clock`) for fast unit testing of routes, auth, CSRF, validation, and redirects.
-- **[`mvc.test_acr`](../lib/mvc/test_acr.aln)** (`--acr --strict-types`): `MvcAcrTestEnv` + loopback `MvcHttpClient` over `DurableMemory` with fault-injection helpers (`test-inject-fence!`, `test-revoke-sid!`).
+- **[`mvc.test_pure`](../../lib/mvc/test_pure.aln)** (`--caps none --strict-types`): socket-free `MvcTestClient` with deterministic `MvcEntropy`, cookie jar, auto-CSRF extraction, and clock travel (`test-with-clock`) for fast unit testing of routes, auth, CSRF, validation, and redirects.
+- **[`mvc.test_acr`](../../lib/mvc/test_acr.aln)** (`--acr --strict-types`): `MvcAcrTestEnv` + loopback `MvcHttpClient` over `DurableMemory` with fault-injection helpers (`test-inject-fence!`, `test-revoke-sid!`).
 - **AlienLive suites**:
-  - [`tests/mvc/mvc_w8_live_pure_test.aln`](../tests/mvc/mvc_w8_live_pure_test.aln) (`--caps none --strict-types`, `-O2`, `-O1`, `--gc-size 65536`): checks grammar, parity with `alien_live.js`, tree limits, keyed diff under a DOM-equivalence oracle, schema/admission, channels, and router rows.
-  - [`tests/mvc/mvc_w8_live_acr_test.aln`](../tests/mvc/mvc_w8_live_acr_test.aln) (`--acr`, `-O2`, `-O1`): checks the H1 `BootCell` probe with live `live-patch` frames, 64-op batches, guard/tenant fences, lossy-lane probe re-arm, registry caps, credits, GCRA, revocation, drain, and attach floods against `stream-revoke`.
-  - [`tests/web/server/w8_browser_test.aln`](../tests/web/server/w8_browser_test.aln): runs browser-side checks (prints `[SKIP] w8_browser_test: headless browser not found` unless a headless browser is on `PATH`).
-- **Integrated full-stack suite**: [`tests/mvc/mvc_w8_integrated_test.aln`](../tests/mvc/mvc_w8_integrated_test.aln) (`--acr --strict-types`, `-O2`, `-O1`) boots AlienLive, `mvc.auth_flows`, and a `defadmin` console in one H1 process behind an app `BootCell`, with `on-revoke` calling `live-revoke-hook`.
+  - [`tests/mvc/mvc_w8_live_pure_test.aln`](../../tests/mvc/mvc_w8_live_pure_test.aln) (`--caps none --strict-types`, `-O2`, `-O1`, `--gc-size 65536`): checks grammar, parity with `alien_live.js`, tree limits, keyed diff under a DOM-equivalence oracle, schema/admission, channels, and router rows.
+  - [`tests/mvc/mvc_w8_live_acr_test.aln`](../../tests/mvc/mvc_w8_live_acr_test.aln) (`--acr`, `-O2`, `-O1`): checks the H1 `BootCell` probe with live `live-patch` frames, 64-op batches, guard/tenant fences, lossy-lane probe re-arm, registry caps, credits, GCRA, revocation, drain, and attach floods against `stream-revoke`.
+  - [`tests/web/server/w8_browser_test.aln`](../../tests/web/server/w8_browser_test.aln): runs browser-side checks (prints `[SKIP] w8_browser_test: headless browser not found` unless a headless browser is on `PATH`).
+- **Integrated full-stack suite**: [`tests/mvc/mvc_w8_integrated_test.aln`](../../tests/mvc/mvc_w8_integrated_test.aln) (`--acr --strict-types`, `-O2`, `-O1`) boots AlienLive, `mvc.auth_flows`, and a `defadmin` console in one H1 process behind an app `BootCell`, with `on-revoke` calling `live-revoke-hook`.
   - Over live loopback HTTP and SSE, logout and `af/auth-set-role!` each close an open `GET /mvc/stream` (`mvc-revoked`, then EOF) and reject the old cookie.
   - The `(:step-up af/auth-step-up-pins-a2 appdeps-auth)` console refuses edits with `403` until passkey step-up mints a `stepup-ok` marker, commits with one audit row, fails closed again after logout, and shuts down with zero lingering actors or sockets.
 
@@ -45,18 +45,18 @@ make test-mvc
 
 Two proof files cover shipped code. Their Lean definitions are extracted from `lib/mvc`, and the target fails when the extraction is stale or when a planted production fault survives:
 
-- [`MvcGuardProofs.lean`](../bench/verify/mvc/MvcGuardProofs.lean) (14 claims):
+- [`MvcGuardProofs.lean`](../../bench/verify/mvc/MvcGuardProofs.lean) (14 claims):
   - Every target that `redirect-to`, `redirect-with-flash` or the OIDC login accepts keeps the browser on the current site, including `//host`, backslash, control-character and scheme tricks.
   - Distinct `(boot-epoch, worker-slot, seal-seq)` allocations give distinct 12-byte nonces, and out-of-range fields give an error.
   - A repository write needs a valid changeset for the same model and operation. A recorded error blocks every write, also in a changeset that a generated builder makes in one step.
-  - [`mvc_w8_oidc_acr_test.aln`](../tests/mvc/mvc_w8_oidc_acr_test.aln) logs in with hostile `return_to` targets, so the login flow cannot skip the check unnoticed.
-- [`SyncCursorProofs.lean`](../bench/verify/mvc/SyncCursorProofs.lean) (15 claims): the client applies only the next delta of its channel and generation, asks for a snapshot after a gap, never installs an older one, and stays revoked until it is reauthorized. The AlienPic clients call `sync-cursor-advance`. In this repository only tests call the other two entry points, `sync-cursor-apply-snapshot` and `sync-cursor-reauthorize`.
+  - [`mvc_w8_oidc_acr_test.aln`](../../tests/mvc/mvc_w8_oidc_acr_test.aln) logs in with hostile `return_to` targets, so the login flow cannot skip the check unnoticed.
+- [`SyncCursorProofs.lean`](../../bench/verify/mvc/SyncCursorProofs.lean) (15 claims): the client applies only the next delta of its channel and generation, asks for a snapshot after a gap, never installs an older one, and stays revoked until it is reauthorized. The AlienPic clients call `sync-cursor-advance`. In this repository only tests call the other two entry points, `sync-cursor-apply-snapshot` and `sync-cursor-reauthorize`.
 
 Not covered: allowlisted external redirects, the nonce allocator, wire parsing and the server broker.
 
 The older file is a model written by hand. It does not check the shipped code.
 
-[`bench/verify/mvc/AlienMvcSafety.lean`](../bench/verify/mvc/AlienMvcSafety.lean) proves **143 public Lean 4.36.0 theorems** (Init core only; `0` `sorry`, `0` `admit`, `0` custom axioms) over **eight abstract executable state-transition models**.
+[`bench/verify/mvc/AlienMvcSafety.lean`](../../bench/verify/mvc/AlienMvcSafety.lean) proves **143 public Lean 4.36.0 theorems** (Init core only; `0` `sorry`, `0` `admit`, `0` custom axioms) over **eight abstract executable state-transition models**.
 
 These models are abstract rather than extracted Alien code; escaping, decoding, authentication, atomic DB commits, and broker mailbox serialization are explicit boundary assumptions complemented by the live unit, adversarial, and crash-injection test suites:
 
@@ -93,15 +93,15 @@ make verify-mvc
 ## 13. Benchmarks & Performance Profile
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/mvc-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/mvc-1-light.svg"><img src="assets/bench/mvc-1-light.svg" alt="AlienMVC M1: SSR Index (req/s)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web/mvc-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web/mvc-2-light.svg"><img src="assets/bench/web/mvc-2-light.svg" alt="AlienMVC M2: JSON REST API (req/s)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/mvc-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/mvc-3-light.svg"><img src="assets/bench/mvc-3-light.svg" alt="AlienMVC M3: Form POST Create (req/s)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web/mvc-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web/mvc-4-light.svg"><img src="assets/bench/web/mvc-4-light.svg" alt="AlienMVC M4: Validation 422 (req/s)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web/mvc-5-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web/mvc-5-light.svg"><img src="assets/bench/web/mvc-5-light.svg" alt="AlienMVC: Feature-Parity App LOC" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web/mvc-6-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web/mvc-6-light.svg"><img src="assets/bench/web/mvc-6-light.svg" alt="AlienMVC: Peak Read RSS (VmHWM)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/bench/mvc-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../assets/bench/mvc-1-light.svg"><img src="../assets/bench/mvc-1-light.svg" alt="AlienMVC M1: SSR Index (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/bench/web/mvc-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../assets/bench/web/mvc-2-light.svg"><img src="../assets/bench/web/mvc-2-light.svg" alt="AlienMVC M2: JSON REST API (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/bench/mvc-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../assets/bench/mvc-3-light.svg"><img src="../assets/bench/mvc-3-light.svg" alt="AlienMVC M3: Form POST Create (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/bench/web/mvc-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../assets/bench/web/mvc-4-light.svg"><img src="../assets/bench/web/mvc-4-light.svg" alt="AlienMVC M4: Validation 422 (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/bench/web/mvc-5-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../assets/bench/web/mvc-5-light.svg"><img src="../assets/bench/web/mvc-5-light.svg" alt="AlienMVC: Feature-Parity App LOC" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/bench/web/mvc-6-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../assets/bench/web/mvc-6-light.svg"><img src="../assets/bench/web/mvc-6-light.svg" alt="AlienMVC: Peak Read RSS (VmHWM)" width="390"></picture>
 </p>
 
-Measured on the feature-matched **Multi-User Board MVC Benchmark** ([`bench/web/mvc/README.md`](../bench/web/mvc/README.md) with mobile-readable Light/Dark panels above, [`results.json`](../bench/web/mvc/results.json), and desktop overview SVG [`docs/assets/charts/alienmvc-benchmarks.svg`](assets/charts/alienmvc-benchmarks.svg) via [`bench/web/mvc/render_svg.aln`](../bench/web/mvc/render_svg.aln)):
+Measured on the feature-matched **Multi-User Board MVC Benchmark** ([`bench/web/mvc/README.md`](../../bench/web/mvc/README.md) with mobile-readable Light/Dark panels above, [`results.json`](../../bench/web/mvc/results.json), and desktop overview SVG [`docs/assets/charts/alienmvc-benchmarks.svg`](../assets/charts/alienmvc-benchmarks.svg) via [`bench/web/mvc/render_svg.aln`](../../bench/web/mvc/render_svg.aln)):
 
 - **Key runtime & library optimizations**:
   - SWAR header lowering, compact `30-81 B` (`39 B` typical) ChaCha20 sessions over native AVX2/NEON AEAD, cached `CookieCfg` AAD, lazy BREACH CSRF remask, lazy SID encoding, and ChaCha20-expanded 16-turn entropy pools.
@@ -201,7 +201,7 @@ Measured on the feature-matched **Multi-User Board MVC Benchmark** ([`bench/web/
 **Methodology notes:**
 - `*` Python sums 4 worker processes (`VmHWM` is an upper bound due to shared CoW pages).
 - **Per-arm storage & cookies**: AlienMVC and Raw AlienWeb run full MVCC transactions (`db.store` + `db.rowpack`) + ChaCha20-Poly1305 AEAD (`30-81 B` compact payload, `39 B` typical for anonymous sessions); Go uses `sync.RWMutex` slices + AES-256-GCM; Bun and Node.js use `worker_threads` + AES-256-GCM; Python uses SQLite WAL (`synchronous=OFF`) + stdlib SHA-256-CTR + HMAC-SHA256.
-- **Response sizes & reuse**: see [`bench/web/mvc/README.md`](../bench/web/mvc/README.md) for exact response body sizes (`20,201 B` M1, `7,134-8,134 B` M2, `678 B` on both Raw AlienWeb and AlienMVC M4 / `625 B` Go/Bun/Node/Python M4) and reconnect counts (**`0`** across all 6 arms and all 120 samples).
+- **Response sizes & reuse**: see [`bench/web/mvc/README.md`](../../bench/web/mvc/README.md) for exact response body sizes (`20,201 B` M1, `7,134-8,134 B` M2, `678 B` on both Raw AlienWeb and AlienMVC M4 / `625 B` Go/Bun/Node/Python M4) and reconnect counts (**`0`** across all 6 arms and all 120 samples).
 - **`SafeHtmlBuilder` microbenchmark**:
   - SIMD-accelerated `html-dx-render-flat` `defview` M1: **`32.8 us/page`** (`32.6-33.1 us`, **`30,523 pages/s`**).
   - Deferred `TablePage`: `14.3 us/page` (`14.1-14.5 us`, `69,847 pages/s`).

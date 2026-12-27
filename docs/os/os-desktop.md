@@ -1,19 +1,19 @@
 <p>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-os-banner-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/alien-os-banner-light.svg">
-    <img src="assets/alien-os-banner-light.svg" alt="AlienOS Desktop Shell User Guide" width="440">
+    <source media="(prefers-color-scheme: dark)" srcset="../assets/alien-os-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="../assets/alien-os-banner-light.svg">
+    <img src="../assets/alien-os-banner-light.svg" alt="AlienOS Desktop Shell User Guide" width="440">
   </picture>
 </p>
 
 # AlienOS Desktop Shell User Guide
 
-**AlienOS Desktop Shell** ([`examples/alien_os/desktop/`](../examples/alien_os/desktop/README.md)) is a pure-Alien, capability-isolated microkernel desktop environment running across two execution profiles: a **zero-server `T3-Wasm` browser desktop** with zero ambient Wasm imports and a **bare-metal `T3-HW` KVM desktop** backed by hardware Ring-3 CR3 isolation, LAPIC timer/IPI preemption, and TPM 2.0 CRB NV counters.
+**AlienOS Desktop Shell** ([`examples/alien_os/desktop/`](../../examples/alien_os/desktop/README.md)) is a pure-Alien, capability-isolated microkernel desktop environment running across two execution profiles: a **zero-server `T3-Wasm` browser desktop** with zero ambient Wasm imports and a **bare-metal `T3-HW` KVM desktop** backed by hardware Ring-3 CR3 isolation, LAPIC timer/IPI preemption, and TPM 2.0 CRB NV counters.
 
 **Try the live interactive zero-server demo:** [https://alienlang.github.io/alien/desktop/](https://alienlang.github.io/alien/desktop/) (unlock with fixture passphrase `alien-demo-unlock`, then open **Attack Lab** inside `SecInspector` or toggle the lazy-loaded **V16 HTML5** engine inside `AlienBrowser`).
 
 <p align="center">
-  <img src="assets/alien-os-desktop-showcase.gif" alt="AlienOS Desktop Shell interactive showcase" width="640">
+  <img src="../assets/alien-os-desktop-showcase.gif" alt="AlienOS Desktop Shell interactive showcase" width="640">
 </p>
 
 *Live-captured zero-server `T3-Wasm` AlienOS Desktop (`640x400`, 24 frames): trusted passphrase unlock, TCB Launcher, interactive drag and authoritative WM 2.0 `x=4`/`x=642` Snap-Left/Snap-Right tiling (`AlienFiles` + `AlienBrowser` with atomic `dom=100` `SUB` sync), `AlienTerm` (`dom=4`, `--caps none`), live Camera and Mic consent with dual `CAM` + `MIC` strip indicators, `SecInspector` grant auditing, and SAK teardown.*
@@ -26,20 +26,20 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../bench/alien_os/charts/desktop_bench_dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="../bench/alien_os/charts/desktop_bench_light.svg">
-    <img src="../bench/alien_os/charts/desktop_bench_light.svg" alt="AlienOS Desktop compositor and routing benchmark" width="520">
+    <source media="(prefers-color-scheme: dark)" srcset="../../bench/alien_os/charts/desktop_bench_dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="../../bench/alien_os/charts/desktop_bench_light.svg">
+    <img src="../../bench/alien_os/charts/desktop_bench_light.svg" alt="AlienOS Desktop compositor and routing benchmark" width="520">
   </picture>
 </p>
 
-Verified metrics from [`bench/alien_os/results/desktop_results.json`](../bench/alien_os/results/desktop_results.json) (matching 52-bit `1280x40` strip FNV-1a digest `1105983313066077` across Alien Native, C11 `-O3`, V8 JS, and Alien Wasm32) and [`build_desktop.aln`](../examples/alien_os/desktop/build_desktop.aln):
+Verified metrics from [`bench/alien_os/results/desktop_results.json`](../../bench/alien_os/results/desktop_results.json) (matching 52-bit `1280x40` strip FNV-1a digest `1105983313066077` across Alien Native, C11 `-O3`, V8 JS, and Alien Wasm32) and [`build_desktop.aln`](../../examples/alien_os/desktop/build_desktop.aln):
 
 - **Cold Kernel Footprint (`alien_os_desktop.wasm`, with built-in persistent AlienFS, WM 2.0, Capability Clipboard, AlienStore staging & Lean-extracted session/V2 SMs):**
-  - **311.4 KiB** gzip (`318,855 B` gzip `<= 385,000 B` ratchet / `802,984 B` raw; optional fixture-only [`desktop_core_wasm.aln`](../examples/alien_os/desktop/desktop_core_wasm.aln) is **195.8 KiB** gzip)
+  - **311.4 KiB** gzip (`318,855 B` gzip `<= 385,000 B` ratchet / `802,984 B` raw; optional fixture-only [`desktop_core_wasm.aln`](../../examples/alien_os/desktop/desktop_core_wasm.aln) is **195.8 KiB** gzip)
   - **0** Wasm imports (`19` C-ABI function exports plus `memory`)
   - **0 B** `T2` desktop symbol delta
 - **Boot View-Model Module (`alien_desktop_ui.wasm`, `0` imports, stateless):**
-  - Holds panel layouts, input and presentation decisions, Wasm admission checks and AlienFS browser store framing in pure Alien ([`desktop_ui_wasm.aln`](../examples/alien_os/desktop/desktop_ui_wasm.aln)); [`desktop_core.mjs`](../examples/alien_os/desktop/web/desktop_core.mjs) turns its replies into DOM nodes and effects.
+  - Holds panel layouts, input and presentation decisions, Wasm admission checks and AlienFS browser store framing in pure Alien ([`desktop_ui_wasm.aln`](../../examples/alien_os/desktop/desktop_ui_wasm.aln)); [`desktop_core.mjs`](../../examples/alien_os/desktop/web/desktop_core.mjs) turns its replies into DOM nodes and effects.
   - The page verifies its SHA-256 pin and binds it before the kernel boots. It adds about **97 KiB** gzip to the cold boot (`<= 120 KiB` cap).
   - Secrets stay out of it: a panel names a password or recovery key by reference and the page fills in the text.
 - **Lazy Opt-In Wasm32 Modules (`0 B` fetched on cold boot):**
@@ -51,7 +51,7 @@ Verified metrics from [`bench/alien_os/results/desktop_results.json`](../bench/a
 - **Compositor & Input Routing Latency (Native x86-64, pinned idle physical core, `host_load_1m = 36.66`):**
   - **8.81 us** p50 (`14.89 us` p99) `1280x800` 10% clustered damage composition (`0.98x` vs C11 `-O3` at `8.61 us` p50 / `12.21 us` p99, `Active WIP (optimization in progress)`; **1.88x** faster than V8 JS at `16.59 us`)
   - **88.78 us** p50 (`103.36 us` p99) `1280x800` 100% full damage composition (**1.48x** faster p50 and **1.43x** faster p99 than matched-source C11 `-O3` at `131.58 us` / `147.89 us`, and **1.82x** faster than V8 JS at `161.63 us`, via `-O2` bulk-fill dispatch and guarded affine fill dead-store trimming)
-  - **0.023 us** (`23 ns`) p50 input focus routing; **2 ns** p50 (`2 ns` p99) inlined `Root6` commit guard (C11 [`desktop_c_ref.c`](../bench/alien_os/rivals/desktop_c_ref.c) marks `root6_commit_ok` `noinline, noipa` -> `7 ns`, different call contract; V8 JS `12.11 ns`); **4.18 us** `Compact48` decode (`5.57 us` p99); **2.19 ms** still PNG encode (`2.93 ms` p99); **223 us** adverse 56-surface scene
+  - **0.023 us** (`23 ns`) p50 input focus routing; **2 ns** p50 (`2 ns` p99) inlined `Root6` commit guard (C11 [`desktop_c_ref.c`](../../bench/alien_os/rivals/desktop_c_ref.c) marks `root6_commit_ok` `noinline, noipa` -> `7 ns`, different call contract; V8 JS `12.11 ns`); **4.18 us** `Compact48` decode (`5.57 us` p99); **2.19 ms** still PNG encode (`2.93 ms` p99); **223 us** adverse 56-surface scene
   - **3.29 us** p50 (`4.57 us` p99) safe dynamic 1-row L1 TCB strip self-check (p50-only **1.01x** ahead of matched C11 `-O3` 1-row L1 ref at `3.31 us`; p99 `4.57 us` trails C11 `3.42 us`, `Active WIP (optimization in progress)`; **3.00x** faster than full 204.8 KiB C11 scratch `9.84 us`, **21.69x** faster than V8 JS `71.24 us`; `0` bounds checks, delta-skipping glyph loops, 32 B seed doubling, 32B-aligned zero-peel AVX2 `vpxor+vptest`)
 - **Compositor & Input Routing Latency (`T3-Wasm`, Node v24; Wasm32 reports 500-op compose / 25-op strip batch-mean p50/p99 alongside V8 JS per-op p50/p99):**
   - **9.91 us** batch-mean p50 (`10.10 us` batch-mean p99) `1280x800` 10% clustered damage composition (V8 JS per-op reference: `16.59 us` p50 / `205.12 us` p99)
@@ -68,7 +68,7 @@ Verified metrics from [`bench/alien_os/results/desktop_results.json`](../bench/a
 
 ## Architecture & Trusted Path
 
-AlienOS Desktop separates every application, media decoder, browser tab, and system overlay into distinct capability-confined domains governed by a single verified `AOSD1` topology certificate ([`lib/os/ui_mods/ui_profiles.aln`](../lib/os/ui_mods/ui_profiles.aln)).
+AlienOS Desktop separates every application, media decoder, browser tab, and system overlay into distinct capability-confined domains governed by a single verified `AOSD1` topology certificate ([`lib/os/ui_mods/ui_profiles.aln`](../../lib/os/ui_mods/ui_profiles.aln)).
 
 - **Canonical 8-Row `AOSD1` Topology (`lib/os/ui_mods/ui_profiles.aln`, `11` Runtime Domains incl. `dom=1/2` & `dom=100`):**
   - **System & TCB Domains:** `dom=1` (`os.init` / session lock), `dom=2` (system confirm), `dom=11` (`SecInspector` read-only provenance & grant auditor), `dom=14` (TCB display/compositor/WM authority), and `dom=16` (audio/media arbiter).
@@ -85,17 +85,17 @@ AlienOS Desktop separates every application, media decoder, browser tab, and sys
   - All sensitive actions (Launcher, Camera/Mic consent, Photo Picker consent, Cross-Domain Clipboard Paste `SYSTGT-CLIPBOARD = 8`, Store Install `CONSENT-INSTALL = 8`, Grant Revocation, and SAK System Menu) render at full luminance on Layer 3 over 35%-dimmed application layers and enforce a 400 ms exposure delay before accepting approval.
 - **Zero-Import `T3-Wasm` Microkernel (`alien_os_desktop.wasm`):**
   - Compiled from
-    [`examples/alien_os/desktop/desktop_wasm.aln`](../examples/alien_os/desktop/desktop_wasm.aln) (thin ~346
-    LOC `!ffi` shell backed by Lean-extracted [`lib/os/ui_session_sm.aln`](../lib/os/ui_session_sm.aln),
-    [`lib/os/ui_v2_sm.aln`](../lib/os/ui_v2_sm.aln), [`lib/os/ui_mods/ui_svc_v2.aln`](../lib/os/ui_mods/ui_svc_v2.aln), and
-    [`lib/os/ui_mods/ui_svc_wm.aln`](../lib/os/ui_mods/ui_svc_wm.aln) plus built-in persistent AlienFS) with **0 Wasm
+    [`examples/alien_os/desktop/desktop_wasm.aln`](../../examples/alien_os/desktop/desktop_wasm.aln) (thin ~346
+    LOC `!ffi` shell backed by Lean-extracted [`lib/os/ui_session_sm.aln`](../../lib/os/ui_session_sm.aln),
+    [`lib/os/ui_v2_sm.aln`](../../lib/os/ui_v2_sm.aln), [`lib/os/ui_mods/ui_svc_v2.aln`](../../lib/os/ui_mods/ui_svc_v2.aln), and
+    [`lib/os/ui_mods/ui_svc_wm.aln`](../../lib/os/ui_mods/ui_svc_wm.aln) plus built-in persistent AlienFS) with **0 Wasm
     imports** and 1 linear memory (`<= 385,000 B` gzip budget; `19` C-ABI function exports).
   - Exposes MAC-authenticated disjoint host/app handles, honest two-step presentation handoffs (`host_report_present`), strict 1:1 DPR view qualification, sticky `framed_ro` view-only latching if embedded in an iframe, split `ptr_fence_gen` vs `session_fence_gen` fencing, and a kernel-owned ordered pointer ingress queue.
   - Each of the 6 certified built-in application and decoder workers (`alien_files`, `alien_term`, `alien_browser`, `alien_pic`, `sec_inspector`, `ui_decode`) compiles under `TC1` (`--wasm-import-memory`, zero Section 5 defined memory, `<= 64` pages for `alien_term.wasm`) and passes binary schema and SHA-256 CID pinning before instantiation.
 - **Bare-Metal `T3-HW` Hardware Profile (`/dev/kvm` & AArch64 Freestanding Leaves):**
   - Runs the same verified AlienOS decision kernel on x86-64 hardware with 6 freestanding Typed Alien-S
     compositor/strip leaves
-    ([`examples/alien_os/desktop_hw/desktop_hw_leaves.aln`](../examples/alien_os/desktop_hw/desktop_hw_leaves.aln),
+    ([`examples/alien_os/desktop_hw/desktop_hw_leaves.aln`](../../examples/alien_os/desktop_hw/desktop_hw_leaves.aln),
     `<= 6` ABI words each, verified by `alien-ir-verify --strict-unpriv`), per-domain Ring-3 CR3 page
     tables, LAPIC timer/IPI preemption, VirtIO-Blk A/B persistence, TPM 2.0 CRB NV monotonic counters, an
     interactive Unix-socket VMM fixture (`--interactive-sock` / `--snap-dir` with priority `SAK`
@@ -107,7 +107,7 @@ AlienOS Desktop separates every application, media decoder, browser tab, and sys
 
 ## Flagship Apps, WM 2.0, Capability Clipboard, AlienStore, Live Media DSP & Security Attack Lab
 
-- **Window Manager 2.0 ([`lib/os/wm.aln`](../lib/os/wm.aln) & `lib/os/ui_mods/ui_svc_v2.aln`):**
+- **Window Manager 2.0 ([`lib/os/wm.aln`](../../lib/os/wm.aln) & `lib/os/ui_mods/ui_svc_v2.aln`):**
   - Authoritative TCB snap-tiling (`WM-SNAP-LEFT` at `x=4`, `WM-SNAP-RIGHT` at `x=642` with a 4 px gutter, `WM-SNAP-MAX`, and `WM-SNAP-NONE` restore) with automatic `dom=100` `SUB` synchronization and narrow/sub-minimum `"Viewport too small"` suspension (`ptr_fence_gen` bump only).
   - Kernel-owned ordered pointer ingress/dispatch queue handling DOM mouse chords (`buttons: 1 -> 5 -> 4`) and touch/pen drags (`button = -1` on `MOVE`) under split pointer vs session fences.
 - **Capability-Scoped Clipboard (`SYSTGT-CLIPBOARD = 8`):**
@@ -119,14 +119,14 @@ AlienOS Desktop separates every application, media decoder, browser tab, and sys
 - **AlienTerm (`dom=4`, `alien_term.wasm`, `~13.7 KiB` gz):**
   - Capability-scoped developer shell (`--caps none`) supporting `help`, `clear`, `whoami`, `caps`, `wm`, `clip`, `fs ls`/`fs cat` (fail-closed `ERR_PERM`), `eval <expr>` (executed inside compiled `alien_term.wasm` with a 250 ms terminate watchdog and 3-in-60s restart budget), and `lock` hint.
   - Queries self-only `ui_self_info` (omitting `boot_id`, global generation counters, and all foreign domain state to preserve WO11 noninterference).
-- **Opt-In Live Hardware Camera/Mic & Compiled [`lib/audio_rt`](../lib/audio_rt/) DSP Monitor (`alien_audio_dsp.unshared.wasm`, `2.5 KiB` gz):**
+- **Opt-In Live Hardware Camera/Mic & Compiled [`lib/audio_rt`](../../lib/audio_rt/) DSP Monitor (`alien_audio_dsp.unshared.wasm`, `2.5 KiB` gz):**
   - Defaults to deterministic `'fixture'` capture while offering opt-in browser `getUserMedia` `'live'`
     capture governed by one kernel-owned `MediaSlotState` per sensor (`CAMERA = 3`, `MIC = 4`), real kernel
     `CapturePermit` + Root 15 checks, separated `PAUSE` vs `TERMINAL` browser lifecycle handling
     (`visibilitychange`, `pagehide`, `pageshow`, `track.onended`), unified `500 ms` `M-HW-STOP` drain, and a
     continuous-phase `147/160` 44.1 to 48 kHz broker resampler (leaving
-    [`desktop_worklet.mjs`](../examples/alien_os/desktop/web/desktop_worklet.mjs) unmodified).
-  - Lazily attaches the zero-import compiled 18-channel `alien_audio_dsp.unshared.wasm` (`2,547 B` gz, 136 Lean 4 certificate theorems) on a self-contained digest-pinned [`desktop_adsp_processor.mjs`](../examples/alien_os/desktop/web/desktop_adsp_processor.mjs) worklet strictly after `SLOT-ACTIVE`, driving the TCB Audio Monitor (16-band spectrum, RMS/peak dB, spectral-flatness VAD) with full failure isolation (`"DSP meter unavailable"` without interrupting `MicCap`).
+    [`desktop_worklet.mjs`](../../examples/alien_os/desktop/web/desktop_worklet.mjs) unmodified).
+  - Lazily attaches the zero-import compiled 18-channel `alien_audio_dsp.unshared.wasm` (`2,547 B` gz, 136 Lean 4 certificate theorems) on a self-contained digest-pinned [`desktop_adsp_processor.mjs`](../../examples/alien_os/desktop/web/desktop_adsp_processor.mjs) worklet strictly after `SLOT-ACTIVE`, driving the TCB Audio Monitor (16-band spectrum, RMS/peak dB, spectral-flatness VAD) with full failure isolation (`"DSP meter unavailable"` without interrupting `MicCap`).
 - **AlienFiles (`dom=3`) & Sandboxed Decoder (`dom=17`):**
   - Manages local documents and `.png` images over OPFS persistence with automatic in-memory fallback when OPFS is unavailable.
   - Supports create, edit, save, delete, and `Open Pic` handoff, with thumbnail decoding routed through the W6-bounded `ui_decode.wasm` worker pool.
@@ -136,12 +136,12 @@ AlienOS Desktop separates every application, media decoder, browser tab, and sys
 - **AlienBrowser (`dom=5` + `dom=100` `SUB`) & Opt-In Lazy V16 Engine:**
   - Renders browser chrome in `dom=5` hosting a commit-only `dom=100` `KIND-SUB` tab surface framed by a 2 px gold TCB cross-domain border.
   - Enforces fail-closed offline `TabPolicy` (`alien://` pages only; blocks `javascript:`, `data:`, `file:`, `http:`, and `https:` schemes with zero network fetches).
-  - Includes an opt-in, strictly lazy-loaded **AlienBrowser V16 Wasm Engine** ([`examples/alien_os/desktop/web/desktop_browser_v16_bridge.mjs`](../examples/alien_os/desktop/web/desktop_browser_v16_bridge.mjs) + `alien_browser_v16.wasm`, `717,619 B` raw / `297,774 B` gzip, `290.8 KiB`, **0 Wasm imports**):
+  - Includes an opt-in, strictly lazy-loaded **AlienBrowser V16 Wasm Engine** ([`examples/alien_os/desktop/web/desktop_browser_v16_bridge.mjs`](../../examples/alien_os/desktop/web/desktop_browser_v16_bridge.mjs) + `alien_browser_v16.wasm`, `717,619 B` raw / `297,774 B` gzip, `290.8 KiB`, **0 Wasm imports**):
     - Cold desktop boot fetches **0 B** of `alien_browser_v16.wasm`, keeping cold `alien_os_desktop.wasm` untouched.
     - Activating **V16 HTML5** fetches and SHA-256-verifies `alien_browser_v16.wasm` against `desktop_manifest.json` before `WebAssembly.compile`, then renders local `alien://os/html5-lab` presets (**Grid Dashboard**, **CSS Cards & Tokens**, and **Interactive DOM Test**) directly to RGBA pixels on an isolated `<canvas>` with zero host DOM HTML injection.
 - **SecInspector (`dom=11`) & Live Interactive Attack Lab:**
   - Displays live domain provenance and active capability grants from kernel `ui_inspect`, with TCB-confirmed single-grant revocation.
-  - Click **Attack Lab** ([`examples/alien_os/desktop/web/desktop_attack_lab.mjs`](../examples/alien_os/desktop/web/desktop_attack_lab.mjs)) to run **5 one-click adversarial attacks** (or **Run All 5 Attacks**) against a disposable isolated Wasm32 kernel instance cloned from the verified boot module (never mutating the live user session):
+  - Click **Attack Lab** ([`examples/alien_os/desktop/web/desktop_attack_lab.mjs`](../../examples/alien_os/desktop/web/desktop_attack_lab.mjs)) to run **5 one-click adversarial attacks** (or **Run All 5 Attacks**) against a disposable isolated Wasm32 kernel instance cloned from the verified boot module (never mutating the live user session):
     1. **Spoof TCB Strip Paint:** Untrusted `dom=6` attempts privileged layer surface creation (`ui_surface_create` kind `2`) and a forged `host_commit_tcb_frame`; kernel rejects both (`ERR_ARG` / `ERR_PERM`) and verifies `strip_verified === true` with exact before/after framebuffer SHA-256 parity.
     2. **Rogue Camera Snap (No Consent):** Untrusted `dom=6` calls `ui_media_place` and `ui_media_recv` without an active `CameraCap`; kernel denies both (`ERR_PERM`) and confirms the TCB `CAM` indicator remains OFF.
     3. **Cross-Domain File Exfiltration (`dom=6 -> dom=4`):** Untrusted `dom=6` calls `ui_object_tile` and `ui_tile_export` on a private `AlienFiles` object without a `PHOTO-PICK` grant; kernel rejects both (`ERR_PERM`) and logs live `ui_inspect` provenance rows.
@@ -154,9 +154,9 @@ AlienOS Desktop separates every application, media decoder, browser tab, and sys
 
 ## Formal Verification Summary
 
-AlienOS Desktop invariants are machine-checked in Init-only Lean 4 with **0 `sorry`** and **0 custom axioms** (`#print axioms` audited by `make verify-os-ui`; see [`docs/verification-and-security.md`](verification-and-security.md)):
+AlienOS Desktop invariants are machine-checked in Init-only Lean 4 with **0 `sorry`** and **0 custom axioms** (`#print axioms` audited by `make verify-os-ui`; see [`docs/verification-and-security.md`](../verification-and-security.md)):
 
-- **Verified Proof Modules ([`bench/verify/os/`](../bench/verify/os/)):** `OsUiAccessExtracted`,
+- **Verified Proof Modules ([`bench/verify/os/`](../../bench/verify/os/)):** `OsUiAccessExtracted`,
   `OsUiAccessSafety`, `OsUiAccessObligations`, `AlienOsDesktopCert`, `OsUiHwSmExtracted`, `OsUiHwSmSafety`,
   `OsUiProtoSmExtracted`, `OsUiProtoSmSafety`, `OsUiMediaSmExtracted`, `OsUiMediaSmSafety`,
   `OsUiCompositorExtracted`, `OsUiCompositorSafety`, `OsUiSessionSmExtracted`, `OsUiSessionSmSafety`,
@@ -208,9 +208,9 @@ make verify-os-ui
 ```
 
 **Related documentation:**
-- [AlienOS Desktop Shell Design Specification](designs/os/alien-os-desktop-shell-design.md)
-- [AlienOS Desktop Shell V2 Design Specification](designs/os/alien-os-desktop-v2-design.md)
-- [AlienOS API & Kernel Guide](os.md)
-- [AlienOS Formal Verification](os-formal.md)
-- [AlienBrowser User Guide](browser.md)
-- [Verification & Security Overview](verification-and-security.md)
+- [AlienOS Desktop Shell Design Specification](../designs/os/alien-os-desktop-shell-design.md)
+- [AlienOS Desktop Shell V2 Design Specification](../designs/os/alien-os-desktop-v2-design.md)
+- [AlienOS API & Kernel Guide](../os.md)
+- [AlienOS Formal Verification](../os-formal.md)
+- [AlienBrowser User Guide](../browser.md)
+- [Verification & Security Overview](../verification-and-security.md)
