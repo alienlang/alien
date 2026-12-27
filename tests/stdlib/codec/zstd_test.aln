@@ -2441,9 +2441,98 @@
 (def- p9-pair-regressions () -> bool
   (and (p9-frames-ok?) (p9-direct-ok?) (p9-cross-frame-ok?) (p9-tight-buffer-ok?)))
 
+;; Encodes a 2-symbol depth-1 Huffman stream (sym 0 -> bit 0, sym 1 -> bit 1) of n alternating bits (0101...) + marker.
+(def- d1-alt-bits ((i i64) (n i64) (acc !strbuf)) -> str
+  (if (fx>= i n)
+    (let ((rem (fxand n 7)))
+      (if (fx= rem 0) (strbuf-to-str (strbuf-push-byte! acc 1))
+        (let* ((s (strbuf-to-str acc)) (k (fx- (len s) 1)) (last (fxor (byte s k) (fxshl 1 rem))))
+          (cat (sub s 0 k) (bytes-byte last)))))
+    (let* ((b (if (fx<= (fx+ i 8) n) 170 (fxand 170 (fx- (fxshl 1 (fx- n i)) 1)))))
+      (d1-alt-bits (fx+ i 8) n (strbuf-push-byte! acc b)))))
+
+;; Builds expected n-byte string for 2-symbol depth-1 alternating stream (reverse-read MSB first -> [sym_hi, sym_lo, ...]).
+(def- d1-alt-exp ((i i64) (n i64) (s0 i64) (s1 i64) (acc !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str acc)
+    (let ((bit (fxand (fx- (fx- n 1) i) 1)))
+      (d1-alt-exp (fx+ i 1) n s0 s1 (strbuf-push-byte! acc (if (fx= bit 0) s0 s1))))))
+
+;; Verifies one depth-1 `u8-fin-u56` / `u8-tail-loop` case directly at `start=0` (bypasses `u8-x1-one-loop` so `rem == n` hits `u8-res-refill`).
+(def- d1-chk-one ((ht1 (&i32-vec 2048)) (n i64) (pad-tail str)) -> bool
+  (let* ((bs (d1-alt-bits 0 n (strbuf-new 16)))
+         (src (cat bs pad-tail))
+         (exp (d1-alt-exp 0 n 65 66 (strbuf-new n)))
+         ((o !u8-vec) (zh/decode-literals-into-wksp src 2 0 0 (len bs) n 1 ht1 ht1 (u8-vec-make 0 0))))
+    (and (fx> (u8-vec-len o) 0) (equal (w15-vec-to-str 0 n o (strbuf-new n)) exp))))
+
+;; Verifies one depth-1 padded (`start=8`) X1 (`hstate=1`) or X2 (`hstate=17`) stream exercising `decode-lane-x1-5` / `u8-x2-one-loop` into `u8-res-refill`.
+(def- d1-chk-pad ((ht1 (&i32-vec 2048)) (ht2 (&i32-vec 2048)) (hs i64) (n i64)) -> bool
+  (let* ((bs (d1-alt-bits 0 n (strbuf-new 16)))
+         (src (cat "01234567" (cat bs "TAIL9999")))
+         (exp (d1-alt-exp 0 n 65 66 (strbuf-new n)))
+         ((o !u8-vec) (zh/decode-literals-into-wksp src 2 0 8 (fx+ 8 (len bs)) n hs ht1 ht2 (u8-vec-make 0 0))))
+    (and (fx> (u8-vec-len o) 0) (equal (w15-vec-to-str 0 n o (strbuf-new n)) exp))))
+
+;; Exercises `u8-res-refill` / `u8-fin-u56` across `rem in {1, 2, 11, 22, 55, 56, 57, 63, 64}` (both `start=0` direct and X2 tail `rem in {55, 57, 59, 60, 63}`),
+;; `decode-lane-x1-5` + `decode-quad-x1-5` eager u16 pairs, `weight-loop-wksp` `rem >= 24` cutoff (`lg=6, rem=20, 4*6=24`-bit frame),
+;; `sum-and-ranks-wksp` `(0,0)` zero-pair skips, and `transitions-len-1280-disj` `cbase` (`o7=0` LL and `o7=768` ML) + `size in {0, 3}`.
+(def- huff-fse-tail-regressions () -> bool
+  (let* (;; Depth-1 Huffman table: key 0 -> (65<<8 | 1) 'A', key 1 -> (66<<8 | 1) 'B'; key 2.. -> 0 (invalid width).
+         ((ht1 (i32-vec 2048)) (i32-vec-set (i32-vec-set (zw/make-zctx-htab) 0 (fxor (fxshl 65 8) 1)) 1 (fxor (fxshl 66 8) 1)))
+         ((ht2 (i32-vec 2048)) (zh/build-huff-tab2-wksp (fxor 1 64) ht1 (zw/make-zctx-htab)))
+         ;; Trailing-bit error (`rem != 0` at `left == 0`): 10 bits encoded, ask for 9 symbols.
+         (bs10 (d1-alt-bits 0 10 (strbuf-new 4)))
+         (src10 (cat bs10 "TAIL9999"))
+         ((err-trail !u8-vec) (zh/decode-literals-into-wksp src10 2 0 0 (len bs10) 9 1 ht1 ht1 (u8-vec-make 0 0)))
+         ;; Truncated stream error (`rem < left`): 10 bits encoded, ask for 11 symbols.
+         ((err-trunc !u8-vec) (zh/decode-literals-into-wksp src10 2 0 0 (len bs10) 11 1 ht1 ht1 (u8-vec-make 0 0)))
+         ;; Zero-width invalid entry in `u8-fin-u56` (depth 2, key 0 has width 0).
+         ((ht-bad (i32-vec 2048)) (i32-vec-set (zw/make-zctx-htab) 3 (fxor (fxshl 65 8) 2)))
+         (src-z (cat (bytes-byte 16) "TAIL9999"))
+         ((err-zw !u8-vec) (zh/decode-literals-into-wksp src-z 2 0 0 1 2 2 ht-bad ht-bad (u8-vec-make 0 0)))
+         ;; RFC 8878 `lg == 6` FSE weight frame (`zstd -d` verified) with `rem == 20` bits and four 6-bit transitions (`24 > 20` bits),
+         ;; `floor >= 128` (`cur57 >= 0`), and 8-byte trailing skippable pad (`(cur57>>3)+8 <= len(s)`): pins `rem >= 24` cutoff.
+         (rem20-fr (hex "28b52ffd004040000050414444494e472175000042800207f173aa6a55a901c30600502a4d18080000005441494c50414421"))
+         (rem20-exp (cat "PADDING!" (w15-bytes '(1 2 0 5))))
+         ;; Direct-weight sparse depth-1 tree (`120` zero weights -> `(0,0)` fast skips in `sum-and-ranks-wksp` + `i=-12` zeroing).
+         (sp-w (cat (bytes-byte 247) (cat (b/repeat-byte 0 59) (bytes-byte 1))))
+         (sp-bs (d1-alt-bits 0 40 (strbuf-new 8)))
+         (sp-body (cat sp-w sp-bs))
+         (sp-lh (le24 (fxor 2 (fxor (fxshl 40 4) (fxshl (len sp-body) 14)))))
+         (sp-blk (cat sp-lh (cat sp-body (bytes-byte 0))))
+         (sp-fr (cat (hex "28b52ffd0040") (cat (le24 (fxor (fxshl (len sp-blk) 3) 5)) sp-blk)))
+         (sp-exp (d1-alt-exp 0 40 119 120 (strbuf-new 40)))
+         ;; 4-stream X1 depth-2 frame (not d9, exercises `decode-quad-x1-5` eager u16 pairs across 400 bytes -> 100 B/stream).
+         (q4-p (w16-huff-pair 100 3))
+         (q4-wk (w20-wksp-check (list (vec (car q4-p) 0 (len (car q4-p)) (z/empty-dictionary) 65536 8388608 t (cdr q4-p))
+                                      (vec sp-fr 0 (len sp-fr) (z/empty-dictionary) 65536 8388608 t sp-exp)
+                                      (vec rem20-fr 0 (len rem20-fr) (z/empty-dictionary) 65536 8388608 t rem20-exp))))
+         ;; `transitions-len-1280-disj`: verify `size=0`, `size=3` tail, and `o7=0` vs `o7=768` (`cbase=448` vs `1216`).
+         ((ft0 (!i64-vec 1280)) (i64-vec-set (i64-vec-set (zw/make-zctx-ftab) 448 (zf/fse-wbt-off 4 1)) 1216 (zf/fse-wbt-off 4 1)))
+         ((ft-ll (!i64-vec 1280)) (zf/transitions-len-1280-disj ft0 0 0 0))
+         ((ft-ml (!i64-vec 1280)) (zf/transitions-len-1280-disj ft-ll 0 3 768))
+         (c-ll-unchanged (fx= (i64-vec-ref ft-ml 448) (zf/fse-wbt-off 4 1)))
+         (c-ml-adv3 (fx= (i64-vec-ref ft-ml 1216) (fx+ (zf/fse-wbt-off 4 1) 12))))
+    (and (d1-chk-one ht1 1 "TAIL9999") (d1-chk-one ht1 2 "TAIL9999")
+         (d1-chk-one ht1 11 "TAIL9999") (d1-chk-one ht1 22 "TAIL9999")
+         (d1-chk-one ht1 55 "TAIL9999") (d1-chk-one ht1 56 "TAIL9999")
+         ;; `rem > 56` directly at `start=0` (pins `(fx> rem 56)` fallback to `u8-tail-loop`).
+         (d1-chk-one ht1 57 "TAIL9999") (d1-chk-one ht1 63 "TAIL9999") (d1-chk-one ht1 64 "TAIL9999")
+         ;; Padded X1 (`decode-lane-x1-5` eager u16 pairs) and X2 leaving `rem in {55, 57, 59, 60, 63}` for `u8-res-refill`.
+         (d1-chk-pad ht1 ht2 1 70) (d1-chk-pad ht1 ht2 17 70)
+         (d1-chk-pad ht1 ht2 17 72) (d1-chk-pad ht1 ht2 17 74)
+         (d1-chk-pad ht1 ht2 17 75) (d1-chk-pad ht1 ht2 17 78)
+         ;; EOF within < 7 bytes of `len(s)` (forces `u8-tail-loop` fallback cleanly).
+         (d1-chk-one ht1 12 "") (d1-chk-one ht1 35 "XY")
+         (fx= (u8-vec-len err-trail) 0) (fx= (u8-vec-len err-trunc) 0) (fx= (u8-vec-len err-zw) 0)
+         (expect "weight-loop rem>=24 cutoff" (z/decompress rem20-fr) rem20-exp)
+         (expect "sparse zero-pair huff tree" (z/decompress sp-fr) sp-exp)
+         (expect "4-stream x1 u16 pairs" (z/decompress (car q4-p)) (cdr q4-p))
+         q4-wk c-ll-unchanged c-ml-adv3)))
+
 ;; Tests unsigned XXH64 values as well as parsing and history semantics.
 (def main () -> str
-  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds) (wave13-regressions) (dctx-and-fse1280-regressions) (wave3-huff-fse-dctx-regressions) (wave15-regressions) (wave16-regressions) (wave20-regressions) (wksp-fast1-lg6-reuse-ok?) (wave2-hot-loop-regressions) (w3f4-zstd-par-regressions) (w3f4-zstd-r3-mutants) (p9-pair-regressions)
+  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds) (wave13-regressions) (dctx-and-fse1280-regressions) (wave3-huff-fse-dctx-regressions) (wave15-regressions) (wave16-regressions) (wave20-regressions) (wksp-fast1-lg6-reuse-ok?) (wave2-hot-loop-regressions) (w3f4-zstd-par-regressions) (w3f4-zstd-r3-mutants) (p9-pair-regressions) (huff-fse-tail-regressions)
            (= (z/xxh64 "") 17241709254077376921) (= (z/xxh64 "hello") 2794345569481354659)
            (= (z/xxh64 "123456789") 10139926970967174787)
            (= (z/xxh64 "0123456789abcdef0123456789abcdef:xxxxx") 12564517234210189167)
