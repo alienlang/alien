@@ -255,13 +255,6 @@ static int rt_tbe_fast_fwd(RtState *st, const RtSlot *w, const RtSlot *ro, const
 
 typedef RcfTbeBwdPlan RtTbeFastLayout;
 
-/* Plans 256B-aligned radix scratch regions for L keys below R via rcf_as_tbe_bwd_plan. */
-__attribute__((unused)) static inline void rt_tbe_fast_layout(int64_t L, int64_t R, RtTbeFastLayout *lo) {
-    RcfTbeReq req = { 0, (int64_t)DT_F32, 0, 0, 0, 1, 1, 32, L, R };
-    if (rcf_as_tbe_bwd_plan((const uint8_t *)&req, (int64_t)sizeof(req), (uint8_t *)lo, (int64_t)sizeof(*lo)) <= 0)
-        memset(lo, 0, sizeof(*lo));
-}
-
 typedef struct RtTbeFastBwdArgs {
     RtSlot *w, *acc;
     const RtSlot *dout, *ro, *idx, *bo, *psw;

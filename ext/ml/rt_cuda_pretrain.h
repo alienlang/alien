@@ -58,12 +58,9 @@ PT_LEAF(xent_launch, int64_t, int64_t, PT_SRC, PT_DST);
 PT_LEAF(sumsq_addresses, int64_t, int64_t, PT_SRC, PT_DST);
 PT_LEAF(emb_launch, PT_SRC, PT_SRC, PT_DST);
 PT_LEAF(f32_ok, int64_t);
-PT_LEAF(bytes_overlap, int64_t, int64_t, int64_t, int64_t);
 PT_LEAF(part_bytes, int64_t, int64_t);
 PT_LEAF(epilogue, PT_SRC, PT_DST);
 PT_LEAF(lt_gemm_validate, PT_SRC, PT_SRC, PT_DST);
-PT_LEAF(ln_bwd_validate, PT_SRC, PT_SRC, PT_DST);
-PT_LEAF(norm_bwd_validate, PT_SRC, PT_SRC, PT_DST);
 PT_LEAF(xent_validate, PT_SRC, PT_SRC, PT_DST);
 PT_LEAF(sumsq_validate, PT_SRC, PT_SRC, PT_DST);
 PT_LEAF(init_validate, PT_SRC, PT_SRC, PT_DST);
@@ -72,7 +69,6 @@ PT_LEAF(copy_validate, PT_SRC, int64_t);
 PT_LEAF(norm_validate, int64_t, int64_t, int64_t, int64_t);
 PT_LEAF(rope_gqa_validate, PT_SRC, PT_SRC, PT_DST);
 PT_LEAF(emb_hist_bounds, int64_t, int64_t, int64_t, int64_t);
-PT_LEAF(emb_validate, PT_SRC, PT_SRC, PT_DST);
 #undef PT_LEAF
 #undef PT_SRC
 #undef PT_DST

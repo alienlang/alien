@@ -30,8 +30,6 @@
 #define RT_SHM_FLAG_LIVENESS 2u
 #define RT_SHM_SEQ_MASK 0x7FFFFFFFu
 #define RT_SHM_SEQ_CLOSED 0x80000000u
-#define RT_SHM_MIN_CAP (64u * 1024u)
-#define RT_SHM_MAX_CAP (32u * 1024u * 1024u)
 #define RT_SHM_DEFAULT_CAP (4u * 1024u * 1024u)
 #if defined(RT_HAS_TSAN)
 #define RT_SHM_SPIN_ITERS 0
@@ -165,22 +163,6 @@ static inline long rt_shm_futex_wake(_Atomic uint32_t *uaddr, int count) {
     return 0;
 }
 #endif
-
-static inline uint32_t rt_shm_read_u32_le(const uint8_t *p) {
-    uint32_t v = 0;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-static inline uint64_t rt_shm_read_u64_le(const uint8_t *p) {
-    uint64_t v = 0;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-static inline void rt_shm_write_u64_le(uint8_t *p, uint64_t v) {
-    memcpy(p, &v, sizeof(v));
-}
 
 static inline uint32_t rt_shm_write_text(uint8_t *resp, uint32_t resp_cap, const char *msg) {
     size_t n = strlen(msg);

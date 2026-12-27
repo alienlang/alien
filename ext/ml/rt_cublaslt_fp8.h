@@ -207,7 +207,7 @@ _Static_assert(CUDA_R_16BF == 14 && CUDA_R_16F == 2 && CUDA_R_32F == 0 && RT_LT_
 #define F8_R const uint8_t *, int64_t
 #define F8_W uint8_t *, int64_t
 extern int64_t w11_fk_fp8_tune_gate(int64_t, F8_R);
-extern int64_t w11_fk_fp8_err_code_id(int64_t), w11_fk_fp8_probe_key(int64_t, int64_t, F8_W);
+extern int64_t w11_fk_fp8_err_code_id(int64_t);
 extern int64_t w11_fk_fp8_free_flags(int64_t), w11_fk_fp8_entry_gate(int64_t, F8_R);
 extern int64_t w8a_fp8_init_caps(int64_t, int64_t, int64_t, F8_R);
 extern int64_t w8a_fp8_capture_classify(int64_t, int64_t, int64_t, int64_t, F8_W);
@@ -220,17 +220,15 @@ extern int64_t w8a_fp8_tune_collect(F8_R, int64_t, int64_t, int64_t, int64_t, F8
 extern int64_t w8a_fp8_exec_algo_plan(int64_t, int64_t, int64_t, F8_W), w8a_fp8_pack_plan_req(F8_R, int64_t, F8_W);
 extern int64_t w8a_fp8_desc_attr_plan(F8_R, F8_W, F8_W), w8a_fp8_bind_attrs_plan(F8_R, F8_R, F8_W);
 extern int64_t w8a_fp8_tune_h2h_step(int64_t, int64_t, int64_t, int64_t, int64_t, F8_W, F8_W);
-extern int64_t w8a_fp8_path_plan(F8_R, int64_t, int64_t, F8_W), fp8_as_dtype_info(int64_t), fp8_as_epi_info(int64_t);
+extern int64_t w8a_fp8_path_plan(F8_R, int64_t, int64_t, F8_W), fp8_as_epi_info(int64_t);
 extern int64_t fp8_as_qgemm_valid(int64_t, int64_t, int64_t), fp8_as_scratch_cap(int64_t);
 extern int64_t fp8_as_find_u64(F8_R, int64_t, int64_t, int64_t), fp8_as_cache_lookup(F8_R, F8_W, F8_W);
 extern int64_t fp8_as_aux_grid(F8_R, F8_W), fp8_as_plan_gemm(F8_R, F8_W);
-extern int64_t fp8_as_post_desc_flags(F8_R, int64_t, int64_t, int64_t), fp8_as_post_args(F8_R, int64_t, int64_t, F8_W);
+extern int64_t fp8_as_post_args(F8_R, int64_t, int64_t, F8_W);
 extern int64_t fp8_as_tune_plan(int64_t, int64_t, int64_t, int64_t, F8_W);
 extern int64_t fp8_as_topk_insert(F8_W, int64_t, int64_t, int64_t), fp8_as_sort4_u32(F8_W);
 #undef F8_R
 #undef F8_W
-
-static inline bool rt_fp8_epi_has_bias(RtFp8Epilogue ep) { return ((fp8_as_epi_info((int64_t)ep) >> 16) & 1) != 0; }
 
 static inline int8_t rt_fp8_fast_accum_default(void) {
     const char *env = getenv("ALIEN_ML_FP8_FAST_ACCUM");
@@ -540,10 +538,6 @@ static inline RtFp8ScratchNode *rt_fp8_alloc_scratch_node(RtState *st, size_t ne
     return node;
 }
 
-static inline int64_t rt_fp8_cg_meta(void) {
-    return (int64_t)((uint64_t)sizeof(RtCudaGraph) | ((uint64_t)offsetof(RtCudaGraph, in_use) << 32));
-}
-
 static inline int64_t rt_fp8_stream_index(const RtFp8PoolState *p, CUstream stream) {
     return fp8_as_find_u64(F8_IN(p->streams), sizeof(RtFp8StreamSlot), p->n_streams, (int64_t)(uintptr_t)stream);
 }
@@ -599,7 +593,7 @@ static inline CUdeviceptr rt_fp8_ensure_scratch(RtState *st, RtFp8LtEngine *eng,
                      capturing | (st->cu.is_capturing << 1) | (st->plan_own_capture << 2),
                      st->cu.capturing_gid, (int64_t)ext_capture_id};
     uint64_t out[2] = {0};
-    int64_t rc = w8a_fp8_ensure_scratch_plan(F8_IO(*p), F8_IN(st->cgraphs), rt_fp8_cg_meta(), F8_IN(rq), F8_IO(out));
+    int64_t rc = w8a_fp8_ensure_scratch_plan(F8_IO(*p), F8_IN(st->cgraphs), rt_lt_cg_meta(), F8_IN(rq), F8_IO(out));
     if (rc == 1) return ((RtFp8ScratchNode *)(uintptr_t)out[0])->ptr;
     if (rc < 0) {
         if (errbuf && errsz) {
@@ -612,14 +606,14 @@ static inline CUdeviceptr rt_fp8_ensure_scratch(RtState *st, RtFp8LtEngine *eng,
     if (!node) return 0;
     rq[5] = (int64_t)(uintptr_t)node;
     rq[6] = (int64_t)node->bytes;
-    (void)w8a_fp8_ensure_scratch_plan(F8_IO(*p), F8_IN(st->cgraphs), rt_fp8_cg_meta(), F8_IN(rq), F8_IO(out));
+    (void)w8a_fp8_ensure_scratch_plan(F8_IO(*p), F8_IN(st->cgraphs), rt_lt_cg_meta(), F8_IN(rq), F8_IO(out));
     rt_fp8_free_scratch_list(st, (RtFp8ScratchNode *)(uintptr_t)out[0], true);
     return node->ptr;
 }
 
 static inline int rt_fp8_reclaim(RtState *st, RtFp8LtEngine *eng, int flags) {
     uint64_t gone[RT_MAX_CGRAPHS];
-    int64_t r = w8a_fp8_reclaim_dead(F8_IO(eng->pool), F8_IN(st->cgraphs), rt_fp8_cg_meta(), flags, F8_IO(gone));
+    int64_t r = w8a_fp8_reclaim_dead(F8_IO(eng->pool), F8_IN(st->cgraphs), rt_lt_cg_meta(), flags, F8_IO(gone));
     for (int i = 0; i < (r & 65535); ++i) rt_fp8_free_scratch_list(st, (RtFp8ScratchNode *)(uintptr_t)gone[i], true);
     return (int)((r >> 16) & 65535);
 }
@@ -681,7 +675,7 @@ static inline CUdeviceptr rt_fp8_pick_workspace(RtState *st, RtFp8LtEngine *eng,
     int64_t rq[6] = {slot ? (int64_t)slot->workspace : 0, st->cublaslt ? (int64_t)st->cublaslt->plan_ws : 0,
                      capturing | (st->cu.is_capturing << 1) | (st->plan_own_capture << 2),
                      st->cu.capturing_gid, (int64_t)ext_capture_id};
-    return (CUdeviceptr)w8a_fp8_pick_workspace(F8_IO(eng->pool), F8_IN(st->cgraphs), rt_fp8_cg_meta(), F8_IN(rq));
+    return (CUdeviceptr)w8a_fp8_pick_workspace(F8_IO(eng->pool), F8_IN(st->cgraphs), rt_lt_cg_meta(), F8_IN(rq));
 }
 
 static inline RtFp8CacheEntry *rt_fp8_cache_lookup_or_prepare(RtState *st, RtFp8LtEngine *eng,
@@ -792,15 +786,6 @@ static inline bool rt_fp8_launch_post_flags(RtState *st, RtFp8LtEngine *eng, CUs
     for (size_t i = 0; i < 15; ++i) args[i] = &vals[i];
     return rt_fp8_aux(st, eng->fn_post_epilogue, stream, (RtFp8AuxReq){.op = 6, .d0 = desc->m}, args,
                       "alien_fp8_post_epilogue", ec, eb, ez);
-}
-
-static inline bool rt_fp8_launch_post_epilogue(RtState *st, RtFp8LtEngine *eng, CUstream stream, CUdeviceptr in_p,
-    RtFp8Dtype in_dt, const RtFp8GemmDesc *desc, bool apply_bias, bool apply_ab, bool write_d,
-    RtFp8Epilogue post_epi, bool do_amax_d, bool do_row_amax_d, char *ec, char *eb, size_t ez) {
-    int opt = apply_bias | (apply_ab << 1) | (write_d << 2) | (do_amax_d << 3) | (do_row_amax_d << 4);
-    int64_t fl = fp8_as_post_desc_flags((const uint8_t *)desc, desc ? (int64_t)sizeof(*desc) : 0, in_dt, post_epi, opt);
-    if (fl < 0) return rt_fp8_set_err(ec, eb, ez, "BAD_ARGS", "invalid FP8 post epilogue descriptor");
-    return rt_fp8_launch_post_flags(st, eng, stream, in_p, desc, (uint32_t)fl, do_amax_d, ec, eb, ez);
 }
 
 /* Bound once per search. Timed candidates write only to the temporary D, never the caller's C/D. */
@@ -1078,29 +1063,6 @@ static inline bool rt_fp8_lt_gemm_ex_cap(RtState *st, RtFp8LtEngine *eng, const 
         return true;
     }
     return rt_fp8_set_err(ec, eb, ez, "ERR_CUDA", "cuBLASLt F32 fallback heuristic unavailable");
-}
-
-static inline bool rt_fp8_lt_gemm_ex(RtState *st, RtFp8LtEngine *eng, const RtFp8GemmDesc *desc,
-                                     char *ec, char *eb, size_t ez) {
-    return rt_fp8_lt_gemm_ex_cap(st, eng, desc, false, ec, eb, ez);
-}
-
-static inline bool rt_fp8_lt_probe_desc_abi(RtState *st, RtFp8LtEngine *eng, char *errbuf, size_t errsz) {
-    if ((!eng || !eng->initialized) && !rt_fp8_lt_engine_init(st, eng, errbuf, errsz)) return false;
-    struct RtCublasLt *lt = st->cublaslt;
-    for (int p = 0; p < 3; ++p) {
-        for (int di = 0; di < 5; ++di) {
-            RtFp8CacheEntry e = {0};
-            bool ok = w11_fk_fp8_probe_key(p, di, F8_IO(e.key)) &&
-                      rt_fp8_apply_desc_plan(lt, &e.key, &e.op, &e.la, &e.lb, NULL, &e.ld, false);
-            rt_fp8_cache_entry_destroy(lt, &e);
-            if (!ok) {
-                if (errbuf && errsz) snprintf(errbuf, errsz, "cuBLASLt FP8 ABI probe failed at pair=%d out=%d", p, di);
-                return false;
-            }
-        }
-    }
-    return true;
 }
 
 #undef F8_IN

@@ -37,8 +37,6 @@
 
 #define RT_PTXZ_MAGIC "\177APTXZ1\n"
 #define RT_PTXZ_HDR_BYTES 20u
-#define RT_PTXZ_MAX_ORIG (64u * 1024u * 1024u)
-#define RT_PTXZ_MAX_COMP (64u * 1024u * 1024u)
 
 enum {
     RT_PTXZ_OK = 0,
@@ -50,7 +48,6 @@ enum {
 
 /* CUresult values the shim returns on its own failures (kept numeric: this header precedes the CUDA typedefs). */
 #define RT_PTXZ_CUDA_ERROR_INVALID_VALUE 1
-#define RT_PTXZ_CUDA_ERROR_OUT_OF_MEMORY 2
 #define RT_PTXZ_CUDA_ERROR_INVALID_IMAGE 200
 
 /* Freestanding Typed Alien-S leaves (ext/ml/rt_ptx_codec_leaves.aln +
@@ -75,10 +72,6 @@ extern int64_t w10b_ptxz_pool_lookup(int64_t img_addr, int64_t pool_base, int64_
 extern int64_t w10b_ptxz_slot_op(const uint8_t *name, int64_t nlen, uint8_t *keys, int64_t klen, uint8_t *vals,
                                  int64_t vlen, int64_t cap, int64_t key, int64_t val, int64_t add);
 extern int64_t w10b_ptxz_map_rc(int64_t decode_rc, int64_t got_crc, int64_t want_crc, int64_t to_cuda);
-
-static inline uint32_t rt_ptxz_rd32(const unsigned char *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
 
 /* Total byte length (header + payload) a packed blob declares, or 0 when its header is invalid. */
 static inline size_t rt_ptxz_blob_size(const void *blob) {

@@ -1,11 +1,11 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/gir/m18_p1a_ptx_emit_test.aln -- Comprehensive verification of all P1A
-;;; Pure-Alien GIR -> PTX overlays (8 overlays, 11 retired headers, 112 kernels).
+;;; Pure-Alien GIR -> PTX overlays (8 overlays, 10 retired headers, 112 kernels).
 ;;;
 ;;; Verifies every emitted PTX module against lib/ml/ptx_mods/ptx_verify_isa.aln,
 ;;; lib/ml/ptx_mods/ptx_verify_o2.aln, and lib/ptx_mods/ptx_emit_cabi_verify.aln, checking exact
 ;;; .version/.target, exact kernel names, exact parameter type lists, zero
-;;; .local storage, and zero PTX strings remaining in all 11 retired headers.
+;;; .local storage, and zero PTX strings remaining in all 10 retired headers.
 
 (import ptx_emit_cabi :as cg)
 (import ml.ptx_verify_o2 :as o2)
@@ -274,7 +274,7 @@
             (not (s/contains (extract-entry-body kv-base "alien_kvq_reduce_f32") "st.global.v4")))
     (verify-kvq-dec-loop! kvh 0)))
 
-;; Verifies all 11 retired C headers contain zero embedded PTX entries or .version directives.
+;; Verifies all 10 retired C headers contain zero embedded PTX entries or .version directives.
 (def- verify-retired-headers! ((hs (list str))) -> bool (!io !fs-ro !try)
   (if (null hs) t
     (let* ((p (car hs)) (src (slurp! p)))
@@ -298,12 +298,13 @@
                                "ext/ml/rt_cuda_paged_attn.h" "ext/ml/rt_cuda_kv_xfer.h"
                                "ext/ml/rt_cuda_quant.h" "ext/ml/rt_cuda_quant_w4_turbo.h"
                                "ext/ml/rt_cuda_quant_mma.h" "ext/ml/rt_quant_matmul_ptx.h"
-                               "ext/ml/rt_cuda_bf16_gemv.h" "ext/ml/rt_cuda_fp8_ptx.h"
-                               "ext/ml/rt_cuda_fp8_lt_ptx.h")))))))
+                               "ext/ml/rt_cuda_bf16_gemv.h" "ext/ml/rt_cuda_fp8_ptx.h"))
+                           (check! "ext/ml/rt_cuda_fp8_lt_ptx.h: deleted, not just emptied"
+                                   (not (sh/file-p "ext/ml/rt_cuda_fp8_lt_ptx.h"))))))))
         (sh/rm-rf dir)
         (if (eq (at r 0) 'ok)
           (progn
-            (print "[PASS] all 8 P1A overlays (112 kernels) verified ISA+O2+C-ABI + 11 headers at 0 PTX")
+            (print "[PASS] all 8 P1A overlays (112 kernels) verified ISA+O2+C-ABI + 10 headers at 0 PTX")
             (print "M18_P1A_PTX_EMIT_TEST_ALL_PASSED")
             0)
           (error (format-sexp r)))))))

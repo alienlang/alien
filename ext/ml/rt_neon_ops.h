@@ -91,9 +91,6 @@ static inline double rt_neon_bits_f64(uint64_t u) { double x = 0.0; memcpy(&x, &
 static inline int32_t rt_neon_rne_i32(float x) {
     return (int32_t)neon_as_rne_i32((int64_t)rt_neon_f32_bits(x));
 }
-static inline float rt_neon_sigmoid_scalar_f32(float x) {
-    return rt_neon_bits_f32((uint32_t)neon_as_act_scalar_f32((int64_t)rt_neon_f32_bits(x), 0));
-}
 static inline float rt_neon_silu_scalar_f32(float x) {
     return rt_neon_bits_f32((uint32_t)neon_as_act_scalar_f32((int64_t)rt_neon_f32_bits(x), 1));
 }

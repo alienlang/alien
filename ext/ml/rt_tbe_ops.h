@@ -1961,15 +1961,6 @@ static void rt_tbe_quant_pack_worker(void *vctx, int tid, int nthreads) {
     }
 }
 
-/* Preserve the legacy integer parser while keeping the FP8 enum off the wire. */
-static inline bool rt_parse_tbe_quant_mode(const char *tok, int64_t *kind) {
-    if (!tok) return false;
-    int64_t k = w7_tbe_parse_quant_mode((const uint8_t *)tok, (int64_t)strlen(tok));
-    if (k < 0) return false;
-    *kind = k;
-    return true;
-}
-
 /* Share the integer packer's scheduler and SIGBUS protection. */
 static void rt_tbe_quant_pack_dispatch(void *vctx, int tid, int nthreads) {
     const RtTbeQuantPackCtx *c = vctx;

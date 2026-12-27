@@ -369,34 +369,22 @@ LT_LEAF(wire_token, LT_SRC, LT_BUF, int64_t);
 extern int64_t lt_as_ep_info(int64_t);
 extern int64_t lt_as_parse_epilogue(const uint8_t *, int64_t);
 extern int64_t lt_as_parse_tune_min_hits(const uint8_t *, int64_t);
-extern int64_t lt_as_parse_budget_ns(const uint8_t *, int64_t);
 extern int64_t lt_as_parse_scratch_cap(const uint8_t *, int64_t);
 extern int64_t lt_as_cold_buckets_off(const uint8_t *, int64_t);
-extern int64_t lt_as_sm_ge_100(const uint8_t *, int64_t);
 extern int64_t lt_as_confirm_reserve_ns(int64_t);
 extern int64_t lt_as_parse_handle_off(const uint8_t *, int64_t, uint8_t *, int64_t);
 extern int64_t lt_as_resolve_view_off(const uint8_t *, int64_t, int64_t, uint8_t *, int64_t);
-extern int64_t lt_as_dev_overlap(int64_t, int64_t, int64_t, int64_t);
 extern int64_t lt_as_exec_validate(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);
 extern int64_t lt_as_desc_geom(const uint8_t *, int64_t, uint8_t *, int64_t);
 extern int64_t lt_as_transpose_bytes(const uint8_t *, int64_t);
 extern int64_t lt_as_tmp_bytes_checked(int64_t, int64_t);
-extern int64_t lt_as_cgraph_scratch_layout(const uint8_t *, int64_t, int64_t, uint8_t *, int64_t);
 extern int64_t lt_as_silu_plan(const uint8_t *, int64_t, int64_t, uint8_t *, int64_t);
 extern int64_t lt_as_f16_acc_plan(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, uint8_t *, int64_t);
-extern int64_t lt_as_select_plan(const uint8_t *, int64_t, int64_t, uint8_t *, int64_t);
-extern int64_t lt_as_plain_tune_cfg(int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);
 extern int64_t lt_as_plain_budget_ns(int64_t);
 extern int64_t lt_as_fp32_reduce_splits(int64_t, int64_t, int64_t);
 extern int64_t lt_as_median_u32(uint8_t *, int64_t, int64_t);
 extern int64_t lt_as_m_bucket(int64_t);
-extern int64_t lt_as_key_eq(const uint8_t *, int64_t, const uint8_t *, int64_t);
-extern int64_t lt_as_cache_lookup(const uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t);
-extern int64_t lt_as_merge_heuristics(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);
-extern int64_t lt_as_bucket_sibling(const uint8_t *, int64_t, uint8_t *, int64_t);
-extern int64_t lt_as_family_find(const uint8_t *, int64_t, uint8_t *, int64_t);
 extern int64_t lt_as_family_warm_m(int64_t, int64_t, int64_t);
-extern int64_t lt_as_tbkt_of(int64_t);
 extern int64_t lt_as_tbkt_remove(uint8_t *, int64_t, int64_t);
 extern int64_t lt_as_tbkt_push(uint8_t *, int64_t, int64_t, int64_t, int64_t);
 extern int64_t lt_as_tbkt_pick_gid(uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t);
@@ -407,7 +395,6 @@ extern int64_t lt_as_spare_target(const uint8_t *, int64_t, int64_t, int64_t);
 static inline uint32_t rt_lt_native_epilogue(RtLtEpilogue ep) { return (uint32_t)(lt_as_ep_info((int64_t)ep) & 65535); }
 static inline bool rt_lt_ep_has_silu(RtLtEpilogue ep) { return ((lt_as_ep_info((int64_t)ep) >> 17) & 1) != 0; }
 static inline bool rt_lt_ep_forward(RtLtEpilogue ep) { return ((lt_as_ep_info((int64_t)ep) >> 18) & 1) != 0; }
-static inline bool rt_lt_ep_is_bgrad(RtLtEpilogue ep) { return ((lt_as_ep_info((int64_t)ep) >> 21) & 1) != 0; }
 static inline bool rt_lt_ep_bias_is_m(RtLtEpilogue ep) { return ((lt_as_ep_info((int64_t)ep) >> 22) & 1) != 0; }
 
 static inline RtLtKey rt_lt_packed_defaults(RtLtKey key) {
@@ -885,7 +872,7 @@ static bool rt_lt_fp32_reduce(struct RtCublasLt *lt, const RtLtEntry *e, RtLtHeu
     return true;
 }
 
-/* O(N) open-addressing hash deduplication of heuristic candidates via lt_as_merge_heuristics. */
+/* O(N) open-addressing hash deduplication of heuristic candidates via lt_as_append_heuristics. */
 static void rt_lt_merge_heuristics(RtLtHeuristic *out, int *count, int cap, const RtLtHeuristic *extra, int n) {
     if (!out || !count || !extra || n <= 0 || *count >= cap) return;
     uint8_t work[800];
@@ -976,8 +963,6 @@ static bool rt_lt_should_tune_now(RtState *st, bool prepare) {
                           st->plan_warmup_dry, rt_lt_tune_min_hits(st)) != 0;
 }
 
-static inline uint64_t rt_lt_confirm_reserve_ns(uint64_t budget) { return lt_as_confirm_reserve_ns(budget); }
-
 /* Check faults before expiry, and expiry before each event query. */
 static int rt_lt_wait_event_ex(const CudaApi *cu, const struct RtCublasLt *lt, CUevent ev, uint64_t deadline,
                                bool sync_on_exp) {
@@ -1000,10 +985,6 @@ static int rt_lt_wait_event_ex(const CudaApi *cu, const struct RtCublasLt *lt, C
         default: (void)nanosleep(&(struct timespec){0, action == 7 ? 20000 : 50000}, NULL);
         }
     }
-}
-
-static inline int rt_lt_wait_event_deadline(const CudaApi *cu, const struct RtCublasLt *lt, uint64_t deadline) {
-    return rt_lt_wait_event_ex(cu, lt, lt->tune_stop, deadline, true);
 }
 
 /* A failed drain poisons the session: live GPU scratch must remain quarantined. */

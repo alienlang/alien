@@ -203,9 +203,6 @@ static uint64_t fp_hash_bytes(FpHash alg, const uint8_t *p, size_t n, uint64_t s
 }
 
 static inline bool fp_pow2(uint64_t n) { return n != 0 && (n & (n - 1)) == 0; }
-static inline uint64_t fp_bucket(uint64_t h, uint64_t n) {
-    return !n ? h : fp_pow2(n) ? h & (n - 1) : h % n;
-}
 
 #define FP_SC(p, n) ((w7fcu)(p)), ((w7fi)(n))
 #define FP_SM(p, n) ((w7fu)(p)), ((w7fi)(n))

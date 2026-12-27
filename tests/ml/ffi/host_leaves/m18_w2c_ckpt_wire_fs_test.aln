@@ -278,15 +278,16 @@
       "static ncclResult_t mock_bcast_fail(const void *s, void *r, size_t c, ncclDataType_t d, int rt, ncclComm_t cm, CUstream st) {"
       "  (void)s; (void)r; (void)c; (void)d; (void)rt; (void)cm; (void)st; g_mock_bcast++; return (ncclResult_t)2;"
       "}"
+      "static uint8_t test_fp8_encode(double x) { int64_t r; memcpy(&r, &x, sizeof(r)); return (uint8_t)fp8_as_encode_f64_bits(r); }"
       "static void test_fp8_timing_and_parity(void) {"
       "  /* Exhaustive 256-code OCP E4M3FN decode/encode roundtrip and NaN/zero/subnormal verification. */"
       "  for (int code = 0; code < 256; ++code) {"
       "    float v = rt_fp8_decode((uint8_t)code);"
       "    uint32_t got = 0; memcpy(&got, &v, 4);"
       "    int mag = code & 0x7F; uint32_t sgn = ((uint32_t)code & 0x80u) << 24;"
-      "    if (mag == 0x7F) { assert(got == (sgn | 0x7FC00000u)); assert(rt_fp8_encode((double)v) == (uint8_t)code); }"
-      "    else if (mag == 0) { assert(got == sgn); assert(rt_fp8_encode((double)v) == (uint8_t)code); }"
-      "    else { assert(rt_fp8_encode((double)v) == (uint8_t)code); }"
+      "    if (mag == 0x7F) { assert(got == (sgn | 0x7FC00000u)); assert(test_fp8_encode((double)v) == (uint8_t)code); }"
+      "    else if (mag == 0) { assert(got == sgn); assert(test_fp8_encode((double)v) == (uint8_t)code); }"
+      "    else { assert(test_fp8_encode((double)v) == (uint8_t)code); }"
       "  }"
       "  const int ROWS = 2000, COLS = 512;"
       "  float *xs = (float *)malloc((size_t)ROWS * COLS * sizeof(float)); assert(xs);"
@@ -301,7 +302,7 @@
       "    float sc = 0.0f; rt_fp8_pack_row(xs + (size_t)r * COLS, COLS, qs + (size_t)r * COLS, &sc);"
       "    if (r < 64) {"
       "      for (int c = 0; c < COLS; ++c) {"
-      "        uint8_t want = rt_fp8_encode((double)xs[(size_t)r * COLS + c] / (double)sc);"
+      "        uint8_t want = test_fp8_encode((double)xs[(size_t)r * COLS + c] / (double)sc);"
       "        assert(qs[(size_t)r * COLS + c] == want);"
       "      }"
       "    }"
@@ -760,6 +761,37 @@
             (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "ALIEN_ML_HAVE_W2C_LEAVES")))
       (check-neg-hdrs! cc tmp (cdr hdrs) (fx+ idx 1)))))
 
+
+;; Compiles small users of the documented header configurations: FP8 decode without leaves, the Metal
+;; extern "C" interface from C and C++, and the standalone HSTU and TBE PTX extractors.
+(def- check-header-configs! ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((fp8 (sh/path-join tmp "cfg_fp8.c"))
+         (mtl (sh/path-join tmp "cfg_metal.c"))
+         (mtx (sh/path-join tmp "cfg_metal.cpp"))
+         (ptx (sh/path-join tmp "cfg_ptx.c"))
+         (cxx (or (sh/which "c++") (sh/which "g++") (sh/which "clang++")))
+         (_a (write-file fp8 (cat "#define RT_FP8_DECODE_ONLY 1\n#include \"ext/ml/rt_fp8.h\"\n"
+                                  "float cfg_fp8(uint8_t c) { return rt_fp8_decode(c); }\n")))
+         (mtl-src (cat "#define ALIEN_ML_HAVE_W5A_LEAVES 1\n#include \"ext/ml/rt_metal_ops.h\"\n"
+                       "int cfg_metal(void) { RtMetalDtype d = RT_METAL_DT_F16; "
+                       "return (int)d + RT_METAL_DT_F32 + RT_METAL_DT_I8 + RT_METAL_DT_U8 + RT_METAL_DT_I32; }\n"))
+         (_b (write-file mtl mtl-src))
+         (_c (write-file mtx mtl-src))
+         (_d (write-file ptx (cat "#include \"ext/ml/rt_cuda_hstu_fast.h\"\n"
+                                  "#include \"ext/ml/rt_cuda_tbe_fast.h\"\n"
+                                  "const char *cfg_ptx(void) { return RT_CUDA_HSTU_FAST_PTX_SRC RT_CUDA_TBE_FAST_PTX_SRC; }\n"))))
+    (chk! "C++ compiler required for the Metal header check" (stringp cxx))
+    (let* ((r1 (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-I." "-fsyntax-only" fp8) ""))
+           (r2 (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-I." "-fsyntax-only" mtl) ""))
+           (r3 (sh/exec-cmd (list (str cxx) "-Wall" "-Wextra" "-Werror" "-I." "-fsyntax-only" mtx) ""))
+           (r4 (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-I." "-fsyntax-only" ptx) "")))
+      (chk! (cat "RT_FP8_DECODE_ONLY without leaves must compile: " (at r1 2)) (fx= (at r1 0) 0))
+      (chk! (cat "Metal C11 interface user must compile: " (at r2 2)) (fx= (at r2 0) 0))
+      (chk! (cat "Metal C++ interface user must compile: " (at r3 2)) (fx= (at r3 0) 0))
+      (chk! (cat "standalone HSTU/TBE PTX extractors must compile: " (at r4 2)) (fx= (at r4 0) 0))
+      (print "[OK] documented header configurations compile (FP8 decode-only, Metal C/C++, PTX extractors)")
+      t)))
+
 ;; Main entrypoint: builds & audits both leaves, runs direct Pure-Alien C-ABI driver and Clang UBSan host test.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((tmp (sh/mktemp-dir "m18_w2c_fs_"))
@@ -786,6 +818,7 @@
                            (chk! (cat "direct C-ABI driver failed: " (at rr 2))
                                  (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W2C_DIRECT_CABI_OK"))))
                          (run-ubsan-and-neg! tmp)
+                         (check-header-configs! (str cc) tmp)
                          (print "M18_W2C_CKPT_WIRE_FS_OK")
                          0)))))
     (sh/rm-rf tmp)

@@ -203,22 +203,12 @@ static void rt_nvfp4_pack_slot(const RtSlot *s, RtNvSlotDesc *d) {
     d->slot_id = (int64_t)(uintptr_t)s;
 }
 
-static inline bool rt_nvfp4_fits(const RtSlot *s, RtDtype dt, uint64_t need) {
-    RtNvSlotDesc d;
-    rt_nvfp4_pack_slot(s, &d);
-    return nv_as_slot_fits((const uint8_t *)&d, (int64_t)sizeof(d), (int64_t)dt, (int64_t)need, 1) != 0;
-}
-
 static inline bool rt_nvfp4_overlap(const RtSlot *a, const RtSlot *b) {
     RtNvSlotDesc da, db;
     rt_nvfp4_pack_slot(a, &da);
     rt_nvfp4_pack_slot(b, &db);
     return nv_as_slot_overlap((const uint8_t *)&da, (int64_t)sizeof(da),
                               (const uint8_t *)&db, (int64_t)sizeof(db)) != 0;
-}
-
-static inline uint16_t rt_nvfp4_f32_to_bf16_host(float f) {
-    return rt_f32_to_bf16(f);
 }
 
 static bool rt_nvfp4_load_slots(RtState *st, char **a, int n, uint32_t opt_mask,

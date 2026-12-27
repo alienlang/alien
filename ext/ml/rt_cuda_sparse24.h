@@ -50,10 +50,8 @@ typedef struct {
     int cc_major, sm_count, max_optin_smem;
 } RtSp24Ctx;
 
-#define RT_SP24_MAX_DIM (1 << 24)
 #define RT_SP24_SMEM_128 76800
 #define RT_SP24_SMEM_64 52224
-#define RT_SP24_SMEM_GEN 38400
 #define RT_SP24_SK_ELEMS (4u * 1024u * 1024u)
 
 /* 16 MiB f32 */

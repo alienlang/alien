@@ -94,7 +94,6 @@ extern int64_t kv_as_kvx_make_ftr(int64_t, int64_t, int64_t, uint8_t *, int64_t)
 extern int64_t kv_as_kvx_apply_step_plan(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 extern int64_t kv_as_kvx_mode_plan(const uint8_t *, int64_t, int64_t, int64_t);
 extern int64_t kv_as_kvx_pipe_plan(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);
-extern int64_t kv_as_kvx_classify_verb(const uint8_t *, int64_t, int64_t);
 extern int64_t kv_as_kvx_group_work_state(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 extern int64_t kv_as_kvx_handoff_slot(int64_t, int64_t);
 extern int64_t kv_as_kvx_rpc_prep(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);

@@ -646,22 +646,7 @@ static int rt_cuda_video_dit_try_dispatch(RtState *st, const char *verb, char **
     int vi = (int)(vid - 1); char **a = toks + 3;
     if (vi == 20) return rt_vd_sched_verb(a, payload, psz, errcode, errbuf, errsz);
     if (!rt_vd_ensure(st, errcode, errbuf, errsz)) return -1;
-#ifdef ALIEN_ML_RT_CUDA_PROFILE_H
-    RtProfSample *sample = NULL;
-    if (st->prof_enabled && !st->cu.is_capturing && vi != 0 && vi < 18) {
-        char name[RT_PROF_NAME_BYTES];
-        if (vi == 12 || vi == 11)
-            snprintf(name, sizeof(name), "%s %s %sx%sx%s %s>%s", verb, a[vi == 12 ? 5 : 7], a[vi == 12 ? 6 : 3],
-                     a[vi == 12 ? 7 : 4], a[vi == 12 ? 8 : 5], a[vi == 12 ? 9 : 6], a[vi == 12 ? 10 : 8]);
-        else snprintf(name, sizeof(name), "%s", verb);
-        sample = rt_prof_begin(st, st->cu.stream, name, RT_PROF_UNKNOWN, RT_PROF_UNKNOWN, 1, false);
-    }
-    int r = rt_vd_run_verb(st, vi, verb, a, payload, psz, errcode, errbuf, errsz);
-    if (sample) rt_prof_end(st, sample, r > 0);
-    return r;
-#else
     return rt_vd_run_verb(st, vi, verb, a, payload, psz, errcode, errbuf, errsz);
-#endif
 }
 
 #endif /* ALIEN_ML_RT_CUDA_VIDEO_DIT_H */

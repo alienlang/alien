@@ -18,50 +18,15 @@
 #define RT_SPV_VERSION 0x00010000u
 #define RT_SPV_WG      64u
 #define RT_SPV_TILE    16u
-#define RT_SPV_MAX_ELEMS 0x7FFFFFFFu
 #define RT_SPV_KERNEL_COUNT 15
 #define RT_SPV_MAX_PC_WORDS 10u /* largest push constant block (sdpa) */
 
-/* SPIR-V opcodes used by the emitter, verifier and reference interpreter. */
+/* The SPIR-V values this header still names. The Pure Alien emitter and the
+ * verifier leaves carry the full opcode and enumerant tables. */
 enum {
-    SpvOpNop = 0, SpvOpName = 5, SpvOpMemberName = 6, SpvOpExtension = 10,
-    SpvOpExtInstImport = 11, SpvOpExtInst = 12, SpvOpMemoryModel = 14,
-    SpvOpEntryPoint = 15, SpvOpExecutionMode = 16, SpvOpCapability = 17,
-    SpvOpTypeVoid = 19, SpvOpTypeBool = 20, SpvOpTypeInt = 21, SpvOpTypeFloat = 22,
-    SpvOpTypeVector = 23, SpvOpTypeArray = 28, SpvOpTypeRuntimeArray = 29,
-    SpvOpTypeStruct = 30, SpvOpTypePointer = 32, SpvOpTypeFunction = 33,
-    SpvOpConstantTrue = 41, SpvOpConstantFalse = 42, SpvOpConstant = 43,
-    SpvOpFunction = 54, SpvOpFunctionParameter = 55, SpvOpFunctionEnd = 56,
-    SpvOpVariable = 59, SpvOpLoad = 61, SpvOpStore = 62, SpvOpAccessChain = 65,
-    SpvOpDecorate = 71, SpvOpMemberDecorate = 72,
-    SpvOpCompositeConstruct = 80, SpvOpCompositeExtract = 81,
-    SpvOpConvertSToF = 111, SpvOpConvertUToF = 112,
-    SpvOpFNegate = 127, SpvOpIAdd = 128, SpvOpFAdd = 129, SpvOpISub = 130,
-    SpvOpFSub = 131, SpvOpIMul = 132, SpvOpFMul = 133, SpvOpUDiv = 134,
-    SpvOpFDiv = 136, SpvOpUMod = 137, SpvOpIsNan = 156, SpvOpIsInf = 157,
-    SpvOpLogicalOr = 166, SpvOpLogicalAnd = 167, SpvOpLogicalNot = 168,
-    SpvOpSelect = 169, SpvOpIEqual = 170, SpvOpINotEqual = 171,
-    SpvOpUGreaterThanEqual = 174, SpvOpULessThan = 176,
-    SpvOpFOrdEqual = 180, SpvOpFOrdLessThan = 184, SpvOpFOrdGreaterThan = 186,
-    SpvOpShiftRightLogical = 194, SpvOpShiftRightArithmetic = 195,
-    SpvOpShiftLeftLogical = 196, SpvOpBitwiseOr = 197, SpvOpBitwiseAnd = 199,
-    SpvOpControlBarrier = 224, SpvOpLoopMerge = 246, SpvOpSelectionMerge = 247,
-    SpvOpLabel = 248, SpvOpBranch = 249, SpvOpBranchConditional = 250,
-    SpvOpReturn = 253, SpvOpUnreachable = 255
-};
-
-/* SPIR-V enumerants (storage classes, decorations, builtins, GLSL.std.450). */
-enum {
-    SpvSCInput = 1, SpvSCWorkgroup = 4, SpvSCFunction = 7, SpvSCPushConstant = 9,
-    SpvSCStorageBuffer = 12,
-    SpvDecBlock = 2, SpvDecArrayStride = 6, SpvDecBuiltIn = 11, SpvDecBinding = 33,
-    SpvDecDescriptorSet = 34, SpvDecOffset = 35,
-    SpvBINumWorkgroups = 24, SpvBIWorkgroupId = 26, SpvBILocalInvocationId = 27,
-    SpvBIGlobalInvocationId = 28,
+    SpvOpCapability = 17,
+    SpvSCPushConstant = 9, SpvSCStorageBuffer = 12,
     SpvExecModelGLCompute = 5, SpvExecModeLocalSize = 17,
-    SpvScopeWorkgroup = 2, SpvSemAcqRelWorkgroup = 0x108,
-    SpvGlslFAbs = 4, SpvGlslExp = 27, SpvGlslSqrt = 31, SpvGlslInverseSqrt = 32,
-    SpvGlslFMax = 40, SpvGlslFma = 50,
     SpvGlslPackHalf2x16 = 58, SpvGlslUnpackHalf2x16 = 62
 };
 

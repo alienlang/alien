@@ -38,19 +38,6 @@ static inline float rt_fp8_decode(uint8_t code) {
     return v;
 }
 
-#define RT_FP8_PTX_DECODE(q, f) \
-    "  { .reg .b32 fp8_mag, fp8_bits, fp8_sign; .reg .pred fp8_sub, fp8_nan; .reg .f32 fp8_v;\n" \
-    "    and.b32 fp8_mag, " q ", 127; and.b32 fp8_sign, " q ", 128; shl.b32 fp8_sign, fp8_sign, 24;\n" \
-    "    setp.lt.u32 fp8_sub, fp8_mag, 8; setp.eq.u32 fp8_nan, fp8_mag, 127;\n" \
-    "    add.u32 fp8_bits, fp8_mag, 960; shl.b32 fp8_bits, fp8_bits, 20;\n" \
-    "    @fp8_sub cvt.rn.f32.u32 fp8_v, fp8_mag; @fp8_sub mul.rn.f32 fp8_v, fp8_v, 0f3b000000; @fp8_sub mov.b32 fp8_bits, fp8_v;\n" \
-    "    @fp8_nan mov.b32 fp8_bits, 0x7fc00000; or.b32 fp8_bits, fp8_bits, fp8_sign; mov.b32 " f ", fp8_bits; }\n"
-
-#define RT_FP8_PTX_NATIVE_DECODE(q, f) \
-    "  { .reg .b16 code, lo, hi; .reg .b32 pair;\n" \
-    "    cvt.u16.u32 code, " q "; cvt.rn.f16x2.e4m3x2 pair, code;\n" \
-    "    mov.b32 {lo, hi}, pair; cvt.f32.f16 " f ", lo; }\n"
-
 #if !defined(RT_FP8_DECODE_ONLY) && !defined(RT_CUDA_PLAN_OPS_PTX_ONLY)
 #ifdef ALIEN_ML_HAVE_W2C_LEAVES
 extern int64_t fp8_as_encode_f64_bits(int64_t bits);
@@ -67,15 +54,7 @@ static inline bool rt_is_fp8(const char *mode) {
 static inline bool rt_fp8_native_allowed(const char *opt, int arch, bool is_mock) {
     return opt && fp8_as_native_allowed((const uint8_t *)opt, (int64_t)strlen(opt), arch, is_mock ? 1 : 0) != 0;
 }
-static inline bool rt_tbe_quant_valid(int kind) { return kind == 4 || kind == 8 || kind == RT_TBE_FP8; }
-static inline int rt_tbe_quant_params(int kind) { return kind == RT_TBE_FP8 ? 1 : 2; }
 static inline int64_t rt_tbe_quant_stride(int kind, int64_t cols) { return kind == 4 ? cols / 2 + (cols & 1) : cols; }
-
-static inline uint8_t rt_fp8_encode(double x) {
-    int64_t raw;
-    memcpy(&raw, &x, sizeof(raw));
-    return (uint8_t)fp8_as_encode_f64_bits(raw);
-}
 
 static inline void rt_fp8_pack_row(const float *src, int64_t cols, uint8_t *dst, float *scale) {
     uint8_t z = 0;

@@ -39,9 +39,7 @@ int qh_quant(float *x, int64_t n, int bias, int8_t *q, float *d, int32_t *c, int
 int qh_ref(int fmt, float *x, int64_t n, uint8_t *raw) {
     return rt_qd_quantize_row_ref(fmt, x, n, raw);
 }
-int qh_rne(uint32_t bits) {
-    float x; memcpy(&x, &bits, sizeof(x)); return rt_qd_rne(x);
-}
+int qh_rne(uint32_t bits) { return (int32_t)qd_as_rne((int64_t)bits); }
 int64_t qh_panels(int64_t n) { return rt_qd_alloc_panels(n); }
 int64_t qh_panel_bytes(int fmt) { return rt_qd_panel_block_bytes(fmt); }
 int qh_nr(void) { return RT_QD_NR; }

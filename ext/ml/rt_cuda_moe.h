@@ -9,7 +9,6 @@
  * launch/GEMM/zero/EP span planning, metadata verification, and verb decoding. */
 #define RT_MOE_MAX_SPANS 132
 #define RT_MOE_MAX_EXPERTS 128
-#define RT_MOE_MAX_TOPK 8
 #define RT_MOE_EP_WORLD 4
 #define RT_MOE_EP_FIELDS 5
 
@@ -131,7 +130,6 @@ extern int64_t w8e_moe_build_kernel_op(M_RW, M_RO, M_RW);
 extern int64_t w8e_moe_fmt_handles(M_RO, int64_t, M_RW);
 
 #ifdef ALIEN_ML_HAVE_W2G_LEAVES
-extern int64_t w2gm_as_route_shape(int64_t, int64_t, int64_t);
 extern int64_t w2gm_as_validate_offsets(M_RO, int64_t, int64_t);
 extern int64_t w2gm_as_grouped_check(int64_t, int64_t, int64_t, int64_t, M_RW);
 extern int64_t w2gm_as_layer_check(M_RO, M_RW);
@@ -164,8 +162,6 @@ extern int64_t w2gm_as_cmd_unpack(M_RO, M_RO, M_RW);
 #define MOE_IN(x) (const uint8_t *)&(x), (int64_t)sizeof(x)
 #define MOE_OUT(x) (uint8_t *)&(x), (int64_t)sizeof(x)
 #define MOE_EA errcode, errbuf, errsz
-
-enum { MOE_F32_WIDE, MOE_BF16_WIDE, MOE_F32_SCALAR, MOE_BF16_SCALAR, MOE_MOVES };
 
 /* cublasGemmGroupedBatchedEx (CUDA 12.5+). Matrix pointer arrays are device
  * resident, while group dimensions, operations and scalars are host arrays. */
@@ -251,10 +247,6 @@ static void rt_moe_drop(RtState *st, uint64_t h) {
 
 static bool rt_moe_zero(RtState *st, CUdeviceptr ptr, size_t bytes, char *errcode, char *errbuf, size_t errsz) {
     return !bytes || rt_moe_cuda(st->cu.cuMemsetD8Async(ptr, 0, bytes, st->cu.stream), "MoE clear", MOE_EA);
-}
-
-static inline bool rt_moe_route_shape(int tokens, int experts, int topk) {
-    return w2gm_as_route_shape(tokens, experts, topk) != 0;
 }
 
 /* The value -1 accepts either supported floating-point dtype. */
@@ -1070,7 +1062,6 @@ static int rt_cuda_moe_try_dispatch(RtState *st, const char *verb, char **toks, 
 #define RT_MOE_NC(ec, eb, es) rt_moe_fail((ec), (eb), (es), "ERR_NO_CUDA", "MoE requires W2G leaves")
 static inline void rt_moe_shutdown(RtState *st) { (void)st; (void)g_rt_sync_errmsg; }
 static inline void rt_moe_drop(RtState *st, uint64_t h) { (void)st; (void)h; }
-static inline bool rt_moe_route_shape(int t, int e, int k) { (void)t; (void)e; (void)k; return false; }
 static inline bool rt_moe_sync_ok(RtState *st, CUresult r, const char *op, char *ec, char *eb, size_t es) {
     (void)st; (void)r; (void)op;
     return RT_MOE_NC(ec, eb, es);
@@ -1081,11 +1072,6 @@ static inline CUdeviceptr rt_moe_alloc(RtState *st, RtDtype dt, int64_t n, uint6
     if (o) *o = 0;
     RT_MOE_NC(ec, eb, es);
     return 0;
-}
-static inline RtSlot *rt_moe_slot(RtState *st, uint64_t h, int dt, int64_t n, char *ec, char *eb, size_t es) {
-    (void)st; (void)h; (void)dt; (void)n;
-    RT_MOE_NC(ec, eb, es);
-    return NULL;
 }
 static inline bool rt_moe_zero(RtState *st, CUdeviceptr p, size_t b, char *ec, char *eb, size_t es) {
     (void)st; (void)p; (void)b;
