@@ -1931,7 +1931,7 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
 - **[`bytes-chacha20-poly1305-open`](../src/air/rt/xa_air_rt_w1_data_aead.aln#L692):**
   - **Signature:** `(bytes-chacha20-poly1305-open key nonce aad ct-tag)`
   - **Cap:** `pure`
-  - **Description:** Returns the plaintext or `nil` on authentication failure or short input. The fused x86-64 and AArch64 Linux leaves authenticate while decrypting into a private buffer, compare the full tag before release, and wipe the buffer on mismatch. The portable path verifies before decrypting.
+  - **Description:** Returns the plaintext or `nil` on authentication failure or short input. More than 67,108,880 bytes of `ct-tag` raise before the tag is checked, because the plaintext would exceed the 64 MiB string limit; `crypto/chacha20-poly1305-open` returns an error instead. The fused x86-64 and AArch64 Linux leaves authenticate while decrypting into a private buffer, compare the full tag before release, and wipe the buffer on mismatch. The portable path verifies before decrypting.
 - **[`bytes-keccak-f1600`](../src/air/rt/xa_air_rt_w1_data_aead.aln#L827):**
   - **Signature:** `(bytes-keccak-f1600 state)`
   - **Cap:** `pure`
