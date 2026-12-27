@@ -5,6 +5,7 @@
 (module touch.aot_direct_native
   (import touch.proto_ids :as p)
   (import touch.fe :as fe)
+  (import touch.aot_emit_util :as eu)
   (import touch.aot_native_common :as nc)
   (import touch.aot_native_features :as nf)
   (export DirectPlan make-directplan directplan-kt-body directplan-sw-body
@@ -15,7 +16,12 @@
   ;; Emitted direct-native Kotlin Composable, SwiftUI embed view, and standalone SwiftUI source.
   (struct DirectPlan (kt-body str) (sw-body str) (sw-standalone str))
   ;; Static scalar type tracked during direct-native expression lowering.
-  (data DTy (DTInt) (DTBool) (DTStr) (DTState))
+  (type DTy i64)
+  ;; Immediate tags for the scalar and state value types.
+  (def- DTInt () -> DTy 0)
+  (def- DTBool () -> DTy 1)
+  (def- DTStr () -> DTy 2)
+  (def- DTState () -> DTy 3)
   ;; Static value/bound summary for fail-closed overflow, UTF-8, exact-byte-len, and row-budget proofs.
   (struct DVal
     (ty DTy) (kt str) (sw str)
@@ -68,25 +74,17 @@
   (def- min64 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
   ;; Maximum of two i64 values.
   (def- max64 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
-  ;; True iff two DTy values are equal.
-  (def- dty-eq? ((a DTy) (b DTy)) -> bool
-    (match a
-      ((DTInt) (match b ((DTInt) t) (_ nil)))
-      ((DTBool) (match b ((DTBool) t) (_ nil)))
-      ((DTStr) (match b ((DTStr) t) (_ nil)))
-      ((DTState) (match b ((DTState) t) (_ nil)))))
   ;; Map flat MirType to DTy (nil for unsupported compound/dynamic types).
   (def- mir-field-dty ((ty fe/MirType)) -> (? DTy)
     (match ty ((fe/MTI59) (DTInt)) ((fe/MTBool) (DTBool)) ((fe/MTStr) (DTStr)) (_ nil)))
   ;; Kotlin type name for a flat State field DTy.
   (def- kt-dty ((ty DTy)) -> str
-    (match ty ((DTInt) "Long") ((DTBool) "Boolean") ((DTStr) "String") ((DTState) "Any")))
+    (case ty ((0) "Long") ((1) "Boolean") ((2) "String") (else "Any")))
   ;; Swift type name for a flat State field DTy.
   (def- sw-dty ((ty DTy)) -> str
-    (match ty ((DTInt) "Swift.Int64") ((DTBool) "Swift.Bool") ((DTStr) "Swift.String") ((DTState) "Swift.Any")))
+    (case ty ((0) "Swift.Int64") ((1) "Swift.Bool") ((2) "Swift.String") (else "Swift.Any")))
   ;; Construct an indentation string of 2 * n spaces.
-  (def- ind ((n i64) (acc (list str))) -> str
-    (if (fx<= n 0) (bytes-concat acc) (ind (fx- n 1) (cons "  " acc))))
+  (def- ind ((n i64)) -> str (eu/spaces (fx* 2 n)))
   ;; Format Q4 fixed-point value as exact Kotlin dp/sp expression (clean integer when divisible by 16).
   (def- kt-q4 ((q4 i64) (unit str)) -> str
     (if (fx= (fxand q4 15) 0) (cat (str (fxshr q4 4)) "." unit) (cat "(" (str q4) "f / 16f)." unit)))
@@ -207,11 +205,22 @@
       (match (lower-expr (car xs) ctx env st depth)
         ((DFail) nil)
         ((DOk st1 v) (lower-expr-list (cdr xs) ctx env st1 depth (cons v acc))))))
+
+  ;; Format each target's arithmetic expression after proving its full result range fits i59.
+  (def- int-binop-result ((op str) (a DVal) (b DVal) (st DSt)
+                          (lo i64) (hi i64) (constant bool) (value i64)) -> DRes
+    (if (and (fx>= lo (I59-MIN)) (fx<= hi (I59-MAX)))
+      (DOk st (make-dval (DTInt)
+               (cat "(" (dval-kt a) " " op " " (dval-kt b) ")")
+               (cat "(" (dval-sw a) " " op " " (dval-sw b) ")")
+               constant value lo hi nil nil 0 -1 nil))
+      (DFail)))
+
   ;; Lower binary arithmetic/comparison op with fail-closed i59 overflow checks and UTF-8 byte string eq.
   (def- lower-binop ((op str) (a DVal) (b DVal) (st DSt)) -> DRes
     (let ((ta (dval-ty a)) (tb (dval-ty b)))
       (cond
-        ((and (dty-eq? ta (DTInt)) (dty-eq? tb (DTInt)))
+        ((and (fx= ta (DTInt)) (fx= tb (DTInt)))
          (let ((lo-a (dval-min-i a)) (hi-a (dval-max-i a))
                (lo-b (dval-min-i b)) (hi-b (dval-max-i b))
                (bc (and (dval-has-ci a) (dval-has-ci b)))
@@ -220,35 +229,20 @@
              ((equal op "+")
               (if (and (fx<= (abs64 lo-a) (I59-HALF)) (fx<= (abs64 hi-a) (I59-HALF))
                        (fx<= (abs64 lo-b) (I59-HALF)) (fx<= (abs64 hi-b) (I59-HALF)))
-                (let ((lo (fx+ lo-a lo-b)) (hi (fx+ hi-a hi-b)))
-                  (if (and (fx>= lo (I59-MIN)) (fx<= hi (I59-MAX)))
-                    (DOk st (make-dval (DTInt) (cat "(" (dval-kt a) " + " (dval-kt b) ")")
-                                       (cat "(" (dval-sw a) " + " (dval-sw b) ")")
-                                       bc (if bc (fx+ ca cb) 0) lo hi nil nil 0 -1 nil))
-                    (DFail)))
+                (int-binop-result op a b st (fx+ lo-a lo-b) (fx+ hi-a hi-b) bc (if bc (fx+ ca cb) 0))
                 (DFail)))
              ((equal op "-")
               (if (and (fx<= (abs64 lo-a) (I59-HALF)) (fx<= (abs64 hi-a) (I59-HALF))
                        (fx<= (abs64 lo-b) (I59-HALF)) (fx<= (abs64 hi-b) (I59-HALF)))
-                (let ((lo (fx- lo-a hi-b)) (hi (fx- hi-a lo-b)))
-                  (if (and (fx>= lo (I59-MIN)) (fx<= hi (I59-MAX)))
-                    (DOk st (make-dval (DTInt) (cat "(" (dval-kt a) " - " (dval-kt b) ")")
-                                       (cat "(" (dval-sw a) " - " (dval-sw b) ")")
-                                       bc (if bc (fx- ca cb) 0) lo hi nil nil 0 -1 nil))
-                    (DFail)))
+                (int-binop-result op a b st (fx- lo-a hi-b) (fx- hi-a lo-b) bc (if bc (fx- ca cb) 0))
                 (DFail)))
              ((equal op "*")
               (if (and (fx<= (abs64 lo-a) (I59-SQRT)) (fx<= (abs64 hi-a) (I59-SQRT))
                        (fx<= (abs64 lo-b) (I59-SQRT)) (fx<= (abs64 hi-b) (I59-SQRT)))
                 (let* ((p1 (fx* lo-a lo-b)) (p2 (fx* lo-a hi-b))
-                       (p3 (fx* hi-a lo-b)) (p4 (fx* hi-a hi-b))
-                       (lo (min64 (min64 p1 p2) (min64 p3 p4)))
-                       (hi (max64 (max64 p1 p2) (max64 p3 p4))))
-                  (if (and (fx>= lo (I59-MIN)) (fx<= hi (I59-MAX)))
-                    (DOk st (make-dval (DTInt) (cat "(" (dval-kt a) " * " (dval-kt b) ")")
-                                       (cat "(" (dval-sw a) " * " (dval-sw b) ")")
-                                       bc (if bc (fx* ca cb) 0) lo hi nil nil 0 -1 nil))
-                    (DFail)))
+                       (p3 (fx* hi-a lo-b)) (p4 (fx* hi-a hi-b)))
+                  (int-binop-result op a b st (min64 (min64 p1 p2) (min64 p3 p4))
+                    (max64 (max64 p1 p2) (max64 p3 p4)) bc (if bc (fx* ca cb) 0)))
                 (DFail)))
              ((or (equal op "=") (equal op "!=") (equal op "<") (equal op "<=") (equal op ">") (equal op ">="))
               (let* ((kop (if (equal op "=") "==" op))
@@ -259,12 +253,12 @@
                                    (cat "(" (dval-sw a) " " kop " " (dval-sw b) ")")
                                    nil 0 0 0 bc cv 0 -1 nil))))
              (t (DFail)))))
-        ((and (dty-eq? ta (DTBool)) (dty-eq? tb (DTBool)) (or (equal op "=") (equal op "!=")))
+        ((and (fx= ta (DTBool)) (fx= tb (DTBool)) (or (equal op "=") (equal op "!=")))
          (let ((kop (if (equal op "=") "==" op)))
            (DOk st (make-dval (DTBool) (cat "(" (dval-kt a) " " kop " " (dval-kt b) ")")
                               (cat "(" (dval-sw a) " " kop " " (dval-sw b) ")")
                               nil 0 0 0 nil nil 0 -1 nil))))
-        ((and (dty-eq? ta (DTStr)) (dty-eq? tb (DTStr)) (or (equal op "=") (equal op "!=")))
+        ((and (fx= ta (DTStr)) (fx= tb (DTStr)) (or (equal op "=") (equal op "!=")))
          (let* ((kop (if (equal op "=") "==" op))
                 (sw-eq (cat "(" (dval-sw a) ").utf8.elementsEqual((" (dval-sw b) ").utf8)"))
                 (sw-ex (if (equal op "=") (cat "(" sw-eq ")") (cat "(!(" sw-eq "))")))
@@ -282,7 +276,7 @@
     (dval-rebind-full v (dval-ty v) kt sw (dval-state-fields v)))
   ;; Wrap lowered DVal rv in Kotlin `run { k-pre rv }` and Swift typed closure `({ () -> T in s-pre return rv }())`.
   (def- dval-wrap-block ((ctx DCtx) (k-pre str) (s-pre str) (rv DVal)) -> DVal
-    (let ((sw-t (match (dval-ty rv) ((DTState) (cat (dctx-app ctx) "DirectState")) (_ (sw-dty (dval-ty rv))))))
+    (let ((sw-t (if (fx= (dval-ty rv) (DTState)) (cat (dctx-app ctx) "DirectState") (sw-dty (dval-ty rv)))))
       (dval-rebind rv (cat "run { " k-pre (dval-kt rv) " }")
         (cat "({ () -> " sw-t " in " s-pre "return " (dval-sw rv) " }())"))))
   ;; Lower one leaf (non-cat) expression inside a str-cat tree, charging leaves <= 64.
@@ -292,7 +286,7 @@
       ((DFail) (CatFail))
       ((DOk st1 v)
        (let ((nl (fx+ leaves 1)))
-         (if (or (not (dty-eq? (dval-ty v) (DTStr))) (fx> nl 64)) (CatFail)
+         (if (or (not (fx= (dval-ty v) (DTStr))) (fx> nl 64)) (CatFail)
            (CatOk st1 (dval-max-sb v) (dval-exact-sb v) nl
                   (if (null k-acc) (cons (dval-kt v) k-acc) (cons (dval-kt v) (cons " + " k-acc)))
                   (cons (cat "\\(" (dval-sw v) ")") s-acc)))))))
@@ -333,7 +327,7 @@
          ((null (cdr args))
           (match (lower-expr (car args) ctx env st depth)
             ((DFail) (DFail))
-            ((DOk st1 v) (if (dty-eq? (dval-ty v) (DTStr)) (DOk st1 v) (DFail)))))
+            ((DOk st1 v) (if (fx= (dval-ty v) (DTStr)) (DOk st1 v) (DFail)))))
          (t
           (match (lower-str-cat-args args ctx env st depth nil 0 0 0 nil nil)
             ((CatFail) (DFail))
@@ -348,12 +342,12 @@
          (if (null lr) (DFail)
            (let ((st1 (car lr)) (vs (cdr lr)))
              (cond
-               ((and (equal op "from-int") (fx= (len vs) 1) (dty-eq? (dval-ty (car vs)) (DTInt)))
+               ((and (equal op "from-int") (fx= (len vs) 1) (equal (dval-ty (car vs)) (DTInt)))
                 (let ((a (car vs)) (st2 (charge-res st1 2 32)))
                   (if (null st2) (DFail)
                     (DOk st2 (make-dval (DTStr) (cat "(" (dval-kt a) ").toString()")
                                         (cat "Swift.String(" (dval-sw a) ")") nil 0 0 0 nil nil 20 -1 nil)))))
-               ((and (equal op "byte-len") (fx= (len vs) 1) (dty-eq? (dval-ty (car vs)) (DTStr)))
+               ((and (equal op "byte-len") (fx= (len vs) 1) (equal (dval-ty (car vs)) (DTStr)))
                 (let ((esb (dval-exact-sb (car vs))))
                   (if (fx< esb 0) (DFail)
                     (DOk st1 (make-dval (DTInt) (cat (str esb) "L") (cat "Swift.Int64(" (str esb) ")")
@@ -364,7 +358,7 @@
     (cond
       ((and (null vs) (null tys)) t)
       ((or (null vs) (null tys)) nil)
-      ((not (dty-eq? (dval-ty (car vs)) (car tys))) nil)
+      ((not (equal (dval-ty (car vs)) (car tys))) nil)
       (t (check-state-args (cdr vs) (cdr tys)))))
   ;; Format Kotlin constructor args for DirectState.
   (def- join-kt-vals ((vs (list DVal)) (acc (list str))) -> str
@@ -442,7 +436,7 @@
       (match (lower-expr (car xs) ctx env st depth)
         ((DFail) (DFail))
         ((DOk st1 v)
-         (if (not (dty-eq? (dval-ty v) (DTBool))) (DFail)
+         (if (not (fx= (dval-ty v) (DTBool))) (DFail)
            (let* ((op (if is-and " && " " || "))
                   (k1 (if (null k-acc) (cons (dval-kt v) k-acc) (cons (dval-kt v) (cons op k-acc))))
                   (s1 (if (null s-acc) (cons (dval-sw v) s-acc) (cons (dval-sw v) (cons op s-acc)))))
@@ -484,20 +478,20 @@
            (match (lower-expr c ctx env st0 d1)
              ((DFail) (DFail))
              ((DOk st1 cv)
-              (if (not (dty-eq? (dval-ty cv) (DTBool))) (DFail)
+              (if (not (fx= (dval-ty cv) (DTBool))) (DFail)
                 (match (lower-expr t1 ctx env st1 d1)
                   ((DFail) (DFail))
                   ((DOk st2 tv)
                    (match (lower-expr e1 ctx env st2 d1)
                      ((DFail) (DFail))
                      ((DOk st3 ev)
-                      (if (not (dty-eq? (dval-ty tv) (dval-ty ev))) (DFail)
+                      (if (not (fx= (dval-ty tv) (dval-ty ev))) (DFail)
                         (let ((sw-raw (cat "((" (dval-sw cv) ") ? (" (dval-sw tv) ") : (" (dval-sw ev) "))"))
                               (esb (if (and (fx>= (dval-exact-sb tv) 0) (fx= (dval-exact-sb tv) (dval-exact-sb ev)))
                                      (dval-exact-sb tv) -1)))
                           (DOk st3 (make-dval (dval-ty tv)
                                               (cat "(if (" (dval-kt cv) ") " (dval-kt tv) " else " (dval-kt ev) ")")
-                                              (if (dty-eq? (dval-ty tv) (DTStr)) (cat "(" sw-raw " as Swift.String)") sw-raw)
+                                              (if (fx= (dval-ty tv) (DTStr)) (cat "(" sw-raw " as Swift.String)") sw-raw)
                                               nil 0 (min64 (dval-min-i tv) (dval-min-i ev))
                                               (max64 (dval-max-i tv) (dval-max-i ev))
                                               nil nil (max64 (dval-max-sb tv) (dval-max-sb ev)) esb nil))))))))))))
@@ -514,7 +508,7 @@
            (match (lower-expr a ctx env st0 d1)
              ((DFail) (DFail))
              ((DOk st1 av)
-              (if (not (dty-eq? (dval-ty av) (DTBool))) (DFail)
+              (if (not (fx= (dval-ty av) (DTBool))) (DFail)
                 (DOk st1 (make-dval (DTBool) (cat "!(" (dval-kt av) ")") (cat "!(" (dval-sw av) ")")
                                     nil 0 0 0 (dval-has-cb av) (not (dval-cb av)) 0 -1 nil))))))
           ((fe/MEBinOp op a b)
@@ -551,7 +545,7 @@
                (match or-res
                  ((DFail) (DFail))
                  ((DOk st1 ov)
-                  (if (not (dty-eq? (dval-ty ov) (DTState))) (DFail)
+                  (if (not (fx= (dval-ty ov) (DTState))) (DFail)
                     (let ((ft (nth-opt (dctx-state-tys ctx) fidx)))
                       (if (null ft) (DFail)
                         (let* ((fv (nth-opt (dval-state-fields ov) fidx))
@@ -644,7 +638,7 @@
                   (match (lower-top-expr ve ctx env st)
                     ((DFail) nil)
                     ((DOk st1 dv)
-                     (if (not (dty-eq? (dval-ty dv) (DTStr))) nil
+                     (if (not (fx= (dval-ty dv) (DTStr))) nil
                        (cons st1 (cons (dprops-set pr (has-txt t) (txt-kt (dval-kt dv)) (txt-sw (dval-sw dv))) seen1))))))
                  (t
                   (let ((np (cond
@@ -771,7 +765,7 @@
   ;; Lower v-text (kind 4) to Compose Foundation BasicText and verbatim SwiftUI Text with canonical defaults.
   (def- lower-text-vnode ((st DSt) (ds DStyle) (pr DProps) (ind-n i64)
                           (kt-sw bool) (kt-sh bool) (sw-sw bool) (sw-sh bool)) -> DVRes
-    (let* ((p (ind ind-n nil))
+    (let* ((p (ind ind-n))
            (mod (kt-mod "Modifier" ds pr kt-sw kt-sh))
            (k-mod (if (equal mod "Modifier") "" (cat ", modifier = " mod)))
            (fg-val (if (dprops-has-fg pr) (dprops-fg pr) 255))
@@ -894,7 +888,7 @@
                ((DFail) (DVFail))
                ((DOk st1 tv)
                 (let ((fixed-bad (and fixed-h (fx> eff-kh (fx* 255 ihq4)) (fx> (dval-max-i tv) 256))))
-                  (if (or (not (dty-eq? (dval-ty tv) (DTInt)))
+                  (if (or (not (fx= (dval-ty tv) (DTInt)))
                           (fx< (dval-min-i tv) 0) (fx> (dval-max-i tv) 1000000) fixed-bad)
                     (DVFail)
                     (let* ((const-cnt (dval-has-ci tv))
@@ -935,8 +929,8 @@
                                     (extra-rows (max64 0 (fx- max-rows 1)))
                                     (st5 (charge-res st4 (fx* row-w extra-rows) (fx* row-a extra-rows))))
                                (if (null st5) (DVFail)
-                                 (let* ((p (ind ind-n nil)) (p1i (ind (fx+ ind-n 1) nil)) (p2i (ind (fx+ ind-n 2) nil))
-                                        (sp (ind sw-ind nil)) (sp1 (ind (fx+ sw-ind 1) nil)) (sp2 (ind (fx+ sw-ind 2) nil))
+                                 (let* ((p (ind ind-n)) (p1i (ind (fx+ ind-n 1))) (p2i (ind (fx+ ind-n 2)))
+                                        (sp (ind sw-ind)) (sp1 (ind (fx+ sw-ind 1))) (sp2 (ind (fx+ sw-ind 2)))
                                         (k-core (kt-mod-core "Modifier" ds pr (or is-root stretch-w) (or is-root stretch-h)))
                                         (max-out-q4 (fx* 255 ihq4))
                                         (ih-kt (kt-q4 ihq4 "dp")) (ih-sw (sw-q4 ihq4))
@@ -995,7 +989,7 @@
            (match (lower-top-expr c ctx env st0)
              ((DFail) (DVFail))
              ((DOk st1 cv)
-              (if (not (dty-eq? (dval-ty cv) (DTBool))) (DVFail)
+              (if (not (fx= (dval-ty cv) (DTBool))) (DVFail)
                 (match (lower-vnode t1 ctx env st1 (fx+ depth 1) (fx+ ind-n 1) in-row root-kind
                                     stretch-w stretch-h bw bh h-stretch kw kh)
                   ((DVFail) (DVFail))
@@ -1004,7 +998,7 @@
                                        stretch-w stretch-h bw bh h-stretch kw kh)
                      ((DVFail) (DVFail))
                      ((DVOk st3 ekt esw)
-                      (let ((p (ind ind-n nil)))
+                      (let ((p (ind ind-n)))
                         (DVOk st3 (cat p "if (" (dval-kt cv) ") {\n" tkt p "} else {\n" ekt p "}\n")
                               (cat p "if (" (dval-sw cv) ") {\n" tsw p "} else {\n" esw p "}\n")))))))))))
           ((fe/MEMkVNode kind key props binds kids style extra)
@@ -1016,7 +1010,7 @@
                 (match (lower-top-expr key ctx env st-v)
                   ((DFail) (DVFail))
                   ((DOk st-k kv)
-                    (if (not (dty-eq? (dval-ty kv) (DTInt)))
+                    (if (not (fx= (dval-ty kv) (DTInt)))
                       (DVFail)
                       (let ((pr-r (parse-props kind props ctx env st-k depth)))
                         (if (null pr-r)
@@ -1059,7 +1053,7 @@
                               ((fx= kind (p/AM-VIEW-SPACER))
                                (if (not (and (match kids ((fe/MENil) t) (_ nil)) (match extra ((fe/MENil) t) (_ nil))))
                                  (DVFail)
-                                 (let ((p (ind ind-n nil)))
+                                 (let ((p (ind ind-n)))
                                    (DVOk st1
                                          (cat p "androidx.compose.foundation.layout.Spacer(modifier = " (kt-mod "Modifier" ds pr kt-sw kt-sh) ")\n")
                                          (cat p "Color.clear.frame(width: 0, height: 0)" (sw-mod ds pr stretch-w stretch-h ".topLeading") "\n")))))
@@ -1091,7 +1085,7 @@
                                                               (if c-sw in-w -1) (if c-sh in-h -1) nil nil)
                                          ((DVFail) (DVFail))
                                          ((DVOk st2 ckt csw)
-                                          (let* ((p (ind ind-n nil))
+                                          (let* ((p (ind ind-n))
                                                  (km (kt-mod "Modifier" ds pr kt-sw kt-sh)) (gp (dstyle-gap ds))
                                                  (k-hd (cond
                                                          (is-v (cat "androidx.compose.foundation.layout.Column(modifier = " km
@@ -1099,7 +1093,7 @@
                                                          (is-h (cat "androidx.compose.foundation.layout.Row(modifier = " km
                                                                     (if (fx> gp 0) (cat ", horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(" (kt-q4 gp "dp") ")") "") ")"))
                                                          (t (cat "Box(modifier = " km ")"))))
-                                                 (s-body (if (equal csw "") (cat (ind (fx+ ind-n 1) nil) "EmptyView()\n") csw))
+                                                 (s-body (if (equal csw "") (cat (ind (fx+ ind-n 1)) "EmptyView()\n") csw))
                                                  (s-hd (cond
                                                          (is-v (cat "VStack(alignment: .leading, spacing: " (sw-q4 gp) ")"))
                                                          (is-h (cat "HStack(alignment: .top, spacing: " (sw-q4 gp) ")"))
@@ -1241,7 +1235,7 @@
                          (match (lower-init-body (fe/mirfn-body ifn) ctx st0)
                            ((DFail) nil)
                            ((DOk st1 init-v)
-                            (if (not (dty-eq? (dval-ty init-v) (DTState))) nil
+                            (if (not (fx= (dval-ty init-v) (DTState))) nil
                               (let* ((vp (fe/mirparam-name (car (fe/mirfn-params vfn))))
                                      (stv (make-dval (DTState) "_st" "_st" nil 0 0 0 nil nil 0 -1 (dval-state-fields init-v)))
                                      (e0 (put (map) "_root_state" (make-dbind "_root_state" "_st" stv)))
