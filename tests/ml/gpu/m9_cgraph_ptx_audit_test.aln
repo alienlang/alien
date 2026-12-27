@@ -958,6 +958,129 @@
      nil)
     (t (all-spills-zero-p (cdr lines)))))
 
+;; The text between needle and end, searching from at, or "" when either is missing.
+(def- ptx-between ((s str) (needle str) (end str) (at i64)) -> str
+  (let* ((i (if (fx< at 0) -1 (string-find s needle at)))
+         (a (if (fx< i 0) -1 (fx+ i (len needle))))
+         (j (if (fx< a 0) -1 (string-find s end a))))
+    (if (fx< j 0) "" (sub s a j))))
+
+;; The last index of needle in s at or after at, keeping acc when there is no later one.
+(def- ptx-last ((s str) (needle str) (at i64) (acc i64)) -> i64
+  (let ((i (string-find s needle at)))
+    (if (fx< i 0) acc (ptx-last s needle (fx+ i 1) i))))
+
+;; The source register of the last definition of reg by op before limit, or "".
+(def- ptx-src ((s str) (op str) (reg str) (limit i64)) -> str
+  (let* ((needle (cat op " " reg ", "))
+         (i (if (fx<= limit 0) -1 (ptx-last (sub s 0 limit) needle 0 -1))))
+    (if (fx< i 0) "" (ptx-between s needle ";" i))))
+
+;; True when reg is the thread id, through the emitter's mov.s32, mov.b32 and mov.u32 chain.
+;; Each step takes the last definition before the next one, because temp registers get reused.
+(def- ptx-tid-reg-p ((s str) (reg str) (limit i64)) -> bool
+  (let* ((a (ptx-src s "mov.s32" reg limit))
+         (pa (if (equal a "") -1 (ptx-last (sub s 0 limit) (cat "mov.s32 " reg ", ") 0 -1)))
+         (b (if (equal a "") "" (ptx-src s "mov.b32" a pa)))
+         (pb (if (equal b "") -1 (ptx-last (sub s 0 pa) (cat "mov.b32 " a ", ") 0 -1))))
+    (and (not (equal b "")) (equal (ptx-src s "mov.u32" b pb) "%tid.x"))))
+
+;; The lane-zero guard of ad as (predicate register label), each "" when the shape is missing.
+(def- adagrad-guard ((ad str)) -> (list str)
+  (let* ((eq (string-find ad "setp.eq.s32 " 0))
+         (p (ptx-between ad "setp.eq.s32 " "," 0))
+         (reg (if (equal p "") "" (ptx-between ad (cat p ", ") ", 0;" eq)))
+         (label (if (equal p "") "" (ptx-between ad (cat "@!" p " bra ") ";" eq))))
+    (list p reg label)))
+
+;; The first operand of one PTX instruction, or "" for a label or an instruction without one. The
+;; emitter writes one instruction per line, sometimes behind a predicate, and a written register
+;; is that first operand. Stores name memory there instead, and branches name their label.
+(def- ptx-line-dest ((ln str)) -> str
+  (let* ((toks0 (strx/split-ws (strx/trim ln)))
+         (toks (if (and (pairp toks0) (strx/starts-with (car toks0) "@")) (cdr toks0) toks0))
+         (dest (if (fx>= (length toks) 2) (nth 1 toks) "")))
+    (if (or (strx/ends-with dest ",") (strx/ends-with dest ";"))
+      (sub dest 0 (fx- (len dest) 1))
+      dest)))
+
+;; True when any instruction in lines writes reg.
+(def- ptx-written-p ((lines (list str)) (reg str)) -> bool
+  (and (pairp lines)
+       (or (equal (ptx-line-dest (car lines)) reg)
+           (ptx-written-p (cdr lines) reg))))
+
+;; True when only lane 0 updates the accumulator and broadcasts it. The comparison and branch form
+;; one guard, the label and barrier form another, and no shared read or global store comes earlier.
+;; Register and label names come from the kernel itself.
+(def- adagrad-ok-p ((ad str)) -> bool
+  (let* ((g (adagrad-guard ad)) (p (nth 0 g)) (reg (nth 1 g)) (label (nth 2 g))
+         (eq (string-find ad "setp.eq.s32 " 0))
+         (guard (if (or (equal p "") (equal reg "") (equal label ""))
+                  ""
+                  (cat "setp.eq.s32 " p ", " reg ", 0;\n@!" p " bra " label ";")))
+         (bra (if (equal guard "") -1 (string-find ad guard 0)))
+         (gl (if (fx< bra 0) -1 (string-find ad "st.global.f32 " bra)))
+         (st (if (fx< gl 0) -1 (string-find ad "s_step" gl)))
+         (ss (if (fx< st 0) -1 (string-find ad "st.shared.f32 " st)))
+         (lab (if (fx< ss 0) -1 (string-find ad (cat label ":\nbar.sync 0;") ss)))
+         (bar (if (fx< lab 0) -1 (fx+ lab (fx+ (len label) 2))))
+         (ld (if (fx< bar 0) -1 (string-find ad "ld.shared.f32 " bar)))
+         (mov (if (or (fx<= eq 0) (equal reg ""))
+                -1
+                (ptx-last (sub ad 0 eq) (cat "mov.s32 " reg ", ") 0 -1)))
+         (mov-e (if (fx< mov 0) -1 (string-find ad "\n" mov)))
+         (written (if (or (fx< mov-e 0) (fx>= mov-e eq))
+                    t
+                    (ptx-written-p (strx/split-lines (sub ad (fx+ mov-e 1) eq)) reg))))
+    (and (fx>= ld 0) (fx= bra eq) (not written) (ptx-tid-reg-p ad reg eq)
+         (fx= (string-find ad "ld.shared.f32 " 0) ld)
+         (fx= (string-find ad "st.global.f32 " 0) gl)
+         (fx= (string-find ad "bar.sync 0;" bra) bar))))
+
+;; s with the first old replaced by new.
+(def- ptx-replace-first ((s str) (old str) (new str)) -> str
+  (let ((i (string-find s old 0)))
+    (if (fx< i 0) s (cat (sub s 0 i) new (sub s (fx+ i (len old)) (len s))))))
+
+;; s with every old replaced by new, or s itself when old is empty.
+(def- ptx-replace-all ((s str) (old str) (new str)) -> str
+  (let ((i (if (equal old "") -1 (string-find s old 0))))
+    (if (fx< i 0)
+      s
+      (cat (sub s 0 i) new (ptx-replace-all (sub s (fx+ i (len old)) (len s)) old new)))))
+
+;; The same Adagrad kernel with its guard predicate, lane register and label renamed.
+(def- adagrad-renamed-kernel ((ad str)) -> str
+  (let ((g (adagrad-guard ad)))
+    (ptx-replace-all (ptx-replace-all (ptx-replace-all ad (nth 2 g) "L_adagrad_done")
+                                      (nth 0 g) "%adagrad_guard")
+                     (nth 1 g) "%adagrad_lane")))
+
+;; Ten wrong Adagrad kernels: no branch, an inverted branch, a barrier inside the lane-zero block,
+;; no barrier, a block-id guard, a shared read before the barrier, a shared read at the kernel
+;; start, an overwritten predicate, an overwritten lane register, and a global store before the guard.
+(def- adagrad-wrong-kernels ((ad str)) -> (list str)
+  (let* ((g (adagrad-guard ad)) (p (nth 0 g)) (reg (nth 1 g)) (label (nth 2 g))
+         (setp (cat "setp.eq.s32 " p ", " reg ", 0;"))
+         (bra (cat "@!" p " bra " label ";"))
+         (guard (cat setp "\n" bra))
+         (lab-bar (cat label ":\nbar.sync 0;")))
+    (list (ptx-replace-first ad bra "")
+          (ptx-replace-first ad bra (cat "@" p " bra " label ";"))
+          (ptx-replace-first ad lab-bar (cat "bar.sync 0;\n" label ":"))
+          (ptx-replace-first ad lab-bar (cat label ":"))
+          (ptx-replace-first ad "%tid.x" "%ctaid.x")
+          (ptx-replace-first ad lab-bar (cat label ":\nld.shared.f32 %f0, [0];\nbar.sync 0;"))
+          (ptx-replace-first ad "{\n" "{\nld.shared.f32 %f0, [0];\n")
+          (ptx-replace-first ad guard (cat setp "\nsetp.eq.s32 " p ", " reg ", 1;\n" bra))
+          (ptx-replace-first ad setp (cat "add.s32 " reg ", " reg ", 1;\n" setp))
+          (ptx-replace-first ad setp (cat "st.global.f32 [0], %f0;\n" setp)))))
+
+;; True when every wrong kernel is rejected.
+(def- adagrad-wrong-all-p ((xs (list str))) -> bool
+  (or (null xs) (and (not (adagrad-ok-p (car xs))) (adagrad-wrong-all-p (cdr xs)))))
+
 ;; Checks the built-in PTX for the audited invariants and assembles it when ptxas is available.
 (def- test-builtin-ptx! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((mods (dump-builtin-ptx! tmpdir))
@@ -986,9 +1109,13 @@
     ;; RowWiseAdagrad: lane 0 alone reads and updates row_acc and broadcasts the step through
     ;; shared memory; the other threads read it only after the barrier (no read of the global
     ;; accumulator races with the write-back).
-    (assert-true "adagrad row_acc update is lane 0 only and broadcast after a barrier"
-                 (and (strx/contains recsys "setp.ne.s32 %p2, %r3, 0; @%p2 bra L_STEP;")
-                      (strx/contains recsys "st.shared.f32 [s_step], %f8;\nL_STEP:\n  bar.sync 0; @!%p1 bra L_END; ld.shared.f32 %f8, [s_step];")))
+    (let* ((ad-s (string-find recsys ".visible .entry alien_tbe_rowwise_adagrad_apply(" 0))
+           (ad-e (if (fx>= ad-s 0) (string-find recsys ".visible .entry " (fx+ ad-s 16)) -1))
+           (ad (if (fx< ad-s 0) "" (sub recsys ad-s (if (fx< ad-e 0) (len recsys) ad-e)))))
+      (assert-true "adagrad row_acc update is lane 0 only and broadcast after a barrier" (adagrad-ok-p ad))
+      (assert-true "adagrad check doesn't depend on register or label names"
+                   (adagrad-ok-p (adagrad-renamed-kernel ad)))
+      (assert-true "adagrad check rejects ten wrong kernels" (adagrad-wrong-all-p (adagrad-wrong-kernels ad))))
     (let ((ptxas (find-ptxas)))
       (if (null ptxas)
         (print "[SKIP] built-in PTX assembly: ptxas not found")
