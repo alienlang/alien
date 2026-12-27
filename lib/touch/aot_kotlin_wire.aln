@@ -380,21 +380,24 @@
     public val entryMigrate: ((ExecCtx, AlienVal, AlienVal) -> AlienVal)?,
     public val entryRenderRow: ((ExecCtx, AlienVal, AlienVal, AlienVal) -> AlienVal)?\n  )\n
   public class AlienTurnRunner(threadName: String = \"" app-name "-turn-worker\") : AutoCloseable {
-    private class TurnJob(val block: () -> Any?) {\n      var done: Boolean = false\n      var resultVal: Any? = null\n      var resultErr: Throwable? = null\n    }
-    private val lock = Any()
+    private class TurnJob(val block: () -> Any?) {
+      val lock = java.util.concurrent.locks.ReentrantLock()
+      val finished: java.util.concurrent.locks.Condition = lock.newCondition()\n      var done: Boolean = false\n      var resultVal: Any? = null\n      var resultErr: Throwable? = null\n    }
+    private val lock = java.util.concurrent.locks.ReentrantLock()
+    private val queueChanged: java.util.concurrent.locks.Condition = lock.newCondition()
     private val queue = java.util.ArrayDeque<TurnJob>()
     private var closed: Boolean = false
-    private val worker: Thread\n\n    init {\n      val run = Runnable {\n        while (true) {\n          val job: TurnJob\n          synchronized(lock) {
-            while (queue.isEmpty() && !closed) { (lock as Object).wait() }\n            if (closed && queue.isEmpty()) return@Runnable
-            job = queue.removeFirst()\n          }\n          var v: Any? = null; var err: Throwable? = null
-          try { v = job.block() } catch (t: Throwable) { err = t }\n          synchronized(job) {
-            job.resultVal = v; job.resultErr = err; job.done = true\n            (job as Object).notifyAll()\n          }\n        }\n      }
+    private val worker: Thread\n\n    private fun takeJob(): TurnJob? {\n      lock.lock()\n      try {
+        while (queue.isEmpty() && !closed) { queueChanged.await() }
+        return if (closed && queue.isEmpty()) null else queue.removeFirst()\n      } finally { lock.unlock() }\n    }\n\n    init {\n      val run = Runnable {\n        while (true) {\n          val job = takeJob() ?: return@Runnable\n          var v: Any? = null; var err: Throwable? = null
+          try { v = job.block() } catch (t: Throwable) { err = t }\n          job.lock.lock()\n          try {
+            job.resultVal = v; job.resultErr = err; job.done = true\n            job.finished.signalAll()\n          } finally { job.lock.unlock() }\n        }\n      }
       worker = Thread(null, run, threadName, 8L * 1024L * 1024L)\n      worker.isDaemon = true\n      worker.start()\n    }\n\n    @kotlin.Suppress(\"UNCHECKED_CAST\")
     public fun <T> runSync(block: () -> T): T {\n      if (Thread.currentThread() === worker) return block()\n      val job = TurnJob { block() }
-      synchronized(lock) {\n        if (closed) throw AlienTrap(AmStatus.ERR_UNAVAILABLE)\n        queue.addLast(job)\n        (lock as Object).notifyAll()\n      }
-      synchronized(job) {\n        while (!job.done) { (job as Object).wait() }\n        val err = job.resultErr\n        if (err != null) throw err
-        return job.resultVal as T\n      }\n    }\n
-    public override fun close() {\n      synchronized(lock) { closed = true; (lock as Object).notifyAll() }
+      lock.lock()\n      try {\n        if (closed) throw AlienTrap(AmStatus.ERR_UNAVAILABLE)\n        queue.addLast(job)\n        queueChanged.signalAll()\n      } finally { lock.unlock() }
+      job.lock.lock()\n      try {\n        while (!job.done) { job.finished.await() }\n        val err = job.resultErr\n        if (err != null) throw err
+        return job.resultVal as T\n      } finally { job.lock.unlock() }\n    }\n
+    public override fun close() {\n      lock.lock()\n      try { closed = true; queueChanged.signalAll() } finally { lock.unlock() }
       try { worker.join(2000L) } catch (_: InterruptedException) {}\n    }\n  }\n"))
 
   ;; Emit Layer A persistent wire-ID routing structures and reconciliation logic.
