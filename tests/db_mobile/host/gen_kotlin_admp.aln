@@ -1,0 +1,179 @@
+#!/usr/bin/env alien-run
+;;; Regenerate AlienDB.kt's ADMP declarations with
+;;; build/alien-run --lib-dir lib tests/db_mobile/host/gen_kotlin_admp.aln --write
+
+(import db_mobile.engine :as en)
+(import db_mobile.proto :as pr)
+(import db_mobile.scalar :as sl)
+(import db_mobile.search :as search)
+(import db_mobile.search_norm :as sn)
+(import db_mobile.step_codec :as sc)
+(import db_mobile.validate :as val)
+(import result :as res)
+(import sh :as sh)
+
+;; Keep the existing public Kotlin constants on their original JVM owner.
+(def- opcodes () -> (list (pair str i64))
+  (list (cons "STATS" (pr/OP-STATS)) (cons "POLL" (pr/OP-POLL))
+        (cons "LOAD_CHUNK" (pr/OP-LOAD-CHUNK)) (cons "OPEN_DEFS" (pr/OP-OPEN-DEFS))
+        (cons "WRITE" (pr/OP-WRITE)) (cons "NEW_ID" (pr/OP-NEW-ID))
+        (cons "GET" (pr/OP-GET)) (cons "QUERY" (pr/OP-QUERY))
+        (cons "SEARCH" (pr/OP-SEARCH)) (cons "VECTOR_SEARCH" (pr/OP-VECTOR-SEARCH))
+        (cons "SYNC_CREATE_GROUP" (pr/OP-SYNC-CREATE-GROUP)) (cons "SYNC_JOIN" (pr/OP-SYNC-JOIN))
+        (cons "SYNC_PASS" (pr/OP-SYNC-PASS)) (cons "SYNC_STEP" (pr/OP-SYNC-STEP))
+        (cons "SYNC_ABORT" (pr/OP-SYNC-ABORT)) (cons "MAINTAIN" (pr/OP-MAINTAIN))))
+
+;; Map only the engine statuses recognized by the Kotlin API. Keep the historical Kotlin aliases: 904 ->
+;; UNSUPPORTED_PLATFORM, 906 -> DURABILITY_DEGRADED, and 907 -> CAPACITY_EXCEEDED.
+(def- statuses () -> (list (pair str (list i64)))
+  (list (cons "CAPACITY_EXCEEDED" (list (sc/status-from-proto (pr/ProtoTooLarge)) 907))
+        (cons "QUOTA_FULL" (list (sc/status-from-eng (en/EngAdmitStorageFull))))
+        (cons "UNSUPPORTED_PROFILE" (list (sc/status-from-eng (en/EngProfileRequired))))
+        (cons "BAD_ARG" (list (sc/STATUS-BAD-REQUEST)))
+        (cons "NOT_OPEN" (list (sc/STATUS-NOT-OPEN)))
+        (cons "ALREADY_OPEN" (list (sc/STATUS-ALREADY-OPEN)))
+        (cons "UNSUPPORTED_PLATFORM" (list (sc/STATUS-UNSUPPORTED-PROFILE)))
+        (cons "DURABILITY_UNAVAILABLE" (list (sc/STATUS-DURABILITY-UNAVAILABLE)))
+        (cons "DURABILITY_DEGRADED" (list (sc/STATUS-SCHEMA-TOO-NEW)))
+        (cons "INDEX_UNAVAILABLE" (list (sc/STATUS-INDEX-UNAVAILABLE)))
+        (cons "POISONED" (list (sc/STATUS-HANDLE-POISONED)))
+        (cons "EXISTS" (list (sc/STATUS-DUPLICATE-KEY)))
+        (cons "NOT_FOUND" (list (sc/STATUS-NOT-FOUND)))
+        (cons "BUSY" (list (sc/STATUS-BUSY)))
+        (cons "CORRUPT" (list (sc/STATUS-CORRUPT)))))
+
+;; Derive each tag byte from the bytes emitted by Alien's request encoder.
+(def- tags ((xs (list (pair str pr/Mv))) (header i64) (acc (list (pair str i64)))) -> (? (list (pair str i64)))
+  (if (null xs)
+    (reverse acc)
+    (let ((x (car xs)))
+      (match (pr/admq-encode (pr/OP-STATS) (cdr x))
+        ((res/Ok wire) (tags (cdr xs) header (cons (cons (car x) (byte wire header)) acc)))
+        (_ nil)))))
+
+;; A null specimen has depth one. The first rejected wrapper reveals the codec's depth cap.
+(def- max-depth ((v pr/Mv) (depth i64)) -> i64
+  (if (fx> depth 64)
+    0
+    (match (pr/admq-encode (pr/OP-STATS) v)
+      ((res/Ok _) (max-depth (pr/MvList (vec v)) (fx+ depth 1)))
+      ((res/Err (pr/ProtoTooDeep)) (fx- depth 1))
+      (_ 0))))
+
+;; Encode the admitted ASCII name bytes once for the SDK's early, byte-specific diagnostics.
+(def- name-chars ((i i64) (chars str)) -> str
+  (if (fx>= i 128)
+    chars
+    (let ((c (bytes-byte i)))
+      (name-chars (fx+ i 1)
+        (if (val/db-name-valid-p c)
+          (cat chars (if (or (fx= i 92) (fx= i 34) (fx= i 36)) (bytes-byte 92) "") c)
+          chars)))))
+
+;; Interpret an unsigned wire word as a signed Kotlin Int.
+(def- signed32 ((word i64)) -> i64
+  (if (fx>= word 2147483648) (fx- word 4294967296) word))
+
+;; In a reflected CRC, starting at zero and feeding i << 4 leaves the state for one nibble i.
+;; The incremental primitive takes and returns a complemented state.
+(def- crc-entries ((i i64)) -> str
+  (if (fx>= i 16)
+    ""
+    (let* ((state (fx- 4294967295 (crc32c-str 4294967295 (bytes-byte (fx* i 16)) 0 1)))
+           (sep (if (fx= (fxmod i 4) 3) ",\n" ", ")))
+      (cat (if (fx= (fxmod i 4) 0) "        " "") (str (signed32 state)) sep (crc-entries (fx+ i 1))))))
+
+;; Render the numeric Kotlin declarations with explicit Int types.
+(def- constants ((xs (list (pair str i64)))) -> str
+  (if (null xs)
+    ""
+    (let ((x (car xs)))
+      (cat "    const val " (car x) ": Int = " (str (cdr x)) "\n" (constants (cdr xs))))))
+
+;; Join the numeric labels of a Kotlin when arm.
+(def- status-labels ((codes (list i64))) -> str
+  (if (null (cdr codes)) (str (car codes)) (cat (str (car codes)) ", " (status-labels (cdr codes)))))
+
+;; Render the SDK's status mapping independently of the native C enum.
+(def- status-cases ((xs (list (pair str (list i64))))) -> str
+  (if (null xs)
+    ""
+    (let ((x (car xs)))
+      (cat "        " (status-labels (cdr x)) " -> AlienDBStatus." (car x) "\n" (status-cases (cdr xs))))))
+
+;; A null message is the fixed header, one tag byte, and four CRC bytes.
+(def- render-wire ((req str) (resp str)) -> (? str)
+  (let* ((header (fx- (len req) 5))
+         (ts (tags (list (cons "TAG_NULL" (pr/MvNull))
+                         (cons "TAG_FALSE" (pr/MvBool nil)) (cons "TAG_TRUE" (pr/MvBool t))
+                         (cons "TAG_INT" (pr/MvInt 0)) (cons "TAG_REAL" (pr/MvReal 0.0))
+                         (cons "TAG_STRING" (pr/MvStr "")) (cons "TAG_BYTES" (pr/MvBytes ""))
+                         (cons "TAG_LIST" (pr/MvList (vec)))) header nil))
+         (depth (max-depth (pr/MvNull) 1)))
+    (if (or (null ts) (fx= depth 0))
+      nil
+      (cat "// Generated by tests/db_mobile/host/gen_kotlin_admp.aln.\n\n"
+           "/** ADMQ v1 operation codes matching lib/db_mobile/proto.aln. */\n"
+           "object AlienDBOp {\n" (constants (opcodes)) "}\n\n"
+           "private object AdmpWire {\n"
+           (constants (list (cons "REQUEST_MAGIC" (signed32 (bytes-u32-at req 0)))
+                            (cons "RESPONSE_MAGIC" (signed32 (bytes-u32-at resp 0)))
+                            (cons "VERSION" (pr/ADMP-VERSION)) (cons "HEADER_BYTES" header)
+                            (cons "MIN_MESSAGE_BYTES" (pr/ADMP-MIN-BYTES))
+                            (cons "MAX_DEPTH" depth) (cons "MAX_LIST_ITEMS" (pr/ADMP-MAX-LIST-ITEMS))
+                            (cons "MAX_REQUEST_BYTES" (pr/ADMQ-MAX-BYTES))
+                            (cons "MAX_RESPONSE_BYTES" (pr/ADMR-MAX-BYTES))
+                            (cons "FIRST_REPORT_OP" (pr/OP-PERSISTED))
+                            (cons "LAST_REPORT_OP" (pr/OP-MANIFEST-FAILED))
+                            (cons "OK" (sc/STATUS-OK))
+                            (cons "MAX_SEARCH_FIELDS" (search/SEARCH-MAX-FIELDS))))
+           (constants ts)
+           "    const val MIN_SIGNED_61: Long = " (str (sl/DBM-I61-MIN)) "L\n"
+           "    const val MAX_SIGNED_61: Long = " (str (sl/DBM-U60-MAX)) "L\n"
+           "    const val MAX_FIELD_WEIGHT: Double = " (str (sn/BM25-MAX-FIELD-WEIGHT)) "\n"
+           "    const val NAME_CHARS: String = \"" (name-chars 0 "") "\"\n\n"
+           "    val crcNibbles = intArrayOf(\n" (crc-entries 0) "    )\n\n"
+           "    fun mapStatus(status: Int): AlienDBStatus = when (status) {\n"
+           (status-cases (statuses)) "        else -> AlienDBStatus.UNKNOWN_STATUS\n    }\n}\n"))))
+
+;; Use canonical packets for envelope declarations.
+(def- render () -> (? str)
+  (match (pr/admq-encode (pr/OP-STATS) (pr/MvNull))
+    ((res/Ok req)
+     (match (pr/admr-encode (sc/STATUS-OK) (pr/MvNull))
+       ((res/Ok resp) (render-wire req resp))
+       (_ nil)))
+    (_ nil)))
+
+;; Replace exactly one marked region and keep the rest of the source intact.
+(def- replace-region ((source str) (generated str)) -> (? str)
+  (let* ((begin "// BEGIN GENERATED ADMP DECLARATIONS\n")
+         (end "// END GENERATED ADMP DECLARATIONS\n")
+         (a (string-find source begin 0))
+         (b (string-find source end 0))
+         (start (fx+ a (len begin))))
+    (if (and (fx>= a 0) (fx>= b start)
+             (fx< (string-find source begin start) 0)
+             (fx< (string-find source end (fx+ b (len end))) 0))
+      (cat (sub source 0 start) generated (sub source b (len source)))
+      nil)))
+
+;; Generate atomically or require exact agreement with the committed region.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (mode (if (null args) "" (car args)))
+         (path "ext/db_mobile/android/src/main/kotlin/com/alien/dbmobile/AlienDB.kt")
+         (generated (render))
+         (source (if (sh/file-p path) (read-file path) ""))
+         (updated (if (null generated) nil (replace-region source generated)))
+         (rc (cond
+               ((or (null args) (not (null (cdr args))) (not (or (equal mode "--write") (equal mode "--check"))))
+                (progn (print-err "usage: gen_kotlin_admp.aln --write | --check") 2))
+               ((null generated) (progn (print-err "[FAIL] Kotlin ADMP generation: protocol specimen failed") 1))
+               ((null updated) (progn (print-err (cat "[FAIL] missing or invalid generated region in " path)) 1))
+               ((equal mode "--write") (if (sh/write-atomic path updated 420) 0 1))
+               ((equal source updated)
+                (progn (print "[PASS] Kotlin ADMP generated declarations are current") 0))
+               (t (progn (print-err (cat "[FAIL] stale " path "; run gen_kotlin_admp.aln --write")) 1)))))
+    (print rc)
+    rc))
