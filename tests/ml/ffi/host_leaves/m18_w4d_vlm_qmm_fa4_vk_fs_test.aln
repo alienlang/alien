@@ -139,6 +139,7 @@
       "    (wbytes! b \"w8a8_static\" 0 11) (chk! \"qm mode w8a8_static\" (fx= (c-qm-mode b 11) 1))"
       "    (wbytes! b \"w8a8_dynamic\" 0 12) (chk! \"qm mode w8a8_dynamic\" (fx= (c-qm-mode b 12) 2))"
       "    (wbytes! b \"w8a8_bad\" 0 8) (chk! \"qm mode bad\" (fx= (c-qm-mode b 8) -1))"
+      "    (wbytes! b \"w8a8_dyn\" 0 8) (chk! \"qm mode w8a8_dyn\" (fx= (c-qm-mode b 8) 2)) (chk! \"qm mode w8a8\" (fx= (c-qm-mode b 4) 1))"
       "    (chk! \"qm lt eligible\" (fx= (c-qm-lt 16 16 16 256 512) 1024))"
       "    (chk! \"qm lt unaligned->0\" (fx= (c-qm-lt 16 16 16 260 512) 0))"
       "    (chk! \"qm lru huge count safe\" (fx= (c-qm-lru b 16 2305843009213693952) 0))"
@@ -567,7 +568,7 @@
       (progn (print-err (cat "[FAIL] build leaf " name ": " (at r 1) (at r 2))) (cons nil "")))))
 
 ;; Verifies SHA-256 leaf cache tamper rejection (future-dated fake .o rebuilt), full ALIEN_ML_NO_GEN_*=1
-;; plain-C opt-out, leafless rt_qm_parse_mode / rt_shm_note_capture_abort parity, and W8A8 CPU execution.
+;; plain-C opt-out, leafless rt_shm_note_capture_abort parity, and W8A8 CPU execution.
 (def- verify-r2-cache-and-plain-c! ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((cdir (sh/path-join tmp "cache_test"))
          (_mk (sh/mkdir-p cdir))
@@ -612,11 +613,6 @@
                              "#undef main"
                              "static CUresult stub_end_cap(CUstream s, CUgraph *g) { (void)s; if (g) *g = NULL; return CUDA_SUCCESS; }"
                              "int main(void) {"
-                             "  uint32_t m = 99;"
-                             "  if (!rt_qm_parse_mode(\"w8a16\", &m) || m != 0) return 1;"
-                             "  if (!rt_qm_parse_mode(\"w8a8\", &m) || m != 1) return 2;"
-                             "  if (!rt_qm_parse_mode(\"w8a8_dyn\", &m) || m != 2) return 3;"
-                             "  if (rt_qm_parse_mode(\"bogus\", &m)) return 4;"
                              "  RtState *st = (RtState *)calloc(1, sizeof(*st)); if (!st) return 6;"
                              "  st->cu.is_capturing = true; st->cu.cuStreamEndCapture = stub_end_cap;"
                              "  uint8_t rb[128] = \"ERR 0 0 ERR_PARSE bad\\n\";"

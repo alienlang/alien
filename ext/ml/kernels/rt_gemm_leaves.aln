@@ -3,7 +3,7 @@
 ;;; Implements 2-D single/batched GEMM tile grid planning, tile coordinate partitioning,
 ;;; overflow-safe shape validation, CPU_WPACK open-addressing hash-table registry
 ;;; (find/insert/match/release/invalidate/zero-clear/slot-handle/sizing), packed FP32
-;;; 32-column panel transposition, B^T tail/padding packing, and panel-mask/worker planning.
+;;; 32-column panel transposition, B^T tail/padding packing, and the f32 packed GEMM schedule.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
 ;; @fs-prelude: mul-ok
 
@@ -31,10 +31,10 @@
     (struct-layout PackBtArgs
       (k i64) (nc i64) (kc i64) (w i64))
 
-    (struct-layout WpGemmPlan
-      (m i64) (n i64) (k i64) (np i64)
-      (nu i64) (strips64 i64) (strips32 i64)
-      (chunk_u i64) (kc i64))))
+    ;; Packed-weight GEMM schedule shared with the bf16 packs (RtWpPlan in ext/ml/rt_cpu_bf16.h).
+    (struct-layout WpPlan
+      (kp i64) (abytes i64) (kc i64) (np i64) (gt i64)
+      (chunk i64) (fuse_cvt i64) (strips64 i64) (strips32 i64))))
 
 ;; Exact 128-bit overflow checks and work/coverage predicates.
 (def xa-gm-util-src ()
@@ -514,50 +514,29 @@
           (if (= (call-leaf ml_mul_ok pk 128) 0) (return -1))
           (return (* pk 128)))))))
 
-;; Packed f32 panel transposition, B^T tail/padding, panel masks, and worker partitioning.
+;; Packed f32 GEMM schedule, panel transposition, and B^T tail/padding.
 (def xa-gm-pack-src ()
   '(
-    ;; Computes packed __mmask16 pair (m1 << 16) | m0 for nc valid columns in a 32-column panel.
-    (def gemm_as_wp_masks ((nc i64)) -> i64
-      (if (<= nc 0) (return 0))
-      (let ((m0 i64 (if (>= nc 16) 65535 (- (shl 1 nc) 1)))
-            (m1 i64 (if (>= nc 32) 65535 (if (<= nc 16) 0 (- (shl 1 (- nc 16)) 1)))))
-        (return (bit-or (shl m1 16) m0))))
-
-    ;; Populates WpGemmPlan (panels, pairs, balanced row strips, dynamic chunking, K blocking).
-    (def gemm_as_wp_plan ((plan (slice u8 mut)) (nt i64)) -> i64
-      (if (< (len plan) (sizeof WpGemmPlan)) (return -1))
-      (let* ((m i64 (field-get WpGemmPlan m plan 0))
-             (n i64 (field-get WpGemmPlan n plan 0))
-             (k i64 (field-get WpGemmPlan k plan 0))
-             (np i64 (shr (+ n 31) 5))
-             (nu i64 (shr (+ np 1) 1))
-             (s64 i64 (udiv (+ m 5) 6))
-             (s32 i64 (udiv (+ m 7) 8))
-             (chu i64 (if (and (> nt 1) (<= m 12) (>= nu (shl nt 1))) 1 0))
-             (kc i64 (if (<= m 12) k 2048)))
-        (field-put! WpGemmPlan np plan 0 np)
-        (field-put! WpGemmPlan nu plan 0 nu)
-        (field-put! WpGemmPlan strips64 plan 0 s64)
-        (field-put! WpGemmPlan strips32 plan 0 s32)
-        (field-put! WpGemmPlan chunk_u plan 0 chu)
-        (field-put! WpGemmPlan kc plan 0 kc)
+    ;; Plans an f32 packed GEMM: at most nt workers and one per panel, one per 256 KiB of weights when m <= 4,
+    ;; two-panel dynamic chunks for decode, 2048-step K blocks for prefill. Returns 0, or -1 on a short plan.
+    (def gemm_as_wp_plan ((m i64) (n i64) (k i64) (nt i64) (plan (slice u8 mut))) -> i64
+      (if (< (len plan) (sizeof WpPlan)) (return -1))
+      (let* ((np i64 (shr (+ n 31) 5))
+             (gt i64 (if (< np nt) np nt))
+             (cap i64 (shr (* n k) 16)))
+        (if (and (<= m 4) (> gt 1) (= (umulh n k) 0) (u< cap gt))
+          (set! gt (if (< cap 1) 1 cap)))
+        (field-put! WpPlan kp plan 0 k)
+        (field-put! WpPlan abytes plan 0 0)
+        (field-put! WpPlan kc plan 0 (if (<= m 12) k 2048))
+        (field-put! WpPlan np plan 0 np)
+        (field-put! WpPlan gt plan 0 gt)
+        (field-put! WpPlan chunk plan 0
+          (if (and (> gt 1) (<= m 12) (>= (shr (+ np 1) 1) (shl gt 1))) 2 0))
+        (field-put! WpPlan fuse_cvt plan 0 0)
+        (field-put! WpPlan strips64 plan 0 (udiv (+ m 5) 6))
+        (field-put! WpPlan strips32 plan 0 (udiv (+ m 7) 8))
         (return 0)))
-
-    ;; Computes worker tid's [p0, p1) panel range across np panels on nt threads: (p0 << 32) | p1.
-    (def gemm_as_wp_worker_range ((np i64) (tid i64) (nt i64)) -> i64
-      (if (or (<= np 0) (<= nt 0) (< tid 0) (>= tid nt)) (return 0))
-      (if (>= np (shl nt 1))
-        (let* ((nu i64 (shr (+ np 1) 1))
-               (u0 i64 (udiv (* nu tid) nt))
-               (u1 i64 (udiv (* nu (+ tid 1)) nt))
-               (p0 i64 (shl u0 1))
-               (p1_0 i64 (shl u1 1))
-               (p1 i64 (if (< p1_0 np) p1_0 np)))
-          (return (bit-or (shl p0 32) p1)))
-        (let ((p0 i64 (udiv (* np tid) nt))
-              (p1 i64 (udiv (* np (+ tid 1)) nt)))
-          (return (bit-or (shl p0 32) p1)))))
 
     ;; Transposes 32-row panels p in [p0, p1) of [N, K] f32 into [panel][k][32] with zero-padding.
     (def gemm_as_wpack_f32_pack_range ((src (slice u8)) (dst (slice u8 mut)) (job (slice u8))) -> i64

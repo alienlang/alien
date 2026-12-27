@@ -83,21 +83,8 @@ static bool rt_q3_bf16_ensure_module(RtState *st, char *errcode, char *errbuf, s
     return true;
 }
 
-/* Launches a Q3 BF16 MoE kernel; marks graph failed on error. */
-static int rt_q3_bf16_launch(RtState *st, int fn, unsigned gx, unsigned gy, unsigned bx, void **params,
-                             char *errcode, char *errbuf, size_t errsz) {
-    CUresult r = st->cu.cuLaunchKernel(st->cu.q3_bf16_fn[fn], gx, gy, 1u, bx, 1u, 1u, 0u, st->cu.stream, params, NULL);
-    if (r != CUDA_SUCCESS) {
-        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
-        RT_Q3_ERR("ERR_CUDA", "Q3 BF16 MoE kernel %d launch failed: %d", fn, r);
-        return -1;
-    }
-    st->cuda_launches++;
-    return 1;
-}
-
 /* Shared validator/launcher for Q3_MOE_BF16_GATE_UP_SILU (kind=0) and Q3_MOE_BF16_DOWN_ACC (kind=1).
- * Leaf uses 64-bit arithmetic to avoid signed overflow on 2*FF. */
+ * Leaf uses 64-bit arithmetic to avoid signed overflow on 2*FF. The kernel kind is also the module function index. */
 static int rt_q3_bf16_run(RtState *st, int kind, char **a, char *errcode, char *errbuf, size_t errsz) {
     const int ns = kind == 0 ? 4 : 5;
     const char *verb = kind == 0 ? "Q3_MOE_BF16_GATE_UP_SILU" : "Q3_MOE_BF16_DOWN_ACC";
@@ -142,18 +129,20 @@ static int rt_q3_bf16_run(RtState *st, int kind, char **a, char *errcode, char *
             return -1;
         }
     }
-    CUdeviceptr p0 = s[0]->dev_ptr, p1 = s[1]->dev_ptr, p2 = s[2]->dev_ptr, p3 = s[3]->dev_ptr;
-    CUdeviceptr p4 = ns == 5 ? s[4]->dev_ptr : 0;
-    uint32_t ut = (uint32_t)d[0], uk = (uint32_t)d[1], ue = (uint32_t)d[2], uf = (uint32_t)d[3], ud = (uint32_t)d[4];
-    /* Grid.x for FF/D tiles (up to 2^31-1), grid.y for T*K or T slots (verified <= 65535). */
-    if (kind == 0) {
-        void *params[] = {&p0, &p1, &p2, &p3, &ut, &uk, &ue, &uf, &ud};
-        return rt_q3_bf16_launch(st, RT_Q3_BF16_FN_GU_SILU, (unsigned)pl.gx, (unsigned)pl.gy, 128u,
-                                 params, errcode, errbuf, errsz);
+    /* Both kernels take the operands and then T K E FF D. Grid.x covers FF/D tiles (up to 2^31-1), grid.y T*K or T
+     * slots (verified <= 65535). */
+    void *params[10];
+    for (int i = 0; i < ns; ++i) params[i] = &s[i]->dev_ptr;
+    for (int i = 0; i < 5; ++i) params[ns + i] = &d[i];
+    CUresult r = st->cu.cuLaunchKernel(st->cu.q3_bf16_fn[kind], (unsigned)pl.gx, (unsigned)pl.gy, 1u, 128u, 1u, 1u, 0u,
+                                       st->cu.stream, params, NULL);
+    if (r != CUDA_SUCCESS) {
+        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
+        RT_Q3_ERR("ERR_CUDA", "Q3 BF16 MoE kernel %d launch failed: %d", kind, r);
+        return -1;
     }
-    void *params[] = {&p0, &p1, &p2, &p3, &p4, &ut, &uk, &ue, &uf, &ud};
-    return rt_q3_bf16_launch(st, RT_Q3_BF16_FN_DN_ACC, (unsigned)pl.gx, (unsigned)pl.gy, 128u,
-                             params, errcode, errbuf, errsz);
+    st->cuda_launches++;
+    return 1;
 }
 
 /* Q3_MOE_BF16_GATE_UP_SILU x eids w_gu act T K E FF D */

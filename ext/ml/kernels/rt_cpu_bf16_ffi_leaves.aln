@@ -1,10 +1,10 @@
 ;;; ext/ml/kernels/rt_cpu_bf16_ffi_leaves.aln -- Freestanding Typed Alien-S leaves for ext/ml/rt_cpu_bf16.h (Wave 9A).
 ;;;
 ;;; Implements overflow-safe workspace/scratch sizing, page-aligned hugepage span calculation,
-;;; BF16 weight-pack byte sizing, bit-exact IEEE-754 f64 decode worker capping (zero FP ops/DAZ-safe),
-;;; exact 128-by-64 worker partitioning, SWAR 4x BF16 bit-level non-finite RHS scanning, prepacked
-;;; BF16 GEMM layout/sharding/bit-exact IEEE-754 Direct-A 2D grid planners (O(sqrt(nt))), GEMV
-;;; 16-col slicing, and CPU_WPACK scheduling. Compiled via ext/ml/kernels/build_fs_leaf_obj.aln
+;;; BF16 weight-pack byte sizing, exact 128-by-64 worker partitioning, SWAR 4x BF16 bit-level
+;;; non-finite RHS scanning, prepacked BF16 GEMM layout/sharding/bit-exact IEEE-754 Direct-A 2D grid
+;;; planners (O(sqrt(nt))), GEMV 16-col slicing, and CPU_WPACK scheduling.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln
 ;;; (--quoted-def auto --strict-unpriv --verify-ir --visibility hidden, @fs-prelude groups only / zero w3_*).
 ;; @fs-prelude: wide split mul-ok add-ok work-lt
 
@@ -48,7 +48,7 @@
         (field-put! Bf16Range r1 out 0 r1)
         (return 0)))))
 
-;; Unconditional workspace/scratch sizing, hugepage interior span, WPack sizing, and decode worker cap.
+;; Unconditional workspace/scratch sizing, hugepage interior span, and WPack sizing.
 (def xa-w9a-ws-src ()
   '(
     ;; Rounds unsigned byte request up to a 4 KiB page boundary; returns 0 on zero request or overflow.
@@ -97,22 +97,7 @@
         (let ((pk i64 (* panels kp)))
           (if (= (call-leaf ml_mul_ok pk 128) 0) (return 0))
           (put-u64! out 0 (* pk 128))
-          (return 1))))
-
-    ;; Bit-exact IEEE-754 f64 decode worker cap (m <= 4: clamp(floor(weight_bytes / 262144.0), 1, nt); -1 on nt > INT32_MAX).
-    (def bf16ffi_as_wp_decode_cap ((nt i64) (m i64) (wb_bits i64)) -> i64
-      (if (> nt 2147483647) (return -1))
-      (if (or (> m 4) (<= nt 1)) (return nt))
-      (let ((sign i64 (shr wb_bits 63))
-            (exp i64 (bit-and (shr wb_bits 52) 2047))
-            (frac i64 (bit-and wb_bits 4503599627370495)))
-        (if (and (= exp 2047) (!= frac 0)) (return nt))
-        (if (!= sign 0) (return 1))
-        (if (< exp 1041) (return 1))
-        (if (>= exp 1072) (return nt))
-        (let* ((sig i64 (bit-or 4503599627370496 frac))
-               (val i64 (shr sig (- 52 (- exp 1041)))))
-          (return (if (< val nt) val nt)))))))
+          (return 1))))))
 
 ;; Unconditional HSTU BF16 bit-level non-finite RHS scanner (SWAR 4x/u64).
 (def xa-w9a-hstu-src ()

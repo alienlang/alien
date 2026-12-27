@@ -8,7 +8,7 @@
  *
  * All 2-D tile grid planning, tile coordinate mapping, overflow-safe shape validation,
  * CPU_WPACK hash-table registry ops, packed f32 32-column panel transposition, B^T tail/pad
- * packing, and panel-mask/worker partitioning live in freestanding Typed Alien-S
+ * packing, and the f32 packed GEMM schedule live in freestanding Typed Alien-S
  * (ext/ml/kernels/rt_gemm_leaves.aln). Irreducible AVX-512F/AVX2 microkernels and pthread
  * pool/mutex dispatch stay here with identical FMA chains and zero perf regression.
  * ------------------------------------------------------------------------- */
@@ -43,7 +43,6 @@ typedef struct {
 } RtWPackReg;
 typedef struct { int64_t n, k, p0, p1; } RtWPackF32JobPlan;
 typedef struct { int64_t k, nc, kc, w; } RtPackBtArgs;
-typedef struct { int64_t m, n, k, np, nu, strips64, strips32, chunk_u, kc; } RtWpGemmPlan;
 
 _Static_assert(sizeof(RtGemm2GridPlan) == 64 && offsetof(RtGemm2GridPlan, cols) == 56, "GemmGridPlan layout");
 _Static_assert(sizeof(RtGemm2TileOut) == 40 && offsetof(RtGemm2TileOut, n1) == 32, "GemmTileOut layout");
@@ -57,8 +56,7 @@ _Static_assert(offsetof(RtWPackReg, bkt_pri) == 16 && offsetof(RtWPackReg, bkt_o
                offsetof(RtWPackReg, bkt_ap) == 102416 && offsetof(RtWPackReg, free_next) == 135184 &&
                offsetof(RtWPackReg, prev) == 167952 && offsetof(RtWPackReg, next) == 331792 &&
                offsetof(RtWPackReg, tab) == 495632 && sizeof(RtWPackReg) == 1150992, "RtWPackReg layout");
-_Static_assert(sizeof(RtWPackF32JobPlan) == 32 && sizeof(RtPackBtArgs) == 32 &&
-               sizeof(RtWpGemmPlan) == 72 && offsetof(RtWpGemmPlan, kc) == 64, "Pack/WpGemmPlan layouts");
+_Static_assert(sizeof(RtWPackF32JobPlan) == 32 && sizeof(RtPackBtArgs) == 32, "Pack layouts");
 
 #ifdef ALIEN_ML_HAVE_NEON_GEMM_LEAVES
 extern int64_t gemm_as_work_ge(int64_t nb, int64_t m, int64_t n, int64_t k, int64_t min_work);
@@ -75,9 +73,7 @@ extern int64_t gemm_as_wpack_match(const uint8_t *reg, int64_t reg_len, int64_t 
 extern int64_t gemm_as_wpack_release(uint8_t *reg, int64_t reg_len, int64_t st_addr);
 extern int64_t gemm_as_wpack_invalidate(uint8_t *reg, int64_t reg_len, const uint8_t *req, int64_t req_len);
 extern int64_t gemm_as_wpack_f32_bytes(int64_t n, int64_t k);
-extern int64_t gemm_as_wp_masks(int64_t nc);
-extern int64_t gemm_as_wp_plan(uint8_t *plan, int64_t plan_len, int64_t nt);
-extern int64_t gemm_as_wp_worker_range(int64_t np, int64_t tid, int64_t nt);
+extern int64_t gemm_as_wp_plan(int64_t m, int64_t n, int64_t k, int64_t nt, uint8_t *plan, int64_t plan_len);
 extern int64_t gemm_as_wpack_f32_pack_range(const uint8_t *src, int64_t src_len, uint8_t *dst, int64_t dst_len, const uint8_t *job, int64_t job_len);
 extern int64_t gemm_as_pack_bt_tail_pad(const uint8_t *src, int64_t src_len, uint8_t *dst, int64_t dst_len, const uint8_t *args, int64_t args_len);
 #else
@@ -378,6 +374,11 @@ static inline uint64_t rt_wpack_slot_handle(const RtState *st, const RtSlot *s) 
                                                (int64_t)s->gen);
 }
 
+static void rt_wpack_unlink_locked(int64_t at) {
+    if (gemm_as_wpack_unlink((uint8_t *)&rt_wpack_reg, (int64_t)sizeof(rt_wpack_reg), at))
+        atomic_fetch_sub_explicit(&rt_wpack_live, 1, memory_order_relaxed);
+}
+
 static void rt_wpack_sweep_owner_locked(RtState *st) {
     int64_t cur = gemm_as_wpack_owner_next((const uint8_t *)&rt_wpack_reg, (int64_t)sizeof(rt_wpack_reg),
                                            (int64_t)(uintptr_t)st, -1);
@@ -386,10 +387,8 @@ static void rt_wpack_sweep_owner_locked(RtState *st) {
                                                (int64_t)(uintptr_t)st, cur);
         const RtWPackEnt *e = &rt_wpack_reg.tab[cur];
         if (e->seed != st->handle_seed || !rt_lookup_handle(st, e->pack_h) || !rt_lookup_handle(st, e->src_h) ||
-            (e->aux_h && !rt_lookup_handle(st, e->aux_h))) {
-            if (gemm_as_wpack_unlink((uint8_t *)&rt_wpack_reg, (int64_t)sizeof(rt_wpack_reg), cur))
-                atomic_fetch_sub_explicit(&rt_wpack_live, 1, memory_order_relaxed);
-        }
+            (e->aux_h && !rt_lookup_handle(st, e->aux_h)))
+            rt_wpack_unlink_locked(cur);
         cur = nxt;
     }
 }
@@ -446,8 +445,7 @@ static const uint8_t *rt_wpack_lookup(RtState *st, const RtSlot *src, int fmt, i
         RtWPackEnt *e = &rt_wpack_reg.tab[at];
         RtSlot *ps = rt_lookup_handle(st, e->pack_h);
         if (!ps || ps->is_cuda || !ps->host_ptr) {
-            if (gemm_as_wpack_unlink((uint8_t *)&rt_wpack_reg, (int64_t)sizeof(rt_wpack_reg), at))
-                atomic_fetch_sub_explicit(&rt_wpack_live, 1, memory_order_relaxed);
+            rt_wpack_unlink_locked(at);
         } else {
             RtWPackEnt req = { st, st->handle_seed, src_h, 0, aux_h, src->host_ptr, aux_ptr, n, k, fmt, 1 };
             int64_t mfmt = gemm_as_wpack_match((const uint8_t *)&rt_wpack_reg, (int64_t)sizeof(rt_wpack_reg),
@@ -483,184 +481,16 @@ static void rt_wpack_f32_task(void *ctx, int tid, int nt) {
                                        (const uint8_t *)&jp, (int64_t)sizeof(jp));
 }
 
-#define RT_WP_F32_UKR(MR) \
-    static void rt_wp_f32_ukr_##MR(const float * restrict a, int64_t lda, const float * restrict w, \
-                                   float * restrict c, int64_t ldc, int64_t kc, bool first, \
-                                   __mmask16 m0, __mmask16 m1) { \
-        __m512 acc0[MR], acc1[MR]; \
-        _Pragma("GCC unroll 8") for (int r = 0; r < MR; ++r) { \
-            acc0[r] = first ? _mm512_setzero_ps() : _mm512_maskz_loadu_ps(m0, c + r * ldc); \
-            acc1[r] = (first || !m1) ? _mm512_setzero_ps() : _mm512_maskz_loadu_ps(m1, c + r * ldc + 16); \
-        } \
-        int64_t kk = 0, kmain = kc > 16 ? kc - 16 : 0; \
-        for (; kk + 2 <= kmain; kk += 2) { \
-            if ((kk & 3) == 0) { \
-                _mm_prefetch((const char *)(w + (kk + 8) * RT_WPACK_NR), _MM_HINT_T0); \
-                _mm_prefetch((const char *)(w + (kk + 8) * RT_WPACK_NR + 16), _MM_HINT_T0); \
-            } \
-            _Pragma("GCC unroll 2") for (int u = 0; u < 2; ++u) { \
-                const float *wu = w + (kk + u) * RT_WPACK_NR; \
-                __m512 w0 = _mm512_loadu_ps(wu), w1 = _mm512_loadu_ps(wu + 16); \
-                _Pragma("GCC unroll 8") for (int r = 0; r < MR; ++r) { \
-                    __m512 av = _mm512_set1_ps(a[r * lda + kk + u]); \
-                    acc0[r] = _mm512_fmadd_ps(av, w0, acc0[r]); \
-                    acc1[r] = _mm512_fmadd_ps(av, w1, acc1[r]); \
-                } \
-            } \
-        } \
-        for (; kk < kc; ++kk) { \
-            __m512 w0 = _mm512_loadu_ps(w + kk * RT_WPACK_NR), w1 = _mm512_loadu_ps(w + kk * RT_WPACK_NR + 16); \
-            _Pragma("GCC unroll 8") for (int r = 0; r < MR; ++r) { \
-                __m512 av = _mm512_set1_ps(a[r * lda + kk]); \
-                acc0[r] = _mm512_fmadd_ps(av, w0, acc0[r]); \
-                acc1[r] = _mm512_fmadd_ps(av, w1, acc1[r]); \
-            } \
-        } \
-        _Pragma("GCC unroll 8") for (int r = 0; r < MR; ++r) { \
-            _mm512_mask_storeu_ps(c + r * ldc, m0, acc0[r]); \
-            if (m1) _mm512_mask_storeu_ps(c + r * ldc + 16, m1, acc1[r]); \
-        } \
-    }
-RT_WP_F32_UKR(1) RT_WP_F32_UKR(2) RT_WP_F32_UKR(3) RT_WP_F32_UKR(4)
-RT_WP_F32_UKR(5) RT_WP_F32_UKR(6) RT_WP_F32_UKR(7) RT_WP_F32_UKR(8)
-#undef RT_WP_F32_UKR
-
-typedef void (*RtWpF32Ukr)(const float *, int64_t, const float *, float *, int64_t, int64_t, bool, __mmask16, __mmask16);
-static const RtWpF32Ukr rt_wp_f32_ukrs[9] = {
-    NULL, rt_wp_f32_ukr_1, rt_wp_f32_ukr_2, rt_wp_f32_ukr_3, rt_wp_f32_ukr_4,
-    rt_wp_f32_ukr_5, rt_wp_f32_ukr_6, rt_wp_f32_ukr_7, rt_wp_f32_ukr_8
-};
-
-#define RT_WP_F32_UKR64(MR) \
-    static void rt_wp_f32_ukr64_##MR(const float * restrict a, int64_t lda, \
-                                     const float * restrict wa, const float * restrict wb, \
-                                     float * restrict c, int64_t ldc, int64_t kc, bool first) { \
-        __m512 acc0[MR], acc1[MR], acc2[MR], acc3[MR]; \
-        _Pragma("GCC unroll 8") for (int r = 0; r < MR; ++r) { \
-            acc0[r] = first ? _mm512_setzero_ps() : _mm512_loadu_ps(c + r * ldc); \
-            acc1[r] = first ? _mm512_setzero_ps() : _mm512_loadu_ps(c + r * ldc + 16); \
-            acc2[r] = first ? _mm512_setzero_ps() : _mm512_loadu_ps(c + r * ldc + 32); \
-            acc3[r] = first ? _mm512_setzero_ps() : _mm512_loadu_ps(c + r * ldc + 48); \
-        } \
-        int64_t kk = 0, kmain = kc > 16 ? kc - 16 : 0; \
-        for (; kk + 2 <= kmain; kk += 2) { \
-            _mm_prefetch((const char *)(wa + (kk + 8) * RT_WPACK_NR), _MM_HINT_T0); \
-            _mm_prefetch((const char *)(wa + (kk + 8) * RT_WPACK_NR + 16), _MM_HINT_T0); \
-            _mm_prefetch((const char *)(wb + (kk + 8) * RT_WPACK_NR), _MM_HINT_T0); \
-            _mm_prefetch((const char *)(wb + (kk + 8) * RT_WPACK_NR + 16), _MM_HINT_T0); \
-            _Pragma("GCC unroll 2") for (int u = 0; u < 2; ++u) { \
-                const float *wau = wa + (kk + u) * RT_WPACK_NR, *wbu = wb + (kk + u) * RT_WPACK_NR; \
-                __m512 w0 = _mm512_loadu_ps(wau), w1 = _mm512_loadu_ps(wau + 16); \
-                __m512 w2 = _mm512_loadu_ps(wbu), w3 = _mm512_loadu_ps(wbu + 16); \
-                _Pragma("GCC unroll 8") for (int r = 0; r < MR; ++r) { \
-                    __m512 av = _mm512_set1_ps(a[r * lda + kk + u]); \
-                    acc0[r] = _mm512_fmadd_ps(av, w0, acc0[r]); acc1[r] = _mm512_fmadd_ps(av, w1, acc1[r]); \
-                    acc2[r] = _mm512_fmadd_ps(av, w2, acc2[r]); acc3[r] = _mm512_fmadd_ps(av, w3, acc3[r]); \
-                } \
-            } \
-        } \
-        for (; kk < kc; ++kk) { \
-            const float *wau = wa + kk * RT_WPACK_NR, *wbu = wb + kk * RT_WPACK_NR; \
-            __m512 w0 = _mm512_loadu_ps(wau), w1 = _mm512_loadu_ps(wau + 16); \
-            __m512 w2 = _mm512_loadu_ps(wbu), w3 = _mm512_loadu_ps(wbu + 16); \
-            _Pragma("GCC unroll 8") for (int r = 0; r < MR; ++r) { \
-                __m512 av = _mm512_set1_ps(a[r * lda + kk]); \
-                acc0[r] = _mm512_fmadd_ps(av, w0, acc0[r]); acc1[r] = _mm512_fmadd_ps(av, w1, acc1[r]); \
-                acc2[r] = _mm512_fmadd_ps(av, w2, acc2[r]); acc3[r] = _mm512_fmadd_ps(av, w3, acc3[r]); \
-            } \
-        } \
-        _Pragma("GCC unroll 8") for (int r = 0; r < MR; ++r) { \
-            _mm512_storeu_ps(c + r * ldc, acc0[r]); _mm512_storeu_ps(c + r * ldc + 16, acc1[r]); \
-            _mm512_storeu_ps(c + r * ldc + 32, acc2[r]); _mm512_storeu_ps(c + r * ldc + 48, acc3[r]); \
-        } \
-    }
-RT_WP_F32_UKR64(1) RT_WP_F32_UKR64(2) RT_WP_F32_UKR64(3)
-RT_WP_F32_UKR64(4) RT_WP_F32_UKR64(5) RT_WP_F32_UKR64(6)
-#undef RT_WP_F32_UKR64
-
-typedef void (*RtWpF32Ukr64)(const float *, int64_t, const float *, const float *, float *, int64_t, int64_t, bool);
-static const RtWpF32Ukr64 rt_wp_f32_ukrs64[7] = {
-    NULL, rt_wp_f32_ukr64_1, rt_wp_f32_ukr64_2, rt_wp_f32_ukr64_3,
-    rt_wp_f32_ukr64_4, rt_wp_f32_ukr64_5, rt_wp_f32_ukr64_6
-};
-
-typedef struct {
-    const float *a, *wp;
-    float *c;
-    RtWpGemmPlan plan;
-    RtWpEpiFn epi;
-    const void *epi_ctx;
-    _Atomic int64_t next;
-} RtWpF32Gemm;
-
-static void rt_wp_f32_panel32_kc(const RtWpF32Gemm *g, int64_t p, int64_t k0, int64_t kc) {
-    int64_t c0 = p * RT_WPACK_NR, nc = g->plan.n - c0 < RT_WPACK_NR ? g->plan.n - c0 : RT_WPACK_NR;
-    uint32_t mp = (uint32_t)gemm_as_wp_masks(nc);
-    __mmask16 m0 = (__mmask16)(mp & 0xFFFFu), m1 = (__mmask16)(mp >> 16);
-    const float *wp = g->wp + (size_t)p * (size_t)g->plan.k * RT_WPACK_NR + (size_t)k0 * RT_WPACK_NR;
-    for (int64_t s = 0; s < g->plan.strips32; ++s) {
-        int64_t r0 = g->plan.m * s / g->plan.strips32, r1 = g->plan.m * (s + 1) / g->plan.strips32;
-        rt_wp_f32_ukrs[r1 - r0](g->a + r0 * g->plan.k + k0, g->plan.k, wp,
-                                g->c + r0 * g->plan.n + c0, g->plan.n, kc, k0 == 0, m0, m1);
-    }
-    if (g->epi && k0 + kc >= g->plan.k) g->epi(g->epi_ctx, g->plan.m, c0, c0 + nc);
-}
-
-static void rt_wp_f32_pair64_kc(const RtWpF32Gemm *g, int64_t p, int64_t k0, int64_t kc) {
-    int64_t c0 = p * RT_WPACK_NR;
-    const float *wa = g->wp + (size_t)p * (size_t)g->plan.k * RT_WPACK_NR + (size_t)k0 * RT_WPACK_NR;
-    const float *wb = wa + (size_t)g->plan.k * RT_WPACK_NR;
-    for (int64_t s = 0; s < g->plan.strips64; ++s) {
-        int64_t r0 = g->plan.m * s / g->plan.strips64, r1 = g->plan.m * (s + 1) / g->plan.strips64;
-        rt_wp_f32_ukrs64[r1 - r0](g->a + r0 * g->plan.k + k0, g->plan.k, wa, wb,
-                                  g->c + r0 * g->plan.n + c0, g->plan.n, kc, k0 == 0);
-    }
-    if (g->epi && k0 + kc >= g->plan.k) g->epi(g->epi_ctx, g->plan.m, c0, c0 + 2 * RT_WPACK_NR);
-}
-
-static void rt_wp_f32_range_kc(const RtWpF32Gemm *g, int64_t p0, int64_t p1, int64_t k0, int64_t kc) {
-    for (int64_t p = p0; p < p1;) {
-        if (p + 1 < p1 && g->plan.n - p * RT_WPACK_NR >= 2 * RT_WPACK_NR) {
-            rt_wp_f32_pair64_kc(g, p, k0, kc); p += 2;
-        } else {
-            rt_wp_f32_panel32_kc(g, p, k0, kc); p += 1;
-        }
-    }
-}
-
-static void rt_wp_f32_task(void *ctx, int tid, int nt) {
-    RtWpF32Gemm *g = (RtWpF32Gemm *)ctx;
-    if (g->plan.chunk_u > 0) {
-        for (;;) {
-            int64_t u0 = atomic_fetch_add_explicit(&g->next, g->plan.chunk_u, memory_order_relaxed);
-            if (u0 >= g->plan.nu) return;
-            int64_t u1 = g->plan.nu - u0 < g->plan.chunk_u ? g->plan.nu : u0 + g->plan.chunk_u;
-            int64_t p1 = u1 * 2 < g->plan.np ? u1 * 2 : g->plan.np;
-            rt_wp_f32_range_kc(g, u0 * 2, p1, 0, g->plan.k);
-        }
-    }
-    uint64_t pr = (uint64_t)gemm_as_wp_worker_range(g->plan.np, tid, nt);
-    int64_t p0 = (int64_t)(pr >> 32), p1 = (int64_t)(pr & 0xFFFFFFFFu);
-    for (int64_t k0 = 0; k0 < g->plan.k; k0 += g->plan.kc) {
-        int64_t kc = g->plan.k - k0 < g->plan.kc ? g->plan.k - k0 : g->plan.kc;
-        rt_wp_f32_range_kc(g, p0, p1, k0, kc);
-    }
-}
-
-static inline int rt_wp_threads(RtState *st, int64_t m, int64_t n, int64_t k) {
-    if (!gemm_as_work_ge(1, m, n, k, 262144)) return 1;
-    int nt = rt_gemm2_threads(st);
-    int64_t np = rt_wpack_panels(n);
-    return rt_wp_decode_cap(np < nt ? (int)np : nt, m, 4.0 * (double)n * (double)k);
-}
-
+/* C[M, N] = A[M, K] @ W^T over an f32 pack, then epi (when set) on each finished column block. */
 static void rt_wp_f32_gemm_epi(RtState *st, const float *a, const float *wp, float *c,
                                int64_t m, int64_t n, int64_t k, RtWpEpiFn epi, const void *epi_ctx) {
-    int nt = rt_wp_threads(st, m, n, k);
-    RtWpGemmPlan plan = { m, n, k, 0, 0, 0, 0, 0, 0 };
-    (void)gemm_as_wp_plan((uint8_t *)&plan, (int64_t)sizeof(plan), nt);
-    RtWpF32Gemm g = { a, wp, c, plan, epi, epi_ctx, 0 };
-    if (nt > 1) rt_pool_run(&st->pool, nt, rt_wp_f32_task, &g);
+    int nt = gemm_as_work_ge(1, m, n, k, 262144) ? rt_gemm2_threads(st) : 1;
+    RtWpGemm g;
+    g.a = (const uint8_t *)a; g.wp = (const uint8_t *)wp; g.c = c; g.m = m; g.n = n;
+    g.epi = epi; g.epi_ctx = epi_ctx;
+    atomic_init(&g.next, 0);
+    (void)gemm_as_wp_plan(m, n, k, nt, (uint8_t *)&g.plan, (int64_t)sizeof(g.plan));
+    if (g.plan.gt > 1) rt_pool_run(&st->pool, (int)g.plan.gt, rt_wp_f32_task, &g);
     else rt_wp_f32_task(&g, 0, 1);
 }
 

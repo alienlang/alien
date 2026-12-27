@@ -26,7 +26,7 @@
         (if (!= (umulh mn k) 0) (return 1))
         (return (if (u>= (* mn k) thresh) 1 0))))
 
-    ;; Decode worker cap matching rt_wp_decode_cap(nt, m, wbytes) with RT_WP_DECODE_BYTES = 262144.
+    ;; Workers for a decode-sized product: at most one for each 262144 bytes of packed weights.
     (def- w7w_decode_cap ((nt i64) (m i64) (n i64) (k i64) (q4 i64)) -> i64
       (if (or (> m 4) (<= nt 1)) (return nt))
       (if (!= (umulh n k) 0) (return nt))
