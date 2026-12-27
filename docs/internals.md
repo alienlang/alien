@@ -333,7 +333,7 @@ tools/bootstrap/stage0_vm.c  (C11 + libm, one-time)
   link test fixtures. On Linux, `make build/alien-compiler-selftest` (invoked automatically by `make test`,
   `make check`, `make test-mt`, `alien-test` Phase 23, and `tk/resolve-selftest-compiler`; override via
   `SELFTEST_COMPILER`) links them on demand into a SHA-256-cached binary; macOS dispatches them via
-  [`tests/multi_target/platforms/darwin_portable_test.aln`](../tests/multi_target/platforms/darwin_portable_test.aln).
+  [`tests/multi_target/platforms/apple/darwin_portable_test.aln`](../tests/multi_target/platforms/apple/darwin_portable_test.aln).
 - The Stage-0 VM runs the same AIR pipeline as the native compiler. Because x86-64 runtime routines come preassembled from the [`src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl.aln`](../src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl.aln) shards, the VM never re-lowers the runtime.
 - After Stage-1 exists, `gcc`, `as`, `ld`, `libc`, and Python are never used to compile the compiler or tools.
 - **Stage-0 compliance gate (`alien-test` Phase 0)**: scans every compiler defun and checks that the

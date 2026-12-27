@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; Native Apple Silicon subsets of alien-test phases, run from the repository root.
-;;; Usage: build/alien-run --lib-dir lib tests/multi_target/platforms/darwin_portable_test.aln -- PHASE WORK_DIRECTORY COMPILER EVAL CLI
+;;; Usage: build/alien-run --lib-dir lib tests/multi_target/platforms/apple/darwin_portable_test.aln -- PHASE WORK_DIRECTORY COMPILER EVAL CLI
 ;;; Dispatch phases 1,6,7,8,9,17,18,19,21 here on Darwin. Other phases remain unported.
 ;;; Phase 1 includes native compiler AIR verifier/optimizer self-tests; phase 6 uses --acr/kqueue.
 ;;; Exit 0 means the named subset passed, 1 means failure, 77 means unsupported host/phase.

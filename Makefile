@@ -471,7 +471,7 @@ endef
 
 compile-native-tool = $(call cached-tool,$(1),"$<",$(call build-native-tool,$(1)))
 
-# On-demand selftest compiler (Linux-only; macOS dispatches selftests via tests/multi_target/platforms/darwin_portable_test.aln):
+# On-demand selftest compiler (Linux-only; macOS dispatches selftests via tests/multi_target/platforms/apple/darwin_portable_test.aln):
 # concatenates the shipped compiler aggregate with the evicted compiler selftest modules (never part of
 # build/alien-compiler or Stage-1/2/3 bootstrap) and builds a SHA-256-cached binary in build/.
 SELFTEST_COMPILER_DEP := $(if $(DARWIN_HOST),,build/alien-compiler-selftest)
@@ -494,7 +494,7 @@ build/xa_compiler_selftest_all.aln: build/xa_compiler_all.aln $(COMPILER_SELFTES
 ifdef DARWIN_HOST
 .PHONY: build/alien-compiler-selftest
 build/alien-compiler-selftest:
-	@echo "build/alien-compiler-selftest is Linux-only (macOS dispatches selftests via tests/multi_target/platforms/darwin_portable_test.aln)" >&2; exit 1
+	@echo "build/alien-compiler-selftest is Linux-only (macOS dispatches selftests via tests/multi_target/platforms/apple/darwin_portable_test.aln)" >&2; exit 1
 else
 build/alien-compiler-selftest: build/xa_compiler_selftest_all.aln $(compiler-prereq) $(if $(wildcard build/alien-compiler-selftest/.),force-selftest-dir-guard) | build
 	@[ ! -d "$@" ] || { echo "error: $@ is a directory" >&2; exit 1; }
@@ -536,7 +536,7 @@ build/alien-link: build/xa_xao_linker_all.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 # EVAL_MODULES preserves source order so macros precede their uses, including xae-def-b* in xa_eval_word.aln.
-# Keep tests/multi_target/platforms/macos_host_test.aln's Make-free assembly in the same order. The gitignored
+# Keep tests/multi_target/platforms/apple/macos_host_test.aln's Make-free assembly in the same order. The gitignored
 # build/xa_eval_all.aln is the first prerequisite so the tool cache key covers all shards.
 build/xa_eval_all.aln: $(EVAL_MODULES) Makefile | build
 	@set -eu; tmp=$$(mktemp build/.xa_eval_all.XXXXXX); \
@@ -878,13 +878,13 @@ ifdef DARWIN_HOST
 # SDK (SDKROOT defaults to `xcrun --show-sdk-path`).
 test-mt: build/alien-compiler build/alien build/alien-run build/alien-link build/alien-test build/alien-ir-verify build/alien-air-eval build/xa_eval_all.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(subst 120,300,$(TIMEOUT_120)) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/toolchain/win64_test_lsp_doc_parity_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/macos_host_test.aln --no-skip
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/apple/macos_host_test.aln --no-skip
 	@set -eu; $(SCRIPT_CACHE_SH); if [ -z "$${SDKROOT:-}" ]; then SDKROOT=$$(xcrun --show-sdk-path 2>/dev/null || true); export SDKROOT; fi; \
-	PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/phase2b_apple_test.aln --no-skip
+	PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/apple/phase2b_apple_test.aln --no-skip
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/lib_objects/acr_lib_mobile_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/multi_target/platforms/xcframework_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/p9_mt_a64_android_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/p10_mt_apple_android_ml_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/multi_target/platforms/apple/xcframework_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/android/p9_mt_a64_android_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/apple/p10_mt_apple_android_ml_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/p11_mt_gpu_fp16_wasm_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/wasm32/p12_wasm32_opt_w2_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/wasm32/wasm32_wave4ub_opt_test.aln
@@ -906,7 +906,7 @@ test-darwin-full:
 	$(MAKE) bootstrap
 	$(MAKE) render-src
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-test --skip-bootstrap
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/p10_mt_apple_android_ml_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/apple/p10_mt_apple_android_ml_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/p11_mt_gpu_fp16_wasm_test.aln
 else
 test-mt: build/alien-compiler $(SELFTEST_COMPILER_DEP) build/alien build/alien-run build/alien-fmt build/alien-pkg build/alien-eval build/alien-ir-verify build/alien-lean build/xa_compiler_all.aln build/xa_fmt_all.aln \
@@ -971,12 +971,12 @@ test-mt: build/alien-compiler $(SELFTEST_COMPILER_DEP) build/alien build/alien-r
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/optimizer/r16_slp_multistore_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/toolchain/irv_file_imports_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/toolchain/irv_regress_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/p9_mt_a64_android_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/android/p9_mt_a64_android_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/aarch64/p9_a64_opt_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/aarch64/p10_a64_codegen_w2_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/aarch64/a64_cli_tramp_compact_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 180 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/aarch64/a64_w2a_bugfix_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/p10_mt_apple_android_ml_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/apple/p10_mt_apple_android_ml_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/p11_mt_gpu_fp16_wasm_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/wasm32/p12_wasm32_opt_w2_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/wasm32/wasm32_wave4ub_opt_test.aln

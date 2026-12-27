@@ -283,7 +283,7 @@ Each command also writes `alien_fib.lib`, which is all a host program has to lin
 
 - Android objects invoke Linux syscalls directly, while runtime worker threads (`par-let`/`pmap-vec`/`pfold`/`future`) are joinable Bionic `pthread_create` threads (8 MiB stacks) started through a machine trampoline and joined by `alien_lib_shutdown()` before `dlclose()`.
 - The trampoline never writes `TPIDR_EL0` (AArch64) or touches `%gs`/FSGSBASE/`arch_prctl` (x86-64 `tc-r15`), preserving app seccomp policy and Bionic TLS. If `pthread_create` fails for the first worker, tasks fall back to the calling thread.
-- All imports (`pthread_*`, `malloc`, `free`, `__errno`) resolve against Bionic `libc.so` at API 26 (no `-pthread` needed). Link with NDK clang (e.g. `aarch64-linux-android26-clang -shared -fPIC ... -llog`) and pass `-Wl,-z,max-page-size=16384` for 16 KiB page devices; see [`tests/multi_target/platforms/android_ndk_test.aln`](../tests/multi_target/platforms/android_ndk_test.aln).
+- All imports (`pthread_*`, `malloc`, `free`, `__errno`) resolve against Bionic `libc.so` at API 26 (no `-pthread` needed). Link with NDK clang (e.g. `aarch64-linux-android26-clang -shared -fPIC ... -llog`) and pass `-Wl,-z,max-page-size=16384` for 16 KiB page devices; see [`tests/multi_target/platforms/android/android_ndk_test.aln`](../tests/multi_target/platforms/android/android_ndk_test.aln).
 
 **Android actors and `--acr`:**
 
@@ -959,7 +959,7 @@ make test-mt
   - `MACOS_MINOS` (`14.0`), `DARWIN_CC` (`$(CC)`), `DARWIN_LDFLAGS` (`-lpthread -lm`), `DARWIN_COMPILER_OPT` (`-O2`), and `DARWIN_TOOL_OPT` (`-O1`).
   - Default `NO_CACHE=0` uses BSD `stat`, `shasum -a 256`, and a `realpath -m`-free path check (a `[CACHE HIT]` reuses a prior fixed-point build; cold `make bootstrap` is uncached; `make all` defaults `NO_RENDER=1`).
 - **BSD userland & cross-linking:**
-  - Without `/proc`, `build/alien` and `build/alien-run` resolve sibling tools from `argv[0]`. Symlink guards allow only root-owned `/tmp -> private/tmp` and `/var -> private/var`; shell helpers auto-select GNU vs BSD flags ([`tests/multi_target/platforms/macos_host_test.aln`](../tests/multi_target/platforms/macos_host_test.aln) verifies them under `bwrap` with [`tests/multi_target/bsd_userland/`](../tests/multi_target/bsd_userland/)).
+  - Without `/proc`, `build/alien` and `build/alien-run` resolve sibling tools from `argv[0]`. Symlink guards allow only root-owned `/tmp -> private/tmp` and `/var -> private/var`; shell helpers auto-select GNU vs BSD flags ([`tests/multi_target/platforms/apple/macos_host_test.aln`](../tests/multi_target/platforms/apple/macos_host_test.aln) verifies them under `bwrap` with [`tests/multi_target/bsd_userland/`](../tests/multi_target/bsd_userland/)).
   - `alien-link` cross-links Linux ELF natively on macOS without GNU coreutils (`--xao-cache`/`--auto-xao` require an explicit Linux target), and also supports `--target aarch64-apple-darwin` (aliases `arm64-darwin`, `macos-arm64`), `--target aarch64-apple-ios` (aliases `arm64-ios`, `arm64-apple-ios`), `--target aarch64-apple-ios-sim` (aliases `arm64-ios-sim`, `arm64-apple-ios-sim`), and `--target x86_64-pc-windows-msvc` (aliases `x86-64-windows`, `x86_64-windows`, `win64`).
     - Under `aarch64-apple-darwin`, `alien-link` caches per-module import metadata plus the topologically
       ordered whole-program `MH_SUBSECTIONS_VIA_SYMBOLS` ARM64 Mach-O `.o` object keyed by compiler snapshot
@@ -986,7 +986,7 @@ make test-mt
 - **Native verification:**
   - `make test-darwin-full` runs a cold bootstrap, checks byte-for-byte Stage-2 == Stage-3 Mach-O parity, and runs `build/alien-test --only 0`, `make render-src`, and `build/alien-test`.
   - The native runner executes the full source audit and portable subsets of the test stages (AIR verification, runtime/optimizer parity, kqueue actors, types, collections, stdlib, macros), reporting Linux-only fixtures as skips. `make test-mt` is the Apple SDK and multi-target smoke gate.
-- **Apple disassembly tools:** [`phase2b_apple_test.aln`](../tests/multi_target/platforms/phase2b_apple_test.aln) prefers `llvm-nm`/`llvm-objdump`/`llvm-readobj`, falling back to `xcrun --find` Xcode `nm`/`objdump` (using `objdump -r` when `llvm-readobj` is absent).
+- **Apple disassembly tools:** [`phase2b_apple_test.aln`](../tests/multi_target/platforms/apple/phase2b_apple_test.aln) prefers `llvm-nm`/`llvm-objdump`/`llvm-readobj`, falling back to `xcrun --find` Xcode `nm`/`objdump` (using `objdump -r` when `llvm-readobj` is absent).
 
 ### Native Windows x64 Host Build
 
@@ -1165,8 +1165,8 @@ cc -O2 host.c -L. -lcalc -Wl,-rpath,'$ORIGIN' -pthread -o host_shared
   - A suite that imports a shared helper starts with `#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target` (or `tests/compiler`), so run it from the repository root. The test runners and Makefile recipes pass the same two `--lib-dir` flags.
   - `tools/scripts/run-mt-ci.aln` runs every executable `*_test.aln` at any depth and fails when it finds none.
 - **Swarm runner ([`mt-swarm.aln`](../tools/scripts/mt-swarm.aln)):** Runs repeatable fuzz and performance checks via `selftest`, `run-once`, or `start`/`status`/`report`/`stop`.
-- **Mobile ML E2E ([`tests/multi_target/platforms/mobile_ml_e2e_test.aln`](../tests/multi_target/platforms/mobile_ml_e2e_test.aln)):** Verifies [`ext/ml/rt_neon_ops.h`](../ext/ml/rt_neon_ops.h) (FP32, Q8_0/Q4_G32 SDOT, 2-layer Llama decode) and [`mobile_ml_sampler.aln`](../tests/multi_target/fixtures/mobile_ml_sampler.aln) across host native, 16 KiB-aligned Android `.aar`/NDK (`sdot` audit + `qemu-aarch64` when `ANDROID_NDK_HOME` is set), and Apple XCFramework + SwiftPM.
-- **Sampler regression ([`tests/multi_target/platforms/mobile_ml_sampler_regress_test.aln`](../tests/multi_target/platforms/mobile_ml_sampler_regress_test.aln)):**
+- **Mobile ML E2E ([`tests/multi_target/platforms/android/mobile_ml_e2e_test.aln`](../tests/multi_target/platforms/android/mobile_ml_e2e_test.aln)):** Verifies [`ext/ml/rt_neon_ops.h`](../ext/ml/rt_neon_ops.h) (FP32, Q8_0/Q4_G32 SDOT, 2-layer Llama decode) and [`mobile_ml_sampler.aln`](../tests/multi_target/fixtures/mobile_ml_sampler.aln) across host native, 16 KiB-aligned Android `.aar`/NDK (`sdot` audit + `qemu-aarch64` when `ANDROID_NDK_HOME` is set), and Apple XCFramework + SwiftPM.
+- **Sampler regression ([`tests/multi_target/platforms/android/mobile_ml_sampler_regress_test.aln`](../tests/multi_target/platforms/android/mobile_ml_sampler_regress_test.aln)):**
   - Links the sampler `--lib` object into a C harness verifying `ml_sample_argmax` compares logits unscaled (no `1/temp` overflow/underflow ties), skips NaNs (returning `-1` if all NaN), and passes `mobile_ml_run_parity()` from any thread.
   - Calls `alien_lib_shutdown()` once at exit and re-runs under ASan, UBSan, and LSan when `$ALIEN_CLANG_BIN`/`clang`/`cc` supports `-fsanitize=address,undefined`.
 
