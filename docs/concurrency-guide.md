@@ -45,7 +45,7 @@ Alien gives you four concurrency tiers over one immutable language. Pick the sim
   - **Typical Footprint / Scale:** `256 KB` nursery + `2 MiB` guarded stack per actor; tens to hundreds of actors
   - **Best For:** Small actor scripts (`<= 16` actors), actor programs that need `xa-jit-*` or `mmap-file`
 - **ACR M:N green actors:**
-  - **Entrypoint / Primitives:** Core actor ops + `node-listen`/`node-connect` + strictly typed `lib/acr_supervisor.aln` & `lib/acr_mods/acr_net.aln` + `lib/acr_http.aln` + pure-Alien TLS 1.3 `lib/acr_tls.aln` + non-blocking sockets, files and subprocess I/O
+  - **Entrypoint / Primitives:** Core actor ops + `node-listen`/`node-connect` + strictly typed `lib/acr_supervisor.aln` & `lib/acr_mods/acr_net.aln` + `lib/acr_web_mods/acr_http.aln` + pure-Alien TLS 1.3 `lib/acr_tls.aln` + non-blocking sockets, files and subprocess I/O
   - **Capabilities:** `!actors` (plus `!io`/`!net`/`!fs` as needed)
   - **Execution Backing:** M:N preemptive green actors (`build/alien --acr`, x86-64 & AArch64)
   - **Typical Footprint / Scale:** `16 KiB` initial nursery + `256 KiB` guarded stack (`0.69 KiB/actor` peak RSS at 50k in the [fan-out benchmark](../bench/acr/conc_bench/README.md), `0.57 KiB/actor` at 500k in the [scale scorecard](../bench/acr/proto_bench/README.md))
@@ -492,7 +492,7 @@ ACR parks green actors that are waiting on supported socket or filesystem operat
 
 - **Sockets, distributed actors & TLS 1.3:**
   - IPv4/IPv6 TCP and UDP ([`lib/acr_mods/acr_net.aln`](../lib/acr_mods/acr_net.aln)), Unix sockets (`unix-*`), and distributed actors (`node-listen`/`node-connect` with `ALIEN_NODE_COOKIE` HMAC-SHA256 mutual auth) share the non-blocking ACR reactor and dirty-I/O pool.
-  - DNS uses UDP, [`lib/acr_http.aln`](../lib/acr_http.aln) layers HTTP/1.1 and SSE on TCP, and [`lib/acr_tls.aln`](../lib/acr_tls.aln) implements zero-dependency RFC 8446 TLS 1.3 (`TLS_CHACHA20_POLY1305_SHA256`, X25519, Ed25519, X.509 SPKI pinning, verified against OpenSSL 3.x).
+  - DNS uses UDP, [`lib/acr_web_mods/acr_http.aln`](../lib/acr_web_mods/acr_http.aln) layers HTTP/1.1 and SSE on TCP, and [`lib/acr_tls.aln`](../lib/acr_tls.aln) implements zero-dependency RFC 8446 TLS 1.3 (`TLS_CHACHA20_POLY1305_SHA256`, X25519, Ed25519, X.509 SPKI pinning, verified against OpenSSL 3.x).
   - Both [`lib/acr_supervisor.aln`](../lib/acr_supervisor.aln) and [`lib/acr_mods/acr_net.aln`](../lib/acr_mods/acr_net.aln) carry strict static types for `--acr --strict-types`.
 - **Filesystem, stdin, and subprocess operations** run on the bounded dirty I/O pool. A calling green actor waits for completion without occupying a scheduler worker.
 
@@ -615,7 +615,7 @@ build/alien --acr --lib-dir lib -O2 --file tcp_echo.aln --run main
 - [`acr-dns-query-server`](../lib/acr_mods/acr_net.aln#L1046) queries an explicit UDP nameserver (`host server-ip server-port qtype timeout-ms`; `qtype` `1` = A, `28` = AAAA).
 - TCP connect takes an address literal or `"localhost"` (not an arbitrary hostname); see [`t17_acr_net_udp_dns_v6.aln`](../tests/acr/net/t17_acr_net_udp_dns_v6.aln).
 
-### HTTP/1.1 and Server-Sent Events (`lib/acr_http.aln`)
+### HTTP/1.1 and Server-Sent Events (`lib/acr_web_mods/acr_http.aln`)
 
 - **Server & client:** Import `acr_http` for a supervised HTTP/1.1 accept loop (one monitored green actor per connection, keep-alive, exact/prefix routes) and `acr-http-request` / `acr-http-get` / `acr-http-post` (the convenience client buffers the body).
 - **SSE streaming:** Start a chunked response with `content-type: text/event-stream`, emit events with `acr-http-stream-chunk`, and return `acr-http-stream-end`.

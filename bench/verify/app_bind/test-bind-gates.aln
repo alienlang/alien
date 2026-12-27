@@ -160,8 +160,14 @@
     (make-Probe "new-caller-only-before-as" (acr-check)
       (list (vec "examples/alienpic/extra.aln" "" "(import acr_crdt :only (lww-merge LWWRegister) :as c)\n\n(def later ((a c/LWWRegister) (b c/LWWRegister)) -> c/LWWRegister (c/lww-merge b a))\n"))
       (list "acr_crdt/lww-merge is also used in examples/alienpic/extra.aln later, which no row lists"))
+    (make-Probe "caller-flat-decoy" (acr-check)
+      (list (vec "lib/acr_http.aln" "" "(module acr_http (export dummy) (def dummy () -> i64 1))\n"))
+      (list "two production files hold lib/acr_http.aln: lib/acr_http.aln and lib/acr_web_mods/acr_http.aln"))
+    (make-Probe "caller-topic-decoy" (acr-check)
+      (list (vec "lib/other_mods/acr_http.aln" "" "(module acr_http (export dummy) (def dummy () -> i64 1))\n"))
+      (list "two production files hold lib/acr_http.aln: lib/acr_web_mods/acr_http.aln and lib/other_mods/acr_http.aln"))
     (make-Probe "caller-parameters-swapped" (acr-check)
-      (list (vec "lib/acr_h2_conn.aln" "(def outbuf-data-limit ((ob H2OutBuf) (cap i64) (rem i64)) -> i64" "(def outbuf-data-limit ((ob H2OutBuf) (rem i64) (cap i64)) -> i64"))
+      (list (vec "lib/acr_web_mods/acr_h2_conn.aln" "(def outbuf-data-limit ((ob H2OutBuf) (cap i64) (rem i64)) -> i64" "(def outbuf-data-limit ((ob H2OutBuf) (rem i64) (cap i64)) -> i64"))
       (list "acr_h2_hpack/batch-room in lib/acr_h2_conn.aln outbuf-data-limit: expected 1 use(s)"))
     (make-Probe "module-macro-changes-slice" (acr-check)
       (list (vec "lib/acr_h3.aln" "  ;; Frame types never allowed on a request stream"
@@ -269,7 +275,7 @@
   (if (null es) ""
     (let* ((e (car es)) (path (sh/path-join dir (at e 0))) (txt (sh/read-file-or path "")) (parts (if (equal (at e 1) "") (list txt "") (s/split-str txt (at e 1)))))
       (cond ((not (fx= (len parts) 2)) (cat "the edit of " (at e 0) " matches " (str (fx- (len parts) 1)) " times"))
-            ((sh/write-atomic path (cat (car parts) (at e 2) (cadr parts)) 493) (apply-edits dir (cdr es)))
+            ((and (sh/mkdir-p (sh/dirname path)) (sh/write-atomic path (cat (car parts) (at e 2) (cadr parts)) 493)) (apply-edits dir (cdr es)))
             (t (cat "cannot write " path))))))
 
 ;; Prepare the directories of the probes. Returns the errors by id.
@@ -349,10 +355,10 @@
 ;; (_ FILE FUNCTION PATTERN).
 (def- probe-call ((pd Pinned) (idx lc/Index) (root str) (row any) (how i64) (missed i64)) -> i64 (!io !fs !try)
   (if (fx>= how 3) missed
-    (let* ((file (str (nth 1 row))) (fn (str (nth 2 row))) (old (read-file file)) (names (name-forms (sub root (fx+ (s/last-index-of root "/") 1) (len root))))
-           (_w (write-file file (print-forms (break-def (parse-lisp old) fn names (if (calls-p (nth 3 row) names) how 3)) nil)))
+    (let* ((file (str (nth 1 row))) (path (lc/stored file)) (fn (str (nth 2 row))) (old (read-file path)) (names (name-forms (sub root (fx+ (s/last-index-of root "/") 1) (len root))))
+           (_w (write-file path (print-forms (break-def (parse-lisp old) fn names (if (calls-p (nth 3 row) names) how 3)) nil)))
            (seen (pairp (lc/caller-errors (lc/reindex idx file) (Pinned-rows pd) (Pinned-suite pd) (Pinned-source pd) (Pinned-roots pd) (Pinned-proof pd))))
-           (_r (write-file file old)))
+           (_r (write-file path old)))
       (if seen nil (print (cat "[FAIL] a broken call of " root " in " fn " (way " (str how) ") goes unnoticed")))
       (probe-call pd idx root row (fx+ how 1) (if seen missed (fx+ missed 1))))))
 ;; probe-call for each call of a root, adding to #(calls missed).

@@ -87,7 +87,7 @@ curl -si -X POST "http://127.0.0.1:$PORT/api/users/42"
 
 Stop the demo with Ctrl+C. [`web-server-start`](../lib/web/server.aln) creates four `SO_REUSEPORT` listeners by default, with one acceptor actor per listener, so it is not necessary to run four processes.
 
-On Windows, listeners cannot share the same address and port, so a `SO_REUSEPORT` group of more than one fails to start. The AlienWeb server does not build for Windows yet. Use [`acr-http-start`](../lib/acr_http.aln) without `:reuseport t`: its acceptors share one listener by default.
+On Windows, listeners cannot share the same address and port, so a `SO_REUSEPORT` group of more than one fails to start. The AlienWeb server does not build for Windows yet. Use [`acr-http-start`](../lib/acr_web_mods/acr_http.aln) without `:reuseport t`: its acceptors share one listener by default.
 
 The handler itself is pure; the server owns networking, time and actor lifecycle. In a longer-running application, keep the handle and use `web-server-stop` to request shutdown of the acceptors.
 
@@ -374,7 +374,7 @@ To exercise the policies in isolation, run the [pure web suite](../tests/web/pur
 
 [`web.tls_split`](../lib/web/tls_split.aln) advertises `h2` and `http/1.1` via ALPN and routes both to the same `WebReq` and `WebResp` handler. HTTP/2 uses the [ACR HPACK implementation](../lib/acr_h2_hpack.aln) with RFC 7541 Huffman coding.
 
-The standalone [`acr_huff`](../lib/acr_huff.aln) codec implements the same Huffman codebook and is independently exercised by the web tests.
+The standalone [`acr_huff`](../lib/acr_web_mods/acr_huff.aln) codec implements the same Huffman codebook and is independently exercised by the web tests.
 
 The TLS entry point here is for buffered requests and responses, not a promise of every streaming mode in the design. Use `Content-Length` for HTTPS HTTP/1.1 uploads; chunked uploads are not implemented on that frontend.
 
@@ -755,7 +755,7 @@ The third call is denied because the bucket of capacity 2 is empty at the same t
 
 ## Resilient Outbound HTTP/1.1+TLS Client
 
-[`web.client_core`](../lib/web/client_core.aln) (pure, `--caps none --strict-types` and `wasm32`) and [`web.client`](../lib/web/client.aln) (`--acr --strict-types`, over [`acr_http_pool`](../lib/acr_http_pool.aln) `http-pool-request-pinned-ex`) provide a bounded, SSRF-hardened outbound HTTP/1.1 and HTTPS client with zero `monitor` registrations:
+[`web.client_core`](../lib/web/client_core.aln) (pure, `--caps none --strict-types` and `wasm32`) and [`web.client`](../lib/web/client.aln) (`--acr --strict-types`, over [`acr_http_pool`](../lib/acr_web_mods/acr_http_pool.aln) `http-pool-request-pinned-ex`) provide a bounded, SSRF-hardened outbound HTTP/1.1 and HTTPS client with zero `monitor` registrations:
 
 - **Defaults (`client-cfg-default`, `client-cfg-validate`):**
   - **Transport & timeouts:** HTTPS port 443 only, up to 5 redirects, 2 retries (200 ms to 10 s capped jitter), and a 30 s absolute request deadline.

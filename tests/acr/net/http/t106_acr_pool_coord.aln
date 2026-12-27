@@ -12,7 +12,7 @@
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (mc/copy-run (mc/script-args)
     (list
-      (mc/make-edit "acr_http_pool.aln" "(module acr_http_pool\n  (export\n"
+      (mc/make-edit "acr_web_mods/acr_http_pool.aln" "(module acr_http_pool\n  (export\n"
         (cat "(module acr_http_pool\n  (export\n"
              "    IdleConn IdleTcp IdleTls H2Slot h2slot-id h2slot-in-flight h2slot-draining PoolLease LeaseH1 LeaseH2Conn"
              " LeaseH2Stream PoolReply CheckoutTcp CheckoutTls CheckoutFresh H1Opened CheckoutH2Use CheckoutH2Connect"

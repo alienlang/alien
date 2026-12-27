@@ -284,7 +284,7 @@
   (let* ((ldir (sh/path-join tmpdir "pool_lib"))
          (_mk (sh/exec-cmd (list "mkdir" "-p" ldir) ""))
          (_cp (sh/exec-cmd (list "sh" "-c" "cp -R lib/. \"\$1\"" "--" ldir) ""))
-         (src (read-file "lib/acr_http.aln"))
+         (src (read-file "lib/acr_web_mods/acr_http.aln"))
          (needle "          HttpPoolCmd\n")
          (repl (cat "          HttpPoolCmd\n"
                     "          HttpPoolCheckout\n"
@@ -293,8 +293,8 @@
                     "          HttpPoolReply\n"
                     "          HttpPoolSocket\n"))
          (pos (string-find src needle 0)))
-    (assert-true "found HttpPoolCmd export in lib/acr_http.aln" (fx>= pos 0))
-    (write-file (sh/path-join ldir "acr_http.aln")
+    (assert-true "found HttpPoolCmd export in lib/acr_web_mods/acr_http.aln" (fx>= pos 0))
+    (write-file (sh/path-join ldir "acr_web_mods/acr_http.aln")
                 (cat (sub src 0 pos) repl (sub src (fx+ pos (len needle)) (len src))))
     ldir))
 
