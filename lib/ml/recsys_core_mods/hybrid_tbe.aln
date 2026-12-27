@@ -57,6 +57,10 @@
   ;; Bound backing storage to 64 GiB per table.
   (def- max-backing-bytes () -> i64 68719476736)
 
+  ;; Yields ok when the validation message msg is nil, else (err . msg).
+  (defmacro verdict (msg ok)
+    `(let ((m# ,msg)) (if (null m#) ,ok (cons 'err m#))))
+
   ;; Constructs a HybridTbeConfig; use "-" for a missing weights or accumulator path.
   (def hybrid-tbe-config ((rows i64)
                           (dim i64)
@@ -75,68 +79,50 @@
       (t -1)))
 
   ;; Returns t iff path is "-" or a non-empty single wire token (no space or control byte).
-  (def- path-token-loop ((path str) (i i64) (n i64)) -> bool
+  (def- token-loop ((path str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       t
       (let ((c (byte path i)))
         (if (or (fx<= c 32) (fx= c 127))
           nil
-          (path-token-loop path (fx+ i 1) n)))))
+          (token-loop path (fx+ i 1) n)))))
 
   ;; Returns t iff path is a usable wire token, including "-" for a missing path.
   (def hybrid-tbe-path-token-p ((path str)) -> bool
-    (and (fx> (len path) 0) (path-token-loop path 0 (len path))))
+    (and (fx> (len path) 0) (token-loop path 0 (len path))))
 
   ;; Sizes weights without overflow; writable tables also need one f32 accumulator per row.
   (def hybrid-tbe-backing-bytes ((cfg HybridTbeConfig)) -> (pair sym any)
-    (let ((elem (hybrid-tbe-element-bytes (hybridtbeconfig-dtype cfg)))
-          (rows (hybridtbeconfig-rows cfg))
-          (dim (hybridtbeconfig-dim cfg)))
-      (if (or (fx< elem 1) (fx< dim 1) (fx> dim 4096) (fx< rows 1))
-        (cons 'err "hybrid-tbe-config: invalid backing dimensions or dtype")
-        (let ((row-bytes (fx* dim elem)))
-          (if (or (fx> rows (fx/ (max-backing-bytes) row-bytes))
-                  (and (not (eq (hybridtbeconfig-backing cfg) 'ro))
-                       (fx> rows (fx/ (max-backing-bytes) 4))))
-            (cons 'err "hybrid-tbe-config: weight or accumulator backing exceeds 64 GiB")
-            (cons 'ok (fx* rows row-bytes)))))))
-
-  ;; Returns t iff the backing byte count of cfg fits within 64 GiB without overflow.
-  (def- hybrid-tbe-backing-fits-p ((cfg HybridTbeConfig)) -> bool
-    (let ((r (hybrid-tbe-backing-bytes cfg)))
-      (eq (car r) 'ok)))
+    (let* ((rows (hybridtbeconfig-rows cfg)) (dim (hybridtbeconfig-dim cfg)) (cap (max-backing-bytes))
+           (row-bytes (fx* dim (hybrid-tbe-element-bytes (hybridtbeconfig-dtype cfg)))))
+      (verdict (cond
+                 ((or (fx< dim 1) (fx> dim 4096) (fx< row-bytes 1) (fx< rows 1))
+                  "hybrid-tbe-config: invalid backing dimensions or dtype")
+                 ((or (fx> rows (fx/ cap row-bytes))
+                      (and (not (eq (hybridtbeconfig-backing cfg) 'ro)) (fx> rows (fx/ cap 4))))
+                  "hybrid-tbe-config: weight or accumulator backing exceeds 64 GiB")
+                 (t nil)) (cons 'ok (fx* rows row-bytes)))))
 
   ;; Validates a HybridTbeConfig, returning (ok . cfg) or (err . reason).
   (def hybrid-tbe-config-validate ((cfg HybridTbeConfig)) -> (pair sym any)
-    (let ((rows (hybridtbeconfig-rows cfg))
-          (dim (hybridtbeconfig-dim cfg))
-          (cache-rows (hybridtbeconfig-cache-rows cfg))
-          (dtype (hybridtbeconfig-dtype cfg))
-          (backing (hybridtbeconfig-backing cfg))
-          (weights-path (hybridtbeconfig-weights-path cfg))
-          (acc-path (hybridtbeconfig-acc-path cfg)))
-      (cond
-        ((fx< rows 1)
-         (cons 'err "hybrid-tbe-config: rows must be >= 1"))
-        ((or (fx< dim 1) (fx> dim 4096))
-         (cons 'err "hybrid-tbe-config: dim must be in [1, 4096]"))
+    (let ((rows (hybridtbeconfig-rows cfg)) (dim (hybridtbeconfig-dim cfg)) (cache-rows (hybridtbeconfig-cache-rows cfg))
+          (dtype (hybridtbeconfig-dtype cfg)) (backing (hybridtbeconfig-backing cfg))
+          (weights-path (hybridtbeconfig-weights-path cfg)) (acc-path (hybridtbeconfig-acc-path cfg)))
+      (verdict (cond
+        ((fx< rows 1) "hybrid-tbe-config: rows must be >= 1")
+        ((or (fx< dim 1) (fx> dim 4096)) "hybrid-tbe-config: dim must be in [1, 4096]")
         ((or (fx< cache-rows 1) (fx> cache-rows rows) (fx> cache-rows (max-cache-rows)))
-         (cons 'err "hybrid-tbe-config: cache-rows must be in [1, min(rows, 1048576)]"))
-        ((not (or (eq dtype 'f32) (eq dtype 'bf16)))
-         (cons 'err "hybrid-tbe-config: dtype must be 'f32 or 'bf16"))
+         "hybrid-tbe-config: cache-rows must be in [1, min(rows, 1048576)]")
+        ((not (or (eq dtype 'f32) (eq dtype 'bf16))) "hybrid-tbe-config: dtype must be 'f32 or 'bf16")
         ((not (or (eq backing 'ram) (eq backing 'ro) (eq backing 'rw)))
-         (cons 'err "hybrid-tbe-config: backing must be 'ram, 'ro, or 'rw"))
-        ((not (hybrid-tbe-path-token-p weights-path))
-         (cons 'err "hybrid-tbe-config: weights-path must be \"-\" or a single token"))
+         "hybrid-tbe-config: backing must be 'ram, 'ro, or 'rw")
+        ((not (hybrid-tbe-path-token-p weights-path)) "hybrid-tbe-config: weights-path must be \"-\" or a single token")
         ((not (equal (eq backing 'ram) (equal weights-path "-")))
-         (cons 'err "hybrid-tbe-config: a weights file is required exactly for 'ro or 'rw backing"))
-        ((not (hybrid-tbe-path-token-p acc-path))
-         (cons 'err "hybrid-tbe-config: acc-path must be \"-\" or a single token"))
-        ((and (not (equal acc-path "-")) (not (eq backing 'rw)))
-         (cons 'err "hybrid-tbe-config: acc-path is allowed only with 'rw backing"))
-        ((not (hybrid-tbe-backing-fits-p cfg))
-         (cons 'err "hybrid-tbe-config: backing exceeds 64 GiB"))
-        (t (cons 'ok cfg)))))
+         "hybrid-tbe-config: a weights file is required exactly for 'ro or 'rw backing")
+        ((not (hybrid-tbe-path-token-p acc-path)) "hybrid-tbe-config: acc-path must be \"-\" or a single token")
+        ((and (not (equal acc-path "-")) (not (eq backing 'rw))) "hybrid-tbe-config: acc-path is allowed only with 'rw backing")
+        ((eq (car (hybrid-tbe-backing-bytes cfg)) 'err) "hybrid-tbe-config: backing exceeds 64 GiB")
+        (t nil)) (cons 'ok cfg))))
 
   ;; Returns the hit rate for hits / (hits + misses), or 0.0 when there were no lookups.
   (def hybrid-tbe-hit-rate ((hits i64) (misses i64)) -> f64
@@ -158,17 +144,16 @@
   ;; Validates a HybridTbeStats snapshot, returning (ok . stats) or (err . reason).
   (def hybrid-tbe-stats-validate ((stats HybridTbeStats)) -> (pair sym any)
     (let ((rate (hybridtbestats-hit-rate stats)))
-      (cond
-        ((or (fx< (hybridtbestats-hits stats) 0)
-             (fx< (hybridtbestats-misses stats) 0)
-             (fx< (hybridtbestats-evictions stats) 0)
-             (fx< (hybridtbestats-dirty-writebacks stats) 0)
-             (fx< (hybridtbestats-hbm-bytes stats) 0)
-             (fx< (hybridtbestats-host-bytes stats) 0))
-         (cons 'err "hybrid-tbe-stats: counters and byte counts must be non-negative"))
-        ((or (not (num/f64-finite-p rate)) (f64< rate 0.0) (f64> rate 1.0))
-         (cons 'err "hybrid-tbe-stats: hit-rate must be finite and in [0, 1]"))
-        (t (cons 'ok stats)))))
+      (verdict
+        (cond
+          ;; The bitwise OR of all counts is negative iff any count is.
+          ((fx< (fxor (fxor (fxor (hybridtbestats-hits stats) (hybridtbestats-misses stats))
+                            (fxor (hybridtbestats-evictions stats) (hybridtbestats-dirty-writebacks stats)))
+                      (fxor (hybridtbestats-hbm-bytes stats) (hybridtbestats-host-bytes stats))) 0)
+           "hybrid-tbe-stats: counters and byte counts must be non-negative")
+          ((or (not (num/f64-finite-p rate)) (f64< rate 0.0) (f64> rate 1.0))
+           "hybrid-tbe-stats: hit-rate must be finite and in [0, 1]")
+          (t nil)) (cons 'ok stats))))
 
   ;; Parses a strict decimal float token, returning nil on any malformed or non-finite value.
   (def hybrid-tbe-parse-f64-strict ((s str)) -> (? f64)
@@ -189,19 +174,19 @@
                          acc)))))
 
   ;; Parses one required integer stats field, returning nil when it is missing or malformed.
-  (def- stats-int-field ((kv (map str str)) (key str)) -> (? i64)
+  (def- int-field ((kv (map str str)) (key str)) -> (? i64)
     (s/parse-int-strict (map-get-or kv key "")))
 
   ;; Parses a HYBRID_TBE_STATS key=value payload into (ok . HybridTbeStats) or (err . reason).
   (def hybrid-tbe-stats-parse ((payload str)) -> (pair sym any)
     (let* ((kv (parse-kv-loop (s/split-ws payload) (map)))
-           (hits (stats-int-field kv "hits"))
-           (misses (stats-int-field kv "misses"))
+           (hits (int-field kv "hits"))
+           (misses (int-field kv "misses"))
            (rate (hybrid-tbe-parse-f64-strict (map-get-or kv "hit_rate" "")))
-           (evictions (stats-int-field kv "evictions"))
-           (writebacks (stats-int-field kv "dirty_writebacks"))
-           (hbm (stats-int-field kv "hbm_bytes"))
-           (host (stats-int-field kv "host_bytes")))
+           (evictions (int-field kv "evictions"))
+           (writebacks (int-field kv "dirty_writebacks"))
+           (hbm (int-field kv "hbm_bytes"))
+           (host (int-field kv "host_bytes")))
       (if (or (null hits) (null misses) (null rate) (null evictions)
               (null writebacks) (null hbm) (null host))
         (cons 'err (cat "hybrid-tbe-stats: malformed stats payload: " payload))
@@ -217,9 +202,7 @@
 
   ;; Validates a pooling mode, returning (ok . mode) or (err . reason).
   (def hybrid-tbe-validate-mode ((mode sym)) -> (pair sym any)
-    (if (fx< (hybrid-tbe-mode-code mode) 0)
-      (cons 'err "hybrid-tbe: mode must be 'sum or 'mean")
-      (cons 'ok mode)))
+    (verdict (if (fx< (hybrid-tbe-mode-code mode) 0) "hybrid-tbe: mode must be 'sum or 'mean" nil) (cons 'ok mode)))
 
   ;; Count distinct ids only after the entire batch passes the range check.
   ;; @opt-hot
@@ -228,29 +211,28 @@
       (distinct-count-loop (cdr xs) (put seen (car xs) t))))
 
   ;; Reject invalid batches without allocating a map, even for a bad final id.
-  (def- hybrid-tbe-ids-in-range-p ((xs (list i64)) (rows i64)) -> bool
+  (def- ids-ok-p ((xs (list i64)) (rows i64)) -> bool
     (cond
       ((null xs) t)
       ((and (fx>= (car xs) 0) (fx< (car xs) rows))
-       (hybrid-tbe-ids-in-range-p (cdr xs) rows))
+       (ids-ok-p (cdr xs) rows))
       (t nil)))
 
   ;; Validates flat row ids against cfg, returning (ok . ids) or (err . reason).
   (def hybrid-tbe-validate-ids ((cfg HybridTbeConfig) (ids (list i64))) -> (pair sym any)
-    (let ((rows (hybridtbeconfig-rows cfg)))
+    (verdict
       (cond
-        ((not (hybrid-tbe-ids-in-range-p ids rows))
-         (cons 'err "hybrid-tbe: ids must be in [0, rows)"))
+        ((not (ids-ok-p ids (hybridtbeconfig-rows cfg))) "hybrid-tbe: ids must be in [0, rows)")
         ((fx> (distinct-count-loop ids (map)) (hybridtbeconfig-cache-rows cfg))
-         (cons 'err "hybrid-tbe: distinct ids per batch must be <= cache-rows"))
-        (t (cons 'ok ids)))))
+         "hybrid-tbe: distinct ids per batch must be <= cache-rows")
+        (t nil)) (cons 'ok ids)))
 
   ;; Validates CSR offsets, returning (ok . offs) or (err . reason) on a bad shape.
-  (def- validate-offsets-loop ((offs (list i64)) (prev i64) (ids-len i64)) -> bool
+  (def- offsets-ok-loop ((offs (list i64)) (prev i64) (ids-len i64)) -> bool
     (cond
       ((null offs) (fx= prev ids-len))
       ((or (fx< (car offs) prev) (fx> (car offs) ids-len)) nil)
-      (t (validate-offsets-loop (cdr offs) (car offs) ids-len))))
+      (t (offsets-ok-loop (cdr offs) (car offs) ids-len))))
 
   ;; Validates CSR offsets for ids-len flat ids, returning (ok . offs) or (err . reason).
   (def hybrid-tbe-validate-offsets ((offs (list i64)) (ids-len i64)) -> (pair sym any)
@@ -259,7 +241,7 @@
        (cons 'err "hybrid-tbe: at least two offsets must span the id list"))
       ((not (fx= (car offs) 0))
        (cons 'err "hybrid-tbe: offsets must start at 0"))
-      ((not (validate-offsets-loop offs 0 ids-len))
+      ((not (offsets-ok-loop offs 0 ids-len))
        (cons 'err "hybrid-tbe: offsets must be non-decreasing and end at the id count"))
       (t (cons 'ok offs))))
 
@@ -273,19 +255,15 @@
         (let ((iv (hybrid-tbe-validate-ids cfg ids)))
           (if (eq (car iv) 'err) iv (cons 'ok t))))))
 
-  ;; Bounds input before rounding a scalar to finite f32.
-  (def- f32-scalar-p ((x f64)) -> bool
-    (and (num/f64-finite-p x)
-         (not (f64> (num/f64-abs x) 3.4028234663852886e38))))
-
   ;; Validates RowWiseAdagrad scalars, returning (ok . t) or (err . reason).
   (def hybrid-tbe-validate-adagrad-scalars ((lr f64) (eps f64)) -> (pair sym any)
-    (cond
-      ((or (not (f32-scalar-p lr)) (f64< lr 0.0))
-       (cons 'err "hybrid-tbe-bwd-adagrad!: lr must be finite, >= 0, and f32-representable"))
-      ((or (not (f32-scalar-p eps)) (not (f64> (num/f32-round eps) 0.0)))
-       (cons 'err "hybrid-tbe-bwd-adagrad!: eps must be finite, > 0, and f32-representable"))
-      (t (cons 'ok t))))
+    (verdict
+      (cond
+        ((or (not (f64= lr lr)) (f64< lr 0.0) (f64> lr 3.4028234663852886e38))
+         "hybrid-tbe-bwd-adagrad!: lr must be finite, >= 0, and f32-representable")
+        ((or (f64> eps 3.4028234663852886e38) (not (f64> (num/f32-round eps) 0.0)))
+         "hybrid-tbe-bwd-adagrad!: eps must be finite, > 0, and f32-representable")
+        (t nil)) (cons 'ok t)))
 
   ;; Validates dense GEMM extents and repeat count, returning (ok . t) or (err . reason).
   (def hybrid-tbe-validate-dense ((m i64) (n i64) (k i64) (repeats i64)) -> (pair sym any)

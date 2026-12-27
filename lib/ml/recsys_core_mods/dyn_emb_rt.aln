@@ -5,7 +5,7 @@
 
 (module ml.dyn_emb_rt
   (import str :as s)
-  (import common_util :as _cu)
+  (import internal_util :as _iu)
   (import ml.bin_codec :as bc)
   (import ml.runtime :as rt)
   (import ml.dyn_emb :as de)
@@ -21,16 +21,10 @@
   (def- next-id () -> i64 !io
     (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999)))
 
-  ;; Formats a 32-bit unsigned integer as 8 lowercase hex characters.
-  (def- u32-to-hex8-loop ((v i64) (rem i64) (acc (list str))) -> str
-    (if (fx<= rem 0)
-      (apply cat acc)
-      (u32-to-hex8-loop (fx/ v 16) (fx- rem 1) (cons (_cu/hex-digit (fxmod v 16)) acc))))
-
-  ;; Formats a finite f64 value as an exact 0x-prefixed 16-hex-digit wire scalar.
-  (def- fmt-f64-wire ((val f64)) -> str
+  ;; Formats val as a space-prefixed exact 0x 16-hex-digit wire scalar.
+  (def- f64-arg ((val f64)) -> str
     (let ((bits (bc/f64-to-bits val)))
-      (cat "0x" (u32-to-hex8-loop (cdr bits) 8 '()) (u32-to-hex8-loop (car bits) 8 '()))))
+      (cat " 0x" (_iu/u32-to-hex8 (cdr bits)) (_iu/u32-to-hex8 (car bits)))))
 
   ;; Sends one DYN_EMB command and returns (ok . payload) or (err . message).
   (def- rpc-ok ((sess rt/RtSession) (cmd str) (ctx str)) -> (pair sym any) (!io !net !try)
@@ -38,16 +32,11 @@
            (rr (rt/rt-raw-rpc sess (cat "V1 " rid " " cmd))))
       (if (eq (car rr) 'err)
         rr
-        (let ((resp (cdr rr)))
-          (if (s/starts-with resp "OK ")
-            (let* ((rest (sub resp 3 (len resp)))
-                   (sp (s/index-of rest " "))
-                   (resp-id (if (fx< sp 0) rest (sub rest 0 sp)))
-                   (payload (if (fx< sp 0) "" (sub rest (fx+ sp 1) (len rest)))))
-              (if (equal resp-id rid)
-                (cons 'ok payload)
-                (cons 'err (cat ctx ": rpc id mismatch " rid " vs " resp-id))))
-            (cons 'err (cat ctx ": " resp)))))))
+        (let* ((resp (cdr rr)) (n (len resp)) (sp (string-find resp " " 3)) (end (if (fx< sp 0) n sp)))
+          (cond
+            ((not (s/starts-with resp "OK ")) (cons 'err (cat ctx ": " resp)))
+            ((equal (sub resp 3 end) rid) (cons 'ok (if (fx< sp 0) "" (sub resp (fx+ end 1) n))))
+            (t (cons 'err (cat ctx ": rpc id mismatch " rid " vs " (sub resp 3 end)))))))))
 
   ;; Parses a single integer payload from an OK reply.
   (def- rpc-i64 ((sess rt/RtSession) (cmd str) (ctx str)) -> (pair sym any) (!io !net !try)
@@ -74,12 +63,11 @@
                 (cons 'err (cat ctx ": invalid handle pair: " pl))
                 (cons 'ok (cons h0 h1)))))))))
 
-  ;; Converts pooling mode symbol ('sum or 'mean) to wire code (0 or 1), or -1 on error.
-  (def- mode-to-code ((mode sym)) -> i64
-    (cond
-      ((eq mode 'sum) 0)
-      ((eq mode 'mean) 1)
-      (t -1)))
+  ;; Runs a pooled command whose wire arguments end in the code of mode ('sum = 0, 'mean = 1) plus tail.
+  (def- rpc-pooled ((sess rt/RtSession) (cmd str) (mode sym) (tail str) (ctx str)) -> (pair sym any) (!io !net !try)
+    (if (or (eq mode 'sum) (eq mode 'mean))
+      (rpc-i64 sess (cat cmd (if (eq mode 'sum) " 0" " 1") tail) ctx)
+      (cons 'err (cat ctx ": mode must be 'sum or 'mean"))))
 
   ;; Collects key=value tokens into a string map.
   (def- parse-kv-loop ((toks (list str)) (acc (map str str))) -> (map str str)
@@ -98,13 +86,9 @@
       (if (eq (car v) 'err)
         v
         (rpc-i64 sess
-                 (cat "DYN_EMB_CREATE "
-                      (str (de/dynembconfig-max-rows cfg)) " "
-                      (str (de/dynembconfig-dim cfg)) " "
-                      (symbol-to-string (de/dynembconfig-dtype cfg)) " "
-                      (symbol-to-string (de/dynembconfig-evict-policy cfg)) " "
-                      (fmt-f64-wire (de/dynembconfig-init-scale cfg)) " "
-                      (str (de/dynembconfig-seed cfg)))
+                 (cat "DYN_EMB_CREATE " (str (de/dynembconfig-max-rows cfg)) " " (str (de/dynembconfig-dim cfg)) " "
+                      (symbol-to-string (de/dynembconfig-dtype cfg)) " " (symbol-to-string (de/dynembconfig-evict-policy cfg))
+                      (f64-arg (de/dynembconfig-init-scale cfg)) " " (str (de/dynembconfig-seed cfg)))
                  "dyn-emb-create!"))))
 
   ;; Runs DYN_EMB_LOOKUP over i64/i32 ids and CSR offsets, returning (ok . pooled-f32-handle).
@@ -114,13 +98,8 @@
                         (offsets-h i64)
                         (mode sym)
                         (insert-missing bool)) -> (pair sym any) (!io !net !try)
-    (let ((mc (mode-to-code mode)))
-      (if (fx< mc 0)
-        (cons 'err "dyn-emb-lookup!: mode must be 'sum or 'mean")
-        (rpc-i64 sess
-                 (cat "DYN_EMB_LOOKUP " (str h) " " (str ids-h) " " (str offsets-h) " "
-                      (str mc) " " (if insert-missing "1" "0"))
-                 "dyn-emb-lookup!"))))
+    (rpc-pooled sess (cat "DYN_EMB_LOOKUP " (str h) " " (str ids-h) " " (str offsets-h)) mode
+                (if insert-missing " 1" " 0") "dyn-emb-lookup!"))
 
   ;; Runs sparse active-row RowWiseAdagrad update (DYN_EMB_BWD_ADAGRAD), returning (ok . n-active).
   (def dyn-emb-bwd-adagrad! ((sess rt/RtSession)
@@ -132,15 +111,8 @@
                              (eps f64)
                              (wd f64)
                              (mode sym)) -> (pair sym any) (!io !net !try)
-    (let ((mc (mode-to-code mode)))
-      (if (fx< mc 0)
-        (cons 'err "dyn-emb-bwd-adagrad!: mode must be 'sum or 'mean")
-        (rpc-i64 sess
-                 (cat "DYN_EMB_BWD_ADAGRAD " (str h) " " (str dout-h) " "
-                      (str ids-h) " " (str offsets-h) " "
-                      (fmt-f64-wire lr) " " (fmt-f64-wire eps) " " (fmt-f64-wire wd) " "
-                      (str mc))
-                 "dyn-emb-bwd-adagrad!"))))
+    (rpc-pooled sess (cat "DYN_EMB_BWD_ADAGRAD " (str h) " " (str dout-h) " " (str ids-h) " " (str offsets-h)
+                          (f64-arg lr) (f64-arg eps) (f64-arg wd)) mode "" "dyn-emb-bwd-adagrad!"))
 
   ;; Queries DYN_EMB_STATS and returns (ok . DynEmbStats).
   (def dyn-emb-stats! ((sess rt/RtSession) (h i64)) -> (pair sym any) (!io !net !try)
@@ -167,9 +139,7 @@
                         (h i64)
                         (keys-h i64)
                         (weights-h i64)) -> (pair sym any) (!io !net !try)
-    (rpc-i64 sess
-             (cat "DYN_EMB_IMPORT " (str h) " " (str keys-h) " " (str weights-h))
-             "dyn-emb-import!"))
+    (rpc-i64 sess (cat "DYN_EMB_IMPORT " (str h) " " (str keys-h) " " (str weights-h)) "dyn-emb-import!"))
 
   ;; Frees a dynamic embedding handle (DYN_EMB_FREE).
   (def dyn-emb-free! ((sess rt/RtSession) (h i64)) -> (pair sym any) (!io !net !try)
