@@ -692,9 +692,9 @@
   (def- path-key ((frames (list str))) -> str
     (string-join (clean-frames (cap-depth frames) nil) (sep1)))
 
-  ;; Adds weight w to the self weight of call path key in place via !map.
+  ;; Adds w to a stack or frame weight in place, using zero for a missing key.
   (def- add-stack ((m (!map str i64)) (key str) (w i64)) -> (!map str i64)
-    (put m key (fx+ (get-or m key 0) w)))
+    (map-put m key (fx+ (or (map-get m key) 0) w)))
 
   ;; Index of the last space or tab in line, or -1.
   (def- last-ws ((line str)) -> i64
@@ -745,12 +745,12 @@
 
   ;; Adds w to totm once per distinct byte-1-separated frame in k[i..n), tracking seen frames in seen.
   (def- add-path-totals ((k str) (i i64) (n i64) (w i64) (seen (!map str bool)) (totm (!map str i64))) -> (!map str i64)
-    (let* ((sep (if (fx< i n) (bytes-find-byte k i 1) -1))
+    (let* ((sep (bytes-find-byte k i 1))
            (end (if (fx< sep 0) n sep))
-           (nm (if (and (fx= i 0) (fx= end n)) k (sub k i end)))
-           (dup (has seen nm))
-           ((s2 (!map str bool)) (if dup seen (put seen nm t)))
-           ((t2 (!map str i64)) (if dup totm (put totm nm (fx+ (get-or totm nm 0) w)))))
+           (nm (if (and (fx= i 0) (fx< sep 0)) k (sub k i end)))
+           (dup (map-has seen nm))
+           ((s2 (!map str bool)) (if dup seen (map-put seen nm t)))
+           ((t2 (!map str i64)) (if dup totm (add-stack totm nm w))))
       (if (fx< sep 0) t2 (add-path-totals k (fx+ sep 1) n w s2 t2))))
 
   ;; Builds rows from per-function self and total maps (call counts are unknown for sampled stacks).
@@ -758,19 +758,21 @@
     (if (null ks)
       acc
       (let ((k (car ks)))
-        (rows-of (cdr ks) selfm totm (cons (make-row k -1 (get-or selfm k 0) (get-or totm k 0)) acc)))))
+        (rows-of (cdr ks) selfm totm (cons (make-row k -1 (or (map-get selfm k) 0) (or (map-get totm k) 0)) acc)))))
 
-  ;; Per-function weights over call paths using in-place !map updates (recursion counted once per sample).
+  ;; Per-function weights over call paths, counting recursion once. A one-frame stack needs no seen map.
   (def- stack-rows-loop ((keys (list str)) (stacks (map str i64))
                          (selfm (!map str i64)) (totm (!map str i64))) -> (list Row)
     (if (null keys)
       (rows-of (map-keys totm) selfm totm nil)
       (let* ((k (car keys))
-             (w (get-or stacks k 0))
-             (leaf (last-component k))
-             ((e0 (!map str bool)) (map))
-             ((s2 (!map str i64)) (put selfm leaf (fx+ (get-or selfm leaf 0) w)))
-             ((t2 (!map str i64)) (add-path-totals k 0 (len k) w e0 totm)))
+             (w (or (map-get stacks k) 0))
+             (n (len k))
+             (sep (last-byte k 1 n))
+             (leaf (if (fx< sep 0) k (sub k (fx+ sep 1) n)))
+             ((s2 (!map str i64)) (add-stack selfm leaf w))
+             ((t2 (!map str i64)) (if (fx< sep 0) (add-stack totm k w)
+                                   (let (((seen (!map str bool)) (map))) (add-path-totals k 0 n w seen totm)))))
         (stack-rows-loop (cdr keys) stacks s2 t2))))
 
   ;; Builds a hierarchical profile from call-path weights; rows rank by self weight.
@@ -884,17 +886,19 @@
   (def- hex-digits-p ((s str) (i i64) (n i64)) -> bool
     (or (fx>= i n) (and (fx>= (hex-val (byte s i)) 0) (hex-digits-p s (fx+ i 1) n))))
 
-  ;; True when any of the first lines is a perf call-chain frame.
-  (def- perf-text-p ((lines (list str)) (k i64)) -> bool
-    (cond
-      ((or (null lines) (fx>= k 200)) nil)
-      ((fx>= (frame-addr-end (car lines)) 0) t)
-      (t (perf-text-p (cdr lines) (fx+ k 1)))))
+  ;; Check at most left lines for a perf call-chain frame without splitting the entire input.
+  (def- perf-text-p ((text str) (i i64) (left i64)) -> bool
+    (if (or (fx= left 0) (fx>= i (len text)))
+      nil
+      (let ((e (line-end text i (len text))))
+        (if (fx>= (frame-addr-end (sub text i e)) 0)
+          t
+          (perf-text-p text (fx+ e 1) (fx- left 1))))))
 
   ;; Text without a leading UTF-8 byte order mark (Windows editors and PowerShell write one), so a saved JSON document
-  ;; is still recognized and the first folded frame keeps its plain name.
+  ;; is still recognized and the first folded frame keeps its plain name. The first two bytes are 0xbbef little-endian.
   (def- strip-bom ((s str)) -> str
-    (if (and (fx>= (len s) 3) (fx= (byte s 0) 239) (fx= (byte s 1) 187) (fx= (byte s 2) 191)) (sub s 3 (len s)) s))
+    (if (and (fx>= (len s) 3) (fx= (bytes-u16-at s 0) 48111) (fx= (byte s 2) 191)) (sub s 3 (len s)) s))
 
   ;; Guesses the input format (ignoring a leading byte order mark): profile-json, profile, trace, perf, else folded.
   (def detect-format ((text0 str)) -> str
@@ -903,7 +907,7 @@
         ((or (has-p text "{\"profile\"") (and (starts-p (trim text) "{") (has-p text "\"profile\""))) "profile-json")
         ((has-p text "PROFILE_TOP:") "profile")
         ((has-p text "TRACE {\"fn\"") "trace")
-        ((perf-text-p (split-lines text) 0) "perf")
+        ((perf-text-p text 0 200) "perf")
         (t "folded"))))
 
   ;; Parses text in fmt (auto detects it; perf frames of the profiled binary are named through syms; a leading byte
@@ -1295,7 +1299,7 @@
   (def- push-frames ((k str) (i i64) (n i64) (x i64) (w i64) (open (list Open)) (nopen i64)) -> (values (list Open) i64)
     (if (fx> i n)
       (values open nopen)
-      (let* ((sep (if (fx< i n) (bytes-find-byte k i 1) -1))
+      (let* ((sep (bytes-find-byte k i 1))
              (end (if (fx< sep 0) n sep)))
         (push-frames k (fx+ end 1) n x w (cons (make-open (sub k i end) x (if (fx< sep 0) w 0)) open) (fx+ nopen 1)))))
 
