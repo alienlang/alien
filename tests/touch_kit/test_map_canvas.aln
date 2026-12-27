@@ -731,13 +731,22 @@
          (equal (rig-m r1) (rig-m clean)) (equal (rig-m r2) (rig-m clean)))))
 ;; Repeated reports, changes in between, moves alone before a pan, and numbers that are none or enormous.
 (def- replays () -> i64 !io
-  (fx+ (fx+ (fx+ (refused) (verdict "repeated pinches" (repeats 41 3000 0) 3000))
+  (fx+ (fx+ (fx+ (fx+ (refused) (throw-and-spin)) (verdict "repeated pinches" (repeats 41 3000 0) 3000))
             (fx+ (turned-back) (verdict "pans after one finger" (after-solos 0 0) 1152)))
        (fx+ (verdict "acts without a number" (fx+ (spoils (list (nan) (inf) (f64- 0.0 (inf)) 1.0e301) 0 (free nil) 0)
                                                   (spoils (list (nan) (inf)) 0 (free t) 0)) 84)
             (fx+ (verdict "enormous places" (wilds 51 20000 0.0 (rig) 0) 20000)
                  (fx+ (chk (not (f64> (turned-most 61 2000 0.0) 180.0)) "enormous turns")
                       (chk (and (orphan-again-on nil) (orphan-again-on t)) "orphan again pinch at extreme coords"))))))
+;; A throw keeps the spin of a pinch, and a spin keeps the throw, along its own axis.
+(def- throw-and-spin () -> i64 !io
+  (let* ((l (free nil)) (c0 (mc/make-mapcam 0.5 0.5 10.0 0.0 400.0 800.0)) (throw (mc/ActFling 900.0 0.0))
+         (spin (mc/ActSpin 200.0 400.0 0.0 30.0)) (r0 (make-rig (mc/gest-new) (mc/motion-new) c0))
+         (ok? (lambda ((a mc/GestAct) (b mc/GestAct)) -> bool
+                (let ((c (rig-c (meddle 1 l (act-on l b (act-on l a r0))))))
+                  (and (f64< (mc/mapcam-x c) 0.49995) (near? (mc/mapcam-y c) 0.5 1.0e-12)
+                       (f64> (mc/mapcam-turn c) 0.1))))))
+    (chk (and (ok? throw spin) (ok? spin throw)) "a throw with a spin")))
 ;; A flight or a step at no time or place stays put or lands, but never sticks.
 (def- stray-flights () -> i64 !io
   (let* ((c (rig-c (rig))) (l (free nil)) (m (mc/motion-fly c l 0.3 0.4 7.0 0.0 1.0))
@@ -893,6 +902,72 @@
   (let* ((c (mc/make-mapcam 0.123456789 0.987654321 24.0 33.0 1200.0 900.0)) (vs (mc/tiles-visible c (free t) 0 24)))
     (and (fx> (length vs) 14) (fx< (length vs) 45) (fx= (mc/tile-z (mc/vistile-key (car vs))) 24)
       (fx= (mc/tile-x (mc/vistile-key (car vs))) (f64->int (f64-floor (f64* 0.123456789 16777216.0)))))))
+
+;; Limits that this test can read back.
+(struct Zone (x0 f64) (y0 f64) (x1 f64) (y1 f64) (wrap bool))
+;; The plain test for a square in view, in the order of operations that the module must agree with to the last bit.
+(def- in-view? ((c mc/MapCam) (l Zone) (mx f64) (my f64) (half f64)) -> bool
+  (let* ((s (mc/map-scale (mc/mapcam-zoom c))) (a (f64* (mc/mapcam-turn c) 0.017453292519943295)) (co (rm/f64-cos a))
+         (si (rm/f64-sin a)) (ac (rm/f64-abs co)) (as (rm/f64-abs si)) (hw (f64* 0.5 (mc/mapcam-w c)))
+         (hh (f64* 0.5 (mc/mapcam-h c))) (r (f64* s half)) (rr (f64* r (f64+ ac as)))
+         (dx (f64* s (f64- mx (mc/mapcam-x c)))) (dy (f64* s (f64- my (mc/mapcam-y c)))))
+    (and (f64< (rm/f64-abs (f64- (f64* dx co) (f64* dy si))) (f64+ hw rr))
+         (f64< (rm/f64-abs (f64+ (f64* dx si) (f64* dy co))) (f64+ hh rr))
+         (f64< (rm/f64-abs dx) (f64+ r (f64+ (f64* hw ac) (f64* hh as))))
+         (f64< (rm/f64-abs dy) (f64+ r (f64+ (f64* hw as) (f64* hh ac))))
+         (f64> (f64+ my half) (zone-y0 l)) (f64< (f64- my half) (zone-y1 l))
+         (or (zone-wrap l)
+             (and (f64> (f64+ mx half) (zone-x0 l)) (f64< (f64- mx half) (zone-x1 l)))))))
+;; Walk every square from the whole world down, with no short cut. Note the distance of each tile by key and copy.
+(def- full-walk ((c mc/MapCam) (l Zone) (z1 i64) (copy i64) (todo (list i64)) (m (map i64 f64))) -> (map i64 f64)
+  (if (null todo) m
+    (let* ((k (car todo)) (z (mc/tile-z k)) (x (mc/tile-x k)) (y (mc/tile-y k)) (side (f64/ 1.0 (f64 (fxshl 1 z))))
+           (mx (f64+ (f64 copy) (f64* side (f64+ (f64 x) 0.5)))) (my (f64* side (f64+ (f64 y) 0.5)))
+           (kid (lambda ((i i64)) -> i64
+                  (mc/tile-key (fx+ z 1) (fx+ (fx* 2 x) (fxand i 1)) (fx+ (fx* 2 y) (fxshr i 1))))))
+      (cond ((not (in-view? c l mx my (f64* 0.5 side))) (full-walk c l z1 copy (cdr todo) m))
+            ((fx= z z1) (full-walk c l z1 copy (cdr todo) (map-put m (fx+ (fx* 16 k) (fx+ copy 8))
+              (f64* (mc/map-scale (mc/mapcam-zoom c))
+                (rm/f64-hypot (f64- mx (mc/mapcam-x c)) (f64- my (mc/mapcam-y c)))))))
+            (t (full-walk c l z1 copy (append (list (kid 0) (kid 1) (kid 2) (kid 3)) (cdr todo)) m))))))
+;; Do the same in each copy of the world that the view reaches.
+(def- full-walks ((c mc/MapCam) (l Zone) (z1 i64) (copy i64) (last i64) (m (map i64 f64))) -> (map i64 f64)
+  (if (fx> copy last) m (full-walks c l z1 (fx+ copy 1) last (full-walk c l z1 copy (list 0) m))))
+;; True when a list has just the tiles of a map at the same distances, in strict order of distance, key and copy.
+(def- as-walked? ((vs (list mc/VisTile)) (m (map i64 f64)) (n i64) (d f64) (id i64)) -> bool
+  (if (null vs) (fx= n (map-len m))
+    (let* ((v (car vs)) (e (mc/vistile-dist v)) (k (fx+ (fx* 16 (mc/vistile-key v)) (fx+ (mc/vistile-copy v) 8))))
+      (and (f64= e (map-get-or m k -1.0)) (or (f64< d e) (and (f64= d e) (fx< id k)))
+           (as-walked? (cdr vs) m (fx+ n 1) e k)))))
+;; Views whose edges lie right on the edges of tiles, where rounding decides, thin views across many tiles, and limits
+;; that cut tiles, at up to three levels below the nearest one. All must list what the full walk finds, bit for bit.
+(def- walks ((x i64) (n i64) (most i64) (bad i64)) -> (pair i64 i64)
+  (if (fx= n 0) (cons bad most)
+    (let* ((a (rnd x)) (b (rnd a)) (d (rnd b)) (e (rnd d)) (thin (fx= (pick e 4) 0)) (z (pick a 21))
+           (grid (f64 (fxshl 1 (fx+ 1 (pick b 12))))) (wrap (fx= (pick d 2) 0)) (more (pick (rnd e) (if thin 4 3)))
+           (z1 (if (fx> (fx+ z more) 24) 24 (fx+ z more)))
+           (at0 (lambda ((y i64)) -> f64 (if (fx= (pick e 5) 0) (unit y) (f64/ (f64-floor (f64* grid (unit y))) grid))))
+           (c (mc/make-mapcam (at0 a) (at0 b) (if (fx= (pick d 3) 0) (f64+ (f64 z) (span b -0.49 0.49)) (f64 z))
+                (case (pick b 6) (0 45.0) (1 90.0) (2 -135.0) (3 (span d -180.0 180.0)) (else 0.0))
+                (if thin (span b 1500.0 4000.0) (f64* 128.0 (f64 (fx+ 1 (pick d 9)))))
+                (if thin (span d 0.001 3.0) (f64* 128.0 (f64 (fx+ 1 (pick e 9)))))))
+           (l (if (fx= (pick a 3) 0) (make-zone 0.25 (unit d) 0.625 0.9375 wrap) (make-zone 0.0 0.0 1.0 1.0 wrap)))
+           (limits (mc/make-maplimits 0.0 24.0 (zone-x0 l) (zone-y0 l) (zone-x1 l) (zone-y1 l) wrap))
+           (half (f64/ (f64+ (mc/mapcam-w c) (mc/mapcam-h c)) (mc/map-scale (mc/mapcam-zoom c)))) (x0 (mc/mapcam-x c))
+           (lo (if wrap (f64->int (f64-floor (f64- x0 half))) 0)) (hi (if wrap (f64->int (f64-floor (f64+ x0 half))) 0))
+           (big (or (fx< lo -7) (fx> hi 7))) (vs (if big nil (mc/tiles-visible c limits z1 z1)))
+           (ok (or big (as-walked? vs (full-walks c l z1 lo hi (map)) 0 -1.0 0))) (size (length vs)))
+      (walks (rnd e) (fx- n 1) (if (fx> size most) size most) (if ok bad (fx+ bad 1))))))
+
+;; Upright views that hold just i by j tiles, on both sides of 99, the most squares that a walk starts from.
+(def- blocks ((n i64) (bad i64)) -> i64
+  (if (fx= n 196) bad
+    (let* ((i (fx+ 1 (fxmod n 14))) (j (fx+ 1 (fx/ n 14))) (l (make-zone 0.0 0.0 1.0 1.0 nil))
+           (mid (lambda ((k i64)) -> f64 (if (fx= (fxand k 1) 0) 0.5 0.5078125)))
+           (c (mc/make-mapcam (mid i) (mid j) 6.0 0.0 (f64 (fx- (fx* 256 i) 1)) (f64 (fx- (fx* 256 j) 1))))
+           (vs (mc/tiles-visible c (free nil) 0 24)))
+      (blocks (fx+ n 1)
+        (if (and (fx= (length vs) (fx* i j)) (as-walked? vs (full-walks c l 6 0 0 (map)) 0 -1.0 0)) bad (fx+ bad 1))))))
 
 ;; --- Pyramid ---
 
@@ -1075,12 +1150,232 @@
                             (chk (equal next (list 7900)) "a sweep of one"))
                        (fx+ (fx+ (chk (and (fx= (length all) 500) (by-age? all (cdr r))) "a full sweep")
                                  (chk (and (fx= (length tied) 300) (equal tied (map-keys (cdr one)))) "a full tie"))
-                            (fx+ (chk (fx= (prefixes (car r) all (list 1 2 3 50 499) 0) 0) "partial sweeps")
+                            (fx+ (chk (fx= (prefixes (car r) all (down-from 200 (list 499 500)) 0) 0) "partial sweeps")
                                  (chk (and (equal ask a) (equal cut (list 5 900 70001 16777217)))
                                       "cancelled requests")))))))))))))
 
+;; Stand-ins reach up to the root and down to level 24, and no further.
+(def- ends? () -> bool
+  (let* ((c (mc/make-mapcam 0.5 0.5 3.0 0.0 500.0 500.0)) (deep (mc/tile-key 23 8388607 5))
+         (kid (mc/tile-key 24 16777215 10))
+         (draw (lambda ((k i64) (ready i64)) -> (list mc/DrawTile)
+                 (bind ((p mc/Pyramid) (_f (list i64))) (mc/pyr-ready (mc/pyr-new) ready 5 0.0)
+                   (bind ((_q mc/Pyramid) (ds (list mc/DrawTile))) (mc/pyr-draw p c (seen-as (list k) nil) 9.0) ds))))
+         (up (draw (mc/tile-key 3 5 2) 0)) (down (draw deep kid)))
+    (and (fx= (length up) 1) (fx= (mc/drawtile-key (car up)) 0) (f64= (mc/drawtile-sx (car up)) 0.625)
+         (f64= (mc/drawtile-sy (car up)) 0.25) (f64= (mc/drawtile-ss (car up)) 0.125) (fx= (length down) 1)
+         (fx= (mc/drawtile-key (car down)) kid) (f64= (mc/drawtile-ss (car down)) 1.0)
+         (null (draw kid (mc/tile-key 25 33554431 21))) (null (draw 0 kid)))))
+;; Whole numbers from n down to 1, ahead of a list.
+(def- down-from ((n i64) (acc (list i64))) -> (list i64) (if (fx= n 0) acc (down-from (fx- n 1) (cons n acc))))
+;; Tiles of a list by key, each once, that a set lacks.
+(def- lacking ((ks (list i64)) (m (map i64 i64)) (acc (list i64))) -> (list i64)
+  (cond ((null ks) (reverse acc)) ((map-has m (car ks)) (lacking (cdr ks) m acc))
+        (t (lacking (cdr ks) (map-put m (car ks) 1) (cons (car ks) acc)))))
+;; Keys as a set.
+(def- set-of ((ks (list i64)) (m (map i64 i64))) -> (map i64 i64)
+  (if (null ks) m (set-of (cdr ks) (map-put m (car ks) 1))))
+;; Want one list of keys after another. True when that asks for just the new keys and cancels just the lost ones.
+(def- wish? ((from (list i64)) (to (list i64)) (p mc/Pyramid)) -> bool
+  (bind ((_q mc/Pyramid) (ask (list i64)) (cut (list i64))) (mc/pyr-want p (seen-as to nil) 0.0)
+    (and (equal ask (lacking to (set-of from (map)) nil))
+         (equal cut (map-keys (set-of (lacking from (set-of to (map)) nil) (map)))))))
+;; A pyramid that wants a list of keys.
+(def- wanting ((ks (list i64))) -> mc/Pyramid
+  (bind ((p mc/Pyramid) (_a (list i64)) (_c (list i64))) (mc/pyr-want (mc/pyr-new) (seen-as ks nil) 0.0) p))
+;; Up to four of three keys, repeated or not, as told by the digits of n to base 4.
+(def- few ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx= n 0) acc (few (fxshr n 2) (if (fx= (fxand n 3) 0) acc (cons (fxand n 3) acc)))))
+;; All pairs of such lists, one after the other.
+(def- few-wishes ((n i64) (bad i64)) -> i64
+  (if (fx= n 65536) bad
+    (let ((a (few (fxshr n 8) nil)))
+      (few-wishes (fx+ n 1) (if (wish? a (few (fxand n 255) nil) (wanting a)) bad (fx+ bad 1))))))
+;; Sets of 50 to 129 keys that give way to none, to themselves in another order, or to all but one.
+(def- many-wishes ((n i64) (bad i64)) -> i64
+  (if (fx= n 130) bad
+    (let* ((a (row 0 n nil)) (p (wanting a)) (one (lambda ((to (list i64))) -> i64 (if (wish? a to p) 0 1))))
+      (many-wishes (fx+ n 1) (fx+ bad (fx+ (one nil) (fx+ (one (reverse a)) (one (cons (car a) (cdr (cdr a)))))))))))
+;; Successive visible lists of around 60 keys: the same ones in another order, one key fewer, more, exchanged, or
+;; repeated in place of another. Each step must ask for just the new keys and cancel just the lost ones.
+(def- wishes ((x i64) (n i64) (p mc/Pyramid) (ks (list i64)) (bad i64)) -> i64
+  (if (fx= n 0) bad
+    (let* ((a (rnd x)) (new (mc/tile-key 9 (pick a 512) (pick (rnd a) 512))) (op (pick (rnd (rnd a)) 6))
+           (size (length ks))
+           (next (cond ((or (fx< size 2) (and (fx= op 0) (fx< size 63))) (cons new ks)) ((fx= op 1) (reverse ks))
+                       ((and (fx= op 2) (fx> size 57)) (cdr ks)) ((fx= op 3) (append (cdr ks) (list new)))
+                       ((fx= op 4) (append (cdr ks) (list (car (cdr ks))))) (t (append (cdr ks) (list (car ks)))))))
+      (bind ((q mc/Pyramid) (ask (list i64)) (cut (list i64))) (mc/pyr-want p (seen-as next nil) 0.0)
+        (wishes (rnd a) (fx- n 1) q next
+          (if (and (equal ask (lacking next (set-of ks (map)) nil))
+                   (equal cut (map-keys (set-of (lacking ks (set-of next (map)) nil) (map))))) bad (fx+ bad 1)))))))
+;; The key used longest ago, smaller keys first, among those that are not on screen, or -1.
+(def- stalest ((used (map i64 f64)) (on (map i64 bool))) -> i64
+  (car (map-fold (lambda ((a (pair i64 f64)) (k i64) (d f64)) -> (pair i64 f64)
+         (if (or (map-has on k) (not (or (fx< (car a) 0) (f64< d (cdr a)) (and (f64= d (cdr a)) (fx< k (car a)))))) a
+           (cons k d))) (cons -1 0.0) used)))
+;; The model of a sweep: take the stalest key, n times or until all that is left is on screen.
+(def- swept ((used (map i64 f64)) (on (map i64 bool)) (n i64) (acc (list i64))) -> (pair (map i64 f64) (list i64))
+  (let ((k (if (fx> n 0) (stalest used on) -1)))
+    (if (fx< k 0) (cons used (reverse acc)) (swept (map-del used k) on (fx- n 1) (cons k acc)))))
+;; Put down one time for all keys of a draw list.
+(def- touched ((ds (list mc/DrawTile)) (t1 f64) (used (map i64 f64))) -> (map i64 f64)
+  (if (null ds) used (touched (cdr ds) t1 (map-put used (mc/drawtile-key (car ds)) t1))))
+;; Keys of a draw list as a set.
+(def- keys-on ((ds (list mc/DrawTile)) (m (map i64 bool))) -> (map i64 bool)
+  (if (null ds) m (keys-on (cdr ds) (map-put m (mc/drawtile-key (car ds)) t))))
+;; Some of 130 tiles of one row, m of them from i on.
+(def- row ((i i64) (m i64) (acc (list i64))) -> (list i64)
+  (if (fx= m 0) acc (row (fx+ i 1) (fx- m 1) (cons (mc/tile-key 9 (fxmod i 130) 3) acc))))
+;; Arrivals, draws of up to 90 tiles and sweeps of any size, at times that tie or run back. A tile counts as used when
+;; it arrives and at each draw, however long it stays on screen, and must leave in that order. The handle is the key.
+(def- uses ((x i64) (n i64) (t1 f64) (p mc/Pyramid) (used (map i64 f64)) (on (map i64 bool)) (bad i64)) -> i64
+  (if (fx= n 0) bad
+    (let* ((a (rnd x)) (b (rnd a)) (op (pick a 10)) (k (mc/tile-key 9 (pick b 130) 3)) (y (rnd (rnd b)))
+           (t2 (f64+ t1 (case (pick (rnd b) 5) (0 0.0) (1 -0.25) (else 0.5)))))
+      (cond
+        ((fx< op 5) (bind ((q mc/Pyramid) (_f (list i64))) (mc/pyr-ready p k k t2)
+          (uses y (fx- n 1) t2 q (if (map-has used k) used (map-put used k t2)) on bad)))
+        ((fx< op 8) (bind ((q mc/Pyramid) (ds (list mc/DrawTile)))
+                          (mc/pyr-draw p (mc/make-mapcam 0.5 0.5 9.0 0.0 500.0 500.0)
+                            (seen-as (row (pick b 4) (pick y 90) nil) nil) t2)
+          (uses y (fx- n 1) t2 q (touched ds t2 used) (keys-on ds (map)) bad)))
+        (t (let* ((cut (case (pick b 4) (0 1) (1 (pick y 20)) (2 200) (else 16))) (r (swept used on cut nil)))
+             (bind ((q mc/Pyramid) (gone (list i64))) (mc/pyr-sweep p (fx- (map-len used) cut))
+               (uses y (fx- n 1) t2 q (car r) on (if (equal gone (cdr r)) bad (fx+ bad 1))))))))))
+;; Short cuts for steady frames must not show.
+(def- short-cuts () -> i64 !io
+  (let ((r (walks 71 6000 0 0)))
+    (fx+ (fx+ (verdict "tiles of a full walk" (car r) 6000) (chk (fx> (cdr r) 200) "a full walk of many tiles"))
+         (fx+ (fx+ (verdict "visible sets that change little" (wishes 72 4000 (mc/pyr-new) nil 0) 4000)
+                   (fx+ (verdict "small visible sets" (few-wishes 0 0) 65536)
+                        (verdict "large visible sets" (many-wishes 50 0) 240)))
+              (fx+ (fx+ (chk (ends?) "stand-ins at the root and at level 24")
+                        (verdict "blocks of tiles" (blocks 0 0) 196))
+                   (verdict "last uses" (uses 73 6000 100.0 (mc/pyr-new) (map) (map) 0) 6000))))))
+
+;; --- Worst orders ---
+
+;; Keys of n tiles in the order in which a sweep meets them, which is the order of any map with these keys, backwards.
+(def- met ((i i64) (n i64) (m (map i64 i64))) -> (list i64)
+  (if (fx< i n) (met (fx+ i 1) n (map-put m (mc/tile-key 14 i 5) i))
+    (map-fold (lambda ((acc (list i64)) (k i64) (_v i64)) -> (list i64) (cons k acc)) nil m)))
+;; Age of tile i of n in an order: from the middle out (0), rising, falling, all the same, or from both ends in (4).
+;; The first one is the worst for a sort that splits at the middle: each split parts off one tile.
+(def- rank ((mode i64) (i i64) (n i64)) -> i64
+  (let ((d (fx- i (fxshr n 1))))
+    (case mode (0 (if (fx< d 0) (fx- (fx* -2 d) 1) (fx* 2 d))) (1 i) (2 (fx- n i)) (3 7)
+      (else (fx- n (if (fx< d 0) (fx* -2 d) (fx* 2 d)))))))
+;; Give each tile its age.
+(def- aged ((ks (list i64)) (mode i64) (i i64) (n i64) (m (map i64 i64))) -> (map i64 i64)
+  (if (null ks) m (aged (cdr ks) mode (fx+ i 1) n (map-put m (car ks) (rank mode i n)))))
+;; Make tiles ready that were used last at these ages. The handle is the key.
+(def- shelf ((i i64) (n i64) (used (map i64 i64)) (p mc/Pyramid)) -> mc/Pyramid
+  (if (fx= i n) p (let ((k (mc/tile-key 14 i 5)))
+    (bind ((q mc/Pyramid) (_f (list i64))) (mc/pyr-ready p k k (f64 (map-get-or used k 0)))
+      (shelf (fx+ i 1) n used q)))))
+;; Sweep all tiles but cap, all but cap - 1, and so on. The answer is the shortest time in ns, or -1 for a wrong order.
+(def- sweep-time ((p mc/Pyramid) (used (map i64 i64)) (cap i64) (best i64)) -> i64 !io
+  (if (or (fx< cap 0) (fx< best 0)) best
+    (let ((t0 (sys-time-ns)))
+      (bind ((_q mc/Pyramid) (gone (list i64))) (mc/pyr-sweep p cap)
+        (let ((ns (fx- (sys-time-ns) t0)) (ok (and (fx= (length gone) (fx- (map-len used) cap)) (by-age? gone used))))
+          (sweep-time p used (fx- cap 1) (cond ((not ok) -1) ((fx< ns best) ns) (t best))))))))
+;; The same for a view of one row of 2^(z0-3) tiles, seen from its middle (0), from either end, or from so far away that
+;; all distances are the same number. The walk lists the row from end to end. As many tiles of twice the size, seen from
+;; the middle, come as two halves with the nearest tiles at both ends of the list (4).
+(def- strip-time ((mode i64) (z0 i64) (tries i64) (best i64)) -> i64 !io
+  (if (or (fx= tries 0) (fx< best 0)) best
+    (let* ((far (fx= mode 3)) (two (fx= mode 4)) (z (if two (fx- z0 1) z0)) (y1 (f64/ 1.0 (f64 (fxshl 1 z))))
+           (x0 (if two 0.375 0.25)) (x1 (if two 0.625 0.375)) (l (make-zone x0 0.0 x1 y1 nil))
+           (c (mc/make-mapcam (case mode (1 x0) (2 x1) (else (f64* 0.5 (f64+ x0 x1)))) (if far 9.0e14 0.0)
+                (if far -49.0 0.0) 0.0 1024.0 (f64+ 1024.0 (f64 tries))))
+           (limits (mc/make-maplimits 0.0 24.0 x0 0.0 x1 y1 nil))
+           (t0 (sys-time-ns)) (vs (mc/tiles-visible c limits z z)) (n (length vs)) (ns (fx- (sys-time-ns) t0))
+           (ok (and (fx= n (fxshl 1 (fx- z0 3))) (as-walked? vs (full-walks c l z 0 0 (map)) 0 -1.0 0))))
+      (strip-time mode z0 (fx- tries 1) (cond ((not ok) -1) ((fx< ns best) ns) (t best))))))
+;; No order may take much longer than the quickest one. Splits at the middle would take 100 times as long.
+(def- even-times ((what str) (times (list i64)) (least i64) (most i64)) -> i64 !io
+  (cond ((pairp times) (let ((x (car times)))
+           (even-times what (cdr times) (if (fx< x least) x least) (if (fx> x most) x most))))
+        ((fx< least 0) (chk nil (cat what ": wrong order")))
+        (t (chk (fx< most (fx+ 20000000 (fx* 15 least)))
+             (cat what ": " (str (fx/ least 1000)) " to " (str (fx/ most 1000)) " us")))))
+;; Sweeps of n tiles and a view of as many in every order.
+(def- worst-of ((n i64) (z i64)) -> i64 !io
+  (let* ((ks (met 0 n (map))) (long 1000000000000)
+         (sweep (lambda ((mode i64)) -> i64 !io
+                  (let ((used (aged ks mode 0 n (map)))) (sweep-time (shelf 0 n used (mc/pyr-new)) used 2 long))))
+         (strip (lambda ((mode i64)) -> i64 !io (strip-time mode z 3 long))))
+    (fx+ (even-times (cat "sweeps of " (str n)) (list (sweep 0) (sweep 1) (sweep 2) (sweep 3) (sweep 4)) long 0)
+         (even-times (cat "views at level " (str z)) (list (strip 0) (strip 1) (strip 2) (strip 3) (strip 4)) long 0))))
+
+;; A heap as plain as can be. A sweep must take the same steps, as these alone tell what goes when a time is no number.
+(struct Tree (k i64) (at0 f64) (kids (list Tree)))
+;; Hang the later of two trees under the other.
+(def- join ((a Tree) (b Tree)) -> Tree
+  (if (or (f64< (tree-at0 b) (tree-at0 a)) (and (not (f64< (tree-at0 a) (tree-at0 b))) (fx< (tree-k b) (tree-k a))))
+    (tree-with-kids b (cons a (tree-kids b))) (tree-with-kids a (cons b (tree-kids a)))))
+;; Join neighbours. The last pair comes first.
+(def- join-pairs ((ts (list Tree)) (acc (list Tree))) -> (list Tree)
+  (cond ((null ts) acc) ((null (cdr ts)) (cons (car ts) acc))
+        (t (join-pairs (cdr (cdr ts)) (cons (join (car ts) (car (cdr ts))) acc)))))
+;; Join all trees, one after the other.
+(def- join-all ((ts (list Tree)) (x Tree)) -> Tree (if (null ts) x (join-all (cdr ts) (join x (car ts)))))
+;; The first n keys to leave such a heap.
+(def- fall ((ts (list Tree)) (n i64) (acc (list i64))) -> (list i64)
+  (if (or (null ts) (fx= n 0)) (reverse acc) (let ((x (join-all (cdr ts) (car ts))))
+    (fall (join-pairs (tree-kids x) nil) (fx- n 1) (cons (tree-k x) acc)))))
+;; Make n tiles ready, a third of them at no time, and take some away.
+(def- timeless ((x i64) (n i64) (i i64) (p mc/Pyramid) (used (map i64 f64))) -> bool
+  (if (fx< i n)
+    (let ((k (mc/tile-key 9 (fxmod (fx* i 7) 512) 3)) (at0 (if (fx= (pick x 3) 0) (nan) (f64 (pick (rnd x) 9)))))
+      (bind ((q mc/Pyramid) (_f (list i64))) (mc/pyr-ready p k k at0)
+        (timeless (rnd (rnd x)) n (fx+ i 1) q (map-put used k at0))))
+    (let ((cut (fx+ 1 (pick x n))))
+      (bind ((_q mc/Pyramid) (gone (list i64))) (mc/pyr-sweep p (fx- n cut))
+        (equal gone (fall (map-fold (lambda ((acc (list Tree)) (k i64) (at0 f64)) -> (list Tree)
+                                      (cons (make-tree k at0 nil) acc)) nil used) cut nil))))))
+;; Pyramids of 1 to 300 such tiles.
+(def- timeless-all ((n i64) (bad i64)) -> i64
+  (if (fx= n 0) bad
+    (timeless-all (fx- n 1) (if (timeless (fx+ 900 (fx* n 7919)) n 0 (mc/pyr-new) (map)) bad (fx+ bad 1)))))
+;; Whoever picks the times of last use or the view must not be able to stall a frame or to use up the stack.
+(def- worst-orders () -> i64 !io
+  (let ((bad (fx+ (fx+ (worst-of 4000 15) (worst-of 16000 17))
+                  (verdict "sweeps without a time" (timeless-all 300 0) 300))))
+    (progn (if (fx= bad 0) (print "[PASS] worst orders")) bad)))
+
+;; --- Compact Wasm32 ---
+
+;; What is above that line builds for Wasm32 too, where a program cannot run others. This runs a module under Node, and
+;; fails for any error that it reports.
+(def- wasi-js () -> str
+  (cat "const fs=require('node:fs'),{WASI}=require('node:wasi'),p=process.argv[1];"
+       "const w=new WASI({version:'preview1',args:[p],env:{}}),imps=w.getImportObject();"
+       "const fw=imps.wasi_snapshot_preview1.fd_write;"
+       "imps.wasi_snapshot_preview1={...imps.wasi_snapshot_preview1,fd_write:(fd,iv,n,nw)=>fw(fd,iv,n,nw)};"
+       "WebAssembly.instantiate(fs.readFileSync(p),imps).then(({instance})=>{const rc=w.start(instance)||0;"
+       "const e=instance.exports,lp=e.alien_last_error?e.alien_last_error():0;if(lp){"
+       "const m=new Uint8Array(e.memory.buffer);"
+       "console.error(new TextDecoder().decode(m.subarray(lp,m.indexOf(0,lp))));process.exit(2);}process.exitCode=rc;})"
+       ".catch(e=>{console.error(e&&e.message?e.message:e);process.exit(3);});"))
+;; Build the part above that line with the worst orders as its program, without tail calls and on a stack of 192 KiB.
+(def- wasm-sh () -> str
+  (cat "command -v node >/dev/null || exit 77; d=$(mktemp -d) || exit 1; trap 'rm -rf \"$d\"' EXIT; "
+       "sed '/^;; --- Compact Wasm32 ---$/,$d' tests/touch_kit/test_map_canvas.aln > \"$d/w.aln\" && "
+       "echo '(def main () -> i64 !io (worst-orders))' >> \"$d/w.aln\" && "
+       "build/alien -O2 --target wasm32-wasi --wasm-compact --wasm-no-tail-call --strict-types --lib-dir lib "
+       "--file \"$d/w.aln\" --out-obj \"$d/w.wasm\" >&2 && node -e \"$1\" \"$d/w.wasm\""))
+;; Run them there. Both the exit code and the exact line must tell of success.
+(def- on-wasm () -> i64 (!io !exec)
+  (let* ((r (sys-exec (list "sh" "-c" (wasm-sh) "sh" (wasi-js)) "")) (rc (at r 0)))
+    (if (equal rc 77) (progn (print "[SKIP] test_map_canvas on compact Wasm32: node not found") 0)
+      (chk (and (equal rc 0) (equal (at r 1) "[PASS] worst orders\n"))
+        (cat "worst orders on compact Wasm32: " (at r 1) (at r 2))))))
+
 ;; Run every check and say how it went.
-(def xa-cli-main () -> i64 !io
+(def xa-cli-main () -> i64 (!io !exec)
   (let* ((l (live-on (make-life (mc/pyr-new) (mc/make-mapcam 0.4 0.5 5.0 0.0 700.0 500.0) 99 1 (map) (map) 0 0.0) 3000))
          (one (list (mc/make-vistile (mc/tile-key 0 0 0) 0 0.0))) (w (waits (mc/pyr-new) one 0.0 8 ""))
          (cam (fx+ (fx+ (verdict "screen and world" (trips 1 100000 0) 100000)
@@ -1093,6 +1388,7 @@
                            (chk (and (short-way? t 0.0) (short-way? nil 0.5)) "the short way round"))))
          (tiles (fx+ (fx+ (verdict "visible sets" (covers 6 400 0) 400) (chk (deep?) "tiles at zoom 24"))
                      (fx+ (verdict "draw lists" (holes 7 400 0) 24000) (verdict "a long pan" (life-bad l) 3000))))
+         (cuts (fx+ (short-cuts) (fx+ (worst-orders) (on-wasm))))
          (handles (fx+ (chk (keeps?) "a second picture and a small cap") (chk (same-time?) "handle ties")))
          (stops (fx+ (fx+ (quick-back) (quick-limits)) (fx+ (fx+ (pan-rests) (pinch-rests)) (fx+ (tighter) (between)))))
          (stray (fx+ (fx+ (stray-times) (stray-speeds)) (fx+ (fx+ (back-in-time) (stray-flights))
@@ -1100,6 +1396,6 @@
          (rules (fx+ (fx+ (fx+ (crossings) (nears)) (fx+ (lifts) (limits)))
            (fx+ (fx+ stops (fx+ stray (pair-reports))) (fx+ (edges) (orders)))))
          (retry (chk (equal w " 0 1 3 7 15 31 61 91") (cat "pauses after failures:" w)))
-         (bad (fx+ (fx+ (fx+ cam acts) (fx+ motion tiles)) (fx+ handles (fx+ rules retry)))))
+         (bad (fx+ (fx+ (fx+ cam acts) (fx+ motion tiles)) (fx+ (fx+ handles cuts) (fx+ rules retry)))))
     (print (if (fx= bad 0) "[PASS] test_map_canvas" "[FAIL] test_map_canvas"))
     (if (fx= bad 0) 0 1)))

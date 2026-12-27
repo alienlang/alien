@@ -140,16 +140,16 @@
                                     (fx+ (chk (fx= (tc/cache-count c5) 2) "its first copy counts")
                                       (chk (null again) "nothing changed, nothing to save"))))))))))))))
 
-;; A tile used at the same or an earlier time than known is left alone, and an empty shard does not pass for another.
+;; A tile used no later than known, or past the last time, is left alone, and an empty shard does not pass for another.
 (def- quiet () -> i64 !io
   (bind ((c1 tc/TileCache) (_g (list i64))) (tc/cache-put (tc/cache-new 1000) 5 10 50)
     (bind ((c2 tc/TileCache) (one (list (pair i64 str)))) (tc/cache-dirty c1)
       (bind ((_c3 tc/TileCache) (again (list (pair i64 str))))
-        (tc/cache-dirty (tc/cache-hit (tc/cache-hit c2 5 50) 5 40))
+        (tc/cache-dirty (tc/cache-hit (tc/cache-hit (tc/cache-hit c2 5 50) 5 40) 5 72057594037927936))
         (bind ((_c4 tc/TileCache) (empty (list (pair i64 str)))) (tc/cache-dirty (tc/cache-drop c2 5))
           (bind ((_c5 tc/TileCache) (_g5 (list i64)) (bad (list i64)))
             (tc/cache-load 1000 (list (cons (fxmod (fx+ (car (car empty)) 1) 64) (cdr (car empty)))))
-            (fx+ (chk (null again) "an old time changes nothing") (chk
+            (fx+ (chk (null again) "an old time or one out of range changes nothing") (chk
               (and (fx= (length one) 1) (fx= (length bad) 1)) "an empty shard under a wrong number is named"))))))))
 
 ;; A saved deletion counts as a shard, even when a stale nonempty copy follows it.
@@ -233,6 +233,53 @@
     (old-ones n (fx+ k 1)
       (if (or (fx= (fxmod k 9) 0) (fx= (fxmod k 5) 0) (fx= (fxmod k 7) 0)) acc (fx+ acc 1)))))
 
+;; Time of tile k in the hardest layouts for an index by bits: one bit each, all equal, and both ends of the range.
+(def- bit-age ((mode i64) (k i64) (i i64)) -> i64
+  (case mode (0 (fxshl 1 (fxmod (fx* i 5) 56))) (1 72057594037927935)
+    (else (if (fx= (fxand k 1) 0) i (fx- 72057594037927935 i)))))
+;; Store tiles whose keys have one bit each, then 0 and the largest key. Note their times.
+(def- bit-tiles ((mode i64) (i i64) (c tc/TileCache) (m (map i64 M))) -> (values tc/TileCache (map i64 M))
+  (if (fx> i 57) (values c m)
+    (let* ((k (case i (56 0) (57 72057594037927935) (else (fxshl 1 i)))) (used (bit-age mode k i)))
+      (bind ((d tc/TileCache) (_g (list i64))) (tc/cache-put c k 1 used)
+        (bit-tiles mode (fx+ i 1) d (map-put m k (make-m 1 used 0)))))))
+;; Victims must leave in the order of the model whatever bits tell them apart, before and after half of them change.
+(def- bits ((mode i64) (cap i64) (bad i64)) -> i64
+  (cond ((fx> mode 2) bad) ((fx> cap 59) (bits (fx+ mode 1) 1 bad))
+    (t (bind ((c tc/TileCache) (m (map i64 M))) (bit-tiles mode 0 (tc/cache-new 100) (map))
+         (bind ((_c tc/TileCache) (saved (list (pair i64 str)))) (tc/cache-dirty c)
+           (bind ((d tc/TileCache) (gone (list i64)) (_b (list i64))) (tc/cache-load cap saved)
+             (let ((r (m-fit m cap)))
+               (bind ((e tc/TileCache) (late (list i64))) (tc/cache-put (half c 0) 12345 95 9)
+                 (let ((r1 (m-fit (map-put (half-m m 0) 12345 (make-m 95 9 0)) 100)))
+                   (bits mode (fx+ cap 1) (if (and (equal gone (cdr r)) (same? d (car r)) (equal late (cdr r1))
+                                                   (same? e (car r1))) bad (fx+ bad 1))))))))))))
+;; Use every third of these tiles again, pin every fourth and drop every fifth.
+(def- half ((c tc/TileCache) (i i64)) -> tc/TileCache
+  (let ((k (fxshl 1 i)))
+    (cond ((fx= i 56) c) ((fx= (fxmod i 5) 0) (half (tc/cache-drop c k) (fx+ i 1)))
+          ((fx= (fxmod i 4) 0) (half (tc/cache-pin c k 1 1) (fx+ i 1)))
+          ((fx= (fxmod i 3) 0) (half (tc/cache-hit c k (fx+ 1000 (fxxor i 21))) (fx+ i 1))) (t (half c (fx+ i 1))))))
+;; The same changes to the model.
+(def- half-m ((m (map i64 M)) (i i64)) -> (map i64 M)
+  (let* ((k (fxshl 1 i)) (old (map-get m k)) (late (fx+ 1000 (fxxor i 21))))
+    (cond ((or (fx= i 56) (null old)) m) ((fx= (fxmod i 5) 0) (half-m (map-del m k) (fx+ i 1)))
+          ((fx= (fxmod i 4) 0) (half-m (map-put m k (m-with-pins old 1)) (fx+ i 1)))
+          ((and (fx= (fxmod i 3) 0) (fx> late (m-used old))) (half-m (map-put m k (m-with-used old late)) (fx+ i 1)))
+          (t (half-m m (fx+ i 1))))))
+;; A cap of zero keeps pinned and empty tiles only, a cap of one a single byte.
+(def- tiny () -> i64 !io
+  (bind ((a tc/TileCache) (g1 (list i64))) (tc/cache-put (tc/cache-new 0) 4 1 1)
+    (bind ((b tc/TileCache) (g2 (list i64))) (tc/cache-put (tc/cache-pin a 6 9 1) 5 0 1)
+      (bind ((d tc/TileCache) (g3 (list i64))) (tc/cache-unpin b 6)
+        (bind ((e tc/TileCache) (g4 (list i64))) (tc/cache-put (tc/cache-new 1) 7 1 3)
+          (bind ((f tc/TileCache) (g5 (list i64))) (tc/cache-put e 8 1 3)
+            (bind ((g tc/TileCache) (g6 (list i64))) (tc/cache-put (tc/cache-new -4) 2 1 1)
+              (chk (and (equal g1 (list 4)) (null g2) (fx= (tc/cache-count b) 2) (equal g3 (list 6))
+                        (fx= (tc/cache-count d) 1) (null g4) (equal g5 (list 7)) (tc/cache-has? f 8)
+                        (fx= (tc/cache-bytes f) 1) (equal g6 (list 2)) (fx= (tc/cache-count g) 0))
+                "caps of zero and one"))))))))
+
 ;; Use a fixed workload in every compiler and collector mode.
 (def xa-cli-main () -> i64 !io
   (let* ((n 60000) (st (run (make-st (tc/cache-new (CAP)) (map) (map) 20261224 1 0) n)))
@@ -242,7 +289,8 @@
                        (fx+ (chk (same? (st-c st) (st-m st)) "contents and totals at the end")
                             (fx+ (chk (reload-ok? st) "a reload brings everything back") (fx+ (chk (fx= (hurt saved 77
                               3000 0) 0) "damaged shards are named and skipped")
-                                (fx+ (fx+ (fx+ (deletion) (replacements)) (fx+ (quiet) (edges)))
+                                (fx+ (fx+ (fx+ (deletion) (replacements)) (fx+ (fx+ (quiet) (edges)) (fx+ (tiny)
+                                       (chk (fx= (bits 0 1 0) 0) "keys and times that differ in any one bit"))))
                                   (chk (fx= (heaps 0 (sizes) 0) 0) "a loaded heap drains out of order"))))))))
         (print (if (fx= bad 0) (cat "[PASS] test_tile_cache (" (str n) " operations, "
           (str (tc/cache-count (st-c st))) " tiles at the end, 3000 damaged directories)") "[FAIL] test_tile_cache"))
