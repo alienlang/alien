@@ -1,0 +1,15 @@
+;;; Names and number of the results behind the C ABI. The Windows host needs only these, not the library's code.
+
+(module wml_abi_rows
+  (export group-count scalar-count abi-row)
+
+  ;; Number of row groups.
+  (def group-count () -> i64 13)
+
+  ;; Number of scalar functions.
+  (def scalar-count () -> i64 8)
+
+  ;; Format result i: the frame count n of a group, or the raw bits of a scalar.
+  (def abi-row ((i i64) (n i64) (x f64)) -> str
+    (if (fx< i (group-count)) (cat "group " (str i) " frames " (str n))
+      (cat "scalar " (str (fx- i (group-count))) " " (str (f64->bits x))))))

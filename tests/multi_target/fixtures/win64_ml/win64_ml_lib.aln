@@ -1,0 +1,26 @@
+;;; C-ABI library over the ML rows. win64_ml_cpu_parity_test.aln builds it as a Windows DLL for win64_ml_host.aln.
+
+(import ml.math_pure :as mp)
+(import wml_abi :as a)
+
+;; Kernels, training and tokenizers behind the general export wrapper, which saves the caller's registers.
+(def group ((i i64)) -> i64 !fs (a/group-run i))
+(export-c "ml_group" group ((i i64)) -> i64)
+
+;; Scalar functions take and return their value in xmm0.
+(def ex ((x f64)) -> f64 (mp/exp x))
+(def lg ((x f64)) -> f64 (mp/log x))
+(def sn ((x f64)) -> f64 (mp/sin x))
+(def th ((x f64)) -> f64 (mp/tanh x))
+(def sg ((x f64)) -> f64 (mp/sigmoid x))
+(def si ((x f64)) -> f64 (mp/silu x))
+(def er ((x f64)) -> f64 (mp/erf x))
+(def ge ((x f64)) -> f64 (mp/gelu-exact x))
+(export-c "ml_scalar0" ex ((x f64)) -> f64)
+(export-c "ml_scalar1" lg ((x f64)) -> f64)
+(export-c "ml_scalar2" sn ((x f64)) -> f64)
+(export-c "ml_scalar3" th ((x f64)) -> f64)
+(export-c "ml_scalar4" sg ((x f64)) -> f64)
+(export-c "ml_scalar5" si ((x f64)) -> f64)
+(export-c "ml_scalar6" er ((x f64)) -> f64)
+(export-c "ml_scalar7" ge ((x f64)) -> f64)

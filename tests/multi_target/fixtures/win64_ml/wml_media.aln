@@ -1,0 +1,77 @@
+;;; Speech, vision and learning-rate schedule rows of the Windows ML parity fixtures.
+
+(module wml_media
+  (import ml.trainer_core :as tc)
+  (import ml_mobile.ref_speech :as sp)
+  (import ml_mobile.ref_vision :as vi)
+  (import wml_frame :as d)
+  (export media-rows)
+
+  ;; Seeded matrix as a list of rows.
+  (def- mat ((rows i64) (cols i64) (seed i64) (scale f64)) -> (list (list f64)) (mat-loop rows cols seed scale nil))
+
+  ;; Build rows from the last one, each with its own seed.
+  (def- mat-loop ((i i64) (cols i64) (seed i64) (scale f64) (acc (list (list f64)))) -> (list (list f64))
+    (if (fx<= i 0) acc (mat-loop (fx- i 1) cols seed scale (cons (d/gen cols (fx+ (fx* seed 1000) i) scale) acc))))
+
+  ;; Frame a (status . rows) result.
+  (def- mat-row ((name str) (r (pair i64 (list (list f64))))) -> d/Frame
+    (d/row-status name (car r) (concat (reverse (cdr r)) nil)))
+
+  ;; Join rows that arrive last first.
+  (def- concat ((rows (list (list f64))) (acc (list f64))) -> (list f64)
+    (if (null rows) acc (concat (cdr rows) (append (car rows) acc))))
+
+  ;; Frame a (status . values) result.
+  (def- vec-row ((name str) (r (pair i64 (list f64)))) -> d/Frame (d/row-status name (car r) (cdr r)))
+
+  ;; Whisper front end and encoder kernels: spectrum, mel energies, convolution, LSTM, attention and scalar functions.
+  (def- speech-rows () -> (list d/Frame)
+    (let* ((st (sp/ref-stft-power (d/gen 720 201 0.5) (sp/hann400) nil 3)) (xs (d/gen 64 202 6.0))
+           (l (sp/ref-lstm (d/gen 5 203 1.0) (d/gen 4 204 1.0) (d/gen 4 205 1.0) (mat 16 9 206 0.5) (d/gen 16 207 0.5) 4)))
+      (list (d/row "hann window" (sp/hann400)) (mat-row "stft power" st)
+            (mat-row "mel log" (sp/ref-mel-log (cdr st) (d/mapf (lambda ((r (list f64))) -> (list f64) (d/mapf square r)) (mat 8 201 208 0.1))))
+            (mat-row "speech conv1d" (sp/ref-conv1d (mat 9 6 209 1.0) (mat 5 18 210 0.5) (d/gen 5 211 1.0) 6 5 3 2 1))
+            (d/row-status "lstm" (car l) (append (car (cdr l)) (cdr (cdr l))))
+            (mat-row "speech attention" (sp/ref-full-attn (mat 7 16 212 1.0) (mat 70 16 213 1.0) (mat 70 16 214 1.0) 2 2 8 0.35))
+            (vec-row "speech sigmoid" (sp/ref-sigmoid xs)) (d/row "speech exp32" (d/mapf sp/exp32 xs))
+            (d/row "speech tanh32" (d/mapf sp/tanh32 xs)) (d/row "speech erf32" (d/mapf sp/erf32 xs))
+            (d/row "speech gelu32" (d/mapf (lambda ((x f64)) -> f64 (sp/gelu32 x 0)) xs)))))
+
+  ;; Square, which turns seeded values into nonnegative filter weights.
+  (def- square ((x f64)) -> f64 (f64* x x))
+
+  ;; Seeded RGB bytes.
+  (def- rgb-bytes ((xs (list i64)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (rgb-bytes (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+  ;; Resize and normalize a 17x39 image for CLIP (8), which crops, or SigLIP (any other architecture).
+  (def- image-rows ((arch i64)) -> (list d/Frame)
+    (let ((px (vi/ref-resize arch 16 (rgb-bytes (d/ids 1989 221 256) (strbuf-new 2048)) 17 39 51)))
+      (if (null px) (error "image resize refused its input")
+        (list (d/row-bytes "image resize" px) (d/row "image normalize" (vi/ref-image-norm arch 16 px))))))
+
+  ;; Image encoder kernels: layer norm, GELU, normalization, products and pooling.
+  (def- vision-rows () -> (list d/Frame)
+    (let ((xs (d/gen 32 222 2.0)))
+      (list (vec-row "vision layernorm" (vi/ref-layernorm xs (d/gen 32 223 1.0) (d/gen 32 224 1.0) 1.0e-5))
+            (vec-row "vision gelu" (vi/ref-gelu-row xs 0)) (vec-row "vision l2 norm" (vi/ref-l2-norm xs))
+            (d/row "vision matmul" (vi/ref-matmul-f32 (mat 11 32 225 1.0) (d/gen 11 226 1.0) xs))
+            (vec-row "vision mean pool" (vi/ref-pool-mean (mat 9 32 227 1.0) 32)))))
+
+  ;; Learning rate of one schedule at the first 24 steps.
+  (def- lr-row ((name str) (cfg tc/LrScheduleCfg)) -> d/Frame (d/row (cat "schedule " name) (lr-loop cfg 23 nil)))
+
+  ;; Walk the steps from the last one.
+  (def- lr-loop ((cfg tc/LrScheduleCfg) (i i64) (acc (list f64))) -> (list f64)
+    (if (fx< i 0) acc (lr-loop cfg (fx- i 1) (cons (tc/lr-schedule-at cfg i) acc))))
+
+  ;; Trainer schedules and the seeded data order.
+  (def- trainer-rows () -> (list d/Frame)
+    (list (lr-row "cosine" (tc/lr-cfg-warmup-cosine 0.01 0.0001 5 20)) (lr-row "linear" (tc/lr-cfg-warmup-linear 0.01 0.0001 5 20))
+          (lr-row "step" (tc/lr-cfg-step-decay 0.01 7 0.3)) (lr-row "one-cycle" (tc/lr-cfg-one-cycle 0.01 20 0.3 25.0 10000.0))
+          (d/row-ints "data order" (d/i64s (tc/deterministic-perm 7 3 24)))))
+
+  ;; Every row of this module.
+  (def media-rows () -> (list d/Frame)
+    (append (speech-rows) (append (image-rows 5) (append (image-rows 8) (append (vision-rows) (trainer-rows)))))))

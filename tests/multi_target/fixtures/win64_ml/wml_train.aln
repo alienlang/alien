@@ -1,0 +1,119 @@
+;;; Automatic differentiation, optimizer, sampling and mixed-precision rows of the Windows ML parity fixtures.
+
+(module wml_train
+  (import ml.tensor :as ten)
+  (import ml.ops :as ops)
+  (import ml.nn :as nn)
+  (import ml.autograd :as ag)
+  (import ml.optim :as opt)
+  (import ml.mixed_precision :as mp)
+  (import ml.lora :as lora)
+  (import ml.sampling :as sm)
+  (import ml_mobile.ref_sample :as rs)
+  (import wml_frame :as d)
+  (export mlp-train gpt-train gpt-state train-rows)
+
+  ;; Report every leaf of a parameter, gradient or moment tree under one name.
+  (def- tree-row ((name str) (tree any)) -> d/Frame
+    (d/row-bytes name (leaf-bytes (ag/tree-leaves tree) "")))
+
+  ;; Join the stored values of all leaves.
+  (def- leaf-bytes ((ls (list ten/Tensor)) (acc str)) -> str
+    (if (null ls) acc (leaf-bytes (cdr ls) (cat acc (d/tensor-bytes (car ls))))))
+
+  ;; Replace every lazy leaf by its evaluated tensor, so later steps start from stored bits.
+  (def- settle ((tree any)) -> any (ag/tree-map (lambda ((x ten/Tensor)) -> any (ops/ml-eval-pure x)) tree))
+
+  ;; Two dense layers with a tanh between them and a mean squared error.
+  (def- mlp-loss ((x ten/Tensor) (y ten/Tensor) (p any)) -> ten/Tensor
+    (let* ((h (ops/t-tanh (ops/t-linear x (map-get p "w1") (map-get p "b1"))))
+           (e (ops/t-sub (ops/t-linear h (map-get p "w2") nil) y)))
+      (ops/t-mean (ops/t-mean (ops/t-mul e e) 1 nil) 0 nil)))
+
+  ;; Momentum SGD steps, reporting loss, gradients and updated weights of each.
+  (def- mlp-steps ((n i64) (x ten/Tensor) (y ten/Tensor) (p any) (st opt/SgdState) (acc (list d/Frame))) -> (list d/Frame)
+    (if (fx<= n 0) (reverse acc)
+      (let* ((r (ag/value-and-grad (lambda ((q any)) -> ten/Tensor (mlp-loss x y q)) p))
+             (u (opt/sgd-step p (cdr r) st 0.1 0.9 0.01)) (p1 (settle (car u))))
+        (mlp-steps (fx- n 1) x y p1 (cdr u)
+          (cons (tree-row "sgd weights" p1) (cons (tree-row "sgd gradients" (cdr r)) (cons (d/row-t "sgd loss" (car r)) acc)))))))
+
+  ;; Train a small regression network with SGD.
+  (def mlp-train ((n i64)) -> (list d/Frame)
+    (let ((p (map "w1" (d/f32t (list 11 7) 1 0.5) "b1" (d/f32t (list 11) 2 0.25) "w2" (d/f32t (list 3 11) 3 0.5))))
+      (mlp-steps n (d/f32t (list 9 7) 4 1.0) (d/f32t (list 9 3) 5 1.0) p (opt/sgd-init p) nil)))
+
+  ;; Vocabulary 29, width 16, two heads, one block of RoPE attention and SwiGLU, with RMSNorm.
+  (def- gpt-cfg () -> nn/MiniGptCfg (nn/make-minigptcfg 29 16 2 1 24 12 10000.0 1.0e-6))
+
+  ;; Token batch shifted by one position for the targets.
+  (def- tokens ((seed i64)) -> ten/Tensor (ten/tensor-from-i32-list (list 2 7) (d/ids 14 seed 29)))
+
+  ;; Clipped AdamW steps on the transformer. Returns (rows . (parameters . optimizer state)).
+  (def- gpt-steps ((n i64) (i i64) (p any) (st opt/AdamState) (acc (list d/Frame))) -> (pair (list d/Frame) (pair any opt/AdamState))
+    (if (fx>= i n) (cons (reverse acc) (cons p st))
+      (let* ((r (ag/value-and-grad (lambda ((q any)) -> ten/Tensor (nn/minigpt-loss (gpt-cfg) q (tokens 6) (tokens 7) -1)) p))
+             (c (opt/clip-grad-norm (cdr r) 1.0)) (lr (opt/cosine-warmup-lr (fx+ i 1) 2 8 0.01 0.001))
+             (u (opt/adamw-step p (settle (car c)) st lr 0.9 0.999 1.0e-8 0.01)) (p1 (settle (car u))))
+        (gpt-steps n (fx+ i 1) p1 (cdr u)
+          (cons (tree-row "adamw weights" p1)
+            (cons (d/row "learning rate" (list lr))
+              (cons (d/row-t "gradient norm" (cdr c)) (cons (d/row-t "transformer loss" (car r)) acc))))))))
+
+  ;; Train the transformer from its seeded normal initialization.
+  (def- gpt-run ((n i64)) -> (pair (list d/Frame) (pair any opt/AdamState))
+    (let ((p (settle (nn/init-minigpt (gpt-cfg) (cons 1234 5678)))))
+      (gpt-steps n 0 p (opt/adamw-init p) (list (tree-row "initial weights" p)))))
+
+  ;; Rows of n transformer steps, with the first and second moments at the end.
+  (def gpt-train ((n i64)) -> (list d/Frame)
+    (let* ((r (gpt-run n)) (st (cdr (cdr r))))
+      (append (car r) (list (tree-row "adamw first moments" (opt/adamstate-m st)) (tree-row "adamw second moments" (opt/adamstate-v st))))))
+
+  ;; Parameters and optimizer state after n steps, for the checkpoint test.
+  (def gpt-state ((n i64)) -> (pair any opt/AdamState) (cdr (gpt-run n)))
+
+  ;; One bf16 step with loss scaling, unscaling and a full-precision master update.
+  (def- mixed-rows () -> (list d/Frame)
+    (let* ((cfg (gpt-cfg)) (p (settle (nn/init-minigpt cfg (cons 99 7)))) (sc (mp/grad-scaler-init 1024.0))
+           (r (ag/value-and-grad
+                (lambda ((q any)) -> ten/Tensor
+                  (mp/grad-scaler-scale-loss sc (mp/autocast-minigpt-loss (mp/make-bf16-policy) cfg q (tokens 8) (tokens 9) -1))) p))
+           (g (settle (mp/grad-scaler-unscale-grads sc (cdr r))))
+           (u (mp/mp-adamw-step p g (opt/adamw-init p) 0.01 0.9 0.999 1.0e-8 0.0)))
+      (list (d/row-t "bf16 scaled loss" (car r)) (tree-row "bf16 unscaled gradients" g) (tree-row "bf16 master weights" (car u)))))
+
+  ;; Low-rank adapters: initialize, differentiate through them and merge.
+  (def- lora-rows () -> (list d/Frame)
+    (let* ((base (map "w" (d/f32t (list 8 6) 21 1.0))) (cfg (lora/make-loraconfig 2 4.0 (list "w")))
+           (a (settle (lora/lora-init-adapters base cfg 5))) (x (d/f32t (list 3 6) 22 1.0))
+           (r (ag/value-and-grad
+                (lambda ((q any)) -> ten/Tensor
+                  (let ((y (ops/t-linear x (map-get (lora/lora-apply-params base q cfg) "w") nil)))
+                    (ops/t-sum (ops/t-sum (ops/t-mul y y) 1 nil) 0 nil))) a))
+           (u (opt/sgd-step a (cdr r) (opt/sgd-init a) 0.01 0.0 0.0)))
+      (list (tree-row "lora adapters" a) (d/row-t "lora loss" (car r)) (tree-row "lora gradients" (cdr r))
+            (tree-row "lora merged" (lora/lora-merge-into-base base (car u) cfg)))))
+
+  ;; Draw n tokens at successive steps.
+  (def- draws ((logits (list f64)) (cfg sm/SamplingConfig) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) (reverse acc)
+      (let ((r (sm/sample-token logits cfg (map 3 2) nil 1 i)))
+        (draws logits cfg (fx+ i 1) n (cons (if (eq (car r) 'ok) (cdr r) (error (str (cdr r)))) acc)))))
+
+  ;; Draw n tokens with the mobile sampler.
+  (def- mobile-draws ((logits (list f64)) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) (reverse acc)
+      (let ((r (rs/sample-step logits nil (list 3 5) 0.8 20 0.95 0.01 1.1 7 9 i 0)))
+        (mobile-draws logits (fx+ i 1) n (cons (if (fx= (car r) 0) (cdr r) (error (cat "mobile sampler status " (str (car r))))) acc)))))
+
+  ;; Counter-based random numbers, the filtered distribution and seeded token draws.
+  (def- sample-rows () -> (list d/Frame)
+    (let ((logits (d/gen 97 31 6.0)) (cfg (sm/make-samplingconfig 0.8 30 0.95 0.01 1.1 0.1 0.2 42 (list 0) nil)))
+      (list (d/row "philox" (list (sm/philox-uniform-draw 1 2 3) (sm/philox-uniform-draw 42 0 1000000) (rs/philox-u64-uniform 1 2 3 4)))
+            (d/row-ints "sampled tokens" (draws logits cfg 0 32 nil))
+            (d/row-ints "mobile sampled tokens" (mobile-draws logits 0 32 nil)))))
+
+  ;; Every row of this module.
+  (def train-rows () -> (list d/Frame)
+    (append (mlp-train 4) (append (gpt-train 4) (append (mixed-rows) (append (lora-rows) (sample-rows)))))))

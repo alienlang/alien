@@ -1,0 +1,32 @@
+;;; Program of win64_ml_cpu_parity_test.aln, built for Linux and for Windows. The first argument selects what it computes and
+;;; the second names the frame file of the modes that write one. All files are in the working directory.
+
+(import wml_abi :as a)
+(import wml_files :as f)
+(import wml_frame :as d)
+(import wml_kernels :as k)
+(import wml_media :as md)
+(import wml_text :as tx)
+(import wml_train :as tr)
+
+;; Print rows.
+(def show ((xs (list str))) -> i64 !io
+  (if (null xs) 0 (progn (print (car xs)) (show (cdr xs)))))
+
+;; Report the number of frames, or fail when some are wrong or there are none.
+(def saved ((n i64)) -> i64 !io
+  (progn (print (if (fx< n 0) (cat (str (fx- 0 n)) " wrong results") (cat (str n) " results"))) (if (fx> n 0) 0 1)))
+
+;; Run one mode.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cli-args)) (m (if (null args) "" (car args))) (out (if (fx= (length args) 2) (nth 1 args) "")))
+    (cond ((equal m "kernels") (saved (d/save out (k/kernel-rows))))
+          ((equal m "train") (saved (d/save out (tr/train-rows))))
+          ((equal m "media") (saved (d/save out (md/media-rows))))
+          ((equal m "text") (saved (d/save out (tx/text-rows))))
+          ((equal m "read") (saved (d/save out (f/read-files))))
+          ((equal m "abi") (show (append (a/abi-rows 0 nil) (list "registers preserved"))))
+          ((equal m "write") (f/write-files))
+          ((equal m "paths") (show (f/path-rows)))
+          ((equal m "pack") (show (list (f/pack-row))))
+          (t (progn (print "usage: kernels|train|media|text|read FILE, or abi|write|paths|pack") 2)))))

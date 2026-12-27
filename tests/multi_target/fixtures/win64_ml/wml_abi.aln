@@ -1,0 +1,29 @@
+;;; Row groups of the Windows ML parity fixtures behind one integer, for callers that enter through the C ABI.
+
+(module wml_abi
+  (import ml.math_pure :as mp)
+  (import wml_abi_rows :as r)
+  (import wml_frame :as d)
+  (import wml_kernels :as k)
+  (import wml_media :as md)
+  (import wml_text :as tx)
+  (import wml_train :as tr)
+  (export group-run scalar abi-rows)
+
+  ;; Compute group i and write its frames to group<i>.frames in the working directory. Returns what `save` returns.
+  (def group-run ((i i64)) -> i64 !fs
+    (d/save (cat "group" (str i) ".frames")
+      (case i (0 (k/math-rows)) (1 (k/matrix-rows)) (2 (k/conv-rows)) (3 (k/norm-rows)) (4 (k/attention-rows))
+              (5 (k/misc-rows)) (6 (k/half-rows)) (7 (k/int8-rows)) (8 (k/ggml-rows)) (9 (tr/mlp-train 2)) (10 (tr/gpt-train 1))
+              (11 (md/media-rows)) (else (tx/text-rows)))))
+
+  ;; Apply scalar function i, as its C export does.
+  (def scalar ((i i64) (x f64)) -> f64
+    (case i (0 (mp/exp x)) (1 (mp/log x)) (2 (mp/sin x)) (3 (mp/tanh x)) (4 (mp/sigmoid x)) (5 (mp/silu x))
+            (6 (mp/erf x)) (else (mp/gelu-exact x))))
+
+  ;; Results of every group and scalar function, computed directly.
+  (def abi-rows ((i i64) (acc (list str))) -> (list str) !fs
+    (cond ((fx>= i (fx+ (r/group-count) (r/scalar-count))) (reverse acc))
+          ((fx< i (r/group-count)) (abi-rows (fx+ i 1) (cons (r/abi-row i (group-run i) 0.0) acc)))
+          (t (abi-rows (fx+ i 1) (cons (r/abi-row i 0 (scalar (fx- i (r/group-count)) 0.7)) acc))))))

@@ -1,0 +1,267 @@
+;;; CPU math, tensor and quantization rows of the Windows ML parity fixtures.
+
+(module wml_kernels
+  (import ml.num :as num)
+  (import ml.math_pure :as mp)
+  (import ml.bin_codec :as bc)
+  (import ml.tensor :as ten)
+  (import ml.ops :as ops)
+  (import ml.quant_ptq :as ptq)
+  (import ml_mobile.kernels_q8 :as q8)
+  (import ml_mobile.ref_numerics :as rn)
+  (import ml_mobile.ref_layout :as layout)
+  (import ml_mobile.safetensors_stream :as sts)
+  (import wml_frame :as d)
+  (export math-rows stored-rows matrix-rows conv-rows norm-rows attention-rows misc-rows
+          half-rows int8-rows ggml-rows kernel-rows f32-bytes)
+
+  ;; Apply a scalar function to seeded inputs and the edge values.
+  (def- scalar-row ((name str) (f (fn (f64) f64)) (xs (list f64))) -> d/Frame
+    (d/row name (d/mapf f xs)))
+
+  ;; Apply a vector kernel at one length. Lengths around 16 and 256 cover the scalar, wide and chunked paths.
+  (def- unary-row ((op i64) (n i64)) -> (list d/Frame)
+    (let ((xs (if (fx= op 1) (d/mapf (lambda ((x f64)) -> f64 (f64+ 0.001 (num/f64-abs x))) (d/gen n (fx+ op n) 40.0))
+                (d/gen n (fx+ op n) 40.0))))
+      (list (d/row-f32 (cat "unary-f32v op" (str op)) (mp/unary-f32v-into op (d/f32v xs) n (f32-vec-make n 0.0)))
+            (d/row (cat "unary-f64v op" (str op)) (d/f64s (mp/unary-f64v-into op (d/f64v xs) n (f64-vec-make n 0.0)))))))
+
+  ;; Run every vector kernel at every length.
+  (def- unary-rows ((op i64) (ns (list i64)) (acc (list d/Frame))) -> (list d/Frame)
+    (cond ((fx> op 6) acc)
+          ((null ns) (unary-rows (fx+ op 1) (list 1 7 16 33 300) acc))
+          (t (unary-rows op (cdr ns) (append (reverse (unary-row op (car ns))) acc)))))
+
+  ;; Softmax over one row, on both sides of its 64-element vector threshold.
+  (def- softmax-row ((n i64)) -> d/Frame
+    (let* ((xs (d/gen n n 6.0)) (v (d/f32v xs)))
+      (d/row-f32 "softmax-f32v" (mp/softmax-row-f32v v 0 (max-of xs -1.0e300) n (f32-vec-make n 0.0)))))
+
+  ;; Largest of m and the finite values xs.
+  (def- max-of ((xs (list f64)) (m f64)) -> f64
+    (if (null xs) m (max-of (cdr xs) (if (f64> (car xs) m) (car xs) m))))
+
+  ;; Infinities and NaN through the scalar functions that define a result for them.
+  (def- special-row ((name str) (f (fn (f64) f64))) -> d/Frame
+    (d/row (cat name " special") (d/mapf f (list (f64/ 1.0 0.0) (f64/ -1.0 0.0) (f64/ 0.0 0.0)))))
+
+  ;; Transcendental functions, scalar and vectorized.
+  (def math-rows () -> (list d/Frame)
+    (let* ((xs (append (d/edge-values) (d/gen 200 3 20.0)))
+           (small (append (list 0.0 -0.0 1.0 -1.0 5e-324 1.0e15) (d/gen 200 4 30.0)))
+           (pos (d/mapf (lambda ((x f64)) -> f64 (f64+ 1.0e-6 (num/f64-abs x))) xs)))
+      (append
+        (list (scalar-row "exp" mp/exp xs) (scalar-row "exp2" mp/exp2 xs) (scalar-row "log" mp/log pos)
+              (scalar-row "log2" mp/log2 pos) (scalar-row "sin" mp/sin small) (scalar-row "cos" mp/cos small)
+              (scalar-row "tanh" mp/tanh xs) (scalar-row "rsqrt" mp/rsqrt pos) (scalar-row "sigmoid" mp/sigmoid xs)
+              (scalar-row "silu" mp/silu xs) (scalar-row "erf" mp/erf xs) (scalar-row "gelu-tanh" mp/gelu-tanh xs)
+              (scalar-row "gelu-exact" mp/gelu-exact xs)
+              (scalar-row "pow" (lambda ((x f64)) -> f64 (mp/pow x 1.7)) pos)
+              (scalar-row "floor" num/f64-floor small) (scalar-row "f32-round" num/f32-round xs)
+              (special-row "exp" mp/exp) (special-row "log" mp/log) (special-row "tanh" mp/tanh) (special-row "sigmoid" mp/sigmoid)
+              (special-row "silu" mp/silu) (special-row "erf" mp/erf) (special-row "gelu-exact" mp/gelu-exact) (special-row "sin" mp/sin)
+              (softmax-row 1) (softmax-row 63) (softmax-row 64) (softmax-row 301))
+        (reverse (unary-rows 0 (list 1 7 16 33 300) nil)))))
+
+  ;; An f32 tensor that stores exactly these binary32 patterns.
+  (def- bits-tensor ((words (list i64))) -> ten/Tensor
+    (let ((n (length words)))
+      (ten/make-tensor 1 (car words) 'f32 (list n) (list 1) 0 (list 'pure-buf (bytes-to-f32-vec (word-bytes words "") 0 n)) nil)))
+
+  ;; Little-endian bytes of 32-bit words.
+  (def- word-bytes ((ws (list i64)) (acc str)) -> str (if (null ws) acc (word-bytes (cdr ws) (cat acc (bytes-u32 (car ws))))))
+
+  ;; Frame a tensor of these patterns, which is wrong when a pattern changes on its way into the frame.
+  (def- bits-row ((name str) (words (list i64))) -> d/Frame
+    (let ((x (d/row-t name (bits-tensor words)))) (d/verdict x (equal (d/frame-data x) (cat "s" (word-bytes words ""))))))
+
+  ;; The frames themselves: a signaling NaN (0x7f800001) and the quiet one that an x64 conversion makes of it (0x7fc00001)
+  ;; must give different bytes, also through a view. Otherwise equal frames would prove less than equal bits.
+  (def stored-rows () -> (list d/Frame)
+    (let* ((s (bits-row "signaling NaN" (list 2139095041 1065353216))) (q (bits-row "quiet NaN" (list 2143289345 1065353216)))
+           (view (d/row-t "NaN view" (ten/t-slice (bits-tensor (list 2143289345 2139095041 4286578689)) 0 1 3))))
+      (list (d/verdict s (not (equal (d/frame-data s) (d/frame-data q)))) q
+            (d/verdict view (equal (d/frame-data view) (cat "s" (word-bytes (list 2139095041 4286578689) "")))))))
+
+  ;; Dense products in all float types, with shapes on both sides of the vector kernel's limits.
+  (def matrix-rows () -> (list d/Frame)
+    (let* ((a (d/f32t (list 17 19) 1 2.0)) (b (d/f32t (list 19 23) 2 2.0)) (w (d/f32t (list 5 19) 3 1.0)))
+      (list (d/row-t "matmul small" (ops/t-matmul (d/f32t (list 2 3) 4 1.0) (d/f32t (list 3 2) 5 1.0)))
+            (d/row-t "matmul f32" (ops/t-matmul a b))
+            (d/row-t "matmul f64" (ops/t-matmul (d/f64t (list 17 19) 1 2.0) (d/f64t (list 19 23) 2 2.0)))
+            (d/row-t "matmul f16" (ops/t-matmul (ops/t-cast a 'f16) (ops/t-cast b 'f16)))
+            (d/row-t "matmul bf16" (ops/t-matmul (ops/t-cast a 'bf16) (ops/t-cast b 'bf16)))
+            (d/row-t "matmul transposed" (ops/t-matmul (ten/t-transpose b 0 1) (ten/t-transpose a 0 1)))
+            (d/row-t "bmm f32" (ops/t-bmm (d/f32t (list 3 16 18) 6 1.0) (d/f32t (list 3 18 21) 7 1.0)))
+            (d/row-t "bmm f64" (ops/t-bmm (d/f64t (list 2 5 6) 6 1.0) (d/f64t (list 2 6 9) 7 1.0)))
+            (d/row-t "linear with bias" (ops/t-linear a w (d/f32t (list 5) 8 1.0))))))
+
+  ;; Convolutions: depthwise, stride, padding, bias, transposed, and an f16 accumulator.
+  (def conv-rows () -> (list d/Frame)
+    (let ((x (d/f32t (list 2 4 7 9) 11 1.0)) (w (d/f32t (list 6 4 3 3) 12 0.5)) (b (d/f32t (list 6) 13 1.0)))
+      (list (d/row-t "conv1d" (ops/t-conv1d (d/f32t (list 2 4 17) 14 1.0) (d/f32t (list 6 4 3) 15 1.0) b 1 1 1))
+            (d/row-t "conv1d stride" (ops/t-conv1d (d/f32t (list 2 4 17) 14 1.0) (d/f32t (list 6 4 3) 15 1.0) nil 2 1 1))
+            (d/row-t "conv1d depthwise" (ops/t-conv1d (d/f32t (list 2 4 17) 14 1.0) (d/f32t (list 4 1 3) 15 1.0) nil 1 1 4))
+            (d/row-t "conv2d" (ops/t-conv2d x w b 1 1 1 1))
+            (d/row-t "conv2d patches" (ops/t-conv2d (d/f32t (list 2 4 6 9) 18 1.0) w b 3 3 0 0))
+            (d/row-t "conv2d f16" (ops/t-conv2d (ops/t-cast x 'f16) (ops/t-cast w 'f16) nil 1 1 0 0))
+            (d/row-t "conv-transpose2d" (ops/t-conv-transpose2d (d/f32t (list 1 3 5 6) 16 1.0) (d/f32t (list 3 2 3 3) 17 1.0) nil 1 1)))))
+
+  ;; Normalization and activations over a batch whose last axis is not a multiple of any vector width.
+  (def norm-rows () -> (list d/Frame)
+    (let ((x (d/f32t (list 3 5 37) 21 4.0)) (w (d/f32t (list 37) 22 1.0)) (b (d/f32t (list 37) 23 1.0)))
+      (list (d/row-t "softmax" (ops/t-softmax x -1)) (d/row-t "softmax axis 1" (ops/t-softmax x 1))
+            (d/row-t "softmax f16" (ops/t-softmax (ops/t-cast x 'f16) -1))
+            (d/row-t "log-softmax" (ops/t-log-softmax x -1)) (d/row-t "rmsnorm" (ops/t-rmsnorm x w 1.0e-6))
+            (d/row-t "rmsnorm bf16" (ops/t-rmsnorm (ops/t-cast x 'bf16) (ops/t-cast w 'bf16) 1.0e-6))
+            (d/row-t "layernorm" (ops/t-layernorm x w b 1.0e-5)) (d/row-t "layer-norm fused" (ops/t-layer-norm x w b 1.0e-5))
+            (d/row-t "layer-norm backward" (ops/t-layer-norm-bwd (d/f32t (list 3 5 37) 24 1.0) x w 1.0e-5 t))
+            (d/row-t "gelu" (ops/t-gelu x)) (d/row-t "gelu-tanh" (ops/t-gelu-tanh x)) (d/row-t "silu" (ops/t-silu x))
+            (d/row-t "swiglu" (ops/t-swiglu x (d/f32t (list 3 5 37) 25 1.0)))
+            (d/row-t "tanh" (ops/t-tanh x)) (d/row-t "sigmoid" (ops/t-sigmoid x)) (d/row-t "exp" (ops/t-exp x)))))
+
+  ;; Rotary embeddings, every attention entry point, and an additive bias with a masked position.
+  (def attention-rows () -> (list d/Frame)
+    (let* ((q (d/f32t (list 2 3 9 16) 31 1.0)) (k (d/f32t (list 2 3 9 16) 32 1.0)) (v (d/f32t (list 2 3 9 16) 33 1.0))
+           (kv (ops/t-rope-pair-offset q k 10000.0 5))
+           (bias (ops/t-tril-mask 9 'f32)))
+      (list (d/row-t "rope" (ops/t-rope q 10000.0)) (d/row-t "rope offset" (ops/t-rope-offset q 500000.0 1021))
+            (d/row-t "rope pair q" (car kv)) (d/row-t "rope pair k" (cdr kv))
+            (d/row-t "rope interleaved" (ops/t-rope-interleaved q (ops/t-cos (d/f32t (list 9 8) 34 3.0)) (ops/t-sin (d/f32t (list 9 8) 34 3.0))))
+            (d/row-t "causal sdpa" (ops/t-causal-sdpa q k v))
+            (d/row-t "causal sdpa f16" (ops/t-causal-sdpa (ops/t-cast q 'f16) (ops/t-cast k 'f16) (ops/t-cast v 'f16)))
+            (d/row-t "sdpa" (ops/t-sdpa q k v nil nil)) (d/row-t "sdpa bias" (ops/t-sdpa q k v bias t))
+            (d/row-t "decode attention" (ops/t-decode-attention (d/f32t (list 2 3 1 16) 35 1.0) k v 0.25)))))
+
+  ;; Losses, embeddings, recommendation kernels, sorting, reductions, casts and the f64 inverse Fourier transform.
+  (def misc-rows () -> (list d/Frame)
+    (let* ((x (d/f32t (list 6 11) 41 3.0)) (y (d/f32t (list 11) 42 3.0))
+           (table (d/f32t (list 13 9) 43 1.0)) (vals (ten/tensor-from-i32-list (list 10) (d/ids 10 44 13)))
+           (offs (ten/tensor-from-i32-list (list 5) (list 0 3 3 7 10))))
+      (list (d/row-t "cross-entropy" (ops/t-cross-entropy x (ten/tensor-from-i32-list (list 6) (list 3 0 10 -100 7 1)) -100))
+            (d/row-t "embedding" (ops/t-embedding table (ten/tensor-from-i32-list (list 2 3) (d/ids 6 45 13))))
+            (d/row-t "embedding-bag" (ops/t-embedding-bag table vals offs nil 'mean))
+            (d/row-t "embedding-bag weighted" (ops/t-embedding-bag table vals offs (d/f32t (list 10) 46 1.0) 'sum))
+            (d/row-t "embedding-bag backward" (ops/t-embedding-bag-bwd (d/f32t (list 4 9) 47 1.0) vals offs nil 13 'sum))
+            (d/row-t "scatter-add" (ops/t-scatter-add 13 vals (d/f32t (list 10 9) 48 1.0)))
+            (d/row-t "dot-interact" (ops/t-dot-interact (d/f32t (list 3 8) 49 1.0) (d/f32t (list 3 5 8) 50 1.0)))
+            (d/row-t "jagged" (ops/t-jagged-to-padded (d/f32t (list 10 4) 51 1.0) offs 4 -1.0))
+            (d/row-t "argsort" (ops/t-argsort x -1 t))
+            (d/row-t "bucketize" (ops/t-bucketize x (ten/tensor-from-f32-list (list 4) (list -2.0 -0.5 0.0 1.5)) t))
+            (d/row-t "sum" (ops/t-sum x 0 nil)) (d/row-t "mean" (ops/t-mean x 1 t)) (d/row-t "max" (ops/t-reduce-max x 1 nil))
+            (d/row-t "div broadcast" (ops/t-div x y)) (d/row-t "pow broadcast" (ops/t-pow (ops/t-abs x) y))
+            (d/row-t "where" (ops/t-where (ops/t-gt x y) (ops/t-sub x y) (ops/t-mul x y)))
+            (d/row-t "cast i32" (ops/t-cast (ops/t-mul x x) 'i32))
+            (d/row-t "istft" (ops/t-istft (d/f64t (list 6 9) 52 1.0) (d/f64t (list 6 9) 53 1.0) (d/f64t (list 16) 54 1.0) 16 4 t 20)))))
+
+  ;; Narrow each edge value and seeded value to both half types and widen it back.
+  (def- narrow-rows ((name str) (to (fn (f64) i64)) (from (fn (i64) f64))) -> (list d/Frame)
+    (let ((bits (d/mapf to (append (d/edge-values) (append (d/gen 200 61 2.0e-5) (d/gen 200 62 70000.0))))))
+      (list (d/row-ints (cat name " narrow") bits) (d/row (cat name " widen") (d/mapf from bits)))))
+
+  ;; Widen every 16-bit pattern and list those that do not survive the round trip, as (failures . values). inf is the pattern
+  ;; of infinity. Larger magnitudes are NaNs: each must stay a NaN and return as the one with only the top fraction bit.
+  (def- widen-loop ((i i64) (inf i64) (nan i64) (to (fn (f64) i64)) (from (fn (i64) f64)) (bad (list i64)) (acc (list f64)))
+      -> (pair (list i64) (list f64))
+    (if (fx>= i 65536) (cons bad acc)
+      (let* ((x (from i)) (m (fxand i 32767)) (kept (fx= (to x) (if (fx> m inf) nan i)))
+             (class (if (fx< m inf) (num/f64-finite-p x) (and (not (num/f64-finite-p x)) (eq (fx= m inf) (f64= x x))))))
+        (widen-loop (fx+ i 1) inf nan to from (if (and kept class) bad (cons i bad)) (cons x acc)))))
+
+  ;; Infinities, then NaNs: quiet, quiet with a payload, negative, and signaling with the lowest and the highest payload.
+  (def- special-values () -> (list f64)
+    (d/mapf bits->f64 (list 9218868437227405312 18442240474082181120 9221120237041090560 9221120237041090561 18444492273895866368
+                            9218868437227405313 9221120237041090559)))
+
+  ;; Round-trip one half type exhaustively, and narrow the special values.
+  (def- half-type ((name str) (to (fn (f64) i64)) (from (fn (i64) f64)) (inf i64) (nan i64)) -> (list d/Frame)
+    (let* ((r (widen-loop 0 inf nan to from nil nil)) (bits (d/mapf to (special-values))))
+      (append (narrow-rows name to from)
+        (list (d/row (cat name " widen all") (cdr r)) (d/verdict (d/row-ints (cat name " round-trip failures") (car r)) (null (car r)))
+              (d/verdict (d/row-ints (cat name " narrow special") bits) (equal bits (list inf (fx+ inf 32768) nan nan nan nan nan)))))))
+
+  ;; Exhaustive f16 and bf16 conversion, plus tensor casts through both types.
+  (def half-rows () -> (list d/Frame)
+    (let ((x (ten/tensor-from-f32-list (list 200) (d/gen 200 63 3.0))))
+      (append (half-type "f16" bc/f16-to-bits bc/bits-to-f16 31744 32256)
+        (append (half-type "bf16" bc/bf16-to-bits bc/bits-to-bf16 32640 32704)
+          (list (d/row-t "cast f16" (ops/t-cast x 'f16)) (d/row-t "cast bf16" (ops/t-cast x 'bf16)))))))
+
+  ;; Unwrap an (ok . value) result.
+  (def- ok ((r (pair sym any))) -> any (if (eq (car r) 'ok) (cdr r) (error (str (cdr r)))))
+
+  ;; Report the scores of one approximation against its reference.
+  (def- metric-row ((name str) (ref f64-vec) (approx f64-vec)) -> d/Frame
+    (let ((m (ok (ptq/eval-quant-metrics ref approx))))
+      (d/row name (list (ptq/quantmetrics-sqnr-db m) (ptq/quantmetrics-cosine-sim m) (ptq/quantmetrics-max-abs-err m)
+                        (ptq/quantmetrics-mean-abs-err m) (ptq/quantmetrics-rmse m)))))
+
+  ;; Post-training INT8 weights and activations: calibrate, quantize, dequantize, multiply and score.
+  (def int8-rows () -> (list d/Frame)
+    (let* ((w (d/f64v (d/gen 247 71 1.5))) (a (d/f64v (d/gen 95 72 3.0))) (bias (d/f64v (d/gen 13 73 1.0)))
+           (qw (ok (ptq/quantize-weight-absmax w 13 19))) (qm (ok (ptq/quantize-weight-mse w 13 19 (ptq/make-msecalibcfg 0.4 24 6))))
+           (qa (ok (ptq/quantize-act-dynamic a 5 19)))
+           (qs (ok (ptq/quantize-act-static a 5 19 (ok (ptq/calibrate-act-static-absmax a)))))
+           (ref (ok (ptq/matmul-f64-ref a w bias 5 13 19))) (y (ok (ptq/matmul-w8a8-ref qa qw bias))))
+      (list (d/row-ints "int8 weights" (d/i64s (ptq/quantweightpc-qdata qw)))
+            (d/row "int8 scales" (d/f64s (ptq/quantweightpc-scales qw)))
+            (d/row "int8 mse scales" (d/f64s (ptq/quantweightpc-scales qm)))
+            (d/row "int8 dequantized" (d/f64s (ptq/dequantize-weight-pc qm)))
+            (d/row "int8 activations" (d/f64s (ptq/dequantize-act qa)))
+            (d/row "matmul f64 reference" (d/f64s ref))
+            (d/row "matmul w8a16" (d/f64s (ok (ptq/matmul-w8a16-ref a qm bias 5))))
+            (d/row "matmul w8a8 dynamic" (d/f64s y))
+            (d/row "matmul w8a8 static" (d/f64s (ok (ptq/matmul-w8a8-ref qs qm bias))))
+            (metric-row "w8a8 metrics" ref y))))
+
+  ;; Little-endian binary32 bytes of a list.
+  (def f32-bytes ((xs (list f64))) -> str (bc/u8-vec-to-bytes (bc/pack-f32-vec-le (d/f32v xs))))
+
+  ;; Byte string of a byte list.
+  (def- pack ((xs (list i64)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (pack (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+  ;; Finite binary16 scale 2^-5 in front of n seeded payload bytes.
+  (def- block ((n i64) (seed i64)) -> (list i64) (cons 0 (cons 40 (d/ids n seed 256))))
+
+  ;; Concatenate nb weight blocks with n payload bytes each.
+  (def- blocks ((nb i64) (n i64) (seed i64)) -> (list i64)
+    (if (fx<= nb 0) nil (append (block n seed) (blocks (fx- nb 1) n (fx+ seed 1)))))
+
+  ;; Q6_K keeps its scale last, so rotate the block that `block` builds.
+  (def- blocks-q6 ((nb i64) (seed i64)) -> (list i64)
+    (if (fx<= nb 0) nil (append (append (d/ids 208 seed 256) (list 0 40)) (blocks-q6 (fx- nb 1) (fx+ seed 1)))))
+
+  ;; Bytes and round-trip verdict of one packed weight layout.
+  (def- layout-row ((name str) (raw str) (p (pair str str)) (back str)) -> d/Frame
+    (d/verdict (d/row-bytes name (cat (car p) (cdr p))) (equal raw back)))
+
+  ;; The ggml block formats: q8_0 quantization and products, and q4_0, q4_K and q6_K products and layouts.
+  (def ggml-rows () -> (list d/Frame)
+    (let* ((wq (sts/q8-0-quantize (f32-bytes (d/gen 960 81 1.0)) 96 10)) (wv (u8-vec-from-list (d/bytes-of wq 0 nil)))
+           (act (cdr (rn/quant-a8-32 (d/gen 96 82 2.0)))) (av (u8-vec-from-list act))
+           (act8 (cdr (rn/quant-a8-256 (d/gen 768 83 2.0))))
+           (q4 (blocks 3 16 84)) (q4k (blocks 3 142 85)) (q6k (blocks-q6 3 86))
+           (r4 (pack (blocks 24 16 87) (strbuf-new 512))) (r8 (sts/q8-0-quantize (f32-bytes (d/gen 768 88 1.0)) 96 8))
+           (rk (pack q4k (strbuf-new 512))) (r6 (pack q6k (strbuf-new 700)))
+           (l14 (layout/pack-layout1-q4-0 r4 8 3)) (l24 (layout/pack-layout2-q4-0 r4 8 3))
+           (l18 (layout/pack-layout1-q8-0 r8 8 3)) (l28 (layout/pack-layout2-q8-0 r8 8 3))
+           (l3 (layout/pack-layout3-q4-k rk 3 1)) (l6 (layout/pack-layout3-q6-k r6 3 1)))
+      (list (d/row-bytes "q8_0 blocks" wq) (d/row-ints "a8_32 blocks" act) (d/row-ints "a8_256 blocks" act8)
+            (d/row-f32 "q8_0 gemv" (q8/q8-0-gemv wv av 10 3))
+            (d/row "q8_0 dot" (list (q8/q8-0-dot-row wv av 3) (q8/q8-0-dot-row wv av 2) (rn/dot-q8-0-a8-32 (d/bytes-of wq 0 nil) act 3)))
+            (d/row "q4_0 dot" (list (rn/dot-q4-0-a8-32 q4 act 3)))
+            (d/row "q4_K dot" (list (rn/dot-q4-k-a8-256 q4k act8 3))) (d/row "q6_K dot" (list (rn/dot-q6-k-a8-256 q6k act8 3)))
+            (d/row "f32 dot" (list (rn/dot-f32 (d/gen 96 89 1.0) (d/gen 96 90 1.0))
+                                   (rn/dot8-f32v (d/f32v (d/gen 96 89 1.0)) 0 (d/f32v (d/gen 96 90 1.0)) 0 96)))
+            (layout-row "q4_0 layout 1" r4 l14 (layout/unpack-layout1-q4-0 (car l14) (cdr l14) 8 3))
+            (layout-row "q4_0 layout 2" r4 l24 (layout/unpack-layout2-q4-0 (car l24) (cdr l24) 8 3))
+            (layout-row "q8_0 layout 1" r8 l18 (layout/unpack-layout1-q8-0 (car l18) (cdr l18) 8 3))
+            (layout-row "q8_0 layout 2" r8 l28 (layout/unpack-layout2-q8-0 (car l28) (cdr l28) 8 3))
+            (layout-row "q4_K layout 3" rk l3 (layout/unpack-layout3-q4-k (car l3) (cdr l3) 3 1))
+            (layout-row "q6_K layout 3" r6 l6 (layout/unpack-layout3-q6-k (car l6) (cdr l6) 3 1)))))
+
+  ;; Every row of this module.
+  (def kernel-rows () -> (list d/Frame)
+    (append (stored-rows) (append (math-rows) (append (matrix-rows) (append (conv-rows) (append (norm-rows) (append (attention-rows)
+      (append (misc-rows) (append (half-rows) (append (int8-rows) (ggml-rows))))))))))))

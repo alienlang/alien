@@ -1,0 +1,153 @@
+;;; Seeded inputs and exact result frames shared by the Windows ML parity fixtures.
+;;; A frame holds a name, the raw bytes of a result and a verdict that needs no other target. Two targets agree on a
+;;; frame only when every byte is equal, the sign of zero and the payload of a NaN included.
+
+(module wml_frame
+  (import ml.num :as num)
+  (import ml.tensor :as ten)
+  (import ml.ops :as ops)
+  (export Frame frame-data mapf gen edge-values f32t f64t ids row row-f32 row-t row-ints row-bytes row-status verdict tensor-bytes save f32v
+          f64v f64s i64s bytes-of)
+
+  ;; One result. ok is false when it is wrong on its own, for example after a failed conversion.
+  (struct Frame (name str) (data str) (ok bool))
+
+  ;; Apply f to each element in order.
+  (def (mapf a b) ((f (fn (a) b)) (xs (list a))) -> (list b) (mapf-loop f xs nil))
+
+  ;; Accumulate the mapped elements in reverse.
+  (def- (mapf-loop a b) ((f (fn (a) b)) (xs (list a)) (acc (list b))) -> (list b)
+    (if (null xs) (reverse acc) (mapf-loop f (cdr xs) (cons (f (car xs)) acc))))
+
+  ;; Linear congruential walk in fixnums, so inputs depend on no library code under test.
+  (def- gen-loop ((n i64) (x i64) (scale f64) (acc (list f64))) -> (list f64)
+    (if (fx<= n 0) acc
+      (let ((y (fxand (fx+ (fx* x 1103515245) 12345) 2147483647)))
+        (gen-loop (fx- n 1) y scale
+          (cons (num/f32-round (f64* scale (f64/ (f64 (fx- (fxand (fxshr y 8) 65535) 32768)) 32768.0))) acc)))))
+
+  ;; Return n binary32 values in [-scale, scale) chosen by seed.
+  (def gen ((n i64) (seed i64) (scale f64)) -> (list f64) (gen-loop n (fx+ (fx* seed 7919) 17) scale nil))
+
+  ;; Rounding ties, signed zeros, subnormals, the overflow limits of f16 and exp, and large trigonometric arguments.
+  (def edge-values () -> (list f64)
+    (list 0.0 -0.0 1.0 -1.0 0.5 -0.5 1.5 2.5 -2.5 1e-45 -1e-45 1.1754943508222875e-38 5e-324 2.0e-8 6.103515625e-5
+          65504.0 65519.0 65520.0 -65520.0 88.0 88.8 -87.4 -103.9 709.7 -745.2 3.141592653589793 -1.5707963267948966
+          100000.0 1.0e15 1.0e22 16777217.0 0.1 0.3333333333333333 3.4028234e38 1.0e300 -1.0e300))
+
+  ;; Build an f32 tensor from seeded values.
+  (def f32t ((shape (list i64)) (seed i64) (scale f64)) -> ten/Tensor
+    (ten/tensor-from-f32-list shape (gen (count shape 1) seed scale)))
+
+  ;; Build an f64 tensor from seeded values.
+  (def f64t ((shape (list i64)) (seed i64) (scale f64)) -> ten/Tensor
+    (ten/tensor-from-f64-list shape (gen (count shape 1) seed scale)))
+
+  ;; Number of elements of a shape, times acc.
+  (def- count ((shape (list i64)) (acc i64)) -> i64
+    (if (null shape) acc (count (cdr shape) (fx* acc (car shape)))))
+
+  ;; Build n seeded ids in [0, limit).
+  (def ids ((n i64) (seed i64) (limit i64)) -> (list i64) (ids-loop n (fx+ (fx* seed 7919) 17) limit nil))
+
+  ;; Same walk as gen-loop, kept as integers.
+  (def- ids-loop ((n i64) (x i64) (limit i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc
+      (let ((y (fxand (fx+ (fx* x 1103515245) 12345) 2147483647)))
+        (ids-loop (fx- n 1) y limit (cons (fxmod (fxshr y 8) limit) acc)))))
+
+  ;; Pack a list of values into an f32-vec.
+  (def f32v ((xs (list f64))) -> f32-vec (f32-vec-from-list xs))
+
+  ;; Pack a list of values into an f64-vec.
+  (def f64v ((xs (list f64))) -> f64-vec (f64-vec-from-list xs))
+
+  ;; List the elements of an f64-vec.
+  (def f64s ((v f64-vec)) -> (list f64) (f64s-loop v (f64-vec-len v) nil))
+
+  ;; Walk an f64-vec from its end.
+  (def- f64s-loop ((v f64-vec) (i i64) (acc (list f64))) -> (list f64)
+    (if (fx<= i 0) acc (f64s-loop v (fx- i 1) (cons (f64-vec-ref v (fx- i 1)) acc))))
+
+  ;; List the elements of an i64-vec.
+  (def i64s ((v i64-vec)) -> (list i64) (i64s-loop v (i64-vec-len v) nil))
+
+  ;; Walk an i64-vec from its end.
+  (def- i64s-loop ((v i64-vec) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx<= i 0) acc (i64s-loop v (fx- i 1) (cons (i64-vec-ref v (fx- i 1)) acc))))
+
+  ;; Frame floats as their stored binary64 bytes.
+  (def row ((name str) (xs (list f64))) -> Frame (make-frame name (cat "f" (f64-bytes (f64v xs))) t))
+
+  ;; Copy a vector's memory.
+  (def- f64-bytes ((v f64-vec)) -> str (bytes-from-tvec v 0 (f64-vec-len v)))
+
+  ;; Frame the stored binary32 words. Reading them as binary64 first would quiet a signaling NaN.
+  (def row-f32 ((name str) (v f32-vec)) -> Frame (make-frame name (cat "s" (bytes-from-tvec v 0 (f32-vec-len v))) t))
+
+  ;; Frame integers as 64-bit words.
+  (def row-ints ((name str) (xs (list i64))) -> Frame
+    (let ((v (i64-vec-from-list xs))) (make-frame name (cat "i" (bytes-from-tvec v 0 (i64-vec-len v))) t)))
+
+  ;; Frame a byte string.
+  (def row-bytes ((name str) (s str)) -> Frame (make-frame name (cat "b" s) t))
+
+  ;; Frame the floats of an operation that also returned a status. Zero is success, and success must give a result.
+  (def row-status ((name str) (status i64) (xs (list f64))) -> Frame
+    (make-frame (cat name " status " (str status)) (frame-data (row name xs)) (and (fx= status 0) (pairp xs))))
+
+  ;; Attach a verdict to a frame.
+  (def verdict ((x Frame) (ok bool)) -> Frame (make-frame (frame-name x) (frame-data x) (and ok (frame-ok x))))
+
+  ;; Evaluate a tensor with the CPU evaluator and frame its values under its name, dtype and shape.
+  (def row-t ((name str) (x ten/Tensor)) -> Frame
+    (make-frame (cat name " " (str (ten/tensor-dtype x)) (str (ten/tensor-shape x))) (tensor-bytes x) t))
+
+  ;; Values of a tensor in row-major order, after a letter for their kind. Packed floats are copied as they are stored. Boxed
+  ;; ones become binary64 and all others 64-bit integers.
+  (def tensor-bytes ((x ten/Tensor)) -> str
+    (let* ((y (evaluated x)) (v (car (cdr (ten/tensor-storage y)))) (float (member (ten/tensor-dtype y) (list 'f64 'f32 'f16 'bf16))))
+      (cond ((null float) (frame-data (row-ints "" (mapf int-of (ops/tensor-to-list y)))))
+            ((or (f32-vecp v) (f64-vecp v))
+             (stored v (ten/tensor-shape y) (ten/tensor-strides y) (ten/tensor-offset y) (if (f32-vecp v) "s" "f")))
+            (t (frame-data (row "" (mapf float-of (ops/tensor-to-list y))))))))
+
+  ;; The evaluated form of a tensor.
+  (def- evaluated ((x ten/Tensor)) -> ten/Tensor (ops/ml-eval-pure x))
+
+  ;; Append the stored elements of the view of v with this shape, these strides and this offset.
+  (def- stored ((v any) (shape (list i64)) (strides (list i64)) (off i64) (acc str)) -> str
+    (cond ((null shape) (cat acc (bytes-from-tvec v off 1)))
+          ((and (null (cdr shape)) (fx= (car strides) 1)) (cat acc (bytes-from-tvec v off (car shape))))
+          (t (stored-dim v (car shape) shape strides off acc))))
+
+  ;; Append the last n entries of the first dimension.
+  (def- stored-dim ((v any) (n i64) (shape (list i64)) (strides (list i64)) (off i64) (acc str)) -> str
+    (if (fx<= n 0) acc
+      (stored-dim v (fx- n 1) shape strides (fx+ off (car strides)) (stored v (cdr shape) (cdr strides) off acc))))
+
+  ;; Tensor lists are untyped. Reject an integer in a float tensor instead of converting it.
+  (def- float-of ((v any)) -> f64 (if (f64p v) v (error "float tensor holds another type")))
+
+  ;; Integer tensors hold integers, and boolean ones t or nil.
+  (def- int-of ((v any)) -> i64 (cond ((fixnump v) v) ((null v) 0) ((eq v t) 1) (t (error "integer tensor holds another type"))))
+
+  ;; List the bytes of a string from index i.
+  (def bytes-of ((s str) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i (len s)) (reverse acc) (bytes-of s (fx+ i 1) (cons (byte s i) acc))))
+
+  ;; Append each frame: name length, name, verdict byte, data length, data. Lengths are 32-bit little-endian.
+  (def- encode ((xs (list Frame)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb)
+      (let* ((x (car xs)) (n (frame-name x)) (v (frame-data x)))
+        (encode (cdr xs)
+          (strbuf-push-str! sb (cat (bytes-u32 (len n)) n (bytes-byte (if (frame-ok x) 1 0)) (bytes-u32 (len v)) v))))))
+
+  ;; Number of frames that are wrong on their own.
+  (def- failed ((xs (list Frame)) (n i64)) -> i64
+    (if (null xs) n (failed (cdr xs) (if (frame-ok (car xs)) n (fx+ n 1)))))
+
+  ;; Write frames to a file. Returns their number, or minus the number of wrong ones.
+  (def save ((path str) (xs (list Frame))) -> i64 !fs
+    (let ((bad (failed xs 0)))
+      (progn (write-file path (encode xs (strbuf-new 65536))) (if (fx= bad 0) (length xs) (fx- 0 bad))))))
