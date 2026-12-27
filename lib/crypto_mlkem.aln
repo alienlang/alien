@@ -133,15 +133,16 @@
       (cat rho (bytes-byte (fxmod e k)) (bytes-byte (fx/ e k)))))
 
   ;; SampleNTT every matrix entry idx = i k + j from rho || j || i (row-major, A[i][j] at offset 256 idx), four
-  ;; entries per 4-way SHAKE128 pass.
+  ;; entries per 4-way SHAKE128 pass. The ninth entry of ML-KEM-768 has a stream of its own.
   (def- gen-matrix-loop ((a !i64-vec) (rho str) (k i64) (idx i64)) -> !i64-vec
     (let ((left (fx- (fx* k k) idx)))
-      (if (fx<= left 0)
-        a
-        (gen-matrix-loop (ntt/sample-ntt-x4-at a (fxshl idx 8) (mat-seed rho k idx) (mat-seed rho k (fx+ idx 1))
-                                                (mat-seed rho k (fx+ idx 2)) (mat-seed rho k (fx+ idx 3))
-                                                (if (fx< left 4) left 4))
-                         rho k (fx+ idx 4)))))
+      (cond
+        ((fx<= left 0) a)
+        ((fx= left 1) (ntt/sample-ntt-at a (fxshl idx 8) (mat-seed rho k idx)))
+        (t (gen-matrix-loop (ntt/sample-ntt-x4-at a (fxshl idx 8) (mat-seed rho k idx) (mat-seed rho k (fx+ idx 1))
+                                                   (mat-seed rho k (fx+ idx 2)) (mat-seed rho k (fx+ idx 3))
+                                                   (if (fx< left 4) left 4))
+                            rho k (fx+ idx 4))))))
 
   ;; The public NTT-domain matrix A-hat expanded from rho.
   (def- gen-matrix ((rho str) (k i64)) -> i64-vec

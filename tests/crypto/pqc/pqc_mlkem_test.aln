@@ -860,6 +860,46 @@
          (is-err (k/mlkem1024-decaps (flip d10 3135 7) (pat 1568 1))) (is-err (k/mlkem1024-decaps (flip d10 1536 0) (pat 1568 1)))
          (dkey-err (k/mlkem1024-expand-dk (flip d10 3104 0))))))
 
+;; FIPS 203 Algorithm 7 (SampleNTT) one candidate after another from s, as the reference for the sampler: v[o + cnt ..]
+;; holds the next coefficients, i counts candidates.
+(def- plain-ntt-p ((v i64-vec) (o i64) (s str) (i i64) (cnt i64)) -> bool
+  (or (fx= cnt 256)
+      (let* ((b (fx* 3 (fxshr i 1)))
+             (x (if (fx= (fxand i 1) 0)
+                  (fxor (byte s b) (fxshl (fxand (byte s (fx+ b 1)) 15) 8))
+                  (fxor (fxshr (byte s (fx+ b 1)) 4) (fxshl (byte s (fx+ b 2)) 4)))))
+        (if (fx>= x 3329) (plain-ntt-p v o s (fx+ i 1) cnt)
+          (and (fx= (i64-vec-ref v (fx+ o cnt)) x) (plain-ntt-p v o s (fx+ i 1) (fx+ cnt 1)))))))
+
+;; Matrix seed number i, 34 bytes.
+(def- ntt-seed ((i i64)) -> str (cat (bytes-byte (fxand i 255)) (bytes-byte (fxshr i 8)) (zeros 32)))
+
+;; Entry p of v is the one of seed i.
+(def- entry-ok ((v i64-vec) (p i64) (i i64)) -> bool
+  (plain-ntt-p v (fxshl p 8) (s3/shake128 (ntt-seed i) 1008) 0 0))
+
+;; The 4-way sampler with cnt entries and the single one agree with the reference on the seeds a..d, and the 4-way sampler
+;; leaves the entries behind cnt alone.
+(def- sample-ok ((a i64) (b i64) (c i64) (d i64) (cnt i64)) -> bool
+  (let ((v (n/sample-ntt-x4-at (i64-vec-make 1280 -7) 256 (ntt-seed a) (ntt-seed b) (ntt-seed c) (ntt-seed d) cnt))
+        (w (n/sample-ntt-at (i64-vec-make 512 0) 256 (ntt-seed a))))
+    (and (entry-ok v 1 a) (or (fx< cnt 2) (entry-ok v 2 b)) (or (fx< cnt 3) (entry-ok v 3 c)) (or (fx< cnt 4) (entry-ok v 4 d))
+         (fx= (i64-vec-ref v 255) -7) (or (fx= cnt 4) (fx= (i64-vec-ref v (fxshl (fx+ cnt 1) 8)) -7)) (entry-ok w 1 a))))
+
+;; sample-ok for the seeds i..n-1 in groups of four.
+(def- samples-ok ((i i64) (n i64)) -> bool
+  (or (fx>= i n) (and (sample-ok i (fx+ i 1) (fx+ i 2) (fx+ i 3) 4) (samples-ok (fx+ i 4) n))))
+
+;; SampleNTT against the reference. The seeds 7, 165, 306 and 351 have fewer than 256 accepted candidates in the first
+;; three SHAKE128 blocks, so each stream of the 4-way sampler and the single one go on from their own state. Among the last
+;; candidates, which are taken in pairs, seed 4280 has one equal to q in the first place of a pair and seed 1109 in the second.
+(def- t-sample-ntt ((tl Tally)) -> Tally
+  (->> tl
+    (ckb "SampleNTT agrees with one candidate at a time" (samples-ok 0 160))
+    (ckb "SampleNTT continues every stream" (and (sample-ok 7 165 306 351 4) (sample-ok 351 306 165 7 3) (sample-ok 165 7 351 306 2)
+                                                 (sample-ok 306 351 7 165 1)))
+    (ckb "SampleNTT rejects q at the end" (sample-ok 4280 1109 1109 4280 4))))
+
 ;; Decapsulation from the seed, and the checks that stay on key bytes.
 (def- t-seed ((tl Tally)) -> Tally
   (->> tl
@@ -878,6 +918,7 @@
               (t-reduce)
               (t-encode)
               (t-sample)
+              (t-sample-ntt)
               (t-ct)
               (t-mlkem512)
               (t-mlkem768)

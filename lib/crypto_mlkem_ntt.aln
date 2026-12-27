@@ -558,55 +558,59 @@
   ;; 4. Sampling (FIPS 203 Algorithms 7 and 8)
   ;; ---------------------------------------------------------------------------
 
-  ;; Rejection-sample 12-bit candidates from buf[pos..) into dst[idx..end) with 6 register args (zero TLS spills).
-  ;; Fast path reads 6 bytes (4 candidates) at once and stores branch-free (unconditional put + sign-bit advance)
-  ;; whenever >= 4 output slots remain, eliminating ~530 branch mispredictions per ML-KEM-768 matrix.
-  (def- sample-loop ((dst !i64-vec) (idx i64) (end i64) (x sha3/Xof) (buf str) (pos i64)) -> !i64-vec
-    (let ((blen (len buf)))
-      (cond
-        ((fx>= idx end) dst)
-        ((and (fx<= (fx+ pos 6) blen) (fx<= (fx+ idx 4) end))
-         (let* ((w0 (bytes-u32-at buf pos))
-                (w1 (bytes-u16-at buf (fx+ pos 4)))
-                (d0 (fxand w0 4095))
-                (d1 (fxand (fxshr w0 12) 4095))
-                (d2 (fxor (fxshr w0 24) (fxshl (fxand w1 15) 8)))
-                (d3 (fxshr w1 4))
-                ((dst !i64-vec) (put dst idx d0))
-                (i1 (fx+ idx (fxand (fxshr (fx- d0 3329) 60) 1)))
-                ((dst !i64-vec) (put dst i1 d1))
-                (i2 (fx+ i1 (fxand (fxshr (fx- d1 3329) 60) 1)))
-                ((dst !i64-vec) (put dst i2 d2))
-                (i3 (fx+ i2 (fxand (fxshr (fx- d2 3329) 60) 1)))
-                ((dst !i64-vec) (put dst i3 d3))
-                (i4 (fx+ i3 (fxand (fxshr (fx- d3 3329) 60) 1))))
-           (sample-loop dst i4 end x buf (fx+ pos 6))))
-        ((fx> (fx+ pos 3) blen)
-         (let ((x2 (sha3/shake128-squeeze-blocks x 1)))
-           (sample-loop dst idx end x2 (sha3/xof-out x2) 0)))
-        (t
-         (let* ((w (fxor (bytes-u16-at buf pos) (fxshl (byte buf (fx+ pos 2)) 16)))
-                (d1 (fxand w 4095))
-                (d2 (fxshr w 12))
-                ((dst !i64-vec) (if (fx< d1 3329) (put dst idx d1) dst))
-                (i1 (if (fx< d1 3329) (fx+ idx 1) idx))
-                ((dst !i64-vec) (if (and (fx< d2 3329) (fx< i1 end)) (put dst i1 d2) dst))
-                (i2 (if (and (fx< d2 3329) (fx< i1 end)) (fx+ i1 1) i1)))
-           (sample-loop dst i2 end x buf (fx+ pos 3)))))))
+  ;; Rejection-sample 12-bit candidates from buf[pos..lim) into dst[idx..end), 6 bytes (4 candidates) at once. Each is
+  ;; stored without a branch (unconditional put + sign-bit advance), which spares about 530 branch mispredictions per
+  ;; ML-KEM-768 matrix. sample-rest takes over for the last slots, or when the candidates run out.
+  (def- sample-loop ((dst !i64-vec) (idx i64) (end i64) (x (? sha3/Xof)) (buf str) (pos i64) (lim i64)) -> !i64-vec
+    (if (or (fx> (fx+ idx 4) end) (fx> (fx+ pos 6) lim))
+      (sample-rest dst idx end x buf pos lim)
+      (let* ((w0 (bytes-u32-at buf pos))
+             (w1 (bytes-u16-at buf (fx+ pos 4)))
+             (d0 (fxand w0 4095))
+             (d1 (fxand (fxshr w0 12) 4095))
+             (d2 (fxor (fxshr w0 24) (fxshl (fxand w1 15) 8)))
+             (d3 (fxshr w1 4))
+             ((dst !i64-vec) (put dst idx d0))
+             (i1 (fx+ idx (fxand (fxshr (fx- d0 3329) 60) 1)))
+             ((dst !i64-vec) (put dst i1 d1))
+             (i2 (fx+ i1 (fxand (fxshr (fx- d1 3329) 60) 1)))
+             ((dst !i64-vec) (put dst i2 d2))
+             (i3 (fx+ i2 (fxand (fxshr (fx- d2 3329) 60) 1)))
+             ((dst !i64-vec) (put dst i3 d3))
+             (i4 (fx+ i3 (fxand (fxshr (fx- d3 3329) 60) 1))))
+        (sample-loop dst i4 end x buf (fx+ pos 6) lim))))
+
+  ;; The rest of sample-loop, two candidates at a time. When they run out, about once in 100 entries, the stream goes on
+  ;; from the sponge state x, or for x = nil, when buf is the result of a 4-way pass and lim the end of a stream there, from
+  ;; the state behind the four streams.
+  (def- sample-rest ((dst !i64-vec) (idx i64) (end i64) (x (? sha3/Xof)) (buf str) (pos i64) (lim i64)) -> !i64-vec
+    (cond
+      ((fx>= idx end) dst)
+      ((fx>= pos lim)
+       (let ((x2 (sha3/shake128-squeeze-blocks (if (null x) (sha3/x4-xof buf (fx- (fx/ lim 504) 1) 504 168) x) 1)))
+         (sample-rest dst idx end x2 (sha3/xof-out x2) 0 168)))
+      (t
+       (let* ((w (fxor (bytes-u16-at buf pos) (fxshl (byte buf (fx+ pos 2)) 16)))
+              (d1 (fxand w 4095))
+              (d2 (fxshr w 12))
+              ((dst !i64-vec) (if (fx< d1 3329) (put dst idx d1) dst))
+              (i1 (if (fx< d1 3329) (fx+ idx 1) idx))
+              (two (and (fx< d2 3329) (fx< i1 end)))
+              ((dst !i64-vec) (if two (put dst i1 d2) dst)))
+         (sample-rest dst (if two (fx+ i1 1) i1) end x buf (fx+ pos 3) lim)))))
 
   ;; SampleNTT: fill dst[o..o+256) with uniform NTT-domain coefficients from SHAKE128(seed), seed = rho || j || i.
   (def sample-ntt-at ((dst !i64-vec) (o i64) (seed str)) -> !i64-vec
     (let ((x (sha3/shake128-absorb-squeeze seed 3)))
-      (sample-loop dst o (fx+ o 256) x (sha3/xof-out x) 0)))
+      (sample-loop dst o (fx+ o 256) x (sha3/xof-out x) 0 504)))
 
   ;; Sample entries t..cnt-1 of a 4-way SHAKE128 result r (three blocks per stream) into dst[o + 256 t ..), each
-  ;; continuing from its own sponge state when its 504 bytes run out, exactly like sample-ntt-at.
+  ;; read in place and continuing from its own sponge state when its 504 bytes run out, exactly like sample-ntt-at.
   (def- sample-x4-loop ((dst !i64-vec) (o i64) (r str) (t i64) (cnt i64)) -> !i64-vec
     (if (fx>= t cnt)
       dst
-      (let ((p (fx+ o (fxshl t 8))))
-        (sample-x4-loop (sample-loop dst p (fx+ p 256) (sha3/x4-xof r t 504 168) (sha3/x4-out r t 504) 0) o r (fx+ t 1)
-                        cnt))))
+      (let ((p (fx+ o (fxshl t 8))) (q (fx* t 504)))
+        (sample-x4-loop (sample-loop dst p (fx+ p 256) nil r q (fx+ q 504)) o r (fx+ t 1) cnt))))
 
   ;; SampleNTT of cnt (1..4) consecutive polynomials dst[o + 256 t ..) from seeds s0..s3 (equal lengths) in one 4-way
   ;; SHAKE128 pass; seeds past cnt are padding whose output is discarded. Bit-identical to cnt sample-ntt-at calls.
