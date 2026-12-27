@@ -73,10 +73,14 @@ large image or node graph can occupy a subrectangle of the square.
    shorter wrapped path and snaps to the destination on arrival.
 4. Call `tiles-visible` with the camera, limits and inclusive tile level range. It selects the nearest allowed level,
    returning no tiles for an invalid range or view. Avoid forcing a detailed level far above the view zoom: the
-   complete visible list must fit in memory. The walk tests separating axes, pruning entire quadrants. The stack holds
-   at most three pending siblings per level. For `q` visited squares and `v` visible tiles the cost is
-   `O(q + v log v)`, including the nearest-first order, with `O(v + z)` space. Smaller keys, then smaller copies, go
-   first at equal distance.
+   complete visible list must fit in memory. In each copy of the world, the walk starts from the squares around the
+   view at that level, or at the nearest level above it where they are 99 or fewer. It tests separating axes, pruning
+   entire quadrants. Its list of pending squares holds that start and at most three siblings per level. A square within
+   rounding error of an edge also checks the squares that contain it, at most one per level.
+   - A pairing heap then puts the tiles in order, nearest first. Smaller keys, then smaller copies, go first at equal
+     distance. For `q` visited squares, `e` of them at an edge, and `v` visible tiles at level `z`, the whole call costs
+     `O(q + e z + v log v)` time and `O(v + z)` space. This holds for any camera and limits. All of it runs in loops, so
+     the stack does not grow with the number of tiles.
 5. `pyr-want` returns the next pyramid, keys to request nearest first and keys to cancel in ascending order. Only
    cancelled keys are sorted: `c` of them among `n` tiles cost `O(n + c log c)`. Copies share requests. Answer with
    `pyr-ready`, `pyr-empty` or `pyr-failed`. Retries wait 1, 2, 4, 8, 16 and then 30 seconds. The host schedules
@@ -88,11 +92,14 @@ large image or node graph can occupy a subrectangle of the square.
    are deliberately blank. Preload a root tile for coverage. Request frames while `pyr-moving?` reports a fade.
 7. `pyr-sweep` returns old handles to release. Its cap counts ready pictures, not requests or negative results. It
    protects every key in the last draw list, even when that exceeds the cap or timestamps tie. The least recently used
-   go first, smaller keys on a tie, whatever the hash seed or arrival order. Releasing `k` tiles takes
-   `O(R + k log(max(2, m)))` amortized time: one scan of all `R` ready entries, then a pairing heap of the `m` of them
-   that the last draw list did not use. A sweep within the cap costs `O(1)`. Discard the pyramid when changing data
-   sources; the host owns remaining handles and any in-flight requests. Empty and failed tiles stay recorded in the
-   `Pyramid` until it is discarded, since a sweep releases ready pictures only.
+   go first, smaller keys on a tie, whatever the hash seed or arrival order. Give finite times. If one is not a number,
+   a sweep still releases as many tiles, but their order is not defined. Discard the pyramid when changing data sources;
+   the host owns remaining handles and any in-flight requests. Empty and failed tiles stay recorded in the `Pyramid`
+   until it is discarded, since a sweep releases ready pictures only.
+   - A sweep scans all `R` ready entries once. The `m` of them that the last draw list did not use go into the same kind
+     of pairing heap, which gives up the oldest `k`. A single removal can cost `O(m)`, but a whole sweep takes
+     `O(R + k log(max(2, m)))` time and `O(m)` space for any times of last use. The heap runs in loops on a stack of
+     fixed depth. A sweep within the cap costs `O(1)`.
 
 ## Bound the persistent store
 
@@ -109,10 +116,14 @@ large image or node graph can occupy a subrectangle of the square.
     entry that sorts before it: all older ones, and those of the same time with a smaller key. Entries that sort after
     it stay if they fit the target. With rising times nothing sorts after a new write, so the cache keeps no unpinned
     entry. Avoid single tiles above 90 percent of the cap.
-- An indexed min-heap has exactly one slot per unpinned entry. A reverse index supports changes and removals without
-  scanning pinned tiles or accumulating stale records. With expected constant-time map operations, lookup costs `O(1)`
-  and an age change or removal costs `O(log n)`. Evicting `k` tiles costs `O(k log n)`. `cache-load` appends all `n`
-  entries first and then orders the heap bottom up, in `O(n)` for any order of times.
+- A binary trie by time, then key, has exactly one leaf per unpinned entry. Each fork parts its entries by the highest
+  bit in which any two of them differ, and repeats the oldest one, so the root names the next entry to evict. An entry's
+  own time and key lead to its leaf. Changes and removals copy that one path, without scanning pinned tiles or
+  accumulating stale records.
+  - A path has at most `d = min(n, 112)` forks for `n` entries, one per bit of time and key, and about `log2(n)` when
+    times are spread evenly. The recursion is as deep as the path, so no choice of times and keys can take it past 112.
+  - With expected constant-time map operations, lookup costs `O(1)` and an age change or removal costs `O(d)`. Evicting
+    `k` tiles costs `O(k d)`. `cache-load` adds its `n` entries one by one, in `O(n d)` for any order of times.
 - `cache-dirty` returns a clean snapshot and changed shards, including empty replacements. Write bodies before
   publishing the shards that name them, then delete evicted bodies. Adopt the clean snapshot only after saving. A
   failed save can be retried from the previous snapshot. The host is responsible for atomic publication.
@@ -135,12 +146,16 @@ The [Kit runner](../../../tests/touch_kit/run_touch_kit_tests.aln) runs both fix
   one finger alone and must coast alike in both orders. Pinches repeat 3,000 times after other changes of the camera,
   and 20,000 random touches and acts reach places up to 1e300. Exact cases cover single-sample gestures, zoom
   restoration at both limits and as they move, lifts after pans, pinches and twists, times, positions and speeds that
-  are not finite, the wrapping seam, empty views, extreme zooms, tied sweeps and cancel order.
+  are not finite, the wrapping seam, empty views, extreme zooms, tied sweeps and cancel order. Views and sweeps of
+  about 4,000 and 16,000 tiles must take a similar time in every order: from the middle out, which is the worst for a
+  sort that splits there, from both ends in, rising, falling and all equal. When Node is present, these run again as
+  compact Wasm32 without tail calls.
 - [Cache](../../../tests/touch_kit/test_tile_cache.aln): 60,000 operations against a scan-based reference, incremental
   saves and reloads, 3,000 damaged directories, duplicate shards, ties and oversized replacements. Loads of up to 5,000
   entries with falling, rising, tied and random times must drain in exact order, at once and after changes.
 
-Both suites compile under `--strict-types` for x86-64 and Wasm32.
+Both suites compile under `--strict-types` for x86-64. The cache suite also builds for Wasm32, and so does the canvas
+suite without its last part, which starts Node.
 
 These modules form the opt-in add-on tier of the
 [Kit budget](alien-touch-kit-design.md#24-reconciled-file-and-loc-budget--3440-loc--3500-loc). The
