@@ -147,36 +147,22 @@
           (t (base-dir-go s nxt n))))))
   (def text-base-dir-rtl? ((s str)) -> bool
     (base-dir-go s 0 (len s)))
-  ;; Partition `s` into contiguous directional BidiRuns whose byte lengths sum exactly to `len(s)`.
-  (def- bidi-runs-go ((s str) (i i64) (n i64) (base-rtl bool) (run-start i64) (run-rtl bool)
-                      (have-run bool) (acc (list BidiRun))) -> (list BidiRun)
+  ;; Partition nonempty `s` into directional runs, starting with its resolved base direction.
+  (def- bidi-runs-go ((s str) (i i64) (n i64) (run-start i64) (run-rtl bool)
+                      (acc (list BidiRun))) -> (list BidiRun)
     (if (fx>= i n)
-      (let ((acc1 (if have-run
-                    (cons (make-bidirun run-start n (sub s run-start n) run-rtl) acc)
-                    acc)))
-        (reverse acc1))
+      (reverse (cons (make-bidirun run-start n (sub s run-start n) run-rtl) acc))
       (let* ((dp (decode-next s i n))
              (cp (fxshr dp 3))
              (nxt (fx+ i (fxand dp 7)))
-             (dir (cond
-                    ((text-cp-is-rtl? cp) t)
-                    ((cp-is-ltr? cp) nil)
-                    (have-run run-rtl)
-                    (t base-rtl))))
-        (cond
-          ((not have-run)
-           (bidi-runs-go s nxt n base-rtl i dir t acc))
-          ((equal dir run-rtl)
-           (bidi-runs-go s nxt n base-rtl run-start run-rtl t acc))
-          (t
-           (let ((r (make-bidirun run-start i (sub s run-start i) run-rtl)))
-             (bidi-runs-go s nxt n base-rtl i dir t (cons r acc))))))))
+             (dir (cond ((text-cp-is-rtl? cp) t) ((cp-is-ltr? cp) nil) (t run-rtl)))
+             (same? (eq dir run-rtl))
+             (next-acc (if same? acc (cons (make-bidirun run-start i (sub s run-start i) run-rtl) acc))))
+        (bidi-runs-go s nxt n (if same? run-start i) dir next-acc))))
+  ;; Return directional runs with source byte offsets.
   (def text-bidi-runs ((s str)) -> (list BidiRun)
     (let ((n (len s)))
-      (if (fx= n 0)
-        nil
-        (let ((base-rtl (text-base-dir-rtl? s)))
-          (bidi-runs-go s 0 n base-rtl 0 base-rtl nil nil)))))
+      (if (fx= n 0) nil (bidi-runs-go s 0 n 0 (text-base-dir-rtl? s) nil))))
   ;; 3. True O(N) UAX #14-Aware Unicode Line Breaking & Overflow-Safe Measurement
   ;; Clamp font size & display columns BEFORE multiplying to prevent 61-bit fixnum wrap!
   (def- text-measure-unicode-q4 ((s str) (font-sz-q4 i64) (font (? ttf/TtfFont))) -> i64
