@@ -36,8 +36,39 @@
   ;; BIP-350 Bech32m checksum target constant (0x2bc830a3).
   (def- const-bech32m () -> i64 734539939)
 
-  ;; Canonical 32-character Bech32 alphabet.
-  (def- charset () -> str "qpzry9x8gf2tvdw0s3jn54khce6mua7l")
+  ;; Local gradual-type cast helper used only where a SWAR word was just masked well inside i64 range.
+  (def- (cast a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
+
+  ;; Carry-free 8-lane SWAR select: keep the vals lane whose 7-bit key equals every lane of bc, zero the rest.
+  ;; Keys and bc lanes stay below 128, so xor+127 never carries between lanes and sets bit 7 exactly on a match.
+  (defmacro ct-swar-sel (bc keys vals)
+    `(let ((__m (u64-and (u64-not (u64+ (u64-xor ,bc ,keys) (u64* 72340172838076673 127)))
+                         (u64-shl 72340172838076673 7))))
+       (u64-and ,vals (u64-or __m (u64- __m (u64-shr __m 7))))))
+
+  ;; Typed unboxed byte narrowing boundary so -O1 keeps SWAR fold outputs unboxed without rt_w1d_u64_to_val.
+  (def- ct-u8 ((x i64)) -> i64 x)
+
+  ;; Branchless word select: b when mask m is all ones, a when it is zero.
+  (defmacro ct-blend (m a b)
+    `(let ((__a ,a)) (u64-xor __a (u64-and (u64-xor __a ,b) ,m))))
+
+  ;; Fold the one nonzero byte lane of a SWAR word down to lane 0 with constant shifts.
+  (defmacro ct-swar-fold (w)
+    `(let* ((__w ,w) (__a (u64-or __w (u64-shr __w 32))) (__b (u64-or __a (u64-shr __a 16))))
+       (ct-u8 (cast (u64-and (u64-or __b (u64-shr __b 8)) 255)))))
+
+  ;; Carry-free SWAR range test: bit 7 of each lane set exactly when that byte lies in [a, b] (ASCII a and b).
+  (defmacro ct-swar-range (w a b)
+    `(let* ((__w ,w) (__x (u64-and __w (u64* 72340172838076673 127))))
+       (u64-and (u64-and (u64+ __x (u64* 72340172838076673 (fx- 128 ,a)))
+                         (u64-not (u64+ __x (u64* 72340172838076673 (fx- 127 ,b)))))
+                (u64-and (u64-not __w) (u64-shl 72340172838076673 7)))))
+
+  ;; Collapse a bit-7-per-lane SWAR mask to -1 when any lane is set and 0 otherwise, without branching.
+  (defmacro ct-swar-any (m)
+    `(let* ((__m ,m) (__a (u64-or __m (u64-shr __m 32))) (__b (u64-or __a (u64-shr __a 16))))
+       (fx- (fxshr (ct-u8 (cast (u64-and (u64-or __b (u64-shr __b 8)) 128))) 7))))
 
   ;; Return an all-ones mask (-1) iff bytes a and b (0..255) are equal, else 0, without branching.
   (def- ct-byte-eq-mask ((a i64) (b i64)) -> i64
@@ -45,7 +76,7 @@
 
   ;; Return -1 iff x is in [lo, hi] (for 0 <= x, lo, hi <= 255), else 0, without branching.
   (def- ct-byte-range-mask ((x i64) (lo i64) (hi i64)) -> i64
-    (fxand (fxshr (fx- lo (fx+ x 1)) 16) (fxshr (fx- x (fx+ hi 1)) 16)))
+    (fxxor (fxshr (fxor (fx- x lo) (fx- hi x)) 16) -1))
 
   ;; Lowercase an ASCII byte without branching on whether it is A..Z.
   (def- ct-ascii-lower ((c i64)) -> i64
@@ -55,28 +86,26 @@
   (def- ct-ascii-upper ((c i64)) -> i64
     (fxxor c (fxand (ct-byte-range-mask c 97 122) 32)))
 
-  ;; Scan the 32-byte charset uniformly to map a 5-bit value (0..31) to its lowercase ASCII byte.
-  (def- ct-charset-enc-loop ((alpha str) (v i64) (j i64) (acc i64)) -> i64
-    (if (fx= j 32)
-      acc
-      (let ((m (ct-byte-eq-mask j v)))
-        (ct-charset-enc-loop alpha v (fx+ j 1) (fxor acc (fxand m (byte alpha j)))))))
-
-  ;; Encode one 5-bit integer (0..31) to its Bech32 ASCII byte without secret-dependent indexing.
+  ;; Encode one 5-bit integer (0..31) to its Bech32 ASCII byte in constant time. Bits 3..4 blend-select one
+  ;; of the little-endian alphabet words "qpzry9x8" "gf2tvdw0" "s3jn54kh" "ce6mua7l", and a SWAR select on
+  ;; bits 0..2 picks the lane, so there is no secret-indexed load, branch, or variable shift.
   (def- ct-charset-enc ((v i64) (upper bool)) -> i64
-    (let ((c (ct-charset-enc-loop (charset) v 0 0)))
+    (let* ((m3 (u64- 0 (fxand (fxshr v 3) 1)))
+           (vals (ct-blend (u64- 0 (fxand (fxshr v 4) 1))
+                           (ct-blend m3 4069065457103695985 3492370495967487591)
+                           (ct-blend m3 7524165006542910323 7797808436786652515)))
+           (c (ct-swar-fold (ct-swar-sel (u64* 72340172838076673 (fxand v 7)) 506097522914230528 vals))))
       (if upper (ct-ascii-upper c) c)))
 
-  ;; Scan the 32-byte charset uniformly to map a lowercased ASCII byte to 0..31, or -1 if invalid.
-  (def- ct-charset-dec-loop ((alpha str) (c i64) (j i64) (found i64) (acc i64)) -> i64
-    (if (fx= j 32)
-      (fxor (fxand found acc) (fxand (fxxor found -1) -1))
-      (let ((m (ct-byte-eq-mask (byte alpha j) c)))
-        (ct-charset-dec-loop alpha c (fx+ j 1) (fxor found m) (fxor acc (fxand m j))))))
-
-  ;; Decode one lowercased Bech32 character byte to 0..31 (or -1 if invalid) in constant time.
+  ;; Decode one lowercased ASCII byte (0..127; scan-case-loop already bounded it to 33..126) to 0..31, or -1
+  ;; when it is outside the Bech32 alphabet, in constant time. Value lanes hold index+1, so no match folds to 0.
   (def- ct-charset-dec ((c i64)) -> i64
-    (ct-charset-dec-loop (charset) c 0 0 0))
+    (let ((bc (u64* 72340172838076673 c)))
+      (fx- (ct-swar-fold (u64-or (u64-or (ct-swar-sel bc 4069065457103695985 578437695752307201)
+                                         (ct-swar-sel bc 3492370495967487591 1157159078456920585))
+                                 (u64-or (ct-swar-sel bc 7524165006542910323 1735880461161533969)
+                                         (ct-swar-sel bc 7797808436786652515 2314601843866147353))))
+           1)))
 
   ;; Advance one BIP-173 polymod step on a 5-bit input value without secret-dependent branches.
   (def- polymod-step ((chk i64) (v i64)) -> i64
@@ -98,22 +127,16 @@
   (def bech32-polymod ((vals str)) -> i64
     (polymod-loop vals 0 (len vals) 1))
 
-  ;; Fold high 3 bits of lowercased HRP bytes into polymod state.
-  (def- polymod-hrp-hi ((hrp str) (i i64) (n i64) (chk i64)) -> i64
-    (if (fx>= i n)
-      (polymod-step chk 0)
-      (polymod-hrp-hi hrp (fx+ i 1) n (polymod-step chk (fxshr (byte hrp i) 5)))))
-
-  ;; Fold low 5 bits of lowercased HRP bytes into polymod state.
-  (def- polymod-hrp-lo ((hrp str) (i i64) (n i64) (chk i64)) -> i64
+  ;; Fold one field of lowercased HRP bytes (shifted right by sh, then masked) into polymod state.
+  (def- polymod-hrp-loop ((hrp str) (i i64) (n i64) (sh i64) (chk i64)) -> i64
     (if (fx>= i n)
       chk
-      (polymod-hrp-lo hrp (fx+ i 1) n (polymod-step chk (fxand (byte hrp i) 31)))))
+      (polymod-hrp-loop hrp (fx+ i 1) n sh (polymod-step chk (fxand (fxshr (byte hrp i) sh) 31)))))
 
   ;; Fold the BIP-173 HRP expansion directly into polymod state without intermediate allocations.
   (def- polymod-hrp ((hrp str)) -> i64
     (let ((n (len hrp)))
-      (polymod-hrp-lo hrp 0 n (polymod-hrp-hi hrp 0 n 1))))
+      (polymod-hrp-loop hrp 0 n 0 (polymod-step (polymod-hrp-loop hrp 0 n 5 1) 0))))
 
   ;; Append 6 zero 5-bit steps to finalize checksum polynomial evaluation.
   (def- polymod-pad6 ((chk i64) (k i64)) -> i64
@@ -127,29 +150,43 @@
   ;; Internal decode loop result: polymod accumulator, bad-char mask, and decoded 5-bit payload.
   (struct DecAccum (chk i64) (bad i64) (payload str))
 
-  ;; Scan every byte, accumulating ASCII validity, case, and separator position without per-byte branches.
+  ;; Scan every byte eight at a time, accumulating ASCII validity, case, and separator position without any
+  ;; data-dependent branches. Flooding the separator lanes downward and counting lanes gives the last separator.
   (def- scan-case-loop ((s str) (i i64) (end i64) (valid i64) (lo i64) (hi i64) (last-sep i64)) -> ScanInfo
-    (if (fx>= i end)
-      (make-scaninfo (fx= valid -1) (fx= lo -1) (fx= hi -1) last-sep)
-      (let* ((c (byte s i))
-             (sep-mask (ct-byte-eq-mask c 49)))
-        (scan-case-loop s (fx+ i 1) end
-          (fxand valid (ct-byte-range-mask c 33 126))
-          (fxor lo (ct-byte-range-mask c 97 122))
-          (fxor hi (ct-byte-range-mask c 65 90))
-          (fxxor last-sep (fxand sep-mask (fxxor i last-sep)))))))
+    (cond
+      ((fx<= (fx+ i 8) end)
+       (let* ((w (bytes-u64-at s i))
+              (sep (u64-and (u64-not (u64+ (u64-xor (u64-and w (u64* 72340172838076673 127))
+                                                    (u64* 72340172838076673 49))
+                                           (u64* 72340172838076673 127)))
+                            (u64-and (u64-not w) (u64-shl 72340172838076673 7))))
+              (f0 (u64-shr sep 7))
+              (f1 (u64-or f0 (u64-shr f0 8)))
+              (f2 (u64-or f1 (u64-shr f1 16)))
+              (cnt (cast (u64-and (u64-shr (u64* (u64-or f2 (u64-shr f2 32)) 72340172838076673) 56) 255)))
+              (letters (ct-swar-range (u64-or w (u64* 72340172838076673 32)) 97 122))
+              (lower (u64-and (u64-shl w 2) (u64-shl 72340172838076673 7))))
+         (scan-case-loop s (fx+ i 8) end
+           (fxand valid (fxxor (ct-swar-any (u64-xor (u64-shl 72340172838076673 7) (ct-swar-range w 33 126))) -1))
+           (fxor lo (ct-swar-any (u64-and letters lower)))
+           (fxor hi (ct-swar-any (u64-and letters (u64-not lower))))
+           (fxxor last-sep (fxand (fxshr (fx- 0 cnt) 16) (fxxor (fx- (fx+ i cnt) 1) last-sep))))))
+      ((fx>= i end) (make-scaninfo (fx= valid -1) (fx= lo -1) (fx= hi -1) last-sep))
+      (t
+       (let* ((c (byte s i))
+              (sep-mask (ct-byte-eq-mask c 49)))
+         (scan-case-loop s (fx+ i 1) end
+           (fxand valid (ct-byte-range-mask c 33 126))
+           (fxor lo (ct-byte-range-mask c 97 122))
+           (fxor hi (ct-byte-range-mask c 65 90))
+           (fxxor last-sep (fxand sep-mask (fxxor i last-sep))))))))
 
-  ;; Lowercase ASCII bytes of s[i..end) into an affine !strbuf.
-  (def- lower-slice-loop ((s str) (i i64) (end i64) (sb !strbuf)) -> str
+  ;; Rewrite ASCII bytes of s[i..end) in the chosen case into an affine !strbuf.
+  (def- case-slice-loop ((s str) (i i64) (end i64) (upper bool) (sb !strbuf)) -> str
     (if (fx>= i end)
       (strbuf-to-str sb)
-      (lower-slice-loop s (fx+ i 1) end (strbuf-push-byte! sb (ct-ascii-lower (byte s i))))))
-
-  ;; Uppercase ASCII bytes of s[i..end) into an affine !strbuf.
-  (def- upper-slice-loop ((s str) (i i64) (end i64) (sb !strbuf)) -> str
-    (if (fx>= i end)
-      (strbuf-to-str sb)
-      (upper-slice-loop s (fx+ i 1) end (strbuf-push-byte! sb (ct-ascii-upper (byte s i))))))
+      (case-slice-loop s (fx+ i 1) end upper
+        (strbuf-push-byte! sb (if upper (ct-ascii-upper (byte s i)) (ct-ascii-lower (byte s i)))))))
 
   ;; Clamp a caller-supplied max-len into [8, bech32-hard-max-len].
   (def- clamp-max-len ((max-len i64)) -> (res/Result i64 str)
@@ -167,8 +204,7 @@
         (let ((pm (fxxor (polymod-pad6 chk 6) spec-const)))
           (res/Ok (append-checksum pm 0 upper sb))))
       (let* ((v (byte data5 i))
-             (ok-mask (ct-byte-range-mask v 0 31))
-             (nbad (fxor bad (fxxor ok-mask -1)))
+             (nbad (fxor bad (fxand v 224)))
              (nv (fxand v 31))
              (ch (ct-charset-enc nv upper)))
         (encode-data-loop data5 (fx+ i 1) n spec-const upper (polymod-step chk nv) nbad (strbuf-push-byte! sb ch)))))
@@ -179,6 +215,13 @@
       (strbuf-to-str sb)
       (let ((v (fxand (fxshr pm (fx* 5 (fx- 5 k))) 31)))
         (append-checksum pm (fx+ k 1) upper (strbuf-push-byte! sb (ct-charset-enc v upper))))))
+
+  ;; Error text for an HRP with a bad character or mixed case, or nil when the HRP scans clean.
+  (def- hrp-scan-error ((hrp str) (hn i64)) -> (? str)
+    (let ((sc (scan-case-loop hrp 0 hn -1 0 0 -1)))
+      (cond ((not (scaninfo-ok sc)) "bech32: invalid hrp character")
+            ((and (scaninfo-has-lo sc) (scaninfo-has-hi sc)) "bech32: mixed case hrp")
+            (t nil))))
 
   ;; Core Bech32/Bech32m encoder validating HRP, case consistency, length cap, and 5-bit payload range before emitting.
   (def- encode-core ((hrp str) (data5 str) (spec-const i64) (upper bool) (max-len i64)) -> (res/Result str str)
@@ -193,13 +236,12 @@
            ((fx> hn 83) (res/Err "bech32: hrp exceeds 83 characters"))
            ((fx> dn (fx- cap (fx+ hn 7))) (res/Err "bech32: encoded length exceeds limit"))
            (t
-            (let ((sc (scan-case-loop hrp 0 hn -1 0 0 -1)))
+            (let ((e (hrp-scan-error hrp hn)))
               (cond
-                ((not (scaninfo-ok sc)) (res/Err "bech32: invalid hrp character"))
-                ((and (scaninfo-has-lo sc) (scaninfo-has-hi sc)) (res/Err "bech32: mixed case hrp"))
+                ((not (null e)) (res/Err e))
                 (t
-                 (let* ((hrp-lo (lower-slice-loop hrp 0 hn (strbuf-new hn)))
-                        (hrp-out (if upper (upper-slice-loop hrp-lo 0 hn (strbuf-new hn)) hrp-lo))
+                 (let* ((hrp-lo (case-slice-loop hrp 0 hn nil (strbuf-new hn)))
+                        (hrp-out (if upper (case-slice-loop hrp-lo 0 hn t (strbuf-new hn)) hrp-lo))
                         ((sb !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-new total) hrp-out) 49)))
                    (encode-data-loop data5 0 dn spec-const upper (polymod-hrp hrp-lo) 0 sb)))))))))))
 
@@ -264,7 +306,7 @@
                 ((fx> sep 83) (res/Err "bech32: hrp exceeds 83 characters"))
                 ((fx> (fx+ sep 7) n) (res/Err "bech32: checksum too short"))
                 (t
-                 (let* ((hrp (lower-slice-loop s 0 sep (strbuf-new sep)))
+                 (let* ((hrp (case-slice-loop s 0 sep nil (strbuf-new sep)))
                         (data-start (fx+ sep 1))
                         (payload-end (fx- n 6))
                         (payload-len (fx- payload-end data-start))
@@ -328,11 +370,29 @@
          (t (res/Ok (strbuf-to-str sb)))))
       (t
        (let* ((v (byte data i))
-              (ok-mask (ct-byte-range-mask v 0 (fx- in-lim 1)))
-              (nbad (fxor bad (fxxor ok-mask -1)))
+              (nbad (fxor bad (fxand v (fx- 0 in-lim))))
               (nv (fxand v (fx- in-lim 1))))
          (convert-bits-loop data (fx+ i 1) n frombits tobits pad in-lim maxv max-acc
            (fxand (fxor (fxshl acc frombits) nv) max-acc) (fx+ bits frombits) nbad sb)))))
+
+  ;; Convert 5-bit groups to bytes eight groups at a time: SWAR stages close the 3-bit gaps between lanes
+  ;; until 40 bits sit contiguously, then the general loop decides the tail and every padding or range error.
+  (def- bits5-to-8-loop ((data str) (i i64) (n i64) (pad bool) (bad i64) (sb !strbuf)) -> (res/Result str str)
+    (if (fx> (fx+ i 8) n)
+      (convert-bits-loop data i n 5 8 pad 32 255 4095 0 0 bad sb)
+      (let* ((raw (bytes-u64-at data i))
+             (x0 (u64-and (u64-bswap raw) 2242545357980376863))
+             (x1 (u64-or (u64-and x0 2233819500556328704) (u64-and (u64-shl x0 3) 69806859392385272)))
+             (x2 (u64-or (u64-and x1 2303591209936355328) (u64-and (u64-shl x1 6) 2249600790953472)))
+             (x3 (u64-or (u64-and x2 2305840810190438400) (u64-and (u64-shl x2 12) 2199021158400)))
+             (out (u64-shr (u64-bswap (u64-shr x3 21)) 24))
+             (hi (u64-and raw (u64* 72340172838076673 224)))
+             (h1 (u64-or hi (u64-shr hi 32)))
+             (h2 (u64-or h1 (u64-shr h1 16))))
+        (bits5-to-8-loop data (fx+ i 8) n pad
+          (fxor bad (cast (u64-and (u64-or h2 (u64-shr h2 8)) 255)))
+          (strbuf-push-byte! (strbuf-push-u32! sb (cast (u64-and out 4294967295)))
+                             (cast (u64-shr out 32)))))))
 
   ;; Convert byte string data between bit widths (1..8) with strict BIP-173 padding checks and pre-allocation bounds.
   (def bech32-convert-bits ((data str) (frombits i64) (tobits i64) (pad bool)) -> (res/Result str str)
@@ -346,16 +406,34 @@
            (res/Err "bech32: convert-bits output exceeds string limit")
            (let* ((total-bits (fx* n frombits))
                   (out-len (if pad (fx/ (fx+ total-bits (fx- tobits 1)) tobits) (fx/ total-bits tobits))))
-             (if (fx> out-len (bech32-hard-max-len))
-               (res/Err "bech32: convert-bits output exceeds string limit")
-               (let ((in-lim (fxshl 1 frombits))
-                     (maxv (fx- (fxshl 1 tobits) 1))
-                     (max-acc (fx- (fxshl 1 (fx- (fx+ frombits tobits) 1)) 1)))
-                 (convert-bits-loop data 0 n frombits tobits pad in-lim maxv max-acc 0 0 0 (strbuf-new out-len))))))))))
+             (cond
+               ((fx> out-len (bech32-hard-max-len))
+                (res/Err "bech32: convert-bits output exceeds string limit"))
+               ((and (fx= frombits 5) (fx= tobits 8))
+                (bits5-to-8-loop data 0 n pad 0 (strbuf-new out-len)))
+               (t
+                (let ((in-lim (fxshl 1 frombits))
+                      (maxv (fx- (fxshl 1 tobits) 1))
+                      (max-acc (fx- (fxshl 1 (fx- (fx+ frombits tobits) 1)) 1)))
+                  (convert-bits-loop data 0 n frombits tobits pad in-lim maxv max-acc 0 0 0 (strbuf-new out-len)))))))))))
 
   ;; Convert 8-bit payload bytes in data[i..n) into 5-bit groups with zero-padding (branch-free on secret bytes).
   (def- bytes8-to-5-loop ((data str) (i i64) (n i64) (acc i64) (bits i64) (sb !strbuf)) -> str
     (cond
+      ((and (fx= bits 0) (fx<= (fx+ i 5) n))
+       (let ((w (fxor (fxshl (byte data i) 32)
+                      (fxor (fxshl (byte data (fx+ i 1)) 24)
+                            (fxor (fxshl (byte data (fx+ i 2)) 16)
+                                  (fxor (fxshl (byte data (fx+ i 3)) 8) (byte data (fx+ i 4))))))))
+         (bytes8-to-5-loop data (fx+ i 5) n 0 0
+           (strbuf-push-u32! (strbuf-push-u32! sb (fxor (fxshr w 35)
+                                                        (fxor (fxshl (fxand (fxshr w 30) 31) 8)
+                                                              (fxor (fxshl (fxand (fxshr w 25) 31) 16)
+                                                                    (fxshl (fxand (fxshr w 20) 31) 24)))))
+                             (fxor (fxand (fxshr w 15) 31)
+                                   (fxor (fxshl (fxand (fxshr w 10) 31) 8)
+                                         (fxor (fxshl (fxand (fxshr w 5) 31) 16)
+                                               (fxshl (fxand w 31) 24))))))))
       ((fx>= bits 5)
        (let ((nbits (fx- bits 5)))
          (bytes8-to-5-loop data i n acc nbits
@@ -383,8 +461,8 @@
   (def- encode-bytes-emit ((hrp str) (payload str) (spec-const i64) (upper bool) (d5-len i64) (total i64)) -> str
     (let* ((hn (len hrp))
            (d5 (bytes8-to-5-loop payload 0 (len payload) 0 0 (strbuf-new d5-len)))
-           (hrp-lo (lower-slice-loop hrp 0 hn (strbuf-new hn)))
-           (hrp-out (if upper (upper-slice-loop hrp-lo 0 hn (strbuf-new hn)) hrp-lo))
+           (hrp-lo (case-slice-loop hrp 0 hn nil (strbuf-new hn)))
+           (hrp-out (if upper (case-slice-loop hrp-lo 0 hn t (strbuf-new hn)) hrp-lo))
            ((sb !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-new total) hrp-out) 49)))
       (encode-data5-ct-loop d5 0 d5-len spec-const upper (polymod-hrp hrp-lo) sb)))
 
@@ -399,10 +477,9 @@
         ((fx= hn 0) (res/Err "bech32: empty hrp"))
         ((fx> hn 83) (res/Err "bech32: hrp exceeds 83 characters"))
         (t
-         (let ((sc (scan-case-loop hrp 0 hn -1 0 0 -1)))
+         (let ((e (hrp-scan-error hrp hn)))
            (cond
-             ((not (scaninfo-ok sc)) (res/Err "bech32: invalid hrp character"))
-             ((and (scaninfo-has-lo sc) (scaninfo-has-hi sc)) (res/Err "bech32: mixed case hrp"))
+             ((not (null e)) (res/Err e))
              (t (res/Ok (encode-bytes-emit hrp payload spec-const upper d5-len total)))))))))
 
   ;; Encode raw 8-bit payload bytes as lowercase BIP-173 Bech32 (for example age1... public keys).

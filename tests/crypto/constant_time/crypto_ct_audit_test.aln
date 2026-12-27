@@ -64,6 +64,9 @@
        "    (bytes8-to-5-loop sk 0 (len sk) 0 0 (strbuf-new (fx/ (fx+ (fx* (len sk) 8) 4) 5))))\n"
        "  (def ct-b32-enc-data5 ((d5 str)) -> str\n"
        "    (encode-data5-ct-loop d5 0 (len d5) 1 t (polymod-hrp \"age-secret-key-\") (strbuf-new (fx+ (len d5) 6))))\n"
+       "  (def ct-b32-dec-char ((c i64)) -> i64 (ct-charset-dec c))\n"
+       "  (def ct-b32-dec-data ((s str)) -> i64\n"
+       "    (decaccum-bad (decode-data-loop s 0 (fx- (len s) 6) (len s) 1 0 (strbuf-new (len s)))))\n"
        "  (def neg-b32-range-br ((sk str)) -> i64\n"
        "    (let ((v (byte sk 0))) (if (fx>= v 128) (ct-spin 64 v) 0)))\n"))
 
@@ -120,7 +123,7 @@
                (hpke-probes))
        "\n"
        (inject (sh/read-file-or "lib/bech32.aln" "")
-               "encode-bytes-emit ct-b32-bytes8-to-5 ct-b32-enc-data5 neg-b32-range-br"
+               "encode-bytes-emit ct-b32-bytes8-to-5 ct-b32-enc-data5 ct-b32-dec-char ct-b32-dec-data neg-b32-range-br"
                (bech32-probes))
        "\n"
        (inject (sh/read-file-or "lib/argon2.aln" "")
@@ -158,6 +161,7 @@
        "           (print (len (age/ct-age-wrap-core k32 k32 k32 k16))) (print (age/ct-age-unwrap-core k32 k32 k32 k32))\n"
        "           (print (age/neg-age-mac-br k16 \"hdr\")) (print (age/neg-age-nonce-br 5))\n"
        "           (print (len (b32/ct-b32-bytes8-to-5 k32))) (print (len (b32/ct-b32-enc-data5 (b32/ct-b32-bytes8-to-5 k32))))\n"
+       "           (print (b32/ct-b32-dec-char (byte k32 0))) (print (b32/ct-b32-dec-data k32))\n"
        "           (print (len (b32/encode-bytes-emit \"age-secret-key-\" k32 1 t 52 74)))\n"
        "           (print (b32/neg-b32-range-br k32))\n"
        "           (print (a2/ct-a2-b2b-keyed k32 \"m\")) (print (len (a2/blake2b-hmac k32 \"m\")))\n"
@@ -196,6 +200,8 @@
         "age/ct-age-unwrap-core:2s"
         "bech32/ct-b32-bytes8-to-5:0s"
         "bech32/ct-b32-enc-data5:0s"
+        "bech32/ct-b32-dec-char:0x"
+        "bech32/ct-b32-dec-data:0s"
         "bech32/encode-bytes-emit:1s"
         "argon2/ct-a2-b2b-keyed:0s,1s"
         "argon2/blake2b-hmac:0s,1s"
