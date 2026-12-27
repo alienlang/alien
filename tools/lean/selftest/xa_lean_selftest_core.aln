@@ -2743,6 +2743,40 @@
     (bytes-concat (xal-rev-append pfxs (cons leaf sfxs)))
     (xal-st-nest-str open (fx- d 1) leaf close (cons open pfxs) (cons close sfxs))))
 
+;; Build a list of `2 * n` alternating key/value strings `"k0" "v0" ...` for `xal-emit-map-lit` tests.
+(def- xal-st-map-kv-list ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (xal-st-map-kv-list (fx+ i 1) n (cons (cat "v" (str i)) (cons (cat "k" (str i)) acc)))))
+
+;; Build a list of `n` operand strings `"0" .. "<n-1>"` for `xal-fold-infix` tests.
+(def- xal-st-infix-list ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (xal-st-infix-list (fx+ i 1) n (cons (str i) acc))))
+
+;; Verify `xal-emit-map-lit` and `xal-fold-infix` exact parity (empty, odd, ordering) and O(N) large-N output.
+(def- xal-st-map-infix-ok () -> bool
+  (let* ((m-big (xal-emit-map-lit (xal-st-map-kv-list 0 2000 nil) "aMapEmpty"))
+         (m-pfx (strbuf-to-str (xal-sb-push-repeat (strbuf-new 18000) "(aMapPut " 2000)))
+         (i-big (xal-fold-infix "-" (xal-st-infix-list 0 2000 nil) "x"))
+         (i-pfx (strbuf-to-str (xal-sb-push-byte-rep (strbuf-new 2000) 40 2000))))
+    (and (equal (xal-emit-map-lit nil "aMapEmpty") "aMapEmpty")
+         (equal (xal-emit-map-lit (list "k1") "aMapEmpty") "aMapEmpty")
+         (equal (xal-emit-map-lit (list "k1" "v1") "aMapEmpty") "(aMapPut aMapEmpty k1 v1)")
+         (equal (xal-emit-map-lit (list "k1" "v1" "k2") "base") "(aMapPut base k1 v1)")
+         (equal (xal-emit-map-lit (list "k1" "v1" "k2" "v2" "k3" "v3") "aMapEmpty")
+                "(aMapPut (aMapPut (aMapPut aMapEmpty k1 v1) k2 v2) k3 v3)")
+         (equal (sub m-big 0 18009) (cat m-pfx "aMapEmpty"))
+         (equal (sub m-big 18000 18023) "aMapEmpty k0 v0) k1 v1)")
+         (equal (sub m-big (fx- (len m-big) 14) (len m-big)) ") k1999 v1999)")
+         (equal (xal-fold-infix "+" nil "a") "a")
+         (equal (xal-fold-infix "+" (list "b") "a") "(a + b)")
+         (equal (xal-fold-infix "-" (list "1" "2" "3") "x") "(((x - 1) - 2) - 3)")
+         (equal (sub i-big 0 2001) (cat i-pfx "x"))
+         (equal (sub i-big 1999 2011) "(x - 0) - 1)")
+         (equal (sub i-big (fx- (len i-big) 9) (len i-big)) ") - 1999)"))))
+
 ;; Verify wide `match` extraction (1500 arms), 600 typed defs, and 1500-deep arithmetic/fix61 trees run in O(N).
 (def xal-st-wide-match () !io
   (let* ((arms (xal-st-wide-match-arms 0 1500 nil))
@@ -2758,7 +2792,7 @@
          (p4 (xal-parse-lisp s4))
          (p5 (xal-parse-lisp s5))
          (ok
-           (if (and (car p1) (car p2) (car p3) (car p4) (car p5))
+           (if (and (xal-st-map-infix-ok) (car p1) (car p2) (car p3) (car p4) (car p5))
              (bind (ok1 c1 _d1 _l1) (xal-translate-program-opts (cdr p1) "WideMatch1" t)
                (bind (ok2 c2 _d2 _l2) (xal-translate-program-opts (cdr p2) "WideMatch2" t)
                  (bind (ok3 c3 d3 _l3) (xal-translate-program-opts (cdr p3) "WideTyped" t)
