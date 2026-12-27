@@ -1,7 +1,7 @@
 ;;; tests/ml/cpu/hot_kernels/m45_cpu_opt_hot_batch2_test.aln -- Fail-closed --fail-on-opt-fallback gates & bit-exact parity
 ;;; for Wave 9E CPU ML hot kernels (Batch 2, disjoint from m44).
-;;; Locks in exact active target-function sets and 0 target fallbacks across 47 ;; @opt-hot kernels in 10 lib/ml/ modules,
-;;; plus bit-exact differential, edge-case (NaN/Inf/subnormal/-0.0/empty/singleton/large), and fail-closed parity checks.
+;;; Locks in exact active target sets and 0 target fallbacks across 64 hot kernels in 11 modules.
+;;; Includes bit-exact differential, edge-case, and fail-closed parity checks.
 ;;;
 ;;; Run:
 ;;;   ./build/alien -O2 --lib-dir lib --file tests/ml/cpu/hot_kernels/m45_cpu_opt_hot_batch2_test.aln --run main
@@ -39,7 +39,7 @@
 (def- try-err-p ((r any) (needle str)) -> bool
   (and (vecp r) (eq (at r 0) 'err) (has-sub (str (at r 1)) needle)))
 
-;; Expected (file expected-targets require-zero-total-bailouts) specs covering all 47 ;; @opt-hot kernels across 10 modules.
+;; Each spec pins a module's hot kernels and whether all its functions must compile without fallbacks.
 (def- opt-hot-specs () -> (list any)
   (list (vec "lib/ml/autograd.aln"
              (list "ml.autograd/find-index-i64" "ml.autograd/i64-member-p"
@@ -49,6 +49,17 @@
              (list "ml.ops/concat-axis-dim" "ml.ops/concat-validate-loop" "ml.ops/drop-i64"
                    "ml.ops/shape-broadcasts-into-eq" "ml.ops/shape-has-zero-p"
                    "ml.ops/singleton-shape" "ml.ops/zero-strides")
+             t)
+        (vec "lib/ml/optim.aln"
+             (list "ml.optim/adamw-f32-loop" "ml.optim/adamw-f64-loop"
+                   "ml.optim/clip-f32-loop" "ml.optim/clip-f64-loop"
+                   "ml.optim/peak-f32-loop" "ml.optim/peak-f64-loop"
+                   "ml.optim/sgd-decay-f32-loop" "ml.optim/sgd-decay-f64-loop"
+                   "ml.optim/sgd-f32-loop" "ml.optim/sgd-f64-loop"
+                   "ml.optim/sgd-grad-f32-loop" "ml.optim/sgd-grad-f64-loop"
+                   "ml.optim/sgd-plain-f32-loop" "ml.optim/sgd-plain-f64-loop"
+                   "ml.optim/sum-sq-f32-loop" "ml.optim/sum-sq-scaled-f32-loop"
+                   "ml.optim/sum-sq-scaled-f64-loop")
              t)
         (vec "lib/ml/plan_mods/fuse.aln"
              (list "ml.fuse/add-consumers-loop" "ml.fuse/cpu-hex-push"
@@ -661,13 +672,13 @@
 (def- check-tbe-and-prefill-probe! () -> bool (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "m45_probe" (lambda ((d str)) -> bool (run-probe-in-dir d))))
 
-;; Runs all 47 @opt-hot gates in parallel plus bit-exact differential & edge-case parity checks.
+;; Runs all 64 @opt-hot gates in parallel plus bit-exact differential & edge-case parity checks.
 (def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((specs (opt-hot-specs))
          (jobs (make-opt-jobs specs nil))
          (res (sh/run-parallel 2 jobs))
          (tot (check-opt-results specs res 0)))
-    (chk "exact 47 @opt-hot kernels verified" (fx= tot 47))
+    (chk "exact 64 @opt-hot kernels verified" (fx= tot 64))
     (check-kv-pager)
     (check-recsys)
     (check-fuse)
