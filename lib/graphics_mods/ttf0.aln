@@ -475,19 +475,13 @@
   (def- fill-flag-rep! ((flags !u8-vec) (idx i64) (end i64) (fl i64)) -> !u8-vec
     (if (fx>= idx end) flags (fill-flag-rep! (u8-vec-set flags idx fl) (fx+ idx 1) end fl)))
 
-  ;; Stores 32-bit unsigned integer `v` little-endian into `flags[0..4)` without pulling in u8-vec-set-u32 runtime.
+  ;; Stores the checked flag-stream cursor or error sentinel as one little-endian word.
   (def- fl-put-pos! ((flags !u8-vec) (v i64)) -> !u8-vec
-    (let* (((f1 !u8-vec) (u8-vec-set flags 0 (fxand v 255)))
-           ((f2 !u8-vec) (u8-vec-set f1 1 (fxand (fxshr v 8) 255)))
-           ((f3 !u8-vec) (u8-vec-set f2 2 (fxand (fxshr v 16) 255))))
-      (u8-vec-set f3 3 (fxand (fxshr v 24) 255))))
+    (u8-vec-set-u32 flags 0 v))
 
   ;; Reads `next-pos` stored by `fl-put-pos!` from `flags[0..4)` (`-1` on error).
   (def- fl-get-pos ((flags &u8-vec)) -> i64
-    (fx- (fxor (u8-vec-ref flags 0)
-               (fxor (fxshl (u8-vec-ref flags 1) 8)
-                     (fxor (fxshl (u8-vec-ref flags 2) 16)
-                           (fxshl (u8-vec-ref flags 3) 24)))) 1))
+    (fx- (u8-vec-u32-at flags 0) 1))
 
   ;; Decodes repeat-compressed simple-glyph flag bytes into flags[4..4+npts); writes `next-pos+1` (`0` on error) to flags[0..4).
   (def- read-flags! ((flags !u8-vec) (data str) (pos i64) (gend i64) (idx i64) (end i64)) -> !u8-vec
