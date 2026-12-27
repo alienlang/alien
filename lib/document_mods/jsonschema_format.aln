@@ -156,8 +156,8 @@
       ((11) (let ((n (len s)))
               (or (and (fx>= n 4) (_cu/alpha? (byte s 0)) (fx= (uri-abs-fast s n) 1))
                   (and (fx>= (bytes-find-non-ascii s 0) n) (ok? (uri-struct s))))))
-      ((12) (and (fx<= (len s) 65536) (valid-utf8? s) (uri-abs? (iri-escape s))))
-      ((13) (and (fx<= (len s) 65536) (valid-utf8? s) (ok? (uri-struct (iri-escape s)))))
+      ((12) (and (fx<= (len s) 65536) (uri-abs? (iri-escape s))))
+      ((13) (and (fx<= (len s) 65536) (ok? (uri-struct (iri-escape s)))))
       ((14) (ok? (uri/uri-template-parse s)))
       ((15) (json-pointer? s 0 (len s)))
       ((16) (rel-pointer? s))
@@ -582,23 +582,31 @@
   (def- auth-end ((s str) (i i64) (n i64)) -> i64
     (if (or (fx>= i n) (let ((b (byte s i))) (or (fx= b 47) (fx= b 63) (fx= b 35)))) i (auth-end s (fx+ i 1) n)))
 
-  ;; Percent-encodes the non-ASCII bytes of an IRI so it can be checked as a URI.
+  ;; Rewrites an IRI as a URI to check: each code point RFC 3987 allows becomes one %47, anything else a space.
   (def- iri-escape ((s str)) -> str
     (let ((n (len s)))
-      (if (fx>= (bytes-find-non-ascii s 0) n) s (strbuf-to-str (iri-esc-loop s 0 n (strbuf-new (fx+ n 32)))))))
+      (if (fx>= (bytes-find-non-ascii s 0) n) s
+        (let ((q (bytes-find-byte s 0 63)) (h (bytes-find-byte s 0 35)))
+          (strbuf-to-str (iri-esc-loop s 0 n (if (fx< q 0) n q) (if (fx< h 0) n h) (strbuf-new (fx+ n 32))))))))
 
-  ;; Writes s[i, n) with bytes >= 128 as %HH, copying ASCII runs in whole slices via bytes-find-non-ascii.
-  (def- iri-esc-loop ((s str) (i i64) (n i64) (out !strbuf)) -> !strbuf
-    (if (fx>= i n)
-      out
-      (let ((j (bytes-find-non-ascii s i)))
-        (if (fx>= j n)
-          (strbuf-push-slice! out s i n)
-          (let* ((b (byte s j))
-                 ((o1 !strbuf) (if (fx> j i) (strbuf-push-slice! out s i j) out))
-                 ((o2 !strbuf) (strbuf-push-u16! (strbuf-push-byte! o1 37)
-                                 (fxor (_cu/hex-digit-2 (fxshr b 4)) (fxshl (_cu/hex-digit-2 (fxand b 15)) 8)))))
-            (iri-esc-loop s (fx+ j 1) n o2))))))
+  ;; Writes s[i, n) escaped, copying ASCII runs and stopping at the first bad code point; s[q, h) is the query.
+  (def- iri-esc-loop ((s str) (i i64) (n i64) (q i64) (h i64) (out !strbuf)) -> !strbuf
+    (let ((j (bytes-find-non-ascii s i)))
+      (if (fx>= j n)
+        (strbuf-push-slice! out s i n)
+        (bind ((ni i64) (cp i64)) (utf8-decode-raw s j n)
+          (let (((o1 !strbuf) (strbuf-push-slice! out s i j)))
+            (if (and (fx> ni 0) (iri-cp? cp (and (fx> j q) (fx< j h))))
+              (iri-esc-loop s ni n q h (strbuf-push-str! o1 "%47"))
+              (strbuf-push-byte! o1 32)))))))
+
+  ;; True when RFC 3987 allows non-ASCII code point c: ucschar, or iprivate inside the query.
+  (def- iri-cp? ((c i64) (query bool)) -> bool
+    (cond
+      ((or (fx< c 160) (fx>= (fxand c 65535) 65534)) nil)
+      ((or (and (fx>= c 57344) (fx<= c 63743)) (fx>= c 983040)) query)
+      ((fx< c 65536) (not (or (and (fx>= c 64976) (fx<= c 65007)) (fx>= c 65520))))
+      (t (or (fx< c 917504) (fx>= c 921600)))))
 
   ;; RFC 6901 pointer: empty, or "/" tokens where "~" is followed by 0 or 1.
   (def- json-pointer? ((s str) (i i64) (n i64)) -> bool

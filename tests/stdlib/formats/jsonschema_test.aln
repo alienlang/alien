@@ -220,8 +220,12 @@
                                         (ok "'http://%E4%BE%8B.%E3%83%86/'") (ok "'http://0x7f.1/'") (ok "'http://u@a.0x1:80/p'") (no "'http://a.0x1:x/'")
                                         (no "'http://a.%zz/'") (no "'http://%E4%BE%8B/%0'")))
     (scf "iri" "{'format': 'iri'}" (list (ok "'http://\\u4f8b\\u3048.\\u30c6\\u30b9\\u30c8/'") (ok "'http://u@\\u4e2d.\\u4e2d:80/a?b#c'") (ok "'http://\\u00e9.fr/'")
-                                        (no "'http://\\u4e2d.\\u4e2d:x/'") (no "'http://\\u4e2d \\u4e2d/'") (no "'//\\u4e2d.\\u4e2d/'")))
-    (scf "iri-reference" "{'format': 'iri-reference'}" (list (ok "'//\\u4e2d.\\u4e2d/x'") (ok "'\\u00e9/a:b'") (no "'\\u00e9:a'")))
+                                        (no "'http://\\u4e2d.\\u4e2d:x/'") (no "'http://\\u4e2d \\u4e2d/'") (no "'//\\u4e2d.\\u4e2d/'")
+                                        (ok "'http://a/?\\ue000#x'") (ok "'http://a/\\u00a0\\ud7ff\\uf900\\ufdcf\\ufdf0\\uffef'") (ok "'http://a/\\ud83d\\ude00'") (no "'http://a/\\ue000'")
+                                        (no "'http://a/?x#\\ue000'") (no "'http://a/#?\\ue000'") (no "'http://\\uf8ff/'") (no "'http://a/\\u0085'") (no "'http://a/\\ufdd0'")
+                                        (no "'http://a/\\ufff0'") (no "'http://a/?\\ufffe'") (no "'http://a/\\ud83f\\udffe'") (no "'http://a/\\udb40\\udc01'")
+                                        (ok "'http://a/\\udb44\\udc00'") (no "'http://a/\\udb80\\udc00'") (ok "'http://a/?\\udb80\\udc00'")))
+    (scf "iri-reference" "{'format': 'iri-reference'}" (list (ok "'//\\u4e2d.\\u4e2d/x'") (ok "'\\u00e9/a:b'") (no "'\\u00e9:a'") (ok "'?\\ue000'") (no "'\\ue000'")))
     (scf "uri-reference" "{'format': 'uri-reference'}" (list (ok "'/abc'") (ok "'#frag'") (no "'\\\\\\\\WINDOWS\\\\fileshare'")))
     (scf "uuid" "{'format': 'uuid'}" (list (ok "'2EB8AA08-AA98-11EA-B4AA-73B441D16380'") (ok "'2eb8aa08-aa98-11ea-b4aa-73b441d16380'") (no "'2eb8aa08-aa98-11ea-b4aa-73b441d1638'") (no "'2eb8aa08aa9811eab4aa73b441d16380'")))
     (scf "json-pointer" "{'format': 'json-pointer'}" (list (ok "''") (ok "'/foo/bar~0/baz~1/%a'") (no "'/foo/bar~'") (no "'foo'")))
@@ -817,7 +821,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; SHA-256 of every pinned result; identical on -O1, -O2, GC64K and AArch64.
-(def- expected-digest () -> str "2872513e2db8694757339a4e6f88c054135e114266dbb8df2f56fadda4124c83")
+(def- expected-digest () -> str "a776e1e4ccc57c8a5af3d72806c2c621ad127aee295e52581da234491232160b")
 
 ;; Joins failure labels.
 (def- join-fails ((xs (list str))) -> str
