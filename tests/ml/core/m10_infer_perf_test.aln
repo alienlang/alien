@@ -919,7 +919,7 @@
 ;; A sqrt(-1) control then proves the traps are live. clang gets its own build: it may emit signaling
 ;; vector compares for quiet predicates, so the range tests must not compare NaN lanes in the FPU.
 (def- test-unary-fp-traps! ((sess rt/RtSession) (tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let ((clang (sh/sys-which "clang")))
+  (let ((clang (sh/which "clang")))
     (unary-fp-traps-cc! sess tmpdir (sh/sys-which "gcc") "gcc")
     (if (null clang)
       (let ((_p (print "  [SKIP] Gate 13d clang trapping daemon: clang not found"))) t)

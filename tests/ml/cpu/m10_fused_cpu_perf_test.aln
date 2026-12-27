@@ -1292,7 +1292,7 @@
 ;; Gate 8: GCC and Clang daemons that trap FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO survive every edge value.
 (def- gate8-fp-traps! ((sess rt/RtSession) (tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let ((gcc (sh/sys-which "gcc"))
-        (clang (sh/sys-which "clang")))
+        (clang (sh/which "clang")))
     (if (null gcc)
       (print "[SKIP] Gate 8 GCC trapping daemon: gcc not found")
       (trap-cc! sess tmpdir gcc "gcc"))
