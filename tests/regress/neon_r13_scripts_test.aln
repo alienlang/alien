@@ -1085,7 +1085,7 @@
         "update-bench-docs fails closed when touch generator exists without results"))
     t))
 
-;; Verify tests/media/run_media_tests.aln CLI flags (--help, -h, unknown flag) and longest-def 150 vs 151 EOF boundary.
+;; Verify tests/media/run_media_tests.aln CLI flags (--help, -h, unknown flag) and the 150 vs 151 EOF boundary of runner.hygiene's longest-def-src.
 (def- test-media-runner-pins ((root str) (work str)) -> bool (!fs !exec)
   (let* ((runner (cat root "/build/alien-run"))
          (lib-dir (cat root "/lib"))
@@ -1106,8 +1106,8 @@
     ;; Pin longest-def-src EOF boundary: 150-line final def passes, 151-line final def (with or without trailing blanks) fails.
     (let ((probe-file (cat work "/probe_longest_def.aln")))
       (write-file probe-file
-        (cat (read-file media-script) "\n"
-             (r13-lines!
+        (cat (r13-lines!
+               "(import runner.hygiene :only (longest-def-src))"
                "(def probe-mk-lines ((n i64) (acc (list str))) -> (list str)"
                "  (if (fx<= n 0) acc (probe-mk-lines (fx- n 1) (cons \"  1\" acc))))"
                "(def- probe-join-lines ((xs (list str)) (b !strbuf) (sep bool)) -> str"

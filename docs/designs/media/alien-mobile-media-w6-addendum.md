@@ -190,7 +190,7 @@ Every new buffer, table, descriptor, and setup loop is charged in closed form wi
 
 ### 5.1 Status of Wasm32 Codec Allowlist Promotion
 
-- W5 promoted all 16 codec and media modules (`png_geom`, `png_unfilter`, `png_zlib`, `png_filter`, `png`, `webp_lossless`, `image`, `media_decode`, all `media_*`; now 20 probes incl. W4/W7) onto [`tests/media/wasm_parity_test.aln`](../../../tests/media/wasm_parity_test.aln#L1) under `--wasm-max-pages 4096` (256 MiB) on pinned Node (`v24.19.0`) and Bun (`1.3.11`), and retired `wasm-blocker` in [`tests/media/run_media_tests.aln`](../../../tests/media/run_media_tests.aln#L479).
+- W5 promoted all 16 codec and media modules (`png_geom`, `png_unfilter`, `png_zlib`, `png_filter`, `png`, `webp_lossless`, `image`, `media_decode`, all `media_*`; now 20 probes incl. W4/W7) onto [`tests/media/wasm_parity_test.aln`](../../../tests/media/wasm_parity_test.aln#L1) under `--wasm-max-pages 4096` (256 MiB) on pinned Node (`v24.19.0`) and Bun (`1.3.11`), and retired `wasm-blocker` in [`run-wasm-parity`](../../../tests/media/runner/wasm.aln#L54).
 - W6-E adds: (1) an `r4_primitives` probe covering all 8 R4 builtins (Wasm32 bit-identity vs x86-64 AVX2/SSSE3 and AArch64 NEON on all 4 `(wasm32-wasi | wasm32-web) x (simd | nosimd)` cells).
   - (2) a `media_wasm_demo` H4 probe (zero host imports, linear-memory OOB rejection without trapping, repeated-call memory stability under `--wasm-max-pages 4096`, pixel-exact vs native x86-64 `-O2`); (3) cleanup of stale "waits for addendum" wording in [Design Section 6.5](alien-mobile-media-design.md#65-wasm32-builds-and-the-parallel-pool) and Section 10.2 W1 on landing.
 
