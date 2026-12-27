@@ -6,6 +6,19 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Zstandard workspace, small and incompressible frames:** The zero-allocation runner now decodes more one-block
+  frames without entering the block stages, and reuses tables it already holds. Against the previous workspace at
+  `-O2` (medians of 9 interleaved rounds, AMD EPYC 9D64, shared host):
+  - Raw frames: 2.27x to 3.29x at 64 bytes to 128 KiB. Raw blocks use the SIMD byte copy.
+  - Literal-only frames: 1.44x at 1 KiB and 1.14x at 4 KiB. They no longer parse the Huffman tree twice.
+  - JSON frames of 128 and 200 bytes: 1.22x and 1.25x. Frames without a content size: 1.07x at 4 KiB.
+  - Frames that send their own tables with a dictionary: 1.08x at 64 KiB, now 1.07x C `libzstd` 1.5.5, and 0 B of
+    warm allocation where each frame used to allocate 544 B.
+  - Predefined tables stay in place between frames, so a run of small frames builds them once.
+  - The nine `bench/zstd` workloads moved by 0.5% or less, and small frames still trail `libzstd`: 1.38x its time at
+    128 bytes and 1.89x with a dictionary.
+  - A program that uses the runner shrinks at `-Os`: `.text` falls by 512 B on x86-64 and 992 B on AArch64, and Wasm32
+    code by 1,166 B. Standalone `zstd/decompress` and `decompress-limits` are unchanged.
 - **Hopper `sm_90a` WGMMA grouped GEMM, FA3 D=128 barrier reduction, and cuBLASLt autotuning:**
   Upgraded `wgmma_standalone_gemm.aln` from a 3-stage TMA ring (148 KB) to a 4-stage bitwise-indexed
   ring (216 KB, `GROUP_M=16` L2 super-tile swizzle), switched consumer `mbar_empty` arrivals to

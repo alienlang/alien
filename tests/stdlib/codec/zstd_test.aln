@@ -1683,6 +1683,85 @@
          ok-dc1 ok-dc2 (fx= (z/dctx-decoded-len dc3) 3)
          (w20-wksp-check cases))))
 
+;; Turns `(hex-frame dict ok? want)` rows into workspace cases under the default caps.
+(def- wksp-hex-cases ((rows (list (tuple str z/Dictionary bool str))))
+    -> (list (tuple str i64 i64 z/Dictionary i64 i64 bool str))
+  (if (null rows) nil
+    (let* ((row (car rows)) (fr (hex (at row 0))))
+      (cons (vec fr 0 (len fr) (at row 1) 67108864 8388608 (at row 2) (at row 3)) (wksp-hex-cases (cdr rows))))))
+
+;; Ordered frames for the one-block fast path and the predefined-table mark, on one workspace. libzstd 1.5.5 wrote
+;; the compressed ones; the rest are assembled by hand. `fd` is the formatted dictionary with its repeat offsets
+;; changed from the usual 1, 4, 8, and `rd` is raw content whose match lies beyond the frame's 1 KiB window.
+(def- wksp-fast-path-rows ((ed z/Dictionary) (fd z/Dictionary) (rd z/Dictionary)) -> (list (tuple str z/Dictionary bool str))
+  (let* ((mixed "28b52ffd0468fc01000202070cd03d15620a92447616006078fa38fba4c53efad83b13581fe042730c20103c841f7d99a002d266a84a301860041987b0e431250044923d620c78014d00000002004b0b58250608b2e3a014")
+         (mixed-text "alpha_beta_alpha_gamma_gamma_ybeta_beta_alpha_alpha_gamma_delta_alpha_alpha_beta_cabeta_beta_delta_gamma_gamma_alpha_alpha_beta_beta_beta_delta_gamma_rdelta_beta_alpha_mbeta_beta_alpha_gamma_delta_bet")
+         (plain "28b52ffd203c150100a8616c7068615f64656c74615f67616d6d616c7068610400420d382a034046e14a11") (plain-text "alpha_alpha_alpha_delta_gamma_gamma_gamma_alpha_adelta_alpha"))
+    (list
+      ;; Predefined tables standing, dropped by a dictionary repeat lane and rebuilt, an OF-only build, dictionary offsets.
+      (vec mixed ed t mixed-text)
+      (vec plain ed t plain-text)
+      (vec "28b52ffd0760006821048c0000406f626574615f616c02c05b0d3728bc01ad00005070686e626364656c746103002e06f018cc10180bc2c25d68" fd t "delta_ogamma_beta_alpha_gamma_nbgamma_beta_gamma_beta_cdelta")
+      (vec mixed ed t mixed-text)
+      (vec "28b52ffd0460c8000064656c74615f626574615f616c7068615f626574615f6b616cdc0000887068615f6a67616d6d615f616c7068615f03040330e505004504bd01007402647874686574615f7a657073696c6f6e7348445230353a64656c74615f7348445230353a65746105003725887166c1905384dda5ac45ab734f" ed t "delta_beta_alpha_beta_kalpha_delta_alpha_jdelta_gamma_alpha_beta_dbeta_xtheta_zeta_alpha_epsilon_alpha_alpha_epsilon_sHDR05:delta_sHDR05:eta")
+      (vec "28b52ffd23006821041e7d000010486204f0a8c6c161768cdaf23201" fd t "HDR05:beta_gamma_alpha_epsilon")
+      (vec plain ed t plain-text)
+      (vec "28b52ffd23006821041e8500003063796265746103c042e029030d775d" fd t "calpha_alpha_ygamma_delta_beta")
+      (vec mixed ed t mixed-text)
+      ;; Every content-size width and a windowed frame over raw, RLE and empty blocks.
+      (vec "28b52ffd200529000068656c6c6f" ed t "hello")
+      (vec "28b52ffda00500000029000068656c6c6f" ed t "hello")
+      (vec "28b52ffde0050000000000000029000068656c6c6f" ed t "hello")
+      (vec "28b52ffd000029000068656c6c6f" ed t "hello")
+      (vec "28b52ffd20073b00005a" ed t "ZZZZZZZ")
+      (vec "28b52ffd00000320005a" ed t (b/repeat-byte 90 1024))
+      (vec "28b52ffd602c006309005a" ed t (b/repeat-byte 90 300))
+      (vec "28b52ffd2000010000" ed t "")
+      ;; Literal-only blocks, with and without a checksum.
+      (vec "28b52ffd20142d00004d01005a00" ed t (b/repeat-byte 90 20))
+      (vec "28b52ffda0140000002d00004d01005a00" ed t (b/repeat-byte 90 20))
+      (vec "28b52ffd00002d00004d01005a00" ed t (b/repeat-byte 90 20))
+      (vec "28b52ffd04002d00004d01005a005e4183f6" ed t (b/repeat-byte 90 20))
+      (vec "28b52ffd240529000068656c6c6fa36d9f88" ed t "hello")
+      ;; Blocks it must hand back: over the window, wrong size, not last, bad checksum, malformed or trailing bytes.
+      (vec "28b52ffd00000b20005a" ed nil "zstd: invalid block size")
+      (vec "28b52ffd2004190000616263" ed nil "zstd: content size mismatch")
+      (vec "28b52ffd2003180000616263" ed nil "zstd: truncated block header")
+      (vec "28b52ffd240529000068656c6c6f00000000" ed nil "zstd: content checksum mismatch")
+      (vec "28b52ffd20143500004d01005a0001" ed nil "zstd: invalid empty sequence section")
+      (vec "28b52ffd20143500004d01005a8000" ed nil "zstd: invalid empty sequence section")
+      (vec "28b52ffd20152d00004d01005a00" ed nil "zstd: content size mismatch")
+      (vec "28b52ffd04002d00004d01005a0000000000" ed nil "zstd: content checksum mismatch")
+      (vec "28b52ffd20073b00005a00" ed nil "zstd: truncated frame magic")
+      (vec "28b52ffd2028ed0000a864656c74615f626574615f67616d6d64656c74615f020020131bc50b" ed nil "zstd: content size mismatch")
+      (vec "28b52ffd2427ed0000a864656c74615f626574615f67616d6d64656c74615f020020131bc50b00000000" ed nil "zstd: content checksum mismatch")
+      ;; Headers it must hand back: window over the limit, reserved bit, dictionary IDs, an ID byte posing as a block header.
+      (vec "28b52ffd00702d00004d01005a00" ed nil "zstd: window exceeds limit")
+      (vec "28b52ffd08002d00004d01005a00" ed nil "zstd: reserved frame descriptor bit")
+      (vec "28b52ffd0100072d00004d01005a00" ed nil "zstd: missing or mismatched dictionary ID")
+      (vec "28b52ffd0100002d00004d01005a00" ed t (b/repeat-byte 90 20))
+      (vec "28b52ffd01002900000009000061" ed nil "zstd: missing or mismatched dictionary ID")
+      (vec "28b52ffd00008d00005054416e642072756e732e010001c08442" rd t "The quick brown fox jumps over the lazy dog. And runs.")
+      (vec "28b52ffd2107142d00004d01005a00" ed nil "zstd: missing or mismatched dictionary ID")
+      (vec plain ed t plain-text))))
+
+;; Builds tables over a repeat-mode ML lane and returns the slot that holds both the mark and that lane's last entry.
+(def- mark-slot-after-repeat ((ml-lg i64) (slot i64)) -> i64
+  (let* (((fs0 (!i32-vec 320)) (i32-vec-set (i32-vec-set (zw/make-zctx-fscr) 313 12) 260 6))
+         ((fs1 (!i32-vec 320)) (i32-vec-set (i32-vec-set fs0 264 5) 268 ml-lg))
+         ((ft (!i64-vec 1280)) (zw/wksp-build-ftab! nil fs1 (i64-vec-set (zw/make-zctx-ftab) 1279 slot))))
+    (i64-vec-ref ft 1279)))
+
+;; Runs the fast-path rows twice, so every row also follows the last one, and checks the mark's shared slot directly.
+(def- wksp-fast-path-ok? () -> bool
+  (let* ((prep (lambda ((s str)) -> z/Dictionary (match (z/prepare-dict s) ((res/Ok d) d) ((res/Err e) (error e)))))
+         (sd (formatted-dictionary))
+         (fd (prep (cat (sub sd 0 139) (hex "170000000900000029000000") (sub sd 151 (len sd)))))
+         (rd (prep (cat "The quick brown fox jumps over the lazy dog. " (b/repeat-byte 33 2000))))
+         (cases (wksp-hex-cases (wksp-fast-path-rows (z/empty-dictionary) fd rd))))
+    (and (w20-wksp-check (append cases cases))
+         (fx= (mark-slot-after-repeat 9 12345) 12345) (fx= (mark-slot-after-repeat 6 -3) 0))))
+
 ;; Wave-21 Lane-3 regressions: multi-frame `base > 0` long-match (`seq-u8-bulk-at`), multi-frame dict (`seq-u8-dict-at`),
 ;; zero-alloc 1-block prepared-dict & raw/RLE `dctx-try-fast-1blk!`, raw-dict `wksp-try-fast-1blk!`, and zero-copy `budget-stream!`.
 (def- w21-lane3-regressions () -> bool
@@ -1839,7 +1918,7 @@
 
 ;; Wave-20 reusable ZCtx + zero-alloc workspace + sequence ZMM long-match boundary suite.
 (def- wave20-regressions () -> bool
-  (and (w20-zctx-lifecycle-ok?) (w20-zctx-dict-and-longmatch-ok?) (w20-wksp-suite-ok?) (w21-lane3-regressions) (fse-huff-fastpath-regressions)))
+  (and (w20-zctx-lifecycle-ok?) (w20-zctx-dict-and-longmatch-ok?) (w20-wksp-suite-ok?) (w21-lane3-regressions) (fse-huff-fastpath-regressions) (wksp-fast-path-ok?)))
 
 ;; Lists `cnt` one-literal sequences cycling through all nine `(m, dist)` pairs of `{63, 64, 65} x {63, 64, 65}` as `(l m dist)` rows.
 (def- w2-arm64-ops ((i i64) (cnt i64) (acc (list (list i64)))) -> (list (list i64))
