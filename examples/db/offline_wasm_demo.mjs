@@ -58,9 +58,9 @@ function main() { // IndexedDB/OPFS stand-in: O(N) hex chunk lists (Array.push, 
   recover(`checkpoint: generation 2 (${ck.length} B) keeps lsn 6`, '6,3,2,200', () => ck.length < stale.length / 2);
   step('anti-rollback: stale generation rejected', app.query(2, stale, 0) === -1 && app.query(1, s.log, 0) === -1);
   add(2, app.put(7, 4, true, 80, 'Order nozzles')); recover('post-checkpoint: lsn 7, 1 open costing 120', '7,3,1,120');
-  const raw = (c) => app.put(8, 5, false, c, 'Bound', true), hugeK = (k) => app.init(1, k) === -2n;
+  const raw = (c) => app.put(8, 5, false, c, 'Bound', true);
   step('bounds: bad costs rejected', raw(-3) === -1n && raw(-1) === -1n && raw(1e12 + 1) === -1n && raw(1e12) > 0n);
-  step('bounds: huge word index k returns -2 (no fix61 overflow)', hugeK(164703072086692426n) && hugeK(2n ** 60n - 1n));
+  step('bounds: invalid word indices rejected', [-3n, -2n, 164703072086692426n, 2n ** 60n - 1n].every(k => app.init(1, k) === -2n));
   for (let j = 0; j < 140; j++) add(2, app.put(8 + j, 100 + (j % 4), false, 10, 'T'.repeat(200)));
   recover('large c-str replay (>33 KiB, > 67584 hex chars) at lsn 147', '147,7,5,160', (r) => r.log.length > 67584);
   const big = s.log, bck = app.checkpoint(2, big, 3); publish(3, bck);
