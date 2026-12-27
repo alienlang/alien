@@ -63,13 +63,15 @@
     (let* ((n (len s)) (lo (trim-l s 0 n)) (hi (trim-r s lo n)))
       (sub s lo hi)))
 
-  ;; Strict RFC 4648 Base32 decoder for the output of vlt-base32-normalize. Written so that branches and memory
+  ;; Strict RFC 4648 Base32 decoder for upper-case text with optional '=' padding. Written so that branches and memory
   ;; addresses do not depend on the secret text. The static check in secret_codec_ct_test.aln reads compiler dumps at
   ;; -O1 and -O2 for x86-64 and AArch64 of a copy with some parts replaced. That is close to but not the same as the
   ;; shipped code, and -Os is not covered. This is no guarantee about timing.
   (def- b32-dec-any ((s str)) -> (res/Result str str)
-    (b32/base32-decode-ct s (fx- (len s) (b32/base32-pads-ct s)) t "invalid Base32 character"
-                          "non-zero Base32 trailing pad bits" "invalid Base32 length or padding"))
+    (let* ((pads (b32/base32-pads-ct s)) (n (fx- (len s) pads)) (bad "invalid Base32 length or padding"))
+      (if (or (fx= n 0) (and (fx> pads 0) (or (fx> pads 6) (not (fx= (fxand (len s) 7) 0)))))
+        (res/Err bad)
+        (b32/base32-decode-ct s n t "invalid Base32 character" "non-zero Base32 trailing pad bits" bad))))
 
   ;; 20-bit kit checksum: the top bits of SHA-256("AOSVLT-RK1-CHK\0" || key[0..32)).
   (def- rk1-chk20 ((key str)) -> i64

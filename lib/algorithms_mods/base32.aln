@@ -196,6 +196,8 @@
 
   ;; The 35 bytes of a 56-symbol recovery kit (32 key bytes, four zero bits, 20 check bits) written in s[lo..) in either
   ;; case with the separators '-', space and tab, or Err with a KIT-ERR code. Trailing whitespace may include CR and LF;
-  ;; without it, the text must reach position least.
+  ;; without it, the text must reach position least. A start outside s gives KIT-ERR-SHORT.
   (def base32-read-kit-ct ((s str) (lo i64) (least i64)) -> (res/Result str i64)
-    (kit-loop s lo (len s) least 0 0 0 0 0 0 0 0 0)))
+    (if (or (fx< lo 0) (fx> lo (len s)))
+      (res/Err (KIT-ERR-SHORT))
+      (kit-loop s lo (len s) least 0 0 0 0 0 0 lo 0 0))))
