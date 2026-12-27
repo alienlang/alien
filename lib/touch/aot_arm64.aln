@@ -86,14 +86,11 @@
 
   ;; Emit a 16-bit little-endian field.
   (def- le16 ((v i64)) -> str
-    (cat (b1 v) (b1 (fxshr v 8))))
+    (strbuf-to-str (strbuf-push-u16! (strbuf-new 2) (fxand v 65535))))
 
   ;; Emit a 32-bit little-endian field.
   (def- le32 ((v i64)) -> str
-    (cat (b1 v)
-         (b1 (fxshr v 8))
-         (b1 (fxshr v 16))
-         (b1 (fxshr v 24))))
+    (strbuf-to-str (sb-push-u32-le! (strbuf-new 4) v)))
 
   ;; Emit a 64-bit little-endian field (fixnum-safe via nested fxshr).
   (def- le64 ((v i64)) -> str
