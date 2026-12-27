@@ -2161,7 +2161,7 @@
          (j300-raw-t (cat j300-raw pad650)) (j300-z-t (cat j300-z pad650))
          (cx (z/deflate-fixed-ctx))
          ;; 2b. probe-pn > 0 EOS in finish-raw-out (350 KiB ~3.5x text + 105k empty stored blocks + final empty fixed)
-         ;;     and finish-gz-out (350 KiB ~3.5x text member 0 + 550 KiB stored member 1).
+         ;;     and the gzip finish mode (350 KiB ~3.5x text member 0 + 550 KiB stored member 1).
          (t350 (sub txt25 0 358400))
          (t350-probe-raw (cat (r8-dyn-prefix t350) (rep (unhex "000000ffff") 105000) (unhex "0300")))
          (t350-gz (r8-gz-wrap (z/deflate-compress-level t350 1) t350))
@@ -2301,7 +2301,7 @@
          ;; 2. Fresh-window slide-win-buf! fixture (o0 = 600,328 B > 524,616 B) via range-ctx AND 2-member gzip.
          (m1-600k (rep "Q" 600000))
          (m1-600k-gz (z/gzip-compress-level m1-600k 6))
-         ;; 5. Trailing-member CRC & ISIZE corruption (both compressed mode-2 & stored mode-0 in gz-members).
+         ;; 5. Trailing-member CRC & ISIZE corruption (compressed finish mode & stored header mode).
          (m1-c (z/gzip-compress-level "hello-member-1" 6))
          (m1-s (z/gzip-compress-level "stored-member-1" 0)))
     (bind (guard-raw guard-want) (r10-stored-skip-fixture (cat (rep "A" 16384) "!" (rep "B" 16383)) (rep "C" 16384) "!BB")
@@ -2325,7 +2325,7 @@
                 (gz-err (r10-make-garb m0-260k fc17) :gz-mag)
                 (gz-err (r10-make-garb m0-64k fc17) :gz-mag)
                 (gz-err (r10-make-garb (cat m0-2bc m1-badst) fc17) :stored-len)))
-          ("R10 #5 gz-members trailing-member CRC-32 & ISIZE checks (compressed mode-2 & stored mode-0)"
+          ("R10 #5 unified gzip loop trailing-member CRC-32 & ISIZE checks (compressed finish & stored header)"
            (and (gz-bad-tr? (cat m0-2bc m1-c)) (gz-bad-tr? (cat m0-2bc m1-s)))))))))
 
 ;; Wraps raw DEFLATE payload + plaintext in a single RFC 1952 BGZF block (FEXTRA 'B','C' subfield).
@@ -2337,10 +2337,10 @@
 
 ;; Round-11 final surgical-seal regressions (Opus M1/M2, Neon M2):
 ;; 1) Exact 32768 -> 32767 stored-skip-win? boundary at flushed==0 (40,000 B stored + 32,767 B stored + fixed dist=32768 + 250 KiB tail).
-;; 2) ALL 4 gz-members single-member fast-exit CRC-32 & ISIZE checks (single stored, empty+compressed, and single BGZF).
+;; 2) ALL 4 unified-loop single-member fast-exit CRC-32 & ISIZE checks (single stored, empty+compressed, and single BGZF).
 ;; 3) Neon M2 Z_SYNC_FLUSH empty stored block in member 0 + member 1, and Opus M1 64 KiB text + 320 KiB stored-tail gzip.
 (def- t-round11-audit ((tl Tally)) -> Tally
-  (let* (;; 2. ALL 4 gz-members single-member fast-exit CRC-32 & ISIZE checks.
+  (let* (;; 2. ALL 4 unified-loop single-member fast-exit CRC-32 & ISIZE checks.
          (st-s "hello-single-stored-member") (gz-st1 (z/gzip-compress-level st-s 0))
          (ec-s "hello-empty-then-comp") (gz-ec (cat (z/gzip-compress "") (z/gzip-compress-level ec-s 6)))
          (bg-s "hello-single-bgzf-block-data") (gz-bg (r11-bgzf-wrap (z/deflate-compress-level bg-s 6) bg-s))
@@ -2348,7 +2348,7 @@
          (m0-sf-txt (r9-text 294912 1111))
          (m0-sf-gz (r8-gz-wrap (cat (r8-dyn-prefix m0-sf-txt) (unhex "010000ffff")) m0-sf-txt))
          (m1-sf-txt (r9-text 524288 2222))
-         ;; 3b. Opus M1: 64 KiB text + 384 KiB stored tail in one gzip member (sc=327,675 >= 256 KiB -> exercises gz-finish-stored-tail).
+         ;; 3b. Opus M1: 64 KiB text + 384 KiB stored tail in one gzip member (sc=327,675 >= 256 KiB -> exercises the stored-tail finish mode).
          (t64 (rep "T" 65535))
          (txt64 (r9-text 65536 3333))
          (gz-opm1-want (cat txt64 (rep t64 6)))
@@ -2358,7 +2358,7 @@
         ("R11 #1 stored-skip-win? 32768->32767 boundary at flushed==0 (40K+32767+fixed dist=32768+250K tail)"
          (and (fx> (len b32k-raw) 262144) (raw-ok b32k-raw b32k-want)
               (zl-ok (zlib-wrap-cinfo 7 b32k-raw b32k-want) b32k-want)))
-        ("R11 #2 gz-members single-member fast-exit CRC-32 & ISIZE checks (stored, empty+comp, BGZF)"
+        ("R11 #2 unified-loop single-member fast-exit CRC-32 & ISIZE checks (stored, empty+comp, BGZF)"
          (and (gz-ok gz-st1 st-s) (gz-bad-tr? gz-st1)
               (gz-ok gz-ec ec-s) (gz-bad-tr? gz-ec)
               (gz-ok gz-bg bg-s) (gz-bad-tr? gz-bg)))
@@ -2367,11 +2367,11 @@
               (gz-ok gz-opm1 gz-opm1-want) (gz-bad-tr? gz-opm1)))))))
 
 ;; Round-12 final clean-seal regressions (Opus M1/M2, Neon M1/M2, GPT L1/L2, Opus L1):
-;; 1) gz-finish-stored-tail with genuine flushed > 0 (300 KiB comp + 4.0 MiB stored = 4.3 MiB > 4 MiB -> ic=256 KiB rollover!).
+;; 1) stored-tail finish mode with genuine flushed > 0 (300 KiB comp + 4.0 MiB stored = 4.3 MiB > 4 MiB -> ic=256 KiB rollover!).
 ;; 2) Exact lim (tot2 == lim -> Ok) and lim - 1 (tot2 == lim + 1 -> output exceeds limit) for flushed == 0 & flushed > 0.
 ;; 3) Truncated trailer (ep + 8 > end -> "gzip: truncated trailer") for flushed == 0 & genuine flushed > 0.
 ;; 4) Concatenated member 1 after stored-tail member 0 (flushed == 0 comp, genuine flushed > 0 reuse & freeze).
-;; 5) Stored-tail member 0 with genuine flushed > 0 + bad trailing magic, sticky bit 6 parity, and finish-gz-out no-compaction handoff.
+;; 5) Stored-tail member 0 with genuine flushed > 0 + bad trailing magic, sticky bit 6 parity, and gzip finish mode no-compaction handoff.
 (def- t-round12-audit ((tl Tally)) -> Tally
   (let* ((t64 (rep "S" 65535))
          (st-tail (mk-stored-tail t64 7)) (st-want (rep t64 7))
@@ -2392,46 +2392,46 @@
          (b8k (r9-text 8192 8103))
          (w-stk (cat txt300 (rep b8k 8)))
          (gz-stk (r8-gz-wrap (cat (r8-dyn-prefix txt300) (rep (nonfinal-stored-blk b8k) 8) (rep (unhex "000000ffff") 256) (unhex "0300")) w-stk))
-         ;; finish-gz-out GPT L1 no-compaction handoff (400 KiB in 512 KiB acc -> tot >= acc-cap/2)
+         ;; gzip finish mode GPT L1 no-compaction handoff (400 KiB in 512 KiB acc -> tot >= acc-cap/2)
          (txt400 (r9-text 409600 8104)) (gz400 (z/gzip-compress-level txt400 6)))
     (checks tl
-      ("R12 #1 gz-finish-stored-tail genuine flushed > 0 (300K comp + 4.0M stored = 4.3M > 4M -> exact bytes, bad CRC/ISIZE)"
+      ("R12 #1 stored-tail finish mode genuine flushed > 0 (300K comp + 4.0M stored = 4.3M > 4M -> exact bytes, bad CRC/ISIZE)"
        (and (fx> (len w1-big) 4194304) (gz-ok gz1-big w1-big) (gz-bad-tr? gz1-big)))
-      ("R12 #2 gz-finish-stored-tail exact lim (Ok) & lim-1 (output exceeds limit) for flushed==0 & genuine flushed>0"
+      ("R12 #2 stored-tail finish mode exact lim (Ok) & lim-1 (output exceeds limit) for flushed==0 & genuine flushed>0"
        (and (gz-cap? gz0 (len w0) w0) (gz-cap? gz1-big (len w1-big) w1-big)))
-      ("R12 #3 gz-finish-stored-tail truncated trailer (ep + 8 > end -> gzip: truncated trailer) for flushed==0 & genuine flushed>0"
+      ("R12 #3 stored-tail finish mode truncated trailer (ep + 8 > end -> gzip: truncated trailer) for flushed==0 & genuine flushed>0"
        (and (gz-err (sub gz0 0 (fx- (len gz0) 1)) :gz-tr)
             (gz-err (sub gz1-big 0 (fx- (len gz1-big) 1)) :gz-tr)))
-      ("R12 #4 gz-finish-stored-tail concatenated member 1 (flushed==0 comp, genuine flushed>0 reuse & freeze)"
+      ("R12 #4 stored-tail finish mode concatenated member 1 (flushed==0 comp, genuine flushed>0 reuse & freeze)"
        (and (gz-ok (cat gz0 m1c-gz) (cat w0 m1c-s)) (gz-ok (cat gz1 m1c-gz) (cat w1 m1c-s))
             (gz-ok (cat gz1 m1s-gz) (cat w1 m1s-s)) (gz-ok (cat gz16 m1c-gz) (cat w16 m1c-s))))
-      ("R12 #5 stored-tail genuine flushed>0 bad magic, sticky bit 6 parity & finish-gz-out no-compaction handoff"
+      ("R12 #5 stored-tail genuine flushed>0 bad magic, sticky bit 6 parity & gzip finish mode no-compaction handoff"
        (and (gz-err (cat gz1 "BADMAGIC12345678") :gz-mag)
             (gz-ok gz-stk w-stk)
             (gz-ok (cat gz400 m1s-gz) (cat txt400 m1s-s))
             (gz-err (cat gz400 "BADMAGIC12345678") :gz-mag))))))
 
 ;; Round-13 surgical-seal regressions (Opus M1 #1..#4 limit handoffs, GPT M1 bad-CRC stored m1, Neon L1 truncated trailer):
-;; 1) gz-finish-stored-tail (fx- lim tot2) handoff (flushed==0 & flushed>0, comp & stored m1 -> exact lim Ok, lim-1 Err).
-;; 2) finish-gz-out (fx- lim tot) handoff across ALL 3 arms (flushed==0 tot<=64K, flushed==0 tot>64K, flushed>0).
-;; 3) gz-members mode 0 (after stored m0) (fx- lim tot) handoff (stored m0 + comp/stored m1 -> exact lim Ok, lim-1 Err).
-;; 4) gz-members mode 2 (fx- lim olen) handoff across BOTH keep-buf=t (<=1 MiB) and keep-buf=nil (>1 MiB) 3-member streams.
+;; 1) stored-tail finish mode (fx- lim tot2) handoff (flushed==0 & flushed>0, comp & stored m1 -> exact lim Ok, lim-1 Err).
+;; 2) gzip finish mode (fx- lim tot) handoff across flushed==0 (small & >64K) and flushed>0.
+;; 3) gzip header mode (after stored m0) (fx- lim tot) handoff (stored m0 + comp/stored m1 -> exact lim Ok, lim-1 Err).
+;; 4) gzip finish mode limit handoff across 3 small members and a 3-member stream with a >1 MiB middle member.
 ;; 5) GPT M1 stored-tail m0 + bad-CRC stored m1 & Neon L1 truncated stored-tail trailer (7B/1B/0B).
 (def- t-round13-audit ((tl Tally)) -> Tally
   (let* ((t64 (rep "S" 65535))
          (st6 (mk-stored-tail t64 6)) (st6-w (rep t64 6))
          (p64 (r9-text 65536 9101)) (p300 (r9-text 307200 9102)) (p100 (r9-text 102400 9103))
          (p32 (r9-text 32768 9104)) (p40 (r9-text 40960 9105)) (p10 (r9-text 10240 9106)) (p1100 (r9-text 1150000 9107))
-         ;; #1: gz-finish-stored-tail (fx- lim tot2) handoff (flushed==0 & flushed>0; 5 remaining * 65535 = 327675 >= 262144!)
+         ;; #1: stored-tail finish mode (fx- lim tot2) handoff (flushed==0 & flushed>0; 5 remaining * 65535 = 327675 >= 262144!)
          (m0-st0-w (cat p64 st6-w)) (m0-st0-gz (r8-gz-wrap (cat (r8-dyn-prefix p64) st6) m0-st0-w))
          (m0-st1-w (cat p300 st6-w)) (m0-st1-gz (r8-gz-wrap (cat (r8-dyn-prefix p300) st6) m0-st1-w))
          (m1-100c (z/gzip-compress-level p100 6)) (m1-100s (z/gzip-compress-level p100 0))
          (st0-w (cat m0-st0-w p100)) (st1-w (cat m0-st1-w p100))
-         ;; #2..#4: finish-gz-out & gz-members mode 0 / mode 2 limit handoffs
+         ;; #2..#4: gzip finish mode & gzip header / finish modes limit handoffs
          (g32 (z/gzip-compress-level p32 6)) (g100 (z/gzip-compress-level p100 6)) (g300 (z/gzip-compress-level p300 6))
          (g40 (z/gzip-compress-level p40 6)) (g10 (z/gzip-compress-level p10 6)) (g1100 (z/gzip-compress-level p1100 6))
          (nm0 (len m0-st0-gz))
-         ;; #6: Opus R15 L1 1-byte-after-rollover edge on finish-raw-out (262145+1 B) and finish-gz-out (262145 + 18*229377 + 1 B)
+         ;; #6: Opus R15 L1 1-byte-after-rollover edge on finish-raw-out (262145+1 B) and gzip finish mode (262145 + 18*229377 + 1 B)
          (r15-raw-p (r9-text 262145 9115))
          (r15-gz-p (cat (r9-text 262145 9116) (rep (r9-text 229377 9117) 18) "Q"))
          (r15-gz-ok (match (z/gzip-decompress-limit (z/gzip-compress-level r15-gz-p 1) 8388608)
@@ -2440,18 +2440,18 @@
                                        (fx= (z/crc32 o) (z/crc32 r15-gz-p))))
                       ((res/Err _) nil))))
     (checks tl
-      ("R13 #1 gz-finish-stored-tail (fx- lim tot2) handoff (flushed==0 & flushed>0, comp & stored m1)"
+      ("R13 #1 stored-tail finish mode (fx- lim tot2) handoff (flushed==0 & flushed>0, comp & stored m1)"
        (and (gz-cap? (cat m0-st0-gz m1-100c) (len st0-w) st0-w)
             (gz-cap? (cat m0-st0-gz m1-100s) (len st0-w) st0-w)
             (gz-cap? (cat m0-st1-gz m1-100c) (len st1-w) st1-w)))
-      ("R13 #2 finish-gz-out (fx- lim tot) handoff (flushed==0 <=64K, flushed==0 >64K, flushed>0)"
+      ("R13 #2 gzip finish mode (fx- lim tot) handoff (flushed==0 <=64K, flushed==0 >64K, flushed>0)"
        (and (gz-cap? (cat g32 g32) (fx* 2 (len p32)) (cat p32 p32))
             (gz-cap? (cat g100 g100) (fx* 2 (len p100)) (cat p100 p100))
             (gz-cap? (cat g300 g100) (fx+ (len p300) (len p100)) (cat p300 p100))))
-      ("R13 #3 gz-members mode 0 (after stored m0) (fx- lim tot) handoff (comp & stored m1)"
+      ("R13 #3 gzip header mode (after stored m0) (fx- lim tot) handoff (comp & stored m1)"
        (and (gz-cap? (cat m1-100s m1-100c) (fx* 2 (len p100)) (cat p100 p100))
             (gz-cap? (cat m1-100s m1-100s) (fx* 2 (len p100)) (cat p100 p100))))
-      ("R13 #4 gz-members mode 2 (fx- lim olen) handoff (3-member keep-buf=t & keep-buf=nil >1 MiB)"
+      ("R13 #4 gzip finish mode limit handoff (3 small members & >1 MiB middle member)"
        (and (gz-cap? (cat g40 g40 g40) (fx* 3 (len p40)) (cat p40 p40 p40))
             (gz-cap? (cat g10 g1100 g100) (fx+ (fx+ (len p10) (len p1100)) (len p100)) (cat p10 p1100 p100))))
       ("R13 #5 GPT M1 stored-tail m0 + bad-CRC stored m1 & Neon L1 truncated stored-tail trailers (7B/1B/0B)"
@@ -2459,7 +2459,7 @@
             (gz-err (sub m0-st0-gz 0 (fx- nm0 1)) :gz-tr)
             (gz-err (sub m0-st0-gz 0 (fx- nm0 7)) :gz-tr)
             (gz-err (sub m0-st0-gz 0 (fx- nm0 8)) :gz-tr)))
-      ("R13 #6 Opus R15 L1 1-byte-after-rollover edge on finish-raw-out & finish-gz-out"
+      ("R13 #6 Opus R15 L1 1-byte-after-rollover edge on finish-raw-out & gzip finish mode"
        (and (raw-ok (cat (r8-dyn-prefix r15-raw-p) (z/deflate-compress "Z")) (cat r15-raw-p "Z")) r15-gz-ok)))))
 
 ;; Appends k copies of chunk onto !strbuf sb.
@@ -2469,6 +2469,43 @@
 ;; Computes running CRC-32 of chunk repeated k times (zero multi-MiB plaintext allocation).
 (def- oom-crc-k ((crc i64) (chunk str) (k i64)) -> i64
   (if (fx<= k 0) crc (oom-crc-k (z/crc32-update crc chunk) chunk (fx- k 1))))
+
+;; Many-member accumulator-growth regressions. Each member rolls the window or finishes through a stored tail,
+;; so losing the tracked capacity or sizing a copy exactly makes either stream copy its whole prefix repeatedly.
+;; The checks keep only length and CRC-32 of the output, which keeps the fixtures fast in every suite mode.
+(def- t-gzip-many-large-members ((tl Tally)) -> Tally
+  (let* ((zeros (bytes-from-tvec (u8-vec-make 270000 0) 0 270000))
+         (comp (rep (z/gzip-compress zeros) 240))
+         (t64 (rep "S" 65535))
+         (stored-one (r8-gz-wrap (cat (unhex "0200") (sub (mk-stored-tail t64 6) 1 393240)) (rep t64 6)))
+         (stored (rep stored-one 80))
+         (zeros8 (bytes-from-tvec (u8-vec-make 8388608 0) 0 8388608))
+         (hinted (cat (rep stored-one 20) (z/gzip-compress zeros8))))
+    (checks tl
+      ("gzip 240 compressed members keep geometric accumulator growth (64.8 MB output, exact len and CRC-32)"
+       (match (z/gzip-decompress-limit comp 67108864)
+         ((res/Ok o) (and (fx= (len o) 64800000) (fx= (z/crc32 o) (oom-crc-k 0 zeros 240))))
+         ((res/Err _) nil)))
+      ("gzip 80 stored-tail members keep geometric accumulator growth (31.5 MB output, exact len and CRC-32)"
+       (match (z/gzip-decompress-limit stored 67108864)
+         ((res/Ok o) (and (fx= (len o) 31456800) (fx= (z/crc32 o) (oom-crc-k 0 t64 480))))
+         ((res/Err _) nil)))
+      ("gzip 20 stored-tail members plus an 8 MiB final member ignore its oversized ISIZE hint for growth"
+       (match (z/gzip-decompress-limit hinted 67108864)
+         ((res/Ok o) (and (fx= (len o) 16252808)
+                          (fx= (z/crc32 o) (z/crc32-update (oom-crc-k 0 t64 120) zeros8))))
+         ((res/Err _) nil))))))
+
+;; Bounded-heap entry for the hinted 21-member stream, so callers can check its allocation directly.
+(def oom-gz-hinted-members () -> str
+  (let* ((t64 (rep "S" 65535))
+         (stored-one (r8-gz-wrap (cat (unhex "0200") (sub (mk-stored-tail t64 6) 1 393240)) (rep t64 6)))
+         (zeros8 (bytes-from-tvec (u8-vec-make 8388608 0) 0 8388608)))
+    (match (z/gzip-decompress-limit (cat (rep stored-one 20) (z/gzip-compress zeros8)) 67108864)
+      ((res/Ok o) (if (and (fx= (len o) 16252808)
+                           (fx= (z/crc32 o) (z/crc32-update (oom-crc-k 0 t64 120) zeros8)))
+                    "OOM_GATE_OK gz_hinted_members" "FAIL gz_hinted_members"))
+      ((res/Err m) (cat "FAIL err=" m)))))
 
 ;; Computes running Adler-32 of chunk repeated k times (zero multi-MiB plaintext allocation).
 (def- oom-adler-k ((a i64) (chunk str) (k i64)) -> i64
@@ -4677,7 +4714,7 @@
               t-o1-stack t-o1-stack-enc-sparse t-batch-and-range-regress t-chunk-and-overlap-regress
               t-gzip-header-cap t-cinfo-window t-into-reuse
               t-round2-audit t-round3-audit t-round5-audit t-round6-audit t-round7-audit t-round8-audit
-              t-round9-audit t-r9-fcomment t-r9-badmagic t-round10-audit t-round11-audit t-round12-audit t-round13-audit
+              t-round9-audit t-r9-fcomment t-r9-badmagic t-round10-audit t-round11-audit t-round12-audit t-round13-audit t-gzip-many-large-members
               t-fused-inf-regress t-fused-inf-modes-regress t-fused-inf-w4-regress t-match-len-regress
               t-fused-inf-w5-regress t-fused-inf-w6-regress t-fused-inf-w7-regress t-fused-inf-w8-regress
               t-enc-w9b-regress t-w7g-table t-w7g-pairs t-w7g-route t-w7g-dist32k t-w7g-l1-sweep

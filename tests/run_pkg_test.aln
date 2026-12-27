@@ -1314,7 +1314,7 @@
       (run-deflate-oom-list repo-dir bin (cdr cases)
         (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))))
 
-;; Builds tests/stdlib/codec/compression/deflate_test.aln once at -O2 and runs all 17 bounded-heap OOM regression gates under ALIEN_MAX_HEAP=50000000.
+;; Builds tests/stdlib/codec/compression/deflate_test.aln once at -O2 and runs all 18 bounded-heap OOM regression gates under ALIEN_MAX_HEAP=50000000.
 (def- run-deflate-oom (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (let* ((bin (sh/path-join tmp-dir "deflate_oom_bin"))
          (t1 (run-marker-check repo-dir "deflate build ALIEN_MAX_HEAP=50000000 OOM gate binary -O2"
@@ -1339,7 +1339,8 @@
               (list "oom-gz-grow-quad" 46000000 120000000 0)
               (list "oom-stored-tail-bad-m1-crc" 26000000 29000000 0)
               (list "oom-stored-tail-bad-m1-crc-fl" 26000000 34000000 0)
-              (list "oom-neon-l1-trunc" 4000000 24000000 0))
+              (list "oom-neon-l1-trunc" 4000000 24000000 0)
+              (list "oom-gz-hinted-members" 40000000 125000000 0))
         t1)
       t1)))
 
