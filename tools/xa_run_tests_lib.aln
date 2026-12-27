@@ -350,6 +350,12 @@
   ;; Test source formatter manifest, part 3 (plain repository-relative paths only).
   (def- xrt-fmt-check-test-files-c () -> (list str)
     (list
+      "tests/db_mobile/posix_leaf_s_test.aln"
+      "tests/db_mobile/posix_cases/leaf.aln"
+      "tests/db_mobile/posix_cases/mutants.aln"
+      "tests/db_mobile/posix_cases/replay.aln"
+      "tests/db_mobile/posix_cases/support.aln"
+      "tests/db_mobile/posix_cases/whitebox.aln"
       "tests/stdlib/formats/markup/html5_test.aln" "tests/stdlib/formats/markup/html5_hostile_test.aln" "tests/stdlib/formats/markup/html5_regress_test.aln"
       "tests/stdlib/formats/markup/css_selector_parse_w8m_test.aln"
       "tests/core/swiss_map_r1_test.aln"

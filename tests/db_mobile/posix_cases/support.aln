@@ -1,0 +1,75 @@
+;;; Shared compilation, process and mutation helpers for the POSIX leaf gate.
+(module posix_cases.support
+  (export compile-leaf compile-s-obj oracle-objs build-run mutant-verdict each batch write-mutant commands)
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; Compile the leaf for target into wd/<name>.o with --emit-header wd/<name>.h; returns the exec result.
+  (def compile-leaf ((root str) (wd str) (tgt str) (name str)) -> (tuple i64 str str) !exec
+    (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                       "--emit-header" (sh/path-join wd (cat name ".h"))
+                       "--file" (sh/path-join root "ext/db_mobile/core/adm_store_posix_leaf_s.aln")
+                       "--out-obj" (sh/path-join wd (cat name ".o")))
+                 ""))
+
+  ;; Compile Typed Alien-S src for tgt into obj (no header); used for leaf mutants and the legacy oracle leaves.
+  (def compile-s-obj ((root str) (src str) (tgt str) (obj str)) -> (tuple i64 str str) !exec
+    (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                       "--file" src "--out-obj" obj)
+                 ""))
+
+  ;; The two legacy oracle objects for tag, in link order.
+  (def oracle-objs ((wd str) (tag str)) -> (list str)
+    (list (sh/path-join wd (cat "w12f_cleaf_" tag ".o")) (sh/path-join wd (cat "w12l_sleaf_" tag ".o"))))
+
+  ;; Build drv.c + leaf object with flags into exe and run it (optionally under a runner prefix); 0 on [PASS].
+  (def build-run ((label str) (cmd (list str)) (run (list str))) -> i64 (!io !exec)
+    (let ((rc (sh/exec-cmd cmd "")))
+      (if (not (fx= (at rc 0) 0))
+        (progn (print-err (cat "[FAIL] " label " build: " (at rc 1) (at rc 2))) 1)
+        (let ((rr (sh/exec-cmd run "")))
+          (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] posix_leaf_s"))
+            (progn (print (cat "[PASS] " label ": " (s/trim (at rr 1)))) 0)
+            (progn (print-err (cat "[FAIL] " label " run rc=" (str (at rr 0)) ": " (at rr 1) (at rr 2))) 1))))))
+
+  ;; The first stdout line starting with "[MISMATCH]" exactly as printed (untrimmed), or "" when there is none.
+  (def- first-mismatch ((out str)) -> str
+    (let ((i (s/index-of out "[MISMATCH]")))
+      (cond
+        ((fx< i 0) "")
+        ((and (fx> i 0) (not (fx= (char-code-at out (fx- i 1)) 10))) "")
+        (t
+         (let* ((rest (sub out i (len out)))
+                (nl (s/index-of rest "\n")))
+           (if (fx< nl 0) rest (sub rest 0 nl)))))))
+
+  ;; Verdict on one mutant run ex = (raw-status stdout stderr): 0 iff killed exactly as expected, else 1 with a report.
+  (def mutant-verdict ((label str) (ex any) (want str)) -> i64 !io
+    (let* ((raw (car ex)) (out (cadr ex)) (got (first-mismatch out)))
+      (if (and (fx>= raw 0) (fx= raw 3) (equal got want) (not (s/contains out "[PASS]")))
+        0
+        (progn (print-err (cat label " not killed as expected (want raw exit 3 + \"" want "\"): raw=" (str raw)
+                               " first=\"" got "\" " out (nth 2 ex)))
+               1))))
+
+  ;; f applied to each element of xs, in order.
+  (def (each a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
+    (if (null xs) nil (cons (f (car xs)) (each f (cdr xs)))))
+
+  ;; Results (status stdout stderr) of cmds in order, run up to eight at a time with their temporary files in wd.
+  (def batch ((wd str) (cmds (list (list str)))) -> (list any) (!io !fs-ro !exec !actors !try)
+    (let* ((env (list (cons "TMPDIR" wd)))
+           (specs (each (lambda ((c (list str))) -> any (vec 0 c env nil 120)) cmds)))
+      (each (lambda ((r any)) -> any (list (at r 1) (at r 2) (at r 3))) (sh/run-parallel (let ((n (sh/nproc))) (if (fx< n 8) n 8)) specs))))
+
+  ;; Write mutant i of src over file. False, with a report, unless its fragment occurs exactly once.
+  (def write-mutant ((src str) (m (vec any)) (file str) (label str)) -> bool (!io !fs)
+    (let* ((old (at m 1)) (hit (s/index-of src old)))
+      (if (or (fx< hit 0) (not (fx= hit (s/last-index-of src old))))
+        (progn (print-err (cat label ": fragment not unique")) nil)
+        (progn (write-file file (cat (sub src 0 hit) (at m 2) (sub src (fx+ hit (len old)) (len src)))) t))))
+
+  ;; The commands (f i) for i in [i, n).
+  (def commands ((i i64) (n i64) (f (fn (i64) (list str)))) -> (list (list str))
+    (if (fx>= i n) nil (cons (f i) (commands (fx+ i 1) n f))))
+)
