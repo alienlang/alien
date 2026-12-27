@@ -37,6 +37,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   assertions, and the atomic, ring and consent helpers reject null slices.
   A differential test covers 3,622 cases against the old C decisions, with ABI numbers rendered from
   `kabi_*.aln`, and it kills all ten planted faults.
+- Offline outbox WAL-limit tests run large checkpoints and acknowledgement batches in separate Wasm instances so each case fits the existing heap limit.
 - The Linux periodic audio runner uses Typed Alien-S for deadline arithmetic, clock conversion, timing
   samples, percentile and overrun accounting, and buffer validation. The Linux thread adapter still
   handles absolute sleeps, clock reads, and kernel callbacks.

@@ -1,0 +1,34 @@
+;;; Shared fixtures for the pure offline outbox suites.
+(module offline_outbox_fixtures
+  (import result :as res)
+  (import db_mobile.registers :as reg)
+  (import offline_outbox :as mo)
+  (export copies ok fresh restart stamp user-ceiling wal-full? push ack)
+  ;; Produce large control-character fixtures without allocating a list of individual bytes.
+  (def copies ((b i64) (n i64)) -> str
+    (strbuf-to-str (strbuf-push-backref! (strbuf-push-byte! (strbuf-new n) b) 1 (fx- n 1))))
+
+  ;; Unexpected errors are test failures; negative fixtures check their exact error class separately.
+  (def (ok a b) ((r (res/Result a b))) -> a
+    (match r ((res/Ok x) x) ((res/Err _) (error "unexpected Err in outbox test"))))
+  ;; Shared fixture identity.
+  (def fresh () -> mo/MobileOutbox (ok (mo/mo-init "d" 1 "ADML0001")))
+  ;; Replay a complete generation.
+  (def restart ((st mo/MobileOutbox) (salt str)) -> mo/MobileOutbox
+    (ok (mo/mo-recover-from-wal "d" 1 salt (mo/mo-wal-bytes st))))
+  ;; Valid packed version of another replica.
+  (def stamp ((ms i64)) -> reg/RegVer (reg/make-regver (ok (reg/hlc-pack (reg/make-hlc ms 0))) 2))
+
+  ;; The public log limit minus the 96 KiB acknowledgement reserve.
+  (def user-ceiling () -> i64 16678912)
+  ;; Byte and frame backpressure use the WAL error class.
+  (def (wal-full? a) ((r (res/Result a mo/MoErr))) -> bool
+    (match r ((res/Ok _) nil) ((res/Err e) (match e ((mo/MoWalErr _) t) (_ nil)))))
+
+  ;; Test fixtures use short, printable IDs.
+  (def push ((st mo/MobileOutbox) (id str)) -> mo/MobileOutbox
+    (car (ok (mo/mo-enqueue-op st id "k" "g" -8 "p"))))
+  ;; Apply a push response with a single ID.
+  (def ack ((st mo/MobileOutbox) (id str) (q i64)) -> mo/MobileOutbox
+    (ok (mo/mo-apply-push-ack st (list id) nil q)))
+)

@@ -1,0 +1,5 @@
+;;; A full-ceiling batch with generated escaped IDs gets its own WASI heap.
+(import offline_outbox_reserve_cases :as r)
+
+;; The runner checks the printed result, not just the process exit code.
+(def main () -> i64 (if (r/generated-batch) 0 2))
