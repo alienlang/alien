@@ -1,0 +1,55 @@
+;;; tests/crypto/chacha_open_limit_test.aln -- size limit of ChaCha20-Poly1305 open in lib/crypto.aln
+;;;
+;;; Pure (`--strict-types --caps none`); step 3 of run_verify_crypto.aln runs it at -O1, -O2 and -O2 GC64K:
+;;;   build/alien -O2 --strict-types --caps none --lib-dir lib --file tests/crypto/chacha_open_limit_test.aln --run main
+;;; At 67,108,880 bytes with the tag the plaintext fills a 64 MiB string. One byte more must be an error and not raise. The
+;;; tag and the plaintext digest are from OpenSSL 3.5.9.
+
+(import crypto :as c)
+(import result :as res)
+
+;; Append bytes i..n of the pattern i ^ (i >> 8) ^ (i >> 16) mod 256, then tail.
+(def- pattern ((sb !strbuf) (i i64) (n i64) (tail str)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str (strbuf-push-str! sb tail))
+    (pattern (strbuf-push-byte! sb (fxand 255 (fxxor i (fxxor (fxshr i 8) (fxshr i 16))))) (fx+ i 1) n tail)))
+
+;; The 32-byte key 00 01 .. 1f.
+(def- key () -> str (pattern (strbuf-new 32) 0 32 ""))
+
+;; Value of the lowercase hex digit at byte i of h.
+(def- digit ((h str) (i i64)) -> i64
+  (let ((b (char-code-at h i))) (if (fx< b 58) (fx- b 48) (fx- b 87))))
+
+;; Append the bytes of the lowercase hex string h from digit i on.
+(def- unhex ((sb !strbuf) (h str) (i i64)) -> str
+  (if (fx>= i (len h))
+    (strbuf-to-str sb)
+    (unhex (strbuf-push-byte! sb (fx+ (fx* 16 (digit h i)) (digit h (fx+ i 1)))) h (fx+ i 2))))
+
+;; The bytes of a lowercase hex string.
+(def- hx ((h str)) -> str (unhex (strbuf-new 32) h 0))
+
+;; SHA-256 of an opened plaintext as 32 raw bytes, or the error text.
+(def- outcome ((r (res/Result str str))) -> str
+  (match r ((res/Ok pt) (c/sha256 pt)) ((res/Err e) e)))
+
+;; Raise unless got equals want.
+(def- expect ((label str) (want str) (got str)) -> bool
+  (if (equal want got) t (error (cat "chacha_open_limit_test: " label ": want " (format-sexp want) ", got " (format-sexp got)))))
+
+;; Open the same bytes at the limit and one byte above it, whole and as a span.
+(def main () -> str
+  (let* ((k (key)) (n (hx "000000000000004a00000000"))
+         (tag (hx "d0ea9c3b6afa0c7f731e160398b437cd"))
+         (digest (hx "f4ce4732bc50da0248f85db7d5a58e0feef0521a65e64498de2590155e683eb1"))
+         (forged "crypto: aead authentication failed") (over "crypto: aead output exceeds string limit")
+         (above (pattern (strbuf-new 67108881) 0 67108864 (cat tag "x")))
+         (most (sub above 0 67108880)))
+    (expect "open at the limit" digest (outcome (c/chacha20-poly1305-open k n "aad" most)))
+    (expect "span at the limit" digest (outcome (c/chacha20-poly1305-open-span k n "aad" above 0 67108880)))
+    (expect "forgery at the limit" forged (outcome (c/chacha20-poly1305-open k n "" most)))
+    (expect "open above the limit" over (outcome (c/chacha20-poly1305-open k n "aad" above)))
+    (expect "span above the limit" over (outcome (c/chacha20-poly1305-open-span k n "aad" above 0 67108881)))
+    (expect "bad key above the limit" "crypto: chacha20 key must be 32 bytes" (outcome (c/chacha20-poly1305-open "" n "aad" above)))
+    "ALL_TESTS_PASSED"))

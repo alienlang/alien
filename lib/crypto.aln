@@ -1216,6 +1216,7 @@
                 (res/Err "crypto: aead authentication failed")))))))))
 
   ;; Verify the 16-byte tag in constant time and decrypt ciphertext-tag[start..end) via hardware-dispatched AEAD.
+  ;; Limit: 67,108,880 bytes with the tag, so that the plaintext fits a 64 MiB string; a longer span is an error.
   (def chacha20-poly1305-open-span ((key str) (nonce str) (aad str) (ciphertext-tag str) (start i64) (end i64))
     -> (res/Result str str)
     (cond
@@ -1224,6 +1225,7 @@
       ((not (fx= (len key) 32)) (res/Err "crypto: chacha20 key must be 32 bytes"))
       ((not (fx= (len nonce) 12)) (res/Err "crypto: chacha20 nonce must be 12 bytes"))
       ((fx< (fx- end start) 16) (res/Err "crypto: aead ciphertext shorter than 16-byte tag"))
+      ((fx> (fx- end start) 67108880) (res/Err "crypto: aead output exceeds string limit"))
       (t
        (let* ((span-len (fx- end start))
               (chunk (if (and (fx= start 0) (fx= end (len ciphertext-tag)))
@@ -1235,12 +1237,13 @@
            (res/Ok pt))))))
 
   ;; Verify the 16-byte tag in constant time and decrypt RFC 8439 ChaCha20-Poly1305 ciphertext || tag16
-  ;; (`bytes-chacha20-poly1305-open` runtime builtin).
+  ;; (`bytes-chacha20-poly1305-open` runtime builtin). Limit: 67,108,880 bytes with the tag, else an error.
   (def chacha20-poly1305-open ((key str) (nonce str) (aad str) (ciphertext-tag str)) -> (res/Result str str)
     (cond
       ((not (fx= (len key) 32)) (res/Err "crypto: chacha20 key must be 32 bytes"))
       ((not (fx= (len nonce) 12)) (res/Err "crypto: chacha20 nonce must be 12 bytes"))
       ((fx< (len ciphertext-tag) 16) (res/Err "crypto: aead ciphertext shorter than 16-byte tag"))
+      ((fx> (len ciphertext-tag) 67108880) (res/Err "crypto: aead output exceeds string limit"))
       (t
        (let ((pt (bytes-chacha20-poly1305-open key nonce aad ciphertext-tag)))
          (if (null pt)
