@@ -1,0 +1,351 @@
+#!/usr/bin/env alien-run
+;;; tests/crypto/tls_socket_leak_test.aln -- No TLS call loses its socket or its keys when it raises
+;;;
+;;; Once a handshake owns a socket, or a read, write or close has spent the caller's state, nobody else can release them. So
+;;; each case makes one call of lib/acr_tls.aln fail in the middle and requires that
+;;;   - this process has as many open file descriptors as before,
+;;;   - the connection's SecretSlots are wiped,
+;;;   - the other end sees the connection end, and the old state can do nothing any more.
+;;; Calls fail because no key slot is free for new keys, because the keys were wiped, or because a callback raises. A test
+;;; process brings about the first with slots of its own. The reader half of a duplex handoff is the exception: when it raises,
+;;; it wipes its keys but leaves the socket to the writer. Successful calls must keep both. All connections are loopback.
+;;;
+;;; Run from the repository root: build/alien-run --lib-dir lib tests/crypto/tls_socket_leak_test.aln
+;;; It rebuilds itself with --acr at -O1 and -O2 and runs each binary.
+
+(import result :as res)
+(import sh :as sh)
+(import acr_net :as net)
+(import acr_tls :as tls)
+(import acr_tls_crypto :as tc)
+
+;; Raise with label unless ok.
+(def- check ((ok bool) (label str)) -> bool
+  (if ok t (error (cat "tls_socket_leak_test FAIL: " label))))
+
+;; The value of an optional fixture.
+(def- (need a) ((v (? a)) (label str)) -> a (if (null v) (error (cat "tls_socket_leak_test FAIL: no " label)) v))
+
+;; Wait ms milliseconds.
+(def- pause ((ms i64)) -> bool !actors (recv-match ((:after ms) t)))
+
+;; ---- 1. Key slots, descriptors and connections ----
+
+;; Take the free slots for this test; returns their handles.
+(def- fill ((acc (list i64))) -> (list i64) !try
+  (match (res/from-try (xa-try (lambda () -> i64 (secret-slot-from-bytes "x")))) ((res/Ok h) (fill (cons h acc))) ((res/Err _) acc)))
+
+;; Wipe the first n slots of hs; returns the others.
+(def- drain ((hs (list i64)) (n i64)) -> (list i64)
+  (if (or (null hs) (fx<= n 0)) hs (progn (secret-slot-wipe! (car hs)) (drain (cdr hs) (fx- n 1)))))
+
+;; Number of the newest key slot so far: slots are numbered in the order of their creation. Needs one free slot.
+(def- slot-mark () -> i64
+  (let ((h (secret-slot-from-bytes "mark"))) (secret-slot-wipe! h) (fxshr h 12)))
+
+;; Number of live key slots among those created after mark g and up to mark end. A slot's handle is its number and its place.
+(def- live-since ((g i64) (end i64) (place i64) (n i64)) -> i64
+  (cond ((fx> g end) n)
+        ((fx>= place 4096) (live-since (fx+ g 1) end 0 n))
+        (t (live-since g end (fx+ place 1) (if (secret-slot-live-p (fx+ (fxshl g 12) place)) (fx+ n 1) n)))))
+
+;; Number of open file descriptors.
+(def- open-fds () -> i64 !fs-ro (length (sys-readdir "/proc/self/fd")))
+
+;; Wait up to 5 s until n descriptors are open; the number at the end.
+(def- settle-fds ((n i64) (tries i64)) -> i64 (!fs-ro !actors)
+  (let ((now (open-fds))) (if (or (fx= now n) (fx<= tries 0)) now (progn (pause 20) (settle-fds n (fx- tries 1))))))
+
+;; How a call ended: "raised", "nil" or "ok". An error must keep its text, which says callback or secret-slot.
+(def- (outcome a !e) ((f (fn () (? a) !e))) -> str (!try !e)
+  (match (res/from-try (xa-try (lambda () (f))))
+    ((res/Ok x) (if (null x) "nil" "ok"))
+    ((res/Err e) (if (or (fx>= (string-find e "callback" 0) 0) (fx>= (string-find e "secret-slot" 0) 0) (fx>= (string-find e "slot AEAD" 0) 0))
+                   "raised" (cat "raised with another text: " e)))))
+
+;; Descriptor of a connection.
+(def- fd-of ((c tls/TLSConnection)) -> i64 (match c ((tls/TLSConnection fd _ _ _ _ _ _ _ _ _ _) fd)))
+
+;; Slots of a connection.
+(def- slots-of ((c tls/TLSConnection)) -> (list i64)
+  (let ((s (tls/acr-tls-dir-slots c))) (list (at s 1) (at s 2) (at s 3) (at s 4))))
+
+;; Number of live slots among hs; 0 stands for none.
+(def- live ((hs (list i64))) -> i64
+  (if (null hs) 0 (fx+ (if (and (fx> (car hs) 0) (secret-slot-live-p (car hs))) 1 0) (live (cdr hs)))))
+
+;; Server identity and listener.
+(struct Env (cert str) (key str) (pin str) (lfd i64) (port i64))
+
+;; Two ends of a connection.
+(struct Ends (cli tls/TLSConnection) (srv tls/TLSConnection))
+
+;; What an actor under test reports.
+(struct Done (what str) (conn (? tls/TLSConnection)))
+
+;; Server options: AES-128, whose record budget is within reach of a test.
+(def- srv-opts () -> (map sym str) (map 'cipher-pref "aes128gcm" 'groups "x25519" 'timeout-ms "10000"))
+
+;; Client end of a handshake with the server at port.
+(def- dial ((e Env)) -> (? tls/TLSConnection) (!io !fs-ro)
+  (tls/acr-tls-connect-opts "127.0.0.1" (env-port e) "localhost" (map 'pin (env-pin e) 'groups "x25519" 'timeout-ms "10000")))
+
+;; A connection with both ends.
+(def- ends ((e Env)) -> Ends (!io !fs-ro !actors)
+  (let ((me (self)))
+    (spawn (lambda () (send me (make-done "" (tls/acr-tls-accept-opts (env-lfd e) (env-cert e) (env-key e) (srv-opts))))) nil)
+    (let ((c (need (dial e) "client")))
+      (make-ends c (need (done-conn (recv-match ((Done w x) (make-done w x)) ((:after 15000) (error "no server")))) "server")))))
+
+;; True once fd reads the end of the stream, whatever comes before it.
+(def- sees-end ((fd i64)) -> bool !io
+  (let ((r (net/acr-tcp-read-opt fd 65536 5000))) (cond ((null r) nil) ((equal r "") t) (t (sees-end fd)))))
+
+;; What a case must leave as it found it: the number of open descriptors, and no live key slot newer than mark.
+(struct Held (fds i64) (mark i64))
+(def- held-now () -> Held !fs-ro (make-held (open-fds) (slot-mark)))
+
+;; Number of live key slots created since h0.
+(def- slots-now ((h0 Held)) -> i64 (live-since (fx+ (held-mark h0) 1) (slot-mark) 0 0))
+
+;; Require that a case left everything as at h0. A descriptor may take a moment to go.
+(def- same ((h0 Held) (what str)) -> bool (!fs-ro !actors)
+  (let ((n (settle-fds (held-fds h0) 250)) (k (slots-now h0)))
+    (check (fx= n (held-fds h0)) (cat what ": descriptors " (str (held-fds h0)) ", then " (str n)))
+    (check (fx= k 0) (cat what ": key slots left " (str k)))))
+
+;; Count of cases, printed at the end so that a lost case fails the run.
+(def- total ((xs (list i64))) -> i64 (if (null xs) 0 (fx+ (car xs) (total (cdr xs)))))
+
+;; ---- 2. Handshakes ----
+
+;; Both ends of one handshake, started with k free slots, too few for either. Both must raise and leave neither socket nor key.
+(def- hs-case ((e Env) (k i64)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((me (self)) (h0 (held-now)) (what (cat "handshake with " (str k) " free slots")) (held (drain (fill nil) k)))
+    (spawn (lambda ()
+             (let ((fd (need (net/acr-tcp-accept-opt (env-lfd e) 10000) "accepted socket")))
+               (send me (make-done (outcome (lambda () (tls/acr-tls-accept-fd fd (env-cert e) (env-key e) 10000))) nil)))) nil)
+    (let* ((co (outcome (lambda () (dial e)))) (so (recv-match ((Done w _) w) ((:after 15000) "no answer"))))
+      (drain held 4096)
+      (check (and (equal co "raised") (equal so "raised")) (cat what ": client " co ", server " so))
+      (same h0 what)
+      1)))
+
+;; ---- 3. Live connections ----
+
+;; The calls under test, by name. Each may raise, return nil or return something else.
+(def- run-op ((op sym) (c tls/TLSConnection)) -> str (!io !try)
+  (case op
+    (update (outcome (lambda () (tls/acr-tls-key-update c nil))))
+    (write (outcome (lambda () (tls/acr-tls-write c "data"))))
+    (write-long (outcome (lambda () (tls/acr-tls-write c (tc/zero-bytes 200000)))))
+    (deadline (outcome (lambda () (tls/acr-tls-write-deadline c "data" (fx+ (net/acr-monotonic-ns) 5000000000)))))
+    (last (outcome (lambda () (if (tls/acr-tls-write-and-close-notify c "data") c nil))))
+    (notify (outcome (lambda () (if (tls/acr-tls-close-notify c) c nil))))
+    (close (outcome (lambda () (if (tls/acr-tls-close c) c nil))))
+    (t (outcome (lambda () -> (? (pair tls/TLSConnection (? str))) (tls/acr-tls-read c 5000))))))
+
+;; State of c after q asked it for a KeyUpdate: its next write replaces its sending key first. Returns it with q's state.
+(def- owing ((c tls/TLSConnection) (q tls/TLSConnection)) -> (pair tls/TLSConnection tls/TLSConnection) !io
+  (let* ((q1 (need (tls/acr-tls-write (need (tls/acr-tls-key-update q t) "request") "x") "data")) (rd (need (tls/acr-tls-read c 5000) "request")))
+    (check (and (equal (cdr rd) "x") (tls/acr-tls-update-owed (car rd))) "a KeyUpdate is owed")
+    (cons (car rd) q1)))
+
+;; After a failed call: the keys are wiped, the state is spent, the peer sees the end and no descriptor is left.
+(def- released ((h0 Held) (c tls/TLSConnection) (peer tls/TLSConnection) (what str)) -> i64 (!io !fs-ro !actors !try)
+  (progn
+    (check (fx= (live (slots-of c)) 0) (cat what ": " (str (live (slots-of c))) " keys left"))
+    (check (null (tls/acr-tls-write c "x")) (cat what ": the old state still writes"))
+    (check (sees-end (fd-of peer)) (cat what ": the peer sees the end"))
+    (let ((late (need (net/acr-tcp-listen-opt 0) "socket opened later")))
+      (check (not (tls/acr-tls-close c)) (cat what ": the old state still closes"))
+      (check (net/acr-tcp-close (car late)) (cat what ": a later socket was closed")))
+    (tls/acr-tls-close peer)
+    (same h0 what)
+    1))
+
+;; One end (srv: the server) runs op with only free slots left, too few for new keys, or (free < 0) with its keys wiped, and must
+;; raise. Without its keys wiped, a write owes a KeyUpdate, and a read finds the peer's.
+(def- op-case ((e Env) (op sym) (srv bool) (free i64)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((what (cat (if srv "server " "client ") (str op) (if (fx< free 0) ", keys wiped" (cat ", free slots " (str free))))) (wiped (fx< free 0)) (h0 (held-now)) (p (ends e))
+         (c0 (if srv (ends-srv p) (ends-cli p))) (q0 (if srv (ends-cli p) (ends-srv p)))
+         (cq (cond ((eq op 'read) (cons c0 (need (tls/acr-tls-key-update q0 nil) "peer's update"))) (wiped (cons c0 q0)) (t (owing c0 q0))))
+         (c (car cq)) (_w (if wiped (tls/acr-tls-scrub c) c)) (held (if wiped nil (drain (fill nil) free))) (got (run-op op c)))
+    (drain held 4096)
+    (check (equal got "raised") (cat what ": " got))
+    (released h0 c (cdr cq) what)))
+
+;; Both ends for each call.
+(def- op-cases ((e Env) (ops (list sym)) (free i64) (n i64)) -> i64 (!io !fs-ro !actors !try)
+  (if (null ops) n
+    (op-cases e (cdr ops) free (fx+ n (fx+ (op-case e (car ops) nil free) (op-case e (car ops) t free))))))
+
+;; ---- 4. Duplex halves ----
+
+;; The reader half raises: 0 or 1 free slots are too few for the peer's KeyUpdate (how 0, 1), or its callback raises (2), also
+;; after the writer half closed the socket (3) or sent close_notify (4). The reader's keys are wiped, also the new ones that the
+;; KeyUpdate brought; the socket stays the writer's.
+(def- duplex-case ((e Env) (how i64)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((what (cat "duplex reader, " (nth how (list "no free slot" "one free slot" "callback raises" "writer closes, callback raises"
+                                                     "writer sends close_notify, callback raises"))))
+         (h0 (held-now)) (p (ends e)) (halves (need (tls/acr-tls-handoff-duplex (ends-cli p)) "duplex halves"))
+         (rx (cdr halves)) (tx (car halves)) (_n (if (fx= how 4) (check (tls/acr-tls-close-notify tx) "close_notify") nil))
+         (q (need (tls/acr-tls-key-update (ends-srv p) t) "peer's update")) (held (if (fx< how 2) (drain (fill nil) how) nil))
+         (got (outcome (lambda () -> (? (pair tls/TLSConnection (? str)))
+                         (tls/acr-tls-read-duplex rx 5000
+                           (lambda () (progn (if (fx= how 3) (tls/acr-tls-close tx) nil) (if (fx< how 2) t (error "callback")))))))))
+    (drain held 4096)
+    (check (equal got "raised") (cat what ": " got))
+    (check (fx= (slots-now h0) (if (fx< how 3) 6 4)) (cat what ": the reader's keys are left, live " (str (slots-now h0))))
+    (cond
+      ((fx= how 3) (tls/acr-tls-close q))
+      ((fx= how 4) (check (net/acr-tcp-close (fd-of tx)) (cat what ": the socket was still open")) (tls/acr-tls-close q))
+      (t (let* ((tx1 (need (tls/acr-tls-write tx "still here") "write after the reader failed"))
+                (rd (need (tls/acr-tls-read q 5000) "data after the reader failed")))
+           (check (equal (cdr rd) "still here") (cat what ": the writer's data"))
+           (check (tls/acr-tls-close tx1) (cat what ": the writer closes"))
+           (tls/acr-tls-close (car rd)))))
+    (same h0 what)
+    1))
+
+;; The reader half fails without raising: the peer is silent until the timeout, or (refuse) the callback answers nil to the peer's
+;; KeyUpdate, also after the writer half sent close_notify (half). That closes the socket for both halves, and the writer's next
+;; call wipes its keys.
+(def- duplex-nil ((e Env) (refuse bool) (half bool)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((what (cat "duplex reader, " (if refuse "callback answers nil" "timeout") (if half ", after the writer's close_notify" "")))
+         (h0 (held-now)) (p (ends e)) (halves (need (tls/acr-tls-handoff-duplex (ends-cli p)) "duplex halves")) (tx (car halves))
+         (_n (if half (check (tls/acr-tls-close-notify tx) "close_notify") nil))
+         (q (if refuse (need (tls/acr-tls-key-update (ends-srv p) t) "peer's update") (ends-srv p)))
+         (got (outcome (lambda () -> (? (pair tls/TLSConnection (? str))) (tls/acr-tls-read-duplex (cdr halves) 200 (lambda () nil))))))
+    (check (equal got "nil") (cat what ": " got))
+    (check (sees-end (fd-of q)) (cat what ": the peer sees the end"))
+    (check (null (tls/acr-tls-write tx "x")) (cat what ": the writer still writes"))
+    (check (fx= (slots-now h0) 4) (cat what ": keys left, live " (str (slots-now h0))))
+    (tls/acr-tls-close q)
+    (same h0 what)
+    1))
+
+;; The writer half sends close_notify: the reader half reads on, across a KeyUpdate and more than once.
+(def- half-close ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((what "duplex reader after the writer's close_notify") (h0 (held-now)) (p (ends e))
+         (halves (need (tls/acr-tls-handoff-duplex (ends-cli p)) "duplex halves")) (tx (car halves))
+         (_n (check (tls/acr-tls-close-notify tx) "close_notify"))
+         (q1 (need (tls/acr-tls-write (ends-srv p) "one") "peer's data")) (q2 (need (tls/acr-tls-key-update q1 nil) "peer's update"))
+         (r1 (need (tls/acr-tls-read-duplex (cdr halves) 5000 (lambda () t)) "first read"))
+         (q3 (need (tls/acr-tls-write q2 "two") "peer's data"))
+         (r2 (need (tls/acr-tls-read-duplex (car r1) 5000 (lambda () t)) "second read")))
+    (check (and (equal (cdr r1) "one") (equal (cdr r2) "two")) (cat what ": data"))
+    (check (null (tls/acr-tls-write tx "x")) (cat what ": the writer still writes"))
+    (tls/acr-tls-close q3)
+    (check (eq (cdr (need (tls/acr-tls-read-duplex (car r2) 5000 (lambda () t)) "end")) 'eof) (cat what ": the end"))
+    (check (net/acr-tcp-close (fd-of tx)) (cat what ": the socket was still open"))
+    (same h0 what)
+    1))
+
+;; The writer half fails: it closes the socket, which ends the reader's wait.
+(def- duplex-writer ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((what "duplex writer, no free slot") (h0 (held-now)) (p (ends e)) (me (self))
+         (halves (need (tls/acr-tls-handoff-duplex (ends-cli p)) "duplex halves")) (rx (cdr halves)) (tx (car halves)))
+    (spawn (lambda () (send me (make-done (if (null (tls/acr-tls-read-duplex rx -1 (lambda () t))) "nil" "ok") nil))) nil)
+    (pause 100)
+    (let* ((held (fill nil)) (got (run-op 'update tx)))
+      (drain held 4096)
+      (check (equal got "raised") (cat what ": " got)))
+    (check (equal (recv-match ((Done w _) w) ((:after 5000) "still waiting")) "nil") (cat what ": the reader's wait ends"))
+    (tls/acr-tls-close (ends-srv p))
+    (same h0 what)
+    1))
+
+;; ---- 5. Success ----
+
+;; Calls that succeed keep the socket and the keys: writes across a key change, updates and reads both ways, then the end.
+(def- good ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((h0 (held-now)) (n0 (held-fds h0)) (p (ends e)) (big (tc/zero-bytes 100000)) (me (self)) (srv (ends-srv p))
+         (_r (spawn (lambda () (send me (make-done "" (read-all srv 200004)))) nil))
+         (c1 (need (tls/acr-tls-write (ends-cli p) big) "write")) (c2 (need (tls/acr-tls-key-update c1 t) "update"))
+         (c3 (need (tls/acr-tls-write c2 big) "write under the new key")) (c4 (need (tls/acr-tls-write c3 "last") "last write"))
+         (s1 (need (done-conn (recv-match ((Done w x) (make-done w x)) ((:after 10000) (error "no reader")))) "server's reads"))
+         (s2 (need (tls/acr-tls-write s1 "answer") "server's write")) (rd (need (tls/acr-tls-read c4 5000) "answer")))
+    (check (equal (cdr rd) "answer") "good: answer")
+    (check (fx= (fx+ (live (slots-of (car rd))) (live (slots-of s2))) 8) "good: both ends keep 4 keys")
+    (check (fx= (open-fds) (fx+ n0 2)) "good: both sockets are open")
+    (check (null (tls/acr-tls-write c3 "stale")) "good: a stale state is refused")
+    (check (tls/acr-tls-close-notify (car rd)) "good: close_notify")
+    (check (fx= (open-fds) (fx+ n0 2)) "good: close_notify leaves the socket open")
+    (check (eq (cdr (need (tls/acr-tls-read s2 5000) "end")) 'eof) "good: the server reads the end")
+    (check (net/acr-tcp-close (fd-of c4)) "good: the client's socket was still open")
+    (net/acr-tcp-close (fd-of s2)) (tls/acr-tls-scrub s2)
+    (same h0 "good")
+    1))
+
+;; Read until n bytes have come.
+(def- read-all ((c tls/TLSConnection) (n i64)) -> (? tls/TLSConnection) !io
+  (if (fx<= n 0) c
+    (let ((r (tls/acr-tls-read c 5000))) (if (or (null r) (not (stringp (cdr r)))) nil (read-all (car r) (fx- n (len (cdr r))))))))
+
+;; ---- 6. The HTTPS helpers of lib/acr_tls.aln ----
+
+;; Send data on a new connection to port, or close_notify when it is "", and wait for the server to end it.
+(def- poke ((e Env) (port i64) (data str)) -> bool (!io !fs-ro)
+  (let ((c (need (tls/acr-tls-connect-pinned "127.0.0.1" port (env-pin e) 5000) "client")))
+    (if (equal data "") (tls/acr-tls-close-notify c) (not (null (tls/acr-tls-write c data))))
+    (sees-end (fd-of c)) (net/acr-tcp-close (fd-of c)) (tls/acr-tls-scrub c) t))
+
+;; A header block longer than either side accepts.
+(def- long-head () -> str (cat "GET / HTTP/1.1\r\nX: " (base-of 70000 (strbuf-new 70000))))
+(def- base-of ((n i64) (sb !strbuf)) -> str (if (fx<= n 0) (strbuf-to-str sb) (base-of (fx- n 1) (strbuf-push-byte! sb 97))))
+
+;; A server whose handler raises, whose client leaves without a request, or whose client sends too long a header; and a
+;; client that gets too long a header. Each ends its connection and wipes its keys.
+(def- https-cases ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((srv (tls/acr-https-start 0 (lambda ((r (map sym str))) -> (map sym str) (if (equal (get r ':path) "/bad") (error "handler") (map ':body "ok")))
+                (env-cert e) (env-key e))) (port (tls/acr-https-port srv)) (h0 (held-now)))
+    (check (equal (tls/acr-https-get-pinned "127.0.0.1" port "/" (env-pin e)) "ok") "https: answer") (pause 100) (same h0 "https: answer")
+    (check (null (tls/acr-https-get-pinned "127.0.0.1" port "/bad" (env-pin e))) "https: handler raises") (pause 100) (same h0 "https: handler raises")
+    (poke e port "") (pause 100) (same h0 "https: client leaves")
+    (poke e port (long-head)) (pause 100) (same h0 "https: request header too long")
+    (spawn (lambda () (let ((s (tls/acr-tls-accept (env-lfd e) (env-cert e) (env-key e) 5000)))
+                        (if (null s) nil (let ((s1 (tls/acr-tls-write s (long-head)))) (if (null s1) nil (tls/acr-tls-close s1)))))) nil)
+    (check (null (tls/acr-https-get-pinned "127.0.0.1" (env-port e) "/" (env-pin e))) "https: response header too long") (pause 100)
+    (same h0 "https: response header too long")
+    (tls/acr-https-stop srv) (pause 300)
+    5))
+
+;; ---- 7. Entry point ----
+
+;; All cases in this process. The first connection opens the runtime's own descriptors.
+(def- run-all () -> i64 (!io !fs-ro !actors !try)
+  (let* ((cert (tls/acr-tls-self-signed-cert)) (lp (need (net/acr-tcp-listen-opt 0) "listener"))
+         (e (make-env (car cert) (cdr cert) (need (tls/acr-tls-cert-pubkey (car cert)) "pin") (car lp) (cdr lp))) (w (ends e)))
+    (tls/acr-tls-close (ends-cli w)) (tls/acr-tls-close (ends-srv w)) (pause 200)
+    (let ((n (total (list (good e)
+                          (hs-case e 0) (hs-case e 1) (hs-case e 2) (hs-case e 3) (hs-case e 4)
+                          (op-cases e (list 'update 'write 'write-long 'deadline 'last 'read) 0 0)
+                          (op-cases e (list 'update 'write 'last 'read) 1 0)
+                          (op-cases e (list 'update 'write 'write-long 'deadline 'last 'notify 'close 'read) -1 0)
+                          (duplex-case e 0) (duplex-case e 1) (duplex-case e 2) (duplex-case e 3) (duplex-case e 4)
+                          (duplex-nil e nil nil) (duplex-nil e t nil) (duplex-nil e t t) (half-close e) (duplex-writer e) (https-cases e) (good e)))))
+      (print (cat "TLS_SOCKET_LEAK_OK " (str n) " cases"))
+      0)))
+
+;; Marker with the full count. Update it when cases change.
+(def- marker () -> str "TLS_SOCKET_LEAK_OK 58 cases")
+
+;; Build this file with the actor runtime at one optimization level and run it.
+(def- run-level ((dir str) (opt str)) -> bool (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join dir (cat "leak" opt)))
+         (b (sh/exec-timeout 600 nil
+              (list "build/alien" "--acr" "--acr-workers" "4" "--strict-types" opt "--lib-dir" "lib"
+                    "--file" "tests/crypto/tls_socket_leak_test.aln" "--out-elf" bin) "")))
+    (check (fx= (at b 0) 0) (cat "build " opt ": " (at b 1) (at b 2)))
+    (let ((r (sh/exec-timeout 300 nil (list bin "--sockets") "")))
+      (print (cat "  " opt ": " (at r 1) (at r 2)))
+      (check (and (fx= (at r 0) 0) (fx>= (string-find (at r 1) (marker) 0) 0)) (cat opt " exit " (str (at r 0)))))))
+
+;; --sockets runs the cases in this process, which needs the --acr runtime; otherwise build and run everything.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !actors !try)
+  (if (member "--sockets" (cdr (sys-argv))) (run-all)
+    (progn
+      (sh/with-temp-dir "tls_leak" (lambda (dir) (and (run-level dir "-O1") (run-level dir "-O2"))))
+      (print "ALL_TESTS_PASSED tls_socket_leak_test")
+      0)))
