@@ -46,13 +46,23 @@
   ;; True when b is a UTF-8 continuation byte (0x80..0xBF).
   (def- cont-p ((b i64)) -> bool (fx= (fxand b 192) 128))
 
-  ;; Validate RFC 3629 UTF-8 over s[i..n), rejecting overlongs, surrogates, > U+10FFFF and truncation.
+  ;; Validate RFC 3629 UTF-8 over s[i..n) with n = (len s), rejecting overlongs, surrogates, > U+10FFFF and
+  ;; truncation. Single loop: probes 8-byte ASCII words inline and escalates to SIMD after 16 ASCII bytes.
   (def- utf8-loop ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       t
       (let ((b0 (byte s i)))
         (cond
-          ((fx< b0 128) (utf8-loop s (fx+ i 1) n))
+          ((fx< b0 128)
+           (if (fx<= (fx+ i 8) n)
+             (let ((m8 (u64-or (u64-shl 2155905152 32) 2155905152)))
+               (if (u64= (u64-and (bytes-u64-at s i) m8) 0)
+                 (let ((j (fx+ i 8)))
+                   (if (and (fx<= (fx+ j 8) n) (u64= (u64-and (bytes-u64-at s j) m8) 0))
+                     (utf8-loop s (bytes-find-non-ascii s (fx+ j 8)) n)
+                     (utf8-loop s j n)))
+                 (utf8-loop s (fx+ i 1) n)))
+             (utf8-loop s (fx+ i 1) n)))
           ((and (fx>= b0 194) (fx<= b0 223))
            (and (fx< (fx+ i 1) n) (cont-p (byte s (fx+ i 1))) (utf8-loop s (fx+ i 2) n)))
           ((and (fx>= b0 224) (fx<= b0 239))
@@ -75,7 +85,11 @@
 
   ;; True when s contains only well-formed RFC 3629 UTF-8 byte sequences.
   (def- valid-utf8-p ((s str)) -> bool
-    (utf8-loop s 0 (len s)))
+    (let ((n (len s)))
+      (if (fx< n 32)
+        (utf8-loop s 0 n)
+        (let ((j (bytes-find-non-ascii s 0)))
+          (if (fx>= j n) t (utf8-loop s j n))))))
 
   ;; Skip RFC 8259 ASCII whitespace (` `, `\t`, `\n`, `\r`).
   (def- skip-ws ((s str) (i i64) (n i64)) -> i64

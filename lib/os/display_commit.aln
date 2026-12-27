@@ -592,16 +592,27 @@
     (let ((p (os-display-paint-at sc x y)))
       (if (null p) 0 (uipaint-surface-id p))))
 
-  ;; First painted surface of ps (top to bottom) containing (x, y) skipping skip-sid (0 = skip none), else 0.
-  (def- owner-loop ((ps (list UiPaint)) (x i64) (y i64) (skip-sid i64)) -> i64
-    (cond
-      ((null ps) 0)
-      ((let ((p (car ps)))
-         (and (not (fx= (uipaint-surface-id p) skip-sid))
-              (fx>= x (uipaint-x p)) (fx< x (fx+ (uipaint-x p) (uipaint-w p)))
-              (fx>= y (uipaint-y p)) (fx< y (fx+ (uipaint-y p) (uipaint-h p)))))
-       (uipaint-surface-id (car ps)))
-      (t (owner-loop (cdr ps) x y skip-sid))))
+  ;; Topmost painted surface of ps (top to bottom) at pixel (x, y) skipping skip-sid (0 = skip none), else 0, with the
+  ;; exclusive end (<= lim) of a run from x on row y in which that owner cannot change.
+  (def- span-at ((ps (list UiPaint)) (x i64) (y i64) (skip-sid i64) (lim i64)) -> (values i64 i64)
+    (if (null ps)
+      (values 0 lim)
+      (let* ((p (car ps)) (sid (uipaint-surface-id p)) (py (uipaint-y p)))
+        (if (or (fx= sid skip-sid) (fx< y py) (fx>= y (fx+ py (uipaint-h p))))
+          (span-at (cdr ps) x y skip-sid lim)
+          (let* ((px (uipaint-x p)) (px1 (fx+ px (uipaint-w p))))
+            (cond
+              ((fx< x px) (span-at (cdr ps) x y skip-sid (ds/min-i lim px)))
+              ((fx< x px1) (values sid (ds/min-i lim px1)))
+              (t (span-at (cdr ps) x y skip-sid lim))))))))
+
+  ;; Exclusive end (<= lim) of the row band from y in which no painted rectangle of ps starts or stops.
+  (def- band-end ((ps (list UiPaint)) (y i64) (lim i64)) -> i64
+    (if (null ps)
+      lim
+      (let* ((py (uipaint-y (car ps))) (py1 (fx+ py (uipaint-h (car ps)))))
+        (band-end (cdr ps) y
+                  (cond ((fx< y py) (ds/min-i lim py)) ((fx< y py1) (ds/min-i lim py1)) (t lim))))))
 
   ;; Tiles per screen row (at least 1 so tile indexing never divides by zero on malformed scenes).
   (def- tiles-across ((sc UiScene)) -> i64
@@ -621,79 +632,82 @@
   (def- member-i ((x i64) (xs (list i64))) -> bool
     (and (not (null xs)) (or (fx= x (car xs)) (member-i x (cdr xs)))))
 
-  ;; Encoded pixel owner class at (x, y): negative (-sid) when sid is a TCB placeholder, else sid (0 for TCB).
-  (def- class-at ((top (list UiPaint)) (phs (list i64)) (x i64) (y i64) (skip-sid i64)) -> i64
-    (let ((o (owner-loop top x y skip-sid)))
-      (if (and (fx> o 0) (member-i o phs)) (fx- 0 o) o)))
+  ;; Encoded owner class of surface o: negative (-o) when o is a TCB placeholder, else o (0 for TCB).
+  (def- cls-of ((o i64) (phs (list i64))) -> i64
+    (if (and (fx> o 0) (member-i o phs)) (fx- 0 o) o))
 
-  ;; Format owner class tag: "P<sid>" for a placeholder, "<sid>" for painted content.
-  (def- fmt-cls ((c i64)) -> str
-    (if (fx< c 0) (cat "P" (str (fx- 0 c))) (str c)))
+  ;; One owner segment "<cls>@x0-x1;": class c is "P<sid>" for a placeholder, "<sid>" for painted content.
+  (def- fmt-seg ((c i64) (x0 i64) (x1 i64)) -> str
+    (cat (if (fx< c 0) "P" "") (str (if (fx< c 0) (fx- 0 c) c)) "@" (str x0) "-" (str x1) ";"))
 
-  ;; Owner segments of pixel row y between x0 and x1 (exclusive) as "<cls>@x-x;" runs, merging equal classes.
-  (def- row-segments ((top (list UiPaint)) (phs (list i64)) (skip-sid i64) (y i64) (x i64) (x1 i64) (cur i64)
-                      (start i64) (sb !strbuf)) -> !strbuf
+  ;; Owner segments of pixel row y from x to x1 (exclusive) as "<cls>@x-x;" runs ending in a newline, merging equal
+  ;; classes; cur is the class of the open run that began at start.
+  (def- row-segments ((top (list UiPaint)) (phs (list i64)) (y i64) (x i64) (x1 i64) (cur i64) (start i64) (acc str)) -> str
     (if (fx>= x x1)
-      (strbuf-push-str! sb (cat (fmt-cls cur) "@" (str start) "-" (str x1) ";"))
-      (let ((o (class-at top phs x y skip-sid)))
-        (if (fx= o cur)
-          (row-segments top phs skip-sid y (fx+ x 1) x1 cur start sb)
-          (row-segments top phs skip-sid y (fx+ x 1) x1 o x
-                        (strbuf-push-str! sb (cat (fmt-cls cur) "@" (str start) "-" (str x) ";")))))))
+      (cat acc (fmt-seg cur start x1) "\n")
+      (bind ((o i64) (e i64)) (span-at top x y 0 x1)
+        (let ((c (cls-of o phs)))
+          (if (fx= c cur)
+            (row-segments top phs y e x1 cur start acc)
+            (row-segments top phs y e x1 c x (cat acc (fmt-seg cur start x))))))))
 
-  ;; Exact ownership partition of tile k including placeholder classes (skipping skip-sid when > 0).
-  (def- tile-sig-core ((sc UiScene) (phs (list i64)) (skip-sid i64) (k i64)) -> str
-    (let ((tc (os-display-tile-count sc)))
-      (if (or (fx< k 0) (and (fx> tc 0) (fx>= k tc)))
-        ""
-        (let* ((ta (tiles-across sc)) (tx (fx* 64 (fxmod k ta))) (ty (fx* 64 (fx/ k ta)))
-               (x1 (ds/min-i (fx+ tx 64) (uiscene-screen-w sc))) (y1 (ds/min-i (fx+ ty 64) (uiscene-screen-h sc))))
-          (sig-rows sc (reverse (uiscene-paints sc)) phs skip-sid tx x1 ty y1 (strbuf-new 256))))))
+  ;; Append n copies of row signature r.
+  (def- push-rows ((sb !strbuf) (r str) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (push-rows (strbuf-push-str! sb r) r (fx- n 1))))
 
   ;; Exact ownership partition of tile k distinguishing placeholder surfaces in phs from content (Section 5.3).
   (def os-display-tile-signature-ph ((sc UiScene) (phs (list i64)) (k i64)) -> str
-    (tile-sig-core sc phs 0 k))
+    (let ((tc (os-display-tile-count sc)))
+      (if (or (fx< k 0) (and (fx> tc 0) (fx>= k tc)))
+        ""
+        (let* ((ta (tiles-across sc)) (tx (fx* 64 (fxmod k ta))) (ty (fx* 64 (fx/ k ta))))
+          (sig-rows (reverse (uiscene-paints sc)) phs (uiscene-strip-h sc) tx (ds/min-i (fx+ tx 64) (uiscene-screen-w sc))
+                    ty (ds/min-i (fx+ ty 64) (uiscene-screen-h sc)) (strbuf-new 256))))))
 
   ;; Exact ownership partition of tile k without placeholders.
   (def os-display-tile-signature ((sc UiScene) (k i64)) -> str
-    (tile-sig-core sc nil 0 k))
+    (os-display-tile-signature-ph sc nil k))
 
-  ;; Rows ty..y1 of a tile signature.
-  (def- sig-rows ((sc UiScene) (top (list UiPaint)) (phs (list i64)) (skip-sid i64) (tx i64) (x1 i64) (y i64) (y1 i64)
-                  (sb !strbuf)) -> str
+  ;; Rows y..y1 of a tile signature, one band of identical rows at a time (rows above sth belong to the TCB strip).
+  (def- sig-rows ((top (list UiPaint)) (phs (list i64)) (sth i64) (tx i64) (x1 i64) (y i64) (y1 i64) (sb !strbuf)) -> str
     (if (fx>= y y1)
       (strbuf-to-str sb)
-      (let ((first (if (fx< y (uiscene-strip-h sc)) 0 (class-at top phs tx y skip-sid))))
-        (sig-rows sc top phs skip-sid tx x1 (fx+ y 1) y1
-                  (strbuf-push-byte! (if (fx< y (uiscene-strip-h sc))
-                                       (strbuf-push-str! sb (cat "0@" (str tx) "-" (str x1) ";"))
-                                       (row-segments top phs skip-sid y (fx+ tx 1) x1 first tx sb))
-                                     10)))))
+      (let* ((ps (if (fx< y sth) nil top)) (ye (if (fx< y sth) (ds/min-i y1 sth) (band-end top y y1))))
+        (bind ((o i64) (_e i64)) (span-at ps tx y 0 x1)
+          (sig-rows top phs sth tx x1 ye y1
+                    (push-rows sb (row-segments ps phs y tx x1 (cls-of o phs) tx "") (fx- ye y)))))))
 
-  ;; The distinct non-zero surface ids painted in a tile signature (both content and placeholder segments).
-  (def- sig-owners ((sig str) (i i64) (acc (list i64))) -> (list i64)
-    (let ((at (sig-find sig i 64)))
-      (if (fx< at 0)
-        acc
-        (let ((sid (sig-num sig (sig-run-start sig at) at 0)))
-          (sig-owners sig (fx+ at 1) (if (or (fx= sid 0) (member-i sid acc)) acc (cons sid acc)))))))
+  ;; Paints of ps that intersect [x0, x1) x [y0, y1), in reverse order.
+  (def- tile-paints ((ps (list UiPaint)) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (acc (list UiPaint))) -> (list UiPaint)
+    (if (null ps)
+      acc
+      (let* ((p (car ps)) (px (uipaint-x p)) (py (uipaint-y p)))
+        (tile-paints (cdr ps) x0 y0 x1 y1
+                     (if (and (fx< px x1) (fx< py y1) (fx> (fx+ px (uipaint-w p)) x0) (fx> (fx+ py (uipaint-h p)) y0))
+                       (cons p acc)
+                       acc)))))
 
-  ;; Index of byte c in sig at or after i, or -1.
-  (def- sig-find ((sig str) (i i64) (c i64)) -> i64
+  ;; Distinct non-zero surface ids owning a pixel of [x0, x1) x [y, y1), latest first appearance (raster order) first.
+  (def- tile-owners ((top (list UiPaint)) (x0 i64) (x i64) (x1 i64) (y i64) (y1 i64) (acc (list i64))) -> (list i64)
     (cond
-      ((fx>= i (len sig)) -1)
-      ((fx= (byte sig i) c) i)
-      (t (sig-find sig (fx+ i 1) c))))
+      ((fx>= y y1) acc)
+      ((fx>= x x1) (tile-owners top x0 x0 x1 (band-end top y y1) y1 acc))
+      (t (bind ((o i64) (e i64)) (span-at top x y 0 x1)
+           (let ((sid (if (fx< o 0) (fx- 0 o) o)))
+             (tile-owners top x0 e x1 y y1 (if (or (fx= sid 0) (member-i sid acc)) acc (cons sid acc))))))))
 
-  ;; Start of the decimal sid that ends just before index at.
-  (def- sig-run-start ((sig str) (at i64)) -> i64
-    (if (and (fx> at 0) (fx>= (byte sig (fx- at 1)) 48) (fx<= (byte sig (fx- at 1)) 57))
-      (sig-run-start sig (fx- at 1))
-      at))
-
-  ;; The decimal value of sig[i, j).
-  (def- sig-num ((sig str) (i i64) (j i64) (acc i64)) -> i64
-    (if (fx>= i j) acc (sig-num sig (fx+ i 1) j (fx+ (fx* acc 10) (fx- (byte sig i) 48)))))
+  ;; True when paint lists a and b (placeholders aph and bph, skipping skip-sid) give every pixel of
+  ;; [x0, x1) x [y, y1) the same owner class.
+  (def- tile-same-p ((a (list UiPaint)) (aph (list i64)) (b (list UiPaint)) (bph (list i64)) (skip-sid i64)
+                     (x0 i64) (x i64) (x1 i64) (y i64) (y1 i64)) -> bool
+    (cond
+      ((fx>= y y1) t)
+      ((fx>= x x1) (tile-same-p a aph b bph skip-sid x0 x0 x1 (band-end a y (band-end b y y1)) y1))
+      (t (bind ((oa i64) (ea i64)) (span-at a x y skip-sid x1)
+           (bind ((ob i64) (eb i64)) (span-at b x y skip-sid x1)
+             (if (fx= (cls-of oa aph) (cls-of ob bph))
+               (tile-same-p a aph b bph skip-sid x0 (ds/min-i ea eb) x1 y y1)
+               nil))))))
 
   ;; Non-aliasing composite exposure key "(sid):(tile)" so 52-bit surface ids never overflow or collide.
   (def- ekey ((sid i64) (k i64)) -> str
@@ -709,43 +723,54 @@
                          (not (fx= (uiscene-screen-w pv) (uiscene-screen-w nw)))
                          (not (fx= (uiscene-screen-h pv) (uiscene-screen-h nw)))
                          (not (fx= (uiscene-strip-h pv) (uiscene-strip-h nw))))))
-      (expose-tiles pv pv-ph nw nw-ph rearm-all ex now-us exempt 0 (os-display-tile-count nw) (map))))
+      (expose-tiles pv pv-ph nw nw-ph rearm-all ex now-us exempt 0 (os-display-tile-count nw)
+                    (reverse (uiscene-paints pv)) (reverse (uiscene-paints nw)) nil nil (map))))
 
   ;; Convenience exposure update with no placeholders and no secure-mode transition.
   (def os-display-expose ((pv UiScene) (nw UiScene) (ex (map str i64)) (now-us i64) (exempt (list i64)))
     -> (map str i64)
     (os-display-expose-ex pv nil nil nw nil nil ex now-us exempt))
 
-  ;; Tiles k..n of os-display-expose-ex, building the new map out.
+  ;; Tiles k..n of os-display-expose-ex, building the new map out. ptop and ntop are both scenes' paints topmost
+  ;; first; prow and nrow are the ones crossing the current tile row, refreshed at its first tile. Unless sec-exit
+  ;; re-arms every tile, both scenes share one screen and strip, so only pixels below the strip can change owner.
   (def- expose-tiles ((pv UiScene) (pv-ph (list i64)) (nw UiScene) (nw-ph (list i64)) (sec-exit bool)
-                      (ex (map str i64)) (now-us i64) (exempt (list i64)) (k i64) (n i64) (out (map str i64)))
-    -> (map str i64)
+                      (ex (map str i64)) (now-us i64) (exempt (list i64)) (k i64) (n i64)
+                      (ptop (list UiPaint)) (ntop (list UiPaint)) (prow (list UiPaint)) (nrow (list UiPaint))
+                      (out (!map str i64))) -> (map str i64)
     (if (fx>= k n)
       out
-      (let* ((nsig (os-display-tile-signature-ph nw nw-ph k))
-             (owners (sig-owners nsig 0 nil))
-             (changed (or sec-exit (not (equal (os-display-tile-signature-ph pv pv-ph k) nsig)))))
-        (expose-tiles pv pv-ph nw nw-ph sec-exit ex now-us exempt (fx+ k 1) n
-                      (if (fx> (len owners) (UI-TILE-OWNERS))
-                        out
-                        (expose-owners pv pv-ph nw nw-ph sec-exit ex now-us exempt k changed owners out))))))
+      (let* ((sw (uiscene-screen-w nw)) (ta (tiles-across nw)) (tx (fx* 64 (fxmod k ta))) (ty (fx* 64 (fx/ k ta)))
+             (x1 (ds/min-i (fx+ tx 64) sw)) (y1 (ds/min-i (fx+ ty 64) (uiscene-screen-h nw)))
+             (y0 (ds/max-i ty (uiscene-strip-h nw)))
+             (pr (if (fx= tx 0) (tile-paints ptop 0 y0 sw y1 nil) prow))
+             (nr (if (fx= tx 0) (tile-paints ntop 0 y0 sw y1 nil) nrow))
+             (nt (tile-paints nr tx y0 x1 y1 nil))
+             (owners (tile-owners nt tx tx x1 y0 y1 nil)))
+        (if (or (null owners) (fx> (len owners) (UI-TILE-OWNERS)))
+          (expose-tiles pv pv-ph nw nw-ph sec-exit ex now-us exempt (fx+ k 1) n ptop ntop pr nr out)
+          (let* ((pt (tile-paints pr tx y0 x1 y1 nil))
+                 (changed (or sec-exit (not (tile-same-p pt pv-ph nt nw-ph 0 tx tx x1 y0 y1))))
+                 ((o1 !map) (expose-owners pv pv-ph nw nw-ph sec-exit ex now-us exempt k changed owners
+                                           pt nt tx x1 y0 y1 out)))
+            (expose-tiles pv pv-ph nw nw-ph sec-exit ex now-us exempt (fx+ k 1) n ptop ntop pr nr o1))))))
 
   ;; One tile's owners: an exempt surface keeps its clock only when secure mode did not just exit, its own
   ;; placeholder status did not flip, and the rest of the tile (excluding sid) did not change (per-cause scope).
   (def- expose-owners ((pv UiScene) (pv-ph (list i64)) (nw UiScene) (nw-ph (list i64)) (sec-exit bool)
                        (ex (map str i64)) (now-us i64) (exempt (list i64)) (k i64) (changed bool)
-                       (owners (list i64)) (out (map str i64))) -> (map str i64)
+                       (owners (list i64)) (pt (list UiPaint)) (nt (list UiPaint)) (tx i64) (x1 i64) (y0 i64) (y1 i64)
+                       (out (!map str i64))) -> (!map str i64)
     (if (null owners)
       out
       (let* ((sid (car owners)) (key (ekey sid k))
-             (self (not (equal (if (has (uiscene-geom-eps pv) sid) (get (uiscene-geom-eps pv) sid) -1)
-                               (get (uiscene-geom-eps nw) sid))))
-             (ph-flip (not (eq (member-i sid pv-ph) (member-i sid nw-ph))))
-             (other-changed (and changed (not (equal (tile-sig-core pv pv-ph sid k) (tile-sig-core nw nw-ph sid k)))))
-             (can-exempt (and (has ex key) (member-i sid exempt) (not sec-exit) (not ph-flip) (not other-changed)))
-             (restart (or (not (has ex key)) (and (or changed self) (not can-exempt)))))
-        (expose-owners pv pv-ph nw nw-ph sec-exit ex now-us exempt k changed (cdr owners)
-                       (put out key (if restart now-us (get ex key)))))))
+             (keep (and (has ex key)
+                        (or (not (or changed (not (equal (map-get-or (uiscene-geom-eps pv) sid -1)
+                                                         (get (uiscene-geom-eps nw) sid)))))
+                            (and (member-i sid exempt) (not sec-exit) (eq (member-i sid pv-ph) (member-i sid nw-ph))
+                                 (or (not changed) (tile-same-p pt pv-ph nt nw-ph sid tx tx x1 y0 y1)))))))
+        (expose-owners pv pv-ph nw nw-ph sec-exit ex now-us exempt k changed (cdr owners) pt nt tx x1 y0 y1
+                       (put out key (if keep (get ex key) now-us))))))
 
   ;; Root 7's hit_stable at (x, y) for an event at ev-us: the pair of the topmost painted surface at the point
   ;; exists and ev-us >= stable_since + UI-ENABLE-DELAY-US; the TCB, missing pairs and over-capacity tiles are unstable.
@@ -932,14 +957,16 @@
                (r (if (fx< ix1 ax1) (cons (vec ix1 iy0 ax1 iy1) r) r)))
           r))))
 
-  ;; Subtract box b from every box in bs.
+  ;; Subtract box b from every box in bs, keeping boxes that b does not touch as they are.
   (def- sub-boxes ((bs (list (vec i64))) (bx0 i64) (by0 i64) (bx1 i64) (by1 i64) (acc (list (vec i64))))
     -> (list (vec i64))
     (if (null bs)
       acc
       (let ((a (car bs)))
         (sub-boxes (cdr bs) bx0 by0 bx1 by1
-                   (append (sub-box (vec-ref a 0) (vec-ref a 1) (vec-ref a 2) (vec-ref a 3) bx0 by0 bx1 by1) acc)))))
+                   (if (or (fx<= bx1 (vec-ref a 0)) (fx<= by1 (vec-ref a 1)) (fx>= bx0 (vec-ref a 2)) (fx>= by0 (vec-ref a 3)))
+                     (cons a acc)
+                     (append (sub-box (vec-ref a 0) (vec-ref a 1) (vec-ref a 2) (vec-ref a 3) bx0 by0 bx1 by1) acc))))))
 
   ;; Walk paints bottom to top, starting from sid's content paint and subtracting every higher paint from it.
   (def- vis-walk ((ps (list UiPaint)) (sid i64) (bs (list (vec i64))) (found bool)) -> (list (vec i64))
