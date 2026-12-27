@@ -1,0 +1,179 @@
+;;; tests/multi_target/fixtures/leaf_cabi/pc_win64_tls_parity.aln
+;;; TLS 1.3 client and server in one program, over a loopback socket. Built with --acr for Linux and Win64 by
+;;; win64_crypto_tls_parity_test.aln; both must print the same lines.
+;;; Every cipher suite runs with X25519 and with X25519MLKEM768: a full handshake and a resumed one, each of which
+;;; echoes 64 KiB across a key update. The client must report the requested suite and protocol, and a relay between client
+;;; and server reads the key exchange group from the ServerHello, which nothing encrypts. A wrong server key and a forged record must be refused, and eight clients at
+;;; once must each get their own data back.
+
+(import acr_net :as net)
+(import acr_tls :as tls)
+(import acr_tls_msg :as msg)
+
+;; What an actor tells the main actor: what happened, and 1 when the session was resumed or the echo was right. The relay
+;; tells the key exchange group.
+(type Served (pair sym i64))
+
+;; n bytes that depend on the seed.
+(def- pattern ((n i64) (seed i64)) -> str (pattern-loop 0 n seed (strbuf-new n)))
+(def- pattern-loop ((i i64) (n i64) (x i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (pattern-loop (fx+ i 1) n (fxand (fx+ (fx* x 1103515245) 12345) 2147483647)
+      (strbuf-push-byte! sb (fxand (fxshr x 16) 255)))))
+
+;; Collect n plaintext bytes; the new state and the bytes, or nil when a record is refused or the peer stops. nil means
+;; that the socket is closed: acr-tls-read does it when it fails, and this function when the peer stops.
+(def- read-n ((conn tls/TLSConnection) (n i64) (have i64) (acc (list str))) -> (? (pair tls/TLSConnection str)) !io
+  (if (fx>= have n) (cons conn (bytes-concat (reverse acc)))
+    (let ((r (tls/acr-tls-read conn 20000)))
+      (if (null r) nil
+        (let ((d (cdr r)))
+          (if (stringp d) (read-n (car r) n (fx+ have (len d)) (cons d acc)) (progn (tls/acr-tls-close (car r)) nil)))))))
+
+;; Send data back, half of it under new keys, and close. A first byte of "!" asks for a forged record instead.
+(def- answer ((fd i64) (conn tls/TLSConnection) (data str)) -> bool !io
+  (if (equal (sub data 0 1) "!")
+    (progn (net/acr-tcp-write fd (cat (bytes-byte 23) (bytes-byte 3) (bytes-byte 3) (bytes-byte 0) (bytes-byte 48) (pattern 48 1)) 5000) (tls/acr-tls-close conn) t)
+    (let* ((h (fxshr (len data) 1)) (c1 (tls/acr-tls-write conn (sub data 0 h)))
+           (c2 (if (null c1) nil (tls/acr-tls-key-update c1 t)))
+           (c3 (if (null c2) nil (tls/acr-tls-write c2 (sub data h (len data))))))
+      (if (null c3) nil (tls/acr-tls-close c3)))))
+
+;; Serve one connection that sends n bytes.
+(def- serve-one ((fd i64) (cfg tls/TLSServerCfg) (n i64) (parent (pid Served))) -> bool (!io !fs-ro !actors)
+  (let ((conn (tls/acr-tls-accept-fd-opts fd cfg 20000)))
+    (if (null conn) (progn (send parent (cons 'refused 0)) nil)
+      (let ((resumed (if (tls/acr-tls-resumed conn) 1 0)) (r (read-n conn n 0 nil)))
+        (send parent (cons (if (null r) 'closed (if (answer fd (car r) (cdr r)) 'served 'failed)) resumed))
+        t))))
+
+;; Accept k connections, each in its own actor.
+(def- serve ((lfd i64) (cfg tls/TLSServerCfg) (n i64) (k i64) (parent (pid Served))) -> bool (!io !fs-ro !actors)
+  (if (fx= k 0) (progn (net/acr-tcp-close lfd) t)
+    (let ((fd (net/acr-tcp-accept lfd 20000)))
+      (if (null fd) (progn (send parent (cons 'timeout 0)) (net/acr-tcp-close lfd) nil)
+        (progn (spawn serve-one (list fd cfg n parent)) (serve lfd cfg n (fx- k 1) parent))))))
+
+;; Start a server for k connections of n bytes each; its port and public key.
+(def- start ((opts (map sym str)) (n i64) (k i64)) -> (pair i64 str) (!io !fs-ro !actors)
+  (let* ((cert (tls/acr-tls-self-signed-cert)) (lp (net/acr-tcp-listen 0)) (cfg (tls/acr-tls-server-cfg-opts (car cert) (cdr cert) opts))
+         (key (tls/acr-tls-cert-pubkey (car cert))))
+    (if (or (null lp) (null cfg) (null key)) (error "server setup failed")
+      (progn (spawn serve (list (car lp) cfg n k (self))) (cons (cdr lp) key)))))
+
+;; ---- Relay ----
+
+;; Key exchange group in the ServerHello record that rec starts with: 29 is X25519 and 4588 X25519MLKEM768. 0 when there is
+;; no such record, and -1 while bytes are missing. After the 5-byte record header, the message has 38 bytes before its
+;; empty session id, then the cipher suite and compression method. Extension 51 is the key share.
+(def- hello-group ((rec str)) -> i64
+  (let ((n (if (fx< (len rec) 5) 0 (u16-at rec 3))))
+    (cond
+      ((or (fx< (len rec) 5) (fx< (len rec) (fx+ n 5))) -1)
+      ((or (fx< n 44) (not (fx= (byte rec 0) 22)) (not (fx= (byte rec 5) 2)) (not (fx= (byte rec 43) 0))) 0)
+      (t (let* ((ext (msg/tls-ext-at (sub rec 5 (fx+ n 5)) 42)) (share (if (null ext) "" (get-or ext 51 ""))))
+           (if (fx< (len share) 4) 0 (u16-at share 0)))))))
+(def- u16-at ((s str) (i i64)) -> i64 (fx+ (fx* 256 (byte s i)) (byte s (fx+ i 1))))
+
+;; Copy bytes from one socket to the other until the sender stops.
+(def- pump ((from i64) (to i64)) -> bool !io
+  (let ((d (net/acr-tcp-read from 16384 30000)))
+    (if (or (null d) (equal d "") (null (net/acr-tcp-write to d 30000))) t (pump from to))))
+
+;; Copy from the server, whose first record tells the parent the group before the client gets it. Tells the owner at the end.
+(def- pump-back ((from i64) (to i64) (head str) (parent (pid Served)) (owner (pid Served))) -> bool (!io !actors)
+  (let* ((d (net/acr-tcp-read from 16384 30000)) (stop (or (null d) (equal d ""))) (head1 (if (null d) head (cat head d)))
+         (group (if stop 0 (hello-group head1))))
+    (if (fx= group -1) (pump-back from to head1 parent owner)
+      (progn
+        (send parent (cons 'group group))
+        (if (null (net/acr-tcp-write to head1 30000)) nil (pump from to))
+        (send owner (cons 'done 0))
+        t))))
+
+;; Pass k connections on to the port, one after the other. Both directions must end before the sockets close, because a
+;; close with unread bytes would discard what the peer has not read yet.
+(def- relay ((lfd i64) (port i64) (k i64) (parent (pid Served))) -> bool (!io !actors)
+  (if (fx= k 0) (net/acr-tcp-close lfd)
+    (let* ((a (net/acr-tcp-accept lfd 20000)) (b (if (null a) nil (net/acr-tcp-connect "127.0.0.1" port 20000))))
+      (if (or (null a) (null b)) (progn (send parent (cons 'timeout 0)) (if (null a) nil (net/acr-tcp-close a)) (net/acr-tcp-close lfd))
+        (progn
+          (spawn pump-back (list b a "" parent (self)))
+          (pump a b)
+          (recv)
+          (net/acr-tcp-close a)
+          (net/acr-tcp-close b)
+          (relay lfd port (fx- k 1) parent))))))
+
+;; Start a relay for k connections to the port; its own port.
+(def- start-relay ((port i64) (k i64)) -> i64 (!io !actors)
+  (let ((lp (net/acr-tcp-listen 0)))
+    (if (null lp) (error "relay setup failed") (progn (spawn relay (list (car lp) port k (self))) (cdr lp)))))
+
+;; ---- Checks ----
+
+;; One client connection: cipher suite, protocol, and resumption as text, the echo, and the session ticket.
+(def- client ((port i64) (opts (map sym str)) (data str)) -> (tuple str str str) (!io !fs-ro)
+  (let ((c0 (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" opts)))
+    (if (null c0) (vec "refused" "" "")
+      (let* ((info (cat "cipher=" (str (tls/acr-tls-cipher c0)) " alpn=" (tls/acr-tls-alpn c0) " resumed=" (str (tls/acr-tls-resumed c0))))
+             (c1 (tls/acr-tls-write c0 data)) (r (if (null c1) nil (read-n c1 (len data) 0 nil))))
+        ;; read-n and a failed write have closed the socket.
+        (if (null r) (vec (cat info " no echo") "" "")
+          (let ((ticket (tls/acr-tls-take-ticket (car r))))
+            (tls/acr-tls-close (car r))
+            (vec info (cdr r) ticket)))))))
+
+;; Print one result; 0 when it is good.
+(def- say ((label str) (good bool)) -> i64 !io (print (cat (if good "ok " "FAIL ") label)) (if good 0 1))
+
+;; Codes of the suites and groups in TLS.
+(def- suite-code ((suite str)) -> i64 (cond ((equal suite "aes128gcm") 4865) ((equal suite "aes256gcm") 4866) (t 4867)))
+(def- group-code ((group str)) -> i64 (if (equal group "x25519") 29 4588))
+
+;; A full and a resumed handshake with one suite and key exchange group. Both must use exactly these and the protocol h2.
+(def- check-suite ((suite str) (group str)) -> i64 (!io !fs-ro !actors)
+  (let* ((data (pattern 65536 (fx+ (len suite) (len group))))
+         (srv (start (map 'cipher-pref suite 'groups group 'alpn "h2" 'ticket-key "parity ticket key") 65536 2))
+         (opts (map 'cipher-pref suite 'groups group 'alpn "h2" 'pin (cdr srv))) (port (start-relay (car srv) 2))
+         (r1 (client port opts data)) (g1 (recv)) (s1 (recv))
+         (r2 (client port (put opts 'session-ticket (at r1 2)) data)) (g2 (recv)) (s2 (recv))
+         (want (cat "cipher=" (str (suite-code suite)) " alpn=h2 resumed=")) (kx (cons 'group (group-code group))))
+    (fx+ (say (cat suite " " group " full " (at r1 0) " " (str g1) " " (str s1))
+           (and (equal (at r1 1) data) (equal (at r1 0) (cat want (str nil))) (equal g1 kx) (equal s1 (cons 'served 0))))
+      (say (cat suite " " group " again " (at r2 0) " " (str g2) " " (str s2))
+        (and (equal (at r2 1) data) (equal (at r2 0) (cat want (str t))) (equal g2 kx) (equal s2 (cons 'served 1)))))))
+
+;; A server with another key, and a record that nobody encrypted.
+(def- check-refusals () -> i64 (!io !fs-ro !actors)
+  (let* ((srv (start (map) 1024 2)) (port (car srv))
+         (r1 (client port (map 'pin (pattern 32 3)) (pattern 1024 1))) (s1 (recv))
+         (r2 (client port (map 'pin (cdr srv)) (cat "!" (pattern 1023 1)))) (s2 (recv)))
+    (fx+ (say (cat "wrong server key: " (at r1 0) " " (str (car s1))) (and (equal (at r1 0) "refused") (eq (car s1) 'refused)))
+      (say (cat "forged record: " (at r2 0) " " (str (car s2))) (and (equal (at r2 1) "") (eq (car s2) 'served))))))
+
+;; Client i of several; reports whether its own data came back.
+(def- one-of ((i i64) (port i64) (key str) (parent (pid Served))) -> bool (!io !fs-ro !actors)
+  (let ((data (pattern 65536 (fx+ i 100))))
+    (send parent (cons 'client (if (equal (at (client port (map 'pin key) data) 1) data) 1 0)))
+    t))
+
+;; Start clients i to k.
+(def- start-clients ((i i64) (k i64) (srv (pair i64 str))) -> bool (!io !fs-ro !actors)
+  (if (fx= i k) t (progn (spawn one-of (list i (car srv) (cdr srv) (self))) (start-clients (fx+ i 1) k srv))))
+
+;; Count the good messages among n of both kinds.
+(def- count-good ((n i64) (good i64)) -> i64 !actors
+  (if (fx= n 0) good
+    (let ((m (cdr (recv-timeout 60000))))
+      (if (or (equal m (cons 'client 1)) (equal m (cons 'served 0))) (count-good (fx- n 1) (fx+ good 1)) (count-good (fx- n 1) good)))))
+
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !try)
+  (let* ((b1 (check-suite "aes128gcm" "x25519")) (b2 (check-suite "aes128gcm" "x25519mlkem768"))
+         (b3 (check-suite "aes256gcm" "x25519")) (b4 (check-suite "aes256gcm" "x25519mlkem768"))
+         (b5 (check-suite "chacha20" "x25519")) (b6 (check-suite "chacha20" "x25519mlkem768"))
+         (b7 (check-refusals)) (_c (start-clients 0 8 (start (map) 65536 8)))
+         (b8 (say "eight clients at once" (fx= (count-good 16 0) 16)))
+         (bad (fx+ (fx+ (fx+ b1 b2) (fx+ b3 b4)) (fx+ (fx+ b5 b6) (fx+ b7 b8)))))
+    (print (cat "tls: " (str bad) " failed"))
+    (if (fx= bad 0) 0 1)))

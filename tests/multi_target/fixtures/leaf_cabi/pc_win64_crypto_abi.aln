@@ -1,0 +1,251 @@
+;;; tests/multi_target/fixtures/leaf_cabi/pc_win64_crypto_abi.aln
+;;; Windows x64 calling-convention checks for the crypto code. win64_crypto_tls_parity_test.aln appends this file to
+;;; pc_win64_crypto_parity.aln, builds the result for Windows only, and links it with a library built from
+;;; lib/crypto_cabi.aln whose functions it exports.
+;;; Usage: <program> -- vectors | random | abi | faults
+;;; `abi` calls the checks of the other file and the C interface of the library through machine code that fills every
+;;; nonvolatile register (rbx, rbp, rdi, rsi, r12 to r15, and all of xmm6 to xmm15) and compares them after the call. It
+;;; prints the lines of `vectors` again. `faults` replaces BCryptGenRandom in this process, to see how the runtime
+;;; calls it and what a failure does.
+
+(extern-c w-alloc "VirtualAlloc" ((p i64) (n i64) (kind i32) (prot i32)) -> i64)
+(extern-c w-protect "VirtualProtect" ((p i64) (n i64) (prot i32) (old i64)) -> i32)
+(extern-c w-module "GetModuleHandleA" ((name i64)) -> i64)
+(extern-c w-symbol "GetProcAddress" ((lib i64) (name c-str)) -> i64)
+
+;; ---- Machine code ----
+
+;; Copy s to memory at p and return p.
+(def- poke ((p i64) (s str)) -> i64 !ffi (progn (ffi-write-bytes p (len s) s) p))
+
+;; Executable memory that holds the bytes of a hex string.
+(def- code ((hex str)) -> i64 !ffi (poke (w-alloc 0 4096 12288 64) (hx hex)))
+
+;; v as 4 or 8 little-endian bytes in hex.
+(def- le4 ((v i64)) -> str (c/hex-encode (bytes-u32 v)))
+(def- le8 ((v i64)) -> str (cat (le4 (fxand v 4294967295)) (le4 (fxshr v 32))))
+
+;; The call block: 160 bytes for xmm6 to xmm15 and 64 for the general registers before the call, 12 arguments, the same
+;; 224 bytes of registers after the call, then result, stack pointer on entry, MXCSR before and after, and flags.
+(def- o-args () -> i64 224)
+(def- o-out () -> i64 320)
+(def- o-ret () -> i64 544)
+(def- o-rsp () -> i64 552)
+(def- o-mxcsr () -> i64 560)
+(def- o-flags () -> i64 568)
+
+;; ModR/M byte of [r11 + disp32] (rm 131) or [rsp + disp32] (rm 132) with register r, in hex.
+(def- modrm ((rm i64) (r i64)) -> str (c/hex-encode (bytes-byte (fx+ rm (fx* 8 (fxand r 7))))))
+
+;; Store (op 11) or load (op 10) xmm6 to xmm15 at the block offset o, or at the stack offset o when stack is set.
+(def- xmm-code ((i i64) (op str) (stack bool) (o i64) (acc str)) -> str
+  (if (fx= i 16)
+    acc
+    (xmm-code (fx+ i 1)
+      op
+      stack
+      (fx+ o 16)
+      (cat acc
+        (cond
+          (stack (if (fx< i 8) "40" "44"))
+          ((fx< i 8) "41")
+          (t "45"))
+        "0f"
+        op
+        (if stack (cat (modrm 132 i) "24") (modrm 131 i))
+        (le4 o)))))
+
+;; Store (op 89) or load (op 8b) the registers in rs at the block offset o.
+(def- gpr-code ((rs (list i64)) (op str) (o i64) (acc str)) -> str
+  (if (null rs) acc
+    (gpr-code (cdr rs) op (fx+ o 8) (cat acc (if (fx< (car rs) 8) "49" "4d") op (modrm 131 (car rs)) (le4 o)))))
+
+;; Copy arguments 5 to 12 from the block to the stack.
+(def- stack-args ((j i64) (acc str)) -> str
+  (if (fx= j 8) acc
+    (stack-args (fx+ j 1)
+      (cat acc "4d8b93" (le4 (fx+ (o-args) (fx+ 32 (fx* 8 j)))) "4c899424" (le4 (fx+ 32 (fx* 8 j)))))))
+
+;; Machine code of call(function rcx, block rdx): save the registers of the caller, load the patterns and arguments,
+;; call the function with an aligned stack, store what it left behind, and restore.
+(def- checked-call () -> str
+  (let ((saved (list 3 5 7 6 12 13 14 15)))
+    (cat "4889a2" (le4 (o-rsp))                      ; mov [rdx+o-rsp], rsp
+         "53555756" "4154415541564157"               ; push rbx, rbp, rdi, rsi, r12..r15
+         "4881ec08010000" "4889942400010000"         ; sub rsp, 264; mov [rsp+256], rdx
+         (xmm-code 6 "11" t 96 "") "4889c8" "4989d3" ; save xmm6..xmm15; mov rax, rcx; mov r11, rdx
+         (stack-args 0 "") "410fae9b" (le4 (o-mxcsr)) ; stmxcsr [r11+o-mxcsr]
+         (xmm-code 6 "10" nil 0 "") (gpr-code saved "8b" 160 "")
+         (gpr-code (list 1 2 8 9) "8b" (o-args) "") "ffd0" ; load rcx, rdx, r8, r9; call rax
+         "4c8b9c2400010000" (gpr-code (list 0) "89" (o-ret) "") ; mov r11, [rsp+256]; mov [r11+o-ret], rax
+         (xmm-code 6 "11" nil (o-out) "") (gpr-code saved "89" (fx+ (o-out) 160) "")
+         "410fae9b" (le4 (fx+ (o-mxcsr) 4)) "9c415a4d8993" (le4 (o-flags)) "fc" ; stmxcsr; pushfq; pop r10; store; cld
+         "410fae93" (le4 (o-mxcsr))                 ; ldmxcsr [r11+o-mxcsr]
+         (xmm-code 6 "10" t 96 "") "4881c408010000" "415f415e415d415c" "5e5f5d5b" "c3")))
+
+;; Write the arguments from slot i of the block b.
+(def- put-args ((b i64) (i i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) i (progn (ffi-write-i64 b (fx+ (o-args) (fx* 8 i)) (car xs)) (put-args b (fx+ i 1) (cdr xs)))))
+
+;; Call f with arguments xs through the machine code th; returns its result.
+(def- call-checked ((th i64) (b i64) (f i64) (xs (list i64))) -> i64 !ffi
+  (ffi-memset b 0 576)
+  (poke b (pattern 224 (fx+ 11 (len xs))))
+  (put-args b 0 xs)
+  (call-c-fn (c-fn (i64 i64) -> i64) th f b)
+  (ffi-read-i64 b (o-ret)))
+
+;; What the last call broke, or "". Rounding mode and exception masks of MXCSR must stay, not its status bits.
+(def- broken ((b i64)) -> str !ffi
+  (cond
+    ((not (equal (ffi-read-str b 160) (ffi-read-str (fx+ b (o-out)) 160))) "xmm6 to xmm15")
+    ((not (equal (ffi-read-str (fx+ b 160) 64) (ffi-read-str (fx+ b (fx+ (o-out) 160)) 64))) "general registers")
+    ((not (fx= (fxshr (ffi-read-u32 b (o-mxcsr)) 6) (fxshr (ffi-read-u32 b (fx+ (o-mxcsr) 4)) 6))) "MXCSR")
+    ((not (fx= (fxand (ffi-read-u32 b (o-flags)) 1024) 0)) "direction flag")
+    ((not (fx= (fxand (ffi-read-u32 b (o-rsp)) 15) 8)) "stack alignment of an outgoing call")
+    (t "")))
+
+;; ---- Register checks ----
+
+;; Machine code that breaks one rule each, and the rule.
+(def- controls () -> (list (pair str str))
+  (list (cons "c3" "") (cons "0f57f6c3" "xmm6 to xmm15") (cons "450f57ffc3" "xmm6 to xmm15") (cons "31dbc3" "general registers")
+        (cons "31f6c3" "general registers") (cons "4531ffc3" "general registers") (cons "fdc3" "direction flag")
+        ;; sub rsp, 8; mov dword [rsp], 0x7f80; ldmxcsr [rsp]; add rsp, 8; ret: rounds toward zero.
+        (cons "4883ec08c70424807f00000fae14244883c408c3" "MXCSR")))
+
+;; Each control must be found, or the checks below prove nothing.
+(def- check-controls ((th i64) (b i64) (cs (list (pair str str))) (bad i64)) -> i64 (!io !ffi)
+  (if (null cs) bad
+    (progn
+      (call-checked th b (code (car (car cs))) nil)
+      (check-controls th b (cdr cs) (fx+ bad (say (cat "control " (car (car cs))) (equal (broken b) (cdr (car cs)))))))))
+
+;; Call show-item for every item from k. It must print and return what a direct call does, and keep the registers, also in
+;; the last call, which finds no item.
+(def- check-items ((th i64) (b i64) (cb i64) (k i64) (bad i64)) -> i64 (!io !ffi)
+  (let* ((r (call-checked th b cb (list k))) (why (broken b)) (good (and (equal why "") (not (fx= r 0)))) (bad1 (if good bad (fx+ bad 1))))
+    (if good nil (print (cat "FAIL item " (str k) " returned " (str r) " and broke " why)))
+    (if (fx= r 2) (fx+ bad1 (say "items keep the registers of the caller" (fx= bad1 0)))
+      (check-items th b cb (fx+ k 1) bad1))))
+
+;; The checks of the random source as a C callback.
+(def abi-random ((k i64)) -> i64 (!io !fs-ro !ffi !try) (fx+ k (check-random)))
+
+;; ---- C interface of the library ----
+
+;; Address of a function that this program exports.
+(def- symbol ((name str)) -> i64 !ffi
+  (let ((p (w-symbol (w-module 0) name))) (if (fx= p 0) (error (cat "not exported: " name)) p)))
+
+;; Call a library function; "" or what went wrong. `want` is the expected result.
+(def- lib-call ((th i64) (b i64) (name str) (xs (list i64)) (want i64)) -> str !ffi
+  (let ((r (call-checked th b (symbol name) xs)))
+    (if (fx= r want) (broken b) (cat "returned " (str r)))))
+
+;; The 32-bit result of a library function without arguments, or -1 when it breaks a register.
+(def- lib-status ((th i64) (b i64) (name str)) -> i64 !ffi
+  (let ((r (call-checked th b (symbol name) nil))) (if (equal (broken b) "") (fxand r 4294967295) -1)))
+
+;; Memory with the bytes of s.
+(def- mem ((s str)) -> i64 !ffi (poke (ffi-alloc-buf (fx+ (len s) 16)) s))
+
+;; Encrypt and decrypt the published vector of a suite, then refuse a changed tag. All 12 arguments are used.
+(def- lib-aead ((th i64) (b i64) (suite i64) (name str)) -> i64 (!io !ffi)
+  (let* ((v (aead-vector suite)) (kn (len (at v 0))) (an (len (at v 2))) (n (len (at v 3))) (out (ffi-alloc-buf (fx+ n 16))) (back (ffi-alloc-buf n))
+         (tag (fx+ out n)) (head (list (mem (at v 0)) kn (mem (at v 1)) 12 (mem (at v 2)) an))
+         (e1 (lib-call th b (cat name "_seal") (append head (list (mem (at v 3)) n out n tag 16)) n))
+         (e2 (lib-call th b (cat name "_open") (append head (list out n tag 16 back n)) n))
+         (good (and (equal (c/hex-encode (ffi-read-str out (fx+ n 16))) (at v 4)) (equal (ffi-read-str back n) (at v 3))))
+         (_f (poke tag (flip (ffi-read-str tag 16) 3)))
+         (e3 (lib-call th b (cat name "_open") (append head (list out n tag 16 back n)) -2)))
+    (say (cat "library " name " " e1 e2 e3) (and good (equal (cat e1 e2 e3) "") (equal (ffi-read-str back n) (repeated n 0))))))
+
+;; n times the byte x.
+(def- repeated ((n i64) (x i64)) -> str (strbuf-to-str (push-n n x (strbuf-new n))))
+(def- push-n ((n i64) (x i64) (sb !strbuf)) -> !strbuf (if (fx= n 0) sb (push-n (fx- n 1) x (strbuf-push-byte! sb x))))
+
+;; Hashes of the library against the pure code, on a size that takes the block and the tail path.
+(def- lib-hashes ((th i64) (b i64)) -> i64 (!io !ffi)
+  (let* ((m (pattern 1021 5)) (p (mem m)) (key (pattern 32 6)) (k (mem key)) (out (ffi-alloc-buf 32))
+         (e1 (lib-call th b "alien_sha256" (list p 1021 out 32) 32)) (h1 (ffi-read-str out 32))
+         (e2 (lib-call th b "alien_hmac_sha256" (list k 32 p 1021 out 32) 32)) (h2 (ffi-read-str out 32))
+         (e3 (lib-call th b "alien_hkdf_sha256_expand_label" (list k 32 (mem "quic key") 8 p 32 out 32) 32)) (h3 (ffi-read-str out 32)))
+    (fx+ (say (cat "library alien_sha256 " e1) (and (equal e1 "") (equal h1 (c/sha256 m))))
+      (fx+ (say (cat "library alien_hmac_sha256 " e2) (and (equal e2 "") (equal h2 (c/hmac-sha256 key m))))
+        (say (cat "library alien_hkdf_sha256_expand_label " e3)
+          (and (equal e3 "") (equal h3 (ok (c/hkdf-expand-label key "quic key" (sub m 0 32) 32)))))))))
+
+;; Every calling-convention check; the number of failures.
+(def- check-abi () -> i64 (!io !fs-ro !ffi !try)
+  (let ((th (code (checked-call))) (b (ffi-alloc-buf 576)))
+    (total 0
+      (list
+        (check-controls th b (controls) 0)
+        (check-items th b (ffi-callback show-item ((k i64)) -> i64) 0 0)
+        (say "the random source passes in a callback" (fx= (call-checked th b (ffi-callback abi-random ((k i64)) -> i64) (list 0)) 0))
+        (say (cat "the random source keeps the registers of the caller " (broken b)) (equal (broken b) ""))
+        (lib-hashes th b)
+        (lib-aead th b 0 "alien_aes128_gcm") (lib-aead th b 1 "alien_aes256_gcm") (lib-aead th b 2 "alien_chacha20_poly1305")
+        (say "library shutdown" (and (fx= (lib-status th b "alien_lib_thread_detach") 0) (fx= (lib-status th b "alien_lib_shutdown") 0)))))))
+
+;; ---- A replaced BCryptGenRandom ----
+
+;; Machine code that records how it was called in the block r, fills the buffer with 0xA5, overwrites the volatile
+;; registers, and returns the status in slot 5 of r. Slots: 0 stack misalignment, 1 calls, 2 algorithm handle, 3 flags
+;; other than 2 (BCRYPT_USE_SYSTEM_PREFERRED_RNG), 4 size of the last call. Slots 0, 2, and 3 keep every bit that any call
+;; set, so one wrong call shows after many good ones.
+(def- fake-random ((r i64)) -> str
+  (cat "49ba" (le8 r) "4889e0" "83e00f" "83f008" "490902"  ; mov r10, r; rax = (rsp & 15) ^ 8; or [r10], rax
+       "49ff4208" "49094a10" "4d894220"                    ; inc [r10+8]; or [r10+16], rcx; mov [r10+32], r8
+       "4489c8" "83f002" "49094218"                        ; eax = r9d ^ 2; or [r10+24], rax
+       "4585c0" "740b" "c602a5" "48ffc2" "41ffc8" "ebf0"   ; while (r8d--) *rdx++ = 0xa5
+       "0f57c0" "0f57c9" "0f57d2" "0f57db" "0f57e4" "0f57ed" ; clear xmm0..xmm5
+       "4883c9ff" "4883caff" "4983c8ff" "4983c9ff" "4983cbff" ; or rcx, rdx, r8, r9, r11 with -1
+       "498b4228" "4983caff" "c3"))
+
+;; 0 when f asks the failing source in the block r once and then raises, instead of returning unfilled memory.
+(def- fails ((r i64) (label str) (f (fn () any (!fs-ro !ffi)))) -> i64 (!io !fs-ro !ffi !try)
+  (let* ((before (ffi-read-i64 r 8)) (raised (eq (at (xa-try f) 0) 'err)) (calls (fx- (ffi-read-i64 r 8) before)))
+    (say (cat label " raises when the system source fails, after " (str calls) " call") (and raised (fx= calls 1)))))
+
+;; Call the replacement p like BCryptGenRandom.
+(def- call-fake ((p i64) (alg i64) (buf i64) (n i64) (flags i64)) -> i64 !ffi (call-c-fn (c-fn (i64 i64 i64 i64) -> i64) p alg buf n flags))
+
+;; The replacement p reports a handle and wrong flags, and still does after a good call. Clears its block r.
+(def- check-fake ((p i64) (r i64)) -> i64 (!io !ffi)
+  (let* ((buf (mem "12345678")) (_1 (call-fake p 5 buf 3 0)) (_2 (call-fake p 0 buf 4 2))
+         (good (and (fx= (ffi-read-i64 r 8) 2) (fx= (ffi-read-i64 r 16) 5) (fx= (ffi-read-i64 r 24) 2) (fx= (ffi-read-i64 r 32) 4)
+                    (equal (ffi-read-str buf 8) (cat (repeated 4 165) "5678")))))
+    (ffi-memset r 0 64)
+    (say "control: the replacement reports wrong arguments" good)))
+
+;; Replace the function by a jump, then check successful and failing calls. A status has 32 bits, so the bits above them
+;; may hold anything.
+(def- check-faults () -> i64 (!io !fs-ro !ffi !try)
+  (let* ((r (ffi-alloc-buf 64)) (_z (ffi-memset r 0 64)) (target (w-symbol (w-module (mem (cat "bcrypt.dll" (bytes-byte 0)))) "BCryptGenRandom"))
+         (fake (code (fake-random r))) (bad (check-fake fake r)) (jump (cat (hx "ff2500000000") (hx (le8 fake))))
+         (okp (w-protect target (len jump) 64 (mem "old "))) (_p (poke target jump))
+         (_s (ffi-write-u64 r 40 16045690981097406464))
+         (one (c/hex-encode (sys-random-bytes 16))) (size (ffi-read-i64 r 32)) (n1 (ffi-read-i64 r 8))
+         (big (sec/csprng-bytes 1000)) (n2 (ffi-read-i64 r 8)))
+    (total bad
+      (list
+        (say "the function was replaced" (and (fx= okp 1) (fx> n1 0)))
+        (say "bytes come from the system source alone" (and (equal one "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5") (fx= (len big) 1000) (equal big (repeated 1000 165))))
+        (say "one call per block, with its exact size" (and (fx= n1 1) (fx= size 16) (fx= n2 5) (fx= (ffi-read-i64 r 32) 232)))
+        (say "the system random source is requested, without a handle" (and (fx= (ffi-read-i64 r 16) 0) (fx= (ffi-read-i64 r 24) 0)))
+        (progn (ffi-write-u64 r 40 3221225473) 0)
+        (fails r "sys-random-bytes" (lambda () (sys-random-bytes 32)))
+        (fails r "csprng-bytes" (lambda () (sec/csprng-bytes 1024)))
+        (fails r "secret-random" (lambda () (sec/secret-random 32)))
+        (fails r "secret-slot-random" (lambda () (secret-slot-random 32)))
+        (say "every call, also a failing one, has an aligned stack and the right arguments"
+          (and (fx= (ffi-read-i64 r 0) 0) (fx= (ffi-read-i64 r 16) 0) (fx= (ffi-read-i64 r 24) 0)))))))
+
+(def xa-cli-main () -> i64 (!io !fs-ro !ffi !try)
+  (let ((mode (car (cli-args))))
+    (if (not (member mode (list "abi" "faults"))) (run-mode mode)
+      (let ((bad (if (equal mode "abi") (check-abi) (check-faults))))
+        (print (cat mode ": " (str bad) " failed"))
+        (if (fx= bad 0) 0 1)))))

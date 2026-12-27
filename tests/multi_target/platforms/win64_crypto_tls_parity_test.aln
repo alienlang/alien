@@ -1,0 +1,262 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/platforms/win64_crypto_tls_parity_test.aln -- crypto, random numbers and TLS on Linux and Win64
+;;; Builds each program for both targets at -O1 and -O2. The Linux run proves the expected output, and given a linker
+;;; and a runner the Win64 program must print the same. Programs:
+;;; 1. fixtures/leaf_cabi/pc_win64_crypto_parity.aln: published vectors, digests over many sizes, and the system random
+;;;    source, whose draws must also differ between processes.
+;;; 2. The same with pc_win64_crypto_abi.aln, on Win64 only: crypto called from machine code that fills the nonvolatile
+;;;    registers, the C interface of lib/crypto_cabi.aln, and a BCryptGenRandom that fails.
+;;; 3. fixtures/leaf_cabi/pc_win64_tls_parity.aln: TLS 1.3 client and server on the ACR runtime.
+;;; 4. The suites under tests/ that need no other process or Linux file: see `suites`.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_crypto_tls_parity_test.aln [--no-skip]
+;;; Env: WIN64_LINK (executable run as `$WIN64_LINK <obj> <exe> [<obj or linker option>...]`), WIN64_RUN (Windows program
+;;; runner, else `wine` on PATH), WINEPREFIX (used and left running, else a private prefix whose server is stopped at the
+;;; end), WINESERVER (else the one beside the runner or on PATH), JOBS (parallel processes, default half the cores and at
+;;; most 8), TMPDIR (parent of the private scratch directory), ALIEN_NO_SKIP and CI (see `strict`).
+
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :only (env-or first-exe no-skip-mode-p which-or-empty tally3-check tally3-skip))
+
+;; A program: its name, source file, whether it needs the ACR runtime, whether Linux runs it too, and its runs. A run is
+;; a name with arguments.
+(struct Prog (name str) (src str) (acr bool) (linux bool) (runs (list (pair str (list str)))))
+
+;; One command to run in the pool, and results by name: exit status, output, and errors.
+(type Job (tuple str (list str) (list (pair str str)) (? str) i64))
+(type Results (map str (tuple i64 str str)))
+
+;; What every step needs: scratch directory, linker and Windows runner ("" when missing), and environment of Windows runs.
+(struct Env (dir str) (link str) (run str) (jobs i64) (vars (list (pair str str))))
+
+;; Test suites that also hold on Windows, without the directory and `_test.aln`. secret_slot_residue and csprng_secret
+;; stay out because they read /proc.
+(def- suites () -> (list str)
+  (list "crypto" "pem_checked" "asn1" "asn1_checked" "crypto/aes_gcm_any_iv" "crypto/hw_aead_v2" "crypto/blake2b" "crypto/crypto_blake3"
+        "crypto/sha1" "crypto/sha256_hw_parity" "crypto/sha512_hw_parity" "crypto/hmac_sha256_keyed" "crypto/crypto_stream"
+        "crypto/crypto_xeddsa" "crypto/scalar25519" "crypto/p256_fast" "crypto/noise_pq" "crypto/wycheproof_corpus"
+        "crypto/wycheproof_acvp" "crypto/crypto_builtin_guard" "crypto/acr_tls_sansio" "crypto/acr_quic_sansio"
+        "crypto/constant_time/aes_ct" "crypto/constant_time/modexp_ct" "crypto/pqc/acvp_pqc_kat" "crypto/pqc/pqc_mldsa"
+        "crypto/pqc/pqc_mlkem" "crypto/pqc/pqc_simd_parity" "crypto/pqc/pqc_slhdsa_hpke"))
+
+;; Functions that the calling-convention program looks up in itself.
+(def- exports () -> (list str)
+  (s/split-ws (cat "/export:alien_sha256 /export:alien_hmac_sha256 /export:alien_hkdf_sha256_expand_label "
+                   "/export:alien_aes128_gcm_seal /export:alien_aes128_gcm_open /export:alien_aes256_gcm_seal "
+                   "/export:alien_aes256_gcm_open /export:alien_chacha20_poly1305_seal /export:alien_chacha20_poly1305_open "
+                   "/export:alien_lib_thread_detach /export:alien_lib_shutdown")))
+
+;; Write source file `src` and `tail` to a new file, and return its path. The compiler looks for imports beside a source
+;; first, so no file may be called like a module.
+(def- extend ((out str) (src str) (tail str)) -> str (!fs !fs-ro)
+  (progn (write-file out (cat (read-file src) tail)) out))
+
+;; Program for one suite. A suite whose main returns its verdict gets an entry point that prints it, unless the file
+;; already does so when it is loaded.
+(def- suite-prog ((dir str) (name str)) -> Prog (!fs !fs-ro)
+  (let* ((file (cat "tests/" name "_test.aln")) (stem (s/replace-all name "/" "-"))
+         (text (read-file file))
+         (entry (cond ((s/contains text "\n(def xa-cli-main") "") ((s/contains text "\n(print (main))") "\n(def xa-cli-main () -> i64 0)\n")
+                      (t "\n(def xa-cli-main () -> i64 (!io !fs-ro !ffi !try !dyn) (print (main)) 0)\n"))))
+    (make-prog stem (extend (cat dir "/" stem "-main.aln") file entry) nil t (list (cons "" nil)))))
+
+(def- suite-progs ((dir str) (names (list str)) (acc (list Prog))) -> (list Prog) (!fs !fs-ro)
+  (if (null names) (reverse acc) (suite-progs dir (cdr names) (cons (suite-prog dir (car names)) acc))))
+
+;; Every program, with sources in the scratch directory.
+(def- progs ((dir str)) -> (list Prog) (!fs !fs-ro)
+  (let* ((fix "tests/multi_target/fixtures/leaf_cabi/pc_win64_") (parity (cat fix "crypto_parity.aln")) (vectors (cons " vectors" (list "vectors"))))
+    (append
+      (list
+        (make-prog "parity" (extend (cat dir "/parity-main.aln") parity "\n(def xa-cli-main () -> i64 (!io !fs-ro !ffi !try) (run-mode (car (cli-args))))\n")
+          nil t (list vectors (cons " random1" (list "random")) (cons " random2" (list "random")) (cons " random3" (list "random"))))
+        (make-prog "abi" (extend (cat dir "/abi-main.aln") parity (read-file (cat fix "crypto_abi.aln"))) nil nil
+          (list (cons " registers" (list "abi")) (cons " faults" (list "faults"))))
+        (make-prog "tls" (cat fix "tls_parity.aln") t t (list (cons "" nil))))
+      (suite-progs dir (suites) nil))))
+
+;; ---- Commands ----
+
+;; Name of a step, and the path of what it builds.
+(def- step ((os str) (opt str) (name str)) -> str (cat os " " opt " " name))
+(def- out-path ((e Env) (opt str) (p Prog) (ext str)) -> str (cat (env-dir e) "/" (prog-name p) opt ext))
+
+;; Compiler jobs for one program at one level.
+(def- build-jobs ((e Env) (opt str) (p Prog)) -> (list Job)
+  (let* ((base (append (list "./build/alien") (append (if (prog-acr p) (list "--acr") nil) (list "--lib-dir" "lib" opt "--file" (prog-src p)))))
+         (win (vec (step "build win64" opt (prog-name p))
+                (append base (list "--target" "x86-64-pc-windows-msvc" "--out-obj" (out-path e opt p ".obj"))) nil nil 300)))
+    (if (prog-linux p)
+      (list (vec (step "build linux" opt (prog-name p)) (append base (list "--bin" (out-path e opt p ".bin"))) nil nil 300) win)
+      (list win))))
+
+;; Compiler job for the C interface library, which the calling-convention program links.
+(def- lib-job ((e Env) (opt str)) -> Job
+  (vec (step "build win64" opt "library")
+    (list "./build/alien" "--lib-dir" "lib" opt "--target" "x86-64-pc-windows-msvc" "--lib" "--strict-c-abi" "--file" "lib/crypto_cabi.aln"
+          "--out-obj" (cat (env-dir e) "/library" opt ".obj")) nil nil 300))
+
+;; Linker job for one program at one level.
+(def- link-jobs ((e Env) (opt str) (p Prog)) -> (list Job)
+  (list (vec (step "link win64" opt (prog-name p))
+          (append (list (env-link e) (out-path e opt p ".obj") (out-path e opt p ".exe"))
+            (if (prog-linux p) nil (cons (cat (env-dir e) "/library" opt ".obj") (exports)))) nil nil 120)))
+
+;; Jobs that run one program at one level, on Linux or through the Windows runner.
+(def- run-jobs ((e Env) (win bool) (opt str) (p Prog)) -> (list Job)
+  (if (or win (prog-linux p)) (run-jobs-loop e win opt p (prog-runs p) nil) nil))
+(def- run-jobs-loop ((e Env) (win bool) (opt str) (p Prog) (runs (list (pair str (list str)))) (acc (list Job))) -> (list Job)
+  (if (null runs) acc
+    (let* ((args (cdr (car runs))) (tail (if (null args) nil (cons "--" args))) (name (cat (prog-name p) (car (car runs))))
+           (job (if win (vec (step "win64" opt name) (append (list (env-run e) (out-path e opt p ".exe")) tail) (env-vars e) nil 240)
+                  (vec (step "linux" opt name) (cons (out-path e opt p ".bin") tail) nil nil 240))))
+      (run-jobs-loop e win opt p (cdr runs) (cons job acc)))))
+
+;; Jobs of f for every program at both levels.
+(def- both-levels ((ps (list Prog)) (f (fn (str Prog) (list Job))) (acc (list Job))) -> (list Job)
+  (if (null ps) acc (both-levels (cdr ps) f (append (f "-O1" (car ps)) (append (f "-O2" (car ps)) acc)))))
+
+;; Run jobs and add their results to rs.
+(def- run-all ((e Env) (jobs (list Job)) (rs Results)) -> Results (!io !fs-ro !exec !actors !try)
+  (note-results (sh/run-parallel (env-jobs e) jobs) rs))
+(def- note-results ((xs (list (tuple str i64 str str i64))) (rs Results)) -> Results
+  (if (null xs) rs (note-results (cdr xs) (put rs (at (car xs) 0) (vec (at (car xs) 1) (at (car xs) 2) (at (car xs) 3))))))
+
+;; ---- Checks ----
+
+;; Result of a step.
+(def- result ((rs Results) (key str)) -> (tuple i64 str str) (get-or rs key (vec 127 "" (cat "did not run: " key))))
+
+;; The strings of xs for which f holds.
+(def- keep ((f (fn (str) bool)) (xs (list str))) -> (list str) (keep-loop f xs nil))
+(def- keep-loop ((f (fn (str) bool)) (xs (list str)) (acc (list str))) -> (list str)
+  (cond ((null xs) (reverse acc)) ((f (car xs)) (keep-loop f (cdr xs) (cons (car xs) acc))) (t (keep-loop f (cdr xs) acc))))
+
+;; Lines of a program without those that differ in every run: speeds and random draws.
+(def- stable ((out str)) -> (list str)
+  (keep (lambda ((l str)) -> bool (not (or (equal l "") (s/starts-with l "MBPS ") (s/starts-with l "draw="))))
+    (s/split-lines (s/replace-all out "\r" ""))))
+
+;; Exit status 0, a verdict, and no failure.
+(def- passed ((r (tuple i64 str str))) -> bool
+  (and (fx= (at r 0) 0) (or (s/contains (at r 1) "PASS") (s/contains (at r 1) ": 0 failed")) (not (s/contains (at r 1) "FAIL"))))
+
+;; Record a check, with the end of the output of the step when it fails.
+(def- check ((st (list i64)) (name str) (good bool) (r (tuple i64 str str))) -> (list i64) !io
+  (let ((text (cat (at r 1) (at r 2))) (n (len (cat (at r 1) (at r 2)))))
+    (if good nil (print (cat "    status " (str (at r 0)) "\n" (sub text (if (fx> n 1500) (fx- n 1500) 0) n))))
+    (tally3-check st name good)))
+
+;; True when every line of xs is in ys, in the same order.
+(def- within ((xs (list str)) (ys (list str))) -> bool
+  (cond ((null xs) t) ((null ys) nil) ((equal (car xs) (car ys)) (within (cdr xs) (cdr ys))) (t (within xs (cdr ys)))))
+
+;; What the output of a Win64 run must hold: all of the Linux output. The calling-convention runs, which Linux does not
+;; have, must repeat its vectors or report no failure.
+(def- same-output ((rs Results) (opt str) (p Prog) (run str) (r (tuple i64 str str))) -> bool
+  (cond
+    ((prog-linux p) (equal (stable (at r 1)) (stable (at (result rs (step "linux" opt (cat (prog-name p) run))) 1))))
+    ((equal run " registers")
+     (within (keep (lambda ((l str)) -> bool (s/contains l "=")) (stable (at (result rs (step "linux" opt "parity vectors")) 1)))
+       (stable (at r 1))))
+    (t t)))
+
+;; Checks for the runs of one program at one level.
+(def- check-runs ((st (list i64)) (e Env) (rs Results) (opt str) (p Prog) (runs (list (pair str (list str))))) -> (list i64) !io
+  (if (null runs) st
+    (let* ((name (cat (prog-name p) (car (car runs)))) (l (result rs (step "linux" opt name))) (w (result rs (step "win64" opt name)))
+           (first (result rs (step "linux" "-O1" name)))
+           (st1 (if (prog-linux p)
+                  (check st (cat "Linux " opt " " name " passes" (if (equal opt "-O2") " like -O1" ""))
+                    (and (passed l) (equal (stable (at l 1)) (stable (at first 1)))) l)
+                  st))
+           (label (cat "Win64 " opt " " name (if (prog-linux p) " prints what Linux prints" " passes"))))
+      (check-runs
+        (cond ((equal (env-link e) "") (tally3-skip st1 label "WIN64_LINK")) ((equal (env-run e) "") (tally3-skip st1 label "wine"))
+              (t (check st1 label (and (passed w) (same-output rs opt p (car (car runs)) w)) w)))
+        e rs opt p (cdr runs)))))
+
+;; Checks for one program at one level. Its Win64 object must build even where nothing can link or run it.
+(def- check-prog ((st (list i64)) (e Env) (rs Results) (opt str) (p Prog)) -> (list i64) (!io !fs-ro)
+  (let* ((b (result rs (step "build win64" opt (prog-name p)))) (built (fx= (at b 0) 0))
+         (st1 (check st (cat "Win64 " opt " " (prog-name p) " compiles") built b))
+         (bl (result rs (step "build linux" opt (prog-name p)))) (li (result rs (step "link win64" opt (prog-name p))))
+         (st2 (if (and (prog-linux p) (not (fx= (at bl 0) 0))) (check st1 (cat "Linux " opt " " (prog-name p) " compiles") nil bl) st1))
+         (st3 (if (and built (member (prog-name p) (list "parity" "tls")))
+                (tally3-check st2 (cat "Win64 " opt " " (prog-name p) " imports BCryptGenRandom")
+                  (s/contains (read-file (out-path e opt p ".obj")) (cat "BCryptGenRandom" (bytes-byte 0))))
+                st2))
+         (st4 (if (or (equal (env-link e) "") (equal (env-run e) "") (fx= (at li 0) 0)) st3
+                (check st3 (cat "Win64 " opt " " (prog-name p) " links") nil li))))
+    (check-runs st4 e rs opt p (prog-runs p))))
+(def- check-progs ((st (list i64)) (e Env) (rs Results) (ps (list Prog))) -> (list i64) (!io !fs-ro)
+  (if (null ps) st (check-progs (check-prog (check-prog st e rs "-O1" (car ps)) e rs "-O2" (car ps)) e rs (cdr ps))))
+
+;; The C interface library must build at one level, whether or not something can link it.
+(def- check-library ((st (list i64)) (rs Results) (opt str)) -> (list i64) !io
+  (let ((b (result rs (step "build win64" opt "library")))) (check st (cat "Win64 " opt " library compiles") (fx= (at b 0) 0) b)))
+
+;; Random draws that processes printed as their last act, 64 hex digits each.
+(def- draws ((rs Results) (ks (list str)) (acc (list str))) -> (list str)
+  (if (null ks) acc
+    (draws rs (cdr ks)
+      (append (keep (lambda ((l str)) -> bool (and (s/starts-with l "draw=") (fx= (len l) 69)))
+                (s/split-lines (s/replace-all (at (result rs (car ks)) 1) "\r" ""))) acc))))
+
+;; Number of different strings.
+(def- distinct ((xs (list str)) (seen (map str bool))) -> i64
+  (if (null xs) (map-len seen) (distinct (cdr xs) (put seen (car xs) t))))
+
+;; Every process drew its own bytes, over both levels and all targets that ran.
+(def- check-draws ((st (list i64)) (rs Results)) -> (list i64) !io
+  (let* ((ks (keep (lambda ((k str)) -> bool (and (s/contains k " parity random") (not (s/contains k "build")))) (map-keys rs)))
+         (ds (draws rs ks nil)))
+    (tally3-check st (cat (str (len ks)) " processes draw different random bytes")
+      (and (fx>= (len ks) 6) (fx= (len ds) (len ks)) (fx= (distinct ds (make-map)) (len ds))))))
+
+;; Build, link, run, and compare everything.
+(def- check-all ((e Env)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((ps (progs (env-dir e))) (live (not (or (equal (env-link e) "") (equal (env-run e) ""))))
+         (libs (list (lib-job e "-O1") (lib-job e "-O2")))
+         (r1 (run-all e (append libs (both-levels ps (lambda ((o str) (p Prog)) -> (list Job) (build-jobs e o p)) nil)) (make-map)))
+         (r2 (if live (run-all e (both-levels ps (lambda ((o str) (p Prog)) -> (list Job) (link-jobs e o p)) nil) r1) r1))
+         (r3 (run-all e (both-levels ps (lambda ((o str) (p Prog)) -> (list Job) (run-jobs e nil o p)) nil) r2))
+         (r4 (if live (run-all e (both-levels ps (lambda ((o str) (p Prog)) -> (list Job) (run-jobs e t o p)) nil) r3) r3)))
+    (check-draws (check-progs (check-library (check-library (list 0 0 0) r4 "-O1") r4 "-O2") e r4 ps) r4)))
+
+;; The wineserver that belongs to the Windows runner, or "".
+(def- wine-server ((run str)) -> str (!fs-ro !exec)
+  (let ((exe (if (s/contains run "/") run (which-or-empty run))))
+    (first-exe (list (env-or "WINESERVER" "") (cat (sh/dirname (or (sh/realpath exe) exe)) "/wineserver") (which-or-empty "wineserver")))))
+
+;; Run every check. Without $WINEPREFIX the Windows runs get a prefix in the scratch directory, created before several of
+;; them start at once, and its server is stopped even after an error. Wine processes of the caller are left alone.
+(def- check-with ((dir str) (link str) (run str)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((own (equal (env-or "WINEPREFIX" "") "")) (quiet (list (cons "WINEDEBUG" "-all"))) (prefix (cat dir "/wine"))
+         (vars (if own (cons (cons "WINEPREFIX" prefix) quiet) quiet)) (e (make-env dir link run (job-count) vars))
+         (server (if (or (not own) (equal link "") (equal run "")) "" (wine-server run))))
+    (if (equal server "") (check-all e)
+      (unwind-protect
+        (progn (sh/exec-env vars (list "timeout" "120" run "cmd" "/c" "exit 0") "") (check-all e))
+        (sh/exec-env vars (list "timeout" "60" server "-k") "")))))
+
+;; True when a skip fails the run: with --no-skip, ALIEN_NO_SKIP, or CI=1. Hosted Linux CI sets CI=true, and run-mt-ci.aln
+;; gives ALIEN_NO_SKIP=1 to every suite there, but those machines have neither linker nor Wine. So with CI=true,
+;; ALIEN_NO_SKIP counts only when one of the two is there, and the other one is missing by mistake.
+(def- strict ((link str) (run str)) -> bool (!io !exec)
+  (and (no-skip-mode-p)
+       (or (not (null (member "--no-skip" (sys-argv)))) (not (equal (env-or "CI" "") "true")) (not (equal (cat link run) "")))))
+
+;; Parallel processes: $JOBS, else half the cores, from 2 to 8.
+(def- job-count () -> i64 (!io !fs-ro !exec !try)
+  (let ((n (string-to-number (env-or "JOBS" "0"))) (half (fxshr (sh/nproc) 1)))
+    (cond ((fx> n 0) n) ((fx< half 2) 2) ((fx> half 8) 8) (t half))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((link (env-or "WIN64_LINK" "")) (run (env-or "WIN64_RUN" (which-or-empty "wine")))
+         (st (sh/with-temp-dir "alien-win64-crypto" (lambda ((dir str)) -> (list i64) (check-with dir link run))))
+         (skipped (fx> (nth 2 st) 0)) (refused (and skipped (strict link run))) (bad (or refused (fx> (nth 1 st) 0))))
+    (if refused (print "  [FAIL] skipped checks are not allowed with --no-skip or ALIEN_NO_SKIP") nil)
+    (print (cat "=== win64_crypto_tls_parity_test: PASS=" (str (nth 0 st)) " FAIL=" (str (nth 1 st)) " SKIP=" (str (nth 2 st)) " "
+             (cond (bad "FAILED") (skipped "PASSED-WITH-SKIPS") (t "PASSED")) " ==="))
+    (if bad 1 0)))
