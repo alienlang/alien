@@ -27,48 +27,37 @@
           hybrid-tbe-dense!
           hybrid-tbe-qcomms!)
 
-  ;; Formats an f64 scalar as an exact 32-bit IEEE-754 hex token ("0xXXXXXXXX").
-  (def- f32-hex-wire ((val f64)) -> str
-    (cat "0x" (_iu/u32-to-hex8 (bc/f32-to-bits val))))
+  ;; Formats an f64 scalar as a space-prefixed exact 32-bit IEEE-754 hex token (" 0xXXXXXXXX").
+  (def- f32-arg ((val f64)) -> str
+    (cat " 0x" (_iu/u32-to-hex8 (bc/f32-to-bits val))))
 
-  ;; Returns t iff h is a usable (non-negative) daemon handle.
-  (def- handle-ok-p ((h i64)) -> bool
-    (fx>= h 0))
+  ;; Returns an error naming the first negative handle of a, b, and c, or nil; their OR is negative iff any is.
+  (def- bad-handle ((ctx str) (a i64) (an str) (b i64) (bn str) (c i64) (cn str)) -> (? (pair sym any))
+    (if (fx>= (fxor a (fxor b c)) 0) nil
+      (cons 'err (cat ctx ": " (cond ((fx< a 0) an) ((fx< b 0) bn) (t cn)) " handle must be >= 0"))))
 
   ;; Sends a command whose OK reply carries an empty payload, returning (ok . t).
   (def- rpc-ok-empty ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
     (let ((r (rt/rt-rpc sess cmd)))
       (if (eq (car r) 'err) r (cons 'ok t))))
 
-  ;; Validates one table handle, returning (ok . t) or (err . reason).
-  (def- check-table ((table i64) (ctx str)) -> (pair sym any)
-    (if (handle-ok-p table)
-      (cons 'ok t)
-      (cons 'err (cat ctx ": table handle must be >= 0"))))
+  ;; Formats a non-empty integer list as a space-prefixed comma-separated token.
+  (def- csv-arg ((acc str) (sep str) (xs (list i64))) -> str
+    (if (null xs) acc (csv-arg (cat acc sep (str (car xs))) "," (cdr xs))))
 
-  ;; Validates table and id/offset handles, returning (ok . t) or (err . reason).
-  (def- check-table-ids-offs ((table i64) (ids i64) (offs i64) (ctx str)) -> (pair sym any)
-    (cond
-      ((not (handle-ok-p table))
-       (cons 'err (cat ctx ": table handle must be >= 0")))
-      ((not (handle-ok-p ids))
-       (cons 'err (cat ctx ": ids handle must be >= 0")))
-      ((not (handle-ok-p offs))
-       (cons 'err (cat ctx ": offsets handle must be >= 0")))
-      (t (cons 'ok t))))
+  ;; Runs an empty-reply command on a checked table handle and optional ids handle (else 0), returning (ok . t).
+  (def- rpc-table ((sess rt/RtSession) (ctx str) (cmd str) (table i64) (ids i64) (tail str)) -> (pair sym any) (!io !net !try)
+    (or (bad-handle ctx table "table" ids "ids" 0 "") (rpc-ok-empty sess (cat cmd (str table) tail))))
 
-  ;; Formats an integer list as a comma-separated token with no spaces.
-  (def- join-i64-csv-loop ((xs (list i64)) (acc str)) -> str
-    (if (null xs)
-      acc
-      (join-i64-csv-loop (cdr xs)
-                         (if (fx= (len acc) 0)
-                           (str (car xs))
-                           (cat acc "," (str (car xs)))))))
-
-  ;; Formats an integer list as a comma-separated token with no spaces.
-  (def- join-i64-csv ((xs (list i64))) -> str
-    (join-i64-csv-loop xs ""))
+  ;; Runs a pooled command on table, ids, and offs after checking those handles, then grad, mode, and scalar verdict sv.
+  (def- rpc-pooled ((sess rt/RtSession) (ctx str) (cmd str) (table i64) (ids i64) (offs i64) (grad i64) (mode sym)
+                    (sv (pair sym any)) (tail str)) -> (pair sym any) (!io !net !try)
+    (let ((mc (ht/hybrid-tbe-mode-code mode)))
+      (or (bad-handle ctx table "table" ids "ids" offs "offsets") (bad-handle ctx grad "grad" 0 "" 0 "")
+          (cond
+            ((fx< mc 0) (cons 'err (cat ctx ": mode must be 'sum or 'mean")))
+            ((eq (car sv) 'err) sv)
+            (t (rt/rt-rpc-i64 sess (cat cmd (str table) " " (str ids) " " (str offs) " " (str mc) tail) ctx))))))
 
   ;; Creates a hybrid table from a validated config, returning (ok . table-handle).
   (def hybrid-tbe-create! ((sess rt/RtSession) (cfg ht/HybridTbeConfig)) -> (pair sym any) (!io !net !try)
@@ -76,14 +65,11 @@
       (if (eq (car v) 'err)
         v
         (rt/rt-rpc-i64 sess
-                       (cat "HYBRID_TBE_CREATE "
-                            (str (ht/hybridtbeconfig-rows cfg)) " "
-                            (str (ht/hybridtbeconfig-dim cfg)) " "
+                       (cat "HYBRID_TBE_CREATE " (str (ht/hybridtbeconfig-rows cfg)) " " (str (ht/hybridtbeconfig-dim cfg)) " "
                             (str (ht/hybridtbeconfig-cache-rows cfg)) " "
                             (symbol-to-string (ht/hybridtbeconfig-dtype cfg)) " "
                             (symbol-to-string (ht/hybridtbeconfig-backing cfg)) " "
-                            (ht/hybridtbeconfig-weights-path cfg) " "
-                            (ht/hybridtbeconfig-acc-path cfg))
+                            (ht/hybridtbeconfig-weights-path cfg) " " (ht/hybridtbeconfig-acc-path cfg))
                        "hybrid-tbe-create!"))))
 
   ;; Runs a pooled hybrid embedding forward, returning (ok . pooled-output-handle).
@@ -92,16 +78,7 @@
                         (ids i64)
                         (offs i64)
                         (mode sym)) -> (pair sym any) (!io !net !try)
-    (let ((hc (check-table-ids-offs table ids offs "hybrid-tbe-fwd!"))
-          (mc (ht/hybrid-tbe-mode-code mode)))
-      (cond
-        ((eq (car hc) 'err) hc)
-        ((fx< mc 0)
-         (cons 'err "hybrid-tbe-fwd!: mode must be 'sum or 'mean"))
-        (t (rt/rt-rpc-i64 sess
-                          (cat "HYBRID_TBE_FWD " (str table) " " (str ids) " "
-                               (str offs) " " (str mc))
-                          "hybrid-tbe-fwd!")))))
+    (rpc-pooled sess "hybrid-tbe-fwd!" "HYBRID_TBE_FWD " table ids offs 0 mode (cons 'ok t) ""))
 
   ;; Runs sparse RowWiseAdagrad backward, returning (ok . n-active-rows).
   (def hybrid-tbe-bwd-adagrad! ((sess rt/RtSession)
@@ -112,68 +89,34 @@
                                 (grad i64)
                                 (lr f64)
                                 (eps f64)) -> (pair sym any) (!io !net !try)
-    (let ((hc (check-table-ids-offs table ids offs "hybrid-tbe-bwd-adagrad!"))
-          (mc (ht/hybrid-tbe-mode-code mode))
-          (sv (ht/hybrid-tbe-validate-adagrad-scalars lr eps)))
-      (cond
-        ((eq (car hc) 'err) hc)
-        ((not (handle-ok-p grad))
-         (cons 'err "hybrid-tbe-bwd-adagrad!: grad handle must be >= 0"))
-        ((fx< mc 0)
-         (cons 'err "hybrid-tbe-bwd-adagrad!: mode must be 'sum or 'mean"))
-        ((eq (car sv) 'err) sv)
-        (t (rt/rt-rpc-i64 sess
-                          (cat "HYBRID_TBE_BWD_ADAGRAD " (str table) " " (str ids) " "
-                               (str offs) " " (str mc) " " (str grad) " "
-                               (f32-hex-wire lr) " " (f32-hex-wire eps))
-                          "hybrid-tbe-bwd-adagrad!")))))
+    (rpc-pooled sess "hybrid-tbe-bwd-adagrad!" "HYBRID_TBE_BWD_ADAGRAD " table ids offs grad mode
+                (ht/hybrid-tbe-validate-adagrad-scalars lr eps) (cat " " (str grad) (f32-arg lr) (f32-arg eps))))
 
   ;; Enqueues cache fills. Join other CUDA streams' ID producers onto the active stream first. Warm clean fills can overlap independent dense GEMMs.
   (def hybrid-tbe-prefetch! ((sess rt/RtSession) (table i64) (ids i64)) -> (pair sym any) (!io !net !try)
-    (cond
-      ((not (handle-ok-p table))
-       (cons 'err "hybrid-tbe-prefetch!: table handle must be >= 0"))
-      ((not (handle-ok-p ids))
-       (cons 'err "hybrid-tbe-prefetch!: ids handle must be >= 0"))
-      (t (rpc-ok-empty sess (cat "HYBRID_TBE_PREFETCH " (str table) " " (str ids))))))
+    (rpc-table sess "hybrid-tbe-prefetch!" "HYBRID_TBE_PREFETCH " table ids (cat " " (str ids))))
 
   ;; Waits for pending prefetch to complete without flushing dirty rows.
   (def hybrid-tbe-sync! ((sess rt/RtSession) (table i64)) -> (pair sym any) (!io !net !try)
-    (let ((c (check-table table "hybrid-tbe-sync!")))
-      (if (eq (car c) 'err)
-        c
-        (rpc-ok-empty sess (cat "HYBRID_TBE_SYNC " (str table))))))
+    (rpc-table sess "hybrid-tbe-sync!" "HYBRID_TBE_SYNC " table 0 ""))
 
   ;; Flushes dirty rows to backing; on failure the dirty flags are retained for retry, but bytes already copied to backing are not rolled back.
   (def hybrid-tbe-flush! ((sess rt/RtSession) (table i64)) -> (pair sym any) (!io !net !try)
-    (let ((c (check-table table "hybrid-tbe-flush!")))
-      (if (eq (car c) 'err)
-        c
-        (rpc-ok-empty sess (cat "HYBRID_TBE_FLUSH " (str table))))))
+    (rpc-table sess "hybrid-tbe-flush!" "HYBRID_TBE_FLUSH " table 0 ""))
 
   ;; Frees a hybrid table handle.
   (def hybrid-tbe-free! ((sess rt/RtSession) (table i64)) -> (pair sym any) (!io !net !try)
-    (let ((c (check-table table "hybrid-tbe-free!")))
-      (if (eq (car c) 'err)
-        c
-        (rpc-ok-empty sess (cat "HYBRID_TBE_FREE " (str table))))))
+    (rpc-table sess "hybrid-tbe-free!" "HYBRID_TBE_FREE " table 0 ""))
 
   ;; Releases a broken-table handle without writing any remaining dirty rows.
   (def hybrid-tbe-discard! ((sess rt/RtSession) (table i64)) -> (pair sym any) (!io !net !try)
-    (let ((c (check-table table "hybrid-tbe-discard!")))
-      (if (eq (car c) 'err)
-        c
-        (rpc-ok-empty sess (cat "HYBRID_TBE_FREE " (str table) " discard")))))
+    (rpc-table sess "hybrid-tbe-discard!" "HYBRID_TBE_FREE " table 0 " discard"))
 
   ;; Queries hybrid table telemetry, returning (ok . HybridTbeStats).
   (def hybrid-tbe-stats! ((sess rt/RtSession) (table i64)) -> (pair sym any) (!io !net !try)
-    (let ((c (check-table table "hybrid-tbe-stats!")))
-      (if (eq (car c) 'err)
-        c
-        (let ((r (rt/rt-rpc sess (cat "HYBRID_TBE_STATS " (str table)))))
-          (if (eq (car r) 'err)
-            r
-            (ht/hybrid-tbe-stats-parse (cdr r)))))))
+    (let ((r (or (bad-handle "hybrid-tbe-stats!" table "table" 0 "" 0 "")
+                 (rt/rt-rpc sess (cat "HYBRID_TBE_STATS " (str table))))))
+      (if (eq (car r) 'err) r (ht/hybrid-tbe-stats-parse (cdr r)))))
 
   ;; Runs a dense GEMM into out (a @ b -> out), repeated repeats times.
   (def hybrid-tbe-dense! ((sess rt/RtSession)
@@ -185,17 +128,10 @@
                           (k i64)
                           (repeats i64)) -> (pair sym any) (!io !net !try)
     (let ((dv (ht/hybrid-tbe-validate-dense m n k repeats)))
-      (cond
-        ((not (handle-ok-p a))
-         (cons 'err "hybrid-tbe-dense!: a handle must be >= 0"))
-        ((not (handle-ok-p b))
-         (cons 'err "hybrid-tbe-dense!: b handle must be >= 0"))
-        ((not (handle-ok-p out))
-         (cons 'err "hybrid-tbe-dense!: out handle must be >= 0"))
-        ((eq (car dv) 'err) dv)
-        (t (rpc-ok-empty sess
-                         (cat "HYBRID_TBE_DENSE " (str a) " " (str b) " " (str out) " "
-                              (str m) " " (str n) " " (str k) " " (str repeats)))))))
+      (or (bad-handle "hybrid-tbe-dense!" a "a" b "b" out "out")
+          (if (eq (car dv) 'err) dv
+            (rpc-ok-empty sess (cat "HYBRID_TBE_DENSE " (str a) " " (str b) " " (str out) " " (str m) " " (str n) " "
+                                    (str k) " " (str repeats)))))))
 
   ;; Transfers encoded rows on the comm stream. A nonzero done-eid returns asynchronously: keep both buffers live and untouched until it completes. A zero wait-eid fences the active compute stream; a zero done-eid waits.
   (def hybrid-tbe-qcomms! ((sess rt/RtSession)
@@ -214,9 +150,5 @@
       (if (eq (car qv) 'err)
         qv
         (rpc-ok-empty sess
-                      (cat "HYBRID_TBE_QCOMMS " (str pg) " " (str seq) " "
-                           (str in-h) " " (str out-h) " "
-                           (symbol-to-string dtype) " " (str dim) " "
-                           (str wait-eid) " " (str done-eid) " "
-                           (join-i64-csv send-splits) " "
-                           (join-i64-csv recv-splits)))))))
+                      (cat "HYBRID_TBE_QCOMMS " (str pg) " " (str seq) " " (str in-h) " " (str out-h) " " (symbol-to-string dtype) " "
+                           (str dim) " " (str wait-eid) " " (str done-eid) (csv-arg "" " " send-splits) (csv-arg "" " " recv-splits)))))))
