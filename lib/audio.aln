@@ -293,6 +293,17 @@
              (ri (fx- x (fx* qi ch))))
         (frame-mean-int v base (fx+ c 1) ch h (fx+ qacc qi) (fx+ racc ri)))))
 
+  ;; Accumulates one frame of signed 32-bit lanes. At most 2^25 lanes fit
+  ;; in the input vector, so the sum and the rounding bias fit in a fixnum.
+  (def- frame-mean-int32 ((v i64-vec) (base i64) (i i64) (end i64) (ch i64) (h i64) (sum i64)) -> i64
+    (if (fx>= i end)
+      (if (fx< sum 0) (fx- 0 (fx/ (fx- h sum) ch)) (fx/ (fx+ sum h) ch))
+      (let* ((x (i64-vec-ref v i))
+             (hi (fxshr x 31)))
+        (if (fx= (fxand (fx+ hi 1) -2) 0)
+          (frame-mean-int32 v base (fx+ i 1) end ch h (fx+ sum x))
+          (frame-mean-int v base 0 ch h 0 0)))))
+
   ;; Sum of the float lanes of frame f.
   (def- frame-fsum ((v f64-vec) (base i64) (c i64) (ch i64) (acc f64)) -> f64
     (if (fx>= c ch) acc (frame-fsum v base (fx+ c 1) ch (f64+ acc (f64-vec-ref v (fx+ base c))))))
@@ -312,7 +323,8 @@
   ;; Integer mean of each frame, rounded half away from zero without 61-bit sum or negation overflow.
   (def- mix-int ((v i64-vec) (out !i64-vec) (f i64) (n i64) (ch i64) (h i64)) -> !i64-vec
     (if (fx>= f n) out
-      (let ((q (frame-mean-int v (fx* f ch) 0 ch h 0 0)))
+      (let* ((base (fx* f ch))
+             (q (frame-mean-int32 v base base (fx+ base ch) ch h 0)))
         (mix-int v (i64-vec-set out f q) (fx+ f 1) n ch h))))
 
   ;; Mono float mixdown starting at +0.0 so -0.0 normalizes to +0.0 identically to frame-fsum (#505 writable-BCE).
