@@ -18,7 +18,7 @@
     ADME-SYNC-HEADER-BYTES ADME-MAX-SYNC-PT-BYTES ADME-SYNC-DIR-REQ ADME-SYNC-DIR-RESP
     SealKey make-sealkey sealkey-id sealkey-box seal-key-empty
     SealBackend make-sealbackend sealbackend-from-bytes sealbackend-hkdf-expand-32
-    sealbackend-aead-seal sealbackend-aead-open sealbackend-ct-eq sealbackend-wipe! sealbackend-live-p
+    sealbackend-aead-seal sealbackend-aead-open sealbackend-ct-eq sealbackend-wipe! sealbackend-live-p sealbackend-finally
     SealErr SealUnsupportedSuite SealKeySeparationViolation SealBadKey SealBadSalt SealRepeatedSalt
     SealBadDbId SealAuthFailed SealRollbackDetected SealBadLength SealBadMagic SealBadVersion
     SealBadRole SealBadCrc SealBadHeader SealBadPadding SealNoValidSlot SealSlotConflict
@@ -169,7 +169,9 @@
   (def seal-key-empty () -> SealKey
     (make-sealkey 0 (lambda () -> str "")))
 
-  ;; Backend vtable abstracting native SecretSlot and wasm32 Option 6A key operations.
+  ;; Backend vtable abstracting native SecretSlot and wasm32 Option 6A key operations. (finally body cleanup) returns body
+  ;; and runs cleanup however body ends. It is part of the backend because only SecretSlots need it, and `unwind-protect`
+  ;; would double the size of the wasm32 profile and stop its uncaught errors from trapping.
   (struct SealBackend
     (from-bytes (fn (str) SealKey))
     (hkdf-expand-32 (fn (SealKey str) SealKey))
@@ -177,7 +179,8 @@
     (aead-open (fn (SealKey str str str) (? str)))
     (ct-eq (fn (SealKey SealKey) bool))
     (wipe! (fn (SealKey) bool))
-    (live-p (fn (SealKey) bool)))
+    (live-p (fn (SealKey) bool))
+    (finally (fn ((fn () (res/Result SealKeyRing SealErr)) (fn () bool)) (res/Result SealKeyRing SealErr))))
 
   ;; Typed fail-closed errors for ADME v1 sealing, opening, and key management.
   (data SealErr
@@ -391,26 +394,7 @@
   ;; 5. Key Hierarchy, Key Separation Guard & Salt Guardrails
   ;; ---------------------------------------------------------------------------
 
-  ;; Derive at-rest role PRKs from DEK_atrest and immediately wipe both DEK_atrest and PRK_atrest.
-  (def- derive-atrest-prks ((be SealBackend) (dek SealKey) (db-id str)) -> (pair SealKey (pair SealKey SealKey))
-    (let* ((hkdf (sealbackend-hkdf-expand-32 be))
-           (wipe (sealbackend-wipe! be))
-           (prk-ar (funcall hkdf dek (cat "adme-v1-prk-atrest" db-id)))
-           (_w0 (funcall wipe dek))
-           (prk-man (funcall hkdf prk-ar "adme-v1-prk-manifest"))
-           (prk-seg (funcall hkdf prk-ar "adme-v1-prk-segment"))
-           (prk-log (funcall hkdf prk-ar "adme-v1-prk-log"))
-           (_w1 (funcall wipe prk-ar)))
-      (cons prk-man (cons prk-seg prk-log))))
-
-  ;; Derive PRK_sync from K_sync || LE64(group_id) and immediately wipe K_sync.
-  (def- derive-sync-prk ((be SealBackend) (ks SealKey) (group-id i64)) -> SealKey
-    (let* ((prk (funcall (sealbackend-hkdf-expand-32 be) ks (cat "adme-v1-prk-sync" (bytes-u64 group-id))))
-           (_w (funcall (sealbackend-wipe! be) ks)))
-      prk))
-
   ;; Wipe one optional input key through be, then its SecretSlot directly: be cannot erase a slot from another backend.
-  ;; Runs on validation errors only, not when the runtime raises (see keyring-from-handles).
   ;; Both wipes ignore empty and already wiped handles. The second is also safe for boxed Wasm keys, which all have id 1:
   ;; a slot id is (generation << 12) | index and generations start at 1, so live ids start at 4096. Id 1 would be
   ;; generation 0, which secret-slot-wipe! ignores.
@@ -449,28 +433,62 @@
        (SealKeySeparationViolation))
       (t nil)))
 
-  ;; Validate the input handles, then derive the ring. Consumes both inputs: wiped on every validation error, and by
-  ;; derivation. Exception: if the SecretSlot table fills up during derivation, the runtime raises, and the keys derived
-  ;; so far and any input not yet consumed (such as the sync key) stay live.
+  ;; Bind each name to the key that its expression derives, in order, and return body, which takes the keys over. When a
+  ;; derivation raises, because the process has no SecretSlot left, the keys bound so far are wiped. body must not raise
+  ;; and must wipe the key `flag` last: a live flag means that the set is unfinished.
+  (defmacro fresh-keys-until (be flag bindings body)
+    (if (null (cdr bindings)) `(let ,bindings ,body)
+      `(let (,(car bindings))
+         (funcall (sealbackend-finally ,be)
+           (lambda () (fresh-keys-until ,be ,flag ,(cdr bindings) ,body))
+           (lambda () (if (funcall (sealbackend-live-p ,be) ,flag) (wipe-opt-key! ,be ,(car (car bindings))) nil))))))
+
+  ;; Derive the at-rest role PRKs from dek-k and PRK_sync from sy-k || LE64(group_id), as far as given, into a new ring.
+  ;; dek-k and PRK_atrest are wiped as soon as they are used. Consumes both inputs however it ends: when it raises, it
+  ;; leaves no key behind.
+  (def- ring-from-keys ((be SealBackend) (suite-id i64) (db-id (? str)) (dek-k (? SealKey)) (group-id i64)
+                        (sy-k (? SealKey))) -> (res/Result SealKeyRing SealErr)
+    (let* ((hkdf (sealbackend-hkdf-expand-32 be))
+           (wipe (sealbackend-wipe! be))
+           (finally (sealbackend-finally be))
+           (emp (seal-key-empty))
+           (did (if (or (null dek-k) (null db-id)) "" db-id))
+           (sync-prk (lambda () -> SealKey
+                       (if (null sy-k) emp (funcall hkdf sy-k (cat "adme-v1-prk-sync" (bytes-u64 group-id))))))
+           (ring (lambda ((man SealKey) (seg SealKey) (log SealKey) (sync SealKey)) -> (res/Result SealKeyRing SealErr)
+                   (res/Ok (make-sealkeyring be suite-id (not (null dek-k)) did man seg log
+                                             (not (null sy-k)) (if (null sy-k) 0 group-id) sync nil nil)))))
+      (funcall finally
+        (lambda ()
+          (if (null dek-k)
+            (ring emp emp emp (sync-prk))
+            (let ((prk-ar (funcall hkdf dek-k (cat "adme-v1-prk-atrest" did))))
+              (funcall finally
+                (lambda ()
+                  (funcall wipe dek-k)
+                  (fresh-keys-until be prk-ar
+                    ((prk-man (funcall hkdf prk-ar "adme-v1-prk-manifest"))
+                     (prk-seg (funcall hkdf prk-ar "adme-v1-prk-segment"))
+                     (prk-log (funcall hkdf prk-ar "adme-v1-prk-log"))
+                     (prk-sy (sync-prk)))
+                    (let ((kr (ring prk-man prk-seg prk-log prk-sy)))
+                      (funcall wipe prk-ar)
+                      kr)))
+                (lambda () (funcall wipe prk-ar))))))
+        (lambda () (wipe-opt-key! be dek-k) (wipe-opt-key! be sy-k)))))
+
+  ;; Validate the input handles, then derive the ring. Consumes both inputs, however it ends: they are wiped on every
+  ;; validation error, by derivation, and when that raises because the SecretSlot table is full.
   (def- keyring-from-handles ((be SealBackend) (suite-id i64) (db-id (? str)) (dek-k (? SealKey)) (group-id i64)
                               (sy-k (? SealKey)) (zero-check? bool)) -> (res/Result SealKeyRing SealErr)
     (let ((err (input-keys-err be suite-id db-id dek-k group-id sy-k zero-check?)))
       (if (not (null err))
         (progn (wipe-opt-key! be dek-k) (wipe-opt-key! be sy-k) (res/Err err))
-        (let* ((has-ar (not (null dek-k)))
-               (has-sy (not (null sy-k)))
-               (did (if (and has-ar (not (null db-id))) db-id ""))
-               (ar-prks (if (not (null dek-k))
-                          (derive-atrest-prks be dek-k did)
-                          (cons (seal-key-empty) (cons (seal-key-empty) (seal-key-empty)))))
-               (prk-sy (if (not (null sy-k)) (derive-sync-prk be sy-k group-id) (seal-key-empty))))
-          (res/Ok (make-sealkeyring be suite-id has-ar did
-                                    (car ar-prks) (car (cdr ar-prks)) (cdr (cdr ar-prks))
-                                    has-sy (if has-sy group-id 0) prk-sy nil nil))))))
+        (ring-from-keys be suite-id db-id dek-k group-id sy-k))))
 
   ;; Construct a validated SealKeyRing from imported SealKey handles whose bytes the caller already checked to be
   ;; non-zero. Everything else is checked here: a handle without a live 32-byte key of be gives SealBadKey. Wipes the
-  ;; input keys on every validation error and right after derivation on success (exception: see keyring-from-handles).
+  ;; input keys however it ends: on every validation error, right after derivation, and when the runtime raises.
   (def seal-keyring-new-from-keys-prechecked ((be SealBackend) (suite-id i64) (db-id (? str)) (dek-k (? SealKey))
                                               (group-id i64) (sy-k (? SealKey))) -> (res/Result SealKeyRing SealErr)
     (keyring-from-handles be suite-id db-id dek-k group-id sy-k nil))
@@ -486,34 +504,26 @@
   ;; DEK_atrest, PRK_atrest, and K_sync. Callers must treat the returned ring as linear (single-owner).
   (def seal-keyring-new ((be SealBackend) (suite-id i64) (db-id (? str)) (dek-atrest (? str))
                          (group-id i64) (k-sync (? str))) -> (res/Result SealKeyRing SealErr)
-    (let ((has-ar (not (null dek-atrest)))
-          (has-sy (not (null k-sync))))
-      (cond
-        ((not (fx= suite-id (ADME-SUITE-CHACHA20-POLY1305))) (res/Err (SealUnsupportedSuite)))
-        ((and (not has-ar) (not has-sy)) (res/Err (SealBadKey)))
-        ((and (not (null dek-atrest)) (or (null db-id) (not (fx= (len db-id) 32)) (not (ct-nonzero-p db-id))))
-         (res/Err (SealBadDbId)))
-        ((and (not (null dek-atrest)) (or (not (fx= (len dek-atrest) 32)) (not (ct-nonzero-p dek-atrest))))
-         (res/Err (SealBadKey)))
-        ((and (not (null k-sync))
-              (or (not (fx= (len k-sync) 32)) (not (ct-nonzero-p k-sync)) (fx< group-id 1) (not (sg/u60-valid-p group-id))))
-         (res/Err (SealBadKey)))
-        (t (let* ((imp (sealbackend-from-bytes be))
-                  (dek-k (if (not (null dek-atrest)) (funcall imp dek-atrest) (seal-key-empty)))
-                  (sy-k (if (not (null k-sync)) (funcall imp k-sync) (seal-key-empty)))
-                  (same? (and has-ar has-sy (funcall (sealbackend-ct-eq be) dek-k sy-k))))
-             (if same?
-               (let ((_w1 (funcall (sealbackend-wipe! be) dek-k))
-                     (_w2 (funcall (sealbackend-wipe! be) sy-k)))
-                 (res/Err (SealKeySeparationViolation)))
-               (let* ((did (if (and has-ar (not (null db-id))) db-id ""))
-                      (ar-prks (if has-ar
-                                 (derive-atrest-prks be dek-k did)
-                                 (cons (seal-key-empty) (cons (seal-key-empty) (seal-key-empty)))))
-                      (prk-sy (if has-sy (derive-sync-prk be sy-k group-id) (seal-key-empty))))
-                 (res/Ok (make-sealkeyring be suite-id has-ar did
-                                           (car ar-prks) (car (cdr ar-prks)) (cdr (cdr ar-prks))
-                                           has-sy (if has-sy group-id 0) prk-sy nil nil)))))))))
+    (cond
+      ((not (fx= suite-id (ADME-SUITE-CHACHA20-POLY1305))) (res/Err (SealUnsupportedSuite)))
+      ((and (null dek-atrest) (null k-sync)) (res/Err (SealBadKey)))
+      ((and (not (null dek-atrest)) (or (null db-id) (not (fx= (len db-id) 32)) (not (ct-nonzero-p db-id))))
+       (res/Err (SealBadDbId)))
+      ((and (not (null dek-atrest)) (or (not (fx= (len dek-atrest) 32)) (not (ct-nonzero-p dek-atrest))))
+       (res/Err (SealBadKey)))
+      ((and (not (null k-sync))
+            (or (not (fx= (len k-sync) 32)) (not (ct-nonzero-p k-sync)) (fx< group-id 1) (not (sg/u60-valid-p group-id))))
+       (res/Err (SealBadKey)))
+      (t
+       (let* ((imp (sealbackend-from-bytes be))
+              (dek-k (if (null dek-atrest) nil (funcall imp dek-atrest))))
+           (funcall (sealbackend-finally be)
+             (lambda ()
+               (let ((sy-k (if (null k-sync) nil (funcall imp k-sync))))
+                 (if (and (not (null dek-k)) (not (null sy-k)) (funcall (sealbackend-ct-eq be) dek-k sy-k))
+                   (progn (wipe-opt-key! be sy-k) (res/Err (SealKeySeparationViolation)))
+                   (ring-from-keys be suite-id db-id dek-k group-id sy-k))))
+             (lambda () (wipe-opt-key! be dek-k)))))))
 
   ;; Deterministically wipe all role PRKs on kr and return a wiped replacement SealKeyRing.
   ;; Callers MUST discard kr and retain only the returned wiped ring (passing it yields SealKeyWiped).

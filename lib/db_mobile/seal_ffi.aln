@@ -155,12 +155,16 @@
         ((and (fx= ar-rc 32) (not (ffi-ptr-nonzero32-loop ar-ptr 0 0))) (cons -3 nil))
         ((and (fx= sy-rc 32) (not (ffi-ptr-nonzero32-loop sy-ptr 0 0))) (cons -3 nil))
         ((and (fx= ar-rc 32) (fx= sy-rc 32) (ffi-ptr-eq32-loop ar-ptr sy-ptr 0 0)) (cons -2 nil))
-        (t (let ((ar-k (if (fx= ar-rc 32) (sl/make-sealkey (secret-slot-from-ffi ar-ptr 32) no-box-sslot) nil))
-                 (sy-k (if (fx= sy-rc 32) (sl/make-sealkey (secret-slot-from-ffi sy-ptr 32) no-box-sslot) nil)))
-             (match (sl/seal-keyring-new-from-keys-prechecked be (sl/ADME-SUITE-CHACHA20-POLY1305)
-                                                              (cdr did-r) ar-k gid sy-k)
-               ((res/Err e) (cons (neg-seal-err e) nil))
-               ((res/Ok kr) (cons 0 kr))))))))
+        (t (let ((ar-sl (if (fx= ar-rc 32) (secret-slot-from-ffi ar-ptr 32) 0)))
+             ;; The key ring wipes both input slots. This cleanup is for a sync key that finds the slot table full.
+             (unwind-protect
+               (let ((ar-k (if (fx> ar-sl 0) (sl/make-sealkey ar-sl no-box-sslot) nil))
+                     (sy-k (if (fx= sy-rc 32) (sl/make-sealkey (secret-slot-from-ffi sy-ptr 32) no-box-sslot) nil)))
+                 (match (sl/seal-keyring-new-from-keys-prechecked be (sl/ADME-SUITE-CHACHA20-POLY1305)
+                                                                  (cdr did-r) ar-k gid sy-k)
+                   ((res/Err e) (cons (neg-seal-err e) nil))
+                   ((res/Ok kr) (cons 0 kr))))
+               (secret-slot-wipe! ar-sl)))))))
 
   ;; Open a SealKeyRing using backend be from raw C-ABI key spans (Wasm Option 6A path).
   (def- open-keyring-common ((be sl/SealBackend) (did-ptr int) (did-len int) (ar-ptr int) (ar-len int)
