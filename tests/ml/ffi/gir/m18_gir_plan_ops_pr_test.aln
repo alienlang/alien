@@ -1,6 +1,6 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/gir/m18_gir_plan_ops_pr_test.aln -- Pure-Alien GIR verification suite for
-;;; ext/ml/kernels/emit_plan_ops_pr{,_tbe}.aln (all 12 non-HSTU alien_pr_* kernels).
+;;; ext/ml/kernels/emit_llm_mods/emit_plan_ops_pr{,_tbe}.aln (all 12 non-HSTU alien_pr_* kernels).
 ;;;
 ;;; Verifies:
 ;;;   (1) --caps none compilation, zero-capability source audit, zero raw PTX string literals,
@@ -74,11 +74,11 @@
 
 ;; Audits both modular GIR files plus emit_plan_ops.aln and manifest retirement.
 (def- test-purity-and-manifest () -> i64 (!io !fs-ro !exec)
-  (let* ((f0 (audit-gir-file "ext/ml/kernels/emit_plan_ops_pr.aln"))
-         (f1 (audit-gir-file "ext/ml/kernels/emit_plan_ops_pr_tbe.aln"))
+  (let* ((f0 (audit-gir-file "ext/ml/kernels/emit_llm_mods/emit_plan_ops_pr.aln"))
+         (f1 (audit-gir-file "ext/ml/kernels/emit_llm_mods/emit_plan_ops_pr_tbe.aln"))
          (r-po (sh/exec-timeout 90 nil
                  (list "build/alien" "-O1" "--caps" "none" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
-                       "--file" "ext/ml/kernels/emit_plan_ops.aln" "--check-only") ""))
+                       "--file" "ext/ml/kernels/emit_llm_mods/emit_plan_ops.aln" "--check-only") ""))
          (f2 (check (fx= (at r-po 0) 0) (cat "emit_plan_ops --caps none failed: " (at r-po 2))))
          (man (read-file "tools/scripts/ptx_retirement_manifest.sexp"))
          (f3 (check (not (s/contains man "emit_plan_ops_pr.aln"))
@@ -388,9 +388,9 @@
 
 ;; Verifies standalone 12-kernel and combined 15-kernel PTX invariants, Oracle 2, and ptxas.
 (def- test-ptx-parity ((cas-ptx str)) -> i64 (!io !fs !exec !try)
-  (let* ((pr1 (run-emit-str "ext/ml/kernels/emit_plan_ops_pr.aln" "emit_plan_ops_pr/emit-pr-ptx"))
-         (pr2 (run-emit-str "ext/ml/kernels/emit_plan_ops_pr.aln" "emit_plan_ops_pr/emit-pr-ptx"))
-         (core (run-emit-str "ext/ml/kernels/emit_plan_ops.aln" "emit_plan_ops/emit-plan-recsys-ptx"))
+  (let* ((pr1 (run-emit-str "ext/ml/kernels/emit_llm_mods/emit_plan_ops_pr.aln" "emit_plan_ops_pr/emit-pr-ptx"))
+         (pr2 (run-emit-str "ext/ml/kernels/emit_llm_mods/emit_plan_ops_pr.aln" "emit_plan_ops_pr/emit-pr-ptx"))
+         (core (run-emit-str "ext/ml/kernels/emit_llm_mods/emit_plan_ops.aln" "emit_plan_ops/emit-plan-recsys-ptx"))
          (vr (cg/verify-cabi-ptx pr1))
          (o2s (o2/verify-lowered-ptx-structure pr1))
          (o2i (o2/verify-lowered-ptx-isa pr1))

@@ -1,7 +1,7 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/gir/m18_p2w3f2_optim_plan_gir_test.aln -- Pure-Alien GIR verification suite for
 ;;; Wave P2-W3F-2: ext/ml/kernels/emit_core_mods/emit_cuda_optim.aln (12 kernels across RT_TRAIN_OPT_MODULE
-;;; and RT_CUDA_OPTIM_PTX) + ext/ml/kernels/emit_plan_ops.aln (alien_topk_f32_radix and
+;;; and RT_CUDA_OPTIM_PTX) + ext/ml/kernels/emit_llm_mods/emit_plan_ops.aln (alien_topk_f32_radix and
 ;;; alien_plan_batch_copy).
 ;;;
 ;;; Verifies:
@@ -125,7 +125,7 @@
 (def- test-gate1-purity-and-manifest () -> i64 (!io !fs-ro !exec)
   (let* ((f-sc (test-strip-comments-selftest))
          (f0 (audit-gir-file "ext/ml/kernels/emit_core_mods/emit_cuda_optim.aln"))
-         (f1 (audit-gir-file "ext/ml/kernels/emit_plan_ops.aln"))
+         (f1 (audit-gir-file "ext/ml/kernels/emit_llm_mods/emit_plan_ops.aln"))
          (man (read-file "tools/scripts/ptx_retirement_manifest.sexp"))
          (h-opt (read-file "ext/ml/rt_cuda_optim.h"))
          (h-pl (read-file "ext/ml/rt_cuda_plan_ops.h"))

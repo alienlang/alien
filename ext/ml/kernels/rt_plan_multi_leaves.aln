@@ -15,7 +15,7 @@
 ;;;        [17..94] launch list (u32 fn, grid, block, arg; at most 3 + 3 * 12 entries)
 ;;;   records at byte 768, 144 B per tensor: 4 slots {ptr, nbytes, numel, meta = dtype | ro << 8 | cuda << 9}
 ;;;        (master, grad, buf, model) then R, C; span scratch (20 B x (4 K + 1)) follows the records.
-;;; Device blob (see ext/ml/kernels/emit_plan_ops_multi.aln section 4): 128 B header (host-only words [14] total
+;;; Device blob (see ext/ml/kernels/emit_llm_mods/emit_plan_ops_multi.aln section 4): 128 B header (host-only words [14] total
 ;;; bytes, [15] key offset), 128 B per tensor desc, chunk / mm-tile / mn-tile tables, and the validated-input key
 ;;; (11 + 18 K words; uploaded prefix of desc_bytes), then f64 partials and per-tensor
 ;;; bf16 X, X', A, B workspaces (256 B aligned byte offsets from the blob base; 4 m n + 4 m^2 B per tensor).

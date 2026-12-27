@@ -204,7 +204,7 @@
   (let* ((alien (find-alien-bin))
          (arun (find-alien-run))
          (r1 (sh/exec-cmd (list alien "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "--caps" "none" "--check-only"
-                                "--file" "ext/ml/kernels/emit_plan_ops_multi.aln") ""))
+                                "--file" "ext/ml/kernels/emit_llm_mods/emit_plan_ops_multi.aln") ""))
          (_1 (assert-true (cat "emit_plan_ops_multi --caps none: " (at r1 2)) (fx= (at r1 0) 0)))
          (r2 (sh/exec-cmd (list arun "--lib-dir" "lib" "tools/scripts/check-pure-aln-gpu.aln" "--check") ""))
          (_2 (assert-true (cat "check-pure-aln-gpu --check: " (at r2 1) (at r2 2)) (fx= (at r2 0) 0))))

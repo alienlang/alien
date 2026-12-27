@@ -2,10 +2,10 @@
 ;;; tests/ml/ffi/gir/m18_w5b4_gir_plan_nccl_paged_dma_test.aln -- Wave 5B-4 Pure-Alien GIR
 ;;; parity, C-ABI, Oracle 2, live PTX-interp numerical execution, zero-raw-PTX hygiene,
 ;;; and ptxas 0-spill/0-stack gate for all 46 converted kernels across:
-;;;   1. ext/ml/kernels/emit_plan_ops_{base,multi}.aln (9 base + 4 Muon of the 17 RT_CUDA_PLAN_OPS_PTX kernels)
-;;;   2. ext/ml/kernels/emit_plan_ops_hstu.aln      (3 kernels in RT_CUDA_PLAN_RECSYS_CORE_PTX)
-;;;   3. ext/ml/kernels/emit_nccl_p2p.aln           (12 + 2 = 14 kernels)
-;;;   4. ext/ml/kernels/emit_paged_attn.aln         (4 kernels, PTX 7.4)
+;;;   1. ext/ml/kernels/emit_llm_mods/emit_plan_ops_{base,multi}.aln (9 base + 4 Muon of the 17 RT_CUDA_PLAN_OPS_PTX kernels)
+;;;   2. ext/ml/kernels/emit_llm_mods/emit_plan_ops_hstu.aln      (3 kernels in RT_CUDA_PLAN_RECSYS_CORE_PTX)
+;;;   3. ext/ml/kernels/emit_llm_mods/emit_nccl_p2p.aln           (12 + 2 = 14 kernels)
+;;;   4. ext/ml/kernels/emit_llm_mods/emit_paged_attn.aln         (4 kernels, PTX 7.4)
 ;;;   5. ext/ml/kernels/emit_dist_shm_dma{,_util}.aln (12 kernels, RT_DMA_CAP_PTX)
 
 (import ptx_emit_cabi :as cg)
@@ -1275,10 +1275,10 @@
       (verify-cabi-primitives!)
       (verify-spill-matcher!)
       (verify-zero-raw-ptx!
-        '("ext/ml/kernels/emit_plan_ops_base.aln"
-          "ext/ml/kernels/emit_plan_ops_hstu.aln"
-          "ext/ml/kernels/emit_nccl_p2p.aln"
-          "ext/ml/kernels/emit_paged_attn.aln"
+        '("ext/ml/kernels/emit_llm_mods/emit_plan_ops_base.aln"
+          "ext/ml/kernels/emit_llm_mods/emit_plan_ops_hstu.aln"
+          "ext/ml/kernels/emit_llm_mods/emit_nccl_p2p.aln"
+          "ext/ml/kernels/emit_llm_mods/emit_paged_attn.aln"
           "ext/ml/kernels/emit_dist_shm_dma_util.aln"
           "ext/ml/kernels/emit_dist_shm_dma.aln"))
       (let* ((ops-idx (verify-module! "RT_CUDA_PLAN_OPS_PTX" p-ops "7.0" 17 (expected-plan-ops-specs) nil))
