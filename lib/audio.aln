@@ -42,10 +42,10 @@
   (def- duration ((frames i64) (rate i64)) -> i64
     (if (fx< rate 1) 0 (fx+ (fx* (fx/ frames rate) 1000) (fx/ (fx* (fxmod frames rate) 1000) rate))))
 
-  ;; Header facts without decoding samples.
+  ;; Header facts without decoding samples, also for files too long to decode in one Pcm.
   (def audio-inspect ((s str)) -> (res/Result AudioInfo str)
     (case (audio-detect s)
-      ((wav) (match (wav/wav-inspect s)
+      ((wav) (match (wav/wav-header s)
                ((res/Err e) (res/Err e))
                ((res/Ok w) (res/Ok (make-audioinfo 'wav (wav/wavinfo-rate w) (wav/wavinfo-channels w) (wav/wavinfo-bits w)
                                                    (wav/wavinfo-frames w) (fx= (wav/wavinfo-subformat w) 3)

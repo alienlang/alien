@@ -452,6 +452,19 @@
                (res/err-p (audio/audio-decode "garbage"))
                (res/err-p (audio/wav-to-flac "RIFF" 5)))))))))
 
+;; s doubled until it holds at least n bytes, then cut to n.
+(def- fill-str ((s str) (n i64)) -> str
+  (if (fx>= (len s) n) (sub s 0 n) (fill-str (cat s s) n)))
+
+;; A 70-minute 8 kHz recording holds more samples than one vector: audio-inspect still reports its length, and decoding
+;; or inspecting it under decoder limits is an error.
+(def- test-inspect-long () -> bool
+  (let ((w (riff (cat (chunk "fmt " (fmt-body 1 8000 8)) (chunk "data" (fill-str (bytes-byte 128) 33600000))))))
+    (and (match (audio/audio-inspect w)
+           ((res/Ok i) (and (fx= (audio/audioinfo-frames i) 33600000) (fx= (audio/audioinfo-duration-ms i) 4200000)))
+           ((res/Err _) nil))
+         (res/err-p (wav/wav-inspect w)) (res/err-p (audio/audio-decode w)))))
+
 ;; Meters, channel split/merge/mixdown, float and depth conversion, linear and sinc resampling.
 (def- test-facade-dsp () -> bool
   (let* ((sq (gen 7 1000 2 16 8000))
@@ -927,6 +940,7 @@
     ((not (test-flac-par-batch-and-nested)) "FAIL: test-flac-par-batch-and-nested")
     ((not (test-flac-par-forged-total-and-mutants)) "FAIL: test-flac-par-forged-total-and-mutants")
     ((not (test-facade-convert)) "FAIL: test-facade-convert")
+    ((not (test-inspect-long)) "FAIL: test-inspect-long")
     ((not (test-facade-dsp)) "FAIL: test-facade-dsp")
     ((not (test-lpc-bounds)) "FAIL: test-lpc-bounds")
     (t "ALL_TESTS_PASSED")))

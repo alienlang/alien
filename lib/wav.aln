@@ -3,6 +3,7 @@
 ;;;   (import wav :as wav)
 ;;;   (wav/wav-decode bytes)                 ; -> (res/Result pcm/Pcm str)
 ;;;   (wav/wav-inspect bytes)                ; -> (res/Result WavInfo str), header and chunk walk only
+;;;   (wav/wav-header bytes)                 ; -> the same for a file of any length, even one too long to decode
 ;;;   (wav/wav-encode p)                     ; -> (res/Result str str)
 ;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types --file app.aln ...
 ;;;
@@ -17,7 +18,7 @@
   (export WavInfo wavinfo-p wavinfo-format wavinfo-subformat wavinfo-channels wavinfo-rate wavinfo-block-align
           wavinfo-container wavinfo-bits wavinfo-mask wavinfo-frames wavinfo-data-offset wavinfo-data-size
           wavinfo-chunks wavinfo-rf64
-          wav-magic-p wav-inspect wav-inspect-limits wav-decode wav-decode-limits wav-encode wav-encode-opts
+          wav-magic-p wav-header wav-inspect wav-inspect-limits wav-decode wav-decode-limits wav-encode wav-encode-opts
           default-channel-mask f32-bits-of f64-pow2-table)
 
   (import result :as res)
@@ -182,21 +183,17 @@
                                       (fx= (wst-ds64 st) 0) (fx>= (wst-tag st2) 0)))))
                   (walk st2 s next end (fx- budget 1) (fx+ nids 1) stop2))))))))))
 
-  ;; Builds the WavInfo from a finished walk, checking the required chunks and the allocation limits.
-  (def- finish-info ((st WSt) (lim pcm/AudioLimits)) -> (res/Result WavInfo str)
+  ;; Builds the WavInfo from a finished walk, checking the required chunks.
+  (def- finish-info ((st WSt)) -> (res/Result WavInfo str)
     (cond
       ((fx< (wst-tag st) 0) (res/Err "wav: missing fmt chunk"))
       ((fx< (wst-doff st) 0) (res/Err "wav: missing data chunk"))
-      (t (let ((frames (fx/ (wst-dsize st) (wst-align st))))
-           (match (pcm/limits-check lim (wst-ch st) frames)
-             ((res/Err e) (res/Err e))
-             ((res/Ok _)
-              (res/Ok (make-wavinfo (wst-tag st) (wst-sub st) (wst-ch st) (wst-rate st) (wst-align st) (wst-cbits st)
-                                    (wst-vbits st) (wst-mask st) frames (wst-doff st) (wst-dsize st)
-                                    (reverse (wst-ids st)) (wst-rf64 st)))))))))
+      (t (res/Ok (make-wavinfo (wst-tag st) (wst-sub st) (wst-ch st) (wst-rate st) (wst-align st) (wst-cbits st)
+                               (wst-vbits st) (wst-mask st) (fx/ (wst-dsize st) (wst-align st)) (wst-doff st) (wst-dsize st)
+                               (reverse (wst-ids st)) (wst-rf64 st))))))
 
-  ;; Parses the RIFF header and chunk list under explicit limits, without decoding samples.
-  (def wav-inspect-limits ((s str) (lim pcm/AudioLimits)) -> (res/Result WavInfo str)
+  ;; Parses the RIFF header and chunk list without decoding samples or applying decoder limits.
+  (def wav-header ((s str)) -> (res/Result WavInfo str)
     (if (not (wav-magic-p s))
       (res/Err "wav: not a RIFF/WAVE file")
       (let* ((rf64 (string-eq-at s 0 "RF64"))
@@ -206,7 +203,13 @@
              (st0 (make-wst -1 0 0 0 0 0 0 0 -1 0 -1 nil rf64)))
         (match (walk st0 s 12 end 16384 0 nil)
           ((res/Err e) (res/Err e))
-          ((res/Ok st) (finish-info st lim))))))
+          ((res/Ok st) (finish-info st))))))
+
+  ;; wav-header for a file that is going to be decoded: an error when the samples would exceed lim.
+  (def wav-inspect-limits ((s str) (lim pcm/AudioLimits)) -> (res/Result WavInfo str)
+    (match (wav-header s)
+      ((res/Err e) (res/Err e))
+      ((res/Ok wi) (match (pcm/limits-check lim (wavinfo-channels wi) (wavinfo-frames wi)) ((res/Err e) (res/Err e)) ((res/Ok _) (res/Ok wi))))))
 
   ;; Parses the RIFF header and chunk list with default limits.
   (def wav-inspect ((s str)) -> (res/Result WavInfo str)
