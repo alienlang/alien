@@ -6,6 +6,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The OS media gate's decisions moved from C to Typed Alien-S (`ext/audio_rt/native/adsp_os_media_gate.c`:
+  118 to 96 lines, and the public header didn't change). Gate steps chase the ring's stored permit pointer and
+  own every argument check, authorization, frame cap, and mute around the caller callbacks, because Alien-S
+  still has no indirect C calls. C keeps the compile-time layout assertions, the stack buffers a kernel sees,
+  and the hook and kernel calls themselves. A differential suite runs the public ABI beside an independent
+  model for 8,768 operations and compares the whole ring, permit, outputs, and callback traces each time, and
+  it kills ten planted faults in the leaves. Both x86-64 and AArch64 leaves verify, and the AArch64 objects
+  link with no undefined symbols. The measured cost is 18-26% more code and 3-9% more time per block.
 - Moved Android AAudio host request, buffer and fallback policy into verified Typed Alien-S leaves.
   The NDK adapter keeps the SDK calls and callback wiring.
 - **SMP network C rival:** The SMP network suite now checks that the `gcc -O3` twin imports no leaf logic, on top
