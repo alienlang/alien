@@ -377,7 +377,7 @@
 
   ;; Rescales a fallback font-unit value v from fb-upem to upem with rounding.
   (def- rescale-units ((v i64) (upem i64) (fb-upem i64)) -> i64
-    (if (fx<= fb-upem 0) v (fxd (fx+ (fx* v upem) (fxd fb-upem 2)) fb-upem)))
+    (if (fx<= fb-upem 0) v (fxd (fx+ (fx* v upem) (fxshr fb-upem 1)) fb-upem)))
 
   ;; Tail-recursive O(1)-stack metric resolution across fallback chain (rescales leaf font units directly to root-upem).
   (def- glyph-metrics-chain ((font TtfFont) (gid i64) (root-upem i64) (rem i64)) -> GlyphMetrics
