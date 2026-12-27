@@ -253,6 +253,43 @@
            ((r/Ok an) (and (fx= (length an) 1) (= (q/anomaly-ts (car an)) 4) (near (q/anomaly-z (car an)) -1.4142135623730951)))
            (_ nil)))))
 
+;; A run of n copies of v followed by one value 1.0 higher, stamped 1, 2, ...
+(def- flat-step ((v f64) (n i64)) -> db/SeriesData
+  (db/make-seriesdata nil (sm-of (range-from 1 (fx+ n 1) nil) (append (repeat-f v n nil) (list (f64+ v 1.0))))))
+
+;; n copies of v consed onto acc.
+(def- repeat-f ((v f64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx= n 0) acc (repeat-f v (fx- n 1) (cons v acc))))
+
+;; The integers lo..hi in order, consed onto acc.
+(def- range-from ((lo i64) (hi i64) (acc (list int))) -> (list int)
+  (if (fx< hi lo) acc (range-from lo (fx- hi 1) (cons hi acc))))
+
+;; True when vs[i..n) are all +0.0.
+(def- zeros? ((vs f64-vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t) ((same (f64-vec-ref vs i) 0.0) (zeros? vs (fx+ i 1) n)) (t nil)))
+
+;; Windows of k equal values v deviate by exactly 0 (Python statistics.pstdev gives 0.0) although their
+;; sequential mean may round away from v, so neither the run nor the step after it is an anomaly.
+(def- flat-ok ((v f64) (k i64)) -> bool
+  (let* ((n (fx+ k 3)) (d (flat-step v n)))
+    (and (match (db/tsdb-roll-stddev d k)
+           ((r/Ok e) (zeros? (g/samples-vals (db/seriesdata-samples e)) 0 (fx+ (fx- n k) 1)))
+           (_ nil))
+         (match (db/tsdb-zscore-anomalies d k 0.5) ((r/Ok an) (null an)) (_ nil)))))
+
+;; flat-ok for v at every window length in ks.
+(def- flat-lens ((v f64) (ks (list i64))) -> bool
+  (cond ((null ks) t) ((flat-ok v (car ks)) (flat-lens v (cdr ks))) (t nil)))
+
+;; Constant windows on both sides of the 32-sample switch between the two rolling algorithms.
+(def- flat-window () -> bool
+  (let ((ks (list 2 3 6 10 20 32 33 50)))
+    (and (flat-lens 0.1 ks) (flat-lens 1.1 ks) (flat-lens 99.9 ks) (flat-lens -20.3 ks) (flat-lens 5.0 ks)
+         (match (db/tsdb-roll-stddev (db/make-seriesdata nil (sm-of (list 1 2 3) (list (inf) (inf) (inf)))) 3)
+           ((r/Ok e) (same (f64-vec-ref (g/samples-vals (db/seriesdata-samples e)) 0) (nan)))
+           (_ nil)))))
+
 ;; M2: the chunk limit on every write path
 
 ;; Options with chunk-samples cs and a two-chunk limit.
@@ -2079,6 +2116,7 @@
         (cons "c4-wide-span" c4-wide-span) (cons "h1-dotall" h1-dotall) (cons "h2-precision" h2-precision)
         (cons "rate-zero-point" rate-zero-point)
         (cons "h3-quantile" h3-quantile) (cons "m1-variance" m1-variance) (cons "m2-max-chunks" m2-max-chunks)
+        (cons "flat-window" flat-window)
         (cons "m3-options" m3-options) (cons "l1-head-appends" l1-head-appends)
         (cons "w4-labels-o1-stack" w4-labels-o1-stack)
         (cons "w5-roll-on-and-forged" w5-roll-on-and-forged)
