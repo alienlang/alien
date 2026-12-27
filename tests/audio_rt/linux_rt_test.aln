@@ -527,8 +527,8 @@
           (if (null gcc) 0 (run-ip-standalone-negative gcc "gcc" tdir mut inc-dir))))
       0)))
 
-;; ADSP_INTERPOSE_USE_S=1 must link the leaf object whatever ADSP_INTERPOSE_STANDALONE says, so a
-;; shared link without that object has to fail. Force-including the public header first must still
+;; Check both leaf objects are required with ADSP_INTERPOSE_USE_S=1, regardless of STANDALONE.
+;; Force-including the public header first must still
 ;; build the standalone interposer, including when fortification and STANDALONE=1 are already set:
 ;; the public header can't pull libc in before the C file undefines _FORTIFY_SOURCE.
 (def- check-interpose-mode-selection ((root str) (clang str) (tdir str) (obj str)) -> i64 (!io !exec)
@@ -537,7 +537,9 @@
          (base (append (ip-interpose-c-flags clang) (list "-shared" (cat "-I" tdir))))
          (r0 (sh/exec-cmd (append base (list "-DADSP_INTERPOSE_USE_S=1" "-DADSP_INTERPOSE_STANDALONE=0" src "-ldl" "-pthread" "-o" (sh/path-join tdir "ip_use_sa0.so"))) ""))
          (r1 (sh/exec-cmd (append base (list "-DADSP_INTERPOSE_USE_S=1" "-DADSP_INTERPOSE_STANDALONE=1" src "-ldl" "-pthread" "-o" (sh/path-join tdir "ip_use_sa1.so"))) ""))
-         (r2 (sh/exec-cmd (append base (list "-DADSP_INTERPOSE_USE_S=1" "-DADSP_INTERPOSE_STANDALONE=1" src obj "-ldl" "-pthread" "-o" (sh/path-join tdir "ip_use_obj.so"))) ""))
+         (missing-dispatch (sh/exec-cmd (append base (list "-DADSP_INTERPOSE_USE_S=1" "-DADSP_INTERPOSE_STANDALONE=1"
+                                                          src obj "-ldl" "-pthread" "-o" (sh/path-join tdir "ip_missing_dispatch.so"))) ""))
+         (r2 (sh/exec-cmd (append base (list "-DADSP_INTERPOSE_USE_S=1" "-DADSP_INTERPOSE_STANDALONE=1" src obj (sh/path-join tdir "adsp_rt_interpose_leaf_s.o") "-ldl" "-pthread" "-o" (sh/path-join tdir "ip_use_obj.so"))) ""))
          (r3 (sh/exec-cmd (append base (list "-include" hdr src "-ldl" "-pthread" "-o" (sh/path-join tdir "ip_preincluded.so"))) ""))
          (r4 (sh/exec-cmd (append base (list "-D_FORTIFY_SOURCE=2" "-DADSP_INTERPOSE_STANDALONE=1" "-include" hdr src "-ldl" "-pthread" "-o" (sh/path-join tdir "ip_fortified_preincluded.so"))) "")))
     (progn
@@ -545,6 +547,10 @@
                    "interposer with USE_S=1 and STANDALONE=0 linked without the leaf object")
       (assert-true (and (not (fx= (at r1 0) 0)) (s/contains (at r1 2) "adsp_s_ip_"))
                    "interposer with USE_S=1 and STANDALONE=1 linked without the leaf object")
+      (assert-true (and (not (fx= (at missing-dispatch 0) 0))
+                        (or (s/contains (at missing-dispatch 2) "undefined reference to `adsp_rt_ip_alloc_route'")
+                            (s/contains (at missing-dispatch 2) "undefined symbol: adsp_rt_ip_alloc_route")))
+                   (cat "omitting adsp_rt_interpose_leaf_s.o must fail on adsp_rt_ip_alloc_route:\n" (at missing-dispatch 2)))
       (assert-true (fx= (at r2 0) 0) (cat "interposer with USE_S=1, STANDALONE=1 and the leaf object failed:\n" (at r2 2)))
       (assert-true (fx= (at r3 0) 0) (cat "standalone interposer with its header force-included failed:\n" (at r3 2)))
       (assert-true (fx= (at r4 0) 0)
@@ -552,7 +558,9 @@
       0)))
 
 ;; Compile and strictly audit `ext/audio_rt/native/adsp_interpose_s.aln` (host + AArch64, generated header
-;; 13/13, optional-tool ELF/disasm audits with honest `[SKIP]`, and the Alien-S + standalone C11 unit oracle).
+;; 13/13, optional-tool ELF/disasm audits with honest `[SKIP]`, and the Alien-S + standalone C11 unit oracle),
+;; and compile the dispatch leaves in `ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln` beside it, since a
+;; USE_S build links both objects. `rt_interpose_leaf_s_test.aln` carries their own differential audit.
 (def- compile-and-audit-interpose-s ((root str) (clang str) (tdir str) (obj str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((tgt (host-alien-target))
          (_ (assert-true (not (equal tgt "")) "linux_rt_test requires Linux x86_64 or aarch64 host"))
@@ -563,10 +571,15 @@
                                 "--target" tgt "--file" src "--out-obj" obj "--emit-header" gen-h) ""))
          (r2 (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir"
                                 "--target" "aarch64-linux" "--file" src "--out-obj" a64-o) ""))
+         (r3 (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir"
+                                "--target" tgt "--file" (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln")
+                                "--out-obj" (sh/path-join tdir "adsp_rt_interpose_leaf_s.o")
+                                "--emit-header" (sh/path-join tdir "adsp_rt_interpose_leaf_s.h")) ""))
          (want (interpose-s-syms)))
     (progn
       (assert-true (fx= (at r1 0) 0) (cat "compile adsp_interpose_s.aln failed:\n" (at r1 1) (at r1 2)))
       (assert-true (fx= (at r2 0) 0) (cat "compile adsp_interpose_s.aln (aarch64) failed:\n" (at r2 1) (at r2 2)))
+      (assert-true (fx= (at r3 0) 0) (cat "compile adsp_rt_interpose_leaf_s.aln failed:\n" (at r3 1) (at r3 2)))
       (let* ((gen-txt (read-file gen-h))
              (miss-h (ip-check-hdr (s/split-lines gen-txt) gen-txt want 0)))
         (assert-true (equal miss-h "") miss-h))
@@ -793,7 +806,7 @@
       (let ((r-so (sh/exec-cmd (list clang "-O2" "-D_FORTIFY_SOURCE=2" "-DADSP_INTERPOSE_USE_S=1"
                                      "-shared" "-fPIC" "-Wall" "-Wextra" "-Werror" (cat "-I" tdir)
                                      (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c")
-                                     ip-obj "-ldl" "-pthread" "-o" so-path)
+                                     ip-obj (sh/path-join tdir "adsp_rt_interpose_leaf_s.o") "-ldl" "-pthread" "-o" so-path)
                                "")))
         (assert-true (fx= (at r-so 0) 0) (cat "compile interposer failed:\n" (at r-so 1) (at r-so 2))))
 

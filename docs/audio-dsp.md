@@ -305,10 +305,12 @@ public header. Nobody else defines the macro, so a plain include of a public hea
 hot-swap rack keeps `ADSP_SWAP_USE_SHIM_S` off. Defining `ADSP_USE_WIN64_COFF_OBJ` instead turns the copies off
 and includes the generated headers, so the build links real leaf objects compiled with
 `--target x86-64-windows`. The Linux interposer has the same shape in miniature: a build with
-`ADSP_INTERPOSE_USE_S=1` generates `adsp_interpose_s.h` from `ext/audio_rt/native/adsp_interpose_s.aln` (the full command is at the top of
-`adsp_rt_interpose.c`), and a build without it uses the inline copies in that C file itself, below its
-`_FORTIFY_SOURCE` undef. Keeping the copies out of the public header matters, because force-including that
-header can't then pull libc in first.
+`ADSP_INTERPOSE_USE_S=1` generates `adsp_interpose_s.h` and `adsp_rt_interpose_leaf_s.h` from the arena and
+dispatch leaf modules (the full command is at the top of `adsp_rt_interpose.c`). The standalone build uses
+inline copies below the C file's `_FORTIFY_SOURCE` undef. Keeping the copies out of the public header lets
+callers force-include that header before the C file. The unpinned Linux comparison measured about 17.1 ns
+per outside-callback `malloc`/`free` pair with the new linked dispatch leaves versus 13.4 ns before
+(roughly 28% slower). These timings are development measurements.
 
 - **Lock-free callback gate, SPSC FIFOs & hot-swap rack
   (`ext/audio_rt/native/adsp_{gate,fifo,swap_rack}.{h,c}` + `lib/audio_rt/adsp_native_leaf_s.aln`)**:
@@ -390,7 +392,7 @@ Apple arm64 is the deployment target and was not timed.
 # Pure dependency-light audio_rt suites (39 suites, --strict-types --caps none -O2)
 build/alien-run --lib-dir lib tests/run_pkg_test.aln audio_rt
 
-# Full audio_rt runner (79 suites: 39 pure and 40 effectful + Lean 4 gate over 175 theorems; make verify-audio-rt adds the source faults; pass --fast to skip long parity runs)
+# Full audio_rt runner (80 suites: 39 pure and 41 effectful + Lean 4 gate over 175 theorems; make verify-audio-rt adds the source faults; pass --fast to skip long parity runs)
 make test-audio-rt
 
 # Run the AAudio duplex leaf differential suite by itself
