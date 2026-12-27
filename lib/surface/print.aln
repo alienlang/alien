@@ -597,25 +597,18 @@
   (def- format-cond-branches ((pfx any) (tnode any) (enode any) (has-else bool) (indent i64) (min-prec i64)) -> (? any)
     (let ((tbr (print-slot-branch tnode indent))
           (ebr (if has-else (print-slot-branch enode indent) nil)))
-      (cond
-        ((or (null tbr) (and has-else (null ebr))) nil)
-        ((and (eq (at tbr 0) 'sl) (or (not has-else) (eq (at ebr 0) 'sl)))
-         (let ((cand (if has-else
-                       (ph/rope-cat4 pfx " { " (at tbr 1) (ph/rope-cat3 " } else { " (at ebr 1) " }"))
-                       (ph/rope-cat4 pfx " { " (at tbr 1) " }"))))
-           (if (ph/rope-fits-p cand (col-budget indent))
-             (maybe-paren cand 0 min-prec)
-             (let ((tml (branch-as-ml tbr indent)))
-               (maybe-paren
-                 (if has-else (ph/rope-cat4 pfx " " tml (ph/rope-cat2 " else " (branch-as-ml ebr indent)))
-                              (ph/rope-cat3 pfx " " tml))
-                 0 min-prec)))))
-        (t
-         (let ((tml (branch-as-ml tbr indent)))
-           (maybe-paren
-             (if has-else (ph/rope-cat4 pfx " " tml (ph/rope-cat2 " else " (branch-as-ml ebr indent)))
-                          (ph/rope-cat3 pfx " " tml))
-             0 min-prec))))))
+      (if (or (null tbr) (and has-else (null ebr)))
+        nil
+        (let* ((flat (if (and (eq (at tbr 0) 'sl) (or (not has-else) (eq (at ebr 0) 'sl)))
+                       (ph/rope-cat4 pfx " { " (at tbr 1)
+                                     (if has-else (ph/rope-cat3 " } else { " (at ebr 1) " }") " }"))
+                       nil))
+               (body (if (and flat (ph/rope-fits-p flat (col-budget indent)))
+                       flat
+                       (let ((tml (branch-as-ml tbr indent)))
+                         (if has-else (ph/rope-cat4 pfx " " tml (ph/rope-cat2 " else " (branch-as-ml ebr indent)))
+                           (ph/rope-cat3 pfx " " tml))))))
+          (maybe-paren body 0 min-prec)))))
 
   ;; Formats a conditional binder header `kw lhs = e`, wrapping after `=` (and after `kw` if needed) at <= 78 cols.
   (def- format-cond-hdr ((kw str) (lhs str) (e any) (indent i64)) -> any
@@ -1358,36 +1351,25 @@
             (cond
               ((equal h "def-") (print-def-form nil args indent nil))
               ((equal h "def") (print-def-form t args indent nil))
-              ((equal h "struct")
+              ((or (equal h "struct") (equal h "data"))
                (if (null args)
                  nil
-                 (let ((nh (print-fn-name (car args)))
-                       (fs (print-param-list (cdr args) nil)))
-                   (if (and nh (equal (at nh 2) "") (or (null (cdr args)) fs))
-                     (if (null fs)
-                       (cat "struct " (at nh 0) (at nh 1) " {}")
-                       (let ((flat (cat "struct " (at nh 0) (at nh 1) " { " (ph/join-strs fs ", ") " }")))
-                         (if (fx<= (fx+ indent (len flat)) 78)
-                           flat
-                           (let ((inner-ind (ph/print-spaces inner)))
-                             (cat "struct " (at nh 0) (at nh 1) " {\n" inner-ind
-                                  (ph/join-strs fs (cat ",\n" inner-ind)) "\n" ind "}")))))
-                     nil))))
-              ((equal h "data")
-               (if (null args)
-                 nil
-                 (let ((nh (print-fn-name (car args)))
-                       (evs (print-enum-variant-list (cdr args) inner nil)))
-                   (if (and nh (equal (at nh 2) "") (or (null (cdr args)) evs))
-                     (if (null evs)
-                       (cat "enum " (at nh 0) (at nh 1) " {}")
-                       (let* ((flat-s (ph/join-strs evs ", "))
-                              (flat (cat "enum " (at nh 0) (at nh 1) " { " flat-s " }")))
-                         (if (and (fx< (bytes-find-byte flat-s 0 10) 0) (fx<= (fx+ indent (len flat)) 78))
-                           flat
-                           (let ((inner-ind (ph/print-spaces inner)))
-                             (cat "enum " (at nh 0) (at nh 1) " {\n" inner-ind
-                                  (ph/join-strs evs (cat ",\n" inner-ind)) "\n" ind "}")))))
+                 (let* ((enum-p (equal h "data"))
+                        (kw (if enum-p "enum " "struct "))
+                        (nh (print-fn-name (car args)))
+                        (members (if enum-p (print-enum-variant-list (cdr args) inner nil)
+                                   (print-param-list (cdr args) nil))))
+                   (if (and nh (equal (at nh 2) "") (or (null (cdr args)) members))
+                     (let ((head (cat kw (at nh 0) (at nh 1))))
+                       (if (null members)
+                         (cat head " {}")
+                         (let* ((flat-s (ph/join-strs members ", "))
+                                (flat (cat head " { " flat-s " }")))
+                           (if (and (or (not enum-p) (fx< (bytes-find-byte flat-s 0 10) 0))
+                                    (fx<= (fx+ indent (len flat)) 78))
+                             flat
+                             (let ((inner-ind (ph/print-spaces inner)))
+                               (cat head " {\n" inner-ind (ph/join-strs members (cat ",\n" inner-ind)) "\n" ind "}"))))))
                      nil))))
               ((or (equal h "newtype") (equal h "type"))
                (if (fx= (len args) 2)
