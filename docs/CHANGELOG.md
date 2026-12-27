@@ -6,6 +6,17 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **AlienFS service policy in Typed Alien-S:** `capstone_fs/user_cap_files_leaves.aln` now holds the context setup, state
+  commits, ticket and grant checks, and effect decoding of the ring-3 Files service in `examples/alien_os/unified_x64`.
+  Each storage FSM action becomes one record that one C executor runs. Buffer addresses and lengths in a record are
+  checked against a region table, including the pointers of a publication and the keystore and checkpoint lengths. A
+  failed check or an unknown action fences the store and exits, and operands that an action does not use are ignored.
+  The scalar service state is one struct with ABI-table layout checks. `user_cap_files.c` and its five include files go
+  from 702 to 535 lines, and `cap_files.elf` uses 63 of its 64 pages.
+  `test_user_cap_files_leaves.aln` compares the shipped C and leaves with the replaced C loops over 7,000 scripted runs
+  and over one long run on the real FSM objects (V2.1 genesis, remounts with missing seeds, client requests, V1 log
+  compaction and wrap). It also checks 6,000 arbitrary effects and each limit at its boundary, and kills 43 leaf and 20 C mutants.
+  These are host-process tests: no live KVM kernel boot ran for this change, because the host has no `/dev/kvm`.
 - A `u64` shift by a constant past the fixnum range now builds with `-g` on every target. The debug-locals scan
   compared that BigInt immediate with a fixnum operation while it looked for the fixnum tag, so `-O1 -g` and
   `-O2 -g` stopped with `Expected integer` on programs that compiled cleanly without debug info.

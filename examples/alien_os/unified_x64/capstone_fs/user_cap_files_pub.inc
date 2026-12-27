@@ -1,96 +1,29 @@
 /* AlienOS Capstone ring-3 AlienFS service: canonical placement, D1 block writer, dual-mirror AOSB
- * publication and compaction. Included only by user_cap_files.c. Driven by Typed Alien-S FSM
- * ufs_pub_step in capstone_ufiles_rpc_s.als over one compact C effect loop. */
+ * publication and compaction over the FSM ufs_pub_step. Included only by user_cap_files.c. */
 
 static struct pub_ctx g_pub;
-#define g_cmp_cids g_pub.cids
-#define g_cmp_lens g_pub.lens
 
 /* Latches the kernel-owned store fence and redundant guest guard; exits if fence is refused. */
 void store_halt(void) {
-  g_store_halted = 1;
+  g_ufs.store_halted = 1;
   if (sys3(SYS_CAP32_OP, CAP32_OP_STORE_FENCE, 0, 0) != 0)
     (void)sys1(SYS_EXIT, 9);
 }
 
 static i64 pub_run(u64 mode, const struct pubop *op, u64 a0, u64 a1) {
-  u64 *m = g_pub.m;
-  u_memset(m, 0, sizeof g_pub.m);
-  m[1] = mode;
-  m[2] = g_sb_seq;
-  m[3] = g_durable_seq;
-  m[4] = g_ckpt_seq;
-  m[5] = g_log_start;
-  m[6] = g_ring_cap;
-  m[7] = g_ring_head;
-  m[8] = g_ring_tail;
-  m[9] = g_sb_flags;
-  m[10] = g_erase_blk;
-  m[11] = g_key_epoch;
-  m[12] = g_max_rec_payload;
-  m[13] = g_prog_unit;
-  m[14] = g_sb_next[0];
-  m[15] = g_sb_next[1];
-  m[16] = op ? (u64)op->kind | ((u64)op->rtype << 8) : a0;
-  m[17] = op ? op->sid : a1;
-  if (op) {
-    m[18] = op->blob_len;
-    m[19] = op->meta_len;
-  }
-  u_memcpy(g_pub.uuid, g_store_uuid, 16);
-  for (;;) {
-    i64 act = ufs_pub_step((u8 *)S, (i64)sizeof(struct afs_heap), (i64)(uintptr_t)S, (u8 *)&g_pub,
-                           (i64)sizeof g_pub, g_blk_buf, 4096);
-    if (act == 0) {
-      if (m[39] & 1u) {
-        g_sb_seq = m[2];
-        g_durable_seq = m[3];
-        g_ckpt_seq = m[4];
-        g_ring_head = m[7];
-        g_ring_tail = m[8];
-        g_sb_next[0] = (u32)m[14];
-        g_sb_next[1] = (u32)m[15];
-      }
-      if (m[39] & 2u)
-        store_halt();
-      return (i64)m[37];
-    }
-    if (act == 1)
-      m[40] = (u64)(i64)blk_read_4k((u32)m[37], g_blk_buf);
-    else if (act == 2)
-      m[40] = (u64)(i64)blk_twophase_write_verify((u32)m[37], m[38] ? g_blk_buf : g_pub.blk);
-    else if (act == 3)
-      m[40] = (u64)afs_wrap_need((i64)m[37], (i64)m[38], (i64)m[39]);
-    else if (act == 4)
-      m[40] = (u64)afs_pad_split((i64)m[37], (i64)m[38], g_pub.sizes, sizeof g_pub.sizes);
-    else if (act == 5)
-      m[40] = (u64)afs_pad_plan((i64)m[37], (i64)m[38], 4096, (i64)m[39], g_pub.sizes,
-                                sizeof g_pub.sizes);
-    else if (act == 6)
-      m[40] = (u64)afs_frame_seal(m[37] ? G_PAD : G_FRAME, (i64)m[38], (u8)(m[39] & 0xffu),
-                                  (u8)((m[39] >> 8) & 0xffu), m[37] ? 0 : (i64)m[21],
-                                  (i64)(m[39] >> 16));
-    else if (act == 7)
-      m[40] = (u64)(i64)blob_read(g_pub.cids[m[37]], m[38], G_FRAME + 65, 4096);
-    else if (act == 8)
-      m[40] = (u64)enc_checkpoint(G_CKPT, AFS_CKPT_MAX);
-    else if (act == 9)
-      m[40] = (u64)sys3(SYS_CAP32_OP, m[37], CAP32_SPACES_ALL, m[38]);
-    else if (act == 10 && op) {
-      if (m[37] == 0) {
-        if (!op->blob_cid || (op->blob_len && !op->blob)) {
-          m[40] = 0;
-          continue;
-        }
-        u_memcpy(G_FRAME + 28, op->blob_cid, 32);
-        if (op->blob_len)
-          u_memcpy(G_FRAME + 65, op->blob, op->blob_len);
-      } else {
-        u_memcpy(G_FRAME + 28, op->meta_pl, op->meta_len);
-      }
-      m[40] = 1;
-    }
-  }
+  struct ufs_fx f;
+  static const struct ufs_rg rg[] = {RO(g_blk_buf), RO(g_pub.blk), RO(g_pub.sizes),
+                                     RO(HP->frame), RO(HP->pad),   RG(AFS_COMMIT_PL, 4096),
+                                     RO(g_rpc),     RO(HP->cur)};
+  i64 more;
+  (void)ucf_pub_begin(SL(g_pub.m), SL(g_pub.uuid), SL(g_ufs), op, sizeof *op, (i64)mode, (i64)a0,
+                      (i64)a1);
+  do {
+    i64 act = ufs_pub_step(S, sizeof(struct afs_heap), (i64)(uintptr_t)S, SL(g_pub), SL(g_blk_buf));
+    more = ucf_pub_fx(act, SL(g_pub.m), SL(rg), SL(g_ufs), SL(f), op, sizeof *op, SL(g_pub.cids));
+    fx_run(&f, g_pub.m);
+  } while (more);
+  return (i64)g_pub.m[37];
 }
 
 int write_mirror(u32 m, const u8 raw[100], u32 next, u32 *out_next) {
@@ -106,14 +39,6 @@ u16 publish_op(const struct pubop *op, u64 *blob_off) {
   if (op->kind == 1 && blob_off)
     *blob_off = g_pub.m[25];
   return r;
-}
-
-static int cmp_collect(u32 *n) {
-  i64 got = pub_run(4, 0, 0, 0);
-  if (got < 0)
-    return 0;
-  *n = (u32)got;
-  return 1;
 }
 
 u16 maybe_compact(u32 add_blobs) { return (u16)pub_run(3, 0, add_blobs, 0); }

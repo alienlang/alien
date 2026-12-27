@@ -1,104 +1,81 @@
-/* AlienOS Capstone ring-3 AlienFS service: RPC handlers. Included only by user_cap_files.c.
- * Driven by MIR-verified Typed Alien-S FSM ufs_rpc_handle_step in capstone_ufiles_rpc_s.als over
- * one compact C effect loop. */
+/* AlienOS Capstone ring-3 AlienFS service: RPC handlers over the FSM ufs_rpc_handle_step. Included
+ * only by user_cap_files.c. */
 
-static struct rpc_ctx g_rpc;
+static u8 g_req[4096], g_rep[4096];
+static struct pubop g_op;
+static const struct cap_fs_grant_row *g_grant; /* grant that the current request looked up */
+
+/* Performs one RPC effect; everything that is not request-scoped goes to the shared executor. */
+static u64 rpc_exec(struct ufs_fx *f, u64 *m) {
+  struct req *r = &g_rpc.req;
+  const void *prov = P(U_HEAP + 1024);
+  switch (f->op) {
+  case FX_PROV:
+    return sys3(SYS_CAP32_OP, CAP32_OP_TICKET_PROV, f->a0, U_HEAP + 1024) == 0 &&
+           ucf_rpc_prov(prov, sizeof r->prov, r, sizeof *r, (i64)f->a1);
+  case FX_GRANT:
+    g_grant = grant_for(r->src, f->a0);
+    return (u64)ucf_rpc_grant(g_grant, sizeof *g_grant, SL(g_rpc.f));
+  case FX_LABEL:
+    return (u64)afs_label_ok(P(f->a0), (i64)f->a1);
+  case FX_NAME:
+    return (u64)afs_name_ok(P(f->a0), (i64)f->a1);
+  case FX_INDEX:
+    return (u64)afs_idx_lower((const u8 *)g_sp3_keys, sizeof g_sp3_keys, g_ufs.sp3_nkeys,
+                              (i64)f->a0);
+  case FX_OBJ_CHECK:
+    return (u64)(i64)obj_check(r->src, g_grant, f->a0, P(f->a1), f->a2, f->a3);
+  case FX_EFF_POLICY:
+    eff_policy(f->a0, P(f->a1), &m[14], &m[15], &m[16], &m[17]);
+    return 0;
+  case FX_FOLD:
+    fold_add(&g_rpc.f, f->a0, P(f->a1));
+    return 0;
+  case FX_COUNT:
+    return count_visible(r->src, f->a0, f->a1, &g_rpc.f);
+  case FX_MUTATE:
+    return (u64)(i64)mutate_ok(r, g_grant, m[10], m[11], m[12], m[13], m[14], m[15], m[16], m[17],
+                               m[18], m[19], m[20]);
+  case FX_BEGIN:
+    return (u64)(i64)begin_mutation(r, (u32)f->a0);
+  case FX_PUBLISH:
+    if (f->a7) {
+      sp3_advance_root();
+      g_op.meta_len = enc_commit(P(f->a0), (u16)f->a1, f->a2);
+    }
+    run_publication(r, &g_op, P(f->a3), (u32)f->a4, P(f->a0), (u16)f->a5, P(f->a6));
+    return 0;
+  case FX_REFUSE:
+    refuse_clean(r, (u32)f->a0);
+    return 0;
+  case FX_REPLY:
+    if (f->a8)
+      f->a8 = fold_desc(&g_rpc.f, r->op);
+    return fx_exec(f, m);
+  default:
+    return fx_exec(f, m);
+  }
+}
 
 void handle_request(i64 msg, u64 rdx, u64 pva, u64 sgen, u64 rtok) {
+  struct ufs_fx f;
+  static const struct ufs_rg rg[] = {RO(HP->cur),    RO(g_req),     RO(g_rep),
+                                     RO(g_rpc.data), RO(g_rpc.cid), RG(U_HEAP, 4096),
+                                     RG(AFS_COMMIT_PL, 256)};
+  i64 more;
+  g_grant = 0;
   if (pva) {
-    u_memcpy(g_req, (const void *)(uintptr_t)pva, 4096);
+    u_memcpy(g_req, P(pva), 4096);
     (void)sys2(SYS_MEM_UNMAP, pva, 1);
   }
-  u64 *m = g_rpc.m;
-  u_memset(m, 0, sizeof g_rpc.m);
-  m[1] = (u64)msg;
-  m[2] = rdx;
-  m[3] = pva != 0;
-  m[4] = sgen;
-  m[5] = rtok;
-  m[6] = (u64)g_store_halted;
-  m[7] = g_sb_seq;
-  m[8] = (u64)g_sp3_nkeys;
-  m[9] = (u64)(uintptr_t)g_req;
-  const struct cap_fs_grant_row *g = 0;
-  for (;;) {
-    i64 act =
-        ufs_rpc_handle_step((u8 *)S, sizeof *S, (u8 *)&g_rpc, sizeof g_rpc, g_req, 4096, g_rep,
-                            4096, (const u8 *)g_sp3_keys, sizeof g_sp3_keys, g_commit_pl, 256);
-    if (act == 0) {
-      if (m[20] == 1u) {
-        reply_err(&g_rpc.req, (u16)m[21], OUTCOME_CLEAN_NONE);
-        if (m[22] && g_v21_mode)
-          (void)sys1(SYS_EXIT, CAP_ERR_DEV_FAULT);
-      } else if (m[20] == 2u) {
-        reply_ok(&g_rpc.req, m[21], (u16)m[22], g_rep, m[18],
-                 m[19] ? fold_desc(&g_rpc.f, g_rpc.req.op) : 0);
-      } else if (m[20] == 3u) {
-        refuse_clean(&g_rpc.req, (u32)m[21]);
-      }
-      return;
-    }
-    if (act == 1) {
-      struct afs_ticket_prov *tp = (struct afs_ticket_prov *)(uintptr_t)(U_HEAP + 1024);
-      m[23] = sys3(SYS_CAP32_OP, CAP32_OP_TICKET_PROV, rtok, U_HEAP + 1024) == 0 &&
-              tp->caller_id == g_rpc.req.src && tp->caller_gen == sgen;
-      if (m[23])
-        g_rpc.req.prov = *tp;
-    } else if (act == 2) {
-      g = grant_for(g_rpc.req.src, m[20]);
-      fold_init(&g_rpc.f, g);
-      m[23] = g ? ((u64)g->op_mask | ((u64)g->sink_mask << 32) | (1ull << 63)) : 0ull;
-    } else if (act == 3) {
-      if (m[20] == 0u)
-        m[23] = (u64)afs_label_ok(g_rpc.req.pl + 20, (i64)m[21]);
-      else if (m[20] == 1u)
-        m[23] = (u64)afs_name_ok(g_rpc.req.pl + 12, (i64)m[21]);
-      else
-        m[23] =
-            (u64)afs_idx_lower((const u8 *)g_sp3_keys, sizeof g_sp3_keys, g_sp3_nkeys, (i64)m[21]);
-    } else if (act == 4) {
-      m[23] = (u64)(i64)obj_check(g_rpc.req.src, g, m[21], (const u8 *)S + m[20], m[22] & 0xffffu,
-                                  m[22] >> 16);
-    } else if (act == 5) {
-      if (m[20] == 0u)
-        eff_policy(m[21], (const u8 *)S + m[22], &m[14], &m[15], &m[16], &m[17]);
-      else if (m[20] == 1u)
-        fold_add(&g_rpc.f, m[21], (const u8 *)S + m[22]);
-      else
-        m[23] = count_visible(g_rpc.req.src, m[21], m[22], &g_rpc.f);
-    } else if (act == 6) {
-      m[23] = (u64)(i64)mutate_ok(&g_rpc.req, g, m[10], m[11], m[12], m[13], m[14], m[15], m[16],
-                                  m[17], m[18], m[19], m[20]);
-    } else if (act == 7) {
-      m[23] = (u64)(i64)blob_read((const u8 *)S + m[20], m[21], g_rep + m[22], (u32)m[19]);
-    } else if (act == 8) {
-      m[23] = (u64)(i64)begin_mutation(&g_rpc.req, (u32)m[20]);
-    } else if (act == 9) {
-      aosb1_leaf_cid(g_rpc.data, (size_t)m[20], g_rpc.cid);
-    } else if (act == 10) {
-      if (m[20] == 0u) {
-        const struct afs_obj *o = &S->objs[m[21]];
-        sp3_advance_root();
-        struct pubop op = {
-            m[22] ? 1 : 2, 2,         3,           g_rpc.data,
-            (u32)m[22],    g_rpc.cid, g_commit_pl, enc_commit(o->meta, o->meta_len, 0)};
-        run_publication(&g_rpc.req, &op, g_rpc.cid, (u32)m[22], o->meta, (u16)m[19], g_rep);
-      } else if (m[20] == 1u) {
-        sp3_advance_root();
-        struct pubop op = {2, 2, 3, 0, 0, 0, g_commit_pl, enc_commit(0, 0, m[21])};
-        run_publication(&g_rpc.req, &op, 0, 0, 0, 0, 0);
-      } else {
-        struct pubop op = {3, 6, 3, 0, 0, 0, g_commit_pl, (u32)m[21]};
-        run_publication(&g_rpc.req, &op, 0, 0, 0, (u16)m[22], m[22] ? g_rep : 0);
-      }
-      return;
-    } else if (act == 11) {
-      if (m[20] == 0u) {
-        m[23] = (u64)sys3(SYS_CAP32_OP, CAP32_OP_SNAPSHOT_SPACE_EPOCH, 2ull, 0ull);
-      } else {
-        u_memcpy((void *)(uintptr_t)(U_HEAP + 2048), g_rpc.req.pl, sizeof(struct cap32_mint_req));
-        m[23] = (u64)sys3(SYS_CAP32_OP, CAP32_OP_MINT, U_HEAP + 2048, 0ull);
-      }
-    }
-  }
+  (void)ucf_rpc_begin(SL(g_rpc.m), SL(g_ufs), msg, (i64)rdx, (i64)pva, (i64)sgen, (i64)rtok,
+                      (i64)(uintptr_t)g_req);
+  do {
+    i64 act = ufs_rpc_handle_step(SL(*S), SL(g_rpc), SL(g_req), SL(g_rep), SL(g_sp3_keys),
+                                  g_commit_pl, 256);
+    more = ucf_rpc_fx(act, SL(g_rpc.m), SL(rg), SL(g_ufs), SL(f), SL(g_rpc.req), SL(*S), SL(g_op));
+    u64 r = rpc_exec(&f, g_rpc.m);
+    if (f.ret)
+      g_rpc.m[f.ret] = r;
+  } while (more);
 }

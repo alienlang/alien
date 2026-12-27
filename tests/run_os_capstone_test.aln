@@ -256,6 +256,22 @@
           (skip name "see test_kabi output above")
           (report nil name (why r)))))))
 
+;; Run the user_cap_files.c leaf suite: MIR, layouts, parity with the replaced C loops, region bounds and mutants.
+(def- check-user-files () -> sym (!io !fs-ro !exec)
+  (let* ((r (sh/exec-timeout 600 nil
+              (list "build/alien-run" "--lib-dir" "lib" "examples/alien_os/unified_x64/test_user_cap_files_leaves.aln") ""))
+         (name "offline: test_user_cap_files_leaves.aln (7000 parity runs, real-FSM story, 6000 bounds cases, 43 leaf + 20 C mutants)")
+         (rc (at r 0))
+         (out (s/trim (at r 1)))
+         (lines (s/split-lines out)))
+    (cond
+      ((and (fx= rc 0) (member "UCF-LEAVES: PASS" lines) (member "[PASS] mutants killed: leaves 43/43, C 20/20" lines))
+       (report t name ""))
+      ((and (fx= rc 77) (member "UCF-LEAVES: PASSED-WITH-SKIPS" lines))
+       (print out)
+       (skip name "see test_user_cap_files_leaves output above"))
+      (t (report nil name (why r))))))
+
 ;; Run offline packer self-test (6 peer policies, AOSH1 pos+neg, SIG-HYBRID-1, NEG-1e) and leaf gate.
 (def- check-offline () -> (list sym) (!io !fs-ro !exec)
   (let* ((r1 (sh/exec-timeout 60 nil
@@ -328,8 +344,9 @@
                  (report (and (fx= (at r11 0) 0)
                               (has-sub (at r11 1) "CAPSTONE-CAPS-DIFF: cases=4173 failed=0")
                               (has-sub (at r11 1) "CAPSTONE-CAPS: PASS x64+a64 MIR hidden zero-UND, leaf mutants=6/6 wrapper mutants=3/3"))
-                         name (if (fx= (at r11 0) 0) "" (why r11))))))
-    (list st1 st2 st3 st4 st5 st6 st7 st8 st9 st10 st11)))
+                         name (if (fx= (at r11 0) 0) "" (why r11)))))
+         (st12 (check-user-files)))
+    (list st1 st2 st3 st4 st5 st6 st7 st8 st9 st10 st11 st12)))
 
 ;; ---- Phase 2: Positive Controls & Cold Reboot Persistence ----
 

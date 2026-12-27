@@ -1,0 +1,784 @@
+;;; examples/alien_os/unified_x64/capstone_fs/user_cap_files_leaves.aln -- Freestanding MIR-verified Typed Alien-S
+;;; policy, state and effect-decode leaves for the ring-3 AlienFS service (user_cap_files*.{c,inc}).
+;;;
+;;; Each storage FSM (ufs_{st,pub,mt,v21_pub,v21_ops,rpc}_step) yields an action number plus words in its m[]. The
+;;; ucf_*_fx leaf of that FSM turns them into one checked effect record (struct ufs_fx) that the C executor runs
+;;; verbatim. What a record guarantees:
+;;;   - Every buffer address and length pair lies inside one row of the caller's region table (struct ufs_rg). A row
+;;;     with a null base is refused, even for an empty range. Pointers that arrive in a pubop, a CID list or a blob
+;;;     list are checked against the row that must own them.
+;;;   - Keystore lengths fit the keystore buffer, and a checkpoint length fits the checkpoint buffer.
+;;;   - Only operands that the action uses are checked, because an FSM leaves old words in the others.
+;;;   - A failed check or an unknown action becomes FX_FAULT, which latches the store fence and exits. A faulted
+;;;     decode does not change the service state (struct ufs_regs).
+;;; Not checked here: the source pointer of an empty blob, which is never read; the page address of FX_PAGE and
+;;; FX_REJECT, which the kernel returned from receive; the wanted length of FX_BLOB, which the blob-read FSM compares
+;;; with the checked capacity; and buffers that the C executor names itself (G_CKPT, the IPC scratch pages, enc_commit).
+;;;
+;;; Compiled standalone with:
+;;;   ./build/alien --target x86-64-none --alien-s -Os --verify-ir --file <this> --out-obj <o>
+;;; Zero undefined symbols, zero external calls, zero SIMD/x87, zero GC. Opcodes are FX_* in kabi_files.aln.
+
+;; One decoded effect: opcode, m[] slot that receives the result (0 = none), arguments, sticky fault, literal scratch.
+(struct-layout UcfFx
+  (op u64) (ret u64)
+  (a0 u64) (a1 u64) (a2 u64) (a3 u64) (a4 u64) (a5 u64) (a6 u64) (a7 u64) (a8 u64) (a9 u64) (a10 u64)
+  (fault u64)
+  (lit u64) (lit1 u64) (lit2 u64))
+
+;; One caller-owned memory region (absolute base, byte length).
+(struct-layout UcfRg
+  (base u64)
+  (len u64))
+
+;; Service-wide scalar state; x64_ufiles.o reaches the fields through linker symbols derived from kabi_files.aln.
+(struct-layout UcfRegs
+  (sb_seq u64) (durable_seq u64) (ckpt_seq u64) (log_start u64)
+  (ring_cap u64) (ring_head u64) (ring_tail u64) (blk_gen u64) (sp3_nkeys u64)
+  (sb_flags u32) (erase_blk u32) (key_epoch u32) (max_rec_payload u32) (prog_unit u32) (cache_blk u32)
+  (pend_head u32) (pend_n u32) (store_halted u32) (v1_saw_aosk u32) (v21_mode u32) (res u32)
+  (sb_next u64)
+  (store_uuid u64) (uuid_hi u64))
+
+;; Space descriptor (struct afs_space).
+(struct-layout UcfSpace
+  (present u8) (name_len u8) (min_cls u8) (sync_en u8) (root_meta u8) (root_max_cls u8) (remint u8) (res0 u8)
+  (root_ops u16) (root_types u16) (root_sinks u16) (max_snaps u16)
+  (chunk u32) (max_objs u32) (max_ckpt u32) (pad0 u32)
+  (owner u64) (gen u64) (soq u64) (next_oid u64) (obj_epoch u64) (max_bytes u64) (max_snap_bytes u64)
+  (name u64) (name1 u64) (name2 u64) (name3 u64) (name4 u64) (name5 u64) (name6 u64) (name7 u64)
+  (prev_root u64) (prev_root1 u64) (prev_root2 u64) (prev_root3 u64)
+  (root u64) (root1 u64) (root2 u64) (root3 u64))
+
+;; Head of struct afs_core: four Space descriptors, then the object table.
+(struct-layout UcfCoreHead
+  (sp UcfSpace) (sp1 UcfSpace) (sp2 UcfSpace) (sp3 UcfSpace)
+  (objs u64))
+
+;; Object slot head (struct afs_obj, stride 376 B); meta starts the 360 B metadata.
+(struct-layout UcfObj
+  (used u8) (sid u8) (meta_len u16) (res u32) (oid u64)
+  (meta u64))
+
+;; Publication request (struct pubop).
+(struct-layout UcfPubop
+  (kind u8) (rtype u8) (pad0 u16) (pad1 u32)
+  (sid u64)
+  (blob u64) (blob_len u32) (pad2 u32)
+  (blob_cid u64)
+  (meta_pl u64) (meta_len u32) (pad3 u32))
+
+;; Kernel-authenticated ticket provenance (struct afs_ticket_prov).
+(struct-layout UcfProv
+  (caller_id u32) (space_id u32) (caller_gen u64)
+  (dom_hwm u64) (dom_fhwm u64) (dom_sinks_ceil u64)
+  (space_epoch u64) (store_gen u64) (grant_ver u64))
+
+;; Decoded client request (struct req).
+(struct-layout UcfReq
+  (op u16) (plen u16) (src u32) (op_id u64) (rtok u64) (pl u64)
+  (prov UcfProv))
+
+;; Visibility fold (struct fold).
+(struct-layout UcfFold
+  (cls u64) (fgn u64) (sinks u64))
+
+;; Signed Space grant row (struct cap_fs_grant_row).
+(struct-layout UcfGrant
+  (dom_id u32) (space_id u32) (cap_kind u8) (op_mask u8) (type_mask u16)
+  (sink_mask u8) (meta_mask u8) (max_cls u8) (flags u8))
+
+;; ---- Effect record and region checks ----
+
+;; Clear the whole effect record; returns 0.
+(def- ucf_fx_clear ((fx (slice u8 mut))) -> i64
+  (slice-memset! fx 0 0 (sizeof UcfFx))
+  (return 0))
+
+;; Latch a sticky fault: ucf_fx_set turns the record into FX_FAULT.
+(def- ucf_fault ((fx (slice u8 mut))) -> i64
+  (field-put! UcfFx fault fx 0 1)
+  (return 0))
+
+;; Absolute address of n bytes at offset off of region id, or a latched fault. An empty range needs a base too.
+(def- ucf_at ((fx (slice u8 mut)) (rg (slice u8)) (id i64) (off i64) (n i64)) -> i64
+  (if (or (< id 0) (>= id (sar (len rg) 4))) (return (call-leaf ucf_fault fx)))
+  (let* ((ro i64 (shl id 4))
+         (base i64 (field-get UcfRg base rg ro))
+         (rlen i64 (field-get UcfRg len rg ro)))
+    (if (or (= base 0) (< off 0) (< n 0) (> off rlen) (> n (- rlen off))) (return (call-leaf ucf_fault fx)))
+    (return (+ base off))))
+
+;; Pointer p when its n bytes lie inside region id, or a latched fault.
+(def- ucf_in ((fx (slice u8 mut)) (rg (slice u8)) (id i64) (p i64) (n i64)) -> i64
+  (if (or (< id 0) (>= id (sar (len rg) 4))) (return (call-leaf ucf_fault fx)))
+  (return (call-leaf ucf_at fx rg id (- p (field-get UcfRg base rg (shl id 4))) n)))
+
+;; Fill opcode, result slot, a0 and a1, or FX_FAULT after a failed check; returns 1, or 0 to stop.
+(def- ucf_fx_set ((fx (slice u8 mut)) (op i64) (ret i64) (a0 i64) (a1 i64)) -> i64
+  (if (< (len fx) (sizeof UcfFx)) (return 0))
+  (if (!= (field-get UcfFx fault fx 0) 0)
+    (progn
+      (field-put! UcfFx op fx 0 1)
+      (field-put! UcfFx ret fx 0 0)
+      (return 0)))
+  (field-put! UcfFx op fx 0 op)
+  (field-put! UcfFx ret fx 0 ret)
+  (field-put! UcfFx a0 fx 0 a0)
+  (field-put! UcfFx a1 fx 0 a1)
+  (return 1))
+
+;; Fill arguments a2..a5 ahead of ucf_fx_set (which leaves the cleared rest at 0); returns 0.
+(def- ucf_fx_more ((fx (slice u8 mut)) (a2 i64) (a3 i64) (a4 i64) (a5 i64)) -> i64
+  (if (< (len fx) (sizeof UcfFx)) (return 0))
+  (field-put! UcfFx a5 fx 0 a5)
+  (field-put! UcfFx a2 fx 0 a2)
+  (field-put! UcfFx a3 fx 0 a3)
+  (field-put! UcfFx a4 fx 0 a4)
+  (return 0))
+
+;; Emit FX_FAULT for an action or operand no FSM may produce; returns 0.
+(def- ucf_bad ((fx (slice u8 mut))) -> i64
+  (call-leaf ucf_fault fx)
+  (return (call-leaf ucf_fx_set fx 1 0 0 0)))
+
+;; Terminal effect of a finished FSM run: FX_HALT when the FSM asked for the store fence, else FX_NOP; returns 0.
+(def- ucf_stop ((fx (slice u8 mut)) (halt i64)) -> i64
+  (call-leaf ucf_fx_set fx (if (!= halt 0) 2 0) 0 0 0)
+  (return 0))
+
+;; Place a hash domain tag in fx.lit (kind 0: "AOSE1\x03", 1: "AOSK-GEN1-EMPTY-V1"); returns its length.
+(def- ucf_lit ((fx (slice u8 mut)) (kind i64)) -> i64
+  (if (< (len fx) (sizeof UcfFx)) (return 0))
+  (if (= kind 0)
+    (progn
+      (slice-memcpy! fx (offsetof UcfFx lit) (bytes "AOSE1") 0 5)
+      (put! fx (+ (offsetof UcfFx lit) 5) 3)
+      (return 6)))
+  (slice-memcpy! fx (offsetof UcfFx lit) (bytes "AOSK-GEN1-EMPTY-V1") 0 18)
+  (return 18))
+
+;; Byte offset of field `foff` of Space sid in struct afs_core, or -1 for an unknown Space (every region rejects it).
+(def- ucf_sp_off ((sid i64) (foff i64)) -> i64
+  (return (if (u< sid 4) (+ (* sid (sizeof UcfSpace)) foff) -1)))
+
+;; ---- Service state transfer ----
+
+;; Load the committed superblock sequence, durable sequence and checkpoint sequence into m[at..at+3).
+(def- ucf_seq_out ((regs (slice u8)) (m (slice u8 mut)) (at0 i64)) -> i64
+  (put-u64! m at0 (field-get UcfRegs sb_seq regs 0))
+  (put-u64! m (+ at0 8) (field-get UcfRegs durable_seq regs 0))
+  (put-u64! m (+ at0 16) (field-get UcfRegs ckpt_seq regs 0))
+  (return 1))
+
+;; Commit m[at..at+3) as the superblock, durable and checkpoint sequences.
+(def- ucf_seq_in ((regs (slice u8 mut)) (m (slice u8)) (at0 i64)) -> i64
+  (if (< (len regs) (sizeof UcfRegs)) (return 0))
+  (field-put! UcfRegs sb_seq regs 0 (load-u64 m at0))
+  (field-put! UcfRegs durable_seq regs 0 (load-u64 m (+ at0 8)))
+  (field-put! UcfRegs ckpt_seq regs 0 (load-u64 m (+ at0 16)))
+  (return 1))
+
+;; Start a ufs_st_step run: mode, four arguments, read-cache tag, pending-queue cursor and block-driver generation.
+(def ucf_st_begin ((m (slice u8 mut)) (regs (slice u8)) (mode i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64)) -> i64
+  (if (or (slice-null? m) (< (len m) 192) (slice-null? regs) (< (len regs) (sizeof UcfRegs))) (return 0))
+  (slice-memset! m 0 0 192)
+  (put-u64! m 8 mode)
+  (put-u64! m 16 a0)
+  (put-u64! m 24 a1)
+  (put-u64! m 32 a2)
+  (put-u64! m 40 a3)
+  (put-u64! m 48 (field-get UcfRegs cache_blk regs 0))
+  (put-u64! m 56 (field-get UcfRegs pend_head regs 0))
+  (put-u64! m 64 (field-get UcfRegs pend_n regs 0))
+  (put-u64! m 72 (field-get UcfRegs blk_gen regs 0))
+  (return 1))
+
+;; Start a ufs_mt_step run over a cleared context: mode, Space and record offset.
+(def ucf_mt_begin ((ctx (slice u8 mut)) (mode i64) (sid i64) (rec_off i64)) -> i64
+  (if (or (slice-null? ctx) (< (len ctx) 160)) (return 0))
+  (slice-memset! ctx 0 0 (len ctx))
+  (put-u64! ctx 8 mode)
+  (put-u64! ctx 16 sid)
+  (put-u64! ctx 24 rec_off)
+  (return 1))
+
+;; Start a ufs_pub_step run: store geometry and cursors, then the pubop words, or a0 and a1 for a null op.
+(def ucf_pub_begin ((m (slice u8 mut)) (uuid (slice u8 mut)) (regs (slice u8)) (op (slice u8))
+                    (mode i64) (a0 i64) (a1 i64)) -> i64
+  (if (or (slice-null? m) (< (len m) 336) (slice-null? uuid) (< (len uuid) 16)
+          (slice-null? regs) (< (len regs) (sizeof UcfRegs))
+          (and (not (slice-null? op)) (< (len op) (sizeof UcfPubop))))
+    (return 0))
+  (slice-memset! m 0 0 336)
+  (put-u64! m 8 mode)
+  (call-leaf ucf_seq_out regs m 16)
+  (put-u64! m 40 (field-get UcfRegs log_start regs 0))
+  (put-u64! m 48 (field-get UcfRegs ring_cap regs 0))
+  (put-u64! m 56 (field-get UcfRegs ring_head regs 0))
+  (put-u64! m 64 (field-get UcfRegs ring_tail regs 0))
+  (put-u64! m 72 (field-get UcfRegs sb_flags regs 0))
+  (put-u64! m 80 (field-get UcfRegs erase_blk regs 0))
+  (put-u64! m 88 (field-get UcfRegs key_epoch regs 0))
+  (put-u64! m 96 (field-get UcfRegs max_rec_payload regs 0))
+  (put-u64! m 104 (field-get UcfRegs prog_unit regs 0))
+  (put-u64! m 112 (load-u32 regs (offsetof UcfRegs sb_next)))
+  (put-u64! m 120 (load-u32 regs (+ (offsetof UcfRegs sb_next) 4)))
+  (slice-memcpy! uuid 0 regs (offsetof UcfRegs store_uuid) 16)
+  (if (slice-null? op)
+    (progn (put-u64! m 128 a0) (put-u64! m 136 a1))
+    (progn
+      (put-u64! m 128 (bit-or (field-get UcfPubop kind op 0) (shl (field-get UcfPubop rtype op 0) 8)))
+      (put-u64! m 136 (field-get UcfPubop sid op 0))
+      (put-u64! m 144 (field-get UcfPubop blob_len op 0))
+      (put-u64! m 152 (field-get UcfPubop meta_len op 0))))
+  (return 1))
+
+;; Start a ufs_v21_pub_step run: reachable blobs, checkpoint length, new-blob count and the committed sequences.
+(def ucf_v21p_begin ((m (slice u8 mut)) (regs (slice u8)) (n_reach i64) (ckpt_len i64) (n_new i64)) -> i64
+  (if (or (slice-null? m) (< (len m) 128) (slice-null? regs) (< (len regs) (sizeof UcfRegs))) (return 0))
+  (put-u64! m 8 n_reach)
+  (put-u64! m 16 ckpt_len)
+  (put-u64! m 24 n_new)
+  (put-u64! m 32 (field-get UcfRegs sb_seq regs 0))
+  (put-u64! m 40 (field-get UcfRegs durable_seq regs 0))
+  (return 1))
+
+;; Start a ufs_v21_ops_step run: mode, committed sequences and two arguments.
+(def ucf_ops_begin ((m (slice u8 mut)) (regs (slice u8)) (mode i64) (a0 i64) (a1 i64)) -> i64
+  (if (or (slice-null? m) (< (len m) 192) (slice-null? regs) (< (len regs) (sizeof UcfRegs))) (return 0))
+  (put-u64! m 8 mode)
+  (call-leaf ucf_seq_out regs m 16)
+  (put-u64! m 40 a0)
+  (put-u64! m 48 a1)
+  (return 1))
+
+;; Start a ufs_rpc_handle_step run from the received IPC words and the request page address.
+(def ucf_rpc_begin ((m (slice u8 mut)) (regs (slice u8)) (msg i64) (rdx i64) (pva i64) (sgen i64)
+                    (rtok i64) (req_pg i64)) -> i64
+  (if (or (slice-null? m) (< (len m) 256) (slice-null? regs) (< (len regs) (sizeof UcfRegs))) (return 0))
+  (slice-memset! m 0 0 256)
+  (put-u64! m 8 msg)
+  (put-u64! m 16 rdx)
+  (put-u64! m 24 (if (!= pva 0) 1 0))
+  (put-u64! m 32 sgen)
+  (put-u64! m 40 rtok)
+  (put-u64! m 48 (field-get UcfRegs store_halted regs 0))
+  (put-u64! m 56 (field-get UcfRegs sb_seq regs 0))
+  (put-u64! m 64 (field-get UcfRegs sp3_nkeys regs 0))
+  (put-u64! m 72 req_pg)
+  (return 1))
+
+;; ---- Store transport, hashing and block IPC (ufs_st_step) ----
+
+;; Raw block-driver request word: opcode, raw-4K flag and the absolute 30-bit LBA of Region-3 block rel.
+(def- ucf_blk_msg ((op i64) (rel i64)) -> i64
+  (return (bit-or (bit-or op 0x10000) (shl (bit-and (+ rel 1026) 0x3fffffff) 32))))
+
+;; Decode ufs_st_step actions 3 (block send) and 4 (receive, page intake, page drop, refusal of a full queue).
+(def- ucf_st_ipc ((act i64) (m (slice u8)) (rg (slice u8)) (fx (slice u8 mut))) -> i64
+  (if (or (< (len m) 192) (< (len fx) (sizeof UcfFx))) (return 0))
+  (let ((a0 i64 (load-u64 m 160))
+        (a1 i64 (load-u64 m 168))
+        (pva i64 (load-u64 m 104)))
+    (if (= act 3)
+      (cond
+        ((= a0 0) (return (call-leaf ucf_fx_set fx 11 23 (call-leaf ucf_blk_msg 0x0400 a1) 0)))
+        ((= a0 1)
+         (let ((src i64 (call-leaf ucf_at fx rg (if (!= (load-u64 m 176) 0) 4 3) 0 4096)))
+           (return (call-leaf ucf_fx_set fx 11 23 (call-leaf ucf_blk_msg 0x0401 a1) src))))
+        (else (return (call-leaf ucf_fx_set fx 11 23 0x0402 0)))))
+    (cond
+      ((= a0 0) (return (call-leaf ucf_fx_set fx 12 0 11 0)))
+      ((= a0 1)
+       (let ((dst i64 (call-leaf ucf_at fx rg (cond ((= a1 0) 2) ((= a1 1) 4) (else 5)) 0 4096)))
+         (return (call-leaf ucf_fx_set fx 13 0 dst pva))))
+      ((= a0 2) (return (call-leaf ucf_fx_set fx 13 0 0 pva)))
+      (else
+       (call-leaf ucf_fx_more fx 7 0 0 pva)
+       (return (call-leaf ucf_fx_set fx 15 0 (load-u64 m 120) (bit-and (load-u64 m 88) 0xffff)))))))
+
+;; Decode one ufs_st_step action. Regions: 0 st_ctx, 1 hash slot, 2 out, 3 in, 4 readback, 5 read cache, 6 fx.lit.
+(def ucf_st_fx ((act i64) (m (slice u8)) (rg (slice u8)) (regs (slice u8 mut)) (fx (slice u8 mut))) -> i64
+  (if (or (slice-null? fx) (< (len fx) (sizeof UcfFx))) (return 0))
+  (call-leaf ucf_fx_clear fx)
+  (if (or (slice-null? m) (< (len m) 192) (slice-null? rg) (< (len rg) 112)
+          (slice-null? regs) (< (len regs) (sizeof UcfRegs)))
+    (return (call-leaf ucf_bad fx)))
+  (let ((a0 i64 (load-u64 m 160))
+        (a1 i64 (load-u64 m 168)))
+    (cond
+      ((= act 0)
+       (field-put! UcfRegs cache_blk regs 0 (bit-and (load-u64 m 48) 0xffffffff))
+       (field-put! UcfRegs pend_n regs 0 (bit-and (load-u64 m 64) 0xffffffff))
+       (return (call-leaf ucf_stop fx 0)))
+      ((= act 1)
+       (let* ((n i64 (if (!= a0 0) (load-u64 m 176) (call-leaf ucf_lit fx 0)))
+              (src i64 (if (!= a0 0) (call-leaf ucf_at fx rg 0 a1 n) (call-leaf ucf_at fx rg 6 0 n)))
+              (dst i64 (call-leaf ucf_at fx rg 1 0 32)))
+         (call-leaf ucf_fx_more fx n 0 0 0)
+         (return (call-leaf ucf_fx_set fx 5 0 dst src))))
+      ((= act 2)
+       (let* ((src i64 (call-leaf ucf_at fx rg 2 0 a0))
+              (dst i64 (call-leaf ucf_at fx rg 1 0 32)))
+         (call-leaf ucf_fx_more fx a0 0 0 0)
+         (return (call-leaf ucf_fx_set fx 6 0 dst src))))
+      ((or (= act 3) (= act 4)) (return (call-leaf ucf_st_ipc act m rg fx)))
+      ((= act 5)
+       (cond
+         ((= a0 0) (return (call-leaf ucf_fx_set fx 3 23 13 0)))
+         ((= a0 1) (return (call-leaf ucf_fx_set fx 3 0 14 0)))
+         (else (return (call-leaf ucf_fx_set fx 2 0 0 0)))))
+      (else (return (call-leaf ucf_bad fx))))))
+
+;; ---- Mount and replay (ufs_mt_step) ----
+
+;; Decode one ufs_mt_step action. Regions: 0 block, 1 in, 2 digest 0, 3 digest 1, 4 snapshot roots, 5 afs_core.
+(def ucf_mt_fx ((act i64) (m (slice u8)) (rg (slice u8)) (regs (slice u8 mut)) (fx (slice u8 mut))) -> i64
+  (if (or (slice-null? fx) (< (len fx) (sizeof UcfFx))) (return 0))
+  (call-leaf ucf_fx_clear fx)
+  (if (or (slice-null? m) (< (len m) 160) (slice-null? rg) (< (len rg) 96)
+          (slice-null? regs) (< (len regs) (sizeof UcfRegs)))
+    (return (call-leaf ucf_bad fx)))
+  (let ((a0 i64 (load-u64 m 128))
+        (a1 i64 (load-u64 m 136))
+        (a2 i64 (load-u64 m 144)))
+    (cond
+      ((= act 0)
+       (if (!= (bit-and a2 1) 0) (field-put! UcfRegs v1_saw_aosk regs 0 1))
+       (if (!= (bit-and a2 2) 0)
+         (field-put! UcfRegs sb_next regs 0
+                     (bit-or (bit-and (load-u64 m 96) 0xffffffff) (shl (load-u64 m 104) 32))))
+       (return (call-leaf ucf_stop fx 0)))
+      ((= act 1)
+       (return (call-leaf ucf_fx_set fx 8 19 a0 (call-leaf ucf_at fx rg 0 0 4096))))
+      ((= act 2)
+       (let* ((src i64 (call-leaf ucf_at fx rg 1 a0 a1))
+              (dst i64 (call-leaf ucf_at fx rg 2 0 32)))
+         (call-leaf ucf_fx_more fx a1 0 0 0)
+         (return (call-leaf ucf_fx_set fx 6 0 dst src))))
+      ((= act 3)
+       (if (= a0 0)
+         (return (call-leaf ucf_fx_set fx 23 0 a1 (call-leaf ucf_at fx rg 2 0 32))))
+       (if (u>= a1 4) (return (call-leaf ucf_bad fx)))
+       (return (call-leaf ucf_fx_set fx 24 0 a1 (call-leaf ucf_at fx rg 4 (shl a1 5) 32))))
+      ((= act 4)
+       (let ((dst i64 (if (and (= a0 0) (= a2 0))
+                        (call-leaf ucf_at fx rg 5 (call-leaf ucf_sp_off a1 (offsetof UcfSpace root)) 32)
+                        (call-leaf ucf_at fx rg 3 0 32))))
+         (if (= a0 0) (return (call-leaf ucf_fx_set fx 26 0 a1 dst)))
+         (let* ((prev i64 (if (!= (load-u64 m 152) 0)
+                              (call-leaf ucf_at fx rg 5 (call-leaf ucf_sp_off a1 (offsetof UcfSpace prev_root)) 32)
+                              (call-leaf ucf_at fx rg 1 8 32)))
+                (ents i64 (call-leaf ucf_at fx rg 2 0 32)))
+           (call-leaf ucf_fx_more fx prev ents dst 0)
+           (return (call-leaf ucf_fx_set fx 25 0 a1 a2)))))
+      (else (return (call-leaf ucf_bad fx))))))
+
+;; ---- V1 publication and compaction (ufs_pub_step) ----
+
+;; Decode action 10: stage the pubop's blob CID and bytes (a0 = 0) or its metadata payload into the frame buffer.
+(def- ucf_pub_stage ((a0 i64) (op (slice u8)) (rg (slice u8)) (fx (slice u8 mut))) -> i64
+  (if (< (len fx) (sizeof UcfFx)) (return 0))
+  (if (slice-null? op) (return (call-leaf ucf_bad fx)))
+  (if (!= a0 0)
+    (let* ((n i64 (field-get UcfPubop meta_len op 0))
+           (dst i64 (call-leaf ucf_at fx rg 3 28 n))
+           (src i64 (call-leaf ucf_in fx rg 5 (field-get UcfPubop meta_pl op 0) n)))
+      (field-put! UcfFx a6 fx 0 1)
+      (call-leaf ucf_fx_more fx n 0 0 0)
+      (return (call-leaf ucf_fx_set fx 4 40 dst src))))
+  (let* ((cid i64 (field-get UcfPubop blob_cid op 0))
+         (blob i64 (field-get UcfPubop blob op 0))
+         (n i64 (field-get UcfPubop blob_len op 0)))
+    (if (or (= cid 0) (and (!= n 0) (= blob 0)))
+      (return (call-leaf ucf_fx_set fx 0 40 0 0)))
+    (call-leaf ucf_in fx rg 6 cid 32)
+    (if (!= n 0) (call-leaf ucf_in fx rg 6 blob n))
+    (let* ((d0 i64 (call-leaf ucf_at fx rg 3 28 32))
+           (d1 i64 (call-leaf ucf_at fx rg 3 65 n)))
+      (field-put! UcfFx a6 fx 0 1)
+      (call-leaf ucf_fx_more fx 32 d1 blob n)
+      (return (call-leaf ucf_fx_set fx 4 40 d0 cid)))))
+
+;; Decode action 6: seal a PAD frame (a0 != 0) or a sequenced data frame.
+(def- ucf_pub_seal ((m (slice u8)) (a0 i64) (n i64) (w i64) (rg (slice u8)) (fx (slice u8 mut))) -> i64
+  (call-leaf ucf_fx_more fx (bit-and w 0xff) (bit-and (shr w 8) 0xff) (if (!= a0 0) 0 (load-u64 m 168)) (shr w 16))
+  (return (call-leaf ucf_fx_set fx 16 40 (call-leaf ucf_at fx rg (if (!= a0 0) 4 3) 0 n) n)))
+
+;; Decode one ufs_pub_step action. Regions: 0 block, 1 mirror block, 2 pad sizes, 3 frame, 4 pad frame, 5 commit
+;; payload page, 6 rpc_ctx (owns a pubop's blob and CID), 7 afs_core (owns every live CID).
+(def ucf_pub_fx ((act i64) (m (slice u8)) (rg (slice u8)) (regs (slice u8 mut)) (fx (slice u8 mut))
+                 (op (slice u8)) (cids (slice u8))) -> i64
+  (if (or (slice-null? fx) (< (len fx) (sizeof UcfFx))) (return 0))
+  (call-leaf ucf_fx_clear fx)
+  (if (or (slice-null? m) (< (len m) 336) (slice-null? rg) (< (len rg) 128)
+          (slice-null? regs) (< (len regs) (sizeof UcfRegs)) (slice-null? cids) (< (len cids) 4096)
+          (and (not (slice-null? op)) (< (len op) (sizeof UcfPubop))))
+    (return (call-leaf ucf_bad fx)))
+  (let ((a0 i64 (load-u64 m 296))
+        (a1 i64 (load-u64 m 304))
+        (a2 i64 (load-u64 m 312)))
+    (cond
+      ((= act 0)
+       (if (!= (bit-and a2 1) 0)
+         (progn
+           (call-leaf ucf_seq_in regs m 16)
+           (field-put! UcfRegs ring_head regs 0 (load-u64 m 56))
+           (field-put! UcfRegs ring_tail regs 0 (load-u64 m 64))
+           (field-put! UcfRegs sb_next regs 0
+                       (bit-or (bit-and (load-u64 m 112) 0xffffffff) (shl (load-u64 m 120) 32)))))
+       (return (call-leaf ucf_stop fx (bit-and a2 2))))
+      ((= act 1) (return (call-leaf ucf_fx_set fx 8 40 a0 (call-leaf ucf_at fx rg 0 0 4096))))
+      ((= act 2)
+       (return (call-leaf ucf_fx_set fx 10 40 a0 (call-leaf ucf_at fx rg (if (!= a1 0) 0 1) 0 4096))))
+      ((= act 3)
+       (call-leaf ucf_fx_more fx a2 0 0 0)
+       (return (call-leaf ucf_fx_set fx 20 40 a0 a1)))
+      ((= act 4)
+       (call-leaf ucf_fx_more fx (call-leaf ucf_at fx rg 2 0 256) 256 0 0)
+       (return (call-leaf ucf_fx_set fx 18 40 a0 a1)))
+      ((= act 5)
+       (call-leaf ucf_fx_more fx 4096 a2 (call-leaf ucf_at fx rg 2 0 256) 256)
+       (return (call-leaf ucf_fx_set fx 19 40 a0 a1)))
+      ((= act 6) (return (call-leaf ucf_pub_seal m a0 a1 a2 rg fx)))
+      ((= act 7)
+       (let ((cid i64 (if (u< a0 512) (load-u64 cids (shl a0 3)) 0)))
+         (call-leaf ucf_in fx rg 7 cid 32)
+         (call-leaf ucf_fx_more fx (call-leaf ucf_at fx rg 3 65 4096) 4096 0 0)
+         (return (call-leaf ucf_fx_set fx 30 40 cid a1))))
+      ((= act 8) (return (call-leaf ucf_fx_set fx 28 40 0 0)))
+      ((= act 9)
+       (call-leaf ucf_fx_more fx 0x10e a1 0 0)
+       (return (call-leaf ucf_fx_set fx 3 40 20 a0)))
+      ((= act 10) (return (call-leaf ucf_pub_stage a0 op rg fx)))
+      (else (return (call-leaf ucf_bad fx))))))
+
+;; ---- V2.1 copy-on-write publication (ufs_v21_pub_step) ----
+
+;; Decode one ufs_v21_pub_step action; terminal actions leave the wire error in m[13]. data and lens list the new
+;; blobs. Regions: 0 keystore buffer, 1 pad sizes, 2 superblock root digest, 3 rpc_ctx and 4 seed (new blob bytes).
+(def ucf_v21p_fx ((act i64) (m (slice u8 mut)) (rg (slice u8)) (regs (slice u8 mut)) (fx (slice u8 mut))
+                  (data (slice u8)) (lens (slice u8))) -> i64
+  (if (or (slice-null? fx) (< (len fx) (sizeof UcfFx))) (return 0))
+  (call-leaf ucf_fx_clear fx)
+  (if (or (slice-null? m) (< (len m) 128) (slice-null? rg) (< (len rg) 80)
+          (slice-null? regs) (< (len regs) (sizeof UcfRegs)) (< (len data) 16) (< (len lens) 8))
+    (return (call-leaf ucf_bad fx)))
+  (let ((a0 i64 (load-u64 m 104))
+        (a1 i64 (load-u64 m 112)))
+    (cond
+      ((= act 0)
+       (call-leaf ucf_seq_in regs m 32)
+       (put-u64! m 104 0)
+       (return (call-leaf ucf_stop fx 0)))
+      ((= act 1) (return (call-leaf ucf_stop fx 0)))
+      ((= act 2)
+       (call-leaf ucf_at fx rg 0 0 a1)
+       (call-leaf ucf_fx_more fx 1 0 0 0)
+       (return (call-leaf ucf_fx_set fx 21 15 a0 a1)))
+      ((= act 3)
+       (if (or (u> a0 1) (slice-null? data) (slice-null? lens)) (return (call-leaf ucf_bad fx)))
+       (let* ((n i64 (load-u32 lens (shl a0 2)))
+              (src i64 (load-u64 data (shl a0 3)))
+              (own i64 (if (u< (- src (field-get UcfRg base rg 48)) (field-get UcfRg len rg 48)) 3 4))
+              (dst i64 (call-leaf ucf_at fx rg 0 a1 n)))
+         (if (!= n 0) (call-leaf ucf_in fx rg own src n))
+         (call-leaf ucf_fx_more fx n (if (> n 3963) 1 0) 0 0)
+         (return (call-leaf ucf_fx_set fx 7 15 dst src))))
+      ((= act 4)
+       (let* ((n i64 (bit-and (shr a0 16) 0xffffffff))
+              (rt i64 (bit-and a1 0xff))
+              (fr i64 (call-leaf ucf_at fx rg 0 (bit-and a0 0xffff) n)))
+         (call-leaf ucf_fx_more fx rt (bit-and (shr a1 8) 0xff) (if (!= rt 0) (load-u64 m 40) 0) 0)
+         (return (call-leaf ucf_fx_set fx 16 15 fr n))))
+      ((= act 5)
+       (let* ((kb i64 (call-leaf ucf_at fx rg 0 0 4096))
+              (root i64 (call-leaf ucf_at fx rg 2 0 32)))
+         (call-leaf ucf_fx_more fx 1 root 0 0)
+         (return (call-leaf ucf_fx_set fx 9 15 a0 kb))))
+      ((= act 6)
+       (put-u64! m 104 24)
+       (call-leaf ucf_fx_set fx (if (!= a0 0) 22 2) 0 0 0)
+       (return 0))
+      ((= act 7)
+       (call-leaf ucf_fx_more fx (call-leaf ucf_at fx rg 1 0 64) 64 0 0)
+       (return (call-leaf ucf_fx_set fx 18 15 a0 4032)))
+      ((= act 8) (return (call-leaf ucf_fx_set fx 9 15 a0 (call-leaf ucf_at fx rg 0 0 4096))))
+      (else (return (call-leaf ucf_bad fx))))))
+
+;; ---- V2.1 blob read, keystore attach and mount (ufs_v21_ops_step) ----
+
+;; Decode actions 1..7: block reads, keystore calls (reconcile resets the store geometry), frame checks and digests.
+(def- ucf_ops_io ((act i64) (m (slice u8)) (rg (slice u8)) (regs (slice u8 mut)) (fx (slice u8 mut))) -> i64
+  (if (or (< (len m) 192) (< (len fx) (sizeof UcfFx)) (< (len regs) (sizeof UcfRegs))) (return 0))
+  (let ((a0 i64 (load-u64 m 160))
+        (a1 i64 (load-u64 m 168))
+        (a2 i64 (load-u64 m 176)))
+    (cond
+      ((= act 1)
+       (let ((dst i64 (if (!= a1 0) (call-leaf ucf_at fx rg 1 a2 4096) (call-leaf ucf_at fx rg 0 0 4096))))
+         (return (call-leaf ucf_fx_set fx 8 23 a0 dst))))
+      ((= act 2)
+       (call-leaf ucf_at fx rg 2 0 a1)
+       (if (= (call-leaf ucf_fx_set fx 21 23 a0 a1) 0) (return 0))
+       (if (= a0 5)
+         (progn
+           (field-put! UcfRegs cache_blk regs 0 0xffffffff)
+           (field-put! UcfRegs max_rec_payload regs 0 16384)
+           (field-put! UcfRegs erase_blk regs 0 4096)
+           (field-put! UcfRegs prog_unit regs 0 512)
+           (field-put! UcfRegs key_epoch regs 0 1)))
+       (return 1))
+      ((= act 3)
+       (if (u> a0 4064) (return (call-leaf ucf_bad fx)))
+       (call-leaf ucf_fx_more fx (field-get UcfRegs max_rec_payload regs 0) 0 0 0)
+       (return (call-leaf ucf_fx_set fx 17 23 (call-leaf ucf_at fx rg 2 (+ 32 a0) a1) a1)))
+      ((= act 4)
+       (let ((src i64 (if (!= a0 0) (call-leaf ucf_at fx rg 1 0 a1) (call-leaf ucf_at fx rg 2 60 a1))))
+         (return (call-leaf ucf_fx_set fx 27 23 src a1))))
+      ((= act 5)
+       (call-leaf ucf_fx_more fx a0 1 0 0)
+       (return (call-leaf ucf_fx_set fx 7 23 0 (call-leaf ucf_at fx rg 2 48 a0))))
+      ((= act 6)
+       (if (u> a1 4096) (return (call-leaf ucf_bad fx)))
+       (let* ((src i64 (cond ((= a0 0) (call-leaf ucf_at fx rg 3 0 a2))
+                             ((= a0 1) (call-leaf ucf_at fx rg 2 (+ 32 a1) a2))
+                             (else (call-leaf ucf_at fx rg 4 a1 a2))))
+              (dst i64 (call-leaf ucf_at fx rg 5 32 32)))
+         (call-leaf ucf_fx_more fx a2 0 0 0)
+         (return (call-leaf ucf_fx_set fx 6 0 dst src))))
+      (else
+       (let* ((n i64 (if (!= a0 0) 4096 (call-leaf ucf_lit fx 1)))
+              (src i64 (if (!= a0 0) (call-leaf ucf_at fx rg 1 a1 n) (call-leaf ucf_at fx rg 6 0 n)))
+              (dst i64 (call-leaf ucf_at fx rg 5 32 32)))
+         (call-leaf ucf_fx_more fx n 0 0 0)
+         (return (call-leaf ucf_fx_set fx 5 0 dst src)))))))
+
+;; Decode action 8: stage the signed Space table (a0 = 2), derive a genesis root (a0 = 0) or advance a Space root.
+(def- ucf_ops_space ((a0 i64) (sid i64) (rg (slice u8)) (fx (slice u8 mut))) -> i64
+  (if (or (< (len rg) 144) (< (len fx) (sizeof UcfFx))) (return 0))
+  (if (= a0 2)
+    (let* ((n i64 (field-get UcfRg len rg 128))
+           (dst i64 (call-leaf ucf_at fx rg 0 0 n))
+           (src i64 (call-leaf ucf_at fx rg 8 0 n)))
+      (field-put! UcfFx a6 fx 0 (/ n 40))
+      (call-leaf ucf_fx_more fx n 0 0 0)
+      (return (call-leaf ucf_fx_set fx 4 23 dst src))))
+  (if (= a0 0)
+    (let ((dst i64 (call-leaf ucf_at fx rg 7 (call-leaf ucf_sp_off sid (offsetof UcfSpace root)) 32)))
+      (return (call-leaf ucf_fx_set fx 26 0 sid dst))))
+  (let ((sp i64 (call-leaf ucf_at fx rg 7 (call-leaf ucf_sp_off sid 0) (sizeof UcfSpace))))
+    (return (call-leaf ucf_fx_set fx 14 0 sid sp))))
+
+;; Decode action 10: publish n_new (0..2) seeded blobs from ops_ctx and the seed buffer, and commit the FSM's sequences.
+;; A slot at or past n_new still holds the words of an earlier phase, so it is neither checked nor passed on.
+(def- ucf_ops_publish ((m (slice u8)) (n_new i64) (rg (slice u8)) (regs (slice u8 mut)) (fx (slice u8 mut))) -> i64
+  (if (or (< (len m) 192) (< (len fx) (sizeof UcfFx))) (return 0))
+  (if (u> n_new 2) (return (call-leaf ucf_bad fx)))
+  (let ((c0 i64 0) (c1 i64 0) (d0 i64 0) (d1 i64 0) (l0 i64 0))
+    (if (>= n_new 1)
+      (progn
+        (set! l0 (load-u64 m 96))
+        (set! c0 (call-leaf ucf_at fx rg 5 0 32))
+        (set! d0 (call-leaf ucf_at fx rg 4 (load-u64 m 80) l0))))
+    (if (>= n_new 2)
+      (progn
+        (set! c1 (call-leaf ucf_at fx rg 5 64 32))
+        (set! d1 (call-leaf ucf_at fx rg 4 (load-u64 m 88) (load-u64 m 104)))
+        (field-put! UcfFx a6 fx 0 (load-u64 m 104))))
+    (call-leaf ucf_fx_more fx c1 d0 d1 l0)
+    (if (= (call-leaf ucf_fx_set fx 31 23 n_new c0) 0) (return 0))
+    (return (call-leaf ucf_seq_in regs m 16))))
+
+;; Decode one ufs_v21_ops_step action. Regions: 0 block, 1 frame, 2 keystore buffer, 3 aux, 4 seed, 5 ops digests,
+;; 6 fx.lit, 7 afs_core, 8 signed Space table.
+(def ucf_ops_fx ((act i64) (m (slice u8)) (rg (slice u8)) (regs (slice u8 mut)) (fx (slice u8 mut))) -> i64
+  (if (or (slice-null? fx) (< (len fx) (sizeof UcfFx))) (return 0))
+  (call-leaf ucf_fx_clear fx)
+  (if (or (slice-null? m) (< (len m) 192) (slice-null? rg) (< (len rg) 144)
+          (slice-null? regs) (< (len regs) (sizeof UcfRegs)))
+    (return (call-leaf ucf_bad fx)))
+  (let ((a0 i64 (load-u64 m 160))
+        (a1 i64 (load-u64 m 168))
+        (a2 i64 (load-u64 m 176)))
+    (cond
+      ((= act 0)
+       (if (!= (bit-and a2 1) 0) (call-leaf ucf_seq_in regs m 16))
+       (return (call-leaf ucf_stop fx (bit-and a2 2))))
+      ((and (>= act 1) (<= act 7)) (return (call-leaf ucf_ops_io act m rg regs fx)))
+      ((= act 8) (return (call-leaf ucf_ops_space a0 a1 rg fx)))
+      ((= act 9)
+       (if (u> a0 32768) (return (call-leaf ucf_bad fx)))
+       (return (call-leaf ucf_fx_set fx 29 23 a0 0)))
+      ((= act 10) (return (call-leaf ucf_ops_publish m a0 rg regs fx)))
+      ((= act 11) (return (call-leaf ucf_fx_set fx 32 23 0 0)))
+      ((= act 12) (return (call-leaf ucf_fx_set fx 12 0 4 (call-leaf ucf_at fx rg 0 0 4096))))
+      ((= act 13)
+       (call-leaf ucf_fx_more fx (bit-and a1 0xffff) a2 (load-u64 m 72) 0)
+       (return (call-leaf ucf_fx_set fx 33 0 (load-u64 m 64) (bit-and a0 0xffff))))
+      ((= act 14)
+       (call-leaf ucf_fx_more fx 0x10e a1 0 0)
+       (return (call-leaf ucf_fx_set fx 3 23 20 a0)))
+      (else (return (call-leaf ucf_bad fx))))))
+
+;; Advance a Space to its next generation: prev_root takes the committed root; returns the new generation.
+(def ucf_space_advance ((sp (slice u8 mut))) -> i64
+  (if (or (slice-null? sp) (< (len sp) (sizeof UcfSpace))) (return -1))
+  (let ((gen i64 (+ (field-get UcfSpace gen sp 0) 1)))
+    (field-put! UcfSpace prev_root sp 0 (field-get UcfSpace root sp 0))
+    (field-put! UcfSpace prev_root1 sp 0 (field-get UcfSpace root1 sp 0))
+    (field-put! UcfSpace prev_root2 sp 0 (field-get UcfSpace root2 sp 0))
+    (field-put! UcfSpace prev_root3 sp 0 (field-get UcfSpace root3 sp 0))
+    (field-put! UcfSpace gen sp 0 gen)
+    (return gen)))
+
+;; ---- RPC admission, authorization and dispatch (ufs_rpc_handle_step) ----
+
+;; Copy the kernel's ticket snapshot into req.prov, only for the caller domain and generation of this request.
+(def ucf_rpc_prov ((prov (slice u8)) (req (slice u8 mut)) (sgen i64)) -> i64
+  (if (or (slice-null? prov) (< (len prov) (sizeof UcfProv)) (slice-null? req) (< (len req) (sizeof UcfReq)))
+    (return 0))
+  (if (or (!= (field-get UcfProv caller_id prov 0) (field-get UcfReq src req 0))
+          (!= (field-get UcfProv caller_gen prov 0) sgen))
+    (return 0))
+  (slice-memcpy! req (offsetof UcfReq prov) prov 0 (sizeof UcfProv))
+  (return 1))
+
+;; Start the visibility fold from a grant's sinks; returns valid(63) | sink_mask << 32 | op_mask, 0 without a grant.
+(def ucf_rpc_grant ((row (slice u8)) (fold (slice u8 mut))) -> i64
+  (if (or (slice-null? fold) (< (len fold) (sizeof UcfFold))) (return 0))
+  (slice-memset! fold 0 0 (sizeof UcfFold))
+  (if (or (slice-null? row) (< (len row) (sizeof UcfGrant))) (return 0))
+  (let ((sinks i64 (field-get UcfGrant sink_mask row 0)))
+    (field-put! UcfFold sinks fold 0 sinks)
+    (return (bit-or (field-get UcfGrant op_mask row 0) (bit-or (shl sinks 32) (shl 1 63))))))
+
+;; Decode action 0: an error reply (then exit after a V2.1 device fault), a success reply or a refusal.
+(def- ucf_rpc_done ((m (slice u8)) (req (slice u8)) (regs (slice u8)) (rg (slice u8)) (fx (slice u8 mut))) -> i64
+  (if (or (< (len m) 256) (< (len fx) (sizeof UcfFx)) (< (len regs) (sizeof UcfRegs)) (< (len req) (sizeof UcfReq)))
+    (return 0))
+  (let ((kind i64 (load-u64 m 160))
+        (a1 i64 (load-u64 m 168))
+        (a2 i64 (load-u64 m 176))
+        (rtok i64 (field-get UcfReq rtok req 0))
+        (op i64 (field-get UcfReq op req 0))
+        (oid i64 (field-get UcfReq op_id req 0)))
+    (cond
+      ((= kind 1)
+       (if (and (!= a2 0) (!= (field-get UcfRegs v21_mode regs 0) 0)) (field-put! UcfFx a10 fx 0 24))
+       (call-leaf ucf_fx_more fx (bit-and a1 0xffff) 0 oid 0)
+       (call-leaf ucf_fx_set fx 33 0 rtok op))
+      ((= kind 2)
+       (let ((n i64 (bit-and a2 0xffff)))
+         (field-put! UcfFx a6 fx 0 (call-leaf ucf_at fx rg 2 0 n))
+         (field-put! UcfFx a7 fx 0 (load-u64 m 144))
+         (field-put! UcfFx a8 fx 0 (if (!= (load-u64 m 152) 0) 1 0))
+         (field-put! UcfFx a9 fx 0 1)
+         (call-leaf ucf_fx_more fx 0 a1 oid n)
+         (call-leaf ucf_fx_set fx 33 0 rtok op)))
+      ((= kind 3) (call-leaf ucf_fx_set fx 46 0 (bit-and a1 0xffffffff) 0))
+      (else (call-leaf ucf_stop fx 0)))
+    (return 0)))
+
+;; Build the pubop of action 10 and its publication arguments (0: create/write, 1: delete, 2: snapshot); returns 0.
+(def- ucf_rpc_publish ((m (slice u8)) (core (slice u8)) (rg (slice u8)) (fx (slice u8 mut))
+                       (op (slice u8 mut))) -> i64
+  (if (or (< (len m) 256) (< (len fx) (sizeof UcfFx)) (< (len op) (sizeof UcfPubop)) (< (len core) 156936)) (return 0))
+  (let ((kind i64 (load-u64 m 160))
+        (a1 i64 (load-u64 m 168))
+        (a2 i64 (load-u64 m 176)))
+    (slice-memset! op 0 0 (sizeof UcfPubop))
+    (field-put! UcfPubop rtype op 0 2)
+    (field-put! UcfPubop sid op 0 3)
+    (field-put! UcfPubop meta_len op 0 (if (u> kind 1) (bit-and a1 0xffffffff) 0))
+    (field-put! UcfPubop meta_pl op 0 (call-leaf ucf_at fx rg 6 0 (field-get UcfPubop meta_len op 0)))
+    (cond
+      ((= kind 0)
+       (if (or (u>= a1 200) (u> a2 4008)) (return (call-leaf ucf_bad fx)))
+       (let* ((oo i64 (+ (offsetof UcfCoreHead objs) (* a1 376)))
+              (mlen i64 (field-get UcfObj meta_len core oo))
+              (rlen i64 (bit-and (load-u64 m 152) 0xffff))
+              (cid i64 (call-leaf ucf_at fx rg 4 0 32)))
+         (if (> mlen 360) (call-leaf ucf_fault fx))
+         (field-put! UcfPubop kind op 0 (if (!= a2 0) 1 2))
+         (field-put! UcfPubop blob op 0 (call-leaf ucf_at fx rg 3 0 a2))
+         (field-put! UcfPubop blob_len op 0 a2)
+         (field-put! UcfPubop blob_cid op 0 cid)
+         (field-put! UcfFx a6 fx 0 (call-leaf ucf_at fx rg 2 0 rlen))
+         (field-put! UcfFx a7 fx 0 1)
+         (call-leaf ucf_fx_more fx 0 cid a2 rlen)
+         (call-leaf ucf_fx_set fx 45 0 (call-leaf ucf_at fx rg 0 (+ oo (offsetof UcfObj meta)) 360) mlen)))
+      ((= kind 1)
+       (field-put! UcfPubop kind op 0 2)
+       (field-put! UcfFx a7 fx 0 1)
+       (call-leaf ucf_fx_more fx a1 0 0 0)
+       (call-leaf ucf_fx_set fx 45 0 0 0))
+      (else
+       (field-put! UcfPubop kind op 0 3)
+       (field-put! UcfPubop rtype op 0 6)
+       (if (!= a2 0) (field-put! UcfFx a6 fx 0 (call-leaf ucf_at fx rg 2 0 (bit-and a2 0xffff))))
+       (call-leaf ucf_fx_more fx 0 0 0 (bit-and a2 0xffff))
+       (call-leaf ucf_fx_set fx 45 0 0 0)))
+    (return 0)))
+
+;; Decode actions 3 (request label, snapshot name, index lower bound) and 11 (SpaceEpoch snapshot, consent mint).
+(def- ucf_rpc_parse ((act i64) (a0 i64) (a1 i64) (req (slice u8)) (rg (slice u8)) (fx (slice u8 mut))) -> i64
+  (if (or (< (len rg) 112) (< (len fx) (sizeof UcfFx)) (< (len req) (sizeof UcfReq))) (return 0))
+  (let ((po i64 (- (field-get UcfReq pl req 0) (field-get UcfRg base rg 16))))
+    (if (= act 3)
+      (cond
+        ((= a0 0) (return (call-leaf ucf_fx_set fx 36 23 (call-leaf ucf_at fx rg 1 (+ po 20) a1) a1)))
+        ((= a0 1) (return (call-leaf ucf_fx_set fx 37 23 (call-leaf ucf_at fx rg 1 (+ po 12) a1) a1)))
+        (else (return (call-leaf ucf_fx_set fx 38 23 a1 0)))))
+    (if (= a0 0)
+      (progn
+        (call-leaf ucf_fx_more fx 2 0 0 0)
+        (return (call-leaf ucf_fx_set fx 3 23 20 7))))
+    (let* ((dst i64 (call-leaf ucf_at fx rg 5 2048 96))
+           (src i64 (call-leaf ucf_at fx rg 1 po 96)))
+      (field-put! UcfFx a6 fx 0 96)
+      (call-leaf ucf_fx_more fx dst 0 dst src)
+      (return (call-leaf ucf_fx_set fx 3 23 20 1)))))
+
+;; Decode one ufs_rpc_handle_step action. Regions: 0 afs_core, 1 request page, 2 reply page, 3 rpc data, 4 rpc digest,
+;; 5 syscall scratch page, 6 commit payload. req is rpc_ctx.req; op receives the pubop of a publication.
+(def ucf_rpc_fx ((act i64) (m (slice u8)) (rg (slice u8)) (regs (slice u8)) (fx (slice u8 mut))
+                 (req (slice u8)) (core (slice u8)) (op (slice u8 mut))) -> i64
+  (if (or (slice-null? fx) (< (len fx) (sizeof UcfFx))) (return 0))
+  (call-leaf ucf_fx_clear fx)
+  (if (or (slice-null? m) (< (len m) 256) (slice-null? rg) (< (len rg) 112)
+          (slice-null? regs) (< (len regs) (sizeof UcfRegs)) (slice-null? req) (< (len req) (sizeof UcfReq))
+          (slice-null? core) (< (len core) 156936) (slice-null? op) (< (len op) (sizeof UcfPubop)))
+    (return (call-leaf ucf_bad fx)))
+  (let ((a0 i64 (load-u64 m 160))
+        (a1 i64 (load-u64 m 168))
+        (a2 i64 (load-u64 m 176)))
+    (cond
+      ((= act 0) (return (call-leaf ucf_rpc_done m req regs rg fx)))
+      ((= act 1) (return (call-leaf ucf_fx_set fx 34 23 (load-u64 m 40) (load-u64 m 32))))
+      ((= act 2) (return (call-leaf ucf_fx_set fx 35 23 a0 0)))
+      ((or (= act 3) (= act 11)) (return (call-leaf ucf_rpc_parse act a0 a1 req rg fx)))
+      ((= act 4)
+       (call-leaf ucf_fx_more fx (bit-and a2 0xffff) (shr a2 16) 0 0)
+       (return (call-leaf ucf_fx_set fx 39 23 a1 (call-leaf ucf_at fx rg 0 a0 88))))
+      ((= act 5)
+       (cond
+         ((= a0 0) (return (call-leaf ucf_fx_set fx 40 0 a1 (call-leaf ucf_at fx rg 0 a2 88))))
+         ((= a0 1) (return (call-leaf ucf_fx_set fx 41 0 a1 (call-leaf ucf_at fx rg 0 a2 88))))
+         (else (return (call-leaf ucf_fx_set fx 42 23 a1 a2)))))
+      ((= act 6) (return (call-leaf ucf_fx_set fx 43 23 0 0)))
+      ((= act 7)
+       (let* ((cap i64 (bit-and (load-u64 m 152) 0xffffffff))
+              (cid i64 (call-leaf ucf_at fx rg 0 a0 32))
+              (dst i64 (call-leaf ucf_at fx rg 2 a2 cap)))
+         (call-leaf ucf_fx_more fx dst cap 0 0)
+         (return (call-leaf ucf_fx_set fx 30 23 cid a1))))
+      ((= act 8) (return (call-leaf ucf_fx_set fx 44 23 (bit-and a0 0xffffffff) 0)))
+      ((= act 9)
+       (let* ((src i64 (call-leaf ucf_at fx rg 3 0 a0))
+              (dst i64 (call-leaf ucf_at fx rg 4 0 32)))
+         (call-leaf ucf_fx_more fx a0 0 0 0)
+         (return (call-leaf ucf_fx_set fx 6 0 dst src))))
+      ((= act 10) (return (call-leaf ucf_rpc_publish m core rg fx op)))
+      (else (return (call-leaf ucf_bad fx))))))

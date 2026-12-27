@@ -13,6 +13,7 @@
   ;;   g_pend_n, g_sb_seq, g_durable_seq, g_ckpt_seq, g_log_start, g_ring_cap, g_ring_head,
   ;;   g_ring_tail, g_sb_flags, g_erase_blk, g_key_epoch, g_max_rec_payload, g_prog_unit,
   ;;   g_cache_blk, g_sb_next, g_store_uuid
+  ;; Scalar g_* names are linker symbols into struct ufs_regs g_ufs (kabi_files.aln regs-defsyms).
   ;; Functions (+33..+73): uapp3_op..handle_request
   (def- ufiles-exts () -> (list (pair str bool))
     (a/ext-pairs

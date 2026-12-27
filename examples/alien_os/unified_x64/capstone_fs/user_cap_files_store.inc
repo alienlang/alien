@@ -1,26 +1,14 @@
-/* AlienOS Capstone ring-3 AlienFS service: state, block transport, hashing, iterative radix-16
- * entries_root, and Appendix A.2 encoders. Included only by user_cap_files.c. Driven by MIR-
- * verified Typed Alien-S FSM ufs_st_step in capstone_ufiles_store_s.als. */
+/* AlienOS Capstone ring-3 AlienFS service: state, hashing, and the store FSM ufs_st_step (block
+ * transport, iterative radix-16 entries_root, Appendix A.2 encoders). Included only by
+ * user_cap_files.c. */
 
 struct afs_core *S, *B;
-u8 *G_CKPT, *G_FRAME, *G_PAD;
-u64 g_sb_seq, g_durable_seq, g_ckpt_seq, g_log_start, g_ring_cap, g_ring_head, g_ring_tail;
-u32 g_sb_flags, g_erase_blk, g_key_epoch, g_max_rec_payload, g_prog_unit;
-u8 g_store_uuid[16];
-u32 g_sb_next[2];
-int g_store_halted = 0;
-u64 g_blk_gen;
+u8 *G_CKPT, *G_FRAME, *G_PAD, *g_commit_pl;
 u64 g_sp3_keys[64];
-i64 g_sp3_nkeys;
-u8 g_blk_buf[4096], g_blk_rb[4096];
-u32 g_cache_blk = 0xffffffffu;
+u8 g_blk_buf[4096];
 struct pend_msg g_pend[PEND_CAP];
-u32 g_pend_head, g_pend_n;
-static u8 g_cache_buf[4096], g_sha_scratch[512];
+static u8 g_blk_rb[4096], g_cache_buf[4096], g_sha_scratch[512];
 static struct st_ctx g_st;
-
-extern i64 send_env_reply(u64, u16, u16, u64, u64, u16, const u8 *, u64, u64);
-void store_halt(void);
 
 void fs_sha256(const u8 *msg, size_t len, u8 out[32]) {
   (void)cap_sha256(msg, (i64)len, out, 32, g_sha_scratch, sizeof g_sha_scratch);
@@ -30,89 +18,21 @@ void aosb1_leaf_cid(const u8 *data, size_t len, u8 out[32]) {
   (void)cap_aosb1_leaf(data, (i64)len, out, 32, g_sha_scratch, sizeof g_sha_scratch);
 }
 
-static u32 fs_crc32c(const u8 *buf, size_t len) { return (u32)cap_crc32c(buf, (i64)len, (i64)len); }
-
-static void empty_trie_cid(u8 out[32]) {
-  static const u8 p[6] = {'A', 'O', 'S', 'E', '1', 3};
-  fs_sha256(p, 6, out);
-}
-
 static i64 st_run(u64 mode, u64 a0, u64 a1, u64 a2, u64 a3, const u8 *in, i64 ilen, u8 *out,
                   i64 olen) {
-  u64 *m = g_st.m;
-  u_memset(m, 0, sizeof g_st.m);
-  m[1] = mode;
-  m[2] = a0;
-  m[3] = a1;
-  m[4] = a2;
-  m[5] = a3;
-  m[6] = g_cache_blk;
-  m[7] = g_pend_head;
-  m[8] = g_pend_n;
-  m[9] = g_blk_gen;
-  for (;;) {
-    i64 act = ufs_st_step((u8 *)S, sizeof *S, (u8 *)&g_st, sizeof g_st, g_blk_rb, 4096, g_cache_buf,
-                          4096, (u8 *)g_pend, sizeof g_pend, in, ilen, out, olen);
-    if (act == 0) {
-      g_cache_blk = (u32)m[6];
-      g_pend_n = (u32)m[8];
-      return (i64)m[20];
-    }
-    if (act == 1) {
-      fs_sha256(m[20] ? ((const u8 *)&g_st + m[21]) : (const u8 *)"AOSE1\x03",
-                m[20] ? (size_t)m[22] : 6u, g_st.tmp + 368);
-    } else if (act == 2) {
-      aosb1_leaf_cid(out, (size_t)m[20], g_st.tmp + 368);
-    } else if (act == 3) {
-      u64 tok = 0;
-      if (m[20] == 0u) {
-        m[23] = (u64)cap_sys_send(
-            CAP_EP_BLK_DRV, cap_msg_blk_raw_req(OP_BLK_READ_4K, R3_BASE_LBA + m[21]), 0, 0, &tok);
-      } else if (m[20] == 1u) {
-        u64 tx_va = U_HEAP + 8192ull;
-        if (sys2(SYS_MEM_ALLOC_PAGES, tx_va, 1) != 1) {
-          m[23] = (u64)-2ll;
-        } else {
-          u_memcpy((void *)(uintptr_t)tx_va, m[22] ? g_blk_rb : in, 4096);
-          m[23] = (u64)cap_sys_send(CAP_EP_BLK_DRV,
-                                    cap_msg_blk_raw_req(OP_BLK_WRITE_4K, R3_BASE_LBA + m[21]),
-                                    tx_va, 0, &tok);
-          (void)sys2(SYS_MEM_UNMAP, tx_va, 1);
-        }
-      } else {
-        m[23] = (u64)cap_sys_send(CAP_EP_BLK_DRV, (u64)OP_BLK_FLUSH, 0, 0, &tok);
-      }
-      m[10] = tok;
-    } else if (act == 4) {
-      if (m[20] == 0u) {
-        u64 rdx = 0, pva = 0, sgen = 0, rtok = 0;
-        m[11] = (u64)cap_sys_recv(1, &rdx, &pva, &sgen, &rtok);
-        m[12] = rdx;
-        m[13] = pva;
-        m[14] = sgen;
-        m[15] = rtok;
-      } else if (m[20] == 1u) {
-        u_memcpy(m[21] == 0 ? out : (m[21] == 1 ? g_blk_rb : g_cache_buf),
-                 (const void *)(uintptr_t)m[13], 4096);
-        (void)sys2(SYS_MEM_UNMAP, m[13], 1);
-      } else if (m[20] == 2u) {
-        (void)sys2(SYS_MEM_UNMAP, m[13], 1);
-      } else {
-        u64 op_id = m[13] ? ((const struct cap_ipc_env *)(uintptr_t)m[13])->arg3 : 0;
-        if (m[13])
-          (void)sys2(SYS_MEM_UNMAP, m[13], 1);
-        (void)send_env_reply(m[15], (u16)(m[11] & 0xffffu), CAP_ERR_STATE, OUTCOME_CLEAN_NONE,
-                             op_id, 0, 0, 0, 0);
-      }
-    } else if (act == 5) {
-      if (m[20] == 0u)
-        m[23] = (u64)sys0(SYS_CLOCK_NS);
-      else if (m[20] == 1u)
-        (void)sys0(SYS_YIELD);
-      else
-        store_halt();
-    }
-  }
+  struct ufs_fx f;
+  const struct ufs_rg rg[] = {RO(g_st),          RG(g_st.tmp + 368, 32), RG(out, (u64)olen),
+                              RG(in, (u64)ilen), RO(g_blk_rb),           RO(g_cache_buf),
+                              RO(f.lit)};
+  i64 more;
+  (void)ucf_st_begin(SL(g_st.m), SL(g_ufs), (i64)mode, (i64)a0, (i64)a1, (i64)a2, (i64)a3);
+  do {
+    i64 act = ufs_st_step(SL(*S), SL(g_st), SL(g_blk_rb), SL(g_cache_buf), SL(g_pend), in, ilen,
+                          out, olen);
+    more = ucf_st_fx(act, SL(g_st.m), SL(rg), SL(g_ufs), SL(f));
+    fx_run(&f, g_st.m);
+  } while (more);
+  return (i64)g_st.m[20];
 }
 
 void space_root_cid(u64 sid, u64 sgen, const u8 prev[32], const u8 ents[32], u8 out[32]) {
@@ -124,12 +44,6 @@ void space_root_cid(u64 sid, u64 sgen, const u8 prev[32], const u8 ents[32], u8 
 int blk_read_4k(u32 rel_blk, u8 out[4096]) {
   return (int)st_run(4, rel_blk, 0, 0, 0, 0, 0, out, 4096);
 }
-
-static int blk_write_4k(u32 rel_blk, const u8 in[4096]) {
-  return (int)st_run(5, rel_blk, 0, 0, 0, in, 4096, 0, 0);
-}
-
-static int blk_flush(void) { return (int)st_run(6, 0, 0, 0, 0, 0, 0, 0, 0); }
 
 int blk_flush_recovery(void) { return (int)st_run(7, 0, 0, 0, 0, 0, 0, 0, 0); }
 
@@ -150,18 +64,8 @@ int blob_index(const u8 cid[32], u64 off, u32 len) {
   return (int)st_run(12, off, len, 0, 0, cid, 32, 0, 0);
 }
 
-static int blob_read(const u8 cid[32], u64 want_len, u8 *out, u32 cap) {
-  if (g_v21_mode)
-    return v21_blob_read(cid, want_len, out, cap);
-  return (int)st_run(10, want_len, cap, 0, 0, cid, 32, out, (i64)cap);
-}
-
 void entries_root(u64 sid, const u8 *cand, u16 cand_len, u64 del_oid, u8 out[32]) {
   (void)st_run(2, sid, cand_len, del_oid, cand != 0, cand, cand ? (i64)cand_len : 0, out, 32);
-}
-
-static void st_snap_entries_root(u32 sidx, u8 out[32]) {
-  (void)st_run(3, sidx, 0, 0, 0, 0, 0, out, 32);
 }
 
 u64 space_snap_bytes(u64 sid) { return (u64)st_run(13, sid, 0, 0, 0, 0, 0, 0, 0); }

@@ -159,7 +159,7 @@
            (hdrs (cat (read-file (cat work "/unified_abi.h")) k f))
            (r10 (check "every ABI constant has a rendered pin"
                   (and (fx= (count-sub hdrs "ABI pin mismatch" 0 0) (length all))
-                       (equal (unpinned (s/split-lines hdrs) (pin-names all (map)) 0) "372"))
+                       (equal (unpinned (s/split-lines hdrs) (pin-names all (map)) 0) "420"))
                   (cat "unpinned or missing constant: " (unpinned (s/split-lines hdrs) (pin-names all (map)) 0))))
            (r11 (policy-ok work cc))
            (r7 (mutant-dies work cc "KVM_RUN ioctl" u "(KVM_RUN) == 44672" "(KVM_RUN) == 44673")))
