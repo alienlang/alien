@@ -103,7 +103,7 @@
   (def- emit-layer-fwd ((eng int) (l i64) (xin int) (xout int) (lora bool) (save-c bool)
                         (skip-n1 bool) (ng1 int) (nxn1 int) (ninv1 int) (s int)) -> i64 !ffi
     (let* ((M (st/at-mo-u64 eng 216))
-           (L (st/at-cfg-i32 eng 16))
+           (nL (st/at-cfg-i32 eng 16))
            (H (st/at-cfg-i32 eng 20))
            (I (st/at-cfg-i32 eng 24))
            (nh (st/at-cfg-i32 eng 28))
@@ -122,7 +122,7 @@
            (m1 (ffi-read-i64 eng (st/ENG_MOD1)))
            (m3 (ffi-read-i64 eng (st/ENG_MOD3)))
            (wm (st/at-w-model-bf16 eng))
-           (phys-l (fx- (fx- L 1) l))
+           (phys-l (fx- (fx- nL 1) l))
            (l2b (fx+ (st/at-mo-u64 eng 56) (fx* phys-l (st/at-mo-u64 eng 48))))
            (l1b (fx+ (st/at-mo-u64 eng 64) (fx* l (st/at-mo-u64 eng 104))))
            (wqkv (+ wm (fx* (fx+ l2b (st/at-mo-u64 eng 16)) 2)))
@@ -296,7 +296,7 @@
   ;; Single Transformer Layer Backward (split cleanly into MLP + Attention phases)
   ;; ============================================================================
   (def- emit-layer-bwd-mlp ((eng int) (l i64) (first-mb i64) (s int)) -> i64 !ffi
-    (let* ((M (st/at-mo-u64 eng 216)) (L (st/at-cfg-i32 eng 16))
+    (let* ((M (st/at-mo-u64 eng 216)) (nL (st/at-cfg-i32 eng 16))
            (H (st/at-cfg-i32 eng 20)) (I (st/at-cfg-i32 eng 24))
            (r (st/at-cfg-i32 eng 80)) (lsc (if (fx> r 0) (/ (st/at-cfg-f32 eng 108) (f64 r)) 0.0))
            (pretrain (fx= (st/at-cfg-i32 eng 8) (cu/AT_MODE_PRETRAIN))) (lora (not pretrain))
@@ -304,7 +304,7 @@
            (fp8 (not (fx= (st/at-cfg-i32 eng 96) 0))) (dwb (if (not (fx= first-mb 0)) 0.0 1.0))
            (m1 (ffi-read-i64 eng (st/ENG_MOD1))) (m3 (ffi-read-i64 eng (st/ENG_MOD3)))
            (wm (st/at-w-model-bf16 eng)) (grad (st/at-grad-f32 eng))
-           (phys-l (fx- (fx- L 1) l))
+           (phys-l (fx- (fx- nL 1) l))
            (l2b (fx+ (st/at-mo-u64 eng 56) (fx* phys-l (st/at-mo-u64 eng 48))))
            (l1b (fx+ (st/at-mo-u64 eng 64) (fx* l (st/at-mo-u64 eng 104))))
            (wgu (+ wm (fx* (fx+ l2b (st/at-mo-u64 eng 32)) 2)))
@@ -378,7 +378,7 @@
          (gm/at-lt-run-rowmajor eng (fx* 2 r) H M 1 ldu (fx* 2 r) 0 xn2 H (+ grad (fx* (fx+ llb (st/at-mo-u64 eng 176)) 4)) H 1 1.0 dwb s)))))
 
   (def- emit-layer-bwd-attn ((eng int) (l i64) (first-mb i64) (s int)) -> i64 !ffi
-    (let* ((M (st/at-mo-u64 eng 216)) (L (st/at-cfg-i32 eng 16)) (H (st/at-cfg-i32 eng 20))
+    (let* ((M (st/at-mo-u64 eng 216)) (nL (st/at-cfg-i32 eng 16)) (H (st/at-cfg-i32 eng 20))
            (nh (st/at-cfg-i32 eng 28)) (nkv (st/at-cfg-i32 eng 32)) (Dh (st/at-cfg-i32 eng 36))
            (qd (st/at-mo-u64 eng 224)) (kvd (st/at-mo-u64 eng 232)) (qkvd (st/at-mo-u64 eng 240))
            (r (st/at-cfg-i32 eng 80)) (lsc (if (fx> r 0) (/ (st/at-cfg-f32 eng 108) (f64 r)) 0.0))
@@ -386,7 +386,7 @@
            (qkn (not (fx= (st/at-cfg-i32 eng 44) 0))) (ckpt-f (fx= (st/at-cfg-i32 eng 84) (cu/AT_CKPT_FULL_LAYER)))
            (fp8 (not (fx= (st/at-cfg-i32 eng 96) 0))) (dwb (if (not (fx= first-mb 0)) 0.0 1.0))
            (m1 (ffi-read-i64 eng (st/ENG_MOD1))) (wm (st/at-w-model-bf16 eng)) (grad (st/at-grad-f32 eng))
-           (phys-l (fx- (fx- L 1) l))
+           (phys-l (fx- (fx- nL 1) l))
            (l2b (fx+ (st/at-mo-u64 eng 56) (fx* phys-l (st/at-mo-u64 eng 48))))
            (l1b (fx+ (st/at-mo-u64 eng 64) (fx* l (st/at-mo-u64 eng 104))))
            (wqkv (+ wm (fx* (fx+ l2b (st/at-mo-u64 eng 16)) 2))) (wo (+ wm (fx* (fx+ l2b (st/at-mo-u64 eng 24)) 2)))

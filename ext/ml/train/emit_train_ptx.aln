@@ -2,6 +2,7 @@
 ;;; ext/ml/train/emit_train_ptx.aln -- Build-time CLI emitting AlienTrain PTX 7.8 & 8.5 modules.
 
 (import train_ptx_all :as tptx)
+(import train_ptx_fa2_sm80_opt :as fa2o)
 
 ;; Emits selected AlienTrain PTX module: emit_train_ptx.aln (core|fa2|fp8|fa3_sm90) <out-path>.
 (def xa-cli-main () -> i64 (!io !fs)
@@ -12,7 +13,7 @@
              (out (at args 2))
              (ptx (cond
                     ((equal mode "core") (tptx/train-core-ptx-str))
-                    ((equal mode "fa2") (tptx/train-fa2-ptx-str))
+                    ((equal mode "fa2") (cat (tptx/train-fa2-ptx-str) (fa2o/train-fa2-sm80-opt-ptx-str)))
                     ((equal mode "fp8") (tptx/train-fp8-ptx-str))
                     ((equal mode "fa3_sm90") (tptx/train-fa3-sm90-ptx-str))
                     (t ""))))

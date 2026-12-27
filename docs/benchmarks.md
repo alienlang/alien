@@ -716,7 +716,7 @@ The four `ml-overview` charts in the [README](../README.md#2-machine-learning-al
   - PyTorch's standard loss is often slightly faster but was run once. The first two notes under the bars use the faster loss per workload: the average for each suite, then the range over all 15 workloads. If a standard-loss run failed, the average uses the chunked loss for that workload. The range leaves it out and gives the number compared.
   - Models start from random weights.
   - Cold start runs from launch to the first step. The bars use an empty compile cache.
-  - VRAM divides PyTorch's reserved memory by Alien's driver-level footprint. The notes repeat this for the standard loss, which reserves less than Alien uses in some workloads, and for PyTorch's allocated memory.
+  - VRAM divides PyTorch's reserved memory by Alien's driver-level footprint. The notes repeat this for the standard loss and for PyTorch's allocated memory.
 - **ML beyond LLMs,** against the fastest rival measured on each workload:
   - Diffusion: the stronger of PyTorch eager and the faster `torch.compile` mode, which is `torch.compile` in every workload so far. Results are on [A100](../bench/ml/diffusion/results.json) with real checkpoints, and on [H100](../bench/ml/diffusion/results_h100.json) with synthetic ones. One A100 workload is unresolved: its 95% interval includes parity.
   - Embeddings: `torch.compile` or vLLM on [A100](../bench/ml/embed/results.json) with real checkpoints, and `torch.compile` on [H100](../bench/ml/embed/results_h100.json).
@@ -732,7 +732,7 @@ The four `ml-overview` charts in the [README](../README.md#2-machine-learning-al
   - B300 full suite: the cells below 1.0x, counted in the summary box.
   - Live serving: p99 inter-token latency at 32 clients against SGLang.
   - Ring attention: memory use against PyTorch.
-  - Training: 1B BF16 throughput, and memory where PyTorch reserves or allocates less than Alien uses.
+  - Training: single-run unchunked standard-loss notes on A100 `W1_1B_none` (`0.991x`) and H100 BF16 `W1_1B_none` (`0.9994x`); paired chunked-loss throughput and allocated/reserved/standard-loss VRAM are all `15/15` wins across A100 BF16, H100 BF16, and H100 FP8.
   - A lead on average does not mean Alien leads in every cell.
 - **Proof count:** the public GPU/ML, serving, FSM, training, VLM, diffusion and MoE theorems in the [verification inventory](verification-and-security.md#complete-lean-4-verification-inventory).
 
@@ -1933,7 +1933,7 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
   **18.2x-187.5x** faster cold start), `5/5 #1` on H100 BF16 (**1.006x-1.096x**, up to **-14.44 GiB** VRAM),
   and **1.009x-1.085x** across 4/5 workloads (`0.997x` on W1-none, up to **-14.91 GiB** NVML VRAM) on A100
   `sm_80`, with `77/77` Lean 4 proofs (`make verify-train`). The current Pure-Alien host+PTX engine retires
-  all `7` `.cu`/`.cuh` files into `96/96` zero-spill Pure-Alien PTX kernel-arch builds (`57` kernels),
+  all `7` `.cu`/`.cuh` files into `102/102` zero-spill Pure-Alien PTX kernel-arch builds (`60` kernels),
   measuring `0.990x-1.004x` on 3-block interleaved H100 BF16 ABBA across W1-W4 and `0.986x` on H100 FP8 W1
   against the pinned pre-port CUDA C++ binary (full multi-arm PyTorch/torchao JSON refresh tracked as
   follow-up).

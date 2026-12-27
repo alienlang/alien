@@ -1242,9 +1242,9 @@
       (vec "bench/ml/diffusion/results.json" "\"pytorch_eager_ms\":1156.71" "\"pytorch_eager_ms\":140.0"
            "the speedup of dit_256_b1_dpm25 is outside its interval")
       (vec "bench/ml/diffusion/results.json" "\"alien_ms\":135.86" "\"alien_ms\":0" "not a positive number: alien_ms")
-      (vec "bench/ml/train/results.json" "\"speedup_vs_pt_chunked\":0.9973" "\"speedup_vs_pt_chunked\":2.0"
+      (vec "bench/ml/train/results.json" "\"speedup_vs_pt_chunked\":1.0065" "\"speedup_vs_pt_chunked\":2.0"
            "a training speedup is outside its interval")
-      (vec "bench/ml/train/results_h100.json" "\"speedup_vs_pt_chunked\":1.0056" "\"speedup_vs_pt_chunked\":1.0032"
+      (vec "bench/ml/train/results_h100.json" "\"speedup_vs_pt_chunked\":1.019" "\"speedup_vs_pt_chunked\":1.0032"
            "a training speedup is outside its interval")
       (vec "bench/ml/diffusion/results.json" "\"alien_ms\":135.86" "\"alien_ms\":271.72"
            "the speedup of dit_256_b1_dpm25 is outside its interval")
@@ -1542,18 +1542,18 @@
                 '(("\"alien_speedup\": 0.995,\n          \"min_pair_speedup\": 0.994,\n          \"classification\": \"tie\"" . "\"alien_speedup\": 0.920,\n          \"min_pair_speedup\": 0.920,\n          \"classification\": \"loss\""))
                 1))
          (drift (ml-overview-redraw bench env-base root "bench/ml/train/results.json"
-                  '(("\"speedup_vs_pt_chunked\":0.9973" . "\"speedup_vs_pt_chunked\":1.0344")
-                    ("\"speedup_block_ci95\":[0.996,0.999]" . "\"speedup_block_ci95\":[0.897,1.171]")) 3))
+                  '(("\"speedup_vs_pt_chunked\":1.0065" . "\"speedup_vs_pt_chunked\":1.0344")
+                    ("\"speedup_block_ci95\":[1.006,1.007]" . "\"speedup_block_ci95\":[0.897,1.171]")) 3))
          (oom (ml-overview-draw bench env-base root "bench/ml/results_msl_4xgb300_blackwell_oss.json"
                 (ml-overview-b300-oom (ml-overview-read root "bench/ml/results_msl_4xgb300_blackwell_oss.json")) 2))
-         (f2d (chk (and (s/contains own "29W/9T/7L vs best") (s/contains drift ">1.009x-1.08x</text>")
+         (f2d (chk (and (s/contains own "29W/9T/7L vs best") (s/contains drift ">1.02x-1.09x</text>")
                         (s/contains oom ">All scored cells (35)</text>")
                         (s/contains oom ">B300 suite, PyTorch could not run 3 | WIP</text>"))
                 "ML overview charts accept paired estimates and explicit out-of-memory records" f2c))
          ;; A 3B cell that trails only PyTorch's standard loss still reaches the chart as WIP.
          (std (ml-overview-draw bench env-base root "bench/ml/train/results.json"
-                (ml-overview-std-loss (ml-overview-read root "bench/ml/train/results.json") "W2_3B_full" 568.2182) 3))
-         (f2e (chk (s/contains std ">All 15 vs faster loss: 0.97x-1.19x (WIP)</text>")
+                (ml-overview-std-loss (ml-overview-read root "bench/ml/train/results.json") "W2_3B_full" 557.2182) 3))
+         (f2e (chk (s/contains std ">All 15 vs faster loss: 0.97x-1.22x (WIP)</text>")
                 "ML overview charts mark a loss to the faster PyTorch loss variant" f2d))
          ;; The standard-loss run is optional: its collector stores an error when it fails.
          (nostd (ml-overview-draw bench env-base root "bench/ml/train/results.json"
@@ -1562,7 +1562,7 @@
          (h100-raw (ml-overview-read root "bench/ml/diffusion/results_h100.json"))
          (split (ml-overview-draw bench env-base root "bench/ml/diffusion/results_h100.json"
                   (ml-overview-edit (ml-overview-flag (ml-overview-diffusion h100-raw 0 60.0 0.98 1.16 "unresolved") 0 nil) '(("\"wins_vs_compile_both_blocks\":6" . "\"wins_vs_compile_both_blocks\":5"))) 4))
-         (f2f (chk (and (s/contains nostd ">14 of 15 vs faster loss: 0.98x-1.19x (WIP)</text>")
+         (f2f (chk (and (s/contains nostd ">14 of 15 vs faster loss: 0.991x-1.22x (WIP)</text>")
                         (s/contains split "H100 diffusion unresolved: ") (s/contains split "no clear win"))
                 "ML overview charts disclose a missing PyTorch loss run and an unresolved lead" f2e))
          ;; Every B300 cell just behind PyTorch, the longest case for the badge.
@@ -1571,7 +1571,7 @@
          (level (ml-overview-draw bench env-base root "bench/ml/results_msl_4xgb300_blackwell_oss.json"
                   (ml-overview-b300-all (ml-overview-read root "bench/ml/results_msl_4xgb300_blackwell_oss.json") 1.0 38) 2))
          (f2g (chk (and (s/contains behind ">38 trail at 0.990x: WIP</text>") (s/contains level ">WIP: take the lead</text>")
-                        (s/contains nostd "faster loss: A100 1.03x"))
+                        (s/contains nostd "faster loss: A100 1.04x"))
                 "ML overview charts fit a suite that trails or ties throughout" f2f))
          (sizes (sh/exec-cmd (list "/bin/sh" "-c" "grep -ho 'viewBox=\"[^\"]*\"' docs/assets/bench/ml-overview-*.svg | sort -u | wc -l") "")))
     (run-ml-overview-presence bench env-base root
