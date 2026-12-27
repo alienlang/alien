@@ -1287,68 +1287,206 @@
       (chk (both? 8200 "mydata$x") "pe variable named like a group of an undotted section stays")
       (chk (both? 8208 "mydata") "pe variable named like its undotted section stays"))))
 
-;; Builds an ELF64 ET_REL object whose DWARF 5 .debug_line fields are all zero on disk, as gcc leaves
-;; them; .rela.debug_line carries the string offsets and the set_address value (types t32/t64).
-(def- build-elf-obj-dwarf5 ((mach i64) (t32 i64) (t64 i64)) -> str
-  (let* ((shstrtab (cat (bytes-byte 0) ".text" (bytes-byte 0) ".symtab" (bytes-byte 0)
-                        ".strtab" (bytes-byte 0) ".debug_line" (bytes-byte 0)
-                        ".debug_line_str" (bytes-byte 0) ".rela.debug_line" (bytes-byte 0)
-                        ".shstrtab" (bytes-byte 0)))
-         ;; shstrtab: 1=.text, 7=.symtab, 15=.strtab, 23=.debug_line, 35=.debug_line_str,
-         ;; 51=.rela.debug_line, 68=.shstrtab. Line strings: 5=/work/proj, 16=main.c.
-         (strtab (cat (bytes-byte 0) "run_fn" (bytes-byte 0)))
-         (lstr (cat "junk" (bytes-byte 0) "/work/proj" (bytes-byte 0) "main.c" (bytes-byte 0)))
-         (text (rep-byte 144 32))
-         (syms (cat (mk-sym64 0 0 0 0 0 0) (mk-sym64 0 3 0 1 0 0)
-                    (mk-sym64 0 3 0 5 0 0) (mk-sym64 1 18 0 1 16 8)))
-         (dl0 (car (build-dwarf5-line)))
-         ;; .debug_line relocations land at 34 (directory strp), 44 (file strp), 56 (set_address).
-         (dl1 (bytes-patch-u32 (bytes-patch-u32 dl0 34 0) 44 0))
-         (dl (cat (sub dl1 0 56) (le64 0) (sub dl1 64 (len dl1))))
-         (rela (cat (le64 34) (le32 t32) (le32 2) (le64 5)
-                    (le64 44) (le32 t32) (le32 2) (le64 16)
-                    (le64 56) (le32 t64) (le32 1) (le64 16)))
-         (o-text 64)
-         (o-sym (fx+ o-text (len text)))
-         (o-str (fx+ o-sym (len syms)))
-         (o-dl (fx+ o-str (len strtab)))
-         (o-lstr (fx+ o-dl (len dl)))
-         (o-rela (fx+ o-lstr (len lstr)))
-         (o-shstr (fx+ o-rela (len rela)))
-         (o-shdrs (fx+ o-shstr (len shstrtab)))
-         (shdrs (cat (mk-shdr64 0 0 0 0 0 0 0 0 0 0)
-                     (mk-shdr64 1 1 6 0 o-text (len text) 0 0 16 0)
-                     (mk-shdr64 7 2 0 0 o-sym (len syms) 3 3 8 24)
-                     (mk-shdr64 15 3 0 0 o-str (len strtab) 0 0 1 0)
-                     (mk-shdr64 23 1 0 0 o-dl (len dl) 0 0 1 0)
-                     (mk-shdr64 35 3 48 0 o-lstr (len lstr) 0 0 1 1)
-                     (mk-shdr64 51 4 64 0 o-rela (len rela) 2 4 8 24)
-                     (mk-shdr64 68 3 0 0 o-shstr (len shstrtab) 0 0 1 0)))
-         (ehdr (cat (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (rep-byte 0 9)
-                    (le16 1) (le16 mach) (le32 1) (le64 0) (le64 0) (le64 o-shdrs)
-                    (le32 0) (le16 64) (le16 0) (le16 0) (le16 64) (le16 8) (le16 7))))
-    (bytes-concat (list ehdr text syms strtab dl lstr rela shstrtab shdrs))))
+;; One section of a synthetic object: .shstrtab name offset, sh_type, sh_link, sh_info, sh_entsize, bytes.
+(struct ObjSec
+  (name i64)
+  (type i64)
+  (link i64)
+  (info i64)
+  (ent i64)
+  (body str))
+
+;; Reverse the bytes of a short string.
+(def- rev-bytes ((s str) (i i64) (acc str)) -> str
+  (if (fx>= i (len s)) acc (rev-bytes s (fx+ i 1) (cat (bytes-byte (byte s i)) acc))))
+
+;; Build a string from a short list of byte values.
+(def- byte-list ((xs (list i64)) (acc str)) -> str
+  (if (null xs) acc (byte-list (cdr xs) (cat acc (bytes-byte (car xs))))))
+
+;; Encode the low w bytes of v in the file's byte order.
+(def- enc-n ((v int) (w i64) (be bool)) -> str
+  (let ((s (sub (bytes-u64 v) 0 w)))
+    (if be (rev-bytes s 0 "") s)))
+
+;; Encode one relocation entry for symbol sym; SHT_REL (type 9) entries have no addend field.
+(def- enc-rela ((is64 bool) (be bool) (sht i64) (off i64) (typ i64) (sym i64) (addend i64)) -> str
+  (let ((w (if is64 8 4)))
+    (cat (enc-n off w be) (enc-n (+ (* sym (if is64 4294967296 256)) typ) w be)
+         (if (fx= sht 9) "" (enc-n addend w be)))))
+
+;; Encode a symbol table: null, section .text at t0, section .debug_line_str at s0, and run_fn at 16.
+(def- enc-obj-syms ((is64 bool) (be bool) (t0 i64) (s0 i64)) -> str
+  (let ((one (lambda ((nm i64) (info i64) (shn i64) (val i64) (sz i64)) -> str
+               (if is64
+                 (cat (enc-n nm 4 be) (bytes-byte info) (bytes-byte 0) (enc-n shn 2 be) (enc-n val 8 be) (enc-n sz 8 be))
+                 (cat (enc-n nm 4 be) (enc-n val 4 be) (enc-n sz 4 be) (bytes-byte info) (bytes-byte 0) (enc-n shn 2 be))))))
+    (cat (one 0 0 0 0 0) (one 0 3 1 t0 0) (one 0 3 5 s0 0) (one 1 18 1 16 8))))
+
+;; Encode a DWARF 5 line program for main.c:42:7. Its three relocatable fields hold dir at offset 34,
+;; file at 44 (both .debug_line_str offsets) and addr at 56 (set_address).
+(def- enc-obj-lines ((is64 bool) (be bool) (dir i64) (file i64) (addr i64)) -> str
+  (let* ((w (if is64 8 4))
+         (bs (lambda ((xs (list i64))) -> str (byte-list xs "")))
+         (hbody (cat (bs (list 1 1 1 251 14 13 0 1 1 1 1 0 0 0 1 0 0 1 1 1 31 1)) (enc-n dir 4 be)
+                     (bs (list 2 1 31 2 11 1)) (enc-n file 4 be) (bs (list 0))))
+         (prog (cat (bs (list 4 0 5 7 0 (fx+ w 1) 2)) (enc-n addr w be) (bs (list 3 41 1 9)) (enc-n 8 2 be)
+                    (bs (list 0 1 1))))
+         (rest (cat (enc-n 5 2 be) (bytes-byte w) (bytes-byte 0) (enc-n (len hbody) 4 be) hbody prog)))
+    (cat (enc-n (len rest) 4 be) rest)))
+
+;; Lay out section bodies from file offset off, returning (section headers . bodies), both reversed.
+(def- layout-obj ((secs (list ObjSec)) (is64 bool) (be bool) (off i64) (hs (list str)) (bs (list str)))
+  -> (pair (list str) (list str))
+  (if (null secs)
+    (cons hs bs)
+    (let* ((sc (car secs))
+           (w (if is64 8 4))
+           (h (cat (enc-n (objsec-name sc) 4 be) (enc-n (objsec-type sc) 4 be) (enc-n 0 w be) (enc-n 0 w be)
+                   (enc-n off w be) (enc-n (len (objsec-body sc)) w be) (enc-n (objsec-link sc) 4 be)
+                   (enc-n (objsec-info sc) 4 be) (enc-n 1 w be) (enc-n (objsec-ent sc) w be))))
+      (layout-obj (cdr secs) is64 be (fx+ off (len (objsec-body sc))) (cons h hs) (cons (objsec-body sc) bs)))))
+
+;; Build an ET_REL object around .debug_line bytes dl and relocation sections rels (index 8 up). Section 2
+;; is .symtab; section 7 is a second table whose .text symbol is 16 and .debug_line_str symbol is 5.
+(def- build-elf-obj ((is64 bool) (be bool) (mach i64) (dl str) (rels (list ObjSec))) -> str
+  (let* ((z (bytes-byte 0))
+         (sent (if is64 24 16))
+         (shstr (cat z ".text" z ".symtab" z ".strtab" z ".debug_line" z ".debug_line_str" z ".rela.debug_line" z
+                     ".shstrtab" z))
+         (lstr (cat "junk" z "/work/proj" z "main.c" z))
+         (secs (append (list (make-objsec 0 0 0 0 0 "") (make-objsec 1 1 0 0 0 (rep-byte 144 32))
+                         (make-objsec 7 2 3 3 sent (enc-obj-syms is64 be 0 0))
+                         (make-objsec 15 3 0 0 0 (cat z "run_fn" z)) (make-objsec 23 1 0 0 0 dl)
+                         (make-objsec 35 1 0 0 0 lstr) (make-objsec 68 3 0 0 0 shstr)
+                         (make-objsec 7 2 3 3 sent (enc-obj-syms is64 be 16 5)))
+                 rels))
+         (w (if is64 8 4))
+         (ehsz (if is64 64 52))
+         (lay (layout-obj secs is64 be ehsz nil nil))
+         (body (string-join (reverse (cdr lay)) "")))
+    (cat (bytes-byte 127) "ELF" (bytes-byte (if is64 2 1)) (bytes-byte (if be 2 1)) (bytes-byte 1) (rep-byte 0 9)
+         (enc-n 1 2 be) (enc-n mach 2 be) (enc-n 1 4 be) (enc-n 0 w be) (enc-n 0 w be)
+         (enc-n (fx+ ehsz (len body)) w be) (enc-n 0 4 be) (enc-n ehsz 2 be) (enc-n 0 2 be) (enc-n 0 2 be)
+         (enc-n (if is64 64 40) 2 be) (enc-n (length secs) 2 be) (enc-n 6 2 be)
+         body (string-join (reverse (car lay)) ""))))
+
+;; An object as compilers write it: fields zero on disk and one SHT_RELA section with all three entries.
+(def- build-elf-obj-rela ((is64 bool) (be bool) (mach i64) (t32 i64) (taddr i64)) -> str
+  (build-elf-obj is64 be mach (enc-obj-lines is64 be 0 0 0)
+    (list (make-objsec 51 4 2 4 (if is64 24 12)
+            (cat (enc-rela is64 be 4 34 t32 2 5) (enc-rela is64 be 4 44 t32 2 16) (enc-rela is64 be 4 56 taddr 1 16))))))
+
+;; An object using SHT_REL: addends sit in the fields, and set_address is relative to run_fn (16), so
+;; it needs in-place addend a. (sym selects run_fn or the .text section symbol.)
+(def- build-elf-obj-rel ((is64 bool) (be bool) (mach i64) (t32 i64) (taddr i64) (sym i64) (a i64)) -> str
+  (build-elf-obj is64 be mach (enc-obj-lines is64 be 5 16 a)
+    (list (make-objsec 51 9 2 4 (if is64 16 8)
+            (cat (enc-rela is64 be 9 34 t32 2 0) (enc-rela is64 be 9 44 t32 2 0) (enc-rela is64 be 9 56 taddr sym 0))))))
+
+;; True when s gives warnings ws, resolves address 20 to /work/proj/main.c:42:7, and has no line at 0.
+(def- obj-lines-ok? ((s str) (ws (list str))) -> bool
+  (match (bf/binfmt-inspect s)
+    ((r/Ok doc)
+     (let ((res (bf/binfmt-resolve-addr doc 20)))
+       (and (equal (bf/binfmt-warnings doc) ws)
+            (match (bf/binfmtresolution-file res) ((r/Some f) (equal f "/work/proj/main.c")) (_ nil))
+            (fx= (bf/binfmtresolution-line res) 42)
+            (fx= (bf/binfmtresolution-column res) 7)
+            (r/none-p (bf/binfmtresolution-file (bf/binfmt-resolve-addr doc 0))))))
+    (_ nil)))
+
+;; True when s has no line table at all and its warnings are exactly ws.
+(def- obj-no-lines? ((s str) (ws (list str))) -> bool
+  (match (bf/binfmt-inspect s)
+    ((r/Ok doc) (and (equal (bf/binfmt-warnings doc) ws) (r/none-p (bf/bfelf-lines doc))))
+    (_ nil)))
 
 ;; Verifies ET_REL DWARF 5 resolution after .rela.debug_line. GNU readelf shows the motivating gcc
 ;; object as "0000000000000022 ... R_X86_64_32 ... .debug_line_str + 24" and similar entries, then
-;; prints the real directory and file tables; ignoring them reads every string at offset 0.
+;; prints the real directory and file tables; ignoring them reads every string at offset 0. The ELF32
+;; cases follow gcc -m32 (R_386_32 in SHT_REL), gcc -mx32, and AArch64 -mabi=ilp32 -mbig-endian objects.
 (def- test-elf-obj-dwarf5 ((fails (list str))) -> (list str)
-  (let ((ok? (lambda ((s str)) -> bool
-               (match (bf/binfmt-inspect s)
-                 ((r/Ok doc)
-                  (let ((res (bf/binfmt-resolve-addr doc 20)))
-                    (and (null (bf/binfmt-warnings doc))
-                         (match (bf/binfmtresolution-file res)
-                           ((r/Some f) (equal f "/work/proj/main.c")) (_ nil))
-                         (fx= (bf/binfmtresolution-line res) 42)
-                         (fx= (bf/binfmtresolution-column res) 7)
-                         (match (bf/binfmtresolution-symbol res)
-                           ((r/Some f) (equal f "run_fn")) (_ nil))
-                         (r/none-p (bf/binfmtresolution-file (bf/binfmt-resolve-addr doc 0))))))
-                 (_ nil)))))
+  (let ((x64 (build-elf-obj-rela t nil 62 10 1))
+        ;; Every field is relative to run_fn (16): the directory needs addend -11 and set_address -4.
+        (wraps? (lambda ((is64 bool) (mach i64) (t32 i64) (taddr i64)) -> bool
+                  (let ((e (lambda ((off i64) (typ i64)) -> str (enc-rela is64 nil 9 off typ 3 0))))
+                    (match (bf/binfmt-inspect
+                             (build-elf-obj is64 nil mach (enc-obj-lines is64 nil -11 0 -4)
+                               (list (make-objsec 51 9 2 4 (if is64 16 8) (cat (e 34 t32) (e 44 t32) (e 56 taddr))))))
+                      ((r/Ok doc)
+                       (let ((res (bf/binfmt-resolve-addr doc 12)))
+                         (and (null (bf/binfmt-warnings doc)) (fx= (bf/binfmtresolution-line res) 42)
+                              (match (bf/binfmtresolution-file res) ((r/Some f) (equal f "/work/proj/main.c")) (_ nil)))))
+                      (_ nil))))))
     (->> fails
-      (chk (ok? (build-elf-obj-dwarf5 62 10 1)) "elf ET_REL x86-64 DWARF5 relocations applied")
-      (chk (ok? (build-elf-obj-dwarf5 183 258 257)) "elf ET_REL AArch64 DWARF5 relocations applied"))))
+      (chk (obj-lines-ok? x64 nil) "elf ET_REL x86-64 DWARF5 relocations applied")
+      (chk (obj-lines-ok? (build-elf-obj-rela t nil 183 258 257) nil) "elf ET_REL AArch64 DWARF5 relocations applied")
+      (chk (obj-lines-ok? (build-elf-obj-rela t t 183 258 257) nil) "elf ET_REL big-endian AArch64 relocations applied")
+      (chk (match (bf/binfmt-inspect x64)
+             ((r/Ok doc)
+              (match (bf/binfmtresolution-symbol (bf/binfmt-resolve-addr doc 20)) ((r/Some f) (equal f "run_fn")) (_ nil)))
+             (_ nil)) "elf ET_REL symbol lookup beside relocated lines")
+      (chk (obj-lines-ok? (build-elf-obj-rela nil nil 62 10 10) nil) "elf32 x32 SHT_RELA relocations applied")
+      (chk (obj-lines-ok? (build-elf-obj-rela nil t 183 1 1) nil) "elf32 big-endian ILP32 SHT_RELA relocations applied")
+      (chk (obj-lines-ok? (build-elf-obj-rel nil nil 3 1 1 1 16) nil) "elf32 i386 SHT_REL section symbols")
+      (chk (obj-lines-ok? (build-elf-obj-rel nil nil 3 1 1 3 0) nil) "elf32 i386 SHT_REL function symbol")
+      (chk (obj-lines-ok? (build-elf-obj-rel t nil 62 10 1 3 0) nil) "elf64 SHT_REL function symbol")
+      (chk (obj-lines-ok? (build-elf-obj-rel t nil 247 3 2 1 16) nil) "elf64 BPF SHT_REL section symbols")
+      (chk (obj-lines-ok? (build-elf-obj-rel nil t 8 2 2 3 0) nil) "elf32 big-endian MIPS SHT_REL function symbol")
+      (chk (obj-lines-ok? (build-elf-obj-rel nil nil 40 2 2 3 0) nil) "elf32 ARM SHT_REL function symbol")
+      (chk (and (wraps? nil 3 1 1) (wraps? t 62 10 1)) "elf SHT_REL negative in-place addend wraps")
+      (chk (obj-no-lines? (build-elf-obj-rela t t 22 4 22) (list "elf: unsupported .debug_line relocation type"))
+           "elf s390x relocation types give a warning and no lines"))))
+
+;; Verifies that .debug_line relocations are chosen by sh_info and valued through sh_link. The ELF gABI
+;; gives sh_link as "The section header index of the associated symbol table" and sh_info as "The section
+;; header index of the section to which the relocation applies"; names decide nothing. Malformed sections
+;; must cost the line table with a warning, never yield lines at unrelocated addresses.
+(def- test-elf-obj-rela-sections ((fails (list str))) -> (list str)
+  (let* ((e (lambda ((off i64) (typ i64) (sym i64) (addend i64)) -> str (enc-rela t nil 4 off typ sym addend)))
+         (dir (e 34 10 2 5))
+         (file (e 44 10 2 16))
+         (addr (e 56 1 1 16))
+         (all (cat dir file addr))
+         (zero (enc-obj-lines t nil 0 0 0))
+         (rs (lambda ((name i64) (link i64) (info i64) (ent i64) (body str)) -> ObjSec (make-objsec name 4 link info ent body)))
+         (own (rs 51 2 4 24 all))
+         (foreign (rs 51 2 1 24 (e 34 10 2 0)))
+         (obj (lambda ((dl str) (rels (list ObjSec))) -> str (build-elf-obj t nil 62 dl rels)))
+         (part (rs 51 2 4 24 (cat file addr)))
+         (disk-dir (enc-obj-lines t nil 5 0 0))
+         (gen-bad "elf: invalid relocation section entsize or size")
+         (gen-cap "elf: relocation count exceeds limit")
+         (capped (lambda ((cap i64) (rels (list ObjSec))) -> (pair bool (list str))
+                   (match (bf/binfmt-inspect-opts (obj zero rels)
+                            (w/binfmtlimits-with-max-relas (w/binfmt-default-limits) cap))
+                     ((r/Ok doc) (cons (r/some-p (bf/bfelf-lines doc)) (bf/binfmt-warnings doc)))
+                     (_ (cons nil nil))))))
+    (->> fails
+      (chk (obj-lines-ok? (obj disk-dir (list part foreign)) nil) "elf same-name relocations for .text are not applied")
+      (chk (obj-lines-ok? (obj disk-dir (list foreign part)) nil) "elf same-name relocations for .text placed first")
+      (chk (obj-lines-ok? (obj zero (list (rs 51 2 4 24 (cat dir file)) (rs 68 2 4 24 addr))) nil)
+           "elf two differently named sections for .debug_line both apply")
+      (chk (obj-lines-ok? (obj zero (list (rs 51 7 4 24 (cat (e 34 10 2 0) (e 44 10 2 11) (e 56 1 1 0))))) nil)
+           "elf symbol values come from the sh_link table")
+      (chk (obj-lines-ok? (obj zero (list (rs 51 2 4 24 (cat (e 0 0 0 0) all)))) nil) "elf R_X86_64_NONE is skipped")
+      (chk (obj-lines-ok? (obj zero (list (rs 51 2 1 12 (rep-byte 0 24)) own)) (list gen-bad))
+           "elf a malformed .text relocation section does not cost the line table")
+      (chk (obj-no-lines? (obj zero (list (rs 51 1 4 24 all)))
+             (list "elf: .debug_line relocation sh_link is not a valid symbol table")) "elf sh_link to .text is an error")
+      (chk (obj-no-lines? (obj zero (list (rs 51 2 4 12 all)))
+             (list gen-bad "elf: invalid .debug_line relocation section entsize or size")) "elf bad sh_entsize is an error")
+      (chk (obj-no-lines? (obj zero (list (rs 51 2 999 24 all))) (list "elf: relocation section sh_info out of range"))
+           "elf unknown sh_info is an error")
+      (chk (equal (capped 3 (list (rs 51 2 1 24 all) own)) (cons t (list gen-cap)))
+           "elf other sections do not use up the .debug_line relocation limit")
+      (chk (equal (capped 2 (list own)) (cons nil (list gen-cap "elf: .debug_line relocation count exceeds limit")))
+           "elf .debug_line relocations over the limit are an error")
+      (chk (obj-no-lines? (obj zero (list own (rs 68 2 4 24 dir))) (list "elf: .debug_line relocation out of bounds"))
+           "elf two sections relocating one field is an error")
+      (chk (obj-no-lines? (obj zero (list (rs 51 2 4 24 (e 34 10 4 5)))) (list "elf: .debug_line relocation out of bounds"))
+           "elf symbol index past the table is an error"))))
 
 ;; Entry point running all pure unit tests.
 (def main () -> str
@@ -1366,7 +1504,7 @@
          (f11 (test-elf-tls-lookup f10))
          (f12 (test-pe-section-symbol-lookup f11))
          (f13 (test-elf-obj-dwarf5 f12))
-         (f14 (test-pe-grouped-section-symbols f13)))
+         (f14 (->> (test-elf-obj-rela-sections f13) (test-pe-grouped-section-symbols))))
     (if (null f14)
       "ALL_TESTS_PASSED"
       (cat "FAIL: " (string-join (reverse f14) "; ")))))
