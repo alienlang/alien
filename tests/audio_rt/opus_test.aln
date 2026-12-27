@@ -855,35 +855,25 @@
         (pcm (gen-pcm 480 2 0 (f64-vec-make 960 0.0))))
     (bind (_warm st) (senc/silk-encode-frame (senc/silk-enc-new 2 16) z 20 8)
       (let ((want (silk-fit-follow-up st z 3)))
-        (bind (bad after) (senc/silk-encode-frame st pcm 20 8)
+        (bind (bad after) (senc/silk-encode-frame st pcm 20 3)
           (and (equal bad "") (fx= (len want) 3) (equal want (silk-fit-follow-up after z 3))))))))
 
-;; Collect packets after the warm-up frame for the control and the resumed stream.
-(def- packet-fit-follow-up ((st opus/OpusEncoder) (pcm f64-vec) (frames i64)) -> (list str)
-  (if (fx= frames 0)
-    nil
-    (match (opus/opus-encode-packet st pcm 480)
-      ((res/Err _) nil)
-      ((res/Ok ep)
-       (cons (opus/opusencodedpacket-bytes ep)
-             (packet-fit-follow-up (opus/opusencodedpacket-encoder ep) pcm (fx- frames 1)))))))
+;; Encode the loud chords for `n` frames of 10 ms after a silent one. True when every packet fits.
+(def- check-loud-fits ((mode toc/OpusMode) (bw toc/OpusBw) (ch i64) (rate i64) (n i64)) -> bool
+  (match (opus/opus-encoder-new ch mode bw rate)
+    ((res/Err _) nil)
+    ((res/Ok enc)
+     (match (opus/opus-encode-packet enc (f64-vec-make (fx* 480 ch) 0.0) 480)
+       ((res/Err _) nil)
+       ((res/Ok warm) (loud-fits-loop (opus/opusencodedpacket-encoder warm) (gen-pcm 480 ch 0 (f64-vec-make (fx* 480 ch) 0.0)) n))))))
 
-;; Refuse an overfull packet, then resume for three 10 ms frames from the original state.
-(def- check-packet-fit-rollback ((mode toc/OpusMode) (bw toc/OpusBw) (ch i64) (rate i64) (want-msg str)) -> bool
-  (let* ((n (fx* 480 ch))
-         (z (f64-vec-make n 0.0))
-         (pcm (gen-pcm 480 ch 0 (f64-vec-make n 0.0))))
-    (match (opus/opus-encoder-new ch mode bw rate)
+;; Encode `pcm` `n` times in one stream.
+(def- loud-fits-loop ((enc opus/OpusEncoder) (pcm f64-vec) (n i64)) -> bool
+  (if (fx= n 0)
+    t
+    (match (opus/opus-encode-packet enc pcm 480)
       ((res/Err _) nil)
-      ((res/Ok enc)
-       (match (opus/opus-encode-packet enc z 480)
-         ((res/Err _) nil)
-         ((res/Ok warm)
-          (let* ((st (opus/opusencodedpacket-encoder warm))
-                 (want (packet-fit-follow-up st z 3)))
-            (match (opus/opus-encode-packet st pcm 480)
-              ((res/Err msg) (and (equal msg want-msg) (fx= (len want) 3) (equal want (packet-fit-follow-up st z 3))))
-              ((res/Ok _) nil)))))))))
+      ((res/Ok ep) (loud-fits-loop (opus/opusencodedpacket-encoder ep) pcm (fx- n 1))))))
 
 ;; A 2.5 ms fullband CELT frame fits at the eight-byte minimum through both entry points.
 (def- check-celt-tight-payload () -> bool
@@ -898,27 +888,96 @@
             (let ((pkt (opus/opusencodedpacket-bytes ep)))
               (and (fx= (len pkt) 9) (equal frame (sub pkt 1 9)))))))))))
 
-;; A voiced stereo fixture exercises the natural Ogg refusal after earlier packets fit.
-(def- fill-ogg-fit-pcm ((pcm !f64-vec) (i i64)) -> f64-vec
-  (if (fx= i 7680)
-    pcm
-    (let* ((pos (f64 (fx/ i 2)))
-           (phase (if (fx= (fxand i 1) 0) 0.0 0.35))
-           (env (f64+ 0.54 (f64* 0.45 (mp/sin (f64* pos 0.00095)))))
-           (voice (f64+ (f64* 0.09 (mp/sin (f64+ phase (f64* pos 0.01832595714594))))
-                    (f64+ (f64* 0.06 (mp/sin (f64+ phase (f64* pos 0.05497787143782))))
-                      (f64* 0.025 (mp/sin (f64* pos 0.12828170002158)))))))
-      (fill-ogg-fit-pcm (f64-vec-set pcm i (f64* env voice)) (fx+ i 1)))))
-
-;; Return the fit error to the Ogg caller instead of muxing a partial stream.
-(def- check-ogg-fit-error () -> bool
-  (match (opus/opus-encoder-new 2 (toc/ModeSilk) (toc/BwMb) 12000)
+;; Return a packet error to the Ogg caller instead of muxing a partial stream. The first packet is good, the second isn't finite.
+(def- check-ogg-packet-error () -> bool
+  (match (opus/opus-encoder-new 1 (toc/ModeSilk) (toc/BwWb) 24000)
     ((res/Err _) nil)
     ((res/Ok st)
-     (match (opus/opus-encode-ogg st (fill-ogg-fit-pcm (f64-vec-make 7680 0.0) 0) 3840 1 "test")
-       ((res/Err msg)
-        (equal msg "opus: encoded frame does not fit in 30 bytes. The next payload size starts at 12400 bps and the frame may still not fit."))
+     (match (opus/opus-encode-ogg st (f64-vec-set (f64-vec-make 2880 0.0) 1000 (bits->f64 9221120237041090560)) 2880 1 "test")
+       ((res/Err msg) (equal msg "opus: input PCM contains non-finite sample"))
        ((res/Ok _) nil)))))
+
+;; Fill `n` frames of a test signal that starts at frame `off` (silence before 0): a slowly pulsing voice-like chord (`0`), a chord
+;; with a 10 kHz tone (`1`) or a 10 ms double chirp every 2293 frames from 432 on (`2`). Only the chords differ between channels.
+(def- gen-level-pcm ((n i64) (ch i64) (kind i64) (off i64) (i i64) (dst !f64-vec)) -> f64-vec
+  (if (fx>= i (fx* n ch))
+    dst
+    (let* ((k (fx+ off (fx/ i ch)))
+           (p (f64 k))
+           (ph (if (fx= (fxmod i ch) 0) 0.0 0.35))
+           (u (if (fx< k 432) 480 (fxmod (fx- k 432) 2293)))
+           (x (cond
+                ((fx< k 0) 0.0)
+                ((fx= kind 0)
+                 (f64* (f64+ 0.54 (f64* 0.45 (mp/sin (f64* p 0.00095))))
+                       (f64+ (f64* 0.09 (mp/sin (f64+ ph (f64* p 0.01832595714594))))
+                             (f64+ (f64* 0.06 (mp/sin (f64+ ph (f64* p 0.05497787143782))))
+                                   (f64* 0.025 (mp/sin (f64* p 0.12828170002158)))))))
+                ((fx= kind 1)
+                 (f64+ (f64* 0.12 (mp/sin (f64+ ph (f64* p 0.05759586531581))))
+                       (f64+ (f64* 0.04 (mp/sin (f64* p 0.21598449493430)))
+                             (f64* 0.04 (mp/sin (f64* p 1.33517687777566))))))
+                ((fx>= u 480) 0.0)
+                (t
+                 (let* ((t (f64 u)) (w (mp/sin (f64* 0.006544984694978736 (f64+ t 0.5)))))
+                   (f64* (f64* 0.35 (f64* w w))
+                         (f64+ (mp/cos (f64* t (f64+ 0.06544984694978735 (f64* t 0.0004090615434361712))))
+                               (mp/cos (f64* t (f64+ 0.5235987755982988 (f64* t 0.000449967697779788)))))))))))
+      (gen-level-pcm n ch kind off (fx+ i 1) (f64-vec-set dst i x)))))
+
+;; Energy of `a[0..n)`, of `b[0..n)` and of their difference.
+(def- energies ((a f64-vec) (b f64-vec) (i i64) (n i64) (ea f64) (eb f64) (ed f64)) -> (values f64 f64 f64)
+  (if (fx>= i n)
+    (values ea eb ed)
+    (let* ((x (f64-vec-ref a i)) (y (f64-vec-ref b i)) (d (f64- x y)))
+      (energies a b (fx+ i 1) n (f64+ ea (f64* x x)) (f64+ eb (f64* y y)) (f64+ ed (f64* d d))))))
+
+;; Encode and decode frames `[f..nf)` and compare each with the input `delay` samples earlier. No frame may be over twice as loud as that
+;; input and over half as loud as the frame before it. None may be refused, and in the end the error energy is at
+;; most `max-err` times the input energy.
+(def- level-loop ((enc opus/OpusEncoder) (dec opus/OpusDecoder) (ch i64) (nsam i64) (kind i64) (delay i64) (f i64) (nf i64)
+                  (e-prev f64) (e-sig f64) (e-err f64) (max-err f64)) -> bool
+  (if (fx>= f nf)
+    (not (f64> e-err (f64* max-err e-sig)))
+    (let ((n (fx* nsam ch)) (at (fx* f nsam)))
+      (match (opus/opus-encode-packet enc (gen-level-pcm nsam ch kind at 0 (f64-vec-make n 0.0)) nsam)
+        ((res/Err _) nil)
+        ((res/Ok ep)
+         (match (opus/opus-decode-packet dec (opus/opusencodedpacket-bytes ep))
+           ((res/Err _) nil)
+           ((res/Ok dp)
+            (bind (e-in e-out e-diff)
+              (energies (gen-level-pcm nsam ch kind (fx- at delay) 0 (f64-vec-make n 0.0)) (opus/opusdecodedpacket-samples dp)
+                        0 n 0.0 0.0 0.0)
+              (and (or (f64< e-out (f64+ 0.001 (f64* 4.0 e-in))) (f64< (f64* 4.0 e-out) e-prev))
+                   (level-loop (opus/opusencodedpacket-encoder ep) (opus/opusdecodedpacket-decoder dp) ch nsam kind delay (fx+ f 1) nf
+                               e-out (f64+ e-sig e-in) (f64+ e-err e-diff) max-err))))))))))
+
+;; Run `level-loop` over `nf` frames of one SILK or Hybrid setting.
+(def- check-level ((mode toc/OpusMode) (bw toc/OpusBw) (ch i64) (nsam i64) (br i64) (kind i64) (nf i64) (max-err f64)) -> bool
+  (match (opus/opus-encoder-new ch mode bw br)
+    ((res/Err _) nil)
+    ((res/Ok enc)
+     (match (opus/opus-decoder-new ch)
+       ((res/Err _) nil)
+       ((res/Ok dec)
+        (level-loop enc dec ch nsam kind (match mode ((toc/ModeHybrid) 53) (_ 312)) 0 nf 0.0 0.0 0.0 max-err))))))
+
+;; Accepted SILK and Hybrid frames never decode far louder than their input: frames without a fitting gain in mono and in either stereo
+;; channel, quiet frames after a loud burst, a side channel that comes back, and high rates where pulses would reach their limit.
+(def- check-silk-levels () -> bool
+  (and (check-level (toc/ModeHybrid) (toc/BwFb) 2 480 8000 0 6 2.0)
+       (check-level (toc/ModeHybrid) (toc/BwFb) 1 960 6000 1 40 1.3)
+       (check-level (toc/ModeSilk) (toc/BwMb) 2 480 7000 0 66 2.0)
+       (check-level (toc/ModeSilk) (toc/BwWb) 2 480 8000 1 6 2.0)
+       (check-level (toc/ModeSilk) (toc/BwWb) 2 960 11000 0 6 2.0)
+       (check-level (toc/ModeSilk) (toc/BwMb) 2 960 13000 1 40 0.13)
+       (check-level (toc/ModeSilk) (toc/BwMb) 2 960 12000 2 4 2.0)
+       (check-level (toc/ModeSilk) (toc/BwMb) 1 960 8000 2 38 2.0)
+       (check-level (toc/ModeSilk) (toc/BwWb) 2 480 6000 2 80 2.0)
+       (check-level (toc/ModeSilk) (toc/BwWb) 1 480 10000 2 80 2.0)
+       (check-level (toc/ModeSilk) (toc/BwWb) 1 960 48000 2 6 0.315)
+       (check-level (toc/ModeSilk) (toc/BwWb) 1 960 128000 2 6 0.39)))
 
 ;; Check 3 consecutive `silk-encode-frame` outputs match pinned SHA-256 `want`.
 (def- check-silk-digest ((fs i64) (pcm f64-vec) (br i64) (want str)) -> bool
@@ -1085,14 +1144,13 @@
          (check-silk-exact-edges)
          (check-silk-round-err-i-edges)
          (check-silk-fit-rollback)
-         (let ((fit8 "opus: encoded frame does not fit in 8 bytes. The next payload size starts at 7200 bps and the frame may still not fit."))
-           (and (check-packet-fit-rollback (toc/ModeSilk) (toc/BwWb) 1 6000 fit8)
-                (check-packet-fit-rollback (toc/ModeSilk) (toc/BwWb) 2 6000 fit8)
-                (check-packet-fit-rollback (toc/ModeHybrid) (toc/BwFb) 2 6000 fit8)))
-         (check-packet-fit-rollback (toc/ModeSilk) (toc/BwWb) 2 7200
-           "opus: encoded frame does not fit in 9 bytes. The next payload size starts at 8000 bps and the frame may still not fit.")
+         ;; The least payload holds every voice and Hybrid frame, however loud.
+         (check-loud-fits (toc/ModeSilk) (toc/BwWb) 1 6000 6) (check-loud-fits (toc/ModeSilk) (toc/BwWb) 2 7200 6)
+         (check-loud-fits (toc/ModeSilk) (toc/BwMb) 2 6000 30) (check-loud-fits (toc/ModeSilk) (toc/BwNb) 2 6000 6)
+         (check-loud-fits (toc/ModeHybrid) (toc/BwFb) 2 6000 6) (check-loud-fits (toc/ModeHybrid) (toc/BwSwb) 1 6000 6)
          (check-celt-tight-payload)
-         (check-ogg-fit-error)
+         (check-ogg-packet-error)
+         (check-silk-levels)
          (check-silk-packet-hashes)
          multi-ogg-ok
          ;; Regression: opus_ogg mux rejects decreasing EOS granule and 61-bit wrap, head validates ranges, crc bounds-safe.

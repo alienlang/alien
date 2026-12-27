@@ -935,10 +935,11 @@
           (nsq-subfr-loop b2 in a a-sh b-q14 gain-q10 inv-g (fx+ i 1) (fx+ s-idx 1) rs1 oss offs blo)))))
 
   ;; Run closed-loop noise-shaped quantization across all `nb` subframes in one `!i64-vec` `buf` (zero per-subframe allocs/clones).
+  ;; `quiet` codes no pulses: a NaN target fails both pulse thresholds and stores a zero error, at no cost for normal frames.
   (def- nsq-all-subfrs ((k i64) (nb i64) (slen i64) (flen i64) (plen i64) (ord i64) (ltp-m i64) (sig i64) (interp-p bool)
                         (pitch-l i64-vec) (ltp-q14 i64-vec) (ltp-sc-q14 i64) (in i64-vec) (out-buf i64-vec)
                         (a0 i64-vec) (a1 i64-vec) (a0-sh i64-vec) (a1-sh i64-vec) (gains i64-vec)
-                        (off-q14 i64) (prev-g i64) (seed i64) (s-idx i64) (buf !i64-vec)) -> (values i64-vec i64)
+                        (off-q14 i64) (prev-g i64) (seed i64) (s-idx i64) (quiet bool) (buf !i64-vec)) -> (values i64-vec i64)
     (if (fx>= k nb)
       (values buf prev-g)
       (let* ((xq-b plen)
@@ -953,7 +954,7 @@
              (gk (i64-vec-ref gains k))
              (g-q10 (fxshr gk 6))
              (g-f64 (f64* (f64 g-q10) 5.960464477539063e-8))
-             (inv-g (if (f64> g-f64 1e-12) (f64/ 1.0 g-f64) 0.0))
+             (inv-g (cond (quiet (bits->f64 9221120237041090560)) ((f64> g-f64 1e-12) (f64/ 1.0 g-f64)) (t 0.0)))
              (lag (if (fx= sig 2) (i64-vec-ref pitch-l k) 0))
              (g-adj (if (not (fx= gk prev-g)) (sx/silk-div32-varq-exact prev-g gk 16) 65536))
              ((b1 !i64-vec)
@@ -992,7 +993,7 @@
              (nseed (i64-vec-ref b3 seed-ix))
              ((b4 !i64-vec) (copy-self-i64 (copy-self-i64 b3 slpc-b (fx+ slpc-b slen) 0 16) eb-b (fx+ eb-b slen) 0 16)))
         (nsq-all-subfrs (fx+ k 1) nb slen flen plen ord ltp-m sig interp-p pitch-l ltp-q14 ltp-sc-q14 in out-buf
-                        a0 a1 a0-sh a1-sh gains off-q14 gk nseed (fx+ s-idx slen) b4))))
+                        a0 a1 a0-sh a1-sh gains off-q14 gk nseed (fx+ s-idx slen) quiet b4))))
 
   ;; Encode one shell split (`encode_split`) on zero-alloc `EcEncFast`.
   (def- enc-shell-split ((enc !i64-vec) (c1 i64) (p i64) (tab i64-vec) (offs i64-vec)) -> !i64-vec
@@ -1265,13 +1266,13 @@
                           (silkchanenc-ds-hist c) (fx+ (silkchanenc-frame-cnt c) 1) (silktrial-gain-scale tr))
         (rc/ec-encf-to-enc (silktrial-ef tr)))))
 
-  ;; Evaluate one candidate `gain-scale` for single-channel SILK encoding using zero-alloc `EcEncFast`.
+  ;; Evaluate one candidate `gain-scale` for single-channel SILK encoding using zero-alloc `EcEncFast`. `quiet` codes no pulses.
   (def- try-encode-chan ((tbl st/SilkTables) (c SilkChanEnc) (in i64-vec) (a0 i64-vec) (a1 i64-vec)
                          (a0-sh i64-vec) (a1-sh i64-vec) (base-rms f64-vec)
                          (nlsf-i i64-vec) (nlsf-ic i64) (sig i64) (lag-idx i64) (cont i64) (per i64)
                          (ltp-i i64-vec) (ltp-q14 i64-vec) (pitch-l i64-vec)
                          (nb i64) (slen i64) (flen i64) (cond-p bool) (enc rc/EcEnc)
-                         (gain-scale f64)) -> (values i64 bool SilkTrial)
+                         (quiet bool) (gain-scale f64)) -> (values i64 bool SilkTrial)
     (let* ((fs (silkchanenc-fs-khz c))
            (ord (silkchanenc-lpc-order c))
            (wb-p (fx= ord 16))
@@ -1291,7 +1292,7 @@
       (bind (g-ind g-q16 new-lgi) (st/silk-gains-quant g-raw (silkchanenc-last-gain-idx c) cond-p nb)
         (bind (buf new-pg)
           (nsq-all-subfrs 0 nb slen flen plen ord ltp-m sig interp-p pitch-l ltp-q14 ltp-sc in (silkchanenc-out-buf c)
-                          a0 a1 a0-sh a1-sh g-q16 off-q14 (silkchanenc-prev-gain-q16 c) seed ltp-m b1)
+                          a0 a1 a0-sh a1-sh g-q16 off-q14 (silkchanenc-prev-gain-q16 c) seed ltp-m quiet b1)
           (let* (((ef0 !i64-vec) (rc/ec-encf-from-enc enc))
                  ((ef1 !i64-vec) (silk-encode-indices tbl ef0 fs wb-p nb cond-p sig g-ind nlsf-i nlsf-ic lag-idx cont per ltp-i seed))
                  (ef2 (silk-encode-pulses tbl ef1 buf sig 0 flen)))
@@ -1299,6 +1300,7 @@
                     (make-silktrial buf ef2 new-lgi new-pg sig lag-idx gain-scale)))))))
 
   ;; Warm-started damped-secant + geometric search on `gain-scale in [lo, hi]` to pack tightly into `budget-bits`.
+  ;; Returns `c` and `enc` unchanged when no candidate fits.
   (def- encode-chan-bsearch ((tbl st/SilkTables) (c SilkChanEnc) (in i64-vec) (a0 i64-vec) (a1 i64-vec)
                              (a0-sh i64-vec) (a1-sh i64-vec) (base-rms f64-vec)
                              (nlsf-i i64-vec) (nlsf-q15 i64-vec) (nlsf-ic i64) (sig i64) (lag-idx i64) (cont i64) (per i64)
@@ -1310,12 +1312,10 @@
       (if has-best
         (finish-encode-chan c best-t nlsf-q15 slen flen)
         (bind (uh err-hi nt) (try-encode-chan tbl c in a0 a1 a0-sh a1-sh base-rms nlsf-i nlsf-ic sig lag-idx cont per ltp-i ltp-q14 pitch-l
-                                              nb slen flen cond-p enc hi)
+                                              nb slen flen cond-p enc nil hi)
           (if (and (not err-hi) (fx<= uh budget-bits))
             (finish-encode-chan c nt nlsf-q15 slen flen)
-            (bind (_u0 _e0 nt0) (try-encode-chan tbl c (i64-vec-make flen 0) a1 a1 a1-sh a1-sh base-rms nlsf-i 4
-                                                 1 0 0 0 ltp-i ltp-q14 pitch-l nb slen flen cond-p enc 100.0)
-              (finish-encode-chan c nt0 nlsf-q15 slen flen)))))
+            (values c enc))))
       (let* ((mid
                (if (and (fx> u-lo budget-bits) (fx> u-hi 0) (fx< u-hi budget-bits) (f64< hi (f64* lo 2.5)))
                  (let* ((t0 (f64/ (f64 (fx- u-lo budget-bits)) (f64 (imax 1 (fx- u-lo u-hi)))))
@@ -1323,7 +1323,7 @@
                    (f64+ lo (f64* tc (f64- hi lo))))
                  (f64sqrt (f64* lo hi)))))
         (bind (used err-m nt) (try-encode-chan tbl c in a0 a1 a0-sh a1-sh base-rms nlsf-i nlsf-ic sig lag-idx cont per ltp-i ltp-q14 pitch-l
-                                               nb slen flen cond-p enc mid)
+                                               nb slen flen cond-p enc nil mid)
           (cond
             ((and (not err-m) (fx<= used budget-bits) (fx>= used (fx- budget-bits 2)))
              (finish-encode-chan c nt nlsf-q15 slen flen))
@@ -1349,7 +1349,7 @@
            (bf (f64 (imax 16 budget-bits))))
       (bind (u0 err0 nt0)
         (try-encode-chan tbl c in a0 a1 a0-sh a1-sh base-rms nlsf-i nlsf-ic sig lag-idx cont per ltp-i ltp-q14 pitch-l
-                         nb slen flen cond-p enc gs0)
+                         nb slen flen cond-p enc nil gs0)
         (cond
           ((and (not err0) (fx<= u0 budget-bits) (fx>= u0 (fx- budget-bits 2)))
            (finish-encode-chan c nt0 nlsf-q15 slen flen))
@@ -1358,7 +1358,7 @@
                   (gs1 (f64* gs0 (cond ((f64< rat 0.45) 0.45) ((f64> rat 0.92) 0.92) (t rat)))))
              (bind (u1 err1 nt1)
                (try-encode-chan tbl c in a0 a1 a0-sh a1-sh base-rms nlsf-i nlsf-ic sig lag-idx cont per ltp-i ltp-q14 pitch-l
-                                nb slen flen cond-p enc gs1)
+                                nb slen flen cond-p enc nil gs1)
                (cond
                  ((and (not err1) (fx<= u1 budget-bits) (fx>= u1 (fx- budget-bits 2)))
                   (finish-encode-chan c nt1 nlsf-q15 slen flen))
@@ -1374,7 +1374,7 @@
                   (gs1 (if (f64> gs1-raw 24.0) 24.0 gs1-raw)))
              (bind (u1 err1 nt1)
                (try-encode-chan tbl c in a0 a1 a0-sh a1-sh base-rms nlsf-i nlsf-ic sig lag-idx cont per ltp-i ltp-q14 pitch-l
-                                nb slen flen cond-p enc gs1)
+                                nb slen flen cond-p enc nil gs1)
                (cond
                  ((and (not err1) (fx<= u1 budget-bits) (fx>= u1 (fx- budget-bits 2)))
                   (finish-encode-chan c nt1 nlsf-q15 slen flen))
@@ -1384,6 +1384,70 @@
                  (t
                   (encode-chan-bsearch tbl c in a0 a1 a0-sh a1-sh base-rms nlsf-i nlsf-q15 nlsf-ic sig lag-idx cont per ltp-i ltp-q14 pitch-l
                                        nb slen flen cond-p enc budget-bits gs1 24.0 (if err1 0 u1) 0 0 6 nil nt0))))))))))
+
+  ;; Encode a frame without pulses. SILK decodes every zero pulse as +/-0.098 of the gain, so the excitation is `0.098 * gain-scale`
+  ;; times the residual level. The next frame starts its search from a high gain again.
+  (def- encode-quiet-chan ((tbl st/SilkTables) (c SilkChanEnc) (in i64-vec) (a1 i64-vec) (nlsf-i i64-vec) (nlsf-q15 i64-vec)
+                           (nb i64) (slen i64) (flen i64) (cond-p bool) (enc rc/EcEnc) (gain-scale f64)) -> (values SilkChanEnc rc/EcEnc)
+    (let* ((ord (silkchanenc-lpc-order c))
+           (a-sh (build-a-shape a1 ord 0 235.52 (i64-vec-make ord 0)))
+           (base-rms (compute-subfr-base-rms in a1 a1 ord slen 0 nb (f64-vec-make nb 0.0)))
+           (z (i64-vec-make nb 0)))
+      (bind (_u _e nt) (try-encode-chan tbl c in a1 a1 a-sh a-sh base-rms nlsf-i 4 1 0 0 0 z (i64-vec-make (fx* nb 5) 0) z
+                                        nb slen flen cond-p enc t gain-scale)
+        (finish-encode-chan c (make-silktrial (silktrial-buf nt) (silktrial-ef nt) (silktrial-lgi nt) (silktrial-pg nt) 1 0 16.0)
+                            nlsf-q15 slen flen))))
+
+  ;; True when frame `c1` (coded from `in` after `c0`) decodes to over twice the input RMS and to over half the RMS of the frame
+  ;; before it. The gain may only fall slowly, so the fading end of a loud passage is not an error.
+  (def- too-loud-p ((c0 SilkChanEnc) (c1 SilkChanEnc) (in i64-vec) (flen i64)) -> bool
+    (let* ((off (fx- (fx* 20 (silkchanenc-fs-khz c1)) flen))
+           (e-out (res-energy (silkchanenc-out-buf c1) off flen 0 0.0)))
+      (and (f64> e-out (f64* 4.0 (f64+ (res-energy in 0 flen 0 0.0) (f64* 400.0 (f64 flen)))))
+           (f64> (f64* 4.0 e-out) (res-energy (silkchanenc-out-buf c0) off flen 0 0.0)))))
+
+  ;; True when any pulse in `p[i..n)` sits at the +/-127 limit.
+  (def- clipped-p ((p i64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((fx>= (_cu/iabs (i64-vec-ref p i)) 127) t)
+      (t (clipped-p p (fx+ i 1) n))))
+
+  ;; Forget the coding error of earlier frames. Only the encoder's noise feedback reads it.
+  (def- chan-clear-error ((c SilkChanEnc)) -> SilkChanEnc
+    (make-silkchanenc (silkchanenc-fs-khz c) (silkchanenc-lpc-order c) (silkchanenc-last-gain-idx c) (silkchanenc-prev-gain-q16 c)
+                      (silkchanenc-slpc-q14 c) (i64-vec-make 16 0) (silkchanenc-out-buf c) (silkchanenc-prev-nlsf c)
+                      (silkchanenc-ec-prev-sig c) (silkchanenc-ec-prev-lag c) (silkchanenc-ds-hist c) (silkchanenc-frame-cnt c)
+                      (silkchanenc-last-gain-scale c)))
+
+  ;; Raise `gain-scale` until the frame fits and no pulse clips. Later tries also drop the old coding error, which a resonant
+  ;; shaping filter can turn into a new peak. A gain that is right already gives the same frame again.
+  ;; Returns `c` and `enc` unchanged when no gain works, or for a gain of 0, which can't be raised.
+  (def- encode-unclipped ((tbl st/SilkTables) (c SilkChanEnc) (in i64-vec) (a0 i64-vec) (a1 i64-vec)
+                          (a0-sh i64-vec) (a1-sh i64-vec) (base-rms f64-vec)
+                          (nlsf-i i64-vec) (nlsf-q15 i64-vec) (nlsf-ic i64) (sig i64) (lag-idx i64) (cont i64) (per i64)
+                          (ltp-i i64-vec) (ltp-q14 i64-vec) (pitch-l i64-vec)
+                          (nb i64) (slen i64) (flen i64) (cond-p bool) (enc rc/EcEnc)
+                          (budget-bits i64) (gain-scale f64)) -> (values SilkChanEnc rc/EcEnc)
+    (if (or (f64> gain-scale 24.0) (not (f64> gain-scale 0.0)))
+      (values c enc)
+      (bind (used err nt) (try-encode-chan tbl c in a0 a1 a0-sh a1-sh base-rms nlsf-i nlsf-ic sig lag-idx cont per ltp-i ltp-q14 pitch-l
+                                           nb slen flen cond-p enc nil gain-scale)
+        (if (or err (fx> used budget-bits) (clipped-p (silktrial-buf nt) 0 flen))
+          (encode-unclipped tbl (chan-clear-error c) in a0 a1 a0-sh a1-sh base-rms nlsf-i nlsf-q15 nlsf-ic sig lag-idx cont per ltp-i ltp-q14 pitch-l
+                            nb slen flen cond-p enc budget-bits (f64* gain-scale 1.5))
+          (finish-encode-chan c nt nlsf-q15 slen flen)))))
+
+  ;; Squared coding error `sum (out[off + i] - in[i])^2` over the last frame of `flen` samples in `out`.
+  (def- error-loop ((out i64-vec) (off i64) (in i64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n)
+      acc
+      (let ((d (f64 (fx- (i64-vec-ref out (fx+ off i)) (i64-vec-ref in i)))))
+        (error-loop out off in (fx+ i 1) n (f64+ acc (f64* d d))))))
+
+  ;; Coding error of the last frame of `c1`, which was coded from `in`.
+  (def- frame-error ((c1 SilkChanEnc) (in i64-vec) (flen i64)) -> f64
+    (error-loop (silkchanenc-out-buf c1) (fx- (fx* 20 (silkchanenc-fs-khz c1)) flen) in 0 flen 0.0))
 
   ;; Backward Schur-Cohn stability & inverse prediction gain check on Q12 LPC vector `a` (NaN-safe fail-closed).
   (def- schur-step ((cur f64-vec) (k i64) (inv-g f64)) -> bool
@@ -1454,9 +1518,11 @@
           (pick-nlsf-interp ctab in prev cur a1 ord half-n (fx+ ic 1) ic a0 e)
           (pick-nlsf-interp ctab in prev cur a1 ord half-n (fx+ ic 1) best-ic best-a best-e)))))
 
-  ;; Encode one channel's 10/20 ms SILK frame onto `enc`.
+  ;; Encode one channel's 10/20 ms SILK frame onto `enc`. A side channel that fits at no gain, or decodes far too loud, returns `c`
+  ;; and `enc` unchanged. Any other such frame becomes a quiet one: first with its own spectrum at 0.6 times the residual level. When
+  ;; that needs too many bits or is still too loud, it is flat at the lowest gain the bitstream allows.
   (def- encode-silk-chan ((tbl st/SilkTables) (cos256 f64-vec) (tw f64-vec) (c SilkChanEnc) (in i64-vec) (nb i64) (cond-p bool)
-                          (enc rc/EcEnc) (budget-bits i64)) -> (values SilkChanEnc rc/EcEnc)
+                          (enc rc/EcEnc) (budget-bits i64) (side-p bool)) -> (values SilkChanEnc rc/EcEnc)
     (let* ((fs (silkchanenc-fs-khz c))
            (ord (silkchanenc-lpc-order c))
            (wb-p (fx= ord 16))
@@ -1474,8 +1540,31 @@
             (if (fx< budget-bits 140)
               (values 1 0 0 0 (i64-vec-make nb 0) (i64-vec-make (fx* nb 5) 0) (i64-vec-make nb 0))
               (analyze-pitch tbl (silkchanenc-out-buf c) in a1 fs ord nb slen flen))
-            (encode-chan-fit tbl c in a0 a1 nlsf-i nlsf-q nlsf-ic sig lag-idx cont per ltp-i ltp-q14 pitch-l
-                             nb slen flen cond-p enc budget-bits))))))
+            (bind (cf ef) (encode-chan-fit tbl c in a0 a1 nlsf-i nlsf-q nlsf-ic sig lag-idx cont per ltp-i ltp-q14 pitch-l
+                                           nb slen flen cond-p enc budget-bits)
+              (let ((fits (not (fx= (silkchanenc-frame-cnt cf) (silkchanenc-frame-cnt c))))
+                    (err (frame-error cf in flen)))
+                (bind (c1 e1)
+                  ;; Under 10 dB SNR at a gain below the residual level, pulses reached their limit and the noise feedback ran away.
+                  (if (and fits (f64< (silkchanenc-last-gain-scale cf) 1.0) (f64> (f64* 10.0 err) (res-energy in 0 flen 0 0.0)))
+                    (bind (cr er) (encode-unclipped tbl c in a0 a1 (build-a-shape a0 ord 0 235.52 (i64-vec-make ord 0))
+                                                    (build-a-shape a1 ord 0 235.52 (i64-vec-make ord 0))
+                                                    (compute-subfr-base-rms in a0 a1 ord slen 0 nb (f64-vec-make nb 0.0))
+                                                    nlsf-i nlsf-q nlsf-ic sig lag-idx cont per ltp-i ltp-q14 pitch-l
+                                                    nb slen flen cond-p enc budget-bits (silkchanenc-last-gain-scale cf))
+                      (if (and (not (fx= (silkchanenc-frame-cnt cr) (silkchanenc-frame-cnt c))) (f64< (frame-error cr in flen) err))
+                        (values cr er)
+                        (values cf ef)))
+                    (values cf ef))
+                  (cond
+                    ((and fits (not (too-loud-p c c1 in flen))) (values c1 e1))
+                    (side-p (values c enc))
+                    (t
+                     (bind (c2 e2) (encode-quiet-chan tbl c in a1 nlsf-i nlsf-q nb slen flen cond-p enc 6.0)
+                       (if (or (rc/ecenc-error e2) (fx> (rc/ec-enc-tell e2) budget-bits) (too-loud-p c c2 in flen))
+                         (bind (flat-i flat-q flat-a) (quant-stable-lpc tbl cos256 a0-raw ord wb-p nil)
+                           (encode-quiet-chan tbl c in flat-a flat-i flat-q nb slen flen cond-p enc 0.0))
+                         (values c2 e2)))))))))))))
 
   ;; Quantize one stereo MS predictor `target` (Q13) against `silk-stereo-pred-q13`, returning `(values quant-q13 ix0 ix1 ix2)`.
   (def- quant-one-pred-sub ((target i64) (lo i64) (step i64) (i i64) (j i64)
@@ -1544,6 +1633,19 @@
   ;; Encode one 10 ms or 20 ms SILK frame onto an existing `EcEnc` (usable for SILK-only or Hybrid mode). Fails closed without mutating state or encoder on invalid `dur-half-ms` or short `pcm`.
   (def silk-encode-with-ec ((st SilkEncState) (pcm f64-vec) (dur-half-ms i64) (silk-budget-bits i64)
                             (enc rc/EcEnc)) -> (values SilkEncState rc/EcEnc)
+    (encode-silk-mode st pcm dur-half-ms silk-budget-bits enc
+                      (and (fx= (silkencstate-channels st) 2) (fx< silk-budget-bits 180))))
+
+  ;; Fresh side-channel state that keeps the input history `hist`. Decoders reset the side channel after a mid-only frame.
+  (def- side-chan-reset ((c SilkChanEnc) (hist f64-vec)) -> SilkChanEnc
+    (let ((n (chan-enc-new (silkchanenc-fs-khz c))))
+      (make-silkchanenc (silkchanenc-fs-khz n) (silkchanenc-lpc-order n) (silkchanenc-last-gain-idx n) (silkchanenc-prev-gain-q16 c)
+                        (silkchanenc-slpc-q14 n) (silkchanenc-err-q14 n) (silkchanenc-out-buf n) (silkchanenc-prev-nlsf n)
+                        (silkchanenc-ec-prev-sig n) (silkchanenc-ec-prev-lag n) hist 0 (silkchanenc-last-gain-scale n))))
+
+  ;; `silk-encode-with-ec` with a chosen stereo form. When the side channel doesn't fit, start over with the mid channel only.
+  (def- encode-silk-mode ((st SilkEncState) (pcm f64-vec) (dur-half-ms i64) (silk-budget-bits i64)
+                          (enc rc/EcEnc) (mid-only-p bool)) -> (values SilkEncState rc/EcEnc)
     (let ((ch (silkencstate-channels st)))
       (if (or (not (or (fx= dur-half-ms 20) (fx= dur-half-ms 40)))
               (fx< (f64-vec-len pcm) (fx* (fx* dur-half-ms 24) ch)))
@@ -1559,7 +1661,6 @@
                (nb (if (fx= dur-half-ms 20) 2 4))
                (flen (fx* nb (fx* 5 fs)))
                (n48 (fx* flen ratio))
-               (mid-only-p (and (fx= ch 2) (fx< silk-budget-bits 180)))
                ;; VAD=1, LBRR=0 for ch0; VAD=(0 if mid-only else 1), LBRR=0 for ch1
                (e0 (rc/ec-enc-bit-logp (rc/ec-enc-bit-logp enc 1 1) 0 1))
                (e1 (if (fx= ch 2)
@@ -1573,7 +1674,7 @@
                                             (silkchanenc-prev-nlsf c0) (silkchanenc-ec-prev-sig c0)
                                             (silkchanenc-ec-prev-lag c0) nh0 (silkchanenc-frame-cnt c0)
                                             (silkchanenc-last-gain-scale c0))))
-                (bind (c0-n e2) (encode-silk-chan tbl cos256 tw c0-h in0 nb nil e1 silk-budget-bits)
+                (bind (c0-n e2) (encode-silk-chan tbl cos256 tw c0-h in0 nb nil e1 silk-budget-bits nil)
                   (values (make-silkencstate 1 c0-n c1 (silkencstate-pred-prev-q13 st)
                                              (silkencstate-la-buf st) tbl fir cos256 tw) e2))))
             (bind (l0 nh0) (downsample-ch pcm (silkchanenc-ds-hist c0) fir 2 0 n48 ratio flen)
@@ -1606,20 +1707,22 @@
                                (e2 (enc-stereo-pred tbl e1 ix00 ix01 ix02 ix00 ix01 ix02)))
                           (if mid-only-p
                             (let ((e2m (rc/ec-enc-icdf e2 1 (st/silktables-stereo-mid-only-icdf tbl) 0 8)))
-                              (bind (c0-n e3) (encode-silk-chan tbl cos256 tw c0-h mid nb nil e2m silk-budget-bits)
-                                (values (make-silkencstate 2 c0-n c1-h new-pred (silkencstate-la-buf st) tbl fir cos256 tw) e3)))
+                              (bind (c0-n e3) (encode-silk-chan tbl cos256 tw c0-h mid nb nil e2m silk-budget-bits nil)
+                                (values (make-silkencstate 2 c0-n (side-chan-reset c1 nh1) new-pred (silkencstate-la-buf st) tbl fir cos256 tw) e3)))
                             (bind (_sr0 es)
                               (sub-stereo-pred-loop 0 flen ilen mid side-raw p1 dp1 t1 (i64-vec-make flen 0) 0.0)
                               (let* ((rat (f64/ (f64+ em 1.0) (f64+ (f64+ em (f64* 3.0 es)) 1.0)))
                                      (mfrac (f64+ 0.48 (f64* 0.22 rat)))
                                      (mid-b (round-i64 (f64* (f64 silk-budget-bits) mfrac)))
                                      (mv-off (fx- (fx* 20 fs) flen)))
-                                (bind (c0-n e3) (encode-silk-chan tbl cos256 tw c0-h mid nb nil e2 mid-b)
+                                (bind (c0-n e3) (encode-silk-chan tbl cos256 tw c0-h mid nb nil e2 mid-b nil)
                                   (let ((mid-xq (copy-i64-slice (i64-vec-make flen 0) 0 (silkchanenc-out-buf c0-n) mv-off 0 flen)))
                                     (bind (side-res _es1)
                                       (sub-stereo-pred-loop 0 flen ilen mid-xq side-raw p1 dp1 t1 (i64-vec-make flen 0) 0.0)
-                                      (bind (c1-n e4) (encode-silk-chan tbl cos256 tw c1-h side-res nb nil e3 silk-budget-bits)
-                                        (values (make-silkencstate 2 c0-n c1-n new-pred (silkencstate-la-buf st) tbl fir cos256 tw) e4))))))))))))))))))))
+                                      (bind (c1-n e4) (encode-silk-chan tbl cos256 tw c1-h side-res nb nil e3 silk-budget-bits t)
+                                        (if (fx= (silkchanenc-frame-cnt c1-n) (silkchanenc-frame-cnt c1))
+                                          (encode-silk-mode st pcm dur-half-ms silk-budget-bits enc t)
+                                          (values (make-silkencstate 2 c0-n c1-n new-pred (silkencstate-la-buf st) tbl fir cos256 tw) e4)))))))))))))))))))))
 
   ;; Delay interleaved 48 kHz PCM by `la-tot` samples using persistent lookahead FIFO `la`.
   (def- apply-lookahead ((pcm f64-vec) (la f64-vec) (n-tot i64) (la-tot i64)) -> (values f64-vec f64-vec)
