@@ -1,8 +1,11 @@
 ;;; tests/acr/win64/win64_acr_live.aln -- Native Windows runner for the ACR live suite.
 ;;; A stock Windows program, not an ACR one: cross-compile with --target win64 and link without a CRT.
 ;;; Usage: win64_acr_live.exe -- <directory of test .exe files> [--only <text>] [--require-cet]
+;;;        [--require-takeover]
 ;;;   --only <text>   run the cases whose name contains text and report the others as skipped
 ;;;   --require-cet   fail, instead of skipping, when strict hardware shadow stacks are unavailable
+;;;   --require-takeover   fail, instead of skipping, when SO_REUSEADDR cannot take over a plain listener. Without it
+;;;                   only Wine may skip that. Native runs must pass it
 ;;; The last line holds the cases that passed, failed and were skipped, and the size of the case table below, so
 ;;; nothing outside this file needs to know how many cases there are. Exit status 0 needs those three counts to add
 ;;; up to the table, and every case that was not filtered out and was not the strict shadow stack skip to have run.
@@ -22,6 +25,8 @@
 (extern-c wal-mb "MultiByteToWideChar" ((cp u32) (flags u32) (s c-str) (n i32) (dst c-ptr) (cap i32)) -> i32)
 (extern-c wal-wc "WideCharToMultiByte" ((cp u32) (flags u32) (s c-ptr) (n i32) (dst c-ptr) (cap i32) (fallback c-ptr) (used c-ptr)) -> i32)
 (extern-c wal-module "GetModuleFileNameW" ((image c-ptr) (buf c-ptr) (cap u32)) -> u32)
+(extern-c wal-loaded "GetModuleHandleW" ((name c-ptr)) -> i64)
+(extern-c wal-export "GetProcAddress" ((image i64) (name c-str)) -> i64)
 (extern-c wal-getenv "GetEnvironmentVariableW" ((name c-ptr) (buf c-ptr) (cap u32)) -> u32)
 (extern-c wal-setenv "SetEnvironmentVariableW" ((name c-ptr) (value c-ptr)) -> i32)
 (extern-c wal-cpus "GetActiveProcessorCount" ((group u32)) -> u32)
@@ -47,6 +52,8 @@
 (extern-c wal-write "WriteFile" ((handle i64) (buf c-ptr) (size u32) (got c-ptr) (overlapped c-ptr)) -> i32)
 (extern-c wal-close "CloseHandle" ((handle i64)) -> i32)
 (extern-c wal-create "CreateProcessW" ((app c-ptr) (cmd c-ptr) (ps c-ptr) (ts c-ptr) (inherit i32) (flags u32) (env c-ptr) (cwd c-ptr) (si c-ptr) (pi c-ptr)) -> i32)
+(extern-c wal-pid "GetProcessId" ((process i64)) -> u32)
+(extern-c wal-handles "GetProcessHandleCount" ((process i64) (count c-ptr)) -> i32)
 (extern-c wal-wait "WaitForSingleObject" ((handle i64) (ms u32)) -> u32)
 (extern-c wal-kill "TerminateProcess" ((process i64) (code u32)) -> i32)
 (extern-c wal-code "GetExitCodeProcess" ((process i64) (code c-ptr)) -> i32)
@@ -59,8 +66,10 @@
 (extern-c wal-sleep "Sleep" ((ms u32)) -> void)
 (extern-c wal-error-mode "SetErrorMode" ((mode u32)) -> u32)
 (extern-c wal-wsa-start "WSAStartup" ((version u32) (data c-ptr)) -> i32)
+(extern-c wal-wsa-stop "WSACleanup" () -> i32)
 (extern-c wal-wsa-error "WSAGetLastError" () -> i32)
 (extern-c wal-socket "socket" ((family i32) (kind i32) (proto i32)) -> i64)
+(extern-c wal-sockopt "setsockopt" ((s i64) (level i32) (name i32) (value c-ptr) (size i32)) -> i32)
 (extern-c wal-bind "bind" ((s i64) (addr c-ptr) (size i32)) -> i32)
 (extern-c wal-listen "listen" ((s i64) (backlog i32)) -> i32)
 (extern-c wal-name "getsockname" ((s i64) (addr c-ptr) (size c-ptr)) -> i32)
@@ -78,6 +87,8 @@
 ;;          peer   give the child a port whose raw peer half-closes and then counts what arrives
 ;;          mem    like plain, with at most 64 MiB of peak working set. The child reports that it is done and
 ;;                 waits for the last sample, so memory from its final milliseconds cannot slip past the poll
+;;          ports  like plain, but try to take the ports the child reports with SO_REUSEADDR, then let it go on and
+;;                 count its open handles each time it asks. No later count may be well above the first
 ;;          cet    like plain, but under strict hardware shadow stacks or not at all
 ;;   cpu    least child CPU time as a percentage of wall time, zero for no demand. Above 100 needs two threads
 ;;          running at once.
@@ -96,6 +107,16 @@
 ;; that ran, so they stand beside the case counts rather than inside them.
 (struct LiveTally
   (passed i64) (failed i64) (skipped i64) (ran i64) (cet i64) (filtered i64) (child i64))
+
+;; Options after the stage directory.
+(struct LiveOpts (only str) (need-cet bool) (need-takeover bool))
+
+;; One attempt to bind a port of one IPv4 address. The socket of a bound one is open only until the with-bind that made
+;; it returns.
+;;   state   bound    the bind worked, which on a port in use is a takeover whatever listen says later
+;;           refused  the bind failed because another socket holds the port
+;;           failed   anything else, which note explains. It says nothing about the port
+(struct PortTry (state sym) (sock i64) (port i64) (note str))
 
 ;;; Win32 values -------------------------------------------------------------------------------------------
 
@@ -416,6 +437,226 @@
         (ffi-free-buf buf 512)
         (if ok (cons s port) (error (cat "raw peer setup failed, error " (str (wal-wsa-error)))))))))
 
+;; 127.0.0.1 as a number.
+(def- loopback-ip () -> i64 2130706433)
+
+;; The byte of ip that starts at bit shift.
+(def- ip-byte ((ip i64) (shift i64)) -> i64
+  (fxand (fxshr ip shift) 255))
+
+;; ip in dotted form.
+(def- ip-text ((ip i64)) -> str
+  (cat (str (ip-byte ip 24)) "." (str (ip-byte ip 16)) "." (str (ip-byte ip 8)) "." (str (ip-byte ip 0))))
+
+;; A Winsock call that failed for a reason other than a port in use.
+(def- port-failed ((call str) (port i64) (e i64)) -> PortTry
+  (make-PortTry 'failed -1 port (cat call " error " (str e))))
+
+;; What a bind of s to port says about that port. Only WSAEADDRINUSE and WSAEACCES mean that another socket holds it.
+(def- bind-outcome ((s i64) (port i64) (rc i64) (e i64)) -> PortTry
+  (cond
+    ((fx= rc 0) (make-PortTry 'bound s port ""))
+    ((or (fx= e 10048) (fx= e 10013)) (make-PortTry 'refused -1 port ""))
+    (t (port-failed "bind" port e))))
+
+;; Set option on s, unless it is 0, and bind s to ip and port. Read each error code before any other call can change it.
+(def- bind-socket ((s i64) (ip i64) (port i64) (option i64) (buf int)) -> PortTry !ffi
+  (ffi-write-i64 buf 0 0)
+  (ffi-write-i64 buf 8 0)
+  (ffi-write-u8 buf 0 2)
+  (ffi-write-u8 buf 2 (fxshr port 8))
+  (ffi-write-u8 buf 3 (fxand port 255))
+  (ffi-write-u8 buf 4 (ip-byte ip 24))
+  (ffi-write-u8 buf 5 (ip-byte ip 16))
+  (ffi-write-u8 buf 6 (ip-byte ip 8))
+  (ffi-write-u8 buf 7 (ip-byte ip 0))
+  (ffi-write-i32 buf 16 1)
+  (let* ((set (if (fx= option 0) 0 (wal-sockopt s 65535 option (ffi-ptr-add buf 16) 4)))
+         (e (if (fx= set 0) 0 (wal-wsa-error))))
+    (if (not (fx= set 0)) (port-failed "setsockopt" port e)
+      (let* ((rc (wal-bind s buf 16)) (e (if (fx= rc 0) 0 (wal-wsa-error))))
+        (bind-outcome s port rc e)))))
+
+;; Bind a new TCP socket to port on address ip, where port 0 picks a free one, and run f on the outcome. option is 0 for
+;; a plain socket, 4 for SO_REUSEADDR as a process that wants to take over a port would set it, or -5 for
+;; SO_EXCLUSIVEADDRUSE. Each cleanup is in place before the bind, so the socket and the Winsock reference are released
+;; whatever fails in the bind or in f.
+(def- (with-bind a !e) ((ip i64) (port i64) (option i64) (f (fn (PortTry) a !e))) -> a (!ffi !e)
+  (let* ((buf (ffi-alloc-buf 512)) (started (wal-wsa-start 514 buf)))
+    (unwind-protect
+      (if (not (fx= started 0)) (f (port-failed "WSAStartup" port started))
+        (let* ((s (wal-socket 2 1 6)) (e (if (fx>= s 0) 0 (wal-wsa-error))))
+          (unwind-protect
+            (f (if (fx>= s 0) (bind-socket s ip port option buf) (port-failed "socket" port e)))
+            (if (fx>= s 0) (wal-closesocket s) nil))))
+      (progn (if (fx= started 0) (wal-wsa-stop) nil) (ffi-free-buf buf 512)))))
+
+;; The outcome of a bind whose socket is closed again at once.
+(def- port-probe ((ip i64) (port i64) (option i64)) -> PortTry !ffi
+  (with-bind ip port option (lambda ((r PortTry)) r)))
+
+;; Listen on a bound port and fill in its number. The socket still belongs to with-bind.
+(def- port-listen ((r PortTry)) -> PortTry !ffi
+  (if (not (eq (PortTry-state r) 'bound)) r
+    (let* ((s (PortTry-sock r)) (up (wal-listen s 5)) (e (if (fx= up 0) 0 (wal-wsa-error))) (buf (ffi-alloc-buf 32)))
+      (ffi-write-i32 buf 16 16)
+      (let* ((named (if (fx= up 0) (wal-name s buf (ffi-ptr-add buf 16)) 0)) (e2 (if (fx= named 0) 0 (wal-wsa-error)))
+             (port (fx+ (fx* (ffi-read-u8 buf 2) 256) (ffi-read-u8 buf 3))))
+        (ffi-free-buf buf 32)
+        (cond
+          ((not (fx= up 0)) (port-failed "listen" (PortTry-port r) e))
+          ((not (fx= named 0)) (port-failed "getsockname" (PortTry-port r) e2))
+          (t (make-PortTry 'bound s port "")))))))
+
+;; Try to take a port over with SO_REUSEADDR from a plain listener, which set no option at all. Windows allows that,
+;; which is why Alien never sets the option. Wine refuses, and then a refused takeover proves nothing.
+(def- takeover-control () -> PortTry !ffi
+  (with-bind (loopback-ip) 0 0
+    (lambda ((bound PortTry))
+      (let ((victim (port-listen bound)))
+        (if (eq (PortTry-state victim) 'bound) (port-probe (loopback-ip) (PortTry-port victim) 4)
+          (make-PortTry 'failed -1 0 (cat "no port for the plain listener, " (PortTry-note victim))))))))
+
+;; Address of an ntdll function, or 0.
+(def- ntdll-export ((name str)) -> i64 !ffi
+  (let ((image (with-wide "ntdll.dll" (lambda ((w int)) (wal-loaded w)))))
+    (if (fx= image 0) 0 (wal-export image name))))
+
+;; True on Wine alone, whose ntdll exports a function that Windows does not have.
+(def- wine-p () -> bool !ffi
+  (not (fx= (ntdll-export "wine_get_version") 0)))
+
+;; The last argument of the port sharing case: yes where the control took the port, no where Wine refused it and may
+;; skip, and otherwise the reason why the case must fail without running.
+(def- takeover-answer ((control PortTry) (wine bool) (required bool)) -> str
+  (cond
+    ((eq (PortTry-state control) 'bound) "yes")
+    ((not (eq (PortTry-state control) 'refused)) (cat "blocked: takeover control: " (PortTry-note control)))
+    (required "blocked: SO_REUSEADDR did not take over a plain listener, which --require-takeover demands")
+    ((not wine) "blocked: SO_REUSEADDR did not take over a plain listener, and only Wine may refuse that")
+    (t "no")))
+
+;; Why a case must fail without running, or an empty string.
+(def- blocked-why ((args (list str))) -> str
+  (cond
+    ((null args) "")
+    ((s/starts-with (car args) "blocked: ") (sub (car args) 9 (len (car args))))
+    (t (blocked-why (cdr args)))))
+
+;; True when every byte of text from i is an ASCII digit.
+(def- digits-from ((text str) (i i64)) -> bool
+  (or (fx>= i (len text)) (and (fx>= (byte text i) 48) (fx<= (byte text i) 57) (digits-from text (fx+ i 1)))))
+
+;; The port a child wrote in plain ASCII digits, or -1 for any other text.
+(def- port-number ((text str)) -> i64
+  (let ((port (if (and (fx> (len text) 0) (fx<= (len text) 5) (digits-from text 0)) (int text) -1)))
+    (if (and (fixnump port) (fx> port 0) (fx< port 65536)) port -1)))
+
+;; Addresses at which to attack the listed port number i. The child lists its 127.0.0.1 listener first. The second one
+;; is on 0.0.0.0 and so holds the port on every address. 127.0.0.2 shows that: a listener on 127.0.0.1 leaves it free.
+(def- attacked-ips ((i i64)) -> (list i64)
+  (if (fx= i 1) (list (loopback-ip)) (list (loopback-ip) (fx+ (loopback-ip) 1) 0)))
+
+;; Try to take port at each of ips. Returns a note for the first success or for an attempt that proves nothing, or an
+;; empty string when every address was refused.
+(def- take-port ((ips (list i64)) (port i64) (i i64)) -> str !ffi
+  (if (null ips) ""
+    (let ((r (port-probe (car ips) port 4)) (where (cat (ip-text (car ips)) ":" (str port))))
+      (cond
+        ((eq (PortTry-state r) 'refused) (take-port (cdr ips) port i))
+        ((eq (PortTry-state r) 'bound)
+         (cat "another process took listed port " (str i) ", " where ", with SO_REUSEADDR"))
+        (t (cat "could not attack " where ": " (PortTry-note r)))))))
+
+;; Try to take each port from the child that holds it. i is the place of the first one in the child's list. Returns the
+;; first note, or an empty string when every attempt was refused.
+(def- take-ports ((ports (list str)) (i i64)) -> str !ffi
+  (if (null ports) ""
+    (let ((port (port-number (car ports))))
+      (if (fx< port 0) (cat "child reported a bad port: " (shown-line (car ports)))
+        (let ((note (take-port (attacked-ips i) port i)))
+          (if (equal note "") (take-ports (cdr ports) (fx+ i 1)) note))))))
+
+;; Entries of a system handle list from i on that belong to process pid. Each takes 40 bytes after a head of 16, and its
+;; process id is at byte 8.
+(def- owned-handles ((all int) (i i64) (total i64) (pid i64) (n i64)) -> i64 !ffi
+  (if (fx>= i total) n
+    (owned-handles all (fx+ i 1) total pid (if (fx= (ffi-read-i64 all (fx+ 24 (fx* i 40))) pid) (fx+ n 1) n))))
+
+;; Open handles of process pid in the system handle list (SystemExtendedHandleInformation, 64), which query, the address
+;; of NtQuerySystemInformation, writes to a buffer of size bytes. Retry with a larger one up to 64 MiB while the list does
+;; not fit, which is STATUS_INFO_LENGTH_MISMATCH. The negated status when there is no whole list to count.
+(def- listed-handles ((query i64) (pid i64) (size i64)) -> i64 !ffi
+  (let* ((buf (ffi-alloc-buf size)) (st (call-c-fn (c-fn (i32 c-ptr u32 c-ptr) -> u32) query 64 buf size 0))
+         (n (if (fx= st 0) (owned-handles buf 0 (ffi-read-i64 buf 0) pid 0) (fx- 0 st))))
+    (ffi-free-buf buf size)
+    (if (and (fx= st 3221225476) (fx< size 67108864)) (listed-handles query pid (fx* size 4)) n)))
+
+;; An error code as a failed count, which is negative even when Windows left no code.
+(def- count-error ((e i64)) -> i64
+  (if (fx> e 0) (fx- 0 e) -1))
+
+;; Open handles of a child, or a negated error code. Windows counts them itself. Wine 11.22 has only a stub, which
+;; succeeds with zero, but its system handle list is exact. Neither way touches the handles: duplicating a socket's
+;; handle would disturb Winsock's own reference count.
+(def- open-handles ((proc i64)) -> i64 !ffi
+  (let ((buf (ffi-alloc-buf 8)))
+    (ffi-write-i64 buf 0 0)
+    (let* ((ok (fx> (wal-handles proc buf) 0)) (e (if ok 0 (wal-error))) (n (ffi-read-i64 buf 0)))
+      (ffi-free-buf buf 8)
+      (cond
+        ((not ok) (count-error e))
+        ((fx> n 0) n)
+        (t (let* ((pid (wal-pid proc)) (query (if (fx= pid 0) 0 (ntdll-export "NtQuerySystemInformation"))))
+             (if (fx= query 0) (count-error (wal-error)) (listed-handles query pid 4096))))))))
+
+;; Handles that a child may gain for reasons of its own, such as a thread pool thread or a file it is about to close.
+;; A socket left open by every start in a burst of 64 is far above this.
+(def- handle-slack () -> i64 16)
+
+;; Open handles of a child that waits for the answer. first is its first count, or 0 for none yet. A later count that
+;; is more than handle-slack above it is taken again, up to tries times, because the system may close some handles late.
+(def- settled-handles ((proc i64) (first i64) (tries i64)) -> i64 !ffi
+  (let ((n (open-handles proc)))
+    (if (or (fx= first 0) (fx<= n (fx+ first (handle-slack))) (fx<= tries 0)) n
+      (progn (wal-sleep 50) (settled-handles proc first (fx- tries 1))))))
+
+;; What handle count i, which found n open handles, says about a child whose first count found first.
+(def- handle-note ((i i64) (n i64) (first i64)) -> str
+  (cond
+    ((fx< n 0) (cat "handle count " (str i) " failed, error " (str (fx- 0 n))))
+    ((fx= n 0) (cat "handle count " (str i) " found no open handle"))
+    ((and (fx> i 1) (fx> n (fx+ first (handle-slack))))
+     (cat "child kept " (str (fx- n first)) " more handles open at handle count " (str i)))
+    (t "")))
+
+;; After the port attack, count the child's handles each of the four times it asks for that, starting with count i, and
+;; then wait for its end. Keep the first note.
+(def- await-counts ((proc i64) (deadline i64) (ports str) (go str) (i i64) (first i64) (note str)) -> (tuple sym i64 str) (!io !ffi)
+  (if (and (fx<= i 4) (exists-p (cat ports "." (str i))))
+    (let* ((n (settled-handles proc first 10)) (refused (release-child (cat go "." (str i)))))
+      (if (not (equal refused "")) (vec 'broken 0 refused)
+        (await-counts proc deadline ports go (fx+ i 1) (if (fx= i 1) n first)
+          (if (equal note "") (handle-note i n first) note))))
+    (let ((r (poll-child proc 10 deadline)))
+      (cond
+        ((eq r 'run) (await-counts proc deadline ports go i first note))
+        ((and (eq r 'exit) (fx<= i 4) (equal note "")) (vec r 0 (cat "child ended before handle count " (str i))))
+        (t (vec r 0 note))))))
+
+;; Wait for a child that publishes the ports it listens on, attack them once, create go, and serve its handle counts.
+(def- await-ports ((proc i64) (deadline i64) (ports str) (go str)) -> (tuple sym i64 str) (!io !ffi)
+  (let ((r (poll-child proc 10 deadline)))
+    (cond
+      ((not (eq r 'run)) (vec r 0 (if (eq r 'exit) "child ended without reporting its ports" "")))
+      ((not (exists-p ports)) (await-ports proc deadline ports go))
+      (t (let* ((h (with-wide ports (lambda ((w int)) (wal-open w 2147483648 3 0 3 128 0))))
+                (took (if (fx= h -1) (cat "cannot read the child's ports, error " (str (wal-error)))
+                        (let ((xs (s/split-char (read-capture h) 32)))
+                          (if (fx= (length xs) 2) (take-ports xs 1) "child did not report two ports"))))
+                (refused (release-child go)))
+           (if (equal refused "") (await-counts proc deadline ports go 1 0 took) (vec 'broken 0 refused)))))))
+
 ;; Receive what is available. Returns the chunks and whether the stream ended, or an error note.
 (def- peer-recv ((s i64) (buf int) (acc (list str))) -> (tuple (list str) bool str) !ffi
   (let ((n (wal-recv s buf 65536 0)))
@@ -470,9 +711,9 @@
 
 ;; Create the release file, saying why not when Windows refuses. Throwing here would leave the child running
 ;; with nobody to stop it, so the caller turns this into a broken run and the usual cleanup kills the child.
-(def- release-memory ((path str)) -> str !ffi
+(def- release-child ((path str)) -> str !ffi
   (let ((h (with-wide path (lambda ((w int)) (wal-open w 1073741824 3 0 2 128 0)))))
-    (if (fx= h -1) (cat "the runner could not release the memory child, error " (str (wal-error)))
+    (if (fx= h -1) (cat "the runner could not release the child, error " (str (wal-error)))
       (progn (wal-close h) ""))))
 
 ;; Wait for a memory child, which creates done when its work is over and then waits for sampled. The one sample
@@ -486,7 +727,7 @@
       (cond
         ((eq r 'exit) (vec 'exit final "memory child ended before the runner took its final sample"))
         ((eq r 'run)
-         (let ((refused (release-memory sampled)))
+         (let ((refused (release-child sampled)))
            (if (not (equal refused "")) (vec 'broken final refused)
              (await-mem proc deadline done sampled final t
                (if (fx= final 0) "the runner could not take a final memory sample" note)))))
@@ -522,11 +763,14 @@
 (def- not-run ((why str)) -> LiveRun
   (make-LiveRun 'unstarted 0 "" "" 0 0 "unknown" why 0 "" ""))
 
-;; Wait for a child that writes to a file and has no peer: a memory case gets the handshake, the rest a poll.
+;; Wait for a child that writes to a file and has no peer: memory and port cases get their handshake, the rest a poll.
 (def- await-file ((proc i64) (deadline i64) (dir str) (mode sym)) -> (tuple sym i64 str) (!io !ffi)
-  (if (eq mode 'mem)
-    (await-mem proc deadline (cat dir "/memory-done.txt") (cat dir "/memory-sampled.txt") 0 nil "")
-    (let ((r (await-peak proc deadline 0))) (vec (car r) (cdr r) ""))))
+  (cond
+    ((eq mode 'mem)
+     (await-mem proc deadline (cat dir "/memory-done.txt") (cat dir "/memory-sampled.txt") 0 nil ""))
+    ((eq mode 'ports)
+     (await-ports proc deadline (cat dir "/ports.txt") (cat dir "/ports-tried.txt")))
+    (t (let ((r (await-peak proc deadline 0))) (vec (car r) (cdr r) "")))))
 
 ;; Run a child whose output goes to a file. In peer mode extra holds the raw listener.
 (def- run-file ((args (list str)) (dir str) (ms i64) (ls i64) (mode sym)) -> LiveRun (!io !ffi)
@@ -801,13 +1045,16 @@
     (t "")))
 
 ;; Skip lines a named case may report from inside itself, by prefix. Windows may refuse symbolic links, and the
-;; link directory this runner builds holds neither a hard link nor a junction, so the file programs say so. Every
-;; other case may report none, and neither may these say anything else.
-(def- child-skip-prefixes ((name str)) -> (list str)
+;; link directory this runner builds holds neither a hard link nor a junction, so the file programs say so. The port
+;; sharing case may skip the takeover only when the runner told it that Wine refuses one. Every other case may report
+;; none, and neither may these say anything else.
+(def- child-skip-prefixes ((name str) (args (list str))) -> (list str)
   (cond
     ((equal name "stock/files") '("[SKIP] no hard link" "[SKIP] no link " "[SKIP] no file links"))
     ((or (equal name "dirty/files-w1") (equal name "dirty/files-w4-budget1"))
      '("[SKIP] win64_dirty_cancel links: cannot create them"))
+    ((and (equal name "winsock/port-sharing") (equal (nth 2 args) "no"))
+     '("[SKIP] win64_port_sharing takeover: this system refuses SO_REUSEADDR on every listening port"))
     (t nil)))
 
 ;; True when line starts with one of prefixes.
@@ -819,7 +1066,7 @@
 (def- refused-skips-from ((c LiveCase) (skips (list str)) (acc (list str))) -> (list str)
   (if (null skips) (reverse acc)
     (refused-skips-from c (cdr skips)
-      (if (any-prefix (car skips) (child-skip-prefixes (LiveCase-name c))) acc (cons (car skips) acc)))))
+      (if (any-prefix (car skips) (child-skip-prefixes (LiveCase-name c) (LiveCase-args c))) acc (cons (car skips) acc)))))
 
 ;; The child skip lines this case was never declared to report.
 (def- refused-skips ((c LiveCase) (skips (list str))) -> (list str)
@@ -871,9 +1118,10 @@
   (make-LiveCase name exe args env ms 0 out "" 'plain 0))
 
 ;; Waves 2, 4 and 5. In args, @dir is an empty directory, @links one with links, @release a path in @dir,
-;; @port the raw peer, and @memory-done with @memory-sampled the two ends of the memory handshake.
+;; @port the raw peer, @memory-done with @memory-sampled the two ends of the memory handshake, and @ports with
+;; @ports-tried those of the port handshake. takeover is what takeover-answer says about this machine.
 ;; The stock file program also runs here, because Wine does not enforce the path length limit.
-(def- port-cases () -> (list LiveCase)
+(def- port-cases ((takeover str)) -> (list LiveCase)
   (let* ((abi "win64_fiber_abi.exe") (waits "win64_wait_races.exe") (dirty "win64_dirty_cancel.exe") (net "win64_winsock_reactor.exe")
          (memory (lambda ((mode str) (env (list (pair str str)))) -> LiveCase
                    (make-LiveCase (cat "msg-memory/" mode) "win64_msg_memory.exe" (list mode "@memory-done" "@memory-sampled") env 120000 0
@@ -958,7 +1206,9 @@
       (make-LiveCase "winsock/faults-normal-build" net '("faults") (sched 1 0 0 0) 90000 1 ""
         "LispError: win64_winsock_reactor FAIL: packet after two resets: 4 bytes from 127.0.0.1\n*" 'plain 0)
       (make-LiveCase "winsock/half-close" net '("half-close" "@port") (sched 2 0 0 0) 60000 0
-        "PASS win64_winsock_reactor: mode=half-close sent=16777227\n" "" 'peer 0))))
+        "PASS win64_winsock_reactor: mode=half-close sent=16777227\n" "" 'peer 0)
+      (make-LiveCase "winsock/port-sharing" "win64_port_sharing.exe" (list "@ports" "@ports-tried" takeover) (sched 2 0 0 0) 60000 0
+        "PASS win64_port_sharing: listeners=2 http=8 refused=192 together=8\n" "" 'ports 0))))
 
 ;; Wave 3: portable suites that build for Windows unchanged. Timings are numbers, everything else is exact.
 (def- shared-cases () -> (list LiveCase)
@@ -1066,6 +1316,8 @@
                 ((equal a "@port") (str port))
                 ((equal a "@memory-done") (cat dir "/memory-done.txt"))
                 ((equal a "@memory-sampled") (cat dir "/memory-sampled.txt"))
+                ((equal a "@ports") (cat dir "/ports.txt"))
+                ((equal a "@ports-tried") (cat dir "/ports-tried.txt"))
                 (t a))
           acc)))))
 
@@ -1080,6 +1332,7 @@
          (user (fill-args (LiveCase-args c) dir exe (cdr peer) nil)) (args (cons exe (if (null user) nil (cons "--" user))))
          (r (cond
               ((not (exists-p exe)) (not-run (cat "missing " exe)))
+              ((not (equal (blocked-why user) "")) (not-run (blocked-why user)))
               ((eq mode 'stall) (run-stall args dir (cat dir "/release.txt") (LiveCase-ms c)))
               ((eq mode 'print-big) (run-pipe args dir (LiveCase-ms c)))
               ((member mode '(stdin stdin-message stdin-many stdin-flood)) (run-stdin args dir (LiveCase-ms c) mode))
@@ -1317,8 +1570,72 @@
   (if (fx>= i n) n
     (progn (ffi-write-u8 buf i 1) (touch-pages buf (fx+ i 4096) n))))
 
+;; Run f while a self-check child listens on a free port of address ip, or fail.
+(def- (with-port a !e) ((ip i64) (option i64) (f (fn (PortTry) a !e))) -> a (!ffi !e)
+  (with-bind ip 0 option
+    (lambda ((bound PortTry))
+      (let ((r (port-listen bound)))
+        (if (eq (PortTry-state r) 'bound) (f r)
+          (error (cat "win64_acr_live: self-check child: no port to offer, " (PortTry-note r))))))))
+
+;; A port that nobody holds.
+(def- unheld-port () -> i64 !ffi
+  (with-port (loopback-ip) 0 (lambda ((r PortTry)) (PortTry-port r))))
+
+;; Publish a held port and a second one in one step, then wait for the attack on them.
+(def- publish-ports ((ports str) (go str) (held PortTry) (second i64)) -> bool (!fs !ffi)
+  (let ((part (cat ports ".part")))
+    (write-file part (cat (str (PortTry-port held)) " " (str second)))
+    (and (sys-rename part ports) (wait-file go 4000))))
+
+;; Publish a 127.0.0.1 port that this child holds exclusively, and in second place either a free port or the same one
+;; again. The runner must be refused the first, go on, and report the second: a free port right away, and the held one
+;; at 127.0.0.2, because its listener is not on every address. Whatever fails, the held port is closed.
+(def- offer-ports ((ports str) (go str) (free bool)) -> i64 (!fs !ffi)
+  (with-port (loopback-ip) -5
+    (lambda ((held PortTry))
+      (if (publish-ports ports go held (if free (unheld-port) (PortTry-port held))) 0 9))))
+
+;; port-probe without its cleanup. The child already holds a Winsock reference.
+(def- leaky-bind ((port i64)) -> PortTry !ffi
+  (let* ((buf (ffi-alloc-buf 512)) (r (bind-socket (wal-socket 2 1 6) (loopback-ip) port -5 buf)))
+    (ffi-free-buf buf 512)
+    r))
+
+;; Fail n times to bind port, which this child holds. With leak, leave each new socket open, as a listener start would
+;; that forgot closesocket after its bind failed. Returns whether every bind was refused.
+(def- refused-binds ((port i64) (leak bool) (n i64)) -> bool !ffi
+  (or (fx<= n 0)
+      (let ((r (if leak (leaky-bind port) (port-probe (loopback-ip) port -5))))
+        (and (eq (PortTry-state r) 'refused) (refused-binds port leak (fx- n 1))))))
+
+;; Throw n times while with-bind holds a bound socket, which must be closed all the same. Only the error that is thrown
+;; with a bound socket counts, so a failed bind or any other error returns nil.
+(def- thrown-binds ((n i64)) -> bool (!try !ffi)
+  (or (fx<= n 0)
+      (let* ((held "thrown-binds-sentinel")
+             (r (xa-try (lambda ()
+                  (with-bind (loopback-ip) 0 -5
+                    (lambda ((b PortTry)) (error (if (eq (PortTry-state b) 'bound) held "thrown-binds: no bound socket"))))))))
+        (and (not (eq (at r 0) 'ok)) (equal (at r 1) held) (thrown-binds (fx- n 1))))))
+
+;; Ask for handle counts i to 4, with 64 refused binds before the last one. Without leak, 64 more binds then throw.
+(def- ask-counts ((ports str) (go str) (port i64) (leak bool) (i i64)) -> bool (!fs !try !ffi)
+  (or (fx> i 4)
+      (and (or (fx< i 4) (and (refused-binds port leak 64) (or leak (thrown-binds 64))))
+           (progn (write-file (cat ports "." (str i)) "count") (wait-file (cat go "." (str i)) 4000))
+           (ask-counts ports go port leak (fx+ i 1)))))
+
+;; Publish two ports that no attack can take, and then have the open handles counted.
+(def- offer-counts ((ports str) (go str) (leak bool)) -> i64 (!fs !try !ffi)
+  (with-port (loopback-ip) -5
+    (lambda ((held PortTry))
+      (with-port 0 -5
+        (lambda ((any PortTry))
+          (if (and (publish-ports ports go held (PortTry-port any)) (ask-counts ports go (PortTry-port held) leak 1)) 0 9))))))
+
 ;; Bodies of the self-check children, which run this same executable.
-(def- self-child ((kind str) (rest (list str))) -> i64 (!io !ffi)
+(def- self-child ((kind str) (rest (list str))) -> i64 (!io !fs !try !ffi)
   (cond
     ((equal kind "ok") (print (cat "child ok 12.5 " (env-or "ALIEN_ACR_WORKERS" "none"))) 0)
     ((equal kind "skippy") (print "[SKIP] child item") (print "child skippy") 0)
@@ -1337,6 +1654,10 @@
      (let* ((n 100663296) (buf (ffi-alloc-buf n)) (_t (touch-pages buf 0 n)) (code (memory-handshake rest)))
        (if (fx= code 0) (print "child late memory") nil)
        code))
+    ((equal kind "free-port") (print "child ports") (offer-ports (nth 0 rest) (nth 1 rest) t))
+    ((equal kind "loopback-ports") (print "child ports") (offer-ports (nth 0 rest) (nth 1 rest) nil))
+    ((equal kind "closed-sockets") (print "child ports") (offer-counts (nth 0 rest) (nth 1 rest) nil))
+    ((equal kind "leaked-sockets") (print "child ports") (offer-counts (nth 0 rest) (nth 1 rest) t))
     ((equal kind "args") (print (cat "child args " (string-join rest "|"))) 0)
     ((equal kind "code") (print "child code") 7)
     ((equal kind "err") (print "child err") (print-err "diagnostic") 0)
@@ -1421,6 +1742,54 @@
       (and (equal (log-lines "a\r") '("a")) (equal (log-lines "") nil)))
     t))
 
+;; True when none of xs is the text of a port.
+(def- no-ports ((xs (list str))) -> bool
+  (or (null xs) (and (fx= (port-number (car xs)) -1) (no-ports (cdr xs)))))
+
+;; Which bind errors count as a refusal, which text is a port, who may skip the takeover, and the options that decide.
+;; Wine shows only one of these outcomes, so the others need made-up values.
+(def- self-ports () -> bool
+  (let* ((state (lambda ((rc i64) (e i64)) -> sym (PortTry-state (bind-outcome 5 80 rc e))))
+         (refused (make-PortTry 'refused -1 80 "")) (bound (make-PortTry 'bound 5 80 ""))
+         (failed (port-failed "bind" 80 10049))
+         (blocked (lambda ((r PortTry) (wine bool) (required bool)) -> str
+                    (blocked-why (list "a" (takeover-answer r wine required)))))
+         (skips (lambda ((name str) (answer str) (line str)) -> bool
+                  (pairp (refused-skips (make-LiveCase name "x.exe" (list "p" "g" answer) nil 1000 0 "" "" 'ports 0)
+                           (list line)))))
+         (skip "[SKIP] win64_port_sharing takeover: this system refuses SO_REUSEADDR on every listening port")
+         (opts (parse-options '("--require-takeover" "--only" "winsock") "" nil nil)))
+    (check-that "self-check bind: success is a takeover, whatever error an earlier call left"
+      (eq (state 0 10048) 'bound))
+    (check-that "self-check bind: a port in use is a refusal"
+      (and (eq (state -1 10048) 'refused) (eq (state -1 10013) 'refused)))
+    (check-that "self-check bind: any other error proves nothing"
+      (and (eq (state -1 10049) 'failed) (eq (state -1 10022) 'failed) (eq (state -1 10055) 'failed)
+           (eq (state -1 0) 'failed)))
+    (check-that "self-check port text: digits from 1 to 65535"
+      (and (fx= (port-number "1") 1) (fx= (port-number "65535") 65535)))
+    (check-that "self-check port text: everything else"
+      (no-ports '("" "0" "65536" "123456" "99999999999999999999" "+80" "-80" " 80" "80\n" "8.0" "8e1" "0x50")))
+    (check-that "self-check takeover: a control that works asks for the attack"
+      (and (equal (takeover-answer bound nil t) "yes") (equal (takeover-answer bound t nil) "yes")))
+    (check-that "self-check takeover: Wine may refuse" (equal (takeover-answer refused t nil) "no"))
+    (check-that "self-check takeover: Windows may not refuse" (has-sub (blocked refused nil nil) "only Wine may refuse"))
+    (check-that "self-check takeover: --require-takeover holds on Wine too"
+      (and (has-sub (blocked refused t t) "--require-takeover demands")
+           (has-sub (blocked refused nil t) "--require-takeover demands")))
+    (check-that "self-check takeover: a broken control is no refusal" (has-sub (blocked failed t nil) "bind error 10049"))
+    (check-that "self-check takeover skip: only after a no"
+      (and (not (skips "winsock/port-sharing" "no" skip)) (skips "winsock/port-sharing" "yes" skip)))
+    (check-that "self-check takeover skip: no other words and no other case"
+      (and (skips "winsock/port-sharing" "no" "[SKIP] win64_port_sharing http") (skips "demo" "no" skip)))
+    (check-that "self-check handle count: a small gain passes" (equal (handle-note 4 56 40) ""))
+    (check-that "self-check handle count: a larger gain, an empty count and a failed one fail"
+      (and (has-sub (handle-note 2 57 40) "kept 17 more handles") (has-sub (handle-note 1 0 0) "found no open handle")
+           (has-sub (handle-note 2 (count-error 5) 40) "handle count 2 failed, error 5")
+           (has-sub (handle-note 1 (count-error 0) 0) "handle count 1 failed, error 1")))
+    (check-that "self-check options: --require-takeover"
+      (and (LiveOpts-need-takeover opts) (not (LiveOpts-need-cet opts)) (equal (LiveOpts-only opts) "winsock")))))
+
 ;; Each way to fail must be caught, and a clean child accepted, before any result can be trusted.
 (def- self-check ((exe str) (root str)) -> i64 (!io !fs !ffi)
   (let* ((env (sched 3 0 0 0)) (tricky '("two words" "" "q\"q" "ends in \\" "a\\\"b"))
@@ -1473,32 +1842,47 @@
       "child reported a failure of its own: [FAIL] additional failure")
     (self-case exe root 25 (mke "skip on stderr" '("err-skip") "child err skip\n" "diagnostic*")
       "child reported a skip of its own: [SKIP] undeclared")
+    (self-case exe root 26 (mk "ports that never appear" '("ok") 20000 "child ok # 3\n" 'ports 0)
+      "child ended without reporting its ports")
+    (self-case exe root 27 (mk "free port behind an exclusive one" '("free-port" "@ports" "@ports-tried") 20000
+      "child ports\n" 'ports 0) "another process took listed port 2, 127.0.0.1:#, with SO_REUSEADDR")
+    (self-case exe root 28 (mk "loopback listener in place of a wildcard one" '("loopback-ports" "@ports" "@ports-tried")
+      20000 "child ports\n" 'ports 0) "another process took listed port 2, 127.0.0.2:#, with SO_REUSEADDR")
+    ;; Both children fail 64 binds before the last handle count, and only the second leaves those sockets open. The first
+    ;; one also throws 64 times while it holds a bound socket.
+    (self-case exe root 29 (mk "sockets closed after a refused bind" '("closed-sockets" "@ports" "@ports-tried") 20000
+      "child ports\n" 'ports 0) "")
+    (self-case exe root 30 (mk "sockets left open after a refused bind" '("leaked-sockets" "@ports" "@ports-tried")
+      20000 "child ports\n" 'ports 0) "child kept # more handles open at handle count 4")
     (self-pure)
-    (print "[PASS] runner self-check (26 children)")
-    26))
+    (self-ports)
+    (print "[PASS] runner self-check (31 children)")
+    31))
 
-;; Options after the stage directory. Unknown ones fail instead of silently running a different selection.
-(def- parse-options ((av (list str)) (only str) (need-cet bool)) -> (pair str bool)
+;; Read the options after the stage directory. Unknown ones fail instead of silently running a different selection.
+(def- parse-options ((av (list str)) (only str) (need-cet bool) (need-takeover bool)) -> LiveOpts
   (cond
-    ((null av) (cons only need-cet))
-    ((equal (car av) "--require-cet") (parse-options (cdr av) only t))
-    ((and (equal (car av) "--only") (pairp (cdr av))) (parse-options (cdr (cdr av)) (nth 1 av) need-cet))
+    ((null av) (make-LiveOpts only need-cet need-takeover))
+    ((equal (car av) "--require-cet") (parse-options (cdr av) only t need-takeover))
+    ((equal (car av) "--require-takeover") (parse-options (cdr av) only need-cet t))
+    ((and (equal (car av) "--only") (pairp (cdr av))) (parse-options (cdr (cdr av)) (nth 1 av) need-cet need-takeover))
     (t (error (cat "win64_acr_live: unknown option " (car av))))))
 
 ;; Run the self-check, the directory scan and every case, then print the one line the workflow reads. An unlisted
 ;; executable is not a case, so it fails the run beside the counts rather than inside them.
-(def- run-suite ((stage str) (opts (pair str bool))) -> i64 (!io !fs !ffi)
+(def- run-suite ((stage str) (opts LiveOpts)) -> i64 (!io !fs !ffi)
   ;; SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX and SEM_NOOPENFILEERRORBOX, which children inherit. Without
   ;; them Windows holds a child that faulted while it reports the fault, and a crash on the way out reaches the
   ;; log as a child that printed its result and then did not exit, with the status that named the fault lost.
   (wal-error-mode 32771)
   (let* ((root (new-dir (cat stage "/live-" (str (sys-time-ns))))) (exe (own-path))
-         (cs (append (port-cases) (append (injected-cases) (shared-cases))))
+         (takeover (takeover-answer (takeover-control) (wine-p) (LiveOpts-need-takeover opts)))
+         (cs (append (port-cases takeover) (append (injected-cases) (shared-cases))))
          (expected (length cs)))
     (print-summary stage root)
     (self-check exe root)
     (let* ((extra (unlisted (exe-names stage) cs 0))
-           (r (run-cases cs stage root (car opts) (cdr opts) 0 (make-LiveTally 0 0 0 0 0 0 0)))
+           (r (run-cases cs stage root (LiveOpts-only opts) (LiveOpts-need-cet opts) 0 (make-LiveTally 0 0 0 0 0 0 0)))
            (open (print-open (open-evidence) 0)) (ok (suite-ok r expected extra)))
       (print-accounting r expected)
       (print (cat (cond
@@ -1510,9 +1894,9 @@
       (if ok 0 1))))
 
 ;; Dispatch between the suite and a self-check child.
-(def xa-cli-main () -> i64 (!io !fs !ffi)
+(def xa-cli-main () -> i64 (!io !fs !try !ffi)
   (let ((av (cli-args)))
     (cond
-      ((null av) (error "win64_acr_live: expected -- <directory> [--only <text>] [--require-cet]"))
+      ((null av) (error "win64_acr_live: expected -- <directory> [--only <text>] [--require-cet] [--require-takeover]"))
       ((equal (car av) "--child") (self-child (list-head-or (cdr av) "") (if (pairp (cdr av)) (cdr (cdr av)) nil)))
-      (t (run-suite (slashes (car av) "\\" "/") (parse-options (cdr av) "" nil))))))
+      (t (run-suite (slashes (car av) "\\" "/") (parse-options (cdr av) "" nil nil))))))

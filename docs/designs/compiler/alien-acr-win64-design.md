@@ -830,6 +830,12 @@ not a second scheduler. Require negative controls to fail. Any later proof must
    selected writer, reader and acceptor with a sibling queued and no new edge.
    Inject stale tokens after reuse and delayed borrows at close. Detect any
    stale delivery, timer starvation, leaked registration or hang.
+   - `win64_port_sharing.aln` publishes a loopback and a wildcard listener, and
+     the runner tries to take both ports with `SO_REUSEADDR`. A control first
+     checks that this can take over a plain listener, which sets no option.
+     Wine 11.22 refuses even that, so on Wine alone the case may report a skip
+     for the takeover. The hosted workflow passes `--require-takeover`, which
+     turns that skip into a failure.
    - Wine 11.22 has two defects that can hang the 140-client case. The usual one
      loses a new socket while older ones are torn down: `TpSetWait` closes a
      duplicated handle that its wait thread may still use, a socket call reuses

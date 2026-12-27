@@ -1,0 +1,201 @@
+;;; tests/acr/win64/win64_port_sharing.aln -- Nobody shares or takes over a listening port of the Windows ACR port.
+;;; Usage: win64_port_sharing.exe -- <ports-file> <go-file> yes|no
+;;; Windows has no SO_REUSEPORT, and SO_REUSEADDR lets any process take over a port, so every listener is exclusive.
+;;; The runner attacks the published ports from its own process. The last argument says whether SO_REUSEADDR could take
+;;; over a plain listener here: the runner passes no on Wine alone, and only then is the skip below allowed. HTTP
+;;; servers then ask for groups of listeners and for a port in use, and the runner counts the open handles of this
+;;; process around many such refused starts. win64_winsock_reactor.aln covers a second listener in this process.
+
+(import acr_http :as http)
+(import acr_net)
+
+;; Abort with a label that names the failed check.
+(def- check ((label str) ok) -> bool
+  (if ok t (error (cat "win64_port_sharing FAIL: " label))))
+
+;; Open a listener and require a usable handle and port.
+(def- opened ((label str) (r (? (pair i64 i64)))) -> (pair i64 i64)
+  (if (and (pairp r) (fx>= (car r) 0) (fx> (cdr r) 0)) r
+    (error (cat "win64_port_sharing FAIL: " label))))
+
+;; Require a connected handle.
+(def- live ((label str) (fd (? i64))) -> i64
+  (if (and (numberp fd) (fx>= fd 0)) fd
+    (error (cat "win64_port_sharing FAIL: " label))))
+
+;; Reuseport listener on 0.0.0.0. The wildcard needs an explicit port, so borrow a free one and try again if another
+;; process takes it first. Only nil means that, so any other answer must be a usable handle on that port.
+(def- reuseport-any4 ((tries i64)) -> (pair i64 i64) !io
+  (let* ((port (free-port)) (r (acr_net/acr-tcp-listen-reuseport (fx- 0 port))))
+    (cond
+      ((not (null r))
+       (let ((lp (opened "IPv4 wildcard reuseport handle" r)))
+         (check "IPv4 wildcard reuseport listener has the port it asked for" (fx= (cdr lp) port))
+         lp))
+      ((fx<= tries 0) (error "win64_port_sharing FAIL: IPv4 wildcard reuseport listen"))
+      (t (reuseport-any4 (fx- tries 1))))))
+
+;; A loopback port that was free a moment ago.
+(def- free-port () -> i64 !io
+  (let ((probe (opened "port probe" (acr_net/acr-tcp-listen 0))))
+    (check "port probe close" (acr_net/acr-tcp-close (car probe)))
+    (cdr probe)))
+
+;; Wait until the runner creates path, at most n times ten milliseconds.
+(def- await-go ((path str) (n i64)) -> bool (!fs !actors)
+  (cond
+    ((pairp (sys-stat path)) t)
+    ((fx<= n 0) nil)
+    (t (recv-timeout 10) (await-go path (fx- n 1)))))
+
+;; A new client of the port at host must reach this very listener, whatever another process tried in the meantime.
+(def- still-ours ((label str) (host str) (lp (pair i64 i64))) -> bool !io
+  (let* ((c (live (cat label " connect") (acr_net/acr-tcp-connect host (cdr lp) 10000)))
+         (a (live (cat label " accept") (acr_net/acr-tcp-accept (car lp) 10000))))
+    (check (cat label " stream") (and (equal (acr_net/acr-tcp-write c "x" 10000) 1) (equal (acr_net/acr-tcp-read a 1 10000) "x")))
+    (check (cat label " closes") (and (acr_net/acr-tcp-close c) (acr_net/acr-tcp-close a)))))
+
+;; Directory slot of the next listener. A slot becomes free only once closesocket has worked, and the slot freed last
+;; is used first. A refused start that left its listener open therefore moves this number, whatever port it was on.
+(def- next-slot () -> i64 !io
+  (let* ((probe (opened "slot probe" (acr_net/acr-tcp-listen 0))) (slot (fxand (car probe) 1048575)))
+    (check "slot probe close" (acr_net/acr-tcp-close (car probe)))
+    slot))
+
+;; Start an HTTP server with options opts, or return nil where it cannot have the listeners it asked for.
+(def- serve ((port i64) (opts map)) (!io !actors !dyn)
+  (http/acr-http-start port (lambda ((_req http/HttpReq)) (http/acr-http-text 200 "served"))
+    (put opts ':accept-poll-ms 50)))
+
+;; Require that no server starts with these options, and that a listener it did publish is closed again. A socket that
+;; was never published has no slot, so only the runner's handle counts can show that one.
+(def- refused ((label str) (port i64) (opts map)) -> bool (!io !actors !dyn)
+  (let ((slot (next-slot)))
+    (check label (null (serve port opts)))
+    (check (cat label " closes its listener") (fx= (next-slot) slot))))
+
+;; n more starts with these options, each refused.
+(def- refused-again ((label str) (port i64) (opts map) (n i64)) -> bool (!io !actors !dyn)
+  (or (fx<= n 0) (progn (check label (null (serve port opts))) (refused-again label port opts (fx- n 1)))))
+
+;; Have the runner count the open handles of this process, and wait until it has. It asks for the counts in order from
+;; 1 to 4. A Windows ACR program cannot ask the system itself, because extern-c is not wired there.
+(def- counted ((ports str) (go str) (i i64)) -> bool (!fs !actors)
+  (write-file (cat ports "." (str i)) "count")
+  (check (cat "runner took handle count " (str i)) (await-go (cat go "." (str i)) 3000)))
+
+;; One request to host on its own connection, answered as the handler does it.
+(def- answered ((host str) (port i64)) -> bool !io
+  (let ((r (http/acr-http-get host port "/")))
+    (and (mapp r) (fx= (get r ':status) 200) (equal (get r ':body) "served"))))
+
+;; n requests one after the other, each answered.
+(def- served ((label str) (host str) (port i64) (n i64)) -> bool !io
+  (or (fx<= n 0) (progn (check (cat label " answer") (answered host port)) (served label host port (fx- n 1)))))
+
+;; Start a group of one listener on a port that was free a moment ago. On loopback, a refused group of four comes
+;; first. The wildcard server relies on its default of one acceptor. Another process can take the port in between, so
+;; try again with a new one, but only after next-slot shows that no listener of this process holds the old one.
+(def- group-of-one ((wildcard bool) (tries i64)) (!io !actors !dyn)
+  (let* ((port (free-port))
+         (_four (or wildcard (refused "HTTP group of four on a chosen port" port (map ':reuseport t ':acceptors 4))))
+         (slot (next-slot))
+         (one (if wildcard (serve (fx- 0 port) (map ':reuseport t)) (serve port (map ':reuseport t ':acceptors 1)))))
+    (cond
+      ((mapp one)
+       (check "HTTP group of one keeps its port" (and (fx= (http/acr-http-port one) port) (equal (get one ':acceptors) 1)))
+       one)
+      ((fx<= tries 0) (error (cat "win64_port_sharing FAIL: HTTP group of one" (if wildcard " on 0.0.0.0" ""))))
+      (t (check "HTTP group of one that lost its port closes its listener" (fx= (next-slot) slot))
+         (group-of-one wildcard (fx- tries 1))))))
+
+;; Send every handler its answer.
+(def- release ((handlers (list pid))) -> bool !actors
+  (or (null handlers) (progn (send (car handlers) 'go) (release (cdr handlers)))))
+
+;; Wait until n handlers hold a request at the same time, then let all of them answer.
+(def- await-handlers ((n i64) (acc (list pid))) -> bool !actors
+  (if (fx<= n 0) (release acc)
+    (await-handlers (fx- n 1)
+      (cons (recv-match ((cons 'holding p) p)
+              ((:after 9000) (error (cat "win64_port_sharing FAIL: HTTP requests at once, " (str n) " missing"))))
+        acc))))
+
+;; Wait for n clients to report a good answer.
+(def- await-clients ((n i64)) -> bool !actors
+  (or (fx<= n 0)
+      (progn
+        (check "HTTP answers at once" (recv-match ((cons 'answered ok) ok) ((:after 15000) nil)))
+        (await-clients (fx- n 1)))))
+
+;; Start n clients at once, each of which tells me how its request went.
+(def- ask-at-once ((me pid) (port i64) (n i64)) -> bool (!io !actors)
+  (or (fx<= n 0)
+      (progn (spawn (lambda () (send me (cons 'answered (answered "127.0.0.1" port)))) nil)
+        (ask-at-once me port (fx- n 1)))))
+
+;; The way to accept in parallel here: without the option, four acceptors share one listener. No handler answers
+;; before all n requests are in, so requests served one at a time would fail.
+(def- shared-check ((me pid) (n i64)) -> bool (!io !actors !dyn)
+  (let ((shared (http/acr-http-start 0
+                  (lambda ((_req http/HttpReq))
+                    (send me (cons 'holding (self)))
+                    (if (recv-match ('go t) ((:after 9000) nil))
+                      (http/acr-http-text 200 "served")
+                      (http/acr-http-text 503 "alone")))
+                  (map ':accept-poll-ms 50))))
+    (check "HTTP shared listener has four acceptors" (and (mapp shared) (equal (get shared ':acceptors) 4)))
+    (ask-at-once me (http/acr-http-port shared) n)
+    (await-handlers n nil)
+    (await-clients n)
+    (check "HTTP shared listener stops" (http/acr-http-stop shared))))
+
+;; A group of one serves. A larger one, which on loopback includes the default of four, starts no server and gives its
+;; port back. So does a server on a port in use. Every kind of refused start runs once before the first handle count, so
+;; that count includes whatever Windows opens on first use. A socket left open by any kind of start then adds 64 handles
+;; to the count after it: a group of four fails at its second bind, and a server on a port in use at its first.
+(def- http-group-check ((ports str) (go str)) -> bool (!io !fs !actors !dyn)
+  (refused "HTTP group of four on a free port" 0 (map ':reuseport t ':acceptors 4))
+  (refused "HTTP group of the default size on loopback" 0 (map ':reuseport t))
+  (let* ((one (group-of-one nil 20)) (port (http/acr-http-port one)))
+    (refused "HTTP group of one on a port in use" port (map ':reuseport t ':acceptors 1))
+    (refused "HTTP shared listener on a port in use" port (map ':acceptors 4))
+    (counted ports go 1)
+    (refused-again "HTTP group of four again" 0 (map ':reuseport t ':acceptors 4) 64)
+    (counted ports go 2)
+    (refused-again "HTTP group of one on a port in use again" port (map ':reuseport t ':acceptors 1) 64)
+    (counted ports go 3)
+    (refused-again "HTTP shared listener on a port in use again" port (map ':acceptors 4) 64)
+    (counted ports go 4)
+    (served "HTTP group of one" "127.0.0.1" port 4)
+    (check "HTTP group of one stops" (http/acr-http-stop one)))
+  (let ((any (group-of-one t 20)))
+    (served "HTTP group of one on 0.0.0.0" "127.0.0.2" (http/acr-http-port any) 4)
+    (check "HTTP group of one on 0.0.0.0 stops" (http/acr-http-stop any)))
+  (shared-check (self) 8))
+
+;; Publish both ports in one step, so the runner never reads half a file. It then binds each port with SO_REUSEADDR
+;; from its own process, reports any success itself, and creates go.
+(def- run ((ports str) (go str) (takeover str)) -> i64 (!io !fs !actors !dyn)
+  (check "expected yes or no" (or (equal takeover "yes") (equal takeover "no")))
+  (let ((l (opened "reuseport listen" (acr_net/acr-tcp-listen-reuseport 0))) (any (reuseport-any4 20)))
+    (write-file (cat ports ".part") (cat (str (cdr l)) " " (str (cdr any))))
+    (check "ports published" (sys-rename (cat ports ".part") ports))
+    (check "runner tried both ports" (await-go go 3000))
+    (still-ours "loopback listener" "127.0.0.1" l)
+    (still-ours "wildcard listener" "127.0.0.1" any)
+    ;; Only a listener on 0.0.0.0 answers here too, which the first check confirms for this system.
+    (check "loopback listener is not on 127.0.0.2" (null (acr_net/acr-tcp-connect "127.0.0.2" (cdr l) 5000)))
+    (still-ours "wildcard listener on 127.0.0.2" "127.0.0.2" any)
+    (check "listener closes" (and (acr_net/acr-tcp-close (car l)) (acr_net/acr-tcp-close (car any))))
+    (http-group-check ports go)
+    (if (equal takeover "yes") nil
+      (print "[SKIP] win64_port_sharing takeover: this system refuses SO_REUSEADDR on every listening port"))
+    (print "PASS win64_port_sharing: listeners=2 http=8 refused=192 together=8")
+    0))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs !actors !dyn)
+  (let ((av (cli-args)))
+    (if (fx= (length av) 3) (run (nth 0 av) (nth 1 av) (nth 2 av))
+      (error "win64_port_sharing: expected -- <ports-file> <go-file> yes|no"))))
