@@ -208,9 +208,9 @@
                          (hc h1/HdrCache) (mono-ms i64)) -> bool (!io !fs-ro !e)
     (match resp
       ((wt/WebResp _ _ _ (wt/RespAssetId aid) _)
-       (respond-asset fd raw next resp aid head ka h11 handled wall-off-s opts handler sb rb hc mono-ms))
+       (respond-asset fd raw next resp aid head ka h11 handled wall-off-s opts handler sb rb hc))
       ((wt/WebResp _ _ _ (wt/RespHeadLen _) _)
-       (respond-head-len fd raw next resp head ka h11 handled wall-off-s opts handler sb rb hc mono-ms))
+       (respond-head-len fd raw next resp head ka h11 handled wall-off-s opts handler sb rb hc))
       (_ (emit-http fd raw next resp head ka h11 handled wall-off-s opts handler sb rb hc mono-ms))))
   ;; Invoke the handler with fresh timestamps and keep-alive accounting, then route its response.
   (def- (dispatch-http !e) ((fd i64) (raw str) (next i64) (req wt/WebReq) (keep-alive bool) (h11 bool) (handled i64)
@@ -225,8 +225,8 @@
   ;; Serve a manifest asset response after flushing earlier replies; unknown ids return 404 and close.
   (def- (respond-asset !e) ((fd i64) (raw str) (next i64) (resp wt/WebResp) (aid str) (head bool) (ka bool) (h11 bool)
                             (handled i64) (wall-off-s i64) (opts WebServerOpts)
-                            (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (sb !strbuf) (rb !strbuf) (hc h1/HdrCache)
-                            (mono-ms i64)) -> bool (!io !fs-ro !e)
+                            (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (sb !strbuf) (rb !strbuf)
+                            (hc h1/HdrCache)) -> bool (!io !fs-ro !e)
     (let ((tmo (webserveropts-body-timeout-ms opts)))
       (if (flush-http fd (strbuf-to-str sb) tmo)
         (let ((a (get (webserveropts-assets opts) aid)))
@@ -239,7 +239,7 @@
   (def- (respond-head-len !e) ((fd i64) (raw str) (next i64) (resp wt/WebResp) (head bool) (ka bool) (h11 bool)
                                (handled i64) (wall-off-s i64) (opts WebServerOpts)
                                (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (sb !strbuf) (rb !strbuf)
-                               (hc h1/HdrCache) (mono-ms i64)) -> bool (!io !fs-ro !e)
+                               (hc h1/HdrCache)) -> bool (!io !fs-ro !e)
     (let ((tmo (webserveropts-body-timeout-ms opts)) (h1 (fx+ handled 1)) (done (fx>= next (len raw))))
       (match (h1/web-serialize-h1-response resp head ka)
         ((res/Err _) (fail-http fd sb tmo 500))

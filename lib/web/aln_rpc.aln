@@ -192,15 +192,10 @@
     (let ((odd-pos (and (fx> sid 0) (fx= (fxand sid 1) 1) (fx<= sid 2147483647))))
       (case kind
         (1 (and odd-pos (fx= (fxand flags -16) 0)))
-        (2 (and odd-pos (fx= (fxand flags -14) 0)))
-        (3 (and odd-pos (fx= flags 1)))
-        (4 (and odd-pos (fx= (fxand flags -14) 0)))
-        (5 (and odd-pos (fx= flags 1)))
-        (6 (and odd-pos (fx= flags 0)))
-        (7 (and odd-pos (fx= flags 0)))
-        (8 (and (fx= sid 0) (fx= flags 0)))
-        (9 (and (fx= sid 0) (fx= flags 0)))
-        (10 (and (fx= sid 0) (fx= flags 0)))
+        ((2 4) (and odd-pos (fx= (fxand flags -14) 0)))
+        ((3 5) (and odd-pos (fx= flags 1)))
+        ((6 7) (and odd-pos (fx= flags 0)))
+        ((8 9 10) (and (fx= sid 0) (fx= flags 0)))
         (else nil))))
 
   ;; ---------------------------------------------------------------------------

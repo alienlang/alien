@@ -143,10 +143,8 @@
 
   ;; Serialize a canonical HTTP/1.1 101 Switching Protocols WebSocket upgrade response.
   (def ws-upgrade-response-bytes ((accept-key str)) -> str
-    (cat "HTTP/1.1 101 Switching Protocols\r\n"
-         "Upgrade: websocket\r\n"
-         "Connection: Upgrade\r\n"
-         "Sec-WebSocket-Accept: " accept-key "\r\n\r\n"))
+    (cat "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "
+         accept-key "\r\n\r\n"))
 
   ;; Serialize an HTTP/1.1 WebSocket upgrade rejection response, including Sec-WebSocket-Version: 13 on version mismatch.
   (def ws-upgrade-error-response-bytes ((e wt/WebErr)) -> str
@@ -160,10 +158,8 @@
                         (t ""))))
       (cat "HTTP/1.1 " (str st) " " reason "\r\n"
            extra-hdr
-           "Content-Type: text/plain; charset=utf-8\r\n"
-           "Content-Length: " (str (len msg)) "\r\n"
-           "Connection: close\r\n\r\n"
-           msg)))
+           "Content-Type: text/plain; charset=utf-8\r\nContent-Length: " (str (len msg))
+           "\r\nConnection: close\r\n\r\n" msg)))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. RFC 6455 Frame Encoder & Strict Frame Decoder
