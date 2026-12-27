@@ -336,6 +336,11 @@
       (let* ((cv (cdr (cdr (vec-ref parts j)))) (cn (vec-len cv)))
         (batch-install-ok parts (fx+ j 1) k (batch-copy-vec cv 0 cn dst out-i) (fx+ out-i cn)))))
 
+  ;; Fill the final vector in place and expose the same result as the parallel path.
+  (def- (parse-batch-serial v) ((docs (vec str)) (lo i64) (n i64) (cap i64) (dst (!vec v))) -> (ParseResult (vec v))
+    (let ((res (parse-batch-slice docs 0 lo n cap dst)))
+      (if (car res) (cons t (cdr (cdr res))) (cons nil (jp-node (car (cdr res)))))))
+
   ;; Run wave-bounded parallel JSON batch parsing across docs[i..n) into dst.
   (def- (parse-batch-waves v) ((docs (vec str)) (i i64) (n i64) (cap i64) (tw i64) (dst (!vec v)))
       -> (ParseResult (vec v))
@@ -345,10 +350,13 @@
              (cnt (fx- whi i))
              (k (if (fx< cnt tw) cnt tw)))
         (if (fx<= k 1)
-          (let ((p0 (parse-batch-slice docs i i whi cap (vec-make cnt (jp-node nil)))))
-            (if (car p0)
-              (parse-batch-waves docs whi n cap tw (batch-copy-vec (cdr (cdr p0)) 0 cnt dst i))
-              (cons nil (jp-node (car (cdr p0))))))
+          (if (fx= whi n)
+            ;; A single-document final wave already runs serially.
+            (parse-batch-serial docs i n cap dst)
+            (let ((p0 (parse-batch-slice docs i i whi cap (vec-make cnt (jp-node nil)))))
+              (if (car p0)
+                (parse-batch-waves docs whi n cap tw (batch-copy-vec (cdr (cdr p0)) 0 cnt dst i))
+                (cons nil (jp-node (car (cdr p0)))))))
           (let* ((ranges (batch-make-ranges i whi k 0 nil))
                  (parts (pmap-vec
                           (lambda ((rg (pair i64 i64))) -> (pair bool (pair str (vec v)))
@@ -369,8 +377,7 @@
       (cond
         ((fx= n 0) (cons t (vec)))
         ((or (fx<= tw 1) (fx< n 4))
-         (let ((res (parse-batch-slice docs 0 0 n cap (vec-make n (jp-node nil)))))
-           (if (car res) (cons t (cdr (cdr res))) (cons nil (jp-node (car (cdr res)))))))
+         (parse-batch-serial docs 0 n cap (vec-make n (jp-node nil))))
         (t (parse-batch-waves docs 0 n cap tw (vec-make n (jp-node nil)))))))
 
   ;; Parse a vector of JSON strings in parallel under default depth 128 (100% bit-exact with sequential parse).
