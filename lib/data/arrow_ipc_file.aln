@@ -79,7 +79,7 @@
   (def- pread-exact ((fd i64) (sz i64) (off i64) (n i64)) -> (r/Result str str) (!fs-ro !try)
     (cond
       ((fx= n 0) (r/Ok ""))
-      ((or (fx< off 0) (fx< n 0) (fx> off sz) (fx> n (fx- sz off)) (fx> n 67108864))
+      ((or (fx< off 0) (fx< n 0) (fx> n (fx- sz off)) (fx> n 67108864))
        (r/Err "arrow: file read out of bounds"))
       (t (let ((tr (xa-try (lambda () (fd-pread fd n off)))))
            (if (not (eq (at tr 0) 'ok))
@@ -339,7 +339,7 @@
       (r/Err "arrow: missing buffer")
       (let* ((bf (m/buffer-at h bi)) (off (car bf)) (n (cdr bf)))
         (cond
-          ((or (fx< off 0) (fx< n 0) (fx> off size) (fx> n (fx- size off))) (r/Err "arrow: buffer out of bounds"))
+          ((or (fx< off 0) (fx< n 0) (fx> n (fx- size off))) (r/Err "arrow: buffer out of bounds"))
           ((not (fx= (fxand off 7) 0)) (r/Err "arrow: unaligned buffer"))
           ((fx= n 0) (r/Ok (empty-mbuf)))
           (t (r/Ok (make-mmapbuf mh (fx+ body off) n "")))))))
@@ -352,7 +352,7 @@
   ;; O(1) structural check that offsets buffer o covers n + 1 entries of width w (or is empty when n = 0).
   (def- check-moffs ((o MmapBuf) (n i64) (w i64) (what str)) -> (r/Result bool str)
     (cond ((and (fx= n 0) (fx= (mmapbuf-len o) 0)) (r/Ok t))
-          ((fx> n (fx- (fx/ (mmapbuf-len o) w) 1)) (r/Err (cat "arrow: " what " offsets buffer too short")))
+          ((fx> n (fx- (fxshr (mmapbuf-len o) (i64-ctz w)) 1)) (r/Err (cat "arrow: " what " offsets buffer too short")))
           (t (r/Ok t))))
 
   ;; True when every child MmapArray is at least min entries long.
@@ -374,7 +374,7 @@
             (cond
               ((not (or (fx= bits 8) (fx= bits 16) (fx= bits 32) (fx= bits 64)))
                (r/Err "arrow: invalid dictionary index type"))
-              ((fx> n (fx/ (mmapbuf-len b1) (fxshr bits 3)))
+              ((fx> n (fxshr (mmapbuf-len b1) (fx- (i64-ctz bits) 3)))
                (r/Err "arrow: dictionary indices buffer too short"))
               (t (r/Ok t))))
            (_ (r/Err "arrow: invalid dictionary index type"))))
@@ -416,7 +416,7 @@
         (t
          (let* ((bf (m/buffer-at h bi)) (off (car bf)) (n (cdr bf)) (sz (mbody-size mb)))
            (cond
-             ((or (fx< off 0) (fx< n 0) (fx> off sz) (fx> n (fx- sz off))) (r/Err "arrow: buffer out of bounds"))
+             ((or (fx< off 0) (fx< n 0) (fx> n (fx- sz off))) (r/Err "arrow: buffer out of bounds"))
              ((not (fx= (fxand off 7) 0)) (r/Err "arrow: unaligned buffer"))
              ((fx= n 0) (r/Ok (empty-mbuf)))
              ((fx< n 8) (r/Err "arrow: compressed buffer too short"))
@@ -526,7 +526,7 @@
       (r/Err "arrow: missing buffer")
       (let* ((bf (m/buffer-at h bi)) (off (car bf)) (n (cdr bf)) (codec (m/rbheader-codec h)))
         (cond
-          ((or (fx< off 0) (fx< n 0) (fx> off bsz) (fx> n (fx- bsz off))) (r/Err "arrow: buffer out of bounds"))
+          ((or (fx< off 0) (fx< n 0) (fx> n (fx- bsz off))) (r/Err "arrow: buffer out of bounds"))
           ((not (fx= (fxand off 7) 0)) (r/Err "arrow: unaligned buffer"))
           ((or skip? (fx= n 0)) (r/Ok (vec used inb outb umh? jobs)))
           ((fx< codec 0) (r/Ok (vec used inb outb t jobs)))
@@ -752,7 +752,7 @@
       (r/Err "arrow: missing buffer")
       (let* ((bf (m/buffer-at h bi)) (off (car bf)) (n (cdr bf)))
         (cond
-          ((or (fx< off 0) (fx< n 0) (fx> off bsz) (fx> n (fx- bsz off))) (r/Err "arrow: buffer out of bounds"))
+          ((or (fx< off 0) (fx< n 0) (fx> n (fx- bsz off))) (r/Err "arrow: buffer out of bounds"))
           ((not (fx= (fxand off 7) 0)) (r/Err "arrow: unaligned buffer"))
           ((fx< min-n 0) (r/Err (cat "arrow: " what " buffer too short")))
           ((and (not skip?) (fx< codec 0) (fx< n min-n)) (r/Err (cat "arrow: " what " buffer too short")))
@@ -945,7 +945,7 @@
       (values -1 0 0)
       (let* ((bf (m/buffer-at h bi)) (off (car bf)) (n (cdr bf)))
         (cond
-          ((or (fx< off 0) (fx< n 0) (fx> off bsz) (fx> n (fx- bsz off))) (values -1 0 0))
+          ((or (fx< off 0) (fx< n 0) (fx> n (fx- bsz off))) (values -1 0 0))
           ((not (fx= (fxand off 7) 0)) (values -1 0 0))
           ((or skip? (fx= n 0)) (values outb inb prev-end))
           ((or (fx< off prev-end) (fx< n 8) (fx> n 67108864)) (values -1 0 0))
@@ -1463,13 +1463,10 @@
 
   ;; True when [rel, rel + n) inside MmapBuf b is valid and backed by a live mapping or in-bounds str (any size).
   (def- mbuf-live-range? ((b MmapBuf) (rel i64) (n i64)) -> bool !fs-ro
-    (let ((o (mmapbuf-off b)) (bl (mmapbuf-len b)) (h (mmapbuf-handle b)))
-      (and (fx>= o 0) (fx>= bl 0) (fx>= rel 0) (fx>= n 0) (fx<= rel bl) (fx<= n (fx- bl rel))
-           (if (fx> h 0)
-             (let ((ml (fd-mmap-len h)))
-               (and (fx> ml 0) (fx<= o ml) (fx<= bl (fx- ml o))))
-             (let ((sl (len (mmapbuf-mem b))))
-               (and (fx<= o sl) (fx<= bl (fx- sl o))))))))
+    (let* ((o (mmapbuf-off b)) (bl (mmapbuf-len b)) (h (mmapbuf-handle b))
+           (lim (if (fx> h 0) (fd-mmap-len h) (len (mmapbuf-mem b)))))
+      (and (fx>= o 0) (fx>= bl 0) (fx>= rel 0) (fx>= n 0) (fx<= n (fx- bl rel))
+           (if (fx> h 0) (fx> lim 0) t) (fx<= o lim) (fx<= bl (fx- lim o)))))
 
   ;; True when [rel, rel + n) is live and <= 64 MiB (safe for single-call fd-mmap-read-u8).
   (def- mbuf-range-ok? ((b MmapBuf) (rel i64) (n i64)) -> bool !fs-ro
@@ -1477,35 +1474,13 @@
 
   ;; Reads a single byte from MmapBuf b at relative offset idx (-1 if out of range or mapping closed).
   (def- mbuf-u8-at ((b MmapBuf) (idx i64)) -> i64 !fs-ro
-    (if (not (mbuf-range-ok? b idx 1))
+    (if (not (mbuf-live-range? b idx 1))
       -1
       (let ((h (mmapbuf-handle b)))
         (if (fx> h 0)
           (let ((u (fd-mmap-read-u8 h (fx+ (mmapbuf-off b) idx) 1)))
             (if (fx= (u8-vec-len u) 1) (u8-vec-ref u 0) -1))
           (byte (mmapbuf-mem b) (fx+ (mmapbuf-off b) idx))))))
-
-  ;; Reads a 4-byte little-endian unsigned int from MmapBuf b at relative offset idx (-1 if out of range or closed).
-  (def- mbuf-u32-at ((b MmapBuf) (idx i64)) -> i64 !fs-ro
-    (if (not (mbuf-range-ok? b idx 4))
-      -1
-      (let ((h (mmapbuf-handle b)))
-        (if (fx> h 0)
-          (let ((u (fd-mmap-read-u8 h (fx+ (mmapbuf-off b) idx) 4)))
-            (if (fx= (u8-vec-len u) 4) (u8-vec-u32-at u 0) -1))
-          (bytes-u32-at (mmapbuf-mem b) (fx+ (mmapbuf-off b) idx))))))
-
-  ;; Reads a nonnegative 60-bit little-endian offset from MmapBuf b at relative offset idx (-1 on error/overflow/closed).
-  (def- mbuf-u60-at ((b MmapBuf) (idx i64)) -> i64 !fs-ro
-    (if (not (mbuf-range-ok? b idx 8))
-      -1
-      (let ((h (mmapbuf-handle b)))
-        (if (fx> h 0)
-          (let ((u (fd-mmap-read-u8 h (fx+ (mmapbuf-off b) idx) 8)))
-            (if (not (fx= (u8-vec-len u) 8)) -1
-              (let ((hi (u8-vec-u32-at u 4)))
-                (if (fx>= hi 268435456) -1 (fxor (fxshl hi 32) (u8-vec-u32-at u 0))))))
-          (m/u60-at (mmapbuf-mem b) (fx+ (mmapbuf-off b) idx))))))
 
   ;; Materializes an MmapBuf into an immutable m/Buf (returns Err if closed, forged, or > 64 MiB).
   (def- mbuf->buf ((b MmapBuf)) -> (r/Result m/Buf str) !fs-ro
@@ -1514,8 +1489,7 @@
         ((fx= n 0) (r/Ok (m/empty-buf)))
         ((not (mbuf-range-ok? b 0 n)) (r/Err "arrow: mmap buffer closed, forged, or exceeds 64 MiB"))
         ((fx> h 0)
-         (let ((u (fd-mmap-read-u8 h (mmapbuf-off b) n)))
-           (r/Ok (m/make-buf (bytes-from-tvec u 0 (u8-vec-len u)) 0 (u8-vec-len u)))))
+         (let ((s (mbuf-slice-str b 0 n))) (r/Ok (m/make-buf s 0 (len s)))))
         (t (r/Ok (m/make-buf (mmapbuf-mem b) (mmapbuf-off b) n))))))
 
   ;; True when entry i of an MmapArray is in range and not null.
@@ -1533,35 +1507,27 @@
            (signed (match ty ((m/TInt _b s) s) (_ t))))
       (if (or (not (mmap-valid? a i)) (not (null (mmaparray-dict a)))
               (not (or (fx= w 1) (fx= w 2) (fx= w 4) (fx= w 8)))
-              (fx< (mmapbuf-len b) w) (fx> i (fx/ (fx- (mmapbuf-len b) w) w))
-              (not (mbuf-range-ok? b (fx* i w) w))
+              (fx>= i (fxshr (mmapbuf-len b) (i64-ctz w)))
+              (not (mbuf-live-range? b (fx* i w) w))
               (match ty ((m/TFloat _p) t) ((m/TFixedBinary _w) t) ((m/TDecimal _p _s _b) t) (_ nil)))
         0
-        (let ((h (mmapbuf-handle b)) (p (fx* i w)))
-          (if (fx> h 0)
-            (let ((off (fx+ (mmapbuf-off b) p)))
-              (if (fx= w 8)
-                (let ((x (fd-mmap-read-i64 h off)))
-                  (if (or signed (>= x 0)) x (+ x 18446744073709551616)))
-                (let* ((u (fd-mmap-read-u8 h off w))
-                       (x (case w ((1) (u8-vec-ref u 0)) ((2) (u8-vec-u16-at u 0)) (else (u8-vec-u32-at u 0)))))
-                  (case w
-                    ((1) (if (and signed (fx>= x 128)) (fx- x 256) x))
-                    ((2) (if (and signed (fx>= x 32768)) (fx- x 65536) x))
-                    (else (if (and signed (fx>= x 2147483648)) (fx- x 4294967296) x))))))
-            (let ((s (mmapbuf-mem b)) (off (fx+ (mmapbuf-off b) p)))
-              (case w
-                ((1) (let ((x (byte s off))) (if (and signed (fx>= x 128)) (fx- x 256) x)))
-                ((2) (let ((x (bytes-u16-at s off))) (if (and signed (fx>= x 32768)) (fx- x 65536) x)))
-                ((4) (let ((x (bytes-u32-at s off))) (if (and signed (fx>= x 2147483648)) (fx- x 4294967296) x)))
-                (else (if signed (bytes-i64-at s off) (bytes-u64-at s off))))))))))
+        (let ((h (mmapbuf-handle b)) (s (mmapbuf-mem b)) (off (fx+ (mmapbuf-off b) (fx* i w))))
+          (cond
+            ((fx< w 8)
+             (let ((x (if (fx> h 0)
+                        (let ((u (fd-mmap-read-u8 h off w))) (case w ((1) (u8-vec-ref u 0)) ((2) (u8-vec-u16-at u 0)) (else (u8-vec-u32-at u 0))))
+                        (case w ((1) (byte s off)) ((2) (bytes-u16-at s off)) (else (bytes-u32-at s off)))))
+                   (half (fxshl 1 (fx- (fxshl w 3) 1))))
+               (if (and signed (fx>= x half)) (fx- x (fxshl half 1)) x)))
+            ((fx<= h 0) (if signed (bytes-i64-at s off) (bytes-u64-at s off)))
+            (t (let ((x (fd-mmap-read-i64 h off))) (if (or signed (>= x 0)) x (+ x 18446744073709551616)))))))))
 
   ;; Entry i of a float MmapArray as f64 (0.0 when null, closed, dictionary-encoded, or other type).
   (def mmap-float-at ((a MmapArray) (i i64)) -> f64 !fs-ro
     (let* ((ty (mmaparray-type a)) (w (m/fixed-width ty)) (b (mmaparray-b1 a)))
       (if (not (and (mmap-valid? a i) (null (mmaparray-dict a)) (match ty ((m/TFloat _p) t) (_ nil))
-                    (or (fx= w 2) (fx= w 4) (fx= w 8)) (fx>= (mmapbuf-len b) w)
-                    (fx<= i (fx/ (fx- (mmapbuf-len b) w) w)) (mbuf-range-ok? b (fx* i w) w)))
+                    (or (fx= w 2) (fx= w 4) (fx= w 8))
+                    (fx< i (fxshr (mmapbuf-len b) (i64-ctz w))) (mbuf-live-range? b (fx* i w) w)))
         0.0
         (let ((h (mmapbuf-handle b)) (off (fx+ (mmapbuf-off b) (fx* i w))))
           (if (fx> h 0)
@@ -1598,11 +1564,23 @@
             (bytes-from-tvec u 0 (u8-vec-len u)))
           (sub (mmapbuf-mem b) (fx+ (mmapbuf-off b) off) (fx+ (fx+ (mmapbuf-off b) off) n))))))
 
+  ;; Offsets i and i + 1 (w is 4 or 8 bytes) of o, read under one range check. Both return -1 if unreadable or out of range
+  ;; (>= 2^31 for w=4, >= 2^60 for w=8).
+  (def- offset-pair ((o MmapBuf) (i i64) (w i64)) -> (values i64 i64) !fs-ro
+    (let ((h (mmapbuf-handle o)) (s (mmapbuf-mem o)) (p (fx+ (mmapbuf-off o) (fx* i w))))
+      (cond
+        ((not (mbuf-live-range? o (fx* i w) (fxshl w 1))) (values -1 -1))
+        ((fx= w 8)
+         (if (fx<= h 0) (values (m/u60-at s p) (m/u60-at s (fx+ p 8)))
+           (let* ((v (fd-mmap-read-i64-vec h p 2)) (a (i64-vec-ref v 0)) (b (i64-vec-ref v 1)))
+             (if (and (fixnump a) (fixnump b)) (values a b) (values -1 -1)))))
+        (t (let* ((x (if (fx> h 0) (fd-mmap-read-i64 h p) (bytes-u64-at s p))) (a (u64-and x 4294967295)) (b (u64-shr x 32)))
+             (if (and (fixnump a) (fixnump b) (fx< a 2147483648) (fx< b 2147483648)) (values a b) (values -1 -1)))))))
+
   ;; Reads variable-width entry i from offsets MmapBuf o and data MmapBuf d with explicit index, overflow, and bounds guards.
   (def- mbuf-var-str ((o MmapBuf) (d MmapBuf) (i i64) (w i64)) -> str !fs-ro
-    (if (or (fx< i 0) (fx< (mmapbuf-len o) (fxshl w 1)) (fx> i (fx- (fx/ (mmapbuf-len o) w) 2))) ""
-      (let* ((a0 (if (fx= w 4) (let ((u (mbuf-u32-at o (fxshl i 2)))) (if (fx>= u 2147483648) -1 u)) (mbuf-u60-at o (fxshl i 3))))
-             (a1 (if (fx= w 4) (let ((u (mbuf-u32-at o (fxshl (fx+ i 1) 2)))) (if (fx>= u 2147483648) -1 u)) (mbuf-u60-at o (fxshl (fx+ i 1) 3)))))
+    (if (or (fx< i 0) (fx< (mmapbuf-len o) (fxshl w 1)) (fx> i (fx- (fxshr (mmapbuf-len o) (i64-ctz w)) 2))) ""
+      (bind ((a0 i64) (a1 i64)) (offset-pair o i w)
         (if (and (fx>= a0 0) (fx>= a1 a0) (fx<= a1 (mmapbuf-len d)))
           (mbuf-slice-str d a0 (fx- a1 a0))
           ""))))
@@ -1756,129 +1734,84 @@
   ;; O(1)-heap chunked direct validation over live MmapTable (no data copying)
   ;; ---------------------------------------------------------------------------
 
-  ;; Scans int32 offsets inside u8-vec u at byte offsets p..end (step 4): nondecreasing and <= lim; returns last or -1.
-  ;; The loop checks monotonicity only, because a nondecreasing run puts its maximum last, so one final check of that
-  ;; maximum against 2^31 and lim rejects exactly the runs that per-element checks would (prev arrives validated).
-  (def- scan-u8-offs32 ((u u8-vec) (p i64) (end i64) (prev i64) (lim i64)) -> i64
-    (if (fx>= p end) (if (or (fx>= prev 2147483648) (fx> prev lim)) -1 prev)
-      (let ((x (u8-vec-u32-at u p)))
-        (if (fx< x prev) -1 (scan-u8-offs32 u (fx+ p 4) end x lim)))))
+  ;; ORs the two int32 offsets at u[p + 4] with their steps from the offsets at u[p]: the top bit of a lane is set when
+  ;; its offset is 2^31 or more or is below its predecessor.
+  (defmacro step-bits-u8 (u p) `(let ((x# (u8-vec-u64-at ,u (fx+ ,p 4)))) (u64-or x# (u64- x# (u8-vec-u64-at ,u ,p)))))
 
-  ;; Scans int64 offsets inside u8-vec u at byte offsets p..end (step 8): < 2^60, nondecreasing, <= lim; returns last or -1.
-  ;; As in scan-u8-offs32 the lim check runs once on the final maximum, while the 2^60 high-word check must stay per element before the shift.
-  (def- scan-u8-offs64 ((u u8-vec) (p i64) (end i64) (prev i64) (lim i64)) -> i64
-    (if (fx>= p end) (if (fx> prev lim) -1 prev)
-      (let ((hi (u8-vec-u32-at u (fx+ p 4))))
-        (if (fx>= hi 268435456) -1
-          (let ((x (fxor (fxshl hi 32) (u8-vec-u32-at u p))))
-            (if (fx< x prev) -1 (scan-u8-offs64 u (fx+ p 8) end x lim)))))))
-
-  ;; Scans int32/int64 offsets inside in-memory str s at p..end: nondecreasing and <= lim; returns last or -1. The range
-  ;; check runs once on the final maximum; an oversized int64 offset still arrives as -1 from m/u60-at, which is below
-  ;; any validated prev, so the monotonicity check catches it in place.
-  (def- scan-str-offs ((s str) (p i64) (end i64) (w i64) (prev i64) (lim i64)) -> i64
-    (if (fx>= p end) (if (or (fx> prev lim) (and (fx= w 4) (fx>= prev 2147483648))) -1 prev)
-      (let ((x (if (fx= w 4) (bytes-u32-at s p) (m/u60-at s p))))
-        (if (fx< x prev) -1 (scan-str-offs s (fx+ p w) end w x lim)))))
-
-  ;; Scans (n + 1) offsets of width w (4 or 8) in MmapBuf o in bounded <= 16 KiB arena-reclaimed chunks (0 GC growth).
-  (def- scan-mbuf-offs-chunks ((h i64) (base i64) (rem i64) (w i64) (prev i64) (lim i64)) -> bool !fs-ro
-    (if (fx<= rem 0)
-      t
-      (let* ((take (if (fx> rem 16384) 16384 rem))
-             (nxt
-               (with-arena
-                 (let ((u (fd-mmap-read-u8 h base take)))
-                   (cond
-                     ((not (fx= (u8-vec-len u) take)) -1)
-                     ((fx= w 4) (scan-u8-offs32 u 0 take prev lim))
-                     (t (scan-u8-offs64 u 0 take prev lim)))))))
-        (if (fx< nxt 0) nil
-          (scan-mbuf-offs-chunks h (fx+ base take) (fx- rem take) w nxt lim)))))
-
-  ;; Validates offsets MmapBuf o for n entries (width w) against limit in O(1) heap.
-  (def- validate-moffs ((o MmapBuf) (n i64) (w i64) (limit i64) (what str)) -> (r/Result bool str) !fs-ro
+  ;; True when no int32 offset after u[p] up to the last one at end is negative or below its predecessor, given that the
+  ;; offset at p is not negative.
+  (def- steps32-u8? ((u u8-vec) (p i64) (end i64)) -> bool
     (cond
-      ((and (fx= n 0) (fx= (mmapbuf-len o) 0)) (r/Ok t))
-      ((fx> n (fx- (fx/ (mmapbuf-len o) w) 1)) (r/Err (cat "arrow: " what " offsets buffer too short")))
-      ((not (mbuf-live-range? o 0 (fx* (fx+ n 1) w))) (r/Err "arrow: mmap buffer closed or out of bounds"))
-      ((fx> (mmapbuf-handle o) 0)
-       (if (scan-mbuf-offs-chunks (mmapbuf-handle o) (mmapbuf-off o) (fx* (fx+ n 1) w) w 0 limit)
-         (r/Ok t)
-         (r/Err (cat "arrow: " what " offsets are decreasing or out of range"))))
-      (t (let* ((s (mmapbuf-mem o)) (p (mmapbuf-off o)) (end (fx+ p (fx* (fx+ n 1) w))))
-           (if (fx>= (scan-str-offs s p end w 0 limit) 0)
-             (r/Ok t)
-             (r/Err (cat "arrow: " what " offsets are decreasing or out of range")))))))
+      ((fx<= (fx+ p 32) end)
+       (if (u64= (u64-and (u64-or (u64-or (step-bits-u8 u p) (step-bits-u8 u (fx+ p 8)))
+                                  (u64-or (step-bits-u8 u (fx+ p 16)) (step-bits-u8 u (fx+ p 24)))) 9223372039002259456) 0)
+         (steps32-u8? u (fx+ p 32) end) nil))
+      ((fx>= p end) t)
+      ((fx>= (u8-vec-u32-at u (fx+ p 4)) (u8-vec-u32-at u p)) (steps32-u8? u (fx+ p 4) end))
+      (t nil)))
 
-  ;; Reads one dictionary index of width w from u8-vec u at offset p (-1 on negative or >= 2^60).
-  (def- u8-idx-at ((u u8-vec) (p i64) (w i64) (signed bool)) -> i64
-    (case w
-      ((1) (let ((x (u8-vec-ref u p))) (if (and signed (fx>= x 128)) -1 x)))
-      ((2) (let ((x (u8-vec-u16-at u p))) (if (and signed (fx>= x 32768)) -1 x)))
-      ((4) (let ((x (u8-vec-u32-at u p))) (if (and signed (fx>= x 2147483648)) -1 x)))
-      (else (let ((hi (u8-vec-u32-at u (fx+ p 4))))
-              (if (fx>= hi 268435456) -1 (fxor (fxshl hi 32) (u8-vec-u32-at u p)))))))
+  ;; True when no int64 offset after u[p] up to the last one at end is below its predecessor, as unsigned integers.
+  (def- steps64-u8? ((u u8-vec) (p i64) (end i64)) -> bool
+    (cond ((fx>= p end) t)
+          ((u64>= (u8-vec-u64-at u (fx+ p 8)) (u8-vec-u64-at u p)) (steps64-u8? u (fx+ p 8) end))
+          (t nil)))
 
-  ;; Validates dictionary indices in [i0..i0+cnt) inside chunk u against [0, dict-count), checking validity if nulls > 0.
-  (def- scan-u8-dict-idx ((u u8-vec) (v MmapBuf) (nn bool) (w i64) (signed bool) (cnt i64)
-                          (j i64) (k i64) (i0 i64)) -> bool !fs-ro
-    (if (fx>= j k) t
-      (let* ((idx (fx+ i0 j))
-             (ok (if nn
-                   (let ((x (u8-idx-at u (fx* j w) w signed))) (and (fx>= x 0) (fx< x cnt)))
-                   (let ((bv (mbuf-u8-at v (fxshr idx 3))))
-                     (and (fx>= bv 0)
-                          (or (fx= (fxand (fxshr bv (fxand idx 7)) 1) 0)
-                              (let ((x (u8-idx-at u (fx* j w) w signed))) (and (fx>= x 0) (fx< x cnt)))))))))
-        (and ok (scan-u8-dict-idx u v nn w signed cnt (fx+ j 1) k i0)))))
+  ;; Checks rem bytes of w-byte offsets at base of mapping h in bounded <= 16 KiB arena-reclaimed chunks (0 GC growth);
+  ;; each chunk starts at the last offset of the one before, which orders the offsets across the seam. The bound on the
+  ;; last offset of a chunk bounds all of them once no step is negative.
+  (def- scan-mbuf-offs-chunks ((h i64) (base i64) (rem i64) (w i64) (lim i64)) -> bool !fs-ro
+    (let* ((take (if (fx> rem 16384) 16384 rem)) (end (fx- take w)))
+      (and (with-arena
+             (let ((u (fd-mmap-read-u8 h base take)))
+               (and (fx= (u8-vec-len u) take)
+                    (if (fx= w 4)
+                      (and (fx< (u8-vec-u32-at u 0) 2147483648) (fx< (u8-vec-u32-at u end) 2147483648)
+                           (fx<= (u8-vec-u32-at u end) lim) (steps32-u8? u 0 end))
+                      (and (fx>= lim 0) (u64<= (u8-vec-u64-at u end) (u64 lim)) (steps64-u8? u 0 end))))))
+           (or (fx= take rem) (scan-mbuf-offs-chunks h (fx+ base end) (fx- rem end) w lim)))))
 
-  ;; Validates memory-backed dictionary indices in s[off..) against [0, cnt) while checking mmap-backed validity v.
-  (def- scan-mem-dict-idx ((s str) (off i64) (v MmapBuf) (w i64) (signed bool) (cnt i64) (i i64) (n i64)) -> bool !fs-ro
+  ;; True when the w-byte offsets 0..n in buffer o never decrease and stay within limit, as the offsets of a list array
+  ;; over a child of limit entries.
+  (def- offsets-valid? ((o m/Buf) (n i64) (w i64) (limit i64)) -> bool
+    (let* ((e (m/empty-buf)) (kid (m/make-array (m/TNull) limit limit e e e (vec) nil)))
+      (match (rd/validate-array-nodict (m/make-array (if (fx= w 4) (m/TList) (m/TLargeList)) n 0 e o e (vec kid) nil))
+        ((r/Ok _v) t) (_ nil))))
+
+  ;; Validates offsets MmapBuf o for n entries (width w) against limit in O(1) heap. The caller has checked that o is
+  ;; live and holds n + 1 offsets, or none for n = 0.
+  (def- validate-moffs ((o MmapBuf) (n i64) (w i64) (limit i64) (what str)) -> (r/Result bool str) !fs-ro
+    (if (cond
+          ((fx= (mmapbuf-len o) 0) t)
+          ((fx> (mmapbuf-handle o) 0) (scan-mbuf-offs-chunks (mmapbuf-handle o) (mmapbuf-off o) (fx* (fx+ n 1) w) w limit))
+          (t (offsets-valid? (m/make-buf (mmapbuf-mem o) (mmapbuf-off o) (mmapbuf-len o)) n w limit)))
+      (r/Ok t)
+      (r/Err (cat "arrow: " what " offsets are decreasing or out of range"))))
+
+  ;; Checks w-byte dictionary indices i .. n - 1 of a in bounded <= 16 KiB arena-reclaimed chunks (0 GC growth), for an
+  ;; array with its indices or its validity bitmap mapped; every chunk starts at a whole bitmap byte.
+  (def- scan-mbuf-dict-chunks ((a MmapArray) (d m/Dict) (nn bool) (w i64) (i i64) (n i64)) -> bool !fs-ro
     (if (fx>= i n) t
-      (let ((bv (mbuf-u8-at v (fxshr i 3))))
-        (and (fx>= bv 0)
-             (or (fx= (fxand (fxshr bv (fxand i 7)) 1) 0)
-                 (let ((x (rd/index-at s (fx+ off (fx* i w)) w signed))) (and (fx>= x 0) (fx< x cnt))))
-             (scan-mem-dict-idx s off v w signed cnt (fx+ i 1) n)))))
+      (let* ((per (fxshr 16384 (i64-ctz w))) (take (if (fx> (fx- n i) per) per (fx- n i))))
+        (and (with-arena
+               (let ((s (mbuf-slice-str (mmaparray-b1 a) (fx* i w) (fx* take w)))
+                     (vs (if nn "" (mbuf-slice-str (mmaparray-validity a) (fxshr i 3) (rd/bitmap-bytes take)))))
+                 (match (rd/validate-array-nodict
+                          (m/make-array (mmaparray-type a) take (if nn 0 take) (m/make-buf vs 0 (len vs)) (m/make-buf s 0 (len s))
+                                        (m/empty-buf) (vec) d))
+                   ((r/Ok _v) t) (_ nil))))
+             (scan-mbuf-dict-chunks a d nn w (fx+ i take) n)))))
 
-  ;; Scans mmap-backed dictionary index buffer in bounded <= 16 KiB arena-reclaimed chunks (0 GC growth).
-  (def- scan-mbuf-dict-chunks ((b MmapBuf) (v MmapBuf) (nn bool) (w i64) (signed bool) (cnt i64)
-                               (i i64) (n i64)) -> bool !fs-ro
-    (if (fx>= i n) t
-      (let* ((per (fx/ 16384 w))
-             (take (if (fx> (fx- n i) per) per (fx- n i)))
-             (ok (with-arena
-                   (let ((u (fd-mmap-read-u8 (mmapbuf-handle b) (fx+ (mmapbuf-off b) (fx* i w)) (fx* take w))))
-                     (and (fx= (u8-vec-len u) (fx* take w))
-                          (scan-u8-dict-idx u v nn w signed cnt 0 take i))))))
-        (and ok (scan-mbuf-dict-chunks b v nn w signed cnt (fx+ i take) n)))))
-
-  ;; Validates dictionary indices of an MmapArray directly in O(1) heap (memory-backed, mmap-backed, or mixed);
-  ;; assumes dict-count has already been verified by validate-marray-direct so memory-backed dicts avoid O(B*C) recount.
-  (def- validate-mdict-idx ((a MmapArray) (d m/Dict) (cnt i64)) -> (r/Result bool str) !fs-ro
-    (match (m/dict-index d)
-      ((m/TInt bits signed)
-       (if (not (or (fx= bits 8) (fx= bits 16) (fx= bits 32) (fx= bits 64)))
-         (r/Err "arrow: invalid dictionary index type")
-         (let* ((w (fxshr bits 3)) (n (mmaparray-length a)) (b (mmaparray-b1 a))
-                (v (mmaparray-validity a)) (nn (fx= (mmaparray-nulls a) 0)))
-           (cond
-             ((fx> n (fx/ (mmapbuf-len b) w)) (r/Err "arrow: dictionary indices buffer too short"))
-             ((not (mbuf-live-range? b 0 (fx* n w))) (r/Err "arrow: mmap buffer closed or out of bounds"))
-             ((and (not nn) (not (mbuf-live-range? v 0 (rd/bitmap-bytes n)))) (r/Err "arrow: validity bitmap closed or out of bounds"))
-             ((fx> (mmapbuf-handle b) 0)
-              (if (scan-mbuf-dict-chunks b v nn w signed cnt 0 n) (r/Ok t) (r/Err "arrow: dictionary index out of range")))
-             ((and (not nn) (fx> (mmapbuf-handle v) 0))
-              (if (scan-mem-dict-idx (mmapbuf-mem b) (mmapbuf-off b) v w signed cnt 0 n)
-                (r/Ok t)
-                (r/Err "arrow: dictionary index out of range")))
-             (t (let ((ma (m/make-array (mmaparray-type a) n (mmaparray-nulls a)
-                                        (if nn (m/empty-buf) (m/make-buf (mmapbuf-mem v) (mmapbuf-off v) (mmapbuf-len v)))
-                                        (m/make-buf (mmapbuf-mem b) (mmapbuf-off b) (mmapbuf-len b))
-                                        (m/empty-buf) (vec) d)))
-                  (rd/validate-array-nodict ma)))))))
-      (_ (r/Err "arrow: invalid dictionary index type"))))
+  ;; Validates dictionary indices of an MmapArray directly in O(1) heap (memory-backed, mmap-backed, or mixed); the
+  ;; caller has checked the index type, both buffers and dict-count, so memory-backed dicts avoid O(B*C) recount.
+  (def- validate-mdict-idx ((a MmapArray) (d m/Dict)) -> (r/Result bool str) !fs-ro
+    (let* ((n (mmaparray-length a)) (nulls (mmaparray-nulls a)) (b (mmaparray-b1 a)) (v (mmaparray-validity a)) (nn (fx= nulls 0)))
+      (cond
+        ((and (fx<= (mmapbuf-handle b) 0) (or nn (fx<= (mmapbuf-handle v) 0)))
+         (rd/validate-array-nodict
+           (m/make-array (mmaparray-type a) n nulls (if nn (m/empty-buf) (m/make-buf (mmapbuf-mem v) (mmapbuf-off v) (mmapbuf-len v)))
+                         (m/make-buf (mmapbuf-mem b) (mmapbuf-off b) (mmapbuf-len b)) (m/empty-buf) (vec) d)))
+        ((scan-mbuf-dict-chunks a d nn (m/fixed-width (m/dict-index d)) 0 n) (r/Ok t))
+        (t (r/Err "arrow: dictionary index out of range")))))
 
   ;; Validates one MmapArray against its schema field in O(1) heap (skipping fixed-width/string-data copies so
   ;; > 64 MiB columns pass cleanly), checking exact dict-count and threading rd/DictSeen across nested dictionaries.
@@ -1887,7 +1820,7 @@
     (let* ((ty (mmaparray-type a)) (n (mmaparray-length a)) (de (m/field-dict f)) (d (mmaparray-dict a))
            (v (mmaparray-validity a)) (b1 (mmaparray-b1 a)) (b2 (mmaparray-b2 a)) (cs (mmaparray-children a)))
       (cond
-        ((not (equal (m/field-type f) ty)) (r/Err (cat "arrow: array type does not match field " (m/field-name f))))
+        ((not (or (eq (m/field-type f) ty) (equal (m/field-type f) ty))) (r/Err (cat "arrow: array type does not match field " (m/field-name f))))
         ((not (and (mbuf-live-range? v 0 (mmapbuf-len v))
                    (mbuf-live-range? b1 0 (mmapbuf-len b1))
                    (mbuf-live-range? b2 0 (mmapbuf-len b2))))
@@ -1908,7 +1841,7 @@
                      (r/Err "arrow: invalid dictionary chunk count")
                      (let ((seen0 (if hit? seen (put seen id (rd/dict-cache-update prev dcs dcnt vf)))))
                        (let-result ((seen1 (a/validate-dict-chunks vf dcs start depth seen0))
-                                (_ix (validate-mdict-idx a d dcnt)))
+                                (_ix (validate-mdict-idx a d)))
                          (r/Ok seen1))))))
                (let-result ((_o (match ty
                               ((m/TUtf8) (validate-moffs b1 n 4 (mmapbuf-len b2) "utf8"))

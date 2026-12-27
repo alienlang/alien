@@ -1967,6 +1967,49 @@
 (def- mk-ramp-i64 ((i i64) (n i64) (v !i64-vec)) -> i64-vec
   (if (fx>= i n) v (mk-ramp-i64 (fx+ i 1) n (i64-vec-set v i (fx* (fxmod i 97) 131)))))
 
+;; True when raising offset k of each listed row past its successor (w bytes per offset, table starting at byte o of the
+;; valid file s) makes the mapped table fail validation.
+(def- raised-offsets-fail? ((path str) (s str) (o i64) (w i64) (ks (list i64))) -> bool (!fs-ro !fs !try)
+  (or (null ks)
+      (let* ((k (car ks)) (p (fx+ o (fx* k w))) (v (fx+ 3 (fx* 2 k))) (vb (if (fx= w 4) (bytes-u32 v) (bytes-u64 v)))
+             (_w (write-file path (cat (sub s 0 p) vb (sub s (fx+ p w) (len s))))))
+        (and (match (af/read-file-mmap path)
+               ((r/Ok mt) (let ((bad (r/err-p (af/mmap-validate-table mt)))) (progn (af/mmap-table-close mt) bad)))
+               (_ nil))
+             (raised-offsets-fail? path s o w (cdr ks))))))
+
+;; A list of n copies of "ab" in front of acc.
+(def- same-strs ((n i64) (acc (list str))) -> (list str) (if (fx<= n 0) acc (same-strs (fx- n 1) (cons "ab" acc))))
+
+;; Validates mapped int32 and int64 offsets of 9,000 two-byte values, whole and with one bad offset at the first and last
+;; rows and on both sides of the 16 KiB chunk seams.
+(def- check-mapped-offset-steps ((dir str)) -> bool (!fs-ro !fs !try)
+  (let* ((path (cat dir "/steps.arrow")) (n 9000) (xs (same-strs n nil))
+         (sc (w/schema (list (w/field "a" (m/TBinary) nil nil) (w/field "b" (m/TLargeBinary) nil nil)) nil))
+         (b (w/batch n (list (th/ok-or-raise (w/binary-array (m/TBinary) xs nil)) (th/ok-or-raise (w/binary-array (m/TLargeBinary) xs nil)))))
+         (s (th/ok-or-raise (w/write-file sc (list b) (w/default-options)))) (_w (write-file path s))
+         (ok (match (af/read-file-mmap path)
+               ((r/Ok mt)
+                (let* ((good (r/ok-p (af/mmap-validate-table mt))) (cs (af/mmapbatch-columns (car (af/mmaptable-batches mt))))
+                       (o4 (af/mmapbuf-off (af/mmaparray-b1 (at cs 0)))) (o8 (af/mmapbuf-off (af/mmaparray-b1 (at cs 1)))) (_c (af/mmap-table-close mt)))
+                  (and good (raised-offsets-fail? path s o4 4 (list 0 1 2 3 4 5 6 7 8 9 4093 4094 4095 4096 4097 8190 8191 8998 8999 9000))
+                       (raised-offsets-fail? path s o8 8 (list 0 1 2 2046 2047 2048 4094 4095 8999 9000)))))
+               (_ nil)))
+         (_u (sys-unlink path)))
+    ok))
+
+;; Verifies 61-bit fixnum wraparound guards on forged/closed MmapBuf descriptors (negative bl and high o on invalid handle).
+(def- check-mbuf-61bit-wrap-guards () -> bool !fs-ro
+  (let* ((eb (af/make-mmapbuf 0 0 0 ""))
+         (neg-arr (af/make-mmaparray (m/TInt 32 t) 100 1 (af/make-mmapbuf 0 0 -1152921504606846976 "") eb eb (vec) nil))
+         (bad-buf (af/make-mmapbuf 999 1152921504606846970 16 ""))
+         (bad-arr (af/make-mmaparray (m/TInt 32 t) 4 0 eb bad-buf eb (vec) nil))
+         (sc (w/schema (list (w/field "x" (m/TInt 32 t) nil nil)) nil))
+         (bad-tbl (af/make-mmaptable sc (list (af/make-mmapbatch 4 (vec bad-arr) (vec 0))) nil 999)))
+    (and (not (af/mmap-valid? neg-arr 8))
+         (= (af/mmap-int-at bad-arr 0) 0)
+         (r/err-p (af/mmap-validate-table bad-tbl)))))
+
 ;; Entry point: runs every arrow_ipc_file check and prints ALL_TESTS_PASSED on success.
 (def main () -> str (!io !fs-ro !fs !exec !try)
   (let* ((dir (cat "/tmp/arrow_file_test_" (str (fxmod (sys-time-ns) 1000000000))))
@@ -1978,6 +2021,7 @@
                          "structs" "temporal" "v4"))
          (checks (list (cons "fixtures" (check-all-fixtures fixtures))
                        (cons "accessors/close/leak" (check-accessors-and-close (cat dir "/acc.arrow") (cat dir "/null.arrow")))
+                       (cons "mapped offset steps across chunks" (check-mapped-offset-steps dir))
                        (cons "crafted/wave2/ReadLimits/68MiB" (check-crafted-and-large dir))
                        (cons "fault safety (NUL/FIFO/bad)" (check-fault-safety dir))
                        (cons "Round-2 file audit checks" (check-round2-file-audit dir))
@@ -1997,7 +2041,8 @@
                        (cons "materialize dict chunk schema hardening" (check-mat-dict-schema-hardening))
                        (cons "parallel single-raw-block detach waves" (check-parallel-raw-block-detach dir))
                        (cons "W3E-4 multi-core >126-batch skewed, dict+delta & corrupt parity" (check-w3e4-multicore-file-parity dir))
-                       (cons "W3E-4 R4 List<Utf8> all-4-file-readers vs stream parity (Opus M1)" (check-w3e4-r4-list-utf8-order dir))))
+                       (cons "W3E-4 R4 List<Utf8> all-4-file-readers vs stream parity (Opus M1)" (check-w3e4-r4-list-utf8-order dir))
+                       (cons "61-bit wraparound guards on forged/closed MmapBuf" (check-mbuf-61bit-wrap-guards))))
          (ok (report-file-checks checks t)))
     (sys-exec (list "/usr/bin/rmdir" dir) "")
     (if ok
