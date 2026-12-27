@@ -4,6 +4,7 @@
 ;;; Pinned C sources are fetched once, SHA-256 verified, and built in <scratch>/deps (or ALIEN_MEDIA_DEPS_DIR).
 ;;; Timed runs require passing oracle evidence, plain + ASan/UBSan parity, and rotated rounds on a pinned CPU.
 
+(import arms_build :as abuild)
 (import golden_build :as gbuild)
 (import golden_set :as gs)
 (import sh :as sh)
@@ -513,14 +514,12 @@
     (if san  ; the plain build of this run (always first) rebuilds the Alien arm from the current sources
       (if (sh/file-p a) nil (error "bench/media: the sanitized arms need the Alien arm the plain build makes first"))
       (build-into (tools-root t0) (list (tools-alien t0) "-O2" "--lib-dir" "lib" "--file" "bench/media/alien_arm.aln" "--bin" a) a))
-    (build-into (tools-root t0) (append (append (cons cc cflags)
-                                                (append (if (and (not san) (w10o/jpeg-simd-available)) (list "-DMEDIA_JPEG_SIMD=1") nil)
-                                                        (list "-std=c11" "-Ibench/media/c" (cat "-I" (sh/path-join prefix "include"))
-                                                              "bench/media/c/media_arms.c" "-o" c)))
-                                  (c-libs prefix)) c)
+    (abuild/build-media-arms (tools-root t0) cc (tools-alien t0) prefix cflags
+                             (if (and (not san) (w10o/jpeg-simd-available)) (list "-DMEDIA_JPEG_SIMD=1") nil)
+                             (c-libs prefix) c)
     (build-into (tools-root t0) (append (cons cc cflags) (list "-std=c11" "-w" (cat "-DWUFFS_SOURCE=\"" (sh/path-join deps "wuffs-v0.4.c") "\"")
                                                          "bench/media/c/wuffs_arm.c" "-o" w)) w)
-    (make-arms a c w (if san "" (build-yuv-arm t0 deps cc bin prebuilt-only)) (if san (asan-env) nil) (if san "sanitized" "plain"))))
+    (make-arms a c w (if san "" (build-yuv-arm t0 deps prefix cc bin prebuilt-only)) (if san (asan-env) nil) (if san "sanitized" "plain"))))
 
 ;; The pinned libyuv commit (design Section 2; LIBYUV_VERSION 1990). Its archive endpoint returns different bytes on
 ;; different fetches, so the checkout is pinned and verified by commit id instead of an archive digest.
@@ -597,11 +596,11 @@
        (let ((h (sh/exec-cmd (list (tools-git t0) "-C" src "rev-parse" "HEAD") "")) (st (sh/exec-cmd (list (tools-git t0) "-C" src "status" "--porcelain") "")))
          (and (fx= (at h 0) 0) (equal (s/trim (at h 1)) (libyuv-commit)) (fx= (at st 0) 0) (fx= (len (s/trim (at st 1))) 0)))))
 
-;; Builds the libyuv reference arm into bin.
-(def- build-yuv-arm ((t0 Tools) (deps str) (cc str) (bin str) (prebuilt-only bool)) -> str (!io !fs !fs-ro !exec !try)
+;; Builds the libyuv reference arm into bin. prefix supplies the headers the checked tables name.
+(def- build-yuv-arm ((t0 Tools) (deps str) (prefix str) (cc str) (bin str) (prebuilt-only bool)) -> str (!io !fs !fs-ro !exec !try)
   (let ((bdir (libyuv-build t0 deps cc prebuilt-only)) (y (sh/path-join bin "yuv_arm")))
-    (build-into (tools-root t0) (list cc "-O3" "-std=c11" "-Ibench/media/c" (cat "-I" (sh/path-join deps "libyuv/include")) "bench/media/c/yuv_arm.c" "-o" y
-                                (sh/path-join bdir "libyuv.a") "-lstdc++" "-lm") y)
+    (abuild/build-yuv-arm (tools-root t0) cc (tools-alien t0) prefix deps
+                          (list (sh/path-join bdir "libyuv.a") "-lstdc++" "-lm") y)
     y))
 
 ;; The libyuv C-path golden data of Section 9.5 must reproduce tests/data/media/yuv_golden.manifest and its NV21 frame.
@@ -1040,6 +1039,40 @@
                         n
                         (fx+ n 1)))))
 
+;; The arm destination rules, against a copy of the arms linked with c/fault_arm.c so libpng warns on one chosen
+;; write. A warm-up warning must fail before the destination is opened, a warning only during the repetitions must
+;; still fail, and mkflat onto a symlink to /dev/full must leave the symlink itself in place. Each case asserts the
+;; exit status and what the destination looks like afterwards.
+(def- fault-destinations ((t0 Tools) (prefix str) (plain Arms) (dir str)) -> (list str) (!io !fs !fs-ro !exec !try)
+  (let* ((root (tools-root t0)) (farm (sh/path-join dir "media_arms_fault")) (raw (sh/path-join dir "fault_small.rgb"))
+         (warm (sh/path-join dir "fault_warm.png")) (rep (sh/path-join dir "fault_rep.png"))
+         (link (sh/path-join dir "fault_flat_link")))
+    (build-into root (append (list (tools-cc t0) "-std=c11" "-O1" "-Ibench/media/c" (cat "-I" (sh/path-join prefix "include"))
+                                   "-Wl,--wrap=png_create_write_struct" "-Wl,--wrap=png_write_image"
+                                   "bench/media/c/media_arms.c" "bench/media/c/fault_arm.c" (cat (arms-c plain) ".o") "-o" farm)
+                             (c-libs prefix))
+                farm)
+    (write-file raw "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+    (write-file warm "the warm-up must not open this")
+    (clear-or-fail rep) ;; an output of an earlier run must not stand in for this one
+    (let* ((wr (sh/exec-in-dir "." (list (cons "MEDIA_FAULT_WARN_AT" "1"))
+                               (capped (list farm "enc-png" raw "4" "4" "3" "2" warm) nil) ""))
+           (rr (sh/exec-in-dir "." (list (cons "MEDIA_FAULT_WARN_AT" "2"))
+                               (capped (list farm "enc-png" raw "4" "4" "3" "2" rep) nil) ""))
+           (_ (sh/exec-cmd (list "ln" "-sfn" "/dev/full" link) ""))
+           (before (s/trim (at (sh/exec-cmd (list "stat" "-c" "%i" link) "") 1)))
+           (fr (sh/exec-cmd (capped (list farm "mkflat" link) nil) ""))
+           (after (s/trim (at (sh/exec-cmd (list "stat" "-c" "%i" link) "") 1))))
+      (cond ((not (and (fx= (at wr 0) 2) (equal (read-file warm) "the warm-up must not open this")))
+             (error (cat "a warm-up libpng warning opened or kept quiet about its destination: " (str wr))))
+            ((not (and (fx= (at rr 0) 2) (s/contains (at rr 2) "injected write warning") (sh/file-p rep)))
+             (error (cat "a libpng warning during the repetitions did not fail with its output left in place: " (str rr))))
+            ((not (and (fx= (at fr 0) 2) (sh/symlink-p link) (equal before after) (fx> (len before) 0)))
+             (error (cat "mkflat did not leave the caller's symlink in place: " (str fr))))
+            (t (list "FAULT_OK png-warn-warmup a warm-up libpng warning exits 2 before the destination is opened"
+                     "FAULT_OK png-warn-rep a libpng warning only during the repetitions exits 2 and leaves the output"
+                     "FAULT_OK mkflat-symlink mkflat onto a symlink to /dev/full exits 2 and keeps the symlink and its inode"))))))
+
 ;; Every fault test of Section 9.1; returns their result lines (any failure aborts the job).
 (def- fault-tests ((t0 Tools) (deps str) (prefix str) (fprefix str) (scc str) (plain Arms) (ob OBins) (dir str) (lossy str))
   -> (list str) (!io !fs !fs-ro !exec !try)
@@ -1087,7 +1120,7 @@
          (ar (san-run (list asan)))
          (pscap (production-scap t0 deps prefix fprefix ob dir cap-webp)))
     (if (and (fx> (len (san-verdict ar "fault_asan")) 0) (s/contains (at ar 2) "requested allocation size"))
-      (append lines (list "FAULT_OK asan-abort an oversized request aborts with AddressSanitizer's allocation-size report, and the oracle job's sanitized-run handler fails the job"
+      (append (append lines (fault-destinations t0 prefix plain dir)) (list "FAULT_OK asan-abort an oversized request aborts with AddressSanitizer's allocation-size report, and the oracle job's sanitized-run handler fails the job"
                           pscap))
       (error "the sanitized oversized request did not abort with AddressSanitizer's allocation-size report through the job's handler"))))
 
@@ -1717,7 +1750,7 @@
                              "jpeg_scored_parity" jpar)
                         "turbo_simd_active" (if jsimd (j/json-true) (j/json-false)))
                    "artifacts"
-                   (artifacts-json dir (list "fault_tests" "fault_asan" "oracle_fault")
+                   (artifacts-json dir (list "fault_tests" "fault_asan" "oracle_fault" "media_arms_fault")
                                    (artifacts-json bin (list "alien_arm" "media_arms" "media_arms_san" "wuffs_arm" "wuffs_arm_san" "yuv_arm" "oracle"
                                                              "oracle_san" "classify" "golden_gen")
                                                    (map))))))

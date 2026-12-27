@@ -26,7 +26,7 @@ Results live in [`results.json`](results.json). The cards and the `BENCH:MEDIA` 
   - Before R6 they were recorded as blocked (`unsupported on wasm32: syscall prlimit64`).
   - W1 makes no wasm32 codec claim: the wave that claims wasm32 adds the modules to the allowlist with their parity checks.
 - **Fixtures:** generated from repository files at the pinned commit `e3913f7c2`, into a fresh directory each run.
-  - [`gen_fixtures.aln`](gen_fixtures.aln) and `c/media_arms.c prep` write them.
+  - [`gen_fixtures.aln`](gen_fixtures.aln) and `media_arms.aln prep` write them.
   - They are checked against [`fixtures.manifest`](fixtures.manifest) before timing.
 
 ## Reference rows
@@ -40,7 +40,7 @@ Results live in [`results.json`](results.json). The cards and the `BENCH:MEDIA` 
   - Its archive endpoint returned different bytes on different fetches, so no archive digest can pin it.
   - Its tracked source files are pinned by SHA-256 instead: the canonical digest of their sorted "path sha256" lines.
   - It is built as CMake Release under the same controlled environment, and its stamp records the whole configure line.
-  - [`c/yuv_arm.c`](c/yuv_arm.c) is the arm.
+  - [`yuv_arm.aln`](yuv_arm.aln) is the arm, with the timed stages in [`c/yuv_arm.c`](c/yuv_arm.c).
 - The same arm writes the libyuv C-path golden data of design Section 9.5, which the oracle job regenerates and compares.
   - The data: `tests/data/media/yuv_golden.manifest` and `nv21_64x48.yuv`.
 
@@ -84,6 +84,13 @@ bench/media/run.aln --self-test                           # offline parser check
   - Each arm reports the median of its round medians, their range, the sample range and count, and the CV.
   - Each arm also records its sample count per round, and every round must have the row's configured count.
   - Each row records the 1-minute load of every round.
+  - The C arms have a new timing baseline from the next regeneration on, because their drivers moved to Alien.
+    - The timed loops and library calls stay in C, and the driver allocates no result record before the first clock call.
+    - Their machine code is not identical: Clang changed the timed PNG and JPEG encode helpers' layout, and the libyuv arm gained one instruction between its clock calls under Clang 21.
+    - Measured per-repetition instruction counts moved by at most 0.026% (codecs within 0.0043%, camera stages within 0.026%), and a process now takes about 14 more minor faults because the driver runtime is resident.
+    - Old and new C samples therefore aren't interchangeable. The next regeneration is the first comparable set.
+  - **Outputs:** an arm never unlinks a destination path on failure, because the path may be the caller's symlink or an earlier file.
+    - A failed run exits nonzero and leaves whatever it wrote, so the runner's fresh-directory rule above is what keeps stale outputs out of a comparison.
 - **Phase timing (PNG decode rows):** raw samples of the whole decode, the inflate and reconstruction stages, and the whole-file CRC.
   - The CRC is a diagnostic only.
   - The composition check runs first; the whole decode and the inflate are timed with no stage output retained.
@@ -230,9 +237,10 @@ bench/media/run.aln --self-test                           # offline parser check
 ## Files
 
 - [`run.aln`](run.aln): dependencies, fixtures, parity, oracle job, telemetry, timed rounds, results, and golden regeneration (`--golden`).
-- [`alien_arm.aln`](alien_arm.aln), [`c/media_arms.c`](c/media_arms.c), [`c/wuffs_arm.c`](c/wuffs_arm.c): the timed arms.
+- [`alien_arm.aln`](alien_arm.aln), [`c/wuffs_arm.c`](c/wuffs_arm.c): timed arms.
+- [`media_arms.aln`](media_arms.aln), built by [`arms_build.aln`](arms_build.aln) with [`c/media_arms.c`](c/media_arms.c): the libpng, libwebp and libjpeg-turbo arms, and [`yuv_arm.aln`](yuv_arm.aln) does the same for libyuv. The driver, fixtures and JPEG evaluation run in Alien, while the C file keeps the timed decode and encode loops that are being measured.
 - [`oracle.aln`](oracle.aln), [`oracle_core.aln`](oracle_core.aln), [`c/oracle.c`](c/oracle.c), [`classify.aln`](classify.aln), [`divergences.manifest`](divergences.manifest), [`gen_divergences.aln`](gen_divergences.aln), [`divergences/`](divergences/): the oracle job.
-- [`c/alloc_hooks.c`](c/alloc_hooks.c), [`fault_tests.aln`](fault_tests.aln), [`c/fault_asan.c`](c/fault_asan.c): allocation signals and fault tests.
+- [`c/alloc_hooks.c`](c/alloc_hooks.c), [`fault_tests.aln`](fault_tests.aln), [`c/fault_asan.c`](c/fault_asan.c), [`c/fault_arm.c`](c/fault_arm.c): allocation signals and fault tests, including the linker wraps that inject a libpng warning into the suite's own copy of the arms.
 - [`vp8_portable_oracle.aln`](vp8_portable_oracle.aln), [`c/vp8_portable_oracle.c`](c/vp8_portable_oracle.c): the SIMD-disabled VP8 oracle and its layout checks.
 - [`golden_gen.aln`](golden_gen.aln), built by [`golden_build.aln`](golden_build.aln) with [`c/golden_gen.c`](c/golden_gen.c): the golden vectors of `tests/data/media/`, the acceptance set, and the prefix-group vectors.
 - [`gen_fixtures.aln`](gen_fixtures.aln), [`fixtures.manifest`](fixtures.manifest): the scored fixtures.

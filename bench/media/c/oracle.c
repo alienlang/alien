@@ -166,11 +166,17 @@ static void mem_read(png_structp png, png_bytep out, png_size_t len) {
 void media_oracle_png(const unsigned char *d, uint64_t n, int64_t flags, uint64_t chunk_max, int64_t max_bytes, int64_t max_dim,
                       OracleResult *r) {
   result_init(r);
-  PngIo io = {d, (size_t)n, 0, r};
+  PngIo *io = malloc(sizeof *io);  // heap, not automatic: callbacks change it after setjmp
+  if (!io) {
+    r->terminal_oom = 1;
+    return;
+  }
+  *io = (PngIo){d, (size_t)n, 0, r};
   media_signals_reset();
   volatile int over_limit = 0, row_mismatch = 0;
-  png_structp png = png_create_read_struct_2(PNG_LIBPNG_VER_STRING, &io, on_error, on_warning, NULL, rec_malloc, rec_free);
+  png_structp png = png_create_read_struct_2(PNG_LIBPNG_VER_STRING, io, on_error, on_warning, NULL, rec_malloc, rec_free);
   if (!png) {
+    free(io);
     r->terminal_oom = 1;
     return;
   }
@@ -183,9 +189,10 @@ void media_oracle_png(const unsigned char *d, uint64_t n, int64_t flags, uint64_
     free(rows);
     r->over_limit = over_limit;
     r->row_mismatch = row_mismatch;
+    free(io);
     return;
   }
-  png_set_read_fn(png, &io, mem_read);
+  png_set_read_fn(png, io, mem_read);
   png_set_user_limits(png, (png_uint_32)max_dim, (png_uint_32)max_dim);
   png_set_chunk_malloc_max(png, (png_alloc_size_t)chunk_max);
   png_set_chunk_cache_max(png, MEDIA_PNG_CHUNK_CACHE);
@@ -232,6 +239,7 @@ void media_oracle_png(const unsigned char *d, uint64_t n, int64_t flags, uint64_
   r->raster_len = (int64_t)(rb * h);
   r->decoded = 1;
   r->w = w, r->h = h, r->channels = ch, r->bit_depth = bd;
+  free(io);
 }
 
 // ------------------------------------------------------------------------------------------------ Wuffs

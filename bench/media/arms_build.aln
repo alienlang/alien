@@ -1,0 +1,45 @@
+;;; bench/media/arms_build.aln -- Builds the media arms: checks bench/media/media_arms.aln and bench/media/yuv_arm.aln
+;;; against the pinned headers through golden_build.aln, then compiles each driver and links it with its C boundary
+;;; file and the libraries the caller built.
+;;;
+;;; The C boundary files get exactly the flags the C programs got, because they hold the timed loops: -O3 for the
+;;; scored arms, the sanitizer flags for the sanitized one, and MEDIA_JPEG_SIMD only when the caller found the SIMD
+;;; assembly usable. The Alien drivers around those loops aren't timed, so they build the same way in both flavors
+;;; and the sanitized link leaves them uninstrumented, which is also what the golden generator does with its
+;;; runtime.
+
+(module arms_build
+  (import sh :as sh)
+  (import golden_build :as gbuild)
+  (export build-media-arms build-yuv-arm)
+
+  ;; Include flags for a boundary file: the allocation hooks beside it and the installed public headers.
+  (def- includes ((prefix str)) -> (list str)
+    (list "-Ibench/media/c" (cat "-I" (sh/path-join prefix "include"))))
+
+  ;; Checks the arms against the headers, compiles the driver, and links it into out against libs. cflags and
+  ;; defines are the caller's, in the order its recipe records them.
+  (def build-media-arms ((root str) (cc str) (alien str) (prefix str) (cflags (list str)) (defines (list str))
+                         (libs (list str)) (out str))
+      -> str (!fs !fs-ro !exec !try)
+    (gbuild/check-boundary root cc alien defines (includes prefix) "media_arms.c" "bench/media/media_arms.aln")
+    (gbuild/build-into root (list alien "--strict-types" "-O2" "--verify-ir" "--lib-dir" "lib" "--file"
+                                  "bench/media/media_arms.aln" "--out-obj" (cat out ".o"))
+                       (cat out ".o"))
+    (gbuild/build-into root (append (append (cons cc cflags)
+                                            (append defines (append (list "-std=c11") (includes prefix))))
+                                    (append (list "bench/media/c/media_arms.c" (cat out ".o") "-o" out) libs))
+                       out))
+
+  ;; The same build for the libyuv arm, whose boundary also needs libyuv's own headers. prefix is here for the
+  ;; checked tables, which name zlib, libpng and libwebp types whether or not this arm uses them.
+  (def build-yuv-arm ((root str) (cc str) (alien str) (prefix str) (deps str) (libs (list str)) (out str)) -> str
+      (!fs !fs-ro !exec !try)
+    (let ((inc (append (includes prefix) (list (cat "-I" (sh/path-join deps "libyuv/include"))))))
+      (gbuild/check-boundary root cc alien nil inc "yuv_arm.c" "bench/media/yuv_arm.aln")
+      (gbuild/build-into root (list alien "--strict-types" "-O2" "--verify-ir" "--lib-dir" "lib" "--file"
+                                    "bench/media/yuv_arm.aln" "--out-obj" (cat out ".o"))
+                         (cat out ".o"))
+      (gbuild/build-into root (append (append (list cc "-O3" "-std=c11") (list "-Ibench/media/c" (cat "-I" (sh/path-join deps "libyuv/include"))))
+                                      (append (list "bench/media/c/yuv_arm.c" (cat out ".o") "-o" out) libs))
+                         out))))

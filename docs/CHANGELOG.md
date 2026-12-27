@@ -247,6 +247,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   decoder, libwebp's internal VP8L probe and the struct-layout assertions. Every record still matches the C oracle
   byte for byte, plain and sanitized, and the untimed oracle finishes its PNG corpus about 3.6x sooner because the
   raster digest uses the hardware SHA-256 path.
+- The libpng, libwebp, libjpeg-turbo and libyuv benchmark arms now run their drivers, fixtures, golden data and
+  JPEG evaluation in Alien, which takes 28% out of `media_arms.c` (733 lines instead of 1,017) and 28% out of
+  `yuv_arm.c` (129 instead of 180). The timed loops stay in C with the codec sequences they time, every fixture
+  stays byte-identical, libpng warnings now fail fixture building, and the build checks every lowered C declaration
+  against the pinned headers in both the scored and sanitized flavors.
 - The pure-Alien Zstandard encoder gained its FSE sequence writer, covering all four RFC 8878 modes in
   every combination at about 105 million sequences per second for packed blocks, with 0 bytes allocated
   per warm block and no size change for decompress-only programs. Repeat tables commit only after a block
