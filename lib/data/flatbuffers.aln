@@ -374,8 +374,9 @@
   ;; A reference slot.
   (def ref-slot ((id i64) (target Fb)) -> Slot (Ref id target))
 
-  ;; The two slots of a union field: the type byte at id and the value reference at id + 1.
-  (def union-slots ((id i64) (ty i64) (target Fb)) -> (list Slot) (list (u8-slot id ty) (Ref (fx+ id 1) target)))
+  ;; An unset union has no slots. A set union stores its type and value reference.
+  (def union-slots ((id i64) (ty i64) (target Fb)) -> (list Slot)
+    (if (fx= ty 0) nil (list (u8-slot id ty) (Ref (fx+ id 1) target))))
 
   ;; A table object.
   (def table-obj ((slots (list Slot))) -> Fb (FbTable slots))
