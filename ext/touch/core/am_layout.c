@@ -692,7 +692,7 @@ static int lay_assign(Lay *L, uint32_t root, bool height) {
             if (w < 0) w = 0;
             if (h < 0) h = 0;
             if (stack && vertical == height) {
-                if (53U * (size_t)cn > scratch->cap - scratch->used) return AM_ERR_OOM;
+                if (!am_arena_fits(scratch, 53U * (size_t)cn)) return AM_ERR_OOM;
                 rc = am_layout_s_flex(slab, len, base, q, a, cn, t, t + 4U * cn, t + 5U * cn,
                                       (uint32_t *)(void *)(t + 6U * cn), bytes + 52U * (size_t)cn, &L->ctx->work,
                                       height ? h : w, s->gap_q4, s->justify, height + 2 * wrap);

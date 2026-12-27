@@ -41,7 +41,6 @@ static inline AmValTag am_val_tag(AmVal v) {
 }
 
 static inline bool am_val_is_fixnum(AmVal v) { return am_val_tag(v) == AM_TAG_FIXNUM; }
-static inline bool am_val_is_imm(AmVal v)    { return am_val_tag(v) == AM_TAG_IMM; }
 static inline bool am_val_is_ptr(AmVal v)    { return am_val_tag(v) >= AM_TAG_STR && am_val_tag(v) <= AM_TAG_PAIR; }
 static inline bool am_val_is_nil(AmVal v)    { return v == AM_NIL; }
 static inline bool am_val_is_bool(AmVal v)   { return v == AM_FALSE || v == AM_TRUE; }
@@ -157,12 +156,6 @@ typedef struct {
 } AmLayoutStyle;
 
 _Static_assert(sizeof(AmLayoutStyle) == 60, "AmLayoutStyle must be 60 bytes");
-
-static inline bool am_layout_flags_valid_i64(int64_t v) {
-    if (v < 0 || v > 63) return false;
-    uint32_t f = (uint32_t)v;
-    return (f & 0x03U) <= 2U && ((f >> 2U) & 0x07U) <= 5U;
-}
 
 static inline uint8_t am_layout_flags_wrap(uint8_t f) { return (uint8_t)(f & 0x03U); }
 static inline uint8_t am_layout_flags_align_content(uint8_t f) { return (uint8_t)((f >> 2U) & 0x07U); }

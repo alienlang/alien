@@ -226,6 +226,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   and `--debug-rt-root /al --debug-rt /al/` now writes `/al/`.
   This concerns the `--debug-*` flags of the compiler driver; the packaged Windows compiler still refuses `-g`. See the
   [rules for Windows paths](debug-info.md#7-paths--reproducible-builds---debug-prefix-map).
+- AlienTouch now fails each allocation of a turn once, in every arena and buffer, on the bytecode VM and on C11 AOT, and
+  checks the error, the committed bytes and that the retried turn gives the same patch. All C code that borrows free
+  arena space asks one checked helper for room, so the node constructor no longer writes into an arena that reports more
+  used than it has, and a tape recording can start after a turn that spent its whole work budget.
 - **AlienDB Mobile engine-level code no longer drops sync, search or vector state:** a checkpoint by an Alien program that
   imports `db_mobile.engine` directly used to lose the sync group, row versions, delete markers and index entries, so
   deleted rows could come back from other devices. It now fails with `EngProfileRequired` (status `115`, "unsupported

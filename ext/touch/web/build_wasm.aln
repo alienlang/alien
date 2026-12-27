@@ -514,11 +514,11 @@
 ;; State migration in am_reload.c is not recursive: its leaf keeps an explicit stack
 ;; that stops at 64 levels.
 (def- bound-sources () -> (list (tuple str str))
-  (list (tuple "am_layout.c" "25518ad39035ae518678278b827cd49ac65b596dbc1d309f32a6fc0cd3730492")
-        (tuple "am_reconcile.c" "488f8a5482b35f579fcbe405a73418153d69d9f528734218e347db722998e12c")
-        (tuple "am_vm.c" "db4d1f2570c6ad75508fb8276efd69b3f7d9ba8284d54dbf28938426ffed8750")
+  (list (tuple "am_layout.c" "f66426d9529b1249b3fa05cec4068209d9cacd24bc39750a794782cd0384df84")
+        (tuple "am_reconcile.c" "b799e8ebd8d1272bbd1b70544db2e03048cab94fc7259ed5d93e3c45ad8ff791")
+        (tuple "am_vm.c" "c8d321234ee695debbaa9024f1770337a0d24d914862fa8b40052250d9882371")
         (tuple "am_codec.c" "494b9dcd95604ea216321b4c2392aacd125891179923b4250272608f0c98824b")
-        (tuple "am_reload.c" "436595ac51865cc006f1993b0c9818bc8ef3cb4aee3c3159dfe024e59a2bb673")))
+        (tuple "am_reload.c" "43cf8ce9c564d43348427776ff9aa3fbd8c3e4465b6d8d6e09f920d91bae2d74")))
 
 ;; Reject unreviewed source drift before relying on any finite recursion bound.
 (def- check-bound-sources ((core str) (pins (list (tuple str str)))) -> bool !fs-ro

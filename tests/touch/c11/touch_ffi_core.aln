@@ -2,7 +2,7 @@
 ;;; xorshift64 PRNG, AMEV/AMMR builders, and assertion counters for tests/touch/.
 
 (module touch_ffi_core
-  (import touch_abi :only (abi-off abi-size abi-const abi-field abi-set abi-get abi-word abi-put extern-abi built-fn arg-u32 arg-i32
+  (import touch_abi :only (abi-off abi-size abi-const abi-field abi-set abi-get abi-word abi-put extern-abi built-fn call-built arg-u32 arg-i32
                           no-member prune-unused))
   (export
     ;; C allocator & memory
@@ -17,7 +17,7 @@
     c-arena-init c-arena-reset c-arena-used c-arena-set-used c-arena-set-cap c-arena-contains
     c-ptr-valid c-ct-memeq c-lazy-max-rows c-vnode-info
     c-ctx-init c-ctx-set-arena c-ctx-set-trap c-ctx-get-trap c-ctx-get-depth c-ctx-set-depth c-ctx-set-budgets
-    c-val-obj c-val-get-str c-val-get-vec
+    c-val-obj c-val-get-i64 c-val-get-str c-val-get-vec
     c-am-layout-run c-am-vm-load-slot c-am-viewport-admit
     ;; Core runtime C API
     c-am-req-bytes c-am-req-bytes-for c-am-slab-valid
@@ -88,8 +88,6 @@
   (extern-c r-slots "am_t_slots" () -> c-ptr)
   (extern-c r-build-fn "am_t_fn" ((name c-str)) -> c-ptr)
   (extern-c r-slab-preset "am_t_slab_preset" ((id i32)) -> c-ptr)
-  (extern-c r-arena-init "am_t_arena_init" ((ar c-ptr) (base c-ptr) (cap u64) (id u32)) -> void)
-  (extern-c r-arena-reset "am_t_arena_reset" ((ar c-ptr)) -> void)
   (extern-c r-arena-contains "am_t_arena_contains" ((ar c-ptr) (p c-ptr) (n u64)) -> i32)
   (extern-c r-ptr-valid "am_t_ptr_valid" ((s c-ptr) (p c-ptr) (tag u32)) -> i32)
   (extern-c r-ct-memeq "am_t_ct_memeq" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
@@ -343,8 +341,13 @@
     0)
   (def c-app-copy-ctx ((a int) (c int)) -> i64 !ffi
     (progn (ffi-memcpy (abi-field "AmApp" "ctx" a) c (abi-size "AmExecCtx")) 0))
-  (def c-arena-init ((ar int) (base int) (cap int) (id i64)) -> i64 !ffi (progn (r-arena-init ar base cap id) 0))
-  (def c-arena-reset ((ar int)) -> i64 !ffi (progn (r-arena-reset ar) 0))
+  ;; An empty arena over [base, base + cap), and an arena emptied.
+  (def c-arena-init ((ar int) (base int) (cap int) (id i64)) -> i64 !ffi
+    (abi-set "AmArena" "base" ar base)
+    (abi-set "AmArena" "cap" ar cap)
+    (ffi-write-u8 ar (abi-off "AmArena" "arena_id") (fxand (arg-u32 id) 255))
+    (c-arena-reset ar))
+  (def c-arena-reset ((ar int)) -> i64 !ffi (c-arena-set-used ar 0))
   (def c-arena-used ((ar int)) -> i64 !ffi (abi-field "AmArena" "used" ar))
   (def c-arena-set-used ((ar int) (u int)) -> i64 !ffi (progn (abi-set "AmArena" "used" ar u) 0))
   (def c-arena-set-cap ((ar int) (c int)) -> i64 !ffi (progn (abi-set "AmArena" "cap" ar c) 0))
@@ -390,6 +393,7 @@
   (def c-am-vm-load-slot ((a int) (sl int) (b int) (n int)) -> i64 !ffi (r-am-vm-load-slot a sl b n))
   (def c-am-viewport-admit ((a int) (r int)) -> i64 !ffi (r-am-viewport-admit a r))
   (def c-val-obj ((ctx int) (v int) (tag i64)) -> int !ffi (r-val-obj ctx v tag))
+  (def c-val-get-i64 ((v int) (out int)) -> i64 !ffi (if (call-built c-build-fn "am_val_get_i64" nil v out) 1 0))
   (def c-val-get-str ((ctx int) (v int) (ob int) (on int)) -> i64 !ffi (r-val-get-str ctx v ob on))
   (def c-val-get-vec ((ctx int) (v int) (oe int) (on int)) -> i64 !ffi (r-val-get-vec ctx v oe on))
 

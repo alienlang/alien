@@ -76,6 +76,16 @@ AM_OUT_LINK void *am_arena_alloc_raw(AmArena *a, size_t bytes) {
 }
 #endif
 
+/* True iff `bytes` more fit, so never when used exceeds cap. Code that fills or borrows free space without
+ * am_arena_alloc_raw asks here, so no C compares sizes with an arena's fields itself. */
+#if defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)
+bool am_arena_fits(const AmArena *a, size_t bytes);
+#else
+AM_OUT_LINK bool am_arena_fits(const AmArena *a, size_t bytes) {
+    return a != NULL && a->base != NULL && a->used <= a->cap && bytes <= a->cap - a->used;
+}
+#endif
+
 /* Reserve a header and aligned payload without touching payload bytes. */
 static inline AmObjHdr *am_arena_alloc_obj_header(AmArena *a, uint8_t kind_tag, uint32_t payload_len) {
     size_t total = 8U + (size_t)payload_len;

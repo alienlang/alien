@@ -1,0 +1,88 @@
+;;; tests/touch/allocfail/app.aln -- App for the allocation-failure sweep (test_allocfail.aln).
+;;;
+;;; Small, but one turn of it allocates in every arena and buffer of the engine: strings, lists, vectors and
+;;; an ADT in the state, a frozen vector that goes straight to the old generation, two effects, measured text,
+;;; a wrapping stack, a lazy list, scroll views, eleven keyed children that a tap reorders, removes and
+;;; adds, and a sheet. emit.aln compiles it to bytecode and C11 and derives the reload targets from it.
+
+(caps timer log)
+
+(data Mode (Plain) (Mixed (step i64)))
+(struct State (n i64) (note str) (tags (list str)) (hist (vec i64)) (mode Mode))
+
+;; One tag, a frozen history and the plain order.
+(def init () -> State
+  (make-State 1 "ready" (cons "a" nil) (freeze (vec 1 2 3)) (Plain)))
+
+;; A tap switches to the mixed order and starts two effects, or switches back, a toggle counts, an edit replaces
+;; the note, and other events keep the state.
+(def update ((s State) (ev Event))
+  (let ((k (ev-kind ev)))
+    (cond
+      ((and (= k 2) (= (mixed (State-mode s)) 1))
+       (cons (make-State (State-n s) "back" nil (State-hist s) (Plain)) nil))
+      ((= k 2)
+       (cons (make-State (+ (State-n s) 1) (str-cat (State-note s) "!") (cons (State-note s) (State-tags s))
+                         (freeze (vec-push (State-hist s) (State-n s))) (Mixed (State-n s)))
+             (list (make-effect 1 "250") (make-effect 2 (str-cat "log " (State-note s))))))
+      ((= k 5) (cons (make-State (+ (State-n s) 1) (State-note s) (State-tags s) (State-hist s) (State-mode s)) nil))
+      ((= k 4)
+       (cons (make-State (State-n s) (ev-text ev) (State-tags s) (State-hist s) (State-mode s)) nil))
+      (t (cons s nil)))))
+
+;; 1 in the mixed order.
+(def mixed ((m Mode)) -> i64 (match m ((Plain) 0) ((Mixed step) 1)))
+
+;; A fixed-size keyed box.
+(def cell ((key i64) (w i64))
+  (v-box key (make-style w 160 0 536870911 0 536870911 8 8 8 8 0 0 0 -1 0 0 255) nil))
+
+;; A lettered chip in the wrapping stack.
+(def chip ((key i64) (label str))
+  (v-node 4 key (vec (make-prop 100 label) (make-prop 3 224) (make-prop 2 255)) nil nil
+          (make-style -1 -1 0 536870911 0 536870911 16 32 16 32 0 0 0 -1 0 0 255) nil))
+
+;; Eleven keyed boxes, which the mixed order moves, drops and adds, so the diff needs its hash tables and moves. An
+;; even count puts three before the plain ones, which moves nothing but leaves the ids out of order.
+(def cells ((m Mode) (n i64))
+  (match m
+    ((Plain) (if (= (% n 2) 0)
+               (vec (cell 20 160) (cell 21 160) (cell 22 160) (cell 1 160) (cell 2 160) (cell 3 160) (cell 4 160)
+                    (cell 5 160) (cell 6 160) (cell 7 160) (cell 8 160) (cell 9 160) (cell 10 160) (cell 11 160))
+               (vec (cell 1 160) (cell 2 160) (cell 3 160) (cell 4 160) (cell 5 160) (cell 6 160)
+                    (cell 7 160) (cell 8 160) (cell 9 160) (cell 10 160) (cell 11 160))))
+    ((Mixed step) (vec (cell 9 160) (cell 2 176) (cell 12 160) (cell 7 160) (cell 1 160) (cell 5 160)
+                       (cell 13 160) (cell 4 160) (cell 3 160) (cell 11 160) (cell 8 160)))))
+
+;; The whole screen, and in the mixed order a sheet over it.
+(def view ((s State))
+  (let* ((wrap (make-style 1600 -1 0 536870911 0 536870911 0 0 0 0 16 0 0 -1 0 0 255 (pack-layout-flags 1 0 0)))
+         (row (make-style 6000 200 0 536870911 0 536870911 0 0 0 0 8 0 1 -1 0 0 255))
+         (area (make-style 3200 480 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 0 0 255))
+         (main
+          (v-node 1 1 (vec (make-prop 1 255) (make-prop 104 "root")) (vec (make-bind 3 3))
+            (vec (v-text 2 (default-style) (str-cat (State-note s) (str-cat " #" (int->str (State-n s)))))
+                 (v-button 3 (default-style) "Mix" 1)
+                 (v-text-field 4 (default-style) 7 (State-note s) 2)
+                 (v-node 2 5 nil nil (cells (State-mode s) (State-n s)) row nil)
+                 (v-node 2 6 nil nil
+                   (vec (chip 1 "alpha") (chip 2 "beta") (chip 3 (vec-text (State-hist s))) (chip 4 "delta")) wrap nil)
+                 (v-lazy-list 7 area 42 40 160 1 2 0 0 5)
+                 (v-scroll-view 8 area (vec (v-box 1 (make-style 640 4000 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 0 0 255) nil)))
+                 (v-scroll-view 9 area (vec (v-text 1 (default-style) (list-text (State-tags s)))))
+                 (v-toggle 10 (default-style) 1 6))
+            (default-style) nil)))
+    (match (State-mode s)
+      ((Plain) main)
+      ((Mixed step)
+       (vec main (make-present 5 2 "Sheet" (v-text 20 (default-style) (int->str step))))))))
+
+;; The newest history entry as text.
+(def vec-text ((v (vec i64))) -> str (int->str (vec-get v (- (vec-len v) 1))))
+
+;; The first tag, or a dash.
+(def list-text ((xs (list str))) -> str (if (null xs) "-" (car xs)))
+
+;; Rows build their label from the index.
+(def render-row ((s State) (list-id i64) (idx i64))
+  (v-text idx (default-style) (str-cat "Row " (int->str idx))))

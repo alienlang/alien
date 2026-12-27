@@ -657,6 +657,10 @@
       "tests/touch/c11/errpaths/test_errpaths_state.aln"
       "tests/touch/c11/errpaths/test_errpaths_runtime.aln"
       "tests/touch/c11/errpaths/test_errpaths_limits.aln"
+      "tests/touch/allocfail/app.aln"
+      "tests/touch/allocfail/emit.aln"
+      "tests/touch/allocfail/no_asan.als"
+      "tests/touch/allocfail/test_allocfail.aln"
       "tests/touch/c11/touch_vnode_helper.aln"
       "tests/touch/c11/touch_ios_ffi.aln"
       "tests/touch/c11/test_alienpic_ios_host.aln"
@@ -928,6 +932,43 @@
          (errpaths-run dir clang-opt "state" (list "--file" "tests/touch/c11/errpaths/test_errpaths_state.aln"))
          (errpaths-run dir clang-opt "runtime" (list "--file" "tests/touch/c11/errpaths/test_errpaths_runtime.aln"))
          (errpaths-run dir clang-opt "limits" (list "--file" "tests/touch/c11/errpaths/test_errpaths_limits.aln"))))))
+
+;; Every allocation of a turn fails once (tests/touch/allocfail): the native run tries every limit under trapping UBSan
+;; and records those at which another allocation fails, Valgrind and ASan+UBSan repeat the recorded ones. ASan also
+;; makes the memory past a limit unreadable, which the Darwin linker cannot bind, so there it only checks the rest.
+(def- allocfail-suite ((dir str)) -> i64 (!io !exec !fs !fs-ro)
+  (let ((clang-opt (find-clang)) (d (cat dir "/allocfail")) (label "Touch core allocation failure"))
+    (if (null clang-opt)
+      (progn (print (cat "[SKIP] " label ": clang not found")) 0)
+      (let* ((_ (sh/mkdir-p d)) (tgt (dbm-host-alien-target)) (obj (cat d "/test.o")) (stub (cat d "/no_asan.o"))
+             (bin (cat d "/ubsan"))
+             (srcs (append (list "-DAM_TEST_WITH_ANIM" "-DAM_TEST_VTABLES=V(app)" obj (cat d "/app.c")
+                                 "tests/touch/touch_test_abi.c" "ext/touch/core/am_anim.c" (anim-leaf-obj dir))
+                           (append (core-link dir) (list "-lm" "-pthread"))))
+             (f1 (run (cat label " app and reload targets")
+                   (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/allocfail/emit.aln" d)))
+             (f2 (run (cat label " Alien .o compile")
+                   (list "build/alien" "--target" tgt "--lib-dir" "lib" "--lib-dir" "tests/touch/c11" "--strict-types"
+                         "--caps" "ffi,io,fs,fs-ro" "-O2" "--verify-ir" "--file" "tests/touch/allocfail/test_allocfail.aln" "--out-obj" obj)))
+             (f3 (run (cat label " ASan stand-in compile")
+                   (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                         "--file" "tests/touch/allocfail/no_asan.als" "--out-obj" stub)))
+             (f4 (if (= (+ f1 f2 f3) 0)
+                   (run (cat label " UBSan-trap compile")
+                     (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O1" "-g" "-fsanitize=undefined"
+                                   "-fsanitize-trap=undefined" "-Iext/touch/core" stub)
+                             (append srcs (list "-o" bin))))
+                   1))
+             (f5 (if (= f4 0) (run (cat label " every limit, UBSan-trap") (list bin d)) 1)))
+        (if (= f5 0)
+          (+ (valgrind (cat label " Valgrind") (list bin d "fast"))
+             (ios-asan label (cat d "/asan")
+               (cons (if (s/ends-with tgt "darwin") stub
+                       (cat "-Wl,--defsym=allocfail_poison=__asan_poison_memory_region,"
+                            "--defsym=allocfail_unpoison=__asan_unpoison_memory_region"))
+                     srcs)
+               (list d "edges")))
+          1)))))
 
 ;; R60 whole-view admission order: the pure engine reports the C core's first construction, lay_build_roots/lay_fill
 ;; or layout error across every root and lazy row (tests/touch/unit/test_r60_view_order_regress.aln and
@@ -1796,8 +1837,9 @@
          (f40 (run "Native Swift 6 + Kotlin/Compose codegen 4-engine ATOB parity & eject security" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/aot/test_native_codegen_parity.aln" (cat s4 "/native_codegen"))))
          (f41 (run "Pure-Alien Touch iteration GIF & Full-HD video compositor suite" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/tooling/test_render_iteration_gif_video.aln")))
          (f43 (errpaths-suite s4))
+         (f44 (allocfail-suite s4))
          (f42 (run "C engine bench drivers self-check (engine_leaf_test, injected faults, exact latencies)" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "bench/touch/run_touch_bench.aln" "--self-check" (cat s4 "/bench_drivers")))))
-    (+ f13 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f25 (+ f27 (+ f29 (+ f30 (+ f31 (+ f32 (+ f33 (+ f34 (+ f35 (+ f36 (+ f38 (+ f39 (+ f40 (+ f41 (+ f42 f43))))))))))))))))))))))))))
+    (+ f13 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f25 (+ f27 (+ f29 (+ f30 (+ f31 (+ f32 (+ f33 (+ f34 (+ f35 (+ f36 (+ f38 (+ f39 (+ f40 (+ f41 (+ f42 (+ f43 f44)))))))))))))))))))))))))))
 
 ;; Run all 4 shards sequentially (--inner mode) after building shared AMBC fixtures once.
 (def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec !try)

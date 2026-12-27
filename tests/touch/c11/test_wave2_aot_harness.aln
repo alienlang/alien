@@ -8,7 +8,6 @@
 (import touch_vnode_helper :as vh)
 
 (extern-c c-vtable "am_t_vtable" ((idx i32)) -> c-ptr)
-(extern-c c-val-get-i64 "am_t_val_get_i64" ((v u64) (out c-ptr)) -> i32)
 
 ;; The reload handshake of am_reload.c. Release builds leave it out and do not run its checks, so there each call gives -1.
 (def- c-rel-auth-init ((a int) (k int)) -> i64 !ffi (call-built fc/c-build-fn "am_reload_auth_init" -1 a k))
@@ -315,7 +314,7 @@
           (let* ((rc (fc/c-am-load-bc app (car sl) (cdr sl)))
                  (_ (fc/xfree (car sl)))
                  (out (fc/xalloc 8))
-                 (has-v (fx= (c-val-get-i64 (fc/c-app-u64 app 0) out) 1))
+                 (has-v (fx= (fc/c-val-get-i64 (fc/c-app-u64 app 0) out) 1))
                  (got (if has-v (fc/rd-i64 out 0) 0))
                  (ok (and (fx= rc want-rc) (or (not chk-val) (and has-v (= got want-v))))))
             (fc/xfree out)
@@ -330,7 +329,7 @@
       (let ((rc (fc/c-am-reg-aot app (c-vtable vt-idx))))
         (if chk-val
           (let* ((out (fc/xalloc 8))
-                 (has-v (fx= (c-val-get-i64 (fc/c-app-u64 app 0) out) 1))
+                 (has-v (fx= (fc/c-val-get-i64 (fc/c-app-u64 app 0) out) 1))
                  (got (if has-v (fc/rd-i64 out 0) 0))
                  (ok (and (fx= rc 0) has-v (= got want-v))))
             (fc/xfree out) (fc/c-am-destroy app)

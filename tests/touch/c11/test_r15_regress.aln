@@ -3,11 +3,13 @@
 
 (import touch_ffi_core :as fc)
 (import touch_ios_ffi :as ios)
+(import touch_abi :only (call-built))
 
-(extern-c c-lazy-lbase "am_t_lazy_logical_base" ((sy i64) (lb i64) (ch i64) (sc i32)) -> i64)
 (extern-c c-lazy-phys "am_t_lazy_phys_surface" ((sc i32)) -> i64)
 (extern-c c-lazy-cov "am_t_lazy_covered"
   ((sy i64) (vh i64) (ih i64) (wb i64) (sp i64) (lb i64) (ch i64)) -> i32)
+(def- c-lazy-lbase ((sy int) (lb int) (ch int) (sc int)) -> int !ffi
+  (call-built fc/c-build-fn "am_lazy_logical_base_q4" 0 sy lb ch sc))
 
 ;; Slots: 4=reentry_host 5=rr_rc 6=ra_rc 7=orig_sf 8=mt_host 9=mt_destroy
 ;;        10=mt_rc0 11=mt_rc1 12=mt_rc2 13=mt_rc3 14=orig_mt 15=patch_buf(65536B)

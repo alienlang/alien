@@ -511,6 +511,7 @@ int am_dev_tape_checkpoint(AmDevTape *tape, AmApp *app) {
     if (rc == AM_OK && slot->desc_len > sizeof(tape->ckpt_desc)) rc = AM_ERR_STATE_TOO_LARGE;
     if (rc == AM_OK) {
         am_ctx_setup(app, &app->ctx, slot);
+        app->ctx.work = AM_MAX_WORK_UNITS; /* the last turn may have spent all */
         uint32_t alen = 0;
         rc = am_amst_encode(&app->ctx, app->committed_state, slot->desc, slot->desc_len,
                             tape->ckpt_amst, (uint32_t)sizeof(tape->ckpt_amst), &alen);
