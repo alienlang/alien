@@ -1,4 +1,4 @@
-;;; Pure codec regression suite: Bzip2 H1/EOB/limits, O(1) Wasm32 stack (64 ring wraps & 31-block XZ), golden wire digests, and mutant killers.
+;;; Pure codec regression suite: Bzip2 H1/EOB/limits, O(1) Wasm32 stack (64 ring wraps & 31-block XZ), golden wire digests, CRC64 references, and mutant killers.
 (import compress.bzip2 :as bz)
 (import compress.bzip2_rle :as bzr)
 (import compress.xz :as xz)
@@ -739,6 +739,43 @@
                  (equal (xz/xz-decode w) (res/Ok huge))))
            ((res/Err _) nil)))))
 
+;; Bit-serial reflected ECMA-182 CRC64 over s[p..end) in two 32-bit halves, an independent reference for the table CRC.
+(def- crc64-ref ((s str) (p i64) (end i64) (k i64) (lo i64) (hi i64)) -> str
+  (cond ((fx> k 0)
+         (let ((one (fxand lo 1)))
+           (crc64-ref s p end (fx- k 1)
+                      (fxxor (fxor (fxshr lo 1) (fxshl (fxand hi 1) 31)) (fx* one 3615952706))
+                      (fxxor (fxshr hi 1) (fx* one 3379320725)))))
+        ((fx= p end) (cat (bytes-u32 (fxxor lo 4294967295)) (bytes-u32 (fxxor hi 4294967295))))
+        (t (crc64-ref s (fx+ p 1) end 8 (fxxor lo (byte s p)) hi))))
+
+;; Compares both CRC64 implementations with the reference for every span length in [n..limit) at a shifting offset.
+(def- check-crc64-spans ((s str) (n i64) (limit i64) (t64 i64-vec) (t32 i32-vec)) -> bool
+  (or (fx= n limit)
+      (let* ((p (fxand n 7)) (end (fx+ p n)) (want (crc64-ref s p end 0 4294967295 4294967295)))
+        (and (equal (xw/checksum-range s p end 4 t64) want)
+             (equal (xw/checksum-range32 s p end 4 t32) want)
+             (check-crc64-spans s (fx+ n 1) limit t64 t32)))))
+
+;; Joins members with mixed Checks around an empty one, so the cached CRC64 table and block builder outlive a member.
+(def- check-member-joins ((s str)) -> bool
+  (let* ((dlim (lim/default-limits)) (a (sub s 0 300)) (b (sub s 300 700))
+         (enc (lambda ((x str) (check i64) (span i64)) -> str
+                (res/result-unwrap-or (xz/xz-encode-opts x check 8 span dlim) "bad")))
+         (none (enc "" 4 64)) (a1 (enc a 4 300)) (b3 (enc b 4 150)) (b1 (enc b 1 400)))
+    (and (equal (xz/xz-decode (cat none a1 none)) (res/Ok a))
+         (equal (xz/xz-decode (cat none b3 (bytes-u32 0) none b1 a1)) (res/Ok (cat b b a)))
+         (equal (xz/xz-decode-opts (cat a1 b3) (lim/make-codeclimits 700 262144 400)) (res/Ok (cat a b)))
+         (equal (xz/xz-decode-opts (cat a1 b3) (lim/make-codeclimits 699 262144 400)) (res/Err "lzma2: output exceeds limit"))
+         (equal (xz/xz-decode (cat a1 (sub b3 0 11))) (res/Err "xz: invalid stream magic or padding")))))
+
+;; Pins the CRC64 lanes against a known vector and a scalar reference, and multi-member joins that share their table.
+(def- check-crc64-lanes () -> bool
+  (let ((s (prng-bytes 1024 24680 (strbuf-new 1024))))
+    (and (equal (cr/hex-encode (xw/checksum "123456789" 4)) "fa3919dfbbc95d99")
+         (check-crc64-spans s 0 170 (xw/check-table 4) (xw/check-table32 4))
+         (check-member-joins s))))
+
 ;; Returns a stable marker when every regression and mutant-killer check passes.
 (def main () -> str
   (if (and (check-bzip2-eob-and-limits)
@@ -751,5 +788,6 @@
            (check-xz-par)
            (check-xz-par-mutants)
            (check-xz-par-r3)
-           (check-flat-decoding))
+           (check-flat-decoding)
+           (check-crc64-lanes))
     "BZIP2_XZ_REGRESS_OK" "BZIP2_XZ_REGRESS_FAILURE"))

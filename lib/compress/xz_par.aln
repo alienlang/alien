@@ -232,7 +232,7 @@
                  (trim? (and (fx>= acc quota) (fx< next (vec-len jobs)))) (_ (if trim? (gc-trim!) 0)))
             (decode-waves s jobs tab next nc quota (if trim? 0 acc) d1))))))
 
-  ;; True when any member job in js uses CRC64 (Check == 4), so decode-par builds the 32 KiB table once across mixed streams.
+  ;; True when any member job in js uses CRC64 (Check == 4), so decode-par builds the 18 KiB table once across mixed streams.
   (def- any-crc64? ((js (list Job))) -> bool
     (and (not (null js)) (or (fx= (vec-ref (car js) 3) 4) (any-crc64? (cdr js)))))
 
