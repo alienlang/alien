@@ -1,6 +1,6 @@
 # Reviewed Crypto Coverage Denominator Manifest
 # Reconciles 100% of registered bench/verify/crypto extracted roots (193 across 14 modules)
-# and 100% of production (export ...) symbols across all 22 source files behind those 14 modules.
+# and 100% of production (export ...) symbols across all 23 source files behind those 14 modules.
 # Formats:
 #   root-group|<Mod>|<class>|<ref>|<reason>|<root1>[,<root2>...]
 #     Note: for `probed` roots, `<ref>` may list comma-separated probe IDs (`base` or `base__tag`)
@@ -369,6 +369,7 @@ export-group|lib/acr_tls.aln|out-of-scope-non-extracted|tests/crypto/run_verify_
 export-group|lib/acr_tls.aln|out-of-scope-non-extracted|tests/crypto/run_verify_crypto.aln|tls-handshake-io-driver-outside-pure-guard-slice|acr-tls-resumed,acr-tls-take-ticket,acr-https-start,acr-https-port,acr-https-stop
 export-group|lib/acr_tls.aln|out-of-scope-non-extracted|tests/crypto/run_verify_crypto.aln|tls-handshake-io-driver-outside-pure-guard-slice|acr-https-get,acr-https-get-pinned,acr-https-get-ca,acr-https-request
 export-group|lib/acr_tls.aln|out-of-scope-non-extracted|tests/crypto/run_verify_crypto.aln|tls-handshake-io-driver-outside-pure-guard-slice|acr-https-request-pinned,acr-https-request-ca
+export-group|lib/acr_tls_mods/acr_tls_poly1305.aln|out-of-scope-non-extracted|tests/acr/net/tls/t53_acr_tls_crypto_perf.aln|pure-poly1305-loop-covered-by-poly1305proofs-model-and-rfc-vectors|poly1305-tag
 export-group|lib/acr_tls_crypto.aln|probed|tls-key-cipher|wave-f-live-semantic-mutant|tls-key-cipher
 export-group|lib/acr_tls_crypto.aln|probed|tls-cipher-key-len|wave-g-live-semantic-mutant|tls-cipher-key-len
 export-group|lib/acr_tls_crypto.aln|probed|tls-cipher-hash-len|wave-g-live-semantic-mutant|tls-cipher-hash-len

@@ -4714,7 +4714,7 @@
 ;; Extract the supported TLS/QUIC suite parameters, sequence and nonce guards, and pure state updates.
 (def rv-tls-quic-extraction ()
   (vec "TlsQuicKeyScheduleExtracted" 'extracted-typed "bench/verify/crypto/TlsQuicKeyScheduleExtracted.lean"
-       (cat "lib/acr_tls_crypto.aln,lib/acr_tls_msg.aln,lib/acr_tls_pqc.aln,lib/acr_tls.aln,"
+       (cat "lib/acr_tls_crypto.aln,lib/acr_tls_msg.aln,lib/acr_tls_pqc.aln,lib/acr_tls.aln,lib/acr_tls_mods/acr_tls_poly1305.aln,"
             "lib/acr_quic_crypto.aln,lib/acr_quic_wire.aln,lib/acr_quic_tx.aln")
        (cat "tls-cipher-key-len,tls-cipher-hash-len,tls-key-cipher,tls-seq-ok,tls-seq-next,tls-seq-zero,"
             "tls-seq-count,tls-record-limit,tls-hs-type-ok,bytes-u16-be,bytes-u24-be,bytes-u32-be,"

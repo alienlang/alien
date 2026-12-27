@@ -111,6 +111,7 @@
       "bench/verify/crypto/TlsQuicKeyScheduleExtracted.lean"
       (list "bench/verify/crypto/check-tls-quic-extraction.aln"
             "lib/acr_tls_crypto.aln" "lib/acr_tls_msg.aln" "lib/acr_tls_pqc.aln" "lib/acr_tls.aln"
+            "lib/acr_tls_mods/acr_tls_poly1305.aln"
             "lib/acr_quic_crypto.aln" "lib/acr_quic_wire.aln" "lib/acr_quic_tx.aln")
       (list "bench/verify/crypto/TlsQuicKeyScheduleExtractedProof.lean"
             "bench/verify/crypto/TlsQuicHelpersExtractedProof.lean")
