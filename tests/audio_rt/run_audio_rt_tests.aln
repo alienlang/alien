@@ -45,7 +45,7 @@
         "compiler/bench_parity_test.aln" "bench_wasm_runner_test.aln" "compiler/a64_enc_clang_test.aln" "compiler/a64_oracle_test.aln" "compiler/a64_c11_audit_test.aln"
         "native_shim_test.aln" "native_leaf_s_test.aln" "oboe_host_leaf_s_test.aln" "apple/coreaudio_core_leaf_s_test.aln" "coreaudio_host_leaf_s_test.aln" "aaudio_host_leaf_s_test.aln"
         "android/aaudio_core_leaf_s_test.aln" "platform_cert_test.aln" "dsp/spectral_oracle_test.aln" "dsp/vad_parity_test.aln"
-        "dsp/ns_parity_test.aln" "dsp/voice2_parity_test.aln" "duplex_shim_test.aln" "compiler/fuzz_ir_test.aln"
+        "dsp/ns_parity_test.aln" "dsp/voice2_parity_test.aln" "duplex_shim_test.aln" "apple/coreaudio_duplex_leaf_s_test.aln" "compiler/fuzz_ir_test.aln"
         "studio/spatial_studio_test.aln" "compiler/x64_oracle_test.aln" "dsp/rnn_vad_parity_test.aln" "studio/studio_test.aln" "studio/cross_pillar_test.aln"
         "studio/synth_p3_test.aln" "compiler/x64_coff_test.aln" "plugin_shim_test.aln" "opus_test.aln" "dsp/opus_parity_test.aln" "dsp/rnnoise_test.aln" "dsp/rnnoise_parity_test.aln"
         "native_plan_ref_test.aln" "event_mirror_ref_test.aln" "studio/os_media_gate_leaf_s_test.aln"
@@ -95,7 +95,8 @@
 
 ;; Effectful suites invoked via `build/alien-run` (`xa-cli-main` exit code) instead of `--run main`.
 (def- cli-suites () -> (list str)
-  (list "native_leaf_s_test.aln" "oboe_host_leaf_s_test.aln" "apple/coreaudio_core_leaf_s_test.aln" "coreaudio_host_leaf_s_test.aln" "aaudio_host_leaf_s_test.aln" "android/aaudio_core_leaf_s_test.aln" "bench_wasm_runner_test.aln" "linux_periodic_leaf_s_test.aln" "apple/auv3_render_leaf_s_test.aln"))
+  (list "native_leaf_s_test.aln" "oboe_host_leaf_s_test.aln" "apple/coreaudio_core_leaf_s_test.aln" "coreaudio_host_leaf_s_test.aln" "aaudio_host_leaf_s_test.aln" "android/aaudio_core_leaf_s_test.aln" "bench_wasm_runner_test.aln" "linux_periodic_leaf_s_test.aln" "apple/auv3_render_leaf_s_test.aln"
+        "apple/coreaudio_duplex_leaf_s_test.aln"))
 
 ;; Build one suite job in its own directory (cwd and TMPDIR), or nil when the directory cannot be made.
 (def- make-job ((root str) (tmp str) (path-env str) (home str) (idx i64) (name str)) -> (? art-job) (!fs !fs-ro)

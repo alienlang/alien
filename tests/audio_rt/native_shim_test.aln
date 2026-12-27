@@ -75,15 +75,16 @@
 ;; Compile Typed Alien-S module `rel` to a relocatable host object under `--hidden --verify-ir`.
 ;; Also generates the module header with `--emit-header` next to the object, so the C shims in this suite
 ;; compile against prototypes from the same compile that made the object they link.
-(def- compile-alien-s-obj ((root str) (tmp str) (rel str) (out-name str)) -> (? str) (!io !fs-ro !exec)
+(def- compile-alien-s-obj ((root str) (tmp str) (rel str) (out-name str) (extra (list str))) -> (? str) (!io !fs-ro !exec)
   (let ((tgt (host-alien-target)))
     (if (equal tgt "")
       nil
       (let* ((obj (sh/path-join tmp out-name))
              (fp (if (s/ends-with rel "adsp_shim_leaf_s.aln") (list "--allow-fp-simd" "--emit-leaf-sigs") nil))
              (r (sh/exec-cmd (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir")
-                                     (append fp (list "--target" tgt "--file" (sh/path-join root rel) "--out-obj" obj
-                              "--emit-header" (sh/path-join tmp (cat (sub out-name 0 (fx- (len out-name) 1)) "h")))))
+                                     (append fp (append (list "--target" tgt "--file" (sh/path-join root rel) "--out-obj" obj
+                                                       "--emit-header" (sh/path-join tmp (cat (sub out-name 0 (fx- (len out-name) 1)) "h")))
+                                                 extra)))
                              "")))
         (if (fx= (at r 0) 0)
           obj
@@ -273,6 +274,10 @@
       (let* ((bridge (sh/path-join tmp "nsb_bridge.o"))
              (atom (sh/path-join tmp "audio_bridge_atomic.o"))
              (atom-tsan (sh/path-join tmp "audio_bridge_atomic_tsan.o"))
+             (ca-leaf (compile-alien-s-obj root tmp "ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.aln"
+                                           "adsp_coreaudio_duplex_leaf_s.o" nil))
+             (ca-tsan (compile-alien-s-obj root tmp "ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.aln"
+                                           "adsp_coreaudio_duplex_leaf_s_tsan.o" (list "--tsan-atomics")))
              (hdr (sh/path-join tmp "nsb_header_boundary.c"))
              (_ (write-file hdr (header-boundary-source)))
              (rb (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
@@ -288,8 +293,9 @@
                                     "--file" (sh/path-join root "tests/audio_rt/bridges/audio_bridge_atomic_s.aln")
                                     "--out-obj" atom-tsan) ""))
              )
-        (if (and (fx= (at rb 0) 0) (fx= (at ra 0) 0) (fx= (at rt 0) 0))
-          (list bridge atom atom-tsan hdr)
+        (if (and (not (null ca-leaf)) (not (null ca-tsan))
+                 (fx= (at rb 0) 0) (fx= (at ra 0) 0) (fx= (at rt 0) 0))
+          (list bridge atom atom-tsan hdr ca-leaf ca-tsan)
           (progn (print-err (cat "[FAIL] compile bridge objects:\n" (at rb 1) (at rb 2) (at ra 1) (at ra 2) (at rt 1) (at rt 2))) nil))))))
 
 ;; Build and run Pure-Alien `native_shim_driver.o` + Typed Alien-S leaves + Pure-Alien bridge + header boundary.
@@ -302,6 +308,7 @@
            (inc (sh/path-join root "ext/audio_rt"))
            (srcs (list drv-obj leaf-obj shim-obj ca-obj core-obj cb-obj (sh/path-join tmp "adsp_aaudio_duplex_leaf_s.o") (at xtra 0)
                        (if (equal tag "tsan") (at xtra 2) (at xtra 1))
+                       (if (equal tag "tsan") (at xtra 5) (at xtra 4))
                        (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                        (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
                        (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.c")
@@ -863,8 +870,8 @@
                     (kpath (sh/path-join abs-tmp "adsp_w1_gain_mix.c"))
                     (so-path (sh/path-join abs-tmp "libadsp_rt_interpose.so"))
                     (_ (write-file kpath csrc))
-                    (ip-obj (compile-alien-s-obj root abs-tmp "ext/audio_rt/native/adsp_interpose_s.aln" "adsp_interpose_s.o"))
-                    (ip-leaf-obj (compile-alien-s-obj root abs-tmp "ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln" "adsp_rt_interpose_leaf_s.o"))
+                    (ip-obj (compile-alien-s-obj root abs-tmp "ext/audio_rt/native/adsp_interpose_s.aln" "adsp_interpose_s.o" nil))
+                    (ip-leaf-obj (compile-alien-s-obj root abs-tmp "ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln" "adsp_rt_interpose_leaf_s.o" nil))
                     (iso (if (or (null ip-obj) (null ip-leaf-obj))
                            (list 1 "" "interpose leaf objects failed")
                            (sh/exec-cmd (list clang "-shared" "-fPIC" "-O2" "-DADSP_INTERPOSE_USE_S=1" "-Wall" "-Wextra" (cat "-I" abs-tmp)
@@ -872,17 +879,17 @@
                                               ip-obj ip-leaf-obj "-ldl" "-pthread" "-o" so-path) ""))))
                (if (not (fx= (at iso 0) 0))
                  (progn (print-err (cat "[FAIL] interposer compile:\n" (at iso 2))) 1)
-                 (let* ((drv-obj (compile-driver-obj root abs-tmp "tests/audio_rt/native_shim_driver.aln" "native_shim_driver.o"))
-                        (leaf-obj (compile-alien-s-obj root abs-tmp "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s.o"))
-                        (shim-obj (compile-alien-s-obj root abs-tmp "ext/audio_rt/native/adsp_shim_leaf_s.aln" "adsp_shim_leaf_s.o"))
+                 (let* ((drv-obj (compile-driver-obj root abs-tmp "tests/audio_rt/bridges/native_shim_driver.aln" "native_shim_driver.o"))
+                        (leaf-obj (compile-alien-s-obj root abs-tmp "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s.o" nil))
+                        (shim-obj (compile-alien-s-obj root abs-tmp "ext/audio_rt/native/adsp_shim_leaf_s.aln" "adsp_shim_leaf_s.o" nil))
                         (oboe-obj (compile-alien-s-obj root abs-tmp "ext/audio_rt/android/adsp_oboe_host_leaf_s.aln"
-                                                    "adsp_oboe_host_leaf_s.o"))
+                                                    "adsp_oboe_host_leaf_s.o" nil))
                         (dup-obj (compile-aa-duplex-leaf root abs-tmp (host-alien-target)
                                    (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.aln") "adsp_aaudio_duplex_leaf_s"))
                         (ca-obj (compile-alien-s-obj root abs-tmp "ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.aln"
-                                                  "adsp_coreaudio_core_leaf_s.o"))
+                                                  "adsp_coreaudio_core_leaf_s.o" nil))
                         (core-obj (compile-alien-s-obj root abs-tmp "ext/audio_rt/android/adsp_aaudio_core_leaf_s.aln"
-                                                    "adsp_aaudio_core_leaf_s.o"))
+                                                    "adsp_aaudio_core_leaf_s.o" nil))
                         (cb-obj (compile-cb-s-obj root abs-tmp))
                         (xtra (compile-bridge-objs root abs-tmp))
                         (r-aud (if (null shim-obj) 1 (audit-shim-leaf clang abs-tmp shim-obj)))
