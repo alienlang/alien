@@ -14,6 +14,8 @@
   (import ml.tensor :as ten)
   (import ml.recsys_cfg :as rcfg)
   (import ml.ops :as ops)
+  (import ml.tensor_kernels :as kern)
+  (import ml.tensor_pr1_kernels :as p1k)
   (import ml.init :as minit)
   (import ml.autograd :as ag)
   (import ml.optim :as opt)
@@ -39,7 +41,7 @@
           dlrmcfg-dense-arch-layers dlrmcfg-over-arch-layers
           dlrmcfg-pooling-mode
           dlrm-triu-indices init-dlrm dlrm-interaction-fwd
-          dlrm-forward-with-triu dlrm-forward dlrm-loss
+          dlrm-forward-with-triu dlrm-forward dlrm-loss dlrm-eval
           dlrm-forward-csr dlrm-loss-csr
           ;; CR1-W2 begin
           dlrm-forward-tbe-embs dlrm-loss-tbe-embs
@@ -1069,6 +1071,65 @@
                        triu-idx-opt))
            (logits (dlrm-forward-with-triu cfg params dense-x bags triu-idx)))
       (bce-with-logits logits labels weights-opt 'mean)))
+
+  ;; Maps an encoded pooling mode back to its symbol. An unknown code yields nil, which the constructors reject.
+  (def- pooling-mode ((code any)) -> any
+    (cond ((equal code 0) 'sum) ((equal code 1) 'mean) (t nil)))
+
+  ;; Rebuilds a fused DLRM op from its own inputs and attributes, or returns nil for an op dlrm-eval can't run.
+  (def- rebuild-dlrm-op ((op any) (ins any) (attrs any)) -> any
+    (let ((a (car ins)) (b (at ins 1)) (c (at ins 2)) (d (at ins 3)))
+      (case op
+        (embedding-bag (ops/t-embedding-bag a b c d (pooling-mode (car attrs))))
+        (embedding-bag-bwd (ops/t-embedding-bag-bwd a b c d (car attrs) (pooling-mode (at attrs 1))))
+        (dot-interact-fwd (ops/t-dot-interact a b))
+        (dot-interact-bwd (ops/t-dot-interact-bwd a b c))
+        (tbe-fwd (ops/t-tbe-fwd a b c d (at ins 4) (car attrs) (at attrs 1) (at attrs 2) (pooling-mode (at attrs 3))))
+        (else nil))))
+
+  ;; True iff two proper lists hold the same tensors by identity.
+  (def- same-tensors-p ((xs any) (ys any)) -> bool
+    (cond
+      ((null xs) (null ys))
+      ((and (pairp xs) (pairp ys) (eq (car xs) (car ys))) (same-tensors-p (cdr xs) (cdr ys)))
+      (t nil)))
+
+  ;; True iff x and its fusion spec declare exactly what the public constructor builds: the same ID, dtype, shape,
+  ;; inputs, attributes, verb and kernel arguments. Kernels trust the spec and the memo trusts the ID, so neither
+  ;; may be forged.
+  (def- dlrm-fusion-ok-p ((x ten/Tensor) (spec any) (want ten/Tensor)) -> bool
+    (let* ((nd (ten/tensor-node x)) (wnd (ten/tensor-node want)) (wspec (cdr (at wnd 5))))
+      (and (pairp (cdr spec)) (pairp (cddr spec)) (null (cdr (cddr spec)))
+           (equal (ten/tensor-id x) (ten/tensor-id want))
+           (eq (ten/tensor-dtype x) (ten/tensor-dtype want)) (equal (ten/tensor-shape x) (ten/tensor-shape want))
+           (same-tensors-p (at nd 2) (at wnd 2)) (equal (at nd 3) (at wnd 3))
+           (equal (car spec) (car wspec)) (same-tensors-p (cadr spec) (at nd 2)) (equal (at spec 2) (at wspec 2)))))
+
+  ;; Runs flat primitives and DLRM kernels and rejects the rest. A 'validate request, made when a tensor with the
+  ;; same ID is already realized, gets the same checks as a real run.
+  (def- eval-dlrm-fused ((x ten/Tensor) (spec any) (ins any)) -> any
+    (cond
+      ((not (and (pairp spec) (or (pairp ins) (eq ins 'validate))))
+       (error "dlrm-eval: unsupported op"))
+      ((eq (car spec) 'flat) (p1k/eval-flat x spec ins))
+      (t
+       (let* ((nd (ten/tensor-node x)) (want (rebuild-dlrm-op (cadr nd) (at nd 2) (at nd 3))))
+         (cond
+           ((null want) (error "dlrm-eval: unsupported op"))
+           ((not (dlrm-fusion-ok-p x spec want)) (error "dlrm-eval: fusion does not match its op"))
+           ((eq ins 'validate) t)
+           (t
+            (let ((bufs (ten/ml-eval-bufs ins nil)) (args (at spec 2)))
+              (case (car spec)
+                (pure-eb-fwd (kern/eval-eb-fwd bufs args))
+                (pure-eb-bwd (kern/eval-eb-bwd bufs args))
+                (pure-di-fwd (kern/eval-di-fwd bufs args))
+                (pure-di-bwd (kern/eval-di-bwd bufs args))
+                (else (kern/eval-tbe-fwd bufs args))))))))))
+
+  ;; Evaluates a DLRM Tensor or list of Tensors exactly as ml.ops/ml-eval-pure does, without linking
+  ;; the attention, HSTU, normalization, inverse STFT and transposed-convolution kernels.
+  (def dlrm-eval ((target any)) -> any (ten/ml-eval-with target eval-dlrm-fused))
 
   ;; Two-Tower Early-Stage Ranker (ESR)
 

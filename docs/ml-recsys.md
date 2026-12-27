@@ -227,10 +227,13 @@ Build the compiler and runtime once (`make build/alien ext/ml/build/alien-ml-rt`
     - Fisher-Yates epoch shuffle permutation soundness, raw-permutation and live `floor(N/B)` dropped-tail (`emittedEpoch` / `droppedTail`) checkpoint resume conservation, and abstract multi-shard stride-partition invariants (`26` theorems).
   - [`lib/ml/gpu_mods/verify_tbe_hstu.aln`](../lib/ml/gpu_mods/verify_tbe_hstu.aln) (`19` compiler-extracted theorems) covering TBE sharding adjacency, INT8/INT4 quantization bounds, and jagged Flash-HSTU tile invariants.
   - Across Alien-ML, the `19` checked-in `bench/verify/ml/*.lean` files contain **`1,030` public theorems** with `0 sorry` (`86` private helper lemmas excluded). See the [full proof corpus](ml-internals.md#lean-4-0-sorry-proof-corpus-1239-public-theorems) for the total that adds compiler-extracted contracts.
-- **Adversarial Codec, Bundle & Dataloader Hardening ([`tests/ml/recsys/m32_recsys_security_fuzz_test.aln`](../tests/ml/recsys/m32_recsys_security_fuzz_test.aln), `118` checks):**
+- **Adversarial Codec, Bundle & Dataloader Hardening ([`tests/ml/recsys/m32_recsys_security_fuzz_test.aln`](../tests/ml/recsys/m32_recsys_security_fuzz_test.aln), `254` checks):**
   - Aligned binary scanner/decoder `table_sizes` validation, multi-task MMoE response preservation (`batch_size >= 1`), explicit NaN rejection in probability checks, `4 MiB` manifest cap, strict 64-char hex SHA-256 verification, path-traversal/control-char/duplicate rejection in shard & table names, and `2^28` per-table / `2^31` total embedding bounds.
 - **Stripped Binary Footprint & Symbol Ratchet ([`tests/ml/recsys/m32_recsys_binary_size_test.aln`](../tests/ml/recsys/m32_recsys_binary_size_test.aln)):**
-  - [`examples/ml/train_dlrm.aln`](../examples/ml/train_dlrm.aln): **2.15 MB** stripped raw (**703 KB** gzip; `~3.1x` smaller than prior `6.45 MiB`), `0` banned symbols.
+  - [`examples/ml/train_dlrm.aln`](../examples/ml/train_dlrm.aln): **2.05 MB** stripped raw
+    (**717 KB** gzip; `~3.3x` smaller than prior `6.45 MiB`), `0` banned symbols. It evaluates with
+    `ml.recsys/dlrm-eval` and saves with `ml.ckpt/safetensors-save-with`, because a single `ml.ops/ml-eval-pure` or
+    `safetensors-save` call links every attention, normalization and audio kernel (about `442 KB`).
   - [`examples/ml/recsys_multitask_pipeline.aln`](../examples/ml/recsys_multitask_pipeline.aln): **962 KB** stripped raw (**328 KB** gzip; `~3.7x` smaller), `0` banned symbols.
   - `examples/ml/loadgen_recsys.aln` (`--acr`): **1.22 MB** stripped raw (**428 KB** gzip; `~4.9x` smaller), `0` banned symbols, plus 6 live loopback HTTP/1.1 tests (`ok`, `chunked`, `eof`, `stale-retry`, `garbage` under `ulimit -n 96`, and `mixed` alternating garbage/EOF for `300` requests under `ulimit -n 64` -> `150` ok / `150` err, `0` FD leaks).
 
