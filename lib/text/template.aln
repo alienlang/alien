@@ -61,8 +61,6 @@
     (bytes i64) (steps i64) (depth i64) (source-bytes i64))
   ;; Open block carries the parent code and, on else, the already completed true branch.
   (struct Frame (name str) (path Path) (mode sym) (parent (list Instr)) (yes (vec Instr)) (else? bool))
-  ;; Lexed tag offsets keep trimming independent of the tag grammar.
-  (struct Tag (lo i64) (hi i64) (next i64) (left? bool) (raw? bool))
   ;; Parse counters and cross-reference metadata survive nested block transitions.
   (struct Parse (tokens i64) (refs (list Ref)) (depth i64) (peak i64) (bytes i64) (steps i64))
   ;; Internal budget arithmetic uses only small, already bounded fixnums.
@@ -97,15 +95,26 @@
   (def- tag-err ((msg str) (where i64)) -> str (cat "template: " msg " at byte " (str where)))
   ;; Keep diagnostics uniform and avoid copying potentially huge invalid tag bodies.
   (def- (syntax-error a) ((msg str) (where i64)) -> (res/Result a str) (res/Err (tag-err msg where)))
-  ;; Scans one double or triple tag; all successful offsets stay within the source.
-  (def- lex-tag ((s str) (open i64)) -> (res/Result Tag str)
-    (let* ((raw (string-eq-at s open "{{{")) (start (fx+ open (if raw 3 2)))
-           (left (string-eq-at s start "~")) (lo (if left (fx+ start 1) start))
-           (close (string-find s (if raw "}}}" "}}") lo)))
-      (if (fx< close 0) (syntax-error "unclosed tag" open)
+  ;; A zero byte in pair marks a close. The zero-byte test can borrow only toward later bytes,
+  ;; so the least set bit gives the first close. The fallback starts at the cross-word pair.
+  (def- find-close ((s str) (lo i64) (n i64)) -> i64
+    (if (fx<= (fx+ lo 8) n)
+      (let* ((w (u64-xor (bytes-u64-at s lo) 9042521604759584125))
+             (pair (u64-or w (u64-shr w 8)))
+             (m (u64-and (u64-and (u64- pair 72340172838076673) (u64-not pair)) 36170086419038336)))
+        (if (u64= m 0) (string-find s "}}" (fx+ lo 7)) (fx+ lo (fxshr (i64-ctz m) 3))))
+      (string-find s "}}" lo)))
+  ;; Scans a tag and returns its trimmed bounds. A negative closing offset marks an unclosed tag.
+  (def- lex-tag ((s str) (open i64) (n i64)) -> (values i64 i64 i64 bool bool)
+    (let* ((raw (and (fx< (fx+ open 2) n) (fx= (byte s (fx+ open 2)) 123)))
+           (start (fx+ open (if raw 3 2)))
+           (left (and (fx< start n) (fx= (byte s start) 126)))
+           (lo (if left (fx+ start 1) start))
+           (close (if raw (string-find s "}}}" lo) (find-close s lo n))))
+      (if (fx< close 0) (values 0 -1 0 nil nil)
         (let* ((right (and (fx> close lo) (fx= (byte s (fx- close 1)) 126)))
                (hi (if right (fx- close 1) close)) (end (fx+ close (if raw 3 2))))
-          (res/Ok (make-tag lo hi (if right (ws-left s end (len s)) end) left raw))))))
+          (values lo hi (if right (ws-left s end n) end) left raw)))))
   ;; Checks the name grammar without allocating substrings (common lowercase/digit/'_' fast checks first).
   (def- ident-run? ((s str) (i i64) (end i64)) -> bool
     (or (fx>= i end)
@@ -187,17 +196,20 @@
   ;; Converts a reversed instruction list into a flat forward vector with fused Literal prefixes.
   (defmacro code-vec (xs) `(apply vec (fuse-code-rev ,xs nil)))
 
-  ;; Splits an interpolation into a checked path and optional compiled filters.
+  ;; Compiles filters after validating the path. Simple keys need no Path or component list.
   (def- read-emit ((s str) (raw bool) (where i64)) -> (res/Result Instr str)
-    (let* ((pipe (bytes-find-byte s 0 124)) (path (if (fx< pipe 0) s (trim (sub s 0 pipe)))))
-      (match (read-path path 0 0 where)
-        ((res/Err e) (res/Err e))
-        ((res/Ok p)
-         (if (fx< pipe 0)
-           (res/Ok (if (fast-key? p) (EmitFast "" (car (path-keys p)) nil raw) (Emit p nil raw)))
-           (match (read-filters s (fx+ pipe 1) where nil)
-             ((res/Err e) (res/Err e))
-             ((res/Ok fs) (res/Ok (if (fast-key? p) (EmitFast "" (car (path-keys p)) fs raw) (Emit p fs raw))))))))))
+    (let* ((pipe (bytes-find-byte s 0 124))
+           (key (if (fx< pipe 0) s (trim (sub s 0 pipe))))
+           (simple? (and (ident? key 0 (len key)) (not (fx= (byte key 0) 64)))))
+      (bind ((p (? Path)) (path-error str))
+        (if simple? (values nil "")
+          (match (read-path key 0 0 where)
+            ((res/Err e) (values nil e))
+            ((res/Ok path) (values path ""))))
+        (if (fx> (string-length path-error) 0) (res/Err path-error)
+          (match (if (fx< pipe 0) (res/Ok nil) (read-filters s (fx+ pipe 1) where nil))
+            ((res/Err e) (res/Err e))
+            ((res/Ok fs) (res/Ok (if (null p) (EmitFast "" key fs raw) (Emit p fs raw)))))))))
 
   ;; Accounts for a literal/emit/block that is unconditionally visited at the template root.
   (def- parse-root ((p Parse) (bytes i64)) -> Parse
@@ -216,21 +228,20 @@
              (res/Ok (make-template (code-vec (if (fx< i n) (cons (Literal (sub s i n)) code) code))
                        (reverse (parse-refs q)) opts (parse-tokens q) (parse-bytes q) (parse-steps q) (parse-peak q) n)))))
         ((fx>= (parse-tokens p) (tplopts-max-steps opts)) (res/Err "template: compile step budget exceeded"))
-        (t (match (lex-tag s open)
-             ((res/Err e) (res/Err e))
-             ((res/Ok tag)
-              (let* ((end (if (tag-left? tag) (ws-right s i open) open))
+        (t (bind (start stop next left? raw?) (lex-tag s open n)
+             (if (fx< stop 0) (syntax-error "unclosed tag" open)
+              (let* ((end (if left? (ws-right s i open) open))
                      (code1 (if (fx< i end) (cons (Literal (sub s i end)) code) code))
                      (p1 (if (fx< i end) (parse-root p (fx- end i)) p))
-                     (lo (ws-left s (tag-lo tag) (tag-hi tag)))
-                     (hi (ws-right s lo (tag-hi tag)))
+                     (lo (ws-left s start stop))
+                     (hi (ws-right s lo stop))
                      (p2 (parse-with-tokens p1 (fx+ (parse-tokens p1) 1))))
                 (cond ((fx= lo hi) (syntax-error "empty tag" open))
-                      ((and (not (tag-raw? tag)) (fx= (byte s lo) 33))
-                       (parse-loop s opts (tag-next tag) frames code1 p2))
+                      ((and (not raw?) (fx= (byte s lo) 33))
+                       (parse-loop s opts next frames code1 p2))
                       ((fx> (fx- hi lo) 4096) (syntax-error "tag exceeds 4096 bytes" open))
-                      (t (bind (ok err fr1 cd1 p3) (parse-tag-step opts open (sub s lo hi) (tag-raw? tag) frames code1 p2)
-                           (if ok (parse-loop s opts (tag-next tag) fr1 cd1 p3) (res/Err err))))))))))))
+                      (t (bind (ok err fr1 cd1 p3) (parse-tag-step opts open (sub s lo hi) raw? frames code1 p2)
+                           (if ok (parse-loop s opts next fr1 cd1 p3) (res/Err err))))))))))))
 
   ;; Handles one non-comment delimiter, returning (values ok err frames code parse) without mutual recursion.
   (def- parse-tag-step ((opts TplOpts) (where i64) (tag str) (raw bool)
@@ -1577,7 +1588,8 @@
                                (t (err-s)))))))))))))))
 
   ;; Escapes from packed ep = (pos << 2) | mode (0=html, 1=attr, 2=json) inside exec-vm with exact arithmetic budgets.
-  ;; Sparse text takes one special + clean run per step; dense runs (gap < 5, span >= 8) take a 1 KiB window chunk.
+  ;; Sparse text takes one special and the following clean run per step. Dense runs can take up to 1 KiB per step.
+  ;; Short HTML spans stay single-pass so they avoid a separate count before writing.
   (defmacro vm-escape-step! (out env code pc scopes nest frames bytes steps flat-map flat-xs es ep)
     `(let* ((ve--m (fxand ,ep 3)) (ve--p (fxshr ,ep 2)) (ve--n (string-length ,es)) (ve--r (fx+ ve--p 1)))
        (if (fx= ve--m 2)
@@ -1727,22 +1739,23 @@
   (def tpl-render-with-partials ((tpl Template) (context TplVal) (partials (map str Template))) -> (res/Result str str)
     (let* ((opts (template-opts tpl)) (max-b (tplopts-max-output-bytes opts))
            (max-s (tplopts-max-steps opts)) (refs (template-refs tpl))
-           (plan (if (null refs)
-                   (res/Ok (cons (make-graph (make-map) 0 0) (make-summary 0 (template-bytes tpl) (template-steps tpl))))
-                   (plan-loop (make-config opts partials) refs (make-map) 0
-                     (make-graph (make-map) (fx- max-s (template-tokens tpl))
-                       (fx- (tplopts-max-template-bytes opts) (template-source-bytes tpl)))
-                     (make-summary 0 (template-bytes tpl) (template-steps tpl)) nil))))
-      (match plan
-        ((res/Err e) (res/Err e))
-        ((res/Ok p)
-         (let ((sum (cdr p)))
-           (cond
-             ((fx> (summary-bytes sum) max-b) (err-b))
-             ((fx> (summary-steps sum) max-s) (err-s))
-             (t (let ((init-cap (min max-b (min 65536 (max 8192 (fx+ (template-bytes tpl) 256))))))
-                  (exec-vm (strbuf-new init-cap) (make-renv opts partials (graph-memo (car p))) (template-code tpl) 0
-                    (list (make-scope context -1 nil)) (make-nest 0 nil 0) nil max-b max-s nil nil "" -1)))))))))
+           (bytes (template-bytes tpl)) (steps (template-steps tpl)))
+      (bind (err need-b need-s memo)
+        (if (null refs)
+          (values "" bytes steps (make-map))
+          (match (plan-loop (make-config opts partials) refs (make-map) 0
+                   (make-graph (make-map) (fx- max-s (template-tokens tpl))
+                     (fx- (tplopts-max-template-bytes opts) (template-source-bytes tpl)))
+                   (make-summary 0 bytes steps) nil)
+            ((res/Err e) (values e 0 0 (make-map)))
+            ((res/Ok p) (values "" (summary-bytes (cdr p)) (summary-steps (cdr p)) (graph-memo (car p))))))
+        (cond
+          ((fx> (string-length err) 0) (res/Err err))
+          ((fx> need-b max-b) (err-b))
+          ((fx> need-s max-s) (err-s))
+          (t (let ((init-cap (min max-b (min 65536 (max 8192 (fx+ bytes 256))))))
+               (exec-vm (strbuf-new init-cap) (make-renv opts partials memo) (template-code tpl) 0
+                 (list (make-scope context -1 nil)) (make-nest 0 nil 0) nil max-b max-s nil nil "" -1)))))))
   ;; Renders a compiled template without any registered partials.
   (def tpl-render ((tpl Template) (context TplVal)) -> (res/Result str str) (tpl-render-with-partials tpl context (make-map)))
   ;; Compiles and renders one source string with default options.
