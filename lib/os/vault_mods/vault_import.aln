@@ -12,6 +12,7 @@
   (import crypto :as cr)
   (import crypto_safe :as cs)
   (import argon2 :as a2)
+  (import base32 :as b32)
   (import os.vault_ui_abi :as ui)
   (import os.vault_abi :as abi)
 
@@ -62,23 +63,6 @@
     (let* ((n (len s)) (lo (trim-l s 0 n)) (hi (trim-r s lo n)))
       (sub s lo hi)))
 
-  (def- B32-ALPHA () -> str "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
-
-  ;; Base32 encoder with explicit accumulator masking after each emit (V2O-06: zero bit-shift overflow!).
-  (def- b32-enc-loop ((b str) (i i64) (n i64) (buf i64) (bits i64) (sb !strbuf)) -> str
-    (cond
-      ((fx>= bits 5)
-       (let* ((nb (fx- bits 5))
-              (idx (fxand (fxshr buf nb) 31))
-              (nbuf (if (fx= nb 0) 0 (fxand buf (fx- (fxshl 1 nb) 1)))))
-         (b32-enc-loop b i n nbuf nb (strbuf-push-byte! sb (byte (B32-ALPHA) idx)))))
-      ((fx< i n)
-       (b32-enc-loop b (fx+ i 1) n (fxor (fxshl buf 8) (byte b i)) (fx+ bits 8) sb))
-      ((fx> bits 0)
-       (let ((idx (fxand (fxshl buf (fx- 5 bits)) 31)))
-         (strbuf-to-str (strbuf-push-byte! sb (byte (B32-ALPHA) idx)))))
-      (t (strbuf-to-str sb))))
-
   (def- b32-val ((c i64)) -> i64
     (cond ((and (fx>= c 65) (fx<= c 90)) (fx- c 65))
           ((and (fx>= c 97) (fx<= c 122)) (fx- c 97))
@@ -113,72 +97,59 @@
         (res/Err "invalid Base32 length or padding")
         (b32-dec-any-loop s 0 n 0 0 (strbuf-new (fx/ (fx* n 5) 8))))))
 
-  ;; Base32 decoder for 52 chars -> 32 bytes with explicit masking (V2O-06) + zero trailing pad enforcement!
-  (def- b32-dec-52-loop ((s str) (i i64) (buf i64) (bits i64) (sb !strbuf)) -> (res/Result str str)
-    (cond
-      ((fx>= bits 8)
-       (let* ((nb (fx- bits 8))
-              (nbuf (if (fx= nb 0) 0 (fxand buf (fx- (fxshl 1 nb) 1)))))
-         (b32-dec-52-loop s i nbuf nb (strbuf-push-byte! sb (fxand (fxshr buf nb) 255)))))
-      ((fx< i 52)
-       (let ((v (b32-val (byte s i))))
-         (if (fx< v 0) (res/Err "ERR_FORMAT: invalid Base32 in AOSVLT-RK1")
-           (b32-dec-52-loop s (fx+ i 1) (fxor (fxshl buf 5) v) (fx+ bits 5) sb))))
-      ((not (fx= (fxand buf 15) 0)) (res/Err "ERR_FORMAT: non-zero trailing pad bits in AOSVLT-RK1"))
-      (t (res/Ok (strbuf-to-str sb)))))
+  ;; 20-bit kit checksum: the top bits of SHA-256("AOSVLT-RK1-CHK\0" || key[0..32)).
+  (def- rk1-chk20 ((key str)) -> i64
+    (let* (((m !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-new 47) "AOSVLT-RK1-CHK") 0))
+           (h (cr/sha256 (strbuf-to-str (strbuf-push-slice! m key 0 32)))))
+      (fxshr (fxor (fxshl (byte h 0) 16) (fxor (fxshl (byte h 1) 8) (byte h 2))) 4)))
 
-  ;; Compute 4-char (20-bit) Base32 checksum from SHA-256("AOSVLT-RK1-CHK\0" || raw32).
-  (def- rk1-chk4 ((raw32 str)) -> str
-    (let* ((h (cr/sha256 (cat "AOSVLT-RK1-CHK" (bytes-byte 0) raw32)))
-           (v20 (fxor (fxshl (byte h 0) 12) (fxor (fxshl (byte h 1) 4) (fxshr (byte h 2) 4))))
-           (a (B32-ALPHA)))
-      (cat (bytes-byte (byte a (fxand (fxshr v20 15) 31)))
-           (bytes-byte (byte a (fxand (fxshr v20 10) 31)))
-           (bytes-byte (byte a (fxand (fxshr v20 5) 31)))
-           (bytes-byte (byte a (fxand v20 31))))))
+  ;; Append the 56 symbols from i on in groups of seven, separated by '-'.
+  (def- rk1-push-groups ((out !strbuf) (s56 str) (i i64)) -> str
+    (let (((o !strbuf) (strbuf-push-slice! out s56 i (fx+ i 7))))
+      (if (fx>= i 49) (strbuf-to-str o) (rk1-push-groups (strbuf-push-byte! o 45) s56 (fx+ i 7)))))
 
-  (def- rk1-fmt-groups ((s56 str) (i i64) (acc str)) -> str
-    (if (fx>= i 56) (cat "AOSVLT-RK1-" acc)
-      (let ((grp (sub s56 i (fx+ i 7))))
-        (rk1-fmt-groups s56 (fx+ i 7) (if (fx= i 0) grp (cat acc "-" grp))))))
+  ;; Kit text of a 32-byte key: Base32 of the key, four zero bits and the checksum.
+  (def- rk1-kit-of ((key str)) -> str
+    (let* ((v (rk1-chk20 key))
+           ((d !strbuf) (strbuf-push-slice! (strbuf-new 35) key 0 32))
+           ((d !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! d (fxshr v 16)) (fxand (fxshr v 8) 255))
+                                           (fxand v 255))))
+      (rk1-push-groups (strbuf-push-str! (strbuf-new 74) "AOSVLT-RK1-") (b32/base32-encode-ct (strbuf-to-str d) nil) 0)))
 
   (def vlt-rk1-generate ((rng (fn (i64 str) (res/Result str str)))) -> (res/Result (pair str str) str)
     (match (rng-exact rng 32 "aosvlt-rk1-gen")
       ((res/Err e) (res/Err e))
-      ((res/Ok raw32)
-       (let ((s56 (cat (b32-enc-loop raw32 0 32 0 0 (strbuf-new 56)) (rk1-chk4 raw32))))
-         (res/Ok (cons raw32 (rk1-fmt-groups s56 0 "")))))))
+      ((res/Ok raw32) (res/Ok (cons raw32 (rk1-kit-of raw32))))))
 
-  (def- rk1-strip-loop ((s str) (i i64) (n i64) (cnt i64) (sb !strbuf)) -> (res/Result str str)
-    (cond
-      ((fx> cnt 56) (res/Err "ERR_FORMAT: AOSVLT-RK1 exceeds 56 Base32 chars"))
-      ((fx>= i n) (res/Ok (strbuf-to-str sb)))
-      (t
-       (let ((c (byte s i)))
-         (cond
-           ((or (fx= c 45) (fx= c 32) (fx= c 9)) (rk1-strip-loop s (fx+ i 1) n cnt sb))
-           ((fx>= (b32-val c) 0)
-            (let ((up (if (and (fx>= c 97) (fx<= c 122)) (fx- c 32) c)))
-              (rk1-strip-loop s (fx+ i 1) n (fx+ cnt 1) (strbuf-push-byte! sb up))))
-           (t (res/Err "ERR_FORMAT: illegal char in AOSVLT-RK1")))))))
+  ;; Error text for a KIT-ERR code.
+  (def- rk1-err ((e i64)) -> str
+    (cond ((fx= e (b32/KIT-ERR-SHORT)) "ERR_FORMAT: missing AOSVLT-RK1- prefix")
+          ((fx= e (b32/KIT-ERR-CHAR)) "ERR_FORMAT: illegal char in AOSVLT-RK1")
+          ((fx= e (b32/KIT-ERR-FEW)) "ERR_FORMAT: AOSVLT-RK1 must be 56 Base32 chars")
+          ((fx= e (b32/KIT-ERR-BITS)) "ERR_FORMAT: non-zero trailing pad bits in AOSVLT-RK1")
+          (t "ERR_FORMAT: AOSVLT-RK1 exceeds 56 Base32 chars")))
 
+  ;; The key of a decoded kit (key[32], four zero bits, checksum), or Err when the checksum differs.
+  (def- rk1-open ((d35 str)) -> (res/Result str str)
+    (let* ((chk (fxor (fxshl (byte d35 32) 16) (fxor (fxshl (byte d35 33) 8) (byte d35 34))))
+           ((key !strbuf) (strbuf-push-slice! (strbuf-new 32) d35 0 32)))
+      (if (fx= (b32/ct-verdict (fxxor chk (rk1-chk20 d35))) 0)
+        (res/Ok (strbuf-to-str key))
+        (res/Err "ERR_AUTH: AOSVLT-RK1 checksum mismatch"))))
+
+  ;; Written so that branches and memory addresses do not depend on the secret text. The static check in
+  ;; secret_codec_ct_test.aln reads compiler dumps at -O1 and -O2 for x86-64 and AArch64 of a copy with some parts
+  ;; replaced. That is close to but not the same as the shipped code, and -Os is not covered. This is no guarantee about
+  ;; timing. Treated as public, with the prefix: the kit's length and the verdict.
   (def vlt-rk1-decode-verify ((kit str)) -> (res/Result str str)
     (if (fx> (len kit) 256)
       (res/Err "ERR_SIZE: AOSVLT-RK1 exceeds 256 B bound")
-      (let ((tr (trim-ascii kit)))
-        (if (or (fx< (len tr) 67) (not (equal (sub tr 0 11) "AOSVLT-RK1-")))
-          (res/Err "ERR_FORMAT: missing AOSVLT-RK1- prefix")
-          (match (rk1-strip-loop tr 11 (len tr) 0 (strbuf-new 56))
-            ((res/Err e) (res/Err e))
-            ((res/Ok s56)
-             (if (not (fx= (len s56) 56))
-               (res/Err "ERR_FORMAT: AOSVLT-RK1 must be 56 Base32 chars")
-               (match (b32-dec-52-loop s56 0 0 0 (strbuf-new 32))
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok raw32)
-                  (if (not (cr/ct-eq (rk1-chk4 raw32) (sub s56 52 56)))
-                    (res/Err "ERR_AUTH: AOSVLT-RK1 checksum mismatch")
-                    (res/Ok raw32)))))))))))
+      (let ((lo (trim-l kit 0 (len kit))))
+        (if (not (string-eq-at kit lo "AOSVLT-RK1-"))
+          (res/Err (rk1-err (b32/KIT-ERR-SHORT)))
+          (match (b32/base32-read-kit-ct kit (fx+ lo 11) (fx+ lo 67))
+            ((res/Err e) (res/Err (rk1-err e)))
+            ((res/Ok d35) (rk1-open d35)))))))
 
   (def- split-url-origin-path ((url str)) -> (res/Result (pair str str) str)
     (if (or (fx< (len url) 9) (not (equal (sub url 0 8) "https://")))

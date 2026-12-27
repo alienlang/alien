@@ -908,6 +908,64 @@
     (chk s2 (and v1 v2 v3 v4 v5 p1 p2 p3 p4 p5)
          "KeePass mixed/split CDATA value concatenation & XML processing-instruction stripping")))
 
+;; Outcome of both AOSVLT-RK1 readers on one text: "ok" (and the importer's key equals key) or the error text.
+(def- rk1-outcomes ((kit str) (key str)) -> (pair str str)
+  (cons (match (vimp/vlt-rk1-decode-verify kit)
+          ((res/Ok k) (if (equal k key) "ok" "wrong key")) ((res/Err e) e))
+        (match (vhw/vlt-hw-rk1-wrap-vmk "0123456789abcdef" 1 kit (cr/sha256 "vmk") (mk-rng "rk1-text"))
+          ((res/Ok _w) "ok") ((res/Err e) e))))
+
+;; Check each (kit importer-outcome unlock-outcome) row.
+(def- rk1-rows ((t0 (pair i64 i64)) (key str) (rows (list (tuple str str str)))) -> (pair i64 i64) !io
+  (if (null rows) t0
+    (let* ((r (car rows)) (got (rk1-outcomes (at r 0) key)))
+      (rk1-rows (chk t0 (and (equal (car got) (at r 1)) (equal (cdr got) (at r 2)))
+                     (cat "RK1 text " (at r 0) ": " (car got) " / " (cdr got)))
+                key (cdr rows)))))
+
+;; 10. AOSVLT-RK1 text format: a fixed kit, every accepted spelling and every error text of both readers, so that kits
+;; written by earlier releases keep working.
+(def- run-rk1-text-tests ((t0 (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((key (cr/sha256 "aosvlt-rk1 known answer"))
+         (kit "AOSVLT-RK1-RMZJ3DQ-XTXQ3TH-KZYCF5Z-5XDSCGG-KVGMQNS-COIRGS2-FMR7MXI-4UA4RWT")
+         (made (vimp/vlt-rk1-generate (lambda ((_n i64) (_l str)) -> (res/Result str str) (res/Ok key))))
+         (body (sub kit 11 (len kit)))
+         (few "ERR_FORMAT: AOSVLT-RK1 must be 56 Base32 chars") (hw-few "ERR_FORMAT: RK1 must be 56 chars")
+         (many "ERR_FORMAT: AOSVLT-RK1 exceeds 56 Base32 chars")
+         (bad "ERR_FORMAT: illegal char in AOSVLT-RK1") (hw-bad "ERR_FORMAT: bad RK1 char")
+         (pre "ERR_FORMAT: missing AOSVLT-RK1- prefix")
+         (sum "ERR_AUTH: AOSVLT-RK1 checksum mismatch") (hw-sum "ERR_AUTH: RK1 checksum mismatch")
+         (t1 (chk t0 (and (res/ok-p made) (equal (cdr (res/ok-val made)) kit) (equal (car (res/ok-val made)) key))
+                  "RK1 text: known-answer kit")))
+    (rk1-rows t1 key
+      (list (vec kit "ok" "ok")
+            (vec (cat " \t\r\n" kit " \r\n\t") "ok" "ok")
+            (vec (cat "AOSVLT-RK1-" (bytes-ascii-downcase body)) "ok" "ok")
+            (vec (cat "AOSVLT-RK1-" (s/replace-all body "-" "")) "ok" "ok")
+            (vec (cat "AOSVLT-RK1-" (s/replace-all body "-" " \t-")) "ok" "ok")
+            (vec (cat kit "--") "ok" "ok")
+            (vec body pre pre)
+            (vec (bytes-ascii-downcase kit) pre pre)
+            (vec (sub kit 0 60) pre pre)
+            (vec "" pre pre)
+            (vec (sub kit 0 (fx- (len kit) 1)) few hw-few)
+            (vec (cat kit "A") many hw-few)
+            (vec (cat kit "A!") many hw-bad)
+            (vec (cat (sub kit 0 (fx- (len kit) 1)) "!") bad hw-bad)
+            (vec (s/replace-all kit "RMZ" "RM0") bad hw-bad)
+            (vec (s/replace-all kit "RMZ" "RM1") bad hw-bad)
+            (vec (s/replace-all kit "RMZ" "RM8") bad hw-bad)
+            (vec (s/replace-all kit "RMZ" "RM=") bad hw-bad)
+            (vec (s/replace-all kit "-4UA" "\n4UA") bad hw-bad)
+            (vec (s/replace-all kit "XI-4" "XJ-4") sum hw-sum)
+            (vec (s/replace-all kit "-4UA4" "-4UB4") "ERR_FORMAT: non-zero trailing pad bits in AOSVLT-RK1" "ERR_FORMAT: bad RK1 pad")
+            (vec (s/replace-all kit "RWT" "RWS") sum hw-sum)
+            (vec (s/replace-all kit "RMZ" "RMY") sum hw-sum)
+            (vec (cat kit (repeat-str " " 200)) "ERR_SIZE: AOSVLT-RK1 exceeds 256 B bound" "ok")))))
+
+;; s repeated n times.
+(def- repeat-str ((s str) (n i64)) -> str (if (fx<= n 0) "" (cat s (repeat-str s (fx- n 1)))))
+
 ;; Entry point: runs the v2 vault check groups, threading a (pass . fail) tally; exits 0 only with zero failures.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((req-lean (or (has-flag (sys-argv) "--require-lean") (not (member (sh/getenv-or "ALIEN_REQUIRE_LEAN" "") (list "" "0")))))
@@ -921,8 +979,9 @@
          (t7 (run-pq-hybrid-tests t6))
          (t8 (run-r3-core-regressions t7))
          (t9 (run-keepass-cdata-regressions t8))
-         (pass (car t9))
-         (fail (cdr t9)))
+         (t10 (run-rk1-text-tests t9))
+         (pass (car t10))
+         (fail (cdr t10)))
     (print (cat (if (fx= fail 0) "[PASS] " "[FAIL] ")
                 "run_os_vault_v2_test: " (str pass) " passed, " (str fail) " failed"))
     (if (fx= fail 0) 0 1)))
