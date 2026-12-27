@@ -101,8 +101,25 @@
     (and (reject (c/graph-ppr cyc pref 0.9999 1e-12 5000) -2)
          (finite-vec? (c/ranking-scores wr) 0))))
 
+;; Long edge columns cross the SIMD endpoint-mask threshold, so a bad endpoint at either end or
+;; at the threshold itself must still fail, in both columns and with weights present.
+(def- mask-threshold-ok ((p g/GraphAnalyticsLimits)) -> bool
+  (let* ((m 5000) (src (i32-vec-make m 0)) (dst (i32-vec-make m 1)) (none (f64-vec-make 0 0.0))
+         (good (ok (g/graph-build 2 src dst none nil p)))
+         (w (f64-vec-make m 1.5))
+         (tri (ok (g/graph-build 3 (i32-vec-from-list '(0 1 2)) (i32-vec-from-list '(1 2 0)) none t p))))
+    (and (fx= (len (g/graph-neighbors good)) m)
+         (reject (g/graph-build 2 src (put (i32-vec-make m 1) 0 2) none nil p) -3)
+         (reject (g/graph-build 2 src (put (i32-vec-make m 1) 4095 -1) none nil p) -3)
+         (reject (g/graph-build 2 (put (i32-vec-make m 0) 4096 7) dst none nil p) -3)
+         (reject (g/graph-build 2 src (put (i32-vec-make m 1) (fx- m 1) 2) none nil p) -3)
+         (reject (g/graph-build 2 src dst (put w (fx- m 1) -1.0) nil p) -3)
+         (reject (g/graph-clustering good) -3)
+         (f64= (g/clustering-transitivity (ok (g/graph-clustering tri))) 1.0)
+         (f64= (f64-vec-ref (g/graph-strengths tri) 0) 2.0))))
+
 ;; Cases execute under caps none; an allocator or runtime guard raising is a failing test.
 (def main () -> str
   (let* ((p (g/graph-default-limits)) (a (i32-vec-make 1 0)) (b (i32-vec-make 1 1)) (w (f64-vec-make 0 0.0))
          (x (ok (g/graph-build 2 a b w t p))) (y (ok (g/graph-build 2 a b w nil p))))
-    (if (and (valid-edges p) (ppr-deep-iter-ok p) (campaign 0 x y p)) "GRAPH_ANALYTICS_EDGE_OK trials=51200 raises=0" (error "invalid valid-edge result"))))
+    (if (and (valid-edges p) (mask-threshold-ok p) (ppr-deep-iter-ok p) (campaign 0 x y p)) "GRAPH_ANALYTICS_EDGE_OK trials=51200 raises=0" (error "invalid valid-edge result"))))

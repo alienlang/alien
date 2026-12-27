@@ -15,13 +15,14 @@
   (def- init ((n i64) (u i64) (a !f64-vec)) -> !f64-vec
     (if (fx>= u n) a (init n (fx+ u 1) (f64-vec-set a u (infinity)))))
 
-  ;; Positive IEEE-754 keys order like unsigned integers. Split into fixnum words.
+  ;; Positive IEEE-754 keys order like unsigned integers. Split into fixnum words with raw
+  ;; u64 ops, so the hot decrease-key path never boxes a BigInt or divides one.
   (def- key-high ((bits int)) -> i64
-    (let ((x (/ bits 1073741824))) (if (fixnump x) x 0)))
+    (let ((x (u64->i64 (u64-shr bits 30)))) (if (fixnump x) x 0)))
 
   ;; The low word and the high word both fit in a fixnum even for the largest keys.
   (def- key-low ((bits int)) -> i64
-    (let ((x (mod bits 1073741824))) (if (fixnump x) x 0)))
+    (let ((x (u64->i64 (u64-and bits 1073741823)))) (if (fixnump x) x 0)))
 
   ;; Finds the number of significant bits in one nonnegative key word using native leading-zero count.
   (def- width ((x i64) (n i64)) -> i64
@@ -639,6 +640,8 @@
         (cl-reduce-vals (f64+ harm (f64/ 1.0 (f64 d))) io n reach (fx- i 1) (fx+ dsum d)))))
 
   ;; Fused unweighted BFS for closeness across sources [s, stop) (strictly self-tail-recursive, O(1) stack).
+  ;; A source stops as soon as its queue holds every vertex, because discovery fixes each distance
+  ;; and the remaining rows could only rediscover vertices at no shorter a distance.
   (def- bfs-cl-all ((off i32-vec) (adj i32-vec) (p i64) (end i64) (nd i64) (head i64) (tail i64)
                     (st BtState) (s i64) (k i64) (io !i32-vec) (out !f64-vec)) -> f64-vec
     (cond
@@ -648,7 +651,7 @@
            (bfs-cl-all off adj (fx+ p 1) end nd head (fx+ tail 1) st s k
              (i32-vec-set (i32-vec-set io v nd) tail v) out)
            (bfs-cl-all off adj (fx+ p 1) end nd head tail st s k io out))))
-      ((fx< head tail)
+      ((and (fx< head tail) (fx< tail (fxshl (btstate-n st) 1)))
        (let ((u (i32-vec-ref io head)))
          (bfs-cl-all off adj (i32-vec-ref off u) (i32-vec-ref off (fx+ u 1))
            (fx+ (i32-vec-ref io u) 1) (fx+ head 1) tail st s k io out)))
