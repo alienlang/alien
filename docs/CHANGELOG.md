@@ -526,6 +526,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   pictures that only bytecode or a server names, in its `res/raw/keep.xml`. A new test fails when a native method, or
   a name that C code or reflection looks up directly, has no rule. It also runs R8 on sample apps, and the shrunken
   host classes on a JVM.
+- **The AlienGames Android host now has R8 rules too.** In a shrunken app, R8 dropped constant arguments of its native methods,
+  and C read the wrong ones. List `ext/game/android/consumer-rules.pro` in `proguardFiles`.
 - **Typed Lean extraction with shared preludes:** `alien-lean --import-prelude` emits native Lean definitions by default. Use `--untyped` for legacy boxed output. The extraction and mutation gates pin the output mode and check the generated bridges.
 - Added a 38-request default-limit thumbnail test at 12 MP and 48 MP. Fourteen baseline JPEG requests work, including EXIF orientation and grouped 4:4:4 and 4:2:2 sampling. Progressive JPEG, PNG, and lossy and lossless WebP hit the 16 MiB working-memory limit. The PNG fixtures also exceed the 536,870,912-unit work budget. The media guide shows how to set full-decode limits and Web SDK buffers. Reduced-size and row-wise decoding improvements are in progress.
 - **Default AlienDB Mobile builds ship one Alien runtime instead of two.** The host codec (names, adapter records,
