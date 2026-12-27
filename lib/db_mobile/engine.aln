@@ -17,7 +17,7 @@
     dbsnap-mobile-tables vblk-fwd-err
     PendingPub PubNone PubCkpt PubRotate
     Engine engine-dur-mode engine-dur-class engine-replica-id engine-read-only engine-poisoned
-    engine-rebuild-fence-lsn engine-rebuild-fence-pending engine-published-lsn
+    engine-rebuild-fence-lsn engine-rebuild-fence-pending engine-rebuild-fence-checkpoint-ready engine-published-lsn
     engine-durable-frontier engine-cut-lsn engine-cut-schema-fp engine-cut-schema-version engine-next-lsn
     engine-manifest-gen engine-selected-slot engine-last-ckpt-id engine-last-log-seq engine-pending-pub
     engine-pub-snap engine-dur-snap engine-staged-head-snap engine-staged engine-pub-unflushed
@@ -272,6 +272,19 @@
 
   ;; True iff a rebuild migration fence checkpoint is still required (`rebuild-fence-lsn > 0`).
   (def engine-rebuild-fence-pending ((eng Engine)) -> bool (fx> (engine-rebuild-fence-lsn eng) 0))
+
+  ;; Open-phase migrations require a quiet engine between operations.
+  (def- engine-migration-quiet-p ((eng Engine)) -> bool
+    (and (engine-open-phase eng) (null (engine-staged eng)) (null (engine-pub-unflushed eng))
+         (match (engine-pending-pub eng) ((PubNone) t) (_ nil))))
+
+  ;; A quiet, durable rebuild fence can be cleared by publishing a checkpoint.
+  (def engine-rebuild-fence-checkpoint-ready ((eng Engine)) -> bool
+    (and (engine-migration-quiet-p eng) (engine-rebuild-fence-pending eng)
+         (not (engine-read-only eng)) (not (engine-poisoned eng))
+         (fx<= (engine-rebuild-fence-lsn eng) (engine-durable-frontier eng))
+         (fx= (engine-published-lsn eng) (engine-durable-frontier eng))
+         (not (ad/storageledger-ckpt-active (engine-storage-ledger eng)))))
 
   ;; Output of `eng-create`.
   (struct CreateResult (engine Engine) (genesis-bytes str) (log1-header str) (manifest-bytes str))
@@ -1521,9 +1534,7 @@
       ((engine-poisoned eng) (eng-err (EngPoisoned)))
       ((engine-read-only eng) (eng-err (EngReadOnly)))
       ((engine-rebuild-fence-pending eng) (eng-err (EngRebuildFenceRequired)))
-      ((or (not (engine-open-phase eng)) (not (null (engine-staged eng))) (not (null (engine-pub-unflushed eng)))
-           (match (engine-pending-pub eng) ((PubNone) nil) (_ t)))
-       (eng-err (EngInvalidState)))
+      ((not (engine-migration-quiet-p eng)) (eng-err (EngInvalidState)))
       ((or (not (dbt/coldef-nullable col)) (fx< free-bytes 0)) (eng-err (EngBadArg)))
       ((not (cd/mig-col-limit-ok-p col lim)) (eng-err (EngSchemaErr)))
       ((not (has (dbsnap-tables (engine-pub-snap eng)) tid)) (eng-err (EngNotFound)))

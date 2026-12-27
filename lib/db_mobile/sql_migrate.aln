@@ -10,7 +10,8 @@
     MigErr MigBadPlan MigNonMonotonic MigEngineErr mig-err-code
     MigPlanResult make-migplanresult migplanresult-eng migplanresult-applied migplanresult-version
     migplanresult-frames
-    migrate-validate-plan migrate-apply-plan
+    MigPlanOutcome MigPlanComplete MigPlanCheckpointNeeded
+    migrate-validate-plan migrate-apply-plan migrate-apply-plan-resumable
     ;; Multi-table equi-join, multi-column GROUP BY & declarative SQL query adapter
     SqlErr SqlParseErr SqlUnknownTable SqlUnknownCol SqlBudgetExceeded SqlBadExpr sql-err-code
     SqlAggKind SqlAggCount SqlAggSum SqlAggMin SqlAggMax
@@ -22,6 +23,7 @@
   (import common_util :as _cu)
   (import db.types :as dbt)
   (import db_mobile.validate :as val)
+  (import db_mobile.codec :as cd)
   (import db_mobile.engine :as en)
   (import db_mobile.query :as qr)
 
@@ -56,12 +58,17 @@
   (def mig-err-code ((e MigErr)) -> i64
     (match e ((MigBadPlan) 1) ((MigNonMonotonic) 2) ((MigEngineErr _) 3)))
 
-  ;; Result of applying a migration plan: updated engine, applied step count, final schema version, WAL frames.
+  ;; Completed plan result with its WAL frames in append order.
   (struct MigPlanResult
     (eng en/Engine)
     (applied i64)
     (version i64)
     (frames (list str)))
+
+  ;; A resumable call either completes or returns progress that must be checkpointed.
+  (data MigPlanOutcome
+    (MigPlanComplete (result MigPlanResult))
+    (MigPlanCheckpointNeeded (eng en/Engine) (applied i64) (version i64) (frames (list str))))
 
   ;; Validate that migration steps carry strictly ascending positive versions, non-empty names, and non-empty ops.
   (def- validate-plan-loop ((steps (list MigrationStep)) (prev i64)) -> (? MigErr)
@@ -80,14 +87,80 @@
     (let ((e (validate-plan-loop steps 0)))
       (if (null e) (res/Ok t) (res/Err e))))
 
-  ;; Apply ops of one migration step sequentially, committing each staged WAL frame into the engine (tail-rec).
-  (def- apply-step-ops ((eng en/Engine) (ops (list MigrateOp)) (free-bytes i64)
-                        (frames (list str))) -> (res/Result (pair en/Engine (list str)) MigErr)
+  ;; Infer the version immediately before a step from its one-version operations.
+  (def- step-start-version ((step MigrationStep)) -> i64
+    (fx- (migrationstep-version step) (len (migrationstep-ops step))))
+
+  ;; Check all later step boundaries before returning any resumable progress.
+  (def- pending-steps-contiguous-p ((steps (list MigrationStep)) (prev i64)) -> bool
+    (if (null steps)
+      t
+      (let* ((step (car steps)) (version (migrationstep-version step)))
+        (and (fx= (step-start-version step) prev)
+             (fx<= version (dbt/DB-U60-MAX))
+             (pending-steps-contiguous-p (cdr steps) version)))))
+
+  ;; Compare the limits that survive a schema encode/decode round trip.
+  (def- same-column-limits-p ((a val/ColLimit) (b val/ColLimit)) -> bool
+    (and (eq (val/collimit-has-max-bytes a) (val/collimit-has-max-bytes b))
+         (eq (val/collimit-has-int-range a) (val/collimit-has-int-range b))
+         (or (not (val/collimit-has-max-bytes a))
+             (fx= (val/collimit-max-bytes a) (val/collimit-max-bytes b)))
+         (or (not (val/collimit-has-int-range a))
+             (and (fx= (val/collimit-min-int a) (val/collimit-min-int b))
+                  (fx= (val/collimit-max-int a) (val/collimit-max-int b))))))
+
+  ;; Find a stable column ID in the validated table and compare its persisted definition.
+  (def- applied-column-p ((cols (list dbt/ColDef)) (ids (vec i64)) (limits (vec val/ColLimit))
+                          (i i64) (cid i64) (col dbt/ColDef) (lim val/ColLimit)) -> bool
+    (cond
+      ((null cols) nil)
+      ((fx= (vec-ref ids i) cid)
+       (let ((actual (car cols)))
+         (and (equal (dbt/coldef-name actual) (dbt/coldef-name col))
+              (equal (val/col-kind-of (dbt/coldef-type actual)) (val/col-kind-of (dbt/coldef-type col)))
+              (dbt/coldef-nullable actual) (dbt/coldef-nullable col)
+              (equal (dbt/coldef-check-ast actual) (dbt/coldef-check-ast col))
+              (cd/mig-col-limit-ok-p col lim)
+              (same-column-limits-p (vec-ref limits i) lim))))
+      (t (applied-column-p (cdr cols) ids limits (fx+ i 1) cid col lim))))
+
+  ;; Trust a partial step only if every skipped operation is visible in the published schema.
+  (def- skip-applied-ops ((snap en/DbSnap) (ops (list MigrateOp)) (skip i64)) -> (res/Result (list MigrateOp) MigErr)
+    (if (fx= skip 0)
+      (res/Ok ops)
+      (match (car ops)
+        ((MigAddNullableCol tid col cid lim)
+         (let ((ts (get-or (en/dbsnap-tables snap) tid nil)))
+           (if (null ts)
+             (res/Err (MigBadPlan))
+             (let ((tbl (en/tablesnap-table ts)))
+               (if (applied-column-p (dbt/tableschema-cols (val/mobiletable-schema tbl))
+                                     (val/mobiletable-col-ids tbl) (val/mobiletable-limits tbl) 0 cid col lim)
+                 (skip-applied-ops snap (cdr ops) (fx- skip 1))
+                 (res/Err (MigBadPlan))))))))))
+
+  ;; Convert a fence to progress only when the caller opted in and a checkpoint can cover it.
+  (def- at-rebuild-fence ((eng en/Engine) (applied i64) (frames (list str)) (resumable bool))
+      -> (res/Result MigPlanOutcome MigErr)
+    (cond
+      ((not resumable) (res/Err (MigEngineErr (en/EngRebuildFenceRequired))))
+      ((not (en/engine-rebuild-fence-checkpoint-ready eng)) (res/Err (MigEngineErr (en/EngInvalidState))))
+      (t (res/Ok (MigPlanCheckpointNeeded eng applied (en/dbsnap-schema-version (en/engine-pub-snap eng))
+                                          (reverse frames))))))
+
+  ;; Stage and acknowledge each operation, counting a step only after it reaches its target.
+  (def- apply-step-ops ((eng en/Engine) (ops (list MigrateOp)) (step-ver i64) (steps (list MigrationStep))
+                        (free-bytes i64) (applied i64) (frames (list str)) (resumable bool))
+      -> (res/Result MigPlanOutcome MigErr)
     (if (null ops)
-      (res/Ok (cons eng frames))
+      (if (fx= step-ver (en/dbsnap-schema-version (en/engine-pub-snap eng)))
+        (apply-plan-loop eng steps free-bytes (fx+ applied 1) frames resumable)
+        (res/Err (MigBadPlan)))
       (match (car ops)
         ((MigAddNullableCol tid col cid lim)
          (match (en/eng-migrate-add-nullable-col eng tid col cid lim free-bytes)
+           ((res/Err (en/EngRebuildFenceRequired)) (at-rebuild-fence eng applied frames resumable))
            ((res/Err ee) (res/Err (MigEngineErr ee)))
            ((res/Ok sr)
             (let ((lsn (en/stageresult-lsn sr))
@@ -98,31 +171,54 @@
                  (match (en/eng-on-flush-ok e1 lsn)
                    ((res/Err ee) (res/Err (MigEngineErr ee)))
                    ((res/Ok e2)
-                    (apply-step-ops e2 (cdr ops) free-bytes (cons fb frames)))))))))))))
+                    (apply-step-ops e2 (cdr ops) step-ver steps free-bytes applied (cons fb frames) resumable))))))))))))
 
-  ;; Walk validated migration steps, skipping versions <= current schema version (idempotent, fail-closed).
-  (def- apply-plan-loop ((eng en/Engine) (steps (list MigrationStep)) (free-bytes i64)
-                         (applied i64) (frames (list str))) -> (res/Result MigPlanResult MigErr)
-    (if (null steps)
-      (res/Ok (make-migplanresult eng applied (en/dbsnap-schema-version (en/engine-pub-snap eng)) (reverse frames)))
-      (let* ((st (car steps))
-             (cur-ver (en/dbsnap-schema-version (en/engine-pub-snap eng)))
-             (step-ver (migrationstep-version st))
-             (nops (len (migrationstep-ops st))))
-        (cond
-          ((fx<= step-ver cur-ver)
-           (apply-plan-loop eng (cdr steps) free-bytes applied frames))
-          ((or (fx> nops (fx- (dbt/DB-U60-MAX) cur-ver)) (not (fx= step-ver (fx+ cur-ver nops))))
-           (res/Err (MigBadPlan)))
-          (t
-           (with-ok pr (apply-step-ops eng (migrationstep-ops st) free-bytes frames)
-             (apply-plan-loop (car pr) (cdr steps) free-bytes (fx+ applied 1) (cdr pr))))))))
+  ;; Run whole steps, keeping the original runner's per-step validation and lenient historical skip.
+  (def- apply-plan-loop ((eng en/Engine) (steps (list MigrationStep)) (free-bytes i64) (applied i64)
+                         (frames (list str)) (resumable bool)) -> (res/Result MigPlanOutcome MigErr)
+    (let ((cur-ver (en/dbsnap-schema-version (en/engine-pub-snap eng))))
+      (if (null steps)
+        (res/Ok (MigPlanComplete (make-migplanresult eng applied cur-ver (reverse frames))))
+        (let* ((step (car steps)) (step-ver (migrationstep-version step)))
+          (cond
+            ((fx<= step-ver cur-ver)
+             (apply-plan-loop eng (cdr steps) free-bytes applied frames resumable))
+            ((or (not (fx= (step-start-version step) cur-ver)) (fx> step-ver (dbt/DB-U60-MAX)))
+             (res/Err (MigBadPlan)))
+            (t (apply-step-ops eng (migrationstep-ops step) step-ver (cdr steps)
+                               free-bytes applied frames resumable)))))))
 
-  ;; Validate and apply all pending declarative schema migration steps atomically (skips already-applied versions).
+  ;; Apply all pending steps without I/O, returning an error if a rebuild fence interrupts the plan.
+  ;; Use migrate-apply-plan-resumable to save progress across checkpoints.
   (def migrate-apply-plan ((eng en/Engine) (steps (list MigrationStep)) (free-bytes i64))
       -> (res/Result MigPlanResult MigErr)
     (with-ok _ (migrate-validate-plan steps)
-      (apply-plan-loop eng steps free-bytes 0 nil)))
+      (with-ok outcome (apply-plan-loop eng steps free-bytes 0 nil nil)
+        (match outcome
+          ((MigPlanComplete result) (res/Ok result))
+          ((MigPlanCheckpointNeeded _ _ _ _) (res/Err (MigEngineErr (en/EngRebuildFenceRequired))))))))
+
+  ;; Check the pending intervals and any partially applied step before staging migrations.
+  (def- start-resumable-plan ((eng en/Engine) (steps (list MigrationStep)) (prev i64) (free-bytes i64))
+      -> (res/Result MigPlanOutcome MigErr)
+    (if (null steps)
+      (apply-plan-loop eng nil free-bytes 0 nil t)
+      (let* ((snap (en/engine-pub-snap eng)) (cur-ver (en/dbsnap-schema-version snap))
+             (step (car steps)) (step-ver (migrationstep-version step)) (start-ver (step-start-version step)))
+        (cond
+          ((fx<= step-ver cur-ver) (start-resumable-plan eng (cdr steps) step-ver free-bytes))
+          ((or (fx< start-ver prev) (fx< cur-ver start-ver) (fx> step-ver (dbt/DB-U60-MAX))
+               (not (pending-steps-contiguous-p (cdr steps) step-ver)))
+           (res/Err (MigBadPlan)))
+          (t (with-ok ops (skip-applied-ops snap (migrationstep-ops step) (fx- cur-ver start-ver))
+               (apply-step-ops eng ops step-ver (cdr steps) free-bytes 0 nil t)))))))
+
+  ;; Apply pending operations without I/O. Save returned WAL frames before adopting the engine.
+  ;; On MigPlanCheckpointNeeded, publish a checkpoint and retry with the same plan.
+  (def migrate-apply-plan-resumable ((eng en/Engine) (steps (list MigrationStep)) (free-bytes i64))
+      -> (res/Result MigPlanOutcome MigErr)
+    (with-ok _ (migrate-validate-plan steps)
+      (start-resumable-plan eng steps 1 free-bytes)))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Multi-Table Hash Equi-Join & Multi-Column GROUP BY

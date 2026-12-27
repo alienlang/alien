@@ -453,6 +453,26 @@ import db.types as dbt;
 
 </details>
 
+#### Applying a schema migration plan
+
+During writable open, call `migrate-apply-plan-resumable` from [`db_mobile.sql_migrate`](../lib/db_mobile/sql_migrate.aln)
+and match the successful outcome.
+
+- `MigPlanComplete(result)` means every step is complete. Append and durably flush
+  `migplanresult-frames` in order before adopting `migplanresult-eng`. Publish a checkpoint
+  if a rebuild fence is still pending before enabling writes.
+- `MigPlanCheckpointNeeded(eng, applied, version, frames)` means more operations are pending.
+  Append and durably flush `frames` in order, publish a checkpoint on `eng`, and call
+  `migrate-apply-plan-resumable` again with the same plan. An empty frame list means the engine
+  already has the progress to checkpoint, such as after WAL replay.
+
+`applied` counts steps completed by the call. `version` includes any progress within a step.
+When resuming a partial step, the runner verifies the skipped columns by table ID, column ID,
+column definition, and limits. A mismatch returns `MigBadPlan`.
+The resumable runner checks version continuity across all pending steps before staging any operation.
+A fence outside the durable frontier or on a busy engine returns `MigEngineErr(EngInvalidState)`.
+`migrate-apply-plan` returns a rebuild-fence error if the fence interrupts the call.
+
 ---
 
 ---
