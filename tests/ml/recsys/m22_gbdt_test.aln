@@ -1,10 +1,12 @@
 ;;; tests/ml/recsys/m22_gbdt_test.aln -- Unit, Newton-gain parity & residual boosting tests for ml.gbdt.
 ;;; verify: alien -O1 --caps try --lib-dir lib --file tests/ml/recsys/m22_gbdt_test.aln --run main
 ;;; verify: alien -O2 --caps try --lib-dir lib --file tests/ml/recsys/m22_gbdt_test.aln --run main
+;;; verify: alien -O2 --gc-size 65536 --caps try --lib-dir lib --file tests/ml/recsys/m22_gbdt_test.aln --run main
 
 (import ml.gbdt :as gb)
 (import ml.eval_recsys :as ev)
 (import ml_recsys_test_helpers :only (abs-f64))
+(import ml_recsys_pure_helpers :only (sort-i64))
 
 (def assert-true ((cond bool) (msg str)) -> i64
   (if cond 0 (error (cat "FAIL: " msg))))
@@ -812,6 +814,164 @@
          (_22 (test-sum-overflow-all-finite)))
     0))
 
+;; Builds a reversed high-word collision run, a sparse feature, and stable signed-zero ties.
+(def- radix-input ((x !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) x
+    (let* ((p (fx* i 3))
+           (rev (fx- (fx- n 1) i))
+           (v (bits->f64 (u64+ 4607182418800017408 rev)))
+           (sparse (cond ((fx= i 0) (f64/ 0.0 0.0))
+                     ((fx= i 1) (f64/ -1.0 0.0))
+                     ((fx= i (fx- n 1)) (f64/ 1.0 0.0))
+                     (t (f64 (fx- 0 rev)))))
+           (z (bits->f64 (if (fx= (fxand i 1) 0) 0 9223372036854775808))))
+      (radix-input (f64-vec-set (f64-vec-set (f64-vec-set x p v) (fx+ p 1) sparse) (fx+ p 2) z)
+        (fx+ i 1) n))))
+
+;; Checks each cut against its closed-form order statistic, including the sign bit of zero.
+(def- check-radix-cuts ((cuts f64-vec) (q i64) (n i64)) -> i64
+  (if (fx>= q 64) 0
+    (let* ((i (fx- q 1))
+           (rank (fx/ (fx* q (fx- n 1)) 64))
+           (sparse-rank (fx/ (fx* q (fx- n 2)) 64))
+           (sparse (if (fx= sparse-rank 0) (f64/ -1.0 0.0) (f64 (fx- sparse-rank (fx- n 2)))))
+           (zbits (if (fx= (fxand rank 1) 0) 0 9223372036854775808)))
+      (assert-true (and (u64= (f64->bits (f64-vec-ref cuts i)) (u64+ 4607182418800017408 rank))
+                        (u64= (f64->bits (f64-vec-ref cuts (fx+ 63 i))) (f64->bits sparse))
+                        (u64= (f64->bits (f64-vec-ref cuts (fx+ 126 i))) zbits))
+        "radix cutpoint bits")
+      (check-radix-cuts cuts (fx+ q 1) n))))
+
+;; Crosses the radix threshold both with and without a missing row in a column.
+(def- test-radix-cuts ((n i64)) -> i64
+  (let* ((x (radix-input (f64-vec-make (fx* n 3) 0.0) 0 n))
+         (spec (gb/gbdt-fit-quantiles x n 3 64)))
+    (check-radix-cuts (gb/quantspec-cuts spec) 1 n)))
+
+;; Permutes 64 four-value high-word runs and one final singleton across 257 rows.
+(def- collision-words ((i i64) (words (list i64))) -> (list i64)
+  (if (fx< i 0) words
+    (let* ((rank (fxmod (fx+ (fx* i 73) 3) 257))
+           (word (fx+ (fxshl (fxshr rank 2) 32) (fxand rank 3))))
+      (collision-words (fx- i 1) (cons word words)))))
+
+;; Converts bit offsets from 1.0 to positive finite values in the same numeric order.
+(def- collision-value ((word i64)) -> f64
+  (bits->f64 (u64+ 4607182418800017408 word)))
+
+;; Builds the floating-point column in shuffled order.
+(def- collision-column ((words (list i64)) (x !f64-vec) (i i64)) -> f64-vec
+  (if (null words) x
+    (collision-column (cdr words) (f64-vec-set x i (collision-value (car words))) (fx+ i 1))))
+
+;; Every requested rank is a multiple of four and shares its high word with its right neighbor.
+(def- check-collision-cuts ((cuts f64-vec) (sorted (list i64)) (q i64)) -> i64
+  (if (fx>= q 64) 0
+    (let ((_checked (assert-f64-bits-eq (f64-vec-ref cuts (fx- q 1)) (collision-value (nth (fx* q 4) sorted))
+                       (cat "radix short collision cut " (str q)))))
+      (check-collision-cuts cuts sorted (fx+ q 1)))))
+
+;; Checks the radix cuts against a full sort of the shuffled column.
+(def- test-radix-short-collisions () -> i64
+  (let* ((words (collision-words 256 nil))
+         (x (collision-column words (f64-vec-make 257 0.0) 0))
+         (cuts (gb/quantspec-cuts (gb/gbdt-fit-quantiles x 257 1 64))))
+    (check-collision-cuts cuts (sort-i64 words) 1)))
+
+;; Makes tied features so split selection must retain the first feature and bin.
+(def- tied-features ((x !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) x
+    (let* ((v (case (fxand i 3)
+                (0 (f64/ -1.0 0.0)) (1 0.0) (2 (f64/ 1.0 0.0)) (else (f64/ 0.0 0.0))))
+           (p (fxshl i 1)))
+      (tied-features (f64-vec-set (f64-vec-set x p v) (fx+ p 1) v) (fx+ i 1) n))))
+
+;; Uses dyadic targets so the first Newton update has an exact bit representation.
+(def- tied-targets ((y !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) y
+    (tied-targets (f64-vec-set y i (if (fx= (fxand i 3) 2) 4.0 0.0)) (fx+ i 1) n)))
+
+;; Checks both predictors at every row, including the last odd row of each batch.
+(def- check-tied-predictions ((ob f64-vec) (lw f64-vec) (i i64) (n i64)) -> i64
+  (if (fx>= i n) 0
+    (let ((v (if (fx= (fxand i 3) 2) 2.0 0.0)))
+      (assert-f64-bits-eq (f64-vec-ref ob i) v "oblivious exact prediction")
+      (assert-f64-bits-eq (f64-vec-ref lw i) v "leaf-wise exact prediction")
+      (check-tied-predictions ob lw (fx+ i 1) n))))
+
+;; Checks the first split tie and exact predictions across row counts and configured depth limits.
+(def- test-tied-splits ((n i64) (depth i64)) -> i64
+  (let* ((x (tied-features (f64-vec-make (fxshl n 1) 0.0) 0 n))
+         (y (tied-targets (f64-vec-make n 0.0) 0 n))
+         (w (f64-vec-make n 1.0))
+         (bm (f64-vec-make n 0.0))
+         (cfg (gb/make-gbdtcfg 1 depth 64 0.5 0.0 1.0 1.0 1 42))
+         (ob (gb/gbdt-fit-margin x y w n 2 bm cfg))
+         (lw (gb/gbdt-fit-leafwise-margin x y w n 2 bm 4 cfg))
+         (ot (at (gb/gbdtmodel-trees ob) 0))
+         (lt (at (gb/leafgbdtmodel-trees lw) 0))
+         (ob-bin (i64-vec-ref (gb/oblivioustree-bins ot) 0))
+         (lw-bin (i64-vec-ref (gb/leaftree-bin lt) 0))
+         (cuts (gb/quantspec-cuts (gb/gbdtmodel-quant ob))))
+    (assert-true (and (fx= (i64-vec-ref (gb/oblivioustree-feats ot) 0) 0)
+                      (fx= (i64-vec-ref (gb/leaftree-feat lt) 0) 0)
+                      (fx= ob-bin lw-bin) (fx> ob-bin 0)
+                      (f64= (f64-vec-ref cuts ob-bin) 0.0)
+                      (f64< (f64-vec-ref cuts (fx- ob-bin 1)) 0.0))
+      "first feature and bin win exact split ties")
+    (check-tied-predictions (gb/gbdt-predict-margin ob x n bm) (gb/gbdt-predict-leafwise-margin lw x n bm) 0 n)))
+
+;; Builds consecutive split thresholds and distinct leaf values.
+(def- fill-index-values ((v !f64-vec) (i i64) (n i64) (step i64)) -> f64-vec
+  (if (fx>= i n) v
+    (fill-index-values (f64-vec-set v i (f64 (fx* i step))) (fx+ i 1) n step)))
+
+;; Routes levels through distinct features in reverse column order.
+(def- reverse-features ((v !i64-vec) (lvl i64) (depth i64)) -> i64-vec
+  (if (fx>= lvl depth) v
+    (reverse-features (i64-vec-set v lvl (fx- (fx- depth 1) lvl)) (fx+ lvl 1) depth)))
+
+;; Enumerates all leaf paths using feature values equal to or just above their thresholds.
+(def- build-depth-input ((x !f64-vec) (i i64) (n i64) (depth i64)) -> f64-vec
+  (if (fx>= i (fx* n depth)) x
+    (let* ((col (fxmod i depth))
+           (row-code (fx+ (fx/ i depth) 1))
+           (value (fx+ (fx* col 4) (fxand (fxshr row-code col) 1))))
+      (build-depth-input (f64-vec-set x i (f64 value)) (fx+ i 1) n depth))))
+
+;; Builds a leaf index from scalar comparisons, starting at the least significant split.
+(def- scalar-depth-leaf ((x f64-vec) (cuts f64-vec) (base i64) (col i64) (depth i64) (leaf i64)) -> i64
+  (if (fx>= col depth) leaf
+    (let ((right (f64> (f64-vec-ref x (fx+ base col)) (f64-vec-ref cuts col))))
+      (scalar-depth-leaf x cuts base (fx+ col 1) depth (if right (fx+ leaf (fxshl 1 col)) leaf)))))
+
+;; Compares every prediction, including the odd tail, to the scalar route.
+(def- check-depth-predictions ((pred f64-vec) (x f64-vec) (cuts f64-vec) (leaves f64-vec)
+                               (base-score f64) (depth i64) (nt i64) (row i64) (n i64)) -> i64
+  (if (fx>= row n) 0
+    (let* ((leaf (scalar-depth-leaf x cuts (fx* row depth) 0 depth 0))
+           ;; Identical integer-valued leaves sum exactly with the dyadic base score.
+           (expected (f64+ base-score (f64* (f64 nt) (f64-vec-ref leaves leaf)))))
+      (assert-f64-bits-eq (f64-vec-ref pred row) expected
+        (cat "oblivious depth " (str depth) " trees " (str nt) " row " (str row)))
+      (check-depth-predictions pred x cuts leaves base-score depth nt (fx+ row 1) n))))
+
+;; Sets an exact tree shape independently of training. Twelve depth-6 trees also exercise column tiles.
+(def- test-oblivious-depth ((depth i64) (nt i64)) -> i64
+  (let* ((n 257)
+         (x (build-depth-input (f64-vec-make (fx* n depth) 0.0) 0 n depth))
+         (cuts (fill-index-values (f64-vec-make depth 0.0) 0 depth 4))
+         (feats (reverse-features (i64-vec-make depth 0) 0 depth))
+         (n-leaves (fxshl 1 depth))
+         (leaves (fill-index-values (f64-vec-make n-leaves 0.0) 0 n-leaves 1))
+         (xy (mk-f64 (list 0.0 1.0)))
+         (seed (gb/gbdt-fit xy xy (f64-vec-make 2 1.0) 2 1 (gb/make-gbdtcfg 1 1 2 0.5 0.0 0.0 1.0 1 42)))
+         (stub (at (gb/gbdtmodel-trees seed) 0))
+         (tree (forge-put (forge-put (forge-put (forge-put stub 1 depth) 2 feats) 3 (i64-vec-make depth 0)) 4 leaves))
+         (quant (gb/make-quantspec depth 2 cuts))
+         (model (forge-put (forge-put (forge-put seed 1 depth) 4 quant) 5 (vec-make nt tree))))
+    (check-depth-predictions (gb/gbdt-predict model x n) x cuts leaves (gb/gbdtmodel-base-score model) depth nt 0 n)))
+
 (def main () -> str !try
   (let* ((_1 (test-exact-mse-newton))
          (_2 (test-xor-logloss))
@@ -823,5 +983,19 @@
          (_5d (test-split-gain-mutant-pins))
          (_5e (test-zero-weight-mse-overflow))
          (_6 (test-validation-and-bounds))
-         (_7 (test-forged-models-and-cycles)))
+         (_7 (test-forged-models-and-cycles))
+         (_8 (test-radix-cuts 255))
+         (_9 (test-radix-cuts 256))
+         (_10 (test-radix-cuts 257))
+         (_11 (test-radix-cuts 2049))
+         (_12 (test-tied-splits 257 1))
+         (_13 (test-tied-splits 2049 2))
+         (_14 (test-tied-splits 257 3))
+         (_15 (test-tied-splits 2049 4))
+         (_16 (test-radix-short-collisions))
+         (_17 (test-oblivious-depth 3 1))
+         (_18 (test-oblivious-depth 4 1))
+         (_19 (test-oblivious-depth 5 1))
+         (_20 (test-oblivious-depth 6 1))
+         (_21 (test-oblivious-depth 6 12)))
     "M22_GBDT_OK"))

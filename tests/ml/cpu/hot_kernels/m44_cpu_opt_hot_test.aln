@@ -1,5 +1,5 @@
 ;;; tests/ml/cpu/hot_kernels/m44_cpu_opt_hot_test.aln -- Fail-closed --fail-on-opt-fallback gates & bit-exact parity for CPU ML hot kernels.
-;;; Locks in exact active target sets and 0 target fallbacks across 47 ;; @opt-hot kernels in 17 lib/ml/ modules,
+;;; Locks in exact active target sets and 0 target fallbacks across 56 ;; @opt-hot kernels in 17 lib/ml/ modules,
 ;;; plus bit-exact differential / golden checks covering all R1-R4 and Wave 8E core lib/ml/ invariants.
 ;;;
 ;;; Run:
@@ -48,7 +48,11 @@
   (list (vec "lib/ml/gpu_mods/philox.aln" (list "ml.philox/fill-normal-loop" "ml.philox/fill-uniform-loop") t)
         (vec "lib/ml/bin_codec.aln" (list "ml.bin_codec/unpack-f64-loop") t)
         (vec "lib/ml/train_mods/ann.aln" (list "ml.ann/assign-loop" "ml.ann/encode-loop" "ml.ann/lut-loop" "ml.ann/split-loop") t)
-        (vec "lib/ml/recsys_core_mods/gbdt.aln" (list "ml.gbdt/grad-hess-log") nil)
+        (vec "lib/ml/recsys_core_mods/gbdt.aln"
+             (list "ml.gbdt/apply-leaf-preds" "ml.gbdt/build-col-hist-root" "ml.gbdt/compute-leaf-vals"
+                   "ml.gbdt/grad-hess-log" "ml.gbdt/lw-scan-bins" "ml.gbdt/lw-sum-root" "ml.gbdt/pack-obl-feats"
+                   "ml.gbdt/rdx-key-hist" "ml.gbdt/rdx-scat" "ml.gbdt/rdx-unique-cuts?")
+             nil)
         (vec "lib/ml/train_mods/quant_ptq.aln" (list "ml.quant_ptq/matmul-w8a16-cols") t)
         (vec "lib/ml/recsys_core_mods/ensemble_recsys.aln"
              (list "ml.ensemble_recsys/apply-blend-loop" "ml.ensemble_recsys/blend-add-bias"
@@ -933,13 +937,13 @@
     (chk "rsc encode-predict-binary rejects num-sparse < 0" (try-err-p neg-sp "num-sparse must be >= 0"))
     t))
 
-;; Runs all 47 @opt-hot gates in parallel plus bit-exact differential & golden checks.
+;; Runs all 56 @opt-hot gates in parallel plus bit-exact differential & golden checks.
 (def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((specs (opt-hot-specs))
          (jobs (make-opt-jobs specs nil))
          (res (sh/run-parallel 4 jobs))
          (tot (check-opt-results specs res 0)))
-    (chk "exact 47 @opt-hot kernels verified" (fx= tot 47))
+    (chk "exact 56 @opt-hot kernels verified" (fx= tot 56))
     (check-rope-no-boxed-mul!)
     (check-bin-codec-and-runtime)
     (check-philox)
