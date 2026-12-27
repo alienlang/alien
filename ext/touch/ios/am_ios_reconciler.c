@@ -1,6 +1,6 @@
 /* Full two-pass AMBP v1 reconciler and transactional iOS host adapter.
- * Pure freestanding index, capacity, pending-scroll, tree-walk, node-lifecycle, pass-1,
- * lazy-list, and validation logic lives in `lib/touch/am_ios_leaf_s.aln` (Typed Alien-S). */
+ * The staged tree (pass-1 ops, final check, pass-2 plan), index, capacity, pending-scroll, node-lifecycle and
+ * validation logic lives in `lib/touch/am_ios_leaf_s.aln` (Typed Alien-S). C keeps allocation, callbacks and publication. */
 #include "am_ios_reconciler.h"
 #include "am_ambp_stream.h"
 #include "am_ios_leaf_s.h"
@@ -30,14 +30,14 @@ extern void free(void *);
 
 enum { AM_IOS_IDX_GET = 0, AM_IOS_IDX_PUT = 1, AM_IOS_IDX_ERASE = 2,
        AM_IOS_PEND_SLOT = 0, AM_IOS_PEND_RM = 1, AM_IOS_PEND_ACKS = 2, AM_IOS_PEND_JUMPS = 3,
-       AM_IOS_WALK_ANC = 0, AM_IOS_WALK_DEPTH = 1, AM_IOS_WALK_PUBCNT = 2, AM_IOS_WALK_INS = 3, AM_IOS_WALK_ROOT = 4,
-       AM_IOS_LIFE_INIT = 0, AM_IOS_LIFE_COPY = 1, AM_IOS_LIFE_PUB1 = 2, AM_IOS_LIFE_RM = 3, AM_IOS_LIFE_PUBFULL = 4,
-       AM_IOS_CH_FIND = 0, AM_IOS_CH_INS = 1, AM_IOS_CH_RM = 2, AM_IOS_CH_MV = 3,
-       AM_IOS_NODE_FRAME = 0, AM_IOS_NODE_PROJY = 1, AM_IOS_NODE_SCROLL = 2, AM_IOS_NODE_LROW = 3,
-       AM_IOS_NODE_P2DEF = 4, AM_IOS_NODE_P1MUT = 5, AM_IOS_NODE_LREV = 6,
-       AM_IOS_NODE_ROOT = 7, AM_IOS_PRES_HAS = 2,
+       AM_IOS_LIFE_PUB1 = 2, AM_IOS_LIFE_RM = 3, AM_IOS_LIFE_PUBFULL = 4,
+       AM_IOS_NODE_PROJY = 1, AM_IOS_NODE_LREV = 6,
+       AM_IOS_STEP_OPS = 0, AM_IOS_STEP_MODALS = 1, AM_IOS_STEP_FINAL = 2, AM_IOS_STEP_PUBCNT = 3, AM_IOS_STEP_PLAN = 4,
+       AM_IOS_STEP_LAND = 5, AM_IOS_STEP_LAZY = 256, /* flag: lazy lists may exist */
+       AM_IOS_GROW_NODES = 1, AM_IOS_GROW_KIDS = 2, AM_IOS_GROW_FIELDS = 3, AM_IOS_GROW_LISTS = 4, AM_IOS_GROW_NEW_KID = 5,
        AM_IOS_MISC_OPS = 0, AM_IOS_MISC_PHDR = 1, AM_IOS_MISC_AMMQ = 2, AM_IOS_MISC_STICKY = 3, AM_IOS_MISC_NOOP = 4 };
-typedef enum { AM_ROLE_MAIN_ROOT = 1, AM_ROLE_CHILD = 2, AM_ROLE_PRES_ROOT = 3, AM_ROLE_DETACHED_NEW = 4 } IosNodeRole;
+#define IOS_STEP_GROW (INT64_C(1) << 62)
+#define IOS_DECODE_AHEAD 2048U
 
 typedef struct { int32_t w, h, st, sb, sl, sr, kb; } IosViewportEnv;
 typedef struct { uint32_t code_epoch; uint16_t len; uint8_t route[2049]; } IosDlSlot;
@@ -63,11 +63,11 @@ typedef struct {
 } ShadowNode;
 
 typedef struct ShadowTree {
-  const struct ShadowTree *base; ShadowNode *nodes; IosIndex ids, fields, lists;
+  const struct ShadowTree *base; ShadowNode *nodes; IosIndex ids, fields, lists, base_ids;
+  const ShadowNode *base_nodes; /* with base_ids, the base's own fields: see tree_sync */
   uint32_t count, cap;
   struct { uint32_t id, modal[AM_IOS_MAX_PRESENT_DEPTH]; } roots; /* Only root ids outlive the patch. */
-  uint8_t present_count;
-  bool oom;
+  uint32_t present_count, step, arg, end, at, run; /* the last five belong to tree_step */
 } ShadowTree;
 
 struct AmIosHost {
@@ -94,17 +94,14 @@ struct AmIosHost {
 #define VP(f, o) IOS_F(IosViewportEnv, f, o, int32_t)
 #define OP(f, o, ty) IOS_F(AmBpOp, f, o, ty)
 #define NODE(f, o, ty) IOS_F(ShadowNode, f, o, ty)
+#define TREE(f, o, ty) IOS_F(ShadowTree, f, o, ty)
 #define WIN(f, o, ty) IOS_F(AmIosListWindow, f, o, ty)
 _Static_assert(sizeof(void *) == 8U && sizeof(size_t) == 8U && sizeof(bool) == 1U &&
                sizeof(IosViewportEnv) == 7U * sizeof(int32_t) && AM_NATIVE_KIND_MAX_BYTES == 64U &&
                AM_IOS_IDX_GET == 0 && AM_IOS_IDX_PUT == 1 && AM_IOS_IDX_ERASE == 2 &&
                AM_IOS_PEND_SLOT == 0 && AM_IOS_PEND_RM == 1 && AM_IOS_PEND_ACKS == 2 && AM_IOS_PEND_JUMPS == 3 &&
-               AM_IOS_WALK_ANC == 0 && AM_IOS_WALK_DEPTH == 1 && AM_IOS_WALK_PUBCNT == 2 && AM_IOS_WALK_INS == 3 && AM_IOS_WALK_ROOT == 4 &&
-               AM_IOS_LIFE_INIT == 0 && AM_IOS_LIFE_COPY == 1 && AM_IOS_LIFE_PUB1 == 2 && AM_IOS_LIFE_RM == 3 && AM_IOS_LIFE_PUBFULL == 4 &&
-               AM_IOS_CH_FIND == 0 && AM_IOS_CH_INS == 1 && AM_IOS_CH_RM == 2 && AM_IOS_CH_MV == 3 &&
-               AM_IOS_NODE_FRAME == 0 && AM_IOS_NODE_PROJY == 1 && AM_IOS_NODE_SCROLL == 2 && AM_IOS_NODE_LROW == 3 &&
-               AM_IOS_NODE_P2DEF == 4 && AM_IOS_NODE_P1MUT == 5 && AM_IOS_NODE_LREV == 6 &&
-               AM_IOS_NODE_ROOT == 7 && AM_IOS_PRES_HAS == 2 && AM_ROLE_MAIN_ROOT == 1 && AM_ROLE_PRES_ROOT == 3 &&
+               AM_IOS_LIFE_PUB1 == 2 && AM_IOS_LIFE_RM == 3 && AM_IOS_LIFE_PUBFULL == 4 &&
+               AM_IOS_NODE_PROJY == 1 && AM_IOS_NODE_LREV == 6 &&
                AM_IOS_MISC_OPS == 0 && AM_IOS_MISC_PHDR == 1 && AM_IOS_MISC_AMMQ == 2 && AM_IOS_MISC_STICKY == 3 &&
                AM_IOS_MISC_NOOP == 4 && sizeof(IosDlSlot) == 2056U && IOS_F(IosDlSlot, code_epoch, 0, uint32_t) &&
                IOS_F(IosDlSlot, len, 4, uint16_t) && IOS_F(IosDlSlot, route[0], 6, uint8_t) &&
@@ -127,12 +124,15 @@ _Static_assert(sizeof(AMUIKitOps) >= 96 &&
                IOS_OFF(AMUIKitOps, set_root, 24U) && IOS_OFF(AMUIKitOps, insert_child, 32U) && IOS_OFF(AMUIKitOps, remove_child, 40U) &&
                IOS_OFF(AMUIKitOps, move_child, 48U) && IOS_OFF(AMUIKitOps, set_frame, 56U) && IOS_OFF(AMUIKitOps, set_prop_i32, 64U) &&
                IOS_OFF(AMUIKitOps, set_prop_str, 72U) && IOS_OFF(AMUIKitOps, unset_prop, 80U) && IOS_OFF(AMUIKitOps, bind_tap, 88U) &&
-               OP(a, 8, uint32_t) && OP(b, 12, uint32_t) && OP(list_id, 60, uint32_t) && OP(total, 64, uint32_t) &&
+               OP(op, 0, uint8_t) && OP(node_id, 4, uint32_t) && OP(c, 16, uint32_t) && OP(prop_id, 20, uint16_t) &&
+               OP(i32, 24, int32_t) && OP(x, 28, int32_t) && OP(y, 32, int32_t) && OP(w, 36, int32_t) && OP(h, 40, int32_t) &&
+               OP(str, 48, const uint8_t *) && OP(str_len, 56, uint32_t) && OP(a, 8, uint32_t) &&
+               OP(b, 12, uint32_t) && OP(list_id, 60, uint32_t) && OP(total, 64, uint32_t) && sizeof(AmBpOp) == 136U &&
                OP(first, 68, uint32_t) && OP(end, 72, uint32_t) && OP(scroll_gen, 76, uint32_t) &&
                OP(jump_seq, 80, uint32_t) && OP(item_h, 84, int32_t) && OP(content_h, 88, int64_t) &&
                OP(origin, 96, int64_t) && OP(restore, 104, int64_t) && OP(target, 112, int64_t), "AmBpOp ABI drift");
 _Static_assert(sizeof(ShadowNode) == 320 && NODE(node_id, 0, uint32_t) && NODE(parent_id, 4, uint32_t) &&
-               NODE(child_count, 8, uint32_t) && NODE(kind, 16, uint8_t) && NODE(frame_role, 17, uint8_t) &&
+               NODE(child_count, 8, uint32_t) && NODE(child_cap, 12, uint32_t) && NODE(kind, 16, uint8_t) && NODE(frame_role, 17, uint8_t) &&
                NODE(subtree_h, 18, uint16_t) && NODE(field_id, 20, uint32_t) && NODE(scroll_content_h, 24, int32_t) &&
                NODE(x, 28, int32_t) && NODE(y, 32, int32_t) && NODE(w, 36, int32_t) && NODE(h, 40, int32_t) &&
                NODE(last_create, 44, uint32_t) && NODE(last_frame, 48, uint32_t) &&
@@ -142,8 +142,15 @@ _Static_assert(sizeof(ShadowNode) == 320 && NODE(node_id, 0, uint32_t) && NODE(p
                NODE(owns_children, 73, bool) && NODE(reparented, 74, bool) && NODE(saw_text, 75, bool) &&
                NODE(saw_text_rev, 76, bool) && NODE(saw_list_window, 77, bool) && NODE(saw_scroll_to, 78, bool) &&
                NODE(scroll_restore, 79, bool) && NODE(scroll_target_y_q4, 80, int64_t) &&
-               NODE(text, 96, const uint8_t *) && NODE(list, 104, AmIosListWindow) &&
+               NODE(children, 88, uint32_t *) && NODE(text, 96, const uint8_t *) && NODE(list, 104, AmIosListWindow) &&
                NODE(handlers[0], 176, uint32_t) && NODE(native_kind[0], 252, uint8_t), "ShadowNode ABI drift");
+_Static_assert(IOS_F(IosIndex, entries, 0, AmIosIndexEntry *) && IOS_F(IosIndex, cap, 8, uint32_t) &&
+               IOS_F(IosIndex, count, 12, uint32_t) && TREE(base, 0, const ShadowTree *) && TREE(nodes, 8, ShadowNode *) &&
+               TREE(ids, 16, IosIndex) && TREE(fields, 32, IosIndex) && TREE(lists, 48, IosIndex) && TREE(base_ids, 64, IosIndex) &&
+               TREE(base_nodes, 80, const ShadowNode *) && TREE(count, 88, uint32_t) && TREE(cap, 92, uint32_t) &&
+               TREE(roots.id, 96, uint32_t) && TREE(roots.modal[0], 100, uint32_t) && TREE(present_count, 132, uint32_t) &&
+               TREE(step, 136, uint32_t) && TREE(arg, 140, uint32_t) && TREE(end, 144, uint32_t) && TREE(at, 148, uint32_t) &&
+               TREE(run, 152, uint32_t), "ShadowTree ABI drift");
 _Static_assert(sizeof(AmIosListWindow) == 72 && WIN(list_id, 0, uint32_t) && WIN(total_items, 4, uint32_t) &&
                WIN(first_idx, 8, uint32_t) && WIN(end_idx, 12, uint32_t) && WIN(item_h_q4, 16, int32_t) &&
                WIN(content_h_q4, 24, int64_t) && WIN(logical_base_y_q4, 32, int64_t) &&
@@ -151,13 +158,16 @@ _Static_assert(sizeof(AmIosListWindow) == 72 && WIN(list_id, 0, uint32_t) && WIN
                WIN(scroll_gen, 56, uint32_t) && WIN(jump_seq, 60, uint32_t) && WIN(bind_incarnation, 64, uint64_t),
                "ListWindow ABI drift");
 _Static_assert(AM_OK == 0 && AM_ERR_INVALID == -1 && AM_ERR_OVERFLOW == -2 && AM_ERR_MEASURE_ENV == -15 &&
-               AM_ERR_EPOCH_EXHAUSTED == -18 && AM_ERR_BUSY == -21 && AM_IOS_ERR_UNSUPPORTED == -100 && AM_IOS_ERR_STALE_EVENT == -102 &&
+               AM_ERR_EPOCH_EXHAUSTED == -18 && AM_ERR_BUSY == -21 && AM_IOS_ERR_UNSUPPORTED == -100 && AM_ERR_DUP_KEY == -13 &&
+               AM_IOS_ERR_STALE_EVENT == -102 &&
                AM_EV_TAP == 2 && AM_EV_TEXT_CHANGE == 4 && AM_EV_TOGGLE == 5 && AM_EV_SCROLL == 6 && AM_EV_REFRESH == 12 &&
                AM_EV_PAN == 16 && AM_EV_NATIVE_EVENT == 18 && AM_EV_KIND_MAX_UI == 18 && AM_EV_FLAG_REQUEST_RESET == 1U &&
                AM_GEST_PHASE_BEGIN == 0 && AM_GEST_PHASE_CANCEL == 3 && AM_NATIVE_EVENT_STR_MAX == 4096U &&
                AM_SCALE_Q4_MIN == 16 && AM_SCALE_Q4_MAX == 128 && AM_ROLLOVER_LIMIT == 0xFFFFFF00U &&
                AM_VIEW_TEXT_FIELD == 6 && AM_VIEW_SCROLL_VIEW == 8 && AM_VIEW_LAZY_LIST == 9 && AM_VIEW_TOGGLE == 10 &&
-               AM_VIEW_NATIVE == 12 && IOS_NODE_EMPTY == 13 && AM_BP_SET_PROP_I32 == 8 && AM_BP_SET_PROP_STR == 9 &&
+               AM_VIEW_NATIVE == 12 && IOS_NODE_EMPTY == 13 && AM_BP_CREATE == 1 && AM_BP_SET_ROOT == 2 && AM_BP_PRESENT_STACK == 3 &&
+               AM_BP_REMOVE_CHILD == 4 && AM_BP_DESTROY == 5 && AM_BP_MOVE_CHILD == 6 && AM_BP_INSERT_CHILD == 7 &&
+               AM_BP_SET_FRAME == 12 && AM_BP_SET_PROP_I32 == 8 && AM_BP_SET_PROP_STR == 9 &&
                AM_BP_UNSET_PROP == 10 && AM_BP_BIND_EVENT == 11 && AM_BP_LIST_WINDOW == 13 && AM_BP_SCROLL_TO == 14 &&
                AM_BP_SCROLL_RESTORE == 15 && AM_PROP_TEXT_REV == 13 && AM_PROP_FIELD_ID == 16 && AM_PROP_SCROLL_CONTENT_H == 17 &&
                AM_PROP_TEXT == 100 && AM_PROP_NATIVE_KIND == 108 && AM_PROP_NATIVE_CONFIG == 109 && AM_NATIVE_CONFIG_MAX_BYTES == 8192U &&
@@ -168,8 +178,7 @@ _Static_assert(AM_OK == 0 && AM_ERR_INVALID == -1 && AM_ERR_OVERFLOW == -2 && AM
                AM_AMEV_HDR_SIZE == 20U && AM_AMEV_REC_HDR_SIZE == 44U && AM_AMMQ_HDR_SIZE == 24U && AM_AMMR_HDR_SIZE == 24U &&
                AM_MAGIC_AMBP == 0x50424D41U && AM_MAGIC_AMEV == 0x56454D41U && AM_MAGIC_AMMQ == 0x514D4D41U && AM_MAGIC_AMMR == 0x524D4D41U &&
                AM_PROTO_VERSION == 1U && AM_MAX_MEASURE_BATCH == 512U &&
-               AM_VARLIST_COORD_MAX == INT64_C(70368744177664) && AM_PRIM_MAX_EXTENT_Q4 == INT64_C(1000000000) &&
-               AM_ROLE_CHILD == 2 && AM_ROLE_DETACHED_NEW == 4, "Protocol constant ABI drift");
+               AM_VARLIST_COORD_MAX == INT64_C(70368744177664) && AM_PRIM_MAX_EXTENT_Q4 == INT64_C(1000000000), "Protocol constant ABI drift");
 
 /* Zero-code ELF .hidden directives keep internal call-leaf helpers out of .dynsym with 0 stubs. */
 #if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
@@ -244,39 +253,22 @@ static void tree_clear(ShadowTree *t) {
   ios_index_free(&t->lists);
   am_memset(t, 0, sizeof(*t));
 }
-static int64_t tree_caps(const ShadowTree *t) { return U64P(t->ids.cap, t->base ? t->base->ids.cap : 0U); }
 static ShadowNode *node_local(ShadowTree *t, uint32_t id) { uint32_t s = index_get(&t->ids, id); return s ? &t->nodes[s - 1U] : NULL; }
-static const ShadowNode *node_find_c(const ShadowTree *t, uint32_t id) {
-  int64_t sl = am_ios_s_node_find(CU32P(t->nodes), CU32P(t->ids.entries),
-                                  t->base ? CU32P(t->base->nodes) : NULL, t->base ? CU32P(t->base->ids.entries) : NULL, tree_caps(t), id);
-  return sl > 0 ? &t->nodes[sl - 1] : (sl < 0 ? &t->base->nodes[-sl - 1] : NULL);
+/* The committed arrays may grow between passes, so every overlay call mirrors them again. */
+static uint32_t *tree_sync(ShadowTree *t) {
+  t->base_ids = t->base ? t->base->ids : (IosIndex){0};
+  t->base_nodes = t->base ? t->base->nodes : NULL;
+  return U32P(t);
+}
+static const ShadowNode *node_find_c(ShadowTree *t, uint32_t id) {
+  int64_t sl = am_ios_s_node_find(tree_sync(t), id);
+  return sl > 0 ? &t->nodes[sl - 1] : (sl < 0 ? &t->base_nodes[-sl - 1] : NULL);
 }
 static bool tree_reserve(ShadowTree *t, uint64_t count) {
   if (count > UINT32_MAX || !index_reserve(&t->ids, count)) return false;
   if (count <= t->cap) return true;
   ShadowNode *p = grow_pow2(t->nodes, &t->cap, count, 16U, UINT32_MAX, sizeof(*t->nodes));
   return p ? (t->nodes = p, true) : false;
-}
-static ShadowNode *node_append(ShadowTree *t, uint32_t id) {
-  if (!tree_reserve(t, (uint64_t)t->count + 1U)) { t->oom = true; return NULL; }
-  index_put(&t->ids, id, ++t->count); return &t->nodes[t->count - 1U];
-}
-static ShadowNode *node_stage(ShadowTree *t, uint32_t id) {
-  ShadowNode *n = node_local(t, id);
-  if (n) return n->kind == IOS_NODE_EMPTY ? NULL : n;
-  const ShadowNode *old = t->base ? node_find_c(t->base, id) : NULL;
-  if (!old || !(n = node_append(t, id))) return NULL;
-  (void)am_ios_s_node_life(U32P(n), NULL, CU32P(old), 0, 0, AM_IOS_LIFE_COPY);
-  return n;
-}
-static int tree_create(ShadowTree *t, uint32_t id, uint8_t kind, uint32_t op) {
-  if (t->base && node_find_c(t->base, id)) return AM_ERR_INVALID;
-  ShadowNode *n = node_local(t, id);
-  if (n && n->kind != IOS_NODE_EMPTY) return AM_ERR_INVALID;
-  if (!n && !(n = node_append(t, id))) return AM_ERR_OOM;
-  (void)am_ios_s_node_life(U32P(n), NULL, NULL, U64P(id, kind),
-                           U64P(op, (uint32_t)am_prop_i32_default(AM_PROP_SCROLL_CONTENT_H)), AM_IOS_LIFE_INIT);
-  return AM_OK;
 }
 static void tree_erase(ShadowTree *t, ShadowNode *n) {
   if (n->kind == AM_VIEW_TEXT_FIELD) index_remove(&t->fields, n->field_id);
@@ -298,41 +290,6 @@ static void stage_discard(ShadowTree *t) {
   }
   t->count = t->ids.count = t->roots.id = t->present_count = 0;
   t->base = NULL;
-  t->oom = false;
-}
-static bool is_present_root(const ShadowTree *t, uint32_t id) {
-  return am_ios_s_check_present(t->roots.modal, t->present_count, id, AM_IOS_PRES_HAS) != 0;
-}
-static int tree_destroy(ShadowTree *t, uint32_t id) {
-  ShadowNode *n = node_stage(t, id);
-  if (!n || n->parent_id || n->child_count || t->roots.id == id || is_present_root(t, id)) return AM_ERR_INVALID;
-  if (n->owns_children) ios_free(n->children);
-  n->children = NULL; n->owns_children = false; n->kind = IOS_NODE_EMPTY; return AM_OK;
-}
-
-static int64_t tree_walk(const ShadowTree *t, int64_t *meta) { /* meta = {AM_IOS_WALK_*, args ...} */
-  return am_ios_s_tree_walk(CU32P(t->nodes), CU32P(t->ids.entries), t->base ? CU32P(t->base->nodes) : NULL,
-                            t->base ? CU32P(t->base->ids.entries) : NULL, tree_caps(t), meta);
-}
-static uint32_t height(const ShadowTree *t, uint32_t id, uint32_t guard) {
-  const ShadowNode *n = guard <= AM_MAX_TREE_DEPTH ? node_find_c(t, id) : NULL;
-  if (!n) return AM_MAX_TREE_DEPTH + 1U;
-  uint32_t best = 0;
-  for (uint32_t i = 0; i < n->child_count; ++i) { uint32_t h = height(t, n->children[i], guard + 1U); if (h > best) best = h; }
-  return best + 1U;
-}
-static bool subtree_h_grow(ShadowTree *t, uint32_t id, uint16_t min_h) {
-  for (uint32_t k = 0; id && k <= AM_MAX_TREE_DEPTH; ++k, ++min_h) {
-    const ShadowNode *cn = node_find_c(t, id);
-    if (!cn) return true;
-    if (min_h > cn->subtree_h) { ShadowNode *sn = node_stage(t, id); if (!sn) return false; sn->subtree_h = min_h; id = sn->parent_id; }
-    else id = cn->parent_id;
-  }
-  return true;
-}
-static bool stage_pair(ShadowTree *t, uint32_t pid, uint32_t cid, ShadowNode **p, ShadowNode **c) {
-  if (!node_stage(t, pid) || !node_stage(t, cid)) return false;
-  *p = node_local(t, pid); *c = node_local(t, cid); return true;
 }
 static bool children_write(ShadowNode *n, uint32_t count) {
   uint32_t cap = n->child_cap;
@@ -348,124 +305,40 @@ static bool children_write(ShadowNode *n, uint32_t count) {
   n->children = p; n->child_cap = cap; n->owns_children = true; return true;
 }
 
-static int insert_child(ShadowTree *t, uint32_t pid, uint32_t cid, uint32_t at) {
-  int64_t m[6] = {AM_IOS_WALK_INS, pid, cid, at, t->roots.id, is_present_root(t, cid)};
-  int64_t chk = tree_walk(t, m);
-  ShadowNode *p, *c;
-  if (chk < 0 || !stage_pair(t, pid, cid, &p, &c)) return t->oom ? AM_ERR_OOM : AM_ERR_INVALID;
-  if (chk > 0) {
-    uint32_t eh = height(t, cid, 0U);
-    if (eh > AM_MAX_TREE_DEPTH || (uint32_t)m[1] + eh > AM_MAX_TREE_DEPTH) return AM_ERR_INVALID;
-    c->subtree_h = (uint16_t)eh;
+/* Grow the one array that the current step ran out of. */
+static bool tree_grow(ShadowTree *t, int64_t kind) {
+  if (kind == AM_IOS_GROW_NODES) return tree_reserve(t, (uint64_t)t->count + 1U);
+  if (kind == AM_IOS_GROW_KIDS || kind == AM_IOS_GROW_NEW_KID) {
+    ShadowNode *n = &t->nodes[t->at - 1U];
+    return children_write(n, n->child_count + (kind == AM_IOS_GROW_NEW_KID));
   }
-  if (!children_write(p, p->child_count + 1U)) return AM_ERR_OOM;
-  int64_t nc = am_ios_s_children_op(p->children, p->child_count, cid, U64P(at, AM_IOS_CH_INS));
-  if (nc < 0) return AM_ERR_INVALID;
-  p->child_count = (uint32_t)nc; c->parent_id = pid; c->reparented = true; c->frame_role = AM_ROLE_CHILD;
-  return subtree_h_grow(t, pid, (uint16_t)(c->subtree_h + 1U)) ? AM_OK : AM_ERR_OOM;
+  IosIndex *m = kind == AM_IOS_GROW_FIELDS ? &t->fields : &t->lists;
+  return index_reserve(m, (uint64_t)m->count + 1U);
 }
-static int remove_child(ShadowTree *t, uint32_t pid, uint32_t cid) {
-  ShadowNode *p, *c;
-  if (!stage_pair(t, pid, cid, &p, &c) || c->parent_id != pid ||
-      am_ios_s_children_op(p->children, p->child_count, cid, AM_IOS_CH_FIND) == (int64_t)p->child_count)
-    return AM_ERR_INVALID;
-  if (!children_write(p, p->child_count)) return AM_ERR_OOM;
-  int64_t nc = am_ios_s_children_op(p->children, p->child_count, cid, U64P(0U, AM_IOS_CH_RM));
-  if (nc < 0) return AM_ERR_INVALID;
-  p->child_count = (uint32_t)nc; c->parent_id = 0; c->reparented = true; return AM_OK;
-}
-static int move_child(ShadowTree *t, uint32_t pid, uint32_t cid, uint32_t to) {
-  ShadowNode *p = node_stage(t, pid); const ShadowNode *c = node_find_c(t, cid);
-  if (!p || !c || c->parent_id != pid || to >= p->child_count) return AM_ERR_INVALID;
-  int64_t from = am_ios_s_children_op(p->children, p->child_count, cid, AM_IOS_CH_FIND);
-  if (from == (int64_t)p->child_count) return AM_ERR_INVALID;
-  if (from == (int64_t)to) return AM_OK;
-  if (!children_write(p, p->child_count)) return AM_ERR_OOM;
-  return am_ios_s_children_op(p->children, p->child_count, cid, U64P(to, AM_IOS_CH_MV)) == 0 ? AM_OK : AM_ERR_INVALID;
-}
-static int claim_root(ShadowTree *t, uint32_t id, IosNodeRole role) {
-  return (int)am_ios_s_node_op(U32P(node_stage(t, id)), NULL, role, AM_IOS_NODE_ROOT);
+/* Run one Typed Alien-S tree step for arg = op index, node index or count. C only allocates between its phases. */
+static int64_t tree_step(ShadowTree *t, void *op, uint32_t step, uint32_t arg) {
+  uint32_t *tr = tree_sync(t);
+  t->step = step; t->arg = arg;
+  for (int64_t r;;) {
+    if ((r = am_ios_s_tree_walk(tr, U32P(op))) < IOS_STEP_GROW) return r;
+    if (!tree_grow(t, r - IOS_STEP_GROW)) return AM_ERR_OOM;
+  }
 }
 static int parse_present(ShadowTree *t, const AmBpOp *op, PatchHeader *h) {
   int64_t depth = am_ios_s_present(op->payload, op->payload_len, t->roots.modal, U32P(h->entries));
   if (depth < 0) return AM_ERR_INVALID;
-  for (int64_t i = 0; i < depth; ++i)
-    if (claim_root(t, t->roots.modal[i], AM_ROLE_PRES_ROOT)) return AM_ERR_INVALID;
-  t->present_count = (uint8_t)depth;
+  t->present_count = (uint32_t)depth;
   h->presenting = true;
-  return AM_OK;
+  return (int)tree_step(t, NULL, AM_IOS_STEP_MODALS, 0);
 }
-
-static int validate_identity(ShadowTree *t, IosIndex *m, const IosIndex *base, uint32_t key, uint32_t id) {
-  if (!key) return AM_ERR_INVALID;
-  uint32_t old = base ? index_get(base, key) : 0U;
-  if (old == id) return AM_OK;
-  if (index_get(m, key) || (old && node_find_c(t, old))) return AM_ERR_DUP_KEY;
-  if (!index_reserve(m, (uint64_t)m->count + 1U)) return AM_ERR_OOM;
-  index_put(m, key, id); return AM_OK;
-}
-static int64_t projected_y(const ShadowNode *p, int32_t y) { return am_ios_s_node_op(NULL, CU32P(p), y, AM_IOS_NODE_PROJY); }
-static int validate_final(const AmIosHost *host, ShadowTree *t) {
-  if (tree_walk(t, (int64_t[3]){AM_IOS_WALK_ROOT, t->roots.id}) != 0 ||
-      is_present_root(t, t->roots.id)) return AM_ERR_INVALID;
-  for (uint32_t i = 0; i < t->present_count; ++i)
-    if (tree_walk(t, (int64_t[3]){AM_IOS_WALK_ROOT, t->roots.modal[i]}) != 0)
-      return AM_ERR_INVALID;
-  int64_t s_phys = am_lazy_phys_surface_q4(host->display_scale_q4);
-  for (uint32_t i = 0; i < t->count; ++i) {
-    ShadowNode *n = &t->nodes[i]; int rc = AM_OK;
-    if (n->kind == AM_VIEW_NATIVE && (n->child_count || !n->native_kind_len)) return AM_ERR_INVALID;
-    if (n->kind == AM_VIEW_TEXT_FIELD) { if (n->saw_text != n->saw_text_rev) return AM_ERR_INVALID; rc = validate_identity(t, &t->fields, t->base ? &t->base->fields : NULL, n->field_id, n->node_id); }
-    else if (n->kind == AM_VIEW_LAZY_LIST) {
-      if ((rc = validate_identity(t, &t->lists, t->base ? &t->base->lists : NULL, n->list.list_id, n->node_id)) != AM_OK) return rc;
-      if (am_ios_s_validate_lazy(U32P(n), CU32P(t->base ? node_find_c(t->base, n->node_id) : NULL), host->display_scale_q4, s_phys) != 0) return AM_ERR_INVALID;
-      for (uint32_t k = 0; k < n->child_count; ++k) { const ShadowNode *r = node_find_c(t, n->children[k]); if (!r || am_ios_s_node_op(U32P(r), CU32P(n), k, AM_IOS_NODE_LROW) != 0) return AM_ERR_INVALID; }
-    } else if (n->kind == AM_VIEW_SCROLL_VIEW) rc = (int)am_ios_s_node_op(U32P(n), NULL, host->display_scale_q4, AM_IOS_NODE_SCROLL);
-    if (rc != AM_OK) return rc;
-  }
-  return AM_OK;
-}
-static void write_shadow_frame(ShadowNode *n, const AmBpOp *op, uint32_t num) { int32_t xywh[4] = {op->x, op->y, op->w, op->h}; (void)am_ios_s_node_op(U32P(n), CU32P(xywh), num, AM_IOS_NODE_FRAME); }
-static int stage_frame(ShadowTree *cand, AmBpOp *op, PatchHeader *h, uint32_t i) {
-  ShadowNode *n;
-  if (cand->base && !h->may_have_lazy && !(n = node_local(cand, op->node_id))) {
-    uint32_t slot = index_get(&cand->base->ids, op->node_id); if (!slot) return AM_ERR_INVALID;
-    if (cand->base->nodes[slot - 1U].kind != AM_VIEW_SCROLL_VIEW) { op->a = slot; if (h->frame_run == h->count) h->frame_run = i; return AM_OK; }
-    n = node_stage(cand, op->node_id);
-  } else n = node_stage(cand, op->node_id);
-  if (!n || n->kind == IOS_NODE_EMPTY) return AM_ERR_INVALID;
-  write_shadow_frame(n, op, i + 1U);
-  if (h->may_have_lazy) { const ShadowNode *p = node_find_c(cand, n->parent_id); if (p && p->kind == AM_VIEW_LAZY_LIST) (void)node_stage(cand, p->node_id); }
-  return AM_OK;
-}
-static int flush_frame_run(ShadowTree *cand, const AmBpOp *ops, uint32_t first, uint32_t end) {
-  for (uint32_t j = first; j < end; ++j) if (ops[j].a) { ShadowNode *n = node_stage(cand, ops[j].node_id); if (!n) return AM_ERR_OOM; write_shadow_frame(n, &ops[j], j + 1U); }
-  return AM_OK;
-}
-static int pass1_prop(ShadowTree *cand, AmBpOp *decoded) {
-  const AmBpOp op = *decoded; const ShadowNode *v = node_find_c(cand, op.node_id);
-  if (!v) return AM_ERR_INVALID;
-  uint32_t op_pid = (uint32_t)op.op | ((uint32_t)op.prop_id << 16);
-  bool mut = am_ios_s_node_op(U32P((uintptr_t)v), NULL, op_pid, AM_IOS_NODE_P1MUT) != 0;
-  ShadowNode *n = mut ? node_stage(cand, op.node_id) : NULL;
-  if (mut && !n) return AM_ERR_OOM;
-  uint32_t def_sch = (op.op == AM_BP_UNSET_PROP && op.prop_id == AM_PROP_SCROLL_CONTENT_H) ? (uint32_t)am_prop_i32_default(op.prop_id) : 0U;
-  int64_t r = am_ios_s_pass1_prop(mut ? U32P(n) : U32P((uintptr_t)v), op.op == AM_BP_SET_PROP_STR ? op.str : NULL,
-                                  op.op == AM_BP_SET_PROP_STR ? (int64_t)op.str_len : 0, U64P(op_pid, def_sch), op.i32);
-  if (r < 0) return (int)r;
-  if (r > 0) { decoded->a = (uint32_t)(n - cand->nodes) + 1U; if (op.op == AM_BP_SET_PROP_STR) n->text = op.str; }
-  return AM_OK;
-}
-static int pass1_scroll(const AmIosHost *host, ShadowTree *cand, const AmBpOp *op, bool reset, uint64_t *next_bind) {
-  ShadowNode *n = node_stage(cand, op->node_id);
-  if (!n) return cand->oom ? AM_ERR_OOM : AM_ERR_INVALID;
+static int pass1_scroll(const AmIosHost *host, ShadowNode *n, const AmBpOp *op, bool reset, uint64_t *next_bind) {
   bool has_cb = op->op == AM_BP_BIND_EVENT ? (host->ops.bind_event != NULL)
               : (op->op == AM_BP_LIST_WINDOW ? (host->ops.list_window != NULL) : (host->ops.scroll_to != NULL));
   bool ok = op->op == AM_BP_BIND_EVENT ? am_profile_event_bindable(host->profile, n->kind, op->a) : true;
   int64_t lb = (op->op == AM_BP_LIST_WINDOW && n->kind == AM_VIEW_LAZY_LIST)
                    ? am_lazy_logical_base_q4(op->origin, (int64_t)(op->end - op->first) * op->item_h, op->content_h, host->display_scale_q4) : 0;
   int64_t nb[2] = {(int64_t)*next_bind, lb};
-  int64_t fl = (int64_t)op->op | ((int64_t)(reset ? 1 : 0) << 8) | ((int64_t)(has_cb ? 1 : 0) << 9) | ((int64_t)(ok ? 1 : 0) << 10);
+  int64_t fl = op->op | reset << 8 | has_cb << 9 | ok << 10;
   int rc = (int)am_ios_s_pass1_scroll(U32P(n), CU32P(op), nb, fl);
   *next_bind = (uint64_t)nb[0];
   return rc;
@@ -475,7 +348,7 @@ static int pass1(AmIosHost *host, const uint8_t *buf, size_t len, PatchHeader *h
   int rc = am_ambp_parse_header(buf, len, &h->flags, &h->epoch, &h->seq, &h->count);
   if (rc != AM_OK) return rc;
   bool reset = (h->flags & AMBP_FLAG_FULL_RESET) != 0U;
-  int64_t ha = (int64_t)((uint64_t)(reset ? 1U : 0U) | ((uint64_t)(host->needs_full_reset ? 1U : 0U) << 1) | ((uint64_t)h->epoch << 8));
+  int64_t ha = reset | host->needs_full_reset << 1 | (int64_t)h->epoch << 8;
   if (am_ios_s_validate_misc(NULL, 0, ha, U64P(host->committed_view_epoch, h->seq), host->committed_frame_seq, AM_IOS_MISC_PHDR) != 0)
     return AM_ERR_INVALID;
   if (h->count > AM_MAX_PATCH_OPS) return AM_ERR_OOM;
@@ -490,93 +363,93 @@ static int pass1(AmIosHost *host, const uint8_t *buf, size_t len, PatchHeader *h
     cand->roots = host->live.roots;
     cand->present_count = host->live.present_count;
   }
-  h->frame_run = h->count; h->may_have_lazy = cand->base && cand->base->lists.count;
+  h->may_have_lazy = cand->base && cand->base->lists.count;
   uint64_t next_bind = host->next_bind_incarnation; size_t pos = AM_AMBP_HDR_SIZE;
-  for (uint32_t i = 0; i < h->count && rc == AM_OK; ++i) {
-    AmBpOp *decoded = &host->decoded_ops[i];
-    if ((rc = am_ambp_next_op_profile(host->profile, buf, len, &pos, decoded)) != AM_OK) break;
-    const AmBpOp op = *decoded;
-    if (op.op != AM_BP_SET_FRAME && h->frame_run != h->count) {
-      if ((rc = flush_frame_run(cand, host->decoded_ops, h->frame_run, i)) != AM_OK) break;
-      h->frame_run = h->count;
-    }
-    switch (op.op) {
-    case AM_BP_CREATE: h->may_have_lazy |= op.a == AM_VIEW_LAZY_LIST; rc = tree_create(cand, op.node_id, (uint8_t)op.a, i + 1U); break;
-    case AM_BP_SET_ROOT:
-      if (op.node_id) rc = claim_root(cand, op.node_id, AM_ROLE_MAIN_ROOT);
-      cand->roots.id = op.node_id;
-      break;
-    case AM_BP_PRESENT_STACK:
-      rc = op.a && !host->ops.present_stack ? AM_IOS_ERR_UNSUPPORTED : parse_present(cand, decoded, h);
-      break;
-    case AM_BP_REMOVE_CHILD: rc = remove_child(cand, op.a, op.b); break;
-    case AM_BP_DESTROY: rc = tree_destroy(cand, op.node_id); break;
-    case AM_BP_MOVE_CHILD: rc = move_child(cand, op.a, op.b, op.c); break;
-    case AM_BP_INSERT_CHILD: rc = insert_child(cand, op.a, op.b, op.c); break;
-    case AM_BP_SET_PROP_I32: case AM_BP_SET_PROP_STR: case AM_BP_UNSET_PROP: rc = pass1_prop(cand, decoded); break;
-    case AM_BP_SET_FRAME: rc = stage_frame(cand, decoded, h, i); break;
-    case AM_BP_BIND_EVENT: case AM_BP_LIST_WINDOW: case AM_BP_SCROLL_TO: case AM_BP_SCROLL_RESTORE:
-      rc = pass1_scroll(host, cand, decoded, reset, &next_bind); break;
-    default: rc = AM_ERR_INVALID; break;
+  cand->end = 0; cand->run = UINT32_MAX;
+  /* Decode only a little ahead of the tree ops, so a rejected patch costs no more than that: the first op of a batch may
+   * have any size, and the others must end within IOS_DECODE_AHEAD bytes of its start. */
+  for (uint32_t i = 0; rc == AM_OK && i < h->count;) {
+    size_t near_end = pos + IOS_DECODE_AHEAD < len ? pos + IOS_DECODE_AHEAD : len;
+    int bad = AM_OK;
+    for (size_t end = len; cand->end < h->count; end = near_end, ++cand->end)
+      if ((bad = am_ambp_next_op_profile(host->profile, buf, end, &pos, &host->decoded_ops[cand->end])) != AM_OK) break;
+    if (cand->end == i) rc = bad; /* else the ops before it come first, and the next batch decodes it against the whole patch */
+    while (rc == AM_OK && i < cand->end) {
+      int64_t r = tree_step(cand, host->decoded_ops, AM_IOS_STEP_OPS | (h->may_have_lazy ? AM_IOS_STEP_LAZY : 0U), i);
+      h->may_have_lazy = (cand->step & AM_IOS_STEP_LAZY) != 0U;
+      const AmBpOp *op = &host->decoded_ops[cand->arg];
+      i = r > 0 ? cand->arg + 1U : cand->end;
+      if (r <= 0) rc = (int)r;
+      else if (op->op == AM_BP_PRESENT_STACK)
+        rc = op->a && !host->ops.present_stack ? AM_IOS_ERR_UNSUPPORTED : parse_present(cand, op, h);
+      else if (op->op == AM_BP_DESTROY) {
+        ShadowNode *d = &cand->nodes[r - 1];
+        if (d->owns_children) ios_free(d->children);
+        d->children = NULL; d->owns_children = false; d->kind = IOS_NODE_EMPTY;
+      } else rc = pass1_scroll(host, &cand->nodes[r - 1], op, reset, &next_bind);
     }
   }
-  if (cand->oom) return AM_ERR_OOM;
+  h->frame_run = cand->run; /* the frames from here to the last op land at publish */
   if (rc == AM_OK && pos != len) rc = AM_ERR_INVALID;
   h->next_bind = next_bind;
-  return rc == AM_OK ? validate_final(host, cand) : rc;
+  int64_t lim[2] = {host->display_scale_q4, am_lazy_phys_surface_q4(host->display_scale_q4)};
+  return rc == AM_OK ? (int)tree_step(cand, lim, AM_IOS_STEP_FINAL, 0) : rc;
 }
 
 static int callback_result(AmIosHost *h, int rc) { return (h->deferred_destroy || rc != AM_OK) ? AM_IOS_ERR_HOST_APPLY : AM_OK; }
-static int project_frame(AmIosHost *host, const ShadowNode *n, const ShadowNode *parent) {
-  return callback_result(host, host->ops.set_frame(host->ops_ctx, n->node_id, n->x, (int32_t)projected_y(parent, n->y), n->w, n->h));
+static int send_frame(AmIosHost *host, const ShadowNode *n, int64_t y) {
+  return callback_result(host, host->ops.set_frame(host->ops_ctx, n->node_id, n->x, (int32_t)y, n->w, n->h));
 }
-static int pass2_deferred(AmIosHost *host, const ShadowTree *cand, bool may_have_lazy) {
+static int pass2_deferred(AmIosHost *host, ShadowTree *cand, bool may_have_lazy) {
   int rc = AM_OK;
-  for (uint32_t i = 0; i < cand->count && rc == AM_OK; ++i) {
-    const ShadowNode *n = &cand->nodes[i];
-    if (n->kind == IOS_NODE_EMPTY) continue;
-    const ShadowNode *parent = may_have_lazy ? node_find_c(cand, n->parent_id) : NULL;
-    const ShadowNode *old = (may_have_lazy && !n->last_frame && cand->base) ? node_find_c(cand->base, n->node_id) : NULL;
-    const ShadowNode *op = old ? node_find_c(cand->base, old->parent_id) : NULL;
-    int64_t dm = am_ios_s_node_op(U32P((uintptr_t)n), CU32P(parent), (may_have_lazy ? 1 : 0) | ((op && op->kind == AM_VIEW_LAZY_LIST) ? 2 : 0), AM_IOS_NODE_P2DEF);
+  uint32_t step = AM_IOS_STEP_PLAN | (may_have_lazy ? AM_IOS_STEP_LAZY : 0U);
+  for (int64_t dm, i = 0; rc == AM_OK && (dm = tree_step(cand, NULL, step, (uint32_t)i)) != 0; i = (int64_t)cand->arg + 1) {
+    const ShadowNode *n = &cand->nodes[cand->arg];
     if (dm & 1) {
       rc = callback_result(host, host->ops.set_prop_str(host->ops_ctx, n->node_id, AM_PROP_TEXT, n->text, n->text_len));
       if (rc == AM_OK) rc = callback_result(host, host->ops.set_prop_i32(host->ops_ctx, n->node_id, AM_PROP_TEXT_REV, am_u32_to_i32(n->committed_text_rev)));
     }
     if (rc == AM_OK && (dm & 2)) {
       rc = callback_result(host, host->ops.list_window(host->ops_ctx, n->node_id, &n->list));
-      for (uint32_t c = 0; c < n->child_count && rc == AM_OK; ++c) rc = project_frame(host, node_find_c(cand, n->children[c]), n);
+      for (uint32_t c = 0; c < n->child_count && rc == AM_OK; ++c) {
+        const ShadowNode *row = node_find_c(cand, n->children[c]);
+        rc = send_frame(host, row, am_ios_s_node_op(NULL, CU32P(n), row->y, AM_IOS_NODE_PROJY));
+      }
     }
     if (rc == AM_OK && (dm & 4)) rc = callback_result(host, host->ops.scroll_to(host->ops_ctx, n->node_id, n->scroll_target_y_q4, n->scroll_jump_seq, n->list.bind_incarnation, n->scroll_restore));
-    if (rc == AM_OK && (dm & 24)) rc = project_frame(host, n, (dm & 8) ? parent : NULL);
+    if (rc == AM_OK && (dm & 24)) rc = send_frame(host, n, dm >> 32);
   }
   return rc;
 }
-static int pass2_op(AmIosHost *host, const PatchHeader *h, const ShadowTree *cand, uint32_t i) {
-  const AmBpOp op = host->decoded_ops[i]; void *ctx = host->ops_ctx;
-  switch (op.op) {
-  case AM_BP_CREATE: return host->ops.create_view(ctx, op.node_id, (AmViewKind)op.a);
-  case AM_BP_SET_ROOT: return host->ops.set_root(ctx, op.node_id);
-  case AM_BP_REMOVE_CHILD: return host->ops.remove_child(ctx, op.a, op.b);
-  case AM_BP_DESTROY: return host->ops.destroy_view(ctx, op.node_id);
-  case AM_BP_MOVE_CHILD: return host->ops.move_child(ctx, op.a, op.b, op.c);
-  case AM_BP_INSERT_CHILD: return host->ops.insert_child(ctx, op.a, op.b, op.c);
-  case AM_BP_UNSET_PROP: return host->ops.unset_prop(ctx, op.node_id, op.prop_id);
-  case AM_BP_SET_FRAME: return host->ops.set_frame(ctx, op.node_id, op.x, op.y, op.w, op.h);
+static int pass2_op(AmIosHost *host, const PatchHeader *h, ShadowTree *cand, uint32_t i) {
+  const AmBpOp *op = &host->decoded_ops[i]; void *ctx = host->ops_ctx;
+  switch (op->op) {
+  case AM_BP_CREATE: return host->ops.create_view(ctx, op->node_id, (AmViewKind)op->a);
+  case AM_BP_SET_ROOT: return host->ops.set_root(ctx, op->node_id);
+  case AM_BP_REMOVE_CHILD: return host->ops.remove_child(ctx, op->a, op->b);
+  case AM_BP_DESTROY: return host->ops.destroy_view(ctx, op->node_id);
+  case AM_BP_MOVE_CHILD: return host->ops.move_child(ctx, op->a, op->b, op->c);
+  case AM_BP_INSERT_CHILD: return host->ops.insert_child(ctx, op->a, op->b, op->c);
+  case AM_BP_UNSET_PROP: return host->ops.unset_prop(ctx, op->node_id, op->prop_id);
+  case AM_BP_SET_FRAME: return host->ops.set_frame(ctx, op->node_id, op->x, op->y, op->w, op->h);
   case AM_BP_PRESENT_STACK: case AM_BP_LIST_WINDOW: case AM_BP_SCROLL_TO: case AM_BP_SCROLL_RESTORE: return AM_OK;
   case AM_BP_SET_PROP_I32: case AM_BP_SET_PROP_STR:
-    if (op.a && cand->nodes[op.a - 1U].kind == AM_VIEW_TEXT_FIELD && i + 1U > cand->nodes[op.a - 1U].last_create) return AM_OK;
-    return op.op == AM_BP_SET_PROP_I32 ? host->ops.set_prop_i32(ctx, op.node_id, op.prop_id, op.i32) : host->ops.set_prop_str(ctx, op.node_id, op.prop_id, op.str, (uint16_t)op.str_len);
+    if (op->a && cand->nodes[op->a - 1U].kind == AM_VIEW_TEXT_FIELD && i + 1U > cand->nodes[op->a - 1U].last_create) return AM_OK;
+    return op->op == AM_BP_SET_PROP_I32 ? host->ops.set_prop_i32(ctx, op->node_id, op->prop_id, op->i32) : host->ops.set_prop_str(ctx, op->node_id, op->prop_id, op->str, (uint16_t)op->str_len);
   case AM_BP_BIND_EVENT: {
-    const ShadowNode *n = op.a == AM_EV_SCROLL ? node_find_c(cand, op.node_id) : NULL;
-    if (n && i + 1U < n->last_create) n = NULL;
-    if (!host->ops.bind_event) return host->ops.bind_tap(ctx, op.node_id, op.b, h->epoch);
-    return host->ops.bind_event(ctx, op.node_id, (uint8_t)op.a, op.b, h->epoch, n ? n->list.bind_incarnation : 0U, n && n->kind == AM_VIEW_LAZY_LIST ? n->list.scroll_gen : 0U, n && n->kind == AM_VIEW_LAZY_LIST ? n->list.jump_seq : (n ? n->scroll_jump_seq : 0U));
+    const ShadowNode *n = op->a == AM_EV_SCROLL ? node_find_c(cand, op->node_id) : NULL;
+    uint64_t inc = 0U; uint32_t gen = 0U, jump = 0U;
+    if (!host->ops.bind_event) return host->ops.bind_tap(ctx, op->node_id, op->b, h->epoch);
+    if (n && i + 1U >= n->last_create) {
+      bool lazy = n->kind == AM_VIEW_LAZY_LIST;
+      inc = n->list.bind_incarnation; gen = lazy ? n->list.scroll_gen : 0U; jump = lazy ? n->list.jump_seq : n->scroll_jump_seq;
+    }
+    return host->ops.bind_event(ctx, op->node_id, (uint8_t)op->a, op->b, h->epoch, inc, gen, jump);
   }
   default: return AM_ERR_INVALID;
   }
 }
-static int pass2(AmIosHost *host, const PatchHeader *h, const ShadowTree *cand) {
+static int pass2(AmIosHost *host, const PatchHeader *h, ShadowTree *cand) {
   int rc = AM_OK; bool prev = host->full_reset_in_progress;
   if (h->flags & AMBP_FLAG_FULL_RESET) {
     host->full_reset_in_progress = true;
@@ -585,7 +458,7 @@ static int pass2(AmIosHost *host, const PatchHeader *h, const ShadowTree *cand) 
   for (uint32_t i = 0; i < h->count && rc == AM_OK; ++i) rc = callback_result(host, pass2_op(host, h, cand, i));
   if (rc == AM_OK) rc = pass2_deferred(host, cand, h->may_have_lazy);
   if (rc == AM_OK && h->presenting && host->ops.present_stack)
-    rc = callback_result(host, host->ops.present_stack(host->ops_ctx, h->entries, cand->present_count, h->epoch));
+    rc = callback_result(host, host->ops.present_stack(host->ops_ctx, h->entries, (uint8_t)cand->present_count, h->epoch));
   host->full_reset_in_progress = prev; return rc == AM_OK ? AM_OK : AM_IOS_ERR_HOST_APPLY;
 }
 static int measure_once(AmIosHost *host, const AmMeasureEnvelope *m, AmPatchEnvelope *patch, AmMeasureEnvelope *next) {
@@ -642,8 +515,8 @@ int am_ios_host_load_bytecode(AmIosHost *h, const uint8_t *b, size_t n) { int rc
 #endif
 int am_ios_host_register_aot(AmIosHost *h, const AmAotVTable *v) { int rc = host_ready_guard(h, v != NULL); return rc != AM_OK ? rc : am_app_register_aot(h->app, v); }
 
-static bool stage_reserve_publish(ShadowTree *live, const ShadowTree *stage) {
-  int64_t cnt = tree_walk(stage, (int64_t[3]){AM_IOS_WALK_PUBCNT, live->count, stage->count});
+static bool stage_reserve_publish(ShadowTree *live, ShadowTree *stage) {
+  int64_t cnt = tree_step(stage, NULL, AM_IOS_STEP_PUBCNT, live->count);
   return cnt >= 0 && tree_reserve(live, (uint64_t)cnt) &&
          index_reserve(&live->fields, (uint64_t)live->fields.count + stage->fields.count) &&
          index_reserve(&live->lists, (uint64_t)live->lists.count + stage->lists.count);
@@ -690,8 +563,8 @@ static int apply_patch_locked(AmIosHost *h, const AmPatchEnvelope *e, bool *need
     return rc;
   }
   pending_retire(h, cand->nodes, cand->count, AM_IOS_PEND_JUMPS);
-  for (uint32_t i = ph.frame_run; i < ph.count; ++i)
-    if (h->decoded_ops[i].a) write_shadow_frame(&h->live.nodes[h->decoded_ops[i].a - 1U], &h->decoded_ops[i], i + 1U);
+  h->live.end = ph.count;
+  if (ph.frame_run < ph.count) (void)tree_step(&h->live, h->decoded_ops, AM_IOS_STEP_LAND, ph.frame_run);
   stage_publish(&h->live, cand);
   h->committed_view_epoch = ph.epoch; h->committed_frame_seq = ph.seq; h->needs_full_reset = false;
   return AM_OK;
