@@ -39,7 +39,8 @@
   ;; One compiled keyword. Node ids index the CSchema table; -1 marks an absent subschema. KNum ops: 0 minimum,
   ;; 1 maximum, 2 exclusiveMinimum, 3 exclusiveMaximum; KLen: 0 minLength, 1 maxLength; KCount: 0 minItems,
   ;; 1 maxItems, 2 minProperties, 3 maxProperties. KMult keeps multipleOf as an exact decimal mant * 10^ex. KEnum
-  ;; keeps canonical keys (more than 8 values) and the set of its string values. KObj
+  ;; keeps canonical keys (more than 8 values) and the set of its string values. KDepReq keeps the keyword it came
+  ;; from (dependentRequired or dependencies) for error paths. KObj
   ;; carries the declared property names sorted, so validation can walk them without sorting the instance keys.
   ;; KObjReq is a KObj without patternProperties followed by a KRequired whose names are all declared, fused for the
   ;; fast validator: reqm holds one byte per declared name (1 when required).
@@ -60,7 +61,7 @@
     (KObjReq (props (map str i64)) (names (vec str)) (pats (vec PatProp)) (addl i64) (reqm str) (req (vec str)))
     (KRequired (names (vec str)))
     (KPropNames (id i64))
-    (KDepReq (keys (vec str)) (reqs (vec (vec str))))
+    (KDepReq (keys (vec str)) (reqs (vec (vec str))) (kw str))
     (KDepSch (keys (vec str)) (ids (vec i64)))
     (KAll (ids (vec i64)))
     (KAny (ids (vec i64)))
@@ -795,7 +796,7 @@
   (def- deps-loop ((cx Cx) (a Acc) (kw str) (mm (map str jp/JVal)) (ks (list str)) (arr? bool) (sch? bool)
                    (rk (list str)) (rv (list (vec str))) (sk (list str)) (sv (list i64))) -> (res/Result Acc str)
     (if (null ks)
-      (let ((a1 (if (null rk) a (add a 4 (KDepReq (apply vec (reverse rk)) (apply vec (reverse rv)))))))
+      (let ((a1 (if (null rk) a (add a 4 (KDepReq (apply vec (reverse rk)) (apply vec (reverse rv)) kw)))))
         (res/Ok (if (null sk) a1 (add a1 4 (KDepSch (apply vec (reverse sk)) (apply vec (reverse sv)))))))
       (let* ((k (car ks))
              (v (get mm k)))

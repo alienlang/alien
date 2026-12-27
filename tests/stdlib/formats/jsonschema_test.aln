@@ -125,7 +125,7 @@
 
 ;; Asserts the first error of validating inst has the given instance path, schema path and keyword.
 (def- sc-err ((label str) (schema str) (inst str) (ipath str) (spath str) (kw str) (tl Tally)) -> Tally
-  (match (js/js-compile-opts (pj schema) (opts 2020 nil))
+  (match (js/js-compile-opts (pj schema) (opts 0 nil))
     ((res/Err e) (ck (cat label " (compile Err " e ")") nil tl))
     ((res/Ok s)
      (let ((got (vsum (js/js-validate s (pj inst)))))
@@ -350,6 +350,9 @@
     (sc-err "err required" "{'required': ['id']}" "{}" "" "/required" "required")
     (sc-err "err escaped path" "{'properties': {'a/b': {'properties': {'c~d': {'minimum': 1}}}}}" "{'a/b': {'c~d': 0}}" "/a~1b/c~0d" "/properties/a~1b/properties/c~0d/minimum" "minimum")
     (sc-err "err index path" "{'items': {'type': 'string'}}" "['a', 2]" "/1" "/items/type" "type")
+    (sc-err "err dependentRequired" "{'dependentRequired': {'a': ['b']}}" "{'a': 1}" "" "/dependentRequired" "dependentRequired")
+    (sc-err "err dependencies 2020" "{'dependencies': {'a': ['b']}}" "{'a': 1}" "" "/dependencies" "dependencies")
+    (sc-err "err dependencies draft7" "{'$schema': 'http://json-schema.org/draft-07/schema#', 'items': {'dependencies': {'a': ['b', 'c'], 'd': {}}}}" "[{'a': 1, 'b': 1}]" "/0" "/items/dependencies" "dependencies")
     (sc-err "err additional" "{'additionalProperties': false}" "{'z': 1}" "/z" "/additionalProperties" "additionalProperties")
     (sc-err "err via ref" "{'$defs': {'p': {'maxLength': 1}}, 'properties': {'s': {'$ref': '#/$defs/p'}}}" "{'s': 'ab'}" "/s" "/$defs/p/maxLength" "maxLength")
     (sc-err "err self cycle" "{'$ref': '#'}" "1" "" "/$ref" "$ref")
@@ -821,7 +824,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; SHA-256 of every pinned result; identical on -O1, -O2, GC64K and AArch64.
-(def- expected-digest () -> str "a776e1e4ccc57c8a5af3d72806c2c621ad127aee295e52581da234491232160b")
+(def- expected-digest () -> str "11ec900c294b483c4e1080053ecde52a134bac61902fdefbe719df0dac109eff")
 
 ;; Joins failure labels.
 (def- join-fails ((xs (list str))) -> str
