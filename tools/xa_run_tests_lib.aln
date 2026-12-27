@@ -362,7 +362,10 @@
       "tests/compiler/driver/frontend_strict_refine_bigo_test.aln"
       "lib/devtools_mods/diag_json.aln" "lib/devtools_mods/proc_group.aln" "lib/devtools_mods/image_qa.aln"
       "tests/test_diag_json.aln" "tests/test_proc_group.aln" "tests/test_image_qa.aln"
-      "lib/game/replay.aln" "tests/game/replay_test.aln"))
+      "lib/game/replay.aln" "tests/game/replay_test.aln"
+      "tests/db_mobile/host/jni_leaf_unit_driver.aln"
+      "tests/db_mobile/host/packaged_consumer_jni_mocks.aln"
+      "tests/db_mobile/host/packaged_consumer_jni_driver.aln"))
 
   ;; Formatter manifest for test sources in the runner's original order; every entry is a path string passed to alien-fmt.
   (def xrt-fmt-check-test-files () -> (list str)
