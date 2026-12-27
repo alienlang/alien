@@ -44,6 +44,10 @@
     `(let ((ca# ,a))
        (fx+ ca# (fxand (fxshr ca# 60) 3329))))
 
+  ;; floor(y / q) for 0 <= y < 2^28 without a division: with M = ceil(2^40 / q) = 330282857 and M q - 2^40 = 3177, the
+  ;; error y 3177 / (q 2^40) is below 1 / q, so it never reaches the next integer.
+  (defmacro div-q (y) `(fxshr (fx* ,y 330282857) 40))
+
   ;; Montgomery reduction as a callable function (tests and external users).
   (def montgomery-reduce ((a i64)) -> i64
     (mont-red a))
@@ -313,12 +317,16 @@
   (def freeze-at ((v !i64-vec) (o i64) (n i64)) -> !i64-vec
     (freeze-loop v o (fx+ o n)))
 
-  ;; @opt-hot dst[o+i] += src[so+i] for i in i..n (PolyAdd, no reduction).
+  ;; dst[o+i] += src[so+i] for i in 0..n (PolyAdd, no reduction).
   (def add-at ((dst !i64-vec) (o i64) (src i64-vec) (so i64) (n i64)) -> !i64-vec
-    (if (fx<= n 0)
+    (add-loop dst o (fx+ o n) src so))
+
+  ;; @opt-hot Inner loop of add-at. The explicit end, here and below, shows the constant-time checker that the index is public.
+  (def- add-loop ((dst !i64-vec) (o i64) (end i64) (src i64-vec) (so i64)) -> !i64-vec
+    (if (fx>= o end)
       dst
       (let ((dv (fx+ (i64-vec-ref dst o) 0)))
-        (add-at (put dst o (fx+ dv (i64-vec-ref src so))) (fx+ o 1) src (fx+ so 1) (fx- n 1)))))
+        (add-loop (put dst o (fx+ dv (i64-vec-ref src so))) (fx+ o 1) end src (fx+ so 1)))))
 
   ;; @opt-hot dst[o+i] -= src[so+i] for n coefficients (PolySub, no reduction).
   (def sub-at ((dst !i64-vec) (o i64) (src i64-vec) (so i64) (n i64)) -> !i64-vec
@@ -327,33 +335,40 @@
       (let ((dv (fx+ (i64-vec-ref dst o) 0)))
         (sub-at (put dst o (fx- dv (i64-vec-ref src so))) (fx+ o 1) src (fx+ so 1) (fx- n 1)))))
 
-  ;; @opt-hot Fused tomont + add + freeze in one pass over dst[o..o+n) (used by K-PKE.KeyGen).
+  ;; Fused tomont + add + freeze in one pass over dst[o..o+n) (used by K-PKE.KeyGen).
   (def tomont-add-freeze-at ((dst !i64-vec) (o i64) (src i64-vec) (so i64) (n i64)) -> !i64-vec
-    (if (fx<= n 0)
-      dst
-      (let ((x (fx+ (mont-red (fx* 1353 (i64-vec-ref dst o))) (i64-vec-ref src so))))
-        (tomont-add-freeze-at (put dst o (cadd-q (barrett-red x))) (fx+ o 1) src (fx+ so 1) (fx- n 1)))))
+    (taf-loop dst o (fx+ o n) src so))
 
-  ;; @opt-hot Inner loop of add-freeze-compress-at with precomputed mask = (1 << d) - 1 (6 register args).
+  ;; @opt-hot Inner loop of tomont-add-freeze-at: 2^16 x + y mod q for |x|, |y| < 2^15. 2^16 = 2285 mod q, and the multiple
+  ;; 22502 q = 74909158 makes the sum positive, at most 149816806 < 2^28.
+  (def- taf-loop ((dst !i64-vec) (o i64) (end i64) (src i64-vec) (so i64)) -> !i64-vec
+    (if (fx>= o end)
+      dst
+      (let ((x (fx+ (fx* 2285 (i64-vec-ref dst o)) (fx+ (i64-vec-ref src so) 74909158))))
+        (taf-loop (put dst o (fx- x (fx* 3329 (div-q x)))) (fx+ o 1) end src (fx+ so 1)))))
+
+  ;; @opt-hot Inner loop of add-freeze-compress-at with precomputed mask = (1 << d) - 1. Compress_d repeats with period q
+  ;; mod 2^d, so the sum x of two terms below 2^14 needs no reduction: 10 q = 33290 makes it positive, and for d <= 11
+  ;; (x + 33290) 2^d + 1664 stays below 2^28.
   (def- afc-loop ((dst !i64-vec) (o i64) (end i64) (src i64-vec) (so i64) (d i64) (mask i64)) -> !i64-vec
     (if (fx>= o end)
       dst
       (let* ((dv (fx+ (i64-vec-ref dst o) 0))
-             (x (cadd-q (barrett-red (fx+ dv (i64-vec-ref src so)))))
-             (c (fxand (fxshr (fx* (fx+ (fxshl x d) 1664) 330282857) 40) mask)))
+             (x (fx+ 33290 (fx+ dv (i64-vec-ref src so))))
+             (c (fxand (div-q (fx+ (fxshl x d) 1664)) mask)))
         (afc-loop (put dst o c) (fx+ o 1) end src (fx+ so 1) d mask))))
 
   ;; Fused add + freeze + compress_d in one pass over dst[o..o+n) (used by K-PKE.Encrypt).
   (def add-freeze-compress-at ((dst !i64-vec) (o i64) (src i64-vec) (so i64) (n i64) (d i64)) -> !i64-vec
     (afc-loop dst o (fx+ o n) src so d (fx- (fxshl 1 d) 1)))
 
-  ;; @opt-hot Inner loop of sub-freeze-compress-at with precomputed mask = (1 << d) - 1.
+  ;; @opt-hot Inner loop of sub-freeze-compress-at with precomputed mask = (1 << d) - 1, without a reduction as in afc-loop.
   (def- sfc-loop ((dst !i64-vec) (o i64) (end i64) (src i64-vec) (so i64) (d i64) (mask i64)) -> !i64-vec
     (if (fx>= o end)
       dst
       (let* ((dv (fx+ (i64-vec-ref dst o) 0))
-             (x (cadd-q (barrett-red (fx- dv (i64-vec-ref src so)))))
-             (c (fxand (fxshr (fx* (fx+ (fxshl x d) 1664) 330282857) 40) mask)))
+             (x (fx+ 33290 (fx- dv (i64-vec-ref src so))))
+             (c (fxand (div-q (fx+ (fxshl x d) 1664)) mask)))
         (sfc-loop (put dst o c) (fx+ o 1) end src (fx+ so 1) d mask))))
 
   ;; Fused sub + freeze + compress_1 in one pass over dst[o..o+n) (used by K-PKE.Decrypt).
