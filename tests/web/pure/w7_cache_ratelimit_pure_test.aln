@@ -378,6 +378,21 @@
          (chk "strip-bad-lead0" (null (rlc/rate-peer-strip-port "1.2.3.4:080")))
          (chk "strip-bad-empty" (null (rlc/rate-peer-strip-port "")))
          (chk "strip-bad-unbracketed-v6-port" (null bad-unbracketed))
+         (chk "strip-one-colon" (and (null (rlc/rate-peer-strip-port ":80")) (null (rlc/rate-peer-strip-port "1.2.3.4:"))
+           (null (rlc/rate-peer-strip-port "1.2.3:80")) (null (rlc/rate-peer-strip-port "1.2.3.4:65536")) (equal (rlc/rate-peer-strip-port "1.2.3.4:65535") "1.2.3.4")))
+         (chk "strip-bracket-malformed" (and (null (rlc/rate-peer-strip-port "[1.2.3.4]:80")) (null (rlc/rate-peer-strip-port "[::1]x"))
+           (null (rlc/rate-peer-strip-port "[::1]:")) (null (rlc/rate-peer-strip-port "[]:80")) (null (rlc/rate-peer-strip-port "[::1"))))
+         (chk "trusted-client-needs-valid-client"
+              (match (rlc/rate-key-derive kplan (rlc/make-ratesubject "" "" nil "10.0.0.1:1" "bogus" t) pid)
+                ((res/Ok k) (equal (rlc/ratekey-id k) "a:")) (_ nil)))
+         (chk "key-encoding-framed" (equal (rlc/rate-key-encode (match k-trusted ((res/Ok k) k) ((res/Err _) (error "k"))))
+           "1:n0:15:n4:192.0.2.7/323:api"))
+         (chk "refusal-headers" (and
+           (equal (wt/webresp-headers (rlc/rate-limit-429 (rlc/make-gcradecision nil 0 10 0 7 0)))
+             (list (cons "ratelimit-reset" "7") (cons "ratelimit-remaining" "0") (cons "ratelimit-limit" "10") (cons "cache-control" "no-store")
+               (cons "retry-after" "1") (cons "content-type" "text/plain; charset=utf-8")))
+           (equal (wt/webresp-headers (rlc/rate-limit-503))
+             (list (cons "cache-control" "no-store") (cons "retry-after" "1") (cons "content-type" "text/plain; charset=utf-8")))))
          (chk "empty-peer-ignores-trusted"
               (match k-empty-peer ((res/Ok k) (match (rlc/ratekey-cls k) ((rlc/KeyAnonymous) t) (_ nil))) (_ nil)))
          (chk "mapped-v6-unwrapped"

@@ -5,6 +5,7 @@
 (import web.http_cond :as hc)
 (import web.conditional :as cnd)
 (import web.compress_core :as cc)
+(import web.cache_http :as ch)
 
 ;; Give each failure a byte-level or semantic assertion label.
 (def- chk ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " label))))
@@ -64,7 +65,93 @@
            (match (hc/if-list-parse (list (b/repeat-pattern "\"x\"," 256))) ((hc/IfTags xs) (fx= (len xs) 64)) (_ nil))
            (malformed-p (list (b/repeat-pattern "\"x\"," 260)))))
          (chk "strong digest and unsigned XXH64 goldens" (and (equal (cnd/etag-strong "abc") "\"ba7816bf8f01cfea414140de5dae2223\"")
-           (equal (cnd/etag-weak-fast "") "W/\"ef46db3751d8e999\""))))))
+           (equal (cnd/etag-weak-fast "") "W/\"ef46db3751d8e999\"")
+           (equal (cnd/etag-weak-fast "v26") "W/\"034240c2036c42f6\""))))))
+
+;; An opaque tag of n bytes parses exactly when its byte at position i is etagc, for every byte value from b up.
+(def- etagc-bytes-ok-p ((n i64) (i i64) (b i64)) -> bool
+  (or (fx>= b 256)
+      (let* ((opaque (cat (b/repeat-byte 65 i) (bytes-byte b) (b/repeat-byte 200 (fx- (fx- n i) 1)))) (tag (hc/etag-parse (cat "W/\"" opaque "\""))))
+        (and (if (or (fx= b 33) (and (fx>= b 35) (not (fx= b 127))))
+               (and (not (null tag)) (hc/etagtag-weak tag) (equal (hc/etagtag-opaque tag) opaque))
+               (null tag))
+             (etagc-bytes-ok-p n i (fx+ b 1))))))
+
+;; Every byte value at every position of a tag that spans two 7-byte words and a tail.
+(def- etagc-positions-ok-p ((n i64) (i i64)) -> bool
+  (or (fx>= i n) (and (etagc-bytes-ok-p n i 0) (etagc-positions-ok-p n (fx+ i 1)))))
+
+;; Append n distinct names h0, h1, ... to a Vary list, upper-casing the name when up is set.
+(def- vary-names ((i i64) (n i64) (up bool) (acc str)) -> str
+  (if (fx>= i n) acc (vary-names (fx+ i 1) n up (cat acc (if (fx= i 0) "" ", ") (if up "H" "h") (str i)))))
+
+;; Case-insensitive field matching folds letters only, and Vary dedup agrees on both sides of its 8-token switch.
+(def- test-case-folding () -> bool
+  (let ((hs (list (cons "ETaG" "1") (cons "etag@" "2") (cons "e[ag" "3") (cons "Vary" "4"))))
+    (and (chk "etagc at every byte and position" (etagc-positions-ok-p 16 0))
+         (chk "ascii-ci-at-p bounds and letters" (and (hc/ascii-ci-at-p "xNoNcE" 1 "nonce") (not (hc/ascii-ci-at-p "NONC" 0 "nonce"))
+           (not (hc/ascii-ci-at-p "nonce" -1 "n")) (not (hc/ascii-ci-at-p "nonce" 5 "e")) (hc/ascii-ci-at-p "nonce" 5 "")
+           (not (hc/ascii-ci-at-p "@" 0 "`")) (not (hc/ascii-ci-at-p "[" 0 "{")) (not (hc/ascii-ci-at-p (bytes-byte 13) 0 "-"))))
+         (chk "field names fold letters only" (and (equal (hc/header-values hs "etag") (list "1")) (null (hc/header-values hs "e{ag"))
+           (equal (hc/headers-drop hs (list "etag" "e{ag" "vary")) (list (cons "etag@" "2") (cons "e[ag" "3")))
+           (hc/has-field-in-p hs (list "range" "vary")) (not (hc/has-field-in-p hs (list "range" "var"))) (not (hc/has-field-in-p nil (list "vary")))))
+         (chk "Vary dedup of 7, 8, 9 and 40 names" (and (vary-dedup-ok-p 7) (vary-dedup-ok-p 8) (vary-dedup-ok-p 9) (vary-dedup-ok-p 40)))
+         (chk "late star absorbs a long Vary list" (equal (hc/vary-merge (list (cons "vary" (vary-names 0 20 nil ""))) (list "*")) (list (cons "Vary" "*")))))))
+
+;; n names followed by the same names in the other case keep the first spelling of each.
+(def- vary-dedup-ok-p ((n i64)) -> bool
+  (let ((lo (vary-names 0 n nil "")))
+    (equal (hc/vary-merge (list (cons "vary" lo) (cons "VARY" (vary-names 0 n t ""))) (list "h0" (cat "H" (str (fx- n 1))))) (list (cons "Vary" lo)))))
+
+;; Cached envelopes keep ordinary fields, drop every stripped or Connection-nominated field, and refuse cookies.
+(def- test-envelope-fields () -> bool
+  (let* ((drops (list "Connection" "Keep-Alive" "Proxy-Authenticate" "Proxy-Authorization" "TE" "Trailer" "Transfer-Encoding" "Upgrade" "Date"
+                  "Content-Length" "X-Content-Type-Options" "Content-Security-Policy" "Strict-Transport-Security" "X-Frame-Options" "Referrer-Policy" "X-Hop"))
+         (kept (list (cons "Content-Type" "text/plain") (cons "Tf" "a") (cons "Data" "b") (cons "X-Frame-Option" "c")))
+         (raw (ch/resp-envelope-encode (wt/make-webresp 200 (append (with-value drops "x-hop" nil) kept) nil (wt/RespBytes "body") nil)))
+         (back (if (null raw) nil (ch/resp-envelope-decode raw))))
+    (and (chk "stripped fields never reach the envelope" (and (not (null back)) (equal (wt/webresp-headers back) kept)))
+         (chk "multi-token Connection strips left, root, and right BST nominations while keeping nearby fields"
+           (let* ((mhs (list (cons "Connection" "x-alpha, x-mid, x-zeta") (cons "X-Alpha" "1") (cons "X-Mid" "2")
+                         (cons "X-Zeta" "3") (cons "X-Beta" "keep") (cons "Content-Type" "text/plain")))
+                  (mraw (ch/resp-envelope-encode (wt/make-webresp 200 mhs nil (wt/RespBytes "body") nil)))
+                  (mback (if (null mraw) nil (ch/resp-envelope-decode mraw))))
+             (and (not (null mback))
+                  (equal (wt/webresp-headers mback) (list (cons "X-Beta" "keep") (cons "Content-Type" "text/plain"))))))
+         (chk "cookies refuse the envelope" (and (null (envelope-of (list (cons "SET-Cookie" "a=b")))) (null (envelope-of (list (cons "Set-Cookie2" "a=b"))))))
+         (chk "a stripped Content-Type refuses the envelope" (null (envelope-of (list (cons "Connection" "content-type") (cons "X-Keep" "1"))))))))
+
+;; Envelope of a plain text response carrying the extra fields hs.
+(def- envelope-of ((hs (list (pair str str)))) -> (? str)
+  (ch/resp-envelope-encode (wt/make-webresp 200 (cons (cons "Content-Type" "text/plain") hs) nil (wt/RespBytes "body") nil)))
+
+;; Anonymous shared plan that admits any ordinary 200 text response below /.
+(def- open-plan () -> ch/ResponseCachePlan
+  (match (ch/response-cache-validate (ch/make-responsecachecfg (ch/CacheShared) "web" "https" 60000 nil nil 4096 nil
+           (list (ch/make-cacheroute "/" nil)) "" nil) nil 4096)
+    ((res/Ok p) p) ((res/Err e) (error e))))
+
+;; True iff the plan refuses to store a text response with this body.
+(def- body-refused-p ((plan ch/ResponseCachePlan) (body str)) -> bool
+  (null (ch/response-cache-admit plan
+          (wt/make-webreq (wt/ProtoLocal) "GET" "/x" "" "h" nil (vec) (wt/ReqEmpty) "" "" 0 "") (wt/resp-text 200 body))))
+
+;; A nonce attribute is found at every distance k from an earlier '=', in any case; near misses are stored.
+(def- nonce-distances-ok-p ((plan ch/ResponseCachePlan) (k i64)) -> bool
+  (or (fx> k 9)
+      (let ((lead (cat "a=" (b/repeat-byte 98 k))))
+        (and (body-refused-p plan (cat lead "nonce=")) (body-refused-p plan (cat lead "=NonCE=x")) (not (body-refused-p plan (cat lead "nonc=e=")))
+             (not (body-refused-p plan (cat lead "nonce"))) (nonce-distances-ok-p plan (fx+ k 1))))))
+
+;; Cache admission refuses a body that carries a nonce attribute anywhere.
+(def- test-nonce-bodies () -> bool
+  (let ((plan (open-plan)))
+    (and (chk "nonce attribute at every distance" (nonce-distances-ok-p plan 0))
+         (chk "nonce at the start and near misses" (and (body-refused-p plan "nonce=") (not (body-refused-p plan "once=")) (not (body-refused-p plan "=")) (not (body-refused-p plan "")))))))
+
+;; Give every name in names the field value v.
+(def- with-value ((names (list str)) (v str) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null names) (reverse acc) (with-value (cdr names) v (cons (cons (car names) v) acc))))
 
 ;; Classify write plans by HTTP rejection and pin values rather than inspecting implementation state.
 (def- reject-p ((p hc/CondWritePlan) (code i64)) -> bool
@@ -135,5 +222,6 @@
 
 ;; Run the shared HTTP leaf and middleware checks without capabilities.
 (def main () -> str
-  (if (and (test-accept-encoding) (test-vary) (test-etags) (test-writes) (test-cache-control) (test-routes) (test-generation))
+  (if (and (test-accept-encoding) (test-vary) (test-etags) (test-writes) (test-cache-control) (test-routes) (test-generation)
+           (test-case-folding) (test-envelope-fields) (test-nonce-bodies))
     "PASS w7_http_cond_pure_test" (error "FAIL w7_http_cond_pure_test")))

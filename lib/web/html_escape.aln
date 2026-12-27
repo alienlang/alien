@@ -479,23 +479,44 @@
   (def strbuf-push-i64-fast! ((sb !strbuf) (v i64)) -> !strbuf
     (let ((d (i64-digit-word v))) (if (fx< d 0) (strbuf-push-i64! sb v) (strbuf-push-digit-word! sb d))))
 
-  ;; Inner validated loop escaping <, >, &, U+2028, and U+2029 for JSON script tags into !strbuf (sb FIRST -> PWF!).
-  (def- push-json-script-go ((sb !strbuf) (s str) (i i64) (n i64) (rs i64)) -> !strbuf
-    (if (fx>= i n) (if (fx< rs n) (strbuf-push-slice! sb s rs n) sb)
-      (let ((b (byte s i)))
-        (cond
-          ((or (fx= b 60) (fx= b 62) (fx= b 38))
-           (let ((esc (cond ((fx= b 60) "\\u003c") ((fx= b 62) "\\u003e") (t "\\u0026"))))
-             (push-json-script-go (strbuf-push-str! (if (fx< rs i) (strbuf-push-slice! sb s rs i) sb) esc) s (fx+ i 1) n (fx+ i 1))))
-          ((and (fx= b 226) (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 128) (or (fx= (byte s (fx+ i 2)) 168) (fx= (byte s (fx+ i 2)) 169)))
-           (let ((esc (if (fx= (byte s (fx+ i 2)) 168) "\\u2028" "\\u2029")))
-             (push-json-script-go (strbuf-push-str! (if (fx< rs i) (strbuf-push-slice! sb s rs i) sb) esc) s (fx+ i 3) n (fx+ i 3))))
-          (t (push-json-script-go sb s (fx+ i 1) n rs))))))
+  ;; Nonzero iff the 7-byte word w holds <, >, & or the U+2028/U+2029 lead byte 226; its lowest set bit marks the first one.
+  (defmacro json-script-mask (w)
+    `(let ((jw# ,w))
+       (fxor (swar-zero (fxxor (fxor jw# 565157600297474) 17519885609221694))
+             (fxor (swar-zero (fxxor jw# 10737994405652006)) (swar-zero (fxxor jw# 63862808833614562))))))
+
+  ;; Index (0..6) of the lowest nonzero byte in a nonzero 7-byte SWAR mask (private fixnum chain; immune to app shadowing).
+  (def- first-mask-byte ((m i64)) -> i64
+    (cond
+      ((not (fx= (fxand m 255) 0)) 0)
+      ((not (fx= (fxand m 65280) 0)) 1)
+      ((not (fx= (fxand m 16711680) 0)) 2)
+      ((not (fx= (fxand m 4278190080) 0)) 3)
+      ((not (fx= (fxand (fxshr m 32) 255) 0)) 4)
+      ((not (fx= (fxand (fxshr m 32) 65280) 0)) 5)
+      (t 6)))
+
+  ;; Inner validated loop escaping <, >, &, U+2028, and U+2029 for JSON script tags into !strbuf (sb FIRST -> PWF!),
+  ;; skipping 7 clean bytes at a time and jumping to the first byte that may need an escape. After an escape near is 1,
+  ;; so the next byte is tested directly and dense runs never pay for a window.
+  (def- push-json-script-go ((sb !strbuf) (s str) (from i64) (n i64) (rs i64) (near i64)) -> !strbuf
+    (if (fx>= from n) (if (fx< rs n) (strbuf-push-slice! sb s rs n) sb)
+      (let ((m (if (and (fx= near 0) (fx<= (fx+ from 7) n)) (json-script-mask (bytes-u56-at s from)) 1)))
+        (if (fx= m 0) (push-json-script-go sb s (fx+ from 7) n rs 0)
+          (let* ((i (fx+ from (first-mask-byte m))) (b (byte s i)))
+            (cond
+              ((or (fx= b 60) (fx= b 62) (fx= b 38))
+               (let ((esc (cond ((fx= b 60) "\\u003c") ((fx= b 62) "\\u003e") (t "\\u0026"))))
+                 (push-json-script-go (strbuf-push-str! (if (fx< rs i) (strbuf-push-slice! sb s rs i) sb) esc) s (fx+ i 1) n (fx+ i 1) 1)))
+              ((and (fx= b 226) (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 128) (or (fx= (byte s (fx+ i 2)) 168) (fx= (byte s (fx+ i 2)) 169)))
+               (let ((esc (if (fx= (byte s (fx+ i 2)) 168) "\\u2028" "\\u2029")))
+                 (push-json-script-go (strbuf-push-str! (if (fx< rs i) (strbuf-push-slice! sb s rs i) sb) esc) s (fx+ i 3) n (fx+ i 3) 1)))
+              (t (push-json-script-go sb s (fx+ i 1) n rs 0))))))))
   ;; Private worker for push-json-script-loop (sb FIRST -> PWF!, avoids __fx cloning of public multi-i64 API at -O2).
   (def- push-json-script-loop-impl ((sb !strbuf) (s str) (i i64) (n i64) (run-start i64)) -> !strbuf
     (let* ((slen (len s)) (hi (cond ((fx< n 0) 0) ((fx> n slen) slen) (t n)))
            (lo (cond ((fx< i 0) 0) ((fx> i hi) hi) (t i))) (rs (cond ((fx< run-start 0) 0) ((fx> run-start lo) lo) (t run-start))))
-      (push-json-script-go sb s lo hi rs)))
+      (push-json-script-go sb s lo hi rs 0)))
   ;; Escape <, >, &, U+2028, and U+2029 across s[i..n) into !strbuf, clamping out-of-range caller bounds safely.
   (def push-json-script-loop ((s str) (i i64) (n i64) (run-start i64) (sb !strbuf)) -> !strbuf
     (push-json-script-loop-impl sb s (fx+ i 0) (fx+ n 0) (fx+ run-start 0)))

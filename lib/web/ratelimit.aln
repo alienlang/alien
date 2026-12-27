@@ -657,16 +657,9 @@
           (match-longest-route (cdr rs) path r plen)
           (match-longest-route (cdr rs) path best best-len)))))
 
-  ;; True iff headers already include a ratelimit-limit header stamped by an inner stage.
-  (def- resp-has-rl-hdr-p ((hs (list (pair str str)))) -> bool
-    (cond
-      ((null hs) nil)
-      ((equal (wt/ascii-lower (car (car hs))) "ratelimit-limit") t)
-      (t (resp-has-rl-hdr-p (cdr hs)))))
-
   ;; Attach RateLimit-Limit, RateLimit-Remaining, and RateLimit-Reset headers unless an inner stage set them.
   (def- attach-rl-headers ((resp wt/WebResp) (hs (list (pair str str)))) -> wt/WebResp
-    (if (or (null hs) (resp-has-rl-hdr-p (wt/webresp-headers resp)))
+    (if (or (null hs) (hc/has-field-in-p (wt/webresp-headers resp) '("ratelimit-limit")))
       resp
       (attach-rl-headers-loop resp hs)))
 

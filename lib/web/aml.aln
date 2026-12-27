@@ -60,11 +60,11 @@
   (def- trim-l ((s str) (i i64) (n i64)) -> i64
     (if (and (< i n) (or (= (byte s i) 32) (= (byte s i) 9))) (trim-l s (+ i 1) n) i))
 
-  (def- trim-r ((s str) (i i64)) -> i64
-    (if (and (> i 0) (or (= (byte s (- i 1)) 32) (= (byte s (- i 1)) 9))) (trim-r s (- i 1)) i))
+  (def- trim-r ((s str) (lo i64) (i i64)) -> i64
+    (if (and (> i lo) (or (= (byte s (- i 1)) 32) (= (byte s (- i 1)) 9))) (trim-r s lo (- i 1)) i))
 
   (def- trim-ows ((s str)) -> str
-    (let* ((n (len s)) (a (trim-l s 0 n)) (b (trim-r s n)))
+    (let* ((n (len s)) (a (trim-l s 0 n)) (b (trim-r s a n)))
       (if (>= a b) "" (sub s a b))))
 
   ;; Fast delimiter split for DQUOTE-free Accept headers and media-range items.
@@ -135,31 +135,24 @@
               (t (params-q-loop (cdr ps) qv bad))))
           (params-q-loop (cdr ps) seen-q bad)))))
 
-  ;; Fast path for DQUOTE-free Accept items (avoids quoted-string state machine, result-pair allocation, and unused param splits).
-  (def- scan-accept-items-plain ((items (list str)) (target-lo str) (best i64)) -> i64
-    (if (null items)
-      best
-      (let* ((item (car items))
-             (n (len item))
-             (semi (bytes-find-byte item 0 59))
-             (end (if (fx< semi 0) n semi))
-             (a (trim-l item 0 end))
-             (b0 (trim-r item end))
-             (b (if (fx>= a b0) a b0))
-             (mt-ok (and (fx= (fx- b a) (len target-lo))
-                         (equal (bytes-ascii-downcase (sub item a b)) target-lo))))
-        (if mt-ok
-          (let ((q (if (fx< semi 0) 1000 (params-q-loop (split-plain item (fx+ semi 1) n 59 nil) -1 nil))))
-            (if (>= q 0)
-              ;; Explicit q=0 latches rejection (-2) regardless of item order; highest valid q wins otherwise.
-              (let ((next-best
-                      (cond
-                        ((or (= q 0) (= best -2)) -2)
-                        ((> q best) q)
-                        (t best))))
-                (scan-accept-items-plain (cdr items) target-lo next-best))
-              (scan-accept-items-plain (cdr items) target-lo best)))
-          (scan-accept-items-plain (cdr items) target-lo best)))))
+  ;; Best weight after one matching item of weight q: a malformed item (-1) changes nothing, and an explicit q=0 latches
+  ;; rejection (-2) regardless of item order.
+  (def- merge-q ((q i64) (best i64)) -> i64
+    (cond ((fx< q 0) best) ((or (fx= q 0) (fx= best -2)) -2) ((fx> q best) q) (t best)))
+
+  ;; Fast path for a DQUOTE-free Accept line: visit its comma-separated items in place from offset i, copying only the
+  ;; parameters of an item whose media type matches (no quoted-string state machine).
+  (def- scan-accept-plain ((h str) (i i64) (n i64) (target-lo str) (best i64)) -> i64
+    (let* ((comma (bytes-find-byte h i 44))
+           (stop (if (fx< comma 0) n comma))
+           (semi (bytes-find-byte-in h i stop 59))
+           (end (if (fx< semi 0) stop semi))
+           (a (trim-l h i end))
+           (hit (and (fx= (fx- (trim-r h a end) a) (len target-lo)) (hc/ascii-ci-at-p h a target-lo)))
+           (b1 (cond ((not hit) best)
+                     ((fx< semi 0) (merge-q 1000 best))
+                     (t (merge-q (params-q-loop (split-plain (sub h (fx+ semi 1) stop) 0 (fx- (fx- stop semi) 1) 59 nil) -1 nil) best)))))
+      (if (fx< comma 0) b1 (scan-accept-plain h (fx+ comma 1) n target-lo b1))))
 
   ;; Parse exact quality weight (-1 unseen, -2 explicitly rejected via q=0, 1..1000 positive) for an exact media type
   ;; across Accept items. Wildcards (*/* and application/*) NEVER match AML media types.
@@ -172,15 +165,7 @@
              (ok (cdr pr))
              (mtype (bytes-ascii-downcase (trim-ows (if (null parts) "" (car parts)))))
              (q (if (or (not ok) (null parts)) -1 (params-q-loop (cdr parts) -1 nil))))
-        (if (and (equal mtype target-lo) (>= q 0))
-          ;; Explicit q=0 latches rejection (-2) regardless of item order; highest valid q wins otherwise.
-          (let ((next-best
-                  (cond
-                    ((or (= q 0) (= best -2)) -2)
-                    ((> q best) q)
-                    (t best))))
-            (scan-accept-items (cdr items) target-lo next-best))
-          (scan-accept-items (cdr items) target-lo best)))))
+        (scan-accept-items (cdr items) target-lo (if (equal mtype target-lo) (merge-q q best) best)))))
 
   ;; Fold exact quality weight across all request Accept header lines preserving latched q=0 rejections.
   ;; Uses DQUOTE-free fast path when no '"' is present; fails closed (-2) on unterminated quoted strings.
@@ -191,7 +176,7 @@
         (if (fx< (bytes-find-byte h 0 34) 0)
           (let ((b1 (if (fx< (len h) (len target-lo))
                       best
-                      (scan-accept-items-plain (split-plain h 0 (len h) 44 nil) target-lo best))))
+                      (scan-accept-plain h 0 (len h) target-lo best))))
             (scan-accept-hdrs (cdr hs) target-lo b1))
           (let ((pr (split-ch-go h 0 0 (len h) 44 nil nil)))
             (if (not (cdr pr))
