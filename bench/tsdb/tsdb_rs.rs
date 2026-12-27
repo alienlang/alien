@@ -322,38 +322,32 @@ fn rd_str(b: &[u8], p: &mut usize) -> String {
 }
 
 /// Prometheus extrapolatedRate over the samples with ts in (end - win, end], divided by the window in seconds.
-fn prom_rate(ts: &[i64], v: &[f64], a: usize, b: usize, end: i64, win: i64) -> Option<f64> {
+fn prom_increase(ts: &[i64], v: &[f64], a: usize, b: usize, end: i64, win: i64) -> Option<f64> {
     if b < a + 2 {
         return None;
     }
-    let rs = (end - win) as f64;
-    let re = end as f64;
     let mut result = v[b - 1] - v[a];
-    let mut last = 0.0f64;
-    for &x in &v[a..b] {
-        if x < last {
-            result += last;
+    for p in v[a..b].windows(2) {
+        if p[1] < p[0] {
+            result += p[0];
         }
-        last = x;
     }
-    let first_t = ts[a] as f64;
-    let last_t = ts[b - 1] as f64;
-    let mut dstart = (first_t - rs) / 1000.0;
-    let dend = (re - last_t) / 1000.0;
-    let sampled = (last_t - first_t) / 1000.0;
+    let mut dstart = (ts[a] - (end - win)) as f64 / 1000.0;
+    let dend = (end - ts[b - 1]) as f64 / 1000.0;
+    let sampled = (ts[b - 1] - ts[a]) as f64 / 1000.0;
     let avg = sampled / ((b - a - 1) as f64);
+    let thr = avg * 1.1;
+    if dstart >= thr {
+        dstart = avg / 2.0;
+    }
     if result > 0.0 && v[a] >= 0.0 {
         let dzero = sampled * (v[a] / result);
         if dzero < dstart {
             dstart = dzero;
         }
     }
-    let thr = avg * 1.1;
-    let mut ext = sampled;
-    ext += if dstart < thr { dstart } else { avg / 2.0 };
-    ext += if dend < thr { dend } else { avg / 2.0 };
-    result = result * (ext / sampled);
-    Some(result / ((win as f64) / 1000.0))
+    let ext = sampled + dstart + if dend < thr { dend } else { avg / 2.0 };
+    Some(result * (ext / sampled))
 }
 
 #[inline(always)]
@@ -435,8 +429,8 @@ fn run_query(dir: &str, verify: Option<&str>, reps: usize) {
                 while a < b && ts[a] <= t - win {
                     a += 1;
                 }
-                if let Some(rv) = prom_rate(&ts, &v, a, b, t, win) {
-                    hash = fnv_f(fnv(hash, t as u32), rv);
+                if let Some(inc) = prom_increase(&ts, &v, a, b, t, win) {
+                    hash = fnv_f(fnv(hash, t as u32), inc / ((win as f64) / 1000.0));
                     nrate += 1;
                 }
                 t += step;

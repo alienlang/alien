@@ -348,42 +348,35 @@ func labelOf(s *series, name string) (string, bool) {
 	return "", false
 }
 
-// promRate is Prometheus extrapolatedRate over the samples with ts in (end - win, end], per second of window.
-func promRate(ts []int64, v []float64, a, b int, end, win int64) (float64, bool) {
+// promIncrease extrapolates the counter increase to the edges of (end - win, end].
+func promIncrease(ts []int64, v []float64, a, b int, end, win int64) (float64, bool) {
 	if b < a+2 {
 		return 0, false
 	}
-	rs, re := float64(end-win), float64(end)
-	result, last := v[b-1]-v[a], 0.0
-	for i := a; i < b; i++ {
-		if v[i] < last {
-			result += last
+	result := v[b-1] - v[a]
+	for i := a + 1; i < b; i++ {
+		if v[i] < v[i-1] {
+			result += v[i-1]
 		}
-		last = v[i]
 	}
-	firstT, lastT := float64(ts[a]), float64(ts[b-1])
-	dstart, dend := (firstT-rs)/1000.0, (re-lastT)/1000.0
-	sampled := (lastT - firstT) / 1000.0
+	dstart := float64(ts[a]-(end-win)) / 1000.0
+	dend := float64(end-ts[b-1]) / 1000.0
+	sampled := float64(ts[b-1]-ts[a]) / 1000.0
 	avg := sampled / float64(b-a-1)
+	thr := float64(avg * 1.1)
+	if dstart >= thr {
+		dstart = avg / 2.0
+	}
 	if result > 0.0 && v[a] >= 0.0 {
 		dzero := float64(sampled * (v[a] / result))
 		if dzero < dstart {
 			dstart = dzero
 		}
 	}
-	thr, ext := float64(avg*1.1), sampled
-	if dstart < thr {
-		ext += dstart
-	} else {
-		ext += avg / 2.0
+	if dend >= thr {
+		dend = avg / 2.0
 	}
-	if dend < thr {
-		ext += dend
-	} else {
-		ext += avg / 2.0
-	}
-	result = float64(result * (ext / sampled))
-	return result / (float64(win) / 1000.0), true
+	return float64(result * ((sampled + dstart + dend) / sampled)), true
 }
 
 func fnv(h, w uint32) uint32 { return (h ^ w) * 16777619 }
@@ -459,8 +452,8 @@ func runQuery(dir, verify string, reps int) {
 				for a < b && ts[a] <= t-win {
 					a++
 				}
-				if rv, ok := promRate(ts, v, a, b, t, win); ok {
-					hash = fnvF(fnv(hash, uint32(t)), rv)
+				if inc, ok := promIncrease(ts, v, a, b, t, win); ok {
+					hash = fnvF(fnv(hash, uint32(t)), inc/(float64(win)/1000.0))
 					nrate++
 				}
 			}

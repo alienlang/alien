@@ -106,10 +106,9 @@
 (def- after-dashes ((xs (list str))) -> (list str)
   (cond ((null xs) nil) ((equal (car xs) "--") (cdr xs)) (t (after-dashes (cdr xs)))))
 
-;; Writes every fixture file into the directory named by the first argument.
-(def xa-cli-main () -> i64 (!io !fs)
-  (let* ((dir (let ((a (after-dashes (sys-argv)))) (if (pairp a) (car a) (cadr (sys-argv)))))
-         (n 1000000)
+;; Writes the fixed-size fixtures used by the timed workloads.
+(def- write-fixtures ((dir str)) -> i64 (!io !fs)
+  (let* ((n 1000000)
          (tab (g/pow-table))
          (t0 1700000000000)
          (raw (gen-samples 0 n t0 512.0 12345 tab (strbuf-new (fx* n 16))))
@@ -123,3 +122,29 @@
                 (cat (str (fx+ t0 300000)) " " (str (fx+ t0 9990000)) " 60000 300000 60000 prod web-\n"))
     (print (cat "[OK] fixtures in " dir ": " (str (len chunk)) " chunk bytes for " (str n) " samples"))
     0))
+
+;; Adds one labelled counter for the untimed extrapolation check.
+(def- push-rate-series ((sb !strbuf) (host str) (ts (list i64)) (vs (list f64))) -> !strbuf
+  (let* ((chunk (match (g/gorilla-encode (i64-vec-from-list ts) (f64-vec-from-list vs) (g/default-limits))
+                  ((r/Ok c) c) ((r/Err e) (error e))))
+         ((s1 !strbuf) (strbuf-push-u32! (push-lstr sb "http_requests_total") 2))
+         ((s2 !strbuf) (push-lstr (push-lstr s1 "env") "prod"))
+         ((s3 !strbuf) (push-lstr (push-lstr s2 "host") host)))
+    (push-lstr s3 chunk)))
+
+;; Both windows have a start gap above the spacing threshold and a zero point beyond half the scrape spacing.
+(def- write-rate-fixtures ((dir str)) -> i64 !fs
+  (let* (((sb !strbuf) (strbuf-push-u32! (strbuf-new 256) 2))
+         ((s1 !strbuf) (push-rate-series sb "web-gap" (list 20000 30000 40000) (list 8.0 18.0 28.0)))
+         ((s2 !strbuf) (push-rate-series s1 "web-sm1" (list 90000 95000) (list 10.0 20.0))))
+    (write-file (cat dir "/series.bin") (strbuf-to-str s2))
+    (write-file (cat dir "/rate-gap.txt") "40000 40000 10000 40000 60000 prod web-gap\n")
+    (write-file (cat dir "/rate-sm1.txt") "100000 100000 10000 60000 60000 prod web-sm1\n")
+    0))
+
+;; Writes benchmark fixtures or just the fixtures for the untimed rate check.
+(def xa-cli-main () -> i64 (!io !fs)
+  (let* ((a (after-dashes (sys-argv)))
+         (args (if (pairp a) a (cdr (sys-argv))))
+         (dir (car args)))
+    (if (equal (cadr args) "--rate-check") (write-rate-fixtures dir) (write-fixtures dir))))

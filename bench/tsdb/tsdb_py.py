@@ -217,34 +217,29 @@ def run_decompress(d, verify, reps):
         sys.stdout.write("%skernel_ns=%d\n" % (out, best))
 
 
-def prom_rate(ts, v, a, b, end, win):
-    """Prometheus extrapolatedRate over the samples with ts in (end - win, end], per second of window."""
+def prom_increase(ts, v, a, b, end, win):
+    """Counter increase over (end - win, end], extrapolated to the window edges."""
     if b < a + 2:
         return None
-    rs = float(end - win)
-    re = float(end)
     result = v[b - 1] - v[a]
-    last = 0.0
-    for i in range(a, b):
+    last = v[a]
+    for i in range(a + 1, b):
         if v[i] < last:
             result += last
         last = v[i]
-    first_t = float(ts[a])
-    last_t = float(ts[b - 1])
-    dstart = (first_t - rs) / 1000.0
-    dend = (re - last_t) / 1000.0
-    sampled = (last_t - first_t) / 1000.0
-    avg = sampled / float(b - a - 1)
+    dstart = (ts[a] - (end - win)) / 1000.0
+    dend = (end - ts[b - 1]) / 1000.0
+    sampled = (ts[b - 1] - ts[a]) / 1000.0
+    avg = sampled / (b - a - 1)
+    thr = avg * 1.1
+    if dstart >= thr:
+        dstart = avg / 2.0
     if result > 0.0 and v[a] >= 0.0:
         dzero = sampled * (v[a] / result)
         if dzero < dstart:
             dstart = dzero
-    thr = avg * 1.1
-    ext = sampled
-    ext += dstart if dstart < thr else avg / 2.0
-    ext += dend if dend < thr else avg / 2.0
-    result = result * (ext / sampled)
-    return result / (float(win) / 1000.0)
+    ext = sampled + dstart + (dend if dend < thr else avg / 2.0)
+    return result * (ext / sampled)
 
 
 def fnv(h, w):
@@ -316,9 +311,9 @@ def run_query(d, verify, reps):
                     b += 1
                 while a < b and ts[a] <= t - win:
                     a += 1
-                rv = prom_rate(ts, v, a, b, t, win)
-                if rv is not None:
-                    hsh = fnv_f(fnv(hsh, t & M32), rv)
+                inc = prom_increase(ts, v, a, b, t, win)
+                if inc is not None:
+                    hsh = fnv_f(fnv(hsh, t & M32), inc / (win / 1000.0))
                     nrate += 1
                 t += step
             k = lo

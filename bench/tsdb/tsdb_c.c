@@ -290,25 +290,22 @@ static const char *label_of(const series_t *s, const char *name) {
     return NULL;
 }
 
-/* Prometheus extrapolatedRate over the samples with ts in (end - win, end], divided by the window in seconds. */
-static int prom_rate(const int64_t *ts, const double *v, size_t a, size_t b, int64_t end, int64_t win, double *out) {
+/* Counter increase over (end - win, end], extrapolated to the window edges. */
+static int prom_increase(const int64_t *ts, const double *v, size_t a, size_t b, int64_t end, int64_t win, double *out) {
     if (b < a + 2) return 0;
-    double rs = (double)(end - win), re = (double)end;
-    double result = v[b - 1] - v[a], last = 0.0;
-    for (size_t i = a; i < b; i++) { if (v[i] < last) result += last; last = v[i]; }
-    double first_t = (double)ts[a], last_t = (double)ts[b - 1];
-    double dstart = (first_t - rs) / 1000.0, dend = (re - last_t) / 1000.0;
-    double sampled = (last_t - first_t) / 1000.0;
-    double avg = sampled / (double)(b - a - 1);
+    double result = v[b - 1] - v[a];
+    for (size_t i = a + 1; i < b; i++) if (v[i] < v[i - 1]) result += v[i - 1];
+    double dstart = (double)(ts[a] - (end - win)) / 1000.0;
+    double dend = (double)(end - ts[b - 1]) / 1000.0;
+    double sampled = (double)(ts[b - 1] - ts[a]) / 1000.0;
+    double avg = sampled / (double)(b - a - 1), thr = avg * 1.1;
+    if (dstart >= thr) dstart = avg / 2.0;
     if (result > 0.0 && v[a] >= 0.0) {
         double dzero = sampled * (v[a] / result);
         if (dzero < dstart) dstart = dzero;
     }
-    double thr = avg * 1.1, ext = sampled;
-    ext += dstart < thr ? dstart : avg / 2.0;
-    ext += dend < thr ? dend : avg / 2.0;
-    result = result * (ext / sampled);
-    *out = result / ((double)win / 1000.0);
+    double ext = sampled + dstart + (dend < thr ? dend : avg / 2.0);
+    *out = result * (ext / sampled);
     return 1;
 }
 
@@ -375,8 +372,8 @@ static int run_query(const char *dir, const char *verify, int reps) {
                 while (b < hi && sm.ts[b] <= t) b++;
                 while (a < b && sm.ts[a] <= t - win) a++;
                 double rv;
-                if (prom_rate(sm.ts, v, a, b, t, win, &rv)) {
-                    hash = fnv_f(fnv(hash, (uint32_t)t), rv);
+                if (prom_increase(sm.ts, v, a, b, t, win, &rv)) {
+                    hash = fnv_f(fnv(hash, (uint32_t)t), rv / ((double)win / 1000.0));
                     nrate++;
                 }
             }
