@@ -3,7 +3,8 @@
 ;;; Verifies binary 2^26 Billion Laughs, decupling 10^10 Billion Laughs, 1 KB 700B x 10^5 alias string-byte bomb,
 ;;; alias depth-amplification, and 200-deep nesting bombs are each rejected in under 2000 us (< 1000 us for the
 ;;; string-byte bomb, best of 7 runs), and that 50k-entry emit, 20k duplicate keys, and 20k repeated '<<: {}' merges
-;;; stay strictly linear (< 500 ms each). Run with `--strict-types --caps io`.
+;;; stay strictly linear (< 500 ms each), as do 32k mapping keys crafted to share one unseeded-hash
+;;; table slot. Run with `--strict-types --caps io`.
 
 (import data.yaml :as y)
 (import result :as res)
@@ -77,6 +78,35 @@
   (if (fx<= n 0)
     (bytes-concat acc)
     (build-merge-lines (fx- n 1) (cons "<<: {}\n" acc))))
+
+;; Returns t when b can appear in a plain alphanumeric mapping key.
+(def- coll-alnum? ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+
+;; Finds an alphanumeric final key word that zeroes hash bits 16..33 after h2. The multiplier is the
+;; inverse of the duplicate-table hash multiplier modulo 2^34, so r walks every word with that property.
+(def- coll-suffix ((h2 i64) (r i64)) -> i64
+  (let* ((x (fxand (fx* 13128904529 r) 17179869183))
+         (w (fxand (fxxor (fxand h2 17179869183) x) 4294967295)))
+    (if (and (fx= (fxshr x 32) (fxand (fxshr h2 32) 3)) (coll-alnum? (fxand w 255)) (coll-alnum? (fxand (fxshr w 8) 255))
+             (coll-alnum? (fxand (fxshr w 16) 255)) (coll-alnum? (fxshr w 24)))
+      w
+      (coll-suffix h2 (fx+ r 1)))))
+
+;; Builds the i-th distinct 12-byte key whose unseeded duplicate-table hash lands in one slot at every
+;; table size through 262,144, the hash-flooding shape that used to make parsing and emission quadratic.
+(def- coll-key ((i i64)) -> str
+  (let* ((a "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+         (pfx (cat "A094" (bytes-byte (byte a (fxmod i 62))) (bytes-byte (byte a (fxmod (fx/ i 62) 62)))
+                   (bytes-byte (byte a (fxmod (fx/ i 3844) 62))) (bytes-byte (byte a (fxmod (fx/ i 238328) 62)))))
+         (h2 (fx* (fxxor (fx* (fxxor 12 (bytes-u32-at pfx 0)) 2654435761) (bytes-u32-at pfx 4)) 2654435761))
+         (w (coll-suffix h2 0)))
+    (cat pfx (bytes-byte (fxand w 255)) (bytes-byte (fxand (fxshr w 8) 255))
+         (bytes-byte (fxand (fxshr w 16) 255)) (bytes-byte (fxshr w 24)))))
+
+;; Builds a block mapping whose keys are coll-key i..n, one entry per line.
+(def- build-coll-lines ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (build-coll-lines (fx+ i 1) n (strbuf-push-str! sb (cat (coll-key i) ": 1\n")))))
 
 ;; Returns t iff payload is rejected cleanly under opts with an Err containing needle.
 (def- rejected-opts? ((payload str) (opts y/YamlOpts) (needle str)) -> bool
@@ -160,19 +190,39 @@
                             (build-nested-wraps 0 22 18 "*a11" (strbuf-new 8192))))
          (tfa0 (sys-time-ns))
          (fa-ok (res/ok-p (y/yaml-parse-opts fast-anc-dag o-max)))
-         (tfa-ms (fx/ (fx- (sys-time-ns) tfa0) 1000000)))
+         (tfa-ms (fx/ (fx- (sys-time-ns) tfa0) 1000000))
+         ;; Crafted one-slot keys must switch duplicate checks to the seeded map, not probe quadratically.
+         (coll-doc (build-coll-lines 0 32000 (strbuf-new 524288)))
+         (tcp0 (sys-time-ns))
+         (coll-r (y/yaml-parse coll-doc))
+         (tcp-ms (fx/ (fx- (sys-time-ns) tcp0) 1000000))
+         (coll-v (match coll-r ((res/Ok v) v) ((res/Err _) (y/YNull))))
+         (coll-n (match coll-v ((y/YMap kvs) (len kvs)) (_ -1)))
+         (tce0 (sys-time-ns))
+         (coll-em (match (y/yaml-emit coll-v) ((res/Ok out) (len out)) ((res/Err _) -1)))
+         (tce-ms (fx/ (fx- (sys-time-ns) tce0) 1000000))
+         (tcj0 (sys-time-ns))
+         (coll-js (match (y/yaml-to-json-str coll-v) ((res/Ok out) (len out)) ((res/Err _) -1)))
+         (tcj-ms (fx/ (fx- (sys-time-ns) tcj0) 1000000))
+         ;; A repeat past the probe cap still fails, whether it arrives at the switch or well after it.
+         (coll-dup (and (not (res/ok-p (y/yaml-parse (cat (build-coll-lines 0 32 (strbuf-new 512)) (coll-key 0) ": 2\n"))))
+                        (not (res/ok-p (y/yaml-parse (cat (build-coll-lines 0 64 (strbuf-new 1024)) (coll-key 0) ": 2\n")))))))
     (cond
       ((or (fx< t1 0) (fx< t2 0) (fx< t3 0) (fx< t4 0) (fx< t5 0))
        "FAIL: bomb was not rejected")
       ((or (fx>= t1 2000) (fx>= t2 2000) (fx>= t3 1000) (fx>= t4 2000) (fx>= t5 2000))
        (cat "FAIL: rejection took bin26=" (str t1) " dec10=" (str t2)
             " str_amp=" (str t3) " depth_alias=" (str t4) " nest200=" (str t5) " us"))
-      ((or (not em-ok) (not dup-ok) (not mrg-ok) (not mm-ok) (not dd-ok) (not fa-ok))
+      ((or (not em-ok) (not dup-ok) (not mrg-ok) (not mm-ok) (not dd-ok) (not fa-ok)
+           (not (fx= coll-n 32000)) (fx< coll-em 0) (fx< coll-js 0) (not coll-dup))
        "FAIL: linear workload failed")
-      ((or (fx>= te-ms 500) (fx>= td-ms 500) (fx>= tm-ms 500) (fx>= tmm-ms 50) (fx>= tdd-ms 15) (fx>= tfa-ms 15))
+      ((or (fx>= te-ms 500) (fx>= td-ms 500) (fx>= tm-ms 500) (fx>= tmm-ms 50) (fx>= tdd-ms 15) (fx>= tfa-ms 15)
+           (fx>= tcp-ms 500) (fx>= tce-ms 500) (fx>= tcj-ms 500))
        (cat "FAIL: linear workload too slow emit50k=" (str te-ms) "ms dup20k=" (str td-ms)
-            "ms mrg20k=" (str tm-ms) "ms mrgdag=" (str tmm-ms) "ms dupdag=" (str tdd-ms) "ms fastanc=" (str tfa-ms) "ms"))
+            "ms mrg20k=" (str tm-ms) "ms mrgdag=" (str tmm-ms) "ms dupdag=" (str tdd-ms) "ms fastanc=" (str tfa-ms)
+            "ms coll32k_parse=" (str tcp-ms) "ms coll32k_emit=" (str tce-ms) "ms coll32k_json=" (str tcj-ms) "ms"))
       (t (cat "YAML_BOMB_OK bin26=" (str t1) "us dec10=" (str t2) "us str_amp=" (str t3)
               "us depth_alias=" (str t4) "us nest200=" (str t5) "us emit50k=" (str te-ms)
               "ms dup20k=" (str td-ms) "ms mrg20k=" (str tm-ms) "ms mrgdag=" (str tmm-ms)
-              "ms dupdag=" (str tdd-ms) "ms fastanc=" (str tfa-ms) "ms")))))
+              "ms dupdag=" (str tdd-ms) "ms fastanc=" (str tfa-ms) "ms coll32k_parse=" (str tcp-ms)
+              "ms coll32k_emit=" (str tce-ms) "ms coll32k_json=" (str tcj-ms) "ms")))))

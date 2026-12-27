@@ -230,8 +230,21 @@
         (_ nil))
       ;; Single-doc yaml-parse rejects multi-doc streams
       (err-has? (y/yaml-parse "---\n1\n---\n2\n") "multiple documents")
-      ;; Anchors do not leak across documents
-      (err-has? (y/yaml-parse-all "---\na: &x 1\n---\nb: *x\n") "undefined alias"))))
+      ;; Anchors do not leak across documents (including >=512B repeated alias blocks in KCache replay)
+      (err-has? (y/yaml-parse-all "---\na: &x 1\n---\nb: *x\n") "undefined alias")
+      (let* ((blk "  - k0: 1\n    env:\n      - name: A\n        value: *x\n      - name: B\n        value: w\n    z: 1\n")
+             (blks (cat blk blk blk blk))
+             (redef (cat "---\nbase: &x one\nitems:\n" blks "---\nbase: &x two\nitems:\n" blks))
+             (miss (cat "---\nbase: &x one\nitems:\n" blks "---\nbase: 1\nitems:\n" blks)))
+        (and
+          (err-has? (y/yaml-parse-all miss) "undefined alias")
+          (match (y/yaml-parse-all redef)
+            ((res/Ok docs)
+             (and (fx= (len docs) 2)
+                  (match (y/yaml-emit (car (cdr docs)))
+                    ((res/Ok em) (and (fx< (string-find em "one" 0) 0) (fx>= (string-find em "value: two" 0) 0)))
+                    (_ nil))))
+            (_ nil)))))))
 
 ;; Tests anchors, aliases, redefinition, merge keys (<<), cycle detection, and Billion Laughs rejection.
 (def- anchor-alias-bomb-tests () -> bool
@@ -712,7 +725,48 @@
       ;; Hostile malformed lines inside clean-LF fast path reject identically
       (err-has? (y/yaml-parse "a: 1\na: 2\n") "duplicate")
       (err-has? (y/yaml-parse "a: *missing\n") "undefined alias")
-      (err-has? (y/yaml-parse "a: [1, 2\n") "unterminated"))))
+      (err-has? (y/yaml-parse "a: [1, 2\n") "unterminated")
+      ;; Direct parser covers scalar and bare sequences, nested and pretty flow, and indented scalars.
+      (roundtrip-doc? "args:\n  - --port=80\n  - 3\n  - [x, {y: 2}]\n  -\n  -\n    k: v\nflow: [\n  {a: [1, 2]},\n  \"q\",\n]\nnested:\n  plain value\n"
+        (y/YMap (list (cons "args" (y/YSeq (list (y/YStr "--port=80") (y/YInt 3)
+                                                  (y/YSeq (list (y/YStr "x") (y/YMap (list (cons "y" (y/YInt 2)))))) (y/YNull)
+                                                  (y/YMap (list (cons "k" (y/YStr "v")))))))
+                      (cons "flow" (y/YSeq (list (y/YMap (list (cons "a" (y/YSeq (list (y/YInt 1) (y/YInt 2)))))) (y/YStr "q"))))
+                      (cons "nested" (y/YStr "plain value")))))
+      ;; Quoted, path, numeric, and spaced keys keep Core Schema canonical names.
+      (ok-yval? (y/yaml-parse "/v1/items:\n  $ref: schema\n  '200': ok\n  404: missing\nkey 1 name: v\n0x10: hex\n")
+        (y/YMap (list (cons "/v1/items" (y/YMap (list (cons "$ref" (y/YStr "schema")) (cons "200" (y/YStr "ok")) (cons "404" (y/YStr "missing")))))
+                      (cons "key 1 name" (y/YStr "v")) (cons "16" (y/YStr "hex")))))
+      ;; Scalar anchors and one merge key work directly, while a quoted merge-looking key stays literal.
+      (ok-yval? (y/yaml-parse "a: &x 1\nbase: &b {p: 1, q: 2}\nitem: {<<: {p: 9, r: 3}, p: 4, v: *x}\n")
+        (y/YMap (list (cons "a" (y/YInt 1)) (cons "base" (y/YMap (list (cons "p" (y/YInt 1)) (cons "q" (y/YInt 2)))))
+                      (cons "item" (y/YMap (list (cons "p" (y/YInt 4)) (cons "v" (y/YInt 1)) (cons "r" (y/YInt 3))))))))
+      (ok-yval? (y/yaml-parse "\"<<\": kept\n") (y/YMap (list (cons "<<" (y/YStr "kept")))))
+      ;; Multi-document budgets are cumulative, and anchors still cannot leak between documents.
+      (match (y/yaml-parse-all "---\na: 1\n...\n---\n- x\n---\nhello\n") ((res/Ok docs) (fx= (len docs) 3)) (_ nil))
+      (err-has? (y/yaml-parse-all-opts "a: 1\n---\nb: 2\n" (y/yamlopts-with-max-nodes (y/yaml-default-opts) 3)) "node count")
+      (err-has? (y/yaml-parse-all "a: &x 1\n---\nb: *x\n") "undefined alias")
+      ;; An anchored empty sequence item stays null instead of swallowing its same-indent siblings.
+      (ok-yval? (y/yaml-parse "- &x\n- 2\n") (y/YSeq (list (y/YNull) (y/YInt 2))))
+      (ok-yval? (y/yaml-parse "items:\n- &e\n- a\n- b\n") (y/YMap (list (cons "items" (y/YSeq (list (y/YNull) (y/YStr "a") (y/YStr "b")))))))
+      (ok-yval? (y/yaml-parse "- &a\n- &b\n- c\n") (y/YSeq (list (y/YNull) (y/YNull) (y/YStr "c"))))
+      ;; Genuinely nested anchored collections and a same-indent sequence under a key keep working.
+      (ok-yval? (y/yaml-parse "- &x\n  - a\n  - b\n- 2\n") (y/YSeq (list (y/YSeq (list (y/YStr "a") (y/YStr "b"))) (y/YInt 2))))
+      (ok-yval? (y/yaml-parse "a: &x\n- 1\n- 2\nb: *x\n")
+        (y/YMap (list (cons "a" (y/YSeq (list (y/YInt 1) (y/YInt 2)))) (cons "b" (y/YSeq (list (y/YInt 1) (y/YInt 2)))))))
+      ;; Anchor properties cannot be split across a line break, and an anchor name needs following space.
+      (err-has? (y/yaml-parse "y: &y 1\na: &x\n  *y\n") "alias cannot have anchor or tag")
+      (err-has? (y/yaml-parse "a: &x\n  &y 1\n") "duplicate anchor on single node")
+      (err-has? (y/yaml-parse "a: &x # c\n\n  &y 1\n") "duplicate anchor on single node")
+      (err-has? (y/yaml-parse "a: &x[1, 2]\nb: *x\n") "missing space after anchor")
+      (err-has? (y/yaml-parse "a: &x{k: 1}\n") "missing space after anchor")
+      ;; Column-0 document markers end pretty flow with the general parser's error, wherever they appear.
+      (err-has? (y/yaml-parse "[\n  1,\n...\n]\n") "unexpected document marker inside flow collection")
+      (err-has? (y/yaml-parse "{\n  a: 1,\n... : 2\n}\n") "unexpected document marker inside flow collection")
+      (err-has? (y/yaml-parse "{\n  a: 1,\n--- : 2\n}\n") "unexpected document marker inside flow collection")
+      (err-has? (y/yaml-parse "[a,\n... , b]\n") "unexpected document marker inside flow collection")
+      ;; Only the exact two-byte merge key merges; a longer or different '<' key stays an ordinary entry.
+      (ok-yval? (y/yaml-parse "<a: 1\nc: 3\n") (y/YMap (list (cons "<a" (y/YInt 1)) (cons "c" (y/YInt 3))))))))
 
 ;; Builds a YAML block mapping of n keys whose values are double-quoted (complex-value fast path).
 (def- mk-wide-quoted ((i i64) (n i64) (sb !strbuf)) -> !strbuf

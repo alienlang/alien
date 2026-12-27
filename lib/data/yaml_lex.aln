@@ -28,27 +28,11 @@
                     (self self (+ i 1) (cons (bytes-byte (if sp 1 0)) acc)))))))
       (go go 0 nil)))
 
-  ;; Generates a 256-byte RO-data table: 0..15 for ASCII hex digits, 255 otherwise.
-  (defmacro make-hex-lut ()
-    (let ((go (lambda (self i acc)
-                (if (= i 256)
-                  (bytes-concat (reverse acc))
-                  (let ((v (cond
-                             ((and (>= i 48) (<= i 57)) (- i 48))
-                             ((and (>= i 65) (<= i 70)) (- i 55))
-                             ((and (>= i 97) (<= i 102)) (- i 87))
-                             (t 255))))
-                    (self self (+ i 1) (cons (bytes-byte v) acc)))))))
-      (go go 0 nil)))
-
   ;; Static 256-byte plain-scalar scan table for block context.
   (def- plain-block-lut () -> str (make-plain-lut nil))
 
   ;; Static 256-byte plain-scalar scan table for flow context.
   (def- plain-flow-lut () -> str (make-plain-lut t))
-
-  ;; Static 256-byte hex nibble lookup table.
-  (def- hex-lut () -> str (make-hex-lut))
 
   ;; ---------------------------------------------------------------------------
   ;; Low-level character, UTF-8, and YAML 1.2 printable validation helpers
@@ -105,10 +89,10 @@
 
   ;; Returns 0..15 for an ASCII hex digit, or -1 otherwise.
   (def- hex-val ((b i64)) -> i64
-    (if (or (fx< b 0) (fx>= b 256))
-      -1
-      (let ((v (byte (hex-lut) b)))
-        (if (fx< v 16) v -1))))
+    (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+          ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+          ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+          (t -1)))
 
   ;; Broadcasts byte c (0..255) across all 8 lanes of an untagged u64 (compile-time constant fold when c is a literal).
   (defmacro swar8-u64 (c)
@@ -127,25 +111,8 @@
          (u64-or (u64-or yb--w (u64+ yb--w ,c01))
                  (u64-xor (u64+ yb--y ,c7f) (u64+ yb--y ,c60))))))
 
-  ;; 64-byte (8x u64) leaf 5-op SWAR ASCII+LF fast-scanner (left-linear 1-reg OR accumulator, zero spills, exact 16B hit locator).
-  (def- validate-clean-lf-swar ((s str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx<= (fx+ i 64) n)
-       (let* ((a0 (yaml-bad-raw (bytes-u64-at s i)))
-              (a1 (u64-or a0 (yaml-bad-raw (bytes-u64-at s (fx+ i 8)))))
-              (a2 (u64-or a1 (yaml-bad-raw (bytes-u64-at s (fx+ i 16)))))
-              (a3 (u64-or a2 (yaml-bad-raw (bytes-u64-at s (fx+ i 24)))))
-              (a4 (u64-or a3 (yaml-bad-raw (bytes-u64-at s (fx+ i 32)))))
-              (a5 (u64-or a4 (yaml-bad-raw (bytes-u64-at s (fx+ i 40)))))
-              (a6 (u64-or a5 (yaml-bad-raw (bytes-u64-at s (fx+ i 48)))))
-              (a (u64-or a6 (yaml-bad-raw (bytes-u64-at s (fx+ i 56))))))
-         (if (u64= (u64-and a 9259542123273814144) 0)
-           (validate-clean-lf-swar s (fx+ i 64) n)
-           (validate-clean-lf-16 s i (fx+ i 64)))))
-      ((fx<= (fx+ i 16) n) (validate-clean-lf-16 s i n))
-      ((fx< i n) i)
-      (t -1)))
-
+  ;; 16-byte leaf 5-op SWAR ASCII+LF fast-scanner (exact 16B hit locator).
+  (def- validate-clean-lf-swar ((s str) (i i64) (n i64)) -> i64 (validate-clean-lf-16 s i n))
   ;; 16-byte tail & hit-locator companion for validate-clean-lf-swar.
   (def- validate-clean-lf-16 ((s str) (i i64) (n i64)) -> i64
     (cond
@@ -521,8 +488,8 @@
     (cond
       ((fx= k 0) acc)
       ((fx>= i n) -1)
-      (t (let ((d (byte (hex-lut) (byte s i))))
-           (if (fx>= d 16) -1 (parse-hex-n s (fx+ i 1) n (fx- k 1) (fxor (fxshl acc 4) d)))))))
+      (t (let ((d (hex-val (byte s i))))
+           (if (fx< d 0) -1 (parse-hex-n s (fx+ i 1) n (fx- k 1) (fxor (fxshl acc 4) d)))))))
 
   ;; Appends cnt copies of byte b onto a strbuf.
   (def- push-repeat-byte! ((sb !strbuf) (b i64) (cnt i64)) -> !strbuf

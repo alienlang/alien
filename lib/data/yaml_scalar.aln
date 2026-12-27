@@ -11,11 +11,11 @@
           scan-and-intern-key scan-and-classify-plain check-coll-tag
           push-spaces-loop ascii-plain-safe? emit-map-key! push-json-str!
           fast-skip-lines fast-skip-doc-start fast-doc-end-ok? normalize-cr-to-lf
-          fast-seq-at-indent fast-tail-ok? fast-next-cont?
+          fast-seq-at-indent fast-tail-ok? fast-next-cont? anchor-next-prop?
           tab-coll-at? rest-of-line-empty? skip-doc-ends-loop
           slice-eq-fast? same-slice-eq? find-nl-swar hash-slice-128 extract-shape-pfx indent-lt-mi? scan-flow-uint
           YShape make-yshape yshape-mi yshape-slen yshape-pfx yshape-ks yshape-cmask
-          rev-small map-keys-fwd kvs-has? key-in-prefix? prefix-keys-map fbm-dup-step
+          rev-small map-keys-fwd kvs-has? key-in-prefix? prefix-keys-map fbm-dup-step dup-smap-step
           at-doc-start-pos? at-doc-end-pos? at-doc-marker-pos? push-str-max!
           push-seq-work push-map-work assoc-yval
           peek-key-kind-raw parse-block-props-ml-raw extract-json-keys
@@ -484,51 +484,22 @@
                (u64-and (u64+ (u64-xor bs--w (swar8-u64 34)) (swar8-u64 127))
                         (u64+ (u64-xor bs--w (swar8-u64 92)) (swar8-u64 127))))))
          (swar8-u64 128))))
-  ;; 8B->16B u64 SWAR '\n' (10) finder: checks 8B first (zero wasted 2nd load on short lines), 16B on long lines.
+  ;; 8B u64 SWAR '\n' (10) finder: one window at a time.
   (def- find-nl-swar ((s str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx<= (fx+ i 8) n)
-       (let ((m0 (nl-mask-u64 (bytes-u64-at s i))))
-         (if (not (u64= m0 0)) (fx+ i (swar8-hit m0))
-           (let ((i1 (fx+ i 8)))
-             (if (fx<= (fx+ i1 8) n)
-               (let ((m1 (nl-mask-u64 (bytes-u64-at s i1))))
-                 (if (u64= m1 0) (find-nl-swar s (fx+ i 16) n) (fx+ i1 (swar8-hit m1))))
-               (find-nl-swar s i1 n))))))
-      ((fx< i n) (if (fx= (byte s i) 10) i (find-nl-swar s (fx+ i 1) n)))
-      (t -1)))
-  ;; 8B->16B u64 SWAR finder for '\'' (39) or '\n' (10) extracting hit byte directly from loaded u64 (zero extra byte load).
+    (cond ((fx<= (fx+ i 8) n) (let ((m0 (nl-mask-u64 (bytes-u64-at s i)))) (if (u64= m0 0) (find-nl-swar s (fx+ i 8) n) (fx+ i (swar8-hit m0)))))
+          ((fx< i n) (if (fx= (byte s i) 10) i (find-nl-swar s (fx+ i 1) n))) (t -1)))
+  ;; 8B u64 SWAR finder for '\'' (39) or '\n' (10) extracting hit byte directly from loaded u64 (zero extra byte load).
   (def- find-sq-nl-swar ((s str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx<= (fx+ i 8) n)
-       (let* ((w0 (bytes-u64-at s i)) (m0 (sq-nl-u64 w0)))
-         (if (not (u64= m0 0))
-           (let* ((tz (i64-ctz m0)) (hit (fx+ i (fxshr tz 3))))
-             (if (u64>= (u64-and (u64-shr w0 (fxand tz -8)) 255) 128) (find-sq-nl-swar s (fx+ hit 1) n) hit))
-           (let ((i1 (fx+ i 8)))
-             (if (fx<= (fx+ i1 8) n)
-               (let* ((w1 (bytes-u64-at s i1)) (m1 (sq-nl-u64 w1)))
-                 (if (u64= m1 0) (find-sq-nl-swar s (fx+ i 16) n)
-                   (let* ((tz1 (i64-ctz m1)) (hit (fx+ i1 (fxshr tz1 3))))
-                     (if (u64>= (u64-and (u64-shr w1 (fxand tz1 -8)) 255) 128) (find-sq-nl-swar s (fx+ hit 1) n) hit))))
-               (find-sq-nl-swar s i1 n))))))
-      ((fx< i n) (let ((b (byte s i))) (if (or (fx= b 39) (fx= b 10)) i (find-sq-nl-swar s (fx+ i 1) n))))
-      (t n)))
-  ;; 8B->16B u64 SWAR finder for '"' (34), '\\' (92), < 32, or >= 128 using direct unboxed l.ctz (zero loads >= n).
+    (cond ((fx<= (fx+ i 8) n)
+           (let* ((w0 (bytes-u64-at s i)) (m0 (sq-nl-u64 w0)))
+             (if (u64= m0 0) (find-sq-nl-swar s (fx+ i 8) n)
+               (let* ((tz (i64-ctz m0)) (hit (fx+ i (fxshr tz 3))))
+                 (if (u64>= (u64-and (u64-shr w0 (fxand tz -8)) 255) 128) (find-sq-nl-swar s (fx+ hit 1) n) hit)))))
+          ((fx< i n) (let ((b (byte s i))) (if (or (fx= b 39) (fx= b 10)) i (find-sq-nl-swar s (fx+ i 1) n)))) (t n)))
+  ;; 8B u64 SWAR finder for '"' (34), '\\' (92), < 32, or >= 128 using direct unboxed l.ctz (zero loads >= n).
   (def- scan-dq-swar ((s str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx<= (fx+ i 8) n)
-       (let ((m0 (dq-spec-u64 (bytes-u64-at s i))))
-         (if (not (u64= m0 0)) (fx+ i (swar8-hit m0))
-           (let ((i1 (fx+ i 8)))
-             (if (fx<= (fx+ i1 8) n)
-               (let ((m1 (dq-spec-u64 (bytes-u64-at s i1))))
-                 (if (u64= m1 0) (scan-dq-swar s (fx+ i 16) n) (fx+ i1 (swar8-hit m1))))
-               (scan-dq-swar s i1 n))))))
-      ((fx< i n)
-       (let ((b (byte s i)))
-         (if (or (fx< b 32) (fx>= b 128) (fx= b 34) (fx= b 92)) i (scan-dq-swar s (fx+ i 1) n))))
-      (t n)))
+    (cond ((fx<= (fx+ i 8) n) (let ((m0 (dq-spec-u64 (bytes-u64-at s i)))) (if (u64= m0 0) (scan-dq-swar s (fx+ i 8) n) (fx+ i (swar8-hit m0)))))
+          ((fx< i n) (let ((b (byte s i))) (if (or (fx< b 32) (fx>= b 128) (fx= b 34) (fx= b 92)) i (scan-dq-swar s (fx+ i 1) n)))) (t n)))
   ;; Fast O(1) check whether non-blank/non-comment line at ls has indent strictly < mi (single u64 XOR+ctz for mi<=8).
   (def- indent-lt-mi? ((s str) (ls i64) (n i64) (mi i64) (k i64)) -> bool
     (cond
@@ -562,16 +533,12 @@
         ((and (fx>= slen 4) (fx< slen 8))
          (and (fx= (bytes-u32-at s lo) (bytes-u32-at cached 0))
               (fx= (bytes-u32-at s (fx- hi 4)) (bytes-u32-at cached (fx- slen 4)))))
-        ((and (fx>= slen 17) (fx<= slen 24))
-         (and (u64= (bytes-u64-at s lo) (bytes-u64-at cached 0))
-              (u64= (bytes-u64-at s (fx+ lo 8)) (bytes-u64-at cached 8))
-              (u64= (bytes-u64-at s (fx- hi 8)) (bytes-u64-at cached (fx- slen 8)))))
         (t (string-eq-at s lo cached)))
       nil))
   ;; Linear-probing helper over 120-slot first-write-wins key interner (stringp-refined -> zero rt_b_len/BigInt calls).
   (def- intern-slot-probe ((s str) (lo i64) (hi i64) (slen i64) (h i64) (probes i64) (kc (vec str)))
     -> (values str i64 (vec str))
-    (if (fx>= probes 8) (values (sub s lo hi) -1 kc)
+    (if (fx>= probes 2) (values (sub s lo hi) -1 kc)
       (let ((cached (at kc h)))
         (if (stringp cached)
           (let ((clen (len cached)))
@@ -591,12 +558,7 @@
           (if (stringp cached)
             (let ((clen (string-length cached)))
               (cond
-                ((and (fx= clen slen)
-                      (cond ((and (fx>= slen 4) (fx< slen 8))
-                             (and (fx= (bytes-u32-at s lo) (bytes-u32-at cached 0)) (fx= (bytes-u32-at s (fx- hi 4)) (bytes-u32-at cached (fx- slen 4)))))
-                            ((and (fx>= slen 8) (fx<= slen 16))
-                             (and (u64= (bytes-u64-at s lo) (bytes-u64-at cached 0)) (u64= (bytes-u64-at s (fx- hi 8)) (bytes-u64-at cached (fx- slen 8)))))
-                            (t (slice-eq-fast? s lo hi cached slen))))
+                ((and (fx= clen slen) (slice-eq-fast? s lo hi cached slen))
                  (values cached h kc))
                 ((fx= clen 0) (let ((st (sub s lo hi))) (values st h (put kc h st))))
                 (t (intern-slot-probe s lo hi slen (if (fx>= (fx+ h 1) 120) 0 (fx+ h 1)) 1 kc))))
@@ -661,47 +623,23 @@
                (u64-and (u64+ (u64-xor ps--w (swar8-u64 35)) (swar8-u64 127))
                         (u64+ (u64-xor ps--w (swar8-u64 58)) (swar8-u64 127))))))
          (swar8-u64 128))))
-  ;; Fast 1-load bytes-u32-at unsigned decimal integer scanner for flow collections `[8000, 443]` / `{weight: 10}`; stops at `,`, `]`, `}`.
+  ;; Unsigned decimal integer scanner for flow collections `[8000, 443]` / `{weight: 10}`; stops at `,`, `]`, `}`.
   (def- scan-flow-uint ((s str) (i i64) (eol i64) (acc i64) (nd i64)) -> (values i64 i64)
-    (cond
-      ((or (fx>= i eol) (fx> nd 15)) (values -1 -1))
-      ((and (fx<= (fx+ i 4) eol) (fx<= nd 12))
-       (let* ((w (bytes-u32-at s i)) (b0 (fxand w 255)) (b1 (fxand (fxshr w 8) 255))
-              (b2 (fxand (fxshr w 16) 255)) (b3 (fxshr w 24))
-              (d0 (fx- b0 48)) (d1 (fx- b1 48)) (d2 (fx- b2 48)))
-         (cond
-           ((or (fx= b0 44) (fx= b0 93) (fx= b0 125)) (values acc i))
-           ((or (fx< d0 0) (fx> d0 9)) (values -1 -1))
-           ((or (fx= b1 44) (fx= b1 93) (fx= b1 125)) (values (fx+ (fx* acc 10) d0) (fx+ i 1)))
-           ((or (fx< d1 0) (fx> d1 9)) (values -1 -1))
-           ((or (fx= b2 44) (fx= b2 93) (fx= b2 125)) (values (fx+ (fx* (fx+ (fx* acc 10) d0) 10) d1) (fx+ i 2)))
-           ((or (fx< d2 0) (fx> d2 9)) (values -1 -1))
-           ((or (fx= b3 44) (fx= b3 93) (fx= b3 125))
-            (values (fx+ (fx* (fx+ (fx* (fx+ (fx* acc 10) d0) 10) d1) 10) d2) (fx+ i 3)))
-           (t (scan-flow-uint s (fx+ i 3) eol (fx+ (fx* (fx+ (fx* (fx+ (fx* acc 10) d0) 10) d1) 10) d2) (fx+ nd 3))))))
-      (t (let ((b (byte s i)))
-           (cond
-             ((or (fx= b 44) (fx= b 93) (fx= b 125)) (values acc i))
-             ((and (fx>= b 48) (fx<= b 57)) (scan-flow-uint s (fx+ i 1) eol (fx+ (fx* acc 10) (fx- b 48)) (fx+ nd 1)))
-             (t (values -1 -1)))))))
-  ;; Tight 1-byte LUT safe-plain span scanner over s[i..n) (fallback after non-loop 16B SWAR prefix).
+    (if (or (fx>= i eol) (fx> nd 15)) (values -1 -1)
+      (let ((b (byte s i)))
+        (cond ((or (fx= b 44) (fx= b 93) (fx= b 125)) (values acc i))
+              ((and (fx>= b 48) (fx<= b 57)) (scan-flow-uint s (fx+ i 1) eol (fx+ (fx* acc 10) (fx- b 48)) (fx+ nd 1)))
+              (t (values -1 -1))))))
+  ;; Tight 1-byte LUT safe-plain span scanner over s[i..n) (fallback after the SWAR prefix).
   (def- scan-pnl-run ((s str) (i i64) (n i64) (lut str)) -> i64
     (if (and (fx< i n) (fx= (byte lut (byte s i)) 0)) (scan-pnl-run s (fx+ i 1) n lut) i))
-  ;; 8B->16B u64 SWAR safe-plain span scanner (extracts hit byte from loaded u64, zero extra byte load on ASCII).
+  ;; 8B u64 SWAR safe-plain span scanner (extracts hit byte from loaded u64, zero extra byte load on ASCII).
   (def- scan-pnl-swar ((s str) (i i64) (n i64)) -> i64
     (if (fx<= (fx+ i 8) n)
       (let* ((w0 (bytes-u64-at s i)) (m0 (pnl-spec-u64 w0)))
-        (if (not (u64= m0 0))
+        (if (u64= m0 0) (scan-pnl-swar s (fx+ i 8) n)
           (let* ((tz (i64-ctz m0)) (h (fx+ i (fxshr tz 3))))
-            (if (u64>= (u64-and (u64-shr w0 (fxand tz -8)) 255) 128) (scan-pnl-run s h n (pnl-lut)) h))
-          (let ((i1 (fx+ i 8)))
-            (if (fx<= (fx+ i1 8) n)
-              (let* ((w1 (bytes-u64-at s i1)) (m1 (pnl-spec-u64 w1)))
-                (if (u64= m1 0)
-                  (scan-pnl-swar s (fx+ i 16) n)
-                  (let* ((tz1 (i64-ctz m1)) (h1 (fx+ i1 (fxshr tz1 3))))
-                    (if (u64>= (u64-and (u64-shr w1 (fxand tz1 -8)) 255) 128) (scan-pnl-run s h1 n (pnl-lut)) h1))))
-              (scan-pnl-run s i1 n (pnl-lut))))))
+            (if (u64>= (u64-and (u64-shr w0 (fxand tz -8)) 255) 128) (scan-pnl-run s h n (pnl-lut)) h))))
       (scan-pnl-run s i n (pnl-lut))))
   ;; Single-pass 8B SWAR + LUT scan from s[i..n) until '\n' or ' #', rejecting ': '/':\n'.
   (def- scan-plain-to-nl ((s str) (i i64) (n i64) (last-nw i64) (prev-ws? bool)) -> (values i64 i64)
@@ -741,26 +679,13 @@
                (t
                 (scan-num-to-nl s lo (fx+ i 1) n (fx+ (fx* acc 10) d) (fx+ ndig 1) nil)))))
           ((and (fx= b 46) (fx<= ndig 15))
-           (let ((p1 (fx+ i 1))
-                 (mant (if neg? (fx- 0 acc) acc)))
-             (cond
-               ((and (fx<= ndig 14) (fx< (fx+ p1 1) n)
-                     (let ((d1 (fx- (byte s p1) 48))) (and (fx>= d1 0) (fx<= d1 9)))
-                     (fx= (byte s (fx+ p1 1)) 10))
-                (let ((fv (f64/ (f64 (fx+ (fx* mant 10) (fx- (byte s p1) 48))) 10.0)))
-                  (values 4 (fx+ p1 1) (fx+ p1 2) 0 (if neg? (f64* -1.0 fv) fv))))
-               ((and (fx<= ndig 13) (fx< (fx+ p1 2) n)
-                     (let ((d1 (fx- (byte s p1) 48)) (d2 (fx- (byte s (fx+ p1 1)) 48)))
-                       (and (fx>= d1 0) (fx<= d1 9) (fx>= d2 0) (fx<= d2 9)))
-                     (fx= (byte s (fx+ p1 2)) 10))
-                (let ((fv (f64/ (f64 (fx+ (fx* (fx+ (fx* mant 10) (fx- (byte s p1) 48)) 10) (fx- (byte s (fx+ p1 1)) 48))) 100.0)))
-                  (values 4 (fx+ p1 2) (fx+ p1 3) 0 (if neg? (f64* -1.0 fv) fv))))
-               (t
-                (let* ((nl (find-nl-swar s p1 n))
-                       (eol (if (fx< nl 0) n nl))
-                       (nxt (if (fx< nl 0) n (fx+ nl 1))))
-                  (bind (ok fv) (scan-simple-f64-frac s p1 eol mant ndig 0 neg?)
-                    (if (fx= ok 1) (values 4 eol nxt 0 fv) (values -2 lo n 0 0.0))))))))
+           (let* ((p1 (fx+ i 1))
+                  (mant (if neg? (fx- 0 acc) acc))
+                  (nl (find-nl-swar s p1 n))
+                  (eol (if (fx< nl 0) n nl))
+                  (nxt (if (fx< nl 0) n (fx+ nl 1))))
+             (bind (ok fv) (scan-simple-f64-frac s p1 eol mant ndig 0 neg?)
+               (if (fx= ok 1) (values 4 eol nxt 0 fv) (values -2 lo n 0 0.0)))))
           (t (values -2 lo n 0 0.0))))))
   ;; Fused single-pass plain scalar scanner + Core Schema classifier directly from s[p1..n) without prior EOL scan.
   ;; Returns (values kind te nxt iv fv): kind -1 = bail/error, 0 = str (s[p1..te)), 1 = null, 2 = bool, 3 = int, 4 = float.
@@ -829,18 +754,18 @@
               (scan-key-lut s i eol (key-lut))))
           (scan-key-lut s i eol (key-lut))))
       (scan-key-lut s i eol (key-lut))))
-  ;; Fast flow plain scalar scanner stopping at `,`, `]`, `}` (bails on '\n'); returns (values trimmed-end stop-pos) or (-1, -1).
+  ;; Fast flow plain scalar scanner stopping at `,`, `]`, `}`, or a line break; returns (values trimmed-end stop-pos) or (-1, -1).
   (def- scan-fast-flow-plain-loop ((s str) (i i64) (n i64) (last-nw i64) (prev-ws? bool)) -> (values i64 i64)
     (if (fx>= i n) (values -1 -1)
       (let ((b (byte s i)))
         (cond
           ((or (fx= b 44) (fx= b 93) (fx= b 125)) (values last-nw i))
-          ((fx= b 10) (values -1 -1))
+          ((fx= b 10) (values last-nw i))
           ((or (fx= b 32) (fx= b 9)) (scan-fast-flow-plain-loop s (fx+ i 1) n last-nw t))
           ((or (fx= b 91) (fx= b 123) (fx= b 58)) (values -1 -1))
           ((and (fx= b 35) prev-ws?) (values -1 -1))
           (t (scan-fast-flow-plain-loop s (fx+ i 1) n (fx+ i 1) nil))))))
-  ;; Entry for single-line flow plain scalar starting at s[p..eol); rejects indicator starts.
+  ;; Entry for a flow plain scalar starting at s[p..eol); rejects indicator starts.
   (def- scan-fast-flow-plain ((s str) (p i64) (eol i64)) -> (values i64 i64)
     (if (fx>= p eol) (values -1 -1)
       (let ((b0 (byte s p)))
@@ -928,7 +853,7 @@
                  (let (((sb !strbuf) (strbuf-push-byte! (strbuf-push-slice! (strbuf-new (fx+ (fx- j start) 64)) s start j) out)))
                    (scan-fast-dq-sb sb s (fx+ j 2) n)))))
             (t (values "" -1)))))))
-  ;; Escaped single-line single-quoted loop via 1-pass 16B SWAR find-sq-nl-swar (sb param 0, zero-copy FBIP freeze).
+  ;; Escaped single-line single-quoted loop via 1-pass SWAR find-sq-nl-swar (sb param 0, zero-copy FBIP freeze).
   (def- scan-fast-sq-sb ((sb !strbuf) (s str) (p i64) (n i64)) -> (values str i64)
     (let ((j (find-sq-nl-swar s p n)))
       (if (or (fx>= j n) (not (fx= (byte s j) 39))) (values "" -1)
@@ -936,23 +861,13 @@
           (if (and (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 39))
             (scan-fast-sq-sb (strbuf-push-byte! s1 39) s (fx+ j 2) n)
             (values (strbuf-to-str s1) (fx+ j 1)))))))
-  ;; Fast single-line single-quoted scalar starting at '\'' (p) within s[p..n); 1-pass 16B SWAR, zero-slack exact strbuf on 1-'' strings.
+  ;; Fast single-line single-quoted scalar starting at '\'' (p) within s[p..n); 1-pass SWAR.
   (def- scan-fast-squote ((s str) (p i64) (n i64)) -> (values str i64)
     (let* ((start (fx+ p 1)) (j (find-sq-nl-swar s start n)))
-      (cond
-        ((or (fx>= j n) (not (fx= (byte s j) 39))) (values "" -1))
-        ((and (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 39))
-         (let* ((p2 (fx+ j 2)) (j2 (find-sq-nl-swar s p2 n)))
-           (cond
-             ((or (fx>= j2 n) (not (fx= (byte s j2) 39))) (values "" -1))
-             ((and (fx< (fx+ j2 1) n) (fx= (byte s (fx+ j2 1)) 39))
-              (scan-fast-sq-sb
-                (strbuf-push-slice! (strbuf-push-slice! (strbuf-new (fx+ (fx- j2 start) 48)) s start (fx+ j 1)) s p2 (fx+ j2 1))
-                s (fx+ j2 2) n))
-             (t (let* ((pl (fx- (fx+ j 1) start)) ((s0 !strbuf) (strbuf-new (fx- j2 start)))
-                       ((s1 !strbuf) (cond ((fx= pl 4) (strbuf-push-u32! s0 (bytes-u32-at s start))) ((fx= pl 8) (strbuf-push-u64! s0 (bytes-u64-at s start))) (t (strbuf-push-slice! s0 s start (fx+ j 1))))))
-                  (values (strbuf-to-str (strbuf-push-slice! s1 s p2 j2)) (fx+ j2 1)))))))
-        (t (values (sub s start j) (fx+ j 1))))))
+      (cond ((or (fx>= j n) (not (fx= (byte s j) 39))) (values "" -1))
+            ((and (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 39))
+             (scan-fast-sq-sb (strbuf-push-slice! (strbuf-new (fx+ (fx- j start) 48)) s start (fx+ j 1)) s (fx+ j 2) n))
+            (t (values (sub s start j) (fx+ j 1))))))
   ;; Static 64-LF string for O(1) inline blank-line pushes without touching !strbuf in a user helper (keeps rt_fbip_strbuf_to_str!).
   (def- nls64 () -> str "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n")
   ;; Inline macro pushing cnt LF bytes (0..64) onto sb using only strbuf primitives so rt_fbip_strbuf_to_str fires!
@@ -963,70 +878,37 @@
              ((fx= pn--c 2) (strbuf-push-u16! ,sb 2570))
              (t (strbuf-push-slice! ,sb (nls64) 0 pn--c)))))
   ;; 5-param literal '|' / folded '>' block scalar loop (sb param 0, packed cfb = cind|(folded<<24)|(hasc<<25)|(blanks<<26));
-  ;; single-load w7 handles cind=6 content lines, blank lines, and <6 block-end exits with zero skip-spaces calls!
+  ;; the generic loop keeps a cind=6 indent check.
   (def- scan-fast-bs-loop ((sb !strbuf) (s str) (p i64) (n i64) (cfb i64)) -> (values str i64)
-    (if (and (fx= (fxand cfb -16777217) 33554438) (fx<= (fx+ p 7) n))
-      (let* ((w7 (bytes-u56-at s p)) (lo6 (fxand w7 281474976710655)) (b6 (fxshr w7 48)))
-        (cond
-          ((and (fx= lo6 35322350018592) (not (fx= b6 32)) (not (fx= b6 9)) (not (fx= b6 10)))
-           (let* ((nl0 (bytes-find-byte s (fx+ p 7) 10)) (nl (if (or (fx< nl0 0) (fx>= nl0 n)) -1 nl0)) (lit? (fx= cfb 33554438)))
-             (if (fx< nl 0)
-               (values (strbuf-to-str (strbuf-push-slice! sb s (if lit? (fx+ p 6) (fx+ p 5)) n)) n)
-               (scan-fast-bs-loop (strbuf-push-slice! sb s (if lit? (fx+ p 6) (fx+ p 5)) (if lit? (fx+ nl 1) nl)) s (fx+ nl 1) n cfb))))
-          ((fx= (fxand w7 255) 10)
-           (let ((p1 (fx+ p 1)))
-             (if (and (fx<= (fx+ p1 7) n)
-                      (let* ((wn (bytes-u56-at s p1)) (bn (fxshr wn 48)))
-                        (and (fx= (fxand wn 281474976710655) 35322350018592) (not (fx= bn 32)) (not (fx= bn 9)) (not (fx= bn 10)))))
-               (let* ((nl0 (bytes-find-byte s (fx+ p1 7) 10)) (nl (if (or (fx< nl0 0) (fx>= nl0 n)) -1 nl0))
-                      (lit? (fx= cfb 33554438))
-                      ((s1 !strbuf) (strbuf-push-slice! (strbuf-push-byte! sb 10) s (fx+ p1 6) (cond ((fx< nl 0) n) (lit? (fx+ nl 1)) (t nl)))))
-                 (if (fx< nl 0) (values (strbuf-to-str s1) n) (scan-fast-bs-loop s1 s (fx+ nl 1) n cfb)))
-               (scan-fast-bs-loop sb s p1 n (fx+ cfb 67108864)))))
-          ((let* ((d (fxxor lo6 35322350018592)) (k (if (fx= d 0) 6 (fxshr (i64-ctz d) 3)))
-                  (bk (fxand (fxshr w7 (fxshl k 3)) 255)))
-             (and (fx< k 6) (not (fx= bk 10)) (not (fx= bk 9))))
-           (values (strbuf-to-str (if (fx= cfb 50331654) (strbuf-push-byte! sb 10) sb)) p))
-          (t (let* ((sp (lex/skip-spaces-idx s p n)) (ind (fx- sp p)) (folded? (fx= cfb 50331654)))
-               (cond
-                 ((or (fx>= sp n) (fx= (byte s sp) 10))
-                  (if (fx> ind 6) (values "" -1)
-                    (scan-fast-bs-loop sb s (if (fx>= sp n) n (fx+ sp 1)) n (fx+ cfb 67108864))))
-                 ((or (fx= (byte s sp) 9) (and folded? (fx> ind 6))) (values "" -1))
-                 ((fx< ind 6) (values (strbuf-to-str (if folded? (strbuf-push-byte! sb 10) sb)) p))
-                 (t (let* ((nl0 (bytes-find-byte s (fx+ sp 1) 10)) (nl (if (or (fx< nl0 0) (fx>= nl0 n)) -1 nl0))
-                           ((s1 !strbuf) (if folded? (strbuf-push-byte! sb 32) sb))
-                           ((s2 !strbuf) (strbuf-push-slice! s1 s (fx+ p 6) (cond ((fx< nl 0) n) (folded? nl) (t (fx+ nl 1))))))
-                      (if (fx< nl 0) (values (strbuf-to-str s2) n) (scan-fast-bs-loop s2 s (fx+ nl 1) n cfb)))))))))
-      (let ((cind (fxand cfb 16777215)) (folded? (not (fx= (fxand cfb 16777216) 0)))
-            (hasc? (not (fx= (fxand cfb 33554432) 0))) (blanks (fxshr cfb 26)))
-        (cond
-          ((fx>= p n) (values (strbuf-to-str (if (and folded? hasc?) (strbuf-push-byte! sb 10) sb)) n))
-          ((fx= (byte s p) 10)
-           (if (fx>= blanks 63) (values "" -1) (scan-fast-bs-loop sb s (fx+ p 1) n (fx+ cfb 67108864))))
-          (t
-           (let* ((sp (if (and (fx= cind 6) (fx<= (fx+ p 7) n)
-                               (let* ((w7 (bytes-u56-at s p)) (b6 (fxshr w7 48)))
-                                 (and (fx= (fxand w7 281474976710655) 35322350018592) (not (fx= b6 32)))))
-                        (fx+ p 6) (lex/skip-spaces-idx s p n)))
-                  (ind (fx- sp p)))
-             (cond
-               ((or (fx>= sp n) (fx= (byte s sp) 10))
-                (if (or (fx> ind cind) (fx>= blanks 63)) (values "" -1)
-                  (scan-fast-bs-loop sb s (if (fx>= sp n) n (fx+ sp 1)) n (fx+ cfb 67108864))))
-               ((fx= (byte s sp) 9) (values "" -1))
-               ((fx< ind cind) (values (strbuf-to-str (if (and folded? hasc?) (strbuf-push-byte! sb 10) sb)) p))
-               ((and folded? (fx> ind cind)) (values "" -1))
-               (t
-                (let* ((nl0 (bytes-find-byte s (fx+ sp 1) 10)) (nl (if (or (fx< nl0 0) (fx>= nl0 n)) -1 nl0))
-                       ((s1 !strbuf)
-                        (cond ((not hasc?) (push-nl-inline! sb blanks))
-                              (folded? (if (fx= blanks 0) (strbuf-push-byte! sb 32) (push-nl-inline! sb blanks)))
-                              (t (push-nl-inline! sb blanks))))
-                       (end (cond ((fx< nl 0) n) (folded? nl) (t (fx+ nl 1))))
-                       ((s2 !strbuf) (strbuf-push-slice! s1 s (fx+ p cind) end)))
-                  (if (fx< nl 0) (values (strbuf-to-str s2) n)
-                    (scan-fast-bs-loop s2 s (fx+ nl 1) n (fxor (fxand cfb 33554431) 33554432))))))))))))
+    (let ((cind (fxand cfb 16777215)) (folded? (not (fx= (fxand cfb 16777216) 0)))
+          (hasc? (not (fx= (fxand cfb 33554432) 0))) (blanks (fxshr cfb 26)))
+      (cond
+        ((fx>= p n) (values (strbuf-to-str (if (and folded? hasc?) (strbuf-push-byte! sb 10) sb)) n))
+        ((fx= (byte s p) 10)
+         (if (fx>= blanks 63) (values "" -1) (scan-fast-bs-loop sb s (fx+ p 1) n (fx+ cfb 67108864))))
+        (t
+         (let* ((sp (if (and (fx= cind 6) (fx<= (fx+ p 7) n)
+                             (let* ((w7 (bytes-u56-at s p)) (b6 (fxshr w7 48)))
+                               (and (fx= (fxand w7 281474976710655) 35322350018592) (not (fx= b6 32)))))
+                      (fx+ p 6) (lex/skip-spaces-idx s p n)))
+                (ind (fx- sp p)))
+           (cond
+             ((or (fx>= sp n) (fx= (byte s sp) 10))
+              (if (or (fx> ind cind) (fx>= blanks 63)) (values "" -1)
+                (scan-fast-bs-loop sb s (if (fx>= sp n) n (fx+ sp 1)) n (fx+ cfb 67108864))))
+             ((fx= (byte s sp) 9) (values "" -1))
+             ((fx< ind cind) (values (strbuf-to-str (if (and folded? hasc?) (strbuf-push-byte! sb 10) sb)) p))
+             ((and folded? (fx> ind cind)) (values "" -1))
+             (t
+              (let* ((nl0 (bytes-find-byte s (fx+ sp 1) 10)) (nl (if (or (fx< nl0 0) (fx>= nl0 n)) -1 nl0))
+                     ((s1 !strbuf)
+                      (cond ((not hasc?) (push-nl-inline! sb blanks))
+                            (folded? (if (fx= blanks 0) (strbuf-push-byte! sb 32) (push-nl-inline! sb blanks)))
+                            (t (push-nl-inline! sb blanks))))
+                     (end (cond ((fx< nl 0) n) (folded? nl) (t (fx+ nl 1))))
+                     ((s2 !strbuf) (strbuf-push-slice! s1 s (fx+ p cind) end)))
+                (if (fx< nl 0) (values (strbuf-to-str s2) n)
+                  (scan-fast-bs-loop s2 s (fx+ nl 1) n (fxor (fxand cfb 33554431) 33554432)))))))))))
   ;; Fast clip-chomp literal '|' or folded '>' block scalar scanner at s[p] (SIMD '\n', zero realloc for <= 272B blocks).
   (def- scan-fast-block-scalar ((s str) (p i64) (n i64) (parent-indent i64)) -> (values str i64)
     (let* ((folded? (fx= (byte s p) 62))
@@ -1066,17 +948,8 @@
   ;; Zero-alloc u64 SWAR equality between two equal-length spans s[a..a+n) and s[b..b+n) inside the same buffer s.
   (def same-slice-eq? ((s str) (a i64) (b i64) (n i64)) -> bool
     (cond
-      ((fx>= n 8)
-       (and (u64= (bytes-u64-at s a) (bytes-u64-at s b))
-            (cond ((fx<= n 16) (u64= (bytes-u64-at s (fx- (fx+ a n) 8)) (bytes-u64-at s (fx- (fx+ b n) 8))))
-                  ((fx<= n 32) (and (u64= (bytes-u64-at s (fx+ a 8)) (bytes-u64-at s (fx+ b 8))) (u64= (bytes-u64-at s (fx- (fx+ a n) 16)) (bytes-u64-at s (fx- (fx+ b n) 16))) (u64= (bytes-u64-at s (fx- (fx+ a n) 8)) (bytes-u64-at s (fx- (fx+ b n) 8)))))
-                  ((fx<= n 48)
-                   (and (u64= (bytes-u64-at s (fx+ a 8)) (bytes-u64-at s (fx+ b 8)))
-                        (u64= (bytes-u64-at s (fx+ a 16)) (bytes-u64-at s (fx+ b 16)))
-                        (u64= (bytes-u64-at s (fx- (fx+ a n) 24)) (bytes-u64-at s (fx- (fx+ b n) 24)))
-                        (u64= (bytes-u64-at s (fx- (fx+ a n) 16)) (bytes-u64-at s (fx- (fx+ b n) 16)))
-                        (u64= (bytes-u64-at s (fx- (fx+ a n) 8)) (bytes-u64-at s (fx- (fx+ b n) 8)))))
-                  (t (same-slice-eq? s (fx+ a 8) (fx+ b 8) (fx- n 8))))))
+      ((fx> n 16) (and (u64= (bytes-u64-at s a) (bytes-u64-at s b)) (same-slice-eq? s (fx+ a 8) (fx+ b 8) (fx- n 8))))
+      ((fx>= n 8) (and (u64= (bytes-u64-at s a) (bytes-u64-at s b)) (u64= (bytes-u64-at s (fx- (fx+ a n) 8)) (bytes-u64-at s (fx- (fx+ b n) 8)))))
       ((fx>= n 4) (and (fx= (bytes-u32-at s a) (bytes-u32-at s b)) (fx= (bytes-u32-at s (fx- (fx+ a n) 4)) (bytes-u32-at s (fx- (fx+ b n) 4)))))
       ((fx>= n 2) (and (fx= (bytes-u16-at s a) (bytes-u16-at s b)) (or (fx= n 2) (fx= (byte s (fx+ a 2)) (byte s (fx+ b 2))))))
       ((fx= n 1) (fx= (byte s a) (byte s b))) (t t)))
@@ -1152,7 +1025,7 @@
           (strbuf-clear! sb)
           (let ((qs (quote-json-loop! s 0 (len s) (strbuf-push-byte! (strbuf-new need) 34))))
             (strbuf-push-str! sb qs))))))
-  ;; Advances ls past blank and `#`-comment lines (LF-only); returns (values next-p next-ls) or (-1, -1) on tab/doc-marker.
+  ;; Advances ls past blank and `#`-comment lines (LF-only); returns (values next-p next-ls), stops at a document marker, or (-1, -1) on a tab.
   (def- fast-skip-lines ((s str) (ls i64) (n i64)) -> (values i64 i64)
     (if (fx>= ls n) (values n n)
       (let ((sp (lex/skip-spaces-idx s ls n)))
@@ -1162,8 +1035,15 @@
           ((fx= (byte s sp) 35)
            (let ((nl (find-nl-swar s sp n))) (if (fx< nl 0) (values n n) (fast-skip-lines s (fx+ nl 1) n))))
           ((fx= (byte s sp) 9) (values -1 -1))
-          ((and (fx= sp ls) (or (lex/doc-marker-at? s sp n 45) (lex/doc-marker-at? s sp n 46))) (values -1 -1))
+          ((and (fx= sp ls) (or (lex/doc-marker-at? s sp n 45) (lex/doc-marker-at? s sp n 46))) (values sp ls))
           (t (values sp ls))))))
+  ;; Returns t when an anchor ends its line and the next content line opens with '&' or '*', which the
+  ;; general parser must reject as a duplicate anchor or an anchored alias.
+  (def- anchor-next-prop? ((s str) (vp i64) (n i64)) -> bool
+    (and (fx< vp n) (let ((b (byte s vp))) (or (fx= b 10) (fx= b 35)))
+         (let ((nxt (if (fx= (byte s vp) 10) (fx+ vp 1) (let ((nl (find-nl-swar s vp n))) (if (fx< nl 0) n (fx+ nl 1))))))
+           (bind (np _ls) (fast-skip-lines s nxt n)
+             (and (fx>= np 0) (fx< np n) (let ((c (byte s np))) (or (fx= c 38) (fx= c 42))))))))
   ;; Skips leading blanks, comments, and one optional bare `---` document-start line (no directives) for try-fast-parse-doc.
   (def- fast-skip-doc-start ((s str) (ls i64) (n i64)) -> (values i64 i64)
     (if (fx>= ls n) (values n n)
@@ -1249,14 +1129,49 @@
   ;; Inserts the first cnt keys of kvs into map acc when promoting duplicate checking from linear scan to HAMT.
   (def- (prefix-keys-map v) ((kvs (list (pair str v))) (cnt i64) (acc (map str bool))) -> (map str bool)
     (if (or (fx<= cnt 0) (null kvs)) acc (prefix-keys-map (cdr kvs) (fx- cnt 1) (put acc (car (car kvs)) t))))
-  ;; Checks duplicate key on warmup block map via O(1)-amortized small-list (<= 16) + HAMT fallback (zero 120-bit bitmask bloat).
-  (def- (fbm-dup-step v) ((kstr str) (kvs (list (pair str v))) (cnt i64) (seen (? (map str bool)))) -> (values bool (? (map str bool)))
-    (cond
-      ((null seen)
-       (if (kvs-has? kvs kstr) (values nil nil)
-         (values t (if (fx< cnt 16) nil (put (prefix-keys-map kvs cnt (map)) kstr t)))))
-      ((has seen kstr) (values nil seen))
-      (t (values t (put seen kstr t)))))
+  ;; Hashes every byte of s in 4-byte windows; it is not seeded, so the probe cap below bounds crafted collisions.
+  (def- key-hash ((s str) (i i64) (n i64) (h i64)) -> i64
+    (cond ((fx<= (fx+ i 4) n) (key-hash s (fx+ i 4) n (fx* (fxxor h (bytes-u32-at s i)) 2654435761)))
+          ((fx< i n) (key-hash s (fx+ i 1) n (fx* (fxxor h (byte s i)) 2654435761)))
+          (t h)))
+  ;; Probes at most lim slots of the key table from i and inserts k; an empty table means a duplicate,
+  ;; while a 2-slot sentinel means crafted collisions exhausted the probe budget.
+  (def- seen-add! ((tb (!vec (? str))) (k str) (i i64) (lim i64)) -> (!vec (? str))
+    (if (fx= lim 0) (vec-make 2 nil)
+      (let ((e (vec-ref tb i)) (m (fx- (len tb) 1)))
+        (cond ((null e) (put tb i k))
+              ((or (eq e k) (equal e k)) (vec-make 0 nil))
+              (t (seen-add! tb k (fxand (fx+ i 1) m) (fx- lim 1)))))))
+  ;; Inserts k with a 32-probe cap, propagating the duplicate or collision sentinel through promotion and rehashing.
+  (def- seen-put! ((tb (!vec (? str))) (k str)) -> (!vec (? str))
+    (if (fx<= (len tb) 2) tb
+      (let ((m (fx- (len tb) 1))) (seen-add! tb k (fxand (fxshr (key-hash k 0 (len k) (len k)) 16) m) 32))))
+  ;; Copies live keys from old[i..] into tb; old is borrowed here because its owner has already given it up.
+  (def- seen-rehash! ((old (vec (? str))) (i i64) (tb (!vec (? str)))) -> (!vec (? str))
+    (if (fx>= i (len old)) tb
+      (let ((e (vec-ref old i))) (seen-rehash! old (fx+ i 1) (if (null e) tb (seen-put! tb e))))))
+  ;; Adds the keys of kvs to tb when a block mapping outgrows its linear duplicate scan.
+  (def- (seen-fill! v) ((kvs (list (pair str v))) (tb (!vec (? str)))) -> (!vec (? str))
+    (if (null kvs) tb (seen-fill! (cdr kvs) (seen-put! tb (car (car kvs))))))
+  ;; Checks a mapping key with a small linear scan, then a mutable table that quadruples at half load. The
+  ;; first cnt entries of kvs are the previous keys (the emitter presizes its table, so it skips the scan);
+  ;; callers own the seeded-map state because uniqueness cannot ride inside a values return.
+  (def- (fbm-dup-step v) ((kstr str) (kvs (list (pair str v))) (cnt i64) (seen (!vec (? str))) (smap (? (map str bool)))) -> (!vec (? str))
+    (let ((sz (len seen)))
+      (cond
+        ((fx< sz 2)
+         (cond
+           ((kvs-has? kvs kstr) (vec-make 0 nil))
+           ((fx< cnt 16) seen)
+           (t (seen-put! (seen-fill! kvs (vec-make 256 nil)) kstr))))
+        ((fx= sz 2) (if (and (not (null smap)) (has smap kstr)) (vec-make 0 nil) seen))
+        ((fx> (fxshl (fx+ cnt 1) 1) sz) (seen-put! (seen-rehash! seen 0 (vec-make (fxshl sz 2) nil)) kstr))
+        (t (seen-put! seen kstr)))))
+  ;; Advances the seeded-map side of duplicate checking once the table gives up: the first cnt keys of kvs
+  ;; plus kstr convert to a map (nil when kstr repeats one), and an existing map simply gains kstr.
+  (def- (dup-smap-step v) ((smap (? (map str bool))) (kvs (list (pair str v))) (cnt i64) (kstr str)) -> (? (map str bool))
+    (if (not (null smap)) (put smap kstr t)
+      (let ((m (prefix-keys-map kvs cnt (map)))) (if (has m kstr) nil (put m kstr t)))))
   ;; Returns t when p starts a column-0 YAML document start marker (`---`).
   (def- at-doc-start-pos? ((s str) (p i64) (ls i64) (n i64)) -> bool
     (and (fx= p ls) (lex/doc-marker-at? s p n 45)))
@@ -1305,7 +1220,7 @@
                           (lex/skip-spaces-idx s (fx+ dp 2) end-ls) -1))
                       (fx+ ls mi)))
               (col (if (fx>= col0 0) (fx+ col0 kl) -1)))
-         (if (or (fx< col0 0) (fx>= (fx+ col 1) end-ls) (not (fx= (byte s col) 58)) (not (string-eq-at s col0 k)))
+         (if (or (equal k "<<") (fx< col0 0) (fx>= (fx+ col 1) end-ls) (not (fx= (byte s col) 58)) (not (string-eq-at s col0 k)))
            (values pfx ks 0 0)
            (let* ((b1 (byte s (fx+ col 1)))
                   (vp (cond ((fx= b1 32) (fx+ col 2)) ((fx= b1 10) (fx+ col 1)) (t -1)))
