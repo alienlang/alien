@@ -632,13 +632,13 @@
   (def sample-ntt-x4-at ((dst !i64-vec) (o i64) (s0 str) (s1 str) (s2 str) (s3 str) (cnt i64)) -> !i64-vec
     (sample-x4-loop dst o (sha3/shake-x4 s0 s1 s2 s3 168 504) 0 cnt))
 
-  ;; SamplePolyCBD_2: decode 8 coefficients per 32-bit word (32 iterations instead of 256).
-  (def- cbd2-loop ((dst !i64-vec) (o i64) (buf str) (w-idx i64)) -> !i64-vec
-    (if (fx>= w-idx 32)
+  ;; SamplePolyCBD_2: decode 8 coefficients per 32-bit word at buf[i], to dst[p..end). The end is explicit, here and in
+  ;; cbd3-loop, so that the constant-time checker can follow the public store position.
+  (def- cbd2-loop ((dst !i64-vec) (p i64) (end i64) (buf str) (i i64)) -> !i64-vec
+    (if (fx>= p end)
       dst
-      (let* ((w (bytes-u32-at buf (fxshl w-idx 2)))
+      (let* ((w (bytes-u32-at buf i))
              (d (fx+ (fxand w 1431655765) (fxand (fxshr w 1) 1431655765)))
-             (p (fx+ o (fxshl w-idx 3)))
              ((dst !i64-vec) (put dst p (fx- (fxand d 3) (fxand (fxshr d 2) 3))))
              ((dst !i64-vec) (put dst (fx+ p 1) (fx- (fxand (fxshr d 4) 3) (fxand (fxshr d 6) 3))))
              ((dst !i64-vec) (put dst (fx+ p 2) (fx- (fxand (fxshr d 8) 3) (fxand (fxshr d 10) 3))))
@@ -647,25 +647,23 @@
              ((dst !i64-vec) (put dst (fx+ p 5) (fx- (fxand (fxshr d 20) 3) (fxand (fxshr d 22) 3))))
              ((dst !i64-vec) (put dst (fx+ p 6) (fx- (fxand (fxshr d 24) 3) (fxand (fxshr d 26) 3))))
              ((dst !i64-vec) (put dst (fx+ p 7) (fx- (fxand (fxshr d 28) 3) (fxand (fxshr d 30) 3)))))
-        (cbd2-loop dst o buf (fx+ w-idx 1)))))
+        (cbd2-loop dst (fx+ p 8) end buf (fx+ i 4)))))
 
-  ;; SamplePolyCBD_3: decode 4 coefficients per 3-byte chunk (64 iterations instead of 256).
-  (def- cbd3-loop ((dst !i64-vec) (o i64) (buf str) (g i64)) -> !i64-vec
-    (if (fx>= g 64)
+  ;; SamplePolyCBD_3: decode 4 coefficients per 3-byte chunk at buf[bp], to dst[p..end).
+  (def- cbd3-loop ((dst !i64-vec) (p i64) (end i64) (buf str) (bp i64)) -> !i64-vec
+    (if (fx>= p end)
       dst
-      (let* ((bp (fx* g 3))
-             (w (fxor (bytes-u16-at buf bp) (fxshl (byte buf (fx+ bp 2)) 16)))
+      (let* ((w (fxor (bytes-u16-at buf bp) (fxshl (byte buf (fx+ bp 2)) 16)))
              (d (fx+ (fxand w 2396745) (fx+ (fxand (fxshr w 1) 2396745) (fxand (fxshr w 2) 2396745))))
-             (p (fx+ o (fxshl g 2)))
              ((dst !i64-vec) (put dst p (fx- (fxand d 7) (fxand (fxshr d 3) 7))))
              ((dst !i64-vec) (put dst (fx+ p 1) (fx- (fxand (fxshr d 6) 7) (fxand (fxshr d 9) 7))))
              ((dst !i64-vec) (put dst (fx+ p 2) (fx- (fxand (fxshr d 12) 7) (fxand (fxshr d 15) 7))))
              ((dst !i64-vec) (put dst (fx+ p 3) (fx- (fxand (fxshr d 18) 7) (fxand (fxshr d 21) 7)))))
-        (cbd3-loop dst o buf (fx+ g 1)))))
+        (cbd3-loop dst (fx+ p 4) end buf (fx+ bp 3)))))
 
   ;; SamplePolyCBD_eta: 64 eta bytes of PRF output to coefficients in [-eta, eta] at dst[o..o+256) (eta = 2 or 3).
   (def sample-cbd-at ((dst !i64-vec) (o i64) (buf str) (eta i64)) -> !i64-vec
-    (if (fx= eta 2) (cbd2-loop dst o buf 0) (cbd3-loop dst o buf 0)))
+    (if (fx= eta 2) (cbd2-loop dst o (fx+ o 256) buf 0) (cbd3-loop dst o (fx+ o 256) buf 0)))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Single-polynomial wrappers over packed i64-vec
