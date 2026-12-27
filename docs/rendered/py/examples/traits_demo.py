@@ -19,6 +19,7 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+def al_str(x): return "nil" if x is None or x is False else ("t" if x is True else str(x))  # str: nil and t keep their Alien spelling, never None or True
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
@@ -81,7 +82,7 @@ class Ord_i64:
     cmp = staticmethod(ord_i64_cmp)
 
 def show_i64_show(x: int) -> str:
-    return str(x)
+    return al_str(x)
 
 # Alien impl (Show i64)
 class Show_i64:
@@ -139,7 +140,7 @@ def cmp(x, y):
     return ord_score_cmp(x, y)
 
 def show_score_show(x: Score) -> str:
-    return (score_tag(x) + ":" + str(score_pts(x)))
+    return (score_tag(x) + ":" + al_str(score_pts(x)))
 
 # Alien impl (Show score)
 class Show_score:
@@ -284,14 +285,14 @@ class Convert(Protocol[A, B]):
     def convert(self, x: A) -> B: ...
 
 def convert_i64_str_convert(x: int) -> str:
-    return str(x)
+    return al_str(x)
 
 # Alien impl (Convert i64 str)
 class Convert_i64_str(Convert[int, str]):
     convert = staticmethod(convert_i64_str_convert)
 
 def convert_score_str_convert(x: Score) -> str:
-    return (score_tag(x) + "=" + str(score_pts(x)))
+    return (score_tag(x) + "=" + al_str(score_pts(x)))
 
 # Alien impl (Convert score str)
 class Convert_score_str(Convert[Score, str]):
@@ -302,9 +303,9 @@ class Convert_score_str(Convert[Score, str]):
 def format_rec(x: ScoreRec) -> str:
     note = al_map_get_or(x, sym(":note"), "")
     if al_equal(note, ""):
-        return (x.get(sym(":tag")) + ":" + str(x.get(sym(":pts"))))
+        return (x.get(sym(":tag")) + ":" + al_str(x.get(sym(":pts"))))
     else:
-        return (x.get(sym(":tag")) + ":" + str(x.get(sym(":pts"))) + "[" + note + "]")
+        return (x.get(sym(":tag")) + ":" + al_str(x.get(sym(":pts"))) + "[" + note + "]")
 
 # Sequence trait with an associated element type Elem, avoiding extra type parameters on callers.
 # Alien trait Seq: statically monomorphized, zero runtime dispatch.
@@ -460,8 +461,8 @@ def main() -> list[str]:
             render(map_sorted(double_pts, roster())),
             (conv_n + "/" + conv_s),
             format_rec(rec1),
-            (show(lead) + "/" + str(Seq_list.seq_len(roster()))),
-            ("b0=" + str(lead_byte) + "/len=" + str(Seq_str.seq_len("Alien")))
+            (show(lead) + "/" + al_str(Seq_list.seq_len(roster()))),
+            ("b0=" + al_str(lead_byte) + "/len=" + al_str(Seq_str.seq_len("Alien")))
         ],
         t18b_rows()
     )
