@@ -91,36 +91,45 @@
     (ap (vp "zbase")
         (cg/c-binop 'u64 'shl (ap (cg/c-binop 'u64 'shl (u64u rk-u32-e) (lu 1)) (vp "slot")) (lu 20))))
 
-  ;; Spins on flag-ptr-e until >= need-e, checking host abort at ctl+4096 and %globaltimer timeout.
+  ;; Fast spin on flag-ptr-e until >= need-e, throttling PCIe hab_p + globaltimer checks to every 256 polls
+  ;; and delaying nanosleep.u32 64 backoff until 64 polls have elapsed.
   ;; Release-stores FAULT=1 to hab_p (overriding host STOP=2), sets sp_ab = t, dev_abort (seq+264) = 1, and s_abort = 1 on abort/timeout.
   (def stmts-zc-spin-peer ((flag-ptr-e any) (need-e any)) -> (list any)
     (list
       (cg/c-let "sp_go" 'bool (cg/c-lit 'bool t))
+      (cg/c-let "sp_cnt" 'u32 (lu 0))
       (cg/c-while (vb "sp_go")
         (list
           (cg/c-let "fv" 'u64 (cg/c-ld 'u64 'global-acquire-sys flag-ptr-e))
           (cg/c-if (cg/c-cmp 'ge 'u64 (vp "fv") need-e)
             (list (cg/c-set "sp_go" 'bool (cg/c-lit 'bool nil)))
             (list
-              (cg/c-let "hab" 'u32 (cg/c-ld 'u32 'global-acquire-sys (vp "hab_p")))
-              (cg/c-if (cg/c-cmp 'ne 'u32 (vu "hab") (lu 0))
+              (cg/c-set "sp_cnt" 'u32 (au (vu "sp_cnt") (lu 1)))
+              (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'bit-and (vu "sp_cnt") (lu 255)) (lu 0))
                 (list
-                  (cg/c-st 'global-release-sys 'u32 (vp "hab_p") (lu 1))
-                  (cg/c-st 'global-release-gpu 'u32 (ap (vp "seq") (lp 264)) (lu 1))
-                  (cg/c-st 'shared 'u32 (vu "sab_p") (lu 1))
-                  (cg/c-set "sp_ab" 'bool (cg/c-lit 'bool t))
-                  (cg/c-set "sp_go" 'bool (cg/c-lit 'bool nil)))
-                (list
-                  (cg/c-if (cg/c-binop 'bool 'bit-and
-                             (cg/c-cmp 'ne 'u64 (vp "tmo") (lp 0))
-                             (cg/c-cmp 'ge 'u64 (sp (cg/c-globaltimer) (vp "sp_t0")) (vp "tmo")))
+                  (cg/c-let "hab" 'u32 (cg/c-ld 'u32 'global-acquire-sys (vp "hab_p")))
+                  (cg/c-if (cg/c-cmp 'ne 'u32 (vu "hab") (lu 0))
                     (list
                       (cg/c-st 'global-release-sys 'u32 (vp "hab_p") (lu 1))
                       (cg/c-st 'global-release-gpu 'u32 (ap (vp "seq") (lp 264)) (lu 1))
                       (cg/c-st 'shared 'u32 (vu "sab_p") (lu 1))
                       (cg/c-set "sp_ab" 'bool (cg/c-lit 'bool t))
                       (cg/c-set "sp_go" 'bool (cg/c-lit 'bool nil)))
-                    (list (cg/c-nanosleep (lu 64))))))))))))
+                    (list
+                      (cg/c-if (cg/c-binop 'bool 'bit-and
+                                 (cg/c-cmp 'ne 'u64 (vp "tmo") (lp 0))
+                                 (cg/c-cmp 'ge 'u64 (sp (cg/c-globaltimer) (vp "sp_t0")) (vp "tmo")))
+                        (list
+                          (cg/c-st 'global-release-sys 'u32 (vp "hab_p") (lu 1))
+                          (cg/c-st 'global-release-gpu 'u32 (ap (vp "seq") (lp 264)) (lu 1))
+                          (cg/c-st 'shared 'u32 (vu "sab_p") (lu 1))
+                          (cg/c-set "sp_ab" 'bool (cg/c-lit 'bool t))
+                          (cg/c-set "sp_go" 'bool (cg/c-lit 'bool nil)))
+                        nil))))
+                nil)
+              (cg/c-if (cg/c-binop 'bool 'bit-and (vb "sp_go") (cg/c-cmp 'ge 'u32 (vu "sp_cnt") (lu 64)))
+                (list (cg/c-nanosleep (lu 64)))
+                nil)))))))
 
   ;; ZC Phase 0: thread-0 GPU-local dev_abort check + wait for zc_rank_dn[q] >= g - 2.
   (def stmts-zc-p0-wait () -> (list any)
@@ -214,14 +223,25 @@
       (cg/c-let "v_st" 'u64 (dp (mp (vp "cta64") nv-e) (vp "ncta64")))
       (cg/c-let "v_en" 'u64 (dp (mp (ap (vp "cta64") (lp 1)) nv-e) (vp "ncta64")))))
 
-  ;; Strided 16-byte vector copy loop over [v_st, v_en) from src-e to dst-e using w0..w3.
+  ;; 2x-unrolled strided 16-byte vector copy loop over [v_st, v_en) from src-e to dst-e using w0..w7.
   (def stmts-zc-v4-copy ((src-e any) (dst-e any)) -> (list any)
     (list
-      (cg/c-for "ci" 'u64 (ap (vp "v_st") (u64u (vu "tid"))) (vp "v_en") (lp 256)
+      (cg/c-let "ci" 'u64 (ap (vp "v_st") (u64u (vu "tid"))))
+      (cg/c-while (cg/c-cmp 'lt 'u64 (ap (vp "ci") (lp 256)) (vp "v_en"))
+        (list
+          (cg/c-let "bo0" 'u64 (cg/c-binop 'u64 'shl (vp "ci") (lu 4)))
+          (cg/c-let "bo1" 'u64 (cg/c-binop 'u64 'shl (ap (vp "ci") (lp 256)) (lu 4)))
+          (cg/c-ldv 'global 'u32 4 '("w0" "w1" "w2" "w3") (ap src-e (vp "bo0")))
+          (cg/c-ldv 'global 'u32 4 '("w4" "w5" "w6" "w7") (ap src-e (vp "bo1")))
+          (cg/c-stv 'global 'u32 4 (ap dst-e (vp "bo0")) (list (vu "w0") (vu "w1") (vu "w2") (vu "w3")))
+          (cg/c-stv 'global 'u32 4 (ap dst-e (vp "bo1")) (list (vu "w4") (vu "w5") (vu "w6") (vu "w7")))
+          (cg/c-set "ci" 'u64 (ap (vp "ci") (lp 512)))))
+      (cg/c-if (cg/c-cmp 'lt 'u64 (vp "ci") (vp "v_en"))
         (list
           (cg/c-let "bo" 'u64 (cg/c-binop 'u64 'shl (vp "ci") (lu 4)))
           (cg/c-ldv 'global 'u32 4 '("w0" "w1" "w2" "w3") (ap src-e (vp "bo")))
-          (cg/c-stv 'global 'u32 4 (ap dst-e (vp "bo")) (list (vu "w0") (vu "w1") (vu "w2") (vu "w3")))))))
+          (cg/c-stv 'global 'u32 4 (ap dst-e (vp "bo")) (list (vu "w0") (vu "w1") (vu "w2") (vu "w3"))))
+        nil)))
 
   ;; BF16-rounded rank 0..W-1 sum + optional residual add into a0..a7 at byte offset bo-e.
   (def- stmts-rn-q-reduce ((bo-e any)) -> (list any)

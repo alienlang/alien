@@ -275,9 +275,20 @@
     (list (cg/c-let (cat pfx "0") ty init-e) (cg/c-let (cat pfx "1") ty init-e)
           (cg/c-let (cat pfx "2") ty init-e) (cg/c-let (cat pfx "3") ty init-e)))
 
-  ;; Emits the local reduction loop for w=2 or w=4 vectorized AllReduce kernels.
+  ;; Generates 4 lanes of BF16x2 sum over 2 inputs (ua+ub or uc+ud) into dst-pfx0..3.
+  (def- stmts-bf16-v4-sum2 ((pa str) (pb str) (k i64)) -> (list any)
+    (if (fx>= k 4)
+      nil
+      (let* ((a (vu (cat pa (str k)))) (b (vu (cat pb (str k))))
+             (lo0 (af (cg/c-bf16x2-lo-f32 a) (cg/c-bf16x2-lo-f32 b)))
+             (hi0 (af (cg/c-bf16x2-hi-f32 a) (cg/c-bf16x2-hi-f32 b))))
+        (cons (cg/c-set (cat pa (str k)) 'u32 (cg/c-pack-bf16x2 lo0 hi0))
+              (stmts-bf16-v4-sum2 pa pb (fx+ k 1))))))
+
+  ;; Emits the local reduction loop for w=2 or w=4 vectorized AllReduce kernels (2x unrolled for w=2 BF16).
   (def- stmts-ar-v4-reduce ((shm-p bool) (is-w4 bool) (is-bf16 bool) (step-e any)) -> (list any)
     (let* ((ld-sp (if shm-p 'global-cv 'global-cg))
+           (unroll2 (and (not is-w4) is-bf16))
            (ptr-setup
              (cond
                ((not is-w4)
@@ -307,7 +318,7 @@
            (red-decls
              (if is-bf16
                (append (decl-v4 "ub" 'u32 (lu 0))
-                       (if is-w4 (append (decl-v4 "uc" 'u32 (lu 0)) (decl-v4 "ud" 'u32 (lu 0))) nil))
+                       (if (or is-w4 unroll2) (append (decl-v4 "uc" 'u32 (lu 0)) (decl-v4 "ud" 'u32 (lu 0))) nil))
                (append (decl-v4 "f" 'f32 (lf 0.0))
                        (list (cg/c-let "f4" 'f32 (lf 0.0)) (cg/c-let "f5" 'f32 (lf 0.0))
                              (cg/c-let "f6" 'f32 (lf 0.0)) (cg/c-let "f7" 'f32 (lf 0.0)))
@@ -352,9 +363,33 @@
       (append
         ptr-setup
         red-decls
-        (list
-          (cg/c-for "ri" 'u64 (u64u (vu "tid")) (vp "cnt") step-e
-            (cons (cg/c-let "off16" 'u64 (cg/c-binop 'u64 'shl (vp "ri") (lu 4))) loop-inner))))))
+        (if unroll2
+          (list
+            (cg/c-let "rstep2" 'u64 (cg/c-binop 'u64 'shl step-e (lu 1)))
+            (cg/c-let "ri" 'u64 (u64u (vu "tid")))
+            (cg/c-while (cg/c-cmp 'lt 'u64 (ap (vp "ri") step-e) (vp "cnt"))
+              (append
+                (list
+                  (cg/c-let "ri1" 'u64 (ap (vp "ri") step-e))
+                  (cg/c-let "o0" 'u64 (cg/c-binop 'u64 'shl (vp "ri") (lu 4)))
+                  (cg/c-let "o1" 'u64 (cg/c-binop 'u64 'shl (vp "ri1") (lu 4)))
+                  (cg/c-ldv 'global 'u32 4 '("ua0" "ua1" "ua2" "ua3") (ap (vp "d0") (vp "o0")))
+                  (cg/c-ldv ld-sp 'u32 4 '("ub0" "ub1" "ub2" "ub3") (ap (vp "d1") (vp "o0")))
+                  (cg/c-ldv 'global 'u32 4 '("uc0" "uc1" "uc2" "uc3") (ap (vp "d0") (vp "o1")))
+                  (cg/c-ldv ld-sp 'u32 4 '("ud0" "ud1" "ud2" "ud3") (ap (vp "d1") (vp "o1"))))
+                (stmts-bf16-v4-sum2 "ua" "ub" 0)
+                (stmts-bf16-v4-sum2 "uc" "ud" 0)
+                (list
+                  (cg/c-stv 'global 'u32 4 out-p (list (vu "ua0") (vu "ua1") (vu "ua2") (vu "ua3")))
+                  (cg/c-stv 'global 'u32 4 (ap (vp "out") (cg/c-binop 'u64 'shl (ap (vp "st") (vp "ri1")) (lu 4)))
+                            (list (vu "uc0") (vu "uc1") (vu "uc2") (vu "uc3")))
+                  (cg/c-set "ri" 'u64 (ap (vp "ri") (vp "rstep2"))))))
+            (cg/c-if (cg/c-cmp 'lt 'u64 (vp "ri") (vp "cnt"))
+              (cons (cg/c-let "off16" 'u64 (cg/c-binop 'u64 'shl (vp "ri") (lu 4))) loop-inner)
+              nil))
+          (list
+            (cg/c-for "ri" 'u64 (u64u (vu "tid")) (vp "cnt") step-e
+              (cons (cg/c-let "off16" 'u64 (cg/c-binop 'u64 'shl (vp "ri") (lu 4))) loop-inner)))))))
 
   ;; Builds w=2 or w=4 vectorized 128-bit AllReduce CabiKernel.
   (def- mk-ar-v4-kernel ((shm-p bool) (world i64) (is-bf16 bool)) -> any
@@ -393,14 +428,42 @@
                cp-setup
                (stmts-chunk-range (vp "nv") has-cshift)
                (decl-v4 "ua" 'u32 (lu 0))
-               (list
-                 (cg/c-for "ci" 'u64 (u64u (vu "tid")) (vp "cnt") step-e
-                   (append
-                     (list
-                       (cg/c-let "in_p" 'u64 (ap (vp "in") (cg/c-binop 'u64 'shl (ap (vp "st") (vp "ci")) (lu 4))))
-                       (cg/c-let "bo" 'u64 (cg/c-binop 'u64 'shl (vp "ci") (lu 4)))
-                       (cg/c-ldv 'global 'u32 4 '("ua0" "ua1" "ua2" "ua3") (vp "in_p")))
-                     cp-stores)))
+               (if (not is-w4)
+                 (append
+                   (decl-v4 "cpb" 'u32 (lu 0))
+                   (list
+                     (cg/c-let "cstep2" 'u64 (cg/c-binop 'u64 'shl step-e (lu 1)))
+                     (cg/c-let "ci" 'u64 (u64u (vu "tid")))
+                     (cg/c-while (cg/c-cmp 'lt 'u64 (ap (vp "ci") step-e) (vp "cnt"))
+                       (list
+                         (cg/c-let "ci1" 'u64 (ap (vp "ci") step-e))
+                         (cg/c-let "bo0" 'u64 (cg/c-binop 'u64 'shl (vp "ci") (lu 4)))
+                         (cg/c-let "bo1" 'u64 (cg/c-binop 'u64 'shl (vp "ci1") (lu 4)))
+                         (cg/c-ldv 'global 'u32 4 '("ua0" "ua1" "ua2" "ua3")
+                                   (ap (vp "in") (cg/c-binop 'u64 'shl (ap (vp "st") (vp "ci")) (lu 4))))
+                         (cg/c-ldv 'global 'u32 4 '("cpb0" "cpb1" "cpb2" "cpb3")
+                                   (ap (vp "in") (cg/c-binop 'u64 'shl (ap (vp "st") (vp "ci1")) (lu 4))))
+                         (cg/c-stv st-sp 'u32 4 (ap (vp "d0") (vp "bo0"))
+                                   (list (vu "ua0") (vu "ua1") (vu "ua2") (vu "ua3")))
+                         (cg/c-stv st-sp 'u32 4 (ap (vp "d0") (vp "bo1"))
+                                   (list (vu "cpb0") (vu "cpb1") (vu "cpb2") (vu "cpb3")))
+                         (cg/c-set "ci" 'u64 (ap (vp "ci") (vp "cstep2")))))
+                     (cg/c-if (cg/c-cmp 'lt 'u64 (vp "ci") (vp "cnt"))
+                       (append
+                         (list
+                           (cg/c-let "in_p" 'u64 (ap (vp "in") (cg/c-binop 'u64 'shl (ap (vp "st") (vp "ci")) (lu 4))))
+                           (cg/c-let "bo" 'u64 (cg/c-binop 'u64 'shl (vp "ci") (lu 4)))
+                           (cg/c-ldv 'global 'u32 4 '("ua0" "ua1" "ua2" "ua3") (vp "in_p")))
+                         cp-stores)
+                       nil)))
+                 (list
+                   (cg/c-for "ci" 'u64 (u64u (vu "tid")) (vp "cnt") step-e
+                     (append
+                       (list
+                         (cg/c-let "in_p" 'u64 (ap (vp "in") (cg/c-binop 'u64 'shl (ap (vp "st") (vp "ci")) (lu 4))))
+                         (cg/c-let "bo" 'u64 (cg/c-binop 'u64 'shl (vp "ci") (lu 4)))
+                         (cg/c-ldv 'global 'u32 4 '("ua0" "ua1" "ua2" "ua3") (vp "in_p")))
+                       cp-stores))))
                (stmts-arrive shm-p world)
                (stmts-ar-v4-reduce shm-p is-w4 is-bf16 step-e)
                (stmts-done shm-p world))))

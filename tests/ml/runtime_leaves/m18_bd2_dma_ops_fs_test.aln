@@ -727,7 +727,7 @@
 ;; Gates
 ;; ---------------------------------------------------------------------------
 
-(def- small-digest () -> str "BD2 ops=199028 digest=05290ab842c2d256")
+(def- small-digest () -> str "BD2 ops=200652 digest=ac47d2cc3c70c956")
 
 (def- gate2! ((dir str) (cc str) (defs (list str)) (src str) (objs (list str))) -> bool (!io !fs-ro !exec)
   (let ((clang (sh/which "clang")) (vg (sh/which "valgrind")) (o (sh/path-join dir "san.o")) (exe (sh/path-join dir "san"))
@@ -737,7 +737,7 @@
         (must-run! "clang UBSan compile" (compile-argv (str clang) (append (list "-O1" "-g") ub) "ext/ml" defs src o))
         (must-run! "clang UBSan link" (link-argv (str clang) ub o objs exe))
         (golden! "UBSan" (list exe) (list "2" "3" "0" "1") (small-digest))
-        (golden! "UBSan faults" (list exe) (list "2" "3" "3" "0") "BD2 ops=80191 digest=036689b4c9384505")
+        (golden! "UBSan faults" (list exe) (list "2" "3" "3" "0") "BD2 ops=79571 digest=4ad46e4db40cc8aa")
         (print "[PASS] Gate 2: trapping Clang UBSan")))
     (if (null vg) (print "[SKIP] Valgrind: not found")
       (progn
@@ -745,7 +745,7 @@
         (must-run! "valgrind link" (link-argv cc nil o objs exe))
         (golden! "Valgrind" (list (str vg) "-q" "--error-exitcode=9" "--leak-check=full" "--show-leak-kinds=all"
                                   "--errors-for-leak-kinds=all" exe)
-                 (list "2" "2" "2" "0") "BD2 ops=19676 digest=4bb4310aedebb4ce")
+                 (list "2" "2" "2" "0") "BD2 ops=19638 digest=cdc8810f617fd1fd")
         (print "[PASS] Gate 2: Valgrind 0 errors, 0 leaks")))
     t))
 
@@ -765,8 +765,8 @@
             (write-file src (cat (c-driver) "\n" (c-reducers) "\n" (c-programs) "\n" (c-bounds) "\n" (c-extra) "\n" (c-main) "\n"))
             (must-run! "SSP compile" (compile-argv (str cc) (list "-O2" "-fstack-protector-all") "ext/ml" defs src o))
             (must-run! "SSP link" (link-argv (str cc) nil o objs exe))
-            (golden! "trace" (list exe) (list "2" "8" "0" "1") "BD2 ops=1846001 digest=aacabcf0b7e6c76a")
-            (golden! "trace with failures" (list exe) (list "2" "8" "24" "0") "BD2 ops=8351455 digest=326afd359e4cf217")
+            (golden! "trace" (list exe) (list "2" "8" "0" "1") "BD2 ops=1843533 digest=26a5ba6d2c4cbdaa")
+            (golden! "trace with failures" (list exe) (list "2" "8" "24" "0") "BD2 ops=8340734 digest=d691abd8d36413ba")
             (golden! "small trace" (list exe) (list "2" "3" "0" "1") (small-digest))
             (print "[PASS] Gate 1: 10.2 million driver calls and all reducer memory match the original schedulers")
             (gate2! dir (str cc) defs src objs)
