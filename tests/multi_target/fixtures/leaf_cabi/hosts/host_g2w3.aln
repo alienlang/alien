@@ -2,6 +2,7 @@
 ;;; Pure-Alien dual-arch (x86-64 glibc + freestanding AArch64) live parity, 61-bit sweep, 8-thread MT, and fuzz host for pc_g2w3.aln.
 
 (import cabi_host_util :as u)
+(import cabi_mt :as mt)
 
 (extern-c c-detach "cabi_lib_thread_detach" () -> i32)
 (extern-c c-shut "cabi_lib_shutdown" () -> i32)
@@ -125,6 +126,7 @@
       (u/cabi-chk-eq (f-9b ubuf -1 ubuf 0 0 0 1 2 ubuf) -1 "9b neg")
       (u/cabi-chk-eq (f-9c ubuf 6 (+ ubuf 1) 1 2 3 (+ ubuf 2) 77 -1234) (+ u0 -6170) "9c")
       (u/cabi-chk-eq (f-9c ubuf 6 (+ ubuf 1) 1 2 3 (+ ubuf 2) 77 500000) u0 "9c hi"))
+    (u/cabi-scrub)
     (u/cabi-chk-eq (f-6i lo61 hi61 0 -1 12345 -67890) (ref-six-i64 lo61 hi61 0 -1 12345 -67890) "6i")
     (u/cabi-chk-eq (f-4i lo61 hi61 -42 99999) (ref-four-i64 lo61 hi61 -42 99999) "4i")
     (u/cabi-chk-eq (f-mix 1.5 lo61 -0.25 hi61) (ref-mix 1.5 lo61 -0.25 hi61) "mix1")
@@ -134,12 +136,12 @@
 
 ;; 61-bit boundary sweep across every parameter slot of 6-arg, 4-arg, and mixed-FP leaves.
 (def- check-6i-slot ((v int) (a int) (b int) (c int) (d int) (e int) (f int)) -> i64 (!io !ffi)
-  (let ((g (f-6i a b c d e f)) (s (s-6i a b c d e f)) (ex (ref-six-i64 a b c d e f)))
+  (let* ((g (f-6i a b c d e f)) (_z (u/cabi-scrub)) (s (s-6i a b c d e f)) (ex (ref-six-i64 a b c d e f)))
     (u/cabi-chk (and (= g s) (= g ex)) (cat "6i edge " (str v)))
     0))
 
 (def- check-4i-slot ((a int) (b int) (c int) (d int)) -> i64 (!io !ffi)
-  (let ((g (f-4i a b c d)) (s (s-4i a b c d)) (ex (ref-four-i64 a b c d)))
+  (let* ((g (f-4i a b c d)) (_z (u/cabi-scrub)) (s (s-4i a b c d)) (ex (ref-four-i64 a b c d)))
     (u/cabi-chk (and (= g s) (= g ex)) "4i edge")
     0))
 
@@ -154,7 +156,7 @@
         (u/cabi-chk (and (= g0 s0) (= g0 e0) (= g1 s1) (= g1 e1)) "mix edge"))
       (sweep-edges (cdr es)))))
 
-;; 8-thread MT + 4,096-iter fuzz worker exported to cabi_x64_stub.c.
+;; 8-thread MT + 4,096-iter fuzz worker run by cabi_mt.aln.
 (def- xs64 ((s int)) -> int
   (let* ((x1 (u64-xor s (u64-shl s 13)))
          (x2 (u64-xor x1 (u64-shr x1 7))))
@@ -201,7 +203,10 @@
       ((not (fx= drc 0)) 7)
       (t 1515852340))))
 
-(export-c "cabi_mt_worker" mt-worker ((tid i64)) -> i64)
+(extern-c fn-word "cabi_fn_word" ((fn (c-fn ((a c-ptr)) -> c-ptr))) -> i64)
+
+;; Thread entry of cabi_mt.aln.
+(def mt-thread ((a int)) -> int !ffi (mt/mt-done a (mt-worker (ffi-read-i64 a 0))))
 
 ;; Full x86-64 parity, Tier-2 bailouts, 61-bit edge sweeps, Tier-0 controls, 8-thread MT, and detach/shutdown.
 (def- fill-x64 ((arr int) (ubuf int) (i i64)) -> i64 !ffi
@@ -230,7 +235,7 @@
     (sweep-edges '(-1152921504606846977 -1152921504606846976 1152921504606846975 1152921504606846976 -9223372036854775808 9223372036854775807))
     (u/cabi-chk (>= (f-neg1 10.0 ubuf) 0) "neg1")
     (u/cabi-chk-eq (f-neg2 ubuf 1) (* (ffi-read-u8 ubuf 0) 2) "neg2")
-    (u/cabi-chk-eq (u/cabi-run-mt-wk 8 4096) 0 "8-thread MT")
+    (mt/mt-run (fn-word (ffi-callback mt-thread ((a c-ptr)) -> c-ptr)) 4096)
     (u/cabi-chk-eq (c-detach) 0 "detach")
     (u/cabi-chk-eq (c-shut) 0 "shutdown")
     (ffi-free-buf arr 512) (ffi-free-buf ubuf 64)

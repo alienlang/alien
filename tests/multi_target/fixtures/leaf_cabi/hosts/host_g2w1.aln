@@ -3,6 +3,7 @@
 ;;; 8-thread MT, and 5,120-iter randomized fuzz harness for pc_g2w1.aln.
 
 (import cabi_host_util :as u)
+(import cabi_mt :as mt)
 
 (extern-c f-errld "g2_err_post_load" ((p c-ptr) (n i64)) -> i64)
 (extern-c s-errld "lf_slow_g2_err_post_load" ((p c-ptr) (n i64)) -> i64)
@@ -221,7 +222,10 @@
       (ffi-free-buf o2 32) (ffi-free-buf fv-p 8) (ffi-free-buf dec-p 8)
       rc)))
 
-(export-c "cabi_mt_worker" mt-worker ((tid i64)) -> i64)
+(extern-c fn-word "cabi_fn_word" ((fn (c-fn ((a c-ptr)) -> c-ptr))) -> i64)
+
+;; Thread entry of cabi_mt.aln.
+(def mt-thread ((a int)) -> int !ffi (mt/mt-done a (mt-worker (ffi-read-i64 a 0))))
 
 ;; Deterministic sections 1..7 (R8e cold-error bailouts + R5a scratch).
 (def- fill-data ((p int) (i i64)) -> i64 !ffi
@@ -419,7 +423,7 @@
     (sweep-json-bytes jbuf 0)
     (u/cabi-chk (and (= (f-ws wsm 0 10) 9) (= (f-ws wsm 3 10) 9) (= (f-ws wsm 5 5) 5)) "ws mix")
     (check-s12-s15)
-    (if (not (u/cabi-is-fs)) (u/cabi-chk-eq (u/cabi-run-mt-wk 8 5120) 0 "8-thread 5120-iter fuzz") nil)
+    (if (not (u/cabi-is-fs)) (mt/mt-run (fn-word (ffi-callback mt-thread ((a c-ptr)) -> c-ptr)) 5120) nil)
     (ffi-free-buf data 700) (ffi-free-buf jbuf 32) (ffi-free-buf wsm 11)
     (print "G2W1_OK")
     0))

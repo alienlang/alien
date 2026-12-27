@@ -208,6 +208,24 @@ cs_call_t2_add:
         pop %rbx
         ret
         .size cs_call_t2_add, .-cs_call_t2_add
+        /* Start routine of the Test #14 busy thread (host_pc_x64.aln), so that the library is the first code to run on that
+         * thread: calls word 0 of its argument with 3, stores the result in word 2 and sets word 6, waits until word 3 is
+         * set, and returns the result of calling word 1. */
+        .globl cs_busy_thread
+cs_busy_thread:
+        pushq %rbx
+        movq %rdi, %rbx
+        movl $3, %edi
+        call *(%rbx)
+        movq %rax, 16(%rbx)
+        movq $1, 48(%rbx)
+1:      pause
+        cmpq $0, 24(%rbx)
+        je 1b
+        call *8(%rbx)
+        cltq
+        popq %rbx
+        ret
 #ifdef W4B_LIVE_SB
         .globl w4b_x64_slow_witness_stub
 w4b_x64_slow_witness_stub:

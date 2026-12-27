@@ -1,25 +1,22 @@
 ;;; tests/multi_target/fixtures/leaf_cabi/hosts/host_w4a3_a64.aln
 ;;; Pure-Alien Wave 4A-3 live host entry for freestanding AArch64 Linux (qemu-aarch64), linked with w4a3_cs_a64.S,
-;;; and cabi_a64_stub.c (with its per-PC signal probe): host_w4a3_a64 [parity | cs | sig | <gdb scenario>]. The "sig" arm (run under
+;;; a64_host_rt.als and the per-PC signal probe a64_sig_probe.als: host_w4a3_a64 [parity | cs | sig | <gdb scenario>]. The "sig" arm (run under
 ;;; qemu-aarch64 -one-insn-per-tb) interrupts every non-NOP PC of the framed stack-arg fast ranges of stk_press_10
 ;;; (Tier 1 <cs>), stk_t2_bail10 (Tier 2), and stk_press_10_t2 (Tier 2 <cs>) with a 20 us SIGALRM while
-;;; w4a3_a64_call verifies x19..x29, d8..d15, sp and the 64-byte caller stack, the cabi_a64_stub.c decoder rejects any
+;;; w4a3_a64_call verifies x19..x29, d8..d15, sp and the 64-byte caller stack, the a64_sig_probe.als decoder rejects any
 ;;; stack store below the effective sp, and a post-signal 256-byte below-sp canary sits under each leaf's measured
 ;;; maximum frame depth -> W4A3_SIG_OK.
 
 (import cabi_host_util :as u)
 (import host_w4a3 :as w)
+(import a64_sig_util :as sig)
 
 (extern-c s-p10 "lf_slow_stk_press_10" ((a i32) (b i32) (c i32) (d i32) (e i32) (f i32) (g i32) (h i32) (i i32) (j i32)) -> i64)
 (extern-c s-p10t "lf_slow_stk_press_10_t2" ((p c-ptr) (b i32) (c i32) (d i32) (e i32) (f i32) (g i32) (h i32) (i i32) (j i32)) -> i64)
 (extern-c s-b10 "lf_slow_stk_t2_bail10" ((p c-ptr) (b i32) (c i32) (d i32) (e i32) (f i32) (g i32) (h u32) (i u32) (j i32)) -> i64)
 (extern-c f-i7 "stk_i32_7" ((a i32) (b i32) (c i32) (d i32) (e i32) (f i32) (g i32)) -> i64)
 (extern-c c-raw-call "w4a3_raw_call" ((ctx c-ptr)) -> void)
-(extern-c c-dec "cabi_sig_store_below_sp" ((pc u64) (regs c-ptr) (sp u64) (lo u64) (hi u64)) -> i32)
-(extern-c c-add "cabi_sig_add" ((lo u64) (hi u64)) -> i32)
-(extern-c c-start "cabi_sig_start" ((sp0 u64) (decode i32)) -> i32)
-(extern-c c-stop "cabi_sig_stop" () -> void)
-(extern-c c-word "cabi_sig_word" ((k i32) (i u64)) -> i32)
+(extern-c c-dec "cabi_sig_store_below_sp" ((w u64) (regs c-ptr) (sp u64) (lo u64) (hi u64)) -> i32)
 (extern-c c-count "cabi_sig_count" () -> u64)
 (extern-c c-below "cabi_sig_below_hits" () -> u64)
 (extern-c c-below-pc "cabi_sig_below_pc" () -> u64)
@@ -58,26 +55,8 @@
   (u/cabi-chk (and (= (ffi-read-u64 c 224) 0) (= (s64 (ffi-read-u64 c 208)) want)) msg)
   0)
 
-;; (need missing) instruction counts over the registered ranges (sizes in bytes).
-(def- miss-count ((szs (list int))) -> (list i64) !ffi (miss-loop szs 0 0 0 0))
-(def- miss-loop ((szs (list int)) (k i64) (i i64) (need i64) (miss i64)) -> (list i64) !ffi
-  (cond
-    ((null szs) (list need miss))
-    ((>= (fx* i 4) (car szs)) (miss-loop (cdr szs) (fx+ k 1) 0 need miss))
-    (t (let ((w (c-word k i)))
-         (miss-loop szs k (fx+ i 1) (if (fx> w 0) (fx+ need 1) need) (if (fx= w 1) (fx+ miss 1) miss))))))
-;; " miss k+off" for every missed instruction.
-(def- miss-str ((szs (list int))) -> str !ffi (string-join (reverse (miss-acc szs 0 0 nil)) ""))
-;; Accumulate the " miss k+off" pieces in reverse (O(N): one final join).
-(def- miss-acc ((szs (list int)) (k i64) (i i64) (acc (list str))) -> (list str) !ffi
-  (cond
-    ((null szs) acc)
-    ((>= (fx* i 4) (car szs)) (miss-acc (cdr szs) (fx+ k 1) 0 acc))
-    ((fx= (c-word k i) 1) (miss-acc szs k (fx+ i 1) (cons (cat " miss " (str k) "+" (str (fx* i 4))) acc)))
-    (t (miss-acc szs k (fx+ i 1) acc))))
-
 ;; Signal loop: up to 400000 iterations until every PC is hit (checked every 64) or a below-sp store is decoded.
-(def- sig-loop ((cs (list int)) (fns (list int)) (refs (list int)) (szs (list int)) (it i64) (miss i64)) -> i64 (!io !ffi)
+(def- sig-loop ((cs (list int)) (fns (list int)) (refs (list int)) (rs (list (pair int int))) (it i64) (miss i64)) -> i64 (!io !ffi)
   (if (or (fx>= it 400000) (fx= miss 0) (not (= (c-below) 0)))
     it
     (progn
@@ -90,7 +69,7 @@
       (if (fx= (fxand it 7) 5)
         (progn (rc (nth 5 cs) (nth 2 fns) -99 "p10t null") (u/cabi-chk (= (f-i7 1 2 3 4 5 6 7) 28) "p10t null recovery"))
         nil)
-      (sig-loop cs fns refs szs (fx+ it 1) (if (fx= (fxand it 63) 0) (nth 1 (miss-count szs)) miss)))))
+      (sig-loop cs fns refs rs (fx+ it 1) (if (fx= (fxand it 63) 0) (nth 1 (sig/sig-miss rs)) miss)))))
 
 ;; Layer 3: with the measured depths, a 256-byte below-sp canary under each leaf's frame stays intact (and the
 ;; write-only `stur xzr, [sp, #-8]` negative control is caught): 0 when clean, else the failing step.
@@ -121,9 +100,9 @@
          (fsp (- (u64-and esp 18446744073709551600) 1024)) (regs (ffi-alloc-buf 248)))
     (ffi-memset regs 0 248)
     (ffi-write-u64 regs 232 (+ fsp 16))
-    (u/cabi-chk (fx= (c-dec (u/cabi-sym sy "w4a3_a64_bad_below_sp") regs fsp slo shi) 1) "decoder below_sp")
-    (u/cabi-chk (fx= (c-dec (u/cabi-sym sy "w4a3_a64_bad_below_fp") regs fsp slo shi) 1) "decoder below_fp")
-    (u/cabi-chk (fx= (c-dec lo0 regs fsp slo shi) 0) "decoder leaf entry")
+    (u/cabi-chk (fx= (c-dec (ffi-read-u32 (u/cabi-sym sy "w4a3_a64_bad_below_sp") 0) regs fsp slo shi) 1) "decoder below_sp")
+    (u/cabi-chk (fx= (c-dec (ffi-read-u32 (u/cabi-sym sy "w4a3_a64_bad_below_fp") 0) regs fsp slo shi) 1) "decoder below_fp")
+    (u/cabi-chk (fx= (c-dec (ffi-read-u32 lo0 0) regs fsp slo shi) 0) "decoder leaf entry")
     (decoder-words regs fsp slo shi)))
 
 ;; Explicit decoder unit controls on encoded words: stur xzr, [sp, #-8]; ldaddl / ldadda / ldaddal / casa x1, x2, [x3],
@@ -133,50 +112,40 @@
   (let ((ws (list (list "stur xzr, [sp, #-8]" 4162814975 1 1) (list "ldaddl" 4167106658 1 0) (list "ldadda" 4171300962 1 0)
                   (list "ldaddal" 4175495266 1 0) (list "casa" 3370220642 1 0) (list "stur x1, [x3]" 4160749665 1 0)
                   (list "caspa" 1214282882 1 0) (list "caspal" 1214315650 1 0)
-                  (list "ldapr" 4173316194 0 0) (list "ldaxp" 3363802242 0 0)))
-        (code (ffi-alloc-buf 4)))
-    (decoder-words-loop ws code regs fsp slo shi)))
-(def- decoder-words-loop ((ws any) (code int) (regs int) (fsp int) (slo int) (shi int)) -> i64 (!io !ffi)
+                  (list "ldapr" 4173316194 0 0) (list "ldaxp" 3363802242 0 0))))
+    (decoder-words-loop ws regs fsp slo shi)))
+(def- decoder-words-loop ((ws any) (regs int) (fsp int) (slo int) (shi int)) -> i64 (!io !ffi)
   (if (null ws)
     0
     (let ((w (car ws)))
-      (ffi-write-i32 code 0 (if (>= (nth 1 w) 2147483648) (- (nth 1 w) 4294967296) (nth 1 w)))
       (ffi-write-u64 regs 24 (- fsp 16))
       (ffi-write-u64 regs 32 (- fsp 16))
-      (u/cabi-chk (fx= (c-dec code regs fsp slo shi) (nth 2 w)) (cat "decoder " (nth 0 w) " base sp - 16"))
+      (u/cabi-chk (fx= (c-dec (nth 1 w) regs fsp slo shi) (nth 2 w)) (cat "decoder " (nth 0 w) " base sp - 16"))
       (ffi-write-u64 regs 24 (+ fsp 16))
       (ffi-write-u64 regs 32 (+ fsp 16))
-      (u/cabi-chk (fx= (c-dec code regs fsp slo shi) (nth 3 w)) (cat "decoder " (nth 0 w) " base sp + 16"))
-      (decoder-words-loop (cdr ws) code regs fsp slo shi))))
-
-;; Register each leaf's fast range [xa_lf_fast_<f>, lf_slow_<f>) (non-empty, <= 1024 bytes): byte sizes.
-(def- add-ranges ((sy any) (fs (list str))) -> (list int) (!io !ffi)
-  (if (null fs)
-    nil
-    (let* ((lo (u/cabi-sym sy (cat "xa_lf_fast_" (car fs)))) (hi (u/cabi-sym sy (cat "lf_slow_" (car fs)))))
-      (u/cabi-chk (and (> hi lo) (<= (- hi lo) 1024) (fx>= (c-add lo hi) 0)) (cat "range " (car fs)))
-      (cons (- hi lo) (add-ranges sy (cdr fs))))))
+      (u/cabi-chk (fx= (c-dec (nth 1 w) regs fsp slo shi) (nth 3 w)) (cat "decoder " (nth 0 w) " base sp + 16"))
+      (decoder-words-loop (cdr ws) regs fsp slo shi))))
 
 ;; The per-PC signal arm.
 (def- run-sig ((sy any)) -> i64 (!io !ffi)
   (u/cabi-chk-eq (u/cabi-init) 0 "init")
   (let* ((buf (ffi-alloc-buf 8))
          (_b (ffi-write-u64 buf 0 1662691435147233066))
-         (szs (add-ranges sy (leaves)))
+         (rs (sig/sig-add-ranges sy (leaves)))
          (_d (decoder-controls sy (u/cabi-sym sy "xa_lf_fast_stk_press_10")))
          (fns (list (u/cabi-sym sy "stk_press_10") (u/cabi-sym sy "stk_t2_bail10") (u/cabi-sym sy "stk_press_10_t2")))
          (refs (list (s-p10 1 -2 3 -4 5 -6 7 -8 9 -10) (s-p10t buf -2 3 -4 5 -6 7 -8 9 -10)
                      (s-b10 buf 1 2 3 4 5 6 70 1 -9) (s-b10 buf 1 2 3 4 5 6 70 0 -9)))
          (cs (sig-ctxs buf))
-         (_s (u/cabi-chk (fx= (c-start (u/cabi-sym sy "w4a3_a64_sp0") 1) 0) "sigaction / setitimer"))
-         (it (sig-loop cs fns refs szs 0 1))
-         (_t (c-stop))
-         (nm (miss-count szs)) (need (nth 0 nm)) (miss (nth 1 nm)) (below (c-below))
+         (_s (sig/sig-start sy (u/cabi-sym sy "w4a3_a64_sp0") t))
+         (it (sig-loop cs fns refs rs 0 1))
+         (_t (sig/sig-stop))
+         (nm (sig/sig-miss rs)) (need (nth 0 nm)) (miss (nth 1 nm)) (below (c-below))
          (cb (if (and (fx= miss 0) (= below 0)) (canary sy cs fns refs) 0))
          (bad (or (fx> miss 0) (not (= below 0)) (fx> cb 0))))
     (print (cat (if bad "W4A3_SIG_FAIL" "W4A3_SIG_OK") " pcs " (str (fx- need miss)) "/" (str need) " below_sp " (str below)
                 " canary " (str cb) " signals " (str (c-count)) " iterations " (str it)
-                (if (= (c-below-pc) 0) "" (cat " bad_pc " (str (c-below-pc)))) (miss-str szs)))
+                (if (= (c-below-pc) 0) "" (cat " bad_pc " (str (c-below-pc)))) (sig/sig-miss-str rs)))
     (if bad 1 0)))
 
 ;; Entry point: sig here, every other mode through the shared core.

@@ -1,6 +1,6 @@
 ;;; tests/multi_target/fixtures/leaf_cabi/hosts/host_w4a2.aln
 ;;; Pure-Alien dual-arch (x86-64 glibc SysV / Android tc-r15 + freestanding AArch64) Wave 4A-2 + B0 live
-;;; fast-vs-slow parity host for pc_w4a2.aln. On freestanding AArch64 the cabi_a64_stub.c pthread_getspecific
+;;; fast-vs-slow parity host for pc_w4a2.aln. On freestanding AArch64 the a64_host_rt.als pthread_getspecific
 ;;; counter proves zero TC lookups on every Tier-1 fast call. Prints "W4A2_OK".
 
 (import cabi_host_util :as u)

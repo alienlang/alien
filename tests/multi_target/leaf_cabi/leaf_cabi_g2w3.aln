@@ -9,6 +9,7 @@
 (module leaf_cabi_g2w3
   (import sh :as sh)
   (import str :as s)
+  (import cabi_host_build :as hb)
   (export g2w3-run)
 
   (def g2w3-chk (st name ok) !io
@@ -78,7 +79,7 @@
   (def g2w3-live-x64 (st alien oc gcc dir tag tgt extra) (!io !fs-ro !exec)
     (let* ((src (cat (g2w3-fix) "/pc_g2w3.aln"))
            (host (cat (g2w3-fix) "/hosts/host_g2w3.aln"))
-           (stub (cat (g2w3-fix) "/cabi_x64_stub.c"))
+           (rt (cat dir "/g2w3_x64_rt.o"))
            (hobj (cat dir "/g2w3_x64_host.o"))
            (obj (cat dir "/g2w3_" tag ".o"))
            (gobj (cat dir "/g2w3_" tag "_g.o"))
@@ -90,7 +91,8 @@
                      (t (g2w3-run-cmd (list alien "--target" "x86-64-linux" "-O2" "--lib" "--lib-prefix" "mt_"
                                         "--lib-dir" (g2w3-fix) "--caps" "io,ffi" "--out-obj" hobj "--file" host)))))
            (gr (if (g2w3-ok-p hr) (g2w3-run-cmd (append (cons oc (g2w3-slow-flags)) (list obj gobj))) hr))
-           (lr (if (g2w3-ok-p gr) (g2w3-run-cmd (list gcc "-std=gnu11" "-O2" "-DCABI_MT_LIB_HOST" "-Wall" "-Wextra" "-o" exe hobj stub gobj "-lm" "-pthread")) gr))
+           (rr (if (g2w3-ok-p gr) (hb/x64-rt-obj alien rt) gr))
+           (lr (if (g2w3-ok-p rr) (g2w3-run-cmd (list gcc "-Wl,--defsym=main=cabi_host_main" "-o" exe hobj rt gobj "-lm" "-pthread")) rr))
            (rx (if (g2w3-ok-p lr) (g2w3-run-cmd (list exe)) lr))
            (ok (and (g2w3-ok-p lr) (g2w3-ok-p rx) (s/contains (at rx 1) "G2W3_OK"))))
       (if (not ok) (print (cat "    g2w3-" tag ": rc=" (str (at rx 0)) " " (s/trim (g2w3-out rx)))) nil)
@@ -109,7 +111,6 @@
             (g2w3-opt-skip st "G2W3 live aarch64-linux (qemu-aarch64)" "llvm-objcopy/aarch64-linux-gnu-objcopy, clang, ld.lld or qemu-aarch64")))
         (let* ((src (cat (g2w3-fix) "/pc_g2w3.aln"))
                (host (cat (g2w3-fix) "/hosts/host_g2w3.aln"))
-               (stub (cat (g2w3-fix) "/cabi_a64_stub.c"))
                (obj (cat dir "/g2w3_a64.o"))
                (gobj (cat dir "/g2w3_a64_g.o"))
                (hobj (cat dir "/g2w3_a64_h.o"))
@@ -122,10 +123,7 @@
                      (g2w3-run-cmd (list alien "--target" "aarch64-linux" "-O2" "--lib-dir" (g2w3-fix)
                                      "--caps" "io,ffi" "--out-obj" hobj "--file" host))
                      gr))
-               (cr (if (g2w3-ok-p hr)
-                     (g2w3-run-cmd (list clang "--target=aarch64-linux-gnu" "-ffreestanding"
-                                         "-fno-stack-protector" "-nostdlib" "-O2" "-Wall" "-Wextra" "-c" stub "-o" sobj))
-                     hr))
+               (cr (if (g2w3-ok-p hr) (hb/a64-rt-obj alien clang lld sobj) hr))
                (lr (if (g2w3-ok-p cr) (g2w3-run-cmd (list lld "-static" "-nostdlib" "-e" "_start" "-o" exe sobj hobj gobj)) cr))
                (rx (if (g2w3-ok-p lr) (g2w3-run-cmd (list qemu exe)) lr))
                (ok (and (g2w3-ok-p lr) (g2w3-ok-p rx) (s/contains (at rx 1) "G2W3_OK"))))

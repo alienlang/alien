@@ -1,0 +1,399 @@
+;;; Live freestanding AArch64 host (qemu-aarch64) for Wave 4B Tests #13a, #13b, #13c, #13g (the Section 3.2 counterfactual
+;;; gate) and #13h (classified-lane staging) over w4b_a64.aln. Usage: host <0|1>: the leftovers (w4b_host_util set-fill)
+;;; under which the library initializes and shuts down. Every arm runs with both.
+;;; The build links a64_host_rt.als (threads and TLS), w4a3_cs_a64.S, w4b_host_state.als and cs_a64.S with -DW4B_LIVE,
+;;; globalizes the runtime names listed in cs_a64.S, and sends the library's pthread calls to the stubs there.
+
+(import w4b_host_util :as u)
+
+(extern-c fn-word "w4b_fn_word" ((fn (c-fn ((a c-ptr)) -> c-ptr))) -> i64)
+(extern-c c-probe4 "cs_probe4" ((fn i64) (a i64) (b i64) (c i64) (d i64)) -> i64)
+(extern-c c-flush "cs_flush" ((p c-ptr)) -> void)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-tls-reads "cabi_tls_reads" () -> i64)
+(extern-c c-selftest "cs_probe_selftest" () -> i64)
+(extern-c c-protect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-key-create "pthread_key_create" ((key c-ptr) (dtor c-ptr)) -> i32)
+(extern-c c-setspecific "pthread_setspecific" ((k i64) (v u64)) -> i32)
+
+;; Library entry points, called by position in this list.
+(def- lib-names () -> (list str)
+  (list "alien_lib_init" "alien_lib_thread_detach" "alien_lib_shutdown" "alien_last_error" "a64_leaf_read"
+        "xa_lf_slow_a64_leaf_read" "a64_leaf_write" "a64_zero_i64" "a64_one_gpr" "a64_one_gpr_trap" "a64_probe_entry"
+        "a64_nest_cleanup" "a64_inner_cstr" "a64_actor_run"))
+(def- detach? () -> bool !ffi (u/lib-ok? 1))
+(def- err? () -> bool !ffi (u/last-err? 3))
+;; Text of the last error, or nil: the unwinder must hand on the error value itself.
+(def- err-text () -> (? str) !ffi (ffi-read-cstr (u/lib-call 3 (u/junk)) 64))
+(def- leaf-read () -> int !ffi (u/lib-call 4 (u/st-get (u/w-buf))))
+(def- slow-read () -> int !ffi (u/lib-call 5 (u/st-get (u/w-buf))))
+(def- leaf-write ((p int) (v int)) -> int !ffi (u/lib-call2 6 p v))
+(def- zero-i64 () -> int !ffi (u/lib-call 7 (u/junk)))
+(def- one-gpr ((x int)) -> int !ffi (u/lib-call 8 x))
+(def- trap? () -> bool !ffi (and (= (u/lib-call 9 1) -42) (equal (err-text) "a64-trap-gpr")))
+(def- probe-entry ((x int)) -> int !ffi (u/lib-call 10 x))
+(def- nest-cleanup ((mode i64)) -> int !ffi (u/lib-call 11 mode))
+(def- actor-run ((id i64)) -> int !ffi (u/lib-call 13 id))
+
+;; TC words: 208 and 70040 are depth state, 320 the sandbox mode, 70064 the c-str cleanup head, 70072 runtime ownership.
+(def- tc-sb ((tc int)) -> int !ffi (ffi-read-i64 tc 320))
+(def- tc-head ((tc int)) -> int !ffi (ffi-read-i64 tc 70064))
+(def- clean-tc? ((tc int)) -> bool !ffi
+  (and (not (= tc 0)) (= (ffi-read-i64 tc 70040) 0) (= (ffi-read-i64 tc 208) 0) (= (tc-head tc) 0)))
+
+;; The words that an export saves on entry and restores on every way out, a caught trap included.
+(def- tc-saved ((tc int)) -> (list int) !ffi
+  (list (ffi-read-i64 tc 208) (ffi-read-i64 tc 216) (tc-sb tc) (ffi-read-i64 tc 504) (ffi-read-i64 tc 63392)
+        (ffi-read-i64 tc 65496) (ffi-read-i64 tc 73904)))
+
+;; u/set-fill with the junk value of cs_a64.S: a tagged pointer to nowhere that no mmap can satisfy as a size. The word at cs_page
+;; (cs_a64.S), which an address without its low 12 bits reads, gets the same.
+(def- fill! ((i i64)) -> i64 (!io !ffi)
+  (let ((v (if (fx= (fxand i 1) 0) 4635705216440030465 0)))
+    (u/set-fill i)
+    (ffi-write-u64 (u/sym-addr "cs_fill") 0 v)
+    (ffi-write-u64 (u/sym-addr "cs_page") 0 v)
+    0))
+
+;; Scan fn[off..4096) for `bl` instructions that target `target`; returns (count . last call address).
+(def- scan-bl ((fn int) (target int) (off i64) (hits i64) (hit int)) -> (pair i64 int) !ffi
+  (if (fx>= off 4096)
+    (cons hits hit)
+    (let* ((ins (ffi-read-u32 fn off)) (imm (u64-and ins 67108863))
+           (d (* 4 (if (>= imm 33554432) (- imm 67108864) imm))))
+      (if (and (= (u64-and ins 4227858432) 2483027968) (= (+ (+ fn off) d) target))
+        (scan-bl fn target (fx+ off 4) (fx+ hits 1) (+ fn off))
+        (scan-bl fn target (fx+ off 4) hits hit)))))
+
+;; Point the single `bl xfn_1` in the forced-slow leaf entry at the witness stub.
+(def- install-witness () -> i64 (!io !ffi)
+  (let* ((r (scan-bl (u/sym-addr "xa_lf_slow_a64_leaf_read") (u/sym-addr "xfn_1") 0 0 0)) (hit (cdr r))
+         (d (- (u/sym-addr "w4b_a64_slow_witness_stub") hit)) (pg (- hit (mod hit 4096))))
+    (u/chk (fx= (car r) 1) "witness call site not unique")
+    (u/chk (and (>= d -134217728) (< d 134217728)) "witness stub out of bl range")
+    (u/protect pg 4096 7)
+    (ffi-write-i32 hit 0 (+ -1811939328 (mod (/ (+ d 268435456) 4) 67108864)))
+    (c-flush hit)
+    (u/protect pg 4096 5)
+    0))
+
+;; Body-entry witness of a non-leaf export: the live TC[320] must be 3 inside an active export body.
+(def probe-sb ((tag int)) -> int (!io !ffi)
+  (let ((tc (u/cur-tc)))
+    (u/st-add (u/w-probes) 1)
+    (cond
+      ((= tc 0) (progn (u/st-set (u/w-probe-bad) 1) -1))
+      ((not (= (tc-sb tc) 3)) (progn (u/st-set (u/w-probe-bad) 2) -2))
+      (t (+ tag 3)))))
+
+;; Fast leaf against forced-slow leaf: equal values, and only the slow call reaches the witness, always with TC[320] == 3.
+;; While other threads run (phase 1) the shared counter only has to grow. Returns 0, 1 (values), 2 (counts) or 3 (bad TC).
+(def- leaf-pair () -> i64 !ffi
+  (let* ((w0 (u/st-get (u/w-calls))) (fast (leaf-read)) (w1 (u/st-get (u/w-calls)))
+         (slow (slow-read)) (w2 (u/st-get (u/w-calls))))
+    (cond
+      ((not (and (= fast 89) (= slow 89))) 1)
+      ((not (if (= (u/st-get (u/w-phase)) 0) (and (= w1 w0) (= w2 (+ w0 1))) (> w2 w1))) 2)
+      ((not (= (u/st-get (u/w-bad)) 0)) 3)
+      (t 0))))
+
+;; True when s still holds the outer c-str argument.
+(def- outer-str? ((s int)) -> bool !ffi (equal (ffi-read-cstr s 64) "a64-live-cleanup-buf"))
+
+;; True when both strings, and every tail of the second, pass through a nested c-str export; its temporary buffer is pushed
+;; and popped there. The bytes before a tail are text, so a copy that also writes in front of its target does damage.
+(def- inner-cstr? () -> bool !ffi
+  (and (u/cstr-ok? 12 (u/st-get (u/w-str1)) 9) (u/cstr-ok? 12 (u/st-get (u/w-str2)) 46) (tails? (u/st-get (u/w-str2)) 46)))
+(def- tails? ((s int) (n i64)) -> bool !ffi
+  (or (fx< n 0) (and (= (u/lib-call 12 (ffi-ptr-add s (fx- 46 n))) n) (tails? s (fx- n 1)))))
+
+;; Nested calls inside a callback while the outer c-str buffer is live and TC[320] == mode. saved holds the words that each
+;; of them must put back, on a normal return and after a trap. Returns 0 or the failed step.
+(def- nested-steps ((tc int) (s int) (head int) (saved (list int))) -> i64 (!io !ffi)
+  (cond
+    ((not (and (= (probe-entry 30) 34) (equal (tc-saved tc) saved))) -12)
+    ((not (fx= (leaf-pair) 0)) -13)
+    ((not (equal (tc-saved tc) saved)) -14)
+    ((not (and (inner-cstr?) (= (tc-head tc) head))) -15)
+    ((not (trap?)) -16)
+    ((not (and (equal (tc-saved tc) saved) (= (tc-head tc) head))) -17)
+    ((not (and (= (one-gpr 5) 16) (not (err?)))) -18)
+    ((not (outer-str? s)) -19)
+    (t 0)))
+
+;; Callback of a64_nest_cleanup: run nested-steps under the given outer sandbox mode, then return strlen(s).
+(def nest-cb ((s int) (mode int)) -> int (!io !ffi)
+  (let ((tc (u/cur-tc)))
+    (cond
+      ((or (= tc 0) (= s 0)) -10)
+      ((not (outer-str? s)) -10)
+      ((not (if (= (u/st-get (u/w-phase)) 0) (= mode (u/st-get (u/w-mode))) (or (= mode 0) (= mode 1)))) -20)
+      ((= (tc-head tc) 0) -11)
+      (t (let* ((sb (tc-sb tc)) (lim (u/tc-limit)) (_m (ffi-write-i64 tc 320 mode))
+                (rc (nested-steps tc s (tc-head tc) (tc-saved tc))))
+           (cond
+             ((not (fx= rc 0)) rc)
+             ((not (= (u/tc-limit) lim)) -21)
+             (t (ffi-write-i64 tc 320 sb) (len (ffi-read-cstr s 64)))))))))
+
+;; Callback on a runtime-owned actor thread (TC[70072] == 1): leaves, exports, a trap and its recovery.
+(def actor-cb ((id int)) -> int (!io !ffi)
+  (let ((tc (u/cur-tc)))
+    (cond
+      ((= tc 0) -30)
+      ((not (= (ffi-read-i64 tc 70072) 1)) -31)
+      ((not (fx= (leaf-pair) 0)) -32)
+      ((not (= (probe-entry id) (+ id 4))) -33)
+      ((not (= (zero-i64) 3)) -34)
+      ((not (trap?)) -35)
+      ((not (and (= (zero-i64) 3) (not (err?)))) -36)
+      ((not (= (ffi-read-i64 tc 70072) 1)) -37)
+      (t (+ (* id 10) 7)))))
+
+(export-c "h_w4b_a64_probe_sb" probe-sb ((tag i64)) -> i64 :on-error -1000)
+(export-c "h_w4b_a64_nest_cb" nest-cb ((s c-ptr) (mode i64)) -> i64 :on-error -1000)
+(export-c "h_w4b_a64_actor_cb" actor-cb ((id i64)) -> i64 :on-error -1000)
+
+;; Number of thread contexts that the library counts as attached.
+(def- tc-count () -> int (!io !ffi) (u/sym-word "rt_lib_tc_count"))
+
+;; Section 3.2 arm 1, on a fresh thread: a fast leaf call looks up no TLS key and attaches no TC; the forced-slow call
+;; attaches one and agrees.
+(def- cf-steps () -> i64 (!io !ffi)
+  (let ((cnt (tc-count)) (w0 (u/st-get (u/w-calls))))
+    (if (not (= (u/cur-tc) 0))
+      1
+      (let* ((r0 (c-tls-reads)) (fast (leaf-read)) (r1 (c-tls-reads)))
+        (if (not (and (= fast 89) (fx= r1 r0) (= (tc-count) cnt) (= (u/cur-tc) 0)
+                      (= (u/st-get (u/w-calls)) w0)))
+          2
+          (let* ((slow (slow-read)) (tc (u/cur-tc)))
+            (cond
+              ((not (and (= slow fast) (not (= tc 0)) (= (tc-sb tc) 3) (= (tc-count) (+ cnt 1)))) 3)
+              ((not (and (= (u/st-get (u/w-calls)) (+ w0 1)) (= (u/st-get (u/w-last)) 3) (= (u/st-get (u/w-bad)) 0))) 6)
+              ((not (u/limit-ok?)) 7)
+              ((not (= (probe-entry 10) 14)) 4)
+              ((not (and (detach?) (= (tc-count) cnt))) 5)
+              (t 0))))))))
+
+;; One worker iteration: leaves, an allocation, a clean TC, periodic NULL-store traps and nested callbacks. The word after
+;; the stored i32 must stay as it was.
+(def- iter-13a ((tid i64) (i i64) (out int)) -> i64 (!io !ffi)
+  (let ((v (fx+ (fx* tid 100) i)))
+    (cond
+      ((not (= (leaf-read) 89)) 10)
+      ((not (and (= (leaf-write out v) 1) (fx= (ffi-read-i32 out 0) v) (fx= (ffi-read-i32 out 4) 1431655765))) 11)
+      ((not (= (one-gpr i) (fx+ (fx* i 3) 1))) 12)
+      ((not (clean-tc? (u/cur-tc))) 13)
+      ((and (fx= (fxand i 7) 0) (not (and (= (leaf-write 0 1) -5) (err?)))) 14)
+      ((and (fx= (fxand i 7) 0) (not (and (= (leaf-write out 7) 1) (not (err?))))) 15)
+      ((and (fx= (fxand i 31) 1) (not (= (nest-cleanup (if (fx= (fxand i 32) 0) 0 1)) 21))) 16)
+      (t 0))))
+(def- loop-13a ((tid i64) (i i64) (out int)) -> i64 (!io !ffi)
+  (if (fx>= i 120)
+    0
+    (let ((rc (iter-13a tid i out))) (if (fx= rc 0) (loop-13a tid (fx+ i 1) out) rc))))
+
+;; Test #13a: even threads leave an error outstanding across the barrier, odd threads must not see it.
+(def- steps-13a ((a int) (tid i64)) -> i64 (!io !ffi)
+  ;; The fill belongs to the whole process, so this thread only gives its own spare keys junk. The other executable
+  ;; runs Test #13a under the other fill.
+  (let* ((out (ffi-alloc-buf 8)) (_f (progn (u/spare-junk!) (ffi-memset out 85 8))) (rc (loop-13a tid 0 out))
+         (even (fx= (fxand tid 1) 0)))
+    (ffi-free-buf out 8)
+    (cond
+      ((not (fx= rc 0)) rc)
+      ((and even (not (trap?))) 17)
+      (t (u/barrier-wait a)
+         (cond
+           ((not (eq (err?) even)) (if even 18 20))
+           ((not (and (= (zero-i64) 3) (not (err?)))) (if even 19 21))
+           ((not (u/limit-ok?)) 24)
+           ((not (detach?)) 22)
+           (t 0))))))
+
+;; Thread entries: store the result in the argument block.
+(def cf-thread ((a int)) -> int (!io !ffi) (ffi-write-i64 a 16 (cf-steps)) 0)
+(def thread-13a ((a int)) -> int (!io !ffi) (ffi-write-i64 a 16 (steps-13a a (ffi-read-i64 a 0))) 0)
+
+;; Depth-0 admission guard: with a nonzero TC[70064] the fast path must decline and leave the word alone.
+(def- check-head-guard () -> i64 (!io !ffi)
+  (u/chk (= (zero-i64) 3) "zero_i64 before guard")
+  (let ((tc (u/cur-tc)) (node (ffi-alloc-buf 16)))
+    (ffi-memset node 0 16)
+    (u/chk (and (clean-tc? tc) (= (ffi-read-i64 tc 70072) 0)) "clean TC")
+    (ffi-write-i64 tc 70064 node)
+    (u/chk (= (zero-i64) 3) "zero_i64 with live TC[70064]")
+    (u/chk (= (tc-head tc) node) "TC[70064] preserved")
+    (ffi-write-i64 tc 70064 0)
+    (ffi-free-buf node 16)
+    0))
+
+;; Test #13h goes through w4a3_raw_call (w4a3_cs_a64.S), which loads x0..x7, d0..d7 and 64 stack bytes itself, so neither
+;; compiler can hide the other's mistake, and checks x19..x29, d8..d15, sp and those stack bytes; cs_probe4 around it checks
+;; the rest. Fill context c with the run's fill value except for the integer arguments gs, the f64 arguments fs and the
+;; stacked words ss, and call name through cs_enter.
+(def- lane-call ((c int) (name str) (gs (list int)) (fs (list f64)) (ss (list int))) -> bool (!io !ffi)
+  (fill-from c 8 144 (ffi-read-u64 (u/sym-addr "cs_fill") 0))
+  (fill-from c 144 224 6148914691236517205)        ; stack words differ from every register, so a store there shows
+  (put-ints c 8 gs)
+  (put-f64s c 72 fs)
+  (put-ints c 144 ss)
+  (ffi-write-u64 c 0 (u/sym-addr "cs_enter"))
+  (ffi-write-u64 c 136 64)
+  (ffi-write-u64 c 232 18446744073709551615)       ; no canary below sp
+  (ffi-write-u64 (u/sym-addr "cs_target") 0 (u/sym-addr name))
+  (let ((saved (tc-saved (u/cur-tc))))
+    (c-probe4 (u/sym-addr "w4a3_raw_call") c 0 0 0)
+    (u/chk (= (ffi-read-u64 c 224) 0) (cat name ": callee-saved register, sp or caller stack changed"))
+    (u/chk (equal (tc-saved (u/cur-tc)) saved) (cat name ": thread context words not restored"))))
+(def- fill-from ((c int) (off i64) (end i64) (v int)) -> i64 !ffi
+  (if (fx>= off end) 0 (progn (ffi-write-u64 c off v) (fill-from c (fx+ off 8) end v))))
+(def- put-ints ((c int) (off i64) (xs (list int))) -> i64 !ffi
+  (if (null xs) 0 (progn (ffi-write-u64 c off (car xs)) (put-ints c (fx+ off 8) (cdr xs)))))
+(def- put-f64s ((c int) (off i64) (xs (list f64))) -> i64 !ffi
+  (if (null xs) 0 (progn (ffi-write-u64 c off (f64->bits (car xs))) (put-f64s c (fx+ off 8) (cdr xs)))))
+
+;; The i64 result of a lane call must equal want, and an error must be set exactly when err is true.
+(def- lane-i64 ((c int) (name str) (gs (list int)) (fs (list f64)) (ss (list int)) (want i64) (err bool)) -> bool (!io !ffi)
+  (lane-call c name gs fs ss)
+  (u/chk (fx= (ffi-read-i64 c 208) want) (cat name " result"))
+  (u/chk (eq (err?) err) (cat name " error state")))
+(def- lane-f64 ((c int) (name str) (gs (list int)) (fs (list f64)) (ss (list int)) (want f64) (err bool)) -> bool (!io !ffi)
+  (lane-call c name gs fs ss)
+  (u/chk (= (ffi-read-u64 c 216) (f64->bits want)) (cat name " result"))
+  (u/chk (eq (err?) err) (cat name " error state")))
+
+;; Test #13h. The arguments that are summed all differ, so a lost or repeated lane changes the result. They are 1 mod 8, so
+;; every two partial sums share a set bit, and a register that still holds their OR (the tag check) does not hold their sum.
+(def- check-lanes () -> i64 (!io !ffi)
+  (let ((c (ffi-alloc-buf 240)))
+    (lane-i64 c "a64_zero_i64" nil nil nil 3 nil)
+    (lane-f64 c "a64_zero_f64" nil nil nil 2.5 nil)
+    (lane-i64 c "a64_one_gpr" (list 17) nil nil 52 nil)
+    (lane-i64 c "a64_one_gpr_trap" (list 18446744073709551613) nil nil 4 nil)
+    (lane-i64 c "a64_one_gpr_trap" (list 9) nil nil -42 t)
+    (if (= (c-dlsym 0 "xa_lf_slow_a64_one_gpr_trap") 0)
+      nil
+      (progn (lane-i64 c "xa_lf_slow_a64_one_gpr_trap" (list 18446744073709551613) nil nil 4 nil)
+             (lane-i64 c "xa_lf_slow_a64_one_gpr_trap" (list 9) nil nil -42 t)))
+    (lane-f64 c "a64_one_fpr_trap" nil (list -2.0) nil -0.75 nil)
+    (lane-f64 c "a64_one_fpr_trap" nil (list 5.0) nil 0.0 t)
+    (u/chk (equal (err-text) "a64-trap-fpr") "a64_one_fpr_trap error text")
+    (lane-i64 c "a64_zero_i64" nil nil nil 3 nil)
+    (lane-f64 c "a64_mix_1g_10f" (list 4097) (list 9.0 17.0 41.0 73.0 137.0 265.0 521.0 1033.0)
+      (list (f64->bits 2057.0) (f64->bits 4105.0)) 12356.0 nil)
+    (lane-i64 c "a64_mix_10g_1f" (list 9 17 41 73 137 265 521 1033) (list 4097.0) (list 2057 4105) 12356 nil)
+    ;; The C host's original mixed vectors stay beside the new ones. Their even and small arguments catch faults the
+    ;; 1-mod-8 set can't, such as setting bit 0 of x0 on entry.
+    (lane-f64 c "a64_mix_1g_10f" (list 100) (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)
+      (list (f64->bits 9.0) (f64->bits 10.0)) 156.0 nil)
+    (lane-i64 c "a64_mix_10g_1f" (list 1 2 3 4 5 6 7 8) (list 42.0) (list 9 10) 98 nil)
+    (ffi-free-buf c 240)
+    0))
+
+;; Nested callbacks under outer sandbox modes 0..3, with a live cleanup buffer.
+(def- check-modes ((mode i64)) -> i64 (!io !ffi)
+  (if (fx> mode 3)
+    0
+    (progn (u/st-set (u/w-mode) mode)
+           (u/chk (= (nest-cleanup mode) 21) (cat "nest_cleanup mode " (str mode)))
+           (check-modes (fx+ mode 1)))))
+
+;; Runtime-owned actors, one after another.
+(def- check-actors ((i i64)) -> i64 (!io !ffi)
+  (if (fx> i 5)
+    0
+    (progn (u/chk (= (actor-run i) (fx+ (fx* i 10) 7)) (cat "actor_run " (str i))) (check-actors (fx+ i 1)))))
+
+;; Every single-threaded group, under one kind of leftover register and stack contents.
+(def- groups ((fill i64)) -> i64 (!io !ffi)
+  (fill! fill)
+  (u/run-threads 1 (fn-word (ffi-callback cf-thread ((a c-ptr)) -> c-ptr)) "unattached")
+  (let ((cnt (tc-count)))
+    (u/chk (= (u/raw-call 8 5) 16) "one_gpr on a raw thread")
+    (u/chk (= (tc-count) cnt) "a raw thread kept its context"))
+  (check-head-guard)
+  (check-lanes)
+  (check-modes 0)
+  (u/guard 65536)
+  (check-actors 1))
+
+;; Shutdown has to do its work, not just return 0. The host runtime keeps a block per thread in hrt_threads, and
+;; joining a thread is what gives its block back, so no block but the main thread's may still be taken afterwards.
+;; A library thread also runs on a stack the library mapped itself; recording its base and length before shutdown
+;; lets the host ask the kernel about every page afterwards, so a partial unmap doesn't pass.
+(def- thread-block ((i i64)) -> int (!io !ffi) (+ (u/sym-addr "hrt_threads") (fx* i 512)))
+(def- lib-stack ((i i64)) -> (pair int int) (!io !ffi)
+  (cond
+    ((fx>= i 65) (cons 0 0))
+    ((and (= (ffi-read-i64 (thread-block i) 312) 1) (= (ffi-read-i64 (thread-block i) 320) 0))
+     (cons (ffi-read-i64 (thread-block i) 264) (ffi-read-i64 (thread-block i) 272)))
+    (t (lib-stack (fx+ i 1)))))
+(def- unmapped? ((p int) (n int)) -> bool !ffi
+  (or (<= n 0) (and (fx= (c-protect p 4096 0) -1) (unmapped? (+ p 4096) (- n 4096)))))
+(def- threads-joined? ((i i64)) -> bool (!io !ffi)
+  (or (fx>= i 65) (and (= (ffi-read-i64 (thread-block i) 312) 0) (threads-joined? (fx+ i 1)))))
+
+;; A destructor that sets its own key again must still let the thread finish, and it runs once. Words w-cb-ok and
+;; w-cb-bad hold the key and the number of destructor calls, which another thread can't hand over in a local.
+(def rearm-dtor ((v int)) -> int !ffi
+  (u/st-add (u/w-cb-bad) 1)
+  (c-setspecific (u/st-get (u/w-cb-ok)) v)
+  0)
+(def rearm-thread ((a int)) -> int !ffi
+  (c-setspecific (u/st-get (u/w-cb-ok)) 1)
+  (ffi-write-i64 a 16 0)
+  0)
+(def- check-dtor () -> i64 (!io !ffi)
+  (let ((k (ffi-alloc-buf 8)))
+    (u/chk (fx= (c-key-create k (fn-word (ffi-callback rearm-dtor ((a c-ptr)) -> c-ptr))) 0) "pthread_key_create dtor")
+    (u/st-set (u/w-cb-ok) (ffi-read-u32 k 0))
+    (ffi-free-buf k 8)
+    (u/run-threads 1 (fn-word (ffi-callback rearm-thread ((a c-ptr)) -> c-ptr)) "rearming destructor")
+    (u/chk (= (u/st-get (u/w-cb-bad)) 1) "a rearming TLS destructor ran more than once")
+    0))
+
+;; Entry point (linked as main): run every group in order.
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi)
+  (u/chk (fx= argc 2) "usage: host_w4b_a64 <0|1>")
+  (u/bind-lib (lib-names))
+  (u/chk (fx= (c-selftest) 0) "probe catches caller-stack and saved-register writes")
+  (check-dtor)
+  (let ((fill (u/arg-fill argc argv)) (buf (ffi-alloc-buf 16)))
+    ;; 89 and other nonzero bytes, so a read wider than one byte returns something else.
+    (ffi-memset buf 85 16)
+    (ffi-write-u8 buf 0 89)
+    (u/st-set (u/w-buf) buf)
+    (u/st-set (u/w-str1) (u/cstr-block "a64-inner"))
+    (u/st-set (u/w-str2) (u/cstr-block "a nested string longer than two 16-byte blocks"))
+    (install-witness)
+    (fill! fill)
+    (u/guard 532480)
+    (u/chk (u/lib-ok? 0) "alien_lib_init")
+    (groups fill)
+    (groups (fx- 1 fill))
+    (u/chk (= (u/st-get (u/w-probe-bad)) 0) "probe saw a wrong TC[320]")
+    (u/chk (>= (u/st-get (u/w-probes)) 9) "too few probe calls")
+    (u/chk (= (u/st-get (u/w-bad)) 0) "witness saw a wrong TC[320]")
+    (u/chk (>= (u/st-get (u/w-calls)) 9) "too few witness calls")
+    (u/st-set (u/w-phase) 1)
+    (fill! fill)
+    (u/run-threads 8 (fn-word (ffi-callback thread-13a ((a c-ptr)) -> c-ptr)) "13a")
+    (u/chk (= (u/st-get (u/w-bad)) 0) "witness saw a wrong TC[320] under load")
+    (fill! fill)
+    ;; One run shuts down right after new actors, so it finds finished threads to join and one that may still run.
+    (if (fx= fill 0) (check-actors 1) 0)
+    (u/chk (and (detach?) (detach?)) "detach, with and without a context")
+    (u/chk (= (u/sym-word "rt_lib_err_active") 0) "rt_lib_err_active")
+    (let ((stack (lib-stack 1)))
+      (u/chk (and (not (= (car stack) 0)) (> (cdr stack) 0)) "no library thread stack before shutdown")
+      (u/chk (u/lib-ok? 2) "alien_lib_shutdown")
+      (u/chk (threads-joined? 1) "shutdown left a library thread unjoined")
+      (u/chk (unmapped? (car stack) (cdr stack)) "shutdown left a library stack mapped"))
+    (u/check-saved)
+    ;; The image starts at 2 MiB, the size of an actor's stack: a library that unmaps the size as an address removes this page.
+    (u/protect (u/sym-addr "__ehdr_start") 4096 1)
+    (print "W4B_A64_OK")
+    0))
+(export-c "w4b_host_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

@@ -1,5 +1,5 @@
 ;;; tests/multi_target/fixtures/leaf_cabi/hosts/host_pc_x64.aln
-;;; Pure-Alien Wave 4A-1 Part C live host entry for x86-64 SysV and Android (linked with cs_x64.S and cabi_x64_stub.c):
+;;; Pure-Alien Wave 4A-1 Part C live host entry for x86-64 SysV and Android (linked with cs_x64.S and cabi_x64_rt.als):
 ;;; host_pc_x64 <group>, the shared host_pc.aln groups plus the Test #14 lifecycle arms: fail (failed initialization
 ;;; under RLIMIT_AS returns :on-error), busy (shutdown -1 while an attached OS thread parks, then terminal shutdown 0
 ;;; and rejection), stop (the stopping state 3 routes every leaf entry to the slow path and :on-error), and the
@@ -10,9 +10,8 @@
 (import host_pc :as pc)
 
 (extern-c c-setrlimit "setrlimit" ((res i32) (rl c-ptr)) -> i32)
-(extern-c c-busy-start "cabi_busy_start" ((fn u64) (detach u64)) -> i32)
-(extern-c c-busy-stop "cabi_busy_stop" () -> i32)
-(extern-c c-shutdown "cabi_lib_shutdown" () -> i32)
+(extern-c c-create "pthread_create" ((th c-ptr) (attr c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-join "pthread_join" ((th u64) (res c-ptr)) -> i32)
 (extern-c c-probe4 "cs_probe4" ((fn c-ptr) (a i64) (b i64) (c i64) (d i64)) -> i64)
 
 ;; Test #14a: cap the address space at the current size + 1 MiB so the runtime heap cannot map: :on-error twice.
@@ -27,13 +26,35 @@
     (print "LC_FAIL_OK")
     0))
 
-;; Test #14b/c: busy shutdown with an attached OS thread (cabi_busy_start), terminal shutdown, then rejection.
+;; True when the `int` lifecycle call fn returns want (as 32 unsigned bits). cs_probe4 overwrites dead stack before the call
+;; and checks the callee-saved registers after it.
+(def- returns? ((sy any) (fn str) (want int)) -> bool (!io !ffi)
+  (let ((r (c-probe4 (u/cabi-sym sy fn) 0 0 0 0)))
+    (and (= (u64-and r 4294967295) want) (= (ffi-read-i64 (u/cabi-sym sy "cs_bad") 0) 0))))
+
+;; Wait until word 6 says the busy thread has stored its library call's result in word 2 of block b. The result itself
+;; can't be the signal, because a broken export may return whatever sentinel we'd pick.
+(def- await ((b int)) -> int !ffi
+  (if (= (ffi-atomic-load-acq-i64 b 48) 0) (await b) (ffi-read-i64 b 16)))
+
+;; Test #14b/c: busy shutdown while another OS thread is attached (cs_busy_thread calls the declined export hot_rt, which
+;; returns its argument, then parks), terminal shutdown once it has detached, then rejection.
 (def- lc-busy ((sy any) (buf int)) -> i64 (!io !ffi)
-  (u/cabi-chk-eq (u/cabi-init) 0 "init")
-  (u/cabi-chk-eq (c-busy-start (u/cabi-sym sy "hot_rt") (u/cabi-sym sy "cabi_lib_thread_detach")) 0 "busy thread attached")
-  (u/cabi-chk-eq (c-shutdown) -1 "busy shutdown")
-  (u/cabi-chk-eq (c-busy-stop) 0 "busy thread detached")
-  (u/cabi-chk-eq (c-shutdown) 0 "terminal shutdown")
+  (ffi-write-u64 (u/cabi-sym sy "cs_fill") 0 4611686018427387912)    ; no address, and no size that mmap can satisfy
+  (u/cabi-chk (returns? sy "cabi_lib_init" 0) "init")
+  (let ((b (ffi-alloc-buf 56)))
+    (ffi-write-u64 b 0 (u/cabi-sym sy "hot_rt"))
+    (ffi-write-u64 b 8 (u/cabi-sym sy "cabi_lib_thread_detach"))
+    (ffi-write-i64 b 16 -1)
+    (ffi-write-i64 b 24 0)
+    (ffi-write-i64 b 48 0)
+    (u/cabi-chk (fx= (c-create (ffi-ptr-add b 32) 0 (u/cabi-sym sy "cs_busy_thread") b) 0) "pthread_create")
+    (u/cabi-chk-eq (await b) 3 "busy thread attached")
+    (u/cabi-chk (returns? sy "cabi_lib_shutdown" 4294967295) "busy shutdown")
+    (ffi-write-i64 b 24 1)
+    (u/cabi-chk (fx= (c-join (ffi-read-u64 b 32) (ffi-ptr-add b 40)) 0) "pthread_join")
+    (u/cabi-chk-eq (ffi-read-i64 b 40) 0 "busy thread detached"))
+  (u/cabi-chk (returns? sy "cabi_lib_shutdown" 0) "terminal shutdown")
   (u/cabi-chk (= (pc/pc-rd-u8 buf) -9) "rejected after shutdown")
   (print "LC_BUSY_OK")
   0)

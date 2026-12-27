@@ -8,6 +8,7 @@
 (module leaf_cabi_g2w1
   (import sh :as sh)
   (import str :as s)
+  (import cabi_host_build :as hb)
   (export g2w1-run)
 
   (def g2-chk (st name ok) !io
@@ -75,7 +76,7 @@
   (def g2-live-x64 (st alien oc gcc dir tag tgt extra) (!io !fs-ro !exec)
     (let* ((src (cat (g2-fix) "/pc_g2w1.aln"))
            (host (cat (g2-fix) "/hosts/host_g2w1.aln"))
-           (stub (cat (g2-fix) "/cabi_x64_stub.c"))
+           (rt (cat dir "/g2w1_x64_rt.o"))
            (hobj (cat dir "/g2w1_x64_host.o"))
            (obj (cat dir "/g2w1_" tag ".o"))
            (gobj (cat dir "/g2w1_" tag "_g.o"))
@@ -87,7 +88,8 @@
                      (t (g2-run-cmd (list alien "--target" "x86-64-linux" "-O2" "--lib" "--lib-prefix" "mt_"
                                       "--lib-dir" (g2-fix) "--caps" "io,ffi" "--out-obj" hobj "--file" host)))))
            (gr (if (g2-ok-p hr) (g2-run-cmd (append (cons oc (g2-slow-flags)) (list obj gobj))) hr))
-           (lr (if (g2-ok-p gr) (g2-run-cmd (list gcc "-std=gnu11" "-O2" "-DCABI_MT_LIB_HOST" "-Wall" "-Wextra" "-o" exe hobj stub gobj "-lm" "-pthread")) gr))
+           (rr (if (g2-ok-p gr) (hb/x64-rt-obj alien rt) gr))
+           (lr (if (g2-ok-p rr) (g2-run-cmd (list gcc "-Wl,--defsym=main=cabi_host_main" "-o" exe hobj rt gobj "-lm" "-pthread")) rr))
            (rx (if (g2-ok-p lr) (g2-run-cmd (list exe)) lr))
            (ok (and (g2-ok-p lr) (g2-ok-p rx) (s/contains (at rx 1) "G2W1_OK"))))
       (if (not ok) (print (cat "    g2w1-" tag ": rc=" (str (at rx 0)) " " (s/trim (g2-out rx)))) nil)
@@ -104,7 +106,6 @@
         (g2-opt-skip st "G2W1 live aarch64-linux (qemu-aarch64)" "llvm-objcopy/aarch64-linux-gnu-objcopy, clang, ld.lld or qemu-aarch64")
         (let* ((src (cat (g2-fix) "/pc_g2w1.aln"))
                (host (cat (g2-fix) "/hosts/host_g2w1.aln"))
-               (stub (cat (g2-fix) "/cabi_a64_stub.c"))
                (obj (cat dir "/g2w1_a64.o"))
                (gobj (cat dir "/g2w1_a64_g.o"))
                (ho (cat dir "/g2w1_a64_host.o"))
@@ -117,11 +118,7 @@
                      (g2-run-cmd (list alien "--target" "aarch64-linux" "-O2" "--lib-dir" (g2-fix)
                                    "--caps" "io,ffi" "--out-obj" ho "--file" host))
                      gr))
-               (cr (if (g2-ok-p hr)
-                     (g2-run-cmd (list clang "--target=aarch64-linux-gnu"
-                                   "-ffreestanding" "-fno-stack-protector" "-nostdlib"
-                                   "-O2" "-Wall" "-Wextra" "-c" stub "-o" so))
-                     hr))
+               (cr (if (g2-ok-p hr) (hb/a64-rt-obj alien clang lld so) hr))
                (lr (if (g2-ok-p cr) (g2-run-cmd (list lld "-static" "-e" "_start" "-o" exe so ho gobj)) cr))
                (rx (if (g2-ok-p lr) (g2-run-cmd (list qemu exe)) lr))
                (ok (and (g2-ok-p lr) (g2-ok-p rx) (s/contains (at rx 1) "G2W1_OK"))))

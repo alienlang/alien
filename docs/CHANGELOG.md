@@ -1479,6 +1479,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   transaction ids, sequence numbers, lengths and checksums from the database bytes themselves, so an outdated image, or
   one damaged in any of these, never replaces saved data. It does not decode the contents of rows. IPC cleanup now also
   reports custody and discards the host buffer when the core is down. The shipped JavaScript shrinks by 4.5 KB.
+- Ported three more of them: the live AArch64 host, and the runtime stubs that the AArch64 and x86-64 hosts share. Threads,
+  TLS keys and a signal-safe store decoder are now Typed Alien-S. The AArch64 `-Os` suite also passes where the default
+  model of `qemu-aarch64` has no LSE atomics.
 - The [AlienEmbed corpus generator](ml-embed.md) is now pure Alien (`bench/ml/embed/gen_corpora.aln` and
   `bench/ml/embed/gen_corpora_core.aln`) with zero Python, NumPy, PIL, or HuggingFace checkpoint dependencies.
   It generates deterministic SplitMix64 text corpora and native Baseline DCT JPEG / VP8 WebP images, publishes
