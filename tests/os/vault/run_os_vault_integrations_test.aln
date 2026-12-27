@@ -844,14 +844,15 @@
                ;; The accepted paths of ps as `safe/anchored`, naming each one that `bad` says must not be there.
                "(def- run ((ps (list str)) (want bool) (out str)) -> str (!fs-ro !try)\n"
                "  (if (null ps) out (let ((s (safe-path-p (car ps))) (a (fx> (len (anchor-path (car ps))) 0)))\n"
-               "    (run (cdr ps) want (if (and (eq s want) (eq a want)) out (cat out \" [\" (car ps) \"]\"))))))\n"))
+               ;; The input file of `import` and `restore` may have any of these names, on every system.
+               "    (run (cdr ps) want (if (and (eq s want) (eq a want) (input-path-p (car ps))) out (cat out \" [\" (car ps) \"]\"))))))\n"))
              (go (lambda ((odd-ok str)) -> str
                    (cat fns "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try) (progn (print (cat \"wrong:\" (run (odd) " odd-ok " \"\") (run (fine) t \"\")"
                         " \" relative:\" (if (safe-path-p \"ws/f\") \"safe\" \"\") (if (fx> (len (anchor-path \"ws/f\")) 0) \"+anchored\" \"\"))) 0))\n")))
              (win (funcall go "nil")) (posix (funcall go "t"))
              (name (cat "a" (bytes-byte 92) "b:c "))
              (_w (write-file (sh/path-join td name) "posix"))
-             (read-odd (cat "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try) (progn (print (match (read-reg-capped (cat \"/\" \"" td "/a\" (bytes-byte 92) \"b:c \") 64 t)"
+             (read-odd (cat "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try) (progn (print (match (read-reg-capped (cat \"/\" \"" td "/a\" (bytes-byte 92) \"b:c \") 64)"
                             " ((res/Ok x) x) ((res/Err e) e))) 0))\n"))
              (t1 (chk t0 (and (alienkey-paths-ok td "\"C:\\\\ws\"" win "wrong: relative:safe") (alienkey-paths-ok td "\"\\\\\\\\srv\\\\share\"" win "wrong: relative:safe"))
                    "tools/alienkey.aln on Windows refuses other separators, streams, shares, devices, NT paths, trailing spaces and dots, and relative stores"))
@@ -860,6 +861,26 @@
                    "tools/alienkey.aln applies the Windows path rules when the current directory is unreadable or unknown")))
         (chk t2 (and (alienkey-paths-ok td "" posix "wrong: relative:safe+anchored") (alienkey-paths-ok td "\"/home/u\"" posix "wrong: relative:safe+anchored") (alienkey-paths-ok td "\"/:colon\"" posix "wrong: relative:safe+anchored") (equal (alienkey-path-probe td "" read-odd) "posix"))
           "tools/alienkey.aln on Linux and macOS still accepts all these names")))))
+
+;; `import` and `restore` read their input file under any spelling, because the user names it and links to it are followed. Store
+;; and output paths stay strict. Runs the whole tool with the current directory of Windows; the odd names are plain files here.
+(def- run-alienkey-windows-input-tests ((t0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "vlt_cli_win_in_"
+    (lambda ((td str)) -> (pair i64 i64)
+      (let* ((f (sh/path-join td "ak.aln"))
+             (_ (write-file f (s/replace-all (read-file "tools/alienkey.aln") "(sys-getcwd)" "\"C:\\\\ws\"")))
+             (script (cat "set -u; td=$1; ak() { ./build/alien-run --lib-dir lib \"$td/ak.aln\" \"$@\"; }; export ALIENKEY_PASS='WinInput#42'\n"
+                       "no() { m=$1; shift; if e=$(ak \"$@\" 2>&1); then echo \"accepted: $*\"; exit 1; fi; case $e in *\"$m\"*) ;; *) echo \"$*: $e\"; exit 1;; esac; }\n"
+                       "in=\"$td/C:\\\\dir\\\\file .csv\"; printf 'name,url,username,password\\nSite,https://site.example,alice,Pw123456!\\n' > \"$in\"\n"
+                       "ak init \"$td/s\" --test-kdf && ak import \"$td/s\" csv \"$in\" || exit 1\n"
+                       "no ERR_ARG import \"$td/s:x\" csv \"$in\"; no ERR_ARG init \"$td/n\\\\s\" --test-kdf; no ERR_ARG backup \"$td/s\" \"$td/C:\\\\out\"\n"
+                       "rk=$(ak backup \"$td/s\" \"$td/bk\" 2>&1 >/dev/null) || exit 1; bk=\"$td/C:\\\\dir\\\\bk.\"; mv \"$td/bk\" \"$bk\"; export ALIENKEY_RK1=\"${rk#RK1=}\"\n"
+                       "no ERR_ARG restore \"$bk\" \"$td/r:x\" --test-kdf; ak restore \"$bk\" \"$td/r\" --test-kdf && ak list \"$td/r\" | grep -q site.example || exit 1\n"
+                       "ln -s \"$in\" \"$td/ln.csv\"; ln -s s \"$td/sl\"; ak import \"$td/r\" csv \"$td/ln.csv\" || exit 1; no ERR_PERM import \"$td/sl\" csv \"$in\"\n"))
+             (r (sh/exec-cmd (list "bash" "-c" script "_" td) "")))
+        (chk t0 (fx= (at r 0) 0)
+          (cat "tools/alienkey.aln on Windows: import and restore read a file under any spelling, store and output paths do not"
+               (if (fx= (at r 0) 0) "" (cat ": " (at r 1) (at r 2)))))))))
 
 ;; Hardening regressions for tools/alienkey.aln: symlinked ancestors, .., dangling leaf, control bytes,
 ;; deleted cwd, deep cwd ENAMETOOLONG (>=4094 B), dir target, missing --cat, non-hanging FIFO, and 0600 mode.
@@ -944,7 +965,7 @@
          (t8 (run-tls13-and-secretslot-tests t7b))
          (t9 (run-ssh-and-cli-tests t8))
          (t10 (run-alienkey-hardening-tests t9))
-         (t11 (run-alienkey-windows-path-tests t10))
+         (t11 (run-alienkey-windows-input-tests (run-alienkey-windows-path-tests t10)))
          (pass (car t11))
          (fail (cdr t11)))
     (print (cat (if (fx= fail 0) "[PASS] " "[FAIL] ")
