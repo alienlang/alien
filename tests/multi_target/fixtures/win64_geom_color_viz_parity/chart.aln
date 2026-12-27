@@ -1,0 +1,224 @@
+;;; Charting and visualization cases for win64_geom_color_viz_parity_test.aln. Alien has no
+;;; standalone charting library, so this covers the charting it does have: PDF bar and line
+;;; charts with the vector drawing, tables and text layout around them, and the profile
+;;; renderer's flamegraphs, hotspot charts and differential charts in SVG. Documents and
+;;; charts appear whole, mostly uncompressed, because a coordinate that prints differently
+;;; is exactly the kind of difference worth catching.
+
+(import devtools.prof :as prof)
+(import pdf :as pdf)
+(import result :as res)
+(import str :as s)
+(import gv_show :as w)
+
+;; Integers from i to n by d.
+(def- steps ((i i64) (n i64) (d i64)) -> (list i64) (if (fx> i n) nil (cons i (steps (fx+ i d) n d))))
+
+;; Each input beside its result.
+(def- over ((f (fn (i64) any)) (xs (list i64))) -> (list any)
+  (if (null xs) nil (cons (vec (car xs) (f (car xs))) (over f (cdr xs)))))
+
+;; Each text beside its result.
+(def- over-s ((f (fn (str) any)) (xs (list str))) -> (list any)
+  (if (null xs) nil (cons (vec (car xs) (f (car xs))) (over-s f (cdr xs)))))
+
+;; Series values from a seed, with peaks, troughs and repeats.
+(def- series ((seed i64) (i i64) (n i64)) -> (list f64)
+  (if (fx>= i n) nil (cons (f64/ (f64 (fxmod (fx+ (fx* (fx+ seed i) 2654435761) (fx* (fx* i i) 97)) 10007)) 31.0) (series seed (fx+ i 1) n))))
+
+;; Labels for a chart.
+(def- labels ((i i64) (n i64)) -> (list str) (if (fx>= i n) nil (cons (cat "q" (str i)) (labels (fx+ i 1) n))))
+
+;; Bar and line charts over ordinary, flat, negative, huge, tiny and empty data, with the
+;; drawing state around them. Scales, ticks and label placement all come out of the data.
+(def- pdf-charts () -> str
+  (let ((page (lambda ((draw (fn (pdf/Writer) pdf/Writer))) -> any
+          (pdf/render (draw (pdf/add-page 612.0 432.0 (pdf/set-compress nil 0 (pdf/set-info "Title" "Charts (parity)" (pdf/new-writer)))))))))
+    (cat (w/line "bar chart" (page (lambda ((x pdf/Writer)) -> pdf/Writer
+            (pdf/bar-chart 60.0 60.0 480.0 300.0 "Quarterly throughput by region" (series 7 0 14) (labels 0 14) x))))
+      (w/line "line chart" (page (lambda ((x pdf/Writer)) -> pdf/Writer
+            (pdf/line-chart 60.0 60.0 480.0 300.0 "Latency over time" (list (series 3 0 30) (series 91 0 30) (series 400 0 12)) x))))
+      (w/line "both charts and a table" (page (lambda ((x pdf/Writer)) -> pdf/Writer
+            (pdf/table (list (pdf/make-column "Region" 150.0 'left) (pdf/make-column "P50" 90.0 'right) (pdf/make-column "P99" 90.0 'right) (pdf/make-column "Errors" 110.0 'center))
+              (list (list "north" "12.5" "88.2" "3") (list "south (extended)" "9.75" "71.0" "0") (list "east" "14.125" "102.5" "17") (list "west" "11.0" "80.25" "5"))
+              (pdf/default-table)
+              (pdf/line-chart 60.0 40.0 220.0 150.0 "Small line" (list (series 5 0 16))
+                (pdf/bar-chart 320.0 40.0 220.0 150.0 "Small bars" (series 9 0 6) (labels 0 6)
+                  (pdf/paragraph "A paragraph that wraps across the measure several times, so line breaking, word widths and justification all have to agree before the charts below it can sit in the same place."
+                    (pdf/default-para) (pdf/heading "Visualization" 1 x))))))))
+      (w/line "chart extremes" (list
+          (page (lambda ((x pdf/Writer)) -> pdf/Writer (pdf/bar-chart 60.0 60.0 480.0 300.0 "Flat" (list 5.0 5.0 5.0 5.0) (labels 0 4) x)))
+          (page (lambda ((x pdf/Writer)) -> pdf/Writer (pdf/bar-chart 60.0 60.0 480.0 300.0 "Signed" (list -30.0 -5.0 0.0 12.5 90.0 3.0) (labels 0 6) x)))
+          (page (lambda ((x pdf/Writer)) -> pdf/Writer (pdf/bar-chart 60.0 60.0 480.0 300.0 "Huge" (list 1.0e12 2.5e11 3.0 9.9e12) (labels 0 4) x)))
+          (page (lambda ((x pdf/Writer)) -> pdf/Writer (pdf/bar-chart 60.0 60.0 480.0 300.0 "Tiny" (list 1.0e-9 2.0e-9 (f64 "5e-324") 7.0e-10) (labels 0 4) x)))
+          (page (lambda ((x pdf/Writer)) -> pdf/Writer (pdf/line-chart 60.0 60.0 480.0 300.0 "One point" (list (list 42.0) (list) (list -1.0 1.0)) x)))
+          (page (lambda ((x pdf/Writer)) -> pdf/Writer (pdf/bar-chart 60.0 60.0 480.0 300.0 "Empty" nil nil x)))
+          (page (lambda ((x pdf/Writer)) -> pdf/Writer (pdf/bar-chart 60.0 60.0 480.0 300.0 "Labels short" (series 7 0 8) (list "only") x)))))
+      (w/line "chart compressed" (pdf/render (pdf/bar-chart 60.0 60.0 480.0 300.0 "Compressed" (series 7 0 14) (labels 0 14)
+          (pdf/add-page 612.0 432.0 (pdf/set-compress t 9 (pdf/new-writer)))))))))
+
+;; The vector drawing a chart is made of: transforms, dashes, opacity, curves, shapes in
+;; each style, text metrics in the standard fonts, links and bookmarks.
+(def- pdf-drawing () -> str
+  (let* ((w0 (pdf/add-page 400.0 300.0 (pdf/set-compress nil 0 (pdf/new-writer))))
+         (drawn (->> w0 (pdf/set-fill-rgb 0.1 0.3 0.8) (pdf/set-stroke-rgb 0.9 0.2 0.1) (pdf/set-line-width 2.5)
+                   (pdf/rect 20.0 240.0 90.0 40.0 'fill) (pdf/rect 130.0 240.0 90.0 40.0 'stroke) (pdf/rect 240.0 240.0 90.0 40.0 'both)
+                   (pdf/rounded-rect 20.0 180.0 90.0 44.0 12.0 'both) (pdf/ellipse 175.0 202.0 45.0 22.0 'fill) (pdf/circle 300.0 202.0 26.0 'stroke)
+                   (pdf/polygon (list (cons 20.0 120.0) (cons 70.0 165.0) (cons 120.0 120.0) (cons 70.0 132.0)) 'both)
+                   (pdf/polyline (list (cons 140.0 120.0) (cons 180.0 165.0) (cons 220.0 118.0) (cons 260.0 160.0)))
+                   (pdf/set-dash (list 8.0 4.0 2.0 4.0) 3.0) (pdf/line 10.0 100.0 390.0 108.0) (pdf/set-dash nil 0.0)
+                   (pdf/bezier 20.0 40.0 120.0 110.0 260.0 -10.0 380.0 70.0)
+                   (pdf/save-state) (pdf/transform 0.866 0.5 -0.5 0.866 200.0 -60.0) (pdf/set-opacity 0.45 0.8)
+                   (pdf/rect 0.0 0.0 120.0 60.0 'both) (pdf/circle 60.0 30.0 24.0 'fill) (pdf/restore-state)
+                   (pdf/set-font "Helvetica-Bold" 16.0) (pdf/text 20.0 282.0 "Shapes (dashed) \\ and friends")
+                   (pdf/link-uri 20.0 240.0 90.0 40.0 "https://example.org/charts?a=1&b=2") (pdf/bookmark "Shapes" 0 290.0)))
+         (fonts (list "Helvetica" "Helvetica-Bold" "Helvetica-Oblique" "Helvetica-BoldOblique" "Times-Roman" "Times-Bold" "Times-Italic"
+                  "Times-BoldItalic" "Courier" "Courier-Bold" "Courier-Oblique" "Courier-BoldOblique" "Symbol" "ZapfDingbats")))
+    (cat (w/line "pdf drawing" (pdf/render drawn))
+      (w/line "pdf fonts" (pdf/render (font-page fonts 0 (pdf/add-page 400.0 340.0 (pdf/set-compress nil 0 (pdf/new-writer))))))
+      (w/line "text widths" (over-s (lambda ((f str)) -> any (list (pdf/text-width f 12.0 "Hello, Alien!" (pdf/new-writer))
+            (pdf/text-width f 24.5 "WWWWiiii 1234567890" (pdf/new-writer)) (pdf/text-width f 10.0 "" (pdf/new-writer)))) fonts))
+      (w/line "pdf layout" (pdf/render (->> (pdf/new-writer) (pdf/set-compress nil 0) (pdf/set-margins 48.0 48.0 40.0 40.0)
+            (pdf/add-page 400.0 300.0) (pdf/heading "First" 1) (pdf/heading "A smaller heading" 2)
+            (pdf/paragraph "Words enough to wrap more than once at this measure, with a verylongunbreakabletokenthathastobecut and numbers 12345.6789 in the middle of it." (pdf/default-para))
+            (pdf/spacer 18.0) (pdf/ensure-space 60.0) (pdf/heading "After space" 3) (pdf/new-page) (pdf/heading "Second page" 1)
+            (pdf/bar-chart 48.0 40.0 300.0 160.0 "On page two" (series 21 0 9) (labels 0 9)))))
+      (w/line "pdf writer errors" (list (pdf/writer-error (pdf/set-font "Bogus" 10.0 w0)) (pdf/writer-error (pdf/add-page -1.0 10.0 (pdf/new-writer)))
+          (pdf/writer-error (pdf/set-font "Helvetica" 0.0 w0)) (pdf/writer-error (pdf/set-font "Helvetica" (f64 "nan") w0))
+          (pdf/writer-error (pdf/link-uri 0.0 0.0 1.0 1.0 "" w0)) (pdf/writer-y w0)
+          (bind ((_n str) (x pdf/Writer)) (pdf/image-rgb 3 3 "short" "" (pdf/new-writer)) (pdf/writer-error x))
+          (pdf/render (pdf/new-writer))))
+      (w/line "pdf read back" (let ((bytes (w/must (pdf/render drawn))))
+        (match (pdf/open bytes)
+          ((res/Err e) e)
+          ((res/Ok d) (vec (pdf/page-count d) (pdf/metadata d) (pdf/info d "Title") (pdf/document-text bytes)
+              (match (pdf/pages d) ((res/Ok ps) (vec (pdf/page-size (at ps 0)) (pdf/page-rotation (at ps 0)) (pdf/page-links d ps (at ps 0)) (len (pdf/page-images d (at ps 0))))) ((res/Err e) e))))))))))
+
+;; One line per standard font.
+(def- font-page ((fonts (list str)) (i i64) (x pdf/Writer)) -> pdf/Writer
+  (if (null fonts) x (font-page (cdr fonts) (fx+ i 1)
+    (pdf/text 30.0 (f64- 320.0 (f64 (fx* i 22))) (cat (car fonts) " 0123456789 (AaBb)") (pdf/set-font (car fonts) 13.5 x)))))
+
+;; No symbol table.
+(def- no-syms () -> prof/Symtab (let (((v (vec (pair i64 str))) (vec))) (prof/make-symtab "" v)))
+
+;; A profile as its source, unit, shape, total, rows and counters, or its error.
+(def- profile ((x (res/Result prof/Profile str))) -> any
+  (match x ((res/Err e) (res/Err e))
+    ((res/Ok p) (vec (prof/profile-src p) (prof/profile-unit p) (prof/profile-hier p) (prof/profile-total p) (prof/frame-count p)
+                  (rows (prof/profile-rows p)) (prof/profile-stacks p) (prof/profile-gc p) (prof/profile-notes p)))))
+
+;; Profile rows as their fields.
+(def- rows ((xs (list prof/Row))) -> (list any)
+  (if (null xs) nil (cons (vec (prof/row-name (car xs)) (prof/row-calls (car xs)) (prof/row-self (car xs)) (prof/row-total (car xs))) (rows (cdr xs)))))
+
+;; Folded stacks with recursion, deep and wide branches, tiny leaves that a flamegraph has
+;; to drop or squeeze, and names that need escaping.
+(def- folded ((scale i64)) -> str
+  (cat "main;parse;lex " (str scale) "\r\nmain;parse " (str (fx/ scale 3)) "\nmain;eval;eval;eval " (str (fx* scale 2))
+    "\n# a comment\n\nmain;rt_gc_run " (str scale) "\nmain;eval;ml.autograd/backward;ml.kernels/matmul " (str (fx* scale 3))
+    "\nmain;xa-air-lower;xa-air-opt " (str (fx/ scale 2)) "\nmain;acr_cluster/join;acr_net/send 7\nmain;<script>alert(1)</script>;]]>&x 5"
+    "\nmain;\"quoted\" 'a' 3\nmain;eval;tiny 1\nmain;eval;tinier 1\nother;deep;a;b;c;d;e;f;g;h;i;j " (str (fx/ scale 4))
+    "\nGC_COLLECTIONS=3 PEAK_LIVE=4096 ALLOC_BYTES=10909056 MINOR=2 MAJOR=1 WEAK_SWEPT=0\n"))
+
+;; Generated folded stacks, so the layout has more frames than a hand-written case gives it.
+(def- many-stacks ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (many-stacks (fx+ i 1) n (cat acc "main;stage" (str (fxmod i 7)) ";pass" (str (fxmod (fx* i 13) 23)) ";leaf" (str i) " "
+      (str (fx+ 1 (fxmod (fx* i 2654435761) 977))) "\n"))))
+
+;; Profile JSON with noise around it and a name that must be escaped everywhere.
+(def- json-profile ((scale i64)) -> str
+  (cat "noise on stderr\r\n{\"profile\":[{\"fn\":\"bm-parse-list-rev\",\"calls\":3178,\"cycles\":" (str (fx* scale 4083768))
+    "},{\"fn\":\"<script>&\\\"'x\",\"calls\":6,\"cycles\":564},{\"fn\":\"ml.autograd/backward\",\"calls\":2,\"cycles\":900}"
+    ",{\"fn\":\"xa-air-lower\",\"calls\":1,\"cycles\":1200},{\"fn\":\"rt_gc_run\",\"calls\":44,\"cycles\":98765}"
+    ",{\"fn\":\"acr_cluster/join\",\"calls\":9,\"cycles\":4321},{\"fn\":\"foo_[k]\",\"calls\":1,\"cycles\":77}]}\n"
+    "GC_COLLECTIONS=3 PEAK_LIVE=4096 ALLOC_BYTES=10909056 MINOR=2 MAJOR=1 WEAK_SWEPT=0\n"))
+
+;; Flamegraphs and hotspot charts in SVG, with and without script, at widths that clamp,
+;; beside the tables and JSON summaries of the same profiles.
+(def- flamegraphs () -> str
+  (let* ((p (w/must (prof/parse-folded (folded 100)))) (many (w/must (prof/parse-folded (many-stacks 0 140 ""))))
+         (flat (w/must (prof/parse-profile-json (json-profile 1))))
+         (tr (w/must (prof/parse-trace "TRACE {\"fn\":\"leaf\",\"args\":\"(3)\",\"ret\":\"4\",\"ns\":391}\nTRACE {\"fn\":\"leaf\",\"args\":\"(4)\",\"ret\":\"5\",\"ns\":230}\nTRACE {\"fn\":\"mid\",\"args\":\"(3)\",\"ret\":\"9\",\"ns\":10085}\n")))
+         (pt (w/must (prof/parse-profile-text "PROFILE_TOP:\n  at main calls=1 cycles=3432\n  at a;b c calls=7 cycles=12\n  at rt_gc_run calls=3 cycles=900\n"))))
+    (cat (w/line "flamegraph" (prof/render-svg p "Folded <parity> & \"quotes\"" 1200 t (list "input: folded" "extra footer")))
+      (w/line "flamegraph plain" (prof/render-svg p "Folded" 1200 nil nil))
+      (w/line "flamegraph wide" (prof/render-svg many "Many frames" 1600 nil nil))
+      (w/line "hotspots" (prof/render-svg flat "Hotspots" 1000 t nil))
+      (w/line "hotspots plain" (list (prof/render-svg tr "Trace" 800 nil nil) (prof/render-svg pt "Text" 800 nil nil)))
+      (w/line "chart widths" (list (prof/render-svg p "t" 5 nil nil) (prof/render-svg flat "t" -50 nil nil) (prof/render-svg p "t" 1201 nil nil)))
+      (w/line "profiles" (list (profile (res/Ok p)) (profile (res/Ok flat)) (profile (res/Ok tr)) (profile (res/Ok pt))
+          (profile (prof/parse-format "auto" (folded 3) (no-syms))) (prof/folded-text p) (prof/folded-text flat)))
+      (w/line "profile tables" (list (prof/top-table p 15) (prof/top-table flat 3) (prof/top-table many 20) (prof/gc-summary (prof/profile-gc p))
+          (prof/summary-json p 10 (list (cons "exit_code" "0"))) (prof/summary-json flat 10 nil)))
+      (w/line "perf" (let ((text (cat "mini 1569698 15568.546448:     200040 cpu-clock: \n"
+                "\tffffffff81000ac2 asm_exc_page_fault+0x22 ([kernel.kallsyms])\n\t          41ce01 [unknown] (/tmp/mini)\n"
+                "\t          4778c1 [unknown] (/tmp/mini)\n\t          4003c4 [unknown] (/tmp/mini)\n\n"
+                "mini 1569698 15568.546647:     200040 cpu-clock: \n\t          479bf8 [unknown] (/tmp/mini)\n"
+                "\t          4778c1 [unknown] (/tmp/mini)\n\t          4003c4 [unknown] (/tmp/mini)\n")))
+        (vec (profile (prof/parse-format "perf" text (no-syms)))
+          (match (prof/parse-format "perf" text (no-syms)) ((res/Ok q) (prof/render-svg q "perf" 900 nil nil)) ((res/Err e) e)))))
+      (w/line "deep stacks" (let ((deep (cat "main" (w/rep ";f" 300) " 10\nmain;other 5\n")))
+        (vec (profile (prof/parse-folded deep)) (match (prof/parse-folded deep) ((res/Ok q) (prof/render-svg q "deep" 900 nil nil)) ((res/Err e) e))))))))
+
+;; Differential charts: growth, shrinkage, new and gone frames, with and without
+;; normalization, in both layouts.
+(def- diffs () -> str
+  (let* ((a (w/must (prof/parse-folded (folded 100)))) (b (w/must (prof/parse-folded (cat (folded 160) "main;brand-new;leaf 900\n"))))
+         (fa (w/must (prof/parse-profile-json (json-profile 1)))) (fb (w/must (prof/parse-profile-json (json-profile 3))))
+         (small-a (w/must (prof/parse-folded "main;a 50\nmain;b 50\n"))) (small-b (w/must (prof/parse-folded "main;a 80\nmain;b 20\nmain;c 100\n"))))
+    (cat (w/line "diff flamegraph" (prof/render-diff-svg a b "Before and after" 1200 t nil (list "normalized: no")))
+      (w/line "diff normalized" (prof/render-diff-svg a b "Normalized" 1200 nil t nil))
+      (w/line "diff flat" (prof/render-diff-svg fa fb "Flat diff" 1000 t nil nil))
+      (w/line "diff identical" (list (prof/render-diff-svg a a "Same" 900 nil t nil) (prof/render-diff-svg small-a small-b "Small" 900 nil nil nil)))
+      (w/line "diff tables" (list (prof/diff-table a b 15 nil) (prof/diff-table a b 15 t) (prof/diff-table fa fb 15 nil)
+          (prof/diff-json a b 15 nil nil) (prof/diff-json small-a small-b 15 t (list (cons "note" "x")))
+          (prof/diff-mismatch a b) (prof/diff-mismatch a fa) (prof/diff-mismatch fa a))))))
+
+;; Number formatting, classification and frame colors, escaping, and every way a profile
+;; can be malformed.
+(def- formatting () -> str
+  (cat (w/line "numbers" (over (lambda ((v i64)) -> any (vec (prof/fmt-num v) (prof/fmt-cent v) (prof/fmt-bytes v)
+          (prof/mul-div v 1200 100000) (prof/mul-div v 10000 3))) (list 0 1 -1 999 1000 1234567 -1234567 10909056 1000000000000)))
+    (w/line "classification" (over-s (lambda ((n str)) -> any (vec (prof/classify n) (prof/frame-color (prof/classify n) n)))
+        (list "ml.autograd/backward" "xa-air-lower" "xa-cli-main" "rt_gc_run" "acr_cluster/join" "foo_[k]" "[alien-rt]" "main" "parse" "eval"
+          "web.http/serve" "db.query/plan" "crypto_sha3" "" "x")))
+    (w/line "escaping" (over-s (lambda ((n str)) -> any (vec (prof/xml-escape n) (prof/json-str n) (prof/trim n) (prof/parse-uint n)))
+        (list "<a> & \"b\" 'c'" "]]>" "  padded  " "12345" "-9" "9x" "" (cat "a" (bytes-byte 1) "b") (w/utf8 (list 233 128512)))))
+    (w/line "formats" (over-s (lambda ((n str)) -> any (vec (prof/detect-format n) (profile (prof/parse-format "auto" n (no-syms)))))
+        (list (folded 1) (json-profile 1) "PROFILE_TOP:\n  at main calls=1 cycles=3\n" "TRACE {\"fn\":\"a\",\"ns\":3}\n" "" " \n\t\n"
+          (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "main;a 4\n"))))
+    (w/line "profile refused" (list (profile (prof/parse-format "auto" "{\"profile\":[{\"fn\":\"a\"" (no-syms)))
+        (profile (prof/parse-format "auto" "{\"profile\":[]}" (no-syms)))
+        (profile (prof/parse-format "auto" "{\"profile\":[{\"fn\":\"a\",\"calls\":-1,\"cycles\":1}]}" (no-syms)))
+        (profile (prof/parse-format "profile-json" "{\"nope\":1}" (no-syms))) (profile (prof/parse-format "auto" "main;a" (no-syms)))
+        (profile (prof/parse-format "auto" "main;a x" (no-syms))) (profile (prof/parse-format "auto" "main;a 99999999999999999999" (no-syms)))
+        (profile (prof/parse-format "auto" "main;a 0\n" (no-syms))) (profile (prof/parse-format "perf" "header only\n" (no-syms)))
+        (profile (prof/parse-format "xml" "a 1" (no-syms))) (prof/xml-check "<svg><rect/></svg>") (prof/xml-check "<svg><rect></svg>")
+        (prof/parse-gc-stats "GC_COLLECTIONS=3 PEAK_LIVE=4096 noise ALLOC_BYTES=99\nGC_COLLECTIONS=5\n")
+        (prof/merge-gc (list (cons "GC_COLLECTIONS" 3)) (list (cons "GC_COLLECTIONS" 5) (cons "MINOR" 2)))))))
+
+;; Answers known without the libraries: totals and recursion counted once, a folded round
+;; trip, escaping that a chart cannot break out of, and a PDF that says what it is.
+(def- known () -> str
+  (let* ((p (w/must (prof/parse-folded "main;parse;lex 30\nmain;parse 10\nmain;eval;eval;eval 40\nmain;rt_gc_run 20\n")))
+         (doc (w/must (pdf/render (pdf/bar-chart 60.0 60.0 480.0 300.0 "Known" (list 1.0 2.0 3.0) (list "a" "b" "c")
+                  (pdf/add-page 612.0 432.0 (pdf/set-compress nil 0 (pdf/set-info "Title" "Known" (pdf/new-writer)))))))))
+    (cat (w/check "profile total" (prof/profile-total p) 100)
+      (w/check "hottest frame" (prof/row-name (car (prof/profile-rows p))) "eval")
+      (w/check "recursion counted once" (prof/row-total (car (prof/profile-rows p))) 40)
+      (w/check "folded round trip" (prof/profile-total (w/must (prof/parse-folded (prof/folded-text p)))) 100)
+      (w/check "gc classification" (prof/classify "rt_gc_run") "gc")
+      (w/check "bytes formatted" (prof/fmt-bytes 4096) "4.00 KiB")
+      (w/check "chart escapes names" (let ((svg (prof/render-svg (w/must (prof/parse-folded "main;<script>alert(1)</script> 5\n")) "t" 900 nil nil)))
+          (and (fx>= (string-find svg "&lt;script&gt;alert(1)" 0) 0) (fx< (string-find svg "<script>alert" 0) 0))) t)
+      (w/check "flamegraph is well formed" (match (prof/xml-check (prof/render-svg p "t" 1200 t nil)) ((res/Ok q) (fx> (car q) 10)) ((res/Err _) nil)) t)
+      (w/check "pdf header" (sub doc 0 8) "%PDF-1.7")
+      (w/check "pdf ends properly" (s/contains doc "%%EOF") t)
+      (w/check "pdf title read back" (match (pdf/open doc) ((res/Ok d) (pdf/info d "Title")) ((res/Err _) nil)) "Known")
+      (w/check "pdf page count" (match (pdf/open doc) ((res/Ok d) (pdf/page-count d)) ((res/Err e) e)) (res/Ok 1)))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (pdf-charts) (pdf-drawing) (flamegraphs) (diffs) (formatting) (known))))

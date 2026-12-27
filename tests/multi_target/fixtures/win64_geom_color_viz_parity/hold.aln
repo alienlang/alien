@@ -1,0 +1,6 @@
+;;; Program that says it has started and then stays, for the cancelled run in
+;;; win64_geom_color_viz_parity_test.aln.
+
+;; Print one line and wait two minutes for a message that nobody sends.
+(def xa-cli-main () -> i64 (!io !actors)
+  (progn (write-stdout "started\n") (recv-match ((:after 120000) 0))))
