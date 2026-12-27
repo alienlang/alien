@@ -23,15 +23,40 @@
               "__acr" "acr-" "acr_" "unix-" "node-" "future" "pmap" "pfold" "par-run" "par-let"
               "proc-" "sys-exec" "read-line" "mmap-file" "xa-jit")))))
 
+;; Canonicalize one resolved path, reusing the canonical spelling of its directory from `dirs` when the leaf
+;; itself is not a symlink. Resolved imports mostly share a library root, and a full `xac-realpath` per file
+;; re-lstats every shared ancestor, so this keeps one ancestor walk per directory in a manifest. A symlinked,
+;; dot, empty or control-bearing leaf, and a directory that does not canonicalize, all take the full walk, which
+;; keeps the result identical to `(xac-realpath raw)`. Returns `(canonical-or-nil . dirs)`.
+(def- xac-canon-pair-path ((raw str) (dirs xac-StrMap)) -> (pair any xac-StrMap) (!fs-ro !try)
+  (let* ((idx (xac-last-slash raw (fx- (len raw) 1)))
+         (leaf (if (fx< idx 0) raw (sub raw (fx+ idx 1) (len raw)))))
+    (if (or (fx= (len leaf) 0) (equal leaf ".") (equal leaf "..")
+            (xac-has-bad-ctrl-p raw) (xac-lstat-symlink-p raw))
+      (cons (xac-realpath raw) dirs)
+      (let* ((dir (xac-dirname raw))
+             (cached (get dirs dir)))
+        (if cached
+          (cons (xac-path-join cached leaf) dirs)
+          (let ((cdir (xac-realpath dir)))
+            (if cdir
+              (cons (xac-path-join cdir leaf) (put dirs dir cdir))
+              (cons (xac-realpath raw) dirs))))))))
+
 ;; Extract canonical manifest-safe file paths from resolved `(path . src)` pairs, returning nil if any path has CR/LF.
 (def- xac-xao-pair-paths-loop ((pairs (list xac-StrPair)) (acc xac-StrList)) -> any (!fs-ro !exec !try)
+  (xac-xao-pair-paths-dirs pairs acc (map)))
+
+;; The manifest path loop with its per-directory canonicalization cache threaded through the pairs.
+(def- xac-xao-pair-paths-dirs ((pairs (list xac-StrPair)) (acc xac-StrList) (dirs xac-StrMap)) -> any (!fs-ro !exec !try)
   (if (null pairs)
     (reverse acc)
     (let* ((raw (car (car pairs)))
-           (p (or (xac-realpath raw) raw)))
+           (cr (xac-canon-pair-path raw dirs))
+           (p (or (car cr) raw)))
       (if (or (fx>= (string-find p "\n" 0) 0) (fx>= (string-find p "\r" 0) 0))
         nil
-        (xac-xao-pair-paths-loop (cdr pairs) (cons p acc))))))
+        (xac-xao-pair-paths-dirs (cdr pairs) (cons p acc) (cdr cr))))))
 
 ;; Ordered list of all output-affecting option keys hashed into `--mod-cache` Layer-3 keys.
 (def- xac-mc-hashed-opt-keys () -> xac-StrList
@@ -358,7 +383,7 @@
 (def- xac-sc-resolve-mode ((opts xac-Opts)) (!fs-ro !exec !try)
   (let* ((eb (xac-read-proc-env))
          (flag-d (get opts "stdlib-cache"))
-         (env-d (xac-env-in-buf eb "ALIEN_STDLIB_CACHE"))
+         (env-d (if (and (stringp flag-d) (fx> (len flag-d) 0)) nil (xac-env-in-buf eb "ALIEN_STDLIB_CACHE")))
          (raw-d (cond ((and (stringp flag-d) (fx> (len flag-d) 0)) flag-d)
                       ((and (stringp env-d) (fx> (len env-d) 0)) env-d)
                       (t nil))))
@@ -1284,22 +1309,40 @@
       p)))
 
 ;; Skip a `"..."` or `|...|` literal body starting after the opening quote `q`, returning index after closing `q` or -1.
-(def- xac-fs-skip-lit ((s str) (i i64) (n i64) (q i64)) -> i64
+;; The closing candidate `q0` carries across escapes that do not consume it, so an escape-heavy literal stays linear
+;; instead of rescanning for its terminator after every backslash.
+(def- xac-fs-skip-lit-q ((s str) (i i64) (n i64) (q i64) (q0 i64)) -> i64
   (if (fx>= i n)
     -1
-    (let ((c (at s i)))
-      (cond
-        ((fx= c 92) (if (fx< (fx+ i 1) n) (xac-fs-skip-lit s (fx+ i 2) n q) -1))
-        ((fx= c q) (fx+ i 1))
-        (t (xac-fs-skip-lit s (fx+ i 1) n q))))))
+    (let ((qp (if (fx>= q0 i) q0 (bytes-find-byte-in s i n q))))
+      (if (fx< qp 0)
+        -1
+        (let ((bs (bytes-find-byte-in s i qp 92)))
+          (cond
+            ((fx< bs 0) (fx+ qp 1))
+            ((fx< (fx+ bs 1) n) (xac-fs-skip-lit-q s (fx+ bs 2) n q qp))
+            (t -1)))))))
+;; Skip one literal body with no closing candidate known yet.
+(def- xac-fs-skip-lit ((s str) (i i64) (n i64) (q i64)) -> i64 (xac-fs-skip-lit-q s i n q -1))
 
 ;; Skip balanced `(...)` bytes starting at `i` with open `depth`, returning index after matching `)` or -1 on syntax/dot edge cases.
+;; Ordinary source is mostly atoms, spaces and parens, so the loop classifies those first: every byte above `,`
+;; except `;`, backquote and `|` starts the same atom the final branch scans for the remaining punctuation.
 (def- xac-fs-skip-balanced ((s str) (i i64) (n i64) (depth i64)) -> i64
   (if (fx>= i n)
     -1
     (let ((c (at s i)))
       (cond
-        ((or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13))
+        ((and (fx> c 44) (not (fx= c 59)) (not (fx= c 96)) (not (fx= c 124)))
+         (let ((e (bytes-scan-atom s i)))
+           (if (and (fx= (fx- e i) 1) (fx= c 46))
+             -1
+             (xac-fs-skip-balanced s e n depth))))
+        ((fx= c 32)
+         (xac-fs-skip-balanced s (bytes-skip-ws s (fx+ i 1)) n depth))
+        ((fx= c 40) (xac-fs-skip-balanced s (fx+ i 1) n (fx+ depth 1)))
+        ((fx= c 41) (if (fx<= depth 1) (fx+ i 1) (xac-fs-skip-balanced s (fx+ i 1) n (fx- depth 1))))
+        ((or (fx= c 9) (fx= c 10) (fx= c 13))
          (xac-fs-skip-balanced s (bytes-skip-ws s i) n depth))
         ((fx= c 59)
          (let ((nl (bytes-find-byte s (fx+ i 1) 10)))
@@ -1310,8 +1353,6 @@
         ((fx= c 124)
          (let ((e (xac-fs-skip-lit s (fx+ i 1) n 124)))
            (if (fx< e 0) -1 (xac-fs-skip-balanced s e n depth))))
-        ((fx= c 40) (xac-fs-skip-balanced s (fx+ i 1) n (fx+ depth 1)))
-        ((fx= c 41) (if (fx<= depth 1) (fx+ i 1) (xac-fs-skip-balanced s (fx+ i 1) n (fx- depth 1))))
         ((or (fx= c 39) (fx= c 96) (fx= c 44))
          (let* ((j (if (and (fx= c 44) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 64)) (fx+ i 2) (fx+ i 1)))
                 (q (xac-fs-skip-ws s j n)))
