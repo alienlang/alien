@@ -142,42 +142,69 @@
     (if (fx= i 255) all
       (store-cuts (f64-vec-set all (fx+ off i) (f64-vec-ref src i)) src (fx+ i 1) off)))
 
-  ;; Unrolled 8-step branch tree over a 255-cut L1 table: exact smallest bin with x <= cut[bin], or 255.
-  (defmacro locate-255 (cs c127 x)
-    `(let* ((_xv ,x)
-            (_b0 (if (f64> _xv ,c127) 128 0))
-            (_b1 (if (f64> _xv (f64-vec-ref ,cs (fx+ _b0 63))) (fx+ _b0 64) _b0))
-            (_b2 (if (f64> _xv (f64-vec-ref ,cs (fx+ _b1 31))) (fx+ _b1 32) _b1))
-            (_b3 (if (f64> _xv (f64-vec-ref ,cs (fx+ _b2 15))) (fx+ _b2 16) _b2))
-            (_b4 (if (f64> _xv (f64-vec-ref ,cs (fx+ _b3 7))) (fx+ _b3 8) _b3))
-            (_b5 (if (f64> _xv (f64-vec-ref ,cs (fx+ _b4 3))) (fx+ _b4 4) _b4))
-            (_b6 (if (f64> _xv (f64-vec-ref ,cs (fx+ _b5 1))) (fx+ _b5 2) _b5)))
-       (if (f64> _xv (f64-vec-ref ,cs _b6)) (fx+ _b6 1) _b6)))
+  ;; Maps a value to a coarse bucket in ascending order, with NaN following the encoder's bin-zero rule.
+  (defmacro cut-bucket (x base scale)
+    `(let ((_u (f64* (f64- ,x ,base) ,scale)))
+       (cond ((not (f64> _u 0.0)) 0) ((not (f64< _u 255.0)) 255) (t (f64->int _u)))))
 
-  ;; Encodes one contiguous feature column 2-wide (interleaves two independent 8-step binary searches for 2x ILP).
-  (def- encode-col ((v !u8-vec) (col f64-vec) (cs f64-vec) (c127 f64) (i i64) (rows i64) (off i64)) -> !u8-vec
-    (cond
-      ((fx<= (fx+ i 2) rows)
-       (let* ((x0 (f64-vec-ref col i)) (x1 (f64-vec-ref col (fx+ i 1)))
-              (a0 (if (f64> x0 c127) 128 0)) (b0 (if (f64> x1 c127) 128 0))
-              (a1 (if (f64> x0 (f64-vec-ref cs (fx+ a0 63))) (fx+ a0 64) a0))
-              (b1 (if (f64> x1 (f64-vec-ref cs (fx+ b0 63))) (fx+ b0 64) b0))
-              (a2 (if (f64> x0 (f64-vec-ref cs (fx+ a1 31))) (fx+ a1 32) a1))
-              (b2 (if (f64> x1 (f64-vec-ref cs (fx+ b1 31))) (fx+ b1 32) b1))
-              (a3 (if (f64> x0 (f64-vec-ref cs (fx+ a2 15))) (fx+ a2 16) a2))
-              (b3 (if (f64> x1 (f64-vec-ref cs (fx+ b2 15))) (fx+ b2 16) b2))
-              (a4 (if (f64> x0 (f64-vec-ref cs (fx+ a3 7))) (fx+ a3 8) a3))
-              (b4 (if (f64> x1 (f64-vec-ref cs (fx+ b3 7))) (fx+ b3 8) b3))
-              (a5 (if (f64> x0 (f64-vec-ref cs (fx+ a4 3))) (fx+ a4 4) a4))
-              (b5 (if (f64> x1 (f64-vec-ref cs (fx+ b4 3))) (fx+ b4 4) b4))
-              (a6 (if (f64> x0 (f64-vec-ref cs (fx+ a5 1))) (fx+ a5 2) a5))
-              (b6 (if (f64> x1 (f64-vec-ref cs (fx+ b5 1))) (fx+ b5 2) b5))
-              (r0 (if (f64> x0 (f64-vec-ref cs a6)) (fx+ a6 1) a6))
-              (r1 (if (f64> x1 (f64-vec-ref cs b6)) (fx+ b6 1) b6))
-              ((w0 !u8-vec) (u8-vec-set v (fx+ off i) r0)))
-         (encode-col (u8-vec-set w0 (fx+ off (fx+ i 1)) r1) col cs c127 (fx+ i 2) rows off)))
-      ((fx= i rows) v)
-      (t (encode-col (u8-vec-set v (fx+ off i) (locate-255 cs c127 (f64-vec-ref col i))) col cs c127 (fx+ i 1) rows off))))
+  ;; Stores the first cut at or after each bucket, leaving 255 where none remains.
+  (def- build-guide ((guide !u8-vec) (cuts f64-vec) (base f64) (scale f64) (b i64) (j i64)) -> u8-vec
+    (if (fx= j 255) guide
+      (let ((cut (f64-vec-ref cuts j)))
+        (cond
+          ((and (fx> j 0)
+                (let ((prev (f64-vec-ref cuts (fx- j 1)))) (not (or (f64> cut prev) (f64= cut prev)))))
+           (u8-vec-make 0 0))
+          ((fx< (cut-bucket cut base scale) b) (build-guide guide cuts base scale b (fx+ j 1)))
+          (t (build-guide (u8-vec-set guide b j) cuts base scale (fx+ b 1) j))))))
+
+  ;; Finds the original lower bound among the cuts in the same coarse bucket.
+  (def- locate-range ((cuts f64-vec) (x f64) (lo i64) (hi i64)) -> i64
+    (if (fx= lo hi) lo
+      (let* ((mid (fxshr (fx+ lo hi) 1)) (right (f64> x (f64-vec-ref cuts mid))))
+        (locate-range cuts x (if right (fx+ mid 1) lo) (if right hi mid)))))
+
+  ;; Resolves empty buckets and values at or below their first cut without a binary search.
+  (def- locate-bucket ((cuts f64-vec) (value f64) (lo i64) (hi i64)) -> i64
+    (if (or (fx= lo hi) (not (f64> value (f64-vec-ref cuts lo)))) lo
+      (locate-range cuts value (fx+ lo 1) hi)))
+
+  ;; Visits the same eight pivots as a full lower-bound search on 255 cuts.
+  (def- locate-all ((cuts f64-vec) (value f64) (lo i64) (step i64)) -> i64
+    (if (fx= step 0) lo
+      (let* ((mid (fx+ lo step)) (right (f64> value (f64-vec-ref cuts (fx- mid 1)))))
+        (locate-all cuts value (if right mid lo) (fxshr step 1)))))
+
+  ;; Encodes a column using the guide to limit exact comparisons to one range per value.
+  (def- encode-guided ((v !u8-vec) (x f64-vec) (cuts f64-vec) (guide u8-vec) (base f64) (scale f64)
+                       (src i64) (stride i64) (dst i64) (end i64)) -> !u8-vec
+    (if (fx= dst end) v
+      (let* ((value (f64-vec-ref x src)) (b (cut-bucket value base scale))
+             (lo (u8-vec-ref guide b)) (hi (u8-vec-ref guide (fx+ b 1)))
+             (bin (locate-bucket cuts value lo hi)))
+        (encode-guided (u8-vec-set v dst bin) x cuts guide base scale (fx+ src stride) stride (fx+ dst 1) end))))
+
+  ;; Encodes against all 255 cuts when interpolation cannot narrow the search.
+  (def- encode-fallback ((v !u8-vec) (x f64-vec) (cuts f64-vec) (src i64) (stride i64)
+                         (dst i64) (end i64)) -> !u8-vec
+    (if (fx= dst end) v
+      (let ((bin (locate-all cuts (f64-vec-ref x src) 0 128)))
+        (encode-fallback (u8-vec-set v dst bin) x cuts (fx+ src stride) stride (fx+ dst 1) end))))
+
+  ;; Uses the middle half of the cut ranks when outliers would compress them into a few buckets.
+  (def- encode-column ((v !u8-vec) (x f64-vec) (cuts f64-vec) (src i64) (stride i64) (rows i64) (off i64)) -> !u8-vec
+    (let* ((first (f64-vec-ref cuts 0)) (span (f64- (f64-vec-ref cuts 254) first))
+           (q1 (f64-vec-ref cuts 63)) (mid-span (f64- (f64-vec-ref cuts 191) q1))
+           (narrow (and (f64> mid-span 0.0) (f64< (f64* mid-span 16.0) span)))
+           (base (if narrow q1 first))
+           (range (if narrow mid-span span))
+           (scale (if (f64= range 0.0) 1.0 (f64/ 255.0 range)))
+           (guide (if (fx>= rows 512)
+                    (build-guide (u8-vec-make 257 255) cuts base scale 0 0)
+                    (u8-vec-make 0 0))))
+      (cond
+        ((fx= (u8-vec-len guide) 257) (encode-guided v x cuts guide base scale src stride off (fx+ off rows)))
+        (t (encode-fallback v x cuts src stride off (fx+ off rows))))))
 
   ;; Copies 4 features of one row from feature-major cols into contiguous row-major bytes.
   (defmacro tr-four (cols i rows j dst v)
@@ -278,7 +305,7 @@
              (qs (select-quantiles col rows))
              (cs (collect-cuts (f64-vec-make 255 0.0) qs rows 1))
              ((cuts1 !f64-vec) (store-cuts cuts cs 0 (fx* j 255)))
-             ((ids1 !u8-vec) (encode-col ids col cs (f64-vec-ref cs 127) 0 rows (fx* j rows))))
+             ((ids1 !u8-vec) (encode-column ids col cs 0 1 rows (fx* j rows))))
         (bin-columns x rows dim (fx+ j 1) cuts1 ids1))))
 
   ;; Transforms a validated matrix into at most 256 ordinal bins per feature.
@@ -353,20 +380,6 @@
                 ((o1 !i32-vec) (i32-vec-set boff b (fx+ pos 1))))
            (bucket-scatter-strided (f64-vec-set qs pos xv) o1 x (fx+ off dim) dim (fx+ i 1) rows xmin scale)))))
 
-  ;; Strided 2-wide encoder reading column j directly from row-major x without a separate col buffer.
-  (def- encode-col-strided ((v !u8-vec) (x f64-vec) (xoff i64) (dim i64) (cs f64-vec) (c127 f64)
-                            (i i64) (rows i64) (off i64)) -> !u8-vec
-    (cond
-      ((fx<= (fx+ i 2) rows)
-       (let* ((x0 (f64-vec-ref x xoff)) (x1 (f64-vec-ref x (fx+ xoff dim)))
-              (r0 (locate-255 cs c127 x0)) (r1 (locate-255 cs c127 x1))
-              ((w0 !u8-vec) (u8-vec-set v (fx+ off i) r0)))
-         (encode-col-strided (u8-vec-set w0 (fx+ off (fx+ i 1)) r1)
-           x (fx+ xoff (fxshl dim 1)) dim cs c127 (fx+ i 2) rows off)))
-      ((fx= i rows) v)
-      (t (encode-col-strided (u8-vec-set v (fx+ off i) (locate-255 cs c127 (f64-vec-ref x xoff)))
-           x (fx+ xoff dim) dim cs c127 (fx+ i 1) rows off))))
-
   ;; Extracts the 255 quantile-rank values directly from strided column j (preserves signed-zero bit parity).
   (def- collect-cuts-strided ((loc !f64-vec) (x f64-vec) (col i64) (dim i64) (rows i64) (q i64)) -> f64-vec
     (if (fx= q 256) loc
@@ -397,7 +410,7 @@
                          (collect-cuts (f64-vec-make 255 0.0) rs rows 1)))))
               (rel (fx- j j0))
               ((cuts1 !f64-vec) (store-cuts cuts cs 0 (fx* rel 255)))
-              ((ids1 !u8-vec) (encode-col-strided ids x j dim cs (f64-vec-ref cs 127) 0 rows (fx* rel rows))))
+              ((ids1 !u8-vec) (encode-column ids x cs j dim rows (fx* rel rows))))
          (bin-col-chunk x rows dim j0 (fx+ j 1) j1 cuts1 ids1)))
       (t
        (let* ((col (extract-col (f64-vec-make rows 0.0) x j dim 0 rows))
@@ -405,7 +418,7 @@
               (cs (collect-cuts (f64-vec-make 255 0.0) qs rows 1))
               (rel (fx- j j0))
               ((cuts1 !f64-vec) (store-cuts cuts cs 0 (fx* rel 255)))
-              ((ids1 !u8-vec) (encode-col ids col cs (f64-vec-ref cs 127) 0 rows (fx* rel rows))))
+              ((ids1 !u8-vec) (encode-column ids col cs 0 1 rows (fx* rel rows))))
          (bin-col-chunk x rows dim j0 (fx+ j 1) j1 cuts1 ids1)))))
 
   ;; Copies src[0..m) into dst[off..off+m) for f64-vec slices.

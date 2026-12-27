@@ -549,7 +549,7 @@
     (if (fx>= j dim) cxt
       (build-cxt (reorder-col cxt xt ord (fx* j rows) 0 rows) xt ord rows dim (fx+ j 1))))
 
-  ;; Executes one full genuine Lloyd centroid update over all rows*dim coordinates.
+  ;; Computes Lloyd centroids or reuses the previous reduction for an unchanged partition.
   (def- recompute-centers ((x f64-vec) (xt f64-vec) (ids i32-vec) (old-cs f64-vec) (dim i64) (k i64) (rows i64)
                            (prev-cxt f64-vec) (prev-starts i32-vec) (changed bool)) -> Update
     (if (and (not changed) (fx> (f64-vec-len xt) 0))
@@ -559,7 +559,9 @@
              (cxt (if have prev-cxt
                     (let ((ord (scatter-rows (i32-vec-make rows 0) (clone-i32 (i32-vec-make k 0) starts 0 k) ids 0 rows)))
                       (build-cxt (f64-vec-make (f64-vec-len xt) 0.0) xt ord rows dim 0))))
-             (ncs (centers-from-cxt (f64-vec-make (fx* k dim) 0.0) cxt starts old-cs rows dim k 0)))
+             ;; Cached rows imply the current centers already use this exact reduction.
+             (ncs (if have old-cs
+                    (centers-from-cxt (f64-vec-make (fx* k dim) 0.0) cxt starts old-cs rows dim k 0))))
         (finish-drifts ncs old-cs dim k (f64-vec-make k 0.0) cxt starts))
       (let* ((cnt (count-clusters (i32-vec-make k 0) ids 0 rows))
              (ncs (norm-centers (sum-all-flat (f64-vec-make (fx* k dim) 0.0) x ids rows dim 0) cnt old-cs dim k 0)))
@@ -876,15 +878,16 @@
                  (t
                   (scatter-rows (i32-vec-make rows 0) (clone-i32 (i32-vec-make k 0) starts 0 k) ids 0 rows))))
              (cxt (if have-cxt prev-cxt (build-cxt-par xt ord rows dim)))
-             (nc (if (fx< dim 16) dim 16))
-             (tids (km-iota (vec-make nc 0) 0 nc))
-             (parts (pmap-vec
-                      (lambda ((c i64)) -> f64-vec
-                        (let ((j0 (fx/ (fx* c dim) nc)) (j1 (fx/ (fx* (fx+ c 1) dim) nc)))
-                          (centers-cxt-chunk (f64-vec-make (fx* k (fx- j1 j0)) 0.0) cxt starts old-cs
-                            rows dim k j0 j0 j1)))
-                      tids))
-             (ncs (unpack-center-chunks (f64-vec-make (fx* k dim) 0.0) parts 0 nc dim k)))
+             (ncs (if have-cxt old-cs
+                    (let* ((nc (if (fx< dim 16) dim 16))
+                           (tids (km-iota (vec-make nc 0) 0 nc))
+                           (parts (pmap-vec
+                                    (lambda ((c i64)) -> f64-vec
+                                      (let ((j0 (fx/ (fx* c dim) nc)) (j1 (fx/ (fx* (fx+ c 1) dim) nc)))
+                                        (centers-cxt-chunk (f64-vec-make (fx* k (fx- j1 j0)) 0.0) cxt starts old-cs
+                                          rows dim k j0 j0 j1)))
+                                    tids)))
+                      (unpack-center-chunks (f64-vec-make (fx* k dim) 0.0) parts 0 nc dim k)))))
         (cons (finish-drifts ncs old-cs dim k (f64-vec-make k 0.0) cxt starts) ord))
       (let ((cnt (count-clusters (i32-vec-make k 0) ids 0 rows)))
         (if (or (fx< dim 4) (fx= (f64-vec-len xt) 0) (fx< (fx* rows dim) 32768))
@@ -1056,7 +1059,7 @@
                         tids)))
           (sum-chunks-exact parts 0 nc 0.0)))))
 
-  ;; Executes one parallel Hamerly-Lloyd iteration (genuine centroid recomputation on every iteration + Hamerly).
+  ;; Executes one parallel Hamerly-Lloyd iteration, reusing centroids for unchanged cluster-ordered rows.
   (def- hamerly-lloyd-par-step ((x f64-vec) (xt f64-vec) (cs f64-vec) (ids i32-vec) (bl f64-vec)
                                 (cxt f64-vec) (starts i32-vec) (ord i32-vec)
                                 (dim i64) (k i64) (rows i64) (left i64) (done i64) (early bool) (changed bool)) -> KMeans

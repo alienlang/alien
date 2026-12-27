@@ -478,17 +478,17 @@
   ;; Tests membership at tiny radii with dimension stride `dstep` (1 for row-major, m for local-SoA).
   (def- within-tiny? ((x f64-vec) (off i64) (dstep i64) (q f64-vec) (r f64) (j i64) (dim i64) (sum f64)) -> bool
     (if (fx= j dim) t
-      (let ((d (n/abs (f64- (f64-vec-ref x (fx+ off (fx* j dstep))) (f64-vec-ref q j)))))
+      (let ((d (n/abs (f64- (f64-vec-ref x off) (f64-vec-ref q j)))))
         (cond ((f64> d r) nil)
-          ((f64= r 0.0) (within-tiny? x off dstep q r (fx+ j 1) dim sum))
+          ((f64= r 0.0) (within-tiny? x (fx+ off dstep) dstep q r (fx+ j 1) dim sum))
           (t (let ((next (f64+ sum (n/square (f64/ d r)))))
-               (and (not (f64> next 1.0)) (within-tiny? x off dstep q r (fx+ j 1) dim next))))))))
+               (and (not (f64> next 1.0)) (within-tiny? x (fx+ off dstep) dstep q r (fx+ j 1) dim next))))))))
 
   ;; Computes exact squared Euclidean distance with dimension stride `dstep` (1 for row-major, m for local-SoA).
   (def- dist2-strided ((x f64-vec) (off i64) (dstep i64) (q f64-vec) (j i64) (dim i64) (sum f64)) -> f64
     (if (fx= j dim) sum
-      (let ((d (f64- (f64-vec-ref x (fx+ off (fx* j dstep))) (f64-vec-ref q j))))
-        (dist2-strided x off dstep q (fx+ j 1) dim (f64+ sum (f64* d d))))))
+      (let ((d (f64- (f64-vec-ref x off) (f64-vec-ref q j))))
+        (dist2-strided x (fx+ off dstep) dstep q (fx+ j 1) dim (f64+ sum (f64* d d))))))
 
   ;; Tests one candidate at `off` with dimension stride `dstep`, preserving normalized subnormal-radius handling.
   (def- radius-add ((x f64-vec) (q f64-vec) (off i64) (dstep i64) (dim i64) (r f64) (r2 f64) (id i64) (acc Hits)) -> Hits

@@ -231,7 +231,10 @@
          ((not has-held)
           (let ((x (f64-vec-ref xs i)))
             (if (f64< x pivot) (select-go xs 1 lo hi k budget pivot 0 (fx+ i 1) j 0.0 nil)
-              (select-go xs 1 lo hi k budget pivot 0 i j x t))))
+              (let ((y (f64-vec-ref xs j)))
+                (if (f64> y pivot) (select-go xs 1 lo hi k budget pivot 0 i (fx- j 1) x t)
+                  (select-go (f64-vec-set (f64-vec-set xs i y) j x)
+                    1 lo hi k budget pivot 0 (fx+ i 1) (fx- j 1) 0.0 nil))))))
          (t
           (let ((y (f64-vec-ref xs j)))
             (if (f64> y pivot) (select-go xs 1 lo hi k budget pivot 0 i (fx- j 1) held t)
