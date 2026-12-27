@@ -554,10 +554,19 @@
                       (progn (print-err (cat "[FAIL] NDK compile adsp_aaudio_host.c:\n" (at r 2))) 1)))
                   (progn (print "[SKIP] native_shim_test (adsp_aaudio_host.c): aarch64-linux-android29-clang not found") 0)))
          (r-apl (if-some (xc xcrun)
-                  (let ((r (sh/exec-cmd (list xc "clang" "-std=c11" "-fsyntax-only" "-Wall" "-Wextra" (cat "-I" inc)
-                                              (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_host.c")) "")))
-                    (if (fx= (at r 0) 0) (progn (print "[OK] native_shim_test (Apple SDK adsp_coreaudio_host.c)") 0)
-                      (progn (print-err (cat "[FAIL] Apple SDK compile adsp_coreaudio_host.c:\n" (at r 2))) 1)))
+                  (let* ((src (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_host_leaf_s.aln"))
+                         (hdr (sh/path-join tmp "adsp_coreaudio_host_leaf_s.h"))
+                         (leaf (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd"
+                                                  "-O2" "--verify-ir" "--target" "aarch64-apple-darwin" "--minos" "14.0"
+                                                  "--file" src "--emit-header" hdr
+                                                  "--out-obj" (sh/path-join tmp "adsp_coreaudio_host_leaf_s.o")) "")))
+                    (if (not (fx= (at leaf 0) 0))
+                      (progn (print-err (cat "[FAIL] CoreAudio host leaf build:\n" (at leaf 2))) 1)
+                      (let ((r (sh/exec-cmd (list xc "clang" "-std=c11" "-fsyntax-only" "-Wall" "-Wextra" (cat "-I" inc)
+                                                  (cat "-I" tmp) (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_host.c")) "")))
+                        (if (fx= (at r 0) 0)
+                          (progn (print "[OK] native_shim_test (Apple SDK adsp_coreaudio_host.c)") 0)
+                          (progn (print-err (cat "[FAIL] Apple SDK compile adsp_coreaudio_host.c:\n" (at r 2))) 1)))))
                   (progn (print "[SKIP] native_shim_test (adsp_coreaudio_host.c): Apple xcrun/SDK not found") 0)))
          (r-ob (if (and (not (null oboe-inc)) (not (equal oboe-inc "")))
                  (if-some (cxx (find-tool "clang++"))

@@ -1,0 +1,239 @@
+#!/usr/bin/env -S alien-run --lib-dir lib
+;;; Native C-ABI parity with the former CoreAudio host policy and semantic mutation checks.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Exercise the generated C ABI with an independent oracle using the original C predicates.
+(def- harness () -> str
+  "#include <limits.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include \"adsp_coreaudio_host_leaf_s.h\"
+
+static unsigned cases;
+static int mismatch(const char *section) {
+  printf(\"MISMATCH %s case %u\\n\", section, cases);
+  return 42;
+}
+
+static int formats(void) {
+  adspcastreamformat short_dst, untouched;
+  memset(&short_dst, 0xa5, sizeof(short_dst));
+  memset(&untouched, 0xa5, sizeof(untouched));
+  ++cases;
+  if (adsp_s_cah_pcm_format((uint8_t *)&short_dst, sizeof(short_dst) - 1, 48000, 2) != -1 ||
+      memcmp(&short_dst, &untouched, sizeof(short_dst)) != 0) return mismatch(\"short format destination\");
+
+  const uint32_t values[] = {0, 1, 2, 31, 32, 44100, 48000, UINT32_MAX};
+  for (unsigned i = 0; i < sizeof(values) / sizeof(*values); ++i) {
+    for (unsigned j = 0; j < sizeof(values) / sizeof(*values); ++j) {
+      adspcastreamformat f;
+      memset(&f, 0xa5, sizeof(f));
+      ++cases;
+      if (adsp_s_cah_pcm_format((uint8_t *)&f, sizeof(f), values[i], values[j]) != 0 ||
+          f.msamplerate != (double)values[i] || f.mformatid != UINT32_C(0x6c70636d) ||
+          f.mformatflags != (1u | 8u | 32u) || f.mbytesperpacket != sizeof(float) ||
+          f.mframesperpacket != 1 || f.mbytesperframe != sizeof(float) ||
+          f.mchannelsperframe != values[j] || f.mbitsperchannel != 8 * sizeof(float) ||
+          f.mreserved != 0) return mismatch(\"requested format\");
+    }
+  }
+  for (uint32_t ch = 0; ch < 4; ++ch) {
+    for (uint32_t want = 0; want < 4; ++want) {
+      for (uint32_t bits = 30; bits < 35; ++bits) {
+        for (uint32_t flags = 0; flags < 64; ++flags) {
+          uint32_t actual_flags = flags | ((flags & 2u) ? UINT32_C(0x80000000) : 0u);
+          int expected = !(ch != want || bits != 32u || !(actual_flags & 1u) || !(actual_flags & 32u));
+          ++cases;
+          if (adsp_s_cah_format_ok(ch, bits, actual_flags, want) != expected)
+            return mismatch(\"effective format\");
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+static int reference_readback(double client, double device, int status, uint32_t requested,
+                              uint32_t frames, uint32_t limit, uint32_t *rate_out, uint32_t *frames_out) {
+  double rate = client;
+  if (status == 0 && device > 0.0) rate = device;
+  if (!isfinite(rate) || rate <= 0.0 || rate > 4294967295.0) return -10;
+  uint32_t rounded = (uint32_t)(rate + 0.5);
+  if (rate_out) *rate_out = rounded;
+  if (frames_out) *frames_out = frames;
+  return rounded != requested || frames > limit ? -12 : 0;
+}
+
+static int readbacks(void) {
+  const double rates[] = {
+    -INFINITY, -1.0, -0.0, 0.0, 0x0.0000000000001p-1022, 0.499, 0.5, 0.501,
+    47999.499, 47999.5, 48000.0, 48000.499, 48000.5, 96000.0,
+    4294967294.5, 4294967295.0, 4294967295.000001, INFINITY, NAN
+  };
+  const uint32_t requests[] = {0, 1, 48000, 96000, UINT32_MAX};
+  const uint32_t frames[][2] = {{0, 0}, {255, 256}, {256, 256}, {257, 256}, {UINT32_MAX, UINT32_MAX - 1}};
+  const unsigned n = sizeof(rates) / sizeof(*rates);
+  for (unsigned i = 0; i < n; ++i) {
+    for (unsigned j = 0; j < n; ++j) {
+      for (unsigned k = 0; k < 5; ++k) {
+        for (unsigned o = 0; o < 5; ++o) {
+          const int status = (i + j + k) % 2 ? 0 : -1;
+          uint32_t ref[] = {123, 456}, actual[] = {123, 456};
+          unsigned index = o == 4 ? 0 : 1;  /* Also exercise aliased outputs. */
+          int rc = reference_readback(rates[i], rates[j], status, requests[k], frames[k][0], frames[k][1],
+                                      o & 1 ? NULL : &ref[0], o & 2 ? NULL : &ref[index]);
+          int64_t got = adsp_s_cah_readback(rates[i], rates[j], status, requests[k], frames[k][0], frames[k][1],
+                                            o & 1 ? NULL : &actual[0], o & 2 ? NULL : &actual[index]);
+          ++cases;
+          if (got != rc || actual[0] != ref[0] || actual[1] != ref[1]) return mismatch(\"readback\");
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+static int lifecycle(void) {
+  const int modes[] = {0, 1, -1, INT_MAX, INT_MIN};
+  for (unsigned mask = 0; mask < 8; ++mask) {
+    void *host = mask & 1 ? &cases : NULL;
+    void *ctx = mask & 2 ? &cases : NULL;
+    void *out = mask & 4 ? &cases : NULL;
+    ++cases;
+    if (adsp_s_cah_create_ok(host, ctx, out) != !!(host && ctx && out) ||
+        adsp_s_cah_init_ok(host, out) != !!(host && out)) return mismatch(\"argument admission\");
+    for (unsigned i = 0; i < sizeof(modes) / sizeof(*modes); ++i) {
+      int64_t live = modes[i] == 0;
+      int stop = !out ? 0 : (!host || modes[i] == 0) ? 2 : 1;
+      ++cases;
+      if (adsp_s_cah_live(modes[i]) != live ||
+          adsp_s_cah_stop_action(out, host ? &live : NULL) != stop) return mismatch(\"lifecycle action\");
+    }
+  }
+  for (int error = -12; error <= -4; ++error) {
+    for (int status = -1; status <= 1; ++status) {
+      ++cases;
+      if (adsp_s_cah_cleanup_error(status, error) != (status == 0 ? error : -100))
+        return mismatch(\"cleanup precedence\");
+    }
+  }
+  return 0;
+}
+
+int main(void) {
+  int rc = formats();
+  if (!rc) rc = readbacks();
+  if (!rc) rc = lifecycle();
+  if (rc) return rc;
+  printf(\"%u parity cases\\n\", cases);
+  return 0;
+}
+")
+
+;; Fail on a missing or ambiguous source anchor so each run changes exactly one predicate.
+(def- plant ((source str) (before str) (after str)) -> str
+  (let ((pos (string-find source before 0)))
+    (if (or (< pos 0) (>= (string-find source before (+ pos (len before))) 0))
+      (error (cat "mutant anchor must occur once " before))
+      (s/replace-all source before after))))
+
+;; Every mutant must compile, pass strict IR verification, and disagree at the C ABI.
+(def- mutations () -> (list (vec str))
+  (list (vec "requested packing" "mFormatFlags dst 0 41" "mFormatFlags dst 0 33")
+        (vec "effective channels" "(= channels speakers)" "(>= channels speakers)")
+        (vec "effective width" "(= bits 32)" "(>= bits 32)")
+        (vec "non-interleaved flag" "(= (bit-and flags 33) 33)" "(= (bit-and flags 1) 1)")
+        (vec "device read success" "(and (= device_status 0)" "(and (>= 0 device_status)")
+        (vec "rate rounding" "(f64+ rate 0.5)" "(f64+ rate 0.0)")
+        (vec "slice ceiling" "(> frames max_frames)" "(>= frames max_frames)")
+        (vec "mismatch readback outputs" "(if (not (ptr-null? out_rate))"
+             "(if (or (!= rounded sample_rate) (> frames max_frames)) (return -12))\n      (if (not (ptr-null? out_rate))")
+        (vec "manual mode" "(= manual 0)" "(<= manual 0)")
+        (vec "missing host stop" "(if (ptr-null? live) (return 2))" "(if (ptr-null? live) (return 1))")
+        (vec "dispose failure" "error -100" "error -11")))
+
+;; Report tool output and stop if a build or verification subprocess fails.
+(def- run! ((args (list str))) -> i64 (!io !exec)
+  (let ((result (sh/exec-cmd args "")))
+    (if (= (at result 0) 0) 0
+      (error (cat (car args) "\n" (at result 1) (at result 2))))))
+
+;; Compile the exact production or mutated source and audit its MIR against the object.
+(def- compile-leaf ((root str) (dir str) (source str) (target str)) -> str (!io !exec)
+  (let ((obj (sh/path-join dir "leaf.o"))
+        (mir (sh/path-join dir "leaf.mir"))
+        (header (sh/path-join dir "adsp_coreaudio_host_leaf_s.h"))
+        (extra (cond ((equal target "aarch64-apple-darwin") (list "--minos" "14.0"))
+                     ((s/starts-with target "aarch64-apple-ios") (list "--minos" "17.0"))
+                     (t nil))))
+    (run! (append (list (sh/path-join root "build/alien") "--alien-s" "--allow-fp-simd" "-O2" "--verify-ir"
+                        "--ir-verify-bin" (sh/path-join root "build/alien-ir-verify") "--target" target
+                        "--hidden" "--emit-struct-defs" "--emit-header" header "--emit-mir" mir "--file" source "--out-obj" obj)
+                  extra))
+    (run! (append (list (sh/path-join root "build/alien-ir-verify") "--strict-unpriv" "--allow-fp-simd"
+                        "--target" target "--air-file" mir "--obj-file" obj)
+                  extra))
+    obj))
+
+;; Link the minimal C caller to the exact object emitted for the host ABI.
+(def- exercise ((root str) (dir str) (cc str) (target str) (source str) (driver str)) -> (vec any) (!io !exec)
+  (let* ((obj (compile-leaf root dir source target))
+         (bin (sh/path-join dir "oracle")))
+    (run! (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fno-fast-math" "-I" dir driver obj "-o" bin))
+    (sh/exec-cmd (list bin) "")))
+
+;; Rebuild a single source mutant per iteration in the private test directory.
+(def- kill-mutants ((root str) (dir str) (cc str) (target str) (source str) (driver str)
+                    (mutants (list (vec str))) (count i64)) -> i64 (!io !fs !exec)
+  (if (null mutants)
+    count
+    (let* ((mutant (car mutants))
+           (path (sh/path-join dir "mutant.aln"))
+           (_ (write-file path (plant source (at mutant 1) (at mutant 2))))
+           (result (exercise root dir cc target path driver)))
+      (if (and (= (at result 0) 42) (s/starts-with (at result 1) "MISMATCH "))
+        (progn
+          (print (cat "[KILLED] " (at mutant 0) " (" (s/trim (at result 1)) ")"))
+          (kill-mutants root dir cc target source driver (cdr mutants) (+ count 1)))
+        (error (cat "Mutant failed to produce a semantic mismatch " (at mutant 0) "\n" (at result 1) (at result 2)))))))
+
+;; Audit both ELF architectures and each Apple platform, then run the native differential.
+(def- check-leaf ((root str) (dir str) (cc str) (target str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((source (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_host_leaf_s.aln"))
+         (driver (sh/path-join dir "oracle.c")))
+    (compile-leaf root dir source "x86-64-linux")
+    (compile-leaf root dir source "aarch64-linux")
+    (compile-leaf root dir source "aarch64-apple-darwin")
+    (compile-leaf root dir source "aarch64-apple-ios")
+    (compile-leaf root dir source "aarch64-apple-ios-sim")
+    (print "[OK] strict IR and object verification for both Linux and all three Apple targets")
+    (write-file driver (harness))
+    (let* ((result (exercise root dir cc target source driver))
+           (output (s/trim (at result 1))))
+      (if (or (not (= (at result 0) 0)) (not (equal output "14285 parity cases")))
+        (error (cat "Clean CoreAudio host differential failed\n" output "\n" (at result 2))))
+      (print (cat "[OK] " output))
+      (let ((kills (kill-mutants root dir cc target (read-file source) driver (mutations) 0)))
+        (print (cat "[OK] " (str kills) " semantic mutation kills"))
+        0))))
+
+;; The audio runner supplies the checkout when running from a temporary directory.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((root (sh/getenv-or "ALIEN_AUDIO_RT_ROOT" (or (sh/cwd) ".")))
+         (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+         (machine (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+         (target (cond ((and (equal os "Linux") (equal machine "x86_64")) "x86-64-linux")
+                       ((and (equal os "Linux") (equal machine "aarch64")) "aarch64-linux")
+                       ((and (equal os "Darwin") (equal machine "arm64")) "aarch64-apple-darwin")
+                       (t "")))
+         (cc (sh/which "cc")))
+    (cond
+      ((equal target "")
+       (print "[SKIP] coreaudio_host_leaf_s_test: x86-64/AArch64 Linux or arm64 macOS required") 0)
+      ((null cc)
+       (print "[SKIP] coreaudio_host_leaf_s_test: cc not found") 0)
+      (t (sh/with-temp-dir "adsp-coreaudio-host" (lambda (dir) (check-leaf root dir cc target)))))))
