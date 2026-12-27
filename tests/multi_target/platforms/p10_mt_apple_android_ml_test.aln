@@ -596,13 +596,12 @@
 (def- p10-run-driver ((st any) (exe str) (tmp str)) -> any (!io !fs !fs-ro !exec !try)
   (let* ((spv-dir (cat tmp "/spv"))
          (_m (sh/mkdir-p spv-dir))
-         (timer (let ((t1 (which-or-empty "timeout"))) (if (fx> (len t1) 0) t1 (which-or-empty "gtimeout"))))
-         (r (p10-run (append (if (fx> (len timer) 0) (list timer "600") nil) (list exe "--dump-spv" spv-dir))))
-         (out (nth 1 r))
+         (r (sh/exec-timeout 600 nil (list exe "--dump-spv" spv-dir) ""))
+         (out (at r 1))
          (lines (s/split-lines out))
          (_p (p10-print-lines (append (p10-lines-with lines "[PASS] SPIR-V alien_vk_" nil) (p10-lines-with lines "[INFO]" nil))))
-         (ok (and (fx= (nth 0 r) 0) (s/contains out "failures=0") (s/contains out "P10_VULKAN_LLM_DRIVER_PASSED")))
-         (fails (s/trunc (string-join (p10-lines-with lines "[FAIL]" nil) " | ") 600 "..."))
+         (ok (and (fx= (at r 0) 0) (s/contains out "failures=0") (s/contains out "P10_VULKAN_LLM_DRIVER_PASSED")))
+         (fails (s/trunc (cat (string-join (p10-lines-with lines "[FAIL]" nil) " | ") " " (at r 2)) 600 "..."))
          (s0 (p10-check st "15 SPIR-V kernels pass rt_spv_verify + header / id-bound / GLCompute entry / LocalSize audit; 21 corruptions rejected"
                (and ok (s/contains out "rejects 21 / 21")) fails))
          (s1 (p10-check s0 "SPIR-V interpreter: embed (i32/i64/u32, OOB ids -> zero rows, exact-size table), q4_g32, causal GQA sdpa vs CPU (<= 1e-4)"
@@ -630,16 +629,14 @@
 ;; the three slow SDPA shapes out of the second pass, where they would only read the same words again.
 (def- p10-valgrind ((st any) (exe str)) -> any (!io !fs-ro !exec)
   (let ((vg (which-or-empty "valgrind"))
-        (timer (let ((t1 (which-or-empty "timeout"))) (if (fx> (len t1) 0) t1 (which-or-empty "gtimeout"))))
         (label "Valgrind Memcheck: Pure-Alien P10 driver + shared SPIR-V interpreter, 0 errors, 0 definite / indirect leaks"))
     (if (fx= (len vg) 0)
       (record-optional-skip st "Valgrind Memcheck of the Pure-Alien P10 driver: valgrind not found")
-      (let* ((r (p10-run (append (if (fx> (len timer) 0) (list timer "1800") nil)
-                                 (list vg "-q" "--error-exitcode=99" "--leak-check=full"
-                                       "--errors-for-leak-kinds=definite,indirect" exe "--large-once"))))
-             (out (nth 1 r)))
-        (p10-check st label (and (fx= (nth 0 r) 0) (s/contains out "failures=0") (s/contains out "P10_VULKAN_LLM_DRIVER_PASSED"))
-                   (s/trunc (cat "rc=" (str (nth 0 r)) " " (nth 2 r)) 600 "..."))))))
+      (let* ((r (sh/exec-timeout 1800 nil (list vg "-q" "--error-exitcode=99" "--leak-check=full"
+                                              "--errors-for-leak-kinds=definite,indirect" exe "--large-once") ""))
+             (out (at r 1)))
+        (p10-check st label (and (fx= (at r 0) 0) (s/contains out "failures=0") (s/contains out "P10_VULKAN_LLM_DRIVER_PASSED"))
+                   (s/trunc (cat "rc=" (str (at r 0)) " " (at r 2)) 600 "..."))))))
 
 ;; Pillar 2 entry: build the driver with the first compiler and run it.
 (def- p10-test-vulkan ((st any) (ccs (list str)) (tmp str)) -> any (!io !fs !fs-ro !exec !try)
@@ -966,6 +963,8 @@
 ;; Entrypoint for the P10-MT1 Apple / Android / on-device ML verification suite.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (print "=== P10-MT1 Apple Silicon / iOS / Android Multi-Target & On-Device ML Kernel Parity Suite ===")
+  (if (null (sh/find-timeout))
+    (error "P10-MT1 suite requires GNU timeout or gtimeout") nil)
   (let ((raw-tmp (sh/mktemp-dir "p10_mt1")))
     (if (or (null raw-tmp) (not (stringp raw-tmp)) (fx= (len raw-tmp) 0))
       (error "P10-MT1 suite: failed to create temporary directory")

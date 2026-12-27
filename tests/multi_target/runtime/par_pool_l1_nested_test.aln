@@ -1077,10 +1077,10 @@
 (def- run-limited ((runner (list str)) (bin str) (w i64) (mode str)) -> str (!fs-ro !exec)
   (let* ((argv (append (list "/usr/bin/env" (cat "ALIEN_POOL_MAX_WORKERS=" (str w)))
                        (append runner (list bin "--call" "main" "--" mode))))
-         (r (if (or (sh/which "timeout") (sh/which "gtimeout")) (sh/exec-timeout 60 nil argv nil) nil)))
-    (cond ((null r) (run-ok argv (cat mode " w=" (str w))))
-          ((fx= (vec-ref r 0) 0) (vec-ref r 1))
-          (t (error (cat mode " w=" (str w) " failed or hung (rc=" (str (vec-ref r 0)) "): " (vec-ref r 1) (vec-ref r 2)))))))
+         (r (sh/exec-timeout 60 nil argv nil)))
+    (if (fx= (at r 0) 0)
+      (at r 1)
+      (error (cat mode " w=" (str w) " failed or hung (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
 
 ;; Run `mode` for each thread count in `ws`; the whole output must equal `want`.
 (def- expect-limited ((runner (list str)) (bin str) (tag str) (mode str) (ws (list i64)) (want str)) -> i64 (!fs-ro !io !exec)
@@ -1134,10 +1134,10 @@
                          (append runner (append (list bin) (append flags (list "--call" "main" "--" mode)))))
                  (append (list "/usr/bin/env" (cat "ALIEN_POOL_MAX_WORKERS=" (str w)))
                          (append runner (append (list bin) (append flags (list "--call" "main" "--" mode)))))))
-         (r (if (or (sh/which "timeout") (sh/which "gtimeout")) (sh/exec-timeout 60 nil argv nil) nil)))
-    (cond ((null r) (run-ok argv (cat mode " w=" (str w))))
-          ((fx= (vec-ref r 0) 0) (vec-ref r 1))
-          (t (error (cat mode " w=" (str w) " failed or hung (rc=" (str (vec-ref r 0)) "): " (vec-ref r 1) (vec-ref r 2)))))))
+         (r (sh/exec-timeout 60 nil argv nil)))
+    (if (fx= (at r 0) 0)
+      (at r 1)
+      (error (cat mode " w=" (str w) " failed or hung (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
 
 ;; Check live cold-start grow-race stress across `k` processes (deterministic started=2/published=1/blocked=1 proof lives
 ;; in tests/compiler/selftest/xa_air_ra_rt_selftest.aln).
