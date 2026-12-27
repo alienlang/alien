@@ -672,6 +672,29 @@
     (let ((y (rng x)))
       (skewed-bytes (fx- n 1) y (strbuf-push-byte! out (fxand (fxshr y 8) (fxshr 255 (fxand y 7))))))))
 
+;; Pins the direct range caller's output limit, which counts only the whole 32-bit words it receives and never
+;; the pending bits past them. One byte codes into 20 whole bytes plus 19 pending bits, so caps 20..23 all return
+;; the same range while 19 doesn't have room for the words. The empty block beside it has no raw bytes to scale a
+;; capacity guess by, but a direct caller still gets its exact words and pending bits back.
+(def- bzip-range-cap-and-empty () -> bool
+  (let* ((starts (i64-vec-make 1 0))
+         (exact (bze/encode-block-range "a" starts 0 1 100000 100000 20 (bb/crc-table 1)))
+         (empty (bze/encode-block-range "" starts 0 1 100000 100000 100000 (bb/crc-table 0))))
+    (and (equal (bze/encode-block-range "a" starts 0 1 100000 100000 19 (bb/crc-table 1))
+                (res/Err "bzip2: output exceeds limit"))
+         (equal (bze/encode-block-range "a" starts 0 1 100000 100000 21 (bb/crc-table 1)) exact)
+         (equal (bze/encode-block-range "a" starts 0 1 100000 100000 22 (bb/crc-table 1)) exact)
+         (equal (bze/encode-block-range "a" starts 0 1 100000 100000 23 (bb/crc-table 1)) exact)
+         (match exact
+           ((res/Err _) nil)
+           ((res/Ok r) (and (fx= (len (car r)) 20) (fx= (car (cdr r)) 3181843) (fx= (cdr (cdr r)) 4724071275))))
+         (match empty
+           ((res/Err _) nil)
+           ((res/Ok r)
+            (and (equal (cr/hex-encode (car r)) "31415926535900000000000000200020")
+                 (fx= (car (cdr r)) 66123)
+                 (fx= (cdr (cdr r)) 4294967296)))))))
+
 ;; Round-trips one block past the 2^20 packed suffix-array limit, which only a direct encode-block-range caller can ask for.
 (def- bzip-oversized-block () -> bool
   (let ((s (b/repeat-pattern (skewed-bytes 5000 2463534242 (strbuf-new 5000)) 1100000)))
@@ -780,6 +803,7 @@
         ((not (bzip-rle-dual-edges)) "Bzip2 RLE1/dual-BWT edge failure")
         ((not (bzip-lzma-forged-edges)) "Bzip2 RLE/BWT or LZMA forged-props edge failure")
         ((not (bzip-oversized-block)) "Bzip2 oversized packed-SA block regression")
+        ((not (bzip-range-cap-and-empty)) "Bzip2 direct range cap or empty block regression")
         ((not (bzip-bwt-wide-8m)) "Bzip2 wide >8 MiB BWT inversion regression")
         ((not (bzip-bwt-wide-rle1)) "Bzip2 wide >8 MiB RLE1 regression")
         ((not (bzip-meet-fallback)) "Bzip2 bidirectional cycle-meet fallback regression")
