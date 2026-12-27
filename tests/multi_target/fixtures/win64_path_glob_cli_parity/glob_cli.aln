@@ -1,0 +1,236 @@
+;;; Glob, ignore-file and command-line cases for win64_path_glob_cli_parity_test.aln: lib/text/glob and
+;;; lib/cli. The parser has no subcommand form of its own, so the dispatch below is the two-stage use it
+;;; supports: the first parse leaves the command and its words in "_pos", and the second reads them with
+;;; that command's own specs.
+
+(import text.glob :as g)
+(import result :as r)
+(import cli :as cli)
+(import pg_show :as w)
+
+;; Value of a call that must succeed.
+(def- (must a) ((x (r/Result a str))) -> a (match x ((r/Ok v) v) ((r/Err e) (error e))))
+
+;; One line for each #(pattern path answer) row.
+(def- glob-lines ((rows (list any))) -> str
+  (if (null rows) ""
+    (let ((x (car rows)))
+      (cat (w/check (cat "glob " (w/show (list (at x 0) (at x 1)))) (g/glob-match-str? (at x 0) (at x 1)) (r/Ok (at x 2)))
+        (glob-lines (cdr rows))))))
+
+;; Stars, globstars, classes, escapes and braces, including names with backslashes and drive letters,
+;; which a glob reads as ordinary bytes because only "/" separates segments.
+(def- glob-cases () -> str
+  (cat (glob-lines
+         (list (vec "" "" t) (vec "" "a" nil) (vec "*" "" t) (vec "*" "a/b" nil) (vec "*.aln" "x.aln" t)
+           (vec "*.aln" ".aln" t) (vec "*.aln" "lib/x.aln" nil) (vec "*.ALN" "x.aln" nil)
+           (vec "a?c" "abc" t) (vec "a?c" "a/c" nil) (vec "a?c" "a\\c" t) (vec "**" "a/b/c" t)
+           (vec "**/x.aln" "x.aln" t) (vec "**/x.aln" "a/b/x.aln" t) (vec "**/x.aln" "ax.aln" nil)
+           (vec "src/**" "src/a/b" t) (vec "src/**" "src" nil) (vec "a/**/b" "a/b" t)
+           (vec "a/**/b" "a/x/y/b" t) (vec "a/**/b" "ab" nil) (vec "a/**/**/b" "a/x/b" t)
+           (vec "**/*.o" "a.o" t) (vec "lib/**/*.aln" "lib/text/glob.aln" t)
+           (vec "C:/**/*.ALN" "C:/src/x.ALN" t) (vec "C:\\\\**" "C:\\x" t) (vec "C:\\\\**" "C:\\x/y" nil) (vec "a\\\\b" "a\\b" t)
+           (vec "\\\\\\\\srv\\\\share\\\\*" "\\\\srv\\share\\f" t) (vec "\\*.aln" "*.aln" t)
+           (vec "\\*.aln" "x.aln" nil) (vec "\\?x" "?x" t) (vec "[a-c]x" "bx" t) (vec "[a-c]x" "dx" nil)
+           (vec "[!a-c]x" "dx" t) (vec "[^a-c]x" "dx" t) (vec "[]a]" "]" t) (vec "[a-]" "-" t)
+           (vec "[-a]" "-" t) (vec "[[:alpha:]][[:digit:]]" "a1" t) (vec "[[:upper:]]*" "Abc" t)
+           (vec "[[:upper:]]*" "abc" nil) (vec "[[:space:]]" " " t) (vec "*.{aln,als}" "x.als" t)
+           (vec "*.{aln,als}" "x.txt" nil) (vec "{a,{b,c}}/x" "c/x" t) (vec "{src,lib}/**/*.aln" "lib/a/b.aln" t)
+           (vec "x{,y}" "x" t) (vec "x{,y}" "xy" t) (vec "*a*a*a*b" "aaaaaaaaaaaaaaaaaaaa" nil)
+           (vec "*a*a*a*b" "aaaaaaaaaaaaaaaaaaaab" t) (vec "sp ace/*" "sp ace/x y" t)
+           (vec "-n/--*" "-n/--flag" t) (vec ".hidden/*" ".hidden/.config" t) (vec "a:b/*" "a:b/c" t)
+           (vec "foo./*" "foo./bar" t) (vec "x" "x " nil) (vec "*.tar.gz" "a.tar.gz" t)
+           (vec "aaaaaaaaaaaaaaaa/*" "aaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbb" t)))
+    (let* ((no-sep (g/make-globopts 4096 4096 10000 256 nil nil)) (icase (g/make-globopts 4096 4096 10000 256 t t))
+           (compiled (must (g/glob-compile "*.{aln,als,{txt,md}}"))) (clamped (g/glob-clamp-opts (g/make-globopts -5 999999 999999 999 t nil)))
+           (dflt (g/glob-default-opts)))
+      (cat (w/check "glob options"
+             (list (g/glob-match-str-opts? "*" "a/b/c" no-sep) (g/glob-match-str-opts? "a?c" "a/c" no-sep)
+               (g/glob-match-str-opts? "Src/*.ALN" "src/x.aln" icase) (g/glob-match-str-opts? "[a-c]*" "B_file" icase)
+               (g/glob-match-str-opts? "[!a]" "A" icase) (g/glob-match-str-opts? "C:/SRC/*" "c:/src/x" icase))
+             (list (r/Ok t) (r/Ok t) (r/Ok t) (r/Ok t) (r/Ok nil) (r/Ok t)))
+        (w/check "compiled glob"
+          (list (g/glob-branch-count compiled) (g/glob-pattern compiled) (g/glob-matches? compiled "x.md")
+            (g/glob-matches? compiled "x.rs") (g/glob-matches-checked compiled (cat "x" (bytes-byte 0))))
+          (list 4 "*.{aln,als,{txt,md}}" t nil (r/Err "glob: path contains NUL byte")))
+        (w/check "glob limits"
+          (list (g/globopts-max-pattern-bytes clamped) (g/globopts-max-path-bytes clamped) (g/globopts-max-rules clamped)
+            (g/globopts-max-braces clamped) (g/globopts-case-insensitive? clamped) (g/globopts-literal-separator? clamped)
+            (g/globopts-max-pattern-bytes dflt) (g/glob-default-max-braces) (g/glob-hard-max-path-bytes) (g/glob-max-brace-depth))
+          (list 0 65536 100000 256 t nil 4096 256 65536 4))
+        (w/check "glob errors"
+          (list (g/glob-compile "[") (g/glob-compile "{a") (g/glob-compile "a\\")
+            (g/glob-match-str? "*.aln" (cat "a" (bytes-byte 0) "b"))
+            (g/glob-compile-opts "abcd" (g/make-globopts 3 4096 10000 256 nil t)))
+          (list (r/Err "glob: unclosed character class") (r/Err "glob: unclosed '{'")
+            (r/Err "glob: trailing backslash escape") (r/Err "glob: path contains NUL byte")
+            (r/Err "glob: pattern exceeds max-pattern-bytes")))))))
+
+;; An explanation as plain data, since the fixtures print no struct.
+(def- explained ((gi g/GitIgnore) (path str) (dir bool)) -> any
+  (match (g/gitignore-explain gi path dir)
+    ((g/NoMatch) "none") ((g/Matched line pat neg) (list line pat neg))))
+
+;; Ignore rules with negations, directory-only and anchored rules, comments, escapes, and a second file
+;; that a Windows checkout would hold: a byte order mark and CRLF line ends.
+(def- ignore-cases () -> str
+  (let* ((gi (must (g/gitignore-parse "*.o\n!important.o\n/build/\n*.log\n# a comment\ntemp/\n\\#hash\nspace\\ \ndoc/**/*.tmp\n")))
+         (bom (bytes-concat (list (bytes-byte 239) (bytes-byte 187) (bytes-byte 191))))
+         (crlf (must (g/gitignore-parse (cat bom "*.o\r\n/build/\r\n!keep.o\r\n"))))
+         (bad (must (g/gitignore-parse "[\n*.o\n")))
+         (paths (list "a.o" "important.o" "x/important.o" "build/x" "x/build/y" "a.log" "temp" "#hash" "space "
+                  "doc/a/b.tmp" "doc/b.tmp" "src/main.aln")))
+    (cat (w/check "ignore filter" (list (g/gitignore-rule-count gi) (g/gitignore-filter gi paths))
+           (list 8 (list "important.o" "x/important.o" "x/build/y" "temp" "src/main.aln")))
+      (w/check "ignore explain"
+        (list (explained gi "a.o" nil) (explained gi "important.o" nil) (explained gi "build" t)
+          (explained gi "build" nil) (explained gi "src/main.aln" nil) (g/gitignore-ignored? gi "temp" t)
+          (g/gitignore-ignored? gi "temp" nil) (g/gitignore-ignored-path? gi "doc/a/b.tmp" nil))
+        (list (list 1 "*.o" nil) (list 2 "!important.o" t) (list 3 "/build/" nil) "none" "none" t nil t))
+      (w/check "ignore entries" (g/gitignore-filter-entries gi (list (cons "temp" t) (cons "temp" nil) (cons "keep" nil)))
+        (list (cons "temp" nil) (cons "keep" nil)))
+      (w/check "ignore checked" (g/gitignore-filter-checked gi (list "ok" (cat "a" (bytes-byte 0))))
+        (r/Err "glob: path contains NUL byte"))
+      (w/check "ignore with BOM and CRLF"
+        (list (g/gitignore-rule-count crlf) (g/gitignore-filter crlf (list "a.o" "keep.o" "build/x" "src/x")))
+        (list 3 (list "keep.o" "src/x")))
+      (w/check "ignore keeps a bad pattern" (list (g/gitignore-rule-count bad) (g/gitignore-filter bad (list "[" "a.o" "b")))
+        (list 2 (list "[" "b"))))))
+
+;; Specs of the main command and of two subcommands.
+(def- specs () -> any
+  (list (list "jobs" 'pos-int "-j" 4 "Jobs") (list "out" 'str "-o" "" "Output")
+    (list "verbose" 'flag "-v" nil "Verbose") (list "color" 'flag "-c" t "Color")
+    (list "inc" 'multi-str "-I" nil "Includes") (list "scale" 'f64 "-s" 1.0 "Scale")
+    (list "offset" 'int "-n" 0 "Offset")))
+
+;; Keys to read from the main parser result, in a fixed order for the comparison.
+(def- keys () -> (list str) (list "jobs" "out" "verbose" "color" "inc" "scale" "offset" "help" "_pos"))
+
+;; Values of keys in a parsed map, in the order the caller states.
+(def- values-of ((m any) (ks (list str))) -> (list any)
+  (if (null ks) nil (cons (get m (car ks)) (values-of m (cdr ks)))))
+
+;; A parse as plain data: ("ok" values...) or ("err" message).
+(def- parsed ((args any) (sp any) (ks (list str))) -> any
+  (let ((r (cli/parse-args args sp)))
+    (if (cli/ok-p r) (cons "ok" (values-of (cdr r) ks)) (list "err" (cdr r)))))
+
+;; Dispatch the words after "--": the first names the command, the rest are its own.
+(def- dispatch ((words (list str))) -> any
+  (cond ((null words) (list "err" "no command"))
+    ((equal (car words) "build")
+     (cons "build" (parsed (cdr words) (list (list "jobs" 'pos-int "-j" 1 "Jobs") (list "release" 'flag "-r" nil "Release"))
+                      (list "jobs" "release" "help" "_pos"))))
+    ((equal (car words) "clean")
+     (cons "clean" (parsed (cdr words) (list (list "all" 'flag "-a" nil "All")) (list "all" "help" "_pos"))))
+    (t (list "err" (cat "unknown command: " (car words))))))
+
+;; The whole two-stage read of one command line.
+(def- command-line ((args (list str))) -> any
+  (let ((r (cli/parse-args args (list (list "verbose" 'flag "-v" nil "Verbose")))))
+    (if (cli/ok-p r) (list (get (cdr r) "verbose") (dispatch (get (cdr r) "_pos"))) (list "err" (cdr r)))))
+
+;; Flags, options of every kind, defaults, separators, help, errors and usage text.
+(def- cli-cases () -> str
+  (cat (w/check "cli defaults" (parsed nil (specs) (keys)) (list "ok" 4 "" nil t nil 1.0 0 nil nil))
+    (w/check "cli full"
+      (parsed (list "-v" "--jobs=8" "-n-12" "--scale" "-2.5e1" "-oout=1.json" "-Ia" "--inc" "b" "--inc=c"
+                "pos1" "-" "--" "--not-a-flag" "-j" "--help") (specs) (keys))
+      (list "ok" 8 "out=1.json" t t (list "a" "b" "c") -25.0 -12 nil (list "pos1" "-" "--not-a-flag" "-j" "--help")))
+    (w/check "cli spellings"
+      (list (parsed (list "-j16" "-s.5" "-o=file.json") (specs) (list "jobs" "scale" "out"))
+        (parsed (list "--out=--verbose") (specs) (list "out"))
+        (parsed (list "--out" "-x") (specs) (list "out"))
+        (parsed (list "--out" "") (specs) (list "out"))
+        (parsed (list "-o==x") (specs) (list "out"))
+        (parsed (list "--no-color" "-c") (specs) (list "color"))
+        (parsed (list "-v" "--no-verbose") (specs) (list "verbose"))
+        (parsed (list "-j" "2" "--jobs" "3") (specs) (list "jobs"))
+        (parsed (list "C:\\src\\x.aln" "\\\\srv\\share\\y" "-n" "-3") (specs) (list "offset" "_pos")))
+      (list (list "ok" 16 0.5 "file.json") (list "ok" "--verbose") (list "ok" "-x") (list "ok" "")
+        (list "ok" "=x") (list "ok" t) (list "ok" nil) (list "ok" 3)
+        (list "ok" -3 (list "C:\\src\\x.aln" "\\\\srv\\share\\y"))))
+    (w/check "cli help"
+      (list (parsed (list "-h") (specs) (list "help")) (parsed (list "--help") (specs) (list "help"))
+        (parsed (list "--" "--help") (specs) (list "help" "_pos"))
+        (parsed (list "-h" "x") (list (list "host" 'str "-h" "local" "Host")) (list "host" "help")))
+      (list (list "ok" t) (list "ok" t) (list "ok" nil (list "--help")) (list "ok" "x" nil)))
+    (w/check "cli errors"
+      (list (parsed (list "--foo") (specs) nil) (parsed (list "-z") (specs) nil)
+        (parsed (list "--jobs") (specs) nil) (parsed (list "--out=") (specs) nil)
+        (parsed (list "--verbose=1") (specs) nil) (parsed (list "-vfoo") (specs) nil)
+        (parsed (list "--jobs" "0") (specs) nil) (parsed (list "--scale" "nan") (specs) nil)
+        (parsed (list "--scale" "1e400") (specs) nil) (parsed (list "--out" "--verbose") (specs) nil)
+        (parsed (list "--no-out") (specs) nil) (parsed (list "--no-color=1") (specs) nil)
+        (parsed (list "--help=1") nil nil) (parsed 42 nil nil) (parsed nil 42 nil)
+        (parsed nil (list (list "x" 'bogus nil nil)) nil) (parsed nil (list (list "n" 'int nil 1.5)) nil))
+      (list (list "err" "unknown option: --foo") (list "err" "unknown option: -z")
+        (list "err" "missing value for option --jobs") (list "err" "empty value for option --out=")
+        (list "err" "flag --verbose does not take a value") (list "err" "flag -v does not take a value: -vfoo")
+        (list "err" "invalid positive integer for --jobs: 0") (list "err" "invalid float for --scale: nan")
+        (list "err" "float out of range for --scale: 1e400") (list "err" "missing value for option --out")
+        (list "err" "unknown option: --no-out") (list "err" "flag --no-color does not take a value")
+        (list "err" "flag --help does not take a value")
+        (list "err" "cli/parse-args: args must be a proper list of strings")
+        (list "err" "invalid option specs: expected a proper list")
+        (list "err" "invalid option kind for --x") (list "err" "invalid default for --n: 1.5")))
+    (w/check "cli result helpers"
+      (list (cli/ok-p (cli/ok 7)) (cli/ok-p (cli/err "bad")) (cli/unwrap-or (cli/ok 7) 0)
+        (cli/unwrap-or (cli/err "bad") 9) (cli/result-tag (cli/ok 1)) (cli/result-tag (cli/err "x"))
+        (cli/result-tag "not a result"))
+      (list t nil 7 9 'ok 'err nil))
+    (w/check "cli subcommands"
+      (list (command-line (list "-v" "--" "build" "-j8" "-r" "src/x.aln"))
+        (command-line (list "--" "clean" "-a"))
+        (command-line (list "--" "build" "--help"))
+        (command-line (list "--" "build" "-j" "0"))
+        (command-line (list "--" "frobnicate"))
+        (command-line nil)
+        (command-line (list "--bogus")))
+      (list (list t (list "build" "ok" 8 t nil (list "src/x.aln")))
+        (list nil (list "clean" "ok" t nil nil))
+        (list nil (list "build" "ok" 1 nil t nil))
+        (list nil (list "build" "err" "invalid positive integer for -j: 0"))
+        (list nil (list "err" "unknown command: frobnicate"))
+        (list nil (list "err" "no command"))
+        (list "err" "unknown option: --bogus")))
+    (w/check "cli usage" (cli/format-usage "tool" "Do things." (specs))
+      (cat "Usage: tool [OPTIONS] [ARGS...]\n\nDo things.\n\nOptions:\n"
+        "  -j, --jobs <pos-int>  Jobs (default: 4)\n"
+        "  -o, --out <str>       Output (default: \"\")\n"
+        "  -v, --verbose         Verbose\n"
+        "  -c, --color           Color (default: true; --no-color disables)\n"
+        "  -I, --inc <str>...    Includes\n"
+        "  -s, --scale <f64>     Scale (default: 1.0)\n"
+        "  -n, --offset <int>    Offset (default: 0)\n"
+        "  -h, --help            Show this help message"))
+    (w/check "cli usage when -h is taken"
+      (cli/format-usage "app" "" (list (list "host" 'str "-h" "localhost" "Host name")))
+      (cat "Usage: app [OPTIONS] [ARGS...]\n\nOptions:\n"
+        "  -h, --host <str>  Host name (default: \"localhost\")\n"
+        "      --help        Show this help message"))))
+
+;; Generated command lines and globs, offset by the program argument.
+(def- sweep ((seed i64) (i i64) (acc (list any))) -> (list any)
+  (if (fx>= i 120) (reverse acc)
+    (let ((n (fx+ seed i)))
+      (sweep seed (fx+ i 1)
+        (cons (list (parsed (list (cat "-j" (str (fx+ n 1))) (cat "--inc=d" (str n)) (cat "f" (str n) ".aln"))
+                      (specs) (list "jobs" "inc" "_pos"))
+                (g/glob-match-str? (cat "src/**/*.aln") (cat "src/m" (str (fxmod n 5)) "/f" (str n) ".aln"))
+                (g/glob-match-str? (cat "src/m" (str (fxmod n 5)) "/*.txt") (cat "src/m" (str (fxmod n 5)) "/f" (str n) ".aln"))) acc)))))
+
+;; What those lines must give, built without asking the parser or the glob.
+(def- sweep-want ((i i64) (acc (list any))) -> (list any)
+  (if (fx>= i 120) (reverse acc)
+    (sweep-want (fx+ i 1)
+      (cons (list (list "ok" (fx+ i 1) (list (cat "d" (str i))) (list (cat "f" (str i) ".aln"))) (r/Ok t) (r/Ok nil)) acc))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 !io
+  (let ((args (cli-args)))
+    (if (equal args (list "0"))
+      (w/finish "glob-cli" (cat (glob-cases) (ignore-cases) (cli-cases)
+                             (w/check "generated lines" (sweep (int (car args)) 0 nil) (sweep-want 0 nil))))
+      (error "expected one argument, 0"))))
