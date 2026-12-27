@@ -1,0 +1,986 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/platforms/win64_cli_flags_errors_parity_test.aln -- command lines, exit codes and error texts on Win64
+;;; Runs the tools on Linux and as Windows programs under Wine, with the same arguments in two equal directories. Exit status,
+;;; stdout and stderr must match byte for byte. Only elapsed times, and for compiler errors the backtrace frames, are left out.
+;;;   - alien-fmt, alien-verify, alien-render, alien-link and alien-air-eval come from the same source on both hosts.
+;;;   - alien.exe and alien-run.exe have a driver of their own. `splits` states each place where it answers differently.
+;;;   - The native compiler must report the errors of the Linux one, and write the same object. compiled-text states what each
+;;;     host prints after a success.
+;;; The Linux half always runs and has its own expected status and text, so two equal mistakes do not pass.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target \
+;;;          tests/multi_target/platforms/win64_cli_flags_errors_parity_test.aln [--require-wine] [--no-skip] [--build-compiler]
+;;;   --require-wine         A missing Wine or linker is a failure instead of a skip, also on a hosted runner.
+;;;   --no-skip              Same, and a missing native compiler is a failure too.
+;;;   --build-compiler       Build the native compiler here when ALIEN_WINDOWS_HOST is not set, which takes minutes and several
+;;;                          GiB. Implies --require-wine.
+;;; Env:
+;;;   ALIEN_WINE or WINE     Wine, else `wine` on PATH.
+;;;   WINESERVER             Server of that Wine, else `wineserver` beside it, beside the file that it links to, or on PATH.
+;;;   WIN64_LINK             Program run as `$WIN64_LINK <obj> <exe> /stack:<bytes>`. Without it, ALIEN_LLD_LINK (else `lld-link`,
+;;;                          `lld`, `lld-link-N` or `lld-N` on PATH) with ALIEN_WIN_LIBS, a directory where kernel32.lib,
+;;;                          ws2_32.lib and bcrypt.lib can be read.
+;;;   ALIEN_WINDOWS_HOST     Installed tree of `make windows-host` (build/windows-host/alien), for the native compiler checks.
+;;;                          One of these that is set, not empty and unusable fails the suite before any work.
+;;;   ALIEN_NO_SKIP, CI      Without them and without the flags, whatever is missing is a visible [SKIP] and the exit status is 0.
+;;;                          ALIEN_NO_SKIP=1 makes it a failure, as does any CI but `true`. Only with exactly CI=true it stays a
+;;;                          skip: the hosted runners set ALIEN_NO_SKIP=1 for every suite, and none of them has Wine.
+;;; Every command has a time limit from the first safe `timeout` of /usr/bin, /bin, /usr/local/bin and PATH. Without one the suite fails.
+;;; Wine runs in a private prefix, whose server is stopped at the end. Only when that is confirmed the prefix is removed. Otherwise
+;;; the suite fails, keeps it and prints its path.
+
+(import sh :as sh)
+(import str :as s)
+(import json :as j)
+(import pe :as pe)
+(import result :as res)
+(import mt_test_helpers :only (enc-u16 env-or rd-u32 rd-u64 safe-override tally3-check tally3-skip zero-bytes))
+
+;; One command line with its status and its expected output, see want-p. With `json` that output is one JSON object about a file.
+(struct Case (label str) (args (list str)) (rc i64) (want str) (json bool))
+(def- text-case ((label str) (args (list str)) (rc i64) (want str)) -> Case (make-case label args rc want nil))
+(def- json-case ((label str) (args (list str)) (rc i64) (want str)) -> Case (make-case label args rc want t))
+
+;; One command line of a native driver: Linux status and text, then the status and exact stderr on Windows.
+(struct Split (label str) (args (list str)) (rc i64) (want str) (win-rc i64) (win-err str))
+
+;; What the flags, ALIEN_NO_SKIP and CI ask for: Wine must be there, the native compiler must be there, and it may be built here.
+(struct Need (wine bool) (compiler bool) (build bool))
+
+;; Where things are. `wine` is "" without Wine or a linker. `win` is drive T:, whose `work` directory equals `lin`.
+;; `timeout` is the absolute path from find-timeout.
+(struct Rig (repo str) (tmp str) (lin str) (win str) (wine str) (server str) (link (list str)) (need Need) (timeout str))
+
+;; The same place without Windows programs, for the Linux half of checks whose Windows half cannot run.
+(def- linux-only ((rig Rig)) -> Rig
+  (make-rig (rig-repo rig) (rig-tmp rig) (rig-lin rig) (rig-win rig) "" "" nil (rig-need rig) (rig-timeout rig)))
+(def- live-p ((rig Rig)) -> bool (not (equal (rig-wine rig) "")))
+
+;;; Running ----------------------------------------------------------------------------------------------------
+
+;; The private Wine prefix.
+(def- prefix-of ((rig Rig)) -> str (cat (rig-tmp rig) "/wine"))
+
+;; Environment of every Windows program. Wine starts the server that is stopped at the end, and no debugger after a crash. The
+;; linker of the drivers is a stand-in that hands out the linked probe.
+(def- wine-env ((rig Rig)) -> (list (pair str str))
+  (list (cons "WINEPREFIX" (prefix-of rig)) (cons "WINESERVER" (rig-server rig)) (cons "WINEDEBUG" "-all") (cons "WINEDLLOVERRIDES" "winedbg.exe=d") (cons "TMPDIR" (rig-tmp rig))
+        (cons "ALIEN_LINKER" "T:\\link.exe") (cons "STUB_LOG" "T:\\log.txt") (cons "STUB_OBJ" "T:\\probe.obj") (cons "STUB_EXE" "T:\\probe.exe")))
+
+;; `cmd` with a time limit in seconds. A program that ignores the first signal is killed. The path of `timeout` is absolute, because
+;; the shell in to-files would look for a bare name on the caller's PATH, where another one could report success and run nothing.
+(def- limited ((rig Rig) (secs str) (cmd (list str))) -> (list str) (append (list (rig-timeout rig) "-k" "10" secs) cmd))
+
+;; Run a Linux tool in its directory: #(rc out err). TMPDIR is absolute, because the caller's may be relative to another one.
+(def- on-linux ((rig Rig) (cmd (list str)) (stdin str)) !exec
+  (sh/exec-in-dir (rig-lin rig) (list (cons "ALIEN_SCRIPT_NO_CACHE" "1") (cons "TMPDIR" (rig-tmp rig))) (limited rig "60" cmd) stdin))
+
+;; `what` as part of a file name: its first 80 letters and digits, and `-` for every other byte.
+(def- slug ((what str) (i i64) (acc (list str))) -> str
+  (if (or (fx>= i (len what)) (fx>= i 80)) (bytes-concat (reverse acc))
+    (let ((c (byte what i)))
+      (slug what (fx+ i 1) (cons (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))) (sub what i (fx+ i 1)) "-") acc)))))
+
+;; Run a command of Wine in `dir`: #(rc out err). Output goes through files, because the services that Wine starts inherit a pipe
+;; and would hold it open. They can also write late, so every call has files of its own, named after `what` and the time. Without
+;; text for stdin the command reads /dev/null, so that no service keeps that pipe either.
+(def- to-files ((rig Rig) (dir str) (what str) (cmd (list str)) (stdin str)) -> (tuple i64 str str) (!io !fs-ro !exec !try)
+  (let* ((base (cat (rig-tmp rig) "/" (slug what 0 nil) "-" (str (sys-time-ns)))) (out (cat base ".out")) (err (cat base ".err"))
+         (r (sh/exec-in-dir dir (wine-env rig)
+              (append (list "/bin/sh" "-c" "o=$1 e=$2 i=$3; shift 3; [ -z \"$i\" ] || exec <\"$i\"; exec \"$@\" >\"$o\" 2>\"$e\"" "_" out err (if (equal stdin "") "/dev/null" "")) cmd) stdin)))
+    (vec (at r 0) (sh/read-file-or out "(no stdout file)") (sh/read-file-or err (cat "(no stderr file) " (at r 2))))))
+
+;; Run a Windows program in its directory: #(rc out err).
+(def- wine-once ((rig Rig) (what str) (secs str) (cmd (list str)) (stdin str)) (!io !fs-ro !exec !try)
+  (to-files rig (cat (rig-win rig) "/work") what (limited rig secs (cons (rig-wine rig) cmd)) stdin))
+
+;; True for a crash of Wine 11.22 itself. In a few of 10,000 starts it loads a program at another address than planned and
+;; still jumps to the planned one, so the faulting address is the instruction address and no code of the program has run. Such
+;; a run ends with the low byte of STATUS_ACCESS_VIOLATION, prints nothing and leaves this one line of Wine.
+(def- start-crash-p (r) -> bool
+  (let* (((err str) (at r 2)) (key "wine: Unhandled page fault on execute access to ") (a (len key)) (mid " at address ") (b (fx+ a (fx+ 16 (len mid)))) (end (fx+ b 16)))
+    (and (fx= (at r 0) 5) (equal (at r 1) "") (fx> (len err) end) (s/starts-with err key)
+         (equal (sub err (fx+ a 16) end) (cat mid (sub err a (fx+ a 16)))) (string-eq-at err end " (thread ")
+         (fx= (string-find err "\n" 0) (fx- (len err) 1)) (s/ends-with err "), starting debugger...\n"))))
+
+;; Run a Windows program, again after a crash at its start. A program that always crashes there still fails its check.
+(def- on-windows ((rig Rig) (what str) (cmd (list str)) (stdin str)) (!io !fs-ro !exec !try) (windows-try rig what "60" cmd stdin 2))
+(def- windows-try ((rig Rig) (what str) (secs str) (cmd (list str)) (stdin str) (tries i64)) (!io !fs-ro !exec !try)
+  (let ((r (wine-once rig what secs cmd stdin)))
+    (if (or (fx= tries 0) (not (start-crash-p r))) r
+      (progn (print "  [NOTE] Wine crashed while starting a program, running it again") (windows-try rig what secs cmd stdin (fx- tries 1))))))
+
+;; Record one check and show what was seen when it fails.
+(def- check ((st (list i64)) (name str) (ok bool) (detail str)) -> (list i64) !io
+  (let ((st2 (tally3-check st name ok))) (if ok nil (print (cat "    " (s/replace-all (s/trim detail) "\n" "\n    ")))) st2))
+
+;; Record a missing tool: a skip, or a failure when it is `needed`.
+(def- missing ((st (list i64)) (needed bool) (name str) (what str)) -> (list i64) !io
+  (if needed (check st name nil (cat what " not found, and a flag, ALIEN_NO_SKIP or CI demands it")) (tally3-skip st name what)))
+
+;; Copy one file. Returns "" or the error.
+(def- copy-file ((from str) (to str)) -> str !exec (if (sh/cp-file from to) "" (cat "cannot copy " from " to " to)))
+
+;; Both results of a case for a failure report.
+(def- both (a b) -> str
+  (cat "linux " (str (at a 0)) "\n" (at a 1) (at a 2) "\nwindows " (str (at b 0)) "\n" (at b 1) (at b 2)))
+
+;;; Normalized output ------------------------------------------------------------------------------------------
+
+;; End of the digits and dots at i.
+(def- number-end ((text str) (i i64)) -> i64
+  (if (and (fx< i (len text)) (let ((c (byte text i))) (or (fx= c 46) (and (fx>= c 48) (fx<= c 57))))) (number-end text (fx+ i 1)) i))
+
+;; Set the number after each `key` to 0.
+(def- zero-after ((text str) (key str) (i i64) (acc (list str))) -> str
+  (let ((k (string-find text key i)))
+    (if (fx< k 0) (bytes-concat (reverse (cons (sub text i (len text)) acc)))
+      (let* ((v (fx+ k (len key))) (e (number-end text v)))
+        (zero-after text key e (if (fx= e v) (cons (sub text i v) acc) (cons "0" (cons (sub text i v) acc))))))))
+
+;; Without elapsed times.
+(def- no-times ((text str)) -> str (zero-after (zero-after text "\"ms\":" 0 nil) " ms=" 0 nil))
+
+;; Without the elapsed time that alien on Linux adds to its `Built` line and alien.exe does not.
+(def- no-build-time ((text str)) -> str (s/replace-all (zero-after text ") in " 0 nil) ") in 0 ms\n" ")\n"))
+
+;; Without the backtrace, whose frames depend on inlining and which alien-run on Linux omits for syntax errors, and without the
+;; source excerpt that only the Linux drivers add. Both are indented.
+(def- no-frames ((text str)) -> str
+  (string-join (plain-lines (s/split-char text "\n") nil) "\n"))
+(def- plain-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc) (plain-lines (cdr lines) (if (or (s/starts-with (car lines) "  ") (equal (car lines) "Backtrace:")) acc (cons (car lines) acc)))))
+
+;; Same status and, after `norm`, the same two streams.
+(def- same-p (a b (norm (fn (str) str))) -> bool
+  (and (fx= (at a 0) (at b 0)) (equal (funcall norm (at a 1)) (funcall norm (at b 1))) (equal (funcall norm (at a 2)) (funcall norm (at b 2)))))
+
+;; True for the expected output of a program: "" is no output at all, `=text` is exactly that text, and anything else is a part of it.
+(def- want-p ((want str) (text str)) -> bool
+  (cond ((equal want "") (equal text "")) ((s/starts-with want "=") (equal text (sub want 1 (len want)))) (t (s/contains text want))))
+
+;;; Written files ----------------------------------------------------------------------------------------------
+
+;; Win32 calls that every program makes: the runtime allocates its heap, writes output and exits.
+(def- win32-calls () -> (list str) (list "VirtualAlloc" "WriteFile" "ExitProcess"))
+
+;; True when `size` bytes at `at` lie between `lo` and `hi`. An empty range has no place.
+(def- range-p ((at i64) (size i64) (lo i64) (hi i64)) -> bool (or (fx= size 0) (and (fx>= at lo) (fx<= (fx+ at size) hi))))
+
+;; First problem in the file ranges of sections i and up, which lie between the headers and the symbols, or "". Uninitialized data
+;; (flag 0x80) has no bytes in the file, so code (0x20 or 0x20000000) may not carry that flag.
+(def- section-problem ((secs (vec pe/PeSection)) (i i64) (lo i64) (hi i64)) -> str
+  (if (fx>= i (vec-len secs)) ""
+    (let* ((s (at secs i)) (flags (pe/pesection-characteristics s)) (empty (not (fx= (fxand flags 128) 0))))
+      (cond ((and empty (not (fx= (fxand flags 536870944) 0))) "code without bytes")
+        ((not (or empty (range-p (pe/pesection-raw-ptr s) (pe/pesection-raw-size s) lo hi))) "section data out of bounds")
+        ((not (range-p (pe/pesection-reloc-ptr s) (fx* 10 (pe/pesection-nrelocs s)) lo hi)) "relocations out of bounds")
+        (t (section-problem secs (fx+ i 1) lo hi))))))
+
+;; First problem in symbols i and up, or "" when each of `wanted` is imported: external (class 2), in no section, and with value 0.
+;; With another value the same record is a common symbol, a definition of that many bytes, which Alien never writes.
+(def- symbol-problem ((syms (vec pe/PeCoffSym)) (i i64) (sections i64) (wanted (list str))) -> str
+  (if (fx>= i (vec-len syms)) (if (null wanted) "" (cat "no import of " (string-join wanted ", ")))
+    (let* ((y (at syms i)) (n (pe/pecoffsym-section-number y)) (name (pe/pecoffsym-name y)) (open (and (fx= n 0) (fx= (pe/pecoffsym-storage-class y) 2))))
+      (cond ((or (fx< n -2) (fx> n sections)) (cat "no section for symbol " name))
+        ((and open (not (fx= (pe/pecoffsym-value y) 0))) (cat "common symbol " name))
+        (t (symbol-problem syms (fx+ i 1) sections (if open (remove-str name wanted nil) wanted)))))))
+
+;; `names` without `name`.
+(def- remove-str ((name str) (names (list str)) (acc (list str))) -> (list str)
+  (cond ((null names) (reverse acc)) ((equal (car names) name) (remove-str name (cdr names) acc)) (t (remove-str name (cdr names) (cons (car names) acc)))))
+
+;; "" for a complete AMD64 object (machine 0x8664) with sections, symbols, the string table at its end and the imports of a Win32
+;; program, else the problem. pe-parse-coff-obj skips auxiliary records and checks the section headers and every name.
+(def- object-problem ((b str)) -> str
+  (let ((r (pe/pe-parse-coff-obj b)))
+    (if (not (res/ok-p r)) (res/err-err r)
+      (let* ((f (res/ok-val r)) (c (pe/pefile-coff f)) (n (pe/pecoffheader-num-sections c)) (syms (pe/pecoffheader-symtab-ptr c))
+             (strs (fx+ syms (fx* 18 (pe/pecoffheader-num-syms c)))) (e (section-problem (pe/pefile-sections f) 0 (fx+ 20 (fx* 40 n)) syms)))
+        (cond ((not (fx= (pe/pecoffheader-machine c) 34404)) "not for AMD64")
+          ((or (fx= n 0) (fx= (pe/pecoffheader-num-syms c) 0)) "no sections or no symbols")
+          ((fx< syms (fx+ 20 (fx* 40 n))) "symbols inside the section headers")
+          ((or (fx> (fx+ strs 4) (len b)) (not (fx= (fx+ strs (rd-u32 b strs)) (len b)))) "the string table does not end the file")
+          ((not (equal e "")) e)
+          (t (symbol-problem (pe/pefile-coff-syms f) 0 n (win32-calls))))))))
+
+;; True for such an object in a file.
+(def- coff-p ((path str)) -> bool (!fs-ro !try) (equal (object-problem (sh/read-file-or path "")) ""))
+
+;; True when one of sections i and up has the code at `rva`. It must be executable (0x20000000) without the flag for uninitialized
+;; data (0x80), and hold `rva` in memory and in the file.
+(def- code-at-p ((secs (vec pe/PeSection)) (i i64) (rva i64)) -> bool
+  (and (fx< i (vec-len secs))
+       (let* ((s (at secs i)) (off (fx- rva (pe/pesection-virtual-address s))))
+         (or (and (fx= (fxand (pe/pesection-characteristics s) 536871040) 536870912) (fx>= off 0) (fx< off (pe/pesection-virtual-size s)) (fx< off (pe/pesection-raw-size s)))
+             (code-at-p secs (fx+ i 1) rva)))))
+
+;; True when the file bytes of sections i and up lie between `lo` and `hi`. Windows maps them whatever the flags say, so only a
+;; section with a raw size of 0 has none.
+(def- sections-in-file-p ((secs (vec pe/PeSection)) (i i64) (lo i64) (hi i64)) -> bool
+  (or (fx>= i (vec-len secs))
+      (let ((s (at secs i))) (and (range-p (pe/pesection-raw-ptr s) (pe/pesection-raw-size s) lo hi) (sections-in-file-p secs (fx+ i 1) lo hi)))))
+
+;; First problem in the bounds of a program of `size` bytes whose section headers end at `secs-end`, or "". SizeOfHeaders covers
+;; those headers and lies in the file and in the image. The entry point and the bytes of every section come after it.
+(def- bounds-problem ((o pe/PeOptHeader) (secs (vec pe/PeSection)) (secs-end i64) (size i64)) -> str
+  (let ((hdrs (pe/peoptheader-size-of-headers o)) (image (pe/peoptheader-size-of-image o)) (entry (pe/peoptheader-entry-rva o)))
+    (cond ((or (fx< hdrs secs-end) (fx> hdrs image) (fx> hdrs size)) "headers out of bounds")
+      ((or (fx< entry hdrs) (fx>= entry image)) "entry point out of bounds")
+      ((not (sections-in-file-p secs 0 hdrs size)) "section data out of bounds")
+      ((not (code-at-p secs 0 entry)) "no code in the file at the entry point")
+      (t ""))))
+
+;; "" for an AMD64 PE32+ console program, not a DLL, that starts in its own code and reserves `stack` bytes, else the problem.
+;; pe-parse needs the 112 bytes of the optional header before its directories, so the reserve, 72 bytes into it, is there. That
+;; header starts 24 bytes after `PE`, and the section headers follow it.
+(def- program-problem ((b str) (stack i64)) -> str
+  (let ((r (pe/pe-parse b)))
+    (if (not (res/ok-p r)) (res/err-err r)
+      (let* ((f (res/ok-val r)) (c (pe/pefile-coff f)) (n (pe/pecoffheader-num-sections c)) (secs-end (fx+ (fx+ (pe/pefile-lfanew f) 24) (fx+ (pe/pecoffheader-opt-hdr-size c) (fx* 40 n)))))
+        (match (pe/pefile-opt f)
+          ((res/None) "no optional header")
+          ((res/Some o)
+           (cond ((not (fx= (pe/pecoffheader-machine c) 34404)) "not for AMD64")
+             ((or (not (pe/peoptheader-is-pe32-plus o)) (fx< (pe/pecoffheader-opt-hdr-size c) 112)) "not PE32+")
+             ((fx= n 0) "no sections")
+             ((not (fx= (fxand (pe/pecoffheader-characteristics c) 8194) 2)) "not a program")
+             ((or (not (fx= (pe/peoptheader-subsystem o) 3)) (fx= (pe/peoptheader-entry-rva o) 0)) "no console program with an entry point")
+             ((not (= (rd-u64 b (fx+ (pe/pefile-lfanew f) 96)) stack)) "another stack reserve")
+             (t (bounds-problem o (pe/pefile-sections f) secs-end (len b))))))))))
+
+;; True for such a program in a file.
+(def- pe-p ((path str) (stack i64)) -> bool (!fs-ro !try) (equal (program-problem (sh/read-file-or path "") stack) ""))
+
+;;; Input files ------------------------------------------------------------------------------------------------
+
+;; Bytes that a string literal cannot spell: a UTF-8 byte order mark, u and i with diaeresis around an n, and no UTF-8 at all.
+(def- raw ((hex str)) -> str (or (s/hex-to-bytes hex) (error "bad hex")))
+(def- bom () -> str (raw "efbbbf"))
+(def- umlauts () -> str (raw "c3bc6ec3af"))
+(def- bad-utf8 () -> str (raw "fffe80"))
+
+;; Source that alien-fmt rewrites, and the result.
+(def- untidy () -> str "(def f (x) (let ((a 1)) (let ((b 2)) (+ a b))))\n")
+(def- tidy () -> str "(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n")
+
+;; Program without mistakes, as alien-fmt writes it.
+(def- ok-src () -> str "(def xa-cli-main () -> i64 42)\n")
+
+;; Source with a string that is no UTF-8.
+(def- utf8-src () -> str (cat "(def xa-cli-main () -> i64 (len \"" (bad-utf8) "\"))\n"))
+
+;; Same text with CRLF line ends.
+(def- crlf ((text str)) -> str (s/replace-all text "\n" "\r\n"))
+
+;; Name and text of each file, equal in both directories. `sub dir` has a space, and one name is not ASCII.
+(def- files () -> (list (pair str str))
+  (let ((bad-type "(def xa-cli-main () -> i64 \"s\")\n") (ok (ok-src)))
+    (list
+      (cons "ok.aln" ok) (cons "ok-crlf.aln" (crlf ok)) (cons "untidy.aln" (untidy)) (cons "untidy-crlf.aln" (crlf (untidy)))
+      (cons "inplace.aln" (untidy)) (cons "inplace-crlf.aln" (crlf (untidy))) (cons "empty.aln" "") (cons "locked.aln" ok)
+      (cons "open.aln" "(def f (x)\n  (+ x 1)\n") (cons "open-crlf.aln" (crlf "(def f (x)\n  (+ x 1)\n")) (cons "close.aln" "(def f () 1))\n")
+      (cons "string.aln" "(def f () \"a") (cons "utf8.aln" (utf8-src)) (cons "bom.aln" (cat (bom) ok))
+      (cons "type.aln" bad-type) (cons "sub dir/type.aln" bad-type) (cons (cat "sub dir/" (umlauts) ".aln") bad-type)
+      (cons "arity.aln" "(def g ((x i64)) -> i64 (fx+ x 1))\n(def xa-cli-main () -> i64 (g 1 2))\n")
+      (cons "effect.aln" "(def xa-cli-main () -> i64 (progn (print \"x\") 1))\n") (cons "unbound.aln" "(def xa-cli-main () -> i64 (nosuch 1))\n")
+      (cons "caps.aln" "(def rd () -> str (read-file \"x\"))\n(def xa-cli-main () -> i64 !io (progn (print (rd)) 0))\n")
+      (cons "match.aln" "(data Choice (Empty) (Numbered (n i64)))\n(def f ((c Choice)) -> i64 (match c (Empty 0)))\n(def xa-cli-main () -> i64 (f (Empty)))\n")
+      (cons "import.aln" "(import absent)\n(def xa-cli-main () -> i64 0)\n") (cons "main.aln" "(def main () -> i64 42)\n") )))
+
+;; Write the files below one directory. `locked.aln` becomes unreadable.
+(def- write-files ((dir str) (fs (list (pair str str)))) -> any (!fs !exec)
+  (if (null fs) (sh/chmod "000" (cat dir "/locked.aln"))
+    (progn (write-file (cat dir "/" (car (car fs))) (cdr (car fs))) (write-files dir (cdr fs)))))
+
+;; Windows spellings of `sub dir/type.aln`. On Linux each is the name of one ordinary file, because none has a `/`. So both
+;; tools get the same argument and read the same text.
+(def- spellings () -> (list str)
+  (list "sub dir\\type.aln" ".\\sub dir\\type.aln" "T:\\work\\sub dir\\type.aln" "\\\\?\\T:\\work\\sub dir\\type.aln"))
+
+;; Give each spelling a file in the Linux directory.
+(def- write-spellings ((dir str) (names (list str))) -> any !fs
+  (if (null names) nil
+    (progn (write-file (cat dir "/" (car names)) "(def xa-cli-main () -> i64 \"s\")\n") (write-spellings dir (cdr names)))))
+
+;; Fill both directories.
+(def- make-inputs ((rig Rig)) -> any (!fs !exec)
+  (let ((work (cat (rig-win rig) "/work")))
+    (sh/mkdir-p (cat (rig-lin rig) "/sub dir"))
+    (sh/mkdir-p (cat work "/sub dir"))
+    (write-files (rig-lin rig) (files))
+    (write-files work (files))
+    (write-spellings (rig-lin rig) (spellings))))
+
+;;; Tools with one source --------------------------------------------------------------------------------------
+
+;; alien-fmt: options, inputs it cannot read, both line ends, and rewriting in place.
+(def- fmt-cases () -> (list Case) !exec
+  (list
+    (text-case "--help" (list "--help") 0 "Usage: alien-fmt") (text-case "no arguments" nil 0 "Usage: alien-fmt")
+    (text-case "--version" (list "--version") 2 "unknown option: --version") (text-case "unknown flag" (list "--bogus-flag" "ok.aln") 2 "unknown option: --bogus-flag")
+    (text-case "missing flag value" (list "--discover-prefix") 2 "--discover-prefix requires an argument")
+    (text-case "invalid flag value" (list "--discover-max" "x" "ok.aln") 2 "invalid --discover-max: x")
+    (text-case "--check without a file" (list "--check") 2 "at least one input file is required")
+    (text-case "-i with --check" (list "-i" "--check" "ok.aln") 2 "mutually exclusive")
+    (text-case "conflicting folds" (list "--fold-macros" "--fold-discovered" "ok.aln") 2 "mutually exclusive")
+    (text-case "missing file" (list "--check" "nope.aln") 1 "cannot read nope.aln: file not found")
+    (text-case "missing directory" (list "nope/x.aln") 1 "cannot read nope/x.aln: file not found")
+    (text-case "empty file name" (list "") 1 "cannot read : file not found") (text-case "wildcard is a plain name" (list "--check" "*.aln") 1 "cannot read *.aln: file not found")
+    (text-case "question mark is a plain name" (list "ok.al?") 1 "file not found") (text-case "- is a file name" (list "-") 1 "cannot read -: file not found")
+    (text-case "-- ends the options" (list "--" "--help") 1 "cannot read --help: file not found")
+    (text-case "directory as input" (list "--check" "sub dir") 1 "cannot read sub dir: is a directory")
+    (text-case "directory with -i" (list "-i" "sub dir") 1 "refusing to format symlink or non-regular file") (text-case "unreadable file" (list "locked.aln") (if (readable-p) 0 1) (if (readable-p) (cat "=" (ok-src)) "=alien-fmt: cannot read locked.aln: File I/O error\n\n"))
+    (text-case "empty file" (list "--check" "empty.aln") 0 "") (text-case "empty file to stdout" (list "empty.aln") 0 "")
+    (text-case "--check, tidy LF" (list "--check" "ok.aln") 0 "") (text-case "--check, tidy CRLF" (list "--check" "ok-crlf.aln") 0 "")
+    (text-case "--check, untidy LF" (list "--check" "untidy.aln") 1 "[DIFF] untidy.aln") (text-case "--check, untidy CRLF" (list "--check" "untidy-crlf.aln") 1 "[DIFF] untidy-crlf.aln")
+    (text-case "--check counts files" (list "--check" "ok.aln" "untidy.aln" "untidy-crlf.aln") 1 "2 file(s) need formatting")
+    (text-case "to stdout, tidy CRLF" (list "ok-crlf.aln") 0 (cat "=" (crlf (ok-src)))) (text-case "to stdout, untidy LF" (list "untidy.aln") 0 (cat "=" (tidy)))
+    (text-case "to stdout, untidy CRLF" (list "untidy-crlf.aln") 0 (cat "=" (tidy))) (text-case "two files to stdout" (list "ok.aln" "untidy.aln") 0 (cat "=" (ok-src) (tidy)))
+    (text-case "open list" (list "--check" "open.aln") 1 "parse error in open.aln: Unclosed") (text-case "open list, CRLF" (list "open-crlf.aln") 1 "parse error in open-crlf.aln: Unclosed")
+    (text-case "open list with -i" (list "-i" "open.aln") 1 "parse error in open.aln") (text-case "extra parenthesis" (list "close.aln") 1 "Unexpected ')'")
+    (text-case "open string" (list "string.aln") 1 "Unterminated string literal") (text-case "malformed UTF-8 is kept" (list "utf8.aln") 0 (cat "=" (utf8-src)))
+    (text-case "byte order mark" (list "bom.aln") 0 (cat "=" (bom) (ok-src))) (text-case "-i, LF" (list "-i" "inplace.aln") 0 "[FMT] inplace.aln (48 -> 56 B)")
+    (text-case "-i, CRLF" (list "-i" "inplace-crlf.aln") 0 "[FMT] inplace-crlf.aln (49 -> 56 B)") (text-case "-i again changes nothing" (list "-i" "inplace.aln" "inplace-crlf.aln") 0 "")))
+
+;; True when permissions do not stop this user, as for root.
+(def- readable-p () -> bool !exec (equal (s/trim (at (sh/exec-cmd (list "id" "-u") "") 1)) "0"))
+
+;; alien-verify: --json diagnostics, and errors that it prints as text even with --json.
+(def- verify-cases () -> (list Case)
+  (append
+    (list
+      (text-case "--help" (list "--help") 0 "Usage: alien-verify") (text-case "unknown flag" (list "--bogus-flag") 1 "unknown argument: --bogus-flag")
+      (text-case "missing flag value" (list "--json" "--file") 1 "--file requires a path") (text-case "missing --file" (list "--json") 1 "missing --file <path>")
+      (text-case "repeated --file" (list "--file" "ok.aln" "--file" "ok.aln") 1 "duplicate --file option")
+      (text-case "conflicting flags" (list "--self-test" "--json") 1 "--self-test cannot be combined")
+      (text-case "missing file" (list "--json" "--file" "nope.aln") 1 "input file not found: nope.aln") (text-case "directory as input" (list "--json" "--file" "sub dir") 1 "input file not found: sub dir")
+      (text-case "missing original" (list "--json" "--equiv-orig" "nope.aln" "--file" "ok.aln") 1 "original file not found: nope.aln")
+      (text-case "type error as text" (list "--file" "type.aln") 1 "alien-verify: error: Return type mismatch") (json-case "--json, LF" (json-args "ok.aln") 0 "{\"ok\":true")
+      (json-case "--json, CRLF" (json-args "ok-crlf.aln") 0 "{\"ok\":true") (json-case "--json, empty file" (json-args "empty.aln") 0 "\"defuns\":0")
+      (json-case "--json, equal files" (list "--json" "--equiv-orig" "ok.aln" "--file" "ok-crlf.aln") 0 "\"stage\":\"verify-native-equiv\"")
+      (json-case "--json, open list" (json-args "open.aln") 1 "\"file\":\"open.aln\",\"error\":\"parse error: Unclosed") (json-case "--json, open list, CRLF" (json-args "open-crlf.aln") 1 "parse error: Unclosed")
+      (json-case "--json, open string" (json-args "string.aln") 1 "Unterminated string literal") (json-case "--json, byte order mark" (json-args "bom.aln") 1 "{\"ok\":false")
+      (json-case "--json, effect error" (json-args "effect.aln") 1 "Purity violation") (json-case "--json, unknown function" (json-args "unbound.aln") 1 "disallowed or unknown op (nosuch")
+      (json-case "--json, path with `/`" (json-args "sub dir/type.aln") 1 "\"file\":\"sub dir/type.aln\",\"error\":\"Return type mismatch")
+      (json-case "--json, path that is not ASCII" (json-args (cat "sub dir/" (umlauts) ".aln")) 1 (cat (umlauts) ".aln\",\"error\":\"Return type mismatch"))
+      (json-case "--json escapes `\\`" (json-args "sub dir\\type.aln") 1 "\"file\":\"sub dir\\\\type.aln\",\"error\":\"Return type mismatch")
+      (text-case "--json, missing file with `\\`" (json-args "nope\\type.aln") 1 "input file not found: nope\\type.aln"))
+    (spelling-cases (spellings))))
+
+;; Arguments that check one file and ask for JSON.
+(def- json-args ((path str)) -> (list str) (list "--json" "--file" path))
+
+;; A type error in one file, named in each Windows way.
+(def- spelling-cases ((names (list str))) -> (list Case)
+  (if (null names) nil
+    (cons (json-case (cat "--json, " (car names)) (json-args (car names)) 1 "\"error\":\"Return type mismatch") (spelling-cases (cdr names)))))
+
+;; alien-render, the tool that writes readable views of a module.
+(def- render-cases () -> (list Case)
+  (list
+    (text-case "--help" (list "--help") 0 "Usage: alien-render") (text-case "no arguments" nil 1 "no arguments given") (text-case "unknown flag" (list "--bogus-flag") 1 "unknown option: --bogus-flag")
+    (text-case "missing flag value" (list "--lang") 1 "missing value for --lang") (text-case "invalid flag value" (list "--lang" "nolang" "--file" "ok.aln") 1 "unsupported --lang: nolang")
+    (text-case "repeated input" (list "--file" "ok.aln" "--file" "ok.aln") 1 "duplicate --file") (text-case "missing file" (list "--file" "nope.aln") 1 "input file not found: nope.aln")
+    (text-case "directory as input" (list "--file" "sub dir") 1 "input file not found: sub dir") (text-case "empty file" (list "--file" "empty.aln") 0 "0 fns")
+    (text-case "open list" (list "--file" "open.aln") 1 "parse error in open.aln") (text-case "extra parenthesis" (list "--file" "close.aln") 1 "unexpected ')'")
+    (text-case "CRLF input" (list "--lang" "ts" "--file" "ok-crlf.aln") 0 "1 fns")))
+
+;; alien-link, which reports usage errors on stdout.
+(def- link-cases () -> (list Case)
+  (let ((need (list "--out" "x" "--compiler" "nope")))
+    (list
+      (text-case "--help" (list "--help") 0 "Usage: alien-link") (text-case "no arguments" nil 1 "are required") (text-case "unknown flag" (list "--bogus-flag") 1 "Unknown argument: --bogus-flag")
+      (text-case "missing flag value" (list "--target") 1 "Missing value for --target") (text-case "invalid flag value" (list "--workers" "65") 1 "Invalid --workers (must be 0..64): 65")
+      (text-case "conflicting flags" (append (list "--strict-types" "--no-typecheck" "--manifest" "ok.aln") need) 1 "--strict-types cannot be combined with --no-typecheck")
+      (text-case "missing compiler" (append (list "--manifest" "ok.aln") need) 1 "Cannot read native compiler: nope")
+      (text-case "missing compiler, --json" (append (list "--json" "--manifest" "ok.aln") need) 1 "Cannot read native compiler: nope"))))
+
+;; alien-air-eval: usage errors exit 2, and a trap is a result with status 1.
+(def- eval-cases () -> (list Case)
+  (list
+    (text-case "--help" (list "--help") 0 "Usage: alien-air-eval") (text-case "no arguments" nil 2 "must specify") (text-case "unknown flag" (list "--bogus-flag") 2 "unknown option: --bogus-flag")
+    (text-case "missing flag value" (list "--file") 2 "missing value for --file") (text-case "invalid flag value" (list "--fuel" "x") 2 "invalid --fuel value: x")
+    (text-case "missing file" (list "--file" "nope.air") 1 "file not found: nope.air") (text-case "directory as input" (list "--file" "sub dir") 1 "not a regular file: sub dir")
+    (text-case "empty file" (list "--file" "empty.aln") 1 "empty AIR source") (text-case "open list" (list "--file" "open-crlf.aln") 1 "(trap parse \"Unclosed")
+    (text-case "expected trap" (list "--eval" "(" "--expect-trap" "parse") 0 "=(trap parse \"Unclosed '(' or '#(' or dangling quote\")\n")))
+
+;; True when `out` is a verdict of alien-verify that agrees with the status `rc` and names the file that --file does. Every field
+;; must be there with its own type.
+(def- verdict-p ((args (list str)) (rc i64) (out str)) -> bool
+  (let* ((r (j/parse out)) (v (cdr r)) (path (car (reverse args))))
+    (and (car r) (mapp v) (equal (get-or v "file" nil) path) (stringp (get-or v "stage" nil)) (has v "ok") (has v "ms")
+         (if (fx= rc 0) (and (j/get-bool v "ok" nil) (not (has v "error")))
+           (and (not (j/get-bool v "ok" t)) (fx> (len (j/get-str v "error" "")) 0))))))
+
+;; Check each case on Linux, then compare Windows with it. `lin` and `exe` start the tool.
+(def- run-cases ((st (list i64)) (rig Rig) (tool str) (lin (list str)) (exe (list str)) (norm (fn (str) str)) (cases (list Case))) -> (list i64) (!io !fs-ro !exec !try)
+  (if (null cases) st
+    (let* ((c (car cases)) (name (cat tool ": " (case-label c))) (a (on-linux rig (append lin (case-args c)) ""))
+           (st1 (check st (cat "Linux " name)
+                  (and (fx= (at a 0) (case-rc c)) (want-p (case-want c) (cat (at a 1) (at a 2)))
+                       (if (case-json c) (and (verdict-p (case-args c) (case-rc c) (at a 1)) (equal (at a 2) "")) (not (s/starts-with (at a 1) "{"))))
+                  (cat (str (at a 0)) " " (at a 1) (at a 2)))))
+      (run-cases
+        (if (not (live-p rig)) st1
+          (let ((b (on-windows rig name (append exe (case-args c)) ""))) (check st1 (cat "Win64 " name) (same-p a b norm) (both a b))))
+        rig tool lin exe norm (cdr cases)))))
+
+;;; Native drivers ---------------------------------------------------------------------------------------------
+
+;; alien: usage errors exit 1 on Linux and 2 on Windows. The Windows driver takes no --json, has one target and refuses a
+;; repeated option, where Linux takes the last one.
+(def- alien-splits () -> (list Split)
+  (let ((obj (list "--file" "ok.aln" "--out-obj" "x.obj")))
+    (list
+      (make-split "no arguments" nil 1 "no arguments given" 2 "alien: no arguments (use --help for usage)\n")
+      (make-split "unknown flag" (list "--bogus-flag") 1 "unknown argument: --bogus-flag" 2 "alien: unsupported option: --bogus-flag\n")
+      (make-split "-o" (list "-o") 1 "unknown argument: -o" 2 "alien: unsupported option: -o\n")
+      (make-split "missing --file value" (list "--file") 1 "missing value for --file" 2 "alien: missing value for --file\n")
+      (make-split "missing --lib-dir value" (list "--lib-dir") 1 "missing value for --lib-dir" 2 "alien: missing value for --lib-dir\n")
+      (make-split "missing --out-obj value" (list "--file" "ok.aln" "--out-obj") 1 "missing value for --out-obj" 2 "alien: missing value for --out-obj\n")
+      (make-split "missing --target value" (list "--target") 1 "missing value for --target" 2 "alien: --target is not accepted: this driver always builds for x86-64-pc-windows-msvc\n")
+      (make-split "invalid --target" (append (list "--target" "bogus") obj) 1 "invalid --target value: bogus" 2 "alien: --target is not accepted: this driver always builds for x86-64-pc-windows-msvc\n")
+      (make-split "invalid --runtime" (append (list "--runtime" "bogus") obj) 1 "invalid --runtime value: bogus" 2 "alien: --runtime accepts only acr, not bogus\n")
+      (make-split "two outputs" (append obj (list "--link-exe" "x.exe")) 1 "mutually exclusive" 2 "alien: duplicate or conflicting option: --link-exe\n")
+      (make-split "repeated output" (append obj (list "--out-obj" "y.obj")) 0 "Built y.obj" 2 "alien: duplicate or conflicting option: --out-obj\n")
+      (make-split "two levels" (append (list "-O1" "-O2") obj) 0 "Built x.obj" 2 "alien: duplicate or conflicting option: -O2\n")
+      (make-split "--json with an unknown flag" (list "--json" "--bogus-flag") 1 "\"error\":\"unknown argument: --bogus-flag\"" 2 "alien: unsupported option: --json\n")
+      (make-split "--json with an open list" (list "--json" "--file" "open.aln" "--out-obj" "x.obj") 1 "\"error\":\"Unclosed" 2 "alien: unsupported option: --json\n")
+      (make-split "--json with a type error" (list "--json" "--file" "type.aln" "--out-obj" "x.obj") 1 "\"kind\":\"type_error\"" 2 "alien: unsupported option: --json\n")
+      (make-split "--json with a missing file" (list "--json" "--file" "nope\\x.aln" "--out-obj" "x.obj") 1 "\"error\":\"input file not found: nope\\\\x.aln\"" 2 "alien: unsupported option: --json\n")
+      (make-split "--error-format json" (list "--error-format" "json" "--file" "sub dir\\type.aln" "--out-obj" "x.obj") 1 "\"file\":\"sub dir\\\\type.aln\"" 2 "alien: unsupported option: --error-format\n")
+      (make-split "missing file" (list "--file" "nope.aln" "--out-obj" "x.obj") 1 "input file not found: nope.aln" 1 "alien: cannot read T:/work/nope.aln: File I/O error\n")
+      (make-split "directory as input" (list "--file" "sub dir" "--out-obj" "x.obj") 1 "input file not found: sub dir" 1 "alien: cannot read T:/work/sub dir: File I/O error\n")
+      (make-split "missing module" (list "--file" "import.aln" "--out-obj" "x.obj") 1 "Module error: module 'absent' not found" 1 "alien: Module error: module 'absent' not found in T:/work or T:/pkg/lib\n")
+      (make-split "missing output directory" (list "--file" "ok.aln" "--out-obj" "nope/x.obj") 1 "failed to create private staging directory" 1 "alien: output directory does not exist: T:/work/nope\n")
+      (make-split "directory as output" (list "--file" "ok.aln" "--out-obj" "sub dir") 1 "--out-obj path is a directory: sub dir" 1 "alien: output is a directory: T:/work/sub dir\n")
+      (make-split "input as output" (list "--file" "ok.aln" "--out-obj" "ok.aln") 1 "aliases a compiler input" 1 "alien: output would overwrite an input or tool of this build: T:/work/ok.aln\n"))))
+
+;; alien-run: the statuses agree, the texts are those of each driver.
+(def- run-splits () -> (list Split)
+  (list
+    (make-split "no arguments" nil 2 "no script given" 2 "alien-run: no arguments (use --help for usage)\n")
+    (make-split "--version" (list "--version") 2 "unknown option: --version" 2 "alien-run: unsupported option: --version\n")
+    (make-split "unknown flag" (list "--bogus-flag" "ok.aln") 2 "unknown option: --bogus-flag" 2 "alien-run: unsupported option: --bogus-flag\n")
+    (make-split "missing --lib-dir value" (list "--lib-dir") 2 "missing value for --lib-dir" 2 "alien-run: missing value for --lib-dir\n")
+    (make-split "-- without a script" (list "--") 2 "missing <script.aln> after --" 2 "alien-run: missing script\n")
+    (make-split "missing script" (list "nope.aln") 1 "script file not found or not a regular file: nope.aln" 1 "alien-run: cannot read T:/work/nope.aln: File I/O error\n")
+    (make-split "directory as script" (list "sub dir") 1 "script file not found or not a regular file: sub dir" 1 "alien-run: cannot read T:/work/sub dir: File I/O error\n")
+    (make-split "missing module" (list "import.aln") 1 "module 'absent' not found" 1 "alien-run: Module error: module 'absent' not found in T:/work or T:/pkg/lib\n")))
+
+;; Text after flag `k`, or "".
+(def- flag-value ((args (list str)) (k str)) -> str
+  (cond ((or (null args) (null (cdr args))) "") ((equal (car args) k) (cadr args)) (t (flag-value (cdr args) k))))
+
+;; True unless alien was asked for JSON and wrote something else: --json gives one object with a typed error, --error-format gives
+;; diagnostics with a typed place in the file that --file names.
+(def- diagnostics-p ((args (list str)) (out str)) -> bool
+  (let* ((r (if (or (member "--json" args) (member "--error-format" args)) (j/parse out) (cons nil nil))) (v (cdr r)))
+    (cond
+      ((member "--json" args) (and (car r) (mapp v) (not (j/get-bool v "ok" t)) (fx> (len (j/get-str v "error" "")) 0) (fx= (j/get-int v "rc" -1) 1)))
+      ((member "--error-format" args)
+       (let* ((ds (if (and (car r) (mapp v)) (get-or v "diagnostics" nil) nil)) (d (if (and (vecp ds) (fx= (vec-len ds) 1)) (at ds 0) nil)))
+         (and (mapp d) (equal (get-or d "file" nil) (flag-value args "--file")) (fx= (j/get-int d "line" -1) 1) (fx= (j/get-int d "col" -1) 6)
+              (fx> (len (j/get-str d "message" "")) 0))))
+      (t (not (s/starts-with out "{"))))))
+
+;; Check the Linux half and then the exact answer of the Windows driver, which writes these errors to stderr alone.
+(def- run-splits-of ((st (list i64)) (rig Rig) (tool str) (cases (list Split))) -> (list i64) (!io !fs-ro !exec !try)
+  (if (null cases) st
+    (let* ((c (car cases)) (name (cat tool ": " (split-label c))) (a (on-linux rig (cons (cat (rig-repo rig) "/build/" tool) (split-args c)) ""))
+           (st1 (check st (cat "Linux " name) (and (fx= (at a 0) (split-rc c)) (want-p (split-want c) (cat (at a 1) (at a 2))) (diagnostics-p (split-args c) (at a 1)))
+                  (cat (str (at a 0)) " " (at a 1) (at a 2)))))
+      (run-splits-of
+        (if (not (live-p rig)) st1
+          (let ((b (on-windows rig name (cons (cat "T:/pkg/bin/" tool ".exe") (split-args c)) "")))
+            (check st1 (cat "Win64 " name) (and (fx= (at b 0) (split-win-rc c)) (equal (at b 1) "") (equal (at b 2) (split-win-err c))) (both a b))))
+        rig tool (cdr cases)))))
+
+;; Arguments that a wrong quoting rule would change. A shell never sees them.
+(def- odd-args () -> (list str)
+  (list "a b" "" "q\"uote" "\"a b\"" "\"" "back\\" "a b\\" "\\\\\"" "C:\\dir name\\" "%PATH%" "$HOME" "'x y'" "^&|<>" "*" "*.aln" "tab\tx" "new\nline" "--help" "--lib-dir" "-O2" "--" "/x" (umlauts)
+        (s/repeat "long " 600)))
+
+;; What the script prints for these arguments: each with its length.
+(def- echoed ((xs (list str)) (acc (list str))) -> str
+  (if (null xs) (bytes-concat (reverse acc)) (echoed (cdr xs) (cons (cat (str (len (car xs))) "[" (car xs) "]\n") acc))))
+
+;; Script results that alien-run must pass on.
+(def- probe-cases () -> (list Case)
+  (list
+    (text-case "exit 0" (list "exit" "0") 0 "=leaving\n") (text-case "exit 1" (list "exit" "1") 1 "=leaving\n") (text-case "exit 42" (list "exit" "42") 42 "=leaving\n") (text-case "exit 255" (list "exit" "255") 255 "=leaving\n")
+    (text-case "no script arguments" nil 99 "") (text-case "uncaught error" (list "throw" "a \"b\" c\\") 1 "before\nLispError: a \"b\" c\\\nBacktrace:")
+    (text-case "uncaught runtime error" (list "index") 1 "LispError: Index out of bounds") (text-case "odd arguments" (cons "echo" (odd-args)) 0 (cat "=" (echoed (odd-args) nil) (str (fx+ (len (odd-args)) 1)) " arguments\n"))))
+
+;; True when cmd.exe printed `status n` and nothing else. A part would not do: `status -1073741819`, a crash, contains `status -1`.
+(def- wide-status-p (r (n str)) -> bool (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) (cat "status " n))))
+
+;; Full 32-bit exit status of alien-run.exe as cmd.exe sees it. Wine passes only the low byte to Linux. cmd.exe would end with the
+;; same status, so `exit 0` keeps its own apart.
+(def- check-wide-status ((st (list i64)) (rig Rig) (n str)) -> (list i64) (!io !fs-ro !exec !try)
+  (let ((r (on-windows rig (cat "status " n) (list "cmd" "/v:on" "/c" (cat "T:\\pkg\\bin\\alien-run.exe probe.aln exit " n " & echo status !errorlevel!& exit 0")) "")))
+    (check st (cat "Win64 alien-run: exit " n " keeps all 32 bits") (wide-status-p r n) (cat (str (at r 0)) " " (at r 1) (at r 2)))))
+
+;; stdin reaches a script through alien-run.exe. On Linux only a compiled program gets it: alien-run gives its script an empty one.
+(def- check-stdin ((st (list i64)) (rig Rig)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((b (on-linux rig (list (cat (rig-repo rig) "/build/alien") "--file" "probe.aln" "--bin" "probe") "")) (a (on-linux rig (list "./probe" "stdin") "one\r\ntwo\n"))
+         (st1 (check st "Linux compiled script: stdin" (and (fx= (at b 0) 0) (fx= (at a 0) 0) (s/contains (at a 1) "in:two\n")) (cat (at b 2) (at a 1) (at a 2)))))
+    (if (not (live-p rig)) st1
+      (let ((w (on-windows rig "stdin" (list "T:/pkg/bin/alien-run.exe" "probe.aln" "stdin") "one\r\ntwo\n"))) (check st1 "Win64 alien-run: stdin" (same-p a w no-times) (both a w))))))
+
+;; Help and version of the drivers. Linux prints the package version only from an installed tree, so it gets one.
+(def- check-info ((st (list i64)) (rig Rig)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((lin (rig-lin rig)) (tree (cat lin "/pkg")) (_d (list (sh/mkdir-p (cat tree "/bin")) (write-file (cat tree "/VERSION") "v1.2.3-rc.4\n")))
+         (e (copy-file (cat (rig-repo rig) "/build/alien") (cat tree "/bin/alien"))) (v (on-linux rig (list (cat tree "/bin/alien") "--version") ""))
+         (st1 (check st "Linux alien: --version" (and (equal e "") (fx= (at v 0) 0) (equal (at v 1) "alien v1.2.3-rc.4\n")) (cat e "\n" (at v 2)))))
+    (if (not (live-p rig)) st1
+      (let ((w (on-windows rig "alien --version" (list "T:/pkg/bin/alien.exe" "--version") "")) (h (on-windows rig "alien --help" (list "T:/pkg/bin/alien.exe" "--help") ""))
+            (r (on-windows rig "alien-run --help" (list "T:/pkg/bin/alien-run.exe" "--help") "")))
+        (check (check (check st1 "Win64 alien: --version" (same-p v w no-times) (both v w))
+                 "Win64 alien: --help" (and (fx= (at h 0) 0) (s/starts-with (at h 1) "Usage: alien --file") (equal (at h 2) "")) (cat (at h 1) (at h 2)))
+          "Win64 alien-run: --help" (and (fx= (at r 0) 0) (s/starts-with (at r 1) "Usage: alien-run ") (equal (at r 2) "")) (cat (at r 1) (at r 2)))))))
+
+;; All checks of the two drivers with the stand-in compiler.
+(def- check-drivers ((st (list i64)) (rig Rig)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((probe (cat (rig-repo rig) "/" (probe-path))) (es (errors-of (list (copy-file probe (cat (rig-lin rig) "/probe.aln")) (copy-file probe (cat (rig-win rig) "/work/probe.aln"))) nil))
+         (st0 (check st "both directories have the probe script" (null es) (string-join es "\n"))) (st1 (run-splits-of (check-info st0 rig) rig "alien" (alien-splits))) (st2 (run-splits-of st1 rig "alien-run" (run-splits)))
+         (st3 (run-cases st2 rig "alien-run" (list (cat (rig-repo rig) "/build/alien-run") "probe.aln") (list "T:/pkg/bin/alien-run.exe" "probe.aln") no-times (probe-cases)))
+         (st4 (run-cases st3 rig "alien-run --" (list (cat (rig-repo rig) "/build/alien-run") "--" "probe.aln") (list "T:/pkg/bin/alien-run.exe" "--" "probe.aln") no-times (list (text-case "exit 42" (list "exit" "42") 42 "=leaving\n"))))
+         (st5 (check-stdin st4 rig)))
+    (if (not (live-p rig)) st5 (check-wide-status (check-wide-status st5 rig "300") rig "-1"))))
+
+;; Script behind the alien-run checks.
+(def- probe-path () -> str "tests/multi_target/fixtures/win64_cli_probe.aln")
+
+;;; Native compiler --------------------------------------------------------------------------------------------
+
+;; Sources and the error that the compiler reports, or "" when it writes an object.
+(def- compile-inputs () -> (list (pair str str))
+  (list (cons "ok.aln" "") (cons "ok-crlf.aln" "") (cons "empty.aln" "") (cons "main.aln" "") (cons "utf8.aln" "") (cons "probe.aln" "")
+        (cons "open.aln" "LispError: Unclosed '('") (cons "open-crlf.aln" "LispError: Unclosed '('") (cons "close.aln" "LispError: Unexpected ')'") (cons "string.aln" "LispError: Unterminated string literal")
+        (cons "bom.aln" (cat "LispError: Unbound variable: " (bom))) (cons "type.aln" "LispError: Type error in xa-cli-main: return expected i64, got str") (cons "sub dir/type.aln" "LispError: Type error in xa-cli-main")
+        (cons "arity.aln" "LispError: Arity mismatch: g expects 1 argument, got 2") (cons "effect.aln" "LispError: Capability error in xa-cli-main: requires !io") (cons "caps.aln" "LispError: Capability error in rd: requires !fs-ro")
+        (cons "unbound.aln" "LispError: Unbound variable: nosuch") (cons "match.aln" "LispError: Non-exhaustive match on choice: missing variant numbered")))
+
+;; Exact stdout of a compile that wrote `obj` under the name `shown`. `--call` on Linux prints the result of the call, and the
+;; Windows compiler, which has no other entry, prints nothing. alien reports the size, and alien.exe also the full path.
+(def- compiled-text ((what str) (obj str) (shown str)) -> str !fs-ro
+  (if (equal what "alien-compiler") (if (equal shown "out.obj") "0\n" "")
+    (cat "Built " shown " (" (str (sh/file-size obj)) " B, target=x86-64-pc-windows-msvc)\n")))
+
+;; One compile on Linux with its expected status, streams and object, then the same from the native compiler when it is `ready`.
+(def- check-compile ((st (list i64)) (rig Rig) (ready bool) (what str) (file str) (want str) (lin (list str)) (exe (list str))) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((lo (cat (rig-lin rig) "/out.obj")) (wo (cat (rig-win rig) "/work/out.obj")) (_r (sh/exec-cmd (list "rm" "-f" "--" lo wo) "")) (good (equal want ""))
+         (a (on-linux rig lin "")) (name (cat what ": " file))
+         (st1 (check st (cat "Linux " name)
+                (if good (and (fx= (at a 0) 0) (equal (at a 2) "") (coff-p lo) (equal (no-build-time (at a 1)) (compiled-text what lo "out.obj")))
+                  (and (fx= (at a 0) 1) (equal (at a 1) "") (s/starts-with (at a 2) want) (null (sys-lstat lo))))
+                (cat (str (at a 0)) " " (at a 1) (at a 2)))))
+    (if (not ready) st1
+      (let ((b (on-windows rig name exe "")))
+        (check st1 (cat "Win64 " name)
+          (and (fx= (at b 0) (at a 0)) (equal (at b 1) (if good (compiled-text what wo "T:/work/out.obj") "")) (equal (no-frames (at a 2)) (no-frames (at b 2)))
+               (if good (and (coff-p wo) (sh/files-equal-p lo wo)) (null (sys-lstat wo))))
+          (both a b))))))
+
+;; Compile every input through the compiler itself, through alien and, when it is wrong, through alien-run.
+(def- check-compiles ((st (list i64)) (rig Rig) (ready bool) (inputs (list (pair str str)))) -> (list i64) (!io !fs-ro !exec !try)
+  (if (null inputs) st
+    (let* ((f (car (car inputs))) (want (cdr (car inputs))) (bin (cat (rig-repo rig) "/build/")) (io (list "--file" f "--out-obj" "out.obj"))
+           (raw (append (list "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-pc-windows-msvc" "-O1") io))
+           (st1 (check-compile st rig ready "alien-compiler" f want (cons (cat bin "alien-compiler") raw) (cons "T:/real/bin/alien-compiler.exe" raw)))
+           (st2 (check-compile st1 rig ready "alien" f want (append (list (cat bin "alien") "--target" "win64") io) (cons "T:/real/bin/alien.exe" io))))
+      (check-compiles
+        (if (equal want "") st2 (check-compile st2 rig ready "alien-run" f want (list (cat bin "alien-run") f) (list "T:/real/bin/alien-run.exe" f)))
+        rig ready (cdr inputs)))))
+
+;; Put a native compiler into its own installed tree. It comes from ALIEN_WINDOWS_HOST, or is built here when asked for.
+;; Returns "" or the error.
+(def- install-compiler ((rig Rig) (tree str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((real (cat (rig-win rig) "/real")) (exe (cat real "/bin/alien-compiler.exe")) (given (cat tree "/bin/alien-compiler.exe")) (ok (sh/copy-tree (cat (rig-win rig) "/pkg") real)))
+    (cond
+      ((not ok) "cannot copy the installed tree")
+      ((equal tree "") (build-compiler rig exe))
+      ((not (and (sh/file-p given) (sh/cp-file given exe))) (cat "no compiler at " given))
+      ((not (pe-p exe (compiler-stack))) (cat "not an AMD64 program with a stack of " (str (compiler-stack)) " bytes: " given))
+      (t ""))))
+
+;; Checks of the compiler. Linux always runs them. `rig` has no Windows programs when the drivers did not build.
+(def- check-compiler ((st (list i64)) (rig Rig)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((name "Win64 native compiler") (tree (env-or "ALIEN_WINDOWS_HOST" "")) (need (rig-need rig)))
+    (cond
+      ((not (live-p rig)) (check-compiles (missing st (need-wine need) name "a working Wine with a linker") rig nil (compile-inputs)))
+      ((and (equal tree "") (not (need-build need)))
+       (check-compiles (missing st (need-compiler need) name "ALIEN_WINDOWS_HOST (make windows-host, or --build-compiler)") rig nil (compile-inputs)))
+      (t
+       (let ((why (install-compiler rig tree))) (check-compiles (check st (cat name " is ready") (equal why "") why) rig (equal why "") (compile-inputs)))))))
+
+;;; Build ------------------------------------------------------------------------------------------------------
+
+;; Stack reserves, as tools/scripts/prepare_windows_host.aln sets them. The compiler recurses over the source and needs more.
+(def- tool-stack () -> i64 16777216)
+(def- compiler-stack () -> i64 268435456)
+
+;; True for LLVM's generic linker driver, `lld` or `lld-N`, which must be told to act as link.exe. `lld-link` does so by its name.
+(def- generic-lld-p ((path str)) -> bool
+  (let ((b (sh/basename path))) (or (equal b "lld") (and (s/starts-with b "lld-") (not (null (s/parse-pos-int (sub b 4 (len b)))))))))
+
+;; Link one object with a stack reserve and check what was written. Returns "" or the error.
+(def- link ((rig Rig) (obj str) (exe str) (stack i64)) -> str (!fs-ro !exec !try)
+  (let* ((l (rig-link rig)) (reserve (cat "/stack:" (str stack)))
+         (r (sh/exec-cmd (limited rig "300"
+              (if (null (cdr l)) (list (car l) obj exe reserve)
+                (append (cons (car l) (if (generic-lld-p (car l)) (list "-flavor" "link") nil))
+                        (list "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib" reserve (cat "/libpath:" (cadr l)) (cat "/out:" exe) obj "kernel32.lib" "ws2_32.lib" "bcrypt.lib")))) "")))
+    (cond
+      ((not (and (fx= (at r 0) 0) (sh/file-p exe))) (cat "cannot link " obj ": " (at r 1) (at r 2)))
+      (t (let ((e (program-problem (sh/read-file-or exe "") stack))) (if (equal e "") "" (cat "bad program with a stack of " (str stack) " bytes: " exe ": " e)))))))
+
+;; Compile `src` to a Windows object. Returns "" or the error.
+(def- compile ((rig Rig) (src str) (obj str)) -> str (!fs-ro !exec !try)
+  (let ((r (sh/exec-cmd (limited rig "300" (list (cat (rig-repo rig) "/build/alien-compiler") "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-pc-windows-msvc" "-O1" "--file" src "--out-obj" obj)) "")))
+    (cond
+      ((not (fx= (at r 0) 0)) (cat "cannot compile " src ": " (at r 1) (at r 2)))
+      (t (let ((e (object-problem (sh/read-file-or obj "")))) (if (equal e "") "" (cat "bad object " obj ": " e)))))))
+
+;; Compile, and with Wine also link to `exe`. Returns "" or the error.
+(def- program ((rig Rig) (src str) (exe str)) -> str (!fs-ro !exec !try)
+  (let* ((obj (cat (rig-tmp rig) "/" (sh/basename exe) ".obj")) (e (compile rig src obj)))
+    (if (or (not (equal e "")) (not (live-p rig))) e (link rig obj exe (tool-stack)))))
+
+;; Those of `tools` without an AMD64 object in `dir`.
+(def- bad-objects ((dir str) (tools (list str)) (acc (list str))) -> (list str) (!fs-ro !try)
+  (if (null tools) (reverse acc) (bad-objects dir (cdr tools) (if (coff-p (cat dir (car tools) ".obj")) acc (cons (car tools) acc)))))
+
+;; Adapt and compile tools of the package with its own script, from the checkout and with every check of that script. A changed
+;; optimizer pass that xa_windows_builder.aln watches therefore fails here too, until it was reviewed. Returns "" or the error.
+(def- host-objects ((rig Rig) (tools (list str)) (secs str) (out str)) -> str (!fs-ro !exec !try)
+  (let* ((repo (rig-repo rig)) (names (string-join tools ","))
+         (r (sh/exec-in-dir repo nil
+              (limited rig secs (list (cat repo "/build/alien-run") "--lib-dir" (cat repo "/lib") (cat repo "/tools/scripts/prepare_windows_host.aln") "--"
+                                  "--compiler" (cat repo "/build/alien-compiler") "--tools" names "--out" out)) ""))
+         (bad (if (fx= (at r 0) 0) (bad-objects (cat out "/obj/") tools nil) nil)))
+    (cond
+      ((not (fx= (at r 0) 0)) (cat "cannot build " names ": " (at r 1) (at r 2)))
+      ((pairp bad) (cat "not AMD64 objects: " (string-join bad ", ")))
+      (t ""))))
+
+;; Build the native compiler itself, which takes minutes and several GiB.
+(def- build-compiler ((rig Rig) (exe str)) -> str (!fs-ro !exec !try)
+  (let* ((out (cat (rig-tmp rig) "/compiler")) (e (host-objects rig (list "alien-compiler") "3000" out)))
+    (if (equal e "") (link rig (cat out "/obj/alien-compiler.obj") exe (compiler-stack)) e)))
+
+;; Those results that are errors.
+(def- errors-of ((es (list str)) (acc (list str))) -> (list str)
+  (if (null es) (reverse acc) (errors-of (cdr es) (if (equal (car es) "") acc (cons (car es) acc)))))
+
+;; Link the driver tools into an installed tree, with the stand-in as compiler and as linker. The stand-in needs the Win32 layer.
+(def- install ((rig Rig)) -> str (!fs !fs-ro !exec !try)
+  (let* ((win (rig-win rig)) (obj (cat (rig-tmp rig) "/host/obj/")) (bin (cat win "/pkg/bin/")) (_d (list (sh/mkdir-p bin) (sh/mkdir-p (cat win "/pkg/lib")) (write-file (cat win "/pkg/VERSION") "v1.2.3-rc.4\n")))
+         (stub (cat (rig-tmp rig) "/stub.aln")) (repo (rig-repo rig))
+         (_s (write-file stub (cat (read-file (cat repo "/tools/cli/xa_windows_host.aln")) "\n" (read-file (cat repo "/tests/multi_target/fixtures/win64_host_stub.aln")))))
+         (es (list (link rig (cat obj "alien.obj") (cat bin "alien.exe") (tool-stack)) (link rig (cat obj "alien-run.obj") (cat bin "alien-run.exe") (tool-stack)) (link rig (cat obj "alien-fmt.obj") (cat bin "alien-fmt.exe") (tool-stack))
+                   (program rig stub (cat win "/link.exe")) (program rig (cat repo "/" (probe-path)) (cat win "/probe.exe")))))
+    (string-join (append (errors-of es nil)
+                   (errors-of (list (copy-file (cat win "/link.exe") (cat bin "alien-compiler.exe")) (copy-file (cat (rig-tmp rig) "/probe.exe.obj") (cat win "/probe.obj"))) nil)) "\n")))
+
+;; Build one tool from its assembled source in build/ and run its cases.
+(def- check-tool ((st (list i64)) (rig Rig) (tool str) (src str) (cases (list Case))) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((exe (cat (rig-win rig) "/" tool ".exe")) (e (program rig (cat (rig-repo rig) "/build/" src) exe)) (st1 (check st (cat "Win64 " tool " builds") (equal e "") e)))
+    (run-cases st1 (if (equal e "") rig (linux-only rig)) tool (list (cat (rig-repo rig) "/build/" tool)) (list (cat "T:/" tool ".exe")) no-times cases)))
+
+;; Text of a file that alien-fmt rewrote in place, on both hosts. Every other input must be unchanged and equal.
+(def- check-files ((st (list i64)) (rig Rig) (fs (list (pair str str))) (bad (list str))) -> (list i64) (!io !fs-ro !exec !try)
+  (if (null fs) (check st "inputs are unchanged, and rewritten files have LF line ends" (null bad) (string-join bad "\n"))
+    (let* ((n (car (car fs))) (want (if (s/starts-with n "inplace") (tidy) (cdr (car fs)))) (w (cat (rig-win rig) "/work/" n)))
+      (check-files st rig (cdr fs)
+        (if (or (equal n "locked.aln") (and (equal (sh/read-file-or (cat (rig-lin rig) "/" n) "?") want) (or (not (live-p rig)) (equal (sh/read-file-or w "?") want)))) bad (cons n bad))))))
+
+;; Create the Wine prefix with `win` as drive T:, which takes longer than any other start. Returns "" or the error.
+(def- boot ((rig Rig)) -> str (!io !fs-ro !exec !try)
+  (let* ((pfx (prefix-of rig)) (_m (sh/exec-cmd (list "mkdir" "-p" "--" pfx) "")) (r (windows-try rig "boot" "180" (list "cmd" "/c" "exit 0") "" 2))
+         (l (sh/exec-cmd (list "ln" "-s" "--" (rig-win rig) (cat pfx "/dosdevices/t:")) "")))
+    (if (and (fx= (at r 0) 0) (fx= (at l 0) 0)) "" (cat "Wine does not start: " (at r 1) (at r 2) (at l 2)))))
+
+;; A result of the kind that Wine leaves when it crashes at a start, with one difference each time.
+(def- crash ((rc i64) (out str) (at1 str) (at2 str) (more str)) -> (tuple i64 str str)
+  (vec rc out (cat "wine: Unhandled page fault on execute access to 00007FF" at1 " at address 00007FF" at2 " (thread 0158), starting debugger...\n" more)))
+
+;; `b` with the bytes `new` at `at`.
+(def- patch ((b str) (at i64) (new str)) -> str (cat (sub b 0 at) new (sub b (fx+ at (len new)) (len b))))
+
+;; Smallest object that object-problem accepts: one section with 4 bytes at 60, symbols from 64 on, the second with an auxiliary
+;; record that would be a common symbol if it were not skipped, and the string table with the names at 154.
+(def- tiny-object () -> str
+  (let ((import (cat (zero-bytes 8) (bytes-byte 2) (bytes-byte 0))))
+    (cat (enc-u16 34404) (enc-u16 1) (zero-bytes 4) (bytes-u32 64) (bytes-u32 5) (zero-bytes 4)
+         ".text" (zero-bytes 11) (bytes-u32 4) (bytes-u32 60) (zero-bytes 12) (bytes-u32 1610612768) "code"
+         (zero-bytes 4) (bytes-u32 4) import ".text" (zero-bytes 7) (enc-u16 1) (enc-u16 0) (bytes-byte 3) (bytes-byte 1)
+         "aux" (zero-bytes 5) (bytes-u32 32) (zero-bytes 4) (bytes-byte 2) (bytes-byte 9)
+         (zero-bytes 4) (bytes-u32 17) import (zero-bytes 4) (bytes-u32 27) import (bytes-u32 39) "VirtualAlloc" (zero-bytes 1) "WriteFile" (zero-bytes 1) "ExitProcess" (zero-bytes 1))))
+
+;; Labels of those damaged copies that `problem` accepts.
+(def- accepted ((problem (fn (str) str)) (copies (list (pair str str))) (acc (list str))) -> (list str)
+  (if (null copies) (reverse acc) (accepted problem (cdr copies) (if (equal (funcall problem (cdr (car copies))) "") (cons (car (car copies)) acc) acc))))
+
+;; Copies of an object, each with one fault. `sym` is the offset of its import of ExitProcess.
+(def- bad-object-copies ((b str) (sym i64)) -> (list (pair str str))
+  (list (cons "i386" (patch b 0 (enc-u16 332))) (cons "no sections" (patch b 2 (enc-u16 0))) (cons "section headers past the end" (patch b 2 (enc-u16 65535)))
+        (cons "optional header" (patch b 16 (enc-u16 112))) (cons "no symbols" (patch b 12 (bytes-u32 0))) (cons "symbols past the end" (patch b 12 (bytes-u32 16777216)))
+        (cons "symbols in the headers" (patch b 8 (bytes-u32 20))) (cons "truncated string table" (sub b 0 (fx- (len b) 1))) (cons "bytes after the string table" (cat b "x"))
+        (cons "section past the end" (patch b 40 (bytes-u32 (len b)))) (cons "relocations past the end" (patch b 44 (cat (bytes-u32 (len b)) (bytes-u32 0) (enc-u16 1))))
+        (cons "code without bytes" (patch b 56 (bytes-u32 1610612896))) (cons "auxiliary records past the end" (patch b (fx+ sym 17) (bytes-byte 255)))
+        (cons "name past the string table" (patch b (fx+ sym 4) (bytes-u32 (len b)))) (cons "common symbol of 32 bytes" (patch b (fx+ sym 8) (bytes-u32 32)))
+        (cons "import in a section" (patch b (fx+ sym 12) (enc-u16 1))) (cons "section number past the last" (patch b (fx+ sym 12) (enc-u16 2)))
+        (cons "import with internal linkage" (patch b (fx+ sym 16) (bytes-byte 3)))))
+
+;; Smallest program with two sections that program-problem accepts: `PE` at 64, a full optional header without directories at 88, the
+;; headers of .text at 200 and of .data at 240, and 8 more bytes up to SizeOfHeaders, 288. There .data has 4 bytes, and from 292 to
+;; the end is the code, which returns 42. The program starts at the first byte of .text, at 4096. .data is at 8192.
+(def- tiny-program () -> str
+  (cat "MZ" (zero-bytes 58) (bytes-u32 64) "PE" (zero-bytes 2) (enc-u16 34404) (enc-u16 2) (zero-bytes 12) (enc-u16 112) (enc-u16 2)
+       (enc-u16 523) (zero-bytes 14) (bytes-u32 4096) (zero-bytes 36) (bytes-u32 12288) (bytes-u32 288) (zero-bytes 4) (enc-u16 3) (zero-bytes 2) (bytes-u32 (tool-stack)) (zero-bytes 36)
+       ".text" (zero-bytes 3) (bytes-u32 6) (bytes-u32 4096) (bytes-u32 6) (bytes-u32 292) (zero-bytes 12) (bytes-u32 1610612768)
+       ".data" (zero-bytes 3) (bytes-u32 4) (bytes-u32 8192) (bytes-u32 4) (bytes-u32 288) (zero-bytes 12) (bytes-u32 3221225536) (zero-bytes 8) "data" (raw "b82a000000c3")))
+
+;; Copies of a program, each with one fault.
+(def- bad-program-copies ((b str)) -> (list (pair str str))
+  (list (cons "no PE signature" (patch b 64 "NE")) (cons "header past the end" (patch b 60 (bytes-u32 (len b)))) (cons "i386" (patch b 68 (enc-u16 332))) (cons "no sections" (patch b 70 (enc-u16 0)))
+        (cons "no optional header" (patch b 84 (enc-u16 0))) (cons "short optional header" (patch b 84 (enc-u16 111))) (cons "file ends in the optional header" (sub b 0 160))
+        (cons "DLL" (patch b 86 (enc-u16 8194))) (cons "PE32" (patch b 88 (enc-u16 267))) (cons "no entry point" (patch b 104 (bytes-u32 0))) (cons "window program" (patch b 156 (enc-u16 2)))
+        (cons "stack of 1 MiB" (patch b 160 (bytes-u32 1048576))) (cons "stack above 4 GiB" (patch b 164 (bytes-u32 1)))
+        (cons "unmapped-entry" (patch b 104 (bytes-u32 3735928559))) (cons "non-executable-entry" (patch b 236 (bytes-u32 1073741888))) (cons "entry before the code" (patch b 104 (bytes-u32 4095)))
+        (cons "entry after the code" (patch b 104 (bytes-u32 4102))) (cons "entry past the virtual size" (patch (patch b 104 (bytes-u32 4101)) 208 (bytes-u32 5)))
+        (cons "entry past the bytes in the file" (patch (patch b 104 (bytes-u32 4101)) 216 (bytes-u32 5))) (cons "code without bytes" (patch b 236 (bytes-u32 1610612896)))
+        (cons "code past the end" (patch b 220 (bytes-u32 293))) (cons "code at offset 0" (patch b 220 (bytes-u32 0))) (cons "truncated code" (sub b 0 (fx- (len b) 1)))))
+
+;; Copies of a program, each with one bound of its headers, its entry point or its sections off by one or missing.
+(def- unbounded-program-copies ((b str)) -> (list (pair str str))
+  (list (cons "no SizeOfHeaders" (patch b 148 (bytes-u32 0))) (cons "SizeOfHeaders inside the section headers" (patch b 148 (bytes-u32 279)))
+        (cons "SizeOfHeaders past the end" (patch b 148 (bytes-u32 (fx+ (len b) 1)))) (cons "SizeOfHeaders above SizeOfImage" (patch b 144 (bytes-u32 287)))
+        (cons "no SizeOfImage" (patch b 144 (bytes-u32 0))) (cons "entry at SizeOfImage" (patch b 144 (bytes-u32 4096)))
+        (cons "entry in the headers" (patch (patch b 104 (bytes-u32 287)) 212 (bytes-u32 287))) (cons "code in the headers" (patch b 220 (bytes-u32 287)))
+        (cons "data in the headers" (patch b 260 (bytes-u32 287))) (cons "data at offset 0" (patch b 260 (bytes-u32 0))) (cons "data past the end" (patch b 260 (bytes-u32 295)))
+        (cons "uninitialized data at offset 0" (patch (patch b 260 (bytes-u32 0)) 276 (bytes-u32 3221225600)))))
+
+;; Copies of a program that are just inside those bounds.
+(def- good-program-copies ((b str)) -> (list (pair str str))
+  (list (cons "SizeOfHeaders at the end of the section headers" (patch b 148 (bytes-u32 280))) (cons "entry just below SizeOfImage" (patch b 144 (bytes-u32 4097)))
+        (cons "entry at SizeOfHeaders" (patch (patch b 104 (bytes-u32 288)) 212 (bytes-u32 288))) (cons "data without bytes" (patch b 256 (zero-bytes 8)))))
+
+;; True when `problem` accepts `b` and reports each of `copies`. Prints what is wrong.
+(def- audit-p ((problem (fn (str) str)) (b str) (copies (list (pair str str)))) -> bool !io
+  (let ((e (funcall problem b)) (bad (accepted problem copies nil)))
+    (or (and (equal e "") (null bad)) (progn (print (cat "    " (if (equal e "") (cat "accepted: " (string-join bad ", ")) (cat "refused: " e)))) nil))))
+
+;; True when each row of (flag ALIEN_NO_SKIP CI expected) agrees with fatal-skips-p.
+(def- policy-p ((rows (list any))) -> bool
+  (or (null rows) (let ((r (car rows))) (and (eq (fatal-skips-p (nth 0 r) (nth 1 r) (nth 2 r)) (nth 3 r)) (policy-p (cdr rows))))))
+
+;; True when clean-up runs -k and then -w of a stand-in for the server, which exits with `k` and with `w`, and removes the private
+;; directory if `gone`, and else keeps it and names the prefix.
+(def- clean-up-case-p ((rig0 Rig) (name str) (k str) (w str) (gone bool)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((dir (cat (rig-tmp rig0) "/clean-up-" name)) (server (cat dir "-server")) (rig (make-rig (rig-repo rig0) dir dir dir "wine" server nil (rig-need rig0) (rig-timeout rig0))))
+    (write-file server (cat "#!/bin/sh\necho \"$1\" >>\"$0.log\"\n[ \"$1\" = -k ] && exit " k "\nexit " w "\n"))
+    (and (sh/mkdir-p (prefix-of rig)) (sh/chmod "700" server)
+         (let ((e (clean-up rig)))
+           (and (equal (sh/read-file-or (cat server ".log") "") "-k\n-w\n")
+                (if gone (and (equal e "") (not (sh/exists-p dir))) (and (s/contains e (cat "kept the Wine prefix " (prefix-of rig))) (sh/dir-p (prefix-of rig)))))))))
+
+;; True when a `timeout` that reports success without running its command, or that fakes exit 37 without echoing the probe token,
+;; is refused although it is safe and first on PATH, and a shell with that PATH still runs the one of `rig`.
+(def- timeout-case-p ((rig Rig)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((dir (cat (rig-tmp rig) "/mock")) (mock (cat dir "/timeout")) (dir2 (cat (rig-tmp rig) "/mock37")) (mock37 (cat dir2 "/timeout"))
+         (path (cat dir ":" dir2 ":" (env-or "PATH" ""))))
+    (and (sh/mkdir-p dir) (sh/chmod "700" dir) (progn (write-file mock "#!/bin/sh\nexit 0\n") t) (sh/chmod "700" mock)
+         (sh/mkdir-p dir2) (sh/chmod "700" dir2) (progn (write-file mock37 "#!/bin/sh\ncase \"$*\" in *37*) exit 37 ;; esac\nexit 0\n") t) (sh/chmod "700" mock37)
+         (equal (on-path (list dir) "timeout") mock) (equal (find-timeout (list dir)) "")
+         (equal (on-path (list dir2) "timeout") mock37) (equal (find-timeout (list dir2)) "")
+         (equal (find-timeout (timeout-dirs path)) (rig-timeout rig))
+         (fx= (at (sh/exec-in-dir dir (list (cons "PATH" path)) (append (list "/bin/sh" "-c" "exec \"$@\"" "_") (limited rig "60" (list "/bin/sh" "-c" "exit 37"))) "") 0) 37))))
+
+;; Make the program `dir`/server with these modes of the directory and of the file.
+(def- put-server ((dir str) (dir-mode str) (mode str)) -> bool (!fs !exec)
+  (let ((f (cat dir "/server"))) (and (sh/mkdir-p dir) (progn (write-file f "#!/bin/sh\n") t) (sh/chmod mode f) (sh/chmod dir-mode dir))))
+
+;; True when on-path skips every unusable entry before the first good one, and finds nothing without a good one. Their parent gets
+;; its mode here, not from sh/mkdir-p and the umask: below a directory that a shared group can write to, no program is safe.
+(def- on-path-case-p ((rig Rig)) -> bool (!fs !fs-ro !exec)
+  (let* ((dir (cat (rig-tmp rig) "/path")) (good (cat dir "/good")) (next (cat dir "/next"))
+         (bad (list "" "." "path/good" (cat good "/../good") (cat good "/../next/.") (cat dir "/none") (cat dir "/plain") (cat dir "/open-file") (cat dir "/open-dir"))))
+    (and (sh/mkdir-p dir) (sh/chmod "700" dir) (put-server good "700" "700") (put-server next "700" "700") (put-server (cat dir "/plain") "700" "600") (put-server (cat dir "/open-file") "700" "777") (put-server (cat dir "/open-dir") "777" "700")
+         (equal (on-path bad "server") "") (equal (on-path (append bad (list good next)) "server") (cat good "/server")) (equal (on-path (list next good) "server") (cat next "/server")))))
+
+;; True when a library directory is accepted with all three libraries, and refused when one is missing or cannot be read. Mode 0001
+;; permits something, but not reading. Root can read the file anyway.
+(def- lib-dir-case-p ((rig Rig)) -> bool (!fs !fs-ro !exec)
+  (let* ((dir (cat (rig-tmp rig) "/libs")) (lib (cat dir "/ws2_32.lib")))
+    (and (sh/mkdir-p dir) (progn (write-file (cat dir "/kernel32.lib") "") (write-file (cat dir "/bcrypt.lib") "") t) (equal (lib-dir dir) "")
+         (progn (write-file lib "") t) (equal (lib-dir dir) dir) (sh/chmod "0001" lib) (equal (lib-dir dir) (if (readable-p) dir "")))))
+
+;; The rules that forgive, skip or accept something must refuse everything close to it.
+(def- check-rules ((st (list i64)) (rig Rig)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((a "6DC4A4000") (b "6DC4A4008")
+         (st1 (check st "only a silent crash of Wine at a start is run again"
+                (and (start-crash-p (crash 5 "" a a "")) (not (start-crash-p (crash 5 "" a b ""))) (not (start-crash-p (crash 5 "x" a a ""))) (not (start-crash-p (crash 1 "" a a "")))
+                     (not (start-crash-p (crash 5 "" a a "more\n"))) (not (start-crash-p (vec 5 "" ""))) (not (start-crash-p (vec 5 "" (cat "first\n" (at (crash 5 "" a a "") 2))))))
+                "start-crash-p"))
+         (st2 (check st1 "a status is compared as a whole"
+                (and (wide-status-p (vec 0 "status -1\r\n" "") "-1") (not (wide-status-p (vec 0 "status -1073741819\r\n" "") "-1")) (not (wide-status-p (vec 0 "status 3001\r\n" "") "300"))
+                     (not (wide-status-p (vec 1 "status -1\r\n" "") "-1")))
+                "wide-status-p"))
+         (st3 (check st2 "only CI=true keeps skips under ALIEN_NO_SKIP=1, and never against a flag"
+                (policy-p (list (list nil "" "" nil) (list nil "0" "" nil) (list nil "" "true" nil) (list nil "1" "true" nil) (list nil "1" "" t) (list nil "1" "1" t) (list nil "1" "bogus" t)
+                                (list nil "1" "TRUE" t) (list nil "1" "false" t) (list nil "" "1" t) (list nil "" "bogus" t) (list t "" "" t) (list t "1" "true" t) (list t "" "true" t)))
+                "fatal-skips-p"))
+         (st4 (check st3 "damaged objects are refused" (audit-p object-problem (tiny-object) (bad-object-copies (tiny-object) 136)) "object-problem"))
+         (prog (tiny-program)) (why (lambda ((p str)) -> str (program-problem p (tool-stack)))) (good (good-program-copies prog))
+         (st5 (check st4 "damaged programs are refused"
+                (and (audit-p why prog (append (bad-program-copies prog) (unbounded-program-copies prog))) (fx= (len (accepted why good nil)) (len good)))
+                "program-problem"))
+         (st6 (check st5 "lld and lld-N act as link.exe only when told"
+                (and (generic-lld-p "/usr/bin/lld") (generic-lld-p "/usr/bin/lld-18") (not (generic-lld-p "/usr/bin/lld-link")) (not (generic-lld-p "/opt/lld/lld-link-18")) (not (generic-lld-p "/usr/bin/ld.lld")))
+                "generic-lld-p"))
+         (st7 (check st6 "a server comes from the first safe directory of PATH" (on-path-case-p rig) "on-path"))
+         (st8 (check st7 "import libraries must be readable" (lib-dir-case-p rig) "lib-dir"))
+         (st9 (check st8 "a timeout that runs nothing is refused, also as the first on PATH" (timeout-case-p rig) "find-timeout")))
+    (check st9 "the Wine prefix is kept unless its server is known to be gone"
+      (and (clean-up-case-p rig "stopped" "0" "0" t) (clean-up-case-p rig "none" "1" "0" t) (clean-up-case-p rig "waiting" "0" "1" nil) (clean-up-case-p rig "refused" "2" "0" nil))
+      "clean-up")))
+
+;; Every section. The Linux half runs whatever happens to the Windows half, which needs Wine, a linker and tools that build.
+(def- check-all ((st0 (list i64)) (rig0 Rig)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((st (check-rules st0 rig0)) (_i (make-inputs rig0)) (e0 (if (live-p rig0) (boot rig0) ""))
+         (st1 (if (live-p rig0) (check st "Wine starts" (equal e0 "") e0) st)) (rig (if (equal e0 "") rig0 (linux-only rig0)))
+         (e1 (host-objects rig (list "alien" "alien-run" "alien-fmt") "600" (cat (rig-tmp rig) "/host"))) (st2 (check st1 "Win64 alien, alien-run and alien-fmt compile" (equal e1 "") e1))
+         (e2 (cond ((not (equal e1 "")) "no driver objects") ((live-p rig) (install rig)) (t ""))) (st3 (if (live-p rig) (check st2 "Win64 drivers link" (equal e2 "") e2) st2))
+         (drv (if (equal e2 "") rig (linux-only rig)))
+         (st4 (run-cases st3 drv "alien-fmt" (list (cat (rig-repo rig) "/build/alien-fmt")) (list "T:/pkg/bin/alien-fmt.exe") no-times (fmt-cases))) (st5 (check-files st4 drv (files) nil))
+         (st6 (check-tool st5 rig "alien-verify" "xa_verify_all.aln" (verify-cases))) (st7 (check-tool st6 rig "alien-render" "xa_render_all.aln" (render-cases)))
+         (st8 (check-tool st7 rig "alien-link" "xa_xao_linker_all.aln" (link-cases))) (st9 (check-tool st8 rig "alien-air-eval" "xa_air_eval_all.aln" (eval-cases))))
+    (check-compiler (check-drivers st9 drv) drv)))
+
+;;; Setup ------------------------------------------------------------------------------------------------------
+
+;; True when `dir` has every import library that a program needs, and this user can read each. The kernel answers that, because
+;; mode bits alone do not say to whom they apply.
+(def- libs-p ((dir str) (names (list str))) -> bool !exec
+  (or (null names)
+      (and (not (equal dir "")) (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" "test -f \"$1\" && test -r \"$1\"" "_" (cat dir "/" (car names) ".lib")) "") 0) 0) (libs-p dir (cdr names)))))
+
+;; `dir` as an absolute path, or "" when one of the import libraries is missing or unreadable there.
+(def- lib-dir ((dir str)) -> str (!fs-ro !exec)
+  (let ((d (if (equal dir "") "" (or (sh/abs-path dir) "")))) (if (libs-p d (list "kernel32" "ws2_32" "bcrypt")) d "")))
+
+;; Whether the value `v` of the variable `name` can be used.
+(def- usable-p ((name str) (v str)) -> bool (!fs-ro !exec !try)
+  (cond ((equal name "ALIEN_WIN_LIBS") (not (equal (lib-dir v) ""))) ((equal name "ALIEN_WINDOWS_HOST") (pe-p (cat v "/bin/alien-compiler.exe") (compiler-stack)))
+    (t (stringp (safe-override v)))))
+
+;; Those of `names` that are set and not empty, but cannot be used. Looking elsewhere instead would test something else.
+(def- bad-overrides ((names (list str)) (acc (list str))) -> (list str) (!fs-ro !exec !try)
+  (if (null names) (reverse acc)
+    (let ((v (env-or (car names) ""))) (bad-overrides (cdr names) (if (or (equal v "") (usable-p (car names) v)) acc (cons (cat (car names) "=" v) acc))))))
+
+;; Names in the readable ones of `dirs`.
+(def- names-in ((dirs (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null dirs) acc (let ((r (sys-readdir-result (car dirs)))) (names-in (cdr dirs) (if (pairp r) (append r acc) acc)))))
+
+;; The program `stem`N with the highest N above `best`, else `found`.
+(def- newest ((names (list str)) (stem str) (best i64) (found (? str))) -> (? str) (!fs-ro !exec)
+  (if (null names) found
+    (let* ((name (car names)) (n (or (if (s/starts-with name stem) (s/parse-pos-int (sub name (len stem) (len name))) nil) 0)) (p (if (fx> n best) (sh/which name) nil)))
+      (if (stringp p) (newest (cdr names) stem n p) (newest (cdr names) stem best found)))))
+
+;; An lld on PATH or in the directories that sh/which searches first, plain before versioned, or nil.
+(def- find-lld () -> (? str) (!fs-ro !exec)
+  (or (sh/which "lld-link") (sh/which "lld")
+      (let ((names (names-in (append (list "/usr/bin" "/bin" "/usr/local/bin") (s/split-char (env-or "PATH" "") ":")) nil))) (or (newest names "lld-link-" 0 nil) (newest names "lld-" 0 nil)))))
+
+;; Linker command: one program for $WIN64_LINK, an lld with its library directory, or nil. The overrides are known to be usable.
+(def- find-link () -> (list str) (!fs-ro !exec)
+  (let* ((own (safe-override (env-or "WIN64_LINK" ""))) (libs (lib-dir (env-or "ALIEN_WIN_LIBS" ""))) (lld (or (safe-override (env-or "ALIEN_LLD_LINK" "")) (find-lld))))
+    (cond ((stringp own) (list own)) ((and (stringp lld) (not (equal libs ""))) (list lld libs)) (t nil))))
+
+;; First safe program `name` in `dirs`, the entries of a PATH, or "". sh/which would look in the system and home directories first,
+;; which can hold the server of another Wine. Entries that are empty, relative or go through `.` or `..` are skipped, and so is a
+;; program that is not executable or that others can replace.
+(def- on-path ((dirs (list str)) (name str)) -> str (!fs-ro !exec)
+  (if (null dirs) ""
+    (let* ((d (car dirs)) (p (cat d "/" name)))
+      (if (and (s/starts-with d "/") (not (s/contains p "/../")) (not (s/contains p "/./")) (sh/safe-exe-p p)) p (on-path (cdr dirs) name)))))
+
+;; Directories to search for `timeout`: those of the system before the entries of `path`.
+(def- timeout-dirs ((path str)) -> (list str) (append (list "/usr/bin" "/bin" "/usr/local/bin") (s/split-char path ":")))
+
+;; First safe `timeout` in `dirs` that actually runs its command (echoing a fresh per-probe token and passing on status 37), or "".
+(def- find-timeout ((dirs (list str))) -> str (!io !fs-ro !exec)
+  (if (null dirs) ""
+    (let* ((p (on-path (list (car dirs)) "timeout")) (tok (cat "probe-" (str (sys-time-ns))))
+           (r (if (equal p "") (vec 0 "" "") (sh/exec-cmd (list p "-k" "10" "60" "/bin/sh" "-c" "printf %s \"$1\"; exit 37" "_" tok) ""))))
+      (if (and (not (equal p "")) (fx= (at r 0) 37) (equal (at r 1) tok)) p (find-timeout (cdr dirs))))))
+
+;; Server program of this Wine: $WINESERVER, beside it, beside the file that it links to, or on PATH. "" when there is none.
+(def- find-server ((wine str)) -> str (!fs-ro !exec)
+  (if (equal wine "") ""
+    (or (safe-override (env-or "WINESERVER" "")) (safe-override (cat (sh/dirname wine) "/wineserver")) (safe-override (cat (sh/dirname (or (sh/realpath wine) wine)) "/wineserver"))
+        (on-path (s/split-char (env-or "PATH" "") ":") "wineserver"))))
+
+;; Stop the Wine server of the private prefix and wait until it is gone. `-k` exits 1 when there is none, so only `-w` proves that
+;; none is left. Returns "" or the error.
+(def- stop-wine ((rig Rig)) -> str (!io !fs-ro !exec !try)
+  (let* ((ask (lambda ((secs str) (flag str)) -> (tuple i64 str str) (!io !fs-ro !exec !try) (to-files rig (rig-tmp rig) (cat "wineserver" flag) (limited rig secs (list (rig-server rig) flag)) "")))
+         (k (ask "30" "-k")) (w (ask "60" "-w")))
+    (if (and (or (fx= (at k 0) 0) (fx= (at k 0) 1)) (fx= (at w 0) 0)) ""
+      (cat "wineserver -k: " (str (at k 0)) " " (at k 1) (at k 2) "\nwineserver -w: " (str (at w 0)) " " (at w 1) (at w 2)))))
+
+;; Remove the private directory with the Wine prefix, but only when no server can still use it. Returns "" or the error.
+(def- clean-up ((rig Rig)) -> str (!io !fs-ro !exec !try)
+  (let ((e (if (live-p rig) (stop-wine rig) "")))
+    (cond ((not (equal e "")) (cat e "\nkept the Wine prefix " (prefix-of rig)))
+      ((sh/rm-rf (rig-tmp rig)) "")
+      (t (cat "cannot remove " (rig-tmp rig))))))
+
+;; Print the totals and choose the exit status.
+(def- finish ((st (list i64))) -> i64 !io
+  (let ((bad (nth 1 st)) (skips (nth 2 st)))
+    (print (cat (cond ((fx> bad 0) "FAILED") ((fx> skips 0) "PASSED-WITH-SKIPS") (t "PASSED"))
+                " win64_cli_flags_errors_parity_test PASS=" (str (nth 0 st)) " FAIL=" (str bad) " SKIP=" (str skips)))
+    (if (fx> bad 0) 1 0)))
+
+;; Whether a missing Wine or linker is a failure, given a flag that demands it, ALIEN_NO_SKIP and CI. Exactly CI=true marks a hosted
+;; runner, which has neither. Any other CI that is not off is a mistake and must not pass without them.
+(def- fatal-skips-p ((flag bool) (no-skip str) (ci str)) -> bool
+  (or flag (and (not (equal ci "true")) (or (null (member no-skip (list "" "0"))) (null (member ci (list "" "0" "false")))))))
+
+;; First argument that is no known flag, or nil.
+(def- unknown-flag ((args (list str))) -> (? str)
+  (cond ((null args) nil) ((member (car args) (list "--require-wine" "--no-skip" "--build-compiler")) (unknown-flag (cdr args))) (t (car args))))
+
+;; Run every check below the absolute directory `tmp`, then clean up, also after an error, which is a failure.
+(def- run-all ((tmp str) (need Need) (timeout str)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((wine (or (safe-override (env-or "ALIEN_WINE" (env-or "WINE" "wine"))) "")) (server (find-server wine)) (link (find-link))
+         (live (not (or (equal wine "") (equal server "") (null link))))
+         (rig (make-rig (or (sh/cwd) ".") tmp (cat tmp "/lin") (cat tmp "/t") (if live wine "") server link need timeout)) (_d (list (sh/mkdir-p (rig-lin rig)) (sh/mkdir-p (cat (rig-win rig) "/work"))))
+         (st (list 0 0 0)) (w (need-wine need))
+         (st1 (cond ((equal wine "") (missing st w "running Windows programs" "wine (ALIEN_WINE)")) ((equal server "") (missing st w "running Windows programs" "wineserver of this Wine (WINESERVER)")) (t st)))
+         (st2 (if (null link) (missing st1 w "linking Windows programs" "linker (WIN64_LINK, or ALIEN_LLD_LINK and ALIEN_WIN_LIBS with kernel32.lib, ws2_32.lib and bcrypt.lib)") st1))
+         (r (xa-try (lambda () -> (list i64) (check-all st2 rig)))) (st3 (if (eq (at r 0) 'ok) (at r 1) (check st2 "every check runs" nil (str (at r 1))))) (e (clean-up rig)))
+    (check st3 (if live "the Wine server stops and the private directory is removed" "the private directory is removed") (equal e "") e)))
+
+;; Refuse bad overrides, then run in a private directory. TMPDIR may be relative, but the programs run in other directories.
+(def- run-suite ((need Need)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((st (list 0 0 0)) (bad (bad-overrides (list "ALIEN_WINE" "WINE" "WINESERVER" "WIN64_LINK" "ALIEN_LLD_LINK" "ALIEN_WIN_LIBS" "ALIEN_WINDOWS_HOST") nil)) (timeout (find-timeout (timeout-dirs (env-or "PATH" "")))))
+    (finish
+      (cond ((pairp bad) (check st "every override can be used" nil (string-join bad "\n")))
+        ((equal timeout "") (check st "a safe timeout program that runs its command" nil "timeout not found in /usr/bin, /bin, /usr/local/bin or on PATH"))
+        (t (let* (((dir (? str)) (sh/mktemp-dir "alien-win64-cli")) (tmp (if (stringp dir) (sh/realpath dir) nil)))
+          (if (stringp tmp) (run-all tmp need timeout) (check st "a private directory with an absolute path" nil (cat "TMPDIR=" (env-or "TMPDIR" "") ", directory: " (or dir "none"))))))))))
+
+;; Read the flags and choose what must be there. ALIEN_NO_SKIP=1 outside a hosted runner demands the same as --no-skip.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((av (cdr (sys-argv))) (args (if (and (pairp av) (equal (car av) "--")) (cdr av) av)) (bad (unknown-flag args)) (flag (lambda ((f str)) -> bool (not (null (member f args)))))
+         (fatal (lambda ((f bool)) -> bool !exec (fatal-skips-p f (env-or "ALIEN_NO_SKIP" "") (env-or "CI" "")))))
+    (if (stringp bad)
+      (progn (print-err (cat "win64_cli_flags_errors_parity_test: unknown argument: " bad " (expected --require-wine, --no-skip or --build-compiler)")) 2)
+      (run-suite (make-need (fatal (or (flag "--require-wine") (flag "--no-skip") (flag "--build-compiler"))) (fatal (flag "--no-skip")) (flag "--build-compiler"))))))

@@ -365,6 +365,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `alien-compiler.exe`. They have run only under Wine 11.22. There the native compiler wrote the same objects as the cross
   compiler for 1,713 of 2,050 library modules and refused 336 whose macros it cannot evaluate. No package is
   published yet. See the [host guide](multi-target.md#native-windows-x64-host-build).
+- **Windows command lines are checked against Linux:**
+  [`win64_cli_flags_errors_parity_test.aln`](../tests/multi_target/platforms/win64_cli_flags_errors_parity_test.aln) runs
+  seven tools and the native compiler on both hosts with the same bad flags, unreadable or malformed files, CRLF sources,
+  JSON diagnostics, script exit codes and awkward arguments, and compares status and output. It also records where the
+  Windows drivers differ on purpose: `alien.exe` exits 2 on a usage error where Linux exits 1, has no `--json`, and
+  refuses a repeated option. Without Wine the Linux half still runs and the rest is a visible skip. `--require-wine`,
+  `--no-skip` and a local `ALIEN_NO_SKIP=1` turn that into a failure. Only on hosted runners, which set `CI=true` and have
+  no Wine, it stays a skip under `ALIEN_NO_SKIP=1`. A tool variable that is set but unusable fails the suite, and so does a
+  Wine server that does not stop, whose private prefix is then kept and named.
 - **AlienDB Mobile native tests:** Moved most of the seven C shims of the store, engine, POSIX-fault and white-box suites to Alien, from 1,285 to 467 lines, including planted memory faults that ASan, Memcheck and an alignment check must report. One [ABI table](../tests/db_mobile/c_core/adm_abi.aln) of layouts and constants is checked against the C headers, and the concurrent callers and the mock engine run on real threads under ASan, TSan and Valgrind.
 - **Stock Windows x64 runtime fixes, checked live under Wine:**
   - Fixed memory corruption in actor mailboxes: unmapping one 4 KiB message page released its whole 64 KiB block, so
