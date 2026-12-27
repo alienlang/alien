@@ -282,7 +282,7 @@
          (check "default true" (int? (dflt "a DEFAULT TRUE") 1))
          (check "default null" (null? (dflt "a DEFAULT NULL")))
          (check "default expression is not folded" (null? (dflt "a DEFAULT (1 + 2)")))
-         (check "default number under blob affinity" (int? (dflt "a DEFAULT 1e2") 100))
+         (check "default number under blob affinity" (real? (dflt "a DEFAULT 1e2") 100.0))
          (check "default real string under real" (real? (dflt "a REAL DEFAULT '2.5'") 2.5))
          (check "text-to-number" (and (int? (num " 12 ") 12) (int? (num "1.0") 1) (real? (num "1.5") 1.5) (real? (num "1e400") (f64/ 1.0 0.0))
                                       (null (ddl/text-to-number "abc")) (null (ddl/text-to-number "")) (null (ddl/text-to-number "1e"))
@@ -717,6 +717,25 @@
                 (sc/sqlitecolumn-not-null a) (sc/sqlitecolumn-not-null b) (not (sc/sqlitecolumn-not-null c)))))
         (_ nil)))))
 
+;; Checks STRICT ANY defaults and key metadata, including the rowid alias exception.
+(def- test-strict-schema ((fx str)) -> bool
+  (let* ((dbs (map-dbs fx (list "CREATE TABLE w(k TEXT PRIMARY KEY, c ANY DEFAULT '00042', r ANY DEFAULT 1.0) STRICT"
+                              "CREATE TABLE w(k INTEGER PRIMARY KEY, c ANY DEFAULT '00042') STRICT"
+                              "CREATE TABLE w(k TEXT PRIMARY KEY, c ANY DEFAULT '00042')") nil))
+         (columns (lambda ((data str)) -> (vec sc/SqliteColumn)
+                    (let ((db (db-of "open schema" (sq/sqlite-open data))))
+                      (match (sq/sqlite-table-info db "w")
+                        ((res/Ok tb) (sc/sqlitetable-columns tb))
+                        ((res/Err msg) (error msg))))))
+         (strict (columns (nth 0 dbs))) (alias (columns (nth 1 dbs))) (ordinary (columns (nth 2 dbs))))
+    (check "STRICT ANY default and primary key metadata"
+      (and (text? (sc/sqlitecolumn-default (at strict 1)) "00042")
+           (real? (sc/sqlitecolumn-default (at strict 2)) 1.0)
+           (sc/sqlitecolumn-not-null (at strict 0))
+           (not (sc/sqlitecolumn-not-null (at alias 0)))
+           (int? (sc/sqlitecolumn-default (at ordinary 1)) 42)
+           (not (sc/sqlitecolumn-not-null (at ordinary 0)))))))
+
 ;; R58 Bug 4: GENERATED is only a generated-column constraint when followed by ALWAYS AS, else part of the type name.
 (def- test-r58-generated-type ((fx str)) -> bool
   (let* ((sql "CREATE TABLE t(a GENERATED REAL, b MY GENERATED REAL, c GENERATED ALWAYS REAL, d INT GENERATED ALWAYS AS (a+1) VIRTUAL, e GENERATED REAL GENERATED ALWAYS AS (a+2) STORED)")
@@ -994,7 +1013,8 @@
 (def main ((fx str) (wdb str) (wal str) (u16 str) (rg str)) -> str
   (if (and (test-varints) (test-reals) (test-utf16) (test-records) (test-header fx) (test-affinity) (test-ddl) (test-fixture fx)
            (test-wal wdb wal) (test-utf16-db u16) (test-hostile fx) (test-sparse-wal wdb) (test-wal-frame-limit wdb wal)
-           (test-review-tables fx rg) (test-overflow-chain rg) (test-hostile-schemas fx) (test-without-rowid-key fx) (test-r58-generated-type fx)
+           (test-review-tables fx rg) (test-overflow-chain rg) (test-hostile-schemas fx) (test-without-rowid-key fx) (test-strict-schema fx)
+           (test-r58-generated-type fx)
            (test-leaf-5k-stack fx) (test-bounds-wrap-guards) (test-eof-overlong-varint)
            (test-record-near-end-of-buf) (test-forged-struct-guards) (test-long-text-to-number))
     "ALL_TESTS_PASSED sqlite"
