@@ -1,12 +1,13 @@
 ;;; lib/os/vault_abi.aln -- AlienKey canonical wire ABI (`AOSVLT1`, `AOSVP1`), typed origin/path
 ;;; normalizers, Base32 enrollment normalizer, and `os.sys`-aligned error helpers.
 ;;;
-;;; Pure (--caps none --strict-types); imports ONLY result, os.vault_access, os.vault_ui_abi
+;;; Pure (--caps none --strict-types); imports ONLY result, base32, os.vault_access, os.vault_ui_abi
 ;;; (zero os.sys traps, zero crypto primitives outside runtime builtin sha256).
 ;;; Specification: docs/ALIEN-OS-VAULT-DESIGN.md Sections 2.2, 3.1, 3.2, 4.2.
 
 (module os.vault_abi
   (import result :as res)
+  (import base32 :as b32)
   (import os.vault_access :as va)
   (import os.vault_ui_abi :as ui)
   (export
@@ -360,35 +361,27 @@
            ((sb3 !strbuf) (push-len-bytes sb2 enrolled-path)))
       (sha256 (strbuf-to-str sb3))))
 
-  ;; Normalize Base32 characters: strip spaces/hyphens, allow '=' ONLY as trailing padding, validate [A-Z2-7].
-  (def- b32-clean-loop ((s str) (i i64) (n i64) (seen-pad bool) (sb !strbuf)) -> (res/Result str str)
-    (if (fx>= i n) (res/Ok (strbuf-to-str sb))
-      (let* ((c (byte s i))
-             (u (if (and (fx>= c 97) (fx<= c 122)) (fx- c 32) c)))
-        (cond
-          ((or (fx= c 32) (fx= c 45) (fx= c 9)) (b32-clean-loop s (fx+ i 1) n seen-pad sb))
-          ((fx= c 61) (b32-clean-loop s (fx+ i 1) n t sb))
-          ((and (not seen-pad) (or (and (fx>= u 65) (fx<= u 90)) (and (fx>= u 50) (fx<= u 55))))
-           (b32-clean-loop s (fx+ i 1) n nil (strbuf-push-byte! sb u)))
-          (t (res/Err "ERR_ARG: invalid or embedded-padding Base32 character in TOTP secret"))))))
-
   ;; Append k '=' padding bytes to !strbuf.
   (def- push-pad ((sb !strbuf) (k i64)) -> str
     (if (fx<= k 0) (strbuf-to-str sb) (push-pad (strbuf-push-byte! sb 61) (fx- k 1))))
 
-  ;; Normalize an enrollment Base32 TOTP secret to canonical padded uppercase RFC 4648 Base32.
+  ;; Normalize an enrollment Base32 TOTP secret to canonical padded uppercase RFC 4648 Base32: spaces, tabs and hyphens
+  ;; are dropped, '=' is allowed only after the last symbol. Written so that branches and memory addresses do not depend
+  ;; on the secret text. The static check in secret_codec_ct_test.aln reads compiler dumps at -O1 and -O2 for x86-64 and
+  ;; AArch64 of a copy with some parts replaced. That is close to but not the same as the shipped code, and -Os is not
+  ;; covered. This is no guarantee about timing.
   (def vlt-base32-normalize ((raw str)) -> (res/Result str str)
     (if (or (fx< (len raw) 1) (fx> (len raw) 256))
       (res/Err "ERR_ARG: Base32 TOTP secret length out of bounds")
-      (match (b32-clean-loop raw 0 (len raw) nil (strbuf-new (fx+ (len raw) 8)))
-        ((res/Err e) (res/Err e))
-        ((res/Ok clean)
-         (let* ((cn (len clean)) (rem (fxmod cn 8)))
-           (cond
-             ((or (fx< cn 26) (fx= rem 1) (fx= rem 3) (fx= rem 6))
-              (res/Err "ERR_ARG: Base32 TOTP secret too short or invalid quantum"))
-             ((fx= rem 0) (res/Ok clean))
-             (t (res/Ok (push-pad (strbuf-push-str! (strbuf-new (fx+ cn 8)) clean) (fx- 8 rem))))))))))
+      (let ((clean (b32/base32-strip-ct raw)))
+        (if (null clean)
+          (res/Err "ERR_ARG: invalid or embedded-padding Base32 character in TOTP secret")
+          (let* ((cn (len clean)) (rem (fxmod cn 8)))
+            (cond
+              ((or (fx< cn 26) (fx= rem 1) (fx= rem 3) (fx= rem 6))
+               (res/Err "ERR_ARG: Base32 TOTP secret too short or invalid quantum"))
+              ((fx= rem 0) (res/Ok clean))
+              (t (res/Ok (push-pad (strbuf-push-str! (strbuf-new (fx+ cn 8)) clean) (fx- 8 rem))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. AOSVLT1 Wire Structs & Canonical Binary Codecs (Section 4.2)

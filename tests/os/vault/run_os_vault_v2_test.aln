@@ -966,6 +966,27 @@
 ;; s repeated n times.
 (def- repeat-str ((s str) (n i64)) -> str (if (fx<= n 0) "" (cat s (repeat-str s (fx- n 1)))))
 
+;; Hex seed or error text of an otpauth URI with this secret.
+(def- totp-outcome ((secret str)) -> str
+  (match (vimp/vlt-parse-otpauth-uri (cat "otpauth://totp/a?secret=" secret) "https://a.example" 1)
+    ((res/Ok e) (to-hex (abi/vaultplainentry-secret e))) ((res/Err e) e)))
+
+;; 11. Imported TOTP secrets: accepted spellings and the error texts of the normalizer and the decoder.
+(def- run-totp-text-tests ((t0 (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((seed "48656c6c6f21deadbeef48656c6c6f21dead") (b32 "JBSWY3DPEHPK3PXPJBSWY3DPEHPK2===")
+         (norm (lambda ((x str)) -> str (match (abi/vlt-base32-normalize x) ((res/Ok r) r) ((res/Err e) e))))
+         (bad "ERR_ARG: invalid or embedded-padding Base32 character in TOTP secret")
+         (short "ERR_ARG: Base32 TOTP secret too short or invalid quantum"))
+    (chk t0 (and (equal (totp-outcome b32) seed) (equal (totp-outcome "JBSWY3DPEHPK3PXPJBSWY3DPEHPK2") seed)
+                 (equal (totp-outcome "jbsw-y3dp%20ehpk%093pxp--jbswy3dpehpk2") seed)
+                 (equal (norm "jbsw-y3dp ehpk\t3pxp jbswy3dpehpk2 = -=") b32)
+                 (equal (norm "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3=A") bad) (equal (norm "JBSWY3DPEHPK3PXPJBSWY3DPEHPK1") bad)
+                 (equal (norm "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3\n") bad) (equal (norm "JBSWY3DPEHPK3PXPJBSWY3DPE") short)
+                 (equal (norm "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3A") short) (equal (norm "- =") short)
+                 (equal (norm "") "ERR_ARG: Base32 TOTP secret length out of bounds")
+                 (equal (totp-outcome "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3") "ERR_ARG: non-zero Base32 trailing pad bits"))
+         "TOTP secret spellings and error texts")))
+
 ;; Entry point: runs the v2 vault check groups, threading a (pass . fail) tally; exits 0 only with zero failures.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((req-lean (or (has-flag (sys-argv) "--require-lean") (not (member (sh/getenv-or "ALIEN_REQUIRE_LEAN" "") (list "" "0")))))
@@ -979,7 +1000,7 @@
          (t7 (run-pq-hybrid-tests t6))
          (t8 (run-r3-core-regressions t7))
          (t9 (run-keepass-cdata-regressions t8))
-         (t10 (run-rk1-text-tests t9))
+         (t10 (run-totp-text-tests (run-rk1-text-tests t9)))
          (pass (car t10))
          (fail (cdr t10)))
     (print (cat (if (fx= fail 0) "[PASS] " "[FAIL] ")

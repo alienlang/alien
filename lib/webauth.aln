@@ -2,6 +2,7 @@
 
 (module webauth
   (import result :as res)
+  (import base32 :as b32)
   (import crypto :as crypto)
   (import x509_crypto :as xc)
   (import webauth_jwks :as jwks)
@@ -928,63 +929,27 @@
 
   ;; Base32 (RFC 4648) & HOTP/TOTP (RFC 4226 / RFC 6238)
 
-  ;; Map a 5-bit group into the RFC 4648 uppercase alphabet ASCII byte.
-  (def- base32-byte ((b i64)) -> i64 (if (fx< b 26) (fx+ b 65) (fx+ b 24)))
-
-  ;; Map an uppercase Base32 character to five bits, excluding aliases and whitespace.
-  (def- base32-value ((b i64)) -> i64
-    (cond ((and (fx>= b 65) (fx<= b 90)) (fx- b 65))
-          ((and (fx>= b 50) (fx<= b 55)) (fx- b 24))
-          (t -1)))
-
-  ;; Emit RFC 4648 Base32 groups and terminal '=' padding directly into one pre-sized !strbuf.
-  (def- base32-emit-sb ((s str) (i i64) (n i64) (bits i64) (used i64) (count i64) (out !strbuf)) -> str
-    (cond ((fx>= used 5)
-           (let ((left (fx- used 5)))
-             (base32-emit-sb s i n (fxand bits (fx- (fxshl 1 left) 1)) left (fx+ count 1)
-               (strbuf-push-byte! out (base32-byte (fxshr bits left))))))
-          ((fx< i n) (base32-emit-sb s (fx+ i 1) n (fxor (fxshl bits 8) (byte s i)) (fx+ used 8) count out))
-          ((fx> used 0)
-           (base32-emit-sb s i n 0 0 (fx+ count 1) (strbuf-push-byte! out (base32-byte (fxshl bits (fx- 5 used))))))
-          ((not (fx= (fxand count 7) 0))
-           (base32-emit-sb s i n 0 0 (fx+ count 1) (strbuf-push-byte! out 61)))
-          (t (strbuf-to-str out))))
-
-  ;; Encode bytes as padded RFC 4648 Base32 under the encoded byte ceiling.
+  ;; Encode bytes as padded RFC 4648 Base32 under the encoded byte ceiling. Written so that branches and memory
+  ;; addresses do not depend on the secret text. The static check in secret_codec_ct_test.aln reads compiler dumps at
+  ;; -O1 and -O2 for x86-64 and AArch64 of a copy with some parts replaced. That is close to but not the same as the
+  ;; shipped code, and -Os is not covered. This is no guarantee about timing.
   (def (base32-encode a) ((raw-value a)) -> (res/Result str str)
     (let ((value (wa-narrow raw-value)))
       (cond ((not (stringp value)) (bad "expected bytes for Base32"))
             ((fx> (len value) 40960) (bad "Base32 exceeds byte limit"))
-            (t (let ((n (len value)))
-                 (if (fx= n 0)
-                   (res/Ok "")
-                   (res/Ok (base32-emit-sb value 0 n 0 0 0 (strbuf-new (fx* (fx/ (fx+ n 4) 5) 8))))))))))
+            (t (res/Ok (b32/base32-encode-ct value t))))))
 
-  ;; Validate one exact terminal padding run.
-  (def- eq-pad-p ((s str) (i i64) (n i64)) -> bool
-    (or (fx= i n) (and (fx= (byte s i) 61) (eq-pad-p s (fx+ i 1) n))))
-
-  ;; Decode complete octets directly into one pre-sized !strbuf and require all unused bits to be zero.
-  (def- base32-read-sb ((s str) (i i64) (end i64) (bits i64) (used i64) (out !strbuf)) -> (res/Result str str)
-    (cond ((fx>= used 8)
-           (let ((left (fx- used 8)))
-             (base32-read-sb s i end (fxand bits (fx- (fxshl 1 left) 1)) left
-               (strbuf-push-byte! out (fxshr bits left)))))
-          ((fx= i end) (if (fx= bits 0) (res/Ok (strbuf-to-str out)) (bad "nonzero Base32 trailing bits")))
-          (t (let ((v (base32-value (byte s i))))
-               (if (fx< v 0) (bad "invalid Base32 character")
-                 (base32-read-sb s (fx+ i 1) end (fxor (fxshl bits 5) v) (fx+ used 5) out))))))
-
-  ;; Decode only padded, canonical RFC 4648 Base32, with no implicit case folding.
+  ;; Decode only padded, canonical RFC 4648 Base32, with no implicit case folding. Design intent and check are those of
+  ;; base32-encode. Treated as public: the length, the number of padding characters and the verdict.
   (def (base32-decode a) ((raw-value a)) -> (res/Result str str)
     (let ((value (wa-narrow raw-value)))
       (cond ((not (stringp value)) (bad "expected Base32 string"))
             ((fx> (len value) (byte-limit)) (bad "Base32 exceeds byte limit"))
-            (t (let* ((n (len value)) (first-pad (bytes-find-byte value 0 61))
-                      (end (if (fx< first-pad 0) n first-pad))
+            (t (let* ((pads (b32/base32-pads-ct value)) (end (fx- (len value) pads))
                       (need (case (fxand end 7) (0 0) (2 6) (4 4) (5 3) (7 1) (else -1))))
-                 (if (and (fx= (fx- n end) need) (eq-pad-p value end n))
-                   (base32-read-sb value 0 end 0 0 (strbuf-new (fx/ (fx* end 5) 8)))
+                 (if (fx= pads need)
+                   (b32/base32-decode-ct value end t "webauth: invalid Base32 character" "webauth: nonzero Base32 trailing bits"
+                                         "webauth: invalid Base32 length or padding")
                    (bad "invalid Base32 length or padding")))))))
 
   ;; Accept the full unsigned 64-bit counter domain, including BigInt values.
