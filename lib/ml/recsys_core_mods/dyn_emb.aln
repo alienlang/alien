@@ -90,7 +90,7 @@
         (bc/bits-to-bf16 (bc/bf16-to-bits fv))
         fv)))
 
-  ;; Computes one Philox-initialized lane value matching rt_dyn_emb_init_row bit-for-bit.
+  ;; Computes one Philox-initialized lane value matching de_philox_row in rt_dyn_emb_leaves.aln bit-for-bit.
   (def- init-lane-val ((rnd i64) (scale-f32 f64) (dt sym)) -> f64
     (let* ((u (ph/u32-to-uniform-f32 rnd))
            (two-u (num/f32-round (f64* 2.0 u)))

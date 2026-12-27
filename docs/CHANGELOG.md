@@ -6,6 +6,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Dynamic embedding tables (`DYN_EMB_*`) are now managed by Typed Alien-S leaves: hash table, LRU and LFU eviction,
+  row init, planning and stats. Results on valid tables are bit-identical, except that the payload and sign of a NaN may
+  differ. Most lookups are faster, and most damage to a table entry is now refused with `ERR_INVALID_ARG`.
 - **Training VRAM:** Reduce the static arena with split master weights, lifetime-based workspace reuse and smaller
   FP8 buffers. Preserve exact FP32 bits at BF16 midpoint ties, reject shared-region size overflow, and check W1-W4
   planner sizes against fresh typed Lean extraction.
