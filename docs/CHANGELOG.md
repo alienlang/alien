@@ -6,6 +6,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The mobile media C boundary moves allocation records, lifecycle effects and diagnostics into Typed Alien-S.
+  The C wrapper shrinks from 321 to 308 lines, with 13,654 parity cases and 26 detected mutants.
+
 - The CLAP adapter uses Typed Alien-S for event scheduling, note-off drain, and batch transitions.
 
 - Touch browser exports now share verified Typed Alien-S turn, buffer, animation handle, and AOT metadata checks.

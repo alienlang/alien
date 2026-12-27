@@ -2,7 +2,7 @@
 ;;; Compiled via `build/alien --alien-s --hidden --caps none --verify-ir --out-obj` (-O2 or -Os) for x86-64/AArch64 Linux,
 ;;; Android, and Apple Mach-O64 (iOS, iOS Simulator, macOS) with zero GC, zero libc, and 0 UND.
 ;;; Retires freestanding overlap, limits/wire packing, span/encode/NV21 validation, struct init,
-;;; output-contract/unpacking logic and the worker lifecycle formerly in `ext/media_mobile/core/amm_core.c`.
+;;; output-contract/unpacking logic, allocator records and the worker lifecycle formerly in `ext/media_mobile/core/amm_core.c`.
 
 ;; Public C records of amm_core.h. The generated header carries their sizes and offsets, and amm_core.c pins both to the v1 numbers.
 (struct-layout AmmLimits (struct_size u32) (max_width u32) (max_height u32) (max_pixels u64) (max_bytes u64)
@@ -26,7 +26,7 @@
 ;; Zero-initialize ABI struct buffer dst[0..len) and write (u32)len to struct_size at offset 0.
 (def amm_s_zero_struct ((dst (slice u8 mut))) -> i64
   (let ((n i64 (len dst)))
-    (if (or (< n 4) (> n 4096)) (return 0))
+    (if (or (slice-null? dst) (< n 4) (> n 4096)) (return 0))
     (let ((i i64 0))
       (while (<= (+ i 8) n) (put-u64! dst i 0) (set! i (+ i 8)))
       (while (< i n) (put! dst i 0) (set! i (+ i 1))))
@@ -144,6 +144,22 @@
     (if (or (slice-null? own) (and (= meta 0) (!= (len own) (sizeof AmmAllocCtx)))) (return 0))
     (if (or (< slot 0) (> slot (shl meta 1)) (< nbytes meta) (u> nbytes 268435456)) (return 0))
     (return (if (= (load-u64 own (shl slot 3)) 0) 1 0))))
+
+;; Bytes the host should request for a validated allocator slot, or 0 to refuse it. An empty single output still needs a unique address to free, so it asks for one byte while its recorded length stays 0.
+(def amm_s_host_alloc_size ((own (slice u8)) (slot i64) (nbytes i64)) -> i64
+  (if (= (call-leaf amm_s_host_alloc_ok own slot nbytes) 0) (return 0))
+  (return (if (= nbytes 0) 1 nbytes)))
+
+;; Record a host allocation in its context slot. The slot is checked again, so a failed request or a slot that filled in the meantime stores nothing and the caller frees the block.
+(def amm_s_host_alloc_record ((own (slice u8 mut)) (slot i64) (addr i64) (nbytes i64)) -> i64
+  (if (or (= addr 0) (= (call-leaf amm_s_host_alloc_ok own slot nbytes) 0)) (return 0))
+  (put-u64! own (shl slot 3) addr)
+  (put-u64! own (+ (shr (len own) 1) (shl slot 3)) nbytes)
+  (return 1))
+
+;; Buffers a command owns at the start of its allocator context: ICC, EXIF and XMP for metadata, one output for everything else.
+(def amm_s_owned_slots ((kind i64)) -> i64
+  (return (if (= kind 8) 3 1)))
 
 ;; Return 1 iff the AmmAllocCtx buffer is non-NULL and matches the meta_wire[20..24) output byte length.
 (def amm_s_out_contract_ok ((own (slice u8)) (meta_wire (slice u8))) -> i64
@@ -303,7 +319,7 @@
   (if (and (< raw_rc 0) (>= raw_rc -9)) (return (- 0 raw_rc)))
   (return -1))
 
-;; Pure worker lifecycle. amm_core.c calls amm_s_step with its mutex held, stores the new state, performs the named effects and feeds back the next event.
+;; Pure worker lifecycle. amm_core.c calls amm_s_step_fx with its mutex held, stores the new state, performs the named effects and feeds back the next event.
 ;; State bits: 0-2 phase (0 new, 1 starting, 2 running, 3 draining, 4 stopped), 8 trapped, 16 startup finished, 32 startup succeeded, 64 slot taken, 128 command or stop signal pending, 256 command done.
 ;; Effect bits: 16-19 wake the condition variables idle, stopped, command and done; 20-23 operation (0 return, 1-4 wait on that variable, 5 spawn, 6 join); 24-27 the event that continues after it; 32 up the result code, which amm_s_outcome describes.
 ;; Caller events: 1 submit, 2 await the command, 3 shut down, 10 spawn failed, 11 spawned, 12 drain, 13 worker joined, 14 failed worker joined. Worker events: 4 take a command, 5 done, 6 trapped, 7 startup failed, 8 started, 9 latch a trap.
@@ -364,6 +380,17 @@
     (if (= event 14) (return (call-leaf amm_s_stopped (bit-or state 8) 4)))
     (if (= event 12) (return (call-leaf amm_s_drain state)))
     (return (call-leaf amm_s_stopped state trapped))))
+
+;; Decide one lifecycle event and unpack its effects as five little-endian i64 values: the new state, the event that continues, the wake mask, the operation, and the result. The packed encoding stays private to this leaf, so the pthread driver only performs effects.
+(def amm_s_step_fx ((state i64) (event i64) (out (slice u8 mut))) -> i64
+  (if (or (slice-null? out) (< (len out) 40)) (return 0))
+  (let ((fx i64 (call-leaf amm_s_step state event)))
+    (put-u64! out 0 (bit-and fx 511))
+    (put-u64! out 8 (bit-and (shr fx 24) 15))
+    (put-u64! out 16 (bit-and (shr fx 16) 15))
+    (put-u64! out 24 (bit-and (shr fx 20) 15))
+    (put-u64! out 32 (sar fx 32))
+    (return 1)))
 
 ;; Validate simple 1-input/1-output op (exif/probe/extract_meta): 0=OK, 1=overlap, 2=invalid span, 3=exceeds cap.
 (def amm_s_validate_simple_op ((in_addr i64) (in_len i64) (out_addr i64) (out_sz i64) (eff_cap i64)) -> i64
@@ -574,6 +601,12 @@
   (if (= (call-leaf amm_s_copy_cstr err msg) 0) (call-leaf amm_s_outcome 5 err))
   (return 8))
 
+;; Finish a submission that may never have reached the worker. A lifecycle refusal replaces the result and diagnostic, while a command that ran keeps the worker's result and its diagnostic moves to the caller's thread.
+(def amm_s_handback ((why i64) (rc i64) (req_err (ptr u8)) (err (slice u8 mut))) -> i64
+  (if (!= why 0) (return (call-leaf amm_s_outcome why err)))
+  (call-leaf amm_s_copy_cstr err req_err)
+  (return rc))
+
 ;; Publish ownership on the submitting thread, rechecking lengths before transferring any pointers. Failed submissions reset image, probe and metadata records; negative status requires host cleanup.
 (def amm_s_publish ((kind i64) (rc i64) (raw i64) (own (slice u8)) (wire (slice u8))
                     (out (slice u8 mut)) (olen (slice u8 mut)) (err (slice u8 mut))) -> i64
@@ -645,6 +678,12 @@
       (put! dst (+ p2 1) 0)
       (return (+ p2 1)))))
 
+;; Decide what shutdown reports. Failed runtime teardown wins over the lifecycle result, because the worker is gone either way and the teardown codes say why its state isn't clean.
+(def amm_s_shutdown_outcome ((why i64) (detach_rc i64) (shut_rc i64) (err (slice u8 mut))) -> i64
+  (if (and (= detach_rc 0) (= shut_rc 0)) (return (call-leaf amm_s_outcome why err)))
+  (call-leaf amm_s_format_teardown_err err detach_rc shut_rc)
+  (return 8))
+
 ;; Read endian-aware u16 from TIFF buffer tiff at off (caller verified off+2 <= len(tiff)).
 (def- amm_s_tiff_u16 ((tiff (slice u8)) (off i64) (le i64)) -> i64
   (let ((a i64 (at tiff off)) (b i64 (at tiff (+ off 1))))
@@ -661,7 +700,7 @@
 ;; Parse EXIF IFD0 orientation (1..8) from normalized TIFF payload matching P15 bounds; defaults to 1.
 (def amm_s_tiff_exif_orient ((tiff (slice u8))) -> i64
   (let ((n i64 (len tiff)))
-    (if (< n 8) (return 1))
+    (if (or (slice-null? tiff) (< n 8)) (return 1))
     (let* ((eff i64 (if (> n 65536) 65536 n))
            (b0 i64 (at tiff 0))
            (b1 i64 (at tiff 1))

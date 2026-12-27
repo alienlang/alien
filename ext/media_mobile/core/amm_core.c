@@ -1,6 +1,6 @@
 /* Mobile Media C11 boundary: public ABI, host allocation, TLS and the pthread worker.
- * lib/media_core_leaf_s.aln owns admission, diagnostics, wire formats, output transfer
- * and every lifecycle decision.
+ * lib/media_core_leaf_s.aln owns admission, diagnostics, wire formats, allocator records,
+ * output transfer and every lifecycle decision.
  * The compiler generates amm_leaf_s.h and amm_native.h with the objects linked here (--emit-header). */
 #if !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
@@ -18,7 +18,7 @@ typedef enum {
     AMM_CMD_EXIF = 1, AMM_CMD_DECODE = 2, AMM_CMD_ENCODE = 3, AMM_CMD_CAMERA = 4,
     AMM_CMD_PROBE = 6, AMM_CMD_DECODE_REGION = 7, AMM_CMD_EXTRACT_META = 8, AMM_CMD_DECODE_THUMBNAIL = 9
 } AmmCmdKind;
-/* Events raised here for amm_s_step, which names all others itself. DONE + 1 is a trap, INIT + 1 a started runtime. */
+/* Events raised here for amm_s_step_fx, which names all others itself. DONE + 1 is a trap, INIT + 1 a started runtime. */
 enum {
     AMM_EV_SUBMIT = 1, AMM_EV_AWAIT = 2, AMM_EV_SHUTDOWN = 3, AMM_EV_TAKE = 4, AMM_EV_DONE = 5, AMM_EV_INIT = 7,
     AMM_EV_TRAP = 9, AMM_EV_SPAWN_FAILED = 10
@@ -136,29 +136,24 @@ static int amm_worker_hook(bool start) {
 #define amm_worker_hook(start) 0
 #endif
 
-void *amm_host_alloc(void *vctx, int64_t nbytes) {
-    AmmAllocCtx *ctx = vctx;
-    if (!amm_s_host_alloc_ok(AMM_BYTES(ctx), 0, nbytes)) return NULL;
-    void *p = malloc(nbytes > 0 ? (size_t)nbytes : 1u);
-    if (p) { ctx->buf = p; ctx->len = (size_t)nbytes; }
+static void *amm_alloc(void *ctx, int64_t ctx_len, int64_t slot, int64_t nbytes) {
+    int64_t want = amm_s_host_alloc_size((const uint8_t *)ctx, ctx_len, slot, nbytes);
+    void *p = want ? malloc((size_t)want) : NULL;
+    if (p && !amm_s_host_alloc_record((uint8_t *)ctx, ctx_len, slot, (int64_t)(uintptr_t)p, nbytes)) { free(p); return NULL; }
     return p;
 }
+void *amm_host_alloc(void *vctx, int64_t nbytes) { return amm_alloc(vctx, sizeof(AmmAllocCtx), 0, nbytes); }
 #if AMM_PROFILE >= 1
 void *amm_host_alloc_meta(void *vctx, int64_t slot, int64_t nbytes) {
-    AmmMetaAllocCtx *ctx = vctx;
-    if (!amm_s_host_alloc_ok(AMM_BYTES(ctx), slot, nbytes)) return NULL;
 #ifdef AMM_TESTING
     pthread_mutex_lock(&g_mu); int fail_slot = g_amm_fail_meta_slot; pthread_mutex_unlock(&g_mu);
     if (slot == fail_slot) return NULL;
 #endif
-    void *p = malloc((size_t)nbytes);
-    if (p) { ctx->buf[slot] = p; ctx->len[slot] = (size_t)nbytes; }
-    return p;
+    return amm_alloc(vctx, sizeof(AmmMetaAllocCtx), slot, nbytes);
 }
 #endif
 static void amm_discard(AmmRequest *r) {
-    if (r->kind != AMM_CMD_EXTRACT_META) free(r->own.one.buf);
-    else for (int i = 0; i < 3; ++i) free(r->own.meta.buf[i]);
+    for (int64_t i = 0; i < amm_s_owned_slots(r->kind); ++i) free(r->own.meta.buf[i]);
 }
 
 static void *amm_worker_main(void *arg);
@@ -179,12 +174,12 @@ static int amm_spawn_worker(void) {
 /* Run one event to its result with g_mu held. The leaf decides every transition, and this loop performs its effects. */
 static int64_t amm_step(int64_t ev) {
     for (;;) {
-        int64_t fx = amm_s_step(g_state, ev), op = fx >> 20 & 15;
-        g_state = (uint32_t)fx & 511u;
-        ev = fx >> 24 & 15;
-        for (int64_t i = 0, mask = fx >> 16 & 15; mask; ++i, mask >>= 1)
+        int64_t fx[5]; (void)amm_s_step_fx(g_state, ev, (uint8_t *)fx, sizeof(fx));
+        g_state = (uint32_t)fx[0]; ev = fx[1];
+        for (int64_t i = 0, mask = fx[2]; mask; ++i, mask >>= 1)
             if (mask & 1) pthread_cond_broadcast(&g_cv[i]);
-        if (op == 0) return fx >> 32;
+        int64_t op = fx[3];
+        if (op == 0) return fx[4];
         if (op <= 4) pthread_cond_wait(&g_cv[op - 1], &g_mu);
         else if (op == 5) { if (amm_spawn_worker() != 0) ev = AMM_EV_SPAWN_FAILED; }
         else { pthread_mutex_unlock(&g_mu); (void)pthread_join(g_worker, NULL); pthread_mutex_lock(&g_mu); }
@@ -244,8 +239,7 @@ AmmError amm_run(int64_t kind, const int64_t *args, const AmmLimits *lim, void *
     if (why == 0) { g_req = &r; (void)amm_step(AMM_EV_AWAIT); g_req = NULL; }
     pthread_mutex_unlock(&g_mu);
     amm_cancel_restore(s);
-    if (why != 0) r.rc = (AmmError)amm_s_outcome(why, AMM_TLS);
-    else (void)amm_s_copy_cstr(AMM_TLS, (const uint8_t *)r.err);
+    r.rc = (AmmError)amm_s_handback(why, r.rc, (const uint8_t *)r.err, AMM_TLS);
     int64_t rc = amm_s_publish(kind, r.rc, r.raw, AMM_BYTES(&r.own), AMM_BYTES(&r.wire), out, sz, AMM_BYTES(olen), AMM_TLS);
     if (rc >= 0) return (AmmError)rc;
     amm_discard(&r);
@@ -254,16 +248,17 @@ AmmError amm_run(int64_t kind, const int64_t *args, const AmmLimits *lim, void *
 }
 
 uint32_t amm_abi_version(void) { return AMM_ABI_VERSION_CURRENT; }
-void amm_image_init(AmmImage *img) { if (img) (void)amm_s_zero_struct(AMM_BYTES(img)); }
-void amm_probe_init(AmmProbe *out) { if (out) (void)amm_s_zero_struct(AMM_BYTES(out)); }
-void amm_meta_init(AmmMeta *out) { if (out) (void)amm_s_zero_struct(AMM_BYTES(out)); }
+void amm_image_init(AmmImage *img) { (void)amm_s_zero_struct(AMM_BYTES(img)); }
+void amm_probe_init(AmmProbe *out) { (void)amm_s_zero_struct(AMM_BYTES(out)); }
+void amm_meta_init(AmmMeta *out) { (void)amm_s_zero_struct(AMM_BYTES(out)); }
 void amm_buffer_free(uint8_t *buf) { free(buf); }
 const char *amm_last_error(void) { return amm_tls_err; }
 void amm_image_free(AmmImage *img) { if (img) { free(img->data); amm_image_init(img); } }
 void amm_meta_free(AmmMeta *m) { if (m) { free(m->icc_data); free(m->exif_data); free(m->xmp_data); amm_meta_init(m); } }
 AmmLimits amm_limits_default(void) { AmmLimits l; (void)amm_s_limits_default(AMM_BYTES(&l)); return l; }
+/* The length crosses as i64, so it shrinks before the cast. */
 uint8_t amm_exif_tiff_orientation(const uint8_t *tiff, size_t len) {
-    return !tiff ? 1u : (uint8_t)amm_s_tiff_exif_orient(tiff, len > 65536u ? 65536 : (int64_t)len);
+    return (uint8_t)amm_s_tiff_exif_orient(tiff, len > 65536u ? 65536 : (int64_t)len);
 }
 
 #define AMM_ADDR(p) ((int64_t)(uintptr_t)(p))
@@ -271,15 +266,9 @@ static AmmError amm_read(AmmCmdKind kind, const uint8_t *in, size_t n, void *out
     const int64_t a[] = { AMM_ADDR(in), (int64_t)n, AMM_ADDR(out) };
     return amm_run(kind, a, NULL, out, sz, NULL);
 }
-AmmError amm_exif_orientation(const uint8_t *in, size_t n, uint8_t *out) {
-    return amm_read(AMM_CMD_EXIF, in, n, out, sizeof(*out));
-}
-AmmError amm_probe(const uint8_t *in, size_t n, AmmProbe *out) {
-    return amm_read(AMM_CMD_PROBE, in, n, out, sizeof(*out));
-}
-AmmError amm_extract_meta(const uint8_t *in, size_t n, AmmMeta *out) {
-    return amm_read(AMM_CMD_EXTRACT_META, in, n, out, sizeof(*out));
-}
+AmmError amm_exif_orientation(const uint8_t *in, size_t n, uint8_t *out) { return amm_read(AMM_CMD_EXIF, in, n, out, sizeof(*out)); }
+AmmError amm_probe(const uint8_t *in, size_t n, AmmProbe *out) { return amm_read(AMM_CMD_PROBE, in, n, out, sizeof(*out)); }
+AmmError amm_extract_meta(const uint8_t *in, size_t n, AmmMeta *out) { return amm_read(AMM_CMD_EXTRACT_META, in, n, out, sizeof(*out)); }
 AmmError amm_decode(const uint8_t *in, size_t n, const AmmLimits *lim, AmmImage *out) {
     const int64_t a[] = { AMM_ADDR(in), (int64_t)n, AMM_ADDR(lim), AMM_ADDR(out), 0, 0, 0 };
     return amm_run(AMM_CMD_DECODE, a, lim, out, sizeof(*out), NULL);
@@ -315,7 +304,5 @@ AmmError amm_shutdown(void) {
     int32_t detach_rc = g_detach_rc, shut_rc = g_shut_rc;
     pthread_mutex_unlock(&g_mu);
     amm_cancel_restore(s);
-    if (!detach_rc && !shut_rc) return (AmmError)amm_s_outcome(why, AMM_TLS);
-    (void)amm_s_format_teardown_err(AMM_TLS, detach_rc, shut_rc);
-    return AMM_ERR_TRAPPED;
+    return (AmmError)amm_s_shutdown_outcome(why, detach_rc, shut_rc, AMM_TLS);
 }
