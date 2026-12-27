@@ -548,6 +548,42 @@
     (ms/stream-broker-stop b)
     t))
 
+;; Channel i of the grant quota test, and its registration for uid.
+(def- quota-ch ((i i64)) -> str (cat "lv:q" (str i) ":0123456789abcdef:dddddddddddddddddddddddd"))
+(def- quota-reg ((lane ms/StreamLiveLane) (i i64) (uid i64)) -> bool (!io !actors !try)
+  (eq (msl/stream-live-register lane 1 (quota-ch i) (ms/make-streamliverecord (cat "q" (str i)) "sid-q" "0123456789abcdef" uid "t1" 1 0 'active) (dl2)) 'ok))
+
+;; Mint k grants from token n on channel i for uid; the number the lane accepted.
+(def- quota-mint ((lane ms/StreamLiveLane) (n i64) (i i64) (uid i64) (k i64) (acc i64)) -> i64 (!io !actors !try)
+  (if (fx= k 0) acc
+    (quota-mint lane (fx+ n 1) i uid (fx- k 1)
+      (if (msl/stream-grant-mint-live lane (grant n uid 1 "sid-q" (quota-ch i) 0) "t1" 0 1700000000 (fx+ k 1) (dl2)) (fx+ acc 1) acc))))
+
+;; Register channels i to hi for uid 7 and mint four grants on each; the number accepted.
+(def- quota-fill ((lane ms/StreamLiveLane) (i i64) (hi i64) (acc i64)) -> i64 (!io !actors !try)
+  (if (fx> i hi) acc
+    (progn (quota-reg lane i 7) (quota-fill lane (fx+ i 1) hi (fx+ acc (quota-mint lane (fx+ 1000 (fx* i 10)) i 7 4 0))))))
+
+;; A revocation that drops grants recounts the others: a full principal (64 channels of 4 grants) and a full channel
+;; stay full, and the revoked principal's grant is gone.
+(def- test-grant-recount () -> bool (!io !actors !fs-ro !try)
+  (let* ((b (ms/stream-broker-start 4 16))
+         (_e (must "enable" (msl/stream-broker-enable-live-ns! b (ms/make-streambrokeropts t 72 262144 33554432 1 67 72 524288 33554432 1000 1024 256))))
+         (lane (let ((l (ms/stream-broker-live-lane b))) (if (null l) (error "FAIL: no lane") l)))
+         (filled (quota-fill lane 0 63 0)) (regs (and (quota-reg lane 64 7) (quota-reg lane 65 8) (quota-reg lane 66 9)))
+         (full (quota-mint lane 5000 64 7 1 0)) (x (quota-mint lane 5010 65 8 1 0)) (y (quota-mint lane 5020 66 9 5 0))
+         (n0 (lane-grants lane)) (rv (ms/stream-revoke b 8 2 nil 0)) (n1 (lane-grants lane)))
+    (chk "grant quotas fill per principal and per channel" (and regs (fx= filled 256) (fx= full 0) (fx= x 1) (fx= y 4)))
+    (chk "revocation drops one grant" (and rv (fx= n0 261) (fx= n1 260)))
+    (chk "a full principal stays full after the recount" (fx= (quota-mint lane 5030 64 7 1 0) 0))
+    (chk "a full channel stays full after the recount" (fx= (quota-mint lane 5040 66 9 1 0) 0))
+    (ms/stream-broker-stop b)
+    t))
+
+;; Outstanding grants of a live lane.
+(def- lane-grants ((lane ms/StreamLiveLane)) -> i64 (!io !actors)
+  (let ((i (ms/stream-broker-info lane "lv:none" 0))) (if (null i) -1 (ms/streaminfo-grants i))))
+
 ;; s repeated until it holds at least n bytes.
 (def- fill-str ((s str) (n i64)) -> str (if (fx>= (len s) n) s (fill-str (cat s s) n)))
 
@@ -1296,6 +1332,7 @@
   (test-opts)
   (test-enable)
   (test-purge-grants)
+  (test-grant-recount)
   (test-env-mbox)
   (test-lane)
   (test-lane-qbytes)

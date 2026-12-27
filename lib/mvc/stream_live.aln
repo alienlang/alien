@@ -121,14 +121,6 @@
            (ls1 (if (fx= (len gm) 0) ls (purge-grants-loop ls (map-keys gm) now-u))))
       (lanest-with-last-purge-u ls1 now-u)))
 
-  ;; Rebuild per-channel and per-principal grant counters from gm (used only when a revocation drops grants).
-  (def- rebuild-gcnt ((ks (list str)) (gm (map str ms/StreamAttachGrant)) (cg (map str i64)) (pg (map str i64)))
-      -> (pair (map str i64) (map str i64))
-    (if (null ks) (cons cg pg)
-      (let ((g (get gm (car ks))))
-        (if (null g) (rebuild-gcnt (cdr ks) gm cg pg)
-          (rebuild-gcnt (cdr ks) gm (bump-cnt cg (ms/streamattachgrant-channel g) 1) (bump-cnt pg (grant-princ-key g) 1))))))
-
   ;; Summed charge of ring ops i..hi.
   (def- ring-charge ((ring (map i64 mt/StreamOp)) (i i64) (hi i64) (acc i64)) -> i64
     (if (fx> i hi) acc (ring-charge ring (fx+ i 1) hi (fx+ acc (ms/stream-live-frame-charge (get ring i))))))
@@ -463,7 +455,12 @@
            (b (ms/stream__revoke-ledger (lanest-b ls) uid ep rsid abs-exp))
            (gm (ms/brokerst-grants b)) (ls0 (lanest-with-b ls b))
            (ls0b (if (fx= (len gm) n0) ls0
-                   (let ((cp (rebuild-gcnt (map-keys gm) gm (map) (map))))
+                   ;; Count the grants that are left, by channel and by principal.
+                   (let ((cp (map-fold (lambda ((acc (pair (map str i64) (map str i64))) (tok str) (g ms/StreamAttachGrant))
+                                           -> (pair (map str i64) (map str i64))
+                                         (cons (bump-cnt (car acc) (ms/streamattachgrant-channel g) 1)
+                                               (bump-cnt (cdr acc) (grant-princ-key g) 1)))
+                               (cons (map) (map)) gm)))
                      (lanest-with-gten (lanest-with-pgcnt (lanest-with-cgcnt ls0 (car cp)) (cdr cp))
                        (gten-live (map-keys (lanest-gten ls0)) gm (lanest-gten ls0))))))
            (ls1 (lane-quiesce ls0b (ms/stream__revoke-matches b (map-keys (ms/brokerst-sub-chan b)) uid ep rsid nil))))

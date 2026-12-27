@@ -12,6 +12,8 @@
 (import acr_net :as net)
 (import web.types :as wt)
 (import web.html :as wh)
+(import web.sse :as sse)
+(import json :as json)
 (import mvc.types :as mt)
 (import mvc.stream :as ms)
 (import mvc_test_kit :only (chk has-p))
@@ -506,6 +508,44 @@
          (chk "query: invalid channel rejected" (match (q (cat "grant=" g "&channel=Board")) ((res/Err _) t) (_ nil)))
          (chk "query: invalid grant rejected" (match (q "grant=abc%20def&channel=b") ((res/Err _) t) (_ nil))))))
 
+;; True iff the frame of every byte b in a fragment equals the SSE encoding of its JSON record.
+(def- sse-parity ((b i64)) -> bool
+  (or (fx= b 256)
+      (let* ((f (frag (cat "x" (bytes-byte b) "\r\n\xc3" (bytes-byte b) "\"")))
+             (op (match (mt/stream-op-make "lv:a:b" (fx+ b 1) (mt/StreamPrepend) "u-row-3" f) ((res/Ok o) o) (_ (error "op"))))
+             (rec (cat "{\"ch\":\"lv:a:b\",\"seq\":" (str (fx+ b 1)) ",\"gen\":12,\"a\":\"prepend\",\"t\":\"u-row-3\",\"h\":"
+                       (json/quote-str (wh/safehtml-fragment-bytes f)) "}")))
+        (and (chk (cat "sse frame of byte " (str b))
+               (equal (res/Ok (ms/stream-op->sse-bytes-ex op 12 t)) (sse/sse-event-bytes "live-patch" rec (cat "12-" (str (fx+ b 1))))))
+             (sse-parity (fx+ b 1))))))
+
+;; A broker state holding only grants, for the pure mint and revocation steps.
+(def- pure-st ((max-per i64)) -> ms/BrokerSt (ms/make-brokerst (map) (map) (map) (map) (map) (map) (map) 0 1 max-per 1000))
+
+;; Mint token n for (uid, sid) at now-u with a 30 s lifetime.
+(def- pure-mint ((st ms/BrokerSt) (n i64) (uid i64) (sid str) (now-u i64)) -> ms/BrkRes
+  (match (ms/stream-grant-make (tok n) uid 1 sid "board" 0 now-u 30)
+    ((res/Ok g) (ms/stream__on-mint st g now-u)) ((res/Err e) (error (cat "grant: " e)))))
+
+;; Mint tokens n to hi for (uid, sid), each of which must be stored.
+(def- pure-mints ((st ms/BrokerSt) (n i64) (hi i64) (uid i64) (sid str) (now-u i64)) -> ms/BrokerSt
+  (if (fx> n hi) st
+    (let ((r (pure-mint st n uid sid now-u))) (chk (cat "mint " (str n)) (ms/brkres-ok r)) (pure-mints (ms/brkres-st r) (fx+ n 1) hi uid sid now-u))))
+
+;; Grant quotas count users by uid and anonymous viewers by sid; expiry and revocation remove exactly the right grants.
+(def- test-grant-quota () -> bool
+  (let* ((s1 (pure-mints (pure-st 2) 1 8 7 "same" 100)) (s2 (pure-mints s1 11 18 0 "same" 110)) (s3 (pure-mints s2 21 27 0 "7" 120))
+         (n (lambda ((s ms/BrokerSt)) -> i64 (len (ms/brokerst-grants s))))
+         (full-u (pure-mint s3 30 7 "other" 130)) (full-a (pure-mint s3 31 0 "same" 130)) (room (pure-mint s3 32 0 "7" 130))
+         (late (pure-mint s3 33 7 "other" 131)) (late2 (pure-mint s3 34 7 "other" 141))
+         (rev-u (ms/stream__revoke-ledger s3 7 2 nil 0)) (rev-s (ms/stream__revoke-ledger s3 0 0 "same" 500)))
+    (and (chk "quotas fill by uid and by sid" (and (fx= (funcall n s3) 23) (not (ms/brkres-ok full-u)) (not (ms/brkres-ok full-a)) (ms/brkres-ok room)))
+         (chk "a refused mint keeps unexpired grants" (fx= (funcall n (ms/brkres-st full-u)) 23))
+         (chk "grants expire after their last second" (and (ms/brkres-ok late) (fx= (funcall n (ms/brkres-st late)) 16)))
+         (chk "expiry is per grant" (fx= (funcall n (ms/brkres-st late2)) 8))
+         (chk "uid revocation drops its grants" (and (fx= (funcall n rev-u) 15) (not (ms/brkres-ok (pure-mint rev-u 40 7 "x" 130)))))
+         (chk "sid revocation drops user and anonymous grants" (fx= (funcall n rev-s) 7)))))
+
 ;; SSE event serializers and fixed frames.
 (def- test-sse-bytes () -> bool
   (let* ((op (match (mt/stream-op-make "board" 3 (mt/StreamReplace) "u-row-3" (frag "a\nb <x>")) ((res/Ok o) o) (_ (error "op"))))
@@ -816,6 +856,8 @@
   (if (and (test-headers)
            (test-query)
            (test-sse-bytes)
+           (sse-parity 0)
+           (test-grant-quota)
            (test-client-js)
            (test-attach-cases)
            (test-ring-boundary)

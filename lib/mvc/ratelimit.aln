@@ -26,7 +26,6 @@
   (import web.proxy :as proxy)
   (import mvc.ext_core :as ext)
   (import mvc.app :as app)
-  (import crypto :as crypto)
   (import acr_net :as net)
   (import acr_supervisor :as sup)
 
@@ -87,17 +86,10 @@
   ;; 2. HMAC-SHA256 56-Bit Sharding, Route Matching & Shared Shard Loop
   ;; ---------------------------------------------------------------------------
 
-  ;; Compute shard index from first 7 bytes of HMAC-SHA256(key, rate-key-encode rk) mod shards.
+  ;; Compute shard index from first 7 bytes of HMAC-SHA256(key, rate-key-encode rk) mod shards. A single shard needs no
+  ;; hash.
   (def- hmac-shard-of ((skey str) (rk rlc/RateKey) (n-shards i64)) -> i64
-    (let* ((mac (crypto/hmac-sha256 skey (rlc/rate-key-encode rk)))
-           (b0 (byte mac 0)) (b1 (byte mac 1)) (b2 (byte mac 2)) (b3 (byte mac 3))
-           (b4 (byte mac 4)) (b5 (byte mac 5)) (b6 (byte mac 6))
-           (v (fx+ (fxshl b0 48)
-                (fx+ (fxshl b1 40)
-                  (fx+ (fxshl b2 32)
-                    (fx+ (fxshl b3 24)
-                      (fx+ (fxshl b4 16) (fx+ (fxshl b5 8) b6))))))))
-      (fxmod v n-shards)))
+    (if (fx= n-shards 1) 0 (fxmod (rlc/rate-hmac-u56 skey (rlc/rate-key-encode rk)) n-shards)))
 
   ;; Find longest segment-boundary matching RateRoute in rs for path, or nil.
   (def- match-rate-route ((rs (list wrl/RateRoute)) (path str) (best (? wrl/RateRoute)) (blen i64))

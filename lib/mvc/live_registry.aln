@@ -238,13 +238,13 @@
            ((safe-tell core c) (live-ingress-loop core window (fx+ fwd 1) credited (if (null fk) fs (cons fk fs))))
            (t (refuse-cmd c) (live-ingress-loop core window fwd credited fs)))))
       ((LnCredit total) (live-ingress-loop core window fwd (if (fx> total credited) total credited) fs))
-      ((LnFenceDone k) (live-ingress-loop core window fwd credited (str-remove fs k nil)))
+      ((LnFenceDone k) (live-ingress-loop core window fwd credited (drop-one fs k nil)))
       ((LnStop) t)
       ((:after 1000) (if (__acr_rt_pid_alive core) (live-ingress-loop core window fwd credited fs) t))))
 
-  ;; xs without one occurrence of s.
-  (def- str-remove ((xs (list str)) (s str) (acc (list str))) -> (list str)
-    (cond ((null xs) (reverse acc)) ((equal (car xs) s) (append (reverse acc) (cdr xs))) (t (str-remove (cdr xs) s (cons (car xs) acc)))))
+  ;; xs without one occurrence of x.
+  (def- (drop-one a) ((xs (list a)) (x a) (acc (list a))) -> (list a)
+    (cond ((null xs) (reverse acc)) ((equal (car xs) x) (append (reverse acc) (cdr xs))) (t (drop-one (cdr xs) x (cons (car xs) acc)))))
 
   ;; Free live-ctl's outstanding slot of request fence key once that fence is answered on any path ('fenced,
   ;; 'timeout, expired or refused); nil for a non-request fence.
@@ -609,7 +609,7 @@
   ;; Revocations with key k retired (answered when their last key retired).
   (def- revs-done ((rs (list RevOp)) (k str) (acc (list RevOp))) -> (list RevOp) (!actors !try)
     (if (null rs) (reverse acc)
-      (let* ((r (car rs)) (had (not (null (member k (revop-keys r))))) (ks (str-remove (revop-keys r) k nil))
+      (let* ((r (car rs)) (had (not (null (member k (revop-keys r))))) (ks (drop-one (revop-keys r) k nil))
              (r1 (if had (revop-with-fenced (revop-with-keys r ks) (fx+ (revop-fenced r) 1)) r)))
         (if (and had (null ks))
           (progn (tell (revop-reply r1) (LrRevokeAck (revop-ref r1) (revop-fenced r1) 0)) (revs-done (cdr rs) k acc))
@@ -617,7 +617,7 @@
 
   ;; Complete the retirement of e: the entry and its charges are freed, then its waiters and revocations answered.
   (def- finish-retire ((st CoreSt) (e Entry)) -> CoreSt (!io !actors !try)
-    (let* ((k (entry-key e)) (st1 (corest-with-retiring (drop-e st e) (str-remove (corest-retiring st) k nil)))
+    (let* ((k (entry-key e)) (st1 (corest-with-retiring (drop-e st e) (drop-one (corest-retiring st) k nil)))
            (st2 (corest-with-revs st1 (revs-done (corest-revs st1) k nil))))
       (answer-waiters st2 (reverse (entry-waiters e)) k)))
 
@@ -817,15 +817,11 @@
   (def- on-done ((st CoreSt) (key str) (gen i64) (ref i64)) -> CoreSt
     (let ((e (get (corest-entries st) key)))
       (if (or (null e) (not (fx= (entry-gen e) gen)) (null (member ref (entry-outs e)))) st
-        (put-e st (entry-with-outs (entry-with-inflight e (fx- (entry-inflight e) 1)) (i64-remove (entry-outs e) ref nil))))))
-
-  ;; xs without one occurrence of x.
-  (def- i64-remove ((xs (list i64)) (x i64) (acc (list i64))) -> (list i64)
-    (cond ((null xs) (reverse acc)) ((fx= (car xs) x) (append (reverse acc) (cdr xs))) (t (i64-remove (cdr xs) x (cons (car xs) acc)))))
+        (put-e st (entry-with-outs (entry-with-inflight e (fx- (entry-inflight e) 1)) (drop-one (entry-outs e) ref nil))))))
 
   ;; First n of xs.
-  (def- take-i64 ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
-    (if (or (null xs) (fx<= n 0)) (reverse acc) (take-i64 (cdr xs) (fx- n 1) (cons (car xs) acc))))
+  (def- (take-n a) ((xs (list a)) (n i64) (acc (list a))) -> (list a)
+    (if (or (null xs) (fx<= n 0)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
 
   ;; Heartbeat: inflight = min(current inflight, max(0, forwarded - done)), the newest outstanding refs kept, then acked.
   (def- on-heartbeat ((st CoreSt) (key str) (gen i64) (done i64)) -> CoreSt (!actors !try)
@@ -836,7 +832,7 @@
                (n (if (fx< n0 (entry-inflight e)) n0 (entry-inflight e)))
                (p (entry-spid e)))
           (if (null p) nil (safe-tell p (LrHeartbeatAck gen)))
-          (put-e st (entry-with-outs (entry-with-inflight e n) (take-i64 (entry-outs e) n nil)))))))
+          (put-e st (entry-with-outs (entry-with-inflight e n) (take-n (entry-outs e) n nil)))))))
 
   ;; LrGone or LsStopAck: the session half is done ('quiesced also settles the writer half); a session that left on
   ;; its own is retired so its record is tombstoned and quiesced before its slot is freed.
@@ -914,11 +910,7 @@
 
   ;; xs from index i on, then the first i (the round-robin rotation).
   (def- rotate ((xs (list str)) (i i64)) -> (list str)
-    (let ((n (len xs))) (if (fx= n 0) xs (let ((k (fxmod i n))) (append (_cu/drop-n-list xs k) (take-str xs k nil))))))
-
-  ;; First n elements of xs.
-  (def- take-str ((xs (list str)) (n i64) (acc (list str))) -> (list str)
-    (if (or (null xs) (fx<= n 0)) (reverse acc) (take-str (cdr xs) (fx- n 1) (cons (car xs) acc))))
+    (let ((n (len xs))) (if (fx= n 0) xs (let ((k (fxmod i n))) (append (_cu/drop-n-list xs k) (take-n xs k nil))))))
 
   ;; One maintenance tick: 256 probes round-robin, retirement retries, revocation deadlines, ledger pruning, lane credits.
   (def- tick ((st CoreSt)) -> CoreSt (!io !actors !try)

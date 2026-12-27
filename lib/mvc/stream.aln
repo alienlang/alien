@@ -50,7 +50,7 @@
     streamsub-with-last-sent streamsub-with-gap BrkRes make-brkres brkres-st brkres-ok brkres-msg
     stream__chan-get stream__chan-put stream__remove-sub stream__re-anchor stream__ring-push-cap stream__op-bytes
     stream__attach-admit stream__attach-register stream__sub-insert stream__revoke-ledger stream__revoke-matches
-    stream__on-mint stream__query-info stream__stop-loop stream__purge-grants)
+    stream__on-mint stream__query-info stream__stop-loop)
 
   (import result :as res)
   (import acr_net :as net)
@@ -59,7 +59,6 @@
   (import uri :as uri)
   (import web.types :as wt)
   (import web.html :as html)
-  (import web.sse :as sse)
   (import mvc.types :as mt)
 
   ;; == 1. Constants, grants & public ADTs ==
@@ -384,22 +383,17 @@
 
   ;; == 4. Grants, the four attach cases, detach, DOWN & revocation ==
 
-  ;; Grants without the ones expired at now-u.
-  (def- purge-grants ((ks (list str)) (now-u i64) (gm (map str StreamAttachGrant))) -> (map str StreamAttachGrant)
-    (if (null ks)
-      gm
-      (let ((g (get gm (car ks))))
-        (if (and (not (null g)) (fx> now-u (streamattachgrant-expires-at-unix g)))
-          (purge-grants (cdr ks) now-u (del gm (car ks)))
-          (purge-grants (cdr ks) now-u gm)))))
-
-  ;; Outstanding grants among ks held by principal key pk.
-  (def- grants-of ((ks (list str)) (gm (map str StreamAttachGrant)) (pk str) (acc i64)) -> i64
-    (if (null ks)
-      acc
-      (let ((g (get gm (car ks))))
-        (grants-of (cdr ks) gm pk
-          (if (and (not (null g)) (equal (princ-key (streamattachgrant-uid g) (streamattachgrant-sid g)) pk)) (fx+ acc 1) acc)))))
+  ;; Grants of st without those expired at now-u or, when now-u is negative, those of identities the ledger revokes, and
+  ;; how many of the rest belong to the principal of (uid, sid) (the ones with its princ-key). One unordered pass.
+  (def- live-grants ((st BrokerSt) (now-u i64) (uid i64) (sid str)) -> (pair (map str StreamAttachGrant) i64)
+    (map-fold (lambda ((acc (pair (map str StreamAttachGrant) i64)) (tok str) (g StreamAttachGrant)) -> (pair (map str StreamAttachGrant) i64)
+                (let ((u (streamattachgrant-uid g)) (s (streamattachgrant-sid g)))
+                  (cond
+                    ((if (fx< now-u 0) (revoked-p st u (streamattachgrant-epoch g) s) (fx> now-u (streamattachgrant-expires-at-unix g)))
+                     (cons (map-del (car acc) tok) (cdr acc)))
+                    ((if (fx> uid 0) (fx= u uid) (and (fx<= u 0) (equal s sid))) (cons (car acc) (fx+ (cdr acc) 1)))
+                    (t acc))))
+      (cons (brokerst-grants st) 0) (brokerst-grants st)))
 
   ;; Four times cap, saturated at 2^60 - 1 so large caps never wrap 61-bit i64 into a negative limit.
   (def- cap-quad ((c i64)) -> i64
@@ -409,7 +403,7 @@
   ;; outstanding-grant caps (4 x max-global overall, 4 x max-per-principal per principal), or issued to an
   ;; identity the ledger already revoked.
   (def- on-mint ((st BrokerSt) (g StreamAttachGrant) (now-u i64)) -> BrkRes
-    (let ((gm (purge-grants (map-keys (brokerst-grants st)) now-u (brokerst-grants st))))
+    (let* ((lg (live-grants st now-u (streamattachgrant-uid g) (streamattachgrant-sid g))) (gm (car lg)))
       (if (or (not (grant-token-valid-p (streamattachgrant-id g)))
               (not (mt/stream-channel-valid-p (streamattachgrant-channel g)))
               (fx< (streamattachgrant-after-seq g) 0)
@@ -419,8 +413,7 @@
               (fx> now-u (streamattachgrant-expires-at-unix g))
               (has gm (streamattachgrant-id g))
               (fx>= (len gm) (cap-quad (brokerst-max-global st)))
-              (fx>= (grants-of (map-keys gm) gm (princ-key (streamattachgrant-uid g) (streamattachgrant-sid g)) 0)
-                    (cap-quad (brokerst-max-per st)))
+              (fx>= (cdr lg) (cap-quad (brokerst-max-per st)))
               (revoked-p st (streamattachgrant-uid g) (streamattachgrant-epoch g) (streamattachgrant-sid g)))
         (make-brkres (brokerst-with-grants st gm) nil 0 "stream: grant refused")
         (make-brkres (brokerst-with-grants st (put gm (streamattachgrant-id g) g)) t 0 ""))))
@@ -616,26 +609,14 @@
           (t (settle-revs (cdr revs) ln1 unconf now
                (cons (make-pendingrev (pendingrev-ref pr) (pendingrev-dl-ns pr) (pendingrev-reply pr) ws lseq fwd) acc)))))))
 
-  ;; Grants without those issued to identities the ledger now revokes.
-  (def- purge-revoked-grants ((st BrokerSt) (ks (list str)) (gm (map str StreamAttachGrant)))
-    -> (map str StreamAttachGrant)
-    (if (null ks)
-      gm
-      (let ((g (get gm (car ks))))
-        (if (and (not (null g))
-                 (revoked-p st (streamattachgrant-uid g) (streamattachgrant-epoch g) (streamattachgrant-sid g)))
-          (purge-revoked-grants st (cdr ks) (del gm (car ks)))
-          (purge-revoked-grants st (cdr ks) gm)))))
-
   ;; The ledger step of revocation: uid -> min-valid-epoch (monotonic) and rsid -> abs-exp, then fenced grants purged.
   (def- revoke-ledger ((st BrokerSt) (uid i64) (min-ep i64) (rsid (? str)) (abs-exp i64)) -> BrokerSt
     (let* ((le (brokerst-led-ep st))
            (le1 (if (and (fx> uid 0) (fx> min-ep (get-or le uid 0))) (put le uid min-ep) le))
            (ls (brokerst-led-sid st))
            (ls1 (if (null rsid) ls (put ls rsid (if (fx> abs-exp (get-or ls rsid 0)) abs-exp (get-or ls rsid 0)))))
-           (st1 (brokerst-with-led-sid (brokerst-with-led-ep st le1) ls1))
-           (st2 (brokerst-with-grants st1 (purge-revoked-grants st1 (map-keys (brokerst-grants st1)) (brokerst-grants st1)))))
-      st2))
+           (st1 (brokerst-with-led-sid (brokerst-with-led-ep st le1) ls1)))
+      (brokerst-with-grants st1 (car (live-grants st1 -1 0 "")))))
 
   ;; Revoked sids whose absolute session expiry passed (no cookie can present them any more).
   (def- prune-sids ((ks (list str)) (now-u i64) (m (map str i64))) -> (map str i64)
@@ -646,9 +627,8 @@
 
   ;; Periodic sweep: expired grants and expired revoked-sid ledger rows.
   (def- on-prune ((st BrokerSt) (now-u i64)) -> BrokerSt
-    (let ((gm (brokerst-grants st)) (ls (brokerst-led-sid st)))
-      (brokerst-with-led-sid (brokerst-with-grants st (purge-grants (map-keys gm) now-u gm))
-        (prune-sids (map-keys ls) now-u ls))))
+    (let ((ls (brokerst-led-sid st)))
+      (brokerst-with-led-sid (brokerst-with-grants st (car (live-grants st now-u 0 ""))) (prune-sids (map-keys ls) now-u ls))))
 
   ;; Channel and subscriber snapshot for stream-broker-info.
   (def- query-info ((st BrokerSt) (ch str) (id i64)) -> StreamInfo
@@ -929,29 +909,25 @@
       ((mt/StreamRemove) "remove")
       ((mt/StreamSetAttrs) "attrs")))
 
-  ;; "event: mvc-op" frame with id "<db-gen>-<seq>" and one-line JSON {ch, seq, gen, a, t, h}; "" if the fragment
-  ;; bytes are not UTF-8 (the writer then sends mvc-resync instead).
+  ;; "event: mvc-op" frame with id "<db-gen>-<seq>" and one-line JSON {ch, seq, gen, a, t, h}.
   (def stream-op->sse-bytes ((op mt/StreamOp) (db-gen i64)) -> str (op-sse-frame op db-gen "mvc-op"))
 
   ;; stream-op->sse-bytes with event name live-patch for an lv: op when live-ns is set, byte-identical otherwise.
   (def stream-op->sse-bytes-ex ((op mt/StreamOp) (db-gen i64) (live-ns bool)) -> str
     (op-sse-frame op db-gen (if (and live-ns (lv-p (mt/streamop-channel op))) "live-patch" "mvc-op")))
 
-  ;; One SSE op frame under event name ev ("" when the fragment bytes are not UTF-8).
+  ;; One SSE op frame under event name ev, written directly. quote-str escapes every line break and invalid UTF-8 byte,
+  ;; so the data is one UTF-8 line, and stream-op-make bounds each part far below the SSE frame limit.
   (def- op-sse-frame ((op mt/StreamOp) (db-gen i64) (ev str)) -> str
-    (let* ((fr (mt/streamop-frag op)) (h (if (null fr) "" (html/safehtml-fragment-bytes fr)))
-           (data (cat "{\"ch\":" (json/quote-str (mt/streamop-channel op)) ",\"seq\":" (str (mt/streamop-seq op))
-                      ",\"gen\":" (str db-gen) ",\"a\":\"" (stream-action-name (mt/streamop-action op)) "\",\"t\":"
-                      (json/quote-str (mt/streamop-target-id op)) ",\"h\":" (json/quote-str h) "}")))
-      (match (sse/sse-event-bytes ev data (cat (str db-gen) "-" (str (mt/streamop-seq op))))
-        ((res/Ok b) b)
-        ((res/Err _) ""))))
+    (let* ((fr (mt/streamop-frag op)) (gen (str db-gen)) (seq (str (mt/streamop-seq op))))
+      (cat "event: " ev "\nid: " gen "-" seq "\ndata: {\"ch\":" (json/quote-str (mt/streamop-channel op)) ",\"seq\":" seq
+           ",\"gen\":" gen ",\"a\":\"" (stream-action-name (mt/streamop-action op)) "\",\"t\":"
+           (json/quote-str (mt/streamop-target-id op)) ",\"h\":"
+           (json/quote-str (if (null fr) "" (html/safehtml-fragment-bytes fr))) "}\n\n")))
 
   ;; "event: mvc-resync" frame carrying {ch, min_seq} (the snapshot floor the client must fetch).
   (def stream-resync->sse-bytes ((channel str) (min-seq i64)) -> str
-    (match (sse/sse-event-bytes "mvc-resync" (cat "{\"ch\":" (json/quote-str channel) ",\"min_seq\":" (str min-seq) "}") "")
-      ((res/Ok b) b)
-      ((res/Err _) "")))
+    (cat "event: mvc-resync\ndata: {\"ch\":" (json/quote-str channel) ",\"min_seq\":" (str min-seq) "}\n\n"))
 
   ;; "event: mvc-revoked" frame sent just before the server closes a revoked stream.
   (def stream-revoked-sse-bytes () -> str "event: mvc-revoked\ndata: {}\n\n")
@@ -1002,11 +978,9 @@
                 ((eq c1 'revoked) (gen-revoked-exit fd brk sub-id))
                 ((eq c1 'stop) t)
                 (t
-                 (let* ((b0 (stream-op->sse-bytes op db-gen))
-                        (b (if (equal b0 "") (stream-resync->sse-bytes channel (mt/streamop-seq op)) b0)))
-                   (if (write-ok fd b)
-                     (sse-loop fd brk sub-id channel db-gen ka-ms)
-                     (progn (stream-detach brk sub-id) nil)))))))
+                 (if (write-ok fd (stream-op->sse-bytes op db-gen))
+                   (sse-loop fd brk sub-id channel db-gen ka-ms)
+                   (progn (stream-detach brk sub-id) nil))))))
            ((SubResync m)
             (let ((c1 (sub-cancel-queued)))
               (cond
@@ -1043,7 +1017,6 @@
          (cond
            ((eq pend 'revoked) (live-revoked-exit fd lane sub-id))
            ((eq pend 'stop) t)
-           ((equal b "") (write-ok fd (stream-resync->sse-bytes channel (mt/streamop-seq op))) (stream-detach lane sub-id) t)
            ((not (write-ok fd b)) (stream-detach lane sub-id) nil)
            ((or (fx>= (fx+ fr 1) 8) (fx>= (fx+ by (stream-live-frame-charge op)) 65536))
             (send lane (StreamLiveCredit sub-id (fx+ fr 1) (fx+ by (stream-live-frame-charge op))))
@@ -1183,8 +1156,4 @@
   (def stream__query-info ((st BrokerSt) (ch str) (id i64)) -> StreamInfo (query-info st ch id))
 
   ;; Send SubStop to every subscriber of ids.
-  (def stream__stop-loop ((st BrokerSt) (ids (list i64))) -> bool (!actors !try) (stop-loop st ids))
-
-  ;; Grants without those expired at now-u.
-  (def stream__purge-grants ((ks (list str)) (now-u i64) (gm (map str StreamAttachGrant))) -> (map str StreamAttachGrant)
-    (purge-grants ks now-u gm)))
+  (def stream__stop-loop ((st BrokerSt) (ids (list i64))) -> bool (!actors !try) (stop-loop st ids)))

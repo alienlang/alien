@@ -219,8 +219,8 @@
 
   ;; Ops as a patch when within LIVE-MAX-PATCH-OPS and LIVE-MAX-PATCH-BYTES framed, else nil.
   (def- within ((ops (list lc/LiveOp))) -> (? lc/LivePatch)
-    (let ((f (lc/live-ops-framed ops 0)))
-      (if (and (fx<= (len ops) (lc/LIVE-MAX-PATCH-OPS)) (fx<= f (lc/LIVE-MAX-PATCH-BYTES))) (lc/LivePatchOps ops f) nil)))
+    (if (fx> (len ops) (lc/LIVE-MAX-PATCH-OPS)) nil
+      (let ((f (lc/live-ops-framed ops 0))) (if (fx<= f (lc/LIVE-MAX-PATCH-BYTES)) (lc/LivePatchOps ops f) nil))))
 
   ;; One top-container update re-rendering every region wrapper, or LivePatchResync when it does not fit.
   (def- top-patch ((n lc/LiveSnap)) -> lc/LivePatch
