@@ -557,39 +557,51 @@
   (def- vm-j2p ((px int) (py int) (pz int)) -> (list int)
     (list (w1 'mul px px pz) (w1 'sqr 36 pz 1) (w1 'mul pz 36 pz)))
 
-  ;; P-256 field VM programs: single-call 64-table comb (0 doublings), Q table, wNAF-8/5 Straus and x-check.
-  ;; Data blocks: t0..t63 at 16*j (0..1023), godd (64 entries) at 1024..1151, constants at 1152..1155.
-  (def- p256-vm-progs () -> (list (pair sym (list int)))
+  ;; Secret-scalar P-256 field VM programs: single-call 64-table comb (0 doublings), nonce inversion and comb test hooks.
+  ;; Data blocks: t0..t63 at 16*j (0..1023), constants at 1024..1027. Kept apart from p256-pub-progs so that a program
+  ;; that only verifies does not link the 32 KiB comb tables.
+  (def- p256-comb-progs () -> (list (pair sym (list int)))
     (append
-      (list (cons 'comb (append (list (vm/ecc-w 1 'ldc 84 1152 0 4 0) (vm/ecc-w 1 'comb 219 0 0 0 0))
+      (list (cons 'comb (append (list (vm/ecc-w 1 'ldc 84 1024 0 4 0) (vm/ecc-w 1 'comb 219 0 0 0 0))
                                 (vm-j2p 0 4 8) (vm-proj-add-prog) (list (w1 'cneg 4 4 208)) (vm-inv-prog 8 40)
                                 (list (w1 'mul 36 0 40) (w1 'mul 36 36 96) (w1 'unpack 209 36 0)
                                       (w1 'mul 36 4 40) (w1 'mul 36 36 96) (w1 'unpack 214 36 0))))
-            (cons 'combinv (list (vm/ecc-w 1 'invn 224 224 0 0 0)))
-            (cons 'qchk (list (vm/ecc-w 1 'ldc 84 1152 0 4 0) (w1 'pack 100 209 0) (w1 'pack 104 214 0)
-                              (w1 'mul 100 100 88) (w1 'mul 104 104 88) (w1 'copy 108 84 0)
-                              (w1 'sqr 36 100 1) (w1 'mul 36 36 100) (w1 'add 40 100 100) (w1 'add 40 40 100)
-                              (w1 'sub 36 36 40) (w1 'add 36 36 92) (w1 'sqr 40 104 1) (w1 'sub 36 40 36)
-                              (w1 'unpack 209 36 0)))
-            (cons 'qtab (append (list (vm/ecc-w 1 'ldc 84 1152 0 4 0) (w1 'pack 100 209 0) (w1 'pack 104 214 0)
-                                      (w1 'mul 100 100 88) (w1 'mul 104 104 88) (w1 'copy 108 84 0))
-                                (vm-qtab-build)))
-            (cons 'qtab2 (vm-qtab-build))
-            (cons 'invn (list (vm/ecc-w 1 'invn 0 0 0 0 0)))
-            (cons 'invnp (list (vm/ecc-w 0 'invn 0 0 0 0 0)))
-            (cons 'vstraus (list (vm/ecc-w 1 'straus 209 1024 214 0 0)))
-            (cons 'vxchk (list (w1 'sqr 36 8 1) (w1 'pack 40 209 0) (w1 'mul 40 40 88)
-                               (w1 'mul 40 40 36) (w1 'sub 36 0 40) (w1 'unpack 209 36 0)))
-            (cons 'tgodd (list (vm/ecc-w 1 'ldc 84 1152 0 4 0) (vm/ecc-w 1 'lookup 12 1024 220 2 32)
-                               (w1 'mul 36 12 96) (w1 'unpack 209 36 0) (w1 'mul 36 16 96) (w1 'unpack 214 36 0))))
-      (vm-variants "tc" 16 (lambda ((j int))
-                             (list (vm/ecc-w 1 'ldc 84 1152 0 4 0) (vm/ecc-w 1 'lookup 12 (* 64 j) 220 2 8)
-                                   (w1 'mul 36 12 96) (w1 'unpack 209 36 0) (w1 'mul 36 16 96) (w1 'unpack 214 36 0))) 0 nil)))
+            (cons 'combinv (list (vm/ecc-w 1 'invn 224 224 0 0 0))))
+      (vm-variants "tc" 16 (lambda ((j int)) (list (vm/ecc-w 1 'lookup 12 (* 64 j) 220 2 8))) 0
+                   (list (cons 'tcout (list (vm/ecc-w 1 'ldc 84 1024 0 4 0) (w1 'mul 36 12 96) (w1 'unpack 209 36 0)
+                                            (w1 'mul 36 16 96) (w1 'unpack 214 36 0)))))))
 
-  ;; Assembled P-256 field VM program and compile-time Montgomery tables (t0..t63, godd, constants).
-  ;; Compile-time assembled P-256 VM bytecode and Montgomery precomputation tables using Jacobian arithmetic
-  ;; plus single-inversion Montgomery batch normalization (1 egcd instead of 897, bit-identical output).
-  (defmacro p256-vm-code ()
+  ;; Public-data P-256 field VM programs: curve check, Q table, scalar inversion, wNAF-8/5 Straus and x-check.
+  ;; Data blocks: godd (64 entries) at 0..127, constants at 128..131.
+  (def- p256-pub-progs () -> (list (pair sym (list int)))
+    (list (cons 'qchk (list (vm/ecc-w 1 'ldc 84 128 0 4 0) (w1 'pack 100 209 0) (w1 'pack 104 214 0)
+                        (w1 'mul 100 100 88) (w1 'mul 104 104 88) (w1 'copy 108 84 0)
+                        (w1 'sqr 36 100 1) (w1 'mul 36 36 100) (w1 'add 40 100 100) (w1 'add 40 40 100)
+                        (w1 'sub 36 36 40) (w1 'add 36 36 92) (w1 'sqr 40 104 1) (w1 'sub 36 40 36)
+                        (w1 'unpack 209 36 0)))
+      (cons 'qtab (append (list (vm/ecc-w 1 'ldc 84 128 0 4 0) (w1 'pack 100 209 0) (w1 'pack 104 214 0)
+                                (w1 'mul 100 100 88) (w1 'mul 104 104 88) (w1 'copy 108 84 0))
+                          (vm-qtab-build)))
+      (cons 'qtab2 (vm-qtab-build))
+      (cons 'invn (list (vm/ecc-w 1 'invn 0 0 0 0 0)))
+      (cons 'invnp (list (vm/ecc-w 0 'invn 0 0 0 0 0)))
+      (cons 'vstraus (list (vm/ecc-w 1 'straus 209 0 214 0 0)))
+      (cons 'vxchk (list (w1 'sqr 36 8 1) (w1 'pack 40 209 0) (w1 'mul 40 40 88)
+                         (w1 'mul 40 40 36) (w1 'sub 36 0 40) (w1 'unpack 209 36 0)))
+      (cons 'tgodd (list (vm/ecc-w 1 'ldc 84 128 0 4 0) (vm/ecc-w 1 'lookup 12 0 220 2 32)
+                         (w1 'mul 36 12 96) (w1 'unpack 209 36 0) (w1 'mul 36 16 96) (w1 'unpack 214 36 0)))))
+
+  ;; True when VM program name belongs to p256-comb-progs rather than p256-pub-progs (macro-expansion time only).
+  (def- p256-comb-prog? ((name sym)) -> bool
+    (not (null (assoc name (p256-comb-progs)))))
+
+  ;; The program list holding VM program name.
+  (def- p256-progs-of ((name sym)) -> (list (pair sym (list int)))
+    (if (p256-comb-prog? name) (p256-comb-progs) (p256-pub-progs)))
+
+  ;; Compile-time assembled P-256 VM bytecode and Montgomery precomputation tables using Jacobian arithmetic plus
+  ;; single-inversion Montgomery batch normalization: t0..t63 and constants when comb? is t, else godd and constants.
+  (defmacro p256-vm-code (comb?)
     (let* ((p 115792089210356248762697446949407573530086143415290314195533631308867097853951)
            (b 41058363725152142129326129780047268409114441015993725554835256314039467401291)
            (r1 (mod 115792089237316195423570985008687907853269984665640564039457584007913129639936 p))
@@ -619,7 +631,7 @@
                     (if (= k n) acc (self self (jadd cur step) step (+ k 1) n (cons cur acc)))))
            (ctblp (lambda (self base j acc)
                     (if (= j 64) acc (self self (dbln dbln base 4) (+ j 1) (oddsp oddsp base (jdbl base) 0 8 acc)))))
-           (all-pts (reverse (oddsp oddsp gpt (jdbl gpt) 0 64 (ctblp ctblp gpt 0 nil))))
+           (all-pts (reverse (if comb? (ctblp ctblp gpt 0 nil) (oddsp oddsp gpt (jdbl gpt) 0 64 nil))))
            (bwd (lambda (self rpts prods acc out)
                   (if (null rpts) out
                     (let* ((pt (car rpts)) (zi (mod (* acc (car prods)) p)) (zi2 (mod (* zi zi) p))
@@ -636,46 +648,42 @@
                     (if (= j 64) (cons (reverse acc) xs)
                       (let ((tk (takek takek xs 8 nil)))
                         (self self (cdr tk) (+ j 1) (cons (cons (sym (cat "t" (str j))) (car tk)) acc))))))
-           (pt-res (packt packt all-m 0 nil))
-           (godd-w (car (takek takek (cdr pt-res) 64 nil)))
-           (blocks (append (car pt-res)
-                           (list (cons 'godd godd-w)
-                                 (cons 'consts (list r1 r2 (mod (* b r1) p) 1))))))
-      (vm/ecc-assemble (p256-vm-progs) blocks)))
+           (tables (if comb? (car (packt packt all-m 0 nil))
+                     (list (cons 'godd (car (takek takek all-m 64 nil))))))
+           (blocks (append tables (list (cons 'consts (list r1 r2 (mod (* b r1) p) 1))))))
+      (vm/ecc-assemble (if comb? (p256-comb-progs) (p256-pub-progs)) blocks)))
 
-  ;; Static P-256 field VM program and table string.
-  (def- p256-vm-code-str () -> str (p256-vm-code))
+  ;; Static comb (signing and key derivation) VM program and table string.
+  (def- p256-comb-code-str () -> str (p256-vm-code t))
+
+  ;; Static public-data (verification) VM program and table string.
+  (def- p256-pub-code-str () -> str (p256-vm-code nil))
+
+  ;; The code string call for VM program name.
+  (def- p256-code-of ((name sym)) -> (list sym)
+    (if (p256-comb-prog? name) '(p256-comb-code-str) '(p256-pub-code-str)))
 
   ;; Run P-256 field VM program name on st.
   (defmacro p256-vm-run (st name)
-    `(i64-vec-ecc ,st (p256-vm-code-str) ,(vm/ecc-range (p256-vm-progs) name 0) ,(vm/ecc-range (p256-vm-progs) name 1)))
+    `(i64-vec-ecc ,st ,(p256-code-of name) ,(vm/ecc-range (p256-progs-of name) name 0) ,(vm/ecc-range (p256-progs-of name) name 1)))
 
   ;; Run public-only P-256 field VM program name on st without dead-stack scrub (bit 8192 on hi).
   (defmacro p256-vm-run-noscrub (st name)
-    `(i64-vec-ecc ,st (p256-vm-code-str) ,(vm/ecc-range (p256-vm-progs) name 0)
-                  ,(+ 8192 (vm/ecc-range (p256-vm-progs) name 1))))
+    `(i64-vec-ecc ,st ,(p256-code-of name) ,(vm/ecc-range (p256-progs-of name) name 0)
+                  ,(+ 8192 (vm/ecc-range (p256-progs-of name) name 1))))
 
   ;; Run P-256 field VM program name on st and sanitize all lanes to 52-bit fixnum range (bit 4096 on hi).
   (defmacro p256-vm-run-san (st name)
-    `(i64-vec-ecc ,st (p256-vm-code-str) ,(vm/ecc-range (p256-vm-progs) name 0) ,(+ 4096 (vm/ecc-range (p256-vm-progs) name 1))))
+    `(i64-vec-ecc ,st ,(p256-code-of name) ,(vm/ecc-range (p256-progs-of name) name 0) ,(+ 4096 (vm/ecc-range (p256-progs-of name) name 1))))
 
   ;; Run variant i of equal-length P-256 program family name0, name1, ...
   (defmacro p256-vm-run-at (st name i)
     (let* ((n0 (sym (cat (str name) "0")))
-           (ps (p256-vm-progs))
+           (ps (p256-progs-of n0))
            (lo (vm/ecc-range ps n0 0))
            (sz (- (vm/ecc-range ps n0 1) lo)))
       `(let ((j# ,i))
-         (i64-vec-ecc ,st (p256-vm-code-str) (fx+ ,lo (fx* j# ,sz)) (fx+ ,lo (fx* (fx+ j# 1) ,sz))))))
-
-  ;; Run variant i of equal-length P-256 program family name0, name1, ... and sanitize lanes to 52-bit fixnum range.
-  (defmacro p256-vm-run-at-san (st name i)
-    (let* ((n0 (sym (cat (str name) "0")))
-           (ps (p256-vm-progs))
-           (lo (vm/ecc-range ps n0 0))
-           (sz (- (vm/ecc-range ps n0 1) lo)))
-      `(let ((j# ,i))
-         (i64-vec-ecc ,st (p256-vm-code-str) (fx+ ,lo (fx* j# ,sz)) (fx+ 4096 (fx+ ,lo (fx* (fx+ j# 1) ,sz)))))))
+         (i64-vec-ecc ,st ,(p256-code-of n0) (fx+ ,lo (fx* j# ,sz)) (fx+ ,lo (fx* (fx+ j# 1) ,sz))))))
 
   ;; Write all 64 comb digit (idx, neg) pairs into lanes 220..283 and 284..347 of st.
   (def- vm-load-digits ((st !i64-vec) (j i64) (k0 i64) (k1 i64) (k2 i64) (k3 i64) (k4 i64)) -> !i64-vec
@@ -711,7 +719,7 @@
   (def p256-comb-entry ((j i64) (m i64)) -> (pair str str)
     (if (or (fx< j 0) (fx> j 15) (fx< m 0) (fx> m 7))
       (cons "" "")
-      (vm-unpacked-xy (p256-vm-run-at-san (put (i64-vec-make 256 0) 220 m) tc j))))
+      (vm-unpacked-xy (p256-vm-run-san (p256-vm-run-at (put (i64-vec-make 256 0) 220 m) tc j) tcout))))
 
   ;; Test hook: affine bytes of the verification table entry (2i+1) * G for i in 0..31, else ("" . "").
   (def p256-godd-entry ((i i64)) -> (pair str str)
@@ -975,8 +983,8 @@
 
   ;; Run comb + scalar inversion in one P-256 field VM call: x in 209..213, k^-1 in 224..228.
   (defmacro p256-vm-run-comb-inv (st)
-    `(i64-vec-ecc ,st (p256-vm-code-str) ,(vm/ecc-range (p256-vm-progs) 'comb 0)
-                  ,(+ 4096 (vm/ecc-range (p256-vm-progs) 'combinv 1))))
+    `(i64-vec-ecc ,st (p256-comb-code-str) ,(vm/ecc-range (p256-comb-progs) 'comb 0)
+                  ,(+ 4096 (vm/ecc-range (p256-comb-progs) 'combinv 1))))
 
   ;; Constant-time x(k*G) + k^-1 mod N in one P-256 field VM call: x in 209..213, k^-1 in 224..228.
   (def- combx-mul-vm ((k32 str)) -> i64-vec
@@ -1194,14 +1202,16 @@
   (defmacro vm-lim-zero (st)
     `(fx= (fxor (at ,st 209) (fxor (at ,st 210) (fxor (at ,st 211) (fxor (at ,st 212) (at ,st 213))))) 0))
 
-  ;; Split a non-negative exact integer x < 2^256 directly into five 52-bit limbs (4 divisions, 0 string allocs).
+  ;; Split a non-negative exact integer x < 2^256 into five 52-bit limbs (4 divisions, no strings). The raw 64-bit vec
+  ;; stores narrow each limb without the f64 round trip that would link float formatting into small verifiers.
   (def- int->limbs52 ((x int)) -> (values i64 i64 i64 i64 i64)
-    (let* ((d52 4503599627370496)
-           (l0 (f64->int (f64 (mod x d52)))) (q1 (/ x d52))
-           (l1 (f64->int (f64 (mod q1 d52)))) (q2 (/ q1 d52))
-           (l2 (f64->int (f64 (mod q2 d52)))) (q3 (/ q2 d52))
-           (l3 (f64->int (f64 (mod q3 d52)))) (l4 (f64->int (f64 (/ q3 d52)))))
-      (values l0 l1 l2 l3 l4)))
+    (let* ((d52 4503599627370496) (q1 (/ x d52)) (q2 (/ q1 d52)) (q3 (/ q2 d52))
+           ((v !i64-vec) (i64-vec-set (i64-vec-make 5 0) 0 (mod x d52)))
+           ((v !i64-vec) (i64-vec-set v 1 (mod q1 d52)))
+           ((v !i64-vec) (i64-vec-set v 2 (mod q2 d52)))
+           ((v !i64-vec) (i64-vec-set v 3 (mod q3 d52)))
+           ((v !i64-vec) (i64-vec-set v 4 (/ q3 d52))))
+      (values (at v 0) (at v 1) (at v 2) (at v 3) (at v 4))))
 
   ;; Run X - r * Z^2 mod P inside st for 52-bit limbs (r0..r4) (unpacked canonical result in lanes 209..213;
   ;; keeps default stack scrub because the verification state may hold a confidential message digest).
