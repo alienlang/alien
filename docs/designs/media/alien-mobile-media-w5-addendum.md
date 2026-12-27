@@ -5,7 +5,7 @@ Status: approved v1.
 Closes every item the [Alien Mobile Media Design](alien-mobile-media-design.md) delegates to a W5 addendum (Sections 4.1, 4.6, 5, 6.5, 7.2, 8.2), including `lib/media_geom.aln` obligations P4 through P8.
 
 - **Parent design:** Alien Mobile Media Design (Sections 1.2, 4.1, 4.6, 5, 6.5, 7.2, 8.2, 9.5, 10.2).
-- **Bridge alignment:** [`lib/touch/bridges.aln`](../../../lib/touch/bridges.aln#L140) (`touch.bridge.media.v1`, `bridge-media-spec`, `mediabridgecfg-filter-chain`, `bridge-valid-id?`).
+- **Bridge alignment:** [`lib/touch/runtime_mods/bridges.aln`](../../../lib/touch/runtime_mods/bridges.aln#L140) (`touch.bridge.media.v1`, `bridge-media-spec`, `mediabridgecfg-filter-chain`, `bridge-valid-id?`).
 - **Golden YUV manifest:** [`tests/data/media/yuv_golden.manifest`](../../../tests/data/media/yuv_golden.manifest) and [`bench/media/yuv_arm.aln`](../../../bench/media/yuv_arm.aln).
 - **Execution-mode and arena scope (applies uniformly to all admission bounds in Sections 3, 4, 5, and 6):** bounds apply to AOT native (`sandbox = 0`) and `wasm32` builds outside any open `with-arena` frame (`arena-depth = 0`), where FBIP updates affine `!u8-vec` and `!strbuf` in place (as Design Section 9.5).
   - Pure `--caps none` code cannot query sandbox mode or arena depth, so no memory or work bound is claimed under JIT sandbox mode 2 (`sandbox = 2`), `--acr` parallel builds (Design Section 4.6), or calls under an open `with-arena` frame (`arena-depth > 0`) on pre-arena, outer, or sibling buffers.
@@ -47,7 +47,7 @@ Out-of-range parameters return a typed parameter error; formulas apply to `c in 
 
 ## 2. Versioned Camera Presets and G5 Benchmark Specification (H2, `lib/media_mods/media_pipeline.aln`)
 
-- `MEDIA_PRESET_VERSION = 1`. Preset IDs match `[a-z0-9-]` with length `1..64` (a strict subset of [`bridge-valid-id?`](../../../lib/touch/bridges.aln#L85)), so every ID passes `mediabridgecfg-filter-chain` validation in `bridge-media-spec` (`touch.bridge.media.v1`). Unknown IDs return a typed preset error.
+- `MEDIA_PRESET_VERSION = 1`. Preset IDs match `[a-z0-9-]` with length `1..64` (a strict subset of [`bridge-valid-id?`](../../../lib/touch/runtime_mods/bridges.aln#L85)), so every ID passes `mediabridgecfg-filter-chain` validation in `bridge-media-spec` (`touch.bridge.media.v1`). Unknown IDs return a typed preset error.
   - **`none`:** `()` (identity; straight-alpha validation still rejects `rgba8-premul` and YUV).
   - **`warm-film`:** `FilterColorMatrix (274 10 0 0  0 260 6 0  0 0 236 0)`, `FilterContrast 276`, `FilterVignette 90 96 256`, `FilterGrain 8 frame_seed`.
   - **`mono`:** `FilterSaturation 0`, `FilterContrast 294`, `FilterVignette 64 112 256`.

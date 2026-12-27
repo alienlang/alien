@@ -391,7 +391,7 @@
 
 ;; Break the equality boundary in a private temporary copy, not the verified source.
 (def- mutation-check ((dir str)) -> i64 (!fs !exec)
-  (let* ((source "lib/touch/verify_touch.aln")
+  (let* ((source "lib/touch/runtime_mods/verify_touch.aln")
          (original (read-file source))
          (before "(if (> worst rows) -11 0)")
          (after "(if (>= worst rows) -11 0)")
@@ -417,9 +417,9 @@
 
 ;; Pin the verified and runtime ASTs from the protocol guard to the wire window.
 (def- window-ast-check () -> i64 !fs-ro
-  (let* ((proof (parse-lisp (read-file "lib/touch/verify_touch.aln")))
-         (tree (parse-lisp (read-file "lib/touch/layout.aln")))
-         (wire (parse-lisp (read-file "lib/touch/reconcile.aln"))))
+  (let* ((proof (parse-lisp (read-file "lib/touch/runtime_mods/verify_touch.aln")))
+         (tree (parse-lisp (read-file "lib/touch/runtime_mods/layout.aln")))
+         (wire (parse-lisp (read-file "lib/touch/reconcile_mods/reconcile.aln"))))
     (check (contains-ast proof '(vf (/ scroll h))) "verified visible start expression")
     (check (contains-ast proof '(ve (mob-min total (/ (- (+ (+ scroll viewport) h) 1) h))))
            "verified visible end expression")

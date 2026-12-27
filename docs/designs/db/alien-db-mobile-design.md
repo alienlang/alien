@@ -11,7 +11,7 @@
 - **Status**: Approved (v33, maintainer decision per [`docs/design-review.md`](../../design-review.md), with post-v33 `ADML` trailing-CRC and `none`-mode amendments). Gate G-ADAPTER is closed in [`alien-db-mobile-storage-design.md`](alien-db-mobile-storage-design.md).
 - **Scope**: `lib/db_mobile/`, `ext/db_mobile/`, `tests/db_mobile/`, `bench/db_mobile/`, `bench/verify/db_mobile/`.
 - **Reuses (read-only)**: [`lib/db/`](../../../lib/db/) (`db.types`, `db.store`, `db.aql` operators, `db.vector` ), [`lib/db/embed_wasm_wal.aln`](../../../lib/db/embed_wasm_wal.aln) frame rules, [`lib/db/backup_enc.aln`](../../../lib/db/backup_enc.aln) (`ADBE`). Oracles only: `db.fts`, [`lib/store/crdt.aln`](../../../lib/store/crdt.aln) , [`lib/store/crdt_rga.aln`](../../../lib/store/crdt_rga.aln) ,
-  [`lib/touch/offline_sync.aln`](../../../lib/touch/offline_sync.aln) .
+  [`lib/touch/host_mods/offline_sync.aln`](../../../lib/touch/host_mods/offline_sync.aln) .
 - **Owner gates (Section 15)**: Runtime handles (`R1`) and external byte views (`R2`); Cryptography (`Section 10`); AlienDB HNSW snapshot codec and AQL row-source interface. Untouched without owners: `lib/db/`, `lib/touch/`, `lib/store/crdt*`, `src/`, `lib/crypto*`.
 
 ## Contents
@@ -124,7 +124,7 @@ App code (Swift/Kotlin/TS) calls an async typed API -> platform shell (`ext/db_m
 - **Row model & merge:** `cell` granularity (liveness register + per-column registers, `delete` writes `deleted` + `ERASED`) or `row` granularity (whole tuple). Total order `(version, rank, canonical_value)` makes deletes win ties; visible rows are complete and valid; v1 retains tombstones permanently.
 - **Reconciliation (`ADMC` v1):**
   - 120-bit SHA-256 row digests ordered by bijective `mix(pk)` inside a persistent radix fingerprint tree (leaf cap `64`). Stateless responder answers `roots`, `children`, `keys`, `rows`, `rows-for`, `push` (merging pushes atomically via `sync-merge` + `again` until published).
-  - Requester reconciles depth-first (`<= 16` batched prefixes, `<= 4` concurrent peer passes), converging in `<= 2 + E + K + T` exchanges (`E + K <= 17 * d`); rejects schema mismatches and invalid rows atomically. ([`touch.offline_sync`](../../../lib/touch/offline_sync.aln) stays a separate server-cursor outbox; `crdt_rga` is future work.)
+  - Requester reconciles depth-first (`<= 16` batched prefixes, `<= 4` concurrent peer passes), converging in `<= 2 + E + K + T` exchanges (`E + K <= 17 * d`); rejects schema mismatches and invalid rows atomically. ([`touch.offline_sync`](../../../lib/touch/host_mods/offline_sync.aln) stays a separate server-cursor outbox; `crdt_rga` is future work.)
 
 ## 10. Encryption (Requirements and Questions for the Cryptography Owners)
 

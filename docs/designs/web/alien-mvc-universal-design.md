@@ -10,7 +10,7 @@
 Alien ships four independent stacks on `origin/main`:
 
 1. **Web MVC (`lib/mvc/*`, 18 modules + `lib/web/*` + `lib/db/*`)**: `defschema`, `defmodel`, `defview` (`SafeHtmlBuilder`), `defroutes`, `defcontroller`, `MvcRepo` (`DiskDb` MVCC), `StreamBroker` (SSE `event: mvc-op` DOM patches), `defjob`, `defapp`; 128 theorems in `bench/verify/mvc/AlienMvcSafety.lean` (Lean 4.36.0, `0 sorry`).
-2. **AlienTouch + Web PWA (`lib/touch/*`, `ext/touch/{core,ios,android,web}/`)**: C11 engine (`am_vm`, `am_layout`, `am_reconcile`, `am_codec`, `am_runtime`), AOT C11, ARM64, `alien_mobile_vm.wasm`, frozen `AM_PROFILE_UI_V1 = 2`; `lib/touch/mvc.aln` shares `mvc.{core,changeset,schema}` (`deftouch-view`).
+2. **AlienTouch + Web PWA (`lib/touch/*`, `ext/touch/{core,ios,android,web}/`)**: C11 engine (`am_vm`, `am_layout`, `am_reconcile`, `am_codec`, `am_runtime`), AOT C11, ARM64, `alien_mobile_vm.wasm`, frozen `AM_PROFILE_UI_V1 = 2`; `lib/touch/runtime_mods/mvc.aln` shares `mvc.{core,changeset,schema}` (`deftouch-view`).
 3. **AlienOS (`lib/os*.aln`, `examples/alien_os/`)**: capability-actor microkernel; `--caps none` `OsProg` apps get `DirCap`, `FileCap`, `TxCap`, `RxCap`, `ClockCap`, `ConsoleCap` and move frames via `os-send-move` (`ERR_MOVED`).
 4. **AlienBrowser (`lib/browser/*`, `lib/web/aml.aln`)**: 20-domain browser on AlienOS; dual-serve AML (`web-negotiate-aml`, sealed `SafeAml` + `SafeHtml` fallback) and a validated `DisplayList` + `HitEntry` rasterizer (`lib/browser/paint.aln` over `raster`, `ttf`).
 
@@ -23,7 +23,7 @@ The seam is the compile-time application architecture, never a lowest-common-den
 - **Universal pure core (`--caps none --strict-types`; Native, Server, Desktop, AlienOS, AOT AlienTouch, `--target wasm32-web`)**: `M` = `defschema`, `Changeset`, strong params (`RawParams`/`PermittedParams`), `:expose` codecs, one checked `db.store` layer (`TableSchema`, MVCC, uniqueness, FK, `row-ver` CAS); `R` = canonical routes (Section 2.1; `RouteDoc` + `BearerScopeTable`, `AM_EV_DEEP_LINK`).
 - `C` = fail-closed `BeforeOutcome` guards + `AppCapSet` / `MvcEffect` (Section 2.1); `S` = `mvc-delta-v1` sync (Section 2.2).
 - **Document View (`mvc.view/defview`)** compiles to single-pass `SafeHtmlBuilder` (keeps the `>= 0.95x` matched-workload Raw AlienWeb target, SEO, CSS Grid, RTL); AML dual-serve uses explicit `web.aml/safe-aml-seal` + `web-negotiate-aml`, never implicit `defview -> AML`.
-- **App View (`mvc.universal/defui-view`)** compiles to `touch.ui/VNode` (`AM_PROFILE_UI_V1 = 2`) for iOS/Android/Web PWA (`AMBP v1` / `AMBC v1`), AlienOS (`mvc.display` -> `CompactDisplayFrame` `<= 3,900 B` inside the `4,096 B` frame ceiling -> separate `compositor` domain using unmodified `browser.paint/compositor-validate-display-list` + `compositor-paint-rgba`), and Desktop (`mvc.desktop` + `lib/touch/desktop_host.aln`).
+- **App View (`mvc.universal/defui-view`)** compiles to `touch.ui/VNode` (`AM_PROFILE_UI_V1 = 2`) for iOS/Android/Web PWA (`AMBP v1` / `AMBC v1`), AlienOS (`mvc.display` -> `CompactDisplayFrame` `<= 3,900 B` inside the `4,096 B` frame ceiling -> separate `compositor` domain using unmodified `browser.paint/compositor-validate-display-list` + `compositor-paint-rgba`), and Desktop (`mvc.desktop` + `lib/touch/host_mods/desktop_host.aln`).
 - **`.ambc` boundary**: `lib/touch/fe.aln` rejects `(module ...)`, `(import ...)`, generic structs/ADTs, user `defmacro`, unordered `map`, closures, floats, `!strbuf`, and limits integers to `I_MOB` (`[-2^58, 2^58 - 1]`). AOT/Native/Wasm32 import `examples/alienpic/mvc/schema.aln` and `store.aln` verbatim; `.ambc` uses a checked monomorphic projection from `tools/mvc/alien_mvc.aln gen touch-schema`. `db.store` never compiles through `lib/touch/fe.aln`.
 
 ### 1.3 Hard Invariants and Explicit Non-Goals
@@ -44,7 +44,7 @@ Additive modules (target LOC, cap `2,000` each):
 - `lib/mvc/sync_broker.aln` (~400, `!io !actors`): `SyncAttachGrant`, `sync-broker-sweep-watermark`, expiry disconnect, `sync-broker-revoke`, SSE over `web.sse` (Section 2.2).
 - `lib/mvc/display.aln` (~520, `--caps none`): `VNode` -> `browser.paint/DisplayCmd`, hit bindings, fingerprint, `CompactDisplayFrame` (Section 2.3).
 - `lib/mvc/os.aln` (~450, `--caps none`): 2-domain AlienOS runner, manifest, `FileCap` CAS, `G`-fixture isolation proofs (Section 2.4).
-- `lib/mvc/desktop.aln` (~380, `!fs !fs-ro !io !try`; `mvc.sync` delta import/export) and `lib/touch/desktop_host.aln` (~650, `--caps none`): Section 2.5.
+- `lib/mvc/desktop.aln` (~380, `!fs !fs-ro !io !try`; `mvc.sync` delta import/export) and `lib/touch/host_mods/desktop_host.aln` (~650, `--caps none`): Section 2.5.
 
 ### 2.1 Universal Capabilities, Effects, Canonical Routing, and `defui-view` (`lib/mvc/universal.aln`)
 
@@ -228,7 +228,7 @@ Over unmodified `os` + `os.ref` + `os.ref_life`:
 4. **Persistence**: `os-mvc-save-state` validates filename `[a-z0-9._-]{1,48}` and **whole snapshot `<= 65,536 B`**, opens/creates `FileCap` via `DirCap`, `os-write(file-cap, bytes)` returns the CAS-updated `FileCap` (`lib/os.aln:320`), surfacing `ERR_CAS`, `ERR_QUOTA`, `ERR_RIGHTS`, `ERR_PATH`, `ERR_RO`.
    - `os-mvc-submit-frame` handles `ERR_SIZE`, `ERR_DST`, `ERR_LIMIT` and calls `os-release-frame` on send failure. Reference `os.vfs` lives in kernel state; host disk persistence uses `os.host/os-host-run` or `mvc.desktop`.
 
-### 2.5 Native Desktop Adapter (`lib/mvc/desktop.aln` & `lib/touch/desktop_host.aln`)
+### 2.5 Native Desktop Adapter (`lib/mvc/desktop.aln` & `lib/touch/host_mods/desktop_host.aln`)
 
 1. **`lib/mvc/desktop.aln`** holds **ONE authoritative `stg/DiskDb` root** (no unsynced `DbEngine`).
    - Constants `DESKTOP-DB-MAX-ROWS = 1000000`, `DESKTOP-DB-CKPT-THRESH = 4194304` (4 MiB). `desktop-open-or-create(dir, mode, db-uuid)` (`lib/db/storage.aln:482`, `!fs !fs-ro !try`) inspects `dir` via checked `sys-readdir` (any error fails closed):
@@ -238,7 +238,7 @@ Over unmodified `os` + `os.ref` + `os.ref_life`:
    - App writes (tables `10..14`) and sync metadata (`cursor`, `outbox` in reserved table **`65500`**, disjoint from user tables `10..65499`) commit in **one `stg/disk-db-exec-txn-checked`**, ALWAYS adopting the replacement handle on BOTH `DiskTxnOk(ddb1, val)` and `DiskTxnErr(ddb1, err)` (`lib/db/storage.aln:45-48, 662-667`), checking `(stg/diskdb-fenced-p ddb1)`, and treating a fenced write as `RepoErrFenced` (uncertain; MUST NOT blind-retry), distinct from a domain rejection.
    - `desktop-close`: `(stg/disk-db-checkpoint ddb)`; on `Ok(ddb1)` record `fenced = (stg/diskdb-fenced-p ddb1)`, always `closed = (stg/disk-db-close ddb1)`, fail if `fenced` or `(not closed)`; on `Err(e)` always `closed = (stg/disk-db-close ddb)` (no leaked `lock-fd`/`wal-fd`) and return `Err(e)` (noting close failure).
    - `desktop-render` lays out via `mvc.display`, skips rasterization on an unchanged `mvc-display-frame-fingerprint`, and **always swaps in `(frame-seq, hit-bindings)`**.
-2. **`lib/touch/desktop_host.aln` (`touch.desktop_host`)**: pure-Alien host for `touch.app` + `touch.codec` (`AM_PROFILE_UI_V1 = 2`, distinct from `mvc.display`), 4-phase protocol per `docs/designs/touch/alien-ui-design.md` Section 4.2:
+2. **`lib/touch/host_mods/desktop_host.aln` (`touch.desktop_host`)**: pure-Alien host for `touch.app` + `touch.codec` (`AM_PROFILE_UI_V1 = 2`, distinct from `mvc.display`), 4-phase protocol per `docs/designs/touch/alien-ui-design.md` Section 4.2:
    - **Init**: `am_app_init_with_config_profile(AM_PROFILE_UI_V1, host_policy_mask, slab, slab_bytes, &cfg)` (`am_runtime.h`), pre-reserving the `AMEF` staging buffer (`AM_AMEF_MAX`) so post-commit staging cannot OOM.
    - **Turn & Measure**: encode `AMEV` bound to `am_app_committed_view_epoch` and committed node IDs -> `am_app_step`; on `AM_STATUS_MEASURE_PENDING` decode `AMMQ` -> `measure_text` -> encode `AMMR` -> `am_app_provide_measures` (`am_aot_rt.h`).
    - **Phase 1 (shadow-validate BEFORE commit)**: `AMBP` header/profile, `am_profile_prop_i32_admitted(AM_PROFILE_UI_V1, ...)` / `am_profile_prop_str_admitted(AM_PROFILE_UI_V1, ...)` (`am_protocol.h`), every op simulated on a shadow node table (`AM_VIEW_NATIVE` leafness, acyclicity, valid parent/child IDs, bounds); on failure `am_app_abort(app, token, AM_ABORT_VALIDATION)` + bounded `am_app_emit_recovery_reset` (max 2 attempts -> `FAULTED`).
@@ -276,7 +276,7 @@ One pure schema and one checked AlienDB store shared across all four targets (`e
    - `os.aln`: `ERR_ARG` switch-role denial, `ERR_PATH`, `ERR_RIGHTS`, `ERR_MOVED`, `ERR_CAS`, `ref-drain`, real compositor decode+validate+paint+release, 2-phase click round-trip, state-committed/frame-failed repaint.
    - `desktop.aln`: 4-arg `disk-db-open-mode`, empty-dir-only `disk-db-create`, partial-dir fail-closed, both-branch handle adoption, table `65500` atomic commit, fenced-handle/close-failure.
    - **4-platform E2E**: comment + like on `web_app.aln` emits `mvc-delta-v1` via `SyncBroker`, applied via `SyncCursor` in `touch_app.aln`, `desktop_app.aln`, `alienos_app.aln`; identical rows, idempotent `set-state` crash-replay, rejected XSS/invalid/unauthorized/duplicate-key/idempotency-conflict writes, verified Web HTML, Mobile `LayoutNode`, Desktop RGBA/PNG (pixel diff on like count change), AlienOS compositor canvas.
-2. **Desktop host**: `--strict-types` `-O1`/`-O2` parity and `alien-run` on `tests/touch/unit/test_desktop_host.aln` (over `lib/touch/desktop_host.aln`).
+2. **Desktop host**: `--strict-types` `-O1`/`-O2` parity and `alien-run` on `tests/touch/unit/test_desktop_host.aln` (over `lib/touch/host_mods/desktop_host.aln`).
    - Real `AM_PROFILE_UI_V1` loops (`app-step`, `cb.measure-text` / `AMMQ`/`AMMR`, shadow validate/`app-abort`/`app-emit-recovery-reset`, capability gating + `app-commit`/`app-read-effects`/`app-ack-effects`, commit-error injection for uncommitted `PATCH_PENDING` and uncertain states, Phase-3 failure recovery checking pre-swap input gating, FIFO non-overwrite, single dispatch, no input on unpublished frames) -> RGBA/PPM pixel goldens.
 3. **Wasm32 and Pure Profile**: `lib/mvc/{universal,sync}.aln` and `examples/alienpic/mvc/schema.aln` compile under `--target wasm32-web --strict-types`; `alien-mvc gen touch-schema` output compiles through `lib/touch/fe.aln`.
 4. **Planned proofs (`bench/verify/mvc/AlienMvcSafety.lean`)**: Lean 4.36.0 (`0 sorry`, `0 admit`, Init-only) abstract models **M7 `UniversalCapRouteSafety`** (attenuation monotonicity, mobile read-only mask separation, path hygiene).

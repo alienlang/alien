@@ -29,7 +29,7 @@ Strictly additive over `LEGACY_V1 (0)` and `WAVE3_V1 (1)`, gated by **`AM_PROFIL
   - Transforms around layout center `(w/2, h/2)` (`M = T * R * S`, positive = clockwise y-down; 3-host golden vector `(100,40)` on `200x100` -> `(140.000, 12.679)` ): `SCALE_Q8 (23, [16,4096])`, `TRANSLATE_X_Q4 (24)`, `TRANSLATE_Y_Q4 (25)`, `ROTATE_Q4 (26, [-5760,5760])`, `ANIM_DURATION_MS (27, [0,10000])`, `ANIM_CURVE (28, 0..3)`, `SHEET_DETENT (29, 0..2)`. iOS sets `bounds` /`center` (never `frame` ), Android recomputes pivot
     on frame change, Web isolates `left/top/width/height` from `transform`.
   - `NATIVE_KIND (108, [a-z0-9._-]{1,64})` & `NATIVE_CONFIG (109, UTF-8 <= 8,192 B, no NUL)` on `AM_VIEW_NATIVE` only.
-  - Exact fixed-point `(pinch-translate-delta ...)` in `lib/touch/dsl.aln` using frozen 91-entry Q16 quarter-wave cosine table.
+  - Exact fixed-point `(pinch-translate-delta ...)` in `lib/touch/runtime_mods/dsl.aln` using frozen 91-entry Q16 quarter-wave cosine table.
 - **New `AMEV` events (`15..18`, 44 B wire -> 8-field `AM_EVENT_TYPE_ID = 0x7D00` ):** `AM_EV_PINCH (15)` (`scale_q8`, two's-complement `focal_x/y_q4`, `phase 0..3` ), `AM_EV_PAN (16)` (parent-space `dx/dy_q4`, packed `i16` `vx/vy` ), `AM_EV_DOUBLE_TAP (17)` (local `x/y_q4` ), `AM_EV_NATIVE_EVENT (18)` (`int32_t event_code`, `arg1_u`, `arg2`, UTF-8 `0..4096 B` -> `""` when empty). Enforces `committed_view_epoch` drops, separated
   `(mount_gen, bind_gen)`, immutable copy-on-write `liveActiveGestures` ledger with atomic post-`FULL_RESET` cancel batching, `phase=1` coalescing, TAP-vs-DOUBLE_TAP arbitration, and pattern-only `EvPinch` /`EvPan`/`EvDoubleTap`/`EvNativeEvent`.
 - **Effects (`AM_EFF_NATIVE = 6`, `AM_CAP_NATIVE = 0x20U` ):** `<service_id>\n<body>` (`<= 8,192 B`, no NUL); post-commit Phase 2 intake with up to 3 ACK attempts + probe verification (preserved across snapshot recovery); portable flat-JSON & `https_url` validation for `native.share`, `native.clipboard`, `native.open_url`; Web trusted-provenance (`domEvent.isTrusted`) single-use `activationPermit` with strict FIFO flush before direct
@@ -66,7 +66,7 @@ Trusted host-compiled factories only (default-deny per-instance allowlists):
 
 ---
 
-## 6. Ergonomic Declarative UI DSL (`lib/touch/dsl.aln`)
+## 6. Ergonomic Declarative UI DSL (`lib/touch/runtime_mods/dsl.aln`)
 
 Pure `--caps none --strict-types` (`<= 600` LOC, fns `<= 80` LOC): `(pt n)`, `(rgba r g b a)` (sign-extended `int32_t`), `(pinch-fx ev)`, `(pinch-translate-delta ...)`, `(pan-vx/vy ev)`, and fluent `st*`/`p-*`/`on-*`/`ui-*` builders with 4-engine parity.
 

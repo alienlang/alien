@@ -1,4 +1,4 @@
-;;; tests/touch/unit/test_ui_v1_dsl.aln -- Golden vector verification for lib/touch/dsl.aln
+;;; tests/touch/unit/test_ui_v1_dsl.aln -- Golden vector verification for lib/touch/runtime_mods/dsl.aln
 ;;; Verifies ALL rgba_signed_i32, pinch_fx/pan_v, and all 13 pinch_translate_delta_vectors
 ;;; from tests/touch/fixtures/golden_ui_v1_vectors.json (ALIEN-UI-DESIGN sections 2.2.B.3 & 6).
 
@@ -452,7 +452,7 @@
       (check (= (d/interp-q16 0 -1152921504606846976 1) -72057594037927936)
              "interp-q16/trunc-div i61-min avoids negation wraparound")
       (check-reconcile-props-o1))
-    (print "[PASS] lib/touch/dsl.aln: all 13 pinch_translate_delta, 5 rgba, pinch-fx, pan-v & fluent builders")
+    (print "[PASS] lib/touch/runtime_mods/dsl.aln: all 13 pinch_translate_delta, 5 rgba, pinch-fx, pan-v & fluent builders")
     (print "[PASS] pure engine AM_PROFILE_UI_V1 render, sheet height & AM_EFF_NATIVE parity")
     (print "[PASS] pure engine §3.1 FULL_RESET OOM guard & am_rt_mk_str/am_rt_mk_vnode admission precedence")
     0))

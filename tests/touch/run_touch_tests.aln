@@ -10,7 +10,7 @@
 
 ;; All pure lib/touch modules are capability-free and are compiled
 ;; independently under strict types. The three reconcile_* sibling modules
-;; carry pure helpers extracted so lib/touch/reconcile.aln stays below the
+;; carry pure helpers extracted so lib/touch/reconcile_mods/reconcile.aln stays below the
 ;; 1,550 LOC comfort cap (Wave 9 Track 5 LOC split).
 (def- pure-touch-modules () -> (list str)
   (list "proto_ids" "ui" "dsl" "layout" "reconcile_wire" "reconcile_dryrun"

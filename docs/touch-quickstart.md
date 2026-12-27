@@ -178,7 +178,7 @@ Before shipping to the App Store, Google Play, or production Web:
 - **Zero-VM release audit:** Built via `touch_cli.aln pack` or `build --release --aot-only` with `0` VM, hot-reload, or dev-tape symbols (`am_reload_*`, `am_dev_tape*`, `am_vm_invoke` absent).
 - **Android 16 KB page alignment:** Verify `CMakeLists.txt` links with `-Wl,-z,max-page-size=16384` (required by Google Play on Android 15+).
 - **Web security & Mobile Safari verification:** Confirm `sri-manifest.json` digests match deployed files, strict CSP (`script-src 'self' 'wasm-unsafe-eval'`, zero inline script) is active, and the live bundle boots cleanly with zero horizontal overflow in iOS Mobile Safari.
-- **Keep optional pillars opt-in:** Use [`lib/touch/bridges.aln`](../lib/touch/bridges.aln) (`touch.bridge.{db,ml,audio,media}.v1`) only when needed so core UI bundles stay minimal (`0 B` core bloat).
+- **Keep optional pillars opt-in:** Use [`lib/touch/runtime_mods/bridges.aln`](../lib/touch/runtime_mods/bridges.aln) (`touch.bridge.{db,ml,audio,media}.v1`) only when needed so core UI bundles stay minimal (`0 B` core bloat).
 
 ## Related Documentation
 

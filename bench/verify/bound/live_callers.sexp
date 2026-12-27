@@ -114,16 +114,16 @@
 
 ("mvc.changeset"
   (root "mvc.changeset/cs-for-create"
-    (call "lib/touch/mvc.aln" cs-new
+    (call "lib/touch/runtime_mods/mvc.aln" cs-new
       (def _ ((d a)) -> _ (mvcs/cs-for-create 'mobile d)))
-    (call "lib/touch/mvc.aln" cs-for-create
+    (call "lib/touch/runtime_mods/mvc.aln" cs-for-create
       (def _ ((model-tag sym) (d a)) -> _ (mvcs/cs-for-create model-tag d)))
     (call "lib/mvc/schema.aln" emit-cs-body
       (if (eq op-sym 'create) `(mvc.changeset/cs-for-create (quote ,(sym n)) mvc_d) _))
     (call "examples/alienpic/mvc/alienpic_schema.aln" ap-changeset-comment
       (cs0 (chg/cs-for-create 'comment cand))))
   (root "mvc.changeset/cs-for-update"
-    (call "lib/touch/mvc.aln" cs-for-update
+    (call "lib/touch/runtime_mods/mvc.aln" cs-for-update
       (def _ ((model-tag sym) (expected-ver i64) (d a)) -> _ (mvcs/cs-for-update model-tag expected-ver d)))
     (call "lib/mvc/schema.aln" emit-cs-body
       (if (eq op-sym 'create) _ `(mvc.changeset/cs-for-update (quote ,(sym n)) ,ver-expr mvc_d))))
@@ -167,7 +167,7 @@
       ((res/Err _) (chg/cs-add-error cs k "type" "is not a valid boolean")))
     (call "lib/mvc/schema.aln" validator-form
       ((fx= (len mvc_v) 0) (mvc.changeset/cs-add-error ,cs ,f "required" "can't be blank")))
-    (call "lib/touch/mvc.aln" cs-add-error
+    (call "lib/touch/runtime_mods/mvc.aln" cs-add-error
       (def _ ((cs (mvcc/Changeset a)) (field str) (code str) (msg str)) -> _ (mvcs/cs-add-error cs field code msg))))
   (helper "mvc.changeset/cs-valid-p" "mvc.changeset/cs-write-refusal")
   (root "mvc.changeset/cs-write-refusal"

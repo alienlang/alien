@@ -8,7 +8,7 @@
 
 ## 1. Motivation & Hard Constraints
 
-Waves 11 and 12 added freestanding, zero-allocation C11 units (`ext/touch/core/am_layout_v2.{h,c}` and `ext/touch/core/am_primitives.{h,c}`) with bit-exact pure-Alien mirrors (`lib/touch/layout_v2.aln` and `lib/touch/primitives.aln`), while only `am_prim_sheet_anchor` was wired into Android JNI.
+Waves 11 and 12 added freestanding, zero-allocation C11 units (`ext/touch/core/am_layout_v2.{h,c}` and `ext/touch/core/am_primitives.{h,c}`) with bit-exact pure-Alien mirrors (`lib/touch/layout_v2.aln` and `lib/touch/runtime_mods/primitives.aln`), while only `am_prim_sheet_anchor` was wired into Android JNI.
 
 Wiring these subsystems end-to-end across iOS, Android, Web/Wasm32, and the CLI must satisfy every hard gate:
 

@@ -153,12 +153,12 @@ Every checked `AM_PROFILE_UI_V1` AlienTouch app defines a state `struct` plus th
 - **Ordered host effects:** Return `(cons next-state effects)` where `effects` is `nil` or a `(vec Effect)` created
   with `(make-effect kind payload)` (e.g. kind `3` haptic feedback `"light"` / `"medium"`, kind `6` native service
   dispatch such as `touch.bridge.db.v1`, `native.share`, `native.clipboard`, or `native.open_url`).
-- **Headless runtime API ([`lib/touch/app.aln`](../lib/touch/app.aln)):**
+- **Headless runtime API ([`lib/touch/runtime_mods/app.aln`](../lib/touch/runtime_mods/app.aln)):**
   - `app-init` / `app-init-profile` initialize an `(AppRuntime s)` from an `(AppSpec s)`.
   - `app-step` ingests `AMEV v1` event bytes and produces a staged `(pair (AppRuntime s) PatchEnvelope)` carrying the `AMBP v1` patch buffer.
   - `app-commit` / `app-abort` finalize or roll back the dual-epoch transaction; `app-read-effects` / `app-ack-effects` drain committed host effects.
 
-### Core View & Widget Primitives (`lib/touch/ui.aln`, `AM_VIEW_*`)
+### Core View & Widget Primitives (`lib/touch/runtime_mods/ui.aln`, `AM_VIEW_*`)
 
 Every widget takes a stable integer `key` (preserving native view identity and animations across frames) and a fixed-point `Style`. Lengths use **Q4 points (`16 = 1 pt`)**, and colors use packed signed 32-bit `RGBA` integers (`(dsl/rgba r g b a)`):
 
@@ -207,39 +207,39 @@ Setting `AM_PROP_A11Y_ROLE` (`104`, or `dsl/p-a11y-role`) to a `chrome:*` token 
   - `chrome:fab`: Floating action button with native elevation and touch feedback.
   - `chrome:glass_pill` and `chrome:heart_burst`: Translucent floating overlay pill (`UIVisualEffectView` blur on iOS) and spring reaction burst accent.
 
-### Styling, Q4 Layout & Layout Engine v2 (`lib/touch/{dsl,layout,layout_v2,primitives}.aln`)
+### Styling, Q4 Layout & Layout Engine v2 (`lib/touch/runtime_mods/{dsl,layout,primitives}.aln`, `lib/touch/layout_v2.aln`)
 
-- **Fluent Style & Prop Builders ([`lib/touch/dsl.aln`](../lib/touch/dsl.aln)):**
+- **Fluent Style & Prop Builders ([`lib/touch/runtime_mods/dsl.aln`](../lib/touch/runtime_mods/dsl.aln)):**
   - Unit & color helpers: `pt` (converts integer points to Q4), `rgba` (packs 8-bit `r g b a` into signed `i64`).
   - Style combinators: `st-default`, `st-size`, `st-min`, `st-max`, `st-flex`, `st-pad`, `st-pad-xy`, `st-gap`, `st-align`, `st-justify`, `st-align-self`.
   - Visual & layout props: `p-bg`, `p-fg`, `p-font`, `p-radius`, `p-border`, `p-opacity`, `p-z`, `p-clip`, `p-max-lines`, `p-text-align`.
   - Control, form & media props: `p-checked`, `p-enabled`, `p-text`, `p-placeholder`, `p-input-type`, `p-return-key`, `p-focused`, `p-asset`, `p-image-fit`, `p-image-aspect`, `p-image-uri`, `p-image-placeholder`, `p-refreshing`.
   - Accessibility & testing props: `p-a11y-label`, `p-a11y-role`, `p-a11y-traits`, `p-test-id`.
   - Transform, transition & sheet props: `p-scale`, `p-translate`, `p-rotate`, `p-anim`, `p-nav-transition`, `p-sheet-detent`, `p-native-kind`, `p-native-config`.
-- **Layout Engine v2 & Virtualized Primitives (`lib/touch/{layout_v2,primitives}.aln`):**
+- **Layout Engine v2 & Virtualized Primitives (`lib/touch/layout_v2.aln`, `lib/touch/runtime_mods/primitives.aln`):**
   - `VarList` (`varlist-build`, `varlist-set-height`, `varlist-prefix`, `varlist-find-offset`, `varlist-window`, `varlist-anchor-scroll`): `O(log N)` Fenwick-tree variable-height lists with scroll-anchor preservation during dynamic row updates.
   - Multi-column collections: `grid` / `grid-item` / `grid-window`, `masonry` / `masonry-item` / `masonry-window` / `masonry-column-window`, and `sticky-header` for pinned section headers.
   - Wrapping & RTL: `FlexWrapCfg` (`AM-WRAP-NOWRAP`, `AM-WRAP-WRAP`, `AM-WRAP-WRAP-REVERSE`), `AM-ALIGN-CONTENT-*`, `AM-JUSTIFY-*`, and `AM-DIR-LTR` / `AM-DIR-RTL` logical-to-physical inset resolution.
   - Rich text measurement: `TextSpan`, `text-clusters`, `measure-text`, and `text-cache` for deterministic multi-span line breaking and truncation.
 
-### Gestures, Events & 120 Hz Animation Physics (`lib/touch/{dsl,anim,primitives}.aln`)
+### Gestures, Events & 120 Hz Animation Physics (`lib/touch/runtime_mods/{dsl,anim,primitives}.aln`)
 
-- **Event & Gesture Bindings (`lib/touch/dsl.aln`):**
+- **Event & Gesture Bindings (`lib/touch/runtime_mods/dsl.aln`):**
   - `on-tap`, `on-double-tap`, `on-long-press`, `on-text-change`, `on-toggle`, `on-scroll`, `on-swipe`, `on-refresh`, `on-pinch`, `on-pan`, `on-native`.
-  - Pure gesture state machines ([`lib/touch/primitives.aln`](../lib/touch/primitives.aln)): `pull-step` (pull-to-refresh), `sheet-anchor` / `sheet-step` (multi-detent bottom sheets with keyboard avoidance), and `swipe-step` (swipeable list row actions).
-- **120 Hz Analytical Physics ([`lib/touch/anim.aln`](../lib/touch/anim.aln)):**
+  - Pure gesture state machines ([`lib/touch/runtime_mods/primitives.aln`](../lib/touch/runtime_mods/primitives.aln)): `pull-step` (pull-to-refresh), `sheet-anchor` / `sheet-step` (multi-detent bottom sheets with keyboard avoidance), and `swipe-step` (swipeable list row actions).
+- **120 Hz Analytical Physics ([`lib/touch/runtime_mods/anim.aln`](../lib/touch/runtime_mods/anim.aln)):**
   - Spring presets: `spring-snappy`, `spring-bouncy`, `spring-gentle`, `spring-stiff`, or `(spring-preset name)`.
   - Continuous retargeting without momentum discontinuity: `spring-start`, `spring-retarget`, `spring-step` (analytical sub-microsecond stepping over `dt-us`).
   - Scroll inertia, detents & hero transitions: `decay-default`, `decay-start`, `decay-step`, `rubber-band`, `project-resting`, `pick-detent`, `snap-detent`, `hero-eval` (shared-element rect interpolation), and `keyframe-table-new` / `interp-piecewise` for scroll-linked animations.
 
-### Native Bridges, MVC Routing & Offline Sync (`lib/touch/{bridges,mvc,offline_sync}.aln`)
+### Native Bridges, MVC Routing & Offline Sync (`lib/touch/runtime_mods/{bridges,mvc}.aln`, `lib/touch/host_mods/offline_sync.aln`)
 
-- **Opt-In 120 Hz Subsystem Bridges ([`lib/touch/bridges.aln`](../lib/touch/bridges.aln)):**
+- **Opt-In 120 Hz Subsystem Bridges ([`lib/touch/runtime_mods/bridges.aln`](../lib/touch/runtime_mods/bridges.aln)):**
   - `bridge-ml-spec` (`touch.bridge.ml.v1`), `bridge-audio-spec` (`touch.bridge.audio.v1`), `bridge-media-spec` (`touch.bridge.media.v1`), and `bridge-db-spec` (`touch.bridge.db.v1`) validate bridge configs and check `bridge-fits-120hz?` before registering off-UI-thread workers.
-- **Typed Changesets & Trie Routing ([`lib/touch/mvc.aln`](../lib/touch/mvc.aln)):**
+- **Typed Changesets & Trie Routing ([`lib/touch/runtime_mods/mvc.aln`](../lib/touch/runtime_mods/mvc.aln)):**
   - Form validation: `cs-new`, `cs-for-create`, `cs-for-update`, `validate-required`, `validate-length`, `validate-utf8-length`, `validate-range-i64`, `validate-inclusion`, `validate-format`, `validate-custom`, `cs-valid-p`, `cs-errors-for`.
   - Deep-link & screen routing: `compile-touch-routes`, `match-touch-route-table`, `route-param-str`, `route-param-i64`, `build-route-path`.
-- **Offline-First Sync ([`lib/touch/offline_sync.aln`](../lib/touch/offline_sync.aln)):**
+- **Offline-First Sync ([`lib/touch/host_mods/offline_sync.aln`](../lib/touch/host_mods/offline_sync.aln)):**
   - Backed by `AlienDB Mobile`: `offline-init-tables`, `offline-enqueue-op`, `offline-pending-ops`, `offline-mark-acked`, `offline-advance-cursor`, `offline-export-json`, and `offline-hydrate-json`.
 
 ### Build, Live Reload & Zero-Runtime Native Codegen Commands
@@ -282,13 +282,13 @@ build/alien-run --lib-dir lib examples/touch/emit_wasm.aln \
 AlienTouch pairs directly with **[Universal AlienMVC](mvc.md)** so iOS, Android, and Web PWA clients share the same domain models, `Changeset` validators, canonical deep-link routes, and live `mvc-delta-v1` sync protocol as AlienWeb servers, Native Desktop apps, and AlienOS domains:
 
 1. **AOT (`--out-obj`) and `wasm32-web` builds**:
-   - Import `mvc.{core,changeset,schema,universal,sync}` (and shared [`db.store`](../lib/db/store.aln) modules) directly alongside [`touch.ui`](../lib/touch/ui.aln) / [`touch.layout`](../lib/touch/layout.aln).
+   - Import `mvc.{core,changeset,schema,universal,sync}` (and shared [`db.store`](../lib/db/store.aln) modules) directly alongside [`touch.ui`](../lib/touch/runtime_mods/ui.aln) / [`touch.layout`](../lib/touch/runtime_mods/layout.aln).
    - Use `mvc.universal/defui-view` to author flat `:keyword` UI trees targeting `AM_PROFILE_UI_V1 = 2`, `mvc-caps->touch-mask` for explicit capability translation (keeping `CAP-DB-READ` strictly separate from `AM-CAP-STORAGE`), and `mvc.sync/SyncCursor` for gap-free delta sync.
 2. **Standalone `.ambc` Pure Profile builds**: because [`lib/touch/fe.aln`](../lib/touch/fe.aln) disallows modules, imports, generics, maps, and user macros, generate a self-contained monomorphic projection with:
    ```sh
    ./build/alien-mvc gen touch-schema Photo title:str caption:str likes:i64 --table-id 10 > photo_touch.aln
    ```
-3. **Native Desktop reuse**: [`lib/touch/desktop_host.aln`](../lib/touch/desktop_host.aln) drives the exact same `AM_PROFILE_UI_V1` app contract on desktop in pure Alien with the full 4-phase commit/recovery protocol and deterministic RGBA/PPM rasterizer.
+3. **Native Desktop reuse**: [`lib/touch/host_mods/desktop_host.aln`](../lib/touch/host_mods/desktop_host.aln) drives the exact same `AM_PROFILE_UI_V1` app contract on desktop in pure Alien with the full 4-phase commit/recovery protocol and deterministic RGBA/PPM rasterizer.
 
 See the **[AlienMVC User Guide (§9)](mvc.md#9-universal-alienmvc-alientouch-web-pwa-native-desktop--alienos)**, **[Alien App Builder Guide](app-builder.md)**, and the runnable **[Universal AlienPic Touch App](../examples/alienpic/mvc/touch_app.aln)**.
 
@@ -367,4 +367,4 @@ All low-level engine internals, wire framing, memory ownership invariants, host 
 - **[Frozen Binary Wire Protocols (`AMBP v1`, `AMEV v1`, `AMBC v1`)](touch-internals.md#3-frozen-contracts--binary-protocols):** Patch opcodes, 44-byte event records, effect packets, and the 48-byte aligned register VM specification ([`am_bc_spec.h`](../ext/touch/core/am_bc_spec.h)).
 - **[Layout, Keyed Reconciler & Dual-Epoch Ownership FSM](touch-internals.md#4-layout-reconciler-commit-state-machine--memory-ownership):** Integer Flexbox algorithm, LIS keyed diffing, window-relative `LazyList`, and transitive two-space GC compaction.
 - **[Native Host Adapters & Authenticated Hot-Reload Security](touch-internals.md#5-frozen-native-host-adapters--hot-reload-security-exttouch):** iOS `AMUIKitHost` / Android `AndroidViewBackend` contracts, mutual-HMAC `AMDV v2` reload protocol, and `-DALIEN_TOUCH_RELEASE` exclusion.
-- **[Formal Verification, Benchmark Methodology & Production Engine Details](touch-internals.md#6-formal-verification-libtouchverify_touchaln):** Lean 4 proof inventory (`510` public theorems), [`bench/touch/`](../bench/touch/) arm definitions, incremental compiler ([`inc_compile.aln`](../lib/touch/inc_compile.aln)), `AmDevTape` replay, DevTools inspector, and `AlienPic Studio`.
+- **[Formal Verification, Benchmark Methodology & Production Engine Details](touch-internals.md#6-formal-verification-libtouchruntime_modsverify_touchaln):** Lean 4 proof inventory (`510` public theorems), [`bench/touch/`](../bench/touch/) arm definitions, incremental compiler ([`inc_compile.aln`](../lib/touch/inc_compile.aln)), `AmDevTape` replay, DevTools inspector, and `AlienPic Studio`.

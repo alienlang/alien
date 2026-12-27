@@ -54,7 +54,7 @@
         (list (boundary "tests/mvc/mvc_guard_boundary_test.aln" "tests/mvc" "42")
               (bj/make-Native "tests/mvc/mvc_write_gate_acr_test.aln" (list "--lib-dir" "tests/mvc" "--acr" "--strict-types") (list "42")))
         (list "mvc.changeset/cs-for-create" "mvc.changeset/cs-for-update" "mvc.admin_core/admin-errs->changeset")
-        (qualify "touch.mvc/" (list "cs-new" "cs-for-create" "cs-for-update" "cs-add-error" "cs-valid-p") nil) (list "lib/mvc/shell_mods/admin_core.aln" "lib/touch/mvc.aln") nil)
+        (qualify "touch.mvc/" (list "cs-new" "cs-for-create" "cs-for-update" "cs-add-error" "cs-valid-p") nil) (list "lib/mvc/shell_mods/admin_core.aln" "lib/touch/runtime_mods/mvc.aln") nil)
       (make-Suite "mvc-sync" (list "mvc.sync") ""
         (list "result/result" "mvc.sync/sync-max-seq" "mvc.sync/sync-err" "mvc.sync/syncdelta" "mvc.sync/syncwireevent"
               "mvc.sync/syncstate" "mvc.sync/synccursor" "mvc.sync/resync-max" "mvc.sync/cursor-ret" "mvc.sync/cursor-with-state"
