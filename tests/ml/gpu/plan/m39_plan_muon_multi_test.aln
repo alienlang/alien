@@ -337,7 +337,7 @@
 ;; Runs Gate 1 and returns the 4 single-entry PTX modules (launch order).
 (def- gate-emit! ((tmp str)) -> (list str) (!io !fs !fs-ro !exec !net !try)
   (let* ((_c (run-ok! "emit_plan_ops_multi --caps none"
-                      (list "build/alien" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "--caps" "none" "--check-only" "--file" "ext/ml/kernels/emit_plan_ops_multi.aln")))
+                      (list "build/alien" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "--caps" "none" "--check-only" "--file" "ext/ml/kernels/emit_llm_mods/emit_plan_ops_multi.aln")))
          (_p (run-ok! "check-pure-aln-gpu --check" (list (alien-run) "--lib-dir" "lib" "tools/scripts/check-pure-aln-gpu.aln" "--check")))
          (pd (sh/realpath tmp))
          (r (sh/exec-env (list (cons "TMPDIR" pd)) (list (alien-run) "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pd "--only" "plan-ops") ""))

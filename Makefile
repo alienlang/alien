@@ -1043,8 +1043,8 @@ ML_GEN_PTX_NAMES := rt_cuda_gemm_sym_ptx.h rt_cublaslt_fp8_ptx.h rt_cuda_swish_l
 ML_GEN_PTX_HEADERS := $(addprefix $(ML_RT_BUILD)/,$(ML_GEN_PTX_NAMES))
 ML_GEN_PTX_STAMP := $(ML_RT_BUILD)/.gen_ptx_stamp
 # Full import closure of emit_shaders_cli.aln, which writes both shader headers.
-ML_SHADER_CLI_ALN_SRCS := lib/sh.aln lib/str.aln $(addprefix $(ML_RT_DIR)/kernels/,emit_shaders_cli.aln emit_ml_ptx_path.aln \
-	emit_vulkan_spirv_core.aln emit_vulkan_spirv.aln emit_metal_msl.aln)
+ML_SHADER_CLI_ALN_SRCS := lib/sh.aln lib/str.aln $(addprefix $(ML_RT_DIR)/kernels/,emit_shaders_cli.aln emit_llm_mods/emit_ml_ptx_path.aln \
+	emit_vulkan_spirv_core.aln emit_vulkan_spirv.aln emit_llm_mods/emit_metal_msl.aln)
 ML_GEN_SPIRV_HEADER := $(ML_RT_BUILD)/rt_vulkan_spirv_gen.h
 ML_SPV_LEAVES_O := $(ML_RT_BUILD)/vulkan_spirv_leaves.o
 ML_DLPACK_LEAVES_O := $(ML_RT_BUILD)/rt_dlpack_leaves.o
