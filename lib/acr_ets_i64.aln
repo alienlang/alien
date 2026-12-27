@@ -246,41 +246,41 @@
            (i64-ttl-drain tab tn w1 cmd now-ns now-ms evicted))
           (t
            (let* (((tn0 !i32-vec) (i32-vec-set tn hole -1))
-                  ((w2 !i64-vec) (core/i64t-shift-wheel tab tn0 w1 hole))
-                  ((tn1 !i32-vec) (core/i64t-shift-tnodes tab tn0 hole))
+                  (ne (core/i64t-next-empty-p tab hole))
+                  ((w2 !i64-vec) (if ne w1 (core/i64t-shift-wheel tab tn0 w1 hole)))
+                  ((tn1 !i32-vec) (if ne tn0 (core/i64t-shift-tnodes tab tn0 hole)))
                   ((tab1 !i64-vec) (core/i64t-del-slot tab hole)))
              (i64-ttl-drain tab1 tn1 w2 cmd now-ns now-ms (fx+ evicted 1))))))))
 
-  ;; Complete an i64 TTL-mode put after any needed growth, reply Ok, and loop.
-  (def- i64-ttl-put-finish ((tab !i64-vec) (tn !i32-vec) (w !i64-vec) (key i64) (val i64)
+  ;; Complete an i64 TTL-mode put after any needed growth (hit >= 0 updates in-place with zero re-hash; key 0 schedules wheel before nid0 update).
+  (def- i64-ttl-put-finish ((tab !i64-vec) (tn !i32-vec) (w !i64-vec) (hit i64) (key i64) (val i64)
                             (with-ttl bool) (exp-ms i64) (from (pid EtsI64Reply)) (ref i64)) -> sym (!io !actors)
-    (let* (((tab1 !i64-vec) (core/i64t-put-no-grow tab key val))
-           (slot (core/i64t-ret0 tab1)))
-      (i64-reply from (EtsI64ReplyOk ref))
-      (cond
-        ((fx= slot -2)
-         (let ((old-nid (core/i64t-nid0 tab1)))
-           (cond
-             (with-ttl
-              (let* (((w1 !i64-vec) (wh/wheel-schedule w old-nid -2 exp-ms))
-                     ((tab2 !i64-vec) (core/i64t-set-nid0 tab1 (wh/wheel-ret0 w1))))
-                (i64-shard-loop-ttl tab2 tn w1)))
-             ((fx>= old-nid 0)
-              (let* (((w1 !i64-vec) (wh/wheel-cancel w old-nid))
-                     ((tab2 !i64-vec) (core/i64t-set-nid0 tab1 -1)))
-                (i64-shard-loop-ttl tab2 tn w1)))
-             (t (i64-shard-loop-ttl tab1 tn w)))))
-        (with-ttl
-         (let* ((old-nid (i32-vec-ref tn slot))
-                ((w1 !i64-vec) (wh/wheel-schedule w old-nid slot exp-ms))
-                ((tn1 !i32-vec) (i32-vec-set tn slot (wh/wheel-ret0 w1))))
-           (i64-shard-loop-ttl tab1 tn1 w1)))
-        ((fx>= (i32-vec-ref tn slot) 0)
-         (let* ((old-nid (i32-vec-ref tn slot))
-                ((w1 !i64-vec) (wh/wheel-cancel w old-nid))
-                ((tn1 !i32-vec) (i32-vec-set tn slot -1)))
-           (i64-shard-loop-ttl tab1 tn1 w1)))
-        (t (i64-shard-loop-ttl tab1 tn w)))))
+    (i64-reply from (EtsI64ReplyOk ref))
+    (if (fx= key 0)
+      (let ((old-nid (core/i64t-nid0 tab)))
+        (cond
+          (with-ttl
+           (let* (((w1 !i64-vec) (wh/wheel-schedule w old-nid -2 exp-ms))
+                  ((tab1 !i64-vec) (core/i64t-set-nid0 (core/i64t-put-no-grow tab 0 val) (wh/wheel-ret0 w1))))
+             (i64-shard-loop-ttl tab1 tn w1)))
+          ((fx>= old-nid 0)
+           (let* (((w1 !i64-vec) (wh/wheel-cancel w old-nid))
+                  ((tab1 !i64-vec) (core/i64t-set-nid0 (core/i64t-put-no-grow tab 0 val) -1)))
+             (i64-shard-loop-ttl tab1 tn w1)))
+          (t (i64-shard-loop-ttl (core/i64t-put-no-grow tab 0 val) tn w))))
+      (let* (((tab1 !i64-vec) (if (fx>= hit 0) (core/i64t-set-val-at tab hit val) (core/i64t-put-no-grow tab key val)))
+             (slot (if (fx>= hit 0) hit (core/i64t-ret0 tab1)))
+             (old-nid (i32-vec-ref tn slot)))
+        (cond
+          (with-ttl
+           (let* (((w1 !i64-vec) (wh/wheel-schedule w old-nid slot exp-ms))
+                  ((tn1 !i32-vec) (i32-vec-set tn slot (wh/wheel-ret0 w1))))
+             (i64-shard-loop-ttl tab1 tn1 w1)))
+          ((fx>= old-nid 0)
+           (let* (((w1 !i64-vec) (wh/wheel-cancel w old-nid))
+                  ((tn1 !i32-vec) (i32-vec-set tn slot -1)))
+             (i64-shard-loop-ttl tab1 tn1 w1)))
+          (t (i64-shard-loop-ttl tab1 tn w))))))
 
   ;; Put or put-ttl in i64 TTL mode with atomic capacity pre-check, 2x growth, and wheel/tnodes remap.
   (def- i64-ttl-put ((tab !i64-vec) (tn !i32-vec) (w !i64-vec) (key i64) (val i64)
@@ -301,8 +301,8 @@
                 (ncap (core/i64t-cap ntab))
                 ((ntn !i32-vec) (core/i64t-remap-tnodes tab ntab tn (i32-vec-make ncap -1) 0 ocap))
                 ((nw !i64-vec) (core/i64t-remap-wheel tab ntab tn w 0 ocap)))
-           (i64-ttl-put-finish ntab ntn nw key val with-ttl exp-ms from ref)))
-        (t (i64-ttl-put-finish tab tn w key val with-ttl exp-ms from ref)))))
+           (i64-ttl-put-finish ntab ntn nw -1 key val with-ttl exp-ms from ref)))
+        (t (i64-ttl-put-finish tab tn w hit key val with-ttl exp-ms from ref)))))
 
   ;; Delete i64 key in TTL mode via backward-shift, cancelling any active TTL and shrinking if sparse.
   (def- i64-ttl-del ((tab !i64-vec) (tn !i32-vec) (w !i64-vec) (key i64)
@@ -320,21 +320,28 @@
          (let* ((old-nid (i32-vec-ref tn slot))
                 ((w1 !i64-vec) (if (fx>= old-nid 0) (wh/wheel-cancel w old-nid) w))
                 ((tn0 !i32-vec) (i32-vec-set tn slot -1))
-                ((w2 !i64-vec) (core/i64t-shift-wheel tab tn0 w1 slot))
-                ((tn1 !i32-vec) (core/i64t-shift-tnodes tab tn0 slot))
+                (ne (core/i64t-next-empty-p tab slot))
+                ((w2 !i64-vec) (if ne w1 (core/i64t-shift-wheel tab tn0 w1 slot)))
+                ((tn1 !i32-vec) (if ne tn0 (core/i64t-shift-tnodes tab tn0 slot)))
                 ((tab1 !i64-vec) (core/i64t-del-slot tab slot)))
            (i64-ttl-maybe-shrink tab1 tn1 w2))))))
 
-  ;; Atomically increment i64 counter in TTL mode with capacity pre-check, preserving any existing TTL.
+  ;; Atomically increment i64 counter in TTL mode with single-probe update and capacity pre-check, preserving any TTL.
   (def- i64-ttl-incr ((tab !i64-vec) (tn !i32-vec) (w !i64-vec) (key i64) (delta i64)
                       (from (pid EtsI64Reply)) (ref i64)) -> sym (!io !actors)
-    (let* ((cur-opt (core/i64t-get tab key))
-           (nxt (core/ets-i64-checked-add (if (null cur-opt) 0 cur-opt) delta))
-           (needs-grow (and (null cur-opt) (not (fx= key 0)) (core/i64t-needs-grow-p tab))))
+    (let* ((slot (core/i64t-find-slot tab key))
+           (cur (cond ((fx>= slot 0) (core/i64t-val-at tab slot))
+                      ((fx= slot -2) (core/i64t-val0 tab))
+                      (t 0)))
+           (nxt (core/ets-i64-checked-add cur delta))
+           (needs-grow (and (fx= slot -1) (not (fx= key 0)) (core/i64t-needs-grow-p tab))))
       (cond
         ((null nxt)
          (i64-reply from (EtsI64ReplyErr ref 'overflow))
          (i64-shard-loop-ttl tab tn w))
+        ((fx>= slot 0)
+         (i64-reply from (EtsI64ReplyInt ref nxt))
+         (i64-shard-loop-ttl (core/i64t-set-val-at tab slot nxt) tn w))
         ((and needs-grow (not (core/i64t-can-grow-p tab)))
          (i64-reply from (EtsI64ReplyErr ref 'capacity))
          (i64-shard-loop-ttl tab tn w))

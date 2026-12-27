@@ -200,9 +200,12 @@
   (def gcounter-value ((gc GCounter)) -> i64
     (map-fold (lambda ((acc i64) (_k str) (v i64)) -> i64 (sat-add acc v)) 0 (gcounter-counts gc)))
 
-  ;; Semilattice join of two grow-only counters via pointwise maximum.
+  ;; Semilattice join of two grow-only counters via pointwise maximum (zero-alloc when unchanged).
   (def gcounter-merge ((a GCounter) (b GCounter)) -> GCounter
-    (make-gcounter (merge-i64-maps (gcounter-counts a) (gcounter-counts b))))
+    (let* ((ca (gcounter-counts a))
+           (cb (gcounter-counts b))
+           (m (merge-i64-maps ca cb)))
+      (cond ((eq m ca) a) ((eq m cb) b) (t (make-gcounter m)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. PN-Counter (Positive-Negative Counter)
@@ -219,9 +222,15 @@
   ;; Return the signed net value (pos - neg) of a PN-Counter.
   (def pncounter-value ((pn PNCounter)) -> i64
     (fx- (gcounter-value (pncounter-pos pn)) (gcounter-value (pncounter-neg pn))))
-  ;; Semilattice join of two PN-Counters by merging pos and neg G-Counters independently.
+  ;; Semilattice join of two PN-Counters by merging pos and neg G-Counters independently (zero-alloc when unchanged).
   (def pncounter-merge ((a PNCounter) (b PNCounter)) -> PNCounter
-    (make-pncounter (gcounter-merge (pncounter-pos a) (pncounter-pos b)) (gcounter-merge (pncounter-neg a) (pncounter-neg b))))
+    (let* ((pa (pncounter-pos a)) (na (pncounter-neg a))
+           (pb (pncounter-pos b)) (nb (pncounter-neg b))
+           (pm (gcounter-merge pa pb)) (nm (gcounter-merge na nb)))
+      (cond
+        ((and (eq pm pa) (eq nm na)) a)
+        ((and (eq pm pb) (eq nm nb)) b)
+        (t (make-pncounter pm nm)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. LWW-Register (Last-Write-Wins Register)
@@ -289,19 +298,21 @@
                (t1 (union-bool-maps t0 edots)))
           (if (eq t1 t0) s (make-orset adds t1 (orset-clocks s)))))))
 
-  ;; Return t iff at least one dot in dot-map edots is absent from tombstones (0-closure fast path for 1-dot sets!).
+  ;; Return t iff at least one dot in dot-map edots is absent from tombstones (O(1) pigeonhole + 1-dot fast paths!).
   (def- any-live-dot-map ((edots (map str bool)) (tombs (map str bool))) -> bool
-    (cond
-      ((fx= (len edots) 0) nil)
-      ((fx= (len edots) 1) (not (has tombs (map-fold pick-bool-key "" edots))))
-      (t (map-fold (lambda ((live bool) (d str) (_v bool)) -> bool (if live t (not (has tombs d)))) nil edots))))
+    (let ((ne (len edots)))
+      (cond
+        ((fx= ne 0) nil)
+        ((fx> ne (len tombs)) t)
+        ((fx= ne 1) (not (has tombs (map-fold pick-bool-key "" edots))))
+        (t (map-fold (lambda ((live bool) (d str) (_v bool)) -> bool (if live t (not (has tombs d)))) nil edots)))))
 
   ;; Return t iff elem is currently present (has at least one non-tombstoned dot; single HAMT lookup!).
   (def orset-contains ((s ORSet) (elem str)) -> bool
     (let ((edots (get (orset-adds s) elem)))
       (if (null edots) nil (any-live-dot-map edots (orset-tombstones s)))))
 
-  ;; Return the sorted list of all elements currently present in the OR-Set (zero map-keys alloc + O(1) zero-tombstone fast path).
+  ;; Return the sorted list of all elements currently present in the OR-Set (O(1) zero-tombstone fast path).
   (def orset-elements ((s ORSet)) -> (list str)
     (let* ((tombs (orset-tombstones s))
            (has-t (fx> (len tombs) 0))
@@ -329,12 +340,15 @@
                      ((fx>= (len aa) (len ab)) (map-fold orset-merge-step aa ab))
                      (t (map-fold orset-merge-step ab aa))))
              (ta (orset-tombstones a))
-             (tombs (union-bool-maps ta (orset-tombstones b)))
+             (tb (orset-tombstones b))
+             (tombs (union-bool-maps ta tb))
              (ca (orset-clocks a))
-             (clocks (merge-i64-maps ca (orset-clocks b))))
-        (if (and (eq adds aa) (eq tombs ta) (eq clocks ca))
-          a
-          (make-orset adds tombs clocks)))))
+             (cb (orset-clocks b))
+             (clocks (merge-i64-maps ca cb)))
+        (cond
+          ((and (eq adds aa) (eq tombs ta) (eq clocks ca)) a)
+          ((and (eq adds ab) (eq tombs tb) (eq clocks cb)) b)
+          (t (make-orset adds tombs clocks))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. MV-Register (Multi-Value Register with Vector Clocks)
@@ -412,21 +426,64 @@
     (cond ((fx< n 10) 1) ((fx< n 100) 2) ((fx< n 1000) 3) ((fx< n 10000) 4) ((fx< n 100000) 5)
           (t (dec-digits-hi (fx/ n 100000) 5))))
 
-  ;; Precompute canonical key and vector-clock summary for one MVEntry (single !strbuf fast path for ALL 1-entry VCs with c1>=0).
+  ;; Materialize the canonical key string for a 1-entry VC {k1: c1} with value v (cold/mixed fallback only).
+  (def- mvprep-1vc-key ((k1 str) (c1 i64) (v str)) -> str
+    (let* ((kl (len k1)) (cksl (fx+ (fx+ (dec-digits kl) (dec-digits c1)) (fx+ kl 3)))
+           ((sb0 !strbuf) (strbuf-new (fx+ (fx+ cksl (len v)) 16)))
+           ((sb1 !strbuf) (strbuf-push-byte! (sb-enc-str! (sb-enc-uint-delim! sb0 cksl 58) k1) 61)))
+      (strbuf-to-str (sb-enc-str! (sb-enc-uint-delim! sb1 c1 59) v))))
+
+  ;; Materialize canonical key string for an MVPrep (O(1) field read when already built, else mvprep-1vc-key).
+  (def- mvprep-key-str ((p MVPrep)) -> str
+    (let ((k (mvprep-key p)))
+      (if (fx> (len k) 0) k (mvprep-1vc-key (mvprep-pk p) (mvprep-pv p) (mventry-val (mvprep-entry p))))))
+
+  ;; Three-way comparison of full canonical key strings, building a key only when the MVPrep does not already hold one.
+  (def- mvprep-cmp-str ((a MVPrep) (b MVPrep)) -> i64
+    (let ((sa (mvprep-key-str a)) (sb (mvprep-key-str b)))
+      (cond ((equal sa sb) 0) ((str-lt sa sb) -1) (t 1))))
+
+  ;; Three-way comparison (-1 / 0 / +1) of two MVPrep items in exact canonical key bytewise order, without allocating when
+  ;; both hold an unbuilt key (1-entry positive VC). Falls back to mvprep-cmp-str when either key is prebuilt, the clock
+  ;; lengths differ in digit count, equal clock lengths split differently between key and count, or only value lengths differ.
+  (def- mvprep-cmp ((a MVPrep) (b MVPrep)) -> i64
+    (let ((ka (mvprep-key a)) (kb (mvprep-key b)))
+      (if (and (fx= (len ka) 0) (fx= (len kb) 0))
+        (let* ((k1a (mvprep-pk a)) (c1a (mvprep-pv a)) (kla (len k1a))
+               (k1b (mvprep-pk b)) (c1b (mvprep-pv b)) (klb (len k1b))
+               (dca (dec-digits c1a)) (dcb (dec-digits c1b))
+               (cka (fx+ (fx+ (dec-digits kla) dca) (fx+ kla 3)))
+               (ckb (fx+ (fx+ (dec-digits klb) dcb) (fx+ klb 3))))
+          (cond
+            ((and (not (fx= cka ckb)) (fx= (dec-digits cka) (dec-digits ckb))) (if (fx< cka ckb) -1 1))
+            ((and (fx= cka ckb) (fx= kla klb) (fx= dca dcb))
+             (cond
+               ((not (equal k1a k1b)) (if (str-lt k1a k1b) -1 1))
+               ((not (fx= c1a c1b)) (if (fx< c1a c1b) -1 1))
+               (t
+                (let ((va (mventry-val (mvprep-entry a))) (vb (mventry-val (mvprep-entry b))))
+                  (if (fx= (len va) (len vb))
+                    (cond ((equal va vb) 0) ((str-lt va vb) -1) (t 1))
+                    (mvprep-cmp-str a b))))))
+            (t (mvprep-cmp-str a b))))
+        (mvprep-cmp-str a b))))
+
+  ;; Strict less-than on MVPrep in exact canonical key order (allocates only where mvprep-cmp uses mvprep-cmp-str).
+  (def- mvprep-lt ((a MVPrep) (b MVPrep)) -> bool (fx< (mvprep-cmp a b) 0))
+
+  ;; Precompute vector-clock summary for one MVEntry (zero-strbuf fast path for 1-entry positive VCs!).
   (def- prep-mventry ((e MVEntry)) -> MVPrep
     (let* ((vc (mventry-vc e)) (v (mventry-val e)) (nvc (len vc))
            (k1 (if (fx= nvc 1) (map-fold pick-i64-key "" vc) ""))
            (c1 (if (fx= nvc 1) (get-or vc k1 0) -1)))
-      (if (fx>= c1 0)
-        (let* ((kl (len k1)) (cksl (fx+ (fx+ (dec-digits kl) (dec-digits c1)) (fx+ kl 3)))
-               ((sb0 !strbuf) (strbuf-new (fx+ (fx+ cksl (len v)) 16)))
-               ((sb1 !strbuf) (strbuf-push-byte! (sb-enc-str! (sb-enc-uint-delim! sb0 cksl 58) k1) 61))
-               ((sb2 !strbuf) (sb-enc-str! (sb-enc-uint-delim! sb1 c1 59) v)) (pos (fx> c1 0)))
-          (make-mvprep (strbuf-to-str sb2) e vc nil (if pos 1 0) (if pos c1 0) (if pos k1 "") (if pos c1 0)))
-        (bind ((cks str) (pairs (list (pair str i64))) (cnt i64) (sum i64) (pk str) (pv i64))
-              (prep-vc-loop (map-keys vc) vc (strbuf-new (fx+ (fxshl nvc 4) 16)) nil 0 0 "" 0)
-          (let (((sb !strbuf) (strbuf-new (fx+ (len cks) (fx+ (len v) 24)))))
-            (make-mvprep (strbuf-to-str (sb-enc-str! (sb-enc-str! sb cks) v)) e vc pairs cnt sum pk pv))))))
+      (cond
+        ((fx> c1 0) (make-mvprep "" e vc nil 1 c1 k1 c1))
+        ((fx= c1 0) (make-mvprep (mvprep-1vc-key k1 0 v) e vc nil 0 0 "" 0))
+        (t
+         (bind ((cks str) (pairs (list (pair str i64))) (cnt i64) (sum i64) (pk str) (pv i64))
+               (prep-vc-loop (map-keys vc) vc (strbuf-new (fx+ (fxshl nvc 4) 16)) nil 0 0 "" 0)
+           (let (((sb !strbuf) (strbuf-new (fx+ (len cks) (fx+ (len v) 24)))))
+             (make-mvprep (strbuf-to-str (sb-enc-str! (sb-enc-str! sb cks) v)) e vc pairs cnt sum pk pv)))))))
 
   ;; Return t iff every positive (k . v) pair in ps has v <= b[k] (zero map-keys allocation).
   (def- prep-vc-leq ((ps (list (pair str i64))) (b (map str i64))) -> bool
@@ -481,12 +538,12 @@
   (def- append-mventries ((a (list MVEntry)) (b (list MVEntry))) -> (list MVEntry)
     (rev-append-mv (rev-append-mv a nil) b))
 
-  ;; Merge two ascending MVPrep lists using precomputed canonical keys (zero key recomputation).
+  ;; Merge two ascending MVPrep lists using zero-alloc canonical key order.
   (def- merge-prep-lists ((a (list MVPrep)) (b (list MVPrep)) (acc (list MVPrep))) -> (list MVPrep)
     (cond
       ((null a) (rev-append-prep acc b))
       ((null b) (rev-append-prep acc a))
-      ((str-lt (mvprep-key (car b)) (mvprep-key (car a))) (merge-prep-lists a (cdr b) (cons (car b) acc)))
+      ((mvprep-lt (car b) (car a)) (merge-prep-lists a (cdr b) (cons (car b) acc)))
       (t (merge-prep-lists (cdr a) b (cons (car a) acc)))))
 
   ;; Build 2-element ascending MVPrep runs directly (halves merge-sort passes and cons churn on 4+ entries).
@@ -498,7 +555,7 @@
        (let ((p0 (prep-mventry (car xs)))
              (p1 (prep-mventry (cadr xs))))
          (msort-prep-init (cddr xs)
-           (cons (if (str-lt (mvprep-key p1) (mvprep-key p0)) (list p1 p0) (list p0 p1)) acc))))))
+           (cons (if (mvprep-lt p1 p0) (list p1 p0) (list p0 p1)) acc))))))
 
   ;; Perform one pairwise merge pass over sorted MVPrep runs.
   (def- msort-prep-pass ((runs (list (list MVPrep))) (acc (list (list MVPrep)))) -> (list (list MVPrep))
@@ -516,17 +573,17 @@
 
   ;; Single-pass MVPrep builder verifying strict descending (asc=nil) or ascending (asc=t) key order + max-sum.
   ;; Returns (values ok asc-list max-sum); falls back cleanly to merge-sort on unsorted or duplicate inputs.
-  (def- prep-ordered ((xs (list MVEntry)) (asc bool) (prev (? str)) (ms i64) (acc (list MVPrep)))
+  (def- prep-ordered ((xs (list MVEntry)) (asc bool) (prev (? MVPrep)) (ms i64) (acc (list MVPrep)))
       -> (values bool (list MVPrep) i64)
     (if (null xs)
       (values t (if asc (rev-append-prep acc nil) acc) ms)
-      (let* ((p (prep-mventry (car xs))) (k (mvprep-key p))
-             (ord (or (null prev) (if asc (str-lt prev k) (str-lt k prev)))))
+      (let* ((p (prep-mventry (car xs)))
+             (ord (or (null prev) (if asc (mvprep-lt prev p) (mvprep-lt p prev)))))
         (if (not ord) (values nil nil 0)
           (let ((s (mvprep-sum p)))
-            (prep-ordered (cdr xs) asc k (if (fx> s ms) s ms) (cons p acc)))))))
+            (prep-ordered (cdr xs) asc p (if (fx> s ms) s ms) (cons p acc)))))))
 
-  ;; Linear merge + deduplication + max-sum over two strictly ascending MVPrep lists (0 merge-sort passes!).
+  ;; Linear merge + deduplication + max-sum over two strictly ascending MVPrep lists (single 3-way cmp, 0 sort passes!).
   (def- merge-dedup-prep ((a (list MVPrep)) (b (list MVPrep)) (ms i64) (acc (list MVPrep)))
       -> (values (list MVPrep) i64)
     (cond
@@ -536,25 +593,24 @@
       ((null b)
        (let ((p (car a))) (merge-dedup-prep (cdr a) b (if (fx> (mvprep-sum p) ms) (mvprep-sum p) ms) (cons p acc))))
       (t
-       (let* ((pa (car a)) (pb (car b)) (ka (mvprep-key pa)) (kb (mvprep-key pb)) (eqk (equal ka kb))
-              (ltb (and (not eqk) (str-lt kb ka))) (p (if ltb pb pa)) (s (mvprep-sum p)))
-         (merge-dedup-prep (if ltb a (cdr a)) (if (or eqk ltb) (cdr b) b) (if (fx> s ms) s ms) (cons p acc))))))
+       (let* ((pa (car a)) (pb (car b)) (c (mvprep-cmp pa pb))
+              (ltb (fx> c 0)) (p (if ltb pb pa)) (s (mvprep-sum p)))
+         (merge-dedup-prep (if ltb a (cdr a)) (if (fx>= c 0) (cdr b) b) (if (fx> s ms) s ms) (cons p acc))))))
 
   ;; Finalize deduplicated sorted MVPrep list with max-sum into canonical maximal antichain.
   (def- mv-finish-uniq ((uniq (list MVPrep)) (ms i64)) -> (list MVEntry)
     (rev-append-mv (filter-maximal-prep uniq uniq (if (fx< ms (crdt-fx-cap)) ms -1) nil) nil))
 
-  ;; Deduplicate adjacent equal precomputed keys in a sorted MVPrep list and track max positive VC sum in one pass.
-  (def- dedup-sorted-prep ((xs (list MVPrep)) (prev-key (? str)) (max-sum i64) (acc (list MVPrep)))
+  ;; Deduplicate adjacent equal entries in a sorted MVPrep list and track max positive VC sum in one pass.
+  (def- dedup-sorted-prep ((xs (list MVPrep)) (prev (? MVPrep)) (max-sum i64) (acc (list MVPrep)))
       -> (values (list MVPrep) i64)
     (if (null xs)
       (values (rev-append-prep acc nil) max-sum)
-      (let* ((p (car xs))
-             (k (mvprep-key p)))
-        (if (and (not (null prev-key)) (equal k prev-key))
-          (dedup-sorted-prep (cdr xs) prev-key max-sum acc)
+      (let ((p (car xs)))
+        (if (and (not (null prev)) (fx= (mvprep-cmp prev p) 0))
+          (dedup-sorted-prep (cdr xs) prev max-sum acc)
           (let ((s (mvprep-sum p)))
-            (dedup-sorted-prep (cdr xs) k (if (fx> s max-sum) s max-sum) (cons p acc)))))))
+            (dedup-sorted-prep (cdr xs) p (if (fx> s max-sum) s max-sum) (cons p acc)))))))
 
   ;; Zero-closure fold step counting positive (> 0) components in a vector clock.
   (def- vc-pos-step ((c i64) (_k str) (v i64)) -> i64 (if (fx> v 0) (fx+ c 1) c))
@@ -593,43 +649,49 @@
     (let ((b (mventry-vc hi)))
       (all-vc-lt-loop xs b (vc-pos-count b))))
 
-  ;; Order and deduplicate two concurrent MVEntry items by canonical key (deduplicates 4 identical fallback sites).
-  (def- mv-pair-ord ((e0 MVEntry) (e1 MVEntry)) -> (list MVEntry)
-    (let ((p0 (mvprep-key (prep-mventry e0))) (p1 (mvprep-key (prep-mventry e1))))
-      (cond ((equal p0 p1) (list e0)) ((str-lt p1 p0) (list e1 e0)) (t (list e0 e1)))))
+  ;; Order two entries where neither dominates: 0 = equal canonical keys (keep e0), 2 = order (e0 e1), 3 = order (e1 e0).
+  (def- mv-pair-ord-code ((e0 MVEntry) (e1 MVEntry)) -> i64
+    (let ((c (mvprep-cmp (prep-mventry e0) (prep-mventry e1))))
+      (cond ((fx= c 0) 0) ((fx> c 0) 3) (t 2))))
+
+  ;; Classify causal dominance and canonical order of two MVEntry items (0=e0, 1=e1, 2=(e0 e1), 3=(e1 e0)).
+  ;; Shared by mv-normalize and mvreg-merge so a dominated 1x1 merge returns a or b itself.
+  (def- mv-pair-winner ((e0 MVEntry) (e1 MVEntry)) -> i64
+    (let ((vc0 (mventry-vc e0)) (vc1 (mventry-vc e1)))
+      (cond
+        ((eq e0 e1) 0)
+        ((eq vc0 vc1)
+         (let ((v0 (mventry-val e0)) (v1 (mventry-val e1)))
+           (cond
+             ((or (eq v0 v1) (equal v0 v1)) 0)
+             ((fx= (len v0) (len v1)) (if (str-lt v1 v0) 3 2))
+             (t (mv-pair-ord-code e0 e1)))))
+        ((and (fx= (len vc0) 1) (fx= (len vc1) 1))
+         (let* ((k0 (map-fold pick-i64-key "" vc0)) (v0 (get-or vc0 k0 0))
+                (k1 (map-fold pick-i64-key "" vc1)) (v1 (get-or vc1 k1 0)))
+           (cond
+             ((equal k0 k1)
+              (cond
+                ((and (fx< v0 v1) (fx> v1 0)) 1)
+                ((and (fx< v1 v0) (fx> v0 0)) 0)
+                ((and (fx= v0 v1) (equal (mventry-val e0) (mventry-val e1))) 0)
+                (t (mv-pair-ord-code e0 e1))))
+             ((and (fx<= v0 0) (fx> v1 0)) 1)
+             ((and (fx<= v1 0) (fx> v0 0)) 0)
+             ((and (fx> v0 0) (fx> v1 0) (fx= (len k0) (len k1)) (fx= (dec-digits v0) (dec-digits v1)))
+              (if (str-lt k1 k0) 3 2))
+             (t (mv-pair-ord-code e0 e1)))))
+        ((vc-strictly-lt-lazy vc0 vc1) 1)
+        ((vc-strictly-lt-lazy vc1 vc0) 0)
+        (t (mv-pair-ord-code e0 e1)))))
 
   ;; Canonical MV entry set: 0-alloc 1-entry-VC fast path + single-pass dominance check on 2-entry sets, else sort+dedup+max.
   (def- mv-normalize ((xs (list MVEntry))) -> (list MVEntry)
     (cond
       ((or (null xs) (null (cdr xs))) xs)
       ((null (cddr xs))
-       (let* ((e0 (car xs)) (e1 (cadr xs)) (vc0 (mventry-vc e0)) (vc1 (mventry-vc e1)))
-         (cond
-           ((eq e0 e1) (list e0))
-           ((eq vc0 vc1)
-            (let ((v0 (mventry-val e0)) (v1 (mventry-val e1)))
-              (cond
-                ((or (eq v0 v1) (equal v0 v1)) (list e0))
-                ((fx= (len v0) (len v1)) (if (str-lt v1 v0) (list e1 e0) (list e0 e1)))
-                (t (mv-pair-ord e0 e1)))))
-           ((and (fx= (len vc0) 1) (fx= (len vc1) 1))
-            (let* ((k0 (map-fold pick-i64-key "" vc0)) (v0 (get-or vc0 k0 0))
-                   (k1 (map-fold pick-i64-key "" vc1)) (v1 (get-or vc1 k1 0)))
-              (cond
-                ((equal k0 k1)
-                 (cond
-                   ((and (fx< v0 v1) (fx> v1 0)) (list e1))
-                   ((and (fx< v1 v0) (fx> v0 0)) (list e0))
-                   ((and (fx= v0 v1) (equal (mventry-val e0) (mventry-val e1))) (list e0))
-                   (t (mv-pair-ord e0 e1))))
-                ((and (fx<= v0 0) (fx> v1 0)) (list e1))
-                ((and (fx<= v1 0) (fx> v0 0)) (list e0))
-                ((and (fx> v0 0) (fx> v1 0) (fx= (len k0) (len k1)) (fx= (dec-digits v0) (dec-digits v1)))
-                 (if (str-lt k1 k0) (list e1 e0) (list e0 e1)))
-                (t (mv-pair-ord e0 e1)))))
-           ((vc-strictly-lt-lazy vc0 vc1) (list e1))
-           ((vc-strictly-lt-lazy vc1 vc0) (list e0))
-           (t (mv-pair-ord e0 e1)))))
+       (let* ((e0 (car xs)) (e1 (cadr xs)) (w (mv-pair-winner e0 e1)))
+         (case w (0 (list e0)) (1 (list e1)) (2 (list e0 e1)) (else (list e1 e0)))))
       (t
        (bind ((ok bool) (uniq (list MVPrep)) (max-sum i64)) (prep-ordered xs nil nil 0 nil)
          (if ok
@@ -643,7 +705,9 @@
       (cond
         ((or (eq a b) (null eb)) a)
         ((null ea) b)
-        ((and (null (cdr ea)) (null (cdr eb))) (make-mvregister (mv-normalize (list (car ea) (car eb)))))
+        ((and (null (cdr ea)) (null (cdr eb)))
+         (let* ((e0 (car ea)) (e1 (car eb)) (w (mv-pair-winner e0 e1)))
+           (case w (0 a) (1 b) (2 (make-mvregister (list e0 e1))) (else (make-mvregister (list e1 e0))))))
         ((and (null (cdr eb)) (all-vc-lt-entry ea (car eb))) b)
         ((and (null (cdr ea)) (all-vc-lt-entry eb (car ea))) a)
         (t
@@ -774,7 +838,7 @@
       (bind ((p1 i64) (k str)) (dec-str s pos n)
         (if (or (fx< p1 0) (not (key-follows prev k)))
           (values -1 acc)
-          (bind ((p2 i64) (v i64)) (dec-i64 s p1 n)
+          (bind ((p2 i64) (v i64)) (dec-uint-until s p1 n 59)
             (if (or (fx< p2 0) (fx<= v 0))
               (values -1 acc)
               (dec-i64-map-loop s p2 n (fx- rem 1) k (put acc k v))))))))

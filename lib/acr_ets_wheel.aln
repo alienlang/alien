@@ -194,10 +194,11 @@
                    (live (wref w1 (w-off-live))))
               (i64-vec-set (i64-vec-set w1 (w-off-ret0) nid) (w-off-live) (fx+ live 1))))))))
 
-  ;; Schedule or refresh a TTL for ht-slot; returns new/reused nid in wheel-ret0 (0 unlink/link subcalls!).
+  ;; Schedule or refresh a TTL for ht-slot; returns new/reused nid in wheel-ret0 (high-offset plen dominates cur, 0 subcalls!).
   (def wheel-schedule ((w !i64-vec) (old-nid i64) (ht i64) (exp i64)) -> !i64-vec
-    (let ((bkt (bucket-for (wref w (w-off-cur)) exp)))
-      (if (or (fx< old-nid 0) (fx>= old-nid (wref w (w-off-plen))))
+    (let* ((plen (wref w (w-off-plen)))
+           (bkt (bucket-for (wref w (w-off-cur)) exp)))
+      (if (or (fx< old-nid 0) (fx>= old-nid plen))
         (wheel-alloc-link w bkt ht exp)
         (let* ((nb (node-base old-nid)) (meta (wref w (fx+ nb 3))) (obkt (meta-bkt meta)))
           (cond
@@ -246,17 +247,20 @@
                  ((w1b !i64-vec) (if (fx>= eh 0) (i64-vec-set w1 (fx+ (node-base eh) 1) nid) w1)))
             (drain-chain-loop w1b nxt now nid (fx+ ec 1) (if (fx> live 0) (fx- live 1) 0)))
           (let* ((bkt (bucket-for now exp))
-                 (b-off (fx+ (w-off-buckets) bkt)) (oh (wref w b-off))
-                 ((w1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set w (fx+ nb 3) (fxor (fxshl bkt 32) mlo))
-                                                          (fx+ nb 2) oh)
-                                             (fx+ nb 1) -1))
-                 ((w2 !i64-vec) (if (fx>= oh 0) (i64-vec-set w1 (fx+ (node-base oh) 1) nid) w1))
-                 ((w3 !i64-vec) (i64-vec-set w2 b-off nid))
-                 ((w4 !i64-vec) (if (and (fx< bkt (w-bkt-ovf)) (fx< oh 0))
-                                  (let ((bm-off (fx+ (w-off-bm0) (fxshr bkt 5))))
-                                    (i64-vec-set w3 bm-off (fxor (wref w3 bm-off) (fxshl 1 (fxand bkt 31)))))
-                                  w3)))
-            (drain-chain-loop w4 nxt now eh ec live))))))
+                 (b-off (fx+ (w-off-buckets) bkt))
+                 (oh (wref w b-off))
+                 ((w1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set w (fx+ nb 3) (fxor (fxshl bkt 32) mlo))
+                                                                      (fx+ nb 2) oh)
+                                                          (fx+ nb 1) -1)
+                                             b-off nid))
+                 ((w2 !i64-vec)
+                   (cond
+                     ((fx>= oh 0) (i64-vec-set w1 (fx+ (node-base oh) 1) nid))
+                     ((fx< bkt (w-bkt-ovf))
+                      (let ((bm-off (fx+ (w-off-bm0) (fxshr bkt 5))))
+                        (i64-vec-set w1 bm-off (fxor (wref w1 bm-off) (fxshl 1 (fxand bkt 31))))))
+                     (t w1))))
+            (drain-chain-loop w2 nxt now eh ec live))))))
 
   ;; In-place 4-param L0 chain splice for 1-tick advances: every node in L0 bucket (cur+1)&31 has exp <= now by wheel invariant,
   ;; so internal prev/next links stay intact (1 write/node instead of 4!) and the tail splices once onto W-EXP-HEAD.
@@ -307,10 +311,12 @@
                (bm (wref w bm-off)))
           (if (fx= bm 0)
             w
-            (let* ((ovf (and (fx< c-lo 0) (fx> c-hi (fx+ 1152921504606846975 c-lo))))
-                   (todo (if (or ovf (fx>= (fx- c-hi c-lo) 32))
-                           bm
-                           (fxand bm (range-mask32 (fxand (fx+ c-lo 1) 31) (fxand c-hi 31))))))
+            (let* ((todo (if (fx= c-hi (fx+ c-lo 1))
+                           (fxand bm (fxshl 1 (fxand c-hi 31)))
+                           (let ((ovf (and (fx< c-lo 0) (fx> c-hi (fx+ 1152921504606846975 c-lo)))))
+                             (if (or ovf (fx>= (fx- c-hi c-lo) 32))
+                               bm
+                               (fxand bm (range-mask32 (fxand (fx+ c-lo 1) 31) (fxand c-hi 31))))))))
               (if (fx= todo 0) w (sweep-mask (i64-vec-set w bm-off (fxxor bm todo)) lvl todo now))))))))
 
   ;; Sweep the overflow bucket whenever now crosses a 2^25-tick boundary beyond cur.

@@ -1,7 +1,7 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/wasm32/p9_wasm_frame_f64_acr_obj_test.aln -- Regression tests for Wasm32 nogc/cold-wrap
 ;;; shadow-frame elision, non-string (f64 x) specialization, --verify-ir with extern-c/ffi-callback, and
-;;; Linux x86-64 --acr --out-obj.
+;;; Linux x86-64 --acr --out-obj, and O(1)-stack ETS TTL remaps under --wasm-no-tail-call.
 
 (import str :as s)
 (import sh :as sh)
@@ -154,7 +154,69 @@
                  "Linux x86-64 --acr --out-obj links with C extern-c and executes green actors"
                  (cat "r2=" (str (vec-ref r2 0)) " r3=" (str (vec-ref r3 0)) " out=" out " err=" (vec-ref r3 2))))))))
 
-;; Entrypoint running all Track 1 regressions (Wasm32 frame elision, non-string f64, verify-ir extern-c, Linux ACR .o).
+;; Wasm32 program growing i64 and string ETS tables to 3,000 live TTL entries through every remap, printing how many
+;; wheel nodes still point back at their slot.
+(def- ets-remap-src () -> str
+  (cat "(import acr_ets_core :as core)\n(import acr_ets_wheel :as wh)\n"
+       "(def- live ((tn &i32-vec) (w &i64-vec) (i i64) (n i64) (c i64)) -> i64\n"
+       "  (if (fx>= i n) c (let ((nid (i32-vec-ref tn i)))\n"
+       "    (live tn w (fx+ i 1) n (if (and (fx>= nid 0) (fx= (wh/wheel-node-ht w nid) i)) (fx+ c 1) c)))))\n"
+       "(def- i64-go ((tab !i64-vec) (tn !i32-vec) (w !i64-vec) (i i64) (n i64)) -> i64\n"
+       "  (cond\n"
+       "    ((core/i64t-needs-grow-p tab)\n"
+       "     (let* ((ocap (core/i64t-cap tab)) ((nt !i64-vec) (core/i64t-grow-copy tab))\n"
+       "            ((ntn !i32-vec) (core/i64t-remap-tnodes tab nt tn (i32-vec-make (fx* ocap 2) -1) 0 ocap))\n"
+       "            ((nw !i64-vec) (core/i64t-remap-wheel tab nt tn w 0 ocap)))\n"
+       "       (i64-go nt ntn nw i n)))\n"
+       "    ((fx>= i n) (live tn w 0 (core/i64t-cap tab) 0))\n"
+       "    (t (let* (((t1 !i64-vec) (core/i64t-put-no-grow tab (fx+ i 1) i)) (s (core/i64t-ret0 t1))\n"
+       "              ((w1 !i64-vec) (wh/wheel-schedule w -1 s (fx+ 100 i)))\n"
+       "              ((tn1 !i32-vec) (i32-vec-set tn s (wh/wheel-ret0 w1))))\n"
+       "         (i64-go t1 tn1 w1 (fx+ i 1) n)))))\n"
+       "(def- str-go ((m !i64-vec) (slab !u8-vec) (tn !i32-vec) (w !i64-vec) (i i64) (n i64)) -> i64\n"
+       "  (cond\n"
+       "    ((core/strt-needs-grow-p m)\n"
+       "     (let* ((ocap (core/strt-cap m)) ((nm !i64-vec) (core/strt-meta-grow-copy m))\n"
+       "            ((ntn !i32-vec) (core/strt-remap-tnodes m nm tn (i32-vec-make (fx* ocap 2) -1) 0 ocap))\n"
+       "            ((nw !i64-vec) (core/strt-remap-wheel m nm tn w 0 ocap)))\n"
+       "       (str-go nm slab ntn nw i n)))\n"
+       "    ((fx>= i n) (live tn w 0 (core/strt-cap m) 0))\n"
+       "    (t (let* ((k (cat \"k\" (str i))) (h (core/hash-str31 (core/hash-str60 k))) (u (core/strt-used m))\n"
+       "              (s (fx- -1 (core/strt-find-slot m slab k h))) (need (core/strt-entry-need (len k) 1))\n"
+       "              ((s1 !u8-vec) (core/strt-write-slab-entry slab u k \"v\"))\n"
+       "              ((m1 !i64-vec) (core/strt-meta-write-slot m s h (len k) 1 u need 0 t))\n"
+       "              ((w1 !i64-vec) (wh/wheel-schedule w -1 s (fx+ 100 i)))\n"
+       "              ((tn1 !i32-vec) (i32-vec-set tn s (wh/wheel-ret0 w1))))\n"
+       "         (str-go m1 s1 tn1 w1 (fx+ i 1) n)))))\n"
+       "(def main () -> i64 !io\n"
+       "  (let ((a (i64-go (core/i64t-new 16) (i32-vec-make 16 -1) (wh/wheel-new 0 16) 0 3000))\n"
+       "        (b (str-go (core/strt-new-meta 16) (core/strt-new-slab 65536) (i32-vec-make 16 -1) (wh/wheel-new 0 16) 0 3000)))\n"
+       "    (print (cat \"ETS:\" (str a) \":\" (str b))) 0))\n"))
+
+;; ETS TTL remaps must run in O(1) stack when tail calls lower to call + return (--wasm-compact --wasm-no-tail-call).
+(def- test-ets-remap-no-tail-call ((alien str) (tdir str) (opts (list str)) (fails i64)) -> i64 (!io !fs !exec !try)
+  (if (null opts)
+    fails
+    (let* ((fp (sh/path-join tdir "ets_remap.aln"))
+           (_w (write-file fp (ets-remap-src)))
+           (bw (sh/path-join tdir "ets_remap.wasm"))
+           (rc (sh/exec-cmd (list alien "--lib-dir" "lib" "--target" "wasm32-wasi" (car opts) "--wasm-compact"
+                                  "--wasm-no-tail-call" "--file" fp "--out-obj" bw) ""))
+           (node (sh/which "node"))
+           (name (cat "wasm32 ETS TTL remap keeps O(1) stack without tail calls " (car opts)))
+           (f (cond
+                ((not (fx= (vec-ref rc 0) 0)) (report nil name (vec-ref rc 2)))
+                ((null node) (progn (print (cat "[SKIP] " name ": node not found")) 0))
+                (t (let* ((js (cat "const {WASI}=require('wasi');const w=new WASI({version:'preview1',returnOnExit:true});"
+                                   "WebAssembly.instantiate(require('fs').readFileSync(process.argv[1]),"
+                                   "{wasi_snapshot_preview1:w.wasiImport}).then(r=>{process.exitCode=w.start(r.instance)||0;});"))
+                          (r (sh/exec-cmd (list node "-e" js bw) "")))
+                     (report (and (fx= (vec-ref r 0) 0) (equal (s/trim (vec-ref r 1)) "ETS:3000:3000")) name
+                             (cat "out=" (vec-ref r 1) " err=" (vec-ref r 2))))))))
+      (test-ets-remap-no-tail-call alien tdir (cdr opts) (fx+ fails f)))))
+
+;; Entrypoint running all Track 1 regressions (Wasm32 frame elision, non-string f64, verify-ir extern-c, Linux ACR .o,
+;; ETS remap stack).
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((alien "./build/alien")
          (tdir (sh/mktemp-dir "p9_t1")))
@@ -164,7 +226,8 @@
              (f2 (test-f64-non-string alien tdir))
              (f3 (test-verify-ir-extern-c alien tdir))
              (f4 (test-linux-acr-out-obj alien tdir))
-             (fails (fx+ f1 (fx+ f2 (fx+ f3 f4)))))
+             (f5 (test-ets-remap-no-tail-call alien tdir (list "-O1" "-O2") 0))
+             (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5))))))
         (if (fx= fails 0) (sh/rm-rf tdir) (print (cat "[INFO] kept failing artifacts in " tdir)))
         (print (cat "=== p9_wasm_frame_f64_acr_obj_test: " (if (fx= fails 0) "PASS" "FAIL")
                     " (" (str fails) " failures) ==="))
