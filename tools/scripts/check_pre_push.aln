@@ -37,12 +37,12 @@
 ;;;   9. Directory density (tools/scripts/pre_push/check-dir-density.aln): no directory grows past 50 direct files, or past its
 ;;;      count on the comparison commit when that is higher. A revert of a split names it with `Dir-Density-Revert: <sha>`.
 ;;;      Moved .aln files with unchanged bytes skip the format check (tools/scripts/pre_push/pure-moves.aln), one per deleted file
-;;;  10. Non-blocking OSS Playground refresh step after a passing `--require-ff` main push (or standalone via
-;;;      `--notify-playground-deploy --base A --head B`) touching watched inputs: one `[NOTICE]` line, or the opt-in
-;;;      detached `tools/scripts/deploy_oss_playground.aln --wait-for-main <sha>` deployer when
-;;;      `ALIEN_AUTO_DEPLOY_PLAYGROUND=1` and remote `origin` (`--remote`, else the hook's `ALIEN_PUSH_REMOTE`), run from a
-;;;      trusted `git archive` snapshot of origin/main (never on other remotes, --staged, --skip-review-trailer
-;;;      topic pushes, commits already on origin/main, gh-pages commits, or recursive deploy pushes)
+;;;  10. OS flash D2 pins (tools/scripts/pre_push/check-os-d2.aln): a change that touches a file the D2 manifest pins, the manifest,
+;;;      its runner or either design verifies the row set, every row, the normative design and the outer pin (merged result for --pr)
+;;;  11. Non-blocking OSS Playground refresh step after a passing `--require-ff` main push (or standalone via
+;;;      `--notify-playground-deploy --base A --head B`) touching watched inputs: one `[NOTICE]` line, or the opt-in detached
+;;;      deployer when `ALIEN_AUTO_DEPLOY_PLAYGROUND=1` and remote `origin`, run from a trusted snapshot of origin/main (never on
+;;;      other remotes, --staged, topic pushes, commits already on origin/main, gh-pages commits, or recursive deploy pushes)
 ;;; Usage: tools/scripts/check_pre_push.aln [--base REV] [--head REV] [--trusted-ref REV] [--staged]
 ;;;                                         [--require-ff] [--require-3-llm] [--skip-review-trailer] [--pr]
 ;;;                                         [--verify-affected-lean] [--remote NAME] [--notify-playground-deploy] [--self-test]
@@ -53,9 +53,6 @@
 (import perf_guard_tradeoff :as pgt)
 (import perf_guard_verdict :as pgv)
 (import devtools.ci_coverage :as cicov)
-;; ===========================================================================
-;; Pure byte, suffix, and path classifiers (strictly tail-recursive, O(N))
-;; ===========================================================================
 ;; Lowercases ASCII uppercase bytes 'A'..'Z' in s in O(N) using !strbuf.
 (def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str (if (fx>= i n) (strbuf-to-str sb) (let ((b (at s i))) (ascii-lower-loop s (fx+ i 1) n
         (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
@@ -236,9 +233,6 @@
 (def- bench-data-doc-p ((p str)) -> bool (pgt/bench-data-doc-p p))
 ;; True when path p requires a `Reviewed-By:` trailer (Tier 1, 2, or 3; excludes only Tier 0 generated bench outputs).
 (def- code-path-p ((p str)) -> bool (fx>= (pgt/review-tier-for-path p) 1))
-;; ===========================================================================
-;; Dash, exact-line 2-column README-ICON-TABLE validator, & O(N) OSS leak
-;; ===========================================================================
 ;; True when byte sequence s contains UTF-8 em-dash (E2 80 94) or en-dash (E2 80 93) starting at index i.
 (def- has-unicode-dash-loop ((s str) (i i64) (n i64)) -> bool (cond ((fx> (fx+ i 3) n) nil)
     ((and (fx= (at s i) 226) (fx= (at s (fx+ i 1)) 128) (or (fx= (at s (fx+ i 2)) 148) (fx= (at s (fx+ i 2)) 147))) t)
@@ -500,9 +494,6 @@
     (if (not (fx= (at rc 0) 0)) (cons "staged commit: rejected Committer email (unresolved git identity)" e1)
       (let ((mc (email-hit-reason (parse-git-ident-email (at rc 1)) pats em-cfg)))
         (if (fx> (len mc) 0) (cons (cat "staged commit: rejected Committer email (" mc ")") e1) e1)))))
-;; ===========================================================================
-;; File LOC counting and strict per-trailer git Reviewed-By: validation
-;; ===========================================================================
 ;; Counts newline-terminated lines in string s in O(N).
 (def- count-lines-loop ((s str) (i i64) (n i64) (acc i64)) -> i64 (if (fx>= i n) acc (let ((nl (bytes-find-byte-in s i n 10))) (if (fx< nl 0) (fx+ acc 1)
         (count-lines-loop s (fx+ nl 1) n (fx+ acc 1))))))
@@ -515,9 +506,6 @@
 ;; Compatibility wrapper delegating to unified `pgt/check-review-tier`.
 (def- check-review-trailer ((sha str) (trailer-raw str) (any-code bool) (need-3 bool)) -> str
   (pgt/check-review-tier sha trailer-raw (cond (need-3 3) (any-code 1) (t 0)) ""))
-;; ===========================================================================
-;; NUL-delimited numstat, Git C-quoted path decoder, and O(1)/line hunk scanner
-;; ===========================================================================
 ;; Parses a non-negative base-10 integer string, returning -1 on "-" or invalid input.
 (def- parse-nonneg-loop ((s str) (i i64) (n i64) (acc i64)) -> i64 (if (fx>= i n) acc (let ((b (at s i)))
       (if (and (fx>= b 48) (fx<= b 57)) (parse-nonneg-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48))) -1))))
@@ -866,9 +854,6 @@
 (def- parse-raw-commit-z ((recs (list str)) (live (list str)) (any-c bool) (need-3 bool)
                           (bpairs (list any)) (gls (list str)) (syms (list str))) -> (vec any)
   (parse-raw-commit-loop recs live (cond (need-3 3) (any-c 1) (t 0)) "" bpairs gls syms t (make-map) (make-map) nil ""))
-;; ===========================================================================
-;; Batched `--literal-pathspecs` mode/SHA lookup & SHA-verified cat-file --batch
-;; ===========================================================================
 ;; Resolves trusted `alien-run` executable path (honoring ALIEN_TRUSTED_RUN installed outside working tree).
 (def- resolve-run-bin ((repo-cwd str)) -> str (!io !fs-ro !exec !try)
   (let ((env-r (sh/getenv-or "ALIEN_TRUSTED_RUN" ""))) (cond ((and (fx> (len env-r) 0) (sh/exec-p env-r)) env-r)
@@ -1019,9 +1004,6 @@
            (st (stage-aln-blobs-loop head-sha td aln-files blobs nil errs)) (e1 (at st 0)) (rels (at st 1))
            (out (fmt-batches td fmt-bin rels "")) (_rm (sh/rm-rf td)))
       (if (equal out "") e1 (cons (cat "alien-fmt --check failed on committed/staged .aln/.als blobs (run alien-fmt -i):\n" out) e1)))))
-;; ===========================================================================
-;; Hook-disabled, env-isolated, trusted-ref-pinned detached validators
-;; ===========================================================================
 ;; Builds `env -u <var> ...` from all non-empty variable names in vars.
 (def- build-env-unset-args ((vars (list str)) (acc (list str))) -> (list str) (if (null vars)
     (cons "env" (reverse acc)) (let ((v (s/trim (car vars)))) (build-env-unset-args (cdr vars) (if (fx> (len v) 0) (cons v (cons "-u" acc)) acc)))))
@@ -1869,7 +1851,6 @@
                                        (cons (cat "staged budgets.json unapproved raise (--check-budget-diff HEAD; if committing an authorized Perf-Budget-Raise trailer, pass ALIEN_ALLOW_BUDGET_RAISE=1 so pre-push can verify the commit trailer):\n"
                                                   (s/trim (cat (at rc 1) "\n" (at rc 2)))) e0))))))
                             (_wrm (clean-git-cmd env-pfx (list "worktree" "remove" "--force" wt))) (_rm (sh/rm-rf td))) e1))))))))))))
-;; ===========================================================================
 ;; True iff any path in `paths` has a case-insensitive `.lean` suffix.
 (def- any-lean-path-p ((paths (list str))) -> bool
   (cond ((null paths) nil) ((s/ends-with (ascii-lower (car paths)) ".lean") t) (t (any-lean-path-p (cdr paths)))))
@@ -1915,9 +1896,7 @@
            ((not r) (cons "cannot materialize trusted proof auditor" errs))
            ((not (fx= (at r 0) 0)) (cons (cat "trusted provenance ratchet failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2)) errs))
            (t (progn (print (s/trim (at r 1))) errs))))))))
-
 ;; Top-level gate orchestration: `--staged` (pre-commit) & `<base>..<head>` (pre-push)
-;; ===========================================================================
 ;; Non-blocking post-pass LOC-hygiene advisory hook (runs sibling loc_hygiene.aln --advisory-diff under 5s timeout; strictly requires absolute ALIEN_SCRIPT_PATH + explicit ALIEN_TRUSTED_RUN or ALIEN_TRUSTED_BIN_DIR/alien-run with zero PATH/WT fallback; always returns 0).
 (def- loc-advisory-step ((base-sha str) (head-sha str) (staged bool)) -> i64 (!io !fs-ro !exec !try)
   (let ((_ (xa-try (lambda () -> i64
@@ -1967,6 +1946,37 @@
   (let* ((r (run-pre-push-helper trusted-sha "check-dir-density.aln" (append args (list "--trusted" trusted-sha)))) (out (s/trim (cat (at r 1) (at r 2)))))
     (if (or (fx= (at r 0) -1) (and (fx= (at r 0) 0) (s/contains out "[PASS] check-dir-density "))) (progn (if (s/contains out "] dir-density: ") (print out) nil) errs)
       (cons (cat "check-dir-density failed:\n" out) errs))))
+;; Bootstrap for a trusted ref from before check-os-d2.aln. It can't verify any pin, so it may only wave through a change that plainly touches none of them: every row of the trusted manifest, the module name behind each row, `lib/TOPIC-FOLDERS`, any `_mods` component below `lib/` and the fixed inputs all fail instead of passing as [PENDING]. The candidate manifest joins in only to widen that set, never to shrink it, and a manifest that won't parse blocks too. A staged merge blocks whenever a manifest exists on either side, because keeping one parent's tree can carry the other parent's stale pins with no staged path to show for it.
+(def- os-d2-mods-loop ((cs (list str))) -> bool (and (pairp cs) (or (and (fx>= (len (car cs)) 5) (s/ends-with (car cs) "_mods")) (os-d2-mods-loop (cdr cs)))))
+(def- os-d2-mods-p ((p str)) -> bool (and (s/starts-with p "lib/") (os-d2-mods-loop (cdr (s/split-char p 47)))))
+;; Library path as an import names it, dropping the extension and a `<topic>_mods` folder without judging the folder name: a bad name already blocks on its own, and dropping it here can only block more.
+(def- os-d2-module-key ((p str)) -> str (if (and (s/starts-with p "lib/") (or (s/ends-with p ".aln") (s/ends-with p ".als")))
+    (let* ((m (sub p 0 (fx- (len p) 4))) (i (s/last-index-of m "/")) (d (sub m 0 i)) (j (s/last-index-of d "/")))
+      (if (and (fx>= j 0) (s/ends-with d "_mods")) (cat (sub m 0 j) (sub m i (len m))) m)) ""))
+(def- os-d2-add ((ks (list str)) (acc (map str bool))) -> (map str bool) (if (null ks) acc
+    (let* ((k (if (equal (car ks) "tests/run_alienfs_hw_storage_test.aln#normalized") "tests/run_alienfs_hw_storage_test.aln" (car ks))) (mk (os-d2-module-key k)))
+      (os-d2-add (cdr ks) (if (equal mk "") (put acc k t) (put (put acc k t) mk t))))))
+(def- os-d2-touched-p ((paths (list str)) (set (map str bool))) -> bool (cond ((null paths) nil)
+    ((or (has set (car paths)) (has set (os-d2-module-key (car paths))) (os-d2-mods-p (car paths))) t) (t (os-d2-touched-p (cdr paths) set))))
+;; Adds the rows of the manifest that `spec` names to `acc`, as `#(bad acc)`. An absent manifest adds nothing; one that Git won't read, or whose `files` isn't a non-empty map, is bad.
+(def- os-d2-rows ((st str) (spec str) (acc (map str bool))) -> (vec any) (!io !fs-ro !exec !try) (if (equal st "absent") (vec nil acc)
+    (let* ((r (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "show" spec) "")) (d (if (fx= (at r 0) 0) (js/decode (at r 1)) (cons 'err nil)))
+           (files (if (and (eq (car d) 'ok) (mapp (cdr d))) (get (cdr d) "files") nil)))
+      (if (and (mapp files) (fx> (map-len files) 0)) (vec nil (os-d2-add (map-keys files) acc)) (vec t acc)))))
+(def- os-d2-bootstrap-blocked-p ((trusted-sha str) (args (list str)) (paths (list str))) -> bool (!io !fs-ro !exec !try)
+  (let* ((man "bench/verify/os/flash_journal_d2_manifest.json") (staged (and (pairp args) (equal (car args) "--staged"))) (crev (if staged "" (car (reverse args))))
+         (tst (git-tree-path-state trusted-sha man)) (cst (ci-cov-path-state crev man))
+         (merge (and staged (fx= (at (sh/exec-cmd (list "git" "rev-parse" "--quiet" "--verify" "MERGE_HEAD") "") 0) 0))))
+    (cond ((or (equal tst "error") (equal cst "error") (and merge (or (equal tst "present") (equal cst "present")))) t)
+      (t (let* ((fixed (list man "tests/run_alienfs_hw_storage_test.aln" "docs/designs/os/alien-fs-hw-storage-design.md" "docs/designs/os/alien-os-hw-hal-flash-journal-design.md" "lib/TOPIC-FOLDERS"))
+                (a (os-d2-rows tst (cat trusted-sha ":" man) (os-d2-add fixed (make-map)))) (b (os-d2-rows cst (cat crev ":" man) (at a 1))))
+           (or (at a 0) (at b 0) (os-d2-touched-p paths (at b 1))))))))
+;; OS flash D2 pins: the helper judges the index, the head tree or the merged pull request, and hashes nothing when a change touches no pinned input. The change that adds the helper touches none of them, so the bootstrap above lets it through.
+(def- check-os-d2 ((trusted-sha str) (args (list str)) (paths (list str)) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
+  (let* ((r (if (and (equal (git-tree-path-state trusted-sha "tools/scripts/pre_push/check-os-d2.aln") "absent") (os-d2-bootstrap-blocked-p trusted-sha args paths))
+              (vec 1 "" "this change edits an OS flash D2 input or merges while a D2 manifest exists, but the trusted ref has no check-os-d2.aln to judge it: land check-os-d2.aln first")
+              (run-pre-push-helper trusted-sha "check-os-d2.aln" args))) (out (s/trim (cat (at r 1) (at r 2)))))
+    (if (or (fx= (at r 0) -1) (and (fx= (at r 0) 0) (s/contains out "[PASS] check-os-d2: "))) errs (cons (cat "check-os-d2 failed:\n" out) errs))))
 ;; Removes every path of `gone` (a set) from `paths`, keeping their order.
 (def- drop-paths ((paths (list str)) (gone (map str bool)) (acc (list str))) -> (list str)
   (if (null paths) (reverse acc) (drop-paths (cdr paths) gone (if (has gone (car paths)) acc (cons (car paths) acc)))))
@@ -2031,12 +2041,12 @@
          (st (lambda ((name str) (args (list str)) (want str)) -> bool
                (let ((r (clean-exec-in-dir nil repo-cwd (resolve-trusted-path repo-cwd run-abs) (append (list run-abs "--lib-dir" "lib" (cat "tools/scripts/pre_push/" name)) args))))
                  (if (and (fx= (at r 0) 0) (s/contains (at r 1) want)) t (progn (print (cat (at r 1) (at r 2))) nil)))))
-         (f1 (if child fails (st-chk (and (st "check-dir-density.aln" (list "--self-test") "[PASS] check-dir-density self-test: ") (st "pure-moves.aln" (list "--self-test") "[PASS] pure-moves self-test"))
-                                     "directory density and pure-move helpers pass their self-tests" fails)))
+         (f1 (if child fails (st-chk (and (st "check-dir-density.aln" (list "--self-test") "[PASS] check-dir-density self-test: ") (st "pure-moves.aln" (list "--self-test") "[PASS] pure-moves self-test") (st "check-os-d2.aln" (list "--self-test") "[PASS] check-os-d2 self-test: ") (st "check-os-d2.aln" (list "--verify-tree" "HEAD") "pinned row(s), the normative design body and the outer pin all agree"))
+                                     "directory density, pure-move and OS D2 helpers pass their self-tests, and the live D2 manifest verifies" fails)))
          (f2 (cond (child f1) ((not (sh/exec-p fmt)) (print "  [SKIP] whole-gate density and move cases: alien-fmt not found") f1)
-               (t (st-chk (st "gate-test.aln" (list run-abs fmt (cat repo-cwd "/tools/scripts/check_pre_push.aln") (cat repo-cwd "/lib")) "[PASS] pre-push gate-test: ") "the whole gate enforces directory density and excuses only byte-identical moves" f1)))))
-    (st-chk (and (null (check-dir-density mt hh nil)) (pairp (check-dir-density z hh nil)) (equal (drop-pure-moves mt hh (list "a.aln") (list "b.aln") 'none) (list "a.aln")) (equal (drop-pure-moves z hh (list "a.aln") (list "b.aln") 'none) (list "a.aln"))
-                 (or (not (equal (git-tree-path-state head "tools/scripts/pre_push/check-dir-density.aln") "present")) (and (null (check-dir-density head hh nil)) (pairp (check-dir-density head bad nil)))))
+               (t (st-chk (st "gate-test.aln" (list run-abs fmt (cat repo-cwd "/tools/scripts/check_pre_push.aln") (cat repo-cwd "/lib")) "[PASS] pre-push gate-test: ") "the whole gate enforces directory density and the OS D2 pins and excuses only byte-identical moves" f1)))))
+    (st-chk (and (null (check-dir-density mt hh nil)) (pairp (check-dir-density z hh nil)) (null (check-os-d2 mt (list "--staged") hh nil)) (pairp (check-os-d2 mt (list "--staged") (list "bench/verify/os/flash_journal_d2_manifest.json") nil)) (pairp (check-os-d2 z (list "--staged") nil nil)) (equal (drop-pure-moves mt hh (list "a.aln") (list "b.aln") 'none) (list "a.aln")) (equal (drop-pure-moves z hh (list "a.aln") (list "b.aln") 'none) (list "a.aln"))
+                 (or (not (equal (git-tree-path-state head "tools/scripts/pre_push/check-dir-density.aln") "present")) (and (null (check-dir-density head hh nil)) (pairp (check-dir-density head bad nil)) (or (not (equal (git-tree-path-state head "tools/scripts/pre_push/check-os-d2.aln") "present")) (and (null (check-os-d2 head (list "--base" head "--head" head) nil nil)) (pairp (check-os-d2 head (list "--base" z "--head" head) nil nil)))))))
             "trusted pre_push helpers do nothing on a ref without them and fail closed on unreadable refs" f2)))
 ;; Fast fail-closed pre-commit gate over staged index changes (`git diff --cached`). Resolves `--trusted-ref` (default `refs/remotes/origin/main`) UPFRONT before any success path or waiver, then batches `--literal-pathspecs` mode+SHA lookup (1 call) and SHA-verified `cat-file --batch` (1 call).
 (def- run-staged-gate ((trusted-ref str) (verify-lean-flag bool)) -> i64 (!io !fs-ro !fs !exec !try)
@@ -2054,7 +2064,7 @@
                  (e-em (check-staged-emails pats em-cfg nil)))
             (if (null all-paths)
               ;; A merge can keep the tree of HEAD (`merge -s ours`) and still bring back files that the other parent split away.
-              (let ((e-dd (if (fx= (at (sh/exec-cmd (list "git" "rev-parse" "--quiet" "--verify" "MERGE_HEAD") "") 0) 0) (check-dir-density tr-sha (list "--staged") e-em) e-em)))
+              (let ((e-dd (if (fx= (at (sh/exec-cmd (list "git" "rev-parse" "--quiet" "--verify" "MERGE_HEAD") "") 0) 0) (check-os-d2 tr-sha (list "--staged") nil (check-dir-density tr-sha (list "--staged") e-em)) e-em)))
                 (if (null e-dd) (progn (print "[PASS] check_pre_push (--staged): 0 staged file(s)") 0)
                   (progn (print (cat "[FAIL] check_pre_push (--staged): " (str (len e-dd)) " violation(s):")) (print-errs (reverse e-dd)))))
               (let* ((base-layout (detect-tmpl-layout "HEAD")) (layout (detect-tmpl-layout ""))
@@ -2073,7 +2083,7 @@
                      (e5 (cond ((contains-str-p del-paths bud) (cons (cat "forbidden deletion of " bud) e4))
                            ((contains-str-p all-paths bud) (run-staged-budget-check tr-sha e4)) (t e4)))
                      (e6 (check-staged-tradeoff-policy tr-sha del-paths all-paths e5))
-                     (e6b (check-dir-density tr-sha (list "--staged") (pgv/cov-check-gate tr-sha "" del-paths all-paths (run-ci-coverage-check tr-sha "" del-paths all-paths e6))))
+                     (e6b (check-os-d2 tr-sha (list "--staged") all-paths (check-dir-density tr-sha (list "--staged") (pgv/cov-check-gate tr-sha "" del-paths all-paths (run-ci-coverage-check tr-sha "" del-paths all-paths e6)))))
                      (e7 (run-staged-lean-extract-check tr-sha live-paths del-paths all-paths modes shas verify-lean e6b))
                      (errs (reverse (provenance-gate tr-sha "HEAD" ":index" nil e7)))) (if (null errs)
                   (progn (print (cat "[PASS] check_pre_push (--staged): " (str (len all-paths)) " staged file(s), 0 violations")) (loc-advisory-step "" "" t))
@@ -2139,7 +2149,7 @@
                        (e4b (if (and bud-changed end-pol-act (not (contains-str-p del-paths "bench/perf_guard/budgets.json"))
                                      (or (not (verify-regular-budget-blob-p bud-base)) (not (verify-regular-budget-blob-p head-sha))))
                               (cons "bench/perf_guard/budgets.json must be a regular git blob (symlinks/missing forbidden)" e4) e4))
-                       (e4c (check-dir-density trusted-sha (append (list (cond (require-ff "--main") (pr "--pr") (t "--topic")) "--base" base0 "--head" head-sha) (split-args (splits-of (at tr-d 1)))) (pgv/cov-check-gate trusted-sha head-sha del-paths all-paths (run-ci-coverage-check trusted-sha head-sha del-paths all-paths e4b))))
+                       (e4c (check-os-d2 trusted-sha (if pr (list "--pr" "--base" base0 "--head" head-sha) (list "--base" mb-sha "--head" head-sha)) all-paths (check-dir-density trusted-sha (append (list (cond (require-ff "--main") (pr "--pr") (t "--topic")) "--base" base0 "--head" head-sha) (split-args (splits-of (at tr-d 1)))) (pgv/cov-check-gate trusted-sha head-sha del-paths all-paths (run-ci-coverage-check trusted-sha head-sha del-paths all-paths e4b)))))
                        (e5 (run-committed-tool-checks trusted-sha mb-sha bud-base head-sha check-paths del-paths all-paths blobs base-layout layout run-legacy-bud verify-lean e4c))
                        (errs (reverse (provenance-gate trusted-sha bud-base head-sha require-ff e5))))
                   (if (null errs) (progn (print (cat "[PASS] check_pre_push (" (sub bud-base 0 10) ".." (sub head-sha 0 10) "): "
@@ -2148,9 +2158,7 @@
                                 (if pg-hook (playground-step head-sha all-paths skip-review trusted-sha remote) 0))
                     (progn (print (cat "[FAIL] check_pre_push (" (sub bud-base 0 10) ".." (sub head-sha 0 10) "): "
                                   (str (len errs)) " violation(s):")) (print-errs errs)))))))))))))
-;; ===========================================================================
 ;; OSS Playground refresh notice / opt-in detached auto-deploy (post-gate, never blocking)
-;; ===========================================================================
 ;; OSS Playground watched inputs (kept 1:1 with `deploy_oss_playground.aln --print-inputs` and tools/ci/deploy-playground.yml).
 (def- playground-input-prefixes () -> (list str)
   (list "examples/alienpic/playground/" "examples/alienpic/assets/" "examples/alien_os/os_wasm_live.aln" "lib/" "ext/touch/" "src/"
@@ -2232,9 +2240,6 @@
     (if (or (fx= (len base-sha) 0) (fx= (len head-sha) 0))
       (progn (print "check_pre_push --notify-playground-deploy: invalid --base/--head commit") 2)
       (playground-step head-sha (playground-range-paths base-sha head-sha) nil (resolve-commit-sha "refs/remotes/origin/main") remote))))
-;; ===========================================================================
-;; Self-test suite (`--self-test`)
-;; ===========================================================================
 ;; Records one self-test assertion and returns updated failure count.
 (def- st-chk ((ok bool) (msg str) (fails i64)) -> i64 !io (if ok (progn (print (cat "  [PASS] " msg)) fails)
     (progn (print (cat "  [FAIL] " msg)) (fx+ fails 1))))
@@ -2972,9 +2977,7 @@
                (rr (if (fx= (at rx 0) 0) (sh/exec-cmd (list "env" "ALIEN_PRE_PUSH_NO_ARCHIVE_TEST=1" run-bin "--lib-dir" (cat td "/lib") (cat td "/tools/scripts/check_pre_push.aln") "--self-test") "") (vec 1 "" "")))
                (_rm (sh/rm-rf td)))
           (st-chk (fx= (at rr 0) 0) "minimal hook archive (lib + check_pre_push.aln + perf_guard_{tradeoff,verdict}, no perf_guard/) passes --self-test" f0)))))))
-;; ===========================================================================
 ;; CLI entry point
-;; ===========================================================================
 ;; True when Git confirms the cwd is the repo root. The gates read root-relative paths, so elsewhere (or under `diff.relative`) they would miss changes.
 (def- at-repo-root-p () -> bool (!exec !try)
   (let ((r (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "rev-parse" "--show-prefix") ""))) (and (fx= (at r 0) 0) (fx= (len (s/trim (at r 1))) 0))))

@@ -1120,8 +1120,8 @@
                               "slhdsa" "modexp" "pqc" "x509" "ssh" "argon2" "cose" "wpa3" "vault" "seal" "boot_sig"))
                       (s/contains p "Tls") (s/contains p "Sha1") (s/contains p "Sha2") (s/contains p "Sha3")
                       (path-has-any-stem-p lo (list "tls" "sha" "aes" "siv")))))))
-  ;; True when raw `p` / lowercased `lo` is a crypto/TLS/QUIC/Noise/sealing/keychain/auth-crypto path
-  ;; subject to the mandatory no-OpenAI crypto panel rule (`{Gemini, Claude, Muse}`, zero OpenAI bit 4).
+  ;; True when raw `p` / lowercased `lo` is a crypto/TLS/QUIC/Noise/sealing/keychain/auth-crypto path, or the
+  ;; compiler's capability enforcement, subject to the mandatory no-OpenAI panel rule (`{Gemini, Claude, Muse}`).
   (def- crypto-no-openai-at-p ((p str) (lo str)) -> bool
     (or (verify-crypto-lean-p p lo)
         (prefix-mod-any-p lo
@@ -1147,7 +1147,7 @@
                 "bench/verify/x509_checked/" "bench/verify/cose_checked/"
                 "bench/verify/asn1_checked/" "bench/verify/pem_checked/"
                 "bench/verify/vault/" "bench/verify/jwt_checked/"))
-        (mem-str-p lo (list "lib/ct.aln" "lib/web/mw.aln"))
+        (mem-str-p lo (list "lib/ct.aln" "lib/web/mw.aln" "src/comp/types/xa_comp_caps.aln"))
         (and (or (s/starts-with lo "lib/") (s/starts-with lo "src/")
                  (s/starts-with lo "ext/") (s/starts-with lo "tools/"))
              (path-has-any-stem-p lo

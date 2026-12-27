@@ -4,7 +4,7 @@
 (module git_changes
   (import sh :as sh)
   (import str :as s)
-  (export run-git dir-of split-nul read-changes resolve-commit)
+  (export run-git dir-of split-nul read-changes read-changes-in resolve-commit)
 
   ;; Run Git with hooks disabled and return #(ok stdout stderr exit-code).
   (def run-git ((args (list str))) -> (vec any) !exec
@@ -34,14 +34,17 @@
           (vec nil nil)
           (parse-raw (cddr recs) (cons (vec (nth 4 f) (sub (car f) 1 (len (car f))) (nth 1 f) (nth 2 f) (nth 3 f) (cadr recs)) acc))))))
 
-  ;; Changes from commit or tree `from` to `to`, or to the index when `to` is "". Unmerged paths appear with status U, and
-  ;; intent-to-add paths do not appear.
-  (def read-changes ((from str) (to str)) -> (vec any) !exec
+  ;; Changes from commit or tree `from` to `to`, or to the index when `to` is "", below the literal `paths` (nil for all).
+  ;; Unmerged paths appear with status U, and intent-to-add paths do not appear.
+  (def read-changes-in ((from str) (to str) (paths (list str))) -> (vec any) !exec
     (let* ((opts (list "-r" "--raw" "--no-abbrev" "-z" "--ignore-submodules=none" "--no-relative" "--no-renames"))
-           (r (run-git (if (fx= (len to) 0)
-                         (append (list "diff-index" "--cached" "--ita-invisible-in-index") (append opts (list from "--")))
-                         (append (list "diff-tree") (append opts (list from to "--")))))))
+           (r (run-git (cons "--literal-pathspecs"
+                             (append (if (fx= (len to) 0)
+                                       (append (list "diff-index" "--cached" "--ita-invisible-in-index") (append opts (list from "--")))
+                                       (append (list "diff-tree") (append opts (list from to "--"))))
+                                     paths)))))
       (if (at r 0) (parse-raw (split-nul (at r 1)) nil) (vec nil nil))))
+  (def read-changes ((from str) (to str)) -> (vec any) !exec (read-changes-in from to nil))
 
   ;; Full object id of the commit that `rev` names, or "" when there is none.
   (def resolve-commit ((rev str)) -> str !exec
