@@ -69,6 +69,8 @@
         (cons 'div "<select><option>a</option>b</select>") (cons 'div "<div id=\"u-lv-x\">y</div>") (cons 'div "<div id=\"note\">y</div>")
         (cons 'div "<span name=\"u-x\">y</span>") (cons 'div "<input name=\"title\">") (cons 'div "<input name=\"u-lv-x\">")
         (cons 'div "<label for=\"title\">x</label>") (cons 'div "<label for=\"u-lv-k\">x</label>") (cons 'div "<div for=\"u-x\">y</div>")
+        (cons 'div "<div><nav></div></nav>") (cons 'div "<div>x</aaa>") (cons 'div "<span>x</SPAN>")
+        (cons 'div "<span>x</span >") (cons 'div "<span>x</spanx>") (cons 'div "<span>x</span") (cons 'div "<span>x</sp") (cons 'div "<span>x</")
         (cons 'div "<div><span></div></span>") (cons 'div "<div>x") (cons 'div "</div>") (cons 'div "<!-- c -->")
         (cons 'div "<!doctype html>") (cons 'div "<div class=x>y</div>") (cons 'div "<meta name=\"viewport\">")
         (cons 'div "<a target=\"_blank\" href=\"/x\">y</a>") (cons 'div "<div charset=\"x\">y</div>")
@@ -110,9 +112,33 @@
        (chk "markup without the open p accepted" (scan-ok 'div "<span><div>x</div></span>"))
        (chk "scan returns app ids" (equal (lc/live-body-scan 'div "<span id=\"u-a\">x</span><em id=\"u-b\">y</em>") (res/Ok (list "u-b" "u-a"))))))
 
+;; Every byte b is accepted in a key, an incarnation, a field attribute and an app id exactly when their alphabet has it.
+(def- name-bytes ((b i64)) -> bool
+  (or (fx= b 256)
+      (let* ((c (bytes-byte b)) (hex (fx>= (bytes-find-byte "0123456789abcdef" 0 b) 0))
+             (alnum (or hex (fx>= (bytes-find-byte "ghijklmnopqrstuvwxyz" 0 b) 0))))
+        (and (chk (cat "name byte " (str b))
+               (and (eq (lc/live-key-valid-p (cat "k" c)) (or alnum (fx= b 95))) (eq (lc/live-hex16-p (cat "0123456789abcde" c)) hex)
+                    (eq (lc/live-raw-attr-ok-p 'div (cat "data-lv-f-a" c) "" t) (or alnum (fx= b 45)))
+                    (eq (lc/live-raw-attr-ok-p 'div "id" (cat "u-a" c) nil) (or alnum (fx= b 45) (fx= b 95)))))
+             (name-bytes (fx+ b 1))))))
+
+;; The structural and slot-body rules for a plain attribute agree with html-patch-attr-ok-p on every tag.
+(def- plain-parity ((ts (list sym)) (as (list sym)) (a0 (list sym))) -> bool
+  (cond ((null ts) t) ((null as) (plain-parity (cdr ts) a0 a0))
+        (t (let* ((t0 (car ts)) (a (car as)) (n (str a)) (ssr (lambda ((v str)) -> bool (html/html-patch-attr-ok-p t0 n v))))
+             (and (chk (cat "plain attribute " n " on " (str t0))
+                    (and (eq (lc/live-raw-attr-ok-p t0 n "u-x" nil) (funcall ssr "u-x")) (eq (lc/live-raw-attr-ok-p t0 n "" t) (funcall ssr ""))
+                         (eq (lc/live-attr-ok-p t0 (if (html/html-bool-attr-p a) (lc/LFlag a t) (lc/LAttr a "viewport"))) (funcall ssr "viewport"))))
+                  (plain-parity ts (cdr as) a0))))))
+
 ;; Typed wrapper attributes.
 (def- test-attrs () -> bool
-  (and (chk "LAttr class" (lc/live-attr-ok-p 'div (lc/LAttr 'class "c")))
+  (and (name-bytes 0)
+       (let ((as (list 'class 'role 'title 'alt 'type 'value 'placeholder 'colspan 'rowspan 'scope 'min 'max 'step 'maxlength 'rows
+                       'cols 'lang 'disabled 'checked 'selected 'readonly 'required 'multiple 'open)))
+         (plain-parity (universe) as as))
+       (chk "LAttr class" (lc/live-attr-ok-p 'div (lc/LAttr 'class "c")))
        (chk "LAttr id/name/for refused" (not (or (lc/live-attr-ok-p 'div (lc/LAttr 'id "u-x")) (lc/live-attr-ok-p 'input (lc/LAttr 'name "u-x"))
                                                  (lc/live-attr-ok-p 'label (lc/LAttr 'for "u-x")))))
        (chk "LAttr on*/style/srcdoc refused" (not (or (lc/live-attr-ok-p 'div (lc/LAttr 'onclick "x")) (lc/live-attr-ok-p 'div (lc/LAttr 'style "x"))
@@ -225,6 +251,28 @@
 
 ;; Escaped text body.
 (def- txt ((s str)) -> html/SafeHtml (html/html-sb-finish (html/html-sb-text (html/html-builder-new) s)))
+
+;; True iff replacing a slot by text s is charged 160 bytes, the target u-lv-row and the exact JSON string of the fragment.
+(def- framed-ok ((s str)) -> bool
+  (let ((f (must-quiet "frame fragment" (html/safehtml-to-fragment (txt s)))))
+    (fx= (lc/live-framed-bytes (lc/PatchReplace "row" f)) (fx+ 168 (len (json/quote-str (html/safehtml-fragment-bytes f)))))))
+
+;; Put every byte b at offsets 0 to 8 before a tail, so it takes each lane of a scanned word and the short tail.
+(def- framed-lanes ((b i64) (at0 i64)) -> bool
+  (cond ((fx= b 256) t) ((fx= at0 9) (framed-lanes (fx+ b 1) 0))
+        (t (let ((s (cat (sub "abcdefgh" 0 at0) (bytes-byte b))))
+             (and (chk (cat "framed byte " (str b) " at " (str at0))
+                    (and (framed-ok s) (framed-ok (cat s (bytes-byte b) "xy\n\\z")) (framed-ok (cat s "\t\tplain text, then \xe2\x82\xac and \n" s))))
+                  (framed-lanes b (fx+ at0 1)))))))
+
+;; The patch budget charges the exact encoded length, also for removes and the top container.
+(def- test-framed-bytes () -> bool
+  (let* ((frag (must-quiet "frame fragment" (html/safehtml-to-fragment (txt "a\n"))))
+         (remove (lc/PatchRemove "row")) (top (lc/PatchRegion "" frag)))
+    (and (framed-lanes 0 0)
+         (chk "framed remove length" (fx= (lc/live-framed-bytes remove) 170))
+         (chk "framed top length" (fx= (lc/live-framed-bytes top) 174))
+         (chk "total framed length" (fx= (lc/live-ops-framed (list top remove) 5) 349)))))
 
 ;; Body holding one element tag with an app id and text.
 (def- el-body ((tag sym) (id str) (s str)) -> html/SafeHtml
@@ -439,6 +487,12 @@
          (chk "head prepend with edit" (equal (funcall k "head-pre-edit" (lc/make-livetree (list (region "l" 'ul (list (slot "z" 'li "z") (slot "a" 'li "a") (slot "b" 'li "B!") (slot "c" 'li "c")))
                                                                                                  (region "side" 'div (divs (list "s") nil))))) "replace:b prepend:l")))))
 
+;; Patch from n div slots to the same keys as span slots: n replaces while n fits the operation limit.
+(def- edit-all ((n i64)) -> lc/LivePatch
+  (let ((tree (lambda ((tag sym)) -> lc/LiveTree (lc/make-livetree (list (region "l" 'div (slots-n "k" 0 n tag nil)))))))
+    (oracle (cat "edit all " (str n)) (snap (funcall tree 'div)) (snap (funcall tree 'span)))))
+
+;; 64 edited slots stay 64 operations and 65 collapse to one region update.
 ;; 70 edited slots collapse to one region update (the region attribute change kept); a tab-heavy edit whose JSON
 ;; framing doubles its markup still fits as one replace, but changing every slot exceeds 256 KiB framed at every
 ;; collapse level and is a resync, as is a first render of the same tree.
@@ -448,7 +502,10 @@
          (c (snap (tabs-tree "a" "a")))
          (d (snap (tabs-tree "b" "a")))
          (e (snap (tabs-tree "b" "b"))))
-    (and (chk "op-count collapse keeps the region attribute" (equal (kinds (oracle "collapse-ops" a b)) "attrs:l update:l"))
+    (and (chk "64 operations stay a patch of 64 replaces"
+           (let ((p (edit-all 64))) (and (fx= (ld/live-patch-op-count p) 64) (fx= (count-of (kinds p) "replace:k" 0 0) 64))))
+         (chk "65 operations collapse to one update" (equal (kinds (edit-all 65)) "update:l"))
+         (chk "op-count collapse keeps the region attribute" (equal (kinds (oracle "collapse-ops" a b)) "attrs:l update:l"))
          (chk "framed edit within budget" (equal (kinds (oracle "framed-edit" c d)) "replace:p0"))
          (chk "framed collapse ends in resync" (match (oracle "framed-all" c e) ((lc/LivePatchResync) t) (_ nil)))
          (chk "first render over 256 KiB framed is a resync" (match (ld/live-diff-snaps (lc/live-snap-empty) e) ((lc/LivePatchResync) t) (_ nil)))
@@ -689,6 +746,7 @@
   (test-trees)
   (test-diff-cases)
   (test-diff-budgets)
+  (test-framed-bytes)
   (let ((dg (test-diff-property 0 12345 "seed")))
     (chk (cat "300-pair diff digest parity (got " dg ")")
       (equal dg "7eccd8bf1709be5c7b8c4bc973c1bc07a6fd902c9cd6582b9276fbed44a418b4")))
@@ -776,6 +834,23 @@
          (incremental-error old (lc/make-livetree (list (region "r" 'ul (list (slot "k0" 'li (fill "x" 65536))))))
            s 262144 "slot k0: html-builder: byte limit exceeded"))))
 
+;; An unchanged region keeps its document. Any change of its wrapper or slot list renders it again.
+(def- test-incremental-regions () -> bool
+  (let* ((big (lambda () -> (list lc/LiveAttr) (list (lc/LAttr 'class "big"))))
+         (old (snap (tr2 (list "a" "b") (list "s") (funcall big))))
+         (doc (lambda ((n lc/LiveSnap)) -> html/SafeHtml (lc/snapregion-doc (car (lc/livesnap-regions n)))))
+         (step (lambda ((label str) (t0 lc/LiveTree)) -> (pair lc/LiveSnap lc/LivePatch) (incremental label old t0 262144)))
+         (same (funcall step "other region edited" (tr2 (list "a" "b") (list "z") (funcall big))))
+         (ab (list (slot "a" 'div "a") (slot "b" 'div "b")))
+         (div-old (snap (lc/make-livetree (list (region "l" 'div ab))))))
+    (and (chk "unchanged region keeps its document" (eq (funcall doc old) (funcall doc (car same))))
+         (chk "tail removal" (equal (kinds (cdr (funcall step "region tail" (tr2 (list "a") (list "s") (funcall big))))) "remove:b"))
+         (chk "tail addition" (equal (kinds (cdr (funcall step "region add" (tr2 (list "a" "b" "c") (list "s") (funcall big))))) "append:l"))
+         (chk "slots swapped" (equal (kinds (cdr (funcall step "region swap" (tr2 (list "b" "a") (list "s") (funcall big))))) "update:l"))
+         (chk "wrapper attributes changed" (equal (kinds (cdr (funcall step "region attrs" (tr2 (list "a" "b") (list "s") nil)))) "attrs:l"))
+         (chk "wrapper tag changed" (equal (kinds (cdr (incremental "region tag" div-old (lc/make-livetree (list (region "l" 'section ab))) 262144))) "update:"))
+         (incremental-error old (tr2 (list "a" "b") (list "s") (funcall big)) (schema) (fx- (lc/livesnap-bytes old) 1) "render larger than the mount's cap"))))
+
 ;; Top updates materialize complete wrapped regions, including one tbody; resync still retains the new render.
 (def- test-incremental-root () -> bool
   (let* ((td (html/html-sb-finish (html/html-sb-text (html/html-sb-open (html/html-builder-new) 'td) "row")))
@@ -824,5 +899,5 @@
 ;; Run the incremental validation and exact patch regressions beside the original DOM oracle.
 (def- test-incremental () -> bool
   (and (test-incremental-moves) (test-incremental-shell) (test-incremental-claims) (test-incremental-limits)
-       (test-incremental-root) (test-incremental-input-shapes) (test-malformed-dom-helpers)
+       (test-incremental-regions) (test-incremental-root) (test-incremental-input-shapes) (test-malformed-dom-helpers)
        (incremental-generated 0 12345 (lc/live-snap-empty))))

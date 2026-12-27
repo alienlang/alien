@@ -183,10 +183,9 @@
   ;; True iff s[i..n) holds only bytes accepted by kind: 0 [a-z0-9_], 1 [a-z0-9_-], 2 [0-9a-f], 3 [a-z0-9-].
   (def- bytes-ok-p ((s str) (i i64) (n i64) (kind i64)) -> bool
     (if (fx>= i n) t
-      (let* ((b (byte s i)) (lo (and (fx>= b 97) (fx<= b 122))) (dg (and (fx>= b 48) (fx<= b 57))))
-        (and (cond ((fx= kind 2) (or dg (and (fx>= b 97) (fx<= b 102))))
-                   ((fx= kind 3) (or lo dg (fx= b 45)))
-                   (t (or lo dg (fx= b 95) (and (fx= kind 1) (fx= b 45)))))
+      (let ((b (byte s i)))
+        (and (or (and (fx>= b 97) (fx<= b (if (fx= kind 2) 102 122))) (and (fx>= b 48) (fx<= b 57))
+                 (and (fx= b 95) (fx< kind 2)) (and (fx= b 45) (fx= (fxand kind 1) 1)))
              (bytes-ok-p s (fx+ i 1) n kind)))))
 
   ;; True iff key matches ^[a-z0-9_]{1,48}$ (its wire id u-lv-<key> never equals u-lv--top).
@@ -272,6 +271,11 @@
         disabled checked selected readonly required multiple open) t)
       (else nil)))
 
+  ;; True iff plain attribute a is legal on tag. For these names html-patch-attr-ok-p refuses only meta, link and tags
+  ;; outside the SSR allowlist, whatever the value.
+  (def- plain-on-p ((tag sym) (a sym)) -> bool
+    (case tag ((meta link) nil) (else (and (plain-attr-p a) (html/html-tag-allowed-p tag)))))
+
   ;; True iff u is a URL html-safe-url keeps unchanged (no javascript:, data:, // or control bytes).
   (def- url-ok-p ((u str)) -> bool (and (fx> (len u) 0) (equal (html/html-safe-url u) u)))
 
@@ -297,16 +301,16 @@
        (let ((suf (sub name 5 (len name))))
          (if (string-eq-at name 0 "data-lv-") (and structural (lv-data-ok-p suf)) (html/html-safe-suffix-p suf))))
       ((string-eq-at name 0 "aria-") (html/html-safe-suffix-p (sub name 5 (len name))))
-      (t (and (plain-attr-p (sym name)) (html/html-patch-attr-ok-p tag name val)))))
+      (t (plain-on-p tag (sym name)))))
 
   ;; True iff a typed wrapper attribute is legal on tag (schema membership of LOn and LField is checked by the tree).
   (def live-attr-ok-p ((tag sym) (a LiveAttr)) -> bool
     (match a
-      ((LAttr n v) (and (plain-attr-p n) (not (html/html-bool-attr-p n)) (html/html-patch-attr-ok-p tag (str n) v)))
+      ((LAttr n _) (and (not (html/html-bool-attr-p n)) (plain-on-p tag n)))
       ((LUrl n u) (or (and (eq n 'href) (eq tag 'a) (url-ok-p u)) (and (eq n 'src) (eq tag 'img) (url-ok-p u))))
       ((LData s _) (and (html/html-safe-suffix-p s) (not (string-eq-at s 0 "lv-")) (not (equal s "lv"))))
       ((LAria s _) (html/html-safe-suffix-p s))
-      ((LFlag n _) (and (plain-attr-p n) (html/html-bool-attr-p n) (html/html-patch-attr-ok-p tag (str n) "")))
+      ((LFlag n _) (and (html/html-bool-attr-p n) (plain-on-p tag n)))
       ((LOn k act) (and (case k ((click change submit) t) (else nil)) (live-name-valid-p act)))
       ((LField f _) (live-name-valid-p f))))
 
@@ -318,9 +322,9 @@
   ;; app ids seen so far.
   (struct ScanSt (stack (list sym)) (ph i64) (na i64) (nb i64) (nf i64) (ids (list str)))
 
-  ;; Counter delta of opening (d = 1) or closing (d = -1) tag t0.
-  (def- scan-count ((st ScanSt) (t0 sym) (d i64)) -> ScanSt
-    (make-scanst (scanst-stack st) (if (phrasing-closer-p t0) (fx+ (scanst-ph st) d) (scanst-ph st))
+  ;; Count opening (d = 1) or closing (d = -1) tag t0, which leaves stack as the open elements.
+  (def- scan-count ((st ScanSt) (stack (list sym)) (t0 sym) (d i64)) -> ScanSt
+    (make-scanst stack (if (phrasing-closer-p t0) (fx+ (scanst-ph st) d) (scanst-ph st))
       (if (eq t0 'a) (fx+ (scanst-na st) d) (scanst-na st)) (if (eq t0 'button) (fx+ (scanst-nb st) d) (scanst-nb st))
       (if (eq t0 'form) (fx+ (scanst-nf st) d) (scanst-nf st)) (scanst-ids st)))
 
@@ -378,10 +382,10 @@
          (if (and (text-strict-p (car (scanst-stack st))) (not (ws-only-p s i e))) (res/Err "live-body: text inside table or select structure")
            (scan-loop s e n st))))
       ((and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47))
-       (let* ((ne (run-end s (fx+ i 2) n 0)) (top (car (scanst-stack st))))
-         (if (or (null (cdr (scanst-stack st))) (fx>= ne n) (not (fx= (byte s ne) 62)) (not (equal (sub s (fx+ i 2) ne) (str top))))
+       (let* ((top (car (scanst-stack st))) (rest (cdr (scanst-stack st))) (name (str top)) (ne (fx+ i (fx+ 2 (len name)))))
+         (if (or (null rest) (fx>= ne n) (not (fx= (byte s ne) 62)) (not (string-eq-at s (fx+ i 2) name)))
            (res/Err "live-body: mismatched end tag")
-           (scan-loop s (fx+ ne 1) n (scan-count (scanst-with-stack st (cdr (scanst-stack st))) top -1)))))
+           (scan-loop s (fx+ ne 1) n (scan-count st rest top -1)))))
       (t
        (let* ((ne (run-end s (fx+ i 1) n 0)) (t0 (sym (sub s (fx+ i 1) ne))) (why (if (fx= ne (fx+ i 1)) "live-body: markup refused" (start-ok st t0))))
          (if (not (equal why "")) (res/Err why)
@@ -389,12 +393,12 @@
              ((res/Err e) (res/Err e))
              ((res/Ok r)
               (let ((st1 (scanst-with-ids st (cdr r))))
-                (scan-loop s (car r) n (if (live-void-tag-p t0) st1 (scan-count (scanst-with-stack st1 (cons t0 (scanst-stack st1))) t0 1)))))))))))
+                (scan-loop s (car r) n (if (live-void-tag-p t0) st1 (scan-count st1 (cons t0 (scanst-stack st1)) t0 1)))))))))))
 
   ;; Scan a serialized slot body rendered inside a wrapper element of tag wrapper: Ok with the app ids it declares,
   ;; or Err naming the first violation of the live grammar.
   (def live-body-scan ((wrapper sym) (bytes str)) -> (res/Result (list str) str)
-    (match (scan-loop bytes 0 (len bytes) (scan-count (make-scanst (list wrapper) 0 0 0 0 nil) wrapper 1))
+    (match (scan-loop bytes 0 (len bytes) (scan-count (make-scanst nil 0 0 0 0 nil) (list wrapper) wrapper 1))
       ((res/Err e) (res/Err e))
       ((res/Ok st) (res/Ok (scanst-ids st)))))
 
@@ -501,8 +505,10 @@
 
   ;; acc with every app id of ids added, or nil when one repeats.
   (def- add-ids ((acc VAcc) (ids (list str))) -> (? VAcc)
-    (cond ((null ids) acc) ((has (vacc-ids acc) (car ids)) nil)
-          (t (add-ids (vacc-with-ids acc (put (vacc-ids acc) (car ids) t)) (cdr ids)))))
+    (if (null ids) acc
+      (let* ((old (vacc-ids acc)) (new (map-put old (car ids) t)))
+        ;; A repeated id overwrites its entry, so the map does not grow.
+        (if (fx= (len new) (len old)) nil (add-ids (vacc-with-ids acc new) (cdr ids))))))
 
   ;; acc with key k claimed, or nil when invalid or repeated.
   (def- add-key ((acc VAcc) (k str)) -> (? VAcc)
@@ -598,10 +604,13 @@
   (def- index-regions ((rs (list SnapRegion)) (m (map str SnapSlot))) -> (map str SnapSlot)
     (if (null rs) m (index-regions (cdr rs) (index-slots (snapregion-slots (car rs)) m))))
 
-  ;; The old region's ordered slots are the cheap lookup for the common stable layout.
-  (def- prior-slots ((rs (list SnapRegion)) (k str)) -> (list SnapSlot)
-    (cond ((null rs) nil) ((equal k (snapregion-key (car rs))) (snapregion-slots (car rs)))
-          (t (prior-slots (cdr rs) k))))
+  ;; The old region with key k, or nil. Its ordered slots are the cheap lookup for the common stable layout.
+  (def- prior-region ((rs (list SnapRegion)) (k str)) -> (? SnapRegion)
+    (cond ((null rs) nil) ((equal k (snapregion-key (car rs))) (car rs)) (t (prior-region (cdr rs) k))))
+
+  ;; True iff both lists hold the same reused slot objects in the same order.
+  (def- same-slots-p ((as (list SnapSlot)) (bs (list SnapSlot))) -> bool
+    (or (eq as bs) (and (not (null as)) (not (null bs)) (eq (car as) (car bs)) (same-slots-p (cdr as) (cdr bs)))))
 
   ;; Validate slots in order. A positional miss switches to the shared index, not a quadratic search.
   (def- snap-slots ((fs (list LiveFragment)) (parent sym) (s LiveSchema) (prior (list SnapRegion))
@@ -621,16 +630,19 @@
   (def- snap-region ((r LiveRegion) (s LiveSchema) (lim i64) (prior (list SnapRegion)) (acc VAcc))
       -> (res/Result (pair SnapRegion VAcc) LiveErr)
     (let* ((tag (liveregion-tag r)) (k (liveregion-key r)) (attrs (liveregion-attrs r))
-           (acc1 (add-key acc k)) (why (attrs-why tag attrs s)))
+           (acc1 (add-key acc k)) (why (attrs-why tag attrs s)) (old (prior-region prior k)))
       (cond
         ((null acc1) (res/Err (LiveErrTree (cat "invalid or duplicate key " k))))
         ((not (live-container-tag-p tag)) (res/Err (LiveErrTree (cat "region tag " (str tag) " refused"))))
         ((not (equal why "")) (res/Err (LiveErrTree (cat "region " k ": " why))))
-        (t (match (snap-slots (liveregion-slots r) (if (eq tag 'table) 'tbody tag) s prior (prior-slots prior k) acc1 nil)
+        (t (match (snap-slots (liveregion-slots r) (if (eq tag 'table) 'tbody tag) s prior (if (null old) nil (snapregion-slots old)) acc1 nil)
              ((res/Err e) (res/Err e))
              ((res/Ok sr)
               (let ((b (open-keyed (html/html-builder-new-with-limit (LIVE-MAX-REGION-BYTES)) tag k attrs)))
-                (match (region-doc b tag k (car sr))
+                ;; The same slots in an equal wrapper render the same bytes.
+                (match (if (and (not (null old)) (same-slots-p (car sr) (snapregion-slots old)) (same-attrs-p attrs (snapregion-attrs old))
+                                (eq tag (snapregion-tag old)))
+                         (res/Ok (snapregion-doc old)) (region-doc b tag k (car sr)))
                   ((res/Err e) (res/Err e))
                   ((res/Ok d)
                    (let* ((acc2 (cdr sr)) (nb (fx+ (vacc-bytes acc2) (html/safehtml-byte-len d))))
@@ -849,7 +861,7 @@
 
   ;; Big-endian bytes of non-negative v in n bytes.
   (def- be-bytes ((v i64) (n i64) (acc str)) -> str
-    (if (fx<= n 0) acc (be-bytes (fx/ v 256) (fx- n 1) (cat (bytes-byte (fxmod v 256)) acc))))
+    (if (fx<= n 0) acc (be-bytes (fxshr v 8) (fx- n 1) (cat (bytes-byte (fxand v 255)) acc))))
 
   ;; 24 lowercase hex characters (12 bytes) of HMAC-SHA256(k_live, "aw8/live/v2" || u64be uid || u16be len sid || sid
   ;; || u8 len mount || mount || u8 len inst || inst).
@@ -893,12 +905,34 @@
     (bind (action key frag) (op-parts op)
       (mt/stream-op-make channel seq action (live-target key) frag)))
 
+  ;; Non-zero iff some byte of w is non-ASCII or a control byte other than tab and line feed.
+  (defmacro odd-bytes (w)
+    (let ((x (lambda (c) (* c 72340172838076673))))
+      `(u64-and (u64-or ,w (u64-not (u64-or (u64+ ,w ,(funcall x 96))
+                                            (u64-and (u64+ ,w ,(funcall x 119)) (u64-not (u64+ ,w ,(funcall x 117)))))))
+                ,(funcall x 128))))
+
+  ;; acc plus the bytes json/quote-str adds to s[i..n): one for a quote, a backslash or \b \t \n \f \r, five for any
+  ;; other control or invalid UTF-8 byte. A word whose only special bytes are " \ \t \n is counted at once.
+  (def- escaped-len ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let* ((word (fx<= (fx+ i 8) n)) (w (if word (bytes-u64-at s i) (u64 0))) (m (scan/swar-bad-u64 w)))
+        (cond
+          ((and word (u64= m 0)) (escaped-len s (bytes-find-json-special s (fx+ i 8) n) n acc))
+          ((and word (u64= (odd-bytes w) 0)) (escaped-len s (fx+ i 8) n (fx+ acc (i64-popcnt m))))
+          (t
+           (let* ((j (if word (fx+ i (scan/swar8-hit m)) i)) (b (byte s j)) (k (if (fx>= b 128) (scan/scan-plain s j n) j)))
+             (if (fx> k j) (escaped-len s k n acc)
+               (escaped-len s (fx+ j 1) n
+                 (fx+ acc (case b ((34 92 8 9 10 12 13) 1) (else (if (and (fx>= b 32) (fx< b 128)) 0 5))))))))))))
+
   ;; Upper bound of the exact SSE data-line bytes of an op: JSON-escaped payload and target plus a 160-byte envelope
   ;; (channel <= 61, seq and gen <= 16 digits, keys and action name), always above the lane's frame charge.
   (def live-framed-bytes ((op LiveOp)) -> i64
     (bind (_action key frag) (op-parts op)
-      (let ((payload (if (null frag) "" (html/safehtml-fragment-bytes frag))))
-        (fx+ 160 (fx+ (len (json/quote-str payload)) (len (live-target key)))))))
+      (let ((body (if (null frag) "" (html/safehtml-fragment-bytes frag))))
+        ;; 160 plus two quotes and the live-target prefix, or all of u-lv--top.
+        (fx+ (if (equal key "") 171 (fx+ 167 (len key))) (escaped-len body 0 (len body) (len body))))))
 
   ;; Summed framed bytes of ops.
   (def live-ops-framed ((ops (list LiveOp)) (acc i64)) -> i64
