@@ -24,7 +24,9 @@
   (import result :as res)
   (import ml.math_pure :as mp)
   (import num.fft :as fft)
+  (import num.fft_plan :as fp)
   (import num.dsp_core :as dc)
+  (import num.dsp_filter :as df)
   (import common_util :as _cu)
 
   ;; A row-major matrix of rows x cols features (spectrogram frames x bins, mels or coefficients).
@@ -78,8 +80,14 @@
       (cond
         ((fx> (len e) 0) (err-v e))
         ((fx> (len (dc/dsp-check-work (f64-vec-len x) (f64-vec-len h) lim)) 0) (err-v "dsp: work exceeds limit"))
-        (t (let* ((na (f64-vec-len x)) (nb (f64-vec-len h)) (n (fx- (fx+ na nb) 1))
-                  (y (conv-loop x h (f64-vec-make n 0.0) 0 n na nb)))
+        (t (let* ((na (f64-vec-len x)) (nb (f64-vec-len h)) (n (fx- (fx+ na nb) 1)) (edge (fx- nb 1))
+                  ;; Outputs [edge, na) see all of h, so they are causal FIR outputs and take the tiled
+                  ;; kernel; only the two partial-overlap ramps still need the per-output dot product.
+                  (y (if (and (fx>= nb 8) (fx>= (fx- na edge) 1024))
+                       (conv-loop x h (df/dsp-fir-tiled-into x h (conv-loop x h (f64-vec-make n 0.0) 0 edge na nb)
+                                                             edge na)
+                                  na n na nb)
+                       (conv-loop x h (f64-vec-make n 0.0) 0 n na nb))))
              (if (dc/dsp-all-finite-p y) (res/Ok y) (err-v "dsp: numerical overflow")))))))
 
   ;; Block FFT size M (power of two, at least 2 * next_pow2(k)) minimizing M log2 M / (M - k + 1) up to 2^16
@@ -235,12 +243,12 @@
       ((res/Err e) (res/Err e))
       ((res/Ok xs)
        (let* ((ar (fft/complexvec-re xs)) (ai (fft/complexvec-im xs)) (h (fxshr m 1))
-              (yr (f64-vec-axpy -1.0 (f64-vec-mul ai him) (f64-vec-mul ar hre)))
-              (yi (f64-vec-add (f64-vec-mul ar him) (f64-vec-mul ai hre)))
+              (nb (f64-vec-len ar))
+              (yr (fp/fft-cmul-re (f64-vec-make nb 0.0) ar ai hre him 0 nb))
+              (yi (fp/fft-cmul-im (f64-vec-make nb 0.0) ar ai hre him 1.0 0 nb))
               (z (irfft-pack yr yi (car tw) (cdr tw) (f64-vec-make h 0.0) (f64-vec-make h 0.0) 0 (fxshr h 1) h)))
-         (match (fft/complex-vec-new (car z) (cdr z))
-           ((res/Err e) (res/Err e))
-           ((res/Ok zc) (fft/ifft-with-plan zc plan)))))))
+         ;; ifft-with-plan validates the packed frame itself, with the same error complex-vec-new gave.
+         (fft/ifft-with-plan (fp/make-complexvec (car z) (cdr z)) plan)))))
 
   ;; 4x-unrolled interleaved overlap-add pairs [i, p4) (single-latch BCE).
   (def- add-into-pairs4 ((out !f64-vec) (zr &f64-vec) (zi &f64-vec) (off i64) (i i64) (p4 i64)) -> !f64-vec
@@ -1037,9 +1045,8 @@
   (def- frame-fft ((fr Framing) (f i64)) -> (res/Result fft/ComplexVec str)
     (let* ((m (fxshr (framing-n-fft fr) 1))
            (z (pack-frame (framing-sig fr) (framing-win fr) (fx* f (framing-hop fr)) (f64-vec-make m 0.0) (f64-vec-make m 0.0) 0 m)))
-      (match (fft/complex-vec-new (car z) (cdr z))
-        ((res/Err e) (res/Err e))
-        ((res/Ok zc) (fft/fft-with-plan zc (framing-plan fr))))))
+      ;; fft-with-plan checks these lanes itself, so complex-vec-new only scanned every frame twice.
+      (fft/fft-with-plan (fp/make-complexvec (car z) (cdr z)) (framing-plan fr))))
 
   ;; Writes frames f.. of the power spectrogram into out (frame-major rows of nb bins), reusing power buffer p.
   (def- power-loop ((fr Framing) (out !f64-vec) (p !f64-vec) (f i64) (f1 i64) (f0 i64) (nb i64)) -> (res/Result f64-vec str)
@@ -1617,19 +1624,37 @@
                                 (threads i64)) -> (res/Result DspFrames str)
     (mel-run x sr n-fft hop n-mels fmin fmax htk threads))
 
-  ;; 10 log10(max(amin, v)) - 10 log10(max(amin, ref)) into dst; returns the running maximum through m.
-  (def- db-loop ((s f64-vec) (dst !f64-vec) (i i64) (n i64) (amin f64) (rdb f64)) -> !f64-vec
+  ;; 10 log10(max(amin, v)) - 10 log10(max(amin, ref)) into dst, floored at lo as each lane lands (the
+  ;; caller already knows the maximum; lo is -inf when the clip is off).
+  (def- db-loop ((s f64-vec) (dst !f64-vec) (i i64) (n i64) (amin f64) (rdb f64) (lo f64)) -> !f64-vec
     (if (fx>= i n)
       dst
-      (db-loop s (f64-vec-set dst i (f64- (f64* 10.0 (dc/dsp-log10 (dc/dsp-fmax amin (f64-vec-ref s i)))) rdb)) (fx+ i 1) n amin rdb)))
+      (let ((v (f64- (f64* 10.0 (dc/dsp-log10 (dc/dsp-fmax amin (f64-vec-ref s i)))) rdb)))
+        (db-loop s (f64-vec-set dst i (if (f64< v lo) lo v)) (fx+ i 1) n amin rdb lo))))
 
-  ;; Floors every lane at lo.
-  (def- floor-loop ((v !f64-vec) (i i64) (n i64) (lo f64)) -> !f64-vec
-    (if (fx>= i n) v (floor-loop (if (f64< (f64-vec-ref v i) lo) (f64-vec-set v i lo) v) (fx+ i 1) n lo)))
-
-  ;; Largest lane (assumes n >= 1).
+  ;; Largest lane over v[i..n) folded into m, serially.
   (def- vmax ((v f64-vec) (i i64) (n i64) (m f64)) -> f64
     (if (fx>= i n) m (vmax v (fx+ i 1) n (if (f64> (f64-vec-ref v i) m) (f64-vec-ref v i) m))))
+
+  ;; Folds one block of v into the partial maxima p, an elementwise loop the vectorizer can widen.
+  (def- vmax-block ((p !f64-vec) (v &f64-vec) (o i64) (i i64) (b i64)) -> !f64-vec
+    (if (fx>= i b)
+      p
+      (let ((a (f64-vec-ref v (fx+ o i))) (m (f64-vec-ref p i)))
+        (vmax-block (f64-vec-set p i (if (f64> a m) a m)) v o (fx+ i 1) b))))
+
+  ;; Folds v[o..n) block by block into p, the last block possibly short.
+  (def- vmax-blocks ((p !f64-vec) (v &f64-vec) (o i64) (n i64) (b i64)) -> !f64-vec
+    (if (fx>= o n)
+      p
+      (vmax-blocks (vmax-block p v o 0 (if (fx< (fx- n o) b) (fx- n o) b)) v (fx+ o b) n b)))
+
+  ;; Largest lane of a non-empty v. Every partial starts at v[0], exactly as the serial scan did, and a
+  ;; maximum has no rounding and no order, so the blocked fold matches it lane for lane, NaNs included.
+  (def- vmax-all ((v f64-vec) (n i64)) -> f64
+    (if (fx<= n 256)
+      (vmax v 1 n (f64-vec-ref v 0))
+      (vmax (vmax-blocks (f64-vec-make 256 (f64-vec-ref v 0)) v 0 n 256) 0 256 (f64-vec-ref v 0))))
 
   ;; librosa.power_to_db: power values to dB relative to ref, floored at amin, clipped to max - top-db (top-db < 0
   ;; disables the clip). ref and amin must be positive and finite.
@@ -1644,10 +1669,10 @@
         ((not (and (dc/dsp-finite-p ref) (f64> ref 0.0) (dc/dsp-finite-p amin) (f64> amin 0.0))) (err-f "dsp: ref and amin must be positive"))
         ((not (dc/dsp-finite-p top-db)) (err-f "dsp: top_db must be finite"))
         (t (let* ((rdb (f64* 10.0 (dc/dsp-log10 (dc/dsp-fmax amin ref))))
-                  (mx (f64- (f64* 10.0 (dc/dsp-log10 (dc/dsp-fmax amin (vmax d 1 n (f64-vec-ref d 0))))) rdb))
-                  ((v !f64-vec) (db-loop d (f64-vec-make n 0.0) 0 n amin rdb)))
+                  (mx (f64- (f64* 10.0 (dc/dsp-log10 (dc/dsp-fmax amin (vmax-all d n)))) rdb)))
              (res/Ok (make-dspframes rows cols
-                                     (if (f64< top-db 0.0) v (floor-loop v 0 n (f64- mx top-db))))))))))
+                                     (db-loop d (f64-vec-make n 0.0) 0 n amin rdb
+                                              (if (f64< top-db 0.0) (f64- 0.0 (dc/dsp-inf)) (f64- mx top-db))))))))))
 
   ;; cos(pi m / (2n)) for m in [m, 4n): one period of the DCT-II angles, so the basis needs 4n cosines instead of
   ;; n-out * n (and never evaluates cos at the large arguments k (2i + 1) pi / (2n)).
@@ -1735,16 +1760,25 @@
   ;; YIN fundamental frequency estimation
   ;; ---------------------------------------------------------------------------
 
-  ;; Squared differences sum_j (x[o + j] - x[o + j + tau])^2 for j in [j, w).
-  (def- diff-sum ((x f64-vec) (o i64) (tau i64) (j i64) (w i64) (acc f64)) -> f64
-    (if (fx>= j w)
-      acc
-      (let ((d (f64- (f64-vec-ref x (fx+ o j)) (f64-vec-ref x (fx+ (fx+ o j) tau)))))
-        (diff-sum x o tau (fx+ j 1) w (f64+ acc (f64* d d))))))
+  ;; Adds sample j's squared difference to every lag at once: d[tau] += (xj - x[base + tau])^2.
+  (def- diff-sample ((d !f64-vec) (x &f64-vec) (base i64) (xj f64) (tau i64) (nt i64)) -> !f64-vec
+    (if (fx>= tau nt)
+      d
+      (let ((q (f64- xj (f64-vec-ref x (fx+ base tau)))))
+        (diff-sample (f64-vec-set d tau (f64+ (f64-vec-ref d tau) (f64* q q))) x base xj (fx+ tau 1) nt))))
 
-  ;; Difference function d[tau] for tau in [tau, nt).
-  (def- diff-fn ((x f64-vec) (o i64) (w i64) (d !f64-vec) (tau i64) (nt i64)) -> !f64-vec
-    (if (fx>= tau nt) d (diff-fn x o w (f64-vec-set d tau (diff-sum x o tau 0 w 0.0)) (fx+ tau 1) nt)))
+  ;; Difference function with the loops exchanged, samples outside and lags inside. Each lag still
+  ;; accumulates its samples in ascending order from 0.0, so every d[tau] keeps the serial sum's bits,
+  ;; while the inner loop becomes one contiguous load, one broadcast and one contiguous update.
+  (def- diff-fn-samples ((x f64-vec) (o i64) (j i64) (w i64) (d !f64-vec) (nt i64)) -> !f64-vec
+    (if (fx>= j w)
+      d
+      (let ((base (fx+ o j)))
+        (diff-fn-samples x o (fx+ j 1) w (diff-sample d x base (f64-vec-ref x base) 0 nt) nt))))
+
+  ;; Difference function d[0..nt) through the exchanged loops.
+  (def- diff-fn ((x f64-vec) (o i64) (w i64) (d !f64-vec) (nt i64)) -> !f64-vec
+    (diff-fn-samples x o 0 w d nt))
 
   ;; Cumulative mean normalized difference d'[tau] = d[tau] tau / sum_{j<=tau} d[j] (d'[0] = 1).
   (def- cmnd ((d f64-vec) (c !f64-vec) (tau i64) (nt i64) (run f64)) -> !f64-vec
@@ -1776,23 +1810,39 @@
              (w (if (f64> q 0.0) (f64/ (dc/dsp-bessel-i0 (f64* 8.0 (f64sqrt q))) i0b) 0.0)))
         (fd-kernel (f64-vec-set dst i (f64* sc w)) (fx+ i 1) k u su i0b))))
 
-  ;; acc + sum_i x[base + i] hk[i] for i in [i, n).
-  (def- fd-dot ((x f64-vec) (base i64) (hk f64-vec) (i i64) (n i64) (acc f64)) -> f64
-    (if (fx>= i n) acc (fd-dot x base hk (fx+ i 1) n (f64+ acc (f64* (f64-vec-ref x (fx+ base i)) (f64-vec-ref hk i))))))
+  ;; Adds tap i of the fractional-delay kernel to every delayed sample: y[t] += x[base + t] * hki.
+  (def- fd-tap ((y !f64-vec) (x &f64-vec) (base i64) (hki f64) (t i64) (n i64)) -> !f64-vec
+    (if (fx>= t n)
+      y
+      (fd-tap (f64-vec-set y t (f64+ (f64-vec-ref y t) (f64* (f64-vec-ref x (fx+ base t)) hki)))
+              x base hki (fx+ t 1) n)))
 
-  ;; sum_j (x[o + j] - x~(o + j + ti + u))^2 for j in [j, w), x~ the band-limited interpolation through hk.
-  (def- dfrac-sum ((x f64-vec) (o i64) (ti i64) (hk f64-vec) (k i64) (j i64) (w i64) (acc f64)) -> f64
-    (if (fx>= j w)
+  ;; Delayed samples y[t] = x~(o + k + t + ti + u) for t in [0, w - k), built tap by tap. Each sample
+  ;; still sums its taps in ascending order from 0.0, so it holds exactly the per-sample dot product's
+  ;; value, while a tap sweeps contiguous samples the golden-section search would otherwise gather.
+  (def- fd-delayed ((y !f64-vec) (x f64-vec) (base i64) (hk f64-vec) (i i64) (nt i64) (n i64)) -> !f64-vec
+    (if (fx>= i nt)
+      y
+      (fd-delayed (fd-tap y x (fx+ base i) (f64-vec-ref hk i) 0 n) x base hk (fx+ i 1) nt n)))
+
+  ;; acc + sum_t (x[o + k + t] - y[t])^2 for t in [t, n), in the serial order the per-sample form used.
+  (def- dfrac-sum ((x f64-vec) (y f64-vec) (base i64) (t i64) (n i64) (acc f64)) -> f64
+    (if (fx>= t n)
       acc
-      (let ((d (f64- (f64-vec-ref x (fx+ o j)) (fd-dot x (fx+ (fx+ (fx+ o j) ti) (fx- 1 k)) hk 0 (fx* 2 k) 0.0))))
-        (dfrac-sum x o ti hk k (fx+ j 1) w (f64+ acc (f64* d d))))))
+      (let ((d (f64- (f64-vec-ref x (fx+ base t)) (f64-vec-ref y t))))
+        (dfrac-sum x y base (fx+ t 1) n (f64+ acc (f64* d d))))))
 
   ;; Difference function at the fractional lag t: the frame against its windowed-sinc delayed copy (frame samples
   ;; [k, w), so the interpolator never reads before the frame).
   (def- d-frac ((x f64-vec) (o i64) (w i64) (t f64) (k i64)) -> f64
-    (let* ((ti (f64->int (dc/dsp-floor t))) (u (f64- t (f64 ti))))
-      (dfrac-sum x o ti (fd-kernel (f64-vec-make (fx* 2 k) 0.0) 0 k u (mp/sin (f64* (dc/dsp-pi) u)) (dc/dsp-bessel-i0 8.0))
-                 k k w 0.0)))
+    (let* ((ti (f64->int (dc/dsp-floor t))) (u (f64- t (f64 ti))) (n (fx- w k)))
+      (if (fx<= n 0)
+        0.0
+        (dfrac-sum x (fd-delayed (f64-vec-make n 0.0) x (fx+ (fx+ o ti) 1)
+                                 (fd-kernel (f64-vec-make (fx* 2 k) 0.0) 0 k u (mp/sin (f64* (dc/dsp-pi) u))
+                                            (dc/dsp-bessel-i0 8.0))
+                                 0 (fx* 2 k) n)
+                   (fx+ o k) 0 n 0.0))))
 
   ;; Golden-section minimization of d-frac over t in [a, b] for it iterations.
   (def- golden ((x f64-vec) (o i64) (w i64) (k i64) (a f64) (b f64) (it i64)) -> f64
@@ -1834,13 +1884,6 @@
         ((not (and (dc/dsp-finite-p thr) (f64> thr 0.0) (f64< thr 1.0))) "dsp: threshold must be in (0, 1)")
         (t ""))))
 
-  ;; Largest |x[i]| over [i, end), used to scale extreme-amplitude YIN frames without overflow or underflow.
-  (def- slice-max-abs ((x f64-vec) (i i64) (end i64) (m f64)) -> f64
-    (if (fx>= i end)
-      m
-      (let ((a (dc/dsp-fabs (f64-vec-ref x i))))
-        (slice-max-abs x (fx+ i 1) end (if (f64> a m) a m)))))
-
   ;; Copies and scales x[o .. o + n) by sc into a fresh buffer.
   (def- scale-slice ((x f64-vec) (o i64) (i i64) (n i64) (sc f64) (out !f64-vec)) -> f64-vec
     (if (fx>= i n)
@@ -1862,7 +1905,7 @@
   ;; scaled copy of the frame if unscaled lags overflow or miss a finite dip.
   (def- yin-frame-core ((x f64-vec) (o i64) (w i64) (lo i64) (hi i64) (k i64) (nt i64) (sr f64) (thr f64)
                         (pk f64) (allow-fallback bool)) -> f64
-    (let* ((d (diff-fn x o w (f64-vec-make nt 0.0) 0 nt))
+    (let* ((d (diff-fn x o w (f64-vec-make nt 0.0) nt))
            (c (cmnd d (f64-vec-make nt 1.0) 1 nt 0.0))
            (tau (dip c lo hi thr)))
       (if allow-fallback
@@ -1871,7 +1914,7 @@
                (use-end (if (fx< (fx+ w need) span) (fx+ o (fx+ w need)) (fx+ o span))))
           (if (and (fx>= tau 0)
                    (dc/dsp-finite-p (sum-d d 1 need 0.0))
-                   (or (fx< tau 3) (not (f64> (slice-max-abs x o use-end 0.0) 1.0e145))))
+                   (or (fx< tau 3) (not (f64> (dc/dsp-range-max-abs x o use-end) 1.0e145))))
             (yin-finish x o w d tau k sr)
             (let ((sx (scale-slice x o 0 span (dc/dsp-pow2-norm pk) (f64-vec-make span 0.0))))
               (yin-frame-core sx 0 w lo hi k nt sr thr 1.0 nil))))
@@ -1883,7 +1926,7 @@
   (def- yin-frame ((x f64-vec) (o i64) (w i64) (lo i64) (hi i64) (k i64) (sr f64) (thr f64)) -> f64
     (let* ((nt (fx+ (fx+ hi k) 2))
            (span (fx+ w nt))
-           (pk (slice-max-abs x o (fx+ o span) 0.0)))
+           (pk (dc/dsp-range-max-abs x o (fx+ o span))))
       (if (and (f64> pk 0.0) (f64< pk 1.0e-100))
         (let ((sx (scale-slice x o 0 span (dc/dsp-pow2-norm pk) (f64-vec-make span 0.0))))
           (yin-frame-core sx 0 w lo hi k nt sr thr 1.0 nil))

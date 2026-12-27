@@ -67,11 +67,13 @@
         dst
         (join-rows-into-loop rows dst r nr stride c0 w))))
 
-  ;; Computes elementwise complex product (ar + i*ai) * (br + i*bi) using 4-wide AVX2 f64-vec ops.
-  (def- cvec-mul ((ar f64-vec) (ai f64-vec) (br f64-vec) (bi f64-vec)) -> (pair f64-vec f64-vec)
-    (let ((re (f64-vec-axpy -1.0 (f64-vec-mul ai bi) (f64-vec-mul ar br)))
-          (im (f64-vec-add (f64-vec-mul ar bi) (f64-vec-mul ai br))))
-      (cons re im)))
+  ;; Elementwise complex product (ar + i*ai) * (br + i*bi) with the imaginary lanes negated, ready for
+  ;; the inverse transform: two fused store loops and no temporaries, where four f64-vec-mul calls, an
+  ;; axpy, an add and a conjugation scale used to sweep the whole spectrum seven times.
+  (def- cvec-mul-conj ((ar f64-vec) (ai f64-vec) (br f64-vec) (bi f64-vec)) -> (pair f64-vec f64-vec)
+    (let ((n (f64-vec-len ar)))
+      (cons (fp/fft-cmul-re (f64-vec-make n 0.0) ar ai br bi 0 n)
+            (fp/fft-cmul-im (f64-vec-make n 0.0) ar ai br bi -1.0 0 n))))
 
   ;; ---------------------------------------------------------------------------
   ;; Engine 1: In-place Radix-4 / Radix-2 Iterative Cooley-Tukey (affine !f64-vec)
@@ -1619,13 +1621,14 @@
           (f64-vec-set aim k (f64+ (f64* xr ci) (f64* xi cr)))
           (fx+ k 1) n))))
 
-  ;; Unpacks first n elements of Bluestein convolution c[0..n-1] multiplied by chirp[k] (1/m already folded into bfft).
+  ;; Unpacks first n elements of the Bluestein convolution multiplied by chirp[k] (1/m already folded into
+  ;; bfft). cim-in still carries the inverse transform's conjugation, so it negates here, lane by lane.
   (def- bluestein-unpack ((cre-in f64-vec) (cim-in f64-vec) (chre f64-vec) (chim f64-vec)
                           (ore !f64-vec) (oim !f64-vec) (k i64) (n i64)) -> fp/ComplexVec
     (if (fx>= k n)
       (fp/make-complexvec ore oim)
       (let* ((cr (f64-vec-ref cre-in k))
-             (ci (f64-vec-ref cim-in k))
+             (ci (f64* -1.0 (f64-vec-ref cim-in k)))
              (wr (f64-vec-ref chre k))
              (wi (f64-vec-ref chim k)))
         (bluestein-unpack cre-in cim-in chre chim
@@ -1640,14 +1643,42 @@
       (fft-pow2-avx-fwd re im n wre wim wre (f64-vec-make 0 0.0) nil)
       (fft-pow2-scalar-fwd re im n wre wim br 0)))
 
-  ;; Returns max(|re[i]|, |im[i]|) across 0..n-1 for overflow-safe Bluestein prescaling.
-  (def- cvec-max-abs ((re f64-vec) (im f64-vec) (i i64) (n i64) (best f64)) -> f64
+  ;; Larger magnitude of one complex lane, in the comparison order the serial scan always used: a NaN
+  ;; real lane yields the imaginary magnitude, and a NaN imaginary lane yields NaN, which then loses
+  ;; every maximum comparison it enters.
+  (defmacro lane-max-abs (re im i)
+    `(let* ((ar# (let ((v# (f64-vec-ref ,re ,i))) (if (f64< v# 0.0) (f64- 0.0 v#) v#)))
+            (ai# (let ((v# (f64-vec-ref ,im ,i))) (if (f64< v# 0.0) (f64- 0.0 v#) v#))))
+       (if (f64> ar# ai#) ar# ai#)))
+
+  ;; Serial max(|re[i]|, |im[i]|) over [i, n) folded into best.
+  (def- cvec-max-loop ((re f64-vec) (im f64-vec) (i i64) (n i64) (best f64)) -> f64
     (if (fx>= i n)
       best
-      (let* ((ar (let ((v (f64-vec-ref re i))) (if (f64< v 0.0) (f64- 0.0 v) v)))
-             (ai (let ((v (f64-vec-ref im i))) (if (f64< v 0.0) (f64- 0.0 v) v)))
-             (m0 (if (f64> ar ai) ar ai)))
-        (cvec-max-abs re im (fx+ i 1) n (if (f64> m0 best) m0 best)))))
+      (let ((m0 (lane-max-abs re im i)))
+        (cvec-max-loop re im (fx+ i 1) n (if (f64> m0 best) m0 best)))))
+
+  ;; Folds one block of complex lanes into the partial maxima p: an elementwise store loop, so the
+  ;; vectorizer widens it where the serial scalar reduction cannot widen at all.
+  (def- cvec-max-block ((p !f64-vec) (re &f64-vec) (im &f64-vec) (o i64) (i i64) (b i64)) -> !f64-vec
+    (if (fx>= i b)
+      p
+      (let ((m0 (lane-max-abs re im (fx+ o i))) (m (f64-vec-ref p i)))
+        (cvec-max-block (f64-vec-set p i (if (f64> m0 m) m0 m)) re im o (fx+ i 1) b))))
+
+  ;; Folds [o, n) block by block into p, the last block possibly short.
+  (def- cvec-max-blocks ((p !f64-vec) (re &f64-vec) (im &f64-vec) (o i64) (n i64) (b i64)) -> !f64-vec
+    (if (fx>= o n)
+      p
+      (cvec-max-blocks (cvec-max-block p re im o 0 (if (fx< (fx- n o) b) (fx- n o) b)) re im (fx+ o b) n b)))
+
+  ;; Returns max(|re[i]|, |im[i]|) across 0..n-1 for overflow-safe Bluestein prescaling. A maximum has no
+  ;; rounding and no order, so 256 partial maxima return exactly the serial scan's value, NaNs included.
+  (def- cvec-max-abs ((re f64-vec) (im f64-vec) (n i64)) -> f64
+    (if (fx<= n 256)
+      (cvec-max-loop re im 0 n 0.0)
+      (let ((p (cvec-max-blocks (f64-vec-make 256 0.0) re im 0 n 256)))
+        (cvec-max-loop p p 0 256 0.0))))
 
   ;; Executes Bluestein core with 1/m folded into plan.bfft (zero intermediate overflow on normal scales).
   (def- fft-bluestein-core ((re f64-vec) (im f64-vec) (plan fp/FftPlan)) -> fp/ComplexVec
@@ -1662,17 +1693,17 @@
            ((az2 !f64-vec) (f64-vec-make m 0.0))
            (a (bluestein-pack-a re im chre chim az az2 0 n))
            (af (fft-pow2-dispatch (car a) (cdr a) m twre twim br))
-           (prod (cvec-mul (fp/complexvec-re af) (fp/complexvec-im af)
+           (prod (cvec-mul-conj (fp/complexvec-re af) (fp/complexvec-im af)
                            (fp/fftplan-bfft-re plan) (fp/fftplan-bfft-im plan)))
-           (conv-c (fft-pow2-dispatch (car prod) (f64-vec-scale (cdr prod) -1.0) m twre twim br)))
-      (bluestein-unpack (fp/complexvec-re conv-c) (f64-vec-scale (fp/complexvec-im conv-c) -1.0)
+           (conv-c (fft-pow2-dispatch (car prod) (cdr prod) m twre twim br)))
+      (bluestein-unpack (fp/complexvec-re conv-c) (fp/complexvec-im conv-c)
         chre chim (f64-vec-make n 0.0) (f64-vec-make n 0.0) 0 n)))
 
   ;; Executes Bluestein forward FFT, applying exact power-of-two prescaling when max|x| > 1e150 (overflow)
   ;; or 0 < max|x| < 1e-150 (underflow in 1/m-folded bfft on tiny and subnormal signals).
   (def- fft-bluestein-fwd ((re f64-vec) (im f64-vec) (plan fp/FftPlan)) -> fp/ComplexVec
     (let* ((n (fp/fftplan-n plan))
-           (amax (cvec-max-abs re im 0 n 0.0)))
+           (amax (cvec-max-abs re im n)))
       (cond
         ((f64> amax 1.0e150)
          (let* ((s-dn 7.458340731200207e-155)
@@ -1717,7 +1748,9 @@
         (cons pre pim))
       (cons empty empty)))
 
-  ;; Builds the requested real tables only for lengths that can be used in a half-length transform.
+  ;; Builds the requested real tables only for lengths that can be used in a half-length transform. The
+  ;; oneshot modes also skip the packed four-step twiddles: packing them costs more than the one
+  ;; transform that would read them saves, and the strided twiddle loop reads the same values.
   (def fft-plan-create-for ((n i64) (mode sym)) -> (res/Result fp/FftPlan str)
     (cond
       ((fx<= n 0) (res/Err "fft: plan length must be positive"))
@@ -1727,16 +1760,16 @@
               (br (if (fx> n 65536) (i64-vec-make 0 0) (fp/make-bitrev-table n)))
               (emp (f64-vec-make 0 0.0))
               (empty (cons emp emp))
-              (real-p (and (not (eq mode 'complex)) (fx>= n 2) (fx<= n (fxshr (fp/fft-max-len) 1))))
+              (real-p (and (not (or (eq mode 'complex) (eq mode 'oneshot-complex))) (fx>= n 2) (fx<= n (fxshr (fp/fft-max-len) 1))))
               ;; Preserve the octant-symmetric first half [0..n) of W_(2n) used by vectorized forward unpack.
-              (avx-p (and real-p (not (eq mode 'inverse)) (fx<= n 524288)))
+              (avx-p (and real-p (not (or (eq mode 'inverse) (eq mode 'oneshot-inverse))) (fx<= n 524288)))
               (rtw (if avx-p (fp/build-half-twiddles n (car tw) (cdr tw)) empty))
               (rw-re (car rtw))
               (rw-im (cdr rtw))
-              (rt (if (and real-p (or (not avx-p) (not (eq mode 'forward))))
+              (rt (if (and real-p (or (not avx-p) (not (or (eq mode 'forward) (eq mode 'oneshot-forward)))))
                     (fp/build-real-twiddles-from n rw-re rw-im)
                     empty))
-              (packed (if (eq mode 'oneshot) empty (pack-fourstep tw n emp))))
+              (packed (if (or (eq mode 'oneshot) (eq mode 'oneshot-complex) (eq mode 'oneshot-forward) (eq mode 'oneshot-inverse)) empty (pack-fourstep tw n emp))))
          (res/Ok (fp/make-fftplan n 'pow2 (car tw) (cdr tw) br 0 rw-re rw-im
                    (car packed) (cdr packed) (car rt) (cdr rt)))))
       ((fx> n (fp/fft-max-bluestein-len))
@@ -1753,7 +1786,7 @@
               ;; Fold 1/m scale into bfft at plan time (pocketfft style) so Bluestein avoids intermediate overflow.
               (inv-m (f64/ 1.0 (f64 m)))
               (emp (f64-vec-make 0 0.0))
-              (rt (if (eq mode 'complex) (cons emp emp) (fp/build-real-twiddles n))))
+              (rt (if (or (eq mode 'complex) (eq mode 'oneshot-complex)) (cons emp emp) (fp/build-real-twiddles n))))
          (res/Ok (fp/make-fftplan n 'bluestein (car tw) (cdr tw) br m
                    (car ch) (cdr ch)
                    (f64-vec-scale (fp/complexvec-re bf) inv-m)

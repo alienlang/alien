@@ -181,7 +181,7 @@
     (match (fp/complex-vec-validate cv)
       ((res/Err msg) (res/Err msg))
       ((res/Ok n)
-       (match (fc/fft-plan-create-for n 'complex)
+       (match (fc/fft-plan-create-for n 'oneshot-complex)
          ((res/Err msg) (res/Err msg))
          ((res/Ok plan) (check-cvec-finite (fc/fft-exec-fwd (fp/complexvec-re cv) (fp/complexvec-im cv) plan)))))))
 
@@ -190,7 +190,7 @@
     (match (fp/complex-vec-validate cv)
       ((res/Err msg) (res/Err msg))
       ((res/Ok n)
-       (match (fc/fft-plan-create-for n 'complex)
+       (match (fc/fft-plan-create-for n 'oneshot-complex)
          ((res/Err msg) (res/Err msg))
          ((res/Ok plan) (ifft-exec-checked (fp/complexvec-re cv) (fp/complexvec-im cv) plan n))))))
 
@@ -349,7 +349,7 @@
       ((res/Err msg) (res/Err msg))
       ((res/Ok n)
        (let ((pn (if (and (fx>= n 4) (fx= (fxand n 1) 0)) (fxshr n 1) n)))
-         (match (fc/fft-plan-create-for pn (if (fx= pn n) 'complex 'forward))
+         (match (fc/fft-plan-create-for pn (if (fx= pn n) 'oneshot-complex 'oneshot-forward))
            ((res/Err msg) (res/Err msg))
            ((res/Ok plan) (rfft-with-plan x plan)))))))
 
@@ -480,7 +480,7 @@
       ((or (fx<= n 0) (fx> n (fp/fft-max-len))) (res/Err "fft: invalid irfft target length"))
       (t
        (let ((pn (if (and (fx>= n 4) (fx= (fxand n 1) 0)) (fxshr n 1) n)))
-         (match (fc/fft-plan-create-for pn (if (fx= pn n) 'complex 'inverse))
+         (match (fc/fft-plan-create-for pn (if (fx= pn n) 'oneshot-complex 'oneshot-inverse))
            ((res/Err msg) (res/Err msg))
            ((res/Ok plan) (irfft-with-plan spec n plan)))))))
 
@@ -665,13 +665,14 @@
       dst
       (rev-f64-loop src (f64-vec-set dst i (f64-vec-ref src (fx- (fx- n 1) i))) (fx+ i 1) n)))
 
-  ;; Multiplies two ComplexVec spectra pointwise using AVX2 f64-vec-mul/add/axpy.
+  ;; Multiplies two ComplexVec spectra pointwise in two fused store loops, with no temporaries and each
+  ;; product rounded exactly as the f64-vec-mul, axpy and add sequence rounded it.
   (def- spec-mul ((a fp/ComplexVec) (b fp/ComplexVec)) -> fp/ComplexVec
     (let* ((ar (fp/complexvec-re a)) (ai (fp/complexvec-im a))
-           (br (fp/complexvec-re b)) (bi (fp/complexvec-im b)))
+           (br (fp/complexvec-re b)) (bi (fp/complexvec-im b)) (n (f64-vec-len ar)))
       (fp/make-complexvec
-        (f64-vec-axpy -1.0 (f64-vec-mul ai bi) (f64-vec-mul ar br))
-        (f64-vec-add (f64-vec-mul ar bi) (f64-vec-mul ai br)))))
+        (fp/fft-cmul-re (f64-vec-make n 0.0) ar ai br bi 0 n)
+        (fp/fft-cmul-im (f64-vec-make n 0.0) ar ai br bi 1.0 0 n))))
 
   ;; Runs RFFT, pointwise spectrum product, and IRFFT for two length-m inputs under one plan.
   (def- convolve-planned ((a f64-vec) (b f64-vec) (m i64) (pn i64)) -> (res/Result f64-vec str)

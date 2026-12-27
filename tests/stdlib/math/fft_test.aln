@@ -1516,6 +1516,29 @@
       (funcall check-arb 3 6000 417 "arb3x6000"))
     t))
 
+
+;; A one-shot transform skips the packed four-step twiddles, since packing them costs more than the one
+;; transform saves; the strided loop must still read exactly the same values, lane for lane.
+(def- test-oneshot-plans () -> bool
+  (let* ((re (gen-sig 65536 701)) (im (gen-sig 65536 702))
+         (cv (ok-cv (fft/complex-vec-new re im) "oneshot cv"))
+         (plan (ok-plan (fft/fft-plan-create 65536) "oneshot plan"))
+         (a (ok-cv (fft/fft cv) "oneshot fft")) (b (ok-cv (fft/fft-with-plan cv plan) "planned fft"))
+         (x (gen-sig 65536 703)) (hp (ok-plan (fft/fft-plan-create 32768) "oneshot half"))
+         (ra (ok-cv (fft/rfft x) "oneshot rfft")) (rb (ok-cv (fft/rfft-with-plan x hp) "planned rfft"))
+         (ia (ok-v (fft/irfft ra 65536) "oneshot irfft")) (ib (ok-v (fft/irfft-with-plan ra 65536 hp) "planned irfft"))
+         (blue (ok-cv (fft/fft (ok-cv (fft/complex-vec-new (gen-sig 10007 704) (gen-sig 10007 705)) "blue cv")) "blue"))
+         (blue-p (ok-cv (fft/fft-with-plan (ok-cv (fft/complex-vec-new (gen-sig 10007 704) (gen-sig 10007 705)) "blue cv2")
+                                           (ok-plan (fft/fft-plan-create 10007) "blue plan")) "blue planned")))
+    (assert-true (vec-bits-eq? (fft/complexvec-re a) (fft/complexvec-re b) 0 65536) "oneshot fft re bits")
+    (assert-true (vec-bits-eq? (fft/complexvec-im a) (fft/complexvec-im b) 0 65536) "oneshot fft im bits")
+    (assert-true (vec-bits-eq? (fft/complexvec-re ra) (fft/complexvec-re rb) 0 32769) "oneshot rfft re bits")
+    (assert-true (vec-bits-eq? (fft/complexvec-im ra) (fft/complexvec-im rb) 0 32769) "oneshot rfft im bits")
+    (assert-true (vec-bits-eq? ia ib 0 65536) "oneshot irfft bits")
+    (assert-true (vec-bits-eq? (fft/complexvec-re blue) (fft/complexvec-re blue-p) 0 10007) "bluestein fused cmul re bits")
+    (assert-true (vec-bits-eq? (fft/complexvec-im blue) (fft/complexvec-im blue-p) 0 10007) "bluestein fused cmul im bits")
+    t))
+
 ;; Runs all num.fft tests and returns ALL_TESTS_PASSED on success.
 (def main () -> str
   (progn
@@ -1538,4 +1561,5 @@
     (test-flat-stockham 64 37)
     (test-flat-stockham 128 37)
     (test-par-stft-and-arb-fft2)
+    (test-oneshot-plans)
     "ALL_TESTS_PASSED"))
