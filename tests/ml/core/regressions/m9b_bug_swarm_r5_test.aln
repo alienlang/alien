@@ -13,6 +13,9 @@
 ;;;   R5-6: crafted ALNDATA1 shards and bundle manifests return (err . msg) instead of raising or bypassing bounds,
 ;;;         and alndata-write-shard refuses columns its own reader would reject
 ;;;   R5-7: rowwise-adagrad-step still updates an empty (0, D) embedding table (fused ops need V > 0)
+;;;   Flat vectors: tensor-from-*-vec matches the list constructors, ALNDATA1 dense and jagged
+;;;         shards stay byte-exact through bulk copies (edge floats, views, hostile lanes), and
+;;;         a 1000x128 f32 shard and an f64 column just past 64 MiB roundtrip exactly
 
 (import str :as s)
 (import sh :as sh)
@@ -289,6 +292,302 @@
     t))
 
 ;; ---------------------------------------------------------------------------
+;; Flat-vector ALNDATA1 paths and tensor constructors
+;; ---------------------------------------------------------------------------
+
+;; Raises unless an xa-try result holds an error whose message contains needle.
+(def- assert-raises-has ((label str) (r any) (needle str)) -> bool
+  (if (and (eq (at r 0) 'err) (stringp (at r 1)) (s/contains (at r 1) needle))
+    t
+    (error (cat "ASSERTION FAILED (" label "): expected error containing " needle ", got " (format-sexp r)))))
+
+;; Encodes little-endian 32-bit words for the pinned payloads below.
+(def- le-u32s ((xs (list i64)) (acc (list str))) -> str
+  (if (null xs) (bytes-concat (reverse acc)) (le-u32s (cdr xs) (cons (bytes-u32 (car xs)) acc))))
+
+;; Encodes little-endian 64-bit words, including unsigned bit patterns past the fixnum range.
+(def- le-u64s ((xs (list any)) (acc (list str))) -> str
+  (if (null xs) (bytes-concat (reverse acc)) (le-u64s (cdr xs) (cons (bytes-u64 (car xs)) acc))))
+
+;; Returns the exact f32 bit pattern of every tensor lane.
+(def- f32-bits-list ((xs (list any)) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (f32-bits-list (cdr xs) (cons (f64->f32-bits (car xs)) acc))))
+
+;; Returns the exact f64 bit pattern of every tensor lane.
+(def- f64-bits-list ((xs (list any)) (acc (list any))) -> (list any)
+  (if (null xs) (reverse acc) (f64-bits-list (cdr xs) (cons (f64->bits (car xs)) acc))))
+
+;; Builds a one-column dense ALNDATA1 header for crafted payloads.
+(def- dense-hdr ((rows i64) (dt str) (dim i64) (nb i64)) -> str
+  (cat "{\"num_rows\":" (str rows) ",\"dense\":{\"x\":{\"dtype\":\"" dt "\",\"dim\":" (str dim)
+       ",\"offset\":0,\"nbytes\":" (str nb) "}},\"jagged\":{}}"))
+
+;; Raises unless raw ends with exactly the expected payload bytes.
+(def- assert-payload ((label str) (raw str) (expected str)) -> bool
+  (assert-true label (and (fx>= (len raw) (len expected))
+                          (equal (sub raw (fx- (len raw) (len expected)) (len raw)) expected))))
+
+;; Verifies each flat-vector constructor matches its list twin on identity, layout, edge bits,
+;; storage adoption where the evaluator uses the vector itself, and every validation error.
+(def- test-flat-constructors! () -> bool (!io !try)
+  (let* ((w32 '(1069547520 2147483648 2139095040 4286578688 2143289385 4290772992 1 3223322624))
+         (raw32 (le-u32s w32 nil))
+         (v32 (bytes-to-f32-vec raw32 0 8))
+         (l32 (ten/tensor-from-f32-list '(2 4)
+                (list (bytes-f32-at raw32 0) (bytes-f32-at raw32 4) (bytes-f32-at raw32 8) (bytes-f32-at raw32 12)
+                      (bytes-f32-at raw32 16) (bytes-f32-at raw32 20) (bytes-f32-at raw32 24) (bytes-f32-at raw32 28))))
+         (t32 (ten/tensor-from-f32-vec '(2 4) v32))
+         (w64 (list 4609434218613702656 9223372036854775808 9218868437227405312 18442240474082181120
+                    9221120237041090601 18444492273895866368 1 13836183955189006336))
+         (raw64 (le-u64s w64 nil))
+         (v64 (bytes-to-f64-vec raw64 0 8))
+         (l64 (ten/tensor-from-f64-list '(8)
+                (list (bytes-f64-at raw64 0) (bytes-f64-at raw64 8) (bytes-f64-at raw64 16) (bytes-f64-at raw64 24)
+                      (bytes-f64-at raw64 32) (bytes-f64-at raw64 40) (bytes-f64-at raw64 48) (bytes-f64-at raw64 56))))
+         (t64 (ten/tensor-from-f64-vec '(8) v64))
+         (ints '(-1152921504606846976 -1 0 1 1152921504606846975))
+         (t64i (ten/tensor-from-i64-vec '(5) (i64-vec-from-list ints)))
+         (i32s '(-2147483648 -1 0 2147483647))
+         (rawi (le-u32s '(2147483648 4294967295 0 2147483647) nil))
+         (t32i (ten/tensor-from-i32-vec '(4) (bytes-to-i32-vec rawi 0 4))))
+    (assert-equal "flat f32 id" (ten/tensor-id l32) (ten/tensor-id t32))
+    (assert-equal "flat f32 bits" w32 (f32-bits-list (ten/tensor-to-list t32) nil))
+    (assert-equal "flat f32 shape" '(2 4) (ten/tensor-shape t32))
+    (assert-equal "flat f32 strides" '(4 1) (ten/tensor-strides t32))
+    (assert-true "flat f32 adopts storage" (eq v32 (cadr (ten/tensor-storage t32))))
+    (assert-equal "flat f64 id" (ten/tensor-id l64) (ten/tensor-id t64))
+    (assert-equal "flat f64 bits" w64 (f64-bits-list (ten/tensor-to-list t64) nil))
+    (assert-true "flat f64 adopts storage" (eq v64 (cadr (ten/tensor-storage t64))))
+    (assert-equal "flat i64 id" (ten/tensor-id (ten/tensor-from-i64-list '(5) ints)) (ten/tensor-id t64i))
+    (assert-equal "flat i64 lanes" ints (ten/tensor-to-list t64i))
+    (assert-equal "flat i32 id" (ten/tensor-id (ten/tensor-from-i32-list '(4) i32s)) (ten/tensor-id t32i))
+    (assert-equal "flat i32 lanes" i32s (ten/tensor-to-list t32i))
+    (assert-equal "flat empty shape" '(0 3) (ten/tensor-shape (ten/tensor-from-f32-vec '(0 3) (f32-vec-make 0 0.0))))
+    (assert-equal "flat scalar" '(2.5) (ten/tensor-to-list (ten/tensor-from-f64-vec '() (f64-vec-make 1 2.5))))
+    (assert-raises-has "flat f32 bad shape" (xa-try (lambda () (ten/tensor-from-f32-vec '(-1) v32)))
+                       "tensor-from-f32-vec: invalid shape")
+    (assert-raises-has "flat f64 count" (xa-try (lambda () (ten/tensor-from-f64-vec '(2) v64)))
+                       "tensor-from-f64-vec: element count does not match shape")
+    (assert-raises-has "flat i32 count" (xa-try (lambda () (ten/tensor-from-i32-vec '(3) (i32-vec-make 4 0))))
+                       "tensor-from-i32-vec: element count does not match shape")
+    (assert-raises-has "flat i64 bad shape" (xa-try (lambda () (ten/tensor-from-i64-vec '(2 -3) (i64-vec-make 0 0))))
+                       "tensor-from-i64-vec: invalid shape")
+    (assert-raises-has "flat i64 overflow"
+                       (xa-try (lambda ()
+                                 (ten/tensor-from-i64-vec '(1) (i64-vec-set (i64-vec-make 1 0) 0 4611686018427387904))))
+                       "i64 overflow")
+    (print "  [OK] flat-vector constructors match the list paths on ids, edge bits, adoption, and errors")
+    t))
+
+;; Opens a crafted dense shard and reads column x over rows [a, b).
+(def- dense-read! ((dir str) (nm str) (a i64) (b i64)) -> any (!fs-ro !try)
+  (assert-ok nm (mdata/alndata-read-dense-batch (open-ok! nm (in-dir dir nm)) "x" a b)))
+
+;; Returns the dense reader's error message for a crafted shard, proving it did not raise.
+(def- dense-err! ((dir str) (nm str) (a i64) (b i64)) -> any (!fs-ro !try)
+  (let ((shd (open-ok! nm (in-dir dir nm))))
+    (assert-err-no-raise nm (xa-try (lambda () (mdata/alndata-read-dense-batch shd "x" a b))))))
+
+;; Returns the jagged reader's error message for a crafted shard, proving it did not raise.
+(def- jagged-err! ((dir str) (nm str) (a i64) (b i64)) -> any (!fs-ro !try)
+  (let ((shd (open-ok! nm (in-dir dir nm))))
+    (assert-err-no-raise nm (xa-try (lambda () (mdata/alndata-read-jagged-batch shd "c" a b))))))
+
+;; Writes one dense column, then pins its payload bytes and the tensor a reader gets back.
+(def- check-dense-bytes! ((dir str) (nm str) (rows i64) (tn ten/Tensor) (expected str)) -> any (!fs !fs-ro !try)
+  (let* ((path (in-dir dir nm))
+         (_w (assert-ok nm (mdata/alndata-write-shard path rows (put (make-map) "x" tn) (make-map))))
+         (raw (read-file path)))
+    (assert-payload (cat "flat payload " nm) raw expected)
+    (assert-ok (cat "flat read " nm) (mdata/alndata-read-dense-batch (open-ok! nm path) "x" 0 rows))))
+
+;; Verifies byte-exact dense shards for every dtype, NaN rules on both sides, views and slices
+;; on the write side, empty batches, and malformed shards that must return errors.
+(def- test-flat-dense! ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((w32 '(1069547520 2147483648 2139095040 4286578688 2143289385 4290772992 1 3223322624))
+         (canon32 '(1069547520 2147483648 2139095040 4286578688 2143289344 2143289344 1 3223322624))
+         (t32 (ten/tensor-from-f32-vec '(2 4) (bytes-to-f32-vec (le-u32s w32 nil) 0 8)))
+         (r32 (check-dense-bytes! dir "flat-f32.alndata" 2 t32 (le-u32s canon32 nil)))
+         (w64 (list 4609434218613702656 9223372036854775808 9218868437227405312 18442240474082181120
+                    9221120237041090601 18444492273895866368 1 13836183955189006336))
+         (canon64 (list 4609434218613702656 9223372036854775808 9218868437227405312 18442240474082181120
+                        9221120237041090560 9221120237041090560 1 13836183955189006336))
+         (t64 (ten/tensor-from-f64-vec '(2 4) (bytes-to-f64-vec (le-u64s w64 nil) 0 8)))
+         (r64 (check-dense-bytes! dir "flat-f64.alndata" 2 t64 (le-u64s canon64 nil)))
+         (ints '(-1152921504606846976 -1 0 1152921504606846975))
+         (ri (check-dense-bytes! dir "flat-i64.alndata" 2 (ten/tensor-from-i64-list '(2 2) ints) (le-i64s ints nil)))
+         (i32s '(-2147483648 -1 0 2147483647))
+         (ri32 (check-dense-bytes! dir "flat-i32.alndata" 4 (ten/tensor-from-i32-list '(4) i32s)
+                                   (le-u32s '(2147483648 4294967295 0 2147483647) nil))))
+    (assert-equal "flat f32 read bits" canon32 (f32-bits-list (ten/tensor-to-list r32) nil))
+    (assert-equal "flat f32 read id" (ten/tensor-id t32) (ten/tensor-id r32))
+    (assert-equal "flat f64 read bits" canon64 (f64-bits-list (ten/tensor-to-list r64) nil))
+    (assert-equal "flat f64 read id" (ten/tensor-id t64) (ten/tensor-id r64))
+    (assert-equal "flat i64 lanes" ints (ten/tensor-to-list ri))
+    (assert-equal "flat i32 lanes" i32s (ten/tensor-to-list ri32))
+    (assert-equal "flat i32 dtype" 'i32 (ten/tensor-dtype ri32))
+    ;; A crafted shard keeps the reader's older split: f32 NaN payloads canonicalize, while
+    ;; f64 lanes keep their exact stored bits until a writer canonicalizes them.
+    (write-shard-hdr! (in-dir dir "crafted-f32.bin") (dense-hdr 2 "f32" 4 32) (le-u32s w32 nil))
+    (write-shard-hdr! (in-dir dir "crafted-f64.bin") (dense-hdr 2 "f64" 4 64) (le-u64s w64 nil))
+    (assert-equal "crafted f32 canonical" canon32
+                  (f32-bits-list (ten/tensor-to-list (dense-read! dir "crafted-f32.bin" 0 2)) nil))
+    (assert-equal "crafted f64 exact" w64
+                  (f64-bits-list (ten/tensor-to-list (dense-read! dir "crafted-f64.bin" 0 2)) nil))
+    ;; Transposes, expands, and slices reach the same bytes that the materialized tensor would.
+    (let* ((tr (ten/t-transpose (ten/tensor-from-f32-list '(2 3) '(1.0 2.0 3.0 4.0 5.0 6.0)) 0 1))
+           (rt (check-dense-bytes! dir "flat-tr.alndata" 3 tr
+                                   (le-u32s (list (f64->f32-bits 1.0) (f64->f32-bits 4.0) (f64->f32-bits 2.0)
+                                                  (f64->f32-bits 5.0) (f64->f32-bits 3.0) (f64->f32-bits 6.0)) nil)))
+           (ex (ten/t-expand (ten/tensor-from-i64-list '(1 3) '(7 8 9)) '(2 3)))
+           (re (check-dense-bytes! dir "flat-ex.alndata" 2 ex (le-i64s '(7 8 9 7 8 9) nil)))
+           (src (ten/tensor-from-f32-list '(4 2) (list (bits->f64 9222809081608294401) 0.0 1.0 2.0 3.0 4.0 5.0 6.0)))
+           (sl (ten/t-slice src 0 1 3))
+           (rs (check-dense-bytes! dir "flat-sl.alndata" 2 sl
+                                   (le-u32s (list (f64->f32-bits 1.0) (f64->f32-bits 2.0)
+                                                  (f64->f32-bits 3.0) (f64->f32-bits 4.0)) nil))))
+      (assert-equal "flat transpose lanes" '(1.0 4.0 2.0 5.0 3.0 6.0) (ten/tensor-to-list rt))
+      (assert-equal "flat expand lanes" '(7 8 9 7 8 9) (ten/tensor-to-list re))
+      (assert-equal "flat slice lanes" '(1.0 2.0 3.0 4.0) (ten/tensor-to-list rs))
+      (let* ((nan-sl (check-dense-bytes! dir "flat-nan-sl.alndata" 2 (ten/t-slice src 0 0 2)
+                                         (le-u32s (list 2143289344 0 (f64->f32-bits 1.0) (f64->f32-bits 2.0)) nil)))
+             (empty (ten/t-slice (ten/t-slice (ten/tensor-from-f32-vec '(8 2) (f32-vec-make 16 1.0)) 0 8 8) 1 1 2))
+             (re-empty (check-dense-bytes! dir "flat-empty-view.alndata" 0 empty "")))
+        (assert-equal "flat NaN slice bits" (list 2143289344 0 (f64->f32-bits 1.0) (f64->f32-bits 2.0))
+                      (f32-bits-list (ten/tensor-to-list nan-sl) nil))
+        (assert-equal "flat empty view shape" '(0 1) (ten/tensor-shape empty))
+        (assert-equal "flat empty view offset past storage" 17 (ten/tensor-offset empty))
+        (assert-equal "flat empty view roundtrip" '(0 1) (ten/tensor-shape re-empty))))
+    ;; Empty batches stay valid, while bad ranges and hostile lanes return errors.
+    (let ((shd (open-ok! "flat empty open" (in-dir dir "flat-f32.alndata"))))
+      (assert-equal "flat empty batch" '(0 4)
+                    (ten/tensor-shape (assert-ok "flat empty" (mdata/alndata-read-dense-batch shd "x" 2 2))))
+      (assert-equal "flat negative range" "alndata-read-dense-batch: row range out of bounds"
+                    (assert-err-no-raise "flat negative" (xa-try (lambda ()
+                                                 (mdata/alndata-read-dense-batch shd "x" -1 1)))))
+      (assert-equal "flat reversed range" "alndata-read-dense-batch: row range out of bounds"
+                    (assert-err-no-raise "flat reversed" (xa-try (lambda ()
+                                                 (mdata/alndata-read-dense-batch shd "x" 2 1)))))
+      (assert-equal "flat unknown column" "alndata-read-dense-batch: unknown column: nope"
+                    (assert-err-no-raise "flat unknown" (xa-try (lambda ()
+                                                 (mdata/alndata-read-dense-batch shd "nope" 0 1))))))
+    (write-shard-hdr! (in-dir dir "big-i64.bin") (dense-hdr 2 "i64" 0 16)
+                      (le-u64s (list 5 4611686018427387904) nil))
+    (write-shard-hdr! (in-dir dir "neg-i64.bin") (dense-hdr 1 "i64" 0 8)
+                      (le-u64s (list 13835058055282163712) nil))
+    (write-shard-hdr! (in-dir dir "short.bin") (dense-hdr 4 "f32" 4 64) (le-u32s '(1 2 3) nil))
+    (assert-equal "flat i64 overflow err" "alndata-read-dense-batch: i64 value outside Tensor range"
+                  (dense-err! dir "big-i64.bin" 0 2))
+    (assert-equal "flat i64 negative overflow err" "alndata-read-dense-batch: i64 value outside Tensor range"
+                  (dense-err! dir "neg-i64.bin" 0 1))
+    (assert-err-no-raise "flat truncated payload" (xa-try (lambda () (mdata/alndata-open (in-dir dir "short.bin")))))
+    (print "  [OK] dense shards are byte-exact for f32/f64/i64/i32, views, slices, and hostile lanes")
+    t))
+
+;; Verifies jagged payload bytes and rebasing for i64 and i32 values, empty bags, weights with
+;; edge floats, and crafted offsets or values that the reader must refuse without raising.
+(def- test-flat-jagged! ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((path (in-dir dir "flat-jag.alndata"))
+         (weights (ten/tensor-from-f32-vec '(4)
+                    (bytes-to-f32-vec (le-u32s '(2147483648 2139095040 2143289385 3223322624) nil) 0 4)))
+         (bag (rec/make-csrbag 3 (ten/tensor-from-i64-list '(4) '(-5 0 7 1152921504606846975))
+                               (ten/tensor-from-i64-list '(4) '(0 2 2 4)) weights))
+         (_w (assert-ok "flat jag write" (mdata/alndata-write-shard path 3 (make-map) (put (make-map) "c" bag))))
+         (expected (bytes-concat (list (le-i64s '(0 2 2 4) nil) (le-i64s '(-5 0 7 1152921504606846975) nil)
+                                       (le-u32s '(2147483648 2139095040 2143289344 3223322624) nil))))
+         (shd (open-ok! "flat jag open" path))
+         (tail (assert-ok "flat jag tail" (mdata/alndata-read-jagged-batch shd "c" 1 3)))
+         (mid (assert-ok "flat jag empty bag" (mdata/alndata-read-jagged-batch shd "c" 1 2))))
+    (assert-payload "flat jagged payload" (read-file path) expected)
+    (assert-equal "flat jagged offsets" '(0 0 2) (ten/tensor-to-list (rec/csrbag-offsets tail)))
+    (assert-equal "flat jagged values" '(7 1152921504606846975) (ten/tensor-to-list (rec/csrbag-values tail)))
+    (let ((w (rec/csrbag-weights tail)))
+      (assert-equal "flat jagged weights" '(2143289344 3223322624)
+                    (if (null w) nil (f32-bits-list (ten/tensor-to-list w) nil))))
+    (assert-equal "flat empty bag offsets" '(0 0) (ten/tensor-to-list (rec/csrbag-offsets mid)))
+    (assert-equal "flat empty bag values" nil (ten/tensor-to-list (rec/csrbag-values mid)))
+    (let* ((p32 (in-dir dir "flat-jag32.alndata"))
+           (bag32 (rec/make-csrbag 2 (ten/tensor-from-i32-list '(3) '(-2147483648 0 2147483647))
+                                     (ten/tensor-from-i64-list '(3) '(0 1 3)) nil))
+           (_w32 (assert-ok "flat jag32 write" (mdata/alndata-write-shard p32 2 (make-map) (put (make-map) "c" bag32))))
+           (r32 (assert-ok "flat jag32 read" (mdata/alndata-read-jagged-batch (open-ok! "jag32" p32) "c" 0 2))))
+      (assert-payload "flat jagged i32 payload" (read-file p32)
+                      (bytes-concat (list (le-i64s '(0 1 3) nil) (le-u32s '(2147483648 0 2147483647) nil))))
+      (assert-equal "flat jagged i32 values" '(-2147483648 0 2147483647) (ten/tensor-to-list (rec/csrbag-values r32)))
+      (assert-equal "flat jagged i32 becomes i64" 'i64 (ten/tensor-dtype (rec/csrbag-values r32))))
+    (let ((hdr (cat "{\"num_rows\":2,\"dense\":{},\"jagged\":{\"c\":{\"values_dtype\":\"i64\","
+                    "\"offsets_offset\":0,\"offsets_nbytes\":24,\"values_offset\":24,\"values_nbytes\":16,"
+                    "\"weights_offset\":-1,\"weights_nbytes\":0}}}")))
+      (write-shard-hdr! (in-dir dir "jag-bigval.bin") hdr
+                        (bytes-concat (list (le-i64s '(0 1 2) nil) (le-u64s (list 7 4611686018427387904) nil))))
+      (write-shard-hdr! (in-dir dir "jag-bigmid.bin") hdr
+                        (bytes-concat (list (le-u64s (list 0 4611686018427387904 2) nil) (le-i64s '(7 8) nil))))
+      (write-shard-hdr! (in-dir dir "jag-dip.bin") hdr
+                        (bytes-concat (list (le-i64s '(0 2 1) nil) (le-i64s '(7 8) nil))))
+      (assert-equal "flat jagged overflow err" "alndata-read-jagged-batch: i64 value outside Tensor range"
+                    (jagged-err! dir "jag-bigval.bin" 0 2))
+      (jagged-err! dir "jag-bigmid.bin" 0 2)
+      (assert-equal "flat jagged dip err" "alndata-read-jagged-batch: CSR endpoints outside values bounds"
+                    (jagged-err! dir "jag-dip.bin" 0 2))
+      ;; Rows [1, 3) see offsets (2 1 3): valid endpoints, but the middle dips below first-off.
+      (write-shard-hdr! (in-dir dir "jag-slice-dip.bin")
+                        (cat "{\"num_rows\":3,\"dense\":{},\"jagged\":{\"c\":{\"values_dtype\":\"i64\","
+                             "\"offsets_offset\":0,\"offsets_nbytes\":32,\"values_offset\":32,\"values_nbytes\":24,"
+                             "\"weights_offset\":-1,\"weights_nbytes\":0}}}")
+                        (bytes-concat (list (le-i64s '(0 2 1 3) nil) (le-i64s '(7 8 9) nil))))
+      (assert-equal "flat jagged sliced dip err" "alndata-read-jagged-batch: non-monotonic CSR offsets"
+                    (jagged-err! dir "jag-slice-dip.bin" 1 3)))
+    (print "  [OK] jagged shards are byte-exact and rebased, and hostile offsets or values still return errors")
+    t))
+
+;; Fills the large shard's lanes with a deterministic spread that stays finite.
+(def- large-fill ((i i64) (n i64) (v !f32-vec)) -> !f32-vec
+  (if (fx>= i n) v
+    (large-fill (fx+ i 1) n (f32-vec-set v i (f64/ (f64 (fx- (fxmod (fx* i 37) 2000) 1000)) 17.0)))))
+
+;; Roundtrips a 1000x128 f32 shard exactly, including a tail row read from its middle. Wall-clock
+;; throughput doesn't belong in this functional suite, since a loaded host can flake either side.
+(def- test-flat-large-shard! ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((path (in-dir dir "flat-large.alndata"))
+         (v (large-fill 0 128000 (f32-vec-make 128000 0.0)))
+         (tn (ten/tensor-from-f32-vec '(1000 128) v))
+         (_w (assert-ok "large write" (mdata/alndata-write-shard path 1000 (put (make-map) "x" tn) (make-map))))
+         (raw (read-file path))
+         (shd (open-ok! "large open" path))
+         (whole (assert-ok "large read" (mdata/alndata-read-dense-batch shd "x" 0 1000)))
+         (tail (assert-ok "large tail" (mdata/alndata-read-dense-batch shd "x" 999 1000))))
+    (assert-payload "large payload" raw (bytes-from-tvec v 0 128000))
+    (assert-equal "large read id" (ten/tensor-id tn) (ten/tensor-id whole))
+    (assert-equal "large tail shape" '(1 128) (ten/tensor-shape tail))
+    (assert-equal "large tail first lane" (f32-vec-ref v 127872) (car (ten/tensor-to-list tail)))
+    (print "  [OK] a 1000x128 f32 shard roundtrips byte-exactly, tail row included")
+    t))
+
+;; Appends the same byte block to path n times, which builds a big shard in constant memory.
+(def- append-blocks! ((path str) (block str) (n i64)) -> bool !fs
+  (if (fx<= n 0) t (let ((_a (append-file path block))) (append-blocks! path block (fx- n 1)))))
+
+;; Reads a real f64 column of 8,388,610 lanes, just past the 64 MiB bulk-copy cap. Distinct
+;; lanes sit on both sides of the chunk boundary, and the shard goes away before the checks.
+(def- test-flat-oversized-column! ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((path (in-dir dir "flat-oversized.bin"))
+         (r (xa-try
+              (lambda ()
+                (let* ((_h (write-shard-hdr! path (dense-hdr 8388610 "f64" 0 67108880) ""))
+                       (_b (append-blocks! path (bytes-from-tvec (f64-vec-make 1048576 1.5) 0 1048576) 7))
+                       (_c (append-file path (bytes-from-tvec (f64-vec-make 1048575 1.5) 0 1048575)))
+                       (_t (append-file path (le-u64s (list (f64->bits -2.5) (f64->bits 3.5) 9221120237041090601) nil)))
+                       (tn (dense-read! dir "flat-oversized.bin" 0 8388610))
+                       (v (cadr (ten/tensor-storage tn))))
+                  (list (ten/tensor-numel tn) (f64-vecp v) (f64-vec-ref v 0) (f64-vec-ref v 8388606)
+                        (f64-vec-ref v 8388607) (f64-vec-ref v 8388608) (f64->bits (f64-vec-ref v 8388609)))))))
+         (_rm (xa-try (lambda () (sys-unlink path)))))
+    (assert-true "oversized read did not raise" (eq (at r 0) 'ok))
+    (assert-equal "oversized boundary lanes" (list 8388610 t 1.5 1.5 -2.5 3.5 9221120237041090601) (at r 1))
+    (print "  [OK] an f64 column just past 64 MiB reads exact lanes across the chunk boundary")
+    t))
+
+;; ---------------------------------------------------------------------------
 ;; R5-7: fused RowWiseAdagrad keeps empty tables on the generic path
 ;; ---------------------------------------------------------------------------
 
@@ -319,6 +618,11 @@
   (let* ((tmpdir (sh/mktemp-dir "m9b-r5"))
          (_t (assert-true "mktemp-dir" (stringp tmpdir)))
          (_d (test-r5-alndata-crafted! tmpdir))
+         (_fc (test-flat-constructors!))
+         (_fd (test-flat-dense! tmpdir))
+         (_fj (test-flat-jagged! tmpdir))
+         (_ft (test-flat-large-shard! tmpdir))
+         (_fo (test-flat-oversized-column! tmpdir))
          (_r (test-r5-rwa-empty-table!))
          (rt-bin (assert-ok "build-rt" (rt/rt-build-daemon "." nil)))
          (sess (assert-ok "start-rt" (rt/rt-start rt-bin "cpu")))

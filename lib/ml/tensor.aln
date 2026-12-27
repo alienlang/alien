@@ -21,8 +21,8 @@
           fast-shape-valid-p fast-shape-broadcast fast-shape-matmul fast-shape-expand
           fast-contiguous-strides fast-shape-numel fast-is-contiguous-p
           h120-mix-str-pair h120-mix-id-pair
-          tensor-from-f32-list tensor-from-f64-list
-          tensor-from-i32-list tensor-from-i64-list tensor-from-bool-list
+          tensor-from-f32-list tensor-from-f64-list tensor-from-i32-list tensor-from-i64-list
+          tensor-from-bool-list tensor-from-f32-vec tensor-from-f64-vec tensor-from-i32-vec tensor-from-i64-vec
           tensor-scalar-f32 tensor-scalar-f64
           tensor-from-rt-handle tensor-symbolic
           tensor-zeros tensor-ones tensor-full tensor-arange
@@ -67,18 +67,14 @@
   ;; Returns t iff the Tensor has row-major contiguous strides.
   (def tensor-contiguous-p ((t Tensor)) -> bool (shf/fast-is-contiguous-p (tensor-shape t) (tensor-strides t)))
   ;; Returns t iff the Tensor is an unrealized symbolic placeholder.
-  (def tensor-is-symbolic-p ((t Tensor)) -> bool (and (null (tensor-storage t))
-         (pairp (tensor-node t))
-         (eq (car (tensor-node t)) 'symbolic)))
+  (def tensor-is-symbolic-p ((t Tensor)) -> bool
+    (and (null (tensor-storage t)) (pairp (tensor-node t)) (eq (car (tensor-node t)) 'symbolic)))
   ;; Returns t iff the Tensor is realized with an in-process pure-buf pvec.
-  (def tensor-is-pure-p ((t Tensor)) -> bool (and (pairp (tensor-storage t))
-         (eq (car (tensor-storage t)) 'pure-buf)))
+  (def tensor-is-pure-p ((t Tensor)) -> bool (and (pairp (tensor-storage t)) (eq (car (tensor-storage t)) 'pure-buf)))
   ;; Returns t iff the Tensor is realized with an alien-ml-rt handle.
-  (def tensor-is-rt-p ((t Tensor)) -> bool (and (pairp (tensor-storage t))
-         (eq (car (tensor-storage t)) 'rt-handle)))
+  (def tensor-is-rt-p ((t Tensor)) -> bool (and (pairp (tensor-storage t)) (eq (car (tensor-storage t)) 'rt-handle)))
   ;; Extracts the integer runtime handle from an rt-handle Tensor or raises an error.
-  (def tensor-rt-handle ((t Tensor)) -> i64 (if (tensor-is-rt-p t)
-      (car (cdr (tensor-storage t)))
+  (def tensor-rt-handle ((t Tensor)) -> i64 (if (tensor-is-rt-p t) (car (cdr (tensor-storage t)))
       (error "tensor-rt-handle: tensor is not backed by rt-handle")))
   ;; Extracts the underlying pvec from a pure-buf Tensor.
   (def- tensor-pure-vec ((t Tensor)) -> any (car (cdr (tensor-storage t))))
@@ -97,9 +93,8 @@
   (def- h120-step-in ((a i64) (b i64) (x i64) (y i64)) -> (values i64 i64)
     (bind (a1 b1) (h120-step-u a b x y) (values (u64->fx a1) (u64->fx b1))))
   ;; Non-acyclic sponge step for cold generic fallback arms (h120-any-mv, rare dtype fallback, non-empty attrs tail).
-  (def- h120-step-cold ((a i64) (b i64) (x i64) (y i64) (tag str)) -> (values i64 i64) (if (fx< (len tag) 0)
-      (h120-step-cold a b x y tag)
-      (h120-step-in a b x y)))
+  (def- h120-step-cold ((a i64) (b i64) (x i64) (y i64) (tag str)) -> (values i64 i64)
+    (if (fx< (len tag) 0) (h120-step-cold a b x y tag) (h120-step-in a b x y)))
   ;; Non-acyclic tag absorber for cold generic fallback arms (calls h120-step-cold).
   (def- h120-k-cold ((a i64) (b i64) (k i64)) -> (values i64 i64)
     (h120-step-cold a b k (fxxor (fxshr k 1) 1013904223) ""))
@@ -125,67 +120,40 @@
   ;; Same result as num/hash120-mix-str in unboxed (values lo hi) with zero allocations (non-acyclic to avoid caller bloat).
   (def- h120-str-mv ((a i64) (b i64) (s str) (tag str)) -> (values i64 i64) (if (fx< (len tag) 0)
       (h120-str-mv a b s tag)
-      (let ((n (len s)))
-        (bind (a b) (h120-int-mv a b n)
-          (h120-str-loop-mv a b s 0 n)))))
+      (let ((n (len s))) (bind (a b) (h120-int-mv a b n) (h120-str-loop-mv a b s 0 n)))))
   ;; Fast exported replacement for (num/hash120-mix-str h s) allocating only the final ID pair.
-  (def h120-mix-str-pair ((h Id120) (s str)) -> Id120 (bind (a b) (h120-str-mv (car h) (cdr h) s "")
-      (cons a b)))
+  (def h120-mix-str-pair ((h Id120) (s str)) -> Id120 (bind (a b) (h120-str-mv (car h) (cdr h) s "") (cons a b)))
   ;; Fast exported replacement for (num/hash120-mix-id h id) allocating only the final ID pair.
   (def h120-mix-id-pair ((h Id120) (lo i64) (hi i64)) -> Id120 (bind (a b) (h120-step-in (car h) (cdr h) lo hi)
       (cons a b)))
   ;; Names the dtype symbols every node hashes without allocating a fresh (str v) string.
-  (def- sym-name ((v sym)) -> str
-    (cond
-      ((eq v 'f32) "f32")
-      ((eq v 'i64) "i64")
-      ((eq v 'f64) "f64")
-      ((eq v 'bool) "bool")
-      ((eq v 'i32) "i32")
-      ((eq v 'bf16) "bf16")
-      ((eq v 'f16) "f16")
-      ((eq v 'u8) "u8")
+  (def- sym-name ((v sym)) -> str (cond ((eq v 'f32) "f32") ((eq v 'i64) "i64") ((eq v 'f64) "f64")
+      ((eq v 'bool) "bool") ((eq v 'i32) "i32") ((eq v 'bf16) "bf16") ((eq v 'f16) "f16") ((eq v 'u8) "u8")
       (t (str v))))
   ;; Non-acyclic 3-byte dtype symbol sponge helper (7, 4, 3, c0, c1, c2, 7) staying in raw u64 across all 7 steps.
   (def- h120-dtype3-7 ((a int) (b int) (c0 i64) (c1 i64) (c2 i64) (tag str)) -> (values i64 i64)
-    (if (fx< (len tag) 0)
-      (h120-dtype3-7 a b c0 c1 c2 tag)
-      (bind (a b) (h120-step-u a b 7 1013904220)
-        (bind (a b) (h120-step-u a b 4 1013904221)
-          (bind (a b) (h120-step-u a b 3 1013904222)
-            (bind (a b) (h120-step-u a b c0 1013904223)
-              (bind (a b) (h120-step-u a b c1 1013904223)
-                (bind (a b) (h120-step-u a b c2 1013904223)
-                  (bind (a b) (h120-step-u a b 7 1013904220)
-                    (values (u64->fx a) (u64->fx b)))))))))))
+    (if (fx< (len tag) 0) (h120-dtype3-7 a b c0 c1 c2 tag)
+      (bind (a b) (h120-step-u a b 7 1013904220) (bind (a b) (h120-step-u a b 4 1013904221)
+          (bind (a b) (h120-step-u a b 3 1013904222) (bind (a b) (h120-step-u a b c0 1013904223)
+              (bind (a b) (h120-step-u a b c1 1013904223) (bind (a b) (h120-step-u a b c2 1013904223)
+                  (bind (a b) (h120-step-u a b 7 1013904220) (values (u64->fx a) (u64->fx b)))))))))))
   ;; Non-acyclic 4-byte dtype symbol sponge helper (7, 4, 4, c0..c3, 7) staying in raw u64 across all 8 steps.
   (def- h120-dtype4-7 ((a int) (b int) (c0 i64) (c1 i64) (c2 i64) (c3 i64) (tag str)) -> (values i64 i64)
-    (if (fx< (len tag) 0)
-      (h120-dtype4-7 a b c0 c1 c2 c3 tag)
-      (bind (a b) (h120-step-u a b 7 1013904220)
-        (bind (a b) (h120-step-u a b 4 1013904221)
-          (bind (a b) (h120-step-u a b 4 1013904221)
-            (bind (a b) (h120-step-u a b c0 1013904223)
-              (bind (a b) (h120-step-u a b c1 1013904223)
-                (bind (a b) (h120-step-u a b c2 1013904223)
+    (if (fx< (len tag) 0) (h120-dtype4-7 a b c0 c1 c2 c3 tag)
+      (bind (a b) (h120-step-u a b 7 1013904220) (bind (a b) (h120-step-u a b 4 1013904221)
+          (bind (a b) (h120-step-u a b 4 1013904221) (bind (a b) (h120-step-u a b c0 1013904223)
+              (bind (a b) (h120-step-u a b c1 1013904223) (bind (a b) (h120-step-u a b c2 1013904223)
                   (bind (a b) (h120-step-u a b c3 1013904223)
-                    (bind (a b) (h120-step-u a b 7 1013904220)
-                      (values (u64->fx a) (u64->fx b))))))))))))
+                    (bind (a b) (h120-step-u a b 7 1013904220) (values (u64->fx a) (u64->fx b))))))))))))
   ;; Same result as (h120-int (hash-any (h120-int h 7) dt) 7) without string allocation or consing.
   (def- h120-dtype-7-mv ((a i64) (b i64) (dt sym)) -> (values i64 i64)
     (cond
-      ((eq dt 'f32) (h120-dtype3-7 a b 102 307 562 ""))
-      ((eq dt 'f64) (h120-dtype3-7 a b 102 310 564 ""))
-      ((eq dt 'i64) (h120-dtype3-7 a b 105 310 564 ""))
-      ((eq dt 'bool) (h120-dtype4-7 a b 98 367 623 876 ""))
-      ((eq dt 'i32) (h120-dtype3-7 a b 105 307 562 ""))
-      ((eq dt 'bf16) (h120-dtype4-7 a b 98 358 561 822 ""))
+      ((eq dt 'f32) (h120-dtype3-7 a b 102 307 562 "")) ((eq dt 'f64) (h120-dtype3-7 a b 102 310 564 ""))
+      ((eq dt 'i64) (h120-dtype3-7 a b 105 310 564 "")) ((eq dt 'bool) (h120-dtype4-7 a b 98 367 623 876 ""))
+      ((eq dt 'i32) (h120-dtype3-7 a b 105 307 562 "")) ((eq dt 'bf16) (h120-dtype4-7 a b 98 358 561 822 ""))
       ((eq dt 'f16) (h120-dtype3-7 a b 102 305 566 ""))
-      (t
-       (bind (a b) (h120-k-cold a b 7)
-         (bind (a b) (h120-k-cold a b 4)
-           (bind (a b) (h120-str-mv a b (sym-name dt) "")
-             (h120-k-cold a b 7)))))))
+      (t (bind (a b) (h120-k-cold a b 7) (bind (a b) (h120-k-cold a b 4)
+           (bind (a b) (h120-str-mv a b (sym-name dt) "") (h120-k-cold a b 7)))))))
   ;; Mixes a proper (list i64) staying in raw u64 across all elements, returning raw u64 (a, b).
   (def- h120-i64-list-u ((a int) (b int) (xs (list i64))) -> (values int int)
     (if (null xs) (h120-step-u a b 0 1013904223)
@@ -207,8 +175,7 @@
       (bind (a b) (h120-step-u a b 0 1013904223) (values (u64->fx a) (u64->fx b)))))
   ;; Mixes a proper (list i64) followed by (7 0 0) for empty-attrs op nodes, staying in raw u64 across all steps.
   (def- h120-i64-list-nil-end-mv ((a int) (b int) (xs (list i64))) -> (values i64 i64)
-    (bind (a b) (h120-i64-list-u a b xs)
-      (bind (a b) (h120-step-u a b 7 1013904220)
+    (bind (a b) (h120-i64-list-u a b xs) (bind (a b) (h120-step-u a b 7 1013904220)
         (bind (a b) (h120-step-u a b 0 1013904223)
           (bind (a b) (h120-step-u a b 0 1013904223) (values (u64->fx a) (u64->fx b)))))))
   ;; Mixes an arbitrary canonical attribute value into unboxed (a, b) with zero hash consing.
@@ -428,7 +395,7 @@
       (make-tensor lo hi (tensor-dtype src) shape strides offset
                    (tensor-storage src) (list 'op view-op (list src) attrs))))
   ;; Pure constructors
-  ;; Non-acyclic validator for shape and element count on list-based tensor constructors.
+  ;; Non-acyclic validator for shape and element count on list and flat-vector tensor constructors.
   (def- check-list-shape ((fn-name str) (shape (list i64)) (n i64)) -> bool
     (cond ((fx< (len fn-name) 0) (check-list-shape fn-name shape n))
           ((not (shf/fast-shape-valid-p shape)) (error (cat fn-name ": invalid shape")))
@@ -479,41 +446,82 @@
           (build-bool-pvec (cdr xs) (pvec-push pv v) a b)))))
   ;; Non-acyclic empty persistent vector constructor so callers never inline 32-slot pvec allocations.
   (def- empty-pv ((tag str)) -> any (if (fx< (len tag) 0) (empty-pv tag) (pvec-empty)))
+  ;; Hashes f32-vec lanes [i, n) as build-f32-tensor does (canonical NaN bits), without copying it.
+  ;; @opt-hot
+  (def- hash-f32-vec ((v f32-vec) (i i64) (n i64) (a i64) (b i64)) -> (values i64 i64) (if (fx>= i n) (values a b)
+      (let* ((x (f32-vec-ref v i)) (bits (if (f64= x x) (f64->f32-bits x) 2143289344)))
+        (bind (a b) (h120-step-in a b bits (fxxor (fxshr bits 1) 1013904223)) (hash-f32-vec v (fx+ i 1) n a b)))))
+  ;; Hashes f64-vec lanes [i, n) as build-f64-tensor does (canonical NaN, lo then hi), with no copy.
+  ;; @opt-hot
+  (def- hash-f64-vec ((v f64-vec) (i i64) (n i64) (a i64) (b i64)) -> (values i64 i64) (if (fx>= i n) (values a b)
+      (let* ((x (f64-vec-ref v i)) (r (if (f64= x x) (f64->bits x) 9221120237041090560)))
+        (bind (a b) (h120-int-mv a b (u64->fx (u64-and r 4294967295)))
+          (bind (a b) (h120-int-mv a b (u64->fx (u64-shr r 32))) (hash-f64-vec v (fx+ i 1) n a b))))))
+  ;; Builds the pure-buf pvec and 120-bit hash for i32-vec lanes [i, n), which are signed i32 already.
+  ;; @opt-hot
+  (def- vec-i32-pvec ((v i32-vec) (i i64) (n i64) (pv any) (a i64) (b i64)) -> (values any i64 i64) (if (fx>= i n)
+      (values pv a b) (let ((x (i32-vec-ref v i))) (bind (a b) (h120-int-mv a b x)
+          (vec-i32-pvec v (fx+ i 1) n (pvec-push pv x) a b)))))
+  ;; Builds the pure-buf pvec and 120-bit hash for i64-vec lanes [i, n), keeping the overflow error.
+  ;; @opt-hot
+  (def- vec-i64-pvec ((v i64-vec) (i i64) (n i64) (pv any) (a i64) (b i64)) -> (values any i64 i64) (if (fx>= i n)
+      (values pv a b) (let ((x (i64-vec-ref v i))) (bind (a b) (h120-int-mv a b x)
+          (vec-i64-pvec v (fx+ i 1) n (pvec-push pv x) a b)))))
+  ;; Each constructor seed pair below is (num/hash120-mix-str (num/hash120-init) "const-<dtype>").
   ;; Creates a realized f32 Tensor from a shape and flat list of f64 values (packed f32-vec).
   (def tensor-from-f32-list ((shape (list i64)) (vals (list f64))) -> Tensor (let* ((n (length vals))
            (_ (check-list-shape "tensor-from-f32-list" shape n)))
-      ;; (932025409582580662 . 502930366438311672) is (num/hash120-mix-str (num/hash120-init) "const-f32").
       (bind (a b) (h120-i64-list-mv 932025409582580662 502930366438311672 shape)
         (build-f32-tensor shape vals 0 (f32-vec-make n 0.0) a b))))
   ;; Creates a realized f64 Tensor from a shape and flat list of f64 values (packed f64-vec <= 33.5M, pvec fallback above).
   (def tensor-from-f64-list ((shape (list i64)) (vals (list f64))) -> Tensor (let* ((n (length vals))
            (_ (check-list-shape "tensor-from-f64-list" shape n)))
-      ;; (1114546775999671842 . 936136419322069228) is (num/hash120-mix-str (num/hash120-init) "const-f64").
       (bind (a b) (h120-i64-list-mv 1114546775999671842 936136419322069228 shape) (if (fx<= n 33554432)
           (build-f64-tensor shape vals 0 (f64-vec-make n 0.0) a b)
           (build-f64-pvec-tensor shape vals (empty-pv "") a b)))))
   ;; Creates a realized i32 Tensor from a shape and flat list of i64 values.
   (def tensor-from-i32-list ((shape (list i64)) (vals (list i64))) -> Tensor
     (let ((_ (check-list-shape "tensor-from-i32-list" shape (length vals))))
-      ;; (391601230265048876 . 208919606728928726) is (num/hash120-mix-str (num/hash120-init) "const-i32").
       (bind (a b) (h120-i64-list-mv 391601230265048876 208919606728928726 shape)
         (bind (pv lo hi) (build-i32-pvec vals (empty-pv "") a b)
           (make-tensor lo hi 'i32 shape (shf/fast-contiguous-strides shape) 0 (list 'pure-buf pv) '(const))))))
   ;; Creates a realized i64 Tensor from a shape and flat list of i64 values.
   (def tensor-from-i64-list ((shape (list i64)) (vals (list i64))) -> Tensor
     (let ((_ (check-list-shape "tensor-from-i64-list" shape (length vals))))
-      ;; (782793376644462894 . 1110293978991269582) is (num/hash120-mix-str (num/hash120-init) "const-i64").
       (bind (a b) (h120-i64-list-mv 782793376644462894 1110293978991269582 shape)
         (bind (pv lo hi) (build-i64-pvec vals (empty-pv "") a b)
           (make-tensor lo hi 'i64 shape (shf/fast-contiguous-strides shape) 0 (list 'pure-buf pv) '(const))))))
   ;; Creates a realized bool Tensor from a shape and flat list of booleans (packed f32-vec 0.0/1.0 <= 33.5M).
   (def tensor-from-bool-list ((shape (list i64)) (vals (list bool))) -> Tensor (let* ((n (length vals))
            (_ (check-list-shape "tensor-from-bool-list" shape n)))
-      ;; (1072340009873062680 . 146337433294183741) is (num/hash120-mix-str (num/hash120-init) "const-bool").
       (bind (a b) (h120-i64-list-mv 1072340009873062680 146337433294183741 shape) (if (fx<= n 33554432)
           (build-bool-tensor shape vals 0 (f32-vec-make n 0.0) a b)
           (bind (pv lo hi) (build-bool-pvec vals (empty-pv "") a b)
             (make-tensor lo hi 'bool shape (shf/fast-contiguous-strides shape) 0 (list 'pure-buf pv) '(const)))))))
+  ;; Adopts a flat f32-vec as a realized Tensor's storage with no copy; validation and hash match the list path.
+  (def tensor-from-f32-vec ((shape (list i64)) (v f32-vec)) -> Tensor
+    (let ((_ (check-list-shape "tensor-from-f32-vec" shape (f32-vec-len v))))
+      (bind (a b) (h120-i64-list-mv 932025409582580662 502930366438311672 shape)
+        (bind (lo hi) (hash-f32-vec v 0 (f32-vec-len v) a b)
+          (make-tensor lo hi 'f32 shape (shf/fast-contiguous-strides shape) 0 (list 'pure-buf v) '(const))))))
+  ;; Adopts a flat f64-vec likewise; such a vector never exceeds the list path's f64-vec element cap.
+  (def tensor-from-f64-vec ((shape (list i64)) (v f64-vec)) -> Tensor
+    (let ((_ (check-list-shape "tensor-from-f64-vec" shape (f64-vec-len v))))
+      (bind (a b) (h120-i64-list-mv 1114546775999671842 936136419322069228 shape)
+        (bind (lo hi) (hash-f64-vec v 0 (f64-vec-len v) a b)
+          (make-tensor lo hi 'f64 shape (shf/fast-contiguous-strides shape) 0 (list 'pure-buf v) '(const))))))
+  ;; Creates a realized i32 Tensor from a flat i32-vec, with tensor-from-i32-list validation and hash.
+  (def tensor-from-i32-vec ((shape (list i64)) (v i32-vec)) -> Tensor
+    (let ((_ (check-list-shape "tensor-from-i32-vec" shape (i32-vec-len v))))
+      (bind (a b) (h120-i64-list-mv 391601230265048876 208919606728928726 shape)
+        (bind (pv lo hi) (vec-i32-pvec v 0 (i32-vec-len v) (empty-pv "") a b)
+          (make-tensor lo hi 'i32 shape (shf/fast-contiguous-strides shape) 0 (list 'pure-buf pv) '(const))))))
+  ;; Creates a realized i64 Tensor from a flat i64-vec into the evaluator's pvec, overflow error included.
+  (def tensor-from-i64-vec ((shape (list i64)) (v i64-vec)) -> Tensor
+    (let ((_ (check-list-shape "tensor-from-i64-vec" shape (i64-vec-len v))))
+      (bind (a b) (h120-i64-list-mv 782793376644462894 1110293978991269582 shape)
+        (bind (pv lo hi) (vec-i64-pvec v 0 (i64-vec-len v) (empty-pv "") a b)
+          (make-tensor lo hi 'i64 shape (shf/fast-contiguous-strides shape) 0 (list 'pure-buf pv) '(const))))))
   ;; Creates a rank-0 scalar f32 Tensor.
   (def tensor-scalar-f32 ((v f64)) -> Tensor (tensor-from-f32-list '() (list v)))
   ;; Creates a rank-0 scalar f64 Tensor.

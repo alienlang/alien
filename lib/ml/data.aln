@@ -39,23 +39,65 @@
   (def- to-f64 ((v any)) -> f64
     (if (f64p v) v (f64 v)))
 
-  ;; Decodes little-endian f32 values backwards from byte offset p down to off (zero reverse pass, canonical NaN).
-  ;; @opt-hot
-  (def- decode-f32-loop ((raw str) (off i64) (p i64) (acc (list f64))) -> (list f64)
-    (if (fx< p off)
-      acc
-      (let* ((v0 (bytes-f32-at raw p))
-             (v (if (f64= v0 v0) v0 (bits->f64 9221120237041090560))))
-        (decode-f32-loop raw off (fx- p 4) (cons v acc)))))
+  ;; The flat-vector paths below move whole columns with bytes-to-*-vec and bytes-from-tvec, so an
+  ;; ordinary shard element never becomes a cons cell. One bulk byte copy stops at 64 MiB, and
+  ;; larger columns fill their vector in chunks under that cap. The list decoders that remain
+  ;; serve only batches no f64-vec or i64-vec can hold (past 33,554,432 lanes).
 
-  ;; Decodes little-endian f64 values backwards from byte offset p down to off (zero pair alloc, zero reverse pass).
+  ;; Copies f32-vec lanes [i, n) into dst at base, collapsing NaN payloads to the quiet NaN.
+  ;; @opt-hot
+  (def- canon-f32-loop ((v f32-vec) (i i64) (n i64) (base i64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= i n) dst
+      (let ((x (f32-vec-ref v i)))
+        (canon-f32-loop v (fx+ i 1) n base
+                        (f32-vec-set dst (fx+ base i) (if (f64= x x) x (bits->f64 9221120237041090560)))))))
+
+  ;; Fills dst lanes [i, n) from raw in bulk chunks that stay under the 64 MiB copy cap.
+  (def- fill-f32-vec ((raw str) (off i64) (i i64) (n i64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= i n) dst
+      (let ((k (if (fx< (fx- n i) 16777216) (fx- n i) 16777216)))
+        (fill-f32-vec raw off (fx+ i k) n
+                      (canon-f32-loop (bytes-to-f32-vec raw (fx+ off (fxshl i 2)) k) 0 k i dst)))))
+
+  ;; Decodes n little-endian f32 lanes at off. A column that fits one bulk copy uses its sum to
+  ;; spot lanes that may need canonicalizing, and larger columns fill chunk by chunk.
+  (def- decode-f32-vec ((raw str) (off i64) (n i64)) -> f32-vec
+    (if (fx<= n 16777216)
+      (let* ((v (bytes-to-f32-vec raw off n)) (s (f32-vec-sum v)))
+        (if (f64= s s) v (canon-f32-loop v 0 n 0 (f32-vec-make n 0.0))))
+      (fill-f32-vec raw off 0 n (f32-vec-make n 0.0))))
+
+  ;; Copies f64-vec lanes [i, n) into dst at base without touching their bits.
+  ;; @opt-hot
+  (def- copy-f64-loop ((v f64-vec) (i i64) (n i64) (base i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= i n) dst
+      (copy-f64-loop v (fx+ i 1) n base (f64-vec-set dst (fx+ base i) (f64-vec-ref v i)))))
+
+  ;; Fills dst lanes [i, n) from raw in bulk chunks that stay under the 64 MiB copy cap.
+  (def- fill-f64-vec ((raw str) (off i64) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= i n) dst
+      (let ((k (if (fx< (fx- n i) 8388608) (fx- n i) 8388608)))
+        (fill-f64-vec raw off (fx+ i k) n
+                      (copy-f64-loop (bytes-to-f64-vec raw (fx+ off (fxshl i 3)) k) 0 k i dst)))))
+
+  ;; Decodes n f64 lanes at off in one bulk copy, or in capped chunks when the column is larger.
+  (def- decode-f64-vec ((raw str) (off i64) (n i64)) -> f64-vec
+    (if (fx<= n 8388608) (bytes-to-f64-vec raw off n) (fill-f64-vec raw off 0 n (f64-vec-make n 0.0))))
+
+  ;; Decodes little-endian f64 values backwards from byte offset p down to off (oversized batches only).
   ;; @opt-hot
   (def- decode-f64-loop ((raw str) (off i64) (p i64) (acc (list f64))) -> (list f64)
     (if (fx< p off)
       acc
       (decode-f64-loop raw off (fx- p 8) (cons (bytes-f64-at raw p) acc))))
 
-  ;; Decodes little-endian signed i32 values backwards from byte offset p down to off.
+  ;; Builds an f64 Tensor from n little-endian lanes at off, preserving exact stored bits either way.
+  (def- decode-f64-tensor ((shape (list i64)) (raw str) (off i64) (n i64)) -> ten/Tensor
+    (if (fx<= n 33554432)
+      (ten/tensor-from-f64-vec shape (decode-f64-vec raw off n))
+      (ten/tensor-from-f64-list shape (decode-f64-loop raw off (fx+ off (fxshl (fx- n 1) 3)) nil))))
+
+  ;; Decodes little-endian signed i32 values backwards from p down to off (oversized jagged values only).
   ;; @opt-hot
   (def- decode-i32-loop ((raw str) (off i64) (p i64) (acc (list i64))) -> (list i64)
     (if (fx< p off)
@@ -64,7 +106,7 @@
              (v (if (fx>= u 2147483648) (fx- u 4294967296) u)))
         (decode-i32-loop raw off (fx- p 4) (cons v acc)))))
 
-  ;; Decodes signed i64 values backwards from p down to off, rejecting integers outside the 61-bit Tensor fixnum range.
+  ;; Decodes signed i64 values backwards from p down to off, rejecting integers outside the fixnum range.
   ;; @opt-hot
   (def- decode-i64-loop ((raw str) (off i64) (p i64) (acc (list i64))) -> any
     (if (fx< p off)
@@ -74,43 +116,158 @@
           'invalid
           (decode-i64-loop raw off (fx- p 8) (cons v acc))))))
 
-  ;; Appends f32 values from xs directly into pre-sized affine !strbuf sb (canonical NaN).
+  ;; Copies i32-vec lanes [i, n) into dst at base.
   ;; @opt-hot
-  (def- encode-f32-loop ((xs (list any)) (sb !strbuf)) -> str
-    (if (null xs)
-      (strbuf-to-str sb)
-      (let ((v (to-f64 (car xs))))
-        (encode-f32-loop (cdr xs) (strbuf-push-u32! sb (if (f64= v v) (f64->f32-bits v) 2143289344))))))
+  (def- copy-i32-loop ((v i32-vec) (i i64) (n i64) (base i64) (dst !i32-vec)) -> !i32-vec
+    (if (fx>= i n) dst
+      (copy-i32-loop v (fx+ i 1) n base (i32-vec-set dst (fx+ base i) (i32-vec-ref v i)))))
 
-  ;; Appends f64 values from xs directly into pre-sized affine !strbuf sb (canonical NaN).
+  ;; Fills dst lanes [i, n) from raw in bulk chunks that stay under the 64 MiB copy cap.
+  (def- fill-i32-vec ((raw str) (off i64) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
+    (if (fx>= i n) dst
+      (let ((k (if (fx< (fx- n i) 16777216) (fx- n i) 16777216)))
+        (fill-i32-vec raw off (fx+ i k) n
+                      (copy-i32-loop (bytes-to-i32-vec raw (fx+ off (fxshl i 2)) k) 0 k i dst)))))
+
+  ;; Decodes n i32 lanes at off in one bulk copy, or in capped chunks when the column is larger.
+  (def- decode-i32-vec ((raw str) (off i64) (n i64)) -> i32-vec
+    (if (fx<= n 16777216) (bytes-to-i32-vec raw off n) (fill-i32-vec raw off 0 n (i32-vec-make n 0))))
+
+  ;; Copies i64-vec lanes [i, n) into dst at base.
   ;; @opt-hot
-  (def- encode-f64-loop ((xs (list any)) (sb !strbuf)) -> str
-    (if (null xs)
-      (strbuf-to-str sb)
-      (let ((v (to-f64 (car xs))))
-        (encode-f64-loop (cdr xs) (strbuf-push-u64! sb (if (f64= v v) (f64->bits v) 9221120237041090560))))))
+  (def- copy-i64-loop ((v i64-vec) (i i64) (n i64) (base i64) (dst !i64-vec)) -> !i64-vec
+    (if (fx>= i n) dst
+      (copy-i64-loop v (fx+ i 1) n base (i64-vec-set dst (fx+ base i) (i64-vec-ref v i)))))
 
-  ;; Appends i64 values from xs directly into pre-sized affine !strbuf sb.
+  ;; Fills dst lanes [i, n) from raw in bulk chunks that stay under the 64 MiB copy cap.
+  (def- fill-i64-vec ((raw str) (off i64) (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
+    (if (fx>= i n) dst
+      (let ((k (if (fx< (fx- n i) 8388608) (fx- n i) 8388608)))
+        (fill-i64-vec raw off (fx+ i k) n
+                      (copy-i64-loop (bytes-to-i64-vec raw (fx+ off (fxshl i 3)) k) 0 k i dst)))))
+
+  ;; Decodes n i64 lanes at off in one bulk copy, or in capped chunks when the column is larger.
+  (def- decode-i64-vec ((raw str) (off i64) (n i64)) -> i64-vec
+    (if (fx<= n 8388608) (bytes-to-i64-vec raw off n) (fill-i64-vec raw off 0 n (i64-vec-make n 0))))
+
+  ;; True iff every i64-vec lane in [i, n) fits the Tensor fixnum range, so the caller can return
+  ;; its own (err . msg) instead of meeting the constructor's overflow error.
   ;; @opt-hot
-  (def- encode-i64-loop ((xs (list any)) (sb !strbuf)) -> str
-    (if (null xs) (strbuf-to-str sb) (encode-i64-loop (cdr xs) (strbuf-push-u64! sb (car xs)))))
+  (def- i64-vec-fixnums-p ((v i64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (fixnump (i64-vec-ref v i)) (i64-vec-fixnums-p v (fx+ i 1) n))))
 
-  ;; Appends i32 values from xs directly into pre-sized affine !strbuf sb.
+  ;; Builds an i64 Tensor from n little-endian lanes at off, or 'invalid past the Tensor range.
+  (def- decode-i64-tensor ((shape (list i64)) (raw str) (off i64) (n i64)) -> any
+    (if (fx<= n 33554432)
+      (let ((v (decode-i64-vec raw off n)))
+        (if (i64-vec-fixnums-p v 0 n) (ten/tensor-from-i64-vec shape v) 'invalid))
+      (let ((vals (decode-i64-loop raw off (fx+ off (fxshl (fx- n 1) 3)) nil)))
+        (if (eq vals 'invalid) 'invalid (ten/tensor-from-i64-list shape vals)))))
+
+  ;; Widens i32-vec lanes [i, n) into affine dst, since a CsrBag always holds i64 values.
   ;; @opt-hot
-  (def- encode-i32-loop ((xs (list any)) (sb !strbuf)) -> str
-    (if (null xs) (strbuf-to-str sb) (encode-i32-loop (cdr xs) (strbuf-push-u32! sb (car xs)))))
+  (def- widen-i32-loop ((v i32-vec) (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
+    (if (fx>= i n) dst (widen-i32-loop v (fx+ i 1) n (i64-vec-set dst i (i32-vec-ref v i)))))
 
-  ;; Encodes a pure Tensor's flat elements to little-endian bytes directly into one pre-sized !strbuf.
-  (def- encode-tensor-bytes ((t ten/Tensor)) -> str
-    (let* ((dt (ten/tensor-dtype t))
-           (n (ten/tensor-numel t))
-           (xs (ten/tensor-to-list (ops/ml-eval-pure t))))
+  ;; Builds a jagged values Tensor from n lanes at off, or 'invalid for an out-of-range i64 lane.
+  (def- decode-jagged-values ((vdt str) (raw str) (off i64) (n i64)) -> any
+    (cond
+      ((equal vdt "i64") (decode-i64-tensor (list n) raw off n))
+      ((fx<= n 33554432)
+       (ten/tensor-from-i64-vec (list n) (widen-i32-loop (decode-i32-vec raw off n) 0 n (i64-vec-make n 0))))
+      (t (ten/tensor-from-i64-list (list n) (decode-i32-loop raw off (fx+ off (fxshl (fx- n 1) 2)) nil)))))
+
+  ;; Reads lane i from whichever pure buffer the evaluator produced (packed vectors, or the
+  ;; pvec that integer tensors and materialized views use).
+  (def- pure-buf-ref ((pv any) (i i64)) -> any
+    (cond
+      ((f32-vecp pv) (f32-vec-ref pv i))
+      ((f64-vecp pv) (f64-vec-ref pv i))
+      ((pvecp pv) (pvec-ref pv i))
+      ((i64-vecp pv) (i64-vec-ref pv i))
+      (t (i32-vec-ref pv i))))
+
+  ;; Appends buffer lanes [i, end) as f32 into a presized !strbuf, canonicalizing NaN payloads.
+  ;; @opt-hot
+  (def- encode-f32-buf ((pv any) (i i64) (end i64) (sb !strbuf)) -> str
+    (if (fx>= i end) (strbuf-to-str sb)
+      (let ((v (to-f64 (pure-buf-ref pv i))))
+        (encode-f32-buf pv (fx+ i 1) end
+                        (strbuf-push-u32! sb (if (f64= v v) (f64->f32-bits v) 2143289344))))))
+
+  ;; Appends buffer lanes [i, end) as f64 into a presized !strbuf, canonicalizing NaN payloads.
+  ;; @opt-hot
+  (def- encode-f64-buf ((pv any) (i i64) (end i64) (sb !strbuf)) -> str
+    (if (fx>= i end) (strbuf-to-str sb)
+      (let ((v (to-f64 (pure-buf-ref pv i))))
+        (encode-f64-buf pv (fx+ i 1) end
+                        (strbuf-push-u64! sb (if (f64= v v) (f64->bits v) 9221120237041090560))))))
+
+  ;; Appends buffer lanes [i, end) as i64 into a presized !strbuf in one pass over the pvec.
+  ;; @opt-hot
+  (def- encode-i64-buf ((pv any) (i i64) (end i64) (sb !strbuf)) -> str
+    (if (fx>= i end) (strbuf-to-str sb)
+      (encode-i64-buf pv (fx+ i 1) end (strbuf-push-u64! sb (pure-buf-ref pv i)))))
+
+  ;; Appends buffer lanes [i, end) as i32 into a presized !strbuf, keeping the low 32 bits.
+  ;; @opt-hot
+  (def- encode-i32-buf ((pv any) (i i64) (end i64) (sb !strbuf)) -> str
+    (if (fx>= i end) (strbuf-to-str sb)
+      (encode-i32-buf pv (fx+ i 1) end (strbuf-push-u32! sb (pure-buf-ref pv i)))))
+
+  ;; True iff f32-vec lanes [i, end) hold a NaN, scanning only the span a write will copy.
+  ;; @opt-hot
+  (def- f32-range-nan-p ((v f32-vec) (i i64) (end i64)) -> bool
+    (and (fx< i end)
+         (let ((x (f32-vec-ref v i))) (or (not (f64= x x)) (f32-range-nan-p v (fx+ i 1) end)))))
+
+  ;; True iff f64-vec lanes [i, end) hold a NaN, scanning only the span a write will copy.
+  ;; @opt-hot
+  (def- f64-range-nan-p ((v f64-vec) (i i64) (end i64)) -> bool
+    (and (fx< i end)
+         (let ((x (f64-vec-ref v i))) (or (not (f64= x x)) (f64-range-nan-p v (fx+ i 1) end)))))
+
+  ;; Decides whether f32 lanes [off, off+n) can go out in bulk. A whole buffer uses its SIMD sum,
+  ;; while a slice scans only its own lanes, so the check costs O(n) rather than O(storage).
+  (def- f32-bulk-p ((v f32-vec) (off i64) (n i64)) -> bool
+    (if (and (fx= off 0) (fx= n (f32-vec-len v)))
+      (let ((s (f32-vec-sum v))) (f64= s s))
+      (not (f32-range-nan-p v off (fx+ off n)))))
+
+  ;; Decides whether f64 lanes [off, off+n) can go out in bulk, with the same slice rule as f32.
+  (def- f64-bulk-p ((v f64-vec) (off i64) (n i64)) -> bool
+    (if (and (fx= off 0) (fx= n (f64-vec-len v)))
+      (let ((s (f64-vec-sum v))) (f64= s s))
+      (not (f64-range-nan-p v off (fx+ off n)))))
+
+  ;; Encodes a pure Tensor to little-endian bytes straight from its contiguous storage. A packed
+  ;; float buffer goes out as a bulk copy unless the copied span may hold a NaN, and then the
+  ;; lane loop runs so NaN payloads canonicalize exactly as before. The loop also
+  ;; serves columns past one 64 MiB bulk copy, which the final shard concat then rejects with
+  ;; the same string-limit error as before. Other views materialize through t-contiguous
+  ;; first, while a contiguous slice copies from its offset.
+  (def- encode-tensor-bytes ((tn ten/Tensor)) -> str
+    (let* ((dt (ten/tensor-dtype tn))
+           (ev0 (ops/ml-eval-pure tn)))
       (cond
-        ((eq dt 'f32) (encode-f32-loop xs (strbuf-new (fxshl n 2))))
-        ((eq dt 'f64) (encode-f64-loop xs (strbuf-new (fxshl n 3))))
-        ((eq dt 'i64) (encode-i64-loop xs (strbuf-new (fxshl n 3))))
-        ((eq dt 'i32) (encode-i32-loop xs (strbuf-new (fxshl n 2))))
-        (t (error (cat "alndata-write-shard: unsupported dtype: " (str dt)))))))
+        ((not (or (eq dt 'f32) (eq dt 'f64) (eq dt 'i64) (eq dt 'i32)))
+         (error (cat "alndata-write-shard: unsupported dtype: " (str dt))))
+        ((fx= (ten/tensor-numel ev0) 0) "")
+        (t
+         (let* ((ev (if (ten/tensor-contiguous-p ev0) ev0 (ops/ml-eval-pure (ten/t-contiguous ev0))))
+                (pv (cadr (ten/tensor-storage ev)))
+                (off (ten/tensor-offset ev)) (n (ten/tensor-numel ev)) (end (fx+ off n)))
+           (cond
+             ((eq dt 'f32)
+              (if (and (f32-vecp pv) (fx<= n 16777216) (f32-bulk-p pv off n))
+                (bytes-from-tvec pv off n)
+                (encode-f32-buf pv off end (strbuf-new (fxshl n 2)))))
+             ((eq dt 'f64)
+              (if (and (f64-vecp pv) (fx<= n 8388608) (f64-bulk-p pv off n))
+                (bytes-from-tvec pv off n)
+                (encode-f64-buf pv off end (strbuf-new (fxshl n 3)))))
+             ((eq dt 'i64) (encode-i64-buf pv off end (strbuf-new (fxshl n 3))))
+             (t (encode-i32-buf pv off end (strbuf-new (fxshl n 2))))))))))
 
   ;; ALNDATA1 Shard Open, Batch Read, and Atomic Write
 
@@ -244,55 +401,52 @@
                 (byte-off (fx+ (fx+ doff (get m "offset"))
                                (fx* (fx* start cols) es))))
            (cond
-             ((equal dt "f32")
-              (cons 'ok (ten/tensor-from-f32-list shape
-                          (decode-f32-loop raw byte-off (fx+ byte-off (fxshl (fx- count 1) 2)) nil))))
-             ((equal dt "f64")
-              (cons 'ok (ten/tensor-from-f64-list shape
-                          (decode-f64-loop raw byte-off (fx+ byte-off (fxshl (fx- count 1) 3)) nil))))
+             ((equal dt "f32") (cons 'ok (ten/tensor-from-f32-vec shape (decode-f32-vec raw byte-off count))))
+             ((equal dt "f64") (cons 'ok (decode-f64-tensor shape raw byte-off count)))
              ((equal dt "i64")
-              (let ((vals (decode-i64-loop raw byte-off (fx+ byte-off (fxshl (fx- count 1) 3)) nil)))
-                (if (eq vals 'invalid)
+              (let ((tn (decode-i64-tensor shape raw byte-off count)))
+                (if (eq tn 'invalid)
                   (cons 'err "alndata-read-dense-batch: i64 value outside Tensor range")
-                  (cons 'ok (ten/tensor-from-i64-list shape vals)))))
+                  (cons 'ok tn))))
              ((equal dt "i32")
-              (cons 'ok (ten/tensor-from-i32-list shape
-                          (decode-i32-loop raw byte-off (fx+ byte-off (fxshl (fx- count 1) 2)) nil))))
+              (cons 'ok (ten/tensor-from-i32-vec shape (decode-i32-vec raw byte-off count))))
              (t (cons 'err (cat "alndata-read-dense-batch: unsupported dtype: " dt)))))))))
 
-  ;; Checks and rebases CSR offsets in offs[1..i] backwards in one pass (head of acc holds previous rebased delta).
+  ;; Checks and rebases CSR offsets in offs[1..i] backwards into dst in one pass, where next
+  ;; holds the rebased delta already stored at i+1. The result is dst, or nil when the offsets
+  ;; leave the fixnum range, dip below base, or run backwards.
   ;; @opt-hot
-  (def- read-csr-offsets ((offs i64-vec) (i i64) (base i64) (acc (list i64))) -> (list i64)
-    (if (fx<= i 0) (cons 0 acc)
+  (def- rebase-csr-offsets ((offs i64-vec) (i i64) (base i64) (next i64) (dst !i64-vec)) -> any
+    (if (fx<= i 0) (i64-vec-set dst 0 0)
       (let ((v (i64-vec-ref offs i)))
         (if (and (fixnump v) (fx>= v base))
           (let ((d (fx- v base)))
-            (if (fx<= d (car acc)) (read-csr-offsets offs (fx- i 1) base (cons d acc)) nil))
+            (if (fx<= d next) (rebase-csr-offsets offs (fx- i 1) base d (i64-vec-set dst i d)) nil))
           nil))))
 
   ;; Reads a validated CSR slice, gathering exactly the offset-defined values and optional weights.
   (def- read-jagged-slice ((raw str) (doff i64) (m any) (nr i64) (start i64) (end i64)) -> (pair sym any)
     (let* ((b (fx- end start)) (o-base (fx+ (fx+ doff (get m "offsets_offset")) (fx* start 8)))
-           (offs (bytes-to-i64-vec raw o-base (fx+ b 1))) (first-off (i64-vec-ref offs 0)) (last-off (i64-vec-ref offs b))
+           (offs (decode-i64-vec raw o-base (fx+ b 1))) (first-off (i64-vec-ref offs 0)) (last-off (i64-vec-ref offs b))
            (vdt (get m "values_dtype")) (ves (dtype-elem-bytes vdt)) (v-count (fx/ (get m "values_nbytes") ves)))
       (cond
         ((not (and (bounded-nat-p last-off v-count) (bounded-nat-p first-off last-off)
                    (or (fx> start 0) (fx= first-off 0)) (or (fx< end nr) (fx= last-off v-count))))
          (cons 'err "alndata-read-jagged-batch: CSR endpoints outside values bounds"))
         (t
-         (let* ((count (fx- last-off first-off)) (rebased (read-csr-offsets offs (fx- b 1) first-off (list count))))
+         (let* ((count (fx- last-off first-off))
+                (rebased (rebase-csr-offsets offs (fx- b 1) first-off count
+                                             (i64-vec-set (i64-vec-make (fx+ b 1) 0) b count))))
            (if (null rebased) (cons 'err "alndata-read-jagged-batch: non-monotonic CSR offsets")
              (let* ((v-base (fx+ (fx+ doff (get m "values_offset")) (fx* first-off ves)))
-                    (vals (if (equal vdt "i64") (decode-i64-loop raw v-base (fx+ v-base (fxshl (fx- count 1) 3)) nil)
-                            (decode-i32-loop raw v-base (fx+ v-base (fxshl (fx- count 1) 2)) nil))))
+                    (vals (decode-jagged-values vdt raw v-base count)))
                (if (eq vals 'invalid) (cons 'err "alndata-read-jagged-batch: i64 value outside Tensor range")
-                 (let* ((w-off (map-get-or m "weights_offset" -1)) (v-shape (list count))
+                 (let* ((w-off (map-get-or m "weights_offset" -1))
                         (w-base (if (fx< w-off 0) 0 (fx+ (fx+ doff w-off) (fx* first-off 4))))
                         (weights (if (fx< w-off 0) nil
-                                   (ten/tensor-from-f32-list v-shape
-                                     (decode-f32-loop raw w-base (fx+ w-base (fxshl (fx- count 1) 2)) nil)))))
-                   (cons 'ok (rec/make-csrbag b (ten/tensor-from-i64-list v-shape vals)
-                                             (ten/tensor-from-i64-list (list (fx+ b 1)) rebased) weights)))))))))))
+                                   (ten/tensor-from-f32-vec (list count) (decode-f32-vec raw w-base count)))))
+                   (cons 'ok (rec/make-csrbag b vals
+                                             (ten/tensor-from-i64-vec (list (fx+ b 1)) rebased) weights)))))))))))
 
   ;; Reads jagged CSR column rows [start, end) from shard into a rebased rec/CsrBag.
   (def alndata-read-jagged-batch ((shard AlnDataShard) (col-name str) (start i64) (end i64)) -> (pair sym any)
