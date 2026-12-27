@@ -10,6 +10,8 @@
 ;;;         closed, by the writer or else by itself. The guard ends the connection when the coordinator or the writer
 ;;;         has died, the reader and writer end when the guard has, and a stop waits for the guard ('h2-end). A legacy
 ;;;         stop forgets its H2 connections, so after it only their guards close them.
+;;;         The reader and the writer own the traffic keys, so no one kills them before the socket is closed and they
+;;;         have had time to wipe their keys.
 ;;;       * Not covered: an acceptor and a connection actor that are both killed leave the socket open before that
 ;;;         connection has a guard, which it gets right after the handshake, and for all of an H1 connection. An idle H2
 ;;;         connection whose guard and writer are both killed stays open until its client ends it or a deadline stop comes.
@@ -452,10 +454,28 @@
   (def- tls-h2-watch ((tr (? h2/H2Transport))) -> bool !actors
     (match tr ((h2/H2ActorTransport _ wr) (monitor wr) t) (_ nil)))
 
+  ;; Wait until actor p, which this process watches, has ended, but not past dl-ns. True iff it has.
+  (def- tls-h2-ended-p ((p (pid h2/H2TransportCmd)) (dl-ns i64)) -> bool (!io !actors)
+    (recv-match ((list 'down q _) :when (equal q p) t) ((:after (rem-ms-until dl-ns)) nil)))
+
+  ;; Close socket cfd of an H2 transport first, which wakes its reader rd and writer wr if they wait for it, ask both to
+  ;; end, and wait up to ms until they have. So they wipe their keys, which nobody can do for them once they are killed.
+  ;; The close reaches only a socket that nobody closed before, since the handle of a closed one is stale even when its
+  ;; number is in use again. True iff both have ended.
+  (def- tls-h2-release ((rd (pid h2/H2TransportCmd)) (wr (pid h2/H2TransportCmd)) (cfd i64) (ms i64)) -> bool
+    (!io !actors)
+    (net/acr-tcp-close cfd)
+    (let (((rep (pid h2/H2TransportReply)) (self)) (dl (sat-add-ns (net/acr-monotonic-ns) (fx* ms 1000000))))
+      (monitor rd)
+      (monitor wr)
+      (send wr (h2/H2TrClose rep))
+      (send rd (h2/H2TrClose rep))
+      (let* ((w (tls-h2-ended-p wr dl)) (r (tls-h2-ended-p rd dl))) (and w r))))
+
   ;; End an H2 transport after its protocol is over: wait up to ms for its writer actor, which this process watches, to
-  ;; close the socket (asking it to when ask is set), else kill it. The close at the end reaches only a socket that
-  ;; nobody closed before, since the handle of a closed one is stale even when its number is in use again. True iff the
-  ;; writer ended by itself and the socket was closed.
+  ;; close the socket (asking it to when ask is set). If it is late, close the socket and give the reader and the writer
+  ;; up to 5 seconds to end by themselves; only what is left then is killed. True iff the writer ended by itself within
+  ;; ms and the socket was closed.
   (def- tls-h2-finish ((tr (? h2/H2Transport)) (cfd i64) (ask bool) (ms i64)) -> bool (!io !actors)
     (match tr
       ((h2/H2ActorTransport rd wr)
@@ -463,13 +483,13 @@
               (_a (if ask (send wr (h2/H2TrClose rep)) nil))
               (end (recv-match ((list 'down p why) :when (equal p wr) (if (eq why 'normal) 'normal 'killed))
                                ((:after ms) 'late))))
-         (if (not (eq end 'late)) nil
+         (if (eq end 'late)
            (progn
-             (sup/exit-actor wr 'kill)
-             (recv-match ((list 'down p _) :when (equal p wr) t) ((:after 1000) nil))))
-         (let ((left (net/acr-tcp-close cfd)))
-           (send rd (h2/H2TrClose rep))
-           (and (eq end 'normal) (not left)))))
+             (if (tls-h2-release rd wr cfd 5000) nil (progn (sup/exit-actor wr 'kill) (sup/exit-actor rd 'kill)))
+             nil)
+           (let ((left (net/acr-tcp-close cfd)))
+             (send rd (h2/H2TrClose rep))
+             (and (eq end 'normal) (not left))))))
       (_ (not (net/acr-tcp-close cfd)))))
 
   ;; Start the guard of an H2 connection. On 'split it starts the transport and hands it to the coordinator. It ends the
@@ -532,7 +552,7 @@
                                     (lambda ((hreq h2/H2ReqMap)) -> h2/H2RespMap
                                       (dispatch-h2-req hreq pcert wall-off-s ctx handler))
                                     h2-max-body 128))
-                             (shut (tls-h2-finish tr cfd nil 30000)))
+                             (shut (tls-h2-finish tr cfd nil (if (eq res 'timeout) 0 30000))))
                         (send acc-pid (TlsAccH2Done me (and shut (not (eq res 'timeout)))))
                         t))))))
             (let (((rep (pid bool)) (self)))
@@ -665,29 +685,25 @@
         (if (and (not (null ent)) (eq (car ent) 'h2-end)) nil (sup/exit-actor (car ks) 'kill))
         (tls-send-kills (cdr ks) am))))
 
-  ;; Shut down a tracked H2 transport cleanly without double-closing cfd: kills blocked reader,
-  ;; requests H2TrClose on monitored writer within dl-ns, and force-kills it only if it stalls. The socket is closed
-  ;; here in any case, since a dead or a stalled writer may not have done it, or there is no transport, and a stale
-  ;; handle closes nothing.
-  (def- tls-kill-h2-transport ((tr (? h2/H2Transport)) (cfd i64) (dl-ns i64)) -> bool (!io !actors)
-    (if (null tr)
-      (net/acr-tcp-close cfd)
-      (match tr
-        ((h2/H2TcpTransport fd) (net/acr-tcp-close fd))
-        ((h2/H2ActorTransport rd wr)
-         (let* (((rep (pid h2/H2TransportReply)) (self))
-                (rem-ms (rem-ms-until dl-ns))
-                (wait-ms (cond ((fx<= rem-ms 0) 0) ((fx> rem-ms 80) 80) (t rem-ms))))
-           (sup/exit-actor rd 'kill)
-           (monitor wr)
-           (send wr (h2/H2TrClose rep))
-           (if (recv-match
-                 ((h2/H2TrCloseRes from _) :when (equal from wr) t)
-                 ((list 'down p _) :when (equal p wr) t)
-                 ((:after wait-ms) nil))
-             nil
-             (sup/exit-actor wr 'kill))
-           (net/acr-tcp-close cfd))))))
+  ;; Time until dl-ns, but at most 80 ms.
+  (def- stop-wait-ms ((dl-ns i64)) -> i64 !io
+    (let ((ms (rem-ms-until dl-ns))) (cond ((fx<= ms 0) 0) ((fx> ms 80) 80) (t ms))))
+
+  ;; End the H2 transport of a killed coordinator at the deadline of a stop. Its writer has up to 80 ms to say goodbye and
+  ;; close the socket. Then the socket is closed here, and the reader and the writer have up to 80 ms to wipe their keys
+  ;; and end. Neither wait goes past dl-ns. Nothing is killed here: the guard of the connection does that if it must.
+  (def- tls-end-h2-transport ((tr (? h2/H2Transport)) (cfd i64) (dl-ns i64)) -> bool (!io !actors)
+    (match tr
+      ((h2/H2ActorTransport rd wr)
+       (let (((rep (pid h2/H2TransportReply)) (self)))
+         (monitor wr)
+         (send wr (h2/H2TrClose rep))
+         (recv-match
+           ((h2/H2TrCloseRes from _) :when (equal from wr) t)
+           ((list 'down p _) :when (equal p wr) t)
+           ((:after (stop-wait-ms dl-ns)) nil))
+         (tls-h2-release rd wr cfd (stop-wait-ms dl-ns))))
+      (_ (net/acr-tcp-close cfd))))
 
   ;; Close the socket of every remaining killed actor that has one and has not confirmed its end.
   (def- tls-close-rem ((ks (list (pid sym))) (am (map (pid sym) (pair sym i64)))) -> bool !io
@@ -725,7 +741,7 @@
              (let ((ent (get am from))
                    (ht (get h2m from)))
                (cond
-                 ((not (null ht)) (tls-kill-h2-transport (h2track-tr ht) (h2track-cfd ht) kill-dl))
+                 ((not (null ht)) (tls-end-h2-transport (h2track-tr ht) (h2track-cfd ht) kill-dl))
                  ((and (not (null ent)) (not (eq (car ent) 'h2)) (fx>= (cdr ent) 0) (not (eq reason 'normal)))
                   (net/acr-tcp-close (cdr ent)))
                  (t nil))
