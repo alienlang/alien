@@ -204,6 +204,7 @@
                       (_c3 (sh/cp-file (sh/path-join root "tools/scripts/perf_guard_verdict.aln") (sh/path-join iso "tools/scripts/perf_guard_verdict.aln")))
                       (_cq (sh/mkdir-p (sh/path-join iso "tools/scripts/pre_push")))
                       (_c4 (sh/cp-file (sh/path-join root "tools/scripts/pre_push/coauthor.aln") (sh/path-join iso "tools/scripts/pre_push/coauthor.aln")))
+                      (_c6 (sh/cp-file (sh/path-join root "tools/scripts/pre_push/docs_layout.aln") (sh/path-join iso "tools/scripts/pre_push/docs_layout.aln")))
                       (_co (sh/mkdir-p (sh/path-join iso "tools/scripts/oss_hygiene")))
                       (_c5 (sh/cp-file (sh/path-join root "tools/scripts/oss_hygiene/ip.aln") (sh/path-join iso "tools/scripts/oss_hygiene/ip.aln")))
                       (r-ns (sh/exec-in-dir td pinned-env

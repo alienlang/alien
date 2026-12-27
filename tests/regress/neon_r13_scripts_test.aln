@@ -1746,6 +1746,66 @@
          "```text" "Wave 14" "Phase 6" "Cycle 10" "```"))
       (:ok "sync-doc-hygiene [GUIDE-TIMELESS] allows fenced code, inline backticks, quoted HTML attrs, multiline comment BENCH spoofs, and design docs"))))
 
+;; Verify that guides in docs/internals/, docs/os/ and docs/ml/ keep the index and timeless rules, keep their exemptions, and have one home.
+(def- test-sync-topic-folders ((root str) (work str)) -> bool (!fs !exec)
+  (r13-with-repo! work repo "hyg_topic_folders" ("docs/internals" "docs/os/sub" "docs/ml" "bench/verify/os/ui")
+    (r13-sync-suite! root repo
+      (:write
+        ("README.md" "# Demo\n\nSee [Docs](docs/README.md).\n")
+        ("docs/README.md" "# Docs\n")
+        ("docs/internals/db-internals.md" "# DB\n\nWave 14 history.\n")
+        ("docs/ml/ml-recsys.md" "# Recsys\n\nWave 14 history.\n")
+        ("docs/ml/db-internals.md" "# Wrong folder\n\nWave 14 history.\n")
+        ("docs/os/os-vault.md" "# Vault\n\nWave 14 history.\n")
+        ("docs/os/sub/deep.md" "# Deep\n"))
+      (:fail "sync-doc-hygiene applies [ORPHAN-DOC], [GUIDE-TIMELESS] and [DUP-GUIDE] in topic folders"
+        ("[DUP-GUIDE] docs/ml/db-internals.md and docs/internals/db-internals.md both exist (keep one)"
+         "[ORPHAN-DOC] docs/internals/db-internals.md is not linked from docs/README.md"
+         "[ORPHAN-DOC] docs/ml/ml-recsys.md is not linked from docs/README.md"
+         "[ORPHAN-DOC] docs/os/os-vault.md is not linked from docs/README.md"
+         "[ORPHAN-DOC] docs/os/sub/deep.md is not linked from docs/README.md"
+         "[GUIDE-TIMELESS] docs/ml/db-internals.md:3:"
+         "[GUIDE-TIMELESS] docs/os/os-vault.md:3:")
+        ("[GUIDE-TIMELESS] docs/internals/" "[GUIDE-TIMELESS] docs/ml/ml-recsys.md"))
+      (:unlink "docs/os/sub/deep.md" "docs/ml/db-internals.md")
+      (:write
+        ("docs/README.md" "# Docs\n\n- [DB](internals/db-internals.md)\n- [Recsys](ml/ml-recsys.md)\n- [Vault](os/os-vault.md)\n")
+        ("docs/os/os-vault.md" "# Vault\n"))
+      (:ok "sync-doc-hygiene passes linked guides and keeps the history exemptions in topic folders")
+      (:write
+        ("docs/README.md" "# Docs\n\n- [DB](internals/db-internals.md)\n- [Recsys](ml/ml-recsys.md)\n- [Vault](os/os-vault.md)\n- [Old](os-vault.md)\n")
+        ("docs/os-vault.md" "# Vault\n"))
+      (:fail "sync-doc-hygiene rejects a guide that exists in both places"
+        ("[DUP-GUIDE] docs/os/os-vault.md and docs/os-vault.md both exist (keep one)")))))
+
+;; Verify that [LEAN-INVENTORY] finds the AlienOS Desktop guide in docs/ or docs/os/, and fails when it is in neither or in both.
+(def- test-sync-lean-desktop-home ((root str) (work str)) -> bool (!io !fs !exec)
+  (r13-with-repo! work repo "lean_desktop_home" ("docs/os" "docs/designs/os" "bench/verify/os/ui")
+    (r13-sync-suite! root repo
+      (:write
+        ("bench/verify/os/OsUiSafety.lean" "theorem u1 : True := trivial" "private theorem u2 : True := trivial")
+        ("docs/verification-and-security.md"
+         (r13-lean-inv-doc "Verify"
+           "In Lean 4, across `bench/verify/**/*.lean`, **1** Lean 4 proof files prove **1 public / 2 total**."
+           (list (vec "OS" "bench/verify/os/" 1 1 2)) 1 1 2 t ""))
+        ("README.md" "# Repo\n")
+        ("docs/README.md" "# Docs\n\n- [Verify](verification-and-security.md)\n"))
+      (:fail "sync-doc-lean requires the AlienOS Desktop guide somewhere"
+        ("[LEAN-INVENTORY] missing required doc: docs/os/os-desktop.md"))
+      (:write
+        ("docs/README.md" "# Docs\n\n- [Verify](verification-and-security.md)\n- [Desktop](os-desktop.md)\n")
+        ("docs/os-desktop.md" "# Desktop\n\n  - **1** public theorems\n  - **2** total theorems\n"))
+      (:ok "sync-doc-lean accepts the AlienOS Desktop guide directly in docs/")
+      (:write ("docs/os/os-desktop.md" "# Desktop\n\n  - **7** public theorems\n  - **2** total theorems\n"))
+      (:fail "sync-doc-lean rejects two copies of the AlienOS Desktop guide"
+        ("[DUP-GUIDE] docs/os/os-desktop.md and docs/os-desktop.md both exist (keep one)"))
+      (:unlink "docs/os-desktop.md")
+      (:write ("docs/README.md" "# Docs\n\n- [Verify](verification-and-security.md)\n- [Desktop](os/os-desktop.md)\n"))
+      (:fail "sync-doc-lean checks the counts of the moved AlienOS Desktop guide"
+        ("docs/os/os-desktop.md:3: stale AlienOS Desktop (verify-os-ui) public theorem count '7' (live has 1)"))
+      (:write ("docs/os/os-desktop.md" "# Desktop\n\n  - **1** public theorems\n  - **2** total theorems\n"))
+      (:ok "sync-doc-lean accepts the moved AlienOS Desktop guide"))))
+
 ;; Verify tests/ml/run_ml_tests.aln CLI help, fail-closed invalid ALIEN_BIN, and xa-cli-main wiring for m8_llama.
 (def- test-ml-runner ((root str)) -> bool (!fs-ro !exec)
   (let* ((runner (cat root "/build/alien-run"))
@@ -2505,6 +2565,8 @@
                    test-readme-icon-table-hardening
                    test-sync-no-table-policy
                    test-sync-guide-timeless
+                   test-sync-topic-folders
+                   test-sync-lean-desktop-home
                    test-svg-hygiene
                    test-update-bench-docs
                    test-media-runner-pins

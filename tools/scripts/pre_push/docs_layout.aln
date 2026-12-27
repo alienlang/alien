@@ -1,0 +1,127 @@
+;;; tools/scripts/pre_push/docs_layout.aln -- Where Markdown files may live under docs/ and how they are named.
+;;; Guides sit directly in docs/ or in the topic folders docs/internals/, docs/os/ and docs/ml/. Design documents sit in
+;;; docs/designs/<domain>/ and reports in docs/reports/. All of these names are lowercase kebab-case. Pure: no input or output.
+
+(module pre_push.docs_layout
+  (import str :as s)
+  (export layout-err run-self-test)
+
+  ;; ASCII-lowercased copy of txt, so that an odd spelling such as `docs/a.MD` cannot leave the rule.
+  (def- lower-loop ((txt str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (at txt i))) (lower-loop txt (fx+ i 1) n (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
+  (def- lower ((txt str)) -> str (lower-loop txt 0 (len txt) (strbuf-new (len txt))))
+
+  (def- member-p ((x str) (xs (list str))) -> bool (cond ((null xs) nil) ((equal x (car xs)) t) (t (member-p x (cdr xs)))))
+  ;; First prefix of `p` in `xs`, or "".
+  (def- prefix-in ((p str) (xs (list str))) -> str (cond ((null xs) "") ((s/starts-with p (car xs)) (car xs)) (t (prefix-in p (cdr xs)))))
+  (def- suffix-p ((p str) (xs (list str))) -> bool (cond ((null xs) nil) ((s/ends-with p (car xs)) t) (t (suffix-p p (cdr xs)))))
+
+  ;; True when bytes i..n of `txt` are lowercase letters, digits and single inner dashes.
+  (def- kebab-loop ((txt str) (i i64) (n i64) (after-dash bool)) -> bool
+    (if (fx>= i n)
+      (not after-dash)
+      (let ((c (at txt i)))
+        (cond
+          ((or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57))) (kebab-loop txt (fx+ i 1) n nil))
+          ((and (fx= c 45) (not after-dash)) (kebab-loop txt (fx+ i 1) n t))
+          (t nil)))))
+  ;; True for `<kebab>.md`. An empty stem counts as ending in a dash, so it fails too. A slash is never part of a name.
+  (def- kebab-md-p ((name str)) -> bool (and (s/ends-with name ".md") (kebab-loop name 0 (fx- (len name) 3) t)))
+
+  ;; True when `txt` contains `-v` and a digit, as in `os-v2.md`.
+  (def- version-p ((txt str) (i i64)) -> bool
+    (let ((j (string-find txt "-v" i)))
+      (cond
+        ((or (fx< j 0) (fx>= (fx+ j 2) (len txt))) nil)
+        ((let ((d (at txt (fx+ j 2)))) (and (fx>= d 48) (fx<= d 57))) t)
+        (t (version-p txt (fx+ j 1))))))
+  ;; True for names of plans, audits, specs and versions. They describe one point in time, so they are never guides.
+  (def- dated-p ((name str)) -> bool
+    (or (not (equal (prefix-in name (list "wave" "phase")) "")) (s/contains name "-wave") (s/contains name "-phase") (version-p name 0)
+        (suffix-p name (list "-design.md" "-addendum.md" "-plan.md" "-audit.md" "-audit-scope.md" "-spec.md"))))
+
+  ;; Folders of guides, folders with rules of their own, single files with fixed names, and the domains of design documents.
+  (def- topic-folders () -> (list str) (list "docs/internals/" "docs/os/" "docs/ml/"))
+  (def- free-folders () -> (list str) (list "docs/rendered/" "docs/changelog/" "docs/agents/" "docs/agent-roles/"))
+  (def- fixed-files () -> (list str) (list "docs/README.md" "docs/CHANGELOG.md" "docs/designs/README.md" "docs/reports/README.md"))
+  (def- domains () -> (list str) (list "audio" "compiler" "crypto" "db" "games" "media" "ml" "os" "touch" "web"))
+
+  ;; Problem of design document `p`, whose path below docs/designs/ is `rest`, or "".
+  (def- design-err ((p str) (rest str)) -> str
+    (let* ((sl (bytes-find-byte-in rest 0 (len rest) 47)) (dom (if (fx> sl 0) (sub rest 0 sl) "")) (name (if (fx> sl 0) (sub rest (fx+ sl 1) (len rest)) "")))
+      (cond
+        ((equal dom "") (cat "design doc must live under docs/designs/<domain>/<kebab>.md: " p))
+        ((s/contains name "/") (cat "nested subfolder under docs/designs/<domain>/ forbidden: " p))
+        ((not (member-p dom (domains))) (cat "unknown docs/designs/ domain '" dom "' in: " p))
+        ((not (kebab-md-p name)) (cat "non-kebab-case design doc filename (use lowercase kebab-case .md): " p))
+        (t ""))))
+
+  ;; Problem of report `p`, named `name`, or "".
+  (def- report-err ((p str) (name str)) -> str
+    (cond
+      ((s/contains name "/") (cat "nested subfolder under docs/reports/ forbidden: " p))
+      ((not (kebab-md-p name)) (cat "non-kebab-case report filename (use lowercase kebab-case .md): " p))
+      (t "")))
+
+  ;; Problem of guide `p`, named `name`, or "". `topic` is its topic folder, or "" directly in docs/.
+  (def- guide-err ((p str) (topic str) (name str)) -> str
+    (cond
+      ((and (not (equal topic "")) (not (kebab-md-p name))) (cat topic " allows only single-level lowercase kebab-case .md files: " p))
+      ((s/contains name "/")
+       (cat "unrecognized docs/ subfolder (use docs/designs/<domain>/ for design specs, docs/reports/ for reports, "
+            "docs/{internals,os,ml}/<kebab>.md for topic guides, or docs/<kebab>.md for canonical guides): " p))
+      ((not (kebab-md-p name)) (cat "top-level docs/*.md must use lowercase kebab-case .md (except README.md/CHANGELOG.md): " p))
+      ((dated-p name)
+       (cat "point-in-time/versioned design doc forbidden at docs/ root or in docs/{internals,os,ml}/ (place under docs/designs/<domain>/): " p))
+      (t "")))
+
+  ;; Why path `p` breaks the layout of docs/, or "". Only a topic folder judges files that are not Markdown.
+  (def layout-err ((p str)) -> str
+    (let ((topic (prefix-in p (topic-folders))) (lo (lower p)))
+      (cond
+        ((not (equal topic "")) (guide-err p topic (sub p (len topic) (len p))))
+        ((not (and (s/starts-with lo "docs/") (s/ends-with lo ".md"))) "")
+        ((or (member-p p (fixed-files)) (not (equal (prefix-in p (free-folders)) ""))) "")
+        ((s/starts-with p "docs/designs/") (design-err p (sub p 13 (len p))))
+        ((s/starts-with p "docs/reports/") (report-err p (sub p 13 (len p))))
+        (t (guide-err p "" (sub p 5 (len p)))))))
+
+  ;; Paths that pass, and `(phrase path...)` groups that fail with that phrase.
+  (def- good-paths () -> (list str)
+    (list "docs/README.md" "docs/CHANGELOG.md" "docs/web.md" "docs/designs/README.md" "docs/designs/web/alien-web-wave8-design.md"
+          "docs/reports/README.md" "docs/reports/audit-2026-12-23.md" "docs/agent-roles/perf.md" "docs/agents/README.md" "docs/rendered/py/A_b.md"
+          "docs/internals/db-internals.md" "docs/os/os-desktop.md" "docs/ml/ml-recsys.md" "docs/os-vault.md" "docs/assets/x.svg" "lib/README.md"))
+  (def- bad-groups () -> (list (list str))
+    (list
+      (list "allows only single-level lowercase kebab-case"
+            "docs/os/nested/bad.md" "docs/internals/nested/bad.md" "docs/ml/nested/bad.md" "docs/os/Bad_Name.md" "docs/internals/Bad_Name.md"
+            "docs/ml/ml_recsys.md" "docs/ml/README.md" "docs/os/foo.txt" "docs/ml/foo.MD" "docs/internals/foo" "docs/os/.md" "docs/os/"
+            "docs/os/-a.md" "docs/os/a-.md" "docs/os/a--b.md")
+      (list "unrecognized docs/ subfolder" "docs/other/foo.md" "docs/os-x/foo.md" "docs/OS/foo.md" "docs/agent-roles-x/perf.md"
+            "docs/plans/wave-x-design.md" "docs/REPORTS/a.md")
+      (list "top-level docs/*.md must use" "docs/FOO-DESIGN.md" "docs/foo.MD" "docs/my_guide.md" "docs/.md")
+      (list "point-in-time/versioned design doc forbidden"
+            "docs/wave-t22.md" "docs/phase2.md" "docs/a-wave3.md" "docs/a-phase3.md" "docs/os-v2.md" "docs/os-v5-notes.md" "docs/a-vx-v2.md"
+            "docs/a-design.md" "docs/a-addendum.md" "docs/a-plan.md" "docs/a-audit.md" "docs/a-audit-scope.md" "docs/a-spec.md"
+            "docs/ml/wave-t22.md" "docs/os/phase2.md" "docs/ml/a-wave3.md" "docs/os/a-phase3.md" "docs/os/os-v2.md" "docs/internals/a-design.md"
+            "docs/ml/a-addendum.md" "docs/os/a-plan.md" "docs/internals/a-audit.md" "docs/ml/a-audit-scope.md" "docs/os/a-spec.md")
+      (list "nested subfolder under docs/reports/" "docs/reports/sub/a.md")
+      (list "non-kebab-case report filename" "docs/reports/BAD.md" "docs/reports/.md" "docs/reports/a.MD")
+      (list "design doc must live under" "docs/designs/foo.md")
+      (list "nested subfolder under docs/designs/" "docs/designs/os/sub/foo.md")
+      (list "unknown docs/designs/ domain" "docs/designs/bogus/foo.md")
+      (list "non-kebab-case design doc filename" "docs/designs/os/FOO.md")))
+
+  ;; Count the paths whose verdict does not contain `want` ("" asks for no problem at all), and print each of them.
+  (def- check-paths ((want str) (ps (list str)) (fails i64)) -> i64 !io
+    (if (null ps)
+      fails
+      (let* ((e (layout-err (car ps))) (ok (if (equal want "") (equal e "") (and (s/contains e want) (s/ends-with e (car ps))))))
+        (if ok nil (print (cat "  [FAIL] docs layout: " (car ps) " gives '" e "', want '" want "'")))
+        (check-paths want (cdr ps) (if ok fails (fx+ fails 1))))))
+  (def- check-groups ((gs (list (list str))) (fails i64)) -> i64 !io
+    (if (null gs) fails (check-groups (cdr gs) (check-paths (car (car gs)) (cdr (car gs)) fails))))
+  ;; True when every example path gets its verdict.
+  (def run-self-test () -> bool !io (fx= (check-groups (bad-groups) (check-paths "" (good-paths) 0)) 0)))

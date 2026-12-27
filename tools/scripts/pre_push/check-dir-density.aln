@@ -28,7 +28,7 @@
   (list "tools/scripts/check_pre_push.aln" "tools/scripts/pre_push/check-dir-density.aln" "tools/scripts/pre_push/dir_density.aln"
         "tools/scripts/pre_push/dir_density_test.aln" "tools/scripts/pre_push/gate-test.aln" "tools/scripts/pre_push/git_changes.aln"
         "tools/scripts/pre_push/pure-moves.aln" "tools/scripts/pre_push/check-os-d2.aln"
-        "tools/scripts/pre_push/os_d2_test.aln" "tools/scripts/pre_push/coauthor.aln"
+        "tools/scripts/pre_push/os_d2_test.aln" "tools/scripts/pre_push/coauthor.aln" "tools/scripts/pre_push/docs_layout.aln"
         "tools/scripts/oss_hygiene/ip.aln"))
 (def- list-file () -> str "tools/scripts/pre_push/dir_density.aln")
 
