@@ -480,31 +480,28 @@
                                             (t 0))))))
                         (fp-parse-iter cx s after-gt n tg nanc (fx+ depth 1) nil nid1 styles title ext1
                           (cons (make-fpframe tg attrs nid1 parent-tag anc nodes) frames) ncls ncm))))))))))))))
+  ;; Single-pass 4096B-chunked L1D-hot scan for `\r`/`\0` (-1) and `&` (0=present, 1=clean; fuel-safe!).
+  (def- fp-doc-flags ((s str) (i i64) (n i64) (no-amp i64)) -> i64
+    (if (fx>= i n) no-amp
+      (let* ((e0 (fx+ i 4096)) (e (if (fx< e0 n) e0 n)))
+        (if (or (fx>= (bytes-find-byte-in s i e 13) 0) (fx>= (bytes-find-byte-in s i e 0) 0)) -1
+          (fp-doc-flags s e n (if (and (fx= no-amp 1) (fx>= (bytes-find-byte-in s i e 38) 0)) 0 no-amp))))))
   ;; Try fast-path direct parse for clean well-formed standard HTML5 documents (>= 1024 B, explicit <!doctype html><html><head>...</head><body>...</body></html>, zero \r or NUL).
-  ;; Clamps only max-depth and max-nodes inline without allocating a 33-field BrowserLimits struct.
   (def- try-fast-parse-html ((raw str) (max-d i64) (max-n i64)) -> (? LegacyDoc)
     (let ((n (len raw)))
-      (if (fx< n 1024)
-        nil
+      (if (fx< n 1024) nil
         (let* ((i0 (fp-skip-ws raw 0 n))
-               (i1 (if (and (fx<= (fx+ i0 15) n) (fp-ci-eq-at? raw i0 "<!doctype html>" 0 15))
-                     (fp-skip-ws raw (fx+ i0 15) n) -1)))
-          (if (or (fx< i1 0) (fx> (fx+ i1 6) n) (not (string-eq-at raw i1 "<html>"))
-                  (fx>= (fp-find-char raw 0 n 13) 0) (fx>= (fp-find-char raw 0 n 0) 0))
-            nil
-            (let* ((empty-m (map))
-                   (cx (vec max-d max-n empty-m (fx< (fp-find-char raw 0 n 38) 0)))
+               (i1 (if (and (fx<= (fx+ i0 15) n) (fp-ci-eq-at? raw i0 "<!doctype html>" 0 15)) (fp-skip-ws raw (fx+ i0 15) n) -1))
+               (dfl (if (or (fx< i1 0) (fx> (fx+ i1 6) n) (not (string-eq-at raw i1 "<html>"))) -1 (fp-doc-flags raw 0 n 1))))
+          (if (fx< dfl 0) nil
+            (let* ((empty-m (map)) (cx (vec max-d max-n empty-m (fx= dfl 1)))
                    (r (fp-parse-iter cx raw i1 n "" 0 1 nil 0 nil "" nil nil "" empty-m)))
               (if (and (fpres-ok r) (fx= (len (fpres-nodes r)) 1))
-                (let* ((hnd (lim/lim-ka (fpres-nodes r)))
-                       (hkids (legacynode-children hnd)))
-                  (if (and (fx= (len hkids) 2)
-                           (lim/lim-se? (legacynode-tag (lim/lim-ka hkids)) "head")
+                (let* ((hnd (lim/lim-ka (fpres-nodes r))) (hkids (legacynode-children hnd)))
+                  (if (and (fx= (len hkids) 2) (lim/lim-se? (legacynode-tag (lim/lim-ka hkids)) "head")
                            (lim/lim-se? (legacynode-tag (lim/lim-ka (lim/lim-kd hkids))) "body"))
-                    (let ((root (make-legacynode "document" empty-m "" (fpres-nodes r) 0)))
-                      (make-legacydoc (fpres-title r) root (lim/lim-rv (fpres-styles r)) nil nil (lim/lim-rv (fpres-ext r)) nil))
-                    nil))
-                nil)))))))
+                    (make-legacydoc (fpres-title r) (make-legacynode "document" empty-m "" (fpres-nodes r) 0)
+                      (lim/lim-rv (fpres-styles r)) nil nil (lim/lim-rv (fpres-ext r)) nil) nil)) nil)))))))
   ;; Parse legacy HTML via fast-path (clean HTML5 >= 1024 B) with automatic instant fallback to full WHATWG html5 parser.
   (def legacy-parse-html ((raw str) (limits lim/BrowserLimits)) -> (res/Result LegacyDoc str)
     (let* ((md0 (lim/browserlimits-max-doc-bytes limits))

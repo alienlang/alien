@@ -200,7 +200,7 @@
            (pk (pack-pk icw (ast/computedstyle-gap-q4 cst) psid (run-char-w lc pst) (line-h-q4 (style-fs pst))
                         (fx= (ast/computedstyle-font-size-q4 pst) 256))))
       (grid-cards-go cs (make-gridcfg lc col-w (line-h-q4 (style-fs cst)) x0 step ncols gap pl pt pb (ast/computedstyle-h-q4 cst))
-        pk (fxor (fxshl ck 16) sid) cst pst cx cy (fxor (fxshl col 32) (fxor (fxshl rc 1) (if rm 1 0))) rh acc cnid nil)))
+        pk (fxor (fxshl ck 16) sid) cst pst cx cy (fxor (fxshl col 32) (fxor (fxshl rc 1) (if rm 1 0))) rh acc cnid (make-wrapmemo "" nil 0))))
   ;; Prepare next uniform-grid child step from `(cs, x0, cx, y0, col, ...)`: inline-loops over consecutive
   ;; plain/zmask leaf items (zero `LFGrid` / `LayPush` / stack allocations), falling back to `LayPush` on any complex item.
   ;; Runs of same-style cards go through `grid-cards`. An item without props never wraps here: `col < ncols` holds on entry.
@@ -348,9 +348,9 @@
         ((and (fx>= k (ast/NK-H1)) (fx<= k (ast/NK-P))) (text-parent-box nd (vec-ref (lctx-styles lc) sid) lc x0 y0 avail-w nid))
         ((fx= k (ast/NK-TEXT)) (text-leaf-box nd (vec-ref (lctx-styles lc) sid) (lctx-font lc) x0 y0 avail-w nid))
         (t (values nil nid 0)))))
-  ;; Typed 1-entry MRU wrap memo + 6-param single plain-child box builder (bit 57 of pk hoists `fs==256` -> ZERO cross-module style reads!).
+  ;; Typed 1-entry MRU wrap memo + 6-param zero-TLS single plain-child box builder (non-nullable WrapMemo + string-eq-at!).
   (struct WrapMemo (s str) (ls (list str)) (nl i64))
-  (def- plain-one ((c ast/AmlNode) (lc LCtx) (pst ast/ComputedStyle) (xyn i64) (pk i64) (wm (? WrapMemo))) -> (values (? LayoutBox) i64 i64 (? WrapMemo))
+  (def- plain-one ((c ast/AmlNode) (lc LCtx) (pst ast/ComputedStyle) (xyn i64) (pk i64) (wm WrapMemo)) -> (values (? LayoutBox) i64 i64 WrapMemo)
     (let* ((x (fxshr xyn 36)) (y (fx- (fxand (fxshr xyn 16) 1048575) 65536)) (nid (fxand xyn 65535))
            (psid (fxand pk 63)) (pcw (fxand (fxshr pk 6) 1023)) (plh (fxand (fxshr pk 16) 2047))
            (w (fxand (fxshr pk 39) 262143)) (k (ast/amlnode-kind c)) (cs1 (ast/amlnode-children c))
@@ -360,22 +360,20 @@
       (if (or (null tx) (not (fx= (ast/amlnode-kind tx) (ast/NK-TEXT))) (not (fx= (ast/amlnode-style-id tx) psid))
               (not (fx= (fxand (ast/amlnode-flags tx) (ast/NFLAG-MEDIA-COND)) 0)))
         (bind (b0 n0 h0) (try-plain-leaf c lc x y w nid) (values b0 n0 h0 wm))
-        (let* ((disp (ast/amlnode-text tx)) (dn (len disp)))
+        (let* ((disp (ast/amlnode-text tx)) (dn (len disp)) (ws (wrapmemo-s wm)))
           (bind (lines nl wm2)
-            (cond
-              ((and (fx> dn 0) (fx> pcw 0) (fx<= (fx* dn pcw) w)) (values (list disp) 1 wm))
-              ((and (not (null wm)) (let ((ws (wrapmemo-s wm)))
-                                      (or (eq disp ws) (and (fx= dn (len ws)) (fx> dn 0) (fx= (byte disp 0) (byte ws 0)) (equal disp ws)))))
-               (values (wrapmemo-ls wm) (wrapmemo-nl wm) wm))
-              (t (bind (ls0 nl0) (wrap-text-lines-n disp w (style-fs pst) (lctx-font lc)) (values ls0 nl0 (if (fx> dn 0) (make-wrapmemo disp ls0 nl0) wm)))))
+            (cond ((and (fx> dn 0) (fx> pcw 0) (fx<= (fx* dn pcw) w)) (values (list disp) 1 wm))
+                  ((and (fx> dn 0) (or (eq disp ws) (and (fx= dn (len ws)) (fx= (byte disp 0) (byte ws 0)) (string-eq-at disp 0 ws))))
+                   (values (wrapmemo-ls wm) (wrapmemo-nl wm) wm))
+                  (t (bind (ls0 nl0) (wrap-text-lines-n disp w (if (fx= (fxshr pk 57) 1) 256 (style-fs pst)) (lctx-font lc))
+                       (values ls0 nl0 (if (fx> dn 0) (make-wrapmemo disp ls0 nl0) wm)))))
             (let* ((th (if (fx<= nl 1) plh (fx* nl plh))) (rc (make-rectq4 x y w th))
                    (tb (make-layoutbox (fx+ nid 1) (ast/NK-TEXT) rc pst disp lines (ast/amlnode-action-id tx) "" nil th))
-                   (lh-k (cond ((or (fx> k (ast/NK-H4)) (fx= (fxshr pk 57) 0)) plh)
-                               ((fx= k (ast/NK-H1)) 682) ((fx= k (ast/NK-H2)) 512) ((fx= k (ast/NK-H3)) 426) (t 384)))
+                   (lh-k (cond ((or (fx> k (ast/NK-H4)) (fx= (fxshr pk 57) 0)) plh) ((fx= k (ast/NK-H1)) 682) ((fx= k (ast/NK-H2)) 512) ((fx= k (ast/NK-H3)) 426) (t 384)))
                    (h (if (fx> lh-k th) lh-k th)))
               (values (make-layoutbox nid k (if (fx= h th) rc (make-rectq4 x y w h)) pst (ast/amlnode-text c) nil (ast/amlnode-action-id c) "" (list tb) h) (fx+ nid 2) h wm2)))))))
   ;; Zero-TLS 6-param frame-free layout of 1- and 2-child plain cards (`>=3` children hand off cleanly to LFFlow).
-  (def- plain-kids ((cs (list ast/AmlNode)) (lc LCtx) (pst ast/ComputedStyle) (xyn i64) (pk i64) (wm (? WrapMemo))) -> (values (list LayoutBox) i64 i64 (? WrapMemo))
+  (def- plain-kids ((cs (list ast/AmlNode)) (lc LCtx) (pst ast/ComputedStyle) (xyn i64) (pk i64) (wm WrapMemo)) -> (values (list LayoutBox) i64 i64 WrapMemo)
     (let ((y (fx- (fxand (fxshr xyn 16) 1048575) 65536)) (nid (fxand xyn 65535)) (r1 (cdr cs)))
       (if (and (not (null r1)) (not (null (cdr r1)))) (values nil y nid wm)
         (let (((c0 ast/AmlNode) (car cs)))
@@ -405,7 +403,7 @@
   ;; Loop-invariant uniform-grid configuration (hoisted pk, k|sid, st, pst passed in regs to `grid-cards-go`!).
   (struct GridCfg (lc LCtx) (w i64) (lh i64) (x0 i64) (step i64) (ncols i64) (gap i64) (pl i64) (pt i64) (pb i64) (h0 i64))
   (def- grid-cards-go ((cs (list ast/AmlNode)) (cfg GridCfg) (pk i64) (ksid i64) (st ast/ComputedStyle) (pst ast/ComputedStyle)
-                       (x i64) (y i64) (crm i64) (rh i64) (acc (list LayoutBox)) (nid i64) (wm (? WrapMemo))) -> GridRun
+                       (x i64) (y i64) (crm i64) (rh i64) (acc (list LayoutBox)) (nid i64) (wm WrapMemo)) -> GridRun
     (let* (((nd ast/AmlNode) (car cs)) (rst (cdr cs)) (kids (ast/amlnode-children nd))
            (col (fxshr crm 32)) (rc (fxand (fxshr crm 1) 2147483647)) (rm (fx= (fxand crm 1) 1))
            (ix (fx+ x (gridcfg-pl cfg))) (iy (fx+ y (gridcfg-pt cfg))) (n1 (fx+ nid 1))
@@ -441,9 +439,9 @@
                             (fx= (ast/computedstyle-font-size-q4 pst) 256)))
                (xyn (pack-xyn (qadd x0 pl) (qadd y0 pt) (fx+ nid 1))))
           (bind (bs yend nid1 _wm)
-                (cond ((null cs) (values nil 0 (fx+ nid 1) nil))
-                      ((or (fx< pk 0) (fx< xyn 0)) (values nil 0 nid nil))
-                      (t (plain-kids cs lc pst xyn pk nil)))
+                (cond ((null cs) (values nil 0 (fx+ nid 1) (make-wrapmemo "" nil 0)))
+                      ((or (fx< pk 0) (fx< xyn 0)) (values nil 0 nid (make-wrapmemo "" nil 0)))
+                      (t (plain-kids cs lc pst xyn pk (make-wrapmemo "" nil 0))))
             (if (and (null bs) (not (null cs))) (values nil nid 0)
               (let* ((h0 (ast/computedstyle-h-q4 st)) (dy (if (null cs) pt (qsub yend y0)))
                      (h (if (fx>= h0 0) h0 (qmax (line-h-q4 (style-fs st)) (qadd dy (ast/computedstyle-pad-b-q4 st))))))

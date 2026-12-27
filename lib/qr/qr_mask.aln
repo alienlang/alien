@@ -224,7 +224,7 @@
            (nt (fxor (fxshl n 8) (fxor (fxshl tsh 1) tgt)))
            ((d1 !u8-vec) (cond ((fx<= n 64) (pack-bits-1! dst m 0 0 fr nt)) ((fx<= n 128) (pack-bits-2! dst m 0 0 fr nt)) (t (pack-bits-3! dst m 0 0 fr nt)))))
       (pack-bits-tail! d1 m (fx* fr n) (fx* fr 24) total n tgt)))
-  ;; Shared 6-GPR zero-TLS PWF-hoisted bit-matrix masking step (sequential live ranges -> zero stack spills inside loop!).
+  ;; Shared 6-GPR zero-TLS PWF-hoisted bit-matrix masking step (canonical IV `rem` preserves hoisted BCE on all 6 loads!).
   (defmacro mask-bits-step (self cb bb wb dp rem meta idx m0-expr nw s2-sh s2-lsh lim)
     (let ((tail `(,bb ,wb (fx+ ,dp 24) (fx- ,rem 1) (fxor (fxand ,meta -16) (if (fx= ,idx ,lim) 0 (fx+ ,idx 1))))))
       `(if (fx<= ,rem 0) ,cb
@@ -282,7 +282,7 @@
             (and (fx>= nw 2) (has-scaled-finder? bm dp 5))
             (and (fx>= nw 3) (or (has-scaled-finder? bm dp 10) (has-scaled-finder? bm dp 15))))
       (score-bitrow-exact bm dp 0 (fx/ end-dp 24) 0 0) fast-sc))
-  ;; Branchless N1+N3+d6l window scorer reusing ne#/e#/e2#/r5#/r5s# across N1, N3, and d6l (zero d6 branch mispredicts on padded QR!).
+  ;; Branchless N1+N3+d6l window scorer reusing ne#/e#/e2#/r5#/r5s# across N1, N3, and d6l (zero calls inside loop -> 0 extra spills!).
   (defmacro with-win (vsc vd w e0m n1m cm1 d6m5 body)
     (let ((e-expr (if (null e0m) `(u64-not ne#) `(u64-and (u64-not ne#) ,e0m))))
       `(let* ((w# ,w) (ne# (u64-xor w# (u64-shl w# 1))) (e# ,e-expr)
@@ -513,32 +513,38 @@
   (def- upd-meta ((meta i64) (aux i64) (ny i64) (ni i64)) -> i64
     (fxor (fxand meta 140733193388032)
       (fxor (fxshl (fxand aux 255) 24) (fxor (fxshl (fxand (fx+ ny 1) 511) 15) ni))))
-  ;; Fast 1..3-row kind==0 masked placement & 4-row magic LUT helper (`ql = 72340168526331904`).
-  (def- qr-store-rem! ((out !u8-vec) (q0 i64) (pstep i64) (mb i64) (rem i64)) -> !u8-vec
-    (let* ((ql 72340168526331904) ((o1 !u8-vec) (u8-vec-set-u16 out q0 (fxand (fxshr ql (fxand (fxshr mb 2) 48)) 65535))))
-      (if (fx= rem 1) o1
-        (let (((o2 !u8-vec) (u8-vec-set-u16 o1 (fx+ q0 pstep) (fxand (fxshr ql (fxand mb 48)) 65535))))
-          (if (fx= rem 2) o2 (u8-vec-set-u16 o2 (fx+ q0 (fxshl pstep 1)) (fxand (fxshr ql (fxand (fxshl mb 2) 48)) 65535)))))))
-  (def- qr-store4! ((out !u8-vec) (q0 i64) (pstep i64) (mb i64)) -> !u8-vec
-    (let* ((ql 72340168526331904) (qs1 (fx+ q0 pstep)) (qs2 (fx+ qs1 pstep)) (qs3 (fx+ qs2 pstep))
-           ((qo1 !u8-vec) (u8-vec-set-u16 out q0 (fxand (fxshr ql (fxand (fxshr mb 2) 48)) 65535)))
-           ((qo2 !u8-vec) (u8-vec-set-u16 qo1 qs1 (fxand (fxshr ql (fxand mb 48)) 65535)))
-           ((qo3 !u8-vec) (u8-vec-set-u16 qo2 qs2 (fxand (fxshr ql (fxand (fxshl mb 2) 48)) 65535))))
-      (u8-vec-set-u16 qo3 qs3 (fxand (fxshr ql (fxand (fxshl mb 4) 48)) 65535))))
-  ;; Zero-spill 6-GPR 12-row + 4-row masked placement loop; single shift+XOR x24 eliminates 6 ops/12-rows!
+  ;; Inline 4-row magic LUT store macro (`ql = 72340168526331904`) keeping 1 PWF probe for all of place-4-rot! (0 calls!).
+  (defmacro qr-store4-m (out q0 pstep mb)
+    `(let* ((qs--q0 ,q0) (qs--ps ,pstep) (qs--mb ,mb) (qs--ql 72340168526331904)
+            (qs--q1 (fx+ qs--q0 qs--ps)) (qs--q2 (fx+ qs--q1 qs--ps)) (qs--q3 (fx+ qs--q2 qs--ps))
+            ((qs--o1 !u8-vec) (u8-vec-set-u16 ,out qs--q0 (fxand (fxshr qs--ql (fxand (fxshr qs--mb 2) 48)) 65535)))
+            ((qs--o2 !u8-vec) (u8-vec-set-u16 qs--o1 qs--q1 (fxand (fxshr qs--ql (fxand qs--mb 48)) 65535)))
+            ((qs--o3 !u8-vec) (u8-vec-set-u16 qs--o2 qs--q2 (fxand (fxshr qs--ql (fxand (fxshl qs--mb 2) 48)) 65535))))
+       (u8-vec-set-u16 qs--o3 qs--q3 (fxand (fxshr qs--ql (fxand (fxshl qs--mb 4) 48)) 65535))))
+  ;; Zero-call 6-GPR PWF-hoisted 12-row + 4-row + inline 1..3-row masked placement loop (1 PWF probe per entire span!).
+  ;; st = (byte_idx << 12) | (rows << 4) | bit_sh (rows in 0..177, bit_sh = 8 - (i & 7) in 1..8).
   (def- place-4-rot! ((out !u8-vec) (w str) (q0 i64) (pstep i64) (m24 i64) (st i64)) -> !u8-vec
-    (let ((cnt (fxand (fxshr st 4) 127)))
+    (let ((rows (fxand (fxshr st 4) 255)))
       (cond
-        ((fx>= cnt 3)
-         (let* ((x24 (fxxor (fxshr (bytes-u32be-at w (fxshr st 11)) (fxand st 15)) m24))
+        ((fx>= rows 12)
+         (let* ((x24 (fxxor (fxshr (bytes-u32be-at w (fxshr st 12)) (fxand st 15)) m24))
                 (p4 (fxshl pstep 2)) (q4 (fx+ q0 p4)) (q8 (fx+ q4 p4))
-                ((o1 !u8-vec) (qr-store4! out q0 pstep (fxshr x24 16)))
-                ((o2 !u8-vec) (qr-store4! o1 q4 pstep (fxshr x24 8))))
-           (place-4-rot! (qr-store4! o2 q8 pstep x24) w (fx+ q8 p4) pstep m24 (fx+ st 6096))))
-        ((fx= cnt 0) out)
-        (t (let* ((mb (fxxor (fxshr (bytes-u16be-at w (fxshr st 11)) (fxand st 15)) (fxshr m24 16)))
-                  ((o1 !u8-vec) (qr-store4! out q0 pstep mb)))
-             (place-4-rot! o1 w (fx+ q0 (fxshl pstep 2)) pstep (fxor (fxshl (fxand m24 65535) 8) (fxshr m24 16)) (fx+ st 2032)))))))
+                ((o1 !u8-vec) (qr-store4-m out q0 pstep (fxshr x24 16)))
+                ((o2 !u8-vec) (qr-store4-m o1 q4 pstep (fxshr x24 8))))
+           (place-4-rot! (qr-store4-m o2 q8 pstep x24) w (fx+ q8 p4) pstep m24 (fx+ st 12096))))
+        ((fx>= rows 4)
+         (let* ((mb (fxxor (fxshr (bytes-u16be-at w (fxshr st 12)) (fxand st 15)) (fxshr m24 16)))
+                ((o1 !u8-vec) (qr-store4-m out q0 pstep mb)))
+           (place-4-rot! o1 w (fx+ q0 (fxshl pstep 2)) pstep (fxor (fxshl (fxand m24 65535) 8) (fxshr m24 16)) (fx+ st 4032))))
+        ((fx= rows 0) out)
+        (t
+         (let* ((ql 72340168526331904)
+                (mb (fxxor (fxshr (bytes-u16be-at w (fxshr st 12)) (fxand st 15)) (fxshr m24 16)))
+                ((o1 !u8-vec) (u8-vec-set-u16 out q0 (fxand (fxshr ql (fxand (fxshr mb 2) 48)) 65535))))
+           (if (fx= rows 1) o1
+             (let (((o2 !u8-vec) (u8-vec-set-u16 o1 (fx+ q0 pstep) (fxand (fxshr ql (fxand mb 48)) 65535))))
+               (if (fx= rows 2) o2
+                 (u8-vec-set-u16 o2 (fx+ q0 (fxshl pstep 1)) (fxand (fxshr ql (fxand (fxshl mb 2) 48)) 65535))))))))))
   ;; Zero-spill 6-GPR tail loop draining cnt rows (1..5) of kind in {0, 2, 3} without re-entering place-walk!.
   (def- place-tail! ((out !u8-vec) (w str) (q0 i64) (pstep i64) (m24 i64) (st i64)) -> !u8-vec
     (let ((cnt (fxand (fxshr st 30) 255)))
@@ -564,33 +570,29 @@
              (let ((nmm (if (not (fx= (fxand wb 2147483648) 0)) 0 (col-mask48 m (fxshr nm 39) nup))))
                (place-walk! out w geom nmm (fxxor wb 1073741824) nm)))))
         (t
-         (let* ((st (col-step-info geom rx k1 k0 y up)) (kind (fxshr st 10)) (cnt (fxand st 1023)) (dy (if up -1 1)))
+         (let* ((st (cond ((and (fx> y 8) (fx> rx 8) (fx= (fxor k0 k1) 0)) (if up (fx- y 8) (fx- n y)))
+                          ((and (fx<= y 8) (fx>= rx 10) (fx< rx (fx- n 11)) (not (fx= k0 2)) (not (fx= k1 2)))
+                           (cond ((fx= y 6) 1025) ((fx< y 6) (if up (fx+ y 1) (fx- 6 y))) (t (if up (fx- y 6) (fx- 9 y)))))
+                          (t (col-step-info geom rx k1 k0 y up))))
+                (kind (fxshr st 10)) (cnt (fxand st 1023)) (dy (if up -1 1)))
            (if (fx= kind 1)
              (place-walk! out w geom mm wb (upd-meta meta 0 (fx+ y (fx* dy cnt)) i))
              (let* ((pstep (if up (fx- 0 n) n)) (q0 (fx+ (fx* y n) (fx- rx 1))) (ysh (ysh-at y up)))
                (cond
-                 ((and (fx= kind 0) (fx>= cnt 4) (fx< (fx+ i 8) wbits))
-                  (let* ((r4 (fxshr cnt 2)) (w4 (fxshr (fx- (fx- wbits 1) i) 3))
-                         (c4 (if (fx< r4 w4) r4 w4)) (m24 (fxand (fxshr mm (fx- ysh 16)) 16777215))
-                         (st4 (fxor (fxshl (fxshr i 3) 11) (fxor (fxshl c4 4) (fx- 8 (fxand i 7)))))
-                         ((o1 !u8-vec) (place-4-rot! out w q0 pstep m24 st4))
-                         (d4 (fxshl c4 2)) (rem (fx- cnt d4))
-                         (y1 (fx+ y (fx* dy d4))) (i1 (fx+ i (fxshl d4 1))))
-                    (if (and (fx> rem 0) (fx<= (fx+ i1 (fxshl rem 1)) bits))
-                      (let* ((m24r (fxand (fxshr mm (fx- (ysh-at y1 up) 16)) 16777215))
-                             (qr (fx+ q0 (fx* d4 pstep)))
-                             ((o2 !u8-vec)
-                              (if (fx< (fx+ i1 8) wbits)
-                                (let ((mb (fxxor (fxand (fxshr (bytes-u16be-at w (fxshr i1 3)) (fx- 8 (fxand i1 7))) 255) (fxshr m24r 16))))
-                                  (qr-store-rem! o1 qr pstep mb rem))
-                                (place-tail! o1 w qr pstep m24r (fxor (fxshl rem 30) (fxor (fxshl wbits 15) i1))))))
-                        (place-walk! o2 w geom mm wb (upd-meta meta 0 (fx+ y (fx* dy cnt)) (fx+ i (fxshl cnt 1)))))
-                      (place-walk! o1 w geom mm wb (upd-meta meta 0 y1 i1)))))
-                 ((and (fx= kind 0) (fx> cnt 0) (fx< cnt 4) (fx< (fx+ i 8) wbits))
-                  (let* ((m24 (fxand (fxshr mm (fx- ysh 16)) 16777215))
-                         (mb (fxxor (fxand (fxshr (bytes-u16be-at w (fxshr i 3)) (fx- 8 (fxand i 7))) 255) (fxshr m24 16)))
-                         ((o1 !u8-vec) (qr-store-rem! out q0 pstep mb cnt)))
-                    (place-walk! o1 w geom mm wb (upd-meta meta 0 (fx+ y (fx* dy cnt)) (fx+ i (fxshl cnt 1))))))
+                 ((and (fx= kind 0) (fx> cnt 0) (fx< (fx+ i 8) wbits))
+                  (let ((use (if (fx<= (fx+ i (fxshl cnt 1)) (fx- wbits 7)) cnt
+                               (let ((r4 (fxand cnt -4)) (w4 (fxand (fxshr (fx- (fx- wbits 1) i) 1) -4)))
+                                 (if (fx< r4 w4) r4 w4)))))
+                    (if (fx> use 0)
+                      (let* ((m24 (fxand (fxshr mm (fx- ysh 16)) 16777215))
+                             (st4 (fxor (fxshl (fxshr i 3) 12) (fxor (fxshl use 4) (fx- 8 (fxand i 7)))))
+                             ((o1 !u8-vec) (place-4-rot! out w q0 pstep m24 st4)))
+                        (place-walk! o1 w geom mm wb (upd-meta meta 0 (fx+ y (fx* dy use)) (fx+ i (fxshl use 1)))))
+                      (let* ((max-r (fxshr (fx- bits i) 1)) (u1 (if (fx< cnt max-r) cnt max-r))
+                             (m24 (fxand (fxshr mm (fx- ysh 16)) 16777215))
+                             ((o1 !u8-vec) (place-tail! out w q0 pstep m24
+                                             (fxor (fxshl u1 30) (fxor (fxshl wbits 15) i)))))
+                        (place-walk! o1 w geom mm wb (upd-meta meta 0 (fx+ y (fx* dy u1)) (fx+ i (fxshl u1 1))))))))
                  (t
                   (let* ((max-r (if (fx= kind 0) (fxshr (fx- bits i) 1) (fx- bits i)))
                          (use (if (fx< cnt max-r) cnt max-r))
@@ -658,34 +660,35 @@
            (qev (fxor (fxor (fxshl (u8-vec-u16-at m q0) 6) (fxshl (u8-vec-u16-at m qp1) 4))
                       (fxor (fxshl (u8-vec-u16-at m qp2) 2) (u8-vec-u16-at m qp3)))))
       (fxand (fxor qev (fxshr qev 7)) 255)))
-  ;; Zero-spill 6-GPR 12-row + 4-row serpentine read loop; st = (oi<<17)|(cnt<<11)|(bo<<8)|acc.
+  ;; Zero-spill 6-GPR 12-row + 4-row + inline 1..3-row serpentine read loop; st = (oi<<19)|(rows<<11)|(bo<<8)|acc (0 qr-read-rem! calls!).
   (def- read-4-rot! ((out !u8-vec) (m &u8-vec) (q0 i64) (pstep i64) (m24 i64) (st i64)) -> !u8-vec
-    (let ((cnt (fxand (fxshr st 11) 63)))
+    (let ((rows (fxand (fxshr st 11) 255)))
       (cond
-        ((fx>= cnt 3)
+        ((fx>= rows 12)
          (let* ((p4 (fxshl pstep 2)) (q4 (fx+ q0 p4)) (q8 (fx+ q4 p4))
                 (p24 (fxor (fxshl (qr-pack4 m q0 pstep) 16) (fxor (fxshl (qr-pack4 m q4 pstep) 8) (qr-pack4 m q8 pstep))))
-                (x24 (fxxor p24 m24)) (oi (fxshr st 17)) (bo (fxand (fxshr st 8) 7)) (acc (fxand st 255))
+                (x24 (fxxor p24 m24)) (oi (fxshr st 19)) (bo (fxand (fxshr st 8) 7)) (acc (fxand st 255))
                 (s24 (fxshr (fxor (fxshl acc 24) x24) bo))
                 ((o1 !u8-vec) (u8-vec-set-u16 out oi (fxor (fxand (fxshr s24 16) 255) (fxshl (fxand (fxshr s24 8) 255) 8)))))
-           (read-4-rot! (u8-vec-set o1 (fx+ oi 2) (fxand s24 255)) m (fx+ q8 p4) pstep m24 (fxor (fxand (fx+ st 387072) -256) (fxand x24 255)))))
-        ((fx= cnt 0) (let ((bo (fxand (fxshr st 8) 7))) (u8-vec-set out (fx- (u8-vec-len out) 1) (fxand st (fx- (fxshl 1 bo) 1)))))
-        (t (let* ((by (fxxor (qr-pack4 m q0 pstep) (fxshr m24 16)))
-                  (oi (fxshr st 17)) (bo (fxand (fxshr st 8) 7)) (outb (fxand (fxshr (fxor (fxshl (fxand st 255) 8) by) bo) 255)))
-             (read-4-rot! (u8-vec-set out oi outb) m (fx+ q0 (fxshl pstep 2)) pstep
-               (fxor (fxshl (fxand m24 65535) 8) (fxshr m24 16)) (fxor (fxand (fx+ st 129024) -256) by)))))))
-  ;; Fast 1..3-row kind==0 serpentine reader packing u16 module pairs directly (eliminates read-tail! for 90% of tails!).
-  (def- qr-read-rem! ((out !u8-vec) (m &u8-vec) (q0 i64) (pstep i64) (m24 i64) (rem i64) (acc i64) (i i64)) -> !u8-vec
-    (let* ((u0 (u8-vec-u16-at m q0)) (p0 (fxor (fxshr u0 7) (fxand u0 1)))
-           (v (cond ((fx= rem 1) (fxxor p0 (fxshr m24 22)))
-                    ((fx= rem 2) (let ((u1 (u8-vec-u16-at m (fx+ q0 pstep)))) (fxxor (fxor (fxshl p0 2) (fxor (fxshr u1 7) (fxand u1 1))) (fxshr m24 20))))
-                    (t (let ((u1 (u8-vec-u16-at m (fx+ q0 pstep))) (u2 (u8-vec-u16-at m (fx+ q0 (fxshl pstep 1)))))
-                         (fxxor (fxor (fxshl p0 4) (fxor (fxshl (fxor (fxshr u1 7) (fxand u1 1)) 2) (fxor (fxshr u2 7) (fxand u2 1)))) (fxshr m24 18))))))
-           (nb (fxshl rem 1)) (tot (fx+ (fxand i 7) nb)) (comb (fxor (fxshl acc nb) v)))
-      (if (fx>= tot 8)
-        (let* ((sh (fx- tot 8)) ((o1 !u8-vec) (u8-vec-set out (fxshr i 3) (fxand (fxshr comb sh) 255))))
-          (u8-vec-set o1 (fx- (u8-vec-len o1) 1) (fxand comb (fx- (fxshl 1 sh) 1))))
-        (u8-vec-set out (fx- (u8-vec-len out) 1) comb))))
+           (read-4-rot! (u8-vec-set o1 (fx+ oi 2) (fxand s24 255)) m (fx+ q8 p4) pstep m24 (fxor (fxand (fx+ st 1548288) -256) (fxand x24 255)))))
+        ((fx>= rows 4)
+         (let* ((by (fxxor (qr-pack4 m q0 pstep) (fxshr m24 16)))
+                (oi (fxshr st 19)) (bo (fxand (fxshr st 8) 7)) (outb (fxand (fxshr (fxor (fxshl (fxand st 255) 8) by) bo) 255)))
+           (read-4-rot! (u8-vec-set out oi outb) m (fx+ q0 (fxshl pstep 2)) pstep
+             (fxor (fxshl (fxand m24 65535) 8) (fxshr m24 16)) (fxor (fxand (fx+ st 516096) -256) by))))
+        ((fx= rows 0) (let ((bo (fxand (fxshr st 8) 7))) (u8-vec-set out (fx- (u8-vec-len out) 1) (fxand st (fx- (fxshl 1 bo) 1)))))
+        (t
+         (let* ((u0 (u8-vec-u16-at m q0)) (p0 (fxor (fxshr u0 7) (fxand u0 1)))
+                (v (cond ((fx= rows 1) (fxxor p0 (fxshr m24 22)))
+                         ((fx= rows 2) (let ((u1 (u8-vec-u16-at m (fx+ q0 pstep)))) (fxxor (fxor (fxshl p0 2) (fxor (fxshr u1 7) (fxand u1 1))) (fxshr m24 20))))
+                         (t (let ((u1 (u8-vec-u16-at m (fx+ q0 pstep))) (u2 (u8-vec-u16-at m (fx+ q0 (fxshl pstep 1)))))
+                              (fxxor (fxor (fxshl p0 4) (fxor (fxshl (fxor (fxshr u1 7) (fxand u1 1)) 2) (fxor (fxshr u2 7) (fxand u2 1)))) (fxshr m24 18))))))
+                (oi (fxshr st 19)) (bo (fxand (fxshr st 8) 7)) (acc (fxand st (fx- (fxshl 1 bo) 1)))
+                (nb (fxshl rows 1)) (tot (fx+ bo nb)) (comb (fxor (fxshl acc nb) v)))
+           (if (fx>= tot 8)
+             (let* ((sh (fx- tot 8)) ((o1 !u8-vec) (u8-vec-set out oi (fxand (fxshr comb sh) 255))))
+               (u8-vec-set o1 (fx- (u8-vec-len o1) 1) (fxand comb (fx- (fxshl 1 sh) 1))))
+             (u8-vec-set out (fx- (u8-vec-len out) 1) comb)))))))
   ;; Zero-spill 6-GPR tail loop draining cnt rows (1..5) of kind in {0, 2, 3} without re-entering read-walk!.
   ;; st = (kind<<31)|(cnt<<23)|(acc<<15)|i; saves final acc into out[len-1] on exit.
   (def- read-tail! ((out !u8-vec) (m &u8-vec) (q0 i64) (pstep i64) (m24 i64) (st i64)) -> !u8-vec
@@ -720,29 +723,22 @@
            (if (fx< nm 0) out
              (read-walk! out m geom (col-mask48 ma (fxshr nm 39) nup) (fxxor end-up 32768) nm))))
         (t
-         (let* ((st (col-step-info geom rx k1 k0 y up)) (kind (fxshr st 10)) (cnt (fxand st 1023)) (dy (if up -1 1)))
+         (let* ((st (cond ((and (fx> y 8) (fx> rx 8) (fx= (fxor k0 k1) 0)) (if up (fx- y 8) (fx- n y)))
+                          ((and (fx<= y 8) (fx>= rx 10) (fx< rx (fx- n 11)) (not (fx= k0 2)) (not (fx= k1 2)))
+                           (cond ((fx= y 6) 1025) ((fx< y 6) (if up (fx+ y 1) (fx- 6 y))) (t (if up (fx- y 6) (fx- 9 y)))))
+                          (t (col-step-info geom rx k1 k0 y up))))
+                (kind (fxshr st 10)) (cnt (fxand st 1023)) (dy (if up -1 1)))
            (if (fx= kind 1)
              (read-walk! out m geom mm end-up (upd-meta meta acc (fx+ y (fx* dy cnt)) i))
              (let* ((pstep (if up (fx- 0 n) n)) (q0 (fx+ (fx* y n) (fx- rx 1))) (ysh (ysh-at y up)))
                (cond
-                 ((and (fx= kind 0) (fx>= cnt 4) (fx<= (fx+ i 8) end))
-                  (let* ((r4 (fxshr cnt 2)) (e4 (fxshr (fx- end i) 3)) (c4 (if (fx< r4 e4) r4 e4))
+                 ((and (fx= kind 0) (fx> cnt 0) (fx<= (fx+ i 2) end))
+                  (let* ((er (fxshr (fx- end i) 1)) (use (if (fx< cnt er) cnt er))
                          (m24 (fxand (fxshr mm (fx- ysh 16)) 16777215))
-                         (st4 (fxor (fxshl (fxshr i 3) 17) (fxor (fxshl c4 11) (fxor (fxshl (fxand i 7) 8) acc))))
+                         (st4 (fxor (fxshl (fxshr i 3) 19) (fxor (fxshl use 11) (fxor (fxshl (fxand i 7) 8) acc))))
                          ((o1 !u8-vec) (read-4-rot! out m q0 pstep m24 st4))
-                         (acc1 (u8-vec-ref o1 (fx- (u8-vec-len o1) 1))) (d4 (fxshl c4 2)) (rem (fx- cnt d4))
-                         (y1 (fx+ y (fx* dy d4))) (i1 (fx+ i (fxshl d4 1))))
-                    (if (and (fx> rem 0) (fx<= (fx+ i1 (fxshl rem 1)) end))
-                      (let* ((m24r (fxand (fxshr mm (fx- (ysh-at y1 up) 16)) 16777215))
-                             ((o2 !u8-vec) (qr-read-rem! o1 m (fx+ q0 (fx* d4 pstep)) pstep m24r rem acc1 i1))
-                             (acc2 (u8-vec-ref o2 (fx- (u8-vec-len o2) 1))))
-                        (read-walk! o2 m geom mm end-up (upd-meta meta acc2 (fx+ y (fx* dy cnt)) (fx+ i (fxshl cnt 1)))))
-                      (read-walk! o1 m geom mm end-up (upd-meta meta acc1 y1 i1)))))
-                 ((and (fx= kind 0) (fx> cnt 0) (fx< cnt 4) (fx<= (fx+ i (fxshl cnt 1)) end))
-                  (let* ((m24 (fxand (fxshr mm (fx- ysh 16)) 16777215))
-                         ((o1 !u8-vec) (qr-read-rem! out m q0 pstep m24 cnt acc i))
                          (acc1 (u8-vec-ref o1 (fx- (u8-vec-len o1) 1))))
-                    (read-walk! o1 m geom mm end-up (upd-meta meta acc1 (fx+ y (fx* dy cnt)) (fx+ i (fxshl cnt 1))))))
+                    (read-walk! o1 m geom mm end-up (upd-meta meta acc1 (fx+ y (fx* dy use)) (fx+ i (fxshl use 1))))))
                  (t
                   (let* ((max-r (if (fx= kind 0) (fxshr (fx- end i) 1) (fx- end i)))
                          (use (if (fx< cnt max-r) cnt max-r))

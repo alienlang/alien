@@ -121,7 +121,8 @@
                         (lh (if (fx= fs 256) 341 (fx+ fs (fx/ fs 3))))
                         (tx (fx+ (lay/rectq4-x rect) (ast/computedstyle-pad-l-q4 st)))
                         (ty (fx+ (fx+ (lay/rectq4-y rect) (ast/computedstyle-pad-t-q4 st)) fs)))
-                   (emit-text-lines lines tx ty lh fs (ast/computedstyle-fg-rgba st) a3)))) (a5 (cond
+                   (if (null (cdr lines)) (cons (DDrawText tx ty fs (ast/computedstyle-fg-rgba st) (car lines)) a3)
+                     (emit-text-lines lines tx ty lh fs (ast/computedstyle-fg-rgba st) a3))))) (a5 (cond
                  ((and (not (fx= (lay/layoutbox-action-id bx) (ast/SENTINEL-ACTION-NONE))) (ast/node-kind-is-interactive? k))
                   (cons (DHitRegion rect nid (HIT-ACTION) (lay/layoutbox-action-id bx)) a4))
                  ((and (fx= k (ast/NK-LINK)) (fx> (len (lay/layoutbox-link-url bx)) 0))
@@ -413,19 +414,15 @@
             (draw-sc2-u64-loop! buf (fx+ base 32) stride s2 lut fg64 txt (fx+ i 1) n 0 0)
             (draw-sc2-u64-loop! buf (fx+ base 32) stride s2 lut fg64 txt (fx+ i 1) n nm (fx+ base (fxshl s2 2))))))
       (let* ((pat (fxand m 7))
-             ((b1 !u8-vec) (if (fx= (fxand pat 4) 0) buf
-                             (u8-vec-set-u64 (u8-vec-set-u64 buf row-off fg64) (fx+ row-off stride) fg64)))
-             ((b2 !u8-vec) (if (fx= (fxand pat 2) 0) b1
-                             (u8-vec-set-u64 (u8-vec-set-u64 b1 (fx+ row-off 8) fg64) (fx+ (fx+ row-off 8) stride) fg64)))
-             ((b3 !u8-vec) (if (fx= (fxand pat 1) 0) b2
-                             (u8-vec-set-u64 (u8-vec-set-u64 b2 (fx+ row-off 16) fg64) (fx+ (fx+ row-off 16) stride) fg64))))
+             ((b1 !u8-vec) (if (fx= (fxand pat 4) 0) buf (u8-vec-set-u64 (u8-vec-set-u64 buf row-off fg64) (fx+ row-off stride) fg64)))
+             ((b2 !u8-vec) (if (fx= (fxand pat 2) 0) b1 (u8-vec-set-u64 (u8-vec-set-u64 b1 (fx+ row-off 8) fg64) (fx+ (fx+ row-off 8) stride) fg64)))
+             ((b3 !u8-vec) (if (fx= (fxand pat 1) 0) b2 (u8-vec-set-u64 (u8-vec-set-u64 b2 (fx+ row-off 16) fg64) (fx+ (fx+ row-off 16) stride) fg64))))
         (draw-sc2-u64-loop! b3 base stride s2 lut fg64 txt i n (fxshr m 3) (fx- row-off s2)))))
   ;; Bounds-checked entry for `draw-sc2-u64-loop!` over substring `[i0 .. i1)` at pixel `(xp, y0)`.
   (def- draw-sc2-u64-range! ((buf !u8-vec) (w i64) (lut i64-vec) (rgba i64) (txt str) (i0 i64) (i1 i64) (xp i64) (y0 i64)) -> !u8-vec
     (let ((cnt (fx- i1 i0)) (blen (u8-vec-len buf)))
       (if (or (fx<= cnt 0) (fx< i0 0) (fx> i1 (len txt)) (fx<= w 0) (fx> w 16384)
-              (fx< xp 0) (fx< y0 0) (fx> (fx- (fxshl cnt 3) 2) (fx- w xp))
-              (fx> (fxshl (fx* (fx+ y0 10) w) 2) blen)) buf
+              (fx< xp 0) (fx< y0 0) (fx> (fx- (fxshl cnt 3) 2) (fx- w xp)) (fx> (fxshl (fx* (fx+ y0 10) w) 2) blen)) buf
         (let ((stride (fxshl w 2)))
           (draw-sc2-u64-loop! buf (fxshl (fx+ (fx* y0 w) xp) 2) stride (fxshl stride 1) lut (pack-opaque-u64 rgba) txt i0 i1 0 0)))))
   ;; Cached pre-rasterized sc=2 text run: 10 doubled RGBA scanlines (`rb * 10` bytes) for 1-call `u8-vec-blit-2d`.
@@ -512,7 +509,7 @@
                   (cons (build-run-ent-bg key rgba fill lut (fx< ml tl) body1 boff bmax) cache) (fx+ nc 1) lut body1))
               (band-runs-go (cdr ts) rest-cmds fill cx0 cy0 cx1 cy1 by0 by1 cache nc lut body1)))
           (band-runs-go (cdr ts) rest-cmds fill cx0 cy0 cx1 cy1 by0 by1 cache nc lut body1)))))
-  ;; Blit all 10 scanlines of a cached sc=2 text run in ONE single `u8-vec-blit-2d` call.
+  ;; Blit all 10 scanlines of a cached sc=2 text run in ONE 4-param zero-TLS `u8-vec-blit-2d` call.
   (def- draw-run-ent! ((buf !u8-vec) (base i64) (stride i64) (re RunEnt)) -> !u8-vec
     (let ((rb (runent-rb re))) (u8-vec-blit-2d buf base stride (runent-pix re) 0 rb rb 10)))
   ;; Blit all collected band interior text runs onto the L2-hot band (buf param 0 PWF, packed bounds, hoisted stride & fg64 cache!).
@@ -524,13 +521,10 @@
       (let* (((bt BandText) (car ts)) (txt (bandtext-txt bt)) (tlen (len txt))
              (xp (bandtext-xp bt)) (y0 (bandtext-y0 bt)) (s1 (bandtext-s1 bt)) (tw (bandtext-tw bt))
              (bx0 (bandtext-bx0 bt)) (bx1 (bandtext-bx1 bt))
-             (cx0 (fxshr cx01 30)) (cx1 (fxand cx01 1073741823))
-             (cy0 (fxshr cy01 30)) (cy1 (fxand cy01 1073741823))
+             (cx0 (fxshr cx01 30)) (cx1 (fxand cx01 1073741823)) (cy0 (fxshr cy01 30)) (cy1 (fxand cy01 1073741823))
              (by0 (fxshr by01 30)) (by1 (fxand by01 1073741823))
-             (cby0 (if (fx= bx0 last-bx0) card-by0 by0)) (rgba (bandtext-rgba bt))
-             (opaque? (fx= (fxand rgba 255) 255))
-             (sc2-int? (and (fx= s1 2) opaque? (fx>= y0 cby0) (fx<= (fx+ y0 10) by1)
-                            (fx>= y0 cy0) (fx<= (fx+ y0 10) cy1)
+             (cby0 (if (fx= bx0 last-bx0) card-by0 by0)) (rgba (bandtext-rgba bt)) (opaque? (fx= (fxand rgba 255) 255))
+             (sc2-int? (and (fx= s1 2) opaque? (fx>= y0 cby0) (fx<= (fx+ y0 10) by1) (fx>= y0 cy0) (fx<= (fx+ y0 10) cy1)
                             (fx>= xp bx0) (fx>= xp cx0) (fx<= (fx- (fx+ xp tw) 2) bx1) (fx<= (fx- (fx+ xp tw) 2) cx1))))
         (cond
           ((or (fx= tlen 0) (fx>= xp cx1) (fx<= (fx+ xp tw) cx0) (fx>= y0 cy1) (fx<= (fx+ y0 (fx* s1 5)) cy0))
@@ -541,16 +535,12 @@
                   (stride (fxshl w 2)) (base (fxshl (fx+ (fx* y0 w) xp) 2))
                   (nf64 (if (fx= rgba last-fg) fg64 (pack-opaque-u64 rgba)))
                   ((b2 !u8-vec)
-                   (if (null rhit)
-                     (draw-sc2-u64-loop! buf base stride (fxshl stride 1) lut nf64 txt 0 tlen 0 0)
+                   (if (null rhit) (draw-sc2-u64-loop! buf base stride (fxshl stride 1) lut nf64 txt 0 tlen 0 0)
                      (let* ((pl (len (runent-txt rhit))) ((b1 !u8-vec) (draw-run-ent! buf base stride rhit)))
-                       (if (fx< pl tlen)
-                         (draw-sc2-u64-loop! b1 (fx+ base (fxshl pl 5)) stride (fxshl stride 1) lut nf64 txt pl tlen 0 0)
-                         b1)))))
+                       (if (fx< pl tlen) (draw-sc2-u64-loop! b1 (fx+ base (fxshl pl 5)) stride (fxshl stride 1) lut nf64 txt pl tlen 0 0) b1)))))
              (draw-band-texts! b2 (cdr ts) w h clip cx01 cy01 by01 lut fill tk tsp1 tsp2 tsp3 bx0 nby0 rgba nf64 runs)))
           (t (let* ((sc-b (fxshl s1 2)) (key (fxor (fxshl rgba 4) s1))
-                    (use-cached? (and opaque? (fx= tk key) (fx= (len tsp1) sc-b)
-                                      (fx= (len tsp2) (fxshl sc-b 1)) (fx= (len tsp3) (fx* sc-b 3))))
+                    (use-cached? (and opaque? (fx= tk key) (fx= (len tsp1) sc-b) (fx= (len tsp2) (fxshl sc-b 1)) (fx= (len tsp3) (fx* sc-b 3))))
                     (sps (cond (use-cached? (vec)) (opaque? (ga/make-text-spans s1 rgba)) (t (vec "" "" ""))))
                     (s1a (if use-cached? tsp1 (at sps 0))) (s2a (if use-cached? tsp2 (at sps 1))) (s3a (if use-cached? tsp3 (at sps 2)))
                     ((b1 !u8-vec) (ga/draw-text-fast-spans-buf! buf w h clip lut txt xp y0 s1 rgba s1a s2a s3a))
