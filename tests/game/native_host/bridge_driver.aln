@@ -1,0 +1,179 @@
+;;; tests/game/native_host/bridge_driver.aln -- Trace driver for ag_native_bridge.c with real threads.
+;;;
+;;; Runs the bridge against bridge_peer.aln: calls before start, every failed start step, random calls
+;;; checked against a model of the former joins and argument checks, and several callers at once. The last
+;;; line is `BRIDGE_OK cases=<n> records=<n> digest=<d>`. Usage: bridge_driver [--dump]
+
+(import nh_trace :as nt)
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-memset "memset" ((p c-ptr) (c i32) (n u64)) -> c-ptr)
+(extern-c c-memcpy "memcpy" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
+(extern-c m-init "pthread_mutex_init" ((m c-ptr) (a c-ptr)) -> i32)
+(extern-c m-destroy "pthread_mutex_destroy" ((m c-ptr)) -> i32)
+(extern-c c-init "pthread_cond_init" ((m c-ptr) (a c-ptr)) -> i32)
+(extern-c c-destroy "pthread_cond_destroy" ((m c-ptr)) -> i32)
+(extern-c t-create "pthread_create" ((th c-ptr) (a c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
+(extern-c peer-init "nhp_alien_lib_init" () -> i32)
+(extern-c peer-race "nh_peer_race" ((n i64) (calls i64)) -> i64)
+(extern-c wait-cmd "ag_host_wait_cmd" ((ctx c-ptr) (out c-ptr)) -> i32)
+(extern-c b-init "ag_bridge_init" ((seed i32) (vw i32) (vh i32)) -> i32)
+(extern-c b-step "ag_bridge_step" ((p c-ptr) (n i32) (dt i32)) -> i32)
+(extern-c b-ovr "ag_bridge_step_ovr" ((p c-ptr) (n i32) (o c-ptr) (m i32) (dt i32)) -> i32)
+(extern-c b-render "ag_bridge_render" ((p c-ptr) (n i32)) -> i32)
+
+;; Context words: the start step that fails, counted from 1, the steps so far, the bridge mutex, and
+;; the first condition variable. Pointers are only compared, because their distances differ by platform.
+(def- w-fail () -> i64 8)
+(def- w-n () -> i64 9)
+(def- w-mutex () -> i64 10)
+(def- w-cond () -> i64 11)
+(def- w-request () -> i64 12)
+
+;; Keep a pointer in a context word.
+(def- keep! ((w i64) (p int)) -> i64 !ffi (progn (ffi-write-ptr (nt/nh-ctx) (fx* 8 w) p) 0))
+
+;; Name a bridge object: 0 the mutex, which is also the context start, 1 the first condition variable, else 2.
+(def- obj-id ((p int)) -> i64 !ffi
+  (cond ((= p (ffi-read-ptr (nt/nh-ctx) (fx* 8 (w-mutex)))) 0)
+        ((= p (ffi-read-ptr (nt/nh-ctx) (fx* 8 (w-cond)))) 1)
+        (t 2)))
+
+;; Count one start step and report whether it fails.
+(def- start-step ((name str)) -> bool (!io !ffi)
+  (let ((fail (fx= (nt/nh-bump! (w-n)) (nt/nh-get (w-fail)))))
+    (nt/nh-rec name (list (nt/nh-flag fail)))
+    fail))
+
+;; Start calls that can fail. They run on the main thread only. The real call follows a planned success.
+(def start-lib () -> i64 (!io !ffi) (if (start-step "lib_init") 1 (peer-init)))
+(def start-mutex ((m int) (a int)) -> i64 (!io !ffi)
+  (progn (keep! (w-mutex) m) (keep! (w-cond) 0) (if (start-step "mutex_init") 11 (m-init m a))))
+(def start-cond ((c int) (a int)) -> i64 (!io !ffi)
+  (progn
+    (let ((first (ffi-read-ptr (nt/nh-ctx) (fx* 8 (w-cond)))))
+      (if (= first 0) (keep! (w-cond) c)
+        (keep! (w-request) (ffi-ptr-add c (- c first)))))
+    (nt/nh-rec "cond_at" (list (obj-id c)))
+    (if (start-step "cond_init") 12 (c-init c a))))
+
+;; Before the worker starts, the request after the two condition variables is empty.
+;; A stopped wait must return zero without copying a command.
+(def- stopped-wait-ok ((ctx int)) -> bool (!io !ffi)
+  (let ((req (ffi-read-ptr (nt/nh-ctx) (fx* 8 (w-request))))
+        (out (ffi-ptr-add (nt/nh-ctx) 16384)))
+    (c-memset out 165 16)
+    (ffi-write-i32 req 8 1)
+    (let ((rc (wait-cmd ctx out)))
+      (ffi-write-i32 req 8 0)
+      (or (and (fx= rc 0) (fx= (ffi-read-u32 out 0) 2779096485) (fx= (ffi-read-u32 out 4) 2779096485)
+               (fx= (ffi-read-u32 out 8) 2779096485) (fx= (ffi-read-u32 out 12) 2779096485))
+          (progn (print (cat "MISMATCH stopped wait: " (str rc))) nil)))))
+
+(def start-thread ((th int) (a int) (fn int) (arg int)) -> i64 (!io !ffi)
+  (progn
+    (nt/nh-rec "thread_arg" (list (obj-id arg)))
+    (if (or (start-step "thread") (not (stopped-wait-ok arg))) 13 (t-create th a fn arg))))
+
+;; Cleanup calls after a failed start.
+(def stop-mutex ((m int)) -> i64 (!io !ffi) (progn (nt/nh-rec "mutex_destroy" (list (obj-id m))) (m-destroy m)))
+(def stop-cond ((c int)) -> i64 (!io !ffi) (progn (nt/nh-rec "cond_destroy" (list (obj-id c))) (c-destroy c)))
+
+(export-c "nh_lib_init" start-lib () -> i32)
+(export-c "nh_mutex_init" start-mutex ((m c-ptr) (a c-ptr)) -> i32)
+(export-c "nh_cond_init" start-cond ((c c-ptr) (a c-ptr)) -> i32)
+(export-c "nh_thread_create" start-thread ((th c-ptr) (a c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
+(export-c "nh_mutex_destroy" stop-mutex ((m c-ptr)) -> i32)
+(export-c "nh_cond_destroy" stop-cond ((c c-ptr)) -> i32)
+
+;; Fold one 32-bit word into a checksum, as bridge_peer.aln does.
+(def- word ((acc i64) (v i64)) -> i64 (fxmod (fx+ (fx* acc 65599) (fxand v 4294967295)) 2147483647))
+
+;; The reply that the peer must give to these command fields.
+(def- reply ((op i64) (a0 i64) (a1 i64) (a2 i64) (in int) (n i64) (cap i64)) -> i64 !ffi
+  (word (word (word (word (word (if (fx> n 0) (nt/nh-sum in n) 1) op) a0) a1) a2) cap))
+
+;; Working memory: the input frame, the override, their join and a render buffer.
+(def- buf ((o i64)) -> int !ffi (ffi-ptr-add (nt/nh-ctx) o))
+(def- in-p () -> int !ffi (buf 4096))
+(def- ovr-p () -> int !ffi (buf 8192))
+(def- join-p () -> int !ffi (buf 12288))
+(def- out-p () -> int !ffi (buf 16384))
+
+;; Print one mismatch and return false.
+(def- miss ((what str) (vals (list i64))) -> bool !io
+  (progn (print (cat "MISMATCH " what " " (str vals))) nil))
+
+;; Calls before the start: bad arguments are still -2, and good ones are -3.
+(def- before () -> bool (!io !ffi)
+  (let ((got (list (b-step (in-p) 64 1) (b-step (in-p) 129 1) (b-step 0 0 1) (b-step 0 1 1) (b-ovr (in-p) 64 (ovr-p) 528 1)
+                   (b-ovr 0 64 (ovr-p) 528 1) (b-render (out-p) 16) (b-render 0 16) (b-render 0 0))))
+    (nt/nh-rec "before" got)
+    (or (equal got (list -3 -2 -3 -2 -3 -2 -3 -2 -3)) (miss "before start" got))))
+
+;; Fail each start step in turn. Every one must return -1 and leave the bridge stopped.
+(def- starts ((k i64)) -> bool (!io !ffi)
+  (progn
+    (nt/nh-set! (w-n) 0) (nt/nh-set! (w-fail) k)
+    (let ((rc (b-init 5 360 640)) (after (b-step (in-p) 64 1)))
+      (nt/nh-rec "start" (list k rc after))
+      (cond ((or (not (fx= rc -1)) (not (fx= after -3))) (miss "failed start" (list k rc after)))
+            ((fx= k 5) t)
+            (t (starts (fx+ k 1)))))))
+
+;; Fill n bytes from a seed.
+(def- fill! ((p int) (i i64) (n i64) (seed i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-u8 p i (fxand (fxshr seed 13) 255)) (fill! p (fx+ i 1) n (nt/nh-rnd seed)))))
+
+;; Model of the former ag_bridge_step.
+(def- want-step ((p int) (n i64) (dt i64)) -> i64 !ffi
+  (if (or (fx< n 0) (fx> n 128) (and (fx> n 0) (= p 0))) -2 (reply 2 dt 0 0 p n 0)))
+
+;; Model of the former ag_bridge_step_ovr.
+(def- want-ovr ((p int) (n i64) (o int) (m i64) (dt i64)) -> i64 !ffi
+  (cond ((or (= p 0) (fx< n 64) (fx> n 128)) -2)
+        ((or (= o 0) (fx<= m 0) (fx> m 2320)) (want-step p n dt))
+        (t (progn (c-memcpy (join-p) p n) (c-memcpy (ffi-ptr-add (join-p) n) o m) (reply 2 dt m 0 (join-p) (fx+ n m) 0)))))
+
+;; One render: the reply also lands in the caller's buffer when it has room, and nothing follows it.
+(def- render-ok ((p int) (n i64)) -> bool (!io !ffi)
+  (progn
+    (c-memset (out-p) 165 16)
+    (let* ((bad (or (fx< n 0) (and (fx> n 0) (= p 0)))) (want (if bad -2 (reply 3 0 0 0 0 0 n))) (rc (b-render p n))
+           (wrote (and (not bad) (not (= p 0)) (fx>= n 4))))
+      (nt/nh-rec "render" (list n rc))
+      (if (and (fx= rc want) (fx= (ffi-read-i32 (out-p) 0) (if wrote rc -1515870811)) (fx= (ffi-read-i32 (out-p) 4) -1515870811)) t
+        (miss "render" (list n rc want))))))
+
+;; Random calls of all four entry points against the model.
+(def- calls ((i i64) (seed i64)) -> bool (!io !ffi)
+  (if (fx= i 0) t
+    (let* ((s2 (nt/nh-rnd seed)) (s3 (nt/nh-rnd s2)) (kind (fxand (fxshr s3 9) 3))
+           (n (nt/nh-pick seed (list 64 64 100 128 129 63 0 -1 1 -2147483648))) (m (nt/nh-pick s2 (list 528 528 16 1 2320 2321 0 -9 2319)))
+           (dt (nt/nh-pick s3 (list 16667 0 -1 2147483647 -2147483648)))
+           (p (if (fx= (fxand (fxshr s2 5) 15) 0) 0 (in-p))) (o (if (fx= (fxand (fxshr s2 11) 7) 0) 0 (ovr-p))))
+      (fill! (in-p) 0 128 s2)
+      (fill! (ovr-p) 0 (if (fx> m 0) m 0) s3)
+      (let* ((want (cond ((fx= kind 0) (reply 1 seed n m 0 0 0)) ((fx= kind 1) (want-step p n dt)) (t (want-ovr p n o m dt))))
+             (rc (cond ((fx= kind 0) (b-init (if (fx>= seed 2147483648) (fx- seed 4294967296) seed) n m))
+                       ((fx= kind 1) (b-step p n dt)) (t (b-ovr p n o m dt)))))
+        (nt/nh-rec "call" (list kind n m dt rc))
+        (cond ((not (fx= rc want)) (miss "call" (list kind n m dt rc want)))
+              ((not (render-ok (if (fx= (fxand (fxshr s3 14) 7) 0) 0 (out-p)) (nt/nh-pick s2 (list 16 4 3 0 -1 2147483647)))) nil)
+              (t (calls (fx- i 1) s3)))))))
+
+;; Run every family, then print the digest.
+(def main () -> i64 (!io !ffi)
+  (progn
+    (nt/nh-open (not (null (member "--dump" (sys-argv)))))
+    (if (not (and (before) (starts 1))) 1
+      (progn
+        (nt/nh-set! (w-n) 0) (nt/nh-set! (w-fail) 0)
+        (let ((rc (b-init 7 360 640)))
+          (nt/nh-rec "started" (list rc))
+          (cond ((not (fx= rc (reply 1 7 360 640 0 0 0))) (progn (miss "start" (list rc)) 1))
+                ((not (calls 3000 2718)) 1)
+                (t (let ((bad (peer-race 4 2500)))
+                     (if (fx= bad 0)
+                       (progn (print (cat "BRIDGE_OK cases=16016 " (nt/nh-digest))) 0)
+                       (progn (miss "concurrent callers" (list bad)) 1))))))))))

@@ -1,0 +1,264 @@
+;;; tests/game/native_host/leaf_driver.aln -- Differential driver for the Typed Alien-S leaves behind the
+;;; Android and iOS game hosts. Each leaf runs beside a model of the C decision it replaced, over every
+;;; boundary value and a random stream. Prints `LEAF_OK cases=<n>`, or `MISMATCH <leaf> <case>` and exits 1.
+
+(import nh_trace :as nt)
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-memset "memset" ((p c-ptr) (c i32) (n u64)) -> c-ptr)
+(extern-c size-ok "ag_jni_size_ok" ((kind i64) (n i64)) -> i64)
+(extern-c frame-ok "ag_jni_frame_ok" ((out c-ptr) (cap i64) (n i64)) -> i64)
+(extern-c validate-hdr "ag_agdl_validate_hdr" ((dl c-ptr) (n i64) (meta c-ptr) (m i64)) -> i64)
+(extern-c render-ready "ag_agdl_render_ready" ((dl c-ptr) (n i64) (cap i64)) -> i64)
+(extern-c scan-sfx "ag_agdl_scan_sfx" ((dl c-ptr) (n i64)) -> i64)
+(extern-c draw-plan "ag_gles3_draw_plan" ((st c-ptr) (n i64) (vw i64) (vh i64) (out c-ptr) (m i64)) -> i64)
+(extern-c buf-ok "ag_bridge_buf_ok" ((p c-ptr) (n i64) (max i64)) -> i64)
+(extern-c pack-ovr "ag_bridge_pack_ovr" ((in c-ptr) (n i64) (ovr c-ptr) (m i64) (out c-ptr) (cap i64)) -> i64)
+(extern-c publish "ag_bridge_publish" ((req c-ptr) (n i64) (op i64) (a0 i64) (a1 i64) (a2 i64)
+                                       (ip c-ptr) (il i64) (op2 c-ptr) (oc i64)) -> i64)
+(extern-c take "ag_bridge_take" ((req c-ptr) (n i64) (out c-ptr) (m i64)) -> i64)
+
+;; Working memory: +0 input, +4096 second input, +8192 output, +16384 scratch, +20480 second scratch.
+(def- at-off ((m int) (o i64)) -> int !ffi (ffi-ptr-add m o))
+
+;; Print one mismatch and return false.
+(def- miss ((leaf str) (vals (list i64))) -> bool !io
+  (progn (print (cat "MISMATCH " leaf " " (str vals))) nil))
+
+;; Interesting lengths around every limit of the three hosts.
+(def- edges () -> (list i64)
+  (list -2147483648 -7 -6 -1 0 1 2 15 16 17 39 40 41 44 63 64 65 127 128 129 2319 2320 2321 8191 8192 8193
+        16383 16384 16385 524284 524287 524288 524289 524292 2147483647))
+
+;; The former C length tests, by kind.
+(def- ref-size ((kind i64) (n i64)) -> i64
+  (cond ((fx= kind 0) (if (or (fx< n 40) (fx> n 524288)) 0 1))
+        ((fx= kind 1) (if (or (fx< n 64) (fx> n 128)) 0 1))
+        ((fx= kind 2) (if (or (fx< n 16) (fx> n 2320)) 0 1))
+        (t (if (or (fx< n 64) (fx> n 16384)) 0 1))))
+
+;; Check one length against all four kinds.
+(def- size-all ((kind i64) (n i64)) -> bool (!io !ffi)
+  (cond ((fx= kind 4) t)
+        ((fx= (size-ok kind n) (ref-size kind n)) (size-all (fx+ kind 1) n))
+        (t (miss "size" (list kind n)))))
+
+;; Check every edge length, then i random ones.
+(def- check-sizes ((es (list i64)) (i i64) (seed i64)) -> bool (!io !ffi)
+  (cond ((not (null es)) (and (size-all 0 (car es)) (check-sizes (cdr es) i seed)))
+        ((fx= i 0) t)
+        (t (and (size-all 0 (fx- (fxand seed 1048575) 1000)) (check-sizes nil (fx- i 1) (nt/nh-rnd seed))))))
+
+;; Write the four header words that decide acceptance, each wrong in some cases.
+(def- frame-hdr! ((m int) (seed i64) (n i64)) -> i64 !ffi
+  (progn
+    (nt/nh-w32! m 0 (if (fx= (fxmod (fxshr seed 3) 11) 0) 1279543104 1279543105))
+    (nt/nh-w32! m 4 (cond ((fx= (fxmod (fxshr seed 5) 13) 0) 2) ((fx= (fxmod (fxshr seed 5) 13) 1) 65537) (t 1)))
+    (nt/nh-w32! m 8 5)
+    (nt/nh-w32! m 12 (nt/nh-pick (fxshr seed 4) (list n n n (fx- n 4) (fx+ n 4) 40)))
+    (nt/nh-w32! m 16 360)
+    (nt/nh-w32! m 20 640)
+    0))
+
+;; Header validation result for an n-byte list, worked out from the header words alone.
+(def- ref-hdr ((m int) (n i64)) -> i64 !ffi
+  (let ((total (ffi-read-u32 m 12)))
+    (cond ((or (fx< n 40) (fx> n 524288)) -1)
+          ((not (and (fx= (ffi-read-u32 m 0) 1279543105) (fx= (ffi-read-u32 m 4) 1))) -2)
+          ((or (fx< total 40) (fx> total n) (not (fx= (fxmod total 4) 0))) -3)
+          (t 0))))
+
+;; Compare header validation and both rendered-frame checks with the header words of one frame. A frame
+;; is ready when it fits the capacity, its header is valid and its declared total is its length.
+(def- check-frames ((m int) (i i64) (seed i64)) -> bool (!io !ffi)
+  (if (fx= i 0)
+    t
+    (let* ((cap (nt/nh-pick seed (list 40 44 64 4096 8192 8192 16384)))
+           (n (if (fx= (fxand seed 1) 0) (nt/nh-pick (fxshr seed 9) (edges)) (fx* 4 (fxand (fxshr seed 11) 2047))))
+           (_ (frame-hdr! m seed n))
+           (hdr (ref-hdr m n))
+           (want (if (and (fx<= n cap) (fx= hdr 0) (fx= (ffi-read-u32 m 12) n)) 1 0)))
+      (if (and (fx= (validate-hdr m n (at-off m 16384) 16) hdr) (fx= (frame-ok m cap n) want) (fx= (render-ready m n cap) want))
+        (check-frames m (fx- i 1) (nt/nh-rnd seed))
+        (miss "frame" (list cap n hdr want))))))
+
+;; A list that declares one to four bytes more than it holds is an error, and is valid once those bytes are
+;; there. The scanner must refuse four missing bytes too. A frame is ready in a buffer larger than the frame.
+(def- check-list-edges ((m int)) -> bool (!io !ffi)
+  (nt/nh-w32! m 0 1279543105)
+  (nt/nh-w32! m 4 1)
+  (nt/nh-w32! m 8 1)
+  (nt/nh-w32! m 12 44)
+  (let* ((meta (at-off m 16384))
+         (past-end (validate-hdr m 40 meta 16))
+         (short3 (validate-hdr m 41 meta 16))
+         (short2 (validate-hdr m 42 meta 16))
+         (short1 (validate-hdr m 43 meta 16))
+         (scanned (if (fx= past-end -3) (scan-sfx m 40) past-end))
+         (whole (validate-hdr m 44 meta 16)))
+    (nt/nh-w32! m 12 40)
+    (let ((roomy (render-ready m 40 44)) (roomiest (render-ready m 40 524288)))
+      (or (and (fx= past-end -3) (fx= short3 -3) (fx= short2 -3) (fx= short1 -3)
+               (fx= scanned -3) (fx= whole 0) (fx= roomy 1) (fx= roomiest 1))
+          (miss "list edges" (list past-end short3 short2 short1 scanned whole roomy roomiest))))))
+
+;; Check both sides of the size limit, a null slice, and an otherwise valid frame with flags set.
+(def- check-frame-edges ((m int)) -> bool (!io !ffi)
+  (nt/nh-w32! m 0 1279543105)
+  (nt/nh-w32! m 4 1)
+  (nt/nh-w32! m 12 524288)
+  (let ((at-limit (frame-ok m 524292 524288)))
+    (nt/nh-w32! m 12 524292)
+    (let ((over-limit (frame-ok m 524292 524292))
+          (null-frame (frame-ok 0 40 40)))
+      (nt/nh-w32! m 4 65537)
+      (nt/nh-w32! m 12 40)
+      (let ((with-flags (frame-ok m 40 40)))
+        (or (and (fx= at-limit 1) (fx= over-limit 0) (fx= null-frame 0) (fx= with-flags 0))
+            (miss "frame edges" (list at-limit over-limit null-frame with-flags)))))))
+
+(def- check-unknown-sizes () -> bool (!io !ffi)
+  (let ((below (size-ok -1 64)) (above (size-ok 4 64)))
+    (or (and (fx= below 0) (fx= above 0)) (miss "unknown size kinds" (list below above)))))
+
+;; Compare one planned pass with the former draw block of stream slot.
+(def- pass-ok ((m int) (off i64) (slot i64) (cnt i64)) -> bool !ffi
+  (let ((p (at-off m (fx+ 8192 off))))
+    (and (fx= (ffi-read-i64-fx p 0) (fx* cnt 28)) (fx= (ffi-read-i64-fx p 8) (fx* slot 1376256))
+         (fx= (ffi-read-u32 p 16) cnt) (fx= (ffi-read-u32 p 20) (if (fx= slot 0) (ffi-read-u32 m 20) 0))
+         (fx= (ffi-read-u32 p 24) (nth slot (list 0 771 1))) (fx= (ffi-read-u32 p 28) 0))))
+
+;; Walk the three streams in draw order. Returns the pass count, or -1 at the first wrong pass.
+(def- passes ((m int) (slot i64) (n i64)) -> i64 !ffi
+  (if (fx= slot 3) n
+    (let ((cnt (ffi-read-u32 m (fx+ 36 (fx* slot 4)))))
+      (cond ((fx= cnt 0) (passes m (fx+ slot 1) n))
+            ((pass-ok m (fx* n 32) slot cnt) (passes m (fx+ slot 1) (fx+ n 1)))
+            (t -1)))))
+
+;; A state or output buffer that is null or too short is an error, and nothing is written.
+(def- check-plan-room ((m int)) -> bool (!io !ffi)
+  (nt/nh-w32! m 36 3)
+  (nt/nh-w32! m 40 3)
+  (nt/nh-w32! m 44 3)
+  (let ((out (at-off m 8192)))
+    (c-memset out 165 96)
+    (let ((no-state (draw-plan m 0 1 1 out 96)) (short-state (draw-plan m 51 1 1 out 96))
+          (no-out (draw-plan m 52 1 1 out 0)) (short-out (draw-plan m 52 1 1 out 95))
+          (null-state (draw-plan 0 52 1 1 out 96)) (null-out (draw-plan m 52 1 1 0 96)))
+      (or (and (fx= no-state -1) (fx= short-state -1) (fx= no-out -1) (fx= short-out -1)
+               (fx= null-state -1) (fx= null-out -1) (fx= (fill-end out 0 96) 96))
+          (miss "plan room" (list no-state short-state no-out short-out null-state null-out))))))
+
+;; Check the plan for random counts and viewports. Bytes past the last pass must stay untouched.
+(def- check-plans ((m int) (i i64) (seed i64)) -> bool (!io !ffi)
+  (if (fx= i 0) t
+    (let* ((counts (list 0 0 3 1 6 49152 49153 2147483648 4294967295 (fxand seed 65535)))
+           (dims (list 1 0 -1 360 640 2147483647 -2147483648))
+           (vw (nt/nh-pick (fxshr seed 3) dims)) (vh (nt/nh-pick (fxshr seed 6) dims))
+           (out (at-off m 8192)))
+      (c-memset out 165 128)
+      (nt/nh-w32! m 20 (nt/nh-pick seed (list 0 1065353216 2143289345 seed)))
+      (nt/nh-w32! m 36 (nt/nh-pick (fxshr seed 1) counts))
+      (nt/nh-w32! m 40 (nt/nh-pick (fxshr seed 5) counts))
+      (nt/nh-w32! m 44 (nt/nh-pick (fxshr seed 9) counts))
+      (let* ((got (draw-plan m 52 vw vh out 96))
+             (want (cond ((or (fx<= vw 0) (fx<= vh 0)) -1)
+                         ((or (fx> (ffi-read-u32 m 36) 49152) (fx> (ffi-read-u32 m 40) 49152)
+                              (fx> (ffi-read-u32 m 44) 49152)) 0)
+                         (t (passes m 0 0))))
+             (used (if (fx> got 0) (fx* got 32) 0)))
+        (if (and (fx= got want) (fx= (fill-end out used 128) 128))
+          (check-plans m (fx- i 1) (nt/nh-rnd seed))
+          (miss "plan" (list vw vh got want)))))))
+
+;; First offset from i whose byte is not the 0xA5 fill, or n.
+(def- fill-end ((p int) (i i64) (n i64)) -> i64 !ffi
+  (if (or (fx>= i n) (not (fx= (ffi-read-u8 p i) 165))) i (fill-end p (fx+ i 1) n)))
+
+;; Check buffer lengths against both limits, with and without a pointer.
+(def- check-bufs ((m int) (es (list i64)) (i i64) (seed i64)) -> bool (!io !ffi)
+  (let* ((n (if (null es) (fx- (fxand seed 511) 128) (car es)))
+         (ref (lambda ((p int) (max i64)) -> i64 (if (or (fx< n 0) (fx> n max) (and (fx> n 0) (= p 0))) -2 0)))
+         (ok (and (fx= (buf-ok m n 128) (ref m 128)) (fx= (buf-ok 0 n 128) (ref 0 128))
+                  (fx= (buf-ok m n 2147483647) (ref m 2147483647)) (fx= (buf-ok 0 n 2147483647) (ref 0 2147483647)))))
+    (cond ((not ok) (miss "buffer" (list n)))
+          ((not (null es)) (check-bufs m (cdr es) i seed))
+          ((fx= i 0) t)
+          (t (check-bufs m nil (fx- i 1) (nt/nh-rnd seed))))))
+
+;; Fill n bytes from a seed, so a shifted or short copy shows.
+(def- fill! ((p int) (i i64) (n i64) (seed i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-u8 p i (fxand (fxshr seed 13) 255)) (fill! p (fx+ i 1) n (nt/nh-rnd seed)))))
+
+;; Compare the joined frame byte for byte.
+(def- joined ((m int) (i i64) (n i64) (total i64)) -> bool !ffi
+  (or (fx>= i total)
+      (and (fx= (ffi-read-u8 m (fx+ 8192 i)) (if (fx< i n) (ffi-read-u8 m i) (ffi-read-u8 m (fx+ 4096 (fx- i n)))))
+           (joined m (fx+ i 1) n total))))
+
+;; Compare the override join with the former test order: bad input, unusable override, then the copy.
+(def- check-packs ((m int) (i i64) (seed i64)) -> bool (!io !ffi)
+  (if (fx= i 0) t
+    (let* ((n (nt/nh-pick seed (list 64 64 64 128 100 63 129 0 -1 65 127 -2147483648)))
+           (o (nt/nh-pick (fxshr seed 6) (list 528 528 16 1 2320 2319 2321 0 -5 2147483647 77 3)))
+           (in (if (fx= (fxmod (fxshr seed 3) 9) 0) 0 m))
+           (ovr (if (fx= (fxmod (fxshr seed 5) 9) 0) 0 (at-off m 4096)))
+           (out (at-off m 8192))
+           (want (cond ((or (= in 0) (fx< n 64) (fx> n 128)) -2)
+                       ((or (= ovr 0) (fx<= o 0) (fx> o 2320)) 0)
+                       (t (fx+ n o)))))
+      (fill! m 0 128 seed)
+      (if (fx> want 0) (fill! (at-off m 4096) 0 o (nt/nh-rnd seed)) 0)
+      (c-memset out 165 2456)
+      (if (and (fx= (pack-ovr in n ovr o out 2448) want)
+               (joined m 0 n want)
+               (fx= (fill-end out (if (fx> want 0) want 0) 2456) 2456))
+        (check-packs m (fx- i 1) (nt/nh-rnd seed))
+        (miss "pack" (list n o want))))))
+
+;; Compare one take with the former wait condition: a request wins, then a stop, else wait.
+(def- take-ok ((m int) (seed i64)) -> bool !ffi
+  (let* ((req (at-off m 16384)) (hdr (at-off m 20480))
+         (has (ffi-read-u32 req 0)) (stop (ffi-read-u32 req 8))
+         (want (cond ((not (fx= has 0)) 1) ((not (fx= stop 0)) 0) (t -1)))
+         (_ (c-memset hdr 165 24))
+         (got (take req 56 hdr 16)))
+    (and (fx= got want)
+         (fx= (ffi-read-u32 req 0) 0)
+         (fx= (fill-end hdr (if (fx= want 1) 16 0) 24) 24)
+         (or (not (fx= want 1))
+             (and (fx= (ffi-read-u32 hdr 0) (ffi-read-u32 req 16)) (fx= (ffi-read-u32 hdr 4) (ffi-read-u32 req 20))
+                  (fx= (ffi-read-u32 hdr 8) (ffi-read-u32 req 24)) (fx= (ffi-read-u32 hdr 12) (ffi-read-u32 req 28)))))))
+
+;; Publish random commands over a dirty record and check every field, then take them.
+(def- check-requests ((m int) (i i64) (seed i64)) -> bool (!io !ffi)
+  (if (fx= i 0) t
+    (let* ((req (at-off m 16384)) (s2 (nt/nh-rnd seed)) (s3 (nt/nh-rnd s2))
+           (il (nt/nh-pick seed (list 0 64 2448 -1 2147483647 -2147483648)))
+           (oc (nt/nh-pick s2 (list 0 65536 -1 2147483647 -2147483648)))
+           (ip (if (fx= (fxand (fxshr seed 9) 3) 0) 0 m)) (op (if (fx= (fxand (fxshr s2 9) 3) 0) 0 (at-off m 8192)))
+           (stop (fxand (fxshr s3 8) 1))
+           (_ (c-memset req 90 72))
+           (_ (nt/nh-w32! req 8 stop))
+           (skip (fx= (fxand (fxshr s3 5) 3) 0))
+           (rc (if skip (progn (nt/nh-w32! req 0 0) 0)
+                 (publish req 56 (fxand seed 7) s2 s3 (fx- 0 1) ip il op oc)))
+           (ok (or skip
+                   (and (fx= rc 0) (fx= (ffi-read-u32 req 0) 1) (fx= (ffi-read-u32 req 4) 0) (fx= (ffi-read-u32 req 8) stop)
+                        (fx= (ffi-read-u32 req 12) 1515870810) (fx= (ffi-read-u32 req 16) (fxand seed 7))
+                        (fx= (ffi-read-u32 req 20) s2) (fx= (ffi-read-u32 req 24) s3) (fx= (ffi-read-u32 req 28) 4294967295)
+                        (= (ffi-read-ptr req 32) ip) (= (ffi-read-ptr req 40) op)
+                        (fx= (ffi-read-i32 req 48) il) (fx= (ffi-read-i32 req 52) oc)
+                        (fx= (ffi-read-u32 req 56) 1515870810)))))
+      (if (and ok (take-ok m seed) (take-ok m seed)) (check-requests m (fx- i 1) s3) (miss "request" (list i il oc stop))))))
+
+;; Run every family, then print the case count.
+(def main () -> i64 (!io !ffi)
+  (let ((m (c-calloc 1 524292)))
+    (if (and (not (= m 0))
+             (check-unknown-sizes) (check-sizes (edges) 3000 77) (check-frame-edges m) (check-list-edges m)
+             (check-frames m 3986 1234) (check-plan-room m) (check-plans m 3000 99)
+             (check-bufs m (edges) 1000 5) (check-packs m 3000 4242) (check-requests m 2000 31337))
+      (progn (print "LEAF_OK cases=28286") 0)
+      1)))

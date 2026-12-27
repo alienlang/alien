@@ -176,27 +176,42 @@
     (return (call-leaf ag_q32_to_f32 (/ (+ (shl u0 32) 127) 255)))))
 
 ;; Return the declared byte length, or the shared validation error.
-(def- ag_agdl_checked_total ((dl (slice u8))) -> i64
-  (let ((n i64 (len dl)))
-    (if (or (< n 40) (> n 524288)) (return -1))
-    (if (or (!= (field-get AgdlHdr magic dl 0) 1279543105)
-            (!= (field-get AgdlHdr ver_flags dl 0) 1))
-      (return -2))
-    (let ((total i64 (field-get AgdlHdr total dl 0)))
-      (if (or (< total 40) (> total n) (!= (bit-and total 3) 0))
-        (return -3))
-      (return total))))
+(def- ag_agdl_checked_total ((dl (slice u8)) (n i64)) -> i64
+  (if (or (< n 40) (> n 524288)) (return -1))
+  (if (or (!= (field-get AgdlHdr magic dl 0) 1279543105)
+          (!= (field-get AgdlHdr ver_flags dl 0) 1))
+    (return -2))
+  (let ((total i64 (field-get AgdlHdr total dl 0)))
+    (if (or (< total 40) (> total n) (!= (bit-and total 3) 0))
+      (return -3))
+    (return total)))
+
+;; Return 1 when a JNI length fits its use, else 0. Kinds: 0 display list [40, 524288] bytes,
+;; 1 input frame [64, 128], 2 override frame [16, 2320], 3 PCM burst [64, 16384] samples.
+;; Unknown kinds return 0.
+(def ag_jni_size_ok ((kind i64) (n i64)) -> i64
+  (if (or (< kind 0) (> kind 3)) (return 0))
+  (let ((lo i64 64) (hi i64 16384))
+    (if (= kind 0) (progn (set! lo 40) (set! hi 524288)))
+    (if (= kind 1) (set! hi 128))
+    (if (= kind 2) (progn (set! lo 16) (set! hi 2320)))
+    (return (if (and (>= n lo) (<= n hi)) 1 0))))
 
 ;; A rendered frame must fit the backing buffer and account for every returned byte.
+(def ag_jni_frame_ok ((out (slice u8)) (n i64)) -> i64
+  (if (or (slice-null? out) (> n (len out))) (return 0))
+  (let ((total i64 (call-leaf ag_agdl_checked_total out n)))
+    (return (if (and (>= total 0) (= total n)) 1 0))))
+
+;; Same frame check for callers that pass the frame length before capacity.
 (def ag_agdl_render_ready ((dl (slice u8)) (cap i64)) -> i64
   (if (> (len dl) cap) (return 0))
-  (let ((total i64 (call-leaf ag_agdl_checked_total dl)))
-    (return (if (and (>= total 0) (= total (len dl))) 1 0))))
+  (return (call-leaf ag_jni_frame_ok dl (len dl))))
 
 ;; Validate the v1 header and write clamped command count, size and viewport to out_meta.
 (def ag_agdl_validate_hdr ((dl (slice u8)) (out_meta (slice u8 mut))) -> i64
   (if (or (< (len out_meta) 16) (< (len dl) 40)) (return -1))
-  (let ((total i64 (call-leaf ag_agdl_checked_total dl)))
+  (let ((total i64 (call-leaf ag_agdl_checked_total dl (len dl))))
     (if (< total 0) (return total))
     (let* ((span i64 (load-u64 dl 8))
            (cc i64 (bit-and span 4294967295))
@@ -222,7 +237,7 @@
 
 ;; Validate an AGDL v1 stream and return its last nonzero op=10 SFX ID.
 (def ag_agdl_scan_sfx ((dl (slice u8))) -> i64
-  (let ((total i64 (call-leaf ag_agdl_checked_total dl)))
+  (let ((total i64 (call-leaf ag_agdl_checked_total dl (len dl))))
     (if (< total 0) (return total))
     (let* ((cc0 i64 (field-get AgdlHdr cmd_count dl 0))
            (cc i64 (if (> cc0 4096) 4096 cc0))

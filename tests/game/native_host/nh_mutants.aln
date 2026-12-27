@@ -1,0 +1,92 @@
+;;; tests/game/native_host/nh_mutants.aln -- Planted faults for native_host_test.aln.
+;;;
+;;; Each one changes a unique piece of a shipped leaf or C file and names the driver that must notice.
+
+(module nh_mutants
+  (export mutants Mutant make-Mutant Mutant-name Mutant-drv Mutant-file Mutant-old Mutant-new)
+
+  ;; A fault: name, driver, file, original text and replacement.
+  (defstruct Mutant (name str) (drv str) (file str) (old str) (new str))
+
+  ;; Fault in the length and frame checks.
+  (def- agdl ((name str) (old str) (new str)) -> Mutant (make-Mutant name "leaf" "ext/game/native/ag_agdl_s.aln" old new))
+  ;; Fault in the draw planner.
+  (def- plan ((name str) (old str) (new str)) -> Mutant (make-Mutant name "leaf" "ext/game/native/ag_gles3_draw_s.aln" old new))
+  ;; Fault in the bridge request leaves.
+  (def- req ((name str) (old str) (new str)) -> Mutant (make-Mutant name "leaf" "ext/game/native/ag_bridge_s.aln" old new))
+  ;; Fault in the JNI bridge C.
+  (def- jni ((name str) (old str) (new str)) -> Mutant (make-Mutant name "android" "ext/game/android/jni/alien_game_jni.c" old new))
+  ;; Fault in the GLES3 renderer C.
+  (def- gles ((name str) (old str) (new str)) -> Mutant
+    (make-Mutant name "android" "ext/game/android/jni/alien_game_gles3.c" old new))
+  ;; Fault in the serve-loop bridge C.
+  (def- host ((name str) (old str) (new str)) -> Mutant (make-Mutant name "bridge" "ext/game/ios/DemoApp/ag_native_bridge.c" old new))
+
+  ;; Faults in the Typed Alien-S leaves.
+  (def- leaf-mutants () -> (list Mutant)
+    (list
+      (agdl "leaf list minimum" "(set! lo 40)" "(set! lo 39)")
+      (agdl "leaf list maximum" "(set! hi 524288)" "(set! hi 524284)")
+      (agdl "leaf input maximum" "(set! hi 128)" "(set! hi 129)")
+      (agdl "leaf override minimum" "(set! lo 16)" "(set! lo 17)")
+      (agdl "leaf PCM maximum" "(hi i64 16384)" "(hi i64 16383)")
+      (agdl "leaf unknown kind" "  (if (or (< kind 0) (> kind 3)) (return 0))\n" "")
+      (agdl "leaf frame total" "(= total n)" "(<= total n)")
+      (agdl "leaf list total past the end" "(> total n)" "(> total (+ n 1))")
+      (agdl "leaf frame flags" "(!= (field-get AgdlHdr ver_flags dl 0) 1)"
+            "(!= (bit-and (field-get AgdlHdr ver_flags dl 0) 65535) 1)")
+      (agdl "leaf frame capacity" "(> n (len out))" "(> n (+ (len out) 4))")
+      (agdl "leaf frame maximum" "(> n 524288)" "(> n 524292)")
+      (agdl "leaf null frame" "(or (slice-null? out) (> n (len out)))" "(> n (len out))")
+      (plan "plan stream offset" "(* slot 1376256)" "(* slot 1376228)")
+      (plan "plan vertex size" "(* cnt 28)" "(* cnt 24)")
+      (plan "plan light on every pass" "(if (= slot 0) (load-u32 st 20) 0)" "(load-u32 st 20)")
+      (plan "plan alpha blend factor" "((= slot 1) 771)" "((= slot 1) 1)")
+      (plan "plan empty height" "(<= vh 0)" "(< vh 0)")
+      (plan "plan additive maximum" "(> (load-u32 st 44) 49152)" "(> (load-u32 st 44) 49153)")
+      (req "buffer limit" "(> n max)" "(>= n max)")
+      (req "buffer null check" "(and (> n 0) (slice-null? buf))" "(and (> n 1) (slice-null? buf))")
+      (req "override limit" "(> m 2320)" "(> m 2319)")
+      (req "short override copy" "(slice-memcpy! out n ovr 0 m)" "(slice-memcpy! out n ovr 0 (- m 1))")
+      (req "stale reply kept" "(field-put! ag_bridge_req has_rep req 0 0)" "(field-put! ag_bridge_req has_rep req 0 1)")
+      (req "swapped arguments" "(field-put! ag_bridge_req a1 req 0 (bit-and a1 4294967295))"
+           "(field-put! ag_bridge_req a1 req 0 (bit-and a2 4294967295))")
+      (req "request not cleared" "(field-put! ag_bridge_req has_req req 0 0)" "(field-put! ag_bridge_req has_req req 0 1)")
+      (req "stop ignored" "(if (!= (field-get ag_bridge_req stop req 0) 0) 0 -1)" "-1")))
+
+  ;; Faults in the two Android C files.
+  (def- android-mutants () -> (list Mutant)
+    (list
+      (jni "jni input kind" "ag_jni_size_ok(AG_JNI_AGIN, inLen)" "ag_jni_size_ok(AG_JNI_AGOV, inLen)")
+      (jni "jni PCM kind" "ag_jni_size_ok(AG_JNI_PCM, n)" "ag_jni_size_ok(AG_JNI_AGDL, n)")
+      (jni "jni negative override length" "} else ovrLen = 0;" "}")
+      (jni "jni retry capacity" "        n = ag_render(out, cap);" "        n = ag_render(out, cap - 1);")
+      (jni "jni frame check" "ag_jni_frame_ok(out, cap, n) ?" "n > 0 && n <= cap ?")
+      (jni "jni frame leak" "    if (out != stackBuf) free(out);\n" "")
+      (jni "jni result exception" "return res && !(*env)->ExceptionCheck(env) ? res : NULL;" "return res;")
+      (jni "jni draw limit" "if (!ag_jni_size_ok(AG_JNI_AGDL, len)) return;" "if (len < 0) return;")
+      (gles "gl draw without a program" "!ren || !ren->prog || !ren->verts" "!ren || !ren->verts")
+      (gles "gl blend factor" "glBlendFunc(GL_SRC_ALPHA, p->blend_dst);" "glBlendFunc(GL_SRC_ALPHA, GL_ONE);")
+      (gles "gl depth test left on" "if (p->blend_dst == 0u) glDisable(GL_DEPTH_TEST);" "")
+      (gles "gl stream offset" "(const uint8_t *)ren->verts + p->offset" "(const uint8_t *)ren->verts")
+      (gles "gl empty viewport" "    if (n < 0) return;\n" "")
+      (gles "gl light" "glUniform1f(ren->u_light_en, p->light_en);" "glUniform1f(ren->u_light_en, ren->enabled);")
+      (gles "gl plan size" "(const uint8_t *)ren, 52, vw, vh" "(const uint8_t *)ren, 52, vh, vh")))
+
+  ;; Faults in the serve-loop bridge C.
+  (def- bridge-mutants () -> (list Mutant)
+    (list
+      (host "bridge callers not serialized" "  pthread_mutex_lock(&g_call_mu);\n" "")
+      (host "bridge start leak" "free_rep: pthread_cond_destroy(&g_ctx.cv_rep);" "free_rep:")
+      (host "bridge start unwinds the wrong object" "free_req: pthread_cond_destroy(&g_ctx.cv_req);"
+            "free_req: pthread_cond_destroy(&g_ctx.cv_rep);")
+      (host "bridge render buffer" "call_ag(3, 0, 0, 0, NULL, 0, out_ptr, out_cap)" "call_ag(3, 0, 0, 0, out_ptr, 0, NULL, out_cap)")
+      (host "bridge override length" "(uint32_t)ovr_len, 0, combined, n" "(uint32_t)n, 0, combined, n")
+      (host "bridge plain fallback" "if (n == 0) return ag_bridge_step(in_ptr, in_len, dt_us);" "if (n == 0) return -2;")
+      (host "bridge step limit" "ag_bridge_buf_ok(in_ptr, in_len, 128)" "ag_bridge_buf_ok(in_ptr, in_len, 2448)")
+      (host "bridge stopped wait result" "return (int32_t)got;" "return 1;")
+      (host "bridge start result" "return rc != 0 ? rc : call_ag(1," "return rc == 0 ? rc : call_ag(1,")))
+
+  ;; Every planted fault.
+  (def mutants () -> (list Mutant) (append (leaf-mutants) (append (android-mutants) (bridge-mutants))))
+)
