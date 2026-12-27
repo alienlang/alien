@@ -1193,10 +1193,138 @@
           (assert-true "safetensors-save-with writes the same bytes" (equal (read-file f0) (read-file f1))))))
     (print "  [OK] dlrm-eval == ml-eval-pure (jagged, CSR, table stack), identical safetensors")))
 
+;; Generates repeated empty, two-entry and one-entry bags with independent routing IDs.
+(def- p15-bag-fixture ((n i64) (lens (list i64)) (offs (list i64)) (ids (list i64)) (vals (list i64)))
+  -> (list (list i64))
+  (if (fx= n 0)
+    (list lens (cons 0 offs) ids vals)
+    (let ((base (fx* (fx- n 1) 3)))
+      (p15-bag-fixture (fx- n 1) (cons 0 (cons 2 (cons 1 lens)))
+        (cons base (cons (fx+ base 2) (cons (fx+ base 3) offs)))
+        (cons (fx+ base 1) (cons (fx+ base 1) (cons (fx+ base 2) ids)))
+        (cons 0 (cons 1 (cons 2 vals)))))))
+
+;; Checks construction, tensor identity, pooling bits and gradients for empty and repeated bags.
+(def- p15-check-bags ((groups i64)) -> bool
+  (let* ((n (fx* groups 3))
+         (fixture (p15-bag-fixture groups nil nil nil nil))
+         (lens (car fixture)) (offs (cadr fixture)) (ids (at fixture 2)) (vals (at fixture 3))
+         (from-lens (rec/jagged-bag-from-lengths lens vals nil))
+         (from-offs (rec/jagged-bag-from-offsets offs vals nil))
+         (ref-ids (ten/tensor-from-i64-list (list n) ids))
+         (ones (ten/tensor-ones (list groups 1) 'f32))
+         (twos (ten/tensor-full (list groups 1) 'f32 2.0))
+         (ref-counts (ten/t-reshape (ops/t-concat (list ones twos ones) 1) (list n 1)))
+         (table (ten/tensor-from-f32-list '(3 2) (list (bits->f64 9223372036854775808)
+                                                       1.0e20 0.0 -1.0e20 0.25 -0.5)))
+         (want (list 0.0 0.0 0.0 0.0 0.25 -0.5)))
+    (assert-true "ragged bag routing tensor identity"
+      (and (equal (ten/tensor-id (rec/jaggedbag-bag-ids from-lens)) (ten/tensor-id ref-ids))
+           (equal (ten/tensor-id (rec/jaggedbag-bag-ids from-offs)) (ten/tensor-id ref-ids))))
+    (assert-true "ragged bag counts from both constructors"
+      (let ((want-counts (ten/tensor-to-list ref-counts)))
+        (and (equal (ten/tensor-to-list (rec/jaggedbag-counts from-lens)) want-counts)
+             (equal (ten/tensor-to-list (rec/jaggedbag-counts from-offs)) want-counts))))
+    (let ((a (ten/tensor-to-list (rec/embedding-bag-fwd table from-lens 'mean)))
+          (b (ten/tensor-to-list (rec/embedding-bag-fwd table from-offs 'mean))))
+      (f32-bits-equal-loop "offsets / lengths mean" a b 0)
+      (f32-bits-equal-loop "empty, cancellation and singleton mean" (list-take 6 a) want 0))
+    (let ((grad (cdr (ag/value-and-grad
+                       (lambda (p) (ops/t-sum (rec/embedding-bag-fwd p from-lens 'mean) nil nil)) table)))
+          (half (f64* 0.5 (f64 groups))) (full (f64 groups)))
+      (f32-bits-equal-loop "ragged mean gradient" (ten/tensor-to-list grad)
+        (list half half half half full full) 0))
+    t))
+
+;; Rejects invalid offsets and overflowing lengths before exposing any bag tensors.
+(def- p15-check-bag-errors () -> bool !try
+  (assert-raised "negative offset" "offsets must be non-decreasing"
+    (xa-try (lambda () (rec/jagged-bag-from-offsets '(0 -1 1) '(0) nil))))
+  (assert-raised "decreasing offset" "offsets must be non-decreasing"
+    (xa-try (lambda () (rec/jagged-bag-from-offsets '(0 2 1 3) '(0 0 0) nil))))
+  (assert-raised "weight length takes precedence" "weights length must equal values length"
+    (xa-try (lambda () (rec/jagged-bag-from-offsets '(0 -1 2) '(0 0) '(1.0)))))
+  (assert-raised "overflowing lengths" "invalid or overflowing bag length"
+    (xa-try (lambda () (rec/jagged-bag-from-lengths '(1152921504606846975 1) nil nil))))
+  t)
+
+;; Expands a dense reference bias from the mathematical Toeplitz indices.
+(def- p15-dense-bias ((s i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx< n 0) acc
+    (let ((relative (fx- (fx/ n s) (fxmod n s))))
+      (p15-dense-bias s (fx- n 1) (cons (f64* 0.125 (f64 relative)) acc)))))
+
+;; Serializes IEEE-754 lanes in tensor order for comparison across targets.
+(def- p15-f32-bits ((xs (list any)) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc)
+    (p15-f32-bits (cdr xs) (cons (bc/f32-to-bits (car xs)) acc))))
+
+;; Exercises the composed HSTU path with an explicit mask and nonuniform relative bias.
+(def- p15-check-toeplitz () -> (list i64)
+  (let* ((cfg (rec/make-hstucfg 4 1 4 4 1 5 t 1e-5))
+         (params (rec/init-hstu-layer cfg (cons 11 0) "h" (map)))
+         (x (ten/tensor-from-f32-list '(1 5 4)
+              '(0.25 0.5 0.75 1.0 -0.5 0.125 -0.25 0.75 0.5 -0.125
+                -0.25 1.0 0.5 0.25 0.125 -0.5 -0.25 0.75 0.25 -0.125)))
+         (mask (ten/tensor-ones '(5 5) 'f32))
+         (rel (ten/tensor-from-f32-list '(1 9) '(-0.5 -0.375 -0.25 -0.125 0.0 0.125 0.25 0.375 0.5)))
+         (dense (ten/tensor-from-f32-list '(5 5) (p15-dense-bias 5 24 nil)))
+         (a (ops/tensor-to-list (rec/hstu-layer-fwd cfg params "h" x rel mask)))
+         (b (ops/tensor-to-list (rec/hstu-layer-fwd cfg params "h" x dense mask))))
+    (f32-bits-equal-loop "Toeplitz versus dense bias" a b 0)
+    (p15-f32-bits a nil)))
+
+;; Compares contiguous integer offsets with a sliced view, including an empty segment.
+(def- p15-check-hstu-offsets () -> (list i64)
+  (let* ((cfg (rec/make-hstucfg 4 1 4 4 1 3 t 1e-5))
+         (params (rec/init-hstu-stack cfg (cons 11 0) "h" (map)))
+         (x (ten/tensor-from-f32-list '(4 4)
+              '(0.25 0.5 0.75 1.0 -0.5 0.125 -0.25 0.75
+                0.5 -0.125 -0.25 1.0 0.5 0.25 0.125 -0.5)))
+         (offs (ten/tensor-from-i64-list '(4) '(0 1 1 4)))
+         (offs32 (ten/tensor-from-i32-list '(4) '(0 1 1 4)))
+         (view (ten/t-slice (ten/tensor-from-i64-list '(6) '(99 0 1 1 4 99)) 0 1 5))
+         (a (ops/tensor-to-list (rec/hstu-jagged-forward cfg params "h" x offs nil nil)))
+         (b (ops/tensor-to-list (rec/hstu-jagged-forward cfg params "h" x offs32 nil nil)))
+         (c (ops/tensor-to-list (rec/hstu-jagged-forward cfg params "h" x view nil nil))))
+    (f32-bits-equal-loop "i64 / i32 HSTU offsets" a b 0)
+    (f32-bits-equal-loop "contiguous / sliced HSTU offsets" a c 0)
+    (p15-f32-bits a nil)))
+
+;; Verifies packed weight validation and entropy bits for both floating-point storage types.
+(def- p15-check-entropy () -> (list i64) !try
+  (let* ((x (ten/tensor-from-f32-list '(3) '(-4.0 1.25 0.5)))
+         (y (ten/tensor-from-f32-list '(3) '(0.0 1.0 0.0)))
+         (f32w (ten/tensor-from-f32-list '(3) '(-0.0 2.0 1.0)))
+         (f64w (ten/tensor-from-f64-list '(3) '(-0.0 2.0 1.0)))
+         (view (ten/t-slice (ten/tensor-from-f64-list '(5) '(-1.0 -0.0 2.0 1.0 -1.0)) 0 1 4))
+         (a (ops/tensor-to-list (rec/normalized-entropy x y f32w 1e-7)))
+         (b (ops/tensor-to-list (rec/normalized-entropy x y f64w 1e-7)))
+         (c (ops/tensor-to-list (rec/normalized-entropy x y view 1e-7)))
+         (invalid (ten/tensor-from-f32-list '(3) (list 0.0 1.0 (num/f64-nan)))))
+    (f32-bits-equal-loop "f32 / f64 entropy weights" a b 0)
+    (f32-bits-equal-loop "packed / sliced entropy weights" a c 0)
+    (assert-raised "NaN in packed weights" "weights must be non-negative and finite"
+      (xa-try (lambda () (rec/normalized-entropy x y invalid 1e-7))))
+    (p15-f32-bits a nil)))
+
+;; Provides the same pure-CPU parity checks to the normal runner and cross-target ELFs.
+(def test-p15-recsys () -> i64 (!io !try)
+  (p15-check-bags 1)
+  (p15-check-bags 4097)
+  (p15-check-bag-errors)
+  (let* ((toeplitz (p15-check-toeplitz))
+         (offsets (p15-check-hstu-offsets))
+         (entropy (p15-check-entropy)))
+    (print (format-sexp (list toeplitz offsets entropy))))
+  (print "P15_RECSYS_PARITY_OK")
+  0)
+
 ;; Runs all M9 RecSys / DLRM / ESR parity and GPU PTX verification tests.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((raw (read-file "tests/ml/fixtures/golden/m9_recsys_golden.json"))
          (golden (assert-ok "decode m9_recsys_golden.json" (sjson/decode raw)))
+         (_p15 (test-p15-recsys))
          (_t1 (test-embedding-bag-unit golden))
          (_t2 (test-bce-ne-dcn golden))
          (_de (test-dlrm-eval!))
