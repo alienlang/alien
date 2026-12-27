@@ -7,7 +7,7 @@
 ;;; Imported by ct_taint_test.aln and crypto_ct_audit_test.aln. Uses builtins only, so it passes --strict-types.
 
 (module ct_live_specs
-  (export hollow-specs p256-live-exports p256-live-probes p256-live-specs p256-live-calls
+  (export hollow-specs p256-live-exports p256-live-probes p256-live-specs p256-live-calls leaky-sn-mul
           wl-live-exports wl-live-probes wl-live-specs wl-live-calls)
 
   ;; "<pre>0<post><sep><pre>1<post>..." for i..n-1.
@@ -58,6 +58,13 @@
   (def p256-live-calls () -> str
     (cat (over (lambda ((k Kern)) -> str (cat "(print (p256/lv-" (kern-name k) " " (each "" "" " " 0 (kern-n k)) "))")) " " (kerns))
          " (print (p256/lv-be32-limbs k)) (print (p256/lv-comb-odd k))"))
+
+  ;; Planted leak: sn-mul spins when the lowest bit of its second scalar is set, then calls the original (as sn-mul2).
+  (def leaky-sn-mul () -> str
+    (let ((ps (cat (each "(a" " i64)" " " 0 5) " " (each "(b" " i64)" " " 0 5))) (as (cat (each "a" "" " " 0 5) " " (each "b" "" " " 0 5))))
+      (cat "  (def- mut-spin ((n i64) (acc i64)) -> i64 (if (fx<= n 0) acc (mut-spin (fx- n 1) (fxxor (fx+ acc n) 7))))\n"
+           "  (def- sn-mul (" ps ") -> (values i64 i64 i64 i64 i64)\n"
+           "    (if (fx= (fxand b0 1) 1) (let ((a0 (fxxor a0 (fxand 0 (mut-spin 40 b1))))) (sn-mul2 " as ")) (sn-mul2 " as ")))\n")))
 
   ;; Names the point-addition probes add to crypto_wl_ecc.
   (def wl-live-exports () -> str "lv-p256-add lv-p384-add")

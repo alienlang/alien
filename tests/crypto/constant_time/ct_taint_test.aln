@@ -2096,6 +2096,16 @@
                  "(put (put st (fx+ 220 jj) a) (fx+ 284 jj) (fxand s 1))"
                  "(put (put st (fx+ 220 a) a) (fx+ 284 jj) (fxand s 1))")
          "\n"
+         ;; Same signatures, variable time: the nonce inversion runs the field VM's public-scalar opcode variant.
+         (mutate (mutate p256 "(module crypto_p256" "(module mut3_p256")
+                 "(cons 'combinv (list (vm/ecc-w 1 'invn " "(cons 'combinv (list (vm/ecc-w 0 'invn ")
+         "\n"
+         ;; A branch on a scalar limb in the product that every signature takes with the private key.
+         (mutate (mutate (inject p256 (cat (lv/p256-live-exports) " vm-noscrub vm-straus vm-dynamic vm-unknown vm-other-f vm-outside vm-backwards vm-program tag-only half-used mv-names-all")
+                                          (cat (lv/p256-live-probes) (vm-leak-probes)))
+                         "(module crypto_p256" "(module mut4_p256")
+                 "  (def- sn-mul ((a0" (cat (lv/leaky-sn-mul) "  (def- sn-mul2 ((a0"))
+         "\n"
          (mutate (mutate (mutate aes "(module crypto_aes_ct" "(module mut_aes_ct")
                          "  (def- mix-out " (cat "  " (branch-spin-src) "  (def- mix-out "))
                  "(fxxor (fxxor xt v) (fxxor (rot-r2 tt) rk))"
@@ -2104,13 +2114,38 @@
          (mutate (mutate dsa "(module crypto_mldsa_ntt" "(module mut_mldsa_ntt")
                  "(w (eq-mask h (high-modulus gamma2))))"
                  "(w (fx+ (eq-mask h (high-modulus gamma2)) (at (i64-vec-make (fx+ 1 (fxand r 7)) 0) 0))))")
-         "\n(import mut1_p256 :as m1)\n(import mut2_p256 :as m2)\n(import mut_aes_ct :as ma)\n"
+         "\n(import mut1_p256 :as m1)\n(import mut2_p256 :as m2)\n(import mut3_p256 :as m3)\n(import mut4_p256 :as m4)\n(import mut_aes_ct :as ma)\n"
          "(import mut_mldsa_ntt :as mn)\n"
          "(def- mut-dec ((r i64)) -> i64 (bind ((h i64) (l i64)) (mn/decompose-ct r 261888) (fxxor h l)))\n"
          "(def xa-cli-main () !io\n"
          "  (let ((k \"01234567890123456789012345678901\"))\n"
-         "    (progn (print (m1/p256-public-key k)) (print (m1/p256-digits-probe k)) (print (m2/p256-public-key k)) (print (m2/p256-digits-probe k)) (print (ma/aes128-ct-block (sub k 0 16) k))\n"
+         "    (progn (print (m3/p256-sign k k)) (print (m4/p256-sign k k)) (print (m4/lv-sn-mul 0 1 2 3 4 5 6 7 8 9))\n"
+         "           (print (m4/vm-noscrub k)) (print (m4/vm-straus k)) (print (m4/vm-dynamic k 3)) (print (m4/vm-unknown k)) (print (m4/vm-outside k)) (print (m4/tag-only k)) (print (m4/half-used 1 2)) (print (m4/mv-names-all 1 2)) (print (m4/vm-other-f k)) (print (m4/vm-backwards k)) (print (m4/vm-program k k))\n"
+         "           (print (m1/p256-public-key k)) (print (m1/p256-digits-probe k)) (print (m2/p256-public-key k)) (print (m2/p256-digits-probe k)) (print (ma/aes128-ct-block (sub k 0 16) k))\n"
          "           (print (mut-dec 12345)) 0)))\n")))
+
+;; Field VM runs on secret lanes that must be rejected: no dead-stack scrub, the variable-time double-scalar opcode, an
+;; instruction range that is only known at run time, opcode 29 (which the runtime does not define), an f bit that no routine
+;; was read for (comb with f = 0), a range past the end of the program or backwards, and a program only known at run time. Each returns a public length, so nothing but
+;; the program is wrong. Then functions that a spec must not name: two that ignore a secret parameter but for its type, and
+;; one with two results whose parameters are named like words of the compiler's output.
+(def- vm-leak-probes () -> str
+  (cat "  (def- vm-lanes ((k str)) -> !i64-vec\n"
+       "    (fe-let* () ((kl (be32-limbs k 0))) (vm-put5 (i64-vec-make 1100 0) 224 kl-0 kl-1 kl-2 kl-3 kl-4)))\n"
+       "  (defmacro vm-on (k prog lo hi) `(let (((st !i64-vec) (vm-lanes ,k))) (i64-vec-len (i64-vec-ecc st ,prog ,lo ,hi))))\n"
+       "  (def vm-noscrub ((k str)) -> i64 (let (((st !i64-vec) (vm-lanes k))) (i64-vec-len (p256-vm-run-noscrub st combinv))))\n"
+       "  (def vm-straus ((k str)) -> i64 (let (((st !i64-vec) (vm-lanes k))) (i64-vec-len (p256-vm-run st vstraus))))\n"
+       "  (def vm-dynamic ((k str) (n i64)) -> i64 (vm-on k (p256-vm-code-str) n (fx+ n 1)))\n"
+       "  (def vm-unknown ((k str)) -> i64 (vm-on k \"=0000000\" 0 1))\n"
+       "  (def vm-other-f ((k str)) -> i64 (vm-on k \"P0000000\" 0 1))\n"
+       "  (def vm-outside ((k str)) -> i64 (vm-on k \"B0000000\" 0 2))\n"
+       "  (def vm-backwards ((k str)) -> i64 (vm-on k (p256-vm-code-str) 2 1))\n"
+       "  (def vm-program ((k str) (p str)) -> i64 (vm-on k p 0 1))\n"
+       "  (def tag-only ((k str)) -> i64 7)\n"
+       "  (def half-used ((a i64) (b i64)) -> i64 (fxxor a 1))\n"
+       "  (def- mv-names ((val i64) (tag i64) (facts i64) (ret i64)) -> (values i64 i64)\n"
+       "    (values (if (fx= val 0) tag 2) (if (fx= facts 0) ret 3)))\n"
+       "  (def mv-names-all ((a i64) (b i64)) -> i64 (bind ((x i64) (y i64)) (mv-names a b b a) (fxxor x y)))\n"))
 
 ;; Replace the first occurrence of anchor in src with new (the mutation fixture fails loudly when an anchor moved).
 (def- mutate ((src str) (anchor str) (new str)) -> str
@@ -2120,12 +2155,31 @@
       (cat (sub src 0 k) new (sub src (fx+ k (len anchor)) (len src))))))
 
 ;; Mutants that must FAIL: a secret branch and a secret index in the P-256 comb scan, a secret branch in the AES
-;; MixColumns output plane and a secret-length allocation in ML-DSA decompose-ct.
+;; MixColumns output plane and a secret-length allocation in ML-DSA decompose-ct. The rest are gaps that the suite once
+;; had: field VM runs on secret lanes that are variable-time, unscrubbed or not auditable, a branch in the scalar product
+;; behind a multi-value worker, and a spec naming the stub that such a function leaves behind.
 (def- mut-findings () -> (list (list str))
   (list (list "mut1_p256/vm-load-digits:2x,3x,4x,5x,6x" "secret branch")
         (list "mut2_p256/vm-load-digits:2x,3x,4x,5x,6x" "secret index")
         (list "mut_aes_ct/mix-out:0x,1x,2x,3x" "secret branch")
-        (list "mut_mldsa_ntt/decompose-ct:0x" "secret allocation length")))
+        (list "mut_mldsa_ntt/decompose-ct:0x" "secret allocation length")
+        (list "mut3_p256/combx-mul-vm:0s" "variable-time opcode invn f=0")
+        (list "mut4_p256/lv-sn-mul:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x" "secret branch")
+        (list "mut4_p256/vm-noscrub:0s" "dead-stack scrub disabled")
+        (list "mut4_p256/vm-straus:0s" "variable-time opcode straus")
+        (list "mut4_p256/vm-dynamic:0s" "is not a literal in the calling function")
+        (list "mut4_p256/vm-unknown:0s" "opcode 29 f=1 at word 0 is not on the audited list")
+        (list "mut4_p256/vm-other-f:0s" "opcode 16 f=0 at word 0 is not on the audited list")
+        (list "mut4_p256/vm-outside:0s" "field VM range outside the program")
+        (list "mut4_p256/vm-backwards:0s" "field VM range outside the program")
+        (list "mut4_p256/vm-program:0s" "is not a literal in the calling function")
+        (list "mut4_p256/tag-only:0s" "secret parameter #0 (k) is never used beyond its type test")
+        (list "mut4_p256/half-used:0x,1x" "secret parameter #1 (b) is never used beyond its type test")
+        (list "mut4_p256/mv-names:0x" "secret parameter #0 (val) is never used beyond its type test")
+        (list "mut4_p256/mv-names:1x" "secret parameter #1 (tag) is never used beyond its type test")
+        (list "mut4_p256/mv-names:2x" "secret parameter #2 (facts) is never used beyond its type test")
+        (list "mut4_p256/mv-names:3x" "secret parameter #3 (ret) is never used beyond its type test")
+        (list "mut4_p256/sn-mul:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x" "is never used beyond its type test, so this spec checks no code")))
 
 ;; Struct-field audit fixture: the Ed25519 / X25519 field and point formulas over Field / EdPoint, ML-KEM over
 ;; DecapsKey and ML-DSA over SignState, with test-only probes (decapsulation core, signing-kernel paths, one secret
@@ -2493,6 +2547,52 @@
                                    (xb3-fixture)))))
     path))
 
+;; AIR-L of a field VM call on secret lanes whose range operands hi and lo are written directly, as the tagged words 8n.
+(def- direct-vm-air ((word str) (lo str) (hi str)) -> str
+  (cat "(air-module\n  (data prog_s string \"" word "\")\n  (func f ((st val)) -> (val)\n    (block entry ((st val))\n"
+       "      (= (p val) (h.const (data prog_s)))\n      (= (r val) (call.rt (sym rt_fbip_i64_vec_ecc) st p (i " lo ") (i " hi ")))\n      (ret r))))\n"))
+
+;; AIR-L of a function that hands its parameter k only to the first arm of a switch, where the block body uses it as `a`.
+(def- first-arm-air ((body str)) -> str
+  (cat "(air-module m (func f ((k i64) (n i64)) -> (i64) (block entry ((k i64) (n i64)) (switch n ((0 (hit k)) (1 (miss))) (default (miss))))\n"
+       "  (block hit ((a i64)) " body ") (block miss () (ret (i 0)))))\n"))
+
+;; Field VM rule outside compiled source: directly written ranges, Level B alone, and a dump without real AIR-L.
+(def- check-vm-forms ((ivf str) (dir str) (a64-p bool)) -> (pair (list str) i64) (!fs !exec)
+  (let* ((mut (cat dir "/ct_mut.aln")) (lb (arch-args a64-p (list "--ct-level" "b" "--file" mut "--ct-check" "mut3_p256/combx-mul-vm:0s")))
+         (r (run-verify ivf lb))
+         (f (cli-chk (and (fx= (cdr r) 1) (str-has (car r) "variable-time opcode invn f=0") (str-has (car r) "levelB=fail"))
+                     (cat "--ct-level b rejects a variable-time field VM program" (if a64-p " (a64)" "")) nil)))
+    (if a64-p (cons f 1)
+      ;; ct_x509.aln.live is a compiler dump, written by hollow-in.
+      (let* ((live (cat dir "/ct_x509.aln.live")) (sp "crypto_p256/combx-mul-vm:0s")
+             (r1 (run-verify ivf (list "--air-file" live "--ct-level" "b" "--ct-check" sp)))
+             (r2 (run-verify ivf (list "--ct-hand-dump" "--air-file" live "--ct-level" "b" "--ct-check" sp)))
+             (r3 (run-verify ivf (list "--air-file" live "--ct-check" "crypto_p256/sn-mul:0x")))
+             (f (cli-chk (fx= (cdr r1) 0) "--ct-level b passes an audited field VM program" f))
+             (f (cli-chk (and (fx= (cdr r2) 1) (str-has (car r2) "no AIR-L to audit")) "a field VM call without AIR-L fails closed" f))
+             (f (cli-chk (and (fx= (cdr r3) 1) (str-has (car r3) "is never used beyond its type test")) "a stub in a compiler dump is rejected" f))
+             (s (check-synth ivf dir
+                  (list (list "vm-direct-noscrub" (direct-vm-air "/0000000" "0" "69632") "dead-stack scrub disabled")
+                        (list "vm-direct-straus" (direct-vm-air "/0000000" "0" "8") "variable-time opcode straus at word 0")
+                        (list "vm-direct-untagged" (direct-vm-air "B0000000" "0" "9") "is not a literal")
+                        (list "vm-direct-ok" (direct-vm-air "B0000000" "0" "8") ""))
+                  "f:0v" "air" nil 0))
+             (bp (cat dir "/ignored_buffer.airdump"))
+             (_b (write-file bp "(air-module m (func f ((k i64) (b i64)) -> (i64) (block entry ((k i64) (b i64)) (= (x i64) (l.xor k (i 5))) (ret x))))\n"))
+             (r4 (run-verify ivf (list "--air-file" bp "--ct-level" "a" "--ct-check" "f:0,1P")))
+             (r5 (run-verify ivf (list "--air-file" bp "--ct-level" "a" "--ct-check" "f:0,1p")))
+             (f (cli-chk (fx= (cdr r4) 0) "an ignored public buffer is accepted" f))
+             (f (cli-chk (and (fx= (cdr r5) 1) (str-has (car r5) "secret parameter #1 (b) is never used")) "an ignored secret buffer is rejected" f))
+             (sp1 (cat dir "/first_arm_used.airdump")) (_s1 (write-file sp1 (first-arm-air "(= (x i64) (l.xor a (i 5))) (ret x)")))
+             (sp2 (cat dir "/first_arm_ignored.airdump")) (_s2 (write-file sp2 (first-arm-air "(ret (i 1))")))
+             (r6 (run-verify ivf (list "--air-file" sp1 "--ct-level" "a" "--ct-check" "f:0")))
+             (r7 (run-verify ivf (list "--air-file" sp2 "--ct-level" "a" "--ct-check" "f:0")))
+             (f (cli-chk (fx= (cdr r6) 0) "a secret used only through the first arm of a switch counts as used" f))
+             (f (cli-chk (and (fx= (cdr r7) 1) (str-has (car r7) "secret parameter #0 (k) is never used"))
+                         "a secret handed to a block that ignores it is rejected" f)))
+        (cons (append (car s) f) (fx+ 8 (cdr s)))))))
+
 ;; All live crypto audits on one target: (pair fails count).
 (def- check-audits ((ivf str) (comp str) (dir str) (repo str) (a64-p bool)) -> (pair (list str) i64) (!fs-ro !fs !exec)
   (sum-groups
@@ -2513,7 +2613,8 @@
                                                   (append (hollow-in comp (cat dir "/ct_struct.aln") (st-pass-specs))
                                                           (append (hollow-in comp (cat dir "/ct_newb.aln") (newb-pass-specs))
                                                                   (hollow-in comp (xb3-bundled dir repo) (xb3-pass-specs))))))))
-                  7)))
+                  7))
+          (check-vm-forms ivf dir a64-p))
     nil 0))
 
 ;; Report block of spec at optimization tag ("O1", "O2" or "dump") in the verifier output: the header line and
@@ -2688,7 +2789,7 @@
     (let* ((c (car cases))
            (path (cat dir "/" (nth 0 c) ".airdump"))
            (_w (write-file path (synth-text kind (nth 1 c))))
-           (r (run-verify ivf (list "--air-file" path "--ct-check" spec)))
+           (r (run-verify ivf (list "--ct-hand-dump" "--air-file" path "--ct-check" spec)))
            (want (nth 2 c))
            (f2 (cond
                  ((equal want "") (if (fx= (cdr r) 0) (want-pass (car r) "dump" spec (nth 0 c) fails) (cons (cat (nth 0 c) " expected exit 0") fails)))
@@ -2721,11 +2822,11 @@
          (_a (write-file pa "(air-module m (func f ((k i64)) -> (i64) (block entry ((k i64)) (ret k))))\n"))
          (_m (write-file pm (mir-dump "(21)")))
          (_e (write-file pe "(xa-air-mir-dump \"air\" nil nil nil)\n"))
-         (r1 (run-verify ivf (list "--air-file" pa "--ct-level" "b" "--ct-check" "f:0")))
+         (r1 (run-verify ivf (list "--ct-hand-dump" "--air-file" pa "--ct-level" "b" "--ct-check" "f:0")))
          (r2 (run-verify ivf (list "--air-file" pm "--ct-level" "a" "--ct-check" "xfn_t:0")))
          (r3 (run-verify ivf (list "--air-file" pe "--ct-check" "f:0")))
          (r4 (run-verify ivf (list "--air-file" pa "--ct-level" "a" "--ct-check" "f:0")))
-         (r5 (run-verify ivf (list "--air-file" pm "--ct-level" "b" "--ct-check" "xfn_t:0")))
+         (r5 (run-verify ivf (list "--ct-hand-dump" "--air-file" pm "--ct-level" "b" "--ct-check" "xfn_t:0")))
          (f (->> nil
               (cli-chk (and (fx= (cdr r1) 1) (str-has (car r1) "no MIR")) "--ct-level b on an AIR-only dump fails closed")
               (cli-chk (and (fx= (cdr r2) 1) (str-has (car r2) "no AIR-L")) "--ct-level a on a MIR-only dump fails closed")
@@ -2917,8 +3018,8 @@
 ;; Verify one Swarm-H Round-2/3 synthetic AIR-L or MIR spec case against dump file `p` (`want == ""` expects PASS).
 (def- check-r2-spec ((ivf str) (p str) (spec str) (want str) (rt-p bool) (lvl str)) -> (pair (list str) i64) (!exec)
   (let* ((args (if rt-p
-                 (list "--air-file" p "--ct-rt" "--ct-level" lvl "--ct-check" spec)
-                 (list "--air-file" p "--ct-level" lvl "--ct-check" spec)))
+                 (list "--ct-hand-dump" "--air-file" p "--ct-rt" "--ct-level" lvl "--ct-check" spec)
+                 (list "--ct-hand-dump" "--air-file" p "--ct-level" lvl "--ct-check" spec)))
          (r (run-verify ivf args))
          (ok (if (equal want "")
                (and (fx= (cdr r) 0) (str-has (car r) "CT-CHECK PASS"))
@@ -3054,7 +3155,7 @@
          (_w (write-file src code))
          (nr-p (cat dir "/swarm_h_noret.airdump"))
          (_nw (write-file nr-p "(air-module m (func f ((s val)) -> (val) (block entry ((s val)) (trap (sym type)))))\n"))
-         (r-nr (run-verify ivf (list "--air-file" nr-p "--ct-level" "a" "--ct-check" "f:0s")))
+         (r-nr (run-verify ivf (list "--ct-hand-dump" "--air-file" nr-p "--ct-level" "a" "--ct-check" "f:0s")))
          (nr-ok (and (fx= (cdr r-nr) 1) (str-has (car r-nr) "never returns under the parameter kind spec")))
          (ne-p (cat dir "/swarm_h_lne.airdump"))
          (_new (write-file ne-p
@@ -3069,11 +3170,11 @@
                       "      (= (c b1) (l.ne tg (i 2))) (br c (bad) (ok)))\n"
                       "    (block bad () (trap (sym type)))\n"
                       "    (block ok () (= (z val) (h.const (i 0))) (ret z))))\n")))
-         (r-ne-ok (run-verify ivf (list "--air-file" ne-p "--ct-level" "a" "--ct-check" "g:0s")))
+         (r-ne-ok (run-verify ivf (list "--ct-hand-dump" "--air-file" ne-p "--ct-level" "a" "--ct-check" "g:0s")))
          (ne-pos-ok (and (fx= (cdr r-ne-ok) 0) (str-has (car r-ne-ok) "CT-CHECK PASS")))
-         (r-ne-bad (run-verify ivf (list "--air-file" ne-p "--ct-level" "a" "--ct-check" "g:0v")))
+         (r-ne-bad (run-verify ivf (list "--ct-hand-dump" "--air-file" ne-p "--ct-level" "a" "--ct-check" "g:0v")))
          (ne-neg-ok (and (fx= (cdr r-ne-bad) 1) (str-has (car r-ne-bad) "incompatible --ct-check spec")))
-         (r-ne-ren (run-verify ivf (list "--air-file" ne-p "--ct-level" "a" "--ct-check" "g2:0v")))
+         (r-ne-ren (run-verify ivf (list "--ct-hand-dump" "--air-file" ne-p "--ct-level" "a" "--ct-check" "g2:0v")))
          (ne-ren-ok (and (fx= (cdr r-ne-ren) 1) (str-has (car r-ne-ren) "incompatible --ct-check spec")))
          (cases
            (list

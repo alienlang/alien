@@ -117,7 +117,7 @@
       (let* ((c (car cases))
              (path (cat dir "/" (nth 0 c) ".airdump"))
              (_w (write-file path (synth-text kind (nth 1 c))))
-             (r (run-verify ivf (list "--air-file" path "--ct-check" spec)))
+             (r (run-verify ivf (list "--ct-hand-dump" "--air-file" path "--ct-check" spec)))
              (want (nth 2 c))
              (f2 (cond
                    ((equal want "") (if (fx= (cdr r) 0) (want-pass (car r) "dump" spec (nth 0 c) fails) (cons (cat (nth 0 c) " expected exit 0") fails)))
@@ -367,8 +367,8 @@
   (def- check-r1f-declass-fc ((ivf str) (dir str)) -> (pair (list str) i64) (!fs !exec)
     (let* ((p (cat dir "/r1f_declass_fc.mir"))
            (_w (write-file p (a64-dump "(cbz 0 1) (ldur-x 0) (ret) (lbl 1) (ret)")))
-           (r1 (run-verify ivf (list "--air-file" p "--ct-check" "xfn_t:0" "--ct-declassify" "xfn_t")))
-           (r2 (run-verify ivf (list "--air-file" p "--ct-check" "xfn_t:" "--ct-declassify" "xfn_t")))
+           (r1 (run-verify ivf (list "--ct-hand-dump" "--air-file" p "--ct-check" "xfn_t:0" "--ct-declassify" "xfn_t")))
+           (r2 (run-verify ivf (list "--ct-hand-dump" "--air-file" p "--ct-check" "xfn_t:" "--ct-declassify" "xfn_t")))
            (f (->> nil
                 (cli-chk (and (fx= (cdr r1) 1) (str-has (car r1) "cbz on secret register x0")) "r1f-a64-pure-tail-malformed-sec")
                 (cli-chk (and (fx= (cdr r2) 1) (str-has (car r2) "invalid AArch64 register in memory operand"))
@@ -1364,7 +1364,7 @@
            (mod-attrs (if rt-p "  (attrs privileged)\n" ""))
            (body (cat "(" root " \"" hdr "\"\nnil\n(air-module xa_test\n" mod-attrs air-fn "\n)\n(\n" mir-fn "\n))\n"))
            (_w (write-file p body))
-           (args (if rt-p (list "--air-file" p "--ct-rt" "--ct-check" spec) (list "--air-file" p "--ct-check" spec)))
+           (args (if rt-p (list "--ct-hand-dump" "--air-file" p "--ct-rt" "--ct-check" spec) (list "--ct-hand-dump" "--air-file" p "--ct-check" spec)))
            (r (run-verify ivf args))
            (out (car r))
            (lv-ok (cond
@@ -1390,7 +1390,7 @@
            (mod-attrs (if rt-p "  (attrs privileged)\n" ""))
            (body (cat "(" root " \"" hdr "\"\nnil\n(air-module xa_test\n" mod-attrs air-fn "\n)\n(\n" mir-fn "\n))\n"))
            (_w (write-file p body))
-           (args (if rt-p (list "--air-file" p "--ct-rt" "--ct-check" spec) (list "--air-file" p "--ct-check" spec)))
+           (args (if rt-p (list "--ct-hand-dump" "--air-file" p "--ct-rt" "--ct-check" spec) (list "--ct-hand-dump" "--air-file" p "--ct-check" spec)))
            (r (run-verify ivf args))
            (out (car r))
            (ok (and (fx= (cdr r) 1) (str-has out "CT-CHECK FAIL")
@@ -1780,7 +1780,7 @@
            (g15 (zc-run-synth-lv ivf dir "r10-count-mismatch-exact-pass" cnt-air cnt-mir "xfn_t:0" nil t "" ""))
            (mironly-p (cat dir "/r10_mironly.airdump"))
            (_wm (write-file mironly-p "(xa-air-mir-dump \"air-o2\"\nnil\nnil\n(\n(\"xfn_t\" 0 16 t ((0 \"xfn_t\") (18 5) (1 5 4) (20 0) (12 4 8) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"xfn_t\")))\n))\n"))
-           (rm (run-verify ivf (list "--ct-level" "b" "--air-file" mironly-p "--ct-check" "xfn_t:0")))
+           (rm (run-verify ivf (list "--ct-hand-dump" "--ct-level" "b" "--air-file" mironly-p "--ct-check" "xfn_t:0")))
            (g16 (cons (cli-chk (and (fx= (cdr rm) 0) (str-has (car rm) "CT-CHECK PASS") (str-has (car rm) "levelB=pass")) (cat "r10-mir-only-tagged-pass: " (car rm)) nil) 1))
            (ucal-p (cat dir "/r11_unequal_callee.airdump"))
            (_wu (write-file ucal-p (cat "(xa-air-mir-dump \"air-o2\"\nnil\n(air-module xa_test\n"
@@ -1789,7 +1789,7 @@
                                         "(\"xfn_helper\" 0 16 t ((0 \"xfn_helper\") (18 5) (1 5 4) (20 0) (12 4 8) (28 7 7) (5 \"e\" 1) (4 0 1) (1 4 5) (19 5) (21) (0 1) (4 0 0) (1 4 5) (19 5) (21)) nil)\n"
                                         "(\"xfn_entry\" 0 16 t ((0 \"xfn_entry\") (18 5) (1 5 4) (20 0) (12 4 8) (9 \"xfn_helper\") (1 4 5) (19 5) (21)) nil)\n"
                                         "(\"xfn_extra\" 0 16 t ((0 \"xfn_extra\") (18 5) (1 5 4) (20 0) (12 4 8) (4 0 0) (1 4 5) (19 5) (21)) nil)\n))\n")))
-           (ru (run-verify ivf (list "--ct-level" "b" "--ct-declassify" "dec_fn" "--air-file" ucal-p "--ct-check" "xfn_entry:0")))
+           (ru (run-verify ivf (list "--ct-level" "b" "--ct-declassify" "dec_fn" "--ct-hand-dump" "--air-file" ucal-p "--ct-check" "xfn_entry:0")))
            (g17 (cons (cli-chk (and (fx= (cdr ru) 1) (str-has (car ru) "CT-CHECK FAIL") (str-has (car ru) "jcc e on secret RFLAGS")) (cat "r11-unequal-count-callee-no-pos: " (car ru)) nil) 1))
            (xal-air (cat "(func xfn_1 ((x f64)) -> (i64) (attrs (effects read)) (block entry ((x f64)) (ret (i 0))))\n"
                          "(func g ((x i64)) -> (i64) (attrs (effects read)) (block entry ((x i64)) (ret (i 0))))"))
@@ -1806,7 +1806,7 @@
                                        "(\"xfn_helper\" 0 16 t ((0 \"xfn_helper\") (18 5) (1 5 4) (20 0) (12 4 8) (28 7 7) (5 \"e\" 1) (4 0 1) (1 4 5) (19 5) (21) (0 1) (4 0 0) (1 4 5) (19 5) (21)) nil)\n"
                                        "(\"xfn_entry\" 0 16 t ((0 \"xfn_entry\") (18 5) (1 5 4) (20 0) (12 4 8) (9 \"xfn_helper\") (1 4 5) (19 5) (21)) nil)\n"
                                        "(\"xfn_alias\" 0 16 t ((0 \"xfn_alias\") (18 5) (1 5 4) (20 0) (12 4 8) (4 0 0) (1 4 5) (19 5) (21)) nil)\n))\n")))
-           (rt12 (run-verify ivf (list "--ct-level" "b" "--ct-declassify" "dec_fn" "--air-file" tco-p "--ct-check" "xfn_entry:0")))
+           (rt12 (run-verify ivf (list "--ct-level" "b" "--ct-declassify" "dec_fn" "--ct-hand-dump" "--air-file" tco-p "--ct-check" "xfn_entry:0")))
            (g19 (cons (cli-chk (and (fx= (cdr rt12) 1) (str-has (car rt12) "CT-CHECK FAIL") (str-has (car rt12) "jcc e on secret RFLAGS")) (cat "r12-tag-contradicts-pos-order: " (car rt12)) nil) 1))
            (g13-air (cat "(func xfn_1 ((x i64)) -> (i64) (attrs (effects read)) (block entry ((x i64)) (ret (i 0))))\n"
                          "(func dec_fn ((x i64)) -> (i64) (attrs (effects read)) (block entry ((x i64)) (ret (i 0))))\n"
@@ -2362,7 +2362,7 @@
            (mod-attrs (if rt-p "  (attrs privileged)\n" ""))
            (body (cat "(" root " \"" hdr "\"\nnil\n(air-module xa_test\n" mod-attrs air-fn "\n)\n(\n" mir-fn "\n))\n"))
            (_w (write-file p body))
-           (base (list "--air-file" p "--ct-level" "b" "--ct-check" spec))
+           (base (list "--ct-hand-dump" "--air-file" p "--ct-level" "b" "--ct-check" spec))
            (r (run-verify ivf (if rt-p (cons "--ct-rt" base) base)))
            (out (car r))
            (ok (if expect-pass

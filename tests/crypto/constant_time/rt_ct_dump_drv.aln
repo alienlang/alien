@@ -58,13 +58,25 @@
     (let* ((k (string-find s "\n" i)) (e (if (< k 0) (len s) k)))
       (ct-rt-rewrite s (+ e 1) names (+ n 1) (cons "\n" (cons (ct-rt-line s i e names n) acc))))))
 
+;; Planted leaks, dumped beside the real routines: the modexp window gather as a plain table load, and a conditional
+;; move that returns early on a zero mask.
+(def- ct-rt-planted ()
+  '((routine "rt_ct_leaky_gather" ((dp i64) (tblp i64) (idx i64) (nl i64)) -> () (attrs noguard)
+      (let ((d ptr (i64->ptr dp)) (nb i64 (shl nl 3)) (o i64 0))
+        (let ((ep ptr (i64->ptr (+ tblp (* idx nb)))))
+          (while (< o nb) (store i64 d o (load i64 ep o)) (set! o (+ o 8))))))
+    (routine "rt_ct_leaky_cmov" ((dp i64) (ap i64) (n i64) (m i64)) -> () (attrs noguard)
+      (let ((d ptr (i64->ptr dp)) (a ptr (i64->ptr ap)) (i i64 0))
+        (if (== m 0) (ret))
+        (while (< i n) (store i64 d (shl i 3) (load i64 a (shl i 3))) (set! i (+ i 1)))))))
+
 ;; Entry point (see the header).
 (def ct-rt-dump-cli () (!io !fs-rw !try)
   (let* ((args (xa-obj-cli-after-dd (sys-argv)))
          (o2-p (equal (cadr args) "-O2")) (out-path (nth 2 args)) (roots (cdr (cdr (cdr args))))
          (td (xa-tgt-lookup (car args)))
          (_t (if (or (null td) (null roots)) (error "ct-rt-dump: unknown target or no routine") t))
-         (forms0 (xa-air-rt-full-merged-forms-for td))
+         (forms0 (xa-append-fast (xa-air-rt-full-merged-forms-for td) (ct-rt-planted)))
          (stubs (xa-append-fast (xa-air-rt-w1d-aead-nonx64-stubs) (xa-air-rt-w1d-modexp-nonx64-stubs)))
          (forms (ct-rt-add-stubs forms0 stubs (ct-rt-defined forms0 (map))))
          (maps (xa-air-rt-raw-build-maps-and-lbls forms (map) (map) (xa-air-rt-default-sigs) nil (map)))
