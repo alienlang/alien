@@ -1,0 +1,744 @@
+;;; tests/touch/c11/errpaths/test_errpaths_wire.aln -- Error paths for untrusted wire input.
+;;;
+;;; Coverage of the existing suites showed these branches of the bytecode loader,
+;;; delta applicator, reload handshake and wire codecs never run. Each case here
+;;; asserts the exact error, and most build the input so that deleting the guard
+;;; would let it through: wrapped section counts that keep the fixed size unchanged,
+;;; trailing bytes behind a valid descriptor, a measure batch one record over the
+;;; cap with a length that matches. Buffers have exactly the size each call claims, so
+;;; Valgrind sees an access past it. Dev build only, like the reload code itself.
+
+(import touch_ffi_core :as fc)
+(import touch_bc_builder :as bc)
+(import errpaths_common :as ec)
+(import touch_abi :only (abi-field abi-off abi-set abi-size extern-abi))
+
+(extern-abi c-apply-delta "am_bc_apply_delta")
+(extern-abi c-auth-init "am_reload_auth_init")
+(extern-abi c-challenge "am_reload_challenge")
+(extern-abi c-verify-req "am_reload_verify_request")
+(extern-abi c-client-mac "am_reload_client_mac")
+(extern-abi c-hot-reload "am_app_hot_reload")
+
+;; A module whose init returns the one-byte string "a", so its pool has padding.
+(def- str-module () -> (pair int i64) (!io !ffi)
+  (let* ((b (bc/bc-new))
+         (_ (bc/bc-desc-list! b (list 0 0 3)))
+         (f (bc/bc-fn b 0 2 0))
+         (u (bc/bc-fn b 2 8 1))
+         (v (bc/bc-fn b 1 16 2)))
+    (bc/bc-lds! f 0 "a") (bc/bc-ret! f 0)
+    (bc/bc-emit-update-id! u)
+    (bc/bc-emit-box-view! v 1)
+    (let ((out (bc/bc-build b))) (bc/bc-free b) out)))
+
+;; Verify buf under profile with every capability allowed by the host policy.
+(def- verify ((prof i64) (buf int) (n i64) (sc int) (out int)) -> i64 !ffi
+  (fc/c-am-bc-verify-prof prof buf n 63 sc out))
+
+;; A fresh copy of a built module, for one corruption each.
+(def- clone ((m (pair int i64))) -> int (!io !ffi)
+  (ec/exact (car m) (cdr m) (cdr m)))
+
+;; One resealed header count per case, each of which must fail verification.
+(def- bc-count-loop ((m (pair int i64)) (sc int) (out int) (cases (list (pair i64 i64)))) -> i64 (!io !ffi)
+  (if (null cases)
+    0
+    (let ((p (clone m)))
+      (fc/wr-u32! p (car (car cases)) (cdr (car cases)))
+      (bc/bc-rehash! p (cdr m))
+      (ec/eq! (verify 0 p (cdr m) sc out) -22 (cat "bc header count at " (str (car (car cases)))))
+      (fc/xfree p)
+      (bc-count-loop m sc out (cdr cases)))))
+
+;; Move the span of function i in the table at fns by its share of pad words added in front of function 0.
+(def- shift-fns! ((fns int) (i i64) (pad i64)) -> i64 !ffi
+  (if (fx>= i 3)
+    0
+    (let ((p (fc/ptr-add fns (fx* i 12))))
+      (if (fx= i 0) 0 (fc/wr-u32! p 0 (fx+ (fc/rd-u32 p 0) pad)))
+      (fc/wr-u32! p 4 (fx+ (fc/rd-u32 p 4) pad))
+      (shift-fns! fns (fx+ i 1) pad))))
+
+;; The n bytes of small, a module with one constant and no strings, grown to total bytes and still valid: a pool of 2 MiB
+;; that no string uses, then as many NOPs in front of init as it takes. Its sections are the header, the constant, the pool
+;; length at 60, three functions at 64, the code at 100, the descriptor and the digest.
+(def- grown-module ((small int) (n i64) (total i64)) -> int (!io !ffi)
+  (let* ((pool 2097152) (gap (fx- (fx- total n) pool)) (p (ec/exact small 64 total)))
+    (fc/wr-u32! p 60 pool)
+    (fc/c-memcpy (fc/ptr-add p (fx+ 64 pool)) (fc/ptr-add small 64) 36)
+    (shift-fns! (fc/ptr-add p (fx+ 64 pool)) 0 (fx/ gap 4))
+    (fc/c-memcpy (fc/ptr-add p (fx+ (fx+ 100 pool) gap)) (fc/ptr-add small 100) (fx- n 132))
+    (fc/wr-u32! p 8 total)
+    (fc/wr-u32! p 44 (fx+ (fc/rd-u32 p 44) (fx/ gap 4)))
+    (bc/bc-rehash! p total)
+    p))
+
+;; The same module on both sides of the 4 MiB cap. Only the cap can refuse the longer one.
+(def- check-bc-cap ((sc int) (out int)) -> i64 (!io !ffi)
+  (let* ((m (ec/minimal-module (list 0 0 4 4 2) 3 0)) (n (cdr m))
+         (fits (grown-module (car m) n 4194301)) (over (grown-module (car m) n 4194305)))
+    (ec/eq! (verify 0 fits 4194301 sc out) 0 "bc just under the 4 MiB cap")
+    (ec/eq! (verify 0 over 4194305 sc out) -22 "bc over the 4 MiB cap")
+    (fc/xfree over) (fc/xfree fits) (fc/xfree (car m))
+    0))
+
+;; Corruptions of the header that the verifier must reject before it trusts counts.
+(def- check-bc-header ((sc int) (out int)) -> i64 (!io !ffi)
+  (let* ((m (ec/box-module)) (n (cdr m)))
+    (ec/eq! (verify 0 (car m) n sc out) 0 "bc valid module verifies")
+    (ec/eq! (verify 3 (car m) n sc out) -1 "bc unknown profile")
+    (ec/eq! (verify 0 0 n sc out) -22 "bc null buffer")
+    (ec/eq! (verify 0 (car m) n sc 0) -22 "bc null view")
+    (ec/eq! (verify 0 (car m) n 0 out) -22 "bc null scratch")
+    (check-bc-cap sc out)
+    ;; A native capability is outside the legacy profile yet inside the UI one, and
+    ;; the host allows it both times, so only the profile mask can reject it.
+    (let ((p (clone m)))
+      (fc/wr-u32! p 12 32) (bc/bc-rehash! p n)
+      (ec/eq! (verify 0 p n sc out) -22 "bc capability outside the legacy profile")
+      (ec/eq! (verify 2 p n sc out) 0 "bc native capability inside the UI profile")
+      (fc/xfree p))
+    ;; Wrapped counts leave every fixed offset where the valid module put it, because
+    ;; the section arithmetic is 32-bit, so a count cap has to refuse them.
+    (let ((cases (list (cons 24 1073741825) (cons 28 536870912) (cons 44 1073741836)
+                       (cons 24 65537) (cons 28 65537) (cons 44 0) (cons 44 524289))))
+      (bc-count-loop m sc out cases))
+    (let ((p (clone m)))
+      (fc/wr-u16! p 32 0) (bc/bc-rehash! p n)
+      (ec/eq! (verify 0 p n sc out) -22 "bc no functions")
+      (fc/wr-u16! p 32 4097) (bc/bc-rehash! p n)
+      (ec/eq! (verify 0 p n sc out) -22 "bc too many functions")
+      (fc/xfree p))
+    ;; Four zero bytes behind the descriptor, with the total and digest resealed.
+    (let ((p (fc/xalloc (fx+ n 4))))
+      (fc/c-memcpy p (car m) (fx- n 32))
+      (fc/wr-u32! p 8 (fx+ n 4))
+      (bc/bc-rehash! p (fx+ n 4))
+      (ec/eq! (verify 0 p (fx+ n 4) sc out) -22 "bc trailing bytes behind the descriptor")
+      (fc/xfree p))
+    (fc/xfree (car m))
+    0))
+
+;; A module with two strings, which are also its two constants.
+(def- two-str-module () -> (pair int i64) (!io !ffi)
+  (let* ((b (bc/bc-new))
+         (_ (bc/bc-desc-list! b (list 0 0 3)))
+         (f (bc/bc-fn b 0 2 0))
+         (u (bc/bc-fn b 2 8 1))
+         (v (bc/bc-fn b 1 16 2)))
+    (bc/bc-lds! f 1 "b") (bc/bc-lds! f 0 "a") (bc/bc-ret! f 0)
+    (bc/bc-emit-update-id! u)
+    (bc/bc-emit-box-view! v 1)
+    (let ((out (bc/bc-build b))) (bc/bc-free b) out)))
+
+;; Load m into an app whose slab was configured with room for n entries of the table at config offset off. The verifier
+;; admits up to 65,536, so only the loader's comparison with the configured size keeps the image inside its table.
+(def- tier-case! ((m (pair int i64)) (off i64) (n i64) (want i64) (what str)) -> i64 (!io !ffi)
+  (let* ((cfg (ec/slab-with off n)) (app (fc/c-am-create-cfg 63 cfg)))
+    (ec/ok! (not (= app 0)) what)
+    (ec/eq! (fc/c-am-load-bc app (car m) (cdr m)) want what)
+    (ec/eq! (abi-field "AmApp" "code[0].loaded" app) (if (fx= want 0) 1 0) (cat what ", slot"))
+    (fc/c-am-destroy app)
+    (fc/xfree cfg)))
+
+;; Two entries against a table configured for one, and for two.
+(def- check-bc-tiers () -> i64 (!io !ffi)
+  (let ((m (two-str-module)) (strs (abi-off "AmSlabConfig" "bc_max_strs")) (consts (abi-off "AmSlabConfig" "bc_max_consts")))
+    (tier-case! m strs 1 -22 "bc two strings in a table for one")
+    (tier-case! m strs 2 0 "bc two strings in a table for two")
+    (tier-case! m consts 1 -22 "bc two constants in a table for one")
+    (tier-case! m consts 2 0 "bc two constants in a table for two")
+    (fc/xfree (car m))))
+
+;; String-table corruptions, plus the slab-tier count caps that only loading applies.
+(def- check-bc-strings ((sc int) (out int)) -> i64 (!io !ffi)
+  (let* ((m (str-module)) (n (cdr m)))
+    (ec/eq! (verify 0 (car m) n sc out) 0 "bc string module verifies")
+    ;; The entry sits at 64 and the one pool byte at 72, so 73 is the first pad byte.
+    (let ((p (clone m)))
+      (fc/wr-u8! p 73 1) (bc/bc-rehash! p n)
+      (ec/eq! (verify 0 p n sc out) -22 "bc nonzero string-pool padding")
+      (fc/xfree p))
+    (let ((p (clone m)))
+      (fc/wr-u32! p 64 2) (fc/wr-u32! p 68 0) (bc/bc-rehash! p n)
+      (ec/eq! (verify 0 p n sc out) -22 "bc empty string starting past the pool")
+      (fc/xfree p))
+    (fc/xfree (car m))
+    (check-bc-tiers)
+    (let ((box (ec/box-module)))
+      ;; A slot without its string buffer, and a null image, fail before verification.
+      (let ((app (ec/compact-app)))
+        (fc/c-app-set-code-strs app 0 0)
+        (ec/eq! (fc/c-am-vm-load-slot app (fc/c-app-ptr app 9) (car box) (cdr box)) -23 "bc slot without buffers")
+        (fc/c-am-destroy app))
+      (let ((app (ec/compact-app)))
+        (ec/eq! (fc/c-am-vm-load-slot app (fc/c-app-ptr app 9) 0 100) -22 "bc null image at load")
+        (fc/c-am-destroy app))
+      (fc/xfree (car box)))
+    0))
+
+;; Init returns immediate constant payload, so the committed state must be want.
+(def- imm-case! ((desc (list i64)) (payload i64) (want i64) (what str)) -> i64 (!io !ffi)
+  (let* ((m (ec/minimal-module desc 3 payload)) (app (ec/compact-app)))
+    (ec/eq! (fc/c-am-load-bc app (car m) (cdr m)) 0 (cat "bc immediate " what " loads"))
+    (ec/eq! (fc/c-app-u64 app 0) want (cat "bc immediate " what " state"))
+    (fc/c-am-destroy app) (fc/xfree (car m))
+    0))
+
+;; Immediate constants in all three forms, which no existing module loads, and NOP.
+(def- check-bc-immediates () -> i64 (!io !ffi)
+  (imm-case! (list 0 0 0) 0 1 "nil")
+  (imm-case! (list 0 0 1) 1 9 "false")
+  (imm-case! (list 0 0 1) 2 17 "true")
+  (let* ((b (bc/bc-new))
+         (_ (bc/bc-desc-list! b (list 0 0 2)))
+         (f (bc/bc-fn b 0 2 0))
+         (u (bc/bc-fn b 2 8 1))
+         (v (bc/bc-fn b 1 16 2)))
+    (bc/bc-emit! f 0) (bc/bc-emit! f 0) (bc/bc-ld! f 0 7) (bc/bc-ret! f 0)
+    (bc/bc-emit-update-id! u)
+    (bc/bc-emit-box-view! v 1)
+    (let* ((m (bc/bc-build b)) (_ (bc/bc-free b)) (app (ec/compact-app)))
+      (ec/eq! (fc/c-am-load-bc app (car m) (cdr m)) 0 "bc NOP module loads")
+      (ec/eq! (fc/val-to-i59 (fc/c-app-u64 app 0)) 7 "bc NOP keeps the result")
+      (fc/c-am-destroy app) (fc/xfree (car m))))
+  0)
+
+;; A module whose init runs one instruction, with r1..r3 set from ints when a case
+;; needs them. Loading it runs init, so the error surfaces there.
+(def- init-module ((op i64) (a i64) (b i64) (c i64) (r1 i64) (r2 i64) (r3 i64)) -> (pair int i64) (!io !ffi)
+  (let* ((bb (bc/bc-new))
+         (_ (bc/bc-desc-list! bb (list 0 0 2)))
+         (f (bc/bc-fn bb 0 16 0))
+         (u (bc/bc-fn bb 2 8 1))
+         (v (bc/bc-fn bb 1 16 2)))
+    (if (fx>= r1 -100000) (bc/bc-ld! f 1 r1) 0)
+    (if (fx>= r2 -100000) (bc/bc-ld! f 2 r2) 0)
+    (if (fx>= r3 -100000) (bc/bc-ld! f 3 r3) 0)
+    (bc/bc-emit! f (bc/enc-abc op a b c))
+    (bc/bc-ret! f a)
+    (bc/bc-emit-update-id! u)
+    (bc/bc-emit-box-view! v 1)
+    (let ((out (bc/bc-build bb))) (bc/bc-free bb) out)))
+
+;; Loading the module must fail with want, or succeed and leave state behind.
+(def- init-case! ((m (pair int i64)) (want i64) (state i64) (what str)) -> i64 (!io !ffi)
+  (let ((app (ec/compact-app)))
+    (ec/eq! (fc/c-am-load-bc app (car m) (cdr m)) want what)
+    (if (fx= want 0) (ec/eq! (fc/val-to-i59 (fc/c-app-u64 app 0)) state (cat what " state")) nil)
+    (fc/c-am-destroy app) (fc/xfree (car m))
+    0))
+
+;; Dynamically typed instructions fed the wrong types. The verifier cannot see
+;; these, so the interpreter's own checks are what stands between bytecode and the
+;; runtime helpers. Registers the case leaves alone stay nil.
+(def- check-vm-types () -> i64 (!io !ffi)
+  (let ((x -100001))
+    (init-case! (init-module 27 5 1 5 x x x) -1 0 "vm string from nil")
+    (init-case! (init-module 35 5 1 6 x x x) -1 0 "vm effect with nil kind")
+    (init-case! (init-module 35 5 1 7 x 0 9) -1 0 "vm clamp of nil")
+    (init-case! (init-module 35 5 1 7 5 0 x) -1 0 "vm clamp to nil")
+    (init-case! (init-module 35 5 1 8 x 2 x) -1 0 "vm min of nil")
+    (init-case! (init-module 35 5 1 10 x x x) -1 0 "vm abs of nil")
+    (init-case! (init-module 32 5 1 0 x x x) -1 0 "vm struct with nil tag")
+    (init-case! (init-module 32 5 1 0 -1 x x) -1 0 "vm struct with negative tag")
+    (init-case! (init-module 35 5 1 8 9 4 x) 0 4 "vm min picks the smaller")
+    (init-case! (init-module 35 5 1 9 9 4 x) 0 9 "vm max picks the larger")
+    (init-case! (init-module 35 5 1 10 6 x x) 0 6 "vm abs keeps a positive")
+    (check-receivers))
+  0)
+
+;; A module whose init runs one instruction on a real receiver in r1, the string "abc" or the vector #(7 8 9), with r2
+;; and r3 set from ints or left nil. desc describes what the instruction gives when it works.
+(def- receiver-module ((desc (list i64)) (text bool) (word i64) (r2 i64) (r3 i64)) -> (pair int i64) (!io !ffi)
+  (let* ((bb (bc/bc-new)) (_ (bc/bc-desc-list! bb desc))
+         (f (bc/bc-fn bb 0 16 0)) (u (bc/bc-fn bb 2 8 1)) (v (bc/bc-fn bb 1 16 2)))
+    (if text
+      (bc/bc-lds! f 1 "abc")
+      (progn (bc/bc-ld! f 6 7) (bc/bc-ld! f 7 8) (bc/bc-ld! f 8 9) (bc/bc-mkvec! f 1 6 3)))
+    (if (fx>= r2 0) (bc/bc-ld! f 2 r2) 0)
+    (if (fx>= r3 0) (bc/bc-ld! f 3 r3) 0)
+    (bc/bc-emit! f word)
+    (bc/bc-ret! f 5)
+    (bc/bc-emit-update-id! u)
+    (bc/bc-emit-box-view! v 1)
+    (let ((out (bc/bc-build bb))) (bc/bc-free bb) out)))
+
+;; Loading the receiver module must give want.
+(def- receiver-load! ((desc (list i64)) (text bool) (word i64) (r2 i64) (r3 i64) (want i64) (what str)) -> i64 (!io !ffi)
+  (let ((app (ec/compact-app)) (m (receiver-module desc text word r2 r3)))
+    (ec/eq! (fc/c-am-load-bc app (car m) (cdr m)) want what)
+    (fc/c-am-destroy app) (fc/xfree (car m))))
+
+;; The instruction word works on its receiver with r2 = 0 and r3 = 2, and is refused with r2 nil. Nothing but the check of
+;; that register can refuse it, since the receiver is good.
+(def- receiver-case! ((desc (list i64)) (text bool) (word i64) (what str)) -> i64 (!io !ffi)
+  (progn
+    (receiver-load! desc text word 0 2 0 (cat what " in bounds"))
+    (receiver-load! desc text word -1 2 -1 (cat what " from nil"))))
+
+;; Nil bounds and indices on receivers that would accept a number.
+(def- check-receivers () -> i64 (!io !ffi)
+  (progn
+    (receiver-case! (list 0 0 3) t (bc/enc-abc 27 5 1 4) "vm string slice")
+    (receiver-load! (list 0 0 3) t (bc/enc-abc 27 5 1 4) 0 -1 -1 "vm string slice up to nil")
+    (receiver-case! (list 0 0 5 2) nil (bc/enc-abc 35 5 1 5) "vm vector slice")
+    (receiver-load! (list 0 0 5 2) nil (bc/enc-abc 35 5 1 5) 0 -1 -1 "vm vector slice up to nil")
+    (receiver-case! (list 0 0 2) nil (bc/enc-abc 29 5 1 2) "vm vector get")
+    (receiver-case! (list 0 0 5 2) nil (bc/enc-abc 31 5 1 2) "vm vector set")))
+
+;; Invoking slots and functions that aren't there to run.
+(def- check-vm-invoke () -> i64 (!io !ffi)
+  (let* ((m (ec/box-module)) (app (ec/compact-app)) (out (ec/filled 8)))
+    (ec/eq! (fc/c-am-load-bc app (car m) (cdr m)) 0 "vm invoke module loads")
+    (let ((ctx (ec/app-ctx app)))
+      (ec/reset-ctx! ctx)
+      (ec/eq! (fc/c-am-vm-invoke app (fc/c-app-ptr app 10) ctx 0 0 0 out) -1 "vm invoke an empty slot")
+      (ec/eq! (fc/c-am-vm-invoke app (fc/c-app-ptr app 9) ctx 99 0 0 out) -1 "vm invoke past the function table")
+      (abi-set "AmApp" "code[0].is_aot" app 1)
+      (ec/eq! (fc/c-am-vm-invoke app (fc/c-app-ptr app 9) ctx 0 0 0 out) -1 "vm invoke an AOT slot")
+      (abi-set "AmApp" "code[0].is_aot" app 0)
+      (ec/eq! (fc/c-am-vm-invoke app (fc/c-app-ptr app 9) ctx 0 0 1 out) -1 "vm invoke with the wrong arity")
+      (ec/ok! (ec/filled? out 8) "vm refused invoke gives no result")
+      (ec/eq! (fc/c-ctx-get-depth ctx) 0 "vm refused invoke enters no frame"))
+    (fc/c-am-destroy app) (fc/xfree out) (fc/xfree (car m))
+    0))
+
+;; Parse the first n bytes at buf as a measure header, from a buffer of exactly n bytes, into four outputs packed at o.
+(def- parse-ammr ((buf int) (n i64) (o int)) -> i64 (!io !ffi)
+  (let* ((b (ec/exact buf n n)) (rc (fc/c-am-ammr-parse-hdr b n o (fc/ptr-add o 8) (fc/ptr-add o 16) (fc/ptr-add o 20))))
+    (fc/xfree b)
+    rc))
+
+;; Every prefix of a valid 36-byte reply, at each length, must be refused.
+(def- ammr-cut-loop ((buf int) (n i64) (o int)) -> i64 (!io !ffi)
+  (if (fx>= n 36)
+    0
+    (progn (ec/eq! (parse-ammr buf n o) -1 (cat "ammr cut to " (str n) " bytes")) (ammr-cut-loop buf (fx+ n 1) o))))
+
+;; Measure replies. A host sends these, and the header parser had no failing case
+;; beyond a truncated length that the record count also caught.
+(def- check-ammr () -> i64 (!io !ffi)
+  (let* ((n (fx+ 24 (fx* 12 513))) (buf (fc/xalloc n)) (o (fc/xalloc 24)))
+    (fc/c-am-ammr-wr-hdr buf n 1 9 1 513)
+    (ec/eq! (parse-ammr buf n o) -1 "ammr one record over the batch cap")
+    (fc/c-am-ammr-wr-hdr buf n 1 9 1 1)
+    (ec/eq! (parse-ammr buf 36 o) 0 "ammr valid reply")
+    (ec/eq! (fc/c-am-ammr-parse-hdr 0 36 o (fc/ptr-add o 8) (fc/ptr-add o 16) (fc/ptr-add o 20)) -1 "ammr null buffer")
+    (let ((one (ec/exact buf 36 36)))
+      (ec/eq! (fc/c-am-ammr-parse-hdr one 36 0 (fc/ptr-add o 8) (fc/ptr-add o 16) (fc/ptr-add o 20)) -1 "ammr null round")
+      (ec/eq! (fc/c-am-ammr-parse-hdr one 36 o 0 (fc/ptr-add o 16) (fc/ptr-add o 20)) -1 "ammr null token")
+      (ec/eq! (fc/c-am-ammr-parse-hdr one 36 o (fc/ptr-add o 8) 0 (fc/ptr-add o 20)) -1 "ammr null generation")
+      (ec/eq! (fc/c-am-ammr-parse-hdr one 36 o (fc/ptr-add o 8) (fc/ptr-add o 16) 0) -1 "ammr null count")
+      (fc/xfree one))
+    (ammr-cut-loop buf 0 o)
+    (let ((magic (fc/rd-u32 buf 0)))
+      (fc/wr-u32! buf 0 1)
+      (ec/eq! (parse-ammr buf 36 o) -1 "ammr bad magic")
+      (fc/wr-u32! buf 0 magic) (fc/wr-u16! buf 4 2)
+      (ec/eq! (parse-ammr buf 36 o) -1 "ammr bad version"))
+    (fc/xfree o) (fc/xfree buf)
+    0))
+
+;; Ops written into a counting writer until i reaches n.
+(def- pw-fill ((w int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (fc/c-am-pw-create w (fx+ i 1) 0) (pw-fill w (fx+ i 1) n))))
+
+;; Write op number k of the 14 that the writer has, with the two bytes at src as its text.
+(def- pw-op! ((w int) (k i64) (src int)) -> i64 !ffi
+  (cond ((fx= k 0) (fc/c-am-pw-create w 1 0))
+        ((fx= k 1) (fc/c-am-pw-set-root w 1))
+        ((fx= k 2) (fc/c-am-pw-remove-child w 1 2))
+        ((fx= k 3) (fc/c-am-pw-move-child w 1 2 0))
+        ((fx= k 4) (fc/c-am-pw-present-entry w 1 1 1 src 2))
+        ((fx= k 5) (fc/c-am-pw-set-i32 w 1 1 1))
+        ((fx= k 6) (fc/c-am-pw-set-str w 1 100 src 2))
+        ((fx= k 7) (fc/c-am-pw-unset w 1 1))
+        ((fx= k 8) (fc/c-am-pw-bind w 1 2 1))
+        ((fx= k 9) (fc/c-am-pw-frame w 1 0 0 1 1))
+        ((fx= k 10) (fc/c-am-pw-list-window w 1 1 1 0 1 16 16 0 0 1 0))
+        ((fx= k 11) (fc/c-am-pw-scroll-to w 1 0 0))
+        ((fx= k 12) (fc/c-am-pw-present-begin w 1 0))
+        (t (fc/c-am-pw-destroy w 1))))
+
+;; Bytes that op k takes, by the counting writer.
+(def- pw-op-size ((w int) (k i64) (src int)) -> i64 !ffi
+  (progn (fc/c-am-pw-begin w 0 500000 1) (pw-op! w k src) (fx- (abi-field "AmPw" "len" w) 20)))
+
+;; Op k in a buffer of exactly cap bytes: it either fits, or sets the overflow flag, writes nothing at all and leaves
+;; length and op count as they were. Finish must not write a header over a refused patch.
+(def- pw-case! ((w int) (k i64) (src int) (cap i64) (fits bool)) -> i64 (!io !ffi)
+  (let ((buf (ec/filled cap)) (what (cat "patch op " (str k) " with " (str (fx- cap 20)) " bytes of room")))
+    (fc/c-am-pw-begin w buf cap 0)
+    (pw-op! w k src)
+    (fc/c-am-pw-finish w 0 1 1)
+    (ec/eq! (abi-field "AmPw" "overflow" w) (if fits 0 1) what)
+    (ec/eq! (abi-field "AmPw" "len" w) (if fits cap 20) (cat what ", length"))
+    (if fits
+      (ec/eq! (fc/rd-u32 buf 0) 1346522433 (cat what ", header"))
+      (progn
+        (ec/ok! (ec/filled? buf cap) (cat what " writes nothing"))
+        (ec/eq! (abi-field "AmPw" "ops" w) 0 (cat what ", op count"))))
+    (fc/xfree buf)))
+
+;; Every op with exactly the room it needs, with one byte less, and with none.
+(def- pw-edge-loop ((w int) (k i64) (src int)) -> i64 (!io !ffi)
+  (if (fx>= k 14)
+    0
+    (let ((cap (fx+ 20 (pw-op-size w k src))))
+      (pw-case! w k src cap t)
+      (pw-case! w k src (fx- cap 1) nil)
+      (pw-case! w k src 20 nil)
+      (pw-edge-loop w (fx+ k 1) src))))
+
+;; Patch writer overflow. Reconcile trusts the overflow flag to decide on a reset,
+;; so every op form has to respect it and finish has to leave the buffer unwritten.
+(def- check-patch-writer () -> i64 (!io !ffi)
+  (let ((w (fc/xalloc (abi-size "AmPw"))) (buf (ec/filled 256)) (src (fc/alloc-u8-list (list 104 105))))
+    (fc/c-am-pw-begin w 0 500000 1)
+    (pw-fill w 0 65536)
+    (ec/eq! (abi-field "AmPw" "overflow" w) 0 "patch counting writer at the op cap")
+    (fc/c-am-pw-create w 1 0)
+    (ec/eq! (abi-field "AmPw" "overflow" w) 1 "patch counting writer one op over")
+    (ec/eq! (abi-field "AmPw" "ops" w) 65537 "patch counting writer still counts")
+    (fc/c-am-pw-begin w 0 256 0)
+    (ec/eq! (abi-field "AmPw" "overflow" w) 1 "patch writer without a buffer")
+    (pw-edge-loop w 0 src)
+    (fc/c-am-pw-begin w buf 256 0)
+    (fc/c-am-pw-present-entry w 1 1 1 0 3)
+    (ec/eq! (abi-field "AmPw" "overflow" w) 1 "patch present entry without its title")
+    (fc/c-am-pw-begin w buf 256 0)
+    (fc/c-am-pw-set-str w 1 100 0 3)
+    (ec/eq! (abi-field "AmPw" "overflow" w) 1 "patch string prop without its bytes")
+    (fc/c-am-pw-present-entry 0 1 1 1 src 2)
+    (fc/c-am-pw-set-str 0 1 100 src 2)
+    (fc/c-am-pw-begin w buf 256 1)
+    (fc/c-am-pw-create w 1 0)
+    (fc/c-am-pw-finish w 0 1 1)
+    (ec/ok! (ec/filled? buf 256) "patch refused and counting writers write nothing")
+    (fc/xfree src) (fc/xfree buf) (fc/xfree w)
+    0))
+
+;; Parse the first n bytes at buf as a patch header, from a buffer of exactly n bytes, into four outputs packed at o.
+(def- parse-ambp ((buf int) (n i64) (o int)) -> i64 (!io !ffi)
+  (let* ((b (ec/exact buf n n)) (rc (fc/c-am-ambp-parse-hdr b n o (fc/ptr-add o 4) (fc/ptr-add o 8) (fc/ptr-add o 12))))
+    (fc/xfree b)
+    rc))
+
+;; Read the op at offset at of the first n bytes at buf, from a buffer of exactly n bytes. A refusal must not move the
+;; position.
+(def- next-op ((buf int) (n i64) (at i64)) -> i64 (!io !ffi)
+  (let ((b (ec/exact buf n n)) (pos (fc/xalloc 8)) (op (fc/xalloc (abi-size "AmBpOp"))))
+    (ffi-write-u64 pos 0 at)
+    (let ((rc (fc/c-am-ambp-next-op b n pos op)))
+      (if (fx= rc 0) nil (ec/eq! (fc/rd-u64 pos 0) at "patch refused op keeps its position"))
+      (fc/xfree op) (fc/xfree pos) (fc/xfree b)
+      rc)))
+
+;; A patch holding op k alone, cut to n bytes: neither a short header nor a short op may parse.
+(def- ambp-cut-loop ((buf int) (n i64) (full i64) (o int) (k i64)) -> i64 (!io !ffi)
+  (if (fx>= n full)
+    0
+    (progn
+      (if (fx< n 20)
+        (ec/eq! (parse-ambp buf n o) -1 (cat "patch header cut to " (str n) " bytes"))
+        (ec/eq! (next-op buf n 20) -1 (cat "patch op " (str k) " cut to " (str n) " bytes")))
+      (ambp-cut-loop buf (fx+ n 1) full o k))))
+
+;; Cut a patch of each op at every length, except the two present ops, which only a whole present stack can hold.
+(def- ambp-ops-loop ((w int) (k i64) (src int) (o int)) -> i64 (!io !ffi)
+  (if (fx>= k 14)
+    0
+    (let* ((full (fx+ 20 (pw-op-size w k src))) (buf (fc/xalloc full)))
+      (fc/c-am-pw-begin w buf full 0)
+      (pw-op! w k src)
+      (fc/c-am-pw-finish w 0 1 1)
+      (if (or (fx= k 4) (fx= k 12))
+        nil
+        (progn
+          (ec/eq! (next-op buf full 20) 0 (cat "patch op " (str k) " reads back"))
+          (ambp-cut-loop buf (if (fx= k 0) 0 20) full o k)))
+      (fc/xfree buf)
+      (ambp-ops-loop w (fx+ k 1) src o))))
+
+;; Patch reader limits, where the length alone has to stop the parse.
+(def- check-patch-reader () -> i64 (!io !ffi)
+  (let ((w (fc/xalloc (abi-size "AmPw"))) (buf (fc/xalloc 26)) (o (fc/xalloc 16)) (src (fc/alloc-u8-list (list 104 105)))
+        (op (fc/xalloc (abi-size "AmBpOp"))))
+    (fc/c-am-pw-begin w buf 26 0)
+    (fc/c-am-pw-create w 1 0)
+    (fc/c-am-pw-finish w 0 1 1)
+    (ec/eq! (abi-field "AmPw" "len" w) 26 "patch length")
+    (ec/eq! (parse-ambp buf 26 o) 0 "patch valid header")
+    (ec/eq! (fc/c-am-ambp-parse-hdr 0 26 o (fc/ptr-add o 4) (fc/ptr-add o 8) (fc/ptr-add o 12)) -1 "patch null buffer")
+    (ec/eq! (fc/c-am-ambp-parse-hdr buf 26 0 (fc/ptr-add o 4) (fc/ptr-add o 8) (fc/ptr-add o 12)) -1 "patch null flags")
+    (ec/eq! (fc/c-am-ambp-parse-hdr buf 26 o 0 (fc/ptr-add o 8) (fc/ptr-add o 12)) -1 "patch null epoch")
+    (ec/eq! (fc/c-am-ambp-parse-hdr buf 26 o (fc/ptr-add o 4) 0 (fc/ptr-add o 12)) -1 "patch null sequence")
+    (ec/eq! (fc/c-am-ambp-parse-hdr buf 26 o (fc/ptr-add o 4) (fc/ptr-add o 8) 0) -1 "patch null count")
+    (ec/eq! (fc/c-am-ambp-next-op buf 26 0 op) -1 "patch next op without a position")
+    (ec/eq! (next-op buf 26 4194305) -1 "patch next op position over the cap")
+    (let ((big (ec/exact buf 26 4194305)))
+      (ec/eq! (parse-ambp big 4194305 o) -1 "patch over the buffer cap")
+      (ec/eq! (next-op big 4194305 20) -1 "patch next op over the cap")
+      (fc/xfree big))
+    (ambp-ops-loop w 0 src o)
+    (fc/xfree op) (fc/xfree src) (fc/xfree o) (fc/xfree buf) (fc/xfree w)
+    0))
+
+;; Empty effects until i reaches n, each of which must fit.
+(def- ef-fill ((w int) (i i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx>= i n)
+    0
+    (progn (ec/eq! (fc/c-am-amef-add w (fx+ i 1) 2 0 0) 0 "effects empty payload") (ef-fill w (fx+ i 1) n))))
+
+;; Adding an effect must be refused with the effect-cap error and leave the writer's length and count alone. Finish writes
+;; the count into the header, so one that moved would announce an effect that isn't there.
+(def- ef-refused! ((w int) (src int) (n i64) (what str)) -> i64 (!io !ffi)
+  (let ((was (abi-field "AmEfWriter" "len" w)) (count (abi-field "AmEfWriter" "count" w)))
+    (ec/eq! (fc/c-am-amef-add w 1 2 src n) -19 what)
+    (ec/eq! (abi-field "AmEfWriter" "len" w) was (cat what " keeps the length"))
+    (ec/eq! (abi-field "AmEfWriter" "count" w) count (cat what " keeps the count"))
+    0))
+
+;; One good effect, then every kind of refusal in the same writer, which has room for all but the last byte of a second
+;; effect. The finished batch still parses as that one effect, byte for byte, and the room behind it is untouched.
+(def- ef-keeps-batch! ((w int) (big int)) -> i64 (!io !ffi)
+  (let ((buf (ec/filled 41)) (src (fc/alloc-u8-list (list 104 101 108 108 111))) (o (fc/xalloc 8))
+        (want (fc/alloc-u8-list (list 7 0 0 0 2 0 5 0 104 101 108 108 111))))
+    (fc/c-am-amef-begin w buf 41)
+    (ec/eq! (fc/c-am-amef-add w 7 2 src 5) 0 "effects first of a batch")
+    (ef-refused! w src 5 "effects second without room")
+    (ef-refused! w big 65536 "effects second over the string cap")
+    (ef-refused! w 0 3 "effects second without bytes")
+    (fc/c-am-amef-finish w 3)
+    (ec/eq! (abi-field "AmEfWriter" "len" w) 29 "effects batch length after refusals")
+    (let ((ef (ec/exact buf 29 29)))
+      (ec/eq! (fc/c-am-amef-parse-hdr ef 29 o (fc/ptr-add o 4)) 0 "effects batch parses after refusals")
+      (ec/eq! (fc/rd-u32 o 0) 3 "effects batch epoch after refusals")
+      (ec/eq! (fc/rd-u32 o 4) 1 "effects batch count after refusals")
+      (ec/eq! (fc/c-memcmp (fc/ptr-add ef 16) want 13) 0 "effects batch keeps its effect")
+      (fc/xfree ef))
+    (ec/ok! (ec/filled? (fc/ptr-add buf 29) 12) "effects refusals write nothing behind the batch")
+    (fc/xfree want) (fc/xfree o) (fc/xfree src) (fc/xfree buf)))
+
+;; A five-byte payload needs 13 bytes behind the 16-byte header. In a buffer of exactly cap bytes it fits, or writes
+;; nothing.
+(def- ef-edge! ((w int) (src int) (cap i64) (fits bool)) -> i64 (!io !ffi)
+  (let ((buf (ec/filled cap)) (what (cat "effects payload in " (str cap) " bytes")))
+    (fc/c-am-amef-begin w buf cap)
+    (if fits
+      (ec/eq! (fc/c-am-amef-add w 1 2 src 5) 0 what)
+      (progn (ef-refused! w src 5 what) (ec/ok! (ec/filled? buf cap) (cat what " writes nothing"))))
+    (fc/xfree buf)))
+
+;; Effect writer caps, and header parses that the length alone must stop.
+(def- check-effects () -> i64 (!io !ffi)
+  (let ((w (fc/xalloc (abi-size "AmEfWriter"))) (buf (fc/xalloc 70000)) (o (fc/xalloc 8)) (big (fc/xalloc 65536))
+        (five (fc/xalloc 5)) (small (ec/filled 8)))
+    (fc/c-am-amef-begin w buf 70000)
+    (ef-fill w 0 256)
+    (ef-refused! w 0 0 "effects one over the live cap")
+    (ec/eq! (abi-field "AmEfWriter" "count" w) 256 "effects at the live cap")
+    (fc/c-am-amef-begin w buf 70000)
+    (ef-refused! w big 65536 "effects payload over the string cap")
+    (ef-refused! w 0 3 "effects payload without bytes")
+    (ef-keeps-batch! w big)
+    (ef-edge! w five 29 t) (ef-edge! w five 28 nil) (ef-edge! w five 16 nil)
+    ;; Begin counts the header even where it has no room, so this writer starts past its end.
+    (fc/c-am-amef-begin w small 8)
+    (ef-refused! w 0 0 "effects writer past its buffer")
+    (fc/c-am-amef-finish w 3)
+    (ec/ok! (ec/filled? small 8) "effects finish needs room for its header")
+    (fc/c-am-amef-begin w 0 70000)
+    (ef-refused! w 0 0 "effects writer without a buffer")
+    (fc/c-am-amef-finish w 3)
+    (fc/c-am-amef-begin w buf 70000)
+    (ec/eq! (fc/c-am-amef-add w 1 2 0 0) 0 "effects one empty effect")
+    (fc/c-am-amef-finish w 3)
+    (let* ((n (abi-field "AmEfWriter" "len" w)) (ef (ec/exact buf n n)) (over (ec/exact buf n 262145)))
+      (ec/eq! (fc/c-am-amef-parse-hdr ef n o (fc/ptr-add o 4)) 0 "effects valid header")
+      (ec/eq! (fc/c-am-amef-parse-hdr ef n 0 (fc/ptr-add o 4)) -1 "effects null epoch")
+      (ec/eq! (fc/c-am-amef-parse-hdr ef n o 0) -1 "effects null count")
+      (ec/eq! (fc/c-am-amef-parse-hdr over 262145 o (fc/ptr-add o 4)) -1 "effects over the buffer cap")
+      (fc/xfree over) (fc/xfree ef))
+    (ec/eq! (fc/c-am-eff-native-valid 0 4) -1 "effects native payload without bytes")
+    (fc/xfree small) (fc/xfree five) (fc/xfree big) (fc/xfree o) (fc/xfree buf) (fc/xfree w)
+    0))
+
+;; Every prefix of an event batch must be refused, from a buffer of exactly that length.
+(def- ev-cut-loop ((buf int) (n i64) (full i64) (hdr int) (recs int)) -> i64 (!io !ffi)
+  (if (fx>= n full)
+    0
+    (let* ((b (ec/exact buf n n)) (rc (fc/c-am-amev-decode b n hdr recs 4)))
+      (ec/eq! rc -1 (cat "events cut to " (str n) " bytes"))
+      (fc/xfree b)
+      (ev-cut-loop buf (fx+ n 1) full hdr recs))))
+
+;; Event decode without a header to fill, which the leaf would otherwise write into.
+(def- check-events () -> i64 (!io !ffi)
+  (let ((e (fc/ev-new 256)) (recs (fc/xalloc (fx* 4 (abi-size "AmEvRec")))) (hdr (fc/xalloc 16)))
+    (fc/ev-begin! e 0 1 2) (fc/ev-viewport! e 16 100 100 1)
+    (let* ((n (fc/ev-len e)) (b (ec/exact (fc/ev-buf e) n n)) (room (ec/filled 44)))
+      (ec/eq! (fc/c-am-amev-decode b n hdr recs 4) 0 "events valid batch")
+      (ec/eq! (fc/c-am-amev-decode b n 0 recs 4) -1 "events null header")
+      (ec/eq! (fc/c-am-amev-wr-rec room 44 0) -1 "events null record at write")
+      (ec/ok! (ec/filled? room 44) "events null record writes nothing")
+      (fc/xfree room) (fc/xfree b))
+    (ev-cut-loop (fc/ev-buf e) 0 (fc/ev-len e) hdr recs)
+    (fc/xfree hdr) (fc/xfree recs) (fc/ev-free e)
+    0))
+
+;; Applying the delta at d to base must be refused with want, clear the output length and write no output byte.
+(def- delta-refused! ((base int) (bl i64) (d int) (dl i64) (want i64) (what str)) -> i64 (!io !ffi)
+  (let ((out (ec/filled 4096)) (ol (ec/filled 8)))
+    (ec/eq! (c-apply-delta base bl d dl out 4096 ol) want what)
+    (ec/eq! (fc/rd-u64 ol 0) 0 (cat what " clears the output length"))
+    (ec/ok! (ec/filled? out 4096) (cat what " writes nothing"))
+    (fc/xfree ol) (fc/xfree out)))
+
+;; A delta of exactly n bytes with a valid header: magic, version 1, zero flags and reserved half-word, no entries.
+(def- delta-of ((n i64)) -> int (!io !ffi)
+  (let ((d (fc/xalloc n)))
+    (ffi-write-u64 d 0 5641620801)
+    d))
+
+;; Delta admission. The base here is no bytecode, which is the verify error once the delta header has passed. A delta one
+;; byte over the cap has to be refused before that, so the two errors tell whether its length was checked at all.
+(def- check-delta () -> i64 (!io !ffi)
+  (let* ((m (ec/box-module)) (junk (fc/xalloc 84)) (bad-base (fc/xalloc 80)) (out (fc/xalloc 4096)) (ol (ec/filled 8)))
+    (delta-refused! 0 (cdr m) junk 84 -1 "delta null base")
+    (delta-refused! (car m) (cdr m) 0 84 -1 "delta null patch")
+    (delta-refused! (car m) (cdr m) junk 84 -1 "delta without its magic")
+    (ec/eq! (c-apply-delta (car m) (cdr m) junk 84 0 4096 ol) -1 "delta null output")
+    (ec/eq! (fc/rd-u64 ol 0) 0 "delta null output clears the length")
+    (ec/eq! (c-apply-delta (car m) (cdr m) junk 84 out 4096 0) -1 "delta garbage without an output length")
+    (let ((least (delta-of 84)) (cap (delta-of 4194304)) (over (delta-of 4194305)))
+      (delta-refused! bad-base 80 least 84 -22 "delta valid header over a base that isn't bytecode")
+      (delta-refused! bad-base 80 cap 4194304 -22 "delta at the bytecode cap")
+      (delta-refused! bad-base 80 over 4194305 -1 "delta one byte over the bytecode cap")
+      (fc/xfree over) (fc/xfree cap) (fc/xfree least))
+    (fc/xfree ol) (fc/xfree out) (fc/xfree bad-base) (fc/xfree junk) (fc/xfree (car m))
+    0))
+
+;; The reload handshake with outputs the caller doesn't want, and a request too
+;; short to hold its prebody. The truncated case also has to spend the challenge.
+(def- check-reload-auth () -> i64 (!io !ffi)
+  (let* ((m (ec/box-module)) (auth (fc/xalloc (abi-size "AmReloadAuth"))) (key (fc/xalloc 32)) (nh (fc/xalloc 16))
+         (req (fc/xalloc (fx+ 60 (cdr m)))))
+    (ffi-memset key 7 32) (ffi-memset nh 3 16) (ffi-memset req 5 16)
+    (c-auth-init auth key)
+    (ffi-write-u64 req 16 1)
+    (fc/wr-u32! req 24 (cdr m))
+    (fc/c-memcpy (fc/ptr-add req 60) (car m) (cdr m))
+    (c-client-mac key nh req 1 (car m) (cdr m) (fc/ptr-add req 28))
+    (ec/eq! (c-verify-req 0 req (fx+ 60 (cdr m)) 0 0 0 0) -1 "reload null auth")
+    (c-challenge auth nh)
+    (ec/eq! (c-verify-req auth 0 (fx+ 60 (cdr m)) 0 0 0 0) -1 "reload null request")
+    (c-challenge auth nh)
+    (let ((short (ec/exact req 10 10)))
+      (ec/eq! (c-verify-req auth short 10 0 0 0 0) -1 "reload request without a prebody")
+      (fc/xfree short))
+    (ec/eq! (c-verify-req auth req (fx+ 60 (cdr m)) 0 0 0 0) -28 "reload truncated request spends the challenge")
+    (ec/eq! (abi-field "AmReloadAuth" "last_reload_seq" auth) 0 "reload refused requests take no sequence number")
+    (c-challenge auth nh)
+    (ec/eq! (c-verify-req auth req (fx+ 60 (cdr m)) 0 0 0 0) 0 "reload valid request with no outputs wanted")
+    (ec/eq! (abi-field "AmReloadAuth" "last_reload_seq" auth) 1 "reload valid request takes its sequence number")
+    (fc/xfree req) (fc/xfree nh) (fc/xfree key) (fc/xfree auth) (fc/xfree (car m))
+    0))
+
+;; Hot-reload image m into app with the events of e, or with none when e is 0, from a buffer of exactly their length.
+(def- reload ((app int) (m (pair int i64)) (e int) (pe int) (me int)) -> i64 (!io !ffi)
+  (if (= e 0)
+    (c-hot-reload app (car m) (cdr m) 0 0 pe me)
+    (let* ((n (fc/ev-len e)) (b (ec/exact (fc/ev-buf e) n n)) (rc (c-hot-reload app (car m) (cdr m) b n pe me)))
+      (fc/xfree b)
+      rc)))
+
+;; That reload must be refused with want and commit nothing.
+(def- refused-reload! ((app int) (m (pair int i64)) (e int) (want i64) (what str)) -> i64 (!io !ffi)
+  (let ((snap (ec/committed app)) (pe (fc/xalloc 72)) (me (fc/xalloc 32)))
+    (ec/eq! (reload app m e pe me) want what)
+    (ec/committed-same! app snap what)
+    (fc/xfree me) (fc/xfree pe)))
+
+;; An app that refused reloads still takes a good one: the same image commits as the next code epoch over the same state.
+;; Reload copies the state through bytes, so all of it is in the nursery after.
+(def- reload-works! ((app int) (m (pair int i64)) (e int)) -> i64 (!io !ffi)
+  (let ((ce (fc/c-am-ce app)) (pe (fc/xalloc 72)) (me (fc/xalloc 32)))
+    (ec/eq! (reload app m e pe me) 2 "reload after the refusals")
+    (ec/eq! (fc/c-am-commit app (fc/rd-u64 pe 0)) 0 "reload commit after the refusals")
+    (ec/eq! (fc/c-am-ce app) (fx+ ce 1) "reload commit takes the next code epoch")
+    (ec/heap-held! app 80 40 "reload state")
+    (fc/xfree me) (fc/xfree pe)))
+
+;; An app under profile with image m loaded.
+(def- loaded-app ((prof i64) (m (pair int i64)) (what str)) -> int (!io !ffi)
+  (let ((app (fc/c-am-create-cfg-prof prof 63 (fc/c-slab-preset 1))))
+    (ec/eq! (fc/c-am-load-bc app (car m) (cdr m)) 0 what)
+    app))
+
+;; Reload viewport batches. A reload carries viewports and insets only, and the
+;; profiles that pair them need one sequence and timestamp for both records.
+(def- check-reload-viewport () -> i64 (!io !ffi)
+  (let* ((m (ec/heap-module)) (e (fc/ev-new 512)))
+    (let ((app (loaded-app 0 m "reload legacy module loads")))
+      (ec/boot! app)
+      (ec/heap-held! app 40 40 "reload first state")
+      (fc/ev-begin! e 2 0 0) (fc/ev-viewport! e 48 1600 1600 1)
+      (refused-reload! app m e -1 "reload quarantine flags on a viewport batch")
+      (fc/ev-begin! e 0 0 0) (fc/ev-ui! e 2 1 1 0 0 0)
+      (refused-reload! app m e -1 "reload tap inside a viewport batch")
+      (let ((bad (cons (clone m) (cdr m))))
+        (fc/wr-u8! (car bad) 60 (fxxor (fc/rd-u8 (car bad) 60) 1))
+        (refused-reload! app bad 0 -22 "reload image with a flipped byte")
+        (fc/xfree (car bad)))
+      (let ((other (str-module)))
+        (refused-reload! app other 0 -10 "reload image of another state schema")
+        (fc/xfree (car other)))
+      (let ((next (fc/c-app-get app 15)))
+        (abi-set "AmApp" "next_view_epoch" app 4294967040)
+        (refused-reload! app m 0 -18 "reload view epoch exhausted")
+        (abi-set "AmApp" "next_view_epoch" app next))
+      (let ((ce (fc/c-am-ce app)))
+        (abi-set "AmApp" "committed_code_epoch" app 4294967040)
+        (refused-reload! app m 0 -18 "reload code epoch exhausted")
+        (abi-set "AmApp" "committed_code_epoch" app ce))
+      (reload-works! app m 0)
+      (fc/c-am-destroy app))
+    (let ((app (loaded-app 2 m "reload UI module loads")))
+      (ec/boot! app)
+      (fc/ev-begin! e 0 0 0) (fc/ev-viewport! e 48 1600 1600 1) (fc/ev-insets! e 0 0 0 2)
+      (refused-reload! app m e -1 "reload insets from another resize")
+      (fc/ev-begin! e 0 0 0) (fc/ev-insets! e 0 0 0 1) (fc/ev-viewport! e 48 1600 1600 1)
+      (refused-reload! app m e -1 "reload insets before the viewport")
+      (fc/ev-begin! e 0 0 0) (fc/ev-viewport! e 48 1600 1600 1) (fc/ev-insets! e 0 0 0 1)
+      (reload-works! app m e)
+      (fc/c-am-destroy app))
+    (let ((app (loaded-app 1 m "reload wave3 module loads")))
+      (refused-reload! app m 0 -1 "reload wave3 without a viewport pair or a tree")
+      (fc/ev-begin! e 0 0 0) (fc/ev-viewport! e 48 1600 1600 1) (fc/ev-insets! e 0 0 0 1)
+      (reload-works! app m e)
+      (fc/c-am-destroy app))
+    (fc/ev-free e) (fc/xfree (car m))
+    0))
+
+;; Entrypoint: every hostile wire case, then the check count.
+(def main () -> i64 (!io !ffi)
+  (let ((sc (fc/xalloc 262144)) (out (fc/xalloc (abi-size "AmBcView"))))
+    (check-bc-header sc out)
+    (check-bc-strings sc out)
+    (check-bc-immediates)
+    (check-vm-types)
+    (check-vm-invoke)
+    (check-ammr)
+    (check-patch-writer)
+    (check-patch-reader)
+    (check-effects)
+    (check-events)
+    (check-delta)
+    (check-reload-auth)
+    (check-reload-viewport)
+    (fc/xfree out) (fc/xfree sc)
+    (print "[PASS] errpaths wire")
+    0))

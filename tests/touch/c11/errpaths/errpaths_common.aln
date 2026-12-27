@@ -1,0 +1,257 @@
+;;; tests/touch/c11/errpaths/errpaths_common.aln -- Shared setup for the core error-path suites.
+;;;
+;;; A coverage run of every Touch suite on this host showed which error branches of
+;;; ext/touch/core no test takes. The errpaths suites drive the valuable ones through
+;;; the public C ABI, with exact error codes, so deleting a guard changes an answer
+;;; instead of only removing a line. This module holds the setup they share: an app
+;;; whose execution context is ready to allocate, budget and trap resets between
+;;; hostile calls, and a minimal bytecode module that tests can then corrupt.
+;;;
+;;; Two rules keep a refusal honest. Every buffer has exactly the size the call claims,
+;;; because Valgrind can't see an access past the claim inside a larger block. And a
+;;; refused reload, step or measure reply must leave the committed fields, tree and state, the arenas and the running code as
+;;; they were, byte for byte. The state in those tests is on the heap, in the nursery and the old generation, because
+;;; an empty arena can't show that a refusal emptied it.
+
+(module errpaths_common
+  (import touch_ffi_core :as fc)
+  (import touch_bc_builder :as bc)
+  (import touch_abi :only (abi-field abi-off abi-set abi-size))
+  (export eq! ok! exact filled filled? fresh-app compact-app app-ctx reset-ctx! set-work! ctx-used mk-str mk-vec-of
+          mk-struct err-of minimal-module box-module heap-desc heap-init! heap-module heap-held! slab-with step viewport! boot! committed changed committed-same! refused-step!)
+
+  ;; Exact equality, aborting with both values so a planted fault names itself.
+  (def eq! ((got int) (want int) (msg str)) -> bool (!io !ffi)
+    (fc/require! (= got want) (cat msg " (got " (str got) ", want " (str want) ")")))
+
+  ;; A condition that must hold, under the same fail-closed rule.
+  (def ok! ((cond bool) (msg str)) -> bool (!io !ffi) (fc/require! cond msg))
+
+  ;; A new buffer of exactly n bytes that starts with the have bytes at src, cut or padded with zeros.
+  (def exact ((src int) (have i64) (n i64)) -> int (!io !ffi)
+    (let ((p (fc/xalloc n)))
+      (fc/c-memcpy p src (if (fx< have n) have n))
+      p))
+
+  ;; A new buffer of exactly n bytes of 170, the pattern that a refused call must leave alone.
+  (def filled ((n i64)) -> int (!io !ffi)
+    (let ((p (fc/xalloc n)))
+      (fc/c-memset p 170 n)
+      p))
+
+  ;; True iff the n > 0 bytes at p are all 170: the first one is, and each equals the one before it.
+  (def filled? ((p int) (n i64)) -> bool !ffi
+    (and (fx= (fc/rd-u8 p 0) 170) (fx= (fc/c-memcmp p (fc/ptr-add p 1) (fx- n 1)) 0)))
+
+  ;; An app on the compact slab, which must be created.
+  (def compact-app () -> int (!io !ffi)
+    (let ((app (fc/c-am-create-cfg 63 (fc/c-slab-preset 1))))
+      (ok! (not (= app 0)) "errpaths app")
+      app))
+
+  ;; The same with a turn open, so its context allocates into the frame arena and can
+  ;; see the nursery and old generation, as engine code does.
+  (def fresh-app () -> int (!io !ffi)
+    (let ((app (compact-app)))
+      (eq! (fc/c-am-turn-begin app 0) 0 "errpaths turn begin")
+      app))
+
+  ;; The execution context embedded in app.
+  (def app-ctx ((app int)) -> int !ffi (fc/c-app-ptr app 3))
+
+  ;; Clear the sticky trap and refill both budgets. Each hostile call gets this first,
+  ;; because a trapped context would otherwise keep reporting the earlier error.
+  (def reset-ctx! ((ctx int)) -> i64 !ffi
+    (progn (fc/c-ctx-set-trap ctx 0) (fc/c-ctx-set-budgets ctx 1000000000 1000000000) 0))
+
+  ;; Set only the work budget, keeping fuel ample, for the work-exhaustion cases.
+  (def set-work! ((ctx int) (work i64)) -> i64 !ffi
+    (progn (fc/c-ctx-set-trap ctx 0) (fc/c-ctx-set-budgets ctx 1000000000 work) 0))
+
+  ;; Bytes in use in the arena that ctx allocates into.
+  (def ctx-used ((ctx int)) -> i64 !ffi (fc/c-arena-used (abi-field "AmExecCtx" "arena" ctx)))
+
+  ;; A runtime string that must build, for cases whose subject is a later call.
+  (def mk-str ((ctx int) (s str)) -> int (!io !ffi)
+    (let* ((n (len s)) (p (fc/xalloc n)) (ep (fc/xalloc 4)))
+      (ffi-write-bytes p n s)
+      (let ((v (fc/c-rt-mk-str ctx p n ep)))
+        (eq! (fc/rd-i32 ep 0) 0 "errpaths mk-str")
+        (fc/xfree ep) (fc/xfree p)
+        v)))
+
+  ;; A runtime vector of the first n values in a native AmVal array, which must build.
+  (def mk-vec-of ((ctx int) (vals int) (n i64)) -> int (!io !ffi)
+    (let* ((ep (fc/xalloc 4)) (a (exact vals (fx* n 8) (fx* n 8))) (v (fc/c-rt-mk-vec ctx a n ep)))
+      (eq! (fc/rd-i32 ep 0) 0 "errpaths mk-vec")
+      (fc/xfree a) (fc/xfree ep)
+      v))
+
+  ;; A struct value with tag and the first n fields in a native array, which must build.
+  (def mk-struct ((ctx int) (tag i64) (fields int) (n i64)) -> int (!io !ffi)
+    (let* ((ep (fc/xalloc 4)) (a (exact fields (fx* n 8) (fx* n 8))) (v (fc/c-rt-mk-struct ctx tag a n ep)))
+      (eq! (fc/rd-i32 ep 0) 0 "errpaths mk-struct")
+      (fc/xfree a) (fc/xfree ep)
+      v))
+
+  ;; The error code a runtime call left in ep.
+  (def err-of ((ep int)) -> i64 !ffi (fc/rd-i32 ep 0))
+
+  ;; A valid module whose init loads one constant, with identity update and a box
+  ;; view. The constant comes first, so string-table offsets stay easy to compute
+  ;; when a test corrupts the built bytes and reseals them.
+  (def minimal-module ((desc (list i64)) (kind i64) (payload i64)) -> (pair int i64) (!io !ffi)
+    (let* ((b (bc/bc-new))
+           (_ (bc/bc-desc-list! b desc))
+           (ci (bc/bc-const b kind payload))
+           (f (bc/bc-fn b 0 2 0))
+           (u (bc/bc-fn b 2 8 1))
+           (v (bc/bc-fn b 1 16 2)))
+      (bc/bc-ldc! f 0 ci) (bc/bc-ret! f 0)
+      (bc/bc-emit-update-id! u)
+      (bc/bc-emit-box-view! v 1)
+      (let ((out (bc/bc-build b))) (bc/bc-free b) out)))
+
+  ;; The plain integer-state module: init 7, identity update, box view.
+  (def box-module () -> (pair int i64) (!io !ffi) (minimal-module (list 0 0 2) 1 7))
+
+  ;; The schema of the heap state: a list of text.
+  (def heap-desc () -> (list i64) (list 0 0 4 3))
+
+  ;; Make f return the state ("new" "old"). The tail pair is frozen, so the first collection moves it and "old" into the old
+  ;; generation, while the head pair and "new" go to the nursery. f needs 8 registers.
+  (def heap-init! ((f (pair int i64))) -> i64 (!io !ffi)
+    (progn
+      (bc/bc-lds! f 1 "old") (bc/bc-nil! f 2) (bc/bc-cons! f 3 1) (bc/bc-prim! f 6 3 11)
+      (bc/bc-lds! f 5 "new") (bc/bc-cons! f 0 5) (bc/bc-ret! f 0)))
+
+  ;; The module of that state, with identity update and a box view.
+  (def heap-module () -> (pair int i64) (!io !ffi)
+    (let* ((b (bc/bc-new)) (_ (bc/bc-desc-list! b (heap-desc)))
+           (f (bc/bc-fn b 0 8 0)) (u (bc/bc-fn b 2 8 1)) (v (bc/bc-fn b 1 16 2)))
+      (heap-init! f)
+      (bc/bc-emit-update-id! u)
+      (bc/bc-emit-box-view! v 1)
+      (let ((out (bc/bc-build b))) (bc/bc-free b) out)))
+
+  ;; The text of v must be s.
+  (def- text! ((ctx int) (v int) (s str) (what str)) -> i64 (!io !ffi)
+    (let ((pp (fc/xalloc 8)) (np (fc/xalloc 4)) (n (len s)) (want (fc/xalloc (len s))))
+      (ffi-write-bytes want n s)
+      (eq! (fc/c-val-get-str ctx v pp np) 1 what)
+      (eq! (fc/rd-u32 np 0) n (cat what ", length"))
+      (eq! (fc/c-memcmp (ffi-read-ptr pp 0) want n) 0 what)
+      (fc/xfree want) (fc/xfree np) (fc/xfree pp)))
+
+  ;; The committed state of app must be ("new" "old") with nur bytes in the committed nursery and old in the committed old
+  ;; generation. A string and a pair take 16 and 24 bytes.
+  (def heap-held! ((app int) (nur i64) (old i64) (what str)) -> i64 (!io !ffi)
+    (let* ((ctx (app-ctx app)) (ep (fc/xalloc 4)) (st (fc/c-app-u64 app 0)) (tail (fc/c-rt-cdr ctx st ep)))
+      (eq! (fc/c-arena-used (fc/c-app-ptr app (fx+ 5 (fc/c-app-get app 8)))) nur (cat what " holds nursery bytes"))
+      (eq! (fc/c-arena-used (fc/c-app-ptr app (fx+ 7 (fc/c-app-get app 9)))) old (cat what " holds old generation bytes"))
+      (text! ctx (fc/c-rt-car ctx st ep) "new" (cat what " head"))
+      (text! ctx (fc/c-rt-car ctx tail ep) "old" (cat what " tail"))
+      (eq! (fc/c-rt-cdr ctx tail ep) 1 (cat what " end"))
+      (fc/xfree ep)))
+
+  ;; A slab config copied from the compact preset, with the u32 at off set to v. A host can configure any size that
+  ;; am_slab_config_valid admits, so a limit set here is one that the core allocated for.
+  (def slab-with ((off i64) (v i64)) -> int (!io !ffi)
+    (let ((cfg (exact (fc/c-slab-preset 1) (abi-size "AmSlabConfig") (abi-size "AmSlabConfig"))))
+      (fc/wr-u32! cfg off v)
+      (eq! (fc/c-am-slab-valid cfg) 1 "errpaths slab config")
+      cfg))
+
+  ;; Step app with the events of builder e in a buffer of exactly their length.
+  (def step ((app int) (e int) (pe int) (me int)) -> i64 (!io !ffi)
+    (let* ((n (fc/ev-len e)) (b (exact (fc/ev-buf e) n n)) (rc (fc/c-am-step app b n pe me)))
+      (fc/xfree b)
+      rc))
+
+  ;; Fill e with the ordinary first batch: one viewport, no flags.
+  (def viewport! ((e int)) -> i64 (!io !ffi) (progn (fc/ev-begin! e 0 0 0) (fc/ev-viewport! e 48 1600 1600 1)))
+
+  ;; Step an app with one viewport and commit the patch, so it has a tree and nonzero epochs.
+  (def boot! ((app int)) -> i64 (!io !ffi)
+    (let ((e (fc/ev-new 256)) (pe (fc/xalloc 72)) (me (fc/xalloc 32)))
+      (viewport! e)
+      (eq! (step app e pe me) 2 "errpaths bootstrap patch")
+      (eq! (fc/c-am-commit app (fc/rd-u64 pe 0)) 0 "errpaths bootstrap commit")
+      (fc/xfree me) (fc/xfree pe) (fc/ev-free e)
+      0))
+
+  ;; A named range of memory: (name . (live address . (copy . length))).
+  (def- keep ((name str) (p int) (n i64)) -> (pair str (pair int (pair int i64))) (!io !ffi)
+    (cons name (cons p (cons (exact p n n) n))))
+
+  ;; The header of the arena at a, then the bytes in use in it. The header comes first, so a lost arena is named before the
+  ;; old bytes behind it are compared.
+  (def- keep-arena ((name str) (a int)) -> (list (pair str (pair int (pair int i64)))) (!io !ffi)
+    (list (keep name a (abi-size "AmArena"))
+          (keep (cat "bytes of the " name) (abi-field "AmArena" "base" a) (abi-field "AmArena" "used" a))))
+
+  ;; The arenas that a refusal must leave alone. The spare nursery and old generation count too, because rollback empties
+  ;; them and they are empty before. Only an open turn owns what is in scratch, so a refused step may empty that one.
+  (def- keep-arenas ((app int)) -> (list (pair str (pair int (pair int i64)))) (!io !ffi)
+    (append (keep-arena "frame arena" (fc/c-app-ptr app 4))
+      (append (keep-arena "first nursery" (fc/c-app-ptr app 5))
+        (append (keep-arena "second nursery" (fc/c-app-ptr app 6))
+          (append (keep-arena "first old generation" (fc/c-app-ptr app 7))
+            (append (keep-arena "second old generation" (fc/c-app-ptr app 8))
+              (if (fx= (abi-field "AmApp" "turn_state" app) 0)
+                nil
+                (keep-arena "scratch arena" (fc/ptr-add app (abi-off "AmApp" "scratch.base"))))))))))
+
+  ;; The code slot that app runs, with its image, constants and strings. A refused reload may only have written the other
+  ;; slot. The image holds its own length and counts, all zero in a slot that never held one.
+  (def- keep-code ((app int)) -> (list (pair str (pair int (pair int i64)))) (!io !ffi)
+    (let* ((first (fx= (abi-field "AmApp" "code_active" app) 0)) (slot (fc/c-app-ptr app (if first 9 10)))
+           (bc (abi-field "AmCodeSlot" "bc" slot)))
+      (append
+        (list (keep "active code slot" slot (abi-size "AmCodeSlot"))
+              (keep "bytecode" bc (fc/rd-u32 bc 8))
+              (keep "constants" (abi-field "AmCodeSlot" "consts" slot) (fx* 8 (fc/rd-u32 bc 24)))
+              (keep "string table" (fc/c-app-ptr app (if first 13 14)) (fx* 8 (fc/rd-u32 bc 28))))
+        (keep-arena "code strings" (fc/c-app-ptr app (if first 11 12))))))
+
+  ;; Copies of everything that a refusal must leave as it was. The committed fields are the active slot, arena and tree, both
+  ;; epochs, the frame sequence, the viewport, the state value, the pending requests and the effect length, which lie side
+  ;; by side in AmApp. The 8 bytes behind them, just before the turn state, are the next turn token, which a refused turn may
+  ;; use up.
+  (def committed ((app int)) -> (list (pair str (pair int (pair int i64)))) (!io !ffi)
+    (append
+      (list (keep "code epoch" (fc/ptr-add app (abi-off "AmApp" "committed_code_epoch")) 4)
+            (keep "view epoch" (fc/ptr-add app (abi-off "AmApp" "committed_view_epoch")) 4)
+            (keep "frame sequence" (fc/ptr-add app (abi-off "AmApp" "committed_frame_seq")) 4)
+            (keep "state" (fc/ptr-add app (abi-off "AmApp" "committed_state")) 8)
+            (keep "committed fields" (fc/ptr-add app (abi-off "AmApp" "code_active"))
+              (fx- (fx- (abi-off "AmApp" "turn_state") 8) (abi-off "AmApp" "code_active")))
+            (keep "turn state" (fc/ptr-add app (abi-off "AmApp" "turn_state")) 4)
+            (keep "turn token" (fc/ptr-add app (abi-off "AmApp" "turn.token")) 8)
+            (keep "committed tree" (fc/c-app-ptr app (fc/c-app-get app 10)) (fc/c-app-get app 5)))
+      (append (keep-arenas app) (keep-code app))))
+
+  ;; The name of the first range in snap that no longer holds the bytes that were copied from it, or "".
+  (def changed ((snap (list (pair str (pair int (pair int i64)))))) -> str !ffi
+    (if (null snap)
+      ""
+      (let* ((r (car snap)) (at (cdr r)) (copy (cdr at)))
+        (if (fx= (fc/c-memcmp (car at) (car copy) (cdr copy)) 0) (changed (cdr snap)) (car r)))))
+
+  ;; Free the copies in snap.
+  (def- drop-copies! ((snap (list (pair str (pair int (pair int i64)))))) -> i64 !ffi
+    (if (null snap) 0 (progn (fc/xfree (cadr (cdr (car snap)))) (drop-copies! (cdr snap)))))
+
+  ;; What a refusal must leave as it was: everything that committed copied into snap. The app must be free for the next call.
+  (def committed-same! ((app int) (snap (list (pair str (pair int (pair int i64))))) (what str)) -> i64 (!io !ffi)
+    (progn
+      (eq! (abi-field "AmApp" "busy" app) 0 (cat what " leaves the app"))
+      (let ((lost (changed snap))) (ok! (equal lost "") (cat what " keeps the " lost)))
+      (drop-copies! snap)))
+
+  ;; Stepping app with the events of e must be refused with want and commit nothing.
+  (def refused-step! ((app int) (e int) (want i64) (what str)) -> i64 (!io !ffi)
+    (let ((snap (committed app)) (pe (fc/xalloc 72)) (me (fc/xalloc 32)))
+      (eq! (step app e pe me) want what)
+      (committed-same! app snap what)
+      (fc/xfree me) (fc/xfree pe))))

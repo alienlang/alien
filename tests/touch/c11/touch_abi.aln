@@ -54,17 +54,39 @@
        ("turn.work_mark" 195632 i64) ("turn.staged_scroll_count" 197716 u32) ("turn.staged_edit_count" 197724 u32)
        ("turn.effect_count" 197728 u32) ("turn.fast_scroll_state" 197755 u8) ("ctx" 197784 "AmExecCtx")
        ("ctx.arena" 197792 (* "AmArena")) ("ctx.fuel" 197872 i64) ("ctx.work" 197880 i64) ("ctx.trap" 197892 i32)
-       ("stats.last_patch_ops" 197920 u32) ("turn" 195520 "AmTurn"))
+       ("stats.last_patch_ops" 197920 u32) ("scratch.base" 288 (* u8)) ("scratch.cap" 296 size)
+       ("turn.vp.safe_top" 195572 i32)
+       ("turn.vp.keyboard_bot" 195592 i32) ("turn" 195520 "AmTurn"))
       ("AmExecCtx" nil 120
        ("app" 0 (* "AmApp")) ("arena" 8 (* "AmArena")) ("spaces[0]" 16 (*c "AmArena")) ("nspaces" 80 u32) ("depth" 84 u32)
-       ("fuel" 88 i64) ("work" 96 i64) ("trap" 108 i32) ("code_slot" 112 (* void)))
+       ("fuel" 88 i64) ("work" 96 i64) ("trap" 108 i32) ("code_slot" 112 (* void)) ("cap_mask" 104 u32))
       ("AmSlabConfig" nil 68
-       ("tree_snapshot_bytes" 24 u32 smoke) ("code_str_arena_bytes" 60 u32))
-      ("AmPw" smoke 24
-       ("len" 12 u32))
+       ("tree_snapshot_bytes" 24 u32) ("code_str_arena_bytes" 60 u32) ("frame_arena_bytes" 0 u32)
+       ("state_nursery_bytes" 4 u32) ("old_gen_bytes" 8 u32) ("layout_scratch_bytes" 12 u32)
+       ("patch_buf_bytes" 16 u32) ("effect_buf_bytes" 20 u32) ("mmq_buf_bytes" 28 u32) ("mcache_slots" 32 u32)
+       ("mcache_max_entries" 36 u32) ("mcache_pool_bytes" 40 u32) ("reload_amst_bytes" 44 u32)
+       ("bc_max_bytes" 48 u32) ("bc_max_consts" 52 u32) ("bc_max_strs" 56 u32) ("bc_verify_scratch_bytes" 64 u32))
+      ("AmPw" nil 24
+       ("buf" 0 (* u8)) ("cap" 8 u32) ("len" 12 u32) ("ops" 16 u32) ("count_only" 20 bool) ("overflow" 21 bool))
+      ("AmEfWriter" nil 24
+       ("len" 12 u32) ("count" 16 u32))
+      ("AmEvRec" nil 64
+       ("kind" 0 u8) ("arg0" 16 i64) ("arg3_u" 44 u32) ("aux_seq" 52 u32) ("str" 56 (*c u8)))
+      ("AmTapeReplayReport" dev 24 ("failed_turn_idx" 4 i32) ("reload" 8 "AmLiveReloadReport"))
+      ("AmDevTape" dev 197152
+       ("ckpt_amst[0]" 0 u8) ("ckpt_len" 65536 u32) ("ckpt_schema_hash" 65544 u64) ("has_ckpt" 131092 bool)
+       ("ev_off[0]" 196632 u32) ("ev_len[0]" 196888 u32) ("turn_count" 197144 u32))
+      ("AmBpOp" nil 136 ("prop_id" 20 u16) ("str" 48 (*c u8)) ("str_len" 56 u32) ("payload" 120 (*c u8)))
+      ("AmFlexItem" nil 32) ("AmLazyIn" nil 56) ("AmLazyOut" nil 56) ("AmBcView" nil 112)
+      ("AmWave3EnvBlock" nil 16 ("safe_left" 0 i32) ("safe_right" 4 i32) ("keyboard_bot" 8 i32))
+      ("AmMKey" nil 32 ("max_w_q4" 12 i32) ("text" 16 (*c u8)) ("text_len" 24 u16))
+      ("AmAmbpStreamReader" nil 40 ("dst_used" 12 u32) ("started" 32 u8) ("aborted" 34 u8))
+      ("AmAmbsHostGate" nil 72 ("applied_epoch" 52 u32) ("applied_seq" 56 u32) ("has_inflight" 69 u8))
+      ("AmVarList" nil 24) ("AmPrimSection" nil 24) ("AmPrimPinned" nil 16)
+      ("AmVarListWindow" nil 40 ("window_origin_y_q4" 8 i64) ("content_h_q4" 16 i64) ("clamped_scroll_q4" 32 i64))
+      ("AmAppStats" nil 32 ("frame_arena_peak" 8 u32))
       ("AmPatchEnvelope" nil 72
-       ("pending_token" 0 u64) ("measure_env_gen" 12 u32 smoke) ("patch_bytes" 16 (*c u8) smoke)
-       ("patch_len" 24 u32 smoke))
+       ("pending_token" 0 u64) ("measure_env_gen" 12 u32 smoke) ("patch_bytes" 16 (*c u8)) ("patch_len" 24 u32))
       ("AmVNodeObj" nil 152
        ("lazy_max_overscan" 42 u16) ("scroll_target_y_q4" 48 i64) ("style" 64 "AmLayoutStyle")
        ("props" 128 (* "AmPropEntry"))
@@ -85,21 +107,24 @@
        ("staged_next_effect_id" 128 u32) ("pending_async_count" 132 u32) ("is_reload" 2233 bool))
       ("AmCodeSlot" nil 176
        ("loaded" 0 bool) ("is_aot" 1 bool) ("aot" 8 (*c "AmAotVTable")) ("desc" 32 (*c u8))
-       ("desc_len" 40 u32) ("hdr.entry_migrate" 104 u16))
+       ("desc_len" 40 u32) ("bc" 48 (* u8)) ("consts" 128 (* u64)) ("hdr.entry_migrate" 104 u16))
       ("AmPropEntry" nil 16
        ("prop_id" 0 u16) ("is_str" 2 u8) ("i32_val" 4 i32) ("str_val" 8 u64))
       ("AmTNode" nil 144
-       ("node_id" 8 u32) ("first_child" 16 u32) ("child_count" 20 u32) ("flags" 33 u8)
-       ("jump_seq" 96 u32) ("eff_scroll" 104 i64) ("max_scroll" 112 i64))
+       ("key" 0 i64) ("node_id" 8 u32) ("first_child" 16 u32) ("child_count" 20 u32) ("kind" 32 u8) ("flags" 33 u8)
+       ("x" 44 i32) ("y" 48 i32) ("w" 52 i32) ("h" 56 i32) ("jump_seq" 96 u32) ("eff_scroll" 104 i64) ("max_scroll" 112 i64))
       ("AmTreeHdr" nil 64
-       ("node_count" 4 u32) ("main_root" 12 u32) ("present_count" 16 u32) ("present_off" 20 u32))
+       ("node_count" 4 u32) ("main_root" 12 u32) ("present_count" 16 u32) ("present_off" 20 u32)
+       ("env_off" 56 u32))
       ("AmTPresent" nil 16
        ("root" 4 u32))
       ("AmMeasureEnvelope" nil 32
        ("pending_token" 0 u64) ("ammq_bytes" 16 (*c u8)) ("ammq_len" 24 u32))
       ("AmAotVTable" nil 72
-       ("fn_init" 32 (fn i32 (* "AmExecCtx") (* u64)))
-       ("fn_update" 40 (fn i32 (* "AmExecCtx") u64 u64 (* u64)))
+       ("abi_version" 0 u32) ("cap_mask" 4 u32) ("schema_hash" 8 u64) ("schema_desc" 16 (*c u8))
+       ("schema_desc_len" 24 u32) ("fn_init" 32 (fn i32 (* "AmExecCtx") (* u64)))
+       ("fn_update" 40 (fn i32 (* "AmExecCtx") u64 u64 (* u64))) ("fn_view" 48 (fn i32 (* "AmExecCtx") u64 (* u64)))
+       ("fn_render_row" 56 (fn i32 (* "AmExecCtx") u64 i64 i64 (* u64)))
        ("fn_migrate" 64 (fn i32 (* "AmExecCtx") u64 u64 (* u64))))
       ("AmStructObj" nil 16
        ("hdr.kind_tag" 0 u8) ("hdr.arena_id" 1 u8) ("hdr.payload_len" 4 u32)
@@ -139,7 +164,15 @@
        ("measure_text" 96 (fn i32 (* void) u16 u16 i32 i32 u16 (*c u8) u16 (* i32) (* i32))))
       ("AmAnimEngine" nil 7192)
       ("AmAnimHandle" nil 4
-       ("slot" 0 u16) ("generation" 2 u16))))
+       ("slot" 0 u16) ("generation" 2 u16))
+      ("AmSpringConfig" nil 40
+       ("stiffness" 0 f64) ("damping" 8 f64) ("mass" 16 f64) ("pos_eps" 24 f64) ("vel_eps" 32 f64))
+      ("AmDecayConfig" nil 56
+       ("decel_per_ms" 0 f64) ("vel_eps" 8 f64) ("min_bound" 16 f64) ("max_bound" 24 f64)
+       ("rubber_dim" 32 f64) ("rubber_coeff" 40 f64) ("has_bounds" 48 bool) ("bounce_back" 49 bool))
+      ("AmAnimOut" nil 12
+       ("settled" 6 u8) ("value" 8 i32))
+      ("AmHeroRect" nil 24)))
 
   ;; Rows (C-expression condition value).
   (def- const-rows () -> (list any)
@@ -161,6 +194,7 @@
       ("AM_BC_MAX_STR_POOL" nil 2097152) ("AM_BC_MAX_FNS" nil 4096) ("AM_BC_MAX_CODE_WORDS" nil 524288)
       ("AM_BC_MAX_LOCALS" nil 64) ("AM_BC_MAX_ARITY" nil 16) ("AM_ROLLOVER_LIMIT" nil 4294967040)
       ("AM_MAX_PATCH_OPS" nil 65536)
+      ("sizeof(((AmDevTape *)0)->ckpt_amst)" dev 65536) ("sizeof(((AmDevTape *)0)->ev_buf)" dev 65536)
       ("AM_OK" phase0 0) ("AM_ERR_RELOAD_SEQ" phase0 -29) ("AM_I_MOB_MIN" phase0 -288230376151711744)
       ("AM_I_MOB_MAX" phase0 288230376151711743) ("AM_MAGIC_AMBP" phase0 1346522433) ("AM_MAGIC_AMEV" phase0 1447382337)
       ("AM_MAGIC_AMEF" phase0 1178946881) ("AM_MAGIC_AMMQ" phase0 1364020545) ("AM_MAGIC_AMMR" phase0 1380797761)
@@ -224,6 +258,27 @@
       ("am_anim_spring_retarget" nil bool (* "AmAnimEngine") "AmAnimHandle" f64)
       ("am_anim_get_state" nil bool (*c "AmAnimEngine") "AmAnimHandle" (* f64) (* f64))
       ("am_anim_hero_get_rect" nil bool (*c "AmAnimEngine") "AmAnimHandle" (* "AmHeroRect"))
+      ("am_rt_struct_pred" nil u64 (* "AmExecCtx") u64 u32 (* i32))
+      ("am_insets_admit" nil i32 (* "AmApp") (*c "AmEvRec") (*c "AmEvRec"))
+      ("am_reconcile_recovery" nil i32 (* "AmApp"))
+      ("am_app_hot_reload" dev i32 (* "AmApp") (*c u8) size (*c u8) size (* "AmPatchEnvelope") (* "AmMeasureEnvelope"))
+      ("am_sd_index" dev i32 (* "AmExecCtx") (*c u8) u32 (* (* u32)) (* u32))
+      ("am_reload_client_mac" dev void (*c u8) (*c u8) (*c u8) u64 (*c u8) u32 (* u8))
+      ("am_anim_init" nil void (* "AmAnimEngine"))
+      ("am_anim_active_count" nil u32 (*c "AmAnimEngine"))
+      ("am_anim_tick" nil u32 (* "AmAnimEngine") u32 (* "AmAnimOut") u32)
+      ("am_anim_rubber_band" nil f64 f64 f64 f64)
+      ("am_anim_project_resting" nil f64 f64 f64 f64)
+      ("am_anim_pick_detent" nil u32 f64 f64 f64 (*c f64) u32)
+      ("am_anim_to_fixed" nil i32 f64 (enum "AmAnimValueFormat"))
+      ("am_t_anim_decay_default" nil void f64 (* "AmDecayConfig"))
+      ("am_t_anim_hero_eval" nil void (*c "AmHeroRect") (*c "AmHeroRect") f64 (* "AmHeroRect"))
+      ("am_t_anim_spring_start" nil "AmAnimHandle" (* "AmAnimEngine") u32 u8 u8 f64 f64 f64 (*c "AmSpringConfig"))
+      ("am_t_anim_decay_start" nil "AmAnimHandle" (* "AmAnimEngine") u32 u8 u8 f64 f64 (*c "AmDecayConfig"))
+      ("am_t_anim_snap_detent" nil "AmAnimHandle" (* "AmAnimEngine") u32 u8 u8 f64 f64 f64 (*c f64) u32
+       (*c "AmSpringConfig") (* u32))
+      ("am_t_anim_hero_start" nil "AmAnimHandle" (* "AmAnimEngine") u32 (*c "AmHeroRect") (*c "AmHeroRect")
+       f64 f64 f64 (*c "AmSpringConfig"))
       ("am_i_mob_in_range" phase0 bool i64)
       ("am_mob_add" phase0 bool i64 i64 (* i64))
       ("am_mob_sub" phase0 bool i64 i64 (* i64))

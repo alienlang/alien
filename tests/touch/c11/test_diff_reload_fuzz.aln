@@ -6,6 +6,33 @@
 (import touch_bc_builder :as bc)
 (import diff_reload_common :as dr)
 (import diff_reload_mods :as dm)
+(import touch_abi :only (abi-const abi-field abi-off abi-set abi-size))
+
+;; Tape and mock fields through the shared ABI table, by the ids at the call sites. An unknown id is an error. Ids 4 and 5
+;; of the getter are the sizes of the checkpoint and event buffers, which the table ties to the C declarations.
+(def- c-tape-sizeof () -> i64 (abi-size "AmDevTape"))
+(def- c-tape-get ((tape int) (id i64)) -> int !ffi
+  (cond ((fx= id 0) (abi-field "AmDevTape" "has_ckpt" tape)) ((fx= id 1) (abi-field "AmDevTape" "ckpt_len" tape))
+        ((fx= id 2) (abi-field "AmDevTape" "ckpt_schema_hash" tape)) ((fx= id 3) (abi-field "AmDevTape" "turn_count" tape))
+        ((fx= id 4) (abi-const "sizeof(((AmDevTape *)0)->ckpt_amst)"))
+        ((fx= id 5) (abi-const "sizeof(((AmDevTape *)0)->ev_buf)"))
+        (t (error (cat "c-tape-get: no field " (str id))))))
+
+;; Store the low 32 bits of v in a tape field, or for id 4 flip bits of the first checkpoint byte.
+(def- c-tape-set ((tape int) (id i64) (v int)) -> i64 !ffi
+  (let ((w (int (mod v 4294967296))))
+    (cond ((fx= id 0) (abi-set "AmDevTape" "ckpt_len" tape w))
+          ((fx= id 1) (abi-set "AmDevTape" "turn_count" tape w))
+          ((fx= id 2) (abi-set "AmDevTape" "ev_off[0]" tape w))
+          ((fx= id 3) (abi-set "AmDevTape" "ev_len[0]" tape w))
+          ((fx= id 4) (ffi-write-u8 tape (abi-off "AmDevTape" "ckpt_amst[0]") (fxxor (abi-field "AmDevTape" "ckpt_amst[0]" tape) (fxand w 255))))
+          (t (error (cat "c-tape-set: no field " (str id)))))
+    0))
+(def- c-mock-sizeof () -> i64 (abi-size "AmMockUIKit"))
+(def- c-mock-get ((m int) (id i64)) -> i64 !ffi
+  (cond ((fx= id 0) (abi-field "AmMockUIKit" "mutation_calls" m)) ((fx= id 1) (abi-field "AmMockUIKit" "reset_calls" m))
+        ((fx= id 2) (abi-field "AmMockUIKit" "next_slot" m)) ((fx= id 3) (abi-field "AmMockUIKit" "root_id" m))
+        (t (error (cat "c-mock-get: no field " (str id))))))
 
 ;; Dev-only hot-reload, AMDP, AmDevTape, and iOS host FFI declarations.
 (extern-c c-reload-strict "am_app_hot_reload"
@@ -16,17 +43,12 @@
   ((app c-ptr) (bc c-ptr) (bl u64) (vp c-ptr) (vl u64) (fl u32) (pe c-ptr) (me c-ptr) (rep c-ptr)) -> i32)
 (extern-c c-apply-delta "am_bc_apply_delta"
   ((base c-ptr) (lb u64) (amdp c-ptr) (la u64) (out c-ptr) (ocap u64) (olen c-ptr)) -> i32)
-(extern-c c-tape-sizeof "am_t_tape_sizeof" () -> u64)
-(extern-c c-tape-get "am_t_tape_get" ((t c-ptr) (id i32)) -> u64)
-(extern-c c-tape-set "am_t_tape_set" ((t c-ptr) (id i32) (v u32)) -> void)
 (extern-c c-tape-init "am_dev_tape_init" ((t c-ptr)) -> void)
 (extern-c c-tape-ckpt "am_dev_tape_checkpoint" ((t c-ptr) (app c-ptr)) -> i32)
 (extern-c c-tape-rec "am_dev_tape_record" ((t c-ptr) (ev c-ptr) (n u64)) -> i32)
 (extern-c c-tape-replay "am_dev_tape_replay_reload"
   ((app c-ptr) (t c-ptr) (bc c-ptr) (bl u64) (fl u32) (pe c-ptr) (me c-ptr) (rep c-ptr)) -> i32)
-(extern-c c-mock-sizeof "am_t_mock_sizeof" () -> u64)
 (extern-c c-mock-init "am_mock_uikit_init" ((m c-ptr)) -> void)
-(extern-c c-mock-get "am_t_mock_get" ((m c-ptr) (id i32)) -> u32)
 (extern-c c-ios-create "am_t_ios_host_create" ((mask u32) (m c-ptr)) -> c-ptr)
 (extern-c c-ios-destroy "am_ios_host_destroy" ((h c-ptr)) -> void)
 (extern-c c-ios-load "am_ios_host_load_bytecode" ((h c-ptr) (bc c-ptr) (n u64)) -> i32)
@@ -919,7 +941,7 @@
     (let ((rc (dr/drive-measures app (c-tape-replay app tp3 (car burn) (cdr burn) 1 pe me rep) pe me)))
       (fc/check-eq! rc 2 "s7 burn replay ok")
       (fc/check-eq! (fc/rd-u32 rep 0) 64 "s7 64 replayed")
-      (fc/check-eq! (fc/rd-i32 rep 4) -1 "s7 no fail turn")
+      (fc/check-eq! (abi-field "AmTapeReplayReport" "failed_turn_idx" rep) -1 "s7 no fail turn")
       (if (fx= rc 2)
         (progn
           (fc/require! (fx= (fc/c-am-commit app (fc/rd-u64 pe 0)) 0) "s7 burn commit")
@@ -928,7 +950,7 @@
         0))
     (let ((s3 (dm/snap-take app)))
       (fc/check-eq! (c-tape-replay app tp3 (car huge) (cdr huge) 1 pe me rep) -5 "s7 huge fuel")
-      (fc/check-eq! (fc/rd-i32 rep 4) 0 "s7 fail turn 0")
+      (fc/check-eq! (abi-field "AmTapeReplayReport" "failed_turn_idx" rep) 0 "s7 fail turn 0")
       (dm/snap-assert-unchanged app s3)
       (dm/snap-free s3))
     (fc/xfree rep) (fc/xfree me) (fc/xfree pe) (fc/ev-free ev)
@@ -961,7 +983,7 @@
     (let ((rc (dr/drive-measures app (c-tape-replay app tape (car tgt) (cdr tgt) 1 pe me rep) pe me)))
       (fc/check-eq! rc 2 "s7 replay ok")
       (fc/check-eq! (fc/rd-u32 rep 0) 10 "s7 10 replayed")
-      (fc/check-eq! (fc/rd-i32 rep 4) -1 "s7 failed -1")
+      (fc/check-eq! (abi-field "AmTapeReplayReport" "failed_turn_idx" rep) -1 "s7 failed -1")
       (fc/require! (fx= (fc/c-am-commit app (fc/rd-u64 pe 0)) 0) "s7 replay commit")
       (fc/check-eq! (fc/val-to-i59 (fc/c-app-u64 app 0)) 10230 "s7 st 10230"))
     (fc/c-am-destroy app)
@@ -971,7 +993,7 @@
       (fc/check-eq! (fc/val-to-i59 (fc/c-app-u64 a2 0)) 4 "s7 a2 st 4")
       (let ((s2 (dm/snap-take a2)))
         (fc/check-eq! (c-tape-replay a2 tape (car trapm) (cdr trapm) 1 pe me rep) -3 "s7 trap div0")
-        (fc/check-eq! (fc/rd-i32 rep 4) 0 "s7 fail 0")
+        (fc/check-eq! (abi-field "AmTapeReplayReport" "failed_turn_idx" rep) 0 "s7 fail 0")
         (dm/snap-assert-unchanged a2 s2) (dm/snap-free s2))
       (fc/check! (fx< (c-tape-replay a2 tape (car base) 16 1 pe me rep) 0) "s7 trunc bc")
       (fc/ev-begin! ev 0 0 0) (fc/ev-ui! ev 2 1 1 0 0 0)

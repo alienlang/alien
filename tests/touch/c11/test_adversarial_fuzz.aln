@@ -4,11 +4,14 @@
 
 (import touch_ffi_core :as fc)
 (import touch_bc_builder :as bc)
+(import touch_abi :only (abi-field abi-size))
+
+;; Mock size and mutation count by the shared ABI table.
+(def- c-mock-sizeof () -> i64 (abi-size "AmMockUIKit"))
+(def- c-mock-mutations ((m int)) -> i64 !ffi (abi-field "AmMockUIKit" "mutation_calls" m))
 
 ;; iOS mock host FFI bindings (linked with ext/touch/ios/*.c + -DAM_TEST_WITH_IOS).
-(extern-c c-mock-sizeof "am_t_mock_sizeof" () -> u64)
 (extern-c c-mock-init "am_mock_uikit_init" ((m c-ptr)) -> void)
-(extern-c c-mock-get "am_t_mock_get" ((m c-ptr) (id i32)) -> u32)
 (extern-c c-ios-create "am_t_ios_host_create" ((mask u32) (m c-ptr)) -> c-ptr)
 (extern-c c-ios-destroy "am_ios_host_destroy" ((h c-ptr)) -> void)
 (extern-c c-ios-apply "am_ios_host_apply_patch" ((h c-ptr) (pe c-ptr) (onr c-ptr)) -> i32)
@@ -310,9 +313,9 @@
 (def- ambp-trunc-loop ((host int) (mock int) (seed int) (cut i64) (wlen i64)) -> i64 (!io !ffi)
   (if (fx>= cut wlen)
     0
-    (let* ((before (c-mock-get mock 0))
+    (let* ((before (c-mock-mutations mock))
            (r (apply-patch-raw host seed cut)))
-      (req! (and (fx< (car r) 0) (fx= (cdr r) 0) (fx= (c-mock-get mock 0) before)) "trunc AMBP 0 muts")
+      (req! (and (fx< (car r) 0) (fx= (cdr r) 0) (fx= (c-mock-mutations mock) before)) "trunc AMBP 0 muts")
       (ambp-trunc-loop host mock seed (fx+ cut 1) wlen))))
 
 ;; Decode up to opc ops from AMBP packet mut[0..cur).

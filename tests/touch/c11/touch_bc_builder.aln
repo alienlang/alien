@@ -339,7 +339,10 @@
                             (fx+ (fx* 4 words)
                               (fx+ 4 (fx+ dlen 32))))))))))
            (o (fc/xalloc tot))
-           (sh (fc/c-am-schema-hash (ffi-read-ptr b 64) dlen)))
+           (desc (fc/xalloc dlen)) ; exactly the descriptor, so Valgrind sees a hash that reads past it
+           (_ (fc/c-memcpy desc (ffi-read-ptr b 64) dlen))
+           (sh (fc/c-am-schema-hash desc dlen)))
+      (fc/xfree desc)
       (fc/wr-u32! o 0 1128418625)
       (fc/wr-u16! o 4 1)
       (fc/wr-u16! o 6 0)

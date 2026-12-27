@@ -1,0 +1,536 @@
+;;; tests/touch/c11/errpaths/test_errpaths_limits.aln -- Limits and allocation failure.
+;;;
+;;; The animation engine takes doubles from gesture code, and coverage showed that
+;;; almost none of its nonfinite or out-of-range admission runs in the suites. Layout
+;;; and reconcile take their scratch from a slab tier, and the branches where that
+;;; scratch runs out, including the reconcile fallback that walks the tree instead
+;;; of using a cached order, don't run either. A small scratch cap reaches them
+;;; directly, which is the same state a widget tier reaches with a bigger tree.
+;;;
+;;; A refused animation has to leave the engine without a slot and the next tick
+;;; without a record, so those are checked behind every refusal.
+
+(import touch_ffi_core :as fc)
+(import touch_vnode_helper :as vh)
+(import errpaths_common :as ec)
+(import touch_abi :only (abi-field abi-set abi-size abi-off extern-abi))
+
+(extern-abi c-anim-init "am_anim_init")
+(extern-abi c-anim-count "am_anim_active_count")
+(extern-abi c-anim-tick "am_anim_tick")
+(extern-abi c-rubber "am_anim_rubber_band")
+(extern-abi c-project "am_anim_project_resting")
+(extern-abi c-pick "am_anim_pick_detent")
+(extern-abi c-to-fixed "am_anim_to_fixed")
+(extern-abi c-decay-default "am_t_anim_decay_default")
+(extern-abi c-hero-eval "am_t_anim_hero_eval")
+(extern-abi c-spring-start "am_t_anim_spring_start")
+(extern-abi c-decay-start "am_t_anim_decay_start")
+(extern-abi c-snap "am_t_anim_snap_detent")
+(extern-abi c-hero-start "am_t_anim_hero_start")
+(extern-abi c-get-state "am_anim_get_state")
+(extern-abi c-retarget "am_anim_spring_retarget")
+(extern-abi c-hero-rect "am_anim_hero_get_rect")
+(extern-abi c-recovery "am_reconcile_recovery")
+
+;; A double from its bits, so NaN and infinity don't depend on how Alien folds.
+(def- bits ((u int)) -> f64 (!io !ffi)
+  (let ((p (fc/xalloc 8)))
+    (ffi-write-u64 p 0 u)
+    (let ((v (ffi-read-f64 p 0))) (fc/xfree p) v)))
+
+;; The nonfinite values the admission cases use.
+(def- nan () -> f64 (!io !ffi) (bits 9221120237041090560))
+(def- inf () -> f64 (!io !ffi) (bits 9218868437227405312))
+
+;; A start that returned handle h must have been refused: no handle, no slot taken in eng, and a tick that has nothing to
+;; write into a buffer of exactly the four records it is told.
+(def- refused! ((eng int) (h i64) (what str)) -> i64 (!io !ffi)
+  (let* ((n (fx* 4 (abi-size "AmAnimOut"))) (out (ec/filled n)))
+    (ec/eq! h 65535 what)
+    (ec/eq! (c-anim-count eng) 0 (cat what " takes no slot"))
+    (ec/eq! (c-anim-tick eng 8333 out 4) 0 (cat what " ticks nothing"))
+    (ec/ok! (ec/filled? out n) (cat what " gives no output"))
+    (fc/xfree out)))
+
+;; A valid spring configuration at cfg, ready for one change.
+(def- spring! ((cfg int)) -> i64 !ffi
+  (progn
+    (ffi-write-f64 cfg (abi-off "AmSpringConfig" "stiffness") 400.0)
+    (ffi-write-f64 cfg (abi-off "AmSpringConfig" "damping") 36.0)
+    (ffi-write-f64 cfg (abi-off "AmSpringConfig" "mass") 1.0)
+    (ffi-write-f64 cfg (abi-off "AmSpringConfig" "pos_eps") 0.01)
+    (ffi-write-f64 cfg (abi-off "AmSpringConfig" "vel_eps") 0.01)
+    0))
+
+;; Starting a spring whose configuration field at off holds v must be refused.
+(def- spring-bad! ((eng int) (cfg int) (off i64) (v f64) (what str)) -> i64 (!io !ffi)
+  (progn
+    (spring! cfg)
+    (ffi-write-f64 cfg off v)
+    (refused! eng (c-spring-start eng 1 24 0 0.0 0.0 100.0 cfg) what)))
+
+;; Spring admission, field by field, plus the ratios that overflow even when every
+;; field is finite on its own.
+(def- check-spring ((eng int) (cfg int)) -> i64 (!io !ffi)
+  (let ((k (abi-off "AmSpringConfig" "stiffness")) (c (abi-off "AmSpringConfig" "damping"))
+        (m (abi-off "AmSpringConfig" "mass")) (pe (abi-off "AmSpringConfig" "pos_eps"))
+        (ve (abi-off "AmSpringConfig" "vel_eps")))
+    (spring-bad! eng cfg k (nan) "anim spring with NaN stiffness")
+    (spring-bad! eng cfg k (inf) "anim spring with infinite stiffness")
+    (spring-bad! eng cfg c (inf) "anim spring with infinite damping")
+    (spring-bad! eng cfg m (nan) "anim spring with NaN mass")
+    (spring-bad! eng cfg pe (nan) "anim spring with NaN position epsilon")
+    (spring-bad! eng cfg pe (inf) "anim spring with infinite position epsilon")
+    (spring-bad! eng cfg ve (inf) "anim spring with infinite velocity epsilon")
+    (spring-bad! eng cfg c -1.0 "anim spring with negative damping")
+    (spring-bad! eng cfg m 0.0 "anim spring without mass")
+    (spring-bad! eng cfg pe -1.0 "anim spring with negative position epsilon")
+    (spring-bad! eng cfg ve -1.0 "anim spring with negative velocity epsilon")
+    (spring! cfg) (ffi-write-f64 cfg k 1.0e308) (ffi-write-f64 cfg m 1.0e-308)
+    (refused! eng (c-spring-start eng 1 24 0 0.0 0.0 100.0 cfg) "anim spring whose frequency overflows")
+    (spring! cfg) (ffi-write-f64 cfg k 1.0e-308) (ffi-write-f64 cfg c 1.0e308) (ffi-write-f64 cfg m 1.0e-308)
+    (refused! eng (c-spring-start eng 1 24 0 0.0 0.0 100.0 cfg) "anim spring whose damping ratio overflows")
+    (spring! cfg) (ffi-write-f64 cfg k 1.0e-308) (ffi-write-f64 cfg m 1.0e308)
+    (refused! eng (c-spring-start eng 1 24 0 0.0 0.0 100.0 cfg) "anim spring whose frequency underflows to zero")
+    (spring! cfg)
+    (refused! eng (c-spring-start 0 1 24 0 0.0 0.0 100.0 cfg) "anim spring without an engine")
+    (refused! eng (c-spring-start eng 1 24 0 (nan) 0.0 100.0 cfg) "anim spring from NaN")
+    (refused! eng (c-spring-start eng 1 24 0 0.0 0.0 (inf) cfg) "anim spring toward infinity"))
+  0)
+
+;; A valid bounded decay configuration at cfg.
+(def- decay! ((cfg int)) -> i64 !ffi
+  (progn
+    (ffi-memset cfg 0 (abi-size "AmDecayConfig"))
+    (ffi-write-f64 cfg (abi-off "AmDecayConfig" "decel_per_ms") 0.998)
+    (ffi-write-f64 cfg (abi-off "AmDecayConfig" "vel_eps") 1.0)
+    (ffi-write-f64 cfg (abi-off "AmDecayConfig" "min_bound") 0.0)
+    (ffi-write-f64 cfg (abi-off "AmDecayConfig" "max_bound") 100.0)
+    (ffi-write-f64 cfg (abi-off "AmDecayConfig" "rubber_dim") 400.0)
+    (ffi-write-f64 cfg (abi-off "AmDecayConfig" "rubber_coeff") 0.55)
+    (abi-set "AmDecayConfig" "has_bounds" cfg 1)
+    (abi-set "AmDecayConfig" "bounce_back" cfg 1)
+    0))
+
+;; Starting a decay whose configuration field at off holds v must be refused.
+(def- decay-bad! ((eng int) (cfg int) (off i64) (v f64) (what str)) -> i64 (!io !ffi)
+  (progn
+    (decay! cfg)
+    (ffi-write-f64 cfg off v)
+    (refused! eng (c-decay-start eng 1 31 0 50.0 200.0 cfg) what)))
+
+;; Decay admission, then the hard clamp and the overflowing fling. The clamp cases
+;; start outside the bounds without a bounce, which no suite does.
+(def- check-decay ((eng int) (cfg int) (out int)) -> i64 (!io !ffi)
+  (let ((d (abi-off "AmDecayConfig" "decel_per_ms")) (ve (abi-off "AmDecayConfig" "vel_eps"))
+        (lo (abi-off "AmDecayConfig" "min_bound")) (hi (abi-off "AmDecayConfig" "max_bound"))
+        (rd (abi-off "AmDecayConfig" "rubber_dim")) (rc (abi-off "AmDecayConfig" "rubber_coeff")))
+    (decay-bad! eng cfg d (nan) "anim decay with NaN deceleration")
+    (decay-bad! eng cfg d 0.0 "anim decay that stops at once")
+    (decay-bad! eng cfg d 1.0 "anim decay that never slows")
+    (decay-bad! eng cfg ve (inf) "anim decay with infinite velocity epsilon")
+    (decay-bad! eng cfg ve -1.0 "anim decay with negative velocity epsilon")
+    (decay-bad! eng cfg lo (nan) "anim decay with a NaN lower bound")
+    (decay-bad! eng cfg hi (inf) "anim decay with an infinite upper bound")
+    (decay-bad! eng cfg lo 200.0 "anim decay whose bounds cross")
+    (decay-bad! eng cfg rd (nan) "anim bounce with a NaN rubber dimension")
+    (decay-bad! eng cfg rc (inf) "anim bounce with an infinite rubber coefficient")
+    (decay-bad! eng cfg rd 0.0 "anim bounce without a rubber dimension")
+    (decay-bad! eng cfg rc 0.0 "anim bounce without resistance")
+    (decay! cfg)
+    (refused! eng (c-decay-start 0 1 31 0 50.0 200.0 cfg) "anim decay without an engine")
+    (refused! eng (c-decay-start eng 1 31 0 (nan) 200.0 cfg) "anim decay from NaN")
+    (refused! eng (c-decay-start eng 1 31 0 50.0 (inf) cfg) "anim decay at infinite speed")
+    (abi-set "AmDecayConfig" "bounce_back" cfg 0)
+    (let ((h (c-decay-start eng 2 31 0 150.0 200.0 cfg)))
+      (ec/ok! (not (fx= h 65535)) "anim decay outside its bounds starts")
+      (ec/eq! (c-anim-tick eng 8333 out 4) 1 "anim hard clamp writes one record")
+      (ec/eq! (abi-field "AmAnimOut" "value" out) 1600 "anim hard clamp settles on the upper bound")
+      (ec/eq! (ffi-read-u8 out (abi-off "AmAnimOut" "settled")) 1 "anim hard clamp settles"))
+    (let ((h (c-decay-start eng 3 31 0 -50.0 -200.0 cfg)))
+      (ec/ok! (not (fx= h 65535)) "anim decay below its bounds starts")
+      (c-anim-tick eng 8333 out 4)
+      (ec/eq! (abi-field "AmAnimOut" "value" out) 0 "anim hard clamp settles on the lower bound"))
+    (decay! cfg) (abi-set "AmDecayConfig" "has_bounds" cfg 0)
+    (ffi-write-f64 cfg d 0.998)
+    (let ((h (c-decay-start eng 4 31 0 1.7e308 1.0e308 cfg)))
+      (ec/ok! (not (fx= h 65535)) "anim enormous fling starts")
+      (c-anim-tick eng 1000000 out 4)
+      (ec/eq! (ffi-read-u8 out (abi-off "AmAnimOut" "settled")) 1 "anim overflowing fling settles in place")
+      (ec/eq! (abi-field "AmAnimOut" "value" out) 2147483520 "anim overflowing fling saturates its record")
+      (ec/eq! (c-anim-count eng) 0 "anim overflowing fling frees its slot")))
+  0)
+
+;; The same for a snap, which must not report a detent either. Every refused call gets the untouched index at idx.
+(def- snap-refused! ((eng int) (idx int) (h i64) (what str)) -> i64 (!io !ffi)
+  (progn
+    (ec/ok! (ec/filled? idx 4) (cat what " picks no detent"))
+    (refused! eng h what)))
+
+;; Detent snapping and hero transitions, where the target itself can be the problem.
+(def- check-snap-hero ((eng int) (cfg int)) -> i64 (!io !ffi)
+  (let ((ds (fc/xalloc 24)) (none (fc/xalloc 0)) (idx (ec/filled 4)) (from (fc/xalloc (abi-size "AmHeroRect")))
+        (to (fc/xalloc (abi-size "AmHeroRect"))) (r (ec/filled (abi-size "AmHeroRect"))))
+    (spring! cfg)
+    (ffi-write-f64 ds 0 0.0) (ffi-write-f64 ds 8 100.0) (ffi-write-f64 ds 16 200.0)
+    (snap-refused! eng idx (c-snap 0 1 31 0 50.0 0.0 0.998 ds 3 cfg idx) "anim snap without an engine")
+    (snap-refused! eng idx (c-snap eng 1 31 0 50.0 0.0 0.998 0 3 cfg idx) "anim snap without detents")
+    (snap-refused! eng idx (c-snap eng 1 31 0 50.0 0.0 0.998 none 0 cfg idx) "anim snap onto no detents")
+    (snap-refused! eng idx (c-snap eng 1 31 0 (nan) 0.0 0.998 ds 3 cfg idx) "anim snap from NaN")
+    (snap-refused! eng idx (c-snap eng 1 31 0 50.0 (inf) 0.998 ds 3 cfg idx) "anim snap at infinite speed")
+    (snap-refused! eng idx (c-snap eng 1 31 0 50.0 0.0 (nan) ds 3 cfg idx) "anim snap with NaN deceleration")
+    (snap-refused! eng idx (c-snap eng 1 31 0 50.0 0.0 1.0 ds 3 cfg idx) "anim snap that never slows")
+    (ffi-write-f64 ds 0 (nan)) (ffi-write-f64 ds 8 (nan)) (ffi-write-f64 ds 16 (nan))
+    (snap-refused! eng idx (c-snap eng 1 31 0 50.0 0.0 0.998 ds 3 cfg idx) "anim snap when every detent is NaN")
+    (rect! from 0.0) (rect! to 100.0)
+    (refused! eng (c-hero-start 0 1 from to 0.0 0.0 1.0 cfg) "anim hero without an engine")
+    (refused! eng (c-hero-start eng 1 from to (nan) 0.0 1.0 cfg) "anim hero from NaN progress")
+    (refused! eng (c-hero-start eng 1 from to 0.0 (inf) 1.0 cfg) "anim hero at infinite speed")
+    (refused! eng (c-hero-start eng 1 from to 0.0 0.0 (nan) cfg) "anim hero toward NaN")
+    (ffi-write-f32 from 0 (nan))
+    (refused! eng (c-hero-start eng 1 from to 0.0 0.0 1.0 cfg) "anim hero from a NaN rectangle")
+    (rect! from 0.0) (ffi-write-f32 to 8 (inf))
+    (refused! eng (c-hero-start eng 1 from to 0.0 0.0 1.0 cfg) "anim hero to an infinite rectangle")
+    (rect! to 100.0)
+    (hero-bad! eng cfg from to (abi-off "AmSpringConfig" "stiffness") 1.0e-19 "anim hero stiffness under the floor")
+    (hero-bad! eng cfg from to (abi-off "AmSpringConfig" "stiffness") 1.0e19 "anim hero stiffness over the ceiling")
+    (hero-bad! eng cfg from to (abi-off "AmSpringConfig" "damping") 1.0e19 "anim hero damping over the ceiling")
+    (hero-bad! eng cfg from to (abi-off "AmSpringConfig" "mass") 1.0e-19 "anim hero mass under the floor")
+    (hero-bad! eng cfg from to (abi-off "AmSpringConfig" "mass") 1.0e19 "anim hero mass over the ceiling")
+    (hero-bad! eng cfg from to (abi-off "AmSpringConfig" "pos_eps") 1.0e19 "anim hero position epsilon over the ceiling")
+    (hero-bad! eng cfg from to (abi-off "AmSpringConfig" "vel_eps") 1.0e19 "anim hero velocity epsilon over the ceiling")
+    (spring! cfg)
+    (ffi-write-f64 cfg (abi-off "AmSpringConfig" "pos_eps") 0.0)
+    (ffi-write-f64 cfg (abi-off "AmSpringConfig" "vel_eps") 0.0)
+    (let ((h (c-hero-start eng 5 from to 0.0 0.0 1.0 cfg)))
+      (ec/ok! (not (fx= h 65535)) "anim hero with zero epsilons takes the defaults")
+      (ec/eq! (if (c-hero-rect eng h 0) 1 0) 0 "anim hero rectangle without an output")
+      (ec/eq! (if (c-hero-rect eng 65535 r) 1 0) 0 "anim hero rectangle of no slot")
+      (ec/ok! (ec/filled? r (abi-size "AmHeroRect")) "anim hero rectangle of no slot writes nothing"))
+    (fc/xfree r) (fc/xfree to) (fc/xfree from) (fc/xfree idx) (fc/xfree none) (fc/xfree ds))
+  0)
+
+;; A hero rectangle at x with ordinary other fields.
+(def- rect! ((p int) (x f64)) -> i64 !ffi
+  (progn
+    (ffi-write-f32 p 0 x) (ffi-write-f32 p 4 0.0) (ffi-write-f32 p 8 50.0)
+    (ffi-write-f32 p 12 50.0) (ffi-write-f32 p 16 4.0) (ffi-write-f32 p 20 1.0)
+    0))
+
+;; A hero whose spring field at off sits outside the float-safe band.
+(def- hero-bad! ((eng int) (cfg int) (from int) (to int) (off i64) (v f64) (what str)) -> i64 (!io !ffi)
+  (progn
+    (spring! cfg)
+    (ffi-write-f64 cfg off v)
+    (refused! eng (c-hero-start eng 1 from to 0.0 0.0 1.0 cfg) what)))
+
+;; The stateless helpers, where a bad input has to answer something ordinary rather
+;; than propagate NaN into a frame.
+(def- check-anim-pure ((eng int) (cfg int) (out int)) -> i64 (!io !ffi)
+  (ec/ok! (f64= (c-rubber (nan) 400.0 0.55) 0.0) "anim rubber band of NaN")
+  (ec/ok! (f64= (c-rubber 50.0 (inf) 0.55) 0.0) "anim rubber band in an infinite viewport")
+  (ec/ok! (f64= (c-rubber 50.0 400.0 (nan)) 0.0) "anim rubber band without a coefficient")
+  (ec/ok! (f64= (c-rubber 50.0 400.0 0.0) 0.0) "anim rubber band without resistance")
+  (ec/ok! (f64= (c-project (nan) 100.0 0.998) 0.0) "anim projection from NaN")
+  (ec/ok! (f64= (c-project 50.0 (inf) 0.998) 50.0) "anim projection at infinite speed stays put")
+  (ec/ok! (f64= (c-project 50.0 100.0 (nan)) 50.0) "anim projection with NaN deceleration")
+  (ec/ok! (f64= (c-project 50.0 100.0 0.0) 50.0) "anim projection that stops at once")
+  (ec/ok! (f64= (c-project 50.0 100.0 1.0) 50.0) "anim projection that never slows")
+  (ec/eq! (c-pick 50.0 0.0 0.998 0 3) 0 "anim detent choice without detents")
+  (let ((none (fc/xalloc 0)))
+    (ec/eq! (c-pick 50.0 0.0 0.998 none 0) 0 "anim detent choice among none")
+    (fc/xfree none))
+  (ec/eq! (c-to-fixed (nan) 0) 0 "anim fixed point of NaN")
+  (let ((d (fc/xalloc (abi-size "AmDecayConfig"))))
+    (c-decay-default (nan) d)
+    (ec/ok! (f64= (ffi-read-f64 d (abi-off "AmDecayConfig" "decel_per_ms")) 0.998)
+            "anim default decay replaces NaN")
+    (c-decay-default 2.0 d)
+    (ec/ok! (f64= (ffi-read-f64 d (abi-off "AmDecayConfig" "decel_per_ms")) 0.998)
+            "anim default decay replaces a rate over one")
+    (fc/xfree d))
+  (let* ((n (abi-size "AmHeroRect")) (from (fc/xalloc n)) (to (fc/xalloc n)) (r (fc/xalloc n)))
+    (rect! from 0.0) (rect! to 100.0)
+    (ffi-memset r 170 n) (c-hero-eval 0 to 0.5 r)
+    (ec/ok! (f64= (ffi-read-f32 r 0) 0.0) "anim hero evaluation without a start")
+    (ffi-memset r 170 n) (c-hero-eval from 0 0.5 r)
+    (ec/ok! (f64= (ffi-read-f32 r 0) 0.0) "anim hero evaluation without an end")
+    (ffi-memset r 170 n) (c-hero-eval from to (nan) r)
+    (ec/ok! (f64= (ffi-read-f32 r 0) 0.0) "anim hero evaluation at NaN progress")
+    (fc/xfree r) (fc/xfree to) (fc/xfree from))
+  (ec/eq! (c-anim-count 0) 0 "anim active count of no engine")
+  (spring! cfg)
+  (let ((h (c-spring-start eng 9 24 0 100.0 0.0 100.0 cfg)))
+    (ec/eq! (if (c-get-state eng h 0 0) 1 0) 1 "anim state with no outputs wanted")
+    (ec/eq! (if (c-retarget eng h (nan)) 1 0) 0 "anim retarget toward NaN")
+    (ec/eq! (c-anim-tick eng 0 out 4) 1 "anim a settled spring on a zero tick")
+    (ec/eq! (ffi-read-u8 out (abi-off "AmAnimOut" "settled")) 1 "anim zero tick settles at the target")
+    (ec/eq! (abi-field "AmAnimOut" "value" out) 1600 "anim refused retarget keeps the target"))
+  0)
+
+;; Run layout over view in a fresh turn of app, with an ordinary viewport.
+(def- layout ((app int) (view int)) -> i64 (!io !ffi)
+  (let ((ctx (ec/app-ctx app)))
+    (fc/c-app-set-u64 app 1 view)
+    (fc/c-app-set app 9 6400) (fc/c-app-set app 10 6400) (fc/c-app-set app 11 48)
+    (fc/c-app-set app 26 (abi-field "AmArena" "used" (fc/c-app-ptr app 4)))
+    (fc/c-app-set app 27 100000000)
+    (fc/c-app-set app 28 100000000)
+    (ec/reset-ctx! ctx)
+    (fc/c-am-layout-run app)))
+
+;; A box vnode in the current frame.
+(def- box ((ctx int) (key i64)) -> int (!io !ffi)
+  (let* ((ep (fc/xalloc 4)) (v (vh/t-mk-vnode ctx ep 0 key (vh/sty-wh -1 -1) nil nil nil nil 1)))
+    (ec/eq! (fc/rd-i32 ep 0) 0 "limits box")
+    (fc/xfree ep)
+    v))
+
+;; One screen record as layout expects it, with the caller's four fields.
+(def- screen ((ctx int) (sid int) (pk int) (title int) (root int)) -> int (!io !ffi)
+  (let ((f (fc/xalloc 32)))
+    (ffi-write-u64 f 0 sid) (ffi-write-u64 f 8 pk) (ffi-write-u64 f 16 title) (ffi-write-u64 f 24 root)
+    (let ((v (ec/mk-vec-of ctx f 4))) (fc/xfree f) v)))
+
+;; Layout one forged view in a fresh turn and expect want.
+(def- layout-case! ((app int) (view int) (want i64) (what str)) -> i64 (!io !ffi)
+  (progn (ec/eq! (layout app view) want what) 0))
+
+;; Presentation roots that view returned badly. Bytecode and AOT code both build
+;; these vectors by hand, so every field needs its own refusal.
+(def- check-layout-roots ((app int)) -> i64 (!io !ffi)
+  (let ((ctx (ec/app-ctx app)) (f (fc/xalloc 88)))
+    (fc/c-am-turn-begin app 0)
+    (layout-case! app (fc/val-from-i59 3) -1 "layout an integer for a view")
+    (fc/c-am-turn-begin app 0)
+    (layout-case! app (ec/mk-vec-of ctx f 0) -1 "layout an empty view vector")
+    (fc/c-am-turn-begin app 0)
+    (fill-screens ctx f 9)
+    (layout-case! app (ec/mk-vec-of ctx f 9) 0 "layout as many screens as the depth cap")
+    (fc/c-am-turn-begin app 0)
+    (fill-screens ctx f 10)
+    (layout-case! app (ec/mk-vec-of ctx f 10) -1 "layout more screens than the depth cap")
+    (fc/c-am-turn-begin app 0)
+    (ffi-write-u64 f 0 (fc/val-from-i59 3))
+    (layout-case! app (ec/mk-vec-of ctx f 1) -1 "layout an integer main root")
+    (screen-case! app ctx f (fc/val-from-i59 3) "layout a screen that isn't a record")
+    (fc/c-am-turn-begin app 0)
+    (ffi-write-u64 f 0 (box ctx 1))
+    (ffi-write-u64 f 8 (ec/mk-vec-of ctx f 1))
+    (layout-case! app (ec/mk-vec-of ctx f 2) -1 "layout a short screen record")
+    (screen-case! app ctx f (screen ctx (fc/val-from-i59 -1) (fc/val-from-i59 1) (ec/mk-str ctx "t") (box ctx 2))
+                  "layout a negative screen id")
+    (screen-case! app ctx f (screen ctx 1 (fc/val-from-i59 1) (ec/mk-str ctx "t") (box ctx 2))
+                  "layout a nil screen id")
+    (screen-case! app ctx f (screen ctx (fc/val-from-i59 1) (fc/val-from-i59 0) (ec/mk-str ctx "t") (box ctx 2))
+                  "layout a screen below the presentation kinds")
+    (screen-case! app ctx f (screen ctx (fc/val-from-i59 1) (fc/val-from-i59 4) (ec/mk-str ctx "t") (box ctx 2))
+                  "layout a screen past the presentation kinds")
+    (screen-case! app ctx f (screen ctx (fc/val-from-i59 1) (fc/val-from-i59 1) (fc/val-from-i59 3) (box ctx 2))
+                  "layout a screen with an integer title")
+    (screen-case! app ctx f (screen ctx (fc/val-from-i59 1) (fc/val-from-i59 1) (ec/mk-str ctx "t") (fc/val-from-i59 3))
+                  "layout a screen with an integer root")
+    (fc/c-am-turn-begin app 0)
+    (let ((ep (fc/xalloc 4)))
+      (layout-case! app (vh/t-mk-vnode ctx ep 6 1 (vh/sty-wh -1 -1) (list (cons 16 5)) nil nil nil 1) 1
+                    "layout a text field without text gets its injected props")
+      (fc/xfree ep))
+    (fc/xfree f))
+  0)
+
+;; A view of n roots in a native array: a main box, then n - 1 valid screens with ids and roots of their own.
+(def- fill-screens ((ctx int) (f int) (n i64)) -> i64 (!io !ffi)
+  (if (fx= n 1)
+    (progn (ffi-write-u64 f 0 (box ctx 1)) 0)
+    (progn
+      (ffi-write-u64 f (fx* (fx- n 1) 8)
+        (screen ctx (fc/val-from-i59 n) (fc/val-from-i59 1) (ec/mk-str ctx "t") (box ctx n)))
+      (fill-screens ctx f (fx- n 1)))))
+
+;; A main root plus one screen, in a fresh turn. The screen was built in the turn
+;; the caller opened, so this only assembles and runs.
+(def- screen-case! ((app int) (ctx int) (f int) (scr int) (what str)) -> i64 (!io !ffi)
+  (progn
+    (ffi-write-u64 f 0 (box ctx 1))
+    (ffi-write-u64 f 8 scr)
+    (layout-case! app (ec/mk-vec-of ctx f 2) -1 what)
+    (fc/c-am-turn-begin app 0)
+    0))
+
+;; Viewport figures outside the envelope.
+(def- check-layout-native () -> i64 (!io !ffi)
+  (let* ((app (fc/c-am-create-cfg-prof 2 63 (fc/c-slab-preset 1))) (ctx (ec/app-ctx app)) (ep (fc/xalloc 4)))
+    (fc/c-am-turn-begin app 0)
+    (let ((v (box ctx 1)))
+      (fc/c-app-set app 11 15)
+      (ec/eq! (layout-vp app v) -1 "layout a scale below the envelope")
+      (fc/c-app-set app 11 129)
+      (ec/eq! (layout-vp app v) -1 "layout a scale past the envelope")
+      (fc/c-app-set app 11 48) (fc/c-app-set app 9 -1)
+      (ec/eq! (layout-vp app v) -1 "layout a negative width")
+      (fc/c-app-set app 9 6400) (fc/c-app-set app 10 536870912)
+      (ec/eq! (layout-vp app v) -1 "layout a height past the envelope")
+      (fc/c-app-set app 10 6400)
+      (abi-set "AmApp" "turn.vp.safe_top" app -1)
+      (ec/eq! (layout-vp app v) -1 "layout a negative safe top")
+      (abi-set "AmApp" "turn.vp.safe_top" app 0)
+      (abi-set "AmApp" "turn.vp.keyboard_bot" app 536870912)
+      (ec/eq! (layout-vp app v) -1 "layout a keyboard past the envelope"))
+    (fc/xfree ep)
+    (fc/c-am-destroy app))
+  0)
+
+;; Layout with the viewport exactly as the caller left it.
+(def- layout-vp ((app int) (view int)) -> i64 (!io !ffi)
+  (progn
+    (fc/c-app-set-u64 app 1 view)
+    (fc/c-app-set app 26 (abi-field "AmArena" "used" (fc/c-app-ptr app 4)))
+    (fc/c-app-set app 27 100000000)
+    (fc/c-app-set app 28 100000000)
+    (ec/reset-ctx! (ec/app-ctx app))
+    (fc/c-am-layout-run app)))
+
+;; The bytes of a vnode, taken from a real box and given kind and props entries at props, copied through am_rt_mk_vec into
+;; the frame arena. The runtime can't know that a vector's words spell an object, so the pointer to them passes for a
+;; vnode that am_rt_mk_vnode never saw. Generated AOT code can build the same.
+(def- forge ((ctx int) (kind i64) (props int) (n i64)) -> int (!io !ffi)
+  (let* ((real (box ctx 1)) (size (abi-size "AmVNodeObj")) (b (ec/exact (- real (mod real 8)) size size)))
+    (fc/wr-u32! b 4 (fx- size 8))
+    (fc/wr-u8! b (abi-off "AmVNodeObj" "kind") kind)
+    (fc/wr-u8! b (abi-off "AmVNodeObj" "prop_count") n)
+    (abi-set "AmVNodeObj" "props" b props)
+    (let ((v (ec/mk-vec-of ctx b (fx/ size 8))))
+      (fc/xfree b)
+      (+ (+ (- v (mod v 8)) 8) 5))))
+
+;; Fill n prop entries at props with string property id and the value sv.
+(def- fill-props ((props int) (i i64) (n i64) (id i64) (sv int)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let ((p (fc/ptr-add props (fx* i (abi-size "AmPropEntry")))))
+      (fc/wr-u16! p (abi-off "AmPropEntry" "prop_id") id)
+      (fc/wr-u8! p (abi-off "AmPropEntry" "is_str") 1)
+      (abi-set "AmPropEntry" "str_val" p sv)
+      (fill-props props (fx+ i 1) n id sv))))
+
+;; Layout a forged vnode of kind with n string props of one id and text, from an array of exactly n entries: refused, or
+;; laid out when ok.
+(def- forged-case! ((app int) (kind i64) (n i64) (id i64) (text str) (ok bool) (what str)) -> i64 (!io !ffi)
+  (progn
+    (fc/c-am-turn-begin app 0)
+    (let* ((ctx (ec/app-ctx app)) (props (fc/xalloc (fx* n (abi-size "AmPropEntry")))))
+      (fill-props props 0 n id (ec/mk-str ctx text))
+      (let ((rc (layout app (forge ctx kind props n))))
+        (if ok (ec/eq! rc 0 what) (ec/eq! rc -1 what)))
+      (fc/xfree props))))
+
+;; Rules that am_rt_mk_vnode also enforces, for vnodes that didn't come from it. Layout keeps 64 string pointers per node on
+;; its stack, so the property count is a memory bound there and not a repeated check.
+(def- check-layout-forged () -> i64 (!io !ffi)
+  (let ((app (fc/c-am-create-cfg-prof 2 63 (fc/c-slab-preset 1))))
+    (forged-case! app 0 64 105 "x" t "layout a forged box with 64 props")
+    (forged-case! app 0 65 105 "x" nil "layout a forged box with 65 props")
+    (forged-case! app 0 1 108 "x" nil "layout a forged box with a native kind")
+    (forged-case! app 0 1 109 "x" nil "layout a forged box with a native config")
+    (forged-case! app 12 1 108 "x" t "layout a forged native view")
+    (forged-case! app 12 1 108 "a b" nil "layout a forged native view whose kind isn't an id")
+    (forged-case! app 12 1 109 "x" nil "layout a forged native view without a kind")
+    (fc/c-am-destroy app)))
+
+;; Scratch and pool exhaustion in layout. A widget-sized scratch can't hold the
+;; auxiliary records, and the measure cache fails closed on its second eviction.
+(def- check-layout-oom () -> i64 (!io !ffi)
+  (let* ((cfg (ec/slab-with (abi-off "AmSlabConfig" "layout_scratch_bytes") 64))
+         (app (fc/c-am-create-cfg 63 cfg)))
+    (ec/ok! (not (= app 0)) "limits tiny scratch app")
+    (fc/c-am-turn-begin app 0)
+    (layout-case! app (box (ec/app-ctx app) 1) -7 "layout auxiliary records past the scratch")
+    (fc/c-am-destroy app) (fc/xfree cfg))
+  (let* ((cfg (ec/slab-with (abi-off "AmSlabConfig" "mcache_pool_bytes") 1024))
+         (app (fc/c-am-create-cfg 63 cfg)) (k (fc/xalloc 32)) (txt (fc/xalloc 600)) (o (fc/xalloc 8)))
+    (fc/c-am-turn-begin app 0)
+    (ffi-memset txt 97 600)
+    (ffi-write-ptr k 16 txt)
+    (fc/wr-u16! k 24 600)
+    (ec/eq! (fc/c-am-mcache-lookup app k o (fc/ptr-add o 4)) 0 "layout lookup in an empty cache")
+    (fc/wr-i32! k 12 100)
+    (ec/eq! (fc/c-am-mcache-insert app k 16 16) 0 "layout first measure fills half the pool")
+    (ec/eq! (fc/c-am-mcache-insert app k 99 99) 0 "layout the same measure again")
+    (ec/eq! (fc/c-am-mcache-lookup app k o (fc/ptr-add o 4)) 1 "layout the measure is cached")
+    (ec/eq! (fc/rd-i32 o 0) 16 "layout a repeat insert keeps the first width")
+    (fc/wr-i32! k 12 200)
+    (ec/eq! (fc/c-am-mcache-insert app k 16 16) 0 "layout one eviction makes room")
+    (fc/wr-i32! k 12 300)
+    (ec/eq! (fc/c-am-mcache-insert app k 16 16) -7 "layout a second eviction fails closed")
+    (ec/eq! (fc/c-am-mcache-lookup app k o (fc/ptr-add o 4)) 0 "layout a refused measure isn't cached")
+    (fc/xfree o) (fc/xfree txt) (fc/xfree k)
+    (fc/c-am-destroy app) (fc/xfree cfg))
+  0)
+
+;; An app with a committed one-box tree, ready for direct reconcile turns.
+(def- committed-app () -> int (!io !ffi)
+  (let* ((m (ec/box-module)) (app (ec/compact-app)))
+    (ec/eq! (fc/c-am-load-bc app (car m) (cdr m)) 0 "limits reconcile module loads")
+    (ec/boot! app)
+    (fc/xfree (car m))
+    app))
+
+;; Copy the committed tree into the new buffer, optionally under another key, and
+;; reconcile it with the scratch cap given. The cap is what a smaller slab tier
+;; would have provided for this tree, so the scratch past it must stay untouched. The real cap comes back after.
+(def- reconcile-with ((app int) (cap i64) (key i64)) -> i64 (!io !ffi)
+  (let* ((active (fc/c-app-get app 10)) (src (fc/c-app-ptr app active))
+         (dst (fc/c-app-ptr app (fx- 1 active))) (real (abi-field "AmApp" "scratch.cap" app))
+         (past (fc/ptr-add (abi-field "AmApp" "scratch.base" app) cap)))
+    (fc/c-am-turn-begin app 0)
+    (fc/c-memcpy dst src (fc/c-app-get app 5))
+    (ffi-write-i64 (fc/ptr-add dst (abi-size "AmTreeHdr")) (abi-off "AmTNode" "key") key)
+    (fc/c-memset past 170 (fx- real cap))
+    (abi-set "AmApp" "scratch.cap" app cap)
+    (ec/reset-ctx! (ec/app-ctx app))
+    (let ((rc (fc/c-am-reconcile-emit app)))
+      (ec/ok! (ec/filled? past (fx- real cap)) "reconcile stays inside its scratch")
+      (abi-set "AmApp" "scratch.cap" app real)
+      rc)))
+
+;; Reconcile scratch failures and the fallback walk. With room for the match links
+;; and the sort order but not the cached preorder plus its move reserve, creation
+;; has to walk the tree, and the patch still has to describe the new node.
+(def- check-reconcile () -> i64 (!io !ffi)
+  (let* ((app (committed-app)) (next (fc/c-app-get app 15)) (cap (fc/c-app-get app 4)) (patch (fc/c-app-ptr app 2)))
+    (ec/eq! (reconcile-with app 4 1) -7 "reconcile match links past the scratch")
+    (ec/eq! (reconcile-with app 64 99) 57 "reconcile fallback walk emits the full patch")
+    (ec/eq! (fc/c-app-get app 34) 4 "reconcile fallback walk creates the new node")
+    (abi-set "AmApp" "next_view_epoch" app 4294967040)
+    (ec/eq! (c-recovery app) -18 "reconcile recovery with the epoch exhausted")
+    (abi-set "AmApp" "next_view_epoch" app next)
+    (fc/c-memset patch 170 cap)
+    (abi-set "AmApp" "cfg.patch_buf_bytes" app 20)
+    (ec/eq! (c-recovery app) -8 "reconcile recovery past the patch buffer")
+    (ec/ok! (ec/filled? (fc/ptr-add patch 20) (fx- cap 20)) "reconcile recovery stays inside the patch buffer")
+    (abi-set "AmApp" "cfg.patch_buf_bytes" app cap)
+    (ec/eq! (c-recovery app) 54 "reconcile recovery with its real room")
+    (fc/c-am-destroy app))
+  0)
+
+;; Entrypoint: animation, then layout, then reconcile.
+(def main () -> i64 (!io !ffi)
+  (let ((eng (fc/xalloc (abi-size "AmAnimEngine"))) (cfg (fc/xalloc (abi-size "AmSpringConfig")))
+        (dcfg (fc/xalloc (abi-size "AmDecayConfig"))) (out (fc/xalloc (fx* 4 (abi-size "AmAnimOut")))))
+    (c-anim-init eng)
+    (check-spring eng cfg)
+    (check-decay eng dcfg out)
+    (check-snap-hero eng cfg)
+    (c-anim-init eng)
+    (check-anim-pure eng cfg out)
+    (fc/xfree out) (fc/xfree dcfg) (fc/xfree cfg) (fc/xfree eng))
+  (let ((app (ec/fresh-app)))
+    (check-layout-roots app)
+    (fc/c-am-destroy app))
+  (check-layout-forged)
+  (check-layout-native)
+  (check-layout-oom)
+  (check-reconcile)
+  (print "[PASS] errpaths limits")
+  0)

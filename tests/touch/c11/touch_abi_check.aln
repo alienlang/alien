@@ -148,8 +148,12 @@
     (nil "S(AmApp, 197936)" "S(AmApp, 197944)" "sizeof AmApp")
     (nil "S(AmViewKind, 4)" "S(AmViewKind, 1)" "sizeof AmViewKind")
     (nil "C(AM_ERR_BUSY, -21)" "C(AM_ERR_BUSY, -20)" "AM_ERR_BUSY")
+    (nil "fn_render_row, 56" "fn_migrate, 56" "AmAotVTable.fn_migrate")
+    (nil "count_only, 20" "count_only, 21" "AmPw.count_only")
+    (nil "->ckpt_amst), 65536" "->ckpt_amst), 65535" "ckpt_amst")
+    (nil "->ev_buf), 65536" "->ev_buf), 65537" "ev_buf")
     (nil "FN(am_ios_host_tape_count, u32" "FN(am_ios_host_tape_count, i32" "am_ios_host_tape_count")
-    (("-DALIEN_TOUCH_RELEASE") "frame_arena_peak) == 8" "frame_arena_peak) == 12" "AmAppStats ABI")
+    (("-DALIEN_TOUCH_RELEASE") "frame_arena_peak, 8, u32" "frame_arena_peak, 12, u32" "AmAppStats.frame_arena_peak")
     (("-DALIEN_TOUCH_RELEASE") "children[0], 16, u32" "children[0], 20, u32" "AmMockView.children[0]")
     (("-DALIEN_TOUCH_RELEASE") "FN(am_pw_set_str, void, AmPw *, u32, u16, const u8 *, u16)"
      "FN(am_pw_set_str, void, AmPw *, u32, u16, const u8 *, u32)" "am_pw_set_str")

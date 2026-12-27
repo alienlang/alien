@@ -1,0 +1,353 @@
+;;; tests/touch/c11/errpaths/test_errpaths_state.aln -- Error paths for schema and State bytes.
+;;;
+;;; State bytes arrive from checkpoints and reloads, and coverage showed that nil
+;;; and bool never travel through conformance, encoding or either decoder in the
+;;; existing suites. The name and field-count checks that tie a struct or ADT value
+;;; to its descriptor don't run either. Each case here mutates one thing in bytes
+;;; the encoder produced, so the check under test is the only one that can object.
+;;;
+;;; Every encode gets a buffer of exactly the capacity it is told, and every decode one
+;;; of exactly the length it is told, so Valgrind sees the first byte past either.
+
+(import touch_ffi_core :as fc)
+(import errpaths_common :as ec)
+(import touch_abi :only (abi-field abi-set abi-size extern-abi))
+
+(extern-abi c-sd-index "am_sd_index")
+
+;; Descriptors: a scalar root, S{n, h}, and Opt{None, Some(i59)}.
+(def- desc-s () -> (list i64) (list 1 0 6 1 0 83 2 0 1 0 110 2 1 0 104 3 8 0 0))
+(def- desc-opt () -> (list i64)
+  (list 1 0 7 3 0 79 112 116 2 0 4 0 78 111 110 101 0 0 4 0 83 111 109 101 1 0 2 8 0 0))
+
+;; Encode v under desc with capacity cap; returns (bytes . length) in a buffer of exactly that length, or (0 . error).
+;; Refused or not, the encoder has to give its index walk back to the arena, and a refusal leaves the output length alone.
+(def- encode ((ctx int) (v int) (desc (list i64)) (cap i64)) -> (pair int i64) (!io !ffi)
+  (let* ((d (fc/alloc-u8-list desc)) (buf (fc/xalloc cap)) (ol (ec/filled 4)) (used (ec/ctx-used ctx))
+         (rc (fc/c-am-amst-encode ctx v d (len desc) buf cap ol))
+         (n (fc/rd-u32 ol 0))
+         (out (if (fx= rc 0) (cons (ec/exact buf n n) n) (cons 0 rc))))
+    (ec/eq! (ec/ctx-used ctx) used "state encode gives its scratch back")
+    (if (fx= rc 0) nil (ec/ok! (ec/filled? ol 4) "state refused encode reports no length"))
+    (fc/xfree ol) (fc/xfree buf) (fc/xfree d)
+    out))
+
+;; The error of an encode, or 0.
+(def- encode-err ((ctx int) (v int) (desc (list i64)) (cap i64)) -> i64 (!io !ffi)
+  (let ((m (encode ctx v desc cap)))
+    (if (= (car m) 0) (cdr m) (progn (fc/xfree (car m)) 0))))
+
+;; Decode the first n bytes at buf directly under desc into out, from a buffer of exactly n bytes.
+(def- direct-into ((ctx int) (buf int) (n i64) (desc (list i64)) (out int)) -> i64 (!io !ffi)
+  (let* ((d (fc/alloc-u8-list desc)) (b (ec/exact buf n n)) (rc (fc/c-am-amst-decode-direct ctx b n d (len desc) out)))
+    (fc/xfree b) (fc/xfree d)
+    rc))
+
+;; The error of a direct decode, or 0.
+(def- direct ((ctx int) (buf int) (n i64) (desc (list i64))) -> i64 (!io !ffi)
+  (let* ((out (fc/xalloc 8)) (rc (direct-into ctx buf n desc out)))
+    (fc/xfree out)
+    rc))
+
+;; The value of a direct decode, which must succeed.
+(def- direct-val ((ctx int) (buf int) (n i64) (desc (list i64))) -> int (!io !ffi)
+  (let* ((out (fc/xalloc 8)) (rc (direct-into ctx buf n desc out)) (v (fc/rd-u64 out 0)))
+    (ec/eq! rc 0 "state direct decode")
+    (fc/xfree out)
+    v))
+
+;; Decode the first n bytes at buf generically into out, from a buffer of exactly n bytes.
+(def- generic-into ((ctx int) (buf int) (n i64) (out int)) -> i64 (!io !ffi)
+  (let* ((b (ec/exact buf n n)) (rc (fc/c-am-amst-decode-val ctx b n out)))
+    (fc/xfree b)
+    rc))
+
+;; The error of a generic decode, or 0.
+(def- generic ((ctx int) (buf int) (n i64)) -> i64 (!io !ffi)
+  (let* ((out (fc/xalloc 8)) (rc (generic-into ctx buf n out)))
+    (fc/xfree out)
+    rc))
+
+;; S{5, "hi"}, the struct the mutation cases start from.
+(def- s-value ((ctx int)) -> int (!io !ffi)
+  (let ((f (fc/xalloc 16)))
+    (ffi-write-u64 f 0 (fc/val-from-i59 5))
+    (ffi-write-u64 f 8 (ec/mk-str ctx "hi"))
+    (let ((v (ec/mk-struct ctx (fc/struct-tag 1 0) f 2))) (fc/xfree f) v)))
+
+;; Some(5) under the Opt descriptor.
+(def- some-value ((ctx int)) -> int (!io !ffi)
+  (let ((f (fc/xalloc 8)))
+    (ffi-write-u64 f 0 (fc/val-from-i59 5))
+    (let ((v (ec/mk-struct ctx (fc/struct-tag 1 1) f 1))) (fc/xfree f) v)))
+
+;; Conformance of v under desc, whose index walk has to leave the arena as it was for either answer.
+(def- conforms ((ctx int) (v int) (desc (list i64))) -> i64 (!io !ffi)
+  (let* ((d (fc/alloc-u8-list desc)) (used (ec/ctx-used ctx)) (rc (fc/c-am-state-conforms ctx v d (len desc))))
+    (ec/eq! (ec/ctx-used ctx) used "state conformance gives its scratch back")
+    (fc/xfree d)
+    rc))
+
+;; Nil and bool through every route, with the exact bytes and the values back.
+(def- check-scalars ((ctx int)) -> i64 (!io !ffi)
+  (ec/eq! (conforms ctx 17 (list 0 0 1)) 0 "state true conforms to bool")
+  (ec/eq! (conforms ctx 9 (list 0 0 1)) 0 "state false conforms to bool")
+  (ec/eq! (conforms ctx (fc/val-from-i59 1) (list 0 0 1)) -10 "state an integer isn't a bool")
+  (ec/eq! (conforms ctx 17 (list 0 0 0)) -10 "state true isn't nil")
+  (let ((m (encode ctx 1 (list 0 0 0) 8192)))
+    (ec/eq! (cdr m) 24 "state nil encoded length")
+    (ec/eq! (fc/rd-u8 (car m) 23) 0 "state nil tag")
+    (ec/eq! (direct-val ctx (car m) (cdr m) (list 0 0 0)) 1 "state nil round trip")
+    (ec/eq! (generic-ctor ctx (car m) (cdr m)) 0 "state nil generic constructor")
+    (fc/wr-u8! (car m) 23 2)
+    (ec/eq! (direct ctx (car m) (cdr m) (list 0 0 0)) -10 "state nil with an integer tag")
+    (fc/xfree (car m)))
+  (let ((m (encode ctx 17 (list 0 0 1) 8192)))
+    (ec/eq! (cdr m) 25 "state bool encoded length")
+    (ec/eq! (fc/rd-u8 (car m) 23) 1 "state bool tag")
+    (ec/eq! (fc/rd-u8 (car m) 24) 1 "state true byte")
+    (ec/eq! (direct-val ctx (car m) (cdr m) (list 0 0 1)) 17 "state true round trip")
+    (ec/eq! (generic-ctor ctx (car m) (cdr m)) 1 "state bool generic constructor")
+    (fc/wr-u8! (car m) 24 2)
+    (ec/eq! (direct ctx (car m) (cdr m) (list 0 0 1)) -1 "state bool byte of two, direct")
+    (ec/eq! (generic ctx (car m) (cdr m)) -1 "state bool byte of two, generic")
+    (fc/wr-u8! (car m) 24 1) (fc/wr-u8! (car m) 23 0)
+    (ec/eq! (direct ctx (car m) (cdr m) (list 0 0 1)) -10 "state bool with a nil tag")
+    (fc/xfree (car m)))
+  (let ((m (encode ctx 9 (list 0 0 1) 8192)))
+    (ec/eq! (fc/rd-u8 (car m) 24) 0 "state false byte")
+    (ec/eq! (direct-val ctx (car m) (cdr m) (list 0 0 1)) 9 "state false round trip")
+    (fc/xfree (car m)))
+  (ec/eq! (encode-err ctx (fc/val-from-i59 1) (list 0 0 1) 8192) -10 "state encode an integer as bool")
+  (ec/eq! (encode-err ctx 17 (list 0 0 0) 8192) -10 "state encode true as nil")
+  0)
+
+;; Constructor number of the generic value a buffer decodes to.
+(def- generic-ctor ((ctx int) (buf int) (n i64)) -> i64 (!io !ffi)
+  (let* ((out (fc/xalloc 8)) (rc (generic-into ctx buf n out)) (ep (fc/xalloc 4)))
+    (ec/eq! rc 0 "state generic decode")
+    (let ((tag (fc/c-rt-struct-tag-of ctx (fc/rd-u64 out 0) ep)))
+      (fc/xfree ep) (fc/xfree out)
+      (fxand tag 65535))))
+
+;; Integers outside the mobile range, a descriptor that isn't the embedded one, and
+;; a value section that ends before it starts.
+(def- check-embedded ((ctx int)) -> i64 (!io !ffi)
+  (let ((m (encode ctx (fc/val-from-i59 7) (list 0 0 2) 8192)))
+    (ffi-write-i64 (car m) 24 288230376151711744)
+    (ec/eq! (direct ctx (car m) (cdr m) (list 0 0 2)) -1 "state integer past the mobile range, direct")
+    (ec/eq! (generic ctx (car m) (cdr m)) -1 "state integer past the mobile range, generic")
+    (ffi-write-i64 (car m) 24 -288230376151711745)
+    (ec/eq! (direct ctx (car m) (cdr m) (list 0 0 2)) -1 "state integer below the mobile range")
+    (ffi-write-i64 (car m) 24 7)
+    (ec/eq! (direct ctx (car m) (cdr m) (list 0 0 1)) -10 "state descriptor of another scalar")
+    (ec/eq! (direct ctx (car m) (cdr m) (list 0 0 4 2)) -10 "state descriptor of another length")
+    (ec/eq! (direct ctx (car m) 23 (list 0 0 2)) -1 "state no value behind the descriptor")
+    (let ((o (fc/xalloc 24)))
+      (ec/eq! (fc/c-am-amst-header 0 (cdr m) o (fc/ptr-add o 8) (fc/ptr-add o 16) (fc/ptr-add o 20)) -1
+              "state null buffer at the header")
+      (ec/eq! (fc/c-am-amst-header (car m) (cdr m) 0 (fc/ptr-add o 8) (fc/ptr-add o 16) (fc/ptr-add o 20)) -1
+              "state null hash output")
+      (ec/eq! (fc/c-am-amst-header (car m) (cdr m) o 0 (fc/ptr-add o 16) (fc/ptr-add o 20)) -1
+              "state null descriptor output")
+      (ec/eq! (fc/c-am-amst-header (car m) (cdr m) o (fc/ptr-add o 8) 0 (fc/ptr-add o 20)) -1
+              "state null length output")
+      (ec/eq! (fc/c-am-amst-header (car m) (cdr m) o (fc/ptr-add o 8) (fc/ptr-add o 16) 0) -1
+              "state null offset output")
+      (let ((big (ec/exact (car m) (cdr m) 4194305)))
+        (ec/eq! (fc/c-am-amst-header big 4194305 o (fc/ptr-add o 8) (fc/ptr-add o 16) (fc/ptr-add o 20)) -1
+                "state over the byte cap")
+        (fc/xfree big))
+      (fc/xfree o))
+    (fc/xfree (car m)))
+  0)
+
+;; One mutation of an encoded S per case. Values start at 39: tag, name, field
+;; count, then each field name and value.
+(def- check-struct-bytes ((ctx int)) -> i64 (!io !ffi)
+  (let* ((m (encode ctx (s-value ctx) (desc-s) 8192)) (buf (car m)) (n (cdr m)) (orig (fc/xalloc n)))
+    (fc/c-memcpy orig buf n)
+    (struct-case! ctx buf orig n 39 7 -10 "state struct with an ADT tag")
+    (struct-case! ctx buf orig n 42 84 -10 "state struct renamed")
+    (struct-case! ctx buf orig n 43 3 -10 "state struct with a third field")
+    (struct-case! ctx buf orig n 47 120 -10 "state struct field renamed")
+    (fc/c-memcpy buf orig n) (fc/wr-u16! buf 40 0)
+    (ec/eq! (direct ctx buf n (desc-s)) -1 "state struct with an empty name")
+    (fc/c-memcpy buf orig n) (fc/wr-u16! buf 40 256)
+    (ec/eq! (direct ctx buf n (desc-s)) -1 "state struct name over the cap")
+    (fc/c-memcpy buf orig n)
+    (ec/eq! (direct ctx buf 41 (desc-s)) -1 "state struct name cut short")
+    (fc/c-memcpy buf orig n) (fc/wr-u16! buf 43 256)
+    (ec/eq! (generic ctx buf n) -1 "state generic struct over the field cap")
+    (fc/c-memcpy buf orig n) (fc/wr-u16! buf 40 0)
+    (ec/eq! (generic ctx buf n) -1 "state generic struct with an empty name")
+    (fc/c-memcpy buf orig n)
+    (ec/eq! (generic ctx buf 44) -1 "state generic struct cut at the field count")
+    (fc/xfree orig) (fc/xfree buf))
+  0)
+
+;; Restore the encoded struct, change one byte, and expect the direct decoder to object.
+(def- struct-case! ((ctx int) (buf int) (orig int) (n i64) (at i64) (v i64) (want i64) (what str)) -> i64 (!io !ffi)
+  (progn
+    (fc/c-memcpy buf orig n)
+    (fc/wr-u8! buf at v)
+    (ec/eq! (direct ctx buf n (desc-s)) want what)
+    0))
+
+;; The same treatment for Some(5). Values start at 50: tag, type name, constructor
+;; name, field count, value.
+(def- check-adt-bytes ((ctx int)) -> i64 (!io !ffi)
+  (let* ((m (encode ctx (some-value ctx) (desc-opt) 8192)) (buf (car m)) (n (cdr m)) (orig (fc/xalloc n)))
+    (fc/c-memcpy orig buf n)
+    (adt-case! ctx buf orig n 50 6 -10 "state ADT with a struct tag")
+    (adt-case! ctx buf orig n 53 88 -10 "state ADT type renamed")
+    (adt-case! ctx buf orig n 58 88 -10 "state ADT constructor that doesn't exist")
+    (adt-case! ctx buf orig n 62 2 -10 "state ADT constructor with a second field")
+    (fc/c-memcpy buf orig n) (fc/wr-u16! buf 51 0)
+    (ec/eq! (direct ctx buf n (desc-opt)) -1 "state ADT with an empty type name")
+    (fc/c-memcpy buf orig n) (fc/wr-u16! buf 56 0)
+    (ec/eq! (direct ctx buf n (desc-opt)) -1 "state ADT with an empty constructor name")
+    (fc/xfree orig) (fc/xfree buf))
+  (check-none-bytes ctx))
+
+;; None has no fields, so a renamed one passes the field-count check. Only the check that the constructor exists stops it:
+;; without that check the decoder accepts the bytes and builds a value with the constructor number 65535.
+(def- check-none-bytes ((ctx int)) -> i64 (!io !ffi)
+  (let* ((none (ec/mk-struct ctx (fc/struct-tag 1 0) 0 0)) (m (encode ctx none (desc-opt) 8192))
+         (buf (car m)) (n (cdr m)) (orig (ec/exact buf n n)) (ep (fc/xalloc 4)))
+    (ec/eq! n 64 "state None encoded length")
+    (ec/eq! (fc/c-rt-struct-tag-of ctx (direct-val ctx buf n (desc-opt)) ep) (fc/struct-tag 1 0) "state None round trip")
+    (adt-case! ctx buf orig n 58 88 -10 "state None renamed to a constructor that doesn't exist")
+    (fc/xfree ep) (fc/xfree orig) (fc/xfree buf)
+    0))
+
+;; Restore the encoded ADT, change one byte, and expect a refusal.
+(def- adt-case! ((ctx int) (buf int) (orig int) (n i64) (at i64) (v i64) (want i64) (what str)) -> i64 (!io !ffi)
+  (progn
+    (fc/c-memcpy buf orig n)
+    (fc/wr-u8! buf at v)
+    (ec/eq! (direct ctx buf n (desc-opt)) want what)
+    0))
+
+;; Values that don't match their descriptor, at the encoder and at conformance.
+;; An improper list matters most: the encoder counts it first, and a missing check
+;; there would walk a fixnum as a pair.
+(def- check-mismatches ((ctx int)) -> i64 (!io !ffi)
+  (let* ((ep (fc/xalloc 4))
+         (improper (fc/c-rt-mk-pair ctx (fc/val-from-i59 1) (fc/val-from-i59 2) ep))
+         (one (fc/xalloc 16)))
+    (ec/eq! (encode-err ctx improper (list 0 0 4 2) 8192) -10 "state encode an improper list")
+    (ec/eq! (conforms ctx improper (list 0 0 4 2)) -10 "state improper list doesn't conform")
+    (ffi-write-u64 one 0 (ec/mk-str ctx "x"))
+    (ec/eq! (encode-err ctx (ec/mk-vec-of ctx one 1) (list 0 0 5 2) 8192) -10 "state string in an integer vector")
+    (ec/eq! (encode-err ctx (fc/val-from-i59 1) (list 0 0 5 2) 8192) -10 "state integer as a vector")
+    (ec/eq! (encode-err ctx (fc/val-from-i59 1) (list 0 0 3) 8192) -10 "state integer as text")
+    (ec/eq! (encode-err ctx (ec/mk-str ctx "x") (list 0 0 2) 8192) -10 "state text as an integer")
+    (ffi-write-u64 one 0 (fc/val-from-i59 5))
+    (ffi-write-u64 one 8 (ec/mk-str ctx "hi"))
+    (let ((ctor (ec/mk-struct ctx (fc/struct-tag 1 1) one 2))
+          (short (ec/mk-struct ctx (fc/struct-tag 1 0) one 1))
+          (wrong-type (ec/mk-struct ctx (fc/struct-tag 2 0) one 2)))
+      (ec/eq! (encode-err ctx ctor (desc-s) 8192) -10 "state struct carrying constructor bits")
+      (ec/eq! (conforms ctx ctor (desc-s)) -10 "state constructor bits don't conform")
+      (ec/eq! (encode-err ctx short (desc-s) 8192) -10 "state struct missing a field")
+      (ec/eq! (conforms ctx short (desc-s)) -10 "state short struct doesn't conform")
+      (ec/eq! (encode-err ctx wrong-type (desc-s) 8192) -10 "state struct of another type")
+      (ec/eq! (encode-err ctx (fc/val-from-i59 1) (desc-s) 8192) -10 "state integer as a struct"))
+    (let ((bad-ctor (ec/mk-struct ctx (fc/struct-tag 1 9) one 1))
+          (wide (ec/mk-struct ctx (fc/struct-tag 1 1) one 2)))
+      (ec/eq! (encode-err ctx bad-ctor (desc-opt) 8192) -10 "state ADT constructor past the descriptor")
+      (ec/eq! (encode-err ctx wide (desc-opt) 8192) -10 "state ADT constructor with an extra field"))
+    (fc/xfree one) (fc/xfree ep))
+  0)
+
+;; Every capacity below need must be refused, in a buffer of exactly that capacity.
+(def- cap-loop ((ctx int) (v int) (desc (list i64)) (cap i64) (need i64) (what str)) -> i64 (!io !ffi)
+  (if (fx>= cap need)
+    0
+    (progn
+      (ec/eq! (encode-err ctx v desc cap) -9 (cat "state " what " in " (str cap) " bytes"))
+      (cap-loop ctx v desc (fx+ cap 1) need what))))
+
+;; Every prefix of an encoding must be refused by both decoders, from a buffer of exactly that length. The arena goes back
+;; to used after each, because a refused decode leaves its partial value to the turn's rollback.
+(def- cut-loop ((ctx int) (buf int) (desc (list i64)) (n i64) (full i64) (used i64) (what str)) -> i64 (!io !ffi)
+  (if (fx>= n full)
+    0
+    (progn
+      (ec/ok! (fx< (direct ctx buf n desc) 0) (cat "state " what " cut to " (str n) " bytes, direct"))
+      (ec/ok! (fx< (generic ctx buf n) 0) (cat "state " what " cut to " (str n) " bytes, generic"))
+      (fc/c-arena-set-used (abi-field "AmExecCtx" "arena" ctx) used)
+      (cut-loop ctx buf desc (fx+ n 1) full used what))))
+
+;; An encoding of need bytes fits in exactly need, in nothing smaller, and decodes from nothing shorter.
+(def- edge! ((ctx int) (v int) (desc (list i64)) (need i64) (what str)) -> i64 (!io !ffi)
+  (let ((m (encode ctx v desc need)))
+    (ec/eq! (cdr m) need (cat "state " what " fits exactly"))
+    (cap-loop ctx v desc 0 need what)
+    (cut-loop ctx (car m) desc 0 need (ec/ctx-used ctx) what)
+    (ec/eq! (direct ctx (car m) need desc) 0 (cat "state " what " decodes whole"))
+    (fc/xfree (car m))))
+
+;; Output room and input length, byte by byte, for a value of each kind. A scalar needs 23 bytes for its header and
+;; descriptor and more for the value, and a capacity past the protocol cap clamps instead of trusting it.
+(def- check-edges ((ctx int)) -> i64 (!io !ffi)
+  (let ((one (fc/xalloc 16)) (ep (fc/xalloc 4)))
+    (ffi-write-u64 one 0 (fc/val-from-i59 1)) (ffi-write-u64 one 8 (fc/val-from-i59 2))
+    (edge! ctx 1 (list 0 0 0) 24 "nil")
+    (edge! ctx 17 (list 0 0 1) 25 "true")
+    (edge! ctx (fc/val-from-i59 7) (list 0 0 2) 32 "an integer")
+    (edge! ctx (ec/mk-str ctx "hi") (list 0 0 3) 30 "text")
+    (edge! ctx (fc/c-rt-mk-pair ctx (fc/val-from-i59 1) 1 ep) (list 0 0 4 2) 38 "a list")
+    (edge! ctx (ec/mk-vec-of ctx one 2) (list 0 0 5 2) 47 "a vector")
+    (edge! ctx (s-value ctx) (desc-s) 67 "a struct")
+    (edge! ctx (some-value ctx) (desc-opt) 73 "an ADT")
+    (fc/xfree ep) (fc/xfree one))
+  (let ((m (encode ctx (fc/val-from-i59 7) (list 0 0 2) 5000000)))
+    (ec/eq! (cdr m) 32 "state capacity past the cap still encodes")
+    (fc/xfree (car m)))
+  0)
+
+;; The descriptor index walk that dev reload uses, including every missing output.
+(def- check-index ((ctx int)) -> i64 (!io !ffi)
+  (let* ((d (fc/alloc-u8-list (desc-s))) (types (fc/xalloc 8)) (cnt (fc/xalloc 4)) (bare (fc/xalloc (abi-size "AmExecCtx"))))
+    (ec/ok! (fx>= (c-sd-index ctx d (len (desc-s)) types cnt) 0) "state index of a struct descriptor")
+    (ec/eq! (fc/rd-u32 cnt 0) 1 "state index type count")
+    (ec/eq! (c-sd-index 0 d (len (desc-s)) types cnt) -1 "state index without a context")
+    (ec/eq! (c-sd-index bare d (len (desc-s)) types cnt) -1 "state index without an arena")
+    (ec/eq! (c-sd-index ctx 0 3 types cnt) -1 "state index without a descriptor")
+    (ec/eq! (c-sd-index ctx d (len (desc-s)) 0 cnt) -1 "state index without a types output")
+    (ec/eq! (c-sd-index ctx d (len (desc-s)) types 0) -1 "state index without a count output")
+    (fc/xfree bare) (fc/xfree cnt) (fc/xfree types) (fc/xfree d))
+  0)
+
+;; A vector long enough that its decode scratch won't fit a nearly full frame.
+;; The count comes from the bytes, so this is the attacker-sized allocation.
+(def- check-decode-oom ((app int) (ctx int)) -> i64 (!io !ffi)
+  (let* ((vals (fc/xalloc (fx* 100 8))) (_ (fill-ints vals 0 100))
+         (m (encode ctx (ec/mk-vec-of ctx vals 100) (list 0 0 5 2) 8192))
+         (frame (fc/c-app-ptr app 4)))
+    (abi-set "AmArena" "used" frame (fx- (abi-field "AmArena" "cap" frame) 32))
+    (ec/eq! (direct ctx (car m) (cdr m) (list 0 0 5 2)) -7 "state decode scratch past the frame")
+    (ec/eq! (generic ctx (car m) (cdr m)) -7 "state generic scratch past the frame")
+    (fc/xfree (car m)) (fc/xfree vals))
+  0)
+
+;; Integers 0..n-1 as AmVals in a native array.
+(def- fill-ints ((vals int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-u64 vals (fx* i 8) (fc/val-from-i59 i)) (fill-ints vals (fx+ i 1) n))))
+
+;; Entrypoint: one app for every case, with the frame-filling one last.
+(def main () -> i64 (!io !ffi)
+  (let* ((app (ec/fresh-app)) (ctx (ec/app-ctx app)))
+    (check-scalars ctx)
+    (check-embedded ctx)
+    (check-struct-bytes ctx)
+    (check-adt-bytes ctx)
+    (check-mismatches ctx)
+    (check-edges ctx)
+    (check-index ctx)
+    (check-decode-oom app ctx)
+    (fc/c-am-destroy app)
+    (print "[PASS] errpaths state")
+    0))
