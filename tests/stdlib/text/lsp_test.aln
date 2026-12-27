@@ -410,6 +410,9 @@
          (c5 (diagnostics-text srv u nil 139 "" "Segmentation fault"))
          (edit (lsp/session-run srv (note "textDocument/didChange" (cat "{\"textDocument\":{\"uri\":\"file:///w/bad.aln\",\"version\":2},\"contentChanges\":[{\"range\":{\"start\":{\"line\":3,\"character\":0},\"end\":{\"line\":3,\"character\":1}},\"text\":\"\"}]}"))))
          (edited (string-join (lsp/out-msgs edit) "\n"))
+         (checked (lsp/server-check-done (lsp/out-srv edit) u 2 nil 139 "" "Segmentation fault"))
+         (same (lsp/session-run (lsp/out-srv checked)
+                 (note "textDocument/didChange" "{\"textDocument\":{\"uri\":\"file:///w/bad.aln\",\"version\":3},\"contentChanges\":[]}")))
          (full (string-join (lsp/out-msgs (lsp/session-run (lsp/out-srv edit) (note "textDocument/didChange" "{\"textDocument\":{\"uri\":\"file:///w/bad.aln\",\"version\":3},\"contentChanges\":[{\"text\":\"(oops\"}]}"))) "\n")))
     (and
       (check-has "stray paren diagnostic" syn "\"range\":{\"start\":{\"line\":3,\"character\":0},\"end\":{\"line\":3,\"character\":1}},\"severity\":1,\"source\":\"alien-reader\",\"code\":\"syntax\",\"message\":\"Unexpected ')'\"")
@@ -419,6 +422,9 @@
       (check "tmp module error dropped" (not (th/contains? c4 "Module error")))
       (check-has "crash becomes a warning" c5 "\"severity\":2,\"source\":\"alien\",\"code\":\"check-failed\",\"message\":\"alien check exited with status 139: Segmentation fault\"")
       (check-has "incremental edit clears error" edited "\"version\":2,\"diagnostics\":[]")
+      (check-has "unchanged text clears prior compiler diagnostics" (car (lsp/out-msgs same)) "\"version\":3,\"diagnostics\":[]")
+      (check "unchanged text schedules the new version"
+        (match (car (lsp/out-cmds same)) ((lsp/CCheck _ ver _ _) (fx= ver 3)) (_ nil)))
       (check-has "full change reindexes" full "Unclosed '(' or '#(' or dangling quote"))))
 
 ;; Formatting replies from alien-fmt results.

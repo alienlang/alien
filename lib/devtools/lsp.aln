@@ -704,10 +704,10 @@
                (rd-loop s n (fx+ i 2) (frm-quote cur "unquote-splicing" i) stk toks er)
                (rd-loop s n nx (frm-quote cur "unquote" i) stk toks er)))
             ((or (fx= c 34) (fx= c 124))
-             (let ((e (delim-end s nx n c)))
+             (bind (e esc) (delim-info s nx n c)
                (if (fx< e 0)
                  (rd-open-token n i c cur stk toks er)
-                 (let ((txt (unescape (sub s nx (fx- e 1)))))
+                 (let ((txt (unescape-at (sub s nx (fx- e 1)) (fx- esc nx))))
                    (if (fx= c 34)
                      (rd-loop s n e (frm-add cur (SStr i e txt)) stk toks er)
                      (rd-loop s n e (frm-add cur (SBar i e txt)) stk (cons (make-tok i e txt) toks) er))))))
@@ -1465,15 +1465,17 @@
     (let ((p (changes-tail text xs xs)))
       (if (null (cdr p)) (car p) (er-to-str (apply-rope enc (er-from-str (car p)) (cdr p))))))
 
-  ;; textDocument/didChange (full or incremental changes).
+  ;; Applies didChange, reusing the index for identical text while resetting external diagnostics for the new version.
   (def- on-did-change ((srv Server) (p Json)) -> Step
     (let* ((td (jmember p "textDocument"))
            (uri (jget-str td "uri" "")))
       (match (doc-get srv uri)
         ((r/Some d)
-         (let ((xs (match (jget p "contentChanges") ((r/Some (JArr xs)) xs) (_ nil))))
-           (doc-updated srv (new-doc uri (jget-int td "version" (fx+ (doc-ver d) 1)) (apply-changes (server-enc srv) (doc-text d) xs))
-                        (server-on-change srv))))
+         (let* ((xs (match (jget p "contentChanges") ((r/Some (JArr xs)) xs) (_ nil)))
+                (ver (jget-int td "version" (fx+ (doc-ver d) 1)))
+                (text (apply-changes (server-enc srv) (doc-text d) xs))
+                (next (if (equal text (doc-text d)) (doc-with-ext (doc-with-ver d ver) nil) (new-doc uri ver text))))
+           (doc-updated srv next (server-on-change srv))))
         (_ (st-none srv)))))
 
   ;; textDocument/didClose: forgets the document and clears its diagnostics.
