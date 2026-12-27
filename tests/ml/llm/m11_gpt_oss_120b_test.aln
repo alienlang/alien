@@ -348,20 +348,41 @@
     ((and (equal (car args) "--ckpt-dir") (pairp (cdr args))) (cadr args))
     (t (parse-ckpt-arg (cdr args)))))
 
+
+;; The generated MXFP4 overlay, emitted fresh. The PTX left rt_cuda_mxfp4.h in 69038b4dbe.
+(def- mxfp4-overlay! () -> str (!io !fs !fs-ro !exec !try)
+  (let* ((dir (sh/mktemp-dir "m11-mxfp4"))
+         (r (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                               "--out-dir" dir "--only" "mxfp4") ""))
+         (_ok (check! (cat "emit mxfp4 overlay: " (at r 2)) (fx= (at r 0) 0)))
+         (hdr (read-file (sh/path-join dir "rt_cuda_mxfp4_ptx.h"))))
+    (sh/rm-rf dir)
+    hdr))
+
+;; One entry point of hdr, so a shared array in another kernel cannot satisfy a check.
+(def- ptx-entry ((hdr str) (name str)) -> str
+  (let* ((a (string-find hdr (cat ".visible .entry " name "(") 0))
+         (b (if (fx< a 0) -1 (string-find hdr ".visible .entry " (fx+ a 16)))))
+    (if (fx< a 0) "" (sub hdr a (if (fx< b 0) (len hdr) b)))))
+
+;; True when entry keeps s_k and s_v at 16 bytes, with no 2-byte shared array.
+(def- sink-aligned-p ((entry str)) -> bool
+  (and (s/contains entry ".shared .align 16 .b8 s_k[8192]")
+       (s/contains entry ".shared .align 16 .b8 s_v[8192]")
+       (not (s/contains entry ".shared .align 2 .b8 s_"))))
+
 ;; Pure-host checks for sliding-window KV ring sizing and 16-byte shared-memory alignment in RT_MXFP4_PTX.
-(def test-host-invariants! () (!io !fs-ro)
+(def test-host-invariants! () (!io !fs !fs-ro !exec !try)
   (let* ((cap128 (go/gptoss-slide-cap 512 128 2048))
          (cap64 (go/gptoss-slide-cap 512 64 2048))
          (cap0 (go/gptoss-slide-cap 512 0 2048))
-         (hdr (read-file "ext/ml/rt_cuda_mxfp4.h")))
+         (hdr (mxfp4-overlay!)))
     (check! "H0. slide-cap(512, 128) == 768 >= 512+127 (no chunk-2 ring clobber)" (fx= cap128 768))
     (check! "H0. slide-cap(512, 64) == 640 >= 512+63 (no chunk-1 ring clobber)" (fx= cap64 640))
     (check! "H0. slide-cap(512, 0) == max-ctx" (fx= cap0 2048))
     (check! "H0. RT_MXFP4_PTX s_k/s_v 16B aligned for st.shared.v4.u32"
-            (and (not (s/contains hdr ".shared .align 2 .b8 _ZZ23mxfp4_sink_attn_prefillE3s_"))
-                 (not (s/contains hdr ".shared .align 2 .b8 _ZZ22mxfp4_sink_attn_decodeE3s_"))
-                 (s/contains hdr ".shared .align 16 .b8 _ZZ23mxfp4_sink_attn_prefillE3s_k[8192]")
-                 (s/contains hdr ".shared .align 16 .b8 _ZZ22mxfp4_sink_attn_decodeE3s_k[8192]")))
+            (and (sink-aligned-p (ptx-entry hdr "mxfp4_sink_attn_prefill"))
+                 (sink-aligned-p (ptx-entry hdr "mxfp4_sink_attn_decode"))))
     (check! "H0. hostile gpt-oss configs (neg dims, BigInt, OOM layer bomb) rejected"
             (and (eq (car (go/gptoss-parse-config-json "{\"num_hidden_layers\":0,\"hidden_size\":-1,\"num_attention_heads\":0,\"num_key_value_heads\":0}")) 'err)
                  (eq (car (go/gptoss-parse-config-json "{\"hidden_size\":5000000000000000000}")) 'err)
