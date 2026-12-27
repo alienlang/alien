@@ -265,7 +265,7 @@
           ((key-match (car cs) key 0) (sub (car cs) (fx+ (len key) 1) (len (car cs))))
           (t (comment-value (cdr cs) key))))
 
-  ;; Hex digits of s[i ..) as a value, or -1 on a non-hex byte or more than 8 digits.
+  ;; Hex digits of s[i ..) as a value (leading zeros allowed), or -1 on a non-hex byte or a value above 0xFFFFFFFF.
   (def- hex-val ((s str) (i i64) (acc i64)) -> i64
     (if (fx>= i (len s)) acc
       (let* ((b (byte s i))
@@ -273,10 +273,11 @@
                       ((and (fx>= b 65) (fx<= b 70)) (fx- b 55)) (t -1))))
         (if (or (fx< d 0) (fx> acc 268435455)) -1 (hex-val s (fx+ i 1) (fxor (fxshl acc 4) d))))))
 
-  ;; The WAVEFORMATEXTENSIBLE_CHANNEL_MASK comment value (0x-prefixed hex), or -1 when absent or malformed.
+  ;; The WAVEFORMATEXTENSIBLE_CHANNEL_MASK comment value (0x- or 0X-prefixed hex; RFC 9639 section 8.6.2 makes
+  ;; parsing case-insensitive for the contents as well as the name), or -1 when absent or malformed.
   (def channel-mask-of ((cs (list str))) -> i64
     (let ((v (comment-value cs "WAVEFORMATEXTENSIBLE_CHANNEL_MASK")))
-      (if (and (stringp v) (fx> (len v) 2) (string-eq-at v 0 "0x")) (hex-val v 2 0) -1)))
+      (if (and (stringp v) (fx> (len v) 2) (or (string-eq-at v 0 "0x") (string-eq-at v 0 "0X"))) (hex-val v 2 0) -1)))
 
   ;; Serialization
 
