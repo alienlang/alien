@@ -14,7 +14,7 @@
           dns-type-name-fast dns-class-name-fast dns-rcode-name-fast
           valid-wire-labels-fast? valid-wire-full? pack-edns-ttl caa-tag-valid? pack-hdr-w0 str-eq-mode? str-list-eq?
           modeled-rtype? raw-txt-list-len check-txt-list clamp-u check-u dns-name-parse-wire dec-name-comp-wire
-          CompTab comp-tab-new comp-plan-record emit-planned-name suffix-hash-ci)
+          CompTab comp-tab-new comp-tab-init-q0 comp-plan-record emit-planned-name suffix-hash-ci)
 
   ;; Appends a big-endian uint16 to sb inline (caller has checked room).
   (defmacro put-be16 (sb v)
@@ -758,23 +758,40 @@
                 (fx<= (fx+ (strbuf-len out) (fx+ 1 ll)) 254))
            (let (((s1 !strbuf)
                   (cond
-                    ((fx= ll 3) (strbuf-push-u32! out (fxor 3 (fxor (fxshl (byte s i) 8)
-                                                        (fxor (fxshl (byte s (fx+ i 1)) 16) (fxshl (byte s (fx+ i 2)) 24))))))
+                    ((fx= ll 3)
+                     (strbuf-push-u32! out
+                       (if (fx<= (fx+ i 4) n)
+                         (fxor 3 (fxshl (fxand (bytes-u32-at s i) 16777215) 8))
+                         (fxor 3 (fxor (fxshl (byte s i) 8)
+                                   (fxor (fxshl (byte s (fx+ i 1)) 16) (fxshl (byte s (fx+ i 2)) 24)))))))
                     ((fx= ll 1) (strbuf-push-u16! out (fxor 1 (fxshl (byte s i) 8))))
+                    ((fx= ll 2) (strbuf-push-byte! (strbuf-push-u16! out (fxor 2 (fxshl (byte s i) 8))) (byte s (fx+ i 1))))
                     ((and (fx= ll 7) (fx< j n)) (strbuf-push-u64! out (u64-or 7 (u64-shl (bytes-u64-at s i) 8))))
                     ((fx= ll 4) (strbuf-push-u32! (strbuf-push-byte! out 4) (bytes-u32-at s i)))
+                    ((and (fx= ll 6) (fx<= (fx+ i 6) n))
+                     (strbuf-push-u56! out (fxor 6 (fxor (fxshl (bytes-u32-at s i) 8) (fxshl (bytes-u16-at s (fx+ i 4)) 40)))))
+                    ((and (fx= ll 5) (fx<= (fx+ i 5) n))
+                     (strbuf-push-u16! (strbuf-push-u32! out (fxor 5 (fxshl (fxand (bytes-u32-at s i) 16777215) 8)))
+                       (fxor (byte s (fx+ i 3)) (fxshl (byte s (fx+ i 4)) 8))))
                     (t (push-bytes-fast! (strbuf-push-byte! out ll) s i j)))))
              (if (fx= j n) (res/Ok (strbuf-to-str (strbuf-push-byte! s1 0)))
                (parse-name-wire-go s (fx+ j 1) n s1))))
-          (t (bind ((err str) (next-i i64) (lbl (? str)) (ll2 i64)) (parse-label-fast s i j n)
-               (cond
-                 ((fx> (len err) 0) (res/Err (cat "dns: invalid domain name '" (trunc-name s) "': " err)))
-                 ((fx= ll2 0) (res/Err (cat "dns: invalid domain name '" (trunc-name s) "': empty label")))
-                 ((fx> (fx+ (strbuf-len out) (fx+ 1 ll2)) 254)
-                  (res/Err (cat "dns: invalid domain name '" (trunc-name s) "': exceeds 255 wire bytes")))
-                 (t (let (((s1 !strbuf) (strbuf-push-byte! out ll2)))
-                      (parse-name-wire-go s next-i n
-                        (if (null lbl) (push-bytes-fast! s1 s i (fx+ i ll2)) (strbuf-push-str! s1 lbl))))))))))))
+          (t (parse-name-wire-slow out s i j n))))))
+
+  ;; Appends one parsed label after the slow parser returns, with the builder passed in uniquely.
+  (def- push-parsed-label! ((out !strbuf) (s str) (i i64) (lbl (? str)) (ll i64)) -> !strbuf
+    (let (((s1 !strbuf) (strbuf-push-byte! out ll)))
+      (if (null lbl) (push-bytes-fast! s1 s i (fx+ i ll)) (strbuf-push-str! s1 lbl))))
+
+  ;; Handles escaped labels and error reporting outside the common literal-label loop.
+  (def- parse-name-wire-slow ((out !strbuf) (s str) (i i64) (j i64) (n i64)) -> (res/Result str str)
+    (bind ((err str) (next-i i64) (lbl (? str)) (ll i64)) (parse-label-fast s i j n)
+      (cond
+        ((fx> (len err) 0) (res/Err (cat "dns: invalid domain name '" (trunc-name s) "': " err)))
+        ((fx= ll 0) (res/Err (cat "dns: invalid domain name '" (trunc-name s) "': empty label")))
+        ((fx> (fx+ (strbuf-len out) (fx+ 1 ll)) 254)
+         (res/Err (cat "dns: invalid domain name '" (trunc-name s) "': exceeds 255 wire bytes")))
+        (t (parse-name-wire-go s next-i n (push-parsed-label! out s i lbl ll))))))
 
   ;; Copies validated presentation labels from s[i..n) directly into uncompressed RFC 1035 wire bytes (1-pass 8B SWAR).
   (def parse-name-wire-loop ((s str) (i i64) (n i64) (out !strbuf)) -> (res/Result str str)
@@ -927,8 +944,12 @@
   ;; Hybrid suffix dictionary: zero-map flat list for <= 16 entries, HAMT map by 56-bit suffix hash beyond 16;
   ;; lim is the max-pointer-hops budget that every emitted name stays within.
   (struct CompTab (count i64) (flat (list CompEntry)) (buckets (? (map i64 (list CompEntry)))) (lim i64))
-  ;; Constructs an empty suffix compression table with per-name pointer-hop budget hops.
+  ;; Constructs an empty suffix compression table. Callers must pass a hop budget in 0..255.
   (def comp-tab-new ((hops i64)) -> CompTab (make-comptab 0 nil nil hops))
+  ;; Seeds the validated QNAME at offset 12. The hop budget must be in 0..255.
+  (def comp-tab-init-q0 ((hops i64) (w str) (wlen i64)) -> CompTab
+    (if (or (fx<= wlen 1) (fx> wlen (len w))) (comp-tab-new hops)
+      (comp-record-flat 0 nil w 0 (fx- wlen 1) 12 wlen 0 hops)))
   ;; Computes O(1) fingerprint (slen<<16 | lower(b1)<<8 | lower(b_last)) for a non-root wire suffix w[off..wlen).
   (def- suffix-fp ((w str) (off i64) (wlen i64)) -> i64
     (fxor (fxshl (fx- wlen off) 16)
@@ -964,31 +985,31 @@
            (suffix-ci-eq-loop? wa (fx+ oa 4) na wb (fx+ ob 4)) nil)))
       ((fx= (ascii-lower (byte wa oa)) (ascii-lower (byte wb ob))) (suffix-ci-eq-loop? wa (fx+ oa 1) na wb (fx+ ob 1)))
       (t nil)))
-  ;; Searches a flat list by O(1) fingerprint key before comparing bytes, returning pkt-off<<8 | hops or miss (-1/-2).
-  (def- comp-find-flat ((es (list CompEntry)) (fp i64) (w str) (off i64) (wlen i64) (lim i64) (miss i64)) -> i64
-    (if (null es) miss
+  ;; Searches a flat list by O(1) fingerprint key before comparing bytes (6 register args; lm = lim | (miss-2 << 8)).
+  (def- comp-find-flat ((es (list CompEntry)) (fp i64) (w str) (off i64) (wlen i64) (lm i64)) -> i64
+    (if (null es) (if (fx= (fxand lm 256) 0) -1 -2)
       (let ((e (car es)))
         (cond ((not (and (fx= (compentry-key e) fp)
                          (or (and (fx= off 0) (fx= (compentry-off e) 0) (equal w (compentry-wire e)))
                              (suffix-ci-eq-loop? w off wlen (compentry-wire e) (compentry-off e)))))
-               (comp-find-flat (cdr es) fp w off wlen lim miss))
-              ((fx< (compentry-hops e) lim) (fxor (fxshl (compentry-pkt-off e) 8) (compentry-hops e)))
-              (t (comp-find-flat (cdr es) fp w off wlen lim -2))))))
-  ;; Searches a HAMT bucket list by 56-bit hash key before comparing bytes, with comp-find-flat's result contract.
-  (def- comp-find-hash ((es (list CompEntry)) (h i64) (w str) (off i64) (wlen i64) (lim i64) (miss i64)) -> i64
-    (if (null es) miss
+               (comp-find-flat (cdr es) fp w off wlen lm))
+              ((fx< (compentry-hops e) (fxand lm 255)) (fxor (fxshl (compentry-pkt-off e) 8) (compentry-hops e)))
+              (t (comp-find-flat (cdr es) fp w off wlen (fxor lm 256)))))))
+  ;; Searches a HAMT bucket list by 56-bit hash key before comparing bytes (6 register args; lm = lim | (miss-2 << 8)).
+  (def- comp-find-hash ((es (list CompEntry)) (h i64) (w str) (off i64) (wlen i64) (lm i64)) -> i64
+    (if (null es) (if (fx= (fxand lm 256) 0) -1 -2)
       (let ((e (car es)))
         (cond ((not (and (fx= (compentry-key e) h) (fx= (fx- wlen off) (fx- (len (compentry-wire e)) (compentry-off e)))
                          (suffix-ci-eq-loop? w off wlen (compentry-wire e) (compentry-off e))))
-               (comp-find-hash (cdr es) h w off wlen lim miss))
-              ((fx< (compentry-hops e) lim) (fxor (fxshl (compentry-pkt-off e) 8) (compentry-hops e)))
-              (t (comp-find-hash (cdr es) h w off wlen lim -2))))))
+               (comp-find-hash (cdr es) h w off wlen lm))
+              ((fx< (compentry-hops e) (fxand lm 255)) (fxor (fxshl (compentry-pkt-off e) 8) (compentry-hops e)))
+              (t (comp-find-hash (cdr es) h w off wlen (fxor lm 256)))))))
   ;; Looks up suffix w[off..wlen) in ct within its hop budget, avoiding full hashing while count <= 16.
   (def- comp-lookup ((ct CompTab) (w str) (off i64) (wlen i64)) -> i64
     (let ((c (comptab-count ct)) (lim (comptab-lim ct)))
-      (cond ((fx= c 0) -1) ((fx<= c 16) (comp-find-flat (comptab-flat ct) (suffix-fp w off wlen) w off wlen lim -1))
+      (cond ((fx= c 0) -1) ((fx<= c 16) (comp-find-flat (comptab-flat ct) (suffix-fp w off wlen) w off wlen lim))
             (t (let ((b (comptab-buckets ct)))
-                 (if (null b) -1 (let ((h (hash-suffix-ci w off wlen 2166136261))) (comp-find-hash (get-or b h nil) h w off wlen lim -1))))))))
+                 (if (null b) -1 (let ((h (hash-suffix-ci w off wlen 2166136261))) (comp-find-hash (get-or b h nil) h w off wlen lim))))))))
   ;; Re-hashes all flat entries into a HAMT bucket map during promotion past 16 entries.
   (def- comp-promote ((es (list CompEntry)) (m (map i64 (list CompEntry)))) -> (map i64 (list CompEntry))
     (if (null es) m
@@ -1040,7 +1061,7 @@
       (if (null b)
         (values (comp-record-map ct w 0 (fx- wlen 1) base-off wlen 0) wlen -1)
         (let* ((h0 (hash-suffix-ci w 0 wlen 2166136261))
-               (hit0 (comp-find-hash (get-or b h0 nil) h0 w 0 wlen lim -1)))
+               (hit0 (comp-find-hash (get-or b h0 nil) h0 w 0 wlen lim)))
           (cond
             ((fx>= hit0 0) (values ct 0 (fxshr hit0 8)))
             ((fx= hit0 -2)
