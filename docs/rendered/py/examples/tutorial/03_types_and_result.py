@@ -2,6 +2,7 @@
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
+def al_str(x): return "nil" if x is None or x is False else ("t" if x is True else str(x))  # str: nil and t keep their Alien spelling, never None or True
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
@@ -42,7 +43,7 @@ def build_entry(tag: str, cents: int) -> res.Result[Entry, str]:
 def describe_outcome(r: res.Result[Entry, str]) -> str:
     if al_truthy(res.ok_p(r)):
         e = res.ok_val(r)
-        return ("OK: " + entry_tag(e) + " = " + str(entry_cents(e)) + "c")
+        return ("OK: " + entry_tag(e) + " = " + al_str(entry_cents(e)) + "c")
     else:
         return ("ERR: " + res.err_err(r))
 

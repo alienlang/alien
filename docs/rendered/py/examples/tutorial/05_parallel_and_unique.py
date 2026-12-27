@@ -2,6 +2,7 @@
 from __future__ import annotations
 from collections.abc import Sequence
 # Alien semantics helpers used below
+def al_str(x): return "nil" if x is None or x is False else ("t" if x is True else str(x))  # str: nil and t keep their Alien spelling, never None or True
 def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
     if type(a) is int and type(b) is int: return a // b
     if type(a) is float and type(b) is float:
@@ -53,6 +54,6 @@ def analyze_parallel() -> tuple[int, int, int]:
 # !caps: !io
 def main() -> int:
     res = analyze_parallel()
-    print(("Batch A=" + str(res[0]) + " Batch B=" + str(res[1]) + " After in-place update=" + str(res[2])))
+    print(("Batch A=" + al_str(res[0]) + " Batch B=" + al_str(res[1]) + " After in-place update=" + al_str(res[2])))
     return 0
 
