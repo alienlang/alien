@@ -110,7 +110,7 @@ Line counts are physical lines (`wc -l`), refreshed for v2.0. "CT-taint" means t
   - **Constant-time status / CT-taint:** Table-free Boyar-Peralta S-box; S-box circuit and linear layers pass CT-taint; full AES-128 / AES-256 block encryption (rounds, multi-value plane returns) and key schedule pass CT-taint on both targets
   - **Lean 4:** `AesCtExtractedProof` (extraction, 67) + `ChaChaGhashAesProofs`
   - **Tests:** 638 checks at `-O1`/`-O2`/GC64K, OpenSSL diff (`aes_ct_ecb`, `aes_ct_ctr`)
-  - **Known boundaries:** Used by HPKE and the portable path
+  - **Known boundaries:** Used by the exported AES-GCM functions of `crypto_hpke.aln`, by `crypto_safe.aln`, by QUIC header protection with AES-256 and by the Wi-Fi port. HPKE contexts run AES-GCM on the runtime builtins
 - **AES-128/256-GCM (runtime):**
   - **Standard:** FIPS 197, SP 800-38D
   - **Code (lines):** [`src/air/rt/xa_air_rt_w1_data_aead.aln`](../../../src/air/rt/xa_air_rt_w1_data_aead.aln), [`src/xa_comp_aead_x64.aln`](../../../src/xa_comp_aead_x64.aln), [`src/comp/xa_comp_aead_a64.aln`](../../../src/comp/xa_comp_aead_a64.aln)
