@@ -106,9 +106,9 @@
     (fxor 4278190080 (fxor (fxshl (byte s p) 16) (fxor (fxshl (byte s (fx+ p 1)) 8) (byte s (fx+ p 2))))))
 
   ;; Copies the validated BGR/BGR0 palette into packed RGBA words.
-  (def- palette ((s str) (p i64) (stride i64) (i i64) (n i64) (out !i64-vec)) -> i64-vec
+  (def- palette ((s str) (p i64) (stride i64) (i i64) (n i64) (out !u8-vec)) -> u8-vec
     (if (fx= i n) out
-      (palette s (fx+ p stride) stride (fx+ i 1) n (i64-vec-set out i (bgr s p)))))
+      (palette s (fx+ p stride) stride (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) (bgr s p)))))
 
   ;; Extracts one MSB-first packed palette index from 1/4/8-bpp rows.
   (def- read-index ((s str) (p i64) (x i64) (bits i64)) -> i64
@@ -138,24 +138,30 @@
           ((fx= bits 16) (word-pixel (c/u16le s p) m 255))
           (t (let ((v (c/u32le s p))) (word-pixel v m (if keep-alpha (fxshr v 24) 255))))))
 
-  ;; Computes a source row in the packed input (or expanded RLE raster).
-  (def- row-offset ((sp Spec) (indices u8-vec) (y i64)) -> i64
-    (let ((row (source-row sp y)))
-      (if (fx= (u8-vec-len indices) 0) (fx+ (spec-first sp) (fx* row (spec-stride sp))) (fx* row (spec-width sp)))))
+  ;; Computes a source row in the packed input.
+  (def- row-offset ((sp Spec) (y i64)) -> i64
+    (fx+ (spec-first sp) (fx* (source-row sp y) (spec-stride sp))))
 
-  ;; Walks checked pixels in display order, translating packed rows or RLE indices to RGBA.
-  (def- raster ((sp Spec) (tab i64-vec) (m Masks) (indices u8-vec) (keep-alpha bool)
+  ;; Walks checked packed pixels in display order and translates them to RGBA.
+  (def- raster ((sp Spec) (tab u8-vec) (m Masks) (keep-alpha bool)
                  (out !u8-vec) (x i64) (y i64) (p i64) (i i64)) -> (res/Result img/Image str)
     (let ((w (spec-width sp)) (h (spec-height sp)) (bits (spec-bpp sp)) (s (spec-s sp)))
       (cond
         ((fx= y h) (img/image-make w h 4 8 out))
-        ((fx= x w) (raster sp tab m indices keep-alpha out 0 (fx+ y 1) (row-offset sp indices (fx+ y 1)) i))
+        ((fx= x w) (raster sp tab m keep-alpha out 0 (fx+ y 1) (row-offset sp (fx+ y 1)) i))
         ((fx<= bits 8)
-         (let ((k (if (fx= (u8-vec-len indices) 0) (read-index s p x bits) (u8-vec-ref indices (fx+ p x)))))
+         (let ((k (read-index s p x bits)))
            (if (fx>= k (spec-colors sp)) (res/Err "bmp: palette index out of range")
-             (raster sp tab m indices keep-alpha (c/put-rgba out i (i64-vec-ref tab k)) (fx+ x 1) y p (fx+ i 4)))))
+             (raster sp tab m keep-alpha (c/put-rgba out i (u8-vec-u32-at tab (fxshl k 2))) (fx+ x 1) y p (fx+ i 4)))))
         (t (let ((v (true-pixel s (fx+ p (fx* x (fxshr bits 3))) bits m keep-alpha)))
-             (raster sp tab m indices keep-alpha (c/put-rgba out i v) (fx+ x 1) y p (fx+ i 4)))))))
+             (raster sp tab m keep-alpha (c/put-rgba out i v) (fx+ x 1) y p (fx+ i 4)))))))
+
+  ;; Expands validated bottom-up RLE rows through the packed RGBA lookup kernel.
+  (def- raster-rle ((indices u8-vec) (tab u8-vec) (w i64) (p i64) (d i64) (out !u8-vec)) -> u8-vec
+    (if (fx< p 0)
+      out
+      (raster-rle indices tab w (fx- p w) (fx+ d (fxshl w 2))
+                  (u8-vec-png-unfilter-row 8 4 out d indices p tab 0 w))))
 
   ;; 16-byte PSHUFB/TBL mask ([2,1,0,128, 5,4,3,128, 8,7,6,128, 11,10,9,128]) for 4 BGR24 -> 4 RGB0 pixels,
   ;; packed as 4 little-endian u32 words (avoids a quoted cons-list / align16 static-quote slab in media_ffi).
@@ -238,23 +244,27 @@
       ((res/Ok m)
        (let* ((s (spec-s sp)) (dib (spec-dib sp)) (n (spec-colors sp)) (bits (spec-bpp sp))
               (bytes (spec-bytes sp)) (w (spec-width sp)) (h (spec-height sp))
+              (is-rle (fx> (u8-vec-len indices) 0))
               (alpha (and (fx= bits 32) (fx= (spec-codec sp) 0)
                            (reserved-alpha s (fx+ (spec-first sp) 3) (fx+ (spec-first sp) bytes)))))
          (cond
            ((fx= bits 24)
             (img/image-make w h 4 8
               (raster-bgr24 s (bgr24-shuf-mask) w h (spec-first sp) (spec-stride sp) (spec-end sp) (spec-top-down sp)
-                            0 (row-offset sp indices 0) 0 (u8-vec-make bytes 0))))
+                            0 (row-offset sp 0) 0 (u8-vec-make bytes 0))))
            ((and (fx= bits 32) (canonical-bgra? m))
             (let* ((perm (if (or alpha (fx= (field-max (masks-a m)) 255)) 1546 2570))
                    (out (raster-bgra32 s w h (spec-first sp) (spec-stride sp) (spec-top-down sp) perm
-                                       0 0 (row-offset sp indices 0) (u8-vec-make 0 0) (u8-vec-make bytes 0))))
+                                       0 0 (row-offset sp 0) (u8-vec-make 0 0) (u8-vec-make bytes 0))))
               (img/image-make w h 4 8 out)))
-           ((and (fx<= bits 8) (fx= (u8-vec-len indices) 0) (fx< n (fxshl 1 bits))
+           ((and (fx<= bits 8) (not is-rle) (fx< n (fxshl 1 bits))
                  (not (raw-indices-ok? s w h bits (spec-first sp) (spec-stride sp) n 0 0 (spec-first sp))))
             (res/Err "bmp: palette index out of range"))
-           (t (let ((tab (palette s (fx+ 14 dib) (if (fx= dib 12) 3 4) 0 n (i64-vec-make n 0))))
-                (raster sp tab m indices alpha (u8-vec-make bytes 0) 0 0 (row-offset sp indices 0) 0))))))))
+           (t (let ((tab (palette s (fx+ 14 dib) (if (fx= dib 12) 3 4) 0 n
+                                  (u8-vec-make (if is-rle 1024 (fxshl n 2)) 0))))
+                (if is-rle
+                  (img/image-make w h 4 8 (raster-rle indices tab w (fx* (fx- h 1) w) 0 (u8-vec-make bytes 0)))
+                  (raster sp tab m alpha (u8-vec-make bytes 0) 0 0 (row-offset sp 0) 0)))))))))
 
   ;; Decodes BMP with caller-supplied allocation and RLE limits.
   (def bmp-decode-opts ((s str) (lim c/CodecLimits)) -> (res/Result img/Image str)

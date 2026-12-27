@@ -287,13 +287,6 @@
            (emp (u8-vec-make 0 0)))
       (ops/freeze-u8-local (u8-vec-png-unfilter-row 12 0 tab 0 ti 0 emp 0 256))))
 
-  ;; Validates that every byte in borrowed u8-vec rp[si..end) is strictly less than pn.
-  (def- check-pal8-u8 ((rp &u8-vec) (si i64) (end i64) (pn i64)) -> bool
-    (cond
-      ((fx>= si end) t)
-      ((fx>= (u8-vec-ref rp si) pn) nil)
-      (t (check-pal8-u8 rp (fx+ si 1) end pn))))
-
   ;; Direct 1-pass row loop for non-interlaced 8-bit palette images directly from u8-vec raw (zero str copy).
   (def- decode-pal8-rows-u8 ((raw u8-vec) (ptab u8-vec) (has-a bool) (pn i64) (w i64) (h i64) (out-rb i64)
                              (pos i64) (rowpair !u8-vec) (dst !u8-vec) (y i64)) -> (res/Result u8-vec str)
@@ -311,7 +304,7 @@
                             ((fx= ft 3) (if has-prev 3 5)) (t (if has-prev 4 6))))
                  ((rp1 !u8-vec) (u8-vec-png-unfilter-row flt 1 rowpair cur-off raw si rowpair prev-off w)))
             (if has-a
-              (if (and (fx< pn 256) (not (check-pal8-u8 rp1 cur-off (fx+ cur-off w) pn)))
+              (if (and (fx< pn 256) (not (pg/palette-span-valid? rp1 cur-off (fx+ cur-off w) pn)))
                 (err-r "png: palette index out of range")
                 (let (((d1 !u8-vec) (u8-vec-png-unfilter-row 8 4 dst doff rp1 cur-off ptab 0 w)))
                   (decode-pal8-rows-u8 raw ptab has-a pn w h out-rb (fx+ si w) rp1 d1 (fx+ y 1))))
@@ -426,7 +419,7 @@
     (let ((w (pngspec-w sp))
           (pn (pngspec-plte-n sp)))
       (if (pngspec-has-trns sp)
-        (if (and (fx< pn (fxshl 1 (pngspec-bit-depth sp))) (not (check-pal8-u8 idx 0 w pn)))
+        (if (and (fx< pn (fxshl 1 (pngspec-bit-depth sp))) (not (pg/palette-span-valid? idx 0 w pn)))
           (u8-vec-make 0 0)
           (u8-vec-png-unfilter-row 8 4 dst doff idx 0 (sbluts-ptab luts) 0 w))
         (u8-vec-png-unfilter-row 7 3 dst doff idx 0 (sbluts-ptab luts) 0 w))))
@@ -696,7 +689,7 @@
             (pn (pngspec-plte-n sp)))
         (cond
           ((fx>= pn (fxshl 1 bd)) t)
-          ((fx= bd 8) (check-pal8-u8 row 0 pw pn))
+          ((fx= bd 8) (pg/palette-span-valid? row 0 pw pn))
           (t (check-plte-row row 0 (u8-vec-ref row 0) (fx- 8 bd) pw bd (fx- (fxshl 1 bd) 1) pn))))
       t))
 

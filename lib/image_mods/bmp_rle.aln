@@ -8,16 +8,30 @@
   ;; Checked compressed stream extent, bottom-up raster geometry, and active palette size.
   (struct Rle (s str) (end i64) (w i64) (h i64) (four bool) (colors i64))
 
-  ;; Writes an encoded run. In RLE4 the high and low nibbles alternate starting at the high one.
+  ;; Writes four indices per store, then alternates the high and low nibble on the tail.
+  ;; Both indices are the same for RLE8.
   (def- encoded ((out !u8-vec) (i i64) (n i64) (a i64) (b i64)) -> !u8-vec
-    (if (fx= n 0) out (encoded (u8-vec-set out i a) (fx+ i 1) (fx- n 1) b a)))
+    (cond
+      ((fx>= n 4)
+       (let ((pair (fxor a (fxshl b 8))))
+         (encoded (u8-vec-set-u32 out i (fxor pair (fxshl pair 16))) (fx+ i 4) (fx- n 4) a b)))
+      ((fx> n 0) (encoded (u8-vec-set out i a) (fx+ i 1) (fx- n 1) b a))
+      (t out)))
 
-  ;; Writes an absolute run after checking the entire byte and raster spans.
-  (def- absolute ((s str) (p i64) (out !u8-vec) (off i64) (i i64) (n i64) (four bool)) -> !u8-vec
-    (if (fx= i n) out
-      (let* ((b (byte s (fx+ p (if four (fxshr i 1) i))))
-             (v (if four (fxand (fxshr b (if (fx= (fxand i 1) 0) 4 0)) 15) b)))
-        (absolute s p (u8-vec-set out (fx+ off i) v) off (fx+ i 1) n four))))
+  ;; Expands each packed RLE4 byte to two indices; an odd run uses only the final high nibble.
+  (def- absolute4 ((s str) (p i64) (out !u8-vec) (off i64) (n i64)) -> !u8-vec
+    (cond
+      ((fx>= n 2)
+       (let* ((b (byte s p))
+              (pair (fxor (fxshr b 4) (fxshl (fxand b 15) 8))))
+         (absolute4 s (fx+ p 1) (u8-vec-set-u16 out off pair) (fx+ off 2) (fx- n 2))))
+      ((fx= n 1) (u8-vec-set out off (fxshr (byte s p) 4)))
+      (t out)))
+
+  ;; Writes a validated absolute run. Filter 0 performs a bounded byte copy for RLE8.
+  (def- absolute ((s str) (p i64) (out !u8-vec) (off i64) (n i64) (four bool)) -> !u8-vec
+    (if four (absolute4 s p out off n)
+      (u8-vec-png-unfilter-row 0 1 out off s p out 0 n)))
 
   ;; Reads a pair of command bytes and dispatches encoded runs and escapes in a single self-tail-recursive loop
   ;; (O(1) stack on Wasm32 --wasm-no-tail-call). A stream cannot exhaust its command budget or omit EOB.
@@ -46,16 +60,16 @@
                   ((not (bg/bmp-rle-run-ok? x y v (rle-w ctx) (rle-h ctx)))
                    (res/Err "bmp: invalid RLE absolute run"))
                   (t (commands ctx q2 (fx+ x v) y next
-                               (absolute s q out (fx+ (fx* y (rle-w ctx)) x) 0 v four))))))))
+                               (absolute s q out (fx+ (fx* y (rle-w ctx)) x) v four))))))))
           ((not (bg/bmp-rle-run-ok? x y n (rle-w ctx) (rle-h ctx)))
            (res/Err "bmp: RLE run crosses row boundary"))
           (t
            (let* ((four (rle-four ctx)) (a (if four (fxshr v 4) v)) (b (if four (fxand v 15) v)))
              (commands ctx q (fx+ x n) y next (encoded out (fx+ (fx* y (rle-w ctx)) x) n a b))))))))
 
-  ;; Zero-allocation check that every palette index in an absolute run lies strictly below nc.
+  ;; Checks a reduced palette before allocation. A full palette covers every encoded index.
   (def- abs-indices-ok? ((s str) (p i64) (i i64) (n i64) (four bool) (nc i64)) -> bool
-    (if (fx>= i n) t
+    (if (or (fx>= i n) (fx>= nc (if four 16 256))) t
       (let* ((b (byte s (fx+ p (if four (fxshr i 1) i))))
              (v (if four (fxand (fxshr b (if (fx= (fxand i 1) 0) 4 0)) 15) b)))
         (if (fx< v nc) (abs-indices-ok? s p (fx+ i 1) n four nc) nil))))

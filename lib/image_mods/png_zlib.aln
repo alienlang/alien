@@ -10,6 +10,7 @@
           ZStr zstr-cons zstr-err zlib-stream-open zlib-stream-step! zlib-inflate-budget
           png-zlib-check-selftest)
   (import result :as res)
+  (import png_geom :as pg)
 
   ;; Non-acyclic, ret-sroa-opaque Result Err builder (prevents -Os inlining and caller ret-sroa cloning).
   (def- (err-r a) ((msg str)) -> (res/Result a str)
@@ -1221,13 +1222,6 @@
   (def- valid-stream-bpp? ((bpp i64)) -> bool
     (or (fx= bpp 1) (fx= bpp 2) (fx= bpp 3) (fx= bpp 4) (fx= bpp 6) (fx= bpp 8)))
 
-  ;; Validates that every palette index in buf[si..end) is strictly below pn (used for pal8+tRNS when pn < 256).
-  (def- stream-pal8-ok? ((buf &u8-vec) (si i64) (end i64) (pn i64)) -> bool
-    (cond
-      ((fx>= si end) t)
-      ((fx>= (u8-vec-ref buf si) pn) nil)
-      (t (stream-pal8-ok? buf (fx+ si 1) end pn))))
-
   ;; True iff every one of the nr scanlines starting at win[rpos..] has filter type 0 (None).
   (def- stream-all-ft0? ((win &u8-vec) (rpos i64) (rstep i64) (k i64) (nr i64)) -> bool
     (cond
@@ -1241,7 +1235,7 @@
     (if (fx>= y y-end)
       dst
       (let ((si (fx+ rpos 1)))
-        (if (and (fx< pn 256) (not (stream-pal8-ok? win si (fx+ si rb) pn)))
+        (if (and (fx< pn 256) (not (pg/palette-span-valid? win si (fx+ si rb) pn)))
           (u8-vec-make 0 0)
           (stream-pal8-ft0-rgba win (fx+ si rb)
                                 (u8-vec-png-unfilter-row 8 4 dst (fx* y (fxshl rb 2)) win si ptab 0 rb)
@@ -1333,7 +1327,7 @@
                (u8-vec-png-unfilter-row 7 3 d0 (fx* y (fx* rb 3)) ubuf rb (streamspec-ptab sp) 0 (fx* nr rb)))
               (t
                (let ((pn (streamspec-pal-pn sp)) (cnt (fx* nr rb)))
-                 (if (and (fx< pn 256) (not (stream-pal8-ok? ubuf rb (fx+ rb cnt) pn)))
+                 (if (and (fx< pn 256) (not (pg/palette-span-valid? ubuf rb (fx+ rb cnt) pn)))
                    (u8-vec-make 0 0)
                    (u8-vec-png-unfilter-row 8 4 d0 (fx* y (fxshl rb 2)) ubuf rb (streamspec-ptab sp) 0 cnt))))))))))
 

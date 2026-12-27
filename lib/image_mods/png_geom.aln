@@ -5,10 +5,30 @@
 ;;; `bench/verify/media/MediaProofs.lean` (obligations P1-P3 of `docs/ALIEN-MOBILE-MEDIA-DESIGN.md` Section 8.2).
 
 (module png_geom
-  (export valid-ct-bd? raw-channels raw-row-bytes filter-bpp png-expected-bytes
+  (export palette-span-valid? valid-ct-bd? raw-channels raw-row-bytes filter-bpp png-expected-bytes
           a7-x0 a7-y0 a7-dx a7-dy a7-kx a7-ky a7-pass-w a7-pass-h
           a7-dst-x a7-dst-y a7-scatter-offset a7-pass-row-start a7-pixel-step
           paeth)
+
+  ;; Checks seven 7-bit magnitudes in parallel. The high bit guards each lane against borrowing
+  ;; from its neighbor, then selects unsigned >= pn using the source and threshold high bits.
+  (def- check-pal8-u8 ((rp &u8-vec) (si i64) (end i64) (pn i64) (low i64) (below128 i64)) -> bool
+    (cond
+      ((fx<= (fx+ si 7) end)
+       (let* ((v (u8-vec-u56-at rp si))
+              (high 36170086419038336)
+              (lo-ge (fx- (fxor v high) low)))
+         (and (fx= (fxand high (fxor (fxand lo-ge v) (fxand (fxxor lo-ge v) below128))) 0)
+              (check-pal8-u8 rp (fx+ si 7) end pn low below128))))
+      ((fx>= si end) t)
+      ((fx>= (u8-vec-ref rp si) pn) nil)
+      (t (check-pal8-u8 rp (fx+ si 1) end pn low below128))))
+
+  ;; Validates a checked span of reconstructed palette indices against the active palette size.
+  (def palette-span-valid? ((row &u8-vec) (off i64) (end i64) (pn i64)) -> bool
+    (or (fx>= pn 256)
+        (check-pal8-u8 row off end pn (fx* (fxand pn 127) 282578800148737)
+                       (if (fx< pn 128) 36170086419038336 0))))
 
   ;; True for the 15 (color-type, bit-depth) pairs allowed by ISO/IEC 15948.
   (def valid-ct-bd? ((ct i64) (bd i64)) -> bool
