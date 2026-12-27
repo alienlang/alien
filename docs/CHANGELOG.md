@@ -6,6 +6,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Typed Alien-S now records why the two freestanding footprint entries and the AArch64 EL0 entry stay assembly. The
+  compiler has no bare `_start`, interior-label, or stackless transfer form, and the closest leaves miss the audited
+  bytes, stack, and symbols, so no check was weakened to force a conversion.
 - **ML plan code:** Bind the kernels of both CUDA plan modules from one static table, build both AdamW descriptors with one leaf,
   free a plan through one path after every `PLAN_CREATE` failure, and drop parsers and error code without callers (201 fewer C/H
   lines). `tests/ml/ffi/cuda_leaves/m18_plan_traces_fs_test.aln` compares launches, parameters, uploads, errors and state of plan

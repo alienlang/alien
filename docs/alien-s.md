@@ -1037,6 +1037,37 @@ Typed Alien-S targets host runtime, driver, GPU-plan, and mobile-bridge helpers 
   - The address of a leaf as a callback (`leaf-addr`) for `pthread_create`, `sigaction`, or `rt_sigaction`.
   - A slice from an integer address (`mmap` result, `argv` string), and the integer address of a slice or `static-buf` as a system-call argument. A C caller must supply both.
   - An exported `main`, and CPUID on hosted targets (`x64-cpuid` needs `--allow-priv-isa`, which only `x86-64-none` accepts).
+  - A bare loader or EL0 entry point. The compiler rejects `(def _start ...)` as a reserved leaf name, rejects
+    `--sym-prefix _`, and has no relocatable `_start` entry form, no symbol-alias, stackless, or interior-label
+    form, and no no-return leaf attribute or call. The forms that look close do other jobs, since `--entry <leaf>`
+    only names `e_entry` for a standalone `--out-elf` image and `x64-iretq-enter!` and `x64-sysretq-enter!` transfer
+    from a running Ring-0 leaf. Neither gives a relocatable object the bare symbol a loader or an EL0 linker looks
+    for. This is the measured floor for [`start_x64.S`](../examples/alien_os/embedded/freestanding/start_x64.S),
+    [`start_a64.S`](../examples/alien_os/embedded/freestanding/start_a64.S), and
+    [`user_a64_start.S`](../examples/alien_os/unified_a64/user_a64_start.S), so those files stay assembly until the
+    compiler gains such a form.
+    - Freestanding footprint fixture: the audit pins exact entry bytes, a sized `FUNC` `_start`, `afs_complete` at the
+      last instruction inside `_start`, 6 baseline or 7 probe globals, and probe text of 27 B on x86-64 or 32 B on
+      AArch64. A GNU linker alias for a compiler leaf gives a zero-size `_start` plus the leaf's own global, and the
+      audit rejects it with `wrong symbol range for _start`. `extern-leaf` cannot name the separately verified
+      `xfn_footprint_probe` (the `xfn_` namespace is reserved), and the compiler rejects static storage combined with
+      `extern-leaf`, so one leaf cannot call that probe and store into `afs_result` either.
+    - Merging the probe, `afs_result`, and startup into one module would lose the separate probe byte provenance the
+      fixture exists to check. It also misses the footprint anyway. At `-Os --section .text.start --verify-ir`, with
+      `alien-ir-verify --strict-unpriv` passing, startup in one measured example takes 32 B instead of 22 B on
+      x86-64 and uses 16 B of stack instead of the audited 8 B, because an ordinary leaf assumes call alignment
+      rather than the loader's 16-byte aligned stack. A merged probe variant emits 29 B with a 16 B stack frame, so
+      the exact bytes move with the merged shape while both shapes still miss the audit. On AArch64 it takes 44 B
+      instead of 24 B and uses 32 B of stack instead of 0 B. Neither version can
+      export `afs_complete` at its final spin instruction.
+    - EL0 services: the current 8 B stub zeroes `x3` and tail-branches to `main` with no frame. `extern-leaf` rejects
+      `main` as reserved, and renaming the service loop still leaves the link-time signature companion undefined,
+      because that loop comes from the AArch64 object emitter rather than a leaf compiled with `--emit-leaf-sigs`. The
+      closest leaf, which does preserve `x0` to `x2` and pass `0` in `x3`, is 32 B, or 4x the stub. Only 24 B of that
+      runs, which is the call and the return, and the other 8 B is the mandatory unreachable `brk #0` and
+      `R_AARCH64_JUMP26` signature stub that every AArch64 leaf calling an `extern-leaf` carries. The leaf saves
+      `x29` and `x30`, uses 16 B of stack, and returns from a `bl` instead of branching, and the EL0 linker then
+      rejects the image for the missing `_start`. Forging the signature companion and teaching the linker to alias
+      the entry would hide the missing compiler form behind two unchecked claims, so the build does not do either.
   - Starting a thread with a raw `clone` system call, because `linux-syscall` may not return on another stack.
   - Wider SIMD and low-precision lanes (`v256`/`v512`, `f16`/`bf16`, NEON `SDOT`) beyond portable 128-bit `v128`.
-  - Cross-module Typed Alien-S imports (`extern-leaf`).
