@@ -569,6 +569,7 @@
       "tests/touch/unit/test_touch_offline_sync.aln"
       "tests/touch/unit/test_touch_anim.aln"
       "tests/touch/tooling/test_touch_bench_charts.aln"
+      "tests/touch/tooling/test_app_host_frame.aln"
       "tests/touch/aot/test_aot_wasm32.aln"
       "tests/touch/unit/test_desktop_host.aln"
       "tests/touch/fixtures/ui_v1_native_fixture.aln"
@@ -660,6 +661,8 @@
       "tests/touch/c11/test_varlist_prim_e2e.aln"
       "tests/touch/c11/test_wave2_aot_harness.aln"
       "tests/touch/c11/test_wave3_amev_validation_c.aln"
+      "tests/touch/c11/test_native_codegen_oracle.aln"
+      "tests/touch/c11/test_arm64_struct_vec_parity.aln"
       "bench/touch/native_bench.aln"
       "bench/touch/run_touch_bench.aln"
       "bench/touch/bench_engine.aln"
@@ -1024,8 +1027,9 @@
   (let* ((a (alien-regress-checked r48 "AlienMVC mobile sync (touch.mvc)" "unit/test_touch_mvc_sync" "io,fs,fs-ro,actors,try" "42"))
          (b (alien-regress-checked r48 "AlienTouch offline sync (touch.offline_sync)" "unit/test_touch_offline_sync" "fs-ro,io,try" "0"))
          (c (alien-regress-checked r48 "AlienTouch benchmark chart renderer" "tooling/test_touch_bench_charts" "fs,fs-ro,io,exec,actors,try" "0"))
-         (d (alien-regress-checked r48 "AlienTouch Direct Wasm32 AOT emitter/stubs" "aot/test_aot_wasm32" "io" "0")))
-    (+ a (+ b (+ c d)))))
+         (d (alien-regress-checked r48 "AlienTouch Direct Wasm32 AOT emitter/stubs" "aot/test_aot_wasm32" "io" "0"))
+         (e (alien-regress-checked r48 "App-only benchmark host first frame" "tooling/test_app_host_frame" "fs,fs-ro,io,exec,try" "0")))
+    (+ a (+ b (+ c (+ d e))))))
 
 ;; Use one strict invocation for both regression and differential modes.
 (def- primitives-alien () -> (list str)
@@ -1378,6 +1382,7 @@
                   (a64-o (cat dir "/adv_a64.o"))
                   (c11-c (cat dir "/adv_c11.c"))
                   (drv-o (cat dir "/drv.o"))
+                  (aln-o (cat dir "/drv_aln.o"))
                   (c11-o (cat dir "/adv_c11.o"))
                   (vm-o (cat dir "/am_vm.o"))
                   (cd-o (cat dir "/am_codec.o"))
@@ -1446,7 +1451,7 @@
                                 "-fno-builtin" "-Wall" "-Wextra" "-Werror" "-ffunction-sections" "-fdata-sections" "-DAM_NO_HOST_ALLOC"
                                 "-DALIEN_TOUCH_AOT_ONLY" "-Iext/touch/core"))
                   (c1 (if (= (+ e1 e2) 0)
-                        (run "Compile test_arm64_struct_vec_parity.c (AArch64)"
+                        (run "Compile test_arm64_struct_vec_parity.c kernel (AArch64)"
                           (append cflags (list "-c" "tests/touch/test_arm64_struct_vec_parity.c" "-o" drv-o)))
                         1))
                   (c2 (if (= c1 0)
@@ -1477,12 +1482,17 @@
                                     "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" al-o))
                             (run "Compile am_codec_leaf_s.aln (AArch64)"
                               (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux" "-Os" "--verify-ir"
-                                    "--file" "ext/touch/core/am_codec_leaf_s.aln" "--out-obj" codec-o)))
+                                    "--file" "ext/touch/core/am_codec_leaf_s.aln" "--out-obj" codec-o))
+                            (run "Compile test_arm64_struct_vec_parity.aln driver (AArch64)"
+                              (list "build/alien" "--target" "aarch64-linux" "--strict-types" "--caps" "ffi,io"
+                                    "-O2" "--verify-ir"
+                                    "--file" "tests/touch/c11/test_arm64_struct_vec_parity.aln"
+                                    "--out-obj" aln-o)))
                          1))
                   (lk (if (= c5b 0)
                         (run "Link test_arm64_struct_vec_parity (AArch64 static)"
                           (list lld "-static" "--gc-sections" "-e" "_start"
-                                drv-o a64-o c11-o vm-o cd-o rt-o cl-o al-o codec-o "-o" bin))
+                                drv-o aln-o a64-o c11-o vm-o cd-o rt-o cl-o al-o codec-o "-o" bin))
                         1))
                   (qr (if (= lk 0)
                         (run "Run test_arm64_struct_vec_parity under qemu-aarch64"

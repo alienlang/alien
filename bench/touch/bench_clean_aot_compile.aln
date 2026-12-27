@@ -24,7 +24,8 @@
 (import clean_aot_kit :only (load-u32le validate-dex-bytes push-u32le-list push-zeros wrap-dex-hdr
                              make-dex-fixture-2str ins-sorted json-str join-sep split-byte split-lines
                              home-path env-or-home-exe sdk-exe canonical-linux-wall-methodology canonical-linux-perf-methodology
-                             canonical-linux-gradle-methodology canonical-macos-ios-methodology))
+                             canonical-linux-gradle-methodology canonical-macos-ios-methodology
+                             swift-first-frame-host))
 
 ;; Record describing one AlienTouch workload to compile.
 (struct Workload
@@ -109,8 +110,8 @@
       (error (cat "bench_clean_aot_compile: unknown --workload filter: " flt))
       res)))
 
-;; Core C11 sources required by the debug headless oracle host (includes am_reload.c).
-(def- core-oracle-dbg-srcs () -> (list str)
+;; Core C11 sources required by the debug app-only host (includes am_reload.c).
+(def- core-app-dbg-srcs () -> (list str)
   (list "ext/touch/core/am_ambp_stream.c"
         "ext/touch/core/am_codec.c"
         "ext/touch/core/am_layout.c"
@@ -121,9 +122,9 @@
         "ext/touch/core/am_runtime.c"
         "ext/touch/core/am_vm.c"))
 
-;; Core C11 sources required by the AOT-only release headless oracle host (omits am_reload.c;
+;; Core C11 sources required by the AOT-only release app-only host (omits am_reload.c;
 ;; am_vm.c compiled under -DALIEN_TOUCH_AOT_ONLY retains only value constructors, 0 VM symbols).
-(def- core-oracle-aot-srcs () -> (list str)
+(def- core-app-aot-srcs () -> (list str)
   (list "ext/touch/core/am_ambp_stream.c"
         "ext/touch/core/am_codec.c"
         "ext/touch/core/am_layout.c"
@@ -291,6 +292,14 @@
 ;; Execute argv directly with no shell or input.
 (def- must-exec ((argv (list str)) (label str)) -> str (!exec !io)
   (must-exec-input argv "" label))
+
+;; Run a measured app-only binary once, outside every timer. A size or link-time
+;; row for a program that can't commit its first frame would measure nothing.
+(def- run-measured-apps ((id str) (bins (list str))) -> i64 (!exec !io)
+  (if (null bins)
+    0
+    (progn (must-exec (list (car bins)) (cat id " measured app runs " (car bins)))
+           (run-measured-apps id (cdr bins)))))
 
 ;; Resolve optional host tools before starting trials, and never publish a partial row.
 (def- require-tool ((name str)) -> str (!fs-ro !exec !io)
@@ -799,12 +808,12 @@
                  "compile emit_kotlin")
       bdir)))
 
-;; Build prebuilt C11 static libraries for Linux oracle linking (-O0 debug and -O2 AOT-only release).
+;; Build prebuilt C11 static libraries for Linux app linking (-O0 debug and -O2 AOT-only release).
 (def- build-linux-c11-dbg-objs ((srcs (list str)) (d0 str) (clang str) (idx i64)) -> i64 (!exec !io)
   (if (null srcs)
     0
     (let ((s (car srcs)))
-      (must-exec (list clang "-std=c11" "-O0" "-Iext/touch/core" "-DAM_ORACLE_MODE_AOT"
+      (must-exec (list clang "-std=c11" "-O0" "-Iext/touch/core"
                        "-c" s "-o" (cat d0 "/obj_" (str idx) ".o"))
                  (cat "cc -O0 " s))
       (build-linux-c11-dbg-objs (cdr srcs) d0 clang (+ idx 1)))))
@@ -816,7 +825,7 @@
     (let ((s (car srcs)))
       (must-exec (list clang "-std=c11" "-O2" "-ffunction-sections" "-fdata-sections"
                        "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
-                       "-Iext/touch/core" "-DAM_ORACLE_MODE_AOT"
+                       "-Iext/touch/core"
                        "-c" s "-o" (cat d2 "/obj_" (str idx) ".o"))
                  (cat "cc -O2 AOT-only " s))
       (build-linux-c11-rel-objs (cdr srcs) d2 clang (+ idx 1)))))
@@ -863,9 +872,9 @@
          (flags (if release (list "-O2" "-ffunction-sections" "-fdata-sections" "-Wl,--gc-sections"
                                   "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY") (list "-O0")))
          (link (append (list clang "-std=c11") flags
-                       (list "-Iext/touch/core" "-DAM_ORACLE_MODE_AOT" "tests/touch/test_native_codegen_oracle.c"
+                       (list "-Iext/touch/core" "bench/touch/app_only_host.c"
                          c-file)
-                       (if release (core-oracle-aot-srcs) (core-oracle-dbg-srcs)) objs (list "-o" bin))))
+                       (if release (core-app-aot-srcs) (core-app-dbg-srcs)) objs (list "-o" bin))))
     (vec (append (list c-file) objs (list bin))
          (append (list (list emit src c-file "app")
                        (linux-leaf-cmd tgt "lib/touch/am_core_leaf_s.aln" core)
@@ -899,8 +908,8 @@
          (_ (must-exec (linux-leaf-cmd tgt "ext/touch/core/am_codec_leaf_s.aln" codec) "alien-s am_codec_leaf_s linux"))
          (_ (must-exec (linux-leaf-cmd tgt "ext/touch/core/am_reload_leaf_s.aln" o4) "alien-s AMDP leaf linux"))
          (_ (must-exec (linux-leaf-cmd tgt "ext/touch/core/am_vm_leaf_s.aln" o5) "alien-s am_vm_leaf_s linux"))
-         (dbg-srcs (append (core-oracle-dbg-srcs) (list "tests/touch/test_native_codegen_oracle.c")))
-         (rel-srcs (append (core-oracle-aot-srcs) (list "tests/touch/test_native_codegen_oracle.c"))))
+         (dbg-srcs (append (core-app-dbg-srcs) (list "bench/touch/app_only_host.c")))
+         (rel-srcs (append (core-app-aot-srcs) (list "bench/touch/app_only_host.c"))))
     (build-linux-c11-dbg-objs dbg-srcs d0 clang 0)
     (build-linux-c11-rel-objs rel-srcs d2 clang 0)
     (archive-objects (list "ar") (cat work-dir "/libtouch_o0.a") d0 "obj_" (len dbg-srcs)
@@ -912,7 +921,7 @@
 ;; Benchmark wall-time + stripped binary sizes for one AlienTouch workload on Linux x86-64.
 (def- bench-linux-one ((w Workload) (work-dir str) (bdir str) (swiftc str) (kotlinc str)
                        (kt-stdlib str) (d8 str) (android-jar str) (dexdump str) (clang str)
-                       (quick bool)) -> str (!exec !fs-ro !io)
+                       (quick bool)) -> str (!exec !fs !fs-ro !io)
   (let* ((id (workload-id w))
          (app (workload-app-name w))
          (src (workload-src-path w))
@@ -967,11 +976,13 @@
          (st-c-full-o2 (measure-steps (at rel 0) (at rel 1)
                          c-full-o2 med-w med-n (cat id " c11 -O2 full")))
          (sz-c-full-o2 (strip-elf-size c-full-o2 (cat d "/app_c_full_o2.stripped") (cat id " c11 -O2 full stripped")))
+         (_ (run-measured-apps id (list c-bin-o0 c-bin-o2 c-full-o0 c-full-o2)))
          ;; 3. Swift 6 headless on Linux (-Onone, -O, -Osize + stripped size)
          (sw-file (cat d "/" app ".swift"))
          (st-emit-sw (measure-steps (list sw-file)
-                       (list (list emit-sw src "--app-name" app "--headless" "--out" sw-file))
+                       (list (list emit-sw src "--app-name" app "--headless" "--no-parity-main" "--out" sw-file))
                        sw-file fast-w fast-n (cat id " emit_swift")))
+         (_ (write-file sw-file (cat (read-file sw-file) (swift-first-frame-host app))))
          (sw-dbg (cat d "/sw_onone"))
          (sw-rel (cat d "/sw_o"))
          (sw-osz (cat d "/sw_osize"))
@@ -988,6 +999,7 @@
                                   "-Osize" sw-file "-o" sw-osz))
                       sw-osz med-w med-n (cat id " swiftc -Osize")))
          (sz-sw-osz (strip-elf-size sw-osz (cat d "/sw_osize.stripped") (cat id " swiftc -Osize stripped")))
+         (_ (run-measured-apps id (list sw-dbg sw-rel sw-osz)))
          ;; 4. Kotlin (kotlinc + Android d8 --debug and --release)
          (kt-dir (cat d "/kt_src"))
          (kt-lock (cat kt-dir ".eject.lock"))
@@ -1053,7 +1065,7 @@
 ;; Map Linux wall benchmark across selected workloads.
 (def- bench-linux-list ((ws (list Workload)) (work-dir str) (bdir str) (swiftc str) (kotlinc str)
                         (kt-stdlib str) (d8 str) (android-jar str) (dexdump str) (clang str)
-                        (quick bool) (acc (list str))) -> (list str) (!exec !fs-ro !io)
+                        (quick bool) (acc (list str))) -> (list str) (!exec !fs !fs-ro !io)
   (if (null ws)
     (reverse acc)
     (bench-linux-list (cdr ws) work-dir bdir swiftc kotlinc kt-stdlib d8 android-jar dexdump clang quick
@@ -1064,7 +1076,7 @@
 ;; Measure perf stat instructions:u + stripped ELF sizes for one workload on Linux x86-64.
 (def- bench-linux-perf-one ((w Workload) (work-dir str) (bdir str) (swiftc str) (kotlinc str)
                             (kt-stdlib str) (d8 str) (android-jar str) (dexdump str) (clang str)
-                            (quick bool)) -> str (!exec !fs-ro !io)
+                            (quick bool)) -> str (!exec !fs !fs-ro !io)
   (let* ((id (workload-id w))
          (app (workload-app-name w))
          (src (workload-src-path w))
@@ -1116,14 +1128,16 @@
          (pf-c-full-o2 (measure-perf (at rel 0) (at rel 1)
                          pf slow-r (cat id " c11 -O2 full")))
          (sz-c-full-o2 (strip-elf-size c-full-o2 (cat d "/app_c_full_o2.stripped") (cat id " c11 -O2 full stripped")))
+         (_ (run-measured-apps id (list c-bin-o0 c-bin-o2 c-full-o0 c-full-o2)))
          ;; 3. Swift 6 headless on Linux
          (sw-file (cat d "/" app ".swift"))
          (sw-dbg (cat d "/sw_onone"))
          (sw-rel (cat d "/sw_o"))
          (sw-osz (cat d "/sw_osize"))
          (pf-emit-sw (measure-perf (list sw-file)
-                       (list (list emit-sw src "--app-name" app "--headless" "--out" sw-file))
+                       (list (list emit-sw src "--app-name" app "--headless" "--no-parity-main" "--out" sw-file))
                        pf fast-r (cat id " emit_swift")))
+         (_ (write-file sw-file (cat (read-file sw-file) (swift-first-frame-host app))))
          (pf-sw-onone (measure-perf (list sw-dbg)
                         (list (list swiftc "-swift-version" "6" "-strict-concurrency=complete"
                                     "-Onone" sw-file "-o" sw-dbg))
@@ -1137,6 +1151,7 @@
                                   "-Osize" sw-file "-o" sw-osz))
                       pf slow-r (cat id " swiftc -Osize")))
          (sz-sw-osz (strip-elf-size sw-osz (cat d "/sw_osize.stripped") (cat id " swiftc -Osize stripped")))
+         (_ (run-measured-apps id (list sw-dbg sw-rel sw-osz)))
          ;; 4. Kotlin + Android d8
          (kt-dir (cat d "/kt_src"))
          (kt-lock (cat kt-dir ".eject.lock"))
@@ -1206,7 +1221,7 @@
 ;; Run the counter benchmark once for each selected workload.
 (def- bench-linux-perf-list ((ws (list Workload)) (work-dir str) (bdir str) (swiftc str) (kotlinc str)
                              (kt-stdlib str) (d8 str) (android-jar str) (dexdump str) (clang str)
-                             (quick bool) (acc (list str))) -> (list str) (!exec !fs-ro !io)
+                             (quick bool) (acc (list str))) -> (list str) (!exec !fs !fs-ro !io)
   (if (null ws)
     (reverse acc)
     (bench-linux-perf-list (cdr ws) work-dir bdir swiftc kotlinc kt-stdlib d8 android-jar dexdump clang quick
@@ -1402,8 +1417,9 @@
        "  \"platform\": \"linux-x86_64\",\n"
        "  \"quick\": " (if quick "true" "false") ",\n"
        "  \"c11_aot_only\": true,\n"
-       "  \"c11_core_source_count\": " (str (len (core-oracle-aot-srcs))) ",\n"
+       "  \"c11_core_source_count\": " (str (len (core-app-aot-srcs))) ",\n"
        "  \"strip_outside_timing\": true,\n"
+       "  \"linux_host_scope\": \"c11-swift-app-only-kotlin-parity\",\n"
        "  \"dexdump_available\": " (if dexdump-ok "true" "false") ",\n"
        (if skip-gradle ""
          "  \"gradle_kotlin_in_process\": true,\n  \"gradle_kotlin_incremental\": false,\n")
@@ -1427,8 +1443,9 @@
        "  \"platform\": \"linux-x86_64\",\n"
        "  \"quick\": " (if quick "true" "false") ",\n"
        "  \"c11_aot_only\": true,\n"
-       "  \"c11_core_source_count\": " (str (len (core-oracle-aot-srcs))) ",\n"
+       "  \"c11_core_source_count\": " (str (len (core-app-aot-srcs))) ",\n"
        "  \"strip_outside_timing\": true,\n"
+       "  \"linux_host_scope\": \"c11-swift-app-only-kotlin-parity\",\n"
        "  \"dexdump_available\": " (if dexdump-ok "true" "false") ",\n"
        "  \"methodology\": " (json-str (canonical-linux-perf-methodology)) ",\n"
        "  \"toolchains\": {\n"

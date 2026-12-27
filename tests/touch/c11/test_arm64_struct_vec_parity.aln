@@ -1,0 +1,268 @@
+;;; tests/touch/c11/test_arm64_struct_vec_parity.aln -- AArch64 behavioral parity
+;;; driver (qemu-aarch64): the direct ARM64 module against the C11 module,
+;;; case for case and bit for bit. ../test_arm64_struct_vec_parity.c keeps only
+;;; what Alien cannot state here, which is _start, the exit syscall, the memory
+;;; functions a freestanding link expects, the static storage and the inline
+;;; provenance check, with the assertions for the ABI rows this driver uses.
+;;; A failure is the exit code the C driver used for that same check.
+
+(import touch_abi :only (abi-off abi-size abi-const abi-field abi-set call-member))
+
+(extern-c c-memcpy "memcpy" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
+(extern-c c-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
+(extern-c c-mem "am_parity_mem" ((i i32)) -> c-ptr)
+(extern-c c-ctx "am_parity_ctx" ((i i32)) -> c-ptr)
+(extern-c c-arena "am_parity_arena" ((i i32)) -> c-ptr)
+(extern-c c-words "am_parity_words" () -> c-ptr)
+(extern-c c-vtable "am_parity_vtable" ((i i32)) -> c-ptr)
+(extern-c c-val-obj "am_parity_val_obj" ((ctx c-ptr) (v u64) (tag i32)) -> c-ptr)
+(extern-c c-rt-car "am_rt_car" ((ctx c-ptr) (p u64) (err c-ptr)) -> u64)
+
+;; Static arena memory: 0 and 1 are the two 64 KiB arenas, then the spaces and a forged one.
+(def- mem-a () -> int !ffi (c-mem 0))
+(def- mem-b () -> int !ffi (c-mem 1))
+
+;; An out-parameter word, reset to v before the engine sees it.
+(def- word ((i i64) (v int)) -> int !ffi
+  (let ((p (+ (c-words) (fx* i 8)))) (ffi-write-u64 p 0 v) p))
+
+;; A value the engine wrote into word i.
+(def- word-val ((i i64)) -> int !ffi (ffi-read-u64 (c-words) (fx* i 8)))
+
+;; AmVal encoding of an i59, and the C (int64_t)v >> 3 the driver compares with.
+(def- val-from-i59 ((x i64)) -> int
+  (if (fx>= x 0) (* x 8) (* (+ 2305843009213693952 x) 8)))
+(def- val-shifted ((v int)) -> int
+  (/ (if (>= v 9223372036854775808) (- v 18446744073709551616) v) 8))
+
+;; Reset an execution context onto one arena with the given budgets.
+(def- init-ctx ((c int) (ar int) (fuel i64) (work i64)) -> i64 !ffi
+  (c-memset c 0 (abi-size "AmExecCtx"))
+  (abi-set "AmExecCtx" "arena" c ar)
+  (ffi-write-ptr c (abi-off "AmExecCtx" "spaces[0]") ar)
+  (abi-set "AmExecCtx" "nspaces" c 1)
+  (abi-set "AmExecCtx" "fuel" c fuel)
+  (abi-set "AmExecCtx" "work" c work)
+  0)
+
+;; Describe an arena over base.
+(def- set-arena ((ar int) (base int) (cap i64) (used i64) (id i64)) -> i64 !ffi
+  (c-memset ar 0 (abi-size "AmArena"))
+  (abi-set "AmArena" "base" ar base)
+  (abi-set "AmArena" "cap" ar cap)
+  (abi-set "AmArena" "used" ar used)
+  (ffi-write-u8 ar (abi-off "AmArena" "arena_id") id)
+  0)
+
+;; The two vtables under test: 0 is direct ARM64 and 1 is C11.
+(def- fn-init ((which i64) (ctx int) (out int)) -> i64 !ffi
+  (let ((vt (c-vtable which)))
+    (call-member "AmAotVTable" "fn_init" (ffi-read-ptr vt (abi-off "AmAotVTable" "fn_init")) ctx out)))
+(def- fn-update ((which i64) (ctx int) (state int) (ev int) (out int)) -> i64 !ffi
+  (let ((vt (c-vtable which)))
+    (call-member "AmAotVTable" "fn_update"
+      (ffi-read-ptr vt (abi-off "AmAotVTable" "fn_update")) ctx state ev out)))
+
+;; Trap of a context, and the bytes an arena has used.
+(def- trap ((c int)) -> i64 !ffi (abi-field "AmExecCtx" "trap" c))
+(def- used ((ar int)) -> i64 !ffi (abi-field "AmArena" "used" ar))
+
+;; One init and update on both engines at the same budgets and arena size.
+;; Returns (exit code . accumulator), where the code names the first difference.
+(def- run-update-pair ((wk i64) (cap i64)) -> (pair i64 int) !ffi
+  (let ((aa (c-arena 0)) (ab (c-arena 1)) (ca (c-ctx 0)) (cb (c-ctx 1)))
+    (set-arena aa (mem-a) cap 0 1) (set-arena ab (mem-b) cap 0 1)
+    (init-ctx ca aa 10000 10000) (init-ctx cb ab 10000 10000)
+    (let* ((sa (word 0 (abi-const "AM_NIL"))) (sb (word 1 (abi-const "AM_NIL")))
+           (oa (word 2 (abi-const "AM_NIL"))) (ob (word 3 (abi-const "AM_NIL")))
+           (r1 (fn-init 0 ca sa)) (r2 (fn-init 1 cb sb)))
+      (cond
+        ((or (not (fx= r1 r2)) (not (fx= (trap ca) (trap cb))) (not (fx= (used aa) (used ab))))
+         (cons 10 0))
+        ((not (fx= r1 0)) (cons 0 0))
+        (t (progn
+             (abi-set "AmExecCtx" "work" ca wk) (abi-set "AmExecCtx" "work" cb wk)
+             (abi-set "AmExecCtx" "trap" ca 0) (abi-set "AmExecCtx" "trap" cb 0)
+             (let ((u1 (fn-update 0 ca (word-val 0) (abi-const "AM_NIL") oa))
+                   (u2 (fn-update 1 cb (word-val 1) (abi-const "AM_NIL") ob)))
+               (cond
+                 ((or (not (fx= u1 u2))
+                      (not (fx= (abi-field "AmExecCtx" "work" ca) (abi-field "AmExecCtx" "work" cb)))
+                      (not (fx= (trap ca) (trap cb))) (not (fx= (used aa) (used ab))))
+                  (cons 11 0))
+                 ((not (fx= u1 0)) (cons 0 0))
+                 (t (let* ((ea (word 4 0)) (eb (word 5 0))
+                           (acc-a (c-rt-car ca (word-val 2) ea)) (acc-b (c-rt-car cb (word-val 3) eb)))
+                      (cond
+                        ((or (not (fx= (ffi-read-i32 ea 0) 0)) (not (fx= (ffi-read-i32 eb 0) 0))
+                             (not (= acc-a acc-b)))
+                         (cons 13 0))
+                        ((not (= (mod acc-a 8) 0)) (cons 15 0))
+                        (t (cons 0 (val-shifted acc-a))))))))))))))
+
+;; Fields of a forged event struct.
+(def- ev-fields ((mem int) (base-v i64) (i i64)) -> i64 !ffi
+  (if (fx>= i 8)
+    0
+    (progn
+      (ffi-write-u64 mem (fx+ (abi-size "AmStructObj") (fx* i 8)) (val-from-i59 (fx+ base-v i)))
+      (ev-fields mem base-v (fx+ i 1)))))
+
+;; An event struct written straight into arena memory, tagged as the engine tags one.
+;; Its arena id is the caller's to get wrong, which is how the bad-aid case works.
+(def- mk-ev-struct ((mem int) (aid i64) (base-v i64)) -> int !ffi
+  (c-memset mem 0 80)
+  (ffi-write-u8 mem (abi-off "AmStructObj" "hdr.kind_tag") (abi-const "AM_TAG_STRUCT"))
+  (ffi-write-u8 mem (abi-off "AmStructObj" "hdr.arena_id") aid)
+  (abi-set "AmStructObj" "hdr.payload_len" mem 72)
+  (abi-set "AmStructObj" "type_tag" mem (fxor (fxshl 32000 16) 2))
+  (abi-set "AmStructObj" "field_count" mem 8)
+  (ev-fields mem base-v 0)
+  (+ mem (abi-const "AM_TAG_STRUCT")))
+
+;; True iff both results are pairs with the same car, through the inline provenance check.
+(def- same-car ((ca int) (cb int) (oa int) (ob int)) -> bool !ffi
+  (let ((pa (c-val-obj ca oa (abi-const "AM_TAG_PAIR")))
+        (pb (c-val-obj cb ob (abi-const "AM_TAG_PAIR"))))
+    (and (not (= pa 0)) (not (= pb 0))
+         (= (abi-field "AmPairObj" "car" pa) (abi-field "AmPairObj" "car" pb)))))
+
+;; Shift edge cases: each key and the status both engines owe for it.
+(def- shift-cases () -> (list (vec i64))
+  (list (vec 9007199254740992 (abi-const "AM_ERR_OVERFLOW"))
+        (vec -10 (abi-const "AM_ERR_OVERFLOW"))
+        (vec -11 0)
+        (vec -12 (abi-const "AM_ERR_OVERFLOW"))
+        (vec -13 0)
+        (vec -14 (abi-const "AM_ERR_SHIFT"))
+        (vec -15 (abi-const "AM_ERR_SHIFT"))))
+
+(def- check-shifts ((cs (list (vec i64)))) -> i64 !ffi
+  (if (null cs)
+    0
+    (let ((aa (c-arena 0)) (ab (c-arena 1)) (ca (c-ctx 0)) (cb (c-ctx 1)) (k (at (car cs) 0)))
+      (set-arena aa (mem-a) 65536 0 1) (set-arena ab (mem-b) 65536 0 1)
+      (init-ctx ca aa 10000 10000) (init-ctx cb ab 10000 10000)
+      (let* ((oa (word 2 0)) (ob (word 3 0))
+             (r1 (fn-update 0 ca (val-from-i59 k) (abi-const "AM_NIL") oa))
+             (r2 (fn-update 1 cb (val-from-i59 k) (abi-const "AM_NIL") ob)))
+        (cond
+          ((or (not (fx= r1 r2)) (not (fx= r1 (at (car cs) 1))) (not (fx= (trap ca) (trap cb)))) 92)
+          ((not (if (fx= r1 0) (same-car ca cb (word-val 2) (word-val 3)) (= (word-val 2) (word-val 3)))) 93)
+          (t (check-shifts (cdr cs))))))))
+
+;; Frameless-leaf trap entries: fuel, depth, the status owed and the exit code that names it.
+(def- trap-cases () -> (list (vec i64))
+  (list (vec 100 0 0 94) (vec 0 0 (abi-const "AM_ERR_FUEL") 95)
+        (vec 100 256 (abi-const "AM_ERR_STACK") 96)))
+
+(def- check-trap-cases ((cs (list (vec i64))) (k i64) (init-trap i64)) -> i64 !ffi
+  (if (null cs)
+    0
+    (let* ((c (car cs)) (aa (c-arena 0)) (ab (c-arena 1)) (ca (c-ctx 0)) (cb (c-ctx 1)))
+      (set-arena aa (mem-a) 65536 0 1) (set-arena ab (mem-b) 65536 0 1)
+      (init-ctx ca aa (at c 0) 100) (init-ctx cb ab (at c 0) 100)
+      (abi-set "AmExecCtx" "depth" ca (at c 1)) (abi-set "AmExecCtx" "depth" cb (at c 1))
+      (abi-set "AmExecCtx" "trap" ca init-trap) (abi-set "AmExecCtx" "trap" cb init-trap)
+      (let* ((oa (word 2 21845)) (ob (word 3 21845))
+             (r1 (fn-init 0 ca oa)) (r2 (fn-init 1 cb ob)))
+        (cond
+          ((or (not (fx= r1 r2)) (not (fx= (trap ca) (trap cb)))
+               (not (fx= (abi-field "AmExecCtx" "fuel" ca) (abi-field "AmExecCtx" "fuel" cb)))
+               (not (fx= (abi-field "AmExecCtx" "depth" ca) (abi-field "AmExecCtx" "depth" cb)))
+               (not (= (word-val 2) (word-val 3))))
+           (at c 3))
+          ((and (fx= k 0) (fx= init-trap 0) (or (not (fx= r1 0)) (not (= (val-shifted (word-val 2)) 1)))) 94)
+          ((and (fx> k 0) (not (fx= r1 (at c 2)))) (at c 3))
+          (t (check-trap-cases (cdr cs) (fx+ k 1) init-trap)))))))
+
+;; The trap table under a clean context and under one that already carries a trap.
+(def- check-traps () -> i64 !ffi
+  (let ((a (check-trap-cases (trap-cases) 0 0)))
+    (if (fx= a 0) (check-trap-cases (trap-cases) 0 7) a)))
+
+;; One space-scan case: the event, how many spaces the context admits, and the status owed.
+(struct space-case (ev int) (nsp i64) (want i64))
+
+;; Point contexts at the shared spaces, the first one aside.
+(def- set-spaces ((ca int) (cb int) (j i64)) -> i64 !ffi
+  (if (fx>= j 4)
+    0
+    (progn
+      (ffi-write-ptr ca (fx+ (abi-off "AmExecCtx" "spaces[0]") (fx* j (abi-const "sizeof(void *)")))
+                     (c-arena (fx+ j 2)))
+      (ffi-write-ptr cb (fx+ (abi-off "AmExecCtx" "spaces[0]") (fx* j (abi-const "sizeof(void *)")))
+                     (c-arena (fx+ j 2)))
+      (set-spaces ca cb (fx+ j 1)))))
+
+(def- check-space-cases ((cs (list space-case)) (ci i64)) -> i64 !ffi
+  (if (null cs)
+    0
+    (let ((c (car cs)) (fa (c-arena 0)) (fb (c-arena 1)) (ca (c-ctx 0)) (cb (c-ctx 1)))
+      (set-arena fa (mem-a) 65536 80 1) (set-arena fb (mem-b) 65536 80 1)
+      (c-memcpy (mem-b) (mem-a) 80)
+      (init-ctx ca fa 10000 10000) (init-ctx cb fb 10000 10000)
+      (set-spaces ca cb 1)
+      (abi-set "AmExecCtx" "nspaces" ca (space-case-nsp c))
+      (abi-set "AmExecCtx" "nspaces" cb (space-case-nsp c))
+      (let* ((oa (word 2 0)) (ob (word 3 0))
+             (ev-b (if (fx= ci 0) (+ (mem-b) (abi-const "AM_TAG_STRUCT")) (space-case-ev c)))
+             (r1 (fn-update 0 ca (val-from-i59 -777) (space-case-ev c) oa))
+             (r2 (fn-update 1 cb (val-from-i59 -777) ev-b ob)))
+        (cond
+          ((or (not (fx= r1 r2)) (not (fx= r1 (space-case-want c))) (not (fx= (trap ca) (trap cb))))
+           (fx+ 97 ci))
+          ((not (if (fx= r1 0) (same-car ca cb (word-val 2) (word-val 3)) (= (word-val 2) (word-val 3))))
+           (fx+ 110 ci))
+          (t (check-space-cases (cdr cs) (fx+ ci 1))))))))
+
+;; Live spaces 0..3, a context that admits only the first, a wrong arena id and a forged pointer.
+(def- check-spaces () -> i64 !ffi
+  (set-arena (c-arena 2) (mem-a) 65536 80 1)
+  (set-arena (c-arena 3) (c-mem 2) 512 208 2)
+  (set-arena (c-arena 4) (c-mem 3) 512 80 3)
+  (set-arena (c-arena 5) (c-mem 4) 512 80 4)
+  (let ((ev0 (mk-ev-struct (mem-a) 1 1000)) (ev1 (mk-ev-struct (c-mem 2) 2 2000))
+        (ev2 (mk-ev-struct (c-mem 3) 3 3000)) (ev3 (mk-ev-struct (c-mem 4) 4 4000))
+        (bad-aid (mk-ev-struct (+ (c-mem 2) 128) 99 0)) (forged (mk-ev-struct (c-mem 5) 1 0))
+        (bad (abi-const "AM_ERR_INVALID")))
+    (check-space-cases
+      (list (make-space-case ev0 4 0) (make-space-case ev1 4 0) (make-space-case ev2 4 0)
+            (make-space-case ev3 4 0) (make-space-case ev1 1 bad)
+            (make-space-case bad-aid 4 bad) (make-space-case forged 4 bad))
+      0)))
+
+;; Every work budget from 0 to 95, then every arena size the OOM sweep covers.
+(def- check-work ((wk i64)) -> i64 !ffi
+  (if (fx> wk 95)
+    0
+    (let ((rc (car (run-update-pair wk 65536))))
+      (if (fx= rc 0) (check-work (fx+ wk 1)) (fx+ 30 (mod wk 40))))))
+
+(def- check-oom ((cap i64)) -> i64 !ffi
+  (if (fx> cap 512)
+    0
+    (let ((rc (car (run-update-pair 10000 cap))))
+      (if (fx= rc 0) (check-oom (fx+ cap 8)) (fx+ 80 rc)))))
+
+;; Checks in the C driver's order, stopping at the first failure as it exited there.
+(def- run-checks ((stage i64)) -> i64 !ffi
+  (let ((rc (cond ((fx= stage 0) (check-work 0))
+                  ((fx= stage 1) (check-oom 16))
+                  ((fx= stage 2) (check-shifts (shift-cases)))
+                  ((fx= stage 3) (check-traps))
+                  ((fx= stage 4) (check-spaces))
+                  (t 0))))
+    (if (or (not (fx= rc 0)) (fx>= stage 4)) rc (run-checks (fx+ stage 1)))))
+
+(def main () -> i64 (!io !ffi)
+  (let* ((full (run-update-pair 10000 65536))
+         ;; Exact golden sum across all 10 STUB-MK-STRUCT1..4 and STUB-MK-VEC1..6 fields.
+         (head (cond ((not (fx= (car full) 0)) (car full))
+                     ((not (= (cdr full) 213263895625)) 20)
+                     (t 0)))
+         (rc (if (not (fx= head 0)) head (run-checks 0))))
+    (if (fx= rc 0)
+      (print "[PASS] test_arm64_struct_vec_parity (qemu-aarch64): STUB-MK-STRUCT1..4 & STUB-MK-VEC1..6 + all shift edge cases (trunc/neg/k=0..58/bad-shift) + live spaces[0..3]/nspaces=1/bad-aid/forged-ptr + work(0..95) + OOM(16..512) + frameless-leaf traps bit-exact vs C11")
+      nil)
+    rc))

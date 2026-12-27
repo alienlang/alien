@@ -138,6 +138,48 @@ M(AmExecCtx, spaces[0], 16, const AmArena *) M(AmExecCtx, nspaces, 80, u32) M(Am
 M(AmExecCtx, fuel, 88, i64) M(AmExecCtx, work, 96, i64) M(AmExecCtx, trap, 108, i32) M(AmExecCtx, code_slot, 112, void *)
 M(AmSlabConfig, code_str_arena_bytes, 60, u32) M(AmVNodeObj, lazy_max_overscan, 42, u16)
 M(AmVNodeObj, scroll_target_y_q4, 48, i64) M(AmVNodeObj, style, 64, AmLayoutStyle) M(AmVNodeObj, props, 128, AmPropEntry *)
+M(AmApp, turn, 195520, AmTurn) M(AmVNodeObj, kind, 8, u8) M(AmVNodeObj, prop_count, 9, u8)
+M(AmVNodeObj, bind_count, 10, u8) M(AmVNodeObj, flags, 11, u8) M(AmVNodeObj, child_count, 12, u32)
+M(AmVNodeObj, key, 16, i64) M(AmVNodeObj, field_id, 24, u32) M(AmVNodeObj, list_id, 28, u32)
+M(AmVNodeObj, lazy_total_items, 32, u32) M(AmVNodeObj, lazy_item_h_q4, 36, i32) M(AmVNodeObj, lazy_base_overscan, 40, u16)
+M(AmVNodeObj, scroll_jump_seq, 56, u32) M(AmVNodeObj, binds, 136, AmBindEntry *) M(AmVNodeObj, children, 144, u64 *)
+M(AmLayoutStyle, w_q4, 0, i32) M(AmLayoutStyle, h_q4, 4, i32) M(AmLayoutStyle, min_w_q4, 8, i32)
+M(AmLayoutStyle, max_w_q4, 12, i32) M(AmLayoutStyle, min_h_q4, 16, i32) M(AmLayoutStyle, max_h_q4, 20, i32)
+M(AmLayoutStyle, pad_top_q4, 24, i32) M(AmLayoutStyle, pad_right_q4, 28, i32) M(AmLayoutStyle, pad_bot_q4, 32, i32)
+M(AmLayoutStyle, pad_left_q4, 36, i32) M(AmLayoutStyle, gap_q4, 40, i32) M(AmLayoutStyle, flex_grow, 44, i32)
+M(AmLayoutStyle, flex_shrink, 48, i32) M(AmLayoutStyle, flex_basis_q4, 52, i32) M(AmLayoutStyle, align_items, 56, u8)
+M(AmLayoutStyle, justify, 57, u8) M(AmLayoutStyle, align_self, 58, u8) M(AmLayoutStyle, layout_flags, 59, u8)
+M(AmBindEntry, ev_kind, 0, u8) M(AmBindEntry, handler_id, 4, u32) S(AmTurn, 2264) S(AmCodeSlot, 176)
+S(AmPropEntry, 16) S(AmTNode, 144) S(AmTreeHdr, 64) S(AmTPresent, 16) S(AmPatchEnvelope, 72)
+S(AmMeasureEnvelope, 32) S(AmAotVTable, 72) S(AmStructObj, 16) S(AmPairObj, 24)
+M(AmTurn, want_full_reset, 17, bool) M(AmTurn, staged_code_epoch, 32, u32) M(AmTurn, staged_code_slot, 36, u32)
+M(AmTurn, staged_next_effect_id, 128, u32) M(AmTurn, pending_async_count, 132, u32) M(AmTurn, is_reload, 2233, bool)
+M(AmCodeSlot, loaded, 0, bool) M(AmCodeSlot, is_aot, 1, bool) M(AmCodeSlot, aot, 8, const AmAotVTable *)
+M(AmCodeSlot, desc, 32, const u8 *) M(AmCodeSlot, desc_len, 40, u32) M(AmCodeSlot, hdr.entry_migrate, 104, u16)
+M(AmPropEntry, prop_id, 0, u16) M(AmPropEntry, is_str, 2, u8) M(AmPropEntry, i32_val, 4, i32) M(AmPropEntry, str_val, 8, u64)
+M(AmTNode, node_id, 8, u32) M(AmTNode, first_child, 16, u32) M(AmTNode, child_count, 20, u32) M(AmTNode, flags, 33, u8)
+M(AmTNode, jump_seq, 96, u32) M(AmTNode, eff_scroll, 104, i64) M(AmTNode, max_scroll, 112, i64)
+M(AmTreeHdr, node_count, 4, u32) M(AmTreeHdr, main_root, 12, u32) M(AmTreeHdr, present_count, 16, u32)
+M(AmTreeHdr, present_off, 20, u32) M(AmTPresent, root, 4, u32) M(AmPatchEnvelope, pending_token, 0, u64)
+M(AmMeasureEnvelope, pending_token, 0, u64) M(AmMeasureEnvelope, ammq_bytes, 16, const u8 *) M(AmMeasureEnvelope, ammq_len, 24, u32)
+M(AmAotVTable, fn_init, 32, i32 (*)(AmExecCtx *, u64 *)) M(AmAotVTable, fn_update, 40, i32 (*)(AmExecCtx *, u64, u64, u64 *))
+M(AmAotVTable, fn_migrate, 64, i32 (*)(AmExecCtx *, u64, u64, u64 *)) M(AmStructObj, hdr.kind_tag, 0, u8)
+M(AmStructObj, hdr.arena_id, 1, u8) M(AmStructObj, hdr.payload_len, 4, u32) M(AmStructObj, type_tag, 8, u32)
+M(AmStructObj, field_count, 12, u32) M(AmPairObj, car, 8, u64)
+C(AM_STATUS_MEASURE_PENDING, 1) C(AM_STATUS_PATCH_PENDING, 2) C(AM_ERR_OVERFLOW, -2) C(AM_ERR_SHIFT, -4)
+C(AM_ERR_FUEL, -5) C(AM_ERR_STACK, -6) C(AM_ERR_OOM, -7) C(AM_ERR_SCHEMA_MISMATCH, -10)
+C(AM_ERR_NO_ROW_RENDERER, -12) C(AM_ERR_EPOCH_EXHAUSTED, -18) C(AM_PROFILE_UI_V1, 2) C(AM_BC_MAX_BYTES, 4194304)
+C(AM_BC_ENTRY_ABSENT, 65535) C(AM_TK_RELOAD, 1) C(AM_NIL, 1) C(AM_TAG_STRUCT, 4) C(AM_TAG_VNODE, 5)
+C(AM_TAG_PAIR, 6) C(AM_VN_FLAG_HAS_JUMP, 1) C(AM_VIEW_SCROLL_VIEW, 8) C(AM_VIEW_LAZY_LIST, 9) C(AM_TN_ROW, 8)
+C(AM_AMEF_HDR_SIZE, 16) C(AM_EFFECT_BUF_BYTES, 262144) C(AM_TREE_SNAPSHOT_BYTES, 6291456) C(AM_PATCH_BUF_BYTES, 4194304)
+C(AM_STR_MAX_BYTES, 65535) C(AM_MAX_FUEL_INSTR, 500000) C(AM_MAX_WORK_UNITS, 1000000) C(AM_AMST_MAX_DEPTH, 64)
+C(AM_AMST_MAX_NODES, 100000) C(AM_AMST_MAX_BYTES, 4194304) C(AM_PENDING_ASYNC_MAX, 256) C(AM_EVENT_TYPE_ID, 32000)
+C(AM_EVENT_FIELD_COUNT, 8) C(AM_EFFECT_TYPE_ID, 32256) C(AM_USER_TYPE_ID_MAX, 28672) C(AM_AMST_TYPE_ID, 32512)
+C(AM_BC_MAX_CONSTS, 65536) C(AM_BC_MAX_STRS, 65536) C(AM_BC_MAX_STR_POOL, 2097152) C(AM_BC_MAX_FNS, 4096)
+C(AM_BC_MAX_CODE_WORDS, 524288) C(AM_BC_MAX_LOCALS, 64) C(AM_BC_MAX_ARITY, 16) C(AM_ROLLOVER_LIMIT, 4294967040)
+C(AM_MAX_PATCH_OPS, 65536)
+FN(am_engine_view, i32, AmApp *, AmCodeSlot *, u64, u64 *) FN(am_engine_render_row, i32, AmApp *, AmCodeSlot *, u64, u32, u32, u64 *)
+FN(am_engine_migrate, i32, AmApp *, AmCodeSlot *, u64, u64, u64 *) FN(am_engine_has_render_row, bool, const AmCodeSlot *)
 S(AmTurnState, 4) S(AmViewKind, 4)
 C(AM_ERR_INVALID, -1) C(AM_ERR_BUSY, -21) C(AM_EV_KIND_MAX_UI, 18) C(AM_PROP_FOCUSED, 32) C(sizeof(void *), 8)
 FN(am_amev_write_header, i32, u8 *, size_t, u16, u32, u32, u32) FN(am_amef_add, i32, AmEfWriter *, u32, u8, const u8 *, u32)
@@ -305,6 +347,19 @@ extern const AmAotVTable counter_vtable;
 const AmAotVTable *am_t_counter_vtable(void) {
 #ifdef AM_COUNTER_AOT
     return &counter_vtable;
+#else
+    return NULL;
+#endif
+}
+
+#ifdef AM_ORACLE_MODE_AOT
+extern const AmAotVTable app_vtable;
+#endif
+/* The native-codegen oracle runs the AOT module when a build links one and
+ * bytecode otherwise, so NULL here is what selects bytecode mode. */
+const AmAotVTable *am_t_oracle_vtable(void) {
+#ifdef AM_ORACLE_MODE_AOT
+    return &app_vtable;
 #else
     return NULL;
 #endif

@@ -323,7 +323,8 @@
         -1))
     (progn (print "[SKIP] test_core_leaf_s (shared .so visibility): readelf not found") 1)))
 
-;; Verify real PulseFeed + test_native_codegen_oracle.c AOT-only release ELF retains 0 reload/dev leaf symbols.
+;; Verify real PulseFeed + the Pure-Alien native-codegen oracle in an AOT-only release ELF
+;; retains 0 reload/dev leaf symbols. The C bridge goes in with the same release flags.
 (def- check-pulsefeed-aot-oracle ((cc str) (nm str) (root str) (wd str) (leaves (list str))) -> i64 (!io !exec)
   (let* ((inc-core (sh/path-join root "ext/touch/core"))
          (app-c (sh/path-join wd "pulse_feed_aot.c"))
@@ -331,17 +332,24 @@
          (r-em (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
                                   (sh/path-join root "examples/touch/emit_aot.aln")
                                   (sh/path-join root "examples/touch/pulse_feed.aln") app-c "app") ""))
-         (srcs (join-paths root (list "tests/touch/test_native_codegen_oracle.c"
+         (oracle-o (sh/path-join wd "native_codegen_oracle.o"))
+         (r-or (if (fx= (at r-em 0) 0)
+                 (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" (host-target)
+                                    "--strict-types" "--caps" "ffi,io" "-O2" "--verify-ir"
+                                    "--file" (sh/path-join root "tests/touch/c11/test_native_codegen_oracle.aln")
+                                    "--out-obj" oracle-o) "")
+                 r-em))
+         (srcs (join-paths root (list "tests/touch/touch_test_abi.c"
                                       "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c"
                                       "ext/touch/core/am_layout.c" "ext/touch/core/am_layout_v2.c"
                                       "ext/touch/core/am_primitives.c" "ext/touch/core/am_reconcile.c"
                                       "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c")))
-         (r-cc (if (fx= (at r-em 0) 0)
+         (r-cc (if (fx= (at r-or 0) 0)
                  (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffunction-sections" "-fdata-sections"
                                             "-Wl,--gc-sections" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
-                                            "-DAM_ORACLE_MODE_AOT" (cat "-I" inc-core) app-c)
-                                      srcs leaves (list "-o" bin)) "")
-                 r-em))
+                                            "-DAM_ORACLE_MODE_AOT" (cat "-I" inc-core) app-c oracle-o)
+                                      srcs leaves (list "-pthread" "-o" bin)) "")
+                 r-or))
          (r-nm (if (fx= (at r-cc 0) 0) (sh/exec-cmd (list nm "--defined-only" bin) "") r-cc))
          (syms (at r-nm 1)))
     (cond

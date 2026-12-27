@@ -26,19 +26,25 @@
     (if (fx= (len txt) 0) -1 (parse-u32-loop txt 0 (len txt) 0)))
 
   ;; Parse native emitter options, rejecting unknown or duplicate arguments.
-  (def parse-args ((args (list str)) (opts (map str str)) (package-p bool)) -> (? (map str str))
-    (if (null args) opts
+  ;; A flag is accepted only where it does something: --package belongs to the
+  ;; Kotlin emitter, and --no-parity-main belongs to a headless Swift build,
+  ;; which is the one build that would otherwise carry a parity main.
+  (def parse-args ((args (list str)) (opts (map str str)) (package-p bool)
+                   (parity-main-p bool)) -> (? (map str str))
+    (if (null args)
+      (if (and (has opts "--no-parity-main") (not (has opts "--headless"))) nil opts)
       (let ((a (car args)))
         (cond
           ((has opts a) nil)
-          ((member a (list "--headless" "--release" "--force"))
-           (parse-args (cdr args) (put opts a "yes") package-p))
+          ((or (member a (list "--headless" "--release" "--force"))
+               (and parity-main-p (equal a "--no-parity-main")))
+           (parse-args (cdr args) (put opts a "yes") package-p parity-main-p))
           ((or (member a (list "--out" "--app-name" "--profile" "--policy-mask" "--mode" "--assets-dir"))
                (and package-p (equal a "--package")))
            (if (null (cdr args)) nil
-             (parse-args (cddr args) (put opts a (cadr args)) package-p)))
+             (parse-args (cddr args) (put opts a (cadr args)) package-p parity-main-p)))
           ((or (s/starts-with a "--") (has opts "src")) nil)
-          (t (parse-args (cdr args) (put opts "src" a) package-p))))))
+          (t (parse-args (cdr args) (put opts "src" a) package-p parity-main-p))))))
 
   ;; Read an option value or use the caller's default when it is absent.
   (def opt ((opts (map str str)) (key str) (fallback str)) -> str

@@ -1,0 +1,731 @@
+;;; tests/touch/c11/test_native_codegen_oracle.aln -- Multi-engine oracle for
+;;; AlienTouch native Swift 6 + Kotlin codegen semantic parity (ATOB v2).
+;;; Compiled via build/alien --out-obj and linked with ../touch_test_abi.c,
+;;; ext/touch/core/am_*.c and, in an AOT build (-DAM_ORACLE_MODE_AOT), the
+;;; generated app module. Bytecode mode is the build without that module.
+;;;
+;;; Engine-owned memory is never read with an Alien load, which a sanitizer
+;;; build does not instrument. Every struct and field below comes through
+;;; the C memcpy into a fresh allocation of exactly its own size, and the
+;;; table in touch_abi.aln then names its fields in that copy. A copy keeps
+;;; the sanitizer's bounds check and loses its typed-load checks, so every
+;;; typed access below validates alignment, and a bool must be 0 or 1.
+;;; Buffers the
+;;; engine fills or reads keep the exact sizes the C oracle gave them, so a
+;;; sanitizer still puts a redzone where the C version had one.
+
+(import touch_ffi_core :as fc)
+(import touch_abi :only (abi-off abi-size abi-const abi-field extern-abi))
+
+(extern-c c-fopen "fopen" ((path c-str) (mode c-str)) -> c-ptr)
+(extern-c c-fseek "fseek" ((fp c-ptr) (off i64) (whence i32)) -> i32)
+(extern-c c-ftell "ftell" ((fp c-ptr)) -> i64)
+(extern-c c-fread "fread" ((buf c-ptr) (sz u64) (n u64) (fp c-ptr)) -> u64)
+(extern-c c-fwrite "fwrite" ((buf c-ptr) (sz u64) (n u64) (fp c-ptr)) -> u64)
+(extern-c c-fgetc "fgetc" ((fp c-ptr)) -> i32)
+(extern-c c-fclose "fclose" ((fp c-ptr)) -> i32)
+(extern-c c-strtoul "strtoul" ((s c-str) (end c-ptr) (base i32)) -> u64)
+(extern-c c-oracle-vtable "am_t_oracle_vtable" () -> c-ptr)
+(extern-c c-val-get-i64 "am_t_val_get_i64" ((v u64) (out c-ptr)) -> i32)
+(extern-abi c-engine-view "am_engine_view")
+(extern-abi c-engine-render-row "am_engine_render_row")
+(extern-abi c-engine-migrate "am_engine_migrate")
+(extern-abi c-engine-has-render-row "am_engine_has_render_row")
+
+;; Unzeroed C allocation of exactly n bytes, failing closed on OOM.
+(def- raw ((n i64)) -> int (!io !ffi)
+  (let ((p (fc/c-malloc n))) (fc/require! (not (= p 0)) "oracle OOM") p))
+
+;; A fresh exact-size copy of the n engine bytes at p, made by the C memcpy.
+(def- copy-of ((p int) (n i64)) -> int (!io !ffi)
+  (let ((b (raw n))) (fc/c-memcpy b p n) b))
+
+;; Refuse a typed access the C version's own load would have trapped on under
+;; UBSan, before the copy hides the address it came from.
+(def- aligned! ((p int) (a i64)) -> int (!io !ffi)
+  (fc/require! (= (mod p a) 0) "oracle misaligned typed engine access") p)
+
+;; An exact-size copy of a struct whose C alignment is a.
+(def- struct-of ((p int) (n i64) (a i64)) -> int (!io !ffi) (copy-of (aligned! p a) n))
+
+;; One engine field, copied at its own width and alignment: a byte, u16, u32,
+;; pointer or word. A bool also has to hold 0 or 1, as a C bool load requires.
+(def- e-u8 ((p int) (off i64)) -> i64 (!io !ffi)
+  (let* ((b (copy-of (+ p off) 1)) (v (ffi-read-u8 b 0))) (fc/xfree b) v))
+(def- e-bool ((p int) (off i64)) -> i64 (!io !ffi)
+  (let ((v (e-u8 p off)))
+    (fc/require! (or (fx= v 0) (fx= v 1)) "oracle engine bool is not 0 or 1") v))
+(def- e-u16 ((p int) (off i64)) -> i64 (!io !ffi)
+  (let* ((b (copy-of (aligned! (+ p off) 2) 2)) (v (ffi-read-u16 b 0))) (fc/xfree b) v))
+(def- e-u32 ((p int) (off i64)) -> i64 (!io !ffi)
+  (let* ((b (copy-of (aligned! (+ p off) 4) 4)) (v (ffi-read-u32 b 0))) (fc/xfree b) v))
+(def- e-ptr ((p int) (off i64)) -> int (!io !ffi)
+  (let* ((b (copy-of (aligned! (+ p off) 8) 8)) (v (ffi-read-ptr b 0))) (fc/xfree b) v))
+(def- e-u64 ((p int) (off i64)) -> int (!io !ffi)
+  (let* ((b (copy-of (aligned! (+ p off) 8) 8)) (v (ffi-read-u64 b 0))) (fc/xfree b) v))
+
+;; Store one field into engine memory through the C memcpy, at its own width.
+(def- w-u8 ((p int) (off i64) (v i64)) -> i64 (!io !ffi)
+  (let ((b (raw 1))) (ffi-write-u8 b 0 v) (fc/c-memcpy (+ p off) b 1) (fc/xfree b)))
+(def- w-u32 ((p int) (off i64) (v i64)) -> i64 (!io !ffi)
+  (let ((b (raw 4))) (ffi-write-i32 b 0 (fc/u32->i32 v))
+    (fc/c-memcpy (aligned! (+ p off) 4) b 4) (fc/xfree b)))
+(def- w-i32 ((p int) (off i64) (v i64)) -> i64 (!io !ffi)
+  (let ((b (raw 4))) (ffi-write-i32 b 0 v) (fc/c-memcpy (aligned! (+ p off) 4) b 4) (fc/xfree b)))
+
+;; Whole file at path in an allocation of its length plus its NUL, or (0 . 0): the reads
+;; and refusals are the C slurp's, so a file that grows or shrinks under us also fails.
+(def- slurp ((path str) (max-n i64)) -> (pair int i64) (!io !ffi)
+  (let ((f (c-fopen path "rb")))
+    (if (= f 0)
+      (cons 0 0)
+      (let* ((sk (c-fseek f 0 2)) (n (if (fx= sk 0) (c-ftell f) -1)))
+        (if (or (fx< n 0) (fx> n max-n) (not (fx= (c-fseek f 0 0) 0)))
+          (progn (c-fclose f) (cons 0 0))
+          (let* ((b (fc/c-malloc (fx+ n 1)))
+                 (got (if (or (= b 0) (fx= n 0)) n (c-fread b 1 n f)))
+                 (extra (if (= b 0) -1 (c-fgetc f)))
+                 (rc (c-fclose f)))
+            (if (or (= b 0) (not (= got n)) (not (fx= extra -1)) (not (fx= rc 0)))
+              (progn (fc/xfree b) (cons 0 0))
+              (progn (ffi-write-u8 b n 0) (cons b n)))))))))
+
+;; Growable output: a descriptor holding {data, len, cap}, doubled from 4096 as in C.
+(def- buf-new () -> int (!io !ffi) (fc/xalloc 24))
+(def- buf-len ((b int)) -> i64 !ffi (ffi-read-i64-fx b 8))
+(def- buf-cap-for ((nc i64) (need i64)) -> i64 (if (fx< nc need) (buf-cap-for (fx* nc 2) need) nc))
+
+;; Room for n more bytes, returning where they go. The length does not move yet.
+(def- buf-room ((b int) (n i64)) -> int (!io !ffi)
+  (let ((len (buf-len b)) (cap (ffi-read-i64-fx b 16)))
+    (if (fx> (fx+ len n) cap)
+      (let* ((nc (buf-cap-for (if (fx= cap 0) 4096 (fx* cap 2)) (fx+ len n)))
+             (p (fc/c-realloc (ffi-read-ptr b 0) nc)))
+        (fc/require! (not (= p 0)) "oracle OOM")
+        (ffi-write-ptr b 0 p) (ffi-write-i64 b 16 nc))
+      nil)
+    (+ (ffi-read-ptr b 0) len)))
+
+;; Take the n bytes buf-room made space for.
+(def- buf-advance ((b int) (n i64)) -> i64 !ffi
+  (progn (ffi-write-i64 b 8 (fx+ (buf-len b) n)) 0))
+
+;; Append raw bytes. Engine bytes go straight through the C memcpy, never a copy of ours.
+(def- buf-put ((b int) (src int) (n i64)) -> i64 (!io !ffi)
+  (if (fx= n 0) 0 (let ((d (buf-room b n))) (fc/c-memcpy d src n) (buf-advance b n))))
+
+;; Append one little-endian scalar of each width the trace uses.
+(def- buf-u8 ((b int) (v i64)) -> i64 (!io !ffi)
+  (let ((d (buf-room b 1))) (ffi-write-u8 d 0 (fxand v 255)) (buf-advance b 1)))
+(def- buf-u16 ((b int) (v i64)) -> i64 (!io !ffi)
+  (let ((d (buf-room b 2))) (ffi-write-u16 d 0 (fxand v 65535)) (buf-advance b 2)))
+(def- buf-u32 ((b int) (v i64)) -> i64 (!io !ffi)
+  (let ((d (buf-room b 4))) (ffi-write-i32 d 0 (fc/u32->i32 v)) (buf-advance b 4)))
+(def- buf-i32 ((b int) (v i64)) -> i64 (!io !ffi)
+  (let ((d (buf-room b 4))) (ffi-write-i32 d 0 v) (buf-advance b 4)))
+(def- buf-u64 ((b int) (v int)) -> i64 (!io !ffi)
+  (let ((d (buf-room b 8))) (ffi-write-u64 d 0 v) (buf-advance b 8)))
+(def- buf-i64 ((b int) (v int)) -> i64 (!io !ffi)
+  (let ((d (buf-room b 8))) (ffi-write-i64 d 0 v) (buf-advance b 8)))
+
+;; Release a buffer and its descriptor.
+(def- buf-free ((b int)) -> i64 !ffi (fc/xfree (ffi-read-ptr b 0)) (fc/xfree b))
+
+;; The header constants the parity test compares with lib/touch/aot_native_common.aln.
+;; touch_test_abi.c asserts each row against the headers this program was linked with.
+(def- print-constants () -> i64 !io
+  (print (cat "AM_EFFECT_BUF_BYTES=" (str (abi-const "AM_EFFECT_BUF_BYTES"))))
+  (print (cat "AM_TREE_SNAPSHOT_BYTES=" (str (abi-const "AM_TREE_SNAPSHOT_BYTES"))))
+  (print (cat "AM_PATCH_BUF_BYTES=" (str (abi-const "AM_PATCH_BUF_BYTES"))))
+  (print (cat "AM_STR_MAX_BYTES=" (str (abi-const "AM_STR_MAX_BYTES"))))
+  (print (cat "AM_MAX_FUEL_INSTR=" (str (abi-const "AM_MAX_FUEL_INSTR"))))
+  (print (cat "AM_MAX_WORK_UNITS=" (str (abi-const "AM_MAX_WORK_UNITS"))))
+  (print (cat "AM_AMST_MAX_DEPTH=" (str (abi-const "AM_AMST_MAX_DEPTH"))))
+  (print (cat "AM_AMST_MAX_NODES=" (str (abi-const "AM_AMST_MAX_NODES"))))
+  (print (cat "AM_AMST_MAX_BYTES=" (str (abi-const "AM_AMST_MAX_BYTES"))))
+  (print (cat "AM_PENDING_ASYNC_MAX=" (str (abi-const "AM_PENDING_ASYNC_MAX"))))
+  (print (cat "AM_EVENT_TYPE_ID=" (str (abi-const "AM_EVENT_TYPE_ID"))))
+  (print (cat "AM_EVENT_FIELD_COUNT=" (str (abi-const "AM_EVENT_FIELD_COUNT"))))
+  (print (cat "AM_EFFECT_TYPE_ID=" (str (abi-const "AM_EFFECT_TYPE_ID"))))
+  (print (cat "AM_USER_TYPE_ID_MAX=" (str (abi-const "AM_USER_TYPE_ID_MAX"))))
+  (print (cat "AM_AMST_TYPE_ID=" (str (abi-const "AM_AMST_TYPE_ID"))))
+  (print (cat "AM_BC_MAX_CONSTS=" (str (abi-const "AM_BC_MAX_CONSTS"))))
+  (print (cat "AM_BC_MAX_STRS=" (str (abi-const "AM_BC_MAX_STRS"))))
+  (print (cat "AM_BC_MAX_STR_POOL=" (str (abi-const "AM_BC_MAX_STR_POOL"))))
+  (print (cat "AM_BC_MAX_FNS=" (str (abi-const "AM_BC_MAX_FNS"))))
+  (print (cat "AM_BC_MAX_CODE_WORDS=" (str (abi-const "AM_BC_MAX_CODE_WORDS"))))
+  (print (cat "AM_BC_MAX_LOCALS=" (str (abi-const "AM_BC_MAX_LOCALS"))))
+  (print (cat "AM_BC_MAX_ARITY=" (str (abi-const "AM_BC_MAX_ARITY"))))
+  (print (cat "AM_ROLLOVER_LIMIT=" (str (abi-const "AM_ROLLOVER_LIMIT"))))
+  (print (cat "AM_MAX_PATCH_OPS=" (str (abi-const "AM_MAX_PATCH_OPS"))))
+  0)
+
+;; Division that truncates toward zero, as C does and Alien's fx/ does not.
+(def- tdiv ((a i64) (b i64)) -> i64
+  (let ((q (fx/ (if (fx< a 0) (fx- 0 a) a) b))) (if (fx< a 0) (fx- 0 q) q)))
+
+;; One measure batch's records into ammr; #(status read-pos write-pos).
+;; Each 20-byte request is copied on its own, and its text is never read, as in C.
+(def- measure-records ((ammr int) (q int) (qlen i64) (cnt i64) (i i64) (rp i64) (wp i64))
+  -> (vec i64) (!io !ffi)
+  (cond
+    ((fx>= i cnt) (vec 0 rp wp))
+    ((fx> (fx+ rp 20) qlen) (vec (abi-const "AM_ERR_INVALID") rp wp))
+    (t (let* ((r (copy-of (+ q rp) 20))
+              (rid (ffi-read-u32 r 0)) (fsz (ffi-read-i32 r 8)) (mw (ffi-read-i32 r 12))
+              (tl (ffi-read-u16 r 18)) (_ (fc/xfree r))
+              (nrp (fx+ rp (fx+ 20 tl)))
+              (w0 (fc/u32->i32 (fxand (tdiv (fx* (fx* tl fsz) 6) 10) 4294967295)))
+              (w1 (if (fx< w0 16) 16 w0))
+              (wq (if (and (fx> mw 0) (fx> w1 mw)) mw w1)))
+         (if (fx> (fx+ wp 12) 65536)
+           (vec (abi-const "AM_ERR_OOM") nrp wp)
+           (progn
+             (fc/wr-u32! ammr wp rid)
+             (fc/wr-i32! ammr (fx+ wp 4) wq)
+             (fc/wr-i32! ammr (fx+ wp 8) (if (fx> fsz 0) (tdiv (fx* fsz 12) 10) 224))
+             (measure-records ammr q qlen cnt (fx+ i 1) nrp (fx+ wp 12))))))))
+
+;; Answer measure rounds in ammr until the engine stops asking; rc is the last status.
+(def- measure-loop ((app int) (pe int) (me int) (ammr int) (rc i64)) -> i64 (!io !ffi)
+  (if (not (fx= rc (abi-const "AM_STATUS_MEASURE_PENDING")))
+    rc
+    (let ((q (abi-field "AmMeasureEnvelope" "ammq_bytes" me))
+          (qlen (abi-field "AmMeasureEnvelope" "ammq_len" me)))
+      (if (or (= q 0) (fx< qlen (abi-const "AM_AMMQ_HDR_SIZE")))
+        (abi-const "AM_ERR_INVALID")
+        (let* ((h (copy-of q (abi-const "AM_AMMQ_HDR_SIZE")))
+               (round (ffi-read-u16 h 6)) (tok (ffi-read-u64 h 8))
+               (gen (ffi-read-u32 h 16)) (cnt (ffi-read-u32 h 20)) (_ (fc/xfree h))
+               (hlen (fc/c-am-ammr-wr-hdr ammr 65536 round tok gen cnt)))
+          (if (fx< hlen 0)
+            hlen
+            (let ((st (measure-records ammr q qlen cnt 0 (abi-const "AM_AMMQ_HDR_SIZE") hlen)))
+              (if (not (fx= (at st 0) 0))
+                (at st 0)
+                (progn
+                  (fc/c-memset pe 0 (abi-size "AmPatchEnvelope"))
+                  (fc/c-memset me 0 (abi-size "AmMeasureEnvelope"))
+                  (measure-loop app pe me ammr (fc/c-am-provide-measures app tok ammr (at st 2) pe me)))))))))))
+
+;; Answer every measure round of a turn, in the C oracle's 64 KiB response buffer.
+(def- answer-measures ((app int) (pe int) (me int)) -> i64 (!io !ffi)
+  (let* ((ammr (raw 65536))
+         (rc (measure-loop app pe me ammr (abi-const "AM_STATUS_MEASURE_PENDING"))))
+    (fc/xfree ammr) rc))
+
+;; The provenance-checked bytes of a string value as (bytes . length), (0 . 0) when it is not one.
+(def- val-str ((ctx int) (v int)) -> (pair int i64) (!io !ffi)
+  (let* ((ob (fc/xalloc 8)) (on (fc/xalloc 4)) (ok (fc/c-val-get-str ctx v ob on))
+         (r (if (fx= ok 0) (cons 0 0) (cons (ffi-read-ptr ob 0) (ffi-read-u32 on 0)))))
+    (fc/xfree ob) (fc/xfree on) r))
+
+;; The provenance-checked elements of a vector value as (elements . count), (0 . 0) otherwise.
+(def- val-vec ((ctx int) (v int)) -> (pair int i64) (!io !ffi)
+  (let* ((oe (fc/xalloc 8)) (on (fc/xalloc 4)) (ok (fc/c-val-get-vec ctx v oe on))
+         (r (if (fx= ok 0) (cons 0 0) (cons (ffi-read-ptr oe 0) (ffi-read-u32 on 0)))))
+    (fc/xfree oe) (fc/xfree on) r))
+
+;; The integer in a value, or 0 when it is not one, keeping the full 64 bits.
+(def- val-i64 ((v int)) -> int (!io !ffi)
+  (let* ((o (fc/xalloc 8)) (_ (c-val-get-i64 v o)) (r (ffi-read-i64 o 0))) (fc/xfree o) r))
+
+;; A fresh out-parameter holding AM_NIL, as the C locals started out.
+(def- out-nil () -> int (!io !ffi)
+  (let ((o (raw 8))) (ffi-write-u64 o 0 (abi-const "AM_NIL")) o))
+
+;; Style words of a copied vnode at the given offsets, in trace order.
+(def- emit-style ((out int) (vn int) (offs (list i64))) -> i64 (!io !ffi)
+  (if (null offs)
+    0
+    (progn
+      (buf-i32 out (ffi-read-i32 vn (fx+ (abi-off "AmVNodeObj" "style") (car offs))))
+      (emit-style out vn (cdr offs)))))
+
+;; Properties of a vnode: each entry copied alone, string bytes straight from the engine.
+(def- emit-props ((out int) (ctx int) (props int) (n i64) (i i64)) -> i64 (!io !ffi)
+  (if (fx>= i n)
+    0
+    (let* ((pe (struct-of (+ props (fx* i (abi-size "AmPropEntry"))) (abi-size "AmPropEntry") 8))
+           (is-str (abi-field "AmPropEntry" "is_str" pe)))
+      (buf-u16 out (abi-field "AmPropEntry" "prop_id" pe))
+      (buf-u8 out is-str)
+      (if (fx= is-str 0)
+        (buf-i32 out (abi-field "AmPropEntry" "i32_val" pe))
+        (let ((s (val-str ctx (abi-field "AmPropEntry" "str_val" pe))))
+          (buf-u32 out (cdr s)) (buf-put out (car s) (cdr s))))
+      (fc/xfree pe)
+      (emit-props out ctx props n (fx+ i 1)))))
+
+;; Bindings of a vnode, each entry copied alone.
+(def- emit-binds ((out int) (binds int) (n i64) (i i64)) -> i64 (!io !ffi)
+  (if (fx>= i n)
+    0
+    (let ((be (struct-of (+ binds (fx* i (abi-size "AmBindEntry"))) (abi-size "AmBindEntry") 4)))
+      (buf-u8 out (abi-field "AmBindEntry" "ev_kind" be))
+      (buf-u32 out (abi-field "AmBindEntry" "handler_id" be))
+      (fc/xfree be)
+      (emit-binds out binds n (fx+ i 1)))))
+
+;; The tree node at one-based idx in tbuf, or 0 where the C oracle had none.
+(def- tree-node ((tbuf int) (idx i64)) -> int (!io !ffi)
+  (if (and (not (= tbuf 0)) (fx> idx 0)
+           (fx<= idx (e-u32 tbuf (abi-off "AmTreeHdr" "node_count"))))
+    (struct-of (+ tbuf (fx+ (abi-size "AmTreeHdr") (fx* (fx- idx 1) (abi-size "AmTNode"))))
+               (abi-size "AmTNode") 8)
+    0))
+
+;; Skip lazy-list rows among the tree children the trace has not paired yet.
+(def- skip-rows ((tbuf int) (tf i64) (tc i64) (cur i64)) -> i64 (!io !ffi)
+  (if (or (fx>= cur tc)
+          (fx= (fxand (e-u8 (+ tbuf (fx+ (abi-size "AmTreeHdr")
+                                         (fx* (fx+ tf cur) (abi-size "AmTNode"))))
+                            (abi-off "AmTNode" "flags"))
+                      (abi-const "AM_TN_ROW")) 0))
+    cur
+    (skip-rows tbuf tf tc (fx+ cur 1))))
+
+;; Children of a vnode, pairing each with the next non-row tree child as the C oracle did.
+;; tn is the parent's copied tree node or 0. A null child reaches emit-vnode and faults there.
+(def- emit-children ((out int) (ctx int) (kids int) (n i64) (tbuf int) (tn int) (i i64) (cur i64))
+  -> i64 (!io !ffi)
+  (if (fx>= i n)
+    0
+    (let* ((cv (fc/c-val-obj ctx (e-u64 kids (fx* i 8)) (abi-const "AM_TAG_VNODE")))
+           (tf (if (= tn 0) 0 (abi-field "AmTNode" "first_child" tn)))
+           (tc (if (= tn 0) 0 (abi-field "AmTNode" "child_count" tn)))
+           (c1 (if (and (not (= tbuf 0)) (not (= tn 0))) (skip-rows tbuf tf tc cur) cur))
+           (paired (and (not (= tbuf 0)) (not (= tn 0)) (fx< c1 tc))))
+      (emit-vnode out ctx cv tbuf (if paired (fx+ (fx+ tf c1) 1) 0))
+      (emit-children out ctx kids n tbuf tn (fx+ i 1) (if paired (fx+ c1 1) c1)))))
+
+;; One view node and its subtree. The vnode and its tree node are exact-size copies,
+;; and 64-bit fields keep every bit the engine wrote, fixnum range or not.
+(def- emit-vnode ((out int) (ctx int) (vnp int) (tbuf int) (idx i64)) -> i64 (!io !ffi)
+  (let* ((tn (tree-node tbuf idx))
+         (vn (struct-of vnp (abi-size "AmVNodeObj") 8))
+         (kind (abi-field "AmVNodeObj" "kind" vn))
+         (so (abi-off "AmVNodeObj" "style")))
+    (buf-u32 out (if (= tn 0) 0 (abi-field "AmTNode" "node_id" tn)))
+    (buf-u8 out kind)
+    (buf-i64 out (ffi-read-i64 vn (abi-off "AmVNodeObj" "key")))
+    (emit-style out vn (list (abi-off "AmLayoutStyle" "w_q4") (abi-off "AmLayoutStyle" "h_q4")
+                             (abi-off "AmLayoutStyle" "min_w_q4") (abi-off "AmLayoutStyle" "max_w_q4")
+                             (abi-off "AmLayoutStyle" "min_h_q4") (abi-off "AmLayoutStyle" "max_h_q4")
+                             (abi-off "AmLayoutStyle" "pad_top_q4") (abi-off "AmLayoutStyle" "pad_right_q4")
+                             (abi-off "AmLayoutStyle" "pad_bot_q4") (abi-off "AmLayoutStyle" "pad_left_q4")
+                             (abi-off "AmLayoutStyle" "gap_q4") (abi-off "AmLayoutStyle" "flex_grow")
+                             (abi-off "AmLayoutStyle" "flex_shrink") (abi-off "AmLayoutStyle" "flex_basis_q4")))
+    (buf-u8 out (ffi-read-u8 vn (fx+ so (abi-off "AmLayoutStyle" "align_items"))))
+    (buf-u8 out (ffi-read-u8 vn (fx+ so (abi-off "AmLayoutStyle" "justify"))))
+    (buf-u8 out (ffi-read-u8 vn (fx+ so (abi-off "AmLayoutStyle" "align_self"))))
+    (buf-u8 out (ffi-read-u8 vn (fx+ so (abi-off "AmLayoutStyle" "layout_flags"))))
+    (buf-u32 out (abi-field "AmVNodeObj" "field_id" vn))
+    (buf-u32 out (abi-field "AmVNodeObj" "list_id" vn))
+    (buf-u32 out (abi-field "AmVNodeObj" "lazy_total_items" vn))
+    (buf-i32 out (abi-field "AmVNodeObj" "lazy_item_h_q4" vn))
+    (buf-u16 out (abi-field "AmVNodeObj" "lazy_base_overscan" vn))
+    (buf-u16 out (abi-field "AmVNodeObj" "lazy_max_overscan" vn))
+    (buf-u8 out (if (fx= (fxand (abi-field "AmVNodeObj" "flags" vn) (abi-const "AM_VN_FLAG_HAS_JUMP")) 0) 0 1))
+    (buf-i64 out (ffi-read-i64 vn (abi-off "AmVNodeObj" "scroll_target_y_q4")))
+    (buf-u32 out (abi-field "AmVNodeObj" "scroll_jump_seq" vn))
+    (let ((sc (and (not (= tn 0)) (or (fx= kind (abi-const "AM_VIEW_SCROLL_VIEW"))
+                                      (fx= kind (abi-const "AM_VIEW_LAZY_LIST"))))))
+      (buf-i64 out (if sc (ffi-read-i64 tn (abi-off "AmTNode" "eff_scroll")) 0))
+      (buf-i64 out (if sc (ffi-read-i64 tn (abi-off "AmTNode" "max_scroll")) 0))
+      (buf-u32 out (if sc (abi-field "AmTNode" "jump_seq" tn) 0)))
+    (buf-u32 out (abi-field "AmVNodeObj" "prop_count" vn))
+    (emit-props out ctx (abi-field "AmVNodeObj" "props" vn) (abi-field "AmVNodeObj" "prop_count" vn) 0)
+    (buf-u32 out (abi-field "AmVNodeObj" "bind_count" vn))
+    (emit-binds out (abi-field "AmVNodeObj" "binds" vn) (abi-field "AmVNodeObj" "bind_count" vn) 0)
+    (buf-u32 out (abi-field "AmVNodeObj" "child_count" vn))
+    (emit-children out ctx (abi-field "AmVNodeObj" "children" vn)
+                   (abi-field "AmVNodeObj" "child_count" vn) tbuf tn 0 0)
+    (fc/xfree tn) (fc/xfree vn)))
+
+;; The app's context and frame addresses, which need no read, and the active code slot.
+;; Both active indices name one of two buffers, so anything else is an engine fault
+;; and fails closed here rather than indexing wherever the value happens to land.
+(def- app-ctx ((app int)) -> int !ffi (abi-field "AmApp" "ctx" app))
+(def- active-idx ((app int) (off i64) (field str)) -> i64 (!io !ffi)
+  (let ((i (e-u32 app off)))
+    (fc/require! (or (fx= i 0) (fx= i 1)) (cat "oracle " field " is not 0 or 1")) i))
+(def- app-slot ((app int)) -> int (!io !ffi)
+  (+ app (fx+ (abi-off "AmApp" "code[0]")
+              (fx* (active-idx app (abi-off "AmApp" "code_active") "code_active") (abi-size "AmCodeSlot")))))
+
+;; Presented screens of a turn. A screen that is not a 4-vector is counted and skipped,
+;; exactly as the C oracle left it out of an otherwise complete trace.
+(def- emit-screens ((out int) (app int) (sarr int) (n i64) (tbuf int) (tpres int) (pres i64) (i i64))
+  -> i64 (!io !ffi)
+  (if (fx>= i n)
+    0
+    (let* ((ctx (app-ctx app)) (se (val-vec ctx (e-u64 sarr (fx* i 8)))))
+      (if (and (not (= (car se) 0)) (fx= (cdr se) 4))
+        (let* ((sid (val-i64 (e-u64 (car se) 0))) (pk (val-i64 (e-u64 (car se) 8)))
+               (tb (val-str ctx (e-u64 (car se) 16)))
+               (rv (fc/c-val-obj ctx (e-u64 (car se) 24) (abi-const "AM_TAG_VNODE"))))
+          (buf-u32 out (int (mod sid 4294967296)))
+          (buf-u8 out (int (mod pk 256)))
+          (buf-u32 out (cdr tb)) (buf-put out (car tb) (cdr tb))
+          (emit-vnode out ctx rv tbuf
+                      (if (and (not (= tpres 0)) (fx< i pres))
+                        (e-u32 (+ tpres (fx* i (abi-size "AmTPresent"))) (abi-off "AmTPresent" "root"))
+                        0)))
+        0)
+      (emit-screens out app sarr n tbuf tpres pres (fx+ i 1)))))
+
+;; The committed view of a turn: main root, then presented screens.
+(def- emit-turn-view ((out int) (app int) (slot int)) -> i64 (!io !ffi)
+  (fc/c-arena-reset (abi-field "AmApp" "frame" app))
+  (fc/c-am-ctx-setup app (app-ctx app) slot)
+  (let* ((ctx (app-ctx app))
+         (tbuf (e-ptr app (fx+ (abi-off "AmApp" "tree_buf[0]")
+                               (fx* 8 (active-idx app (abi-off "AmApp" "tree_active") "tree_active")))))
+         (ov (out-nil))
+         (ok (fx= (c-engine-view app slot (e-u64 app (abi-off "AmApp" "committed_state")) ov) 0))
+         ;; After the view call, as the C oracle read main_root and the presentations:
+         ;; a view that touches the committed tree must show up in this turn's trace.
+         (th (struct-of tbuf (abi-size "AmTreeHdr") 4))
+         (vroot (ffi-read-u64 ov 0)) (_ (fc/xfree ov))
+         (vec (if (and ok (not (fx= (fc/val-tag vroot) (abi-const "AM_TAG_VNODE"))))
+                (val-vec ctx vroot) (cons 0 0)))
+         (main (cond
+                 ((not ok) 0)
+                 ((fx= (fc/val-tag vroot) (abi-const "AM_TAG_VNODE"))
+                  (fc/c-val-obj ctx vroot (abi-const "AM_TAG_VNODE")))
+                 ((and (not (= (car vec) 0)) (fx>= (cdr vec) 1)
+                       (not (= (e-u64 (car vec) 0) (abi-const "AM_NIL"))))
+                  (fc/c-val-obj ctx (e-u64 (car vec) 0) (abi-const "AM_TAG_VNODE")))
+                 (t 0)))
+         (scnt (if (and (not (= (car vec) 0)) (fx> (cdr vec) 1)) (fx- (cdr vec) 1) 0))
+         (pres (abi-field "AmTreeHdr" "present_count" th)))
+    (buf-u8 out (if (= main 0) 0 1))
+    (if (= main 0) 0 (emit-vnode out ctx main tbuf (abi-field "AmTreeHdr" "main_root" th)))
+    (buf-u32 out scnt)
+    (emit-screens out app (if (= (car vec) 0) 0 (+ (car vec) 8)) scnt tbuf
+                  (if (fx= pres 0) 0 (+ tbuf (abi-field "AmTreeHdr" "present_off" th))) pres 0)
+    (fc/xfree th)))
+
+;; Sampled rows of one list; returns where the script cursor stopped.
+(def- emit-sample-rows ((out int) (app int) (slot int) (sb int) (slen i64) (lid i64)
+                        (n i64) (i i64) (sp i64)) -> i64 (!io !ffi)
+  (if (or (fx>= i n) (fx> (fx+ sp 4) slen))
+    sp
+    (let ((ridx (ffi-read-u32 sb sp)))
+      (buf-u32 out ridx)
+      (if (not (c-engine-has-render-row slot))
+        (progn (buf-i32 out (abi-const "AM_ERR_NO_ROW_RENDERER")) (buf-u8 out 0))
+        (progn
+          (fc/c-arena-reset (abi-field "AmApp" "frame" app))
+          (fc/c-am-ctx-setup app (app-ctx app) slot)
+          (let* ((ov (out-nil))
+                 (rrc (c-engine-render-row app slot
+                        (e-u64 app (abi-off "AmApp" "committed_state")) lid ridx ov))
+                 (rv (ffi-read-u64 ov 0)) (_ (fc/xfree ov))
+                 (rvn (if (fx= rrc 0) (fc/c-val-obj (app-ctx app) rv (abi-const "AM_TAG_VNODE")) 0)))
+            (if (and (fx= rrc 0) (not (= rvn 0)))
+              (progn (buf-i32 out 0) (buf-u8 out 1) (emit-vnode out (app-ctx app) rvn 0 0))
+              (progn (buf-i32 out (if (fx= rrc 0) (abi-const "AM_ERR_INVALID") rrc)) (buf-u8 out 0))))))
+      (emit-sample-rows out app slot sb slen lid n (fx+ i 1) (fx+ sp 4)))))
+
+;; Sampled lists of a turn, with the C caps of 16 lists and 64 rows and its cursor skip.
+(def- emit-sample-lists ((out int) (app int) (slot int) (sb int) (slen i64)
+                         (n i64) (i i64) (sp i64)) -> i64 (!io !ffi)
+  (if (or (fx>= i n) (fx> (fx+ sp 8) slen))
+    sp
+    (let* ((lid (ffi-read-u32 sb sp)) (raw-n (ffi-read-u32 sb (fx+ sp 4)))
+           (n2 (if (fx> raw-n 64) 64 raw-n)))
+      (buf-u32 out lid) (buf-u32 out n2)
+      (let* ((sp2 (emit-sample-rows out app slot sb slen lid n2 0 (fx+ sp 8)))
+             (skip (fx- raw-n n2))
+             (sp3 (cond
+                    ((fx<= skip 0) sp2)
+                    ((fx> skip (fx/ (fx- slen sp2) 4)) slen)
+                    (t (fx+ sp2 (fx* skip 4))))))
+        (emit-sample-lists out app slot sb slen n (fx+ i 1) sp3)))))
+
+;; The script's row samples for a turn.
+(def- emit-turn-samples ((out int) (app int) (slot int) (sb int) (slen i64)) -> i64 (!io !ffi)
+  (let ((n (ffi-read-u32 sb 0)))
+    (buf-u32 out (if (fx> n 16) 16 n))
+    (emit-sample-lists out app slot sb slen (if (fx> n 16) 16 n) 0 4)
+    0))
+
+;; Committed state of a turn, encoded into a buffer of the C oracle's full AMST size.
+(def- emit-state ((out int) (app int) (slot int) (status i64)) -> i64 (!io !ffi)
+  (if (not (and (fx= status 0) (not (fx= (e-bool app (abi-off "AmApp" "has_tree")) 0))))
+    (buf-u32 out 0)
+    (progn
+      (fc/c-arena-reset (abi-field "AmApp" "frame" app))
+      (fc/c-am-ctx-setup app (app-ctx app) slot)
+      (let* ((tmp (raw (abi-const "AM_AMST_MAX_BYTES"))) (on (fc/xalloc 4))
+             (rc (fc/c-am-amst-encode (app-ctx app) (e-u64 app (abi-off "AmApp" "committed_state"))
+                   (e-ptr slot (abi-off "AmCodeSlot" "desc")) (e-u32 slot (abi-off "AmCodeSlot" "desc_len"))
+                   tmp (abi-const "AM_AMST_MAX_BYTES") on)))
+        (if (fx= rc 0)
+          (progn (buf-u32 out (ffi-read-u32 on 0)) (buf-put out tmp (ffi-read-u32 on 0)))
+          (buf-u32 out 0))
+        (fc/xfree tmp) (fc/xfree on)))))
+
+;; Effect records out of a copied AMEF buffer, stopping where the C oracle stopped.
+(def- emit-effects ((out int) (ef int) (n i64) (cnt i64) (i i64) (pos i64)) -> i64 (!io !ffi)
+  (if (or (fx>= i cnt) (fx> (fx+ pos 8) n))
+    0
+    (let* ((eid (ffi-read-u32 ef pos)) (ek (ffi-read-u8 ef (fx+ pos 4)))
+           (plen (ffi-read-u16 ef (fx+ pos 6))) (body (fx+ pos 8)))
+      (if (fx> (fx+ body plen) n)
+        0
+        (progn
+          (buf-u32 out eid) (buf-u8 out ek) (buf-u32 out plen)
+          (buf-put out (+ ef body) plen)
+          (emit-effects out ef n cnt (fx+ i 1) (fx+ body plen)))))))
+
+;; One trace turn: epochs, state, effects, view and row samples.
+(def- record-turn ((out int) (app int) (turn i64) (status i64) (ef int) (ef-len i64)
+                   (sb int) (slen i64)) -> i64 (!io !ffi)
+  (buf-u32 out turn) (buf-i32 out status)
+  (buf-u32 out (e-u32 app (abi-off "AmApp" "committed_view_epoch")))
+  (buf-u32 out (e-u32 app (abi-off "AmApp" "committed_code_epoch")))
+  (let ((slot (app-slot app)))
+    (emit-state out app slot status)
+    (let* ((oce (fc/xalloc 4)) (ocnt (fc/xalloc 4))
+           (ok (and (fx= status 0) (not (= ef 0)) (fx>= ef-len (abi-const "AM_AMEF_HDR_SIZE"))
+                    (fx= (fc/c-am-amef-parse-hdr ef ef-len oce ocnt) 0))))
+      (buf-u32 out (if ok (ffi-read-u32 ocnt 0) 0))
+      (if ok (emit-effects out ef ef-len (ffi-read-u32 ocnt 0) 0 (abi-const "AM_AMEF_HDR_SIZE")) 0)
+      (fc/xfree oce) (fc/xfree ocnt))
+    (if (and (fx= status 0) (not (fx= (e-bool app (abi-off "AmApp" "has_tree")) 0)))
+      (emit-turn-view out app slot)
+      (progn (buf-u8 out 0) (buf-u32 out 0)))
+    (if (and (fx= status 0) (not (fx= (e-bool app (abi-off "AmApp" "has_tree")) 0))
+             (not (= sb 0)) (fx>= slen 4))
+      (emit-turn-samples out app slot sb slen)
+      (buf-u32 out 0))))
+
+;; Bytes of the sample lists at pos, or -1 when they run past the script.
+(def- scan-lists ((sc int) (len i64) (n i64) (i i64) (pos i64)) -> i64 !ffi
+  (cond
+    ((fx>= i n) pos)
+    ((fx< (fx- len pos) 8) -1)
+    (t (let ((rcnt (ffi-read-u32 sc (fx+ pos 4))))
+         (if (fx> rcnt (fx/ (fx- (fx- len pos) 8) 4))
+           -1
+           (scan-lists sc len n (fx+ i 1) (fx+ pos (fx+ 8 (fx* rcnt 4)))))))))
+
+;; Sample-list section of one command, checked before the command runs.
+(def- scan-samples ((sc int) (len i64) (pos i64)) -> i64 !ffi
+  (if (fx< (fx- len pos) 4)
+    -1
+    (let ((end (scan-lists sc len (ffi-read-u32 sc pos) 0 (fx+ pos 4))))
+      (if (fx< end 0) -1 (fx- end pos)))))
+
+;; Lowercase hex of a schema hash, in the 16 bytes the migration hands the engine.
+(def- hex16 ((h int) (buf int) (i i64)) -> i64 !ffi
+  (if (fx>= i 16)
+    0
+    (let ((d (int (mod (/ h (pow16 (fx- 15 i))) 16))))
+      (ffi-write-u8 buf i (if (fx< d 10) (fx+ 48 d) (fx+ 87 d)))
+      (hex16 h buf (fx+ i 1)))))
+
+;; Sixteen to the n, as an exact integer.
+(def- pow16 ((n i64)) -> int (if (fx<= n 0) 1 (* 16 (pow16 (fx- n 1)))))
+
+;; Decode a migrated state: direct on the same schema, through the app's own
+;; migration on another one, and a schema mismatch where the app offers none.
+(def- migrate-state ((app int) (slot int) (amst int) (n i64) (hash int) (old-desc int)
+                     (old-len i64) (ost int)) -> i64 (!io !ffi)
+  (let* ((ctx (app-ctx app))
+         (desc (e-ptr slot (abi-off "AmCodeSlot" "desc")))
+         (dlen (e-u32 slot (abi-off "AmCodeSlot" "desc_len")))
+         (same (and (fx= old-len dlen) (fx= (fc/c-memcmp old-desc desc old-len) 0)))
+         (aot (not (fx= (e-bool slot (abi-off "AmCodeSlot" "is_aot")) 0)))
+         (has-mig (if aot
+                    (not (= (e-ptr (e-ptr slot (abi-off "AmCodeSlot" "aot"))
+                                   (abi-off "AmAotVTable" "fn_migrate")) 0))
+                    (not (fx= (e-u16 slot (abi-off "AmCodeSlot" "hdr.entry_migrate"))
+                              (abi-const "AM_BC_ENTRY_ABSENT"))))))
+    (cond
+      (same (fc/c-am-amst-decode-direct ctx amst n desc dlen ost))
+      (has-mig
+       (let* ((ov (out-nil)) (rc (fc/c-am-amst-decode-val ctx amst n ov)) (av (ffi-read-u64 ov 0)))
+         (fc/xfree ov)
+         (if (not (fx= rc 0))
+           rc
+           (let* ((ho (raw 16)) (_ (hex16 hash ho 0)) (oe (fc/xalloc 4))
+                  (hv (fc/c-rt-mk-str ctx ho 16 oe)) (err (ffi-read-i32 oe 0)))
+             (fc/xfree ho) (fc/xfree oe)
+             (if (fx= err 0) (c-engine-migrate app slot av hv ost) err)))))
+      (t (abi-const "AM_ERR_SCHEMA_MISMATCH")))))
+
+;; Run a state migration as a reload turn of its own, through measures and commit.
+(def- run-migrate ((app int) (amst int) (n i64)) -> i64 (!io !ffi)
+  (cond
+    ((or (fx>= (e-u32 app (abi-off "AmApp" "committed_code_epoch")) (abi-const "AM_ROLLOVER_LIMIT"))
+         (fx>= (e-u32 app (abi-off "AmApp" "next_view_epoch")) (abi-const "AM_ROLLOVER_LIMIT")))
+     (abi-const "AM_ERR_EPOCH_EXHAUSTED"))
+    ((fx= (e-bool app (abi-off "AmApp" "has_tree")) 0) (abi-const "AM_ERR_INVALID"))
+    (t (let* ((slot (app-slot app)) (oh (fc/xalloc 8)) (od (fc/xalloc 8))
+              (ol (fc/xalloc 4)) (ov (fc/xalloc 4))
+              (hrc (fc/c-am-amst-header amst n oh od ol ov))
+              (rc (if (fx= hrc 0) (fc/c-am-turn-begin app (abi-const "AM_TK_RELOAD")) hrc)))
+         (if (not (fx= rc 0))
+           (progn (fc/xfree oh) (fc/xfree od) (fc/xfree ol) (fc/xfree ov) rc)
+           (let ((t (abi-field "AmApp" "turn" app)))
+             (w-u32 t (abi-off "AmTurn" "staged_code_slot") (e-u32 app (abi-off "AmApp" "code_active")))
+             (w-u32 t (abi-off "AmTurn" "staged_code_epoch")
+                    (fx+ (e-u32 app (abi-off "AmApp" "committed_code_epoch")) 1))
+             (w-u8 t (abi-off "AmTurn" "want_full_reset") 1)
+             (w-u8 t (abi-off "AmTurn" "is_reload") 1)
+             (w-u32 t (abi-off "AmTurn" "pending_async_count") 0)
+             (w-u32 t (abi-off "AmTurn" "staged_next_effect_id") 1)
+             (fc/c-am-ctx-setup app (app-ctx app) slot)
+             (let* ((ost (out-nil))
+                    (drc (migrate-state app slot amst n (ffi-read-u64 oh 0) (ffi-read-ptr od 0)
+                                        (ffi-read-u32 ol 0) ost))
+                    (rc2 (if (fx= drc 0)
+                           (fc/c-am-state-conforms (app-ctx app) (ffi-read-u64 ost 0)
+                             (e-ptr slot (abi-off "AmCodeSlot" "desc"))
+                             (e-u32 slot (abi-off "AmCodeSlot" "desc_len")))
+                           drc)))
+               (fc/xfree oh) (fc/xfree od) (fc/xfree ol) (fc/xfree ov)
+               (if (not (fx= rc2 0))
+                 (progn
+                   (fc/c-am-turn-rollback app)
+                   (w-i32 app (abi-off "AmApp" "ctx.trap") 0)
+                   (fc/c-am-ctx-setup app (app-ctx app) slot)
+                   (fc/xfree ost) rc2)
+                 (let* ((pe (fc/xalloc (abi-size "AmPatchEnvelope")))
+                        (me (fc/xalloc (abi-size "AmMeasureEnvelope")))
+                        (p0 (fc/c-am-turn-view-pipe app (ffi-read-u64 ost 0) 1 pe me))
+                        (p1 (if (fx= p0 (abi-const "AM_STATUS_MEASURE_PENDING"))
+                              (answer-measures app pe me) p0))
+                        (p2 (if (fx= p1 (abi-const "AM_STATUS_PATCH_PENDING"))
+                              (fc/c-am-commit app (abi-field "AmPatchEnvelope" "pending_token" pe)) p1)))
+                   (if (fx< p2 0)
+                     (progn (w-i32 app (abi-off "AmApp" "ctx.trap") 0)
+                            (fc/c-am-ctx-setup app (app-ctx app) slot))
+                     nil)
+                   (fc/xfree pe) (fc/xfree me) (fc/xfree ost) p2)))))))))
+
+;; One step command. Effects larger than the buffer the C oracle copied them into
+;; stay uncopied, so the header check refuses them instead of tracing what fits.
+(def- step-turn ((out int) (app int) (turn i64) (body int) (n i64) (sb int) (slen i64))
+  -> i64 (!io !ffi)
+  (let* ((pe (fc/xalloc (abi-size "AmPatchEnvelope"))) (me (fc/xalloc (abi-size "AmMeasureEnvelope")))
+         (s0 (fc/c-am-step app body n pe me))
+         (s1 (if (fx= s0 (abi-const "AM_STATUS_MEASURE_PENDING")) (answer-measures app pe me) s0))
+         (rc (if (fx= s1 (abi-const "AM_STATUS_PATCH_PENDING"))
+               (fc/c-am-commit app (abi-field "AmPatchEnvelope" "pending_token" pe)) s1))
+         (ob (fc/xalloc 8)) (ol (fc/xalloc 4))
+         (got (and (fx= rc 0) (fx= (fc/c-am-read-effects app ob ol) 0) (fx> (ffi-read-u32 ol 0) 0))))
+    (if got
+      (let ((ef (fc/xalloc (abi-const "AM_EFFECT_BUF_BYTES"))) (n2 (ffi-read-u32 ol 0)))
+        (if (fx<= n2 (abi-const "AM_EFFECT_BUF_BYTES")) (fc/c-memcpy ef (ffi-read-ptr ob 0) n2) nil)
+        (fc/c-am-ack-effects app)
+        (record-turn out app turn rc ef n2 sb slen)
+        (fc/xfree ef))
+      (record-turn out app turn rc 0 0 sb slen))
+    (fc/xfree ob) (fc/xfree ol) (fc/xfree pe) (fc/xfree me)))
+
+;; Every command of the script; nil where the C oracle refused the framing.
+(def- run-commands ((out int) (app int) (sc int) (len i64) (n i64) (turn i64) (pos i64))
+  -> bool (!io !ffi)
+  (cond
+    ((fx>= turn n) t)
+    ((fx> (fx+ pos 5) len) nil)
+    (t (let* ((op (ffi-read-u8 sc pos)) (blen (ffi-read-u32 sc (fx+ pos 1))) (body (fx+ pos 5))
+              (slen (if (fx> blen (fx- len body)) -1 (scan-samples sc len (fx+ body blen)))))
+         (if (fx< slen 0)
+           nil
+           (progn
+             (cond
+               ((fx= op 1) (step-turn out app turn (+ sc body) blen (+ sc (fx+ body blen)) slen))
+               ((fx= op 2) (record-turn out app turn (run-migrate app (+ sc body) blen)
+                                        0 0 (+ sc (fx+ body blen)) slen))
+               (t (record-turn out app turn (abi-const "AM_ERR_INVALID") 0 0 (+ sc (fx+ body blen)) slen)))
+             (run-commands out app sc len n (fx+ turn 1) (fx+ body (fx+ blen slen)))))))))
+
+;; Command-line state. An empty path is a path, so absence needs its own value.
+(struct oracle-opts (profile i64) (policy i64) (engine i64)
+  (ambc (? str)) (input (? str)) (output (? str)) (constants bool))
+
+;; A C strtoul result cut to width bits, as the casts in C cut it.
+(def- c-num ((s str) (mask i64)) -> i64 !ffi (int (mod (c-strtoul s 0 10) (fx+ mask 1))))
+
+;; Parse arguments in order: constants print at once, and a value is consumed even when
+;; it spells an option, as the C loop consumed it.
+(def- parse-args ((xs (list str)) (o oracle-opts)) -> oracle-opts !ffi
+  (if (null xs)
+    o
+    (let ((a (car xs)) (rest (cdr xs)))
+      (cond
+        ((equal a "--print-constants") (oracle-opts-with-constants o t))
+        ((null rest) (parse-args rest o))
+        ((equal a "--profile")
+         (parse-args (cdr rest) (oracle-opts-with-profile o (c-num (car rest) 4294967295))))
+        ((equal a "--policy-mask")
+         (parse-args (cdr rest) (oracle-opts-with-policy o (c-num (car rest) 4294967295))))
+        ((equal a "--engine-id")
+         (parse-args (cdr rest) (oracle-opts-with-engine o (c-num (car rest) 255))))
+        ((equal a "--ambc") (parse-args (cdr rest) (oracle-opts-with-ambc o (car rest))))
+        ((equal a "--in") (parse-args (cdr rest) (oracle-opts-with-input o (car rest))))
+        ((equal a "--out") (parse-args (cdr rest) (oracle-opts-with-output o (car rest))))
+        (t (parse-args rest o))))))
+
+;; Load the module: the linked AOT vtable where a build has one, bytecode otherwise.
+(def- load-module ((app int) (vt int) (o oracle-opts)) -> i64 (!io !ffi)
+  (if (not (= vt 0))
+    (fc/c-am-reg-aot app vt)
+    (let* ((bc (slurp (or (oracle-opts-ambc o) "") (abi-const "AM_BC_MAX_BYTES")))
+           (rc (if (= (car bc) 0) (abi-const "AM_ERR_INVALID") (fc/c-am-load-bc app (car bc) (cdr bc)))))
+      (fc/xfree (car bc)) rc)))
+
+;; Write the finished trace, with the C oracle's answer on a short write or a failed close.
+(def- write-trace ((path str) (fin int)) -> i64 !ffi
+  (let* ((f (c-fopen path "wb")) (n (buf-len fin))
+         (ok (and (not (= f 0)) (or (fx= n 0) (= (c-fwrite (ffi-read-ptr fin 0) 1 n f) n))))
+         (closed (if (= f 0) 0 (c-fclose f))))
+    (if (and ok (fx= closed 0)) 0 1)))
+
+;; Run one script and write its trace. Everything allocated here is released here,
+;; on the refusing paths too, because a sanitizer build counts the leaks.
+(def- run-script ((o oracle-opts) (vt int)) -> i64 (!io !ffi)
+  (let* ((sc (slurp (or (oracle-opts-input o) "") 67108864))
+         (len (cdr sc)))
+    (if (or (= (car sc) 0) (fx< len 8)
+            (not (and (fx= (ffi-read-u8 (car sc) 0) 65) (fx= (ffi-read-u8 (car sc) 1) 84)
+                      (fx= (ffi-read-u8 (car sc) 2) 83) (fx= (ffi-read-u8 (car sc) 3) 67))))
+      (progn (fc/xfree (car sc)) 1)
+      (let ((app (fc/c-am-create-cfg-prof (oracle-opts-profile o) (oracle-opts-policy o)
+                                          (fc/c-slab-preset 3))))
+        (cond
+          ((= app 0) (progn (fc/xfree (car sc)) 1))
+          ((not (fx= (load-module app vt o) 0))
+           (progn (fc/c-am-destroy app) (fc/xfree (car sc)) 1))
+          (t
+           (let* ((n (ffi-read-u32 (car sc) 4)) (payload (buf-new))
+                  (ok (run-commands payload app (car sc) len n 0 8)))
+             (if (not ok)
+               (progn (buf-free payload) (fc/c-am-destroy app) (fc/xfree (car sc)) 1)
+               (let ((fin (buf-new)))
+                 (buf-u8 fin 65) (buf-u8 fin 84) (buf-u8 fin 79) (buf-u8 fin 66)
+                 (buf-u16 fin 2) (buf-u8 fin (oracle-opts-engine o))
+                 (buf-u32 fin n) (buf-u64 fin (buf-len payload))
+                 (buf-put fin (ffi-read-ptr payload 0) (buf-len payload))
+                 (let ((rc (write-trace (or (oracle-opts-output o) "") fin)))
+                   (buf-free fin) (buf-free payload)
+                   (fc/c-am-destroy app) (fc/xfree (car sc)) rc))))))))))
+
+;; Entry: --print-constants, or a script in and a trace out.
+(def main () -> i64 (!io !ffi)
+  (let* ((vt (c-oracle-vtable))
+         (o (parse-args (cdr (sys-argv))
+              (make-oracle-opts (abi-const "AM_PROFILE_UI_V1") 63 (if (= vt 0) 1 2) nil nil nil nil))))
+    (cond
+      ((oracle-opts-constants o) (print-constants))
+      ((or (null (oracle-opts-input o)) (null (oracle-opts-output o)))
+       (print-err "usage: oracle [--print-constants] | --in SCRIPT.atsc --out TRACE.atob") 2)
+      ((and (= vt 0) (null (oracle-opts-ambc o)))
+       (print-err "--ambc required in AMBC mode") 2)
+      (t (run-script o vt)))))
