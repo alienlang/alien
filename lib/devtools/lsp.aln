@@ -783,7 +783,7 @@
     (if (null fields)
       acc
       (let* ((fd (car fields))
-             (fname (def-name fd)))
+             (fname (string-downcase (def-name fd))))
         (derived-fields lo (cdr fields) upd
           (cons (derive fd (cat lo "-" fname) (if upd "struct-field" "ctor-field") 8 (def-ns fd) (def-ne fd)
                   (cat "(" lo "-" fname " v) ; field " (def-sig fd)))
