@@ -215,20 +215,18 @@
           (kbd-extract-keys buf (fx+ i 1) acc)
           (kbd-extract-keys buf (fx+ i 1) (cons k acc))))))
 
-  ;; Emit modifier-bit release and press edges for bits 0..7 in ascending bit order.
-  (def- kbd-mod-edges ((old-m i64) (new-m i64) (bit i64) (t-lo i64) (t-hi i64) (acc (list HidEvent))) -> (list HidEvent)
-    (if (fx>= bit 8) acc
-      (let* ((mask (fxshl 1 bit))
-             (was (not (fx= (fxand old-m mask) 0)))
-             (now (not (fx= (fxand new-m mask) 0)))
-             (code (fx+ (HID-MOD-BASE) bit)))
-        (cond ((and was (not now))
-               (kbd-mod-edges old-m new-m (fx+ bit 1) t-lo t-hi
-                              (cons (make-hidevent (HID-EV-KEY-UP) code 0 0 0 new-m t-lo t-hi nil) acc)))
-              ((and (not was) now)
-               (kbd-mod-edges old-m new-m (fx+ bit 1) t-lo t-hi
-                              (cons (make-hidevent (HID-EV-KEY-DOWN) code 0 0 0 new-m t-lo t-hi nil) acc)))
-              (t (kbd-mod-edges old-m new-m (fx+ bit 1) t-lo t-hi acc))))))
+  ;; Emit ordered release and press edges for changed bits 0..7 in ascending bit order (up-kind = down-kind + 1).
+  (def- bit-edges ((changed i64) (new-m i64) (bit i64) (down-kind i64) (code-base i64)
+                   (t-lo i64) (t-hi i64) (acc (list HidEvent))) -> (list HidEvent)
+    (cond
+      ((fx= changed 0) acc)
+      ((fx= (fxand changed 1) 0)
+       (bit-edges (fxshr changed 1) new-m (fx+ bit 1) down-kind code-base t-lo t-hi acc))
+      (t
+       (bit-edges (fxshr changed 1) new-m (fx+ bit 1) down-kind code-base t-lo t-hi
+                  (cons (make-hidevent (if (fx= (fxand new-m (fxshl 1 bit)) 0) (fx+ down-kind 1) down-kind)
+                                       (fx+ code-base bit) 0 0 0 new-m t-lo t-hi nil)
+                        acc)))))
 
   ;; Emit KEY-UP edges for keys present in old-keys and absent from new-keys.
   (def- kbd-key-ups ((old-keys (list i64)) (new-keys (list i64)) (mods i64) (t-lo i64) (t-hi i64)
@@ -271,7 +269,7 @@
                       (new-ks (make-hidkbdstate new-mods new-keys t)))
                  (if (not (hidkbdstate-state-known prev))
                    (make-hiddecoderes nil nil 0 t new-ks ms)
-                   (let* ((e1 (kbd-mod-edges (hidkbdstate-mods prev) new-mods 0 t-lo-us t-hi-us nil))
+                   (let* ((e1 (bit-edges (fxand (fxxor (hidkbdstate-mods prev) new-mods) 255) new-mods 0 (HID-EV-KEY-DOWN) (HID-MOD-BASE) t-lo-us t-hi-us nil))
                           (e2 (kbd-key-ups (hidkbdstate-keys prev) new-keys new-mods t-lo-us t-hi-us e1))
                           (e3 (kbd-key-downs new-keys (hidkbdstate-keys prev) new-mods t-lo-us t-hi-us e2)))
                      (make-hiddecoderes (rev-evs e3 nil) nil 0 nil new-ks ms))))))))
@@ -279,20 +277,6 @@
   ;; ---------------------------------------------------------------------------
   ;; 4. Boot-protocol mouse decoder (3 B minimum, optional 4th wheel byte)
   ;; ---------------------------------------------------------------------------
-
-  ;; Emit ordered non-coalescible PTR-DOWN and PTR-UP edges for button bits 0..7.
-  (def- mouse-btn-edges ((old-b i64) (new-b i64) (bit i64) (t-lo i64) (t-hi i64) (acc (list HidEvent))) -> (list HidEvent)
-    (if (fx>= bit 8) acc
-      (let* ((mask (fxshl 1 bit))
-             (was (not (fx= (fxand old-b mask) 0)))
-             (now (not (fx= (fxand new-b mask) 0))))
-        (cond ((and (not was) now)
-               (mouse-btn-edges old-b new-b (fx+ bit 1) t-lo t-hi
-                                (cons (make-hidevent (HID-EV-PTR-DOWN) bit 0 0 0 new-b t-lo t-hi nil) acc)))
-              ((and was (not now))
-               (mouse-btn-edges old-b new-b (fx+ bit 1) t-lo t-hi
-                                (cons (make-hidevent (HID-EV-PTR-UP) bit 0 0 0 new-b t-lo t-hi nil) acc)))
-              (t (mouse-btn-edges old-b new-b (fx+ bit 1) t-lo t-hi acc))))))
 
   ;; Decode one boot-protocol mouse report (3 B minimum; optional 4th wheel byte; extra bytes ignored).
   ;; Short reports emit an explicit loss marker and set state-known = nil; the first valid full report
@@ -316,7 +300,7 @@
                    (let* ((dx (hid-i8-decode (byte buf 1)))
                           (dy (hid-i8-decode (byte buf 2)))
                           (wh (if (and has-wheel (fx>= xferred 4)) (hid-i8-decode (byte buf 3)) 0))
-                          (e1 (mouse-btn-edges (hidmousestate-buttons prev) new-btns 0 t-lo-us t-hi-us nil))
+                          (e1 (bit-edges (fxand (fxxor (hidmousestate-buttons prev) new-btns) 255) new-btns 0 (HID-EV-PTR-DOWN) 0 t-lo-us t-hi-us nil))
                           (e2 (if (or (not (fx= dx 0)) (not (fx= dy 0)))
                                 (cons (make-hidevent (HID-EV-PTR-MOVE) 0 dx dy 0 new-btns t-lo-us t-hi-us nil) e1)
                                 e1))
