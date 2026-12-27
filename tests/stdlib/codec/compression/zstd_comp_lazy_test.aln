@@ -80,6 +80,22 @@
   (let* ((n (len s)) (e (b/min-size n 131072)) ((x !u8-vec) (lz/lazy-block! (begun level n) s 0 n 0 e)))
     (if (fr/seqs-ok? x s 0 0 e (lz/lazy-window level) 1 4 8) (c/cctx-nseq x) -1)))
 
+;; A five-byte match and, one byte later, a longer one. The scanners of levels 4 to 12 look ahead and find one sequence.
+;; The tail scanner takes the short match first, so this fails when a scanner gives up on tables of the exact size.
+(def- looks-ahead? ((level i64) (s str)) -> bool
+  (cond ((fx> level 12) t) ((fx= (nseq-of level s) 1) (looks-ahead? (fx+ level 1) s)) (t nil)))
+
+;; Exact-size context allocated with `(tab-base) + (lazy-tab-bytes level n)` and zero slack must run the real scanner
+;; rather than silently falling back to the tail scanner.
+(def- exact-size-ok? ((level i64) (s str)) -> bool
+  (if (fx> level 12) t
+    (let* ((n (len s)) (e (b/min-size n 131072))
+           ((v !u8-vec) (u8-vec-make (fx+ (c/tab-base) (lz/lazy-tab-bytes level n)) 0))
+           ((x !u8-vec) (lz/lazy-block! (lz/lazy-begin-frame! (lz/lazy-init! v level n t) 0 n) s 0 n 0 e)))
+      (and (fr/seqs-ok? x s 0 0 e (lz/lazy-window level) 1 4 8)
+           (fx= (c/cctx-nseq x) (nseq-of level s))
+           (exact-size-ok? (fx+ level 1) s)))))
+
 ;; Replays every block of a string against the decoder's rules, with matches limited to the level's window.
 (def- blocks-ok? ((x !u8-vec) (level i64) (s str) (pos i64) (r1 i64) (r2 i64) (r3 i64)) -> bool
   (let* ((n (len s)) (e (b/min-size n (fx+ pos 131072))) ((x1 !u8-vec) (lz/lazy-block! x s 0 n pos e)) (k (c/cctx-nseq x1)))
@@ -138,6 +154,9 @@
     (->> "ZSTD_COMP_LAZY_OK ALL_TESTS_PASSED"
       (check "one byte" (all-levels? 4 "x"))
       (check "isolated 4-byte match" (and (fx= (nseq-of 4 four) 1) (fx= (nseq-of 6 four) 1) (fx= (nseq-of 9 four) 1)))
+      (check "lookahead at every level"
+             (looks-ahead? 4 (strbuf-to-str (push-noise (strbuf-push-str! (strbuf-new 800) "abcde#bcdefghijklmnop?abcdefghijklmnop") 5 600 64))))
+      (check "exact lazy-tab-bytes context" (exact-size-ok? 4 (sub s 0 131072)))
       (check "every size to 700" (all-sizes? s 1))
       (check "two blocks" (all-levels? 4 s))
       (check "frame offset" (slices-ok? 4 0 (cat (b/repeat-pattern (sub s 0 37) 3000) (b/repeat-pattern (sub s 100 300) 3000))))
