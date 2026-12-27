@@ -148,25 +148,33 @@
   ;; Clears bit b (0..255) in unique 8-word bitset cs.
   (def- cset-clear ((cs !i64-vec) (b i64)) -> !i64-vec
     (let ((w (fxshr b 5))) (put cs w (fxand (at cs w) (fxxor (fxshl 1 (fxand b 31)) 4294967295)))))
-  ;; Sets all bytes in inclusive range [lo, hi] in unique bitset cs.
+  ;; Sets all bytes in inclusive range [lo, hi] in unique bitset cs, one word mask per 32-byte word the range
+  ;; touches (at most eight), so POSIX classes and ranges such as [a-z] don't pay a read-modify-write per bit.
   (def- cset-add-range ((cs !i64-vec) (lo i64) (hi i64)) -> !i64-vec
-    (if (fx> lo hi) cs (cset-add-range (cset-add cs lo) (fx+ lo 1) hi)))
-  ;; Sets ascii-lower(ch) for every byte ch in inclusive range [lo, hi] (Git WM_CASEFOLD range).
+    (if (fx> lo hi) cs
+      (let* ((w (fxshr lo 5)) (next (fxshl (fx+ w 1) 5))
+             (end (if (fx< hi next) hi (fx- next 1)))
+             (mask (fxand (fx- (fxshl 1 (fx+ (fxand end 31) 1)) 1)
+                          (fxxor (fx- (fxshl 1 (fxand lo 31)) 1) 4294967295))))
+        (cset-add-range (i64-vec-set cs w (fxor (i64-vec-ref cs w) mask)) next hi))))
+  ;; Sets ascii-lower(ch) for every byte ch in inclusive range [lo, hi] (Git WM_CASEFOLD range). Lowering
+  ;; moves only A..Z, to a..z, so the image is three ranges at most and an empty one adds nothing.
   (def- cset-add-range-lower ((cs !i64-vec) (lo i64) (hi i64)) -> !i64-vec
-    (if (fx> lo hi) cs (cset-add-range-lower (cset-add cs (ascii-lower lo)) (fx+ lo 1) hi)))
+    (cset-add-range
+      (cset-add-range (cset-add-range cs lo (if (fx< hi 64) hi 64))
+                      (fx+ (if (fx> lo 65) lo 65) 32) (fx+ (if (fx< hi 90) hi 90) 32))
+      (if (fx> lo 91) lo 91) hi))
   ;; Unions words w..7 of bitset src into unique bitset dst.
   (def- cset-union-loop ((dst !i64-vec) (src i64-vec) (w i64)) -> !i64-vec
     (if (fx>= w 8) dst (cset-union-loop (put dst w (fxor (at dst w) (at src w))) src (fx+ w 1))))
   ;; Complements all 256 bits across words w..7 of unique bitset cs.
   (def- cset-negate-loop ((cs !i64-vec) (w i64)) -> !i64-vec
     (if (fx>= w 8) cs (cset-negate-loop (put cs w (fxxor (at cs w) 4294967295)) (fx+ w 1))))
-  ;; Closes unique bitset cs under ASCII case folding for A..Z and a..z starting at c.
-  (def- cset-fold-loop ((cs !i64-vec) (c i64)) -> !i64-vec
-    (if (fx> c 90) cs
-      (let* ((lo (fx+ c 32))
-             (hu (not (fx= (fxand (at cs (fxshr c 5)) (fxshl 1 (fxand c 31))) 0)))
-             (hl (not (fx= (fxand (at cs (fxshr lo 5)) (fxshl 1 (fxand lo 31))) 0))))
-        (cset-fold-loop (if (or hu hl) (cset-add (cset-add cs c) lo) cs) (fx+ c 1)))))
+  ;; Closes unique bitset cs under ASCII case folding. A..Z are bits 1..26 of word 2 and a..z the same bits
+  ;; of word 3, so either word's letters unioned into both is the whole closure.
+  (def- cset-fold ((cs !i64-vec)) -> !i64-vec
+    (let* ((w2 (i64-vec-ref cs 2)) (w3 (i64-vec-ref cs 3)) (letters (fxand (fxor w2 w3) 134217726)))
+      (i64-vec-set (i64-vec-set cs 2 (fxor w2 letters)) 3 (fxor w3 letters))))
   ;; Maps one of the 12 POSIX character class names to an integer id 0..11, or -1 if unknown.
   (def- posix-class-id ((name str)) -> i64
     (cond ((equal name "alnum") 0) ((equal name "alpha") 1) ((equal name "blank") 2)
@@ -191,7 +199,7 @@
   ;; Adds POSIX class cid into cs; in Git WM_CASEFOLD mode folds only the POSIX class bits.
   (def- cset-add-posix-mode ((cs !i64-vec) (cid i64) (icase bool) (strict? bool)) -> !i64-vec
     (if (and icase (not strict?))
-      (let (((tmp !i64-vec) (cset-fold-loop (cset-add-posix-id (cset-new) cid) 65))) (cset-union-loop cs tmp 0))
+      (let (((tmp !i64-vec) (cset-fold (cset-add-posix-id (cset-new) cid)))) (cset-union-loop cs tmp 0))
       (cset-add-posix-id cs cid)))
   ;; Scans forward from k inside pat[..n) for ":]" before hitting ']', returning colon index or -1.
   (def- find-posix-end ((pat str) (k i64) (n i64)) -> i64
@@ -203,7 +211,7 @@
   (data ClassRes (ClassOk (bits i64-vec) (next i64)) (ClassErr (msg str)))
   ;; Finalizes a character class bitset under strict glob or Git WM_CASEFOLD semantics.
   (def- finalize-class ((cs !i64-vec) (neg bool) (icase bool) (lit-sep bool) (strict? bool)) -> i64-vec
-    (let* (((cs1 !i64-vec) (if (and icase strict?) (cset-fold-loop cs 65) cs))
+    (let* (((cs1 !i64-vec) (if (and icase strict?) (cset-fold cs) cs))
            ((cs2 !i64-vec) (if neg (cset-negate-loop cs1 0) cs1))
            ((cs3 !i64-vec) (if lit-sep (cset-clear cs2 47) cs2)))
       cs3))

@@ -1307,7 +1307,8 @@
       (if (or (fx> na 16777215) (fx> nb (fx- 16777215 na)) (fx< (i32-vec-len ids) (fx+ na nb)))
         (make-dbox 0 na 0 nb)
         (let* ((pe (_cu/imax 0 (fx- (slide-fwd ids 0 (_cu/imin na nb) na) hc)))
-               (cap (fx- (_cu/imin (bytes-range a 0 na 0) (bytes-range b 0 nb 0)) (bytes-range a 0 pe 0)))
+               ;; min(total a, total b) - prefix a, with a scanned once as prefix plus remainder.
+               (cap (_cu/imin (bytes-range a pe na 0) (fx- (bytes-range b 0 nb 0) (bytes-range a 0 pe 0))))
                (s (if (eq (ends-nl a) (ends-nl b)) (common-suffix a ids na nb 0 0 cap) 0))
                (ss (_cu/imax 0 (fx- s hc))))
           (make-dbox pe (fx- na ss) pe (fx- nb ss))))))

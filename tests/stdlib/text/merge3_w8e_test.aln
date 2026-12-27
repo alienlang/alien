@@ -440,6 +440,41 @@
     (ck "myers-dim-8388608-work-err"
       (check-myers-dim-one 8388608 ch "merge3: diff: search exceeds max-work") t1)))
 
+;; Numbered lines [i..n), each distinct so the diff can't align a shift by accident.
+(def- numbered-lines ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (numbered-lines (fx+ i 1) n (strbuf-push-str! sb (cat "line " (str i) " of the file\n")))))
+
+;; Line sharing resyncs after multi-line inserts and deletes, and the sizing pass starts from the length
+;; of ours. A merge whose running total passes the cap before a later deletion brings it back under has
+;; to come out exactly at the cap, not as an error, and one byte less of cap has to reject it.
+(def- check-shifted-and-cap ((t0 Tally)) -> Tally
+  (let* ((base (numbered-lines 0 400 (strbuf-new 8192)))
+         (head (numbered-lines 1000 1012 (strbuf-new 256)))
+         (ours (cat head (cat "ours first\n" (sub base (len (numbered-lines 0 1 (strbuf-new 32))) (len base)))))
+         (theirs (cat (numbered-lines 0 100 (strbuf-new 2048)) (numbered-lines 300 400 (strbuf-new 2048))))
+         (cut (cat (numbered-lines 0 50 (strbuf-new 1024)) (numbered-lines 60 400 (strbuf-new 8192))))
+         (d (m3/merge3-default-opts)))
+    (match (m3/merge3 base ours theirs)
+      ((r/Err _e) (ck "shifted-merge-runs" nil t0))
+      ((r/Ok m)
+       (let* ((n (len (m3/mergeresult-text m)))
+              (exact (m3/mergeopts-with-limits d (df/make-difflimits 10000 10000 n 100000000)))
+              (short (m3/mergeopts-with-limits d (df/make-difflimits 10000 10000 (fx- n 1) 100000000)))
+              (t1 (ck "shifted-insert-and-delete-valid" (result-valid? d m) t0))
+              (t2 (ck "shifted-deletion-resyncs"
+                    (match (m3/merge3 base cut theirs)
+                      ((r/Ok mm) (result-valid? d mm))
+                      ((r/Err _e) nil)) t1))
+              (t3 (ck "cap-exact-after-late-deletion"
+                    (match (m3/merge3-with exact base ours theirs)
+                      ((r/Ok mm) (equal (m3/mergeresult-text mm) (m3/mergeresult-text m)))
+                      ((r/Err _e) nil)) t2)))
+         (ck "cap-one-short-after-late-deletion"
+           (match (m3/merge3-with short base ours theirs)
+             ((r/Ok _m) nil)
+             ((r/Err e) (equal e "merge3: output exceeds max-output-bytes"))) t3))))))
+
 ;; Runs all Wave-8E text.merge3 verification suites and returns ALL_TESTS_PASSED with pinned 1,000-case digest.
 (def main () -> str
   (let* ((o-txt (m3/mergeopts-with-text (m3/merge3-default-opts) t))
@@ -451,7 +486,7 @@
          (t5 (check-fast-paths t4))
          (t6 (check-myers-dim-guard t5))
          (t7 (check-markers-and-opts t6))
-         (t8 (check-wasm-o1-stack t7)))
+         (t8 (check-shifted-and-cap (check-wasm-o1-stack t7))))
     (bind ((corp-ok bool) (dig i64)) (diff-corpus 0 2463534242 2166136261 t)
       (let* ((t9 (ck "diff-1000-corpus-invariants" corp-ok t8))
              (t10 (ck "diff-1000-golden-digest" (fx= dig 1845437262340779) t9)))

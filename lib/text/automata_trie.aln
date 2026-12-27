@@ -110,27 +110,32 @@
   (def terminal ((tr Trie) (node i64)) -> i64
     (let ((n (node-lane tr node 3))) (if (fx< n 0) (fx- -1 n) -1)))
 
-  ;; Binary search over the hoisted shape, with safe bounds against forged spans and a
-  ;; direct singleton case, which is most of a deep trie.
-  (def- arc ((shape i32-vec) (b i64) (lo i64) (hi i64) (nodes i64)) -> i64
+  ;; Binary search over the hoisted shape, with a direct singleton case, which is most of a deep trie.
+  ;; The caller has already checked the span against the node count, so narrowing it keeps every probe in
+  ;; range and the search itself needs no bounds test.
+  (def- arc ((shape i32-vec) (b i64) (lo i64) (hi i64)) -> i64
     (cond
-      ((or (fx>= lo hi) (fx< lo 0) (fx> hi nodes)) 0)
+      ((fx>= lo hi) 0)
       ((fx= (fx+ lo 1) hi) (if (fx= (fxand (i32-vec-ref shape (fx+ (fx* lo 5) 2)) 255) b) lo 0))
       (t (let* ((m (fxshr (fx+ lo hi) 1)) (c (fxand (i32-vec-ref shape (fx+ (fx* m 5) 2)) 255)))
-           (cond ((fx= c b) m) ((fx< c b) (arc shape b (fx+ m 1) hi nodes)) (t (arc shape b lo m nodes)))))))
+           (cond ((fx= c b) m) ((fx< c b) (arc shape b (fx+ m 1) hi)) (t (arc shape b lo m)))))))
+
+  ;; Child of a validated node by byte, or zero when the stored span escapes the trie (a forged shape).
+  (defmacro arc-node (shape nodes node b)
+    `(let* ((an--sh ,shape) (an--lane (fx* ,node 5)) (an--lo (i32-vec-ref an--sh an--lane))
+            (an--hi (i32-vec-ref an--sh (fx+ an--lane 1))))
+       (if (or (fx< an--lo 0) (fx> an--hi ,nodes)) 0 (arc an--sh ,b an--lo an--hi))))
 
   ;; Returns zero for an absent edge, invalid node, or forged Trie. No actual edge points to the root.
   (def child ((tr Trie) (node i64) (b i64)) -> i64
     (if (not (node-ok? tr node)) 0
-      (let* ((shape (trie-shape tr)) (nodes (fx/ (len shape) 5)) (lane (fx* node 5)))
-        (arc shape b (i32-vec-ref shape lane) (i32-vec-ref shape (fx+ lane 1)) nodes))))
+      (let ((shape (trie-shape tr))) (arc-node shape (fx/ (len shape) 5) node b))))
 
-  ;; Walks a key over the hoisted shape. The start is validated and arc keeps every step in range.
+  ;; Walks a key over the hoisted shape. The start is validated and arc-node keeps every step in range.
   (def- walk-shape ((shape i32-vec) (nodes i64) (node i64) (key str) (i i64) (n i64)) -> i64
     (if (fx= i n) node
-      (let* ((lane (fx* node 5))
-                (next (arc shape (byte key i) (i32-vec-ref shape lane) (i32-vec-ref shape (fx+ lane 1)) nodes)))
-           (if (fx<= next 0) -1 (walk-shape shape nodes next key (fx+ i 1) n)))))
+      (let ((next (arc-node shape nodes node (byte key i))))
+        (if (fx<= next 0) -1 (walk-shape shape nodes next key (fx+ i 1) n)))))
 
   ;; Traverses a complete key or prefix, distinguishing the root from an absent path (-1 on forged Trie or OOB offset).
   (def walk ((tr Trie) (node i64) (key str) (i i64)) -> i64

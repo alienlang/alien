@@ -759,6 +759,54 @@
       (ck-glob "globstar segment star class restart" "**/*[0-9]needle.txt"
                (cat pad "/" (th/rep "1" 16) "3needle.txt") t))))
 
+;; Checks a compiled one-class glob against want for every byte except NUL, which paths may not hold.
+(def- class-bytes-ok? ((gl g/Glob) (b i64) (want (fn (i64) bool))) -> bool
+  (or (fx> b 255)
+      (and (eq (g/glob-matches? gl (bytes-byte b)) (funcall want b)) (class-bytes-ok? gl (fx+ b 1) want))))
+
+;; Compiles pat under opts and checks it against want on every byte, or records label as failed.
+(def- (ck-class n) ((label str) (pat str) (opts (g/GlobOpts n)) (want (fn (i64) bool)) (fails (list str))) -> (list str)
+  (match (g/glob-compile-opts pat opts)
+    ((r/Ok gl) (ck label (class-bytes-ok? gl 1 want) fails))
+    ((r/Err _e) (cons label fails))))
+
+;; Ranges and POSIX classes are built a word mask at a time, so every byte gets checked rather than a few
+;; representatives: a mask that's off by one at a word edge still answers most bytes correctly. The
+;; separator is off here so '/' shows the class itself, not the clearing that finalize-class does.
+(def- test-class-masks ((fails (list str))) -> (list str)
+  (let ((plain (g/make-globopts 4096 4096 10000 256 nil nil))
+        (icase (g/make-globopts 4096 4096 10000 256 t nil)))
+    (->> fails
+      (ck-class "class full range" (cat "[" (bytes-byte 1) "-" (bytes-byte 255) "]") plain
+        (lambda ((b i64)) -> bool t))
+      (ck-class "class word edges" "[--?]" plain
+        (lambda ((b i64)) -> bool (and (fx>= b 45) (fx<= b 63))))
+      (ck-class "class A-z" "[A-z]" plain
+        (lambda ((b i64)) -> bool (and (fx>= b 65) (fx<= b 122))))
+      (ck-class "class negated range" "[!a-z]" plain
+        (lambda ((b i64)) -> bool (not (and (fx>= b 97) (fx<= b 122)))))
+      (ck-class "class posix alnum" "[[:alnum:]]" plain
+        (lambda ((b i64)) -> bool (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
+                                      (and (fx>= b 97) (fx<= b 122)))))
+      (ck-class "class posix punct" "[[:punct:]]" plain
+        (lambda ((b i64)) -> bool (or (and (fx>= b 33) (fx<= b 47)) (and (fx>= b 58) (fx<= b 64))
+                                      (and (fx>= b 91) (fx<= b 96)) (and (fx>= b 123) (fx<= b 126)))))
+      (ck-class "class posix cntrl" "[[:cntrl:]]" plain
+        (lambda ((b i64)) -> bool (or (fx<= b 31) (fx= b 127))))
+      (ck-class "class icase upper range" "[A-Z]" icase
+        (lambda ((b i64)) -> bool (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)))))
+      (ck-class "class icase partial letters" "[b-y]" icase
+        (lambda ((b i64)) -> bool (or (and (fx>= b 66) (fx<= b 89)) (and (fx>= b 98) (fx<= b 121)))))
+      (ck-class "class icase range past letters" "[@-[]" icase
+        (lambda ((b i64)) -> bool (or (and (fx>= b 64) (fx<= b 91)) (and (fx>= b 97) (fx<= b 122)))))
+      ;; Git lowering moves only the letters of a range, so [@-[] keeps its two bracket bytes.
+      (ck "gitignore icase range past letters"
+        (match (g/gitignore-parse-opts "[@-[]\n" (g/make-globopts 4096 4096 10000 0 t t))
+          ((r/Ok gi) (and (g/gitignore-ignored? gi "@" nil) (g/gitignore-ignored? gi "[" nil)
+                          (g/gitignore-ignored? gi "q" nil) (g/gitignore-ignored? gi "Q" nil)
+                          (not (g/gitignore-ignored? gi "\\" nil)) (not (g/gitignore-ignored? gi "0" nil))))
+          ((r/Err _e) nil))))))
+
 ;; Runs all pure glob and .gitignore test suites and returns ALL_TESTS_PASSED or raises on failure.
 (def main () -> str
   (let ((fails (->> nil
@@ -773,7 +821,8 @@
                  (test-dotdot-normalization)
                  (test-globstar-segment-starts)
                  (test-p24-fastpaths)
-                 (test-prefilters-and-restarts))))
+                 (test-prefilters-and-restarts)
+                 (test-class-masks))))
     (if (null fails)
       "ALL_TESTS_PASSED"
       (error (cat "glob_test failed:\n" (join-fails (reverse fails)))))))
