@@ -288,8 +288,10 @@
                     ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ ov 256)) pref)))
                (pack-json-loop pref suff ov spans 0 n max-bytes sb0 0 0 nil)))))
         (t
-         (let ((env (pw/otel-pb-trace-env-new r sc schema-url)))
-           (pack-pb-loop env spans 0 n max-bytes (strbuf-new 256) 0 0 nil))))))
+         (let* ((env (pw/otel-pb-trace-env-new r sc schema-url))
+                (est (fx+ 256 (fxshl (if (fx< n 512) n 512) 7)))
+                (cap (if (and (fx> max-bytes 0) (fx< max-bytes est)) max-bytes est)))
+           (pack-pb-loop env spans 0 n max-bytes (strbuf-new cap) 0 0 nil))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Pure O(1)-Amortized Wasm32 Host-Pull Staging Queue (Zero !ffi)
@@ -698,13 +700,16 @@
          (sync-wait-backoff 64 (fx+ (sys-time-ns) 100000))
          (shutdown-loop p sp bt de dl b-disc b-mat)))))
 
+  ;; Read runtime incarnation terminal status code for inc-id (0=running, 1=complete, 2=incomplete, 3=expired).
+  (def- inc-status-code ((inc-id i64)) -> i64 (!trace !io)
+    (let ((st-p (otel-incarnation-status inc-id)))
+      (if (car st-p) (cdr st-p) 3)))
+
   ;; Inspect incarnation terminal status and supersession prior to sync shutdown so repeated shutdown is idempotent
   ;; while superseded stale handles are rejected fail-closed.
   (def- check-pre-shutdown-status ((inc i64)) -> (? (res/Result ShutdownStats str)) (!trace !io)
-    (let* ((st-p (otel-incarnation-status inc))
-           (st (if (car st-p) (cdr st-p) 3))
-           (st1-p (otel-incarnation-status (fx+ inc 1)))
-           (st1 (if (car st1-p) (cdr st1-p) 3)))
+    (let ((st (inc-status-code inc))
+          (st1 (inc-status-code (fx+ inc 1))))
       (cond
         ((fx= st 1) (res/Ok (make-shutdownstats t t (empty-flush-stats t))))
         ((fx= st 2) (res/Err "shutdown-incomplete"))
@@ -791,35 +796,29 @@
   ;; 5. ACR Background BatchSpanProcessor (ActorTracerProvider(!e), S6-3)
   ;; ---------------------------------------------------------------------------
 
+  ;; Map dense runtime BSS rt_otel_proc_outcomes[64] status code for a dead processor to its error string.
+  (def- dead-incarnation-err-msg ((inc-id i64)) -> str (!trace !io)
+    (let ((st (inc-status-code inc-id)))
+      (cond
+        ((fx= st 1) "provider-shutdown")
+        ((fx= st 2) "shutdown-incomplete")
+        ((fx= st 0) "processor-crashed")
+        (t "incarnation-outcome-expired"))))
+
   ;; Decode dense runtime BSS rt_otel_proc_outcomes[64] for a dead processor incarnation.
   (def- dead-incarnation-flush-err ((inc-id i64)) -> (res/Result FlushStats str) (!trace !io)
-    (let* ((st-p (otel-incarnation-status inc-id))
-           (st (if (car st-p) (cdr st-p) 3)))
-      (cond
-        ((fx= st 1) (res/Err "provider-shutdown"))
-        ((fx= st 2) (res/Err "shutdown-incomplete"))
-        ((fx= st 0) (res/Err "processor-crashed"))
-        (t (res/Err "incarnation-outcome-expired")))))
+    (res/Err (dead-incarnation-err-msg inc-id)))
 
   ;; Decode dense runtime BSS rt_otel_proc_outcomes[64] for a dead processor on set-sampler.
   (def- dead-incarnation-sampler-err ((inc-id i64)) -> (res/Result bool str) (!trace !io)
-    (let* ((st-p (otel-incarnation-status inc-id))
-           (st (if (car st-p) (cdr st-p) 3)))
-      (cond
-        ((fx= st 1) (res/Err "provider-shutdown"))
-        ((fx= st 2) (res/Err "shutdown-incomplete"))
-        ((fx= st 0) (res/Err "processor-crashed"))
-        (t (res/Err "incarnation-outcome-expired")))))
+    (res/Err (dead-incarnation-err-msg inc-id)))
 
   ;; Decode dense runtime BSS rt_otel_proc_outcomes[64] for a dead processor on shutdown retry (S6-3).
   (def- dead-incarnation-shutdown-res ((inc-id i64)) -> (res/Result ShutdownStats str) (!trace !io)
-    (let* ((st-p (otel-incarnation-status inc-id))
-           (st (if (car st-p) (cdr st-p) 3)))
-      (cond
-        ((fx= st 1) (res/Ok (make-shutdownstats t t (empty-flush-stats t))))
-        ((fx= st 2) (res/Err "shutdown-incomplete"))
-        ((fx= st 0) (res/Err "processor-crashed"))
-        (t (res/Err "incarnation-outcome-expired")))))
+    (let ((st (inc-status-code inc-id)))
+      (if (fx= st 1)
+        (res/Ok (make-shutdownstats t t (empty-flush-stats t)))
+        (res/Err (cond ((fx= st 2) "shutdown-incomplete") ((fx= st 0) "processor-crashed") (t "incarnation-outcome-expired"))))))
 
   ;; Cooperatively yielding shutdown loop used inside the ACR background actor so concurrent spans can finish.
   (def- (bsp-shutdown-loop !e) ((p (SyncTracerProvider !e)) (sp i64) (bt i64) (de i64) (dl i64)
@@ -900,14 +899,7 @@
       ((WatchUnreg px) (bsp-watcher-loop inc-id (del ws px)))
       ((list 'down _dead _reason)
        (notify-waiters-down (map-keys ws))
-       (let* ((st-p (otel-incarnation-status inc-id))
-              (st (if (car st-p) (cdr st-p) 3)))
-         (if (fx= st 0) (bsp-watcher-dead-loop) 0)))))
-
-  ;; Read runtime incarnation terminal status code for inc-id (0=running, 1=complete, 2=incomplete, 3=expired).
-  (def- inc-status-code ((inc-id i64)) -> i64 (!trace !io)
-    (let ((st-p (otel-incarnation-status inc-id)))
-      (if (car st-p) (cdr st-p) 3)))
+       (if (fx= (inc-status-code inc-id) 0) (bsp-watcher-dead-loop) 0))))
 
   ;; Register proxy with watch-pid FIRST, run pre-read barrier (no-op in production), then check live incarnation
   ;; status via inc-status-code so any watcher exit prior to WatchReg guarantees a non-zero terminal status;
@@ -1050,10 +1042,8 @@
       ((not (otel-enabled-p)) (res/Err "otel-disabled"))
       ((equal (self) (actortracerprovider-proc-pid p)) (res/Err "reentrant-processor-call"))
       (t
-       (let* ((inc (actortracerprovider-inc-id p))
-              (st-p (otel-incarnation-status inc))
-              (st (if (car st-p) (cdr st-p) 3)))
-         (if (not (fx= st 0))
+       (let ((inc (actortracerprovider-inc-id p)))
+         (if (not (fx= (inc-status-code inc) 0))
            (dead-incarnation-flush-err inc)
            (let* ((wt (clamp-rpc-wt timeout-ms))
                   (me (self))
@@ -1072,10 +1062,8 @@
       ((not (otel-enabled-p)) (res/Err "otel-disabled"))
       ((equal (self) (actortracerprovider-proc-pid p)) (res/Err "reentrant-processor-call"))
       (t
-       (let* ((inc (actortracerprovider-inc-id p))
-              (st-p (otel-incarnation-status inc))
-              (st (if (car st-p) (cdr st-p) 3)))
-         (if (not (fx= st 0))
+       (let ((inc (actortracerprovider-inc-id p)))
+         (if (not (fx= (inc-status-code inc) 0))
            (dead-incarnation-sampler-err inc)
            (let* ((wt (clamp-rpc-wt timeout-ms))
                   (me (self))
@@ -1094,10 +1082,8 @@
       ((not (otel-enabled-p)) (res/Err "otel-disabled"))
       ((equal (self) (actortracerprovider-proc-pid p)) (res/Err "reentrant-processor-call"))
       (t
-       (let* ((inc (actortracerprovider-inc-id p))
-              (st-p (otel-incarnation-status inc))
-              (st (if (car st-p) (cdr st-p) 3)))
-         (if (not (fx= st 0))
+       (let ((inc (actortracerprovider-inc-id p)))
+         (if (not (fx= (inc-status-code inc) 0))
            (dead-incarnation-shutdown-res inc)
            (let* ((wt (clamp-rpc-wt timeout-ms))
                   (me (self))

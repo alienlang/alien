@@ -87,35 +87,36 @@
   (def otel-bytes-to-hex ((s str)) -> str
     (strbuf-to-str (otel-push-bytes-hex (strbuf-new (fx* (len s) 2)) s)))
 
-  ;; Decode pairs of lowercase hex characters in h[i..n) into sb; returns Err on non-lowercase-hex.
+  ;; Decode lowercase hex pairs into sb. An invalid nibble leaves the packed value negative.
   (def- hex-to-bytes-loop ((h str) (i i64) (n i64) (sb !strbuf)) -> (res/Result str str)
     (if (fx>= i n)
       (res/Ok (strbuf-to-str sb))
-      (let ((hi (otel-lower-hex-val (byte h i)))
-            (lo (otel-lower-hex-val (byte h (fx+ i 1)))))
-        (if (or (fx< hi 0) (fx< lo 0))
+      (let* ((hi (otel-lower-hex-val (byte h i)))
+             (lo (otel-lower-hex-val (byte h (fx+ i 1))))
+             (decoded (fxor (fxshl hi 4) lo)))
+        (if (fx< decoded 0)
           (res/Err "otel: invalid lowercase hex byte")
-          (hex-to-bytes-loop h (fx+ i 2) n (strbuf-push-byte! sb (fxor (fxshl hi 4) lo)))))))
+          (hex-to-bytes-loop h (fx+ i 2) n (strbuf-push-byte! sb decoded))))))
 
   ;; Convert an even-length lowercase hex string to raw bytes, failing closed on uppercase or odd length.
   (def otel-hex-to-bytes ((h str)) -> (res/Result str str)
     (let ((n (len h)))
-      (if (not (fx= (fxand n 1) 0))
+      (if (fx= (fxand n 1) 1)
         (res/Err "otel: odd hex string length")
         (hex-to-bytes-loop h 0 n (strbuf-new (fxshr n 1))))))
 
-  ;; Parse 8 lowercase hex bytes starting at s[off..off+8) into an unsigned 32-bit i64 limb, or -1 if invalid.
+  ;; Parse 8 lowercase hex bytes starting at s[off..off+8) into an unsigned 32-bit big-endian i64 limb, or -1 if invalid.
   (def- parse-hex-u32 ((s str) (off i64)) -> i64
     (parse-hex-u32-loop s off (fx+ off 8) 0))
 
-  ;; Tail-recursive accumulator for parse-hex-u32.
+  ;; Tail-recursive HEX-DEC-LUT accumulator for parse-hex-u32.
   (def- parse-hex-u32-loop ((s str) (i i64) (end i64) (acc i64)) -> i64
     (if (fx>= i end)
       acc
-      (let ((v (otel-lower-hex-val (byte s i))))
-        (if (fx< v 0)
+      (let ((c (byte (HEX-DEC-LUT) (byte s i))))
+        (if (not (fx= (fxand c 64) 0))
           -1
-          (parse-hex-u32-loop s (fx+ i 1) end (fxor (fxshl acc 4) v))))))
+          (parse-hex-u32-loop s (fx+ i 1) end (fxor (fxshl acc 4) (fxand c 15)))))))
 
   ;; Push a 32-bit unsigned limb v in big-endian byte order into sb.
   (def- push-u32-be ((sb !strbuf) (v i64)) -> !strbuf
@@ -123,18 +124,6 @@
            ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 16) 255)))
            ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 8) 255))))
       (strbuf-push-byte! s3 (fxand v 255))))
-
-  ;; Push 8 lowercase hex characters for unsigned 32-bit limb v into sb.
-  (def- push-u32-hex ((sb !strbuf) (v i64)) -> !strbuf
-    (push-u32-hex-loop sb v 28))
-
-  ;; Tail-recursive 8-nibble emitter for push-u32-hex.
-  (def- push-u32-hex-loop ((sb !strbuf) (v i64) (shift i64)) -> !strbuf
-    (if (fx< shift 0)
-      sb
-      (push-u32-hex-loop
-        (strbuf-push-byte! sb (hex-nibble-byte (fxand (fxshr v shift) 15)))
-        v (fx- shift 4))))
 
   ;; 256-byte lowercase-hex decode table: valid [0-9a-f] -> 0x30..0x3F (bit 6 = 0, low 4 bits = value); invalid -> 0x70 (bit 6 = 1).
   (def- HEX-DEC-LUT () -> str
@@ -159,13 +148,19 @@
   (def- HEX2-LUT () -> str
     "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff")
 
-  ;; True iff v lies in the unsigned 32-bit range [0, 4294967295].
-  (def- u32-in-range-p ((v i64)) -> bool
-    (and (fx>= v 0) (fx<= v 4294967295)))
-
   ;; ---------------------------------------------------------------------------
   ;; 2. 26-Byte Binary OtelCtx Codec
   ;; ---------------------------------------------------------------------------
+
+  ;; Return the first validation error without loading or allocating an OtelCtxParts record.
+  (def- ctx-error ((ctx str)) -> str
+    (cond
+      ((not (fx= (len ctx) 26)) "otel: context must be 26 bytes")
+      ((fx= (fxor (fxor (bytes-u32-at ctx 0) (bytes-u32-at ctx 4))
+                   (fxor (bytes-u32-at ctx 8) (bytes-u32-at ctx 12))) 0) "otel: all-zero trace-id")
+      ((fx= (fxor (bytes-u32-at ctx 16) (bytes-u32-at ctx 20)) 0) "otel: all-zero span-id")
+      ((fx> (byte ctx 25) 1) "otel: invalid remote byte")
+      (t "")))
 
   ;; True iff ctx is a valid 26-byte OtelCtx (non-zero trace_id, non-zero span_id, remote in {0, 1}).
   (def otel-ctx-valid-p ((ctx str)) -> bool
@@ -192,27 +187,28 @@
           (s1 (otelctxparts-sid1 p))
           (fl (otelctxparts-flags p))
           (rm (otelctxparts-remote p)))
-      (cond
-        ((not (and (u32-in-range-p t0) (u32-in-range-p t1) (u32-in-range-p t2)
-                   (u32-in-range-p t3) (u32-in-range-p s0) (u32-in-range-p s1)))
-         (res/Err "otel: context limb out of u32 range"))
-        ((fx= (fxor (fxor t0 t1) (fxor t2 t3)) 0)
-         (res/Err "otel: all-zero trace-id"))
-        ((fx= (fxor s0 s1) 0)
-         (res/Err "otel: all-zero span-id"))
-        ((or (fx< fl 0) (fx> fl 255))
-         (res/Err "otel: trace-flags out of 0..255 range"))
-        (t
-         (let* (((sb0 !strbuf) (strbuf-new 26))
-                ((sb1 !strbuf) (push-u32-be sb0 t0))
-                ((sb2 !strbuf) (push-u32-be sb1 t1))
-                ((sb3 !strbuf) (push-u32-be sb2 t2))
-                ((sb4 !strbuf) (push-u32-be sb3 t3))
-                ((sb5 !strbuf) (push-u32-be sb4 s0))
-                ((sb6 !strbuf) (push-u32-be sb5 s1))
-                ((sb7 !strbuf) (strbuf-push-byte! sb6 fl))
-                ((sb8 !strbuf) (strbuf-push-byte! sb7 (if rm 1 0))))
-           (res/Ok (strbuf-to-str sb8)))))))
+      (let ((tor (fxor (fxor t0 t1) (fxor t2 t3)))
+            (sor (fxor s0 s1)))
+        (cond
+          ((not (fx= (fxshr (fxor tor sor) 32) 0))
+           (res/Err "otel: context limb out of u32 range"))
+          ((fx= tor 0)
+           (res/Err "otel: all-zero trace-id"))
+          ((fx= sor 0)
+           (res/Err "otel: all-zero span-id"))
+          ((or (fx< fl 0) (fx> fl 255))
+           (res/Err "otel: trace-flags out of 0..255 range"))
+          (t
+           (let* (((sb0 !strbuf) (strbuf-new 26))
+                  ((sb1 !strbuf) (push-u32-be sb0 t0))
+                  ((sb2 !strbuf) (push-u32-be sb1 t1))
+                  ((sb3 !strbuf) (push-u32-be sb2 t2))
+                  ((sb4 !strbuf) (push-u32-be sb3 t3))
+                  ((sb5 !strbuf) (push-u32-be sb4 s0))
+                  ((sb6 !strbuf) (push-u32-be sb5 s1))
+                  ((sb7 !strbuf) (strbuf-push-byte! sb6 fl))
+                  ((sb8 !strbuf) (strbuf-push-byte! sb7 (if rm 1 0))))
+             (res/Ok (strbuf-to-str sb8))))))))
 
   ;; Decode a 26-byte binary OtelCtx into validated 32-bit limbs, trace-flags, and remote flag.
   (def otel-ctx-decode ((ctx str)) -> (res/Result OtelCtxParts str)
@@ -224,13 +220,12 @@
             (t3 (bytes-u32be-at ctx 12))
             (s0 (bytes-u32be-at ctx 16))
             (s1 (bytes-u32be-at ctx 20))
-            (fl (byte ctx 24))
-            (rm (byte ctx 25)))
+            (flags+remote (bytes-u16-at ctx 24)))
         (cond
           ((fx= (fxor (fxor t0 t1) (fxor t2 t3)) 0) (res/Err "otel: all-zero trace-id"))
           ((fx= (fxor s0 s1) 0) (res/Err "otel: all-zero span-id"))
-          ((and (not (fx= rm 0)) (not (fx= rm 1))) (res/Err "otel: invalid remote byte"))
-          (t (res/Ok (make-otelctxparts t0 t1 t2 t3 s0 s1 fl (fx= rm 1))))))))
+          ((fx> flags+remote 511) (res/Err "otel: invalid remote byte"))
+          (t (res/Ok (make-otelctxparts t0 t1 t2 t3 s0 s1 (fxand flags+remote 255) (fx>= flags+remote 256))))))))
 
   ;; Construct a 26-byte OtelCtx from 32-char lowercase hex trace-id, 16-char span-id, flags, and remote.
   (def otel-ctx-from-hex ((trace-hex str) (span-hex str) (flags i64) (remote bool)) -> (res/Result str str)
@@ -248,27 +243,35 @@
            (res/Err "otel: invalid lowercase hex in trace-id or span-id")
            (otel-ctx-encode (make-otelctxparts t0 t1 t2 t3 s0 s1 flags remote)))))))
 
+  ;; Spread two bytes into four nibble lanes, high nibble first within each byte.
+  ;; Adding 6 identifies nibbles >= 10 via bit 4. Add 39 to those ASCII lanes.
+  (def- hex4-word ((v i64)) -> i64
+    (let* ((spread (fxor (fxand v 255) (fxshl (fxand v 65280) 8)))
+           (nibbles (fxor (fxand (fxshr spread 4) 983055) (fxshl (fxand spread 983055) 8)))
+           (letters (fxshr (fxand (fx+ nibbles 101058054) 269488144) 4)))
+      (fx+ (fx+ nibbles 808464432) (fx* letters 39))))
+
+  ;; Write two source bytes at a time over an even-length context ID range.
+  (def- push-ctx-id-hex ((sb !strbuf) (ctx str) (i i64) (end i64)) -> !strbuf
+    (if (fx>= i end)
+      sb
+      (push-ctx-id-hex (strbuf-push-u32! sb (hex4-word (bytes-u16-at ctx i)))
+        ctx (fx+ i 2) end)))
+
+  ;; Format the selected context ID in place after checking the binary header and IDs.
+  (def- ctx-id-hex ((ctx str) (start i64) (end i64)) -> (res/Result str str)
+    (let ((err (ctx-error ctx)))
+      (if (fx= (len err) 0)
+        (res/Ok (strbuf-to-str (push-ctx-id-hex (strbuf-new (fxshl (fx- end start) 1)) ctx start end)))
+        (res/Err err))))
+
   ;; Extract the 32-char lowercase hex trace-id from a valid 26-byte OtelCtx.
   (def otel-ctx-trace-id-hex ((ctx str)) -> (res/Result str str)
-    (match (otel-ctx-decode ctx)
-      ((res/Err e) (res/Err e))
-      ((res/Ok p)
-       (let* (((sb0 !strbuf) (strbuf-new 32))
-              ((sb1 !strbuf) (push-u32-hex sb0 (otelctxparts-tid0 p)))
-              ((sb2 !strbuf) (push-u32-hex sb1 (otelctxparts-tid1 p)))
-              ((sb3 !strbuf) (push-u32-hex sb2 (otelctxparts-tid2 p)))
-              ((sb4 !strbuf) (push-u32-hex sb3 (otelctxparts-tid3 p))))
-         (res/Ok (strbuf-to-str sb4))))))
+    (ctx-id-hex ctx 0 16))
 
   ;; Extract the 16-char lowercase hex span-id from a valid 26-byte OtelCtx.
   (def otel-ctx-span-id-hex ((ctx str)) -> (res/Result str str)
-    (match (otel-ctx-decode ctx)
-      ((res/Err e) (res/Err e))
-      ((res/Ok p)
-       (let* (((sb0 !strbuf) (strbuf-new 16))
-              ((sb1 !strbuf) (push-u32-hex sb0 (otelctxparts-sid0 p)))
-              ((sb2 !strbuf) (push-u32-hex sb1 (otelctxparts-sid1 p))))
-         (res/Ok (strbuf-to-str sb2))))))
+    (ctx-id-hex ctx 16 24))
 
   ;; Return the 8-bit trace-flags byte (0..255) of a valid 26-byte OtelCtx, or -1 if invalid.
   (def otel-ctx-flags ((ctx str)) -> i64
@@ -540,16 +543,11 @@
            (hi (skip-ows-right s lo b)))
       (if (fx>= lo hi) "" (sub s lo hi))))
 
-  ;; True iff b may follow the first byte of a W3C tracestate key: lcalpha, DIGIT, '_', '-', '*', or '/'.
-  (def- ts-key-char-p ((b i64)) -> bool
-    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57))
-        (fx= b 95) (fx= b 45) (fx= b 42) (fx= b 47)))
-
-  ;; True iff s[i..n) consists solely of tracestate key characters.
+  ;; True iff s[i..n) consists solely of tracestate key characters (CHAR-CLASS-LUT bit 0).
   (def- ts-key-chars-p ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
-      ((ts-key-char-p (byte s i)) (ts-key-chars-p s (fx+ i 1) n))
+      ((not (fx= (fxand (byte (CHAR-CLASS-LUT) (byte s i)) 1) 0)) (ts-key-chars-p s (fx+ i 1) n))
       (t nil)))
 
   ;; True iff s[a..b) is a tracestate key component of 1..cap bytes starting with lcalpha (or DIGIT if digit-ok).
@@ -571,7 +569,7 @@
   (def- ts-val-chars-p ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
-      ((let ((b (byte s i))) (and (fx>= b 32) (fx<= b 126) (not (fx= b 44)) (not (fx= b 61))))
+      ((let ((b (byte s i))) (or (not (fx= (fxand (byte (CHAR-CLASS-LUT) b) 2) 0)) (fx= b 32)))
        (ts-val-chars-p s (fx+ i 1) n))
       (t nil)))
 
@@ -1146,51 +1144,27 @@
   ;; 5. W3C Baggage (<= 64 members, <= 8192 B, Fail-Closed Validation)
   ;; ---------------------------------------------------------------------------
 
-  ;; True iff byte b is an RFC 7230 HTTP token character (tchar) for W3C Baggage keys.
-  (def- tchar-p ((b i64)) -> bool
-    (or (and (fx>= b 97) (fx<= b 122))
-        (and (fx>= b 65) (fx<= b 90))
-        (and (fx>= b 48) (fx<= b 57))
-        (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 37) (fx= b 38) (fx= b 39) (fx= b 42)
-        (fx= b 43) (fx= b 45) (fx= b 46) (fx= b 94) (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126)))
-
-  ;; True iff s[i..n) consists solely of RFC 7230 tchar bytes.
+  ;; True iff s[i..n) consists solely of RFC 7230 tchar bytes (CHAR-CLASS-LUT bit 2).
   (def- tchars-p ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
-      ((tchar-p (byte s i)) (tchars-p s (fx+ i 1) n))
+      ((not (fx= (fxand (byte (CHAR-CLASS-LUT) (byte s i)) 4) 0)) (tchars-p s (fx+ i 1) n))
       (t nil)))
-
-  ;; True iff byte b is an ASCII hex digit [0-9A-Fa-f] for RFC 3986 percent-encoding in W3C Baggage.
-  (def- ascii-hex-p ((b i64)) -> bool
-    (or (and (fx>= b 48) (fx<= b 57))
-        (and (fx>= b 65) (fx<= b 70))
-        (and (fx>= b 97) (fx<= b 102))))
 
   ;; True iff k is a valid non-empty W3C Baggage token key within the 8192-byte header budget.
   (def- bag-key-p ((k str)) -> bool
     (let ((n (len k)))
       (and (fx> n 0) (fx<= n 8192) (tchars-p k 0 n))))
 
-  ;; True iff byte b is a valid W3C baggage-octet (0x21, 0x23..0x2B, 0x2D..0x3A, 0x3C..0x5B, 0x5D..0x7E).
-  (def- bag-octet-p ((b i64)) -> bool
-    (and (fx>= b 33) (fx<= b 126)
-         (not (fx= b 34)) (not (fx= b 44)) (not (fx= b 59)) (not (fx= b 92))))
-
-  ;; True iff s[i..n) contains only valid W3C baggage-octet bytes with well-formed %XX percent-escapes.
+  ;; True iff s[i..n) contains only valid W3C baggage-octet bytes (CHAR-CLASS-LUT bit 3) with well-formed %XX escapes.
   (def- bag-octets-p ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       t
       (let ((b (byte s i)))
         (cond
-          ((not (bag-octet-p b)) nil)
-          ((fx= b 37)
-           (if (and (fx< (fx+ i 2) n)
-                    (ascii-hex-p (byte s (fx+ i 1)))
-                    (ascii-hex-p (byte s (fx+ i 2))))
-             (bag-octets-p s (fx+ i 3) n)
-             nil))
-          (t (bag-octets-p s (fx+ i 1) n))))))
+          ((not (fx= (fxand (byte (CHAR-CLASS-LUT) b) 8) 0)) (bag-octets-p s (fx+ i 1) n))
+          ((and (fx= b 37) (pct-hex-at-p s i)) (bag-octets-p s (fx+ i 3) n))
+          (t nil)))))
 
   ;; Validate optional semicolon-separated baggage properties in s[pos..n) per W3C Baggage (allowing empty '=' values).
   (def- bag-props-ok-p ((s str) (pos i64) (n i64)) -> bool
@@ -1617,6 +1591,13 @@
                        (bag-norm-small-loop s (fx+ sep 1) n 4 p0 p1 p2 (cons pk (cons p2 (cons p1 (cons p0 nil))))))
                       (t (bag-norm-small-loop s (fx+ sep 1) n ncnt p0 p1 p2 (cons pk rev)))))))))))))
 
+  ;; Shared tracestate normalizer for slow bundle-parse fallback paths (deduplicates 3 identical arms).
+  (def- norm-ts-slow ((ts-hdr str)) -> str
+    (cond
+      ((fx= (len ts-hdr) 0) "")
+      ((ts-canonical-fast-p ts-hdr) ts-hdr)
+      (t (propagate-tracestate-noncanon ts-hdr))))
+
   ;; General baggage-list fallback for bundle-parse-slow (handles >8 KiB or complex baggage headers).
   (def- bundle-parse-bag-slow ((tp-hdr str) (ts-hdr str) (bag-hdr str) (remote bool) (n i64)) -> (res/Result OtelPropBundle str)
     (match (otel-parse-baggage bag-hdr)
@@ -1629,12 +1610,7 @@
             (res/Ok (make-otelpropbundle "" "" norm-bag))
             (match (otel-traceparent-to-ctx tp-hdr remote)
               ((res/Err e) (res/Err e))
-              ((res/Ok ctx)
-               (let ((norm-ts (cond
-                                ((fx= (len ts-hdr) 0) "")
-                                ((ts-canonical-fast-p ts-hdr) ts-hdr)
-                                (t (propagate-tracestate-noncanon ts-hdr)))))
-                 (res/Ok (make-otelpropbundle ctx norm-ts norm-bag)))))))))))
+              ((res/Ok ctx) (res/Ok (make-otelpropbundle ctx (norm-ts-slow ts-hdr) norm-bag))))))))))
 
   ;; Slow fallback path for otel-bundle-parse when baggage or traceparent requires general normalization/error reporting.
   (def- bundle-parse-slow ((tp-hdr str) (ts-hdr str) (bag-hdr str) (remote bool) (bag-canon bool)) -> (res/Result OtelPropBundle str)
@@ -1648,19 +1624,10 @@
           (res/Ok (make-otelpropbundle "" "" fast-bag))
           (let ((ctx0 (tp-to-ctx-raw tp-hdr remote)))
             (if (fx= (len ctx0) 26)
-              (let ((norm-ts (cond
-                               ((fx= (len ts-hdr) 0) "")
-                               ((ts-canonical-fast-p ts-hdr) ts-hdr)
-                               (t (propagate-tracestate-noncanon ts-hdr)))))
-                (res/Ok (make-otelpropbundle ctx0 norm-ts fast-bag)))
+              (res/Ok (make-otelpropbundle ctx0 (norm-ts-slow ts-hdr) fast-bag))
               (match (otel-traceparent-to-ctx tp-hdr remote)
                 ((res/Err e) (res/Err e))
-                ((res/Ok ctx)
-                 (let ((norm-ts (cond
-                                  ((fx= (len ts-hdr) 0) "")
-                                  ((ts-canonical-fast-p ts-hdr) ts-hdr)
-                                  (t (propagate-tracestate-noncanon ts-hdr)))))
-                   (res/Ok (make-otelpropbundle ctx norm-ts fast-bag))))))))
+                ((res/Ok ctx) (res/Ok (make-otelpropbundle ctx (norm-ts-slow ts-hdr) fast-bag)))))))
         (bundle-parse-bag-slow tp-hdr ts-hdr bag-hdr remote n))))
 
   ;; Emit one 7-bit packed baggage span pk=(a | ke<<7 | vs<<14 | b<<21) into sb with compact inline <=4B/8B stores.

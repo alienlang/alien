@@ -4277,6 +4277,10 @@
         "tests/stdlib/text/lsp_util_w8r_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "lsp_util_w8r" "tests/stdlib/text/lsp_util_w8r_test.aln")
       (rat run-pure-wasm32-compact "lsp_util_w8r" "tests/stdlib/text/lsp_util_w8r_test.aln")
+      (ra run-modes "otel_sdk_perf_regress --strict-types --caps none"
+        "tests/stdlib/net/otel/otel_sdk_perf_regress_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-pure-a64 "otel_sdk_perf_regress" "tests/stdlib/net/otel/otel_sdk_perf_regress_test.aln")
+      (rat run-pure-wasm32-compact "otel_sdk_perf_regress" "tests/stdlib/net/otel/otel_sdk_perf_regress_test.aln")
       (ra run-modes-call "lsp index-mini --strict-types --caps none" "tests/stdlib/text/lsp_test.aln" strict "index-mini"
         ("--file-arg" "bench/mini_alien.aln") "ALL_TESTS_PASSED" all)
       (ra run-modes-call "lsp index-result --strict-types --caps none" "tests/stdlib/text/lsp_test.aln" strict "index-result"
