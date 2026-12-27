@@ -798,7 +798,11 @@
       (t (let* ((upper (f64> p 0.5)) (q (if upper (f64- 1.0 p) p))
                 (x (grow (lambda ((u f64)) -> f64 (gamma-tail shape u upper))
                      q 0.0 (n/max-f 1.0 shape) (not upper))))
-           (n/finite-result (f64* x scale))))))
+           (n/finite-result
+             (if (and (f64< shape 1.0) (f64< x 2.2250738585072014e-308))
+               ;; P(a,x) = x^a / Gamma(1+a) to working precision here.
+               (m/exp (f64+ (m/log scale) (f64/ (f64+ (m/log p) (lg1p shape)) shape)))
+               (f64* x scale)))))))
 
   ;; Returns the chi-squared quantile using the gamma inverse.
   (def chi2-ppf ((p f64) (df f64)) -> (res/Result f64 str)
