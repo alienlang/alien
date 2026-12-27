@@ -18,7 +18,7 @@
 (import dw.column :as dwc)
 (import compress.snappy :as sn)
 (import lz4 :as lz4)
-(import zstd_fse :as zf)
+(import compress.zstd_fse_frame :as zf)
 (import result :as r)
 
 ;; ---------------------------------------------------------------------------

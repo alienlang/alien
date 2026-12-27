@@ -676,13 +676,13 @@
 ;;; Standalone sizes and symbol leaks
 ;;; ---------------------------------------------------------------------------
 
-;; Symbols that must never reach a standalone decoder: every encoder, including the frame
-;; encoder the decoder's own FSE module exports and the raw encoder beside the checked
+;; Symbols that must never reach a standalone decoder: every encoder, including the small
+;; frame encoder that only tests use and the raw encoder beside the checked
 ;; validator, plus the reusable workspace. A stateless caller shouldn't pay for the paired
 ;; runner, so zstd_wksp/ belongs in this scan as much as the encoders do.
 (def- encoder-needles () -> (list str)
-  (list "compress.zstd_fse_enc/" "compress.zstd_huff_enc/" "zstd/zstd-compress"
-        "zstd_fse/encode-frame" "zstd_checked/zstd-encode-raw" "zstd_wksp/"))
+  (list "compress.zstd_fse_enc/" "compress.zstd_huff_enc/" "zstd_compress/"
+        "compress.zstd_fse_frame/" "zstd_checked/zstd-encode-raw" "zstd_wksp/"))
 
 ;; The first encoder needle found in these bytes, or "" when there is none.
 (def- leaked ((bytes str) (ns (list str))) -> str

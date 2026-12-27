@@ -1847,11 +1847,11 @@
 (def- run-zstd-wasm32-4096p ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (let* ((wsrc (sh/path-join tmp-dir "zstd_4096p_wasi.aln"))
          (_w (write-file wsrc
-               (cat "(import zstd :as z)\n"
+               (cat "(import zstd :as z)\n(import zstd_compress :as ze)\n"
                     "(import compress_bytes :as b)\n"
                     "(import result :as res)\n"
                     "(def- rt ((p str) (lvl i64)) -> bool\n"
-                    "  (match (z/zstd-compress-level-par p lvl 1)\n"
+                    "  (match (ze/zstd-compress-level-par p lvl 1)\n"
                     "    ((res/Err _) nil)\n"
                     "    ((res/Ok c)\n"
                     "     (match (z/decompress c)\n"
@@ -1860,7 +1860,7 @@
                     "(def main () -> i64 !io\n"
                     "  (let* ((p (b/repeat-pattern \"Alien Zstd compact 4096-page default-cap roundtrip 0123456789abcdef \" 65536))\n"
                     "         (rle (b/repeat-byte 90 16384))\n"
-                    "         (lim-ok (match (z/zstd-compress-level-par p 3 1)\n"
+                    "         (lim-ok (match (ze/zstd-compress-level-par p 3 1)\n"
                     "                   ((res/Err _) nil)\n"
                     "                   ((res/Ok c)\n"
                     "                    (match (z/decompress-limits c 1024 8388608)\n"

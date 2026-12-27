@@ -1,7 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; Runs every native gate of the Zstandard compressor: the public API suite with its size limit and allocation checks, the
-;;; suites of the three match finders, their frames decoded by the reference zstd tool, and the optimizer notes of the
-;;; innermost loops. Usage: run_zstd_compress.aln ALIEN SCRATCH
+;;; suites of the three match finders, their frames decoded by the reference zstd tool, the optimizer notes of the
+;;; innermost loops, and the imports of programs that only decompress. Usage: run_zstd_compress.aln ALIEN SCRATCH
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
 
@@ -79,12 +80,65 @@
                                 "compress.zstd_comp_opt/offer-list!")
           "--lib-dir" "lib" "--file" "lib/compress/zstd_comp_opt.aln") nil))
 
+;; Modules named by the import forms of a file, at its top level or inside its module form.
+(def- import-names (forms (acc (list str))) -> (list str)
+  (cond ((null forms) acc)
+        ((not (pairp (car forms))) (import-names (cdr forms) acc))
+        ((eq (car (car forms)) 'import) (import-names (cdr forms) (cons (str (nth 1 (car forms))) acc)))
+        ((eq (car (car forms)) 'module) (import-names (cdr forms) (import-names (cdr (car forms)) acc)))
+        (t (import-names (cdr forms) acc))))
+
+;; Imports of one source file, which may start with a #! line. A module without a file of its own is defined next to its
+;; importer, whose imports include it.
+(def- file-imports ((path str)) -> (list str) !fs-ro
+  (let ((text (if (sh/file-p path) (read-file path) "")))
+    (import-names (parse-lisp (if (s/starts-with text "#!") (sub text (s/index-of text "\n") (len text)) text)) nil)))
+
+;; The queued modules and every module they import, directly or not, looked up next to the program in `dir` and then in lib/.
+(def- import-closure ((dir str) (queue (list str)) (seen (map str bool))) -> (map str bool) !fs-ro
+  (cond ((null queue) seen)
+        ((has seen (car queue)) (import-closure dir (cdr queue) seen))
+        (t (let* ((rel (cat (s/replace-all (car queue) "." "/") ".aln")) (own (sh/path-join dir rel)))
+             (import-closure dir (append (file-imports (if (sh/file-p own) own (mp/locate "." (cat "lib/" rel)))) (cdr queue)) (put seen (car queue) t))))))
+
+;; The compressor modules among `names`.
+(def- encoders ((names (list str)) (acc (list str))) -> (list str)
+  (cond ((null names) acc)
+        ((or (equal (car names) "zstd_compress") (s/starts-with (car names) "compress.zstd_")) (encoders (cdr names) (cons (car names) acc)))
+        (t (encoders (cdr names) acc))))
+
+;; A program that imports the decoder must not compile the compressor. One import in `zstd` once added 20 to 40% to the
+;; compile time of these programs. The file has to exist and reach `zstd`, so that no root can pass by finding nothing.
+(def- decode-only? ((label str) (path str) (dir str)) -> bool (!io !fs-ro)
+  (let* ((seen (import-closure dir (file-imports path) (map))) (bad (encoders (map-keys seen) nil))
+         (why (cond ((not (sh/file-p path)) (cat "no file " path)) ((not (has seen "zstd")) "does not import zstd")
+                    (bad (format-sexp bad)) (t ""))))
+    (print (cat (if (equal why "") "[PASS] " "[FAIL] ") label " compiles no Zstandard encoder" (if (equal why "") "" (cat ": " why))))
+    (equal why "")))
+
+;; Checks one program by its path.
+(def- program-decodes? ((path str)) -> bool (!io !fs-ro) (decode-only? path path (sh/dirname path)))
+
+;; Checks each library module on its own and reports all of them, even after a failure.
+(def- modules-decode? ((names (list str)) (ok bool)) -> bool (!io !fs-ro)
+  (if (null names) ok
+    (let* ((m (car names)) (path (mp/locate "." (cat "lib/" (s/replace-all m "." "/") ".aln"))) (one (decode-only? m path "lib")))
+      (modules-decode? (cdr names) (and one ok)))))
+
+;; Checks the data warehouse benchmark, the browser and every library module that imports `zstd` directly.
+(def- decoders? () -> bool (!io !fs-ro)
+  (let ((dw (program-decodes? "bench/dw/bench_dw.aln")) (browser (program-decodes? "examples/alien_browser/browser_wasm.aln"))
+        (libs (modules-decode?
+                (list "binfmt" "browser.media_strict" "browser.net" "zstd_wksp" "data.arrow_ipc_read" "data.parquet" "data.parquet_pages"
+                      "dw.codec_nimble" "dw.format" "dw.parquet_footer_fast" "web.compress_req" "web.compress_static") t)))
+    (and dw browser libs)))
+
 ;; Prints the final marker only when every gate passed. A missing zstd tool is an explicit skip.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec)
   (let ((args (cdr (sys-argv))) (zstd (sh/which "zstd")))
     (if (not (fx= (len args) 2)) (progn (print "usage: run_zstd_compress.aln ALIEN SCRATCH") 2)
       (let* ((alien (car args)) (dir (cadr args))
-             (ok (and (level-gates? alien dir "-O1") (level-gates? alien dir "-O2")
+             (ok (and (decoders?) (level-gates? alien dir "-O1") (level-gates? alien dir "-O2")
                       (or (null zstd) (oracles? alien dir zstd)) (opt-notes? alien "x86-64-linux") (opt-notes? alien "aarch64-linux"))))
         (if (null zstd) (print "[SKIP] zstd compressor live oracle: zstd not found") nil)
         (if ok (progn (print (if zstd "PASSED" "PASSED-WITH-SKIPS")) (print "ZSTD_COMPRESS_GATES_OK") 0) 1)))))

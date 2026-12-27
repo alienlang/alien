@@ -3,7 +3,7 @@
 ;;; required PLAIN BYTE_ARRAY, INT32, and INT64 pages so every Zstd single-frame guard in data.parquet is verified.
 
 (import data.parquet :as pq)
-(import zstd_fse :as zf)
+(import compress.zstd_fse_frame :as zf)
 (import data.thrift_compact :as tc)
 (import result :as r)
 

@@ -10,7 +10,7 @@
 (import compress.snappy :as s)
 (import data.thrift_compact :as c)
 (import data.columnar_wire :as w)
-(import zstd_fse :as zf)
+(import compress.zstd_fse_frame :as zf)
 (import result :as r)
 
 ;; Repeats a byte string n times.

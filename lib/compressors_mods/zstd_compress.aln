@@ -1,0 +1,147 @@
+;;; Pure RFC 8878 Zstandard compression for levels 1 to 19: one-shot frames, a reusable context and parallel multi-frame
+;;; streams. It is a module of its own so that programs which only decompress, through `zstd`, never compile an encoder.
+(module zstd_compress
+  (export CCtx make-cctx compress-into-cctx! compress-into-cctx-checksum! cctx-compressed-len cctx-out-start cctx-output cctx-err
+    compress compress-level compress-bound def-comp-runner
+    zstd-compress-par zstd-compress-level-par zstd-compress-opts-par)
+  (import result :as res)
+  (import compress_bytes :as b)
+  (import compress.zstd_cctx :as cc)
+  (import compress.zstd_comp :as zc)
+
+  ;; Public affine compression context; the underlying layout is not part of the API.
+  (type CCtx !u8-vec)
+
+  ;; Creates a reusable compression context at the requested level hint.
+  (def make-cctx ((level i64)) -> CCtx (zc/make-cctx level))
+
+  ;; Encodes [lo,hi) with the default content checksum into reusable storage.
+  (def compress-into-cctx! ((c CCtx) (s str) (lo i64) (hi i64) (level i64)) -> CCtx
+    (zc/compress-into-cctx! c s lo hi level))
+
+  ;; Selects whether to emit the XXH64 content checksum for this frame.
+  (def compress-into-cctx-checksum! ((c CCtx) (s str) (lo i64) (hi i64) (level i64) (checksum bool)) -> CCtx
+    (zc/compress-into-cctx-checksum! c s lo hi level checksum))
+
+  ;; Returns the last completed frame's length, or zero on failure.
+  (def cctx-compressed-len ((c &u8-vec)) -> i64 (cc/cctx-compressed-len c))
+
+  ;; Offset of the committed frame inside the context, for reading it in place without a copy.
+  (def cctx-out-start ((c &u8-vec)) -> i64 (cc/cctx-out-start c))
+
+  ;; Copies the committed bytes. For zero-allocation reuse, read them at cctx-out-start while borrowing the context.
+  (def cctx-output ((c &u8-vec)) -> u8-vec (cc/cctx-output c))
+
+  ;; Returns the last call's error, or the empty string on success.
+  (def cctx-err ((c &u8-vec)) -> str (cc/cctx-err c))
+
+  ;; Bounds a frame including header, checksum and raw block overhead. Invalid sizes return zero.
+  (def compress-bound ((n i64)) -> i64 (zc/compress-bound n))
+
+  ;; Encodes one checksummed frame at level 1 through 19; 0 and negative levels select the default 3 and higher levels clamp to 19.
+  (def compress-level ((s str) (level i64)) -> (res/Result str str) (zc/compress-level s level))
+
+  ;; Encodes one checksummed frame at level 3.
+  (def compress ((s str)) -> (res/Result str str) (zc/compress s))
+
+  ;; Defines a self-tail loop carrying separate affine work vectors without packaging them in a tuple.
+  (defmacro def-comp-runner (name params arrow ret work done? finish step next)
+    (let ((m (sym "compress.zstd_cctx/def-comp-runner")))
+      `(,m ,name ,params ,arrow ,ret ,work ,done? ,finish ,step ,next)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Parallel multi-frame RFC 8878 Zstandard compressor (pmap-vec)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pads 2..3 active ranges to length 4 with empty (0 . 0) sentinels so pmap-vec forks cleanly on T=2..3.
+  (def- zstd-pad-ranges ((ranges (vec (pair i64 i64)))) -> (vec (pair i64 i64))
+    (let ((n (vec-len ranges)) (z (cons 0 0)))
+      (cond
+        ((fx= n 2) (vec (vec-ref ranges 0) (vec-ref ranges 1) z z))
+        ((fx= n 3) (vec (vec-ref ranges 0) (vec-ref ranges 1) (vec-ref ranges 2) z))
+        (t ranges))))
+
+  ;; Splits wave-chunks frames starting at pos into active balanced worker ranges (aligned to fsz boundaries).
+  (def- zstd-enc-split-wave ((pos i64) (n i64) (fsz i64) (q i64) (r i64) (k i64) (active i64)
+                             (acc (list (pair i64 i64)))) -> (pair i64 (vec (pair i64 i64)))
+    (if (or (fx>= k active) (fx>= pos n))
+      (cons pos (apply vec (reverse acc)))
+      (let* ((cnt (if (fx< k r) (fx+ q 1) q))
+             (hi (b/min-size n (fx+ pos (fx* cnt fsz)))))
+        (zstd-enc-split-wave hi n fsz q r (fx+ k 1) active (cons (cons pos hi) acc)))))
+
+  ;; Sequential multi-frame ZSTD loop for T=1 or single-frame inputs (bit-exact with parallel waves).
+  (def- zstd-enc-seq ((data str) (pos i64) (n i64) (fsz i64) (lv i64) (out-len i64) (acc !strbuf))
+      -> (res/Result str str)
+    (if (fx>= pos n)
+      (res/Ok (strbuf-to-str acc))
+      (let* ((hi (b/min-size n (fx+ pos fsz)))
+             (fr (with-arena (zc/encode-frame data pos hi lv)))
+             (nlen (fx+ out-len (len fr))))
+        (if (fx> nlen 67108864)
+          (res/Err (b/limit-message 67108864))
+          (zstd-enc-seq data hi n fsz lv nlen (strbuf-push-str! acc fr))))))
+
+  ;; Appends one parallel wave's ZSTD frames into acc while enforcing the 64 MiB string limit.
+  (def- zstd-enc-collect ((data str) (next-pos i64) (n i64) (fsz i64) (lv i64) (nc i64)
+                          (parts (vec str)) (k i64) (active i64) (out-len i64) (acc !strbuf))
+      -> (res/Result str str)
+    (if (fx>= k active)
+      (zstd-enc-waves data next-pos n fsz lv nc out-len acc)
+      (let* ((fr (vec-ref parts k))
+             (nlen (fx+ out-len (len fr))))
+        (if (fx> nlen 67108864)
+          (res/Err (b/limit-message 67108864))
+          (zstd-enc-collect data next-pos n fsz lv nc parts (fx+ k 1) active nlen (strbuf-push-str! acc fr))))))
+
+  ;; Wave-bounded pmap-vec multi-frame RFC 8878 Zstandard encoder (<= 512 KiB/worker, <= 8 MiB/wave non-LOS direct-leaf).
+  (def- zstd-enc-waves ((data str) (pos i64) (n i64) (fsz i64) (lv i64) (nc i64) (out-len i64) (acc !strbuf))
+      -> (res/Result str str)
+    (if (fx>= pos n)
+      (res/Ok (strbuf-to-str acc))
+      (let* ((rem-b (fx- n pos))
+             (per-w (if (fx> fsz 524288) fsz 524288))
+             (wlim (let ((w0 (b/min-size 8388608 (fx* nc per-w)))) (if (fx> fsz w0) fsz w0)))
+             (wave-b (b/min-size rem-b wlim))
+             (nblks (fx/ (fx+ wave-b (fx- fsz 1)) fsz))
+             (active (b/min-size nc nblks))
+             (wp (zstd-enc-split-wave pos n fsz (fx/ nblks active) (fxmod nblks active) 0 active nil))
+             (next-pos (car wp)) (ranges (cdr wp)) (nw (vec-len ranges)))
+        (if (fx< nw 2)
+          (zstd-enc-seq data pos n fsz lv out-len acc)
+          (let ((parts (pmap-vec
+                         (lambda ((rg (pair i64 i64))) -> str
+                           (let ((lo (car rg)) (hi (cdr rg)))
+                             (if (fx>= lo hi) ""
+                               (with-arena
+                                 (if (fx<= (fx- hi lo) fsz) (zc/encode-frame data lo hi lv)
+                                   (zc/encode-span data lo hi fsz lv))))))
+                         (zstd-pad-ranges ranges))))
+            (zstd-enc-collect data next-pos n fsz lv nc parts 0 nw out-len acc))))))
+
+  ;; Parallel multi-frame RFC 8878 Zstandard compression with level 1..19 (0 selects 3), frame size 4 KiB..16 MiB, and 1..256 threads.
+  (def zstd-compress-opts-par ((data str) (level i64) (frame-size i64) (threads i64)) -> (res/Result str str)
+    (cond
+      ((or (fx< threads 1) (fx> threads 256)) (res/Err "zstd: threads out of allowed range"))
+      ((or (fx< frame-size 4096) (fx> frame-size 16777216)) (res/Err "zstd: frame-size out of allowed range"))
+      (t
+       (let ((lv (zc/clamp-level level)) (n (len data)))
+         (cond
+           ((fx= n 0) (zc/compress-level data lv))
+           ((or (fx= threads 1) (fx<= n frame-size))
+            (zstd-enc-seq data 0 n frame-size lv 0 (strbuf-new (b/min-size 67108864 (fx+ 64 (fxshr n 1))))))
+           (t
+            (let* ((nc (if (fx> threads 16) 16 threads))
+                   (wcap (fx/ 16777216 frame-size))
+                   (wtasks (b/min-size nc (if (fx< wcap 1) 1 wcap))))
+              (if (fx< wtasks 2)
+                (zstd-enc-seq data 0 n frame-size lv 0 (strbuf-new (b/min-size 67108864 (fx+ 64 (fxshr n 1)))))
+                (zstd-enc-waves data 0 n frame-size lv wtasks 0 (strbuf-new (b/min-size 67108864 (fx+ 64 (fxshr n 1)))))))))))))
+
+  ;; Parallel multi-frame RFC 8878 Zstandard compression at level 1..19 (0 selects 3) with 256 KiB frames.
+  (def zstd-compress-level-par ((data str) (level i64) (threads i64)) -> (res/Result str str)
+    (zstd-compress-opts-par data level 262144 threads))
+
+  ;; Parallel multi-frame RFC 8878 Zstandard compression at default level 3 (256 KiB frames, 100% zstd -dc compatible).
+  (def zstd-compress-par ((data str) (threads i64)) -> (res/Result str str)
+    (zstd-compress-opts-par data 3 262144 threads)))

@@ -21,7 +21,8 @@
 ;;;
 ;;; Runs with --strict-types --caps none.
 (import zstd :as z)
-(import zstd_fse :as zf)
+(import zstd_compress :as ze)
+(import compress.zstd_fse_frame :as zf)
 (import zstd_wksp :as zw)
 (import compress_bytes :as b)
 (import result :as res)
@@ -178,7 +179,7 @@
 ;; Compresses content with the library encoder, so the mixed stream contains
 ;; real entropy-coded blocks and not only shapes this file can build by hand.
 (def- encoded ((plain str) (fsz i64)) -> str
-  (ok "encoder" (z/zstd-compress-opts-par plain 3 fsz 1)))
+  (ok "encoder" (ze/zstd-compress-opts-par plain 3 fsz 1)))
 
 ;; Builds the mixed stream. With dict? set, the history frame sits between an
 ;; empty checksummed frame and an entropy-coded one. Without it, a raw frame
@@ -418,7 +419,7 @@
     (let ((sym (fxmod (fx* (fxmod i 71) (fx+ 1 (fxmod (fx/ i 71) 70))) 71)))
       (dense-loop (fx+ i 1) (strbuf-push-u32! sb (fx* (fx+ sym 1) 1048577))))))
 
-;; Pins the standalone zstd_fse/encode-frame sequence buffer at its tight limit.
+;; Pins the standalone compress.zstd_fse_frame/encode-frame sequence buffer at its tight limit.
 ;; This 128 KiB block emits 32695 sequences against a blen/4 + 4 limit of 32772,
 ;; so a buffer sized for longer matches would overwrite its trailer or trap here.
 (def- dense-sequences () -> bool
