@@ -76,6 +76,10 @@ Each workload is a fixed-count deterministic loop. Inputs are the shared pattern
   - **Iters:** 1,000
   - **Alien API:** `crypto_mlkem/mlkem-decaps-expanded` (key from `mlkem768-expand-dk` once)
   - **Loop:** decaps one fixed ciphertext, check shared secret
+- **`mldsa65_keygen`:**
+  - **Iters:** 300
+  - **Alien API:** `crypto_mldsa/mldsa-keygen`
+  - **Loop:** FIPS 204 keygen from `xi`, next `xi` = first 32 bytes of the public key. Newer than the result tables below, which do not have it yet
 - **`mldsa65_sign`:**
   - **Iters:** 100
   - **Alien API:** `crypto_mldsa/mldsa-sign-expanded-deterministic` (key from `mldsa-expand-sk` once)

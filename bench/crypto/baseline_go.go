@@ -237,6 +237,18 @@ func dsaKey() *mldsa.PrivateKey {
 	return k
 }
 
+func wDsaKeygen(n int) []byte {
+	xi := gen(32, 37, 12)
+	var pk []byte
+	for i := 0; i < n; i++ {
+		k, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), xi)
+		must(err, "mldsa keygen")
+		pk = k.PublicKey().Bytes()
+		xi = pk[:32]
+	}
+	return pk
+}
+
 func wDsaSign(n int) []byte {
 	k := dsaKey()
 	msg := gen(64, 37, 7)
@@ -280,7 +292,8 @@ var workloads = []workload{
 	{"ed25519_verify", 1000, wEdVerify}, {"p256_sign", 1000, wP256Sign},
 	{"p256_verify", 1000, wP256Verify}, {"mlkem768_keygen", 1000, wKemKeygen},
 	{"mlkem768_encaps", 1000, wKemEncaps}, {"mlkem768_decaps", 1000, wKemDecaps},
-	{"mldsa65_sign", 100, wDsaSign}, {"mldsa65_verify", 300, wDsaVerify},
+	{"mldsa65_keygen", 300, wDsaKeygen}, {"mldsa65_sign", 100, wDsaSign},
+	{"mldsa65_verify", 300, wDsaVerify},
 }
 
 func main() {

@@ -2197,6 +2197,33 @@
     (cat (mutate (mutate m "(module crypto_mlkem_ntt" (cat "(module " (nth 0 (car ms)))) (nth 1 (car ms)) (nth 2 (car ms))) "\n"
          (kem-copies m (cdr ms)))))
 
+;; Packed ML-DSA sampler fixture: lib/crypto_mldsa.aln with a probe for each sampler, unchanged and with one leak in a
+;; compaction pass. The library copies stand alone here, since a larger program can compile the same loops differently, and
+;; every copy goes through the same probe, so a control fails for its leak and not for how it is called.
+(def- sampler-fixture ((repo str)) -> str (!fs-ro)
+  (let ((m (inject (read-file (cat repo "/lib/crypto_mldsa.aln")) "small-probe ball-probe"
+                   (cat "  (def small-probe ((buf str)) -> i64 (at (small-loop (i64-vec-make 257 0) 0 buf 4) 9))\n"
+                        "  (def ball-probe ((buf str)) -> i64 (at (ball-ct buf 49) 11))\n")))
+        (pass "(small-far (put w i (word60 (lane-step own src 4 k 35185445863425 32767)))"))
+    (cat (bundle repo (list "lib/result.aln" "lib/crypto_sha3.aln" "lib/crypto_mldsa_ntt.aln")) m "\n"
+         (mutate (mutate m "(module crypto_mldsa" "(module mut1_mldsa") pass
+                 "(small-far (put w (fxxor i (fxand src 1)) (word60 (lane-step own src 4 k 35185445863425 32767)))") "\n"
+         (mutate (mutate m "(module crypto_mldsa" "(module mut2_mldsa") pass
+                 "(small-far (if (fx= (fxand src 16) 0) (put w i own) (put w i (word60 (lane-step own src 4 k 35185445863425 32767))))") "\n"
+         (mutate (mutate m "(module crypto_mldsa" "(module mut3_mldsa")
+                 "(ball-pass (put w i (word60 (lane-step" "(ball-pass (put w (fxxor i (fxand src 1)) (word60 (lane-step") "\n"
+         "(import crypto_mldsa :as m0)\n(import mut1_mldsa :as m1)\n(import mut2_mldsa :as m2)\n(import mut3_mldsa :as m3)\n"
+         "(def xa-cli-main () !io\n"
+         "  (let* ((k \"0123456789abcdef0123456789abcdef\") (b (cat k k k k)) (c (cat b b b b)))\n"
+         "    (progn (print (m0/small-probe c)) (print (m0/ball-probe (cat c k))) (print (m1/small-probe c)) (print (m1/ball-probe (cat c k)))\n"
+         "           (print (m2/small-probe c)) (print (m2/ball-probe (cat c k))) (print (m3/small-probe c)) (print (m3/ball-probe (cat c k))) 0)))\n")))
+
+;; The unchanged samplers must PASS, and the copies with a secret index or a secret branch in a pass must FAIL.
+(def- sampler-pass-specs () -> (list str) (list "crypto_mldsa/small-probe:0s" "crypto_mldsa/ball-probe:0s"))
+(def- sampler-findings () -> (list (list str))
+  (list (list "mut1_mldsa/small-probe:0s" "secret index") (list "mut2_mldsa/small-probe:0s" "secret branch")
+        (list "mut3_mldsa/ball-probe:0s" "secret index")))
+
 ;; Struct-field audit fixture: the Ed25519 / X25519 field and point formulas over Field / EdPoint, ML-KEM over
 ;; DecapsKey and ML-DSA over SignState, with test-only probes (decapsulation core, signing-kernel paths, one secret
 ;; branch, one secret index and one public-field branch per struct) injected into module scope.
@@ -2639,6 +2666,7 @@
           (check-audit ivf comp (cat dir "/ct_cov.aln") (cov-fixture repo) (cov-pass-specs) nil a64-p)
           (check-audit ivf comp (cat dir "/ct_mut.aln") (mut-fixture repo) nil (mut-findings) a64-p)
           (check-audit ivf comp (cat dir "/ct_kem.aln") (kem-fixture repo) (km/kem-pass-specs) (km/kem-findings) a64-p)
+          (check-audit ivf comp (cat dir "/ct_sampler.aln") (sampler-fixture repo) (sampler-pass-specs) (sampler-findings) a64-p)
           (check-audit ivf comp (cat dir "/ct_struct.aln") (st-fixture repo) (st-pass-specs) (st-findings) a64-p)
           (check-audit ivf comp (cat dir "/ct_newb.aln") (newb-fixture repo) (newb-pass-specs) (newb-findings) a64-p)
           (check-audit-lib ivf comp repo (cat dir "/ct_xb3.aln") (xb3-fixture) (xb3-pass-specs) (xb3-findings) a64-p)

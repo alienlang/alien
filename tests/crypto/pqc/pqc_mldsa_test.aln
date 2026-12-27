@@ -1,6 +1,7 @@
 ;;; Pure ML-DSA regressions and hex RPC for the OpenSSL differential oracle.
 (import crypto :as c)
 (import crypto_mldsa :as m)
+(import crypto_sha3 :as sha3)
 (import crypto_mldsa_ntt :as n)
 (import result :as res)
 
@@ -110,6 +111,80 @@
   (match (m/expand-s-poly (repeat-byte 512 127) eta)
     ((res/Ok v) (and (fx= (i64-vec-ref v 0) expected) (fx= (i64-vec-ref v 255) expected)))
     ((res/Err _) nil)))
+
+;; ExpandS polynomial by FIPS 204 Algorithm 31 with branches, one nibble after another, as the reference for the packed
+;; sampler: v from slot k on, from nibble i of buf. Slot 256 counts the missing coefficients.
+(def- plain-small ((v !i64-vec) (buf str) (eta i64) (i i64) (k i64)) -> i64-vec
+  (if (or (fx= k 256) (fx= i 1024)) (put v 256 (fx- 256 k))
+    (let ((x (fxand 15 (fxshr (byte buf (fxshr i 1)) (fxshl (fxand i 1) 2)))))
+      (if (fx>= x (if (fx= eta 2) 15 9)) (plain-small v buf eta (fx+ i 1) k)
+        (plain-small (put v k (fx- eta (if (fx= eta 2) (fxmod x 5) x))) buf eta (fx+ i 1) (fx+ k 1))))))
+
+;; SampleInBall by FIPS 204 Algorithm 29 with branches: the ball c so far, candidate i of buf, next slot k.
+(def- plain-ball ((c !i64-vec) (buf str) (tau i64) (i i64) (k i64)) -> i64-vec
+  (if (or (fx= k 256) (fx= i 520)) (put c 256 (fx- 256 k))
+    (let ((j (byte buf i)) (b (fx- k (fx- 256 tau))))
+      (if (fx> j k) (plain-ball c buf tau (fx+ i 1) k)
+        (let (((c !i64-vec) (put c k (i64-vec-ref c j))))
+          (plain-ball (put c j (fx- 1 (fxshl (fxand 1 (fxshr (byte buf (fxshr b 3)) (fxand b 7))) 1))) buf tau (fx+ i 1) (fx+ k 1)))))))
+
+;; Slots i..255 of a and b are equal.
+(def- same-poly ((a i64-vec) (b i64-vec) (i i64)) -> bool
+  (or (fx= i 256) (and (fx= (i64-vec-ref a i) (i64-vec-ref b i)) (same-poly a b (fx+ i 1)))))
+
+;; A sampler's result is the reference polynomial, or an error when that one is incomplete.
+(def- agrees ((r (res/Result i64-vec str)) (want i64-vec)) -> bool
+  (match r
+    ((res/Ok v) (and (fx= (i64-vec-ref want 256) 0) (fx= (i64-vec-ref v 256) 0) (same-poly v want 0)))
+    ((res/Err _) (fx> (i64-vec-ref want 256) 0))))
+
+;; Both samplers agree with the references on buf (512 or 520 bytes).
+(def- small-agrees ((buf str)) -> bool
+  (and (agrees (m/expand-s-poly buf 2) (plain-small (i64-vec-make 257 0) buf 2 0 0))
+       (agrees (m/expand-s-poly buf 4) (plain-small (i64-vec-make 257 0) buf 4 0 0))))
+(def- ball-agrees ((buf str) (tau i64)) -> bool (agrees (m/sample-in-ball buf tau) (plain-ball (i64-vec-make 257 0) buf tau 8 (fx- 256 tau))))
+
+;; Number i as 4 bytes, and n pseudo-random bytes for it.
+(def- noise ((i i64) (n i64)) -> str (sha3/shake256 (cat "sampler" (bytes-byte (fxand i 255)) (bytes-byte (fxshr i 8))) n))
+
+;; s with byte x at i.
+(def- with-byte ((s str) (i i64) (x i64)) -> str (cat (sub s 0 i) (bytes-byte x) (sub s (fx+ i 1) (len s))))
+
+;; Random polynomials i..n-1.
+(def- random-agree ((i i64) (n i64)) -> bool
+  (or (fx= i n)
+      (and (small-agrees (noise i 512)) (ball-agrees (noise i 520) (nth (fxmod i 3) (list 39 49 60))) (random-agree (fx+ i 1) n))))
+
+;; 512 bytes whose 1024 nibbles hold exactly 256 values below 9, at random places drawn from r (two bytes a nibble): i
+;; nibbles are done, need are still missing, and low is the first nibble of the current byte or -1.
+(def- sparse-loop ((r str) (i i64) (need i64) (low i64) (sb !strbuf)) -> str
+  (if (fx= i 1024) (strbuf-to-str sb)
+    (let* ((d (fxor (byte r (fxshl i 1)) (fxshl (byte r (fx+ (fxshl i 1) 1)) 8))) (take (fx< (fx* d (fx- 1024 i)) (fx* need 65536)))
+           (x (if take (fxmod d 9) 15)) (left (if take (fx- need 1) need)))
+      (if (fx< low 0) (sparse-loop r (fx+ i 1) left x sb)
+        (sparse-loop r (fx+ i 1) left -1 (strbuf-push-byte! sb (fxor low (fxshl x 4))))))))
+
+;; Streams i..n-1 that are just complete: the 256 accepted candidates reach to the end, so they move by up to 768 slots
+;; and each by a different distance.
+(def- sparse-agree ((i i64) (n i64)) -> bool
+  (or (fx= i n) (and (small-agrees (sparse-loop (noise i 2048) 0 256 -1 (strbuf-new 512))) (sparse-agree (fx+ i 1) n))))
+
+;; Every nibble value (k mod 16, twice in a byte) at every position, for k = 0..8191: byte k / 16 of a random polynomial.
+(def- nibbles-agree ((k i64) (base str)) -> bool
+  (or (fx= k 8192) (and (small-agrees (with-byte base (fx/ k 16) (fx* 17 (fxmod k 16)))) (nibbles-agree (fx+ k 1) base))))
+
+;; Every distance of the compaction: r rejected candidates, then only accepted ones of changing value, for r = 0..512
+;; bytes. All 256 accepted candidates then move by the same distance, or the sampler reports exhaustion.
+(def- distances-agree ((r i64)) -> bool
+  (or (fx> r 512)
+      (let ((ok (sub (cat (sub (hx "0123456780") 0 5) (hx "8877665544332211001827364554637281") (hx "0011223344556677881032547658")) 0 32)))
+        (and (small-agrees (sub (cat (repeat-byte r 255) (repeat-str ok 16)) 0 512))
+             (small-agrees (sub (cat (repeat-byte r 255) (bytes-byte 15) (repeat-str ok 16)) 0 512))
+             (ball-agrees (sub (cat (hx "5a3c96f0e1d2b487") (repeat-byte r 255) (repeat-str ok 17)) 0 520) 60)
+             (distances-agree (fx+ r 1))))))
+
+;; n copies of s.
+(def- repeat-str ((s str) (n i64)) -> str (if (fx<= n 0) "" (cat s (repeat-str s (fx- n 1)))))
 
 ;; Check negacyclic multiplication directly: X^255 * X = -1 modulo X^256+1.
 (def- check-ntt () -> bool
@@ -302,6 +377,7 @@
          (check-ntt) (check-ntt-roundtrip-scale) (check-zetas 0 (fxmod 4294967296 8380417))
          (check-z-bound 131072 78 1024) (check-z-bound 524288 196 1280) (check-z-bound 524288 120 1792)
          (ball-fixture) (ball-lane-fixture) (small-fixture 2 0) (small-fixture 4 -3)
+         (random-agree 0 400) (sparse-agree 0 400) (nibbles-agree 0 (noise 7 512)) (distances-agree 0)
          (fx= (n/norm-mask (i64-vec-make 2 7) 2 7) -1)
          (fx= (n/norm-mask (put (i64-vec-make 2 0) 0 7) 2 7) -1)
          (fx= (n/norm-mask (put (i64-vec-make 2 0) 0 -7) 2 7) -1)

@@ -366,6 +366,20 @@ static EVP_PKEY *dsa_key(void) {
   return pq_keygen("ML-DSA-65", OSSL_PKEY_PARAM_ML_DSA_SEED, xi, 32);
 }
 
+/* ML-DSA-65 key generation from a seed; the next seed is the first 32 bytes of the public key. */
+static void w_dsa_keygen(int n, Out *o) {
+  unsigned char xi[32], pk[1952];
+  gen(xi, 32, 37, 12);
+  for (int i = 0; i < n; i++) {
+    size_t len = sizeof pk;
+    EVP_PKEY *k = pq_keygen("ML-DSA-65", OSSL_PKEY_PARAM_ML_DSA_SEED, xi, 32);
+    must(EVP_PKEY_get_raw_public_key(k, pk, &len) && len == 1952, "mldsa pk");
+    EVP_PKEY_free(k);
+    memcpy(xi, pk, 32);
+  }
+  put(o, pk, 1952);
+}
+
 /* Deterministic (rnd = 0^32) pure ML-DSA-65 signature with empty context. */
 static size_t dsa_sign(EVP_PKEY *k, EVP_SIGNATURE *alg, const unsigned char *msg, size_t mlen, unsigned char *sig) {
   int det = 1;
@@ -428,7 +442,8 @@ static const Workload W[] = {
     {"ed25519_verify", 1000, w_ed_verify}, {"p256_sign", 1000, w_p256_sign},
     {"p256_verify", 1000, w_p256_verify}, {"mlkem768_keygen", 1000, w_kem_keygen},
     {"mlkem768_encaps", 1000, w_kem_encaps}, {"mlkem768_decaps", 1000, w_kem_decaps},
-    {"mldsa65_sign", 100, w_dsa_sign},   {"mldsa65_verify", 300, w_dsa_verify},
+    {"mldsa65_keygen", 300, w_dsa_keygen}, {"mldsa65_sign", 100, w_dsa_sign},
+    {"mldsa65_verify", 300, w_dsa_verify},
 };
 
 static double now_ms(void) {
