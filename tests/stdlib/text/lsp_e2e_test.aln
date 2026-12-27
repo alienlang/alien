@@ -2,7 +2,8 @@
 ;;;
 ;;; Builds the server with alien-run --build-only, then drives real JSON-RPC 2.0 sessions through a stdin pipe:
 ;;; initialize, didOpen of the real lib/result.aln and of an unsaved buggy snippet, compiler diagnostics, document
-;;; symbols, hover, cross-file definition, completion, references, alien-fmt formatting, malformed-header recovery,
+;;; symbols, hover, cross-file definition, completion, references, alien-fmt formatting (refused for Alien-H),
+;;; malformed-header recovery,
 ;;; shutdown and exit. An interactive session proves a body without a trailing newline is answered at once (no
 ;;; deadlock), review round 1 regressions (symlink loops, unsearchable dirs, temp-copy isolation, symlinked modules,
 ;;; header resync and a 17 MiB header line) and the round 39 oversized-header smuggling attacks (Reviewer-4's
@@ -126,6 +127,29 @@
       (check "request after a skipped block" (has-text (answer bs 12) "(def bad ((x i64)) -> str)") (cut (answer bs 12)))
       (check "recovers after a malformed header" (has-text (answer bs 10) "\"name\":\"option-map\"") (cut (answer bs 10)))
       (check "shutdown" (has-text (answer bs 11) "\"result\":null") (cut (answer bs 11))))))
+
+;; alien-fmt reads S-expressions, so on Alien-H it would reindent string contents (here the two spaces after the
+;; newline, which are data). Formatting a .alh document is refused, also when the extension is percent-encoded or upper
+;; case, and the same session still formats a .aln document.
+(def- alien-h-session ((bin str)) -> bool !exec
+  (let* ((src "pub fn main() -> str { let x = 1; \"a\n  b;c\" }\n")
+         (fmt-req (lambda ((id i64) (uri str)) -> str
+                    (req id "textDocument/formatting" (cat "{\"textDocument\":{\"uri\":" (lsp/json-quote uri) "},\"options\":{\"tabSize\":2,\"insertSpaces\":true}}"))))
+         (u1 "file:///tmp/exp_lsp/example.alh")
+         (u2 "file:///tmp/exp_lsp/a%20b%2EALH")
+         (u3 "file:///tmp/exp_lsp/plain.aln")
+         (res (sys-exec (list "/usr/bin/timeout" "-k" "5" "120" bin "--stdio")
+                (cat (req 1 "initialize" "{\"capabilities\":{}}") (note "initialized" "{}")
+                     (open-doc u1 src) (funcall fmt-req 2 u1) (open-doc u2 src) (funcall fmt-req 3 u2)
+                     (open-doc u3 "(def f (x)\n     x)\n") (funcall fmt-req 4 u3)
+                     (req 5 "shutdown" "null") (note "exit" "{}"))))
+         (bs (bodies (nth 1 res))))
+    (and
+      (check "Alien-H session exit status" (= (nth 0 res) 0) (cat "rc=" (str (nth 0 res)) " stderr=" (cut (nth 2 res))))
+      (check "formatting refuses Alien-H" (has-text (answer bs 2) "\"error\":{\"code\":-32803,") (cut (answer bs 2)))
+      (check "formatting refuses Alien-H with an encoded upper-case extension" (has-text (answer bs 3) "\"error\":{\"code\":-32803,")
+             (cut (answer bs 3)))
+      (check "formatting still edits .aln" (has-text (answer bs 4) "\"newText\":\"(def f (x)\\n  x)\\n\"") (cut (answer bs 4))))))
 
 ;; Runs sh with a script and positional arguments, returning its exit code.
 (def- sh-run ((script str) (args (list str))) -> i64 !exec
@@ -452,7 +476,7 @@
               (tmp (sh/mktemp-dir "exp_lsp_e2e")))
          (check "build server" (and (= (nth 0 bo) 0) (> (len bin) 0)) (cut (nth 2 bo)))
          (check "temporary directory" (stringp tmp) "mktemp failed")
-         (let ((ok (and (live-session bin repo tmp) (interactive bin) (review-session bin tmp) (bigline-session bin) (smuggle-session bin tmp) (rev4-session bin tmp) (sol2-r65-session bin tmp)
+         (let ((ok (and (live-session bin repo tmp) (alien-h-session bin) (interactive bin) (review-session bin tmp) (bigline-session bin) (smuggle-session bin tmp) (rev4-session bin tmp) (sol2-r65-session bin tmp)
                         (med2-session bin repo tmp) (refs-linear-session bin) (cli-modes repo tmp))))
            (sh/rm-rf tmp)
            (if ok "ALL_TESTS_PASSED" (error "exp_lsp_e2e: FAILED (see the failed checks above)"))))))))

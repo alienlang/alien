@@ -14,12 +14,13 @@
 ;;; `sh -c 'cat | exec "$0"' <binary>`.
 ;;; Diagnostics come from the in-process reader and from `alien --json --emit-air` (an unsaved buffer is checked
 ;;; as a copy in a private temporary directory). A `.als` document is Typed Alien-S, so it is checked with --alien-s and
-;;; is clean when any supported target accepts it. Formatting runs alien-fmt. Exit codes: 0 after shutdown and exit,
-;;; 1 otherwise, 2 usage error.
+;;; is clean when any supported target accepts it. Formatting runs alien-fmt, except on Alien-H (`.alh`).
+;;; Exit codes: 0 after shutdown and exit, 1 otherwise, 2 usage error.
 
 (import devtools.lsp :as lsp)
 (import devtools.mod_path :as mp)
 (import path :as path)
+(import result :as r)
 (import sh :as sh)
 
 ;; Tools and process facts the shell needs: alien CLI, alien-fmt, head and dd paths ("" when missing), own pid, repo.
@@ -330,14 +331,21 @@
         (send-all (lsp/out-msgs o))
         (with-srv (next-seq run) (lsp/out-srv o))))))
 
-;; Answers a deferred formatting request by running alien-fmt on a copy in a fresh scratch directory.
+;; True when uri names an Alien-H document (.alh in any case, after percent-decoding).
+(def- alien-h-p ((uri str)) -> bool
+  (ext-p (string-downcase (match (lsp/uri-to-path uri) ((r/Ok p) p) (_ uri))) ".alh"))
+
+;; Answers a deferred formatting request by running alien-fmt on a copy in a fresh scratch directory. Alien-H is
+;; refused before that: alien-fmt reads S-expressions and would reindent the contents of multi-line strings.
 (def- run-format ((env Env) (run Run) (id lsp/Json) (uri str) (ver i64) (text str)) -> Run (!io !fs !exec !try)
   (let* ((dir (call-dir run))
          (file (if (> (len dir) 0) (sh/path-join dir "format.aln") ""))
-         (ok (and (> (len (env-fmt env)) 0) (> (len file) 0) (sh/write-atomic file text 384)))
+         (alh (alien-h-p uri))
+         (ok (and (not alh) (> (len (env-fmt env)) 0) (> (len file) 0) (sh/write-atomic file text 384)))
          (res (if ok (sh/exec-timeout 60 nil (lsp/fmt-argv (env-fmt env) file) "") nil))
          (_d (drop-dir dir)))
     (cond
+      (alh (progn (emit (lsp/error-response id -32803 "alien-fmt does not format Alien-H (.alh)")) (next-seq run)))
       ((= (len (env-fmt env)) 0) (progn (emit (lsp/error-response id -32803 "alien-fmt not found")) (next-seq run)))
       ((null res) (progn (emit (lsp/error-response id -32803 "cannot write a temporary copy for alien-fmt")) (next-seq run)))
       (t
