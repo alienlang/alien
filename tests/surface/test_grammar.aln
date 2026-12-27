@@ -113,8 +113,23 @@
          (f5 (reject-al "reject_double_borrow" "fn bad(x: &&vec) -> i64 { 0 }\n" f4))
          (f6 (reject-al "reject_fn_header_pure" "fn bad() -> i64 !pure { 0 }\n" f5))
          (f7 (reject-al "reject_arb_bang" "fn bad(x: !i64) -> i64 { 0 }\n" f6))
-         (f8 (reject-al "reject_arb_amp" "fn bad(x: &i64) -> i64 { 0 }\n" f7)))
-    f8))
+         (f8 (reject-al "reject_arb_amp" "fn bad(x: &i64) -> i64 { 0 }\n" f7))
+         (shadow-tr (sp/transpile-al
+                      (cat "const MAX: i64 = 100;\n"
+                           "const RESULT: i64 = 100;\n"
+                           "type T = (i64 as MAX where MAX > 0);\n"
+                           "pub fn f() -> (i64 where result > 0) { MAX }\n")
+                      "refine_shadow.alh" "refine_shadow.aln"))
+         (shadow-out (if (eq (at shadow-tr 0) 'ok) (at (at shadow-tr 1) 0) ""))
+         (f9 (chk (and (eq (at shadow-tr 0) 'ok)
+                       (s/contains shadow-out "(type t (i64 max (> max 0)))")
+                       (s/contains shadow-out "(i64 (> result 0))")
+                       (s/contains shadow-out "(max))"))
+                  (cat "refinement binder and implicit result shadow constants, got " shadow-out) f8)))
+    (reject-al-msg "refine_case_collision"
+                   (cat "pub fn Circle(x: i64) -> i64 { x }\n"
+                        "type T = (i64 as circle where circle < Circle(2));\n")
+                   "case-folding collision" f9)))
 
 ;; Test Section 5 core top-level forms: struct, enum, newtype, trait/impl, module/export/import, const, test.
 (def- test-toplevel-and-const ((td str) (fails i64)) -> i64 (!io !fs !exec !try)
