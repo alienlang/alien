@@ -182,12 +182,13 @@
        (b64/pem-secret-label? "PRIVATE KEY") (b64/pem-secret-label? "EC PRIVATE KEY")
        (not (b64/pem-secret-label? "PUBLIC KEY")) (not (b64/pem-secret-label? "CERTIFICATE")) (not (b64/pem-secret-label? ""))))
 
-;; True when the Base64url decoder for secrets and the check of 16-byte IDs agree with the general decoder on s.
+;; True when the Base64url decoder for secrets and the check of 16-byte IDs agree on s with the general decoders of
+;; base64 and crypto. The callers used the one of crypto before.
 (def- url-same? ((s str)) -> bool
   (let ((got (b64/base64url-nopad-decode-ct s)) (id (b64/base64url-id16-ct? s)))
     (match (b64/base64url-nopad-decode s)
-      ((res/Ok want) (and (not (null got)) (equal got want) (equal id (fx= (len want) 16))))
-      ((res/Err _) (and (null got) (not id))))))
+      ((res/Ok want) (and (not (null got)) (equal got want) (equal id (fx= (len want) 16)) (equal (cr/base64url-nopad-decode s) (res/Ok want))))
+      ((res/Err _) (and (null got) (not id) (res/err-p (cr/base64url-nopad-decode s)))))))
 
 ;; url-same? on s with each byte value i..255 at every position p.. of s.
 (def- url-byte-sweep ((i i64) (p i64) (s str)) -> bool
@@ -198,13 +199,13 @@
 (def- url-prefix-sweep ((n i64) (s str)) -> bool
   (or (fx> n (len s)) (and (url-same? (sub s 0 n)) (url-prefix-sweep (fx+ n 1) s))))
 
-;; The Base64url codec for secrets and the general one agree on n..hi pseudorandom bytes.
+;; The Base64url codec for secrets and the general ones of base64 and crypto agree on n..hi pseudorandom bytes.
 (def- url-size-sweep ((n i64) (hi i64)) -> bool
   (or (fx> n hi)
       (let* ((raw (make-bytes-loop 0 n (fx+ 5 (fx* n 77)) (strbuf-new (fx+ n 1)))) (e (b64/base64url-nopad-encode-ct raw)))
-        (and (equal e (b64/base64url-nopad-encode raw)) (url-same? e) (url-size-sweep (fx+ n 1) hi)))))
+        (and (equal e (b64/base64url-nopad-encode raw)) (equal e (cr/base64url-nopad-encode raw)) (url-same? e) (url-size-sweep (fx+ n 1) hi)))))
 
-;; The Base64url codec for secrets against the general one: every byte in every position of texts of 2 to 23 characters,
+;; The Base64url codec for secrets against the general ones: every byte in every position of texts of 2 to 23 characters,
 ;; every length up to 200 characters, and sizes around the buffer boundaries.
 (def- ct-url-tests () -> bool
   (let ((text (b64/base64url-nopad-encode (make-bytes-loop 0 150 9 (strbuf-new 150)))))
@@ -227,5 +228,5 @@
     ((not (byte-corruption-loop 0 "AAAAAAAAAAAAAAAAAAAAAAAA" "AAAAAAAA")) "FAIL: 256-byte fast-path w3 corruption")
     ((not (large-tests)) "FAIL: large 65 KiB round trip")
     ((not (ct-codec-tests)) "FAIL: constant-time codec differs from the table codec")
-    ((not (ct-url-tests)) "FAIL: constant-time Base64url codec differs from the table codec")
+    ((not (ct-url-tests)) "FAIL: Base64url codec for secrets differs from the general codecs")
     (t "ALL_TESTS_PASSED")))
