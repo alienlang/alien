@@ -1,8 +1,8 @@
 ;;; lib/os/boot_wl_v4_policy.aln -- Additive Boot Policy Companion for Joint AOSWL1 v2 + AOSN1POL v7 Validation.
 ;;;
 ;;; Pure (--caps none --strict-types), zero crypto imports. Wires os.net_wl_profiles_v2/os-wl-v4-joint-boot-validate
-;;; into the boot policy validation API while keeping lib/os/boot_policy.aln's strict 4-import closure
-;;; (result, os.sys, os.boot_codec, os.boot_policy_wire) untouched for T0/T1/Stage1/BPK modularity gates.
+;;; into the boot policy validation API while keeping lib/os/boot_policy.aln's strict 3-import closure
+;;; (result, os.boot_codec, os.boot_policy_wire) untouched for T0/T1/Stage1/BPK modularity gates.
 
 (module os.boot_wl_v4_policy
   (import result :as res)
@@ -24,17 +24,15 @@
       (wlp2/os-wl-v4-joint-boot-validate wl net tier aosh1 has-dom14 vp1)))
 
   ;; Decode and jointly validate raw AOSWL1 v2 and AOSN1POL v7 wire binaries at boot (fail-closed).
-  (def os-boot-validate-wl-v4-joint-wire ((wl-wire str) (net-wire str) (tier i64)
-                                          (aosh1 wlp1/Aosh1Summary) (has-dom14 bool)
-                                          (vp1 v4abi/Aosvp1Summary))
-      -> (res/Result (pair wlp2/WlPolicyV2 v7/NetPolicyV7) str)
-    (match (v7/os-net-policy-v7-decode net-wire)
-      ((res/Err e) (res/Err (cat "ERR_CORRUPT: AOSN1POL v7 wire decode failed: " e)))
-      ((res/Ok net)
-       (match (wlp2/os-wl-policy-v2-decode wl-wire)
-         ((res/Err e) (res/Err (cat "ERR_CORRUPT: AOSWL1 v2 wire decode failed: " e)))
-         ((res/Ok wl)
-          (match (os-boot-validate-wl-v4-joint wl net tier aosh1 has-dom14 vp1)
-            ((res/Err e) (res/Err e))
-            ((res/Ok _ok) (res/Ok (cons wl net)))))))))
-)
+  (def os-boot-validate-wl-v4-joint-wire ((wl-wire str) (net-wire str) (tier i64) (aosh1 wlp1/Aosh1Summary) (has-dom14 bool)
+                                          (vp1 v4abi/Aosvp1Summary)) -> (res/Result (pair wlp2/WlPolicyV2 v7/NetPolicyV7) str)
+    (let ((net (v7/os-net-policy-v7-decode net-wire)))
+      (if (res/err-p net) (wire-err "AOSN1POL v7" net)
+        (let ((wl (wlp2/os-wl-policy-v2-decode wl-wire)))
+          (if (res/err-p wl) (wire-err "AOSWL1 v2" wl)
+            (let ((r (os-boot-validate-wl-v4-joint (res/ok-val wl) (res/ok-val net) tier aosh1 has-dom14 vp1)))
+              (if (res/err-p r) (res/Err (res/err-err r)) (res/Ok (cons (res/ok-val wl) (res/ok-val net))))))))))
+
+  ;; The refusal for a wire of kind what whose decode r failed.
+  (def- wire-err ((what str) (r (res/Result any str))) -> (res/Result any str)
+    (res/Err (cat (cat "ERR_CORRUPT: " what) (cat " wire decode failed: " (res/err-err r))))))
