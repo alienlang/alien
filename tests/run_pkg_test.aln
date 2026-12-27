@@ -1919,7 +1919,15 @@
          (run-line-check repo-dir "zstd stream boundary and heap-cap matrix"
            (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib"
                  "tests/stdlib/codec/compression/run_zstd_stream_boundary.aln" alien tmp-dir)
-           nil "ZSTD_STREAM_BOUNDARY_MATRIX_OK")))
+           nil "ZSTD_STREAM_BOUNDARY_MATRIX_OK")
+         (run-line-check repo-dir "zstd malformed-frame matrix and reference oracle"
+           (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib"
+                 "tests/stdlib/codec/compression/run_zstd_malformed_matrix.aln" alien tmp-dir)
+           nil "ZSTD_MALFORMED_RUNNER_OK")
+         (run-a64-cases repo-dir alien tmp-dir "zstd_malformed" "tests/stdlib/codec/compression/zstd_malformed_matrix_test.aln"
+           (list "main") "ZSTD_MALFORMED_MATRIX_OK")
+         (run-pure-wasm32-compact repo-dir alien tmp-dir "zstd_malformed"
+           "tests/stdlib/codec/compression/zstd_malformed_matrix_test.aln")))
       ((equal kind "lz4") (run-named-checked-codec repo-dir alien tmp-dir "lz4_checked" done))
       (t done))))
 
