@@ -27,6 +27,37 @@
   (defmacro u64-fx (x mask)
     `(let ((m# (u64-and ,x ,mask))) (if (fixnump m#) m# 0)))
 
+  ;; PDF whitespace predicate for byte c in 0..255 (NUL=0, HT=9, LF=10, FF=12, CR=13, SP=32); avoids pdf_obj classes table.
+  (def- pdf-ws? ((c i64)) -> bool
+    (and (fx<= c 32) (not (fx= (fxand (fxshr 4294981121 c) 1) 0))))
+
+  ;; Branchless fixnum absolute value (inlined at -O2, shared at -O1/-Os).
+  (def- babs ((x i64)) -> i64 (let ((s (fxshr x 60))) (fx- (fxxor x s) s)))
+
+  ;; Branchless fixnum minimum of x and y (requires |x - y| < 2^60; inlined at -O2, shared at -O1/-Os).
+  (def- bmin ((x i64) (y i64)) -> i64 (let ((d (fx- x y))) (fx+ y (fxand d (fxshr d 60)))))
+
+  ;; Carry-free 4-byte packed u32 lane-wise addition mod 256 in a fixnum (inlined at -O2, shared at -O1/-Os).
+  (def- swar-add4 ((a i64) (b i64)) -> i64
+    (let ((lo (fx+ (fxand a 2139062143) (fxand b 2139062143))))
+      (fxxor lo (fxand (fxxor a b) 2155905152))))
+
+  ;; Carry-free 7-byte packed u56 lane-wise addition mod 256 in a 61-bit fixnum (zero u64 boxing at -O1/-Os).
+  (def- swar-add7 ((a i64) (b i64)) -> i64
+    (let ((lo (fx+ (fxand a 35887507618889599) (fxand b 35887507618889599))))
+      (fxxor lo (fxand (fxxor a b) 36170086419038336))))
+
+  ;; Branchless Paeth predictor of left a, up b and upper-left c (tie-broken min-of-3 via rank bits 8..9).
+  (def- paeth-pred ((a i64) (b i64) (c i64)) -> i64
+    (let* ((da (fx- b c)) (db (fx- a c))
+           (ka (fxor (fxshl (babs da) 10) a))
+           (kb (fxor (fxshl (babs db) 10) (fxor 256 b)))
+           (kc (fxor (fxshl (babs (fx+ da db)) 10) (fxor 512 c))))
+      (fxand (bmin (bmin ka kb) kc) 255)))
+
+  ;; Prefix check helper keeping cross-arch -O1/-Os code size compact across Flate error matching.
+  (def- pfx? ((s str) (p str)) -> bool (string-eq-at s 0 p))
+
   ;; Non-inlined string equality helper keeping cross-arch code size compact across filter name dispatch.
   (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
@@ -43,9 +74,6 @@
   ;; The smaller of an expected size n >= 0 and an already-clamped output budget cap in [0, 64 MiB].
   (def- cap-len ((n i64) (cap i64)) -> i64 (if (fx< n cap) n cap))
 
-  ;; Absolute value of a fixnum.
-  (def- fxabs ((x i64)) -> i64 (if (fx< x 0) (fx- x) x))
-
   ;; Maps abbreviated inline-image filter names to their full names; other names are returned unchanged.
   (def canonical-filter ((name str)) -> str
     (cond ((se? name "AHx") "ASCIIHexDecode") ((se? name "A85") "ASCII85Decode") ((se? name "LZW") "LZWDecode")
@@ -61,7 +89,7 @@
 
   ;; Length of s once trailing CR, LF, space and NUL bytes are dropped.
   (def- rstrip-len ((s str) (k i64)) -> i64
-    (if (and (fx> k 0) (let ((b (byte s (fx- k 1)))) (or (fx= b 10) (fx= b 13) (fx= b 32) (fx= b 0))))
+    (if (and (fx> k 0) (let ((b (byte s (fx- k 1)))) (and (fx<= b 32) (not (fx= (fxand (fxshr 4294976513 b) 1) 0)))))
       (rstrip-len s (fx- k 1)) k))
 
   ;; Most bytes a failed decode of n input bytes can have produced before its error, bounded by max-out.
@@ -70,7 +98,7 @@
 
   ;; True for zlib errors that come from the 2-byte header (the data is then retried as headerless DEFLATE).
   (def- header-err? ((m str)) -> bool
-    (or (string-eq-at m 0 "zlib: unsupported") (string-eq-at m 0 "zlib: header") (string-eq-at m 0 "zlib: invalid")))
+    (or (pfx? m "zlib: unsupported") (pfx? m "zlib: header") (pfx? m "zlib: invalid")))
 
   ;; Formats a failed inflate error result (mapping deflate limit errors to too-big, others to "pdf: " + em).
   (def- flate-err ((m str) (em str)) -> (r/Result str str)
@@ -92,11 +120,10 @@
         (match (z/zlib-decompress-limit raw cap)
           ((r/Ok o) (values (r/Ok o) (len o)))
           ((r/Err m)
-           (if (string-eq-at m 0 "deflate:")
+           (if (pfx? m "deflate:")
              (values (flate-err m m) (flate-w m (len raw) 1 cap))
              (let* ((n (len raw)) (k (rstrip-len raw n)) (t2 (if (fx= k n) raw (sub raw 0 k)))
-                    (p0 (if (or (header-err? m) (string-eq-at m 0 "zlib: truncated header")
-                                (string-eq-at m 0 "zlib: preset")) 0 1)))
+                    (p0 (if (or (header-err? m) (pfx? m "zlib: truncated header") (pfx? m "zlib: preset")) 0 1)))
                (flate-retry raw t2 m p0 cap))))))))
 
   ;; Tolerant fallbacks of flate-decode-cost after strict zlib fails: EOL-stripped zlib then raw DEFLATE.
@@ -137,38 +164,58 @@
   (def- predictor-parms-ok? ((cols i64) (colors i64) (bpc i64)) -> bool
     (and (fx>= cols 1) (fx<= cols 16777216) (fx>= colors 1) (fx<= colors 16) (fx>= bpc 1) (fx<= bpc 16)))
 
-  ;; Paeth predictor of left a, up b and upper-left c.
-  (def- paeth ((a i64) (b i64) (c i64)) -> i64
-    (let* ((p (fx- (fx+ a b) c)) (pa (fxabs (fx- p a))) (pb (fxabs (fx- p b))) (pc (fxabs (fx- p c))))
-      (cond ((and (fx<= pa pb) (fx<= pa pc)) a) ((fx<= pb pc) b) (t c))))
+  ;; Shared 4B fixnum SWAR kernel for PNG Sub (pi == di, bpp 1..4), PNG Avg (pi < di, bpp 2..4), and 8-bit TIFF + 1B tail.
+  ;; Caller guarantees pi >= 0 (pi=di for Sub) and rem >= 4.
+  (def- sa4 ((data str) (si i64) (out !u8-vec) (di i64) (pi i64) (rem i64) (step i64) (prev i64)) -> !u8-vec
+    (cond
+      ((fx>= rem 4)
+       (let* ((w (bytes-u32-at data si))
+              (adv (if (fx= step 1) 4 step))
+              (w4 (if (fx= step 1)
+                    (let* ((x1 (swar-add4 w (fxshl w 8)))
+                           (x2 (swar-add4 x1 (fxshl x1 16))))
+                      (swar-add4 x2 (fx* prev 16843009)))
+                    (swar-add4 w (if (fx= pi di) prev
+                                   (let ((up (u8-vec-u32-at out pi)))
+                                     (fx+ (fxand prev up) (fxand (fxshr (fxxor prev up) 1) 2139062143)))))))
+              (np (if (fx= step 1) (fxand (fxshr w4 24) 255) w4)))
+         (sa4 data (fx+ si adv) (u8-vec-set-u32 out di w4) (fx+ di adv) (fx+ pi adv) (fx- rem adv) step np)))
+      ((fx> rem 0)
+       (let* ((a (u8-vec-ref out (fx- di step)))
+              (pred (if (fx= pi di) a (fxshr (fx+ a (u8-vec-ref out pi)) 1)))
+              (v (fxand (fx+ (byte data si) pred) 255)))
+         (sa4 data (fx+ si 1) (u8-vec-set out di v) (fx+ di 1) (fx+ pi 1) (fx- rem 1) step v)))
+      (t out)))
 
-  ;; Single self-tail-recursive PNG predictor loop: carry-free 4B u32 SWAR for None/Up + zero-copy strbuf emit.
-  (def- png-loop ((data str) (n i64) (row i64) (rows i64) (rb i64) (bpp i64) (win !u8-vec) (sb !strbuf)
-                  (s1 i64) (cur i64) (ft i64) (i i64)) -> (r/Result str str)
+  ;; Single-buffer PNG predictor loop: 7B fixnum SWAR None/Up, delegates Sub/Avg (>= 4B) to sa4, branchless Paeth.
+  (def- png-loop ((data str) (n i64) (s0 i64) (out !u8-vec) (di i64) (rb i64) (bpp i64) (ft i64) (i i64)) -> !u8-vec
     (cond
       ((fx< i 0)
-       (if (fx>= row rows) (r/Ok (strbuf-to-str sb))
-         (let* ((s0 (fx* row (fx+ rb 1))) (ft0 (byte data s0)))
-           (if (fx> ft0 4) (r/Err "pdf: unsupported PNG predictor filter")
-             (png-loop data n row rows rb bpp win sb (fx+ s0 1) (if (fx= (fxand row 1) 0) 0 rb) ft0 0)))))
-      ((fx>= i rb) (png-loop data n (fx+ row 1) rows rb bpp win sb s1 cur ft -1))
-      (t (let ((si (fx+ s1 i)) (ci (fx+ cur i)) (pi (fx+ (fx- rb cur) i)))
-           (if (and (fx= (fxand ft 5) 0) (fx<= 4 (fx- rb i)) (fx<= si n) (fx<= 4 (fx- n si)))
-             (let* ((a (bytes-u32-at data si))
-                    (w4 (if (fx= ft 0) a
-                          (let* ((b (u8-vec-u32-at win pi))
-                                 (lo (fx+ (fxand a 2139062143) (fxand b 2139062143))))
-                            (fxxor lo (fxand (fxxor a b) 2155905152))))))
-               (png-loop data n row rows rb bpp (u8-vec-set-u32 win ci w4) (strbuf-push-u32! sb w4) s1 cur ft (fx+ i 4)))
+       (if (fx>= s0 n)
+         out
+         (let ((ft0 (byte data s0)) (s1 (fx+ s0 1)))
+           (if (fx> ft0 4)
+             (u8-vec-make 0 0)
+             (let ((f1 (if (fx= di 0) (case ft0 ((2) 0) ((4) 1) (else ft0)) ft0)))
+               (if (and (fx>= rb 4) (fx<= (fx+ s1 rb) n) (fx<= bpp 4)
+                        (or (fx= f1 1) (and (fx= f1 3) (fx> di 0) (fx>= bpp 2))))
+                 (png-loop data n (fx+ s1 rb) (sa4 data s1 out di (if (fx= f1 1) di (fx- di rb)) rb bpp 0)
+                           (fx+ di rb) rb bpp 0 -1)
+                 (png-loop data n s1 out di rb bpp f1 0)))))))
+      ((fx>= i rb) (png-loop data n (fx+ s0 rb) out (fx+ di rb) rb bpp 0 -1))
+      (t (let ((si (fx+ s0 i)) (ci (fx+ di i)))
+           (if (and (fx= (fxand ft 5) 0) (fx<= 7 (fx- rb i)) (fx<= (fx+ si 7) n))
+             (let* ((a (bytes-u56-at data si))
+                    (w7 (if (fx= ft 0) a (swar-add7 a (u8-vec-u56-at out (fx- ci rb))))))
+               (png-loop data n s0 (u8-vec-set-u56 out ci w7) di rb bpp ft (fx+ i 7)))
              (let* ((raw (if (fx< si n) (byte data si) 0))
-                    (left (if (fx>= i bpp) (u8-vec-ref win (fx- ci bpp)) 0))
-                    (up (u8-vec-ref win pi))
-                    (v (fxand (fx+ raw (case ft
-                                         ((1) left) ((2) up) ((3) (fxshr (fx+ left up) 1))
-                                         ((4) (paeth left up (if (fx>= i bpp) (u8-vec-ref win (fx- pi bpp)) 0)))
-                                         (else 0)))
-                              255)))
-               (png-loop data n row rows rb bpp (u8-vec-set win ci v) (strbuf-push-byte! sb v) s1 cur ft (fx+ i 1))))))))
+                    (a (if (fx>= i bpp) (u8-vec-ref out (fx- ci bpp)) 0))
+                    (b (if (fx> di 0) (u8-vec-ref out (fx- ci rb)) 0))
+                    (pred (case ft
+                            ((1) a) ((2) b) ((3) (fxshr (fx+ a b) 1))
+                            ((4) (paeth-pred a b (if (and (fx> di 0) (fx>= i bpp)) (u8-vec-ref out (fx- (fx- ci rb) bpp)) 0)))
+                            (else 0))))
+               (png-loop data n s0 (u8-vec-set out ci (fxand (fx+ raw pred) 255)) di rb bpp ft (fx+ i 1))))))))
 
   ;; Reverses PNG prediction (None, Sub, Up, Average, Paeth); short final rows are zero-padded as pypdf does.
   (def png-unpredict ((data str) (cols i64) (colors i64) (bpc i64) (max-out i64)) -> (r/Result str str)
@@ -184,9 +231,22 @@
                ((fx= n 0) (r/Ok ""))
                ((fx> rb1 n) (r/Err "pdf: predictor row longer than the data"))
                ((fx> tot cap) (err-big))
-               (t (png-loop data n 0 rows rb bpp (u8-vec-make (fxshl rb 1) 0) (strbuf-new tot) 0 0 0 -1))))))))
+               ((fx> (byte data 0) 4) (r/Err "pdf: unsupported PNG predictor filter"))
+               (t (let (((res !u8-vec) (png-loop data n 0 (u8-vec-make (fx+ tot 1) 0) 0 rb bpp 0 -1)))
+                    (if (fx= (u8-vec-len res) 0)
+                      (r/Err "pdf: unsupported PNG predictor filter")
+                      (r/Ok (bytes-from-tvec res 0 tot)))))))))))
 
-  ;; Zero-idiv 8-bit TIFF predictor 2 loop (tracks column col to avoid fxmod on every byte).
+  ;; 8-bit TIFF predictor 2 SWAR row driver for colors in 1..4 and rb >= 4 (falls back to tiff8-loop on <4B final row).
+  (def- tiff8-swar! ((data str) (v !u8-vec) (r0 i64) (n i64) (rb i64) (bpp i64)) -> !u8-vec
+    (cond
+      ((fx>= r0 n) v)
+      ((fx<= (fx+ r0 4) n)
+       (let* ((left (fx- n r0)) (rlen (if (fx< left rb) left rb)))
+         (tiff8-swar! data (sa4 data r0 v r0 r0 rlen bpp 0) (fx+ r0 rb) n rb bpp)))
+      (t (tiff8-loop v r0 0 n rb bpp))))
+
+  ;; In-place 8-bit TIFF predictor 2 scalar loop (exact BASE 6-param loop for colors > 4 or rows < 4B).
   (def- tiff8-loop ((v !u8-vec) (i i64) (col i64) (n i64) (rb i64) (bpp i64)) -> !u8-vec
     (if (fx>= i n)
       v
@@ -194,20 +254,50 @@
              ((v1 !u8-vec) (if (fx>= col bpp) (u8-vec-set v i (fxand (fx+ (u8-vec-ref v i) (u8-vec-ref v (fx- i bpp))) 255)) v)))
         (tiff8-loop v1 (fx+ i 1) c1 n rb bpp))))
 
-  ;; Zero-idiv 16-bit big-endian TIFF predictor 2 loop (sample-width addition mod 2^16 with carry across bytes).
-  (def- tiff16-loop ((v !u8-vec) (i i64) (col i64) (n i64) (rb i64) (bpp i64)) -> !u8-vec
-    (if (fx>= (fx+ i 1) n)
-      v
-      (let* ((nc (fx+ col 2)) (next-col (if (fx>= nc rb) 0 nc)))
-        (if (fx>= col bpp)
-          (let* ((p (fx- i bpp))
-                 (cur (fxor (fxshl (u8-vec-ref v i) 8) (u8-vec-ref v (fx+ i 1))))
-                 (prv (fxor (fxshl (u8-vec-ref v p) 8) (u8-vec-ref v (fx+ p 1))))
-                 (s (fxand (fx+ cur prv) 65535)))
-            (tiff16-loop (u8-vec-set (u8-vec-set v i (fxshr s 8)) (fx+ i 1) (fxand s 255)) (fx+ i 2) next-col n rb bpp))
-          (tiff16-loop v (fx+ i 2) next-col n rb bpp)))))
+  ;; Byte-swaps a 16-bit integer (LE u16 <-> BE u16).
+  (def- bswap16 ((x i64)) -> i64 (fxor (fxshl (fxand x 255) 8) (fxshr x 8)))
 
-  ;; Sub-byte (1, 2, or 4 bpc) TIFF predictor 2 loop over rows and packed MSB-first component samples.
+  ;; In-place 16-bit big-endian TIFF predictor 2 inner loop for colors=1 (single u16 load/store + register acc).
+  (def- t16-c1 ((v !u8-vec) (i i64) (end2 i64) (acc i64)) -> !u8-vec
+    (if (fx>= i end2)
+      v
+      (let ((s (fxand (fx+ (bswap16 (u8-vec-u16-at v i)) acc) 65535)))
+        (t16-c1 (u8-vec-set-u16 v i (bswap16 s)) (fx+ i 2) end2 s))))
+
+  ;; In-place 16-bit big-endian TIFF predictor 2 row loop (single u16 loads/stores; colors=1 uses register acc).
+  (def- t16 ((v !u8-vec) (i i64) (end2 i64) (n i64) (rb i64) (bpp i64)) -> !u8-vec
+    (cond
+      ((fx>= i end2)
+       (let ((nr (fx+ (fx+ end2 1) (if (fx= bpp 2) 0 bpp))))
+         (if (fx>= (fx+ nr 1) n)
+           v
+           (let* ((r0 (fx+ end2 1)) (re0 (fx+ r0 rb)) (ne (fx- (if (fx< re0 n) re0 n) 1)))
+             (if (fx= bpp 2)
+               (t16 (t16-c1 v r0 ne 0) ne ne n rb 2)
+               (t16 v (fx+ r0 bpp) ne n rb bpp))))))
+      (t (let ((s (fxand (fx+ (bswap16 (u8-vec-u16-at v i)) (bswap16 (u8-vec-u16-at v (fx- i bpp)))) 65535)))
+           (t16 (u8-vec-set-u16 v i (bswap16 s)) (fx+ i 2) end2 n rb bpp)))))
+
+  ;; Byte-aligned in-place 1-bit (8 px/byte prefix-XOR) and 4-bit (2 nibbles/byte) 1-color TIFF predictor 2 loop.
+  (def- t14 ((v !u8-vec) (i i64) (col i64) (n i64) (rb i64) (bpc i64) (prev i64)) -> !u8-vec
+    (if (fx>= i n)
+      v
+      (let* ((b (u8-vec-ref v i))
+             (c1 (fx+ col 1))
+             (nc (if (fx>= c1 rb) 0 c1))
+             (ob (if (fx= bpc 1)
+                   (let* ((x1 (fxxor b (fxshr b 1))) (x2 (fxxor x1 (fxshr x1 2))))
+                     (fxand (fxxor (fxxor x2 (fxshr x2 4)) prev) 255))
+                   (let ((hi (fxand (fx+ (fxshr b 4) prev) 15)))
+                     (fxor (fxshl hi 4) (fxand (fx+ b hi) 15)))))
+             (np
+               (cond
+                 ((fx= nc 0) 0)
+                 ((fx= bpc 1) (fx- 0 (fxand ob 1)))
+                 (t (fxand ob 15)))))
+        (t14 (u8-vec-set v i ob) (fx+ i 1) nc n rb bpc np))))
+
+  ;; Sub-byte (1, 2, or 4 bpc) TIFF predictor 2 loop for multi-color, 2-bpc, or non-byte-aligned streams.
   (def- tiff-sub-loop ((v !u8-vec) (r0 i64) (rb i64) (n i64) (ns i64) (colors i64)
                        (bpc i64) (sh0 i64) (mask i64) (k i64)) -> !u8-vec
     (if (fx>= r0 n)
@@ -223,28 +313,25 @@
                  (b1 (fxor (fxand (u8-vec-ref v bi) (fxxor (fxshl mask sh) 255)) (fxshl s sh))))
             (tiff-sub-loop (u8-vec-set v bi b1) r0 rb n ns colors bpc sh0 mask (fx+ k 1)))))))
 
-  ;; Copies u8-vec v[i..n) into sb in forward order (shared by LZW emission and > 64 MiB TIFF fallback).
-  (def- u8-vec-push! ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i n) sb (u8-vec-push! v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
-
-  ;; Converts u8-vec v[0..n) to str via bytes-from-tvec up to 64 MiB, falling back to strbuf copy above 64 MiB.
-  (def- u8-vec->bytes ((v !u8-vec) (n i64)) -> str
-    (if (fx<= n 67108864) (bytes-from-tvec v 0 n) (strbuf-to-str (u8-vec-push! v 0 n (strbuf-new n)))))
-
   ;; Reverses TIFF predictor 2 per ISO 32000-1 7.4.4.4 (exact component-width addition for 1, 2, 4, 8 and 16 bpc).
   (def tiff-unpredict ((data str) (cols i64) (colors i64) (bpc i64)) -> str
     (let* ((ok (predictor-parms-ok? cols colors bpc))
-           (rb (if ok (fxshr (fx+ (fx* (fx* cols colors) bpc) 7) 3) 0))
+           (ns (if ok (fx* cols colors) 0))
+           (nbits (fx* ns bpc))
+           (rb (fxshr (fx+ nbits 7) 3))
            (n (len data)))
       (if (or (not ok) (fx< rb 1) (fx= n 0) (not (fx= (fxand bpc (fx- bpc 1)) 0)))
         data
-        (let (((v0 !u8-vec) (u8-vec-copy-str (u8-vec-make n 0) 0 data)))
-          (u8-vec->bytes
+        (let (((v0 !u8-vec) (u8-vec-copy-str (u8-vec-make (fx+ n 1) 0) 0 data)))
+          (bytes-from-tvec
             (cond
+              ((and (fx= bpc 8) (fx<= colors 4) (fx>= rb 4)) (tiff8-swar! data v0 0 n rb colors))
               ((fx= bpc 8) (tiff8-loop v0 0 0 n rb colors))
-              ((fx= bpc 16) (tiff16-loop v0 0 0 n rb (fxshl colors 1)))
-              (t (tiff-sub-loop v0 0 rb n (fx* cols colors) colors bpc (fx- 8 bpc) (fx- (fxshl 1 bpc) 1) colors)))
-            n)))))
+              ((fx= bpc 16) (t16 v0 0 -1 n rb (fxshl colors 1)))
+              ((and (fx= colors 1) (or (fx= bpc 1) (fx= bpc 4)) (fx= (fxand nbits 7) 0))
+               (t14 v0 0 0 n rb bpc 0))
+              (t (tiff-sub-loop v0 0 rb n ns colors bpc (fx- 8 bpc) (fx- (fxshl 1 bpc) 1) colors)))
+            0 n)))))
 
   ;; ASCIIHex, ASCII85, RunLength
 
@@ -286,10 +373,10 @@
       (if (fx< cap 0) (err-big)
         (ahx-loop s 0 (len s) -1 (strbuf-new (cap-len (fx+ (fxshr (len s) 1) 1) cap)) cap))))
 
-  ;; Single-pass ASCIIHexEncode loop: carry-free 4B->8B u64 SWAR stores plus 1B->2B u16 tail and trailing '>'.
+  ;; Unrolled 4-byte -> 8-byte SWAR uppercase hex encoder loop (single u64 load + u64 store per 4 input bytes).
   (def- ahx-enc-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (cond
-      ((fx<= 4 (fx- n i))
+      ((fx<= (fx+ i 4) n)
        (let* ((x (u64 (bytes-u32-at s i)))
               (t1 (u64-or (u64-shl (u64-and x (u64 4294901760)) 16) (u64-and x (u64 65535))))
               (t2 (u64-or (u64-shl (u64-and t1 (u64 280375465148160)) 8) (u64-and t1 (u64 1095216660735))))
@@ -309,61 +396,73 @@
     (let ((n (len s)))
       (ahx-enc-loop s 0 n (strbuf-new (fx+ (fxshl n 1) 1)))))
 
-  ;; Emits the first k bytes (big-endian, k in 1..4) of a 32-bit group into sb.
-  (def- a85-emit ((sb !strbuf) (v i64) (k i64)) -> !strbuf
-    (if (fx= k 4)
-      (strbuf-push-u32! sb (u64-fx (u64-shr (u64-bswap (u64 v)) 32) 4294967295))
-      (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 24) 255)))
-             ((s2 !strbuf) (if (fx> k 1) (strbuf-push-byte! s1 (fxand (fxshr v 16) 255)) s1)))
-        (if (fx> k 2) (strbuf-push-byte! s2 (fxand (fxshr v 8) 255)) s2))))
+  ;; Emits the first k bytes (big-endian, k in 1..3) of a partial 32-bit ASCII85 group (1 push site for compact -O1/-Os).
+  (def- a85-emit-tail ((sb !strbuf) (v i64) (k i64)) -> !strbuf
+    (if (fx<= k 0) sb (a85-emit-tail (strbuf-push-byte! sb (fxand (fxshr v 24) 255)) (fxshl v 8) (fx- k 1))))
 
   ;; Pads a partial group of k digits with 'u' (84) and returns its 32-bit value.
   (def- a85-pad ((acc i64) (k i64)) -> i64 (if (fx>= k 5) acc (a85-pad (fx+ (fx* acc 85) 84) (fx+ k 1))))
 
-  ;; Carry-free 5-byte SWAR ASCII85 decoder at s[i..i+8): returns 32-bit value (0..2^32-1) if valid, else -1.
-  (def- a85-swar5 ((s str) (i i64)) -> i64
+  ;; Carry-free 5-byte parallel fixnum SWAR ASCII85 group decoder at s[i..i+8): returns LE u32 (>=0) or -1 (zero u64* box at -Os).
+  (def- a85-swar5-le ((s str) (i i64)) -> i64
     (let* ((w (bytes-u64-at s i))
            (lo7 (u64-and w (swar8-u64 127))))
       (if (u64= (u64-and (u64-or w (u64-or (u64-not (u64+ lo7 (swar8-u64 95))) (u64+ lo7 (swar8-u64 10))))
                          (u64 551911719040))
                 0)
         (let* ((d (u64-fx (u64- w (u64 142289740065)) 1099511627775))
-               (v1 (fx+ (fx* (fxand d 255) 85) (fxand (fxshr d 8) 255)))
-               (v2 (fx+ (fx* v1 85) (fxand (fxshr d 16) 255)))
-               (v3 (fx+ (fx* v2 85) (fxand (fxshr d 24) 255)))
-               (v (fx+ (fx* v3 85) (fxshr d 32))))
-          (if (fx> v 4294967295) -1 v))
+               (lo (fxand d 16711935))
+               (hi (fxand (fxshr d 8) 16711935))
+               (p (fx+ (fx* lo 85) hi))
+               (v (fx+ (fx+ (fx* (fxand p 65535) 614125) (fx* (fxshr p 16) 85)) (fxshr d 32))))
+          (if (fx> v 4294967295) -1 (u64-fx (u64-shr (u64-bswap (u64 v)) 32) 4294967295)))
         -1)))
 
-  ;; Strictly self-tail-recursive ASCII85Decode loop: carry-free 5-byte SWAR fast path + 1-store 'z' + scalar tail.
+  ;; Low-pressure 4-param 5B->4B SWAR fast loop for multi-group clean runs (>=2 groups; zero wasted SWAR on alt-'z').
+  (def- a85-fast ((s str) (i i64) (lim i64) (sb !strbuf)) -> !strbuf
+    (if (fx> i lim)
+      sb
+      (let ((le (a85-swar5-le s i)))
+        (if (fx< le 0) sb (a85-fast s (fx+ i 5) lim (strbuf-push-u32! sb le))))))
+
+  ;; Strictly self-tail-recursive ASCII85Decode loop: inline 5B SWAR for single/alt-'z' groups, a85-fast for multi-group runs.
   (def- a85-loop ((s str) (i i64) (n i64) (acc i64) (k i64) (sb !strbuf) (max-out i64)) -> (r/Result str str)
-    (let* ((room (fx- max-out (strbuf-len sb)))
-           (sv (if (and (fx= k 0) (fx<= 8 (fx- n i)) (fx<= 4 room)) (a85-swar5 s i) -1)))
-      (if (fx>= sv 0)
-        (a85-loop s (fx+ i 5) n 0 0 (a85-emit sb sv 4) max-out)
-        (let ((c (if (fx< i n) (byte s i) 126)))
-          (cond
-            ((and (fx= c 126) (fx< i n) (not (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 62))))
-             (r/Err "pdf: invalid ASCII85Decode end marker"))
-            ((fx= c 126)
-             (cond ((fx= k 0) (r/Ok (strbuf-to-str sb)))
-                   ((fx= k 1) (r/Err "pdf: invalid ASCII85Decode final group"))
-                   ((fx> (fx- k 1) room) (err-big))
-                   (t (let ((v (a85-pad acc k)))
-                        (if (fx> v 4294967295) (r/Err "pdf: invalid ASCII85Decode group")
-                          (r/Ok (strbuf-to-str (a85-emit sb v (fx- k 1)))))))))
-            ((po/ws? c) (a85-loop s (fx+ i 1) n acc k sb max-out))
-            ((or (and (fx= c 122) (fx= k 0)) (and (fx= k 4) (fx>= c 33) (fx<= c 117)))
-             (let ((v (if (fx= k 0) 0 (fx+ (fx* acc 85) (fx- c 33)))))
-               (cond ((fx> v 4294967295) (r/Err "pdf: invalid ASCII85Decode group"))
-                     ((fx> 4 room) (err-big))
-                     (t (a85-loop s (fx+ i 1) n 0 0 (a85-emit sb v 4) max-out)))))
-            ((or (fx< c 33) (fx> c 117)) (r/Err "pdf: invalid ASCII85Decode byte"))
-            (t (a85-loop s (fx+ i 1) n (fx+ (fx* acc 85) (fx- c 33)) (fx+ k 1) sb max-out)))))))
+    (let* ((slen (strbuf-len sb)) (room (fx- max-out slen))
+           (c (if (fx< i n) (byte s i) 126)))
+      (cond
+        ((and (fx= c 126) (fx< i n) (not (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 62))))
+         (r/Err "pdf: invalid ASCII85Decode end marker"))
+        ((fx= c 126)
+         (cond ((fx= k 1) (r/Err "pdf: invalid ASCII85Decode final group"))
+               ((fx> (fx- k 1) room) (err-big))
+               (t (let ((v (if (fx= k 0) 0 (a85-pad acc k))))
+                    (if (fx> v 4294967295) (r/Err "pdf: invalid ASCII85Decode group")
+                      (r/Ok (strbuf-to-str (if (fx= k 0) sb (a85-emit-tail sb v (fx- k 1))))))))))
+        ((pdf-ws? c) (a85-loop s (fx+ i 1) n acc k sb max-out))
+        ((or (and (fx= c 122) (fx= k 0)) (and (fx= k 4) (fx>= c 33) (fx<= c 117)))
+         (let ((v (if (fx= k 0) 0 (fx+ (fx* acc 85) (fx- c 33)))))
+           (cond ((fx> v 4294967295) (r/Err "pdf: invalid ASCII85Decode group"))
+                 ((fx> 4 room) (err-big))
+                 (t (a85-loop s (fx+ i 1) n 0 0
+                              (strbuf-push-u32! sb (u64-fx (u64-shr (u64-bswap (u64 v)) 32) 4294967295))
+                              max-out)))))
+        ((or (fx< c 33) (fx> c 117)) (r/Err "pdf: invalid ASCII85Decode byte"))
+        ((and (fx= k 0) (fx<= (fx+ i 8) n) (fx<= 4 room))
+         (let ((le (a85-swar5-le s i)))
+           (if (fx< le 0)
+             (a85-loop s (fx+ i 1) n (fx- c 33) 1 sb max-out)
+             (let (((s1 !strbuf) (strbuf-push-u32! sb le)))
+               (if (and (fx<= (fx+ i 13) n) (fx<= 8 room) (let ((c5 (byte s (fx+ i 5)))) (and (fx>= c5 33) (fx<= c5 117))))
+                 (let* ((lim-in (fx+ i (fx- (fx* (fxshr room 2) 5) 5))) (lim-n (fx- n 8))
+                        ((sb1 !strbuf) (a85-fast s (fx+ i 5) (if (fx< lim-in lim-n) lim-in lim-n) s1))
+                        (ng (fxshr (fx- (strbuf-len sb1) slen) 2)))
+                   (a85-loop s (fx+ i (fx* ng 5)) n 0 0 sb1 max-out))
+                 (a85-loop s (fx+ i 5) n 0 0 s1 max-out))))))
+        (t (a85-loop s (fx+ i 1) n (fx+ (fx* acc 85) (fx- c 33)) (fx+ k 1) sb max-out)))))
 
   ;; Skips PDF whitespace bytes without treating '%' (ASCII85 digit 4) as a PDF comment.
   (def- skip-plain-ws ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (po/ws? (byte s i))) (skip-plain-ws s (fx+ i 1) n) i))
+    (if (and (fx< i n) (pdf-ws? (byte s i))) (skip-plain-ws s (fx+ i 1) n) i))
 
   ;; Decodes ASCII85Decode data (optional "<~" prefix and "~>" end marker; missing end marker ends at EOF).
   (def ascii85-decode ((s str) (max-out i64)) -> (r/Result str str)
@@ -372,7 +471,7 @@
         (let* ((n (len s)) (p (skip-plain-ws s 0 n)) (start (if (string-eq-at s p "<~") (fx+ p 2) p)))
           (a85-loop s start n 0 0 (strbuf-new (cap-len (fx+ n 4) cap)) cap)))))
 
-  ;; Zero-idiv ASCII85 encoder loop: exact reciprocal mul by 85, direct zero-copy strbuf emission, 'z' for 0.
+  ;; Encodes bytes in 4-byte groups using 0-idiv reciprocal multiplication (3233857729>>38, 12632257>>30).
   (def- a85-enc ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (let ((left (fx- n i)))
       (if (fx<= left 0)
@@ -431,62 +530,65 @@
 
   ;; LZW (ISO 32000-1 7.4.4)
 
-  ;; Code width for the next code given the table size and the EarlyChange flag.
-  (def- lzw-width ((size i64) (early i64)) -> i64
-    (let ((t1 (fx+ size early)))
-      (cond ((fx< t1 512) 9) ((fx< t1 1024) 10) ((fx< t1 2048) 11) (t 12))))
+  ;; Emits k (2 or 3) packed little-endian literal bytes from w into sb (compact -Os, avoids slow short backref on Wasm32).
+  (def- lzw-push-lit! ((sb !strbuf) (w i64) (k i64)) -> !strbuf
+    (if (fx<= k 0) sb (lzw-push-lit! (strbuf-push-byte! sb (fxand w 255)) (fxshr w 8) (fx- k 1))))
 
-  ;; Reads a big-endian code of w bits at bit position bp, or -1 past EOF.
-  (def- lzw-code ((s str) (bp i64) (w i64)) -> i64
-    (let ((n (len s)) (bi (fxshr bp 3)))
-      (if (fx> (fx+ bp w) (fxshl n 3)) -1
-        (let* ((b0 (byte s bi))
-               (b1 (if (fx< (fx+ bi 1) n) (byte s (fx+ bi 1)) 0))
-               (b2 (if (fx< (fx+ bi 2) n) (byte s (fx+ bi 2)) 0))
-               (word (fxor (fxshl b0 16) (fxor (fxshl b1 8) b2))))
-          (fxand (fxshr word (fx- 24 (fx+ (fxand bp 7) w))) (fx- (fxshl 1 w) 1))))))
-
-  ;; First byte of an LZW code: the byte itself below 256, or the cached first byte in tab[2*code].
-  (def- lzw-first ((tab &i32-vec) (c i64)) -> i64
-    (if (fx< c 256) c (fxand (fxshr (i32-vec-ref tab (fxshl c 1)) 8) 255)))
-
-  ;; Byte length of an LZW code: 1 below 256, or the cached length in tab[2*code + 1].
-  (def- lzw-clen ((tab &i32-vec) (c i64)) -> i64
-    (if (fx< c 256) 1 (i32-vec-ref tab (fx+ (fxshl c 1) 1))))
-
-  ;; Walks prefix links from code backwards into rev[0..cur-len) in O(cur-len) time.
-  (def- lzw-fill-rev ((tab &i32-vec) (c i64) (pos i64) (rev !u8-vec)) -> !u8-vec
-    (if (fx< c 256)
-      (u8-vec-set rev pos c)
-      (let ((word (i32-vec-ref tab (fxshl c 1))))
-        (lzw-fill-rev tab (fxshr word 16) (fx- pos 1) (u8-vec-set rev pos (fxand word 255))))))
-
-  ;; LZW decode loop using flat 32 KiB i32-vec tab and 4 KiB scratch rev buffer.
-  (def- lzw-loop ((s str) (bp i64) (tab !i32-vec) (rev !u8-vec) (size i64) (prev i64) (early i64)
+  ;; LZW decode loop: cached width in se=(w<<14)|(size<<1)|early, fast literal/2B-3B emit, O(1) backref >=4B.
+  ;; prev-lf = (prev-u16 << 20) | (prev-len << 8) | prev-first (0 when none).
+  (def- lzw-loop ((s str) (bi i64) (bbuf i64) (nb i64) (tab !i32-vec) (se i64) (prev-lf i64)
                   (sb !strbuf) (max-out i64)) -> (r/Result str str)
-    (let* ((w (lzw-width size early)) (code (lzw-code s bp w)))
-      (cond
-        ((or (fx< code 0) (fx= code 257)) (r/Ok (strbuf-to-str sb)))
-        ((fx= code 256) (lzw-loop s (fx+ bp w) tab rev 258 -1 early sb max-out))
-        ((or (fx> code size) (and (fx= code size) (fx< prev 0))) (r/Err "pdf: invalid LZW code"))
-        (t
-         (let* ((kw? (fx= code size))
-                (cur-first (if kw? (lzw-first tab prev) (lzw-first tab code)))
-                (cur-len (if kw? (fx+ (lzw-clen tab prev) 1) (lzw-clen tab code))))
-           (if (fx> (fx+ (strbuf-len sb) cur-len) max-out)
-             (err-big)
-             (let* ((ins? (and (fx>= prev 0) (fx< size 4096)))
-                    (pf (if ins? (lzw-first tab prev) 0))
-                    (pl (if ins? (lzw-clen tab prev) 0))
-                    (slot (fxshl size 1))
-                    (word (fxor (fxshl prev 16) (fxor (fxshl pf 8) cur-first)))
-                    ((tab1 !i32-vec) (if ins? (i32-vec-set (i32-vec-set tab slot word) (fx+ slot 1) (fx+ pl 1)) tab))
-                    (next-size (if ins? (fx+ size 1) size)))
-               (if (fx< code 256)
-                 (lzw-loop s (fx+ bp w) tab1 rev next-size code early (strbuf-push-byte! sb code) max-out)
-                 (let* (((rev1 !u8-vec) (lzw-fill-rev tab1 code (fx- cur-len 1) rev))
-                        ((sb1 !strbuf) (u8-vec-push! rev1 0 cur-len sb)))
-                   (lzw-loop s (fx+ bp w) tab1 rev1 next-size code early sb1 max-out))))))))))
+    (let ((n (len s)) (w (fxshr se 14)))
+      (if (fx< nb w)
+        (if (fx< bi n)
+          (let ((rem (fxand bbuf (fx- (fxshl 1 nb) 1))))
+            (if (fx<= (fx+ bi 4) n)
+              (lzw-loop s (fx+ bi 4) (fxor (fxshl rem 32) (bytes-u32be-at s bi)) (fx+ nb 32) tab se prev-lf sb max-out)
+              (lzw-loop s (fx+ bi 1) (fxor (fxshl rem 8) (byte s bi)) (fx+ nb 8) tab se prev-lf sb max-out)))
+          (r/Ok (strbuf-to-str sb)))
+        (let* ((nb1 (fx- nb w))
+               (code (fxand (fxshr bbuf nb1) (fx- (fxshl 1 w) 1)))
+               (size (fxand (fxshr se 1) 8191)))
+          (cond
+            ((or (fx< code 256) (and (fx>= code 258) (fx<= code size) (or (fx< code size) (fx> prev-lf 0))))
+             (let* ((olen (strbuf-len sb)) (plf (fxand prev-lf 1048575))
+                    (clf (cond ((fx< code 256) (fxor 256 code))
+                               ((fx= code size) (fx+ plf 256))
+                               (t (i32-vec-ref tab (fx+ (fxshl code 1) 1)))))
+                    (cur-len (fxshr clf 8)))
+               (if (fx<= (fx+ olen cur-len) max-out)
+                 (let* ((se1 (if (and (fx> prev-lf 0) (fx< size 4096))
+                               (let ((t1 (fx+ (fx+ size 1) (fxand se 1))))
+                                 (if (and (fx>= t1 512) (fx<= t1 2048) (fx= (fxand t1 (fx- t1 1)) 0))
+                                   (fx+ se 16386)
+                                   (fx+ se 2)))
+                               se))
+                        ((tab1 !i32-vec)
+                         (if (fx> se1 se)
+                           (let* ((slot (fxshl size 1)) (pl (fxshr plf 8)) (cf (fxand clf 255))
+                                  (v0 (cond ((fx= pl 1) (fxor (fxand plf 255) (fxshl cf 8)))
+                                            ((fx= pl 2) (fxor (fxshr prev-lf 20) (fxshl cf 16)))
+                                            (t (fx- olen pl)))))
+                             (i32-vec-set (i32-vec-set tab slot v0) (fx+ slot 1) (fx+ plf 256)))
+                           tab)))
+                   (if (fx< code 256)
+                     (lzw-loop s bi bbuf nb1 tab1 se1 clf (strbuf-push-byte! sb code) max-out)
+                     (let* ((pl (fxshr plf 8)) (pf (fxand plf 255))
+                            (ent0 (if (fx= code size)
+                                    (cond ((fx= pl 1) (fxor pf (fxshl pf 8)))
+                                          ((fx= pl 2) (fxor (fxshr prev-lf 20) (fxshl pf 16)))
+                                          (t 0))
+                                    (i32-vec-ref tab1 (fxshl code 1))))
+                            ((sb1 !strbuf)
+                             (if (fx<= cur-len 3)
+                               (lzw-push-lit! sb ent0 cur-len)
+                               (strbuf-push-backref! sb (if (fx= code size) pl (fx- olen ent0)) cur-len)))
+                            (nplf (if (fx= cur-len 2) (fxor (fxshl ent0 20) clf) clf)))
+                       (lzw-loop s bi bbuf nb1 tab1 se1 nplf sb1 max-out))))
+                 (err-big))))
+            ((fx= code 256) (lzw-loop s bi bbuf nb1 tab (fxor 147972 (fxand se 1)) 0 sb max-out))
+            ((fx= code 257) (r/Ok (strbuf-to-str sb)))
+            (t (r/Err "pdf: invalid LZW code")))))))
 
   ;; Decodes LZWDecode data within max-out bytes; early is the /EarlyChange flag (strictly 0 or 1 per ISO 32000-1).
   (def lzw-decode ((s str) (early i64) (max-out i64)) -> (r/Result str str)
@@ -494,7 +596,7 @@
       (cond
         ((fx< cap 0) (err-big))
         ((not (or (fx= early 0) (fx= early 1))) (r/Err "pdf: invalid LZW EarlyChange"))
-        (t (lzw-loop s 0 (i32-vec-make 8192 0) (u8-vec-make 4096 0) 258 -1 early
+        (t (lzw-loop s 0 0 0 (i32-vec-make 8192 0) (fxor 147972 early) 0
                      (strbuf-new (cap-len (fx+ (fxshl (len s) 1) 16) cap)) cap)))))
 
   ;; Filter chains

@@ -417,6 +417,30 @@
     (t (let ((c (car (car codes))) (w (cdr (car codes))))
          (lzw-pack (cdr codes) (fxor (fxshl acc w) c) (fx+ nb w) sb)))))
 
+;; 32-bit FNV-1a byte digest used to pin exact LZW decoded outputs.
+(def- fnv1a-32 ((s str) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h (fnv1a-32 s (fx+ i 1) n (fxand (fx* (fxxor h (byte s i)) 16777619) 4294967295))))
+
+;; Builds a synthetic valid LZW stream that fills slots 258..4095 via 3,840 alternating A/B literals, then reads slot 4095.
+(def- mk-lzw-slot4095 ((i i64) (early i64) (size i64) (acc i64) (nb i64) (sb !strbuf)) -> str
+  (cond
+    ((fx>= nb 8)
+     (let ((sh (fx- nb 8)))
+       (mk-lzw-slot4095 i early size (fxand acc (fx- (fxshl 1 sh) 1)) sh (strbuf-push-byte! sb (fxand (fxshr acc sh) 255)))))
+    ((fx> i 3842)
+     (strbuf-to-str (if (fx> nb 0) (strbuf-push-byte! sb (fxand (fxshl acc (fx- 8 nb)) 255)) sb)))
+    (t (let* ((t1 (fx+ size early))
+              (w (cond ((fx< t1 512) 9) ((fx< t1 1024) 10) ((fx< t1 2048) 11) (t 12)))
+              (c (cond ((fx= i 0) 256)
+                       ((fx<= i 3840) (if (fx= (fxand i 1) 1) 65 66))
+                       ((fx= i 3841) 4095)
+                       (t 257)))
+              (ns (cond ((fx= i 0) 258)
+                        ((fx= i 1) 258)
+                        ((and (fx<= i 3840) (fx< size 4096)) (fx+ size 1))
+                        (t size))))
+         (mk-lzw-slot4095 (fx+ i 1) early ns (fxor (fxshl acc w) c) (fx+ nb w) sb)))))
+
 ;; Builds a synthetic valid LZW stream that grows past 9->10->11 bits and exercises KwKwK + clear code.
 (def- mk-lzw-growing ((i i64) (lim i64) (early i64) (size i64) (acc i64) (nb i64) (sb !strbuf)) -> str
   (cond
@@ -533,7 +557,258 @@
          (s11 (cases-chains s10)))
     (cons (hex-str (sha256 (strbuf-to-str (car s11))) 0 (strbuf-new 64)) (cdr s11))))
 
-;; Entrypoint running all Wave-8J carry-free SWAR, 0-idiv, O(1)-stack, bounds, and 1,721-case golden-digest checks.
+;; Reference scalar PNG Paeth predictor matching ISO/IEC 15948 tie-breaking (a then b then c).
+(def- ref-paeth ((a i64) (b i64) (c i64)) -> i64
+  (let* ((p (fx- (fx+ a b) c))
+         (da (fx- p a)) (pa (if (fx< da 0) (fx- da) da))
+         (db (fx- p b)) (pb (if (fx< db 0) (fx- db) db))
+         (dc (fx- p c)) (pc (if (fx< dc 0) (fx- dc) dc)))
+    (cond ((and (fx<= pa pb) (fx<= pa pc)) a) ((fx<= pb pc) b) (t c))))
+
+;; Independent scalar reference PNG predictor decoder for fast-path verification.
+(def- ref-png-loop ((data str) (n i64) (s0 i64) (out !u8-vec) (di i64) (rb i64) (bpp i64) (ft i64) (i i64)) -> !u8-vec
+  (cond
+    ((fx< i 0) (if (fx>= s0 n) out (ref-png-loop data n (fx+ s0 1) out di rb bpp (byte data s0) 0)))
+    ((fx>= i rb) (ref-png-loop data n (fx+ s0 rb) out (fx+ di rb) rb bpp 0 -1))
+    (t (let* ((si (fx+ s0 i)) (ci (fx+ di i))
+              (raw (if (fx< si n) (byte data si) 0))
+              (a (if (fx>= i bpp) (u8-vec-ref out (fx- ci bpp)) 0))
+              (b (if (fx> di 0) (u8-vec-ref out (fx- ci rb)) 0))
+              (c (if (and (fx> di 0) (fx>= i bpp)) (u8-vec-ref out (fx- (fx- ci rb) bpp)) 0))
+              (pred (cond ((fx= ft 1) a) ((fx= ft 2) b) ((fx= ft 3) (fxshr (fx+ a b) 1))
+                          ((fx= ft 4) (ref-paeth a b c)) (t 0))))
+         (ref-png-loop data n s0 (u8-vec-set out ci (fxand (fx+ raw pred) 255)) di rb bpp ft (fx+ i 1))))))
+
+;; Builds a PNG stream with fixed filter ft (0..4) or mixed (ft=5) and optional short final row sh.
+(def- ref-mk-png ((rows i64) (rb i64) (sh i64) (cols i64) (ft i64) (r i64) (sb !strbuf)) -> str
+  (if (fx>= r rows)
+    (strbuf-to-str sb)
+    (let* ((f (if (fx= ft 5) (fxmod (fx+ r cols) 5) ft))
+           (rl (if (and (fx= r (fx- rows 1)) (fx> sh 0)) sh rb))
+           (row (gen-bytes rl (fx+ (fx* r 97) (fx+ cols (fx* ft 13))) (strbuf-new rl))))
+      (ref-mk-png rows rb sh cols ft (fx+ r 1) (strbuf-push-str! (strbuf-push-byte! sb f) row)))))
+
+;; Runs png-unpredict on every filter (0..4 + mixed) for one (cols colors bpc rows sh) geometry against ref-png-loop.
+(def- check-png-geom ((cols i64) (colors i64) (bpc i64) (rows i64) (sh i64) (ft i64)) -> bool
+  (if (fx> ft 5)
+    t
+    (let* ((rb (fxshr (fx+ (fx* (fx* cols colors) bpc) 7) 3))
+           (bpp (fxshr (fx+ (fx* colors bpc) 7) 3))
+           (tot (fx* rows rb))
+           (s (ref-mk-png rows rb sh cols ft 0 (strbuf-new (fx* rows (fx+ rb 1)))))
+           (exp (bytes-from-tvec (ref-png-loop s (len s) 0 (u8-vec-make tot 0) 0 rb bpp 0 -1) 0 tot))
+           (_ (assert-eq (equal (pf/png-unpredict s cols colors bpc tot) (r/Ok exp))
+                         (cat "w10 png mismatch cols=" (str cols) " colors=" (str colors) " ft=" (str ft))))
+           (_ (assert-eq (equal (pf/png-unpredict s cols colors bpc (fx- tot 1))
+                                (r/Err "pdf: decoded stream exceeds limit"))
+                         "w10 png max-out off-by-one")))
+      (check-png-geom cols colors bpc rows sh (fx+ ft 1)))))
+
+;; Verifies branchless Paeth tie-breaking on all 7^3 = 343 grid points via row-1 PNG Paeth filter.
+(def- check-paeth-ties ((vs (list i64)) (ai i64) (bi i64) (ci i64)) -> bool
+  (let ((nv (length vs)))
+    (cond
+      ((fx>= ai nv) t)
+      ((fx>= bi nv) (check-paeth-ties vs (fx+ ai 1) 0 0))
+      ((fx>= ci nv) (check-paeth-ties vs ai (fx+ bi 1) 0))
+      (t (let* ((a (nth ai vs)) (b (nth bi vs)) (c (nth ci vs))
+                (raw 37)
+                (inp (cat (bytes-byte 0) (bytes-byte c) (bytes-byte b)
+                          (bytes-byte 4) (bytes-byte (fxand (fx- a c) 255)) (bytes-byte raw)))
+                (exp (fxand (fx+ raw (ref-paeth a b c)) 255))
+                (_ (match (pf/png-unpredict inp 2 1 8 4)
+                     ((r/Ok o) (assert-eq (fx= (byte o 3) exp)
+                                          (cat "paeth tie a=" (str a) " b=" (str b) " c=" (str c))))
+                     ((r/Err e) (assert-eq nil (cat "paeth tie err: " e))))))
+           (check-paeth-ties vs ai bi (fx+ ci 1)))))))
+
+;; Reference 8-bit TIFF predictor 2 loop.
+(def- ref-tiff8 ((vv !u8-vec) (i i64) (col i64) (n i64) (rb i64) (colors i64)) -> !u8-vec
+  (if (fx>= i n)
+    vv
+    (let* ((nc (if (fx>= (fx+ col 1) rb) 0 (fx+ col 1)))
+           ((v1 !u8-vec) (if (fx>= col colors)
+                           (u8-vec-set vv i (fxand (fx+ (u8-vec-ref vv i) (u8-vec-ref vv (fx- i colors))) 255))
+                           vv)))
+      (ref-tiff8 v1 (fx+ i 1) nc n rb colors))))
+
+;; Reference 16-bit big-endian TIFF predictor 2 loop.
+(def- ref-tiff16 ((vv !u8-vec) (i i64) (col i64) (n i64) (rb i64) (bpp i64)) -> !u8-vec
+  (if (fx>= (fx+ i 1) n)
+    vv
+    (let ((nc (if (fx>= (fx+ col 2) rb) 0 (fx+ col 2))))
+      (if (fx>= col bpp)
+        (let* ((cur (fxor (fxshl (u8-vec-ref vv i) 8) (u8-vec-ref vv (fx+ i 1))))
+               (p (fx- i bpp))
+               (prv (fxor (fxshl (u8-vec-ref vv p) 8) (u8-vec-ref vv (fx+ p 1))))
+               (s (fxand (fx+ cur prv) 65535)))
+          (ref-tiff16 (u8-vec-set (u8-vec-set vv i (fxshr s 8)) (fx+ i 1) (fxand s 255)) (fx+ i 2) nc n rb bpp))
+        (ref-tiff16 vv (fx+ i 2) nc n rb bpp)))))
+
+;; Reference sub-byte (1, 2, 4 bpc) TIFF predictor 2 loop.
+(def- ref-tiff-sub ((vv !u8-vec) (r0 i64) (k i64) (n i64) (rb i64) (ns i64) (colors i64) (bpc i64) (sh0 i64) (mask i64)) -> !u8-vec
+  (if (fx>= r0 n)
+    vv
+    (let* ((bit (fx* k bpc)) (bi (fx+ r0 (fxshr bit 3))))
+      (if (or (fx>= k ns) (fx>= bi n))
+        (ref-tiff-sub vv (fx+ r0 rb) colors n rb ns colors bpc sh0 mask)
+        (let* ((pbit (fx* (fx- k colors) bpc)) (pbi (fx+ r0 (fxshr pbit 3)))
+               (sh (fx- sh0 (fxand bit 7))) (psh (fx- sh0 (fxand pbit 7)))
+               (cur (fxand (fxshr (u8-vec-ref vv bi) sh) mask))
+               (prv (fxand (fxshr (u8-vec-ref vv pbi) psh) mask))
+               (s (fxand (fx+ cur prv) mask))
+               (b1 (fxor (fxand (u8-vec-ref vv bi) (fxxor (fxshl mask sh) 255)) (fxshl s sh))))
+          (ref-tiff-sub (u8-vec-set vv bi b1) r0 (fx+ k 1) n rb ns colors bpc sh0 mask))))))
+
+;; Independent scalar reference TIFF predictor 2 decoder for 1, 2, 4, 8, and 16 bpc.
+(def- ref-tiff-unpredict ((data str) (cols i64) (colors i64) (bpc i64)) -> str
+  (let* ((n (len data))
+         (ns (fx* cols colors))
+         (rb (fxshr (fx+ (fx* ns bpc) 7) 3))
+         ((v !u8-vec) (u8-vec-copy-str (u8-vec-make n 0) 0 data)))
+    (bytes-from-tvec
+      (cond
+        ((fx= bpc 8) (ref-tiff8 v 0 0 n rb colors))
+        ((fx= bpc 16) (ref-tiff16 v 0 0 n rb (fxshl colors 1)))
+        (t (ref-tiff-sub v 0 colors n rb ns colors bpc (fx- 8 bpc) (fx- (fxshl 1 bpc) 1))))
+      0 n)))
+
+;; Verifies tiff-unpredict on a list of (cols colors bpc rows short) geometries against ref-tiff-unpredict.
+(def- check-tiff-list ((specs (list (list i64)))) -> bool
+  (if (null specs)
+    t
+    (let* ((sp (car specs)) (cols (nth 0 sp)) (colors (nth 1 sp)) (bpc (nth 2 sp)) (rows (nth 3 sp)) (sh (nth 4 sp))
+           (rb (fxshr (fx+ (fx* (fx* cols colors) bpc) 7) 3))
+           (n (if (fx> sh 0) (fx+ (fx* (fx- rows 1) rb) sh) (fx* rows rb)))
+           (raw (gen-bytes n (fx+ (fx* cols 41) (fx+ (fx* colors 7) bpc)) (strbuf-new n)))
+           (got (pf/tiff-unpredict raw cols colors bpc))
+           (exp (ref-tiff-unpredict raw cols colors bpc))
+           (_ (assert-eq (equal got exp)
+                         (cat "w10 tiff mismatch cols=" (str cols) " colors=" (str colors) " bpc=" (str bpc) " sh=" (str sh)))))
+      (check-tiff-list (cdr specs)))))
+
+;; Verifies LZW inline 2B/3B/4B+ entries, KwKwK at pl=1/2/3/4+, 4096 saturation, EarlyChange 0/1, EOF tails, and caps.
+(def- check-lzw-fastpaths () -> bool
+  (let* (;; KwKwK chain starting from pl=1 ('A' -> "AA" -> "AAA" -> "AAAA" -> "AAAAA" -> "AAAAAA") + reuse len 2, 3, 4
+         (s-kw (lzw-pack (list (cons 256 9) (cons 65 9) (cons 258 9) (cons 259 9) (cons 260 9)
+                               (cons 261 9) (cons 258 9) (cons 259 9) (cons 260 9) (cons 257 9))
+                         0 0 (strbuf-new 16)))
+         (exp-kw "AAAAAAAAAAAAAAAAAAAAAAAA")
+         (_ (assert-eq (equal (pf/lzw-decode s-kw 1 24) (r/Ok exp-kw)) "w10 lzw kw chain exact"))
+         (_ (assert-eq (equal (pf/lzw-decode s-kw 1 23) (r/Err "pdf: decoded stream exceeds limit")) "w10 lzw kw cap-1"))
+         (_ (assert-eq (equal (pf/lzw-decode s-kw 1 1) (r/Err "pdf: decoded stream exceeds limit")) "w10 lzw kw len2 cap"))
+         (_ (assert-eq (equal (pf/lzw-decode s-kw 1 3) (r/Err "pdf: decoded stream exceeds limit")) "w10 lzw kw len3 cap"))
+         ;; Distinct-byte len=2 ("AB") and len=3 ("ABC") entries + KwKwK on pl=2 ("ABA") + reuse
+         (s-23 (lzw-pack (list (cons 256 9) (cons 65 9) (cons 66 9) (cons 67 9)
+                               (cons 258 9) (cons 261 9) (cons 259 9) (cons 258 9) (cons 257 9))
+                         0 0 (strbuf-new 16)))
+         ;; codes: 65='A', 66='B'(add 258="AB"), 67='C'(add 259="BC"), 258="AB"(add 260="CA"),
+         ;; 261=KwKwK(prev="AB" -> "ABA", add 261="ABA"), 259="BC"(add 262="ABAB"), 258="AB"(add 263="BCA")
+         (exp-23 "ABCABABABCAB")
+         (_ (assert-eq (equal (pf/lzw-decode s-23 1 12) (r/Ok exp-23)) "w10 lzw len2/3 + pl2 KwKwK"))
+         (_ (assert-eq (equal (pf/lzw-decode s-23 1 11) (r/Err "pdf: decoded stream exceeds limit")) "w10 lzw len2/3 cap-1"))
+         ;; Distinct-byte >=4-byte back-reference chain (catches off-by-1 ent0 distance in lzw-decode)
+         (s-4plus (lzw-pack (list (cons 256 9) (cons 65 9) (cons 66 9) (cons 67 9) (cons 68 9)
+                                  (cons 258 9) (cons 260 9) (cons 262 9) (cons 263 9) (cons 264 9)
+                                  (cons 265 9) (cons 257 9))
+                            0 0 (strbuf-new 32)))
+         (_ (assert-eq (equal (pf/lzw-decode s-4plus 1 22) (r/Ok "ABCDABCDABCCDAABCCCDAA"))
+                       "w10 lzw distinct >=4-byte back-ref exact"))
+         (_ (assert-eq (equal (pf/lzw-decode s-4plus 1 21) (r/Err "pdf: decoded stream exceeds limit"))
+                       "w10 lzw distinct >=4-byte back-ref cap-1"))
+         ;; Missing EOD (EOF tail 1..3 bytes)
+         (s-noeod (lzw-pack (list (cons 256 9) (cons 65 9) (cons 66 9) (cons 258 9)) 0 0 (strbuf-new 8)))
+         (_ (assert-eq (equal (pf/lzw-decode s-noeod 1 100) (r/Ok "ABAB")) "w10 lzw no-eod"))
+         ;; True table saturation to 4096 entries (lim=4600 clears at i=600 then adds 3838+ entries to hit 4096)
+         (s-sat1 (mk-lzw-growing 0 4600 1 258 0 0 (strbuf-new 8192)))
+         (s-sat0 (mk-lzw-growing 0 4600 0 258 0 0 (strbuf-new 8192)))
+         (_ (match (pf/lzw-decode s-sat1 1 1000000)
+              ((r/Ok o) (assert-eq (and (fx= (len o) 5255) (fx= (fnv1a-32 o 0 (len o) 2166136261) 50192383))
+                                   "w10 lzw sat1 exact 4096 digest"))
+              ((r/Err e) (assert-eq nil (cat "w10 lzw sat1 err: " e)))))
+         (_ (match (pf/lzw-decode s-sat0 0 1000000)
+              ((r/Ok o) (assert-eq (and (fx= (len o) 5255) (fx= (fnv1a-32 o 0 (len o) 2166136261) 50192383))
+                                   "w10 lzw sat0 exact 4096 digest"))
+              ((r/Err e) (assert-eq nil (cat "w10 lzw sat0 err: " e)))))
+         ;; Explicit slot-4095 read (clear + 3,840 alternating A/B literals + code 4095 + EOD) for EarlyChange 1 & 0
+         (s-4095-1 (mk-lzw-slot4095 0 1 258 0 0 (strbuf-new 8192)))
+         (s-4095-0 (mk-lzw-slot4095 0 0 258 0 0 (strbuf-new 8192)))
+         (_ (match (pf/lzw-decode s-4095-1 1 1000000)
+              ((r/Ok o) (assert-eq (and (fx= (len o) 3842) (equal (sub o 3838 3842) "ABBA"))
+                                   "w10 lzw slot 4095 early=1"))
+              ((r/Err e) (assert-eq nil (cat "w10 lzw slot 4095 early=1 err: " e)))))
+         (_ (match (pf/lzw-decode s-4095-0 0 1000000)
+              ((r/Ok o) (assert-eq (and (fx= (len o) 3842) (equal (sub o 3838 3842) "ABBA"))
+                                   "w10 lzw slot 4095 early=0"))
+              ((r/Err e) (assert-eq nil (cat "w10 lzw slot 4095 early=0 err: " e))))))
+    t))
+
+;; Verifies ahx-fast / a85-fast / a85-enc fast-path boundaries, whitespace/control discrimination, and caps.
+(def- check-ahx-a85-fastpaths () -> bool
+  (let* (;; All 6 PDF whitespace bytes accepted, non-ws control bytes (1, 8, 11, 14, 31) rejected
+         (ws6 (cat (bytes-byte 0) (bytes-byte 9) (bytes-byte 10) (bytes-byte 12) (bytes-byte 13) (bytes-byte 32)))
+         (_ (assert-eq (equal (pf/asciihex-decode (cat "41424344" ws6 "45464748>") 8) (r/Ok "ABCDEFGH")) "w10 ahx ws6"))
+         (_ (assert-eq (equal (pf/asciihex-decode (cat "41424344" ws6 "45464748>") 7)
+                              (r/Err "pdf: decoded stream exceeds limit")) "w10 ahx fast cap"))
+         (_ (assert-eq (equal (pf/asciihex-decode (cat "41424344" (bytes-byte 11) "4546>") 16)
+                              (r/Err "pdf: invalid ASCIIHexDecode digit")) "w10 ahx VT rejected"))
+         (_ (assert-eq (equal (pf/asciihex-decode (cat "41424344" (bytes-byte 1) "4546>") 16)
+                              (r/Err "pdf: invalid ASCIIHexDecode digit")) "w10 ahx SOH rejected"))
+         (_ (assert-eq (equal (pf/asciihex-decode (cat "41424344454647484" ">") 8)
+                              (r/Err "pdf: decoded stream exceeds limit")) "w10 ahx odd tail cap"))
+         (_ (assert-eq (equal (pf/asciihex-decode (cat "41424344454647484" ">") 9)
+                              (r/Ok (cat "ABCDEFGH" (bytes-byte 64)))) "w10 ahx odd tail ok"))
+         ;; a85-fast clean run + cap boundary + overflow group + VT rejected
+         (r40 (gen-bytes 40 31415 (strbuf-new 40)))
+         (e40 (pf/ascii85-encode r40))
+         (_ (assert-eq (equal (pf/ascii85-decode e40 40) (r/Ok r40)) "w10 a85 fast 40B exact"))
+         (_ (assert-eq (equal (pf/ascii85-decode e40 39) (r/Err "pdf: decoded stream exceeds limit")) "w10 a85 fast 39B cap"))
+         (_ (assert-eq (equal (pf/ascii85-decode (cat (sub e40 0 25) "s8W-\"~>") 100)
+                              (r/Err "pdf: invalid ASCII85Decode group")) "w10 a85 fast overflow"))
+         (_ (assert-eq (equal (pf/ascii85-decode (cat (sub e40 0 25) (bytes-byte 11) "87cUR~>") 100)
+                              (r/Err "pdf: invalid ASCII85Decode byte")) "w10 a85 VT rejected"))
+         (_ (assert-eq (equal (pf/ascii85-decode (cat (sub e40 0 25) ws6 (sub e40 25 (len e40))) 40) (r/Ok r40))
+                       "w10 a85 ws6 mid-stream"))
+         ;; Row-0 and row-1 bad PNG filter errors
+         (_ (assert-eq (equal (pf/png-unpredict (cat (bytes-byte 0) "abcdefgh" (bytes-byte 9) "abcdefgh") 8 1 8 100)
+                              (r/Err "pdf: unsupported PNG predictor filter")) "w10 png row1 bad filter")))
+    t))
+
+;; Runs all Wave-10 fast-path boundary, tie-breaking, fallback, and exact-cap regression tests.
+(def- check-w10-fastpaths () -> bool
+  (let* ((_ (check-png-geom 1 1 8 3 0 0))
+         (_ (check-png-geom 3 1 8 4 0 0))
+         (_ (check-png-geom 4 1 8 4 0 0))
+         (_ (check-png-geom 5 1 8 4 0 0))
+         (_ (check-png-geom 7 1 8 4 0 0))
+         (_ (check-png-geom 8 1 8 4 0 0))
+         (_ (check-png-geom 13 1 8 4 5 0))
+         (_ (check-png-geom 15 1 8 4 0 0))
+         (_ (check-png-geom 3 2 8 4 0 0))
+         (_ (check-png-geom 7 2 8 4 3 0))
+         (_ (check-png-geom 1 3 8 4 0 0))
+         (_ (check-png-geom 2 3 8 4 0 0))
+         (_ (check-png-geom 5 3 8 4 4 0))
+         (_ (check-png-geom 7 3 8 4 0 0))
+         (_ (check-png-geom 1 4 8 4 0 0))
+         (_ (check-png-geom 3 4 8 4 0 0))
+         (_ (check-png-geom 5 4 8 4 3 0))
+         (_ (check-png-geom 4 5 8 4 0 0))
+         (_ (check-paeth-ties (list 0 1 2 127 128 254 255) 0 0 0))
+         (_ (check-tiff-list
+              (list (list 1 1 8 4 0) (list 3 1 8 4 0) (list 4 1 8 4 0) (list 5 1 8 4 2) (list 13 1 8 4 3)
+                    (list 1 2 8 4 0) (list 2 2 8 4 0) (list 3 2 8 4 0) (list 7 2 8 4 3)
+                    (list 1 3 8 4 0) (list 2 3 8 4 0) (list 3 3 8 4 0) (list 5 3 8 4 5) (list 7 3 8 4 2)
+                    (list 1 4 8 4 0) (list 2 4 8 4 0) (list 5 4 8 4 3) (list 5 5 8 4 4)
+                    (list 1 1 16 4 0) (list 5 1 16 4 3) (list 3 2 16 4 0) (list 5 3 16 4 5) (list 4 4 16 4 1)
+                    (list 8 1 1 4 0) (list 16 1 1 4 0) (list 24 1 1 4 1) (list 5 1 1 4 0) (list 13 1 1 4 0) (list 8 3 1 4 0)
+                    (list 2 1 4 4 0) (list 4 1 4 4 0) (list 6 1 4 4 1) (list 16 1 4 4 0) (list 5 1 4 4 0) (list 6 3 4 4 0)
+                    (list 4 1 2 4 0) (list 7 3 2 4 2))))
+         (_ (check-lzw-fastpaths))
+         (_ (check-ahx-a85-fastpaths)))
+    t))
+
+;; Entrypoint running all Wave-8J and Wave-10 SWAR, 0-idiv, O(1)-stack, bounds, fast-path, and 1,721-case golden checks.
 (def main () -> str
   (let* ((_ (check-ahx-pairs 0 0))
          (_ (check-a85-pairs 0 0))
@@ -543,6 +818,7 @@
                                    52200624 52200625 52200626 2147483647 2147483648
                                    2593187735 3000000000 4294967294 4294967295)))
          (_ (check-edges-and-o1))
+         (_ (check-w10-fastpaths))
          (gd (compute-golden-digest))
          (dg (car gd))
          (cnt (cdr gd))
