@@ -1,0 +1,306 @@
+;;; lib/image_mods/png_rows.aln -- Bilinear PNG thumbnails from a stream of rows: no full raster, all non-interlaced formats.
+;;; Holds two filter rows, one inflate window and the output. Pixels equal decoding the whole image,
+;;; turning it by its EXIF orientation and resizing it with media_resize/ResizeBilinear. Pure (--caps none --strict-types).
+
+(module png_rows
+  (export png-rows-thumb)
+
+  (import result :as res)
+  (import image :as img)
+  (import media_geom :as mg)
+  (import png_geom :as pg)
+  (import png_filter :as pf)
+  (import png_decode :as pd)
+  (import png_zlib :as pz)
+
+  ;; Sampling plan. A line is one output row, or one output column when turn swaps the axes; it needs two stored rows.
+  ;; cols packs, per position on a line, the two stored columns (20 bits each) and the weight of the second.
+  (struct RowPlan (spec pf/PngSpec) (rb i64) (bpp i64) (ch i64) (ptab i64-vec) (cols i64-vec)
+                  (lines i64) (turn bool) (flip-rows bool))
+
+  ;; Smaller and larger of two fixnums.
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Freezes an affine !u8-vec into an immutable u8-vec.
+  (def- freeze-u8 ((v !u8-vec)) -> u8-vec v)
+
+  ;; Fills the column taps of n output positions over w stored columns, mirrored when flip.
+  (def- fill-cols ((w i64) (n i64) (flip bool) (j i64) (v !i64-vec)) -> i64-vec
+    (if (fx>= j n) v
+      (let* ((a (mg/bilinear-x0 j w n)) (b (mg/bilinear-x1 j w n)) (m (fx- w 1))
+             (e (fxor (if flip (fx- m a) a) (fxor (fxshl (if flip (fx- m b) b) 20) (fxshl (mg/bilinear-w1 j w n) 40)))))
+        (fill-cols w n flip (fx+ j 1) (i64-vec-set v j e)))))
+
+  ;; Fills the packed RGBA palette; without tRNS every entry is opaque.
+  (def- fill-pal ((sp pf/PngSpec) (i i64) (v !i64-vec)) -> i64-vec
+    (if (fx>= i (pf/pngspec-plte-n sp)) v
+      (let* ((p (pf/pngspec-plte sp)) (k (fx* i 3))
+             (a (if (pf/pngspec-has-trns sp) (u8-vec-ref (pf/pngspec-trns-alpha sp) i) 255))
+             (e (fxor (fxor (u8-vec-ref p k) (fxshl (u8-vec-ref p (fx+ k 1)) 8)) (fxor (fxshl (u8-vec-ref p (fx+ k 2)) 16) (fxshl a 24)))))
+        (fill-pal sp (fx+ i 1) (i64-vec-set v i e)))))
+
+  ;; Sample i of the unfiltered row at ro, as stored (1 to 16 bits). 16-bit rows of rb bytes keep all high bytes first.
+  (def- sample-at ((row &u8-vec) (ro i64) (rb i64) (bd i64) (i i64)) -> i64
+    (cond
+      ((fx= bd 8) (u8-vec-ref row (fx+ ro i)))
+      ((fx= bd 16) (fxor (fxshl (u8-vec-ref row (fx+ ro i)) 8) (u8-vec-ref row (fx+ ro (fx+ (fxshr rb 1) i)))))
+      (t (let ((k (fx* i bd)))
+           (fxand (fxshr (u8-vec-ref row (fx+ ro (fxshr k 3))) (fx- (fx- 8 bd) (fxand k 7))) (fx- (fxshl 1 bd) 1))))))
+
+  ;; A sample of bd bits as 8 bits, rounded like media_row/downsample-16-to-8!.
+  (def- to-8 ((v i64) (bd i64)) -> i64
+    (cond ((fx= bd 8) v) ((fx= bd 16) (fxshr (fx+ (fx* v 255) 32895) 16)) (t (fx/ (fx* v 255) (fx- (fxshl 1 bd) 1)))))
+
+  ;; Pixel x of the row at ro as packed 8-bit RGBA; gray repeats in R, G and B, a tRNS key turns its colour transparent.
+  (def- pixel-at ((pl RowPlan) (row &u8-vec) (ro i64) (x i64)) -> i64
+    (let* ((sp (rowplan-spec pl)) (rb (rowplan-rb pl)) (ct (pf/pngspec-color-type sp)) (bd (pf/pngspec-bit-depth sp)) (key (pf/pngspec-has-trns sp)))
+      (cond
+        ((fx= ct 3) (i64-vec-ref (rowplan-ptab pl) (sample-at row ro rb bd x)))
+        ((or (fx= ct 0) (fx= ct 4))
+         (let* ((k (if (fx= ct 4) (fxshl x 1) x)) (g (sample-at row ro rb bd k))
+                (a (cond ((fx= ct 4) (to-8 (sample-at row ro rb bd (fx+ k 1)) bd)) ((and key (fx= g (pf/pngspec-trns-r sp))) 0) (t 255))))
+           (fxor (fx* (to-8 g bd) 65793) (fxshl a 24))))
+        (t (let* ((k (fx* x (if (fx= ct 6) 4 3)))
+                  (r (sample-at row ro rb bd k)) (g (sample-at row ro rb bd (fx+ k 1))) (b (sample-at row ro rb bd (fx+ k 2)))
+                  (a (cond ((fx= ct 6) (to-8 (sample-at row ro rb bd (fx+ k 3)) bd))
+                           ((and key (fx= r (pf/pngspec-trns-r sp)) (fx= g (pf/pngspec-trns-g sp)) (fx= b (pf/pngspec-trns-b sp))) 0)
+                           (t 255))))
+             (fxor (fxor (to-8 r bd) (fxshl (to-8 g bd) 8)) (fxor (fxshl (to-8 b bd) 16) (fxshl a 24))))))))
+
+  ;; Writes channels c.. of one output pixel: a horizontal Q8 pass over (p00 p01) and (p10 p11), then a vertical one.
+  (def- blend! ((p00 i64) (p01 i64) (p10 i64) (p11 i64) (wx i64) (wy i64) (ch i64) (c i64) (st !u8-vec) (o i64)) -> !u8-vec
+    (if (fx>= c ch) st
+      (let* ((s (fxshl c 3)) (ux (fx- 16384 wx))
+             (h0 (mg/bilinear-h-q8 ux (fxand (fxshr p00 s) 255) wx (fxand (fxshr p01 s) 255)))
+             (h1 (mg/bilinear-h-q8 ux (fxand (fxshr p10 s) 255) wx (fxand (fxshr p11 s) 255))))
+        (blend! p00 p01 p10 p11 wx wy ch (fx+ c 1) (u8-vec-set st (fx+ o c) (mg/bilinear-v-u8 (fx- 16384 wy) h0 wy h1)) o))))
+
+  ;; Samples line li from the stored rows at ra and rb0 (first and second tap) with second weight wr.
+  ;; When the axes are swapped the rows are the horizontal taps of the turned image.
+  (def- sample-line! ((pl RowPlan) (st !u8-vec) (ra i64) (rb0 i64) (wr i64) (li i64) (j i64)) -> !u8-vec
+    (let ((n (i64-vec-len (rowplan-cols pl))))
+      (if (fx>= j n) st
+        (let* ((e (i64-vec-ref (rowplan-cols pl) j)) (c0 (fxand e 1048575)) (c1 (fxand (fxshr e 20) 1048575)) (wc (fxshr e 40))
+               (turn (rowplan-turn pl)) (ch (rowplan-ch pl)) (k (if turn (fx+ (fx* j (rowplan-lines pl)) li) (fx+ (fx* li n) j)))
+               (o (fx+ (fx+ 8 (fx* (rowplan-rb pl) 3)) (fx* k ch)))
+               (a (pixel-at pl st ra c0)) (b (pixel-at pl st ra c1)) (c (pixel-at pl st rb0 c0)) (d (pixel-at pl st rb0 c1))
+               ((s1 !u8-vec) (if turn (blend! a c b d wr wc ch 0 st o) (blend! a b c d wc wr ch 0 st o))))
+          (sample-line! pl s1 ra rb0 wr li (fx+ j 1))))))
+
+  ;; Samples every line from the k-th on whose later row is y. Lines come in the order of their stored rows.
+  (def- sample-lines! ((pl RowPlan) (y i64) (k i64) (st !u8-vec)) -> !u8-vec
+    (let* ((n (rowplan-lines pl)) (h (pf/pngspec-h (rowplan-spec pl))) (flip (rowplan-flip-rows pl)) (li (if flip (fx- (fx- n 1) k) k))
+           (i0 (mg/bilinear-x0 li h n)) (i1 (mg/bilinear-x1 li h n)) (m (fx- h 1)) (rb (rowplan-rb pl))
+           (r0 (if flip (fx- m i0) i0)) (r1 (if flip (fx- m i1) i1)))
+      (if (or (fx>= k n) (not (fx= (imax r0 r1) y))) (u8-vec-set-u32 st 4 k)
+        (sample-lines! pl y (fx+ k 1)
+                       (sample-line! pl st (fx+ 8 (fx* (fxand r0 1) rb)) (fx+ 8 (fx* (fxand r1 1) rb)) (mg/bilinear-w1 li h n) li 0)))))
+
+  ;; True when samples i..w of the row at ro are all palette entries (below pn).
+  (def- indexes-ok? ((row &u8-vec) (ro i64) (rb i64) (bd i64) (i i64) (w i64) (pn i64)) -> bool
+    (cond ((fx= bd 8) (pg/palette-span-valid? row ro (fx+ ro w) pn))
+          ((fx>= i w) t)
+          ((fx>= (sample-at row ro rb bd i) pn) nil)
+          (t (indexes-ok? row ro rb bd (fx+ i 1) w pn))))
+
+  ;; Unfilters the two byte planes of a 16-bit row from tmp to cur.
+  (def- unfilter-planes! ((flt i64) (bpp i64) (st !u8-vec) (cur i64) (tmp i64) (prev i64) (hb i64)) -> !u8-vec
+    (let (((s1 !u8-vec) (u8-vec-png-unfilter-row flt bpp st cur st tmp st prev hb)))
+      (u8-vec-png-unfilter-row flt bpp s1 (fx+ cur hb) s1 (fx+ tmp hb) s1 (if (fx> prev 0) (fx+ prev hb) 0) hb)))
+
+  ;; Takes nr filtered rows from win at pos, the first being stored row y. st holds the first error (u32: 1 = filter type,
+  ;; 2 = palette index), the next line (u32), two unfiltered rows, one row of scratch and the output. After an error the rows
+  ;; are skipped. The high and low bytes of 16-bit rows are two independent filter streams, which the kernel does faster.
+  (def- take-rows! ((pl RowPlan) (win &u8-vec) (pos i64) (nr i64) (y i64) (st !u8-vec)) -> !u8-vec
+    (if (or (fx<= nr 0) (fx> (u8-vec-u32-at st 0) 0)) st
+      (let ((ft (u8-vec-ref win pos)) (rb (rowplan-rb pl)) (sp (rowplan-spec pl)))
+        (if (fx> ft 4) (u8-vec-set-u32 st 0 1)
+          (let* ((cur (fx+ 8 (fx* (fxand y 1) rb))) (up (fx> y 0))
+                 (flt (cond (up ft) ((fx= ft 2) 0) ((fx= ft 3) 5) ((fx= ft 4) 6) (t ft)))
+                 (bd (pf/pngspec-bit-depth sp)) (pn (pf/pngspec-plte-n sp)) (bpp (rowplan-bpp pl)) (prev (if up (fx- (fx+ 16 rb) cur) 0))
+                 (hb (fxshr rb 1)) (tmp (fx+ 8 (fxshl rb 1)))
+                 ((s1 !u8-vec) (if (fx= bd 16)
+                                 (unfilter-planes! flt (fxshr bpp 1) (u8-vec-deinterleave st tmp hb win (fx+ pos 1) 2 hb) cur tmp prev hb)
+                                 (u8-vec-png-unfilter-row flt bpp st cur win (fx+ pos 1) st prev rb))))
+            (if (and (fx= (pf/pngspec-color-type sp) 3) (fx< pn (fxshl 1 bd)) (not (indexes-ok? s1 cur rb bd 0 (pf/pngspec-w sp) pn)))
+              (u8-vec-set-u32 s1 0 2)
+              (let ((k (u8-vec-u32-at s1 4)))
+                (take-rows! pl win (fx+ (fx+ pos 1) rb) (fx- nr 1) (fx+ y 1) (sample-lines! pl y k s1)))))))))
+
+  ;; Unread input behind the current segment: slices of data, of which the segment already holds lap bytes of the first; all are
+  ;; the slices of the whole stream.
+  (struct Rest (data str) (all (list (pair i64 i64))) (slices (list (pair i64 i64))) (lap i64))
+
+  ;; Bytes in slices.
+  (def- total-len ((xs (list (pair i64 i64))) (n i64)) -> i64
+    (if (null xs) n (total-len (cdr xs) (fx+ n (fx- (cdr (car xs)) (car (car xs)))))))
+
+  ;; Joins the unread bytes src[p..end) with at least want bytes that follow, or all there are.
+  (def- join-seg ((r Rest) (src str) (p i64) (end i64) (want i64)) -> (pair str Rest)
+    (let* ((ss (rest-slices r)) (lap (rest-lap r)) (n (fx+ (fx- end p) want)))
+      (join-more r (strbuf-push-slice! (strbuf-new n) src p end) n
+                 (if (fx> lap 0) (cons (cons (fx+ (car (car ss)) lap) (cdr (car ss))) (cdr ss)) ss))))
+
+  ;; Appends slices to sb until it holds n bytes; a slice that goes on stays in the rest.
+  (def- join-more ((r Rest) (sb !strbuf) (n i64) (ss (list (pair i64 i64)))) -> (pair str Rest)
+    (let ((need (fx- n (strbuf-len sb))) (data (rest-data r)))
+      (if (or (null ss) (fx<= need 0)) (cons (strbuf-to-str sb) (make-rest data (rest-all r) ss 0))
+        (let* ((a (car (car ss))) (k (fx- (cdr (car ss)) a)))
+          (if (fx> k need) (cons (strbuf-to-str (strbuf-push-slice! sb data a (fx+ a need))) (make-rest data (rest-all r) ss need))
+            (join-more r (strbuf-push-slice! sb data a (cdr (car ss))) n (cdr ss)))))))
+
+  ;; sp with another segment src[..end) and output limit.
+  (def- respec ((sp pz/StreamSpec) (src str) (end i64) (expected i64)) -> pz/StreamSpec
+    (pz/make-streamspec src end expected 0 0 (pz/streamspec-bpp sp) (u8-vec-make 0 0) 0 0 (pz/streamspec-win-cap sp) 0))
+
+  ;; Why the fast decoder stopped at bit position (pos, bc) of the segment src[..end), with out bytes behind it: the error that
+  ;; the standard one finds there, a stream that ends before the picture, or no work left. Nothing is decoded again for it.
+  ;; mode is that of zlib-error-at. Should the standard decoder know how to go on, it reads the stream from the start.
+  (def- stopped ((pl RowPlan) (rest Rest) (sp pz/StreamSpec) (pos i64) (bb i64) (bc i64) (out i64) (adler i64) (mode i64) (sh pz/StreamHuff)
+                 (work i64)) -> (res/Result u8-vec str)
+    (let* ((k (fxand bc 7)) (expected (pz/streamspec-expected sp)) (left (fx- (fx- (pz/streamspec-end sp) (fx- pos (fxshr bc 3))) (rest-lap rest)))
+           (e (pz/zlib-error-at (rest-data rest) (rest-all rest) (total-len (rest-slices rest) left) (fxand bb (fx- (fxshl 1 k) 1)) k
+                                expected out adler mode sh)))
+      (cond ((fx> (len e) 0) (res/Err e))
+            ((fx= mode 3) (res/Err "png: decompressed scanline byte count mismatch"))
+            ((fx< work (fx- expected out)) (res/Err (pz/zlib-work-err)))
+            (t (from-start pl (rest-data rest) (rest-all rest) expected work)))))
+
+  ;; Fast decoder loop. mode: 0 = block header, 1 = Huffman data, 2 = stream end; 3 more = hand over the rows first.
+  ;; IDAT slices are read in place. Near the end of one, a small segment joins it with the next bytes, and once only those are
+  ;; unread the loop goes on in the next slice. A block header needs up to 562 bytes, a symbol 6, a stored block all of its own.
+  ;; work is paid before it is spent: one unit per scanline byte, for inflating and unfiltering it, 512 per stored block, and
+  ;; for the others a quarter of what r5-open-huff charges by default, because a byte costs more here than in the full decode.
+  (def- fast-rows ((pl RowPlan) (rest Rest) (sp pz/StreamSpec) (pos i64) (bb i64) (bc i64)
+                   (win !u8-vec) (st !u8-vec) (tab !u8-vec) (olen i64) (adpos i64) (rpos i64) (y i64) (tot i64) (adler i64)
+                   (mode i64) (sh pz/StreamHuff) (need i64) (work i64)) -> (res/Result u8-vec str)
+    (let* ((src (pz/streamspec-src sp)) (end (pz/streamspec-end sp)) (wcap (pz/streamspec-win-cap sp)) (expected (pz/streamspec-expected sp))
+           (p (fx- pos (fxshr bc 3))) (ss (rest-slices rest)) (more (not (null ss))) (left (fx- end p)) (out (fx+ tot (fx- olen adpos))))
+      (cond
+        ((fx>= mode 3)
+         (let* ((nw (fx- olen adpos)) (rstep (fx+ (rowplan-rb pl) 1)) (nr (fx/ (fx- olen rpos) rstep))
+                (ad1 (if (fx> nw 0) (adler32-update adler win adpos nw) adler))
+                ((s1 !u8-vec) (take-rows! pl win rpos nr y st))
+                (rem (fx- (fx- olen rpos) (fx* nr rstep))) (keep (imax rem (imin olen 32768)))
+                ((w2 !u8-vec) (u8-vec-copy win 0 win (fx- olen keep) keep)))
+           (fast-rows pl rest sp pos bb bc w2 s1 tab keep keep (fx- keep rem) (fx+ y nr) out ad1 (fx- mode 3) sh 600 work)))
+        ((and more (fx> (rest-lap rest) 0) (fx<= (fx+ (fxshl (fx- end pos) 3) bc) (fxshl (rest-lap rest) 3)))
+         (fast-rows pl (make-rest (rest-data rest) (rest-all rest) (cdr ss) 0) (respec sp (rest-data rest) (cdr (car ss)) expected)
+                    (fx- (fx+ (car (car ss)) (rest-lap rest)) (fx- end pos)) bb bc win st tab olen adpos rpos y tot adler mode sh 600 work))
+        ((and more (fx< left (if (fx= mode 1) 64 need)))
+         (let* ((k (fxand bc 7)) (sg (join-seg rest src (if (fx> k 0) (fx- p 1) p) end (if (fx= mode 1) 128 (fx+ need 64)))) (s (car sg)))
+           (fast-rows pl (cdr sg) (respec sp s (len s) expected) (if (fx> k 0) 1 0) (if (fx> k 0) (fxshr (byte s 0) (fx- 8 k)) 0) k
+                      win st tab olen adpos rpos y tot adler mode sh 600 work)))
+        ((fx= mode 2)
+         (if (and (not more) (fx= tot expected) (fx= left 4) (fx= (bytes-u32be-at src p) adler)) (res/Ok (freeze-u8 st))
+           (stopped pl rest sp pos bb bc out adler 3 sh work)))
+        ((fx= mode 1)
+         ;; No more output than work pays for. The outcome lies behind the window: 1 = end code, 2 = go on, 3 = window full, 4 = a
+         ;; symbol for the slow tables, or one that the end of the segment cuts, which the next round joins first.
+         (let* ((lim (if (fx< work (fx- expected out)) (fx+ out work) expected))
+                ((w1 !u8-vec) (pz/stream-huff-run (if (fx< lim expected) (respec sp src end lim) sp) pos bb bc win olen adpos tot sh tab))
+                (p1 (pz/get-i64-le w1 wcap)) (b1 (pz/get-i64-le w1 (fx+ wcap 8))) (c1 (pz/get-i64-le w1 (fx+ wcap 16)))
+                (o1 (pz/get-i64-le w1 (fx+ wcap 24))) (code1 (pz/get-i64-le w1 (fx+ wcap 32)))
+                (slow (and (fx= code1 4) (not (and more (fx< (fx- end (fx- p1 (fxshr c1 3))) 64)))))
+                (sh1 (if slow (pz/stream-ensure-lazy sh) sh)))
+           (if (or (fx= code1 0) (and slow (fx= (i64-vec-len (pz/streamhuff-lt sh1)) 0)))
+             (stopped pl rest sp pos bb bc out adler 2 sh work)
+             (let* (((w2 !u8-vec) (if slow (pz/r5-slow-one src end p1 b1 c1 w1 o1 (imin (fx+ olen (fx- lim out)) wcap) wcap
+                                                           (pz/streamhuff-lt sh1) (pz/streamhuff-dt sh1)) w1))
+                    (code (pz/get-i64-le w2 (fx+ wcap 32))) (o2 (pz/get-i64-le w2 (fx+ wcap 24))))
+               (if (fx= code 0) (stopped pl rest sp p1 b1 c1 (fx+ out (fx- o1 olen)) adler 2 sh (fx- work (fx- o1 olen)))
+                 (fast-rows pl rest sp (pz/get-i64-le w2 wcap) (pz/get-i64-le w2 (fx+ wcap 8)) (pz/get-i64-le w2 (fx+ wcap 16))
+                            w2 st tab o2 adpos rpos y tot adler
+                            (cond ((fx= code 3) 4) ((fx> code 1) 1) ((pz/streamhuff-fin sh1) 5) (t 0)) sh1 600 (fx- work (fx- o2 olen))))))))
+        (t
+         (bind ((p1 i64) (b1 i64) (c1 i64)) (pz/r5-refill src end pos bb bc)
+           (let* ((ty (fxand (fxshr b1 1) 3)) (ps (fx- p1 (fxshr (fx- c1 3) 3))) (d (fx+ ps 4)) (bad (or (fx< c1 3) (fx= ty 3))))
+             (if (or bad (fx> ty 0))
+               (bind ((p3 i64) (b4 i64) (c4 i64) (sh1 pz/StreamHuff))
+                     (if bad (values p1 b1 c1 (pz/no-huff -1 work)) (pz/r5-open-huff src end p1 b1 c1 (pz/streamhuff-with-work sh work) 2))
+                 (let ((w1 (pz/streamhuff-work sh1)))
+                   (cond
+                     ((fx< w1 0) (res/Err (pz/zlib-work-err)))
+                     ((fx< (pz/streamhuff-ty sh1) 0) (stopped pl rest sp pos bb bc out adler 0 sh1 w1))
+                     (t (fast-rows pl rest sp p3 b4 c4 win st (pz/r5-load-tab! sh1 t tab) olen adpos rpos y tot adler 1 sh1 600 w1)))))
+               (let* ((hd (if (fx> d end) 0 (bytes-u32-at src ps))) (ln (fxand hd 65535)) (cost (fx+ 512 ln)))
+                 (cond
+                   ((or (not (fx= (fxxor ln (fxshr hd 16)) 65535)) (and (not more) (fx> (fx+ d ln) end)) (fx> ln (fx- expected out)))
+                    (stopped pl rest sp pos bb bc out adler 0 sh work))
+                   ((fx< work cost) (res/Err (pz/zlib-work-err)))
+                   ((fx> (fx+ d ln) end)
+                    (fast-rows pl rest sp pos bb bc win st tab olen adpos rpos y tot adler 0 sh (fx+ ln 8) work))
+                   ((fx> (fx+ olen ln) wcap) (fast-rows pl rest sp pos bb bc win st tab olen adpos rpos y tot adler 3 sh 600 work))
+                   (t (let (((w1 !u8-vec) (if (fx= ln 0) win (u8-vec-copy-str win olen (sub src d (fx+ d ln))))))
+                        (fast-rows pl rest sp (fx+ d ln) 0 0 w1 st tab (fx+ olen ln) adpos rpos y tot adler (if (fx= (fxand b1 1) 1) 5 0) sh 600
+                                   (fx- work cost)))))))))))))
+
+  ;; Standard decoder loop: appends each inflated page to buf, which starts with the rem bytes of an unfinished row. A byte
+  ;; read costs one unit here too, and the tables of a block 6,144, a quarter of what the full decode charges.
+  (def- slow-rows ((pl RowPlan) (zst pz/ZStr) (buf !u8-vec) (rem i64) (y i64) (st !u8-vec) (work i64)) -> (res/Result u8-vec str)
+    (if (fx< work 2) (res/Err (pz/zlib-work-err))
+      ;; A quarter of the work each for input and output of the step is set aside first; its blocks may use the rest.
+      (let* ((wo (imin 32768 (fx+ (fx/ (fx- work 1) 4) 1))) (keep (fxshl wo 1)))
+        (bind ((code i64) (out u8-vec) (z1 pz/ZStr)) (pz/zlib-stream-step! (pz/zstr-with-work zst (fx- work keep)) wo wo)
+          (let* ((n (u8-vec-len out)) (rstep (fx+ (rowplan-rb pl) 1)) (tot (fx+ rem n)) (nr (fx/ tot rstep)) (r1 (fx- tot (fx* nr rstep)))
+                 (w1 (fx- (fx+ (pz/zstr-work z1) keep) (fx+ (pz/zstr-cons z1) n))))
+            (cond
+              ((fx< code 0) (res/Err (pz/zstr-err z1)))
+              ((fx< w1 0) (res/Err (pz/zlib-work-err)))
+              ((fx= code 1)
+               (if (fx= y (pf/pngspec-h (rowplan-spec pl))) (res/Ok (freeze-u8 st))
+                 (res/Err "png: decompressed scanline byte count mismatch")))
+              (t (let* (((b1 !u8-vec) (if (fx> n 0) (u8-vec-copy buf rem out 0 n) buf))
+                        ((s1 !u8-vec) (take-rows! pl b1 0 nr y st))
+                        ((b2 !u8-vec) (if (fx> r1 0) (u8-vec-copy b1 0 b1 (fx* nr rstep) r1) b1)))
+                   (slow-rows pl z1 b2 r1 (fx+ y nr) s1 w1)))))))))
+
+  ;; Zeroed row state with room for the output.
+  (def- new-state ((pl RowPlan)) -> !u8-vec
+    (u8-vec-make (fx+ (fx+ 8 (fx* (rowplan-rb pl) 3))
+                      (fx* (fx* (rowplan-lines pl) (i64-vec-len (rowplan-cols pl))) (rowplan-ch pl))) 0))
+
+  ;; The standard decoder over the whole stream.
+  (def- from-start ((pl RowPlan) (data str) (idats (list (pair i64 i64))) (expected i64) (work i64)) -> (res/Result u8-vec str)
+    (match (pz/zlib-stream-open data idats expected -1 -1 33554432)
+      ((res/Err e) (res/Err e))
+      ((res/Ok z) (slow-rows pl (pz/zstr-with-dyn z 6144) (u8-vec-make (fx+ 32769 (rowplan-rb pl)) 0) 0 0 (new-state pl) work))))
+
+  ;; Inflates and samples all rows. The standard decoder reads only a stream whose header the fast one does not take.
+  (def- run-rows ((pl RowPlan) (data str) (idats (list (pair i64 i64))) (expected i64) (work i64)) -> (res/Result u8-vec str)
+    (let* ((p (car (car idats))) (end (cdr (car idats))) (rb (rowplan-rb pl)))
+      (if (or (fx< (fx- end p) 2) (not (pz/zlib-window-ok? (byte data p) (byte data (fx+ p 1)) expected)))
+        (from-start pl data idats expected work)
+        (let* (((tab !u8-vec) (u8-vec-make 32768 0)) (kernel (if (pz/r5-hw-inflate-ok? tab) 1 0)) (wcap (fx+ 131072 rb))
+               (sp (pz/make-streamspec data end expected 0 0 kernel (u8-vec-make 0 0) 0 0 wcap 0)))
+          (fast-rows pl (make-rest data idats (cdr idats) 0) sp (fx+ p 2) 0 0 (u8-vec-make (fx+ wcap 40) 0) (new-state pl) tab
+                     0 0 0 0 0 1 0 (pz/no-huff 0 0) 600 work)))))
+
+  ;; Decodes the non-interlaced PNG data into a tw x th thumbnail turned by EXIF orientation ori (1..8), as tight gray8,
+  ;; rgb8 or rgba8 bytes. tw and th are at least 1 and at most the turned size. work pays for blocks (as png-decode-work) and rows.
+  (def png-rows-thumb ((data str) (lim img/ImageLimits) (tw i64) (th i64) (ori i64) (work i64)) -> (res/Result u8-vec str)
+    (match (pd/png-scan data lim)
+      ((res/Err e) (res/Err e))
+      ((res/Ok sc)
+       (let* ((sp (pd/pngscan-spec sc)) (idats (pd/pngscan-idats sc)) (w (pf/pngspec-w sp)) (h (pf/pngspec-h sp)) (turn (fx>= ori 5)))
+         (cond
+           ((fx< work 0) (res/Err (pz/zlib-work-err)))
+           ((fx> (pf/pngspec-interlace sp) 0) (res/Err "png: rows need a non-interlaced image"))
+           ((null idats) (res/Err "png: empty IDAT stream"))
+           ((or (fx< ori 1) (fx> ori 8) (fx< tw 1) (fx< th 1) (fx> tw (if turn h w)) (fx> th (if turn w h)))
+            (res/Err "png: invalid thumbnail size or orientation"))
+           (t
+            (let* ((ct (pf/pngspec-color-type sp)) (bd (pf/pngspec-bit-depth sp)) (och (pf/pngspec-out-ch sp)) (rb (pg/raw-row-bytes w ct bd))
+                   (n (if turn th tw)) (expected (fx* h (fx+ rb 1)))
+                   (pl (make-rowplan sp rb (pg/filter-bpp ct bd) (if (fx= och 2) 4 och)
+                                     (if (fx= ct 3) (fill-pal sp 0 (i64-vec-make 256 0)) (i64-vec-make 0 0))
+                                     (fill-cols w n (or (fx= ori 2) (fx= ori 3) (fx= ori 7) (fx= ori 8)) 0 (i64-vec-make n 0))
+                                     (if turn tw th) turn (or (fx= ori 3) (fx= ori 4) (fx= ori 6) (fx= ori 7)))))
+              (match (run-rows pl data idats expected work)
+                ((res/Err e) (res/Err (if (string-eq-at e 0 "png: ") e (cat "png: " e))))
+                ((res/Ok v)
+                 (let* ((err (u8-vec-u32-at v 0)) (o (fx+ 8 (fx* rb 3))) (m (fx- (u8-vec-len v) o)))
+                   (cond ((fx= err 1) (res/Err "png: invalid scanline filter type"))
+                         ((fx= err 2) (res/Err "png: palette index out of range"))
+                         (t (res/Ok (freeze-u8 (u8-vec-copy (u8-vec-make m 0) 0 v o m))))))))))))))))

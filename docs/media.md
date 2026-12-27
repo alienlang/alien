@@ -331,15 +331,15 @@ EXIF orientation even when an embedded thumbnail is present. Ordinary baseline
 
 Progressive JPEG exceeds the 16 MiB working-memory budget with its coefficient
 buffers. Lossy and lossless WebP exceed it while preparing full-resolution pixels.
-The PNG thumbnail path budgets a full raster before resizing. All six PNG
-fixtures, including screenshots with small compressed files, exceed both 16 MiB
-and the 536,870,912-unit work budget. HEIC is unsupported.
+PNG files that are not interlaced are decoded row by row into the thumbnail, so all
+six PNG fixtures work; an interlaced PNG of this size still needs its full raster.
+On the web, a file larger than the 16 MiB input buffer needs a larger `inCap`.
+HEIC is unsupported.
 
 The [thumbnail test](../tests/media/photo_thumbnail_test.aln) runs all 38 requests at the original
-12 MP and 48 MP sizes. Fourteen work. All 24 rejections report
-`AMM_ERR_LIMIT_EXCEEDED` with a working-memory diagnostic. Support for more
-layouts and reduced-size or row-wise decoding is in progress within the same
-budgets.
+12 MP and 48 MP sizes. Twenty-six work. All 12 rejections report
+`AMM_ERR_LIMIT_EXCEEDED` with a working-memory diagnostic. Row-wise decoding
+of progressive JPEG and WebP is in progress within the same budgets.
 
 For images that hit these limits, try a full decode and resize the decoded pixels.
 

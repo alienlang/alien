@@ -4,7 +4,7 @@
 (module png_decode
   (export PngDecoded pngdecoded-p pngdecoded-image pngdecoded-gamma pngdecoded-gamma-f64
           pngdecoded-srgb-intent pngdecoded-interlaced pngdecoded-color-type pngdecoded-bit-depth
-          png-decode png-decode-opts png-decode-work png-decode-image png-decode-image-opts
+          png-decode png-decode-opts png-decode-work PngScan pngscan-spec pngscan-idats png-scan png-decode-image png-decode-image-opts
           png-decode-batch-opts-par png-decode-batch-par
           png-decode-image-batch-opts-par png-decode-image-batch-par png-batch-waves)
 
@@ -240,6 +240,18 @@
       (pf/make-pngspec (i64-vec-ref s 1) (i64-vec-ref s 2) (i64-vec-ref s 3) (i64-vec-ref s 4) (i64-vec-ref s 5)
                        och od (ch-colorspace och) (pngst-plte st) (i64-vec-ref s 6) (st-flag? st 8)
                        (pngst-trns st) (i64-vec-ref s 7) (i64-vec-ref s 8) (i64-vec-ref s 9))))
+
+  ;; Checked header, palette and non-empty IDAT slices of a PNG, in stream order.
+  (struct PngScan (spec pf/PngSpec) (idats (list (pair i64 i64))))
+
+  ;; Scans every chunk of data (order, CRC-32, limits) like png-decode-opts, without decoding the image.
+  (def png-scan ((data str) (lim img/ImageLimits)) -> (res/Result PngScan str)
+    (if (not (valid-png-sig? data)) (err-r "png: invalid PNG signature")
+      (let ((sr (scan-chunks data (len data) 8 (init-st) lim)))
+        (if (res/err-p sr) (re-err sr)
+          (let* ((st (ok-get sr)) (s (pngst-s st)) (ct (i64-vec-ref s 4)) (a (st-flag? st 8)))
+            (res/Ok (make-pngscan (build-spec st (out-channels ct a) (if (fx= (i64-vec-ref s 3) 16) 16 8))
+                                  (reverse (pngst-idats st)))))))))
 
   ;; Wraps a validated Image result into PngDecoded with its reported metadata.
   (def- wrap-decoded ((im (res/Result img/Image str)) (gamma i64) (srgb i64) (interlaced bool) (ct i64)

@@ -1279,8 +1279,9 @@
       (edge 100 t (fx+ b 54) "turned thumbnail")
       (edge 100 nil b "stored thumbnail")
       (edge 4 t (fx+ b 258) "turned and resized thumbnail"))
-    ;; The whole sum is checked before the decode: a broken image stream is not reached when the work does not fit.
-    (let* ((broken (funcall mk (list (png-chunk "IDAT" (repeat-byte 7 20)) ex6))) (wb (base-of broken))
+    ;; The whole sum is checked before the decode: a broken image stream is not reached when the work does not fit. The picture is
+    ;; interlaced, because any other would be decoded by rows then, which turn for free.
+    (let* ((broken (make-raw-png 6 3 8 2 1 (list (png-chunk "IDAT" (repeat-byte 7 20)) ex6))) (wb (base-of broken))
            (err (lambda ((work i64)) -> str
                   (match (funcall thumb broken 100 t work) ((res/Err e) e) ((res/Ok _) "")))))
       (check (equal (funcall err (fx+ wb 53)) "tile: work budget exceeded") "turning is charged before the decode")
@@ -1800,7 +1801,7 @@
     (check (equal (err-text (mdc/decode-image p (funcall ml flat))) msg) "tiny data at the bound")
     (check (equal (err-text (mdc/decode-image p (funcall ml (fx- flat 1)))) "media: PNG work exceeds limit") "tiny data one under")
     (check (equal (funcall th flat) msg) "tiny data thumb at the bound")
-    (check (equal (funcall th (fx- flat 1)) "tile: work budget exceeded") "tiny data thumb one under")))
+    (check (equal (funcall th (fx- flat 1)) msg) "tiny data thumb one under, by rows")))
 
 ;; Encoders with a small symbol buffer write a dynamic block per 1 to 2 KB (zlib memLevel 4 and 5 on noise). Region and strips read a
 ;; picture of 21,760 such blocks at the default limits.

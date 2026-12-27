@@ -12,6 +12,7 @@
           pngbudget-width pngbudget-height pngbudget-out-ch pngbudget-out-depth pngbudget-norm-ch
           pngbudget-expected-bytes pngbudget-tot-idat pngbudget-working-bytes pngbudget-work
           pngbudget-preflight-work pngbudget-rem-work pngbudget-exif-pos pngbudget-base-work
+          pngbudget-rows-bytes pngbudget-rows-work
           sniff-format png-admit-budget png-admit-budget-with png-block-work decode-png-to-frame decode-png-to-frame-work
           decode-image decode-image-raster-limits-only-opts decode-image-raster-limits-only)
 
@@ -64,6 +65,7 @@
   ;; chunk within the 65,536 chunks exif-png-orientation reads, or 0. work covers any ordinary stream from the headers alone
   ;; (2,560 per IDAT byte); base-work leaves out the DEFLATE blocks, which decode-png-to-frame-work charges as it meets them,
   ;; and is never above work.
+  ;; rows-bytes and rows-work are the same two bounds for png-rows-thumb, without its output and blocks.
   (struct PngBudget
     (width i64)
     (height i64)
@@ -77,7 +79,9 @@
     (preflight-work i64)
     (rem-work i64)
     (exif-pos i64)
-    (base-work i64))
+    (base-work i64)
+    (rows-bytes i64)
+    (rows-work i64))
 
   ;; Non-inlined Result Err builder for PngBudget admission (prevents -Os inlining & ret-sroa bloat).
   (def- err-pbud ((msg str)) -> (res/Result PngBudget str)
@@ -253,7 +257,10 @@
                 (w-base0 (wsum4 w-com (mf/sat-work-mul 40 tot-idat) (mf/sat-work-mul 2 exp-s) 0))
                 (w-base (if (fx< w-png w-base0) w-png w-base0)))
            (res/Ok (make-PngBudget w h out-ch out-depth norm-ch exp-s tot-idat
-                                   b-png w-png w-pf rem-work exif-pos w-base)))))))
+                                   b-png w-png w-pf rem-work exif-pos w-base
+                                   ;; Window, tables, joined input and pages, plus six rows and the packed IDAT slices; 1 unit per input byte.
+                                   (bsum4 b-meta 589824 (mf/sat-bytes-mul 6 (mf/cap-align (fx+ raw-rb 1))) (mf/sat-bytes-mul 24 idat-cnt))
+                                   (mf/sat-work-add w-pf dlen))))))))
 
   ;; Debits 32 work units per PNG chunk and reads its four-byte type once after the header bounds check.
   ;; exif packs the offset of the first eXIf (low 35 bits) and the number of chunks seen, which stops at 65,536.

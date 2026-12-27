@@ -26,6 +26,7 @@
   (import media_decode_core :as mdc)
   (import media_exif_tiff :as mex)
   (import png_zlib :as pz)
+  (import png_rows :as pr)
   (import jpeg :as jpg)
   (import jpeg_idct :as idct)
   (import jpeg_color :as jcol)
@@ -1574,6 +1575,24 @@
                        (let ((pr (ok-get dr)))
                          (thumb-jpeg-finish lay (car pr) ew eh out-ch dec-out ori auto-orient tw th lim (cdr pr)))))))))))))
 
+  ;; Decodes a non-interlaced PNG thumbnail from rows, with about 0.6 MiB plus six rows of scratch (pngbudget-rows-bytes).
+  (def- thumb-png-rows ((data str) (bud mdc/PngBudget) (tw i64) (th i64) (ori i64) (turn bool)
+                        (lim TileLimits)) -> (res/Result ThumbResult str)
+    (let* ((ch (mdc/pngbudget-norm-ch bud)) (out (fx* (fx* tw th) ch)) (mwrk (tilelimits-max-work lim))
+           ;; Two copies of the output and one packed tap per column; 16 units per sampled byte.
+           (mem (fx+ (mdc/pngbudget-rows-bytes bud) (fx+ 4096 (fx+ (fxshl out 1) (fxshl (imax tw th) 3)))))
+           (wrk (fx+ (mdc/pngbudget-rows-work bud) (fxshl out 4))))
+      (cond
+        ((fx> mem (tilelimits-max-working-bytes lim)) (err-r "tile: working memory budget exceeded"))
+        ;; The rows alone cost one unit per byte, which png-rows-thumb charges together with the blocks.
+        ((fx> (fx+ wrk (mdc/pngbudget-expected-bytes bud)) mwrk) (err-r "tile: work budget exceeded"))
+        (t (let ((r (pr/png-rows-thumb data (img/image-limits-i64 (tilelimits-max-img-w lim) (tilelimits-max-img-h lim) 1073741824 8589934592)
+                                       tw th (if turn ori 1) (fx- mwrk wrk))))
+             (if (res/err-p r) (re-err r)
+               (let ((fr (mf/frame-make-packed tw th (cond ((fx= ch 1) 'gray8) ((fx= ch 3) 'rgb8) (t 'rgba8)) (ok-get r)
+                                               (mf/frame-limits tw th (fx* tw th) out))))
+                 (if (res/err-p fr) (re-err fr) (res/Ok (make-thumbresult (ok-get fr) ori turn))))))))))
+
   ;; PNG thumbnail route: composed admission via live media_decode_core/png-admit-budget-with + orient + ResizeBilinear.
   ;; The orientation comes from the eXIf that the admission walk passed, so a late eXIf needs no second, uncharged walk.
   (def- thumb-png ((data str) (n i64) (max-w i64) (max-h i64) (auto-orient bool)
@@ -1597,12 +1616,16 @@
                 (err-r "tile: thumbnail exceeds pixel or byte limit")
                 (let ((ad (thumb-admit-composed dw dh tw th ch (fx+ (mdc/pngbudget-working-bytes bud) ori-c)
                                                 (fx+ dec-wrk ori-c) mwrk lim)))
-                  (if (res/err-p ad) (re-err ad)
-                    ;; The decoder's blocks may use what orienting and resizing leave.
-                    (let* ((post (fx+ ori-c (ok-get ad)))
-                           (fr (mdc/decode-png-to-frame-work data flim-full (mdc/png-block-work bud post mwrk))))
-                      (if (res/err-p fr) (re-err fr)
-                        (thumb-finish-frame (ok-get fr) ori auto-orient tw th lim post))))))))))))
+                  (cond
+                    ((res/ok-p ad)
+                     ;; The decoder's blocks may use what orienting and resizing leave.
+                     (let* ((post (fx+ ori-c (ok-get ad)))
+                            (fr (mdc/decode-png-to-frame-work data flim-full (mdc/png-block-work bud post mwrk))))
+                       (if (res/err-p fr) (re-err fr)
+                         (thumb-finish-frame (ok-get fr) ori auto-orient tw th lim post))))
+                    ((mediaprobe-interlaced prb) (re-err ad))
+                    ;; An error of this route names the limit that keeps the picture from it, which may be another one than in ad.
+                    (t (thumb-png-rows data bud tw th ori (and auto-orient (fx> ori 1)) lim)))))))))))
 
   ;; WebP (VP8 / VP8L) thumbnail route: composed working-memory + work admission + orient + ResizeBilinear.
   (def- thumb-webp ((data str) (n i64) (max-w i64) (max-h i64) (auto-orient bool)

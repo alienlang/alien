@@ -325,6 +325,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - `make test-lib` now runs the media checks as five sections (`media_suites_a`, `media_wasm_a`, `media_suites_b`, `media_wasm_b` and `media_sdk`) instead of one section that timed out on a hosted 4-CPU machine. The sections are `--part` slices that partition the media runner, so every suite, wasm32 probe and freshness check still runs in the same modes, while `make test-media` keeps running the whole runner in one process.
 - ML mobile maps weights from sealed memfds on older Linux kernels.
 - Correct the mobile quickstarts and Web TypeScript import, restore Kotlin SDK compilation, and compile the AlienTouch Kit example in its bundle suite.
+- **Thumbnails of large PNG photos:** a PNG that is too large to decode as a whole within the working-memory limit is now
+  decoded row by row, straight into the thumbnail. PNG files of 48 megapixels work with the default 16 MiB, in all colour
+  types and bit depths and with EXIF orientation, and give the same pixels as resizing the full picture. Interlaced files
+  still need the memory for the whole picture.
 - **PNG thumbnails above 205 KB:** with the default limits, thumbnails of PNG files over about 205 KB of compressed data were
   refused because admission charged 2,560 work units per byte. The PNG decoder now charges each compressed block before it
   builds its tables, under the same work and memory limits. Region and strip decodes use the same accounting, so small PNGs

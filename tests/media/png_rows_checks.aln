@@ -1,0 +1,41 @@
+;;; tests/media/png_rows_checks.aln -- Runs of png_rows_test that need a process of their own, for run_media_tests.
+;;; The suite without the AVX2 kernels and without any (ALIEN_NO_HW_MEDIA=2 and 1), and the live heap of a decode against the
+;;; memory that its admission counts.
+
+(module png_rows_checks
+  (export env-and-heap-check)
+  (import sh :as sh)
+
+  ;; The number behind key in s, or -1.
+  (def- figure ((s str) (key str)) -> i64
+    (let ((i (string-find s key 0))) (if (fx< i 0) -1 (digits s (fx+ i (len key)) 0))))
+
+  ;; The decimal number a followed by the digits at s[i..].
+  (def- digits ((s str) (i i64) (a i64)) -> i64
+    (if (or (fx>= i (len s)) (fx< (byte s i) 48) (fx> (byte s i) 57)) a (digits s (fx+ i 1) (fx+ (fx* a 10) (fx- (byte s i) 48)))))
+
+  ;; Runs bin with args and the extra environment env, for at most 180 seconds.
+  (def- run ((to str) (bin str) (env (list (pair str str))) (args (list str))) -> any (!exec !fs-ro)
+    (sh/exec-in-dir "." env (cons to (cons "180" (cons bin args))) ""))
+
+  ;; Prints one result line, with both outputs of r after a failure; returns the failure count.
+  (def- report ((ok bool) (msg str) (r any)) -> i64 (!io)
+    (if ok (progn (print (cat "[PASS] png_rows_test " msg)) 0)
+      (progn (print (cat "[FAIL] png_rows_test " msg " (rc=" (str (at r 0)) ")")) (print (at r 1)) (print (at r 2)) 1)))
+
+  ;; Builds the suite with alien into tmp and runs both checks under the timeout executable to. Returns (failures skips).
+  (def env-and-heap-check ((to str) (alien str) (tmp str)) -> (list i64) (!io !fs !fs-ro !exec)
+    (let* ((dir (sh/path-join tmp "rowsenv")) (_ (sh/mkdir-p dir)) (bin (sh/path-join dir "rows")) (png (sh/path-join dir "heap.png"))
+           (b (sh/exec-cmd (list to "300" alien "-O2" "--strict-types" "--caps" "io,fs" "--lib-dir" "lib" "--lib-dir" "tests/media"
+                                 "--file" "tests/media/png_rows_test.aln" "--bin" bin) "")))
+      (if (not (= (at b 0) 0)) (list (report nil "build" b) 0)
+        (let* ((r2 (run to bin (list (cons "ALIEN_NO_HW_MEDIA" "2")) (list "--call" "main")))
+               (r1 (run to bin (list (cons "ALIEN_NO_HW_MEDIA" "1")) (list "--call" "main")))
+               (w (run to bin nil (list "--call" "main-heap-file" "--" png)))
+               (h (run to bin (list (cons "ALIEN_GC_STATS" "1")) (list "--call" "main-heap" "--" png)))
+               (out (cat (at h 1) (at h 2))) (peak (figure out "TRUE_PEAK_LIVE=")) (input (figure out " input=")) (adm (figure out " admitted=")))
+          (list (+ (report (and (= (at r2 0) 0) (fx>= (string-find (at r2 1) "MEDIA_PNG_ROWS_OK" 0) 0)) "without AVX2" r2)
+                   (report (and (= (at r1 0) 0) (fx>= (string-find (at r1 1) "MEDIA_PNG_ROWS_OK" 0) 0)) "without a kernel" r1)
+                   (report (and (= (at w 0) 0) (= (at h 0) 0) (fx> adm 0) (fx> peak input) (fx<= peak (fx+ input adm)))
+                           (cat "live heap " (str (fx- peak input)) " bytes above the input, " (str adm) " admitted") h))
+                0))))))
