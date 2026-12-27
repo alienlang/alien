@@ -155,11 +155,11 @@
     (make-snoderec (snoderec-tag n) (snoderec-val n) (snoderec-raw n) (snoderec-start n) (snoderec-end n)
                    (snoderec-line n) (snoderec-col n) (snoderec-lead n) trail))
 
-  ;; Appends two lists in order without mutating inputs.
+  ;; Prepends reversed comments to an existing suffix without mutating either list.
   (def- list-cat-rev ((rhead list) (tail list)) -> list
     (if (null rhead) tail (list-cat-rev (cdr rhead) (cons (car rhead) tail))))
 
-  ;; Concatenates two lists preserving order.
+  ;; Concatenates comment lists, reusing an input list when the other is empty.
   (def- list-cat ((a list) (b list)) -> list
     (cond
       ((null a) b)
@@ -405,12 +405,8 @@
 
   ;; Pushes one .aln string escape into sb (inline u16 stores matching parse-lisp's xa-std-unesc exactly).
   (def- push-aln-str-esc! ((sb !strbuf) (cc i64)) -> !strbuf
-    (cond
-      ((fx= cc 92) (strbuf-push-u16! sb 23644))
-      ((fx= cc 34) (strbuf-push-u16! sb 8796))
-      ((fx= cc 10) (strbuf-push-u16! sb 28252))
-      ((fx= cc 9) (strbuf-push-u16! sb 29788))
-      (t (strbuf-push-u16! sb 29276))))
+    (let ((escaped (cond ((fx= cc 10) 110) ((fx= cc 9) 116) ((fx= cc 13) 114) (t cc))))
+      (strbuf-push-u16! sb (fxor 92 (fxshl escaped 8)))))
 
   ;; Tail-recursively pushes a parse-lisp-safe .aln string literal into sb.
   (def- push-aln-str! ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
@@ -455,8 +451,6 @@
       ((fx= cc 110) 10)
       ((fx= cc 116) 9)
       ((fx= cc 114) 13)
-      ((fx= cc 34) 34)
-      ((fx= cc 92) 92)
       (t cc)))
 
   ;; Tail-recursively decodes an escaped string or |symbol| body into a strbuf.
@@ -464,9 +458,7 @@
     (let* ((e (scan-delim-run s idx n term))
            ((sb1 !strbuf) (if (fx> e idx) (strbuf-push-slice! sb s idx e) sb)))
       (cond
-        ((fx>= e n)
-         (values nil (if (fx= term 34) "Unterminated string literal" "Unterminated |symbol|")))
-        ((fx= (byte s e) term) (values (fx+ e 1) (strbuf-to-str sb1)))
+        ((and (fx< e n) (fx= (byte s e) term)) (values (fx+ e 1) (strbuf-to-str sb1)))
         ((fx>= (fx+ e 1) n)
          (values nil (if (fx= term 34) "Unterminated string literal" "Unterminated |symbol|")))
         (t
@@ -476,9 +468,7 @@
   (def- read-delimited ((s str) (idx i64) (n i64) (term i64)) -> (values (? i64) str)
     (let ((e (scan-delim-run s idx n term)))
       (cond
-        ((fx>= e n)
-         (values nil (if (fx= term 34) "Unterminated string literal" "Unterminated |symbol|")))
-        ((fx= (byte s e) term) (values (fx+ e 1) (sub s idx e)))
+        ((and (fx< e n) (fx= (byte s e) term)) (values (fx+ e 1) (sub s idx e)))
         ((fx>= (fx+ e 1) n)
          (values nil (if (fx= term 34) "Unterminated string literal" "Unterminated |symbol|")))
         (t
@@ -678,23 +668,22 @@
                        (t "()"))))
            (make-snode (if is-vec 'vec 'nil) nil raw fstart end fline
                        (if has-ic (fxor fcol 1073741824) fcol) flead nil)))
-        ((fx= (fxand k0 4) 0)
-         (let* ((r2 (if (null pre-close) ritems (attach-pre-close-comments ritems pre-close)))
-                (elems (rev-snode-list r2))
-                (cb (fxor (if (not (fx= (fxand k4 8) 0)) 1073741824 0)
-                          (if (and (not (null pre-close)) (comments-have-nonblank-p pre-close)) 1073741824 0))))
-           (make-snode (if is-vec 'vec 'list) elems "" fstart end fline (fxor fcol cb) flead nil)))
-        ((and (fx= k0 5) (frame-dot-penult-p ritems))
-         (let* ((r2 (if (null pre-close) ritems (attach-pre-close-comments ritems pre-close)))
-                (tail (undot-item (car r2)))
-                (pfx-elems (undot-rev (cdr (cdr r2)) nil))
-                (cb (fxor (snode-list-cmt-bit pfx-elems) (snode-child-cmt-bit tail))))
-           (make-snode 'dotted (cons pfx-elems tail) "" fstart end fline (fxor fcol cb) flead nil)))
         (t
          (let* ((r2 (if (null pre-close) ritems (attach-pre-close-comments ritems pre-close)))
-                (elems (undot-rev r2 nil)))
-           (make-snode (if is-vec 'vec 'list) elems "" fstart end fline
-                       (fxor fcol (snode-list-cmt-bit elems)) flead nil))))))
+                (has-dot (not (fx= (fxand k0 4) 0))))
+           (bind ((tag sym) (val any) (cb i64))
+                 (cond
+                   ((not has-dot)
+                    (values (if is-vec 'vec 'list) (rev-snode-list r2)
+                            (fxor (if (not (fx= (fxand k4 8) 0)) 1073741824 0)
+                                  (if (and (not (null pre-close)) (comments-have-nonblank-p pre-close)) 1073741824 0))))
+                   ((and (fx= k0 5) (frame-dot-penult-p ritems))
+                    (let ((tail (undot-item (car r2))) (elems (undot-rev (cdr (cdr r2)) nil)))
+                      (values 'dotted (cons elems tail) (fxor (snode-list-cmt-bit elems) (snode-child-cmt-bit tail)))))
+                   (t
+                    (let ((elems (undot-rev r2 nil)))
+                      (values (if is-vec 'vec 'list) elems (snode-list-cmt-bit elems)))))
+             (make-snode tag val "" fstart end fline (fxor fcol cb) flead nil)))))))
 
   ;; Compact 5-field parent frame (`fkd = fstart|(pkind4<<28)|(pfdepth<<32)`, `flc = fline|(fcol<<28)`; -33% size vs 8-field).
   (struct ParseFrame
@@ -768,9 +757,9 @@
         (if (null nidx) (vec 'err sv)
           (bind ((eline i64) (ecol i64)) (advance-pos s idx nidx line col)
             (let* ((raw (sub s idx nidx))
-                   (atom (if (fx= cc 124)
-                           (make-snode 'sym (sym-ascii-fold sv) raw idx nidx line col lead nil)
-                           (make-snode 'str sv raw idx nidx line col lead nil)))
+                   (bar-symbol (fx= cc 124))
+                   (atom (make-snode (if bar-symbol 'sym 'str) (if bar-symbol (sym-ascii-fold sv) sv)
+                                     raw idx nidx line col lead nil))
                    (node (if (null pfx) atom (wrap-prefixes atom pfx))))
               (attach-and-continue s (fxor nidx (fxand ikfp 4397778075648)) (fxor eline (fxshl ecol 28)) node items parents)))))))
 
@@ -880,18 +869,18 @@
 
   ;; Parses a complete .aln file (honoring a byte-0 #! shebang) into #(ok #(shebang nodes eof-comments)).
   (def parse-file ((src str)) -> (tuple sym any)
-    (let ((n (len src)))
-      (if (and (fx>= n 2) (string-eq-at src 0 "#!"))
-        (let* ((nl (string-find src "\n" 2))
-               (eol (if (fx< nl 0) n nl))
-               (sheb-end (if (and (fx> eol 2) (fx= (byte src (fx- eol 1)) 13)) (fx- eol 1) eol))
-               (sheb (sub src 0 sheb-end)))
-          (if (fx< eol n)
-            (let ((r (parse-loop src (fxor (fx+ eol 1) 4503599627370496) 268435458 nil nil nil)))
-              (if (eq (at r 0) 'ok) (let ((p (at r 1))) (vec 'ok (vec sheb (car p) (cdr p)))) r))
-            (vec 'ok (vec sheb nil nil))))
-        (let ((r (parse-loop src 0 268435457 nil nil nil)))
-          (if (eq (at r 0) 'ok) (let ((p (at r 1))) (vec 'ok (vec nil (car p) (cdr p)))) r)))))
+    (let* ((n (len src))
+           (has-shebang (and (fx>= n 2) (string-eq-at src 0 "#!")))
+           (nl (if has-shebang (string-find src "\n" 2) -1))
+           (eol (if (fx< nl 0) n nl))
+           (sheb (if has-shebang
+                   (sub src 0 (if (and (fx> eol 2) (fx= (byte src (fx- eol 1)) 13)) (fx- eol 1) eol))
+                   nil)))
+      (if (and has-shebang (fx< nl 0))
+        (vec 'ok (vec sheb nil nil))
+        (let ((r (parse-loop src (if has-shebang (fxor (fx+ nl 1) 4503599627370496) 0)
+                             (if has-shebang 268435458 268435457) nil nil nil)))
+          (if (eq (at r 0) 'ok) (let ((p (at r 1))) (vec 'ok (vec sheb (car p) (cdr p)))) r)))))
 
   ;; Zero-alloc end-scanner for "..." or |...| literals matching read-delimited; returns next index or -1 on EOF.
   (def- scan-delim-end ((s str) (idx i64) (n i64) (term i64)) -> i64
@@ -941,13 +930,10 @@
                (let ((end (bytes-scan-atom s next)))
                  (valid-sexpr-loop (i32-vec-set st top (valid-frame-bump (i32-vec-ref st top) 0))
                                    s end n top (fxand fp -1024)))))
-            ((39 96)
-             (let* ((fdepth (fxshr fp 10)) (np (fx+ (fxand fp 1023) 1)))
-               (if (fx> (fx+ fdepth np) 512) nil (valid-sexpr-loop st s next n top (fxor (fxshl fdepth 10) np)))))
-            ((44)
+            ((39 44 96)
              (let* ((fdepth (fxshr fp 10)) (np (fx+ (fxand fp 1023) 1)))
                (if (fx> (fx+ fdepth np) 512) nil
-                 (valid-sexpr-loop st s (if (and (fx< next n) (fx= (byte s next) 64)) (fx+ next 1) next)
+                 (valid-sexpr-loop st s (if (and (fx= cc 44) (fx< next n) (fx= (byte s next) 64)) (fx+ next 1) next)
                                    n top (fxor (fxshl fdepth 10) np)))))
             ((34 124)
              (let ((end (scan-delim-end s next n cc)))

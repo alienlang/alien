@@ -13,10 +13,6 @@
 
   ;; ---- Helpers ----
 
-  ;; Returns t iff v is a parser error vector #(err msg) (inline vec-len, zero rt_b_len call).
-  (def- err-p ((v any)) -> bool
-    (and (vecp v) (fx= (vec-len v) 2) (eq (at v 0) 'err)))
-
   ;; Sequential binding macro with (:try var expr) error propagation.
   (defmacro p-let* (bindings body)
     (let ((go (lambda (self bs)
@@ -28,7 +24,7 @@
                       (let ((v (car (cdr b)))
                             (e (car (cdr (cdr b)))))
                         (list 'let (list (list v e))
-                              (list 'if (list 'err-p v) v rest)))
+                              (list 'if (list 'pt/p-err-p v) v rest)))
                       (list 'let (list b) rest)))))))
       (go go bindings)))
 
@@ -106,10 +102,9 @@
   ;; Builds a call PNode for callee + args, emitting (funcall callee args...) when calling a shadowed local 'future'.
   (def- make-call-or-funcall ((is-shad-fut bool) (callee any) (args (list any))
                               (l0 i64) (c0 i64) (l1 i64) (c1 i64) (lead any) (trail any)) -> any
-    (if is-shad-fut
-      (pl/p-list (cons (pl/p-atom "funcall" l0 c0 l0 (fx+ c0 7) "" "" nil nil) (cons callee args))
-                 l0 c0 l1 c1 "" "" lead trail)
-      (pl/p-list (cons callee args) l0 c0 l1 c1 "" "" lead trail)))
+    (let ((call (cons callee args)))
+      (pl/p-list (if is-shad-fut (cons (pl/p-atom "funcall" l0 c0 l0 (fx+ c0 7) "" "" nil nil) call) call)
+                 l0 c0 l1 c1 "" "" lead trail)))
 
   ;; Rejects pipe/UFCS targeting the unshadowed 'future' special form so worker effect rules stay uniform.
   (def- check-not-future-special ((env any) (is-qual bool) (fnm str) (l0 i64) (c0 i64)) -> any
@@ -295,55 +290,41 @@
       ((pairp tr) tr)
       (t (list tr))))
 
-  ;; Prepends extra leading comments (lead + optional trail) onto PNode pn's lead slot, setting has-cmt bit 21.
-  (def- pn-prepend-lead ((pn any) (extra-lead any) (extra-trail any)) -> any
+  ;; Adds trivia at the chosen edge of a PNode, preserving its metadata and optional form slot.
+  (def- pn-add-trivia ((pn any) (extra-lead any) (extra-trail any) (leading bool)) -> any
     (let ((extra (append-cmts (trivia->list extra-lead) (trivia->list extra-trail))))
       (if (null extra)
         pn
         (let ((tag (at pn 0)))
-          (cond
-            ((eq tag 'emit)
-             (let ((en (at pn 1)))
-               (pl/p-emit (vec (at en 0) (at en 1) (at en 2) (at en 3) (at en 4) (at en 5)
-                               (at en 6) (at en 7) (append-cmts extra (trivia->list (at en 8))) (at en 9)
-                               (fxor (if (fx> (len en) 10) (at en 10) 1) 2097152)))))
-            ((eq tag 'lcall)
-             (vec 'lcall (at pn 1) (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6)
-                  (append-cmts extra (trivia->list (at pn 7))) (at pn 8)
-                  (at pn 9) (fxor (at pn 10) 2097152) (pl/pnode-fslot pn)))
-            ((fx> (vec-len pn) 11)
-             (vec tag (at pn 1) (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7)
-                  (append-cmts extra (trivia->list (at pn 8))) (at pn 9)
-                  (fxor (at pn 10) 2097152) (vec-ref pn 11)))
-            (t
-             (vec tag (at pn 1) (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7)
-                  (append-cmts extra (trivia->list (at pn 8))) (at pn 9)
-                  (fxor (at pn 10) 2097152))))))))
+          (if (eq tag 'emit)
+            (let* ((en (at pn 1))
+                   (lead (at en 8))
+                   (trail (at en 9)))
+              (pl/p-emit (vec (at en 0) (at en 1) (at en 2) (at en 3) (at en 4) (at en 5) (at en 6) (at en 7)
+                              (if leading (append-cmts extra (trivia->list lead)) lead)
+                              (if leading trail (append-cmts (trivia->list trail) extra))
+                              (fxor (if (fx> (len en) 10) (at en 10) 1) 2097152))))
+            (let* ((lcall (eq tag 'lcall))
+                   (lead-idx (if lcall 7 8))
+                   (trail-idx (fx+ lead-idx 1))
+                   (lead (if leading (append-cmts extra (trivia->list (at pn lead-idx))) (at pn lead-idx)))
+                   (trail (if leading (at pn trail-idx) (append-cmts (trivia->list (at pn trail-idx)) extra)))
+                   (slot7 (if lcall lead (at pn 7)))
+                   (slot8 (if lcall trail lead))
+                   (slot9 (if lcall (at pn 9) trail))
+                   (meta (fxor (at pn 10) 2097152)))
+              (if (or lcall (fx> (vec-len pn) 11))
+                (vec tag (at pn 1) (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) slot7 slot8 slot9 meta
+                     (if lcall (pl/pnode-fslot pn) (vec-ref pn 11)))
+                (vec tag (at pn 1) (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) slot7 slot8 slot9 meta))))))))
 
-  ;; Appends extra trailing comments (lead + optional trail) onto PNode pn's trail slot, setting has-cmt bit 21.
+  ;; Prepends comments to the leading trivia of pn.
+  (def- pn-prepend-lead ((pn any) (extra-lead any) (extra-trail any)) -> any
+    (pn-add-trivia pn extra-lead extra-trail t))
+
+  ;; Appends comments to the trailing trivia of pn.
   (def- pn-append-trail ((pn any) (extra-lead any) (extra-trail any)) -> any
-    (let ((extra (append-cmts (trivia->list extra-lead) (trivia->list extra-trail))))
-      (if (null extra)
-        pn
-        (let ((tag (at pn 0)))
-          (cond
-            ((eq tag 'emit)
-             (let ((en (at pn 1)))
-               (pl/p-emit (vec (at en 0) (at en 1) (at en 2) (at en 3) (at en 4) (at en 5)
-                               (at en 6) (at en 7) (at en 8) (append-cmts (trivia->list (at en 9)) extra)
-                               (fxor (if (fx> (len en) 10) (at en 10) 1) 2097152)))))
-            ((eq tag 'lcall)
-             (vec 'lcall (at pn 1) (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6)
-                  (at pn 7) (append-cmts (trivia->list (at pn 8)) extra)
-                  (at pn 9) (fxor (at pn 10) 2097152) (pl/pnode-fslot pn)))
-            ((fx> (vec-len pn) 11)
-             (vec tag (at pn 1) (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7)
-                  (at pn 8) (append-cmts (trivia->list (at pn 9)) extra)
-                  (fxor (at pn 10) 2097152) (vec-ref pn 11)))
-            (t
-             (vec tag (at pn 1) (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7)
-                  (at pn 8) (append-cmts (trivia->list (at pn 9)) extra)
-                  (fxor (at pn 10) 2097152))))))))
+    (pn-add-trivia pn extra-lead extra-trail nil))
 
   ;; Builds a binary operator PNode (lowering != to (not (equal lhs rhs)) and !== to (not (= lhs rhs))) preserving operator interior comments.
   (def- mk-binop ((op str) (lhs any) (rhs any) (op-l0 i64) (op-c0 i64) (op-l1 i64) (op-c1 i64)
@@ -573,7 +554,7 @@
                      (ps2 (pt/ps-skip2 ps)))
                 (parse-arg-list ps2 env acc stop ret-d (cons arg1 items))))
             (let ((r (parse-expr ps env acc nil)))
-              (if (err-p r) (values r nil 0 0 nil ps acc)
+              (if (pt/p-err-p r) (values r nil 0 0 nil ps acc)
                 (let* ((arg0 (vec-ref r 0)) (ps1 (vec-ref r 1)) (acc1 (vec-ref r 2))
                        (t1 (pt/ps-cur ps1)) (k1 (lx/tok-kind t1)))
                   (cond
@@ -954,7 +935,7 @@
 
   ;; Restores depth `d` on a non-error `#(pnode ps1 acc1)` result from a cold keyword form.
   (def- restore-d ((d i64) (r any)) -> any
-    (if (err-p r) r (vec (vec-ref r 0) (pt/ps-with-depth (vec-ref r 1) d) (vec-ref r 2))))
+    (if (pt/p-err-p r) r (vec (vec-ref r 0) (pt/ps-with-depth (vec-ref r 1) d) (vec-ref r 2))))
 
   ;; Dispatches an 'ident primary expression by first byte in O(1), avoiding 18 sequential keyword comparisons.
   (def- parse-ident-primary ((ps pt/ParseState) (env any) (acc any) (tail-p bool)) -> any
