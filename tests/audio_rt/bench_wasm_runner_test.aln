@@ -133,21 +133,23 @@
     (string-join (reverse acc) " ")
     (numbers bytes (fx+ i 1) (cons (str (f64->int (bytes-f64-at bytes (fx* 8 i)))) acc))))
 
-;; The bridge reports a status from any warmup or timed call apart from the other, ignores what an arm without a
-;; status returns, and makes exactly the calls it was asked for. The clock advances 2 ms per reading.
+;; The bridge reports both statuses, makes exactly the requested calls, and gives each arm its own monomorphic
+;; call site. The clock advances 2 ms per reading. This checks V8 even without the optional C++ toolchain.
 (def- check-timing ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
   (let* ((_c (write-file (work ctx "steps.cjs") "let now = 0;\nperformance.now = () => (now += 2);\n"))
          (_j (write-file (work ctx "counter.json") (counter-job)))
          (made (sh/exec-timeout 60 nil
                  (list (ctx-node ctx) "-e" "require('fs').writeFileSync(process.argv[1], process.argv[2], 'hex')"
                        (work ctx "counter.wasm") (counter-hex)) ""))
-         (r (sh/exec-in-dir (ctx-dir ctx) nil
-              (list "timeout" "60" (ctx-node ctx) "-r" "./steps.cjs" (src ctx "bench/audio_rt/bench_wasm.mjs")
-                    "counter.json" "counter.bin") "")))
-    (and (chk (and (fx= (at made 0) 0) (fx= (at r 0) 0)) (cat "counter job: " (at r 2)))
+         (r (sh/exec-in-dir (ctx-dir ctx) (list (cons "WATCH_LOG" "counter.log"))
+              (append (list "timeout" "60" (ctx-node ctx)) (feedback-flags)
+                      (list "-r" "./steps.cjs" "-r" "./feedback.cjs" (src ctx "bench/audio_rt/bench_wasm.mjs")
+                            "counter.json" "counter.bin")) "")))
+    (and (chk (and (fx= (at made 0) 0) (fx= (at r 0) 0)) (cat "counter job: " (at made 2) (at r 2)))
          (chk (equal (numbers (read-file (work ctx "counter.bin")) 0 nil) "1 0 2 2 0 1 2 2 0 0 2 2 0 0 2 2 1 1")
               (cat "counter job gave " (numbers (read-file (work ctx "counter.bin")) 0 nil)))
-         (pass "bridge reports every status and makes exactly the calls of a job"))))
+         (check-feedback (read-file (work ctx "counter.log")) (at r 1) 4)
+         (pass "bridge reports every status, makes exactly the calls of a job, and keeps four monomorphic arms"))))
 
 ;; The bridge stays small, parses, holds no statistics or checks, and refuses an operation it does not know.
 (def- check-bridge ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
@@ -165,25 +167,47 @@
               "bridge accepted an unknown operation")
          (pass "bridge is small and free of statistics and checks"))))
 
-;; Preload for Node with --allow-natives-syntax that records the function code of every arm. At exit it writes how many
-;; arms there were, how many source texts, and how many whose call site V8 has seen with one kernel only.
-(def- watch-source () -> str
+;; Record every attempt to construct code, even if Function throws. For timing jobs, also dump each run's V8 feedback
+;; on stdout. The refusal preload needs no V8 intrinsics and can only test what the bridge actually did.
+(def- watch-source ((feedback bool)) -> str
   (string-join
     (list "const sources = [], runs = [];"
           "globalThis.Function = new Proxy(Function, {"
           "  construct(target, args) {"
-          "    const make = Reflect.construct(target, args);"
           "    sources.push(args.join('\\n'));"
+          "    const make = Reflect.construct(target, args);"
           "    return (kernel) => { const run = make(kernel); runs.push(run); return run; };"
           "  },"
           "});"
           "process.on('exit', () => {"
-          "  const one = '[[\"Call\",\"MONOMORPHIC\"],null]';"
-          "  const single = runs.filter((run) => JSON.stringify(%GetFeedback(run)) === one);"
           "  require('fs').writeFileSync(process.env.WATCH_LOG,"
-          "    `${sources.length} arms, ${new Set(sources).size} sources, ${single.length} monomorphic`);"
+          "    `${sources.length} arms, ${new Set(sources).size} sources`);"
+          (if feedback "  for (const run of runs) %DebugPrint(run);" "")
           "});")
     "\n"))
+
+;; DebugPrint exposes the feedback vector on Node versions that do not provide GetFeedback. Allocate it even for
+;; a short job, so the check does not depend on how many invocations a V8 release needs before it starts profiling.
+(def- feedback-flags () -> (list str) (list "--allow-natives-syntax" "--no-lazy-feedback-allocation"))
+
+;; Count DebugPrint blocks with exactly one feedback slot, a monomorphic call. No dump or extra slots fail the check.
+(def- monomorphic-arms ((dump str) (pos i64) (slots i64) (ok i64)) -> i64
+  (let ((end (string-find dump "\n" pos)))
+    (cond
+      ((fx< end 0) (if (fx= slots 1) (fx+ ok 1) ok))
+      ((string-eq-at dump pos "DebugPrint: ")
+       (monomorphic-arms dump (fx+ end 1) 0 (if (fx= slots 1) (fx+ ok 1) ok)))
+      ((string-eq-at dump pos " - slot #")
+       (monomorphic-arms dump (fx+ end 1)
+         (if (and (fx= slots 0) (string-eq-at dump pos " - slot #0 Call MONOMORPHIC {")) 1 -1) ok))
+      (t (monomorphic-arms dump (fx+ end 1) slots ok)))))
+
+;; Check the source count and the actual V8 call sites independently.
+(def- check-feedback ((log str) (dump str) (n i64)) -> bool !io
+  (let* ((want (cat (str n) " arms, " (str n) " sources"))
+         (mono (monomorphic-arms dump 0 -1 0)))
+    (and (chk (equal log want) (cat "timed arms share function code: expected " want ", got " log))
+         (chk (fx= mono n) (cat "V8 call sites: expected " (str n) " monomorphic arms, got " (str mono))))))
 
 ;; Require that the bridge refuses each arm, given as JSON for its module and arguments, before it builds any code.
 (def- refuse-arms ((ctx Ctx) (arms (list (pair str str)))) -> bool (!io !fs !fs-ro !exec)
@@ -196,12 +220,12 @@
                       "{\"kind\":\"time\",\"warmup\":1,\"batches\":1,\"calls\":1,\"arms\":[" text "]}]}")))
            (_l (write-file (work ctx "arm.log") ""))
            (r (sh/exec-in-dir (ctx-dir ctx) (list (cons "WATCH_LOG" "arm.log"))
-                (list "timeout" "60" (ctx-node ctx) "--allow-natives-syntax" "-r" "./watch.cjs"
-                      (src ctx "bench/audio_rt/bench_wasm.mjs") "arm.json" "arm.bin") "")))
-      (and (chk (and (not (fx= (at r 0) 0)) (has-text (at r 2) "arm 0: module and arguments must be numbers")
-                     (equal (read-file (work ctx "arm.log")) "0 arms, 0 sources, 0 monomorphic")
-                     (not (sh/exists-p (work ctx "arm.bin"))))
-                (cat "bridge accepted the arm " text ": " (at r 2)))
+                (list "timeout" "60" (ctx-node ctx) "-r" "./watch.cjs"
+                      (src ctx "bench/audio_rt/bench_wasm.mjs") "arm.json" "arm.bin") ""))
+           (log (read-file (work ctx "arm.log"))))
+      (and (chk (and (fx= (at r 0) 1) (has-text (at r 2) "TypeError: arm 0: module and arguments must be numbers")
+                     (equal log "0 arms, 0 sources") (not (sh/exists-p (work ctx "arm.bin"))))
+                (cat "bridge did not reject arm before building code " text " (exit " (str (at r 0)) ", watch: " log "): " (at r 2)))
            (refuse-arms ctx (cdr arms))))))
 
 ;; Modules and argument lists that are not finite numbers, though most of them would convert to one.
@@ -684,15 +708,15 @@
          (want (expected ctx (cat "node-v" (version-of (ctx-node ctx))) counts))
          (more "tr '\\0' ' ' <\"/proc/$PPID/cmdline\" >>\"$0.limits\"\necho careful >&2")
          (_w (script (work ctx "watched")
-                     (cat "WATCH_LOG=\"$0.log\" " (quoted (ctx-node ctx)) " --allow-natives-syntax -r "
-                          (quoted (work ctx "clock.cjs")) " -r " (quoted (work ctx "watch.cjs")) " \"$@\"")))
+                     (cat "WATCH_LOG=\"$0.log\" " (quoted (ctx-node ctx)) " " (string-join (feedback-flags) " ") " -r "
+                          (quoted (work ctx "clock.cjs")) " -r " (quoted (work ctx "feedback.cjs"))
+                          " \"$@\" >\"$0.stdout\" || exit $?\nhead -n 1 \"$0.stdout\"")))
          (_n (fixed-engine ctx "notes" (ctx-node ctx) more))
          (watched (run ctx (inside ctx) "/" nil (bench-args ctx "watched" counts)))
          (noted (run ctx (inside ctx) "/" nil (bench-args ctx "notes" counts)))
-         (arms (read-file (work ctx "watched.log")))
          (limits (read-file (work ctx "notes.limits"))))
     (and (expect-report "watched engine" watched want)
-         (chk (equal arms "14 arms, 14 sources, 14 monomorphic") (cat "timed arms share function code: " arms))
+         (check-feedback (read-file (work ctx "watched.log")) (read-file (work ctx "watched.stdout")) 14)
          (chk (and (fx= (at noted 0) 0) (equal (without-cpp-size (at noted 1)) want)
                    (equal (at noted 2) "careful\ncareful\n"))
               (cat "stderr of a passing engine is not passed on: " (at noted 2)))
@@ -910,10 +934,12 @@
 
 ;; Run everything in dir.
 (def- suite ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+  (write-file (work ctx "watch.cjs") (watch-source nil))
+  (write-file (work ctx "feedback.cjs") (watch-source t))
   (and (check-builds ctx)
        (check-bridge ctx)
        (check-timing ctx)
-       (progn (write-file (work ctx "watch.cjs") (watch-source)) (refuse-arms ctx (bad-arms)))
+       (refuse-arms ctx (bad-arms))
        (check-numbers ctx)
        (check-statistics ctx)
        (check-ref-text ctx)
