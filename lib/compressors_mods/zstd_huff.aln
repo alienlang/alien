@@ -125,21 +125,25 @@
            (decode-quad-step ,table o14# bA2# bC2# bD2# bE2# pA2# pC2# pD2# pE2# bA3# bC3# bD3# bE3# pA3# pC3# pD3# pE3# o24#
              (decode-quad-step ,table o24# bA3# bC3# bD3# bE3# pA3# pC3# pD3# pE3# bA4# bC4# bD4# bE4# pA4# pC4# pD4# pE4# o34#
                (let* ((eA# (i32-vec-ref ,table (u64-to-fx (u64-shr bA4# 53))))
+                      (bA5# (u64-shl bA4# (u64 eA#)))
                       ((o5# !u8-vec) (u8-vec-set-u32 o34# pA4# (fxshr eA# 6)))
                       (,noa (fx+ pA4# (fxand (fxshr eA# 30) 3)))
-                      (,nap (fx- (fxor ,ap 7) (i64-ctz (u64-shl bA4# (u64 eA#)))))
+                      (,nap (fx- (fxor ,ap 7) (i64-ctz bA5#)))
                       (eC# (i32-vec-ref ,table (u64-to-fx (u64-shr bC4# 53))))
+                      (bC5# (u64-shl bC4# (u64 eC#)))
                       ((o6# !u8-vec) (u8-vec-set-u32 o5# pC4# (fxshr eC# 6)))
                       (,noc (fx+ pC4# (fxand (fxshr eC# 30) 3)))
-                      (,ncp (fx- (fxor ,cp 7) (i64-ctz (u64-shl bC4# (u64 eC#)))))
+                      (,ncp (fx- (fxor ,cp 7) (i64-ctz bC5#)))
                       (eD# (i32-vec-ref ,table (u64-to-fx (u64-shr bD4# 53))))
+                      (bD5# (u64-shl bD4# (u64 eD#)))
                       ((o7# !u8-vec) (u8-vec-set-u32 o6# pD4# (fxshr eD# 6)))
                       (,nod (fx+ pD4# (fxand (fxshr eD# 30) 3)))
-                      (,ndp (fx- (fxor ,dp 7) (i64-ctz (u64-shl bD4# (u64 eD#)))))
+                      (,ndp (fx- (fxor ,dp 7) (i64-ctz bD5#)))
                       (eE# (i32-vec-ref ,table (u64-to-fx (u64-shr bE4# 53))))
+                      (bE5# (u64-shl bE4# (u64 eE#)))
                       ((,nout !u8-vec) (u8-vec-set-u32 o7# pE4# (fxshr eE# 6)))
                       (,noe (fx+ pE4# (fxand (fxshr eE# 30) 3)))
-                      (,nep (fx- (fxor ,ep 7) (i64-ctz (u64-shl bE4# (u64 eE#))))))
+                      (,nep (fx- (fxor ,ep 7) (i64-ctz bE5#))))
                  ,body)))))))
 
   ;; 5-lookup/refill (5-15 symbols, max 55 + 7 = 62 < 64 bits) single-stream X3 on fused 3-symbol tab2, 0 (& 2047), 0 (& 63), 0 BCE.
@@ -284,14 +288,14 @@
             ((o1# !u8-vec) (u8-vec-set-u32 o0# (fx- u# 8) (fx+ ,cur 57))))
        (u8-vec-set-u32 o1# (fx- u# 4) ,pos)))
 
-  ;; 6-GPR-arg single-stream X3 inner loop on fused 8 KiB tab2 (`lf = lim16 | (floor7 << 28)`, 0 TLS spills, 0 LICM fallback).
-  (def- u8-x2-one-loop ((s str) (lf i64) (cur i64) (tab2 (&i32-vec 2048))
+  ;; 6-GPR-arg counted do-while single-stream X3 inner loop on fused 8 KiB tab2 (0 BCE on s & out, 0 LICM fallbacks).
+  (def- u8-x2-one-loop ((s str) (n i64) (cur i64) (tab2 (&i32-vec 2048))
                         (pos i64) (out !u8-vec)) -> !u8-vec
-    (let ((p0 (fxand pos 134217727)))
-      (if (and (fx<= p0 (fxand lf 134217727)) (fx>= cur (fxand (fxshr lf 28) 1073741823)))
-        (decode-lane-x2-5 s tab2 out cur p0 c1 pos1 o1
-          (u8-x2-one-loop s lf c1 tab2 pos1 o1))
-        (u8-x2-one-exit out (fxand cur 1073741823) p0))))
+    (decode-lane-x2-5 s tab2 out cur pos c1 pos1 o1
+      (let ((n1 (fx- n 1)))
+        (if (fx> n1 0)
+          (u8-x2-one-loop s n1 c1 tab2 pos1 o1)
+          (u8-x2-one-exit o1 c1 pos1)))))
 
   ;; Safe single-stream X3 (`tab3`) loop ceiling `limit - 16`: keeps all 5 4-byte `u32` stores strictly `< limit`.
   (defmacro u8-x2-lim16 (limit) `(fx- ,limit 16))
@@ -300,46 +304,59 @@
   (def- u8-x2-lim16-fn ((limit i64)) -> i64
     (u8-x2-lim16 limit))
 
-  ;; Single-stream u64 3-symbol loop writing 5-15 bytes per reload directly into out !u8-vec (zero-BCE IPA inner loop).
-  (def- u8-x2-one ((s str) (end i64) (floor64 i64) (cur i64) (tab2 (&i32-vec 2048))
-                   (depth i64) (mask i64) (orig (&i32-vec 2048)) (pos i64) (limit i64) (out !u8-vec)) -> !u8-vec
-    (let ((lim16 (u8-x2-lim16 limit)) (floor7 (fx- floor64 57)) (cur57 (fx- cur 57)) (slim64 (fxshl (fx- (len s) 8) 3)))
-      (if (or (fx< pos 0) (fx< lim16 0) (fx> pos lim16) (fx> lim16 134217711)
-              (fx< floor7 63) (fx> floor7 1073741823) (fx< cur 64) (fx< cur57 floor7) (fx< cur57 0)
-              (fx> cur57 slim64) (fx>= cur 1073741824)
-              (fx> lim16 (fx- (u8-vec-len out) 74)))
-        (u8-res-refill s end (fx- floor64 64) cur depth mask orig (fx- limit pos) pos out)
-        (let* (((o1 !u8-vec) (u8-x2-one-loop s (fxor lim16 (fxshl floor7 28)) cur57 tab2 pos out))
+  ;; Counted do-while single-stream X1 inner loop (5 sym/refill, 0 BCE on s & out, 0 LICM fallbacks).
+  (def- u8-x1-one-loop ((s str) (tab (&i32-vec 2048)) (sh i64) (n i64)
+                        (cur i64) (pos i64) (out !u8-vec)) -> !u8-vec
+    (decode-lane-x1-5 s tab sh out cur pos c1 o1
+      (let ((n1 (fx- n 1)))
+        (if (fx> n1 0)
+          (u8-x1-one-loop s tab sh n1 c1 (fx+ pos 5) o1)
+          (u8-x2-one-exit o1 c1 (fx+ pos 5))))))
+
+  ;; Unified dominating zero-BCE preheader for single-stream X2/X1 counted loops (mirrors `quad4-batch`, 0 duplicate inlining).
+  (def- u8-one-batch ((s str) (has-x2 bool) (tab (&i32-vec 2048)) (sh i64) (n0 i64)
+                      (cur0 i64) (pos0 i64) (out !u8-vec)) -> !u8-vec
+    (let* ((n (fxand n0 1048575))
+           (ap (fxand cur0 1073741823))
+           (oa (fxand pos0 134217727))
+           (lim (fx- (u8-vec-len out) 16))
+           (slim (fx- (len s) 8))
+           (slim64 (fxshl slim 3))
+           (olim (fx- lim (fxshl n 4))))
+      (cond
+        ((or (not (fx= (fxshr cur0 30) 0)) (fx< n 1) (fx> n 1048575) (fx< lim 0) (fx< slim 0)
+             (fx> oa olim) (fx< ap (fxshl n 6)) (fx> ap slim64))
+         (u8-x2-one-exit out cur0 oa))
+        (has-x2 (u8-x2-one-loop s n ap tab oa out))
+        (t (u8-x1-one-loop s tab sh n ap oa out)))))
+
+  ;; Unified single-stream X2/X1 batch driver writing directly into `out !u8-vec`, then finishing tail via `u8-res-refill`.
+  (def- u8-one-run ((s str) (has-x2 bool) (start i64) (end i64) (cur i64) (tab2 (&i32-vec 2048))
+                    (orig (&i32-vec 2048)) (depth i64) (pos i64) (limit i64) (out !u8-vec)) -> !u8-vec
+    (let* ((p8 (fxshl start 3)) (rem (fx- limit pos)) (min-r (if has-x2 16 5))
+           (sh (fx- 64 depth)) (lim16 (u8-x2-lim16 limit))
+           (n (if (or (fx< rem min-r) (fx< cur (fx+ p8 64)) (fx< pos 0) (fx> limit 134217727) (fx>= cur 1073741824)
+                      (if has-x2 (fx< lim16 0) (or (fx< sh 53) (fx> sh 63))))
+                0
+                (let* ((f0 (if has-x2 (fx+ p8 7) (fx- (fx+ p8 (fx* depth 5)) 57)))
+                       (floor7 (if (fx< f0 63) 63 f0))
+                       (cur57 (fx- cur 57))
+                       (lim (fx- (u8-vec-len out) 16))
+                       (no (if has-x2 (fx+ 1 (fxshr (fx- lim16 pos) 4)) (fxshr (fx* rem 13107) 16)))
+                       (md (fx- cur57 floor7))
+                       (nb (cond ((fx< md 0) 0)
+                                 (has-x2 (b/min-size (fxshr cur57 6) (fx+ 1 (fxshr md 6))))
+                                 (t (quad4-x1-nb md cur57 sh)))))
+                  (b/min-size 1048575 (b/min-size (b/min-size no nb) (fxshr (fx- lim pos) 4)))))))
+      (if (fx< n 1)
+        (u8-res-refill s end p8 cur depth (fx- (fxshl 1 depth) 1) orig rem pos out)
+        (let* (((o1 !u8-vec) (u8-one-batch s has-x2 (if has-x2 tab2 orig) sh n (fx- cur 57) pos out))
                (u (u8-vec-len o1))
                (c1 (u8-vec-u32-at o1 (fx- u 8)))
                (p1 (u8-vec-u32-at o1 (fx- u 4))))
-          (u8-res-refill s end (fx- floor64 64) c1 depth mask orig (fx- limit p1) p1 o1)))))
-
-  ;; 6-GPR-arg single-stream X1 inner loop (`lf = lim5 | (floor7 << 28)`, `ps = pos | (sh << 27)`, 5 sym/refill, 0 TLS spills, 0 BCE).
-  (def- u8-x1-one-loop ((s str) (lf i64) (cur i64) (tab (&i32-vec 2048))
-                        (ps i64) (out !u8-vec)) -> !u8-vec
-    (let ((p0 (fxand ps 134217727)))
-      (if (and (fx<= p0 (fxand lf 134217727)) (fx>= cur (fxand (fxshr lf 28) 1073741823)))
-        (decode-lane-x1-5 s tab (fxshr ps 27) out cur p0 c1 o1
-          (u8-x1-one-loop s lf c1 tab (fx+ ps 5) o1))
-        (u8-x2-one-exit out (fxand cur 1073741823) p0))))
-
-  ;; Single-stream u64 1-symbol loop writing 5 bytes per reload directly into out !u8-vec (zero build-tab2, 0-BCE IPA inner loop).
-  ;; Exact safe bit floor `max(63, p8 + 5*depth - 57)` keeps `cur1 >= 8 >= 0` and `cur_after >= p8`, draining up to 54 extra tail bits in 5-sym PWF!
-  (def- u8-x1-one ((s str) (end i64) (floor64 i64) (cur i64) (tab (&i32-vec 2048)) (sh i64) (depth i64) (mask i64)
-                   (pos i64) (limit i64) (out !u8-vec)) -> !u8-vec
-    (let* ((lim5 (fx- limit 5)) (f0 (fx- (fx+ (fx- floor64 64) (fx* depth 5)) 57))
-           (floor7 (if (fx< f0 63) 63 f0)) (cur57 (fx- cur 57)) (slim64 (fxshl (fx- (len s) 8) 3)))
-      (if (or (fx< pos 0) (fx< lim5 0) (fx> pos lim5) (fx> lim5 134217722)
-              (fx< floor7 63) (fx> floor7 1073741823) (fx< cur 64) (fx< cur57 floor7) (fx< cur57 0)
-              (fx> cur57 slim64) (fx>= cur 1073741824) (fx< sh 53) (fx> sh 63)
-              (fx> lim5 (fx- (u8-vec-len out) 74)))
-        (u8-res-refill s end (fx- floor64 64) cur depth mask tab (fx- limit pos) pos out)
-        (let* (((o1 !u8-vec) (u8-x1-one-loop s (fxor lim5 (fxshl floor7 28)) cur57 tab (fxor pos (fxshl sh 27)) out))
-               (u (u8-vec-len o1))
-               (c1 (u8-vec-u32-at o1 (fx- u 8)))
-               (p1 (u8-vec-u32-at o1 (fx- u 4))))
-          (u8-res-refill s end (fx- floor64 64) c1 depth mask tab (fx- limit p1) p1 o1)))))
+          (if (and (fx> p1 pos) (fx>= (fx- limit p1) min-r))
+            (u8-one-run s has-x2 start end c1 tab2 orig depth p1 limit o1)
+            (u8-res-refill s end p8 c1 depth (fx- (fxshl 1 depth) 1) orig (fx- limit p1) p1 o1))))))
 
   ;; Ensures an affine literal/workspace buffer has at least `need` bytes with amortized O(N) geometric growth, preserving existing bytes.
   (def- ensure-lit-buf ((buf !u8-vec) (need i64)) -> !u8-vec
@@ -350,14 +367,6 @@
                (nlen (if (fx> need capped) need capped))
                ((fresh !u8-vec) (u8-vec-make nlen 0)))
           (if (fx= u 0) fresh (u8-vec-copy fresh 0 buf 0 u))))))
-
-  ;; Finishes one stream tail (X2 or X1) directly into out !u8-vec.
-  (def- quad4-tail-one ((s str) (has-x2 bool) (start i64) (end i64) (cur i64) (tab2 (&i32-vec 2048))
-                        (orig (&i32-vec 2048)) (depth i64) (pos i64) (lim i64) (out !u8-vec)) -> !u8-vec
-    (let ((fl64 (fx+ (fxshl start 3) 64)) (mask (fx- (fxshl 1 depth) 1)))
-      (if has-x2
-        (u8-x2-one s end fl64 cur tab2 depth mask orig pos lim out)
-        (u8-x1-one s end fl64 cur orig (fx- 64 depth) depth mask pos lim out))))
 
   ;; Finishes all four stream tails directly into out !u8-vec with zero QuadEnd heap struct allocation (`has-x2` selects X2 vs X1).
   ;; `ac` packs the 40-bit start `a` and `c - a`; `de` and `ed` hold `d`, `e`, `end` relative to `a`, so inputs may exceed 2^28 B.
@@ -372,15 +381,15 @@
            (oa (fxand oac 134217727)) (oc (fxshr oac 27))
            (od (fxand ode 134217727)) (oe (fxshr ode 27))
            (u0 (u8-vec-len out))
-           ((o1 !u8-vec) (quad4-tail-one s has-x2 a c ap tab2 orig depth oa (fx+ lb left) out)))
+           ((o1 !u8-vec) (u8-one-run s has-x2 a c ap tab2 orig depth oa (fx+ lb left) out)))
       (if (not (fx= (u8-vec-len o1) u0)) (u8-vec-make 0 0)
-        (let (((o2 !u8-vec) (quad4-tail-one s has-x2 c d cp tab2 orig depth oc (fx+ lb (fxshl left 1)) o1)))
+        (let (((o2 !u8-vec) (u8-one-run s has-x2 c d cp tab2 orig depth oc (fx+ lb (fxshl left 1)) o1)))
           (if (not (fx= (u8-vec-len o2) u0)) (u8-vec-make 0 0)
-            (let (((o3 !u8-vec) (quad4-tail-one s has-x2 d e dp tab2 orig depth od (fx+ lb (fx* left 3)) o2)))
+            (let (((o3 !u8-vec) (u8-one-run s has-x2 d e dp tab2 orig depth od (fx+ lb (fx* left 3)) o2)))
               (cond
                 ((not (fx= (u8-vec-len o3) u0)) (u8-vec-make 0 0))
                 ((fx= last 0) (if (fx= ep (fxshl e 3)) o3 (u8-vec-make 0 0)))
-                (t (let (((o4 !u8-vec) (quad4-tail-one s has-x2 e end ep tab2 orig depth oe (fx+ lb total) o3)))
+                (t (let (((o4 !u8-vec) (u8-one-run s has-x2 e end ep tab2 orig depth oe (fx+ lb total) o3)))
                      (if (fx= (u8-vec-len o4) u0) o4 (u8-vec-make 0 0)))))))))))
 
   ;; Stores all 8 paused 4-stream cursors (restoring +57 bias) into the 32-byte trailer so quad4 loops stay 100% leaf.
@@ -466,7 +475,7 @@
   (defmacro lean-gensym-step (n)
     (if (<= n 0) `0 `(let ((g# (lean-gensym-step ,(- n 1)))) g#)))
 
-  (def- quad4-x2-lean-gensym-sync () -> i64 (lean-gensym-step 38))
+  (def- quad4-x2-lean-gensym-sync () -> i64 (lean-gensym-step 37))
 
   ;; Safe 4-stream X3 (`tab3`) batch count for minimum lane slack `mo`: `0` when `mo < 19`, else `(mo - 3) >> 4`,
   ;; guaranteeing `15 * no0 + 1 <= mo` (even the 5th lookup's 4-byte `u32` store never touches the next lane).
@@ -617,11 +626,9 @@
     (let ((cur (f/reverse-end s p end)) (p8 (fxshl p 3)))
       (cond ((or (fx< cur 0) (fx< lbase 0) (fx<= depth 0) (fx< (fx- cur p8) n)) (u8-vec-make 0 0))
             ((fx= n 0) (if (fx= cur p8) (ensure-lit-buf buf0 (fx+ lbase 128)) (u8-vec-make 0 0)))
-            (t (let* ((mask (fx- (fxshl 1 depth) 1)) (end-off (fx+ lbase n))
+            (t (let* ((end-off (fx+ lbase n))
                       ((buf !u8-vec) (ensure-lit-buf buf0 (fx+ end-off 128))) (u0 (u8-vec-len buf))
-                      ((o0 !u8-vec) (if has-x2
-                                      (u8-x2-one s end (fx+ p8 64) cur tab2 depth mask tab lbase end-off buf)
-                                      (u8-x1-one s end (fx+ p8 64) cur tab (fx- 64 depth) depth mask lbase end-off buf))))
+                      ((o0 !u8-vec) (u8-one-run s has-x2 p end cur tab2 tab depth lbase end-off buf)))
                  (if (fx= (u8-vec-len o0) u0) o0 (u8-vec-make 0 0)))))))
 
   ;; Decodes a single-stream Huffman literal section directly into reusable padded !u8-vec at lbase (len == 0 on error).
@@ -664,14 +671,19 @@
            (n1 (fx- n 1)))
       (if (fx> n1 0) (raw-to-u8-32 s n1 (fx+ q 32) (fx+ dpos 32) d4) d4)))
 
-  ;; Zero-allocation 32B/iter counted bulk copy + byte tail from `s[q..q+left)` into `dst[dpos..dpos+left)` (0 B/iter steady state).
+  ;; Single-branch counted do-while byte-tail copier (`n >= 1`, 0 LICM fallbacks).
+  (def- raw-to-u8-1 ((s str) (n i64) (q i64) (dpos i64) (dst !u8-vec)) -> !u8-vec
+    (let* (((d1 !u8-vec) (u8-vec-set dst dpos (byte s q)))
+           (n1 (fx- n 1)))
+      (if (fx> n1 0) (raw-to-u8-1 s n1 (fx+ q 1) (fx+ dpos 1) d1) d1)))
+
+  ;; Zero-allocation 32B/iter counted bulk copy + counted byte tail from `s[q..q+left)` into `dst[dpos..dpos+left)` (0 B/iter).
   (def raw-to-u8 ((s str) (q i64) (dpos i64) (left i64) (dst !u8-vec)) -> !u8-vec
-    (cond
-      ((fx>= left 32)
-       (let* ((n (fxshr left 5)) (n32 (fxshl n 5)))
-         (raw-to-u8 s (fx+ q n32) (fx+ dpos n32) (fx- left n32) (raw-to-u8-32 s n q dpos dst))))
-      ((fx> left 0) (raw-to-u8 s (fx+ q 1) (fx+ dpos 1) (fx- left 1) (u8-vec-set dst dpos (byte s q))))
-      (t dst)))
+    (let* ((n (if (fx>= left 32) (fxshr left 5) 0))
+           (n32 (fxshl n 5))
+           ((d1 !u8-vec) (if (fx> n 0) (raw-to-u8-32 s n q dpos dst) dst))
+           (rem (fx- left n32)))
+      (if (fx> rem 0) (raw-to-u8-1 s rem (fx+ q n32) (fx+ dpos n32) d1) d1)))
 
   ;; Adaptive X3/X2 table gate shared across stateless & workspace paths: skips wasteful `build-tab2` on high-entropy streams.
   (defmacro huff-want-x2? (depth n k fmt r min-n)
@@ -713,13 +725,15 @@
                                            tree)))
                              (values "" kind fmt start r n tree2))))))))))))
 
-  ;; Unpacks direct 4-bit weights into fscr[0..n) (n <= 128) with zero heap allocation.
-  (def- direct-wksp ((s str) (p i64) (i i64) (n i64) (fscr (!i32-vec 320))) -> (!i32-vec 320)
-    (if (fx>= i n)
-      (i32-vec-set fscr 255 n)
-      (let ((x (byte s (fx+ p (fxshr i 1)))))
-        (direct-wksp s p (fx+ i 1) n
-                     (i32-vec-set fscr (fxand i 255) (if (fx= (fxand i 1) 0) (fxshr x 4) (fxand x 15)))))))
+  ;; Unpacks `k` direct 4-bit weight bytes (`2k` nibbles) backwards into `fscr[0..2k)` (`pk = (p << 7) | k`, 3 params, 0 LICM fallbacks).
+  (def- direct-wksp ((s str) (pk i64) (fscr (!i32-vec 320))) -> (!i32-vec 320)
+    (let ((k (fxand pk 127)))
+      (if (fx= k 0) fscr
+        (let* ((k1 (fx- k 1))
+               (x (byte s (fx+ (fxshr pk 7) k1)))
+               (j (fxshl (fxand k1 63) 1))
+               ((f1 (!i32-vec 320)) (i32-vec-set fscr j (fxshr x 4))))
+          (direct-wksp s (fx- pk 1) (i32-vec-set f1 (fx+ j 1) (fxand x 15)))))))
 
   ;; Inline 2-symbol (lane A + lane C) step for `weight-loop-wksp` (`wfse_lg <= 6`, <= 12 bits/pair).
   (defmacro wfse-pair-step (fscr k b-in a-in c-in b-out a-out c-out f-out body)
@@ -885,7 +899,7 @@
                       (i32-vec-set fs0 255 -1)
                       (weight-loop-wksp s r floor second
                                         (fxor (f/bits-at s r first lg) (fxshl (f/bits-at s r second lg) 8)) fs0)))
-                  (direct-wksp s q 0 dn fscr)))
+                  (i32-vec-set (direct-wksp s (fxor (fxshl q 7) (fxshr (fx+ dn 1) 1)) fscr) 255 dn)))
                (cnt (i32-vec-ref fs1 255)))
           (if (fx< cnt 1)
             (i32-vec-set fs1 277 -1)
