@@ -1558,7 +1558,7 @@
 (def- xcl-add-leaders (m xs)
   (if (null xs) m (xcl-add-leaders (put m (car xs) t) (cdr xs))))
 
-;; Audit the leaf bytes code[p, p + size) at address addr: (vec ok-p errors n-insns n-verdicts need-helpers).
+;; Audit the leaf bytes code[p, p + size) at address addr: (vec ok-p errors n-insns n-verdicts need-helpers context).
 (def xcl-audit ((code str) (p i64) (size i64) (addr i64) (arch str) (sym str) pol)
   (xcl-audit-ex code p size addr arch sym pol nil nil -1))
 
@@ -1656,7 +1656,7 @@
                            (xav-append-fast (if (xcl-shim-has-call-kind-p (at r 0) 0 n 'tramp-catch-f) '("__xa_a64_tramp_catch_f") nil)
                              (if (xcl-shim-has-call-kind-p (at r 0) 0 n 'tramp-catch-r) '("__xa_a64_tramp_catch_r") nil))))))
                    nil)))
-    (vec (null errs3) errs3 n nv need-h)))
+    (vec (null errs3) errs3 n nv need-h cx)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; x86-64 decoder
@@ -2511,7 +2511,9 @@
 
 ;; Message for options of the leaf audit that do not go together, or nil.
 (def xcl-args-err ((cfg xai-cfg-map))
-  (if (and (not (null (get cfg "ct-leaf-hex"))) (pairp (get cfg "leaves")) (pairp (cdr (get cfg "leaves")))) "--ct-leaf-hex takes at most one --leaf" nil))
+  (cond ((and (not (null (get cfg "ct-leaf-hex"))) (pairp (get cfg "leaves")) (pairp (cdr (get cfg "leaves")))) "--ct-leaf-hex takes at most one --leaf")
+        ((and (get cfg "open-paths") (null (get cfg "ct-leaf")) (null (get cfg "ct-leaf-hex"))) "--open-paths needs --ct-leaf or --ct-leaf-hex")
+        (t nil)))
 
 ;; Help lines of the leaf audit.
 (def xcl-print-help () -> i64 !io
@@ -2522,6 +2524,8 @@
     (print "  --ct-leaf-hex <hex> Audit a raw instruction stream for --arch (default x86-64)")
     (print "  --leaf <sym>        With --ct-leaf: audit exactly these symbols (repeatable, each must exist); with")
     (print "                      --ct-leaf-hex: use the policy of this known leaf (at most one)")
+    (print "  --open-paths        With --ct-leaf and --leaf, or --ct-leaf-hex: also check every path of these x86-64 AEAD open")
+    (print "                      leaves (one tag check, 1 only after a match, output wiped on a mismatch)")
     0))
 
 ;; CT-taint abstract step for 32-bit memory-operand x86-64 ops `cmp-mi32` (390) and `or32-rm` (391).

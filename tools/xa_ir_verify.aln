@@ -203,7 +203,7 @@
          (m (put m "ct-hand" nil))
          (m (put m "ct-leaf" nil))
          (m (put m "ct-leaf-hex" nil))
-         (m (put m "leaves" nil)))
+         (m (put (put m "leaves" nil) "open-paths" nil)))
     m))
 
 ;; Parse a strictly positive decimal integer string for --jobs (capped at 16 to avoid 61-bit wraparound), returning nil on non-digits or overflow.
@@ -507,6 +507,7 @@
          (if (or (null rem) (get cfg "elf-mir")) (cons nil "expected one --verify-elf-mir <elf>")
            (xav-parse-args-loop (cdr rem) (put cfg "elf-mir" (car rem)))))
         ((xav-str-starts-with-p a "--ct-") (xav-parse-ct-args a rem cfg))
+        ((equal a "--open-paths") (xav-parse-args-loop rem (put cfg "open-paths" t)))
         ((equal a "--leaf")
          (if (null rem) (cons nil "missing value for --leaf")
            (xav-parse-args-loop (cdr rem) (put cfg "leaves" (xav-append-fast (get cfg "leaves") (list (car rem)))))))
@@ -1777,9 +1778,9 @@
           ((not (null (get cfg "ct-leaf")))
            (if (not (xav-file-exists-p (get cfg "ct-leaf")))
              (xav-err (cat "ELF file not found: " (get cfg "ct-leaf")))
-             (xav-finish nil t0 (xcl-run-elf (get cfg "ct-leaf") (get cfg "leaves")) (cat "ct-leaf " (get cfg "ct-leaf")))))
+             (xav-finish nil t0 (xcl-run-elf-mode (get cfg "ct-leaf") (get cfg "leaves") (get cfg "open-paths")) (cat "ct-leaf " (get cfg "ct-leaf")))))
           ((not (null (get cfg "ct-leaf-hex")))
-           (xav-finish nil t0 (xcl-run-hex (get cfg "ct-leaf-hex") (get cfg "arch") (if (null (get cfg "leaves")) nil (car (get cfg "leaves"))))
+           (xav-finish nil t0 (xcl-run-hex-mode (get cfg "ct-leaf-hex") (get cfg "arch") (if (null (get cfg "leaves")) nil (car (get cfg "leaves"))) (get cfg "open-paths"))
              "ct-leaf-hex"))
           ((or (get cfg "ct-all") (not (null (get cfg "ct-specs"))))
            (xav-run-ct-mode cfg t0))

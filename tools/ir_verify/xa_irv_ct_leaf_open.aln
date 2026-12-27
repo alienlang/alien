@@ -1,0 +1,324 @@
+;;; ============================================================================
+;;; Section 13c.3: what an x86-64 AEAD open leaf does on every path (alien-ir-verify --ct-leaf ... --open-paths)
+;;; ============================================================================
+;;; The pin of a large leaf (`xcl-reviewed`) rests on review. A person reads the parts that decide; this check covers the claims
+;;; that a reader would have to follow through thousands of instructions. For one value of is_decrypt it walks every path from
+;;; the entry and follows where each general register comes from: the context, one of its fields, the output buffer, the frame.
+;;; It fails unless
+;;;   1. there is one tag check, the branch on ((a ^ tag[0..8)) | (b ^ tag[8..16))) == 0 with a and b adjacent in the frame, and no
+;;;      path returns without it;
+;;;   2. a path returns 1 only after a match and 0 only after a mismatch;
+;;;   3. the leaf writes to nothing but its frame and the output;
+;;;   4. when a path wrote output before the check, a mismatch zeroes [out, out + in_len) before it returns, and after a mismatch
+;;;      nothing else is written there.
+;;; Not covered, and left to review and tests: that a and b are the right tag, that writes stay inside the output buffer, what the
+;;; vector code computes, and that every path ends: a loop that never returns is no error here. The leaf audit must pass first: its
+;;; bounds on the frame offsets of an access through a computed address are used here (`xol-ranges`). Such a store clears every
+;;; saved context pointer that it may touch, and one without bounds is an error.
+;;;
+;;; Origins (i64, 0 = not known): 1 context, 3 frame address, 5 flags of the tag check, 6 / 7 / 8 flags of a compare that came out
+;;; below / equal / above, 2000 + k field k of the context (k a multiple of 8 below 200), 4000 + k that pointer moved, 8000 + c the
+;;; constant c in 0..255, and with the frame offset d of `xol-frame-p` biased by 2^20: 10^7 + d a frame word, 2 * 10^7 + d and 3 * 10^7 + d that word xor the first / second half of
+;;; the tag. A state maps register keys, 80 (flags), 99 (stack pointer less its entry value) and 10^6 - offset (frame words holding the
+;;; context) to origins. No two kinds share a number, and a load from any other offset has origin 0. Phases: 0 before the check, 1 the same with output written, 2 after a match, 3 after a mismatch, 4 after a
+;;; mismatch with output still to be wiped.
+
+;; Context offsets that hold pointers: key, nonce, aad, in, out, tag, key cache.
+(def- xol-ptr-p ((k i64)) -> bool (or (fx= k 0) (fx= k 8) (fx= k 16) (fx= k 32) (fx= k 48) (fx= k 56) (fx= k 88)))
+
+;; True when the w bytes at entry-relative offset o lie in the part of the stack that origins and state keys can name.
+(def- xol-frame-p ((o i64) (w i64)) -> bool (and (fx>= o -1048576) (fx> w 0) (fx<= (fx+ o w) 0)))
+
+;; Origin of a pointer with origin v moved by some amount, 0 when it is not a pointer.
+(def- xol-moved ((v i64)) -> i64
+  (cond ((fx= v 3) 3) ((and (fx>= v 2000) (fx< v 2200) (xol-ptr-p (fx- v 2000))) (fx+ v 2000)) ((and (fx>= v 4000) (fx< v 4200)) v) (t 0)))
+
+;; True for the output pointer, moved or not.
+(def- xol-out-p ((v i64)) -> bool (or (fx= v 2048) (fx= v 4048)))
+
+;; Origin of register key k in state st; the stack pointer is a frame address.
+(def- xol-reg (st (k i64)) -> i64 (if (fx= k 4) 3 (get-or st k 0)))
+
+;; Origin of the constant c.
+(def- xol-const ((c i64)) -> i64 (if (and (fx>= c 0) (fx< c 256)) (fx+ 8000 c) 0))
+
+;; Flags of the unsigned compare of a value of origin v with c, 0 when v is not a constant.
+(def- xol-cmp ((v i64) (c i64)) -> i64
+  (cond ((or (fx< v 8000) (fx> v 8255) (fx< c 0)) 0) ((fx< (fx- v 8000) c) 6) ((fx= (fx- v 8000) c) 7) (t 8)))
+
+;; Origin of the register result of instruction x in state st when is_decrypt = mode.
+(def- xol-value (x st (mode i64)) -> i64
+  (let* ((op (at x 1)) (m (at x 4)) (ss (at x 3)) (d (if (null (at x 2)) -1 (car (at x 2)))) (old (xol-reg st d)))
+    (if (null m)
+      (cond
+        ((and (fx= op 1) (pairp ss) (null (cdr ss))) (xol-reg st (car ss)))
+        ((fx= op 2) (xol-const (at x 9)))
+        ((fx= op 11) (xol-moved old))
+        ((and (fx= op 15) (pairp ss) (pairp (cdr ss)))
+         (let ((a (xol-moved (xol-reg st (car ss)))) (b (xol-moved (xol-reg st (cadr ss))))) (cond ((fx= a 0) b) ((fx= b 0) a) (t 0))))
+        (t 0))
+      (let* ((b (xol-reg st (at m 0))) (dp (at m 2)) (plain (and (fx= (at m 1) -1) (fx= (at m 3) 8) (fx= (at m 4) 1))))
+        (cond
+          ((fx= op 12) (if (fx< (at m 0) 0) 0 (xol-moved b)))
+          ((not plain) 0)
+          ((and (fx= op 1) (fx= b 1)) (cond ((fx= dp 64) (xol-const mode)) ((and (fx>= dp 0) (fx< dp 200) (fx= (fxand dp 7) 0)) (fx+ 2000 dp)) (t 0)))
+          ((and (fx= op 1) (fx= (at m 0) 4))
+           (let ((o (fx+ (get-or st 99 0) dp))) (cond ((not (xol-frame-p o 8)) 0) ((fx= (get-or st (fx- 1000000 o) 0) 1) 1) (t (fx+ 11048576 o)))))
+          ((and (equal (at x 6) "xor") (fx= b 2056) (fx>= old 10000000) (fx< old 20000000))
+           (cond ((fx= dp 0) (fx+ old 10000000)) ((fx= dp 8) (fx+ old 20000000)) (t 0)))
+          (t 0))))))
+
+;; Flags after instruction x in state st.
+(def- xol-flags (x st) -> i64
+  (let ((c (at x 10)) (ss (at x 3)))
+    (cond
+      ((and (vecp c) (fx= (at c 1) -1) (null (at x 4))) (xol-cmp (xol-reg st (at c 0)) (if (fx= (at c 2) -2) 0 (at c 2))))
+      ((and (at x 7) (equal (at x 6) "or") (pairp ss) (pairp (cdr ss)))
+       (let* ((a (xol-reg st (car ss))) (b (xol-reg st (cadr ss))) (lo (if (fx< a b) a b)) (hi (if (fx< a b) b a)))
+         (if (and (fx>= lo 20000000) (fx< lo 30000000) (fx= hi (fx+ lo 10000008))) 5 0)))
+      (t 0))))
+
+;; State st without keys ks.
+(def- xol-drop (st ks) (if (null ks) st (xol-drop (put st (car ks) 0) (cdr ks))))
+
+;; State st after a store of w bytes at entry-relative frame offset o: no word it touches holds the context any more.
+(def- xol-clobber (st (o i64) (e i64)) (if (fx>= o e) st (xol-clobber (if (fx= (get-or st (fx- 1000000 o) 0) 0) st (put st (fx- 1000000 o) 0)) (fx+ o 1) e)))
+
+;; Which way a branch of class cls goes on flags f: 1 taken, 0 not taken, -1 either.
+(def- xol-taken ((f i64) (cls i64)) -> i64
+  (let ((r (lambda ((b bool)) -> i64 (if b 1 0))))
+    (cond
+      ((or (fx< f 6) (fx> f 8)) -1)
+      ((fx= cls 5) (r (fx= f 7)))
+      ((fx= cls 6) (r (not (fx= f 7))))
+      ((fx= cls 1) (r (fx= f 6)))
+      ((fx= cls 2) (r (not (fx= f 6))))
+      ((fx= cls 3) (r (not (fx= f 8))))
+      ((fx= cls 4) (r (fx= f 8)))
+      (t -1))))
+
+;; What origins v and w have in common: a pointer and the same pointer moved give the moved one.
+(def- xol-common ((v i64) (w i64)) -> i64 (cond ((fx= v w) v) ((and (fx= (xol-moved v) (xol-moved w)) (not (fx= (xol-moved v) 0))) (xol-moved v)) (t 0)))
+
+;; What states a and b have in common.
+(def- xol-meet (a b) (map-fold (lambda (m (k i64) (v i64)) (let ((u (xol-common v (get-or b k 0)))) (if (fx= u v) m (put m k u)))) a a))
+
+;; True when states a and b hold the same origins, given that a is a meet of b.
+(def- xol-same-p (a b) -> bool (map-fold (lambda ((ok bool) (k i64) (v i64)) -> bool (and ok (fx= (get-or a k 0) v))) t b))
+
+;; Add error msg at instruction i to context c once.
+(def- xol-err (c (i i64) (msg str))
+  (let ((s (cat "+0x" (xcl-hex (at (get (get c "ins") i) 11)) ": " msg))) (if (member s (get c "errs")) c (put c "errs" (cons s (get c "errs"))))))
+
+;; Note instruction i in the fact set k of c.
+(def- xol-note (c (k str) (i i64)) (put c k (put (get c k) i t)))
+
+;; Continue at instruction j in phase p with state st.
+(def- xol-push (c (j i64) (p i64) st)
+  (let* ((k (fx+ (fx* j 8) p)) (old (get (get c "st") k)) (nw (if (null old) st (xol-meet old st))))
+    (if (and (not (null old)) (xol-same-p nw old)) c
+      (put (put c "st" (put (get c "st") k nw)) "wl" (cons k (get c "wl"))))))
+
+;; Effect of the store or `rep stosb` of instruction x at i: (vec c st p).
+(def- xol-store (c x (i i64) (p i64) st)
+  (let* ((m (at x 4)) (outw (lambda () (cond ((fx< p 2) (vec (xol-note c "pre" i) st 1)) ((fx= p 2) (vec (xol-note c "post" i) st p))
+                                             (t (vec (xol-err c i "output written after a tag mismatch") st p))))))
+    (cond
+      ((fx= (at x 1) 10)
+       (cond
+         ((and (fx>= p 3) (equal (xcl-ins-hex (get c "ins") (get c "n") (get c "code") (get c "p") i) "f3aa")
+               (fx= (xol-reg st 7) 2048) (fx= (xol-reg st 1) 2040) (fx= (xol-reg st 0) 8000)) (vec (xol-note c "wipe" i) st 3))
+         (t (vec (xol-err c i "rep stos that is not the wipe of the output after a mismatch") st p))))
+      ((fx= (at x 1) 8)
+       (let ((o (fx- (get-or st 99 0) 8)))
+         (if (xol-frame-p o 8) (vec c (put (xol-clobber st (fx- o 7) (fx+ o 8)) 99 o) p) (vec (xol-err c i "push above the frame, or too far below it") st p))))
+      ((or (null m) (fx< (at m 4) 2)) (vec c st p))
+      ((and (fx= (at m 0) 4) (fx= (at m 1) -1))
+       (let* ((o (fx+ (get-or st 99 0) (at m 2))) (w (at m 3)) (in-p (xol-frame-p o w)) (st1 (if in-p (xol-clobber st (fx- o 7) (fx+ o w)) st)))
+         (cond
+           ((not in-p) (vec (xol-err c i "store above the frame, too far below it, or of unknown size") st p))
+           ((and (fx= (at x 1) 1) (fx= w 8) (pairp (at x 3)) (fx= (xol-reg st (car (at x 3))) 1)) (vec c (put st1 (fx- 1000000 o) 1) p))
+           (t (vec c st1 p)))))
+      ((fx= (xol-reg st (at m 0)) 3)
+       (let ((r (get (get c "rng") i)))
+         (if (or (null r) (not (xol-frame-p (car r) (at m 3))) (not (xol-frame-p (cdr r) (at m 3)))) (vec (xol-err c i "store into the frame at an offset that the leaf audit does not bound") st p)
+           (vec c (xol-clobber st (fx- (car r) 7) (fx+ (cdr r) (at m 3))) p))))
+      ((xol-out-p (xol-reg st (at m 0))) (outw))
+      (t (vec (xol-err c i "store that is neither in the frame nor to the output") st p)))))
+
+;; Run the return at i.
+(def- xol-ret (c (i i64) (p i64) st)
+  (let ((a (xol-reg st 0)) (c1 (if (fx= (get-or st 99 0) 0) c (xol-err c i "unbalanced stack at ret"))))
+    (cond
+      ((fx< p 2) (xol-err c1 i "returns without a tag check"))
+      ((fx= p 2) (if (fx= a 8001) (xol-note c1 "ok" i) (xol-err c1 i "a match does not return 1")))
+      ((fx= p 4) (xol-err c1 i "a mismatch returns with output not wiped"))
+      ((fx= a 8000) (xol-note c1 "bad" i))
+      (t (xol-err c1 i "a mismatch does not return 0")))))
+
+;; Run instruction i in phase p with state st0.
+(def- xol-step (c (i i64) (p0 i64) st0 (mode i64))
+  (let* ((x (get (get c "ins") i)) (op (at x 1)) (ds (at x 2)))
+    (cond
+      ((fx= op 6) (xol-ret c i p0 st0))
+      ((fx= op 5) (xol-push c (at x 5) p0 st0))
+      ((fx= op 3)
+       (let ((f (get-or st0 80 0)) (cls (at x 9)) (n (fx+ i 1)) (j (at x 5)))
+         (if (fx= f 5)
+           (cond
+             ((fx> p0 1) (xol-err c i "second tag check"))
+             ((not (or (fx= cls 5) (fx= cls 6))) (xol-err c i "tag check with another condition than equal or not equal"))
+             (t (let ((eq-to (if (fx= cls 5) j n)) (ne-to (if (fx= cls 5) n j)))
+                  (xol-push (xol-push (xol-note c "check" i) eq-to 2 st0) ne-to (if (fx= p0 0) 3 4) st0))))
+           (let* ((tk (xol-taken f cls)) (c1 (if (fx= tk 0) c (xol-push c j p0 st0)))) (if (fx= tk 1) c1 (xol-push c1 n p0 st0))))))
+      ((fx= op 4) (xol-err c i "branch form not followed"))
+      ((fx= op 18) (xol-err c i "call"))
+      (t
+       (let* ((r (xol-store c x i p0 st0)) (c1 (at r 0)) (st1 (at r 1)) (sp-w (or (xcl-int-in-p 4 ds) (xcl-int-in-p 4 (if (null (at x 8)) nil (at x 8)))))
+              (v (if (or (null ds) (fx= op 10)) 0 (xol-value x st0 mode))) (f (xol-flags x st0)) (fl-w (xcl-int-in-p 80 ds))
+              (st2 (xol-drop (xol-drop st1 (if (null (at x 8)) nil (at x 8))) ds))
+              (st3 (if (and (pairp ds) (fx< (car ds) 16) (not (fx= (car ds) 4))) (put st2 (car ds) v) st2))
+              (st4 (if fl-w (put st3 80 f) st3)))
+         (cond
+           ((and sp-w (fx= op 11)) (xol-push c1 (fx+ i 1) (at r 2) (put st4 99 (fx+ (get-or st0 99 0) (at x 9)))))
+           (sp-w (xol-err c1 i "stack pointer set in a way that is not followed"))
+           ((fx= op 9) (xol-push c1 (fx+ i 1) (at r 2) (put (xol-drop st4 ds) 99 (fx+ (get-or st0 99 0) 8))))
+           (t (xol-push c1 (fx+ i 1) (at r 2) st4))))))))
+
+;; Run the worklist to its end.
+(def- xol-fix (c (mode i64) (fuel i64))
+  (let ((wl (get c "wl")))
+    (cond ((null wl) c) ((fx= fuel 0) (xol-err c 0 "paths did not converge"))
+          (t (let ((k (car wl)))
+               (if (fx>= (fxshr k 3) (get c "n")) (xol-err (put c "wl" nil) 0 "a path runs past the end")
+                 (xol-fix (xol-step (put c "wl" (cdr wl)) (fxshr k 3) (fxand k 7) (get (get c "st") k) mode) mode (fx- fuel 1))))))))
+
+;; Frame offsets that each access of the leaf audit cx may start at: a map from instruction to (lo . hi), from all of its states.
+(def- xol-ranges (cx) (map-fold (lambda (m (k i64) st) (xol-ranges-from cx (fxshr k 3) st m)) (map) (get cx "st")))
+
+;; `xol-ranges` for the instructions from i to the next leader or jump, entered in state st of the leaf audit.
+(def- xol-ranges-from (cx (i i64) st m)
+  (if (fx>= i (get cx "n")) m
+    (let* ((x (get (get cx "ins") i)) (op (at x 1)) (a (if (or (null (at x 4)) (fx< (at (at x 4) 0) 0)) nil (xcl-ea st (at x 4)))) (old (get m i))
+           (m1 (if (or (null a) (not (fx= (at a 0) 0))) m
+                 (put m i (if (null old) (cons (at a 1) (at a 2)) (cons (xcl-min (car old) (at a 1)) (xcl-max (cdr old) (at a 2))))))))
+      (if (or (fx= op 3) (fx= op 5) (fx= op 6) (fx= op 7) (fx>= op 18) (has (get cx "lead") (fx+ i 1))) m1
+        (xol-ranges-from cx (fx+ i 1) (car (xcl-step st x (get cx "av"))) m1)))))
+
+;; Instructions i..n-1 as text that does not depend on how a jump is encoded: its condition and target, else the bytes.
+(def- xol-program (ins (n i64) (code str) (p i64) (i i64) acc) -> str
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (let* ((x (get ins i)) (h (xcl-ins-hex ins n code p i)) (op (at x 1)))
+      (xol-program ins n code p (fx+ i 1)
+        (cons (cat (cond ((fx= op 5) (cat "jmp " (str (at x 5)))) ((fx= op 3) (cat "j" (if (equal (sub h 0 2) "0f") (sub h 3 4) (sub h 1 2)) " " (str (at x 5)))) (t h)) "\n") acc)))))
+
+;; Paths of the open leaf code[p, p + size) for one mode: (vec errors facts-line), errors nil when all rules hold.
+(def xcl-open-paths ((code str) (p i64) (size i64) (sym str) (mode i64))
+  (let* ((pol (vec 1 1)) (d (xcl-dec-loop code p (fx+ p size) p 0 "x86-64" 0 (map) (map) nil)) (n (at d 2))
+         (r (xcl-resolve-ex (at d 0) (at d 1) n 0 0 (put (map) 0 t) (at d 3) "x86-64" pol nil)))
+    (if (or (fx= n 0) (not (null (at r 2)))) (vec (list ": code that the leaf audit rejects") "")
+      (let* ((c0 (xcl-cx-new (list "ins" (at r 0) "n" n "code" code "p" p "rng" (xol-ranges (at (xcl-audit code p size 0 "x86-64" sym pol) 5)) "errs" nil "st" (map) "wl" nil "pre" (map) "post" (map) "wipe" (map)
+                                   "check" (map) "ok" (map) "bad" (map)) (map)))
+             (c (xol-fix (xol-push c0 0 0 (put (put (map) 7 1) 99 0)) mode 400000)) (num (lambda ((k str)) -> i64 (map-len (get c k))))
+             (more (cond ((not (null (get c "errs"))) nil) ((not (fx= (num "check") 1)) (list (cat ": " (str (num "check")) " tag checks, not one")))
+                         ((or (fx= (num "ok") 0) (fx= (num "bad") 0)) (list ": no return after a match, or none after a mismatch")) (t nil)))
+             (at-s (map-fold (lambda ((s str) (i i64) _v) -> str (cat "+0x" (xcl-hex (at (get (at r 0) i) 11)))) "" (get c "check"))))
+        (vec (xav-append-fast (reverse (get c "errs")) more)
+             (cat "is_decrypt=" (str mode) ": one tag check at " at-s ", output stores before it " (str (num "pre")) ", after a match " (str (num "post"))
+                  ", wiped on a mismatch " (if (fx> (num "wipe") 0) "yes" "no") ", program " (sub (xcl-hex-bytes (sha256 (xol-program (at r 0) n code p 0 nil)) 0 nil) 0 16)))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Self-test
+;;; ---------------------------------------------------------------------------
+
+;; A small open leaf that decrypts first unless is_decrypt = 2 passes in both modes, and the same code with near jumps is the
+;; same program. Each edit breaks one rule and must fail with its message; removing the wipe is no fault when nothing was written.
+(def xcl-open-paths-selftest-ok-p () -> bool
+  (let* ((leaf (cat "534883ec4048897c24304c8b4740488b7720488b4f28488b7f304983f80274194883f90074130fb60688074883c6014883c7"
+              "014883e901ebe74883f90872034831c94989e24983c2104901ca418802f30f7f442410488b442430488b50384c8b4c241048"
+              "8b5c24184c330a48335a0841bb010000004909d97410488b4828488b78304831c0f3aa4d31db4c89d84883c4405bc3"))
+         (near (cat "534883ec4048897c24304c8b4740488b7720488b4f28488b7f304983f8020f84200000004883f9000f84160000000fb60688"
+              "074883c6014883c7014883e901e9e0ffffff4883f90872034831c94989e24983c2104901ca418802f30f7f442410488b4424"
+              "30488b50384c8b4c2410488b5c24184c330a48335a0841bb010000004909d90f8410000000488b4828488b78304831c0f3aa"
+              "4d31db4c89d84883c4405bc3"))
+         ;; Here a loop that stores nothing clears the return value that was set to 1 before it: what holds after the loop is what
+         ;; both ways into it have in common.
+         (joined (cat "534883ec4048897c24304c8b4740488b7720488b4f28488b7f3041bb010000004983f802741c4883f90074160fb606669048"
+                "83c6014883c7014883e9014531dbebe44883f90872034831c94989e24983c2104901ca418802f30f7f442410488b44243048"
+                "8b50384c8b4c2410488b5c24184c330a48335a084909d97410488b4828488b78304831c0f3aa4d31db4c89d84883c4405bc3"))
+         (run (lambda ((h str) (mode i64)) -> (vec any) (let ((c (xcl-unhex h 0 nil))) (xcl-open-paths c 0 (len c) "leaf" mode))))
+         (edit (lambda ((a str) (b str)) -> str (let ((k (string-find leaf a 0))) (if (fx< k 0) "" (cat (sub leaf 0 k) b (sub leaf (fx+ k (len a)) (len leaf)))))))
+         (bad (lambda ((a str) (b str) (mode i64) (w str)) -> bool
+                (let ((e (edit a b))) (and (fx> (len e) 0) (fx>= (string-find (str (at (run e mode) 0)) w 0) 0)))))
+         (facts (lambda ((mode i64) (n str) (w str)) -> bool
+                  (let ((f (at (run leaf mode) 1))) (and (fx>= (string-find f (cat "output stores before it " n ", after a match 0, wiped on a mismatch " w) 0) 0)))))
+         (prog (lambda ((h str)) -> str (let ((f (at (run h 1) 1))) (sub f (fx- (len f) 16) (len f))))))
+    (and (null (at (run leaf 1) 0)) (null (at (run leaf 2) 0)) (null (at (run near 1) 0)) (facts 1 "1" "yes") (facts 2 "0" "yes")
+         (fx>= (string-find (str (at (run joined 1) 0)) "a match does not return 1" 0) 0) (null (at (run joined 2) 0))
+         (equal (prog leaf) (prog near)) (not (equal (prog leaf) (prog (edit "f3aa" "6690")))) (null (at (run (edit "f3aa" "6690") 2) 0))
+           (bad "f3aa" "6690" 1 "a mismatch returns with output not wiped")
+           (bad "48335a08" "48335a00" 1 "returns without a tag check")
+           (bad "48335a08" "48335a00" 2 "returns without a tag check")
+           (bad "488b5038" "488b5030" 1 "returns without a tag check")
+           (bad "488b5c2418" "488b5c2410" 1 "returns without a tag check")
+           (bad "4c330a" "4c8b0a" 1 "returns without a tag check")
+           (bad "f30f7f442410" "f30f7f442428" 1 "returns without a tag check")
+           (bad "41bb01" "41bb00" 2 "a match does not return 1")
+           (bad "4d31db" "0f1f00" 2 "a mismatch does not return 0")
+           (bad "7410488b" "7510488b" 2 "a match does not return 1")
+           (bad "488b7830" "488b7820" 1 "not the wipe of the output")
+           (bad "488b4828" "488b4818" 1 "not the wipe of the output")
+           (bad "4831c0f3" "0f1f00f3" 1 "not the wipe of the output")
+           (bad "4831c0" "880790" 2 "output written after a tag mismatch")
+           (bad "488b7f30" "488b7f38" 1 "neither in the frame nor to the output")
+           (bad "ebe7" "c390" 1 "returns without a tag check")
+           (bad "4883c440" "4883c438" 2 "unbalanced stack at ret")
+           (bad "4883c4405bc3" "4883c45050c3" 2 "push above the frame")
+           ;; Loads at offsets that no field and no frame word has: [context + 6001], [context + 6000], [context - 1997] and
+           ;; [context + 2048], then the frame offset that would number the constant 1, and two that would number a and b xor the tag.
+           (bad "41bb01000000" "4c8b9871170000" 2 "a match does not return 1") (bad "7410488b4828488b78304831c0" "7414488b4828488b7830488b8070170000" 1 "not the wipe of the output")
+           (bad "488b7f30" "488bbf33f8ffff" 1 "neither in the frame nor to the output") (bad "488b7f30" "488bbf00080000" 1 "neither in the frame nor to the output")
+           (bad "41bb01000000" "4c8b9c24098957ff" 2 "a match does not return 1")
+           (bad "4c8b4c2410488b5c24184c330a48335a08" "4c8b8c24b09a8800488b9c2438312101" 1 "returns without a tag check")
+           ;; The saved context overwritten with the output pointer through a computed frame address, and one byte written at an offset
+           ;; that is only known to lie within eight bytes of it; then a store whose offset has no bound.
+           (bad "4983c2104901ca418802" "4983c23049893a" 1 "returns without a tag check") (bad "4983c2104901ca418802" "4983c2294901ca418802" 1 "returns without a tag check")
+           (bad "4883f90872034831c9" "" 1 "store into the frame at an offset that the leaf audit does not bound")
+           ;; The summary errors name the leaf like the others do.
+           (equal (at (run "c3c4" 1) 0) '(": code that the leaf audit rejects")) (equal (at (run "ebfe" 1) 0) '(": 0 tag checks, not one")))))
+
+;;; ---------------------------------------------------------------------------
+;;; Command line
+;;; ---------------------------------------------------------------------------
+
+;; Print the path report of leaf sym for is_decrypt = 1 and 2; true when both hold.
+(def xcl-report-open ((code str) (p i64) (size i64) (sym str)) -> bool !io
+  (let* ((go (lambda ((mode i64)) -> bool
+               (let* ((r (xcl-open-paths code p size sym mode)) (ok (null (at r 0))))
+                 (progn (print (cat "OPEN-PATHS " (if ok "PASS " "FAIL ") sym " " (if ok (at r 1) (cat "is_decrypt=" (str mode)))))
+                        (xcl-print-all (xcl-mapl (lambda ((e str)) -> str (cat sym e)) (at r 0))) ok))))
+         (a (go 1)))
+    (and (go 2) a)))
+
+;; Path report of a raw instruction stream.
+(def- xcl-run-open-hex ((hex str) (arch str)) -> bool !io
+  (let ((code (xcl-unhex hex 0 nil)))
+    (if (and (stringp code) (fx> (len code) 0) (equal arch "x86-64")) (xcl-report-open code 0 (len code) "hex") (progn (print "OPEN-PATHS FAIL: needs x86-64 code") nil))))
+
+;; Path reports of the leaves names of an ELF file.
+(def- xcl-run-open-elf ((path str) (names (list str))) -> bool (!io !fs-ro)
+  (let* ((s (read-file path)) (pe (xcl-elf s)))
+    (cond
+      ((or (stringp pe) (not (equal (at pe 0) "x86-64")) (null names)) (progn (print "OPEN-PATHS FAIL: needs an x86-64 ELF and at least one --leaf") nil))
+      (t (xav-list-fold (lambda ((ok bool) (nm str)) -> bool
+                          (let ((e (get (at pe 1) nm)))
+                            (if (not (vecp e)) (progn (print (cat "OPEN-PATHS FAIL " nm ": symbol not found")) nil)
+                              (and (xcl-report-open s (at e 0) (at e 2) nm) ok)))) t names)))))
+
+;; --ct-leaf-hex <hex> [--open-paths]: the leaf audit under the policy of leaf nm, and with open-p the path report too.
+(def xcl-run-hex-mode ((hex str) (arch str) nm (open-p bool)) -> bool !io
+  (let ((ok (xcl-run-hex hex arch nm))) (and (or (not open-p) (xcl-run-open-hex hex arch)) ok)))
+
+;; --ct-leaf <elf> [--leaf <sym>...] [--open-paths]: the leaf audit, and with open-p the path report of each named leaf too.
+(def xcl-run-elf-mode ((path str) names (open-p bool)) -> bool (!io !fs-ro !try)
+  (let ((ok (xcl-run-elf path names))) (and (or (not open-p) (xcl-run-open-elf path names)) ok)))
