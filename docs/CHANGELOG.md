@@ -1322,6 +1322,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   with a software shadow stack, fiber-switch sentinels, spurious and delayed waits, high-word sequence steps and failed
   fibers, threads, first entries and clocks, plus controls that each detector must catch.
 - **Smaller compiler ELF data:** Pack compiler-host exports into 12-byte records and materialize unreferenced closures in a sparse, lock-free cache on x86-64 and AArch64.
+- At `-O2`, comparing the result of [`udp-send-batch`](acr.md) or `acr-udp-send-gso` directly with a number could give the
+  wrong answer under ACR, although the datagrams were sent. This is fixed on every platform.
+- The gRPC server now waits up to 1 second for a client to finish sending, over cleartext or TLS, before it closes a
+  connection it has ended with GOAWAY. Windows clients could lose the GOAWAY, because a reset there discards data that has
+  already arrived.
+- [Windows x64 ACR](acr.md#6-native-windows-x64-x86-64-pc-windows-msvc) programs can use QUIC, HTTP/3 and gRPC over HTTP/3. The UDP batch calls they need
+  now work there, and so does `make-pid`.
 - Windows x64 ACR programs no longer lose 4 KiB of memory for each message over 4 KiB, or for each message that could not
   be encoded.
 - The [Win64 ACR COFF suite](../tests/multi_target/platforms/win64_acr_coff_test.aln) now verifies the complete runtime

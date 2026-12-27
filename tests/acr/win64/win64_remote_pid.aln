@@ -1,0 +1,38 @@
+;;; tests/acr/win64/win64_remote_pid.aln -- Pids of other nodes on the Windows ACR port, which has no node connections.
+;;; Every operation must answer as for an unreachable node instead of reaching a local actor with the same number.
+;;; Portable: a Linux ACR process without node connections prints the same line.
+
+(import acr_supervisor :as sup)
+
+;; Hook stub that the ACR pass rewrites to rt_acr_pid_alive. Its body never runs in an ACR build.
+(def- __acr_rt_pid_alive ((p pid)) -> bool !actors (progn (monitor p) t))
+
+;; Fail with label unless ok holds.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "win64_remote_pid FAIL: " label))))
+
+;; Whether f raises.
+(def- raises ((f (fn () any (!actors !net)))) -> bool (!actors !net !try)
+  (eq (at (xa-try f) 0) 'err))
+
+;; Answer the first message with 'got, and then wait for another one.
+(def- echo ((parent pid)) -> any !actors
+  (let ((m (recv))) (send parent (list 'got m)) (recv)))
+
+(def xa-cli-main () -> i64 (!io !net !actors !try)
+  (let* ((me (self)) (a (spawn echo (list me))) (far (make-pid 77 2)) (big (list 1 "two" (vec 3 2.5))))
+    (check "is a pid" (and (pidp far) (not (equal far a)) (equal far (make-pid 77 2))))
+    (check "sends raise" (and (raises (lambda () (send far 1))) (raises (lambda () (send far (cons 1 2))))
+                              (raises (lambda () (send far big)))))
+    (check "not alive" (null (__acr_rt_pid_alive far)))
+    (check "exit raises" (raises (lambda () (sup/exit-actor far 'kill))))
+    (let* ((ref (monitor far)) (d (recv-timeout 10000)))
+      (check "monitor reports no connection" (and (not (null d)) (equal (cdr d) (list ':down ref far ':noconnection)))))
+    ;; A remote pid is ordinary data inside a message.
+    (send a far)
+    (check "travels in a message" (equal (recv-timeout 10000) (cons 'ok (list 'got far))))
+    (check "local actor untouched" (__acr_rt_pid_alive a))
+    (check "numbers out of range raise" (and (raises (lambda () (make-pid -1 1))) (raises (lambda () (make-pid 1 4294967296)))))
+    (sup/exit-actor a 'kill)
+    (print "PASS win64_remote_pid: send=ok alive=ok exit=ok monitor=ok data=ok")
+    0))

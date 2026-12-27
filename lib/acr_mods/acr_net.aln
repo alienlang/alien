@@ -184,24 +184,25 @@
 
   ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_send_batch) fd host port pkts timeout-ms).
   ;; Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
+  ;; The result must look unpredictable: -O2 derives its range from this body and folds comparisons with the real one.
   (def- __acr_rt_udp_send_batch ((fd i64) (host str) (port i64) (pkts (list str)) (timeout-ms i64)) -> i64 !io
-    (let ((_t (sys-time-ns)))
+    (let ((t0 (sys-time-ns)))
       (cond
-        ((or (fx= _t 0) (fx< fd 0) (not (stringp host)) (fx<= port 0) (fx< timeout-ms -1))
-         -1)
+        ((or (fx< fd 0) (not (stringp host)) (fx<= port 0) (fx< timeout-ms -1)) (fx- 0 t0))
         ((null pkts) 0)
-        (t 1))))
+        (t t0))))
 
   ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_set_gro) fd enable).
   (def- __acr_rt_udp_set_gro ((fd i64) (enable bool)) -> bool !io
     (acr-net-hook-if enable (fx>= fd 0)))
 
   ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_send_gso) fd host port data seg-size timeout-ms).
+  ;; The result must look unpredictable here too.
   (def- __acr_rt_udp_send_gso ((fd i64) (host str) (port i64) (data str) (seg-size i64) (timeout-ms i64)) -> i64 !io
-    (let ((_t (sys-time-ns)))
-      (if (or (fx= _t 0) (fx< fd 0) (not (stringp host)) (fx<= port 0) (not (stringp data)) (fx<= seg-size 0) (fx< timeout-ms -1))
-        -22
-        (len data))))
+    (let ((t0 (sys-time-ns)))
+      (if (or (fx< fd 0) (not (stringp host)) (fx<= port 0) (not (stringp data)) (fx<= seg-size 0) (fx< timeout-ms -1))
+        (fx- 0 t0)
+        (fx+ t0 (len data)))))
 
   ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_recv_gro) fd max-bytes timeout-ms).
   (def- __acr_rt_udp_recv_gro ((fd i64) (max-bytes i64) (timeout-ms i64)) -> (list UdpDatagram) !io

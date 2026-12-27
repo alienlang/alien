@@ -619,7 +619,7 @@
       (not (gt/tls-ticket-ok (make-ticket-msg 4 "tkt" (cat (bytes-byte 0) (bytes-byte 42) (bytes-byte 0) (bytes-byte 5) "ab")))))))
 
 ;; Verify tls-record-write and tls-record-read fail closed on a live loopback fd and a complete valid TLS record.
-(def- test-grpc-tls-boundaries () -> bool !io
+(def- test-grpc-tls-boundaries () -> bool (!io !actors !try)
   (test-grpc-tls-ticket-boundaries)
   (let* ((lr (need "boundary listen" (net/acr-tcp-listen-opt 0)))
          (lfd (car lr))

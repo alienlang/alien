@@ -596,23 +596,23 @@ build/alien --acr --lib-dir lib -O2 --file tcp_echo.aln --run main
 
 ### IPv6, UDP, and DNS (`lib/acr_mods/acr_net.aln`)
 
-[`acr-tcp6-listen`](../lib/acr_mods/acr_net.aln#L347) and [`acr-tcp6-connect`](../lib/acr_mods/acr_net.aln#L352) use IPv6; accept, read, write, and close use the same functions as IPv4. Port `0` binds `[::1]` on an ephemeral port, and negative listen ports bind `[::]` at the absolute port number. The connect call accepts an IPv6 literal or `"localhost"`.
+[`acr-tcp6-listen`](../lib/acr_mods/acr_net.aln#L348) and [`acr-tcp6-connect`](../lib/acr_mods/acr_net.aln#L353) use IPv6; accept, read, write, and close use the same functions as IPv4. Port `0` binds `[::1]` on an ephemeral port, and negative listen ports bind `[::]` at the absolute port number. The connect call accepts an IPv6 literal or `"localhost"`.
 
-- **[`acr-udp-bind`](../lib/acr_mods/acr_net.aln#L357):**
+- **[`acr-udp-bind`](../lib/acr_mods/acr_net.aln#L358):**
   - **Arguments:** `host port`
   - **Result:** `(cons fd bound-port)` or `nil`; address literals select IPv4/IPv6 and port `0` chooses an ephemeral port.
-- **[`acr-udp-send-to`](../lib/acr_mods/acr_net.aln#L362):**
+- **[`acr-udp-send-to`](../lib/acr_mods/acr_net.aln#L363):**
   - **Arguments:** `fd host port data timeout-ms`
   - **Result:** Bytes sent or `nil`.
-- **[`acr-udp-recv-from`](../lib/acr_mods/acr_net.aln#L367):**
+- **[`acr-udp-recv-from`](../lib/acr_mods/acr_net.aln#L368):**
   - **Arguments:** `fd max-bytes timeout-ms`
   - **Result:** `(list payload peer-ip peer-port)` or `nil`.
-- **[`acr-udp-close`](../lib/acr_mods/acr_net.aln#L371):**
+- **[`acr-udp-close`](../lib/acr_mods/acr_net.aln#L372):**
   - **Arguments:** `fd`
   - **Result:** `t` if closed, otherwise `nil`.
 
-- [`acr-dns-resolve`](../lib/acr_mods/acr_net.aln#L1135) checks address literals and `/etc/hosts` before querying `/etc/resolv.conf` for A and AAAA records (returns a list of address strings or `nil`; requires `!io !fs-ro !try`).
-- [`acr-dns-query-server`](../lib/acr_mods/acr_net.aln#L1046) queries an explicit UDP nameserver (`host server-ip server-port qtype timeout-ms`; `qtype` `1` = A, `28` = AAAA).
+- [`acr-dns-resolve`](../lib/acr_mods/acr_net.aln#L1136) checks address literals and `/etc/hosts` before querying `/etc/resolv.conf` for A and AAAA records (returns a list of address strings or `nil`; requires `!io !fs-ro !try`).
+- [`acr-dns-query-server`](../lib/acr_mods/acr_net.aln#L1047) queries an explicit UDP nameserver (`host server-ip server-port qtype timeout-ms`; `qtype` `1` = A, `28` = AAAA).
 - TCP connect takes an address literal or `"localhost"` (not an arbitrary hostname); see [`t17_acr_net_udp_dns_v6.aln`](../tests/acr/net/t17_acr_net_udp_dns_v6.aln).
 
 ### HTTP/1.1 and Server-Sent Events (`lib/acr_web_mods/acr_http.aln`)

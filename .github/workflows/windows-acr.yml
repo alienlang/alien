@@ -60,6 +60,9 @@ jobs:
             tests/acr/win64/win64_fault_paths.aln
             tests/acr/win64/win64_subproc.aln
             tests/acr/win64/win64_try_send.aln
+            tests/acr/win64/win64_grpc_goaway.aln
+            tests/acr/win64/win64_remote_pid.aln
+            tests/acr/win64/win64_udp_batch.aln
             tests/acr/win64/win64_winsock_reactor.aln
             tests/acr/win64/win64_port_sharing.aln
             tests/acr/t01_basic_ping_pong.aln

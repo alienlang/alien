@@ -62,6 +62,10 @@
 (def- sum-lens ((xs (list str)) (a i64)) -> i64
   (if (null xs) a (sum-lens (cdr xs) (fx+ a (len (car xs))))))
 
+;; A result used only in a comparison. -O2 once decided it from the placeholder body of the hook in lib/acr_net.aln.
+(def- sent-three ((fd i64) (port i64)) -> bool !io
+  (fx= (net/udp-send-batch fd "127.0.0.1" port (list "a" "b" "c") 1000) 3))
+
 ;; Verify M2: full 65535 B GRO capacity (54x1200 & 59x1110) and MSG_TRUNC partial-segment drop.
 (def- test-gro-full-and-trunc ((gso-used i64)) -> i64 !io
   (let* ((sb (net/acr-udp-bind-opt "127.0.0.1" 0))
@@ -116,6 +120,7 @@
           (equal got (list p0 p1 p2 p3 p4)))
         (check "UDP GSO bad seg_size returns negative errno"
           (fx< (net/acr-udp-send-gso cfd "127.0.0.1" sport "hi" 0 0) 0))
+        (check "UDP batch of three returns 3" (sent-three cfd sport))
         (net/acr-udp-close sfd)
         (net/acr-udp-close cfd)
         (test-gro-full-and-trunc gso-used)

@@ -1525,7 +1525,8 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
       "pmap" "pmap_vec" "pfold" "par_run" "monotonic_ns" "dns_local_only" "dns_udp_bind" "dns_udp_close"
       "tcp_listen" "tcp6_listen" "tcp_listen_reuseport" "tcp6_listen_reuseport" "tcp_accept" "tcp_connect"
       "tcp6_connect" "tcp_read" "tcp_write" "tcp_sendfile" "tcp_peer_addr" "tcp_owner_cas" "tcp_close" "udp_bind" "udp_send_to"
-      "udp_recv_from" "udp_close" "read_file" "write_file" "append_file" "bytes_write_file" "sys_stat" "sys_mkdir"
+      "udp_recv_from" "udp_recv_batch" "udp_send_batch"
+      "udp_set_gro" "udp_send_gso" "udp_recv_gro" "udp_close" "read_file" "write_file" "append_file" "bytes_write_file" "sys_stat" "sys_mkdir"
       "sys_rename" "sys_unlink" "sys_lstat" "sys_readlink" "sys_getcwd" "sys_readdir" "sys_exec"
       "proc_spawn" "proc_write" "proc_read_line" "proc_wait" "fd_fdatasync" "fd_open" "fd_close"
       "sys_fd_read_bytes" "sys_fd_write_bytes" "write_stdout" "read_line"
@@ -1568,7 +1569,7 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
       (string-eq-at s 0 "read_") (string-eq-at s 0 "proc_") (string-eq-at s 0 "uring_")
       (string-eq-at s 0 "shm_") (string-eq-at s 0 "node_") (string-eq-at s 0 "unix_")
       (string-eq-at s 0 "mmap_") (string-eq-at s 0 "ffi_") (string-eq-at s 0 "xa_jit_")
-      (equal s "secret_slot_from_ffi") (equal s "bytes_write_file") (equal s "append_file") (equal s "make_pid")
+      (equal s "secret_slot_from_ffi") (equal s "bytes_write_file") (equal s "append_file")
       (and (string-eq-at s 0 "sys_") (not (equal s "sys_argv")) (not (equal s "sys_random_bytes")))))
 
 ;; Inspect resolved machine references, not source spellings: tails, closure labels and optional hooks

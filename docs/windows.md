@@ -262,7 +262,7 @@ Stock is quieter, which makes it more dangerous. A stock program usually compile
   - ACR reads the target and then takes an absolute one such as `C:\data` for a relative name. It can approve a path that leads out of the workspace.
 - **Name resolution stays local.** `acr-dns-resolve` handles IPv4 and IPv6 literals plus `localhost`. Any other hostname returns `nil`, because the Windows build never reads `/etc/hosts` or talks to a name server.
 - **Signal handling is missing.** `acr-signal-arm` and `acr-signal-wait` don't build under ACR, which stops with `unsupported Windows user target` and the name of the missing routine, such as `rt_acr_signal_arm`. Stock returns `nil` for both.
-- **Distributed actors don't work.** ACR rejects `node-listen` and `make-pid` while compiling. Stock reads `ALIEN_NODE_COOKIE` from Windows now, and then fails with `Thread spawn/pool error` because it can't start the accept thread.
+- **Distributed actors don't work.** ACR rejects `node-listen` while compiling. `make-pid` compiles there, but a pid on another node is always unreachable, so `send` to it raises an error. Stock reads `ALIEN_NODE_COOKIE` from Windows now, and then fails with `Thread spawn/pool error` because it can't start the accept thread.
 - **Linux and POSIX machinery is absent.** Unix domain sockets, shared-memory rings and raw `io_uring` don't exist here. ACR rejects them while compiling, while stock returns `nil` or an unavailable handle.
 - **There's no JIT and no sandbox.** A program that needs `!jit` fails with `capability not supported on target: jit` under both runtimes.
 

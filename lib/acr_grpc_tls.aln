@@ -10,7 +10,7 @@
     GrpcTlsPost make-grpctlspost grpctlspost-parts grpctlspost-have grpctlspost-need
     tls-until tls-left tls-dir-live tls-dir-next tls-dir-rotate
     tls-record-write tls-write-update tls-record-read tls-ticket-ok
-    tr-watch tr-read tr-write-all tr-close
+    tr-watch tr-read tr-write-all sock-drain tr-drain tr-close
     GrpcTlsCtl GrpcTlsKeyUpdate GrpcTlsPeerUpdated tls-split tls-split-owned)
   (import acr_net :as net)
   (import acr_h2 :as h2)
@@ -149,18 +149,25 @@
   ;; temporary buffer every call).
   (def- tls-read-chunk () -> i64 4096)
 
+  ;; True once this actor has been asked to drain. The request stays queued for tls-serve-drain.
+  (def- tls-drain-asked () -> bool (!actors !try)
+    (let (((me (pid h2/H2TransportCmd)) (self)))
+      (recv-match
+        ((h2/H2TrDrain reply until) (grpc-send me (h2/H2TrDrain reply until)) t)
+        ((:after 0) nil))))
+
   ;; Read chunks under one absolute deadline until have + the chunks (newest first) reach n bytes, then join them
-  ;; once; nil on EOF, error or deadline.
-  (def- tls-fill-loop ((fd i64) (have i64) (n i64) (until i64) (acc (list str))) -> (? str) !io
+  ;; once; nil on EOF, error or deadline, and when a drain request came before the last chunk.
+  (def- tls-fill-loop ((fd i64) (have i64) (n i64) (until i64) (acc (list str))) -> (? str) (!io !actors !try)
     (if (fx>= have n) (bytes-concat (reverse acc))
       (let* ((left (tls-left until))
              (c (if (fx= left 0) nil (net/acr-tcp-read-opt fd (tls-read-chunk) left))))
-        (if (or (null c) (fx= (len c) 0)) nil
+        (if (or (null c) (fx= (len c) 0) (tls-drain-asked)) nil
           (tls-fill-loop fd (fx+ have (len c)) n until (cons c acc))))))
 
   ;; Buffered input raw extended to at least n bytes. Each socket read asks for a whole chunk, so a small record
   ;; (or several queued ones) costs one read instead of two.
-  (def- tls-fill ((fd i64) (raw str) (n i64) (until i64)) -> (? str) !io
+  (def- tls-fill ((fd i64) (raw str) (n i64) (until i64)) -> (? str) (!io !actors !try)
     (if (fx>= (len raw) n) raw (tls-fill-loop fd (len raw) n until (list raw))))
 
   ;; Authenticate exactly one encrypted application-epoch record from buffered input raw (read ahead as
@@ -168,7 +175,8 @@
   ;; authentication; an illegal cleartext header may be answered at once. Type 0 stands for a record that RFC 8446
   ;; Section 5 answers with unexpected_message: a header of another type than application data, except an alert, and
   ;; authenticated content that tm/tls-strip-inner refuses.
-  (def tls-record-read ((fd i64) (d GrpcTlsDir) (raw str) (until i64)) -> (? (pair (pair i64 str) str)) !io
+  (def tls-record-read ((fd i64) (d GrpcTlsDir) (raw str) (until i64)) -> (? (pair (pair i64 str) str))
+    (!io !actors !try)
     (let ((buf (if (and (tls-dir-ready d) (not (tls-dir-count-ge d (tls/acr-tls-record-limit (tls-dir-klen d) t))))
                  (tls-fill fd raw 5 until) nil)))
       (if (or (null buf) (not (fx= (byte buf 0) 23)) (not (fx= (gc/rd-u16 buf 1) 771)))
@@ -247,6 +255,44 @@
                          ((h2/H2TrWriteRes from wrote) :when (equal from writer) wrote)
                          ((:after tmo) nil))))
                 (and (not (null w)) (fx>= w (len data)))))))))
+
+  ;; Milliseconds without a single byte after which a peer counts as done sending.
+  (def- drain-quiet-ms () -> i64 200)
+
+  ;; Budget of one drain: a full 16 MiB connection window, in reads as small as 1 KiB.
+  (def- drain-budget () -> i64 33554432)
+
+  ;; Discard raw input of a socket that nobody else reads, until the peer closes or is quiet, until runs out or budget
+  ;; is used up. Any byte counts, also of an unfinished frame or record. Each read costs its length plus 1 KiB, which
+  ;; also bounds a flood of tiny packets. Returns what is left of budget.
+  (def sock-drain ((fd i64) (until i64) (budget i64)) -> i64 !io
+    (let* ((left (gc/ms-until until (net/acr-monotonic-ns)))
+           (c (if (or (fx<= left 0) (fx<= budget 0)) nil
+                (net/acr-tcp-read-opt fd 65536 (gc/imin left (drain-quiet-ms))))))
+      (if (or (null c) (fx= (len c) 0)) budget (sock-drain fd until (fx- budget (fx+ (len c) 1024))))))
+
+  ;; Entry of the actor that drains tr by sock-drain, so that its caller can go on answering messages; ends when that is
+  ;; done. rd reads frames from tr. It is stopped first if it reads the socket itself. An actor-backed transport drains
+  ;; in its own reader, which answers as soon as it stops reading for rd. No answer means that no byte has arrived.
+  (def (tr-drain m) ((tr h2/H2Transport) (rd (pid m)) (until i64)) -> bool (!io !actors !try)
+    (match tr
+      ((h2/H2TcpTransport fd)
+       (monitor rd)
+       (sup/exit-actor rd 'kill)
+       (recv-match
+         ((list 'down p _) :when (equal p rd) (sock-drain fd until (drain-budget)) t)
+         ((:after (gc/ms-until until (net/acr-monotonic-ns))) nil)))
+      ((h2/H2ActorTransport reader _w)
+       (let (((me (pid h2/H2TransportReply)) (self)))
+         (monitor reader)
+         (grpc-send reader (h2/H2TrDrain me until))
+         (recv-match
+           ((h2/H2TrReadRes from _) :when (equal from reader)
+            (recv-match
+              ((list 'down p _) :when (equal p reader) t)
+              ((:after (gc/ms-until until (net/acr-monotonic-ns))) nil)))
+           ((list 'down p _) :when (equal p reader) t)
+           ((:after (drain-quiet-ms)) t))))))
 
   ;; Close the transport and report success only when its socket closure is confirmed.
   (def tr-close ((tr h2/H2Transport)) -> bool (!io !actors !try)
@@ -415,6 +461,15 @@
             ((fx> (len body) 0) (vec next body rest))
             (t (tls-read-data fd next rest client writer until p (fx- budget 1))))))))
 
+  ;; Say that decoding has stopped, then discard ciphertext, for which no key is needed. The writer closes the socket.
+  (def- tls-drain-now ((fd i64) (me (pid h2/H2TransportCmd)) (reply (pid h2/H2TransportReply)) (until i64)) -> bool
+    (!io !actors !try)
+    (grpc-send reply (h2/H2TrReadRes me nil)) (sock-drain fd until (drain-budget)) t)
+
+  ;; Serve a drain request that arrived while this actor was reading; nil if there is none.
+  (def- tls-serve-drain ((fd i64) (me (pid h2/H2TransportCmd))) -> bool (!io !actors !try)
+    (recv-match ((h2/H2TrDrain reply until) (tls-drain-now fd me reply until)) ((:after 0) nil)))
+
   ;; Read for the H2 consumer; terminal reads end the actor, which the consumer can monitor. buf holds
   ;; decrypted bytes not yet delivered, raw the ciphertext read ahead.
   (def- tls-reader-loop ((fd i64) (d GrpcTlsDir) (buf str) (raw str) (client bool) (writer (pid GrpcTlsCtl))
@@ -428,7 +483,7 @@
            (if (or (null r) (fx= (len (at r 1)) 0))
              (progn
                (if (null r) (tls-dir-wipe! d) (tls-dir-wipe! (at r 0)))
-               (if (null r) (net/acr-tcp-close fd) nil)
+               (if (and (null r) (not (tls-serve-drain fd me))) (net/acr-tcp-close fd) nil)
                (grpc-send reply (h2/H2TrReadRes me (if (null r) nil "")))
                'input-ended)
              (let* ((data (at r 1))
@@ -438,6 +493,8 @@
                  (tls-reader-loop fd (at r 0) (sub data take n) (at r 2) client writer owner)
                  (progn (tls-dir-wipe! (at r 0)) 'reply-failed))))))
         ((h2/H2TrClose reply) (tls-dir-wipe! d) (grpc-send reply (h2/H2TrCloseRes me t)) 'closed)
+        ((h2/H2TrDrain reply until)
+         (tls-dir-wipe! d) (tls-drain-now fd me reply until) 'drained)
         ;; A reader that waits for the socket instead wakes when the writer closes it.
         ((list 'down p _) :when (equal p owner) (tls-dir-wipe! d) 'closed)
         ((h2/H2TrWrite reply _ _) (grpc-send reply (h2/H2TrWriteRes me nil)) (tls-reader-loop fd d buf raw client writer owner))

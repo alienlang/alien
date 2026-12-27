@@ -318,10 +318,13 @@
           "win64_dirty_cancel"
           "win64_fault_paths"
           "win64_fiber_abi"
+          "win64_grpc_goaway"
           "win64_msg_memory"
           "win64_port_sharing"
+          "win64_remote_pid"
           "win64_subproc"
           "win64_try_send"
+          "win64_udp_batch"
           "win64_wait_races"
           "win64_winsock_reactor"))
 
