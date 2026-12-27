@@ -50,16 +50,17 @@
 
   ;; ---- Builds ----
 
-  ;; Bounded argv under timeout -k 5 <secs>.
+  ;; Put a time limit around argv; the caller selects the address-space limit for its process.
   (def- timed ((c Ctx) (secs i64) (argv StrList)) -> StrList
-    (wb/bounded nil (append (list (ctx-timeout c) "-k" "5" (str secs)) argv)))
+    (append (list (ctx-timeout c) "-k" "5" (str secs)) argv))
 
   ;; Run the compiler in the checkout root, because its package lookups use relative paths.
   (def- compile! ((c Ctx) (label str) (args StrList)) -> bool (!fs-ro !exec)
     (let ((r (wb/run-job (ctx-work c)
-               (timed c 300 (append (list "/bin/sh" "-c" "cd \"$1\" && shift && exec \"$@\"" "compile" (ctx-root c)
-                                          (src c "build/alien") "--lib-dir" "lib")
-                                    args)))))
+               (wb/bounded nil
+                 (timed c 300 (append (list "/bin/sh" "-c" "cd \"$1\" && shift && exec \"$@\"" "compile" (ctx-root c)
+                                            (src c "build/alien") "--lib-dir" "lib")
+                                      args))))))
       (or (fx= (at r 0) 0)
           (error (cat label " compile failed (rc=" (str (at r 0)) "):\n" (at r 1) "\n" (at r 2))))))
 
@@ -73,7 +74,7 @@
       ((not (and (sh/file-p (ctx-node c)) (sh/exec-p (ctx-node c)) (sh/exec-p (src c "build/alien"))))
        (error (cat "preflight: " (ctx-node c) " or build/alien not found or not executable")))
       (t
-       (let ((r (wb/run-job (ctx-work c) (timed c 60 (list (ctx-node c) "--version")))))
+       (let ((r (wb/run-job (ctx-work c) (wb/bounded nil (timed c 60 (list (ctx-node c) "--version"))))))
          (if (not (fx= (at r 0) 0)) (error (cat "preflight: exit " (str (at r 0)) " from " (ctx-node c) "\n" (at r 2))))
          (print-err (cat "[preflight] node=" (ctx-node c) " " (need (data/parse-version (at r 1))) " root=" (ctx-root c)
                          " work=" (ctx-work c) " runs=" (str (ctx-runs c))))
@@ -92,10 +93,12 @@
            kib
            (error (cat "server pid=" pid " has child processes")))))))
 
-  ;; Argv of the server of one arm. One scheduler worker matches the single JavaScript thread of Node.js.
+  ;; One Alien scheduler worker matches Node's single JavaScript thread. Node's HTTP import also loads Undici.
   (def- server-argv ((c Ctx) (kind str)) -> StrList
-    (wb/bounded (list "ALIEN_ACR_WORKERS=1")
-      (if (equal kind "wasm") (list (out c "wasm_rpc_srv")) (list (ctx-node c) (src c (script-file)) "serve"))))
+    (let ((settings (list "ALIEN_ACR_WORKERS=1")))
+      (if (equal kind "wasm")
+        (wb/bounded settings (list (out c "wasm_rpc_srv")))
+        (wb/bounded-node-wasm settings (list (ctx-node c) (src c (script-file)) "serve")))))
 
   ;; Measure one arm with a fresh server. The samples of the arm before are removed first and can never count twice.
   (def- run-arm ((c Ctx) (client wb/Server) (run i64) (inputs (list i64)) (kind str)) -> rep/Arm
@@ -141,7 +144,8 @@
                                             "--out-obj" (out c "client.wasm")))
       (let ((wasm (regular-size (out c "client.wasm"))) (inputs (prepare-inputs c 0)))
         (wb/with-client! (ctx-work c)
-          (timed c (fx/ (data/max-ms) 1000) (list (ctx-node c) (src c (script-file)) "drive" (ctx-work c)))
+          (wb/bounded-node-wasm nil
+            (timed c (fx/ (data/max-ms) 1000) (list (ctx-node c) (src c (script-file)) "drive" (ctx-work c))))
           (lambda ((client wb/Server)) -> str
             (let* ((hello (need (data/parse-greeting (wb/ask-client! client ""))))
                    (sizes (rep/make-sizes wasm (data/greeting-gzip hello)
