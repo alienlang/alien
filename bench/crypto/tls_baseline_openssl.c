@@ -7,9 +7,12 @@
  * Alien arm has only a minimal server. */
 #define _POSIX_C_SOURCE 200809L
 #include <openssl/bio.h>
+#include <openssl/core_names.h>
 #include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/kdf.h>
+#include <openssl/params.h>
 #include <openssl/sha.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
@@ -44,10 +47,23 @@ static double now_ms(void) {
   return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
 }
 
-/* Generate an in-memory self-signed Ed25519 X.509v3 cert matching bench/crypto/tls_arm.aln. */
+/* Add extension nid with the given text value to x. */
+static void add_ext(X509 *x, X509V3_CTX *ctx, int nid, const char *value) {
+  X509_EXTENSION *e = X509V3_EXT_conf_nid(NULL, ctx, nid, value);
+  must(e && X509_add_ext(x, e, -1), "add_ext");
+  X509_EXTENSION_free(e);
+}
+
+/* Set CN in name nm. */
+static void set_cn(X509_NAME *nm, const char *cn) {
+  must(X509_NAME_add_entry_by_txt(nm, "CN", MBSTRING_ASC, (const unsigned char *)cn, -1, -1, 0), "cn");
+}
+
+/* Generate an in-memory Ed25519 X.509v3 cert matching bench/crypto/tls_arm.aln. With root != NULL it is a leaf signed by a new
+ * root, which is returned there. Otherwise it is self-signed (the mTLS client certificate). */
 static void make_ed25519_cert(const unsigned char seed[32], const char *cn, int is_client,
-                              EVP_PKEY **out_key, X509 **out_cert) {
-  EVP_PKEY *k = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, seed, 32);
+                              EVP_PKEY **out_key, X509 **out_cert, X509 **root) {
+  EVP_PKEY *k = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, seed, 32), *sk = k;
   X509 *x = X509_new();
   must(k && x, "cert alloc");
   must(X509_set_version(x, 2), "ver");
@@ -55,22 +71,38 @@ static void make_ed25519_cert(const unsigned char seed[32], const char *cn, int 
   X509_gmtime_adj(X509_getm_notBefore(x), -86400);
   X509_gmtime_adj(X509_getm_notAfter(x), 86400 * 365);
   must(X509_set_pubkey(x, k), "pubkey");
-  X509_NAME *nm = X509_get_subject_name(x);
-  must(X509_NAME_add_entry_by_txt(nm, "CN", MBSTRING_ASC, (const unsigned char *)cn, -1, -1, 0), "cn");
-  must(X509_set_issuer_name(x, nm), "issuer");
+  set_cn(X509_get_subject_name(x), cn);
   X509V3_CTX vctx;
   X509V3_set_ctx_nodb(&vctx);
-  X509V3_set_ctx(&vctx, x, x, NULL, NULL, 0);
-  X509_EXTENSION *e1 = X509V3_EXT_conf_nid(NULL, &vctx, NID_basic_constraints, "critical,CA:TRUE");
-  X509_EXTENSION *e2 = X509V3_EXT_conf_nid(NULL, &vctx, NID_key_usage, "critical,digitalSignature,keyCertSign");
-  X509_EXTENSION *e3 = X509V3_EXT_conf_nid(NULL, &vctx, NID_ext_key_usage, is_client ? "clientAuth" : "serverAuth");
+  if (root) {
+    unsigned char ca_seed[32];
+    gen(ca_seed, 32, 29, 4);
+    sk = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, ca_seed, 32);
+    X509 *r = X509_new();
+    must(sk && r, "root alloc");
+    must(X509_set_version(r, 2), "ver");
+    ASN1_INTEGER_set(X509_get_serialNumber(r), 1);
+    X509_gmtime_adj(X509_getm_notBefore(r), -86400);
+    X509_gmtime_adj(X509_getm_notAfter(r), 86400 * 365);
+    set_cn(X509_get_subject_name(r), "Bench Root");
+    must(X509_set_issuer_name(r, X509_get_subject_name(r)) && X509_set_pubkey(r, sk), "root");
+    X509V3_set_ctx(&vctx, r, r, NULL, NULL, 0);
+    add_ext(r, &vctx, NID_basic_constraints, "critical,CA:TRUE");
+    add_ext(r, &vctx, NID_key_usage, "critical,keyCertSign");
+    must(X509_sign(r, sk, NULL) > 0, "sign root");
+    *root = r;
+  }
+  X509 *issuer = root ? *root : x;
+  must(X509_set_issuer_name(x, X509_get_subject_name(issuer)), "issuer");
+  X509V3_set_ctx(&vctx, issuer, x, NULL, NULL, 0);
   char san[128];
   snprintf(san, sizeof(san), "DNS:%s", cn);
-  X509_EXTENSION *e4 = X509V3_EXT_conf_nid(NULL, &vctx, NID_subject_alt_name, san);
-  must(e1 && e2 && e3 && e4, "exts");
-  must(X509_add_ext(x, e1, -1) && X509_add_ext(x, e2, -1) && X509_add_ext(x, e3, -1) && X509_add_ext(x, e4, -1), "add_ext");
-  X509_EXTENSION_free(e1); X509_EXTENSION_free(e2); X509_EXTENSION_free(e3); X509_EXTENSION_free(e4);
-  must(X509_sign(x, k, NULL) > 0, "sign");
+  add_ext(x, &vctx, NID_basic_constraints, root ? "critical,CA:FALSE" : "critical,CA:TRUE");
+  add_ext(x, &vctx, NID_key_usage, root ? "critical,digitalSignature" : "critical,digitalSignature,keyCertSign");
+  add_ext(x, &vctx, NID_ext_key_usage, is_client ? "clientAuth" : "serverAuth");
+  add_ext(x, &vctx, NID_subject_alt_name, san);
+  must(X509_sign(x, sk, NULL) > 0, "sign");
+  if (root) EVP_PKEY_free(sk);
   *out_key = k;
   *out_cert = x;
 }
@@ -157,9 +189,9 @@ static double w_tls_hs(int wu, int n, const char *suite, const char *grp, int hr
   gen(sseed, 32, 37, 1);
   gen(cseed, 32, 43, 2);
   EVP_PKEY *skey = NULL, *ckey = NULL;
-  X509 *scert = NULL, *ccert = NULL;
-  make_ed25519_cert(sseed, "bench.example", 0, &skey, &scert);
-  if (mtls) make_ed25519_cert(cseed, "cli.example", 1, &ckey, &ccert);
+  X509 *scert = NULL, *ccert = NULL, *root = NULL;
+  make_ed25519_cert(sseed, "bench.example", 0, &skey, &scert, &root);
+  if (mtls) make_ed25519_cert(cseed, "cli.example", 1, &ckey, &ccert, NULL);
 
   SSL_CTX *sctx = SSL_CTX_new(TLS_server_method());
   SSL_CTX *cctx = SSL_CTX_new(TLS_client_method());
@@ -172,10 +204,14 @@ static double w_tls_hs(int wu, int n, const char *suite, const char *grp, int hr
   SSL_CTX_set_num_tickets(sctx, 0);
   SSL_CTX_set_session_cache_mode(sctx, SSL_SESS_CACHE_OFF);
   SSL_CTX_set_session_cache_mode(cctx, SSL_SESS_CACHE_OFF);
-  must(X509_STORE_add_cert(SSL_CTX_get_cert_store(cctx), scert), "cstore");
+  /* The server sends only the leaf, as in the Alien arm; the client holds the root. */
+  SSL_CTX_set_mode(sctx, SSL_MODE_NO_AUTO_CHAIN);
+  must(X509_STORE_add_cert(SSL_CTX_get_cert_store(cctx), root), "cstore");
   SSL_CTX_set_verify(cctx, SSL_VERIFY_PEER, NULL);
+  /* Without the extra ChangeCipherSpec records and session id, as in the Alien arm. */
+  SSL_CTX_clear_options(cctx, SSL_OP_ENABLE_MIDDLEBOX_COMPAT);
+  SSL_CTX_clear_options(sctx, SSL_OP_ENABLE_MIDDLEBOX_COMPAT);
   if (hrr) {
-    SSL_CTX_clear_options(cctx, SSL_OP_ENABLE_MIDDLEBOX_COMPAT);
     SSL_CTX_set_stateless_cookie_generate_cb(sctx, gck);
     SSL_CTX_set_stateless_cookie_verify_cb(sctx, vck);
   }
@@ -216,7 +252,7 @@ static double w_tls_hs(int wu, int n, const char *suite, const char *grp, int hr
     if (phase == 1) {
       sha256_hex(acc, 32, hex65);
       SSL_CTX_free(sctx); SSL_CTX_free(cctx);
-      X509_free(scert); EVP_PKEY_free(skey);
+      X509_free(scert); X509_free(root); EVP_PKEY_free(skey);
       if (mtls) { X509_free(ccert); EVP_PKEY_free(ckey); }
       return dt;
     }
@@ -228,7 +264,7 @@ static double w_tls_rec(int wu, int n, int chk, int plen, const char *suite, cha
   unsigned char sseed[32];
   gen(sseed, 32, 37, 1);
   EVP_PKEY *skey = NULL; X509 *scert = NULL;
-  make_ed25519_cert(sseed, "bench.example", 0, &skey, &scert);
+  make_ed25519_cert(sseed, "bench.example", 0, &skey, &scert, NULL);
   SSL_CTX *sctx = SSL_CTX_new(TLS_server_method()), *cctx = SSL_CTX_new(TLS_client_method());
   must(sctx && cctx, "ctxs");
   must(SSL_CTX_set_min_proto_version(sctx, TLS1_3_VERSION) && SSL_CTX_set_max_proto_version(sctx, TLS1_3_VERSION), "sver");
@@ -270,11 +306,38 @@ static double w_tls_rec(int wu, int n, int chk, int plen, const char *suite, cha
   return dt;
 }
 
+/* RFC 8446 HKDF-Expand-Label with SHA-256 and an empty context; label is given with its "tls13 " prefix. */
+static void expand_label(const unsigned char secret[32], const char *label, unsigned char *out, size_t n) {
+  unsigned char info[64];
+  size_t ll = strlen(label);
+  info[0] = (unsigned char)(n >> 8); info[1] = (unsigned char)n; info[2] = (unsigned char)ll;
+  memcpy(info + 3, label, ll);
+  info[3 + ll] = 0;
+  EVP_KDF *kdf = EVP_KDF_fetch(NULL, "HKDF", NULL);
+  EVP_KDF_CTX *kc = EVP_KDF_CTX_new(kdf);
+  int mode = EVP_KDF_HKDF_MODE_EXPAND_ONLY;
+  OSSL_PARAM p[5] = {
+    OSSL_PARAM_construct_int(OSSL_KDF_PARAM_MODE, &mode),
+    OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST, (char *)"SHA256", 0),
+    OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_KEY, (void *)secret, 32),
+    OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_INFO, info, ll + 4),
+    OSSL_PARAM_construct_end()
+  };
+  must(kc && EVP_KDF_derive(kc, out, n, p) > 0, "hkdf");
+  EVP_KDF_CTX_free(kc);
+  EVP_KDF_free(kdf);
+}
+
+/* The key and IV come from the same traffic secret as in the Alien arm (RFC 9001 Section 5.1), so both arms produce the same
+ * packets. Each ciphertext is the next plaintext; the digest covers the last ciphertext, its tag and the 5-byte mask. */
 static double w_quic_1rtt(int wu, int n, int chk, int plen, int do_hp, char hex65[65]) {
-  unsigned char key[16], iv[12], nonce[12], hp_key[16], sample[16], hp_out[16];
+  unsigned char sec[32], key[16], iv[12], nonce[12], hp_key[16], sample[16], hp_out[16];
   const unsigned char hdr[12] = "1RTT-HDR-12B";
-  static unsigned char pt[16384], ct[16400], back[16384];
-  gen(key, 16, 37, 9); gen(iv, 12, 41, 7); gen(hp_key, 16, 41, 3); gen(sample, 16, 17, 5);
+  static unsigned char pt[16384], ct[16400 + 5], back[16384];
+  gen(sec, 32, 37, 9);
+  expand_label(sec, "tls13 quic key", key, 16);
+  expand_label(sec, "tls13 quic iv", iv, 12);
+  gen(hp_key, 16, 41, 3); gen(sample, 16, 17, 5);
   EVP_CIPHER *gcm = EVP_CIPHER_fetch(NULL, "AES-128-GCM", NULL);
   EVP_CIPHER *ecb = EVP_CIPHER_fetch(NULL, "AES-128-ECB", NULL);
   EVP_CIPHER_CTX *enc = EVP_CIPHER_CTX_new(), *dec = EVP_CIPHER_CTX_new(), *hp = EVP_CIPHER_CTX_new();
@@ -307,7 +370,8 @@ static double w_quic_1rtt(int wu, int n, int chk, int plen, int do_hp, char hex6
     }
     if (phase == 1) dt = now_ms() - t0;
   }
-  sha256_hex(ct, 32, hex65);
+  if (do_hp) memcpy(ct + plen + 16, hp_out, 5);
+  sha256_hex(ct, (size_t)plen + 16 + (do_hp ? 5 : 0), hex65);
   EVP_CIPHER_CTX_free(enc); EVP_CIPHER_CTX_free(dec); EVP_CIPHER_CTX_free(hp);
   EVP_CIPHER_free(gcm); EVP_CIPHER_free(ecb);
   return dt;
@@ -351,7 +415,7 @@ static double w_noise_aesgcm_10m(int wu, int n, int chk, char hex65[65]) {
     if (chk) must(memcmp(back, pt, CHUNK) == 0, "n pt eq");
   }
   double dt = now_ms() - t0;
-  sha256_hex(back, CHUNK, hex65);
+  sha256_hex(ct, CHUNK + 16, hex65);
   EVP_CIPHER_CTX_free(enc); EVP_CIPHER_CTX_free(dec); EVP_CIPHER_free(gcm);
   return dt;
 }
@@ -414,7 +478,7 @@ int main(int argc, char **argv) {
       int n = iters_of(ws[i]);
       int vn = n > 50 ? 10 : n;
       run_w(ws[i], 0, vn, 1, hx);
-      printf("%s/%d=%s\n", ws[i], vn, hx);
+      printf("%s/%d of %d=%s\n", ws[i], vn, n, hx);
     }
     return 0;
   }
