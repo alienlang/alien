@@ -348,6 +348,15 @@ For delete-if-present behavior, deduplicate keys and use `db.get(tableId, pk)` t
 can still remove a row between the read and the write. On `912`, recheck the keys and retry the whole corrected batch.
 Do not treat a rejected batch as success: the other writes still need to run.
 
+**`subscribe()` emits `update` only when the visible result changed.** What counts is the rows in order with the
+page's has-more flag and next key, the aggregate values, or the groups. A write that stores the values a row already
+had gives no event, so do not wait for one after every commit.
+
+- The current published LSN is in `publishedLsn` of a write, in `lsn` of a query, and in
+  `(await db.stats()).publishedLsn`. A check that found no change emits nothing.
+- A check that fails emits nothing either, and neither does the next one when the result is back to what the app last
+  received. If your app shows an error from its own `query()`, clear it when a later `query()` succeeds.
+
 ### 3.2 iOS and macOS (SwiftPM + XCFramework)
 
 Package root: [`ext/db_mobile/Package.swift`](../ext/db_mobile/Package.swift) (targets `iOS 17+`, zero dependency on `AlienTouchUIKit`, zero `unsafeFlags`, Swift 6 concurrency clean).
@@ -399,7 +408,18 @@ validated as database names (`[A-Za-z0-9_-]{1,64}`), query tags accept `[A-Za-z0
 and only `(storeId, queryTag, generation)` hints cross the bridge with monotonic coalescing (zero row
 payloads).
 
-### 3.5 Pure Alien Usage
+### 3.5 Raw Subscription Checks
+
+iOS and Android have no typed subscription stream. After any write to a watched table, `poll()` lists the
+subscriptions to check. Check one with the raw request `OP-SUBSCRIPTION-RESULT` through `execRaw`. A successful answer
+is `[changed, lsn, result]`:
+
+- `changed` is true only when the visible result differs from the last one delivered.
+- `lsn` is the published snapshot that was checked, also when `changed` is false. An error answer has no LSN.
+- If a check fails and the next one finds the last delivered result again, that one says `changed = false` with the
+  full result. Clear a shown error on the successful status, not on `changed`.
+
+### 3.6 Pure Alien Usage
 
 Use [`db_mobile.hybrid_search`](../lib/db_mobile/hybrid_search.aln) to reconcile immediate local results with a remote
 page. Give every request a fresh epoch. On completion, pass `hybrid-merge-held` the current local hits and the keys of

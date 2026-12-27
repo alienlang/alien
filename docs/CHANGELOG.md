@@ -38,6 +38,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   The Huffman and FSE writers below now work on that shared context.
   `z/zstd-compress-par` and its variants use the same encoder, so their output bytes change and levels up to 19 are
   accepted. Decoder code is unchanged.
+- AlienDB Mobile live queries now report a change only when the visible result changed, so Web
+  subscriptions emit fewer `update` events. Callers of the raw subscription check read the current
+  snapshot LSN from every successful answer, and clear a shown error on its status, not on the change
+  flag.
 - The native, duplex, and plugin audio shim suites no longer check in C test bridges. Their kernel
   wrappers, platform mocks, and race pthreads now run in Pure-Alien `--lib` bridges, with Typed
   Alien-S atomics keeping cross-thread flags visible to ThreadSanitizer. Each runner generates only
