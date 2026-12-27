@@ -473,6 +473,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   The Huffman and FSE writers below now work on that shared context.
   `zstd-compress-par` and its variants use the same encoder, so their output bytes change and levels up to 19 are
   accepted. Decoder code is unchanged.
+- **AlienDB Mobile search merges:** Budgeted merges no longer stop for good behind a clean segment that fills the budget
+  by itself, and they no longer build a segment too large for the 64 MiB format when front-coded blocks shift. When the
+  cheap size bound refuses a pair, the call counts the exact merged size, without building or encoding a whole
+  segment. `search-merge-budgeted` moved to [`db_mobile.search_merge`](../lib/db_mobile/search_mods/search_merge.aln). An
+  idle call can return the same generation with new progress in the index, so callers must keep the returned index and
+  call again until `search-merge-done-p` is true. Maintenance action 12 now answers `[segments, generation, done]`, and
+  the keystroke cache stays when nothing merged.
 - AlienDB Mobile live queries now report a change only when the visible result changed, so Web
   subscriptions emit fewer `update` events. Callers of the raw subscription check read the current
   snapshot LSN from every successful answer, and clear a shown error on its status, not on the change

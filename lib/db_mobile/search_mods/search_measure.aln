@@ -1,0 +1,378 @@
+;;; Exact stored size of a merge of one or two search segments, counted without building the merged segment.
+;;; - The walk reads the ordinal lists of stored `ADMF` bytes. For a segment in memory `search-seg-list-bytes`
+;;;   writes one list at a time with the code of the encoder, so no input is ever encoded as a whole, and an input that is
+;;;   too large to store can still have a live part that fits.
+;;; - Two sorted dictionaries are walked side by side. Each side keeps only its current term, in one half of a 2 MiB buffer,
+;;;   and the length of the prefix that it shares with the last term written, so front-coded entries are counted from
+;;;   lengths alone and a term of 1 MiB that shares all but one byte costs one byte of work.
+;;; - Beyond the buffer the walk needs 24 bytes per document: its new ordinal, one scratch slot, and its static rank. A
+;;;   segment in memory adds the encoded bytes of the current list. A plain segment also needs a list and vector of its
+;;;   prefix keys, with scratch space proportional to the number of prefixes.
+;;; - The count stops as soon as it passes a limit, and corrupt bytes count as over the limit.
+;;; Pure (--caps none --strict-types); 100% tail-recursive.
+(module db_mobile.search_measure
+  (export search-merged-bytes read-entry!)
+
+  (import common_util :as _cu)
+  (import db_mobile.search_util :as su)
+  (import db_mobile.search_attach :as sa)
+  (import db_mobile.search_view :as sv)
+  (import db_mobile.search :as srch)
+  (import db_mobile.search_seg :as sseg)
+
+  ;; One side of the walk: its segment, the view of a mapped one, its term and prefix counts, and where its first term block
+  ;; starts. A segment in memory has no view, but its terms and prefixes.
+  (struct Side
+    (sg srch/SearchSeg) (v (? sa/SearchSegView)) (nt i64) (np i64) (start i64) (terms (vec str)) (prefs (vec str)))
+
+  ;; The whole walk over segments a and b; without a second segment b is a again, with nb = 0 docs, and the walk
+  ;; starts at its end. `new` holds the ordinal in the merged segment
+  ;; of each doc of a, then of b, or -1 for a deleted doc. `rank` holds the rank key of each of the n merged ordinals (a
+  ;; larger key ranks first), then 1 or 0 for docs with or without a rank value. `over` is the first size over the limit.
+  (struct Walk
+    (a Side) (b Side) (new i32-vec) (na i64) (nb i64) (nf i64) (n i64) (rank i64-vec) (over i64))
+
+  ;; Longest term, and half of the term buffer.
+  (def- HALF () -> i64 1048576)
+  ;; What `packed-uvarint` returns for a varint without an end; also an index behind every term and prefix.
+  (def- NO-UVARINT () -> i64 8796093022208)
+
+  ;; Read one LEB128 varint of at most 5 bytes as `value * 8 + length`; 2^43 when it does not end before `end` (tail-rec).
+  (def- packed-uvarint ((raw ext-bytes) (off i64) (end i64) (shift i64) (acc i64)) -> i64
+    (if (or (fx>= off end) (fx> shift 28))
+      (NO-UVARINT)
+      (let* ((b (ext-bytes-u8-at raw off)) (acc1 (fx+ acc (fxshl (fxand b 127) shift))))
+        (if (fx< b 128)
+          (fx+ (fx* acc1 8) (fx+ (fx/ shift 7) 1))
+          (packed-uvarint raw (fx+ off 1) end (fx+ shift 7) acc1)))))
+
+  ;; Read the dictionary entry of term i of v into st[b..b+8): index, position behind the entry, term length, bytes shared
+  ;; with the term before (0 for the first term of a block, which is stored in full), position of the other bytes, postings
+  ;; span, and posting count. st holds the entry before, or index -1 and the position of the first block. At the end of the
+  ;; dictionary only the index changes, to the term count; for corrupt bytes it becomes -2.
+  (def read-entry! ((v sa/SearchSegView) (b i64) (st !i64-vec)) -> !i64-vec
+    (let* ((i (fx+ (i64-vec-ref st b) 1)) (raw (sa/searchsegview-raw v)) (end (sa/searchsegview-block-index-off v))
+           (pos (i64-vec-ref st (fx+ b 1))) (h (if (fx= (fxand i 15) 0) 0 (packed-uvarint raw pos end 0 0)))
+           (sh (fxshr h 3)) (p1 (fx+ pos (fxand h 7))) (l (packed-uvarint raw p1 end 0 0)) (p2 (fx+ p1 (fxand l 7)))
+           (p3 (fx+ p2 (fxshr l 3))) (d (packed-uvarint raw p3 end 0 0)) (p4 (fx+ p3 (fxand d 7)))
+           (o (packed-uvarint raw p4 end 0 0)) (p5 (fx+ p4 (fxand o 7))) (z (packed-uvarint raw p5 end 0 0))
+           (n (fx+ sh (fxshr l 3))) (po (fx+ (sa/searchsegview-postings-off v) (fxshr o 3))) (pe (fx+ po (fxshr z 3))))
+      (cond
+        ((fx>= i (sa/searchsegview-term-count v)) (i64-vec-set st b i))
+        ((or (fx> sh (i64-vec-ref st (fx+ b 2))) (fx< n 1) (fx> n (HALF)) (fx>= d (NO-UVARINT))
+             (fx> pe (sa/searchsegview-pref12-index-off v)))
+         (i64-vec-set st b -2))
+        (t
+         (let* (((s1 !i64-vec) (i64-vec-set (i64-vec-set st b i) (fx+ b 1) (fx+ p5 (fxand z 7))))
+                ((s2 !i64-vec) (i64-vec-set (i64-vec-set s1 (fx+ b 2) n) (fx+ b 3) sh))
+                ((s3 !i64-vec) (i64-vec-set (i64-vec-set s2 (fx+ b 4) p2) (fx+ b 5) po)))
+           (i64-vec-set (i64-vec-set s3 (fx+ b 6) pe) (fx+ b 7) (fxshr d 3)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Merged Ordinals and Ordinal Lists
+  ;; ---------------------------------------------------------------------------
+
+  ;; Number the live docs of a and b in ascending PK order, -1 for deleted ones; the last slot of out gets their number.
+  (def- number-docs ((a srch/SearchSeg) (ia i64) (na i64) (b srch/SearchSeg) (ib i64) (nb i64) (n i64) (out !i32-vec))
+      -> i32-vec
+    (if (and (fx>= ia na) (fx>= ib nb))
+      (i32-vec-set out (fx+ na nb) n)
+      (let* ((on-a (or (fx>= ib nb) (and (fx< ia na) (fx< (srch/seg-doc-pk a ia) (srch/seg-doc-pk b ib)))))
+             (dead (if on-a (srch/seg-ord-deleted-p a ia) (srch/seg-ord-deleted-p b ib))))
+        (number-docs a (if on-a (fx+ ia 1) ia) na b (if on-a ib (fx+ ib 1)) nb (if dead n (fx+ n 1))
+                     (i32-vec-set out (if on-a ia (fx+ na ib)) (if dead -1 n))))))
+
+  ;; Store the rank key of docs [i..end) of a and b, counted through, under their merged ordinals, of which there are n
+  ;; (tail-rec).
+  (def- fill-ranks ((a srch/SearchSeg) (na i64) (b srch/SearchSeg) (i i64) (end i64) (new i32-vec) (n i64)
+                    (rk srch/StaticRankSpec) (out !i64-vec)) -> !i64-vec
+    (if (fx>= i end)
+      out
+      (let ((o (i32-vec-ref new i)) (col (srch/staticrankspec-has-col rk)))
+        (fill-ranks a na b (fx+ i 1) end new n rk
+                    (if (fx< o 0)
+                      out
+                      (let* ((de (if (fx< i na) (srch/seg-doc-at a i) (srch/seg-doc-at b (fx- i na))))
+                             (k (if col (srch/docentry-rank-val de) (srch/docentry-decoded-sum de))))
+                        (i64-vec-set (i64-vec-set out o (if (and col (srch/staticrankspec-desc rk)) k (fx- -1 k)))
+                                     (fx+ n o) (if (or (not col) (srch/docentry-has-rank de)) 1 0))))))))
+
+  ;; Position behind one varint for each set bit of fmask, or past `end` when they do not end before it (tail-rec).
+  (def- skip-tfs ((raw ext-bytes) (pos i64) (end i64) (fmask i64)) -> i64
+    (cond
+      ((fx= fmask 0) pos)
+      ((fx>= pos end) (fx+ end 1))
+      (t (skip-tfs raw (fx+ pos 1) end (if (fx< (ext-bytes-u8-at raw pos) 128) (fxand fmask (fx- fmask 1)) fmask)))))
+
+  ;; Read `left` ordinals of side s from raw[pos..end), or all of them for left < 0, each with its fields when `fields`. Merged ordinals of live docs go
+  ;; to the slots of the side from k on, their count and the bytes of their fields to two slots behind the ordinals of both
+  ;; sides; the count is -1 for corrupt bytes (tail-rec).
+  (def- collect! ((w Walk) (s i64) (raw ext-bytes) (pos i64) (end i64) (left i64) (fields bool) (k i64) (prev i64) (bytes i64)
+                  (ords !i32-vec)) -> !i32-vec
+    (let* ((na (walk-na w)) (base (fx* s na)) (slot (fx+ (fx+ na (walk-nb w)) (fx* s 2))))
+      (if (or (fx= left 0) (and (fx< left 0) (fx>= pos end)))
+        (i32-vec-set (i32-vec-set ords slot k) (fx+ slot 1) bytes)
+        (let* ((g (packed-uvarint raw pos end 0 0)) (ord (fx+ prev (fx+ (fxshr g 3) 1))) (p1 (fx+ pos (fxand g 7)))
+               (f (if fields (packed-uvarint raw p1 end 0 0) 0)) (p2 (skip-tfs raw (fx+ p1 (fxand f 7)) end (fxshr f 3))))
+          (if (or (fx>= ord (if (fx= s 0) na (walk-nb w))) (fx>= f (NO-UVARINT)) (fx> p2 end))
+            (i32-vec-set ords slot -1)
+            (let* ((o (i32-vec-ref (walk-new w) (fx+ base ord))) (live (fx>= o 0)))
+              (collect! w s raw p2 end (fx- left 1) fields (if live (fx+ k 1) k) ord (if live (fx+ bytes (fx- p2 p1)) bytes)
+                        (if live (i32-vec-set ords (fx+ base k) o) ords))))))))
+
+  ;; Varint bytes of the gaps of the ascending union of ords[i..ie) and ords[j..je) behind prev (tail-rec).
+  (def- union-gaps ((ords &i32-vec) (i i64) (ie i64) (j i64) (je i64) (prev i64) (acc i64)) -> i64
+    (if (and (fx>= i ie) (fx>= j je))
+      acc
+      (let* ((left (or (fx>= j je) (and (fx< i ie) (fx< (i32-vec-ref ords i) (i32-vec-ref ords j)))))
+             (o (i32-vec-ref ords (if left i j))))
+        (union-gaps ords (if left (fx+ i 1) i) ie (if left j (fx+ j 1)) je o
+                    (fx+ acc (su/uvarint-hdr-len (fx- (fx- o prev) 1)))))))
+
+  ;; Bytes of the list that both sides collected: its gaps and the fields of its postings; -1 when one side is corrupt.
+  (def- list-bytes ((w Walk) (ords &i32-vec)) -> i64
+    (let* ((na (walk-na w)) (z (fx+ na (walk-nb w))) (ca (i32-vec-ref ords z)) (cb (i32-vec-ref ords (fx+ z 2))))
+      (if (or (fx< ca 0) (fx< cb 0))
+        -1
+        (union-gaps ords 0 ca na (fx+ na cb) -1 (fx+ (i32-vec-ref ords (fx+ z 1)) (i32-vec-ref ords (fx+ z 3)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Term Blocks and Postings
+  ;; ---------------------------------------------------------------------------
+
+  ;; Length of the common prefix of buf[x..) and buf[y..) from byte i on (tail-rec).
+  (def- buf-cpl ((buf &u8-vec) (x i64) (y i64) (i i64) (lim i64)) -> i64
+    (if (or (fx>= i lim) (not (fx= (u8-vec-ref buf (fx+ x i)) (u8-vec-ref buf (fx+ y i))))) i (buf-cpl buf x y (fx+ i 1) lim)))
+
+  ;; Copy raw[pos..pos+n) to buf[off..) (tail-rec).
+  (def- copy-raw! ((buf !u8-vec) (off i64) (raw ext-bytes) (pos i64) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n) buf (copy-raw! (u8-vec-set buf (fx+ off i) (ext-bytes-u8-at raw (fx+ pos i))) off raw pos (fx+ i 1) n)))
+
+  ;; Length of the common prefix of raw[pos..) and buf[off..) from byte i on (tail-rec).
+  (def- raw-cpl ((raw ext-bytes) (pos i64) (buf &u8-vec) (off i64) (i i64) (lim i64)) -> i64
+    (if (or (fx>= i lim) (not (fx= (ext-bytes-u8-at raw (fx+ pos i)) (u8-vec-ref buf (fx+ off i)))))
+      i
+      (raw-cpl raw pos buf off (fx+ i 1) lim)))
+
+  ;; Side s of w.
+  (def- side-of ((w Walk) (s i64)) -> Side (if (fx= s 0) (walk-a w) (walk-b w)))
+
+  ;; The bytes that hold term i of side d: the stored segment, or the term itself.
+  (def- term-raw ((d Side) (i i64)) -> ext-bytes
+    (let ((v (side-v d))) (if (null v) (ext-bytes-from-str (vec-ref (side-terms d) i)) (sa/searchsegview-raw v))))
+
+  ;; True iff all postings of in-memory term i are deleted.
+  (def- term-dead-p ((sg srch/SearchSeg) (i i64) (term str)) -> bool
+    (let ((cs (srch/searchseg-compact sg)))
+      (if (null cs)
+        (let ((adj (get (srch/searchseg-term-del-adj sg) term)))
+          (fx= (vec-len (vec-ref (srch/searchseg-postings sg) i)) (if (null adj) 0 adj)))
+        (fx= (sv/cseg-term-live-df cs i) 0))))
+
+  ;; Skip dead terms too long for the buffer before comparing or copying any bytes. A live overlong term refuses the merge
+  ;; (tail-rec).
+  (def- next-memory-entry! ((d Side) (i i64) (b i64) (st !i64-vec)) -> !i64-vec
+    (if (fx>= i (side-nt d))
+      (i64-vec-set st b i)
+      (let* ((term (vec-ref (side-terms d) i)) (n (len term)))
+        (cond
+          ((fx<= n (HALF)) (i64-vec-set (i64-vec-set st b i) (fx+ b 2) n))
+          ((term-dead-p (side-sg d) i term) (next-memory-entry! d (fx+ i 1) b st))
+          (t (i64-vec-set st b -2))))))
+
+  ;; Go on to the next term of side s when `on`; buf still holds the term before. The entry gives the bytes that both share,
+  ;; or 0 for a term that is there in full: the first one of a block, and every term in memory. Comparing on from there gives
+  ;; the exact number, and slots 3 and 4 move behind it. Slot 8 gets the prefix shared with the last term written. A `dead`
+  ;; term was not written: then it is the smaller of both prefixes. At the end of the dictionary and for corrupt bytes there
+  ;; is no term to compare.
+  (def- next-entry! ((w Walk) (s i64) (on bool) (dead bool) (st !i64-vec) (buf &u8-vec)) -> !i64-vec
+    (if (not on)
+      st
+      (let* ((d (side-of w s)) (v (side-v d)) (b (fx* s 9)) (old (i64-vec-ref st (fx+ b 2))) (x (i64-vec-ref st (fx+ b 8)))
+             ((s1 !i64-vec) (if (null v) (next-memory-entry! d (fx+ (i64-vec-ref st b) 1) b st) (read-entry! v b st)))
+             (i (i64-vec-ref s1 b)) (pos (if (null v) 0 (i64-vec-ref s1 (fx+ b 4)))) (sh0 (if (null v) 0 (i64-vec-ref s1 (fx+ b 3)))))
+        (if (or (fx< i 0) (fx>= i (side-nt d)))
+          s1
+          (let* ((more (raw-cpl (term-raw d i) pos buf (fx+ (fx* s (HALF)) sh0) 0
+                                (fx- (_cu/imin old (i64-vec-ref s1 (fx+ b 2))) sh0)))
+                 (sh (fx+ sh0 more)))
+            (i64-vec-set (i64-vec-set (i64-vec-set s1 (fx+ b 3) sh) (fx+ b 4) (fx+ pos more)) (fx+ b 8)
+                         (if dead (_cu/imin x sh) sh)))))))
+
+  ;; Bring the buffer of side s to its current term when `on`: only the bytes behind the shared prefix change.
+  (def- next-term! ((w Walk) (s i64) (on bool) (st &i64-vec) (buf !u8-vec)) -> !u8-vec
+    (let* ((d (side-of w s)) (b (fx* s 9)) (i (i64-vec-ref st b)) (sh (i64-vec-ref st (fx+ b 3))))
+      (if (and on (fx>= i 0) (fx< i (side-nt d)))
+        (copy-raw! buf (fx+ (fx* s (HALF)) sh) (term-raw d i) (i64-vec-ref st (fx+ b 4)) 0 (fx- (i64-vec-ref st (fx+ b 2)) sh))
+        buf)))
+
+  ;; Collect a list of side s in memory: the postings of its i-th term, the docs of its i-th prefix pref, or nothing when it
+  ;; is not `on` this side.
+  (def- collect-list! ((w Walk) (s i64) (on bool) (i i64) (pref (? str)) (ords !i32-vec)) -> !i32-vec
+    (let ((bytes (if on (sseg/search-seg-list-bytes (side-sg (side-of w s)) (walk-nf w) i pref) "")))
+      (collect! w s (ext-bytes-from-str bytes) 0 (len bytes) -1 (null pref) 0 -1 0 ords)))
+
+  ;; Collect the live postings of the current term of side s, or none when the term is not `on` this side.
+  (def- term-ords! ((w Walk) (s i64) (on bool) (st &i64-vec) (ords !i32-vec)) -> !i32-vec
+    (let ((b (fx* s 9)) (v (side-v (side-of w s))))
+      (if (or (null v) (not on))
+        (collect-list! w s on (i64-vec-ref st b) nil ords)
+        (collect! w s (sa/searchsegview-raw v) (i64-vec-ref st (fx+ b 5)) (i64-vec-ref st (fx+ b 6)) (i64-vec-ref st (fx+ b 7))
+                  t 0 -1 0 ords))))
+
+  ;; Order of the current terms, which share m bytes: -1 when a comes first or b has ended, 1 for b, 0 for equal terms. The
+  ;; term that shares more with the last one written comes first.
+  (def- first-side ((st &i64-vec) (buf &u8-vec) (m i64) (a-end bool) (b-end bool)) -> i64
+    (let ((x (fx- (i64-vec-ref st 17) (i64-vec-ref st 8))) (la (i64-vec-ref st 2)) (lb (i64-vec-ref st 11)))
+      (cond
+        (b-end -1)
+        (a-end 1)
+        ((not (fx= x 0)) x)
+        ((or (fx= m la) (fx= m lb)) (fx- la lb))
+        (t (fx- (u8-vec-ref buf m) (u8-vec-ref buf (fx+ (HALF) m)))))))
+
+  ;; Count the term blocks, block index and postings of the merged segment, padding included. Each step first goes on by one
+  ;; term on the sides that the step before used (on-a, on-b); `dead` says that it wrote nothing. `out`, `post` and `acc`
+  ;; count the terms written, their posting bytes, and their entry bytes (tail-rec).
+  (def- walk-terms ((w Walk) (st0 !i64-vec) (buf0 !u8-vec) (ords !i32-vec) (on-a0 bool) (on-b0 bool) (dead0 bool) (out i64)
+                    (post i64) (acc i64)) -> i64
+    (let* (((sa1 !i64-vec) (next-entry! w 0 on-a0 dead0 st0 buf0)) ((ba1 !u8-vec) (next-term! w 0 on-a0 sa1 buf0))
+           ((st !i64-vec) (next-entry! w 1 on-b0 dead0 sa1 ba1)) ((buf !u8-vec) (next-term! w 1 on-b0 st ba1))
+           (ia (i64-vec-ref st 0)) (ib (i64-vec-ref st 9)) (a-end (fx>= ia (side-nt (walk-a w))))
+           (b-end (fx>= ib (side-nt (walk-b w)))) (over (walk-over w)))
+      (cond
+        ((or (fx< ia 0) (fx< ib 0) (fx>= (fx+ acc post) over)) over)
+        ((and a-end b-end)
+         (fx+ (fx* 12 (fx/ (fx+ out 15) 16)) (fx+ (fxand (fx+ acc 3) -4) (fxand (fx+ post 3) -4))))
+        (t
+         (let* ((xa (i64-vec-ref st 8)) (xb (i64-vec-ref st 17))
+                (m (if (and (fx= xa xb) (not a-end) (not b-end))
+                     (buf-cpl buf 0 (HALF) xa (_cu/imin (i64-vec-ref st 2) (i64-vec-ref st 11)))
+                     (_cu/imin xa xb)))
+                (turn (first-side st buf m a-end b-end)) (on-a (fx<= turn 0)) (on-b (fx>= turn 0))
+                ((o1 !i32-vec) (term-ords! w 0 on-a st ords)) ((o2 !i32-vec) (term-ords! w 1 on-b st o1))
+                (plen (list-bytes w o2)) (z (fx+ (walk-na w) (walk-nb w)))
+                (df (fx+ (i32-vec-ref o2 z) (i32-vec-ref o2 (fx+ z 2)))))
+           (if (fx< plen 0)
+             over
+             (let* ((dead (fx= df 0)) (n (i64-vec-ref st (if on-a 2 11))) (x (if on-a xa xb))
+                    ;; The first entry of a block holds the whole term, the others both lengths and the bytes not shared.
+                    (first (fx= (fxand out 15) 0)) (rest (if first n (fx- n x)))
+                    (e (fx+ (fx+ (if first 0 (su/uvarint-hdr-len x)) (fx+ (su/uvarint-hdr-len rest) rest))
+                            (fx+ (su/uvarint-hdr-len df) (fx+ (su/uvarint-hdr-len post) (su/uvarint-hdr-len plen)))))
+                    ;; The other side now shares m bytes with the last term written.
+                    ((st1 !i64-vec) (if (or dead (fx= turn 0)) st (i64-vec-set st (if on-a 17 8) m))))
+               (walk-terms w st1 buf o2 on-a on-b dead (if dead out (fx+ out 1)) (fx+ post plen) (if dead acc (fx+ acc e))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Prefix Index and Top-200 Lists
+  ;; ---------------------------------------------------------------------------
+
+  ;; Prefix i of side d.
+  (def- pref-key ((d Side) (i i64)) -> str
+    (let ((v (side-v d)))
+      (if (null v)
+        (vec-ref (side-prefs d) i)
+        (let ((raw (sa/searchsegview-raw v)) (e (fx+ (sa/searchsegview-pref12-index-off v) (fx* i 28))))
+          (ext-bytes-to-str raw (fx+ e 4) (_cu/imin 8 (ext-bytes-u8-at raw e)))))))
+
+  ;; Collect the live docs of prefix i of side s, or none when the prefix is not `on` this side.
+  (def- pref-ords! ((w Walk) (s i64) (on bool) (i i64) (ords !i32-vec)) -> !i32-vec
+    (let* ((d (side-of w s)) (v (side-v d)))
+      (if (or (null v) (not on))
+        (collect-list! w s on i (if on (pref-key d i) "") ords)
+        (let* ((raw (sa/searchsegview-raw v)) (pd (sa/searchsegview-pref12-data-off v))
+               (e (fx+ (sa/searchsegview-pref12-index-off v) (fx* i 28))))
+          (collect! w s raw (fx+ pd (ext-bytes-u32-at raw (fx+ e 12)))
+                    (_cu/imin (fx+ pd (ext-bytes-u32-at raw (fx+ e 20))) (fx- (ext-bytes-len raw) 4))
+                    (ext-bytes-u32-at raw (fx+ e 16)) nil 0 -1 0 ords)))))
+
+  ;; True iff merged ordinal x comes behind y in static rank order (section 7.4: docs without a value last, then by PK), or
+  ;; x is the empty slot -1.
+  (def- worse-p ((w Walk) (x i64) (y i64)) -> bool
+    (if (or (fx< x 0) (fx< y 0))
+      (fx< x 0)
+      (let* ((r (walk-rank w)) (n (walk-n w)) (has (fx- (i64-vec-ref r (fx+ n x)) (i64-vec-ref r (fx+ n y))))
+             (kx (i64-vec-ref r x)) (ky (i64-vec-ref r y)))
+        (cond ((not (fx= has 0)) (fx< has 0)) ((fx= kx ky) (fx> x y)) (t (fx< kx ky))))))
+
+  ;; Let entry i of the 200-entry heap at h sink until no child is worse (tail-rec).
+  (def- sink! ((w Walk) (h i64) (i i64) (ords !i32-vec)) -> !i32-vec
+    (let ((l (fx+ (fx* i 2) 1)))
+      (if (fx>= l 200)
+        ords
+        (let* ((c (if (and (fx< l 199) (worse-p w (i32-vec-ref ords (fx+ h (fx+ l 1))) (i32-vec-ref ords (fx+ h l))))
+                    (fx+ l 1)
+                    l))
+               (x (i32-vec-ref ords (fx+ h i))) (y (i32-vec-ref ords (fx+ h c))))
+          (if (worse-p w y x) (sink! w h c (i32-vec-set (i32-vec-set ords (fx+ h i) y) (fx+ h c) x)) ords)))))
+
+  ;; Keep the 200 best of the collected ordinals [i..n), counted over both sides, in the heap at h. The heap starts with
+  ;; empty slots: i runs from -200 to 0 to write them (tail-rec).
+  (def- best-200! ((w Walk) (h i64) (ca i64) (i i64) (n i64) (ords !i32-vec)) -> !i32-vec
+    (cond
+      ((fx>= i n) ords)
+      ((fx< i 0) (best-200! w h ca (fx+ i 1) n (i32-vec-set ords (fx+ h (fx+ i 200)) -1)))
+      (t
+       (let ((x (i32-vec-ref ords (if (fx< i ca) i (fx+ (walk-na w) (fx- i ca))))))
+         (best-200! w h ca (fx+ i 1) n
+                    (if (worse-p w x (i32-vec-ref ords h)) ords (sink! w h 0 (i32-vec-set ords h x))))))))
+
+  ;; Varint bytes of the ordinals ords[i..end), without empty slots (tail-rec).
+  (def- ord-bytes ((ords &i32-vec) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      acc
+      (let ((o (i32-vec-ref ords i))) (ord-bytes ords (fx+ i 1) end (if (fx< o 0) acc (fx+ acc (su/uvarint-hdr-len o)))))))
+
+  ;; Count the prefix index and its lists behind prefixes i of a and j of b (tail-rec).
+  (def- walk-prefs ((w Walk) (i i64) (j i64) (ords !i32-vec) (acc i64)) -> i64
+    (let ((a-end (fx>= i (side-np (walk-a w))))
+          (b-end (fx>= j (side-np (walk-b w)))) (over (walk-over w)))
+      (cond
+        ((fx>= acc over) over)
+        ((and a-end b-end) acc)
+        (t
+         (let* ((turn (cond (b-end -1) (a-end 1) (t (su/str-cmp (pref-key (walk-a w) i) (pref-key (walk-b w) j)))))
+                (on-a (fx<= turn 0)) (on-b (fx>= turn 0)) (z (fx+ (walk-na w) (walk-nb w)))
+                ((o1 !i32-vec) (pref-ords! w 0 on-a i ords)) ((o2 !i32-vec) (pref-ords! w 1 on-b j o1))
+                (ca (i32-vec-ref o2 z)) (n (fx+ ca (i32-vec-ref o2 (fx+ z 2)))) (g (list-bytes w o2)))
+           (if (fx< g 0)
+             over
+             (let* ((h (fx+ z 4)) ((o3 !i32-vec) (best-200! w h ca -200 n o2))
+                    (top (ord-bytes o3 h (fx+ h 200) (if (fx= n 0) acc (fx+ (fx+ acc 28) g)))))
+               (walk-prefs w (if on-a (fx+ i 1) i) (if on-b (fx+ j 1) j) o3 top))))))))
+
+  ;; The side of segment sg.
+  (def- make-side-of ((sg srch/SearchSeg)) -> Side
+    (let ((att (srch/searchseg-mapped sg)) (cs (srch/searchseg-compact sg)))
+      (if (not (null att))
+        (let ((v (sa/searchsegattached-view att)))
+          (make-side sg v (sa/searchsegview-term-count v) (sa/searchsegview-pref12-count v) (sa/searchsegview-term-blocks-off v)
+                     (vec) (vec)))
+        (let* ((terms (srch/searchseg-terms sg)) (pm (if (null cs) (srch/searchseg-pref12-postings sg) (map)))
+               (prefs (if (null cs) (su/fill-terms-vec (map-keys pm) 0 (vec-make (len pm) "")) (sv/compactseg-p12-keys cs))))
+          (make-side sg nil (vec-len terms) (vec-len prefs) 0 terms prefs)))))
+
+  ;; Exact `ADMF` v1 payload bytes (the file less its 92 bytes of header and trailer) of the live docs of a, merged with
+  ;; those of b unless b is nil: what `search-seg-encode` writes for the segment that a merge builds. Returns limit + 1 as
+  ;; soon as the count passes `limit`, and for corrupt bytes. No PK may be live in both.
+  (def search-merged-bytes ((sd srch/SearchDef) (a srch/SearchSeg) (b0 (? srch/SearchSeg)) (limit i64)) -> i64
+    (let* ((b (if (null b0) a b0))
+           (da (make-side-of a))
+           (db (if (null b0) da (make-side-of b)))
+           (na (srch/searchseg-doc-count a))
+           (nb (if (null b0) 0 (srch/searchseg-doc-count b)))
+           (nd (fx+ na nb))
+           (new (number-docs a 0 na b 0 nb 0 (i32-vec-make (fx+ nd 1) 0)))
+           (n (i32-vec-ref new nd))
+           (nf (vec-len (srch/searchdef-fields sd)))
+           (docs (fx* n (sa/doc-stride nf)))
+           (over (fx+ limit 1))
+           (rank (fill-ranks a na b 0 nd new n (srch/searchdef-rank sd) (i64-vec-make (fx* 2 n) 0)))
+           (w (make-walk da db new na nb nf n rank over))
+           (skip (if (null b0) (NO-UVARINT) 0))
+           (prefs (walk-prefs w 0 skip (i32-vec-make (fx+ nd 204) 0) docs))
+           ((s0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make 18 0) 0 -1) 1 (side-start da)))
+           ((s1 !i64-vec) (i64-vec-set (i64-vec-set s0 9 (fx- skip 1)) 10 (side-start db))))
+      (_cu/imin over (fx+ prefs (walk-terms w s1 (u8-vec-make (fx* 2 (HALF)) 0) (i32-vec-make (fx+ nd 204) 0) t
+                                            (fx= skip 0) nil 0 0 0))))))

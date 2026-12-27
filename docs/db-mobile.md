@@ -237,7 +237,7 @@ Reproduce exact per-module size attribution with the same `objcopy` prerequisite
 
 ### Core Guarantees
 
-1. **Zero-ambient-I/O pure engine**: All 61 modules in `lib/db_mobile/` compile cleanly (`--strict-types` on regular
+1. **Zero-ambient-I/O pure engine**: All 63 modules in `lib/db_mobile/` compile cleanly (`--strict-types` on regular
    modules and `--alien-s --verify-ir` on `adm_core_leaf_s.aln`, `adm_store_leaf_s.aln`, and `adm_jni_leaf_s.aln`) and
    perform zero direct syscalls or host imports (except the thin `!ffi` boundary and key-adapter modules); storage
    reads, writes, flushes, and directory lifecycle steps are driven explicitly by the host shell.
@@ -492,7 +492,21 @@ is `[changed, lsn, result]`:
 - If a check fails and the next one finds the last delivered result again, that one says `changed = false` with the
   full result. Clear a shown error on the successful status, not on `changed`.
 
-### 3.6 Pure Alien Usage
+### 3.6 Search Segment Merges
+
+Every flush of the search index adds a segment. Raw maintenance action 12 merges them step by step:
+
+- The request is `[12, tableId, maxDocs]`. One call merges at most one batch of segments with up to `maxDocs` documents.
+- The answer is `[segments, generation, done]`. `done` was added later, and the first two values keep their places.
+- Call again until `done` is true. The same `segments` and `generation` as before do not mean that the work is done: the
+  call may have passed over a pair that does not fit the 64 MiB segment format, with a pair that fits still ahead.
+- `done` holds for that `maxDocs`. A flush, a delete or a larger budget can make new merges possible.
+
+In Alien, [`db_mobile.search_merge`](../lib/db_mobile/search_mods/search_merge.aln) has `search-merge-budgeted` and
+`search-merge-done-p`. Always keep the returned index, also when its generation did not change: it remembers which pairs
+were looked at.
+
+### 3.7 Pure Alien Usage
 
 Use [`db_mobile.hybrid_search`](../lib/db_mobile/hybrid_search.aln) to reconcile immediate local results with a remote
 page. Give every request a fresh epoch. On completion, pass `hybrid-merge-held` the current local hits and the keys of

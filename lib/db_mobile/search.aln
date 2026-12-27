@@ -35,7 +35,9 @@
     search-index-seg-count search-index-delta-docs search-index-delta-bytes search-index-available-p
     search-index-needs-flush-p search-index-has-unpersisted-p
     search-mark-unavailable search-put search-bulk-load search-bulk-load-stream search-delete search-flush-delta search-merge-all
-    search-merge-budgeted search-query search-matches)
+    search-query search-matches
+    MergeMark search-index-mark search-index-with-mark
+    search-merge-segs seg-doc-at seg-doc-pk seg-ord-deleted-p seg-live-count)
 
   (import result :as res)
   (import db.types :as dbt)
@@ -145,14 +147,14 @@
                    (i32-vec-ref (sv/compactseg-doc-dsums cs) ord)))
 
   ;; O(1) DocEntry lookup at `ord` for `SegMat`, `SegCompact`, and `SegMapped` (zero whole-segment materialization).
-  (def- seg-doc-at ((sg SearchSeg) (ord i64)) -> DocEntry
+  (def seg-doc-at ((sg SearchSeg) (ord i64)) -> DocEntry
     (match sg
       ((SegMat m) (vec-ref (searchsegmat-docs m) ord))
       ((SegCompact bx) (cseg-doc-at (compactsegbox-cs bx) ord))
       ((SegMapped mb) (mseg-doc-at (sa/searchsegattached-view (mappedsegbox-att mb)) ord))))
 
   ;; O(1) zero-alloc PK lookup at `ord` for `SegMat`, `SegCompact`, and `SegMapped`.
-  (def- seg-doc-pk ((sg SearchSeg) (ord i64)) -> i64
+  (def seg-doc-pk ((sg SearchSeg) (ord i64)) -> i64
     (match sg
       ((SegMat m) (docentry-pk (vec-ref (searchsegmat-docs m) ord)))
       ((SegCompact bx) (i64-vec-ref (sv/compactseg-doc-pks (compactsegbox-cs bx)) ord))
@@ -176,7 +178,7 @@
       ((SegMapped mb) (sa/search-seg-view-find-pk (sa/searchsegattached-view (mappedsegbox-att mb)) pk))))
 
   ;; O(1) deleted check for ordinal `ord` across `SegMat`, `SegCompact`, and `SegMapped`.
-  (def- seg-ord-deleted-p ((sg SearchSeg) (ord i64)) -> bool
+  (def seg-ord-deleted-p ((sg SearchSeg) (ord i64)) -> bool
     (match sg
       ((SegMat m) (has (searchsegmat-deleted m) ord))
       ((SegCompact bx) (has (sv/compactseg-deleted (compactsegbox-cs bx)) ord))
@@ -267,10 +269,14 @@
   (struct SearchDelta
     (docs (map i64 DeltaDoc)) (pk-to-pos (map i64 i64)) (inv (map str (list i64)))
     (pref12 (map str (list str))) (doc-count i64) (approx-bytes i64))
+  ;; How far the pair search of `db_mobile.search_merge` got, as (docs . (last . first)): it looked at every pair of segments
+  ;; up to the IDs (last, first), in ascending order of the larger ID, for at most `docs` docs, and none can be merged. New segments get
+  ;; larger IDs, so the mark stays right after a flush or a merge; a delete in a segment clears it.
+  (type MergeMark (pair i64 (pair i64 i64)))
   ;; Complete live search index for one table (section 7.5).
   (struct SearchIndex
     (def SearchDef) (available bool) (index-gen i64) (mut-seq i64) (next-seg-id i64) (next-dpos i64)
-    (live-n i64) (field-len-sums (vec i64)) (segs (list SearchSeg)) (delta SearchDelta))
+    (live-n i64) (field-len-sums (vec i64)) (segs (list SearchSeg)) (delta SearchDelta) (mark (? MergeMark)))
 
   ;; ---------------------------------------------------------------------------
   ;; Validation, String Order, Binary Search & UTF-8 Code-Point Prefix Helpers
@@ -359,7 +365,7 @@
     (if (not (search-def-valid-p sd))
       (res/Err (SearchBadDef))
       (let ((nf (vec-len (searchdef-fields sd))))
-        (res/Ok (make-searchindex sd t 1 1 1 1 0 (vec-make nf 0) nil (empty-delta))))))
+        (res/Ok (make-searchindex sd t 1 1 1 1 0 (vec-make nf 0) nil (empty-delta) nil)))))
 
   ;; Upper bound for monotonic counters (`index-gen`, `next-seg-id`) leaving 1,000,000 headroom below DB-I61-MAX.
   (def- SEARCH-MAX-ID () -> i64 1152921504605846975)
@@ -595,7 +601,7 @@
          (bind (ok live-n sums) (reopen-segs-loop segs nf rk next-seg-id (map) (map) 0 (vec-make nf 0))
            (if (not ok)
              (res/Err (SearchBadArg))
-             (res/Ok (make-searchindex sd available index-gen 1 next-seg-id 1 live-n sums segs (empty-delta)))))))))
+             (res/Ok (make-searchindex sd available index-gen 1 next-seg-id 1 live-n sums segs (empty-delta) nil))))))))
 
   ;; Return the SearchDef of idx.
   (def search-index-def ((idx SearchIndex)) -> SearchDef (searchindex-def idx))
@@ -650,7 +656,7 @@
     (make-searchindex (searchindex-def idx) nil (fx+ (searchindex-index-gen idx) 1)
                       (fx+ (searchindex-mut-seq idx) 1) (searchindex-next-seg-id idx)
                       (searchindex-next-dpos idx) (searchindex-live-n idx) (searchindex-field-len-sums idx)
-                      (searchindex-segs idx) (searchindex-delta idx)))
+                      (searchindex-segs idx) (searchindex-delta idx) (searchindex-mark idx)))
 
   ;; Tokenize all search fields 0..nf-1 of row; returns (values ok? err norm-vec decoded-sum term-tfs raw-bytes).
   (def- tokenize-row-fields ((row (vec dbt/DbVal)) (fs (vec FieldSpec)) (i i64) (nf i64)
@@ -742,14 +748,14 @@
           (make-searchindex (searchindex-def idx) (searchindex-available idx) (searchindex-index-gen idx)
                             (fx+ (searchindex-mut-seq idx) 1) (searchindex-next-seg-id idx)
                             (searchindex-next-dpos idx) (fx- (searchindex-live-n idx) 1) sums1
-                            (searchindex-segs idx) d1))
+                            (searchindex-segs idx) d1 (searchindex-mark idx)))
         (bind (found de segs1) (delete-from-segs (searchindex-segs idx) pk nil)
           (if (or (not found) (null de))
             idx
             (let ((sums1 (su/update-len-sums (searchindex-field-len-sums idx) (docentry-norm-bytes de) 0 nf -1)))
               (make-searchindex (searchindex-def idx) (searchindex-available idx) (searchindex-index-gen idx)
                                 (fx+ (searchindex-mut-seq idx) 1) (searchindex-next-seg-id idx)
-                                (searchindex-next-dpos idx) (fx- (searchindex-live-n idx) 1) sums1 segs1 d)))))))
+                                (searchindex-next-dpos idx) (fx- (searchindex-live-n idx) 1) sums1 segs1 d nil)))))))
 
   ;; Insert or replace document pk with row values vector `row` into idx (enforces delta limit when check-limit=t).
   (def search-put ((idx SearchIndex) (pk i64) (row (vec dbt/DbVal)) (check-limit bool))
@@ -783,7 +789,7 @@
                                               (fx+ (searchindex-mut-seq idx0) 1)
                                               (searchindex-next-seg-id idx0) (fx+ pos 1)
                                               (fx+ (searchindex-live-n idx0) 1) sums1
-                                              (searchindex-segs idx0) d1)))))))))))
+                                              (searchindex-segs idx0) d1 (searchindex-mark idx0))))))))))))
 
   ;; Pack field column indices into `i32-vec` for `cseg-build-from-rows` (100% tail-recursive).
   (def- fields-to-col-idxs ((fs (vec FieldSpec)) (i i64) (nf i64) (out !i32-vec)) -> i32-vec
@@ -803,7 +809,7 @@
            ((res/Ok pr)
             (let ((cs (car pr)) (sums (cdr pr)))
               (res/Ok (make-searchindex sd t 1 1 2 1 (sv/compactseg-nd cs) sums
-                                        (list (SegCompact (make-compactsegbox cs))) (empty-delta))))))))))
+                                        (list (SegCompact (make-compactsegbox cs))) (empty-delta) nil)))))))))
 
   ;; Build a fresh immutable SearchIndex by streaming `nd` ascending-PK docs via `next-doc(ord, st)`
   ;; (zero full-corpus batch list allocation -> crushes peak VmHWM on 100k+ corpora).
@@ -822,7 +828,7 @@
            ((res/Ok pr)
             (let ((cs (car pr)) (sums (cdr pr)))
               (res/Ok (make-searchindex sd t 1 1 2 1 (sv/compactseg-nd cs) sums
-                                        (list (SegCompact (make-compactsegbox cs))) (empty-delta))))))))))
+                                        (list (SegCompact (make-compactsegbox cs))) (empty-delta) nil)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Building Immutable SearchSeg (Delta Flush & Multi-Segment Compaction Merge)
@@ -935,10 +941,14 @@
         (let* ((bds (delta-to-build-docs (map-keys (searchdelta-docs d)) (searchdelta-docs d) nil))
                (sid (searchindex-next-seg-id idx))
                (sg (build-search-seg sid bds (searchindex-def idx))))
-          (make-searchindex (searchindex-def idx) (searchindex-available idx) (fx+ (searchindex-index-gen idx) 1)
-                            (fx+ (searchindex-mut-seq idx) 1) (fx+ sid 1) (searchindex-next-dpos idx)
-                            (searchindex-live-n idx) (searchindex-field-len-sums idx)
-                            (cons sg (searchindex-segs idx)) (empty-delta))))))
+          (with-segs idx (cons sg (searchindex-segs idx)) 1 (fx+ sid 1) (empty-delta) (searchindex-mark idx))))))
+
+  ;; idx with other segments and mark, `step` generations later.
+  (def- with-segs ((idx SearchIndex) (segs (list SearchSeg)) (step i64) (next-sid i64) (delta SearchDelta)
+                   (mark (? MergeMark))) -> SearchIndex
+    (make-searchindex (searchindex-def idx) (searchindex-available idx) (fx+ (searchindex-index-gen idx) step)
+                      (fx+ (searchindex-mut-seq idx) step) next-sid (searchindex-next-dpos idx) (searchindex-live-n idx)
+                      (searchindex-field-len-sums idx) segs delta mark))
 
   ;; Walk one term's `(vec Posting)` collecting live TF maps per ordinal into `ord-tfs` (100% tail-recursive).
   (def- collect-seg-pvec-tfs ((pv (vec Posting)) (i i64) (n i64) (tm str) (del-m (map i64 bool))
@@ -978,7 +988,8 @@
                                 (collect-cseg-slice-tfs cs (sv/compactseg-post-ords cs) (i32-vec-ref po ti)
                                                         (i32-vec-ref po (fx+ ti 1)) tm
                                                         (sv/compactseg-deleted cs) ord-tfs))))
-        ((SegMapped mb) (sa/mseg-collect-all-tfs (mappedsegbox-att mb) (mappedsegbox-del mb) ord-tfs))
+        ;; `segs-to-build-docs` reads mapped segments itself.
+        ((SegMapped _) ord-tfs)
         ((SegMat m)
          (let ((tm (vec-ref (searchsegmat-terms m) ti)) (pv (vec-ref (searchsegmat-postings m) ti)))
            (collect-seg-all-tfs sg (fx+ ti 1) nt
@@ -1009,112 +1020,32 @@
         (segs-to-build-docs (cdr segs) acc1))))
 
   ;; Count live (non-deleted) docs in segment `sg` (O(1) on `SegCompact` and `SegMapped`).
-  (def- seg-live-count ((sg SearchSeg)) -> i64
+  (def seg-live-count ((sg SearchSeg)) -> i64
     (match sg
       ((SegCompact bx) (sv/compactseg-live-n (compactsegbox-cs bx)))
       ((SegMapped mb) (sa/mseg-live-count (mappedsegbox-att mb) (mappedsegbox-del mb)))
       ((SegMat m) (fx- (vec-len (searchsegmat-docs m)) (len (searchsegmat-deleted m))))))
 
-  ;; Sum conservative upper-bound `ADMF` term-block & posting bytes across terms [ti..nt) (100% tail-recursive).
-  (def- seg-terms-bytes-upper ((tvec (vec str)) (pvec (vec (vec Posting))) (ti i64) (nt i64) (nf i64) (acc i64))
-      -> i64
-    (if (fx>= ti nt)
-      acc
-      (let* ((tlen (len (vec-ref tvec ti)))
-             (df (vec-len (vec-ref pvec ti)))
-             (post-ub (fx* df (fx+ 8 (fx* nf 5))))
-             (term-ub (fx+ 20 tlen)))
-        (seg-terms-bytes-upper tvec pvec (fx+ ti 1) nt nf (fx+ acc (fx+ term-ub post-ub))))))
+  ;; The mark of the pair search, nil before the first one.
+  (def search-index-mark ((idx SearchIndex)) -> (? MergeMark) (searchindex-mark idx))
+  ;; idx unchanged except for that mark.
+  (def search-index-with-mark ((idx SearchIndex) (mark (? MergeMark))) -> SearchIndex
+    (with-segs idx (searchindex-segs idx) 0 (searchindex-next-seg-id idx) (searchindex-delta idx) mark))
 
-  ;; Conservative subadditive upper bound on `ADMF` v1 payload bytes segment `sg` contributes to a merged output
-  ;; (excl. 92B framing); a merge drops tombstoned docs, so their doc records are not counted.
-  (def- seg-admf-payload-upper ((sg SearchSeg) (nf i64)) -> i64
-    (match sg
-      ((SegCompact bx)
-       (let* ((cs (compactsegbox-cs bx)) (stride (fx+ 24 (fxand (fx+ (sv/compactseg-nf cs) 7) -8))))
-         (fx- (sv/cseg-admf-payload-upper cs) (fx* (fx- (sv/compactseg-nd cs) (sv/compactseg-live-n cs)) stride))))
-      ((SegMapped mb) (sa/search-seg-view-logical-bytes (sa/searchsegattached-view (mappedsegbox-att mb))))
-      ((SegMat m)
-       (let* ((ln (seg-live-count sg)) (stride (fx+ 24 (fxand (fx+ nf 7) -8)))
-              (tvec (searchsegmat-terms m)) (nt (vec-len tvec))
-              (nb (if (fx= nt 0) 0 (fx/ (fx+ nt 15) 16)))
-              (pm (searchsegmat-pref12-postings m))
-              (tb-po-ub (seg-terms-bytes-upper tvec (searchsegmat-postings m) 0 nt nf 0))
-              (p12-ub (su/seg-pref12-bytes-upper (map-keys pm) pm (searchsegmat-pref12-top200 m) 0)))
-         (fx+ (fx* ln stride) (fx+ (fx* nb 12) (fx+ 8 (fx+ tb-po-ub p12-ub))))))))
-
-  ;; Partition `segs` into `(merge-batch . kept-segs)` bounded by docs, terms, pref12 count, AND conservative
-  ;; 64 MiB `ADMF` byte cap (`67,108,864 - 92` payload bytes; 100% tail-recursive).
-  (def- pick-merge-batch ((segs (list SearchSeg)) (nf i64) (max-docs i64) (acc-n i64) (acc-t i64)
-                          (acc-p12 i64) (acc-b i64) (pick (list SearchSeg)) (keep (list SearchSeg)))
-      -> (pair (list SearchSeg) (list SearchSeg))
-    (if (null segs)
-      (cons (reverse pick) (reverse keep))
-      (let* ((sg (car segs)) (ln (seg-live-count sg))
-             (nt (match sg
-                   ((SegMapped mb) (sa/searchsegview-term-count (sa/searchsegattached-view (mappedsegbox-att mb))))
-                   (_ (vec-len (searchseg-terms sg)))))
-             (np12 (match sg
-                     ((SegCompact bx) (sv/compactseg-np12 (compactsegbox-cs bx)))
-                     ((SegMapped mb) (sa/searchsegview-pref12-count (sa/searchsegattached-view (mappedsegbox-att mb))))
-                     ((SegMat m) (len (searchsegmat-pref12-postings m)))))
-             (sb (if (fx= ln 0) 0 (seg-admf-payload-upper sg nf))))
-        (if (or (fx= ln 0)
-                (and (fx<= (fx+ acc-n ln) max-docs)
-                     (fx<= (fx+ acc-t nt) 4000000)
-                     (fx<= (fx+ acc-p12 np12) 1000000)
-                     (fx<= (fx+ acc-b sb) 67108772)))
-          (pick-merge-batch (cdr segs) nf max-docs (fx+ acc-n ln) (fx+ acc-t nt)
-                            (fx+ acc-p12 np12) (fx+ acc-b sb) (cons sg pick) keep)
-          (pick-merge-batch (cdr segs) nf max-docs acc-n acc-t acc-p12 acc-b pick (cons sg keep))))))
-
-  ;; Budgeted merge compaction: merges tombstoned/empty segments and live segments whose combined live docs,
-  ;; distinct terms (<= 4M), pref12 entries (<= 1M), and conservative ADMF v1 byte upper bound (<= 64 MiB)
-  ;; fit all persisted segment caps (section 7.5).
-  (def search-merge-budgeted ((idx SearchIndex) (max-docs i64)) -> SearchIndex
-    (let ((segs (searchindex-segs idx)))
-      (if (or (null segs) (fx< max-docs 1))
-        idx
-        (let* ((nf (vec-len (searchdef-fields (searchindex-def idx))))
-               (stride (fx+ 24 (fxand (fx+ nf 7) -8)))
-               (cap-docs (fx/ 67108772 stride))
-               (eff-docs (if (fx< max-docs cap-docs) max-docs cap-docs))
-               (pr (pick-merge-batch segs nf eff-docs 0 0 0 0 nil nil))
-               (batch (car pr))
-               (keep (cdr pr)))
-          (if (or (null batch) (and (null (cdr batch)) (fx= (seg-live-count (car batch)) (seg-doc-count (car batch)))))
-            idx
-            (let ((bds (segs-to-build-docs batch nil))
-                  (sid (searchindex-next-seg-id idx))
-                  (ig1 (fx+ (searchindex-index-gen idx) 1))
-                  (ms1 (fx+ (searchindex-mut-seq idx) 1)))
-              (if (null bds)
-                (make-searchindex (searchindex-def idx) (searchindex-available idx) ig1 ms1 sid
-                                  (searchindex-next-dpos idx) (searchindex-live-n idx)
-                                  (searchindex-field-len-sums idx) keep (searchindex-delta idx))
-                (let ((sg (build-search-seg sid bds (searchindex-def idx))))
-                  (make-searchindex (searchindex-def idx) (searchindex-available idx) ig1 ms1 (fx+ sid 1)
-                                    (searchindex-next-dpos idx) (searchindex-live-n idx)
-                                    (searchindex-field-len-sums idx) (cons sg keep)
-                                    (searchindex-delta idx))))))))))
+  ;; Merge the segments `batch` of idx into one, in front of the others `keep`, under the next generation. Nothing takes the
+  ;; place of a batch without live docs. The caller checks the caps of the stored format.
+  (def search-merge-segs ((idx SearchIndex) (batch (list SearchSeg)) (keep (list SearchSeg)) (mark (? MergeMark)))
+      -> SearchIndex
+    (let ((bds (segs-to-build-docs batch nil)) (sid (searchindex-next-seg-id idx)))
+      (if (null bds)
+        (with-segs idx keep 1 sid (searchindex-delta idx) mark)
+        (with-segs idx (cons (build-search-seg sid bds (searchindex-def idx)) keep) 1 (fx+ sid 1) (searchindex-delta idx)
+                   mark))))
 
   ;; Compact/merge all immutable segments in idx into <= 1 tombstoneless SearchSeg (folding away term-del-adj,
-  ;; bumping index-gen; section 7.5).
+  ;; bumping index-gen; section 7.5). It has no size limit, so the result need not fit the stored format.
   (def search-merge-all ((idx SearchIndex)) -> SearchIndex
-    (let ((segs (searchindex-segs idx)))
-      (if (null segs)
-        idx
-        (let ((bds (segs-to-build-docs segs nil))
-              (sid (searchindex-next-seg-id idx)))
-          (if (null bds)
-            (make-searchindex (searchindex-def idx) (searchindex-available idx) (fx+ (searchindex-index-gen idx) 1)
-                              (fx+ (searchindex-mut-seq idx) 1) sid (searchindex-next-dpos idx)
-                              (searchindex-live-n idx) (searchindex-field-len-sums idx) nil (searchindex-delta idx))
-            (let ((sg (build-search-seg sid bds (searchindex-def idx))))
-              (make-searchindex (searchindex-def idx) (searchindex-available idx) (fx+ (searchindex-index-gen idx) 1)
-                                (fx+ (searchindex-mut-seq idx) 1) (fx+ sid 1) (searchindex-next-dpos idx)
-                                (searchindex-live-n idx) (searchindex-field-len-sums idx)
-                                (list sg) (searchindex-delta idx))))))))
+    (let ((segs (searchindex-segs idx))) (if (null segs) idx (search-merge-segs idx segs nil nil))))
 
   ;; ---------------------------------------------------------------------------
   ;; Exact Live Term DF (O(1)/seg), Rarest-First Intersection & O(log df) Scoring

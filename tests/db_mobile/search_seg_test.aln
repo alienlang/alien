@@ -11,6 +11,7 @@
 (import db_mobile.search_norm :as sn)
 (import db_mobile.search_attach :as sa)
 (import db_mobile.search :as srch)
+(import db_mobile.search_merge :as smg)
 (import db_mobile.search_seg :as sseg)
 
 ;; ---------------------------------------------------------------------------
@@ -874,7 +875,7 @@
                        (let* ((ib0 (srch/search-flush-delta (insert-al-docs idx0 0 10 100)))
                               (ib1 (srch/search-flush-delta (insert-al-docs ib0 0 10 200)))
                               (ib2 (srch/search-flush-delta (insert-al-docs ib1 0 10 300)))
-                              (mb (srch/search-merge-budgeted ib2 20)))
+                              (mb (smg/search-merge-budgeted ib2 20)))
                          (if (or (not (fx= (srch/search-index-seg-count mb) 2))
                                  (not (check-queries-loop ib2 mb (list "al" "alpha" "common") 15 nil)))
                            711

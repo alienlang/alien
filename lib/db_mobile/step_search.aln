@@ -7,7 +7,7 @@
 ;;; Pure (--caps none --strict-types); zero generic (str x); 100% tail-recursive.
 (module db_mobile.step_search
   (export
-    SearchState searchstate-core searchstate-indexes searchstate-caches
+    SearchState make-searchstate searchstate-core searchstate-indexes searchstate-caches
     SearchStepOut searchstepout-state searchstepout-resp searchstepout-poisoned
     search-state-new search-state-with-core search-step-msg search-step-raw search-step-raw-budget)
 
@@ -19,6 +19,7 @@
   (import db_mobile.verified_view :as vv)
   (import db_mobile.engine :as en)
   (import db_mobile.search :as srch)
+  (import db_mobile.search_merge :as smg)
   (import db_mobile.search_seg :as sseg)
   (import db_mobile.step_codec :as sc)
   (import db_mobile.step_state :as ss)
@@ -173,7 +174,8 @@
         (_ (res/Err (sc/STATUS-BAD-REQUEST))))))
 
   ;; Handle search OP-MAINTAIN actions 10..15 (10=register, 11=flush-delta, 12=merge, 13=encode-segs,
-  ;; 14=reopen-segs, 15=drop-search). Enforces READY & writable gate on every mutating action!
+  ;; 14=reopen-segs, 15=drop-search). Action 12 [12, tid, max-docs] answers [segments, generation, done]: call it again
+  ;; until done, since an unchanged generation can also mean that the search for a pair to merge goes on. Enforces READY & writable gate on every mutating action!
   (def- handle-search-maintain ((st SearchState) (act i64) (xs (vec pr/Mv))) -> SearchStepOut
     (let* ((c (searchstate-core st)) (eng (core/corestate-eng c)))
       (cond
@@ -201,12 +203,14 @@
          (let ((tid (sc/mv-as-int (vec-ref xs 1))) (md (sc/mv-as-int (vec-ref xs 2))))
            (if (or (null tid) (null md) (not (has (searchstate-indexes st) tid)))
              (fail-out st (sc/STATUS-INDEX-UNAVAILABLE) "adms: search index not found")
-             (let* ((idx1 (srch/search-merge-budgeted (get (searchstate-indexes st) tid) md))
-                    (c1 (core/core-state-invalidate-struct c tid))
-                    (st1 (make-searchstate c1 (put (searchstate-indexes st) tid idx1)
-                                           (del (searchstate-caches st) tid))))
+             (let* ((idx0 (get (searchstate-indexes st) tid)) (idx1 (smg/search-merge-budgeted idx0 md))
+                    (same (fx= (srch/search-index-gen idx1) (srch/search-index-gen idx0)))
+                    (st1 (make-searchstate (if same c (core/core-state-invalidate-struct c tid))
+                                           (put (searchstate-indexes st) tid idx1)
+                                           (if same (searchstate-caches st) (del (searchstate-caches st) tid)))))
                (ok-out st1 (pr/MvList (vec (pr/MvInt (srch/search-index-seg-count idx1))
-                                         (pr/MvInt (srch/search-index-gen idx1)))))))))
+                                         (pr/MvInt (srch/search-index-gen idx1))
+                                         (pr/MvBool (smg/search-merge-done-p idx1 md)))))))))
         ((and (fx= act 13) (fx= (vec-len xs) 2))
          (let ((tid (sc/mv-as-int (vec-ref xs 1))))
            (if (or (null tid) (not (has (searchstate-indexes st) tid)))

@@ -11,15 +11,21 @@
 ;;;    + search-index-needs-flush-p + delta delete approx-bytes decrement, and full keystroke cache suite (equal-
 ;;;    history tid/def-version tests, index-gen assertions, 70 KB / >2800-cand / 950-segment 64 KiB caps, &
 ;;;    last-token rarest-exact permutation/absent checks).
+;;; 5. Budgeted merges: progress past a clean segment that fills the budget, idle calls that change nothing, and price
+;;;    bounds of mapped segments vs the bytes a merge really stores (search_merge_large_test.aln has the 64 MiB case).
 ;;; Pure (--caps none --strict-types). Prints 0 when every group passes, else 1-based failing group index.
 
 (import result :as res)
+(import common_util :as _cu)
 (import db.types :as dbt)
 (import db_mobile.search_norm :as sn)
 (import db_mobile.search_util :as su)
 (import db_mobile.search :as sr)
+(import db_mobile.search_merge :as smg)
+(import db_mobile.search_measure :as sme)
 (import db_mobile.search_seg :as sseg)
 (import db_mobile.search_view :as sv)
+(import db_mobile.search_attach :as sa)
 
 ;; Fail-closed assertion helper.
 (def- chk ((_name str) (ok bool)) -> bool ok)
@@ -1275,7 +1281,7 @@
       ((res/Ok idx0)
        (let* ((cs0 (sr/searchseg-compact (car (sr/search-index-segs idx0))))
               (idx1 (del-pks idx0 1 8))
-              (idx2 (sr/search-merge-budgeted idx1 2000000)))
+              (idx2 (smg/search-merge-budgeted idx1 2000000)))
          (if (null cs0)
            nil
            (and (fx> (sv/cseg-admf-payload-upper cs0) 67108772)
@@ -1349,6 +1355,552 @@
                       (_ nil)))
                    (_ nil))))))))))
 
+;; Insert docs [i..n] and flush every ten, so maintenance sees several equal segments (tail-rec).
+(def- build-tens ((idx sr/SearchIndex) (i i64) (n i64)) -> sr/SearchIndex
+  (if (fx>= i n)
+    idx
+    (match (insert-n-fast (fx+ i 1) (fx+ i 10) idx "common alpha")
+      ((res/Ok x) (build-tens (sr/search-flush-delta x) (fx+ i 10) n))
+      ((res/Err _) idx))))
+
+;; True iff a and b return the same matches and the same scored hits.
+(def- same-answers-p ((a sr/SearchIndex) (b sr/SearchIndex)) -> bool
+  (and (equal (sr/search-matches a "alp" 60 nil) (sr/search-matches b "alp" 60 nil))
+       (match (sr/search-query a "common alp" (sr/make-searchopts 10 nil 1) nil)
+         ((res/Ok x)
+          (match (sr/search-query b "common alp" (sr/make-searchopts 10 nil 1) nil)
+            ((res/Ok y) (equal (sr/searchqueryresult-hits x) (sr/searchqueryresult-hits y)))
+            ((res/Err _) nil)))
+         ((res/Err _) nil))))
+
+;; True iff a merge call returned idx unchanged: same generation and same segments.
+(def- idle-p ((idx sr/SearchIndex) (after sr/SearchIndex)) -> bool
+  (and (fx= (sr/search-index-gen after) (sr/search-index-gen idx))
+       (fx= (sr/search-index-next-seg-id after) (sr/search-index-next-seg-id idx))
+       (fx= (sr/search-index-seg-count after) (sr/search-index-seg-count idx))))
+
+;; Group 15: repeated budgeted merges keep making progress when the clean segment merged first fills the budget by
+;; itself, they rewrite a lone segment with deletes behind such a blocker, drop a dead one without touching the blocker,
+;; leave the index and its generation alone when nothing fits, and never change the answers.
+(def- g-merge-budgeted-progress () -> bool
+  (match (sr/search-index-new (mk-sdef t t))
+    ((res/Err _) nil)
+    ((res/Ok e)
+     (let* ((i0 (build-tens e 0 40)) (i1 (smg/search-merge-budgeted i0 20))
+            (i2 (smg/search-merge-budgeted i1 20)) (i3 (smg/search-merge-budgeted i2 20))
+            ;; Newest first: a clean 10-doc blocker (21..30), then 11..20 less doc 15, then clean 1..10.
+            (d0 (sr/search-delete (build-tens e 0 30) 15)) (d1 (smg/search-merge-budgeted d0 10))
+            (d2 (smg/search-merge-budgeted d1 10))
+            (z0 (del-pks (build-tens e 0 30) 11 20)) (z1 (smg/search-merge-budgeted z0 10)))
+       (and (fx= (sr/search-index-seg-count i0) 4) (fx= (sr/search-index-seg-count i1) 3)
+            (fx= (sr/search-index-seg-count i2) 2) (idle-p i2 i3)
+            (fx= (sr/search-index-gen i2) (fx+ (sr/search-index-gen i0) 2))
+            (not (smg/search-merge-done-p i0 20)) (not (smg/search-merge-done-p i1 20)) (smg/search-merge-done-p i2 20)
+            (smg/search-merge-done-p i0 10) (smg/search-merge-done-p i0 0) (smg/search-merge-done-p e 20)
+            (not (smg/search-merge-done-p z0 10)) (smg/search-merge-done-p z1 10)
+            ;; Four segments that fit: only a mark behind the very last pair, for this budget or a larger one, says done.
+            (smg/search-merge-done-p (sr/search-index-with-mark i0 (cons 20 (cons 4 4))) 20)
+            (not (smg/search-merge-done-p (sr/search-index-with-mark i0 (cons 20 (cons 4 3))) 20))
+            (not (smg/search-merge-done-p (sr/search-index-with-mark i0 (cons 20 (cons 3 3))) 20))
+            (not (smg/search-merge-done-p (sr/search-index-with-mark i0 (cons 19 (cons 4 4))) 20))
+            (fx= (sr/search-index-live-n i2) 40) (same-answers-p i2 i0)
+            (idle-p i0 (smg/search-merge-budgeted i0 10))
+            (fx= (sr/search-index-seg-count d1) 3) (fx= (sr/search-index-gen d1) (fx+ (sr/search-index-gen d0) 1))
+            (fx= (total-seg-docs (sr/search-index-segs d0) 0) 30) (fx= (total-seg-docs (sr/search-index-segs d1) 0) 29)
+            (same-answers-p d1 d0) (idle-p d1 d2) (equal (seg-ids (sr/search-index-segs d1)) (list 4 3 1))
+            (fx= (sr/search-index-seg-count z1) 2)
+            (fx= (sr/search-index-next-seg-id z1) (sr/search-index-next-seg-id z0)) (same-answers-p z1 z0))))))
+
+;; Segment IDs of segs in order.
+(def- seg-ids ((segs (list sr/SearchSeg))) -> (list i64)
+  (if (null segs) nil (cons (sr/searchseg-seg-id (car segs)) (seg-ids (cdr segs)))))
+
+;; Sum the doc counts of segs, deleted docs included (tail-rec).
+(def- total-seg-docs ((segs (list sr/SearchSeg)) (acc i64)) -> i64
+  (if (null segs) acc (total-seg-docs (cdr segs) (fx+ acc (sr/searchseg-doc-count (car segs))))))
+
+;; Index over segs (any order), nil when it does not open.
+(def- index-of ((sd sr/SearchDef) (segs (list sr/SearchSeg))) -> (? sr/SearchIndex)
+  (match (sr/search-index-from-segs sd t 1 100 segs) ((res/Ok x) x) ((res/Err _) nil)))
+
+;; Store sg and map it again, as a reopen does; nil on any error.
+(def- remap-seg ((sd sr/SearchDef) (sg sr/SearchSeg)) -> (? sr/SearchSeg)
+  (match (sseg/search-seg-encode sd sg)
+    ((res/Err _) nil)
+    ((res/Ok b)
+     (match (sseg/search-seg-open b)
+       ((res/Err _) nil)
+       ((res/Ok v)
+        (match (sseg/search-del-encode sd sg)
+          ((res/Err _) nil)
+          ((res/Ok d)
+           (match (sa/search-del-decode d)
+             ((res/Err _) nil)
+             ((res/Ok dr)
+              (match (sa/search-seg-attach-del v dr)
+                ((res/Err _) nil)
+                ((res/Ok att) (sr/make-mapped-searchseg att))))))))))))
+
+;; Flush docs [i..n) with text txt into one new segment of idx (tail-rec).
+(def- flush-docs ((idx sr/SearchIndex) (i i64) (n i64) (txt str)) -> sr/SearchIndex
+  (if (fx>= i n)
+    (sr/search-flush-delta idx)
+    (match (sr/search-put idx i (vec (dbt/DbText txt)) t)
+      ((res/Ok x) (flush-docs x (fx+ i 1) n txt))
+      ((res/Err _) idx))))
+
+;; Next state of a small deterministic generator in [0, 2^31).
+(def- lcg ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; Text of k pseudo-random terms that share prefixes of 0 to 192 bytes (tail-rec).
+(def- prefix-text ((s i64) (k i64) (base str) (sb !strbuf)) -> str
+  (if (fx<= k 0)
+    (strbuf-to-str sb)
+    (let* ((s1 (lcg s)) (s2 (lcg s1)) (sh (fx* 64 (fxand (fxshr s1 12) 3))))
+      (prefix-text s2 (fx- k 1) base
+                   (strbuf-push-str! (strbuf-push-str! sb (sub base 0 sh)) (cat (str (fxmod (fxshr s2 8) 97)) " "))))))
+
+;; Add docs with PKs pk, pk+step, ... below end, one in `skip` holding only a rare term, and flush them (tail-rec).
+(def- random-seg ((idx sr/SearchIndex) (s i64) (pk i64) (step i64) (end i64) (base str)) -> sr/SearchIndex
+  (if (fx>= pk end)
+    (sr/search-flush-delta idx)
+    (match (sr/search-put idx pk (mk-doc pk (dbt/DbText (prefix-text s (fxand s 7) base (strbuf-new 256)))
+                                         (dbt/DbText (if (fx= (fxmod pk 150) 0) "rare" "common alpha")) (dbt/DbInt (fxand s 63)))
+                                t)
+      ((res/Ok x) (random-seg x (lcg s) (fx+ pk step) step end base))
+      ((res/Err _) idx))))
+
+;; Delete every PK of [pk..end) whose generator state is below 2^31 * pct / 100 (tail-rec).
+(def- random-dels ((idx sr/SearchIndex) (s i64) (pk i64) (end i64) (pct i64)) -> sr/SearchIndex
+  (if (fx>= pk end)
+    idx
+    (random-dels (if (fx< (fxmod (fxshr s 8) 100) pct) (sr/search-delete idx pk) idx) (lcg s) (fx+ pk 1) end pct)))
+
+;; Map every segment of segs again; the result is shorter when one does not open (tail-rec).
+(def- remap-segs ((sd sr/SearchDef) (segs (list sr/SearchSeg)) (acc (list sr/SearchSeg))) -> (list sr/SearchSeg)
+  (if (null segs)
+    (reverse acc)
+    (let ((m (remap-seg sd (car segs)))) (if (null m) nil (remap-segs sd (cdr segs) (cons m acc))))))
+
+;; Price of a mapped segment for a merge of at most docs docs (nil when sg is not mapped).
+(def- price-of ((sg sr/SearchSeg) (docs i64)) -> (? smg/MergePrice)
+  (let ((att (sr/searchseg-mapped sg)))
+    (if (null att)
+      nil
+      (view-price (sa/searchsegattached-view att) docs
+                  (fx* (sa/doc-stride 2) (fx- (sr/searchseg-doc-count sg) (len (sr/searchseg-deleted sg))))))))
+
+;; Price of the stored segment v for a merge of at most docs docs that keeps `recs` bytes of doc records.
+(def- view-price ((v sa/SearchSegView) (docs i64) (recs i64)) -> smg/MergePrice
+  (bind (bytes shared longest) (smg/admf-merge-price v docs recs)
+    (smg/make-mergeprice 1 1 (sa/searchsegview-term-count v) 1 bytes shared longest nil)))
+
+;; Payload bytes of the only segment of idx, or -1 when idx does not hold exactly one that encodes.
+(def- payload-bytes ((idx sr/SearchIndex)) -> i64
+  (match (sseg/search-index-encode-segs idx)
+    ((res/Ok ps) (if (fx= (len ps) 1) (fx- (len (sseg/persistedsearchseg-seg-bytes (car ps))) 92) -1))
+    ((res/Err _) -1)))
+
+;; Bound of the segments of segs merged: the sum of their bytes, plus one longest shared prefix per block (tail-rec).
+(def- merged-bound ((segs (list sr/SearchSeg)) (docs i64) (bytes i64) (nt i64) (shared i64) (longest i64)) -> i64
+  (if (null segs)
+    (fx+ bytes (_cu/imin shared (fx* longest (fx/ (fx+ nt 15) 16))))
+    (let ((p (price-of (car segs) docs)) (att (sr/searchseg-mapped (car segs))))
+      (if (or (null p) (null att))
+        -1
+        (merged-bound (cdr segs) docs (fx+ bytes (smg/mergeprice-bytes p))
+                      (fx+ nt (sa/searchsegview-term-count (sa/searchsegattached-view att)))
+                      (fx+ shared (smg/mergeprice-shared p)) (_cu/imax longest (smg/mergeprice-longest p)))))))
+
+;; For each mapped segment of segs: rewritten alone, its payload stays inside its price, and so do its present sections,
+;; which are its O(1) price (tail-rec).
+(def- alone-bounds-ok-p ((sd sr/SearchDef) (segs (list sr/SearchSeg))) -> bool
+  (if (null segs)
+    t
+    (let ((x (index-of sd (list (car segs)))))
+      (if (null x)
+        nil
+        (let ((n (payload-bytes (sr/search-merge-all x))) (ub (merged-bound (list (car segs)) (sr/search-index-live-n x) 0 0 0 0)))
+          (and (fx> n 0) (fx<= n ub) (fx<= (floor-of (car segs)) ub) (alone-bounds-ok-p sd (cdr segs))))))))
+
+;; Bytes of the live doc records and of the present term, posting and prefix index sections of a mapped segment.
+(def- floor-of ((sg sr/SearchSeg)) -> i64
+  (let ((att (sr/searchseg-mapped sg)))
+    (if (null att)
+      0
+      (let ((v (sa/searchsegattached-view att)))
+        (fx+ (fx* (fx- (sr/searchseg-doc-count sg) (len (sr/searchseg-deleted sg))) (sa/doc-stride 2))
+             (fx- (sa/searchsegview-pref12-data-off v) (sa/searchsegview-term-blocks-off v)))))))
+
+;; Group 16: on pseudo-random mapped segments with interleaved PKs, shared prefixes, deletes, and gaps over 128 docs, the
+;; merged payload stays inside the summed prices, those stay below twice the payload, and the budgeted merge of all live docs
+;; stores the same bytes as the full one.
+(def- g-merge-price-bounds ((round i64) (s i64)) -> bool
+  (if (fx<= round 0)
+    t
+    (let ((sd (mk-sdef t t)) (base (mk-repeat-a 192 (strbuf-new 192))))
+      (match (sr/search-index-new sd)
+        ((res/Err _) nil)
+        ((res/Ok e)
+         (let* ((i1 (random-seg e s 1 3 (fx+ 30 (fxand s 511)) base))
+                (i2 (random-seg i1 (lcg s) 2 3 (fx+ 30 (fxand (lcg s) 511)) base))
+                (i3 (random-seg i2 (lcg (lcg s)) 3 9 200 base))
+                (ms (remap-segs sd (sr/search-index-segs (random-dels i3 s 1 540 (fxmod (fx* round 13) 40))) nil))
+                (x (index-of sd ms)))
+           (if (or (null x) (not (fx= (len ms) 3)))
+             nil
+             (let ((n (payload-bytes (sr/search-merge-all x)))
+                   (live (sr/search-index-live-n x))
+                   (ub (merged-bound ms (sr/search-index-live-n x) 0 0 0 0)))
+               (and (fx> n 0) (fx<= n ub) (fx<= ub (fx* n 2)) (alone-bounds-ok-p sd ms)
+                    (fx= (payload-bytes (smg/search-merge-budgeted x live)) n)
+                    (fx> (sr/search-index-seg-count (smg/search-merge-budgeted x (fx- live 1))) 1)
+                    (g-merge-price-bounds (fx- round 1) (lcg (fx+ s round))))))))))))
+
+;; Group 17: exact price of one doc with the term "x": 32 doc bytes, a 12-byte block entry, 28 + 2 prefix bytes, 12 term
+;; bytes, 3 of them postings, and 8 for padding. A merge of 129 docs can need a second byte for each of its three ordinals,
+;; one of 16,385 docs a third.
+(def- g-merge-price-exact () -> bool
+  (let ((sd (sr/make-searchdef 1 1 (vec (sr/make-fieldspec 0 1.0)) (sr/make-staticrankspec nil 0 nil))))
+    (match (sr/search-index-new sd)
+      ((res/Err _) nil)
+      ((res/Ok e)
+       (let* ((m (remap-seg sd (car (sr/search-index-segs (flush-docs e 1 2 "x")))))
+              (p-of (lambda ((docs i64)) -> smg/MergePrice
+                      (let ((p (if (null m) nil (price-of m docs)))) (if (null p) (mk-price 0 0 nil) p)))))
+         (and (equal (map-i64 (lambda ((docs i64)) -> i64 (smg/mergeprice-bytes (p-of docs))) (list 1 128 129 16384 16385))
+                     (list 94 94 97 97 100))
+              (over-p (p-of 2097153)) (not (over-p (p-of 2097152))) (corrupt-price-ok-p m) (corrupt-prefix-ok-p m)))))))
+
+;; True iff p is over the 64 MiB budget, so that no batch ever takes the segment.
+(def- over-p ((p smg/MergePrice)) -> bool (fx> (smg/mergeprice-bytes p) 67108772))
+
+;; True iff the only prefix list of sg (1 byte, 1 ordinal) prices over every budget once its offsets run backwards, or
+;; leave fewer bytes than ordinals.
+(def- corrupt-prefix-ok-p ((sg (? sr/SearchSeg))) -> bool
+  (let ((att (if (null sg) nil (sr/searchseg-mapped sg))))
+    (if (null att)
+      nil
+      (let* ((v (sa/searchsegattached-view att)) (raw (sa/searchsegview-raw v)) (pi (sa/searchsegview-pref12-index-off v))
+             (s (ext-bytes-to-str raw 0 (ext-bytes-len raw)))
+             (price (lambda ((start i64)) -> smg/MergePrice
+                      (view-price
+                        (view-over v (ext-bytes-from-str
+                                       (cat (sub s 0 (fx+ pi 12)) (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) start))
+                                            (sub s (fx+ pi 13) (len s)))) (sa/searchsegview-block-index-off v))
+                        1 32))))
+        ;; Byte pi + 12 is the start of the list, which ends at 1.
+        (and (not (over-p (price 0))) (over-p (price 1)) (over-p (price 9)))))))
+
+;; Apply f to every number of xs.
+(def- map-i64 ((f (fn (i64) i64)) (xs (list i64))) -> (list i64)
+  (if (null xs) nil (cons (f (car xs)) (map-i64 f (cdr xs)))))
+
+;; True iff a dictionary that ends inside its only entry (each shorter end) prices over every budget.
+(def- corrupt-price-ok-p ((sg (? sr/SearchSeg))) -> bool
+  (let ((att (if (null sg) nil (sr/searchseg-mapped sg))))
+    (if (null att)
+      nil
+      (let ((v (sa/searchsegattached-view att))) (corrupt-ends-ok-p v (sa/searchsegview-term-blocks-off v))))))
+
+;; Every end in [end..start+4] cuts the 5-byte entry of v (tail-rec).
+(def- corrupt-ends-ok-p ((v sa/SearchSegView) (end i64)) -> bool
+  (or (fx> end (fx+ (sa/searchsegview-term-blocks-off v) 4))
+      (and (over-p (view-price (view-over v (sa/searchsegview-raw v) end) 1 32))
+           (corrupt-ends-ok-p v (fx+ end 1)))))
+
+;; Price with d docs and b payload bytes; dirty when it has deletes.
+(def- mk-price ((d i64) (b i64) (dirty bool)) -> smg/MergePrice (smg/make-mergeprice 1 d 1 1 b 0 0 dirty))
+
+;; Price of one clean doc with nt terms, b payload bytes and the given shared and longest prefix bytes.
+(def- blk-price ((nt i64) (b i64) (shared i64) (longest i64)) -> smg/MergePrice
+  (smg/make-mergeprice 1 1 nt 1 b shared longest nil))
+
+;; Choose from ps, numbered in order, as a merge call does: one flag per price, or nil when nothing is chosen.
+(def- choose ((ps (list smg/MergePrice)) (max-docs i64)) -> (list bool)
+  (bind (live dead) (number-prices ps 1 nil (map))
+    (let ((picks (smg/merge-picks live max-docs dead 8)) (n (len ps)))
+      (if (fx= (len picks) 0) nil (picked-flags picks n nil)))))
+
+;; Give the prices the IDs i, i+1, ...; returns those with docs and the IDs of the others (tail-rec).
+(def- number-prices ((ps (list smg/MergePrice)) (i i64) (acc (list smg/MergePrice)) (dead (map i64 bool)))
+    -> (values (list smg/MergePrice) (map i64 bool))
+  (if (null ps)
+    (values (reverse acc) dead)
+    (let ((p (car ps)))
+      (if (fx= (smg/mergeprice-docs p) 0)
+        (number-prices (cdr ps) (fx+ i 1) acc (put dead i t))
+        (number-prices (cdr ps) (fx+ i 1)
+                       (cons (smg/make-mergeprice i (smg/mergeprice-docs p) (smg/mergeprice-terms p) (smg/mergeprice-prefs p)
+                                                  (smg/mergeprice-bytes p) (smg/mergeprice-shared p) (smg/mergeprice-longest p)
+                                                  (smg/mergeprice-dirty p)) acc)
+                       dead)))))
+
+;; Whether each of the IDs 1..i is picked (tail-rec).
+(def- picked-flags ((picks (map i64 bool)) (i i64) (acc (list bool))) -> (list bool)
+  (if (fx= i 0) acc (picked-flags picks (fx- i 1) (cons (has picks i) acc))))
+
+;; Group 18: the batch choice on plain numbers: nothing for clean segments without a partner, false partners made of two
+;; segments, full caps, shared prefixes that count once per block, and dead segments alone.
+(def- g-merge-picks () -> bool
+  (let ((cap 67108772))
+    (and (null (choose nil 10)) (null (choose (list (mk-price 1 1 nil)) 10))
+         (null (choose (list (mk-price 6 1 nil) (mk-price 5 1 nil) (mk-price 9 1 nil)) 10))
+         (equal (choose (list (mk-price 10 1 nil) (mk-price 6 1 nil) (mk-price 5 1 nil) (mk-price 4 1 nil)) 10)
+                (list nil t nil t))
+         (null (choose (list (mk-price 5 (fx- cap 5) nil) (mk-price 1 9 nil) (mk-price 9 1 nil)) 9))
+         (equal (choose (list (mk-price 9 1 nil) (mk-price 5 (fx- cap 5) nil) (mk-price 1 9 nil) (mk-price 2 5 nil)) 9)
+                (list nil t nil t))
+         (equal (choose (list (mk-price 9 1 nil) (mk-price 9 1 t)) 9) (list nil t))
+         (null (choose (list (mk-price 9 1 nil) (mk-price 10 1 t)) 9))
+         (null (choose (list (mk-price 1 (fx+ cap 1) t)) 9))
+         (equal (choose (list (mk-price 9 1 nil) (mk-price 0 0 t) (mk-price 9 1 nil)) 9) (list nil t nil))
+         (equal (choose (list (mk-price 5 1 nil) (mk-price 0 0 t) (mk-price 4 1 nil)) 9) (list t t t))
+         ;; 33 terms need three blocks: three prefixes of 100 bytes count, all 900 shared bytes do not.
+         (equal (choose (list (blk-price 16 (fx- cap 400) 450 100) (blk-price 17 100 450 60)) 9) (list t t))
+         (null (choose (list (blk-price 16 (fx- cap 399) 450 100) (blk-price 17 100 450 60)) 9))
+         (equal (choose (list (blk-price 16 (fx- cap 200) 60 60) (blk-price 17 100 40 40)) 9) (list t t))
+         (null (choose (list (blk-price 16 (fx- cap 199) 60 60) (blk-price 17 100 40 40)) 9))
+         (null (choose (list (smg/make-mergeprice 1 1 2000001 1 1 0 0 nil) (smg/make-mergeprice 1 1 2000000 1 1 0 0 nil)) 9))
+         (null (choose (list (smg/make-mergeprice 1 1 1 500001 1 0 0 nil) (smg/make-mergeprice 1 1 1 500000 1 0 0 nil)) 9)))))
+
+;; n prices of 5 docs and 34,000,000 bytes with IDs n+4..5 in front of tail (tail-rec).
+(def- same-prices ((k i64) (n i64) (tail (list smg/MergePrice))) -> (list smg/MergePrice)
+  (if (fx>= k n) tail (same-prices (fx+ k 1) n (cons (id-price (fx+ k 5) 5 34000000) tail))))
+
+;; Price of a clean segment with the given ID, docs and bytes.
+(def- id-price ((id i64) (d i64) (b i64)) -> smg/MergePrice (smg/make-mergeprice id d 1 1 b 0 0 nil))
+
+;; Sweep ps from mark on until a pair fits or every pair was looked at; returns the IDs of the pair, or (top . top), and
+;; the number of calls, which is negative when more than `left` calls were needed (tail-rec).
+(def- sweep-all ((ps (list smg/MergePrice)) (mark (? sr/MergeMark)) (top i64) (calls i64) (left i64))
+    -> (pair (pair i64 i64) i64)
+  (bind (hit m1) (smg/merge-sweep ps mark 10 top)
+    (let ((ids (cons (car (cdr m1)) (cdr (cdr m1)))))
+      (cond
+        ((or hit (equal ids (cons top top))) (cons ids (fx+ calls 1)))
+        ((fx<= left 0) (cons ids -1))
+        (t (sweep-all ps m1 top (fx+ calls 1) (fx- left 1)))))))
+
+;; Group 19: 300 clean segments that all fit with the minimum of two others but with no real segment. No call may look at
+;; every pair, but the calls together do: they find the only two segments that fit, or end with a mark that covers all.
+(def- g-merge-sweep () -> bool
+  (let* ((lone (list (id-price 2 1 67108762) (id-price 1 10 32))) (ps (same-prices 0 300 lone))
+         (qs (same-prices 0 300 (cons (id-price 306 6 1000000) (cons (id-price 4 4 40000000) lone))))
+         (r (sweep-all ps nil 304 0 400)) (q (sweep-all qs nil 306 0 400)))
+    (and (fx= (len (smg/merge-picks ps 10 (map) 8)) 0) (fx= (len (smg/merge-picks ps 10 (map) -1)) 1)
+         (equal (car r) (cons 304 304)) (fx> (cdr r) 5) (fx< (cdr r) 20)
+         (fx= (len (smg/merge-picks qs 10 (map) 8)) 0) (equal (car q) (cons 306 4)) (fx> (cdr q) 5) (fx< (cdr q) 20)
+         ;; Behind the mark (3, 1) of three segments that all fit: the pair (3, 2) is next, then nothing. A mark for a
+         ;; smaller budget does not count.
+         (equal (sweep-from nil 10) (cons 2 1)) (equal (sweep-from (cons 10 (cons 2 1)) 10) (cons 3 1))
+         (equal (sweep-from (cons 10 (cons 3 1)) 10) (cons 3 2)) (null (sweep-from (cons 10 (cons 3 2)) 10))
+         (equal (sweep-from (cons 11 (cons 3 1)) 10) (cons 3 2)) (equal (sweep-from (cons 9 (cons 3 2)) 10) (cons 2 1))
+         ;; A segment with deletes fits alone, after its pairs with older segments, and only inside the budget.
+         (equal (car (sweep-all (list (mk-price 10 1 t)) nil 1 0 0)) (cons 1 1))
+         (bind (hit _) (smg/merge-sweep (list (mk-price 11 1 t)) nil 10 1) (not hit)))))
+
+;; The IDs of the pair that one sweep of three small segments (IDs 3, 2, 1) finds behind mark, nil when there is none.
+(def- sweep-from ((mark (? sr/MergeMark)) (max-docs i64)) -> (? (pair i64 i64))
+  (bind (hit m1) (smg/merge-sweep (list (id-price 3 1 1) (id-price 2 1 1) (id-price 1 1 1)) mark max-docs 3)
+    (if hit (cons (car (cdr m1)) (cdr (cdr m1))) nil)))
+
+;; Text of a doc with terms of 1 to 200 bytes that share prefixes, one of them up to 170 times, and non-ASCII prefixes.
+(def- mixed-text ((s i64) (base str)) -> str
+  (cat (prefix-text s (fxand (fxshr s 9) 7) base (strbuf-new 256))
+       (vec-ref (vec "" "common " "\u03b4\u03bf\u03ba " "\u4e2d\u6587 " "z ") (fxmod (fxshr s 17) 5))
+       (repeat-str-loop "rep " (if (fx= (fxand (fxshr s 13) 15) 0) (fxmod (fxshr s 5) 171) 1) (strbuf-new 512))))
+
+;; Row of doc pk for a round of group 20: 1 in 8 has no rank value, the others have one of 64 values below zero and above.
+(def- mixed-row ((s i64) (pk i64) (base str)) -> (vec dbt/DbVal)
+  (mk-doc pk (dbt/DbText (mixed-text s base)) (dbt/DbText (if (fx= (fxmod pk 7) 0) "" "common alpha"))
+          (if (fx= (fxand (fxshr s 21) 7) 0) (dbt/DbNull) (dbt/DbInt (fx- (fxand (fxshr s 6) 63) 30)))))
+
+;; Rows of docs pk, pk+step, ... below end (tail-rec).
+(def- mixed-rows ((s i64) (pk i64) (step i64) (end i64) (base str) (acc (list (pair i64 (vec dbt/DbVal)))))
+    -> (list (pair i64 (vec dbt/DbVal)))
+  (if (fx>= pk end)
+    (reverse acc)
+    (mixed-rows (lcg (fx+ s pk)) (fx+ pk step) step end base (cons (cons pk (mixed-row s pk base)) acc))))
+
+;; Put rows into idx and flush them into one segment (tail-rec).
+(def- flush-rows ((idx sr/SearchIndex) (rows (list (pair i64 (vec dbt/DbVal))))) -> sr/SearchIndex
+  (if (null rows)
+    (sr/search-flush-delta idx)
+    (match (sr/search-put idx (car (car rows)) (cdr (car rows)) nil)
+      ((res/Ok x) (flush-rows x (cdr rows)))
+      ((res/Err _) idx))))
+
+;; True iff the size counted for a, merged with b unless b is nil, is the size that the encoder writes for the segment that
+;; the merge builds, and the count stops one past a smaller limit. A merge without live docs has nothing to compare.
+(def- measured-ok-p ((sd sr/SearchDef) (a sr/SearchSeg) (b (? sr/SearchSeg))) -> bool
+  (let ((x (index-of sd (if (null b) (list a) (list a b)))))
+    (cond
+      ((null x) nil)
+      ((fx= (sr/search-index-live-n x) 0) t)
+      (t
+       (let ((n (payload-bytes (sr/search-merge-all x))))
+         (and (fx> n 0) (fx= (sme/search-merged-bytes sd a b 67108772) n) (fx= (sme/search-merged-bytes sd a b n) n)
+              (fx= (sme/search-merged-bytes sd a b (fx- n 1)) n) (fx= (sme/search-merged-bytes sd a b 40) 41)))))))
+
+;; Group 20: the counting walk against the encoder: a compact, a materialized and two mapped segments, alone and in pairs in
+;; both orders, over the three kinds of static rank, up to 100% deletes, prefixes of more than 200 docs, terms that only
+;; one side has, and terms that die with their docs.
+(def- g-measure-merges ((round i64) (s i64)) -> bool
+  (if (fx<= round 0)
+    t
+    (let* ((kind (fxmod round 3)) (sd (mk-sdef (fx< kind 2) (fx= kind 0))) (base (mk-repeat-a 192 (strbuf-new 192)))
+           (end (fx+ 12 (fxmod (fxshr s 7) (if (fx= (fxmod round 4) 0) 900 60)))) (pct (vec-ref (vec 0 3 30 85 100) (fxmod round 5))))
+      (match (sr/search-bulk-load sd (mixed-rows s 1 2 end base nil))
+        ((res/Err _) nil)
+        ((res/Ok x0)
+         (let* ((x1 (random-dels (flush-rows x0 (mixed-rows (lcg s) 2 (fx+ 2 (fxmod round 2)) end base nil)) s 1 end pct))
+                (segs (sr/search-index-segs x1)) (m (car segs)) (c (car (cdr segs))) (mm (remap-seg sd m)) (cm (remap-seg sd c)))
+           (if (or (null mm) (null cm))
+             nil
+             (and (measured-ok-p sd m nil) (measured-ok-p sd c nil) (measured-ok-p sd mm nil) (measured-ok-p sd cm nil)
+                  (measured-ok-p sd m c) (measured-ok-p sd c mm) (measured-ok-p sd cm m) (measured-ok-p sd mm cm)
+                  (torn-ok-p sd cm m s 12) (g-measure-merges (fx- round 1) (lcg (fx+ s round)))))))))))
+
+;; True iff the walk ends inside its limit, or one past it, when byte flips tear a mapped segment (tail-rec).
+(def- torn-ok-p ((sd sr/SearchDef) (sg sr/SearchSeg) (other sr/SearchSeg) (s i64) (left i64)) -> bool
+  (let ((att (sr/searchseg-mapped sg)))
+    (or (fx<= left 0) (null att)
+        (let* ((v (sa/searchsegattached-view att)) (raw (sa/searchsegview-raw v)) (n (ext-bytes-len raw))
+               (at0 (fx+ (sa/searchsegview-doc-table-off v) (fxmod (fxshr s 3) (fx- n 88))))
+               (b (ext-bytes-to-str raw 0 n))
+               (torn (ext-bytes-from-str (cat (sub b 0 at0) (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) (fxand (fxshr s 11) 255)))
+                                              (sub b (fx+ at0 1) n))))
+               (w (sr/make-mapped-searchseg (sa/make-searchsegattached (view-over v torn (sa/searchsegview-block-index-off v))
+                                                                    (sa/searchsegattached-del att))))
+               (r (sme/search-merged-bytes sd w other 67108772)))
+          (and (fx>= r 0) (fx<= r 67108773) (torn-ok-p sd sg other (lcg s) (fx- left 1)))))))
+
+;; s with the bytes from position i on replaced by x.
+(def- splice ((s str) (i i64) (x str)) -> str (cat (sub s 0 i) x (sub s (fx+ i (len x)) (len s))))
+
+;; Terms base + two letters for i..n-1: 16 per first letter, in order (tail-rec).
+(def- letter-terms ((base str) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n)
+    acc
+    (letter-terms base (fx+ i 1) n
+                  (cat acc base (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) (fx+ 97 (fx/ i 16)))
+                                                                 (fx+ 97 (fxand i 15)))) " "))))
+
+;; State of `read-entry!` for term i of v (tail-rec).
+(def- entry-at ((v sa/SearchSegView) (i i64) (st !i64-vec)) -> i64-vec
+  (if (fx< i 0) st (entry-at v (fx- i 1) (sme/read-entry! v 0 st))))
+
+;; The state in front of the first term of v.
+(def- entry-start ((v sa/SearchSegView)) -> !i64-vec
+  (i64-vec-set (i64-vec-set (i64-vec-make 9 0) 0 -1) 1 (sa/searchsegview-term-blocks-off v)))
+
+;; Counted size of the mapped segment sg over the bytes s, merged with other unless that is nil.
+(def- size-over ((sd sr/SearchDef) (sg sr/SearchSeg) (s str) (other (? sr/SearchSeg))) -> i64
+  (let ((att (sr/searchseg-mapped sg)))
+    (if (null att)
+      -1
+      (let ((v (sa/searchsegattached-view att)))
+        (sme/search-merged-bytes sd (sr/make-mapped-searchseg
+                                      (sa/make-searchsegattached (view-over v (ext-bytes-from-str s) (sa/searchsegview-block-index-off v))
+                                                                 (sa/searchsegattached-del att)))
+                                 other 67108772)))))
+
+;; True iff the walk stops at the end of a dictionary of n terms, a multiple of 16. The first term of the last block starts
+;; with the very bytes that follow the last entry, up to the end of the segment: a walk that compares the end of the
+;; dictionary like the start of a block reads on past them.
+(def- dictionary-end-ok-p ((sd sr/SearchDef) (e sr/SearchIndex) (n i64)) -> bool
+  (let* ((sg (car (sr/search-index-segs (flush-docs-2 e (letter-terms (mk-repeat-a 700 (strbuf-new 700)) 0 n "")))))
+         (m (remap-seg sd sg)) (att (if (null m) nil (sr/searchseg-mapped m))))
+    (if (or (null m) (null att))
+      nil
+      (let* ((v (sa/searchsegattached-view att)) (raw (sa/searchsegview-raw v)) (s (ext-bytes-to-str raw 0 (ext-bytes-len raw)))
+             (from (i64-vec-ref (entry-at v (fx- n 16) (entry-start v)) 4))
+             (last (i64-vec-ref (entry-at v (fx- n 1) (entry-start v)) 4)) (tail (sub s last (len s)))
+             (torn (splice s from tail)) (r1 (size-over sd m torn nil)) (r2 (size-over sd m torn sg)))
+        (and (fx= (sa/searchsegview-term-count v) n) (fx< (len tail) 700) (measured-ok-p sd m nil) (measured-ok-p sd sg nil)
+             (fx= r1 (size-over sd m s nil)) (fx> r2 0) (fx<= r2 67108773))))))
+
+;; Flush one doc with text txt in the first field and nothing in the second.
+(def- flush-docs-2 ((e sr/SearchIndex) (txt str)) -> sr/SearchIndex
+  (flush-rows e (list (cons 1 (mk-doc 1 (dbt/DbText txt) (dbt/DbNull) (dbt/DbInt 1))))))
+
+;; True iff a field mask of seven varint bytes, inside the span of its term, counts as corrupt. Ten docs give the only term
+;; 30 bytes of postings; one posting is left, with the mask in front of a byte that would end it.
+(def- long-mask-refused-p ((sd sr/SearchDef) (e sr/SearchIndex)) -> bool
+  (let* ((m (match (insert-n-fast 1 10 e "x") ((res/Ok x) (remap-seg sd (car (sr/search-index-segs (sr/search-flush-delta x))))) ((res/Err _) nil)))
+         (att (if (null m) nil (sr/searchseg-mapped m))))
+    (if (or (null m) (null att))
+      nil
+      (let* ((v (sa/searchsegattached-view att)) (raw (sa/searchsegview-raw v)) (s (ext-bytes-to-str raw 0 (ext-bytes-len raw)))
+             (st (entry-at v 0 (entry-start v))) (b (strbuf-push-byte! (strbuf-new 9) 0))
+             (one (splice s (fx+ (i64-vec-ref st 4) 1) (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 1))))
+             (good (splice one (i64-vec-ref st 5) (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! b 1) 0)))))
+        (and (fx= (i64-vec-ref st 7) 10) (fx< (size-over sd m good nil) 1000)
+             (fx= (size-over sd m (splice one (i64-vec-ref st 5) (mask-bytes 6 (strbuf-push-byte! (strbuf-new 9) 0))) nil) 67108773))))))
+
+;; n continuation bytes, then the byte 1 (tail-rec).
+(def- mask-bytes ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str (strbuf-push-byte! sb 1)) (mask-bytes (fx- n 1) (strbuf-push-byte! sb 128))))
+
+;; True iff the walk counts terms up to 1 MiB and refuses a live overlong term on either side, even with a dead copy opposite.
+(def- long-term-ok-p ((sd sr/SearchDef) (e sr/SearchIndex)) -> bool
+  (let* ((max-term (car (sr/search-index-segs (flush-docs-2 e (mk-repeat-a 1048576 (strbuf-new 1048576))))))
+         (idx (flush-docs-2 e (mk-repeat-a 1048577 (strbuf-new 1048577))))
+         (longer (car (sr/search-index-segs idx)))
+         (dead (car (sr/search-index-segs (sr/search-delete idx 1))))
+         (other (car (sr/search-index-segs (flush-rows e (list (cons 2 (mk-doc 2 (dbt/DbText "aa b") (dbt/DbNull) (dbt/DbInt 1)))))))))
+    (and (measured-ok-p sd max-term nil) (fx= (sme/search-merged-bytes sd longer nil 67108772) 67108773)
+         (fx= (sme/search-merged-bytes sd other longer 67108772) 67108773)
+         (fx= (sme/search-merged-bytes sd longer other 67108772) 67108773)
+         (fx= (sme/search-merged-bytes sd dead longer 67108772) 67108773)
+         (fx= (sme/search-merged-bytes sd longer dead 67108772) 67108773))))
+
+;; Group 21: damaged mapped segments that the random flips of group 20 miss, and terms at the limit of the format.
+(def- g-torn-entries () -> bool
+  (let ((sd (mk-sdef t t)))
+    (match (sr/search-index-new sd)
+      ((res/Err _) nil)
+      ((res/Ok e) (and (dictionary-end-ok-p sd e 16) (dictionary-end-ok-p sd e 32) (long-mask-refused-p sd e) (long-term-ok-p sd e))))))
+
+;; Maintenance refuses after deleting PK 66, which leaves the overlong term live. Deleting PK 65 instead lets it finish
+;; with a segment that stores.
+(def- dead-overlong-rewrite-p ((idx sr/SearchIndex)) -> bool
+  (let* ((live (sr/search-delete idx 66)) (refused (smg/search-merge-budgeted live 65))
+         (d (sr/search-delete idx 65)) (m (smg/search-merge-budgeted d 65)))
+    (and (fx= (sr/search-index-gen refused) (sr/search-index-gen live)) (not (null (sr/search-index-mark refused)))
+         (fx= (payload-bytes d) -1) (not (smg/search-merge-done-p d 65))
+         (fx= (sr/search-index-gen m) (fx+ (sr/search-index-gen d) 1))
+         (fx= (sr/search-index-seg-count m) 1) (fx= (sr/searchseg-doc-count (car (sr/search-index-segs m))) 65)
+         (fx= (sr/search-index-live-n m) 65) (fx> (payload-bytes m) 0)
+         (smg/search-merge-done-p m 65) (eq (smg/search-merge-budgeted m 65) m))))
+
+;; Group 22: the full bound exceeds 64 MiB, but the long terms front-code down to a few MiB. An unencodable term between
+;; "a" and those terms belongs to the deleted doc. Try the bulk-loaded segment and the plain segment made before the delete.
+(def- g-dead-overlong-rewrite () -> bool
+  (let* ((sd (sr/make-searchdef 1 1 (vec (sr/make-fieldspec 0 1.0)) (sr/make-staticrankspec nil 0 nil)))
+         (base (mk-repeat-a 1048490 (strbuf-new 1048490)))
+         (longer (mk-repeat-a 1048577 (strbuf-new 1048577))))
+    (match (sr/search-bulk-load-stream sd 66 0
+             (lambda ((ord i64) (st i64)) -> (pair i64 (pair i64 (vec dbt/DbVal)))
+               (let ((txt (cond ((fx= ord 64) longer) ((fx= ord 65) "a")
+                                (t (big-tok ord (strbuf-push-str! (strbuf-new (fx+ (len base) 8)) base))))))
+                 (cons st (cons (fx+ ord 1) (vec (dbt/DbText txt)))))))
+      ((res/Err _) nil)
+      ((res/Ok idx)
+       (let ((plain (sr/search-merge-all idx)))
+         (and (not (null (sr/searchseg-compact (car (sr/search-index-segs idx)))))
+              (null (sr/searchseg-compact (car (sr/search-index-segs plain))))
+              (dead-overlong-rewrite-p idx) (dead-overlong-rewrite-p plain)))))))
+
+;; The view v over other bytes of the same length, with the end of its term blocks at `blk-end`.
+(def- view-over ((v sa/SearchSegView) (raw ext-bytes) (blk-end i64)) -> sa/SearchSegView
+  (sa/make-searchsegview raw 0 (sa/searchsegview-tid v) (sa/searchsegview-def-version v) (sa/searchsegview-seg-id v)
+    (sa/searchsegview-nfields v) (sa/searchsegview-rank-has-col v) (sa/searchsegview-rank-desc v) (sa/searchsegview-doc-count v)
+    (sa/searchsegview-term-count v) (sa/searchsegview-block-count v) (sa/searchsegview-pref12-count v)
+    (sa/searchsegview-doc-table-off v) (sa/searchsegview-term-blocks-off v) blk-end
+    (sa/searchsegview-postings-off v) (sa/searchsegview-pref12-index-off v) (sa/searchsegview-pref12-data-off v) nil))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
@@ -1366,4 +1918,12 @@
     ((not (g-merge-budgeted-live-bound)) 12)
     ((not (g-select-topk-by-bounds)) 13)
     ((not (g-stream-ascii-mixed-parity)) 14)
+    ((not (g-merge-budgeted-progress)) 15)
+    ((not (g-merge-price-bounds 24 7)) 16)
+    ((not (g-merge-price-exact)) 17)
+    ((not (g-merge-picks)) 18)
+    ((not (g-merge-sweep)) 19)
+    ((not (g-measure-merges 40 11)) 20)
+    ((not (g-torn-entries)) 21)
+    ((not (g-dead-overlong-rewrite)) 22)
     (t 0)))
