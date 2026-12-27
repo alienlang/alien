@@ -126,7 +126,7 @@
 ;; or clang runs nothing and declares a whole-suite skip (tk/skip-suite!) instead of printing the pass marker.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((gcc (sh/sys-which "gcc"))
-         (cc (if (null gcc) (sh/sys-which "clang") gcc)))
+         (cc (if (null gcc) (sh/which "clang") gcc)))
     (print "=== M10 AVX-512 SDPA padding lanes: +-Inf scale under FP traps ===")
     (if (null cc)
       (tk/skip-suite! "SDPA inf-scale FP-trap checks" "gcc/clang not found")

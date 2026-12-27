@@ -1303,7 +1303,7 @@
          (port-f (list "-march=x86-64" "-mno-avx" "-U__SSE2__"))
          (gcc (sh/sys-which "gcc"))
          (gcc15 (find-gcc15))
-         (clang (sh/sys-which "clang"))
+         (clang (sh/which "clang"))
          (ran1 (if (null gcc)
                  (progn (print "[SKIP] R42 GCC trapping daemon: gcc not found") 0)
                  (progn
