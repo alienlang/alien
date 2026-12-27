@@ -79,7 +79,7 @@
   ;; Hard ceiling on total .gitignore input text size in bytes (16 MiB).
   (def- hard-max-gitignore-bytes () -> i64 16777216)
   ;; Hard ceiling on total compiled NFA states and expanded brace bytes across one Glob.
-  (def- hard-max-total-states () -> i64 131072)
+  (defmacro hard-max-total-states () 131072)
   ;; Default glob options: 4 KiB pattern/path caps, 10k rules, 256 braces, case-sensitive, literal '/'.
   (def glob-default-opts () -> (GlobOpts i64) (make-globopts 4096 4096 10000 256 nil t))
   ;; Clamps any exact integer (including BigInts outside 61-bit fixnum range) into [lo, hi].
@@ -129,8 +129,6 @@
              (let ((w0 (bytes-u32-at s 0)) (w1 (bytes-u32-at s (fx- n 4))))
                (fx= (fxand (fxor (fxand (fx- w0 16843009) (fxxor w0 -1)) (fxand (fx- w1 16843009) (fxxor w1 -1))) 2155905152) 0)))
             (t (not (or (fx= (byte s 0) 0) (and (fx>= n 2) (fx= (byte s 1) 0)) (and (fx>= n 3) (fx= (byte s 2) 0))))))))
-  ;; Returns true when string s contains an embedded NUL byte.
-  (def- has-nul? ((s str)) -> bool (not (no-nul? s)))
   ;; Allocates an empty 256-bit byte set represented as eight 32-bit fixnum words.
   (def- cset-new () -> !i64-vec (i64-vec-make 8 0))
   ;; Tests whether byte b (0..255) is present in 8-word bitset cs.
@@ -144,9 +142,6 @@
     (cond ((fx>= w 8) nil)
           ((not (fx= (fxand (at classes (fx+ base w)) (at pset w)) 0)) t)
           (t (class-intersects-loop classes base pset (fx+ w 1)))))
-  ;; Tests whether packed class cid overlaps the 256-bit path byte-presence bitset pset.
-  (def- class-intersects-set? ((classes i64-vec) (cid i64) (pset i64-vec)) -> bool
-    (class-intersects-loop classes (fxshl cid 3) pset 0))
   ;; Sets bit b (0..255) in unique 8-word bitset cs.
   (def- cset-add ((cs !i64-vec) (b i64)) -> !i64-vec
     (let ((w (fxshr b 5))) (put cs w (fxor (at cs w) (fxshl 1 (fxand b 31))))))
@@ -253,10 +248,17 @@
           (if (or (fx= b 33) (fx= b 94))
             (parse-class-loop pat (fx+ i 1) n (cset-new) t nil 0 t icase lit-sep strict?)
             (parse-class-loop pat i n (cset-new) t nil 0 nil icase lit-sep strict?))))))
-  ;; Returns true when string s[i..n) contains any '{' or '}' byte via SIMD scans.
-  (def- has-brace-loop ((s str) (i i64) (n i64)) -> bool
-    (let ((p1 (bytes-find-byte s i 123)))
-      (or (and (fx>= p1 0) (fx< p1 n)) (let ((p2 (bytes-find-byte s i 125))) (and (fx>= p2 0) (fx< p2 n))))))
+  ;; Detects either brace in a word. Relative to '{', '}' differs in bits 1 and 2 of its byte.
+  (defmacro brace-word? (w)
+    `(let* ((bw--x (u64-xor ,w 8897841259083430779))
+            (bw--b2 (u64-and bw--x 289360691352306692)))
+       (not (u64= (u64-has-zero (u64-xor bw--x (u64-or bw--b2 (u64-shr bw--b2 1)))) 0))))
+  ;; Uses a word for short patterns, then searches the suffix if any bytes remain.
+  (def- has-brace? ((s str)) -> bool
+    (let* ((n (len s)) (start (if (and (fx>= n 8) (fx< n 16)) 8 0)))
+      (or (and (fx= start 8) (brace-word? (bytes-u64-at s 0)))
+          (and (fx< start n)
+               (or (fx>= (bytes-find-byte s start 123) 0) (fx>= (bytes-find-byte s start 125) 0))))))
   ;; Advances past a [...] class inside the brace scanner without interpreting '{', ',', or '}'.
   (def- skip-bracket-loop ((pat str) (i i64) (n i64) (first? bool)) -> i64
     (if (fx>= i n) -1
@@ -362,7 +364,7 @@
 
   ;; Expands bounded braces in pat when max-braces > 0, returning a list of branch patterns.
   (def- expand-braces ((pat str) (max-pat i64) (max-braces i64)) -> (res/Result (list str) str)
-    (if (or (fx<= max-braces 0) (not (has-brace-loop pat 0 (len pat)))) (res/Ok (list pat))
+    (if (or (fx<= max-braces 0) (not (has-brace? pat))) (res/Ok (list pat))
       (match (brace-seq-loop pat 0 (len pat) 0 max-pat max-braces (list "") 1)
         ((BraceErr m) (res/Err m)) ((BraceOk items _cnt _end) (res/Ok items)))))
 
@@ -455,28 +457,17 @@
   (def- trailing-fixed-start ((ops i64-vec) (i i64) (lo i64)) -> i64
     (if (and (fx> i lo) (fx<= (at ops (fx- i 1)) 3)) (trailing-fixed-start ops (fx- i 1) lo) i))
 
-  ;; Extracts up to two distinct mandatory non-'/' literal bytes (preferring rarer non-'.' tail bytes) and one class id.
-  (def- extract-req-loop ((ops i64-vec) (args i64-vec) (i i64)
-                          (rb1 i64) (rb2 i64) (dot i64) (rcls i64)) -> (values i64 i64 i64)
+  ;; Finds two distinct required literals from the tail, using '.' only if needed and skipping '/'.
+  (def- extract-req-loop ((ops i64-vec) (args i64-vec) (i i64) (first i64) (dot i64)) -> (values i64 i64)
     (if (fx< i 0)
-      (values (if (fx>= rb1 0) rb1 dot)
+      (if (fx< first 0) (values dot -1) (values first dot))
+      (let ((b (if (fx= (at ops i) 0) (at args i) -1)))
         (cond
-          ((fx>= rb2 0) rb2)
-          ((fx>= rb1 0) dot)
-          (t -1))
-        rcls)
-      (let ((op (at ops i)))
-        (cond
-          ((fx= op 0)
-           (let ((b (at args i)))
-             (cond
-               ((fx= b 47) (extract-req-loop ops args (fx- i 1) rb1 rb2 dot rcls))
-               ((fx= b 46) (extract-req-loop ops args (fx- i 1) rb1 rb2 46 rcls))
-               ((fx< rb1 0) (extract-req-loop ops args (fx- i 1) b rb2 dot rcls))
-               ((and (fx< rb2 0) (not (fx= b rb1))) (extract-req-loop ops args (fx- i 1) rb1 b dot rcls))
-               (t (extract-req-loop ops args (fx- i 1) rb1 rb2 dot rcls)))))
-          ((fx= op 3) (extract-req-loop ops args (fx- i 1) rb1 rb2 dot (at args i)))
-          (t (extract-req-loop ops args (fx- i 1) rb1 rb2 dot rcls))))))
+          ((or (fx= b -1) (fx= b 47) (fx= b first))
+           (extract-req-loop ops args (fx- i 1) first dot))
+          ((fx= b 46) (extract-req-loop ops args (fx- i 1) first b))
+          ((fx< first 0) (extract-req-loop ops args (fx- i 1) b dot))
+          (t (values first b))))))
 
   ;; Returns a branch that never matches any path (used for malformed .gitignore lines).
   (def- never-branch ((icase bool) (lit-sep bool)) -> GlobBranch
@@ -548,10 +539,12 @@
       ((CompOk ops-rev args-rev cls-rev ns nc has-nl has-sa has-gs min-l scnt)
        (let* ((ops (fill-rev-i64 ops-rev (fx- ns 1) (i64-vec-make ns 0)))
               (args (fill-rev-i64 args-rev (fx- ns 1) (i64-vec-make ns 0)))
-              (classes (pack-classes-loop cls-rev (fx- nc 1) (i64-vec-make (fxshl nc 3) 0))))
-         (bind ((rb1 i64) (rb2 i64) (rcls i64)) (extract-req-loop ops args (fx- ns 1) -1 -1 -1 -1)
+              (classes (pack-classes-loop cls-rev (fx- nc 1) (i64-vec-make (fxshl nc 3) 0)))
+              ;; Class IDs are assigned in source order. The earliest class has ID zero.
+              (rcls (if (fx= nc 0) -1 0)))
+         (bind ((rb1 i64) (rb2 i64)) (extract-req-loop ops args (fx- ns 1) -1 -1)
            (if (not has-nl)
-             (let ((lit-s (build-lit-slice args 0 ns (strbuf-new ns))))
+             (let ((lit-s (if (and (not icase) (fx= ns (len pat))) pat (build-lit-slice args 0 ns (strbuf-new ns)))))
                (res/Ok (make-globbranch ops args classes ns 1 lit-s ns 0 ns scnt rb1 rb2 rcls icase lit-sep
                                         (if icase "" lit-s) (if (and (not icase) (fx> ns 0)) (byte lit-s 0) -1) "" -1 0 "" "")))
              (let* ((hlen (leading-fixed-len ops 0 ns)) (tstart (trailing-fixed-start ops ns hlen))
@@ -897,7 +890,7 @@
                (10 (match-gs-middle-shaped ops args classes mid-p0 mid-p1 2 s mid-s0 mid-s1 icase))
                (else (nfa-match-range ops args classes mid-p0 mid-p1 s mid-s0 mid-s1 icase)))))))))
 
-  ;; Compares a short literal slice s[pos..pos+n) against lit using compact overlapping u16/u32/u64 loads for 1..16 bytes.
+  ;; Compares a short literal slice s[pos..pos+n) against lit using compact overlapping u16/u32/u64 loads for 1..24 bytes.
   (def- lit-eq-at? ((s str) (pos i64) (lit str) (n i64)) -> bool
     (cond
       ((fx<= n 3)
@@ -907,14 +900,12 @@
       ((fx<= n 7)
        (and (fx= (bytes-u32-at s pos) (bytes-u32-at lit 0))
             (fx= (bytes-u32-at s (fx- (fx+ pos n) 4)) (bytes-u32-at lit (fx- n 4)))))
-      ((fx= n 8) (u64= (bytes-u64-at s pos) (bytes-u64-at lit 0)))
-      ((fx<= n 16)
-       (and (u64= (bytes-u64-at s pos) (bytes-u64-at lit 0))
-            (u64= (bytes-u64-at s (fx- (fx+ pos n) 8)) (bytes-u64-at lit (fx- n 8)))))
       ((fx<= n 24)
        (and (u64= (bytes-u64-at s pos) (bytes-u64-at lit 0))
-            (u64= (bytes-u64-at s (fx+ pos 8)) (bytes-u64-at lit 8))
-            (u64= (bytes-u64-at s (fx- (fx+ pos n) 8)) (bytes-u64-at lit (fx- n 8)))))
+            (or (fx= n 8)
+                (and (or (fx<= n 16)
+                         (u64= (bytes-u64-at s (fx+ pos 8)) (bytes-u64-at lit 8)))
+                     (u64= (bytes-u64-at s (fx- (fx+ pos n) 8)) (bytes-u64-at lit (fx- n 8)))))))
       (t (string-eq-at s pos lit))))
 
   ;; Matches a compiled GlobBranch against byte range s[start..end) with inline 1-byte/word fast rejects.
@@ -1027,7 +1018,7 @@
                       (icase bool) (lit-sep bool)) -> (res/Result Glob str)
     (cond
       ((fx> (len pattern) max-pat) (gerr "pattern exceeds max-pattern-bytes"))
-      ((has-nul? pattern) (gerr "pattern contains NUL byte"))
+      ((not (no-nul? pattern)) (gerr "pattern contains NUL byte"))
       (t (match (expand-braces pattern max-pat max-br)
            ((res/Err m) (gerr m))
            ((res/Ok pat-list)
@@ -1143,7 +1134,7 @@
   (def glob-matches-checked ((g Glob) (path str)) -> (res/Result bool str)
     (let ((plen (len path)))
       (cond ((fx> plen (glob-max-path-bytes g)) (gerr "path exceeds max-path-bytes"))
-            ((has-nul? path) (gerr "path contains NUL byte"))
+            ((not (no-nul? path)) (gerr "path contains NUL byte"))
             (t (res/Ok (match-glob-unchecked g path plen))))))
 
   ;; Inline macro testing whether printable-ASCII byte b is absent from 95-bit mask (lo: 32..81, hi: 82..126).
@@ -1154,16 +1145,15 @@
          ((fx< m95--idx 50) (fx= (fxand ,lo (fxshl 1 m95--idx)) 0))
          (t (fx= (fxand ,hi (fxshl 1 (fx- m95--idx 50))) 0)))))
 
-  ;; Cold non-acyclic full branch matcher for glob-matches? when the fast filter passes (keeps glob-matches? compact & spill-free).
+  ;; Full branch matcher after fast rejects. Literal equality also rules out NUL bytes.
   (def- glob-match-slow ((g Glob) (path str) (plen i64)) -> bool
-    (if (fx< plen 0) (glob-match-slow g path plen)
-      (let ((sbr (glob-single g)))
-        (and (if (not (null sbr))
-               (match-branch-range sbr path 0 plen)
-               (let* ((cpfx (glob-common-pfx g)) (cpl (len cpfx)))
-                 (and (or (fx<= cpl 1) (fx= cpl 4) (and (fx>= plen cpl) (lit-eq-at? path 0 cpfx cpl)))
-                      (let ((brs (glob-branches g))) (match-branches-loop brs 0 (vec-len brs) path plen)))))
-             (not (has-nul? path))))))
+    (let ((sbr (glob-single g)))
+      (and (if (not (null sbr))
+             (match-branch-range sbr path 0 plen)
+             (let* ((cpfx (glob-common-pfx g)) (cpl (len cpfx)) (brs (glob-branches g)))
+               (and (or (fx<= cpl 1) (fx= cpl 4) (and (fx>= plen cpl) (lit-eq-at? path 0 cpfx cpl)))
+                    (match-branches-loop brs 0 (vec-len brs) path plen))))
+           (or (and (not (null sbr)) (fx= (globbranch-kind sbr) 1)) (no-nul? path)))))
 
   ;; Non-acyclic secondary matcher after glob-matches? inline u32 head/tail prechecks pass (keeps glob-matches? tiny & inlineable!).
   (def- glob-matches-rest ((g Glob) (path str) (plen i64) (mode i64)) -> bool
@@ -1236,7 +1226,7 @@
                              (not (mask95-miss! (fxand w16 255) (glob-tail2-lo g) (glob-tail2-hi g)))) 1 0)))
                (6 (if (and (fx> plen 0) (not (mask95-miss! (byte path (fx- plen 1)) (glob-tail-lo g) (glob-tail-hi g)))) 1 0))
                (else (let ((cb0 (glob-common-b0 g))) (if (or (fx< cb0 0) (and (fx> plen 0) (fx= (byte path 0) cb0))) 1 0))))))
-         (cond ((fx= ok-fast 0) nil) ((fx= ok-fast 3) t) ((fx= ok-fast 2) (no-nul? path)) (t (glob-match-slow g path plen)))))))
+         (cond ((fx= ok-fast 0) nil) ((fx= ok-fast 2) (no-nul? path)) (t (glob-match-slow g path plen)))))))
 
   ;; Frameless mode-14 matcher for 4..8B prefix + '*' (no '/') + 2..4B suffix (e.g. docs/*.md, zero sbr loads!).
   (def- match-mode14 ((g Glob) (path str) (plen i64)) -> bool
@@ -1316,18 +1306,16 @@
         (trim-trailing-unescaped-spaces s start (fx- end 1)))
       end))
 
-  ;; Returns true when byte '/' (47) appears anywhere inside s[i..end).
-  (def- has-slash-range? ((s str) (i i64) (end i64)) -> bool (not (no-slash-range? s i end)))
 
-  ;; Finds the next '\n' (10) in s[i..n) via SIMD byte scan, or returns n.
-  (def- find-newline ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n) n (let ((p (bytes-find-byte-in s i n 10))) (if (fx< p 0) n p))))
+  ;; Returns the next separator at or after i, or n at the end of the span.
+  (def- find-byte-or-end ((s str) (i i64) (n i64) (sep i64)) -> i64
+    (let ((p (bytes-find-byte-in s i n sep))) (if (fx< p 0) n p)))
 
   ;; Strips a leading "**/" prefix when the remainder has no '/' so "**/X" compiles as unanchored X.
   (def- simplify-leading-globstar ((pat str) (anchored? bool)) -> (values str bool)
     (if (not anchored?) (values pat nil)
       (let* ((n (len pat)) (j (count-stars pat 0 n)))
-        (if (and (fx>= j 2) (fx< (fx+ j 1) n) (fx= (byte pat j) 47) (not (has-slash-range? pat (fx+ j 1) n)))
+        (if (and (fx>= j 2) (fx< (fx+ j 1) n) (fx= (byte pat j) 47) (no-slash-range? pat (fx+ j 1) n))
           (values (sub pat (fx+ j 1) n) nil) (values pat t)))))
 
   ;; Parsed rule paired with its deduplication key (dir-only + anchored + effective pattern).
@@ -1342,7 +1330,7 @@
         (if (fx>= p0 end) (res/Ok nil)
           (let* ((dir-only? (fx= (byte text (fx- end 1)) 47)) (p1 (if dir-only? (fx- end 1) end)))
             (if (fx>= p0 p1) (res/Ok nil)
-              (let* ((anch0 (has-slash-range? text p0 p1))
+              (let* ((anch0 (not (no-slash-range? text p0 p1)))
                      (pat0 (sub text (if (and anch0 (fx= (byte text p0) 47)) (fx+ p0 1) p0) p1)))
                 (bind ((pat-str str) (anchored? bool)) (simplify-leading-globstar pat0 anch0)
                   (let ((br (match (compile-branch pat-str icase t nil) ((res/Ok b) b) ((res/Err _) (never-branch icase t)))))
@@ -1368,7 +1356,7 @@
     (if (fx>= i n)
       (bind (fwd cnt) (dedup-rules-rev acc (map) nil 0)
         (res/Ok (cons (if (fx= cnt 0) (vec) (fill-fwd-rules (cdr fwd) (vec-make cnt (car fwd)) 1)) rule-cnt)))
-      (let* ((nl (find-newline text i n)) (next-i (if (fx< nl n) (fx+ nl 1) n))
+      (let* ((nl (find-byte-or-end text i n 10)) (next-i (if (fx< nl n) (fx+ nl 1) n))
              (cr-end (if (and (fx> nl i) (fx= (byte text (fx- nl 1)) 13)) (fx- nl 1) nl)))
         (if (or (fx>= i cr-end) (fx= (byte text i) 35))
           (parse-gitignore-loop text next-i n (fx+ line-no 1) rule-cnt max-rules max-pat icase acc)
@@ -1389,7 +1377,7 @@
            (start (if (and (fx>= nbytes 3) (fx= (byte text 0) 239) (fx= (byte text 1) 187) (fx= (byte text 2) 191)) 3 0)))
       (cond
         ((fx> nbytes (hard-max-gitignore-bytes)) (gerr "gitignore input exceeds maximum size"))
-        ((has-nul? text) (gerr "gitignore input contains NUL byte"))
+        ((not (no-nul? text)) (gerr "gitignore input contains NUL byte"))
         (t (match (parse-gitignore-loop text start nbytes 1 0 max-rules max-pat icase nil)
              ((res/Err m) (res/Err m))
              ((res/Ok pr) (res/Ok (make-gitignore (car pr) (cdr pr) max-path icase))))))))
@@ -1407,15 +1395,11 @@
   (def- dot-segment? ((path str) (i i64) (j i64)) -> bool
     (and (fx= (byte path i) 46) (or (fx= j (fx+ i 1)) (and (fx= j (fx+ i 2)) (fx= (byte path (fx+ i 1)) 46)))))
 
-  ;; Finds the next '/' in path[i..n) via SIMD byte scan, or returns n.
-  (def- find-slash-or-end ((path str) (i i64) (n i64)) -> i64
-    (if (fx>= i n) n (let ((p (bytes-find-byte-in path i n 47))) (if (fx< p 0) n p))))
-
   ;; Returns true when path[i..n) has leading/trailing/repeated '/', or any "." or ".." segment.
   (def- path-needs-norm-loop ((path str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) nil) ((fx= (byte path i) 47) t)
-      (t (let ((j (find-slash-or-end path i n)))
+      (t (let ((j (find-byte-or-end path i n 47)))
            (cond ((dot-segment? path i j) t) ((fx>= j n) nil) ((fx= (fx+ j 1) n) t)
                  (t (path-needs-norm-loop path (fx+ j 1) n)))))))
 
@@ -1424,7 +1408,7 @@
     (cond
       ((fx>= i n) (res/Ok segs))
       ((fx= (byte path i) 47) (norm-segs-loop path (fx+ i 1) n segs))
-      (t (let ((j (find-slash-or-end path i n)))
+      (t (let ((j (find-byte-or-end path i n 47)))
            (cond ((not (dot-segment? path i j)) (norm-segs-loop path j n (cons (cons i j) segs)))
                  ((fx= j (fx+ i 1)) (norm-segs-loop path j n segs))
                  ((null segs) (res/Err "path escapes the repository root"))
@@ -1436,15 +1420,11 @@
       (let (((sb1 !strbuf) (if (fx> (strbuf-len sb) 0) (strbuf-push-byte! sb 47) sb)))
         (join-segs-loop path (cdr segs) (strbuf-push-slice! sb1 path (car (car segs)) (cdr (car segs)))))))
 
-  ;; Finds the byte offset immediately after the last '/' inside path[0..i], or 0.
-  (def- basename-start-loop ((path str) (i i64)) -> i64
-    (fx+ (last-slash-in path 0 i) 1))
-
   ;; Normalizes a repo-relative path for .gitignore evaluation like git check-ignore.
   (def- normalize-gi-path ((path str) (is-dir? bool)) -> (values str bool bool)
     (let ((n (len path)))
       (if (fx= n 0) (values "" is-dir? nil)
-        (let* ((last-start (basename-start-loop path (fx- n 1)))
+        (let* ((last-start (fx+ (last-slash-in path 0 (fx- n 1)) 1))
                (eff-dir? (or is-dir? (fx= last-start n) (dot-segment? path last-start n))))
           (if (not (path-needs-norm-loop path 0 n)) (values path eff-dir? nil)
             (match (norm-segs-loop path 0 n nil)
@@ -1486,7 +1466,7 @@
     (let ((rb1 (globbranch-req-byte br)) (rb2 (globbranch-req-byte2 br)) (rcls (globbranch-req-class br)))
       (and (or (fx< rb1 0) (cset-has pset rb1))
            (or (fx< rb2 0) (cset-has pset rb2))
-           (or (fx< rcls 0) (class-intersects-set? (globbranch-classes br) rcls pset)))))
+           (or (fx< rcls 0) (class-intersects-loop (globbranch-classes br) (fxshl rcls 3) pset 0)))))
 
   ;; Binary searches seg-ends[lo..hi] for exact value target, returning its level index or -1.
   (def- bsearch-seg-end ((seg-ends i64-vec) (lo i64) (hi i64) (target i64)) -> i64
@@ -1574,15 +1554,10 @@
                               (byte ls (fx- (len ls) 1)) -1))
                           (globbranch-tail-last br))))
                (apply-unanchored-loop br path seg-ends 0 limit k eff-dir? dir-only? tlb r neg? win)))
-            ((fx= kind 1)
-             (let* ((lit (globbranch-lit br)) (d (bsearch-seg-end seg-ends 0 (fx- limit 1) (len lit))))
-               (if (and (fx>= d 0) (fx< (at win d) 0) (or (fx< d (fx- k 1)) eff-dir? (not dir-only?))
-                        (eq-range? path 0 (at seg-ends d) lit (globbranch-case-insensitive? br)))
-                 (let (((w1 !i64-vec) (put (put win d r) (fx+ k 1) 1)))
-                   (if (and (not neg?) (fx< d (fx- k 1))) (put w1 k (fx+ d 1)) w1))
-                 win)))
-            ((fx= kind 2)
-             (let ((d (globbranch-slash-count br)))
+            ((fx<= kind 2)
+             (let ((d (if (fx= kind 1)
+                        (bsearch-seg-end seg-ends 0 (fx- limit 1) (globbranch-min-len br))
+                        (globbranch-slash-count br))))
                (if (and (fx>= d 0) (fx< d limit) (fx< (at win d) 0) (or (fx< d (fx- k 1)) eff-dir? (not dir-only?))
                         (match-branch-range br path 0 (at seg-ends d)))
                  (let (((w1 !i64-vec) (put (put win d r) (fx+ k 1) 1)))
@@ -1658,7 +1633,7 @@
   (def gitignore-explain-checked ((gi GitIgnore) (path str) (is-dir? bool)) -> (res/Result IgnoreMatch str)
     (cond
       ((fx> (len path) (gitignore-max-path-bytes gi)) (gerr "path exceeds max-path-bytes"))
-      ((has-nul? path) (gerr "path contains NUL byte"))
+      ((not (no-nul? path)) (gerr "path contains NUL byte"))
       (t (bind ((norm-path str) (eff-dir? bool) (escapes? bool)) (normalize-gi-path path is-dir?)
            (cond (escapes? (gerr "path escapes the repository root"))
                  ((fx= (len norm-path) 0) (res/Ok (NoMatch)))
@@ -1669,13 +1644,13 @@
     (match (gitignore-explain-checked gi path is-dir?) ((res/Ok m) m) ((res/Err _) (NoMatch))))
   ;; Returns (Matched line pattern negated?) or NoMatch for path alone without checking parents.
   (def gitignore-explain-direct ((gi GitIgnore) (path str) (is-dir? bool)) -> IgnoreMatch
-    (if (or (fx> (len path) (gitignore-max-path-bytes gi)) (has-nul? path)) (NoMatch)
+    (if (or (fx> (len path) (gitignore-max-path-bytes gi)) (not (no-nul? path))) (NoMatch)
       (bind ((norm-path str) (eff-dir? bool) (escapes? bool)) (normalize-gi-path path is-dir?)
         (let ((nlen (len norm-path)))
           (if (or escapes? (fx= nlen 0)) (NoMatch)
             (let ((rules (gitignore-rules gi))
                   (pset (build-path-bytes norm-path 0 nlen (gitignore-case-insensitive? gi) (cset-new))))
-              (eval-direct-rev rules (fx- (vec-len rules) 1) norm-path (basename-start-loop norm-path (fx- nlen 1)) nlen pset eff-dir?)))))))
+              (eval-direct-rev rules (fx- (vec-len rules) 1) norm-path (fx+ (last-slash-in norm-path 0 (fx- nlen 1)) 1) nlen pset eff-dir?)))))))
   ;; Evaluates whether path is ignored by gi (including parent directory prefixes), failing closed on invalid paths.
   (def gitignore-ignored-checked ((gi GitIgnore) (path str) (is-dir? bool)) -> (res/Result bool str)
     (match (gitignore-explain-checked gi path is-dir?)
