@@ -286,9 +286,8 @@
       (t (skip-block-comment s (fx+ i 1) n))))
   ;; True when slice s[i, end) contains LF (10) or CR (13).
   (def- span-has-nl? ((s str) (i i64) (end i64)) -> bool
-    (cond ((fx>= i end) nil)
-          ((or (fx= (lim/lim-b-at s i) 10) (fx= (lim/lim-b-at s i) 13)) t)
-          (t (span-has-nl? s (fx+ i 1) end))))
+    (or (fx>= (bytes-find-byte-in s i end 10) 0)
+        (fx>= (bytes-find-byte-in s i end 13) 0)))
   ;; Find a raw template segment's closing backtick or `${`, validating ECMA-262 template escapes.
   (def template-piece-end ((s str) (i i64) (n i64)) -> i64
     (cond ((fx>= i n) -1)

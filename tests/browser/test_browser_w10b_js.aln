@@ -348,6 +348,13 @@
   (let* ((pg (res/ok-val (rx/rx-compile pat ""))) (n (rx/rxmatch-steps (res/ok-val (rx/rx-exec-from pg tx 0 1048576)))))
     (cap-edge? pg tx n (fx+ n 3))))
 
+;; An early match still requires validation of the entire input after a long ASCII prefix.
+(def- regex-ascii-boundary? () -> bool
+  (let ((pg (res/ok-val (rx/rx-compile "^a" ""))) (prefix (times "a" 65)))
+    (and (equal (rx/rx-test pg (cat prefix (e2))) (res/Ok t))
+         (equal (rx/rx-test pg (cat prefix (bytes-byte 195)))
+                (res/Err "RangeError: invalid UTF-8 in RegExp input")))))
+
 (def- run-ok ((src str) (r js/JsRealm)) -> (pair js/JsVal js/JsRealm) (res/ok-val (js/js-exec-source src r (lim/browser-default-limits))))
 ;; Reusing the parsed selector document never changes fuel, and any DOM write makes the next query see the new tree.
 (def- query-reuse? () -> bool
@@ -463,7 +470,8 @@
          (k (check "host-built function" (host-fn?)))
          (j (check "query over a cycle" (cycle-query?)))
          (i (check "forged bytecode" (and (not (jc/js-verify-jbc (bad-prog))) (res/err-p (jc/js-exec-compiled (bad-prog) (js/js-realm-new (page)) (lim/browser-default-limits)))))))
-    (fx+ (fx+ api (fx+ c2 (fx+ c3 c4))) (fx+ a (fx+ b (fx+ c (fx+ d (fx+ e (fx+ f (fx+ g (fx+ h (fx+ j (fx+ k i)))))))))))))
+    (fx+ (check "regex validates UTF-8 after ASCII prefix" (regex-ascii-boundary?))
+         (fx+ (fx+ api (fx+ c2 (fx+ c3 c4))) (fx+ a (fx+ b (fx+ c (fx+ d (fx+ e (fx+ f (fx+ g (fx+ h (fx+ j (fx+ k i))))))))))))))
 
 (def main () -> i64 !io
   (let* ((n (fx+ (tables) (fx+ (invariants) (large-inputs)))))

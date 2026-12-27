@@ -23,8 +23,9 @@
     (if (and (fx< i n) (or (fx= (lim/lim-b-at s i) 32) (fx= (lim/lim-b-at s i) 9))) (skip-hws s (fx+ i 1) n) i))
   (def- skip-ws ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (_cu/ws? (lim/lim-b-at s i))) (skip-ws s (fx+ i 1) n) i))
+  ;; Find LF without scanning past the end of the current source span.
   (def- skip-line-comment ((s str) (i i64) (n i64)) -> i64
-    (if (or (fx>= i n) (fx= (lim/lim-b-at s i) 10)) i (skip-line-comment s (fx+ i 1) n)))
+    (let ((lf (bytes-find-byte-in s i n 10))) (if (fx< lf 0) n lf)))
   (def- skip-block-comment ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx>= i n) -1)

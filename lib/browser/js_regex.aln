@@ -74,7 +74,12 @@
       (let ((w (rx-utf8-cp-len s i n)))
         (if (fx< w 1) nil (valid-utf8-go s (fx+ i w) n)))))
 
-  (def- rx-valid-utf8? ((s str)) -> bool (valid-utf8-go s 0 (len s)))
+  ;; Skip the initial ASCII run in bulk, then validate the remaining code points.
+  (def- rx-valid-utf8? ((s str)) -> bool
+    (let* ((i 0) (end (len s))
+           (start (if (and (fx> (fx- end i) 64) (fx<= (fx- (len s) end) (fx- end i)))
+                    (bytes-find-non-ascii s i) i)))
+      (valid-utf8-go s start end)))
 
   ;; Flags as a mask (1 `i`, 2 `g`, 4 `m`), or -1 for an unknown or repeated flag.
   (def- parse-flags ((f str) (i i64) (n i64) (acc i64)) -> i64
