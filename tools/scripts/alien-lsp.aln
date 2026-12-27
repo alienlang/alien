@@ -9,15 +9,15 @@
 ;;; binary (`build/alien-run --build-only tools/scripts/alien-lsp.aln` prints its path) with no arguments or --stdio.
 ;;; Pipe and terminal stdin are read in bounded chunks through /proc/<pid>/fd/0: one `dd` read(2) of at most 64 KiB,
 ;;; or `head -c N` for the rest of a body whose header block is complete, so oversized header lines are rejected
-;;; without being buffered. Socket stdin falls back to line reads (a newline must follow each body, lines up to
-;;; 16 MiB); clients that spawn servers over socketpairs (VS Code, Neovim) should launch
-;;; `sh -c 'cat | exec "$0"' <binary>`.
+;;; without being buffered. Windows, sockets (VS Code and Neovim spawn servers over socketpairs) and hosts without those
+;;; tools use raw reads of at most 64 KiB on descriptor 0. Neither way waits for a newline behind a body.
 ;;; Diagnostics come from the in-process reader and from `alien --json --emit-air` (an unsaved buffer is checked
 ;;; as a copy in a private temporary directory). A `.als` document is Typed Alien-S, so it is checked with --alien-s and
 ;;; is clean when any supported target accepts it. Formatting runs alien-fmt, except on Alien-H (`.alh`).
 ;;; Exit codes: 0 after shutdown and exit, 1 otherwise, 2 usage error.
 
 (import devtools.lsp :as lsp)
+(import devtools.lsp_util :as lu)
 (import devtools.mod_path :as mp)
 (import path :as path)
 (import result :as r)
@@ -88,6 +88,24 @@
   (let ((r (xa-try (lambda () (sh/abs-path p)))))
     (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (at r 1) "")))
 
+;; The native cwd distinguishes Windows path syntax without invoking a process.
+(def- windows-cwd () -> str (!fs-ro !try)
+  (let* ((res (xa-try (lambda () (sys-getcwd))))
+         (cwd (at res 1)))
+    (if (and (eq (at res 0) 'ok) (stringp cwd)
+             (or (lu/drive-path-p cwd 0) (lu/starts-with cwd "\\\\")))
+      (lu/windows-slashes cwd)
+      "")))
+
+;; True on Windows.
+(def- windows-p () -> bool (!fs-ro !try)
+  (> (len (windows-cwd)) 0))
+
+;; Absolute form of a command line path on this system, or "" when it cannot be computed.
+(def- local-path ((p str)) -> str (!fs-ro !try)
+  (let ((cwd (windows-cwd)))
+    (cond ((= (len cwd) 0) (abs-or-empty p)) ((= (len p) 0) "") (t (lu/windows-absolute p cwd)))))
+
 ;; True for an executable regular file.
 (def- exe-p ((p str)) -> bool (!fs-ro !try)
   (and (> (len p) 0) (file-ok p) (exec-ok p)))
@@ -99,19 +117,24 @@
     ((exe-p (car xs)) (car xs))
     (t (first-exe (cdr xs)))))
 
+;; Parent directory of an absolute path, or "" for the root: `/`, a drive or a `//server/share`.
+(def- parent-dir ((p str) (windows bool)) -> str
+  (if windows (lu/windows-parent p)
+    (let ((parent (sh/dirname p))) (if (equal parent p) "" parent))))
+
 ;; Nearest ancestor of dir (inclusive) holding lib/devtools/lsp.aln, or "".
-(def- find-repo-up ((dir str)) -> str (!fs-ro !try)
+(def- find-repo-up ((dir str) (windows bool)) -> str (!fs-ro !try)
   (cond
     ((or (null dir) (= (len dir) 0)) "")
     ((file-ok (sh/path-join dir "lib/devtools/lsp.aln")) dir)
-    (t (let ((parent (sh/dirname dir))) (if (equal parent dir) "" (find-repo-up parent))))))
+    (t (find-repo-up (parent-dir dir windows) windows))))
 
 ;; Repository from a file path's directory, or "".
-(def- repo-from-file ((p str)) -> str (!fs-ro !try)
+(def- repo-from-file ((p str) (windows bool)) -> str (!fs-ro !try)
   (if (or (null p) (= (len p) 0))
     ""
-    (let ((ap (abs-or-empty p)))
-      (if (= (len ap) 0) "" (find-repo-up (sh/dirname ap))))))
+    (let ((ap (local-path p)))
+      (if (= (len ap) 0) "" (find-repo-up (parent-dir ap windows) windows)))))
 
 ;; Environment value or "".
 (def- env-str ((m (map str str)) (k str)) -> str
@@ -122,18 +145,28 @@
   (let ((r (xa-try (lambda () (sh/which name)))))
     (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (at r 1) "")))
 
-;; Discovers the repository, tools and own pid ($ALIEN_LSP_REPO, $ALIEN_SCRIPT_PATH, argv[0], then the cwd).
+;; Discovers the repository from argv[0], then the cwd, on Windows. Stock Windows programs can neither start the tools nor
+;; read environment variables, so the index and the reader's own diagnostics work without them.
+(def- discover-windows ((cwd str)) -> Env (!io !fs-ro !try)
+  (let ((r (repo-from-file (car (sys-argv)) t)))
+    (make-env "" "" "" "" "" (if (> (len r) 0) r (find-repo-up cwd t)))))
+
+;; Discovers the repository, tools and own pid for this system.
 (def- discover () -> Env (!io !fs-ro !exec !try)
+  (let ((cwd (windows-cwd))) (if (> (len cwd) 0) (discover-windows cwd) (discover-posix))))
+
+;; Discovers the repository, tools and own pid ($ALIEN_LSP_REPO, $ALIEN_SCRIPT_PATH, argv[0], then the cwd).
+(def- discover-posix () -> Env (!io !fs-ro !exec !try)
   (let* ((em (sh/getenv-many (list "ALIEN_LSP_REPO" "ALIEN_SCRIPT_PATH" "ALIEN_BIN" "ALIEN_FMT")))
          (r0 (env-str em "ALIEN_LSP_REPO"))
-         (r1 (if (and (> (len r0) 0) (file-ok (sh/path-join r0 "lib/devtools/lsp.aln"))) r0 (repo-from-file (env-str em "ALIEN_SCRIPT_PATH"))))
-         (r2 (if (> (len r1) 0) r1 (repo-from-file (car (sys-argv)))))
+         (r1 (if (and (> (len r0) 0) (file-ok (sh/path-join r0 "lib/devtools/lsp.aln"))) r0 (repo-from-file (env-str em "ALIEN_SCRIPT_PATH") nil)))
+         (r2 (if (> (len r1) 0) r1 (repo-from-file (car (sys-argv)) nil)))
          (cwd (let ((r (xa-try (lambda () (sh/cwd))))) (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (at r 1) "")))
          (repo
            (cond
              ((> (len r2) 0) r2)
              ((= (len cwd) 0) "")
-             (t (find-repo-up cwd))))
+             (t (find-repo-up cwd nil))))
          (alien (first-exe (list (env-str em "ALIEN_BIN") (if (> (len repo) 0) (sh/path-join repo "build/alien") "") (which-or-empty "alien"))))
          (fmt (first-exe (list (env-str em "ALIEN_FMT") (if (> (len alien) 0) (sh/path-join (sh/dirname alien) "alien-fmt") "")
                                (if (> (len repo) 0) (sh/path-join repo "build/alien-fmt") "") (which-or-empty "alien-fmt"))))
@@ -165,6 +198,12 @@
          (res (sys-exec argv ""))
          (out (nth 1 res)))
     (if (and (= (nth 0 res) 0) (> (len out) 0)) out nil)))
+
+;; Next stdin chunk in raw mode: one read of at most 64 KiB, which returns as soon as any input is available. nil at end
+;; of input.
+(def- read-raw () -> (? str) (!io !fs-ro)
+  (let* ((v (sys-fd-read-bytes 0 65536)) (n (u8-vec-len v)))
+    (if (= n 0) nil (bytes-from-tvec v 0 n))))
 
 ;; Private temporary directory of this session ("" when creation fails).
 (def- make-tmp () -> str (!exec !try)
@@ -300,9 +339,13 @@
       (sh/exec-timeout 60 nil (lsp/check-argv (env-alien env) lib file strict caps) "")
       r)))
 
-;; True when every ancestor directory of absolute path p is a real non-symlink directory (no "." or "..").
+;; True when every ancestor directory of absolute path p is a real non-symlink directory (no "." or ".."). On Windows the
+;; walk starts at the drive or share, which is not a directory entry of its own.
 (def- parent-ok-p ((p str)) -> bool (!fs-ro !try)
-  (and (> (len p) 0) (= (byte p 0) 47) (root-ok-p "" (path/split-segments (sh/dirname p)))))
+  (if (= (len (windows-cwd)) 0)
+    (and (> (len p) 0) (= (byte p 0) 47) (root-ok-p "" (path/split-segments (sh/dirname p))))
+    (let* ((q (lu/abs-path-u p t)) (root (lu/windows-root q)))
+      (and (> (cdr root) 0) (root-ok-p (car root) (path/split-segments (sh/dirname (sub q (cdr root) (len q)))))))))
 
 ;; True when the document's non-symlink regular file on disk (with non-symlink ancestors) holds exactly text
 ;; (symlinks, FIFOs, devices, oversized files and size mismatches are never read).
@@ -417,7 +460,8 @@
           (make-memo dir lib (car r)))))
 
 ;; An absolute directory, or "" so that the search skips it.
-(def- abs-or-none ((d str)) -> str (if (and (> (len d) 0) (= (byte d 0) 47)) d ""))
+(def- abs-or-none ((d str)) -> str (!fs-ro !try)
+  (cond ((> (len (windows-cwd)) 0) (lu/abs-path-u d t)) ((and (> (len d) 0) (= (byte d 0) 47)) d) (t "")))
 
 ;; Runs one command under a fault boundary: a failed load marks the module missing, a failed formatting run is
 ;; answered with an error, a failed check is logged.
@@ -525,7 +569,7 @@
 ;; Status when input ends without an exit notification.
 (def- eof-code () -> i64 1)
 
-;; Framer loop; more input comes from read-chunk (mode chunk), read-line (mode line), or nowhere (mode done).
+;; Framer loop; more input comes from read-chunk (mode chunk), read-raw (mode raw), or nowhere (mode done).
 (def- serve-loop ((env Env) (run Run) (fr lsp/Framer) (mode str)) -> Run (!io !fs !exec !try)
   (match (lsp/framer-next fr)
     ((lsp/FMsg body fr2)
@@ -538,7 +582,7 @@
     ((lsp/FNeed fr2)
      (let ((more (cond
                    ((equal mode "chunk") (read-chunk env (lsp/framer-wanted fr2)))
-                   ((equal mode "line") (let ((l (read-line))) (if (null l) nil (cat l "\n"))))
+                   ((equal mode "raw") (read-raw))
                    (t nil))))
        (if (null more)
          (make-run (run-srv run) (run-tmp run) (eof-code) (run-seq run) (run-alh run))
@@ -548,30 +592,25 @@
 (def- cleanup ((tmp str)) -> bool (!fs-ro !exec !try)
   (drop-dir tmp))
 
-;; Runs a session from framed input (text, or stdin when text is nil). Pipes and terminals are read in bounded
-;; chunks (at most 64 KiB per read, exact body reads), so no header line is ever buffered whole. The private
-;; temporary directory is made up front and removed on every exit path.
-(def- serve ((env Env) (text (? str))) -> i64 (!io !fs !exec !try)
+;; Runs a session from framed input (text, or stdin when text is nil). Stdin is read in bounded chunks (at most 64 KiB
+;; per read, or exact body reads), so no header line is ever buffered whole. The private temporary directory is made up
+;; front and removed on every exit path. Windows (`win`) runs no tools, so it needs none and always reads raw.
+(def- serve ((env Env) (text (? str)) (win bool)) -> i64 (!io !fs !exec !try)
   (let* ((kind (if (stringp text) "text" (stdin-kind)))
          (proc-ok (and (> (len (env-pid env)) 0) (not (null (stat-safe (cat "/proc/" (env-pid env) "/fd/0"))))))
-         (chunk-ok (and (or (equal kind "pipe") (equal kind "tty")) (> (len (env-head env)) 0) (> (len (env-dd env)) 0) proc-ok))
-         (tmp (make-tmp))
-         (run0 (make-run (lsp/server-new) tmp -1 0 (map)))
-         (_w (cond
-               ((equal kind "socket")
-                (warn "stdin is a socket: line reads need a newline after each body; launch through `sh -c 'cat | exec \"$0\"' <binary>`"))
-               ((and (or (equal kind "pipe") (equal kind "tty")) (not chunk-ok)) (warn "dd, head or /proc/<pid>/fd/0 unavailable: falling back to line reads"))
-               (t nil)))
+         (chunk-ok (and (not win) (or (equal kind "pipe") (equal kind "tty")) (> (len (env-head env)) 0) (> (len (env-dd env)) 0) proc-ok))
+         (tmp (if win "" (make-tmp)))
+         (run0 (make-run (lsp/server-with-windows (lsp/server-new) win) tmp -1 0 (map)))
          (res (xa-try (lambda ()
                         (cond
                           ((stringp text) (serve-loop env run0 (lsp/framer-feed (lsp/framer-new) text) "done"))
                           (chunk-ok (serve-loop env run0 (lsp/framer-new) "chunk"))
-                          ((equal kind "file")
+                          ((and (not win) (equal kind "file"))
                            (let ((ftxt (read-regular-capped "/proc/self/fd/0" (* 2 (lsp/max-body-bytes)))))
                              (if (stringp ftxt)
                                (serve-loop env run0 (lsp/framer-feed (lsp/framer-new) ftxt) "done")
                                (progn (warn "stdin file exceeds 64 MiB limit or cannot be read") (make-run (run-srv run0) (run-tmp run0) 1 0 (map))))))
-                          (t (serve-loop env run0 (lsp/framer-new) "line"))))))
+                          (t (serve-loop env run0 (lsp/framer-new) "raw"))))))
          (_c (cleanup tmp)))
     (if (eq (at res 0) 'ok)
       (run-code (at res 1))
@@ -579,12 +618,24 @@
         (warn (cat "fatal: " (fail-text res)))
         1))))
 
+;; Path to open for a command line file: as given on POSIX, absolute on Windows ("" for a stream or another drive's directory).
+(def- cli-path ((p str)) -> str (!fs-ro !try)
+  (if (> (len (windows-cwd)) 0) (local-path p) p))
+
+;; Reports that the command line file p cannot be read, and why when Windows refuses its spelling; returns the exit status.
+(def- cannot-read ((p str)) -> i64 (!io !fs-ro !try)
+  (let ((bad (and (> (len p) 0) (= (len (cli-path p)) 0))))
+    (warn (cat "cannot read " p (if bad ": expected an absolute path or one relative to the current directory, without a stream" "")))
+    1))
+
 ;; --oneshot-index: the index summary plus compiler diagnostics of one file, as one JSON object.
 (def- oneshot ((env Env) (p str)) -> i64 (!io !fs-ro !exec !try)
-  (let ((text (read-regular-capped p (max-file-bytes))))
+  (let* ((win (> (len (windows-cwd)) 0))
+         (ap0 (local-path p))
+         (text (read-regular-capped (cli-path p) (max-file-bytes))))
     (if (not (stringp text))
-      (progn (warn (cat "cannot read " p)) 1)
-      (let* ((ap (let ((a (abs-or-empty p))) (if (> (len a) 0) a p)))
+      (cannot-read p)
+      (let* ((ap (if (> (len ap0) 0) ap0 p))
              (als (ext-p ap ".als"))
              (has-alien (> (len (env-alien env)) 0))
              (lib (if (> (len (env-repo env)) 0) (sh/path-join (env-repo env) "lib") ""))
@@ -594,13 +645,14 @@
                         (t (vec 0 "" ""))))
              (_d (drop-dir dir))
              (diags (lsp/compiler-diag-json text nil (at res 0) (at res 1) (at res 2))))
-        (print (cat "{\"index\":" (lsp/oneshot-json (lsp/path-to-uri ap) text) ",\"diagnostics\":" diags "}"))
+        (print (cat "{\"index\":" (lsp/oneshot-json (lu/path-to-uri-u ap win) text) ",\"diagnostics\":" diags "}"))
         (if (and als (or (not has-alien) (= (len dir) 0))) 1 0)))))
 
 ;; Usage text.
 (def- usage () -> str
-  "Usage: alien-lsp.aln [--stdio | --replay FILE | --oneshot-index FILE | --self-test | --help]
+  "Usage: alien-lsp.aln [--stdio | --windows-stdio | --replay FILE | --oneshot-index FILE | --self-test | --help]
   (no option), --stdio     serve LSP over stdin/stdout (run the compiled binary: alien-run --build-only prints it)
+  --windows-stdio          the same as on Windows: drive and share paths, raw reads, no child processes (for tests)
   --replay FILE            answer the framed JSON-RPC messages stored in FILE on stdout
   --oneshot-index FILE     print the symbol index and compiler diagnostics of FILE as JSON
   --self-test              run the built-in pure, compiler, formatter and live stdio checks
@@ -776,11 +828,12 @@ Environment: ALIEN_BIN, ALIEN_FMT (tool paths), ALIEN_LSP_REPO (repository with 
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let ((args (cdr (sys-argv))))
     (cond
-      ((or (null args) (and (equal (car args) "--stdio") (null (cdr args)))) (serve (discover) nil))
+      ((or (null args) (and (equal (car args) "--stdio") (null (cdr args)))) (serve (discover) nil (windows-p)))
+      ((and (equal (car args) "--windows-stdio") (null (cdr args))) (serve (make-env "" "" "" "" "" "") nil t))
       ((and (or (equal (car args) "--help") (equal (car args) "-h")) (null (cdr args))) (progn (print (usage)) 0))
       ((and (equal (car args) "--replay") (pairp (cdr args)) (null (cddr args)))
-       (let ((text (read-regular-capped (cadr args) (* 2 (lsp/max-body-bytes)))))
-         (if (stringp text) (serve (discover) text) (progn (warn (cat "cannot read " (cadr args))) 1))))
+       (let ((text (read-regular-capped (cli-path (cadr args)) (* 2 (lsp/max-body-bytes)))))
+         (if (stringp text) (serve (discover) text (windows-p)) (cannot-read (cadr args)))))
       ((and (equal (car args) "--oneshot-index") (pairp (cdr args)) (null (cddr args)))
        (oneshot (discover) (cadr args)))
       ((and (equal (car args) "--self-test") (null (cdr args))) (self-test (discover)))

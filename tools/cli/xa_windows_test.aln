@@ -1,0 +1,8 @@
+;;; tools/cli/xa_windows_test.aln -- Windows entry point of alien-test
+;;; Append tools/cli/xa_windows_host.aln and then this file to build/xa_self_test_all.aln. The compiler takes the last
+;;; definition of a name, so this entry point replaces the portable one. It asks Windows for the path of the running
+;;; program, because argv[0] is only a bare name when the shell found the program on PATH.
+
+(def xa-cli-main () (!io !fs !net !exec !actors !try !ffi)
+  (let ((image (xa-try (lambda () (xawh-image)))))
+    (xat-cli-main (if (eq (at image 0) 'ok) (at image 1) ""))))

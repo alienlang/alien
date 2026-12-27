@@ -1359,6 +1359,256 @@
          (check-has "completion includes derived predicate" comp "\"label\":\"m/some-p\"")
          (check "no invented data updater" (match (lsp/index-lookup ix "some-with-val") ((r/None) t) (_ nil))))))
 
+
+;; ---------------------------------------------------------------------------
+;; Windows paths and URIs
+;; ---------------------------------------------------------------------------
+
+;; Checks that Windows decodes uri to path and writes path as uri again.
+(def- win-round ((uri str) (path str)) -> bool
+  (and (check-eq (cat "decode " uri) path (th/result-text (lu/decode-file-uri uri t) "ERR "))
+       (check-eq (cat "encode " path) uri (lu/path-to-uri-u path t))))
+
+;; Checks that Windows decodes uri to path; the canonical spelling is another one.
+(def- win-reads ((uri str) (path str)) -> bool
+  (check-eq (cat "decode " uri) path (th/result-text (lu/decode-file-uri uri t) "ERR ")))
+
+;; Checks that Windows refuses uri with a message holding `why`.
+(def- win-refuses ((uri str) (why str)) -> bool
+  (check-has (cat "refuse " uri) (th/result-text (lu/decode-file-uri uri t) "ERR ") (cat "ERR " why)))
+
+;; Drives, shares and server names in Windows file URIs.
+(def- test-windows-uris () -> bool
+  (and
+    (win-round "file:///C:/Work%20Tree/demo%23%25.aln" "C:/Work Tree/demo#%.aln")
+    (win-round "file:///z:/" "z:/")
+    (win-round "file://server/share/demo.aln" "//server/share/demo.aln")
+    (win-round "file://localhost/share/demo.aln" "//localhost/share/demo.aln")
+    (win-round "file://server/" "//server")
+    (win-round "file://wsl$/Ubuntu/x.aln" "//wsl$/Ubuntu/x.aln")
+    (win-round "file://my_nas-1.lan/c%24/x.aln" "//my_nas-1.lan/c$/x.aln")
+    (win-round "file://[fe80::1]/share/x.aln" "//fe80--1.ipv6-literal.net/share/x.aln")
+    (win-round "file://[fe80::1%254]/share/x.aln" "//fe80--1s4.ipv6-literal.net/share/x.aln")
+    (win-round "file://[::1]/share" "//--1.ipv6-literal.net/share")
+    (win-reads "file:///c%3A/a//b/" "c:/a/b")
+    (win-reads "FILE://LocalHost/C:/a" "C:/a")
+    (win-reads "file://wsl%24/Ubuntu/x.aln" "//wsl$/Ubuntu/x.aln")
+    (win-reads "file:////server/share/x.aln" "//server/share/x.aln")
+    (win-reads "file://LOCALH%4FST/C:/test.aln" "C:/test.aln")
+    (win-reads "file://%6cocalhost/share/x" "//localhost/share/x")
+    (win-reads "file:///C:/.a/..b/c.d%20e" "C:/.a/..b/c.d e")
+    (win-reads "file://[1:2:3:4:5:6:7:8]/s" "//1-2-3-4-5-6-7-8.ipv6-literal.net/s")
+    (win-reads "file://[fe80::]/s" "//fe80--.ipv6-literal.net/s")
+    (win-reads "file://[::]/s" "//--.ipv6-literal.net/s")
+    (win-round "file://[FE80::1%25Eth0]/s" "//FE80--1sEth0.ipv6-literal.net/s")
+    (check-eq "encode an IPv6 zone in capitals" "file://[FE80::1%254]/s" (lu/path-to-uri-u "\\\\FE80--1S4.IPV6-LITERAL.NET\\s" t))
+    (win-refuses "file:///C:/a/..%20/b.aln" "name ending in")
+    (win-refuses "file:///C:/a/.%20/b.aln" "name ending in")
+    (win-refuses "file:///C:/a/.../b.aln" "name ending in")
+    (win-refuses "file:///C:/work./lib" "name ending in")
+    (win-refuses "file:///C:/work%20/lib" "name ending in")
+    (win-refuses "file:///C:/work/b.aln." "name ending in")
+    (win-refuses "file:///C:/work/b.aln%20/" "name ending in")
+    (win-refuses "file://server/share./x" "name ending in")
+    (win-refuses "file:////server/share/a%20/x" "name ending in")
+    (win-refuses "file:////server./share/x" "name ending in")
+    (win-refuses "file://server./share/x" "file URI with a remote host")
+    (win-refuses "file://[:::]/" "file URI with a remote host")
+    (win-refuses "file://[::1::]/s" "file URI with a remote host")
+    (win-refuses "file://[:1:2:3:4:5:6:7]/s" "file URI with a remote host")
+    (win-refuses "file://[::1:]/s" "file URI with a remote host")
+    (win-refuses "file://[1:2:3]/s" "file URI with a remote host")
+    (win-refuses "file://[1:2:3:4:5:6:7:8:9]/s" "file URI with a remote host")
+    (win-refuses "file://[1:2:3:4::5:6:7:8]/s" "file URI with a remote host")
+    (win-refuses "file://[fe800::1]/s" "file URI with a remote host")
+    (win-refuses "file://[fe80::g]/s" "file URI with a remote host")
+    (win-refuses "file://%2e/pipe/x" "file URI with a remote host")
+    (check-eq "encode backslashes" "file:///C:/a%20b/c.aln" (lu/path-to-uri-u "C:\\a b\\c.aln" t))
+    (check-eq "encode UNC backslashes" "file://server/share/c.aln" (lu/path-to-uri-u "\\\\server\\share\\c.aln" t))
+    (check-eq "encode verbatim drive" "file:///C:/c.aln" (lu/path-to-uri-u "\\\\?\\C:\\c.aln" t))
+    (check-eq "encode verbatim UNC" "file://server/share/c.aln" (lu/path-to-uri-u "\\\\?\\UNC\\server\\share\\c.aln" t))
+    (win-refuses "file:///C:/a%3Ab" "':'")
+    (win-refuses "file:///C:/a.aln:stream" "':'")
+    (win-refuses "file://server/share/a%3Ab" "':'")
+    (win-refuses "file://server/C:/a" "':'")
+    (win-refuses "file:///C:/a%5C..%5Cb" "backslash")
+    (win-refuses "file:///C:/a/%2e%2e/b" "'.' or '..' segment")
+    (win-refuses "file:///share/x.aln" "file URI without a drive or server")
+    (win-refuses "file://user@server/share/x" "file URI with a remote host")
+    (win-refuses "file://server:80/share/x" "file URI with a remote host")
+    (win-refuses "file://./pipe/x" "file URI with a remote host")
+    (win-refuses "file://[fe80::1/share/x" "file URI with a remote host")
+    (win-refuses "file://[12:34]/share/x" "file URI with a remote host")
+    (win-refuses "file://server%2Fx/share/x" "file URI with a remote host")))
+
+;; POSIX has neither drives nor servers: `/C:/x` and a backslash are plain names there.
+(def- test-posix-uris () -> bool
+  (and
+    (check-eq "POSIX drive-like path" "file:///C%3A/x" (lsp/path-to-uri "/C:/x"))
+    (check-eq "POSIX drive-like URI" "/C:/x" (th/result-text (lsp/uri-to-path "file:///C:/x") "ERR "))
+    (check-eq "POSIX drive-like round trip" "/C:/a:b" (th/result-text (lsp/uri-to-path (lsp/path-to-uri "/C:/a:b")) "ERR "))
+    (check-eq "POSIX backslash" "/C:/a\\b" (th/result-text (lsp/uri-to-path (lsp/path-to-uri "/C:/a\\b")) "ERR "))
+    (check-eq "POSIX localhost" "/share/x" (th/result-text (lsp/uri-to-path "file://localhost/share/x") "ERR "))
+    (check-eq "POSIX localhost in capitals" "/share/x" (th/result-text (lsp/uri-to-path "file://LOCALHOST/share/x") "ERR "))
+    (check-has "POSIX escaped localhost" (th/result-text (lsp/uri-to-path "file://%6cocalhost/home/test.aln") "ERR ") "remote host")
+    (check-eq "POSIX names ending in dots and spaces" "/a./b /c." (th/result-text (lsp/uri-to-path "file:///a./b%20/c.") "ERR "))
+    (check-has "POSIX server" (th/result-text (lsp/uri-to-path "file://server/share/x") "ERR ") "remote host")))
+
+;; Absolute directories from client options, and command line paths against a working directory.
+(def- test-windows-paths () -> bool
+  (let ((dir (lambda ((p str) (windows bool)) -> str (lu/abs-path-u p windows)))
+        (rel (lambda ((p str) (cwd str)) -> str (lu/windows-absolute p cwd))))
+    (and
+      (check-eq "drive directory" "C:/lib dir" (funcall dir "C:\\lib dir\\" t))
+      (check-eq "drive root" "C:/" (funcall dir "C:\\" t))
+      (check-eq "share directory" "//server/share/lib" (funcall dir "\\\\server\\share\\lib" t))
+      (check-eq "share root" "//server/share" (funcall dir "//server/share/" t))
+      (check-eq "rooted directory on Windows" "" (funcall dir "/lib" t))
+      (check-eq "drive-relative directory" "" (funcall dir "C:lib" t))
+      (check-eq "server without a share" "" (funcall dir "\\\\server" t))
+      (check-eq "device path" "" (funcall dir "\\\\.\\pipe\\x" t))
+      (check-eq "stream" "" (funcall dir "C:/lib:x" t))
+      (check-eq "parent segment" "" (funcall dir "C:/a/../lib" t))
+      (check-eq "directory with a trailing dot" "" (funcall dir "C:/work./lib" t))
+      (check-eq "last directory with a trailing dot" "" (funcall dir "C:\\work.\\" t))
+      (check-eq "directory with a trailing space" "" (funcall dir "C:/a/.. /lib" t))
+      (check-eq "share with a trailing dot" "" (funcall dir "//server/share./lib" t))
+      (check-eq "server with a trailing dot" "" (funcall dir "//server./share/lib" t))
+      (check-eq "verbatim directory with a trailing dot" "" (funcall dir "\\\\?\\C:\\work.\\lib" t))
+      (check-eq "dots and spaces inside names" "C:/.a b/..c" (funcall dir "C:/.a b/..c" t))
+      (check-eq "POSIX directory with a trailing dot" "/work./lib " (funcall dir "/work./lib " nil))
+      (check-eq "control byte" "" (funcall dir "C:/a\nb" t))
+      (check-eq "POSIX directory" "/lib" (funcall dir "/lib/" nil))
+      (check-eq "POSIX drive" "" (funcall dir "C:/lib" nil))
+      (check-eq "POSIX share" "" (funcall dir "\\\\server\\share" nil))
+      (check-eq "relative file" "C:/Work/a.aln" (funcall rel "a.aln" "C:\\Work"))
+      (check-eq "dotted relative file" "C:/a.aln" (funcall rel "..\\..\\.\\a.aln" "C:\\Work"))
+      (check-eq "file on the current drive" "C:/x/a.aln" (funcall rel "\\x\\a.aln" "C:\\Work"))
+      (check-eq "drive-relative file on this drive" "C:/Work/a.aln" (funcall rel "c:a.aln" "C:\\Work"))
+      (check-eq "drive-relative file on another drive" "" (funcall rel "D:a.aln" "C:\\Work"))
+      (check-eq "drive-relative file in a share" "" (funcall rel "C:a.aln" "\\\\server\\share\\w"))
+      (check-eq "absolute file" "D:/a.aln" (funcall rel "D:\\w\\..\\a.aln" "C:\\Work"))
+      (check-eq "file in a share" "//server/share/w/a.aln" (funcall rel "a.aln" "\\\\server\\share\\w"))
+      (check-eq "rooted file in a share" "//server/share/a.aln" (funcall rel "/a.aln" "\\\\server\\share\\w"))
+      (check-eq "file on a server" "" (funcall rel "\\\\server" "C:\\Work"))
+      (check-eq "stream on a drive" "" (funcall rel "C:\\w\\a.aln:stream" "C:\\Work"))
+      (check-eq "stream in a share" "" (funcall rel "\\\\server\\share\\a.aln:stream" "C:\\Work"))
+      (check-eq "relative stream" "" (funcall rel "ab:stream" "C:\\Work"))
+      (check-eq "relative stream in a share" "" (funcall rel "ab:stream" "\\\\server\\share\\w"))
+      (check-eq "stream on the current drive" "" (funcall rel "\\x\\a.aln:s:$DATA" "C:\\Work"))
+      (check-eq "drive-relative stream" "" (funcall rel "c:a.aln:stream" "C:\\Work"))
+      (check-eq "file with a trailing dot" "" (funcall rel "a.aln." "C:\\Work"))
+      (check-eq "file with a trailing space" "" (funcall rel "D:\\w\\a.aln " "C:\\Work"))
+      (check-eq "parent with a trailing space" "" (funcall rel ".. \\a.aln" "C:\\Work"))
+      (check-eq "three dots" "" (funcall rel "...\\a.aln" "C:\\Work"))
+      (check-eq "drive after a drive" "" (funcall rel "C:/C:/a.aln" "C:\\Work"))
+      (check-eq "verbatim file" "C:/w/a.aln" (funcall rel "\\\\?\\C:\\w\\a.aln" "C:\\Work")))))
+
+;; The directories above p, up to and including the last one: "p < parent < ... <".
+(def- ancestors ((p str) (n i64)) -> str
+  (cond ((equal p "") "") ((fx= n 0) "endless") (t (cat p " < " (ancestors (lu/windows-parent p) (fx- n 1))))))
+
+;; A walk to the parents ends at the drive or share, never at `C:`, `.`, `//server` or `/`.
+(def- test-windows-parents () -> bool
+  (and
+    (check-eq "parents on a drive" "C:/a b/bin/x.exe < C:/a b/bin < C:/a b < C:/ < " (ancestors "C:/a b/bin/x.exe" 9))
+    (check-eq "parents with backslashes" "D:\\a\\b\\ < D:/a < D:/ < " (ancestors "D:\\a\\b\\" 9))
+    (check-eq "parents in a share" "//server/share/bin/x < //server/share/bin < //server/share < " (ancestors "//server/share/bin/x" 9))
+    (check-eq "parent of a share" "" (lu/windows-parent "//server/share/"))
+    (check-eq "parent of a server" "" (lu/windows-parent "//server"))
+    (check-eq "parent of a bare drive" "" (lu/windows-parent "C:"))
+    (check-eq "parent of a rooted path" "" (lu/windows-parent "/a/b"))
+    (check-eq "parent of a relative path" "" (lu/windows-parent "a/b"))))
+
+;; One file has one key, whatever the case of its drive, server and share. Names behind them keep their case.
+(def- test-windows-keys () -> bool
+  (let ((same (lambda ((uri str) (p str)) -> bool (check-eq (cat "key of " uri) (lu/path-key p t) (lu/uri-key uri t)))))
+    (and
+      (funcall same "file:///c%3A/w/lib/helper.aln" "C:\\w\\lib\\helper.aln")
+      (funcall same "file:///C:/w/h%65lper.aln" "c:/w/helper.aln")
+      (funcall same "file://SERVER/Share/w/a.aln" "\\\\server\\share\\w\\a.aln")
+      (funcall same "file://wsl%24/ubuntu/a.aln" "//WSL$/Ubuntu/a.aln")
+      (check-eq "key of a drive" "file:///c:/w/Lib/A.aln" (lu/path-key "C:\\w\\Lib\\A.aln" t))
+      (check-eq "key of a server" "file://server/" (lu/path-key "//SERVER" t))
+      (check-eq "key of another scheme" "untitled:C" (lu/uri-key "untitled:C" t))
+      (check-eq "POSIX path key" "file:///C%3A/A" (lu/path-key "/C:/A" nil))
+      (check-eq "POSIX URI key" "file:///C:/A" (lu/uri-key "file:///C:/A" nil)))))
+
+;; Roots and library directories of a Windows and a POSIX client: "root|libDir".
+(def- init-dirs ((windows bool) (params str)) -> str
+  (let ((srv (lsp/out-srv (lsp/session-run (lsp/server-with-windows (lsp/server-new) windows) (req 1 "initialize" params)))))
+    (cat (lsp/server-root srv) "|" (lsp/server-lib-opt srv))))
+
+;; A Windows session names imported modules by the same URIs as the client: definitions point at `//server/share` and drive
+;; files, an open document replaces its module's saved text, and references and symbols count such a file once.
+(def- test-windows-session () -> bool
+  (let* ((opts "{\"rootPath\":\"C:\\\\Work Tree\",\"initializationOptions\":{\"libDir\":\"\\\\\\\\server\\\\share\\\\lib\"}}")
+         (mod-src "(module helper (export go)\n  ;; Saved text.\n  (def go ((x i64)) -> i64 x))\n")
+         (live-src "(module helper (export go)\n  ;; Unsaved text.\n  (def go ((x i64)) -> i64 x))\n")
+         (use-src "(import helper :as h)\n(def f () -> i64 (h/go 1))\n")
+         (session (lambda ((dir-uri str) (dir str)) -> bool
+                    (let* ((u (cat dir-uri "/a.aln"))
+                           (s0 (lsp/out-srv (lsp/session-run (lsp/server-with-windows (lsp/server-new) t) (cat (init "{}") (open-doc u use-src)))))
+                           (s1 (lsp/server-add-module (lsp/server-with-dir s0 dir) "helper" (cat dir "/helper.aln") mod-src))
+                           ;; The client escapes a letter that the server does not, so only the decoded paths agree.
+                           (s2 (lsp/out-srv (lsp/session-run s1 (open-doc (cat dir-uri "/h%65lper.aln") live-src))))
+                           (refs (cat "{\"textDocument\":{\"uri\":" (lsp/json-quote u) "},\"position\":{\"line\":1,\"character\":20},\"context\":{\"includeDeclaration\":true}}")))
+                      (and
+                        (check-has (cat "definition in " dir) (ask s1 (req 2 "textDocument/definition" (tdp u 1 20))) (cat "\"uri\":\"" dir-uri "/helper.aln\""))
+                        (check-has (cat "saved module in " dir) (ask s1 (req 3 "textDocument/hover" (tdp u 1 20))) "Saved text.")
+                        (check-has (cat "open module in " dir) (ask s2 (req 4 "textDocument/hover" (tdp u 1 20))) "Unsaved text.")
+                        ;; The export, the definition and the use.
+                        (check-int (cat "references in " dir) 3 (resp-arr-len (ask s2 (req 5 "textDocument/references" refs))))
+                        (check-int (cat "symbols in " dir) 1 (resp-arr-len (ask s2 (req 6 "workspace/symbol" "{\"query\":\"go\"}")))))))))
+    (and
+      (check-eq "Windows rootPath and libDir" "C:/Work Tree|//server/share/lib" (init-dirs t opts))
+      (check-eq "POSIX refuses Windows directories" "|" (init-dirs nil opts))
+      (check-eq "Windows refuses POSIX directories" "|" (init-dirs t "{\"rootPath\":\"/w\",\"initializationOptions\":{\"libDir\":\"/w/lib\"}}"))
+      (check-eq "POSIX rootPath and libDir" "/w|/w/lib" (init-dirs nil "{\"rootPath\":\"/w\",\"initializationOptions\":{\"libDir\":\"/w/lib\"}}"))
+      (check-eq "Windows workspace folder" "//server/share|" (init-dirs t "{\"workspaceFolders\":[{\"uri\":\"file://server/share\"}]}"))
+      (check-eq "Windows workspace folder on a server without a share" "|" (init-dirs t "{\"workspaceFolders\":[{\"uri\":\"file://server/\"}]}"))
+      (check-eq "Windows rootUri on a server without a share" "|" (init-dirs t "{\"rootUri\":\"file://server/\"}"))
+      (check-eq "Windows rootUri with an empty host and no share" "|" (init-dirs t "{\"rootUri\":\"file:////server\"}"))
+      (check-eq "rootPath after a refused rootUri" "C:/w|" (init-dirs t "{\"rootUri\":\"file://server/\",\"rootPath\":\"C:\\\\w\"}"))
+      (check-eq "workspace folder after a refused rootUri" "//server/share|"
+        (init-dirs t "{\"rootUri\":\"file://server/\",\"workspaceFolders\":[{\"uri\":\"file://server/share\"}]}"))
+      (check-eq "Windows rootUri on a drive" "c:/w|" (init-dirs t "{\"rootUri\":\"file:///c%3A/w/\"}"))
+      (check-eq "POSIX rootUri" "/w|" (init-dirs nil "{\"rootUri\":\"file:///w/\"}"))
+      (funcall session "file://server/share/w" "//server/share/w")
+      (funcall session "file:///C:/w" "C:/w"))))
+
+;; Client and server spell one drive or server in another case: the client writes `client` for the directory that libDir
+;; and the module search call `dir`. An unsaved buffer still replaces the module's saved text, and two spellings of one
+;; module file count once.
+(def- key-session ((client str) (cdir str) (dir str)) -> bool
+  (let* ((use-src "(import helper :as h)\n(def f () -> i64 (h/go 1))\n")
+         (src (lambda ((doc str)) -> str (cat "(module helper (export go)\n  ;; " doc "\n  (def go ((x i64)) -> i64 x))\n")))
+         (u (cat client "/a.aln"))
+         (add (lambda ((srv lsp/Server) (d str) (file str)) -> lsp/Server (lsp/server-add-module (lsp/server-with-dir srv d) "helper" file (funcall src "Saved text."))))
+         (s0 (lsp/out-srv (lsp/session-run (lsp/server-with-windows (lsp/server-new) t) (cat (init "{}") (open-doc u use-src)))))
+         (s1 (funcall add s0 cdir (cat dir "/lib/helper.aln")))
+         (s2 (lsp/out-srv (lsp/session-run s1 (open-doc (cat client "/lib/helper.aln") (funcall src "Unsaved text.")))))
+         (s3 (funcall add s1 dir (cat cdir "/lib/helper.aln")))
+         (refs (lambda ((decl str)) -> str (req 5 "textDocument/references"
+                 (cat "{\"textDocument\":{\"uri\":" (lsp/json-quote u) "},\"position\":{\"line\":1,\"character\":20},\"context\":{\"includeDeclaration\":" decl "}}"))))
+         (syms (req 6 "workspace/symbol" "{\"query\":\"go\"}")))
+    (and
+      (check-has (cat "unsaved module of " client) (ask s2 (req 4 "textDocument/hover" (tdp u 1 20))) "Unsaved text.")
+      (check-has (cat "definition in the open module of " client) (ask s2 (req 4 "textDocument/definition" (tdp u 1 20))) (cat "\"uri\":" (lsp/json-quote (cat client "/lib/helper.aln"))))
+      ;; The export, the definition and the use.
+      (check-int (cat "references with an open module of " client) 3 (resp-arr-len (ask s2 (funcall refs "true"))))
+      (check-int (cat "references without the declaration of " client) 2 (resp-arr-len (ask s2 (funcall refs "false"))))
+      (check-int (cat "symbols with an open module of " client) 1 (resp-arr-len (ask s2 syms)))
+      (check-int (cat "references in two spellings of " client) 3 (resp-arr-len (ask s3 (funcall refs "true"))))
+      (check-int (cat "uses in two spellings of " client) 2 (resp-arr-len (ask s3 (funcall refs "false"))))
+      (check-int (cat "symbols in two spellings of " client) 1 (resp-arr-len (ask s3 syms))))))
+
+;; Letter case of a drive or server never splits a file in two.
+(def- test-windows-spellings () -> bool
+  (and (key-session "file:///c%3A/w" "c:/w" "C:/w")
+       (key-session "file:///C:/w" "C:/w" "c:/w")
+       (key-session "file://SERVER/Share/w" "//SERVER/Share/w" "//server/share/w")))
+
 (def main () -> str
   (if (and (test-json) (test-framing) (test-positions) (test-uris) (test-reader) (test-index) (test-protocol) (test-features)
            (test-diagnostics) (test-formatting) (test-api-docs) (test-review) (test-audit-r33) (test-audit-r39) (test-audit-r39-scope)
@@ -1367,6 +1617,8 @@
            (test-o1-stack-and-wrap-guards) (test-linear-struct-and-ws-syms) (test-linear-rope-and-framer)
            (test-hostile-pos-framer-and-doccap) (test-shared-module-uri-rebind) (test-unaliased-qualified-and-only)
            (completion-many-exports 4000) (test-export-visibility) (test-data-derived)
+           (test-windows-uris) (test-posix-uris) (test-windows-paths) (test-windows-parents) (test-windows-keys) (test-windows-session)
+           (test-windows-spellings)
            (check-eq "check argv"
                      "alien --json --lib-dir /l --strict-types --caps none --file /f.aln --emit-air --out /dev/null"
                      (string-join (lsp/check-argv "alien" "/l" "/f.aln" t "none") " ")))

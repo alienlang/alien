@@ -10,7 +10,6 @@
 (module devtools.lsp
   (import result :as r)
   (import json_scan :as scan)
-  (import path :as path)
   (import devtools.lsp_util)
   (import devtools.lsp_docs)
   (import devtools.lsp_sx)
@@ -26,7 +25,7 @@
           Index index-defs index-names index-imps index-exports index-mod index-toks index-err index-err-at
           index-agree index-nforms index-source index-lookup
           BDoc bdoc-name bdoc-sig bdoc-cap bdoc-desc bdoc-kind core-bdocs parse-api-docs
-          Server server-new server-state server-enc server-root server-lib server-lib-opt server-strict server-caps server-doc-text
+          Server server-new server-with-windows server-state server-enc server-root server-lib server-lib-opt server-strict server-caps server-doc-text
           server-doc-count server-with-lib server-with-api-docs server-add-module server-missing-module server-with-dir
           Cmd CCheck CFmt CLoad CExit Out out-srv out-msgs out-cmds
           server-handle server-check-done server-format-done request-id error-response
@@ -100,7 +99,7 @@
   ;; open documents and loaded modules, modules known missing, builtin docs, workspace root, libDir option,
   ;; resolved library dir, check options (strict types, caps list, check on change), folder of the served document.
   (struct Server (st i64) (enc i64) (docs (map str Doc)) (mods (map str Lmod)) (missing (map str bool))
-    (bdocs (map str BDoc)) (root str) (lib-opt str) (lib str) (strict bool) (caps str) (on-change bool) (dir str))
+    (bdocs (map str BDoc)) (root str) (lib-opt str) (lib str) (strict bool) (caps str) (on-change bool) (dir str) (windows bool))
 
   ;; Command for the imperative shell: run a compiler check, run alien-fmt for a pending formatting request, load an
   ;; imported module (relative path, importing document directory) or exit with a status.
@@ -634,10 +633,9 @@
   (def uri-to-path ((uri str)) -> (r/Result str str)
     (uri-to-path-u uri))
 
-  ;; file:// URI of an absolute path (a relative path is treated as rooted).
+  ;; File URI of an absolute path (relative paths are treated as rooted).
   (def path-to-uri ((p str)) -> str
-    (let ((ap (if (starts-with p "/") p (cat "/" p))))
-      (cat "file://" (cat-rev (pct-enc-loop ap 0 (len ap) 0 nil)))))
+    (path-to-uri-u p nil))
 
   ;; Relative file of a module name ("json" -> "json.aln"), or nil for a name the compiler would refuse.
   (def module-rel-path ((name str)) -> (? str)
@@ -965,7 +963,7 @@
 
   ;; Fresh server: uninitialized, UTF-16 positions, embedded docs, compiler checks on change.
   (def server-new () -> Server
-    (make-server 0 16 (map) (map) (map) (bdocs-put (map) (core-bdocs)) "" "" "" nil "" t "*"))
+    (make-server 0 16 (map) (map) (map) (bdocs-put (map) (core-bdocs)) "" "" "" nil "" t "*" nil))
 
   ;; Lifecycle state: 0 before initialize, 1 running, 2 after shutdown.
   (def server-state ((srv Server)) -> i64
@@ -992,7 +990,7 @@
   ;; Server with an imported module indexed from its file text (path is absolute) in O(1).
   (def server-add-module ((srv Server) (m str) (p str) (text str)) -> Server
     (let ((ls (line-starts text)) (k (mod-key srv (server-dir srv) m)))
-      (server-with-missing (server-with-mods srv (put (server-mods srv) k (make-lmod m (path-to-uri p) text ls (index-text-ls text ls))))
+      (server-with-missing (server-with-mods srv (put (server-mods srv) k (make-lmod m (path-to-uri-u p (server-windows srv)) text ls (index-text-ls text ls))))
                            (del (server-missing srv) k))))
 
   ;; Server remembering that a module could not be found (no further load commands for it).
@@ -1008,22 +1006,22 @@
     (let ((m (index-mod (doc-idx d)))) (if (fx> (len m) 0) m (doc-uri d))))
 
   (def- doc-lmod ((m str) (d Doc)) -> Lmod (make-lmod m (doc-uri d) (doc-text d) (doc-ls d) (doc-idx d)))
-  ;; First open document, as a view of module m, that declares m (uri "") or is the file `uri`. An editor may escape more
-  ;; characters than path-to-uri does, so its decoded path counts too.
-  (def- open-module ((srv Server) (m str) (uri str) (uris (list str))) -> (r/Option Lmod)
+  ;; First open document, as a view of module m, that declares m (key "") or is the file with that uri-key. An editor may
+  ;; escape other characters than path-to-uri does, or write a drive or server in another case, so its decoded path counts.
+  (def- open-module ((srv Server) (m str) (key str) (uris (list str))) -> (r/Option Lmod)
     (if (null uris) (r/None)
       (match (doc-get srv (car uris))
         ((r/Some d)
-         (if (if (equal uri "") (equal (index-mod (doc-idx d)) m) (or (equal (doc-uri d) uri) (equal (path-to-uri (doc-path d)) uri)))
-           (r/Some (doc-lmod m d)) (open-module srv m uri (cdr uris))))
-        (_ (open-module srv m uri (cdr uris))))))
+         (if (if (equal key "") (equal (index-mod (doc-idx d)) m) (or (equal (doc-uri d) key) (equal (path-key (doc-path d) (server-windows srv)) key)))
+           (r/Some (doc-lmod m d)) (open-module srv m key (cdr uris))))
+        (_ (open-module srv m key (cdr uris))))))
 
   ;; Module m as the served document sees it: the file that its folder and the library decide, with the text of that file's
   ;; open document. Before the file is known, an open document that declares m.
   (def- find-module ((srv Server) (m str)) -> (r/Option Lmod)
     (let* ((dk (mod-key srv (server-dir srv) m)) (mods (server-mods srv)) (k (if (has mods dk) dk (mod-key srv "*" m))) (ds (map-keys (server-docs srv))))
       (cond ((and (has mods k) (or (equal k dk) (not (has (server-missing srv) dk))))
-             (let ((x (get mods k))) (match (open-module srv m (lmod-uri x) ds) ((r/Some o) (r/Some o)) (_ (r/Some x)))))
+             (let ((x (get mods k))) (match (open-module srv m (uri-key (lmod-uri x) (server-windows srv)) ds) ((r/Some o) (r/Some o)) (_ (r/Some x)))))
             ((has (server-missing srv) dk) (r/None)) (t (open-module srv m "" ds)))))
 
   ;; Document view of a loaded module (for reference scans). Its imports resolve from dir, the folder it was loaded for.
@@ -1177,9 +1175,9 @@
                  (res res)))))))))
 
   ;; Identity of a resolution for reference matching.
-  (def- res-key ((x Res)) -> str
+  (def- res-key ((srv Server) (x Res)) -> str
     (match x
-      ((RDef d owner uri _ _) (cat "def:" uri "#" owner "#" (def-name d)))
+      ((RDef d owner uri _ _) (cat "def:" (uri-key uri (server-windows srv)) "#" owner "#" (def-name d)))
       ((RLocal lb nm) (cat "local:" (str (lb-s lb)) ":" nm))
       ((RBuiltin b) (cat "builtin:" (bdoc-name b)))
       ((RModule m _) (cat "module:" m))
@@ -1299,10 +1297,10 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Builds an indexed document.
-  (def- new-doc ((uri str) (ver i64) (text str)) -> Doc
+  (def- new-doc ((srv Server) (uri str) (ver i64) (text str)) -> Doc
     (let* ((ls (line-starts text))
            (idx (index-text-ls text ls)))
-      (make-doc uri (match (uri-to-path uri) ((r/Ok p) p) (_ "")) ver text ls idx (syntax-diags text idx) nil)))
+      (make-doc uri (match (decode-file-uri uri (server-windows srv)) ((r/Ok p) p) (_ "")) ver text ls idx (syntax-diags text idx) nil)))
 
   ;; Load commands for a document's imports that are neither loaded, known missing nor already queued.
   (def- load-cmds ((srv Server) (d Doc) (imps (list Imp)) (seen (map str bool)) (acc (list Cmd))) -> (list Cmd)
@@ -1369,16 +1367,18 @@
       ((match (car xs) ((JStr x) (equal x s)) (_ nil)) t)
       (t (json-member-p (cdr xs) s))))
 
+  ;; Directory that a file URI names, or "" (also for a Windows server without a share).
+  (def- uri-dir ((uri str) (windows bool)) -> str
+    (match (decode-file-uri uri windows) ((r/Ok p) (abs-path-u p windows)) (_ "")))
+
   ;; Workspace root path of initialize params (rootUri, rootPath, then the first workspace folder), or "".
-  (def- init-root ((p Json)) -> str
-    (let ((ru (jget-str p "rootUri" ""))
-          (rp (jget-str p "rootPath" ""))
-          (wf (match (jget p "workspaceFolders") ((r/Some (JArr xs)) (if (null xs) "" (jget-str (car xs) "uri" ""))) (_ ""))))
-      (match (uri-to-path ru)
-        ((r/Ok x) x)
-        (_ (if (safe-abs-dir-p rp)
-             (path/normalize-lexical rp)
-             (match (uri-to-path wf) ((r/Ok x) x) (_ "")))))))
+  (def- init-root ((p Json) (windows bool)) -> str
+    (let ((ru (uri-dir (jget-str p "rootUri" "") windows))
+          (rp (abs-path-u (jget-str p "rootPath" "") windows)))
+      (cond
+        ((not (equal ru "")) ru)
+        ((not (equal rp "")) rp)
+        (t (match (jget p "workspaceFolders") ((r/Some (JArr xs)) (if (null xs) "" (uri-dir (jget-str (car xs) "uri" "") windows))) (_ ""))))))
 
   ;; InitializeResult with the server capabilities.
   (def- init-result ((enc i64)) -> Json
@@ -1400,11 +1400,11 @@
   (def- on-initialize ((srv Server) (id Json) (p Json)) -> Step
     (let* ((enc (choose-enc (jmember (jmember (jmember p "capabilities") "general") "positionEncodings")))
            (opts (jmember p "initializationOptions"))
-           (lib-opt (jget-str opts "libDir" ""))
-           (srv2 (make-server 1 enc (server-docs srv) (server-mods srv) (server-missing srv) (server-bdocs srv) (init-root p)
-                              (if (safe-abs-dir-p lib-opt) lib-opt "")
+           (lib-opt (abs-path-u (jget-str opts "libDir" "") (server-windows srv)))
+           (srv2 (make-server 1 enc (server-docs srv) (server-mods srv) (server-missing srv) (server-bdocs srv) (init-root p (server-windows srv))
+                              lib-opt
                               (server-lib srv) (jget-bool opts "strictTypes" nil) (safe-caps (jget-str opts "caps" ""))
-                              (jget-bool opts "checkOnChange" t) (server-dir srv))))
+                              (jget-bool opts "checkOnChange" t) (server-dir srv) (server-windows srv))))
       (st-resp srv2 id (init-result enc))))
 
   ;; textDocument/didOpen.
@@ -1412,7 +1412,7 @@
     (let* ((td (jmember p "textDocument"))
            (uri (jget-str td "uri" "")))
       (match (jget td "text")
-        ((r/Some (JStr text)) (if (fx= (len uri) 0) (st-none srv) (doc-updated srv (new-doc uri (jget-int td "version" 0) text) t)))
+        ((r/Some (JStr text)) (if (fx= (len uri) 0) (st-none srv) (doc-updated srv (new-doc srv uri (jget-int td "version" 0) text) t)))
         (_ (st-none srv)))))
 
   ;; Byte offset of an LSP Position object in text.
@@ -1474,7 +1474,7 @@
          (let* ((xs (match (jget p "contentChanges") ((r/Some (JArr xs)) xs) (_ nil)))
                 (ver (jget-int td "version" (fx+ (doc-ver d) 1)))
                 (text (apply-changes (server-enc srv) (doc-text d) xs))
-                (next (if (equal text (doc-text d)) (doc-with-ext (doc-with-ver d ver) nil) (new-doc uri ver text))))
+                (next (if (equal text (doc-text d)) (doc-with-ext (doc-with-ver d ver) nil) (new-doc srv uri ver text))))
            (doc-updated srv next (server-on-change srv))))
         (_ (st-none srv)))))
 
@@ -1571,7 +1571,7 @@
              (cs (tok-cands toks name lo (if (fx< hi 0) (len (doc-text d)) hi) (tok-bs toks lo 0 (len toks)) nil)))
         (refs-all srv (cdr docs) key name lo hi
           (if (null cs) acc
-            (refs-keep srv d key name (res-key (resolve srv d name -1)) cs (span-poss (doc-text d) (doc-ls d) cs tok-s tok-e (server-enc srv))
+            (refs-keep srv d key name (res-key srv (resolve srv d name -1)) cs (span-poss (doc-text d) (doc-ls d) cs tok-s tok-e (server-enc srv))
               (if (qual-name-p name) nil (forms-binders (index-forms idx) (patctx-fn (make-patctx (index-names idx) (server-for srv d) (index-imps idx))) name cs tok-s)) (map) acc))))))
 
   ;; Tokens from index i starting within [lo, hi] spelled name or alias/name (no bare "/name"), in order; monomorphic.
@@ -1592,21 +1592,21 @@
       acc
       (let* ((tk (car cs)) (tx (tok-text tk))
              (km (if (and (not (null bs)) (equal tx name))
-                   (cons (if (lb-found (car bs)) (res-key (RLocal (car bs) name)) gk) memo)
+                   (cons (if (lb-found (car bs)) (res-key srv (RLocal (car bs) name)) gk) memo)
                    (match (r/map-get-opt memo tx)
                      ((r/Some v) (cons v memo))
-                     (_ (let ((v (res-key (resolve srv d tx (tok-s tk))))) (cons v (put memo tx v))))))))
+                     (_ (let ((v (res-key srv (resolve srv d tx (tok-s tk))))) (cons v (put memo tx v))))))))
         (refs-keep srv d key name gk (cdr cs) (cdr ps) (if (null bs) nil (cdr bs)) (cdr km)
           (if (equal (car km) key) (cons (json-obj "uri" (JStr (doc-uri d)) "range" (json-obj "start" (pos-json (car (car ps))) "end" (pos-json (cdr (car ps))))) acc) acc)))))
 
-  ;; Files of the open documents, as a set of URIs.
-  (def- open-uris ((docs (list Doc)) (acc (map str bool))) -> (map str bool)
-    (if (null docs) acc (open-uris (cdr docs) (put (put acc (path-to-uri (doc-path (car docs))) t) (doc-uri (car docs)) t))))
+  ;; Files of the open documents, as a set of path-keys and URIs.
+  (def- open-uris ((srv Server) (docs (list Doc)) (acc (map str bool))) -> (map str bool)
+    (if (null docs) acc (open-uris srv (cdr docs) (put (put acc (path-key (doc-path (car docs)) (server-windows srv)) t) (doc-uri (car docs)) t))))
 
   ;; Documents searched for references or workspace symbols: open docs plus non-open loaded modules in O(D + M).
   (def- search-docs ((srv Server)) -> (list Doc)
     (let ((ds (doc-list srv (map-keys (server-docs srv)) nil)))
-      (append ds (mod-docs srv (map-keys (server-mods srv)) (open-uris ds (map)) nil))))
+      (append ds (mod-docs srv (map-keys (server-mods srv)) (open-uris srv ds (map)) nil))))
 
   ;; Open documents in URI order.
   (def- doc-list ((srv Server) (ks (list str)) (acc (list Doc))) -> (list Doc)
@@ -1618,18 +1618,21 @@
   (def- mod-docs ((srv Server) (ks (list str)) (open (map str bool)) (acc (list Doc))) -> (list Doc)
     (if (null ks)
       (reverse acc)
-      (mod-docs srv (cdr ks) (match (r/map-get-opt (server-mods srv) (car ks)) ((r/Some m) (put open (lmod-uri m) t)) (_ open))
-        (match (r/map-get-opt (server-mods srv) (car ks))
-          ((r/Some m) (if (has open (lmod-uri m)) acc (cons (lmod-doc m (sub (car ks) 0 (string-find (car ks) "\n" 0))) acc)))
-          (_ acc)))))
+      (match (r/map-get-opt (server-mods srv) (car ks))
+        ((r/Some m)
+         (let ((key (uri-key (lmod-uri m) (server-windows srv))))
+           (if (has open key) (mod-docs srv (cdr ks) open acc)
+             (mod-docs srv (cdr ks) (put open key t) (cons (lmod-doc m (sub (car ks) 0 (string-find (car ks) "\n" 0))) acc)))))
+        (_ (mod-docs srv (cdr ks) open acc)))))
 
-  ;; Removes the location equal to decl (by URI and encoded start position) from locs.
-  (def- drop-decl ((locs (list Json)) (uri str) (start-js str) (acc (list Json))) -> (list Json)
+  ;; Removes the location equal to decl (by the uri-key of its file and encoded start position) from locs.
+  (def- drop-decl ((srv Server) (locs (list Json)) (key str) (start-js str) (acc (list Json))) -> (list Json)
     (cond
       ((null locs) (reverse acc))
-      ((and (equal (jget-str (car locs) "uri" "") uri) (equal (json-encode (jmember (jmember (car locs) "range") "start")) start-js))
-       (drop-decl (cdr locs) uri start-js acc))
-      (t (drop-decl (cdr locs) uri start-js (cons (car locs) acc)))))
+      ((and (equal (json-encode (jmember (jmember (car locs) "range") "start")) start-js)
+            (equal (uri-key (jget-str (car locs) "uri" "") (server-windows srv)) key))
+       (drop-decl srv (cdr locs) key start-js acc))
+      (t (drop-decl srv (cdr locs) key start-js (cons (car locs) acc)))))
 
   ;; textDocument/references.
   (def- on-references ((srv Server) (id Json) (p Json)) -> Step
@@ -1641,18 +1644,18 @@
            (match (res-at srv d (cdr dp))
              ((r/Some tr)
               (let* ((x (cdr tr))
-                     (key (res-key x))
+                     (key (res-key srv x))
                      (incl (jget-bool (jmember p "context") "includeDeclaration" t))
                      (ds (match x ((RDef _ _ _ _ _) (doc-list srv (map-keys (server-docs srv)) nil)) ((RBuiltin _) (doc-list srv (map-keys (server-docs srv)) nil)) (_ nil)))
                      (locs (match x
                              ((RLocal lb nm) (reverse (refs-all srv (list d) key nm (lb-ss lb) (lb-se lb) nil)))
-                             ((RDef df _ _ _ _) (reverse (refs-all srv (append ds (mod-docs srv (map-keys (server-mods srv)) (open-uris ds (map)) nil)) key (def-name df) 0 -1 nil)))
+                             ((RDef df _ _ _ _) (reverse (refs-all srv (append ds (mod-docs srv (map-keys (server-mods srv)) (open-uris srv ds (map)) nil)) key (def-name df) 0 -1 nil)))
                              ((RBuiltin b) (reverse (refs-all srv ds key (bdoc-name b) 0 -1 nil)))
                              (_ nil)))
                      (decl (res-location srv d x)))
                 (st-resp srv id (JArr (if (or incl (match decl ((JNull) t) (_ nil)))
                                         locs
-                                        (drop-decl locs (jget-str decl "uri" "") (json-encode (jmember (jmember decl "range") "start")) nil))))))
+                                        (drop-decl srv locs (uri-key (jget-str decl "uri" "") (server-windows srv)) (json-encode (jmember (jmember decl "range") "start")) nil))))))
              (_ (st-resp srv id (JArr nil))))))
         (_ (st-resp srv id (JArr nil))))))
 

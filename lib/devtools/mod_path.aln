@@ -69,19 +69,33 @@
       (if (and (stringp to) (or (equal to (cat "private" p)) (equal to real))
                (fx= (kind "/proc/self") 0) (fx= (kind "/private") 16384) (fx= (kind real) 16384)) real "")))
 
-  ;; First symlink on the way to a root, checking each component before a `..` can pop it, or "".
-  (def- link-in ((segs (list str)) (stk (list str)) (abs bool)) -> str !fs-ro
+  ;; Bytes of the drive or share at the start of p (`C:` or `//server/share`) on Windows, else 0. A POSIX working
+  ;; directory starts with `/`; there `C:/a` is relative and `//a` is `/a`.
+  (def- win-root ((p str)) -> i64 !fs-ro
+    (let* ((n (len p))
+           (drive (and (fx> n 2) (fx= (at p 1) 58) (fx= (at p 2) 47)))
+           (unc (and (fx> n 2) (string-eq-at p 0 "//") (not (fx= (at p 2) 47)))))
+      (cond
+        ((or (not (or drive unc)) (string-eq-at (or (sys-getcwd) "/") 0 "/"))
+         0)
+        (drive 2)
+        (t
+         (let* ((a (bytes-find-byte p 2 47)) (b (if (fx< a 0) -1 (bytes-find-byte p (fx+ a 1) 47)))) (if (fx< b 0) n b))))))
+
+  ;; First symlink on the way to a root, checking each component before a `..` can pop it, or "". `root` is the drive or
+  ;; share before the first component, which is a name of its own only behind it.
+  (def- link-in ((root str) (segs (list str)) (stk (list str)) (abs bool)) -> str !fs-ro
     (if (null segs) ""
       (let ((s (car segs)) (up (if (null stk) "" (car stk))))
         (cond
-          ((or (equal s "") (equal s ".")) (link-in (cdr segs) stk abs))
+          ((or (equal s "") (equal s ".")) (link-in root (cdr segs) stk abs))
           ((and (equal s "..") (or abs (not (or (null stk) (equal up "..") (and (fx> (len up) 3) (equal (sub up -3 (len up)) "/.."))))))
-           (link-in (cdr segs) (if (null stk) nil (cdr stk)) abs))
+           (link-in root (cdr segs) (if (null stk) nil (cdr stk)) abs))
           (t
-           (let ((p (if (null stk) (if abs (cat "/" s) s) (cat up "/" s))))
-             (if (not (fx= (kind p) 40960)) (link-in (cdr segs) (cons p stk) abs)
+           (let ((p (if (null stk) (if abs (cat root "/" s) s) (cat up "/" s))))
+             (if (not (fx= (kind p) 40960)) (link-in root (cdr segs) (cons p stk) abs)
                (let ((os (if (and abs (null stk)) (os-link p) "")))
-                 (if (equal os "") p (link-in (cdr segs) (list os) abs))))))))))
+                 (if (equal os "") p (link-in root (cdr segs) (list os) abs))))))))))
 
   ;; Classify a module file without following links.
   (def- probe ((p str)) -> Lookup !fs-ro
@@ -94,12 +108,14 @@
 
   ;; Validate one root. Only library roots may opt in; an unknown marker version is refused.
   (def- check-root ((dir0 str) (lib bool)) -> Root !fs-ro
-    (let ((dir (sub dir0 0 (trimmed-len dir0 (len dir0)))))
+    (let* ((d (sub dir0 0 (trimmed-len dir0 (len dir0)))) (r (win-root dir0)) (w (if (fx< (len d) r) (len d) r))
+           (root (sub d 0 w))
+           (dir (if (and (fx= w 2) (equal d root)) (cat d "/") d)))
       (cond
         ((fx= (len dir) 0) (make-root (Absent "") nil))
         ((has-ctrl-p dir 0) (make-root (Refused (cat "Security error: invalid search root: " dir)) nil))
         (t
-         (let ((link (link-in (split dir 47 0 nil) nil (fx= (at dir 0) 47))))
+         (let ((link (link-in root (split (sub dir w (len dir)) 47 0 nil) nil (or (fx> w 0) (fx= (at dir 0) 47)))))
            (cond
              ((not (equal link "")) (make-root (Refused (cat "Security error: refusing symlinked module path: " link)) nil))
              ((not (fx= (kind dir) 16384)) (make-root (Absent "") nil))
