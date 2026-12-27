@@ -1,9 +1,9 @@
 ;;; tests/ml/fixtures/m13_cr8_r89_defer_cuda.aln -- Deferred multi-stream mock CUDA driver. Every stream runs its work as
 ;;; late as CUDA allows, so a missing fence is a deterministic wrong read-back. It overrides the entry points that it
-;;; exports and leaves the rest to ext/ml/mock_libcuda.c (tests/ml/fuzz/mock_cuda_base.c opens up that file's statics).
+;;; exports and leaves the rest to ext/ml/mock_libcuda.c (a generated table opens up that file's statics).
 ;;; Built by tests/ml/fuzz/build_mock_cuda.aln.
 ;;;
-;;; Blocks (all from calloc; the base handle layouts are asserted in mock_cuda_base.c):
+;;; Blocks (all from calloc; the base handle layouts are asserted in the generated table):
 ;;;   state:         +0 streams, +8 last sequence number, +16 pins, +24 zombie events
 ;;;   pin (32B):     +0 lo, +8 hi, +16 owned, +24 next
 ;;;   stream (56B):  +0 base handle (24B), +24 head op, +32 tail op, +40 next stream, +48 busy
@@ -20,19 +20,57 @@
 (extern-c c-memalign "posix_memalign" ((pp c-ptr) (align u64) (n u64)) -> i32)
 (extern-c c-gettime "clock_gettime" ((clock i32) (ts c-ptr)) -> i32)
 
-(extern-c state "mbx_state" () -> c-ptr)
-(extern-c default-stream "mbx_default_stream" () -> c-ptr)
-(extern-c log-call "mbx_log" ((name c-str)) -> void)
-(extern-c ctx-fault "mbx_ctx_fault" () -> i32)
-(extern-c capture-active "mbx_capture_active" () -> i32)
-(extern-c capturing "mbx_capturing" ((s c-ptr)) -> i32)
-(extern-c legacy-conflict "mbx_legacy_conflict" () -> i32)
-(extern-c violation "mbx_violation" ((code i32)) -> i32)
-(extern-c capture-drop "mbx_capture_drop" () -> void)
-(extern-c record-host "mbx_enqueue_host" ((s c-ptr) (fn c-ptr) (ctx c-ptr) (n u64)) -> i32)
-(extern-c record-memset "mbx_memset_async" ((d u64) (v u32) (elem u32) (n u64) (s c-ptr)) -> i32)
-(extern-c memset-exec "mbx_memset_exec" ((d u64) (v u32) (elem u32) (n u64)) -> void)
-(extern-c dispatch "mbx_dispatch" ((node c-ptr)) -> void)
+;; The base mock. build_mock_cuda.aln compiles ext/ml/mock_libcuda.c with the entry points this driver
+;; exports renamed, and exposes its static functions through mbx_test_fn. mbx_test_vals holds this driver's
+;; state words and the base mock's stream, fault and capture variables; mbx_test_consts holds the graph
+;; nodes and node function offsets from that same compilation.
+(extern-c mbx-fn "mbx_test_fn" ((i i32)) -> c-ptr)
+(extern-c mbx-vals "mbx_test_vals" () -> c-ptr)
+(extern-c mbx-consts "mbx_test_consts" () -> c-ptr)
+
+;; Data address i of mbx_test_vals (0 state, 1 default stream, 2 context fault, 3 capture, 4 capture invalid).
+(def- mbx-val ((i i64)) -> int !ffi (ffi-read-u64 (mbx-vals) (fx* i 8)))
+
+;; Offset i of mbx_test_consts.
+(def- mbx-k ((i i64)) -> i64 !ffi (ffi-read-i64 (mbx-consts) (fx* i 8)))
+
+;; This driver's state words, and the address of the base mock's default stream.
+(def- state () -> int !ffi (mbx-val 0))
+(def- default-stream () -> int !ffi (mbx-val 1))
+
+;; mock_log_call, mock_capturing, mock_legacy_conflict and mock_capture_violation.
+(def- log-call ((name str)) -> bool !ffi
+  (call-c-fn (c-fn (c-str) -> void) (mbx-fn 0) name)
+  t)
+(def- capturing ((s int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr) -> i32) (mbx-fn 1) s))
+(def- legacy-conflict () -> i64 !ffi (call-c-fn (c-fn () -> i32) (mbx-fn 2)))
+(def- violation ((code i64)) -> i64 !ffi (call-c-fn (c-fn (i32) -> i32) (mbx-fn 3) code))
+
+;; mock_enqueue_host, mock_memset_async and mock_memset_exec.
+(def- record-host ((s int) (fn int) (ctx int) (n int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr u64) -> i32) (mbx-fn 4) s fn ctx n))
+(def- record-memset ((d int) (v i64) (elem i64) (n int) (s int)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u32 u32 u64 c-ptr) -> i32) (mbx-fn 5) d v elem n s))
+(def- memset-exec ((d int) (v i64) (elem i64) (n int)) -> bool !ffi
+  (call-c-fn (c-fn (u64 u32 u32 u64) -> void) (mbx-fn 6) d v elem n)
+  t)
+
+;; The planted context fault, and whether a capture is open.
+(def- ctx-fault () -> i64 !ffi (ffi-read-i32 (mbx-val 2) 0))
+(def- capture-active () -> i64 !ffi (if (= (ffi-read-u64 (mbx-val 3) 0) 0) 0 1))
+
+;; Drops an open capture and its nodes, clearing the invalid flag with it.
+(def- capture-drop () -> bool !ffi
+  (let ((g (ffi-read-u64 (mbx-val 3) 0)))
+    (if (= g 0) nil (progn (c-free (ffi-read-u64 g (mbx-k 0))) (c-free g)))
+    (ffi-write-u64 (mbx-val 3) 0 0)
+    (ffi-write-i32 (mbx-val 4) 0 0)
+    t))
+
+;; Dispatches one graph node through the base mock's kernel emulation.
+(def- dispatch ((node int)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr) -> void) (mbx-fn 7) (ffi-read-u64 node (mbx-k 1)) node)
+  t)
 (extern-c env-is-one "mock_cu_fs_env_is_one" ((s c-ptr)) -> i32)
 (extern-c snapshot-params "mock_cu_fs_snapshot_params" ((node c-ptr) (name c-ptr) (kp c-ptr)) -> void)
 

@@ -1,5 +1,5 @@
 ;;; tests/ml/fuzz/w3_mock_cuda_ext.aln -- Pure-Alien extended mock CUDA driver symbols
-;;; for libw3cuda.so. build_mock_cuda.aln links it over mock_cuda_base.c, which opens up the base mock's statics.
+;;; for libw3cuda.so. build_mock_cuda.aln links it over the base mock and a generated table of its statics.
 
 ;; Libc helpers
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
@@ -9,9 +9,20 @@
 (extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
 (extern-c h-usable "malloc_usable_size" ((p c-ptr)) -> u64)
 
-;; Base mock (mock_cuda_base.c and the renamed entry points of ext/ml/mock_libcuda.c)
-(extern-c h-state "mbx_state" () -> c-ptr)
-(extern-c h-default-stream "mbx_default_stream" () -> c-ptr)
+;; The base mock. build_mock_cuda.aln compiles ext/ml/mock_libcuda.c with the entry points this driver
+;; exports renamed, and exposes its static functions through mbx_test_fn. mbx_test_vals holds this driver's
+;; state words and the base mock's stream, fault and capture variables; mbx_test_consts holds the graph
+;; nodes and node function offsets from that same compilation.
+(extern-c mbx-fn "mbx_test_fn" ((i i32)) -> c-ptr)
+(extern-c mbx-vals "mbx_test_vals" () -> c-ptr)
+(extern-c mbx-consts "mbx_test_consts" () -> c-ptr)
+
+;; Data address i of mbx_test_vals (0 state, 1 default stream, 2 context fault, 3 capture, 4 capture invalid).
+(def- mbx-val ((i i64)) -> int !ffi (ffi-read-u64 (mbx-vals) (fx* i 8)))
+
+;; This driver's state words, and the address of the base mock's default stream.
+(def- h-state () -> int !ffi (mbx-val 0))
+(def- h-default-stream () -> int !ffi (mbx-val 1))
 (extern-c h-env-is-one "mock_cu_fs_env_is_one" ((s c-ptr)) -> i32)
 (extern-c h-base-dev-attr "mock_base_cuDeviceGetAttribute" ((pi c-ptr) (a i32) (dev i32)) -> i32)
 (extern-c h-base-stream-create "mock_base_cuStreamCreate" ((ph c-ptr) (fl u32)) -> i32)
@@ -21,7 +32,7 @@
 (def- limit-alloc? () -> bool !ffi (not (fx= (h-env-is-one (c-getenv "ALIEN_ML_MOCK_CUDA_LIMIT_ALLOC")) 0)))
 
 ;; CUDA result codes and limits matching ext/ml/mock_libcuda.c.
-;; A CUgraph is 24 bytes and a CUgraphExec 16 (asserted in mock_cuda_base.c). State layout at h-state(): +0 dev_total (u64), +8 nstreams (i64), +16 capturing (u64), +24 streams[4096].
+;; A CUgraph is 24 bytes and a CUgraphExec 16 (asserted in the generated table). State layout at h-state(): +0 dev_total (u64), +8 nstreams (i64), +16 capturing (u64), +24 streams[4096].
 (def- k-ok () -> i64 0)
 (def- k-invalid () -> i64 1)
 (def- k-oom () -> i64 2)

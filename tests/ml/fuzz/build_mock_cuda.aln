@@ -11,6 +11,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import ml.cabi_harness :as ch)
 
 ;; Command-line options: driver source, library, C compiler and extra compiler flags.
 (defstruct Opts (driver str) (out str) (cc str) (flags (list str)))
@@ -49,6 +50,75 @@
   (let ((r (sh/exec-timeout 600 nil argv "")))
     (if (fx= (at r 0) 0) t (error (cat "build_mock_cuda: " what " failed (rc " (str (at r 0)) "):\n" (str (at r 1)) (str (at r 2)))))))
 
+;; C translation unit that opens up the base mock's static functions and variables to the driver, and pins
+;; the handle layouts the drivers use. It holds no mock behaviour of its own.
+(def- mock-table-src () -> str
+  (string-join
+    (list "#include \"mock_libcuda.c\""
+          "_Static_assert(sizeof(struct CUstream_st) == 24 && offsetof(struct CUstream_st, flags) == 0 && offsetof(struct CUstream_st, magic) == 8 &&"
+          "               offsetof(struct CUstream_st, enqueue_host) == 16 && MOCK_STREAM_MAGIC == UINT64_C(0x4d4f434b53545231), \"stream\");"
+          "_Static_assert(sizeof(struct CUevent_st) == 32 && offsetof(struct CUevent_st, flags) == 4 && offsetof(struct CUevent_st, recorded) == 8 &&"
+          "               offsetof(struct CUevent_st, ts) == 16 && offsetof(struct CUfunc_st, max_dynamic_smem) == 128 && CLOCK_MONOTONIC == 1, \"event, function\");"
+          "_Static_assert(sizeof(MockGraphNode) == 520 && offsetof(MockGraphNode, func) == 8 && offsetof(MockGraphNode, gx) == 16 &&"
+          "               offsetof(MockGraphNode, kind) == 0 && offsetof(MockGraphNode, bz) == 36 && MOCK_NODE_LAUNCH == 1 && MOCK_HOST_CTX_MAX == 160, \"graph node\");"
+          "_Static_assert(sizeof(struct CUgraph_st) == 24 && sizeof(struct CUgraphExec_st) == 16, \"graphs\");"
+          "_Static_assert(_Generic(&mock_log_call, void (*)(const char *name): 1, default: 0), \"mock_log_call signature\");"
+          "_Static_assert(_Generic(&mock_capturing, int (*)(struct CUstream_st *s): 1, default: 0), \"mock_capturing signature\");"
+          "_Static_assert(_Generic(&mock_legacy_conflict, int (*)(void): 1, default: 0), \"mock_legacy_conflict signature\");"
+          "_Static_assert(_Generic(&mock_capture_violation, int (*)(int code): 1, default: 0), \"mock_capture_violation signature\");"
+          "_Static_assert(_Generic(&mock_enqueue_host, int (*)(struct CUstream_st *s, void (*fn)(const void *), const void *ctx, unsigned long len): 1, default: 0), \"mock_enqueue_host signature\");"
+          "_Static_assert(_Generic(&mock_memset_async, int (*)(unsigned long long dst, unsigned int val, unsigned int elem, unsigned long cnt, struct CUstream_st *stream): 1, default: 0), \"mock_memset_async signature\");"
+          "_Static_assert(_Generic(&mock_memset_exec, void (*)(unsigned long long dst, unsigned int val, unsigned int elem, unsigned long cnt): 1, default: 0), \"mock_memset_exec signature\");"
+          "_Static_assert(_Generic(&mock_dispatch_kernel, void (*)(struct CUfunc_st *func, const MockGraphNode *n): 1, default: 0), \"mock_dispatch_kernel signature\");"
+          "_Static_assert(sizeof(((struct CUstream_st *)0)->flags) == 4 && sizeof(((struct CUstream_st *)0)->magic) == 8 && sizeof(((struct CUstream_st *)0)->enqueue_host) == 8 && sizeof(((struct CUevent_st *)0)->flags) == 4 && sizeof(((struct CUevent_st *)0)->recorded) == 4 && sizeof(((MockGraphNode *)0)->func) == 8 && sizeof(((MockGraphNode *)0)->gx) == 4 && sizeof(((MockGraphNode *)0)->bz) == 4 && sizeof(((struct CUgraph_st *)0)->nodes) == 8, \"field widths\");"
+          "_Static_assert(_Generic(&((struct CUstream_st *)0)->enqueue_host, int (**)(struct CUstream_st *, void (*)(const void *), const void *, unsigned long): 1, default: 0), \"enqueue_host callback\");"
+          "_Static_assert(sizeof(g_stream) == 8 && sizeof(g_mock_ctx_fault) == 4 && sizeof(g_capture) == 8 && sizeof(g_capture_invalid) == 4, \"global widths\");"
+          "_Static_assert(_Generic(&(((struct CUstream_st *)0)->flags), unsigned int *: 1, default: 0), \"struct CUstream_st.flags type\");"
+          "_Static_assert(_Generic(&(((struct CUstream_st *)0)->magic), uint64_t *: 1, default: 0), \"struct CUstream_st.magic type\");"
+          "_Static_assert(_Generic(&(((struct CUevent_st *)0)->flags), unsigned int *: 1, default: 0), \"struct CUevent_st.flags type\");"
+          "_Static_assert(_Generic(&(((struct CUevent_st *)0)->recorded), int *: 1, default: 0), \"struct CUevent_st.recorded type\");"
+          "_Static_assert(_Generic(&(((struct CUfunc_st *)0)->max_dynamic_smem), int *: 1, default: 0), \"struct CUfunc_st.max_dynamic_smem type\");"
+          "_Static_assert(_Generic(&(((MockGraphNode *)0)->kind), int *: 1, default: 0), \"MockGraphNode.kind type\");"
+          "_Static_assert(_Generic(&(((MockGraphNode *)0)->func), struct CUfunc_st * *: 1, default: 0), \"MockGraphNode.func type\");"
+          "_Static_assert(_Generic(&(((MockGraphNode *)0)->gx), unsigned int *: 1, default: 0), \"MockGraphNode.gx type\");"
+          "_Static_assert(_Generic(&(((MockGraphNode *)0)->bz), unsigned int *: 1, default: 0), \"MockGraphNode.bz type\");"
+          "_Static_assert(_Generic(&(((struct CUgraph_st *)0)->nodes), MockGraphNode * *: 1, default: 0), \"struct CUgraph_st.nodes type\");"
+          "_Static_assert(_Generic(&g_stream, struct CUstream_st **: 1, default: 0) && _Generic(&g_mock_ctx_fault, int *: 1, default: 0) && _Generic(&g_capture, struct CUgraph_st **: 1, default: 0) && _Generic(&g_capture_invalid, int *: 1, default: 0), \"global types\");"
+          "static uint64_t mbx_words[3 + 4096];"
+          "typedef void (*mbx_fn)(void);"
+          "mbx_fn mbx_test_fn(int i);"
+          "mbx_fn mbx_test_fn(int i) {"
+          "    static const mbx_fn fns[] = {"
+          "        (mbx_fn)mock_log_call, (mbx_fn)mock_capturing, (mbx_fn)mock_legacy_conflict,"
+          "        (mbx_fn)mock_capture_violation, (mbx_fn)mock_enqueue_host, (mbx_fn)mock_memset_async,"
+          "        (mbx_fn)mock_memset_exec, (mbx_fn)mock_dispatch_kernel};"
+          "    return fns[i];"
+          "}"
+          "void *const *mbx_test_vals(void);"
+          "void *const *mbx_test_vals(void) {"
+          "    static void *const vals[] = {mbx_words, &g_stream, &g_mock_ctx_fault, &g_capture, &g_capture_invalid};"
+          "    return vals;"
+          "}"
+          "const long long *mbx_test_consts(void);"
+          "const long long *mbx_test_consts(void) {"
+          "    static const long long ks[] = {(long long)offsetof(struct CUgraph_st, nodes), (long long)offsetof(MockGraphNode, func)};"
+          "    return ks;"
+          "}"
+          "")
+    "\n"))
+;; An Alien tool from the shared harness (its environment variable, then build/, then PATH).
+(def- alien-tool ((env str) (name str)) -> str (!fs-ro !exec !try)
+  (or (ch/find-tool env (cat "build/" name) name) name))
+
+;; The C compiler argv: --cc when the caller names one, else the shared harness, so an invalid CC is an error.
+(def- c-compiler ((given str)) -> (list str) (!fs-ro !exec !try)
+  (if (fx> (len given) 0)
+    (list (or (ch/resolve-exe-path given) (error (cat "build_mock_cuda: C compiler not found: " given))))
+    (match (ch/resolve-cc-cmd "MOCK_CUDA")
+      ((ch/CcErr msg) (error (cat "build_mock_cuda: " msg)))
+      ((ch/CcMissing reason) (error (cat "build_mock_cuda: " reason)))
+      ((ch/CcOk cc) cc))))
+
 ;; Builds the base mock's Alien-S leaf, the driver and the library.
 (def- build ((o Opts)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((stem (s/replace-all (sh/basename (opts-driver o)) ".aln" ""))
@@ -58,20 +128,22 @@
          (src (without-omitted text (opts-flags o) (optional)))
          (file (if (equal src text) (opts-driver o) (sh/path-join dir (cat stem "_omit.aln"))))
          (_w (if (equal src text) t (write-file file src)))
-         (defs (renames src 0 nil)))
+         (defs (renames src 0 nil))
+         (tab (sh/path-join dir "mock_cuda_table.c"))
+         (_tab (write-file tab (mock-table-src))))
     (if (null defs) (error (cat "build_mock_cuda: " (opts-driver o) " exports no cu* function")) nil)
-    (run! "mock_libcuda_fs leaf" (list "build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--alien" "build/alien"
+    (run! "mock_libcuda_fs leaf" (list (alien-tool "ALIEN_RUN" "alien-run") "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--alien" (alien-tool "ALIEN" "alien")
                                        "--out-dir" dir "--leaf" "mock_libcuda_fs"))
-    (run! "Alien driver" (list "build/alien" "--lib" "--lib-prefix" (cat stem "_") "--strict-types" "--verify-ir" "--lib-dir" "lib"
+    (run! "Alien driver" (list (alien-tool "ALIEN" "alien") "--lib" "--lib-prefix" (cat stem "_") "--strict-types" "--verify-ir" "--lib-dir" "lib"
                                "-O2" "--file" file "--out-obj" obj))
-    (run! "library" (append (list (opts-cc o) "-std=c11" "-shared" "-fPIC" "-Wall" "-Wextra" "-Werror" "-Iext/ml")
+    (run! "library" (append (c-compiler (opts-cc o)) (list "-std=c11" "-shared" "-fPIC" "-Wall" "-Wextra" "-Werror" "-Iext/ml")
                             (append (opts-flags o)
-                                    (append defs (list "tests/ml/fuzz/mock_cuda_base.c" obj (sh/path-join dir "mock_libcuda_fs.o")
+                                    (append defs (list tab obj (sh/path-join dir "mock_libcuda_fs.o")
                                                        "-o" (opts-out o) "-lm" "-lpthread")))))))
 
 ;; Parses the command line and builds; a failure raises.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((o (parse (cdr (sys-argv)) (make-opts "" "" "cc" nil))))
+  (let ((o (parse (cdr (sys-argv)) (make-opts "" "" "" nil))))
     (if (or (equal (opts-driver o) "") (equal (opts-out o) "")) (error "build_mock_cuda: --driver and --out are required") nil)
     (build o)
     0))
