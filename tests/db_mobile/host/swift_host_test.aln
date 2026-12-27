@@ -1,0 +1,179 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/host/swift_host_test.aln -- Compiles the AlienDBMobile Swift sources in Swift 6 mode, and shuts down
+;;; or releases some of several open databases. Swift functions with C names stand in for the C core, so the check needs no engine.
+;;; Needs swiftc; prints [SKIP] without it.
+
+(import sh :as sh)
+(import str :as s)
+
+;; The Swift sources of the package, relative to its source folder.
+(def- sources () -> (list str)
+  (list "AlienDB.swift" "AlienDBBridge.swift" "AlienDBCodec.swift" "AlienDBError.swift" "AlienDBExecutor.swift"))
+
+;; C functions that the stand-in core implements by hand in core-swift.
+(def- special () -> (list str) (list "adm_shell_create" "adm_shell_destroy" "adm_db_open" "adm_db_close"))
+
+;; End of the C identifier that starts at i.
+(def- ident-end ((txt str) (i i64)) -> i64
+  (let ((c (if (fx< i (len txt)) (byte txt i) 0)))
+    (if (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95)) (ident-end txt (fx+ i 1)) i)))
+
+;; Every distinct adm_* function that txt calls, added to acc.
+(def- core-calls ((txt str) (i i64) (acc (list str))) -> (list str)
+  (let ((hit (string-find txt "adm_" i)))
+    (if (fx< hit 0) acc
+      (let* ((end (ident-end txt hit)) (name (sub txt hit end)))
+        (core-calls txt end
+          (if (and (fx< end (len txt)) (fx= (byte txt end) 40) (not (member name acc))) (cons name acc) acc))))))
+
+;; A stand-in for each remaining core function: it ignores its arguments and returns ADM_OK.
+(def- plain-stubs ((names (list str)) (i i64) (acc (list str))) -> str
+  (cond ((null names) (s/join-nonempty acc "\n"))
+        ((member (car names) (special)) (plain-stubs (cdr names) i acc))
+        (t (plain-stubs (cdr names) (fx+ i 1)
+             (cons (cat "@_cdecl(\"" (car names) "\") public func ok" (str i) "() -> Int32 { 0 }") acc)))))
+
+;; The core functions with behavior. A destroy is refused with ADM_ERR_LOCKED while the shell has an open database.
+;; Otherwise it frees the shell, but reports ADM_ERR_IO while another shell is alive, as the real core does. Freed
+;; memory is kept, so that a call with a stale handle is counted and not undefined.
+(def- core-swift () -> str
+  "import Foundation
+public typealias Pointer = UnsafeMutableRawPointer
+public typealias Handle = UnsafeMutablePointer<Pointer?>
+public typealias Out = UnsafeMutablePointer<Int32>
+/* The open databases of each live shell. */
+nonisolated(unsafe) var live: [Pointer: Set<Pointer>] = [:]
+nonisolated(unsafe) var stale: Int32 = 0
+let lock = NSLock()
+func refuse() -> Int32 { stale += 1; return -1 }
+@_cdecl(\"test_live_shells\") public func testLive() -> Int32 { lock.withLock { Int32(live.count) } }
+@_cdecl(\"test_stale_calls\") public func testStale() -> Int32 { lock.withLock { stale } }
+@_cdecl(\"adm_shell_create\") public func shellCreate(_ c: UnsafeRawPointer, _ out: Handle) -> Int32 {
+  let shell = malloc(16)!
+  out.pointee = shell
+  lock.withLock { live[shell] = [] }
+  return 0
+}
+@_cdecl(\"adm_shell_destroy\") public func shellDestroy(_ s: Pointer) -> Int32 {
+  lock.withLock {
+    guard let open = live[s] else { return refuse() }
+    if !open.isEmpty { return -5 }
+    live[s] = nil
+    return live.isEmpty ? 0 : -16
+  }
+}
+@_cdecl(\"adm_db_open\") public func dbOpen(_ s: Pointer, _ n: UnsafePointer<CChar>, _ w: Int32,
+    _ out: Handle, _ writable: Out, _ degraded: Out) -> Int32 {
+  lock.withLock {
+    guard live[s] != nil else { return refuse() }
+    let db = malloc(16)!
+    live[s]!.insert(db)
+    out.pointee = db; writable.pointee = 1; degraded.pointee = 0
+    return 0
+  }
+}
+@_cdecl(\"adm_db_close\") public func dbClose(_ h: Pointer) -> Int32 {
+  lock.withLock {
+    guard let shell = live.first(where: { $0.value.contains(h) })?.key else { return refuse() }
+    live[shell]!.remove(h)
+    return 0
+  }
+}
+")
+
+;; The check. It shares the module of the SDK sources, for the internal test initializer. The pthread_create here has
+;; the types of Darwin, which the executor is written for, so the shipped file compiles on Linux too.
+(def- driver-swift () -> str
+  "import Foundation
+@_silgen_name(\"test_live_shells\") func liveShells() -> Int32
+@_silgen_name(\"test_stale_calls\") func staleCalls() -> Int32
+#if !canImport(Darwin)
+func pthread_create(_ thread: UnsafeMutablePointer<pthread_t?>, _ attributes: UnsafePointer<pthread_attr_t>?,
+    _ main: @escaping @convention(c) (UnsafeMutableRawPointer) -> UnsafeMutableRawPointer?,
+    _ context: UnsafeMutableRawPointer) -> Int32 {
+  var id = pthread_t()
+  let start = unsafeBitCast(main, to: (@convention(c) (UnsafeMutableRawPointer?) -> UnsafeMutableRawPointer?).self)
+  let rc = Glibc.pthread_create(&id, nil, start, context)
+  thread.pointee = rc == 0 ? id : nil
+  return rc
+}
+#endif
+
+func need(_ ok: Bool, _ what: String) { if !ok { print(\"[FAIL] \\(what)\"); fflush(nil); _exit(1) } }
+
+func newDb() async throws -> AlienDB {
+  let dir = URL(fileURLWithPath: \"/nonexistent\")
+  let db = try AlienDB(rootDirectory: dir, containerDirectory: dir)
+  _ = try await db.open(name: \"a\")
+  return db
+}
+
+@main struct Driver {
+  /// Each shell is destroyed once, after its database, even when that reports an error.
+  static func main() async throws {
+    let other = try await newDb()
+    var db: AlienDB? = try await newDb(), released: AlienDB? = try await newDb()
+    need(liveShells() == 3, \"databases share a shell\")
+    withExtendedLifetime(released) {}
+    released = nil
+    need(liveShells() == 2, \"releasing an open database leaves its shell alive\")
+    do {
+      try await db!.shutdown()
+      need(false, \"shutdown hides the error of the core\")
+    } catch { need(error as? AlienDBError == .io, \"shutdown throws \\(error)\") }
+    need(liveShells() == 1, \"shutdown leaves its shell alive\")
+    try await db!.shutdown()
+    try await db!.close()
+    db = nil
+    need(staleCalls() == 0, \"a freed shell or database was used again\")
+    try await other.shutdown()
+    need(liveShells() == 0 && staleCalls() == 0, \"the second database leaves its shell alive\")
+    print(\"SWIFT_HOST_OK\")
+  }
+}
+")
+
+;; Run a command with a time limit; on failure print its output and return 1.
+(def- step ((what str) (argv (list str)) (want str)) -> i64 (!io !fs-ro !exec)
+  (let ((r (sh/exec-timeout 240 nil argv "")))
+    (if (and (fx= (at r 0) 0) (s/contains (at r 1) want)) 0
+      (progn (print-err (cat "[FAIL] swift_host_test: " what " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))) 1))))
+
+;; Join the contents of files.
+(def- read-all ((paths (list str)) (acc str)) -> str !fs-ro
+  (if (null paths) acc (read-all (cdr paths) (cat acc (read-file (car paths))))))
+
+;; The files names in dir.
+(def- in-dir ((dir str) (names (list str))) -> (list str)
+  (if (null names) nil (cons (sh/path-join dir (car names)) (in-dir dir (cdr names)))))
+
+;; Build and run the driver in wd.
+(def- run ((root str) (wd str) (swiftc str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((p (lambda ((n str)) -> str (sh/path-join wd n)))
+         (core (sh/path-join root "ext/db_mobile/core"))
+         (srcs (in-dir (sh/path-join root "ext/db_mobile/ios/Sources/AlienDBMobile") (sources)))
+         (_m (write-file (p "module.modulemap")
+               (cat "module AlienDBMobileCore {\n  header \"" core "/adm_types.h\"\n  header \"" core "/adm_store.h\"\n"
+                    "  header \"" core "/adm_core.h\"\n  export *\n}\n")))
+         (_c (write-file (p "core.swift") (cat (core-swift) (plain-stubs (core-calls (read-all srcs "") 0 nil) 0 nil) "\n")))
+         (_d (write-file (p "driver.swift") (driver-swift))))
+    (cond ((fx> (step "swiftc core" (list swiftc "-parse-as-library" "-swift-version" "6" "-module-name" "StandInCore"
+                                          "-emit-object" (p "core.swift") "-o" (p "core.o")) "") 0) 1)
+          ((fx> (step "swiftc AlienDBMobile"
+                  (append (list swiftc "-parse-as-library" "-swift-version" "6" "-module-name" "AlienDBMobile" "-I" wd)
+                          (append srcs (list (p "driver.swift") (p "core.o") "-o" (p "driver")))) "") 0) 1)
+          (t (step "driver" (list (p "driver")) "SWIFT_HOST_OK")))))
+
+;; The checkout that holds this script, from any working directory.
+(def- checkout () -> str (!fs-ro !exec)
+  (let ((script (sh/getenv "ALIEN_SCRIPT_PATH"))) (if (null script) "." (sh/path-join (sh/dirname script) "../../.."))))
+
+;; Entry point. Prints 0 when every check holds.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((swiftc (sh/which "swiftc")) (root (sh/realpath (checkout))))
+    (cond ((null root) (progn (print-err "[FAIL] swift_host_test: no checkout above this script") (print 1) 1))
+          ((null swiftc) (progn (print "[SKIP] swift_host_test: swiftc not found") (print 0) 0))
+          (t (let ((bad (sh/with-temp-dir "dbm-swift-host" (lambda ((wd str)) (run root wd swiftc)))))
+               (if (fx= bad 0) (print "[PASS] swift_host_test: shells and databases end once, in order") 0)
+               (print bad)
+               bad)))))

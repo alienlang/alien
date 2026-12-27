@@ -38,6 +38,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   shrinks the first case of each group. A fixed seed set runs in `make test-mt` when Wine is installed. Two known
   differences stay out of that set: stock `spawn` does not work on Windows yet, and an uncaught error in a Windows actor
   program prints no backtrace.
+- **The mobile database SDKs build and shut down again.** `AlienDB.kt` called a function that does not exist, so no
+  Android app could compile it. On iOS, shutting down one of two open databases and releasing it freed its native
+  shell twice and crashed. Two new suites compile the SDK files with `kotlinc` and `swiftc`; they skip without them.
 - The pre-commit and pre-push hooks now [check the OS flash D2 pins](../tools/scripts/pre_push/check-os-d2.aln), so an edit to a
   pinned file can't land without a regenerated manifest, outer pin and normative design hash. The manifest's rows must match the
   runner's import closure, and pull requests are judged as merged. Capability enforcement also keeps the no-OpenAI Tier 3 review

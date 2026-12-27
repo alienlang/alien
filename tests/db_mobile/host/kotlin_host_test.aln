@@ -1,0 +1,60 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/host/kotlin_host_test.aln -- Compiles the shipped ext/db_mobile/android/.../AlienDB.kt with -Werror.
+;;; Needs kotlinc (whose lib folder has the coroutines jar) and java; prints [SKIP] without them.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Print a labelled failure and return 1, or 0 when ok holds.
+(def- need ((ok bool) (what str)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "[FAIL] kotlin_host_test: " what)) 1)))
+
+;; The SDK source, relative to the checkout.
+(def- sdk-file () -> str "ext/db_mobile/android/src/main/kotlin/com/alien/dbmobile/AlienDB.kt")
+
+;; The one Android class that the SDK file uses.
+(def- context-stub () -> str "package android.content\nopen class Context(val dataDir: java.io.File)\n")
+
+;; Run a command with a time limit; on failure print its output and return 1.
+(def- step ((what str) (argv (list str)) (want str)) -> i64 (!io !fs-ro !exec)
+  (let ((r (sh/exec-timeout 240 nil argv "")))
+    (need (and (fx= (at r 0) 0) (s/contains (at r 1) want)) (cat what " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2)))))
+
+;; Compile the shipped file in wd.
+(def- run ((root str) (wd str) (kotlinc str) (jar str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((ctx (sh/path-join wd "Context.kt")) (_c (write-file ctx (context-stub))))
+    (step "kotlinc -Werror AlienDB.kt"
+          (list kotlinc "-Werror" "-cp" jar "-d" (sh/path-join wd "sdk.jar") ctx (sh/path-join root (sdk-file))) "")))
+
+;; The coroutines jar: $KOTLINX_COROUTINES_JAR, else the one beside the compiler. With JAVACMD=echo the kotlinc
+;; launcher prints its java command, whose -cp names the jars of its lib folder. "" when neither is a file.
+(def- coroutines-jar ((kotlinc str)) -> str (!fs-ro !exec)
+  (let* ((out (at (sh/exec-env (list (cons "JAVACMD" "echo")) (list kotlinc "-version") "") 1))
+         (i (s/index-of out " -cp ")) (j (s/index-of out "kotlin-preloader.jar"))
+         (near (if (and (fx>= i 0) (fx> j i)) (cat (sub out (fx+ i 5) j) "kotlinx-coroutines-core-jvm.jar") ""))
+         (named (or (sh/getenv "KOTLINX_COROUTINES_JAR") "")) (jar (if (equal named "") near named)))
+    (if (sh/file-p jar) jar "")))
+
+;; $JAVA_HOME/bin/java first, so a pinned JDK stays pinned, then PATH.
+(def- find-java () -> (? str) (!fs-ro !exec)
+  (let* ((jh (sh/getenv "JAVA_HOME")) (cand (if (null jh) "" (cat jh "/bin/java"))))
+    (if (and (not (equal cand "")) (sh/exec-p cand)) cand (sh/which "java"))))
+
+;; The checkout that holds this script, from any working directory.
+(def- checkout () -> str (!fs-ro !exec)
+  (let ((script (sh/getenv "ALIEN_SCRIPT_PATH"))) (if (null script) "." (sh/path-join (sh/dirname script) "../../.."))))
+
+;; Print why the whole suite is skipped.
+(def- skip ((why str)) -> i64 !io
+  (progn (print (cat "[SKIP] kotlin_host_test: " why " not found")) (print 0) 0))
+
+;; Entry point. Prints 0 when every check holds.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((kotlinc (sh/which "kotlinc")) (java (find-java)) (jar (if (null kotlinc) "" (coroutines-jar kotlinc))))
+    (cond ((null kotlinc) (skip "kotlinc"))
+          ((null java) (skip "java"))
+          ((equal jar "") (skip "kotlinx-coroutines-core-jvm.jar"))
+          (t (let ((bad (sh/with-temp-dir "dbm-kotlin-host" (lambda ((wd str)) (run (checkout) wd kotlinc jar)))))
+               (if (fx= bad 0) (print "[PASS] kotlin_host_test: AlienDB.kt compiles") 0)
+               (print bad)
+               bad)))))
