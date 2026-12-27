@@ -17,259 +17,142 @@
 #include <AudioToolbox/AudioToolbox.h>
 #include <signal.h>
 #include <stdalign.h>
-#include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
 #include <sys/ucontext.h>
 
-#include "adsp_abi.h"
-#include "adsp_fp_a64.h"
 #include "apple/adsp_coreaudio.h"
-#include "native/adsp_gate.h"
+#include "adsp_fp_a64.h"
+#include "bridges/a64_smoke_native.h"
 
-ADSP_DECLARE_KERNEL(adsp_w1_gain_mix);
 ADSP_DECLARE_KERNEL(adsp_w1_biquad8);
 ADSP_DECLARE_KERNEL(adsp_w2_svf16);
 ADSP_DECLARE_KERNEL(adsp_w3_synth64);
 ADSP_DECLARE_KERNEL(adsp_w6_comp_lim);
 
-/* Typed Alien-S smoke logic (a64_smoke_s.aln; generated header). */
-#include "a64_smoke_s.h"
 _Static_assert(ADSP_OK == 0 && ADSP_ERR_ARG == -2, "a64_smoke_s.aln plan return codes");
+_Static_assert(sizeof(smokecall) == 64, "a64_smoke_s.aln plan entry");
+A64_PIN(smokecall, kind, kernel, 0); A64_PIN(smokecall, arg, want, 16);
+A64_PIN(smokecall, msg, dump0, 32); A64_PIN(smokecall, dump1, pad, 48);
 
 static int g_fails = 0;
 
-#define CHECK(cond, msg)                                                                  \
-  do {                                                                                    \
-    if (!(cond)) {                                                                        \
-      fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg));                   \
-      g_fails++;                                                                          \
-    }                                                                                     \
+#define CHECK(cond, msg)                                                    \
+  do {                                                                      \
+    if (!(cond)) {                                                          \
+      fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg));     \
+      g_fails++;                                                            \
+    }                                                                       \
   } while (0)
 
-#if defined(__aarch64__)
-/* AAPCS64 callee-saved register (`x19..x28`, `d8..d15`) and `sp` sentinel verifier. */
-static __attribute__((noinline)) int32_t call_a64_checked(
-    const void *fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, int *saved_ok) {
-  static const uint64_t SENTS[18] = {
-    0xA11E001900001919ull, 0xA11E002000002020ull, 0xA11E002100002121ull, 0xA11E002200002222ull,
-    0xA11E002300002323ull, 0xA11E002400002424ull, 0xA11E002500002525ull, 0xA11E002600002626ull,
-    0xA11E002700002727ull, 0xA11E002800002828ull,
-    0xD008000800080008ull, 0xD009000900090009ull, 0xD00A000A000A000Aull, 0xD00B000B000B000Bull,
-    0xD00C000C000C000Cull, 0xD00D000D000D000Dull, 0xD00E000E000E000Eull, 0xD00F000F000F000Full
-  };
-  uint64_t ret = 0, diff = 0;
-  register uint64_t r_fn __asm__("x9") = (uint64_t)(uintptr_t)fn;
-  register uint64_t r_st __asm__("x10") = (uint64_t)(uintptr_t)SENTS;
-  register uint64_t r_a0 __asm__("x0") = a0;
-  register uint64_t r_a1 __asm__("x1") = a1;
-  register uint64_t r_a2 __asm__("x2") = a2;
-  register uint64_t r_a3 __asm__("x3") = a3;
-  __asm__ volatile(
-    "sub sp, sp, #176\n"
-    "stp x19, x20, [sp, #0]\n"   "stp x21, x22, [sp, #16]\n"
-    "stp x23, x24, [sp, #32]\n"  "stp x25, x26, [sp, #48]\n"
-    "stp x27, x28, [sp, #64]\n"  "stp d8, d9, [sp, #80]\n"
-    "stp d10, d11, [sp, #96]\n"  "stp d12, d13, [sp, #112]\n"
-    "stp d14, d15, [sp, #128]\n" "str x10, [sp, #144]\n"
-    "mov x11, sp\n"              "str x11, [sp, #152]\n"
-    "str x18, [sp, #160]\n"
-    "ldp x19, x20, [x10, #0]\n"  "ldp x21, x22, [x10, #16]\n"
-    "ldp x23, x24, [x10, #32]\n" "ldp x25, x26, [x10, #48]\n"
-    "ldp x27, x28, [x10, #64]\n" "ldp d8, d9, [x10, #80]\n"
-    "ldp d10, d11, [x10, #96]\n" "ldp d12, d13, [x10, #112]\n"
-    "ldp d14, d15, [x10, #128]\n"
-    "blr x9\n"
-    "mov x11, sp\n" "ldr x12, [sp, #152]\n" "eor x13, x11, x12\n"
-    "ldr x12, [sp, #160]\n" "eor x14, x12, x18\n" "orr x13, x13, x14\n"
-    "ldr x10, [sp, #144]\n"
-    "ldp x14, x15, [x10, #0]\n"  "eor x14, x14, x19\n" "eor x15, x15, x20\n" "orr x13, x13, x14\n" "orr x13, x13, x15\n"
-    "ldp x14, x15, [x10, #16]\n" "eor x14, x14, x21\n" "eor x15, x15, x22\n" "orr x13, x13, x14\n" "orr x13, x13, x15\n"
-    "ldp x14, x15, [x10, #32]\n" "eor x14, x14, x23\n" "eor x15, x15, x24\n" "orr x13, x13, x14\n" "orr x13, x13, x15\n"
-    "ldp x14, x15, [x10, #48]\n" "eor x14, x14, x25\n" "eor x15, x15, x26\n" "orr x13, x13, x14\n" "orr x13, x13, x15\n"
-    "ldp x14, x15, [x10, #64]\n" "eor x14, x14, x27\n" "eor x15, x15, x28\n" "orr x13, x13, x14\n" "orr x13, x13, x15\n"
-    "fmov x14, d8\n"  "ldr x15, [x10, #80]\n"  "eor x14, x14, x15\n" "orr x13, x13, x14\n"
-    "fmov x14, d9\n"  "ldr x15, [x10, #88]\n"  "eor x14, x14, x15\n" "orr x13, x13, x14\n"
-    "fmov x14, d10\n" "ldr x15, [x10, #96]\n"  "eor x14, x14, x15\n" "orr x13, x13, x14\n"
-    "fmov x14, d11\n" "ldr x15, [x10, #104]\n" "eor x14, x14, x15\n" "orr x13, x13, x14\n"
-    "fmov x14, d12\n" "ldr x15, [x10, #112]\n" "eor x14, x14, x15\n" "orr x13, x13, x14\n"
-    "fmov x14, d13\n" "ldr x15, [x10, #120]\n" "eor x14, x14, x15\n" "orr x13, x13, x14\n"
-    "fmov x14, d14\n" "ldr x15, [x10, #128]\n" "eor x14, x14, x15\n" "orr x13, x13, x14\n"
-    "fmov x14, d15\n" "ldr x15, [x10, #136]\n" "eor x14, x14, x15\n" "orr x13, x13, x14\n"
-    "ldp x19, x20, [sp, #0]\n"   "ldp x21, x22, [sp, #16]\n"
-    "ldp x23, x24, [sp, #32]\n"  "ldp x25, x26, [sp, #48]\n"
-    "ldp x27, x28, [sp, #64]\n"  "ldp d8, d9, [sp, #80]\n"
-    "ldp d10, d11, [sp, #96]\n"  "ldp d12, d13, [sp, #112]\n"
-    "ldp d14, d15, [sp, #128]\n" "add sp, sp, #176\n"
-    "mov %[out_ret], x0\n"       "mov %[out_diff], x13\n"
-    : [out_ret] "=r"(ret), [out_diff] "=r"(diff),
-      "+r"(r_a0), "+r"(r_a1), "+r"(r_a2), "+r"(r_a3), "+r"(r_fn), "+r"(r_st)
-    :
-    : "x4", "x5", "x6", "x7", "x8", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x30",
-      "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v16", "v17", "v18", "v19", "v20", "v21",
-      "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "cc", "memory");
-  *saved_ok = (diff == 0ull) ? 1 : 0;
-  return (int32_t)ret;
-}
+/* A byte view of an array for a leaf's (base, length) slice parameter. */
+#define BYTES(a) (uint8_t *)(a), (int64_t)sizeof(a)
 
-#if defined(__aarch64__) && TARGET_OS_OSX
-/* ---- Section 7.4 macOS frame-pointer backtrace inside an executing direct NEON leaf kernel ---- */
-static uintptr_t g_bt_kern_lo = 0;
-static uintptr_t g_bt_kern_hi = 0;
-static uintptr_t g_bt_caller_fp = 0;
-static volatile uint32_t g_bt_body_hits = 0;
-static volatile uint32_t g_bt_chain_ok = 0;
-static volatile uint32_t g_bt_chain_bad = 0;
+#if A64_SMOKE_NATIVE && TARGET_OS_OSX
+/* ---- Section 7.4 macOS frame-pointer backtrace inside an executing direct NEON leaf kernel ----
+ * The leaves own this state and every decision about it; the handler only unpacks the signal context.
+ * The state is volatile because the handler updates it behind this code's back, even under LTO. */
+static volatile smokebt g_bt;
+#define BT_WORDS(a, b) \
+  _Static_assert(offsetof(smokebt, a) % 8 == 0 && offsetof(smokebt, b) % 8 == 0 && \
+                 sizeof(g_bt.a) == 8 && sizeof(g_bt.b) == 8, "smokebt." #a "/" #b)
+_Static_assert(sizeof(smokebt) == 48 && sizeof(smokebt) % 8 == 0 && _Alignof(smokebt) == 8, "smokebt words");
+BT_WORDS(lo, hi); BT_WORDS(caller, hits); BT_WORDS(ok, bad);
+#define BT_BYTES (uint8_t *)&g_bt, (int64_t)sizeof(g_bt)
 
 static void sigprof_fp_handler(int sig, siginfo_t *si, void *uctx) {
   (void)sig; (void)si;
-  if (!uctx) return;
-  ucontext_t *uc = (ucontext_t *)uctx;
-  if (!uc->uc_mcontext) return;
-  uintptr_t pc = (uintptr_t)uc->uc_mcontext->__ss.__pc;
-  uintptr_t fp = (uintptr_t)uc->uc_mcontext->__ss.__fp;
-  uintptr_t caller_fp = g_bt_caller_fp;
-  /* The leaf checks the body interior and frame-pointer bounds (integer-only, handler-safe);
-   * only a class-2 sample may read the 2-word frame record here. */
-  int64_t cls = adsp_s_smoke_bt_classify((int64_t)pc, (int64_t)fp, (int64_t)g_bt_kern_lo, (int64_t)g_bt_kern_hi,
-                                         (int64_t)caller_fp);
-  if (cls != 0) {
-    g_bt_body_hits++;
-    if (cls == 2) {
-      const uintptr_t *rec = (const uintptr_t *)fp;
-      if (adsp_s_smoke_bt_verdict((int64_t)rec[0], (int64_t)caller_fp, (int64_t)rec[1])) g_bt_chain_ok++;
-      else g_bt_chain_bad++;
-    } else {
-      g_bt_chain_bad++;
-    }
-  }
+  const ucontext_t *uc = (const ucontext_t *)uctx;
+  if (!uc || !uc->uc_mcontext) return;
+  const uint64_t fp = uc->uc_mcontext->__ss.__fp;
+  adsp_s_smoke_bt_sample(BT_BYTES, (int64_t)uc->uc_mcontext->__ss.__pc, (int64_t)fp,
+                         (const uint8_t *)(uintptr_t)fp, 16);
 }
 
 static __attribute__((noinline)) int32_t fp_bt_trampoline(void *slab, float *const *outs, uint32_t reps) {
-  g_bt_caller_fp = (uintptr_t)__builtin_frame_address(0);
+  g_bt.caller = (int64_t)(intptr_t)__builtin_frame_address(0);
   int32_t rc = ADSP_OK;
-  for (uint32_t i = 0; i < reps; i++) {
-    rc = adsp_w3_synth64_process(slab, NULL, outs, 128u);
-    if (rc != ADSP_OK) return rc;
-  }
+  for (uint32_t i = 0; i < reps && rc == ADSP_OK; i++) rc = adsp_w3_synth64_process(slab, NULL, outs, 128u);
   return rc;
 }
 
 static void test_macos_fp_backtrace(void *w3_slab, uint32_t w3_proc_size) {
-  if (w3_proc_size < 256u) {
+  if (adsp_s_smoke_bt_arm(BT_BYTES, (int64_t)(intptr_t)&adsp_w3_synth64_process, w3_proc_size) != 1) {
     fprintf(stderr, "[WARN] skipping FP backtrace: --w3-size not provided\n");
     return;
   }
   alignas(64) float o0[128], o1[128];
   float *outs[2] = { o0, o1 };
-  g_bt_kern_lo = (uintptr_t)(const void *)&adsp_w3_synth64_process;
-  g_bt_kern_hi = g_bt_kern_lo + (uintptr_t)w3_proc_size;
-  g_bt_body_hits = 0u;
-  g_bt_chain_ok = 0u;
-  g_bt_chain_bad = 0u;
-
-  struct sigaction sa, old_sa;
-  memset(&sa, 0, sizeof(sa));
-  sa.sa_sigaction = sigprof_fp_handler;
-  sa.sa_flags = SA_SIGINFO;
+  struct sigaction sa = { .sa_sigaction = sigprof_fp_handler, .sa_flags = SA_SIGINFO }, old_sa;
+  const struct itimerval itv = { { 0, 100 }, { 0, 100 } }, off = { { 0, 0 }, { 0, 0 } };
   CHECK(sigaction(SIGPROF, &sa, &old_sa) == 0, "install SIGPROF handler");
-
-  struct itimerval itv, zero;
-  memset(&zero, 0, sizeof(zero));
-  itv.it_interval.tv_sec = 0; itv.it_interval.tv_usec = 100;
-  itv.it_value.tv_sec = 0;    itv.it_value.tv_usec = 100;
   CHECK(setitimer(ITIMER_PROF, &itv, NULL) == 0, "arm ITIMER_PROF");
-
-  /* Loop until we collect >= 10 body hits (typically < 15 ms on Apple Silicon). */
-  for (int tries = 0; tries < 200 && g_bt_body_hits < 10u; tries++) {
+  /* Usually enough body hits after < 15 ms on Apple Silicon. */
+  for (int tries = 0; adsp_s_smoke_bt_more(BT_BYTES, tries); tries++)
     CHECK(fp_bt_trampoline(w3_slab, outs, 64u) == ADSP_OK, "fp_bt_trampoline process");
-  }
-
-  setitimer(ITIMER_PROF, &zero, NULL);
+  setitimer(ITIMER_PROF, &off, NULL);
   sigaction(SIGPROF, &old_sa, NULL);
-  printf("[INFO] macOS FP backtrace inside direct NEON adsp_w3_synth64_process: hits=%u ok=%u bad=%u\n",
-         g_bt_body_hits, g_bt_chain_ok, g_bt_chain_bad);
-  CHECK(g_bt_body_hits >= 5u && g_bt_chain_ok == g_bt_body_hits && g_bt_chain_bad == 0u,
+  printf("[INFO] macOS FP backtrace inside direct NEON adsp_w3_synth64_process: hits=%d ok=%d bad=%d\n",
+         (int)g_bt.hits, (int)g_bt.ok, (int)g_bt.bad);
+  CHECK(adsp_s_smoke_bt_ok(BT_BYTES) == 1,
         "section 7.4 macOS frame-pointer backtrace chain unbroken inside direct NEON leaf kernel");
 }
 #endif
-#endif
 
-/* One certification kernel's C ABI entry points; tags, inputs, and call order live in a64_smoke_s.aln. */
-struct cert_kernel {
-  uint32_t (*slab_bytes)(void);
-  uint32_t (*slab_align)(void);
-  int32_t (*init)(void *, uint32_t);
-  int32_t (*process)(void *, const float *const *, float *const *, uint32_t);
-};
-
-/* Call `fn` through the AAPCS64 callee-saved checker on Apple Silicon, else directly. */
-static int32_t cert_call(const struct cert_kernel *k, int is_init, void *s, const float *const *in, float *const *out,
-                         uint32_t n, int *ok) {
-#if defined(__aarch64__)
-  return is_init ? call_a64_checked((const void *)k->init, (uint64_t)(uintptr_t)s, n, 0, 0, ok)
-                 : call_a64_checked((const void *)k->process, (uint64_t)(uintptr_t)s, (uint64_t)(uintptr_t)in,
-                                    (uint64_t)(uintptr_t)out, n, ok);
-#else
-  *ok = 1;
-  return is_init ? k->init(s, n) : k->process(s, in, out, n);
-#endif
-}
-
-static void test_direct_neon_parity_and_abi(uint32_t w3_proc_size) {
-  static const struct cert_kernel ks[4] = {
-    {adsp_w1_biquad8_slab_bytes, adsp_w1_biquad8_slab_align, adsp_w1_biquad8_init, adsp_w1_biquad8_process},
-    {adsp_w2_svf16_slab_bytes, adsp_w2_svf16_slab_align, adsp_w2_svf16_init, adsp_w2_svf16_process},
-    {adsp_w3_synth64_slab_bytes, adsp_w3_synth64_slab_align, adsp_w3_synth64_init, adsp_w3_synth64_process},
-    {adsp_w6_comp_lim_slab_bytes, adsp_w6_comp_lim_slab_align, adsp_w6_comp_lim_init, adsp_w6_comp_lim_process}
+/* Run the parity plan, judge every call, and dump the 28 blocks, then sample backtraces on the W3 slab. */
+static void run_smoke_plan(uint32_t w3_proc_size) {
+  static const struct adsp_kernel_vtable ks[4] = {
+    ADSP_KERNEL_VTABLE(adsp_w1_biquad8), ADSP_KERNEL_VTABLE(adsp_w2_svf16),
+    ADSP_KERNEL_VTABLE(adsp_w3_synth64), ADSP_KERNEL_VTABLE(adsp_w6_comp_lim)
   };
-  static const char *msgs[3] = {"kernel init ABI", "W1 err ABI", "direct NEON process + ABI"};
-  static float dumps[28][128];
-  static int64_t plan[21][8];
+  static const char *const msgs[3] = {"kernel init ABI", "W1 err ABI", "direct NEON process + ABI"};
+  static _Alignas(64) float dumps[28][128], inbuf[256], spare[128];
+  static smokecall plan[21];
+  static smokeregs regs[21];
+  static int64_t rcs[21];
   static char line[1160];
-  int ok = 0, mls[4] = { 0, 0, 0, 0 };
-  alignas(64) float inbuf[256], o0[128], o1[128];
-  CHECK(adsp_s_smoke_fill((uint8_t *)inbuf, (int64_t)sizeof(inbuf)) == 0, "smoke signal");
-  int64_t nplan = adsp_s_smoke_plan((uint8_t *)plan, (int64_t)sizeof(plan));
+  const float *const ins[2] = {inbuf, inbuf + 128};
+  void *slabs[4];
+  int mls[4] = {0, 0, 0, 0}, have = 1;
+  CHECK(adsp_s_smoke_fill(BYTES(inbuf)) == 0 && adsp_s_smoke_regs_arm(BYTES(regs)) == 0, "smoke signal");
+  int64_t nplan = adsp_s_smoke_plan(BYTES(plan));
   CHECK(nplan == 21, "smoke parity plan");
-  const float *ins[2] = { inbuf, inbuf + 128 };
-  float *outs[2] = { o0, o1 };
-  void *slabs[4] = { NULL, NULL, NULL, NULL };
-  for (int ki = 0; ki < 4; ki++) slabs[ki] = adsp_slab_alloc(ks[ki].slab_bytes(), ks[ki].slab_align(), &mls[ki]);
-  int have = slabs[0] && slabs[1] && slabs[2] && slabs[3];
-  CHECK(have, "slab allocations");
-  /* The hostile FPCR (RTZ|FZ|DN) / FPSR (IOC|IXC) window spans only checked kernel calls and in-memory block
-   * captures (no allocation, leaf call, or stdio on the success path); plan entries are documented
-   * in a64_smoke_s.aln, and blocks print after FP state is restored. */
-#if defined(__aarch64__)
-  uint64_t orig_fpcr = adsp_a64_read_fpcr(), orig_fpsr = adsp_a64_read_fpsr();
-  adsp_a64_write_fpcr((orig_fpcr & ~(3ull << 22)) | (3ull << 22) | (1ull << 24) | (1ull << 25));
-  adsp_a64_write_fpsr(orig_fpsr | (1ull << 0) | (1ull << 4));
-  uint64_t armed_fpcr = adsp_a64_read_fpcr(), armed_fpsr = adsp_a64_read_fpsr();
-#endif
-  for (int64_t e = 0; e < nplan && have; e++) {
-    const int64_t *en = plan[e];
-    const struct cert_kernel *k = &ks[en[1]];
-    int32_t rc = cert_call(k, en[0] == 0, slabs[en[1]], en[0] == 1 ? ins : NULL, (en[0] == 1 || en[0] == 2) ? outs : NULL,
-                           (uint32_t)en[2], &ok);
-    CHECK(rc == en[3] && ok, msgs[en[4]]);
-    if (en[5] >= 0) memcpy(dumps[en[5]], o0, sizeof(o0));
-    if (en[6] >= 0) memcpy(dumps[en[6]], o1, sizeof(o1));
+  for (int ki = 0; ki < 4; ki++) {
+    slabs[ki] = adsp_slab_alloc(ks[ki].slab_bytes(), ks[ki].slab_align(), &mls[ki]);
+    have = have && slabs[ki];
   }
-#if defined(__aarch64__)
-  CHECK(adsp_a64_read_fpcr() == armed_fpcr && adsp_a64_read_fpsr() == armed_fpsr,
-        "hostile FPCR/FPSR preserved across Apple Silicon NEON calls");
-  adsp_a64_write_fpcr(orig_fpcr);
-  adsp_a64_write_fpsr(orig_fpsr);
+  CHECK(have, "slab allocations");
+  /* The hostile FPCR/FPSR window spans only captured kernel calls, which write straight into their
+   * dump slots: no allocation, leaf call, or stdio. */
+#if A64_SMOKE_NATIVE
+  const uint64_t fpcr = adsp_a64_read_fpcr(), fpsr = adsp_a64_read_fpsr();
+  const uint64_t hot_fpcr = (uint64_t)adsp_s_smoke_hostile_fpcr((int64_t)fpcr);
+  const uint64_t hot_fpsr = (uint64_t)adsp_s_smoke_hostile_fpsr((int64_t)fpsr);
+  adsp_a64_write_fpcr(hot_fpcr);
+  adsp_a64_write_fpsr(hot_fpsr);
+  const uint64_t armed_fpcr = adsp_a64_read_fpcr(), armed_fpsr = adsp_a64_read_fpsr();
 #endif
+  for (int64_t e = 0; have && e < nplan; e++) {
+    const smokecall *en = &plan[e];
+    float *const outs[2] = {en->dump0 < 0 ? spare : dumps[en->dump0], en->dump1 < 0 ? spare : dumps[en->dump1]};
+    rcs[e] = cert_call(&ks[en->kernel], en->kind, slabs[en->kernel], en->kind == 1 ? ins : NULL,
+                       en->kind == 1 || en->kind == 2 ? outs : NULL, (uint32_t)en->arg, &regs[e]);
+  }
+#if A64_SMOKE_NATIVE
+  const uint64_t end_fpcr = adsp_a64_read_fpcr(), end_fpsr = adsp_a64_read_fpsr();
+  adsp_a64_write_fpcr(fpcr);
+  adsp_a64_write_fpsr(fpsr);
+  CHECK(end_fpcr == armed_fpcr && end_fpsr == armed_fpsr, "hostile FPCR/FPSR preserved across NEON calls");
+#endif
+  for (int64_t e = 0; have && e < nplan; e++)
+    CHECK(adsp_s_smoke_verdict(BYTES(plan), BYTES(regs), e, rcs[e], A64_SMOKE_NATIVE) == 0, msgs[plan[e].msg]);
   for (int i = 0; have && i < 28; i++) {
-    int64_t ln = adsp_s_smoke_dump((const uint8_t *)dumps, (int64_t)sizeof(dumps), i, (uint8_t *)line, (int64_t)sizeof(line));
+    int64_t ln = adsp_s_smoke_dump(BYTES(dumps), i, BYTES(line));
     CHECK(ln == 1159, "smoke dump line");
     if (ln > 0) fwrite(line, 1u, (size_t)ln, stdout);
   }
-#if defined(__aarch64__) && TARGET_OS_OSX
+#if A64_SMOKE_NATIVE && TARGET_OS_OSX
   if (have) test_macos_fp_backtrace(slabs[2], w3_proc_size);
 #else
   (void)w3_proc_size;
@@ -292,20 +175,17 @@ static void test_apple_coreaudio_host_smoke(void) {
     CHECK(rc == 0 && mgr.active_ctx != NULL && mgr.active_unit != NULL, "CoreAudio GenericOutput start_or_restart");
     if (rc == 0) {
       AudioUnit au = (AudioUnit)mgr.active_unit;
-      alignas(64) float c0[128], c1[128];
-      memset(c0, 0, sizeof(c0)); memset(c1, 0, sizeof(c1));
-      alignas(AudioBufferList) uint8_t abl_mem[sizeof(AudioBufferList) + sizeof(AudioBuffer)];
-      AudioBufferList *abl = (AudioBufferList *)abl_mem;
-      abl->mNumberBuffers = 2u;
-      abl->mBuffers[0].mNumberChannels = 1u; abl->mBuffers[0].mDataByteSize = sizeof(c0); abl->mBuffers[0].mData = c0;
-      abl->mBuffers[1].mNumberChannels = 1u; abl->mBuffers[1].mDataByteSize = sizeof(c1); abl->mBuffers[1].mData = c1;
+      alignas(64) float c0[128] = { 0 }, c1[128] = { 0 };
+      /* The SDK list ends in a one-element array; the second channel follows it in memory. */
+      struct { AudioBufferList list; AudioBuffer right; } abl = {
+        { 2u, { { 1u, sizeof(c0), c0 } } }, { 1u, sizeof(c1), c1 }
+      };
+      _Static_assert(sizeof(abl) == offsetof(AudioBufferList, mBuffers) + 2u * sizeof(AudioBuffer),
+                     "stereo list layout");
       AudioUnitRenderActionFlags flags = 0;
-      AudioTimeStamp ts;
-      memset(&ts, 0, sizeof(ts));
-      ts.mFlags = kAudioTimeStampSampleTimeValid;
-      ts.mSampleTime = 0.0;
-      OSStatus st = AudioUnitRender(au, &flags, &ts, 0, 128u, abl);
-      float energy = adsp_s_smoke_energy2((const uint8_t *)c0, (int64_t)sizeof(c0), (const uint8_t *)c1, (int64_t)sizeof(c1), 128);
+      const AudioTimeStamp ts = { .mSampleTime = 0.0, .mFlags = kAudioTimeStampSampleTimeValid };
+      OSStatus st = AudioUnitRender(au, &flags, &ts, 0, 128u, &abl.list);
+      float energy = adsp_s_smoke_energy2(BYTES(c0), BYTES(c1), 128);
       printf("[INFO] CoreAudio GenericOutput AudioUnitRender: status=%d energy=%.4f calls=%llu\n",
              (int)st, (double)energy, (unsigned long long)mgr.stats.callbacks_admitted);
       CHECK(st == noErr && energy > 0.01f && mgr.stats.callbacks_admitted == 1u,
@@ -334,7 +214,7 @@ static void test_apple_coreaudio_host_smoke(void) {
   struct adsp_ca_buffer_list bl = { 2u, bs };
   uint32_t fl = ADSP_CA_ACTION_OUTPUT_IS_SILENCE;
   CHECK(adsp_ca_render_callback(ctx, &fl, NULL, 128u, NULL, &bl) == ADSP_CA_OK, "iOS/Sim CA callback");
-  float energy = adsp_s_smoke_energy2((const uint8_t *)c0, (int64_t)sizeof(c0), (const uint8_t *)c1, (int64_t)sizeof(c1), 128);
+  float energy = adsp_s_smoke_energy2(BYTES(c0), BYTES(c1), 128);
   CHECK(energy > 0.01f && (fl & ADSP_CA_ACTION_OUTPUT_IS_SILENCE) == 0u, "iOS/Sim nonzero NEON render");
   adsp_ca_ctx_destroy(ctx);
   adsp_slab_free(slab, vt.slab_bytes(), ml);
@@ -343,18 +223,17 @@ static void test_apple_coreaudio_host_smoke(void) {
 
 int main(int argc, char **argv) {
   uint32_t w3_size = 0u;
-  for (int i = 1; i < argc; i++) {
-    int64_t v = (adsp_s_smoke_w3_flag((const uint8_t *)argv[i], (int64_t)strlen(argv[i])) && i + 1 < argc)
-                    ? adsp_s_smoke_parse_u32((const uint8_t *)argv[i + 1], (int64_t)strlen(argv[i + 1]))
-                    : -1;
-    if (v >= 0) {
-      w3_size = (uint32_t)v; ++i;
-    } else {
+  for (int i = 1; i < argc; i += 2) {
+    const char *val = i + 1 < argc ? argv[i + 1] : "";
+    int64_t v = adsp_s_smoke_w3_arg((const uint8_t *)argv[i], (int64_t)strlen(argv[i]),
+                                    (const uint8_t *)val, (int64_t)strlen(val));
+    if (v < 0) {
       fprintf(stderr, "[FAIL] a64_mac_smoke: unexpected argument '%s' (blocks are dumped to stdout)\n", argv[i]);
       return 2;
     }
+    w3_size = (uint32_t)v;
   }
-  test_direct_neon_parity_and_abi(w3_size);
+  run_smoke_plan(w3_size);
   test_apple_coreaudio_host_smoke();
   if (g_fails == 0) {
     printf("[OK] a64_mac_smoke: all Apple arm64 direct NEON & CoreAudio checks passed\n");

@@ -1,12 +1,15 @@
-;;; tests/audio_rt/a64_smoke_s.aln -- Typed Alien-S logic for the Android and Apple AArch64
+;;; tests/audio_rt/compiler/a64_smoke_s.aln -- Typed Alien-S logic for the Android and Apple AArch64
 ;;; certification smoke harnesses (tests/audio_rt/a64_android_smoke.c and a64_mac_smoke.c).
-;;; The leaves own the deterministic signal, the 512-frame parity plan, block formatting,
-;;; render-energy sums, --w3-size parsing, and the frame-pointer backtrace verdicts. The C
-;;; harnesses keep only what Typed Alien-S cannot express: kernel function-pointer tables,
-;;; the AAPCS64 callee-saved sentinel and hostile FPCR/FPSR assembly, SDK structs and calls,
-;;; slab allocation, signal handling, stdio, and main. No leaf runs inside the hostile
-;;; FPCR/FPSR window, so that window still spans only checked kernel calls and block captures.
-;;; Compiled with `--alien-s --hidden --allow-fp-simd -O2 --verify-ir` by platform_cert_test.aln.
+;;; The leaves own the deterministic signal, the 512-frame parity plan, the hostile FPCR/FPSR words,
+;;; the callee-saved sentinels and each call's verdict, block formatting, render-energy sums,
+;;; --w3-size parsing, and all frame-pointer backtrace state. C keeps only what Typed Alien-S
+;;; cannot express: kernel function-pointer tables, the instructions that load and capture
+;;; callee-saved registers and FPCR/FPSR, SDK structs and calls, slab allocation, signal
+;;; registration, stdio, and main. No leaf runs inside the hostile FPCR/FPSR window, so that
+;;; window spans only captured kernel calls.
+;;; Compiled with `--alien-s --hidden --allow-fp-simd -O2 --verify-ir --emit-struct-defs` by
+;;; platform_cert_test.aln and checked against the original C formulas by
+;;; tests/audio_rt/apple/a64_smoke_leaf_s_test.aln. The C harnesses use the generated record structs.
 
 ;; Exact binary32 bits of `(m - 7.5) * 0.1` for m in 0..15, computed in binary64 and rounded once.
 (const-table sig_bits (array u32 16)
@@ -23,17 +26,21 @@
       (set! i (+ i 1)))
     (return 0)))
 
-;; Write one 64-byte plan entry: kind, kernel, argument, expected rc, message id, dump slots, pad.
+;; One 64-byte plan entry: kind, kernel, argument, expected return code, message id, and dump slots.
+;; The C harnesses read it through the generated `smokecall` struct and pin every offset.
+(struct-layout SmokeCall (kind i64) (kernel i64) (arg i64) (want i64) (msg i64) (dump0 i64) (dump1 i64) (pad i64))
+
+;; Write plan entry `e` and return `e + 1`.
 (def- plan_put ((p (slice u8 mut)) (e i64) (kind i64) (ki i64) (n i64) (want i64) (msg i64) (d0 i64) (d1 i64)) -> i64
   (let ((o i64 (shl e 6)))
-    (put-u64! p o kind)
-    (put-u64! p (+ o 8) ki)
-    (put-u64! p (+ o 16) n)
-    (put-u64! p (+ o 24) want)
-    (put-u64! p (+ o 32) msg)
-    (put-u64! p (+ o 40) d0)
-    (put-u64! p (+ o 48) d1)
-    (put-u64! p (+ o 56) 0)
+    (field-put! SmokeCall kind p o kind)
+    (field-put! SmokeCall kernel p o ki)
+    (field-put! SmokeCall arg p o n)
+    (field-put! SmokeCall want p o want)
+    (field-put! SmokeCall msg p o msg)
+    (field-put! SmokeCall dump0 p o d0)
+    (field-put! SmokeCall dump1 p o d1)
+    (field-put! SmokeCall pad p o 0)
     (return (+ e 1))))
 
 ;; Build the 21-call parity plan and return its length, or -1 if `p` is short.
@@ -58,6 +65,59 @@
           (set! blk (+ blk 1))))
       (set! ki (+ ki 1)))
     (return e)))
+
+;; Hostile FPCR: round toward zero (RMode 0b11), flush to zero (FZ), and default NaN (DN).
+(def adsp_s_smoke_hostile_fpcr ((fpcr i64)) -> i64
+  (return (bit-or fpcr 0x3c00000)))
+
+;; Hostile sticky FPSR flags: invalid operation (IOC) and inexact (IXC).
+(def adsp_s_smoke_hostile_fpsr ((fpsr i64)) -> i64
+  (return (bit-or fpsr 17)))
+
+;; Values loaded into x19..x28 and then d8..d15 before every captured kernel call.
+(const-table saved_sentinels (array u64 18)
+  (0xA11E001900001919 0xA11E002000002020 0xA11E002100002121 0xA11E002200002222 0xA11E002300002323
+   0xA11E002400002424 0xA11E002500002525 0xA11E002600002626 0xA11E002700002727 0xA11E002800002828
+   0xD008000800080008 0xD009000900090009 0xD00A000A000A000A 0xD00B000B000B000B
+   0xD00C000C000C000C 0xD00D000D000D000D 0xD00E000E000E000E 0xD00F000F000F000F))
+
+;; Callee-saved registers in capture order, and the 320-byte record of one captured call: the
+;; sentinels to load, the survivors, then sp and x18 before and after. The capture assembly
+;; addresses the record by number, and a64_smoke_native.h pins those numbers to this layout.
+(struct-layout SmokeSaved
+  (x19 i64) (x20 i64) (x21 i64) (x22 i64) (x23 i64) (x24 i64) (x25 i64) (x26 i64) (x27 i64) (x28 i64)
+  (d8 i64) (d9 i64) (d10 i64) (d11 i64) (d12 i64) (d13 i64) (d14 i64) (d15 i64))
+(struct-layout SmokeRegs
+  (loaded SmokeSaved) (after SmokeSaved) (sp_before i64) (sp_after i64) (x18_before i64) (x18_after i64))
+
+;; Prepare one register record for each of the 21 plan calls; 0, or -1 if short. Clearing every
+;; word but the sentinels makes a native call that never captured its registers fail its verdict.
+(def adsp_s_smoke_regs_arm ((regs (slice u8 mut))) -> i64
+  (if (< (len regs) 6720) (return -1))
+  (let ((e i64 0))
+    (while (< e 21)
+      (let ((i i64 0))
+        (while (< i 40)
+          (put-u64! regs (+ (* e (sizeof SmokeRegs)) (shl i 3)) (if (< i 18) (table-ref saved_sentinels i) 0))
+          (set! i (+ i 1))))
+      (set! e (+ e 1)))
+    (return 0)))
+
+;; Judge plan call `e`: 0 pass, 1 wrong return code, 2 lost callee-saved state, -1 bad arguments.
+;; Survivors are compared with the read-only table, not with the writable words that were loaded.
+;; `native` is 0 on hosts that call the portable kernels directly and capture no registers.
+(def adsp_s_smoke_verdict ((plan (slice u8)) (regs (slice u8)) (e i64) (rc i64) (native i64)) -> i64
+  (if (or (< (len plan) 1344) (< (len regs) 6720) (< e 0) (>= e 21)) (return -1))
+  (if (!= rc (field-get SmokeCall want plan (shl e 6))) (return 1))
+  (if (= native 0) (return 0))
+  (let* ((base i64 (* e (sizeof SmokeRegs)))
+         (diff i64 (bit-or (bit-xor (field-get SmokeRegs sp_before regs base) (field-get SmokeRegs sp_after regs base))
+                           (bit-xor (field-get SmokeRegs x18_before regs base) (field-get SmokeRegs x18_after regs base))))
+         (i i64 0))
+    (while (< i 18)
+      (set! diff (bit-or diff (bit-xor (load-u64 regs (+ base (+ (offsetof SmokeRegs after) (shl i 3)))) (table-ref saved_sentinels i))))
+      (set! i (+ i 1)))
+    (return (if (= diff 0) 0 2))))
 
 ;; Write `digits` lowercase hex characters of `val` at `out[pos..)`, returning `pos + digits`.
 (def- fmt_hex ((out (slice u8 mut)) (pos i64) (val i64) (digits i64)) -> i64
@@ -128,7 +188,7 @@
 (const-bytes w3_flag_bytes "--w3-size")
 
 ;; Return 1 iff `s` is exactly "--w3-size".
-(def adsp_s_smoke_w3_flag ((s (slice u8))) -> i64
+(def- w3_flag ((s (slice u8))) -> i64
   (if (!= (len s) 9) (return 0))
   (let ((i i64 0))
     (while (< i 9)
@@ -139,7 +199,7 @@
 ;; Parse a decimal u32 the way the C check did: nonempty, digits only, at most 4294967295; -1 else.
 ;; The old code required a leading digit, full strtoul consumption, and the same ceiling, which
 ;; together reject signs, spaces, suffixes, and overflow (strtoul saturates above the ceiling).
-(def adsp_s_smoke_parse_u32 ((s (slice u8))) -> i64
+(def- parse_u32 ((s (slice u8))) -> i64
   (if (<= (len s) 0) (return -1))
   (let ((v i64 0) (i i64 0))
     (while (< i (len s))
@@ -150,16 +210,64 @@
       (set! i (+ i 1)))
     (return v)))
 
+;; Value of one `--w3-size N` argument pair, or -1 unless both words are well formed.
+(def adsp_s_smoke_w3_arg ((flag (slice u8)) (val (slice u8))) -> i64
+  (if (= (call-leaf w3_flag flag) 0) (return -1))
+  (return (call-leaf parse_u32 val)))
+
 ;; Classify one SIGPROF sample for the macOS backtrace check, on unsigned address words.
 ;; 0 ignores samples outside the kernel body interior (80 bytes clear of both ends), 1 counts a
-;; body hit whose frame pointer fails the bounds or alignment check, and 2 lets the handler read
-;; the two-word frame record. Integer-only with no slice, so the leaf is safe in a signal handler.
-(def adsp_s_smoke_bt_classify ((pc i64) (fp i64) (lo i64) (hi i64) (caller i64)) -> i64
-  (if (not (and (u>= pc (+ lo 80)) (u< (+ pc 80) hi))) (return 0))
+;; body hit whose frame pointer fails the bounds or alignment check, and 2 allows a read of the
+;; two-word frame record. Both margins are subtractions of ordered words, so neither can wrap when
+;; the sample or the body lies within 80 bytes of the top of the address space.
+(def- bt_classify ((pc i64) (fp i64) (lo i64) (hi i64) (caller i64)) -> i64
+  (if (not (and (u>= pc lo) (u>= (- pc lo) 80) (u< pc hi) (u> (- hi pc) 80))) (return 0))
   (if (and (u> caller 65536) (u>= fp (- caller 65536)) (u< fp caller) (= (bit-and fp 15) 0))
     (return 2))
   (return 1))
 
-;; Return 1 iff the frame record chains to the caller with a nonzero return address.
-(def adsp_s_smoke_bt_verdict ((prev_fp i64) (caller i64) (ret_lr i64)) -> i64
-  (return (if (and (= prev_fp caller) (!= ret_lr 0)) 1 0)))
+;; Backtrace state words, shared with the C harness, which stores CALLER and prints the counts:
+;; kernel start and end, caller frame pointer, body hits, good chains, bad chains.
+(struct-layout SmokeBt (lo i64) (hi i64) (caller i64) (hits i64) (ok i64) (bad i64))
+
+;; Reset the backtrace state for a kernel body of `size` bytes at `lo`.
+;; Returns 1 when armed, 0 when `size` is too small to have an interior, or -1 if `st` is short.
+(def adsp_s_smoke_bt_arm ((st (slice u8 mut)) (lo i64) (size i64)) -> i64
+  (if (< (len st) (sizeof SmokeBt)) (return -1))
+  (field-put! SmokeBt lo st 0 lo)
+  (field-put! SmokeBt hi st 0 (+ lo size))
+  (field-put! SmokeBt caller st 0 0)
+  (field-put! SmokeBt hits st 0 0)
+  (field-put! SmokeBt ok st 0 0)
+  (field-put! SmokeBt bad st 0 0)
+  (return (if (>= size 256) 1 0)))
+
+;; Record one SIGPROF sample; `rec` views the 16 bytes at `fp`. Returns 0 ignored, 1 bad, 2 good.
+;; `rec` may be unmapped, so it is read only after the classifier accepts `fp`. A good record
+;; chains to the caller's frame with a nonzero return address. Integer-only and lock-free, so the
+;; leaf is safe in a signal handler.
+(def adsp_s_smoke_bt_sample ((st (slice u8 mut)) (pc i64) (fp i64) (rec (slice u8))) -> i64
+  (if (or (< (len st) (sizeof SmokeBt)) (< (len rec) 16)) (return -1))
+  (let* ((caller i64 (field-get SmokeBt caller st 0))
+         (cls i64 (call-leaf bt_classify pc fp (field-get SmokeBt lo st 0) (field-get SmokeBt hi st 0) caller)))
+    (if (= cls 0) (return 0))
+    (field-put! SmokeBt hits st 0 (+ (field-get SmokeBt hits st 0) 1))
+    (if (= cls 2)
+      (if (= (load-u64 rec 0) caller)
+        (if (!= (load-u64 rec 8) 0)
+          (progn
+            (field-put! SmokeBt ok st 0 (+ (field-get SmokeBt ok st 0) 1))
+            (return 2)))))
+    (field-put! SmokeBt bad st 0 (+ (field-get SmokeBt bad st 0) 1))
+    (return 1)))
+
+;; Return 1 while the sampling loop should run again: under 200 tries and under 10 body hits.
+(def adsp_s_smoke_bt_more ((st (slice u8)) (tries i64)) -> i64
+  (if (< (len st) (sizeof SmokeBt)) (return 0))
+  (return (if (and (< tries 200) (< (field-get SmokeBt hits st 0) 10)) 1 0)))
+
+;; Return 1 iff there were at least 5 body hits and every one of them chained to the caller.
+(def adsp_s_smoke_bt_ok ((st (slice u8))) -> i64
+  (if (< (len st) (sizeof SmokeBt)) (return 0))
+  (let ((hits i64 (field-get SmokeBt hits st 0)))
+    (return (if (and (>= hits 5) (= (field-get SmokeBt ok st 0) hits) (= (field-get SmokeBt bad st 0) 0)) 1 0))))

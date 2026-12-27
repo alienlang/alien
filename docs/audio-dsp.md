@@ -423,7 +423,7 @@ Apple arm64 is the deployment target and was not timed.
 # Pure dependency-light audio_rt suites (39 suites, --strict-types --caps none -O2)
 build/alien-run --lib-dir lib tests/run_pkg_test.aln audio_rt
 
-# Full audio_rt runner (82 suites: 39 pure and 43 effectful + Lean 4 gate over 175 theorems; make verify-audio-rt adds the source faults; pass --fast to skip long parity runs)
+# Full audio_rt runner (83 suites: 39 pure and 44 effectful + Lean 4 gate over 175 theorems; make verify-audio-rt adds the source faults; pass --fast to skip long parity runs)
 make test-audio-rt
 
 # Run the AAudio duplex leaf differential suite by itself
