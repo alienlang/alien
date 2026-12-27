@@ -1278,7 +1278,7 @@ static int reloadBytes(AMUIKitViewController *vc, NSData *d, int (^load)(void)) 
   NSMutableData *patched = [NSMutableData dataWithLength:(NSUInteger)cap];
   if (!patched) return AM_ERR_OOM;
   size_t patchedLen = 0;
-  int rc = am_bc_apply_delta(baseAmbc.bytes, baseAmbc.length, amdp.bytes, amdp.length,
+  int rc = am_bc_apply_delta_unverified(baseAmbc.bytes, baseAmbc.length, amdp.bytes, amdp.length,
                              patched.mutableBytes, (size_t)cap, &patchedLen);
   if (rc != AM_OK) return rc;
   patched.length = patchedLen;

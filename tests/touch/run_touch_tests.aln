@@ -1142,11 +1142,33 @@
              (f8 (if (= f7 0) (run "Wave 3 iOS host release run" (list irel counter-fx)) 1)))
         (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 f8)))))))))))
 
+;; Count SHA-256 input bytes at the original C call sites, in this test build only.
+(def- counted-reload-src ((dir str) (path str)) -> str (!fs !fs-ro)
+  (let* ((reload (equal path "ext/touch/core/am_reload.c"))
+         (out (cat dir (if reload "/counted_am_reload.c" "/counted_am_vm.c")))
+         (include "#include \"am_runtime.h\"\n")
+         (counter (if reload
+                    (cat "size_t hash_bytes;\nsize_t am_test_hash_count(void) { return hash_bytes; }\n"
+                         "const uint8_t *am_test_active_code(const AmApp *a) { return a->code[a->code_active].bc; }\n")
+                    "extern size_t hash_bytes;\n")))
+    (write-file out
+      (s/replace-all (read-file path) include
+        (cat include counter "#define am_sha256(p,n,h) (hash_bytes += (n), am_sha256(p,n,h))\n")))
+    out))
+
+;; Substitute the counted translation units while retaining the normal link inputs.
+(def- counted-reload-link ((dir str) (paths (list str))) -> (list str) (!fs !fs-ro)
+  (if (null paths) nil
+    (let* ((path (car paths))
+           (src (if (or (equal path "ext/touch/core/am_reload.c") (equal path "ext/touch/core/am_vm.c"))
+                  (counted-reload-src dir path) path)))
+      (cons src (counted-reload-link dir (cdr paths))))))
+
 ;; Differential hot-reload fuzz gate: verifies rollback safety on failed
 ;; verification/traps, schema-change init() reset fallback, Valgrind 0 leaks
 ;; across repeated Light/Dark/schema reloads, and zero reload symbols under
 ;; -DALIEN_TOUCH_RELEASE (both unstripped am_reload.o and linked binary).
-(def- diff-reload-suite ((dir str)) -> i64 (!io !exec !fs-ro)
+(def- diff-reload-suite ((dir str)) -> i64 (!io !exec !fs !fs-ro)
   (let ((clang-opt (find-clang)))
     (if (null clang-opt)
       (progn (print "[SKIP] Differential hot-reload fuzz suite: clang not found") 0)
@@ -1154,7 +1176,8 @@
              (drf-o (cat dir "/diff_reload_fuzz.o"))
              (drr-o (cat dir "/diff_reload_rel.o"))
              (f1a (build-aln-obj "Differential hot-reload fuzz" "tests/touch/c11/test_diff_reload_fuzz.aln" "ffi,io" drf-o))
-             (srcs (cons drf-o (cons "tests/touch/touch_test_abi.c" (append (core-link dir) adapter))))
+             (core (counted-reload-link dir (core-link dir)))
+             (srcs (cons drf-o (cons "tests/touch/touch_test_abi.c" (append core adapter))))
              (f1 (if (= f1a 0)
                    (ubsan-valgrind clang-opt "Differential hot-reload fuzz"
                      (cat dir "/diff-reload-ubsan") srcs (list "-DAM_TEST_WITH_IOS") nil)

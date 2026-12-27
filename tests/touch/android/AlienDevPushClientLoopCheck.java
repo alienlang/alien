@@ -18,7 +18,7 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Tests AlienDevPushClient's connect loop against loopback listeners (stalled handshake
+ * Tests the SDK connect loop with loopback listeners (stalled handshake
  * 5 s budget, refusal backoff, verified-frame backoff reset, and post-verify idle).
  */
 public final class AlienDevPushClientLoopCheck {
@@ -100,7 +100,7 @@ public final class AlienDevPushClientLoopCheck {
 
     static final class Peer implements Runnable {
         final ServerSocket server;
-        final int hubPort;
+        volatile int hubPort;
         final List<Long> accepts = Collections.synchronizedList(new ArrayList<Long>());
         final List<Socket> socks = Collections.synchronizedList(new ArrayList<Socket>());
         volatile int mode;

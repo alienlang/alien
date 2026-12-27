@@ -321,8 +321,8 @@ STAGE(nativeHotReloadDiff, jbyteArray bc, jbyteArray vp, META) TURN(4, bc, 0, vp
 STAGE(nativeHotReloadLive, jbyteArray bc, jbyteArray vp, jint fl, META) TURN(5, bc, fl, vp)
 STAGE(nativeTapeReplayReload, jbyteArray bc, jint fl, META) TURN(6, bc, fl, NULL)
 
-JNI_FN_T(jbyteArray, nativeApplyDeltaAmdp)(JNIEnv *env, jclass c, jbyteArray base, jbyteArray amdp) {
-  (void)c; if (!base || !amdp) return NULL;
+static jbyteArray jni_apply_delta(JNIEnv *env, jbyteArray base, jbyteArray amdp, bool check_target) {
+  if (!base || !amdp) return NULL;
   jsize base_len = jni_arr_len(env, base);
   if (base_len < 0) return NULL;
   int64_t cap = am_jni_s_check_len(3, base_len, jni_arr_len(env, amdp), (int64_t)AM_BC_MAX_BYTES);
@@ -331,11 +331,17 @@ JNI_FN_T(jbyteArray, nativeApplyDeltaAmdp)(JNIEnv *env, jclass c, jbyteArray bas
   if (copy_in_bytes_slice(env, base, 0, AM_COPY_FULL, AM_BC_MAX_BYTES, NULL, 0U, &b, &bl) == AM_OK &&
       copy_in_bytes_slice(env, amdp, 0, AM_COPY_FULL, AM_BC_MAX_BYTES, NULL, 0U, &d, &dl) == AM_OK) {
     uint8_t *out = (uint8_t *)malloc((size_t)cap); size_t ol = 0U;
-    if (out && am_bc_apply_delta(b, bl, d, dl, out, (size_t)cap, &ol) == AM_OK && ol <= (size_t)cap)
+    if (out && am_bc_rebuild_delta(b, bl, d, dl, out, (size_t)cap, &ol, check_target) == AM_OK && ol <= (size_t)cap)
       ret = copy_out_bytes(env, out, (uint32_t)ol, AM_BC_MAX_BYTES, NULL, NULL);
     free(out);
   }
   free(b); free(d); return ret;
+}
+JNI_FN_T(jbyteArray, nativeApplyDeltaAmdp)(JNIEnv *e, jclass c, jbyteArray b, jbyteArray d) {
+  (void)c; return jni_apply_delta(e, b, d, true);
+}
+JNI_FN_T(jbyteArray, nativeApplyDeltaAmdpUnverified)(JNIEnv *e, jclass c, jbyteArray b, jbyteArray d) {
+  (void)c; return jni_apply_delta(e, b, d, false);
 }
 JNI_FN(nativeTapeStart)(JNIEnv *e, jclass c, jlong h) {
   (void)e; (void)c; AmApp *app = NULL; uint32_t idx = 0U; int rc = slot_acquire(h, &app, &idx); if (rc != AM_OK) return (jint)rc;

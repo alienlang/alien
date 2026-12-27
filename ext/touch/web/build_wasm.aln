@@ -127,7 +127,7 @@
     (prefix-names "am_wasm_"
       (if dev
         (append (list "hot_reload" "hot_reload_live" "apply_delta" "tape_start" "tape_stop" "tape_count"
-                      "tape_replay_reload") base)
+                      "tape_replay_reload" "apply_delta_unverified") base)
         base))))
 
 ;; The runtime calls that an AOT app module imports: C name, argument types, result type. They must equal the import
@@ -170,7 +170,7 @@
             ((includes name '("am_wasm_provide_measures" "am_wasm_abort")) "7e7f")
             ((equal name "am_wasm_commit") "7e")
             ((includes name '("am_wasm_hot_reload" "am_wasm_apply_delta" "am_wasm_tape_replay_reload"
-                              "am_wasm_ambs_commit_direct" "am_wasm_ambs_commit"
+                              "am_wasm_apply_delta_unverified" "am_wasm_ambs_commit_direct" "am_wasm_ambs_commit"
                               "am_wasm_varlist_init")) "7f7f")
             ((equal name "am_wasm_hot_reload_live") "7f7f7f")
             ((equal name "am_wasm_varlist_set_height_anchored") "7f7f7f7e7e")
@@ -518,7 +518,7 @@
         (tuple "am_reconcile.c" "b799e8ebd8d1272bbd1b70544db2e03048cab94fc7259ed5d93e3c45ad8ff791")
         (tuple "am_vm.c" "c8d321234ee695debbaa9024f1770337a0d24d914862fa8b40052250d9882371")
         (tuple "am_codec.c" "83f690bfe9d1af54644959cd4beabc44d1e6b858b9a1a065e301da69cecd3dcf")
-        (tuple "am_reload.c" "cb016169578943b74fda02cb78b618cb48e3b5d12bdcede0a34e079ba0ef3791")))
+        (tuple "am_reload.c" "8cd6165c80084a9b2eb42d09fe589da1a2652dc10bcf3a7977d5d1e7f2a6dcd0")))
 
 ;; Reject unreviewed source drift before relying on any finite recursion bound.
 (def- check-bound-sources ((core str) (pins (list (tuple str str)))) -> bool !fs-ro

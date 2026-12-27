@@ -318,8 +318,9 @@
     (cond
       ((not (= rc 0))
        (progn (print (cat "nm failed rc=" (str rc))) 1))
-      ((or (contains-substr? out "am_reload_") (contains-substr? out "am_app_hot_reload"))
-       (progn (print "release binary contains am_reload_* or am_app_hot_reload symbols")
+      ((or (contains-substr? out "am_reload_") (contains-substr? out "am_app_hot_reload")
+           (contains-substr? out "am_bc_apply_delta") (contains-substr? out "am_bc_rebuild_delta"))
+       (progn (print "release binary contains reload or AMDP delta symbols")
               (print out) 1))
       (t 0))))
 

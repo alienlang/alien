@@ -11,6 +11,7 @@
 (import sh :as sh)
 (import str :as s)
 (import web_test_helpers :as h)
+(import web_bridge :as b)
 (import slice_w_wasm_ops :as ops)
 
 ;; Protocol/ABI integer constants: turn states & error codes.
@@ -668,6 +669,8 @@
             (c-call "apply_delta" (vec 0 (len id-ok)) nil)
             (c-stage 1 both-ok) (c-call "apply_delta" (vec (len counter) (len id-ok)) nil) "{\"op\":\"state\"}"
             (c-stage 1 both-bad) (c-call "apply_delta" (vec (len counter) (len id-bad)) nil)
+            (c-call "apply_delta_unverified" (vec (len counter) (len id-bad)) nil)
+            (c-call "hot_reload_live" (vec (len counter) 0 3) nil) "{\"op\":\"state\"}"
             (c-call "destroy" (vec) nil) (c-call "init" (vec 0 0 0) nil) (c-call "tape_count" (vec) nil) (c-call "destroy" (vec) nil)))
          (r (run-shim node-bin cmds)))
     (chk-eq-i (j/jget-int (at r 3) "rc" -1) 0 "initial tape_count == 0")
@@ -687,8 +690,11 @@
     (chk-eq-i (j/jget-int (at r 57) "rc" 0) (INVALID) "apply_delta(0) -> INVALID")
     (chk-eq-i (j/jget-int (at r 59) "rc" -1) 0 "identity AMDP succeeds")
     (chk-eq-s (j/jget-str (j/jget-map (at r 60) "out" (map)) "borrowed" "") (s/bytes-to-hex counter) "identity AMDP rebuilds base")
-    (chk (fx< (j/jget-int (at r 62) "rc" 0) 0) "corrupted AMDP fails")
-    (chk-eq-i (j/jget-int (at r 65) "rc" -1) 0 "destroy drops tape")
+    (chk-eq-i (j/jget-int (at r 62) "rc" 0) -22 "standalone apply rejects wrong target digest")
+    (chk-eq-i (j/jget-int (at r 63) "rc" -1) 0 "dev rebuild defers target verification")
+    (chk-eq-i (j/jget-int (at r 64) "rc" 0) -22 "dev load rejects wrong target digest")
+    (chk-eq-i (j/jget-int (at r 65) "ce" 0) (j/jget-int (at r 56) "ce" -1) "rejection preserves code epoch")
+    (chk-eq-i (j/jget-int (at r 68) "rc" -1) 0 "destroy drops tape")
     t))
 
 ;; Exercise Wave 12A 120 Hz physics, Wave 13B AMBS v2 chunk + gated direct transport, and Wave 14C VarList + gesture reducers.
@@ -1221,7 +1227,7 @@
                     "ambs_admit_direct" "ambs_commit_direct" "ambs_feed" "ambs_commit" "ambs_abort"
                     "varlist_out_ptr" "varlist_init" "varlist_set_height_anchored" "varlist_window"
                     "prim_sticky_header" "prim_pull_step" "prim_sheet_step" "prim_swipe_step"))
-        (devs (list "hot_reload" "hot_reload_live" "apply_delta" "tape_start" "tape_stop" "tape_count" "tape_replay_reload")))
+        (devs (list "hot_reload" "hot_reload_live" "apply_delta" "apply_delta_unverified" "tape_start" "tape_stop" "tape_count" "tape_replay_reload")))
     (s/sort-strings (cons "memory" (prefix-exports (if dev (append base devs) base) nil)))))
 
 ;; Prefix each export short name with "am_wasm_".
@@ -1281,10 +1287,112 @@
                (_ (exercise-anim-ambs-varlist node-bin wpath))
                (_ (exercise-bridge node-bin tmp wpath bytes counter effects dev)))
           (if dev
-            (exercise-tape node-bin wpath counter dbl trap-bc)
+            (progn (exercise-tape node-bin wpath counter dbl trap-bc)
+              (check-stale-host-reload node-bin wpath counter (read-file (cat tmp "/counter-text.ambc")))
+              (check-production-font-turn node-bin wpath counter))
             (progn (check-audit-rejections node-bin tmp bytes) (check-aot-gate node-bin tmp) (check-bundled-toolchain tmp)))
           (print (s/trim log))
           first)))))
+
+;; Observe both Wasm publication and the client's retry queue.
+(def- reload-snapshot ((label str)) -> any
+  (b/s-out label
+    (b/jmap (list
+      (cons "epoch" (b/jinvoke (b/rp (list "wasm" "exports")) "am_wasm_committed_code_epoch" (b/jvec)))
+      (cons "queued" (b/rp (list "client" "state" "queue" "length")))
+      (cons "applied" (b/rp (list "client" "state" "applied" "length")))
+      (cons "diag" (b/rp (list "client" "state" "diagError")))))))
+
+;; Create a real Wasm host with a controllable font-loaded callback.
+(def- font-host-steps ((path str) (base str)) -> (list any)
+  (list
+    (b/s-imp "web" "ext/touch/web/am_web_host.mjs")
+    (b/s-imp "dev" "ext/touch/web/am_web_dev_client.mjs")
+    (b/s-mk "env" "fake_env" (b/jmap nil))
+    (b/s-mk "clock" "fake_clock" (b/jmap nil))
+    (b/s-new "location" "URL" (list "http://127.0.0.1/?dev=1"))
+    (b/s-set (list "env" "win") "location" (b/r "location"))
+    (b/s-set (list "env" "win") "setTimeout" (b/rp (list "clock" "scheduleTimer")))
+    (b/s-let "fontsLoaded" (b/jundef))
+    (b/s-set (list "env" "doc") "fonts" (b/jmap (list
+      (cons "addEventListener" (b/jfn (list "event" "callback") (list (b/s-mut "fontsLoaded" (b/r "callback"))) (b/jundef))))))
+    (b/s-read "bytes" path "bin")
+    (b/s-wasm-inst "wasm" (b/r "bytes") (b/jmap nil))
+    (b/s-let "base" (b/hex (s/bytes-to-hex base)))
+    (b/s-let "coreErrors" (b/jvec))
+    (b/s-new "host" (list "web" "AlienWebHost") (list (b/jmap (list
+      (cons "wasm" (b/r "wasm")) (cons "mount" (b/rp (list "env" "mount")))
+      (cons "win" (b/rp (list "env" "win"))) (cons "tier" 2)
+      (cons "onCoreError" (b/jfn (list "rc") (list (b/s-push "coreErrors" (b/r "rc"))) (b/jundef)))))))))
+
+;; Deliver a single frame in the font callback's turn, before viewport's microtask.
+(def- stale-reload-steps ((path str) (base str) (frame str)) -> (list any)
+  (append (font-host-steps path base) (list
+    (b/s-call0 (list "host" "start") (list (b/r "base")))
+    (b/s-flush 1)
+    (b/s-let "socket" (b/jundef))
+    (b/s-let "WS" (b/jclass
+      (b/jfn nil (list (b/s-mut "socket" (b/r "$this"))) (b/jundef))
+      (b/jmap (list (cons "close" (b/jfn nil nil (b/jundef)))))))
+    (b/s-call "client" (list "dev" "connectDevClient") (list (b/jmap (list
+      (cons "host" (b/r "host")) (cons "win" (b/rp (list "env" "win")))
+      (cons "WS" (b/r "WS")) (cons "cfg" (b/jmap nil)) (cons "bc" (b/r "base"))))))
+    (reload-snapshot "before")
+    (b/s-sync (list (b/s-call0 "fontsLoaded" nil)
+      (b/s-call0 (list "socket" "onmessage") (list (b/jmap (list (cons "data" (b/hex (s/bytes-to-hex frame)))))))
+      (reload-snapshot "stale")))
+    (b/s-call0 (list "clock" "advance") (list 15))
+    (reload-snapshot "waiting")
+    (b/s-call0 (list "clock" "advance") (list 1))
+    (reload-snapshot "committed")
+    (b/s-call0 (list "client" "close") nil)
+    (b/s-call0 (list "host" "destroy") nil))))
+
+;; A stale measurement aborts the first attempt and the same frame commits after backoff.
+(def- check-stale-host-reload ((node-bin str) (path str) (base str) (target str)) -> bool !exec
+  (let* ((frame (cat (w/amdv-hdr 1 1 (len target)) target))
+         (result (b/run-steps (list node-bin) "." (stale-reload-steps path base frame) "touch full reload after font change"))
+         (before (j/jget-map result "before" (map)))
+         (stale (j/jget-map result "stale" (map)))
+         (waiting (j/jget-map result "waiting" (map)))
+         (committed (j/jget-map result "committed" (map))))
+    (chk-eq-i (j/jget-int before "epoch" 0) 1 "real host mounts original image")
+    (chk (and (= (j/jget-int stale "epoch" 0) 1)
+              (= (j/jget-int stale "queued" 0) 1)
+              (= (j/jget-int waiting "applied" -1) 0)
+              (j/json-null-p (get stale "diag")))
+         "real host retains stale full image for backoff")
+    (chk (and (= (j/jget-int committed "epoch" 0) 2)
+              (= (j/jget-int committed "queued" -1) 0)
+              (= (j/jget-int committed "applied" 0) 1))
+         "real host retries and commits the retained full image")))
+
+;; Fire loadingdone after step emits AMMQ, before the production pump reads it.
+(def- font-during-step () -> any
+  (b/jfn (list "length")
+    (list
+      (b/s-call "rc" (list "wasm" "exports" "am_wasm_step") (list (b/r "length")))
+      (b/s-if (b/jand (list (b/jeq (b/r "rc") 1) (b/jeq (b/rp (list "host" "envGen")) 1)))
+        (list (b/s-call0 "fontsLoaded" nil))))
+    (b/r "rc")))
+
+;; A production turn aborts stale measurements silently and drains the new viewport.
+(def- check-production-font-turn ((node-bin str) (path str) (base str)) -> bool !exec
+  (let* ((steps (append (font-host-steps path base) (list
+                  (b/s-set "host" "x" (b/jspread (list (b/rp (list "wasm" "exports"))
+                    (b/jmap (list (cons "step" (font-during-step)))))))
+                  (b/s-call0 (list "host" "start") (list (b/r "base")))
+                  (b/s-flush 1)
+                  (b/s-out "envGen" (b/rp (list "host" "envGen")))
+                  (b/s-out "hasTree" (b/rp (list "host" "hasTree")))
+                  (b/s-out "errors" (b/r "coreErrors"))
+                  (b/s-call0 (list "host" "destroy") nil))))
+         (r (b/run-steps (list node-bin) "." steps "font load during production turn"))
+         (errors (j/jget-vec r "errors" (vec))))
+    (chk-eq-i (j/jget-int r "envGen" 0) 2 "font load during a pending measurement")
+    (chk (j/jget-bool r "hasTree" nil) "production viewport retries and commits after font load")
+    (chk (and (not (null (get r "errors"))) (= (len errors) 0))
+         (cat "production font load must call no onCoreError, got " (j/encode errors)))))
 
 ;; Run (cmd . want) pairs: "" checks nothing, "rc:N" wants status N, "rej:N" wants it with an untouched snapshot,
 ;; "out:N" wants an empty record with status N, and any other string is a sticky-header result `status:id:offset`.
@@ -1462,6 +1570,7 @@
         (lambda ((tmp str)) -> i64
           (let* ((c-src (read-file "examples/touch/counter.aln"))
                  (counter (emit-ambc tmp "counter" c-src))
+                 (_ (emit-ambc tmp "counter-text" (s/replace-all c-src "Count: " "Current count: ")))
                  (dbl (emit-ambc tmp "counter-double" (s/replace-all c-src "(+ (State-count s) 1)" "(+ (State-count s) 2)")))
                  (trap-bc (emit-ambc tmp "counter-trap" (s/replace-all c-src "(+ (State-count s) 1)" "(/ 1 (- (State-count s) (State-count s)))")))
                  (effects (emit-ambc tmp "effects" "(caps log)\n(def init () -> i64 0)\n(def update ((s i64) (ev Event)) (cons s (vec (make-effect 2 \"wire log\"))))\n(def view ((s i64)) (v-spacer 1 (default-style)))\n"))

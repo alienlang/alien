@@ -15,14 +15,22 @@
                 (list
                   (vec "am_wasm_hot_reload" (b/r "fn"))
                   (vec "am_wasm_hot_reload_live" (b/r "fn"))
-                  (vec "am_wasm_apply_delta" (b/r "fn"))
+                  (vec "am_wasm_apply_delta_unverified" (b/jcond (b/rp (list "c" "noDelta")) (b/jundef) (b/r "fn")))
+                  (vec "am_wasm_apply_delta" (b/jcond (b/rp (list "c" "oldDelta")) (b/r "fn") (b/jundef)))
+                  (vec "am_wasm_committed_code_epoch" (b/jlambda nil nil (b/rp (list "host" "epoch"))))
                   (vec "am_wasm_tape_count" (b/r "fn")))))
             (vec "state" "READY")
+            (vec "epoch" 1)
             (vec "busy" (b/jf))
             (vec "guard" (b/jlambda (list "f") nil (b/jinvoke (b/r "f") (b/jundef) (b/jvec))))
             (vec "drain" (b/jfn nil nil (b/jundef)))
             (vec "pump" (b/jlambda (list "rc") nil (b/r "rc")))
-            (vec "transact" (b/jfn nil nil (b/jundef)))
+            (vec "transact"
+              (b/jfn nil
+                (list (b/s-if (b/rp (list "c" "destroyCommit"))
+                        (list (b/s-set (list "host") "x" (b/jn))
+                              (b/s-set (list "host") "state" "DESTROYED"))))
+                (b/jundef)))
             (vec "out" (b/jlambda nil nil (b/jmap nil)))
             (vec "onDevError"
               (b/jlambda
@@ -58,14 +66,25 @@
                 (list "n" "a")
                 (list
                   (b/s-if
-                    (b/jeq (b/r "n") "am_wasm_apply_delta")
+                    (b/jor (list (b/jeq (b/r "n") "am_wasm_apply_delta_unverified")
+                                 (b/jeq (b/r "n") "am_wasm_apply_delta")))
                     (list
                       (b/s-ignore
                         (b/jinvoke
                           (b/r "calls")
                           "push"
-                          (b/jlist (list (b/jcat (list "delta:" (b/sstr (b/jinvoke (b/rp (list "host" "base")) "join" (b/jlist (list ".")))) ""))))))
-                      (b/s-return 0)))
+                          (b/jlist (list (b/jcat (list (b/jcond (b/jeq (b/r "n") "am_wasm_apply_delta") "checked:" "delta:")
+                                                   (b/sstr (b/jinvoke (b/rp (list "host" "base")) "join" (b/jlist (list ".")))) ""))))))
+                      (b/s-if (b/rp (list "c" "faultApply"))
+                        (list (b/s-set (list "host") "x" (b/jn))
+                              (b/s-set (list "host") "state" "FAULTED")
+                              (b/s-return -1)))
+                      (b/s-return (b/jnullish (b/rp (list "c" "applyRc")) 0))))
+                  (b/s-if
+                    (b/jand (list (b/jnot (b/rp (list "c" "freezeEpoch")))
+                                  (b/jnot (b/jnullish (b/rp (list "st" "loadRc")) (b/rp (list "c" "loadRc"))))
+                                  (b/jne (b/r "n") "am_wasm_tape_count")))
+                    (list (b/s-set (list "host") "epoch" (b/jadd (b/rp (list "host" "epoch")) 1))))
                   (b/s-if
                     (b/jne (b/r "n") "am_wasm_tape_count")
                     (list
@@ -75,7 +94,7 @@
                           "push"
                           (b/jlist
                             (list (b/jcat (list "" (b/sstr (b/jinvoke (b/r "n") "replace" (b/jlist (list "am_wasm_" "")))) ":" (b/sstr (b/r "a")) "")))))))))
-                0)))))))
+                (b/jcond (b/rp (list "c" "destroyCommit")) 2 (b/jnullish (b/jnullish (b/rp (list "st" "loadRc")) (b/rp (list "c" "loadRc"))) 0)))))))))
 
   ;; Build dev replay for the browser boundary.
   (def- dev-replay () -> any
@@ -91,6 +110,7 @@
                     (vec "am_wasm_hot_reload" (b/r "fn"))
                     (vec "am_wasm_hot_reload_live" (b/r "fn"))
                     (vec "am_wasm_apply_delta" (b/r "fn"))
+                    (vec "am_wasm_apply_delta_unverified" (b/r "fn"))
                     (vec "am_wasm_tape_start" (b/r "fn"))
                     (vec "am_wasm_tape_stop" (b/r "fn"))
                     (vec "am_wasm_tape_count" (b/r "fn"))
@@ -130,7 +150,8 @@
                               (b/jlist (list ":")))))))
                     (b/s-if (b/jeq (b/r "n") "am_wasm_tape_count") (list (b/s-return (b/rp (list "st" "tape")))))
                     (b/s-if (b/jeq (b/r "n") "am_wasm_tape_start") (list (b/s-set (list "st") "tape" 0) (b/s-return 0)))
-                    (b/s-if (b/jor (list (b/jeq (b/r "n") "am_wasm_tape_stop") (b/jeq (b/r "n") "am_wasm_apply_delta"))) (list (b/s-return 0)))
+                    (b/s-if (b/jor (list (b/jeq (b/r "n") "am_wasm_tape_stop") (b/jeq (b/r "n") "am_wasm_apply_delta")
+                                        (b/jeq (b/r "n") "am_wasm_apply_delta_unverified"))) (list (b/s-return 0)))
                     (b/s-if
                       (b/jand (list (b/jeq (b/r "n") "am_wasm_tape_replay_reload") (b/rp (list "host" "mem"))))
                       (list
@@ -218,6 +239,7 @@
     (list
       (b/s-let "socks" (b/jvec))
       (b/s-let "timers" (b/jinvoke (b/r "mkTimers") (b/jundef) (b/jvec)))
+      (b/s-let "delays" (b/jvec))
       (b/s-let "applied" (b/jvec))
       (b/s-let "calls" (b/jvec))
       (b/s-let "errs" (b/jvec))
@@ -286,7 +308,9 @@
                       (vec "protocol" "http:")
                       (vec "host" "127.0.0.1:8080"))))
                 (vec "document" (b/r "doc"))
-                (vec "setTimeout" (b/rp (list "timers" "setTimeout")))))
+                (vec "setTimeout" (b/jlambda (list "f" "ms")
+                  (list (b/s-ignore (b/jinvoke (b/r "delays") "push" (b/jlist (list (b/r "ms"))))))
+                  (b/jinvoke (b/r "timers") "setTimeout" (b/jlist (list (b/r "f") (b/r "ms"))))))))
             (b/jcond
               (b/rp (list "c" "ncHex"))
               (b/jobj
@@ -325,6 +349,7 @@
             (vec "c" (b/r "client"))
             (vec "socks" (b/r "socks"))
             (vec "timers" (b/r "timers"))
+            (vec "delays" (b/r "delays"))
             (vec "applied" (b/r "applied"))
             (vec "calls" (b/r "calls"))
             (vec "errs" (b/r "errs"))
@@ -566,6 +591,7 @@
                 (vec "calls" (b/r "calls"))
                 (vec "errs" (b/r "errs"))
                 (vec "timersLen" (b/rp (list "timers" "list" "length")))
+                (vec "delays" (b/rp (list "destructure4827" "delays")))
                 (vec "devReplayFailedTurn" (b/rp (list "host" "devReplayFailedTurn")))
                 (vec "hostFns"
                   (b/jinvoke

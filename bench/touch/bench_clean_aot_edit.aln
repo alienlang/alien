@@ -2,7 +2,7 @@
 ;;; bench/touch/bench_clean_aot_edit.aln -- Bounded Linux 1-line edit rebuild
 ;;; probe comparing:
 ;;;   1. Alien AMBC/AMDP incremental compile (touch.inc_compile) + real C11
-;;;      ext/touch/core live am_bc_apply_delta + am_app_hot_reload_live swap
+;;;      ext/touch/core live am_bc_apply_delta_unverified + am_app_hot_reload_live swap
 ;;;   2. Alien Direct ARM64 AOT full clean rebuild (emit_arm64) + perf stat
 ;;;   3. Generated Kotlin 1-line edit under warm Gradle 8.11.1 + Kotlin 2.1.21
 ;;;      daemon (:app:compileDebugKotlin and :app:assembleDebug) with strict
@@ -449,7 +449,7 @@
        "    AmLiveReloadReport rep0, rep1;\n"
        "    if (drain(app, &pe, &me, am_app_hot_reload_live(app, base, lb, NULL, 0, AM_RELOAD_FLAG_DIFF, &pe, &me, &rep0)) == AM_STATUS_PATCH_PENDING) am_app_commit(app, pe.pending_token);\n"
        "    struct timespec a, b, c; clock_gettime(CLOCK_MONOTONIC, &a);\n"
-       "    if (am_bc_apply_delta(base, lb, amdp, ld, reb, sizeof(reb), &rl) != AM_OK) return 9;\n"
+       "    if (am_bc_apply_delta_unverified(base, lb, amdp, ld, reb, sizeof(reb), &rl) != AM_OK) return 9;\n"
        "    clock_gettime(CLOCK_MONOTONIC, &b);\n"
        "    if (drain(app, &pe, &me, am_app_hot_reload_live(app, reb, rl, NULL, 0, AM_RELOAD_FLAG_DIFF, &pe, &me, &rep1)) != AM_STATUS_PATCH_PENDING) return 10;\n"
        "    if (am_app_commit(app, pe.pending_token) != AM_OK) return 11;\n"

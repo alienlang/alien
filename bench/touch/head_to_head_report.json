@@ -125,7 +125,7 @@
   "memory_slab_tiers_aot_only_release_bytes": {"AM_SLAB_WIDGET":629056,"AM_SLAB_COMPACT":2086208,"AM_SLAB_FEED":5129536,"AM_SLAB_MAX":99157312},
   "in_the_zone_iteration_w10": {
     "incremental_compiler": "lib/touch/inc_compile.aln (pure --caps none --strict-types, 0 !dyn)",
-    "delta_wire_protocol": "AMDP v1 (84B header, 104B-820B delta patches; 100% byte-exact SHA-256 verified by C11 am_bc_apply_delta)",
+    "delta_wire_protocol": "AMDP v1 (84B header, 104B-820B delta patches; base SHA-256 checked during apply, target SHA-256 checked on load)",
     "daemon_and_transport": "examples/touch/touch_dev_daemon.aln + touch_dev_posix.c (inotify/kqueue 80 us wake + AMDV TCP_NODELAY push-hub 27-42 us)",
     "structural_state_migration": "am_app_hot_reload_live(AM_RELOAD_FLAG_DIFF | AM_RELOAD_FLAG_AUTO_MIGRATE): preserves State fields by UTF-8 name across schema edits with 0 view resets",
     "deterministic_gesture_tape": "AmDevTape (64-turn AMEV ring buffer + checkpoint AMST + atomic rollback on mid-replay trap)",
