@@ -351,6 +351,7 @@
             (if (= c 913) (return -20))
             (return -6)))
         (if (= c 1) (return -11))
+        (if (= c 115) (return -17))
         (if (and (>= c 101) (<= c 113))
           (progn
             (if (or (= c 101) (= c 102) (= c 104)) (return -1))

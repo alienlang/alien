@@ -226,13 +226,6 @@
       ((fx= (sg/segentry-kind (car segs)) (sg/SEG-KIND-ROWS)) (sg/segentry-name (car segs)))
       (t (find-row-seg-name (cdr segs)))))
 
-  ;; Find the 8-byte salt of log entry matching seq in logs (100% tail-recursive).
-  (def- active-log-salt-of ((logs (list sg/LogEntry)) (seq i64)) -> str
-    (cond
-      ((null logs) "")
-      ((fx= (sg/logentry-seq (car logs)) seq) (sg/logentry-salt (car logs)))
-      (t (active-log-salt-of (cdr logs) seq))))
-
   ;; Extract filenames from suspect higher-log `(seq . fname)` list (100% tail-recursive).
   (def- suspect-fnames ((xs (list (pair i64 str))) (acc (list str))) -> (list str)
     (if (null xs) (reverse acc) (suspect-fnames (cdr xs) (cons (cdr (car xs)) acc))))
@@ -271,11 +264,8 @@
     (if (not (has fmap "genesis.adms"))
       (res/Err (SimRecErr (rc/RecMissingFile)))
       (let* ((gen-b (get fmap "genesis.adms"))
-             (al-seq (sg/manifest-active-log-seq m))
-             (al-salt (active-log-salt-of (sg/manifest-logs m) al-seq))
              (lsz (build-log-sizes (sg/manifest-logs m) fmap (map))))
-        (match (en/eng-open-for-recovery gen-b gc-headroom al-seq al-salt (sg/manifest-logs m)
-                 (sg/manifest-segs m) lsz (sg/manifest-generation m) sel-slot max-cid max-seq t)
+        (match (en/eng-open-for-recovery m rep gen-b gc-headroom lsz sel-slot max-cid max-seq t)
           ((res/Err e) (res/Err (SimEngErr e)))
           ((res/Ok e0)
            (load-recovery-eng fmap (sg/manifest-segs m) rep e0 step1-flushed (sg/manifest-durable-frontier m)))))))
@@ -650,10 +640,8 @@
                                               (lsz (build-log-sizes (sg/manifest-logs nm-m) fmap-p (map)))
                                               (gen-b (get fmap "genesis.adms")))
                                          (with-engine e0 (fs-orig nil free-bytes)
-                                             (en/eng-open-for-recovery gen-b gc-headroom new-log-seq new-log-salt
-                                               (sg/manifest-logs nm-m) (sg/manifest-segs nm-m) lsz
-                                               (sg/manifest-generation nm-m) (rc/openendplan-target-slot plan)
-                                               max-cid new-log-seq nil)
+                                             (en/eng-open-for-recovery nm-m rep gen-b gc-headroom lsz
+                                               (rc/openendplan-target-slot plan) max-cid new-log-seq nil)
                                            (match (load-recovery-eng fmap-p (sg/manifest-segs nm-m) rep e0 t 0)
                                              ((res/Err e) (res/Err (make-simfail fs-orig nil free-bytes e)))
                                              ((res/Ok e-loaded)

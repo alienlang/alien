@@ -6,6 +6,8 @@
 (import db.types :as dbt)
 (import db_mobile.validate :as val)
 (import db_mobile.codec :as cd)
+(import db_mobile.segment :as sg)
+(import db_mobile.recover :as rc)
 (import db_mobile.engine :as en)
 (import db_mobile.log :as lg)
 (import db_mobile.sql_migrate :as sm)
@@ -77,12 +79,14 @@
          (pub (need-ok (en/eng-on-manifest-published written (en/ckptstartresult-manifest-gen ck)) "ckpt-publish")))
     (cons (en/manifestpubresult-engine pub) (en/ckptstartresult-seg-bytes ck))))
 
-;; Reconstruct an open-phase engine from the genesis and an optional published checkpoint.
+;; Reconstruct an open-phase engine from the genesis and an optional published checkpoint; its log ends at the cut.
 (def- reopen-checkpoint ((genesis str) (published en/Engine) (segment str)) -> en/Engine
-  (let ((eng (need-ok (en/eng-open-for-recovery genesis 0
-                         (en/engine-active-log-seq published) (en/engine-active-log-salt published)
-                         (en/engine-listed-logs published) (en/engine-listed-segs published)
-                         (en/engine-log-sizes published) (en/engine-manifest-gen published)
+  (let* ((snap (en/engine-dur-snap published)) (cut (en/engine-cut-lsn published)) (logs (en/engine-listed-logs published))
+         (m (sg/make-manifest (en/engine-manifest-gen published) (en/engine-dur-mode published) (en/engine-dur-class published)
+                              16777216 (en/dbsnap-schema-fp snap) (en/dbsnap-schema-version snap) cut cut
+                              (en/engine-active-log-seq published) nil (en/engine-listed-segs published) logs))
+         (scan (rc/make-replayresult nil cut (list (rc/make-closedlog (car logs) cut)) nil))
+         (eng (need-ok (en/eng-open-for-recovery m scan genesis 0 (en/engine-log-sizes published)
                          (en/engine-selected-slot published) (en/engine-last-ckpt-id published)
                          (en/engine-last-log-seq published) nil) "open-recovery")))
     (if (equal segment "") eng (need-ok (en/eng-load-row-segment eng segment) "load-checkpoint"))))

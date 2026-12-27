@@ -11,8 +11,17 @@
 (import db_mobile.codec :as cd)
 (import db_mobile.verified_view :as vv)
 (import db_mobile.row_seg_view :as rsv)
+(import db_mobile.recover :as rc)
 (import db_mobile.engine :as en)
 (import db_mobile.query :as qr)
+
+;; Read-write recovery handle for the files of eng, whose log scan ended at LSN end.
+(def- open-rw ((gen str) (eng en/Engine) (end i64)) -> (res/Result en/Engine en/EngErr)
+  (let* ((s (en/engine-pub-snap eng)) (logs (en/engine-listed-logs eng))
+         (m (sg/make-manifest 1 (en/engine-dur-mode eng) (en/engine-dur-class eng) 8388608 (en/dbsnap-schema-fp s)
+                              (en/dbsnap-schema-version s) 0 0 (en/engine-active-log-seq eng) nil (en/engine-listed-segs eng) logs)))
+    (en/eng-open-for-recovery m (rc/make-replayresult nil end (list (rc/make-closedlog (car logs) end)) nil) gen 0
+                              (en/engine-log-sizes eng) 0 0 (en/engine-active-log-seq eng) nil)))
 
 ;; Extract ok bytes or empty string.
 (def- ok-str ((r (res/Result str cd/CodecErr))) -> str (match r ((res/Ok s) s) (_ "")))
@@ -167,8 +176,7 @@
                      (match (sg/adms-encode sh1 v1-pay)
                        ((res/Err _) nil)
                        ((res/Ok seg-v1)
-                        (match (en/eng-open-for-recovery gen-b 0 1 "SALT0001" (en/engine-listed-logs e1)
-                                 (en/engine-listed-segs e1) (en/engine-log-sizes e1) 1 0 0 1 nil)
+                        (match (open-rw gen-b e1 1)
                           ((res/Err _) nil)
                           ((res/Ok ro)
                            (match (en/eng-load-row-segment ro seg-v1)
@@ -184,8 +192,7 @@
                      ((res/Err _) nil)
                      ((res/Ok ck1)
                       (let ((seg-v2 (en/ckptstartresult-seg-bytes ck1)))
-                        (match (en/eng-open-for-recovery gen-b 0 1 "SALT0001" (en/engine-listed-logs e1)
-                                 (en/engine-listed-segs e1) (en/engine-log-sizes e1) 1 0 0 1 nil)
+                        (match (open-rw gen-b e1 1)
                           ((res/Err _) nil)
                           ((res/Ok ro2)
                            (match (en/eng-load-row-segment ro2 seg-v2)
@@ -426,9 +433,7 @@
                 (match (sg/adms-encode sh bad-pk)
                   ((res/Err _) nil)
                   ((res/Ok adms-bad)
-                   (match (en/eng-open-for-recovery (en/createresult-genesis-bytes cr) 0 1 "SALT0001"
-                            (en/engine-listed-logs e0) (en/engine-listed-segs e0) (en/engine-log-sizes e0)
-                            1 0 0 1 nil)
+                   (match (open-rw (en/createresult-genesis-bytes cr) e0 1)
                      ((res/Err _) nil)
                      ((res/Ok ro)
                       (match (en/eng-load-row-segment ro adms-bad)
@@ -459,9 +464,7 @@
                   (match (en/eng-ckpt-start e1 1 4000000)
                     ((res/Err _) nil)
                     ((res/Ok ck)
-                     (match (en/eng-open-for-recovery (en/createresult-genesis-bytes cr) 0 1 "SALT0001"
-                              (en/engine-listed-logs e1) (en/engine-listed-segs e1) (en/engine-log-sizes e1)
-                              1 0 0 1 nil)
+                     (match (open-rw (en/createresult-genesis-bytes cr) e1 1)
                        ((res/Err _) nil)
                        ((res/Ok ro)
                         (match (en/eng-load-row-segment ro (en/ckptstartresult-seg-bytes ck))
@@ -767,8 +770,7 @@
        (match (sg/adms-encode hdr pay)
          ((res/Err _) nil)
          ((res/Ok bytes)
-          (match (en/eng-open-for-recovery (en/createresult-genesis-bytes cr) 0 1 "SALT0001"
-                   (en/engine-listed-logs e) (en/engine-listed-segs e) (en/engine-log-sizes e) 1 0 0 1 nil)
+          (match (open-rw (en/createresult-genesis-bytes cr) e 1)
             ((res/Err _) nil)
             ((res/Ok ro)
              (match (en/eng-load-row-segment ro bytes)
@@ -838,8 +840,7 @@
           (match (en/eng-on-manifest-published written (en/ckptstartresult-manifest-gen ck))
             ((res/Err _) nil)
             ((res/Ok mp)
-             (match (en/eng-open-for-recovery (en/createresult-genesis-bytes cr) 0 1 "SALT0001"
-                      (en/engine-listed-logs live) (en/engine-listed-segs live) (en/engine-log-sizes live) 1 0 0 1 nil)
+             (match (open-rw (en/createresult-genesis-bytes cr) live 1)
                ((res/Err _) nil)
                ((res/Ok ro)
                 (match (en/eng-load-row-segment ro (en/ckptstartresult-seg-bytes ck))

@@ -343,6 +343,16 @@
 (def- extra-vals ((i i64) (n i64) (txt str) (v (!vec dbt/DbVal))) -> (vec dbt/DbVal)
   (if (fx>= i n) v (extra-vals (fx+ i 1) n txt (vec-set v i (dbt/DbText (cat txt "+" (cd/u60-to-dec i)))))))
 
+;; Append the write frame of op to the active log of the engine-level session e. Such a session refuses the write when the
+;; database has sync state, but older versions left exactly these bytes in the log.
+(def- old-write ((d Dev) (e en/Engine) (op cd/WriteOp)) -> DevR
+  (match (cd/admw-encode (list op))
+    ((res/Err _) (fail d "admw"))
+    ((res/Ok pay)
+     (match (lg/adml-frame-encode (en/engine-active-log-salt e) (lg/ADML-OP-WRITE) (fx+ (en/engine-published-lsn e) 1) pay)
+       ((res/Err _) (fail d "frame"))
+       ((res/Ok fr) (let ((nm (log-name (en/engine-active-log-seq e)))) (put-flush (bump d) nm (cat (file d nm) fr))))))))
+
 ;; Put a row, or delete it when txt is nil, in an engine-level session, which knows no registers; `ck` then checkpoints it
 ;; without a register segment.
 (def- engine-write ((d Dev) (tid i64) (pk i64) (txt (? str)) (ck bool)) -> DevR
@@ -357,7 +367,10 @@
                (op (if (null txt) (cd/OpDel tid pk)
                      (cd/OpPut tid (dbt/make-dbrow pk (extra-vals 3 n txt (vec-set (vec-make n (dbt/DbInt pk)) 1 (dbt/DbText txt))))))))
           (match (sm/sim-db-commit db (list op) t t -1)
-            ((res/Err _) (fail d "engine write"))
+            ((res/Err e)
+             (match (sm/simfail-err e)
+               ((sm/SimEngErr (en/EngProfileRequired)) (if ck (fail d "engine checkpoint") (old-write (with-fs d (sm/simdb-fs db)) (sm/simdb-engine db) op)))
+               (_ (fail d "engine write"))))
             ((res/Ok db1)
              (match (if ck (sm/sim-db-checkpoint db1 (dev-nseq d) nil nil) (res/Ok db1))
                ((res/Err _) (fail d "engine checkpoint"))

@@ -14,6 +14,18 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   and `--debug-rt-root /al --debug-rt /al/` now writes `/al/`.
   This concerns the `--debug-*` flags of the compiler driver; the packaged Windows compiler still refuses `-g`. See the
   [rules for Windows paths](debug-info.md#7-paths--reproducible-builds---debug-prefix-map).
+- **AlienDB Mobile engine-level code no longer drops sync, search or vector state:** a checkpoint by an Alien program that
+  imports `db_mobile.engine` directly used to lose the sync group, row versions, delete markers and index entries, so
+  deleted rows could come back from other devices. It now fails with `EngProfileRequired` (status `115`, "unsupported
+  profile" in every SDK) and changes no file, as do writes to synced tables that have sync state. Open the database with
+  its profile to make the checkpoint, also between the steps of a
+  [migration](db-mobile.md#applying-a-schema-migration-plan). The shipped profiles behave as before.
+  - **Changed signatures:** `eng-open-for-recovery`, `eng-open-for-recovery-v2` and `eng-promote-writable-open` now take the
+    decoded manifest instead of single fields of it, and `eng-open-for-recovery` also the scan of its logs.
+    `eng-with-v2-meta` is no longer exported: the engine takes these facts from the manifest only.
+  - An engine whose logs were not replayed to the end can no longer write or drop a file. Before, a rotating checkpoint
+    then deleted a log that held unread rows.
+  - A log rotation keeps the mark of format 2 row segments, without which the next open failed as corrupt.
 - **Dual-arch P1-B Batch-2A Core RecSys certification vs official PyTorch cu128 wheel `2.11.0+cu128`:** Replaced
   the provisional `2.17.0a0` eager-only offline-host scorecards across all 5 Batch-2A JSONs
   (`results_a100_p1b_b2a_pure_aln.json`, `results_h100_recsys_{cross,mmoe,loss}.json`,

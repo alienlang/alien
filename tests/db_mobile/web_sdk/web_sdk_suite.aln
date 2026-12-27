@@ -305,11 +305,11 @@
          (want-st (list "bad-argument" "schema-error" "not-found" "read-only" "handle-poisoned" "invalid-state"
                         "maintenance-required" "persist-backlog" "maintenance-required" "storage-full"
                         "capacity-exceeded" "database-corrupt" "limit-exceeded" "internal-error"
-                        "bad-argument" "invalid-state" "invalid-state" "unsupported-profile" "durability-unavailable"
+                        "unsupported-profile" "bad-argument" "invalid-state" "invalid-state" "unsupported-profile" "durability-unavailable"
                         "schema-too-new" "schema-older" "index-unavailable" "handle-poisoned"
                         "bad-argument" "duplicate-key" "not-found" "busy"))
          (_ (chk (jstrs-eq (j/jget-vec cs "s14" (vec)) want-st 0) "Suite 14 errorCodeFromStatus table failed"))
-         (p3 (pass-suite p2 "Exact errorCodeFromStatus table matches engine.aln (101..114) & step_codec.aln (901..912)"))
+         (p3 (pass-suite p2 "Exact errorCodeFromStatus table matches engine.aln (101..115) & step_codec.aln (901..912)"))
          (s15 (j/jget-map cs "s15" (map)))
          (_ (chk (and (rej-code (j/jget-map s15 "rZ" (map)) "unknown-outcome") (jtrue (j/jget-map s15 "rZ" (map)) "trapped")
                       (all-true-n (j/jget-vec s15 "zFlags" (vec)) 2) (rej-code (j/jget-map s15 "rS" (map)) "protocol-error")
@@ -1976,7 +1976,7 @@
          (_ (check-wasm-zero-imports (sh/path-join wasm-dir "profile_full.wasm") "profile_full.wasm"))
          (seal-p (sh/path-join wasm-dir "profile_seal.wasm"))
          (_ (if (sh/file-p seal-p) (check-wasm-zero-imports seal-p "profile_seal.wasm") t))
-         (st-codes (vec 101 102 103 104 105 106 107 108 109 110 111 112 113 114
+         (st-codes (vec 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115
                         901 902 903 904 905 906 907 908 909 910 911 912 913))
          (batch (sdk/make-batch st-codes (build-trap-wasm-b64)))
          (shim (sh/path-join root "tests/db_mobile/web_sdk_shim.mjs"))

@@ -7,7 +7,7 @@
   (export
     EngErr EngBadArg EngSchemaErr EngNotFound EngReadOnly EngPoisoned EngInvalidState EngRebuildFenceRequired
     EngAdmitPersistBacklog EngAdmitMaintenanceRequired EngAdmitStorageFull EngAdmitCapacityExceeded
-    EngBadPayload EngFrameTooLarge EngInvariantErr eng-err-msg eng-err-code
+    EngBadPayload EngFrameTooLarge EngInvariantErr EngProfileRequired eng-err-msg eng-err-code
     TableSnap tablesnap-table tablesnap-pk-idx tablesnap-rows-checked tablesnap-rows-checked-vcache
     tablesnap-delta-rows tablesnap-delta-chunks tablesnap-packed-chunks tablesnap-tombstones tablesnap-seg-view
     tablesnap-all-delta-rows tablesnap-get-row tablesnap-get-row-vcache
@@ -24,7 +24,7 @@
     StagedEntry PubUnflushed stagedentry-snap pubunflushed-snap engine-storage-ledger engine-stage-state engine-heap-ledger
     engine-active-log-seq engine-active-log-salt engine-listed-logs engine-listed-segs engine-log-sizes
     engine-seg-format engine-vcache
-    eng-with-vcache eng-with-v2-meta eng-set-seg-format eng-with-sync-bytes
+    eng-with-vcache eng-owning-state eng-set-seg-format eng-with-sync-bytes
     CreateResult createresult-engine createresult-genesis-bytes createresult-log1-header createresult-manifest-bytes
     StageResult stageresult-engine stageresult-lsn stageresult-frame-bytes stageresult-flush-before-publish
     stageresult-dropped-pks
@@ -89,10 +89,10 @@
   ;; Fixed engine base heap overhead charged alongside serialized schema metadata from creation onward.
   (def- ENG-BASE-HEAP-BYTES () -> i64 128)
 
-  ;; Typed engine errors with constant messages and stable integer codes (1..14).
+  ;; Typed engine errors with constant messages and stable integer codes (1..15).
   (data EngErr (EngBadArg) (EngSchemaErr) (EngNotFound) (EngReadOnly) (EngPoisoned) (EngInvalidState)
     (EngRebuildFenceRequired) (EngAdmitPersistBacklog) (EngAdmitMaintenanceRequired) (EngAdmitStorageFull)
-    (EngAdmitCapacityExceeded) (EngBadPayload) (EngFrameTooLarge) (EngInvariantErr))
+    (EngAdmitCapacityExceeded) (EngBadPayload) (EngFrameTooLarge) (EngInvariantErr) (EngProfileRequired))
 
   ;; Constant error text (no value is formatted).
   (def eng-err-msg ((e EngErr)) -> str
@@ -104,14 +104,15 @@
       ((EngAdmitPersistBacklog) "adme: persist-backlog") ((EngAdmitMaintenanceRequired) "adme: maintenance-required")
       ((EngAdmitStorageFull) "adme: storage-full") ((EngAdmitCapacityExceeded) "adme: capacity-exceeded")
       ((EngBadPayload) "adme: corrupt ADMW, ADMM, ADSC, or ADRS binary payload")
-      ((EngFrameTooLarge) "adme: encoded frame exceeds 3.5 MiB limit") ((EngInvariantErr) "adme: engine invariant violation")))
-  ;; Stable integer code (1..14) for an engine error.
+      ((EngFrameTooLarge) "adme: encoded frame exceeds 3.5 MiB limit") ((EngInvariantErr) "adme: engine invariant violation")
+      ((EngProfileRequired) "adme: this database has sync, search or vector state; open it with that profile to make the checkpoint or to write synced rows")))
+  ;; Stable integer code (1..15) for an engine error.
   (def eng-err-code ((e EngErr)) -> i64
     (match e
       ((EngBadArg) 1) ((EngSchemaErr) 2) ((EngNotFound) 3) ((EngReadOnly) 4) ((EngPoisoned) 5) ((EngInvalidState) 6)
       ((EngRebuildFenceRequired) 7) ((EngAdmitPersistBacklog) 8) ((EngAdmitMaintenanceRequired) 9)
       ((EngAdmitStorageFull) 10) ((EngAdmitCapacityExceeded) 11) ((EngBadPayload) 12) ((EngFrameTooLarge) 13)
-      ((EngInvariantErr) 14)))
+      ((EngInvariantErr) 14) ((EngProfileRequired) 15)))
   ;; Immutable persistent snapshot of one table (optional lazy RowSegView + disjoint sparse delta-rows + dense 64-slot chunks).
   (struct TableSnap (table val/MobileTable) (pk-idx i64) (delta-rows (map i64 dbt/DbRow))
     (delta-chunks (map i64 (vec (? dbt/DbRow)))) (packed-chunks (map i64 cd/PackedChunk))
@@ -216,8 +217,8 @@
                  (engine-active-log-salt e) (engine-listed-logs e) (engine-listed-segs e)
                  (engine-log-sizes e) sl hl v2))
 
-  ;; Return a copy of eng with updated EngineV2Meta.
-  (def eng-with-v2-meta ((eng Engine) (v2 vv/EngineV2Meta)) -> Engine
+  ;; Return a copy of eng with updated EngineV2Meta. Private: the facts in it come only from a manifest and from replay.
+  (def- eng-with-v2-meta ((eng Engine) (v2 vv/EngineV2Meta)) -> Engine
     (eng-with-pp-meta eng (engine-last-ckpt-id eng) (engine-last-log-seq eng) (engine-pending-pub eng)
                       (engine-storage-ledger eng) (engine-heap-ledger eng) v2))
   ;; Return a copy of eng with updated sync-replica heap bytes in HeapLedger.
@@ -270,12 +271,37 @@
   (def eng-with-vcache ((eng Engine) (vc vv/VerifiedCache)) -> Engine
     (eng-with-v2-meta eng (vv/eng-v2-with-vcache (engine-v2 eng) vc)))
 
+  ;; Record that the log holds sync state, which a session that does not own it must not drop.
+  (def- eng-keep-sync ((eng Engine)) -> Engine
+    (let* ((v (engine-v2 eng)) (k (vv/eng-v2-kept v)) (k1 (vv/kept-union k (vv/KEPT-SYNC))))
+      (if (fx= k k1) eng (eng-with-v2-meta eng (vv/eng-v2-with-kept v k1)))))
+
+  ;; Declare that the caller writes the registers, search and vector entries of every checkpoint and rotation manifest
+  ;; itself, as the ADMQ profiles do. Every other session is refused where it would drop such state.
+  (def eng-owning-state ((eng Engine)) -> Engine (eng-with-v2-meta eng (vv/eng-v2-with-kept (engine-v2 eng) -1)))
+
+  ;; The one place where the facts of a manifest enter an engine: segment versions (which carry its feature flag),
+  ;; state besides rows (added to the kept bits known so far), and the last LSN that replay must reach.
+  (def- manifest-meta ((m sg/Manifest) (kept i64) (replay-end i64) (fmt i64) (vc vv/VerifiedCache)) -> vv/EngineV2Meta
+    (vv/eng-v2-make (rc/manifest-seg-vers m) fmt vc
+                    (vv/kept-union kept (rc/manifest-kept m)) replay-end))
+
+  ;; True iff the engine holds everything its logs hold. Before that, a write, checkpoint or rotation would lose the rest.
+  (def- engine-replayed-p ((eng Engine)) -> bool (fx>= (engine-published-lsn eng) (vv/eng-v2-replay-end (engine-v2 eng))))
+
+  ;; True iff an op writes a row of a synced table.
+  (def- ops-synced-p ((tbls (map i64 TableSnap)) (ops (list cd/WriteOp))) -> bool
+    (if (null ops) nil
+      (let ((ts (map-get-or tbls (match (car ops) ((cd/OpPut t0 _) t0) ((cd/OpDel t0 _) t0)) nil)))
+        (if (or (null ts) (match (val/mobiletable-sync-gran (tablesnap-table ts)) ((val/SyncLocal) t) (_ nil)))
+          (ops-synced-p tbls (cdr ops)) t))))
+
   ;; True iff a rebuild migration fence checkpoint is still required (`rebuild-fence-lsn > 0`).
   (def engine-rebuild-fence-pending ((eng Engine)) -> bool (fx> (engine-rebuild-fence-lsn eng) 0))
 
   ;; Open-phase migrations require a quiet engine between operations.
   (def- engine-migration-quiet-p ((eng Engine)) -> bool
-    (and (engine-open-phase eng) (null (engine-staged eng)) (null (engine-pub-unflushed eng))
+    (and (engine-open-phase eng) (engine-replayed-p eng) (null (engine-staged eng)) (null (engine-pub-unflushed eng))
          (match (engine-pending-pub eng) ((PubNone) t) (_ nil))))
 
   ;; A quiet, durable rebuild fence can be cleared by publishing a checkpoint.
@@ -463,19 +489,20 @@
                  (with-engine hl1 (check-and-build-heap hl0 snap nil nil (PubNone) est)
                    (eng-create-files snap hl1 est mode cls heap-budget replica-id salt1))))))))))
 
-  ;; Open an empty recovery handle in open-phase with explicit ADMS v2 metadata (feat-flags, seg-vers, seg-format, vcache).
-  (def eng-open-for-recovery-v2 ((genesis-bytes str) (gc-headroom i64) (active-log-seq i64) (active-log-salt str)
-                                 (listed-logs (list sg/LogEntry)) (listed-segs (list sg/SegEntry))
-                                 (log-sizes (map i64 i64)) (manifest-gen i64) (selected-slot i64)
-                                 (max-seen-ckpt-id i64) (max-seen-log-seq i64) (read-only bool)
-                                 (v2 vv/EngineV2Meta)) -> (res/Result Engine EngErr)
+  ;; Open an empty recovery handle in open-phase for the database that manifest m describes. `rend` is the last LSN that
+  ;; replay must reach (negative when nobody knows what the logs hold).
+  (def- open-recovery ((m sg/Manifest) (rend i64) (genesis-bytes str) (gc-headroom i64) (log-sizes (map i64 i64))
+                       (selected-slot i64) (max-seen-ckpt-id i64) (max-seen-log-seq i64) (read-only bool) (seg-format i64)
+                       (vc vv/VerifiedCache)) -> (res/Result Engine EngErr)
+    (let* ((listed-logs (sg/manifest-logs m)) (listed-segs (sg/manifest-segs m)) (active-log-seq (sg/manifest-active-log-seq m))
+           (ale (rc/active-log listed-logs active-log-seq)) (manifest-gen (sg/manifest-generation m))
+           (active-log-salt (if (null ale) "" (sg/logentry-salt ale))))
     (cond
       ((fx< (len genesis-bytes) 0)
-       (eng-open-for-recovery-v2 genesis-bytes gc-headroom active-log-seq active-log-salt listed-logs listed-segs
-                                 log-sizes manifest-gen selected-slot max-seen-ckpt-id max-seen-log-seq read-only v2))
-      ((or (fx< gc-headroom 0) (fx< active-log-seq 1) (not (fx= (len active-log-salt) 8))
-           (null listed-logs) (fx> (len listed-logs) (ad/ADMIT-MAX-TOTAL-LOGS))
-           (not (rc/last-log-matches-p listed-logs active-log-seq active-log-salt))
+       (open-recovery m rend genesis-bytes gc-headroom log-sizes selected-slot max-seen-ckpt-id max-seen-log-seq read-only
+                      seg-format vc))
+      ((or (fx< gc-headroom 0) (fx< active-log-seq 1) (not (fx= (len active-log-salt) 8)) (fx< rend 0)
+           (fx> (len listed-logs) (ad/ADMIT-MAX-TOTAL-LOGS))
            (null listed-segs) (fx> (len listed-segs) (ad/ADMIT-MAX-SEGS))
            (fx< manifest-gen 1) (fx> manifest-gen (dbt/DB-U60-MAX))
            (and (not (fx= selected-slot 0)) (not (fx= selected-slot 1)))
@@ -502,7 +529,7 @@
                          (let* ((sver (cd/adscpayload-schema-version sc)) (sfp (cd/adscpayload-schema-fp sc))
                                 (snap (make-dbsnap sver sfp adsc-b tmap 0))
                                 (hl0 (ad/make-heapledger bud gc-headroom 0 0 0 0 0 0))
-                                (est (snap-ckpt-est-for-fmt snap (vv/eng-v2-seg-format v2)))
+                                (est (snap-ckpt-est-for-fmt snap (if (fx= seg-format 2) 2 1)))
                                 (ro-empty (and read-only (fx= (map-len log-sizes) 0)))
                                 (act-b (if ro-empty 0 (get log-sizes active-log-seq)))
                                 (closed-b (if ro-empty 0 (rc/sum-closed-logs listed-logs active-log-seq log-sizes 0)))
@@ -516,59 +543,71 @@
                                                     listed-logs listed-segs log-sizes
                                                     (ad/make-storageledger 0 0 0 0 nil 0 0 est act-b (len listed-logs)
                                                                            (len listed-segs) 0 nil closed-b rep-s)
-                                                    (ad/make-stagestate 0 0 0 0 nil) hl1 v2)))))))))))))))))
+                                                    (ad/make-stagestate 0 0 0 0 nil) hl1
+                                                    (manifest-meta m 0 rend seg-format vc)))))))))))))))))))
 
-  ;; Open an empty recovery handle in open-phase (default ADMS v1 metadata compatibility wrapper).
-  (def eng-open-for-recovery ((genesis-bytes str) (gc-headroom i64) (active-log-seq i64) (active-log-salt str)
-                              (listed-logs (list sg/LogEntry)) (listed-segs (list sg/SegEntry))
-                              (log-sizes (map i64 i64)) (manifest-gen i64) (selected-slot i64)
-                              (max-seen-ckpt-id i64) (max-seen-log-seq i64) (read-only bool))
+  ;; Open a recovery handle for the files that manifest m describes. rep is the scan of its logs; nil is allowed when the
+  ;; handle is read-only. A session on it knows no sync, search or vector state, so it refuses to write a checkpoint over
+  ;; a database that has any.
+  (def eng-open-for-recovery ((m sg/Manifest) (rep (? rc/ReplayResult)) (genesis-bytes str) (gc-headroom i64)
+                              (log-sizes (map i64 i64)) (selected-slot i64) (max-seen-ckpt-id i64) (max-seen-log-seq i64)
+                              (read-only bool)) -> (res/Result Engine EngErr)
+    (open-recovery m (cond ((not (null rep)) (rc/manifest-replay-end m rep log-sizes)) (read-only (dbt/DB-U60-MAX)) (t -1))
+                   genesis-bytes gc-headroom log-sizes selected-slot max-seen-ckpt-id max-seen-log-seq read-only 1
+                   (vv/vv-cache-new 0)))
+
+  ;; Open a read-only recovery handle whose logs are still to be streamed, with a row format and vcache of the caller.
+  ;; eng-promote-writable-open makes it writable once everything is replayed.
+  (def eng-open-for-recovery-v2 ((m sg/Manifest) (genesis-bytes str) (gc-headroom i64) (selected-slot i64)
+                                 (max-seen-ckpt-id i64) (max-seen-log-seq i64) (seg-format i64) (vc vv/VerifiedCache))
       -> (res/Result Engine EngErr)
-    (eng-open-for-recovery-v2 genesis-bytes gc-headroom active-log-seq active-log-salt listed-logs listed-segs
-                              log-sizes manifest-gen selected-slot max-seen-ckpt-id max-seen-log-seq read-only
-                              (vv/eng-v2-default)))
+    (open-recovery m (dbt/DB-U60-MAX) genesis-bytes gc-headroom (map) selected-slot max-seen-ckpt-id max-seen-log-seq t
+                   seg-format vc))
 
   ;; Promote an already-opened recovery Engine (from finalize-load) directly to a writable open-end Engine,
   ;; reusing its loaded RowSegViews and populated VerifiedCache without reminting gen-tags or re-replaying logs.
-  (def eng-promote-writable-open ((eng Engine) (nseq i64) (nsalt str) (listed-logs (list sg/LogEntry))
-                                  (listed-segs (list sg/SegEntry)) (log-sizes (map i64 i64)) (mgen i64)
-                                  (tslot i64) (max-ckpt-id i64) (feat-flags i64) (fence-req bool))
-      -> (res/Result Engine EngErr)
+  ;; m is the open-end manifest: its fresh active log must hold only a header and start right after the last LSN that
+  ;; eng replayed, which proves that nothing in the older logs was skipped.
+  (def eng-promote-writable-open ((eng Engine) (m sg/Manifest) (log-sizes (map i64 i64)) (tslot i64) (max-ckpt-id i64)
+                                  (fence-req bool)) -> (res/Result Engine EngErr)
     (let* ((snap (engine-pub-snap eng)) (plsn (engine-published-lsn eng))
+           (listed-logs (sg/manifest-logs m)) (listed-segs (sg/manifest-segs m)) (nseq (sg/manifest-active-log-seq m))
+           (ale (rc/active-log listed-logs nseq))
            (lcid (if (fx> max-ckpt-id (engine-last-ckpt-id eng)) max-ckpt-id (engine-last-ckpt-id eng)))
            (est (snap-ckpt-est-for-fmt snap (engine-seg-format eng)))
            (act-b (get-or log-sizes nseq -1))
            (closed-b (rc/sum-closed-logs listed-logs nseq log-sizes 0))
            (rep-s (rc/sum-replaceable-segs listed-segs 0)))
       (cond
-        ((or (engine-poisoned eng) (not (engine-open-phase eng)) (null listed-logs) (null listed-segs)
-             (fx< est 0) (fx< act-b 0) (fx< closed-b 0) (fx< rep-s 0)
+        ((or (engine-poisoned eng) (not (engine-open-phase eng)) (null ale) (null listed-segs)
+             (fx< est 0) (fx< closed-b 0) (fx< rep-s 0)
              (fx> (fx- (sg/logentry-first-lsn (car listed-logs)) 1) (engine-cut-lsn eng))
-             (fx< (engine-next-lsn eng) (rc/last-log-first-lsn listed-logs)))
+             (not (fx= act-b (lg/ADML-HEADER-BYTES))) (not (fx= (engine-next-lsn eng) (sg/logentry-first-lsn ale)))
+             (fx< plsn (sg/manifest-durable-frontier m)))
          (res/Err (EngInvalidState)))
         (t
          (with-ok hl1 (check-and-build-heap (engine-heap-ledger eng) snap nil nil (PubNone) 0)
            (let* ((sl (ad/make-storageledger 0 0 0 0 nil 0 0 est act-b (len listed-logs)
                                              (len listed-segs) 0 nil closed-b rep-s))
-                  (v2n (vv/eng-v2-make feat-flags (engine-listed-seg-vers eng) (engine-seg-format eng)
-                                       (engine-vcache eng)))
+                  (v2n (manifest-meta m (vv/eng-v2-kept (engine-v2 eng)) plsn (engine-seg-format eng) (engine-vcache eng)))
                   (flsn (if fence-req (if (fx> plsn 0) plsn 1) (engine-rebuild-fence-lsn eng))))
              (res/Ok (make-engine (engine-dur-mode eng) (engine-dur-class eng) (engine-heap-budget eng)
                                   (engine-replica-id eng) nil nil nil flsn plsn plsn
                                   (engine-cut-lsn eng) (engine-cut-schema-fp eng) (engine-cut-schema-version eng)
-                                  (engine-next-lsn eng) mgen tslot lcid nseq (PubNone) snap snap snap nil nil
-                                  nseq nsalt listed-logs listed-segs log-sizes sl (ad/make-stagestate 0 0 0 0 nil)
+                                  (engine-next-lsn eng) (sg/manifest-generation m) tslot lcid nseq (PubNone) snap snap snap
+                                  nil nil nseq (sg/logentry-salt ale) listed-logs listed-segs log-sizes sl (ad/make-stagestate 0 0 0 0 nil)
                                   hl1 v2n))))))))
 
   ;; One-way transition out of open-time phase (cannot be re-entered; requires quiescent handle with no pending pub).
   (def eng-finish-open-phase ((eng Engine)) -> (res/Result Engine EngErr)
-    (let ((logs (engine-listed-logs eng)))
+    (let* ((logs (engine-listed-logs eng)) (ale (rc/active-log logs (engine-active-log-seq eng))))
       (cond
         ((engine-poisoned eng) (eng-err (EngPoisoned)))
         ((or (not (engine-open-phase eng)) (not (null (engine-staged eng))) (not (null (engine-pub-unflushed eng)))
              (match (engine-pending-pub eng) ((PubNone) nil) (_ t))
-             (null logs) (fx> (fx- (sg/logentry-first-lsn (car logs)) 1) (engine-cut-lsn eng))
-             (fx< (engine-next-lsn eng) (rc/last-log-first-lsn logs)))
+             (null ale) (fx> (fx- (sg/logentry-first-lsn (car logs)) 1) (engine-cut-lsn eng))
+             (fx< (engine-next-lsn eng) (sg/logentry-first-lsn ale))
+             (and (not (engine-read-only eng)) (not (engine-replayed-p eng))))
          (eng-err (EngInvalidState)))
         (t (res/Ok (make-engine (engine-dur-mode eng) (engine-dur-class eng) (engine-heap-budget eng)
                                 (engine-replica-id eng) (engine-read-only eng) nil nil
@@ -862,21 +901,26 @@
     (match (lg/adml-frame-encode (engine-active-log-salt eng) op (engine-next-lsn eng) pay)
       ((res/Err _) (res/Err (EngFrameTooLarge)))
       ((res/Ok frame-b) (stage-frame-ready eng next-snap rep-bytes drops frame-b (len pay) force-flush free-bytes))))
-  ;; Validate common staging preconditions shared by `eng-stage-write*` and `eng-stage-custom-frame*`.
-  (def- check-stage-preconds ((eng Engine) (bad-arg bool) (free-bytes i64)) -> (? EngErr)
+  ;; Validate common staging preconditions shared by `eng-stage-write*` and `eng-stage-custom-frame*`. Sync frames belong
+  ;; to the session that owns the registers. A synced row written by another session would have no version; as long as
+  ;; there is no sync state, the first open with sync gives it one.
+  (def- check-stage-preconds ((eng Engine) (bad-arg bool) (ops (list cd/WriteOp)) (sync-op bool) (free-bytes i64)) -> (? EngErr)
     (cond
       ((engine-poisoned eng) (EngPoisoned)) ((engine-read-only eng) (EngReadOnly))
       ((or (engine-open-phase eng) (pub-rotate-pending-p (engine-pending-pub eng))) (EngInvalidState))
       ((engine-rebuild-fence-pending eng) (EngRebuildFenceRequired))
       ((or bad-arg (fx< free-bytes 0)) (EngBadArg))
       ((fx>= (engine-next-lsn eng) (dbt/DB-U60-MAX)) (EngAdmitCapacityExceeded))
+      ((if sync-op (fx>= (vv/eng-v2-kept (engine-v2 eng)) 0)
+         (and (vv/eng-v2-keeps-p (engine-v2 eng) (vv/KEPT-SYNC)) (ops-synced-p (dbsnap-tables (engine-pub-snap eng)) ops)))
+       (EngProfileRequired))
       (t nil)))
   ;; Shared implementation for `eng-stage-write*`: when nofb is true skips ADML allocation and returns (sr . plen);
   ;; when nofb is false returns split (StageResult with raw0 . fcrc) to avoid an extra 85 KiB copy.
   (def- eng-stage-write-core ((eng Engine) (ops (list cd/WriteOp)) (free-bytes i64) (td bool) (pidxs (list i64))
                               (nofb bool)) -> (vv/VblkResult (res/Result (pair StageResult i64) EngErr))
     (let* ((vc0 (engine-vcache eng)) (nops (len ops))
-           (pe (check-stage-preconds eng (or (fx< nops 1) (fx> nops (val/MAX-WRITE-BATCH-ROWS))) free-bytes)))
+           (pe (check-stage-preconds eng (or (fx< nops 1) (fx> nops (val/MAX-WRITE-BATCH-ROWS))) ops nil free-bytes)))
       (if (not (null pe)) (vv/make-vblkresult vc0 nil nil (res/Err pe))
         (let* ((s0 (engine-staged-head-snap eng))
                (ar (apply-ops-cached s0 (dbsnap-tables s0) (dbsnap-total-live-bytes s0) ops 0 td 0 pidxs nil vc0 nil)))
@@ -932,9 +976,10 @@
     (if (fx< (len pay) 0)
       (eng-stage-custom-frame-impl eng op ops pay force-flush free-bytes td pidxs)
       (let* ((vc0 (engine-vcache eng))
-             (bad-op (not (or (fx= op (lg/ADML-OP-SYNC-MERGE)) (fx= op (lg/ADML-OP-GROUP))
-                              (fx= op (lg/ADML-OP-CHECKPOINT-MARKER)))))
-             (pe (check-stage-preconds eng (or bad-op (fx> (len ops) (val/MAX-WRITE-BATCH-ROWS))) free-bytes)))
+             (merge (fx= op (lg/ADML-OP-SYNC-MERGE))) (sync-op (or merge (fx= op (lg/ADML-OP-GROUP))))
+             ;; Only a merge frame carries rows: rows staged with another frame would never reach the log.
+             (bad-op (or (not (or sync-op (fx= op (lg/ADML-OP-CHECKPOINT-MARKER)))) (and (not merge) (not (null ops)))))
+             (pe (check-stage-preconds eng (or bad-op (fx> (len ops) (val/MAX-WRITE-BATCH-ROWS))) ops sync-op free-bytes)))
         (if (not (null pe))
           (eng-vblk-err vc0 nil nil pe)
           (let* ((s0 (engine-staged-head-snap eng))
@@ -1150,9 +1195,11 @@
       ((fx< (len new-salt) 0) (eng-rotate-start eng new-seq new-salt))
       ((engine-poisoned eng) (eng-err (EngPoisoned)))
       ((engine-read-only eng) (eng-err (EngReadOnly)))
-      ((or (match (engine-pending-pub eng) ((PubNone) nil) (_ t)) (not (null (engine-staged eng)))
+      ((or (match (engine-pending-pub eng) ((PubNone) nil) (_ t)) (not (null (engine-staged eng))) (not (engine-replayed-p eng))
            (and (not (fx= (engine-dur-mode eng) (sg/DUR-MODE-NONE))) (not (null (engine-pub-unflushed eng)))))
        (eng-err (EngInvalidState)))
+      ;; The rotated manifest of an engine-level session lists no structures.
+      ((vv/eng-v2-keeps-p (engine-v2 eng) (vv/KEPT-INDEX)) (eng-err (EngProfileRequired)))
       ((or (fx<= new-seq (engine-last-log-seq eng)) (not (dbt/db-u60-valid-p new-seq))
            (not (fx= (len new-salt) 8)) (rc/salt-in-logs-p (engine-listed-logs eng) new-salt)) (eng-err (EngBadArg)))
       ((fx>= (len (engine-listed-logs eng)) (ad/ADMIT-MAX-OP-LOGS)) (eng-err (EngAdmitMaintenanceRequired)))
@@ -1217,7 +1264,10 @@
         ((fx< (len (engine-cut-schema-fp eng)) 0) (ckpt-v2-w eng ckpt-id free-bytes fmt-override rot-seq rot-salt))
         ((engine-poisoned eng) (eng-vblk-err vc0 nil nil (EngPoisoned)))
         ((engine-read-only eng) (eng-vblk-err vc0 nil nil (EngReadOnly)))
-        ((or (match (engine-pending-pub eng) ((PubNone) nil) (_ t)) (ad/storageledger-ckpt-active (engine-storage-ledger eng)))
+        ((vv/eng-v2-keeps-p (engine-v2 eng) (fx+ (vv/KEPT-SYNC) (vv/KEPT-INDEX)))
+         (eng-vblk-err vc0 nil nil (EngProfileRequired)))
+        ((or (match (engine-pending-pub eng) ((PubNone) nil) (_ t)) (ad/storageledger-ckpt-active (engine-storage-ledger eng))
+             (not (engine-replayed-p eng)))
          (eng-vblk-err vc0 nil nil (EngInvalidState)))
         ((or (fx<= ckpt-id (engine-last-ckpt-id eng)) (not (dbt/db-u60-valid-p ckpt-id)) (fx< free-bytes 0)
              (and (not (fx= eff-fmt 1)) (not (fx= eff-fmt 2))) rot-bad) (eng-vblk-err vc0 nil nil (EngBadArg)))
@@ -1428,8 +1478,7 @@
                             (hl1 (recompute-heap (engine-heap-ledger eng) (engine-staged-head-snap eng)
                                                  (engine-pub-unflushed eng) (engine-staged eng) (PubNone)))
                             (new-vers (sg/seg-vers-update-for-segs nsegs (engine-listed-seg-vers eng) sn sfmt))
-                            (v2n (vv/eng-v2-with-manifest-vers (engine-v2 eng)
-                                                               (sg/compute-feat-flags nsegs new-vers) new-vers))
+                            (v2n (vv/eng-v2-with-manifest-vers (engine-v2 eng) new-vers))
                             (eng1 (eng-upd-lay eng next-flsn cut cfp cver pgen ts (engine-last-ckpt-id eng)
                                                (engine-last-log-seq eng) (PubNone) (engine-pub-snap eng)
                                                (engine-dur-snap eng) (engine-staged-head-snap eng) aseq
@@ -1888,11 +1937,12 @@
                ((or (and (fx= ver 1) (not (fx= (fx+ 24 (fx+ al cl)) plen)))
                     (and (fx= ver 2) (or (fx<= cl 0) (fx> cl 4096) (fx> (fx+ 24 al) plen) (not (cd/adsm-v2-chunks-valid-p payload (fx+ 24 al) plen cl))))
                     (and (not (fx= ver 1)) (not (fx= ver 2)))) (eng-err (EngBadPayload)))
-               ((fx= al 0) (replay-ops-frame eng nil lsn plen confirm-durable allow-compact))
+               ((fx= al 0) (replay-ops-frame (eng-keep-sync eng) nil lsn plen confirm-durable allow-compact))
                (t (match (cd/admw-decode (sub payload 24 (fx+ 24 al))) ((res/Err e) (eng-err (map-codec-err e)))
-                    ((res/Ok ops) (replay-ops-frame eng ops lsn plen confirm-durable allow-compact)))))))))
+                    ((res/Ok ops) (replay-ops-frame (eng-keep-sync eng) ops lsn plen confirm-durable allow-compact)))))))))
       ((or (fx= op (lg/ADML-OP-GROUP)) (fx= op (lg/ADML-OP-CHECKPOINT-MARKER)))
-       (replay-ops-frame eng nil lsn (len payload) confirm-durable allow-compact))
+       (replay-ops-frame (if (fx= op (lg/ADML-OP-GROUP)) (eng-keep-sync eng) eng) nil lsn (len payload)
+                         confirm-durable allow-compact))
       ((fx= op (lg/ADML-OP-MIGRATE))
        (with-codec admm (cd/admm-decode payload)
          (let* ((sc (cd/admmpayload-schema admm)) (cur (engine-pub-snap eng)) (old-tbls (dbsnap-tables cur))

@@ -198,11 +198,28 @@
     -> (res/Result en/CreateResult en/EngErr)
   (en/eng-create tbls 1 dur dur bud 0 rep salt))
 
+;; Manifest of generation mgen that lists logs and segs, with the schema of eng and nothing durable beyond cut.
+(def- mk-man ((eng en/Engine) (logs (list sg/LogEntry)) (segs (list sg/SegEntry)) (mgen i64) (cut i64)) -> sg/Manifest
+  (let ((s (en/engine-pub-snap eng)))
+    (sg/make-manifest mgen (en/engine-dur-mode eng) (en/engine-dur-class eng) 8388608 (en/dbsnap-schema-fp s)
+                      (en/dbsnap-schema-version s) cut cut (sg/logentry-seq (car (reverse logs))) nil segs logs)))
+
+;; Scan of logs that ended at LSN end in every one of them, before a torn tail.
+(def- mk-scan ((logs (list sg/LogEntry)) (end i64) (acc (list rc/ClosedLog))) -> rc/ReplayResult
+  (if (null logs) (rc/make-replayresult nil end (reverse acc) t)
+    (mk-scan (cdr logs) end (cons (rc/make-closedlog (car logs) end) acc))))
+
+;; Open recovery handle for logs and segs whose scan found no frame.
+(def- open-listed ((gen str) (gch i64) (eng en/Engine) (logs (list sg/LogEntry)) (segs (list sg/SegEntry)) (lsz (map i64 i64))
+                   (mgen i64) (slot i64) (cid i64) (ro bool)) -> (res/Result en/Engine en/EngErr)
+  (let ((m (mk-man eng logs segs mgen 0)))
+    (en/eng-open-for-recovery m (mk-scan logs 0 nil) gen gch lsz slot cid (sg/manifest-active-log-seq m) ro)))
+
 ;; Open recovery handle using ref's log/seg listings with customizable salt, manifest-gen, slot, ckpt-id, and read-only flag.
 (def- open-rec-ex ((gen str) (ref en/Engine) (salt str) (mgen i64) (slot i64) (cid i64) (ro bool))
     -> (res/Result en/Engine en/EngErr)
-  (en/eng-open-for-recovery gen 0 1 salt (en/engine-listed-logs ref) (en/engine-listed-segs ref)
-                            (en/engine-log-sizes ref) mgen slot cid 1 ro))
+  (if (not (equal salt (en/engine-active-log-salt ref))) (res/Err (en/EngBadArg))
+    (open-listed gen 0 ref (en/engine-listed-logs ref) (en/engine-listed-segs ref) (en/engine-log-sizes ref) mgen slot cid ro)))
 
 ;; Open default RW recovery handle (salt="SALT0001", mgen=1, slot=0, cid=0) using ref's log/seg listings.
 (def- open-rec ((gen str) (ref en/Engine)) -> (res/Result en/Engine en/EngErr)
@@ -302,13 +319,14 @@
   (let* ((ta (mk-tbl 1 "local_a" (val/SyncLocal) 'local 64))
          (tb (mk-tbl 1 "local_b" (val/SyncLocal) 'local 64))
          (t40 (mk-many-tbls 1 40 nil)))
-    (and (chk "all 14 EngErr codes and constant messages"
+    (and (chk "all 15 EngErr codes and constant messages"
               (and (check-err-codes :ctor
                      (((en/EngBadArg) 1) ((en/EngSchemaErr) 2) ((en/EngNotFound) 3) ((en/EngReadOnly) 4)
                       ((en/EngPoisoned) 5) ((en/EngInvalidState) 6) ((en/EngRebuildFenceRequired) 7)
                       ((en/EngAdmitPersistBacklog) 8) ((en/EngAdmitMaintenanceRequired) 9)
                       ((en/EngAdmitStorageFull) 10) ((en/EngAdmitCapacityExceeded) 11)
-                      ((en/EngBadPayload) 12) ((en/EngFrameTooLarge) 13) ((en/EngInvariantErr) 14)))
+                      ((en/EngBadPayload) 12) ((en/EngFrameTooLarge) 13) ((en/EngInvariantErr) 14)
+                      ((en/EngProfileRequired) 15)))
                    (fx> (len (en/eng-err-msg (en/EngPoisoned))) 5)))
          (chk "eng-create rejects 1-byte budget (11), bad replica-id (1), and distinguishes local schemas in genesis"
               (and (err= (mk-eng (list ta) 2 1 99 "SALT0001") 11)
@@ -715,10 +733,9 @@
                 (ok-let* ((ro (open-rec-ex gen-b e0 "SALT0001" 1 0 0 t))
                           (rlive (en/eng-finish-open-phase ro)))
                   (err= (en/eng-stage-write rlive (del1 1) 4000000) 4))
-                ;; 13-log open + eng-ckpt-start at cut=0 fails (EngAdmitMaintenanceRequired = 9):
-                (ok-let* ((e13 (en/eng-open-for-recovery gen-b 0 13 "SLT00013" (car p13)
-                                 (en/engine-listed-segs e0) (cdr p13) 1 0 0 13 nil)))
-                  (err= (en/eng-ckpt-start e13 1 4000000) 9))
+                ;; 13 listed logs that replay has not reached: a checkpoint would cut the database at LSN 0 (6).
+                (ok-let* ((e13 (open-listed gen-b 0 e0 (car p13) (en/engine-listed-segs e0) (cdr p13) 1 0 0 nil)))
+                  (err= (en/eng-ckpt-start e13 1 4000000) 6))
                 ;; Replay write OOM (11) & storage-ledger.max-recoverable-ckpt advance on normal replay:
                 (ok-let* ((sbig (en/eng-stage-write e0 (put1 1 (fill-b 65 20000)) 4000000))
                           (:let pay (frame-payload (en/stageresult-frame-bytes sbig))))
@@ -848,21 +865,18 @@
                    (:let seg-bfp (adms-rehdr (en/ckptstartresult-seg-bytes ck) 2 bad-fp 1 0 1))
                    (ro (open-rec gen-b e0)))
            (err= (en/eng-load-row-segment ro seg-bfp) 2))
-         ;; 2. Normal-mode checkpoint retaining a closed log above cut -> reclaimable-log-bytes > 0!
-         ;;    AND rotation publication advances manifest-gen!
+         ;; 2. Rotation publication advances manifest-gen, and a checkpoint before replay has reached the end of the
+         ;;    listed logs is refused: it would list rows that are older than the logs promise!
          (ok-let* ((cr (mk-eng (list t1) 1 2097152 7 "SALT0001"))
                    (e1 (put-append-flush (en/createresult-engine cr) (put1 1 "a") 4000000))
-                   ;; Rotate to log-2 (gen 1 -> 2), then open a 3-log layout and checkpoint at cut=0 (retaining 350 B):
                    (e2 (full-rotate e1 2 "SALT0002"))
                    (:check (fx= (en/engine-manifest-gen e2) 2))
-                   (r3 (en/eng-open-for-recovery (en/createresult-genesis-bytes cr) 0 3 "SALT0003"
+                   (r3 (open-listed (en/createresult-genesis-bytes cr) 0 e2
                          (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 1)
                                (sg/make-logentry 2 "log-2.adml" "SALT0002" 2 5)
                                (sg/make-logentry 3 "log-3.adml" "SALT0003" 6 0))
-                         (en/engine-listed-segs e2) (put (put (put (map) 1 100) 2 250) 3 36) 2 1 0 3 nil))
-                   ;; Checkpoint at cut=0 keeps log-1 (100 B) and log-2 (250 B) -> reclaimable-log-bytes == 350!
-                   (mp (full-ckpt r3 1 4000000)))
-           (fx= (ad/storageledger-reclaimable-log-bytes (en/engine-storage-ledger (en/manifestpubresult-engine mp))) 350))
+                         (en/engine-listed-segs e2) (put (put (put (map) 1 100) 2 250) 3 36) 2 1 0 nil)))
+           (err= (en/eng-ckpt-start r3 1 4000000) 6))
          ;; 3. Normal-mode pub-unflushed retained blocks follow-up stage (kills sum-unfl-retained):
          ;;    AND pending-ckpt heap charge rejects eng-ckpt-start when seg-bytes exceeds spare heap!
          (ok-let* ((cr0 (mk-eng (list t1) 1 200000 7 "SALT0001"))
@@ -1095,13 +1109,11 @@
               (:let lsz-2 (put (put (map) 1 100) 2 36)))
       (and ;; 1. Un-loaded checkpoint gap (log-2 first-lsn=10) rejects premature eng-finish-open-phase (6) & cut=0 seg (12):
            (ok-let* ((ck0 (en/eng-ckpt-start e0 1 4000000))
-                     (ro-gap (en/eng-open-for-recovery gen-b 0 2 "SALT0002" logs-gap (en/engine-listed-segs e0)
-                               lsz-gap 2 1 1 2 nil)))
+                     (ro-gap (open-listed gen-b 0 e0 logs-gap (en/engine-listed-segs e0) lsz-gap 2 1 1 nil)))
              (and (err= (en/eng-finish-open-phase ro-gap) 6)
                   (err= (en/eng-load-row-segment ro-gap (en/ckptstartresult-seg-bytes ck0)) 12)))
            ;; 2. Un-replayed multi-log chain (next-lsn=1 < active log-2 first-lsn=6) rejects eng-finish-open-phase (6):
-           (ok-let* ((ro-2 (en/eng-open-for-recovery gen-b 0 2 "SALT0002" logs-2 (en/engine-listed-segs e0)
-                             lsz-2 2 1 0 2 nil)))
+           (ok-let* ((ro-2 (open-listed gen-b 0 e0 logs-2 (en/engine-listed-segs e0) lsz-2 2 1 0 nil)))
              (err= (en/eng-finish-open-phase ro-2) 6))
            ;; 3. Migration adding 'text alias col then replaying subsequent ADSC ('str) migration succeeds (0)!
            (ok-let* ((ro (open-rec gen-b e0))
@@ -1367,9 +1379,9 @@
     (res/Ok (cons ef pay))))
 
 ;; Replay confirmed frame(s) then 1 unconfirmed frame on RO recovery, returning t iff the unconfirmed frame fails 111.
-(def- ro-unconf-fails-cap ((gen str) (gch i64) (logs (list sg/LogEntry)) (segs (list sg/SegEntry))
+(def- ro-unconf-fails-cap ((eng en/Engine) (gen str) (gch i64) (logs (list sg/LogEntry)) (segs (list sg/SegEntry))
                            (seg1 str) (hm bool) (p-pre (? str)) (p2 str) (p3 str)) -> bool
-  (ok-let* ((r0 (en/eng-open-for-recovery gen gch 1 "SALT0012" logs segs (map) 1 0 1 1 t))
+  (ok-let* ((r0 (open-listed gen gch eng logs segs (map) 1 0 1 t))
             (r1 (en/eng-load-row-segment-ext-v2-pre r0 "" (ext-bytes-from-str seg1) 0 hm 1 nil))
             (:let l2 (if (null p-pre) 2 3))
             (rx (if (null p-pre) (res/Ok r1) (replay-wc r1 2 p-pre t)))
@@ -1380,14 +1392,14 @@
 
 ;; Helper for Group 12: verify (a) unconfirmed RO replay with pinned==0 fails closed when ret-ds exceeds budget
 ;; and (b) host-mapped RowSegView with pinned>0 is never compacted to drop ret-ds.
-(def- check-compact-hm-and-did-guards ((gen str) (seg1 str) (logs (list sg/LogEntry)) (segs (list sg/SegEntry))
+(def- check-compact-hm-and-did-guards ((eng en/Engine) (gen str) (seg1 str) (logs (list sg/LogEntry)) (segs (list sg/SegEntry))
                                        (b12k str)) -> bool
   (let ((pa (ok-str (cd/admw-encode (put1 4 b12k))))
         (pb (ok-str (cd/admw-encode (put1 5 b12k))))
         (pdel (ok-str (cd/admw-encode (list (cd/OpDel 1 1) (cd/OpDel 1 2) (cd/OpDel 1 3)))))
         (p14 (ok-str (cd/admw-encode (put1 4 (fill-b 68 14000))))))
-    (and (ro-unconf-fails-cap gen 30000 logs segs seg1 nil nil pa pb)
-         (ro-unconf-fails-cap gen 64000 logs segs seg1 t pdel p14 pb))))
+    (and (ro-unconf-fails-cap eng gen 30000 logs segs seg1 nil nil pa pb)
+         (ro-unconf-fails-cap eng gen 64000 logs segs seg1 t pdel p14 pb))))
 
 ;; Group 12: finish-replay-snap heap-backed RowSegView compaction under overwrite pressure, host-mapped skip,
 ;; did-compaction guard on ret-ds, and RO vs RW empty log-sizes guard in eng-open-for-recovery.
@@ -1407,10 +1419,10 @@
               (pr4 (stage-flush-pay (car pr3) (put1 3 b12k)))
               (:let logs (en/engine-listed-logs e1))
               (:let segs (en/engine-listed-segs e1))
-              (:let ro-ok (res/ok-p (en/eng-open-for-recovery gen 0 1 "SALT0012" logs segs (map) 1 0 1 1 t)))
-              (:let rw-err (res/err-p (en/eng-open-for-recovery gen 0 1 "SALT0012" logs segs (map) 1 0 1 1 nil)))
+              (:let ro-ok (res/ok-p (open-listed gen 0 e1 logs segs (map) 1 0 1 t)))
+              (:let rw-err (res/err-p (open-listed gen 0 e1 logs segs (map) 1 0 1 nil)))
               (:let compact-ok
-                (ok-let* ((r0 (en/eng-open-for-recovery gen 35000 1 "SALT0012" logs segs (map) 1 0 1 1 t))
+                (ok-let* ((r0 (open-listed gen 35000 e1 logs segs (map) 1 0 1 t))
                           (r1 (en/eng-load-row-segment r0 seg1))
                           ;; Replay LSN 2,3,4 unconfirmed (compacts on LSN 4), then LSN 5 unconfirmed (rel-ds avoids double charge)!
                           (r2 (replay-wc r1 2 (cdr pr2) nil))
@@ -1420,7 +1432,7 @@
                           (:let ts5 (tbl1 r5)))
                   (and (null (en/tablesnap-seg-view ts5)) (fx= (en/tablesnap-pinned-seg-bytes ts5) 0)
                        (fx= (en/tablesnap-row-count ts5) 3) (fx= (en/engine-durable-frontier r5) 1))))
-              (:let guards-ok (check-compact-hm-and-did-guards gen seg1 logs segs b12k)))
+              (:let guards-ok (check-compact-hm-and-did-guards e1 gen seg1 logs segs b12k)))
       (and (chk "RO open allows empty log-sizes; RW rejects" (and ro-ok rw-err))
            (chk "finish-replay-snap compacts dead pinned heap RowSegView" compact-ok)
            (chk "host-mapped skip and did-compaction ret-ds guard fail closed" guards-ok)))))

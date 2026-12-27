@@ -12,8 +12,8 @@
     r2extstate-open-search-defs r2extstate-ckpt-active r2extstate-ckpt-out-segs
     r2extstate-ckpt-rebased-snap
     r2extstate-open-verify r2extstate-seg-format r2extstate-verified-blocks
-    r2extstate-corrupt-segs r2extstate-loaded-seg-vers r2extstate-log-stream r2extstate-sync-frs
-    r2-init-open r2-with-loaded-mapped r2-upd-meta r2-with-chunk r2-with-loaded-seg-vers
+    r2extstate-corrupt-segs r2extstate-log-stream r2extstate-sync-frs
+    r2-init-open r2-with-loaded-mapped r2-upd-meta r2-with-chunk
     r2-with-vcache r2-start-ckpt r2-attach-ckpt
     r2-finish-open-clear r2-clear-ckpt-transient r2-clear-ckpt-retain r2-clear-all-cache
     CoreState corestate-profile corestate-handle-id corestate-phase corestate-eng
@@ -80,24 +80,24 @@
 
   ;; R2 extension state: host-mapped flags, in-flight chunked load parts, pre-replay SearchDefs, active ckpt,
   ;; and ADMS v2 persistent handle policy/verification state (owner-id, open-verify, seg-format, verified-blocks,
-  ;; corrupt-segs, loaded-seg-vers). Always update via field-preserving r2-* helpers so verified-blocks survives.
+  ;; corrupt-segs). Always update via field-preserving r2-* helpers so verified-blocks survives.
   (struct R2ExtState
     (loaded-mapped (map str bool)) (chunk-name str) (chunk-parts (list str)) (chunk-bytes i64)
     (open-search-defs (list pr/Mv)) (ckpt-active bool) (ckpt-out-segs (map str str))
     (ckpt-attached-ext (map str ext-bytes)) (ckpt-attached-mapped (map str bool)) (ckpt-rebased-snap (? en/DbSnap))
     (owner-id i64) (open-verify i64) (seg-format i64) (verified-blocks vv/VerifiedCache)
-    (corrupt-segs (map vv/VerifiedSegId bool)) (loaded-seg-vers (map str i64))
+    (corrupt-segs (map vv/VerifiedSegId bool))
     (log-stream (? (pair (pair (list sg/LogEntry) (list rc/ClosedLog)) (pair (map i64 i64) (vec i64)))))
     (sync-frs (list (pair i64 (pair i64 str)))))
 
   ;; Shared non-acyclic reset helper for R2ExtState transient open/ckpt buffers preserving ADMS v2 state.
   (def- r2-rst-t ((r2 R2ExtState) (lm (map str bool)) (act bool) (outs (map str str))
-                            (vc vv/VerifiedCache) (svers (map str i64))) -> R2ExtState
+                            (vc vv/VerifiedCache)) -> R2ExtState
     (if (fx< (len (r2extstate-chunk-name r2)) 0)
-      (r2-rst-t r2 lm act outs vc svers)
+      (r2-rst-t r2 lm act outs vc)
       (make-r2extstate lm "" nil 0 nil act outs (map) (map) nil
                        (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
-                       vc (r2extstate-corrupt-segs r2) svers nil nil)))
+                       vc (r2extstate-corrupt-segs r2) nil nil)))
 
   ;; Empty R2 extension state (default owner-id=0, open-verify=0, seg-format=1, empty VerifiedCache).
   (def r2-ext-empty () -> R2ExtState (r2-init-open 0 0 1))
@@ -105,45 +105,38 @@
   ;; Initialize R2ExtState cleanly on handle-open-begin or handle-create with unique owner-id, open-verify, seg-format.
   (def r2-init-open ((owner-id i64) (open-verify i64) (seg-format i64)) -> R2ExtState
     (make-r2extstate (map) "" nil 0 nil nil (map) (map) (map) nil owner-id open-verify
-                     (if (fx= seg-format 2) 2 1) (vv/vv-cache-new owner-id) (map) (map) nil nil))
+                     (if (fx= seg-format 2) 2 1) (vv/vv-cache-new owner-id) (map) nil nil))
 
   ;; Consolidated non-acyclic R2ExtState updater for metadata/cache/chunk/stream fields (1 ctor across all helpers).
   (def r2-upd-meta ((r2 R2ExtState) (lm (map str bool)) (cn str) (cp (list str)) (cb i64)
                     (od (list pr/Mv)) (sf i64) (vc vv/VerifiedCache) (cs (map vv/VerifiedSegId bool))
-                    (sv (map str i64))
                     (ls (? (pair (pair (list sg/LogEntry) (list rc/ClosedLog)) (pair (map i64 i64) (vec i64)))))
                     (sfrs (list (pair i64 (pair i64 str))))) -> R2ExtState
     (if (fx< (len cn) 0)
-      (r2-upd-meta r2 lm cn cp cb od sf vc cs sv ls sfrs)
+      (r2-upd-meta r2 lm cn cp cb od sf vc cs ls sfrs)
       (make-r2extstate lm cn cp cb od (r2extstate-ckpt-active r2) (r2extstate-ckpt-out-segs r2)
                        (r2extstate-ckpt-attached-ext r2) (r2extstate-ckpt-attached-mapped r2)
                        (r2extstate-ckpt-rebased-snap r2) (r2extstate-owner-id r2) (r2extstate-open-verify r2)
-                       sf vc cs sv ls sfrs)))
+                       sf vc cs ls sfrs)))
 
   ;; Update in-flight chunk load fields on R2ExtState while preserving all other ADMS v2 state.
   (def r2-with-chunk ((r2 R2ExtState) (cn str) (cp (list str)) (cb i64)) -> R2ExtState
     (r2-upd-meta r2 (r2extstate-loaded-mapped r2) cn cp cb (r2extstate-open-search-defs r2)
                  (r2extstate-seg-format r2) (r2extstate-verified-blocks r2) (r2extstate-corrupt-segs r2)
-                 (r2extstate-loaded-seg-vers r2) (r2extstate-log-stream r2) (r2extstate-sync-frs r2)))
+                 (r2extstate-log-stream r2) (r2extstate-sync-frs r2)))
 
   ;; Record host-mapped flag for loaded segment nm while preserving all ADMS v2 state.
   (def r2-with-loaded-mapped ((r2 R2ExtState) (nm str) (hm bool)) -> R2ExtState
     (r2-upd-meta r2 (put (r2extstate-loaded-mapped r2) nm hm) (r2extstate-chunk-name r2)
                  (r2extstate-chunk-parts r2) (r2extstate-chunk-bytes r2) (r2extstate-open-search-defs r2)
                  (r2extstate-seg-format r2) (r2extstate-verified-blocks r2) (r2extstate-corrupt-segs r2)
-                 (r2extstate-loaded-seg-vers r2) (r2extstate-log-stream r2) (r2extstate-sync-frs r2)))
-
-  ;; Update loaded-seg-vers and verified-blocks during finalize-load while preserving all other ADMS v2 state.
-  (def r2-with-loaded-seg-vers ((r2 R2ExtState) (svers (map str i64)) (vc vv/VerifiedCache)) -> R2ExtState
-    (r2-upd-meta r2 (r2extstate-loaded-mapped r2) (r2extstate-chunk-name r2) (r2extstate-chunk-parts r2)
-                 (r2extstate-chunk-bytes r2) (r2extstate-open-search-defs r2) (r2extstate-seg-format r2)
-                 vc (r2extstate-corrupt-segs r2) svers (r2extstate-log-stream r2) (r2extstate-sync-frs r2)))
+                 (r2extstate-log-stream r2) (r2extstate-sync-frs r2)))
 
   ;; Update verified-blocks while preserving all other fields.
   (def r2-with-vcache ((r2 R2ExtState) (vc vv/VerifiedCache)) -> R2ExtState
     (r2-upd-meta r2 (r2extstate-loaded-mapped r2) (r2extstate-chunk-name r2) (r2extstate-chunk-parts r2)
                  (r2extstate-chunk-bytes r2) (r2extstate-open-search-defs r2) (r2extstate-seg-format r2)
-                 vc (r2extstate-corrupt-segs r2) (r2extstate-loaded-seg-vers r2)
+                 vc (r2extstate-corrupt-segs r2)
                  (r2extstate-log-stream r2) (r2extstate-sync-frs r2)))
 
   ;; Latch a corrupt VerifiedSegId into corrupt-segs (entering degraded read-only quarantine).
@@ -151,11 +144,11 @@
     (r2-upd-meta r2 (r2extstate-loaded-mapped r2) (r2extstate-chunk-name r2) (r2extstate-chunk-parts r2)
                  (r2extstate-chunk-bytes r2) (r2extstate-open-search-defs r2) (r2extstate-seg-format r2)
                  (r2extstate-verified-blocks r2) (put (r2extstate-corrupt-segs r2) cid t)
-                 (r2extstate-loaded-seg-vers r2) (r2extstate-log-stream r2) (r2extstate-sync-frs r2)))
+                 (r2extstate-log-stream r2) (r2extstate-sync-frs r2)))
 
   ;; Enter active checkpoint state preserving owner-id, open-verify, seg-format, verified-blocks, and corrupt-segs.
   (def r2-start-ckpt ((r2 R2ExtState) (outs (map str str)) (vc vv/VerifiedCache)) -> R2ExtState
-    (r2-rst-t r2 (r2extstate-loaded-mapped r2) t outs vc (r2extstate-loaded-seg-vers r2)))
+    (r2-rst-t r2 (r2extstate-loaded-mapped r2) t outs vc))
 
   ;; Attach pre-manifest checkpoint replacement ext-bytes while preserving all ADMS v2 state.
   (def r2-attach-ckpt ((r2 R2ExtState) (nm str) (eb ext-bytes) (hm bool) (snap1 en/DbSnap)) -> R2ExtState
@@ -167,30 +160,28 @@
                        (put (r2extstate-ckpt-attached-mapped r2) nm hm) snap1
                        (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
                        (r2extstate-verified-blocks r2) (r2extstate-corrupt-segs r2)
-                       (r2extstate-loaded-seg-vers r2) (r2extstate-log-stream r2) (r2extstate-sync-frs r2))))
+                       (r2extstate-log-stream r2) (r2extstate-sync-frs r2))))
 
   ;; Clear open-time transient buffers upon finishing open while preserving owner-id, open-verify, seg-format,
   ;; verified-blocks, and corrupt-segs!
   (def r2-finish-open-clear ((r2 R2ExtState) (vc vv/VerifiedCache)) -> R2ExtState
-    (r2-rst-t r2 (r2extstate-loaded-mapped r2) nil (map) vc (map)))
+    (r2-rst-t r2 (r2extstate-loaded-mapped r2) nil (map) vc))
 
   ;; Clear active-checkpoint transient buffers and evict eligible-for-release seg keys from verified-blocks
   ;; (dropping their entry-raw ext-bytes roots BEFORE may_unmap while keeping non-released entries intact!).
   (def r2-clear-ckpt-transient ((r2 R2ExtState) (evict-keys (list str))) -> R2ExtState
     (r2-rst-t r2 (r2extstate-loaded-mapped r2) nil (map)
-                        (vv/vv-cache-evict-keys (r2extstate-verified-blocks r2) evict-keys)
-                        (r2extstate-loaded-seg-vers r2)))
+                        (vv/vv-cache-evict-keys (r2extstate-verified-blocks r2) evict-keys)))
 
   ;; Clear active-checkpoint transient buffers and retain ONLY verified-blocks entries referenced by live-ids
   ;; (prevents evicting live heap views while also reclaiming previously deferred mapped views once unreferenced!).
   (def r2-clear-ckpt-retain ((r2 R2ExtState) (live-ids (map vv/VerifiedSegId bool))) -> R2ExtState
     (r2-rst-t r2 (r2extstate-loaded-mapped r2) nil (map)
-                        (vv/vv-cache-retain-ids (r2extstate-verified-blocks r2) live-ids)
-                        (r2extstate-loaded-seg-vers r2)))
+                        (vv/vv-cache-retain-ids (r2extstate-verified-blocks r2) live-ids)))
 
   ;; Clear all verified-blocks entries (dropping every entry-raw root on close, poison, or failed-open drain).
   (def r2-clear-all-cache ((r2 R2ExtState)) -> R2ExtState
-    (r2-rst-t r2 (map) nil (map) (vv/vv-clear-cache (r2extstate-verified-blocks r2)) (map)))
+    (r2-rst-t r2 (map) nil (map) (vv/vv-clear-cache (r2extstate-verified-blocks r2))))
 
   ;; Complete pure state held behind one database handle (polymorphic over sync replica r and sync manager m).
   (struct (CoreState r m)
@@ -577,6 +568,7 @@
        (cond
          ((fx<= code 16) "admp: protocol error")
          ((fx<= code 114) "adms: engine error")
+         ((fx= code 115) "adms: open this database with its sync or index profile")
          ((fx<= code 210) "adms: query error")
          ((fx<= code 307) "adms: live subscription error")
          ((fx<= code 412) "adms: recovery error")

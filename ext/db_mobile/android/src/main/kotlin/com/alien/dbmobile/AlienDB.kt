@@ -644,15 +644,15 @@ object AdmrCodec {
     }
 
     internal fun mapAdmrStatus(status: Int): AlienDBStatus = when (status) {
-        1 -> AlienDBStatus.CAPACITY_EXCEEDED
+        1, 907 -> AlienDBStatus.CAPACITY_EXCEEDED
         110 -> AlienDBStatus.QUOTA_FULL
+        115 -> AlienDBStatus.UNSUPPORTED_PROFILE
         901 -> AlienDBStatus.BAD_ARG
         902 -> AlienDBStatus.NOT_OPEN
         903 -> AlienDBStatus.ALREADY_OPEN
         904 -> AlienDBStatus.UNSUPPORTED_PLATFORM
         905 -> AlienDBStatus.DURABILITY_UNAVAILABLE
         906 -> AlienDBStatus.DURABILITY_DEGRADED
-        907 -> AlienDBStatus.CAPACITY_EXCEEDED
         908 -> AlienDBStatus.INDEX_UNAVAILABLE
         909 -> AlienDBStatus.POISONED
         911 -> AlienDBStatus.EXISTS

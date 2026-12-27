@@ -135,8 +135,8 @@
   ;; Dense ADMR status groups, indexed by the low part of the wire code; 21 is the protocol-error fallback.
   (def web-error-code-id ((status i64)) -> i64
     (cond
-      ((and (fx>= status 101) (fx<= status 114))
-       (byte (bytes 1 13 10 14 8 2 15 16 15 17 18 12 19 20) (fx- status 101)))
+      ((and (fx>= status 101) (fx<= status 115))
+       (byte (bytes 1 13 10 14 8 2 15 16 15 17 18 12 19 20 3) (fx- status 101)))
       ((and (fx>= status 201) (fx<= status 207)) (byte (bytes 1 1 19 19 19 2 12) (fx- status 201)))
       ((and (fx>= status 401) (fx<= status 412)) 12)
       ((and (fx>= status 901) (fx<= status 914))

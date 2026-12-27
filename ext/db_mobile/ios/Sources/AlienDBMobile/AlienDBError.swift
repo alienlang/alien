@@ -94,6 +94,9 @@ public enum AlienDBError: Error, Equatable, Sendable, CustomStringConvertible {
     case nestingTooDeep
     case unknownStatus(Int32)
 
+    /// Another profile is needed, or the sealed one and its key.
+    public static var unsupportedProfile: AlienDBError { .sealedProfileRequired }
+
     /// Map a negative C AdmStatus code to a typed Swift error.
     public static func fromStatus(_ code: Int32) -> AlienDBError {
         switch code {
@@ -130,7 +133,7 @@ public enum AlienDBError: Error, Equatable, Sendable, CustomStringConvertible {
         case Int32(ADM_ERR_IO):
             return .io
         case Int32(ADM_ERR_UNSUPPORTED_PROFILE):
-            return .sealedProfileRequired
+            return .unsupportedProfile
         case Int32(ADM_ERR_AUTH_FAILED):
             return .authFailed
         case Int32(ADM_ERR_WRONG_KEY):
@@ -186,7 +189,7 @@ public enum AlienDBError: Error, Equatable, Sendable, CustomStringConvertible {
         case .io:
             return "AlienDBError.io: platform I/O error"
         case .sealedProfileRequired:
-            return "AlienDBError.sealedProfileRequired: sealed ADME v1 profile or key is required"
+            return "AlienDBError.sealedProfileRequired: another profile, or a sealed one and its key, is required"
         case .authFailed:
             return "AlienDBError.authFailed: ADME v1 AEAD authentication failed"
         case .wrongKey:

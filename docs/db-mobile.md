@@ -535,7 +535,7 @@ and match the successful outcome.
   `migplanresult-frames` in order before adopting `migplanresult-eng`. Publish a checkpoint
   if a rebuild fence is still pending before enabling writes.
 - `MigPlanCheckpointNeeded(eng, applied, version, frames)` means more operations are pending.
-  Append and durably flush `frames` in order, publish a checkpoint on `eng`, and call
+  Append and durably flush `frames` in order, publish a checkpoint covering them, and call
   `migrate-apply-plan-resumable` again with the same plan. An empty frame list means the engine
   already has the progress to checkpoint, such as after WAL replay.
 
@@ -545,6 +545,56 @@ column definition, and limits. A mismatch returns `MigBadPlan`.
 The resumable runner checks version continuity across all pending steps before staging any operation.
 A fence outside the durable frontier or on a busy engine returns `MigEngineErr(EngInvalidState)`.
 `migrate-apply-plan` returns a rebuild-fence error if the fence interrupts the call.
+
+Who may write that checkpoint depends on the database:
+
+- **Local tables only, or synced tables that never held sync state:** the returned engine can.
+- **Sync, search or vector state:** close the files after saving the frames and open the database with its profile. The
+  open writes the checkpoint. Close it, open the engine again and retry the plan. Adding two columns to a table with rows
+  takes two such rounds.
+- Pass the profile the new schema version when it opens (`expectedSchemaVersion` on the Web).
+- A search index is unavailable (status `908`) after a table with rows was checkpointed and reopened. Register it again.
+
+#### Which session may open what
+
+- **`local`:** databases with local tables only. It refuses synced tables, sync frames, and search or vector entries, for
+  reading as well as writing, and changes no file.
+- **`core`:** also synced tables. It refuses databases that list a search or vector structure.
+- **`search`:** also search indexes. It refuses vector structures.
+- **`full`:** every database. Sealed databases need the seal add-on in addition.
+- **Engine-level code** (an Alien program that imports [`db_mobile.engine`](../lib/db_mobile/engine.aln) or
+  [`db_mobile.sim`](../lib/db_mobile/sim.aln) directly) knows rows, not sync registers or indexes. On a database that has
+  such state:
+  - It can read, write local tables and add columns.
+  - It cannot write a checkpoint, nor rows of a synced table once sync state exists. With search or vector entries it
+    cannot rotate the log either. These calls fail with `EngProfileRequired` (engine code `15`, status `115`), change no
+    file and leave the session usable.
+  - The way out is to open the database with the profile that owns the state. It makes the checkpoint.
+  - Code that opens the files itself passes the decoded manifest and the scan of its logs (`rc/replay-log-chain`) to
+    `eng-open-for-recovery`. The engine reads from them which state it must keep and how far the replay must go. Until all
+    frames are replayed, finishing the open, migrations, checkpoints and rotations fail with `EngInvalidState`. Only a
+    checkpoint of a database with sync, search or vector state reports `EngProfileRequired` first.
+    `eng-owning-state` lifts the `EngProfileRequired` refusals. It is only for code that, like the profiles, writes the
+    register, search and vector entries of every new manifest itself.
+  - `ADML-OP-SYNC-MERGE` and `ADML-OP-GROUP` frames belong to the profiles. Staging one fails with `EngProfileRequired`.
+  - The SDKs report status `115` as "unsupported profile": `ADM_ERR_UNSUPPORTED_PROFILE` in C, `unsupported-profile` on
+    the Web, `.unsupportedProfile` in Swift and `UNSUPPORTED_PROFILE` in Kotlin.
+
+#### Databases that lost their sync state
+
+Before this refusal existed, a checkpoint by engine-level code dropped the sync group, all row versions and the delete
+markers. No shipped profile did this.
+
+- **Signs:** the app joined a group, but a sync pass fails with status `502` (not bound). In the files, the manifest lists a
+  row segment and synced tables but no register segment. A later `core` checkpoint removes that second sign.
+- **Do not join again with the same database.** The join fails with status `504` while synced tables have rows.
+- **Recover as a new replica:**
+  1. Keep the old files.
+  2. Create a new database, join the group and sync with a healthy peer.
+  3. Compare the old rows with the new database, and let the app or the user choose what to write again.
+- **Deleted or unsynced?** For a row that only the old copy has, an insert that fails with status `911` means that the group
+  deleted it. Any other such row has not reached that peer.
+- **Lost for good:** deletes that had not reached a peer, and which of the old rows held unsynced edits.
 
 ---
 

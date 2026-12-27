@@ -67,9 +67,8 @@
                              ((res/Err e) (ss/core-fail-code st e))
                              ((res/Ok mb)
                               (let* ((r20 (ss/r2-init-open hid 0 1))
-                                     (eng (en/eng-with-v2-meta (en/createresult-engine cr)
-                                                               (vv/eng-v2-make 0 (put (map) "genesis.adms" 1) 1
-                                                                               (ss/r2extstate-verified-blocks r20))))
+                                     (eng (en/eng-owning-state (en/eng-with-vcache (en/createresult-engine cr)
+                                                                                   (ss/r2extstate-verified-blocks r20))))
                                      (rep (on-create rid tables))
                                      (st1 (ss/cs-make-open st (fx+ hid 0) (ss/PHASE-READY) eng rep rep 0 nil nil
                                                            nil nil 0 (fx+ gch 0) 1 0 nil nil nil (map) (map) 0 nil
@@ -83,18 +82,11 @@
   ;; OP-OPEN-SELECT & OP-OPEN-BEGIN
   ;; ---------------------------------------------------------------------------
 
-  ;; Find the first SEG-KIND-REGISTERS SegEntry in manifest segs (or nil).
-  (def- find-reg-seg-entry ((segs (list sg/SegEntry))) -> (? sg/SegEntry)
-    (cond
-      ((null segs) nil)
-      ((fx= (sg/segentry-kind (car segs)) (sg/SEG-KIND-REGISTERS)) (car segs))
-      (t (find-reg-seg-entry (cdr segs)))))
-
   ;; Shared OK completion builder for OP-OPEN-SELECT (non-acyclic: keeps 1 copy across slow + fast paths at -O2).
   (def- (finish-open-select r m) ((st (ss/CoreState r m)) (sl i64) (m0 sg/Manifest)) -> (ss/StepOut (ss/CoreState r m))
     (if (fx< (len (sg/manifest-schema-fp m0)) 0)
       (finish-open-select st sl m0)
-      (let* ((rseg (find-reg-seg-entry (sg/manifest-segs m0)))
+      (let* ((rseg (rc/find-seg-by-kind (sg/manifest-segs m0) (sg/SEG-KIND-REGISTERS)))
              (st1 (ss/cs-make-open st 0 (ss/PHASE-OPEN-SELECTED) nil (ss/corestate-sync-rep st)
                                    (ss/corestate-staged-sync-rep st) (fx+ sl 0) m0 nil nil nil 0 0 0 0 nil nil nil
                                    (map) (map) 0 nil (map) 0 (sg/manifest-structs m0) rseg (map) (ss/r2-ext-empty)))
@@ -282,12 +274,12 @@
   ;; OP-LOAD (Manifest-Bounded, Budget-Charged) & OP-OPEN-END (Reserve + Fence + Finishing Gate)
   ;; ---------------------------------------------------------------------------
 
-  ;; Locate a listed LogEntry matching either name (when nm != "") or seq (when nm == "").
-  (def- find-log-entry ((logs (list sg/LogEntry)) (nm str) (aseq i64)) -> (? sg/LogEntry)
+  ;; Locate a listed LogEntry by name.
+  (def- find-log-entry ((logs (list sg/LogEntry)) (nm str)) -> (? sg/LogEntry)
     (cond
       ((null logs) nil)
-      ((if (equal nm "") (fx= (sg/logentry-seq (car logs)) aseq) (equal (sg/logentry-name (car logs)) nm)) (car logs))
-      (t (find-log-entry (cdr logs) nm aseq))))
+      ((equal (sg/logentry-name (car logs)) nm) (car logs))
+      (t (find-log-entry (cdr logs) nm))))
 
   ;; Apply all row segments listed in manifest to an open-phase engine (1x CRC!) and prune row segs from smap
   ;; so detached heap-backed RowSegViews drop all GC roots during replay.
@@ -482,7 +474,7 @@
       (let* ((ls-cur (ss/r2extstate-log-stream r2))
              (init-res
                (if (and (not (null ls-cur)) (not (null e-cur)))
-                 (res/Ok (cons e-cur (cons ls-cur (cons smap (cons ct-cur (ss/r2extstate-loaded-seg-vers r2))))))
+                 (res/Ok (cons e-cur (cons ls-cur (cons smap ct-cur))))
                  (let ((ov (ss/r2extstate-open-verify r2)) (logs (sg/manifest-logs m0))
                        (cut (sg/manifest-cut-lsn m0)) (fr (sg/manifest-durable-frontier m0)))
                    (match (rc/verify-segments-ext-v2-views-vc m0 smap ov (ss/r2extstate-verified-blocks r2))
@@ -490,44 +482,38 @@
                      ((res/Ok vpr)
                       (cond
                         ((null logs) (res/Err (sc/status-from-rec (rc/RecBadArg))))
-                        ((or (fx< fr cut) (fx> (fx- (sg/logentry-first-lsn (car logs)) 1) cut))
+                        ((or (fx< fr cut) (fx> (fx- (sg/logentry-first-lsn (car logs)) 1) cut)
+                             (null (rc/active-log logs (sg/manifest-active-log-seq m0))))
                          (res/Err (sc/status-from-rec (rc/RecInconsistentManifest))))
                         (t
-                         (let* ((svers (car vpr)) (vviews (car (cdr vpr))) (vc0 (cdr (cdr vpr)))
-                                (ale (find-log-entry logs "" (sg/manifest-active-log-seq m0)))
-                                (asalt (if (null ale) nil (sg/logentry-salt ale)))
-                                (gen-eb (get smap "genesis.adms"))
-                                (v2m (vv/eng-v2-make (sg/manifest-feat-flags m0) svers (ss/r2extstate-seg-format r2) vc0)))
-                           (if (null asalt)
-                             (res/Err (sc/status-from-rec (rc/RecInconsistentManifest)))
-                             (match (en/eng-open-for-recovery-v2 (ext-bytes-to-str gen-eb 0 (ext-bytes-len gen-eb))
-                                                                 gch (sg/manifest-active-log-seq m0) asalt logs
-                                                                 (sg/manifest-segs m0) (map) (sg/manifest-generation m0)
-                                                                 sel-slot max-ckpt max-log t v2m)
-                               ((res/Err ee) (res/Err (sc/status-from-eng ee)))
-                               ((res/Ok e0)
-                                (let ((mts0 (en/dbsnap-mobile-tables (en/engine-pub-snap e0))))
-                                  (if (not (tables-supported-for-profile-p prof mts0))
-                                    (res/Err (sc/STATUS-UNSUPPORTED-PROFILE))
-                                    (match (load-row-segs-loop e0 (sg/manifest-segs m0) smap (ss/r2extstate-loaded-mapped r2) ov vviews)
-                                      ((res/Err ee) (res/Err (sc/status-from-eng ee)))
-                                      ((res/Ok lpr)
-                                       (let* ((e1 (car lpr)) (ct (en/dbsnap-tables (en/engine-pub-snap e1)))
-                                              (has-sy (and (fx>= prof (sc/PROFILE-CORE))
-                                                           (not (tables-supported-for-profile-p
-                                                                  (sc/PROFILE-LOCAL) mts0))))
-                                              (ct-keep (cond
-                                                         ((and has-sy (null (find-reg-seg-entry (sg/manifest-segs m0)))) ct)
-                                                         ((or has-sy (not (null (sg/manifest-structs m0)))) (en/eng-strip-table-views ct))
-                                                         (t (map))))
-                                              (cm0 (fxor (if has-sy 2 0) (fxshl (replay-frame-budget m0 0) 25)))
-                                              (ls1 (cons (cons logs nil) (cons (map) (vec 0 cut cm0 -2 0 0 0)))))
-                                         (res/Ok (cons e1 (cons ls1 (cons (cdr lpr) (cons ct-keep svers))))))))))))))))))))))
+                         (let* ((vviews (car (cdr vpr))) (vc0 (cdr (cdr vpr)))
+                                (gen-eb (get smap "genesis.adms")))
+                           (match (en/eng-open-for-recovery-v2 m0 (ext-bytes-to-str gen-eb 0 (ext-bytes-len gen-eb)) gch
+                                                               sel-slot max-ckpt max-log (ss/r2extstate-seg-format r2) vc0)
+                             ((res/Err ee) (res/Err (sc/status-from-eng ee)))
+                             ((res/Ok er)
+                              (let* ((e0 (en/eng-owning-state er)) (mts0 (en/dbsnap-mobile-tables (en/engine-pub-snap e0))))
+                                (if (not (tables-supported-for-profile-p prof mts0))
+                                  (res/Err (sc/STATUS-UNSUPPORTED-PROFILE))
+                                  (match (load-row-segs-loop e0 (sg/manifest-segs m0) smap (ss/r2extstate-loaded-mapped r2) ov vviews)
+                                    ((res/Err ee) (res/Err (sc/status-from-eng ee)))
+                                    ((res/Ok lpr)
+                                     (let* ((e1 (car lpr)) (ct (en/dbsnap-tables (en/engine-pub-snap e1)))
+                                            (has-sy (and (fx>= prof (sc/PROFILE-CORE))
+                                                         (not (tables-supported-for-profile-p
+                                                                (sc/PROFILE-LOCAL) mts0))))
+                                            (ct-keep (cond
+                                                       ((and has-sy (null (rc/find-seg-by-kind (sg/manifest-segs m0) (sg/SEG-KIND-REGISTERS)))) ct)
+                                                       ((or has-sy (not (null (sg/manifest-structs m0)))) (en/eng-strip-table-views ct))
+                                                       (t (map))))
+                                            (cm0 (fxor (if has-sy 2 0) (fxshl (replay-frame-budget m0 0) 25)))
+                                            (ls1 (cons (cons logs nil) (cons (map) (vec 0 cut cm0 -2 0 0 0)))))
+                                       (res/Ok (cons e1 (cons ls1 (cons (cdr lpr) ct-keep))))))))))))))))))))
         (match init-res
           ((res/Err ec) (res/Err ec))
           ((res/Ok ir)
            (let* ((e0 (car ir)) (ls0 (car (cdr ir))) (smap1 (car (cdr (cdr ir))))
-                  (ct1 (car (cdr (cdr (cdr ir))))) (sv1 (cdr (cdr (cdr (cdr ir)))))
+                  (ct1 (cdr (cdr (cdr ir))))
                   (ws (fx= (fxand (vec-ref (cdr (cdr ls0)) 2) 2) 2))
                   (allow-cmp (not (tbls-has-rsv-p (map-keys ct1) ct1))))
              (match (stream-and-drain prof m0 e0 ws allow-cmp nil nil "" -9 0 0 nil ls0 (ss/r2extstate-chunk-parts r2) ch tot eof
@@ -550,7 +536,7 @@
                      (let* ((r2n (ss/r2-upd-meta r2 (ss/r2extstate-loaded-mapped r2) (if (or eof fin?) "" next-cn)
                                                  (if (or eof fin?) nil cp1) (if (or eof fin?) 0 next-cb)
                                                  (ss/r2extstate-open-search-defs r2) (ss/r2extstate-seg-format r2)
-                                                 (en/engine-vcache e1) (ss/r2extstate-corrupt-segs r2) sv1 ls1 sfrs1))
+                                                 (en/engine-vcache e1) (ss/r2extstate-corrupt-segs r2) ls1 sfrs1))
                             (resp (cond
                                     (fin? (pr/MvList (vec (pr/MvInt (vec-ref iv1 1))
                                                           (pr/MvInt (fxand (fxshr (vec-ref iv1 2) 2) 8388607))
@@ -646,7 +632,7 @@
                       (fx< off 0) (fx< tot 1) (fx= (len ch) 0) (fx> (len ch) 1048576))
                 (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
                 (let* ((se (rc/find-seg-by-name (sg/manifest-segs m0) nm))
-                       (is-log (and (null se) (fx= sealed 0) (not (null (find-log-entry (sg/manifest-logs m0) nm 0)))))
+                       (is-log (and (null se) (fx= sealed 0) (not (null (find-log-entry (sg/manifest-logs m0) nm)))))
                        (v2-rows (and (not (null se)) (not (fx= (fxand (sg/manifest-feat-flags m0) (sg/ADMN-FEAT-ADMS-V2)) 0))
                                      (fx= (sg/segentry-kind se) (sg/SEG-KIND-ROWS))))
                        (max-sz (cond (is-log 16777216) ((fx= sealed 1) 67371192) (v2-rows (sg/ADMS-V2-MAX-FILE-BYTES)) (t (sg/ADMS-MAX-FILE-BYTES))))
@@ -710,7 +696,7 @@
                    (r2b (ss/r2-upd-meta r2 (ss/r2extstate-loaded-mapped r2) (ss/r2extstate-chunk-name r2)
                                         (ss/r2extstate-chunk-parts r2) (ss/r2extstate-chunk-bytes r2) defs
                                         (ss/r2extstate-seg-format r2) (ss/r2extstate-verified-blocks r2)
-                                        (ss/r2extstate-corrupt-segs r2) (ss/r2extstate-loaded-seg-vers r2)
+                                        (ss/r2extstate-corrupt-segs r2)
                                         (ss/r2extstate-log-stream r2) (ss/r2extstate-sync-frs r2))))
               (ss/core-ok-out (ss/core-state-with-r2 st r2b) (pr/MvList (vec (pr/MvInt (vec-len xs)))))))))))
 
@@ -742,7 +728,7 @@
                                (not (null (ss/r2extstate-log-stream (ss/corestate-r2 st))))
                                (has (ss/corestate-loaded-segs st) nm)))
                       (and (not (equal nm "")) (fx= fk 1)
-                           (or (null (find-log-entry (sg/manifest-logs m0) nm 0)) (has (ss/corestate-loaded-logs st) nm)
+                           (or (null (find-log-entry (sg/manifest-logs m0) nm)) (has (ss/corestate-loaded-logs st) nm)
                                (let ((ls0 (ss/r2extstate-log-stream (ss/corestate-r2 st))))
                                  (and (not (null ls0)) (has (car (cdr ls0)) (rc/parse-log-seq nm)))))))
                   (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))
@@ -795,13 +781,11 @@
   ;; Promote already-opened Engine from finalize-load directly to writable open-end Engine (ZERO vv-open-lazy
   ;; reminting, ZERO duplicate gen-tags, preserving all verified-blocks bits and RowSegViews across OPEN-END).
   (def- (build-writable-open-engine r m) ((st (ss/CoreState r m)) (eng en/Engine) (plan rc/OpenEndPlan)
-                                          (lsz0 (map i64 i64)) (nseq i64) (nsalt str)) -> (res/Result en/Engine i64)
+                                          (lsz0 (map i64 i64)) (nseq i64)) -> (res/Result en/Engine i64)
     (let* ((nm-m (rc/openendplan-manifest plan))
            (lsz1 (put lsz0 nseq (len (rc/openendplan-new-log-header plan)))))
-      (match (en/eng-promote-writable-open eng nseq nsalt (sg/manifest-logs nm-m) (sg/manifest-segs nm-m) lsz1
-                                           (sg/manifest-generation nm-m) (rc/openendplan-target-slot plan)
-                                           (ss/corestate-max-seen-ckpt-id st) (sg/manifest-feat-flags nm-m)
-                                           (rc/openendplan-fence-required plan))
+      (match (en/eng-promote-writable-open eng nm-m lsz1 (rc/openendplan-target-slot plan)
+                                           (ss/corestate-max-seen-ckpt-id st) (rc/openendplan-fence-required plan))
         ((res/Err ee) (res/Err (sc/status-from-eng ee)))
         ((res/Ok e1) (res/Ok e1)))))
 
@@ -889,7 +873,7 @@
                                                       (ss/corestate-max-seen-log-seq st) nseq nsalt)
                      ((res/Err re) (ss/core-fail-code st (sc/status-from-rec re)))
                      ((res/Ok plan)
-                      (match (build-writable-open-engine st eng plan (car (cdr ls)) nseq nsalt)
+                      (match (build-writable-open-engine st eng plan (car (cdr ls)) nseq)
                         ((res/Err code) (ss/core-fail-code st code))
                         ((res/Ok eng-w)
                          (let* ((need-fence (or (rc/openendplan-fence-required plan)

@@ -487,7 +487,7 @@ fun answer(status: Int): ByteArray {
 
 /** An app may react to CORRUPT by deleting its data, so only the engine's own corruption status may say so. */
 suspend fun engineStatuses() {
-  val named = mapOf(1 to \"CAPACITY_EXCEEDED\", 110 to \"QUOTA_FULL\", 901 to \"BAD_ARG\", 902 to \"NOT_OPEN\",
+  val named = mapOf(1 to \"CAPACITY_EXCEEDED\", 110 to \"QUOTA_FULL\", 115 to \"UNSUPPORTED_PROFILE\", 901 to \"BAD_ARG\", 902 to \"NOT_OPEN\",
     903 to \"ALREADY_OPEN\", 904 to \"UNSUPPORTED_PLATFORM\", 905 to \"DURABILITY_UNAVAILABLE\",
     906 to \"DURABILITY_DEGRADED\", 907 to \"CAPACITY_EXCEEDED\", 908 to \"INDEX_UNAVAILABLE\", 909 to \"POISONED\",
     911 to \"EXISTS\", 912 to \"NOT_FOUND\", 913 to \"BUSY\", 914 to \"CORRUPT\")
