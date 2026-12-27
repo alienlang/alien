@@ -290,12 +290,50 @@
          ((fx<= v max-ref) (idxs-pred r max-ref v))
          (t (idxs-pred l max-ref best))))))
 
+  ;; Okasaki FIFO queue per stream: front non-empty iff count > 0; max-ric (-1 if empty) is an upper bound
+  ;; that stays exact when max-ric > known-received (popping ric == max-ric advances known-received >= max-ric).
+  (struct QpackSecQ (front (list QpackSecRef)) (back (list QpackSecRef)) (count i64) (max-ric i64))
+
+  ;; Maximum Required Insert Count across rs, starting from best.
+  (def- refs-max-ric ((rs (list QpackSecRef)) (best i64)) -> i64
+    (if (null rs) best
+      (let ((r (qpacksecref-ric (car rs))))
+        (refs-max-ric (cdr rs) (if (fx> r best) r best)))))
+
+  ;; Wrap a FIFO list of section refs into a QpackSecQ preserving head-first order and caching max-ric.
+  (def- secq-from-list ((rs (list QpackSecRef))) -> QpackSecQ
+    (make-qpacksecq rs nil (len rs) (if (null rs) -1 (refs-max-ric (cdr rs) (qpacksecref-ric (car rs))))))
+
+  ;; Materialize a QpackSecQ back into its FIFO list of section refs.
+  (def- secq-to-list ((q QpackSecQ)) -> (list QpackSecRef)
+    (let ((f (qpacksecq-front q))
+          (b (qpacksecq-back q)))
+      (if (null b) f (append f (reverse b)))))
+
+  ;; Top-level map-fold callback converting public list entries into internal QpackSecQ queues.
+  (def- unacked-from-map-fold ((acc (map i64 QpackSecQ)) (sid i64) (rs (list QpackSecRef))) -> (map i64 QpackSecQ)
+    (put acc sid (secq-from-list rs)))
+
+  ;; Top-level map-fold callback materializing internal QpackSecQ queues back into FIFO lists.
+  (def- unacked-to-map-fold ((acc (map i64 (list QpackSecRef))) (sid i64) (q QpackSecQ)) -> (map i64 (list QpackSecRef))
+    (put acc sid (secq-to-list q)))
+
+  ;; Enqueue section ref r onto stream sid's FIFO queue in O(1), maintaining cached max-ric.
+  (def- secq-push ((ua (map i64 QpackSecQ)) (sid i64) (r QpackSecRef)) -> (map i64 QpackSecQ)
+    (let ((ric (qpacksecref-ric r))
+          (q (get ua sid)))
+      (if (or (null q) (fx<= (qpacksecq-count q) 0))
+        (put ua sid (make-qpacksecq (list r) nil 1 ric))
+        (let ((mr (if (fx> ric (qpacksecq-max-ric q)) ric (qpacksecq-max-ric q))))
+          (put ua sid (make-qpacksecq (qpacksecq-front q) (cons r (qpacksecq-back q))
+                        (fx+ (qpacksecq-count q) 1) mr))))))
+
   ;; Internal QPACK dynamic table state with O(1)/O(log d) reverse lookup indexes by-name and by-pair
   ;; (indexed starts nil so decoder-only tables pay zero map cost; once t, all inserts maintain maps incrementally).
   (struct QpackTableRaw
     (max-cap i64) (peer-max-cap i64) (cap i64) (size i64) (insert-count i64) (dropped-count i64)
     (known-received i64) (max-blocked i64) (entries (map i64 QpackEntry))
-    (unacked (map i64 (list QpackSecRef))) (unacked-count i64) (huff huff/HuffTable)
+    (unacked (map i64 QpackSecQ)) (unacked-count i64) (huff huff/HuffTable)
     (by-name (map str i64)) (by-pair (map str (map str IdxSet))) (indexed bool))
 
   ;; Public QPACK dynamic table type alias preserving the 12-argument make-qpacktable and accessor API.
@@ -326,9 +364,10 @@
                         (unacked-count i64) (huff huff/HuffTable)) -> QpackTable
     (let* ((n (map-len entries))
            (live (and (fx> n 0) (fx>= dropped-count 0) (fx= n (fx- insert-count dropped-count))))
-           (idx (if live (qpack-reindex-range entries dropped-count insert-count (map) (map)) (cons (map) (map)))))
+           (idx (if live (qpack-reindex-range entries dropped-count insert-count (map) (map)) (cons (map) (map))))
+           (uaq (if (fx= (map-len unacked) 0) (map) (map-fold unacked-from-map-fold (map) unacked))))
       (make-qpacktableraw max-cap peer-max-cap cap size insert-count dropped-count known-received
-        max-blocked entries unacked unacked-count huff (car idx) (cdr idx) live)))
+        max-blocked entries uaq unacked-count huff (car idx) (cdr idx) live)))
 
   ;; Public field accessors of QpackTable.
   (def qpacktable-max-cap ((t QpackTable)) -> i64 (qpacktableraw-max-cap t))
@@ -348,17 +387,18 @@
   (def qpacktable-max-blocked ((t QpackTable)) -> i64 (qpacktableraw-max-blocked t))
   ;; Public accessor for entries map.
   (def qpacktable-entries ((t QpackTable)) -> (map i64 QpackEntry) (qpacktableraw-entries t))
-  ;; Public accessor for unacked stream section refs.
-  (def qpacktable-unacked ((t QpackTable)) -> (map i64 (list QpackSecRef)) (qpacktableraw-unacked t))
+  ;; Public accessor for unacked stream section refs in FIFO order; materializes lists in O(total unacked sections).
+  (def qpacktable-unacked ((t QpackTable)) -> (map i64 (list QpackSecRef))
+    (map-fold unacked-to-map-fold (map) (qpacktableraw-unacked t)))
   ;; Public accessor for unacked section count.
   (def qpacktable-unacked-count ((t QpackTable)) -> i64 (qpacktableraw-unacked-count t))
   ;; Public accessor for Huffman table.
   (def qpacktable-huff ((t QpackTable)) -> huff/HuffTable (qpacktableraw-huff t))
 
-  ;; Copy t with the given unacked map, known-received count, and unacked count in one struct copy.
+  ;; Copy t with the given unacked queue map, known-received count, and unacked count in one struct copy.
   ;; Section Acknowledgment may change all three, while Stream Cancellation and a finished section leave
   ;; known-received as it was. Insert Count Increment changes only known-received, so it uses that updater.
-  (def- table-with-ua ((t QpackTable) (ua (map i64 (list QpackSecRef))) (kr i64) (uc i64)) -> QpackTable
+  (def- table-with-ua ((t QpackTable) (ua (map i64 QpackSecQ)) (kr i64) (uc i64)) -> QpackTable
     (make-qpacktableraw (qpacktable-max-cap t) (qpacktable-peer-max-cap t) (qpacktable-cap t)
       (qpacktable-size t) (qpacktable-insert-count t) (qpacktable-dropped-count t) kr
       (qpacktable-max-blocked t) (qpacktable-entries t) ua uc (qpacktable-huff t)
@@ -449,7 +489,7 @@
                        (ents (map i64 QpackEntry)) (bn (map str i64)) (bp (map str (map str IdxSet)))
                        (indexed bool)) -> QpackTable
     (make-qpacktableraw (qpacktable-max-cap t) (qpacktable-peer-max-cap t) cap size ic dr
-      (qpacktable-known-received t) (qpacktable-max-blocked t) ents (qpacktable-unacked t)
+      (qpacktable-known-received t) (qpacktable-max-blocked t) ents (qpacktableraw-unacked t)
       (qpacktable-unacked-count t) (qpacktable-huff t) bn bp indexed))
 
   ;; Rebuild reverse maps once in O(N) when encoder-side lookup/encoding touches an unindexed decoder table.
@@ -788,31 +828,42 @@
           ((null r) (dec-stream-stop tbl buf off n))
           ((fx>= b 128)
            (let* ((sid (car r))
-                  (ua (qpacktable-unacked tbl))
-                  (refs (get ua sid)))
-             (if (null refs)
+                  (ua (qpacktableraw-unacked tbl))
+                  (q (get ua sid)))
+             (if (or (null q) (fx<= (qpacksecq-count q) 0) (null (qpacksecq-front q)))
                (make-qpackstreamres tbl "" 514)
-               (let* ((ref (car refs))
-                      (rest-refs (cdr refs))
-                      (ua2 (if (null rest-refs) (del ua sid) (put ua sid rest-refs)))
+               (let* ((cnt (qpacksecq-count q))
+                      (f (qpacksecq-front q))
+                      (b (qpacksecq-back q))
+                      (ref (car f))
+                      (f2 (cdr f))
+                      (mr (qpacksecq-max-ric q))
+                      ;; Keep mr on pop: if ric == mr, kr2 advances to >= mr so no queued ref exceeds kr2.
+                      (ua2 (cond
+                             ((not (null f2)) (put ua sid (make-qpacksecq f2 b (fx- cnt 1) mr)))
+                             ((not (null b)) (put ua sid (make-qpacksecq (reverse b) nil (fx- cnt 1) mr)))
+                             (t (del ua sid))))
                       (uc2 (let ((n1 (fx- (qpacktable-unacked-count tbl) 1))) (if (fx< n1 0) 0 n1)))
                       (kr (qpacktable-known-received tbl))
                       (kr2 (if (fx> (qpacksecref-ric ref) kr) (qpacksecref-ric ref) kr)))
                  (dec-stream-loop (table-with-ua tbl ua2 kr2 uc2) buf (cdr r))))))
           ((fx>= b 64)
            (let* ((sid (car r))
-                  (ua (qpacktable-unacked tbl))
-                  (tbl2 (if (has ua sid)
-                          (let ((uc2 (fx- (qpacktable-unacked-count tbl) (len (get ua sid)))))
+                  (ua (qpacktableraw-unacked tbl))
+                  (q (get ua sid))
+                  (tbl2 (if (not (null q))
+                          (let ((uc2 (fx- (qpacktable-unacked-count tbl) (qpacksecq-count q))))
                             (table-with-ua tbl (del ua sid) (qpacktable-known-received tbl) (if (fx< uc2 0) 0 uc2)))
                           tbl)))
              (dec-stream-loop tbl2 buf (cdr r))))
-          ((or (fx<= (car r) 0)
-               (fx> (car r) (fx- (qpacktable-insert-count tbl) (qpacktable-known-received tbl))))
-           (make-qpackstreamres tbl "" 514))
           (t
-           (dec-stream-loop (qpacktableraw-with-known-received tbl (fx+ (qpacktable-known-received tbl) (car r)))
-             buf (cdr r)))))))
+           (let* ((inc (car r))
+                  (kr (qpacktable-known-received tbl))
+                  (ic (qpacktable-insert-count tbl))
+                  (kr2 (fx+ kr inc)))
+             (if (or (fx<= inc 0) (fx< ic kr) (fx< kr2 kr) (fx> kr2 ic))
+               (make-qpackstreamres tbl "" 514)
+               (dec-stream-loop (qpacktableraw-with-known-received tbl kr2) buf (cdr r)))))))))
 
   ;; Apply incoming bytes from the peer's QPACK decoder stream (0x03); err=514 on protocol violation.
   (def qpack-apply-decoder-stream ((tbl QpackTable) (buf str)) -> QpackStreamRes
@@ -932,18 +983,18 @@
         (refs-min-abs (cdr rs) (if (fx< m best) m best)))))
 
   ;; Top-level map-fold callback computing minimum referenced abs index across all streams (zero closure allocation).
-  (def- unacked-min-fold ((acc i64) (_sid i64) (rs (list QpackSecRef))) -> i64
-    (refs-min-abs rs acc))
+  (def- unacked-min-fold ((acc i64) (_sid i64) (q QpackSecQ)) -> i64
+    (refs-min-abs (qpacksecq-back q) (refs-min-abs (qpacksecq-front q) acc)))
 
   ;; Minimum referenced absolute index across all streams in unacked, folded directly without map-keys allocation.
-  (def- unacked-min-abs ((ua (map i64 (list QpackSecRef))) (best i64)) -> i64
+  (def- unacked-min-abs ((ua (map i64 QpackSecQ)) (best i64)) -> i64
     (map-fold unacked-min-fold best ua))
 
   ;; Exclusive upper bound on absolute indices safe to evict from prior unacked sections (invariant across one section).
   (def- base-evict-limit ((tbl QpackTable)) -> i64
     (let ((kr (qpacktable-known-received tbl)))
       (if (fx<= (qpacktable-unacked-count tbl) 0) kr
-        (unacked-min-abs (qpacktable-unacked tbl) kr))))
+        (unacked-min-abs (qpacktableraw-unacked tbl) kr))))
 
   ;; True when evicting only entries strictly below lim suffices to bring table size <= target.
   (def- can-evict-to ((entries (map i64 QpackEntry)) (size i64) (dropped i64) (lim i64) (target i64)) -> bool
@@ -953,17 +1004,14 @@
           (let ((ns (fx- size (qpackentry-size e))))
             (can-evict-to entries (if (fx< ns 0) 0 ns) (fx+ dropped 1) lim target))))))
 
-  ;; True when any unacknowledged section in rs has Required Insert Count > known-received.
-  (def- refs-blocking-p ((rs (list QpackSecRef)) (kr i64)) -> bool
-    (cond ((null rs) nil) ((fx> (qpacksecref-ric (car rs)) kr) t) (t (refs-blocking-p (cdr rs) kr))))
-
   ;; Number of currently potentially-blocking streams tracked by encoder table tbl (RFC 9204 Section 2.1.2).
   (def qpack-table-blocked-count ((tbl QpackTable)) -> i64
     (if (fx<= (qpacktable-unacked-count tbl) 0) 0
       (let ((kr (qpacktable-known-received tbl)))
-        (map-fold (lambda ((acc i64) (_sid i64) (rs (list QpackSecRef))) -> i64
-                    (if (refs-blocking-p rs kr) (fx+ acc 1) acc))
-                  0 (qpacktable-unacked tbl)))))
+        (map-fold (lambda ((acc i64) (_sid i64) (q QpackSecQ)) -> i64
+                    (if (and (fx> (qpacksecq-count q) 0) (fx> (qpacksecq-max-ric q) kr))
+                      (fx+ acc 1) acc))
+                  0 (qpacktableraw-unacked tbl)))))
 
   ;; True when stream sid is permitted to emit a blocking section (RIC > known-received) under max-blocked.
   (def- can-block-stream ((tbl QpackTable) (sid i64)) -> bool
@@ -971,7 +1019,9 @@
       (cond
         ((fx<= mb 0) nil)
         ((and (fx>= sid 0)
-              (refs-blocking-p (get (qpacktable-unacked tbl) sid) (qpacktable-known-received tbl))) t)
+              (let ((q (get (qpacktableraw-unacked tbl) sid)))
+                (and (not (null q)) (fx> (qpacksecq-count q) 0)
+                     (fx> (qpacksecq-max-ric q) (qpacktable-known-received tbl))))) t)
         (t (fx< (qpack-table-blocked-count tbl) mb)))))
 
   ;; Append a literal field line to sb with static name ref when available, else literal name.
@@ -1005,9 +1055,8 @@
                     ((fx>= base ric) (qpack-encode-int 0 7 (fx- base ric)))
                     (t (qpack-encode-int 128 7 (fx- (fx- ric base) 1)))))
            (tbl2 (if (fx<= ric 0) tbl
-                   (let* ((ua (qpacktable-unacked tbl))
-                          (prev (get ua sid)))
-                     (table-with-ua tbl (put ua sid (append prev (list (make-qpacksecref ric min-abs))))
+                   (let ((ua (qpacktableraw-unacked tbl)))
+                     (table-with-ua tbl (secq-push ua sid (make-qpacksecref ric min-abs))
                        (qpacktable-known-received tbl) (fx+ (qpacktable-unacked-count tbl) 1))))))
       (make-qpackencres tbl2 (strbuf-to-str insts) (cat eric delta (strbuf-to-str lines)) ric)))
 
