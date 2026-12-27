@@ -8,10 +8,17 @@
 
 #include "ampk_kernels.h"
 
-/* Dual-module Wasm function indices belong to the C module. Keep these typed calls here
- * and pass binary32 results as words so even signaling NaNs cross the FFI unchanged. */
+/* Alien calls the integer and void kernels itself, except in native UBSan builds. There it takes
+ * these typed calls, so the sanitizer checks the type of the implementation behind each slot and
+ * not just its declaration. Binary32 results always cross as words, which keeps signaling NaNs
+ * intact. The Wasm32 host supplies its own hx_fn_base; natively a slot already holds an address. */
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
 #ifdef HX_TIER_IMPL
 int32_t hx_ptr_width(void) { return sizeof(void *); }
+uint32_t hx_fn_base(void) { return 0; }
+int32_t hx_typed_calls(void) { return __has_feature(undefined_behavior_sanitizer); }
 int32_t hx_quant(ampk_quant_a8_32_fn f, const float *x, uint32_t k, uint8_t *out) { return f(x, k, out); }
 uint32_t hx_dot_f32(ampk_dot_f32_fn f, const float *x, const float *y, uint32_t n) { return ampk_f32_bits(f(x, y, n)); }
 uint32_t hx_dot_qa(ampk_dot_qa8_fn f, const uint8_t *w, const uint8_t *a, uint32_t n) { return ampk_f32_bits(f(w, a, n)); }

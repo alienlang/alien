@@ -602,8 +602,8 @@
       (if (fx= (at c 0) 0) (tok-wasm-objs cl (cdr srcs) dir (cons o acc)) (cons nil c)))))
 
 ;; Run 15 same-instance tokenizer wasm32 replays under fixed 128 MiB memory and verify live=0 B, 0 B growth.
-(def- run-wasm-tok-replay ((label str) (eng str) (drv str) (wasm str) (aw str) (fix str)) -> i64 (!io !exec)
-  (let ((r (sh/exec-cmd (list eng drv "--replay" wasm aw fix "15" "2048") "")))
+(def- run-wasm-tok-replay ((label str) (eng str) (drv str) (wasm str) (aw str) (fix str)) -> i64 (!io !fs-ro !exec)
+  (let ((r (tc/wasm-replay (list eng drv "--replay" wasm aw fix "15" "2048") 15 "")))
     (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] wasm replay:"))
       (progn (print (cat "[PASS] tokenizer wasm32 15-replay under " (cat label (cat ": " (s/trim (at r 1)))))) 0)
       (progn (print-err (cat "[FAIL] tokenizer wasm32 15-replay under "

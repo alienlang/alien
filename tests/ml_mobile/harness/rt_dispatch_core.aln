@@ -7,7 +7,6 @@
   (export run-dispatch-test)
   (import rt_out :only (x-puts))
 
-  (extern-c x-tgt-kind "dt_target_kind" () -> i32)
   (extern-c x-scalar-tier "dt_scalar_tier" () -> c-ptr)
   (extern-c x-feats "dt_detect_feats" () -> i32)
   (extern-c x-sel-det "dt_select_detected" () -> c-ptr)
@@ -17,14 +16,7 @@
   (extern-c x-sym-count "dt_sym_count" () -> i32)
   (extern-c x-sym-name "dt_sym_name" ((i i32)) -> c-ptr)
   (extern-c x-sym-addr "dt_sym_addr" ((i i32)) -> u64)
-  (import rt_tier_calls :only (x-quant x-dot1 x-dot-l3 x-dot-l1 x-dot-mt))
-  (extern-c x-dot-q8-4r "dt_dot_q8_4r" ((t c-ptr) (w c-ptr) (rs u32) (a c-ptr) (nb u32) (out c-ptr)) -> void)
-  (extern-c x-dot-q8-l2-rg "dt_dot_q8_l2_rg" ((t c-ptr) (q c-ptr) (s c-ptr) (qrg u32) (srg u32) (nrg u32)
-                                              (ap c-ptr) (m u32) (nb u32) (out c-ptr)) -> void)
-  (extern-c x-dot-qk-mt "dt_dot_qk_mt" ((t c-ptr) (is-q6 i32) (h c-ptr) (hs u32) (q c-ptr) (qs u32)
-                                        (ap c-ptr) (m u32) (nb u32) (out c-ptr)) -> void)
-  (extern-c x-dot-qk-4r "dt_dot_qk_4r" ((t c-ptr) (is-q6 i32) (h c-ptr) (hs u32) (hrs u32) (q c-ptr) (qs u32)
-                                        (qrs u32) (nrg u32) (ap c-ptr) (m u32) (nb u32) (out c-ptr)) -> void)
+  (import rt_tier_calls :only (x-quant x-dot1 x-dot-l3 x-dot-l1 x-dot-mt x-dot-q8-4r x-dot-q8-l2-rg x-dot-qk-mt x-dot-qk-4r))
 
   ;; Read pointer slot idx from base ptr p. psz is sizeof(void *), 4 on Wasm32 and 8 on LP64; each entry point
   ;; supplies it, and mlm_abi_pins.aln pins the ampk_tier layout for that width.
@@ -364,6 +356,14 @@
                         (chk-qk-4r-cells ref 1 q6 h6 qa out4 nrg mc 0 0 0 b1)))))
            (chk-qk-4r-sweep tr ref h4 q4 h6 q6 qa ap8 out4 has4 has6 rgs ms ri (fx+ mi 1) b2)))))
 
+  ;; Multi-token output for row 0 against the single-row Layout-0 dot, token by token. Comparing
+  ;; two tiers through the same slot would not notice Q4_K and Q6_K trading places.
+  (def- chk-qk-mt-cells ((ref int) (op i64) (l0 int) (qa int) (out int) (tk i64) (bad i64)) -> i64 !ffi
+    (if (fx>= tk 5) bad
+      (chk-qk-mt-cells ref op l0 qa out (fx+ tk 1)
+                       (if (fx= (ffi-read-u32 out (fx* tk 4))
+                                (x-dot1 ref op l0 (ffi-ptr-add qa (fx* tk 828)) 3)) bad (fx+ bad 1)))))
+
   ;; Batched 4-row & multi-token Q4_K/Q6_K parity; returns -1 on allocation failure.
   (def- (run-tier-batch-qk !e) ((alloc-fn (fn (i64) int !e)) (free-fn (fn (int i64) i64 !ffi))
                                 (psz i64) (tr int) (ref int)) -> i64 (!ffi !e)
@@ -378,10 +378,10 @@
           (fill-qk-weights h4 q4 h6 q6 l0-4 l0-6 0 0)
           (x-dot-qk-mt tr 0 h4 16 q4 128 ap8 5 3 mg)
           (x-dot-qk-mt ref 0 h4 16 q4 128 ap8 5 3 mr)
-          (let* ((b1 (diff-u32 mg 0 mr 0 0 5 0))
+          (let* ((b1 (chk-qk-mt-cells ref 3 l0-4 qa mg 0 (diff-u32 mg 0 mr 0 0 5 0)))
                  (_ (x-dot-qk-mt tr 1 h6 18 q6 192 ap8 5 3 mg))
                  (_ (x-dot-qk-mt ref 1 h6 18 q6 192 ap8 5 3 mr))
-                 (b2 (diff-u32 mg 0 mr 0 0 5 b1))
+                 (b2 (chk-qk-mt-cells ref 4 l0-6 qa mg 0 (diff-u32 mg 0 mr 0 0 5 b1)))
                  (b3 (chk-q6-ext tr ref l0-6 q6 h6 qa 0 6 b2))
                  (has4 (not (fx= (x-has-op psz tr 2) 0)))
                  (has6 (not (fx= (x-has-op psz tr 3) 0)))
@@ -671,16 +671,31 @@
                            (progn (puts 2 (bytes-concat (list "[FAIL] dispatch: tier " nm " missing from the registry\n"))) (fx+ bad 1))
                            (chk-tier-slots psz nm tr (cdr (car tiers)) syms 0 bad))))))
 
+  ;; The build in the artifact itself, from the kernel symbols it carries. The expectation never
+  ;; enters here: a relaxed module whose selector returns wasm_simd128 still has to pass the
+  ;; relaxed tables, masks and supported rows, even when the driver expects the wrong tier.
+  (def- target-kind ((psz i64) (syms (map str int))) -> i64
+    (cond
+      ((fx= psz 4)
+       (cond ((not (= (get-or syms "ampk_dot_q4_0_a8_32_wasm_relaxed" 0) 0)) 3)
+             ((not (= (get-or syms "ampk_quant_a8_32_wasm" 0) 0)) 2)
+             (t -1)))
+      ((not (= (get-or syms "ampk_quant_a8_32_neon" 0) 0)) 1)
+      ((not (= (get-or syms "ampk_quant_a8_32_scalar" 0) 0)) 0)
+      (t -1)))
+
   ;; Full dispatch test body shared by native and Wasm32 entrypoints.
   (def (run-dispatch-test !e) ((alloc-fn (fn (i64) int !e)) (free-fn (fn (int i64) i64 !ffi))
                                (psz i64) (want str) (has-feats bool) (want-dp i64) (want-i8 i64))
     -> i64 (!ffi !e)
-    (let* ((tk (x-tgt-kind))
+    (let* ((syms (sym-map 0 (x-sym-count) (map))) (tk (target-kind psz syms))
            (none (cond ((fx= tk 1) "neon") ((fx= tk 3) "wasm_relaxed") ((fx= tk 2) "wasm_simd128") (t "scalar")))
            (dp (if (fx= tk 1) "dotprod" none))
            (i8 none)
            (both (if (fx= tk 1) "i8mm" none))
-           (b0 (expect-tier psz "on this CPU" (x-sel-det) want))
+           (b0 (if (fx< tk 0)
+                 (progn (puts 2 "[FAIL] dispatch: the artifact carries no kernel symbols for this pointer width\n") 1)
+                 (expect-tier psz "on this CPU" (x-sel-det) want)))
            (b1 (if (not has-feats) b0
                  (let ((fm (x-feats)))
                    (if (and (fx= (fxand fm 1) want-dp) (fx= (fxand (fxshr fm 1) 1) want-i8))
@@ -695,7 +710,7 @@
                                    (expect-tier psz "registry lookup" (x-find-tier want) want))))))
            (bs (chk-supported-rows (supported-rows tk) 0))
            (_ (if (not (fx= bs 0)) (puts 2 "[FAIL] dispatch: ampk_tier_supported feature matrix mismatch\n") 0))
-           (bt (chk-tier-tables psz (tier-codes tk) (sym-map 0 (x-sym-count) (map)) 0))
+           (bt (chk-tier-tables psz (tier-codes tk) syms 0))
            (_ (if (not (fx= bt 0)) (puts 2 "[FAIL] dispatch: a tier table entry points at the wrong function\n") 0))
            (b3 (fx+ b2 (fx+ bs bt)))
            (b4 (if (fx= b3 0) (run-tier alloc-fn free-fn psz (x-sel-det)) b3)))

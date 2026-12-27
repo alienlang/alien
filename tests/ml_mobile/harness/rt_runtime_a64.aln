@@ -127,13 +127,13 @@
 (def- f32-neg90 () -> i64 3266576384)
 
 ;; Fill 384 runtime activations x[3][128] via exact fenv-bracketed binary32 scale 0.001f; returns updated rng.
-(def- fill-x384 ((x int) (i i64) (rng i64)) -> i64 !ffi
+(def- fill-x384 ((scratch int) (x int) (i i64) (rng i64)) -> i64 !ffi
   (if (fx>= i 384)
     rng
     (let* ((nr (a/lcg32 rng))
-           (bits (a/c-scale-f32 (fx- (fxshr nr 16) 32768) (f32-001))))
+           (bits (a/c-scale-f32 scratch (fx- (fxshr nr 16) 32768) (f32-001))))
       (ffi-write-i32 x (fx* i 4) bits)
-      (fill-x384 x (fx+ i 1) nr))))
+      (fill-x384 scratch x (fx+ i 1) nr))))
 
 ;; Quantize 3 tokens of 128 floats at x into a8 via tier->quant_a8_32; returns true on all AMPK_OK.
 (def- quant-toks3 ((sv int) (tr int) (x int) (a8 int) (tk i64)) -> bool !ffi
@@ -151,26 +151,26 @@
       (fill-rng-bytes buf (fx+ i 1) n nr))))
 
 ;; Fill 16 shared f16 scales for q4s and q8s via exact fenv-bracketed binary32 scale 0.02f.
-(def- fill-l1-scales ((q4s int) (q8s int) (i i64) (rng i64)) -> i64 !ffi
+(def- fill-l1-scales ((scratch int) (q4s int) (q8s int) (i i64) (rng i64)) -> i64 !ffi
   (if (fx>= i 16)
     rng
     (let* ((nr (a/lcg32 rng))
-           (h (f32->f16-bits (a/c-scale-f32 (fx- (fxand nr 255) 128) (f32-02)))))
+           (h (f32->f16-bits (a/c-scale-f32 scratch (fx- (fxand nr 255) 128) (f32-02)))))
       (ffi-write-u16 q4s (fx* i 2) h)
       (ffi-write-u16 q8s (fx* i 2) h)
-      (fill-l1-scales q4s q8s (fx+ i 1) nr))))
+      (fill-l1-scales scratch q4s q8s (fx+ i 1) nr))))
 
 ;; Fill 4x128 F16 weights (incl. subnormal 0x0001 at i=0 and -0.0 0x8000 at i=1) via binary32 0.01f.
-(def- fill-wf16 ((wf16 int) (i i64) (rng i64)) -> i64 !ffi
+(def- fill-wf16 ((scratch int) (wf16 int) (i i64) (rng i64)) -> i64 !ffi
   (if (fx>= i 512)
     rng
     (let* ((nr (a/lcg32 rng))
            (h (cond
                 ((fx= i 0) 1)
                 ((fx= i 1) 32768)
-                (t (f32->f16-bits (a/c-scale-f32 (fx- (fxand nr 255) 128) (f32-01)))))))
+                (t (f32->f16-bits (a/c-scale-f32 scratch (fx- (fxand nr 255) 128) (f32-01)))))))
       (ffi-write-u16 wf16 (fx* i 2) h)
-      (fill-wf16 wf16 (fx+ i 1) nr))))
+      (fill-wf16 scratch wf16 (fx+ i 1) nr))))
 
 ;; Verify 4x3 F16 GEMM outputs against scalar ampk_dot_f16_f32 for row r and token tk.
 (def- chk-f16-cells ((sv int) (wf16 int) (x int) (o8 int) (n i64) (r i64) (tk i64)) -> bool !ffi
@@ -222,17 +222,17 @@
   (let* ((x (a/c-guarded 1536)) (a8 (a/c-guarded 432)) (q4q (a/c-guarded 256)) (q4s (a/c-guarded 32))
          (q8q (a/c-guarded 512)) (q8s (a/c-guarded 32)) (o4 (a/c-guarded 48)) (r4 (a/c-guarded 48))
          (o8 (a/c-guarded 48)) (r8 (a/c-guarded 48)) (ap (a/c-guarded 24)) (xp (a/c-guarded 24))
-         (wf16 (a/c-guarded 1024)) (sc (a/c-guarded 76)) (scr (a/c-guarded 76)) (sv (a/c-buf-alloc 16))
+         (wf16 (a/c-guarded 1024)) (sc (a/c-guarded 76)) (scr (a/c-guarded 76)) (sv (a/c-buf-alloc 16)) (scratch (a/c-fenv-scratch))
          (ok
            (if (or (= x 0) (= a8 0) (= q4q 0) (= q4s 0) (= q8q 0) (= q8s 0) (= o4 0) (= r4 0)
-                   (= o8 0) (= r8 0) (= ap 0) (= xp 0) (= wf16 0) (= sc 0) (= scr 0) (= sv 0))
+                   (= o8 0) (= r8 0) (= ap 0) (= xp 0) (= wf16 0) (= sc 0) (= scr 0) (= sv 0) (= scratch 0))
              nil
-             (let ((r0 (fill-x384 x 0 1437217553)))
+             (let ((r0 (fill-x384 scratch x 0 1437217553)))
                (if (not (quant-toks3 sv tr x a8 0))
                  nil
                  (let* ((r1 (fill-rng-bytes q4q 0 256 r0))
                         (r2 (fill-rng-bytes q8q 0 512 r1))
-                        (r3 (fill-l1-scales q4s q8s 0 r2))
+                        (r3 (fill-l1-scales scratch q4s q8s 0 r2))
                         (_ (ffi-write-ptr ap 0 a8))
                         (_ (ffi-write-ptr ap 8 (ffi-ptr-add a8 144)))
                         (_ (ffi-write-ptr ap 16 (ffi-ptr-add a8 288)))
@@ -252,13 +252,13 @@
                        (if (not (and ok2 (a/eq-u32-span o4 r4 0 12) (a/eq-u32-span o8 r8 0 12)))
                          nil
                          (progn
-                           (fill-wf16 wf16 0 r3)
+                           (fill-wf16 scratch wf16 0 r3)
                            (if (not (chk-f16-lens sv wf16 x xp o8 (list 0 7 13 128)))
                              nil
                              (and (init-expdiff sv x sc scr 0)
                                   (progn (x-fenv-enter sv) (x-expdiff-row sc 2.0 19) (x-fenv-leave sv) t)
                                   (a/eq-u32-span sc scr 0 19)))))))))))))
-    (a/c-buf-free sv 16)
+    (a/c-free-bufs (list (cons scratch 28) (cons sv 16)))
     (a/c-free-guarded (list (cons scr 76) (cons sc 76) (cons wf16 1024) (cons xp 24) (cons ap 24)
                             (cons r8 48) (cons o8 48) (cons r4 48) (cons o4 48) (cons q8s 32) (cons q8q 512)
                             (cons q4s 32) (cons q4q 256) (cons a8 432) (cons x 1536)))
@@ -326,27 +326,27 @@
 (def- run-check-guards () -> i64 (!io !ffi)
   (let* ((x (a/c-guarded 1536))
          (st (a/c-buf-alloc 128))
-         (out8 (a/c-buf-alloc 8))
+         (out8 (a/c-buf-alloc 8)) (scratch (a/c-fenv-scratch))
          (want "7ce59f7276e71e00")
          (hostile 29360128)
          (rc
            (cond
-             ((or (= x 0) (= st 0) (= out8 0))
+             ((or (= x 0) (= st 0) (= out8 0) (= scratch 0))
               (progn (print-err "[FAIL] a64 guards alloc") 1))
              ((not (a/c-tier-self-check))
               (progn (print-err "[FAIL] a64 tier self-check") 1))
              ((not (nolibc-self-check))
               (progn (print-err "[FAIL] a64 rt_nolibc.aln self-check") 1))
              (t
-              (let* ((orig (a/c-fpcr-get))
-                     (_ (fill-x384 x 0 1437217553))
+              (let* ((orig (a/c-fpcr-get scratch))
+                     (_ (fill-x384 scratch x 0 1437217553))
                      (h-def (a/hash-buf-hex st out8 x 1536))
-                     (_ (a/c-fpcr-set hostile))
-                     (_ (fill-x384 x 0 1437217553))
-                     (after-fpcr (a/c-fpcr-get))
+                     (_ (a/c-fpcr-set scratch hostile))
+                     (_ (fill-x384 scratch x 0 1437217553))
+                     (after-fpcr (a/c-fpcr-get scratch))
                      (h-rz (a/hash-buf-hex st out8 x 1536))
-                     (_ (a/c-fpcr-set orig))
-                     (restored-fpcr (a/c-fpcr-get)))
+                     (_ (a/c-fpcr-set scratch orig))
+                     (restored-fpcr (a/c-fpcr-get scratch)))
                 (cond
                   ((not (equal h-def want))
                    (progn (print-err (cat "[FAIL] a64 x384 default digest " h-def)) 1))
@@ -357,7 +357,7 @@
                   (t
                    (print (cat "[PASS] a64-guards tiers=ok x384=" (cat h-rz " fpcr-restored=1")))
                    0)))))))
-    (a/c-free-bufs (list (cons out8 8) (cons st 128)))
+    (a/c-free-bufs (list (cons scratch 28) (cons out8 8) (cons st 128)))
     (a/c-guarded-free x 1536)
     rc))
 

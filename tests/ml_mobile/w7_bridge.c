@@ -48,14 +48,6 @@ static uint64_t now_ns(void) {
 static uint64_t d2u(double d) { uint64_t u = 0; AMPK_MEMCPY(&u, &d, 8); return u; }
 
 int32_t w7b_lib_ctrl(int32_t op) { return op ? alien_lib_shutdown() : alien_lib_init(); }
-/* 1 in the freestanding AArch64 build, whose benchmarks run fewer iterations. */
-int32_t w7b_is_nolibc(void) {
-#if defined(AMPK_NOLIBC)
-    return 1;
-#else
-    return 0;
-#endif
-}
 uint32_t w7b_dot_one(int32_t kind, const void *t, const void *w, const void *a, int64_t nb) {
     const uint8_t *wb = (const uint8_t *)w, *ab = (const uint8_t *)a;
     if (kind == 0) return ampk_f32_bits(((const ampk_tier *)t)->dot_q8_0(wb, ab, (size_t)nb));

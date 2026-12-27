@@ -11,13 +11,13 @@
 (extern-c x-gemv-nc "alien_q8_0_gemv_nocopy" ((w c-ptr) (a c-ptr) (m i64) (nb i64) (out c-ptr)) -> i64)
 (extern-c x-bench-res-d "alien_q8_0_bench_resident"
           ((w c-ptr) (a c-ptr) (m i64) (nb i64) (iters i64) (mode i64)) -> f64)
-(extern-c x-is-nolibc "w7b_is_nolibc" () -> i32)
 (extern-c x-dot1 "w7b_dot_one" ((kind i32) (t c-ptr) (w c-ptr) (a c-ptr) (nb i64)) -> u32)
 (import rt_fenv_bracket :as fe)
 (extern-c x-bench-loop "w7b_bench_loop" ((kind i32) (t c-ptr) (w c-ptr) (a c-ptr) (m u64) (nb u64)
                                          (iters u64) (out-f c-ptr) (out-s8 c-ptr)) -> u64)
 
-;; Initialize the linked Wave 7 Alien --lib kernel library.
+;; Initialize the linked Wave 7 library. Alien reserves alien_lib_init in every object it emits,
+;; so the C bridge names the library lifecycle for this harness.
 (def- x-init () -> i64 !ffi (x-lib-ctrl 0))
 ;; Shut down the linked Wave 7 Alien --lib kernel library.
 (def- x-shut () -> i64 !ffi (x-lib-ctrl 1))
@@ -392,7 +392,7 @@
     ((= (x-bench-res w a 3 64 7 md) ref-bits) (chk-wrap3 w a ref-bits (fx+ md 1)))
     (t nil)))
 
-;; Run the Wave 7 benchmarks and verify bit-exact parity against the tier and bench_want oracle.
+;; Run the Wave 7 benchmarks and verify bit-exact parity against the tier and bench_want oracle. The AArch64 build is the freestanding one, so it alone runs fewer iterations.
 (def- run-benchmarks ((tr int) (bench-bin str) (emulated bool) (bench-want-ok bool) (bench-want int)
                       (w-buf int) (a-buf int) (out-c int) (out-res int) (out-a int) (out-nc int)) -> i64 (!io !fs !ffi)
   (let* ((p8 (x-buf-alloc 8)) (s8 (x-buf-alloc 8)) (zbuf (x-buf-alloc 16))
@@ -409,7 +409,7 @@
              (let* ((w (ffi-ptr-add w-buf (fx- (k-w-cap) wbytes)))
                     (a (ffi-ptr-add a-buf (fx- (k-a-cap) abytes)))
                     (_ (x-copy w braw wbytes)) (_ (x-copy a (ffi-ptr-add braw wbytes) abytes))
-                    (nl (fx= (x-is-nolibc) 1))
+                    (nl (fx= (fe/arch) 1))
                     (noop-n (if nl 50000 2000000)) (dot-n (if nl 500 10000)) (gemv-n (if nl 10 200))
                     (_ (print-bench "call_crossing_noop" (x-bench-loop 0 tr w a 64 64 noop-n 0 s8) noop-n emulated))
                     (_ (print-bench "copy_only_k2048" (x-bench-loop 1 tr w a 64 64 dot-n 0 s8) dot-n emulated))

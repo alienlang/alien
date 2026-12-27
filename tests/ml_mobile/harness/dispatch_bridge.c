@@ -3,18 +3,6 @@
 #define HX_TIER_IMPL
 #include "harness_io.h"
 
-
-int32_t dt_target_kind(void) {
-#if defined(__aarch64__)
-    return 1;
-#elif defined(__wasm_simd128__) && (defined(__wasm_relaxed_simd__) || defined(AMPK_WASM_RELAXED_BUILD))
-    return 3;
-#elif defined(__wasm_simd128__)
-    return 2;
-#else
-    return 0;
-#endif
-}
 const void *dt_scalar_tier(void) { return (const void *)&ampk_tier_scalar; }
 int32_t dt_detect_feats(void) {
     ampk_cpu_features f = ampk_cpu_detect();
@@ -61,20 +49,3 @@ static const dt_sym g_dt_syms[] = {
 int32_t dt_sym_count(void) { return (int32_t)(sizeof g_dt_syms / sizeof g_dt_syms[0]); }
 const char *dt_sym_name(int32_t i) { return (i >= 0 && i < dt_sym_count()) ? g_dt_syms[i].name : ""; }
 uint64_t dt_sym_addr(int32_t i) { return (i >= 0 && i < dt_sym_count()) ? (uint64_t)(uintptr_t)g_dt_syms[i].fn : 0u; }
-void dt_dot_q8_4r(const void *t, const void *w, uint32_t rs, const void *a, uint32_t nb, void *out) {
-    ((const ampk_tier *)t)->dot_q8_0_4r((const uint8_t *)w, rs, (const uint8_t *)a, nb, (float *)out);
-}
-void dt_dot_q8_l2_rg(const void *t, const void *q, const void *s, uint32_t qrg, uint32_t srg, uint32_t nrg,
-                     const void *ap, uint32_t m, uint32_t nb, void *out) {
-    ((const ampk_tier *)t)->dot_q8_0_l2_rg((const uint8_t *)q, (const uint8_t *)s, qrg, srg, nrg, (const uint8_t *const *)ap, m, nb, (float *)out);
-}
-void dt_dot_qk_mt(const void *t, int32_t is_q6, const void *h, uint32_t hs, const void *q, uint32_t qs,
-                  const void *ap, uint32_t m, uint32_t nb, void *out) {
-    const ampk_tier *p = t;
-    (is_q6 ? p->dot_q6_k_mt : p->dot_q4_k_mt)(h, hs, q, qs, ap, m, nb, out);
-}
-void dt_dot_qk_4r(const void *t, int32_t is_q6, const void *h, uint32_t hs, uint32_t hrs, const void *q, uint32_t qs,
-                  uint32_t qrs, uint32_t nrg, const void *ap, uint32_t m, uint32_t nb, void *out) {
-    const ampk_tier *p = t;
-    (is_q6 ? p->dot_q6_k_4r : p->dot_q4_k_4r)(h, hs, hrs, q, qs, qrs, nrg, ap, m, nb, out);
-}

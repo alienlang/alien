@@ -8,12 +8,13 @@
   (import sh :as sh)
   (import str :as s)
   (import wasm_bin :as wb)
+  (import sjson :as j)
   (export inputs-from input-from
           skip-mark fails-of skips-of skip
           mk-assigns mk-flags prod-flags base-flags
           host-os-arch host-alien-target host-link-libs host-isa host-isa-feat host-dotprod host-i8mm native-tiers
           opt-list find-lld find-wasm-clang find-wasm-ld wasm-ld-has-flag-p wasm-ld-no-stack-first-flags
-          wasm-compile-objs build-open-native-pair
+          wasm-compile-objs wasm-replay wasm-relaxed-p build-open-native-pair
           build-fs-core-pair fs-core-objs build-e10-leaves build-e10-leaves-pfx
           e10-prof-objs e10-shipping-objs e10-member-names fs-member-names fp-link-a64 fp-link-wasm
           build-metal-native-obj build-metal-e3-obj build-metal-apple-e3-obj open-native-objs
@@ -221,6 +222,103 @@
              (c (sh/exec-cmd (cons cl (append flags (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-O2" "-c"
                  (car srcs) "-o" o))) "")))
         (if (fx= (at c 0) 0) (wasm-objs-loop cl flags (cdr srcs) dir prefix (cons o acc)) (cons nil c)))))
+
+  ;; True when an engine validates a known-good 37-byte relaxed-SIMD module, never the artifact
+  ;; under test. The host only runs WebAssembly.validate on the file this writes beside it.
+  (def wasm-relaxed-p ((eng str) (drv str) (near str)) -> bool (!fs !exec)
+    (let ((probe (cat (sh/dirname near) "/relaxed-probe.wasm")))
+      (write-file probe (s/hex-to-bytes "0061736d0100000001080160037b7b7b017b030201000a0d010b00200020012002fd93020b"))
+      (fx= (at (sh/exec-cmd (list eng drv "--validate" probe) "") 0) 0)))
+
+  ;; A replay record is [exit live bytes stdout stderr], and anything else is a broken host.
+  (def- replay-record-ok-p ((r any)) -> bool
+    (and (vecp r) (fx= (len r) 5) (fixnump (at r 0)) (fixnump (at r 1)) (fixnump (at r 2))
+         (stringp (at r 3)) (stringp (at r 4))))
+
+  ;; The harness stderr of every record, in call order.
+  (def- replay-stderr ((rs (vec any)) (i i64) (acc (list str))) -> str
+    (if (fx>= i (len rs)) (bytes-concat (reverse acc))
+      (replay-stderr rs (fx+ i 1) (cons (at (at rs i) 4) acc))))
+
+  ;; At most the first 400 bytes, as the old host showed for a failing call.
+  (def- replay-clip ((s str)) -> str (let ((t (s/trim s))) (sub t 0 (if (fx< (len t) 400) (len t) 400))))
+
+  ;; Judge records from i on against the first output. The host only makes the calls, so every
+  ;; verdict that used to live in JavaScript is stated here, in the same order.
+  (def- replay-judge ((size i64) (rs (vec any)) (want (? str)) (i i64) (first str)) -> str
+    (if (fx>= i (len rs))
+      ""
+      (let* ((r (at rs i)) (label (cat "replay #" (str i))) (out (at r 3)) (err (at r 4)))
+        (cond
+          ((not (fx= (at r 0) 0))
+           (bytes-concat (list label " exit " (str (at r 0)) " stdout=" (replay-clip out)
+                               " stderr=" (replay-clip err))))
+          ((not (fx= (at r 1) 0)) (cat label " leaked " (str (at r 1)) " B"))
+          ((not (fx= (at r 2) size))
+           (bytes-concat (list label " mem growth: " (str size) " -> " (str (at r 2)))))
+          ((equal out "") "replay produced empty output")
+          ((or (s/contains out "[FAIL]") (s/contains out "ERR:") (s/contains err "[FAIL]")
+               (s/contains err "ERR:"))
+           (cat label " captured failure output"))
+          ((and (fx> i 0) (not (equal out first))) (cat label " output drift"))
+          ((and (not (null want)) (not (equal out want))) (cat label " verdict mismatch vs expected"))
+          (t (replay-judge size rs want (fx+ i 1) (if (fx= i 0) out first)))))))
+
+  ;; Turn [initial bytes, records] and the expected output, if any, into an exec-cmd shaped result.
+  ;; A nonzero call ends the records, so a short set is sound only when its last call failed.
+  (def- replay-verdict ((doc any) (n i64) (want (? str)) (host-err str)) -> (vec any)
+    (if (not (and (vecp doc) (fx= (len doc) 2) (fixnump (at doc 0)) (vecp (at doc 1))
+                  (fx> (len (at doc 1)) 0) (fx<= (len (at doc 1)) n)))
+      (vec 1 "" (cat host-err "[FAIL] wasm replay: the host returned no usable records\n"))
+      (let* ((size (at doc 0)) (rs (at doc 1))
+             (bad (if (replay-records-ok-p rs 0) "" "replay: a host record has the wrong shape"))
+             (short (and (equal bad "") (fx< (len rs) n) (fx= (at (at rs (fx- (len rs) 1)) 0) 0)))
+             (msg (cond ((not (equal bad "")) bad)
+                    (short "replay: the host stopped before the requested calls")
+                    (t (replay-judge size rs want 0 ""))))
+             (err (cat (if (equal bad "") (replay-stderr rs 0 nil) "") host-err)))
+        (if (not (equal msg ""))
+          (vec 1 "" (cat err (cat "[FAIL] wasm " (cat msg "\n"))))
+          (let* ((first (at (at rs 0) 3))
+                 (tag (if (and (null want) (fx= (string-find first "\n" 0) (fx- (len first) 1)))
+                        (cat " [" (cat (s/trim first) "]")) ""))
+                 (desc (if (fx= n 1) "1 call" (cat (str n) " identical calls"))))
+            (vec 0 (bytes-concat (list "[PASS] wasm replay: " desc ", live=0 B, 0 B linear growth ("
+                                       (str size) " B)" tag "\n")) err))))))
+
+  ;; Every record has the shape the host promises.
+  (def- replay-records-ok-p ((rs (vec any)) (i i64)) -> bool
+    (or (fx>= i (len rs)) (and (replay-record-ok-p (at rs i)) (replay-records-ok-p rs (fx+ i 1)))))
+
+  ;; Synthetic calls prove each replay verdict can fail before a real instance is trusted.
+  (def- replay-canary-ok-p () -> bool
+    (let* ((ok (vec 100 (vec (vec 0 0 100 "done\n" "") (vec 0 0 100 "done\n" ""))))
+           (bad (lambda ((r (vec any))) -> bool (fx= (at (replay-verdict (vec 100 (vec r)) 1 nil "") 0) 1))))
+      (and (fx= (at (replay-verdict ok 2 "done\n" "") 0) 0)
+           (s/contains (at (replay-verdict (vec 100 (vec (vec 0 0 100 "only\n" ""))) 1 nil "") 1) "[only]")
+           (funcall bad (vec 3 0 100 "done\n" ""))
+           (funcall bad (vec 0 8 100 "done\n" ""))
+           (funcall bad (vec 0 0 164 "done\n" ""))
+           (funcall bad (vec 0 0 100 "" ""))
+           (funcall bad (vec 0 0 100 "[FAIL] x\n" ""))
+           (funcall bad (vec 0 0 100 "done\n" "ERR:x"))
+           (fx= (at (replay-verdict (vec 100 (vec (vec 0 0 100 "a\n" "") (vec 0 0 100 "b\n" ""))) 2 nil "") 0) 1)
+           (fx= (at (replay-verdict ok 2 "other\n" "") 0) 1)
+           (fx= (at (replay-verdict (vec 100 (vec (vec 0 0 100 "done\n" ""))) 2 nil "") 0) 1)
+           (fx= (at (replay-verdict (vec 100 (vec (vec 0 0))) 1 nil "") 0) 1))))
+
+  ;; Run one --replay host command and judge its records here. The host exit stays apart from the
+  ;; calls: a trap, usage error or overlap comes back exactly as the host reported it.
+  (def wasm-replay ((argv (list str)) (n i64) (exp str)) -> (vec any) (!fs-ro !exec)
+    (if (not (replay-canary-ok-p))
+      (vec 1 "" "[FAIL] wasm replay: the verdict canary did not fail\n")
+      (let ((r (sh/exec-cmd argv "")))
+        (if (not (fx= (at r 0) 0))
+          r
+          (let ((dec (j/decode (at r 1))))
+            (if (eq (car dec) (quote ok))
+              (replay-verdict (cdr dec) n (if (equal exp "") nil (read-file exp)) (at r 2))
+              (vec 1 "" (cat (at r 2) "[FAIL] wasm replay: the host output is not JSON\n"))))))))
 
   ;; The verdict part of each harness line (dropping its leading record index).
   (def strip-index ((ls (list str)) (acc (list str))) -> (list str)
