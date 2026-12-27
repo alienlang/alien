@@ -32,7 +32,6 @@
   ;; Trampoline state so all parser continuations run inside one self-tail-recursive loop (O(1) Wasm32 stack).
   (data (PS v)
     (PSegs (i i64) (d i64) (acc (list (ast/JpSeg v))) (sing bool))
-    (PSeg (j i64) (d i64))
     (PSelList (i i64) (d i64) (desc bool) (acc (list (ast/JpSel v))))
     (PAfterSel (sel (ast/JpSel v)) (p i64) (desc bool) (d i64) (acc (list (ast/JpSel v))))
     (POr (i i64) (d i64))
@@ -63,7 +62,6 @@
   (def- (parse-step v) ((ctx (PCtx v)) (st (PS v)) (ks (list (PK v)))) -> (values (PS v) (list (PK v)))
     (match st
       ((PSegs i d acc sing) (parse-segs ctx i d acc sing ks))
-      ((PSeg j d) (parse-seg ctx j d ks))
       ((PSelList i d desc acc) (parse-sel-list ctx i d desc acc ks))
       ((PAfterSel sel p desc d acc) (after-sel ctx sel p desc d acc ks))
       ((POr i d) (values (PAnd i d) (cons (KOr d nil) ks)))
@@ -100,7 +98,7 @@
            (n (pctx-n ctx))
            (j (bytes-skip-ws s i)))
       (if (or (byte-is? s j n 46) (byte-is? s j n 91))
-        (values (PSeg j d) (cons (KSegs j d acc sing) ks))
+        (parse-seg ctx j d (cons (KSegs j d acc sing) ks))
         (values (PRetSegs (reverse acc) sing i) ks))))
 
   ;; Delivers a completed segment list and singular flag to the top continuation frame.
@@ -118,7 +116,7 @@
   (def- (ret-seg v) ((ctx (PCtx v)) (seg (ast/JpSeg v)) (p i64) (ks (list (PK v)))) -> (values (PS v) (list (PK v)))
     (match (car ks)
       ((KSegs j d acc sing)
-       (values (PSegs p d (cons seg acc) (and sing (ast/seg-singular? seg (pctx-s ctx) j p))) (cdr ks)))
+       (parse-segs ctx p d (cons seg acc) (and sing (ast/seg-singular? seg (pctx-s ctx) j p)) (cdr ks)))
       (_ (values (PErr "internal parser state" p) ks))))
 
   ;; Parses one segment at j ('.' or '[') and delivers it to ks.

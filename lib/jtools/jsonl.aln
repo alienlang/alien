@@ -34,21 +34,20 @@
       (let ((d (fx- (byte s a0) (byte s b0))))
         (if (fx= d 0) (slice-lt s (fx+ a0 1) a1 (fx+ b0 1) b1) (fx< d 0)))))
 
-  ;; Verifies a JSON string body after '"' at i uses only canonical escapes; returns pos after closing '"' or -1.
+  ;; Verifies canonical escapes from the first special byte j; returns the position after the closing quote or -1.
   ;; Bitmask 331793 (0x51011) encodes canonical lowercase escapes b(0), f(4), n(12), r(16), t(18) relative to 98.
-  (def- canon-str ((s str) (i i64) (end i64)) -> i64
-    (let ((j (bytes-find-json-special s i end)))
-      (if (fx>= j end) -1
-        (let ((b (byte s j)) (j1 (fx+ j 1)))
-          (cond
-            ((fx= b 34) j1)
-            ((or (fx>= b 128)
-                 (and (fx= b 92) (fx< j1 end)
-                      (let ((c (byte s j1)))
-                        (or (fx= c 34) (fx= c 92)
-                            (and (fx>= c 98) (fx<= c 116) (not (fx= (fxand (fxshr 331793 (fx- c 98)) 1) 0)))))))
-             (canon-str s (if (fx= b 92) (fx+ j 2) j1) end))
-            (t -1))))))
+  (def- canon-str ((s str) (j i64) (end i64)) -> i64
+    (if (fx>= j end) -1
+      (let ((b (byte s j)) (j1 (fx+ j 1)))
+        (cond
+          ((fx= b 34) j1)
+          ((or (fx>= b 128)
+               (and (fx= b 92) (fx< j1 end)
+                    (let ((c (byte s j1)))
+                      (or (fx= c 34) (fx= c 92)
+                          (and (fx>= c 98) (fx<= c 116) (not (fx= (fxand (fxshr 331793 (fx- c 98)) 1) 0)))))))
+           (canon-str s (bytes-find-json-special s (if (fx= b 92) (fx+ j 2) j1) end) end))
+          (t -1)))))
 
   ;; Parses each raw line slice in place; on recover=t with an unterminated malformed tail, returns (nil . (records . tail)).
   ;; s[pos..end) has no LF (end = next LF), so bytes-skip-json-ws reaching end matches SP/HTAB/CR-only blank lines.
@@ -147,7 +146,7 @@
     (if (or (fx>= i end) (fx> depth 4)) -1
       (let ((b (byte s i)) (i1 (fx+ i 1)))
         (cond
-          ((fx= b 34) (canon-str s i1 end))
+          ((fx= b 34) (canon-str s (bytes-find-json-special s i1 end) end))
           ((or (fx= b 123) (fx= b 91))
            (if (and (fx< i1 end) (fx= (byte s i1) (fx+ b 2))) (fx+ i1 1)
              (canon-seq s i1 end (fx+ depth 1) (if (fx= b 123) -1 -2) 0)))
@@ -222,10 +221,10 @@
           nil))
       nil))
 
-  ;; Parses a canonical escaped/UTF-8 string at '"' vp via json/parse-range-vals; returns rc=4 on hit, else rc=1 bailout.
-  (def- (parse-subval v) ((s str) (vp i64) (end i64)) -> (values i64 v i64)
-    (if (fx< end 0) (parse-subval s vp end)
-      (let ((cn (canon-str s (fx+ vp 1) end)))
+  ;; Parses a canonical escaped/UTF-8 string at vp, reusing its first special byte j.
+  (def- (parse-subval v) ((s str) (vp i64) (j i64) (end i64)) -> (values i64 v i64)
+    (if (fx< end 0) (parse-subval s vp j end)
+      (let ((cn (canon-str s j end)))
         (if (and (fx>= cn 0) (fx< cn end))
           (bind ((ok bool) sv) (json/parse-range-vals s vp cn)
             (if ok (values 4 sv cn) (values 1 (jsonl-node nil) vp)))
@@ -250,7 +249,7 @@
                     (let ((j (bytes-find-json-special s (fx+ vp 1) end)))
                       (if (and (fx< j end) (fx= (byte s j) 34))
                         (values 2 (jsonl-node (sub s (fx+ vp 1) j)) (fx+ j 1))
-                        (parse-subval s vp end))))
+                        (parse-subval s vp j end))))
                    ((and (fx>= vb 48) (fx<= vb 57))
                     (parse-pos-num s (fx+ vp 1) (fx+ vp (if (fx= vb 48) 1 15)) end (fx- vb 48) 0))
                    ((and (fx= vb 123) (not (null (vec-ref (at fsh 2) idx))))
