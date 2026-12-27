@@ -82,11 +82,13 @@
         (equal stem "web-2") (equal stem "web-3")
         (equal stem "os-den-1") (equal stem "os-den-3") (equal stem "os-kvm-1") (equal stem "os-kvm-3")))
 
-  ;; Maps a responsive panel stem to its docs/assets/bench/<domain> subdir name.
+  ;; Maps a responsive panel stem to its docs/assets/bench/ subdir path (ml-recsys and ml-tabular panels nest under ml/).
   (def- panel-domain (stem)
     (cond
       ((s/starts-with stem "conc-") "conc")
       ((s/starts-with stem "crypto-") "crypto")
+      ((s/starts-with stem "ml-recsys-") "ml/recsys")
+      ((s/starts-with stem "ml-tabular-") "ml/tabular")
       ((s/starts-with stem "ml-") "ml")
       ((s/starts-with stem "os-") "os")
       ((or (s/starts-with stem "web-") (s/starts-with stem "te-") (s/starts-with stem "mvc-")) "web")
