@@ -159,7 +159,7 @@
          (e6 (write-res (cat "emit-c11-header(" nm ")") (sh/path-join dir (cat nm ".h")) (c11/emit-c11-header p))))
     (fx+ e1 (fx+ e2 (fx+ e3 (fx+ e4 (fx+ e5 e6)))))))
 
-;; Compile Typed Alien-S native, shim, interpose, CoreAudio host, and smoke leaf modules for Android API-29, macOS 14, iOS 17, and iOS-Sim 17.
+;; Compile Typed Alien-S native, shim, interpose, CoreAudio host and core, and smoke leaf modules for Android API-29, macOS 14, iOS 17, and iOS-Sim 17.
 ;; Each compile also generates the module header with `--emit-header` in `dir`, which every Android and
 ;; Apple C compile below already has on its include path. The header text is the same on all of these
 ;; little-endian targets, and the compiles here are sequential, so one copy per module is enough.
@@ -170,6 +170,7 @@
          (s3 (sh/path-join root "ext/audio_rt/native/adsp_interpose_s.aln"))
          (s4 (sh/path-join root "tests/audio_rt/compiler/a64_smoke_s.aln"))
          (host (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_host_leaf_s.aln"))
+         (core (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.aln"))
          (run1 (lambda ((src str) (tgt str) (extra (list str)) (out str)) -> i64
                  (let ((r (sh/exec-cmd (append (list ab "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" tgt)
                                                (append (if (or (equal src s2) (equal src s4) (equal src host)) (cons "--allow-fp-simd" extra) extra)
@@ -184,13 +185,16 @@
                        (run1 s4 "aarch64-linux-android" (list "--android-api" "29") (sh/path-join dir "a64_smoke_s_android.o")))))
          (e2 (fx+ (run1 s1 "aarch64-apple-darwin" (list "--minos" "14.0") (sh/path-join dir "adsp_native_leaf_s_macos.o"))
                   (fx+ (run1 s2 "aarch64-apple-darwin" (list "--minos" "14.0") (sh/path-join dir "adsp_shim_leaf_s_macos.o"))
-                       (run1 s4 "aarch64-apple-darwin" (list "--minos" "14.0") (sh/path-join dir "a64_smoke_s_macos.o")))))
+                       (fx+ (run1 s4 "aarch64-apple-darwin" (list "--minos" "14.0") (sh/path-join dir "a64_smoke_s_macos.o"))
+                            (run1 core "aarch64-apple-darwin" (list "--minos" "14.0") (sh/path-join dir "adsp_coreaudio_core_leaf_s_macos.o"))))))
          (e3 (fx+ (run1 s1 "aarch64-apple-ios" (list "--minos" "17.0") (sh/path-join dir "adsp_native_leaf_s_ios.o"))
                   (fx+ (run1 s2 "aarch64-apple-ios" (list "--minos" "17.0") (sh/path-join dir "adsp_shim_leaf_s_ios.o"))
-                       (run1 s4 "aarch64-apple-ios" (list "--minos" "17.0") (sh/path-join dir "a64_smoke_s_ios.o")))))
+                       (fx+ (run1 s4 "aarch64-apple-ios" (list "--minos" "17.0") (sh/path-join dir "a64_smoke_s_ios.o"))
+                            (run1 core "aarch64-apple-ios" (list "--minos" "17.0") (sh/path-join dir "adsp_coreaudio_core_leaf_s_ios.o"))))))
          (e4 (fx+ (run1 s1 "aarch64-apple-ios-sim" (list "--minos" "17.0") (sh/path-join dir "adsp_native_leaf_s_iossim.o"))
                   (fx+ (run1 s2 "aarch64-apple-ios-sim" (list "--minos" "17.0") (sh/path-join dir "adsp_shim_leaf_s_iossim.o"))
-                       (run1 s4 "aarch64-apple-ios-sim" (list "--minos" "17.0") (sh/path-join dir "a64_smoke_s_iossim.o"))))))
+                       (fx+ (run1 s4 "aarch64-apple-ios-sim" (list "--minos" "17.0") (sh/path-join dir "a64_smoke_s_iossim.o"))
+                            (run1 core "aarch64-apple-ios-sim" (list "--minos" "17.0") (sh/path-join dir "adsp_coreaudio_core_leaf_s_iossim.o")))))))
     (fx+ (fx+ (fx+ e1 (fx+ e2 (fx+ e3 e4))) (emit-android-host-leaf root dir))
          (fx+ (run1 host "aarch64-apple-darwin" (list "--minos" "14.0") (sh/path-join dir "adsp_coreaudio_host_leaf_macos.o"))
               (fx+ (run1 host "aarch64-apple-ios" (list "--minos" "17.0") (sh/path-join dir "adsp_coreaudio_host_leaf_ios.o"))
@@ -646,6 +650,7 @@
                                (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
                                (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_host.c")
                                (sh/path-join dir "adsp_coreaudio_host_leaf_ios.o")
+                               (sh/path-join dir "adsp_coreaudio_core_leaf_s_ios.o")
                                (sh/path-join dir "adsp_w1_gain_mix_ios.o")
                                (sh/path-join dir "adsp_w1_biquad8_ios.o")
                                (sh/path-join dir "adsp_w2_svf16_ios.o")
@@ -670,6 +675,7 @@
                                (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
                                (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_host.c")
                                (sh/path-join dir "adsp_coreaudio_host_leaf_iossim.o")
+                               (sh/path-join dir "adsp_coreaudio_core_leaf_s_iossim.o")
                                (sh/path-join dir "adsp_w1_gain_mix_iossim.o")
                                (sh/path-join dir "adsp_w1_biquad8_iossim.o")
                                (sh/path-join dir "adsp_w2_svf16_iossim.o")
@@ -707,6 +713,7 @@
                                    (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
                                    (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_host.c")
                                    (sh/path-join dir "adsp_coreaudio_host_leaf_macos.o")
+                                   (sh/path-join dir "adsp_coreaudio_core_leaf_s_macos.o")
                                    (sh/path-join dir "adsp_w1_gain_mix_macos.o")
                                    (sh/path-join dir "adsp_w1_biquad8_macos.o")
                                    (sh/path-join dir "adsp_w2_svf16_macos.o")
