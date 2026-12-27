@@ -168,16 +168,24 @@
   ;; Checks whether a byte is an ASCII decimal digit '0'..'9'.
   (defmacro digit-p (b) `(fx<= (fxand (fx- ,b 48) 511) 9))
 
-  ;; Scans contiguous decimal digit bytes and returns index of first non-digit byte.
-  (def- scan-digits ((s str) (i i64) (n i64)) -> i64
-    (if (or (fx>= i n) (not (digit-p (byte s i)))) i (scan-digits s (fx+ i 1) n)))
-
   ;; Tests for non-finite IEEE 754 values without allocating or formatting a decimal string.
   (defmacro f64-finite-p (x) `(let* ((ff--x ,x) (ff--d (f64- ff--x ff--x))) (f64= ff--d ff--d)))
 
   ;; Tests whether all 4 bytes of u32 w are ASCII decimal digits '0'..'9' in 1 branch (fxor = bitwise OR, fxxor = XOR).
   (defmacro swar-4d-ok? (w)
     `(let ((sd--w ,w)) (fx= (fxand (fxor sd--w (fxor (fx- sd--w 808464432) (fx+ sd--w 1179010630))) 2155905152) 0)))
+
+  ;; Scans the last few digits after a mixed word or at the end of a span.
+  (def- scan-digit-tail ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (not (digit-p (byte s i)))) i (scan-digit-tail s (fx+ i 1) n)))
+
+  ;; Keeps the immediate nondigit exit cheap and scans long decimal tails four bytes at a time.
+  (def- scan-digits ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((or (fx>= i n) (not (digit-p (byte s i)))) i)
+      ((and (fx<= (fx+ i 4) n) (swar-4d-ok? (bytes-u32-at s i)))
+       (scan-digits s (fx+ i 4) n))
+      (t (scan-digit-tail s (fx+ i 1) n))))
 
   ;; Converts 4 validated ASCII decimal digit bytes in u32 w to 0..9999 in 2 multiplies.
   (defmacro swar-4d-val (w)
@@ -1020,7 +1028,8 @@
                 (lo (byte "0123456789abcdef" (fxand b 15))))
             (strbuf-push-u16! (strbuf-push-u32! out 808482140) (fxor hi (fxshl lo 8))))))))
 
-  ;; Appends s[i..n) from first special byte j, escaping each special and enforcing the 64 MiB cap when checked.
+  ;; Escapes s[i..n) from the first special byte j, checking adjacent escapes before restarting the scan.
+  ;; Preserves the 64 MiB cap when checked.
   (def- write-escape-loop ((s str) (i i64) (j i64) (n i64) (checked bool) (out !strbuf)) -> !strbuf
     (let (((o1 !strbuf) (if (fx> j i) (strbuf-push-slice! out s i j) out)))
       (if (fx>= j n)
@@ -1029,7 +1038,11 @@
                ((o2 !strbuf) (push-esc o1 (byte s j))))
           (if (and checked (fx> (strbuf-len o2) 67108864))
             (fail-with o2 3)
-            (write-escape-loop s next (scan-str-stop s next n) n checked o2))))))
+            (let ((stop (if (and (fx= i j) (fx< next n)
+                                 (let ((b (byte s next))) (or (fx< b 32) (fx= b 34) (fx= b 92))))
+                          next
+                          (scan-str-stop s next n))))
+              (write-escape-loop s next stop n checked o2)))))))
 
   ;; Returns t iff single byte b is plain ASCII JSON string content (32..127 excluding '"' and '\\').
   (defmacro plain-ascii-byte? (b)
@@ -1571,7 +1584,7 @@
   ;; Returns the single (key . val) pair of a 1-entry map in one HAMT traversal (no sort, no map-get).
   (def- (single-kv-fn k v) ((_acc (? (pair k v))) (key k) (val v)) -> (? (pair k v)) (cons key val))
 
-  ;; Decodes an escaped JSON string directly into affine !strbuf out (out at param 0 -> __pwf) with inline 8B SWAR next-stop scan.
+  ;; Decodes into one builder and skips the plain-text scan for consecutive escapes or repeated one-byte gaps.
   (def- parse-str-sb ((out !strbuf) (s str) (i i64) (j i64) (n i64)) -> (values bool str i64)
     (if (fx>= j n)
       (values nil "unterminated JSON string" j)
@@ -1592,10 +1605,16 @@
                   (ch (case e (34 34) (110 10) (92 92) (116 9) (114 13) (47 47) (98 8) (102 12) (else -1))))
              (cond
                ((fx>= ch 0)
-                (let (((o2 !strbuf) (strbuf-push-byte! o1 ch)))
-                  (if (and (fx< nx n) (fx= (byte s nx) 34))
+                (let (((o2 !strbuf) (strbuf-push-byte! o1 ch)) (next-byte (if (fx< nx n) (byte s nx) -1)))
+                  (if (fx= next-byte 34)
                     (values t (strbuf-to-str o2) (fx+ nx 1))
-                    (parse-str-sb o2 s nx (scan-str-stop s nx n) n))))
+                    (let ((stop (cond
+                                  ((fx= next-byte 92) nx)
+                                  ((and (fx= d 1) (fx< (fx+ nx 1) n) (fx= (byte s (fx+ nx 1)) 92)
+                                        (plain-ascii-byte? next-byte))
+                                   (fx+ nx 1))
+                                  (t (scan-str-stop s nx n)))))
+                      (parse-str-sb o2 s nx stop n)))))
                ((fx= e 117)
                 (bind ((cp i64) (emsg str) (nxu i64)) (parse-str-u-escape s j n)
                   (if (fx< cp 0) (values nil emsg nxu)
