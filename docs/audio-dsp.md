@@ -255,7 +255,11 @@ build/alien --alien-s --hidden --allow-fp-simd --emit-leaf-sigs -O2 --verify-ir 
   --out-obj <out>/adsp_shim_leaf_s.o --emit-header <out>/adsp_shim_leaf_s.h
 build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target <target> \
   --file ext/audio_rt/native/adsp_plugin_leaf_s.aln \
-  --out-obj <out>/adsp_plugin_leaf_s.o --emit-header <out>/adsp_plugin_leaf_s.h
+  --out-obj <out>/adsp_plugin_leaf_s.o --emit-header <out>/adsp_plugin_leaf_s.h --emit-struct-defs
+# AUv3 links both the plugin and render leaf objects.
+build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target <target> \
+  --file ext/audio_rt/apple/adsp_auv3_render_leaf_s.aln \
+  --out-obj <out>/adsp_auv3_render_leaf_s.o --emit-header <out>/adsp_auv3_render_leaf_s.h
 
 # Linux periodic runner only. Link this object alongside adsp_shim_leaf_s.o.
 build/alien --alien-s --hidden -O2 --verify-ir --target <linux-target> \
@@ -339,10 +343,12 @@ header can't then pull libc in first.
     [`adsp_plugin_leaf_s.aln`](../ext/audio_rt/native/adsp_plugin_leaf_s.aln) event-decode and unboxed `f64`
     clamp/MIDI-pitch/sample-rate leaves, compiled with `--allow-fp-simd`), Apple AUv3 adapter
     (`ext/audio_rt/apple/adsp_auv3.{h,m}` + the Typed Alien-S render machine in
-    [`adsp_plugin_leaf_s.aln`](../ext/audio_rt/native/adsp_plugin_leaf_s.aln) behind the
+    [`adsp_plugin_leaf_s.aln`](../ext/audio_rt/native/adsp_plugin_leaf_s.aln) and checked transfers in
+    [`adsp_auv3_render_leaf_s.aln`](../ext/audio_rt/apple/adsp_auv3_render_leaf_s.aln), behind the
     symbol-audited C boundary in
-    [`adsp_auv3_render_c.c`](../ext/audio_rt/apple/adsp_auv3_render_c.c), verified live on macOS 26.6 /
-    Xcode 27.1 SDK with `-Werror` and zero ObjC/ARC/Swift/heap/lock symbols on the audio thread), and
+    [`adsp_auv3_render_c.c`](../ext/audio_rt/apple/adsp_auv3_render_c.c), with live verification of the
+    SDK-facing adapter on macOS 26.6 / Xcode 27.1 SDK with `-Werror` and zero ObjC/ARC/Swift/heap/lock
+    symbols on the audio thread), and
     Windows WASAPI exclusive/shared shim (`ext/audio_rt/windows/adsp_wasapi.{h,c}`).
   - Strictly opt-in zero-core-bloat bridges for AlienOS (`ext/audio_rt/native/adsp_os_media_gate.{h,c}`, `adsp_os_media_state.als`, and `lib/audio_rt/os_media_bridge.aln` with a Boehm-fenced seqlock and revocation-safe 4-slot SPSC ring; embedders link the state exports without `--hidden`, the hidden v128 block leaves and gate steps in `adsp_os_media_gate_leaf_s.aln` with `--allow-fp-simd`, and the small callback unit, which now only supplies stack buffers and invokes hooks and kernels because Typed Alien-S has no indirect C calls), AlienBrowser (`lib/browser/web_audio_dsp.aln` lowering `AudioContext` subgraphs into audited Wasm32 modules), and AlienGames ([`examples/games/spatial_audio_demo.aln`](../examples/games/spatial_audio_demo.aln)).
 - **Web AudioWorklet ([`ext/audio_rt/web/`](../ext/audio_rt/web/README.md))**: COOP/COEP `SharedArrayBuffer`
@@ -353,6 +359,19 @@ header can't then pull libc in first.
   quanta under `node --trace-gc` AND live real-browser Apple WebKit (`WKWebView` AudioWorklet + hot-swap +
   Web Worker Opus/WAV/FLAC E2E + iOS 26.2 Simulator Mobile Safari).
 
+The AUv3 render machine checks the address gap for each input or output copy and routes overlapping spans
+to memmove. Disjoint copies validate the span lengths before the vector loop and use `slice-memcpy!` for the tail.
+On an unpinned Linux x86-64 host, 18 interleaved rounds measured median time per stereo callback against the
+previous C transfers using a simple gain kernel. In-place mode passes the scratch buffers directly.
+Apple arm64 is the deployment target and was not timed.
+
+- **Separate buffers**, C baseline to Typed Alien-S, in ns/callback at 64, 256, 512 and 1024 frames respectively.
+  279.40 to 302.90 (+8.4%), 502.90 to 541.45 (+7.7%), 785.55 to 866.95 (+10.4%), and 1371.60 to 1538.05 (+12.1%).
+- **In-place buffers** at the same frame counts. 237.05 to 242.95 (+2.5%), 438.50 to 444.20 (+1.3%),
+  706.15 to 712.75 (+0.9%), and 1250.20 to 1254.80 (+0.4%).
+- **Overlapping output buffers** at the same frame counts. The 8-byte `slice-memmove!` increased callback
+  time by 13%, 23%, 28%, and 33% with the simple gain kernel (+19% to +30% at 512 and 1024 frames with an empty kernel).
+
 ---
 
 ## Running Tests and Verification
@@ -361,7 +380,7 @@ header can't then pull libc in first.
 # Pure dependency-light audio_rt suites (39 suites, --strict-types --caps none -O2)
 build/alien-run --lib-dir lib tests/run_pkg_test.aln audio_rt
 
-# Full audio_rt runner (77 suites: 39 pure and 38 effectful + Lean 4 gate over 175 theorems; make verify-audio-rt adds the source faults; pass --fast to skip long parity runs)
+# Full audio_rt runner (78 suites: 39 pure and 39 effectful + Lean 4 gate over 175 theorems; make verify-audio-rt adds the source faults; pass --fast to skip long parity runs)
 make test-audio-rt
 
 # Run the AAudio duplex leaf differential suite by itself

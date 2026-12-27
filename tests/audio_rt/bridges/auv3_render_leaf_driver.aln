@@ -1,0 +1,148 @@
+;;; Native differential driver linked by auv3_render_leaf_s_test.aln.
+
+(extern-c c-alloc "calloc" ((n u64) (width u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-buffer "auv3_test_buffer" ((bufs c-ptr) (len i64) (channels i64) (out c-ptr)) -> void)
+(extern-c c-param "auv3_test_param" ((desc c-ptr) (len i64) (out c-ptr)) -> void)
+(extern-c c-copy "adsp_s_auv3_copy" ((dst c-ptr) (len i64) (src c-ptr) (src_len i64) (kind i64)) -> i64)
+(extern-c c-render "auv3_test_render" ((scratch c-ptr) (output c-ptr) (frames u32) (buses u32)) -> i32)
+(extern-c c-zero "memset" ((dst c-ptr) (byte i32) (n u64)) -> c-ptr)
+(extern-c c-move "memmove" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+(extern-c c-copy-ref "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+(extern-c c-compare "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+
+;; Deterministic 32-bit PRNG, with the vector index selecting boundary cases first.
+(def- next-word ((word i64)) -> i64
+  (fxand (fx+ (fx* word 1664525) 1013904223) 4294967295))
+
+;; Exercise both extent calculations with full-width header counts and optional spans.
+(def- views-ok ((i i64) (seed i64) (list-p int) (desc int) (data int) (out int)) -> bool !ffi
+  (let* ((count (if (fx< i 80)
+                  (at (vec 0 1 31 32 33 63 64 65 2147483648 4294967295) (fxmod i 10))
+                  seed))
+         (signed-count (if (fx> count 2147483647) (fx- count 4294967296) count))
+         (present (not (fx= (fxmod i 7) 0)))
+         (bufs (if present data (ffi-null-ptr)))
+         (channels (if (fx= (fxmod i 9) 0) 0 (fx+ 1 (fxmod seed 33))))
+         (list-live (not (fx= (fxmod i 13) 0)))
+         (desc-live (not (fx= (fxmod i 17) 0)))
+         (list-size (if (fx= (fxmod i 19) 0) 15 16))
+         (desc-size (if (fx= (fxmod i 23) 0) 39 56))
+         (buffer-valid (and list-live (fx= list-size 16) (fx> channels 0) present))
+         (desc-valid (and desc-live (fx= desc-size 56))))
+    (ffi-write-i32 list-p 0 signed-count)
+    (ffi-write-ptr list-p 8 bufs)
+    (ffi-write-i32 desc 24 signed-count)
+    (ffi-write-ptr desc 32 bufs)
+    (c-buffer (if list-live list-p (ffi-null-ptr)) list-size channels out)
+    (and (= (ffi-read-ptr out 0) (if buffer-valid data (ffi-null-ptr)))
+         (= (ffi-read-u64 out 8) (if buffer-valid (fx* count 16) 0))
+         (progn
+           (c-param (if desc-live desc (ffi-null-ptr)) desc-size out)
+           (and (= (ffi-read-u64 out 0) (if desc-valid count 0))
+                (= (ffi-read-u64 out 8) (if (and desc-valid present) (fx* count 40) 0)))))))
+
+;; Give libc and the leaf identical storage, then compare the entire area, including canaries.
+(def- copy-ok ((i i64) (seed i64) (actual int) (expected int) (initial int)) -> bool !ffi
+  (let* ((kind (fxmod i 3))
+         (n (if (fx< i 66)
+              (at (vec 0 1 3 4 7 8 9 15 16 31 32 63 64 65 255 256 257 1024 2048 4096 4097 8192) (fx/ i 3))
+              (fxmod seed 2049)))
+         (src (fx+ 32 (fxmod (fxshr seed 16) 8)))
+         (dst (cond ((fx= kind 2) (fx+ src 8201))
+                    ((fx= (fxmod i 11) 0) src)
+                    ((fx= (fxmod i 2) 0) (fx+ src 4))
+                    (t (fx- src 4))))
+         (got-dst (ffi-ptr-add actual dst))
+         (want-dst (ffi-ptr-add expected dst))
+         (want-src (ffi-ptr-add expected src)))
+    (c-copy-ref actual initial 16448)
+    (c-copy-ref expected initial 16448)
+    (cond ((fx= kind 1) (c-zero want-dst 0 n))
+          ((fx= kind 2) (c-copy-ref want-dst want-src n))
+          (t (c-move want-dst want-src n)))
+    (c-copy got-dst n (if (fx= kind 1) (ffi-null-ptr) (ffi-ptr-add actual src))
+            (if (and (fx= kind 1) (fx= (fxmod i 2) 0)) 0 n) kind)
+    (fx= (c-compare actual expected 16448) 0)))
+
+;; Check exact byte extents on both sides of the source, including non-frame-sized slices.
+(def- overlap-ok ((gap i64) (n i64) (actual int) (expected int) (initial int)) -> bool !ffi
+  (let ((src (if (fx< gap 0) (fx- 0 gap) 0))
+        (dst (if (fx> gap 0) gap 0)))
+    (c-copy-ref actual initial 16448)
+    (c-copy-ref expected initial 16448)
+    (c-move (ffi-ptr-add expected dst) (ffi-ptr-add expected src) n)
+    (and (fx= (c-copy (ffi-ptr-add actual dst) n (ffi-ptr-add actual src) n 0) 0)
+         (fx= (c-compare actual expected 16448) 0))))
+
+;; Both length words must reject negative values before modifying the output.
+(def- negative-ok ((kind i64) (actual int) (initial int)) -> bool !ffi
+  (c-copy-ref actual initial 16448)
+  (and (fx= (c-copy actual -1 initial 16 kind) -1)
+       (fx= (c-copy actual 16 initial -1 kind) -1)
+       (fx= (c-compare actual initial 16448) 0)))
+
+;; Let the real callback copy its prefilled output scratch into a possibly overlapping host buffer.
+(def- render-ok ((gap i64) (frames i64) (buses i64) (actual int) (expected int) (initial int)) -> bool !ffi
+  (let ((src (if (fx< gap 0) (fx- 0 gap) 0))
+        (dst (if (fx> gap 0) gap 0))
+        (bytes (fx* frames 4)))
+    (c-copy-ref actual initial 16448)
+    (c-copy-ref expected initial 16448)
+    (if (fx= (fxand buses 2) 2)
+      (c-move (ffi-ptr-add expected dst) (ffi-ptr-add expected src) bytes))
+    (and (fx= (c-render (ffi-ptr-add actual src) (ffi-ptr-add actual dst) frames buses) 0)
+         (fx= (c-compare actual expected 16448) 0))))
+
+;; Exercise fixed and randomized frame offsets in both directions and all inactive-bus combinations.
+(def- render-cases ((i i64) (seed i64) (actual int) (expected int) (initial int)) -> i64 (!io !ffi)
+  (if (fx= i 262)
+    0
+    (let* ((frames (if (fx< i 3) (at (vec 384 118 123) i) (fx+ 2 (fxmod seed 1023))))
+           (mag (if (fx< i 3) (at (vec 128 10 10) i) (fx+ 1 (fxmod (fxshr seed 10) (fx- frames 1)))))
+           (gap (fx* 4 (if (fx= (fxand i 1) 0) mag (fx- 0 mag))))
+           (buses (if (fx< i 259) 3 (at (vec 2 1 0) (fx- i 259)))))
+      (if (render-ok gap frames buses actual expected initial)
+        (render-cases (fx+ i 1) (next-word seed) actual expected initial)
+        (progn (print (cat "AUv3 callback mismatch at case " (str i))) 1)))))
+
+;; Give fixed byte overlaps and negative lengths their own differential failures.
+(def- edge-cases ((actual int) (expected int) (initial int)) -> i64 (!io !ffi)
+  (if (and (overlap-ok 128 384 actual expected initial)
+           (overlap-ok 10 118 actual expected initial)
+           (overlap-ok -10 123 actual expected initial)
+           (negative-ok 0 actual initial)
+           (negative-ok 1 actual initial)
+           (negative-ok 2 actual initial))
+    0
+    (progn (print "AUv3 transfer edge mismatch") 1)))
+
+;; Reuse the same buffers across 4,096 cases. Exit 1 only for a differential mismatch.
+(def- compare-cases ((i i64) (seed i64) (headers int) (actual int) (expected int) (initial int)) -> i64 (!io !ffi)
+  (cond
+    ((fx= i 4096) 0)
+    ((and (views-ok i seed headers (ffi-ptr-add headers 16) initial (ffi-ptr-add headers 72))
+          (copy-ok i seed actual expected initial))
+     (compare-cases (fx+ i 1) (next-word seed) headers actual expected initial))
+    (t (progn (print (cat "AUv3 parity mismatch at case " (str i))) 1))))
+
+;; Fill a nonuniform pattern without any text encoding.
+(def- fill-pattern ((p int) (i i64)) -> i64 !ffi
+  (if (fx= i 16448)
+    0
+    (progn (ffi-write-u8 p i (fxand (fxxor (fx+ 1 (fx* i 17)) (fxshr i 8)) 255))
+           (fill-pattern p (fx+ i 1)))))
+
+;; Run both views and all transfer kinds on one fixed nonuniform byte pattern.
+(def main () -> i64 (!io !ffi)
+  (let* ((mem (c-alloc 1 49432))
+         (initial (ffi-ptr-add mem 88))
+         (actual (ffi-ptr-add initial 16448))
+         (expected (ffi-ptr-add actual 16448)))
+    (fill-pattern initial 0)
+    (let* ((leaf (compare-cases 0 123456789 mem actual expected initial))
+           (edges (if (fx= leaf 0) (edge-cases actual expected initial) leaf))
+           (rc (if (fx= edges 0) (render-cases 0 987654321 actual expected initial) edges)))
+      (c-free mem)
+      (print rc)
+      rc)))
