@@ -1,0 +1,501 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Compare stock data-format behavior on the host and on Win64 at -O1 and -O2.
+;;; WIN64_LINK can point to an obj/exe linker wrapper. Otherwise use LLD_LINK or
+;;; lld-link and WIN64_IMPORT_LIBS (space-separated paths), or MinGW import libs.
+;;; WINE (default: wine on PATH) and WINEPREFIX select the Windows runner.
+;;; REQUIRE_WIN64_LIVE=1 requires the linked Win64 programs to run.
+
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :only (env-or first-exe mingw-import-libs no-skip-mode-p tally3-check tally3-skip))
+
+;; Run a bounded tool invocation, preserving stdout bytes for the differential.
+(def- invoke ((args (list str))) -> (tuple i64 str str) !exec
+  (sh/exec-cmd (append (list "timeout" "120") args) ""))
+
+;; Count a command failure and print the command's diagnostics.
+(def- count-run ((st (list i64)) (label str) (run (tuple i64 str str))) -> (list i64) !io
+  (let ((ok (fx= (at run 0) 0)))
+    (if ok nil (print (cat (at run 1) (at run 2))))
+    (tally3-check st label ok)))
+
+;; Use the host linker and import libraries when no explicit wrapper is set.
+(def- linker () -> (list str) (!fs-ro !exec)
+  (let ((wrapper (sh/getenv-or "WIN64_LINK" "")))
+    (if (not (equal wrapper "")) (list wrapper)
+      (let* ((lld (first-exe (list (env-or "LLD_LINK" "lld-link"))))
+             (configured (sh/getenv-or "WIN64_IMPORT_LIBS" ""))
+             (gcc (first-exe (list (sh/which "x86_64-w64-mingw32-gcc"))))
+             (libs (if (equal configured "")
+                     (mingw-import-libs gcc (list "kernel32" "ws2_32" "bcrypt" "synchronization") nil)
+                     (s/split-ws configured))))
+        (if (or (equal lld "") (null libs)) nil (cons lld libs))))))
+
+;; Link the stock COFF object to a console executable, with the normal runtime imports.
+(def- link-exe ((obj str) (exe str) (link (list str))) -> (tuple i64 str str) !exec
+  (invoke
+    (if (null (cdr link)) (list (car link) obj exe)
+      (append (list (car link) "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib"
+                    "/stack:8388608" (cat "/out:" exe) obj)
+              (cdr link)))))
+
+;; Return the Linux transcript, removing only the host --call dispatcher's printed return value.
+(def- host-output ((run (tuple i64 str str))) -> (? str)
+  (let ((out (at run 1)))
+    (if (and (fx= (at run 0) 0) (s/ends-with out "DATA FORMATS PASSED\n0\n"))
+      (sub out 0 (fx- (len out) 2))
+      nil)))
+
+;; Keep the failure diagnostic, which follows the already validated large results.
+(def- output-tail ((out str)) -> str
+  (let ((n (len out)))
+    (if (fx> n 1200) (sub out (fx- n 1200) n) out)))
+
+;; Link and run the Win64 build when tools are available, comparing raw transcript bytes.
+(def- check-win ((st (list i64)) (opt str) (obj str) (want (? str)) (wine (list str))) -> (list i64) (!io !fs-ro !exec)
+  (let* ((link (linker))
+         (tag (cat "Win64 " opt " output equals Linux"))
+         (exe (cat obj ".exe")))
+    (cond
+      ((null want) st)
+      ((null link) (tally3-skip st tag "lld-link or Win64 import libraries"))
+      (t
+       (let* ((linked (link-exe obj exe link))
+              (st1 (count-run st (cat "Win64 " opt " links") linked)))
+         (cond
+           ((not (fx= (at linked 0) 0)) st1)
+           ((null wine) (tally3-skip st1 tag "wine"))
+           (t
+            (let* ((run (invoke (append wine (list exe))))
+                   (ok (and (fx= (at run 0) 0) (equal (at run 1) want))))
+              (if ok nil
+                (print (cat "Linux stdout bytes " (str (len want)) ", Win64 stdout bytes "
+                            (str (len (at run 1))) "\n" (output-tail (at run 1)) (at run 2))))
+              (tally3-check st1 tag ok)))))))))
+
+;; Build the same fixture for both targets. A missing linker or Wine cannot skip the Linux assertions or COFF build.
+(def- check-opt ((st (list i64)) (dir str) (src str) (opt str) (wine (list str))) -> (list i64) (!io !fs-ro !exec)
+  (let* ((bin (cat dir "/host" opt)) (obj (cat dir "/win" opt ".obj"))
+         (args (list "./build/alien" opt "--lib-dir" "lib" "--file" src))
+         (built-host (invoke (append args (list "--bin" bin))))
+         (st1 (count-run st (cat "Linux " opt " compiles") built-host))
+         (host (if (fx= (at built-host 0) 0) (invoke (list bin "--call" "main")) (vec 1 "" "")))
+         (want (host-output host))
+         (_ (if (null want) (print (cat (output-tail (at host 1)) (at host 2))) nil))
+         (st2 (tally3-check st1 (cat "Linux " opt " format assertions") (not (null want))))
+         (built-win (invoke (append args (list "--target" "win64" "--out-obj" obj))))
+         (st3 (count-run st2 (cat "Win64 " opt " compiles") built-win)))
+    (if (fx= (at built-win 0) 0) (check-win st3 opt obj want wine) st3)))
+
+;; Stop the server and wait for it to flush the private prefix before directory removal.
+(def- stop-wine ((wine str) (prefix str)) -> nil (!io !fs-ro !exec)
+  (let* ((bin (sh/dirname (or (sh/realpath wine) wine)))
+         (server (first-exe (list (sh/getenv "WINESERVER") (cat bin "/wineserver") (sh/which "wineserver")))))
+    (if (equal server "") nil
+      (let* ((cmd (list "timeout" "15" "env" (cat "WINEPREFIX=" prefix) server))
+             (killed (sh/exec-cmd (append cmd (list "-k")) ""))
+             ;; Wine exits after -k, so -w needs its own invocation.
+             (waited (sh/exec-cmd (append cmd (list "-w")) "")))
+        (if (and (fx= (at killed 0) 0) (fx= (at waited 0) 0)) nil
+          (progn
+            (print (cat "  [WARN] wineserver -k exit " (str (at killed 0))
+                        ", -w exit " (str (at waited 0)) "\n"
+                        (at killed 1) (at killed 2) (at waited 1) (at waited 2)))
+            nil))))))
+
+;; Reuse one prefix for both optimization levels and leave caller-owned Wine processes alone.
+(def- check-formats ((dir str) (src str)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((wine (first-exe (list (env-or "WINE" "wine"))))
+         (configured (sh/getenv-or "WINEPREFIX" ""))
+         (private (equal configured ""))
+         (prefix (if private (cat dir "/wine") configured))
+         (cmd (if (equal wine "") nil (list "env" (cat "WINEPREFIX=" prefix) "WINEDEBUG=-all" wine))))
+    (unwind-protect
+      (check-opt (check-opt (list 0 0 0) dir src "-O1" cmd) dir src "-O2" cmd)
+      (if (and private (sh/dir-p prefix)) (stop-wine wine prefix) nil))))
+
+;; The Linux CI runner exports ALIEN_NO_SKIP for host checks.
+;; Direct live requests and explicit tool configurations still require the Win64 runs.
+(def- require-live-p () -> bool (!io !exec)
+  (or (equal (sh/getenv "REQUIRE_WIN64_LIVE") "1")
+      (not (null (member "--no-skip" (sys-argv))))
+      (not (equal (sh/getenv-or "WIN64_LINK" "") ""))
+      (not (equal (sh/getenv-or "LLD_LINK" "") ""))
+      (not (equal (sh/getenv-or "WIN64_IMPORT_LIBS" "") ""))
+      (not (equal (sh/getenv-or "WINE" "") ""))
+      (and (no-skip-mode-p)
+           (not (and (equal (sh/getenv "CI") "true")
+                     (equal (sh/getenv "ALIEN_NO_SKIP") "1"))))))
+
+;; Surface missing live checks in the summary and enforce the live tool policy.
+(def- finish ((st (list i64))) -> i64 (!io !exec)
+  (let* ((fail (at st 1)) (skip (at st 2))
+         (strict-skip (and (fx> skip 0) (require-live-p)))
+         (status (if (and (fx= fail 0) (fx> skip 0) (not strict-skip)) " PASSED-WITH-SKIPS" "")))
+    (print (cat "=== win64_data_formats_crlf_test: PASS=" (str (at st 0))
+                " FAIL=" (str fail) " SKIP=" (str skip) status " ==="))
+    (cond
+      ((fx> fail 0) 1)
+      (strict-skip (progn (print "  [FAIL] Win64 live tools are required") 1))
+      (t 0))))
+
+;; Keep the pure fixture in this suite and compile it without the host runner's imports.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "alien-win64-data-formats"
+    (lambda ((dir str)) -> i64
+      (let* ((src (cat dir "/fixture.aln"))
+             (raw (read-file "tests/multi_target/platforms/win64_data_formats_crlf_test.aln"))
+             (marker (cat "\n;;; BEGIN " "COMPILED FIXTURE\n"))
+             (start (string-find raw marker 0)))
+        (if (fx< start 0) (error "data formats fixture marker missing")
+          (progn
+            (write-file src (sub raw (fx+ start (len marker)) (len raw)))
+            (finish (check-formats dir src))))))))
+
+;;; BEGIN COMPILED FIXTURE
+(import data.csv :as csv)
+(import data.csv_par :as csvp)
+(import data.yaml :as yaml)
+(import data.xml :as xml)
+(import doc.xlsx_xml_stream :as xlsx)
+(import doc.xlsx_types :as xt)
+(import toml :as toml)
+(import doc.markdown :as md)
+(import json :as json)
+(import sjson :as sj)
+(import jtools.jsonl :as jsonl)
+(import http.http1 :as http)
+(import http1_checked :as h1)
+(import http.mime :as mime)
+(import http.sse :as sse)
+(import text.glob :as glob)
+(import regex :as rx)
+(import result :as r)
+
+;; A leading UTF-8 signature and two paths that distinguish escapes from literal backslashes.
+(def- bom () -> str (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191)))
+(def- drive () -> str "C:\\Users\\name\\file.txt")
+(def- unc () -> str "\\\\server\\share")
+(def- escaped () -> str "tab\tquote\"slash\\cr\rlf\n")
+
+;; Fail with the case label, independent of the platform comparison.
+(def- verify ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "[FAIL] " label))))
+
+;; Record a result whose semantics were already asserted.
+(def- record ((label str) (value str)) -> bool !io
+  (progn (print (cat label ": " value)) t))
+
+;; Assert exact bytes before recording the result.
+(def- emit ((label str) (got str) (want str)) -> bool !io
+  (and (verify label (equal got want)) (record label got)))
+
+;; Preserve the actual diagnostic in the transcript when the format forbids the input.
+(def- (reject a) ((label str) (value (r/Result a str))) -> bool !io
+  (match value
+    ((r/Err msg) (record label msg))
+    (_ (verify label nil))))
+
+;; Unwrap successful cases with their original diagnostic on failure.
+(def- (ok a) ((label str) (value (r/Result a str))) -> a
+  (match value ((r/Ok v) v) ((r/Err msg) (error (cat "[FAIL] " label ": " msg)))))
+
+;; Repeat a fixture in linear space with logarithmic recursion.
+(def- copies ((text str) (n i64)) -> str
+  (cond ((fx= n 0) "") ((fx= n 1) text)
+        (t (let ((half (copies text (fxshr n 1))))
+             (cat half half (if (fx= (fxand n 1) 0) "" text))))))
+
+;; CSV and TSV accept all record separators and preserve raw EOL bytes inside a quoted field.
+(def- check-csv ((tag str) (e1 str) (e2 str) (tail str)) -> bool !io
+  (let* ((field "one\r\ntwo\rthree\nfour \"quote\"")
+         (quoted "\"one\r\ntwo\rthree\nfour \"\"quote\"\"\"")
+         (want (vec (vec "p" (drive)) (vec "u" (unc)) (vec "x" field)))
+         (raw (cat (if (equal tag "BOM") (bom) "") "p," (drive) e1 "u," (unc) e2 "x," quoted tail))
+         (tsv (cat (if (equal tag "BOM") (bom) "") "p\t" (drive) e1 "u\t" (unc) e2 "x\t" quoted tail))
+         (label (cat "CSV " tag))
+         (rows (ok label (csv/csv-parse raw))))
+    (and (verify label (equal rows want))
+         (verify (cat "TSV " tag) (equal (ok tag (csv/tsv-parse tsv)) want))
+         (emit label (ok label (csv/csv-format rows))
+           (cat "p," (drive) "\r\nu," (unc) "\r\nx," quoted "\r\n")))))
+
+;; TOML normalizes multiline strings and CRLF continuations, but rejects bare CR and a leading BOM.
+(def- check-toml ((tag str) (e1 str) (e2 str) (tail str)) -> bool !io
+  (let* ((label (cat "TOML " tag))
+         (raw (cat (if (equal tag "BOM") (bom) "") "p = '" (drive) "'" e1
+                   "u = '" (unc) "'" e2 "x = \"\"\"" e1 "one\\" e1 "  two" e2 "three\"\"\"" tail))
+         (parsed (toml/toml-parse raw)))
+    (if (or (equal tag "CR") (equal tag "mixed") (equal tag "BOM")) (reject label parsed)
+      (let* ((v (ok label parsed)) (out (ok label (toml/toml-format v))))
+        (and (verify label (and (equal (toml/toml-get-str v "p") (r/Some (drive)))
+                                (equal (toml/toml-get-str v "u") (r/Some (unc)))
+                                (equal (toml/toml-get-str v "x") (r/Some "onetwo\nthree"))))
+             (verify label (toml/toml-equal? v (ok label (toml/toml-parse out))))
+             (record label out))))))
+
+;; YAML 1.2 treats CR, CRLF and LF as line breaks and accepts the stream BOM.
+(def- check-yaml ((tag str) (e1 str) (e2 str) (tail str)) -> bool !io
+  (let* ((label (cat "YAML " tag))
+         (raw (cat (if (equal tag "BOM") (bom) "") "p: '" (drive) "'" e1
+                   "u: " (json/quote-str (unc)) e2 "x: " (json/quote-str (escaped)) tail))
+         (v (ok label (yaml/yaml-parse raw)))
+         (out (ok label (yaml/yaml-emit v))))
+    (and (verify label (and (equal (yaml/yaml-get-str v "p") (r/Some (drive)))
+                            (equal (yaml/yaml-get-str v "u") (r/Some (unc)))
+                            (equal (yaml/yaml-get-str v "x") (r/Some (escaped)))))
+         (verify label (yaml/yaml-equal? v (ok label (yaml/yaml-parse out))))
+         (record label out))))
+
+;; Both Markdown entry points handle a leading UTF-8 signature, line endings and a backslash hard break.
+(def- check-markdown ((tag str) (e1 str) (e2 str) (tail str)) -> bool !io
+  (let* ((label (cat "Markdown " tag))
+         (raw (cat (if (equal tag "BOM") (bom) "") "# Drive" e1 "`" (drive) "`\\" e2 "`" (unc) "`" tail))
+         (want (cat "<h1>Drive</h1>\n<p><code>" (drive) "</code><br />\n<code>" (unc) "</code></p>\n"))
+         (ast (ok label (md/md-parse raw))))
+    (and (emit label (ok label (md/md-to-html raw)) want)
+         (verify label (equal (ok label (md/md-render-html ast)) want)))))
+
+;; RFC 8259 permits CR outside strings and allows parsers to reject a leading BOM.
+(def- check-json ((tag str) (e1 str) (e2 str) (tail str)) -> bool !io
+  (let* ((label (cat "JSON " tag))
+         (want (cat "{\"p\":" (json/quote-str (drive)) ",\"u\":" (json/quote-str (unc))
+                    ",\"x\":" (json/quote-str (escaped)) "}"))
+         (raw (cat (if (equal tag "BOM") (bom) "") "{" e1 "\"p\":" (json/quote-str (drive))
+                   "," e2 "\"u\":" (json/quote-str (unc)) ",\"x\":" (json/quote-str (escaped)) "}" tail))
+         (a (json/parse raw)) (b (sj/decode raw)))
+    (if (equal tag "BOM")
+      (and (verify label (and (not (car a)) (eq (car b) 'err)))
+           (record label (cat (cdr a) " / " (cdr b))))
+      (and (verify label (and (car a) (eq (car b) 'ok)
+                              (equal (json/get-str (cdr a) "p" "") (drive))
+                              (equal (json/get-str (cdr a) "u" "") (unc))
+                              (equal (json/get-str (cdr a) "x" "") (escaped))))
+           (emit label (json/stringify (cdr a)) want)
+           (emit (cat "sjson " tag) (sj/encode (cdr b)) want)))))
+
+;; JSON Lines uses LF delimiters. CR is JSON whitespace, including in a CRLF terminator.
+(def- check-jsonl ((tag str) (e1 str) (e2 str) (tail str)) -> bool !io
+  (let* ((label (cat "JSON Lines " tag))
+         (raw (cat (if (equal tag "BOM") (bom) "") (json/quote-str (drive)) e1
+                   (json/quote-str (unc)) e2 (json/quote-str (escaped)) tail))
+         (parsed (jsonl/parse-lines raw)))
+    (if (or (equal tag "CR") (equal tag "mixed") (equal tag "BOM"))
+      (and (verify label (not (car parsed))) (record label (cdr parsed)))
+      (and (verify label (and (car parsed) (equal (cdr parsed) (list (drive) (unc) (escaped)))))
+           (emit label (jsonl/encode-lines (cdr parsed))
+             (cat (json/quote-str (drive)) "\n" (json/quote-str (unc)) "\n" (json/quote-str (escaped)) "\n"))))))
+
+;; XML 1.0 normalizes raw EOLs in text and whitespace in attributes, while retaining character references.
+(def- check-xml ((tag str) (e1 str) (e2 str) (tail str)) -> bool !io
+  (let* ((label (cat "XML " tag))
+         (raw (cat (if (equal tag "BOM") (bom) "") "<?xml version=\"1.0\"?>" e1
+                   "<r path=\"" (drive) e1 (unc) "&#13;\">one" e1 "two" e2 "three&#13;</r>" tail))
+         (doc (ok label (xml/xml-parse raw))) (root (xml/xmldoc-root doc))
+         (out (ok label (xml/xml-format doc))))
+    (and (verify label (equal (xml/xml-text root) "one\ntwo\nthree\r"))
+         (verify label (equal (xml/xml-attr root "path") (r/Some (cat (drive) " " (unc) "\r"))))
+         (verify label (xml/xml-equal? doc (ok label (xml/xml-parse out))))
+         (record label out))))
+
+;; The OOXML streaming reader follows XML normalization on shared strings and CDATA as well.
+(def- check-xlsx-xml ((tag str) (e1 str) (e2 str) (tail str) (body str) (want str)) -> bool !io
+  (let* ((label (cat "XLSX XML " tag))
+         (raw (cat (if (equal tag "BOM") (bom) "") "<?xml version=\"1.0\"?>" e1 "<sst>" e2
+                   "<si><t>" (drive) "&#13;<![CDATA[" body "]]>" (unc) "</t></si>" e1 "</sst>" tail))
+         (values (ok label (xlsx/xlsx-parse-shared-strings raw (xt/xlsx-default-limits)))))
+    (and (verify label (fx= (len values) 1))
+         (emit label (at values 0) (cat (drive) "\r" want (unc))))))
+
+;; Copy one HTTP fixture into the checked validator's byte vector.
+(def- http-bytes ((out !u8-vec) (raw str) (i i64)) -> !u8-vec
+  (if (fx= i (len raw)) out
+    (http-bytes (u8-vec-set out i (byte raw i)) raw (fx+ i 1))))
+
+;; HTTP/1 uses strict CRLF framing. Backslashes in field values are literal bytes.
+(def- check-http ((tag str) (e1 str) (e2 str) (tail str)) -> bool !io
+  (let* ((label (cat "HTTP/1 " tag))
+         (raw (cat (if (equal tag "BOM") (bom) "") "GET / HTTP/1.1" e1 "host: example.test" e2
+                   "x-drive: " (drive) e1 "x-unc: " (unc) e2 tail))
+         (parsed (http/http-parse-request raw))
+         (checked (h1/http1-validate-request (http-bytes (u8-vec-make (len raw) 0) raw 0)
+                    0 (len raw) 0 1024 64 8192 1048576)))
+    (cond
+      ((equal tag "no trailing")
+       (and (emit (cat label " checked code") (str checked) "-2")
+            (match parsed ((r/Ok (http/Incomplete _)) (emit label "incomplete" "incomplete")) (_ (verify label nil)))))
+      ((equal tag "CRLF")
+       (match parsed
+         ((r/Ok (http/Complete req))
+          (and (verify label (fx= checked (len raw)))
+               (verify label (equal (http/http-header-get (http/httprequest-headers req) "x-drive") (r/Some (drive))))
+               (verify label (equal (http/http-header-get (http/httprequest-headers req) "x-unc") (r/Some (unc))))
+               (emit label (ok label (http/http-format-request-obj req)) raw)))
+         (_ (verify label nil))))
+      (t (and (verify label (fx< checked 0))
+              (reject label parsed)
+              (record (cat label " checked code") (str checked)))))))
+
+;; SSE accepts every line ending, strips one stream BOM, and dispatches only at a blank line.
+(def- check-sse ((tag str) (e1 str) (e2 str) (tail str)) -> bool !io
+  (let* ((label (cat "SSE " tag))
+         (raw (cat (if (equal tag "BOM") (bom) "") "data: " (drive) e1 "data: " (unc) e2 tail))
+         (events (sse/parse-events raw)))
+    (if (equal tail "") (verify label (null events))
+      (and (verify label (fx= (len events) 1))
+           (emit label (get (car events) "data") (cat (drive) "\n" (unc)))))))
+
+;; Split within the UTF-8 signature and across the CRLF that ends an event.
+(def- check-sse-chunks () -> bool !io
+  (let* ((a (sse/sse-feed-chunk (sse/sse-chunk-state-init) (bytes-byte 239)))
+         (b (sse/sse-feed-chunk (car a) (cat (bytes-byte 187) (bytes-byte 191) "data: " (unc) "\r")))
+         (c (sse/sse-feed-chunk (car b) "\n\r"))
+         (d (sse/sse-feed-chunk (car c) "\n"))
+         (events (append (cdr a) (cdr b) (cdr c) (cdr d))))
+    (and (verify "SSE split BOM and CRLF" (fx= (len events) 1))
+         (emit "SSE split BOM and CRLF" (get (car events) "data") (unc)))))
+
+;; MIME frames multipart with CRLF or LF and preserves the byte contents of its parts.
+(def- check-mime ((tag str) (e1 str) (e2 str) (tail str) (body str)) -> bool !io
+  (let* ((label (cat "MIME " tag))
+         (ct "multipart/mixed; boundary=fixture")
+         (prefix (if (equal tag "BOM") (cat (bom) "preamble" e1) ""))
+         (raw (cat prefix "--fixture" e1 "X-Drive: " (drive) e2 e1 body e2 "--fixture--" tail))
+         (parts (mime/multipart-parse ct raw))
+         (qp (ok label (mime/qp-encode (cat prefix body e1 (unc) e2 tail)))))
+    (and (emit (cat label " quoted-printable") (ok label (mime/qp-decode qp)) (cat prefix body e1 (unc) e2 tail))
+         (record (cat label " quoted-printable encoded") qp)
+         (if (or (equal tag "CR") (equal tag "mixed"))
+           (reject label parts)
+           (let ((ps (ok label parts)))
+             (and (verify label (fx= (len ps) 1))
+                  (verify label (equal (mime/multipart-part-header (car ps) "x-drive") (r/Some (drive))))
+                  (verify label (equal (mime/multipart-part-body (car ps)) body))
+                  (emit label (ok label (mime/multipart-encode ps "fixture"))
+                    (cat "--fixture\r\nX-Drive: " (drive) "\r\n\r\n" body "\r\n--fixture--\r\n"))))))))
+
+;; Git ignore files split on LF, trim one trailing CR, and use backslashes as pattern escapes.
+(def- check-glob ((tag str) (e1 str) (e2 str) (tail str)) -> bool !io
+  (let* ((label (cat "gitignore " tag))
+         (pat "C:\\\\Users\\\\name\\\\file.txt")
+         (unc-pat "\\\\\\\\server\\\\share")
+         (raw (cat (if (equal tag "BOM") (bom) "") pat e1 unc-pat e2 "\\#hash" tail))
+         (gi (ok label (glob/gitignore-parse raw)))
+         (flags (list (glob/gitignore-ignored? gi (drive) nil)
+                      (glob/gitignore-ignored? gi (unc) nil)
+                      (glob/gitignore-ignored? gi "#hash" nil)))
+         (want (cond ((equal tag "CR") (list nil nil nil))
+                     ((equal tag "mixed") (list t nil nil))
+                     (t (list t t t)))))
+    (emit label (format-sexp flags) (format-sexp want))))
+
+;; Extract the matched byte strings in order.
+(def- matched-text ((ms (list rx/RegexMatch))) -> (list str)
+  (if (null ms) nil (cons (rx/regexmatch-text (car ms)) (matched-text (cdr ms)))))
+
+;; Regex uses LF anchors and treats CR and a UTF-8 BOM as literal subject bytes.
+(def- check-regex ((tag str) (e1 str) (e2 str) (tail str)) -> bool !io
+  (let* ((label (cat "regex " tag))
+         (raw (cat (if (equal tag "BOM") (bom) "") (drive) e1 (unc) e2 "end" tail))
+         (pat (cat "(?m)^(" (rx/regex-escape (drive)) "|" (rx/regex-escape (unc)) ")\r?$"))
+         (found (rx/regex-find-all (ok label (rx/regex-compile pat)) raw))
+         (want (cond ((equal tag "CR") nil)
+                     ((equal tag "mixed") (list (cat (drive) "\r")))
+                     ((equal tag "BOM") (list (cat (unc) "\r")))
+                     ((equal tag "LF") (list (drive) (unc)))
+                     (t (list (cat (drive) "\r") (cat (unc) "\r"))))))
+    (emit label (format-sexp (matched-text found)) (format-sexp want))))
+
+;; Compare serial output for small fixtures with the same paths in every newline variant.
+(def- check-small ((tag str) (e1 str) (e2 str) (tail str)) -> bool !io
+  (and (check-csv tag e1 e2 tail) (check-toml tag e1 e2 tail) (check-yaml tag e1 e2 tail)
+       (check-markdown tag e1 e2 tail) (check-json tag e1 e2 tail) (check-jsonl tag e1 e2 tail)
+       (check-xml tag e1 e2 tail)
+       (check-xlsx-xml tag e1 e2 tail (cat e1 "a" e2) "\na\n")
+       (check-http tag e1 e2 tail) (check-sse tag e1 e2 tail)
+       (check-mime tag e1 e2 tail (cat (drive) "=" (unc)))
+       (check-glob tag e1 e2 tail) (check-regex tag e1 e2 tail)))
+
+;; HTTP body bytes are transparent even when the body is larger than the header budget.
+(def- check-http-body ((body str)) -> bool !io
+  (let* ((label "HTTP/1 >64 KiB")
+         (raw (cat "POST / HTTP/1.1\r\nhost: example.test\r\ncontent-length: " (str (len body)) "\r\n\r\n" body)))
+    (match (http/http-parse-request raw)
+      ((r/Ok (http/Complete req))
+       (and (verify label (equal (http/httprequest-body req) body))
+            (emit label (ok label (http/http-format-request-obj req)) raw)))
+      (_ (verify label nil)))))
+
+;; Exercise large gitignore and regex inputs without increasing the format limits.
+(def- check-large-patterns ((lines str)) -> bool !io
+  (let* ((label "line-oriented patterns >64 KiB")
+         (raw (cat (copies "# comment padding ignored by git\r\n" 2048) "\\#done\r\n"))
+         (gi (ok label (glob/gitignore-parse raw)))
+         (pat (ok label (rx/regex-compile (cat "(?m)^" (rx/regex-escape (unc)) "$"))))
+         (found (rx/regex-find pat (cat lines (unc)))))
+    (if (null found) (verify label nil)
+      (and (verify label (and (fx> (len raw) 65536) (fx= (glob/gitignore-rule-count gi) 1)
+                              (glob/gitignore-ignored? gi "#done" nil)
+                              (fx= (rx/regexmatch-start found) (len lines))))
+           (emit label (rx/regexmatch-text found) (unc))))))
+
+;; Check full large CRLF results against independently constructed expected bytes.
+(def- check-large () -> bool !io
+  (let* ((row (cat (drive) "," (unc) "\r\n"))
+         (raw (copies row 2048))
+         (lines (copies (cat (drive) "\r\n") 4096))
+         (lf-lines (copies (cat (drive) "\n") 4096))
+         (q (json/quote-str (drive)))
+         (jlines (copies (cat q "\r\n") 4096))
+         (jarray (cat "[" (copies (cat q ",\r\n") 4096) q "]"))
+         (jwant (cat "[" (copies (cat q ",") 4096) q "]"))
+         (jv (json/parse jarray)) (sv (sj/decode jarray)) (jl (jsonl/parse-lines jlines))
+         (tval (ok "TOML >64 KiB" (toml/toml-parse (cat "x = '''\r\n" lines "'''"))))
+         (yval (ok "YAML >64 KiB" (yaml/yaml-parse (cat "x: |\r\n" (copies (cat "  " (drive) "\r\n") 4096)))))
+         (xdoc (ok "XML >64 KiB" (xml/xml-parse (cat "<r>" lines "</r>"))))
+         (out (ok "CSV >64 KiB" (csv/csv-parse raw)))
+         (par (ok "parallel CSV >64 KiB" (csvp/csv-parse-par (cat (bom) raw) 2)))
+         (jlp (jsonl/parse-lines-par jlines 2))
+         (tsv (copies (cat (drive) "\t" (unc) "\r\n") 2048))
+         (mdout (ok "Markdown >64 KiB" (md/md-to-html (cat "```\r\n" lines "```\r\n"))))
+         (events (sse/parse-events (cat (copies (cat "data: " (drive) "\r\n") 4096) "\r\n"))))
+    (and (verify "fixture sizes" (and (fx> (len raw) 65536) (fx> (len lines) 65536)))
+         (emit "CSV >64 KiB" (ok "CSV >64 KiB" (csv/csv-format out)) raw)
+         (verify "parallel CSV rows" (equal par out))
+         (emit "parallel CSV >64 KiB" (ok "parallel CSV >64 KiB" (csvp/csv-format-par par 2)) raw)
+         (verify "TSV >64 KiB" (equal (ok "TSV >64 KiB" (csv/tsv-parse tsv)) out))
+         (emit "TOML >64 KiB" (r/option-unwrap-or (toml/toml-get-str tval "x") "") lf-lines)
+         (emit "YAML >64 KiB" (r/option-unwrap-or (yaml/yaml-get-str yval "x") "") lf-lines)
+         (emit "XML >64 KiB" (xml/xml-text (xml/xmldoc-root xdoc)) lf-lines)
+         (emit "Markdown >64 KiB" mdout (cat "<pre><code>" lf-lines "</code></pre>\n"))
+         (verify "JSON >64 KiB" (and (car jv) (eq (car sv) 'ok)))
+         (emit "JSON >64 KiB" (json/stringify (cdr jv)) jwant)
+         (emit "sjson >64 KiB" (sj/encode (cdr sv)) jwant)
+         (verify "JSON Lines >64 KiB" (car jl))
+         (emit "JSON Lines >64 KiB" (jsonl/encode-lines (cdr jl)) (copies (cat q "\n") 4096))
+         (verify "parallel JSON Lines list" (and (car jlp) (equal (cdr jlp) (cdr jl))))
+         (emit "parallel JSON Lines >64 KiB" (jsonl/encode-lines-par (cdr jlp) 2) (copies (cat q "\n") 4096))
+         (verify "SSE >64 KiB" (fx= (len events) 1))
+         (emit "SSE >64 KiB" (get (car events) "data") (sub lf-lines 0 (fx- (len lf-lines) 1)))
+         (check-http-body lines)
+         (check-mime ">64 KiB" "\r\n" "\r\n" "\r\n" lines)
+         (check-large-patterns lines)
+         (check-xlsx-xml ">64 KiB" "\r\n" "\r\n" "" lines lf-lines))))
+
+;; Execute semantic assertions before the host compares the full transcript.
+(def main () -> i64 !io
+  (if (and (check-small "CRLF" "\r\n" "\r\n" "\r\n")
+           (check-small "LF" "\n" "\n" "\n")
+           (check-small "CR" "\r" "\r" "\r")
+           (check-small "mixed" "\r\n" "\r" "\r\n")
+           (check-small "no trailing" "\r\n" "\r\n" "")
+           (check-small "BOM" "\r\n" "\r\n" "\r\n")
+           (verify "JSON raw CR in string" (not (car (json/parse "\"a\rb\""))))
+           (verify "sjson raw CR in string" (eq (car (sj/decode "\"a\rb\"")) 'err))
+           (emit "Markdown signature only" (ok "Markdown signature only" (md/md-to-html (bom))) "")
+           (emit "Markdown one signature" (ok "Markdown one signature" (md/md-to-html (cat (bom) (bom) "# Drive")))
+             (cat "<p>" (bom) "# Drive</p>\n"))
+           (check-sse-chunks)
+           (check-large))
+    (progn (print "DATA FORMATS PASSED") 0)
+    1))

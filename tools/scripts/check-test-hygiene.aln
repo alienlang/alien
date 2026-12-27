@@ -2407,7 +2407,9 @@
              (f5b (check-wired-list "tests/media" (dir-either (sh/path-join root "tests/media") "test_" ".aln" "_test.aln") media-r f5a))
              (f5m (fx+ f5b (check-mlm-manifest root)))
              (f6 (check-mt-list root (dir-matching (sh/path-join root "tests/multi_target") "_test.aln") mt-r f5m))
-             (f6a (check-acr-fixtures root f6))
+             (f6w (check-wired-paths "tests/multi_target"
+                    (list "platforms/win64_data_formats_crlf_test.aln") mk-code f6))
+             (f6a (check-acr-fixtures root f6w))
              (f7 (check-all-lean-wiring root mk-code f6a))
              (f8 (fx+ f7 (fx+ (check-verify-prereqs (s/split-lines mk))
                               (fx+ (check-audio-rt-recipe (s/split-lines mk))

@@ -795,6 +795,21 @@
     (and (check (equal g1 want) (cat label " [stream]\n  want: " (format-sexp want) "\n  got:  " (format-sexp g1)))
          (check (equal g2 want) (cat label " [ast]\n  want: " (format-sexp want) "\n  got:  " (format-sexp g2))))))
 
+;; Both rendering paths strip one complete leading BOM and preserve other input bytes.
+(def- t-utf8-bom () -> bool
+  (let* ((one (bytes-byte 239))
+         (two (cat one (bytes-byte 187)))
+         (wrong-tail (cat two "A"))
+         (bom (cat two (bytes-byte 191))))
+    (and (check-html-parity "" "" "empty input")
+         (check-html-parity one (cat "<p>" one "</p>\n") "one-byte BOM prefix")
+         (check-html-parity two (cat "<p>" two "</p>\n") "two-byte BOM prefix")
+         (check-html-parity wrong-tail (cat "<p>" wrong-tail "</p>\n") "BOM prefix with wrong third byte")
+         (check-html-parity bom "" "BOM only")
+         (check-html-parity (cat bom "# Heading\r\nBody\r\n") "<h1>Heading</h1>\n<p>Body</p>\n" "BOM before CRLF heading")
+         (check-html-parity (cat bom bom) (cat "<p>" bom "</p>\n") "double BOM")
+         (check-html-parity (cat "a" bom "b") (cat "<p>a" bom "b</p>\n") "interior BOM"))))
+
 ;; Regression: CommonMark 4.7 multiline link reference labels and multiline link reference titles.
 (def- t-multiline-ref-defs () -> bool
   (let ((over-lbl (cat "[" (th/rep-strbuf "a" 500 (strbuf-new 512)) "\n" (th/rep-strbuf "b" 500 (strbuf-new 512)) "]: /url")))
@@ -1014,6 +1029,7 @@
            (test-single-tilde-strike)
            (test-r16-review-regressions)
            (test-stream-fast-path-bails)
+           (t-utf8-bom)
            (t-headings-and-breaks)
            (t-code-blocks)
            (t-blockquotes)
