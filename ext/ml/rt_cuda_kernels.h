@@ -285,6 +285,8 @@ extern W8bI ck_as_kernel_ht_remove(W8bW, W8bI, W8bW, W8bI, W8bR, W8bI);
 extern W8bI ck_as_kernel_free_rebuild(W8bR, W8bI, W8bW, W8bI, W8bW, W8bI);
 extern W8bI ck_as_validate_smem(W8bR, W8bI);
 extern W8bI ck_as_launch_validate(W8bW, W8bI, W8bR, W8bI, W8bR, W8bI);
+extern W8bI ck_as_launch_err(W8bR, W8bI, W8bR, W8bI, W8bI, W8bW, W8bI, W8bW, W8bI);
+extern W8bI ck_as_strided_err(W8bI, W8bI, W8bW, W8bI, W8bW, W8bI);
 extern W8bI ck_as_cpu_pool_range(W8bI, W8bI, W8bI, W8bW, W8bI);
 extern W8bI ck_as_plan_half_cast(W8bW, W8bI);
 extern W8bI ck_as_plan_strided_copy(W8bW, W8bI);
@@ -1985,11 +1987,9 @@ static bool rt_kernel_launch(RtState *st, int kid,
                                         k ? (const uint8_t *)k->aliases : (const uint8_t *)&lp,
                                         k ? (int64_t)sizeof(k->aliases) : 0);
     if (lrc != 0) {
-        const char *ec = lrc <= 3 ? "ERR_INVALID" : lrc == 9 ? "ERR_ALIAS_VIOLATION"
-                       : lrc == 10 ? "ERR_NO_CUDA" : lrc == 11 ? "ERR_CAPTURE"
-                       : lrc == 12 ? "ERR_UNSUPPORTED" : "ERR_INVALID_ARG";
-        return CK_ERR(ec, "kernel_launch validation failed (rc=%lld, i=%lld, j=%lld)",
-                      (long long)lrc, (long long)lp.err_i, (long long)lp.err_j);
+        ck_as_launch_err(CK_RO(lp), (W8bR)(k ? k->name : ""), k ? (W8bI)sizeof(k->name) : 1, kid,
+                         (W8bW)errcode, errcode ? 64 : 0, (W8bW)errbuf, errbuf ? (W8bI)errsz : 0);
+        return false;
     }
 
     if (k->is_ptx) {
@@ -2159,13 +2159,13 @@ static bool rt_cuda_plan_strided_common(RtState *st, int mode, RtSlot *src, RtSl
         dims_buf[2 * dn + d] = out_st[d];
     }
     int64_t sio[8] = {rank, in_off, out_off, out_numel, st->is_cuda ? 1 : 0, src ? 1 : 0, dst ? 1 : 0, 0};
-    if (w8b_ck_strided_vec_prep(mode, (W8bR)src, src ? (W8bI)sizeof(*src) : 0, (W8bR)dst, dst ? (W8bI)sizeof(*dst) : 0,
-                                (W8bR)dims_buf, (W8bI)((size_t)dn * 24u), CK_RW(*sp), CK_RO(sio)) != 0)
-        return CK_ERR("ERR_INVALID_ARG", "bad CUDA strided copy slot/args (mode=%d)", mode);
-    int64_t prc = ck_as_plan_strided_copy(CK_RW(*sp));
-    if (prc != 0)
-        return CK_ERR(prc >= (mode == 0 ? 4 : 5) ? "ERR_BOUNDS" : "ERR_INVALID_ARG",
-                      "CUDA strided copy invalid/bounds (mode=%d, rc=%lld)", mode, (long long)prc);
+    int64_t prc = w8b_ck_strided_vec_prep(mode, CK_SLOT(src), CK_SLOT(dst), (W8bR)dims_buf,
+                                          (W8bI)((size_t)dn * 24u), CK_RW(*sp), CK_RO(sio));
+    if (!prc) prc = ck_as_plan_strided_copy(CK_RW(*sp));
+    if (prc != 0) {
+        ck_as_strided_err(mode, prc, (W8bW)errcode, errcode ? 64 : 0, (W8bW)errbuf, errbuf ? (W8bI)errsz : 0);
+        return false;
+    }
     return true;
 }
 

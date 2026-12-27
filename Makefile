@@ -1687,7 +1687,7 @@ $(ML_CK_LEAVES_O): $(ML_RT_DIR)/kernels/rt_cuda_kernels_leaves.aln $(ML_FS_PRELU
 	$(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
 		$(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln \
 		--src $(ML_RT_DIR)/kernels/rt_cuda_kernels_leaves.aln \
-		--quoted-def xa-ck-layout-src,xa-ck-util-src,xa-ck-str-src,xa-ck-hwcaps-src,xa-ck-ldcache-src,xa-ck-ptx-src,xa-ck-hash-src,xa-ck-ht-src,xa-ck-smem-src,xa-ck-launch-src,xa-ck-half-src,xa-ck-strided-src,xa-ck-vec-src \
+		--quoted-def xa-ck-layout-src,xa-ck-util-src,xa-ck-str-src,xa-ck-hwcaps-src,xa-ck-ldcache-src,xa-ck-ptx-src,xa-ck-hash-src,xa-ck-ht-src,xa-ck-smem-src,xa-ck-launch-src,xa-ck-errtext-src,xa-ck-launch-err-src,xa-ck-half-src,xa-ck-strided-src,xa-ck-strided-err-src,xa-ck-vec-src \
 		--visibility hidden --out $@ --alien build/alien --verifier build/alien-ir-verify
 
 # Freestanding Typed Alien-S Transformer op leaves for ext/ml/rt_cuda_xform_ops.h.
