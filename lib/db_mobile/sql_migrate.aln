@@ -797,8 +797,18 @@
       (values (cat (up (nth 0 ts)) (cat "(" (cat (nth 2 ts) ")"))) (cdr (cdr (cdr (cdr ts)))))
       (values (car ts) (cdr ts))))
 
+  ;; In explicit projections an identical label denotes the same expression, regardless of repetition.
+  (def- find-order-col ((cols (list str)) (target str) (idx i64) (hit i64) (label str)) -> i64
+    (cond
+      ((null cols) hit)
+      ((or (equal (car cols) label) (not (col-name-matches-p (car cols) target)))
+       (find-order-col (cdr cols) target (fx+ idx 1) hit label))
+      ((fx>= hit 0) -2)
+      (t (find-order-col (cdr cols) target (fx+ idx 1) idx (car cols)))))
+
   ;; Finish optional ORDER BY and LIMIT clauses over projected rows and column names.
-  (def- finish-order-limit ((rest (list str)) (out-cols (list str)) (rows (list (vec dbt/DbVal)))) -> (res/Result SqlResult SqlErr)
+  (def- finish-order-limit ((rest (list str)) (out-cols (list str)) (rows (list (vec dbt/DbVal))) (star bool))
+      -> (res/Result SqlResult SqlErr)
     (let* ((r-ord
              (if (and (not (null rest)) (not (null (cdr rest)))
                       (equal (up (car rest)) "ORDER") (equal (up (car (cdr rest))) "BY"))
@@ -806,7 +816,7 @@
                  (if (null t1)
                    (res/Err (SqlParseErr))
                    (bind (okey t2) (parse-order-key t1)
-                     (let ((ocol (find-col-idx out-cols okey 0)))
+                     (let ((ocol (if star (find-col-idx out-cols okey 0) (find-order-col out-cols okey 0 -1 ""))))
                        (cond
                          ((fx= ocol -2) (res/Err (SqlBadExpr)))
                          ((fx< ocol 0) (res/Err (SqlUnknownCol)))
@@ -910,7 +920,7 @@
                                         (out-cols (proj-labels projs nil)))
                                    (if (not (rows-finite-p out-rows))
                                      (res/Err (SqlBadExpr))
-                                     (finish-order-limit rest3 out-cols out-rows)))))))
+                                     (finish-order-limit rest3 out-cols out-rows nil)))))))
                           ((not (null aggs))
                            (with-ok gplan (build-group-proj-plan projs (map) 0 nil)
                              (let* ((grs (group-rows-multi rows1 nil aggs))
@@ -921,15 +931,15 @@
                                     (out-cols (proj-labels projs nil)))
                                (if (not (rows-finite-p out-rows))
                                  (res/Err (SqlBadExpr))
-                                 (finish-order-limit rest2 out-cols out-rows)))))
+                                 (finish-order-limit rest2 out-cols out-rows nil)))))
                           ((and (fx= (len projs) 1) (fx= (car (cdr (car projs))) -1))
-                           (finish-order-limit rest2 cols rows1))
+                           (finish-order-limit rest2 cols rows1 t))
                           ((projs-has-star-p projs) (res/Err (SqlBadExpr)))
                           (t
                            (let* ((cidxs (proj-plain-cidxs projs nil))
                                   (out-rows (proj-rows rows1 cidxs (len cidxs) nil))
                                   (out-cols (proj-labels projs nil)))
-                             (finish-order-limit rest2 out-cols out-rows)))))))))))))))
+                             (finish-order-limit rest2 out-cols out-rows nil)))))))))))))))
 
   ;; Parse and execute a declarative SQL SELECT query (with optional INNER JOIN, WHERE, multi-col GROUP BY,
   ;; COUNT/SUM/MIN/MAX aggregates, ORDER BY, LIMIT) directly over an immutable AlienDB Mobile snapshot `snap`.
