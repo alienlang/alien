@@ -335,7 +335,7 @@ header can't then pull libc in first.
     [`adsp_auv3_render_c.c`](../ext/audio_rt/apple/adsp_auv3_render_c.c), verified live on macOS 26.6 /
     Xcode 27.1 SDK with `-Werror` and zero ObjC/ARC/Swift/heap/lock symbols on the audio thread), and
     Windows WASAPI exclusive/shared shim (`ext/audio_rt/windows/adsp_wasapi.{h,c}`).
-  - Strictly opt-in zero-core-bloat bridges for AlienOS (`ext/audio_rt/native/adsp_os_media_gate.{h,c}`, `adsp_os_media_state.als`, and `lib/audio_rt/os_media_bridge.aln` with a Boehm-fenced seqlock and revocation-safe 4-slot SPSC ring; embedders link the state exports without `--hidden`, the hidden v128 block leaves with `--allow-fp-simd`, and the small callback unit), AlienBrowser (`lib/browser/web_audio_dsp.aln` lowering `AudioContext` subgraphs into audited Wasm32 modules), and AlienGames ([`examples/games/spatial_audio_demo.aln`](../examples/games/spatial_audio_demo.aln)).
+  - Strictly opt-in zero-core-bloat bridges for AlienOS (`ext/audio_rt/native/adsp_os_media_gate.{h,c}`, `adsp_os_media_state.als`, and `lib/audio_rt/os_media_bridge.aln` with a Boehm-fenced seqlock and revocation-safe 4-slot SPSC ring; embedders link the state exports without `--hidden`, the hidden v128 block leaves and gate steps in `adsp_os_media_gate_leaf_s.aln` with `--allow-fp-simd`, and the small callback unit, which now only supplies stack buffers and invokes hooks and kernels because Typed Alien-S has no indirect C calls), AlienBrowser (`lib/browser/web_audio_dsp.aln` lowering `AudioContext` subgraphs into audited Wasm32 modules), and AlienGames ([`examples/games/spatial_audio_demo.aln`](../examples/games/spatial_audio_demo.aln)).
 - **Web AudioWorklet ([`ext/audio_rt/web/`](../ext/audio_rt/web/README.md))**: COOP/COEP `SharedArrayBuffer`
   and MessagePort single-grant processors (`adsp_processor.mjs`) with zero-GC dual-slot latency-compensated
   raised-cosine hot-swap and shared-mode SAB event mirroring, main-thread retirement controller, and
@@ -352,8 +352,11 @@ header can't then pull libc in first.
 # Pure dependency-light audio_rt suites (39 suites, --strict-types --caps none -O2)
 build/alien-run --lib-dir lib tests/run_pkg_test.aln audio_rt
 
-# Full audio_rt runner (74 suites: 39 pure and 35 effectful + Lean 4 gate over 175 theorems; make verify-audio-rt adds the source faults; pass --fast to skip long parity runs)
+# Full audio_rt runner (76 suites: 39 pure and 37 effectful + Lean 4 gate over 175 theorems; make verify-audio-rt adds the source faults; pass --fast to skip long parity runs)
 make test-audio-rt
+
+# Run the OS media gate differential suite by itself
+build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/studio/os_media_gate_leaf_s_test.aln --run main -O2
 
 # Lean 4 certificate and helper proof gate only (fails closed without lean)
 make verify-audio-rt

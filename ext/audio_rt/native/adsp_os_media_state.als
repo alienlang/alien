@@ -1,5 +1,5 @@
 ;;; Typed Alien-S permit seqlock and ring state exports for the OS media gate.
-;;; The C unit keeps only the paths that chase `ring->permit_shm` or call hooks and kernels.
+;;; Gate steps in adsp_os_media_gate_leaf_s.aln chase the stored permit pointer, so C only calls hooks and kernels.
 ;;; Layouts come from `adsp_os_media_gate.h`: an 88-byte permit page and a 15,744-byte ring.
 
 ;; Read the seqlock once per attempt, optionally validate it, and write only a successful snapshot.

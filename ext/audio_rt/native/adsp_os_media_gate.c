@@ -1,13 +1,21 @@
 /* ext/audio_rt/native/adsp_os_media_gate.c -- Callback boundary for the wait-free media ring.
- * Permit and ring state are exported by adsp_os_media_state.als, while the hidden leaves in
- * adsp_os_media_gate_s.aln move and scrub blocks. This unit remains because produce, consume,
- * and process chase ring->permit_shm and call caller hooks and kernels, and Typed Alien-S
- * does not yet express pointer fields or indirect C calls. It needs no libc or locks.
+ * Permit and ring state are exported by adsp_os_media_state.als, the hidden leaves in
+ * adsp_os_media_gate_s.aln move and scrub blocks, and adsp_os_media_gate_leaf_s.aln makes every
+ * argument, permit, authorization, cap, and mute decision. This unit remains only because Typed
+ * Alien-S has no indirect C calls: it owns the stack buffers a kernel sees and invokes the hooks
+ * and kernels that a leaf step asks for. It needs no libc or locks.
  *
- * Build the state exports without --hidden. Build the block leaves with --hidden
- * --allow-fp-simd --verify-ir --emit-header adsp_os_media_gate_s.h. */
+ * Build the state exports without --hidden and the block leaves with --hidden --allow-fp-simd,
+ * both with --verify-ir --emit-leaf-sigs. Build the gate steps with --alien-s --hidden
+ * --allow-fp-simd --verify-ir --emit-header adsp_os_media_gate_leaf_s.h and
+ * --allow-extern-leaf adsp_s_omg_prod_begin:3:gpr,adsp_s_omg_prod_copy:4:gpr,
+ * adsp_s_omg_prod_commit:6:gpr,adsp_s_omg_cons_peek:3:gpr,adsp_s_omg_cons_finish:5:gpr,
+ * adsp_s_omg_u32_op:4:gpr,adsp_os_media_permit_read_valid:5:gpr (as one argument). */
 #include "adsp_os_media_gate.h"
-#include "adsp_os_media_gate_s.h"
+#include "adsp_os_media_gate_leaf_s.h"
+
+/* Gate steps at or above this value ask the wrapper to run the kernel; smaller values are final. */
+#define OMG_CALL_KERNEL 10
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "adsp_os_media_gate requires a little-endian target"
@@ -19,42 +27,32 @@ _Static_assert(sizeof(void *) == 8 && sizeof(float) == 4 &&
                    offsetof(struct adsp_permit_shm, boot_id) == 8 && offsetof(struct adsp_permit_shm, expires_ms) == 56 &&
                    offsetof(struct adsp_permit_shm, revocation_gen) == 64 && offsetof(struct adsp_permit_shm, valid) == 72 &&
                    offsetof(struct adsp_permit_shm, rail_ok) == 80 && sizeof(struct adsp_permit_snapshot) == 88 &&
-                   offsetof(struct adsp_permit_snapshot, tuple) == 8 && offsetof(struct adsp_permit_snapshot, rail_ok) == 80 &&
+                   offsetof(struct adsp_permit_snapshot, tuple) == 8 &&
+                   offsetof(struct adsp_permit_snapshot, revocation_gen) == 64 &&
+                   offsetof(struct adsp_permit_snapshot, rail_ok) == 80 &&
                    sizeof(struct adsp_os_media_block) == 3864 && offsetof(struct adsp_os_media_block, frames) == 16 &&
                    offsetof(struct adsp_os_media_block, validity) == 20 && offsetof(struct adsp_os_media_block, pcm) == 24 &&
                    sizeof(struct adsp_os_media_ring) == 15744 && offsetof(struct adsp_os_media_ring, head) == 0 &&
                    offsetof(struct adsp_os_media_ring, tail) == 128 && offsetof(struct adsp_os_media_ring, dropped_blocks) == 256 &&
                    offsetof(struct adsp_os_media_ring, permit_shm) == 264 && offsetof(struct adsp_os_media_ring, slots) == 272 &&
                    ADSP_OS_MEDIA_RING_SLOTS == 4u && ADSP_OS_MEDIA_MAX_FRAMES == 960u &&
-                   ADSP_OS_MEDIA_SEQLOCK_RETRIES == 64u && ADSP_OS_MEDIA_DROPPED_FULL == 3,
+                   ADSP_OS_MEDIA_SEQLOCK_RETRIES == 64u && ADSP_OS_MEDIA_ERR_ARG == -1 &&
+                   ADSP_OS_MEDIA_OK == 0 && ADSP_OS_MEDIA_MUTED_PRE == 1 && ADSP_OS_MEDIA_MUTED_POST == 2 &&
+                   ADSP_OS_MEDIA_DROPPED_FULL == 3 && ADSP_OS_MEDIA_EMPTY == 4,
                "adsp_os_media_gate ABI layout/constant mismatch");
-
-static inline void omg_f32_op(float *dst, const float *src, uint32_t n, uint32_t val_bits) {
-  (void)adsp_s_omg_u32_op(dst, src, (int64_t)n, (int64_t)val_bits);
-}
 
 int adsp_os_media_ring_produce_ex(struct adsp_os_media_ring *ring, const struct adsp_permit_tuple *expected,
                                   const float *src_pcm, uint32_t frames, uint64_t now_ms, uint64_t block_ms,
                                   adsp_os_media_hook_fn mid_copy_hook, void *hook_ctx) {
-  if (!ring || !ring->permit_shm || !expected || !src_pcm || frames == 0u || frames > ADSP_OS_MEDIA_MAX_FRAMES)
-    return ADSP_OS_MEDIA_ERR_ARG;
-  int64_t br = adsp_s_omg_prod_begin((uint8_t *)ring, (int64_t)sizeof(*ring), (int64_t)frames);
-  if (br != 0) return (int)br;
-  struct adsp_permit_snapshot snap0, snap1;
-  if (!adsp_os_media_permit_read_valid(ring->permit_shm, expected, now_ms, block_ms, &snap0)) {
-    (void)adsp_s_omg_prod_commit((uint8_t *)ring, (int64_t)sizeof(*ring), (int64_t)frames, (int64_t)now_ms, 0, 0);
-    return ADSP_OS_MEDIA_MUTED_PRE;
-  }
-  (void)adsp_s_omg_prod_copy((uint8_t *)ring, (int64_t)sizeof(*ring), src_pcm, (int64_t)frames);
+  uint64_t snap[11];
+  int64_t step = adsp_s_omg_gate_prod_pre((uint8_t *)ring, (int64_t)sizeof(*ring),
+                                          (const uint64_t *)expected, src_pcm, (int64_t)frames,
+                                          (int64_t)now_ms, (int64_t)block_ms, snap);
+  if (step != 0) return (int)step;
   if (mid_copy_hook) mid_copy_hook(hook_ctx);
-  if (!adsp_os_media_permit_read_valid(ring->permit_shm, expected, now_ms, block_ms, &snap1) ||
-      snap1.revocation_gen != snap0.revocation_gen) {
-    (void)adsp_s_omg_prod_commit((uint8_t *)ring, (int64_t)sizeof(*ring), (int64_t)frames, (int64_t)now_ms, 0, 0);
-    return ADSP_OS_MEDIA_MUTED_POST;
-  }
-  (void)adsp_s_omg_prod_commit((uint8_t *)ring, (int64_t)sizeof(*ring), (int64_t)frames,
-                               (int64_t)now_ms, (int64_t)snap0.revocation_gen, 1);
-  return ADSP_OS_MEDIA_OK;
+  return (int)adsp_s_omg_gate_prod_post((uint8_t *)ring, (int64_t)sizeof(*ring),
+                                        (const uint64_t *)expected, (int64_t)frames,
+                                        (int64_t)now_ms, (int64_t)block_ms, snap);
 }
 
 int adsp_os_media_ring_produce(struct adsp_os_media_ring *ring, const struct adsp_permit_tuple *expected,
@@ -65,19 +63,10 @@ int adsp_os_media_ring_produce(struct adsp_os_media_ring *ring, const struct ads
 int adsp_os_media_ring_consume(struct adsp_os_media_ring *ring, const struct adsp_permit_tuple *expected,
                                uint64_t now_ms, uint64_t block_ms, float *out_capture,
                                uint32_t *out_frames, uint32_t *out_validity) {
-  if (!ring || !ring->permit_shm || !expected || !out_capture || !out_frames || !out_validity)
-    return ADSP_OS_MEDIA_ERR_ARG;
-  uint64_t meta[3];
-  int64_t pk = adsp_s_omg_cons_peek((const uint8_t *)ring, (int64_t)sizeof(*ring), meta);
-  if (pk <= 0) { *out_frames = 0u; *out_validity = 0u; return (pk == 0) ? ADSP_OS_MEDIA_EMPTY : ADSP_OS_MEDIA_ERR_ARG; }
-  uint32_t n = (uint32_t)meta[0];
-  struct adsp_permit_snapshot snap;
-  int ok = adsp_os_media_permit_read_valid(ring->permit_shm, expected, now_ms, block_ms, &snap);
-  int auth = (n > 0u) && (meta[1] == 1ULL) && ok && (snap.revocation_gen == meta[2]);
-  (void)adsp_s_omg_cons_finish((uint8_t *)ring, (int64_t)sizeof(*ring),
-                               out_capture, (int64_t)n, (int64_t)auth);
-  *out_frames = n; *out_validity = auth ? 1u : 0u;
-  return auth ? ADSP_OS_MEDIA_OK : ADSP_OS_MEDIA_MUTED_PRE;
+  uint64_t scratch[11];
+  return (int)adsp_s_omg_gate_consume((uint8_t *)ring, (int64_t)sizeof(*ring),
+                                      (const uint64_t *)expected, (int64_t)now_ms, (int64_t)block_ms,
+                                      out_capture, out_frames, out_validity, scratch);
 }
 
 int adsp_os_media_consume_and_process(struct adsp_os_media_ring *ring, const struct adsp_permit_tuple *expected,
@@ -85,34 +74,23 @@ int adsp_os_media_consume_and_process(struct adsp_os_media_ring *ring, const str
                                       float *out_speaker, float *out_send, uint32_t *out_frames,
                                       adsp_os_media_process_fn process_fn, void *slab,
                                       adsp_os_media_hook_fn post_auth_hook, void *hook_ctx) {
-  if (!ring || !expected || !far_end || !out_speaker || !out_send || !out_frames ||
-      frames_cap == 0u || frames_cap > ADSP_OS_MEDIA_MAX_FRAMES || (process_fn != NULL && slab == NULL))
-    return ADSP_OS_MEDIA_ERR_ARG;
   float cap_buf[ADSP_OS_MEDIA_MAX_FRAMES], val_buf[ADSP_OS_MEDIA_MAX_FRAMES];
-  uint32_t n = 0u, validity = 0u;
-  int rc = adsp_os_media_ring_consume(ring, expected, now_ms, block_ms, cap_buf, &n, &validity);
-  if (rc == ADSP_OS_MEDIA_EMPTY) { *out_frames = 0u; return ADSP_OS_MEDIA_EMPTY; }
-  if (rc < 0) return rc;
-  if (n > frames_cap) n = frames_cap;
+  uint64_t scratch[11];
+  uint32_t validity = 0u, n = 0u;
+  /* The leaf caps a local count and rejects a null out_frames, so publish the count once below. */
+  int64_t step = adsp_s_omg_gate_proc_begin(
+      (uint8_t *)ring, (int64_t)sizeof(*ring), (const uint64_t *)expected, (int64_t)now_ms,
+      (int64_t)block_ms, far_end, (int64_t)frames_cap, out_speaker, out_send, out_frames ? &n : NULL,
+      process_fn != NULL, slab != NULL, cap_buf, &validity, scratch);
+  if (step < 0) return (int)step;
   *out_frames = n;
+  if (step == ADSP_OS_MEDIA_EMPTY) return (int)step;
   const float *ins[3] = { cap_buf, far_end, val_buf };
   float *outs[2] = { out_speaker, out_send };
-  if (rc == ADSP_OS_MEDIA_OK && validity == 1u && n > 0u) {
-    if (post_auth_hook) post_auth_hook(hook_ctx);
-    omg_f32_op(val_buf, NULL, n, 0x3F800000u);
-    if (process_fn) {
-      if (process_fn(slab, ins, outs, n) != 0) {
-        omg_f32_op(out_speaker, NULL, n, 0u); omg_f32_op(out_send, NULL, n, 0u);
-        return ADSP_OS_MEDIA_ERR_ARG;
-      }
-    } else {
-      omg_f32_op(out_speaker, far_end, n, 0u); omg_f32_op(out_send, cap_buf, n, 0u);
-    }
-    return ADSP_OS_MEDIA_OK;
-  }
-  omg_f32_op(cap_buf, NULL, n, 0u); omg_f32_op(val_buf, NULL, n, 0u);
-  if (process_fn && n > 0u) (void)process_fn(slab, ins, outs, n);
-  else omg_f32_op(out_speaker, far_end, n, 0u);
-  omg_f32_op(out_send, NULL, n, 0u);
-  return ADSP_OS_MEDIA_MUTED_PRE;
+  if (step == 0 && post_auth_hook) post_auth_hook(hook_ctx);
+  step = adsp_s_omg_gate_proc_prepare(step, cap_buf, val_buf, far_end, out_speaker, out_send,
+                                      (int64_t)n, process_fn != NULL);
+  if (step < OMG_CALL_KERNEL) return (int)step;
+  int32_t process_rc = process_fn(slab, ins, outs, n);
+  return (int)adsp_s_omg_gate_proc_finish(step, process_rc, out_speaker, out_send, (int64_t)n);
 }
