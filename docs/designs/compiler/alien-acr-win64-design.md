@@ -535,13 +535,13 @@ copy bytes before parking and keep emergency fatal paths independent of I/O.
 - Offload [dirty operations](../../../src/acr/xa_acr_dirty_io_pool.aln) 1-4
   (read, write, append, bytes-write), 5-8 (stat, mkdir, rename, unlink),
   10 (`sys-lstat`, open the final reparse point rather than following it),
-  12-14 (cwd, readdir, stdin `read-line`) and 24 (`fd-fdatasync` and `fd-fsync`
-  via `FlushFileBuffers`). `sys-readdir-result` and `sys-rename-noreplace` share
+  11 (`sys-readlink`), 12-14 (cwd, readdir, stdin `read-line`), 15-19
+  (processes) and 24 (`fd-fdatasync` and `fd-fsync` via `FlushFileBuffers`). `sys-readdir-result` and `sys-rename-noreplace` share
   operations 13 and 7 and report `-errno`. Stat, rename, unlink, flush, listings
   and the resolution of `.` and `..` use the stock Win32 routines. The last looks
   at the disk, so it runs on the worker too. A flush of descriptors 0-2 also goes
   to the stock routine, since they are not in the descriptor table.
-  Reject 11 (readlink), 15-19 (processes), 20 (shared
+  Reject 20 (shared
   rings), 21-22 (Unix streams), 23 (flock), 25 (directory sync) and unknown
   jobs. There is no operation 9 in this dispatch.
 - Also offload `print`, `print-err`, `write-stdout`, regular `fd-open`,

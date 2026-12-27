@@ -1734,7 +1734,7 @@ To regenerate Lean web vector sections from the repository root with `build` on 
   - Checks missing an optional tool print `[SKIP] <check>: <tool> not found`, are **never counted as `PASS`**, and are tallied (`PASS=n FAIL=m SKIP=k`; headline reads `PASSED WITH N SKIPPED CHECKS`). Only real failures exit non-zero.
 - **Required pieces fail closed**: Missing `build/alien*` binaries, missing `alien-eval`, or a broken [`tests/regress`](../tests/regress/README) corpus (missing, empty, bad `modes=`, wrong exit code, or `--only` outside `0..23`) always fails; `make verify` exits non-zero if `lean` is missing.
 - **`sys-exec` path trust model**:
-  - [`sys-exec`](api-reference.md#os-filesystem--process-syscalls) runs `argv[0]` verbatim if it contains `/`, and resolves bare names **only** in `/usr/bin:/bin:/usr/local/bin` (never CWD or `$PATH`; failed exec exits `127`).
+  - [`sys-exec`](api-reference.md#os-filesystem--process-syscalls) runs `argv[0]` verbatim if it contains `/`, and resolves bare names **only** in `/usr/bin:/bin:/usr/local/bin` (never CWD or `$PATH`; failed exec exits `127`). Windows x64 ACR programs resolve bare names **only** in the system directory (`GetSystemDirectoryW`) and also treat `\` and `:` as path separators ([details](acr.md)).
   - Toolchain wrappers also probe `$HOME/.local/bin` via absolute paths only when both the file and directory are owned by the current user and not other-writable.
 
 ---

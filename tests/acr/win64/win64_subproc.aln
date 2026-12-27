@@ -1,0 +1,572 @@
+;;; tests/acr/win64/win64_subproc.aln -- Subprocess pool, teardown, launch and framing regressions for Windows ACR.
+;;; Usage: win64_subproc.exe -- <mode> <empty-directory> <self-exe>
+;;;   pool    slow-lane capacity, growth, proc-wait against writers, off-scheduler reaping and cancellation
+;;;   launch  name and `..` resolution, batch files, handle inheritance, command-line limits, line framing and link targets
+;;; Children are this same executable in a child mode, or findstr.exe and cmd.exe from the system directory.
+
+(import acr_net)
+(import acr_supervisor :as sup)
+(import acr_pure_helpers :only (repeat-to))
+(import str :as s)
+
+;; Abort with a label that names the failed check.
+(def- check ((label str) ok) -> bool
+  (if ok t (error (cat "win64_subproc FAIL: " label))))
+
+;; Whole milliseconds since t0, rounded down.
+(def- ms-since ((t0 i64)) -> i64 !io
+  (fx/ (fx- (sys-time-ns) t0) 1000000))
+
+;; Unwrap a timed receive, naming a timeout.
+(def- next ((label str) (ms i64)) -> any !actors
+  (let ((r (recv-timeout ms)))
+    (check (cat label " timed out") (pairp r))
+    (cdr r)))
+
+;; Receive n messages, all with this tag.
+(def- await-tag ((tag sym) (n i64) (ms i64)) -> bool !actors
+  (or (fx<= n 0)
+      (let ((m (next (cat "message " (format-sexp tag) ", " (str n) " left") ms)))
+        (check (cat "expected " (format-sexp tag) ", got " (format-sexp m)) (eq (nth 0 m) tag))
+        (await-tag tag (fx- n 1) ms))))
+
+;; Pause this actor. Only its own scheduler share is given up.
+(def- pause ((ms i64)) -> bool !actors
+  (recv-match ((:after ms) t)))
+
+;; True once p exists, polling up to ms.
+(def- appears ((p str) (ms i64)) -> bool (!fs !actors)
+  (or (pairp (sys-stat p))
+      (and (fx> ms 0) (progn (pause 50) (appears p (fx- ms 50))))))
+
+;; Command line of a child mode of this program.
+(def- self-args ((exe str) (args (list str))) -> (list str)
+  (cons exe (cons "--" args)))
+
+;; Windows separators, needed wherever cmd.exe parses the path.
+(def- win-path ((p str)) -> str
+  (s/replace-all p "/" "\\"))
+
+;;; Pool capacity ------------------------------------------------------------------------------------------
+
+;; Read one line and report it. An error is reported as a value, since a monitor would hide its text.
+(def- line-reader ((parent pid) (h i64) (id i64)) (!exec !actors !try)
+  (send parent (list 'reading id))
+  (let ((r (xa-try (lambda () (proc-read-line h)))))
+    (send parent (list 'line id (if (eq (at r 0) 'ok) (at r 1) 'failed)))))
+
+;; Write one line, then end of input so that findstr flushes it.
+(def- line-writer ((parent pid) (h i64) (id i64)) (!exec !actors)
+  (proc-write h (cat "pair-" (str id) "\n"))
+  (proc-write h nil)
+  (send parent (list 'wrote id)))
+
+;; Start n line filters.
+(def- filters ((n i64) (acc (list i64))) -> (list i64) !exec
+  (if (fx<= n 0) acc (filters (fx- n 1) (cons (proc-spawn '("findstr.exe" ".*")) acc))))
+
+;; Spawn one reader per handle.
+(def- spawn-readers ((me pid) (hs (list i64)) (id i64)) -> bool (!exec !actors !try)
+  (or (null hs)
+      (progn (spawn line-reader (list me (car hs) id))
+        (spawn-readers me (cdr hs) (fx+ id 1)))))
+
+;; Spawn one writer per handle.
+(def- spawn-writers ((me pid) (hs (list i64)) (id i64)) -> bool (!exec !actors)
+  (or (null hs)
+      (progn (spawn line-writer (list me (car hs) id))
+        (spawn-writers me (cdr hs) (fx+ id 1)))))
+
+;; Collect one correct line and one write per pair, in any order.
+(def- await-pairs ((left i64)) -> bool !actors
+  (or (fx<= left 0)
+      (let ((m (next (cat "reader and writer pairs, " (str left) " messages left") 30000)))
+        (check (cat "pair " (format-sexp m))
+          (or (eq (nth 0 m) 'wrote) (and (eq (nth 0 m) 'line) (equal (nth 2 m) (cat "pair-" (str (nth 1 m)))))))
+        (await-pairs (fx- left 1)))))
+
+;; Wait for every handle and require exit status zero.
+(def- wait-all ((hs (list i64))) -> bool !exec
+  (or (null hs)
+      (progn (check "filter exit" (fx= (proc-wait (car hs)) 0))
+        (wait-all (cdr hs)))))
+
+;; Every reader parks first. Without reserved workers no write would ever run, and with n = 64 the pool is full.
+(def- pairs-check ((n i64)) -> bool (!exec !actors !try)
+  (let ((me (self)) (hs (filters n nil)))
+    (spawn-readers me hs 0)
+    (await-tag 'reading n 20000)
+    (pause 300)
+    (spawn-writers me hs 0)
+    (await-pairs (fx* n 2))
+    (wait-all hs)))
+
+;; Reader and writer submitted together while another reader occupies one worker, so that two schedulers can
+;; both count the same idle one. The pool must still be small, and one line filter serves every round.
+(def- race-rounds ((h i64) (i i64) (n i64)) -> bool (!exec !actors !try)
+  (or (fx>= i n)
+      (let ((me (self)))
+        (spawn line-reader (list me h i))
+        (spawn round-writer (list me h i))
+        ;; Name both ends, so that a failed call cannot pass for a stuck one.
+        (let* ((line (recv-match ((list 'line k v) v) ((:after 10000) 'timeout))) (wrote (recv-match ((list 'wrote k v) v) ((:after 1000) 'timeout))))
+          (check (cat "simultaneous pair " (str i) ": read " (format-sexp line) ", write " (format-sexp wrote))
+            (and (equal line (cat "pair-" (str i))) (eq wrote 'ok))))
+        (recv-match ((list 'reading k) t))
+        (race-rounds h (fx+ i 1) n))))
+
+;; Write one line and leave the input open.
+(def- round-writer ((parent pid) (h i64) (id i64)) (!exec !actors !try)
+  (send parent (list 'wrote id (at (xa-try (lambda () (proc-write h (cat "pair-" (str id) "\n")))) 0))))
+
+;; Set up the busy worker, then race. cmd.exe answers each line at once, where findstr.exe waits for end of input.
+(def- race-check ((exe str) (n i64)) -> bool (!exec !actors !try)
+  (let ((me (self)) (busy (proc-spawn (self-args exe '("sleep" "30000"))))
+        (h (proc-spawn (list "cmd.exe" "/v:on" "/q" "/c" (cat "for /L %i in (1,1," (str n) ") do @(set /p x=& echo !x!)")))))
+    (spawn line-reader (list me busy -1))
+    (await-tag 'reading 1 5000)
+    (pause 100)
+    (race-rounds h 0 n)
+    (check "line filter exit" (fx= (proc-wait h) 0))
+    (reap-readers (list busy))))
+
+;; Report one exit status.
+(def- waiter ((parent pid) (h i64)) (!exec !actors)
+  (send parent (list 'exit (proc-wait h))))
+
+;; Start n waiters or writers that share nothing but the pool.
+(def- spawn-each ((me pid) (f (fn (pid i64) any (!exec !actors !try))) (hs (list i64))) -> bool (!exec !actors !try)
+  (or (null hs)
+      (progn (spawn f (list me (car hs)))
+        (spawn-each me f (cdr hs)))))
+
+;; Start n children with these arguments.
+(def- children ((args (list str)) (n i64) (acc (list i64))) -> (list i64) !exec
+  (if (fx<= n 0) acc (children args (fx- n 1) (cons (proc-spawn args) acc))))
+
+;; Write more than a pipe holds.
+(def- big-writer ((parent pid) (h i64)) (!exec !actors !try)
+  (bulk-writer parent h (cat (repeat-to "0123456789abcde\n" 262144) "last-line\n")))
+
+;; 56 reads of silent children and 8 blocked writes are as many calls as the pool has workers. Only proc-wait on the
+;; 8 other children, which first fill their own output, can free the writers, so it must still get a worker.
+(def- crowd-check ((exe str)) -> bool (!io !exec !actors !try)
+  (let* ((me (self)) (idle (children (self-args exe '("sleep" "60000")) 56 nil))
+         (bulk (list "cmd.exe" "/c" (cat (win-path exe) " -- emit-bulk & findstr.exe /c:last-line"))) (hs (children bulk 8 nil)))
+    (spawn-readers me idle 0)
+    (await-tag 'reading 56 20000)
+    (pause 300)
+    (spawn-each me big-writer hs)
+    (await-tag 'writing 8 20000)
+    (pause 500)
+    (let ((t0 (sys-time-ns)))
+      (spawn-each me waiter hs)
+      (crowd-results 16)
+      (check (cat "full pool took " (str (ms-since t0)) " ms") (fx< (ms-since t0) 20000)))
+    (reap-readers idle)))
+
+;; Eight exits with status zero and eight completed writes, in any order.
+(def- crowd-results ((left i64)) -> bool !actors
+  (or (fx<= left 0)
+      (let ((m (next (cat "full pool, " (str left) " results left") 30000)))
+        (check (cat "full pool result " (format-sexp m)) (or (equal m (list 'exit 0)) (equal m (list 'bulk 'ok))))
+        (crowd-results (fx- left 1)))))
+
+;;; Teardown -----------------------------------------------------------------------------------------------
+
+;; Longest gap between timer wakeups. A blocked scheduler shows up as a gap.
+(def- gap-meter ((parent pid) (last i64) (worst i64)) (!io !actors)
+  (let* ((r (recv-timeout 10)) (now (sys-time-ns)) (gap (fx/ (fx- now last) 1000000)) (w (if (fx> gap worst) gap worst)))
+    (if (pairp r) (send parent (list 'gap w)) (gap-meter parent now w))))
+
+;; Write more than a pipe holds, while the child still produces its own output.
+(def- bulk-writer ((parent pid) (h i64) (body str)) (!exec !actors !try)
+  (send parent (list 'writing))
+  (let ((r (xa-try (lambda () (proc-write h body)))))
+    (send parent (list 'bulk (at r 0)))))
+
+;; The child fills its output pipe before it reads any input. proc-wait must drain that output while the
+;; writer still holds the input pipe, and the writer must then deliver end of input.
+(def- wait-writer-check ((exe str)) -> bool (!io !exec !actors !try)
+  (let* ((me (self)) (t0 (sys-time-ns))
+         (h (proc-spawn (list "cmd.exe" "/c" (cat (win-path exe) " -- emit-bulk & findstr.exe /c:last-line"))))
+         (body (cat (repeat-to "0123456789abcde\n" 262144) "last-line\n")))
+    (spawn bulk-writer (list me h body))
+    (await-tag 'writing 1 5000)
+    (pause 200)
+    (check "proc-wait beside a writer" (fx= (proc-wait h) 0))
+    (check (cat "proc-wait beside a writer took " (str (ms-since t0)) " ms") (fx< (ms-since t0) 15000))
+    (check "writer beside proc-wait" (equal (next "bulk writer" 5000) (list 'bulk 'ok)))))
+
+;; Report and park until killed.
+(def- park ((parent pid)) !actors
+  (send parent (list 'armed))
+  (recv)
+  nil)
+
+;; Own a child, report, then stay in one call or one armed cleanup until killed. A cleanup belongs to the
+;; function that arms it, so each has its own. The child leaves a marker file unless it was reaped in time.
+(def- defer-read ((parent pid) (h i64)) (!exec !actors)
+  (defer (proc-read-line h))
+  (park parent))
+
+;; A cancelled write in cleanup must release the process too.
+(def- defer-write ((parent pid) (h i64)) (!exec !actors)
+  (defer (proc-write h "x\n"))
+  (park parent))
+
+;; Same for proc-wait.
+(def- defer-wait ((parent pid) (h i64)) (!exec !actors)
+  (defer (proc-wait h))
+  (park parent))
+
+;; Dispatch one kind.
+(def- victim ((parent pid) (exe str) (marker str) (kind sym)) (!exec !actors !try)
+  (let* ((args (self-args exe (list "late-touch" marker "4000"))) (h (if (member kind '(exec catch-exec)) 0 (proc-spawn args))))
+    (cond
+      ((eq kind 'defer-read) (defer-read parent h))
+      ((eq kind 'defer-write) (defer-write parent h))
+      ((eq kind 'defer-wait) (defer-wait parent h))
+      (t
+       (send parent (list 'armed))
+       (cond
+         ((eq kind 'exec) (sys-exec args ""))
+         ((eq kind 'read) (proc-read-line h))
+         ((eq kind 'write) (proc-write h (repeat-to "0123456789abcdef" 1048576)))
+         ;; A handler of a killed actor must not run. Its message would come before the notice.
+         ((eq kind 'catch) (xa-try (lambda () (proc-read-line h))) (send parent (list 'survived)))
+         ((eq kind 'catch-exec) (xa-try (lambda () (sys-exec args ""))) (send parent (list 'survived)))
+         ((eq kind 'catch-wait) (xa-try (lambda () (proc-wait h))) (send parent (list 'survived)))
+         (t (proc-wait h)))
+       nil))))
+
+;; Start one victim per kind.
+(def- arm-victims ((me pid) (exe str) (dir str) (kinds (list sym)) (acc (list pid))) -> (list pid) (!exec !actors !try)
+  (if (null kinds) acc
+    (let ((v (spawn victim (list me exe (cat dir "/marker-" (format-sexp (car kinds))) (car kinds)))))
+      (monitor v)
+      (arm-victims me exe dir (cdr kinds) (cons v acc)))))
+
+;; Kill every victim before any of them can finish.
+(def- kill-all ((vs (list pid))) -> bool !actors
+  (or (null vs)
+      (progn (sup/exit-actor (car vs) 'kill)
+        (kill-all (cdr vs)))))
+
+;; No marker may exist.
+(def- no-markers ((dir str) (kinds (list sym))) -> bool !fs
+  (or (null kinds)
+      (progn (check (cat "child survived a killed owner: " (format-sexp (car kinds)))
+               (null (sys-stat (cat dir "/marker-" (format-sexp (car kinds))))))
+        (no-markers dir (cdr kinds)))))
+
+;; Every way to be killed must reap the child, both in progress and from a deferred cleanup. More readers than
+;; idle workers stay blocked meanwhile, so each close and reap needs its own capacity.
+(def- cancel-check ((exe str) (dir str)) -> bool (!io !fs !exec !actors !try)
+  (let* ((me (self)) (kinds '(exec read write wait catch catch-exec catch-wait defer-read defer-write defer-wait)) (t0 (sys-time-ns))
+         (control (proc-spawn (self-args exe (list "late-touch" (cat dir "/control") "4000"))))
+         (idle (list (proc-spawn (self-args exe '("sleep" "30000"))) (proc-spawn (self-args exe '("sleep" "30000")))
+                     (proc-spawn (self-args exe '("sleep" "30000"))) (proc-spawn (self-args exe '("sleep" "30000")))))
+         (vs (arm-victims me exe dir kinds nil)))
+    (write-file (cat dir "/held") "x")
+    (await-tag 'armed 10 10000)
+    (let ((fd (fd-open (cat dir "/held") 0 0)))
+      (spawn-readers me idle 0)
+      (await-tag 'reading 4 5000)
+      (pause 300)
+      (let ((t1 (sys-time-ns)))
+        (check "close beside blocked readers" (fx= (fd-close fd) 0))
+        (check (cat "close beside blocked readers took " (str (ms-since t1)) " ms") (fx< (ms-since t1) 2000))))
+    (let ((t1 (sys-time-ns)))
+      (kill-all vs)
+      (await-tag 'down 10 10000)
+      (check (cat "ten kills took " (str (ms-since t1)) " ms") (fx< (ms-since t1) 1000)))
+    (check (cat "kills came too late to prove anything: " (str (ms-since t0)) " ms") (fx< (ms-since t0) 3500))
+    (check "control child" (fx= (proc-wait control) 0))
+    (check "control marker" (pairp (sys-stat (cat dir "/control"))))
+    (pause 500)
+    (no-markers dir kinds)
+    (reap-readers idle)))
+
+;; proc-wait would last as long as the child, so give each idle child to an owner that is killed at once.
+(def- reap-readers ((hs (list i64))) -> bool (!exec !actors !try)
+  (or (null hs)
+      (let ((v (spawn owner (list (self) (car hs)))))
+        (monitor v)
+        (await-tag 'owned 1 5000)
+        (sup/exit-actor v 'kill)
+        (reader-and-down nil nil)
+        (reap-readers (cdr hs)))))
+
+;; Hold a process whose only cleanup is proc-wait.
+(def- owner ((parent pid) (h i64)) (!exec !actors)
+  (defer (proc-wait h))
+  (send parent (list 'owned))
+  (recv)
+  nil)
+
+;; One failed read and one abnormal exit, in either order. A read may not outlive the killed process.
+(def- reader-and-down ((line bool) (down bool)) -> bool !actors
+  (or (and line down)
+      (let ((m (next "reader and owner after a kill" 5000)))
+        (cond
+          ((eq (nth 0 m) 'line)
+           (check (cat "read after teardown " (format-sexp m)) (or (eq (nth 2 m) 'failed) (null (nth 2 m))))
+           (reader-and-down t down))
+          (t
+           (check (cat "owner notice " (format-sexp m)) (and (eq (nth 0 m) 'down) (eq (nth 2 m) 'error)))
+           (reader-and-down line t))))))
+
+;; A grandchild keeps the output pipe open after the kill. Neither the reader nor any scheduler may wait for it.
+(def- grandchild-check ((exe str)) -> bool (!io !exec !actors !try)
+  (let* ((me (self)) (h (proc-spawn (list "cmd.exe" "/c" (cat (win-path exe) " -- sleep 6000"))))
+         (v (spawn owner (list me h))) (_m (monitor v)) (_a (await-tag 'owned 1 5000)))
+    (spawn line-reader (list me h 0))
+    (await-tag 'reading 1 5000)
+    (pause 700)
+    (let ((meter (spawn gap-meter (list me (sys-time-ns) 0))) (t0 (sys-time-ns)))
+      (sup/exit-actor v 'kill)
+      (reader-and-down nil nil)
+      (check (cat "teardown beside a grandchild took " (str (ms-since t0)) " ms") (fx< (ms-since t0) 1000))
+      (pause 300)
+      (send meter 'stop)
+      (let ((g (next "gap meter" 5000)))
+        (check (cat "scheduler gap during a reap: " (format-sexp g)) (and (eq (nth 0 g) 'gap) (fx< (nth 1 g) 250)))))))
+
+;; A program that ends without waiting for its children takes all of them with it, and at once.
+(def- leave-check ((exe str) (dir str)) -> bool (!io !fs !exec !actors)
+  (let* ((t0 (sys-time-ns)) (r (sys-exec (self-args exe (list "leave" (cat dir "/left") exe)) "")) (ms (ms-since t0)))
+    (check (cat "leaving program " (format-sexp r)) (fx= (nth 0 r) 0))
+    (check (cat "leaving program took " (str ms) " ms") (fx< ms 2500))
+    (pause 3500)
+    (check "abandoned children" (and (null (sys-stat (cat dir "/left0"))) (null (sys-stat (cat dir "/left1"))) (null (sys-stat (cat dir "/left2")))))))
+
+;; Child mode: start three children that would leave a marker after 3 s, and end.
+(def- leave ((marker str) (exe str) (i i64)) -> i64 !exec
+  (if (fx>= i 3) 0
+    (progn (proc-spawn (self-args exe (list "late-touch" (cat marker (str i)) "3000")))
+      (leave marker exe (fx+ i 1)))))
+
+;; Forced cleanup must still deliver end of input, which lets a well-behaved child finish its work.
+(def- eof-owner ((parent pid) (out str)) (!exec !actors)
+  (let ((h (proc-spawn (list "cmd.exe" "/c" (cat "findstr.exe x >nul & echo done>" out)))))
+    (defer (proc-write h nil))
+    (send parent (list 'owned))
+    (recv)
+    nil))
+
+;; The marker is written only after end of input reached findstr.
+(def- eof-check ((dir str)) -> bool (!fs !exec !actors)
+  (let* ((out (cat dir "/eof-done")) (v (spawn eof-owner (list (self) (win-path out)))))
+    (monitor v)
+    (await-tag 'owned 1 5000)
+    (pause 500)
+    (check "child finished before end of input" (null (sys-stat out)))
+    (sup/exit-actor v 'kill)
+    (await-tag 'down 1 5000)
+    (check "deferred end of input" (appears out 10000))))
+
+;; Capacity, growth and teardown checks. The race needs a pool that has not grown yet. The 64 pairs need every
+;; slot of the process table, so they also prove that no earlier teardown leaked one. eof-check comes last: its
+;; owner never waits, so its slot stays taken.
+(def- run-pool ((dir str) (exe str)) -> i64 (!io !fs !exec !actors !try)
+  (race-check exe 200)
+  (cancel-check exe dir)
+  (wait-writer-check exe)
+  (grandchild-check exe)
+  (pairs-check 64)
+  (crowd-check exe)
+  (leave-check exe dir)
+  (eof-check dir)
+  (print "PASS win64_subproc: mode=pool pairs=64 crowd=80 races=200 cancels=10 wait=ok reap=ok leave=ok eof=ok")
+  0)
+
+;;; Launch and framing -------------------------------------------------------------------------------------
+
+;; True when calling f raises.
+(def- raises ((f (fn () any !exec))) -> bool (!exec !try)
+  (eq (at (xa-try f) 0) 'err))
+
+;; A program in the working directory must run only by explicit path. The planted findstr.exe is this program,
+;; which rejects the arguments that the real one accepts.
+(def- resolve-check ((exe str)) -> bool (!fs !exec !try)
+  (let* ((image (read-file exe)) (plant "acr_planted_probe.exe") (_w (write-file plant image)) (_f (write-file "findstr.exe" image))
+         (bare (sys-exec (list plant) "")) (stem (sys-exec '("acr_planted_probe") ""))
+         (dot (sys-exec (list (cat "./" plant) "--" "echo-len" "abc") "")) (nox (sys-exec '(".\\acr_planted_probe" "--" "echo-len" "abc") ""))
+         (real (sys-exec '("findstr.exe" "needle") "needle\n")) (short (sys-exec '("findstr" "needle") "needle\n"))
+         (spawned (raises (lambda () (proc-spawn (list plant))))))
+    (sys-unlink plant)
+    (sys-unlink "findstr.exe")
+    (check (cat "planted program by bare name: " (format-sexp bare)) (and (fx= (nth 0 bare) 127) (equal (nth 1 bare) "")))
+    (check "bare name diagnostic" (and (s/contains (nth 2 bare) (cat "cannot execute '" plant "'")) (s/contains (nth 2 bare) "System32")))
+    (check "planted program without extension" (fx= (nth 0 stem) 127))
+    (check "planted program by proc-spawn" spawned)
+    (check (cat "explicit relative path: " (format-sexp dot)) (and (fx= (nth 0 dot) 0) (equal (s/trim (nth 1 dot)) "3")))
+    (check "explicit path without extension" (fx= (nth 0 nox) 0))
+    (check (cat "shadowed system program: " (format-sexp real)) (and (fx= (nth 0 real) 0) (equal (s/trim (nth 1 real)) "needle")))
+    (check "system program without extension" (fx= (nth 0 short) 0))
+    (let ((gone (sys-exec '(".\\acr_absent\\probe.exe") "")) (d (sys-exec '("..") "")))
+      (check "absent explicit path" (and (fx= (nth 0 gone) 127) (s/contains (nth 2 gone) "cannot execute")))
+      (check "directory name" (fx= (nth 0 d) 127)))))
+
+;; Make a junction. It needs no privilege.
+(def- junction ((link str) (target str)) -> bool !exec
+  (check (cat "junction " link) (fx= (nth 0 (sys-exec (list "cmd.exe" "/c" "mklink" "/J" link target) "")) 0)))
+
+;; Status of an explicit program path. Only this program prints the length of its argument.
+(def- run-status ((path str)) -> i64 !exec
+  (let ((r (sys-exec (list path "--" "echo-len" "abc") "")))
+    (cond
+      ((and (fx= (nth 0 r) 0) (equal (s/trim (nth 1 r)) "3")) 0)
+      ((fx= (nth 0 r) 127) 127)
+      (t -1))))
+
+;; `..` after a link leaves the directory that the link leads to, as on Linux. Below near\, a text-based lookup
+;; would find the wrong program and the wrong link instead. A path through a missing name or a file does not exist.
+(def- parent-check ((dir str) (exe str)) -> bool (!fs !exec !try)
+  (let* ((d (absolute dir)) (near (cat d "\\near")) (far (cat d "\\far")) (up (cat near "\\door\\..")))
+    (sys-mkdir near)
+    (sys-mkdir far)
+    (sys-mkdir (cat far "\\deep"))
+    (junction (cat near "\\door") (cat far "\\deep"))
+    (junction (cat far "\\link") far)
+    (junction (cat near "\\link") near)
+    (write-file (cat far "\\prog.exe") (read-file exe))
+    (write-file (cat near "\\prog.exe") "not a program")
+    (check "program beyond a link" (fx= (run-status (cat up "\\prog.exe")) 0))
+    (check "program beyond a link, by slashes" (fx= (run-status (s/replace-all (cat up "/../far/./prog") "\\" "/")) 0))
+    (check "program below a missing name" (fx= (run-status (cat far "\\missing\\..\\prog.exe")) 127))
+    (check "program below a file" (fx= (run-status (cat far "\\prog.exe\\..\\prog.exe")) 127))
+    (check "program with a trailing separator" (fx= (run-status (cat far "\\prog.exe\\")) 127))
+    (check "names that Win32 would change" (and (fx= (run-status (cat near "\\door\\.. \\prog.exe")) 127) (fx= (run-status (cat far "\\prog.exe.")) 127)
+                                                (fx= (run-status (cat far "\\prog.exe ")) 127) (fx= (run-status (cat far "\\deep.\\..\\prog.exe")) 127)))
+    (check "stream names" (and (fx= (run-status "1:prog.exe") 127) (fx= (run-status (cat far "\\prog.exe:prog.exe")) 127)
+                               (fx= (run-status (cat "\\\\?\\" far "\\prog.exe:prog.exe")) 127)))
+    (check "verbatim program path" (fx= (run-status (cat "\\\\?\\" far "\\prog.exe")) 0))
+    (check "verbatim prefix by slashes" (fx= (run-status (s/replace-all (cat "//?/" far "/prog.exe") "\\" "/")) 127))
+    (check "links that Win32 would change" (and (null (sys-readlink (cat far "\\link "))) (null (sys-readlink (cat far "\\link.")))
+                                                (null (sys-readlink (cat up " \\link"))) (null (sys-readlink (cat far "\\deep \\..\\link")))))
+    (check "link beyond a link" (equal (sys-readlink (cat up "\\link")) far))
+    (check "link by a relative path" (equal (sys-readlink (cat dir "/near/door/../../near/link")) near))
+    (check "link above the root" (null (sys-readlink "C:\\..\\..\\acr-absent")))
+    (check "link below a missing name" (null (sys-readlink (cat far "\\missing\\..\\link"))))
+    (check "directory behind a link" (and (null (sys-readlink (cat far "\\link\\"))) (null (sys-readlink (cat far "/link/.")))
+                                          (null (sys-readlink (cat far "\\link\\..")))))))
+
+;; CreateProcessW would run a batch file through cmd.exe, whose rules for quotes differ, so an argument could add a
+;; command. Win32 also drops trailing dots and spaces from the name.
+(def- batch-check ((dir str)) -> bool (!fs !exec !try)
+  (let ((d (absolute dir)) (body "@echo ran\r\n"))
+    (write-file (cat d "\\job.cmd") body)
+    (write-file (cat d "\\job.bat") body)
+    (check "batch files" (and (fx= (run-status (cat d "\\job.cmd")) 127) (fx= (run-status (cat d "\\job.BAT")) 127)
+                              (fx= (run-status (cat d "\\job.bat. .")) 127)))
+    (check "batch file by proc-spawn" (raises (lambda () (proc-spawn (list (cat d "\\job.cmd"))))))
+    (check "batch file through cmd.exe" (equal (s/trim (nth 1 (sys-exec (list "cmd.exe" "/c" (cat d "\\job.cmd")) ""))) "ran"))))
+
+;; A child must not inherit runtime sockets. If it did, the peer would see the close only when the child exits.
+(def- inherit-check ((exe str)) -> bool (!io !exec !actors)
+  (let* ((l (acr_net/acr-tcp-listen 0)) (_l (check "listen" (pairp l)))
+         (c (acr_net/acr-tcp-connect "127.0.0.1" (cdr l) 5000)) (a (acr_net/acr-tcp-accept (car l) 5000))
+         (_c (check "connect" (and (numberp c) (numberp a))))
+         (h (proc-spawn (self-args exe '("sleep" "3000")))) (t0 (sys-time-ns)))
+    (acr_net/acr-tcp-close a)
+    (let* ((r (acr_net/acr-tcp-read c 100 10000)) (ms (ms-since t0)))
+      (check (cat "peer read after close: " (format-sexp r)) (equal r ""))
+      (check (cat "peer saw the close after " (str ms) " ms") (fx< ms 200)))
+    (acr_net/acr-tcp-close c)
+    (acr_net/acr-tcp-close (car l))
+    (check "child outlived the sockets" (fx= (proc-wait h) 0))))
+
+;; Reply length for one argument, or -1 when the call raised.
+(def- echo-len ((exe str) (arg str)) -> i64 (!exec !try)
+  (let ((r (xa-try (lambda () (sys-exec (self-args exe (list "echo-len" arg)) "")))))
+    (if (eq (at r 0) 'ok) (progn (check "echo-len status" (fx= (nth 0 (at r 1)) 0)) (string-to-number (s/trim (nth 1 (at r 1))))) -1)))
+
+;; The limit is 32,767 UTF-16 units with the terminator. No part contains a space, so no quotes are added.
+(def- limit-check ((exe str)) -> bool (!exec !try)
+  (let* ((cjk (bytes-concat (list (bytes-byte 228) (bytes-byte 184) (bytes-byte 173)))) (wide (repeat-to cjk 73728))
+         (room (fx- 32766 (fx+ (len exe) (len " -- echo-len ")))) (x "xxxxxxxxxxxxxxxx"))
+    (check "no space in the executable path" (fx< (string-find exe " " 0) 0))
+    (check "24,576 characters in 73,728 bytes" (fx= (echo-len exe wide) 73728))
+    (check "longest command line" (fx= (echo-len exe (sub (repeat-to x (fx+ room 16)) 0 room)) room))
+    (check "one unit too long" (fx= (echo-len exe (sub (repeat-to x (fx+ room 17)) 0 (fx+ room 1))) -1))))
+
+;; Every line of a process, in order.
+(def- all-lines ((h i64) (acc (list str))) -> (list str) !exec
+  (let ((l (proc-read-line h)))
+    (if (null l) (reverse acc) (all-lines h (cons l acc)))))
+
+;; At most one CR is stripped per line. The limit is 16 MiB of content, and exceeding it poisons the handle.
+(def- framing-check ((exe str)) -> bool (!exec !try)
+  (let ((h (proc-spawn (self-args exe '("emit-cr")))))
+    (let ((ls (all-lines h nil)))
+      (check (cat "CR framing " (format-sexp ls)) (equal ls (list "a\r" "b" "\r" "c\r"))))
+    (check "CR child" (fx= (proc-wait h) 0)))
+  (let* ((h (proc-spawn (self-args exe '("emit-full" "\r\nnext\n")))) (l (proc-read-line h)))
+    (check "full line" (fx= (len l) 16777216))
+    (check "line after a full line" (equal (proc-read-line h) "next"))
+    (check "full child" (fx= (proc-wait h) 0)))
+  (let ((h (proc-spawn (self-args exe '("emit-full" "\r")))))
+    (check "full line with a bare CR at end of input" (raises (lambda () (proc-read-line h))))
+    (check "poisoned handle" (raises (lambda () (proc-read-line h))))
+    (check "poisoned child" (fx= (proc-wait h) 0))))
+
+;; Create one link through cmd.exe and compare the exact target. Creating a symbolic link can need a privilege.
+(def- link-case ((label str) (opt (list str)) (link str) (target str) (want str)) -> bool (!io !fs !exec)
+  (let ((r (sys-exec (cons "cmd.exe" (cons "/c" (cons "mklink" (append opt (list link target))))) "")))
+    (if (fx= (nth 0 r) 0)
+      (let ((got (sys-readlink link)))
+        (check (cat "readlink " label ": " (format-sexp got) ", expected " (format-sexp want)) (equal got want)))
+      (progn (check "a junction needs no privilege" (not (equal opt '("/J"))))
+        (print (cat "[SKIP] readlink " label ": mklink was refused"))
+        t))))
+
+;; Absolute form of a directory given relative to the working directory.
+(def- absolute ((p str)) -> str !fs
+  (let ((w (win-path p)))
+    (if (fx= (string-find w ":" 0) 1) w (cat (win-path (sys-getcwd)) "\\" w))))
+
+;; Exact targets, including ones that do not exist.
+(def- readlink-check ((dir str)) -> bool (!io !fs !exec)
+  (let* ((d (absolute dir)) (uni (bytes-concat (list "t-" (bytes-byte 195) (bytes-byte 165) (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128))))
+         (td (cat d "\\tdir")))
+    (sys-mkdir td)
+    (link-case "junction" '("/J") (cat d "\\l-junction") td td)
+    (link-case "dangling relative" nil (cat d "\\l-relative") "..\\absent\\file" "..\\absent\\file")
+    (link-case "dangling absolute" nil (cat d "\\l-absolute") "C:\\acr absent\\file" "C:\\acr absent\\file")
+    (link-case "Unicode" nil (cat d "\\l-" uni) uni uni)
+    (check "readlink of a directory" (null (sys-readlink td)))))
+
+;; Launch, limit, framing and link checks.
+(def- run-launch ((dir str) (exe str)) -> i64 (!io !fs !exec !actors !try)
+  (resolve-check exe)
+  (parent-check dir exe)
+  (batch-check dir)
+  (inherit-check exe)
+  (limit-check exe)
+  (framing-check exe)
+  (readlink-check dir)
+  (print "PASS win64_subproc: mode=launch resolve=ok parent=ok batch=ok inherit=ok limit=ok framing=ok readlink=ok")
+  0)
+
+;;; Child modes --------------------------------------------------------------------------------------------
+
+;; Write body n times.
+(def- emit-times ((body str) (n i64)) -> i64 !io
+  (if (fx<= n 0) 0 (progn (write-stdout body) (emit-times body (fx- n 1)))))
+
+;; Select the mode. Unknown modes and missing arguments fail instead of passing an empty run.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((av (cli-args)) (n (length av)) (mode (list-head-or av "")))
+    (cond
+      ((and (fx= n 3) (equal mode "pool")) (run-pool (nth 1 av) (nth 2 av)))
+      ((and (fx= n 3) (equal mode "launch")) (run-launch (nth 1 av) (nth 2 av)))
+      ((and (fx= n 3) (equal mode "leave")) (leave (nth 1 av) (nth 2 av) 0))
+      ((and (fx= n 2) (equal mode "echo-len")) (print (str (len (nth 1 av)))) 0)
+      ((and (fx= n 2) (equal mode "sleep")) (recv-timeout (string-to-number (nth 1 av))) 0)
+      ((and (fx= n 3) (equal mode "late-touch")) (recv-timeout (string-to-number (nth 2 av))) (write-file (nth 1 av) "late") 0)
+      ((equal mode "emit-bulk") (emit-times (repeat-to "fedcba987654321\n" 65536) 4))
+      ((equal mode "emit-cr") (write-stdout "a\r\r\nb\r\n\r\r\nc\r\r") 0)
+      ((and (fx= n 2) (equal mode "emit-full")) (emit-times (repeat-to "xxxxxxxxxxxxxxxx" 65536) 256) (write-stdout (nth 1 av)) 0)
+      (t (error "win64_subproc: expected -- pool|launch <dir> <self-exe>")))))

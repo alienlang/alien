@@ -649,18 +649,27 @@
          (cat "Windows --acr " opt " builds read-line, SHA-256, HMAC, SHA-1 and CRC32C")
          fail)))
 
-;; Group 12: the public Windows --acr route supports standard input and hashing, and still rejects a builtin it lacks.
+;; Group 12: the public Windows --acr route supports standard input, hashing and processes, and still rejects a builtin it
+;; lacks.
 (def run-win64-builtin-group (alien tdir env-base fail) (!io !fs !exec)
   (if (not (sh/exec-p (sh/path-join (sh/dirname alien) "alien-compiler")))
     (progn (print "[SKIP] Windows --acr builtins: alien-compiler not found") fail)
-    (let* ((src (sh/path-join tdir "win_builtins.aln")) (bad (sh/path-join tdir "win_no_exec.aln")) (out (sh/path-join tdir "win_no_exec.obj"))
+    (let* ((src (sh/path-join tdir "win_builtins.aln")) (bad (sh/path-join tdir "win_no_flock.aln")) (out (sh/path-join tdir "win_no_flock.obj"))
+           (proc (sh/path-join tdir "win_proc.aln")) (proc-out (sh/path-join tdir "win_proc.obj"))
            (_s (write-file src (cat "(def main () !io (let ((l (or (read-line) \"\")))\n"
                                     "  (print (len (sha256 l)) (len (hmac-sha256 \"k\" l)) (len (bytes-sha1 l)) (crc32c-str 0 l 0 (len l)))))\n")))
-           (_b (write-file bad "(def main () !exec (len (sys-exec (list \"x\") \"\")))\n"))
+           (_b (write-file bad "(def main () !fs (fd-flock 0 6))\n"))
+           (_p (write-file proc (cat "(def main () (!fs !exec) (let ((h (proc-spawn (list \"x\"))))\n"
+                                     "  (proc-write h (or (sys-readlink \"l\") \"\")) (proc-read-line h)\n"
+                                     "  (+ (proc-wait h) (len (sys-exec (list \"x\") \"\")))))\n")))
            (f1 (chk-win64-builtins alien src "-O2" tdir env-base (chk-win64-builtins alien src "-O1" tdir env-base fail)))
+           (rp (win64-acr-obj alien proc "-O2" proc-out env-base)) (po (if (sh/file-p proc-out) (read-file proc-out) ""))
+           (f2 (chk (and (fx= (at rp 0) 0) (s/contains po "rt_acr_win_dio_sys_exec") (s/contains po "rt_acr_win_dio_proc_wait")
+                         (s/contains po "rt_acr_win_dio_readlink"))
+                    "Windows --acr builds sys-exec, proc-* and sys-readlink" f1))
            (r (win64-acr-obj alien bad "-O1" out env-base)))
-      (chk (and (not (fx= (at r 0) 0)) (s/contains (combined-out r) "sys_exec") (null (sys-lstat out)))
-           "Windows --acr still rejects sys-exec and writes no output" f1))))
+      (chk (and (not (fx= (at r 0) 0)) (s/contains (combined-out r) "fd_flock") (null (sys-lstat out)))
+           "Windows --acr still rejects fd-flock and writes no output" f2))))
 
 ;; Little-endian unsigned value of the n bytes of s at offset i.
 (def le-at ((s str) (i i64) (n i64)) -> i64

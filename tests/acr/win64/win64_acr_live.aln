@@ -937,6 +937,18 @@
         "PASS win64_dirty_cancel: mode=file\n" "" 'stdin-file 0)
       (make-LiveCase "dirty/stalled-output-w1" dirty '("stall" "@dir" "@release") (sched 1 0 0 0) 30000 0
         "PASS win64_dirty_cancel: mode=stall pings=200 stats=50 kill=ok\n" "" 'stall 0)
+      (plain "dirty/subproc-w1" dirty '("subproc" "@dir" "@self") (sched 1 0 0 0) 90000
+        "PASS win64_dirty_cancel: mode=subproc exec=ok proc=ok readlink=ok cancel=ok\n")
+      (plain "dirty/subproc-w4-budget1" dirty '("subproc" "@dir" "@self") (sched 4 1 64 0) 90000
+        "PASS win64_dirty_cancel: mode=subproc exec=ok proc=ok readlink=ok cancel=ok\n")
+      (plain "subproc/launch-w1" "win64_subproc.exe" '("launch" "@dir" "@self") (sched 1 0 0 0) 90000
+        "PASS win64_subproc: mode=launch resolve=ok parent=ok batch=ok inherit=ok limit=ok framing=ok readlink=ok\n")
+      (plain "subproc/launch-w4-budget1" "win64_subproc.exe" '("launch" "@dir" "@self") (sched 4 1 64 0) 90000
+        "PASS win64_subproc: mode=launch resolve=ok parent=ok batch=ok inherit=ok limit=ok framing=ok readlink=ok\n")
+      (plain "subproc/pool-w1" "win64_subproc.exe" '("pool" "@dir" "@self") (sched 1 0 0 0) 90000
+        "PASS win64_subproc: mode=pool pairs=64 crowd=80 races=200 cancels=10 wait=ok reap=ok leave=ok eof=ok\n")
+      (plain "subproc/pool-w4-budget1" "win64_subproc.exe" '("pool" "@dir" "@self") (sched 4 1 64 0) 90000
+        "PASS win64_subproc: mode=pool pairs=64 crowd=80 races=200 cancels=10 wait=ok reap=ok leave=ok eof=ok\n")
       (plain "winsock/loopback-w1" net '("loopback") (sched 1 0 0 0) 90000 net-ok)
       (plain "winsock/loopback-w2" net '("loopback") (sched 2 0 0 0) 90000 net-ok)
       (plain "winsock/loopback-w8-budget1" net '("loopback") (sched 8 1 64 0) 90000 net-ok)
@@ -1018,7 +1030,7 @@
     "fault injection for stale reactor tokens, delayed borrows, WSAENETRESET and provisional socket results"
     "fault injection for dirty pool growth failure, saturated metadata lane and late completion after a detach"
     "idle CPU and per-process handle baselines"
-    "t44 linear sends: the suite calls sys-exec"
+    "t44 linear sends: the suite runs the Linux compiler through sys-exec"
     "t33 ETS/WSS suite: Windows ACR does not cover all TLS and WebSocket paths"
     "t74 packed ETS suite: rt_acr_try_send is not supported on Windows ACR"
     "t76 lifecycle suite: it depends on Unix-only runtime test hooks"))
@@ -1041,15 +1053,16 @@
         (cons "ALIEN_ACR_WORK_STEAL" "") (cons "ALIEN_ACR_DIRTY_WORKERS" "") (cons "ALIEN_ACR_NURSERY_MAX" "")
         (cons "ALIEN_ACR_TEST_HOOKS" "") (cons "ALIEN_ACR_REACTOR_SPIN" "") (cons "ALIEN_ACR_POOL_CAP" "")))
 
-;; Fill in placeholders with this run's paths and port.
-(def- fill-args ((args (list str)) (dir str) (port i64) (acc (list str))) -> (list str)
+;; Fill in placeholders with this run's paths, executable, and port.
+(def- fill-args ((args (list str)) (dir str) (exe str) (port i64) (acc (list str))) -> (list str)
   (if (null args) (reverse acc)
     (let ((a (car args)))
-      (fill-args (cdr args) dir port
+      (fill-args (cdr args) dir exe port
         (cons (cond
                 ((equal a "@dir") (cat dir "/data"))
                 ((equal a "@links") (cat dir "/links"))
                 ((equal a "@release") (cat dir "/release.txt"))
+                ((equal a "@self") exe)
                 ((equal a "@port") (str port))
                 ((equal a "@memory-done") (cat dir "/memory-done.txt"))
                 ((equal a "@memory-sampled") (cat dir "/memory-sampled.txt"))
@@ -1064,7 +1077,7 @@
   (apply-env (clean-env))
   (apply-env (LiveCase-env c))
   (let* ((mode (LiveCase-mode c)) (peer (if (eq mode 'peer) (peer-listen) (cons -1 0)))
-         (user (fill-args (LiveCase-args c) dir (cdr peer) nil)) (args (cons exe (if (null user) nil (cons "--" user))))
+         (user (fill-args (LiveCase-args c) dir exe (cdr peer) nil)) (args (cons exe (if (null user) nil (cons "--" user))))
          (r (cond
               ((not (exists-p exe)) (not-run (cat "missing " exe)))
               ((eq mode 'stall) (run-stall args dir (cat dir "/release.txt") (LiveCase-ms c)))
