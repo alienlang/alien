@@ -228,7 +228,7 @@
 ;; Shrinks the candidate set to its greatest fixed point.
 (def- xal-mv-fix (forms s counts)
   (let ((s2 (xal-mv-keep forms s counts (xal-mv-walk-forms forms s (map)) (map))))
-    (if (fx= (len (map-keys s2)) (len (map-keys s))) s (xal-mv-fix forms s2 counts))))
+    (if (fx= (map-len s2) (map-len s)) s (xal-mv-fix forms s2 counts))))
 
 ;; Assigns one struct index per distinct component type list in source order: list of (types . index).
 (def- xal-mv-structs (forms s acc)
@@ -352,11 +352,64 @@
           (xal-mv-any-reserved (list forms)))
     forms
     (let* ((s0 (xal-mv-candidates forms (xal-mv-def-counts forms (map)) (map)))
-           (s (if (null (map-keys s0)) s0 (xal-mv-fix forms s0 (xal-mv-count-syms (list forms) (map))))))
-      (if (null (map-keys s))
+           (s (if (fx= (map-len s0) 0) s0 (xal-mv-fix forms s0 (xal-mv-count-syms (list forms) (map))))))
+      (if (fx= (map-len s) 0)
         forms
         (let ((tab (xal-mv-structs forms s nil)))
           (append (xal-mv-struct-forms tab nil) (xal-list-map (lambda (f) (xal-mv-rw-form f s tab)) forms)))))))
+
+;; Builds n tail-calling (values i64 i64) defs p0..p(n-1) with optional scalar leak on p0.
+(def- xal-st-mv-chain ((i i64) (n i64) acc (leak bool))
+  (if (fx>= i n)
+    (reverse (cons (if leak
+                     '(def bad ((x i64)) -> i64 (p0 x))
+                     (list 'def 'top '((x i64)) '-> 'i64
+                           (list 'bind '((a i64) (b i64)) (list (sym (cat "p" (str (fx- n 1)))) 'x) '(fx+ a b))))
+                   acc))
+    (let* ((nm (sym (cat "p" (str i))))
+           (body (if (fx= i 0)
+                   '(values x (fx+ x 1))
+                   (list (sym (cat "p" (str (fx- i 1)))) 'x)))
+           (f (list 'def- nm '((x i64)) '-> '(values i64 i64) body)))
+      (xal-st-mv-chain (fx+ i 1) n (cons f acc) leak))))
+
+;; Builds n parsed defun vectors returning (i64-vec 4) via i64-vec-make.
+(def- xal-st-vec-defuns ((i i64) (n i64) acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((nm (sym (cat "vfn" (str i))))
+           (d (vec nm nil '((i64-vec-make 4 0)) nil '(i64-vec 4) nil nil nil nil nil nil nil nil)))
+      (xal-st-vec-defuns (fx+ i 1) n (cons d acc)))))
+
+;; Checks map-len parity and scaling for multi-value boxing and ret-vlens collection.
+(def- xal-st-tool01-maplen-ok () -> bool !io
+  (let* ((empty-ok (null (xal-mv-box-forms nil)))
+         (one (xal-st-mv-chain 0 1 nil nil))
+         (one-rw (xal-mv-box-forms one))
+         (one-ok (and (fx= (xal-proper-list-len one-rw) 3)
+                      (equal (car one-rw) '(struct XalMv1 (v0 i64) (v1 i64)))))
+         (chain (xal-st-mv-chain 0 64 nil nil))
+         (chain-rw (xal-mv-box-forms chain))
+         (chain-ok (and (fx= (xal-proper-list-len chain-rw) 66)
+                        (equal (car chain-rw) '(struct XalMv1 (v0 i64) (v1 i64)))
+                        (equal (nth 4 (nth 1 chain-rw)) 'XalMv1)
+                        (equal (nth 4 (nth 64 chain-rw)) 'XalMv1)))
+         (shrunk (xal-st-mv-chain 0 64 nil t))
+         (shrink-ok (equal (xal-mv-box-forms shrunk) shrunk))
+         (vempty (xal-collect-defun-ret-vlens nil (map) (map) (map)))
+         (vdefs (xal-st-vec-defuns 0 256 nil))
+         (vmap (xal-collect-defun-ret-vlens vdefs (map) (map) (map)))
+         (vok (vec 'vok nil '((i64-vec-ref (vfn0) 0)) nil 'i64 nil nil nil nil nil nil nil nil))
+         (vbad (vec 'vbad nil '((i64-vec-ref (vfn0) 4)) nil 'i64 nil nil nil nil nil nil nil nil))
+         (v-ok (and (fx= (map-len vempty) 0)
+                    (fx= (map-len vmap) 256)
+                    (car (xal-check-i64vec-defuns nil (map) (map) (map)))
+                    (car (xal-check-i64vec-defuns (append vdefs (list vok)) (map) (map) (map)))
+                    (not (car (xal-check-i64vec-defuns (append vdefs (list vbad)) (map) (map) (map))))))
+         (pass (and empty-ok one-ok chain-ok shrink-ok v-ok)))
+    (progn
+      (print (cat (if pass "[PASS]" "[FAIL]") " tool01 map-len parity and scaling"))
+      pass)))
 
 ;; Check end-to-end lowering and parsing, including a rejected scalar use and a shadowed producer.
 (def xal-st-mv-boxing () -> bool !io
@@ -369,7 +422,8 @@
     (bind (yes code _n _lines) (xal-translate-program-roots ok "BoxedLimbPair" nil nil)
       (bind (bad _msg _n2 _lines2) (xal-translate-program-roots scalar "UnboxedLimbPair" nil nil)
         (let ((pass (and yes (xal-str-contains-p code "structure Xalmv1 where") (not bad)
-                         (equal (xal-mv-box-forms shadow) shadow))))
+                         (equal (xal-mv-box-forms shadow) shadow)))
+              (t01-ok (xal-st-tool01-maplen-ok)))
           (progn
             (print (cat (if pass "[PASS]" "[FAIL]") " fixnum product boxing: tail call, bind, scalar-use rejection and shadowing"))
-            pass))))))
+            (and pass t01-ok)))))))
