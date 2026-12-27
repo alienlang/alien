@@ -209,7 +209,8 @@
                      "libaliendb_mobile.so" "[SKIP]" "host_codec_native.aln"
                      "adm_core_leaf_s.aln" "adm_store_leaf_s.aln" "adm_store_posix_leaf_s.aln" "adm_jni_leaf_s.aln"
                      "adm_jni_shell_leaf_s.aln" "\"adm_core_s.aln\"" "(r2c3 (if (fx= r2c2 0)"
-                     "(r2d (if (fx= r2c3 0)" "cs-obj jleaf-obj")
+                     "(r2d (if (fx= r2c3 0)" "cs-obj jleaf-obj" "\"--function-sections\"" "-Wl,--gc-sections"
+                     "-ffunction-sections" "-Wl,--build-id=sha1")
                (list "adm_crc32c_simd.c")))
          (alien-run (sh/path-join root "build/alien-run"))
          (lib-dir (sh/path-join root "lib"))

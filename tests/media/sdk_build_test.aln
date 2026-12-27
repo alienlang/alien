@@ -13,6 +13,7 @@
 ;;; Run from the repository root. The last line is SDK_BUILD_TEST_OK.
 
 (import mock_jni :as mj)
+(import linker_args :as la)
 (import sh :as sh)
 (import str :as s)
 
@@ -43,7 +44,8 @@
 
 ;; Environment in which the tree's stand-ins hide the real tools.
 (def- fake-env ((d str) (cc str)) -> (list (pair str str)) !exec
-  (list (cons "PATH" (cat d "/bin:" (or (sh/getenv "PATH") "/usr/bin:/bin"))) (cons "FAKE_CC" cc) (cons "FAKE_INC" d)))
+  (list (cons "PATH" (cat d "/bin:" (or (sh/getenv "PATH") "/usr/bin:/bin"))) (cons "FAKE_CC" cc) (cons "FAKE_INC" d)
+        (cons "FAKE_LOG" (cat d "/tools.log"))))
 
 ;; Makes a tree with the repository layout whose outputs stay private, and returns its path. The compiler refuses a
 ;; symlinked --lib-dir, so lib is copied with its topic folders. bin holds one stand-in per name in tools.
@@ -150,7 +152,7 @@
 ;; Expected result of shipped-ok.
 (def- shipped-want ((kind str)) -> str
   (if (equal kind "android")
-    "libalien_media_jni.so | amm_alien.o amm_core_leaf_s.o amm_leaf_s.h amm_native.h"
+    "libalien_media_jni.so | alien_media_jni.map amm_alien.o amm_core_leaf_s.o amm_leaf_s.h amm_native.h"
     "amm_core.h module.modulemap | amm_alien.o amm_core.o amm_core_combined.o amm_core_leaf_s.o amm_leaf_s.h amm_native.h libAlienMediaCore.a"))
 
 ;; The [SKIP] lines of a child's output, each labeled with the job name.
@@ -273,6 +275,35 @@
           (report (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) (tamper-want)))
                   "web records survive replaced array built-ins" (cat (at r 1) (at r 2))))))))
 
+;; True when the recorded link call carries exactly what the Android library needs. linker_args expands
+;; -Wl lists and -Xlinker pairs first, so a cancellation hiding in either one still shows up.
+(def- media-link-ok ((args (list str))) -> bool
+  (and (la/sections-ok args)
+       (la/link-ok args "ext/media_mobile/android/build/obj/arm64-v8a/alien_media_jni.map"
+                   (list "-shared" "L:--build-id=sha1" "L:--as-needed" "L:--soname" "L:libalien_media_jni.so")
+                   (list "max-page-size=16384" "noexecstack" "relro" "now"))))
+
+;; The Android packager must export only JNI names and give the engine per-function sections. Nothing really
+;; links here, so the map beside the objects proves little on its own: the stand-in compiler records each
+;; argument it was given on its own line and refuses a version script that doesn't exist, and this compares
+;; that call's arguments whole. A typo like --gc-sections-typo, or a later --no-gc-sections, fails. The real
+;; aarch64 engine object the job compiled must also name .text.<fn> sections.
+(def- check-android-exports ((d str)) -> i64 (!io !fs-ro)
+  (let* ((obj (cat d "/ext/media_mobile/android/build/obj/arm64-v8a"))
+         (mp (cat obj "/alien_media_jni.map")) (eng (cat obj "/amm_alien.o"))
+         (log-p (cat d "/tools.log"))
+         (map-t (if (sh/file-p mp) (read-file mp) ""))
+         (eng-t (if (sh/file-p eng) (read-file eng) ""))
+         (log-t (if (sh/file-p log-p) (read-file log-p) ""))
+         (args (la/call-with (la/arg-calls (s/split-lines log-t) nil nil)
+                          "ext/media_mobile/android/build/jniLibs/arm64-v8a/libalien_media_jni.so")))
+    (report (and (equal map-t "{\n  global:\n    Java_dev_alien_media_*;\n  local:\n    *;\n};\n")
+                 (s/contains eng-t ".text.")
+                 (not (null args)) (media-link-ok args)
+                 (la/selfcheck))
+            "android packager links JNI names only, with section collection, and splits the engine"
+            (cat "map=" map-t " log=" log-t " engine bytes=" (str (len eng-t))))))
+
 ;; Both README blocks for every target in the list.
 (def- readme-jobs ((root str) (tmp str) (targets (list str)) (cc str)) -> (list Job) (!fs !fs-ro !exec)
   (if (null targets) nil
@@ -292,7 +323,8 @@
            (d (sh/path-join tmp "android-full")))
       (fx+ (fx+ jobs (fx+ (check-tamper root tmp) (fx+ (check-skips tmp) (check-tool tmp cc))))
            (fx+ (fx+ (check-guide root) (check-be-target root))
-                (fx+ (check-order cc root d "core/amm_core.c") (check-order cc root d "android/jni/amm_jni.c")))))))
+                (fx+ (check-android-exports d)
+                     (fx+ (check-order cc root d "core/amm_core.c") (check-order cc root d "android/jni/amm_jni.c"))))))))
 
 ;; Entry point.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)

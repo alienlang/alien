@@ -8,6 +8,15 @@
 ;;;                      and nativeExtractMeta).
 ;;; Objects and generated C headers go to build/obj, so jniLibs holds only the .so that ships.
 ;;; Links with -Wl,-z,max-page-size=16384. Prints [SKIP] and exits 0 when Android NDK is absent.
+;;; Only the JNI names export. The Alien engine gets per-function sections and the C gets function and data
+;;; sections, so --gc-sections drops what the JNI surface never reaches, backtrace table included. The engine
+;;; stays at -O1. On the decode profile -Os was 30-34% smaller stripped and -O2 was 41-43% larger, measured
+;;; on aarch64 with clang and lld against stub Bionic libraries, with no NDK present. Decoding
+;;; tests/media/fixtures/sof2_prog_dri_33x25.jpg through amm_core.c on an x86-64 Linux host under cachegrind
+;;; took 193M instructions at -O1 and 598M at -Os for 200 decodes. The baseline
+;;; examples/alienpic/assets/photos/europa/photo_0.jpg was much closer, at 184M against 200M for 20 decodes,
+;;; so progressive JPEG is the case that decides it and the size isn't free there. The .so stays unstripped, because Gradle strips
+;;; the copy it packages and extracts native debug symbols from this one, tied together by the build id.
 ;;; Full AAR packaging on an Android SDK host:
 ;;;   1. kotlinc ext/media_mobile/android/kotlin/AlienMedia.kt -d classes.jar
 ;;;   2. Stage AndroidManifest.xml + classes.jar + jni/arm64-v8a/libalien_media_jni.so
@@ -44,8 +53,11 @@
         (sh/rm-rf out-dir)
         (sh/mkdir-p out-dir)
         (sh/mkdir-p obj-dir)
+        (write-file (cat obj-dir "/alien_media_jni.map")
+                    "{\n  global:\n    Java_dev_alien_media_*;\n  local:\n    *;\n};\n")
         (let ((r1 (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--target" "aarch64-linux-android"
-                                     "--android-api" "35" "--out-obj" a-obj "--lib"
+                                     "--android-api" "35" "--out-obj" a-obj "--lib" "-O1"
+                                     "--function-sections" "--hidden"
                                      "--strict-types" "--strict-c-abi" "--lib-prefix" "amm_"
                                      "--emit-header" (cat obj-dir "/amm_native.h")
                                      "--file" entry) "")))
@@ -58,7 +70,13 @@
               (if (not (= (at rs 0) 0))
                 (progn (print "build_aar: alien-s leaf aarch64-linux-android compile failed") 1)
                 (let ((r2 (sh/exec-cmd (list ndk-cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
-                                             "-O2" "-shared" "-fPIC" "-Wl,-z,max-page-size=16384"
+                                             "-O2" "-shared" "-fPIC" "-fvisibility=hidden"
+                                             "-ffunction-sections" "-fdata-sections" "-fno-ident"
+                                             "-mno-outline-atomics" "-Wl,-z,max-page-size=16384"
+                                             "-Wl,-z,noexecstack" "-Wl,-z,relro" "-Wl,-z,now"
+                                             "-Wl,--gc-sections" "-Wl,--as-needed" "-Wl,--build-id=sha1"
+                                             "-Wl,-soname,libalien_media_jni.so"
+                                             (cat "-Wl,--version-script=" obj-dir "/alien_media_jni.map")
                                              (cat "-DAMM_PROFILE=" profile)
                                              "-Iext/media_mobile/core" (cat "-I" obj-dir)
                                              "ext/media_mobile/core/amm_core.c"

@@ -126,7 +126,8 @@
               (link-cmd (append (list ndk-clang "-shared" "-Wl,-soname,libaliendb_mobile.so"
                                       (cat "-Wl,--version-script=" sym-map)
                                       "-Wl,-z,max-page-size=16384" "-Wl,-z,noexecstack"
-                                      "-Wl,-z,relro" "-Wl,-z,now" "-o" tmp-so)
+                                      "-Wl,-z,relro" "-Wl,-z,now" "-Wl,--gc-sections"
+                                      "-Wl,--as-needed" "-Wl,--build-id=sha1" "-o" tmp-so)
                                 (append objs (list "-lm" "-llog"))))
               (rl (run-step "link libaliendb_mobile.so" link-cmd)))
          (if (not (fx= rl 0))
@@ -144,6 +145,11 @@
                  1)))))))))
 
 ;; Compile Alien objects, C core/JNI objects, and link libaliendb_mobile.so with 16 KiB ELF page alignment.
+;; The engine and host codec get per-function sections and the C gets function and data sections, so the
+;; linker's --gc-sections can drop what the JNI surface never reaches, along with the backtrace table that
+;; would otherwise keep every Alien function live. The library stays unstripped here on purpose: Gradle
+;; strips the copy it packages and extracts native debug symbols from this one, which the build id ties
+;; together.
 (def- build-in-workdir ((root str) (wd str) (ndk-clang str) (profile str) (api str)
                         (with-seal bool) (out-so str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((alien-bin (sh/path-join root "build/alien"))
@@ -173,12 +179,13 @@
          (jni-obj (sh/path-join wd "adm_jni.o"))
          (r1 (run-step "compile profile engine"
                (list alien-bin "--target" "aarch64-linux-android" "--android-api" api
-                     "--strict-types" "--strict-c-abi" "-O2" "--lib" "--lib-dir" lib-dir
-                     "--file" entry-aln "--out-obj" eng-obj)))
+                     "--strict-types" "--strict-c-abi" "-O2" "--lib" "--function-sections" "--hidden"
+                     "--lib-dir" lib-dir "--file" entry-aln "--out-obj" eng-obj)))
          (r2 (if (fx= r1 0)
                (run-step "compile host_codec_native"
                  (list alien-bin "--target" "aarch64-linux-android" "--android-api" api
-                       "--strict-types" "--strict-c-abi" "-Os" "--lib" "--lib-prefix" "adm_hc_"
+                       "--strict-types" "--strict-c-abi" "-Os" "--lib" "--function-sections" "--hidden"
+                       "--lib-prefix" "adm_hc_"
                        "--lib-dir" lib-dir "--file" hc-aln "--out-obj" hc-obj))
                r1))
          (r2b (if (fx= r2 0)
@@ -204,12 +211,12 @@
          (r2d (if (fx= r2c3 0)
                 (run-step "compile adm_jni_leaf_s"
                   (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" api
-                        "-O2" "--verify-ir" "--file" jleaf-aln "--out-obj" jleaf-obj))
+                        "-Os" "--verify-ir" "--file" jleaf-aln "--out-obj" jleaf-obj))
                 r2c3))
          (r2e (if (fx= r2d 0)
                 (run-step "compile adm_jni_shell_leaf_s"
                   (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" api
-                        "-O2" "--verify-ir" "--file" shleaf-aln "--out-obj" shleaf-obj))
+                        "-Os" "--verify-ir" "--file" shleaf-aln "--out-obj" shleaf-obj))
                 r2d))
          (r3 (if (and (fx= r2e 0) with-seal)
                (if (not (sh/file-p seal-aln))
@@ -220,7 +227,8 @@
                          "--lib-dir" lib-dir "--file" seal-aln "--out-obj" seal-obj)))
                r2e))
          (base-cf (list ndk-clang "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror"
-                        "-Wpedantic" "-fvisibility=hidden" (cat "-I" core-dir)))
+                        "-Wpedantic" "-fvisibility=hidden" "-ffunction-sections" "-fdata-sections"
+                        "-fno-ident" "-mno-outline-atomics" (cat "-I" core-dir)))
          (cflags (if with-seal (append base-cf (list "-DADM_HAS_SEAL")) base-cf))
          (r4 (if (fx= r3 0)
                (run-step "compile adm_store_posix.c"

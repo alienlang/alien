@@ -254,6 +254,16 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   adapter decodes the exact C signature and then calls the ordinary hosted trampoline, so GC, threads,
   reentrancy and `:on-error` keep their usual behavior; struct returns still require `--freestanding`.
 
+- Android native libraries now export only their JNI names, plus `am_jni_register_aot_vtable` from the APK
+  library the CLI builds itself, so the linker can finally drop what the JNI surface
+  never reaches. The packed touch library also carries its app again, because its CMake never defined the embed
+  flag and section garbage collection had removed the whole object. Against stub Bionic libraries, stripped
+  sizes fell 18.9% for packed touch (206,192 to 167,248 B, counting the app the old build dropped), 13.4% for
+  the release APK library (270,128 to 233,856 B stripped, and nothing stripped it before, so 301,632 B used
+  to ship), 6.0% for db_mobile core (1,660,408 to 1,560,424 B) and 6.0% for media decode (992,872 to
+  932,936 B), while every JNI name and the debug hot-reload surface stayed. A packed app now attaches
+  through `bindEmbeddedAot()`, and a release APK build strips what it ships with `llvm-strip` and publishes
+  `libalien_touch_jni.so.unstripped` beside the APK for crash symbolication.
 - AArch64 `-O2` programs no longer allocate a closure per iteration for a local lambda that never escapes, matching
   x86-64. Bounds checks on a plain vector's window inside a loop now merge again, and 8-lane `f32` copy loops keep their
   paired 128-bit code on Wasm32.
