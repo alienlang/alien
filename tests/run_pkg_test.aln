@@ -177,9 +177,11 @@
 ;;;            bidirectional Go image/gif differential oracle (tests/stdlib/media/gif_oracle_test.aln, [SKIP] without go),
 ;;;            and gif_checked GIF87a/GIF89a + webp_checked RFC 9649 WebP anti-CVE conformance
 ;;;            (-O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, Wasm32 compact).
-;;;   media    mobile media runner (tests/media/run_media_tests.aln): golden vectors against the pinned libpng and libwebp
-;;;            decodes, the PNG and VP8L presubmit fuzz tiers (2,000 seeded structure-aware mutants each, per-process
-;;;            timeout and memory cap), and the wasm32 build check; always the fast tier (--fast).
+;;;   media    mobile media runner (tests/media/run_media_tests.aln), split into the five sections
+;;;            media_suites_a, media_wasm_a, media_suites_b, media_wasm_b and media_sdk, which partition its
+;;;            checks for parallel shards: golden vectors against the pinned libpng and libwebp decodes, the
+;;;            PNG and VP8L presubmit fuzz tiers (2,000 seeded structure-aware mutants each, per-process
+;;;            timeout and memory cap), wasm32 parity, the SDK matrices and freshness; always the fast tier.
 ;;;   sqlite   sqlite pure SQLite 3 database and WAL reader: zero-caps strict compile, the fixture suite
 ;;;            (tests/stdlib/data/sqlite_test.aln, fixtures from tests/data/sqlite via --file-arg) in every mode and AArch64 -O2
 ;;;            under qemu-aarch64, the bit-exact C SQLite oracle (tests/stdlib/data/sqlite_oracle_test.aln: a Python sqlite3
@@ -2902,23 +2904,104 @@
     tally
     (run-audio-rt-list repo-dir alien (cdr names) (run-audio-rt-one repo-dir alien (car names) tally))))
 
-;; Section media: the mobile media runner, which builds and runs every tests/media suite itself, always in the fast tier
-;; (--fast wins over an inherited MEDIA_TIER=full; the full tier runs through `MEDIA_TIER=full make test-media`). It
-;; passes only when the runner exits 0 and its last nonempty stdout line is exactly MEDIA_TESTS_OK (its terminal
-;; success record); anything else, a whole-suite skip included, is a failure.
-(def run-media ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+;; The one ordered media mapping, (section runner --part) in dispatch order. Section rows, valid and
+;; individual selectors, the umbrella expansion and the usage text all build from this list, and
+;; media-mapping-problem verifies it before any dispatch, so deleting an entry or routing two sections to one
+;; part cannot quietly drop work. The order puts the mapping at the old "media" index of
+;; all-individual-sections: five sections in place of one shifts later indices by four, a whole number of
+;; CI shards, so every other section keeps its shard. Suites-a and sdk are the pair that shares a shard;
+;; measured parts run about 360 to 440 CPU-seconds each, with suites-a the lightest.
+(def- media-parts () -> (list (list str))
+  (list (list "media_suites_a" "suites-a") (list "media_wasm_a" "wasm-a") (list "media_suites_b" "suites-b")
+        (list "media_wasm_b" "wasm-b") (list "media_sdk" "sdk")))
+
+;; Column k of the media mapping rows, in order.
+(def- media-column ((rows (list (list str))) (k i64)) -> (list str)
+  (if (null rows) nil (cons (nth k (car rows)) (media-column (cdr rows) k))))
+
+;; True when xs has no duplicate.
+(def- unique-strs? ((xs (list str))) -> bool
+  (cond ((null xs) t) ((member (car xs) (cdr xs)) nil) (t (unique-strs? (cdr xs)))))
+
+;; Section rows of the media mapping: each row answers to "media" and to its own section, and its one spec
+;; step runs exactly the part the mapping names. This is the form `(sec (list "media" NAME) '((rat
+;; run-media-part PART)))` expands to, built from the mapping instead of copied by hand -- the sec macro is
+;; defined further down, so the row is written out here.
+(def- media-section-rows ((rows (list (list str)))) (!io !fs !exec !dyn)
+  (if (null rows)
+    nil
+    (cons (vec (list "media" (nth 0 (car rows))) t (cons (list run-media-part) (list (cons "rat" (list (nth 1 (car rows)))))))
+          (media-section-rows (cdr rows)))))
+
+;; The (section part) rows actually present in a section table, read back from each media row's names and
+;; spec step rather than from the mapping that built them.
+(def- media-rows-in-table (rows acc)
+  (if (null rows)
+    (reverse acc)
+    (let ((r (car rows)))
+      (media-rows-in-table (cdr rows)
+        (if (member "media" (at r 0))
+          (cons (list (nth 1 (at r 0)) (nth 1 (car (cdr (at r 2))))) acc)
+          acc)))))
+
+;; True when xs and ys hold the same strings in the same order.
+(def- strs-equal? ((xs (list str)) (ys (list str))) -> bool
+  (cond ((and (null xs) (null ys)) t)
+        ((or (null xs) (null ys)) nil)
+        ((equal (car xs) (car ys)) (strs-equal? (cdr xs) (cdr ys)))
+        (t nil)))
+
+;; Entries of xs that name a media section, in order (the umbrella itself is not an individual section).
+(def- media-names-in ((xs (list str)) (acc (list str))) -> (list str)
+  (cond ((null xs) (reverse acc))
+        ((member (car xs) (media-column (media-parts) 0)) (media-names-in (cdr xs) (cons (car xs) acc)))
+        (t (media-names-in (cdr xs) acc))))
+
+;; "" when the media mapping is exactly five unique sections routed to five unique parts, and the section
+;; table, the umbrella expansion, the individual selectors and the valid selectors all carry exactly those
+;; five in mapping order. Anything else names the problem, because then `media` or `all` would run some
+;; other set of parts than the five that partition the runner.
+(def- media-mapping-problem () -> str (!io !fs !exec !dyn)
+  (let* ((parts (media-parts)) (secs (media-column parts 0)) (ps (media-column parts 1)))
+    (cond ((not (fx= (length parts) 5)) "the media mapping does not hold exactly five parts")
+          ((not (and (unique-strs? secs) (unique-strs? ps))) "the media mapping repeats a section or routes two sections to one part")
+          ((not (equal (media-rows-in-table (section-table) nil) parts)) "the section table media rows differ from the mapping")
+          ((not (strs-equal? (expand-sections-loop (list "media") (map) nil) secs)) "the media umbrella does not expand to the five sections")
+          ((not (strs-equal? (media-names-in (all-individual-sections) nil) secs)) "all-individual-sections does not carry the five media sections in order")
+          ((not (strs-equal? (media-names-in (valid-sections) nil) secs)) "valid-sections does not carry the five media sections in order")
+          (t ""))))
+
+;; Records step in the serial chain's file under the private step directory the parallel parent
+;; assigned this section, when it assigned one. The parent prints the files that remain after a timeout,
+;; because the captured output of a killed child says nothing about what was running. Returns 0.
+(def- write-media-step ((step str)) -> i64 (!fs !exec)
+  (let ((d (sh/getenv "ALIEN_PKG_STEP_DIR")))
+    (if (and (stringp d) (fx> (len d) 0))
+      (progn (write-file (sh/path-join d "main.step") (cat step "\n")) 0)
+      0)))
+
+;; One media section: one --part of the mobile media runner, which builds and runs its tests/media checks
+;; itself, always in the fast tier (--fast wins over an inherited MEDIA_TIER=full; the full tier runs through
+;; `MEDIA_TIER=full make test-media`, and that target still runs the whole runner in one process). The five
+;; parts partition the runner because the whole media suite is roughly 2,000 CPU-seconds of mostly Alien
+;; compiles: as one section it hit the 1,500 s per-section limit on a hosted 4-CPU machine that it shared
+;; with three other sections, while each part keeps its own section well inside the limit. It passes only
+;; when the runner exits 0 and its last nonempty stdout line is exactly MEDIA_PART_OK <part>; anything else,
+;; a whole-part skip included, is a failure.
+(def run-media-part ((repo-dir str) (alien str) (tmp-dir str) (part str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (let* ((wopt (equal (or (sh/getenv "MEDIA_WASM_OPT") "") "1"))
          (argv (append (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib" "--lib-dir" "tools/scripts" "tests/media/run_media_tests.aln" "--fast")
                        (append (if wopt nil (list "--require-wasm-rt"))
-                               (list (sh/path-join tmp-dir "media") alien))))
+                               (list "--part" part (sh/path-join tmp-dir (cat "media-" part)) alien))))
+         (_ (write-media-step (cat "media " part ": starting the media runner")))
          (res (sh/exec-in-dir repo-dir nil argv ""))
          (out (at res 1))
          (lines (s/split-lines (s/rstrip-nl out)))
          (last (if (null lines) "" (s/trim (nth (fx- (length lines) 1) lines)))))
     (print-skips (skip-lines (cat out (at res 2))))
-    (if (and (fx= (at res 0) 0) (equal last "MEDIA_TESTS_OK"))
-      (progn (print "[PASS] media suite (tests/media/run_media_tests.aln)") (cons (fx+ (car tally) 1) (cdr tally)))
-      (progn (print (cat "[FAIL] media suite (tests/media/run_media_tests.aln): exit " (str (at res 0)) ", last line \"" last "\""))
+    (if (and (fx= (at res 0) 0) (equal last (cat "MEDIA_PART_OK " part)))
+      (progn (print (cat "[PASS] media part " part " (tests/media/run_media_tests.aln)")) (cons (fx+ (car tally) 1) (cdr tally)))
+      (progn (print (cat "[FAIL] media part " part " (tests/media/run_media_tests.aln): exit " (str (at res 0)) ", last line \"" last "\""))
              (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
              (if (fx> (len (at res 2)) 0) (print (s/rstrip-nl (at res 2))) nil)
              (cons (car tally) (fx+ (cdr tally) 1))))))
@@ -5703,7 +5786,8 @@
 
 ;; Section rows, part 12 of 12, in `all` execution order (see section-table).
 (def- section-rows-10 () (!io !fs !exec !dyn)
-  (list
+  (append
+   (list
     ;; Section vision: zero-caps strict compiles of all 5 modules, deterministic conformance & seq==par parity across
     ;; all modes + AArch64 (pinned SHA-256), live NumPy/SciPy differential oracle, and 50,000-trial hostile fuzz gates.
     (sec "vision" '((rat run-pdf-compiles ("vision.vision_core" "vision.vision_conv" "vision.vision_geom" "vision.vision_feat" "vision.vision"))
@@ -5804,7 +5888,9 @@
     (sec "tar_checked" '((rat run-checked-codec "tar_checked" "tests/stdlib/codec/tar_checked_test.aln" "TAR_CHECKED_OK ALL_TESTS_PASSED")))
     (sec "zip_checked" '((rat run-checked-codec "zip_checked" "tests/stdlib/codec/zip_checked_test.aln" "ZIP_CHECKED_OK ALL_TESTS_PASSED")))
     (sec "bmp_checked" '((rat run-checked-codec "bmp_checked" "tests/stdlib/media/bmp_checked_test.aln" "BMP_CHECKED_OK ALL_TESTS_PASSED")))
-    (sec "media" run-media)))
+    )
+   ;; The five media sections, built from (media-parts); see that mapping for their order and sharding.
+   (media-section-rows (media-parts))))
 
 ;; Section rows, part 13 of 13: Wave U1 + U2 + U3 headless OS libraries (lib/os/svc_mods/, net_mods/, ui_mods/, virtio_mods/).
 (def- section-rows-11 () (!io !fs !exec !dyn)
@@ -6091,20 +6177,23 @@
           t1)))))
 ;; Valid CLI section names accepted by run_pkg_test.aln.
 (def valid-sections ()
-  (list
+  (append
+   (list
     "all" "pkg" "fs" "pure" "eccqr" "os" "fastpaths" "lsp" "mcp" "prop" "regex"
     "deflate" "gzip_checked" "zstd" "lz4" "lz4_checked" "bzip2xz" "bzip2_checked" "xz_checked" "crypto" "cryptoproto"
     "wasm" "archive" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown"
     "semver" "http1" "base64" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath"
     "yaml" "uri" "msgpack" "protobuf" "dns" "graphql" "asn1" "quic" "sketch" "mime"
     "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw" "dw_hot" "dw_suite" "dw_core" "dw_regress" "dw_lake" "dw_gpu" "dw_codec" "png" "png_checked" "jpeg"
-    "image" "gif" "gif_checked" "webp" "webp_checked" "media" "sqlite" "git" "flatbuffers" "arrow"
+    "image" "gif" "gif_checked" "webp" "webp_checked" "media")
+   (append (media-sections)
+           (list "sqlite" "git" "flatbuffers" "arrow"
     "pdf" "fft" "linalg" "autodiff" "ann" "stats" "trees" "binfmt" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "automata" "raft" "ropecrdt" "tls13" "http2"
     "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "mysql_checked" "jpeg_checked" "peg"
     "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog" "vector" "textidx"
     "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "ttf_checked"
-    "snappy_checked" "sqlite_checked" "stack_depth" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa"))
+    "snappy_checked" "sqlite_checked" "stack_depth" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa"))))
 
 ;; True iff every section argument in xs is a recognized section name (O(S + A)).
 (def all-valid-sections-p (xs) (!io !fs !exec !dyn)
@@ -6141,9 +6230,15 @@
 (def- dw-sections () -> (list str)
   (list "dw_hot" "dw_suite" "dw_core" "dw_regress" "dw_lake" "dw_gpu" "dw_codec"))
 
+;; Ordered media section selectors, read from the one mapping: the umbrella expansion, the valid selectors
+;; and the individual selectors all share this list.
+(def- media-sections () -> (list str)
+  (media-column (media-parts) 0))
+
 ;; Deduplicated ordered list of every individual library suite section for parallel `all` dispatch.
 (def- all-individual-sections () -> (list str)
-  (list
+  (append
+   (list
     "eccqr" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "mcp" "prop" "regex" "deflate"
     "crypto" "wasm" "archive" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime"
     "markdown" "semver" "http1" "base64" "csv" "template" "glob" "cbor" "xml" "cidr"
@@ -6152,12 +6247,14 @@
     "dw_hot" "dw_suite" "dw_core" "dw_regress" "dw_lake" "dw_gpu" "dw_codec"
     "png" "jpeg" "image" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft"
     "linalg" "autodiff" "ann" "stats" "textidx" "trees" "binfmt" "stack_depth" "bpe" "audio"
-    "tsdb" "search" "xlsx" "raster" "x509" "gif" "media" "automata" "raft" "cryptoproto"
+    "tsdb" "search" "xlsx" "raster" "x509" "gif")
+   (append (media-sections)
+           (list "automata" "raft" "cryptoproto"
     "ropecrdt" "tls13" "http2" "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked"
     "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog"
-    "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa"))
+    "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa"))))
 
-;; Expand umbrella aliases ("all", "dw") into individual section names, deduplicating in deterministic order.
+;; Expand umbrella aliases ("all", "dw", "media") into individual section names, deduplicating in deterministic order.
 (def- expand-sections-loop ((xs (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
   (if (null xs)
     (reverse acc)
@@ -6167,6 +6264,8 @@
          (expand-sections-loop (append (all-individual-sections) (cdr xs)) seen acc))
         ((equal x "dw")
          (expand-sections-loop (append (dw-sections) (cdr xs)) seen acc))
+        ((equal x "media")
+         (expand-sections-loop (append (media-sections) (cdr xs)) seen acc))
         ((has seen x) (expand-sections-loop (cdr xs) seen acc))
         (t (expand-sections-loop (cdr xs) (put seen x t) (cons x acc)))))))
 
@@ -6221,8 +6320,65 @@
           (parse-summary-counts (cdr lines) (cons p (if (null fv) 1 fv))))
         (parse-summary-counts (cdr lines) res)))))
 
+;; The per-section limit in seconds: 1,500, or PKG_TEST_SECTION_TIMEOUT when a test sets a short limit to
+;; exercise the timeout path itself; the override can only shorten the limit. An invalid value also gets
+;; 1,500, never no limit.
+(def- section-timeout-s () -> i64 !exec
+  (let ((v (parse-small-uint (or (sh/getenv "PKG_TEST_SECTION_TIMEOUT") "") 1 1500)))
+    (if (null v) 1500 v)))
+
+;; Lines of s, dropping empty ones.
+(def- nonempty-lines ((ls (list str)) (acc (list str))) -> (list str)
+  (cond ((null ls) (reverse acc))
+        ((fx> (len (s/trim (car ls))) 0) (nonempty-lines (cdr ls) (cons (car ls) acc)))
+        (t (nonempty-lines (cdr ls) acc))))
+
+;; The last recorded steps under dir, one line per .step file in name order. A worker removes its file when
+;; its step ends normally, so a file here is a step that did not report its end. Most of them were running at
+;; the limit, but a worker that was killed on its own leaves its file too.
+(def- last-steps ((dir str)) -> (list str) (!fs-ro !exec !try)
+  (let* ((r (sh/exec-cmd (list "ls" "-1" dir) ""))
+         (names (nonempty-lines (s/split-lines (at r 1)) nil)))
+    (last-steps-in dir names nil)))
+
+;; Steps named by the .step files ns under dir, in name order.
+(def- last-steps-in ((dir str) (ns (list str)) (acc (list str))) -> (list str) (!fs-ro !try)
+  (cond ((null ns) (reverse acc))
+        ((s/ends-with (car ns) ".step")
+         (let ((step (s/trim (sh/read-file-or (sh/path-join dir (car ns)) ""))))
+           (last-steps-in dir (cdr ns) (if (fx> (len step) 0) (cons step acc) acc))))
+        (t (last-steps-in dir (cdr ns) acc))))
+
+;; Prints one line per last recorded step.
+(def- print-last-steps ((xs (list str))) -> i64 !io
+  (if (null xs)
+    0
+    (progn (print (cat "  last recorded step without an end: " (car xs))) (print-last-steps (cdr xs)))))
+
+;; Runs one media section under its limit, then snapshots the last recorded steps the moment the section
+;; returns -- at the kill, not at report time. Children that outlive the kill keep writing their own files, and
+;; other sections may run for minutes before this one is reported, so reading the directory later would
+;; name steps that started after the section died. The snapshot goes to snapshot, outside the directory
+;; orphans can still write. Stdout, stderr and the exit code pass through unchanged.
+(def- watch-section ((args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (if (fx< (length args) 4)
+    (progn (print-err "usage: tests/run_pkg_test.aln --watch-section STEP_DIR SNAPSHOT SECONDS COMMAND ...") 2)
+    (let* ((dir (nth 0 args))
+           (made (sh/mkdir-p dir))
+           (res (sh/exec-timeout (nth 2 args) nil
+                                  (if made (cdr (cddr args)) (cons "env" (cons "-u" (cons "ALIEN_PKG_STEP_DIR" (cdr (cddr args)))))) ""))
+           (steps (if made (last-steps dir) nil))
+           (_ (if made (write-file (nth 1 args) (if (null steps) "" (cat (string-join steps "\n") "\n"))) nil)))
+      (if (fx> (len (at res 1)) 0) (print (s/rstrip-nl (at res 1))) nil)
+      (if (fx> (len (at res 2)) 0) (print-err (s/rstrip-nl (at res 2))) nil)
+      (at res 0))))
+
 ;; Build parallel worker jobs invoking this binary with --inner-chunk when a section lives in a single chunk (O(1) worker setup).
-(def- build-par-jobs ((self-bin str) (env (list (pair str str))) (cwd str)
+;; When step-dir is a private directory, a media section -- the sections that capture a long child's
+;; output -- runs under --watch-section with its own step directory, and the watcher enforces tsecs while
+;; the outer limit only backstops it. Without a private directory there's no step reporting at all, since
+;; a shared or current directory could hand the parent a stale file from another run.
+(def- build-par-jobs ((self-bin str) (env (list (pair str str))) (cwd str) (step-dir str) (tsecs i64)
                       (secs (list str)) cmap
                       (acc (list (tuple (tuple str str) (list str) (? (list (pair str str))) str i64))))
     -> (list (tuple (tuple str str) (list str) (? (list (pair str str))) str i64))
@@ -6230,11 +6386,18 @@
     (reverse acc)
     (let* ((sec (car secs))
            (cid (if (has cmap sec) (get cmap sec) 0))
-           (cmd (if (fx> cid 0)
-                  (list self-bin "--inner-chunk" (str cid) sec)
-                  (list self-bin "--inner" sec))))
-      (build-par-jobs self-bin env cwd (cdr secs) cmap
-                      (cons (vec (vec sec "") cmd env cwd 1500) acc)))))
+           (inner (if (fx> cid 0)
+                    (list self-bin "--inner-chunk" (str cid) sec)
+                    (list self-bin "--inner" sec)))
+           (watch (and (fx> (len step-dir) 0) (if (member sec (media-sections)) t nil)))
+           (cmd (if watch
+                  (append (list self-bin "--watch-section" (sh/path-join step-dir sec)
+                                (sh/path-join step-dir (cat sec ".steps")) (str tsecs))
+                          inner)
+                  inner))
+           (job-env (append env (list (cons "ALIEN_PKG_STEP_DIR" (if watch (sh/path-join step-dir sec) nil))))))
+      (build-par-jobs self-bin env cwd step-dir tsecs (cdr secs) cmap
+                      (cons (vec (vec sec "") cmd job-env cwd (if watch (fx+ tsecs 30) tsecs)) acc)))))
 
 ;; Collect and print distinct [SKIP] lines from a child's output, updating the seen-skip map and count.
 (def- collect-child-skips ((lines (list str)) (seen (map str bool)) (nskip i64)) -> (pair (map str bool) i64) !io
@@ -6248,9 +6411,9 @@
         (collect-child-skips (cdr lines) seen nskip)))))
 
 ;; Aggregate results from parallel section workers in deterministic order, preserving all [SKIP] lines and failing any 0-pass suite.
-(def- report-par-results ((results (list (tuple (tuple str str) i64 str str i64)))
+(def- report-par-results ((results (list (tuple (tuple str str) i64 str str i64))) (step-dir str)
                           (pass i64) (fail i64) (bad-secs i64) (seen (map str bool)) (skips i64))
-    -> (tuple i64 i64 i64 i64) !io
+    -> (tuple i64 i64 i64 i64) (!io !fs-ro !try)
   (if (null results)
     (vec pass fail bad-secs skips)
     (let* ((r (car results))
@@ -6267,24 +6430,30 @@
       (if ok
         (let* ((_p (print (cat "[PASS] suite " sec ": " (str sp) " passed (" (str ms) " ms)")))
                (sk (collect-child-skips out-lines seen skips)))
-          (report-par-results (cdr results) (fx+ pass sp) fail bad-secs (car sk) (cdr sk)))
+          (report-par-results (cdr results) step-dir (fx+ pass sp) fail bad-secs (car sk) (cdr sk)))
         (progn
           (print (cat "[FAIL] suite " sec " (rc=" (str rc) ", pass=" (str sp) ", fail=" (str sf) ", " (str ms) " ms)"))
+          (let ((steps (if (fx> (len step-dir) 0)
+                         (nonempty-lines (s/split-lines (sh/read-file-or (sh/path-join step-dir (cat sec ".steps")) "")) nil)
+                         nil)))
+            (print-last-steps steps))
           (print (s/rstrip-nl (cat out "\n" err)))
-          (report-par-results (cdr results) (fx+ pass (if (fx> sp 0) sp 0))
+          (report-par-results (cdr results) step-dir (fx+ pass (if (fx> sp 0) sp 0))
                               (fx+ fail (if (fx> sf 0) sf 1)) (fx+ bad-secs 1) seen skips))))))
 
 ;; Run multiple sections concurrently via sh/run-parallel and report aggregated pass/fail/skip summary.
-(def- run-parallel-sections ((sections (list str)) (jobs i64) (fast bool) cmap) -> i64 (!io !fs-ro !exec !actors !try)
+(def- run-parallel-sections ((sections (list str)) (jobs i64) (fast bool) cmap) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((start (sys-time-ns))
          (expanded (expand-sections-loop sections (map) nil))
          (env (list (cons "ALIEN_PKG_FAST" (if fast "1" "0"))))
          (cwd (or (sh/cwd) "."))
-         (job-list (build-par-jobs (car (sys-argv)) env cwd expanded cmap nil))
+         (step-dir (or (sh/mktemp-dir "pkg_steps") ""))
+         (job-list (build-par-jobs (car (sys-argv)) env cwd step-dir (section-timeout-s) expanded cmap nil))
          (_ (print (cat "=== Running " (str (len expanded)) " library suites in parallel (jobs="
                         (str jobs) (if fast ", --fast: -O2 + GC64K" ", --full") ") ===")))
          (results (sh/run-parallel jobs job-list))
-         (agg (report-par-results results 0 0 0 (map) 0))
+         (agg (report-par-results results step-dir 0 0 0 (map) 0))
+         (_ (if (fx> (len step-dir) 0) (sh/rm-rf step-dir) nil))
          (skips (at agg 3))
          (ms (fx/ (fx- (sys-time-ns) start) 1000000)))
     (print (cat "=== Parallel Summary: " (str (at agg 0)) " passed, " (str (at agg 1))
@@ -6345,6 +6514,8 @@
 (def xa-cli-main () (!io !fs !fs-ro !exec !actors !try !dyn)
   (let ((argv (cdr (sys-argv))))
     (cond
+      ((and (pairp argv) (equal (car argv) "--watch-section"))
+       (watch-section (cdr argv)))
       ((and (pairp argv) (equal (car argv) "--inner"))
        (run-inner (cdr argv) 0))
       ((and (pairp argv) (equal (car argv) "--inner-chunk"))
@@ -6370,8 +6541,11 @@
                   (valid-raw (valid-sections-in-idx-p secs-raw idx t))
                   (secs (if (and valid-raw (fx> sn 1))
                           (shard-sections-loop (expand-sections-loop secs-raw (map) nil) 0 sk sn nil)
-                          secs-raw)))
+                          secs-raw))
+                  (media-bad (media-mapping-problem)))
              (cond
+               ((fx> (len media-bad) 0)
+                (progn (print-err (cat "[FAIL] media section mapping: " media-bad)) 1))
                ((not valid-raw) (run-inner secs-raw 0))
                ((null secs)
                 (progn (print-err (cat "Error: shard " (str sk) "/" (str sn) " selected 0 sections")) 2))
@@ -6394,7 +6568,7 @@
     (cond
       ((not (valid-sections-in-idx-p sections idx (fx= cid 0)))
        (progn
-         (print-err "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|cryptoproto|wasm|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|base64|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|stack_depth|os_svc|os_ui|diag_json|proc_group|image_qa] ...")
+         (print-err (cat "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|cryptoproto|wasm|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|base64|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|" (string-join (media-sections) "|") "|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|stack_depth|os_svc|os_ui|diag_json|proc_group|image_qa] ..."))
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/tooling/pkg_test.aln"))))
        (progn
