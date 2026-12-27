@@ -18,7 +18,7 @@
   (aux_seq u32)
   (str c-ptr))
 
-;; Share one byte loop for IDs (0), routes (1) and NUL detection (2); mode values are pinned in C.
+;; Share one byte loop for IDs (0), routes (1) and finding a byte (2, as its index plus one); mode values are pinned in C.
 (def am_codec_s_scan ((s (slice u8)) (limit i64) (mode i64)) -> i64
   (if (or (slice-null? s) (u> mode 2)) (return 0))
   (let ((i i64 0) (prev i64 0) (c i64 0))
@@ -35,7 +35,7 @@
       (set! prev c)
       (set! c (at s i))
       (if (= mode 2)
-        (if (= c 0) (return 1))
+        (if (= c limit) (return (+ i 1)))
         (if (not (or (u<= (- c 97) 25) (u<= (- c 48) 9) (= c 95) (= c 45)
                      (if (= mode 0) (= c 46)
                        (or (u<= (- c 65) 25) (and (= c 47) (!= prev 47)))))) (return 0)))

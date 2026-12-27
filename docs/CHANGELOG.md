@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- AlienTouch codecs share their packet headers, header admission, and State decode setup, and the Typed Alien-S
+  byte scan now finds the native effect body too. Patch reservation stayed in C, where a 64-bit end sum keeps a
+  corrupt writer length from wrapping the capacity check. `am_codec.c` loses 7 lines and 38 bytes. Against base
+  `1974e4ea`, raw Wasm changes by -46/-145/-12 bytes (release/dev/AOT core, Clang 21.1.0)
+  and -46/-151/-2 bytes (Clang 23.1.3).
 - The CoreAudio duplex callback delegates admission, capture gaps, chunk limits and completion accounting to
   verified Typed Alien-S leaves. The native suite checks 3,072 cases and eight planted faults.
   Compared with the previous C implementation, the callback took about 4-5% longer in unpinned 16- and
