@@ -526,7 +526,7 @@
                               nil))
                  (router (rsh/make-router coord main-pid reload-timeout-ms predict-timeout-ms rv-pid rcfg dim
                                           admin-enabled admin-token bundle-root))
-                 (srv (http/http1-start port router
+                 (srv (http/http1-start port (rsh/serverouter-handler router)
                         (map ':read-timeout-ms 15000 ':write-timeout-ms 15000 ':max-body-bytes 4194304))))
             (if (null srv)
               (progn
