@@ -43,10 +43,18 @@
 (def- tdp ((uri str) (line i64) (ch i64)) -> str
   (cat "{\"textDocument\":{\"uri\":" (lsp/json-quote uri) "},\"position\":{\"line\":" (str line) ",\"character\":" (str ch) "}}"))
 
-;; didOpen notification.
-(def- open-doc ((uri str) (text str)) -> str
+;; didOpen notification with languageId lang.
+(def- open-as ((uri str) (lang str) (text str)) -> str
   (note "textDocument/didOpen"
-    (cat "{\"textDocument\":{\"uri\":" (lsp/json-quote uri) ",\"languageId\":\"alien\",\"version\":1,\"text\":" (lsp/json-quote text) "}}")))
+    (cat "{\"textDocument\":{\"uri\":" (lsp/json-quote uri) ",\"languageId\":" (lsp/json-quote lang) ",\"version\":1,\"text\":" (lsp/json-quote text) "}}")))
+
+;; didOpen notification of an Alien document.
+(def- open-doc ((uri str) (text str)) -> str
+  (open-as uri "alien" text))
+
+;; Formatting request for uri.
+(def- fmt-req ((id i64) (uri str)) -> str
+  (req id "textDocument/formatting" (cat "{\"textDocument\":{\"uri\":" (lsp/json-quote uri) "},\"options\":{\"tabSize\":2,\"insertSpaces\":true}}")))
 
 ;; Message bodies of the server's framed stdout, decoded with the same framer (proves our framing round-trips).
 (def- bodies ((out str)) -> (list str)
@@ -128,28 +136,71 @@
       (check "recovers after a malformed header" (has-text (answer bs 10) "\"name\":\"option-map\"") (cut (answer bs 10)))
       (check "shutdown" (has-text (answer bs 11) "\"result\":null") (cut (answer bs 11))))))
 
+;; (uri languageId) pairs that name an Alien-H document: by the path of the URI, or by the languageId alone.
+(def- alien-h-docs () -> (list (list str))
+  '(("file:///tmp/exp_lsp/example.alh" "alien") ("file:///tmp/exp_lsp/a%20b%2EALH" "alien") ("file:///tmp/exp_lsp/.alh" "alien")
+    ("file:///tmp/exp_lsp/example.alh?version=1" "alien") ("file:///tmp/exp_lsp/example.alh#L1" "alien")
+    ("git:/tmp/exp_lsp/example.alh?%7B%22ref%22%3A%22HEAD%22%7D" "alien") ("untitled:example%2Ealh" "alien")
+    ("untitled:Untitled-1" "alien-h") ("untitled:Untitled-2" "Alien_H") ("untitled:Untitled-3" "ALH")))
+
+;; (uri languageId) pairs that must still be formatted. The first reuses the name of an earlier Alien-H buffer, and an
+;; encoded `?` belongs to the file name.
+(def- alien-docs () -> (list (list str))
+  '(("untitled:Untitled-1" "alien") ("file:///tmp/exp_lsp/plain.aln" "alien") ("file:///tmp/exp_lsp/leaf.als" "alien")
+    ("file:///tmp/exp_lsp/plain.aln?from=example.alh" "alien") ("file:///tmp/exp_lsp/leaf.als#example.alh" "alien")
+    ("file:///tmp/exp_lsp/example.alh%3Fcopy.aln" "alien")))
+
+;; Opens each document with text and asks to format it, with request ids from id up.
+(def- fmt-session ((docs (list (list str))) (text str) (id i64) (acc str)) -> str
+  (if (null docs)
+    acc
+    (let ((uri (nth 0 (car docs))))
+      (fmt-session (cdr docs) text (+ id 1) (cat acc (open-as uri (nth 1 (car docs)) text) (fmt-req id uri))))))
+
+;; Checks that the answer to each document's request, with ids from id up, holds want.
+(def- fmt-answers ((docs (list (list str))) (want str) (id i64) (bs (list str))) -> bool
+  (or (null docs)
+      (and (check (cat "formatting " (nth 0 (car docs)) " as " (nth 1 (car docs))) (has-text (answer bs id) want) (cut (answer bs id)))
+           (fmt-answers (cdr docs) want (+ id 1) bs))))
+
 ;; alien-fmt reads S-expressions, so on Alien-H it would reindent string contents (here the two spaces after the
-;; newline, which are data). Formatting a .alh document is refused, also when the extension is percent-encoded or upper
-;; case, and the same session still formats a .aln document.
+;; newline, which are data). Formatting an Alien-H document is refused, and the same session still formats the others.
 (def- alien-h-session ((bin str)) -> bool !exec
-  (let* ((src "pub fn main() -> str { let x = 1; \"a\n  b;c\" }\n")
-         (fmt-req (lambda ((id i64) (uri str)) -> str
-                    (req id "textDocument/formatting" (cat "{\"textDocument\":{\"uri\":" (lsp/json-quote uri) "},\"options\":{\"tabSize\":2,\"insertSpaces\":true}}"))))
-         (u1 "file:///tmp/exp_lsp/example.alh")
-         (u2 "file:///tmp/exp_lsp/a%20b%2EALH")
-         (u3 "file:///tmp/exp_lsp/plain.aln")
-         (res (sys-exec (list "/usr/bin/timeout" "-k" "5" "120" bin "--stdio")
+  (let* ((res (sys-exec (list "/usr/bin/timeout" "-k" "5" "120" bin "--stdio")
                 (cat (req 1 "initialize" "{\"capabilities\":{}}") (note "initialized" "{}")
-                     (open-doc u1 src) (funcall fmt-req 2 u1) (open-doc u2 src) (funcall fmt-req 3 u2)
-                     (open-doc u3 "(def f (x)\n     x)\n") (funcall fmt-req 4 u3)
+                     (fmt-session (alien-h-docs) "pub fn main() -> str { let x = 1; \"a\n  b;c\" }\n" 100 "")
+                     (fmt-session (alien-docs) "(def f (x)\n     x)\n" 200 "")
                      (req 5 "shutdown" "null") (note "exit" "{}"))))
          (bs (bodies (nth 1 res))))
     (and
       (check "Alien-H session exit status" (= (nth 0 res) 0) (cat "rc=" (str (nth 0 res)) " stderr=" (cut (nth 2 res))))
-      (check "formatting refuses Alien-H" (has-text (answer bs 2) "\"error\":{\"code\":-32803,") (cut (answer bs 2)))
-      (check "formatting refuses Alien-H with an encoded upper-case extension" (has-text (answer bs 3) "\"error\":{\"code\":-32803,")
-             (cut (answer bs 3)))
-      (check "formatting still edits .aln" (has-text (answer bs 4) "\"newText\":\"(def f (x)\\n  x)\\n\"") (cut (answer bs 4))))))
+      (fmt-answers (alien-h-docs) "\"error\":{\"code\":-32803,\"message\":\"alien-fmt does not format Alien-H" 100 bs)
+      (fmt-answers (alien-docs) "\"newText\":\"(def f (x)\\n  x)\\n\"" 200 bs))))
+
+;; Reads output lines of the process h until one holds needle; false at end of output.
+(def- read-until ((h any) (needle str)) -> bool !exec
+  (let ((line (proc-read-line h)))
+    (cond ((not (stringp line)) nil) ((has-text line needle) t) (t (read-until h needle)))))
+
+;; A refused Alien-H request makes no scratch directory: the session directory, the only entry of a private TMPDIR, is
+;; not modified after a marker file made once the compiler check of the opened document has ended. A line of output ends
+;; in the header of the next message, so each wait also needs the answer after the awaited one.
+(def- alien-h-scratch-session ((bin str) (tmp str)) -> bool (!io !fs !exec !try)
+  (let* ((uri "file:///tmp/exp_lsp/example.alh")
+         (dir (cat tmp "/scratch"))
+         (_d (sh-run "mkdir \"$1\"" (list dir)))
+         (h (proc-spawn (list "/usr/bin/env" (cat "TMPDIR=" dir) "/usr/bin/timeout" "-k" "2" "120" bin "--stdio")))
+         (_w1 (proc-write h (cat (req 1 "initialize" "{\"capabilities\":{}}") (open-doc uri "pub fn main() -> i64 { 1 }\n")
+                                 (req 2 "workspace/symbol" "{\"query\":\"x\"}") (req 3 "workspace/symbol" "{\"query\":\"x\"}"))))
+         (ready (read-until h "\"id\":2,"))
+         (_m (sh-run "touch \"$1.marker\" && sleep 0.1" (list dir)))
+         (_w2 (proc-write h (cat (fmt-req 4 uri) (req 5 "shutdown" "null"))))
+         (refused (read-until h "\"id\":4,\"error\":{\"code\":-32803,"))
+         (same (sh-run "test -d \"$1\"/alien-lsp* && ! test \"$1\"/alien-lsp* -nt \"$1.marker\"" (list dir)))
+         (_w3 (proc-write h (note "exit" "{}")))
+         (rc (proc-wait h)))
+    (and (check "Alien-H scratch session" (and ready refused (= rc 0)) (cat "rc=" (str rc)))
+         (check "refused Alien-H makes no scratch directory" (= same 0) (cat "rc=" (str same))))))
 
 ;; Runs sh with a script and positional arguments, returning its exit code.
 (def- sh-run ((script str) (args (list str))) -> i64 !exec
@@ -476,7 +527,7 @@
               (tmp (sh/mktemp-dir "exp_lsp_e2e")))
          (check "build server" (and (= (nth 0 bo) 0) (> (len bin) 0)) (cut (nth 2 bo)))
          (check "temporary directory" (stringp tmp) "mktemp failed")
-         (let ((ok (and (live-session bin repo tmp) (alien-h-session bin) (interactive bin) (review-session bin tmp) (bigline-session bin) (smuggle-session bin tmp) (rev4-session bin tmp) (sol2-r65-session bin tmp)
+         (let ((ok (and (live-session bin repo tmp) (alien-h-session bin) (alien-h-scratch-session bin tmp) (interactive bin) (review-session bin tmp) (bigline-session bin) (smuggle-session bin tmp) (rev4-session bin tmp) (sol2-r65-session bin tmp)
                         (med2-session bin repo tmp) (refs-linear-session bin) (cli-modes repo tmp))))
            (sh/rm-rf tmp)
            (if ok "ALL_TESTS_PASSED" (error "exp_lsp_e2e: FAILED (see the failed checks above)"))))))))

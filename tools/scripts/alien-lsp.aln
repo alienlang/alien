@@ -22,13 +22,14 @@
 (import path :as path)
 (import result :as r)
 (import sh :as sh)
+(import str :as s)
 
 ;; Tools and process facts the shell needs: alien CLI, alien-fmt, head and dd paths ("" when missing), own pid, repo.
 (struct Env (alien str) (fmt str) (head str) (dd str) (pid str) (repo str))
 
 ;; Loop state: server, private temporary directory ("" when unavailable), exit code (-1 while running) and the
-;; sequence number naming the next per-call scratch directory.
-(struct Run (srv lsp/Server) (tmp str) (code i64) (seq i64))
+;; sequence number naming the next per-call scratch directory, and the URIs last opened with an Alien-H languageId.
+(struct Run (srv lsp/Server) (tmp str) (code i64) (seq i64) (alh (map str bool)))
 
 ;; The module search of one client message, with the directories it was opened for.
 (struct Memo (dir str) (lib str) (srch mp/Search))
@@ -188,11 +189,11 @@
 
 ;; Run with the scratch sequence advanced.
 (def- next-seq ((run Run)) -> Run
-  (make-run (run-srv run) (run-tmp run) (run-code run) (+ (run-seq run) 1)))
+  (make-run (run-srv run) (run-tmp run) (run-code run) (+ (run-seq run) 1) (run-alh run)))
 
 ;; Run with a new server state.
 (def- with-srv ((run Run) (srv lsp/Server)) -> Run
-  (make-run srv (run-tmp run) (run-code run) (run-seq run)))
+  (make-run srv (run-tmp run) (run-code run) (run-seq run) (run-alh run)))
 
 ;; True when the base name of p is a nonempty stem followed by the four-byte extension ext (so `d/.als` has none).
 (def- ext-p ((p str) (ext str)) -> bool
@@ -331,27 +332,57 @@
         (send-all (lsp/out-msgs o))
         (with-srv (next-seq run) (lsp/out-srv o))))))
 
-;; True when uri names an Alien-H document (.alh in any case, after percent-decoding).
-(def- alien-h-p ((uri str)) -> bool
-  (ext-p (string-downcase (match (lsp/uri-to-path uri) ((r/Ok p) p) (_ uri))) ".alh"))
+;; Part of text before the first byte c, or all of it.
+(def- before ((text str) (c i64)) -> str
+  (let ((i (bytes-find-byte text 0 c))) (if (< i 0) text (sub text 0 i))))
+
+;; True when the path of uri ends in .alh in any case. A raw `?` or `#` ends the path; an encoded one is part of a name.
+(def- alh-uri-p ((uri str)) -> bool
+  (let ((p (before (before uri 63) 35)))
+    (s/ends-with (string-downcase (match (lsp/pct-decode p) ((r/Ok d) d) (_ p))) ".alh")))
+
+;; Updates m, the URIs opened as Alien-H, from the didOpen notifications of a decoded message or batch.
+(def- note-langs ((m (map str bool)) (msgs (list lsp/Json))) -> (map str bool)
+  (if (null msgs)
+    m
+    (let* ((td (lsp/jmember (lsp/jmember (car msgs) "params") "textDocument"))
+           (uri (lsp/jget-str td "uri" ""))
+           (lang (string-downcase (lsp/jget-str td "languageId" ""))))
+      (note-langs
+        (cond
+          ((not (equal (lsp/jget-str (car msgs) "method" "") "textDocument/didOpen")) m)
+          ((or (equal lang "alien-h") (equal lang "alien_h") (equal lang "alh")) (put m uri t))
+          (t (del m uri)))
+        (cdr msgs)))))
+
+;; Run with the languageId of the documents body opens; the server core drops it. Only didOpen carries that key (quotes
+;; inside document text are escaped), so no other message is decoded twice.
+(def- with-langs ((run Run) (body str)) -> Run
+  (if (not (contains body "\"languageId\""))
+    run
+    (match (lsp/json-parse body)
+      ((r/Ok j)
+       (make-run (run-srv run) (run-tmp run) (run-code run) (run-seq run)
+                 (note-langs (run-alh run) (match j ((lsp/JArr xs) xs) (_ (list j))))))
+      (_ run))))
 
 ;; Answers a deferred formatting request by running alien-fmt on a copy in a fresh scratch directory. Alien-H is
 ;; refused before that: alien-fmt reads S-expressions and would reindent the contents of multi-line strings.
 (def- run-format ((env Env) (run Run) (id lsp/Json) (uri str) (ver i64) (text str)) -> Run (!io !fs !exec !try)
-  (let* ((dir (call-dir run))
-         (file (if (> (len dir) 0) (sh/path-join dir "format.aln") ""))
-         (alh (alien-h-p uri))
-         (ok (and (not alh) (> (len (env-fmt env)) 0) (> (len file) 0) (sh/write-atomic file text 384)))
-         (res (if ok (sh/exec-timeout 60 nil (lsp/fmt-argv (env-fmt env) file) "") nil))
-         (_d (drop-dir dir)))
-    (cond
-      (alh (progn (emit (lsp/error-response id -32803 "alien-fmt does not format Alien-H (.alh)")) (next-seq run)))
-      ((= (len (env-fmt env)) 0) (progn (emit (lsp/error-response id -32803 "alien-fmt not found")) (next-seq run)))
-      ((null res) (progn (emit (lsp/error-response id -32803 "cannot write a temporary copy for alien-fmt")) (next-seq run)))
-      (t
-       (let ((o (lsp/server-format-done (run-srv run) id uri ver (at res 0) (at res 1) (at res 2))))
-         (send-all (lsp/out-msgs o))
-         (with-srv (next-seq run) (lsp/out-srv o)))))))
+  (if (or (alh-uri-p uri) (has (run-alh run) uri))
+    (progn (emit (lsp/error-response id -32803 "alien-fmt does not format Alien-H (.alh)")) run)
+    (let* ((dir (call-dir run))
+           (file (if (> (len dir) 0) (sh/path-join dir "format.aln") ""))
+           (ok (and (> (len (env-fmt env)) 0) (> (len file) 0) (sh/write-atomic file text 384)))
+           (res (if ok (sh/exec-timeout 60 nil (lsp/fmt-argv (env-fmt env) file) "") nil))
+           (_d (drop-dir dir)))
+      (cond
+        ((= (len (env-fmt env)) 0) (progn (emit (lsp/error-response id -32803 "alien-fmt not found")) (next-seq run)))
+        ((null res) (progn (emit (lsp/error-response id -32803 "cannot write a temporary copy for alien-fmt")) (next-seq run)))
+        (t
+         (let ((o (lsp/server-format-done (run-srv run) id uri ver (at res 0) (at res 1) (at res 2))))
+           (send-all (lsp/out-msgs o))
+           (with-srv (next-seq run) (lsp/out-srv o))))))))
 
 ;; Largest module or documentation file the server reads (16 MiB).
 (def- max-file-bytes () -> i64 16777216)
@@ -396,7 +427,7 @@
                          ((lsp/CLoad m _ dir) (run-load run m dir memo))
                          ((lsp/CCheck uri ver p text) (cons (run-check env run uri ver p text) memo))
                          ((lsp/CFmt id uri ver text) (cons (run-format env run id uri ver text) memo))
-                         ((lsp/CExit code) (cons (make-run (run-srv run) (run-tmp run) code (run-seq run)) memo)))))))
+                         ((lsp/CExit code) (cons (make-run (run-srv run) (run-tmp run) code (run-seq run) (run-alh run)) memo)))))))
     (if (eq (at res 0) 'ok)
       (at res 1)
       (progn
@@ -489,7 +520,7 @@
                      ((eq (at ai 0) 'ok) (at ai 1))
                      (t (progn (warn (cat "initialization follow-up failed: " (fail-text ai))) srv2)))))
         (send-all (filter-out-msgs (lsp/out-msgs o) (lsp/out-cmds o) nil))
-        (run-cmds env (with-srv run srv3) (lsp/out-cmds o) nil)))))
+        (run-cmds env (with-srv (with-langs run body) srv3) (lsp/out-cmds o) nil)))))
 
 ;; Status when input ends without an exit notification.
 (def- eof-code () -> i64 1)
@@ -503,14 +534,14 @@
     ((lsp/FBad m fr2)
      (if (emit (lsp/error-response (lsp/JNull) -32700 (cat "Parse error: " m)))
        (serve-loop env run fr2 mode)
-       (make-run (run-srv run) (run-tmp run) (eof-code) (run-seq run))))
+       (make-run (run-srv run) (run-tmp run) (eof-code) (run-seq run) (run-alh run))))
     ((lsp/FNeed fr2)
      (let ((more (cond
                    ((equal mode "chunk") (read-chunk env (lsp/framer-wanted fr2)))
                    ((equal mode "line") (let ((l (read-line))) (if (null l) nil (cat l "\n"))))
                    (t nil))))
        (if (null more)
-         (make-run (run-srv run) (run-tmp run) (eof-code) (run-seq run))
+         (make-run (run-srv run) (run-tmp run) (eof-code) (run-seq run) (run-alh run))
          (serve-loop env run (lsp/framer-feed fr2 more) mode))))))
 
 ;; Removes the session's temporary directory.
@@ -525,7 +556,7 @@
          (proc-ok (and (> (len (env-pid env)) 0) (not (null (stat-safe (cat "/proc/" (env-pid env) "/fd/0"))))))
          (chunk-ok (and (or (equal kind "pipe") (equal kind "tty")) (> (len (env-head env)) 0) (> (len (env-dd env)) 0) proc-ok))
          (tmp (make-tmp))
-         (run0 (make-run (lsp/server-new) tmp -1 0))
+         (run0 (make-run (lsp/server-new) tmp -1 0 (map)))
          (_w (cond
                ((equal kind "socket")
                 (warn "stdin is a socket: line reads need a newline after each body; launch through `sh -c 'cat | exec \"$0\"' <binary>`"))
@@ -539,7 +570,7 @@
                            (let ((ftxt (read-regular-capped "/proc/self/fd/0" (* 2 (lsp/max-body-bytes)))))
                              (if (stringp ftxt)
                                (serve-loop env run0 (lsp/framer-feed (lsp/framer-new) ftxt) "done")
-                               (progn (warn "stdin file exceeds 64 MiB limit or cannot be read") (make-run (run-srv run0) (run-tmp run0) 1 0)))))
+                               (progn (warn "stdin file exceeds 64 MiB limit or cannot be read") (make-run (run-srv run0) (run-tmp run0) 1 0 (map))))))
                           (t (serve-loop env run0 (lsp/framer-new) "line"))))))
          (_c (cleanup tmp)))
     (if (eq (at res 0) 'ok)
