@@ -74,8 +74,9 @@
   (def format-rev-list-all ((oids (list str))) -> str
     (fmt-rev-all-loop oids (strbuf-new 8192)))
 
-  ;; Priority queue entry ordered by descending committer timestamp, breaking ties FIFO by ctr.
-  (struct PQItem (ts i64) (ctr i64) (meta obj/GitCommitMeta))
+  ;; Queued commit, ordered by descending committer timestamp ts, breaking ties FIFO by push number ctr; id finds the
+  ;; flag word of a merge-base search (0 in other walks).
+  (struct PQItem (ts i64) (ctr i64) (id i64) (oid str) (parents (list str)))
 
   ;; Pure functional leftist heap guaranteeing strict O(log N) worst-case merge/push/pop depth and time.
   (data PQHeap (PQEmpty) (PQNode (rank i64) (item PQItem) (left PQHeap) (right PQHeap)))
@@ -116,31 +117,74 @@
   (def- pq-push ((h PQHeap) (it PQItem)) -> PQHeap
     (pq-merge h (PQNode 1 it (PQEmpty) (PQEmpty))))
 
+  ;; Build the queue entry of commit cm with push number ctr and flag word id.
+  (def- pq-item ((ctr i64) (id i64) (cm obj/GitCommitMeta)) -> PQItem
+    (make-pqitem (obj/gitcommitmeta-committer-time cm) ctr id (obj/gitcommitmeta-oid cm)
+                 (obj/gitcommitmeta-parents cm)))
+
+  ;; Copy it with push number ctr and flag word index id.
+  (def- pq-renum ((it PQItem) (ctr i64) (id i64)) -> PQItem
+    (make-pqitem (pqitem-ts it) ctr id (pqitem-oid it) (pqitem-parents it)))
+
+  ;; Unpack the id, OID and parents of it.
+  (def- pq-parts ((it PQItem)) -> (values i64 str (list str))
+    (values (pqitem-id it) (pqitem-oid it) (pqitem-parents it)))
+
+  ;; Copy slots [i..n) of src into dst.
+  (def- (slots-copy a) ((src (&vec a)) (i i64) (n i64) (dst (!vec a))) -> (!vec a)
+    (if (fx>= i n) dst (slots-copy src (fx+ i 1) n (vec-set dst i (vec-ref src i)))))
+
+  ;; Return v able to hold need slots, at most the vector size cap. Growing at least doubles it, up to that cap, and
+  ;; fills with zero.
+  (def- (slots-reserve a) ((v (!vec a)) (need i64) (zero a)) -> (!vec a)
+    (let* ((n (vec-len v))
+           (m (fx+ need n)))
+      (if (fx<= need n) v (slots-copy v 0 n (vec-make (if (fx> m 33554432) 33554432 m) zero)))))
+
+  ;; Push OIDs onto a depth-first stack, leaving the last one on top.
+  (def- push-oids ((oids (list str)) (stack (list str))) -> (list str)
+    (if (null oids) stack (push-oids (cdr oids) (cons (car oids) stack))))
+
   ;; ---------------------------------------------------------------------------
   ;; Generic Tag Peeling Helpers
   ;; ---------------------------------------------------------------------------
 
+  ;; Unpack the kind and payload of o.
+  (def- obj-parts ((o obj/GitObject)) -> (values obj/GitObjType str)
+    (values (obj/gitobject-kind o) (obj/gitobject-data o)))
+
+  ;; Return the OID tag tg points at.
+  (def- tag-target ((tg obj/GitTagData)) -> str (obj/gittagdata-target-oid tg))
+
+  ;; Unpack the OID and parents of cm.
+  (def- cm-parts ((cm obj/GitCommitMeta)) -> (values str (list str))
+    (values (obj/gitcommitmeta-oid cm) (obj/gitcommitmeta-parents cm)))
+
   ;; Peel annotated tags up to hops times until reaching a commit object, returning (commit-meta . state).
+  ;; Negative hops load a commit parent, which must be a commit itself.
   (def- (peel-commit-loop s !e)
     ((st s) (oid str) (hops i64) (loader (fn (s str) (res/Result (pair obj/GitObject s) str) !e)))
     -> (res/Result (pair obj/GitCommitMeta s) str) !e
-    (if (fx<= hops 0)
+    (if (fx= hops 0)
       (res/Err "git: tag peel depth exceeded")
       (match (funcall loader st oid)
         ((res/Err m) (res/Err m))
         ((res/Ok pr)
-         (let ((o (car pr))
-               (st1 (cdr pr)))
-           (match (obj/gitobject-kind o)
+         (bind ((kind obj/GitObjType) (data str)) (obj-parts (car pr))
+           (match kind
              ((obj/GitCommit)
-              (match (obj/parse-commit-meta oid (obj/gitobject-data o))
+              (match (obj/parse-commit-meta oid data)
                 ((res/Err m) (res/Err m))
-                ((res/Ok cm) (res/Ok (cons cm st1)))))
-             ((obj/GitTag)
-              (match (obj/parse-tag oid (obj/gitobject-data o))
-                ((res/Err m) (res/Err m))
-                ((res/Ok tg) (peel-commit-loop st1 (obj/gittagdata-target-oid tg) (fx- hops 1) loader))))
-             (_ (res/Err "git: expected commit object"))))))))
+                ((res/Ok cm) (res/Ok (cons cm (cdr pr))))))
+             (_
+              (if (fx< hops 0)
+                (res/Err "git: commit parent is not a commit")
+                (match kind
+                  ((obj/GitTag)
+                   (match (obj/parse-tag oid data)
+                     ((res/Err m) (res/Err m))
+                     ((res/Ok tg) (peel-commit-loop (cdr pr) (tag-target tg) (fx- hops 1) loader))))
+                  (_ (res/Err "git: expected commit object")))))))))))
 
   ;; Peel oid (following annotated tags) to its underlying GitCommitMeta.
   (def (peel-to-commit-with s !e)
@@ -168,7 +212,7 @@
              ((obj/GitTag)
               (match (obj/parse-tag oid (obj/gitobject-data o))
                 ((res/Err m) (res/Err m))
-                ((res/Ok tg) (peel-tree-loop st1 (obj/gittagdata-target-oid tg) (fx- hops 1) loader))))
+                ((res/Ok tg) (peel-tree-loop st1 (tag-target tg) (fx- hops 1) loader))))
              (_ (res/Err "git: expected tree-ish object"))))))))
 
   ;; Peel oid (commit, annotated tag, or tree) to its underlying tree GitObject.
@@ -178,232 +222,63 @@
     (peel-tree-loop st oid 16 loader))
 
   ;; ---------------------------------------------------------------------------
-  ;; Committer-Date Revwalk (Bit-Exact with `git rev-list`)
+  ;; Committer-Date Revwalk (Bit-Exact with `git rev-list`) and Ancestor Query
   ;; ---------------------------------------------------------------------------
 
-  ;; Load a parent commit OID and enqueue it into heap if not already seen.
-  (def- (enqueue-parents s !e)
-    ((st s) (parents (list str)) (seen (map str bool)) (heap PQHeap) (ctr i64)
-     (loader (fn (s str) (res/Result (pair obj/GitObject s) str) !e)))
-    -> (res/Result (tuple s (map str bool) PQHeap i64) str) !e
+  ;; Pop commits in reverse committer-date order (FIFO ties) after queueing the unseen parents of the last one.
+  ;; With target nil, list every OID; otherwise stop at target and return just it, or nil when it is unreachable.
+  (def- (date-loop s !e)
+    ((st s) (parents (list str)) (heap PQHeap) (seen (!map str bool)) (ctr i64) (cnt i64) (max-c i64)
+     (target (? str)) (acc (list str)) (loader (fn (s str) (res/Result (pair obj/GitObject s) str) !e)))
+    -> (res/Result (pair (list str) s) str) !e
     (if (null parents)
-      (res/Ok (vec st seen heap ctr))
+      (match heap
+        ((PQEmpty) (res/Ok (cons (reverse acc) st)))
+        ((PQNode _ top l r)
+         (bind ((_id i64) (oid str) (ps (list str))) (pq-parts top)
+           (cond
+             ((and (stringp target) (equal oid target)) (res/Ok (cons (list oid) st)))
+             ((fx>= cnt max-c)
+              (res/Err (if (null target)
+                         "git: revwalk exceeds max-revwalk-commits"
+                         "git: ancestor check exceeds max-revwalk-commits")))
+             (t
+              (date-loop st ps (pq-merge l r) seen ctr (fx+ cnt 1) max-c target (if (null target) (cons oid acc) nil)
+                         loader))))))
       (let ((poid (car parents)))
         (if (has seen poid)
-          (enqueue-parents st (cdr parents) seen heap ctr loader)
-          (match (funcall loader st poid)
+          (date-loop st (cdr parents) heap seen ctr cnt max-c target acc loader)
+          (match (peel-commit-loop st poid -1 loader)
             ((res/Err m) (res/Err m))
             ((res/Ok pr)
-             (let ((o (car pr))
-                   (st1 (cdr pr)))
-               (match (obj/gitobject-kind o)
-                 ((obj/GitCommit)
-                  (match (obj/parse-commit-meta poid (obj/gitobject-data o))
-                    ((res/Err m) (res/Err m))
-                    ((res/Ok cm)
-                     (let ((it (make-pqitem (obj/gitcommitmeta-committer-time cm) ctr cm)))
-                       (enqueue-parents st1 (cdr parents) (put seen poid t) (pq-push heap it) (fx+ ctr 1) loader)))))
-                 (_ (res/Err "git: commit parent is not a commit"))))))))))
+             (date-loop (cdr pr) (cdr parents) (pq-push heap (pq-item ctr 0 (car pr))) (put seen poid t)
+                        (fx+ ctr 1) cnt max-c target acc loader)))))))
 
-  ;; Seed initial tips for revwalk-date-with, peeling annotated tags and preserving tip order.
+  ;; Queue each distinct tip commit in order (peeling annotated tags, loading a repeated commit tip once), then walk.
   (def- (seed-revwalk s !e)
-    ((st s) (tips (list str)) (seen (map str bool)) (heap PQHeap) (ctr i64)
+    ((st s) (tips (list str)) (heap PQHeap) (seen (!map str bool)) (ctr i64) (max-c i64)
      (loader (fn (s str) (res/Result (pair obj/GitObject s) str) !e)))
-    -> (res/Result (tuple s (map str bool) PQHeap i64) str) !e
-    (if (null tips)
-      (res/Ok (vec st seen heap ctr))
-      (match (peel-to-commit-with st (car tips) loader)
-        ((res/Err m) (res/Err m))
-        ((res/Ok pr)
-         (let* ((cm (car pr))
-                (st1 (cdr pr))
-                (oid (obj/gitcommitmeta-oid cm)))
-           (if (has seen oid)
-             (seed-revwalk st1 (cdr tips) seen heap ctr loader)
-             (let ((it (make-pqitem (obj/gitcommitmeta-committer-time cm) ctr cm)))
-               (seed-revwalk st1 (cdr tips) (put seen oid t) (pq-push heap it) (fx+ ctr 1) loader))))))))
-
-  ;; Pop commits from heap in reverse committer-date order (FIFO ties) up to max-commits.
-  (def- (revwalk-date-loop s !e)
-    ((st s) (heap PQHeap) (seen (map str bool)) (ctr i64) (cnt i64) (max-c i64)
-     (acc (list str)) (loader (fn (s str) (res/Result (pair obj/GitObject s) str) !e)))
     -> (res/Result (pair (list str) s) str) !e
-    (match heap
-      ((PQEmpty) (res/Ok (cons (reverse acc) st)))
-      ((PQNode _ top l r)
-       (if (fx>= cnt max-c)
-         (res/Err "git: revwalk exceeds max-revwalk-commits")
-         (let* ((cm (pqitem-meta top))
-                (oid (obj/gitcommitmeta-oid cm))
-                (h1 (pq-merge l r)))
-           (match (enqueue-parents st (obj/gitcommitmeta-parents cm) seen h1 ctr loader)
-             ((res/Err m) (res/Err m))
-             ((res/Ok r4)
-              (revwalk-date-loop (at r4 0) (at r4 2) (at r4 1) (at r4 3)
-                                 (fx+ cnt 1) max-c (cons oid acc) loader))))))))
+    (cond
+      ((null tips) (date-loop st nil heap seen ctr 0 max-c nil nil loader))
+      ((has seen (car tips)) (seed-revwalk st (cdr tips) heap seen ctr max-c loader))
+      (t
+       (match (peel-commit-loop st (car tips) 16 loader)
+         ((res/Err m) (res/Err m))
+         ((res/Ok pr)
+          (let* ((cm (car pr))
+                 (oid (obj/gitcommitmeta-oid cm)))
+            (if (has seen oid)
+              (seed-revwalk (cdr pr) (cdr tips) heap seen ctr max-c loader)
+              (seed-revwalk (cdr pr) (cdr tips) (pq-push heap (pq-item ctr 0 cm)) (put seen oid t) (fx+ ctr 1)
+                            max-c loader))))))))
 
   ;; Walk commits reachable from tips in reverse committer-date order matching `git rev-list`.
   (def (revwalk-date-with s !e)
     ((st s) (tips (list str)) (lim obj/GitLimits)
      (loader (fn (s str) (res/Result (pair obj/GitObject s) str) !e)))
     -> (res/Result (pair (list str) s) str) !e
-    (let ((max-c (obj/gitlimits-max-revwalk-commits (obj/clamp-limits lim))))
-      (match (seed-revwalk st tips (map) (PQEmpty) 0 loader)
-        ((res/Err m) (res/Err m))
-        ((res/Ok r4)
-         (revwalk-date-loop (at r4 0) (at r4 2) (at r4 1) (at r4 3) 0 max-c nil loader)))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Topological Revwalk (Kahn's Algorithm with Committer-Date Priority)
-  ;; ---------------------------------------------------------------------------
-
-  ;; Increment in-degree counts for each parent OID in parents.
-  (def- inc-indegrees ((parents (list str)) (indeg (map str i64))) -> (map str i64)
-    (if (null parents)
-      indeg
-      (let ((p (car parents)))
-        (inc-indegrees (cdr parents) (put indeg p (fx+ (get-or indeg p 0) 1))))))
-
-  ;; Push unvisited parent OIDs onto the DFS stack while computing child in-degrees.
-  (def- topo-queue-parents ((parents (list str)) (visited (map str obj/GitCommitMeta)) (stack (list str))) -> (list str)
-    (if (null parents)
-      stack
-      (let ((p (car parents)))
-        (if (has visited p)
-          (topo-queue-parents (cdr parents) visited stack)
-          (topo-queue-parents (cdr parents) visited (cons p stack))))))
-
-  ;; Collect reachable GitCommitMeta records and child in-degrees bounded by max-c.
-  (def- (topo-collect s !e) ((st s) (stack (list str)) (metas (map str obj/GitCommitMeta)) (indeg (map str i64))
-                             (cnt i64) (max-c i64) (loader (fn (s str) (res/Result (pair obj/GitObject s) str) !e))) -> (res/Result (tuple s (map str obj/GitCommitMeta) (map str i64) i64) str) !e
-    (if (null stack)
-      (res/Ok (vec st metas indeg cnt))
-      (let ((oid (car stack))
-            (rest (cdr stack)))
-        (cond
-          ((has metas oid)
-           (topo-collect st rest metas indeg cnt max-c loader))
-          ((fx>= cnt max-c)
-           (res/Err "git: revwalk exceeds max-revwalk-commits"))
-          (t
-           (match (funcall loader st oid)
-             ((res/Err m) (res/Err m))
-             ((res/Ok pr)
-              (let ((o (car pr))
-                    (st1 (cdr pr)))
-                (match (obj/gitobject-kind o)
-                  ((obj/GitCommit)
-                   (match (obj/parse-commit-meta oid (obj/gitobject-data o))
-                     ((res/Err m) (res/Err m))
-                     ((res/Ok cm)
-                      (let* ((ps (obj/gitcommitmeta-parents cm))
-                             (m1 (put metas oid cm))
-                             (ind1 (inc-indegrees ps (if (has indeg oid) indeg (put indeg oid 0))))
-                             (stk1 (topo-queue-parents ps m1 rest)))
-                        (topo-collect st1 stk1 m1 ind1 (fx+ cnt 1) max-c loader)))))
-                  (_ (res/Err "git: commit parent is not a commit")))))))))))
-
-  ;; Seed the topological ready heap with all reachable commits having in-degree 0.
-  (def- topo-seed-ready ((keys (list str)) (metas (map str obj/GitCommitMeta)) (indeg (map str i64))
-                         (heap PQHeap) (ctr i64)) -> (pair PQHeap i64)
-    (if (null keys)
-      (cons heap ctr)
-      (let ((k (car keys)))
-        (if (fx= (get-or indeg k 0) 0)
-          (let ((cm (get metas k)))
-            (if (null cm)
-              (topo-seed-ready (cdr keys) metas indeg heap ctr)
-              (topo-seed-ready (cdr keys) metas indeg
-                               (pq-push heap (make-pqitem (obj/gitcommitmeta-committer-time cm) ctr cm))
-                               (fx+ ctr 1))))
-          (topo-seed-ready (cdr keys) metas indeg heap ctr)))))
-
-  ;; Decrement in-degrees for parents of an emitted commit and push newly ready parents.
-  (def- topo-release-parents ((parents (list str)) (metas (map str obj/GitCommitMeta))
-                              (indeg (map str i64)) (heap PQHeap) (ctr i64))
-    -> (tuple (map str i64) PQHeap i64)
-    (if (null parents)
-      (vec indeg heap ctr)
-      (let* ((p (car parents))
-             (nd (fx- (get-or indeg p 1) 1))
-             (ind1 (put indeg p nd)))
-        (if (fx= nd 0)
-          (let ((cm (get metas p)))
-            (if (null cm)
-              (topo-release-parents (cdr parents) metas ind1 heap ctr)
-              (topo-release-parents (cdr parents) metas ind1
-                                    (pq-push heap (make-pqitem (obj/gitcommitmeta-committer-time cm) ctr cm))
-                                    (fx+ ctr 1))))
-          (topo-release-parents (cdr parents) metas ind1 heap ctr)))))
-
-  ;; Emit commits in topological order (every child before all parents) and reject commit cycles.
-  (def- topo-emit ((heap PQHeap) (metas (map str obj/GitCommitMeta)) (indeg (map str i64))
-                   (ctr i64) (emitted i64) (total i64) (acc (list str))) -> (res/Result (list str) str)
-    (match heap
-      ((PQEmpty)
-       (if (fx= emitted total)
-         (res/Ok (reverse acc))
-         (res/Err "git: cycle detected in commit graph")))
-      ((PQNode _ top l r)
-       (let* ((cm (pqitem-meta top))
-              (oid (obj/gitcommitmeta-oid cm))
-              (h1 (pq-merge l r))
-              (rel (topo-release-parents (obj/gitcommitmeta-parents cm) metas indeg h1 ctr)))
-         (topo-emit (at rel 1) metas (at rel 0) (at rel 2) (fx+ emitted 1) total (cons oid acc))))))
-
-  ;; Peel all initial tips to commit OIDs for topological revwalk.
-  (def- (peel-tips s !e)
-    ((st s) (tips (list str)) (acc (list str))
-     (loader (fn (s str) (res/Result (pair obj/GitObject s) str) !e)))
-    -> (res/Result (pair (list str) s) str) !e
-    (if (null tips)
-      (res/Ok (cons (reverse acc) st))
-      (match (peel-to-commit-with st (car tips) loader)
-        ((res/Err m) (res/Err m))
-        ((res/Ok pr) (peel-tips (cdr pr) (cdr tips) (cons (obj/gitcommitmeta-oid (car pr)) acc) loader)))))
-
-  ;; Walk reachable commits in topological order (children before parents, breaking ties by committer date).
-  (def (revwalk-topo-with s !e)
-    ((st s) (tips (list str)) (lim obj/GitLimits)
-     (loader (fn (s str) (res/Result (pair obj/GitObject s) str) !e)))
-    -> (res/Result (pair (list str) s) str) !e
-    (let ((max-c (obj/gitlimits-max-revwalk-commits (obj/clamp-limits lim))))
-      (match (peel-tips st tips nil loader)
-        ((res/Err m) (res/Err m))
-        ((res/Ok tp)
-         (match (topo-collect (cdr tp) (car tp) (map) (map) 0 max-c loader)
-           ((res/Err m) (res/Err m))
-           ((res/Ok r4)
-            (let* ((st1 (at r4 0))
-                   (metas (at r4 1))
-                   (indeg (at r4 2))
-                   (total (at r4 3))
-                   (seeded (topo-seed-ready (map-keys metas) metas indeg (PQEmpty) 0)))
-              (match (topo-emit (car seeded) metas indeg (cdr seeded) 0 total nil)
-                ((res/Err m) (res/Err m))
-                ((res/Ok oids) (res/Ok (cons oids st1)))))))))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Ancestor and Merge-Base Queries (Git Paint Algorithm)
-  ;; ---------------------------------------------------------------------------
-
-  ;; Search from desc-oid for anc-oid using bounded reverse-chronological walk.
-  (def- (ancestor-loop s !e)
-    ((st s) (target str) (heap PQHeap) (seen (map str bool)) (ctr i64) (cnt i64) (max-c i64)
-     (loader (fn (s str) (res/Result (pair obj/GitObject s) str) !e)))
-    -> (res/Result (pair bool s) str) !e
-    (match heap
-      ((PQEmpty) (res/Ok (cons nil st)))
-      ((PQNode _ top l r)
-       (let ((cm (pqitem-meta top)))
-         (cond
-           ((equal (obj/gitcommitmeta-oid cm) target) (res/Ok (cons t st)))
-           ((fx>= cnt max-c) (res/Err "git: ancestor check exceeds max-revwalk-commits"))
-           (t
-            (match (enqueue-parents st (obj/gitcommitmeta-parents cm) seen (pq-merge l r) ctr loader)
-              ((res/Err m) (res/Err m))
-              ((res/Ok r4)
-               (ancestor-loop (at r4 0) target (at r4 2) (at r4 1) (at r4 3) (fx+ cnt 1) max-c loader)))))))))
+    (seed-revwalk st tips (PQEmpty) (map) 0 (obj/gitlimits-max-revwalk-commits (obj/clamp-limits lim)) loader))
 
   ;; Return true iff anc-oid is an ancestor of (or equal to) desc-oid in the commit graph.
   (def (is-ancestor-with s !e)
@@ -416,180 +291,243 @@
        (match (peel-to-commit-with (cdr pa) desc-oid loader)
          ((res/Err m) (res/Err m))
          ((res/Ok pd)
-          (let ((a-id (obj/gitcommitmeta-oid (car pa)))
-                (d-cm (car pd))
-                (st2 (cdr pd))
-                (max-c (obj/gitlimits-max-revwalk-commits (obj/clamp-limits lim))))
-            (if (equal a-id (obj/gitcommitmeta-oid d-cm))
-              (res/Ok (cons t st2))
-              (let ((h0 (pq-push (PQEmpty) (make-pqitem (obj/gitcommitmeta-committer-time d-cm) 0 d-cm))))
-                (ancestor-loop st2 a-id h0 (put (map) (obj/gitcommitmeta-oid d-cm) t) 1 0 max-c loader)))))))))
+          (bind ((anc str) (_ps (list str))) (cm-parts (car pa))
+            (bind ((desc str) (_qs (list str))) (cm-parts (car pd))
+              (if (equal anc desc)
+                (res/Ok (cons t (cdr pd)))
+                (match (date-loop (cdr pd) nil (pq-push (PQEmpty) (pq-item 0 0 (car pd))) (put (map) desc t) 1 0
+                                  (obj/gitlimits-max-revwalk-commits (obj/clamp-limits lim)) anc nil loader)
+                  ((res/Err m) (res/Err m))
+                  ((res/Ok pr) (res/Ok (cons (pairp (car pr)) (cdr pr)))))))))))))
 
-  ;; Propagate paint flag bits to each parent commit of a popped commit during merge-base search.
-  (def- (mb-paint-parents s !e)
-    ((st s) (parents (list str)) (add-flags i64) (flags (map str i64)) (open-set (map str bool))
-     (metas (map str obj/GitCommitMeta)) (heap PQHeap) (ctr i64)
-     (loader (fn (s str) (res/Result (pair obj/GitObject s) str) !e)))
-    -> (res/Result (tuple s (map str i64) (map str bool) (map str obj/GitCommitMeta) PQHeap i64) str) !e
-    (if (null parents)
-      (res/Ok (vec st flags open-set metas heap ctr))
-      (let* ((poid (car parents))
-             (old-f (get-or flags poid 0))
-             (new-f (fxor old-f add-flags)))
-        (if (fx= old-f new-f)
-          (mb-paint-parents st (cdr parents) add-flags flags open-set metas heap ctr loader)
-          (let* ((f1 (put flags poid new-f))
-                 (open1 (if (not (fx= (fxand new-f 4) 0)) (del open-set poid) (put open-set poid t)))
-                 (cached-cm (get metas poid)))
-            (if (not (null cached-cm))
-              (let ((it (make-pqitem (obj/gitcommitmeta-committer-time cached-cm) ctr cached-cm)))
-                (mb-paint-parents st (cdr parents) add-flags f1 open1 metas (pq-push heap it) (fx+ ctr 1) loader))
-              (match (funcall loader st poid)
-                ((res/Err m) (res/Err m))
-                ((res/Ok pr)
-                 (let ((o (car pr))
-                       (st1 (cdr pr)))
-                   (match (obj/gitobject-kind o)
-                     ((obj/GitCommit)
-                      (match (obj/parse-commit-meta poid (obj/gitobject-data o))
-                        ((res/Err m) (res/Err m))
-                        ((res/Ok cm)
-                         (let ((it (make-pqitem (obj/gitcommitmeta-committer-time cm) ctr cm)))
-                           (mb-paint-parents st1 (cdr parents) add-flags f1 open1 (put metas poid cm)
-                                             (pq-push heap it) (fx+ ctr 1) loader)))))
-                     (_ (res/Err "git: commit parent is not a commit"))))))))))))
+  ;; ---------------------------------------------------------------------------
+  ;; Topological Revwalk (Kahn's Algorithm with Committer-Date Priority)
+  ;; ---------------------------------------------------------------------------
 
-  ;; Filter candidate merge-bases to exclude any commit later marked STALE (strict ancestor of another base).
-  (def- mb-filter-cands ((cands (list str)) (flags (map str i64)) (seen (map str bool))
-                         (acc (list str))) -> (list str)
-    (if (null cands)
-      (reverse acc)
-      (let ((c (car cands)))
-        (if (or (has seen c) (not (fx= (fxand (get-or flags c 0) 4) 0)))
-          (mb-filter-cands (cdr cands) flags seen acc)
-          (mb-filter-cands (cdr cands) flags (put seen c t) (cons c acc))))))
-
-  ;; Execute the Git paint-and-prune merge-base loop until no non-stale frontier commits remain,
-  ;; returning (candidates, cached-metas, state) for the remove-redundant pass.
-  (def- (mb-loop s !e)
-    ((st s) (heap PQHeap) (flags (map str i64)) (open-set (map str bool))
-     (metas (map str obj/GitCommitMeta)) (cands (list str)) (ctr i64) (steps i64) (max-steps i64)
-     (loader (fn (s str) (res/Result (pair obj/GitObject s) str) !e)))
-    -> (res/Result (tuple (list str) (map str obj/GitCommitMeta) s) str) !e
-    (if (fx= (len open-set) 0)
-      (res/Ok (vec (mb-filter-cands (reverse cands) flags (map) nil) metas st))
-      (match heap
-        ((PQEmpty) (res/Ok (vec (mb-filter-cands (reverse cands) flags (map) nil) metas st)))
-        ((PQNode _ top l r)
-         (if (fx>= steps max-steps)
-           (res/Err "git: merge-base exceeds max-revwalk-commits")
-           (let* ((cm (pqitem-meta top))
-                  (oid (obj/gitcommitmeta-oid cm))
-                  (m (get-or flags oid 0))
-                  (open1 (del open-set oid))
-                  (is-base (and (fx= (fxand m 3) 3) (fx= (fxand m 4) 0)))
-                  (prop (if is-base (fxor m 4) m))
-                  (cands1 (if is-base (cons oid cands) cands)))
-             (match (mb-paint-parents st (obj/gitcommitmeta-parents cm) prop flags open1 metas (pq-merge l r) ctr loader)
-               ((res/Err err) (res/Err err))
-               ((res/Ok r6)
-                (mb-loop (at r6 0) (at r6 4) (at r6 1) (at r6 2) (at r6 3)
-                         cands1 (at r6 5) (fx+ steps 1) max-steps loader)))))))))
-
-  ;; Push parent OIDs onto DFS stack for ancestor reachability marking, skipping already visited commits.
-  (def- mb-push-unseen ((ps (list str)) (visited (map str bool)) (stack (list str))) -> (list str)
-    (if (null ps)
-      stack
-      (let ((p (car ps)))
-        (if (has visited p)
-          (mb-push-unseen (cdr ps) visited stack)
-          (mb-push-unseen (cdr ps) visited (cons p stack))))))
-
-  ;; Collect the union of parents of all candidate merge-bases as the initial frontier for remove_redundant.
-  (def- (mb-seed-cand-parents s !e)
-    ((st s) (cands (list str)) (metas (map str obj/GitCommitMeta)) (stack (list str))
-     (loader (fn (s str) (res/Result (pair obj/GitObject s) str) !e)))
-    -> (res/Result (tuple s (map str obj/GitCommitMeta) (list str)) str) !e
-    (if (null cands)
-      (res/Ok (vec st metas stack))
-      (let* ((cid (car cands))
-             (cached (get metas cid)))
-        (if (not (null cached))
-          (mb-seed-cand-parents st (cdr cands) metas (append (obj/gitcommitmeta-parents cached) stack) loader)
-          (match (peel-to-commit-with st cid loader)
-            ((res/Err m) (res/Err m))
-            ((res/Ok pr)
-             (let ((cm (car pr)))
-               (mb-seed-cand-parents (cdr pr) (cdr cands) (put metas cid cm)
-                                     (append (obj/gitcommitmeta-parents cm) stack) loader))))))))
-
-  ;; Mark all commits strictly reachable from the candidate parents (used to eliminate clock-skewed redundant bases).
-  (def- (mb-mark-ancestors s !e)
-    ((st s) (stack (list str)) (metas (map str obj/GitCommitMeta)) (visited (map str bool))
-     (steps i64) (max-steps i64) (loader (fn (s str) (res/Result (pair obj/GitObject s) str) !e)))
-    -> (res/Result (pair (map str bool) s) str) !e
-    (if (null stack)
-      (res/Ok (cons visited st))
-      (let ((oid (car stack))
-            (rest (cdr stack)))
-        (cond
-          ((has visited oid) (mb-mark-ancestors st rest metas visited steps max-steps loader))
-          ((fx>= steps max-steps) (res/Err "git: merge-base exceeds max-revwalk-commits"))
-          (t
-           (let ((vis1 (put visited oid t))
-                 (cached (get metas oid)))
-             (if (not (null cached))
-               (mb-mark-ancestors st (mb-push-unseen (obj/gitcommitmeta-parents cached) vis1 rest)
-                                  metas vis1 (fx+ steps 1) max-steps loader)
-               (match (funcall loader st oid)
-                 ((res/Err m) (res/Err m))
-                 ((res/Ok pr)
-                  (let ((o (car pr))
-                        (st1 (cdr pr)))
-                    (match (obj/gitobject-kind o)
-                      ((obj/GitCommit)
-                       (match (obj/parse-commit-meta oid (obj/gitobject-data o))
-                         ((res/Err m) (res/Err m))
-                         ((res/Ok cm)
-                          (mb-mark-ancestors st1 (mb-push-unseen (obj/gitcommitmeta-parents cm) vis1 rest)
-                                             (put metas oid cm) vis1 (fx+ steps 1) max-steps loader))))
-                      (_ (res/Err "git: commit parent is not a commit")))))))))))))
-
-  ;; Keep only candidates not marked as strict ancestors of another candidate, preserving candidate order.
-  (def- mb-drop-marked ((cands (list str)) (marked (map str bool)) (acc (list str))) -> (list str)
-    (cond
-      ((null cands) (reverse acc))
-      ((has marked (car cands)) (mb-drop-marked (cdr cands) marked acc))
-      (t (mb-drop-marked (cdr cands) marked (cons (car cands) acc)))))
-
-  ;; Implement git's remove_redundant step: drop any candidate merge-base reachable from another candidate's parents.
-  (def- (mb-remove-redundant s !e)
-    ((st s) (cands (list str)) (metas (map str obj/GitCommitMeta)) (max-steps i64)
+  ;; Load every reachable commit depth first, then emit. recs numbers commits in load order, which indexes cms (the
+  ;; commits) and kids (how often each was stacked: once per parent occurrence, and once for a tip).
+  (def- (topo-collect s !e)
+    ((st s) (stack (list str)) (tips (map str obj/GitCommitMeta)) (recs (!map str i64)) (kids (!vec i64))
+     (cms (!vec obj/GitCommitMeta)) (max-c i64)
      (loader (fn (s str) (res/Result (pair obj/GitObject s) str) !e)))
     -> (res/Result (pair (list str) s) str) !e
-    (if (or (null cands) (null (cdr cands)))
-      (res/Ok (cons cands st))
-      (match (mb-seed-cand-parents st cands metas nil loader)
-        ((res/Err m) (res/Err m))
-        ((res/Ok r3)
-         (match (mb-mark-ancestors (at r3 0) (at r3 2) (at r3 1) (map) 0 max-steps loader)
-           ((res/Err m) (res/Err m))
-           ((res/Ok pr) (res/Ok (cons (mb-drop-marked cands (car pr) nil) (cdr pr)))))))))
+    (if (null stack)
+      (topo-emit st (map-keys tips) (PQEmpty) recs kids cms 0 (len recs) nil)
+      (let* ((oid (car stack))
+             (n (len recs))
+             (r (get-or recs oid -1)))
+        (cond
+          ((fx>= r 0)
+           (let ((k (vec-ref kids r)))
+             (topo-collect st (cdr stack) tips recs (vec-set kids r (fx+ k 1)) cms max-c loader)))
+          ((fx>= n max-c) (res/Err "git: revwalk exceeds max-revwalk-commits"))
+          (t
+           (match (let ((cm (get tips oid))) (if (null cm) (peel-commit-loop st oid -1 loader) (res/Ok (cons cm st))))
+             ((res/Err m) (res/Err m))
+             ((res/Ok pr)
+              (let ((cm (car pr)))
+                (bind ((_oid str) (ps (list str))) (cm-parts cm)
+                  (topo-collect (cdr pr) (push-oids ps (cdr stack)) tips (put recs oid n)
+                                (vec-set (slots-reserve kids (fx+ n 1) 0) n 1)
+                                (vec-set (slots-reserve cms (fx+ n 1) cm) n cm) max-c loader))))))))))
 
-  ;; Queue candidates by committer date; clock skew can make the paint loop reach an older base before a newer one.
-  (def- mb-queue-cands ((cands (list str)) (metas (map str obj/GitCommitMeta)) (heap PQHeap) (ctr i64)) -> PQHeap
+  ;; Emit commits in topological order (every child before all parents) and reject commit cycles. The first parents are
+  ;; the tips in key order, so tips without children are queued in that order.
+  (def- (topo-emit s)
+    ((st s) (parents (list str)) (heap PQHeap) (recs (&map str i64)) (kids (!vec i64)) (cms (&vec obj/GitCommitMeta))
+     (ctr i64) (left i64) (acc (list str)))
+    -> (res/Result (pair (list str) s) str)
+    (if (null parents)
+      (match heap
+        ((PQEmpty)
+         (if (fx= left 0)
+           (res/Ok (cons (reverse acc) st))
+           (res/Err "git: cycle detected in commit graph")))
+        ((PQNode _ top l r)
+         (bind ((_id i64) (oid str) (ps (list str))) (pq-parts top)
+           (topo-emit st ps (pq-merge l r) recs kids cms ctr (fx- left 1) (cons oid acc)))))
+      (let* ((r (get-or recs (car parents) 0))
+             (k (vec-ref kids r))
+             ((kids1 (!vec i64)) (vec-set kids r (fx- k 1))))
+        (topo-emit st (cdr parents) (if (fx= k 1) (pq-push heap (pq-item ctr 0 (vec-ref cms r))) heap) recs kids1 cms
+                   (fx+ ctr 1) left acc))))
+
+  ;; Peel each tip to its commit, loading a repeated commit tip once, then walk with the first tip on top of the stack.
+  (def- (topo-tips s !e)
+    ((st s) (tips (list str)) (known (map str obj/GitCommitMeta)) (acc (list str)) (max-c i64)
+     (loader (fn (s str) (res/Result (pair obj/GitObject s) str) !e)))
+    -> (res/Result (pair (list str) s) str) !e
+    (cond
+      ((null tips) (topo-collect st (reverse acc) known (map) (vec) (vec) max-c loader))
+      ((has known (car tips)) (topo-tips st (cdr tips) known acc max-c loader))
+      (t
+       (match (peel-commit-loop st (car tips) 16 loader)
+         ((res/Err m) (res/Err m))
+         ((res/Ok pr)
+          (let ((cm (car pr)))
+            (bind ((oid str) (_ps (list str))) (cm-parts cm)
+              (topo-tips (cdr pr) (cdr tips) (put known oid cm) (if (has known oid) acc (cons oid acc)) max-c
+                         loader))))))))
+
+  ;; Walk reachable commits in topological order (children before parents, breaking ties by committer date).
+  (def (revwalk-topo-with s !e)
+    ((st s) (tips (list str)) (lim obj/GitLimits)
+     (loader (fn (s str) (res/Result (pair obj/GitObject s) str) !e)))
+    -> (res/Result (pair (list str) s) str) !e
+    (topo-tips st tips (map) nil (obj/gitlimits-max-revwalk-commits (obj/clamp-limits lim)) loader))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Merge-Base Queries (Git Paint Algorithm)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Per-commit flag word: 1 = reachable from a, 2 = reachable from b, 4 = stale, 8 = open (queued and not stale),
+  ;; 16 = recorded as a candidate, 32 = strict ancestor of a candidate. An id >= 0 is the index of the word in flags.
+  ;; Only the first max-steps commits get one, up to the vector size cap: wide merges can queue more commits than the
+  ;; search may pop. The entry in nodes of any later commit holds its word w itself, as the id -1 - w.
+
+  ;; Flag word of an entry just read from nodes, given its id.
+  (defmacro mb-word (id flags) `(if (fx< ,id 0) (fx- -1 ,id) (vec-ref ,flags ,id)))
+
+  ;; Return the flag word of a queued or recorded entry it, whose own copy of a word may be out of date.
+  (def- mb-current ((it PQItem) (nodes (&map str PQItem)) (flags (&vec i64))) -> i64
+    (let ((cur (if (fx< (pqitem-id it) 0) (get nodes (pqitem-oid it)) it)))
+      (if (null cur) 0 (let ((id (pqitem-id cur))) (mb-word id flags)))))
+
+  ;; Store flag word w in the nodes entry of commit it, which has no slot in flags.
+  (def- mb-keep! ((nodes (!map str PQItem)) (it PQItem) (w i64)) -> (!map str PQItem)
+    (put nodes (pqitem-oid it) (pq-renum it 0 (fx- -1 w))))
+
+  ;; Queue candidates that did not turn stale by committer date; clock skew can make the paint loop reach an older base
+  ;; before a newer one. A candidate keeps the push number it was popped with, so equal dates keep that order.
+  (def- mb-queue-cands ((cands (list PQItem)) (nodes (&map str PQItem)) (flags (&vec i64)) (heap PQHeap)) -> PQHeap
     (if (null cands)
       heap
-      (let ((cm (get metas (car cands))))
-        (mb-queue-cands (cdr cands) metas
-                        (if (null cm) heap (pq-push heap (make-pqitem (obj/gitcommitmeta-committer-time cm) ctr cm)))
-                        (fx+ ctr 1)))))
+      (let ((it (car cands)))
+        (mb-queue-cands (cdr cands) nodes flags
+                        (if (fx= (fxand (mb-current it nodes flags) 4) 0) (pq-push heap it) heap)))))
 
-  ;; Drain heap into a list of commit OIDs, newest first and FIFO within one timestamp.
-  (def- pq-drain-oids ((heap PQHeap) (acc (list str))) -> (list str)
+  ;; Drain heap into a list, newest first and FIFO within one timestamp.
+  (def- pq-drain ((heap PQHeap) (acc (list PQItem))) -> (list PQItem)
     (match heap
       ((PQEmpty) (reverse acc))
-      ((PQNode _ top l r) (pq-drain-oids (pq-merge l r) (cons (obj/gitcommitmeta-oid (pqitem-meta top)) acc)))))
+      ((PQNode _ top l r) (pq-drain (pq-merge l r) (cons top acc)))))
+
+  ;; Return the OIDs of the candidates that are not a strict ancestor of another one, in order.
+  (def- mb-bases ((cands (list PQItem)) (nodes (&map str PQItem)) (flags (&vec i64)) (acc (list str))) -> (list str)
+    (if (null cands)
+      (reverse acc)
+      (let ((it (car cands)))
+        (mb-bases (cdr cands) nodes flags
+                  (if (fx< (mb-current it nodes flags) 32) (cons (pqitem-oid it) acc) acc)))))
+
+  ;; Drop the leading parents that already carry every bit of add; keeps long runs of repeated parents cheap.
+  (def- mb-skip ((parents (list str)) (add i64) (nodes (&map str PQItem)) (flags (&vec i64))) -> (list str)
+    (if (null parents)
+      nil
+      (let ((it (get nodes (car parents))))
+        (if (null it)
+          parents
+          (let ((id (pqitem-id it)))
+            (if (fx= (fxand (mb-word id flags) add) add) (mb-skip (cdr parents) add nodes flags) parents))))))
+
+  ;; Paint both histories newest first until no open commit is queued, then drop redundant candidates. Each step
+  ;; paints the remaining parents of the last popped commit with add before popping the next one.
+  (def- (mb-loop s !e)
+    ((st s) (parents (list str)) (add i64) (heap PQHeap) (nodes (!map str PQItem)) (flags (!vec i64)) (open i64)
+     (cands (list PQItem)) (ctr i64) (steps i64) (max-steps i64)
+     (loader (fn (s str) (res/Result (pair obj/GitObject s) str) !e)))
+    -> (res/Result (pair (list str) s) str) !e
+    (if (null parents)
+      (match heap
+        ((PQNode _ top l r)
+         (cond
+           ((fx= open 0) (mb-finish st cands nodes flags max-steps loader))
+           ((fx>= steps max-steps) (res/Err "git: merge-base exceeds max-revwalk-commits"))
+           (t
+            (bind ((id i64) (_oid str) (ps (list str))) (pq-parts top)
+              (let* ((w (if (fx< id 0) (mb-current top nodes flags) (vec-ref flags id)))
+                     (base (fx= (fxand w 7) 3))
+                     (w1 (fxand (if base (fxor w 16) w) 55))
+                     (open1 (if (fx= (fxand w 8) 0) open (fx- open 1)))
+                     ((nodes1 (!map str PQItem)) (if (fx< id 0) (mb-keep! nodes top w1) nodes))
+                     ((flags1 (!vec i64)) (if (fx< id 0) flags (vec-set flags id w1))))
+                (mb-loop st ps (fxand (if base 7 w) 7) (pq-merge l r) nodes1 flags1 open1
+                         (if (and base (fx= (fxand w 16) 0)) (cons top cands) cands) ctr (fx+ steps 1) max-steps
+                         loader))))))
+        (_ (mb-finish st cands nodes flags max-steps loader)))
+      (let* ((poid (car parents))
+             (it (get nodes poid)))
+        (if (null it)
+          (match (peel-commit-loop st poid -1 loader)
+            ((res/Err m) (res/Err m))
+            ((res/Ok pr)
+             (let* ((n (len nodes))
+                    (w1 (if (fx= (fxand add 4) 0) (fxor add 8) add))
+                    (indexed (and (fx< n max-steps) (fx< n 33554432)))
+                    (it1 (pq-item ctr (if indexed n (fx- -1 w1)) (car pr)))
+                    (heap1 (pq-push heap it1))
+                    ((nodes1 (!map str PQItem)) (put nodes poid it1))
+                    ((flags1 (!vec i64)) (if indexed (vec-set (slots-reserve flags (fx+ n 1) 0) n w1) flags)))
+               (mb-loop (cdr pr) (cdr parents) add heap1 nodes1 flags1 (fx+ open (fxshr w1 3)) cands (fx+ ctr 1) steps
+                        max-steps loader))))
+          (let* ((id (pqitem-id it))
+                 (w (mb-word id flags))
+                 (w1 (fxor w add)))
+            (if (fx= w w1)
+              (mb-loop st (mb-skip (cdr parents) add nodes flags) add heap nodes flags open cands ctr steps max-steps
+                       loader)
+              (let* ((w2 (if (fx= (fxand w1 4) 0) (fxor w1 8) (fxand w1 55)))
+                     (open1 (fx+ open (fx- (fxand (fxshr w2 3) 1) (fxand (fxshr w 3) 1))))
+                     (heap1 (pq-push heap (pq-renum it ctr id)))
+                     ((nodes1 (!map str PQItem)) (if (fx< id 0) (mb-keep! nodes it w2) nodes))
+                     ((flags1 (!vec i64)) (if (fx< id 0) flags (vec-set flags id w2))))
+                (mb-loop st (cdr parents) add heap1 nodes1 flags1 open1 cands (fx+ ctr 1) steps max-steps loader))))))))
+
+  ;; Sort the candidates by date, then implement git's remove_redundant step: with two or more, walk every strict
+  ;; ancestor of any of them and drop the candidates reached (needed when commit clocks are skewed). The entry marked,
+  ;; whose flag word is 32, stands for every commit first loaded by that walk, so those need not be kept.
+  (def- (mb-finish s !e)
+    ((st s) (cands (list PQItem)) (nodes (!map str PQItem)) (flags (!vec i64)) (max-steps i64)
+     (loader (fn (s str) (res/Result (pair obj/GitObject s) str) !e)))
+    -> (res/Result (pair (list str) s) str) !e
+    (let ((sorted (pq-drain (mb-queue-cands cands nodes flags (PQEmpty)) nil)))
+      (if (or (null sorted) (null (cdr sorted)))
+        (res/Ok (cons (mb-bases sorted nodes flags nil) st))
+        (mb-mark st (mb-cand-parents sorted nil) sorted nodes flags (make-pqitem 0 0 -33 "" nil) 0 max-steps loader))))
+
+  ;; Stack the parents of every candidate, those of the last candidate on top.
+  (def- mb-cand-parents ((cands (list PQItem)) (stack (list str))) -> (list str)
+    (if (null cands)
+      stack
+      (mb-cand-parents (cdr cands) (append (pqitem-parents (car cands)) stack))))
+
+  ;; Mark every commit reachable from stack, then return the unmarked candidates in order.
+  (def- (mb-mark s !e)
+    ((st s) (stack (list str)) (cands (list PQItem)) (nodes (!map str PQItem)) (flags (!vec i64)) (marked PQItem)
+     (steps i64) (max-steps i64) (loader (fn (s str) (res/Result (pair obj/GitObject s) str) !e)))
+    -> (res/Result (pair (list str) s) str) !e
+    (if (null stack)
+      (res/Ok (cons (mb-bases cands nodes flags nil) st))
+      (let* ((oid (car stack))
+             (rest (cdr stack))
+             (it (get nodes oid)))
+        (if (null it)
+          (if (fx>= steps max-steps)
+            (res/Err "git: merge-base exceeds max-revwalk-commits")
+            (match (peel-commit-loop st oid -1 loader)
+              ((res/Err m) (res/Err m))
+              ((res/Ok pr)
+               (mb-mark (cdr pr) (push-oids (obj/gitcommitmeta-parents (car pr)) rest) cands (put nodes oid marked)
+                        flags marked (fx+ steps 1) max-steps loader))))
+          (bind ((id i64) (_oid str) (ps (list str))) (pq-parts it)
+            (let ((w (mb-word id flags)))
+              (cond
+                ((fx>= w 32) (mb-mark st rest cands nodes flags marked steps max-steps loader))
+                ((fx>= steps max-steps) (res/Err "git: merge-base exceeds max-revwalk-commits"))
+                (t
+                 (let* (((nodes1 (!map str PQItem)) (if (fx< id 0) (mb-keep! nodes it (fxor w 32)) nodes))
+                        ((flags1 (!vec i64)) (if (fx< id 0) flags (vec-set flags id (fxor w 32)))))
+                   (mb-mark st (push-oids ps rest) cands nodes1 flags1 marked (fx+ steps 1) max-steps loader))))))))))
 
   ;; Compute all lowest common ancestors (merge-bases) of oid-a and oid-b in descending committer-date order.
   (def (merge-base-with s !e)
@@ -604,24 +542,15 @@
          ((res/Ok pb)
           (let* ((cma (car pa))
                  (cmb (car pb))
-                 (st2 (cdr pb))
                  (ida (obj/gitcommitmeta-oid cma))
                  (idb (obj/gitcommitmeta-oid cmb))
-                 (max-c (obj/gitlimits-max-revwalk-commits (obj/clamp-limits lim)))
-                 (max-steps (fx* max-c 4)))
+                 (ia (pq-item 0 0 cma))
+                 (ib (pq-item 1 1 cmb)))
             (if (equal ida idb)
-              (res/Ok (cons (list ida) st2))
-              (let* ((fl0 (put (put (map) ida 1) idb 2))
-                     (op0 (put (put (map) ida t) idb t))
-                     (mt0 (put (put (map) ida cma) idb cmb))
-                     (h0 (pq-push (pq-push (PQEmpty) (make-pqitem (obj/gitcommitmeta-committer-time cma) 0 cma))
-                                  (make-pqitem (obj/gitcommitmeta-committer-time cmb) 1 cmb))))
-                (match (mb-loop st2 h0 fl0 op0 mt0 nil 2 0 max-steps loader)
-                  ((res/Err m) (res/Err m))
-                  ((res/Ok r3)
-                   (mb-remove-redundant (at r3 2)
-                                        (pq-drain-oids (mb-queue-cands (at r3 0) (at r3 1) (PQEmpty) 0) nil)
-                                        (at r3 1) max-steps loader)))))))))))
+              (res/Ok (cons (list ida) (cdr pb)))
+              (mb-loop (cdr pb) nil 0 (pq-push (pq-push (PQEmpty) ia) ib) (put (put (map) ida ia) idb ib)
+                       (vec-set (vec-make 64 10) 0 9) 2 nil 2 0
+                       (fx* (obj/gitlimits-max-revwalk-commits (obj/clamp-limits lim)) 4) loader))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Tree Listing (`ls-tree` and `ls-tree -r`) and Tree-to-Tree Diff

@@ -1,4 +1,4 @@
-;;; tests/stdlib/net/git_scale_test.aln -- Hostile bomb/cycle/deep-chain and scale timing gates for git.*
+;;; tests/stdlib/net/git_scale_test.aln -- Hostile bomb/cycle/deep-chain, history-walk and scale timing gates for git.*
 ;;; Run: build/alien -O2 --strict-types --caps io --lib-dir lib --file tests/stdlib/net/git_scale_test.aln --run main
 
 (import result :as res)
@@ -589,6 +589,343 @@
       (check (res/err-p (pk/idx-crc-at bad-idx 0)) "forged GitIdx idx-crc-at fails closed"))
     "delta_amp_forged_idx=ok"))
 
+;; Commit graph held in memory plus the log of loaded OIDs (newest first), used to observe walker load order.
+(struct WalkSt (objs (map str obj/GitObject)) (log (list str)))
+
+;; Synthetic 20-byte OID of object i in graph seed (parents are read back from text, so no hash relation is needed).
+(def- wk-oid ((seed i64) (i i64)) -> str (ch/sha1 (cat (str seed) ":" (str i))))
+
+;; Loader over WalkSt whose missing-object error names the OID, so results also show where a walk stopped.
+(def- wk-load ((st WalkSt) (oid str)) -> (res/Result (pair obj/GitObject WalkSt) str)
+  (let ((o (get (walkst-objs st) oid)))
+    (if (null o)
+      (res/Err (cat "git: object not found: " (obj/oid-to-hex oid)))
+      (res/Ok (cons o (make-walkst (walkst-objs st) (cons oid (walkst-log st))))))))
+
+;; Next value of the MINSTD generator, and a draw in [0, n) from it.
+(def- wk-next ((x i64)) -> i64 (mod (fx* x 48271) 2147483647))
+(def- wk-pick ((x i64) (n i64)) -> i64 (mod (fxshr x 4) n))
+
+;; Append one parent header line per index in ps.
+(def- wk-parents ((seed i64) (ps (list i64)) (sb !strbuf)) -> !strbuf
+  (if (null ps)
+    sb
+    (wk-parents seed (cdr ps) (strbuf-push-byte! (obj/oid-push-hex! (strbuf-push-str! sb "parent ") (wk-oid seed (car ps))) 10))))
+
+;; Store commit i with committer time ts and parent indices ps; mode 1 drops its committer, 2 stores it as a tree,
+;; 3 truncates it and 4 leaves it out.
+(def- wk-commit ((m (map str obj/GitObject)) (seed i64) (i i64) (ts i64) (ps (list i64)) (mode i64)) -> (map str obj/GitObject)
+  (let* ((oid (wk-oid seed i))
+         (d0 (cat "tree " (obj/oid-to-hex oid) "\n" (strbuf-to-str (wk-parents seed ps (strbuf-new 64)))
+                  "author A <a> 1 +0000\n" (if (fx= mode 1) "note " "committer ") "C <c> " (str ts) " +0000\n\nm\n"))
+         (d (if (fx= mode 3) (sub d0 0 (fx- (len d0) 12)) d0)))
+    (if (fx= mode 4) m (put m oid (obj/make-gitobject (if (fx= mode 2) (obj/GitTree) (obj/GitCommit)) oid (len d) d)))))
+
+;; Store tag i pointing at object tgt of type ty.
+(def- wk-tag ((m (map str obj/GitObject)) (seed i64) (i i64) (tgt i64) (ty str)) -> (map str obj/GitObject)
+  (let ((d (cat "object " (obj/oid-to-hex (wk-oid seed tgt)) "\ntype " ty "\ntag v\n\nx\n")))
+    (put m (wk-oid seed i) (obj/make-gitobject (obj/GitTag) (wk-oid seed i) (len d) d))))
+
+;; Draw k parents of commit i, from the back commits before it or from all n (which makes cycles) when back is 0.
+(def- wk-draw ((x i64) (i i64) (k i64) (n i64) (back i64) (acc (list i64))) -> (list i64)
+  (if (fx<= k 0)
+    acc
+    (let* ((x1 (wk-next x)) (j (if (fx= back 0) (wk-pick x1 n) (fx- i (fx+ 1 (wk-pick x1 back))))))
+      (wk-draw x1 i (fx- k 1) n back (if (fx< j 0) acc (cons j acc))))))
+
+;; Build n random commits: 0 to 6 parents, clocks by tmode (ordered, equal, random, jittered), one in bad damaged.
+(def- wk-graph ((m (map str obj/GitObject)) (seed i64) (x i64) (i i64) (n i64) (back i64) (tmode i64) (bad i64))
+  -> (map str obj/GitObject)
+  (if (fx>= i n)
+    m
+    (let* ((x1 (wk-next x)) (x2 (wk-next x1)) (x3 (wk-next x2)) (x4 (wk-next x3))
+           (ts (case tmode (0 (fx* i 10)) (1 777) (2 (wk-pick x1 1000)) (t (fx+ (fx* i 10) (wk-pick x1 60)))))
+           (k (case (wk-pick x2 12) (0 0) (1 6) (2 3) (3 2) (4 2) (5 2) (t 1)))
+           (mode (if (and (fx> bad 0) (fx= (wk-pick x3 bad) 0)) (fx+ 1 (wk-pick x4 4)) 0)))
+      (wk-graph (wk-commit m seed i ts (wk-draw x4 i k n back nil) mode) seed (wk-next x4) (fx+ i 1) n back tmode bad))))
+
+;; Draw k tips among the n commits (newest favoured), the two tags at n and n + 1, and the non-SHA-1 key "short".
+(def- wk-tips ((seed i64) (x i64) (k i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx<= k 0)
+    acc
+    (let* ((x1 (wk-next x)) (x2 (wk-next x1)))
+      (wk-tips seed x2 (fx- k 1) n
+               (cons (case (wk-pick x1 8)
+                       (0 "short") (1 (wk-oid seed (fx+ n (wk-pick x2 2)))) (2 (wk-oid seed (wk-pick x2 n)))
+                       (t (wk-oid seed (fx- n (fx+ 1 (wk-pick x2 (if (fx< n 4) n 4)))))))
+                     acc)))))
+
+;; Append the OIDs of log (newest first) to acc in load order, counting only the first load of each object.
+(def- wk-first-loads ((log (list str)) (seen (map str bool)) (acc (list str))) -> str
+  (cond
+    ((null log) (string-join (reverse acc) ""))
+    ((has seen (car log)) (wk-first-loads (cdr log) seen acc))
+    (t (wk-first-loads (cdr log) (put seen (car log) t) (cons (car log) acc)))))
+
+;; Describe a walk: its OIDs in order and the order of first loads, or its exact error.
+(def- wk-show ((r (res/Result (pair (list str) WalkSt) str))) -> str
+  (match r
+    ((res/Err m) (cat "E" m ";"))
+    ((res/Ok p) (cat "O" (string-join (car p) "") "/" (wk-first-loads (reverse (walkst-log (cdr p))) (map) nil) ";"))))
+
+;; View an ancestor answer as a walk result so wk-show covers it.
+(def- wk-bool ((r (res/Result (pair bool WalkSt) str))) -> (res/Result (pair (list str) WalkSt) str)
+  (match r ((res/Err m) (res/Err m)) ((res/Ok p) (res/Ok (cons (list (if (car p) "yes" "no")) (cdr p))))))
+
+;; Run all four walkers on random graph seed, chaining each outcome into that walker's digest.
+(def- wk-case ((seed i64) (ds (list str))) -> (list str)
+  (let* ((x0 (wk-next (fx+ seed 1))) (x1 (wk-next x0)) (x2 (wk-next x1)) (x3 (wk-next x2)) (x4 (wk-next x3)) (x5 (wk-next x4))
+         (n (case (wk-pick x0 6) (0 (fx+ 1 (wk-pick x1 3))) (1 (fx+ 60 (wk-pick x1 90))) (t (fx+ 2 (wk-pick x1 40)))))
+         (back (case (wk-pick x2 8) (0 0) (1 20) (2 20) (3 2) (4 2) (t 5)))
+         (m0 (wk-graph (map) seed x3 0 n back (wk-pick x4 4) (if (fx= (wk-pick x5 4) 0) 40 0)))
+         (m1 (wk-tag (wk-tag m0 seed n (fx- n 1) "commit") seed (fx+ n 1) n "tag"))
+         (tip (get m1 (wk-oid seed (fx- n 1))))
+         (st (make-walkst (if (null tip) m1 (put m1 "short" tip)) nil))
+         (x6 (wk-next x5)) (x7 (wk-next x6)) (x8 (wk-next x7))
+         (lim (if (fx= (wk-pick x6 3) 0)
+                (obj/limits-with-max-revwalk-commits (g/fast-limits) (fx+ 1 (wk-pick x7 (fx+ n 2))))
+                (g/fast-limits)))
+         (tips (wk-tips seed x7 (wk-pick x8 5) n nil))
+         (ab (wk-tips seed x8 2 n nil))
+         (a (car ab))
+         (b (car (cdr ab))))
+    (list (ch/sha1 (cat (nth 0 ds) (wk-show (rev/revwalk-date-with st tips lim wk-load))))
+          (ch/sha1 (cat (nth 1 ds) (wk-show (rev/revwalk-topo-with st tips lim wk-load))))
+          (ch/sha1 (cat (nth 2 ds) (wk-show (wk-bool (rev/is-ancestor-with st a b lim wk-load)))))
+          (ch/sha1 (cat (nth 3 ds) (wk-show (rev/merge-base-with st a b lim wk-load)))))))
+
+;; Fold wk-case over seeds [i..n).
+(def- wk-cases ((i i64) (n i64) (ds (list str))) -> (list str)
+  (if (fx>= i n) ds (wk-cases (fx+ i 1) n (wk-case i ds))))
+
+;; First 12 hex digits of digest k in ds.
+(def- wk-digest ((ds (list str)) (k i64)) -> str (sub (obj/oid-to-hex (nth k ds)) 0 12))
+
+;; Store commits [i..n) of a linear history, oldest first.
+(def- wk-linear ((m (map str obj/GitObject)) (i i64) (n i64)) -> (map str obj/GitObject)
+  (if (fx>= i n) m (wk-linear (wk-commit m 0 i (fx* i 10) (if (fx= i 0) nil (list (fx- i 1))) 0) (fx+ i 1) n)))
+
+;; OIDs of commits n-1 down to 0 of graph 0 (acc holds those below i).
+(def- wk-down ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) acc (wk-down (fx+ i 1) n (cons (wk-oid 0 i) acc))))
+
+;; Integers [a..b) in ascending order.
+(def- wk-range ((a i64) (b i64) (acc (list i64))) -> (list i64)
+  (if (fx>= a b) acc (wk-range a (fx- b 1) (cons (fx- b 1) acc))))
+
+;; True iff r is Ok with exactly the OIDs want.
+(def- wk-is? ((r (res/Result (pair (list str) WalkSt) str)) (want (list str))) -> bool
+  (match r ((res/Err _) nil) ((res/Ok p) (equal (car p) want))))
+
+;; True iff r is Err with exactly the message want.
+(def- wk-err? ((r (res/Result (pair (list str) WalkSt) str)) (want str)) -> bool
+  (match r ((res/Err m) (equal m want)) ((res/Ok _) nil)))
+
+;; True iff r is Ok after exactly n loader calls.
+(def- wk-loads? ((r (res/Result (pair (list str) WalkSt) str)) (n i64)) -> bool
+  (match r ((res/Err _) nil) ((res/Ok p) (fx= (length (walkst-log (cdr p))) n))))
+
+;; Check every walker on linear histories of 1..hi commits, crossing each growth step of the per-commit
+;; vectors, with the commit limit exactly met and exceeded by one.
+(def- wk-lengths ((n i64) (hi i64)) -> bool
+  (if (fx> n hi)
+    t
+    (let* ((st (make-walkst (wk-linear (map) 0 n) nil))
+           (all (wk-down 0 n nil))
+           (tip (wk-oid 0 (fx- n 1)))
+           (root (wk-oid 0 0))
+           (mid (wk-oid 0 (fx/ n 2)))
+           (lim (g/fast-limits))
+           (at-n (obj/limits-with-max-revwalk-commits lim n))
+           (below (obj/limits-with-max-revwalk-commits lim (fx- n 1))))
+      (and
+        (check (wk-is? (rev/revwalk-date-with st (list tip) at-n wk-load) all) (cat "walk date length " (str n)))
+        (check (wk-is? (rev/revwalk-topo-with st (list tip) at-n wk-load) all) (cat "walk topo length " (str n)))
+        (check (wk-is? (rev/merge-base-with st tip mid lim wk-load) (list mid)) (cat "walk merge-base length " (str n)))
+        (check (wk-is? (wk-bool (rev/is-ancestor-with st root tip at-n wk-load)) (list "yes")) (cat "walk ancestor length " (str n)))
+        (or (fx< n 3)
+            (and
+              (check (wk-is? (wk-bool (rev/is-ancestor-with st tip mid lim wk-load)) (list "no"))
+                     (cat "walk non-ancestor length " (str n)))
+              (check (wk-err? (rev/revwalk-date-with st (list tip) below wk-load) "git: revwalk exceeds max-revwalk-commits")
+                     (cat "walk date limit " (str n)))
+              (check (wk-err? (rev/revwalk-topo-with st (list tip) below wk-load) "git: revwalk exceeds max-revwalk-commits")
+                     (cat "walk topo limit " (str n)))
+              (check (wk-err? (wk-bool (rev/is-ancestor-with st root tip (obj/limits-with-max-revwalk-commits lim (fx- n 2)) wk-load))
+                              "git: ancestor check exceeds max-revwalk-commits")
+                     (cat "walk ancestor limit " (str n)))))
+        (wk-lengths (fx+ n 1) hi)))))
+
+;; Check damaged parents, cycles, repeated parents, a wide octopus, tie order and redundant bases under skewed clocks.
+(def- wk-shapes () -> bool
+  (let* ((lim (g/fast-limits))
+         (base (wk-linear (map) 0 40))
+         (hex9 (obj/oid-to-hex (wk-oid 0 90)))
+         (dam (lambda ((mode i64)) -> WalkSt (make-walkst (wk-commit (wk-commit base 0 90 5 nil mode) 0 91 500 (list 39 90) 0) nil)))
+         (o91 (wk-oid 0 91))
+         (topo (lambda ((st WalkSt) (tips (list str))) -> (res/Result (pair (list str) WalkSt) str)
+                 (rev/revwalk-topo-with st tips lim wk-load)))
+         (mb (lambda ((st WalkSt) (b str)) -> (res/Result (pair (list str) WalkSt) str)
+               (rev/merge-base-with st o91 b lim wk-load)))
+         (self (make-walkst (wk-commit base 0 91 500 (list 91 39) 0) nil))
+         (rep (make-walkst (wk-commit base 0 91 500 (list 39 39 39) 0) nil))
+         (r40 (wk-range 0 40 nil))
+         (r160 (append r40 (append r40 (append r40 r40))))
+         (wide (make-walkst (wk-commit base 0 91 500 (append r160 (append r160 (append r160 r160))) 0) nil))
+         ;; 91 and 95 cross over 93 and 94, whose parents are ps; 90 has the parents qs
+         (cross (lambda ((ps (list i64)) (qs (list i64))) -> WalkSt
+                  (let* ((m0 (wk-commit base 0 90 600 qs 0))
+                         (m1 (wk-commit (wk-commit m0 0 93 701 ps 0) 0 94 700 ps 0)))
+                    (make-walkst (wk-commit (wk-commit m1 0 91 800 (list 93 94) 0) 0 95 801 (list 94 93) 0) nil))))
+         (both (list (wk-oid 0 93) (wk-oid 0 94)))
+         (over "git: merge-base exceeds max-revwalk-commits")
+         (lim2 (obj/limits-with-max-revwalk-commits lim 2))
+         (lim10 (obj/limits-with-max-revwalk-commits lim 10))
+         ;; 95 and 96 both reach 93 and its child 94, but 94 carries an older clock than its own parent
+         (s94 (wk-commit (wk-commit (wk-commit (map) 0 92 50 nil 0) 0 93 900 (list 92) 0) 0 94 10 (list 93) 0))
+         (skew (make-walkst (wk-commit (wk-commit s94 0 95 1000 (list 93 94) 0) 0 96 1001 (list 94 93) 0) nil))
+         (two (make-walkst (wk-commit (wk-commit (wk-commit (map) 0 0 1 nil 0) 0 1 7 (list 0) 0) 0 2 7 (list 0) 0) nil))
+         (a (wk-oid 0 1)) (b (wk-oid 0 2)) (r (wk-oid 0 0))
+         (tagged (make-walkst (wk-tag (wk-tag base 0 80 39 "commit") 0 81 80 "tag") nil))
+         (tips (list (wk-oid 0 81) (wk-oid 0 39) (wk-oid 0 39) (wk-oid 0 20) (wk-oid 0 20))))
+    (and
+      (check (wk-err? (topo (funcall dam 1) (list o91)) "git: commit missing committer header") "walk topo missing committer")
+      (check (wk-err? (topo (funcall dam 2) (list o91)) "git: commit parent is not a commit") "walk topo tree parent")
+      (check (wk-err? (topo (funcall dam 4) (list o91)) (cat "git: object not found: " hex9)) "walk topo missing parent")
+      (check (wk-err? (mb (funcall dam 2) (wk-oid 0 39)) "git: commit parent is not a commit") "walk merge-base tree parent")
+      (check (wk-err? (mb (funcall dam 4) (wk-oid 0 0)) (cat "git: object not found: " hex9)) "walk merge-base missing parent")
+      (check (wk-err? (topo self (list o91)) "git: cycle detected in commit graph") "walk topo self parent")
+      (check (wk-is? (topo rep (list o91)) (cons o91 (wk-down 0 40 nil))) "walk topo repeated parent")
+      (check (wk-is? (topo wide (list o91)) (cons o91 (wk-down 0 40 nil))) "walk topo 640-parent octopus")
+      (check (wk-is? (rev/revwalk-date-with wide (list o91) lim wk-load) (cons o91 (wk-down 0 40 nil))) "walk date 640-parent octopus")
+      (check (wk-is? (mb wide (wk-oid 0 7)) (list (wk-oid 0 7))) "walk merge-base 640-parent octopus")
+      ;; 40 shared commits meet the 4 * 10 step limit, also when 38 is reached twice; 41 exceed it
+      (check (wk-is? (rev/merge-base-with (funcall cross (list 39) nil) o91 (wk-oid 0 95) lim10 wk-load) both)
+             "walk merge-base redundancy limit met")
+      (check (wk-is? (rev/merge-base-with (funcall cross (list 90) (list 38 38)) o91 (wk-oid 0 95) lim10 wk-load) both)
+             "walk merge-base redundancy limit met with a shared commit")
+      (check (wk-err? (rev/merge-base-with (funcall cross (list 90) (list 39)) o91 (wk-oid 0 95) lim10 wk-load) over)
+             "walk merge-base redundancy limit exceeded")
+      ;; the same edges for 8 and 9 shared commits that were all loaded already as parents of 93
+      (check (wk-is? (rev/merge-base-with (funcall cross (wk-range 0 8 nil) nil) o91 (wk-oid 0 95) lim2 wk-load) both)
+             "walk merge-base redundancy limit met on loaded commits")
+      (check (wk-err? (rev/merge-base-with (funcall cross (wk-range 0 9 nil) nil) o91 (wk-oid 0 95) lim2 wk-load) over)
+             "walk merge-base redundancy limit exceeded on loaded commits")
+      (check (wk-is? (rev/merge-base-with skew (wk-oid 0 95) (wk-oid 0 96) lim wk-load) (list (wk-oid 0 94)))
+             "walk merge-base drops skewed ancestor")
+      (check (wk-is? (rev/revwalk-date-with two (list b a) lim wk-load) (list b a r)) "walk date ties follow tip order")
+      (check (wk-is? (topo two (list b a)) (if (fx< (obj/oid-compare a b) 0) (list a b r) (list b a r)))
+             "walk topo tip ties follow OID order")
+      (check (wk-is? (topo two nil) nil) "walk topo no tips")
+      (check (wk-loads? (topo tagged tips) 42) "walk topo loads repeated commit tips once")
+      (check (wk-loads? (rev/revwalk-date-with tagged (cdr tips) lim wk-load) 40) "walk date loads repeated commit tips once"))))
+
+;; Build commits [i..n) over f filler commits below them: a run of fillers (rarely for the last two) followed by up to
+;; three earlier commits as parents, with ordered or, when skew is 0, random clocks.
+(def- wk-hubs ((m (map str obj/GitObject)) (seed i64) (x i64) (i i64) (n i64) (f i64) (skew i64)) -> (map str obj/GitObject)
+  (if (fx>= i n)
+    m
+    (let* ((x1 (wk-next x)) (x2 (wk-next x1)) (x3 (wk-next x2)) (x4 (wk-next x3))
+           (lo (wk-pick x2 f))
+           (run (if (fx< (wk-pick x1 16) (if (fx< i (fx- n 2)) 12 1)) (wk-range lo (fx+ lo (wk-pick x3 (fx- (fx+ f 1) lo))) nil) nil))
+           (ts (if (fx= skew 0) (wk-pick x4 1500) (fx+ 1000 (fx* i 10))))
+           (hubs (if (fx= i f) nil (wk-draw x4 i (fx+ 1 (wk-pick x4 3)) n (fx- i f) nil))))
+      (wk-hubs (wk-commit m seed i ts (append run hubs) 0) seed (wk-next x4) (fx+ i 1) n f skew))))
+
+;; Filler count of random wide graph seed (10 to 73), and its commit limit: either 1 to 16, or close to a quarter of the
+;; fillers, so that a search may pop about as many commits as there are fillers.
+(def- wk-wide-fill ((seed i64)) -> i64 (fx+ 10 (wk-pick (wk-next (fx+ seed 1)) 64)))
+(def- wk-wide-limit ((seed i64)) -> i64
+  (let ((x (wk-next (wk-next (fx+ seed 7)))))
+    (if (fx= (fxand seed 1) 0) (fx+ 1 (wk-pick x 16)) (fx+ (fxshr (wk-wide-fill seed) 2) (wk-pick x 3)))))
+
+;; Merge-base of random wide graph seed: fillers under 4 to 9 merges, where most searches load more commits than they
+;; may pop.
+(def- wk-wide ((seed i64)) -> (res/Result (pair (list str) WalkSt) str)
+  (let* ((x1 (wk-next (wk-next (fx+ seed 1)))) (x2 (wk-next x1)) (x3 (wk-next x2)) (x4 (wk-next x3))
+         (f (wk-wide-fill seed))
+         (n (fx+ f (fx+ 4 (wk-pick x1 6))))
+         (m (wk-hubs (wk-graph (map) seed x2 0 f 3 2 0) seed x3 f n f (wk-pick x4 2))))
+    (rev/merge-base-with (make-walkst m nil) (wk-oid seed (fx- n 1)) (wk-oid seed (fx- n 2))
+                         (obj/limits-with-max-revwalk-commits (g/fast-limits) (wk-wide-limit seed)) wk-load)))
+
+;; Chain the outcomes of wk-wide over seeds [i..n) into one digest.
+(def- wk-wides ((i i64) (n i64) (d str)) -> str
+  (if (fx>= i n) d (wk-wides (fx+ i 1) n (ch/sha1 (cat d (wk-show (wk-wide i)))))))
+
+;; Store parentless commits [i..n) with committer time 5.
+(def- wk-roots ((m (map str obj/GitObject)) (i i64) (n i64)) -> (map str obj/GitObject)
+  (if (fx>= i n) m (wk-roots (wk-commit m 0 i 5 nil 0) (fx+ i 1) n)))
+
+;; Merge-base, under a limit of 10 commits (40 steps), of 202 and 203 over m plus base 200, which has k root parents. The
+;; two tips merge 200 and then as or bs.
+(def- wk-two-tips ((m (map str obj/GitObject)) (k i64) (as (list i64)) (bs (list i64))) -> (res/Result (pair (list str) WalkSt) str)
+  (let ((m1 (wk-commit (wk-roots m 0 k) 0 200 900 (wk-range 0 k nil) 0)))
+    (rev/merge-base-with (make-walkst (wk-commit (wk-commit m1 0 202 1000 (cons 200 as) 0) 0 203 1001 (cons 200 bs) 0) nil)
+                         (wk-oid 0 202) (wk-oid 0 203) (obj/limits-with-max-revwalk-commits (g/fast-limits) 10) wk-load)))
+
+;; Check bases 200 and 201 when k + 4 commits are loaded, for each k in [k..40]: below, at and above the 40 commits that
+;; get an indexed flag word, up to the most the redundancy pass may mark.
+(def- wk-past-steps ((k i64)) -> bool
+  (or (fx> k 40)
+      (and
+        (check (wk-is? (wk-two-tips (wk-commit (map) 0 201 800 nil 0) k (list 201) (list 201)) (list (wk-oid 0 200) (wk-oid 0 201)))
+               (cat "walk merge-base past the step limit " (str k)))
+        (wk-past-steps (fx+ k 1)))))
+
+;; Check bases that are themselves first loaded past the 40 indexed commits: 201 newer than 200 but found later, then 206
+;; and 201 where 206 reaches 201 only through 207, whose old clock keeps it queued.
+(def- wk-late-bases () -> bool
+  (let* ((m1 (wk-commit (wk-commit (wk-commit (map) 0 201 950 nil 0) 0 204 700 (list 201) 0) 0 205 699 (list 201) 0))
+         (m2 (wk-commit (wk-commit (wk-commit (map) 0 201 650 nil 0) 0 207 1 (list 201) 0) 0 206 600 (list 207) 0))
+         (m3 (wk-commit (wk-commit m2 0 204 700 (list 206 201) 0) 0 205 699 (list 201 206) 0)))
+    (and
+      (check (wk-is? (wk-two-tips m1 40 (list 204) (list 205)) (list (wk-oid 0 201) (wk-oid 0 200)))
+             "walk merge-base late base sorted first")
+      (check (wk-is? (wk-two-tips m3 38 (list 204) (list 205)) (list (wk-oid 0 200) (wk-oid 0 206)))
+             "walk merge-base late redundant base")
+      (check (wk-err? (wk-two-tips m3 39 (list 204) (list 205)) "git: merge-base exceeds max-revwalk-commits")
+             "walk merge-base late redundancy limit"))))
+
+;; Store rungs [i..n) of a criss-cross ladder whose two sides have opposite clocks.
+(def- wk-ladder ((m (map str obj/GitObject)) (i i64) (n i64)) -> (map str obj/GitObject)
+  (if (fx>= i n)
+    m
+    (let ((ps (if (fx= i 0) nil (list (fx- i 2) (fx- i 1)))))
+      (wk-ladder (wk-commit (wk-commit m 0 i (fx- n i) ps 0) 0 (fx+ i 1) i ps 0) (fx+ i 2) n))))
+
+;; Check walkers against outcomes recorded from the map-based walkers they replaced (results, exact errors and
+;; first-load order on 3000 random graphs, and merge-base on 5000 wide ones), then explicit shapes, then a 30000-commit
+;; skewed criss-cross.
+(def- run-walk-gates () -> str !io
+  (let* ((ds (wk-cases 0 3000 (list "" "" "" "")))
+         (dw (wk-wides 0 5000 ""))
+         (st (make-walkst (wk-ladder (map) 0 30000) nil))
+         (a (wk-oid 0 29998))
+         (b (wk-oid 0 29999))
+         (t0 (sys-time-ns))
+         (rt (rev/revwalk-topo-with st (list a b) (g/fast-limits) wk-load))
+         (t1 (sys-time-ns))
+         (rm (rev/merge-base-with st a b (g/fast-limits) wk-load))
+         (t2 (sys-time-ns))
+         (topo-ms (fx/ (fx- t1 t0) 1000000))
+         (mb-ms (fx/ (fx- t2 t1) 1000000)))
+    (and
+      (check (equal (wk-digest ds 0) "28c2eb9d3a7d") (cat "walk date digest " (wk-digest ds 0)))
+      (check (equal (wk-digest ds 1) "57b09d97ac38") (cat "walk topo digest " (wk-digest ds 1)))
+      (check (equal (wk-digest ds 2) "3cdf583e7edd") (cat "walk ancestor digest " (wk-digest ds 2)))
+      (check (equal (wk-digest ds 3) "8782a2000797") (cat "walk merge-base digest " (wk-digest ds 3)))
+      (check (equal (sub (obj/oid-to-hex dw) 0 12) "fff8ec4087ec") (cat "walk wide merge-base digest " (sub (obj/oid-to-hex dw) 0 12)))
+      (wk-lengths 1 140)
+      (wk-past-steps 34)
+      (wk-late-bases)
+      (wk-shapes)
+      (check (match rt ((res/Ok p) (fx= (length (car p)) 30000)) ((res/Err _) nil)) "walk 30k topo count")
+      (check (match rm ((res/Ok p) (fx= (length (car p)) 2)) ((res/Err _) nil)) "walk 30k criss-cross has two bases")
+      (check (fx< topo-ms 2000) "walk 30k topo < 2000ms")
+      (check (fx< mb-ms 2000) "walk 30k merge-base < 2000ms"))
+    (cat "walk_topo30k_ms=" (str topo-ms) " walk_mb30k_ms=" (str mb-ms))))
+
 ;; Entry point verifying hostile bomb rejections and native scale budgets.
 (def main () -> str !io
   (let* ((bomb-msg (run-bombs))
@@ -596,6 +933,7 @@
          (r61-msg (run-r61-scale-gates))
          (r65-msg (run-r65-med1-gates))
          (amp-msg (run-delta-amp-and-forged-idx-gates))
+         (walk-msg (run-walk-gates))
          (idx-pr (build-idx-4096))
          (idx (match (g/idx-parse (car idx-pr)) ((res/Ok v) v) ((res/Err m) (error m))))
          (samples (cdr idx-pr))
@@ -626,5 +964,6 @@
       (check (fx< idx-ms 1000) "100k idx lookups < 1000ms")
       (check (fx< dirc-ms 1000) "10k dirc parse < 1000ms")
       (check (fx< delta-ms 1000) "2k 16KiB deltas < 1000ms"))
-    (cat "GIT_SCALE_OK " bomb-msg " " hm-msg " " r61-msg " " r65-msg " " amp-msg " idx100k_ms=" (str idx-ms) " dirc10k_ms=" (str dirc-ms)
+    (cat "GIT_SCALE_OK " bomb-msg " " hm-msg " " r61-msg " " r65-msg " " amp-msg " " walk-msg
+         " idx100k_ms=" (str idx-ms) " dirc10k_ms=" (str dirc-ms)
          " delta2k_ms=" (str delta-ms))))
