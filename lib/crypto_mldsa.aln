@@ -249,7 +249,7 @@
 
   ;; Prepack secret positions and signs once, with addressing determined only by tau (at most 60 entries).
   (def- ball-words ((out (!i64-vec 12)) (pos i64-vec) (buf str) (tau i64) (i i64) (end i64)) -> (!i64-vec 12)
-    (if (fx= i end)
+    (if (fx>= i end)
       out
       (let ((w (fxand (ball-lanes pos buf tau (fx* i 5) 0 0) 1125899906842623)))
         (ball-words (put out i w) pos buf tau (fx+ i 1) end))))
