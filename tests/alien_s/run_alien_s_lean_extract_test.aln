@@ -13,7 +13,7 @@
 ;;;      Typed Alien-S fixtures (bounds, struct-layout, MMIO, atomics, ISR, sysreg, variable-capture)
 ;;;      plus documented Track B v1 exclusions (mixed RAM+MMIO slices and excluded ISA ops).
 ;;;   7. Linear extraction scaling of division chains.
-;;;   8. Live semantic mutants of all four extracted modules (alien_s_lean_mutants_test.aln), always the full set.
+;;;   8. Live semantic mutants of all five extracted modules (alien_s_lean_mutants_test.aln), always the full set.
 ;;; Usage: run_alien_s_lean_extract_test.aln [--lean FILE] [--jobs N] [--require-lean]
 ;;; With `--require-lean` or `ALIEN_REQUIRE_LEAN=1` a missing Lean fails; an unusable `--lean FILE` always fails.
 
@@ -518,6 +518,45 @@
                 "--jobs" (str (vm/RunOpts-jobs (g/GateOpts-run o))))
           (append (if (null lean-bin) nil (list "--lean" lean-bin)) (if (g/GateOpts-required o) (list "--require-lean") nil))))
 
+;; One hanging-mutant-only invocation, with the exit code and diagnostic the shared gate would give it.
+;; The hanging mutant runs outside the gate, so the runner has to make the gate's argument and Lean
+;; checks itself before it chooses a path.
+(def- runner-arg-row ((dir str) (label str) (want i64) (substr str) (extra (list str)) (require str))
+    -> bool (!io !fs-ro !exec)
+  (let* ((env (list (cons "HOME" dir) (cons "PATH" "/usr/bin:/bin") (cons "LEAN_BIN" nil)
+                    (if (equal require "") (cons "ALIEN_REQUIRE_LEAN" nil) (cons "ALIEN_REQUIRE_LEAN" require))))
+         (r (sh/exec-timeout 300 env
+              (append (list "./build/alien-run" "--lib-dir" "lib" "--lib-dir" "bench/verify"
+                            "tests/alien_s/alien_s_lean_mutants_test.aln"
+                            "--only" "mobile.am_ios_s_grow_cap.hangs")
+                      extra)
+              ""))
+         (out (cat (at r 1) (at r 2))))
+    (if (and (fx= (at r 0) want) (s/contains out substr))
+      (aslt-check label t)
+      (error (cat "[FAIL] " label ": expected rc=" (str want) " and '" substr "', got rc=" (str (at r 0)) "\n" out)))))
+
+;; Test 8b: Selecting only the hanging mutant still fails on bad arguments and on a required or named
+;; Lean that isn't there. The two required cases need a machine without a system Lean, since discovery
+;; probes the system directories whatever HOME and PATH say.
+(def- test-mutant-runner-args ((dir str)) -> bool (!io !fs !exec)
+  (let* ((d (cat dir "/t8_runner_args"))
+         (_mk (sh/mkdir-p d))
+         (system-lean (or (sh/file-p "/usr/bin/lean") (sh/file-p "/bin/lean") (sh/file-p "/usr/local/bin/lean"))))
+    (if system-lean
+      (print "[SKIP] mutant runner required-Lean rows: a system Lean is installed")
+      (progn
+        (runner-arg-row d "hanging-only --require-lean without Lean fails" 1 "Lean 4.36.0 is required"
+          (list "--require-lean") "")
+        (runner-arg-row d "hanging-only ALIEN_REQUIRE_LEAN=1 without Lean fails" 1 "Lean 4.36.0 is required"
+          nil "1")))
+    (runner-arg-row d "hanging-only --lean /does/not/exist fails" 1 "Lean 4.36.0 is required"
+      (list "--lean" "/does/not/exist") "")
+    (runner-arg-row d "hanging-only --jobs 0 is a bad argument" 2 "invalid --jobs value" (list "--jobs" "0") "")
+    (runner-arg-row d "hanging-only --unknown-option is a bad argument" 2 "unknown argument"
+      (list "--unknown-option") "")
+    t))
+
 ;; Bounded child specs of the queued Lean checks.
 (def- lean-check-specs ((checks LeanChecks) (lean-bin str) (acc (list any))) -> (list any)
   (if (null checks) (reverse acc)
@@ -548,9 +587,10 @@
          (_n (test-negative-cli-rejections alien dir))
          (c5 (test-conformance-positive alien dir))
          (_c (test-conformance-negative alien dir))
+         (_a (test-mutant-runner-args dir))
          (c7 (test-div-linear-scaling alien dir))
          (checks (append c1 (append c2 (append c3 (append c3b (append c5 c7))))))
-         (label "live Lean mutants of all four extracted modules")
+         (label "live Lean mutants of all five extracted modules")
          (suite (vec label (mutant-suite-argv o lean-bin) nil nil 900)))
     (if (null lean-bin)
       (progn (print-skips (append checks (list (cons label nil))))

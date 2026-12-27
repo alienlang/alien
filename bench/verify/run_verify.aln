@@ -3564,7 +3564,14 @@
          (list "--file" "bench/alien_os/alienfs_s2_leaves.aln"
                "--quoted-def" "afs-s2-src"
                "--import-prelude" "--module" "AlienOS.ExtractedAlienFsS2"))
-    (vec "AlienFsS2Proofs" 'proof "bench/verify/alien_s/AlienFsS2Proofs.lean" nil nil)))
+    (vec "AlienFsS2Proofs" 'proof "bench/verify/alien_s/AlienFsS2Proofs.lean" nil nil)
+    (vec "ExtractedMobileLeaves" 'alien-s-extracted "bench/verify/alien_s/ExtractedMobileLeaves.lean"
+         "lib/db_mobile/adm_store_leaf_s.aln,lib/touch/am_ios_leaf_s.aln"
+         (list "--slice-roots" "--source" "lib/db_mobile/adm_store_leaf_s.aln"
+               "--source" "lib/touch/am_ios_leaf_s.aln"
+               "--roots" "adm_s_slot_plan,am_ios_s_grow_cap"
+               "--import-prelude" "--module" "AlienMobile.ExtractedLeaves"))
+    (vec "MobileLeavesProofs" 'proof "bench/verify/alien_s/MobileLeavesProofs.lean" nil nil)))
 
 ;; Translation Validation Lean 4 proof modules (bench/verify/tv/*.lean, Init-only, 0 sorry, 0 custom axioms).
 (def rv-tv-modules ()
@@ -11578,6 +11585,17 @@
                                  "' (expected " want ", got " got ")"))
                  (rv-check-dual-body-defs-loop norm (cdr pins) label))))))))))
 
+;; Statement SHA-256 pins for bench/verify/alien_s/MobileLeavesProofs.lean (7 public theorems).
+(def rv-alien-s-mobile-pins ()
+  (list
+    (cons "adm_slot_fast_single_requires_full_and_missing" "90be8e89720a00bf63822d88ff79cf095355a65b6b2ca5f8a6668e8d99136aa7")
+    (cons "adm_slot_negative_rank_refused" "fdee0f34c8d143f08cdb157ae83061f9675a418919051705ed6811a27e6bde28")
+    (cons "adm_slot_cached_pick_wins" "6a870a10da1be7ea1e430356c44b0c6d686277def335bc31997c163c57618fbe")
+    (cons "adm_slot_pick_is_newer_valid_slot" "43cd623bae05934a41d377b0dafefc5006c90dd128b8dd99c0abb61d25354eea")
+    (cons "adm_slot_retry_requires_failure_and_full_slot" "a198219bea6a6f58d43679a44911ff62242975d4ae4aafab325eb2726eb49fff")
+    (cons "am_ios_grow_cap_bounds" "c18387f7aeb30d60942d2798da36293cd98b115f2731ba6985de195dc26ef39f")
+    (cons "am_ios_grow_cap_succeeds_when_it_fits" "11836ea9b3ac39ac323b72874426bee2705afa7792de37d5fa1c9f0cccffc5bf")))
+
 ;; Returns (namespace-prefix . pin-list) for an Alien-S Lean file with pinned public theorems, or nil.
 (def rv-alien-s-pins-for (label)
   (cond
@@ -11587,6 +11605,7 @@
     ((equal label "DualBodyLeafContract.lean") (cons "AlienRuntime.DualBodyLeafContract." (rv-alien-s-dual-body-pins)))
     ((equal label "IsrAtomicsProofs.lean") (cons "AlienOS.IsrAtomicsProofs." (rv-alien-s-isr-pins)))
     ((equal label "AlienFsS2Proofs.lean") (cons "AlienOS.AlienFsS2Proofs." (rv-alien-s-afs-pins)))
+    ((equal label "MobileLeavesProofs.lean") (cons "AlienMobile.MobileLeavesProofs." (rv-alien-s-mobile-pins)))
     (t nil)))
 
 ;; Converts raw 32-byte digest to 64 lowercase hex characters.
@@ -12580,7 +12599,8 @@
     ((or (equal label "ExtractedA64Hal.lean")
          (equal label "ExtractedRuntimeLeaves.lean")
          (equal label "ExtractedIsrAtomics.lean")
-         (equal label "ExtractedAlienFsS2.lean"))
+         (equal label "ExtractedAlienFsS2.lean")
+         (equal label "ExtractedMobileLeaves.lean"))
      (let* ((imps (rv-lean-file-imports raw))
             (bad (rv-first-disallowed-import imps (list "Init" "AlienSModel"))))
        (cond
@@ -12632,6 +12652,17 @@
           (cons 'err (cat label ": missing mandatory 'import AlienSModel'")))
          ((null (member "ExtractedAlienFsS2" imps))
           (cons 'err (cat label ": missing mandatory 'import ExtractedAlienFsS2'")))
+         (t (cons 'ok nil)))))
+    ((equal label "MobileLeavesProofs.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienSModel" "ExtractedMobileLeaves"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict Alien-S Init-only allowlist")))
+         ((null (member "AlienSModel" imps))
+          (cons 'err (cat label ": missing mandatory 'import AlienSModel'")))
+         ((null (member "ExtractedMobileLeaves" imps))
+          (cons 'err (cat label ": missing mandatory 'import ExtractedMobileLeaves'")))
          (t (cons 'ok nil)))))
     ((not (null (rv-tv-allowed-imports label)))
      (let* ((imps (rv-lean-file-imports raw))

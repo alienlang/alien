@@ -1,9 +1,10 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
 ;;; tests/alien_s/alien_s_lean_mutants_test.aln -- Live semantic mutants of the sources behind the Alien-S Lean proofs.
-;;; Three modules cover code that ships or runs elsewhere: the portable runtime leaves that the compiler emits
+;;; Four modules cover code that ships or runs elsewhere: the portable runtime leaves that the compiler emits
 ;;; (src/xa_air_rt_w1_*.aln), the AArch64 HAL leaves of the AlienOS example (examples/alien_os/unified_a64/) and the AlienFS
-;;; S2 leaves that the AlienFS benchmark compiles (bench/alien_os/). The fourth, ExtractedIsrAtomics, covers the
-;;; standalone freestanding fixture bench/verify/alien_s/isr_atomics_fixture.aln. That fixture exercises the atomic and ISR
+;;; S2 leaves that the AlienFS benchmark compiles (bench/alien_os/), and the sliced mobile leaves that
+;;; AlienDB Mobile and the iOS reconciler ship (lib/db_mobile/, lib/touch/). The fifth, ExtractedIsrAtomics,
+;;; covers the standalone freestanding fixture bench/verify/alien_s/isr_atomics_fixture.aln. That fixture exercises the atomic and ISR
 ;;; semantics of the extractor; no kernel or driver calls it, so its kills say nothing about a shipped spinlock.
 ;;; Usage: build/alien-run --lib-dir lib --lib-dir bench/verify tests/alien_s/alien_s_lean_mutants_test.aln [--lean FILE] [--jobs N]
 ;;;        [--only ID,...] [--require-lean]
@@ -13,6 +14,9 @@
 
 (import lean_mutant_gate :as g)
 (import lean_source_manifest :as m)
+(import sh :as sh)
+(import str :as s)
+(import verify_mutants :as vm)
 
 ;; Comparable projections of leaf results plus constant-reply environments, since slices and traps have no equality test.
 (def- result-helpers () -> str
@@ -211,6 +215,259 @@
       (vec "cow_snapshot_pin_s2~layout" "afs_s2_snap_pin_positive_witness" "(struct-layout Cid32 (r0 u64) (r1 u64)"
            "(struct-layout Cid32 (r1 u64) (r0 u64)" "h"))))
 
+;; Public definitions of the store leaf outside the slot planner. Raw pointers dominate, and the two
+;; safety-critical neighbours need model features that do not exist yet, so neither is approximated.
+(def- adm-skipped () -> (list (pair str str))
+  (list
+    (cons (cat "adm_s_store_fmt_name adm_s_ed_scan_step adm_s_ed_fast_slot_plan adm_s_open_ed_eval "
+                 "adm_s_destroy_plan_editions adm_s_store_handle_guard adm_s_admr_verify_hdr "
+                 "adm_s_read_rc adm_s_classify_abi_reply adm_s_serve_pack_cmd adm_s_open_flow_plan "
+                 "adm_s_core_op_plan adm_s_pu16 adm_s_pu32 adm_s_pu64 adm_s_put_le "
+                 "adm_s_adrs_verify_step adm_s_admn_seg_meta_and_seal adm_s_admq_policy "
+                 "adm_s_vec_meta_encode adm_s_seal_key_cfg_check adm_s_ed_classify_state "
+                 "adm_s_core_op_guard adm_s_verify_sealed_inner_v1 adm_s_fault_check "
+                 "adm_s_create_check_editions adm_s_vec_heap_upsert adm_s_seal_io_plan "
+                 "adm_s_store_log_update adm_s_store_policy adm_s_ckpt_meta_plan "
+                 "adm_s_core_lifecycle_plan")
+          "takes raw (ptr ...) parameters, which alien-lean --alien-s does not model")
+    (cons "adm_s_ed_flow"
+          "drives the durable edition protocols from a const-table, and the Lean model has no table-ref semantics yet")
+    (cons "adm_s_open_adopt"
+          "publishes an edition with slice-memcpy!, which the Lean model does not support yet")
+    (cons "adm_s_seal_reply" "maps sealing replies, and sealing stays with the crypto proofs")
+    (cons "adm_s_file_step"
+          "steps the open-handle file operations through helpers whose memory cond expressions the Lean model does not support yet")
+    (cons (cat "adm_s_boot_id_op adm_s_put_u64_dec adm_s_put_i64_dec adm_s_slice_eq_ci "
+                 "adm_s_destroy_one_ed adm_s_map_status adm_s_open_bind_reply adm_s_sync_io "
+                 "adm_s_exit_trap adm_s_live adm_s_exec_plan adm_s_ptr_table_op adm_s_parse_log_prefix "
+                 "adm_s_sync_cap adm_s_prepare_plan")
+          "extractable with --slice-roots, but this suite proves only the manifest slot planner so far")))
+
+;; The iOS reconciler keeps its index, nodes and child arrays behind raw pointers, so capacity growth is
+;; the one array policy the extractor can reach today.
+(def- ios-skipped () -> (list (pair str str))
+  (list
+    (cons (cat "am_ios_s_index_get am_ios_s_index_op am_ios_s_index_rehash am_ios_s_pending_rm "
+                 "am_ios_s_pending_op am_ios_s_node_find am_ios_s_node_life am_ios_s_children_op "
+                 "am_ios_s_node_op am_ios_s_validate_lazy am_ios_s_pass1_prop am_ios_s_pass1_scroll "
+                 "am_ios_s_check_present am_ios_s_tree_walk am_ios_s_modal_tag am_ios_s_present "
+                 "am_ios_s_ammq_op am_ios_s_utf8_ok am_ios_s_valid_uri am_ios_s_dl_op "
+                 "am_ios_s_amev_write am_ios_s_event_op am_ios_s_nsv_str")
+          "takes raw (ptr ...) parameters, which alien-lean --alien-s does not model")
+    (cons "am_ios_s_sat_add am_ios_s_validate_misc"
+          "extractable with --slice-roots, but this suite proves only capacity growth so far")))
+
+(def- mobile () -> g/Target
+  (g/make-Target "mobile" "ExtractedMobileLeaves" "MobileLeavesProofs" "AlienMobile.MobileLeavesProofs"
+    "alien-s-mobile-leaves" nil "" ""
+    (list (m/make-Source "lib/db_mobile/adm_store_leaf_s.aln" "adm_s_slot_plan" "" (adm-skipped))
+          (m/make-Source "lib/touch/am_ios_leaf_s.aln" "am_ios_s_grow_cap" "" (ios-skipped)))
+    (list "--alien-s" "--slice-roots" "--source" "lib/db_mobile/adm_store_leaf_s.aln"
+          "--source" "lib/touch/am_ios_leaf_s.aln" "--roots" "adm_s_slot_plan,am_ios_s_grow_cap"
+          "--import-prelude" "--module" "AlienMobile.ExtractedLeaves")
+    (result-helpers)))
+
+;; Production faults for the slot planner. The first fault in each pair breaks what a result implies, and
+;; the second breaks when that result has to happen at all, since one direction alone let both through.
+(def- mobile-slot-rows () -> (list g/Row)
+  (list
+    (vec "adm_s_slot_plan" "adm_slot_fast_single_requires_full_and_missing"
+         "(and (= a 65536) (= b -1))" "(and (= a 65536) (= b 0))"
+         "(h (sWord 65536) (sWord 0) (sWord 0)).1.mp rfl")
+    (vec "adm_s_slot_plan~fast-pair" "adm_slot_fast_single_requires_full_and_missing"
+         "(if (and (= a 65536) (= b -1)) (return 0))" "(if (and (= a 65536) (= b -1)) (return 2))"
+         "congrArg valueOf ((h (sWord 65536) (sWord (-1)) (sWord 0)).1.mpr (And.intro rfl (And.intro rfl rfl)))")
+    (vec "adm_s_slot_plan~negative" "adm_slot_negative_rank_refused"
+         "(if (or (< a 0) (< b 0)) (return -17))" "(if (or (< a -17) (< b 0)) (return -17))"
+         "congrArg valueOf (h (sWord (-1)) (sWord 0) (sWord 2) (by decide))")
+    (vec "adm_s_slot_plan~cached" "adm_slot_cached_pick_wins"
+         "(if (u< hint 2) (return hint))" "(if (u< hint 2) (return (- 1 hint)))"
+         "congrArg valueOf (h (sWord 5) (sWord 5) (sWord 0) (by decide) (by decide) (Or.inl rfl))")
+    (vec "adm_s_slot_plan~pick" "adm_slot_pick_is_newer_valid_slot"
+         "(return (if (> a b) 0 1))" "(return (if (< a b) 0 1))"
+         "(h (sWord 5) (sWord 3)).2.1.mp rfl")
+    (vec "adm_s_slot_plan~tie" "adm_slot_pick_is_newer_valid_slot"
+         "(if (= a b) (return 2))" "(if (= a b) (return -17))"
+         "congrArg valueOf ((h (sWord 5) (sWord 5)).2.2.mpr (And.intro (by decide) rfl))")
+    (vec "adm_s_slot_plan~retry" "adm_slot_retry_requires_failure_and_full_slot"
+         "(if (or (= hint 0) (= hint -13)) (return hint))" "(if (or (= hint 0) (= hint -12)) (return hint))"
+         "(h (sWord 65536) (sWord 0) (sWord (-13)) (by decide)).1.mp rfl")
+    (vec "adm_s_slot_plan~no-retry" "adm_slot_retry_requires_failure_and_full_slot"
+         "(return (if (or (= a 65536) (= b 65536)) 2 hint))" "(return hint)"
+         (cat "congrArg valueOf ((h (sWord 65536) (sWord 0) (sWord (-1)) (by decide)).1.mpr "
+              "(And.intro (by decide) (And.intro (by decide) (Or.inl rfl))))"))))
+
+;; A refutation of a growth claim at concrete inputs. The claim says an answer exists, so the term takes
+;; that answer apart and sets it against what the mutated leaf actually returns.
+(def- grow-refute ((call str) (args str) (res str)) -> str
+  (cat "show (0 : Nat) = 1 from by\n"
+       "    cases " call " with\n"
+       "    | intro r hh =>\n"
+       "      have hr := hh.1\n"
+       "      have hb := hh.2\n"
+       "      have e : am_ios_s_grow_cap " args " = SRes.ok " res " () := rfl\n"
+       "      rw [e] at hr\n"
+       "      injection hr with hr\n"
+       "      subst hr\n"
+       "      exact absurd hb (by decide)"))
+
+(def- mobile-grow-rows () -> (list g/Row)
+  (list
+    (vec "am_ios_s_grow_cap" "am_ios_grow_cap_bounds"
+         "(if (> c max_cap) (set! c max_cap))" "(if (> c max_cap) (set! c (+ max_cap 1)))"
+         (grow-refute "h (sWord 100) (sWord 10) (sWord 16) (sWord 64) (sWord 1)"
+           "(sWord 100) (sWord 10) (sWord 16) (sWord 64) (sWord 1)" "(sWord 65)"))
+    (vec "am_ios_s_grow_cap~refuses" "am_ios_grow_cap_succeeds_when_it_fits"
+         "(if (<= bytes 0) (return 0))" "(if (<= bytes 16) (return 0))"
+         (grow-refute (cat "h (sWord 0) (sWord 1) (sWord 16) (sWord 64) (sWord 1) "
+                           "(by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)")
+           "(sWord 0) (sWord 1) (sWord 16) (sWord 64) (sWord 1)" "(sWord 0)"))))
+
+;; The hanging growth fault, which the shared gate cannot judge. That gate rechecks every kill with the
+;; answers of exhausted recursion sealed behind an unknown function, and an unknown answer might always
+;; have been the capacity the claim wants. This check goes the other way: it seals the amount of fuel
+;; instead, so the kernel has to refute the frozen claim for every fuel at once. A loop that merely needs
+;; longer than `defaultFuel` would not pass, and a loop that never moves does, by induction on the fuel.
+(def- hanging-term () -> str
+  (cat "show (0 : Nat) = 1 from by\n"
+       "    have lh : forall fuel : Nat, am_ios_s_grow_cap_loop_0 fuel (sWord 32) (sWord 64) (sWord 64) (sWord 16)"
+       " = SRes.outOfFuel () := by\n"
+       "      intro fuel\n"
+       "      induction fuel with\n"
+       "      | zero => rfl\n"
+       "      | succ fuel ih =>\n"
+       "        unfold am_ios_s_grow_cap_loop_0\n"
+       "        simp [ih, (by decide : BitVec.slt (sWord 16) (sWord 64) = true),\n"
+       "          (by decide : BitVec.slt (sWord 32) (sWord 16) = false)]\n"
+       "    have gh : am_ios_s_grow_cap (sWord 0) (sWord 64) (sWord 16) (sWord 64) (sWord 1)"
+       " = SRes.outOfFuel () := by\n"
+       "      unfold am_ios_s_grow_cap\n"
+       "      have hs : sShr (sWord 64) (sWord 1) = sWord 32 := rfl\n"
+       "      simp [hs, lh defaultFuel, (by decide : BitVec.slt (sWord 0) (sWord 0) = false),\n"
+       "        (by decide : BitVec.sle (sWord 64) (sWord 0) = false),\n"
+       "        (by decide : BitVec.sle (sWord 16) (sWord 0) = false),\n"
+       "        (by decide : BitVec.sle (sWord 1) (sWord 0) = false),\n"
+       "        (by decide : BitVec.slt (sWord 64) (sWord 64) = false),\n"
+       "        (by decide : BitVec.slt (sWord 64) (sWord 16) = false)]\n"
+       "    cases h (sWord 0) (sWord 64) (sWord 16) (sWord 64) (sWord 1) (by decide) (by decide) (by decide)\n"
+       "        (by decide) (by decide) (by decide) (by decide) with\n"
+       "    | intro r hh =>\n"
+       "      rw [gh] at hh\n"
+       "      exact absurd hh.1 (by simp)"))
+
+;; The case the hanging check builds its frozen claim from, in the gate's own terms.
+(def- hanging-case () -> g/Case
+  (car (g/cases (mobile) "lib/touch/am_ios_leaf_s.aln"
+         (list (vec "am_ios_s_grow_cap~hangs" "am_ios_grow_cap_succeeds_when_it_fits"
+                    "(while (< c need) (if (> c half) (set! c max_cap) (set! c (shl c 1))))"
+                    "(while (< c need) (if (> c half) (set! c max_cap) (set! c c)))"
+                    (hanging-term))))))
+
+;; One bounded command, reported by name when it fails.
+(def- hanging-step ((label str) (env (list (pair str str))) (argv (list str))) -> str (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 600 env argv "")))
+    (if (fx= (at r 0) 0) (at r 1) (cat "FAILED " label ": " (at r 1) (at r 2)))))
+
+;; Plant `(set! c c)` in the doubling loop, re-extract, and refute the frozen success claim under a model
+;; whose fuel is unknown. Returns the complaint, or "" when the kernel refutes it cleanly.
+(def- hanging-check ((lean str) (dir str)) -> str (!fs !fs-ro !exec !try)
+  (let* ((c (hanging-case))
+         (ed (g/case-edit c))
+         (ol (cat dir "/olean"))
+         (src (cat dir "/am_ios_leaf_s.aln"))
+         (ext (cat dir "/ExtractedMobileLeaves.lean"))
+         (model (cat dir "/AlienSModel.lean"))
+         (env (list (cons "LEAN_PATH" ol))))
+    (bind ((ok bool) (body str))
+        (vm/replace-unique (sh/read-file-or "lib/touch/am_ios_leaf_s.aln" "")
+          (vm/MutantEdit-needle ed) (vm/MutantEdit-repl ed))
+      (bind ((mok bool) (mbody str))
+          (vm/replace-unique (sh/read-file-or "bench/verify/alien_s/AlienSModel.lean" "")
+            "def defaultFuel : Nat := 2 ^ 64" "opaque defaultFuel : Nat := 2 ^ 64")
+        (cond
+          ((not ok) "the hanging edit does not match exactly one occurrence")
+          ((not mok) "the model does not declare defaultFuel as expected")
+          ((not (and (sh/mkdir-p ol) (sh/write-atomic src body 420) (sh/write-atomic model mbody 420)
+                     (sh/write-atomic (cat dir "/Refute.lean")
+                       (g/refute-source c (sh/read-file-or "bench/verify/alien_s/MobileLeavesProofs.lean" "")) 420)))
+           "cannot write the hanging case files")
+          (t
+           (let* ((s1 (hanging-step "extraction" nil
+                        (list "./build/alien-lean" "--alien-s" "--slice-roots"
+                              "--source" "lib/db_mobile/adm_store_leaf_s.aln" "--source" src
+                              "--roots" "adm_s_slot_plan,am_ios_s_grow_cap" "--import-prelude"
+                              "--module" "AlienMobile.ExtractedLeaves" "--out" ext)))
+                  (changed (not (equal (sh/read-file-or ext "") (sh/read-file-or "bench/verify/alien_s/ExtractedMobileLeaves.lean" ""))))
+                  (s2 (if (s/starts-with s1 "FAILED") s1
+                        (hanging-step "model" env (list lean "--threads=1" "-DwarningAsError=true" "-R" dir
+                                                         "-o" (cat ol "/AlienSModel.olean") model))))
+                  (s3 (if (s/starts-with s2 "FAILED") s2
+                        (hanging-step "extraction compile" env
+                          (list lean "--threads=1" "-DwarningAsError=true" "-R" dir
+                                "-o" (cat ol "/ExtractedMobileLeaves.olean") ext))))
+                  (s4 (if (s/starts-with s3 "FAILED") s3
+                        (hanging-step "refutation" env
+                          (list lean "--threads=1" "-DwarningAsError=true" (cat dir "/Refute.lean"))))))
+             (cond
+               ((not changed) "the hanging edit does not change the extraction")
+               ((s/starts-with s4 "FAILED") s4)
+               ((vm/check-refute-axioms-ok? s4 (list "AlienMobile.MobileLeavesProofs.frozen_claim_refuted")) "")
+               (t (cat "the hanging refutation is not axiom-clean: " s4))))))))))
+
+;; The hanging mutant's id, which the shared gate doesn't know because it needs its own model.
+(def- hanging-id () -> str "mobile.am_ios_s_grow_cap.hangs")
+
+;; Split that id out of `--only`, returning whether it was asked for, whether the gate still has work, and
+;; the arguments the gate should see. A run that asks for nothing else mustn't reach the gate at all, since
+;; dropping `--only` outright would run every mutant.
+(def- split-hanging ((args (list str))) -> (values bool bool (list str))
+  (split-hanging-walk args nil nil nil))
+
+;; Walk the arguments once, rewriting each `--only` list without the hanging id and dropping one it empties.
+(def- split-hanging-walk ((args (list str)) (asked bool) (rest bool) (acc (list str)))
+    -> (values bool bool (list str))
+  (cond
+    ((null args) (values asked rest (reverse acc)))
+    ((and (equal (car args) "--only") (pairp (cdr args)))
+     (let* ((ids (s/split-str (nth 1 args) ","))
+            (kept (drop-hanging ids nil)))
+       (split-hanging-walk (cdr (cdr args)) (or asked (pairp (member (hanging-id) ids)))
+         (or rest (pairp kept))
+         (if (pairp kept) (cons (string-join kept ",") (cons "--only" acc)) acc))))
+    (t (split-hanging-walk (cdr args) asked rest (cons (car args) acc)))))
+
+;; Ids other than the hanging mutant's, in the order they were given.
+(def- drop-hanging ((ids (list str)) (acc (list str))) -> (list str)
+  (cond ((null ids) (reverse acc))
+        ((equal (car ids) (hanging-id)) (drop-hanging (cdr ids) acc))
+        (t (drop-hanging (cdr ids) (cons (car ids) acc)))))
+
+;; The shared gate's argument and Lean checks, run before the selection splits anything off. A run that
+;; asks only for the hanging mutant never reaches the gate, so without this it would swallow bad
+;; arguments and a required or named Lean that isn't there. Returns the exit code to stop with, or -1
+;; and the Lean to use, which stays empty when Lean is absent and optional.
+(def- preflight ((args (list str))) -> (values i64 str) (!io !fs-ro !exec !try)
+  (bind ((ok bool) (o g/GateOpts) (err str)) (g/parse-gate-opts args)
+    (let ((asked (vm/RunOpts-lean-bin (g/GateOpts-run o))))
+      (bind ((found bool) (lean str) (ver str)) (vm/discover-lean asked "4.36.0")
+        (cond
+          ((not ok) (print-err (cat "[FAIL] Alien-S Lean mutants: " err)) (values 2 ""))
+          ((and (not found) (or (g/GateOpts-required o) (not (equal asked ""))))
+           (print (cat "[FAIL] Alien-S Lean mutants: Lean 4.36.0 is required (" ver ")")) (values 1 ""))
+          (t (values -1 (if found lean ""))))))))
+
+;; Run the hanging check with the Lean the preflight settled on, skipping only when it's absent and optional.
+(def- hanging-run ((lean str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal lean "")
+    (progn (print "[SKIP] hanging growth mutant: lean 4.36.0 not found") 0)
+    (g/with-owned-temp "lean-hanging-mutant"
+      (lambda ((dir str)) -> i64
+        (let ((why (hanging-check lean dir)))
+          (print (if (equal why "")
+                   "[PASS] mutant mobile.am_ios_s_grow_cap.hangs: KILLED am_ios_grow_cap_succeeds_when_it_fits refuted for every fuel"
+                   (cat "[FAIL] mutant mobile.am_ios_s_grow_cap.hangs: " why)))
+          (if (equal why "") 0 1))))))
+
 ;; Behavior-preserving edits: comments leave extraction fresh, and an equivalent guard breaks the proof script but the
 ;; claim still holds, so it is never a kill. Its last column proves the claim over the edited source.
 (def- controls () -> (list g/Case)
@@ -225,12 +482,15 @@
   (append (g/controls-of (isr) (isr-source) "NO-OP"
             (list (vec "control~comment" "isr_counter_inc_rejects_short" "(return (atomic-xadd-u64! ctr 0 delta))"
                        "(return  (atomic-xadd-u64! ctr 0 delta))" "h")))
+  (append (g/controls-of (mobile) "lib/db_mobile/adm_store_leaf_s.aln" "NO-OP"
+            (list (vec "control~comment" "adm_slot_pick_is_newer_valid_slot" "(return (if (> a b) 0 1))"
+                       ";; newer rank wins\n      (return (if (> a b) 0 1))" "h")))
           (g/controls-of (isr) (isr-source) "UNREFUTED"
             (list (vec "isr_counter_inc~equivalent" "isr_counter_inc_rejects_short"
                        "(if (< (len ctr) 8) (return -1))\n  (return (atomic-xadd" "(if (<= (len ctr) 7) (return -1))\n  (return (atomic-xadd"
                        "congrArg valueOf (h (window 7 0) 5#64 (by decide))"
                        (cat "intro c d h\n  unfold isr_counter_inc\n  have e : (sWord 7).toInt = 7 := by decide\n"
-                            "  rw [if_pos (by simp only [BitVec.sle, decide_eq_true_eq]; omega)]")))))))))
+                            "  rw [if_pos (by simp only [BitVec.sle, decide_eq_true_eq]; omega)]"))))))))))
 
 ;; The Alien-S family and its reviewed faults.
 (def- alien-s-suite () -> g/Suite
@@ -239,12 +499,15 @@
     (list "bench/verify/alien_s" "bench/verify/verif_targets.aln")
     (m/make-Family "src" "xa_air_rt_w1_"
       (list (cons "xa_air_rt_w1_sys.aln" "AIR routines for closures, GC, files and sockets; it defines no Typed Alien-S leaf")))
-    (list (rt) (hal) (isr) (fs))
+    (list (rt) (hal) (isr) (fs) (mobile))
     (append (g/cases (rt) "src/xa_air_rt_w1_data_hamt_a.aln" (rt-hamt-rows))
     (append (g/cases (rt) "src/xa_air_rt_w1_data_pvec.aln" (rt-find-rows))
     (append (g/cases (rt) "src/xa_air_rt_w1_num.aln" (rt-scan-rows))
     (append (g/cases (hal) (hal-source) (append (hal-gic-rows) (append (hal-virtio-rows) (hal-priv-rows))))
-    (append (g/cases (isr) (isr-source) (isr-rows)) (g/cases (fs) (fs-source) (fs-rows)))))))
+    (append (g/cases (isr) (isr-source) (isr-rows))
+    (append (g/cases (fs) (fs-source) (fs-rows))
+    (append (g/cases (mobile) "lib/db_mobile/adm_store_leaf_s.aln" (mobile-slot-rows))
+            (g/cases (mobile) "lib/touch/am_ios_leaf_s.aln" (mobile-grow-rows)))))))))
     (controls)))
 
 ;; CLI entry point.
@@ -252,4 +515,12 @@
   (let ((args (cdr (sys-argv))))
     (if (equal args (list "--help"))
       (progn (print "Usage: build/alien-run --lib-dir lib --lib-dir bench/verify tests/alien_s/alien_s_lean_mutants_test.aln [--lean FILE] [--jobs N] [--only ID,...] [--require-lean]") 0)
-      (g/run-suite (alien-s-suite) args))))
+      (bind ((stop i64) (lean str)) (preflight args)
+        (if (fx>= stop 0)
+          stop
+          (bind ((asked bool) (rest bool) (gate-args (list str))) (split-hanging args)
+            (let ((full (and (not asked) (not (pairp (member "--only" args))))))
+              (cond
+                ((and asked (not rest)) (hanging-run lean))
+                (t (let ((rc (g/run-suite (alien-s-suite) gate-args)))
+                     (if (and (fx= rc 0) (or asked full)) (hanging-run lean) rc)))))))))))

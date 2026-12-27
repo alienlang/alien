@@ -854,7 +854,7 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**470** Lean 4 proof files prove **17,640 public / 25,576 total deduplicated theorems** with
+**472** Lean 4 proof files prove **17,647 public / 25,609 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -863,14 +863,14 @@ That total mixes proofs that say something about shipped code with proofs that d
 [provenance class](designs/compiler/lean-provenance-audit.md) of each file. It also covers the two library files under
 [`lib/touch/`](../lib/touch/), and leaves out all 14 negative fixtures, so it does
 not add up to the total above. `run_verify.aln --provenance-audit` fails when a number here is wrong.
-- **Bound to shipped code:** 149 files, 5,897 public theorems. Each file proves facts about definitions that
+- **Bound to shipped code:** 150 files, 5,904 public theorems. Each file proves facts about definitions that
   `alien-lean` extracts from the library, the runtime or the tools, and a gate re-extracts them. If a code change makes
   such a theorem false, the proof stops compiling. The count is per file, and not every theorem has a recorded mutation
   test.
 - **Of those, theorems whose statement never reaches extracted code:** 637. Lean decides this from the compiled
   statement. They are helper lemmas about the prelude, arithmetic or a reference spec. Their statements do not reach extracted
   definitions, so they do not say that shipped code is right.
-- **Of those, over public library code that no other shipped module imports:** 42 files, 1,297 public theorems. Most are
+- **Of those, over public library code that no other shipped module imports:** 43 files, 1,304 public theorems. Most are
   `*_checked` codecs. Users can import these modules, but no other shipped module does, so do not describe their proofs
   as covering code that Alien itself runs. Three more files, the two AlienDB proofs and `DcnLaunchProofs.lean`, rest on
   such modules in part.
@@ -882,7 +882,7 @@ not add up to the total above. `run_verify.aln --provenance-audit` fails when a 
   includes 760 theorems in [`verify_sec_theorems.lean`](../bench/verify/browser/verify_sec_theorems.lean). Twelve of the files
   are mixed: they also hold theorems over extracted code, which do detect regressions, and are counted here because the
   weaker class wins.
-- **Everything else:** 182 files, 3,294 public theorems. Generated modules, the preludes, emitted certificates and
+- **Everything else:** 183 files, 3,294 public theorems. Generated modules, the preludes, emitted certificates and
   models with checked pins or wired differential harnesses.
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
@@ -1546,13 +1546,13 @@ the approved recovery process.
     [`wh_guard.aln`](../examples/alienpic/playground/wh_guard.aln). `make verify-playground` and
     `make verify` also run their production mutant gate
 - **Typed Alien-S (Direct Extracted Leaves & Dual-Body Hardware-Leaf Contract):**
-  - **Directory / Files:** [`bench/verify/alien_s/`](../bench/verify/alien_s/) (`AlienSModel`, `ExtractedA64Hal`, `A64HalRefinementProofs`, `ExtractedRuntimeLeaves`, `RuntimeLeavesProofs`, `DualBodyLeafContract`, `ExtractedIsrAtomics`, `IsrAtomicsProofs`, `ExtractedAlienFsS2`, `AlienFsS2Proofs`)
-  - **Files:** 10
-  - **Public Theorems:** 176
-  - **Total Theorems:** 350
+  - **Directory / Files:** [`bench/verify/alien_s/`](../bench/verify/alien_s/) (`AlienSModel`, `ExtractedA64Hal`, `A64HalRefinementProofs`, `ExtractedRuntimeLeaves`, `RuntimeLeavesProofs`, `DualBodyLeafContract`, `ExtractedIsrAtomics`, `IsrAtomicsProofs`, `ExtractedAlienFsS2`, `AlienFsS2Proofs`, `ExtractedMobileLeaves`, `MobileLeavesProofs`)
+  - **Files:** 12
+  - **Public Theorems:** 183
+  - **Total Theorems:** 383
   - **Make Target / Notes:** `make verify-alien-s-extract` (also run by `make verify`; plus
     `make verify-hw-leaves` for cross-pillar A/B parity); byte-exact
-    `build/alien-lean --alien-s ... --check` freshness across 5 generated files, Init-only Lean 4.36.0
+    `build/alien-lean --alien-s ... --check` freshness across 6 generated files, Init-only Lean 4.36.0
     `AlienSModel` prelude including universal `sPopcntSwar_eq_sPopcnt`, exact MMIO/sysreg/stride-walk trace
     proofs over all 13 extracted AArch64 HAL leaves, 16 proofs over 5 extracted `(attrs isr)` atomic
     spinlock/counter leaves, 40 safety & functional proofs over all 7 extracted AlienFS S2 data-plane leaves
@@ -1562,7 +1562,19 @@ the approved recovery process.
     runtime leaves `rt_w1d_eq_bytes_raw` (portable/AArch64; x86-64 uses hand-assembled SSE2),
     `rt_w1d_cmp_bytes`, `rt_w1d_find_byte_raw`, and `rt_w1n_scan_dec_exp` (`<= 10^15 + 9`), and 20 universal
     dual-body / multi-tier / bounded-error / rejection-parity hardware-leaf refinement theorems in
-    `DualBodyLeafContract`, with 176/176 `#print axioms` and SHA-256 statement pins; see
+    `DualBodyLeafContract`, plus 7 theorems over two shipped mobile planners sliced out of mixed
+    raw-pointer leaves, with planted production faults for the converses as well, so a planner that simply refuses does not pass. The
+    slot guarantees differ by phase, and none of them says a pick is always the newer slot: phase 0 opens one
+    slot exactly when there is no key hint, that slot is full and the other is missing; phase 1 refuses a
+    negative rank, then returns a cached pick of 0 or 1 as it stands, so a tie with hint 0 picks slot 0 even
+    though neither slot is newer, and only with both slots in play does it pick the strictly newer rank or
+    answer 2 on a tie; phase 2, for a status of at most 0, retries as a pair exactly after a failed single send that was not a poison,
+    with a full slot to reread. `am_ios_s_grow_cap` always finishes with either a refusal or a capacity
+    covering the need within the maximum, whose bytes are positive and fit an `i64`. The nonzero guarantee
+    depends on more than the allocation fitting: the current capacity must be nonnegative, the need, initial
+    capacity, maximum and element size must be positive with the need within the maximum, and maximum times
+    element size must stay below `2^63`. A loop that stops doubling is refuted for every amount of fuel, with
+    183/183 `#print axioms` and SHA-256 statement pins; see
     [Typed Alien-S](alien-s.md) and [Dual-Body Verified Hardware Leaves](verified-hardware-leaves.md)
 - **Zstandard RFC 8878 (Extracted + Operational Models):**
   - **Directory / Files:** [`bench/verify/zstd/`](../bench/verify/zstd/) (`ZstdFseExtracted`, `ZstdFrameExtracted`, `ZstdFseHuffProof`, `ZstdSeqFrameProof`)
@@ -4550,9 +4562,9 @@ the approved recovery process.
     check, `rt_w1s_chk_cap`, is AIR code and is not covered
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **470**
-  - **Public Theorems:** **17,640**
-  - **Total Theorems:** **25,576**
+  - **Files:** **472**
+  - **Public Theorems:** **17,647**
+  - **Total Theorems:** **25,609**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
