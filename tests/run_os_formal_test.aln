@@ -1005,7 +1005,7 @@
   (let ((aos "bench/alien_os/kvm_md/kvm_md_kernels.aln")
         (c "bench/alien_os/kvm_md/kvm_md_c_kernel.h")
         (h "bench/alien_os/kvm_md/kvm_md.h")
-        (ref "lib/os/ref.aln")
+        (ref "lib/os/ref_mods/ref.aln")
         (ipc "lib/os/ref_ipc.aln"))
     (list (vec aos "(while (<= g 4064)")
           (vec aos "(= (bit-or (bit-or (load-u64 dom g) (load-u64 dom (+ g 8))) (bit-or (load-u64 dom (+ g 16)) (load-u64 dom (+ g 24)))) 0)")
@@ -1033,7 +1033,7 @@
 
 ;; Pin T27's SDK mask at each entry point, the returned rights, and the two revoke dispatch guards.
 (def- borrowed-revoke-anchors () -> (list (vec str))
-  (let ((sdk "lib/os.aln") (ref "lib/os/ref.aln"))
+  (let ((sdk "lib/os.aln") (ref "lib/os/ref_mods/ref.aln"))
     (list (vec sdk "(has (get run \"borrowed\") (borrow-key (who run) (slot-of h)))")
           (vec sdk "(if (borrowed-p run h) (fxand mask 191) mask)")
           (vec sdk "((mask (derive-mask run dir (at a 2))) (tr (derive-slot run (dircap-slot dir) mask 0 \"\" path)))")
@@ -1455,7 +1455,7 @@
 ;; Pin the default bounds, allocation/receive rollback, exact reservation accounting, and every unified-table
 ;; edit and crash rule of the T35<->T36 bridge, each with its enclosing definition or neighboring guard.
 (def- sdk-custody-reservation-anchors () -> (list (vec str))
-  (let ((ip "lib/os/ref_ipc.aln") (ref "lib/os/ref.aln"))
+  (let ((ip "lib/os/ref_ipc.aln") (ref "lib/os/ref_mods/ref.aln"))
     (list (vec ref "\"limits\" (map \"caps\" 512 \"frames\" 256 \"queue\" 64)")
           (vec ip "(n (get lim \"frames\")) (q (get lim \"dom_frames\"))) (if (and (fixnump q) (fx>= q 0)) (if (fx< q n) q n) (fx/ (fx+ n 1) 2))")
           (vec ip "(n (get lim \"queue\")) (q (get lim \"dom_xfers\"))) (if (and (fixnump q) (fx>= q 0)) (if (fx< q n) q n) (fx/ (fx+ n 1) 2))")
@@ -1489,7 +1489,7 @@
 ;; Pin owner-first dispatch, the incarnation check, all tombstone writers and non-writers, and the principal gate
 ;; whose verdict and detail belong to the caller (T36).
 (def- sdk-tombstone-anchors () -> (list (vec str))
-  (let ((ip "lib/os/ref_ipc.aln") (ref "lib/os/ref.aln") (life "lib/os/ref_life.aln"))
+  (let ((ip "lib/os/ref_ipc.aln") (ref "lib/os/ref_mods/ref.aln") (life "lib/os/ref_mods/ref_life.aln"))
     (list (vec ip "((or (null fr) (not (equal (get fr \"owner\") (y/principal-dom p)))) (vec nil (foreign-handle-err fr p h k)))")
           (vec ip "(kept (if (and (vecp t1) (fx= (at t1 0) (y/principal-gen p))) (at t1 1) -1))")
           (vec ip "(if (and (fx>= kept 0) (fx<= k kept)) (y/os-err \"ERR_MOVED\" (cat \"handle \" h \" used after move\")) (y/os-err \"ERR_PERM\" (cat \"frame handle \" h \" is not held by caller\")))")
@@ -1510,9 +1510,9 @@
   (let ((wasm "examples/alien_os/os_wasm.aln") (live "examples/alien_os/os_wasm_live.aln")
         (demo "examples/alien_os/web/os_demo.mjs") (be "src/be/wasm/xa_be_wasm.aln"))
     (list (vec "lib/os/sys.aln" "(def os-vec-push ((v (vec any)) (x any)) -> (vec any) (vec-push v x))")
-          (vec "lib/os/ref.aln" "(put st \"audit\" (if (fx< (len a) 64) (vec-push a l) (vec-push (vec-tail a) l)))")
-          (vec "lib/os/ref.aln" "\"caps\" (map) \"frames\" (map) \"queues\" (map) \"xfers\" (map) \"irqs\" (map)")
-          (vec "lib/os/ref.aln" "(vec t (ref-audit st1 (cat \"BOOT: boot_id=\" (str boot-id) (if ro \" framed_ro\" \"\"))))")
+          (vec "lib/os/ref_mods/ref.aln" "(put st \"audit\" (if (fx< (len a) 64) (vec-push a l) (vec-push (vec-tail a) l)))")
+          (vec "lib/os/ref_mods/ref.aln" "\"caps\" (map) \"frames\" (map) \"queues\" (map) \"xfers\" (map) \"irqs\" (map)")
+          (vec "lib/os/ref_mods/ref.aln" "(vec t (ref-audit st1 (cat \"BOOT: boot_id=\" (str boot-id) (if ro \" framed_ro\" \"\"))))")
           (vec wasm "(boot-p (json/json-null-p st))")
           (vec wasm "(t (with-arena (step-request (ffi-read-str in-ptr in-len) out-buf out-cap)))")
           (vec wasm "(sh/os-exec-cmd (if boot-p (k/os-boot) st) cmd)")

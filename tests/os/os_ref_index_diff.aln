@@ -9,6 +9,7 @@
 ;;; non-disclosure, per-domain frame quota, per-sender reservation cap) by plain scans of the authoritative
 ;;; tables, and a dedicated lockstep probe exercises each of those rules on indexed and unindexed candidates.
 
+(import devtools.os_ref_lookup :as orl)
 (import sh :as sh)
 (import str :as s)
 (export xa-cli-main)
@@ -18,31 +19,6 @@
   (let ((res (sh/exec-timeout secs nil argv nil)))
     (if (fx= (at res 0) 0) (at res 1)
       (error (cat "command failed (" (str (at res 0)) "): " (str argv) "\n" (at res 1) (at res 2))))))
-
-;; Strip legacy `exp.` module/import prefixes from historical git revisions before the lib/ flatten.
-(def- strip-legacy-exp ((src str)) -> str
-  (s/replace-all (s/replace-all src "(module exp." "(module ") "(import exp." "(import "))
-
-;; Baseline candidates for `os_<stem>`: canonical `os/<stem>.aln`, then flat `os_<stem>.aln`, then historical `exp/`.
-(def- base-rels ((stem str)) -> (list str)
-  (list (cat "os/" stem ".aln") (cat "os_" stem ".aln") (cat "exp/os_" stem ".aln")))
-
-;; First readable baseline among `rels` under `--base-lib`, or via `git show <base-rev>:lib/<rel>`.
-(def- load-base-rels ((base-rev str) (base-lib str) (rels (list str))) -> str (!fs-ro !exec)
-  (cond
-    ((null (cdr rels))
-     (if (equal base-lib "") (run 30 (list "git" "show" (cat base-rev ":lib/" (car rels)))) (read-file (cat base-lib "/" (car rels)))))
-    ((equal base-lib "")
-     (let ((r (sh/exec-timeout 30 nil (list "git" "show" (cat base-rev ":lib/" (car rels))) nil)))
-       (if (fx= (at r 0) 0) (at r 1) (load-base-rels base-rev base-lib (cdr rels)))))
-    (t
-     (let ((p (cat base-lib "/" (car rels))))
-       (if (sh/file-p p) (read-file p) (load-base-rels base-rev base-lib (cdr rels)))))))
-
-;; Read baseline module `os_<stem>` from `--base-lib` or `git show <base-rev>`, normalized to dotted `os.` names.
-(def- load-base-src ((base-rev str) (base-lib str) (stem str)) -> str (!fs-ro !exec)
-  (let ((src (strip-legacy-exp (load-base-rels base-rev base-lib (base-rels stem)))))
-    (s/replace-all (s/replace-all src "(module os_" "(module os.") "(import os_" "(import os.")))
 
 ;; Rewrite module and internal import names of the baseline triad into `os_ref*_base`.
 (def- rename-base-src ((src str) (name str)) -> str
@@ -103,30 +79,12 @@
     (check-base-imports (cdr (cdr (car forms))) file)
     src))
 
-;; Copy one regular file from `src` to `dst` via read-file/write-file (never symlinks).
-(def- copy-file ((src str) (dst str)) -> nil (!fs-ro !fs)
-  (write-file dst (read-file src))
-  nil)
-
-;; Return the filename component after the last `/`.
-(def- base-name ((path str)) -> str
-  (let ((parts (s/split-char path "/")))
-    (if (null parts) path (car (reverse parts)))))
-
-;; Copy a list of support modules from `cand-lib` into `dst-lib`.
+;; Copy a list of root support modules from `cand-lib` into `dst-lib`.
 (def- copy-fixed ((cand-exp str) (dst-exp str) (names (list str))) -> nil (!fs-ro !fs)
   (if (null names) nil
     (progn
-      (copy-file (cat cand-exp "/" (car names)) (cat dst-exp "/" (car names)))
+      (orl/copy-regular-file (cat cand-exp "/" (car names)) (cat dst-exp "/" (car names)))
       (copy-fixed cand-exp dst-exp (cdr names)))))
-
-;; Copy all candidate `os/ref*.aln` modules (including `os/ref_index.aln`) into `dst-lib`.
-(def- copy-cand-os-ref ((paths (list str)) (dst-exp str)) -> nil (!fs-ro !fs)
-  (if (null paths) nil
-    (let* ((p (s/trim (car paths))) (bn (base-name p)))
-      (if (and (not (equal p "")) (not (s/ends-with bn "_base.aln")))
-        (copy-file p (cat dst-exp "/" bn)))
-      (copy-cand-os-ref (cdr paths) dst-exp))))
 
 ;; Emit the thin compiled driver wiring baseline and candidate `KernelOps` into the diff core. The candidate
 ;; trap additionally requires its maintained held-frame index (whenever one is attached) to equal a rebuild
@@ -426,19 +384,33 @@
          (cand-lib (get opts "cand_lib")) (ops (get opts "ops")) (seed (get opts "seed"))
          (lib-dir (cat work "/lib")))
     (if (not (sh/mkdir-p (cat lib-dir "/os"))) (error (cat "failed to create " lib-dir "/os")))
-    (copy-fixed cand-lib lib-dir '("str.aln" "json.aln" "json_scan.aln" "result.aln" "os/access.aln" "os/sys.aln" "os/vfs.aln"))
-    (let ((found (s/split-lines (run 15 (list "find" (cat cand-lib "/os") "-maxdepth" "1" "-type" "f" "-name" "ref*.aln")))))
-      (copy-cand-os-ref found (cat lib-dir "/os")))
-    (write-file (cat lib-dir "/os_ref_base.aln")
-                (verify-base-src (rename-base-src (load-base-src base-rev base-lib "ref") "os_ref.aln")
-                                 "os_ref.aln" "os_ref_base"))
-    (write-file (cat lib-dir "/os_ref_ipc_base.aln")
-                (verify-base-src (rename-base-src (load-base-src base-rev base-lib "ref_ipc") "os_ref_ipc.aln")
-                                 "os_ref_ipc.aln" "os_ref_ipc_base"))
-    (write-file (cat lib-dir "/os_ref_life_base.aln")
-                (verify-base-src (rename-base-src (load-base-src base-rev base-lib "ref_life") "os_ref_life.aln")
-                                 "os_ref_life.aln" "os_ref_life_base"))
-    (copy-file "tests/os/os_ref_index_diff_core.aln" (cat lib-dir "/os_ref_index_diff_core.aln"))
+    (copy-fixed cand-lib lib-dir '("str.aln" "json.aln" "json_scan.aln" "result.aln"))
+    (orl/stage-os-stems-disk cand-lib lib-dir '("access" "sys" "vfs" "ref" "ref_index" "ref_ipc" "ref_life"))
+    (if (equal base-lib "")
+      (let* ((gt (orl/open-git-tree base-rev))
+             (b-ref (orl/load-base-stem-git gt "ref"))
+             (prefix (orl/base-module-prefix b-ref "ref")))
+        (write-file (cat lib-dir "/os_ref_base.aln")
+                    (verify-base-src (rename-base-src (orl/normalize-base-src b-ref "ref" prefix) "os_ref.aln")
+                                     "os_ref.aln" "os_ref_base"))
+        (write-file (cat lib-dir "/os_ref_ipc_base.aln")
+                    (verify-base-src (rename-base-src (orl/normalize-base-src (orl/load-base-stem-git gt "ref_ipc") "ref_ipc" prefix) "os_ref_ipc.aln")
+                                     "os_ref_ipc.aln" "os_ref_ipc_base"))
+        (write-file (cat lib-dir "/os_ref_life_base.aln")
+                    (verify-base-src (rename-base-src (orl/normalize-base-src (orl/load-base-stem-git gt "ref_life") "ref_life" prefix) "os_ref_life.aln")
+                                     "os_ref_life.aln" "os_ref_life_base")))
+      (let* ((b-ref (orl/load-base-stem-disk base-lib "ref"))
+             (prefix (orl/base-module-prefix b-ref "ref")))
+        (write-file (cat lib-dir "/os_ref_base.aln")
+                    (verify-base-src (rename-base-src (orl/normalize-base-src b-ref "ref" prefix) "os_ref.aln")
+                                     "os_ref.aln" "os_ref_base"))
+        (write-file (cat lib-dir "/os_ref_ipc_base.aln")
+                    (verify-base-src (rename-base-src (orl/normalize-base-src (orl/load-base-stem-disk base-lib "ref_ipc") "ref_ipc" prefix) "os_ref_ipc.aln")
+                                     "os_ref_ipc.aln" "os_ref_ipc_base"))
+        (write-file (cat lib-dir "/os_ref_life_base.aln")
+                    (verify-base-src (rename-base-src (orl/normalize-base-src (orl/load-base-stem-disk base-lib "ref_life") "ref_life" prefix) "os_ref_life.aln")
+                                     "os_ref_life.aln" "os_ref_life_base"))))
+    (orl/copy-regular-file "tests/os/os_ref_index_diff_core.aln" (cat lib-dir "/os_ref_index_diff_core.aln"))
     (write-file (cat lib-dir "/os_ref_w16_spec.aln") (unquote-src (spec-source)))
     (let ((drv-src (cat work "/diff_driver.aln")) (drv-bin (cat work "/diff_driver")))
       (write-file drv-src (driver-source))
