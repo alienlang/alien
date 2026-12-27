@@ -267,11 +267,12 @@ final class AndroidWave3ImageLoader {
         return startWorkers(admitted, key);
     }
 
-    private AlienImageLruCache.Key reserveNextWaitingLocked() {
+    private List<AlienImageLruCache.Key> collectAdmittedWaitingLocked() {
+        List<AlienImageLruCache.Key> admitted = null;
         while (!shutDown && !cache.isTornDown()) {
             AlienImageLruCache.Key next = cache.peekWaiting();
             if (next == null) {
-                return null;
+                break;
             }
             List<PendingRequest> pending = waiters.get(next);
             long estPx = admitPixelBytes(next);
@@ -286,21 +287,9 @@ final class AndroidWave3ImageLoader {
             }
             long reqGen = pending.get(0).requestGen;
             if (!cache.reserveInFlight(next, estPx, estimateEncodedBytes(next), reqGen)) {
-                return null;
-            }
-            cache.dequeueWaiting();
-            return next;
-        }
-        return null;
-    }
-
-    private List<AlienImageLruCache.Key> collectAdmittedWaitingLocked() {
-        List<AlienImageLruCache.Key> admitted = null;
-        while (!shutDown && !cache.isTornDown()) {
-            AlienImageLruCache.Key next = reserveNextWaitingLocked();
-            if (next == null) {
                 break;
             }
+            cache.dequeueWaiting();
             if (admitted == null) {
                 admitted = new ArrayList<AlienImageLruCache.Key>(AlienImageLruCache.MAX_WORKER_JOBS);
             }

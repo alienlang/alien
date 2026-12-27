@@ -95,6 +95,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - The fresh Wasm swap test forces GC before sampling, checks young-heap headroom, and uses the median of five
   sample deltas with concurrent recompilation disabled. It requires exactly 0 B of growth and checks that a single
   boxed double in the swap loop fails with exactly 16 B.
+- The headless Android backend shares one cleanup path for replaced and destroyed images, and the Android SDK loader admits waiting images in a single loop.
 - The Linux periodic audio runner uses Typed Alien-S for deadline arithmetic, clock conversion, timing
   samples, percentile and overrun accounting, and buffer validation. The Linux thread adapter still
   handles absolute sleeps, clock reads, and kernel callbacks.
