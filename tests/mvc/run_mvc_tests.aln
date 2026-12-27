@@ -78,6 +78,9 @@
       (vec "deflive case-folded ctor collision"
            "(import mvc.live :as live)\n(live/deflive Probe (:registry x) (:state S) (:events (ab ()) (a_b ())) (:init i) (:handle h) (:render r))"
            "deflive: invalid or duplicate action a_b")
+      (vec "deflive double-underscore ctor collision"
+           "(import mvc.live :as live)\n(live/deflive Probe (:registry x) (:state S) (:events (a__b ()) (ab ())) (:init i) (:handle h) (:render r))"
+           "deflive: invalid or duplicate action ab")
       (vec "deflive field type extra arg"
            "(import mvc.live :as live)\n(live/deflive Probe (:registry x) (:state S) (:events (a ((x (str 10 20))))) (:init i) (:handle h) (:render r))"
            "deflive: invalid field type")
@@ -101,7 +104,13 @@
       (vec "defadmin :role with two roles" (cat admin "(:role a b) (:table Entry (:list title) (:global)))")
            "defadmin: (:role r) takes one role symbol")
       (vec "defadmin repeated :table" (cat admin "(:table Entry (:list title) (:global)) (:table Entry (:global)))")
-           "defadmin: duplicate (:table entry)"))))
+           "defadmin: duplicate (:table entry)")
+      (vec "defadmin leftmost duplicate across later dup"
+           (cat "(import mvc.admin :as a)\n(import mvc.schema :as s)\n"
+                "(s/defschema Entry (:table-id 10) (:pk id i64 :auto t :expose t)"
+                " (:col a str :permit (create) :expose t) (:col b str :permit (create) :expose t))\n"
+                "(a/defadmin Probe (:audit-table-id 90) (:table Entry (:list a b b a) (:global)))")
+           "defadmin: duplicate column a in :list"))))
 
 ;; Exercise aliased imports, all four public macro families, and local names that could capture expansions.
 (def- smoke-source () -> str
@@ -342,6 +351,10 @@
 ;; Name of the function in a group that calls the entry function of a case.
 (def- group-entry ((c acr-case)) -> str (cat (at c 0) "-" (at c 1)))
 
+;; Source file of the ACR suite name: tests/mvc itself is at its 50-file limit, so the scaling suite has its own folder.
+(def- suite-path ((name str)) -> str
+  (cat "tests/mvc/" (if (equal name "mvc_core17_test") "big_o/" "") name ".aln"))
+
 ;; Stage the suites of cases as modules in root, and return the program that imports them, contains the text host and calls
 ;; their entry functions. A copy is the unchanged text of the suite on the same lines, inside a module form.
 (def- group-source ((root str) (host str) (cases (list acr-case)) (all (list acr-case)) (seen (list str)) (imports str) (defs str))
@@ -352,7 +365,7 @@
            (_ (if old ""
                 (stage-source (sh/path-join root (cat name ".aln"))
                   (cat "(module " name " (export " (entries-of name all) ") "
-                       (read-file (cat "tests/mvc/" name ".aln")) "\n)\n")))))
+                       (read-file (suite-path name)) "\n)\n")))))
       (group-source root host (cdr cases) all (cons name seen)
         (if old imports (cat imports "(import " name " :as " name ")\n"))
         (cat defs "(def " (group-entry c) " () -> i64 (!io !actors !fs !fs-ro !exec !try) (" name "/" (at c 1) "))\n")))))
@@ -618,7 +631,7 @@
                 (vec "mvc_w8_foundations_test" "main-mbox" "mvc_w8_foundations_test main-mbox --acr -O2 (ALIEN_ACR_MAX_MBOX=64)"
                      (list (cons "ALIEN_ACR_MAX_MBOX" "64")) 180))
           (acr-mains dir (list "mvc_w8_auth_acr_test" "mvc_w8_admin_acr_test" "mvc_w8_foundations_test" "mvc_w8_live_acr_test"
-                               "mvc_w8_integrated_test") "-O2"))))))
+                               "mvc_w8_integrated_test" "mvc_core17_test") "-O2"))))))
 
 ;; The telemetry suite on the cooperative ACR runtime at -O1 with one worker and small mailboxes.
 (def- acr-coop ((env runner) (dir str)) -> mvc-plan
@@ -635,7 +648,7 @@
     (cons (acr-main dir "mvc_w8_oidc_acr_test" "-O1" (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "1")))
           (acr-mains dir (list "mvc_w8_live_acr_test" "mvc_w7_ext_acr_test" "mvc_w8_integrated_test" "mvc_w8_foundations_test"
                                "mvc_w8_auth_acr_test" "mvc_w8_admin_acr_test" "fuzz_w7_mvc_adversarial_test" "mvc_fullstack_test"
-                               "mvc_p6_perf_test" "mvc_cache_repo_acr_test" "mvc_w75_range_head_test") "-O1"))))
+                               "mvc_p6_perf_test" "mvc_cache_repo_acr_test" "mvc_w75_range_head_test" "mvc_core17_test") "-O1"))))
 
 ;; The AlienPic programs of every platform.
 (def- ap-plan ((env runner) (dir str)) -> mvc-plan !fs

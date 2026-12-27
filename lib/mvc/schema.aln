@@ -303,20 +303,30 @@
         (if (not (eq (nth 2 cl) 'i64)) (error "defschema: the :pk column must be i64")
           (mk-col (nth 1 cl) s 'i64 t (if (null au) nil (check-bool-opt (cdr au) ':auto s)) nil nil
             (if (null ex) t (check-bool-opt (cdr ex) ':expose s)) nil nil nil nil nil)))))
-  (def- add-uniq-syms (xs acc)
-    (cond ((null xs) acc) ((member (car xs) acc) (add-uniq-syms (cdr xs) acc)) (t (add-uniq-syms (cdr xs) (append acc (list (car xs)))))))
-  (def- parse-clauses (cls tid ver pk cols uniq)
-    (if (null cls) (list tid (if (null ver) 1 ver) pk (reverse cols) uniq)
+  ;; Build a HAMT membership set from a proper list of keys.
+  (def- list->set (xs acc)
+    (if (null xs) acc (list->set (cdr xs) (put acc (car xs) t))))
+  ;; Prepend unseen elements of xs onto rev using HAMT seen to preserve first-seen order in O(|xs|); returns (seen . rev).
+  (def- add-uniq-syms (xs seen rev)
+    (cond ((null xs) (cons seen rev))
+          ((has seen (car xs)) (add-uniq-syms (cdr xs) seen rev))
+          (t (add-uniq-syms (cdr xs) (put seen (car xs) t) (cons (car xs) rev)))))
+  ;; Parse defschema clauses into (tid ver pk cols uniq), accumulating unique-index symbols in O(U).
+  (def- parse-clauses (cls tid ver pk cols uniq-seen uniq-rev)
+    (if (null cls) (list tid (if (null ver) 1 ver) pk (reverse cols) (reverse uniq-rev))
       (let* ((cl (car cls)) (tag (if (pairp cl) (car cl) nil)))
-        (cond ((eq tag ':table-id) (if (null tid) (parse-clauses (cdr cls) (nth 1 cl) ver pk cols uniq) (error "defschema: duplicate :table-id clause")))
-              ((eq tag ':version) (if (null ver) (parse-clauses (cdr cls) tid (nth 1 cl) pk cols uniq) (error "defschema: duplicate :version clause")))
-              ((eq tag ':pk) (if (null pk) (parse-clauses (cdr cls) tid ver (parse-pk cl) cols uniq) (error "defschema: duplicate :pk clause")))
-              ((eq tag ':col) (parse-clauses (cdr cls) tid ver pk (cons (parse-col cl) cols) uniq))
-              ((eq tag ':unique-index) (parse-clauses (cdr cls) tid ver pk cols (add-uniq-syms (cdr cl) uniq)))
+        (cond ((eq tag ':table-id) (if (null tid) (parse-clauses (cdr cls) (nth 1 cl) ver pk cols uniq-seen uniq-rev) (error "defschema: duplicate :table-id clause")))
+              ((eq tag ':version) (if (null ver) (parse-clauses (cdr cls) tid (nth 1 cl) pk cols uniq-seen uniq-rev) (error "defschema: duplicate :version clause")))
+              ((eq tag ':pk) (if (null pk) (parse-clauses (cdr cls) tid ver (parse-pk cl) cols uniq-seen uniq-rev) (error "defschema: duplicate :pk clause")))
+              ((eq tag ':col) (parse-clauses (cdr cls) tid ver pk (cons (parse-col cl) cols) uniq-seen uniq-rev))
+              ((eq tag ':unique-index)
+               (let ((u (add-uniq-syms (cdr cl) uniq-seen uniq-rev)))
+                 (parse-clauses (cdr cls) tid ver pk cols (car u) (cdr u))))
               (t (error (cat "defschema: unknown clause " (format-sexp cl))))))))
   (def- check-collisions (n fs) (let ((why (mvc__collision-error n fs))) (if (equal why "") t (error why))))
-  (def- check-uniques (us fs)
-    (cond ((null us) t) ((member (str (car us)) fs) (check-uniques (cdr us) fs))
+  ;; Verify every :unique-index symbol names a declared column in fset.
+  (def- check-uniques (us fset)
+    (cond ((null us) t) ((has fset (str (car us))) (check-uniques (cdr us) fset))
           (t (error (cat "defschema: :unique-index names unknown column " (str (car us)))))))
   ;; 3. Macro-time code generation (expansion only)
   ;; Struct, TableSchema, DbRow, and packed-row offset planning helpers.
@@ -324,9 +334,10 @@
   (def- acc-call (n c x) (list (mksym n "-" (col-str c)) x))
   (def- gen-coldefs (cols)
     (if (null cols) nil (cons `(db.types/make-coldef ,(col-str (car cols)) (quote ,(col-type (car cols))) nil "") (gen-coldefs (cdr cols)))))
-  (def- gen-indexdefs (n cols us)
+  ;; Emit IndexDef constructor forms for indexed columns and columns present in unique-index set uset.
+  (def- gen-indexdefs (n cols uset)
     (if (null cols) nil
-      (let* ((c (car cols)) (ix (col-index c)) (kind (cond ((not (null ix)) ix) ((member (col-sym c) us) 'hash) (t nil))) (rest (gen-indexdefs n (cdr cols) us)))
+      (let* ((c (car cols)) (ix (col-index c)) (kind (cond ((not (null ix)) ix) ((has uset (col-sym c)) 'hash) (t nil))) (rest (gen-indexdefs n (cdr cols) uset)))
         (if (null kind) rest (cons `(db.types/make-indexdef ,(cat n "_" (col-str c)) ,(col-str c) ,(eq kind 'ordered)) rest)))))
   (def- gen-dbvals (n cols x)
     (if (null cols) nil
@@ -975,7 +986,7 @@
         (def ,(mksym n "-pk-auto-p") () -> bool ,(if (col-auto pkc) t nil))
         (def ,(mksym n "-schema") () -> db.types/TableSchema
           (db.types/make-tableschema ,tid ,n ,ver ,(col-str pkc) (list ,@(gen-coldefs cols))
-            (list ,@(gen-indexdefs n cols us)) (quote raft)))
+            (list ,@(gen-indexdefs n cols (list->set us (map)))) (quote raft)))
         (def ,(mksym n "-unique-cols") () -> (list str) (list ,@(syms->strs us)))
         (def ,(mksym n "->dbrow") ((mvc_x ,name)) -> db.types/DbRow
           (db.types/make-dbrow ,(acc-call n pkc 'mvc_x) (vec ,@(gen-dbvals n cols 'mvc_x))))
@@ -1027,7 +1038,7 @@
         (def ,(mksym n "-api-secret-names") () -> (list str) (list ,@(cdr p))))))
   ;; Full expansion of (defschema Name clauses...).
   (def- expand-schema (name clauses gs)
-    (let* ((parsed (parse-clauses clauses nil nil nil nil nil)) (tid (nth 0 parsed)) (pk (nth 2 parsed)) (n (str name))
+    (let* ((parsed (parse-clauses clauses nil nil nil nil (map) nil)) (tid (nth 0 parsed)) (pk (nth 2 parsed)) (n (str name))
            (rv (mk-col 'row-ver "row-ver" 'i64 nil nil nil nil nil nil nil 1 t nil))
            (cols (if (null pk) (error "defschema: missing (:pk name i64 ...) clause") (cons pk (append (nth 3 parsed) (list rv)))))
            (fs (col-strs cols)))
@@ -1035,7 +1046,7 @@
         ((not (fixnump tid)) (error "defschema: missing (:table-id N) clause"))
         ((< tid 10) (error "defschema: :table-id must be >= 10 (1..9 are reserved for AlienMVC system tables)"))
         ((not (and (fixnump (nth 1 parsed)) (>= (nth 1 parsed) 1))) (error "defschema: :version must be a positive integer"))
-        (t (progn (check-collisions n fs) (check-uniques (nth 4 parsed) fs)
+        (t (progn (check-collisions n fs) (check-uniques (nth 4 parsed) (list->set fs (map)))
              `(progn (struct ,name ,@(gen-fields cols))
                 ,@(gen-meta name n tid (nth 1 parsed) cols (nth 4 parsed) (nth 2 gs) (nth 6 gs) (nth 4 gs) (nth 5 gs) (nth 7 gs))
                 ,@(gen-api n cols) ,@(gen-changesets name n cols)
