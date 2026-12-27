@@ -1237,10 +1237,40 @@
 (def- mk-108b-path ((n i64) (sb !strbuf)) -> str
   (if (fx<= n 0) (strbuf-to-str sb) (mk-108b-path (fx- n 1) (strbuf-push-byte! sb 97))))
 
+;; Exercise the real relay's raw error reply and signal-driven socket cleanup.
+(def- test-relay-error-and-sigterm ((bin str) (dir str) (st (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let* ((js (cat "const { spawn } = require('node:child_process');"
+                 "const { once } = require('node:events');"
+                 "const { createInterface } = require('node:readline');"
+                 "const { createConnection } = require('node:net');"
+                 "const { existsSync } = require('node:fs');"
+                 "const [bin, dir] = process.argv.slice(1), sock = dir + '/err.sock';"
+                 "const relay = spawn(bin, ['--socket', sock, '--out', dir + '/missing/out'], {stdio: ['ignore', 'pipe', 'inherit']});"
+                 "const done = once(relay, 'close');"
+                 "(async () => { try {"
+                 "  const lines = createInterface({input: relay.stdout});"
+                 "  const [ready] = await Promise.race([once(lines, 'line'), done]);"
+                 "  if (ready !== 'OTEL_UNIX_RELAY_READY ' + sock) throw Error('readiness: ' + ready);"
+                 "  const client = createConnection(sock); client.setEncoding('utf8');"
+                 "  client.write('OTLP1 020000006869\\n');"
+                 "  let reply = ''; for await (const chunk of client) reply += chunk;"
+                 "  console.log('reply=' + JSON.stringify(reply));"
+                 "  relay.kill('SIGTERM'); const [code, signal] = await done;"
+                 "  console.log('exit=' + code + ' signal=' + signal + ' socket=' + existsSync(sock));"
+                 "} finally { if (relay.exitCode === null && relay.signalCode === null) relay.kill('SIGKILL'); }"
+                 "})().catch(err => { console.error(err); process.exitCode = 1; });"))
+         (r (run-cmd (list "timeout" "-k" "2" "10" "node" "-e" js bin dir)))
+         (out (nth 1 r))
+         (details (nth 3 r))
+         (s1 (check-st "w3-af-unix-relay-error-is-one-line"
+                (and (fx= (nth 0 r) 0) (has-sub-p out "reply=\"ERR File I/O error\\n\"\n")) details st)))
+    (check-st "w3-af-unix-relay-sigterm-removes-socket"
+      (and (fx= (nth 0 r) 0) (has-sub-p out "exit=0 signal=null socket=false\n")) details s1)))
+
 ;; Run Test 6.
 (def- test-unix-relay ((dir str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (let* ((relay-bin (cat dir "/unix_relay.bin"))
-         (rc-b (run-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--file" "examples/otel/unix_relay.aln" "--bin" relay-bin)))
+         (rc-b (run-cmd (list "build/alien" "--acr" "--lib-dir" "lib" "--strict-types" "--file" "examples/otel/unix_relay.aln" "--bin" relay-bin)))
          (sock1 (cat dir "/relay.sock"))
          (out1 (cat dir "/relay_frames.bin"))
          (reg-f (cat dir "/do_not_unlink.txt"))
@@ -1274,8 +1304,10 @@
              (s1b (compile-run-zero dir "unix_tmo" (unix-ack-and-tmo-src dir) (list "--acr" "--strict-types")
                     "w3-af-unix-read-write-timeout-eof-and-err-acks" s1)))
         (if (fx= (len (which-path-ws "node")) 0)
-          (record-skip "w3-af-unix-raw-u32le" "node not found" s1b)
-          (let* ((sock2 (cat dir "/raw.sock"))
+          (record-skip "w3-af-unix-relay-error-and-sigterm" "node not found"
+            (record-skip "w3-af-unix-raw-u32le" "node not found" s1b))
+          (let* ((s1c (test-relay-error-and-sigterm relay-bin dir s1b))
+                 (sock2 (cat dir "/raw.sock"))
                  (cc2 (compile-bin dir "unix_raw_cli" (unix-client-src sock2 t) (list "--otel")))
                  (js (cat "const net=require('net'),fs=require('fs'),{spawn}=require('child_process');"
                           "const sp='" sock2 "'; try{fs.unlinkSync(sp);}catch(_){}"
@@ -1296,7 +1328,7 @@
                  (nr (if (fx= (nth 0 (cdr cc2)) 0) (run-cmd (list "timeout" "15" "node" "-e" js)) '(-1 "" "" "")))
                  (s2 (check-st "w3-af-unix-raw-u32le-binary-frames"
                        (and (fx= (nth 0 (cdr cc2)) 0) (fx= (nth 0 nr) 0) (exact-ws-p (nth 1 nr) "RAW_UNIX_OK 2 10 1 1 1"))
-                       (cat (nth 3 (cdr cc2)) (nth 3 nr)) s1b))
+                       (cat (nth 3 (cdr cc2)) (nth 3 nr)) s1c))
                  ;; Deterministic shutdown-probe test: replace socket with live srv2 while relay1 holds c1 open!
                  (sock-rep (cat dir "/rep.sock"))
                  (rep-js (cat "const net=require('net'),fs=require('fs'),{spawn}=require('child_process');"
