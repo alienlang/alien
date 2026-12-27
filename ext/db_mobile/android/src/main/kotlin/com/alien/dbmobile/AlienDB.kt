@@ -3,11 +3,14 @@ package com.alien.dbmobile
 import android.content.Context
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.channels.BufferOverflow
-import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.SendChannel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -16,6 +19,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -44,6 +48,8 @@ enum class AlienDBStatus(val code: Int) {
     NOT_OPEN(-100),
     ALREADY_OPEN(-101),
     INDEX_UNAVAILABLE(-102),
+    /** The engine refused the request with a status that has no name here; see [AlienDBException.engineStatus]. */
+    UNKNOWN_STATUS(-103),
     UNSUPPORTED_PROFILE(-17),
     AUTH_FAILED(-18),
     WRONG_KEY(-19),
@@ -60,7 +66,15 @@ enum class AlienDBStatus(val code: Int) {
 class AlienDBException(
     val status: AlienDBStatus,
     message: String = "AlienDB error: ${status.name} (${status.code})"
-) : Exception(message)
+) : Exception(message) {
+    /** The ADMR status of a request that the engine refused, or 0. No default parameter: apps call the constructor. */
+    var engineStatus: Int = 0
+        private set
+
+    internal constructor(status: AlienDBStatus, message: String, engineStatus: Int) : this(status, message) {
+        this.engineStatus = engineStatus
+    }
+}
 
 /** Database durability mode selected at creation time. */
 enum class AlienDBDurabilityMode(val code: Int) {
@@ -623,7 +637,8 @@ object AdmrCodec {
         if (dec.status != 0) {
             val mapped = mapAdmrStatus(dec.status)
             val msg = dec.body.asString() ?: "ADMR error status ${dec.status}"
-            throw AlienDBException(mapped, msg)
+            val shown = if (mapped == AlienDBStatus.UNKNOWN_STATUS) "$msg (engine status ${dec.status})" else msg
+            throw AlienDBException(mapped, shown, dec.status)
         }
         return dec.body
     }
@@ -644,7 +659,7 @@ object AdmrCodec {
         912 -> AlienDBStatus.NOT_FOUND
         913 -> AlienDBStatus.BUSY
         914 -> AlienDBStatus.CORRUPT
-        else -> AlienDBStatus.CORRUPT
+        else -> AlienDBStatus.UNKNOWN_STATUS
     }
 
     internal fun decodeRow(v: AdmrValue): AlienDBRow {
@@ -974,7 +989,7 @@ class AlienDB private constructor(
 
     private data class LiveSubscriber(
         val queryTag: String,
-        val channel: Channel<AlienDBLiveHint>
+        val channel: SendChannel<AlienDBLiveHint>
     )
 
     @Volatile
@@ -988,6 +1003,10 @@ class AlienDB private constructor(
     private val dbDispatcher: ExecutorCoroutineDispatcher = dbExecutor.asCoroutineDispatcher()
 
     private val lifecycleState = AtomicInteger(STATE_OPEN)
+    /** Completes when the only teardown has ended. [teardownError] is final from then on. */
+    private val teardownEnd = Job()
+    @Volatile
+    private var teardownError: Throwable? = null
     private var shellHandle: Long = 0L
     @Volatile
     private var dbHandle: Long = 0L
@@ -996,7 +1015,7 @@ class AlienDB private constructor(
     private val subscribersLock = Any()
     private val nextSubscriberId = AtomicLong(1L)
     private val liveSubscribers = LinkedHashMap<Long, LiveSubscriber>()
-    private val durabilitySubscribers = LinkedHashMap<Long, Channel<AlienDBDurabilityLossEvent>>()
+    private val durabilitySubscribers = LinkedHashMap<Long, SendChannel<AlienDBDurabilityLossEvent>>()
 
     companion object {
         const val BRIDGE_KIND_DB: String = "touch.bridge.db.v1"
@@ -1012,7 +1031,8 @@ class AlienDB private constructor(
         const val MAX_LIVE_GENERATION_ENTRIES: Int = 256
         private const val STATE_OPEN: Int = 0
         private const val STATE_CLOSING: Int = 1
-        private const val STATE_CLOSED: Int = 2
+        private const val STATE_TEARDOWN: Int = 2
+        private const val STATE_CLOSED: Int = 3
         const val DEFAULT_PROCESS_BUDGET_BYTES: Long = 64L * 1024L * 1024L
         const val DEFAULT_HEAP_BUDGET_BYTES: Long = 32L * 1024L * 1024L
         const val DEFAULT_MAX_OPEN_SLOTS: Int = 4
@@ -1137,6 +1157,46 @@ class AlienDB private constructor(
         }
     }
 
+    /** Check the outcome of a native open, whose flags are status, writable and degraded, and keep its handle. */
+    private fun adoptOpenedLocked(opened: Long, outFlags: IntArray): AlienDBOpenResult {
+        if (opened <= 0L || outFlags[0] != AlienDBStatus.OK.code) {
+            throw AlienDBException(AlienDBStatus.fromCode(outFlags[0]))
+        }
+        dbHandle = opened
+        synchronized(subscribersLock) {
+            hasOpenHandle = true
+        }
+        val outGen = LongArray(1)
+        AlienDBNative.nativeDbManifestGeneration(opened, outGen)
+        return AlienDBOpenResult(
+            writable = outFlags[1] != 0,
+            durabilityDegraded = outFlags[2] != 0,
+            manifestGeneration = outGen[0]
+        )
+    }
+
+    /**
+     * Run an open on the database thread. A caller cancelled while it runs never receives the result, so close the
+     * handle again: otherwise the next open fails with LOCKED.
+     */
+    private suspend fun openOnDbThread(block: () -> AlienDBOpenResult): AlienDBOpenResult {
+        var opened = 0L
+        try {
+            return runOnDbThread { block().also { opened = dbHandle } }
+        } catch (e: CancellationException) {
+            if (opened != 0L) {
+                withContext(NonCancellable) {
+                    try {
+                        runOnDbThread { if (dbHandle == opened) closeDbHandleLocked()?.let { e.addSuppressed(it) } }
+                    } catch (closeError: AlienDBException) {
+                        e.addSuppressed(closeError)
+                    }
+                }
+            }
+            throw e
+        }
+    }
+
     private fun ensureShellLocked(): Long {
         if (lifecycleState.get() != STATE_OPEN) {
             throw AlienDBException(AlienDBStatus.POISONED, "AlienDB instance is closing or shut down")
@@ -1183,8 +1243,8 @@ class AlienDB private constructor(
     }
 
     private fun closeAllObservationFlows() {
-        val liveList: List<Channel<AlienDBLiveHint>>
-        val durList: List<Channel<AlienDBDurabilityLossEvent>>
+        val liveList: List<SendChannel<AlienDBLiveHint>>
+        val durList: List<SendChannel<AlienDBDurabilityLossEvent>>
         synchronized(subscribersLock) {
             hasOpenHandle = false
             liveList = liveSubscribers.values.map { it.channel }
@@ -1271,7 +1331,7 @@ class AlienDB private constructor(
 
     /** Open an existing database on the dedicated single-thread CoroutineDispatcher. */
     suspend fun open(name: String, requireWritable: Boolean = true): AlienDBOpenResult =
-        runOnDbThread {
+        openOnDbThread {
             validateDatabaseName(name)
             if (dbHandle != 0L) {
                 throw AlienDBException(AlienDBStatus.LOCKED, "database handle already open")
@@ -1279,20 +1339,7 @@ class AlienDB private constructor(
             val shell = ensureShellLocked()
             val outFlags = IntArray(3)
             val opened = AlienDBNative.nativeDbOpen(shell, name, requireWritable, outFlags)
-            if (opened <= 0L || outFlags[0] != AlienDBStatus.OK.code) {
-                throw AlienDBException(AlienDBStatus.fromCode(outFlags[0]))
-            }
-            dbHandle = opened
-            synchronized(subscribersLock) {
-                hasOpenHandle = true
-            }
-            val outGen = LongArray(1)
-            AlienDBNative.nativeDbManifestGeneration(opened, outGen)
-            AlienDBOpenResult(
-                writable = outFlags[1] != 0,
-                durabilityDegraded = outFlags[2] != 0,
-                manifestGeneration = outGen[0]
-            )
+            adoptOpenedLocked(opened, outFlags)
         }
 
     /**
@@ -1300,7 +1347,7 @@ class AlienDB private constructor(
      * via the versioned adm_db_open_with_opts2 ABI. A corrupt open after downgrade must never trigger recreation.
      */
     suspend fun open(name: String, options: OpenOptions): AlienDBOpenResult =
-        runOnDbThread {
+        openOnDbThread {
             validateDatabaseName(name)
             if (dbHandle != 0L) {
                 throw AlienDBException(AlienDBStatus.LOCKED, "database handle already open")
@@ -1318,20 +1365,7 @@ class AlienDB private constructor(
                 if (defsBytes.isEmpty()) null else defsBytes,
                 outFlags
             )
-            if (opened <= 0L || outFlags[0] != AlienDBStatus.OK.code) {
-                throw AlienDBException(AlienDBStatus.fromCode(outFlags[0]))
-            }
-            dbHandle = opened
-            synchronized(subscribersLock) {
-                hasOpenHandle = true
-            }
-            val outGen = LongArray(1)
-            AlienDBNative.nativeDbManifestGeneration(opened, outGen)
-            AlienDBOpenResult(
-                writable = outFlags[1] != 0,
-                durabilityDegraded = outFlags[2] != 0,
-                manifestGeneration = outGen[0]
-            )
+            adoptOpenedLocked(opened, outFlags)
         }
 
     /**
@@ -1387,7 +1421,7 @@ class AlienDB private constructor(
         name: String,
         seal: SealConfig,
         requireWritable: Boolean = true
-    ): AlienDBOpenResult = runOnDbThread {
+    ): AlienDBOpenResult = openOnDbThread {
         validateDatabaseName(name)
         if (dbHandle != 0L) {
             throw AlienDBException(AlienDBStatus.LOCKED, "database handle already open")
@@ -1405,29 +1439,12 @@ class AlienDB private constructor(
             seal.minGeneration,
             outFlags
         )
-        if (opened <= 0L || outFlags[0] != AlienDBStatus.OK.code) {
-            throw AlienDBException(AlienDBStatus.fromCode(outFlags[0]))
-        }
-        dbHandle = opened
-        synchronized(subscribersLock) {
-            hasOpenHandle = true
-        }
-        val outGen = LongArray(1)
-        AlienDBNative.nativeDbManifestGeneration(opened, outGen)
-        AlienDBOpenResult(
-            writable = outFlags[1] != 0,
-            durabilityDegraded = outFlags[2] != 0,
-            manifestGeneration = outGen[0]
-        )
+        adoptOpenedLocked(opened, outFlags)
     }
 
-    /** Return the current handle on the DB thread or report NOT_OPEN. */
-    private fun requireOpenHandleLocked(): Long {
-        if (dbHandle == 0L) {
-            throw AlienDBException(AlienDBStatus.NOT_OPEN, "database handle is not open")
-        }
-        return dbHandle
-    }
+    /** The open handle on the DB thread, else NOT_OPEN. */
+    private fun requireOpenHandleLocked(): Long =
+        if (dbHandle != 0L) dbHandle else throw AlienDBException(AlienDBStatus.NOT_OPEN, "database handle is not open")
 
     /** Return the authenticated manifest generation of the currently open database handle. */
     suspend fun manifestGeneration(): Long = runOnDbThread {
@@ -1468,9 +1485,7 @@ class AlienDB private constructor(
         passId: Long,
         budgetRoundTrips: Long = 16L
     ): AlienDBSealedSyncResult = runOnDbThread {
-        if (dbHandle == 0L) {
-            throw AlienDBException(AlienDBStatus.NOT_OPEN, "database handle is not open")
-        }
+        requireOpenHandleLocked()
         validateSigned61(passId)
         validateSigned61(budgetRoundTrips)
         val outMeta = IntArray(3)
@@ -1499,9 +1514,7 @@ class AlienDB private constructor(
         physicalTimeMs: Long = 0L,
         maxRespRows: Long = 256L
     ): AlienDBSealedSyncResult = runOnDbThread {
-        if (dbHandle == 0L) {
-            throw AlienDBException(AlienDBStatus.NOT_OPEN, "database handle is not open")
-        }
+        requireOpenHandleLocked()
         if (role != 0 && role != 1) {
             throw AlienDBException(AlienDBStatus.BAD_ARG, "syncStepSealed role must be 0 or 1")
         }
@@ -1532,9 +1545,7 @@ class AlienDB private constructor(
      * Rejects raw storage-pump / storage-report opcodes (16, 48..51, 64..69).
      */
     suspend fun execRaw(request: ByteArray): ByteArray = runOnDbThread {
-        if (dbHandle == 0L) {
-            throw AlienDBException(AlienDBStatus.NOT_OPEN, "database handle is not open")
-        }
+        requireOpenHandleLocked()
         if (request.isEmpty() || request.size > MAX_REQUEST_BYTES) {
             throw AlienDBException(AlienDBStatus.BAD_ARG, "request exceeds 16 MiB ADMQ limit")
         }
@@ -1574,33 +1585,23 @@ class AlienDB private constructor(
         }
         val outStatus = IntArray(1)
         val resp = AlienDBNative.nativeDbExecRaw(dbHandle, request, outStatus)
-        val lossRange = LongArray(2)
-        val polled = AlienDBNative.nativePollDurabilityLoss(dbHandle, lossRange)
-        if (polled > 0) {
-            deliverDurabilityLoss(AlienDBDurabilityLossEvent(lossRange[0], lossRange[1]))
-        }
-        if (resp == null || outStatus[0] != AlienDBStatus.OK.code) {
-            val st = AlienDBStatus.fromCode(outStatus[0])
-            val msg = if (st == AlienDBStatus.DURABILITY_LOST && polled > 0) {
-                "AlienDB durability lost for LSN range ${lossRange[0]}..${lossRange[1]}"
-            } else {
-                "AlienDB error: ${st.name} (${st.code})"
-            }
-            throw AlienDBException(st, msg)
-        }
-        resp
+        checkPumpRespLocked(resp, outStatus[0])
+    }
+
+    /** Deliver the loss of the last call and return its LSN range. */
+    private fun pollLossLocked(): LongArray? {
+        val range = LongArray(2)
+        if (AlienDBNative.nativePollDurabilityLoss(dbHandle, range) <= 0) return null
+        deliverDurabilityLoss(AlienDBDurabilityLossEvent(range[0], range[1]))
+        return range
     }
 
     private fun checkPumpRespLocked(resp: ByteArray?, status: Int): ByteArray {
-        val lossRange = LongArray(2)
-        val polled = AlienDBNative.nativePollDurabilityLoss(dbHandle, lossRange)
-        if (polled > 0) {
-            deliverDurabilityLoss(AlienDBDurabilityLossEvent(lossRange[0], lossRange[1]))
-        }
+        val loss = pollLossLocked()
         if (resp == null || status != AlienDBStatus.OK.code) {
             val st = AlienDBStatus.fromCode(status)
-            val msg = if (st == AlienDBStatus.DURABILITY_LOST && polled > 0) {
-                "AlienDB durability lost for LSN range ${lossRange[0]}..${lossRange[1]}"
+            val msg = if (st == AlienDBStatus.DURABILITY_LOST && loss != null) {
+                "AlienDB durability lost for LSN range ${loss[0]}..${loss[1]}"
             } else {
                 "AlienDB error: ${st.name} (${st.code})"
             }
@@ -1661,11 +1662,7 @@ class AlienDB private constructor(
         if (dbHandle == 0L) throw AlienDBException(AlienDBStatus.BAD_ARG, "database handle is not open")
         val outLsn = LongArray(1)
         val rc = AlienDBNative.nativeDbFlush(dbHandle, outLsn)
-        val lossRange = LongArray(2)
-        val polled = AlienDBNative.nativePollDurabilityLoss(dbHandle, lossRange)
-        if (polled > 0) {
-            deliverDurabilityLoss(AlienDBDurabilityLossEvent(lossRange[0], lossRange[1]))
-        }
+        pollLossLocked()
         if (rc != AlienDBStatus.OK.code) {
             throw AlienDBException(AlienDBStatus.fromCode(rc))
         }
@@ -2101,13 +2098,18 @@ class AlienDB private constructor(
         return items.firstOrNull()?.asInt() ?: 0L
     }
 
-    /** Run the clean close fence on the open database handle, cancelling any in-flight checkpoint first. */
+    /**
+     * Run the clean close fence on the open database handle, cancelling any in-flight checkpoint first.
+     * A cancelled caller waits for it like any other and gets no CancellationException, as in [shutdown].
+     */
     suspend fun closeDatabase() {
         requestCheckpointCancel()
-        runOnDbThread {
-            val err = closeDbHandleLocked()
-            if (err != null) {
-                throw err
+        withContext(NonCancellable) {
+            runOnDbThread {
+                val err = closeDbHandleLocked()
+                if (err != null) {
+                    throw err
+                }
             }
         }
     }
@@ -2151,77 +2153,29 @@ class AlienDB private constructor(
     }
 
     /** Observe durability-lost flush failures until the database handle closes or shuts down. */
-    fun observeDurabilityLoss(): Flow<AlienDBDurabilityLossEvent> = callbackFlow {
-        if (lifecycleState.get() != STATE_OPEN) {
-            close()
-            return@callbackFlow
-        }
-        val id = nextSubscriberId.getAndIncrement()
-        val ch = Channel<AlienDBDurabilityLossEvent>(capacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
-        synchronized(subscribersLock) {
-            if (lifecycleState.get() != STATE_OPEN || !hasOpenHandle) {
-                ch.close()
-                close()
-                return@callbackFlow
-            }
-            durabilitySubscribers[id] = ch
-        }
-        try {
-            for (event in ch) {
-                trySend(event)
-            }
-            close()
-        } finally {
-            synchronized(subscribersLock) {
-                durabilitySubscribers.remove(id)
-            }
-            ch.close()
-        }
-        awaitClose {
-            synchronized(subscribersLock) {
-                durabilitySubscribers.remove(id)
-            }
-            ch.close()
-        }
-    }
+    fun observeDurabilityLoss(): Flow<AlienDBDurabilityLossEvent> =
+        observe(16) { id, ch -> if (ch != null) durabilitySubscribers[id] = ch else durabilitySubscribers.remove(id) }
 
     /** Observe coalesced live-query invalidation hints for a validated queryTag; terminates on close/shutdown. */
     fun observeLiveHints(queryTag: String): Flow<AlienDBLiveHint> {
         validateBridgeQueryTag(queryTag)
-        return callbackFlow {
-            if (lifecycleState.get() != STATE_OPEN) {
-                close()
-                return@callbackFlow
-            }
-            val id = nextSubscriberId.getAndIncrement()
-            val ch = Channel<AlienDBLiveHint>(capacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
-            synchronized(subscribersLock) {
-                if (lifecycleState.get() != STATE_OPEN || !hasOpenHandle) {
-                    ch.close()
-                    close()
-                    return@callbackFlow
-                }
-                liveSubscribers[id] = LiveSubscriber(queryTag, ch)
-            }
-            try {
-                for (hint in ch) {
-                    trySend(hint)
-                }
-                close()
-            } finally {
-                synchronized(subscribersLock) {
-                    liveSubscribers.remove(id)
-                }
-                ch.close()
-            }
-            awaitClose {
-                synchronized(subscribersLock) {
-                    liveSubscribers.remove(id)
-                }
-                ch.close()
-            }
+        return observe(1) { id, ch ->
+            if (ch != null) liveSubscribers[id] = LiveSubscriber(queryTag, ch) else liveSubscribers.remove(id)
         }
     }
+
+    /**
+     * A flow whose own channel is the subscriber that `register` adds, or removes for null, under subscribersLock.
+     * It keeps the newest `capacity` events. Never relay them through a second channel, which loses the newest once full.
+     */
+    private fun <T> observe(capacity: Int, register: (Long, SendChannel<T>?) -> Unit): Flow<T> = callbackFlow {
+        val id = nextSubscriberId.getAndIncrement()
+        val live = synchronized(subscribersLock) {
+            (lifecycleState.get() == STATE_OPEN && hasOpenHandle).also { if (it) register(id, channel) }
+        }
+        if (!live) close()
+        awaitClose { synchronized(subscribersLock) { register(id, null) } }
+    }.buffer(capacity, BufferOverflow.DROP_OLDEST)
 
     /** Validate a touch.bridge.db.v1 hint in JNI, then deliver it in Kotlin, coalescing non-decreasing generations. */
     suspend fun emitLiveHint(storeId: String, queryTag: String, generation: Long) =
@@ -2255,70 +2209,91 @@ class AlienDB private constructor(
             }
         }
 
-    /** Close any open database, destroy the native shell, terminate all Flows, and shut down the dispatcher. */
-    suspend fun shutdown() {
+    /** Start the teardown, unless a caller already did. True for the caller that did, who also gets its error. */
+    private fun beginTeardown(): Boolean {
         if (!lifecycleState.compareAndSet(STATE_OPEN, STATE_CLOSING)) {
-            return
+            return false
         }
-        requestCheckpointCancel()
-        var firstErr: Throwable? = null
         try {
-            withContext(dbDispatcher) {
-                firstErr = closeDbHandleLocked()
-                if (shellHandle != 0L) {
-                    val s = shellHandle
-                    val rc = AlienDBNative.nativeShellDestroy(s)
-                    if (rc == AlienDBStatus.OK.code) {
-                        shellHandle = 0L
-                    } else if (firstErr == null) {
-                        firstErr = AlienDBException(AlienDBStatus.fromCode(rc))
-                    }
-                }
+            requestCheckpointCancel()
+            dbExecutor.execute { runTeardown() }
+        } catch (e: Throwable) {
+            // Unless a callback on the database thread has just run the teardown, nothing can: end the wait for it.
+            if (lifecycleState.compareAndSet(STATE_CLOSING, STATE_TEARDOWN)) {
+                teardownError = e
+                endTeardown()
             }
-        } catch (_: RejectedExecutionException) {
-            // Already shut down concurrently.
-        } finally {
-            lifecycleState.set(STATE_CLOSED)
-            closeAllObservationFlows()
-            dbDispatcher.close()
-            dbExecutor.shutdown()
         }
-        firstErr?.let { throw it }
+        return true
     }
 
-    /** Synchronous AutoCloseable shutdown for try-with-resources / Kotlin use { ... } blocks. */
-    override fun close() {
-        if (!lifecycleState.compareAndSet(STATE_OPEN, STATE_CLOSING)) {
+    /** Close the database and destroy the shell on the database thread. Only the first call does anything. */
+    private fun runTeardown() {
+        if (!lifecycleState.compareAndSet(STATE_CLOSING, STATE_TEARDOWN)) {
             return
         }
-        requestCheckpointCancel()
-        var firstErr: Throwable? = null
-        val teardown = {
-            firstErr = closeDbHandleLocked()
-            if (shellHandle != 0L) {
-                val s = shellHandle
-                val rc = AlienDBNative.nativeShellDestroy(s)
-                if (rc == AlienDBStatus.OK.code) {
-                    shellHandle = 0L
-                } else if (firstErr == null) {
-                    firstErr = AlienDBException(AlienDBStatus.fromCode(rc))
+        try {
+            try {
+                teardownError = closeDbHandleLocked()
+            } finally {
+                // Any error but LOCKED frees the shell.
+                val shell = shellHandle
+                shellHandle = 0L
+                val rc = if (shell != 0L) AlienDBNative.nativeShellDestroy(shell) else AlienDBStatus.OK.code
+                if (rc != AlienDBStatus.OK.code && teardownError == null) {
+                    teardownError = AlienDBException(AlienDBStatus.fromCode(rc))
                 }
             }
-        }
-        try {
-            if (Thread.currentThread() === dbThread) {
-                teardown()
-            } else {
-                dbExecutor.submit(teardown).get()
-            }
-        } catch (_: RejectedExecutionException) {
-            // Already shut down concurrently.
+        } catch (e: Throwable) {
+            teardownError = e
         } finally {
-            lifecycleState.set(STATE_CLOSED)
+            endTeardown()
+        }
+    }
+
+    private fun endTeardown() {
+        lifecycleState.set(STATE_CLOSED)
+        try {
             closeAllObservationFlows()
             dbDispatcher.close()
-            dbExecutor.shutdown()
+        } finally {
+            teardownEnd.complete()
         }
-        firstErr?.let { throw it }
+    }
+
+    /**
+     * Close any open database, destroy the native shell, terminate all Flows, and shut down the dispatcher.
+     * Callers return after that has ended, so a new [AlienDB] can open the database, and the first one gets its error.
+     * A cancelled caller waits too and gets no CancellationException, so this is safe in a `finally` block.
+     */
+    suspend fun shutdown() {
+        val first = beginTeardown()
+        withContext(NonCancellable) { teardownEnd.join() }
+        if (first) teardownError?.let { throw it }
+    }
+
+    /**
+     * Synchronous [shutdown] for try-with-resources / Kotlin use { ... } blocks. An interrupted caller also waits, and
+     * stays interrupted. A callback on the database thread, as in an unconfined collector, runs the teardown itself,
+     * or returns at once while the teardown is running.
+     */
+    override fun close() {
+        val first = beginTeardown()
+        if (Thread.currentThread() === dbThread) {
+            runTeardown()
+        } else {
+            val ended = CountDownLatch(1)
+            teardownEnd.invokeOnCompletion { ended.countDown() }
+            var interrupted = false
+            while (ended.count != 0L) {
+                try {
+                    ended.await()
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
+            }
+            if (interrupted) Thread.currentThread().interrupt()
+        }
+        if (first) teardownError?.let { throw it }
     }
 }

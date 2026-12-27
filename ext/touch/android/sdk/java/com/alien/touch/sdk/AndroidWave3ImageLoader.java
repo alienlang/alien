@@ -18,13 +18,12 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Android SDK Wave 3 bounded off-Looper image loader backing AndroidViewBackend.
@@ -84,17 +83,12 @@ final class AndroidWave3ImageLoader {
         this.context = context.getApplicationContext() != null
             ? context.getApplicationContext() : context;
         this.instanceGen = instanceGen;
-        this.executor = Executors.newFixedThreadPool(
-            AlienImageLruCache.MAX_WORKER_JOBS,
-            new ThreadFactory() {
-                private int idx = 1;
-                @Override
-                public Thread newThread(Runnable r) {
-                    Thread t = new Thread(r, "alien-img-" + (idx++));
-                    t.setDaemon(true);
-                    return t;
-                }
-            });
+        final AtomicInteger next = new AtomicInteger(1);
+        this.executor = Executors.newFixedThreadPool(AlienImageLruCache.MAX_WORKER_JOBS, r -> {
+            Thread t = new Thread(r, "alien-img-" + next.getAndIncrement());
+            t.setDaemon(true);
+            return t;
+        });
     }
 
     long getPolicyGeneration() {
@@ -105,13 +99,13 @@ final class AndroidWave3ImageLoader {
         return cache;
     }
 
+    private static Set<String> copyOf(Set<String> s) {
+        return s == null ? Collections.<String>emptySet() : Collections.unmodifiableSet(new HashSet<String>(s));
+    }
+
     void setHttpsAllowlist(Set<String> hosts, Set<String> exactPaths) {
-        Set<String> nextHosts = (hosts == null || hosts.isEmpty())
-            ? Collections.<String>emptySet()
-            : Collections.unmodifiableSet(new HashSet<String>(hosts));
-        Set<String> nextPaths = (exactPaths == null || exactPaths.isEmpty())
-            ? Collections.<String>emptySet()
-            : Collections.unmodifiableSet(new HashSet<String>(exactPaths));
+        Set<String> nextHosts = copyOf(hosts);
+        Set<String> nextPaths = copyOf(exactPaths);
         List<AlienImageLruCache.Key> admitted;
         synchronized (cache) {
             this.allowedHosts = nextHosts;
@@ -119,7 +113,7 @@ final class AndroidWave3ImageLoader {
             this.policyGen++;
             admitted = purgeAndCollectLocked();
         }
-        startWorkers(admitted);
+        startWorkers(admitted, null);
     }
 
     boolean isSourceAllowed(String canonicalSource) {
@@ -178,7 +172,7 @@ final class AndroidWave3ImageLoader {
             }
             admitted = collectAdmittedWaitingLocked();
         }
-        startWorkers(admitted);
+        startWorkers(admitted, null);
     }
 
     /** Purge unpinned entries from older policy generations and admit waiting descriptors. */
@@ -187,18 +181,12 @@ final class AndroidWave3ImageLoader {
         synchronized (cache) {
             admitted = purgeAndCollectLocked();
         }
-        startWorkers(admitted);
+        startWorkers(admitted, null);
     }
 
     private List<AlienImageLruCache.Key> purgeAndCollectLocked() {
         cache.purgeIncompatiblePolicy(policyGen);
-        Iterator<Map.Entry<AlienImageLruCache.Key, List<PendingRequest>>> it = waiters.entrySet().iterator();
-        while (it.hasNext()) {
-            AlienImageLruCache.Key k = it.next().getKey();
-            if (!cache.isInFlight(k) && !cache.isWaiting(k)) {
-                it.remove();
-            }
-        }
+        waiters.keySet().removeIf(k -> !cache.isInFlight(k) && !cache.isWaiting(k));
         return collectAdmittedWaitingLocked();
     }
 
@@ -276,17 +264,7 @@ final class AndroidWave3ImageLoader {
                 admitted = Collections.singletonList(key);
             }
         }
-        boolean startedKey = false;
-        if (admitted != null) {
-            for (int i = 0; i < admitted.size(); i++) {
-                AlienImageLruCache.Key ak = admitted.get(i);
-                boolean ok = startWorker(ak);
-                if (ok && key.equals(ak)) {
-                    startedKey = true;
-                }
-            }
-        }
-        return startedKey;
+        return startWorkers(admitted, key);
     }
 
     private AlienImageLruCache.Key reserveNextWaitingLocked() {
@@ -331,67 +309,25 @@ final class AndroidWave3ImageLoader {
         return admitted;
     }
 
-    private void startWorkers(List<AlienImageLruCache.Key> keys) {
-        if (keys == null) return;
-        for (int i = 0; i < keys.size(); i++) {
-            startWorker(keys.get(i));
+    /** Start a worker for each admitted key; true when one of them is `wanted` and its worker started. */
+    private boolean startWorkers(List<AlienImageLruCache.Key> keys, AlienImageLruCache.Key wanted) {
+        boolean started = false;
+        for (int i = 0; keys != null && i < keys.size(); i++) {
+            started |= startWorker(keys.get(i)) && keys.get(i).equals(wanted);
         }
+        return started;
     }
 
     private boolean startWorker(final AlienImageLruCache.Key key) {
         try {
-            executor.execute(new Runnable() {
-                @Override
-                public void run() {
-                    Bitmap decoded = null;
-                    if (!shutDown) {
-                        decoded = decodeBounded(key.canonicalSource, key.targetLongSide);
-                    }
-                    final boolean ok = (decoded != null && !decoded.isRecycled());
-                    final boolean committed;
-                    final List<PendingRequest> doneWaiters;
-                    final boolean publish;
-                    final boolean publishPin;
-                    final List<AlienImageLruCache.Key> admitted;
-                    synchronized (cache) {
-                        committed = cache.releaseInFlight(key, ok, decoded);
-                        doneWaiters = waiters.remove(key);
-                        publish = committed && !shutDown && doneWaiters != null && !doneWaiters.isEmpty();
-                        /* Hold a waiting-to-publish pin until main-thread delivery finishes so draining
-                         * the waiting queue cannot evict this entry before its waiters pin it. */
-                        publishPin = publish && cache.pin(key);
-                        admitted = collectAdmittedWaitingLocked();
-                    }
-                    startWorkers(admitted);
-                    if (!committed && decoded != null && !decoded.isRecycled()) {
-                        decoded.recycle();
-                        return;
-                    }
-                    if (publish) {
-                        final Bitmap ready = decoded;
-                        boolean posted = mainHandler.post(new Runnable() {
-                            @Override
-                            public void run() {
-                                try {
-                                    if (shutDown) return;
-                                    for (int i = 0; i < doneWaiters.size(); i++) {
-                                        PendingRequest pr = doneWaiters.get(i);
-                                        if (pr.callback != null) {
-                                            pr.callback.onBitmapReady(instanceGen, pr.codeEpoch,
-                                                pr.viewEpoch, pr.nodeId, pr.requestGen, pr.key, ready);
-                                        }
-                                    }
-                                } finally {
-                                    if (publishPin) {
-                                        unpinOnly(key);
-                                    }
-                                }
-                            }
-                        });
-                        if (!posted && publishPin) {
-                            unpinOnly(key);
-                        }
-                    }
+            executor.execute(() -> {
+                Bitmap decoded = null;
+                try {
+                    if (!shutDown) decoded = decodeBounded(key.canonicalSource, key.targetLongSide);
+                } catch (OutOfMemoryError lowMemory) {
+                    /* Keep the placeholder; uncaught, it ends the app. */
+                } finally {
+                    finishJob(key, decoded);
                 }
             });
             return true;
@@ -401,6 +337,46 @@ final class AndroidWave3ImageLoader {
                 waiters.remove(key);
             }
             return false;
+        }
+    }
+
+    /** Free the job's slot, admit waiting jobs, and publish the bitmap unless it is null. */
+    private void finishJob(AlienImageLruCache.Key key, Bitmap decoded) {
+        boolean ok = decoded != null && !decoded.isRecycled();
+        boolean committed;
+        List<PendingRequest> doneWaiters;
+        boolean publish;
+        boolean publishPin;
+        List<AlienImageLruCache.Key> admitted;
+        synchronized (cache) {
+            committed = cache.releaseInFlight(key, ok, decoded);
+            doneWaiters = waiters.remove(key);
+            publish = committed && !shutDown && doneWaiters != null && !doneWaiters.isEmpty();
+            /* Hold a waiting-to-publish pin until main-thread delivery finishes so draining
+             * the waiting queue cannot evict this entry before its waiters pin it. */
+            publishPin = publish && cache.pin(key);
+            admitted = collectAdmittedWaitingLocked();
+        }
+        startWorkers(admitted, null);
+        if (!committed && ok) {
+            decoded.recycle();
+            return;
+        }
+        if (publish) {
+            boolean posted = mainHandler.post(() -> {
+                try {
+                    if (shutDown) return;
+                    for (PendingRequest pr : doneWaiters) {
+                        if (pr.callback != null) {
+                            pr.callback.onBitmapReady(instanceGen, pr.codeEpoch,
+                                pr.viewEpoch, pr.nodeId, pr.requestGen, pr.key, decoded);
+                        }
+                    }
+                } finally {
+                    if (publishPin) unpinOnly(key);
+                }
+            });
+            if (!posted && publishPin) unpinOnly(key);
         }
     }
 
@@ -440,9 +416,11 @@ final class AndroidWave3ImageLoader {
         Bitmap raw = BitmapFactory.decodeByteArray(encoded, 0, encoded.length, opts);
         if (raw == null) return null;
         if (TextMeasureCache.imgAssetOp(null, 3, raw.getWidth(), raw.getHeight(), wantLong, plan) != 0) {
-            Bitmap scaled = Bitmap.createScaledBitmap(raw, (int) plan[0], (int) plan[1], true);
-            if (scaled != raw) {
-                raw.recycle();
+            Bitmap scaled = null;
+            try {
+                scaled = Bitmap.createScaledBitmap(raw, (int) plan[0], (int) plan[1], true);
+            } finally {
+                if (scaled != raw) raw.recycle();
             }
             return scaled;
         }

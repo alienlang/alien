@@ -810,6 +810,10 @@ final class AndroidViewTypes {
         /** Hook after a viewport was sent and committed. */
         void onViewportCommitted() {}
 
+        private boolean isLive() {
+            return backend != null && host != null && !host.isClosed();
+        }
+
         void checkUiThread() {
             Looper main = Looper.getMainLooper();
             if (main == null || main.getThread() != Thread.currentThread()) {
@@ -899,9 +903,7 @@ final class AndroidViewTypes {
             rootContainer.requestApplyInsets();
             if (Build.VERSION.SDK_INT >= 33) {
                 backCallback = () -> {
-                    if (backend == null || host == null || host.isClosed() || !backend.handleBackPressed()) {
-                        finish();
-                    }
+                    if (!isLive() || !backend.handleBackPressed()) finish();
                 };
                 getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
                     OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback);
@@ -918,20 +920,23 @@ final class AndroidViewTypes {
         }
 
         @Override
+        public void onTrimMemory(int level) {
+            super.onTrimMemory(level);
+            if (backend != null) backend.onTrimMemory(level);
+        }
+
+        @Override
         @SuppressWarnings("deprecation")
         public void onBackPressed() {
             checkUiThread();
-            if (backend != null && host != null && !host.isClosed() && backend.handleBackPressed()) {
-                return;
-            }
-            super.onBackPressed();
+            if (!isLive() || !backend.handleBackPressed()) super.onBackPressed();
         }
 
         @Override
         public void onConfigurationChanged(Configuration newConfig) {
             checkUiThread();
             super.onConfigurationChanged(newConfig);
-            if (backend != null && host != null && !host.isClosed() && backend.refreshConfiguration(newConfig)) {
+            if (isLive() && backend.refreshConfiguration(newConfig)) {
                 scheduleViewportUpdate(true);
             }
         }

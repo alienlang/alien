@@ -37,8 +37,7 @@ unpin(id){this.pinned.delete(id);}clear(){this.recent.clear();this.pinned.clear(
 }
 export function renderPlan(el,plan){el.textContent=plan.lines.map((l)=>l||"\u200B").join("\n");OA(el.style,{whiteSpace:"pre",overflow:"hidden",lineHeight:plan.lineH/16+"px"});}
 export function watchMeasureEnv(cb,{win=G,doc=G.document}={}){
-let mq,on=1;const f=(why)=>on&&cb(why),fn=()=>f("fonts");
-const arm=()=>{mq=win.matchMedia?.(`(resolution: ${win.devicePixelRatio||1}dppx)`);mq?.addEventListener("change",()=>{arm();f("dpr");},{once:!0});};
+let mq,on=1;const fn=()=>on&&cb("fonts"),dpr=()=>{if(on){arm();cb("dpr");}},arm=()=>{mq=win.matchMedia?.(`(resolution: ${win.devicePixelRatio||1}dppx)`);mq?.addEventListener("change",dpr,{once:!0});};
 arm();doc?.fonts?.ready?.then(fn);doc?.fonts?.addEventListener?.("loadingdone",fn);
-return()=>{on=0;doc?.fonts?.removeEventListener?.("loadingdone",fn);};
+return()=>{on=0;mq?.removeEventListener?.("change",dpr);doc?.fonts?.removeEventListener?.("loadingdone",fn);};
 }

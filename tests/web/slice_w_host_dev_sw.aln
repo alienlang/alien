@@ -79,9 +79,9 @@
                (h/chk-svec (j/jget-vec ms "nwm" (vec)) (list "a b c") 0 "nwm")
                (h/chk-svec (j/jget-vec ms "nl" (vec)) (list "a" "" "b") 0 "nl")
                (h/chk-svec (j/jget-vec ms "frLines" (vec)) (list "hello" "world") 0 "frLines")
-               (h/chk-ints ms (list (cons "ml" 2) (cons "lh224" 280) (cons "lh300" 375) (cons "frMax" 768)) "meas")
+               (h/chk-ints ms (list (cons "ml" 2) (cons "lh224" 280) (cons "lh300" 375) (cons "frMax" 768) (cons "mqN" 2)) "meas")
                (h/chk-ints hi (list (cons "wQ4" 256) (cons "hQ4" 280)) "meas.hi")
-               (h/chk-bools ms (list "zwj" "pinSame") (list "has10") "meas")
+               (h/chk-bools ms (list "zwj" "pinSame" "mqOff") (list "has10") "meas")
                (h/chk-strs ms (list (cons "pinLine0" "hello world") (cons "mq1" "(resolution: 2dppx)")) "meas")
                (w/chk (and (s/starts-with (j/jget-str ms "fcss" "") "700 14px -apple-system") (fx= (len (j/jget-vec ms "why" (vec))) 3)) "meas extra") 1)) 0)))
 

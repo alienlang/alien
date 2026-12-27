@@ -282,6 +282,44 @@ public actor AlienDB {
         }
     }
 
+    /// Lock-protected live-hint observers. A terminated stream removes itself at once from any thread, without a job
+    /// on an executor that may already be shut down, and deinit can finish the streams that are still open.
+    private final class LiveObservers: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [UUID: (queryTag: String, continuation: AsyncStream<AlienDBLiveHint>.Continuation)] = [:]
+
+        func add(_ id: UUID, queryTag: String, continuation: AsyncStream<AlienDBLiveHint>.Continuation) {
+            lock.lock()
+            entries[id] = (queryTag: queryTag, continuation: continuation)
+            lock.unlock()
+        }
+
+        func remove(_ id: UUID) {
+            lock.lock()
+            entries.removeValue(forKey: id)
+            lock.unlock()
+        }
+
+        func yield(_ hint: AlienDBLiveHint) {
+            lock.lock()
+            let targets = entries.values.filter { $0.queryTag == hint.queryTag }
+            lock.unlock()
+            for entry in targets {
+                entry.continuation.yield(hint)
+            }
+        }
+
+        func finishAll() {
+            lock.lock()
+            let targets = Array(entries.values)
+            entries.removeAll()
+            lock.unlock()
+            for entry in targets {
+                entry.continuation.finish()
+            }
+        }
+    }
+
     private struct TakenHandles: @unchecked Sendable {
         let handle: OpaquePointer?
         let shell: OpaquePointer?
@@ -365,7 +403,7 @@ public actor AlienDB {
     }
     private var responseBuffer: [UInt8] = []
     private let durabilityHub = DurabilityHub()
-    private var liveObservers: [UUID: (queryTag: String, continuation: AsyncStream<AlienDBLiveHint>.Continuation)] = [:]
+    private let liveObservers = LiveObservers()
     private var liveGenerations: [String: UInt64] = [:]
     private let bridgeEmitter = AlienDBBridgeEmitter()
 
@@ -443,6 +481,7 @@ public actor AlienDB {
         let hub = durabilityHub
         let exec = executor
         let shouldShutdown = ownsExecutor
+        liveObservers.finishAll()
 
         if taken.handle != nil || taken.shell != nil {
             let scheduled = exec.scheduleCleanup {
@@ -566,18 +605,10 @@ public actor AlienDB {
         return adm_shell_mmap_enabled(s)
     }
 
-    /// Open an existing database and attach the durability-lost observation callback.
-    public func open(name: String, requireWritable: Bool = true) async throws -> AlienDBOpenResult {
-        let s = try ensureShell()
-        guard handle == nil else { throw AlienDBError.locked }
-        try validateDatabaseName(name)
-
-        var newHandle: OpaquePointer?
-        var outWritable: Int32 = 0
-        var outDegraded: Int32 = 0
-        let status: Int32 = name.withCString { cName in
-            adm_db_open(s, cName, requireWritable ? 1 : 0, &newHandle, &outWritable, &outDegraded)
-        }
+    /// Check the outcome of an open, keep its handle and attach the durability-lost observation callback.
+    private func adoptOpened(
+        _ status: Int32, _ newHandle: OpaquePointer?, writable: Bool, degraded: Bool
+    ) throws -> AlienDBOpenResult {
         try AlienDBError.throwIfError(status)
         guard let opened = newHandle else {
             throw AlienDBError.io
@@ -596,10 +627,25 @@ public actor AlienDB {
         _ = adm_db_manifest_generation(opened, &outGen)
 
         return AlienDBOpenResult(
-            writable: outWritable != 0,
-            durabilityDegraded: outDegraded != 0,
+            writable: writable,
+            durabilityDegraded: degraded,
             manifestGeneration: outGen
         )
+    }
+
+    /// Open an existing database and attach the durability-lost observation callback.
+    public func open(name: String, requireWritable: Bool = true) async throws -> AlienDBOpenResult {
+        let s = try ensureShell()
+        guard handle == nil else { throw AlienDBError.locked }
+        try validateDatabaseName(name)
+
+        var newHandle: OpaquePointer?
+        var outWritable: Int32 = 0
+        var outDegraded: Int32 = 0
+        let status: Int32 = name.withCString { cName in
+            adm_db_open(s, cName, requireWritable ? 1 : 0, &newHandle, &outWritable, &outDegraded)
+        }
+        return try adoptOpened(status, newHandle, writable: outWritable != 0, degraded: outDegraded != 0)
     }
 
     /// Open an existing database with R2 options (mmap override, openVerify, segFormat, and pre-replay SearchDefs)
@@ -642,28 +688,7 @@ public actor AlienDB {
                 return adm_db_open_with_opts2(s, cName, &cOpts, &newHandle, &outWritable, &outDegraded)
             }
         }
-        try AlienDBError.throwIfError(status)
-        guard let opened = newHandle else {
-            throw AlienDBError.io
-        }
-        self.handle = opened
-        _ = durabilityHub.takeLastLoss()
-
-        let rawHub = Unmanaged.passUnretained(durabilityHub).toOpaque()
-        _ = adm_db_set_durability_lost_cb(opened, { ctx, fromLsn, toLsn in
-            guard let ctx = ctx else { return }
-            let target = Unmanaged<DurabilityHub>.fromOpaque(ctx).takeUnretainedValue()
-            target.deliver(AlienDBDurabilityLossEvent(fromLsn: fromLsn, toLsn: toLsn))
-        }, rawHub)
-
-        var outGen: UInt64 = 0
-        _ = adm_db_manifest_generation(opened, &outGen)
-
-        return AlienDBOpenResult(
-            writable: outWritable != 0,
-            durabilityDegraded: outDegraded != 0,
-            manifestGeneration: outGen
-        )
+        return try adoptOpened(status, newHandle, writable: outWritable != 0, degraded: outDegraded != 0)
     }
 
     /// Atomically change the runtime ADMS checkpoint segment format (`.v1` or `.v2`) on the open handle
@@ -749,28 +774,7 @@ public actor AlienDB {
                 )
             }
         }
-        try AlienDBError.throwIfError(status)
-        guard let opened = newHandle else {
-            throw AlienDBError.io
-        }
-        self.handle = opened
-        _ = durabilityHub.takeLastLoss()
-
-        let rawHub = Unmanaged.passUnretained(durabilityHub).toOpaque()
-        _ = adm_db_set_durability_lost_cb(opened, { ctx, fromLsn, toLsn in
-            guard let ctx = ctx else { return }
-            let target = Unmanaged<DurabilityHub>.fromOpaque(ctx).takeUnretainedValue()
-            target.deliver(AlienDBDurabilityLossEvent(fromLsn: fromLsn, toLsn: toLsn))
-        }, rawHub)
-
-        var outGen: UInt64 = 0
-        _ = adm_db_manifest_generation(opened, &outGen)
-
-        return AlienDBOpenResult(
-            writable: outWritable != 0,
-            durabilityDegraded: outDegraded != 0,
-            manifestGeneration: outGen
-        )
+        return try adoptOpened(status, newHandle, writable: outWritable != 0, degraded: outDegraded != 0)
     }
 
     /// Return the authenticated manifest generation of the currently open database handle.
@@ -927,6 +931,8 @@ public actor AlienDB {
             throw AlienDBError.requestTooLarge(request.count)
         }
         if request.count >= 16 {
+            // A Data slice keeps the indices of its parent, so copy the inspected prefix to index it from 0.
+            let request = [UInt8](request.prefix(30))
             let op: UInt32 =
                 UInt32(request[12])
                 | (UInt32(request[13]) << 8)
@@ -1680,11 +1686,10 @@ public actor AlienDB {
                 continuation.finish()
                 return
             }
-            liveObservers[id] = (queryTag: queryTag, continuation: continuation)
-            continuation.onTermination = { [weak self] _ in
-                Task { [weak self] in
-                    await self?.removeLiveObserver(id)
-                }
+            let observers = liveObservers
+            observers.add(id, queryTag: queryTag, continuation: continuation)
+            continuation.onTermination = { _ in
+                observers.remove(id)
             }
         }
     }
@@ -1702,10 +1707,7 @@ public actor AlienDB {
             }
         }
         liveGenerations[key] = generation
-        let hint = AlienDBLiveHint(storeId: storeId, queryTag: queryTag, generation: generation)
-        for (_, entry) in liveObservers where entry.queryTag == queryTag {
-            entry.continuation.yield(hint)
-        }
+        liveObservers.yield(AlienDBLiveHint(storeId: storeId, queryTag: queryTag, generation: generation))
     }
 
     /// Close any open handle and destroy the native shell on the dedicated executor thread (zero suspension
@@ -1737,16 +1739,9 @@ public actor AlienDB {
         }
     }
 
-    private func removeLiveObserver(_ id: UUID) {
-        liveObservers.removeValue(forKey: id)
-    }
-
     private func finishAllStreams() {
         durabilityHub.finishAll()
-        for (_, entry) in liveObservers {
-            entry.continuation.finish()
-        }
-        liveObservers.removeAll()
+        liveObservers.finishAll()
         liveGenerations.removeAll()
     }
 
