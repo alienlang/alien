@@ -1,0 +1,165 @@
+;;; tests/audio_rt/a64_smoke_s.aln -- Typed Alien-S logic for the Android and Apple AArch64
+;;; certification smoke harnesses (tests/audio_rt/a64_android_smoke.c and a64_mac_smoke.c).
+;;; The leaves own the deterministic signal, the 512-frame parity plan, block formatting,
+;;; render-energy sums, --w3-size parsing, and the frame-pointer backtrace verdicts. The C
+;;; harnesses keep only what Typed Alien-S cannot express: kernel function-pointer tables,
+;;; the AAPCS64 callee-saved sentinel and hostile FPCR/FPSR assembly, SDK structs and calls,
+;;; slab allocation, signal handling, stdio, and main. No leaf runs inside the hostile
+;;; FPCR/FPSR window, so that window still spans only checked kernel calls and block captures.
+;;; Compiled with `--alien-s --hidden --allow-fp-simd -O2 --verify-ir` by platform_cert_test.aln.
+
+;; Exact binary32 bits of `(m - 7.5) * 0.1` for m in 0..15, computed in binary64 and rounded once.
+(const-table sig_bits (array u32 16)
+  (3208642560 3206964838 3205287117 3202770534 3199415091 3196059648 3189348762 3175926989
+   1028443341 1041865114 1048576000 1051931443 1055286886 1057803469 1059481190 1061158912))
+
+;; Fill the two 128-frame input channels at `ins[0..512)` and `ins[512..1024)`; 0, or -1 if short.
+(def adsp_s_smoke_fill ((ins (slice u8 mut))) -> i64
+  (if (< (len ins) 1024) (return -1))
+  (let ((i i64 0))
+    (while (< i 128)
+      (put-u32! ins (shl i 2) (table-ref sig_bits (bit-and (+ (* i 5) 1) 15)))
+      (put-u32! ins (+ 512 (shl i 2)) (table-ref sig_bits (bit-and (+ (* i 7) 3) 15)))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Write one 64-byte plan entry: kind, kernel, argument, expected rc, message id, dump slots, pad.
+(def- plan_put ((p (slice u8 mut)) (e i64) (kind i64) (ki i64) (n i64) (want i64) (msg i64) (d0 i64) (d1 i64)) -> i64
+  (let ((o i64 (shl e 6)))
+    (put-u64! p o kind)
+    (put-u64! p (+ o 8) ki)
+    (put-u64! p (+ o 16) n)
+    (put-u64! p (+ o 24) want)
+    (put-u64! p (+ o 32) msg)
+    (put-u64! p (+ o 40) d0)
+    (put-u64! p (+ o 48) d1)
+    (put-u64! p (+ o 56) 0)
+    (return (+ e 1))))
+
+;; Build the 21-call parity plan and return its length, or -1 if `p` is short.
+;; Kinds: 0 init, 1 process(ins, outs), 2 process(NULL, outs), 3 process(NULL, NULL).
+;; Kernels run W1 biquad8, W2 svf16, W3 synth64, W6 comp_lim. Each gets an init at 48000 and
+;; four 128-frame blocks, and W1 also gets the 999-frame error call between them, so the error
+;; exit faces the same callee-saved and hostile-FP checks as the success exits. Expected codes
+;; are ADSP_OK (0) and ADSP_ERR_ARG (-2), pinned by static assertions in both C harnesses.
+(def adsp_s_smoke_plan ((p (slice u8 mut))) -> i64
+  (if (< (len p) 1344) (return -1))
+  (let ((e i64 0) (ki i64 0) (nd i64 0))
+    (while (< ki 4)
+      (set! e (call-leaf plan_put p e 0 ki 48000 0 0 -1 -1))
+      (if (= ki 0) (set! e (call-leaf plan_put p e 3 0 999 -2 1 -1 -1)))
+      (let ((blk i64 0))
+        (while (< blk 4)
+          (let* ((stereo i64 (if (= ki 1) 0 1))
+                 (kind i64 (if (= ki 2) 2 1))
+                 (d1 i64 (if (= stereo 1) (+ nd 1) -1)))
+            (set! e (call-leaf plan_put p e kind ki 128 0 2 nd d1))
+            (set! nd (+ nd (+ 1 stereo))))
+          (set! blk (+ blk 1))))
+      (set! ki (+ ki 1)))
+    (return e)))
+
+;; Write `digits` lowercase hex characters of `val` at `out[pos..)`, returning `pos + digits`.
+(def- fmt_hex ((out (slice u8 mut)) (pos i64) (val i64) (digits i64)) -> i64
+  (let ((i i64 (- digits 1)) (v i64 val))
+    (while (>= i 0)
+      (let* ((d i64 (bit-and v 15))
+             (ch i64 (if (< d 10) (+ 48 d) (+ 87 d))))
+        (put! out (+ pos i) ch)
+        (set! v (shr v 4))
+        (set! i (- i 1))))
+    (return (+ pos digits))))
+
+;; Kernel digit for dump slot `idx`: W1 slots 0..7, W2 8..11, W3 12..19, W6 20..27.
+(def- dump_wave ((idx i64)) -> i64
+  (if (< idx 8) (return 49))
+  (if (< idx 12) (return 50))
+  (if (< idx 20) (return 51))
+  (return 54))
+
+;; Channel letter for dump slot `idx`: O for mono W2, else L and R alternating per block.
+(def- dump_chan ((idx i64)) -> i64
+  (if (and (>= idx 8) (< idx 12)) (return 79))
+  (return (if (= (bit-and idx 1) 0) 76 82)))
+
+;; Block number 0..3 for dump slot `idx`.
+(def- dump_block ((idx i64)) -> i64
+  (if (< idx 8) (return (shr idx 1)))
+  (if (< idx 12) (return (- idx 8)))
+  (if (< idx 20) (return (shr (- idx 12) 1)))
+  (return (shr (- idx 20) 1)))
+
+;; Format dump slot `idx` of `dumps` (28 blocks of 128 binary32 words) as one `TAG_k` line.
+;; Returns the line length including the newline (1159), or -1 on a bad slot or short buffer.
+(def adsp_s_smoke_dump ((dumps (slice u8)) (idx i64) (out (slice u8 mut))) -> i64
+  (if (or (< idx 0) (>= idx 28) (< (len dumps) 14336) (< (len out) 1159)) (return -1))
+  (put! out 0 87)
+  (put! out 1 (call-leaf dump_wave idx))
+  (put! out 2 95)
+  (put! out 3 (call-leaf dump_chan idx))
+  (put! out 4 95)
+  (put! out 5 (+ 48 (call-leaf dump_block idx)))
+  (let ((pos i64 6) (i i64 0) (base i64 (shl idx 9)))
+    (while (< i 128)
+      (put! out pos 32)
+      (set! pos (call-leaf fmt_hex out (+ pos 1) (load-u32 dumps (+ base (shl i 2))) 8))
+      (set! i (+ i 1)))
+    (put! out pos 10)
+    (return (+ pos 1))))
+
+;; Sequential binary32 sum of `fabs` over `n` frames at `b`, in the C loop's exact order.
+(def adsp_s_smoke_energy1 ((b (slice u8)) (n i64)) -> f32
+  (if (or (< n 0) (< (len b) 0) (> n (sar (len b) 2))) (return 0.0))
+  (let ((e f32 0.0) (i i64 0))
+    (while (< i n)
+      (set! e (f32+ e (f32-abs (load-f32 b (shl i 2)))))
+      (set! i (+ i 1)))
+    (return e)))
+
+;; Sequential binary32 sum of `fabs(a[i]) + fabs(b[i])` over `n` frames, in the C loop's order.
+(def adsp_s_smoke_energy2 ((a (slice u8)) (b (slice u8)) (n i64)) -> f32
+  (if (or (< n 0) (< (len a) 0) (< (len b) 0) (> n (sar (len a) 2)) (> n (sar (len b) 2))) (return 0.0))
+  (let ((e f32 0.0) (i i64 0))
+    (while (< i n)
+      (set! e (f32+ e (f32+ (f32-abs (load-f32 a (shl i 2))) (f32-abs (load-f32 b (shl i 2))))))
+      (set! i (+ i 1)))
+    (return e)))
+
+(const-bytes w3_flag_bytes "--w3-size")
+
+;; Return 1 iff `s` is exactly "--w3-size".
+(def adsp_s_smoke_w3_flag ((s (slice u8))) -> i64
+  (if (!= (len s) 9) (return 0))
+  (let ((i i64 0))
+    (while (< i 9)
+      (if (!= (at s i) (at w3_flag_bytes i)) (return 0))
+      (set! i (+ i 1)))
+    (return 1)))
+
+;; Parse a decimal u32 the way the C check did: nonempty, digits only, at most 4294967295; -1 else.
+;; The old code required a leading digit, full strtoul consumption, and the same ceiling, which
+;; together reject signs, spaces, suffixes, and overflow (strtoul saturates above the ceiling).
+(def adsp_s_smoke_parse_u32 ((s (slice u8))) -> i64
+  (if (<= (len s) 0) (return -1))
+  (let ((v i64 0) (i i64 0))
+    (while (< i (len s))
+      (let ((c i64 (at s i)))
+        (if (or (< c 48) (> c 57)) (return -1))
+        (set! v (+ (* v 10) (- c 48)))
+        (if (> v 4294967295) (return -1)))
+      (set! i (+ i 1)))
+    (return v)))
+
+;; Classify one SIGPROF sample for the macOS backtrace check, on unsigned address words.
+;; 0 ignores samples outside the kernel body interior (80 bytes clear of both ends), 1 counts a
+;; body hit whose frame pointer fails the bounds or alignment check, and 2 lets the handler read
+;; the two-word frame record. Integer-only with no slice, so the leaf is safe in a signal handler.
+(def adsp_s_smoke_bt_classify ((pc i64) (fp i64) (lo i64) (hi i64) (caller i64)) -> i64
+  (if (not (and (u>= pc (+ lo 80)) (u< (+ pc 80) hi))) (return 0))
+  (if (and (u> caller 65536) (u>= fp (- caller 65536)) (u< fp caller) (= (bit-and fp 15) 0))
+    (return 2))
+  (return 1))
+
+;; Return 1 iff the frame record chains to the caller with a nonzero return address.
+(def adsp_s_smoke_bt_verdict ((prev_fp i64) (caller i64) (ret_lr i64)) -> i64
+  (return (if (and (= prev_fp caller) (!= ret_lr 0)) 1 0)))

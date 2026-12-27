@@ -6,6 +6,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The Android and Apple audio certification smoke harnesses now get their signal, 512-frame parity plan,
+  block formatting, render energy, `--w3-size` parsing, and frame-pointer backtrace verdicts from one
+  shared Typed Alien-S leaf module. C keeps only the kernel function-pointer tables, the callee-saved
+  sentinel and hostile FPCR/FPSR assembly, SDK calls, and `main`, because Typed Alien-S has no indirect
+  calls, floating-point control registers, or exported entry point yet. The hostile window still spans
+  only checked kernel calls and block captures, and a new differential harness checks the leaves against
+  the original formulas on 44,131 cases.
 - **Typed Alien-S loops and SIMD:** freestanding `-O2` leaves check slice bounds once before an eligible loop instead of on
   every iteration (64x64 `f32` matrix multiply runs 1.6x faster than `-O1`), with traps, floating-point flags and exceptions
   unchanged. [Portable `v128` intrinsics](alien-s.md) now cover splat, unpack, shuffle, pack, lane and widening-multiply
