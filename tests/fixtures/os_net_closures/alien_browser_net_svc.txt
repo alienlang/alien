@@ -1,5 +1,4 @@
 browser.aml_ast
-browser.aml_bin_enc
 browser.aml_vm
 browser.cors
 browser.limits
