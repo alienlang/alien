@@ -253,17 +253,17 @@
 
   ;; Builds comma-separated register list %<pfx>0..%<pfx>31.
   (def- acc-reg-list ((pfx str) (i i64) (acc (list str))) -> str
-    (if (fx>= i 32) (string-join (reverse acc) ",")
-      (acc-reg-list pfx (fx+ i 1) (cons (cat "%" pfx (str i)) acc))))
+    (if (fx< i 0) (string-join acc ",")
+      (acc-reg-list pfx (fx- i 1) (cons (cat "%" pfx (str i)) acc))))
 
   ;; Emits zero-init of 32 f32 accumulator registers.
   (def- zero-acc ((pfx str) (i i64) (acc (list str))) -> (list str)
-    (if (fx>= i 32) (reverse acc)
-      (zero-acc pfx (fx+ i 1) (cons (cat "  mov.f32 %" pfx (str i) ", 0f00000000;") acc))))
+    (if (fx< i 0) acc
+      (zero-acc pfx (fx- i 1) (cons (cat "  mov.f32 %" pfx (str i) ", 0f00000000;") acc))))
 
   ;; Emits one m64n64 WGMMA multiply-accumulate instruction.
   (def- emit-wgmma ((prec sym) (pfx str) (da str) (db str)) -> str
-    (let ((regs (cat "{" (acc-reg-list pfx 0 nil) "}")))
+    (let ((regs (cat "{" (acc-reg-list pfx 31 nil) "}")))
       (cond
         ((eq prec 'bf16)
          (cat "  wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 " regs ", " da ", " db ", 1, 1, 1, 0, 0;"))
@@ -305,16 +305,18 @@
               (if bulk "  cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%s_addr], [%g_addr], 16, [%mbar_full_a];" "  st.shared.v4.u32 [%s_addr], {%v0,%v1,%v2,%v3};")))
       nil))
 
-  ;; Emits all 32 WGMMA accumulator epilogue stores (8 col-pairs x 2 rows x 2 cols) via elem-fn.
+  ;; Prepends each group to the reversed PTX lines, then restores instruction order once.
   (def- emit-epi-loop ((prec sym) (grp i64)
-                       (elem-fn (fn (str i64 i64 str) (list str))) (acc (list str))) -> (list str)
-    (if (fx>= grp 8) acc
+                      (elem-fn (fn (str i64 i64 str) (list str))) (rev (list str))) -> (list str)
+    (if (fx>= grp 8) (reverse rev)
       (let* ((bi (fx* grp 4)) (c0 (fx* grp 8)) (c1 (fx+ c0 1))
              (fp8 (eq prec 'fp8_e4m3))
-             (sc0 (if fp8 "%f_sc0" "%f_scale")) (sc1 (if fp8 "%f_sc1" "%f_scale")))
-        (emit-epi-loop prec (fx+ grp 1) elem-fn
-          (cat-lists (list acc (elem-fn "%e_r0" c0 bi sc0) (elem-fn "%e_r0" c1 (fx+ bi 1) sc0)
-                           (elem-fn "%e_r1" c0 (fx+ bi 2) sc1) (elem-fn "%e_r1" c1 (fx+ bi 3) sc1)) nil)))))
+             (sc0 (if fp8 "%f_sc0" "%f_scale")) (sc1 (if fp8 "%f_sc1" "%f_scale"))
+             (r0a (rev-prepend (elem-fn "%e_r0" c0 bi sc0) rev))
+             (r0b (rev-prepend (elem-fn "%e_r0" c1 (fx+ bi 1) sc0) r0a))
+             (r1a (rev-prepend (elem-fn "%e_r1" c0 (fx+ bi 2) sc1) r0b))
+             (r1b (rev-prepend (elem-fn "%e_r1" c1 (fx+ bi 3) sc1) r1a)))
+        (emit-epi-loop prec (fx+ grp 1) elem-fn r1b))))
 
   ;; Emits EPI lane coordinate decoding (e_r0, e_r1, c_base) from thread-id register tid-reg.
   (def- emit-epi-coords ((tid-reg str)) -> (list str)
@@ -444,7 +446,7 @@
           (list
             (emit-dcn-prologue nm prec nil)
             (list (cat "  mul.lo.u32 %stride_b, %u_k, " (str eb) ";"))
-            (emit-sw128-base-desc "%da" 0) (emit-sw128-base-desc "%db" 8192) (zero-acc "d" 0 nil)
+            (emit-sw128-base-desc "%da" 0) (emit-sw128-base-desc "%db" 8192) (zero-acc "d" 31 nil)
             (list (cat "  mov.u32 %k_it, 0;\n  mov.u32 %stg, 0;\nDCN_PIPE_LOOP:\n  setp.ge.u32 %p_ok, %k_it, %u_k; @%p_ok bra DCN_PIPE_DRAIN;\n  mul.lo.u32 %k_bytes, %k_it, " (str eb) ";"))
             (emit-sw128-tile-xfer nil 0 "%p_x" "%stride_b" "%row_base" "%k_bytes")
             (emit-sw128-tile-xfer nil 8192 "%p_w" "%stride_b" "%col_base" "%k_bytes")
@@ -531,7 +533,7 @@
                   (cat "  and.b64 %g_tmp, %g_tmp, 15; setp.ne.u64 %p_sc, %g_tmp, 0; @%p_sc bra MOE_SCALAR;\n  mov.u32 %smem_base, smem;\n  mul.lo.u32 %stride_b, %u_k, " (str eb) ";"))
             (emit-sw128-base-desc "%da" 0) (emit-sw128-base-desc "%db1" 8192)
             (if swi (emit-sw128-base-desc "%db2" 16384) nil)
-            (zero-acc "g" 0 nil) (if swi (zero-acc "u" 0 nil) nil)
+            (zero-acc "g" 31 nil) (if swi (zero-acc "u" 31 nil) nil)
             (list (cat "  mov.u32 %k_it, 0; mov.u32 %stg, 0;\nMOE_PIPE_LOOP:\n  setp.ge.u32 %p_ok, %k_it, %u_k; @%p_ok bra MOE_PIPE_DRAIN;\n  mul.lo.u32 %k_bytes, %k_it, " (str eb) ";"))
             (emit-sw128-tile-xfer nil 0 "%p_x_e" "%stride_b" "%row_base" "%k_bytes")
             (emit-sw128-tile-xfer nil 8192 "%p_w1_e" "%stride_b" "%col_base" "%k_bytes")
@@ -594,7 +596,7 @@
             (emit-sw128-tile-xfer t 8192 "%p_w" "%stride_b" "%col_base" "%k_bytes")
             (emit-ws-stage-step bk '("  add.u32 %iter, %iter, 1;") "WS_PROD_LOOP")
             '("WS_CONSUMER:" "  sub.u32 %r_wtid, %r_tid, 128;")
-            (emit-sw128-base-desc "%da" 0) (emit-sw128-base-desc "%db" 8192) (zero-acc "d" 0 nil)
+            (emit-sw128-base-desc "%da" 0) (emit-sw128-base-desc "%db" 8192) (zero-acc "d" 31 nil)
             '("  mov.u32 %k_it, 0; mov.u32 %stg, 0; mov.u32 %phase, 0;\nWS_CONS_LOOP:\n  setp.ge.u32 %p_ok, %k_it, %u_k; @%p_ok bra WS_CONS_EPI;\n  shl.b32 %u32_t, %stg, 3;\n  add.u32 %mbar_em_a, %mbar_em_base, %u32_t;\n  add.u32 %mbar_full_a, %mbar_fl_base, %u32_t;\nWS_CONS_WAIT:\n  mbarrier.try_wait.parity.shared::cta.b64 %p_rdy, [%mbar_full_a], %phase;\n  @!%p_rdy bra WS_CONS_WAIT;")
             (emit-sw128-stage-desc "%da_s" "%da") (emit-sw128-stage-desc "%db_s" "%db")
             (list (cat "  wgmma.fence.sync.aligned;\n" (emit-wgmma prec "d" "%da_s" "%db_s") "\n  wgmma.commit_group.sync.aligned;\n  wgmma.wait_group.sync.aligned 0;\n  mbarrier.arrive.release.cta.shared::cta.b64 %tok, [%mbar_em_a];"))

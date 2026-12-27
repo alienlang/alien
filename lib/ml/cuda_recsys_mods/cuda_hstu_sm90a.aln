@@ -107,17 +107,19 @@
   ;; Pure proof that the 2-warpgroup ping-pong empty_mbar/full_mbar protocol never deadlocks.
   (def hstu-sm90a-verify-ws-pingpong ((max-tiles i64)) -> bool (and (fx>= max-tiles 1) (verify-pingpong-range 1 max-tiles)))
 
-  ;; Build comma-separated register list %<pfx><start>..%<pfx><start+31>.
-  (def- acc-reg-list ((pfx str) (start i64)) -> str
-    (string-join (au/for-range 0 32 (lambda ((i i64)) (list (cat "%" pfx (str (fx+ start i)))))) ","))
+  ;; Build WGMMA register names in ascending order by counting down.
+  (def- acc-regs ((pfx str) (start i64) (i i64) (acc (list str))) -> (list str)
+    (if (fx< i start) acc
+      (acc-regs pfx start (fx- i 1) (cons (cat "%" pfx (str i)) acc))))
 
-  ;; Emit zero-init of count f32 registers starting at start.
-  (def- zero-regs ((pfx str) (start i64) (cnt i64)) -> (list str)
-    (au/for-range 0 cnt (lambda ((i i64)) (list (cat "  mov.f32 %" pfx (str (fx+ start i)) ", 0f00000000;")))))
+  ;; Emit ascending zero-initialization instructions without flattening singleton lists.
+  (def- zero-regs ((pfx str) (i i64) (acc (list str))) -> (list str)
+    (if (fx< i 0) acc
+      (zero-regs pfx (fx- i 1) (cons (cat "  mov.f32 %" pfx (str i) ", 0f00000000;") acc))))
 
   ;; Emit one m64n64 WGMMA multiply-accumulate instruction (bf16/f16 k16 or fp8_e4m3 k32).
   (def- emit-wgmma ((prec sym) (pfx str) (start i64) (da str) (db str)) -> str
-    (let ((regs (cat "{" (acc-reg-list pfx start) "}")))
+    (let ((regs (cat "{" (string-join (acc-regs pfx start (fx+ start 31) nil) ",") "}")))
       (cond ((eq prec 'bf16) (cat "  wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 " regs ", " da ", " db ", 1, 1, 1, 0, 0;"))
             ((eq prec 'f16) (cat "  wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 " regs ", " da ", " db ", 1, 1, 1, 0, 0;"))
             (t (cat "  wgmma.mma_async.sync.aligned.m64n64k32.f32.e4m3.e4m3 " regs ", " da ", " db ", 1, 1, 1;")))))
@@ -173,43 +175,44 @@
       (au/raw-s (cat "  shr.u32 %v_d, %r_wtid, 1; and.b32 %v_c, %r_wtid, 1;|  shr.u32 %v_rg, %v_d, 3; and.b32 %v_rin, %v_d, 7;|  shl.b32 %u32_t, %stg, 1; add.u32 %u32_t, %u32_t, %v_c;|  xor.b32 %u32_t, %u32_t, %v_rin; shl.b32 %u32_t, %u32_t, 4;|  shl.b32 %s_off, %v_rg, 10; shl.b32 %s_addr, %v_rin, 7;|  add.u32 %s_off, %s_off, %s_addr; add.u32 %s_off, %s_off, %u32_t;|  add.u32 %s_off, %s_off, " (str sv-off) ";|  add.u32 %s_addr, %smem_base, %s_off;|  mov.u32 %v_j, 0;|L_" tag "_VLOOP:" (if nounroll "|  .pragma \"nounroll\";" "") "|  setp.ge.u32 %p_ok, %v_j, " hbk "; @%p_ok bra L_" tag "_VDONE;|  mul.lo.u32 %v_pos, %k_step, " bk ";|  mul.lo.u32 %u32_t, %v_c, " hbk "; add.u32 %v_pos, %v_pos, %u32_t;|  add.u32 %v_pos, %v_pos, %v_j; add.u32 %v_pos, %v_pos, %kv_base;|  mov.u16 %u16_t, 0;|  setp.lt.u32 %p_val, %v_pos, %seq_len;|  @!%p_val bra L_" tag "_VST;|  add.u32 %u32_t, %seq_s, %v_pos;|  mul.wide.u32 %g_off, %u32_t, %stride_b;|  cvt.u64.u32 %g_tmp, %h_off_b; add.u64 %g_off, %g_off, %g_tmp;|  add.u32 %u32_t, %v_d, " (str d-base) ";|  mul.lo.u32 %u32_t, %u32_t, " ebs ";|  cvt.u64.u32 %g_tmp, %u32_t; add.u64 %g_off, %g_off, %g_tmp;|  add.u64 %g_addr, %p_v, %g_off;|" (if (fx= eb 2) "  ld.global.nc.u16 %u16_t, [%g_addr];" "  ld.global.nc.u8 %u16_t, [%g_addr];") "|L_" tag "_VST:|  mul.lo.u32 %u32_t, %v_j, " ebs "; add.u32 %u32_t, %s_addr, %u32_t;|" (if (fx= eb 2) "  st.shared.u16 [%u32_t], %u16_t;" "  st.shared.u8 [%u32_t], %u16_t;") "|  add.u32 %v_j, %v_j, 1;|  bra L_" tag "_VLOOP;|L_" tag "_VDONE:"))))
 
   ;; Emit HSTU pointwise SiLU(s * scale) + causal/jagged mask into dst (with 16.0 pre-scale for fp8_e4m3).
-  (def- emit-silu-mask-elem ((prec sym) (r-reg str) (c-off i64) (s-reg str) (dst str)) -> (list str)
-    (list (cat "  add.u32 %q_pos, %q_base, " r-reg ";\n  add.u32 %k_pos, %kv_base, %c_base; add.u32 %k_pos, %k_pos, " (str c-off) ";\n  setp.lt.u32 %p_val, %q_pos, %seq_len;\n  setp.lt.u32 %p_ok, %k_pos, %seq_len; and.pred %p_val, %p_val, %p_ok;\n  setp.eq.u32 %p_ok, %u_causal, 0; setp.le.u32 %p_a1, %k_pos, %q_pos;\n  or.pred %p_ok, %p_ok, %p_a1; and.pred %p_val, %p_val, %p_ok;\n  mul.rn.f32 " dst ", " s-reg ", %f_scale;\n  setp.le.f32 %p_ok, " dst ", 0fC2F00000; selp.f32 " dst ", 0f00000000, " dst ", %p_ok;\n  mul.rn.f32 %f_t, " dst ", 0fBFB8AA3B; ex2.approx.f32 %f_t, %f_t;\n  add.rn.f32 %f_t, %f_t, 0f3F800000; rcp.approx.f32 %f_t, %f_t;\n  mul.rn.f32 " dst ", " dst ", %f_t;\n" (if (eq prec 'fp8_e4m3) (cat "  mul.rn.f32 " dst ", " dst ", 0f41800000;\n") "") "  selp.f32 " dst ", " dst ", 0f00000000, %p_val;")))
+  (def- emit-silu-mask-elem ((prec sym) (r-reg str) (c-off i64) (s-reg str) (dst str)) -> str
+    (cat "  add.u32 %q_pos, %q_base, " r-reg ";\n  add.u32 %k_pos, %kv_base, %c_base; add.u32 %k_pos, %k_pos, " (str c-off) ";\n  setp.lt.u32 %p_val, %q_pos, %seq_len;\n  setp.lt.u32 %p_ok, %k_pos, %seq_len; and.pred %p_val, %p_val, %p_ok;\n  setp.eq.u32 %p_ok, %u_causal, 0; setp.le.u32 %p_a1, %k_pos, %q_pos;\n  or.pred %p_ok, %p_ok, %p_a1; and.pred %p_val, %p_val, %p_ok;\n  mul.rn.f32 " dst ", " s-reg ", %f_scale;\n  setp.le.f32 %p_ok, " dst ", 0fC2F00000; selp.f32 " dst ", 0f00000000, " dst ", %p_ok;\n  mul.rn.f32 %f_t, " dst ", 0fBFB8AA3B; ex2.approx.f32 %f_t, %f_t;\n  add.rn.f32 %f_t, %f_t, 0f3F800000; rcp.approx.f32 %f_t, %f_t;\n  mul.rn.f32 " dst ", " dst ", %f_t;\n" (if (eq prec 'fp8_e4m3) (cat "  mul.rn.f32 " dst ", " dst ", 0f41800000;\n") "") "  selp.f32 " dst ", " dst ", 0f00000000, %p_val;"))
 
   ;; Emit SW128 pack+store of one (p0, p1) pair at row r-reg, group g into sP[sp-off].
-  (def- emit-sp-pair-store ((prec sym) (sp-off i64) (r-reg str) (g i64)) -> (list str)
+  (def- emit-sp-pair-store ((prec sym) (sp-off i64) (r-reg str) (g i64)) -> str
     (let ((eb (elem-bytes prec)))
-      (au/raw-s (cat "  shr.u32 %t_rg, " r-reg ", 3; and.b32 %t_rin, " r-reg ", 7;|  xor.b32 %u32_t, %t_rin, " (str (if (fx= eb 2) g (fxshr g 1))) "; shl.b32 %u32_t, %u32_t, 4;|  shl.b32 %s_off, %t_rg, 10; shl.b32 %s_addr, %t_rin, 7;|  add.u32 %s_off, %s_off, %s_addr; add.u32 %s_off, %s_off, %u32_t;|"
-                     (if (fx= eb 2) "  shl.b32 %u32_t, %tig, 2;" (cat "  shl.b32 %u32_t, %tig, 1; add.u32 %u32_t, %u32_t, " (str (fxshl (fxand g 1) 3)) ";"))
-                     "|  add.u32 %s_off, %s_off, %u32_t;|  add.u32 %s_off, %s_off, " (str sp-off) ";|  add.u32 %s_addr, %smem_base, %s_off;|"
-                     (cond ((eq prec 'bf16) "  cvt.rn.bf16x2.f32 %b32_t, %f_p1, %f_p0;|  st.shared.b32 [%s_addr], %b32_t;")
-                           ((eq prec 'f16) "  cvt.rn.f16x2.f32 %b32_t, %f_p1, %f_p0;|  st.shared.b32 [%s_addr], %b32_t;")
-                           (t "  cvt.rn.satfinite.e4m3x2.f32 %b16_t, %f_p1, %f_p0;|  st.shared.b16 [%s_addr], %b16_t;"))))))
+      (cat "  shr.u32 %t_rg, " r-reg ", 3; and.b32 %t_rin, " r-reg ", 7;\n  xor.b32 %u32_t, %t_rin, " (str (if (fx= eb 2) g (fxshr g 1))) "; shl.b32 %u32_t, %u32_t, 4;\n  shl.b32 %s_off, %t_rg, 10; shl.b32 %s_addr, %t_rin, 7;\n  add.u32 %s_off, %s_off, %s_addr; add.u32 %s_off, %s_off, %u32_t;\n"
+           (if (fx= eb 2) "  shl.b32 %u32_t, %tig, 2;" (cat "  shl.b32 %u32_t, %tig, 1; add.u32 %u32_t, %u32_t, " (str (fxshl (fxand g 1) 3)) ";"))
+           "\n  add.u32 %s_off, %s_off, %u32_t;\n  add.u32 %s_off, %s_off, " (str sp-off) ";\n  add.u32 %s_addr, %smem_base, %s_off;\n"
+           (cond ((eq prec 'bf16) "  cvt.rn.bf16x2.f32 %b32_t, %f_p1, %f_p0;\n  st.shared.b32 [%s_addr], %b32_t;")
+                 ((eq prec 'f16) "  cvt.rn.f16x2.f32 %b32_t, %f_p1, %f_p0;\n  st.shared.b32 [%s_addr], %b32_t;")
+                 (t "  cvt.rn.satfinite.e4m3x2.f32 %b16_t, %f_p1, %f_p0;\n  st.shared.b16 [%s_addr], %b16_t;")))))
 
   ;; Emit all 16 pairs (32 accumulators) of Stage-B HSTU SiLU + mask + sP SW128 store.
   (def- emit-stage-b-loop ((prec sym) (sp-off i64)) -> (list str)
     (au/for-range 0 8
       (lambda ((g i64))
-        (let ((bi (fx* g 4)) (c0 (fx* g 8)) (c1 (fx+ (fx* g 8) 1)))
-          (au/cat-lines
-            (list (emit-silu-mask-elem prec "%e_r0" c0 (cat "%s" (str bi)) "%f_p0")
-                  (emit-silu-mask-elem prec "%e_r0" c1 (cat "%s" (str (fx+ bi 1))) "%f_p1")
-                  (emit-sp-pair-store prec sp-off "%e_r0" g)
-                  (emit-silu-mask-elem prec "%e_r1" c0 (cat "%s" (str (fx+ bi 2))) "%f_p0")
-                  (emit-silu-mask-elem prec "%e_r1" c1 (cat "%s" (str (fx+ bi 3))) "%f_p1")
-                  (emit-sp-pair-store prec sp-off "%e_r1" g)))))))
+        (let* ((bi (fx* g 4)) (c0 (fx* g 8)) (c1 (fx+ c0 1)))
+          (list (emit-silu-mask-elem prec "%e_r0" c0 (cat "%s" (str bi)) "%f_p0")
+                (emit-silu-mask-elem prec "%e_r0" c1 (cat "%s" (str (fx+ bi 1))) "%f_p1")
+                (emit-sp-pair-store prec sp-off "%e_r0" g)
+                (emit-silu-mask-elem prec "%e_r1" c0 (cat "%s" (str (fx+ bi 2))) "%f_p0")
+                (emit-silu-mask-elem prec "%e_r1" c1 (cat "%s" (str (fx+ bi 3))) "%f_p1")
+                (emit-sp-pair-store prec sp-off "%e_r1" g))))))
 
   ;; Emit deferred-inv_norm scaled global f32 store for one O accumulator element if q_pos < seq_len.
-  (def- emit-o-epi-elem ((r-reg str) (d-off i64) (o-reg str)) -> (list str)
-    (au/raw-s (cat "  add.u32 %q_pos, %q_base, " r-reg ";|  setp.lt.u32 %p_val, %q_pos, %seq_len;|  add.u32 %u32_t, %seq_s, %q_pos;|  mul.wide.u32 %g_off, %u32_t, %hd;|  mul.lo.u32 %u32_t, %h_idx, %u_d; cvt.u64.u32 %g_tmp, %u32_t; add.u64 %g_off, %g_off, %g_tmp;|  add.u32 %d_col, %c_base, " (str d-off) "; cvt.u64.u32 %g_tmp, %d_col; add.u64 %g_off, %g_off, %g_tmp;|  shl.b64 %g_off, %g_off, 2; add.u64 %g_addr, %p_out, %g_off;|  mul.rn.f32 %f_t, " o-reg ", %f_invn;|  @%p_val st.global.f32 [%g_addr], %f_t;")))
+  (def- emit-o-epi-elem ((r-reg str) (d-off i64) (o-reg str)) -> str
+    (cat "  add.u32 %q_pos, %q_base, " r-reg ";\n  setp.lt.u32 %p_val, %q_pos, %seq_len;\n  add.u32 %u32_t, %seq_s, %q_pos;\n  mul.wide.u32 %g_off, %u32_t, %hd;\n  mul.lo.u32 %u32_t, %h_idx, %u_d; cvt.u64.u32 %g_tmp, %u32_t; add.u64 %g_off, %g_off, %g_tmp;\n  add.u32 %d_col, %c_base, " (str d-off) "; cvt.u64.u32 %g_tmp, %d_col; add.u64 %g_off, %g_off, %g_tmp;\n  shl.b64 %g_off, %g_off, 2; add.u64 %g_addr, %p_out, %g_off;\n  mul.rn.f32 %f_t, " o-reg ", %f_invn;\n  @%p_val st.global.f32 [%g_addr], %f_t;"))
 
   ;; Emit all 32 O epilogue stores for one 64-col output block starting at acc-base / d-base.
   (def- emit-o-epi-loop ((acc-base i64) (d-base i64)) -> (list str)
     (au/for-range 0 8
       (lambda ((g i64))
-        (let ((bi (fx+ acc-base (fx* g 4))) (c0 (fx+ d-base (fx* g 8))) (c1 (fx+ d-base (fx+ (fx* g 8) 1))))
-          (au/cat-lines (list (emit-o-epi-elem "%e_r0" c0 (cat "%o" (str bi))) (emit-o-epi-elem "%e_r0" c1 (cat "%o" (str (fx+ bi 1))))
-                              (emit-o-epi-elem "%e_r1" c0 (cat "%o" (str (fx+ bi 2)))) (emit-o-epi-elem "%e_r1" c1 (cat "%o" (str (fx+ bi 3))))))))))
+        (let* ((bi (fx+ acc-base (fx* g 4))) (c0 (fx+ d-base (fx* g 8))) (c1 (fx+ c0 1)))
+          (list (emit-o-epi-elem "%e_r0" c0 (cat "%o" (str bi)))
+                (emit-o-epi-elem "%e_r0" c1 (cat "%o" (str (fx+ bi 1))))
+                (emit-o-epi-elem "%e_r1" c0 (cat "%o" (str (fx+ bi 2))))
+                (emit-o-epi-elem "%e_r1" c1 (cat "%o" (str (fx+ bi 3)))))))))
 
   ;; Emit warpgroup thread-to-(e_r0, e_r1, c_base) coordinate setup from %r_wtid.
   (def- emit-wg-coords () -> (list str)
@@ -245,9 +248,9 @@
                      (emit-sw128-base-desc "%dq0" 0)
                      (if two-q (emit-sw128-base-desc "%dq1" 8192) (list "  mov.u64 %dq1, %dq0;"))
                      (emit-sw128-base-desc "%dp" sp-off) (emit-sw128-base-desc "%dkv" skv-off)
-                     (emit-q-preload prec d) (zero-regs "o" 0 (if (fx= d 128) 64 32))
+                     (emit-q-preload prec d) (zero-regs "o" (if (fx= d 128) 63 31) nil)
                      (au/raw-s "  mov.u32 %kv_base, 0;|KV_LOOP:|  setp.ge.u32 %p_ok, %kv_base, %kv_end; @%p_ok bra HSTU_EPI;")
-                     (zero-regs "s" 0 32)
+                     (zero-regs "s" 31 nil)
                      (au/raw-s (cat "  mov.u32 %k_step, 0; mov.u32 %stg, 0;|QK_PIPE_LOOP:|  setp.ge.u32 %p_ok, %k_step, " (str n-d-steps) "; @%p_ok bra QK_PIPE_DRAIN;|  shl.b32 %k_bytes, %k_step, 5;|  mov.u32 %v_d, " (str skv-off) ";"))
                      (emit-sw128-qk-load "KP" eb "%r_wtid" "%v_d" "%p_k" "%kv_base" "%k_bytes" "%stg")
                      (au/raw-s "  fence.proxy.async.shared::cta;|  bar.sync 0;|  setp.lt.u32 %p_ok, %k_step, 4; selp.u64 %g_addr, %dq0, %dq1, %p_ok;")
@@ -278,9 +281,9 @@
     (au/cat-lines
       (list (au/raw-s "WS_CONSUMER:|  mov.u32 %r_wtid, %r_tid;") (emit-wg-coords)
             (emit-sw128-base-desc "%dq0" 0) (emit-sw128-base-desc "%dp" 8192) (emit-sw128-base-desc "%dkv" 16384)
-            (emit-sw128-base-desc "%dk0" 24576) (emit-sw128-base-desc "%dk1" 32768) (zero-regs "o" 0 32)
+            (emit-sw128-base-desc "%dk0" 24576) (emit-sw128-base-desc "%dk1" 32768) (zero-regs "o" 31 nil)
             (au/raw-s "  mov.u32 %kv_base, 0; mov.u32 %iter, 0; mov.u32 %phase, 0;|WS_CONS_LOOP:|  setp.ge.u32 %p_ok, %kv_base, %kv_end; @%p_ok bra WS_CONS_EPI;|  and.b32 %u32_t, %iter, 1; shl.b32 %v_d, %u32_t, 3;|  add.u32 %mbar_em_a, %mbar_em_base, %v_d;|  add.u32 %mbar_full_a, %mbar_fl_base, %v_d;|  setp.eq.u32 %p_ok, %u32_t, 0; selp.u64 %dk_cur, %dk0, %dk1, %p_ok;|WS_CONS_WAIT:|  mbarrier.try_wait.parity.shared::cta.b64 %p_rdy, [%mbar_full_a], %phase;|  @!%p_rdy bra WS_CONS_WAIT;")
-            (zero-regs "s" 0 32)
+            (zero-regs "s" 31 nil)
             (au/raw-s (cat "  mov.u32 %k_step, 0;|WS_QK_LOOP:|  setp.ge.u32 %p_ok, %k_step, " (str (fx/ 64 (wgmma-bk prec))) "; @%p_ok bra WS_QK_DRAIN;"))
             (emit-sw128-stage-desc "%da_s" "%dq0" "%k_step") (emit-sw128-stage-desc "%db_s" "%dk_cur" "%k_step")
             (list "  wgmma.fence.sync.aligned;" (emit-wgmma prec "s" 0 "%da_s" "%db_s")
