@@ -1,0 +1,378 @@
+;;; Native suite execution and terminal record validation, including the runner self-check.
+
+(module runner.suites
+  (import sh :as sh)
+  (import runner.support :only (media-step! clear-media-step! timeout-s timeout-path alien-run words last-byte terminal-record hex64? lines-of show build build-quiet pass-skips count-skips native-quiet))
+  (import runner.wasm :only (wasm-build))
+  (export suite-budgeted? stem field uint? uval schema-bad self-check run-one-suite suite-specs collect)
+
+  ;; True when suite row s carries the 60 s presubmit deadline in this tier (see run-one-suite).
+  (def suite-budgeted? ((s (list str)) (full bool)) -> bool
+    (and (not full) (if (member (nth 1 s) (list "MEDIA_PNG_MUTANTS_OK" "MEDIA_VP8L_MUTANTS_OK" "MEDIA_JPEG_MUTANTS_OK")) t nil)))
+
+  ;; The presubmit budget of Section 7.3 in seconds: each codec's fast modes together finish within it (one mode is
+  ;; also killed past it).
+  (def- presubmit-s () -> str "60")
+
+  ;; The virtual-memory cap of each suite, in KiB.
+  (def- vmem-kib () -> str "4194304")
+
+  ;; Mode name, label, and compiler flags of a tier.
+  (def- modes ((full bool)) -> (list (list str))
+    (if full
+      (list (list "o2" "-O2" "-O2") (list "o1" "-O1" "-O1") (list "o1gc" "-O1 GC64K" "-O1 --gc-size 65536")
+            (list "o2gc" "-O2 GC64K" "-O2 --gc-size 65536"))
+      (list (list "o2" "-O2" "-O2") (list "o2gc" "-O2 GC64K" "-O2 --gc-size 65536"))))
+
+  ;; The base name of a suite path without directory or extension.
+  (def stem ((path str)) -> str
+    (let* ((slash (last-byte path 47 (fx- (len path) 1)))
+           (start (if (fx< slash 0) 0 (fx+ slash 1)))
+           (dot (last-byte path 46 (fx- (len path) 1)))
+           (end (if (fx< dot start) (len path) dot)))
+      (sub path start end)))
+
+  ;; The value of key=value in a record, or "".
+  (def field ((rec str) (key str)) -> str
+    (field-loop (words rec 0 nil) (cat key "=")))
+
+  ;; The value of the field with prefix pfx in a record.
+  (def- field-loop ((ws (list str)) (pfx str)) -> str
+    (cond ((null ws) "")
+          ((and (fx>= (len (car ws)) (len pfx)) (string-eq-at (car ws) 0 pfx)) (sub (car ws) (len pfx) (len (car ws))))
+          (t (field-loop (cdr ws) pfx))))
+
+  ;; True when x is a decimal integer of at least one digit.
+  (def uint? ((x str)) -> bool
+    (and (fx> (len x) 0) (fx< (len x) 19) (digits? x 0)))
+
+  ;; True when every character of x from i is a decimal digit.
+  (def- digits? ((x str) (i i64)) -> bool
+    (cond ((fx>= i (len x)) t) ((and (fx>= (byte x i) 48) (fx<= (byte x i) 57)) (digits? x (fx+ i 1))) (t nil)))
+
+  ;; The decimal value of a uint? string.
+  (def uval ((x str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len x)) acc (uval x (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte x i) 48)))))
+
+  ;; True when the words after the marker are exactly the keys of ks, in order, each as key=value.
+  (def- keys-exact? ((ws (list str)) (ks (list str))) -> bool
+    (cond ((and (null ws) (null ks)) t)
+          ((or (null ws) (null ks)) nil)
+          ((string-eq-at (car ws) 0 (cat (car ks) "=")) (keys-exact? (cdr ws) (cdr ks)))
+          (t nil)))
+
+  ;; Rows of kind ("png" or "webp") in the golden manifest text.
+  (def- manifest-rows ((ls (list str)) (kind str) (n i64)) -> i64
+    (cond ((null ls) n) ((string-eq-at (car ls) 0 (cat kind " ")) (manifest-rows (cdr ls) kind (fx+ n 1))) (t (manifest-rows (cdr ls) kind n))))
+
+  ;; "" when a mutant record's values are consistent (n for the tier, the suite's seed, ok + err = n, the deterministic
+  ;; Huffman-limit cases as parsed,rejected,total with total = 4 per limit vector of the golden manifest and at least one
+  ;; of each kind, a SHA-256 transcript), else a reason.
+  (def- mutant-bad ((rec str) (seed str) (n i64) (limits i64)) -> str
+    (let* ((ok (field rec "ok")) (er (field rec "err")) (hf (comma-fields (field rec "huffman") 0 0 nil)))
+      (cond ((not (equal (field rec "n") (str n))) (cat "n is not " (str n)))
+            ((not (equal (field rec "seed") seed)) (cat "seed is not " seed))
+            ((not (and (uint? ok) (uint? er) (fx= (fx+ (uval ok 0 0) (uval er 0 0)) n))) "ok + err differs from n")
+            ((not (and (fx= (length hf) 3) (uint? (nth 0 hf)) (uint? (nth 1 hf)) (uint? (nth 2 hf)))) "malformed huffman field")
+            ((not (and (fx> (uval (nth 0 hf) 0 0) 0) (fx> (uval (nth 1 hf) 0 0) 0)
+                       (fx= (fx+ (uval (nth 0 hf) 0 0) (uval (nth 1 hf) 0 0)) (uval (nth 2 hf) 0 0)) (fx= (uval (nth 2 hf) 0 0) (fx* 4 limits))))
+             (cat "the Huffman-limit cases are not " (str (fx* 4 limits)) " with both valid and rejected outcomes"))
+            ((not (hex64? (field rec "transcript"))) "malformed transcript")
+            ((not (hex64? (field rec "set"))) "malformed mutant-set digest")
+            ((not (hex64? (field rec "outcomes"))) "malformed mutant-outcome digest")
+            (t ""))))
+
+  ;; The comma-separated fields of s from i.
+  (def- comma-fields ((s str) (start i64) (i i64) (acc (list str))) -> (list str)
+    (cond ((fx>= i (len s)) (reverse (cons (sub s start i) acc)))
+          ((fx= (byte s i) 44) (comma-fields s (fx+ i 1) (fx+ i 1) (cons (sub s start i) acc)))
+          (t (comma-fields s start (fx+ i 1) acc))))
+
+  ;; Rows of the golden manifest whose text contains x (the Huffman-limit vectors carry deflate= or cache_at= labels).
+  (def- rows-with ((ls (list str)) (kind str) (x str) (n i64)) -> i64
+    (cond ((null ls) n)
+          ((and (string-eq-at (car ls) 0 (cat kind " ")) (fx>= (string-find (car ls) x 0) 0)) (rows-with (cdr ls) kind x (fx+ n 1)))
+          (t (rows-with (cdr ls) kind x n))))
+
+  ;; "" when a JPEG mutant record's values are consistent (n for the tier, seed, ok + err = n, both > 0, and 64-hex digests).
+  (def- jpeg-mutant-bad ((rec str) (seed str) (n i64)) -> str
+    (let ((ok (field rec "ok")) (er (field rec "err")))
+      (cond ((not (equal (field rec "n") (str n))) (cat "n is not " (str n)))
+            ((not (equal (field rec "seed") seed)) (cat "seed is not " seed))
+            ((not (and (uint? ok) (uint? er) (fx> (uval ok 0 0) 0) (fx> (uval er 0 0) 0)
+                       (fx= (fx+ (uval ok 0 0) (uval er 0 0)) n))) "ok + err differs from n or is degenerate")
+            ((not (hex64? (field rec "transcript"))) "malformed transcript")
+            ((not (hex64? (field rec "set"))) "malformed mutant-set digest")
+            ((not (hex64? (field rec "outcomes"))) "malformed mutant-outcome digest")
+            (t ""))))
+
+  ;; "" when rec is exactly the marker followed by its schema's fields with valid values for this tier, else a reason.
+  ;; golden is the golden manifest text (expected row counts).
+  (def schema-bad ((rec str) (marker str) (full bool) (golden str)) -> str
+    (let ((ws (words rec 0 nil)) (gl (lines-of golden)))
+      (cond
+        ((or (null ws) (not (equal (car ws) marker))) (cat "no " marker " record"))
+        ((fx>= (string-find rec "FAIL" 0) 0) "the record contains FAIL")
+        ((equal marker "MEDIA_GOLDEN_OK")
+         (cond ((not (keys-exact? (cdr ws) (list "png" "webp"))) "fields are not exactly png= webp=")
+               ((not (and (equal (field rec "png") (str (manifest-rows gl "png" 0))) (equal (field rec "webp") (str (manifest-rows gl "webp" 0)))))
+                "counts differ from the golden manifest")
+               (t "")))
+        ((equal marker "MEDIA_CHARTS_OK")
+         (if (and (fx= (length ws) 6) (uint? (nth 1 ws)) (equal (nth 2 ws) "generated")) "" "malformed chart record"))
+        ((or (equal marker "MEDIA_W5_CAMERA_OK") (equal marker "MEDIA_W5_ADMISSION_OK")
+             (equal marker "MEDIA_JPEG_ENC_OK") (equal marker "MEDIA_EXIF_OK")
+             (equal marker "MEDIA_WEBP_VP8_ENC_OK") (equal marker "MEDIA_WEBP_ANIM_ENC_OK")
+             (equal marker "MEDIA_META_OK") (equal marker "MEDIA_TILE_OK") (equal marker "MEDIA_PNG_ROWS_OK")
+             (equal marker "MEDIA_WEBP_ROWS_OK")
+             (equal marker "MEDIA_JPEG_THUMB_OK") (equal marker "MEDIA_GIF_BMP_HARDENING_OK")
+             (equal marker "MEDIA_WEBP_META_HARDENING_OK") (equal marker "MEDIA_SDK_CONTRACT_OK"))
+         (if (fx= (length ws) 1) "" (cat "malformed " marker " record")))
+        ((equal marker "MEDIA_PHOTO_THUMBNAIL_OK")
+         (if (and (keys-exact? (cdr ws) (list "works" "total"))
+                  (equal (field rec "works") "34") (equal (field rec "total") "38"))
+           ""
+           "expected MEDIA_PHOTO_THUMBNAIL_OK works=34 total=38"))
+        ((equal marker "MEDIA_WEBP_VP8_OK")
+         (if (and (keys-exact? (cdr ws) (list "n" "transcript"))
+                  (equal (field rec "n") (str (if full 100000 2000)))
+                  (hex64? (field rec "transcript")))
+           ""
+           "malformed MEDIA_WEBP_VP8_OK record"))
+        ((equal marker "MEDIA_R4_SIMD_OK")
+         (if (and (fx= (length ws) 2) (hex64? (nth 1 ws))) "" "malformed MEDIA_R4_SIMD_OK record"))
+        ((equal marker "MEDIA_R5_SIMD_OK")
+         (if (and (fx= (length ws) 2) (hex64? (nth 1 ws))) "" "malformed MEDIA_R5_SIMD_OK record"))
+        ((equal marker "MEDIA_R5_M1I_JDEC_OK")
+         (if (and (fx= (length ws) 2) (hex64? (nth 1 ws))) "" "malformed MEDIA_R5_M1I_JDEC_OK record"))
+        ((equal marker "MEDIA_R5_POOL_CAP_OK")
+         (if (keys-exact? (cdr ws) (list "threads" "sum" "fut")) "" "fields are not exactly threads= sum= fut="))
+        ((equal marker "MEDIA_ORACLES_OK")
+         (if (and (keys-exact? (cdr ws) (list "groups" "fault_tests" "telemetry")) (equal (field rec "groups") "8")
+                  (equal (field rec "fault_tests") "14") (uint? (field rec "telemetry")) (fx> (uval (field rec "telemetry") 0 0) 0))
+           ""
+           "malformed oracle record"))
+        ((equal marker "MEDIA_JPEG_MUTANTS_OK")
+         (if (not (keys-exact? (cdr ws) (list "n" "seed" "ok" "err" "transcript" "set" "outcomes")))
+           "fields are not exactly n= seed= ok= err= transcript= set= outcomes="
+           (jpeg-mutant-bad rec "20261210" (if full 100000 2000))))
+        ((not (keys-exact? (cdr ws) (list "n" "seed" "ok" "err" "huffman" "transcript" "set" "outcomes")))
+         "fields are not exactly n= seed= ok= err= huffman= transcript= set= outcomes=")
+        ((equal marker "MEDIA_PNG_MUTANTS_OK") (mutant-bad rec "20261208" (if full 100000 2000) (rows-with gl "png" " deflate=" 0)))
+        (t (mutant-bad rec "20261209" (if full 100000 2000) (rows-with gl "webp" " cache_at=" 0))))))
+
+  ;; Checks the record parser and schemas against absent, misleading, partial, malformed, and valid records; returns the
+  ;; failure count.
+  (def self-check ((tmp str)) -> (list i64) (!io !fs-ro !fs-rw !exec !fs)
+    (let* ((sb (stale-build-check tmp))
+           (_ (if (equal (nth 1 sb) "1") (print "[SKIP] stale-build check: this account can delete inside read-only directories, so the undeletable-module case is not exercised") nil))
+           (sk (if (equal (nth 1 sb) "1") 1 0))
+           (g "png a\npng b deflate=x\nwebp c\nwebp d cache_at=1\n")
+           (t64 "fe610b160e51a0cf161b6e3d63f1f2db0ec36f552daa5be8290698a5049a3a68")
+           (good (cat "MEDIA_PNG_MUTANTS_OK n=2000 seed=20261208 ok=133 err=1867 huffman=1,3,4 transcript=" t64 " set=" t64 " outcomes=" t64))
+           (cases (list (list "MEDIA_GOLDEN_OK png=2 webp=2" "MEDIA_GOLDEN_OK" t)
+                        (list "MEDIA_GOLDEN_OK png=67" "MEDIA_GOLDEN_OK" nil)
+                        (list "MEDIA_GOLDEN_OK png=3 webp=2" "MEDIA_GOLDEN_OK" nil)
+                        (list "FAIL: MEDIA_GOLDEN_OK is absent" "MEDIA_GOLDEN_OK" nil)
+                        (list "" "MEDIA_GOLDEN_OK" nil)
+                        (list "MEDIA_GOLDEN_OKX png=2 webp=2" "MEDIA_GOLDEN_OK" nil)
+                        (list good "MEDIA_PNG_MUTANTS_OK" t)
+                        (list "MEDIA_PNG_MUTANTS_OK n=1" "MEDIA_PNG_MUTANTS_OK" nil)
+                        (list (cat "MEDIA_PNG_MUTANTS_OK n=2000 seed=20261208 ok=133 err=1866 huffman=1,3,4 transcript=" t64 " set=" t64 " outcomes=" t64) "MEDIA_PNG_MUTANTS_OK" nil)
+                        (list (cat "MEDIA_PNG_MUTANTS_OK n=2000 seed=20261208 ok=133 err=1867 huffman=0,4,4 transcript=" t64 " set=" t64 " outcomes=" t64) "MEDIA_PNG_MUTANTS_OK" nil)
+                        (list (cat "MEDIA_PNG_MUTANTS_OK n=2000 seed=20261208 ok=133 err=1867 huffman=1,0,1 transcript=" t64 " set=" t64 " outcomes=" t64) "MEDIA_PNG_MUTANTS_OK" nil)
+                        (list (cat "MEDIA_PNG_MUTANTS_OK n=2000 seed=20261208 ok=133 err=1867 huffman=1,1,0 transcript=" t64 " set=" t64 " outcomes=" t64) "MEDIA_PNG_MUTANTS_OK" nil)
+                        (list "MEDIA_PNG_MUTANTS_OK n=2000 seed=20261208 ok=133 err=1867 huffman=1,3,4 transcript=(none)" "MEDIA_PNG_MUTANTS_OK" nil)
+                        (list (cat "MEDIA_PNG_MUTANTS_OK n=2000 seed=20261208 ok=133 err=1867 huffman=1,3,4 transcript=" t64) "MEDIA_PNG_MUTANTS_OK" nil)
+                        (list (cat "MEDIA_VP8L_MUTANTS_OK n=2000 seed=20261208 ok=133 err=1867 huffman=1,3,4 transcript=" t64 " set=" t64 " outcomes=" t64) "MEDIA_VP8L_MUTANTS_OK" nil)
+                        (list (cat "MEDIA_VP8L_MUTANTS_OK n=2000 seed=20261209 ok=133 err=1867 huffman=1,3,4 transcript=" t64 " set=" t64 " outcomes=" t64) "MEDIA_VP8L_MUTANTS_OK" t)
+                        (list (cat "MEDIA_R5_SIMD_OK " t64) "MEDIA_R5_SIMD_OK" t)
+                        (list "MEDIA_R5_SIMD_OK bad" "MEDIA_R5_SIMD_OK" nil)
+                        (list "MEDIA_CHARTS_OK 7 generated files are fresh" "MEDIA_CHARTS_OK" t)))
+           (bad (count-wrong cases g 0)))
+      (cond ((not (equal (terminal-record "x\n\"MEDIA_GOLDEN_OK a=1\"\n") "MEDIA_GOLDEN_OK a=1"))
+             (progn (print "[FAIL] runner record parser self-check: terminal-record") (list 1 sk)))
+            ((fx> (len (nth 0 sb)) 0) (progn (print (cat "[FAIL] runner record parser self-check: " (nth 0 sb))) (list 1 sk)))
+            ((or (suite-child-ok (vec "golden_test" 0 "" "") "fast") (suite-child-ok (vec "golden_test" 0 "MEDIA_SUITE_OK golden_test full\n" "") "fast")
+                 (not (suite-child-ok (vec "golden_test" 0 "[PASS] x\nMEDIA_SUITE_OK golden_test fast\n" "") "fast")))
+             (progn (print "[FAIL] runner record parser self-check: a suite child that exits 0 without its MEDIA_SUITE_OK record") (list 1 sk)))
+            ((= bad 0) (progn (print (cat "[PASS] runner record parser self-check: " (str (fx+ (length cases) 5)) " cases")) (list 0 sk)))
+            (t (progn (print (cat "[FAIL] runner record parser self-check: " (str bad) " case(s)")) (list 1 sk))))))
+
+  ;; A one-byte string.
+  (def- byte-str ((b i64)) -> str
+    (let (((sb !strbuf) (strbuf-new 1)))
+      (strbuf-to-str (strbuf-push-byte! sb (fxand b 255)))))
+
+  ;; The stale-output regressions of the build steps, in a scratch directory of the run: with a compiler that exits 0
+  ;; without writing (the true executable), a wasm32 probe with a seeded earlier module, a wasm32 probe whose earlier
+  ;; module cannot be deleted (a read-only directory), and a native suite build with an earlier binary must each fail.
+  ;; Returns (problem skipped): problem is "" or the failure (a missing true executable fails closed), and skipped is "1"
+  ;; when this account can delete inside read-only directories (root), so the undeletable-module case is not exercised.
+  (def- stale-build-check ((tmp str)) -> (list str) (!io !fs !fs-ro !exec)
+    (let* ((fake (let ((p (sh/which "true"))) (if (null p) "" p)))
+           (d (sh/path-join tmp "selfcheck")) (ro (sh/path-join d "ro")) (magic (cat (byte-str 0) "asm" (byte-str 1) (byte-str 0) (byte-str 0) (byte-str 0)))
+           (_ (progn (sh/rm-rf d) (sh/mkdir-p ro)))
+           (_ (write-file (sh/path-join d "wasm_seeded_wasm32-wasi.wasm") magic))
+           (w1 (if (fx> (len fake) 0) (nth 0 (wasm-build fake d (list (list "result" "res")) "seeded" "0" "wasm32-wasi" t)) "0"))
+           (_ (progn (write-file (sh/path-join ro "wasm_locked.aln") "") (write-file (sh/path-join ro "wasm_locked_wasm32-wasi.wasm") magic)
+                     (write-file (sh/path-join ro "probe") "") (sh/exec-cmd (list "chmod" "a-w" ro) "")))
+           (locked (progn (sh/rm-rf (sh/path-join ro "probe")) (sh/exists-p (sh/path-join ro "probe"))))
+           (w2 (if (fx> (len fake) 0) (nth 0 (wasm-build fake ro (list (list "result" "res")) "locked" "0" "wasm32-wasi" t)) "0"))
+           (_ (sh/exec-cmd (list "chmod" "u+w" ro) ""))
+           (_ (write-file (sh/path-join d "suite_bin") "an earlier binary"))
+           (b1 (if (fx> (len fake) 0) (nth 0 (build-quiet fake nil "tests/media/golden_test.aln" (sh/path-join d "suite_bin") "60")) ""))
+           (_ (write-file (sh/path-join d "classify_selftest") "an earlier classifier"))
+           (b2 (if (fx> (len fake) 0) (nth 0 (native-quiet (list fake "--file" "bench/media/classify.aln" "--bin" (sh/path-join d "classify_selftest")) (sh/path-join d "classify_selftest"))) ""))
+           (_ (sh/rm-rf d)))
+      (list (cond ((fx= (len fake) 0) "no true executable on PATH for the stale-build checks")
+            ((not (fx= (len magic) 8)) "the seeded module is not 8 bytes")
+            ((equal w1 "0") "a wasm32 probe whose compiler exits 0 without a module counted as built over an earlier module")
+            ((and locked (not (equal w2 "stale-artifact"))) "a wasm32 probe whose earlier module could not be deleted was not reported as stale")
+            ((and (not locked) (equal w2 "0")) "a wasm32 probe counted as built over an earlier module")
+            ((fx= (len b1) 0) "a native suite build that wrote nothing passed with an earlier binary in place")
+            ((fx= (len b2) 0) "the classifier self-test build that wrote nothing passed with an earlier binary in place")
+            (t ""))
+            (if locked "0" "1"))))
+
+  ;; Counts schema cases whose verdict differs from the expected one.
+  (def- count-wrong ((cs (list (list any))) (g str) (n i64)) -> i64
+    (if (null cs)
+      n
+      (let* ((c (car cs)) (ok (fx= (len (schema-bad (nth 0 c) (nth 1 c) nil g)) 0)))
+        (count-wrong (cdr cs) g (if (equal ok (nth 2 c)) n (fx+ n 1))))))
+
+  ;; Runs entry of bin (optionally through a runner such as qemu) under the per-process caps with a timeout of secs
+  ;; seconds; returns its record or "".
+  (def- run-capped ((label str) (prefix (list str)) (bin str) (entry str) (marker str) (full bool) (secs str)) -> str (!io !fs-ro !exec)
+    (let* ((argv (append (list (timeout-path) secs "sh" "-c" (cat "ulimit -v " (vmem-kib) " || exit 125; exec \"$@\"") "_")
+                         (append prefix (list bin "--call" entry))))
+           (r (sh/exec-cmd argv ""))
+           (rec (terminal-record (at r 1)))
+           (why (schema-bad rec marker full (read-file "tests/data/media/golden.manifest"))))
+      (if (and (= (at r 0) 0) (fx= (len why) 0))
+        (progn (pass-skips (lines-of (at r 1))) (pass-skips (lines-of (at r 2))) (print (cat "[PASS] " label ": " rec)) rec)
+        (progn (print (cat "[FAIL] " label " (rc=" (str (at r 0)) ", " (if (fx> (len why) 0) why "nonzero exit") ")")) (show (at r 1) (at r 2)) ""))))
+
+  ;; The timeout (whole seconds) of the next step: the tier's per-process timeout, or under a presubmit deadline (an
+  ;; absolute sys-time-ns; 0 for none) the time left before it, at least 1; "0" when the deadline has passed.
+  (def- step-secs ((tier-full bool) (deadline i64)) -> str !io
+    (cond ((fx= deadline 0) (if tier-full (timeout-s) "180"))
+          ((fx<= deadline (sys-time-ns)) "0")
+          (t (str (fx+ 1 (fx/ (fx- deadline (sys-time-ns)) 1000000000))))))
+
+  ;; Runs one mode of a suite: the build and the run each get the tier's timeout, or under a presubmit deadline only the
+  ;; time left before it; returns (failures transcript mutant-set ok outcomes).
+  (def- run-mode ((alien str) (tmp str) (file str) (marker str) (entry str) (m (list str)) (prefix (list str))
+                  (flags (list str)) (tier-full bool) (deadline i64)) -> (list str) (!io !fs !fs-ro !exec)
+    (let* ((label (cat (stem file) " " (nth 1 m)))
+           (_ (media-step! (stem file) (cat "media suite " label)))
+           (bin (sh/path-join tmp (cat (stem file) "_" (nth 0 m))))
+           (bs (step-secs tier-full deadline)))
+      (cond ((equal bs "0") (progn (print (cat "[FAIL] " label ": the " (presubmit-s) " s presubmit budget of its codec ran out before this mode")) (list "1" "" "" "" "")))
+            ((not (= (build alien label flags file bin bs) 0)) (list "1" "" "" "" ""))
+            (t (let* ((rs (step-secs tier-full deadline))
+                      (rec (if (equal rs "0") "" (run-capped label prefix bin entry marker (equal entry "main-full") rs))))
+                 (cond ((equal rs "0") (progn (print (cat "[FAIL] " label ": the " (presubmit-s) " s presubmit budget of its codec ran out before the run")) (list "1" "" "" "" "")))
+                       ((fx= (len rec) 0) (list "1" "" "" "" ""))
+                       (t (list "0" (field rec "transcript") (field rec "set") (field rec "ok") (field rec "outcomes")))))))))
+
+  ;; Runs every x86-64 mode, then AArch64 in the full tier; the transcript must match the first (x86-64 -O2) mode. In
+  ;; the fast tier a mutant suite's modes, builds included, share one wall-clock deadline: the 60 s presubmit budget of
+  ;; Section 7.3 for its codec.
+  (def run-one-suite ((alien str) (tmp str) (file str) (marker str) (full bool)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((_ (sh/mkdir-p tmp))
+           (start (sys-time-ns))
+           (budgeted (and (not full) (member marker (list "MEDIA_PNG_MUTANTS_OK" "MEDIA_VP8L_MUTANTS_OK" "MEDIA_JPEG_MUTANTS_OK"))))
+           (deadline (if budgeted (fx+ start (fx* (uval (presubmit-s) 0 0) 1000000000)) 0))
+           (is-mut (member marker (list "MEDIA_PNG_MUTANTS_OK" "MEDIA_VP8L_MUTANTS_OK" "MEDIA_JPEG_MUTANTS_OK")))
+           (has-full (or is-mut (equal marker "MEDIA_WEBP_VP8_OK")))
+           (entry (if (and full has-full) "main-full" "main"))
+           (results (mode-results alien tmp file marker entry (modes full) full deadline nil))
+           (qemu (sh/find-qemu-aarch64))
+           (a64 (cond ((not full) nil)
+                      ((null qemu) (progn (print (cat "[SKIP] " (stem file) " aarch64 -O2 (qemu-aarch64): qemu-aarch64 not found")) nil))
+                      (t (list (run-mode alien tmp file marker entry (list "a64" "aarch64 -O2 (qemu-aarch64)" "") (list qemu)
+                                         (list "-O2" "--target" "aarch64-linux") t 0)))))
+           (all (append results a64))
+           (ms (fx/ (fx- (sys-time-ns) start) 1000000))
+           (budget (cond ((not budgeted) 0)
+                         ((fx> ms (fx* 1000 (uval (presubmit-s) 0 0)))
+                          (progn (print (cat "[FAIL] " (stem file) ": the fast modes took " (str ms) " ms with their builds, over the " (presubmit-s) " s presubmit budget")) 1))
+                         (t (progn (print (cat "[PASS] " (stem file) ": the fast modes took " (str ms) " ms with their builds, within the " (presubmit-s) " s presubmit budget")) 0))))
+           (fails (+ budget (count-fails all 0)))
+           (ref (nth 1 (car all)))
+           (diverged (transcript-diverged all ref))
+           (frozen (if (not is-mut) "" (frozen-mismatch marker full all)))
+           (rc (cond
+                 ((> fails 0) 1)
+                 (diverged (progn (print (cat "[FAIL] " (stem file) ": per-input transcripts differ across modes or targets")) 1))
+                 ((fx> (len frozen) 0) (progn (print (cat "[FAIL] " (stem file) ": " frozen)) 1))
+                 (t (progn (print (cat "[PASS] " (stem file) ": " (str (length all)) " mode(s) agree on transcript "
+                                       (if (fx> (len ref) 0) ref "(none)")))
+                           (print (cat "MEDIA_SUITE_OK " (stem file) " " (if full "full" "fast")))
+                           0)))))
+      (progn (clear-media-step! (stem file)) rc)))
+
+  ;; "" when every mode's presubmit mutant set (and, in the fast tier, Alien's acceptance count) matches the frozen
+  ;; presubmit digest (bench/media/gen_charts.aln --mutant-sets for PNG/WebP, pinned constants for JPEG), else why not.
+  (def- frozen-mismatch ((marker str) (full bool) (all (list (list str)))) -> str (!exec)
+    (if (equal marker "MEDIA_JPEG_MUTANTS_OK")
+      (cond
+        ((not (all-field all 2 "d1a7bb8d6e1f04de223eb0f11d7da194e0fc8930a33e30e5f5ea92e64ef50acb"))
+         "the JPEG presubmit mutant set differs from the pinned digest")
+        ((and (not full) (not (all-field all 3 "170")))
+         "Alien's JPEG presubmit acceptances differ from the pinned count")
+        ((not (all-field all 4 "1b2a3714cdc7d5d5b19ddfb9cfa06eabec486f54c11004695f6863fd1a7f0ad8"))
+         "Alien's JPEG presubmit per-input outcomes differ from the pinned digest")
+        (t ""))
+      (let* ((r (sh/exec-cmd (list (alien-run) "--lib-dir" "lib" "bench/media/gen_charts.aln" "--mutant-sets") ""))
+             (rec (terminal-record (at r 1)))
+             (want (comma-fields (field rec (if (equal marker "MEDIA_PNG_MUTANTS_OK") "png" "webp")) 0 0 nil)))
+        (cond ((not (and (= (at r 0) 0) (string-eq-at rec 0 "MEDIA_MUTANT_SETS ") (fx= (length want) 3))) "the results validator's frozen mutant sets are unavailable")
+              ((not (all-field all 2 (nth 0 want))) "the presubmit mutant set differs from the results validator's frozen set (regenerate the oracle results)")
+              ((and (not full) (not (all-field all 3 (nth 1 want)))) "Alien's presubmit acceptances differ from the results validator's frozen count (regenerate the oracle results)")
+              ((not (all-field all 4 (nth 2 want))) "Alien's presubmit per-input outcomes differ from the results validator's frozen digest (regenerate the oracle results)")
+              (t "")))))
+
+  ;; True when field k of every mode result is v.
+  (def- all-field ((rs (list (list str))) (k i64) (v str)) -> bool
+    (cond ((null rs) t) ((equal (nth k (car rs)) v) (all-field (cdr rs) k v)) (t nil)))
+
+  ;; Runs one suite in one build mode and collects its records.
+  (def- mode-results ((alien str) (tmp str) (file str) (marker str) (entry str) (ms (list (list str))) (tier-full bool) (deadline i64)
+                      (acc (list (list str)))) -> (list (list str)) (!io !fs !fs-ro !exec)
+    (if (null ms)
+      (reverse acc)
+      (mode-results alien tmp file marker entry (cdr ms) tier-full deadline
+                    (cons (run-mode alien tmp file marker entry (car ms) nil (words (nth 2 (car ms)) 0 nil) tier-full deadline) acc))))
+
+  ;; Counts failed suite results.
+  (def- count-fails ((rs (list (list str))) (n i64)) -> i64
+    (if (null rs) n (count-fails (cdr rs) (if (equal (nth 0 (car rs)) "0") n (+ n 1)))))
+
+  ;; True when some mode reported a transcript different from ref.
+  (def- transcript-diverged ((rs (list (list str))) (ref str)) -> bool
+    (cond ((null rs) nil) ((not (equal (nth 1 (car rs)) ref)) t) (t (transcript-diverged (cdr rs) ref))))
+
+  ;; One run-parallel spec per suite: this runner re-entered with --suite.
+  (def suite-specs ((self str) (alien str) (tmp str) (full bool) (ss (list (list str))) (acc (list (vec any))))
+    -> (list (vec any))
+    (if (null ss)
+      (reverse acc)
+      (let* ((file (nth 0 (car ss)))
+             (argv (list self "--suite" (if full "full" "fast") (sh/path-join tmp (stem file)) file (nth 1 (car ss)) alien)))
+        (suite-specs self alien tmp full (cdr ss) (cons (vec (stem file) argv nil "." 3600) acc)))))
+
+  ;; Prints each suite child's output in suite order; returns (failures skips).
+  (def collect ((rs (list any)) (tier str) (fails i64) (skips i64)) -> (list i64) (!io)
+    (if (null rs)
+      (list fails skips)
+      (let* ((r (car rs)) (out (at r 2)) (err (at r 3)) (ok (suite-child-ok r tier)))
+        (show out err)
+        (if ok nil (print (cat "[FAIL] suite child " (str (at r 0)) ": no exit 0 with its MEDIA_SUITE_OK " (str (at r 0)) " " tier " record")))
+        (collect (cdr rs) tier (if ok fails (+ fails 1)) (+ skips (+ (count-skips out 0 0) (count-skips err 0 0)))))))
+
+  ;; True when a parallel suite child exited 0 and its last stdout line is exactly MEDIA_SUITE_OK <suite> <tier>.
+  (def- suite-child-ok ((r any) (tier str)) -> bool
+    (and (= (at r 1) 0) (equal (terminal-record (at r 2)) (cat "MEDIA_SUITE_OK " (str (at r 0)) " " tier)))))
