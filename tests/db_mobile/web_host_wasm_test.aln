@@ -120,6 +120,8 @@
     "  (chk (fx= (wc/web-error-code-id 901) 1) \"err 901\")\n"
     "  (chk (fx= (wc/web-error-code-id 914) 12) \"err 914\")\n"
     "  (chk (fx= (wc/web-error-code-id 207) 12) \"err 207\")\n"
+    "  (chk (fx= (wc/web-error-code-id 115) 3) \"err 115\")\n"
+    "  (chk (fx= (wc/web-error-code-id 116) 21) \"err 116\")\n"
     "  (chk (fx= (wc/web-abi-err-id -1) 0) \"abi -1\")\n"
     "  (chk (fx= (wc/web-abi-err-id -9) 7) \"abi -9\")\n"
     "  (chk (fx= (wc/web-abi-err-id -99) 8) \"abi unk\")\n"

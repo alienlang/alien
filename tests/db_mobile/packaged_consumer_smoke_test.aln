@@ -80,7 +80,8 @@
                      "ADM_ERR_UNSUPPORTED_PLATFORM" "ADM_ERR_POISONED"
                      "ADM_ERR_UNKNOWN_OUTCOME" "ADM_ERR_DURABILITY_LOST" "ADM_ERR_IO"
                      "ADM_ERR_BUSY" "ADM_ERR_UNMAP_FAILED" "case indexUnavailable"
-                     "minSigned61" "maxSigned61" "integerOutOfRange" "invalidBridgeStoreId")
+                     "minSigned61" "maxSigned61" "integerOutOfRange" "invalidBridgeStoreId"
+                     "case Int32(ADM_ERR_UNSUPPORTED_PROFILE):\n            return .unsupportedProfile")
                nil))
          (f3 (audit-file root "ext/db_mobile/ios/Sources/AlienDBMobile/AlienDBExecutor.swift"
                (list "AlienDBSerialExecutor" "SerialExecutor" "pthread_create" "pthread_detach"
@@ -122,6 +123,7 @@
                       "public struct AlienDBOpenOptions: Sendable, Equatable, Hashable"
                       "public struct AlienDBVectorLoadResult: Sendable, Equatable, Hashable"
                       "encodeOpenDefs(" "maxFieldWeight" "return .indexUnavailable"
+                      "case 115:\n            return .unsupportedProfile\n"
                       "public struct AlienDBVectorHit: Sendable, Equatable"
                       "public struct AlienDBStats: Sendable, Equatable"
                       "public enum AlienDBCodec" "encodeRequest(" "decodeResponse(" "decodeOkBody(")
@@ -187,6 +189,7 @@
                      "fun create(" "suspend fun create(" "suspend fun open(" "suspend fun execRaw("
                      "enum class MmapOverride" "data class SearchDef" "data class OpenOptions"
                      "encodeOpenDefs(" "MAX_FIELD_WEIGHT" "INDEX_UNAVAILABLE"
+                     "UNSUPPORTED_PROFILE(-17)" "115 -> AlienDBStatus.UNSUPPORTED_PROFILE\n"
                      "MAX_INLINE_VECTOR_EXPORT_BYTES" "tableId: Long? = null" "request[21] == 3.toByte()"
                      "suspend fun setMmapEnabled(" "suspend fun mmapEnabled("
                      "fun requestCheckpointCancel()" "suspend fun mappedSegmentCount("

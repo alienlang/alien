@@ -22,7 +22,8 @@
     open-select inspect-dir check-higher-unlisted-log verify-segments verify-segments-ext-v2
     verify-segments-ext-v2-views verify-segments-ext-v2-views-vc verify-sealed-outer-ext replay-log-chain build-open-end-manifest
     split-replaced-segs append-seg-end split-logs-at-cut split-logs-for-ckpt append-str-lists find-seg-by-name filter-obs-keep-rows
-    sum-replaceable-segs sum-closed-logs last-log-matches-p salt-in-logs-p close-and-append-log last-log-first-lsn)
+    find-seg-by-kind active-log manifest-replay-end manifest-seg-vers manifest-kept
+    sum-replaceable-segs sum-closed-logs salt-in-logs-p close-and-append-log)
 
   (import result :as res)
   (import db_mobile.scalar :as sl)
@@ -782,21 +783,80 @@
               ((fx> sz (fx- (dbt/DB-U60-MAX) acc)) -1)
               (t (sum-closed-logs (cdr logs) active-seq lsz (fx+ acc sz)))))))))
 
-  ;; True iff the last entry of non-empty logs matches active-seq and active-salt (100% tail-recursive).
-  (def last-log-matches-p ((logs (list sg/LogEntry)) (aseq i64) (asalt str)) -> bool
+  ;; Active log entry: the last of logs, when it has the active sequence number aseq (nil otherwise).
+  (def active-log ((logs (list sg/LogEntry)) (aseq i64)) -> (? sg/LogEntry)
     (cond
       ((null logs) nil)
-      ((null (cdr logs))
-       (let ((le (car logs)))
-         (and (fx= (sg/logentry-seq le) aseq) (equal (sg/logentry-salt le) asalt))))
-      (t (last-log-matches-p (cdr logs) aseq asalt))))
+      ((not (null (cdr logs))) (active-log (cdr logs) aseq))
+      ((fx= (sg/logentry-seq (car logs)) aseq) (car logs))
+      (t nil)))
 
-  ;; Return the first-lsn of the last (active) entry in non-empty logs (100% tail-recursive).
-  (def last-log-first-lsn ((logs (list sg/LogEntry))) -> i64
+  ;; Last LSN recorded for log seq by a scan, or -1 when the scan did not read that log.
+  (def- scanned-end ((cls (list ClosedLog)) (seq i64)) -> i64
     (cond
-      ((null logs) 1)
-      ((null (cdr logs)) (sg/logentry-first-lsn (car logs)))
-      (t (last-log-first-lsn (cdr logs)))))
+      ((null cls) -1)
+      ((fx= (sg/logentry-seq (closedlog-entry (car cls))) seq) (closedlog-last-lsn (car cls)))
+      (t (scanned-end (cdr cls) seq))))
+
+  ;; Largest LSN of the replayed frames, or acc (100% tail-recursive).
+  (def- frames-end ((fs (list ReplayedFrame)) (acc i64)) -> i64
+    (if (null fs) acc
+      (let ((l (lg/frame-lsn (replayedframe-frame (car fs))))) (frames-end (cdr fs) (if (fx> l acc) l acc)))))
+
+  ;; Last LSN that replay of the logs of manifest m must reach: the largest one that the manifest (durable frontier, start
+  ;; of each log) or the scan rep of the log files (end, frames, last LSN of each log) names. -1 when nobody knows what a
+  ;; listed log holds:
+  ;; - it has more than its header, or an unknown size, and rep did not scan it;
+  ;; - it has more than its header, and rep reports neither a frame nor a torn tail in it. A log is exempt when the next
+  ;;   one starts at the same LSN, so that it must be empty: bytes behind its end are a torn append, which a scan of a
+  ;;   closed log does not report.
+  (def manifest-replay-end ((m sg/Manifest) (rep ReplayResult) (lsz (map i64 i64))) -> i64
+    (let ((fr (sg/manifest-durable-frontier m)) (fin (replayresult-final-lsn rep)))
+      (replay-end-loop (sg/manifest-logs m) rep lsz (frames-end (replayresult-frames rep) (if (fx> fin fr) fin fr)))))
+  (def- replay-end-loop ((logs (list sg/LogEntry)) (rep ReplayResult) (lsz (map i64 i64)) (acc i64)) -> i64
+    (if (null logs) acc
+      (let* ((e (car logs)) (sq (sg/logentry-seq e)) (se (scanned-end (replayresult-closed-logs rep) sq))
+             (pre (fx- (sg/logentry-first-lsn e) 1)) (hi (if (fx> se pre) se pre)) (sz (map-get-or lsz sq -1)))
+        (if (and (not (fx= sz (lg/ADML-HEADER-BYTES)))
+                 (or (fx< se 0)
+                     (and (fx<= se pre) (fx>= sz 0) (not (replayresult-any-tail-ended rep))
+                          (or (null (cdr logs)) (not (fx= se (fx- (sg/logentry-first-lsn (car (cdr logs))) 1))))))) -1
+          (replay-end-loop (cdr logs) rep lsz (if (fx> hi acc) hi acc))))))
+
+  ;; First listed segment of a kind (100% tail-recursive).
+  (def find-seg-by-kind ((segs (list sg/SegEntry)) (k i64)) -> (? sg/SegEntry)
+    (cond ((null segs) nil) ((fx= (sg/segentry-kind (car segs)) k) (car segs)) (t (find-seg-by-kind (cdr segs) k))))
+
+  ;; Versions of the listed segments that are not 1. The feature flag is set iff the row segment is ADMS v2; no other
+  ;; kind can be.
+  (def manifest-seg-vers ((m sg/Manifest)) -> (map str i64)
+    (let ((rows (find-seg-by-kind (sg/manifest-segs m) (sg/SEG-KIND-ROWS))))
+      (if (or (null rows) (fx= (fxand (sg/manifest-feat-flags m) (sg/ADMN-FEAT-ADMS-V2)) 0)) (map)
+        (put (map) (sg/segentry-name rows) (sg/ADMS-V2-VERSION)))))
+
+  ;; True iff se is the register segment that a session with sync writes for a database without any sync state: no group,
+  ;; no clock, no register. Its bytes follow from the manifest alone, so its length and checksum identify it.
+  (def- empty-reg-seg-p ((m sg/Manifest) (se sg/SegEntry)) -> bool
+    (and (fx= (sg/segentry-length se) 116)
+         (match (sg/adms-encode (sg/make-segheader (sg/SEG-KIND-REGISTERS) (sg/manifest-schema-fp m) (sg/manifest-schema-version m)
+                                                   0 0 (sg/manifest-cut-lsn m) 32 (parse-seg-ckpt-id (sg/segentry-name se)))
+                                (strbuf-to-str (sg/push-zeros! (strbuf-push-u32! (strbuf-push-str! (strbuf-new 32) "ADRG") 1) 24)))
+           ((res/Err _) nil)
+           ((res/Ok b) (fx= (bytes-u32-at b 112) (sg/segentry-crc32c se))))))
+
+  ;; KEPT-* bits of the state that manifest m lists besides rows: every listed segment counts by its kind, also a second
+  ;; one of a kind, and an index segment also when its structure is missing.
+  (def manifest-kept ((m sg/Manifest)) -> i64
+    (kept-loop m (sg/manifest-segs m) (if (null (sg/manifest-structs m)) 0 (vv/KEPT-INDEX))))
+  (def- kept-loop ((m sg/Manifest) (segs (list sg/SegEntry)) (acc i64)) -> i64
+    (if (null segs) acc
+      (let ((k (sg/segentry-kind (car segs))))
+        (kept-loop m (cdr segs)
+          (vv/kept-union acc
+            (cond ((fx<= k (sg/SEG-KIND-ROWS)) 0)
+                  ((not (fx= k (sg/SEG-KIND-REGISTERS))) (vv/KEPT-INDEX))
+                  ((empty-reg-seg-p m (car segs)) 0)
+                  (t (vv/KEPT-SYNC))))))))
 
   ;; True iff salt collides with any listed log's salt (100% tail-recursive).
   (def salt-in-logs-p ((logs (list sg/LogEntry)) (salt str)) -> bool

@@ -17,8 +17,9 @@
     vv-scan-pks-strict-asc-eager vv-scan-offs-mono-eager
     vv-bsearch-exact-i61 vv-bsearch-lower-i61 vv-lookup-row-span
     vv-evict-seg-key vv-cache-evict-keys vv-cache-retain-ids vv-clear-cache
-    EngineV2Meta eng-v2-default eng-v2-make eng-v2-feat-flags eng-v2-listed-seg-vers eng-v2-seg-format
-    eng-v2-vcache eng-v2-with-vcache eng-v2-with-seg-format eng-v2-with-manifest-vers)
+    EngineV2Meta eng-v2-default eng-v2-make eng-v2-listed-seg-vers eng-v2-seg-format
+    eng-v2-vcache eng-v2-with-vcache eng-v2-with-seg-format eng-v2-with-manifest-vers
+    KEPT-SYNC KEPT-INDEX kept-union eng-v2-kept eng-v2-replay-end eng-v2-keeps-p eng-v2-with-kept)
 
   (import result :as res)
   (import db.types :as dbt)
@@ -726,36 +727,59 @@
   ;; Compact Engine v2 Metadata Bundle (Keeps engine.aln Compact & Below 2000 LOC)
   ;; ---------------------------------------------------------------------------
 
-  ;; Per-engine ADMS v2 manifest feature flags, listed segment versions, active seg-format (1 or 2), and vcache.
+  ;; Sync state (registers, versions, delete markers, group) that the files of an engine-level session hold.
+  (def KEPT-SYNC () -> i64 1)
+  ;; Search or vector entries that the files of an engine-level session hold.
+  (def KEPT-INDEX () -> i64 2)
+
+  ;; Per-engine manifest facts: listed segment versions other than 1, active seg-format (1 or 2), vcache, and:
+  ;; - kept: the KEPT-* bits of state in the files that this session cannot rewrite; -1 when the caller owns that state
+  ;;   and rewrites all of it, as the ADMQ profiles do;
+  ;; - replay-end: the last LSN of the logs. Until replay has reached it, no file may be written or dropped.
   (struct EngineV2Meta
-    (feat-flags i64)
     (listed-seg-vers (map str i64))
     (seg-format i64)
-    (vcache VerifiedCache))
+    (vcache VerifiedCache)
+    (kept i64)
+    (replay-end i64))
 
-  ;; Default EngineV2Meta (ADMS v1, feat-flags = 0, empty seg-vers, fresh owner=0 vcache).
-  (def eng-v2-default () -> EngineV2Meta
-    (make-enginev2meta 0 (map) 1 (vv-cache-new 0)))
+  ;; EngineV2Meta of a new database (ADMS v1, no state to keep, empty log, fresh owner=0 vcache).
+  (def eng-v2-default () -> EngineV2Meta (make-enginev2meta (map) 1 (vv-cache-new 0) 0 0))
 
-  ;; Construct an EngineV2Meta with explicit feat-flags, listed-seg-vers, seg-format, and vcache.
-  (def eng-v2-make ((ff i64) (svers (map str i64)) (fmt i64) (vc VerifiedCache)) -> EngineV2Meta
-    (make-enginev2meta ff svers (if (fx= fmt 2) 2 1) vc))
+  ;; Construct an EngineV2Meta from the facts of a manifest.
+  (def eng-v2-make ((svers (map str i64)) (fmt i64) (vc VerifiedCache) (kept i64) (replay-end i64)) -> EngineV2Meta
+    (make-enginev2meta svers (if (fx= fmt 2) 2 1) vc kept replay-end))
 
   ;; Accessors for EngineV2Meta fields.
-  (def eng-v2-feat-flags ((m EngineV2Meta)) -> i64 (enginev2meta-feat-flags m))
   (def eng-v2-listed-seg-vers ((m EngineV2Meta)) -> (map str i64) (enginev2meta-listed-seg-vers m))
   (def eng-v2-seg-format ((m EngineV2Meta)) -> i64 (enginev2meta-seg-format m))
   (def eng-v2-vcache ((m EngineV2Meta)) -> VerifiedCache (enginev2meta-vcache m))
+  (def eng-v2-kept ((m EngineV2Meta)) -> i64 (enginev2meta-kept m))
+  (def eng-v2-replay-end ((m EngineV2Meta)) -> i64 (enginev2meta-replay-end m))
 
   ;; Update only vcache on EngineV2Meta.
   (def eng-v2-with-vcache ((m EngineV2Meta) (vc VerifiedCache)) -> EngineV2Meta
-    (make-enginev2meta (enginev2meta-feat-flags m) (enginev2meta-listed-seg-vers m) (enginev2meta-seg-format m) vc))
+    (make-enginev2meta (enginev2meta-listed-seg-vers m) (enginev2meta-seg-format m) vc (enginev2meta-kept m)
+                       (enginev2meta-replay-end m)))
 
   ;; Update only seg-format on EngineV2Meta.
   (def eng-v2-with-seg-format ((m EngineV2Meta) (fmt i64)) -> EngineV2Meta
-    (make-enginev2meta (enginev2meta-feat-flags m) (enginev2meta-listed-seg-vers m) (if (fx= fmt 2) 2 1)
-                       (enginev2meta-vcache m)))
+    (eng-v2-make (enginev2meta-listed-seg-vers m) fmt (enginev2meta-vcache m) (enginev2meta-kept m)
+                 (enginev2meta-replay-end m)))
 
-  ;; Update feat-flags and listed-seg-vers on EngineV2Meta upon manifest publication.
-  (def eng-v2-with-manifest-vers ((m EngineV2Meta) (ff i64) (svers (map str i64))) -> EngineV2Meta
-    (make-enginev2meta ff svers (enginev2meta-seg-format m) (enginev2meta-vcache m))))
+  ;; Update listed-seg-vers on EngineV2Meta upon manifest publication.
+  (def eng-v2-with-manifest-vers ((m EngineV2Meta) (svers (map str i64))) -> EngineV2Meta
+    (make-enginev2meta svers (enginev2meta-seg-format m) (enginev2meta-vcache m) (enginev2meta-kept m)
+                       (enginev2meta-replay-end m)))
+
+  ;; True iff the session must keep state of a kind in bits that it cannot rewrite.
+  (def eng-v2-keeps-p ((m EngineV2Meta) (bits i64)) -> bool
+    (let ((k (enginev2meta-kept m))) (and (fx> k 0) (not (fx= (fxand k bits) 0)))))
+
+  ;; Replace the kept bits: more state found in the files, or -1 when the caller owns it.
+  (def eng-v2-with-kept ((m EngineV2Meta) (kept i64)) -> EngineV2Meta
+    (make-enginev2meta (enginev2meta-listed-seg-vers m) (enginev2meta-seg-format m) (enginev2meta-vcache m) kept
+                       (enginev2meta-replay-end m)))
+
+  ;; Union of kept bits (-1 stays -1).
+  (def kept-union ((a i64) (b i64)) -> i64 (fxor a (fxand b (fxor a 3)))))

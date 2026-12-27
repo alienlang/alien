@@ -813,7 +813,7 @@
                                        (ss/r2extstate-chunk-parts r2) (ss/r2extstate-chunk-bytes r2)
                                        (ss/r2extstate-open-search-defs r2) (ss/r2extstate-seg-format r2)
                                        (en/engine-vcache eng) (ss/r2extstate-corrupt-segs r2)
-                                       (ss/r2extstate-loaded-seg-vers r2) (ss/r2extstate-log-stream r2) nil))
+                                       (ss/r2extstate-log-stream r2) nil))
                   (ct1 (ss/corestate-cut-tbls st1))
                   (ct2 (if (or (null r1) (fx= (map-len ct1) 0)) ct1 (en/eng-strip-table-views ct1)))
                   (st1b (if (eq ct2 ct1) st1

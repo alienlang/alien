@@ -588,10 +588,12 @@ public enum AlienDBCodec {
     /// Map ADMR protocol status codes (lib/db_mobile/step_codec.aln) to typed AlienDBError.
     public static func mapAdmrStatus(_ status: UInt32) -> AlienDBError {
         switch status {
-        case 1:
+        case 1, 907:
             return .capacityExceeded
         case 110:
             return .quotaFull
+        case 115:
+            return .unsupportedProfile
         case 901:
             return .badArg
         case 902:
@@ -604,8 +606,6 @@ public enum AlienDBCodec {
             return .durabilityUnavailable
         case 906:
             return .durabilityDegraded
-        case 907:
-            return .capacityExceeded
         case 908:
             return .indexUnavailable
         case 909:
@@ -632,30 +632,21 @@ public enum AlienDBCodec {
         return AlienDBRow(pk: pk, values: vals)
     }
 
+    /// Decode a list whose items `get` can all read.
+    private static func decodeList<T>(_ val: AlienDBValue, _ get: (AlienDBValue) -> T?) throws -> [T] {
+        guard let items = val.asList else { throw AlienDBError.badRecord }
+        return try items.map { item in
+            guard let v = get(item) else { throw AlienDBError.badRecord }
+            return v
+        }
+    }
+
     internal static func decodeIntList(_ val: AlienDBValue) throws -> [Int64] {
-        guard let items = val.asList else {
-            throw AlienDBError.badRecord
-        }
-        var out: [Int64] = []
-        out.reserveCapacity(items.count)
-        for item in items {
-            guard let v = item.asInt else { throw AlienDBError.badRecord }
-            out.append(v)
-        }
-        return out
+        try decodeList(val) { $0.asInt }
     }
 
     internal static func decodeStringList(_ val: AlienDBValue) throws -> [String] {
-        guard let items = val.asList else {
-            throw AlienDBError.badRecord
-        }
-        var out: [String] = []
-        out.reserveCapacity(items.count)
-        for item in items {
-            guard let s = item.asString else { throw AlienDBError.badRecord }
-            out.append(s)
-        }
-        return out
+        try decodeList(val) { $0.asString }
     }
 
     private static func consumeBudget(_ needed: Int, remaining: inout Int, currentLen: Int) throws {

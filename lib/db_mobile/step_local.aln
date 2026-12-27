@@ -1034,7 +1034,7 @@
                                              (ss/r2extstate-chunk-parts r20) (ss/r2extstate-chunk-bytes r20)
                                              (ss/r2extstate-open-search-defs r20) (if (fx= fmt 2) 2 1)
                                              (ss/r2extstate-verified-blocks r20) (ss/r2extstate-corrupt-segs r20)
-                                             (ss/r2extstate-loaded-seg-vers r20) (ss/r2extstate-log-stream r20)
+                                             (ss/r2extstate-log-stream r20)
                                              (ss/r2extstate-sync-frs r20)))
                         (st1 (ss/core-state-with-r2 (ss/core-state-with-eng st eng1) r21)))
                    (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt fmt))))))))))))

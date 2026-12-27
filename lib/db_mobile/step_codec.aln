@@ -76,7 +76,7 @@
 
   ;; Map ProtoErr to ADMR status range 1..16.
   (def status-from-proto ((e pr/ProtoErr)) -> i64 (pr/proto-err-code e))
-  ;; Map EngErr to ADMR status range 101..114, emitting STATUS-CORRUPT (914) for runtime EngBadPayload.
+  ;; Map EngErr to ADMR status range 101..115, emitting STATUS-CORRUPT (914) for runtime EngBadPayload.
   (def status-from-eng ((e en/EngErr)) -> i64
     (match e ((en/EngBadPayload) (STATUS-CORRUPT)) (_ (fx+ 100 (en/eng-err-code e)))))
   ;; Map QryErr to ADMR status range 201..210, emitting STATUS-CORRUPT (914) for runtime QryBadPayload.
