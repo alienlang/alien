@@ -352,7 +352,7 @@
          (_w (write-file src (host-verify-js-src)))
          (bc (sys-exec (list "./build/alien" "--target" "wasm32" "--caps" "ffi" "--strict-types" "-O2"
                              "--wasm-strip" "--wasm-compact" "--wasm-no-eh" "--wasm-min-pages" "16"
-                             "--lib-dir" "lib" "--file" "lib/db/embed_wasm_host_rows.aln"
+                             "--lib-dir" "lib" "--file" "lib/db/embed_mods/embed_wasm_host_rows.aln"
                              "--out-obj" wasm) "")))
     (if (not (fx= (at bc 0) 0))
       (progn (print (cat "[FAIL] host staging compile: " (at bc 2))) 1)

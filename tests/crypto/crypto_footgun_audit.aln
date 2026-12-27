@@ -73,7 +73,7 @@
     ("crypto-safe" (exact "lib/crypto_safe.aln"))
     ("crypto-slhdsa" (exact "lib/crypto_slhdsa.aln"))
     ("crypto-wl" (exact "lib/crypto_wl.aln"))
-    ("embed-wasm" (exact "lib/db/embed_wasm.aln"))
+    ("embed-wasm" (exact "lib/db/embed_mods/embed_wasm.aln"))
     ("flac-frame" (exact "lib/sound_mods/flac_frame.aln"))
     ("hal-core" (exact "lib/os/hal_mods/hal_core.aln"))
     ("hal-flash-ej" (exact "lib/os/hal_mods/hal_flash_ej.aln"))

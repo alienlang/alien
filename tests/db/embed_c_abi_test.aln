@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tests/db/embed_c_abi_test.aln -- Regression tests for the AlienDB embedded C-ABI exports (lib/db/embed_c.aln)
+;;; tests/db/embed_c_abi_test.aln -- Regression tests for the AlienDB embedded C-ABI exports (lib/db/embed_mods/embed_c.aln)
 ;;;
 ;;; R61-1: alndb_bench_pk_500k, alndb_bench_idx_50k and alndb_bench_graph_200k accepted any positive row or node count
 ;;;        (only the two column exports capped n_rows at 33,554,432): a 33,554,433-row PK request grew the heap to
@@ -161,14 +161,14 @@
   (let* ((obj (cat tmp "/embed_c.o"))
          (hdr (cat tmp "/alndb.h"))
          (bin (cat tmp "/harness"))
-         (r1 (sh/exec-cmd (list "build/alien" "-O2" "--lib" "--lib-dir" "lib" "--file" "lib/db/embed_c.aln"
+         (r1 (sh/exec-cmd (list "build/alien" "-O2" "--lib" "--lib-dir" "lib" "--file" "lib/db/embed_mods/embed_c.aln"
                                 "--out-obj" obj "--emit-header" hdr) ""))
          (rh (build-harness-obj tmp))
          (rw (build-worker-obj tmp))
          (rc-hdr (if (sh/file-p hdr) (check-header cc tmp) (vec 1 "" "header missing")))
          (built (and (fx= (at r1 0) 0) (sh/file-p obj) (sh/file-p hdr) (fx= (at rh 0) 0) (fx= (at rw 0) 0)
                      (fx= (at rc-hdr 0) 0)))
-         (s1 (ec-check st "build lib/db/embed_c.aln as a --lib object with its C header, and the Alien harness + worker objects"
+         (s1 (ec-check st "build lib/db/embed_mods/embed_c.aln as a --lib object with its C header, and the Alien harness + worker objects"
                built))
          (r2 (if built (run-harness cc nil tmp obj bin nil)
                  (vec 1 "" (cat (at r1 2) (at rh 2) (at rw 2) (at rc-hdr 2)))))
@@ -184,7 +184,7 @@
 ;; Entry point: runs the C-ABI checks (a [SKIP] without a C compiler); exits 1 on any failure.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((tmp (sh/mktemp-dir "alien-embed-c-abi-"))
-         (_h (print "=== AlienDB embedded C-ABI exports (lib/db/embed_c.aln) ==="))
+         (_h (print "=== AlienDB embedded C-ABI exports (lib/db/embed_mods/embed_c.aln) ==="))
          (cc (find-cc))
          (st (if (fx= (len cc) 0)
                (ec-skip (list 0 0 0) "embed_c C-ABI harness" "cc/gcc/clang")

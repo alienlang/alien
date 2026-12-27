@@ -210,7 +210,7 @@
   (let* ((obj (cat tmp "/" target ".o"))
          (hdr (cat tmp (if (equal target "x86-64-linux") "/embed_reactive.h" (cat "/" target ".h"))))
          (r (run (list "build/alien" "-O2" "--target" target "--lib" "--lib-dir" "lib"
-                      "--file" "lib/db/embed_reactive.aln" "--out-obj" obj "--emit-header" hdr)))
+                      "--file" "lib/db/embed_mods/embed_reactive.aln" "--out-obj" obj "--emit-header" hdr)))
          (built (and (= (at r 0) 0) (sh/file-p obj) (sh/file-p hdr))))
     (report (if built (cat target " --lib object (" (str (sh/file-size obj)) " bytes)") target) r built)))
 
