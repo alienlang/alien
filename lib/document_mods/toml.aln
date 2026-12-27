@@ -1518,6 +1518,41 @@
                 ((TArray _) -1)
                 (_ (let ((b1 (flat-scalars-lim? (cdr xs) (fx- bud 1)))) (if (fx< b1 0) -1 (dir-flat-kind (cdr kvs) t has-sub? b1)))))))
            (_ (dir-flat-kind (cdr kvs) t has-sub? (fx- bud 1)))))))
+  ;; One pass doing the work of check-unique-bloom and dir-flat-kind for an unchecked table: returns -2 on a
+  ;; duplicate key, else the flat kind (-1 nested or over-budget, 0..2 as above). flags packs has-dir, has-sub
+  ;; and kind-invalid; the kind work stops for good once invalid (so a huge nested array costs at most the
+  ;; 128-step budget), while uniqueness always finishes, promoting to the map past 24 entries exactly as before.
+  (def- unique-flat-kind ((kvs (list (pair str TomlVal))) (orig (list (pair str TomlVal))) (cnt i64) (bmask i64)
+                          (flags i64) (bud i64)) -> i64
+    (cond
+      ((null kvs)
+       (cond ((not (fx= (fxand flags 4) 0)) -1) ((fx= (fxand flags 3) 3) 2) ((fx= (fxand flags 2) 2) 1) (t 0)))
+      ((fx>= cnt 24)
+       (let (((m0 (!map str bool)) (make-map)))
+         (cond ((not (check-unique-map orig m0)) -2)
+               ((not (fx= (fxand flags 4) 0)) -1)
+               (t (dir-flat-kind kvs (fx= (fxand flags 1) 1) (fx= (fxand flags 2) 2) bud)))))
+      (t (let* ((kv (car kvs)) (k (car kv)) (kl (len k)) (kb0 (if (fx> kl 0) (byte k 0) 0)) (bit (key-bloom-bit k kl kb0)))
+           (if (and (not (fx= (fxand bmask bit) 0)) (kvs-prefix-has? orig cnt k kl kb0))
+             -2
+             (let ((rest (cdr kvs)) (m1 (fxor bmask bit)) (c1 (fx+ cnt 1)))
+               (cond
+                 ((not (fx= (fxand flags 4) 0)) (unique-flat-kind rest orig c1 m1 flags bud))
+                 ((fx<= bud 0) (unique-flat-kind rest orig c1 m1 (fxor flags 4) bud))
+                 (t (match (cdr kv)
+                      ((TTable _) (unique-flat-kind rest orig c1 m1 (fxor flags 2) (fx- bud 1)))
+                      ((TArray xs)
+                       (if (null xs) (unique-flat-kind rest orig c1 m1 (fxor flags 1) (fx- bud 1))
+                         (match (car xs)
+                           ((TTable _)
+                            (let ((b1 (all-tables-lim? (cdr xs) (fx- bud 1))))
+                              (if (fx< b1 0) (unique-flat-kind rest orig c1 m1 (fxor flags 4) bud)
+                                (unique-flat-kind rest orig c1 m1 (fxor flags 2) b1))))
+                           ((TArray _) (unique-flat-kind rest orig c1 m1 (fxor flags 4) bud))
+                           (_ (let ((b1 (flat-scalars-lim? (cdr xs) (fx- bud 1))))
+                                (if (fx< b1 0) (unique-flat-kind rest orig c1 m1 (fxor flags 4) bud)
+                                  (unique-flat-kind rest orig c1 m1 (fxor flags 1) b1)))))))
+                      (_ (unique-flat-kind rest orig c1 m1 (fxor flags 1) (fx- bud 1))))))))))))
   ;; Pure leaf loop emitting a flat scalar array `[v1, v2, ...]` directly into sb (param 0 -> __pwf) with zero FmtFrame allocs.
   (def- fmt-flat-arr ((sb !strbuf) (xs (list TomlVal)) (max-out i64) (first? bool)) -> !strbuf
     (cond
@@ -1606,10 +1641,13 @@
           ((FTab depth rpath kvs checked?)
            (cond
              ((fx> depth (max-parse-depth)) (lx/fmt-err! sb 4))
-             ((and (not checked?) (not (check-unique-bloom kvs kvs 0 0))) (lx/fmt-err! sb 5))
              ((null kvs) (fmt-run tail max-out sb))
-             (t (let ((fl (if (fx>= (fx- max-out (strbuf-len sb)) 256) (dir-flat-kind kvs nil nil 128) -1)))
+             (t (let* ((room? (fx>= (fx- max-out (strbuf-len sb)) 256))
+                       (fl (cond (checked? (if room? (dir-flat-kind kvs nil nil 128) -1))
+                                 (room? (unique-flat-kind kvs kvs 0 0 0 128))
+                                 (t (unique-flat-kind kvs kvs 0 0 4 0)))))
                   (cond
+                    ((fx= fl -2) (lx/fmt-err! sb 5))
                     ((fx= fl 1) (fmt-run (cons (FSub (skip-non-sub kvs) depth rpath "") tail) max-out sb))
                     ((fx>= fl 0)
                      (let (((s1 !strbuf) (fmt-dir-flat sb kvs depth max-out nil)))

@@ -24,9 +24,17 @@
 
   ;; Wrapping
 
-  ;; Width in 1/1000 em of encoded bytes [i, j) (codes without a glyph count as zero).
+  ;; One code width, with codes without a glyph counting as zero.
+  (defmacro w-at (tb s i) `(let ((wa--v (i64-vec-ref ,tb (byte ,s ,i)))) (if (fx> wa--v 0) wa--v 0)))
+
+  ;; Width in 1/1000 em of encoded bytes [i, j), four codes per step (exact integer sum either way).
   (def- span-w ((tb i64-vec) (s str) (i i64) (j i64) (acc i64)) -> i64
-    (if (fx>= i j) acc (span-w tb s (fx+ i 1) j (let ((v (i64-vec-ref tb (byte s i)))) (if (fx> v 0) (fx+ acc v) acc)))))
+    (cond
+      ((fx<= (fx+ i 4) j)
+       (span-w tb s (fx+ i 4) j
+               (fx+ acc (fx+ (fx+ (w-at tb s i) (w-at tb s (fx+ i 1))) (fx+ (w-at tb s (fx+ i 2)) (w-at tb s (fx+ i 3)))))))
+      ((fx>= i j) acc)
+      (t (span-w tb s (fx+ i 1) j (fx+ acc (w-at tb s i))))))
 
   ;; Splits an over-wide word [i, j) into pieces of at most lim units (at least one byte each).
   (def- split-word ((tb i64-vec) (s str) (i i64) (j i64) (lim i64) (acc (list str))) -> (list str)
