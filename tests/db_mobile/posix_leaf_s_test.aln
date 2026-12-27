@@ -9,7 +9,8 @@
 ;;; C adapter mutant-kill gate (each mutated adm_store_posix.c rebuilt into the slim whitebox driver: raw exit 1, exact
 ;;; first [FAIL] line); (7) strict native and portable builds, readdir errors, and guarded 24 KiB pthread deletes;
 ;;; (8) the edition protocols of adm_store_leaf_s.aln: c_core/posix_leaf_s_flow.aln linked with the adapter, and its
-;;; mutants. All trees live under TMPDIR.
+;;; mutants; (9) the file operations of an open handle, the same way with c_core/posix_leaf_s_io.aln; (10) changed
+;;; layouts of its fields. All trees live under TMPDIR.
 ;;; The W12L errno_status / comp_next, W12S boot_ok / intent_active, W12Z intent_name, and W13C boot_take
 ;;; tables, their C bridges, whitebox C, and mutant lists live in the imported posix_leaf_s_fixtures.aln, the W13H
 ;;; through W15D cases in posix_leaf_s_fixtures_b.aln and posix_leaf_s_mutants.aln.
@@ -295,7 +296,7 @@
        "  if (mode == 1) return (k == 0) ? 1 : (k == 1) ? -4 : (k == 2) ? 2 : -7;\n"
        "  if (mode == 2) return (k == 0) ? 1 : (k == 1) ? -6 : (k == 2) ? 0 : -7;\n"
        "  return 1;\n}\n"
-       "/* Pre-W12F cache_get_fd pinned routing: the real adm_core_leaf_s name classifier + canonical log matcher. */\n"
+       "/* Pinned routing before W12F: the real adm_core_leaf_s name classifier + canonical log matcher. */\n"
        "static int64_t ref_pin(const char *s, int64_t n, int64_t m0, int64_t m1, int64_t lfd, int64_t lseq) {\n"
        "  int64_t fk = adm_s_ed_scan_classify_name((const uint8_t *)s, n);\n"
        "  if (fk == 6 && m0 >= 0) return m0;\n"
@@ -804,9 +805,9 @@
        "  h->active_log_fd = openat(efd, \"log-5.adml\", O_RDONLY | O_CLOEXEC);\n"
        "  h->active_log_seq = 5u;\n"
        "  if (h->m0_fd < 0 || h->active_log_fd < 0) return 89;\n"
-       "  if (cache_get_fd(h, \"manifest.0\", false, false, NULL) != h->m0_fd) return 93;\n"
-       "  if (cache_get_fd(h, \"log-5.adml\", false, false, NULL) != h->active_log_fd) return 94;\n"
-       "  int pfd = cache_get_fd(h, \"genesis.adms\", false, false, NULL);\n"
+       "  if (run_io(h, \"manifest.0\", (int64_t[7]){ IO_GET }, NULL, 0, 0) != h->m0_fd) return 93;\n"
+       "  if (run_io(h, \"log-5.adml\", (int64_t[7]){ IO_GET }, NULL, 0, 0) != h->active_log_fd) return 94;\n"
+       "  int pfd = run_io(h, \"genesis.adms\", (int64_t[7]){ IO_GET }, NULL, 0, 0);\n"
        "  if (pfd < 0 || pfd == h->m0_fd || pfd == h->active_log_fd) return 108;\n"
        "  adm_store_handle_set_active_log(h, 9u); /* rotation closes the pinned log fd */\n"
        "  return (h->active_log_fd == -1 && h->active_log_seq == 9u) ? 0 : 112;\n}\n"
@@ -1702,11 +1703,11 @@
 (def- (each a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
   (if (null xs) nil (cons (f (car xs)) (each f (cdr xs)))))
 
-;; Results (status stdout stderr) of cmds in order, run four at a time with their temporary files in wd.
+;; Results (status stdout stderr) of cmds in order, run up to eight at a time with their temporary files in wd.
 (def- batch ((wd str) (cmds (list (list str)))) -> (list any) (!io !fs-ro !exec !actors !try)
   (let* ((env (list (cons "TMPDIR" wd)))
          (specs (each (lambda ((c (list str))) -> any (vec 0 c env nil 120)) cmds)))
-    (each (lambda ((r any)) -> any (list (at r 1) (at r 2) (at r 3))) (sh/run-parallel 4 specs))))
+    (each (lambda ((r any)) -> any (list (at r 1) (at r 2) (at r 3))) (sh/run-parallel (let ((n (sh/nproc))) (if (fx< n 8) n 8)) specs))))
 
 ;; Write mutant i of src over file. False, with a report, unless its fragment occurs exactly once.
 (def- write-mutant ((src str) (m (vec any)) (file str) (label str)) -> bool (!io !fs)
@@ -1815,27 +1816,85 @@
                     0)
              1))))))
 
-;; Compile the edition protocol suite, the shared layout shim and the adapter to objects in wd, keep the store leaf
-;; header and prove under strict C11 that the adm_leaf_s.h prototypes of the protocol leaves match it. Nil on success.
+;; Check (10): one changed field of adm_store.h for each field that adm_s_file_step reaches by offset, and the assertion
+;; term of adm_store_posix.c that must refuse it. The type changes keep every offset and size; the two swaps keep every
+;; type and so need the offset comparison.
+(def- layout-faults () -> (list (vec any))
+  (list (vec "slot used" "bool used;\n    int fd;" "uint8_t used;\n    int fd;" "AT(AdmCacheSlot, used, 0, bool *)")
+        (vec "slot fd" "bool used;\n    int fd;" "bool used;\n    unsigned fd;" "AT(AdmCacheSlot, fd, 4, int *)")
+        (vec "slot writable" "bool writable;\n    bool dirty;" "uint8_t writable;\n    bool dirty;" "AT(AdmCacheSlot, writable, 8, bool *)")
+        (vec "slot dirty" "    bool dirty;" "    uint8_t dirty;" "AT(AdmCacheSlot, dirty, 9, bool *)")
+        (vec "slot lru_tick" "uint64_t lru_tick;" "int64_t lru_tick;" "AT(AdmCacheSlot, lru_tick, 16, uint64_t *)")
+        (vec "slot name" "char name[64];\n} AdmCacheSlot;" "char name[63];\n} AdmCacheSlot;" "AT(AdmCacheSlot, name, 24, char (*)[64])")
+        (vec "poisoned" "    bool poisoned;" "    uint8_t poisoned;" "AT(AdmStoreHandle, poisoned, 417, bool *)")
+        (vec "dir_dirty" "    bool dir_dirty;" "    uint8_t dir_dirty;" "AT(AdmStoreHandle, dir_dirty, 418, bool *)")
+        (vec "ed_fd" "    int ed_fd;" "    unsigned ed_fd;" "AT(AdmStoreHandle, ed_fd, 428, int *)")
+        (vec "m0_fd" "    int m0_fd;" "    volatile int m0_fd;" "AT(AdmStoreHandle, m0_fd, 432, int *)")
+        (vec "m1_fd" "    int m1_fd;" "    volatile int m1_fd;" "AT(AdmStoreHandle, m1_fd, 436, int *)")
+        (vec "active_log_fd" "    int active_log_fd;" "    unsigned active_log_fd;" "AT(AdmStoreHandle, active_log_fd, 440, int *)")
+        (vec "cache" "AdmCacheSlot cache[ADM_HANDLE_CACHE_CAP];" "AdmCacheSlot cache[15]; AdmCacheSlot spare;" "AT(AdmStoreHandle, cache, 480, AdmCacheSlot (*)[16])")
+        (vec "lru_clock" "uint64_t lru_clock;" "int64_t lru_clock;" "AT(AdmStoreHandle, lru_clock, 1888, uint64_t *)")
+        (vec "swapped pins" "    int m1_fd;\n    int active_log_fd;" "    int active_log_fd;\n    int m1_fd;" "offsetof(t, field) == (byte)")
+        (vec "swapped slot flags" "    bool writable;\n    bool dirty;" "    bool dirty;\n    bool writable;" "offsetof(t, field) == (byte)")))
+
+;; Compile adapter source src against adm_store.h text hdr; the exec result. Only errors count, and a changed field may
+;; reach a pointer parameter of its old type.
+(def- layout-build ((root str) (wd str) (cc str) (hdr str) (src str)) -> (tuple i64 str str) (!io !fs !exec)
+  (let* ((dir (sh/path-join wd "layout")) (_m (sh/mkdir-p dir)) (c (sh/path-join dir "adm_store_posix.c"))
+         (_h (write-file (sh/path-join dir "adm_store.h") hdr)) (_c (write-file c src)))
+    (sh/exec-cmd (list cc "-std=c11" "-fsyntax-only" "-w" "-Wno-incompatible-pointer-types" (cat "-I" dir)
+                       (cat "-I" (sh/path-join root "ext/db_mobile/core")) c) "")))
+
+;; src with its only occurrence of old replaced by new, or "" when there is not exactly one.
+(def- replace-only ((src str) (old str) (new str)) -> str
+  (let ((i (s/index-of src old)))
+    (if (or (fx< i 0) (not (fx= i (s/last-index-of src old)))) "" (cat (sub src 0 i) new (sub src (fx+ i (len old)) (len src))))))
+
+;; Number of faults that compile, or that still do not compile without their own term: then the term is not needed.
+(def- layout-survivors ((root str) (wd str) (cc str) (hdr str) (src str) (xs (list (vec any))) (bad i64)) -> i64
+      (!io !fs !exec)
+  (if (null xs)
+    bad
+    (let* ((m (car xs)) (h (replace-only hdr (at m 1) (at m 2))) (weak (replace-only src (at m 3) "1"))
+           (r (layout-build root wd cc h src)) (q (layout-build root wd cc h weak))
+           (ok (and (not (equal h "")) (not (equal weak "")) (not (fx= (at r 0) 0))
+                    (s/contains (at r 2) "static assertion failed") (fx= (at q 0) 0))))
+      (if ok nil (print-err (cat "[FAIL] posix_leaf_s layout " (at m 0) ": with its assertion rc=" (str (at r 0))
+                                 ", without rc=" (str (at q 0)) " " (at q 2))))
+      (layout-survivors root wd cc hdr src (cdr xs) (if ok bad (fx+ bad 1))))))
+
+;; The unchanged adapter must compile before a refused fault counts.
+(def- check-layout ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((core (sh/path-join root "ext/db_mobile/core")) (hdr (read-file (sh/path-join core "adm_store.h")))
+         (src (read-file (sh/path-join core "adm_store_posix.c"))) (base (layout-build root wd cc hdr src))
+         (n (len (layout-faults))))
+    (cond
+      ((not (fx= (at base 0) 0)) (print-err (cat "[FAIL] posix_leaf_s layout baseline: " (at base 2))) 1)
+      ((not (fx= (layout-survivors root wd cc hdr src (layout-faults) 0) 0)) 1)
+      (t (print (cat "[PASS] posix_leaf_s layout: " (str n) " changed fields refused, each by its own assertion")) 0))))
+
+;; Compile the replay suites, the shared layout shim and the adapter to objects in wd, keep the store leaf header and
+;; prove under strict C11 that the adm_leaf_s.h prototypes of its leaves match it. Nil on success.
 (def- build-flow ((root str) (wd str) (cc str) (tgt str)) -> (? str) (!io !fs !exec)
   (let* ((core-dir (sh/path-join root "ext/db_mobile/core")) (alien (sh/path-join root "build/alien"))
          (cdir (sh/path-join root "tests/db_mobile/c_core")) (tu (sh/path-join wd "flow_hdr.c"))
          (_w (write-file tu "#include \"adm_store_posix.c\"\n#include \"flow_leaf.h\"\n"))
-         (cmds (list (list alien "--target" tgt "--strict-types" "-O2" "--lib-dir" (sh/path-join root "lib")
-                           "--lib-dir" cdir "--file" (sh/path-join cdir "posix_leaf_s_flow.aln")
-                           "--out-obj" (sh/path-join wd "flow.o"))
-                     (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+         (suite (lambda ((k str)) -> (list (list str))
+                  (list (list alien "--target" tgt "--strict-types" "-O2" "--lib-dir" (sh/path-join root "lib")
+                              "--lib-dir" cdir "--file" (sh/path-join cdir (cat "posix_leaf_s_" k ".aln"))
+                              "--out-obj" (sh/path-join wd (cat k ".o")))
+                        (append (replay-cc root k cc (list "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-c"))
+                                (list (sh/path-join core-dir "adm_store_posix.c") "-o"
+                                      (sh/path-join wd (cat k "_posix.o")))))))
+         (cmds (list (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                            "--emit-header" (sh/path-join wd "flow_leaf.h")
                            "--file" (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")
                            "--out-obj" (sh/path-join wd "flow_leaf.o"))
                      (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" (cat "-I" core-dir)
                            (cat "-I" wd) tu)
                      (list cc "-std=c11" "-O1" "-c" (cat "-I" core-dir) (sh/path-join cdir "adm_test_posix_shim.c")
-                           "-o" (sh/path-join wd "flow_shim.o"))
-                     (append (flow-cc root cc (list "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-c"))
-                             (list (sh/path-join core-dir "adm_store_posix.c") "-o"
-                                   (sh/path-join wd "flow_posix.o"))))))
-    (first-failure cmds)))
+                           "-o" (sh/path-join wd "flow_shim.o")))))
+    (first-failure (append (suite "flow") (append (suite "io") cmds)))))
 
 ;; Run cmds in order; the output of the first that fails, or nil.
 (def- first-failure ((cmds (list (list str)))) -> (? str) !exec
@@ -1844,65 +1903,69 @@
     (let ((rc (sh/exec-cmd (car cmds) "")))
       (if (fx= (at rc 0) 0) (first-failure (cdr cmds)) (cat (at rc 1) (at rc 2))))))
 
-;; Compiler prefix that renames the adapter's traced system calls to the flow_* exports of the protocol suite.
-(def- flow-cc ((root str) (cc str) (flags (list str))) -> (list str)
-  (append (list cc "-std=c11" "-O0" (cat "-I" (sh/path-join root "ext/db_mobile/core")) "-Dfsync=flow_fsync"
-                "-Dfdatasync=flow_fdatasync" "-Dpwrite=flow_pwrite" "-Dunlinkat=flow_unlinkat"
-                "-Dmkdirat=flow_mkdirat" "-Dgetrandom=flow_getrandom" "-Dlseek=flow_lseek")
-          flags))
+;; Compiler prefix that renames the adapter's traced system calls to the exports of replay suite k: "flow" for the
+;; edition protocols, "io" for the file operations of an open handle.
+(def- replay-cc ((root str) (k str) (cc str) (flags (list str))) -> (list str)
+  (append (list cc "-std=c11" "-O0" (cat "-I" (sh/path-join root "ext/db_mobile/core")))
+          (append (each (lambda ((f str)) -> str (cat "-D" f "=" k "_" f))
+                        (append (list "fsync" "fdatasync" "pwrite" "unlinkat" "getrandom")
+                                (if (equal k "flow")
+                                  (list "mkdirat" "lseek")
+                                  (list "openat" "close" "fstat" "fstatat" "ftruncate"))))
+                  flags)))
 
-;; Link command of the protocol suite with adapter src (C source or object) and store leaf object leaf.
-(def- flow-link ((root str) (wd str) (cc str) (flags (list str)) (src str) (leaf str) (exe str)) -> (list str)
-  (append (flow-cc root cc flags)
+;; Link command of replay suite k with adapter src (C source or object) and store leaf object leaf.
+(def- replay-link ((root str) (wd str) (k str) (cc str) (flags (list str)) (src str) (leaf str) (exe str)) -> (list str)
+  (append (replay-cc root k cc flags)
           (append (list src leaf)
                   (append (each (lambda ((f str)) -> str (sh/path-join wd f))
-                                (list "flow.o" "flow_shim.o" "cleaf.o" "pleaf_host.o" "core_s.o" "hc.o"))
+                                (list (cat k ".o") "flow_shim.o" "cleaf.o" "pleaf_host.o" "core_s.o" "hc.o"))
                           (list "-lpthread" "-lm" "-o" exe)))))
 
-;; File of protocol mutant i: ext "c" or "aln" is its source, "o" the leaf object, "" the program.
-(def- fm-file ((wd str) (leaf-p bool) (i i64) (ext str)) -> str
-  (sh/path-join wd (cat (if leaf-p "flow_leaf_m" "flow_c_m") (str i) (if (equal ext "") "" ".") ext)))
+;; File of mutant i of suite k: ext "c" or "aln" is its source, "o" the leaf object, "" the program.
+(def- fm-file ((wd str) (k str) (leaf-p bool) (i i64) (ext str)) -> str
+  (sh/path-join wd (cat k (if leaf-p "_leaf_m" "_c_m") (str i) (if (equal ext "") "" ".") ext)))
 
-;; Failure label of protocol mutant i.
-(def- fm-label ((leaf-p bool) (m (vec any)) (i i64)) -> str
-  (cat "[FAIL] posix_leaf_s " (if leaf-p "protocol leaf" "protocol adapter") " mutant " (str i) " (" (at m 0) ")"))
+;; Failure label of mutant i of suite k.
+(def- fm-label ((k str) (leaf-p bool) (m (vec any)) (i i64)) -> str
+  (cat "[FAIL] posix_leaf_s " k (if leaf-p " leaf" " adapter") " mutant " (str i) " (" (at m 0) ")"))
 
-;; Write every protocol mutant of src; returns the number that could not be written.
-(def- write-fmutants ((wd str) (src str) (leaf-p bool) (xs (list (vec any))) (i i64) (bad i64)) -> i64 (!io !fs)
+;; Write every mutant of src; returns the number that could not be written.
+(def- write-fmutants ((wd str) (k str) (src str) (leaf-p bool) (xs (list (vec any))) (i i64) (bad i64)) -> i64 (!io !fs)
   (if (null xs)
     bad
-    (let ((ok (write-mutant src (car xs) (fm-file wd leaf-p i (if leaf-p "aln" "c")) (fm-label leaf-p (car xs) i))))
-      (write-fmutants wd src leaf-p (cdr xs) (fx+ i 1) (if ok bad (fx+ bad 1))))))
+    (let ((ok (write-mutant src (car xs) (fm-file wd k leaf-p i (if leaf-p "aln" "c")) (fm-label k leaf-p (car xs) i))))
+      (write-fmutants wd k src leaf-p (cdr xs) (fx+ i 1) (if ok bad (fx+ bad 1))))))
 
-;; Number of protocol mutants without a clean leaf compile (cs) and link (rs) and the exact kill in run es.
-(def- fmutant-verdicts ((leaf-p bool) (xs (list (vec any))) (cs (list any)) (rs (list any)) (es (list any)) (i i64)
+;; Number of mutants without a clean leaf compile (cs) and link (rs) and the exact kill in run es.
+(def- fmutant-verdicts ((k str) (leaf-p bool) (xs (list (vec any))) (cs (list any)) (rs (list any)) (es (list any)) (i i64)
                         (bad i64)) -> i64 !io
   (if (null xs)
     bad
-    (let* ((label (fm-label leaf-p (car xs) i)) (c (if (null cs) (list 0 "" "") (car cs)))
+    (let* ((label (fm-label k leaf-p (car xs) i)) (c (if (null cs) (list 0 "" "") (car cs)))
            (b (if (fx= (car c) 0) (car rs) c))
            (r (if (fx= (car b) 0)
-                (mutant-verdict label (car es) (cat "[MISMATCH] posix_leaf_s flow " (at (car xs) 3)))
+                (mutant-verdict label (car es) (cat "[MISMATCH] posix_leaf_s " k " " (at (car xs) 3)))
                 (progn (print-err (cat label ": build failed: " (cadr b) (nth 2 b))) 1))))
-      (fmutant-verdicts leaf-p (cdr xs) (if (null cs) nil (cdr cs)) (cdr rs) (cdr es) (fx+ i 1) (fx+ bad r)))))
+      (fmutant-verdicts k leaf-p (cdr xs) (if (null cs) nil (cdr cs)) (cdr rs) (cdr es) (fx+ i 1) (fx+ bad r)))))
 
-;; Kill every mutant of src, the store leaf when leaf-p and else the adapter; returns the number not killed.
-(def- run-fmutants ((root str) (wd str) (cc str) (tgt str) (src str) (leaf-p bool) (xs (list (vec any)))) -> i64
+;; Kill every mutant of src with suite k, the store leaf when leaf-p and else the adapter; returns the number not killed.
+(def- run-fmutants ((root str) (wd str) (k str) (cc str) (tgt str) (src str) (leaf-p bool) (xs (list (vec any)))) -> i64
       (!io !fs !fs-ro !exec !actors !try)
-  (let ((n (len xs)) (bad (write-fmutants wd src leaf-p xs 0 0)))
+  (let ((n (len xs)) (bad (write-fmutants wd k src leaf-p xs 0 0)))
     (if (fx> bad 0)
       bad
       (let* ((cs (if leaf-p
                    (batch wd (commands 0 n (lambda ((i i64)) -> (list str)
                      (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" tgt "-O2" "--file"
-                           (fm-file wd t i "aln") "--out-obj" (fm-file wd t i "o")))))
+                           (fm-file wd k t i "aln") "--out-obj" (fm-file wd k t i "o")))))
                    nil))
              (rs (batch wd (commands 0 n (lambda ((i i64)) -> (list str)
-                   (flow-link root wd cc nil (if leaf-p (sh/path-join wd "flow_posix.o") (fm-file wd nil i "c"))
-                              (if leaf-p (fm-file wd t i "o") (sh/path-join wd "flow_leaf.o"))
-                              (fm-file wd leaf-p i ""))))))
-             (es (batch wd (commands 0 n (lambda ((i i64)) -> (list str) (list (fm-file wd leaf-p i "")))))))
-        (fmutant-verdicts leaf-p xs cs rs es 0 0)))))
+                   (replay-link root wd k cc nil (if leaf-p (sh/path-join wd (cat k "_posix.o")) (fm-file wd k nil i "c"))
+                              (if leaf-p (fm-file wd k t i "o") (sh/path-join wd "flow_leaf.o"))
+                              (fm-file wd k leaf-p i ""))))))
+             (es (batch wd (commands 0 n (lambda ((i i64)) -> (list str) (list (fm-file wd k leaf-p i "")))))))
+        (fmutant-verdicts k leaf-p xs cs rs es 0 0)))))
 
 ;; Path of exactly n bytes below dir p, in components of at most 200 bytes.
 (def- long-path ((p str) (n i64)) -> str
@@ -1929,7 +1992,7 @@
          (left (if err "" (at (sh/exec-cmd (cons "ls" (cons "-A" (cons short (each link paths)))) "") 1)))
          (refused (lambda ((r any)) -> bool (and (fx= (car r) 1) (s/contains (cadr r) "flow: TMPDIR is too long")))))
     (if (and (not err) (fx= (len (nth 0 given)) 479) (fx= (len (nth 2 given)) 481)
-             (all-pass (list (car rs) (nth 4 rs) (nth 5 rs)))
+             (all-pass "flow" (list (car rs) (nth 4 rs) (nth 5 rs)))
              (refused (nth 1 rs)) (refused (nth 2 rs)) (refused (nth 3 rs)) (refused (nth 6 rs))
              (not (s/contains left "adm_flow_")))
       0
@@ -1938,39 +2001,39 @@
                                                   (cat (str (car r)) " " (cadr r) (nth 2 r))) rs) "")))
              1))))
 
-;; Check (8): the edition protocols. The suite must pass on the real sources, plain and under Clang ASan/UBSan, before
-;; its leaf and adapter mutants count.
-(def- check-flow ((root str) (wd str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+;; Checks (8) and (9): replay suite k. It must pass on the real sources, plain and under Clang ASan/UBSan, before the
+;; mutants of the leaf (ls) and of the adapter (cs) count.
+(def- check-replay ((root str) (wd str) (k str) (cc str) (tgt str) (ls (list (vec any))) (cs (list (vec any)))) -> i64
+      (!io !fs !fs-ro !exec !actors !try)
   (let* ((posix (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")) (leaf (sh/path-join wd "flow_leaf.o"))
          (err (or (if (sh/file-p (sh/path-join wd "hc.o")) nil (build-wb-deps root wd tgt))
-                  (build-flow root wd cc tgt)))
-         (san (sp/san-cc-or-skip! 'asan-ubsan nil "posix_leaf_s protocol suite ASan/UBSan"))
+                  (if (sh/file-p (sh/path-join wd "flow_shim.o")) nil (build-flow root wd cc tgt))))
+         (san (sp/san-cc-or-skip! 'asan-ubsan nil (cat "posix_leaf_s " k " suite ASan/UBSan")))
          (fl (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
-         (base (sh/path-join wd "flow_base")) (sexe (sh/path-join wd "flow_san"))
-         (links (cons (flow-link root wd cc nil (sh/path-join wd "flow_posix.o") leaf base)
-                      (if (null san) nil (list (flow-link root wd san fl posix leaf sexe)))))
+         (base (sh/path-join wd (cat k "_base"))) (sexe (sh/path-join wd (cat k "_san")))
+         (links (cons (replay-link root wd k cc nil (sh/path-join wd (cat k "_posix.o")) leaf base)
+                      (if (null san) nil (list (replay-link root wd k san fl posix leaf sexe)))))
          (bad (or err (first-failure links)))
          (rs (if bad (list (list -999 "" bad)) (batch wd (cons (list base)
                                  ;; A trailing slash in TMPDIR must not change the traces.
                                  (cons (list "/usr/bin/env" (cat "TMPDIR=" wd "/") base)
                                        (if (null san) nil (list (list sexe)))))))))
-    (if (or (not (all-pass rs)) (not (fx= (check-tmpdir wd base) 0)))
+    (if (or (not (all-pass k rs)) (and (equal k "flow") (not (fx= (check-tmpdir wd base) 0))))
       1
-      (let* ((ls (pm/flow-leaf-mutants)) (cs (pm/flow-c-mutants))
-             (src (read-file (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")))
-             (a (run-fmutants root wd cc tgt src t ls)) (b (run-fmutants root wd cc tgt (read-file posix) nil cs)))
+      (let* ((src (read-file (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")))
+             (a (run-fmutants root wd k cc tgt src t ls)) (b (run-fmutants root wd k cc tgt (read-file posix) nil cs)))
         (print (s/trim (cadr (car rs))))
         (if (fx= (fx+ a b) 0)
-          (progn (print (cat "[PASS] posix_leaf_s protocol mutants: " (str (len ls)) " leaf and " (str (len cs))
+          (progn (print (cat "[PASS] posix_leaf_s " k " mutants: " (str (len ls)) " leaf and " (str (len cs))
                              " adapter mutants killed (raw exit 3, exact first [MISMATCH] line)")) 0)
           1)))))
 
-;; True when every protocol suite run in rs passed; the first that did not is reported.
-(def- all-pass ((rs (list any))) -> bool !io
+;; True when every run in rs of suite k passed; the first that did not is reported.
+(def- all-pass ((k str) (rs (list any))) -> bool !io
   (cond
     ((null rs) t)
-    ((and (fx= (car (car rs)) 0) (s/contains (cadr (car rs)) "[PASS] posix_leaf_s flow")) (all-pass (cdr rs)))
-    (t (print-err (cat "[FAIL] posix_leaf_s protocol suite raw=" (str (car (car rs))) ": " (cadr (car rs))
+    ((and (fx= (car (car rs)) 0) (s/contains (cadr (car rs)) (cat "[PASS] posix_leaf_s " k))) (all-pass k (cdr rs)))
+    (t (print-err (cat "[FAIL] posix_leaf_s " k " suite raw=" (str (car (car rs))) ": " (cadr (car rs))
                        (nth 2 (car rs))))
        nil)))
 
@@ -2041,8 +2104,10 @@
                 (r5 (if (fx= r2 0) (check-mutants root wd cc tgt) 1))
                 (r6 (check-zmutants root wd cc tgt))
                 (r7 (check-delete root wd cc))
-                (r8 (check-flow root wd cc tgt)))
-           (fx+ (fx+ (fx+ r1 r2) (fx+ r3 r4)) (fx+ (fx+ r5 r6) (fx+ r7 r8))))))))
+                (r8 (check-replay root wd "flow" cc tgt (pm/flow-leaf-mutants) (pm/flow-c-mutants)))
+                (r9 (check-replay root wd "io" cc tgt (pm/file-leaf-mutants) (pm/file-c-mutants)))
+                (r10 (check-layout root wd cc)))
+           (fx+ (fx+ (fx+ r1 r2) (fx+ r3 r4)) (fx+ (fx+ r5 r6) (fx+ r7 (fx+ r8 (fx+ r9 r10))))))))))
 
 ;; Overall gate result: 0 on pass (also on a non-Linux [SKIP]), 1 on any failure.
 (def- gate-rc () -> i64 (!io !fs !fs-ro !exec !actors !try)

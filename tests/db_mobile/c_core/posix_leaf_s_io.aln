@@ -1,0 +1,1080 @@
+;;; File operations of an open handle: adm_s_file_step in adm_store_leaf_s.aln and its executor run_io in
+;;; adm_store_posix.c, driven through the public C entry points on a real tree. Every scenario runs once undisturbed,
+;;; then with each traced system call failing in turn, each fault hook firing in turn and each close reporting an error.
+;;; The traces were recorded from the retired C sequences with one deliberate change: a poisoned handle closes a dirty
+;;; victim without flushing it again. posix_leaf_s_test.aln compiles the adapter with its file system calls renamed to the io_*
+;;; exports below, links both, runs the result, and requires it to reject every listed mutant.
+;;; The flag --record prints a new table instead of checking the recorded one.
+
+(import adm_test_ffi :as tf)
+
+(extern-c step "adm_s_file_step"
+  ((h c-ptr) (hn i64) (name c-ptr) (nn i64) (w c-ptr) (wn i64) (rc i64)) -> i64)
+(extern-c raw-init "adm_store_init" ((st c-ptr) (root c-ptr) (container c-ptr)) -> i32)
+(extern-c raw-destroy "adm_store_destroy" ((st c-ptr)) -> void)
+(extern-c raw-open-edition "adm_store_open_edition" ((st c-ptr) (name c-ptr) (opts c-ptr) (h c-ptr)) -> i32)
+(extern-c raw-prepare "adm_store_handle_prepare_mutation" ((h c-ptr)) -> i32)
+(extern-c raw-close-edition "adm_store_handle_close" ((h c-ptr)) -> void)
+(extern-c raw-data-quar "adm_store_is_data_quarantined" ((st c-ptr) (name c-str) (ed c-str)) -> bool)
+(extern-c raw-write-file "adm_store_handle_write_file"
+  ((h c-ptr) (name c-ptr) (off u64) (p c-ptr) (n u64) (create bool)) -> i32)
+(extern-c raw-read-file "adm_store_handle_read_file"
+  ((h c-ptr) (name c-ptr) (off u64) (p c-ptr) (n u64) (got c-ptr)) -> i32)
+(extern-c raw-flush-file "adm_store_handle_flush_file" ((h c-ptr) (name c-ptr)) -> i32)
+(extern-c raw-close-file "adm_store_handle_close_file" ((h c-ptr) (name c-ptr)) -> i32)
+(extern-c raw-delete-file "adm_store_handle_delete_file" ((h c-ptr) (name c-ptr)) -> i32)
+(extern-c raw-append "adm_store_handle_append_log" ((h c-ptr) (seq u64) (lsn u64) (p c-ptr) (n u64)) -> i32)
+(extern-c raw-flush-log "adm_store_handle_flush_log" ((h c-ptr) (seq u64) (out c-ptr)) -> i32)
+(extern-c raw-slot "adm_store_handle_write_manifest_slot" ((h c-ptr) (k i32) (p c-ptr) (n u64)) -> i32)
+(extern-c raw-set-active "adm_store_handle_set_active_log" ((h c-ptr) (seq u64)) -> void)
+(extern-c raw-pwrite "pwrite" ((fd i32) (p c-ptr) (n u64) (off i64)) -> i64)
+(extern-c raw-unlink "unlinkat" ((dfd i32) (name c-str) (flags i32)) -> i32)
+(extern-c raw-close "close" ((fd i32)) -> i32)
+(extern-c raw-fstat "fstat" ((fd i32) (st c-ptr)) -> i32)
+(extern-c raw-fstatat "fstatat" ((dfd i32) (name c-str) (st c-ptr) (flags i32)) -> i32)
+(extern-c raw-ftruncate "ftruncate" ((fd i32) (n i64)) -> i32)
+(extern-c raw-truncate "truncate" ((path c-str) (n i64)) -> i32)
+(extern-c raw-link "link" ((from c-str) (to c-str)) -> i32)
+(extern-c raw-readlink "readlink" ((path c-str) (out c-ptr) (n u64)) -> i64)
+(extern-c raw-errno "__errno_location" () -> c-ptr)
+(extern-c raw-uname "uname" ((out c-ptr)) -> i32)
+
+;; Print the first difference in the form the mutant gate matches, and return whether the values agree.
+(def- same ((what str) (i i64) (got i64) (want i64)) -> bool !io
+  (if (fx= got want)
+    t
+    (progn (print (cat "[MISMATCH] posix_leaf_s io " what " case " (str i) " got " (str got) " want " (str want)))
+           nil)))
+
+;; ---------------------------------------------------------------------------
+;; Trace of the adapter's system calls. Flushes are recorded, not executed.
+;; ---------------------------------------------------------------------------
+
+;; Trace state: 0 text length, 8 recording, 16 calls so far, 24 the call to disturb, 32 its errno (0: a write takes
+;; half, any other call fails with EINTR), 40 opens so far, 48 a call that the scenario itself fails and 56 its errno,
+;; 64 closes so far, 72 the close that reports EIO, 80 the handle, 88 data flushes of a poisoned handle, then the open
+;; number of each descriptor, 64 names of 32 bytes and text. Process-wide word 1 holds it: the C entry points have no
+;; context.
+(def- opens-off () -> i64 96)
+(def- opens-max () -> i64 1024)
+(def- names-off () -> i64 2144)
+(def- text-off () -> i64 4192)
+(def- text-max () -> i64 65000)
+;; After the text: how many positions each disturbance has reached in all runs, then the calls and the closes of the last
+;; undisturbed run and O_DIRECTORY.
+(def- reach-off () -> i64 69200)
+(def- counts-off () -> i64 (fx+ (reach-off) (fx* 8 (disturbances))))
+(def- trace () -> int !ffi (tf/word 1))
+
+;; Append text while recording.
+(def- emit ((text str)) -> i64 !ffi
+  (let* ((p (trace)) (n (ffi-read-i64 p 0)))
+    (cond
+      ((fx= (ffi-read-i64 p 8) 0) 0)
+      ((fx> (fx+ n (len text)) (text-max)) (error "io trace is full") 0)
+      (t (ffi-write-i64 p 0 (fx+ n (tf/write-cstr-at p (fx+ (text-off) n) text))) 0))))
+
+;; True outside the operations under test, when events are not recorded and need no text.
+(def- quiet () -> bool !ffi (fx= (ffi-read-i64 (trace) 8) 0))
+
+;; Record one call. Returns -1 when it runs as usual, or the errno of a disturbed call (0: a short write).
+(def- call ((text str)) -> i64 !ffi
+  (let* ((p (trace)) (k (ffi-read-i64 p 16)))
+    (emit (cat " " text))
+    (if (fx= (ffi-read-i64 p 8) 0)
+      -1
+      (progn
+        (ffi-write-i64 p 16 (fx+ k 1))
+        (cond
+          ((fx= k (ffi-read-i64 p 24)) (emit "!") (ffi-read-i64 p 32))
+          ((fx= k (ffi-read-i64 p 48)) (emit "!") (ffi-read-i64 p 56))
+          (t -1))))))
+
+;; Fail a call with errno e, EINTR for 0.
+(def- fail ((e i64)) -> i64 !ffi (ffi-write-i32 (raw-errno) 0 (if (fx= e 0) 4 e)) -1)
+
+;; Position after the last slash of path.
+(def- base-at ((path str) (i i64)) -> i64
+  (cond ((fx= i 0) 0) ((fx= (char-code-at path (fx- i 1)) 47) i) (t (base-at path (fx- i 1)))))
+
+;; Number of the open that returned fd, 0 for a descriptor that no traced open returned. It tells two descriptors of
+;; one file apart, and a closed one from the next that gets its value.
+(def- opened ((fd i64)) -> i64 !ffi
+  (if (or (fx< fd 0) (fx>= fd (opens-max))) 0 (ffi-read-u16 (trace) (fx+ (opens-off) (fx* 2 fd)))))
+
+;; Set the open number of fd.
+(def- set-opened ((fd i64) (n i64)) -> i64 !ffi
+  (if (fx>= fd (opens-max)) (error "io descriptor is too large") nil)
+  (ffi-write-u16 (trace) (fx+ (opens-off) (fx* 2 fd)) n)
+  0)
+
+;; Last component of the path of fd, "ed" for the edition, "cwd", "std" for descriptors that no store owns and "?" when
+;; fd is not open, then "~" for a file that the kernel marks as removed and "#" with the open number.
+(def- fd-name ((fd i64)) -> str !ffi
+  (let* ((buf (tf/xalloc 1100)) (n (raw-readlink (cat "/proc/self/fd/" (str fd)) buf 1099))
+         (path (if (fx> n 0) (ffi-read-str buf n) "?")) (gap (string-find path " (deleted)" 0))
+         (p (if (fx< gap 0) path (sub path 0 gap))) (nm (sub p (base-at p (len p)) (len p))) (k (opened fd)))
+    (tf/xfree buf)
+    (cond
+      ((fx= fd -100) "cwd")
+      ((and (fx>= fd 0) (fx<= fd 2)) "std")
+      (t (cat (if (tf/str-starts-with nm "ed-") "ed" nm) (if (fx< gap 0) "" "~")
+              (if (fx= k 0) "" (cat "#" (str k))))))))
+
+;; Extend checksum h with n bytes of buf.
+(def- checksum ((h i64) (buf int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n) h (checksum (fxmod (fx+ (fx* h 257) (fx+ 1 (ffi-read-u8 buf i))) 16777213) buf (fx+ i 1) n)))
+
+;; Checksum of a string.
+(def- digest ((h i64) (s str) (i i64)) -> i64
+  (if (fx= i (len s)) h (digest (fxmod (fx+ (fx* h 257) (fx+ 1 (char-code-at s i))) 16777213) s (fx+ i 1))))
+
+;; Name argument of a call relative to directory dfd, "ed" for an edition dir.
+(def- arg ((dfd i64) (p int)) -> str !ffi
+  (let ((nm (tf/read-cstr p 1024))) (cat (fd-name dfd) "/" (if (tf/str-starts-with nm "ed-") "ed" nm))))
+
+;; c when flags has a bit of mask.
+(def- has ((flags i64) (mask i64) (c str)) -> str (if (fx= (fxand flags mask) 0) "" c))
+
+;; Store O_DIRECTORY of this machine after the counts; O_NOFOLLOW is the next bit. AArch64 Linux has its own values. The machine name is the
+;; fifth 65-byte field of struct utsname.
+(def- set-o-directory () -> i64 !ffi
+  (let* ((u (tf/xalloc-dirty 390)) (_r (raw-uname u)) (arm (equal (tf/read-cstr (ffi-ptr-add u 260) 65) "aarch64")))
+    (tf/xfree u)
+    (ffi-write-i64 (trace) (fx+ (counts-off) 16) (if arm 16384 65536))
+    0))
+
+;; Open flags without the platform: the access mode, O_CREAT (64) and O_EXCL (128) as a number, d O_DIRECTORY, n
+;; O_NOFOLLOW, b O_NONBLOCK, c O_CLOEXEC, then + and any other bits.
+(def- open-flags ((flags i64)) -> str !ffi
+  (let* ((d (ffi-read-i64 (trace) (fx+ (counts-off) 16))) (rest (fxand flags (fx- -1 (fx+ (fx* 3 d) (fx+ 195 (fx+ 2048 524288)))))))
+    (cat (str (fxand flags 195)) (has flags d "d") (has flags (fx* 2 d) "n") (has flags 2048 "b") (has flags 524288 "c")
+         (if (fx= rest 0) "" (cat "+" (str rest))))))
+
+;; Open for real. The event keeps the flags, the mode of a created file and the number of the open.
+(def- io-openat ((dfd i64) (name int) (flags i64) (mode i64)) -> i64 !ffi
+  (let ((e (call (if (quiet) "" (cat "o" (open-flags flags) (if (fx= (fxand flags 64) 0) "" (cat "/" (str mode))) ":" (arg dfd name))))))
+    (if (fx>= e 0)
+      (fail e)
+      (let ((fd (tf/fd-openat dfd (tf/read-cstr name 1024) flags (if (fx= (fxand flags 64) 0) 0 mode))) (p (trace)))
+        (if (fx>= fd 0)
+          (let ((k (fx+ 1 (ffi-read-i64 p 40)))) (ffi-write-i64 p 40 k) (set-opened fd k) (emit (cat "#" (str k))))
+          0)
+        fd))))
+(export-c "io_openat" io-openat ((dfd i32) (name c-ptr) (flags i32) (mode u32)) -> i32 :on-error -1)
+
+;; Close for real. The disturbed close still releases the descriptor, as Linux does, and reports EIO.
+(def- io-close ((fd i64)) -> i64 !ffi
+  (let* ((p (trace)) (on (ffi-read-i64 p 8)) (k (ffi-read-i64 p 64)) (hit (and (fx= on 1) (fx= k (ffi-read-i64 p 72)))))
+    (if (quiet) 0 (emit (cat " c:" (fd-name fd) (if hit "!" ""))))
+    (ffi-write-i64 p 64 (fx+ k on))
+    (if (fx>= fd 0) (set-opened fd 0) 0)
+    (let ((rc (raw-close fd))) (if hit (fail 5) rc))))
+(export-c "io_close" io-close ((fd i32)) -> i32 :on-error -1)
+
+(def- io-fstat ((fd i64) (st int)) -> i64 !ffi
+  (let ((e (call (if (quiet) "" (cat "s:" (fd-name fd)))))) (if (fx>= e 0) (fail e) (raw-fstat fd st))))
+(export-c "io_fstat" io-fstat ((fd i32) (st c-ptr)) -> i32 :on-error -1)
+
+(def- io-fstatat ((dfd i64) (name int) (st int) (flags i64)) -> i64 !ffi
+  (let ((e (call (if (quiet) "" (cat "a" (str flags) ":" (arg dfd name))))))
+    (if (fx>= e 0) (fail e) (raw-fstatat dfd (tf/read-cstr name 1024) st flags))))
+(export-c "io_fstatat" io-fstatat ((dfd i32) (name c-ptr) (st c-ptr) (flags i32)) -> i32 :on-error -1)
+
+;; Write for real, and only half of it when the disturbance is a short write.
+(def- io-pwrite ((fd i64) (buf int) (n i64) (off i64)) -> i64 !ffi
+  (let ((e (call (if (quiet) "" (cat "w:" (fd-name fd) "@" (str off) "+" (str n) "=" (str (checksum 0 buf 0 n)))))))
+    (if (fx> e 0) (fail e) (raw-pwrite fd buf (if (fx= e 0) (fx/ (fx+ n 1) 2) n) off))))
+(export-c "io_pwrite" io-pwrite ((fd i32) (buf c-ptr) (n i64) (off i64)) -> i64 :on-error -1)
+
+(def- io-fsync ((fd i64)) -> i64 !ffi (let ((e (call (if (quiet) "" (cat "F:" (fd-name fd)))))) (if (fx>= e 0) (fail e) 0)))
+(export-c "io_fsync" io-fsync ((fd i32)) -> i32 :on-error -1)
+
+;; A poisoned handle may flush only its quarantine record.
+(def- io-fdatasync ((fd i64)) -> i64 !ffi
+  (let* ((name (if (quiet) "" (fd-name fd))) (p (trace)) (h (ffi-read-ptr p 80)))
+    (if (and (fx= (ffi-read-i64 p 8) 1) (fx= (ffi-read-u8 h 417) 1) (not (tf/str-starts-with name ".write-failed")))
+      (ffi-write-i64 p 88 (fx+ 1 (ffi-read-i64 p 88)))
+      0)
+    (let ((e (call (if (quiet) "" (cat "f:" name))))) (if (fx>= e 0) (fail e) 0))))
+(export-c "io_fdatasync" io-fdatasync ((fd i32)) -> i32 :on-error -1)
+
+(def- io-ftruncate ((fd i64) (n i64)) -> i64 !ffi
+  (let ((e (call (if (quiet) "" (cat "t:" (fd-name fd) "=" (str n)))))) (if (fx>= e 0) (fail e) (raw-ftruncate fd n))))
+(export-c "io_ftruncate" io-ftruncate ((fd i32) (n i64)) -> i32 :on-error -1)
+
+(def- io-unlinkat ((dfd i64) (name int) (flags i64)) -> i64 !ffi
+  (let ((e (call (if (quiet) "" (cat "u" (str flags) ":" (arg dfd name))))))
+    (if (fx>= e 0) (fail e) (raw-unlink dfd (tf/read-cstr name 1024) flags))))
+(export-c "io_unlinkat" io-unlinkat ((dfd i32) (name c-ptr) (flags i32)) -> i32 :on-error -1)
+
+;; A fixed edition id, so records repeat exactly. A run creates one edition.
+(def- io-random ((buf int) (n i64) (_flags i64)) -> i64 !ffi (tf/mem-set buf 170 n) n)
+(export-c "io_getrandom" io-random ((buf c-ptr) (n i64) (flags u32)) -> i64 :on-error -1)
+
+;; ---------------------------------------------------------------------------
+;; State of the handle after an operation. The offsets are pinned by _Static_assert in adm_store_posix.c.
+;; ---------------------------------------------------------------------------
+
+;; One character per flag: c when byte off of h is set, else "-".
+(def- flag ((h int) (off i64) (c str)) -> str !ffi (if (fx= (ffi-read-u8 h off) 0) "-" c))
+
+;; c when the descriptor at off is open, else "-".
+(def- pin ((h int) (off i64) (c str)) -> str !ffi (if (fx< (ffi-read-i32 h off) 0) "-" c))
+
+;; Number of nonzero bytes of h in [i, n).
+(def- nonzero ((h int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n) 0 (fx+ (if (fx= (ffi-read-u8 h i) 0) 0 1) (nonzero h (fx+ i 1) n))))
+
+;; Used cache slots from i on: index, name, w writable, * dirty, open number and tick. An unused slot must hold descriptor -1 and
+;; zeros.
+(def- slots ((h int) (i i64)) -> str !ffi
+  (if (fx= i 16)
+    ""
+    (let ((b (fx+ 480 (fx* i 88))))
+      (cat (if (fx= (ffi-read-u8 h b) 0)
+             (if (and (fx= (ffi-read-i32 h (fx+ b 4)) -1) (fx= (nonzero h (fx+ b 8) (fx+ b 88)) 0)) "" (cat "/" (str i) "?"))
+             (cat "/" (str i) (tf/read-cstr (ffi-ptr-add h (fx+ b 24)) 64) (flag h (fx+ b 8) "w") (flag h (fx+ b 9) "*") (str (opened (ffi-read-i32 h (fx+ b 4)))) "@"
+                  (str (ffi-read-i64 h (fx+ b 16)))))
+           (slots h (fx+ i 1))))))
+
+;; Active ledger rows from i on: index, sequence, end offset, appended and flushed LSN.
+(def- rows ((h int) (i i64)) -> str !ffi
+  (if (fx= i 16)
+    ""
+    (let ((b (fx+ 1912 (fx* i 40))))
+      (cat (if (fx= (ffi-read-u8 h b) 0) ""
+             (cat "/" (str i) "." (str (ffi-read-i64 h (fx+ b 8))) "." (str (ffi-read-i64 h (fx+ b 16))) "."
+                  (str (ffi-read-i64 h (fx+ b 24))) "." (str (ffi-read-i64 h (fx+ b 32)))))
+           (rows h (fx+ i 1))))))
+
+;; Names noted as flushed early with their sequence numbers, from row i of the table p on.
+(def- notes ((p int) (i i64)) -> str !ffi
+  (if (or (= p 0) (fx= i 448))
+    ""
+    (let ((q (ffi-ptr-add p (fx* i 80))))
+      (if (fx= (ffi-read-u8 q 0) 0) (notes p (fx+ i 1)) (cat "/" (tf/read-cstr (ffi-ptr-add q 16) 64) "." (str (ffi-read-i64 q 8)) (notes p (fx+ i 1)))))))
+
+;; Poisoned, dir dirty, quarantined, the manifest and log pins with the active sequence, then a digest of the slots,
+;; the clock, the ledger, the open numbers of the pins and the early flushes with their clock.
+(def- state ((st int) (h int)) -> str !ffi
+  (cat (flag h 417 "p") (flag h 418 "d")
+       (if (raw-data-quar st "db" (tf/read-cstr (ffi-ptr-add h 370) 17)) "q" "-")
+       (pin h 432 "0") (pin h 436 "1") (pin h 440 "L") (str (ffi-read-i64 h 448)) "#"
+       (str (digest 0 (cat (slots h 0) "+" (str (ffi-read-i64 h 1888)) (rows h 0) "+" (str (opened (ffi-read-i32 h 432))) "," (str (opened (ffi-read-i32 h 436))) ","
+                          (str (opened (ffi-read-i32 h 440))) "+" (str (ffi-read-i64 h 1904)) (notes (ffi-read-ptr h 1896) 0)) 0))))
+
+;; ---------------------------------------------------------------------------
+;; Scenarios
+;; ---------------------------------------------------------------------------
+
+;; Names by index: 0..19 row segments, 20 / 21 the manifests, 22 genesis.adms, 22 + n the log n.
+(def- nm ((i i64)) -> str
+  (cond
+    ((fx< i 20) (cat "seg-" (str (fx+ i 1)) "-0.adms"))
+    ((fx< i 22) (cat "manifest." (str (fx- i 20))))
+    ((fx= i 22) "genesis.adms")
+    (t (cat "log-" (str (fx- i 22)) ".adml"))))
+
+;; Name i in C memory. A traced call allocates, so an adapter must not hold a name that lives in the Alien heap.
+(def- cname ((i i64)) -> int !ffi (ffi-ptr-add (trace) (fx+ (names-off) (fx* 32 i))))
+
+;; Fill the name block from index i on: 41 is the database.
+(def- fill-names ((i i64)) -> i64 !ffi
+  (if (fx= i 42)
+    0
+    (progn (tf/write-cstr-at (trace) (fx+ (names-off) (fx* 32 i)) (if (fx= i 41) "db" (nm i))) (fill-names (fx+ i 1)))))
+
+;; Operations #(code a b c): 0 write b bytes to name a, creating it when c is 1, 1 read name a, 2 flush name a, 3 close
+;; name a, 4 delete name a, 5 append b bytes to log a, 6 flush log a, 7 write b bytes (0: 65536) to manifest slot a, 8 set
+;; the active log a, 9 close and reopen, read-only when a is 1. Outside the adapter: 10 unlink name a, 11 set the size of
+;; name a to b, 12 store b in handle byte a, 13 add a hard link to name a, 14 make name a a directory, 15 write a broken
+;; .write-failed, 16 fail the next traced call with errno a, 17 unlink .stable.
+(def- w ((a i64)) -> (vec i64) (vec 0 a 64 1))
+(def- op ((c i64) (a i64)) -> (vec i64) (vec c a 0 0))
+(def- app ((q i64) (n i64)) -> (vec i64) (vec 5 q n 0))
+
+;; f applied to a..b-1, in order.
+(def- span ((f (fn (i64) (vec i64))) (a i64) (b i64)) -> (list (vec i64))
+  (if (fx>= a b) nil (cons (f a) (span f (fx+ a 1) b))))
+
+;; Durability mode, operations that prepare the handle, and the operations under test.
+(struct Plan (mode i64) (setup (list (vec i64))) (ops (list (vec i64))))
+(def- scenario ((s i64)) -> Plan
+  (case s
+    ;; a new segment: dirty, flushed once, reopened after its close
+    (0 (make-plan 2 nil (list (w 0) (vec 0 0 32 0) (op 2 0) (op 2 0) (op 3 0) (op 2 0))))
+    ;; a cached read-only descriptor is replaced by a writable one
+    (1 (make-plan 2 (list (w 0) (op 2 0) (op 3 0)) (list (op 1 0) (op 1 0) (vec 0 0 9 0) (op 2 0) (op 1 0) (op 3 0) (op 1 0) (w 0))))
+    ;; the 17th file evicts the least recent slot, flushed early; the early flush is consumed by a flush or a write
+    (2 (make-plan 1 (span w 0 16) (list (w 16) (op 2 0) (op 2 0) (w 17) (w 1) (op 2 1) (op 3 16))))
+    ;; without durability nothing is flushed and no early flush is noted
+    (3 (make-plan 0 (span w 0 16) (list (w 16) (op 2 0) (op 1 0) (op 2 1) (op 3 2))))
+    ;; a clean victim is only closed
+    (4 (make-plan 2 (append (span w 0 16) (span (lambda ((i i64)) -> (vec i64) (op 2 i)) 0 16)) (list (op 1 22) (op 2 0))))
+    ;; the pinned log
+    (5 (make-plan 2 nil (list (app 1 64) (app 1 10) (op 6 1) (op 6 1) (app 1 5) (op 2 23) (op 1 23))))
+    ;; rotation drops the cached copy of the new log, and a flush of an older log uses a transient descriptor
+    (6 (make-plan 2 (list (app 1 64) (w 24)) (list (app 2 64) (op 6 2) (op 6 1) (app 2 8) (app 1 8) (op 6 2))))
+    ;; the same without durability, and a log that does not exist
+    (7 (make-plan 0 (list (app 1 64)) (list (app 2 64) (op 6 2) (op 6 1) (op 6 9))))
+    ;; a full ledger refuses a new log and removes nothing; a flush frees a row
+    (8 (make-plan 2 (span (lambda ((i i64)) -> (vec i64) (app i 8)) 1 17)
+             (list (app 17 8) (op 6 17) (op 6 1) (app 17 8) (op 6 1))))
+    ;; pinned manifest slots
+    (9 (make-plan 2 nil (list (op 7 0) (op 7 1) (op 7 2) (op 7 -1) (vec 7 0 100 0))))
+    ;; a missing manifest.1 is created with its pin, and its entry is flushed
+    (10 (make-plan 2 (list (op 10 21) (op 9 0)) (list (op 7 1) (op 7 1))))
+    ;; an oversized slot is cut
+    (11 (make-plan 2 (list (vec 11 20 70000 0)) (list (op 7 0) (op 7 0))))
+    ;; a manifest that appears behind an open handle is not adopted
+    (12 (make-plan 1 (list (op 10 21) (op 9 0) (vec 11 21 5 0)) (list (op 7 1) (op 2 21))))
+    ;; absent and irregular names
+    (13 (make-plan 2 (list (op 14 5)) (list (op 1 0) (op 2 0) (vec 0 0 8 0) (op 4 0) (w 5) (op 4 5) (op 1 5) (op 3 0))))
+    ;; deletion drops the slot and the ledger row; the active log and the manifests stay
+    (14 (make-plan 2 (list (w 0) (app 1 8) (app 2 8)) (list (op 4 0) (op 4 23) (op 4 24) (op 4 20) (op 6 1) (op 2 0))))
+    ;; a poisoned handle
+    (15 (make-plan 2 (list (w 0) (vec 12 417 1 0))
+              (list (w 1) (op 2 0) (op 1 0) (op 7 0) (app 1 8) (op 6 1) (op 4 0) (op 3 0))))
+    ;; a read-only handle
+    (16 (make-plan 2 (list (w 0) (vec 12 400 0 0)) (list (w 1) (op 2 0) (op 1 0) (op 7 0) (app 1 8) (op 6 1) (op 4 0))))
+    ;; a writable open pins both manifests and the log
+    (17 (make-plan 2 (list (app 1 64) (op 6 1)) (list (op 9 0) (app 1 8) (op 6 1))))
+    ;; a read-only open drops the manifest pins
+    (18 (make-plan 1 nil (list (op 9 1) (op 1 20) (w 0))))
+    ;; pins need one link; the log does not
+    (19 (make-plan 1 (list (op 13 23)) (list (op 9 0) (app 1 8))))
+    (20 (make-plan 1 (list (op 13 21)) (list (op 9 0))))
+    ;; an optional log that is missing, or a manifest that is
+    (21 (make-plan 0 (list (op 10 23) (op 10 21)) (list (op 9 0) (op 7 1) (app 1 8) (app 2 8))))
+    ;; an open needs one manifest that it can pin
+    (22 (make-plan 1 (list (op 10 20)) (list (op 9 0))))
+    ;; the pinned log lost its ledger row
+    (23 (make-plan 2 (list (vec 12 1912 0 0)) (list (app 1 8) (op 6 1) (vec 12 1912 0 0) (op 6 1))))
+    ;; a rotation that keeps no descriptor
+    (24 (make-plan 1 (list (app 1 8)) (list (op 8 2) (app 2 8) (op 8 2) (op 8 1) (op 6 1) (app 1 8))))
+    ;; the dir entry of a new segment is flushed by whichever flush comes first
+    (25 (make-plan 2 (list (w 0)) (list (op 6 1) (op 2 0) (w 1) (op 7 0) (op 2 1))))
+    ;; a close or a delete drops the note of an early flush, so a later flush of the name is real
+    (26 (make-plan 2 (span w 0 16) (list (w 16) (op 3 0) (op 2 0) (w 17) (op 4 2) (w 2) (op 2 2))))
+    ;; a write that fails or falls short on the pinned log, a slot and a segment
+    (27 (make-plan 1 (list (w 0) (op 2 0)) (list (w 0) (op 2 0) (app 1 100) (op 7 1) (op 6 1))))
+    ;; a quarantined edition opens read-only, although its manifests were prefetched for writing
+    (28 (make-plan 2 (list (op 15 0)) (list (op 9 0) (op 1 20) (w 0) (op 7 0))))
+    ;; an early flush is consumed even when the handle needs no flush
+    (29 (make-plan 2 (append (span w 0 17) (list (vec 12 387 0 0))) (list (op 2 0) (vec 12 387 2 0) (op 2 0))))
+    ;; the row of the active log stays, even when it is the only one that is flushed
+    (30 (make-plan 2 (append (span (lambda ((i i64)) -> (vec i64) (app i 8)) 1 17) (list (op 6 16)))
+                   (list (app 17 8) (app 16 8))))
+    ;; the flush of the first of 16 dirty slots fails: reads go on, and the read that evicts it closes it unflushed
+    (31 (make-plan 2 (span w 0 16)
+                   (append (list (op 16 5) (op 2 0)) (append (span (lambda ((i i64)) -> (vec i64) (op 1 i)) 1 16)
+                           (list (op 1 22) (op 1 0) (op 2 0) (w 0))))))
+    ;; an open writes a missing .stable again, the one file that an open handle creates through the create hook
+    (32 (make-plan 2 (list (op 17 0)) (list (op 9 0) (w 0) (op 2 0))))
+    (t (make-plan 2 nil nil))))
+(def- scenario-count () -> i64 33)
+
+;; ---------------------------------------------------------------------------
+;; Runs
+;; ---------------------------------------------------------------------------
+
+;; Start a store in container dir as boot A with the TERM class.
+(def- start ((st int) (dir str)) -> i64 !ffi
+  (let ((f (tf/find-faults-off)) (root (tf/xalloc-cstr (cat dir "/s"))) (container (tf/xalloc-cstr dir)))
+    (raw-init st root container)
+    (tf/xfree root) (tf/xfree container)
+    (ffi-write-i32 st f 1)
+    (ffi-write-i32 st (fx+ f 16) 1) (tf/write-cstr-at st (fx+ f 20) "bootA")
+    0))
+
+;; Open the edition for writing or read-only and prepare a mutation: 100 * the open status + the prepare status. The
+;; handle starts as A5h bytes, because an open must initialize it.
+(def- open ((st int) (h int) (ro i64)) -> i64 !ffi
+  (let ((opts (tf/xalloc 2)))
+    (ffi-write-u8 opts 1 ro)
+    (tf/mem-set h 165 4736)
+    (let ((rc (raw-open-edition st (cname 41) opts h)))
+      (tf/xfree opts)
+      (fx+ (fx* 100 rc) (if (and (fx= rc 0) (fx= ro 0)) (raw-prepare h) 0)))))
+
+;; Perform operation #(c a b d); ed is the path of the edition.
+(def- perform ((st int) (h int) (ed str) (buf int) (c i64) (a i64) (b i64) (d i64)) -> i64 !ffi
+  (case c
+    (0 (raw-write-file h (cname a) 3 buf b (fx= d 1)))
+    (1 (let* ((out (tf/xalloc-dirty 8)) (dst (tf/xalloc 16)) (rc (raw-read-file h (cname a) 0 dst 16 out))
+              (r (if (fx= rc 0) (fx+ (fx* 1000 (ffi-read-i64 out 0)) (fxmod (checksum 0 dst 0 16) 1000)) rc)))
+         (tf/xfree out) (tf/xfree dst) r))
+    (2 (raw-flush-file h (cname a)))
+    (3 (raw-close-file h (cname a)))
+    (4 (raw-delete-file h (cname a)))
+    (5 (raw-append h a (fx+ (fx* 10 a) b) buf b))
+    (6 (let* ((out (tf/xalloc 8)) (rc (raw-flush-log h a out)) (r (if (fx= rc 0) (ffi-read-i64 out 0) rc)))
+         (tf/xfree out) r))
+    (7 (raw-slot h a buf (if (fx= b 0) 65536 b)))
+    (8 (raw-set-active h a) 0)
+    (9 (raw-close-edition h) (open st h a))
+    (10 (if (tf/unlink-p (cat ed "/" (nm a))) 0 -1))
+    (11
+      (let ((p (cat ed "/" (nm a))))
+        (cond
+          ((tf/file-exists-p p) (raw-truncate p b))
+          ((tf/write-file-exact p buf b) 0)
+          (t -1))))
+    (12 (ffi-write-u8 h a b) 0)
+    (13 (raw-link (cat ed "/" (nm a)) (cat ed "/" (nm a) ".link")))
+    (14 (if (tf/mkdir-700 (cat ed "/" (nm a))) 0 -1))
+    (15 (if (tf/write-file-exact (cat ed "/.write-failed") buf 7) 0 -1))
+    (16 (ffi-write-i64 (trace) 48 (ffi-read-i64 (trace) 16)) (ffi-write-i64 (trace) 56 a) 0)
+    (17 (if (tf/unlink-p (cat ed "/.stable")) 0 -1))
+    (t -999)))
+
+;; Perform the setup or the tested operations of scenario s from i on; each leaves its status and the state of the
+;; handle in the trace. A collection in a callback does not update lists that the frames below the C call still hold,
+;; so only numbers and strings stay live across an operation.
+(def- perform-all ((st int) (h int) (ed str) (buf int) (s i64) (setup bool) (i i64)) -> i64 !ffi
+  (let* ((sc (scenario s)) (os (if setup (plan-setup sc) (plan-ops sc))))
+    (if (fx>= i (len os))
+      0
+      (let* ((o (nth i os)) (rc (perform st h ed buf (at o 0) (at o 1) (at o 2) (at o 3))))
+        (emit (cat " =" (str rc) ":" (state st h)))
+        (perform-all st h ed buf s setup (fx+ i 1))))))
+
+;; Sizes of the files with index i and up that exist in the edition ed: what a crash at this point would leave. The
+;; size of a directory belongs to the file system.
+(def- sizes ((ed str) (i i64)) -> str !ffi
+  (if (fx= i 42)
+    ""
+    (let ((path (cat ed "/" (case i (40 ".write-failed") (41 ".stable") (t (nm i))))))
+      (cat (case (tf/lstat-kind path 0)
+             (0 "") (1 (cat "," (str i) "=" (str (tf/file-size path)))) (t (cat "," (str i) "=dir")))
+           (sizes ed (fx+ i 1))))))
+
+;; Scenario 22: no manifest is left that an open could pin.
+(def- spoil ((ed str) (s i64)) -> i64 !ffi
+  (if (fx= s 22) (progn (tf/unlink-p (cat ed "/manifest.1")) (if (tf/mkdir-700 (cat ed "/manifest.1")) 0 -1)) 0))
+
+;; Kinds of disturbance: 0 none, 1..5 the k-th call fails with EIO, ENOSPC, ENOENT, EINTR, or is a short write, 6..16
+;; the k-th match of a fault hook, 17 the k-th close reports an error.
+(def- errno-of ((o i64)) -> i64 (at (vec 0 5 28 2 4 0) o))
+(def- disturbances () -> i64 18)
+
+;; AdmFaultOp and errno (0: EIO) of hook disturbance o: file write twice, file flush, dir flush, stat twice, unlink,
+;; record read, listing, create, and the file flush of name 0 only.
+(def- hook-of ((o i64)) -> (pair i64 i64)
+  (at (vec (cons 1 0) (cons 1 28) (cons 2 0) (cons 3 0) (cons 5 0) (cons 5 2) (cons 7 0) (cons 4 0) (cons 6 0)
+           (cons 8 0) (cons 2 0)) (fx- o 6)))
+
+;; The words of text from i, separated by single spaces.
+(def- words ((text str) (i i64)) -> (list str)
+  (let ((j (string-find text " " i)))
+    (if (fx< j 0) (list (sub text i (len text))) (cons (sub text i j) (words text (fx+ j 1))))))
+
+;; True when a sorts before b from byte i on.
+(def- before? ((a str) (b str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len b)) nil)
+    ((fx>= i (len a)) t)
+    ((fx= (char-code-at a i) (char-code-at b i)) (before? a b (fx+ i 1)))
+    (t (fx< (char-code-at a i) (char-code-at b i)))))
+
+;; Insert word x into the sorted list xs.
+(def- insert ((x str) (xs (list str))) -> (list str)
+  (if (or (null xs) (before? x (car xs) 0)) (cons x xs) (cons (car xs) (insert x (cdr xs)))))
+
+;; xs sorted.
+(def- sorted ((xs (list str))) -> (list str) (if (null xs) nil (insert (car xs) (sorted (cdr xs)))))
+
+;; Append run, newest first, to the text sb. The removal of a garbage edition probes and unlinks its files in the order
+;; that the file system lists them, so a run of more than two such events is sorted. The probe and the unlink of a
+;; single delete keep their order.
+(def- push-run ((sb !strbuf) (run (list str))) -> !strbuf (push-words sb (if (fx> (len run) 2) (sorted run) (reverse run))))
+(def- push-words ((sb !strbuf) (xs (list str))) -> !strbuf
+  (if (null xs) sb (push-words (strbuf-push-str! (strbuf-push-str! sb " ") (car xs)) (cdr xs))))
+
+;; The events xs as text, each after a space, in an order that no file system decides.
+(def- canonical ((sb !strbuf) (xs (list str)) (run (list str))) -> str
+  (cond
+    ((null xs) (strbuf-to-str (push-run sb run)))
+    ((or (tf/str-starts-with (car xs) "a256:ed") (tf/str-starts-with (car xs) "u0:ed"))
+     (canonical sb (cdr xs) (cons (car xs) run)))
+    (t (canonical (strbuf-push-str! (strbuf-push-str! (push-run sb run) " ") (car xs)) (cdr xs) nil))))
+
+;; Run scenario s with disturbance o at position k. Returns the trace, or nil when position k was never reached.
+(def- run-one ((base str) (st int) (h int) (buf int) (s i64) (o i64) (k i64)) -> (? str) (!io !fs-ro !ffi !try)
+  (let* ((dir (cat base "/r" (str s) "_" (str o) "_" (str k))) (mode (plan-mode (scenario s))) (p (trace))
+         (f (tf/find-faults-off)) (cf (tf/xalloc 48)) (hook (and (fx>= o 6) (fx<= o 16)))
+         (tag (tf/xalloc-cstr (if (fx= o 16) (nm 0) ""))))
+    (let ((bad (ffi-read-i64 p 88))) (tf/mem-set p 0 (names-off)) (ffi-write-i64 p 88 bad))
+    (ffi-write-i64 p 24 -1) (ffi-write-i64 p 48 -1) (ffi-write-i64 p 72 -1) (ffi-write-ptr p 80 h)
+    (tf/mkdir-700 dir)
+    (start st dir)
+    (tf/make-create-files (ffi-ptr-add buf 65536) (ffi-ptr-add buf 131072) (ffi-ptr-add buf 131200) mode
+                          (if (fx= mode 0) 0 1) 4194304 cf)
+    (tf/store-create-edition st "db" mode (if (fx= mode 0) 0 1) 4194304 cf 0 0)
+    (let* ((ed (tf/find-ed-dir (cat dir "/s/db"))) (r0 (open st h 0)))
+      (perform-all st h ed buf s t 0)
+      (spoil ed s)
+      (ffi-write-i64 p 8 1)
+      (ffi-write-i64 p 16 0) (ffi-write-i64 p 64 0)
+      (if (and (fx>= o 1) (fx<= o 5)) (progn (ffi-write-i64 p 24 k) (ffi-write-i64 p 32 (errno-of o))) nil)
+      (if (fx= o 17) (ffi-write-i64 p 72 k) nil)
+      (if hook
+        (progn (ffi-write-ptr st (fx+ f 168) tag) (ffi-write-i32 st (fx+ f 176) (cdr (hook-of o))) (ffi-write-i32 st (fx+ f 180) k)
+               (ffi-write-u8 st (fx+ f 184) 1) (ffi-write-i32 st (fx+ f 160) (car (hook-of o))))
+        nil)
+      (perform-all st h ed buf s nil 0)
+      (let ((idle (cond (hook (not (fx= (ffi-read-i32 st (fx+ f 160)) 0))) ((fx= o 17) (fx<= (ffi-read-i64 p 64) k))
+                        (t (and (fx> o 0) (fx<= (ffi-read-i64 p 16) k))))))
+        (if (fx= o 0)
+          (progn (ffi-write-i64 p (counts-off) (ffi-read-i64 p 16))
+                 (ffi-write-i64 p (fx+ (counts-off) 8) (ffi-read-i64 p 64)))
+          nil)
+        (ffi-write-i32 st (fx+ f 160) 0)
+        (ffi-write-i64 p 24 -1)
+        (emit (cat " r" (str r0) (sizes ed 0)))
+        (raw-close-edition h)
+        (ffi-write-i64 p 8 0)
+        (raw-destroy st)
+        (start st dir)
+        (let ((again (open st h 0)))
+          (ffi-write-i64 p 8 1)
+          (emit (cat " again=" (str again) (sizes ed 0)))
+          (ffi-write-i64 p 8 0)
+          (raw-close-edition h) (raw-destroy st) (tf/xfree tag) (tf/xfree cf)
+          (tf/rm-rf dir)
+          (if idle
+            nil
+            ;; the text starts with a space
+            (canonical (strbuf-new 4096) (cdr (words (ffi-read-str (ffi-ptr-add p (text-off)) (ffi-read-i64 p 0)) 0)) nil)))))))
+
+;; True when the undisturbed run has shown that disturbance o has no position k: calls and closes are counted, while the
+;; matches of a hook are only known once it no longer fires.
+(def- past-end ((o i64) (k i64)) -> bool !ffi
+  (cond ((fx<= o 5) (fx>= k (ffi-read-i64 (trace) (counts-off))))
+        ((fx= o 17) (fx>= k (ffi-read-i64 (trace) (fx+ (counts-off) 8))))
+        (t nil)))
+
+;; Number of positions of disturbance o and the digest of their traces.
+(def- sweep ((base str) (st int) (h int) (buf int) (s i64) (o i64) (k i64) (d i64)) -> str (!io !fs-ro !ffi !try)
+  (let ((r (if (past-end o k) nil (run-one base st h buf s o k))))
+    (if (null r)
+      (progn (ffi-write-i64 (trace) (fx+ (reach-off) (fx* 8 o)) (fx+ k (ffi-read-i64 (trace) (fx+ (reach-off) (fx* 8 o)))))
+             (cat " " (str k) ":" (str d)))
+      (sweep base st h buf s o (fx+ k 1) (digest d r 0)))))
+
+;; The undisturbed trace of scenario s, then the digests of the disturbances.
+(def- outcome ((base str) (st int) (h int) (buf int) (s i64) (o i64) (acc str)) -> str (!io !fs-ro !ffi !try)
+  (if (fx= o (disturbances))
+    acc
+    (outcome base st h buf s (fx+ o 1)
+             (cat acc (if (fx= o 0) (or (run-one base st h buf s 0 0) "") (sweep base st h buf s o 0 0))))))
+
+;; Traces of scenarios 0 to 7, recorded from the retired C sequences.
+(def- recorded-a () -> (list str)
+  (list
+    ;; 0
+    (cat " a256:ed#13/seg-1-0.adms o66nbc/384:ed#13/seg-1-0.adms#25 s:seg-1-0.adms#25 "
+         "w:seg-1-0.adms#25@3+64=9882541 =0:-d-01L1#14293839 w:seg-1-0.adms#25@3+32=10392242 =0:-d-01L1#6981130 "
+         "f:seg-1-0.adms#25 F:ed#13 =0:---01L1#12947963 f:seg-1-0.adms#25 =0:---01L1#5635254 c:seg-1-0.adms#25 "
+         "=0:---01L1#8592870 o0nbc:ed#13/seg-1-0.adms#26 s:seg-1-0.adms#26 f:seg-1-0.adms#26 =0:---01L1#8642851 "
+         "r0,0=67,20=65536,21=65536,22=64,23=36,41=44 c:seg-1-0.adms#26 c:log-1.adml#22 c:manifest.0#20 "
+         "c:manifest.1#21 c:ed#13 c:db#12 c:s again=0,0=67,20=65536,21=65536,22=64,23=36,41=44 11:16152035 "
+         "11:135776 11:3906148 11:13840356 11:9101402 2:13367162 2:10483697 3:16265841 1:7822181 0:0 0:0 0:0 0:0 "
+         "0:0 0:0 3:16265841 1:3400772")
+    ;; 1
+    (cat " o0nbc:ed#13/seg-1-0.adms#26 s:seg-1-0.adms#26 =16795:---01L1#6491056 =16795:---01L1#15955560 "
+         "o2nbc:ed#13/seg-1-0.adms#27 s:seg-1-0.adms#27 c:seg-1-0.adms#26 w:seg-1-0.adms#27@3+9=3417062 "
+         "=0:---01L1#13237664 f:seg-1-0.adms#27 =0:---01L1#2427284 =16795:---01L1#11891788 c:seg-1-0.adms#27 "
+         "=0:---01L1#14353180 o0nbc:ed#13/seg-1-0.adms#28 s:seg-1-0.adms#28 =16795:---01L1#14899385 "
+         "o2nbc:ed#13/seg-1-0.adms#29 s:seg-1-0.adms#29 c:seg-1-0.adms#28 w:seg-1-0.adms#29@3+64=9882541 "
+         "=0:---01L1#12181489 r0,0=67,20=65536,21=65536,22=64,23=36,41=44 c:seg-1-0.adms#29 c:log-1.adml#22 "
+         "c:manifest.0#20 c:manifest.1#21 c:ed#13 c:db#12 c:s again=0,0=67,20=65536,21=65536,22=64,23=36,41=44 "
+         "11:689421 11:10466122 11:13531975 11:5160132 11:12850419 2:92579 2:9061821 1:16379397 0:0 0:0 0:0 0:0 "
+         "0:0 0:0 0:0 1:16379397 3:11363737")
+    ;; 2
+    (cat " f:seg-1-0.adms#25 c:seg-1-0.adms#25 a256:ed#13/seg-17-0.adms o66nbc/384:ed#13/seg-17-0.adms#41 "
+         "s:seg-17-0.adms#41 w:seg-17-0.adms#41@3+64=9882541 =0:-d-01L1#11700961 F:ed#13 =0:---01L1#9383846 "
+         "f:seg-2-0.adms#26 c:seg-2-0.adms#26 o0nbc:ed#13/seg-1-0.adms#42 s:seg-1-0.adms#42 f:seg-1-0.adms#42 "
+         "=0:---01L1#3319513 f:seg-3-0.adms#27 c:seg-3-0.adms#27 a256:ed#13/seg-18-0.adms "
+         "o66nbc/384:ed#13/seg-18-0.adms#43 s:seg-18-0.adms#43 w:seg-18-0.adms#43@3+64=9882541 "
+         "=0:-d-01L1#15052142 f:seg-4-0.adms#28 c:seg-4-0.adms#28 a256:ed#13/seg-2-0.adms "
+         "o66nbc/384:ed#13/seg-2-0.adms#44 s:seg-2-0.adms#44 w:seg-2-0.adms#44@3+64=9882541 =0:-d-01L1#6551178 "
+         "f:seg-2-0.adms#44 F:ed#13 =0:---01L1#5440549 c:seg-17-0.adms#41 =0:---01L1#4309416 "
+         "r0,0=67,1=67,2=67,3=67,4=67,5=67,6=67,7=67,8=67,9=67,10=67,11=67,12=67,13=67,14=67,15=67,16=67,17=67,20=65536,21=65536,22=64,23=36,41=44 "
+         "c:seg-1-0.adms#42 c:seg-18-0.adms#43 c:seg-2-0.adms#44 c:seg-5-0.adms#29 c:seg-6-0.adms#30 "
+         "c:seg-7-0.adms#31 c:seg-8-0.adms#32 c:seg-9-0.adms#33 c:seg-10-0.adms#34 c:seg-11-0.adms#35 "
+         "c:seg-12-0.adms#36 c:seg-13-0.adms#37 c:seg-14-0.adms#38 c:seg-15-0.adms#39 c:seg-16-0.adms#40 "
+         "c:log-1.adml#22 c:manifest.0#20 c:manifest.1#21 c:ed#13 c:db#12 c:s "
+         "again=0,0=67,1=67,2=67,3=67,4=67,5=67,6=67,7=67,8=67,9=67,10=67,11=67,12=67,13=67,14=67,15=67,16=67,17=67,20=65536,21=65536,22=64,23=36,41=44 "
+         "22:12611209 22:14511935 22:8292224 22:6811317 22:1895715 3:4660869 3:16039945 6:14939691 2:16219477 0:0 "
+         "0:0 0:0 0:0 0:0 0:0 2:12840947 5:16381902")
+    ;; 3
+    (cat " c:seg-1-0.adms#21 a256:ed#11/seg-17-0.adms o66nbc/384:ed#11/seg-17-0.adms#37 s:seg-17-0.adms#37 "
+         "w:seg-17-0.adms#37@3+64=9882541 =0:-d-01L1#6344419 =0:-d-01L1#6344419 c:seg-2-0.adms#22 "
+         "o0nbc:ed#11/seg-1-0.adms#38 s:seg-1-0.adms#38 =16795:-d-01L1#12063512 =0:-d-01L1#12063512 "
+         "c:seg-3-0.adms#23 =0:-d-01L1#11259197 "
+         "r0,0=67,1=67,2=67,3=67,4=67,5=67,6=67,7=67,8=67,9=67,10=67,11=67,12=67,13=67,14=67,15=67,16=67,20=65536,21=65536,22=64,23=36,41=44 "
+         "c:seg-17-0.adms#37 c:seg-1-0.adms#38 c:seg-4-0.adms#24 c:seg-5-0.adms#25 c:seg-6-0.adms#26 "
+         "c:seg-7-0.adms#27 c:seg-8-0.adms#28 c:seg-9-0.adms#29 c:seg-10-0.adms#30 c:seg-11-0.adms#31 "
+         "c:seg-12-0.adms#32 c:seg-13-0.adms#33 c:seg-14-0.adms#34 c:seg-15-0.adms#35 c:seg-16-0.adms#36 "
+         "c:log-1.adml#20 c:manifest.0#18 c:manifest.1#19 c:ed#11 c:db#10 c:s "
+         "again=0,0=67,1=67,2=67,3=67,4=67,5=67,6=67,7=67,8=67,9=67,10=67,11=67,12=67,13=67,14=67,15=67,16=67,20=65536,21=65536,22=64,23=36,41=44 "
+         "6:14334792 6:5135902 6:6994103 6:12395720 6:5892299 1:10701842 1:1071298 0:0 0:0 0:0 0:0 0:0 0:0 0:0 "
+         "0:0 0:0 3:11365679")
+    ;; 4
+    (cat " c:seg-1-0.adms#25 o0nbc:ed#13/genesis.adms#41 s:genesis.adms#41 =16764:---01L1#7724570 "
+         "c:seg-2-0.adms#26 o0nbc:ed#13/seg-1-0.adms#42 s:seg-1-0.adms#42 f:seg-1-0.adms#42 =0:---01L1#16196899 "
+         "r0,0=67,1=67,2=67,3=67,4=67,5=67,6=67,7=67,8=67,9=67,10=67,11=67,12=67,13=67,14=67,15=67,20=65536,21=65536,22=64,23=36,41=44 "
+         "c:genesis.adms#41 c:seg-1-0.adms#42 c:seg-3-0.adms#27 c:seg-4-0.adms#28 c:seg-5-0.adms#29 "
+         "c:seg-6-0.adms#30 c:seg-7-0.adms#31 c:seg-8-0.adms#32 c:seg-9-0.adms#33 c:seg-10-0.adms#34 "
+         "c:seg-11-0.adms#35 c:seg-12-0.adms#36 c:seg-13-0.adms#37 c:seg-14-0.adms#38 c:seg-15-0.adms#39 "
+         "c:seg-16-0.adms#40 c:log-1.adml#22 c:manifest.0#20 c:manifest.1#21 c:ed#13 c:db#12 c:s "
+         "again=0,0=67,1=67,2=67,3=67,4=67,5=67,6=67,7=67,8=67,9=67,10=67,11=67,12=67,13=67,14=67,15=67,20=65536,21=65536,22=64,23=36,41=44 "
+         "5:13095913 5:1865562 5:15886901 5:10060978 5:10060978 0:0 0:0 1:12625768 0:0 0:0 0:0 0:0 0:0 0:0 0:0 "
+         "1:12625768 2:10258395")
+    ;; 5
+    (cat " w:log-1.adml#22@36+64=9882541 =0:---01L1#12072071 w:log-1.adml#22@100+10=5769944 =0:---01L1#11352939 "
+         "f:log-1.adml#22 =74:---01L1#1995304 f:log-1.adml#22 =74:---01L1#1995304 w:log-1.adml#22@110+5=14358797 "
+         "=0:---01L1#15176857 f:log-1.adml#22 =0:---01L1#15176857 =16933:---01L1#15176857 "
+         "r0,20=65536,21=65536,22=64,23=115,41=44 c:log-1.adml#22 c:manifest.0#20 c:manifest.1#21 c:ed#13 c:db#12 "
+         "c:s again=0,20=65536,21=65536,22=64,23=115,41=44 6:5468053 6:13912443 6:5468053 6:4745119 6:14788756 "
+         "3:8267218 3:12275886 3:15040968 0:0 0:0 0:0 0:0 0:0 0:0 0:0 0:0 0:0")
+    ;; 6
+    (cat " a256:ed#13/log-2.adml o66nbc/384:ed#13/log-2.adml#26 s:log-2.adml#26 c:log-2.adml#25 c:log-1.adml#22 "
+         "w:log-2.adml#26@67+64=9882541 =0:-d-01L2#13899999 f:log-2.adml#26 F:ed#13 =84:---01L2#7905775 "
+         "o2nbc:ed#13/log-1.adml#27 s:log-1.adml#27 f:log-1.adml#27 c:log-1.adml#27 =74:---01L2#3484885 "
+         "w:log-2.adml#26@131+8=15223765 =0:---01L2#14509042 a256:ed#13/log-1.adml o66nbc/384:ed#13/log-1.adml#28 "
+         "s:log-1.adml#28 c:log-2.adml#26 w:log-1.adml#28@100+8=15223765 =0:---01L1#1936492 "
+         "o2nbc:ed#13/log-2.adml#29 s:log-2.adml#29 f:log-2.adml#29 c:log-2.adml#29 =84:---01L1#1936492 "
+         "r0,20=65536,21=65536,22=64,23=108,24=139,41=44 c:log-1.adml#28 c:manifest.0#20 c:manifest.1#21 c:ed#13 "
+         "c:db#12 c:s again=0,20=65536,21=65536,22=64,23=108,24=139,41=44 17:8377069 17:9697443 17:1318545 "
+         "17:11022382 17:14058874 3:520771 3:12275710 3:3759124 1:14828988 0:0 0:0 0:0 0:0 0:0 0:0 0:0 5:488651")
+    ;; 7
+    (cat " a256:ed#11/log-2.adml o66nbc/384:ed#11/log-2.adml#21 s:log-2.adml#21 c:log-1.adml#20 "
+         "w:log-2.adml#21@0+64=9882541 =0:-d-01L2#12886608 =84:-d-01L2#3982573 o2nbc:ed#11/log-1.adml#22 "
+         "s:log-1.adml#22 c:log-1.adml#22 =74:-d-01L2#7597559 o2nbc:ed#11/log-9.adml =-3:-d-01L2#7597559 "
+         "r0,20=65536,21=65536,22=64,23=100,24=64,41=44 c:log-2.adml#21 c:manifest.0#18 c:manifest.1#19 c:ed#11 "
+         "c:db#10 c:s again=0,20=65536,21=65536,22=64,23=100,24=64,41=44 7:10798634 7:131218 7:4711439 7:3117498 "
+         "7:16031588 1:14701312 1:1290824 0:0 0:0 0:0 0:0 0:0 0:0 0:0 0:0 0:0 2:12611559")))
+
+;; Traces of scenarios 8 to 19.
+(def- recorded-b () -> (list str)
+  (list
+    ;; 8
+    (cat " a256:ed#13/log-17.adml o66nbc/384:ed#13/log-17.adml#40 s:log-17.adml#40 c:log-17.adml#40 "
+         "=-11:-d-01L16#11944797 o2nbc:ed#13/log-17.adml#41 s:log-17.adml#41 f:log-17.adml#41 c:log-17.adml#41 "
+         "F:ed#13 =0:---01L16#11944797 o2nbc:ed#13/log-1.adml#42 s:log-1.adml#42 f:log-1.adml#42 c:log-1.adml#42 "
+         "=18:---01L16#16759249 a256:ed#13/log-17.adml o66nbc/384:ed#13/log-17.adml#43 s:log-17.adml#43 "
+         "c:log-16.adml#39 w:log-17.adml#43@0+8=15223765 =0:---01L17#1454475 o2nbc:ed#13/log-1.adml#44 "
+         "s:log-1.adml#44 f:log-1.adml#44 c:log-1.adml#44 =0:---01L17#1454475 "
+         "r0,20=65536,21=65536,22=64,23=44,24=8,25=8,26=8,27=8,28=8,29=8,30=8,31=8,32=8,33=8,34=8,35=8,36=8,37=8,38=8,39=8,41=44 "
+         "c:log-17.adml#43 c:manifest.0#20 c:manifest.1#21 c:ed#13 c:db#12 c:s "
+         "again=0,20=65536,21=65536,22=64,23=44,24=8,25=8,26=8,27=8,28=8,29=8,30=8,31=8,32=8,33=8,34=8,35=8,36=8,37=8,38=8,39=8,41=44 "
+         "17:9937093 17:7655902 17:7297225 17:9737237 17:5053977 1:15449613 1:3222816 3:3856378 1:12235425 0:0 "
+         "0:0 0:0 0:0 0:0 0:0 0:0 5:16721612")
+    ;; 9
+    (cat " w:manifest.0#20@0+65536=1910659 s:manifest.0#20 f:manifest.0#20 =0:---01L1#6504861 "
+         "w:manifest.1#21@0+65536=1910659 s:manifest.1#21 f:manifest.1#21 =0:---01L1#6504861 =-1:---01L1#6504861 "
+         "=-1:---01L1#6504861 =-1:---01L1#6504861 r0,20=65536,21=65536,22=64,23=36,41=44 c:log-1.adml#22 "
+         "c:manifest.0#20 c:manifest.1#21 c:ed#13 c:db#12 c:s again=-600,20=65536,21=65536,22=64,23=36,41=44 "
+         "6:7218316 6:11899219 6:7218316 6:4493768 6:14969818 2:2060163 2:9280974 2:4527342 0:0 0:0 0:0 0:0 0:0 "
+         "0:0 0:0 0:0 0:0")
+    ;; 10
+    (cat " o194nbc/384:ed#26/manifest.1#33 s:manifest.1#33 w:manifest.1#33@0+65536=1910659 s:manifest.1#33 "
+         "f:manifest.1#33 F:ed#26 =0:---01L1#4363704 w:manifest.1#33@0+65536=1910659 s:manifest.1#33 "
+         "f:manifest.1#33 =0:---01L1#4363704 r0,20=65536,21=65536,22=64,23=36,41=44 c:log-1.adml#30 "
+         "c:manifest.0#27 c:manifest.1#33 c:ed#26 c:db#25 c:s again=0,20=65536,21=65536,22=64,23=36,41=44 "
+         "9:14745595 9:12398603 9:14745595 9:9097142 9:13406861 2:12817494 2:713789 2:1017405 1:11338464 0:0 0:0 "
+         "0:0 0:0 0:0 0:0 0:0 0:0")
+    ;; 11
+    (cat " w:manifest.0#20@0+65536=1910659 s:manifest.0#20 t:manifest.0#20=65536 f:manifest.0#20 "
+         "=0:---01L1#6504861 w:manifest.0#20@0+65536=1910659 s:manifest.0#20 f:manifest.0#20 =0:---01L1#6504861 "
+         "r0,20=65536,21=65536,22=64,23=36,41=44 c:log-1.adml#22 c:manifest.0#20 c:manifest.1#21 c:ed#13 c:db#12 "
+         "c:s again=-600,20=65536,21=65536,22=64,23=36,41=44 7:15653039 7:9789506 7:15653039 7:14058344 7:6198812 "
+         "2:12643601 2:9029810 2:261194 0:0 0:0 0:0 0:0 0:0 0:0 0:0 0:0 0:0")
+    ;; 12
+    (cat " o194nbc/384:ed#26/manifest.1 =-6:---0-L1#13488574 o0nbc:ed#26/manifest.1#33 s:manifest.1#33 "
+         "f:manifest.1#33 =0:---0-L1#6319135 r0,20=65536,21=5,22=64,23=36,41=44 c:manifest.1#33 c:log-1.adml#30 "
+         "c:manifest.0#27 c:ed#26 c:db#25 c:s again=0,20=65536,21=5,22=64,23=36,41=44 4:3565092 4:15448444 "
+         "4:15047725 4:2434673 4:2434673 0:0 0:0 1:3032424 0:0 0:0 0:0 0:0 0:0 0:0 0:0 0:0 0:0")
+    ;; 13
+    (cat " o0nbc:ed#13/seg-1-0.adms =-3:---01L1#6504861 o0nbc:ed#13/seg-1-0.adms =-3:---01L1#6504861 "
+         "o2nbc:ed#13/seg-1-0.adms =-3:---01L1#6504861 a256:ed#13/seg-1-0.adms =0:---01L1#6504861 "
+         "a256:ed#13/seg-6-0.adms o66nbc/384:ed#13/seg-6-0.adms =-7:---01L1#6504861 a256:ed#13/seg-6-0.adms "
+         "=-6:---01L1#6504861 o0nbc:ed#13/seg-6-0.adms#25 s:seg-6-0.adms#25 c:seg-6-0.adms#25 =-6:---01L1#6504861 "
+         "=0:---01L1#6504861 r0,5=dir,20=65536,21=65536,22=64,23=36,41=44 c:log-1.adml#22 c:manifest.0#20 "
+         "c:manifest.1#21 c:ed#13 c:db#12 c:s again=0,5=dir,20=65536,21=65536,22=64,23=36,41=44 9:9244103 "
+         "9:14873371 9:10050503 9:9244103 9:9244103 0:0 0:0 0:0 0:0 2:13801106 2:9289714 0:0 0:0 0:0 0:0 0:0 "
+         "1:14319552")
+    ;; 14
+    (cat " c:seg-1-0.adms#25 a256:ed#13/seg-1-0.adms u0:ed#13/seg-1-0.adms =0:-d-01L2#13347895 "
+         "a256:ed#13/log-1.adml u0:ed#13/log-1.adml =0:-d-01L2#4395619 =-1:-d-01L2#4395619 =-1:-d-01L2#4395619 "
+         "o2nbc:ed#13/log-1.adml =-3:-d-01L2#4395619 o0nbc:ed#13/seg-1-0.adms =-3:-d-01L2#4395619 "
+         "r0,20=65536,21=65536,22=64,24=8,41=44 c:log-2.adml#26 c:manifest.0#20 c:manifest.1#21 c:ed#13 c:db#12 "
+         "c:s again=0,20=65536,21=65536,22=64,24=8,41=44 6:1466420 6:12815191 6:6128642 6:1466420 6:1466420 0:0 "
+         "0:0 0:0 0:0 2:16208990 2:10599267 2:10806996 0:0 0:0 0:0 0:0 1:5869492")
+    ;; 15
+    (cat " =-13:pd-01L1#14293839 =-13:pd-01L1#14293839 =16795:pd-01L1#6981130 =-13:pd-01L1#6981130 "
+         "=-13:pd-01L1#6981130 =-13:pd-01L1#6981130 =-13:pd-01L1#6981130 c:seg-1-0.adms#25 =0:pd-01L1#15937472 "
+         "r0,0=67,20=65536,21=65536,22=64,23=36,41=44 c:log-1.adml#22 c:manifest.0#20 c:manifest.1#21 c:ed#13 "
+         "c:db#12 c:s again=0,0=67,20=65536,21=65536,22=64,23=36,41=44 0:0 0:0 0:0 0:0 0:0 0:0 0:0 0:0 0:0 0:0 "
+         "0:0 0:0 0:0 0:0 0:0 0:0 1:4267156")
+    ;; 16
+    (cat " =-9:-d-01L1#14293839 f:seg-1-0.adms#25 F:ed#13 =0:---01L1#3483459 =16795:---01L1#12947963 "
+         "=-9:---01L1#12947963 =-9:---01L1#12947963 f:log-1.adml#22 =0:---01L1#12947963 =-9:---01L1#12947963 "
+         "r0,0=67,20=65536,21=65536,22=64,23=36,41=44 c:seg-1-0.adms#25 c:log-1.adml#22 c:manifest.0#20 "
+         "c:manifest.1#21 c:ed#13 c:db#12 c:s again=0,0=67,20=65536,21=65536,22=64,23=36,41=44 3:12669436 "
+         "3:12669436 3:12669436 3:10831378 3:10831378 0:0 0:0 2:2629915 1:13063023 0:0 0:0 0:0 0:0 0:0 0:0 "
+         "1:13816587 0:0")
+    ;; 17
+    (cat " c:log-1.adml#22 c:manifest.0#20 c:manifest.1#21 c:ed#13 c:db#12 c:s o0dnc:s/db#25 o0dnc:db#25/ed#26 "
+         "s:ed#26 o2nbc:ed#26/manifest.0#27 s:manifest.0#27 o2nbc:ed#26/manifest.1#28 s:manifest.1#28 "
+         "o0nbc:ed#26/.created#29 c:.created#29 o0nbc:ed#26/.stable#30 c:.stable#30 c:manifest.0#27 "
+         "c:manifest.1#28 o0nbc:ed#26/manifest.0#31 s:manifest.0#31 c:manifest.0#31 o0nbc:ed#26/manifest.1#32 "
+         "s:manifest.1#32 c:manifest.1#32 a256:ed#26/log-1.adml o0nbc:ed#26/log-1.adml#33 s:log-1.adml#33 "
+         "c:log-1.adml#33 o2nbc:ed#26/manifest.0#34 s:manifest.0#34 o2nbc:ed#26/manifest.1#35 s:manifest.1#35 "
+         "o2nbc:ed#26/log-1.adml#36 s:log-1.adml#36 o0nbc:ed#26/.created#37 s:.created#37 f:.created#37 "
+         "c:.created#37 o0nbc:ed#26/.stable#38 s:.stable#38 f:.stable#38 c:.stable#38 F:ed#26 F:db#25 F:s "
+         "=0:---01L1#2859427 w:log-1.adml#36@100+8=15223765 =0:---01L1#9792175 f:log-1.adml#36 "
+         "=18:---01L1#8466307 r0,20=65536,21=65536,22=64,23=108,41=44 c:log-1.adml#36 c:manifest.0#34 "
+         "c:manifest.1#35 c:ed#26 c:db#25 c:s again=0,20=65536,21=65536,22=64,23=108,41=44 33:9220130 33:12164382 "
+         "33:1032661 33:9089190 33:10715213 1:8462326 1:13426629 3:11476247 3:3205922 1:11849704 1:11849704 0:0 "
+         "6:8578864 3:2706484 0:0 0:0 15:15623858")
+    ;; 18
+    (cat " c:log-1.adml#22 c:manifest.0#20 c:manifest.1#21 c:ed#13 c:db#12 c:s o0dnc:s/db#25 o0dnc:db#25/ed#26 "
+         "s:ed#26 o0nbc:ed#26/manifest.0#27 s:manifest.0#27 o0nbc:ed#26/manifest.1#28 s:manifest.1#28 "
+         "o0nbc:ed#26/.created#29 c:.created#29 o0nbc:ed#26/.stable#30 c:.stable#30 c:manifest.0#27 "
+         "c:manifest.1#28 o0nbc:ed#26/manifest.0#31 s:manifest.0#31 c:manifest.0#31 o0nbc:ed#26/manifest.1#32 "
+         "s:manifest.1#32 c:manifest.1#32 a256:ed#26/log-1.adml =0:------0#1076491 o0nbc:ed#26/manifest.0#33 "
+         "s:manifest.0#33 =16281:------0#11704878 =-9:------0#11704878 r0,20=65536,21=65536,22=64,23=36,41=44 "
+         "c:manifest.0#33 c:ed#26 c:db#25 c:s again=0,20=65536,21=65536,22=64,23=36,41=44 16:15578069 16:9905838 "
+         "16:10214933 16:15578069 16:15578069 0:0 0:0 0:0 0:0 1:12228635 1:12228635 0:0 5:4799768 2:16212111 0:0 "
+         "0:0 12:15317253")
+    ;; 19
+    (cat " c:log-1.adml#22 c:manifest.0#20 c:manifest.1#21 c:ed#13 c:db#12 c:s o0dnc:s/db#25 o0dnc:db#25/ed#26 "
+         "s:ed#26 o2nbc:ed#26/manifest.0#27 s:manifest.0#27 o2nbc:ed#26/manifest.1#28 s:manifest.1#28 "
+         "o0nbc:ed#26/.created#29 c:.created#29 o0nbc:ed#26/.stable#30 c:.stable#30 c:manifest.0#27 "
+         "c:manifest.1#28 o0nbc:ed#26/manifest.0#31 s:manifest.0#31 c:manifest.0#31 o0nbc:ed#26/manifest.1#32 "
+         "s:manifest.1#32 c:manifest.1#32 a256:ed#26/log-1.adml o2nbc:ed#26/manifest.0#33 s:manifest.0#33 "
+         "o2nbc:ed#26/manifest.1#34 s:manifest.1#34 o2nbc:ed#26/log-1.adml#35 s:log-1.adml#35 "
+         "o0nbc:ed#26/.created#36 s:.created#36 f:.created#36 c:.created#36 o0nbc:ed#26/.stable#37 s:.stable#37 "
+         "f:.stable#37 c:.stable#37 F:ed#26 F:db#25 F:s =0:---01L1#913489 w:log-1.adml#35@36+8=15223765 "
+         "=0:---01L1#6828093 r0,20=65536,21=65536,22=64,23=44,41=44 c:log-1.adml#35 c:manifest.0#33 "
+         "c:manifest.1#34 c:ed#26 c:db#25 c:s again=0,20=65536,21=65536,22=64,23=44,41=44 30:12977954 30:10248862 "
+         "30:6278841 30:4470218 30:6367546 1:865680 1:12544236 2:11993433 3:8814862 1:4642357 1:4642357 0:0 "
+         "5:7421200 3:13883525 0:0 0:0 14:5236219")))
+
+;; Traces of scenarios 20 to 32. In 31 the retired C flushed segment 1 again and noted it as flushed.
+(def- recorded-c () -> (list str)
+  (list
+    ;; 20
+    (cat " c:log-1.adml#22 c:manifest.0#20 c:manifest.1#21 c:ed#13 c:db#12 c:s o0dnc:s/db#25 o0dnc:db#25/ed#26 "
+         "s:ed#26 o2nbc:ed#26/manifest.0#27 s:manifest.0#27 o2nbc:ed#26/manifest.1#28 s:manifest.1#28 "
+         "o0nbc:ed#26/.created#29 c:.created#29 o0nbc:ed#26/.stable#30 c:.stable#30 c:manifest.0#27 "
+         "c:manifest.1#28 o0nbc:ed#26/manifest.0#31 s:manifest.0#31 c:manifest.0#31 o0nbc:ed#26/manifest.1#32 "
+         "s:manifest.1#32 c:manifest.1#32 a256:ed#26/log-1.adml o2nbc:ed#26/manifest.0#33 s:manifest.0#33 "
+         "o2nbc:ed#26/manifest.1#34 s:manifest.1#34 c:manifest.1#34 c:manifest.0#33 c:ed#26 c:db#25 c:s "
+         "=-600:------0#1076491 r0,20=65536,21=65536,22=64,23=36,41=44 "
+         "again=-600,20=65536,21=65536,22=64,23=36,41=44 18:15948544 18:15948544 18:16008412 18:15948544 "
+         "18:15948544 0:0 0:0 0:0 0:0 1:7429832 1:7429832 0:0 5:11498262 2:4670680 0:0 0:0 17:4812893")
+    ;; 21
+    (cat " c:log-1.adml~#20 c:manifest.0#18 c:manifest.1~#19 c:ed#11 c:db#10 c:s o0dnc:s/db#21 o0dnc:db#21/ed#22 "
+         "s:ed#22 o2nbc:ed#22/manifest.0#23 s:manifest.0#23 o0nbc:ed#22/.created#24 c:.created#24 "
+         "o0nbc:ed#22/.stable#25 c:.stable#25 =0:---0--0#15439699 o194nbc/384:ed#22/manifest.1#26 s:manifest.1#26 "
+         "w:manifest.1#26@0+65536=1910659 s:manifest.1#26 =0:-d-01-0#13784312 a256:ed#22/log-1.adml "
+         "o66nbc/384:ed#22/log-1.adml#27 s:log-1.adml#27 w:log-1.adml#27@0+8=15223765 =0:-d-01L1#9096177 "
+         "a256:ed#22/log-2.adml o66nbc/384:ed#22/log-2.adml#28 s:log-2.adml#28 c:log-1.adml#27 "
+         "w:log-2.adml#28@0+8=15223765 =0:-d-01L2#14643683 r0,20=65536,21=65536,22=64,23=8,24=8,41=44 "
+         "c:log-2.adml#28 c:manifest.0#23 c:manifest.1#26 c:ed#22 c:db#21 c:s "
+         "again=0,20=65536,21=65536,22=64,23=8,24=8,41=44 19:15526667 19:5445504 19:9080101 19:12512396 "
+         "19:5189618 3:15662638 3:14046288 0:0 0:0 1:8571818 1:8571818 0:0 5:7223258 3:16319574 0:0 0:0 9:9353028")
+    ;; 22
+    (cat " c:log-1.adml#22 c:manifest.0~#20 c:manifest.1~#21 c:ed#13 c:db#12 c:s o0dnc:s/db#25 o0dnc:db#25/ed#26 "
+         "s:ed#26 o2nbc:ed#26/manifest.1 o0nbc:ed#26/.created#27 c:.created#27 o0nbc:ed#26/.stable#28 "
+         "c:.stable#28 o0nbc:ed#26/manifest.0 o0nbc:ed#26/manifest.1#29 s:manifest.1#29 c:manifest.1#29 "
+         "a256:ed#26/log-1.adml c:ed#26 c:db#25 c:s =-700:------0#1076491 r0,21=dir,22=64,23=36,41=44 "
+         "again=-700,21=dir,22=64,23=36,41=44 10:15448247 10:15448247 10:15657272 10:15448247 10:15448247 0:0 0:0 "
+         "0:0 0:0 1:10788002 1:10788002 0:0 5:402532 2:5313090 0:0 0:0 12:470485")
+    ;; 23
+    (cat " s:log-1.adml#22 w:log-1.adml#22@36+8=15223765 =0:---01L1#12419465 f:log-1.adml#22 =18:---01L1#11049834 "
+         "=0:---01L1#8949529 s:log-1.adml#22 f:log-1.adml#22 =0:---01L1#1742415 "
+         "r0,20=65536,21=65536,22=64,23=44,41=44 c:log-1.adml#22 c:manifest.0#20 c:manifest.1#21 c:ed#13 c:db#12 "
+         "c:s again=0,20=65536,21=65536,22=64,23=44,41=44 5:3123764 5:16168490 5:3123764 5:9386385 5:1038474 "
+         "1:10398661 1:9694493 2:11968560 0:0 0:0 0:0 0:0 0:0 0:0 0:0 0:0 0:0")
+    ;; 24
+    (cat " c:log-1.adml#22 =0:---01-2#2329829 a256:ed#13/log-2.adml o66nbc/384:ed#13/log-2.adml#25 "
+         "s:log-2.adml#25 w:log-2.adml#25@0+8=15223765 =0:-d-01L2#3261934 =0:-d-01L2#3261934 c:log-2.adml#25 "
+         "=0:-d-01-1#13130069 o2nbc:ed#13/log-1.adml#26 s:log-1.adml#26 f:log-1.adml#26 c:log-1.adml#26 F:ed#13 "
+         "=18:---01-1#6396549 a256:ed#13/log-1.adml o66nbc/384:ed#13/log-1.adml#27 s:log-1.adml#27 "
+         "w:log-1.adml#27@44+8=15223765 =0:---01L1#5620130 r0,20=65536,21=65536,22=64,23=52,24=8,41=44 "
+         "c:log-1.adml#27 c:manifest.0#20 c:manifest.1#21 c:ed#13 c:db#12 c:s "
+         "again=0,20=65536,21=65536,22=64,23=52,24=8,41=44 12:10014790 12:8072855 12:2004379 12:6371918 "
+         "12:5114751 2:6529215 2:14882784 1:15426813 1:3399665 0:0 0:0 0:0 0:0 0:0 0:0 0:0 3:6966591")
+    ;; 25
+    (cat " f:log-1.adml#22 F:ed#13 =0:---01L1#14293839 f:seg-1-0.adms#25 =0:---01L1#3483459 "
+         "a256:ed#13/seg-2-0.adms o66nbc/384:ed#13/seg-2-0.adms#26 s:seg-2-0.adms#26 "
+         "w:seg-2-0.adms#26@3+64=9882541 =0:-d-01L1#9529032 w:manifest.0#20@0+65536=1910659 s:manifest.0#20 "
+         "f:manifest.0#20 F:ed#13 =0:---01L1#9529032 f:seg-2-0.adms#26 =0:---01L1#15495865 "
+         "r0,0=67,1=67,20=65536,21=65536,22=64,23=36,41=44 c:seg-1-0.adms#25 c:seg-2-0.adms#26 c:log-1.adml#22 "
+         "c:manifest.0#20 c:manifest.1#21 c:ed#13 c:db#12 c:s "
+         "again=-600,0=67,1=67,20=65536,21=65536,22=64,23=36,41=44 12:9779249 12:6533937 12:15688742 12:11457824 "
+         "12:9239456 2:13391994 2:11835141 4:11305307 2:13384815 0:0 0:0 0:0 0:0 0:0 0:0 1:11235820 0:0")
+    ;; 26
+    (cat " f:seg-1-0.adms#25 c:seg-1-0.adms#25 a256:ed#13/seg-17-0.adms o66nbc/384:ed#13/seg-17-0.adms#41 "
+         "s:seg-17-0.adms#41 w:seg-17-0.adms#41@3+64=9882541 =0:-d-01L1#11700961 =0:-d-01L1#9383846 "
+         "f:seg-2-0.adms#26 c:seg-2-0.adms#26 o0nbc:ed#13/seg-1-0.adms#42 s:seg-1-0.adms#42 f:seg-1-0.adms#42 "
+         "F:ed#13 =0:---01L1#3319513 f:seg-3-0.adms#27 c:seg-3-0.adms#27 a256:ed#13/seg-18-0.adms "
+         "o66nbc/384:ed#13/seg-18-0.adms#43 s:seg-18-0.adms#43 w:seg-18-0.adms#43@3+64=9882541 "
+         "=0:-d-01L1#15052142 a256:ed#13/seg-3-0.adms u0:ed#13/seg-3-0.adms =0:-d-01L1#11926683 f:seg-4-0.adms#28 "
+         "c:seg-4-0.adms#28 a256:ed#13/seg-3-0.adms o66nbc/384:ed#13/seg-3-0.adms#44 s:seg-3-0.adms#44 "
+         "w:seg-3-0.adms#44@3+64=9882541 =0:-d-01L1#10988354 f:seg-3-0.adms#44 F:ed#13 =0:---01L1#9877725 "
+         "r0,0=67,1=67,2=67,3=67,4=67,5=67,6=67,7=67,8=67,9=67,10=67,11=67,12=67,13=67,14=67,15=67,16=67,17=67,20=65536,21=65536,22=64,23=36,41=44 "
+         "c:seg-17-0.adms#41 c:seg-1-0.adms#42 c:seg-18-0.adms#43 c:seg-3-0.adms#44 c:seg-5-0.adms#29 "
+         "c:seg-6-0.adms#30 c:seg-7-0.adms#31 c:seg-8-0.adms#32 c:seg-9-0.adms#33 c:seg-10-0.adms#34 "
+         "c:seg-11-0.adms#35 c:seg-12-0.adms#36 c:seg-13-0.adms#37 c:seg-14-0.adms#38 c:seg-15-0.adms#39 "
+         "c:seg-16-0.adms#40 c:log-1.adml#22 c:manifest.0#20 c:manifest.1#21 c:ed#13 c:db#12 c:s "
+         "again=0,0=67,1=67,2=67,3=67,4=67,5=67,6=67,7=67,8=67,9=67,10=67,11=67,12=67,13=67,14=67,15=67,16=67,17=67,20=65536,21=65536,22=64,23=36,41=44 "
+         "24:4297376 24:2924016 24:1544691 24:8182694 24:5123207 3:3453525 3:11325506 6:303230 2:16313048 "
+         "1:6804445 1:16074653 1:13843794 0:0 0:0 0:0 2:1346308 4:16636934")
+    ;; 27
+    (cat " w:seg-1-0.adms#25@3+64=9882541 =0:---01L1#16445634 f:seg-1-0.adms#25 =0:---01L1#5635254 "
+         "w:log-1.adml#22@36+100=12947801 =0:---01L1#8966150 w:manifest.1#21@0+65536=1910659 s:manifest.1#21 "
+         "f:manifest.1#21 =0:---01L1#8966150 f:log-1.adml#22 =110:---01L1#13962992 "
+         "r0,0=67,20=65536,21=65536,22=64,23=136,41=44 c:seg-1-0.adms#25 c:log-1.adml#22 c:manifest.0#20 "
+         "c:manifest.1#21 c:ed#13 c:db#12 c:s again=0,0=67,20=65536,21=65536,22=64,23=136,41=44 7:4573597 "
+         "7:2875026 7:4573597 7:15757317 7:15502752 3:15881703 3:819088 3:12822065 0:0 0:0 0:0 0:0 0:0 0:0 0:0 "
+         "1:12547024 0:0")
+    ;; 28
+    (cat " c:log-1.adml#22 c:manifest.0#20 c:manifest.1#21 c:ed#13 c:db#12 c:s o0dnc:s/db#25 o0dnc:db#25/ed#26 "
+         "s:ed#26 o2nbc:ed#26/manifest.0#27 s:manifest.0#27 o2nbc:ed#26/manifest.1#28 s:manifest.1#28 "
+         "o0nbc:ed#26/.created#29 c:.created#29 o0nbc:ed#26/.stable#30 c:.stable#30 c:manifest.0#27 "
+         "c:manifest.1#28 o0nbc:ed#26/manifest.0#31 s:manifest.0#31 c:manifest.0#31 o0nbc:ed#26/manifest.1#32 "
+         "s:manifest.1#32 c:manifest.1#32 a256:ed#26/log-1.adml a256:ed#26/.write-failed "
+         "o0nbc:ed#26/.write-failed#33 c:.write-failed#33 =-9:------0#1076491 o0nbc:ed#26/manifest.0#34 "
+         "s:manifest.0#34 =16281:------0#1080347 =-9:------0#1080347 =-9:------0#1080347 "
+         "r0,20=65536,21=65536,22=64,23=36,40=7,41=44 c:manifest.0#34 c:ed#26 c:db#25 c:s "
+         "again=-9,20=65536,21=65536,22=64,23=36,40=7,41=44 18:16708472 18:7980 18:6192721 18:16708472 "
+         "18:16708472 0:0 0:0 0:0 0:0 1:8506929 1:8506929 0:0 6:9671467 2:9635484 0:0 0:0 13:6072121")
+    ;; 29
+    (cat " =0:-d-01L1#9383846 =0:-d-01L1#9383846 f:seg-2-0.adms#26 c:seg-2-0.adms#26 o0nbc:ed#13/seg-1-0.adms#42 "
+         "s:seg-1-0.adms#42 f:seg-1-0.adms#42 F:ed#13 =0:---01L1#3319513 "
+         "r0,0=67,1=67,2=67,3=67,4=67,5=67,6=67,7=67,8=67,9=67,10=67,11=67,12=67,13=67,14=67,15=67,16=67,20=65536,21=65536,22=64,23=36,41=44 "
+         "c:seg-17-0.adms#41 c:seg-1-0.adms#42 c:seg-3-0.adms#27 c:seg-4-0.adms#28 c:seg-5-0.adms#29 "
+         "c:seg-6-0.adms#30 c:seg-7-0.adms#31 c:seg-8-0.adms#32 c:seg-9-0.adms#33 c:seg-10-0.adms#34 "
+         "c:seg-11-0.adms#35 c:seg-12-0.adms#36 c:seg-13-0.adms#37 c:seg-14-0.adms#38 c:seg-15-0.adms#39 "
+         "c:seg-16-0.adms#40 c:log-1.adml#22 c:manifest.0#20 c:manifest.1#21 c:ed#13 c:db#12 c:s "
+         "again=0,0=67,1=67,2=67,3=67,4=67,5=67,6=67,7=67,8=67,9=67,10=67,11=67,12=67,13=67,14=67,15=67,16=67,20=65536,21=65536,22=64,23=36,41=44 "
+         "5:6536825 5:7900616 5:3135994 5:12105021 5:12105021 0:0 0:0 2:1632352 1:10931221 0:0 0:0 0:0 0:0 0:0 "
+         "0:0 1:10133427 1:15232202")
+    ;; 30
+    (cat " a256:ed#13/log-17.adml o66nbc/384:ed#13/log-17.adml#40 s:log-17.adml#40 c:log-17.adml#40 "
+         "=-11:-d-01L16#11997129 w:log-16.adml#39@8+8=15223765 =0:-d-01L16#13822078 "
+         "r0,20=65536,21=65536,22=64,23=44,24=8,25=8,26=8,27=8,28=8,29=8,30=8,31=8,32=8,33=8,34=8,35=8,36=8,37=8,38=16,39=0,41=44 "
+         "c:log-16.adml#39 c:manifest.0#20 c:manifest.1#21 c:ed#13 c:db#12 c:s "
+         "again=0,20=65536,21=65536,22=64,23=44,24=8,25=8,26=8,27=8,28=8,29=8,30=8,31=8,32=8,33=8,34=8,35=8,36=8,37=8,38=16,39=0,41=44 "
+         "4:15620041 4:12653724 4:4071087 4:16058945 4:2567227 1:5597189 1:18818 0:0 0:0 0:0 0:0 0:0 0:0 0:0 0:0 "
+         "0:0 1:14308109")
+    ;; 31
+    (cat " =0:-d-01L1#9783164 f:seg-1-0.adms#25! o0nbc:ed#13/.write-failed a256:ed#13/.write-failed "
+         "o193nc/384:ed#13/.write-failed#41 w:.write-failed#41@0+43=9017135 f:.write-failed#41 c:.write-failed#41 "
+         "F:ed#13 =-7:pdq01L1#15749903 =16795:pdq01L1#2909212 =16795:pdq01L1#717212 =16795:pdq01L1#11686038 "
+         "=16795:pdq01L1#9816635 =16795:pdq01L1#2104434 =16795:pdq01L1#11559925 =16795:pdq01L1#7305471 "
+         "=16795:pdq01L1#6221981 =16795:pdq01L1#8312976 =16795:pdq01L1#10059991 =16795:pdq01L1#15355898 "
+         "=16795:pdq01L1#9318195 =16795:pdq01L1#2358471 =16795:pdq01L1#3213075 =16795:pdq01L1#11979147 "
+         "c:seg-1-0.adms#25 o0nbc:ed#13/genesis.adms#42 s:genesis.adms#42 =16764:pdq01L1#14973286 "
+         "c:seg-2-0.adms#26 o0nbc:ed#13/seg-1-0.adms#43 s:seg-1-0.adms#43 =16795:pdq01L1#8920648 "
+         "=-13:pdq01L1#8920648 =-13:pdq01L1#8920648 "
+         "r0,0=67,1=67,2=67,3=67,4=67,5=67,6=67,7=67,8=67,9=67,10=67,11=67,12=67,13=67,14=67,15=67,20=65536,21=65536,22=64,23=36,40=43,41=44 "
+         "c:genesis.adms#42 c:seg-1-0.adms#43 c:seg-3-0.adms#27 c:seg-4-0.adms#28 c:seg-5-0.adms#29 "
+         "c:seg-6-0.adms#30 c:seg-7-0.adms#31 c:seg-8-0.adms#32 c:seg-9-0.adms#33 c:seg-10-0.adms#34 "
+         "c:seg-11-0.adms#35 c:seg-12-0.adms#36 c:seg-13-0.adms#37 c:seg-14-0.adms#38 c:seg-15-0.adms#39 "
+         "c:seg-16-0.adms#40 c:log-1.adml#22 c:manifest.0#20 c:manifest.1#21 c:ed#13 c:db#12 c:s "
+         "again=-9,0=67,1=67,2=67,3=67,4=67,5=67,6=67,7=67,8=67,9=67,10=67,11=67,12=67,13=67,14=67,15=67,20=65536,21=65536,22=64,23=36,40=43,41=44 "
+         "11:10806301 11:12258572 11:15699022 11:8243767 11:6493935 0:0 0:0 1:11269073 0:0 1:15820286 1:15820286 "
+         "0:0 1:6431112 0:0 0:0 1:11269073 3:984695")
+    ;; 32
+    (cat " c:log-1.adml#22 c:manifest.0#20 c:manifest.1#21 c:ed#13 c:db#12 c:s o0dnc:s/db#25 o0dnc:db#25/ed#26 "
+         "s:ed#26 o0nbc:ed#26/.created#27 c:.created#27 o0nbc:ed#26/manifest.0#28 s:manifest.0#28 c:manifest.0#28 "
+         "o0nbc:ed#26/manifest.1#29 s:manifest.1#29 c:manifest.1#29 a256:ed#26/log-1.adml "
+         "o2nbc:ed#26/manifest.0#30 s:manifest.0#30 o2nbc:ed#26/manifest.1#31 s:manifest.1#31 "
+         "o2nbc:ed#26/log-1.adml#32 s:log-1.adml#32 o0nbc:ed#26/.created#33 s:.created#33 f:.created#33 "
+         "c:.created#33 F:ed#26 F:db#25 F:s a256:ed#26/.stable o194nc/384:ed#26/.stable#34 "
+         "w:.stable#34@0+44=1265638 f:.stable#34 c:.stable#34 F:ed#26 =0:---01L1#7947001 a256:ed#26/seg-1-0.adms "
+         "o66nbc/384:ed#26/seg-1-0.adms#35 s:seg-1-0.adms#35 w:seg-1-0.adms#35@3+64=9882541 =0:-d-01L1#6483303 "
+         "f:seg-1-0.adms#35 F:ed#26 =0:---01L1#12450136 r0,0=67,20=65536,21=65536,22=64,23=36,41=44 "
+         "c:seg-1-0.adms#35 c:log-1.adml#32 c:manifest.0#30 c:manifest.1#31 c:ed#26 c:db#25 c:s "
+         "again=0,0=67,20=65536,21=65536,22=64,23=36,41=44 32:6861271 32:3517590 32:13769473 32:14781435 "
+         "32:16319439 2:6399108 2:12375874 3:11765628 5:11820958 2:8827849 2:1682687 0:0 5:623377 3:8147131 "
+         "1:4998863 1:4875138 11:6499041")))
+
+;; The whole recorded table.
+(def- recorded () -> (list str) (append (recorded-a) (append (recorded-b) (recorded-c))))
+
+;; Report the first word in which a trace differs from its record.
+(def- differ ((i i64) (n i64) (got (list str)) (want (list str))) -> bool !io
+  (if (and (not (null got)) (not (null want)) (equal (car got) (car want)))
+    (differ i (fx+ n 1) (cdr got) (cdr want))
+    (progn (print (cat "[MISMATCH] posix_leaf_s io store case " (str i) " word " (str n) " got "
+                       (if (null got) "nothing" (car got)) " want " (if (null want) "nothing" (car want))))
+           nil)))
+
+;; The first n of xs.
+(def- take-words ((xs (list str)) (n i64)) -> (list str)
+  (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (take-words (cdr xs) (fx- n 1)))))
+
+;; Compare the undisturbed trace of every scenario from s on with its record, which ends in one word per disturbance.
+;; This finds most faults at once, before any disturbed run.
+(def- calm-sweep ((base str) (st int) (h int) (buf int) (s i64)) -> bool (!io !fs-ro !ffi !try)
+  (if (fx= s (scenario-count))
+    t
+    (let* ((got (or (run-one base st h buf s 0 0) "")) (all (words (nth s (recorded)) 0))
+           (want (take-words all (fx- (len all) (fx- (disturbances) 1)))))
+      (if (equal got (string-join want " "))
+        (calm-sweep base st h buf (fx+ s 1))
+        (differ s 0 (words got 0) want)))))
+
+;; Compare every scenario with its record, or print the table when record is set.
+(def- live-sweep ((base str) (st int) (h int) (buf int) (s i64) (record bool)) -> bool (!io !fs-ro !ffi !try)
+  (if (fx= s (scenario-count))
+    t
+    (let ((got (outcome base st h buf s 0 "")))
+      (cond
+        (record (print got) (live-sweep base st h buf (fx+ s 1) record))
+        ((equal got (nth s (recorded))) (live-sweep base st h buf (fx+ s 1) record))
+        (t (differ s 0 (words got 0) (words (nth s (recorded)) 0)))))))
+
+;; ---------------------------------------------------------------------------
+;; Calls that the adapter never makes fail closed and leave the handle alone.
+;; ---------------------------------------------------------------------------
+
+;; One step with every byte of the handle set to 85 and control words kind, phase and slot; a negative length passes a
+;; null block. Returns the status, or 99 when the handle changed. Blocks have their exact size, so Valgrind sees a stray
+;; access.
+(def- closed ((kind i64) (phase i64) (slot i64) (hn i64) (nn i64) (wn i64) (rc i64)) -> i64 !ffi
+  (let* ((h (tf/xalloc 4736)) (w (tf/xalloc 56)) (name (tf/xalloc 64)) (ref (tf/xalloc 4736)))
+    (tf/mem-set h 85 4736) (tf/mem-set ref 85 4736)
+    (ffi-write-i64 w 0 kind) (ffi-write-i64 w 16 slot) (ffi-write-i64 w 48 phase)
+    (let* ((r (step (if (fx< hn 0) 0 h) hn (if (fx> nn 100) 0 name) (if (fx> nn 100) (fx- nn 100) nn) (if (fx< wn 0) 0 w) wn rc))
+           (ok (tf/mem-eq h ref 4736)))
+      (tf/xfree h) (tf/xfree w) (tf/xfree name) (tf/xfree ref)
+      (if ok r 99))))
+
+;; Lengths and results that no phase accepts. A name length of 100 + n passes a null name of length n.
+(def- closed-all () -> bool (!io !ffi)
+  (and (same "closed" 0 (closed 0 0 0 -1 5 56 1) -1) (same "closed" 1 (closed 0 0 0 4735 5 56 1) -1)
+       (same "closed" 2 (closed 0 0 0 4736 64 56 1) -1) (same "closed" 3 (closed 0 0 0 4736 -1 56 1) -1)
+       (same "closed" 4 (closed 0 0 0 4736 5 -1 1) -1) (same "closed" 5 (closed 0 0 0 4736 5 55 1) -1)
+       (same "closed" 6 (closed 0 0 0 4736 101 56 16) -1) (same "closed" 7 (closed 0 7 0 4736 105 56 1) -1)
+       (same "closed" 8 (closed 8 0 0 4736 105 56 0) -1) (same "closed" 9 (closed 8 0 0 4736 0 56 0) 0)
+       (same "closed" 10 (closed 1 0 -1 4736 5 56 3) -16) (same "closed" 11 (closed 4 0 -1 4736 5 56 3) -16)
+       (same "closed" 12 (closed 0 0 0 4736 5 56 17) -16) (same "closed" 13 (closed 3 0 0 4736 5 56 -1) -16)
+       (same "closed" 14 (closed 4 0 0 4736 5 56 -1) -16) (same "closed" 15 (closed 5 0 0 4736 5 56 -1) -16)))
+
+;; Every phase, known or not, with each kind and index around the valid ranges and five results. An unknown phase or
+;; kind and an index outside -1..15 are refused and leave the handle alone. A phase that needs a slot refuses -1, and
+;; one that names a pin refuses the rest. No other call may write outside poisoned, dir dirty, the manifest pins, the
+;; slots and their clock, or trap.
+(def- refuse-sweep ((h int) (ref int) (w int) (name int) (i i64)) -> bool (!io !ffi)
+  (if (fx= i 15000)
+    t
+    (let* ((phase (fx- (fxmod i 25) 1)) (kind (fx- (fxmod (fx/ i 25) 15) 1)) (j (fx/ i 375))
+           (slot (at (vec -2 -1 0 1 2 3 15 16) (fxmod j 8))) (rc (at (vec -1 0 1 3 16) (fx/ j 8))))
+      (tf/mem-set h 85 4736) (tf/mem-set w 0 56)
+      (ffi-write-i64 w 0 kind) (ffi-write-i64 w 8 7) (ffi-write-i64 w 16 slot) (ffi-write-i64 w 24 (fxmod i 256))
+      (ffi-write-i64 w 32 1) (ffi-write-i64 w 48 phase)
+      (let* ((r (step h 4736 name 5 w 56 rc))
+             (kept (lambda ((a i64) (b i64)) -> bool (tf/mem-eq (ffi-ptr-add h a) (ffi-ptr-add ref a) (fx- b a))))
+             (bad (or (fx< phase 0) (fx= phase 1) (fx= phase 2) (fx> phase 21) (fx< kind 0) (fx> kind 12)
+                      (fx< slot -1) (fx> slot 15)
+                      (and (fx>= phase 3) (or (fx<= phase 6) (and (fx= phase 7) (fx<= kind 4))) (fx< slot 0))
+                      (and (fx= phase 7) (or (fx= kind 8) (fx= kind 9)))
+                      (and (fx= phase 18) (or (fx< slot 0) (fx> slot 1))))))
+        (and (or (not bad) (same "refused" i r (if (and (fx= phase 7) (fx< rc 0) (fx>= kind 0) (fx<= kind 12)
+                                                     (fx>= slot -1) (fx<= slot 15)) rc -1)))
+             (same "refused stray byte" i
+                   (if (if bad (kept 0 4736) (and (kept 0 417) (kept 419 432) (kept 440 480) (kept 1896 4736))) 0 1) 0)
+             (refuse-sweep h ref w name (fx+ i 1)))))))
+
+;; Run refuse-sweep on blocks of exact size.
+(def- refuse-all () -> bool (!io !ffi)
+  (let* ((h (tf/xalloc 4736)) (ref (tf/xalloc 4736)) (w (tf/xalloc 56)) (name (tf/xalloc 5))
+         (ok (progn (tf/mem-set ref 85 4736) (tf/mem-set name 97 5) (refuse-sweep h ref w name 0))))
+    (tf/xfree h) (tf/xfree ref) (tf/xfree w) (tf/xfree name)
+    ok))
+
+;; Drive the pins of an open with fake descriptors. Bit i of have marks a pin that the open kept, of saw a name in the
+;; scan, of ok an open that succeeds. Returns the requests as decimal digits, 1 + i for an open of pin i and 4 + i for
+;; a close, then the status and the three pins.
+(def- pin-walk ((kind i64) (have i64) (saw i64) (ok i64)) -> str !ffi
+  (let ((h (tf/xalloc 4736)) (w (tf/xalloc 56)) (name (tf/xalloc 1))
+        (fd (lambda ((i i64)) -> i64 (if (fx= (fxand (fxshr have i) 1) 1) (fx+ 70 i) -1))))
+    (ffi-write-i32 h 432 (fd 0)) (ffi-write-i32 h 436 (fd 1)) (ffi-write-i32 h 440 -1)
+    (ffi-write-i64 w 0 kind) (ffi-write-i64 w 24 (fxshl saw 13))
+    (let* ((r (pin-steps h w name ok (step h 4736 name 0 w 56 0)))
+           (out (cat r "," (str (ffi-read-i32 h 432)) "," (str (ffi-read-i32 h 436)))))
+      (tf/xfree h) (tf/xfree w) (tf/xfree name)
+      out)))
+
+;; The rest of pin-walk after the leaf asked for q. A log goes through its ledger row and becomes the active one.
+(def- pin-steps ((h int) (w int) (name int) (ok i64) (q i64)) -> str !ffi
+  (let ((i (ffi-read-i64 w 16)))
+    (cond
+      ((fx<= q 0) (cat "=" (str q)))
+      ((fx= q 7) (cat (str (fx+ 1 i)) (pin-steps h w name ok
+                       (step h 4736 name 0 w 56 (if (fx= (fxand (fxshr ok i) 1) 1) (fx+ 80 i) -1)))))
+      ((fx= q 6) (cat (str (fx+ 4 i)) (if (fx= (ffi-read-i64 w 32) (fx+ 70 i)) "" "?")
+                      (pin-steps h w name ok (step h 4736 name 0 w 56 0))))
+      (t
+       (cat
+         (cond
+           ((fx= q 14) "r")
+           ((fx= q 15) "a")
+           (t "?"))
+         (pin-steps h w name ok (step h 4736 name 0 w 56 0)))))))
+
+;; Expected pin-walk.
+(def- pin-model ((kind i64) (have i64) (saw i64) (ok i64)) -> str
+  (let* ((on (lambda ((m i64) (i i64)) -> bool (fx= (fxand (fxshr m i) 1) 1)))
+         (rw (fx= kind 12))
+         (fd (lambda ((i i64)) -> i64 (cond ((not rw) -1) ((on have i) (fx+ 70 i)) ((and (on saw i) (on ok i)) (fx+ 80 i)) (t -1))))
+         (ask (lambda ((i i64)) -> str (cond ((not rw) (if (on have i) (str (fx+ 4 i)) ""))
+                                             ((and (on saw i) (not (on have i))) (str (fx+ 1 i))) (t ""))))
+         (none (and rw (fx< (fd 0) 0) (fx< (fd 1) 0)))
+         (log (cond ((or (not rw) none (not (on saw 2))) "") ((on ok 2) "3ra") (t "3"))))
+    (cat (ask 0) (ask 1) log "=" (if none "-6" "0") "," (str (fd 0)) "," (str (fd 1)))))
+
+;; Every combination of kept pins, scanned names and opens that succeed, for a read-only and a writable open.
+(def- pin-sweep ((i i64)) -> bool (!io !ffi)
+  (if (fx= i 512)
+    t
+    (let* ((kind (fx+ 11 (fxand i 1))) (have (fxand (fxshr i 1) 3)) (saw (fxand (fxshr i 3) 7)) (ok (fxand (fxshr i 6) 7))
+           (got (pin-walk kind have saw ok)) (want (pin-model kind have saw ok)))
+      (if (equal got want)
+        (pin-sweep (fx+ i 1))
+        (progn (print (cat "[MISMATCH] posix_leaf_s io pins case " (str i) " got " got " want " want)) nil)))))
+
+;; Every disturbance must have fired somewhere, else its zeros in the table prove nothing.
+(def- reached ((o i64)) -> bool (!io !ffi)
+  (or (fx= o (disturbances))
+      (and (same "disturbance fired" o (if (fx> (ffi-read-i64 (trace) (fx+ (reach-off) (fx* 8 o))) 0) 1 0) 1)
+           (reached (fx+ o 1)))))
+
+(def main () -> i64 (!io !fs-ro !ffi !try)
+  (let* ((st (tf/xalloc (tf/sizeof-store))) (h (tf/xalloc 4736)) (buf (tf/xalloc 131400))
+         (record (equal (cdr (sys-argv)) (list "--record"))) (p (tf/set-word! 1 (tf/xalloc (fx+ (counts-off) 24))))
+         (fds (tf/count-open-fds)) (base (tf/mktemp-dir "adm_io_"))
+         (_f (progn (fill-names 0) (set-o-directory) (tf/mem-set buf 85 65536) (ffi-write-i64 buf 0 1234567890123)))
+         (ok (and (not (equal base "")) (fx= (tf/sizeof-store-handle) 4736) (or record (and (closed-all) (refuse-all) (pin-sweep 0)))
+                  (or record (same "table length" 0 (len (recorded)) (scenario-count)))
+                  (or record (calm-sweep base st h buf 0)) (live-sweep base st h buf 0 record)
+                  (same "poisoned flush" 0 (ffi-read-i64 p 88) 0) (reached 1) (same "open fds" 0 (tf/count-open-fds) fds)))
+         (clean (tf/rm-rf-ok base)))
+    (tf/xfree buf) (tf/xfree h) (tf/xfree st) (tf/xfree p)
+    (cond
+      ((equal base "") (print "[FAIL] posix_leaf_s io: cannot create a temporary directory") 1)
+      ((not ok) 3)
+      ((not clean) (print "[FAIL] posix_leaf_s io cleanup") 1)
+      (record 0)
+      (t (print (cat "[PASS] posix_leaf_s io (" (str (scenario-count)) " scenarios, " (str (fx- (disturbances) 1))
+                     " disturbances at each position, 512 pin walks, 15000 direct calls)")) 0))))

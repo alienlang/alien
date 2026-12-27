@@ -1320,3 +1320,286 @@
     (put! h 400 (bit-and (shr a 1) 1))
     (put! h 402 unst)
     (return (if (> a 3) -8 0))))
+
+;; ---------------------------------------------------------------------------
+;; Section 7: File Operations on an Open Handle (Descriptor Cache, Pins, Log Admission & Flush Policy)
+;; ---------------------------------------------------------------------------
+
+;; adm_s_file_step runs one operation of run_io in adm_store_posix.c. It owns the order of evictions, opens, writes,
+;; flushes and closes, the cache slots and manifest pins of the AdmStoreHandle h, and the failure policy. C performs
+;; one request per step and passes its result back.
+;; Kinds: 0 get a readable descriptor, 1 write, 2 write or create, 3 flush, 4 close, 5 admit an append, 6 / 7 write
+;;   manifest.0 / .1, 8 flush a log, 9 flush a log and close its descriptor, 10 admit a log flush, 11 / 12 pin the
+;;   manifests and log-1.adml of a read-only / writable open.
+;; Requests: 3 flush the victim, 4 note the victim as flushed early, 5 consume an early flush, 6 close w[4], 7 open,
+;;   8 write, 9 stat the size, 10 set the slot size, 11 flush the file, 12 flush the edition dir, 13 record the
+;;   quarantine, 14 attach a ledger row, 15 set the active log.
+;; Words of w: 0 kind, 1 descriptor, 2 cache slot, ledger row or pin (-1 none), 3 bits, 4 on entry the log plan, then
+;;   the descriptor to close or 1 O_RDWR, 2 O_CREAT, 4 O_EXCL, 5 errno site of an open, then the size or a saved lookup
+;;   or row, 6 phase (0 first).
+;; Bits: 1 poisoned, 2 durable, 4 the edition dir has unflushed entries, 8 a file flush failed, 16 cache hit, 32 the
+;;   log descriptor is not the pin, 64 read-only, 128 early flushes are noted; bits 8..15 hold the scan mask of kind 12.
+;; Kinds up to 5 start with rc = 16 for a pin, else 1 hit, 2 used, 4 dirty and 8 writable of cache slot w[2].
+
+;; Sign-extended descriptor at byte off of h.
+(def- adm_s_io_fd ((h (slice u8)) (off i64)) -> i64
+  (return (- (bit-xor (load-u32 h off) 2147483648) 2147483648)))
+
+;; Ask for request op; its result continues at phase.
+(def- adm_s_io_ask ((w (slice u8 mut)) (phase i64) (op i64)) -> i64
+  (put-u64! w 48 phase)
+  (return op))
+
+;; Close descriptor fd, then continue at phase.
+(def- adm_s_io_close ((w (slice u8 mut)) (fd i64) (phase i64)) -> i64
+  (put-u64! w 32 fd)
+  (return (call-leaf adm_s_io_ask w phase 6)))
+
+;; Open with access bits acc under the errno policy of site.
+(def- adm_s_io_open ((w (slice u8 mut)) (acc i64) (site i64)) -> i64
+  (put-u64! w 32 acc)
+  (put-u64! w 40 site)
+  (return (call-leaf adm_s_io_ask w 7 7)))
+
+;; A failed flush poisons the handle before the quarantine record is attempted.
+(def- adm_s_io_fail ((h (slice u8 mut)) (w (slice u8 mut))) -> i64
+  (put! h 417 1)
+  (return (call-leaf adm_s_io_ask w 15 13)))
+
+;; The descriptor in w is ready: hand it out, flush it, or write once the early flush that the write makes stale is
+;; consumed.
+(def- adm_s_io_use ((w (slice u8 mut))) -> i64
+  (let ((k i64 (load-u64 w 0)))
+    (if (= k 0) (return 0))
+    (if (= k 3) (return (call-leaf adm_s_io_ask w 12 11)))
+    (return (if (= (bit-and (load-u64 w 24) 128) 0) (call-leaf adm_s_io_ask w 9 8) (call-leaf adm_s_io_ask w 8 5)))))
+
+;; Stamp the slot at byte b as the most recent one.
+(def- adm_s_io_touch ((h (slice u8 mut)) (w (slice u8 mut)) (b i64)) -> i64
+  (let ((tick i64 (+ (load-u64 h 1888) 1)))
+    (put-u64! h 1888 tick)
+    (put-u64! h (+ b 16) tick)
+    (return (call-leaf adm_s_io_use w))))
+
+;; Give the opened descriptor to the slot at byte b.
+(def- adm_s_io_adopt ((h (slice u8 mut)) (w (slice u8 mut)) (b i64)) -> i64
+  (put! h b 1)
+  (put-u32! h (+ b 4) (load-u64 w 8))
+  (put! h (+ b 8) (if (u<= (- (load-u64 w 0) 1) 1) 1 0))
+  (return (call-leaf adm_s_io_touch h w b)))
+
+;; Open the file for its slot. Only a miss may create it.
+(def- adm_s_io_fill ((w (slice u8 mut)) (hit i64)) -> i64
+  (let ((k i64 (load-u64 w 0)))
+    (return (call-leaf adm_s_io_open w (cond ((u> (- k 1) 1) 0) ((and (= k 2) (= hit 0)) 3) (t 1)) 10))))
+
+;; Resolve a lookup: use a pin or a cached descriptor, reopen a read-only one for writing, or evict the least recent
+;; slot, flushed first when it is dirty. A poisoned handle only reads. Its victim closes without a flush, because a
+;; second flush of a descriptor whose flush failed can succeed although the data is lost.
+(def- adm_s_io_found ((h (slice u8 mut)) (w (slice u8 mut)) (rc i64)) -> i64
+  (let ((i i64 (load-u64 w 16)) (bits i64 (load-u64 w 24)))
+    (if (= rc 16)
+      (progn (put-u64! w 16 -1) (return (call-leaf adm_s_io_use w))))
+    (if (or (u> rc 15) (< i 0)) (return -16))
+    (let* ((b i64 (+ 480 (* i 88))) (fd i64 (call-leaf adm_s_io_fd h (+ b 4))))
+      (if (!= (bit-and rc 1) 0)
+        (progn
+          (if (and (u<= (- (load-u64 w 0) 1) 1) (= (bit-and rc 8) 0))
+            (progn (put-u64! w 24 (bit-or bits 16)) (return (call-leaf adm_s_io_fill w 1))))
+          (put-u64! w 8 fd)
+          (return (call-leaf adm_s_io_touch h w b))))
+      (if (= (bit-and rc 2) 0) (return (call-leaf adm_s_io_fill w 0)))
+      (if (or (= (bit-and rc 4) 0) (!= (bit-and bits 3) 2)) (return (call-leaf adm_s_io_close w fd 5)))
+      (put-u64! w 8 fd)
+      (return (call-leaf adm_s_io_ask w 3 3)))))
+
+;; Drop the cache slot of the name when it is a hit, then consume its early flush (close) or set the active log.
+(def- adm_s_io_drop ((h (slice u8)) (w (slice u8 mut)) (hit i64)) -> i64
+  (let ((i i64 (load-u64 w 16)))
+    (if (!= hit 0)
+      (return (if (< i 0) -16 (call-leaf adm_s_io_close w (call-leaf adm_s_io_fd h (+ 484 (* i 88))) 5))))
+    (if (!= (load-u64 w 0) 4) (return (call-leaf adm_s_io_ask w 17 15)))
+    (return (if (= (bit-and (load-u64 w 24) 128) 0) 0 (call-leaf adm_s_io_ask w 20 5)))))
+
+;; Phase 5: the descriptor of slot i is closed. Empty the slot, then finish, rotate, fail or fill it.
+(def- adm_s_io_reset ((h (slice u8 mut)) (w (slice u8 mut))) -> i64
+  (let ((k i64 (load-u64 w 0)) (b i64 (+ 480 (* (load-u64 w 16) 88))) (o i64 0))
+    (while (< o 88) (put-u64! h (+ b o) 0) (set! o (+ o 8)))
+    (put-u32! h (+ b 4) 4294967295)
+    (if (> k 3) (return (call-leaf adm_s_io_drop h w 0)))
+    (if (!= (bit-and (load-u64 w 24) 8) 0) (return (call-leaf adm_s_io_fail h w)))
+    (return (call-leaf adm_s_io_fill w 0))))
+
+;; Pins of an open from index i on: 0 / 1 the manifests, 2 log-1.adml. A read-only open drops the manifest pins. A
+;; writable one keeps or opens what the scan saw and needs a manifest before it tries the optional log.
+(def- adm_s_io_pins ((h (slice u8 mut)) (w (slice u8 mut)) (from i64)) -> i64
+  (let ((i i64 from) (ro i64 (if (= (load-u64 w 0) 11) 1 0)))
+    (while (< i 3)
+      (let ((fd i64 (call-leaf adm_s_io_fd h (+ 432 (* i 4)))))
+        (put-u64! w 16 i)
+        (if (!= ro 0)
+          (progn
+            (if (= i 2) (return 0))
+            (if (>= fd 0) (return (call-leaf adm_s_io_close w fd 18))))
+          (progn
+            (if (and (= i 2) (< (call-leaf adm_s_io_fd h 432) 0) (< (call-leaf adm_s_io_fd h 436) 0)) (return -6))
+            (if (and (< fd 0) (!= (bit-and (load-u64 w 24) (shl 8192 i)) 0))
+              (return (call-leaf adm_s_io_open w 1 (if (= i 2) -2 -1)))))))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Phase 7: an open returned descriptor rc, -1 for a pin it may ignore, or a negative status.
+(def- adm_s_io_opened ((h (slice u8 mut)) (nm (slice u8)) (w (slice u8 mut)) (rc i64)) -> i64
+  (let ((k i64 (load-u64 w 0)) (i i64 (load-u64 w 16)))
+    (if (< rc (if (= k 12) -1 0)) (return rc))
+    (put-u64! w 8 rc)
+    (if (or (= k 5) (= k 10) (and (= k 12) (= i 2) (>= rc 0))) (return (call-leaf adm_s_io_ask w 16 14)))
+    (if (= k 12)
+      (progn
+        (if (u> i 2) (return -1))
+        (if (< i 2) (put-u32! h (+ 432 (* i 4)) (bit-and rc 4294967295)))
+        (return (call-leaf adm_s_io_pins h w (+ i 1)))))
+    (if (> k 5)
+      (progn
+        (if (> k 7) (return -1))
+        (put-u32! h (+ 408 (* k 4)) rc)
+        (put! h 418 1)
+        (put-u64! w 24 (bit-or (load-u64 w 24) 4))
+        (return (call-leaf adm_s_io_ask w 9 8))))
+    (if (< i 0) (return -1))
+    (let ((b i64 (+ 480 (* i 88))) (n i64 (len nm)) (o i64 0))
+      (if (!= (bit-and (load-u64 w 24) 16) 0)
+        (return (call-leaf adm_s_io_close w (call-leaf adm_s_io_fd h (+ b 4)) 6)))
+      (while (< o n) (put! h (+ (+ b 24) o) (at nm o)) (set! o (+ o 1)))
+      (put! h (+ (+ b 24) n) 0)
+      (return (call-leaf adm_s_io_adopt h w b)))))
+
+;; Phase 13: the file flush is over and any transient descriptor closed. Persist the directory entry last.
+(def- adm_s_io_synced ((h (slice u8 mut)) (w (slice u8 mut))) -> i64
+  (let ((bits i64 (load-u64 w 24)) (i i64 (load-u64 w 16)))
+    (if (!= (bit-and bits 8) 0) (return (call-leaf adm_s_io_fail h w)))
+    (if (= (bit-and bits 2) 0) (return 0))
+    (if (and (= (load-u64 w 0) 3) (>= i 0)) (put! h (+ 489 (* i 88)) 0))
+    (return (if (= (bit-and bits 4) 0) 0 (call-leaf adm_s_io_ask w 14 12)))))
+
+;; File flush of a durable handle. Without durability only a transient descriptor is closed.
+(def- adm_s_io_sync ((w (slice u8 mut))) -> i64
+  (if (!= (bit-and (load-u64 w 24) 2) 0) (return (call-leaf adm_s_io_ask w 12 11)))
+  (return (if (= (load-u64 w 0) 9) (call-leaf adm_s_io_close w (load-u64 w 8) 13) 0)))
+
+;; First request of a write or flush. rc is the lookup of a cached file. A flush keeps it while an early flush is
+;; consumed, and needs neither the file nor its descriptor without durability.
+(def- adm_s_io_begin ((h (slice u8 mut)) (w (slice u8 mut)) (rc i64)) -> i64
+  (let ((k i64 (load-u64 w 0)) (bits i64 (load-u64 w 24)))
+    (if (!= (bit-and bits 1) 0) (return -13))
+    (if (= k 3)
+      (progn
+        (put-u64! w 40 rc)
+        (if (!= (bit-and bits 128) 0) (return (call-leaf adm_s_io_ask w 8 5)))
+        (return (if (= (bit-and bits 2) 0) 0 (call-leaf adm_s_io_found h w rc)))))
+    (if (!= (bit-and bits 64) 0) (return -9))
+    (if (< k 3) (return (call-leaf adm_s_io_found h w rc)))
+    (let ((fd i64 (call-leaf adm_s_io_fd h (+ 408 (* k 4)))))
+      (put-u64! w 8 fd)
+      (put-u64! w 16 -1)
+      (if (>= fd 0) (return (call-leaf adm_s_io_ask w 9 8)))
+      (return (if (< (call-leaf adm_s_io_fd h 428) 0) -16 (call-leaf adm_s_io_open w 7 14))))))
+
+;; First request of any operation.
+(def- adm_s_io_start ((h (slice u8 mut)) (w (slice u8 mut)) (rc i64)) -> i64
+  (let ((k i64 (load-u64 w 0)) (bits i64 (load-u64 w 24)))
+    (cond
+      ((or (= k 8) (= k 9)) (return (call-leaf adm_s_io_sync w)))
+      ((and (u<= k 5) (< rc 0)) (return -16))
+      ((= k 0) (return (call-leaf adm_s_io_found h w rc)))
+      ((or (u<= k 3) (= k 6) (= k 7)) (return (call-leaf adm_s_io_begin h w rc)))
+      ((= k 4) (return (call-leaf adm_s_io_drop h w (bit-and rc 1))))
+      ((or (= k 5) (= k 10))
+       (if (= (load-u64 w 32) 0) (return (call-leaf adm_s_io_ask w 19 9)))
+       (put-u64! w 24 (bit-or (bit-or bits 32) (if (= k 5) (shl (bit-and rc 1) 4) 0)))
+       (return (if (= k 5) (call-leaf adm_s_io_open w 3 11) (call-leaf adm_s_io_open w 1 16))))
+      (t (return (call-leaf adm_s_io_pins h w 0))))))
+
+;; Phases 16 and 19: ledger admission of a log. rc is the row, or negative when the stat (code -16) or the table
+;; (code -11) failed. A flush needs no row. An append gives its new descriptor back, or rotates to it.
+(def- adm_s_io_ledger ((h (slice u8)) (w (slice u8 mut)) (rc i64) (code i64)) -> i64
+  (let ((k i64 (load-u64 w 0)) (bits i64 (load-u64 w 24)))
+    (if (= k 12) (return (call-leaf adm_s_io_ask w 20 15)))
+    (if (and (= k 5) (!= (bit-and bits 32) 0))
+      (progn
+        (if (< rc 0) (return (call-leaf adm_s_io_close w (load-u64 w 8) 21)))
+        (put-u64! w 40 rc)
+        (return (call-leaf adm_s_io_drop h w (bit-and bits 16)))))
+    (put-u64! w 16 rc)
+    (return (if (and (= k 5) (< rc 0)) code 0))))
+
+;; Every phase but the first and the end of a write or file flush.
+(def- adm_s_io_next ((h (slice u8 mut)) (nm (slice u8)) (w (slice u8 mut)) (rc i64)) -> i64
+  (let ((p i64 (load-u64 w 48)) (k i64 (load-u64 w 0)) (i i64 (load-u64 w 16)))
+    (if (and (<= p 6) (< i 0)) (return -1))
+    (if (= p 3)
+      (progn
+        (if (!= rc 0) (put-u64! w 24 (bit-or (load-u64 w 24) 8)))
+        (return (if (= rc 0) (call-leaf adm_s_io_ask w 4 4) (call-leaf adm_s_io_close w (load-u64 w 8) 5)))))
+    (if (= p 4) (return (call-leaf adm_s_io_close w (load-u64 w 8) 5)))
+    (if (= p 5) (return (call-leaf adm_s_io_reset h w)))
+    (if (= p 6) (return (call-leaf adm_s_io_adopt h w (+ 480 (* i 88)))))
+    (if (= p 7) (return (call-leaf adm_s_io_opened h nm w rc)))
+    (if (= p 8)
+      (progn
+        (if (!= k 3) (return (call-leaf adm_s_io_ask w 9 8)))
+        (if (= (bit-and (load-u64 w 24) 2) 0) (return 0))
+        (if (= rc 0) (return (call-leaf adm_s_io_found h w (load-u64 w 40))))
+        (put-u64! w 16 -1)
+        (return (call-leaf adm_s_io_synced h w))))
+    (if (or (= p 10) (= p 11))
+      (progn
+        (if (and (= p 10) (or (!= rc 0) (!= (load-u64 w 40) 65536))) (return (call-leaf adm_s_io_ask w 11 10)))
+        (if (< rc 0) (progn (put! h 417 1) (return rc)))
+        (return (call-leaf adm_s_io_sync w))))
+    (if (= p 13) (return (call-leaf adm_s_io_synced h w)))
+    (if (= p 14)
+      (progn
+        (if (!= rc 0) (return (call-leaf adm_s_io_fail h w)))
+        (put! h 418 0)
+        (return 0)))
+    (if (= p 15) (return -7))
+    (if (= p 16) (return (call-leaf adm_s_io_ledger h w rc -11)))
+    (if (= p 17)
+      (progn (put-u64! w 16 (load-u64 w 40)) (return 0)))
+    (if (= p 18)
+      (progn
+        (if (u> i 1) (return -1))
+        (put-u32! h (+ 432 (* i 4)) 4294967295)
+        (return (call-leaf adm_s_io_pins h w (+ i 1)))))
+    (if (= p 19)
+      (return (if (= rc 0) (call-leaf adm_s_io_ask w 16 14) (call-leaf adm_s_io_ledger h w -1 -16))))
+    (return (cond ((= p 20) 0) ((= p 21) -11) (t -1)))))
+
+;; Phase 9: a write returned rc. A manifest slot goes on to its size, a cached file is dirty from now on.
+(def- adm_s_io_written ((h (slice u8 mut)) (w (slice u8 mut)) (rc i64)) -> i64
+  (let ((i i64 (load-u64 w 16)))
+    (if (< rc 0) (return rc))
+    (if (> (load-u64 w 0) 5) (return (call-leaf adm_s_io_ask w 10 9)))
+    (if (>= i 0) (put! h (+ 489 (* i 88)) 1))
+    (return 0)))
+
+;; Phase 12: the file flush returned rc. Close a transient descriptor before anything else.
+(def- adm_s_io_flushed ((h (slice u8 mut)) (w (slice u8 mut)) (rc i64)) -> i64
+  (if (!= rc 0) (put-u64! w 24 (bit-or (load-u64 w 24) 8)))
+  (if (= (load-u64 w 0) 9) (return (call-leaf adm_s_io_close w (load-u64 w 8) 13)))
+  (return (call-leaf adm_s_io_synced h w)))
+
+;; Next request of a file operation, given the result rc of the last one (the lookup on entry). Returns the request
+;; (> 0), 0 when the operation is complete, or the negative AdmStatus that ends it. A null or short handle or control
+;; block, a null name with a length, a name that does not fit a slot, an unknown kind and an index outside the cache
+;; fail closed with BAD_ARG (-1) in every phase.
+(def adm_s_file_step ((h (slice u8 mut)) (nm (slice u8)) (w (slice u8 mut)) (rc i64)) -> i64
+  (if (or (slice-null? h) (slice-null? w) (< (len h) 4736) (< (len w) 56) (u> (len nm) 63)) (return -1))
+  (if (and (slice-null? nm) (!= (len nm) 0)) (return -1))
+  (let ((p i64 (load-u64 w 48)))
+    (if (or (u> (load-u64 w 0) 12) (u> (+ (load-u64 w 16) 1) 16)) (return -1))
+    (if (= p 0) (return (call-leaf adm_s_io_start h w rc)))
+    (if (= p 12) (return (call-leaf adm_s_io_flushed h w rc)))
+    (if (= p 9) (return (call-leaf adm_s_io_written h w rc)))
+    (return (call-leaf adm_s_io_next h nm w rc))))
