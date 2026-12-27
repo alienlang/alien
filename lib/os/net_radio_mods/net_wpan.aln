@@ -141,12 +141,11 @@
 
   ;; Read an unsigned 16-bit big-endian integer from wire s at byte offset off.
   (def- read-u16-be ((s str) (off i64)) -> i64
-    (fxor (fxshl (byte s off) 8) (byte s (fx+ off 1))))
+    (bytes-u16be-at s off))
 
   ;; Append an unsigned 16-bit big-endian integer to an affine string builder.
   (def- push-u16-be ((sb !strbuf) (v i64)) -> !strbuf
-    (let (((s1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 8) 255))))
-      (strbuf-push-byte! s1 (fxand v 255))))
+    (strbuf-push-u16! sb (fxor (fxshl (fxand v 255) 8) (fxand (fxshr v 8) 255))))
 
   ;; Append an unsigned 16-bit little-endian integer to an affine string builder.
   (def- push-u16-le ((sb !strbuf) (v i64)) -> !strbuf
@@ -169,9 +168,10 @@
 
   ;; Append n zero bytes to an affine string builder.
   (def- push-zeros ((sb !strbuf) (n i64)) -> !strbuf
-    (if (fx<= n 0)
-      sb
-      (push-zeros (strbuf-push-byte! sb 0) (fx- n 1))))
+    (cond
+      ((fx<= n 0) sb)
+      ((fx>= n 4) (push-zeros (strbuf-push-u32! sb 0) (fx- n 4)))
+      (t (push-zeros (strbuf-push-byte! sb 0) (fx- n 1)))))
 
   ;; Return true iff key-slot carries a valid non-negative slot-id and positive generation.
   (def- key-slot-valid-p ((ks abi/KeySlotId)) -> bool
@@ -444,7 +444,7 @@
            ((s2 !strbuf) (strbuf-push-byte! s1 128))
            ((s3 !strbuf) (push-zeros s2 6))
            ((s4 !strbuf) (strbuf-push-byte! s3 (fxxor (byte ext8 0) 2)))
-           ((s5 !strbuf) (strbuf-push-str! s4 (sub ext8 1 8))))
+           ((s5 !strbuf) (strbuf-push-slice! s4 ext8 1 8)))
       (strbuf-to-str s5)))
 
   ;; Build a 16-byte link-local IPv6 address from a 64-bit (8-byte) inline IID.
@@ -635,7 +635,7 @@
                                  ((s3 !strbuf) (push-u16-be s2 dp))
                                  ((s4 !strbuf) (push-u16-be s3 hdr-len))
                                  ((s5 !strbuf) (push-u16-be s4 csum))
-                                 ((s6 !strbuf) (strbuf-push-str! s5 (sub wire upay-off wlen))))
+                                 ((s6 !strbuf) (strbuf-push-slice! s5 wire upay-off wlen)))
                             (res/Ok (make-wpaniphcresult (strbuf-to-str s6) t t nil)))))))))))))
         (let* ((plen (fx- wlen off))
                (hdr-len (if (fx>= plen-override 0) plen-override plen)))
@@ -643,7 +643,7 @@
             (res/Err "ERR_SIZE: IPHC payload length exceeds 16-bit header limit")
             (let* (((sb !strbuf) (strbuf-new (fx+ 40 plen)))
                    ((s1 !strbuf) (push-ipv6-hdr sb tc fl hdr-len nh-inline hlim src16 dst16))
-                   ((s2 !strbuf) (strbuf-push-str! s1 (sub wire off wlen))))
+                   ((s2 !strbuf) (strbuf-push-slice! s1 wire off wlen)))
               (res/Ok (make-wpaniphcresult
                         (strbuf-to-str s2)
                         (fx= nh-inline (ipv6/IPV6-NEXT-UDP)) nil nil))))))))

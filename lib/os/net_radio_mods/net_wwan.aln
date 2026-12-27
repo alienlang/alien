@@ -414,21 +414,18 @@
 
   ;; Append a 16-bit little-endian unsigned integer to string builder sb.
   (def- push-u16-le ((sb !strbuf) (v i64)) -> !strbuf
-    (let (((sb !strbuf) (strbuf-push-byte! sb (fxand v 255))))
-      (strbuf-push-byte! sb (fxand (fxshr v 8) 255))))
+    (strbuf-push-u16! sb v))
 
   ;; Append a 32-bit little-endian unsigned integer to string builder sb.
   (def- push-u32-le ((sb !strbuf) (v i64)) -> !strbuf
-    (let* (((sb !strbuf) (strbuf-push-byte! sb (fxand v 255)))
-           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 8) 255)))
-           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 16) 255))))
-      (strbuf-push-byte! sb (fxand (fxshr v 24) 255))))
+    (strbuf-push-u32! sb v))
 
   ;; Append n zero padding bytes to string builder sb.
   (def- push-zeros ((sb !strbuf) (n i64)) -> !strbuf
-    (if (fx<= n 0)
-      sb
-      (push-zeros (strbuf-push-byte! sb 0) (fx- n 1))))
+    (cond
+      ((fx<= n 0) sb)
+      ((fx>= n 4) (push-zeros (strbuf-push-u32! sb 0) (fx- n 4)))
+      (t (push-zeros (strbuf-push-byte! sb 0) (fx- n 1)))))
 
   ;; Read a 16-bit little-endian unsigned integer at offset off in s.
   (def- read-u16-le ((s str) (off i64)) -> i64

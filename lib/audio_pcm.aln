@@ -234,12 +234,14 @@
                      (fxshl (fxand (i64-vec-ref v (fx+ i 1)) 65535) 16))))
         (pack-u16-2 v (fx+ i 2) n2 (strbuf-push-u32! sb w)))))
 
-  ;; Appends 3-byte little-endian samples v[i .. n) (#505 BCE).
-  (def- pack-u24 ((v i64-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i n)
+  ;; Appends pairs of 24-bit samples as one 32-bit and one 16-bit store.
+  (def- pack-u24-2 ((v i64-vec) (i i64) (n2 i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n2)
       sb
-      (let ((x (i64-vec-ref v i)))
-        (pack-u24 v (fx+ i 1) n (strbuf-push-byte! (strbuf-push-u16! sb x) (fxand (fxshr x 16) 255))))))
+      (let* ((a (fxand (i64-vec-ref v i) 16777215))
+             (b (i64-vec-ref v (fx+ i 1)))
+             (lo (fxor a (fxshl (fxand b 255) 24))))
+        (pack-u24-2 v (fx+ i 2) n2 (strbuf-push-u16! (strbuf-push-u32! sb lo) (fxshr b 8))))))
 
   ;; Appends 4-byte little-endian samples v[i .. n) (#505 BCE).
   (def- pack-u32 ((v i64-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
@@ -257,7 +259,13 @@
                       ((sb !strbuf) (pack-u16-2 v a b2 sb)))
                  (if (fx< b2 b) (strbuf-push-u16! sb (i64-vec-ref v b2)) sb)))
               ((fx= w 4) (pack-u32 v a b sb))
-              ((fx= w 3) (pack-u24 v a b sb))
+              ((fx= w 3)
+               (let* ((b2 (fx+ a (fxand (fx- b a) -2)))
+                      ((sb !strbuf) (pack-u24-2 v a b2 sb)))
+                 (if (fx< b2 b)
+                   (let ((x (i64-vec-ref v b2)))
+                     (strbuf-push-byte! (strbuf-push-u16! sb x) (fxand (fxshr x 16) 255)))
+                   sb)))
               (t (let* ((b4 (fx+ a (fxand (fx- b a) -4)))
                         ((sb !strbuf) (pack-u8-4 v a b4 sb)))
                    (pack-u8-1 v b4 b sb)))))))))

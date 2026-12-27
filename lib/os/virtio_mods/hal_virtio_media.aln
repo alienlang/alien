@@ -258,21 +258,15 @@
 
   ;; Shared little-endian wire codecs, exact rounding, SHA-256/FNV-1a hashing, and O(log n) silence.
   (def le-push-u16! ((sb !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255)) (fxand (fxshr v 8) 255)))
+    (strbuf-push-u16! sb v))
   (def le-push-u32! ((sb !strbuf) (v i64)) -> !strbuf
-    (le-push-u16! (le-push-u16! sb v) (fxshr v 16)))
+    (strbuf-push-u32! sb v))
   (def le-push-i32! ((sb !strbuf) (v i64)) -> !strbuf
-    (le-push-u32! sb (if (fx< v 0) (fx+ v 4294967296) v)))
+    (le-push-u32! sb v))
   (def le-read-u16 ((s str) (off i64)) -> i64
-    (let ((n (len s)))
-      (if (or (fx< off 0) (fx< n 2) (fx> off (fx- n 2))) -1
-        (fxor (byte s off) (fxshl (byte s (fx+ off 1)) 8)))))
+    (if (or (fx< off 0) (fx> off (fx- (len s) 2))) -1 (bytes-u16-at s off)))
   (def le-read-u32 ((s str) (off i64)) -> i64
-    (let ((n (len s)))
-      (if (or (fx< off 0) (fx< n 4) (fx> off (fx- n 4))) -1
-        (fxor (byte s off)
-              (fxor (fxshl (byte s (fx+ off 1)) 8)
-                    (fxor (fxshl (byte s (fx+ off 2)) 16) (fxshl (byte s (fx+ off 3)) 24)))))))
+    (if (or (fx< off 0) (fx> off (fx- (len s) 4))) -1 (bytes-u32-at s off)))
   (def le-read-i32 ((s str) (off i64)) -> i64
     (let ((u (le-read-u32 s off))) (if (fx>= u 2147483648) (fx- u 4294967296) u)))
   (def- sat-inc ((q i64)) -> i64 (if (fx>= q (FX-MAX)) (FX-MAX) (fx+ q 1)))
@@ -939,33 +933,37 @@
                      pending-touch-down ntouch btn-dirty (if is-btn t (virtioinputstate-btn-dirty st))
                      left-shift nls right-shift nrs caps-lock ncaps pending-keys nkeys last-time-ms time-ms)))
       (make-VirtioInputStep t 0 st1 nil)))
+  ;; True only for the power press that can be committed while resync is required.
+  (def- vinp-power-press? ((et i64) (cd i64) (val i64)) -> bool
+    (and (fx= et (EV-KEY)) (fx= cd (KEY-POWER)) (fx= val 1)))
+
+  ;; Apply already decoded event fields for either a single event or a stream.
+  (def- vinp-feed-fields ((st VirtioInputState) (et i64) (cd i64) (val i64)
+                          (time-ms i64) (event-seq i64)) -> VirtioInputStep
+    (let* ((lt (virtioinputstate-last-time-ms st))
+           (eff-t (cond ((fx< time-ms lt) lt) ((fx< time-ms 0) 0) (t time-ms))))
+      (cond
+        ((vinp-power-press? et cd val)
+         (if (or (not (vinp-seq-fits? event-seq 1)) (fx<= event-seq (virtioinputstate-last-event-seq st)))
+           (vinp-err 3 st) (vinp-handle-key-power st eff-t event-seq)))
+        ((virtioinputstate-resync-required st) (vinp-err 4 st))
+        ((and (fx= et (EV-SYN)) (fx= cd (SYN-DROPPED)))
+         (if (or (not (vinp-seq-fits? event-seq 1)) (fx< event-seq (virtioinputstate-last-event-seq st)))
+           (vinp-err 3 st) (vinp-handle-syn-dropped st eff-t event-seq)))
+        ((or (fx< time-ms 0) (fx< time-ms lt) (not (vinp-seq-fits? event-seq 1))
+             (fx< event-seq (virtioinputstate-last-event-seq st)))
+         (vinp-err 3 st))
+        ((fx= et (EV-ABS)) (vinp-handle-abs st cd val time-ms))
+        ((fx= et (EV-KEY)) (vinp-handle-key st cd val time-ms))
+        ((and (fx= et (EV-SYN)) (fx= cd (SYN-REPORT))) (vinp-commit-syn-report st time-ms event-seq))
+        (t (make-VirtioInputStep t 0 st nil)))))
+  ;; Require one complete event before applying it to the input state.
   (def vinp-feed-event ((st VirtioInputState) (pkt str) (time-ms i64) (event-seq i64)) -> VirtioInputStep
-    (let ((dr (vinp-decode-raw-event pkt)))
-      (if (not (vinpdecoderesult-ok dr)) (vinp-err 1 st)
-        (let* ((ev (vinpdecoderesult-raw dr))
-               (et (virtioinputraw-ev-type ev)) (cd (virtioinputraw-code ev)) (val (virtioinputraw-value ev))
-               (lt (virtioinputstate-last-time-ms st))
-               (eff-t (cond ((fx< time-ms lt) lt) ((fx< time-ms 0) 0) (t time-ms))))
-          (cond
-            ((and (fx= et (EV-KEY)) (fx= cd (KEY-POWER)) (fx= val 1))
-             (if (or (not (vinp-seq-fits? event-seq 1)) (fx<= event-seq (virtioinputstate-last-event-seq st)))
-               (vinp-err 3 st) (vinp-handle-key-power st eff-t event-seq)))
-            ((virtioinputstate-resync-required st) (vinp-err 4 st))
-            ((and (fx= et (EV-SYN)) (fx= cd (SYN-DROPPED)))
-             (if (or (not (vinp-seq-fits? event-seq 1)) (fx< event-seq (virtioinputstate-last-event-seq st)))
-               (vinp-err 3 st) (vinp-handle-syn-dropped st eff-t event-seq)))
-            ((or (fx< time-ms 0) (fx< time-ms lt) (not (vinp-seq-fits? event-seq 1))
-                 (fx< event-seq (virtioinputstate-last-event-seq st)))
-             (vinp-err 3 st))
-            ((fx= et (EV-ABS)) (vinp-handle-abs st cd val time-ms))
-            ((fx= et (EV-KEY)) (vinp-handle-key st cd val time-ms))
-            ((and (fx= et (EV-SYN)) (fx= cd (SYN-REPORT))) (vinp-commit-syn-report st time-ms event-seq))
-            (t (make-VirtioInputStep t 0 st nil)))))))
+    (if (not (fx= (len pkt) 8)) (vinp-err 1 st)
+      (vinp-feed-fields st (bytes-u16-at pkt 0) (bytes-u16-at pkt 2) (le-read-i32 pkt 4) time-ms event-seq)))
   (def- rev-append-evs ((xs (list VirtioInputEvent)) (acc (list VirtioInputEvent))) -> (list VirtioInputEvent)
     (if (null xs) acc (rev-append-evs (cdr xs) (cons (car xs) acc))))
-  (def- vinp-pkt-is-power? ((pkt str)) -> bool
-    (and (fx= (len pkt) 8) (fx= (le-read-u16 pkt 0) (EV-KEY))
-         (fx= (le-read-u16 pkt 2) (KEY-POWER)) (fx= (le-read-i32 pkt 4) 1)))
+  ;; Walk complete events in place after the caller has checked the stream length.
   (def- vinp-stream-loop ((st VirtioInputState) (stream str) (off i64) (n i64)
                           (time-ms i64) (eseq i64) (acc (list VirtioInputEvent))
                           (drop-err i64) (saw-power? bool)) -> VirtioInputStep
@@ -973,7 +971,10 @@
       (if (and (fx> drop-err 0) (not saw-power?))
         (make-VirtioInputStep nil drop-err st (reverse acc))
         (make-VirtioInputStep t 0 st (reverse acc)))
-      (let* ((pkt (sub stream off (fx+ off 8))) (step (vinp-feed-event st pkt time-ms eseq)))
+      (let* ((et (bytes-u16-at stream off))
+             (cd (bytes-u16-at stream (fx+ off 2)))
+             (val (le-read-i32 stream (fx+ off 4)))
+             (step (vinp-feed-fields st et cd val time-ms eseq)))
         (if (not (virtioinputstep-ok step))
           (let ((ec (virtioinputstep-err-code step)))
             (if (or (fx= ec 4) (fx= ec 3))
@@ -982,7 +983,7 @@
           (let ((emitted (virtioinputstep-events step)))
             (vinp-stream-loop (virtioinputstep-state step) stream (fx+ off 8) n
                               time-ms (fx+ eseq (len emitted)) (rev-append-evs emitted acc)
-                              drop-err (or saw-power? (vinp-pkt-is-power? pkt))))))))
+                              drop-err (or saw-power? (vinp-power-press? et cd val))))))))
   (def vinp-feed-stream ((st VirtioInputState) (stream str) (time-ms i64) (base-event-seq i64)) -> VirtioInputStep
     (let ((n (len stream)))
       (if (not (fx= (fxand n 7) 0)) (vinp-err 2 st)

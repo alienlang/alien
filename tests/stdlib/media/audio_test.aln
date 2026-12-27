@@ -66,11 +66,15 @@
 (def- md5-chunks ((md fc/Md5) (s str) (p i64) (k i64)) -> fc/Md5
   (if (fx>= p (len s)) md (md5-chunks (fc/md5-update md (sub s p (if (fx> (fx+ p k) (len s)) (len s) (fx+ p k)))) s (fx+ p k) k)))
 
-;; CRC-8, CRC-16 and MD5 against published vectors, streaming MD5 against one-shot.
+;; CRC-8, CRC-16 and MD5 against published vectors, plus exact packed sample bytes.
 (def- test-checksums () -> bool
   (let* ((s "123456789") (tb (fc/crc16-table))
          (long (pcm/pack-signed-le (pcm/pcm-samples (gen 4 3000 1 32 44100)) 0 3000 4)))
     (and (fx= (fc/crc8 s 0 9) 244) (fx= (fc/crc16 tb s 0 9) 65256)
+         (equal (fc/hex-of (pcm/pack-signed-le (i64-vec-from-list (list 11 74565 -8388608 -2 99)) 1 4 3))
+                "452301000080feffff")
+         (equal (fc/hex-of (pcm/pack-signed-le (i64-vec-from-list (list 11 74565 -2 -8388608 99)) 1 4 3))
+                "452301feffff000080")
          (fx= (fc/crc16 tb long 0 (len long)) (fc/crc16-update (i64-vec-make 1 0) 0 long 0 (len long)))
          (equal (fc/md5-hex "") "d41d8cd98f00b204e9800998ecf8427e")
          (equal (fc/md5-hex "abc") "900150983cd24fb0d6963f7d28e17f72")
@@ -501,6 +505,15 @@
         ((res/Err _) nil))
       (match (audio/resample-sinc st 32000) ((res/Ok q) (near (audio/rms-dbfs q) (audio/rms-dbfs st) 0.5)) ((res/Err _) nil))
       (res/err-p (audio/resample-linear st 0)))))
+
+;; A wide final lane must keep the preceding channels in the rounded mean.
+(def- test-mixdown-wide-lanes () -> bool
+  (match (pcm/pcm-int 48000 3 32 (i64-vec-from-list (list 10 20 2147483648 -10 -20 -2147483649)))
+    ((res/Err _) nil)
+    ((res/Ok p)
+     (let ((mono (audio/mixdown p)))
+       (and (fx= (pcm/pcm-sample mono 0 0) 715827893)
+            (fx= (pcm/pcm-sample mono 1 0) -715827893))))))
 
 ;; Tests flac_lpc math, Tukey window, and quantizer safety on NaN/Inf and out-of-range parameters.
 (def- test-lpc-bounds () -> bool
@@ -942,5 +955,6 @@
     ((not (test-facade-convert)) "FAIL: test-facade-convert")
     ((not (test-inspect-long)) "FAIL: test-inspect-long")
     ((not (test-facade-dsp)) "FAIL: test-facade-dsp")
+    ((not (test-mixdown-wide-lanes)) "FAIL: test-mixdown-wide-lanes")
     ((not (test-lpc-bounds)) "FAIL: test-lpc-bounds")
     (t "ALL_TESTS_PASSED")))
