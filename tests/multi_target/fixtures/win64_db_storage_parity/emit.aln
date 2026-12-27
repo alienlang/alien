@@ -1,0 +1,85 @@
+;;; tests/multi_target/fixtures/win64_db_storage_parity/emit.aln -- deterministic output helpers for DB/storage parity fixtures
+
+(module emit
+  (export emit-line emit-kv emit-hex emit-ok emit-finish emit-digest hex-of flip-byte fnv61 must-db db-val db-row db-rows db-values)
+
+  (import str :as s)
+  (import result :as res)
+  (import db.types :as dbt)
+
+  ;; 32-bit FNV-1a byte hash (2^32 * 16777619 < 2^56, always within 61-bit fixnum range).
+  (def- fnv32-loop ((bs str) (i i64) (n i64) (h i64)) -> i64
+    (if (fx>= i n) h
+      (fnv32-loop bs (fx+ i 1) n (fxand (fx* (fxxor h (byte bs i)) 16777619) 4294967295))))
+
+  ;; Secondary 32-bit hash (djb2 XOR variant), combined with the low 28 bits of FNV-1a into a 60-bit hash.
+  (def- djb32-loop ((bs str) (i i64) (n i64) (h i64)) -> i64
+    (if (fx>= i n) h
+      (djb32-loop bs (fx+ i 1) n (fxand (fxxor (fx+ (fxshl h 5) h) (byte bs i)) 4294967295))))
+
+  (def fnv61 ((bs str)) -> i64
+    (fxor (fxshl (fxand (fnv32-loop bs 0 (len bs) 2166136261) 268435455) 32)
+          (djb32-loop bs 0 (len bs) 5381)))
+
+  ;; Emit key=len:fnv61(bs) line to stdout.
+  (def emit-digest ((k str) (bs str)) -> i64 !io
+    (emit-kv k (cat (str (len bs)) ":" (str (fnv61 bs)))))
+
+  ;; Hex-encode raw bytes as lowercase ASCII.
+  (def hex-of ((bs str)) -> str (s/bytes-to-hex bs))
+
+  ;; Copy of bs with byte at pos XORed with 0xFF.
+  (def flip-byte ((bs str) (pos i64)) -> str
+    (cat (sub bs 0 pos) (bytes-byte (fxxor (byte bs pos) 255)) (sub bs (fx+ pos 1) (len bs))))
+
+  ;; Emit a single LF-terminated line to stdout.
+  (def emit-line ((line str)) -> i64 !io
+    (progn (write-stdout (cat line "\n")) 0))
+
+  ;; Emit key=val line to stdout.
+  (def emit-kv ((k str) (v str)) -> i64 !io
+    (emit-line (cat k "=" v)))
+
+  ;; Emit key=len:hex(bs) line to stdout.
+  (def emit-hex ((k str) (bs str)) -> i64 !io
+    (emit-kv k (cat (str (len bs)) ":" (hex-of bs))))
+
+  ;; Unwrap a database result and fail the fixture on any unexpected error.
+  (def (must-db a) ((result (res/Result a dbt/DbErr))) -> a
+    (match result ((res/Ok x) x) ((res/Err e) (error (dbt/db-err-msg e)))))
+
+  ;; Encode one value with a type tag, exact float bits, and delimiter-safe strings.
+  (def db-val ((v dbt/DbVal)) -> str
+    (match v
+      ((dbt/DbReal f) (cat "R:" (str (f64->bits f))))
+      ((dbt/DbText s) (cat "T:" (hex-of s)))
+      ((dbt/DbBytes b) (cat "X:" (hex-of b)))
+      (_ (dbt/dbval-key-str v))))
+
+  ;; Render all columns, in order.
+  (def db-values ((vs (vec dbt/DbVal)) (i i64) (acc str)) -> str
+    (if (fx>= i (len vs)) acc
+      (db-values vs (fx+ i 1) (cat acc (if (fx= i 0) "" ",") (db-val (at vs i))))))
+
+  ;; Include the primary key even when it is also in the value vector.
+  (def db-row ((row dbt/DbRow)) -> str
+    (cat (str (dbt/dbrow-pk row)) "=" (db-values (dbt/dbrow-vals row) 0 "")))
+
+  ;; Render all rows, preserving the order returned by the operation.
+  (def db-rows ((rows (list dbt/DbRow)) (acc str)) -> str
+    (if (null rows) acc
+      (db-rows (cdr rows) (cat acc (if (equal acc "") "" ";") (db-row (car rows))))))
+
+  ;; Verify an independently known invariant; exits non-zero via error if violated.
+  (def emit-ok ((label str) (ok bool)) -> i64 !io
+    (if ok
+      (emit-line (cat "ok " label))
+      (error (cat "invariant failed: " label))))
+
+  ;; Emit the completion sentinel required by the parity harness.
+  (def emit-finish ((suite str) (checks i64)) -> i64 !io
+    (progn
+      (emit-line (cat "checks=" (str checks)))
+      (emit-line (cat "PASS " suite))
+      (emit-line "complete")
+      0)))

@@ -1,0 +1,207 @@
+;;; tests/multi_target/fixtures/win64_db_storage_parity/pager_disk.aln
+;;; Live on-disk db.pager parity fixture: 4 KiB slotted-page B+Tree splits/cascades/deletes/range scans,
+;;; real FlushFileBuffers/fdatasync (sync=1), physiological redo WAL crash recovery & torn-tail truncation,
+;;; page CRC32C fault detection (PG-ERR-CRC), truncated DB rejection (PG-ERR-CORRUPT), and bidirectional
+;;; cross-platform binary file roundtrip (Linux <-> Win64).
+;;; Modes:
+;;;   write <workdir>
+;;;   verify-import <import-dir>
+
+(import db.pager :as pg)
+(import emit :as em)
+
+;; Scattered key permutation of 0..n-1 (7919 is coprime with n=4000).
+(def- key-at ((i i64) (n i64)) -> i64 (fxmod (fx* i 7919) n))
+
+;; Model value for live key k after update pass.
+(def- model-val ((k i64)) -> i64 (if (fx= (fxmod k 3) 0) (fx+ (fx* k 7) 2) (fx+ (fx* k 3) 1)))
+
+;; Live predicate after delete pass (every 5th key deleted).
+(def- live-p ((k i64)) -> bool (not (fx= (fxmod k 5) 0)))
+
+;; Insert n scattered keys with initial value 3k+1, committing every 200 puts.
+(def- load-keys ((st !i64-vec) (i i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i n) (pg/pager-commit st)
+    (let* ((k (key-at i n))
+           ((s1 !i64-vec) (pg/pager-put st k (fx+ (fx* k 3) 1))))
+      (load-keys (if (fx= (fxmod i 200) 199) (pg/pager-commit s1) s1) (fx+ i 1) n))))
+
+;; Update every 3rd key and delete every 5th key, committing every 250 steps.
+(def- mutate-keys ((st !i64-vec) (i i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i n) (pg/pager-commit st)
+    (let* ((k (key-at i n))
+           ((s1 !i64-vec) (if (fx= (fxmod k 3) 0) (pg/pager-put st k (fx+ (fx* k 7) 2)) st))
+           ((s2 !i64-vec) (if (fx= (fxmod k 5) 0) (pg/pager-del s1 k) s1)))
+      (mutate-keys (if (fx= (fxmod i 250) 249) (pg/pager-commit s2) s2) (fx+ i 1) n))))
+
+;; Count keys 0..n-1 that disagree with the model; stores mismatch count in scan-n register.
+(def- verify-model ((st !i64-vec) (k i64) (n i64) (bad i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= k n) (i64-vec-set st (pg/pager-ix-scan-n) bad)
+    (let* (((s1 !i64-vec) (pg/pager-get st k))
+           (found (fx= (i64-vec-ref s1 (pg/pager-ix-found)) 1))
+           (ok (if (live-p k) (and found (fx= (i64-vec-ref s1 (pg/pager-ix-val)) (model-val k))) (not found))))
+      (verify-model s1 (fx+ k 1) n (if ok bad (fx+ bad 1))))))
+
+;; Insert contiguous keys lo..hi-1 with value k*11, committing every step.
+(def- put-seq ((st !i64-vec) (k i64) (hi i64) (step i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= k hi) st
+    (let* (((s1 !i64-vec) (pg/pager-put st k (fx* k 11)))
+           ((s2 !i64-vec) (if (and (fx> step 0) (fx= (fxmod (fx+ k 1) step) 0)) (pg/pager-commit s1) s1)))
+      (put-seq s2 (fx+ k 1) hi step))))
+
+;; Verify contiguous keys 0..n-1 have value k*11 and n..extra-1 are absent; mismatch count in scan-n.
+(def- verify-seq ((st !i64-vec) (k i64) (n i64) (extra i64) (bad i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= k extra) (i64-vec-set st (pg/pager-ix-scan-n) bad)
+    (let* (((s1 !i64-vec) (pg/pager-get st k))
+           (found (fx= (i64-vec-ref s1 (pg/pager-ix-found)) 1))
+           (ok (if (fx< k n) (and found (fx= (i64-vec-ref s1 (pg/pager-ix-val)) (fx* k 11))) (not found))))
+      (verify-seq s1 (fx+ k 1) n extra (if ok bad (fx+ bad 1))))))
+
+;; Read all keys 0..n-1 to force reading every data page (triggers PG-ERR-CRC on a corrupted page).
+(def- probe-crc ((st !i64-vec) (k i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (or (fx>= k n) (not (fx= (i64-vec-ref st (pg/pager-ix-err)) 0))) st
+    (probe-crc (pg/pager-get st k) (fx+ k 1) n)))
+
+;; Section 1: 4000-key B+Tree splits/merges/eviction churn/range scans with sync=1 (FlushFileBuffers/fdatasync).
+(def- run-main-btree ((dir str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((n 4000)
+         ((s0 !i64-vec) (pg/pager-open dir 8 1))
+         ((s1 !i64-vec) (load-keys s0 0 n))
+         (rows-after-load (i64-vec-ref s1 (pg/pager-ix-rows)))
+         ((s2 !i64-vec) (mutate-keys s1 0 n))
+         ((s3 !i64-vec) (pg/pager-checkpoint s2))
+         ((s4 !i64-vec) (verify-model s3 0 n 0))
+         (bad1 (i64-vec-ref s4 (pg/pager-ix-scan-n)))
+         (ev1 (i64-vec-ref s4 (pg/pager-ix-evicts)))
+         (ht1 (i64-vec-ref s4 (pg/pager-ix-height)))
+         (np1 (i64-vec-ref s4 (pg/pager-ix-npages)))
+         ((s5 !i64-vec) (pg/pager-scan-range s4 200 1200 10000))
+         (sc-n (i64-vec-ref s5 (pg/pager-ix-scan-n)))
+         (sc-sum (i64-vec-ref s5 (pg/pager-ix-val)))
+         (e1 (i64-vec-ref s5 (pg/pager-ix-err)))
+         (rc1 (pg/pager-close s5))
+         ;; Reopen and re-verify every key from disk.
+         ((r0 !i64-vec) (pg/pager-open dir 8 1))
+         ((r1 !i64-vec) (verify-model r0 0 n 0))
+         (bad2 (i64-vec-ref r1 (pg/pager-ix-scan-n)))
+         (rows2 (i64-vec-ref r1 (pg/pager-ix-rows)))
+         ;; Commit a row after the checkpoint and leave it only in the exported WAL.
+         ((r2 !i64-vec) (pg/pager-commit (pg/pager-put r1 9000 44444)))
+         (export-err (i64-vec-ref r2 (pg/pager-ix-err)))
+         (rc2 (pg/pager-crash-close r2))
+         (db-bytes (read-file (cat dir "/pager.db")))
+         (wal-bytes (read-file (cat dir "/pager.wal"))))
+    (em/emit-ok "pager.load-4000" (fx= rows-after-load n))
+    (em/emit-ok "pager.crud-evict-height" (and (fx= bad1 0) (fx= e1 0) (fx>= ev1 80) (fx>= ht1 2)))
+    (em/emit-ok "pager.reopen-exact" (and (fx= rc1 0) (fx= rc2 0) (fx= bad2 0) (fx= rows2 3200)))
+    (em/emit-ok "pager.export-wal" (and (fx= export-err 0) (fx> (len wal-bytes) 0)))
+    (em/emit-kv "pager.main" (cat (str rows2) ":" (str ht1) ":" (str np1) ":" (str sc-n) ":" (str sc-sum)))
+    (em/emit-digest "pager.db" db-bytes)
+    (em/emit-digest "pager.wal" wal-bytes)
+    4))
+
+;; Section 2: Crash before checkpoint + uncommitted tail + torn garbage bytes -> WAL replay & truncation.
+(def- run-crash-recovery ((dir str)) -> i64 (!io !fs !fs-ro !try)
+  (let* (((s0 !i64-vec) (pg/pager-open dir 16 0))
+         ((s1 !i64-vec) (pg/pager-checkpoint (pg/pager-commit (put-seq s0 0 300 100))))
+         ((s2 !i64-vec) (pg/pager-commit (put-seq s1 300 500 50)))
+         ;; Uncommitted staged puts 500..549 must NOT survive crash.
+         ((s3 !i64-vec) (put-seq s2 500 550 0))
+         (crc0 (pg/pager-crash-close s3))
+         ;; Append a torn block after the last committed WAL block.
+         (wpath (cat dir "/pager.wal"))
+         (w0 (read-file wpath))
+         (torn (cat w0 "TORN-GARBAGE-BYTES-1234567890-ABCDEFG"))
+         (wrote (bytes-write-file torn wpath 420))
+         ;; Opening replays the valid prefix and checkpoints it, leaving a zero-length WAL.
+         ((r0 !i64-vec) (pg/pager-open dir 16 0))
+         (wal-after-open (len (read-file wpath)))
+         ((r1 !i64-vec) (verify-seq r0 0 500 550 0))
+         (bad (i64-vec-ref r1 (pg/pager-ix-scan-n)))
+         (rows (i64-vec-ref r1 (pg/pager-ix-rows)))
+         (err (i64-vec-ref r1 (pg/pager-ix-err)))
+         (rc1 (pg/pager-close r1)))
+    (em/emit-ok "pager.crash-torn-wal-replay" (and (fx= crc0 0) wrote (fx> (len w0) 0) (fx= wal-after-open 0)
+           (fx= rc1 0) (fx= err 0) (fx= bad 0) (fx= rows 500)))
+    (em/emit-kv "pager.crash" (cat (str rows) ":" (str bad) ":" (str err) ":" (str (len w0)) ":" (str (len torn)) ":" (str wal-after-open)))
+    1))
+
+;; Section 3: Error paths (bit-flip CRC32C -> PG-ERR-CRC, truncated pager.db -> PG-ERR-CORRUPT, bulk-load errors).
+(def- run-error-paths ((dir str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((_mk (sys-mkdir dir))
+         (d-crc (cat dir "/crc"))
+         ((s0 !i64-vec) (pg/pager-open d-crc 8 0))
+         ((s1 !i64-vec) (pg/pager-checkpoint (pg/pager-commit (put-seq s0 0 400 100))))
+         (_c1 (pg/pager-close s1))
+         ;; Flip a byte in data page 2 (offset 8192 + 100).
+         (p-crc (cat d-crc "/pager.db"))
+         (raw1 (read-file p-crc))
+         (_w1 (bytes-write-file (em/flip-byte raw1 8292) p-crc 420))
+         ((r0 !i64-vec) (pg/pager-open d-crc 8 0))
+         ((r1 !i64-vec) (probe-crc r0 0 400))
+         (e-crc (i64-vec-ref r1 (pg/pager-ix-err)))
+         (_c2 (pg/pager-close r1))
+         ;; Truncated pager.db (not a multiple of 4096) -> PG-ERR-CORRUPT.
+         (d-tr (cat dir "/trunc"))
+         ((t0 !i64-vec) (pg/pager-open d-tr 8 0))
+         ((t1 !i64-vec) (pg/pager-checkpoint (pg/pager-commit (put-seq t0 0 50 50))))
+         (_c3 (pg/pager-close t1))
+         (p-tr (cat d-tr "/pager.db"))
+         (raw2 (read-file p-tr))
+         (_w2 (bytes-write-file (sub raw2 0 5000) p-tr 420))
+         ((t2 !i64-vec) (pg/pager-open d-tr 8 0))
+         (e-tr (i64-vec-ref t2 (pg/pager-ix-err)))
+         (_c4 (pg/pager-close t2))
+         ;; Bulk load unsorted keys -> PG-BULK-UNSORTED.
+         (d-bk (cat dir "/bulk"))
+         ((b0 !i64-vec) (pg/pager-open d-bk 8 0))
+         ((b1 !i64-vec) (pg/pager-bulk-load b0 (i64-vec-from-list (list 10 5 20)) (i64-vec-from-list (list 1 2 3))))
+         (e-bk (i64-vec-ref b1 (pg/pager-ix-val)))
+         (f-bk (i64-vec-ref b1 (pg/pager-ix-found)))
+         (_c5 (pg/pager-close b1)))
+    (em/emit-ok "pager.err-crc" (fx= e-crc (pg/PG-ERR-CRC)))
+    (em/emit-ok "pager.err-corrupt-trunc" (fx= e-tr (pg/PG-ERR-CORRUPT)))
+    (em/emit-ok "pager.err-bulk-unsorted" (and (fx= f-bk 0) (fx= e-bk (pg/PG-BULK-UNSORTED))))
+    (em/emit-kv "pager.errs" (cat (str e-crc) ":" (str e-tr) ":" (str e-bk)))
+    3))
+
+;; Verify the imported DB and its WAL-only row, then mutate, checkpoint, and reopen.
+(def- run-verify-import ((dir str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((wal (read-file (cat dir "/pager.wal")))
+         ((r0 !i64-vec) (pg/pager-open dir 8 1))
+         ((replayed !i64-vec) (pg/pager-get r0 9000))
+         (wal-found (i64-vec-ref replayed (pg/pager-ix-found)))
+         (wal-val (i64-vec-ref replayed (pg/pager-ix-val)))
+         ((r1 !i64-vec) (verify-model replayed 0 4000 0))
+         (bad0 (i64-vec-ref r1 (pg/pager-ix-scan-n)))
+         (rows0 (i64-vec-ref r1 (pg/pager-ix-rows)))
+         ;; Add 3 new keys and checkpoint back to disk.
+         ((r2 !i64-vec) (pg/pager-put r1 9001 11111))
+         ((r3 !i64-vec) (pg/pager-put r2 9002 22222))
+         ((r4 !i64-vec) (pg/pager-put r3 9003 33333))
+         ((r5 !i64-vec) (pg/pager-checkpoint (pg/pager-commit r4)))
+         (err1 (i64-vec-ref r5 (pg/pager-ix-err)))
+         (rc1 (pg/pager-close r5))
+         ((v0 !i64-vec) (pg/pager-open dir 8 1))
+         ((v1 !i64-vec) (pg/pager-get v0 9002))
+         (got9002 (i64-vec-ref v1 (pg/pager-ix-val)))
+         (rows1 (i64-vec-ref v1 (pg/pager-ix-rows)))
+         (rc2 (pg/pager-close v1))
+         (db-bytes (read-file (cat dir "/pager.db"))))
+    (em/emit-ok "pager.import-verified" (and (fx> (len wal) 0) (fx= wal-found 1) (fx= wal-val 44444)
+           (fx= bad0 0) (fx= rows0 3201) (fx= err1 0) (fx= rc1 0) (fx= rc2 0)))
+    (em/emit-ok "pager.import-mutated" (and (fx= rows1 3204) (fx= got9002 22222)))
+    (em/emit-kv "pager.import" (cat (str rows0) ":" (str rows1) ":" (str wal-val) ":" (str got9002)))
+    (em/emit-digest "pager.import-db" db-bytes)
+    (em/emit-finish "pager_disk_import" 2)))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+  (let* ((args (cli-args))
+         (mode (car args))
+         (dir (nth 1 args)))
+    (if (equal mode "verify-import")
+      (run-verify-import dir)
+      (let* ((c1 (run-main-btree (cat dir "/export")))
+             (c2 (run-crash-recovery (cat dir "/crash")))
+             (c3 (run-error-paths (cat dir "/faults"))))
+        (em/emit-finish "pager_disk" (fx+ c1 (fx+ c2 c3)))))))

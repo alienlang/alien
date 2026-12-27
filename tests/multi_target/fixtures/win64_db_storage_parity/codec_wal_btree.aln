@@ -1,0 +1,277 @@
+;;; tests/multi_target/fixtures/win64_db_storage_parity/codec_wal_btree.aln
+;;; Exercises db.types (binary codecs, 61-bit checked math, CRC32C), db.rowpack (flat row/chunk/group binary codec
+;;; & ReadCache), db.btree (OrdTree AVL & IntOrdTree packed B+Tree splits/deletes/range scans), db.wal (ADBM manifest,
+;;; ADBC checkpoint, ADBW WAL frame codec, replay FSM, torn-tail truncation, wal-salvage), and db.cidx (composite keys).
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.btree :as bt)
+(import db.store :as st)
+(import db.wal :as wal)
+(import db.rowpack :as rp)
+(import db.cidx :as cx)
+(import emit :as em)
+
+;; Schema for test table "items" (id, tag, amount, score, note, raw) with secondary hash & ordered indexes.
+(def- items-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 1 "items" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "")
+          (dbt/make-coldef "tag" 'str nil "")
+          (dbt/make-coldef "amount" 'i64 nil "")
+          (dbt/make-coldef "score" 'f64 t "")
+          (dbt/make-coldef "note" 'str t "")
+          (dbt/make-coldef "raw" 'bytes t ""))
+    (list (dbt/make-indexdef "idx_tag" "tag" nil)
+          (dbt/make-indexdef "idx_amount" "amount" t))
+    'wal))
+
+;; Build one items row.
+(def- mk-item ((id i64) (tag str) (amt i64) (sc f64) (note str) (raw str)) -> dbt/DbRow
+  (dbt/make-dbrow id
+    (vec (dbt/DbInt id) (dbt/DbText tag) (dbt/DbInt amt) (dbt/DbReal sc) (dbt/DbText note) (dbt/DbBytes raw))))
+
+;; Deterministic scattered key permutation.
+(def- perm-key ((i i64) (n i64)) -> i64 (fxmod (fx* i 104729) n))
+
+;; Build OrdTree with n scattered entries, including duplicate values with distinct PKs.
+(def- build-ord ((tr bt/OrdTree) (i i64) (n i64)) -> bt/OrdTree
+  (if (fx>= i n) tr
+    (let* ((k (perm-key i n))
+           (v (dbt/DbInt (fx- (fxmod k 199) 100))))
+      (build-ord (bt/ord-insert tr v k) (fx+ i 1) n))))
+
+;; Delete every 3rd key from OrdTree.
+(def- del-ord ((tr bt/OrdTree) (i i64) (n i64)) -> bt/OrdTree
+  (if (fx>= i n) tr
+    (let* ((k (perm-key i n))
+           (v (dbt/DbInt (fx- (fxmod k 199) 100))))
+      (del-ord (if (fx= (fxmod k 3) 0) (bt/ord-delete tr v k) tr) (fx+ i 1) n))))
+
+;; Build IntOrdTree with n scattered (val, pk) entries.
+(def- build-iord ((tr bt/IntOrdTree) (i i64) (n i64)) -> bt/IntOrdTree
+  (if (fx>= i n) tr
+    (let ((k (perm-key i n)))
+      (build-iord (bt/iord-insert tr (fx- (fx* (fxmod k 313) 17) 2500) k) (fx+ i 1) n))))
+
+;; Delete every 4th key from IntOrdTree.
+(def- del-iord ((tr bt/IntOrdTree) (i i64) (n i64)) -> bt/IntOrdTree
+  (if (fx>= i n) tr
+    (let ((k (perm-key i n)))
+      (del-iord (if (fx= (fxmod k 4) 0) (bt/iord-delete tr (fx- (fx* (fxmod k 313) 17) 2500) k) tr) (fx+ i 1) n))))
+
+;; Fold a list of integers into a deterministic checksum string.
+(def- sum-ints ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sum-ints (cdr xs) (fx+ (fx* acc 31) (car xs)))))
+
+;; Section 1: db.types codecs, 61-bit checked math, Castagnoli CRC32C, error paths.
+(def- run-types () -> i64 !io
+  (let* ((u16b (dbt/enc-u16 4660))
+         (u32b (dbt/enc-u32 305419896))
+         (u60b (em/must-db (dbt/enc-u60 (dbt/DB-U60-MAX))))
+         (i61lo (em/must-db (dbt/enc-i61 (dbt/DB-I61-MIN))))
+         (i61hi (em/must-db (dbt/enc-i61 (dbt/DB-I61-MAX))))
+         (bin-raw (cat (bytes-byte 0) "A\r\n" (bytes-byte 255) (bytes-byte 0)))
+         (row (mk-item 42 "alpha" -987654321 3.141592653589793 "line1\nline2" bin-raw))
+         (row-enc (em/must-db (dbt/enc-dbrow 1 row)))
+         (row-dec (dbt/dec-dbrow row-enc))
+         (crc-std (dbt/crc32c "123456789"))
+         (crc-empty (dbt/crc32c ""))
+         (crc-row (dbt/crc32c row-enc))
+         (crc-fold (dbt/crc32c-fold-dbrow (dbt/crc32c-make-table) 4294967295 1 row))
+         (add-ok (dbt/db-i64-add 1000000 234567))
+         (add-ovf (dbt/db-i64-add (dbt/DB-I61-MAX) 1))
+         (sub-ovf (dbt/db-i64-sub (dbt/DB-I61-MIN) 1))
+         (mul-ovf (dbt/db-i64-mul 10000000000 10000000000))
+         (dec-trunc (dbt/dec-dbrow (sub row-enc 0 5)))
+         (bad-utf8 (not (dbt/utf8-valid-p (cat (bytes-byte 255) (bytes-byte 254)))))
+         (has-nul (dbt/has-nul-byte-p bin-raw)))
+    (em/emit-ok "types.crc32c-rfc3720" (fx= crc-std 3808858755))
+    (em/emit-ok "types.crc32c-empty" (fx= crc-empty 0))
+    (em/emit-ok "types.dec-u16" (match (dbt/dec-u16 u16b 0) ((res/Ok v) (fx= v 4660)) ((res/Err _) nil)))
+    (em/emit-ok "types.dec-u32" (match (dbt/dec-u32 u32b 0) ((res/Ok v) (fx= v 305419896)) ((res/Err _) nil)))
+    (em/emit-ok "types.dec-u60" (match (dbt/dec-u60 u60b 0) ((res/Ok v) (fx= v (dbt/DB-U60-MAX))) ((res/Err _) nil)))
+    (em/emit-ok "types.dec-i61-bounds"
+      (and (match (dbt/dec-i61 i61lo 0) ((res/Ok v) (fx= v (dbt/DB-I61-MIN))) ((res/Err _) nil))
+           (match (dbt/dec-i61 i61hi 0) ((res/Ok v) (fx= v (dbt/DB-I61-MAX))) ((res/Err _) nil))))
+    (em/emit-ok "types.row-roundtrip"
+      (match row-dec
+        ((res/Ok pr) (and (fx= (car pr) 1) (fx= (dbt/dbrow-pk (cdr pr)) 42)
+                          (equal (em/must-db (dbt/enc-dbrow 1 (cdr pr))) row-enc)))
+        ((res/Err _) nil)))
+    (em/emit-ok "types.checked-math-errors"
+      (and (equal add-ok (res/Ok 1234567)) (res/err-p add-ovf) (res/err-p sub-ovf) (res/err-p mul-ovf)))
+    (em/emit-ok "types.decode-trunc-error" (and (res/err-p dec-trunc) bad-utf8 has-nul))
+    (em/emit-hex "types.u16" u16b)
+    (em/emit-hex "types.u32" u32b)
+    (em/emit-hex "types.u60" u60b)
+    (em/emit-hex "types.i61lo" i61lo)
+    (em/emit-hex "types.i61hi" i61hi)
+    (em/emit-hex "types.row-enc" row-enc)
+    (em/emit-kv "types.crc" (cat (str crc-std) "," (str crc-row) "," (str crc-fold)))
+    9))
+
+;; Preserve the bytes and boundaries of every chunk.
+(def- chunk-bytes ((xs (list str)) (acc str)) -> str
+  (if (null xs) acc
+    (chunk-bytes (cdr xs) (cat acc (em/hex-of (car xs)) ":"))))
+
+;; Section 2: db.rowpack flat row binary codec, chunks, groups, bounded errors, corruption rejection, ReadCache.
+(def- run-rowpack () -> i64 !io
+  (let* ((r1 (mk-item 1 "a" 10 -0.0 "hello" (cat (bytes-byte 0) (bytes-byte 1))))
+         (r2 (mk-item 2 "b" (dbt/DB-I61-MAX) 1.5 "" "xyz"))
+         (r3 (dbt/make-dbrow 3 (vec (dbt/DbInt 3) (dbt/DbNull) (dbt/DbBool t) (dbt/DbBool nil) (dbt/DbReal 2.25) (dbt/DbText "c"))))
+         (rows (list r1 r2 r3))
+         (packed (strbuf-to-str (rp/rowpack-push-rows! (strbuf-new 128) rows)))
+         (chunks-pr (rp/rowpack-pack-rows-chunks rows 3840))
+         (chunks (car chunks-pr))
+         (gmap (put (put (map) 10 (list r1 r2)) 20 (list r3)))
+         (gchunks (car (rp/rowpack-pack-groups-chunks gmap 3840)))
+         (bounded-err (rp/rowpack-pack-rows-chunks-bounded rows 3840 1 16))
+         (read-ok (rp/rowpack-read-rows packed 0))
+         (corrupt-err (rp/rowpack-read-row (em/flip-byte packed 10) 0))
+         (rc0 (rp/read-cache-empty 7))
+         (k1 (rp/read-cache-key-get 1 1))
+         (rc1 (rp/read-cache-put rc0 7 k1 chunks (cdr chunks-pr)))
+         (hit (rp/read-cache-get rc1 7 k1)))
+    (em/emit-ok "rowpack.read-rows" (let ((pr (match read-ok ((res/Ok pr) pr) ((res/Err e) (error e)))))
+      (and (fx= (cdr pr) (len packed)) (equal (em/db-rows (car pr) "") (em/db-rows rows "")))))
+    (em/emit-ok "rowpack.chunks-kind2" (and (pairp chunks) (rp/rowpack-chunk-kind2-p (car chunks))))
+    (em/emit-ok "rowpack.groups-kind4" (and (pairp gchunks) (rp/rowpack-chunk-kind4-p (car gchunks))))
+    (em/emit-ok "rowpack.bounded-err" (res/err-p bounded-err))
+    (em/emit-ok "rowpack.corrupt-err" (res/err-p corrupt-err))
+    (em/emit-ok "rowpack.cache-hit" (and (not (null hit)) (equal hit chunks)))
+    (em/emit-hex "rowpack.packed" packed)
+    (em/emit-digest "rowpack.chunks" (chunk-bytes chunks ""))
+    (em/emit-digest "rowpack.groups" (chunk-bytes gchunks ""))
+    (em/emit-kv "rowpack.crc" (str (dbt/crc32c packed)))
+    6))
+
+;; Section 3: db.btree OrdTree (AVL) & IntOrdTree (packed B+Tree) splits, deletes, asc/desc range scans.
+(def- run-btree () -> i64 !io
+  (let* ((n 1800)
+         (o1 (build-ord (bt/ord-empty) 0 n))
+         (o2 (del-ord o1 0 n))
+         (r-asc (bt/ord-range o2 (dbt/DbInt -20) (dbt/DbInt 20) 50))
+         (r-desc (bt/ord-range-desc o2 (dbt/DbInt -20) (dbt/DbInt 20) 50))
+         (r-after (bt/ord-range-after o2 (dbt/DbInt -20) (dbt/DbInt 20) (dbt/DbInt 0) 0 25))
+         (eq0 (bt/ord-eq-pks o2 (dbt/DbInt 0)))
+         (io1 (build-iord (bt/iord-empty) 0 n))
+         (io2 (del-iord io1 0 n))
+         (top15 (bt/iord-top-desc io2 15))
+         (irng (bt/iord-range-desc io2 -500 500 40)))
+    (em/emit-ok "btree.ord-size-insert" (fx= (bt/ord-size o1) n))
+    (em/emit-ok "btree.ord-size-delete" (fx= (bt/ord-size o2) (fx- n (fx/ (fx+ n 2) 3))))
+    (em/emit-ok "btree.iord-size-insert" (fx= (bt/iord-size io1) n))
+    (em/emit-ok "btree.iord-size-delete" (fx= (bt/iord-size io2) (fx- n (fx/ (fx+ n 3) 4))))
+    (em/emit-ok "btree.ord-range-nonempty" (and (fx= (len r-asc) 50) (fx= (len r-desc) 50) (pairp eq0)))
+    (em/emit-ok "btree.iord-range-nonempty" (and (fx= (len top15) 15) (fx= (len irng) 40)))
+    (em/emit-kv "btree.ord"
+      (cat (str (bt/ord-size o2)) ":" (str (bt/ord-height o2)) ":" (str (sum-ints r-asc 0)) ":" (str (sum-ints r-desc 0))
+           ":" (str (sum-ints r-after 0)) ":" (str (sum-ints eq0 0))))
+    (em/emit-kv "btree.iord"
+      (cat (str (bt/iord-size io2)) ":" (str (sum-ints top15 0)) ":" (str (sum-ints irng 0))))
+    6))
+
+;; Encode the complete recovered snapshot, including actual rows and schema.
+(def- replay-snapshot ((out (res/Result wal/WalRecovery dbt/DbErr))) -> str
+  (em/must-db (wal/ckpt-encode (wal/walrecovery-snap (em/must-db out)) 1)))
+
+;; Section 4: db.wal manifest/checkpoint/WAL frame codecs, replay FSM, torn-tail truncation, salvage, error paths.
+(def- run-wal () -> i64 !io
+  (let* ((uuid "w69waluuid012345")
+         (man (wal/make-manifest uuid 3 42 7))
+         (man-b (em/must-db (wal/manifest-encode man)))
+         (man-ok (wal/manifest-decode man-b))
+         (man-bad (wal/manifest-decode (em/flip-byte man-b 12)))
+         (s0 (st/db-empty-snap uuid))
+         (s1 (em/must-db (st/db-create-table s0 (items-schema))))
+         (r1 (mk-item 1 "k1" 100 1.25 "one" "b1"))
+         (r2 (mk-item 2 "k2" 200 2.5 "two" "b2"))
+         (r3 (mk-item 3 "k3" 300 3.75 "three" "b3"))
+         (s2 (em/must-db (st/db-snap-put s1 1 r1)))
+         (ckpt-man (wal/make-manifest uuid 1 0 0))
+         (ckpt-b (em/must-db (wal/ckpt-encode s2 1)))
+         (ckpt-ok (wal/ckpt-decode ckpt-b ckpt-man))
+         (ckpt-bad (wal/ckpt-decode (em/flip-byte ckpt-b 20) ckpt-man))
+         (hdr-b (em/must-db (wal/wal-header-encode uuid 1)))
+         (hdr-ok (wal/wal-header-decode hdr-b uuid 1))
+         ;; Encode 2 committed transactions after s0: schema+r1+r2, then put r3 + del r1.
+         (ops1 (list (st/TxnSchemaReg (items-schema)) (st/TxnPut 1 1 r1) (st/TxnPut 1 2 r2)))
+         (tx1-b (em/must-db (wal/wal-encode-txn s0 1 1 ops1)))
+         (s-after1 (em/must-db (st/db-snap-put s2 1 r2)))
+         (ops2 (list (st/TxnPut 1 3 r3) (st/TxnDel 1 1)))
+         (tx2-b (em/must-db (wal/wal-encode-txn s-after1 6 2 ops2)))
+         (full-wal (cat hdr-b tx1-b tx2-b))
+         ;; Torn tail: append a partial frame (29 bytes of tx1) to simulate crash mid-write.
+         (torn-wal (cat full-wal (sub tx1-b 0 29)))
+         ;; Corrupt mid-frame CRC inside tx2.
+         (bad-wal (cat hdr-b tx1-b (em/flip-byte tx2-b 8)))
+         (rep-full (wal/wal-replay s0 1 full-wal))
+         (rep-torn (wal/wal-replay s0 1 torn-wal))
+         (rep-bad (wal/wal-replay s0 1 bad-wal))
+         (salv (wal/wal-salvage s0 1 torn-wal)))
+    (em/emit-ok "wal.manifest-roundtrip"
+      (match man-ok ((res/Ok m) (and (equal (wal/manifest-db-uuid m) uuid) (fx= (wal/manifest-epoch m) 3) (fx= (wal/manifest-ckpt-lsn m) 42))) ((res/Err _) nil)))
+    (em/emit-ok "wal.manifest-crc-reject" (res/err-p man-bad))
+    (em/emit-ok "wal.ckpt-roundtrip"
+      (and (equal (em/must-db (wal/ckpt-encode (em/must-db ckpt-ok) 1)) ckpt-b) (res/err-p ckpt-bad)))
+    (em/emit-ok "wal.header-roundtrip" (em/must-db hdr-ok))
+    (em/emit-ok "wal.replay-full"
+      (match rep-full
+        ((res/Ok wr)
+         (let ((sn (wal/walrecovery-snap wr)))
+           (and (fx= (st/db-snap-count sn 1) 2) (not (wal/walrecovery-needs-rollover wr)) (fx= (wal/walrecovery-truncated-bytes wr) 0))))
+        ((res/Err _) nil)))
+    (em/emit-ok "wal.replay-torn-tail"
+      (match rep-torn
+        ((res/Ok wr)
+         (and (fx= (st/db-snap-count (wal/walrecovery-snap wr) 1) 2)
+              (wal/walrecovery-needs-rollover wr)
+              (fx= (wal/walrecovery-truncated-bytes wr) 29)))
+        ((res/Err _) nil)))
+    (em/emit-ok "wal.replay-bad-crc" (res/err-p rep-bad))
+    (em/emit-ok "wal.salvage-torn"
+      (match salv
+        ((res/Ok wr)
+         (and (fx= (st/db-snap-count (wal/walrecovery-snap wr) 1) 2)
+              (fx= (wal/walrecovery-last-valid-off wr) (len full-wal))))
+        ((res/Err _) nil)))
+    (em/emit-hex "wal.manifest" man-b)
+    (em/emit-digest "wal.ckpt" ckpt-b)
+    (em/emit-digest "wal.full" full-wal)
+    (em/emit-hex "wal.header" hdr-b)
+    (em/emit-digest "wal.replay" (replay-snapshot rep-full))
+    (em/emit-digest "wal.replay-torn" (replay-snapshot rep-torn))
+    (em/emit-digest "wal.salvage" (replay-snapshot salv))
+    8))
+
+;; Section 5: db.cidx composite ordered index key encoding, seeks, prefix/range scans, UNIQUE conflict.
+(def- run-cidx () -> i64 !io
+  (let* ((c0 (cx/cidx-create "idx_tag_amt" 1 (list 1 2) nil))
+         (c1 (em/must-db (cx/cidx-put c0 (mk-item 1 "a" 10 0.0 "" ""))))
+         (c2 (em/must-db (cx/cidx-put c1 (mk-item 2 "a" 20 -0.0 "" ""))))
+         (c3 (em/must-db (cx/cidx-put c2 (mk-item 3 "b" 5 1.0 "" ""))))
+         (c4 (em/must-db (cx/cidx-put c3 (mk-item 4 "a" -5 2.0 "" ""))))
+         (pref (cx/cidx-prefix-scan c4 (list (dbt/DbText "a")) 10))
+         (seek (cx/cidx-seek c4 (list (dbt/DbText "a") (dbt/DbInt 10))))
+         (rng (cx/cidx-range-scan c4 (list (dbt/DbText "a")) (dbt/DbInt 0) (dbt/DbInt 25) 10))
+         (u0 (cx/cidx-create "uniq_tag_amt" 1 (list 1 2) t))
+         (u1 (em/must-db (cx/cidx-put u0 (mk-item 1 "a" 10 0.0 "" ""))))
+         (u-dup (cx/cidx-put u1 (mk-item 2 "a" 10 0.0 "" "")))
+         (neg0 (cx/cidx-enc-one (dbt/DbReal -0.0)))
+         (pos0 (cx/cidx-enc-one (dbt/DbReal 0.0))))
+    (em/emit-ok "cidx.prefix" (equal pref (list 4 1 2)))
+    (em/emit-ok "cidx.seek" (equal seek (list 1)))
+    (em/emit-ok "cidx.range" (equal rng (list 1 2)))
+    (em/emit-ok "cidx.unique-conflict" (res/err-p u-dup))
+    (em/emit-ok "cidx.zero-eq" (equal neg0 pos0))
+    (em/emit-hex "cidx.key" (cx/cidx-encode-key (list (dbt/DbText (cat "x" (bytes-byte 0) "y")) (dbt/DbInt -42)) 99))
+    5))
+
+(def xa-cli-main () -> i64 !io
+  (let* ((c1 (run-types))
+         (c2 (run-rowpack))
+         (c3 (run-btree))
+         (c4 (run-wal))
+         (c5 (run-cidx)))
+    (em/emit-finish "codec_wal_btree" (fx+ c1 (fx+ c2 (fx+ c3 (fx+ c4 c5)))))))

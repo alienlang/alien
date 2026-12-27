@@ -1,0 +1,272 @@
+;;; tests/multi_target/fixtures/win64_db_storage_parity/mvcc_ssi_branch_aql.aln
+;;; Exercises db.store (MVCC, ColSegment SIMD sums, First-Committer-Wins SI), db.ssi (Cahill SSI write-skew SQLSTATE 40001),
+;;; db.branch (O(1) fork/diff/3-way merge & conflicts), db.aql & db.sql_render (joins, windows, aggregates and DDL/SQL),
+;;; db.jsonb (AJNB v1 binary + expr index), db.fts/db.fts_codec (AFTS v1 BM25), and db.backup_enc (ADBE v1 ChaCha20 & AES-GCM-SIV).
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.ssi :as ssi)
+(import db.branch :as br)
+(import db.aql :as aq)
+(import db.sql_render :as sr)
+(import db.jsonb :as jb)
+(import db.fts :as fts)
+(import db.backup_enc :as benc)
+(import emit :as em)
+
+(def- acct-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 1 "accts" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "")
+          (dbt/make-coldef "dept" 'str nil "")
+          (dbt/make-coldef "bal" 'i64 nil "")
+          (dbt/make-coldef "rate" 'f64 nil ""))
+    (list (dbt/make-indexdef "idx_dept" "dept" nil)
+          (dbt/make-indexdef "idx_bal" "bal" t))
+    'wal))
+
+(def- dept-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 2 "depts" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "")
+          (dbt/make-coldef "name" 'str nil "")
+          (dbt/make-coldef "cap" 'i64 nil ""))
+    nil 'wal))
+
+(def- mk-acct ((id i64) (dept str) (bal i64) (rate f64)) -> dbt/DbRow
+  (dbt/make-dbrow id (vec (dbt/DbInt id) (dbt/DbText dept) (dbt/DbInt bal) (dbt/DbReal rate))))
+
+(def- seed-snap () -> st/DbSnap
+  (let* ((s0 (st/db-empty-snap "w69mvccuuid01234"))
+         (s1 (em/must-db (st/db-create-table s0 (acct-schema))))
+         (s2 (em/must-db (st/db-create-table s1 (dept-schema))))
+         (s3 (em/must-db (st/db-snap-put s2 1 (mk-acct 1 "eng" 100 1.5))))
+         (s4 (em/must-db (st/db-snap-put s3 1 (mk-acct 2 "eng" 300 -0.0))))
+         (s5 (em/must-db (st/db-snap-put s4 1 (mk-acct 3 "ops" 200 0.0))))
+         (s6 (em/must-db (st/db-snap-put s5 1 (mk-acct 4 "ops" 50 2.25))))
+         (s7 (em/must-db (st/db-snap-put s6 1 (mk-acct 5 "hr" 150 3.0))))
+         (s8 (em/must-db (st/db-snap-put s7 2 (dbt/make-dbrow 10 (vec (dbt/DbInt 10) (dbt/DbText "eng") (dbt/DbInt 900)))))))
+    (em/must-db (st/db-snap-put s8 2 (dbt/make-dbrow 11 (vec (dbt/DbInt 11) (dbt/DbText "ops") (dbt/DbInt 400)))))))
+
+;; Section 1: db.store MVCC, ColSegment SIMD sum, First-Committer-Wins SI.
+(def- run-store () -> i64 !io
+  (let* ((sn (seed-snap))
+         (eng0 (st/make-dbengine sn nil 0 (map) 1 nil 0))
+         (seg (em/must-db (st/db-build-col-segment sn 1 2)))
+         (sum-all (em/must-db (st/db-col-sum-i64 seg)))
+         (sum-ge150 (em/must-db (st/db-col-sum-where-ge seg 150)))
+         (eng-rows (st/db-index-eq sn 1 "idx_dept" (dbt/DbText "eng")))
+         (rng-rows (st/db-index-range sn 1 "idx_bal" (dbt/DbInt 100) (dbt/DbInt 250) 10))
+         ;; Two concurrent SI transactions touching the same key 1 -> second must fail with DbErrConflict.
+         (b1 (st/db-begin-si eng0 1000 5000))
+         (eng1 (car b1)) (tx1 (cdr b1))
+         (b2 (st/db-begin-si eng1 1001 5000))
+         (eng2 (car b2)) (tx2 (cdr b2))
+         (tx1b (em/must-db (st/db-txn-put tx1 1 (mk-acct 1 "eng" 111 1.5))))
+         (tx2b (em/must-db (st/db-txn-put tx2 1 (mk-acct 1 "eng" 222 1.5))))
+         (c1 (st/db-commit-si eng2 tx1b 1010))
+         (eng3 (car (em/must-db c1)))
+         (c2 (st/db-commit-si eng3 tx2b 1011))
+         (conflict (match c2 ((res/Err e) (dbt/db-err-msg e)) ((res/Ok _) "")))
+         (committed (em/must-db (st/db-snap-get (st/dbengine-snap eng3) 1 1))))
+    (em/emit-ok "store.col-sum" (and (equal sum-all (cons 800 5)) (equal sum-ge150 (cons 650 3))))
+    (em/emit-ok "store.indexes" (and (fx= (len eng-rows) 2) (fx= (len rng-rows) 3)))
+    (em/emit-ok "store.si-fcw-conflict" (equal conflict "conflict: write-write conflict detected (First-Committer-Wins SI)"))
+    (em/emit-kv "store.sums" (cat (str sum-all) ":" (str sum-ge150)))
+    (em/emit-kv "store.index-eq" (em/db-rows eng-rows ""))
+    (em/emit-kv "store.index-range" (em/db-rows rng-rows ""))
+    (em/emit-kv "store.si-commit" (em/db-row committed))
+    (em/emit-kv "store.si-conflict" conflict)
+    3))
+
+;; Fail the fixture when an SSI operation other than the expected write-skew abort fails.
+(def- (must-ssi a) ((result (res/Result a ssi/SsiErr))) -> a
+  (match result ((res/Ok x) x) ((res/Err e) (error (ssi/ssi-err-msg e)))))
+
+;; Section 2: db.ssi Cahill SSI write-skew prevention (SQLSTATE 40001) + disjoint commit + GC.
+(def- run-ssi () -> i64 !io
+  (let* ((s0 (st/db-empty-snap "w69ssiuuid012345"))
+         (s1 (em/must-db (st/db-create-table s0 (acct-schema))))
+         (s2 (em/must-db (st/db-snap-put s1 1 (mk-acct 1 "doc" 1 1.0))))
+         (s3 (em/must-db (st/db-snap-put s2 1 (mk-acct 2 "doc" 1 1.0))))
+         (m0 (ssi/ssi-mgr-from-snap s3))
+         (b1 (ssi/ssi-begin m0)) (m1 (car b1)) (t1 (cdr b1))
+         (b2 (ssi/ssi-begin m1)) (m2 (car b2)) (t2 (cdr b2))
+         (m3 (car (must-ssi (ssi/ssi-get m2 t1 1 1))))
+         (m4 (car (must-ssi (ssi/ssi-get m3 t1 1 2))))
+         (m5 (car (must-ssi (ssi/ssi-get m4 t2 1 1))))
+         (m6 (car (must-ssi (ssi/ssi-get m5 t2 1 2))))
+         (m7 (must-ssi (ssi/ssi-put m6 t1 1 (mk-acct 1 "doc" 0 1.0))))
+         (c1 (ssi/ssi-commit m7 t1))
+         (m8 (must-ssi c1))
+         (t2-state
+           (match (ssi/ssi-put m8 t2 1 (mk-acct 2 "doc" 0 1.0))
+             ((res/Err e) (ssi/ssi-err-sqlstate e))
+             ((res/Ok m9)
+              (match (ssi/ssi-commit m9 t2)
+                ((res/Err e) (ssi/ssi-err-sqlstate e))
+                ((res/Ok _) "COMMITTED")))))
+         ;; Disjoint write txn commits cleanly and GC prunes committed txns.
+         (b3 (ssi/ssi-begin m8)) (m10 (car b3)) (t3 (cdr b3))
+         (m11 (must-ssi (ssi/ssi-put m10 t3 1 (mk-acct 3 "doc" 9 1.0))))
+         (c3 (ssi/ssi-commit m11 t3))
+         (m12 (ssi/ssi-gc (must-ssi c3))))
+    (em/emit-ok "ssi.write-skew-40001" (and (res/ok-p c1) (equal t2-state "40001")))
+    (em/emit-ok "ssi.disjoint-ok" (res/ok-p c3))
+    (em/emit-kv "ssi.rows" (aql-rows (aq/aql-scan (ssi/ssimgr-snap m12) 1) ""))
+    (em/emit-kv "ssi.stats" (cat t2-state ":" (str (ssi/ssimgr-committed-count m12)) ":" (str (ssi/ssi-active-count m12))))
+    2))
+
+;; Serialize a conflict row, including whether the row is absent.
+(def- conflict-row ((row (? dbt/DbRow))) -> str
+  (if (null row) "absent" (em/db-row row)))
+
+;; Section 3: db.branch O(1) fork, commit, diff, clean 3-way merge & conflicting 3-way merge.
+(def- run-branch () -> i64 !io
+  (let* ((base-sn (seed-snap))
+         (b0 (br/branch-create "main" base-sn 100))
+         (fa (br/branch-fork b0 "feat-a"))
+         (fb (br/branch-fork b0 "feat-b"))
+         ;; feat-a updates pk 1, feat-b inserts pk 6 -> clean merge!
+         (sna (em/must-db (st/db-snap-put base-sn 1 (mk-acct 1 "eng" 150 1.5))))
+         (snb (em/must-db (st/db-snap-put base-sn 1 (mk-acct 6 "hr" 75 1.0))))
+         (fa1 (em/must-db (br/branch-commit fa sna 10 200)))
+         (fb1 (em/must-db (br/branch-commit fb snb 11 210)))
+         (m-clean (br/branch-merge base-sn (br/branch-head fa1) (br/branch-head fb1)))
+         ;; Conflicting branch updates pk 1 to 999.
+         (snc (em/must-db (st/db-snap-put base-sn 1 (mk-acct 1 "eng" 999 1.5))))
+         (m-conf (br/branch-merge base-sn (br/branch-head fa1) snc))
+         (diffs (br/branch-diff base-sn (br/branch-head fa1))))
+    (em/emit-ok "branch.diff" (fx= (len diffs) 1))
+    (em/emit-ok "branch.merge-clean"
+      (match m-clean
+        ((res/Ok (br/Merged sn)) (fx= (st/db-snap-count sn 1) 6))
+        (_ nil)))
+    (em/emit-ok "branch.merge-conflict"
+      (match m-conf
+        ((res/Ok (br/Conflicted cs)) (and (fx= (len cs) 1) (fx= (br/mergeconflict-key (car cs)) 1)))
+        (_ nil)))
+    (match (car diffs)
+      ((br/Updated tid before after)
+       (em/emit-kv "branch.diff" (cat (str tid) ":" (em/db-row before) ">" (em/db-row after))))
+      (_ (error "expected one updated branch row")))
+    (match (em/must-db m-clean)
+      ((br/Merged sn) (em/emit-kv "branch.merged" (aql-rows (aq/aql-scan sn 1) "")))
+      (_ (error "expected a clean branch merge")))
+    (match (em/must-db m-conf)
+      ((br/Conflicted cs)
+       (let ((c (car cs)))
+         (em/emit-kv "branch.conflict"
+           (cat (str (br/mergeconflict-table c)) ":" (str (br/mergeconflict-key c)) ":"
+                (conflict-row (br/mergeconflict-base c)) ":" (conflict-row (br/mergeconflict-ours c)) ":"
+                (conflict-row (br/mergeconflict-theirs c))))))
+      (_ (error "expected a conflicting branch merge")))
+    3))
+
+;; Serialize a query result with one bracketed, type-tagged vector per row.
+(def- aql-rows ((rows (list (vec dbt/DbVal))) (acc str)) -> str
+  (if (null rows) acc
+    (aql-rows (cdr rows) (cat acc "[" (em/db-values (car rows) 0 "") "]"))))
+
+;; Render the ordered bind values without losing their type or bits.
+(def- bind-values ((vs (list dbt/DbVal)) (acc str)) -> str
+  (if (null vs) acc
+    (bind-values (cdr vs) (cat acc (em/db-val (car vs)) ";"))))
+
+;; Emit both SQL text and ordered bind parameters.
+(def- emit-query ((label str) (query sr/RenderedSql)) -> nil !io
+  (em/emit-kv label (sr/renderedsql-sql query))
+  (em/emit-kv (cat label ".params") (bind-values (sr/renderedsql-params query) "")))
+
+;; Section 4: db.aql joins, aggregates, windows and db.sql_render.
+(def- run-aql-sqlr () -> i64 !io
+  (let* ((sn (seed-snap))
+         (rows1 (aq/aql-scan sn 1))
+         (rows2 (aq/aql-scan sn 2))
+         (hj (aq/aql-hash-join (aq/AqlInner) rows1 rows2 (list 1) (list 1) 3))
+         (mj (aq/aql-sort-merge-join (aq/AqlInner) rows1 rows2 (list 1) (list 1) 3))
+         (lj (aq/aql-hash-join (aq/AqlLeft) rows1 rows2 (list 1) (list 1) 3))
+         (agg-sum (em/must-db (aq/aql-agg-sum (em/must-db (aq/aql-agg rows1 2)))))
+         (grp (em/must-db (aq/aql-agg-group rows1 (list 1) 2)))
+         (win-rs (em/must-db (aq/aql-win-running-sum rows1 nil (list (cons 0 nil)) 2)))
+         (pg-ddl (sr/db-render-ddl (sr/DialectPostgres) (acct-schema)))
+         (sq-ddl (sr/db-render-ddl (sr/DialectSqlite) (acct-schema)))
+         (qast (sr/make-queryast "q1" "accts" (list "id" "bal")
+                 (sr/PredAnd (sr/PredEq "dept" (dbt/DbText "eng")) (sr/PredGe "bal" (dbt/DbInt 100)))
+                 (list (sr/make-orderspec "bal" t)) 10 (sr/AggNone) ""))
+         (pg-q (sr/db-render-query (sr/DialectPostgres) qast))
+         (sq-q (sr/db-render-query (sr/DialectSqlite) qast)))
+    (em/emit-ok "aql.join-parity" (and (fx= (len hj) 4) (fx= (len mj) 4) (fx= (len lj) 5)))
+    (em/emit-ok "aql.agg-sum" (match agg-sum ((dbt/DbInt n) (fx= n 800)) (_ nil)))
+    (em/emit-ok "aql.group-count" (fx= (len grp) 3))
+    (em/emit-ok "aql.win-count" (fx= (len win-rs) 5))
+    (em/emit-kv "aql.hash-join" (aql-rows hj ""))
+    (em/emit-kv "aql.sort-merge-join" (aql-rows mj ""))
+    (em/emit-kv "aql.left-join" (aql-rows lj ""))
+    (em/emit-kv "aql.sum" (em/db-val agg-sum))
+    (em/emit-kv "aql.group" (aql-rows grp ""))
+    (em/emit-kv "aql.running-sum" (aql-rows win-rs ""))
+    (em/emit-kv "sqlr.pg-ddl" (em/must-db pg-ddl))
+    (em/emit-kv "sqlr.sq-ddl" (em/must-db sq-ddl))
+    (emit-query "sqlr.pg" (em/must-db pg-q))
+    (emit-query "sqlr.sq" (em/must-db sq-q))
+    4))
+
+;; Include each ranked document ID and the exact score bits.
+(def- fts-hits ((hits (list (pair i64 f64))) (acc str)) -> str
+  (if (null hits) acc
+    (let ((hit (car hits)))
+      (fts-hits (cdr hits) (cat acc (str (car hit)) ":" (str (f64->bits (cdr hit))) ";")))))
+
+;; Section 5: db.jsonb AJNB v1, db.fts AFTS v1, db.backup_enc ADBE v1 (ChaCha20 & AES-GCM-SIV).
+(def- run-jsonb-fts-enc () -> i64 !io
+  (let* ((j1 (em/must-db (jb/jsonb-parse "{\"user\":{\"name\":\"alice\",\"lvl\":7},\"tags\":[\"db\",\"win64\"]}")))
+         (j2 (em/must-db (jb/jsonb-set j1 (list "user" "lvl") (em/must-db (jb/jsonb-parse "9")))))
+         (j-bad (jb/jsonb-parse "{broken"))
+         (j-txt (jb/jsonb-to-json j2))
+         (j-has (jb/jsonb-has-all-keys? j2 (list "user" "tags")))
+         ;; FTS index build + BM25 search + AFTS v1 wire roundtrip + tamper rejection.
+         (fi (fts/fts-build (fts/fts-config-english)
+               (vec "alien storage engine write ahead log checksum"
+                    "btree page split merge range scan index"
+                    "write ahead log replay crash recovery")))
+         (hits (fts/fts-search-bm25 fi "write ahead log" 5))
+         (fwire-u8 (fts/fts-encode fi))
+         (fwire (bytes-from-tvec fwire-u8 0 (len fwire-u8)))
+         (fdec (fts/fts-decode fwire-u8))
+         (fbad (fts/fts-decode (u8-vec-set fwire-u8 10 (fxxor (u8-vec-ref fwire-u8 10) 255))))
+         ;; Encrypted backup ADBE v1 with fixed deterministic key & salt (both cipher suites).
+         (mkey "0123456789abcdef0123456789abcdef")
+         (salt "fedcba9876543210")
+         (zkey (bytes-from-tvec (u8-vec-make 32 0) 0 32))
+         (sn (seed-snap))
+         (enc1 (benc/backup-enc-snap-export sn "" mkey salt 1))
+         (enc2 (benc/backup-enc-snap-export-siv sn "" mkey salt 2))
+         (enc-zero (benc/backup-enc-snap-export sn "" zkey salt 1))
+         (b1 (match enc1 ((res/Ok b) b) ((res/Err e) (error e))))
+         (b2 (match enc2 ((res/Ok b) b) ((res/Err e) (error e))))
+         (dec1 (benc/backup-enc-snap-restore b1 mkey 1))
+         (dec2 (benc/backup-enc-snap-restore b2 mkey 2))
+         (dec-tamper (benc/backup-enc-snap-restore (em/flip-byte b1 (fx- (len b1) 5)) mkey 1))
+         (dec-rollback (benc/backup-enc-snap-restore b1 mkey 5)))
+    (em/emit-ok "jsonb.ops" (and j-has (res/err-p j-bad) (equal (or (jb/jsonb-get-path-text j2 (list "user" "name")) "") "alice")))
+    (em/emit-ok "fts.bm25-wire" (and (fx= (len hits) 2) (equal (fts/fts-encode (em/must-db fdec)) fwire-u8) (res/err-p fbad)))
+    (em/emit-ok "benc.chacha-siv-roundtrip"
+      (and (res/ok-p enc1) (res/ok-p enc2) (res/err-p enc-zero)
+           (match dec1 ((res/Ok t4) (null (br/branch-diff sn (at t4 0)))) ((res/Err _) nil))
+           (match dec2 ((res/Ok t4) (null (br/branch-diff sn (at t4 0)))) ((res/Err _) nil))
+           (res/err-p dec-tamper) (res/err-p dec-rollback)))
+    (em/emit-hex "jsonb.raw" (jb/jsonb-raw j2))
+    (em/emit-kv "jsonb.txt" j-txt)
+    (em/emit-kv "fts.hits" (fts-hits hits ""))
+    (em/emit-digest "fts.wire" fwire)
+    (em/emit-digest "benc.s1" b1)
+    (em/emit-digest "benc.s2" b2)
+    3))
+
+(def xa-cli-main () -> i64 !io
+  (let* ((c1 (run-store))
+         (c2 (run-ssi))
+         (c3 (run-branch))
+         (c4 (run-aql-sqlr))
+         (c5 (run-jsonb-fts-enc)))
+    (em/emit-finish "mvcc_ssi_branch_aql" (fx+ c1 (fx+ c2 (fx+ c3 (fx+ c4 c5)))))))
