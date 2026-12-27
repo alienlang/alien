@@ -45,22 +45,18 @@
                     (put (ds/uidisplay-surfaces d) (ds/surface-surface-id s) s) (ds/uidisplay-dead-epochs d)
                     (ds/uidisplay-dom-counts d) (ds/uidisplay-charges d) frames pcfg acked rates))
 
-  ;; The surface s with new configure, acknowledgment and last-frame sequence numbers.
-  (def- with-seqs ((s ds/Surface) (cfg i64) (ack i64) (last i64)) -> ds/Surface
-    (ds/make-surface (ds/surface-surface-id s) (ds/surface-surf-epoch s) (ds/surface-owner-dom s) (ds/surface-owner-gen s)
-                  (ds/surface-display-epoch s) (ds/surface-kind s) (ds/surface-layer s) (ds/surface-parent-id s)
-                  (ds/surface-x s) (ds/surface-y s) (ds/surface-w s) (ds/surface-h s) (ds/surface-geom-ep s) (ds/surface-content-ep s)
-                  (ds/surface-stack-index s) cfg ack last (ds/surface-reserved-rects s) (ds/surface-mapped s)
-                  (ds/surface-minimized s) (ds/surface-tile-stable-since-us s) (ds/surface-content-stamp s)))
+  ;; Surface s with new configure, acknowledged and last-frame sequences.
+  (def- seq-set ((s ds/Surface) (cfg i64) (ack i64) (last i64)) -> ds/Surface
+    (ds/surf-set s 6 cfg ack last 0 (ds/surface-reserved-rects s)))
 
   ;; Send a configure for surface sid's current content size: configure_seq advances and pending-cfg snapshots
   ;; the exact dimensions sent.
   (def os-display-configure ((d ds/UiDisplay) (sid i64)) -> (res/Result ds/UiDisplay str)
-    (let ((sr (ds/os-display-surface d sid)))
-      (if (res/err-p sr)
-        (res/Err (res/err-err sr))
-        (let* ((s (res/ok-val sr)) (ncfg (ds/next-id (ds/surface-configure-seq s))))
-          (res/Ok (with-tables d (with-seqs s ncfg (ds/surface-acked-seq s) (ds/surface-last-frame-seq s))
+    (let ((s (get (ds/uidisplay-surfaces d) sid)))
+      (if (null s)
+        (ds/e-revoked)
+        (let ((ncfg (ds/next-id (ds/surface-configure-seq s))))
+          (res/Ok (with-tables d (seq-set s ncfg (ds/surface-acked-seq s) (ds/surface-last-frame-seq s))
                                (ds/uidisplay-frames d)
                                (put (ds/uidisplay-pending-cfg d) sid (vec ncfg (ds/surface-w s) (ds/surface-h s)))
                                (ds/uidisplay-acked d) (ds/uidisplay-rates d)))))))
@@ -69,25 +65,20 @@
   ;; currently pending (including a duplicate ACK of an already-acknowledged configure) fails ERR_STATE (Appendix C);
   ;; consumes the pending entry and locks in the dimensions snapshotted when the configure was issued.
   (def os-display-ack-configure ((d ds/UiDisplay) (sid i64) (seq i64)) -> (res/Result ds/UiDisplay str)
-    (let ((sr (ds/os-display-surface d sid)))
-      (if (res/err-p sr)
-        (res/Err (res/err-err sr))
-        (let ((s (res/ok-val sr)))
-          (cond
-            ((not (ui/os-ui-valid-id-p seq)) (res/Err (ds/err "ERR_ARG" "configure sequence out of range")))
-            ((or (not (has (ds/uidisplay-pending-cfg d) sid))
-                 (not (fx= seq (vec-ref (get (ds/uidisplay-pending-cfg d) sid) 0)))
-                 (not (fx= seq (ds/surface-configure-seq s))))
-             (res/Err (ds/err "ERR_STATE" "configure sequence is not pending")))
-            (t (let ((ps (get (ds/uidisplay-pending-cfg d) sid)))
-                 (res/Ok (with-tables d (with-seqs s seq seq (ds/surface-last-frame-seq s))
-                                      (ds/uidisplay-frames d) (del (ds/uidisplay-pending-cfg d) sid)
-                                      (put (ds/uidisplay-acked d) sid (vec seq (vec-ref ps 1) (vec-ref ps 2)))
-                                      (ds/uidisplay-rates d))))))))))
+    (let ((s (get (ds/uidisplay-surfaces d) sid)) (ps (get (ds/uidisplay-pending-cfg d) sid)))
+      (cond
+        ((null s) (ds/e-revoked))
+        ((not (ui/os-ui-valid-id-p seq)) (res/Err "ERR_ARG: configure sequence out of range"))
+        ((or (null ps) (not (fx= seq (vec-ref ps 0))) (not (fx= seq (ds/surface-configure-seq s))))
+         (res/Err "ERR_STATE: configure sequence is not pending"))
+        (t (res/Ok (with-tables d (seq-set s seq seq (ds/surface-last-frame-seq s))
+                                (ds/uidisplay-frames d) (del (ds/uidisplay-pending-cfg d) sid)
+                                (put (ds/uidisplay-acked d) sid (vec seq (vec-ref ps 1) (vec-ref ps 2)))
+                                (ds/uidisplay-rates d)))))))
 
   ;; Surface sid's current display copy, or nil while it has none (the TCB placeholder is drawn).
   (def os-display-frame ((d ds/UiDisplay) (sid i64)) -> (? ds/UiFrame)
-    (map-get-or (ds/uidisplay-frames d) sid nil))
+    (get (ds/uidisplay-frames d) sid))
 
   ;; Unpacked integer-pixel draw commands of a committed FMT-COMPACT UiFrame (nil for FMT-PIXEL).
   (def os-display-frame-cmds ((f ds/UiFrame)) -> (list ds/UiDrawCmd)
@@ -96,13 +87,9 @@
   ;; Map a compact-frame decoder error to its registry code (Section 0.1).
   (def os-display-map-decoder-error ((e str)) -> str
     (cond
-      ((s-prefix-p e "ERR_FRAME_TOO_LARGE") (ds/err "ERR_SIZE" "compact frame invalid or oversized"))
-      ((s-prefix-p e "ERR_LIMIT") (ds/err "ERR_LIMIT" "compact frame budget"))
-      (t (ds/err "ERR_ARG" "compact frame rejected by validation"))))
-
-  ;; True when s starts with prefix.
-  (def- s-prefix-p ((s str) (prefix str)) -> bool
-    (and (fx>= (len s) (len prefix)) (equal (sub s 0 (len prefix)) prefix)))
+      ((string-eq-at e 0 "ERR_FRAME_TOO_LARGE") "ERR_SIZE: compact frame invalid or oversized")
+      ((string-eq-at e 0 "ERR_LIMIT") "ERR_LIMIT: compact frame budget")
+      (t "ERR_ARG: compact frame rejected by validation")))
 
   ;; Keep only timestamps strictly within the rolling 1-second window (now-us - 1000000, now-us].
   (def- prune-rate ((ts (list i64)) (now-us i64) (acc (list i64))) -> (list i64)
@@ -112,29 +99,23 @@
        (prune-rate (cdr ts) now-us (cons (car ts) acc)))
       (t (prune-rate (cdr ts) now-us acc))))
 
-  ;; Validate acknowledged configure and frame_seq monotonicity for already-looked-up surface s. Returns [cfg-seq, ack-w, ack-h].
-  (def- bind-surface ((d ds/UiDisplay) (s ds/Surface) (sid i64) (frame-seq i64) (now-us i64))
-    -> (res/Result (vec i64) str)
-    (let ((ak (map-get-or (ds/uidisplay-acked d) sid nil)))
-      (cond
-        ((not (and (ui/os-ui-valid-id-p frame-seq) (ui/os-ui-valid-ts-p now-us)))
-         (res/Err (ds/err "ERR_ARG" "frame_seq or time out of range")))
-        ((or (null ak) (fx= (vec-ref ak 0) 0)) (res/Err (ds/err "ERR_STATE" "no acknowledged configure")))
-        ((not (fx= (vec-ref ak 0) (ds/surface-configure-seq s))) (res/Err (ds/err "ERR_STATE" "configure changed")))
-        ((fx<= frame-seq (ds/surface-last-frame-seq s)) (res/Err (ds/err "ERR_ARG" "frame_seq not increasing")))
-        (t (res/Ok ak)))))
+  ;; Error binding frame_seq at now-us to surface s with acknowledged configure ak = [cfg-seq, w, h], or nil when it may commit.
+  (def- bind-err ((s ds/Surface) (ak (? (vec i64))) (frame-seq i64) (now-us i64)) -> (? str)
+    (cond
+      ((not (and (ui/os-ui-valid-id-p frame-seq) (ui/os-ui-valid-ts-p now-us))) "ERR_ARG: frame_seq or time out of range")
+      ((or (null ak) (fx= (vec-ref ak 0) 0)) "ERR_STATE: no acknowledged configure")
+      ((not (fx= (vec-ref ak 0) (ds/surface-configure-seq s))) "ERR_STATE: configure changed")
+      ((fx<= frame-seq (ds/surface-last-frame-seq s)) "ERR_ARG: frame_seq not increasing")
+      (t nil)))
 
-  ;; Check rolling 1-second commit rate for surface sid at now-us; returns the updated timestamp list or ERR_LIMIT.
-  (def- check-rate ((d ds/UiDisplay) (sid i64) (now-us i64)) -> (res/Result (list i64) str)
-    (let* ((old (map-get-or (ds/uidisplay-rates d) sid nil))
-           (kept (if (null old) nil (prune-rate old now-us nil))))
-      (if (fx>= (len kept) (UI-MAX-COMMIT-HZ))
-        (res/Err (ds/err "ERR_LIMIT" "commit rate"))
-        (res/Ok (cons now-us kept)))))
+  ;; Rolling 1-second commit history of surface sid including now-us, or nil when it is already at the rate limit.
+  (def- rate-history ((d ds/UiDisplay) (sid i64) (now-us i64)) -> (list i64)
+    (let ((kept (prune-rate (get (ds/uidisplay-rates d) sid) now-us nil)))
+      (if (fx>= (len kept) (UI-MAX-COMMIT-HZ)) nil (cons now-us kept))))
 
   ;; Publish frame f for already-looked-up surface s with updated rolling rate history.
   (def- publish ((d ds/UiDisplay) (s ds/Surface) (sid i64) (f ds/UiFrame) (rate-hist (list i64))) -> ds/UiDisplay
-    (with-tables d (with-seqs s (ds/surface-configure-seq s) (ds/surface-acked-seq s) (ds/uiframe-frame-seq f))
+    (with-tables d (seq-set s (ds/surface-configure-seq s) (ds/surface-acked-seq s) (ds/uiframe-frame-seq f))
                  (put (ds/uidisplay-frames d) sid f) (ds/uidisplay-pending-cfg d) (ds/uidisplay-acked d)
                  (put (ds/uidisplay-rates d) sid rate-hist)))
 
@@ -157,34 +138,36 @@
   (def- (jx-i64 v) ((xs (vec v)) (i i64) (lo i64) (hi i64)) -> (? i64)
     (if (and (fx>= i 0) (fx< i (vec-len xs))) (jv-i64 (vec-ref xs i) lo hi) nil))
 
+  ;; Draw command of kind k from 1/16-px fixed-point coordinates.
+  (def- fx-cmd ((k i64) (x i64) (y i64) (w i64) (h i64) (arg i64) (rgba i64) (text str)) -> ds/UiDrawCmd
+    (ds/make-uidrawcmd k (fxshr x 4) (fxshr y 4) (fxshr w 4) (fxshr h 4) arg rgba text))
+
   ;; Validate one non-FillRect/Text/PopClip compact command ("pc", "h", "rr", "s"), returning (next-depth . next-acc).
   (def- (decode-cmds-other v) ((el (vec v)) (n i64) (tag v) (mh i64) (depth i64) (acc (list ds/UiDrawCmd)))
     -> (res/Result (pair i64 (list ds/UiDrawCmd)) str)
     (let ((x (jx-i64 el 1 -536870912 536870911)) (y (jx-i64 el 2 -536870912 536870911))
           (w (jx-i64 el 3 0 536870911)) (h (jx-i64 el 4 0 536870911)))
       (cond
-        ((or (fx< n 5) (null x) (null y) (null w) (null h)) (res/Err "ERR_COMPOSITOR: invalid"))
+        ((or (fx< n 5) (null x) (null y) (null w) (null h)) (ds/e-comp))
         ((equal tag "pc")
          (if (or (not (fx= n 5)) (fx>= depth 128))
-           (res/Err "ERR_COMPOSITOR: invalid")
+           (ds/e-comp)
            (res/Ok (cons (fx+ depth 1)
-                         (cons (ds/make-uidrawcmd (CMD-PUSH-CLIP) (fxshr x 4) (fxshr y 4)
-                                                  (fxshr w 4) (fxshr h 4) 0 0 "") acc)))))
+                         (cons (fx-cmd (CMD-PUSH-CLIP) x y w h 0 0 "") acc)))))
         ((equal tag "h")
          (let ((nid (jx-i64 el 5 0 1000000)) (tid (jx-i64 el 6 0 mh)))
            (if (or (not (fx= n 7)) (null nid) (null tid))
-             (res/Err "ERR_COMPOSITOR: invalid")
+             (ds/e-comp)
              (res/Ok (cons depth acc)))))
         ((or (equal tag "rr") (equal tag "s"))
          (let* ((is-rr (equal tag "rr"))
                 (a (jx-i64 el 5 0 (if is-rr 65536 4096))) (c (jx-i64 el 6 0 4294967295)))
            (if (or (not (fx= n 7)) (null a) (null c))
-             (res/Err "ERR_COMPOSITOR: invalid")
+             (ds/e-comp)
              (res/Ok (cons depth
-                           (cons (ds/make-uidrawcmd (if is-rr (CMD-FILL-RECT) (CMD-STROKE-RECT))
-                                                    (fxshr x 4) (fxshr y 4) (fxshr w 4) (fxshr h 4)
-                                                    (if is-rr (fxshr a 4) (ds/max-i 1 (fxshr a 4))) c "") acc))))))
-        (t (res/Err "ERR_COMPOSITOR: invalid")))))
+                           (cons (fx-cmd (if is-rr (CMD-FILL-RECT) (CMD-STROKE-RECT)) x y w h
+                                         (if is-rr (fxshr a 4) (ds/max-i 1 (fxshr a 4))) c "") acc))))))
+        (t (ds/e-comp)))))
 
   ;; Validate and convert compact command vector cs into a list of UiDrawCmd (self-tail-recursive, O(1) Wasm32 stack).
   (def- (decode-cmds-loop v) ((cs (vec v)) (i i64) (mh i64) (depth i64) (tu i64) (acc (list ds/UiDrawCmd)))
@@ -196,7 +179,7 @@
           (res/Err "ERR_COMPOSITOR: cmd not array")
           (let ((n (vec-len el)))
             (if (or (fx< n 1) (not (stringp (vec-ref el 0))))
-              (res/Err "ERR_COMPOSITOR: invalid")
+              (ds/e-comp)
               (let ((tag (vec-ref el 0)))
                 (cond
                   ((equal tag "r")
@@ -204,13 +187,12 @@
                          (w (jx-i64 el 3 0 536870911)) (h (jx-i64 el 4 0 536870911))
                          (c (jx-i64 el 5 0 4294967295)))
                      (if (or (not (fx= n 6)) (null x) (null y) (null w) (null h) (null c))
-                       (res/Err "ERR_COMPOSITOR: invalid")
+                       (ds/e-comp)
                        (decode-cmds-loop cs (fx+ i 1) mh depth tu
-                                         (cons (ds/make-uidrawcmd (CMD-FILL-RECT) (fxshr x 4) (fxshr y 4)
-                                                                  (fxshr w 4) (fxshr h 4) 0 c "") acc)))))
+                                         (cons (fx-cmd (CMD-FILL-RECT) x y w h 0 c "") acc)))))
                   ((equal tag "pp")
                    (if (or (not (fx= n 1)) (fx<= depth 1))
-                     (res/Err "ERR_COMPOSITOR: invalid")
+                     (ds/e-comp)
                      (decode-cmds-loop cs (fx+ i 1) mh (fx- depth 1) tu
                                        (cons (ds/make-uidrawcmd (CMD-POP-CLIP) 0 0 0 0 0 0 "") acc))))
                   ((equal tag "t")
@@ -218,12 +200,11 @@
                          (fs (jx-i64 el 3 16 4096)) (c (jx-i64 el 4 0 4294967295))
                          (tv (if (fx= n 6) (jv-str (vec-ref el 5)) nil)))
                      (cond
-                       ((or (null x) (null y) (null fs) (null c) (null tv)) (res/Err "ERR_COMPOSITOR: invalid"))
+                       ((or (null x) (null y) (null fs) (null c) (null tv)) (ds/e-comp))
                        ((or (fx> (len tv) 128) (fx> (fx+ tu (len tv)) 1024) (fx>= (bytes-find-byte tv 0 0) 0))
                         (res/Err "ERR_LIMIT: DrawText budget"))
                        (t (decode-cmds-loop cs (fx+ i 1) mh depth (fx+ tu (len tv))
-                                            (cons (ds/make-uidrawcmd (CMD-DRAW-TEXT) (fxshr x 4) (fxshr y 4)
-                                                                     0 0 (fxshr fs 4) c tv) acc))))))
+                                            (cons (fx-cmd (CMD-DRAW-TEXT) x y 0 0 (fxshr fs 4) c tv) acc))))))
                   (t (match (decode-cmds-other el n tag mh depth acc)
                        ((res/Err e) (res/Err e))
                        ((res/Ok st) (decode-cmds-loop cs (fx+ i 1) mh (car st) tu (cdr st)))))))))))))
@@ -374,34 +355,29 @@
   ;; embedded sequence/size binding, publication).
   (def os-display-commit-compact ((d ds/UiDisplay) (sid i64) (dom i64) (gen i64) (frame-seq i64) (raw str)
                                   (now-us i64)) -> (res/Result ds/UiDisplay str)
-    (let ((s (map-get-or (ds/uidisplay-surfaces d) sid nil)))
+    (let ((s (get (ds/uidisplay-surfaces d) sid)))
       (cond
-        ((null s)
-         (res/Err (ds/err "ERR_REVOKED" "surface destroyed or unknown")))
+        ((null s) (ds/e-revoked))
         ((not (and (fx= (ds/surface-owner-dom s) dom) (fx= (ds/surface-owner-gen s) gen)))
-         (res/Err (ds/err "ERR_PERM" "surface owner or generation mismatch")))
+         (res/Err "ERR_PERM: surface owner or generation mismatch"))
         (t
-         (let ((br (bind-surface d s sid frame-seq now-us)))
-           (if (res/err-p br)
-             (res/Err (res/err-err br))
-             (let ((b (res/ok-val br)))
-               (if (fx> (len raw) (ds/UI-COMPACT-MAX-BYTES))
-                 (res/Err (ds/err "ERR_SIZE" "compact frame exceeds 3900 byte limit"))
-                 (let ((rr (check-rate d sid now-us)))
-                   (if (res/err-p rr)
-                     (res/Err (res/err-err rr))
-                     (let ((fr (decode-compact-frame raw (vec-ref b 1) (vec-ref b 2))))
-                       (if (res/err-p fr)
-                         (res/Err (os-display-map-decoder-error (res/err-err fr)))
-                         (let ((f (res/ok-val fr)))
-                           (if (and (fx= (compactframe-seq f) frame-seq)
-                                    (fx= (compactframe-w f) (vec-ref b 1))
-                                    (fx= (compactframe-h f) (vec-ref b 2)))
-                             (res/Ok (publish d s sid
-                                              (ds/make-uiframe (FMT-COMPACT) frame-seq (vec-ref b 1) (vec-ref b 2)
-                                                               (vec-ref b 0) (compactframe-bg f) nil (compactframe-cmds f) "" (vec))
-                                              (res/ok-val rr)))
-                             (res/Err (ds/err "ERR_ARG" "frame sequence or size differs from the acknowledged configure"))))))))))))))))
+         (let* ((b (get (ds/uidisplay-acked d) sid)) (why (bind-err s b frame-seq now-us)))
+           (cond
+             ((not (null why)) (res/Err why))
+             ((fx> (len raw) (ds/UI-COMPACT-MAX-BYTES)) (res/Err "ERR_SIZE: compact frame exceeds 3900 byte limit"))
+             (t
+              (let ((hist (rate-history d sid now-us)) (w (vec-ref b 1)) (h (vec-ref b 2)))
+                (if (null hist)
+                  (res/Err "ERR_LIMIT: commit rate")
+                  (match (decode-compact-frame raw w h)
+                    ((res/Err e) (res/Err (os-display-map-decoder-error e)))
+                    ((res/Ok f)
+                     (if (and (fx= (compactframe-seq f) frame-seq) (fx= (compactframe-w f) w) (fx= (compactframe-h f) h))
+                       (res/Ok (publish d s sid
+                                        (ds/make-uiframe (FMT-COMPACT) frame-seq w h (vec-ref b 0) (compactframe-bg f) nil
+                                                         (compactframe-cmds f) "" (vec))
+                                        hist))
+                       (res/Err "ERR_ARG: frame sequence or size differs from the acknowledged configure")))))))))))))
 
   ;; True when the flattened damage rectangles ds are at most 16, each with coordinates and endpoints in 0..M.
   (def- damage-ok-p ((ds (vec i64))) -> bool
@@ -431,29 +407,26 @@
   (def os-display-commit-pixel-handle ((d ds/UiDisplay) (sid i64) (expected-handle i64) (frame-seq i64) (hdr-handle i64)
                                        (hdr-seq i64) (w i64) (h i64) (stride i64) (cfg i64) (damage (vec i64))
                                        (pixels str) (max-frame-bytes i64) (now-us i64)) -> (res/Result ds/UiDisplay str)
-    (let ((s (map-get-or (ds/uidisplay-surfaces d) sid nil)))
+    (let ((s (get (ds/uidisplay-surfaces d) sid)))
       (if (null s)
-        (res/Err (ds/err "ERR_REVOKED" "surface destroyed or unknown"))
-        (let ((br (bind-surface d s sid frame-seq now-us)))
-          (if (res/err-p br)
-            (res/Err (res/err-err br))
-            (let ((b (res/ok-val br)))
-              (cond
-                ((not (and (fx= hdr-handle expected-handle) (fx= hdr-seq frame-seq) (fx= cfg (vec-ref b 0))
-                           (fx= w (vec-ref b 1)) (fx= h (vec-ref b 2))))
-                 (res/Err (ds/err "ERR_ARG" "pixel header differs from the slot handle or acknowledged configure")))
-                ((not (and (fx> w 0) (fx> h 0) (fx> max-frame-bytes 0)
-                           (fx<= w (fx/ max-frame-bytes 4)) (fx= stride (fx* 4 w))))
-                 (res/Err (ds/err "ERR_ARG" "stride or dimensions invalid")))
-                ((or (fx> h (fx/ max-frame-bytes stride)) (not (fx= (len pixels) (fx* stride h))))
-                 (res/Err (ds/err "ERR_SIZE" "pixel buffer length")))
-                ((not (damage-ok-p damage)) (res/Err (ds/err "ERR_ARG" "damage rectangles")))
-                (t (let ((rr (check-rate d sid now-us)))
-                     (if (res/err-p rr)
-                       (res/Err (res/err-err rr))
-                       (res/Ok (publish d s sid (ds/make-uiframe (FMT-PIXEL) frame-seq w h cfg 0 nil nil pixels
-                                                                 (clip-damage damage w h 0 (vec)))
-                                        (res/ok-val rr)))))))))))))
+        (ds/e-revoked)
+        (let* ((b (get (ds/uidisplay-acked d) sid)) (why (bind-err s b frame-seq now-us)))
+          (cond
+            ((not (null why)) (res/Err why))
+            ((not (and (fx= hdr-handle expected-handle) (fx= hdr-seq frame-seq) (fx= cfg (vec-ref b 0))
+                       (fx= w (vec-ref b 1)) (fx= h (vec-ref b 2))))
+             (res/Err "ERR_ARG: pixel header differs from the slot handle or acknowledged configure"))
+            ((not (and (fx> w 0) (fx> h 0) (fx> max-frame-bytes 0)
+                       (fx<= w (fx/ max-frame-bytes 4)) (fx= stride (fx* 4 w))))
+             (res/Err "ERR_ARG: stride or dimensions invalid"))
+            ((or (fx> h (fx/ max-frame-bytes stride)) (not (fx= (len pixels) (fx* stride h))))
+             (res/Err "ERR_SIZE: pixel buffer length"))
+            ((not (damage-ok-p damage)) (res/Err "ERR_ARG: damage rectangles"))
+            (t (let ((hist (rate-history d sid now-us)))
+                 (if (null hist)
+                   (res/Err "ERR_LIMIT: commit rate")
+                   (res/Ok (publish d s sid (ds/make-uiframe (FMT-PIXEL) frame-seq w h cfg 0 nil nil pixels
+                                                             (clip-damage damage w h 0 (vec))) hist))))))))))
 
   ;; Convenience wrapper over os-display-commit-pixel-handle when the test caller passes sid as handle.
   (def os-display-commit-pixel ((d ds/UiDisplay) (sid i64) (frame-seq i64) (hdr-handle i64) (hdr-seq i64) (w i64)
@@ -518,7 +491,7 @@
     (cond
       ((or (not (ds/surface-mapped s)) (ds/surface-minimized s) (fx> steps 8)) (cons nil nil))
       ((fx= (ds/surface-parent-id s) 0) (cons t acc))
-      (t (let ((p (map-get-or (ds/uidisplay-surfaces d) (ds/surface-parent-id s) nil)))
+      (t (let ((p (get (ds/uidisplay-surfaces d) (ds/surface-parent-id s))))
            (if (null p) (cons nil nil) (collect-ancestors d p (fx+ steps 1) (cons p acc)))))))
 
   ;; Fold child-clip downward through root-first ancestor list ancs in O(1) stack.
@@ -536,6 +509,11 @@
           (vec 0 (ds/uidisplay-strip-h d) (ds/uidisplay-screen-w d)
                (fx- (ds/uidisplay-screen-h d) (ds/uidisplay-strip-h d)))))))
 
+  ;; Routing/composition metadata of surface s under parent pid whose root window belongs to domain root.
+  (def- surf-info ((s ds/Surface) (pid i64) (root i64)) -> (vec i64)
+    (vec pid (ds/surface-owner-dom s) (ds/surface-x s) (ds/surface-y s) (ds/surface-w s) (ds/surface-h s)
+         (ds/surface-kind s) root (ds/surface-layer s)))
+
   ;; Painted rectangles of surfaces in ss (bottom-to-top) with geom_ep and routing/composition metadata.
   (def- scene-loop ((d ds/UiDisplay) (surfs (map i64 ds/Surface)) (sw i64) (sh i64) (sth i64)
                     (ss (list ds/Surface)) (acc (list UiPaint)) (eps (map i64 i64))
@@ -549,10 +527,7 @@
           ((fx= pid 0)
            (scene-loop d surfs sw sh sth (cdr ss) (paint-rects-box s 0 sth sw sh acc)
                        (put eps id (ds/surface-geom-ep s))
-                       (put info id
-                            (vec 0 (ds/surface-owner-dom s) (ds/surface-x s) (ds/surface-y s)
-                                 (ds/surface-w s) (ds/surface-h s) (ds/surface-kind s)
-                                 (ds/surface-owner-dom s) (ds/surface-layer s)))))
+                       (put info id (surf-info s 0 (ds/surface-owner-dom s)))))
           (t
            (let ((clip (visible-clip d s 0)))
              (if (null clip)
@@ -561,10 +536,7 @@
                  (scene-loop d surfs sw sh sth (cdr ss)
                              (paint-rects-box s cx cy (fx+ cx (vec-ref clip 2)) (fx+ cy (vec-ref clip 3)) acc)
                              (put eps id (ds/surface-geom-ep s))
-                             (put info id
-                                  (vec pid (ds/surface-owner-dom s) (ds/surface-x s) (ds/surface-y s)
-                                       (ds/surface-w s) (ds/surface-h s) (ds/surface-kind s)
-                                       (ds/root-owner surfs s 0) (ds/surface-layer s))))))))))))
+                             (put info id (surf-info s pid (ds/root-owner surfs s 0))))))))))))
 
   ;; The scene the display would present now.
   (def os-display-scene ((d ds/UiDisplay)) -> UiScene
@@ -881,13 +853,13 @@
                    (ui/os-ui-valid-ts-p (uisnapshot-ingress-seq sn))
                    (ui/os-ui-valid-ts-p (uisnapshot-presented-input-seq sn))
                    (ui/os-ui-valid-id-p (uisnapshot-view-epoch sn))))
-         (res/Err (ds/err "ERR_ARG" "snapshot fields out of range")))
+         (res/Err "ERR_ARG: snapshot fields out of range"))
         ((and (not (null ss))
               (not (and (fx> (uisnapshot-evidence-id sn) (uisnapshot-evidence-id (car ss)))
                         (fx>= (uisnapshot-presented-us sn) (uisnapshot-presented-us (car ss)))
                         (fx>= (uisnapshot-ingress-seq sn) (uisnapshot-ingress-seq (car ss)))
                         (fx>= (uisnapshot-presented-input-seq sn) (uisnapshot-presented-input-seq (car ss))))))
-         (res/Err (ds/err "ERR_STATE" "snapshot out of order")))
+         (res/Err "ERR_STATE: snapshot out of order"))
         (t (res/Ok (make-uiscenering (uiscenering-depth r) (take-snaps (cons sn ss) (uiscenering-depth r))))))))
 
   ;; The newest presented snapshot, or nil before the first presentation.

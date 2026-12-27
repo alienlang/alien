@@ -280,6 +280,14 @@
   (def- next-id ((v i64)) -> i64
     (if (fx< v (ui/UI-MAX-ID)) (fx+ v 1) (ui/UI-MAX-ID)))
 
+  ;; True when k is present in m with every bit of class mask c set.
+  (def- bits-on-p ((m (map i64 i64)) (k i64) (c i64)) -> bool
+    (and (has m k) (fx= (fxand (get m k) c) c)))
+
+  ;; The dropped route.
+  (def- no-route () -> UiRoute
+    (make-uiroute 0 0 0 0 0 0))
+
   ;; Composite per-instance key "(dom):(gen)".
   (def- inst-key ((dom i64) (gen i64)) -> str
     (cat (str dom) ":" (str gen)))
@@ -312,6 +320,12 @@
   (def- grab-first ((gr (? UiGrab))) -> i64
     (if (null gr) -1 (uigrab-first gr)))
 
+  ;; Grab gr holding button mask btns, or nil when none remains held.
+  (def- grab-hold ((gr (? UiGrab)) (btns i64)) -> (? UiGrab)
+    (if (or (null gr) (fx= btns 0)) nil
+      (make-uigrab (uigrab-pointer-id gr) (uigrab-surface-id gr) (uigrab-hit-sid gr) (uigrab-geom-ep gr) btns
+                   (uigrab-first gr))))
+
   ;; True when x is in xs.
   (def- member-i ((x i64) (xs (list i64))) -> bool
     (and (not (null xs)) (or (fx= x (car xs)) (member-i x (cdr xs)))))
@@ -322,31 +336,29 @@
       ((or (fx<= sid 0) (fx> steps 8)) nil)
       ((member-i sid phs) t)
       ((fx= sid stop-sid) nil)
-      ((has (disp/uiscene-surfaces sc) sid)
-       (chain-has-placeholder-p sc phs (vec-ref (get (disp/uiscene-surfaces sc) sid) 0) stop-sid (fx+ steps 1)))
-      (t nil)))
+      (t (let ((info (get (disp/uiscene-surfaces sc) sid)))
+           (and (not (null info)) (chain-has-placeholder-p sc phs (vec-ref info 0) stop-sid (fx+ steps 1)))))))
 
   ;; The nearest surface from sid up its ancestor chain in scene sc whose InputCap covers class bit c, or 0.
   (def- input-target ((sc disp/UiScene) (bind (map i64 i64)) (sid i64) (c i64) (steps i64)) -> i64
     (cond
       ((or (fx= sid 0) (fx> steps 8)) 0)
-      ((and (has bind sid) (fx= (fxand (get bind sid) c) c)) sid)
-      ((has (disp/uiscene-surfaces sc) sid)
-       (input-target sc bind (vec-ref (get (disp/uiscene-surfaces sc) sid) 0) c (fx+ steps 1)))
-      (t 0)))
+      ((bits-on-p bind sid c) sid)
+      (t (let ((info (get (disp/uiscene-surfaces sc) sid)))
+           (if (null info) 0 (input-target sc bind (vec-ref info 0) c (fx+ steps 1)))))))
 
   ;; True when target tg is live with the snapshot's geom_ep and its live InputCap covers class bit c.
   (def- target-live-p ((sc disp/UiScene) (live UiLiveInput) (tg i64) (c i64)) -> bool
     (and (fx> tg 0) (has (uiliveinput-geom-eps live) tg) (has (disp/uiscene-geom-eps sc) tg)
          (fx= (get (uiliveinput-geom-eps live) tg) (get (disp/uiscene-geom-eps sc) tg))
-         (has (uiliveinput-in-masks live) tg) (fx= (fxand (get (uiliveinput-in-masks live) tg) c) c)))
+         (bits-on-p (uiliveinput-in-masks live) tg c)))
 
   ;; Surface-local coordinates of (x, y) for target tg in scene sc, carrying decor-sid and painted hit-sid.
   (def- local-route ((sc disp/UiScene) (route i64) (tg i64) (x i64) (y i64) (decor-sid i64) (hit-sid i64)) -> UiRoute
-    (if (and (fx= route 2) (has (disp/uiscene-surfaces sc) tg))
-      (let ((info (get (disp/uiscene-surfaces sc) tg)))
-        (make-uiroute 2 tg (fx- x (vec-ref info 2)) (fx- y (vec-ref info 3)) 0 hit-sid))
-      (make-uiroute route 0 0 0 (if (fx= route 1) decor-sid 0) hit-sid)))
+    (let ((info (if (fx= route 2) (get (disp/uiscene-surfaces sc) tg) nil)))
+      (if (null info)
+        (make-uiroute route 0 0 0 (if (fx= route 1) decor-sid 0) hit-sid)
+        (make-uiroute 2 tg (fx- x (vec-ref info 2)) (fx- y (vec-ref info 3)) 0 hit-sid))))
 
   ;; The newest snapshot strictly before t-us; returns nil on an exact t_us tie (Section 6.1) or when none precedes.
   (def- snap-strict-before ((ring disp/UiSceneRing) (t-us i64)) -> (? disp/UiSnapshot)
@@ -364,7 +376,7 @@
                             (dev-auth i64) (live-secure bool) (live-view-ep i64)) -> UiRoute
     (if (or (not (ptr-event-kind-p (uievent-kind ev)))
             (not (fx= (disp/uisnapshot-view-epoch sn) live-view-ep)))
-      (make-uiroute 0 0 0 0 0 0)
+      (no-route)
       (let* ((sc (disp/uisnapshot-scene sn)) (x (uievent-x ev)) (y (uievent-y ev))
              (k (uievent-kind ev)) (c (os-input-class-bit k))
              (in-strip (and (fx>= x 0) (fx< x (disp/uiscene-screen-w sc))
@@ -375,8 +387,8 @@
              (is-decor (and (not (null pt)) (disp/uipaint-decor pt)))
              (phs (disp/uisnapshot-placeholders sn))
              (placeholder (member-i sid phs))
-             (tcb (and (fx> sid 0) (has (disp/uiscene-surfaces sc) sid)
-                       (fx= (vec-ref (get (disp/uiscene-surfaces sc) sid) 1) 14)))
+             (info (if (fx> sid 0) (get (disp/uiscene-surfaces sc) sid) nil))
+             (tcb (and (not (null info)) (fx= (vec-ref info 1) 14)))
              (tg (if (or placeholder tcb) 0 (input-target sc (disp/uisnapshot-input-bindings sn) sid c 0)))
              (gm (and (not (fx= k (EV-WHEEL))) (fx= (grab-pid gr) (uievent-pointer-id ev))))
              (gl (and gm (has (disp/uiscene-surfaces sc) (grab-sid gr))
@@ -384,8 +396,7 @@
                       (not (chain-has-placeholder-p sc phs (grab-hit-sid gr) (grab-sid gr) 0))
                       (has (uiliveinput-geom-eps live) (grab-sid gr))
                       (fx= (get (uiliveinput-geom-eps live) (grab-sid gr)) (grab-ep gr))
-                      (has (uiliveinput-in-masks live) (grab-sid gr))
-                      (fx= (fxand (get (uiliveinput-in-masks live) (grab-sid gr)) c) c)))
+                      (bits-on-p (uiliveinput-in-masks live) (grab-sid gr) c)))
              (unmatched-up (and (fx= k (EV-PTR-UP))
                                 (or (not gm) (not (valid-btn-p (uievent-button ev)))
                                     (fx= (fxand (grab-btn gr) (fxshl 1 (uievent-button ev))) 0))))
@@ -403,7 +414,7 @@
                                   (dev-auth i64) (live-secure bool) (live-view-ep i64)) -> UiRoute
     (let ((sn (snap-strict-before ring (uievent-t-us ev))))
       (if (null sn)
-        (make-uiroute 0 0 0 0 0 0)
+        (no-route)
         (route-against-snap sn live gr ev dev-auth live-secure live-view-ep))))
 
   ;; EV-R pointer router (Section 5.4, 6.1): drops pointer events while a rejected draw remains on the canvas
@@ -414,7 +425,7 @@
                                    (ev UiEvent) (dev-auth i64) (live-secure bool) (live-view-ep i64)) -> UiRoute
     (let ((sn (snap-strict-before ring (uievent-t-us ev))))
       (cond
-        ((or (null sn) (uiingress-drawn-rejected ing)) (make-uiroute 0 0 0 0 0 0))
+        ((or (null sn) (uiingress-drawn-rejected ing)) (no-route))
         (t (let ((r-prev (route-against-snap sn live gr ev dev-auth live-secure live-view-ep))
                  (dsc (uiingress-drawn-scene ing)) (dt (uiingress-draw-t-us ing)))
              (if (and (fx> dt 0) (fx>= (uievent-t-us ev) dt) (not (null dsc)))
@@ -431,7 +442,7 @@
                                                   (disp/uisnapshot-indicators sn) live-secure
                                                   (disp/uisnapshot-strip sn) nil))
                       (r-draw (route-against-snap sn-d live gr ev dev-auth live-secure live-view-ep)))
-                 (if (equal r-prev r-draw) r-prev (make-uiroute 0 0 0 0 0 0)))
+                 (if (equal r-prev r-draw) r-prev (no-route)))
                r-prev))))))
 
   ;; Convenience pointer router in unlocked mode with the snapshot's view_epoch.
@@ -439,7 +450,7 @@
     -> UiRoute
     (let ((sn (snap-strict-before ring (uievent-t-us ev))))
       (if (null sn)
-        (make-uiroute 0 0 0 0 0 0)
+        (no-route)
         (os-input-route-pointer-ex ring live gr ev dev-auth nil (disp/uisnapshot-view-epoch sn)))))
 
   ;; Hit-test ev's screen coordinates (x, y) ignoring any active grab (used by Section 6.5 gesture click minting).
@@ -467,10 +478,9 @@
            (make-uigrab (uievent-pointer-id ev) (uiroute-target r) hsid
                         (get (uiliveinput-geom-eps live) (uiroute-target r)) bit btn)))
         ((and (fx= k (EV-PTR-DOWN)) vbtn same-ptr (fx= (uiroute-route r) 2))
-         (make-uigrab (grab-pid gr) (grab-sid gr) (grab-hit-sid gr) (grab-ep gr) (fxor (grab-btn gr) bit) (grab-first gr)))
+         (grab-hold gr (fxor (grab-btn gr) bit)))
         ((and (fx= k (EV-PTR-UP)) vbtn same-ptr)
-         (let ((left (if (fx= (fxand (grab-btn gr) bit) 0) (grab-btn gr) (fx- (grab-btn gr) bit))))
-           (if (fx= left 0) nil (make-uigrab (grab-pid gr) (grab-sid gr) (grab-hit-sid gr) (grab-ep gr) left (grab-first gr)))))
+         (grab-hold gr (if (fx= (fxand (grab-btn gr) bit) 0) (grab-btn gr) (fx- (grab-btn gr) bit))))
         (t gr))))
 
   ;; Emit PTR-CANCEL for a live grab retired by a dead grab (route 0) or a strip/secure button edge (route 1).
@@ -530,41 +540,44 @@
     (let ((fr (uiqueuerec-front q)) (br (uiqueuerec-back-rev q))
           (cnt (uiqueuerec-count q)) (mf (uiqueuerec-move-front q)) (mb (uiqueuerec-move-back-rev q))
           (dr (uiqueuerec-dropped q)) (n (uiqueuerec-next-seq q)) (sl (uiqueuerec-next-slot q))
-          (fl (uiqueuerec-retired-floor q))
           (is-mv (fx= (uievent-kind ev) (EV-PTR-MOVE))))
       (cond
         ((fx< cnt (UI-INPUT-QUEUE))
          (let* ((item (make-uislot sl (make-uiqueued n ev)))
                 (mp (if is-mv (mv-push mf mb (cons sl n)) (cons mf mb))))
            (if (and (null fr) (null br))
-             (make-uiqueuerec (uiqueuerec-epoch q) (next-id n) (fx+ sl 1) (list item) nil 1 (car mp) (cdr mp)
-                              dr (uiqueuerec-marker q) fl)
-             (make-uiqueuerec (uiqueuerec-epoch q) (next-id n) (fx+ sl 1) fr (cons item br) (fx+ cnt 1)
-                              (car mp) (cdr mp) dr (uiqueuerec-marker q) fl))))
+             (queue-next q n sl (list item) nil 1 mp dr)
+             (queue-next q n sl fr (cons item br) (fx+ cnt 1) mp dr))))
         ((not (null mf))
-         (let* ((item (make-uislot sl (make-uiqueued n ev)))
-                (drop-slot (car (car mf)))
-                (mp1 (mv-pop mf mb))
+         (let* ((mp1 (mv-pop mf mb))
                 (mp2 (if is-mv (mv-push (car mp1) (cdr mp1) (cons sl n)) mp1))
-                (dr1 (put dr drop-slot t))
-                (br1 (cons item br)))
+                (dr1 (put dr (car (car mf)) t))
+                (br1 (cons (make-uislot sl (make-uiqueued n ev)) br)))
            (if (fx>= (len dr1) (UI-INPUT-QUEUE))
-             (make-uiqueuerec (uiqueuerec-epoch q) (next-id n) (fx+ sl 1) (compact-slots fr br1 dr1) nil cnt
-                              (car mp2) (cdr mp2) (map) (uiqueuerec-marker q) fl)
-             (make-uiqueuerec (uiqueuerec-epoch q) (next-id n) (fx+ sl 1) fr br1 cnt
-                              (car mp2) (cdr mp2) dr1 (uiqueuerec-marker q) fl))))
+             (queue-next q n sl (compact-slots fr br1 dr1) nil cnt mp2 (map))
+             (queue-next q n sl fr br1 cnt mp2 dr1))))
         (is-mv q)
         (t (os-input-endpoint-reset q has-focus)))))
+
+  ;; Queue q after consuming ev_seq n and slot sl, with slots (fr, br), count cnt, move index mp and tombstones dr.
+  (def- queue-next ((q UiQueue) (n i64) (sl i64) (fr (list UiSlot)) (br (list UiSlot)) (cnt i64)
+                    (mp (pair (list (pair i64 i64)) (list (pair i64 i64)))) (dr (map i64 bool))) -> UiQueue
+    (make-uiqueuerec (uiqueuerec-epoch q) (next-id n) (fx+ sl 1) fr br cnt
+                     (car mp) (cdr mp) dr (uiqueuerec-marker q) (uiqueuerec-retired-floor q)))
 
   ;; Convenience enqueue defaulting has-focus to nil (FOCUS-OUT on reset).
   (def os-input-enqueue ((q UiQueue) (ev UiEvent)) -> UiQueue
     (os-input-enqueue-ex q ev nil))
 
+  ;; An out-of-band endpoint state event of kind k.
+  (def- state-event ((k i64)) -> UiEvent
+    (make-uievent k 0 0 0 0 0 0 0 ""))
+
   ;; Atomic endpoint reset (Section 6.3): advances epoch, clears unretired queued events, sets the out-of-band
   ;; OVERFLOW marker, and enqueues a fresh FOCUS-IN or FOCUS-OUT state event right after it.
   (def os-input-endpoint-reset ((q UiQueue) (has-focus bool)) -> UiQueue
     (let* ((m (uiqueuerec-next-seq q)) (fseq (next-id m)) (sl (uiqueuerec-next-slot q))
-           (fev (make-uievent (if has-focus (EV-FOCUS-IN) (EV-FOCUS-OUT)) 0 0 0 0 0 0 0 "")))
+           (fev (state-event (if has-focus (EV-FOCUS-IN) (EV-FOCUS-OUT)))))
       (make-uiqueuerec (next-id (uiqueuerec-epoch q)) (next-id fseq) (fx+ sl 1)
                        (list (make-uislot sl (make-uiqueued fseq fev))) nil 1
                        nil nil (map) m (uiqueuerec-retired-floor q))))
@@ -646,7 +659,7 @@
                 (col (collect-okasaki (uipruned-front pr) (uipruned-back-rev pr) (uipruned-dropped pr)
                                       (if emit-ov mk fl) (if emit-ov (fx- lim 1) lim)))
                 (evs (if emit-ov
-                       (cons (make-uiqueued mk (make-uievent (EV-OVERFLOW) 0 0 0 0 0 0 0 "")) (uicollected-events col))
+                       (cons (make-uiqueued mk (state-event (EV-OVERFLOW))) (uicollected-events col))
                        (uicollected-events col)))
                 (q2 (make-uiqueuerec (uiqueuerec-epoch q) (uiqueuerec-next-seq q) (uiqueuerec-next-slot q)
                                      (uicollected-front col) (uicollected-back-rev col)
@@ -724,8 +737,7 @@
                ((fx> bound 0) bound)
                (t (uifocus-surface-id f))))
            (live-ok (and (fx> tg 0) (has (uiliveinput-geom-eps live) tg)))
-           (key-ok (and live-ok (has (uiliveinput-in-masks live) tg)
-                        (fx= (fxand (get (uiliveinput-in-masks live) tg) c) c)))
+           (key-ok (and live-ok (bits-on-p (uiliveinput-in-masks live) tg c)))
            (label (if (fx> bound 0)
                     (and (not (null sn)) (fx= (disp/uisnapshot-view-epoch sn) live-view-ep))
                     (os-input-label-ok-view-p ring f keys ev is-repeat live-view-ep)))
@@ -819,21 +831,17 @@
     (os-input-key-mints-p-ex keys-before ev r nil))
 
   ;; Tail-recursive loop taking first n tokens of ts (O(1) stack).
-  (def- take-tokens-loop ((ts (list UiGesture)) (n i64) (acc (list UiGesture))) -> (list UiGesture)
-    (if (or (null ts) (fx<= n 0)) (reverse acc) (take-tokens-loop (cdr ts) (fx- n 1) (cons (car ts) acc))))
-
-  ;; The first n tokens of ts.
-  (def- take-tokens ((ts (list UiGesture)) (n i64)) -> (list UiGesture)
-    (take-tokens-loop ts n nil))
+  (def- take-tokens ((ts (list UiGesture)) (n i64) (acc (list UiGesture))) -> (list UiGesture)
+    (if (or (null ts) (fx<= n 0)) (reverse acc) (take-tokens (cdr ts) (fx- n 1) (cons (car ts) acc))))
 
   ;; Mint a token into instance (dom, gen)'s 64-token ring, evicting oldest.
   (def os-input-gesture-mint ((g UiGestures) (boot i64) (dom i64) (gen i64) (sid i64) (fep i64) (dep i64) (t-ms i64)
                               (seq i64)) -> UiTokenMinted
     (let* ((ik (inst-key dom gen))
            (h (map-get-or (uigestures-next g) ik 1))
-           (ring (map-get-or (uigestures-rings g) ik nil))
+           (ring (get (uigestures-rings g) ik))
            (tok (make-uigesture h boot dom gen sid fep dep t-ms seq nil)))
-      (make-uitokenminted (make-uigestures (put (uigestures-rings g) ik (take-tokens (cons tok ring) (UI-GESTURE-RING)))
+      (make-uitokenminted (make-uigestures (put (uigestures-rings g) ik (take-tokens (cons tok ring) (UI-GESTURE-RING) nil))
                                            (put (uigestures-next g) ik (next-id h)))
                           h)))
 
@@ -842,27 +850,18 @@
     (cond ((null ts) nil) ((fx= (uigesture-handle (car ts)) h) (car ts)) (t (find-token (cdr ts) h))))
 
   ;; Tail-recursive loop marking token h consumed in ts (O(1) stack).
-  (def- consume-loop ((ts (list UiGesture)) (h i64) (acc (list UiGesture))) -> (list UiGesture)
+  (def- consume ((ts (list UiGesture)) (h i64) (acc (list UiGesture))) -> (list UiGesture)
     (if (null ts)
       (reverse acc)
-      (let* ((tk (car ts))
-             (ntk (if (fx= (uigesture-handle tk) h)
-                    (make-uigesture h (uigesture-boot-id tk) (uigesture-dom tk) (uigesture-gen tk) (uigesture-surface-id tk)
-                                    (uigesture-focus-epoch tk) (uigesture-display-epoch tk) (uigesture-t-ms tk)
-                                    (uigesture-input-seq tk) t)
-                    tk)))
-        (consume-loop (cdr ts) h (cons ntk acc)))))
-
-  ;; ts with token h marked consumed.
-  (def- consume ((ts (list UiGesture)) (h i64)) -> (list UiGesture)
-    (consume-loop ts h nil))
+      (let ((tk (car ts)))
+        (consume (cdr ts) h (cons (if (fx= (uigesture-handle tk) h) (uigesture-with-consumed tk t) tk) acc)))))
 
   ;; Consume instance (dom, gen)'s token h under Root 10: ERR_PERM for unknown, foreign, cross-generation or
   ;; evicted handle; ERR_RIGHTS when Root 10 denies; consumes on success.
   (def os-input-gesture-use ((g UiGestures) (dom i64) (gen i64) (h i64) (boot i64) (fep i64) (dep i64) (now-ms i64)
                              (ttl-ms i64)) -> (res/Result UiGestures str)
     (let* ((ik (inst-key dom gen))
-           (ring (map-get-or (uigestures-rings g) ik nil))
+           (ring (get (uigestures-rings g) ik))
            (tk (find-token ring h)))
       (cond
         ((null tk) (res/Err "ERR_PERM: unknown gesture handle"))
@@ -870,7 +869,7 @@
                                         (uigesture-focus-epoch tk) fep (uigesture-display-epoch tk) dep
                                         (uigesture-t-ms tk) now-ms ttl-ms (flag (uigesture-consumed tk))))
          (res/Err "ERR_RIGHTS: Root 10 denies the gesture"))
-        (t (res/Ok (make-uigestures (put (uigestures-rings g) ik (consume ring h)) (uigestures-next g)))))))
+        (t (res/Ok (make-uigestures (put (uigestures-rings g) ik (consume ring h nil)) (uigestures-next g)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. EV-R ingress holding (Section 6.1) and lifetime retirement (Section 6.2)
@@ -901,10 +900,12 @@
 
   ;; Append ev in ingress order with next ingress_seq.
   (def os-input-ingress-push ((ing UiIngress) (ev UiEvent)) -> UiIngress
-    (make-uiingress (next-id (uiingress-next-seq ing))
-                    (append (uiingress-held ing) (list (make-uiheld (uiingress-next-seq ing) ev)))
-                    (uiingress-pending ing) (uiingress-draw-t-us ing) (uiingress-drawn-scene ing)
-                    (uiingress-drawn-rejected ing)))
+    (let ((seq (uiingress-next-seq ing)))
+      (ingress-hold ing (next-id seq) (append (uiingress-held ing) (list (make-uiheld seq ev))) (uiingress-pending ing))))
+
+  ;; Ingress ing with its next sequence, held events and pending submission replaced.
+  (def- ingress-hold ((ing UiIngress) (seq i64) (held (list UiHeld)) (pending i64)) -> UiIngress
+    (make-uiingress seq held pending (uiingress-draw-t-us ing) (uiingress-drawn-scene ing) (uiingress-drawn-rejected ing)))
 
   ;; Record a sealed draw submission with its synchronous draw cut draw-t-us and drawn scene (Section 5.4).
   (def os-input-ingress-submit-draw ((ing UiIngress) (sub i64) (draw-t-us i64) (drawn-sc (? disp/UiScene)))
@@ -943,42 +944,31 @@
                     (drop (list UiHeld))) -> UiReleased
     (if (null hs)
       (if ready
-        (make-uireleased (make-uiingress (uiingress-next-seq ing) nil 0 (uiingress-draw-t-us ing)
-                                         (uiingress-drawn-scene ing) (uiingress-drawn-rejected ing))
-                         (reverse fresh) (reverse drop))
-        (make-uireleased (make-uiingress (uiingress-next-seq ing) (reverse fresh) (uiingress-pending ing)
-                                         (uiingress-draw-t-us ing) (uiingress-drawn-scene ing)
-                                         (uiingress-drawn-rejected ing))
+        (make-uireleased (ingress-hold ing (uiingress-next-seq ing) nil 0) (reverse fresh) (reverse drop))
+        (make-uireleased (ingress-hold ing (uiingress-next-seq ing) (reverse fresh) (uiingress-pending ing))
                          nil (reverse drop)))
       (let* ((h (car hs)) (lag (fx- now-us (uievent-t-us (uiheld-event h)))))
         (if (or (fx< lag 0) (fx> lag (fx* 1000 (ui/UI-MAX-INPUT-LAG-MS))))
           (split-held (cdr hs) now-us ing ready fresh (cons h drop))
           (split-held (cdr hs) now-us ing ready (cons h fresh) drop)))))
 
-  ;; KEY-CANCEL for every held key in ks that has a routed owner (> 0).
-  (def- key-cancels ((m (map i64 i64)) (ks (list i64)) (acc (list UiCancel))) -> (list UiCancel)
-    (cond
-      ((null ks) (reverse acc))
-      ((fx> (get m (car ks)) 0)
-       (key-cancels m (cdr ks) (cons (make-uicancel (EV-KEY-CANCEL) (get m (car ks)) (car ks)) acc)))
-      (t (key-cancels m (cdr ks) acc))))
+  ;; KEY-CANCEL for every held key in ks routed to sid, or to any owner (> 0) when any? is true.
+  (def- key-cancels ((m (map i64 i64)) (ks (list i64)) (sid i64) (any? bool) (acc (list UiCancel))) -> (list UiCancel)
+    (if (null ks) (reverse acc)
+      (let ((tg (get m (car ks))))
+        (key-cancels m (cdr ks) sid any?
+                     (if (if any? (fx> tg 0) (fx= tg sid))
+                       (cons (make-uicancel (EV-KEY-CANCEL) tg (car ks)) acc)
+                       acc)))))
 
   ;; Retire every routed lifetime on loss: KEY-CANCEL per routed key and PTR-CANCEL for live grab.
   (def os-input-retire-all ((keys UiKeys) (gr (? UiGrab))) -> (list UiCancel)
-    (let ((kc (key-cancels (uikeys-down keys) (map-keys (uikeys-down keys)) nil)))
+    (let ((kc (key-cancels (uikeys-down keys) (map-keys (uikeys-down keys)) 0 t nil)))
       (if (null gr) kc (append kc (list (make-uicancel (EV-PTR-CANCEL) (grab-sid gr) 0))))))
 
   ;; KEY-CANCEL for every key still bound to old-sid on a focus move.
   (def os-input-focus-cancels ((keys UiKeys) (old-sid i64)) -> (list UiCancel)
-    (focus-cancel-loop (uikeys-down keys) (map-keys (uikeys-down keys)) old-sid nil))
-
-  ;; Loop behind os-input-focus-cancels.
-  (def- focus-cancel-loop ((m (map i64 i64)) (ks (list i64)) (old-sid i64) (acc (list UiCancel))) -> (list UiCancel)
-    (cond
-      ((null ks) (reverse acc))
-      ((fx= (get m (car ks)) old-sid)
-       (focus-cancel-loop m (cdr ks) old-sid (cons (make-uicancel (EV-KEY-CANCEL) old-sid (car ks)) acc)))
-      (t (focus-cancel-loop m (cdr ks) old-sid acc))))
+    (key-cancels (uikeys-down keys) (map-keys (uikeys-down keys)) old-sid nil nil))
 
   ;; ---------------------------------------------------------------------------
   ;; 8. Focus policy wrapper over Root 9 (Section 6.4)
@@ -1046,36 +1036,30 @@
   (def os-input-quiet-observe ((q UiQuiet) (ev UiEvent) (dev-auth i64)) -> UiQuiet
     (if (fx= dev-auth 0)
       q
-      (let ((k (uievent-kind ev)) (t-us (uievent-t-us ev)) (btn (uievent-button ev)) (cseq (uiquiet-contact-seq q)))
+      (let ((k (uievent-kind ev)) (t-us (uievent-t-us ev)) (btn (uievent-button ev)))
         (cond
           ((fx= k (EV-LOSS))
            (make-uiquiet (map) (map) (max-i (uiquiet-last-key-us q) t-us) (max-i (uiquiet-last-contact-us q) t-us)
-                         (max-i (uiquiet-last-loss-us q) t-us) (next-id cseq) t))
+                         (max-i (uiquiet-last-loss-us q) t-us) (next-id (uiquiet-contact-seq q)) t))
           ((fx= k (EV-REGAIN)) (os-input-quiet-regain q t-us nil nil))
-          ((fx= k (EV-KEY-DOWN))
-           (make-uiquiet (put (uiquiet-keys-held q) (uievent-key ev) t-us) (uiquiet-contacts-held q)
-                         (max-i (uiquiet-last-key-us q) t-us) (uiquiet-last-contact-us q)
-                         (uiquiet-last-loss-us q) cseq (uiquiet-unknown q)))
-          ((fx= k (EV-KEY-UP))
-           (make-uiquiet (del (uiquiet-keys-held q) (uievent-key ev)) (uiquiet-contacts-held q)
-                         (max-i (uiquiet-last-key-us q) t-us) (uiquiet-last-contact-us q)
-                         (uiquiet-last-loss-us q) cseq (uiquiet-unknown q)))
-          ((and (fx= k (EV-PTR-DOWN)) (valid-btn-p btn))
-           (let ((ck (contact-key (uievent-pointer-id ev) btn)))
-             (make-uiquiet (uiquiet-keys-held q) (put (uiquiet-contacts-held q) ck t-us)
-                           (uiquiet-last-key-us q) (max-i (uiquiet-last-contact-us q) t-us)
-                           (uiquiet-last-loss-us q) (next-id cseq) (uiquiet-unknown q))))
-          ((and (fx= k (EV-PTR-UP)) (valid-btn-p btn))
-           (let ((ck (contact-key (uievent-pointer-id ev) btn)))
-             (make-uiquiet (uiquiet-keys-held q) (del (uiquiet-contacts-held q) ck)
-                           (uiquiet-last-key-us q) (max-i (uiquiet-last-contact-us q) t-us)
-                           (uiquiet-last-loss-us q) (next-id cseq) (uiquiet-unknown q))))
+          ((fx= k (EV-KEY-DOWN)) (key-edge q (put (uiquiet-keys-held q) (uievent-key ev) t-us) t-us))
+          ((fx= k (EV-KEY-UP)) (key-edge q (del (uiquiet-keys-held q) (uievent-key ev)) t-us))
+          ((and (or (fx= k (EV-PTR-DOWN)) (fx= k (EV-PTR-UP))) (valid-btn-p btn))
+           (let ((ck (contact-key (uievent-pointer-id ev) btn)) (held (uiquiet-contacts-held q)))
+             (contact-edge q (if (fx= k (EV-PTR-DOWN)) (put held ck t-us) (del held ck)) t-us)))
           ((or (fx= k (EV-PTR-CANCEL)) (fx= k (EV-PTR-RETIRE)))
-           (make-uiquiet (uiquiet-keys-held q)
-                         (clear-pointer-contacts (uiquiet-contacts-held q) (uievent-pointer-id ev) 0)
-                         (uiquiet-last-key-us q) (max-i (uiquiet-last-contact-us q) t-us)
-                         (uiquiet-last-loss-us q) (next-id cseq) (uiquiet-unknown q)))
+           (contact-edge q (clear-pointer-contacts (uiquiet-contacts-held q) (uievent-pointer-id ev) 0) t-us))
           (t q)))))
+
+  ;; Quiet state after a key edge at t-us leaving keys held.
+  (def- key-edge ((q UiQuiet) (keys (map i64 i64)) (t-us i64)) -> UiQuiet
+    (make-uiquiet keys (uiquiet-contacts-held q) (max-i (uiquiet-last-key-us q) t-us) (uiquiet-last-contact-us q)
+                  (uiquiet-last-loss-us q) (uiquiet-contact-seq q) (uiquiet-unknown q)))
+
+  ;; Quiet state after a contact edge at t-us leaving contacts held; advances contact-seq.
+  (def- contact-edge ((q UiQuiet) (contacts (map i64 i64)) (t-us i64)) -> UiQuiet
+    (make-uiquiet (uiquiet-keys-held q) contacts (uiquiet-last-key-us q) (max-i (uiquiet-last-contact-us q) t-us)
+                  (uiquiet-last-loss-us q) (next-id (uiquiet-contact-seq q)) (uiquiet-unknown q)))
 
   ;; True when quiet timestamp ts is strictly clear of the quiet window [t - delay, t] (exact boundary ties count
   ;; as inside the window -> rejected, Section 4.3; ts == 0 means no prior edge ever occurred).
@@ -1145,9 +1129,7 @@
         ((and (fx= k (EV-PTR-UP)) (fx> (uientry-press-us e) 0)
               (fx= (uientry-pointer-id e) pid) (fx= (uientry-button e) btn))
          (if inside
-           (make-uientry (uientry-target-id e) geom-ep view-ep pid btn (uientry-saw-outside e)
-                         (uientry-entered-us e) (uientry-entered-seq e) (uientry-press-us e) (uientry-press-seq e)
-                         (uientry-pre-press-contact-us e) (uientry-press-contact-seq e) (uientry-pre-press-clean e) t)
+           (uientry-with-same-target e t)
            (os-input-entry-new (uientry-target-id e) geom-ep view-ep)))
         (t e))))
 
@@ -1188,8 +1170,7 @@
     (let* ((sid (uifocus-surface-id f)) (lag (fx- now-us (uievent-t-us ev)))
            (sec (or live-secure (fx= (secure-at ring ev) 1)))
            (live-ok (and (fx> sid 0) (has (uiliveinput-geom-eps live) sid)
-                         (has (uiliveinput-in-masks live) sid)
-                         (fx= (fxand (get (uiliveinput-in-masks live) sid) (caps/IN-TEXT)) (caps/IN-TEXT))))
+                         (bits-on-p (uiliveinput-in-masks live) sid (caps/IN-TEXT))))
            (lbl (os-input-label-ok-view-p ring f keys ev nil live-view-ep)))
       (if (and (fx= (uievent-kind ev) (EV-COMP-START))
                (fx> episode-id 0) (fx= dev-auth 1) (not (uikeys-unknown keys)) (not sec) shown live-ok lbl
@@ -1223,10 +1204,9 @@
                (fx= sid (uifocus-surface-id f)) (fx= (uiime-focus-epoch ime) (uifocus-epoch f))
                (fx= (uiime-display-epoch ime) display-epoch)
                (has (uiliveinput-geom-eps live) sid)
-               (has (uiliveinput-in-masks live) sid)
-               (fx= (fxand (get (uiliveinput-in-masks live) sid) (caps/IN-TEXT)) (caps/IN-TEXT)))
+               (bits-on-p (uiliveinput-in-masks live) sid (caps/IN-TEXT)))
         (make-uiroute 2 sid 0 0 0 0)
-        (make-uiroute 0 0 0 0 0 0))))
+        (no-route))))
 
   ;; Convenience IME text router using the selected snapshot's view_epoch.
   (def os-input-ime-route-text ((ime UiIme) (ring disp/UiSceneRing) (live UiLiveInput) (f UiFocus)
@@ -1234,7 +1214,7 @@
                                 (live-secure bool) (shown bool) (now-us i64)) -> UiRoute
     (let ((sn (snap-strict-before ring (uievent-t-us ev))))
       (if (null sn)
-        (make-uiroute 0 0 0 0 0 0)
+        (no-route)
         (os-input-ime-route-text-view ime ring live f display-epoch (disp/uisnapshot-view-epoch sn)
                                       episode-id ev dev-auth live-secure shown now-us))))
 
@@ -1294,10 +1274,8 @@
     (let* ((sn (disp/os-display-ring-latest ring))
            (sc-owner (if (null sn)
                        0
-                       (let ((ss (disp/uiscene-surfaces (disp/uisnapshot-scene sn))))
-                         (if (and (has ss sid) (fx= (vec-ref (get ss sid) 6) (ui/KIND-WINDOW)))
-                           (vec-ref (get ss sid) 1)
-                           0))))
+                       (let ((info (get (disp/uiscene-surfaces (disp/uisnapshot-scene sn)) sid)))
+                         (if (and (not (null info)) (fx= (vec-ref info 6) (ui/KIND-WINDOW))) (vec-ref info 1) 0))))
            (ttl-us (fx* 1000 (UI-LAUNCH-GRANT-MS)))
            (grant-ok (and (not (uilaunchgrant-consumed gr))
                           (fx= (uilaunchgrant-boot-id gr) live-boot)
@@ -1309,11 +1287,8 @@
            (latest (fx= (uilaunchgrant-act-gen gr) (uiactgen-gen live-act)))
            (focus (and (fx> sc-owner 0)
                        (os-input-focus-allowed ring (FOCUS-ORIGIN-LAUNCH) secure-mode tgt-live page-visible sid
-                                               sc-owner live-dom nil nil latest grant-ok)))
-           (used (make-uilaunchgrant (uilaunchgrant-boot-id gr) (uilaunchgrant-dom gr) (uilaunchgrant-gen gr)
-                                     (uilaunchgrant-granted-us gr) (uilaunchgrant-ingress-seq gr)
-                                     (uilaunchgrant-act-gen gr) (uilaunchgrant-display-epoch gr) t)))
-      (make-uigrantoutcome used focus)))
+                                               sc-owner live-dom nil nil latest grant-ok))))
+      (make-uigrantoutcome (uilaunchgrant-with-consumed gr t) focus)))
 
   ;; ---------------------------------------------------------------------------
   ;; 12. Secure Attention Key and full-chord lifetime swallowing (Sections 6.2, 6.6)
