@@ -1,0 +1,695 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
+;;; tests/ml/ffi/cuda_leaves/m18_plan_traces_fs_test.aln
+;;; Differential test of the CUDA plan verbs and their kernel table (ext/ml/rt_cuda_plan_ops.h) and of plan parsing and
+;;; execution (ext/ml/rt_plan.h).
+;;;
+;;; A verb case calls one plan verb over a recording CUDA driver. A case with INPUTS compiles a plan, runs it four times,
+;;; prints PLAN_INFO and frees it. A case with V: sends one request line. Each case string is run with seeded operand,
+;;; integer, float and token mutations, warm and cold modules, eager and captured, and with one failing driver call. The
+;;; trace holds module loads, launches with grid, block, shared memory and parameter bytes (sized by the kernel's own PTX
+;;; declaration), memsets, copies and graph calls, then the reply, error code and text, counters, poison and slots. The
+;;; digests come from the C before the kernel table and the shared plan code. A mismatch prints the case number: rerun the binary as
+;;; `plan-traces 400 <case>` in both trees and compare the traces.
+
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime_build :as rb)
+(import ml_ffi_test_helpers :only (check!))
+
+;; Recording CUDA driver.
+(def- driver-src () -> str
+  (string-join
+    (list
+      "/* Differential trace of the CUDA plan verbs and of PLAN_CREATE / PLAN_RUN on a recording driver. */"
+      "#define _GNU_SOURCE"
+      "#include <errno.h>"
+      "#include <stdlib.h>"
+      "/* Host allocations of the runtime are numbered; g_oom makes one of them fail. */"
+      "static int g_allocs, g_oom, g_oom_next;"
+      "static void *t_malloc(size_t n) { if (++g_allocs == g_oom) { errno = ENOMEM; return NULL; } return malloc(n); }"
+      "static void *t_calloc(size_t n, size_t m) { if (++g_allocs == g_oom) { errno = ENOMEM; return NULL; } return calloc(n, m); }"
+      "#define malloc t_malloc"
+      "#define calloc t_calloc"
+      "#define main rt_daemon_main"
+      "#include \"alien_ml_rt.c\""
+      "#undef main"
+      "#include <assert.h>"
+      "#include <fenv.h>"
+      "#include <time.h>"
+      "#include <sys/mman.h>"
+      "#include <sys/socket.h>"
+      "typedef struct { char name[64]; int n; unsigned size[24]; bool used; } FkFn;"
+      "static uint64_t g_h, g_fh; static int g_quiet, g_print, g_calls, g_fail, g_nalloc;"
+      "static FkFn *g_fns[160]; static int g_nfn; static bool g_plain; static const char *g_text;"
+      "static void lg(const char *f, ...) {"
+      "  if (g_quiet) return;"
+      "  char b[1024]; va_list ap; va_start(ap, f); int n = vsnprintf(b, sizeof b, f, ap); va_end(ap);"
+      "  if (n > (int)sizeof b - 1) n = (int)sizeof b - 1;"
+      "  for (int i = 0; i < n; ++i) g_h = (g_h ^ (uint8_t)b[i]) * UINT64_C(1099511628211);"
+      "  if (g_print) fwrite(b, 1, (size_t)n, stdout);"
+      "}"
+      "static CUresult step(void) { return ++g_calls == g_fail ? 700 : CUDA_SUCCESS; }"
+      "static CUresult f_load(CUmodule *m, const void *p, unsigned n, CUjit_option *o, void **v) { (void)n; (void)o; (void)v; g_text = p; lg(\" load\"); *m = (CUmodule)(uintptr_t)0x77; return step(); }"
+      "static CUresult f_unload(CUmodule m) { (void)m; lg(\" unload\"); return 0; }"
+      "static CUresult f_getfn(CUfunction *f, CUmodule m, const char *name) {"
+      "  (void)m; for (int i = 0; i < g_nfn; ++i) if (!strcmp(g_fns[i]->name, name)) { CUresult r = step(); if (!r) *f = (CUfunction)g_fns[i]; return r; }"
+      "  char key[96]; snprintf(key, sizeof key, \".entry %s(\", name); const char *p = strstr(g_text, key);"
+      "  if (!p) { lg(\" nofn(%s)\", name); step(); return 500; }"
+      "  const char *e = strchr(p + strlen(key), ')'); FkFn *k = calloc(1, sizeof *k); assert(k && e && g_nfn < 160); snprintf(k->name, sizeof k->name, \"%s\", name);"
+      "  for (const char *q = p; (q = strstr(q, \".param \")) && q < e; ++q) {"
+      "    unsigned al = 0, by = 0; assert(k->n < 24);"
+      "    k->size[k->n++] = sscanf(q, \".param .align %u .b8 %*[^[][%u]\", &al, &by) == 2 ? by : strstr(q, \"64 \") == q + 9 ? 8u : 4u;"
+      "  }"
+      "  g_fns[g_nfn++] = k; CUresult r = step(); if (!r) *f = (CUfunction)k; return r;"
+      "}"
+      "static CUresult f_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned sm, CUstream s, void **p, void **e) {"
+      "  FkFn *k = (FkFn *)f; assert(k && !e); if (g_plain) k->used = true;"
+      "  lg(\" %s(%u,%u,%u/%u,%u,%u sm=%u s=%p\", k->name, gx, gy, gz, bx, by, bz, sm, (void *)s);"
+      "  for (int i = 0; i < k->n; ++i) { if (k->size[i] > 8) { lg(\" blob%u\", k->size[i]); continue; } uint64_t v = 0; memcpy(&v, p[i], k->size[i]); lg(\" %\" PRIx64, v); }"
+      "  lg(\")\"); return step();"
+      "}"
+      "static CUresult f_set8(CUdeviceptr d, unsigned char v, size_t n, CUstream s) { lg(\" m8(%\" PRIx64 \",%u,%zu,%p)\", (uint64_t)d, v, n, (void *)s); return step(); }"
+      "static CUresult f_set32(CUdeviceptr d, unsigned v, size_t n, CUstream s) { lg(\" m32(%\" PRIx64 \",%u,%zu,%p)\", (uint64_t)d, v, n, (void *)s); return step(); }"
+      "static CUresult f_alloc(CUdeviceptr *p, size_t n) { *p = UINT64_C(0x500000000000) + UINT64_C(0x10000000) * (unsigned)++g_nalloc; lg(\" alloc(%zu)\", n); return step(); }"
+      "static CUresult f_free(CUdeviceptr p) { lg(\" free(%\" PRIx64 \")\", (uint64_t)p); return 0; }"
+      "static CUresult f_d2h(void *d, CUdeviceptr s, size_t n) { lg(\" d2h(%\" PRIx64 \",%zu)\", (uint64_t)s, n); memset(d, 0, n); return step(); }"
+      "/* Uploads are compared byte for byte. */"
+      "static CUresult f_h2d(CUdeviceptr d, const void *s, size_t n) {"
+      "  uint64_t h = UINT64_C(14695981039346656037); for (size_t i = 0; i < n; ++i) h = (h ^ ((const uint8_t *)s)[i]) * UINT64_C(1099511628211);"
+      "  lg(\" h2d(%\" PRIx64 \",%zu,%\" PRIx64 \")\", (uint64_t)d, n, h); return step();"
+      "}"
+      "static CUresult f_d2d(CUdeviceptr d, CUdeviceptr s, size_t n, CUstream q) { (void)q; lg(\" d2d(%\" PRIx64 \",%\" PRIx64 \",%zu)\", (uint64_t)d, (uint64_t)s, n); return step(); }"
+      "static CUresult f_sync(CUstream s) { lg(\" sync(%p)\", (void *)s); return step(); }"
+      "static CUresult f_attr(int *v, int a, CUfunction f) { (void)a; (void)f; *v = 0; return 0; }")
+    "\n"))
+
+;; Builds, mutates and traces one direct verb call.
+(def- verb-src () -> str
+  (string-join
+    (list
+      "typedef struct { const char *name; int ns, ni, nf; } Verb;"
+      "enum { V_EMB, V_EMBB, V_RWS, V_RWP, V_J2P, V_P2J, V_BUCK, V_ARGS, V_TBEF, V_TBEQ, V_INTF, V_INTB, V_BWD, V_BWDC, V_HF, V_HB, V_TOPK, V_DIRECT };"
+      "static const Verb k_verbs[] = { {\"EMB\",4,4,0}, {\"EMBB\",4,4,0}, {\"RWS\",3,2,1}, {\"RWP\",3,2,3}, {\"J2P\",2,4,1}, {\"P2J\",2,4,0}, {\"BUCK\",2,1,0}, {\"ARGS\",1,4,0},"
+      "  {\"TBEF\",5,4,0}, {\"TBEQ\",6,5,0}, {\"INTF\",2,3,0}, {\"INTB\",3,3,0}, {\"BWD\",7,7,3}, {\"BWDC\",7,7,3}, {\"HF\",5,8,1}, {\"HB\",6,8,1}, {\"TOPK\",2,3,0}, {\"DIRECT\",7,7,3} };"
+      "static RtState *g_st; static uint32_t g_rng;"
+      "static uint32_t rnd(uint32_t n) { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 17; g_rng ^= g_rng << 5; return g_rng % n; }"
+      "static RtSlot *g_s[8]; static int64_t g_i[10]; static double g_f[4]; static int g_v, g_ns;"
+      "static RtCudaScratch g_sc;"
+      "static void fresh(void) {"
+      "  RtState *st = g_st; CudaApi *c = &st->cu; for (int i = 0; i < 64; ++i) memset(&st->slots[i], 0, sizeof(RtSlot)); memset(&st->slots[RT_MAX_SLOTS - 4], 0, 4 * sizeof(RtSlot)); rt_tbe_fast_unbind(st);"
+      "    rt_hstu_fast_unbind(st); rt_topk_fast_unbind(st);"
+      "  memset(&st->cu, 0, sizeof st->cu); memset(&st->fn_plan_muon, 0, sizeof st->fn_plan_muon); memset(&g_sc, 0, sizeof g_sc);"
+      "  st->is_cuda = c->loaded = true; st->poisoned = false; st->cuda_launches = st->cuda_allocs = 0; g_nalloc = 0; st->cu_pool_len = 0; st->cu_pool_bytes = 0;"
+      "  st->free_slot_head = 0; st->last_new_slot = 0; st->active_handles = 0; st->active_bytes = st->peak_bytes = 0; st->handle_seed = 5; st->comp_epoch = 7; st->plan_warmup_dry = false;"
+      "    st->plan_own_capture = false;"
+      "  c->stream = (CUstream)(uintptr_t)0x30; c->cuModuleLoadDataEx = f_load; c->cuModuleUnload = f_unload; c->cuModuleGetFunction = f_getfn; c->cuLaunchKernel = f_launch;"
+      "  c->cuMemsetD8Async = f_set8; c->cuMemsetD32Async = f_set32; c->cuMemAlloc_v2 = f_alloc; c->cuMemFree_v2 = f_free; c->cuMemcpyDtoH_v2 = f_d2h; c->cuMemcpyHtoD_v2 = f_h2d;"
+      "  c->cuMemcpyDtoDAsync_v2 = f_d2d; c->cuStreamSynchronize = f_sync; c->cuFuncGetAttribute = f_attr;"
+      "  free(st->cgraphs[1].owned); memset(&st->cgraphs[1], 0, sizeof st->cgraphs[1]);"
+      "}"
+      "static void build(const char *cs) {"
+      "  char b[512]; snprintf(b, sizeof b, \"%s\", cs); char *sv = NULL, *t = strtok_r(b, \" \", &sv); g_v = -1;"
+      "  for (int i = 0; i < (int)(sizeof k_verbs / sizeof *k_verbs); ++i) if (!strcmp(t, k_verbs[i].name)) g_v = i;"
+      "  assert(g_v >= 0); const Verb *v = &k_verbs[g_v]; g_ns = 0;"
+      "  for (int i = 0; i < v->ns; ++i) {"
+      "    t = strtok_r(NULL, \" \", &sv); assert(t); if (*t != '$') { g_s[i] = NULL; continue; }"
+      "    RtSlot *s = &g_st->slots[++g_ns]; memset(s, 0, sizeof *s); s->in_use = s->is_cuda = true; s->gen = 1; s->numel = atoll(t + 2);"
+      "    s->dtype = t[1] == 'f' ? DT_F32 : t[1] == 'b' ? DT_BF16 : t[1] == 'h' ? DT_F16 : t[1] == 'i' ? DT_I32 : t[1] == 'l' ? DT_I64 : t[1] == 'd' ? DT_F64 : DT_U8;"
+      "    s->nbytes = s->alloc_bytes = (size_t)s->numel * rt_dtype_size(s->dtype); s->dev_ptr = (UINT64_C(1) << 40) * (unsigned)g_ns; g_s[i] = s;"
+      "  }"
+      "  for (int i = 0; i < v->ni; ++i) { t = strtok_r(NULL, \" \", &sv); assert(t); g_i[i] = atoll(t); }"
+      "  for (int i = 0; i < v->nf; ++i) { t = strtok_r(NULL, \" \", &sv); assert(t); g_f[i] = strtod(t, NULL); }"
+      "  assert(!strtok_r(NULL, \" \", &sv)); g_st->last_new_slot = g_ns;"
+      "}"
+      "static bool g_null_pad;"
+      "__attribute__((noinline)) static bool call(uint64_t *h, bool *mut, char *ec, char *eb, size_t en) {"
+      "  RtState *st = g_st; RtSlot **s = g_s; const int64_t *a = g_i; const double *f = g_f;"
+      "  switch (g_v) {"
+      "    case V_EMB: return rt_cuda_op_embedding_bag(st, s[0], s[1], s[2], s[3], a[0], a[1], a[2], (int)a[3], h, ec, eb, en);"
+      "    case V_EMBB: return rt_cuda_op_embedding_bag_bwd(st, s[0], s[1], s[2], s[3], a[0], a[1], a[2], (int)a[3], h, ec, eb, en);"
+      "    case V_RWS: return rt_cuda_op_rowwise_adagrad_state(st, s[0], s[1], s[2], a[0], a[1], f[0], h, ec, eb, en);"
+      "    case V_RWP: return rt_cuda_op_rowwise_adagrad_param(st, s[0], s[1], s[2], a[0], a[1], f[0], f[1], f[2], h, ec, eb, en);"
+      "    case V_J2P: { AlienArg p; memset(&p, 0, sizeof p); p.dtype = (RtDtype)a[3]; if (p.dtype == DT_F32) p.val.f32 = (float)f[0]; else p.val.f64 = f[0]; feclearexcept(FE_ALL_EXCEPT);"
+      "      return rt_cuda_op_jagged_to_padded(st, s[0], s[1], a[0], a[1], a[2], g_null_pad ? NULL : &p, h, ec, eb, en); }"
+      "    case V_P2J: return rt_cuda_op_padded_to_jagged(st, s[0], s[1], a[0], a[1], a[2], a[3], h, ec, eb, en);"
+      "    case V_BUCK: return rt_cuda_op_bucketize(st, s[0], s[1], a[0] != 0, h, ec, eb, en);"
+      "    case V_ARGS: return rt_cuda_op_argsort(st, s[0], a[0], a[1], a[2], a[3] != 0, h, ec, eb, en);"
+      "    case V_TBEF: return rt_cuda_op_tbe_fwd(st, s[0], s[1], s[2], s[3], s[4], a[0], a[1], a[2], (int)a[3], h, ec, eb, en);"
+      "    case V_TBEQ: return rt_cuda_op_tbe_quant_fwd(st, s[0], s[1], s[2], s[3], s[4], s[5], a[0], a[1], a[2], (int)a[3], (int)a[4], h, ec, eb, en);"
+      "    case V_INTF: return rt_cuda_op_interact_fwd(st, s[0], s[1], a[0], a[1], a[2], h, ec, eb, en);"
+      "    case V_INTB: return rt_cuda_op_interact_bwd(st, s[0], s[1], s[2], a[0], a[1], a[2], h, ec, eb, en);"
+      "    case V_BWD: case V_BWDC: return rt_cuda_op_tbe_bwd_adagrad(st, s[0], s[1], s[2], s[3], s[4], s[5],"
+      "      s[6], a[0], a[1], a[2], f[0], f[1], f[2], (int)a[3], (int)a[4], (uint64_t)a[5], (uint64_t)a[6], g_v == V_BWD ? &g_sc : NULL, g_v == V_BWD ? h : NULL, mut, ec, eb, en);"
+      "    case V_HF: return rt_cuda_op_hstu_fwd(st, s[0], s[1], s[2], s[3], s[4], a[0], a[1], a[2], a[3], a[4], a[5], f[0], a[6], a[7], h, ec, eb, en);"
+      "    case V_HB: return rt_cuda_op_hstu_bwd(st, s[0], s[1], s[2], s[3], s[4], s[5], a[0], a[1], a[2], a[3], a[4], a[5], f[0], a[6], a[7], h, ec, eb, en);"
+      "    case V_TOPK: return rt_cuda_topk_f32(st, s[0], a[0], a[1], a[2], s[1], h, ec, eb, en);"
+      "    default: { uint64_t h2 = 0; bool r = rt_cuda_tbe_bwd_direct(st, s[0], s[1], s[2], s[3], s[4], s[5],"
+      "      s[6], a[0], a[1], a[2], f[0], f[1], f[2], (int)a[3], a[5] & 1, (int)a[4], (uint64_t)a[5], (uint64_t)a[6], h, &h2, ec, eb, en); lg(\" h2=%\" PRIu64, h2); return r; }"
+      "  }"
+      "}"
+      "static const int64_t k_edge[] = { -1, 0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025, 65535, 65536, INT32_MAX,"
+      "  INT64_C(1) << 31, INT64_C(1) << 32, INT64_C(1) << 40, INT64_MAX, INT64_MIN, INT64_MAX / 4 };"
+      "static const double k_fedge[] = { 0.0, -0.0, 1.0, -1.0, 0.1, 1e-46, 1e39, 1e300, -1e39, NAN, INFINITY, -INFINITY, 3.0000001 };"
+      "#define N_OF(a) (sizeof(a) / sizeof *(a))"
+      "static void mutate(void) {"
+      "  const Verb *v = &k_verbs[g_v]; uint32_t k = rnd(12);"
+      "  if (k < 4) g_i[rnd((uint32_t)v->ni)] = k_edge[rnd(N_OF(k_edge))];"
+      "  else if (k < 5 && v->nf) g_f[rnd((uint32_t)v->nf)] = k_fedge[rnd(N_OF(k_fedge))];"
+      "  else if (k < 6) g_s[rnd((uint32_t)v->ns)] = NULL;"
+      "  else if (k < 7) { int a = (int)rnd((uint32_t)v->ns), b = (int)rnd((uint32_t)v->ns); g_s[a] = g_s[b]; }"
+      "  else {"
+      "    RtSlot *s = g_s[rnd((uint32_t)v->ns)]; if (!s) return;"
+      "    switch (rnd(12)) {"
+      "      case 0: case 1: s->dtype = (RtDtype)(int[]){DT_F32, DT_BF16, DT_I32, DT_I64, DT_U8, DT_F16, DT_F64}[rnd(7)]; break;"
+      "      case 2: s->numel += rnd(2) ? 1 : -1; break;"
+      "      case 3: s->numel /= 2; break;"
+      "      case 4: s->numel *= 2; s->nbytes *= 2; break;"
+      "      case 5: s->numel = 0; s->nbytes = 0; break;"
+      "      case 6: s->dev_ptr += 1u << rnd(9); break;"
+      "      case 7: s->dev_ptr = g_st->slots[1 + rnd((uint32_t)g_ns)].dev_ptr + rnd(3) * 4u; break;"
+      "      case 8: s->is_cuda = false; s->host_ptr = (void *)(uintptr_t)0x9990; break;"
+      "      case 9: s->is_readonly = true; break;"
+      "      case 10: s->is_kv_pool = true; break;"
+      "      default: s->numel = k_edge[rnd(N_OF(k_edge))]; break;"
+      "    }"
+      "  }"
+      "}"
+      "static int fp_flags(void) { const int e = fetestexcept(FE_ALL_EXCEPT);"
+      "  return (e & FE_INVALID ? 1 : 0) | (e & FE_DIVBYZERO ? 2 : 0) | (e & FE_OVERFLOW ? 4 : 0) | (e & FE_UNDERFLOW ? 8 : 0) | (e & FE_INEXACT ? 16 : 0); }"
+      "static void log_fns(void) {"
+      "  CudaApi *c = &g_st->cu; CUfunction *a = (CUfunction *)((char *)c + offsetof(CudaApi, fn_plan_emb_bag)), *b = (CUfunction *)((char *)c + offsetof(CudaApi, fn_pr_tbe_fwd));"
+      "  for (int i = 0; i < 13; ++i) lg(\"%c\", a[i] ? '1' : '0');"
+      "  for (int i = 0; i < 17; ++i) lg(\"%c\", b[i] ? '1' : '0');"
+      "  lg(\" m%d%d\", c->plan_ops_mod != NULL, c->plan_recsys_mod != NULL);"
+      "}"
+      "static void run_case(const char *c, int i) {"
+      "  char ec[64] = \"\", eb[256] = \"KEEP\"; RtState *st = g_st; uint64_t h = 77; bool mut = false; fresh(); g_calls = g_fail = 0;"
+      "  st->cu.is_mock = i & 1; bool warm = i > 1 && rnd(4) != 0, cap = i > 3 && rnd(6) == 0; g_null_pad = false;"
+      "  if (warm) { char e2[64], b2[256]; g_quiet = 1; (void)rt_cuda_ensure_plan_ops_mod(st, e2, b2, sizeof b2); (void)rt_cuda_ensure_plan_recsys_mod(st, e2, b2, sizeof b2); g_quiet = 0; }"
+      "  build(c); if (i > 1) for (uint32_t m = rnd(3); m; --m) mutate();"
+      "  if (i > 1 && rnd(20) == 0) g_null_pad = true;"
+      "  if (i > 1 && rnd(8) == 0) st->plan_warmup_dry = true;"
+      "  if (i > 3 && rnd(30) == 0) st->last_new_slot = RT_MAX_SLOTS - 1 - (int)rnd(2);"
+      "  if (i > 3 && rnd(4) == 0) { g_sc = (RtCudaScratch){ .ptr = 0x700000000000u, .bytes = 1u << (12 + rnd(20)), .dirty = rnd(2), .zoff = rnd(2) * 512u, .zbytes = 64 }; }"
+      "  st->cu.is_capturing = cap; st->cu.capturing_gid = 1; st->cgraphs[1].in_use = cap; st->plan_own_capture = cap && rnd(2);"
+      "  g_calls = 0; g_fail = i > 3 && rnd(4) == 0 ? 1 + (int)rnd(rnd(3) ? 12 : 45) : 0; size_t en = i > 3 && rnd(16) == 0 ? rnd(40) : sizeof eb;"
+      "  lg(\"%s\", k_verbs[g_v].name); for (int k = 0; k < k_verbs[g_v].ni; ++k) lg(\" %\" PRId64, g_i[k]); lg(\" [w%d c%d m%d f%d] ->\", warm, cap, st->cu.is_mock, g_fail);"
+      "  g_plain = i < 2; errno = 0; feclearexcept(FE_ALL_EXCEPT);"
+      "  bool r = call(&h, &mut, ec, eb, en); const int er = errno, fx = fp_flags(); g_plain = false;"
+      "  g_fh = (g_fh ^ (uint64_t)(unsigned)(er * 32 + fx)) * UINT64_C(1099511628211); if (g_print) printf(\" e%d x%d\", er, fx);"
+      "  lg(\" => %d %s|%s h=%\" PRIx64 \" n=%\" PRIu64 \" p%d mut%d act=%\" PRIu64 \"/%\" PRIu64 \" free=%d last=%d pool=%d F%d sc=%\" PRIx64 \",%zu,%d,%zu,%zu \","
+      "    r, ec, eb, h, (uint64_t)st->cuda_launches, st->poisoned, mut, (uint64_t)st->active_handles, (uint64_t)st->active_bytes, st->free_slot_head, st->last_new_slot, st->cu_pool_len,"
+      "    st->cgraphs[1].failed_capture, (uint64_t)g_sc.ptr, g_sc.bytes, g_sc.dirty, g_sc.zoff, g_sc.zbytes);"
+      "  for (int k = 1; k <= g_ns; ++k) lg(\" %d\", (int)st->slots[k].last_use_epoch); log_fns(); lg(\"\\n\");"
+      "  st->cu.is_capturing = false;"
+      "}")
+    "\n"))
+
+;; Traces PLAN_CREATE, PLAN_RUN and one-line requests with token mutations, graph capture and driver failures.
+(def- plan-src () -> str
+  (string-join
+    (list
+      "/* Differential run of PLAN_CREATE / PLAN_RUN / one-line verbs with token mutations, driver failures and graph capture. */"
+      "static int g_mfd, g_rfd; static ssize_t take(char *b, size_t n) { ssize_t t = 0, r; while ((size_t)t < n - 1 && (r = recv(g_rfd, b + t, n - 1 - (size_t)t, MSG_DONTWAIT)) > 0) t += r; b[t] = 0;"
+      "  errno = 0; return t; } static uint64_t g_gid;"
+      "static CUresult f_begin(CUstream s, CUstreamCaptureMode m) { lg(\" begin(%p,%d)\", (void *)s, (int)m); return step(); }"
+      "static CUresult f_end(CUstream s, CUgraph *g) { lg(\" end(%p)\", (void *)s); CUresult r = step(); *g = r ? NULL : (CUgraph)(uintptr_t)(0x9000 + ++g_gid); return r; }"
+      "static CUresult f_iscap(CUstream s, int *c) { (void)s; *c = g_st->cu.is_capturing; return 0; }"
+      "static CUresult f_capinfo(CUstream s, int *c, uint64_t *a, void **b, void *const **d, size_t *e) { (void)s; (void)a; (void)b; (void)d; (void)e; lg(\" capinfo\"); *c = 0; return 0; }"
+      "static CUresult f_inst(CUgraphExec *x, CUgraph g, unsigned long long f) { lg(\" inst(%p,%llu)\", (void *)g, f); CUresult r = step(); *x = r ? NULL : (CUgraphExec)(uintptr_t)(0xa000 + g_gid); return r; }"
+      "static CUresult f_glaunch(CUgraphExec x, CUstream s) { lg(\" glaunch(%p,%p)\", (void *)x, (void *)s); return step(); }"
+      "static CUresult f_xdes(CUgraphExec x) { lg(\" xdestroy(%p)\", (void *)x); return 0; }"
+      "static CUresult f_gdes(CUgraph g) { lg(\" gdestroy(%p)\", (void *)g); return 0; }"
+      "static CUresult f_evc(CUevent *e, unsigned f) { lg(\" evc(%u)\", f); *e = (CUevent)(uintptr_t)0x4400; return step(); }"
+      "static CUresult f_evr(CUevent e, CUstream s) { (void)e; (void)s; lg(\" evr\"); return step(); }"
+      "static CUresult f_evs(CUevent e) { (void)e; lg(\" evs\"); return step(); }"
+      "static CUresult f_evd(CUevent e) { (void)e; lg(\" evd\"); return 0; }"
+      "static CUresult f_evw(CUstream s, CUevent e, unsigned f) { (void)s; (void)e; (void)f; lg(\" evw\"); return step(); }"
+      "static cublasStatus_t f_sgemm(cublasHandle_t h, cublasOperation_t a, cublasOperation_t b, int m, int n,"
+      "  int k, const float *al, const float *A, int la, const float *B, int lb, const float *be, float *C, int lc) {"
+      "  (void)h; lg(\" sgemm(%d,%d,%d,%d,%d,%g,%p,%d,%p,%d,%g,%p,%d)\", (int)a, (int)b, m, n, k, *al, (const void *)A, la, (const void *)B, lb, *be, (void *)C, lc); return (cublasStatus_t)step(); }"
+      "static cublasStatus_t f_gemmex(cublasHandle_t h, cublasOperation_t a, cublasOperation_t b, int m, int n,"
+      "  int k, const void *al, const void *A, cudaDataType_t ta, int la, const void *B, cudaDataType_t tb, int lb, const void *be, void *C, cudaDataType_t tc, int lc, cublasComputeType_t ct,"
+      "  cublasGemmAlgo_t g) {"
+      "  (void)h; (void)al; (void)be; lg(\" gemmex(%d,%d,%d,%d,%d,%p,%d,%d,%p,%d,%d,%p,%d,%d,%d,%d)\", (int)a, (int)b, m, n, k, A, (int)ta, la, B, (int)tb, lb, C, (int)tc, lc, (int)ct, (int)g);"
+      "    return (cublasStatus_t)step(); }"
+      "static cublasStatus_t f_bmmex(cublasHandle_t h, cublasOperation_t a, cublasOperation_t b, int m, int n,"
+      "  int k, const void *al, const void *A, cudaDataType_t ta, int la, long long sa, const void *B, cudaDataType_t tb, int lb, long long sb, const void *be, void *C, cudaDataType_t tc, int lc,"
+      "  long long sc, int bc, cublasComputeType_t ct, cublasGemmAlgo_t g) {"
+      "  (void)h; (void)be; lg(\" bmmex(%d,%d,%d,%d,%d,%x,%p,%d,%d,%lld,%p,%d,%d,%lld,%p,%d,%d,%lld,%d,%d,%d)\","
+      "    (int)a, (int)b, m, n, k, *(const unsigned *)al, A, (int)ta, la, sa, B, (int)tb, lb, sb, C, (int)tc, lc, sc, bc, (int)ct, (int)g); return (cublasStatus_t)step(); }"
+      "static cublasStatus_t f_sgemmsb(cublasHandle_t h, cublasOperation_t a, cublasOperation_t b, int m, int n,"
+      "  int k, const float *al, const float *A, int la, long long sa, const float *B, int lb, long long sb, const float *be, float *C, int lc, long long sc, int bc) {"
+      "  (void)h; (void)al; (void)be; lg(\" sgemmsb(%d,%d,%d,%d,%d,%p,%d,%lld,%p,%d,%lld,%p,%d,%lld,%d)\", (int)a, (int)b, m, n, k, (const void *)A, la, sa, (const void *)B, lb, sb, (void *)C, lc, sc, bc);"
+      "    return (cublasStatus_t)step(); }"
+      "static cublasStatus_t f_setst(cublasHandle_t h, CUstream s) { (void)h; lg(\" cbstream(%p)\", (void *)s); return (cublasStatus_t)step(); }"
+      "static cublasStatus_t f_setws(cublasHandle_t h, void *p, size_t n) { (void)h; lg(\" cbws(%p,%zu)\", p, n); return (cublasStatus_t)step(); }"
+      "static cublasStatus_t f_setmm(cublasHandle_t h, cublasMath_t m) { (void)h; lg(\" cbmath(%d)\", (int)m); return (cublasStatus_t)step(); }"
+      "/* '~' CPU, '^' CUDA with graph capture, else eager CUDA. ';' separates plan lines. '|' starts the PLAN_RUN operands. \"V:\" is a"
+      " * plain request. $S is an optimizer state. */"
+      "static void ck_kernel(uint32_t bid_x, uint32_t bid_y, uint32_t bid_z, uint32_t gdim_x, uint32_t gdim_y, uint32_t gdim_z, const AlienArg *args, int32_t nargs, _Atomic uint32_t *err_flag) { (void)bid_x;"
+      "  (void)bid_y; (void)bid_z; (void)gdim_x; (void)gdim_y; (void)gdim_z; (void)args; (void)nargs; (void)err_flag; }"
+      "static void pd_fresh(bool cu) {"
+      "  RtState *st = g_st; g_quiet = 1;"
+      "  for (int i = 1; i < RT_MAX_PLANS; ++i) if (st->plans[i]) { RtCompiledPlan *p = st->plans[i]; st->plans[i] = NULL; st->poisoned = false; st->cu.is_capturing = st->cu.capture_stuck = false;"
+      "    (void)rt_plan_free_with_cg(st, p); }"
+      "  for (int i = 1; i <= st->last_new_slot; ++i) if (st->slots[i].in_use && !st->slots[i].is_cuda) { st->poisoned = false; rt_free_slot_idx(st, i); }"
+      "  if (st->cu.optim_ctx) { free(st->cu.optim_ctx); st->cu.optim_ctx = NULL; }"
+      "  g_quiet = 0; fresh(); CudaApi *c = &st->cu; st->is_cuda = cu; c->loaded = cu; g_gid = 0; st->plan_async_maybe = st->plan_async_lost = false; st->comp_any_slot_epoch = 0;"
+      "    st->comp_completed_epoch = 0; st->live_plan_cgraph_count = 0;"
+      "  st->plan_seq = 0;"
+      "  c->cuStreamBeginCapture_v2 = f_begin; c->cuStreamEndCapture = f_end; c->cuStreamIsCapturing = f_iscap; c->cuStreamGetCaptureInfo_v2 = f_capinfo; c->cuGraphInstantiateWithFlags = f_inst;"
+      "    c->cuGraphLaunch = f_glaunch;"
+      "  c->cuGraphExecDestroy = f_xdes; c->cuGraphDestroy = f_gdes; c->cuEventCreate = f_evc; c->cuEventRecord = f_evr; c->cuEventSynchronize = f_evs; c->cuEventDestroy_v2 = f_evd;"
+      "    c->cuStreamWaitEvent = f_evw;"
+      "  c->is_mock = true; memset(&st->cublas, 0, sizeof st->cublas); st->cublas.loaded = cu; st->cublas.handle = (cublasHandle_t)(uintptr_t)0x51; st->cublas.cublasSgemm_v2 = f_sgemm;"
+      "    st->cublas.cublasGemmEx = f_gemmex;"
+      "  st->cublas.cublasGemmStridedBatchedEx = f_bmmex; st->cublas.cublasSgemmStridedBatched = f_sgemmsb; st->cublas.cublasSetStream_v2 = f_setst; st->cublas.cublasSetWorkspace_v2 = f_setws;"
+      "    st->cublas.cublasSetMathMode = f_setmm;"
+      "  RtKernel *k = &st->kernels[1]; memset(k, 0, sizeof *k); k->in_use = true; k->id = 1; k->is_ptx = cu; k->cpu_nargs = k->ptx_nparams = -1; static FkFn kf = { .name = \"user_kernel\", .n = 3, .size = {8,"
+      "    8, 8} }; k->cu_fn = (CUfunction)&kf; k->cu_mod = (CUmodule)(uintptr_t)0x66; k->static_smem_known = true; k->bx = 64; k->by = k->bz = 1; k->ptx_nparams = 5; kf.n = 5; kf.size[3] = kf.size[4] = 8;"
+      "  k->cpu_fn = ck_kernel;"
+      "}"
+      "static char g_reply[256]; /* start of the last reply */"
+      "static void rd(const char *what) { static char b[200000]; const int e = errno; (void)take(b, sizeof b); errno = e; snprintf(g_reply, sizeof g_reply, \"%.255s\", b);"
+      "  for (char *p = b; *p; p += strlen(p) < 700 ? strlen(p) : 700) lg(\"%s<%.700s>\", p == b ? what : \"\", p); if (!*b) lg(\" %s<>\", what); }"
+      "static uint64_t sum(const RtSlot *s) { uint64_t h = 1469598103934665603u; const uint8_t *p = s->host_ptr; for (size_t i = 0; p && i < s->nbytes; ++i) h = (h ^ p[i]) * 1099511628211u; return h; }"
+      "static void state(void) {"
+      "  RtState *st = g_st;"
+      "    lg(\" [p%d act=%\" PRIu64 \"/%\" PRIu64 \"/%\" PRIu64 \" last=%d free=%d l=%\" PRIu64 \" a=%\" PRIu64 \" ep=%\" PRIu64 \" pool=%d ha=%\" PRIu64 \" cr=%\" PRIu64 \"/%\" PRIu64 \"/%\" PRIu64 \"/%\" PRIu64 \"]\","
+      "    st->poisoned, (uint64_t)st->active_handles, (uint64_t)st->active_bytes, (uint64_t)st->peak_bytes, st->last_new_slot, st->free_slot_head,"
+      "     (uint64_t)st->cuda_launches, (uint64_t)st->cuda_allocs, (uint64_t)st->comp_epoch, st->cu_pool_len, (uint64_t)st->host_allocs, (uint64_t)st->cg_patch_hits, (uint64_t)st->cg_patch_fallbacks,"
+      "       (uint64_t)st->cg_d2d_bytes_saved, (uint64_t)st->cg_patch_rejects);"
+      "  for (int i = 1; i <= st->last_new_slot && i < 40; ++i) { const RtSlot *s = &st->slots[i]; if (s->in_use) lg(\" %d:%d:%\" PRId64 \":%\" PRIx64,"
+      "    i, (int)s->dtype, s->numel, s->is_cuda ? (uint64_t)s->dev_ptr : sum(s)); }"
+      "}"
+      "static void req(const char *what, const char *t) { static char w[65536]; snprintf(w, sizeof w, \"V1 9 %s\", t); (void)handle_line(g_st, g_mfd, w); rd(what); state(); }"
+      "static void mut_text(char *b, size_t cap, bool cu) {"
+      "  static const char *const tk[] = { \"0\", \"1\", \"-1\", \"2\", \"7\", \"64\", \"none\", \"p:0\", \"p:1\", \"p:2\", \"r:0\", \"r:1\", \"h:1\", \"x\", \"f32\", \"bf16\", \"f16\", \"1e999\", \"nan\", \"0.5\", \"relu\", \"bias\", \"65537\","
+      "    \"ZERO_ONCE\", \"UNINIT\", \"s:f32:2.5\", \"w:f32:p:0\", \"r:f32:r:0\", \"9223372036854775807\", \"4294967296\" };"
+      "  int ns = 0; char *at[400]; for (char *p = b; *p; ++p) if (*p == ' ' && ns < 400) at[ns++] = p + 1;"
+      "  if (!ns) return; char *p = at[rnd((uint32_t)ns)], *e = p; while (*e && *e != ' ' && *e != ';' && *e != '|') ++e;"
+      "  char tail[8192]; snprintf(tail, sizeof tail, \"%s\", e); const char *r = tk[rnd((uint32_t)N_OF(tk) - (cu ? 0 : 2))]; int k = (int)rnd(8);"
+      "  size_t left = cap - (size_t)(p - b); if (k == 0) snprintf(p, left, \"%s\", *tail ? tail + 1 : tail); else if (k == 1) snprintf(p, left, \"%s %s%s\", r, r, tail); else snprintf(p, left, \"%s%s\", r, tail);"
+      "}"
+      "static void pd_case(const char *cs, int it) {"
+      "  bool cg = *cs == '^', cu = *cs != '~'; if (cg || !cu) ++cs; RtState *st = g_st; g_fail = g_calls = 0; pd_fresh(cu); char b[8192], o[8192]; snprintf(b, sizeof b, \"%s\", cs);"
+      "  st->plan_cgraph_mode = cg ? 1 : 0; g_ns = 0; char *w = o; char lasts[32] = \"0\";"
+      "  for (char *p = b; *p;) {"
+      "    if (*p != '$') { *w++ = *p++; continue; }"
+      "    if (p[1] == 'T') { w += sprintf(w, \"%s\", lasts); p += 2; continue; }"
+      "    if (p[1] == 'S') { char m[256]; int before = st->last_new_slot; (void)before; g_quiet = 1; char l[64] = \"V1 9 OPTIM_STATE_NEW 1024 2.0 0.5 2000\"; (void)handle_line(st, g_mfd, l);"
+      "      (void)take(m, sizeof m); g_quiet = 0; if (it == 0) lg(\"{%s}\", m);"
+      "      char *h = strstr(m, \"OK 9 \"); w += snprintf(lasts, sizeof lasts, \"%s\", h ? strtok(h + 5, \" \\n\") : \"0\"); strcpy(w - strlen(lasts), lasts); p += 2; continue; }"
+      "    RtDtype dt = p[1] == 'f' ? DT_F32 : p[1] == 'b' ? DT_BF16 : p[1] == 'h' ? DT_F16 : p[1] == 'i' ? DT_I32 : p[1] == 'l' ? DT_I64 : p[1] == 'd' ? DT_F64 : DT_U8; int64_t nn = strtoll(p + 2, &p, 10);"
+      "    uint64_t h = 0; char eb[128]; g_quiet = 1; int s = rt_alloc_slot_ex(st, dt, nn, true, &h, eb, sizeof eb); g_quiet = 0; assert(s > 0); RtSlot *q = &st->slots[s];"
+      "    if (!cu) for (int64_t i = 0; i < nn; ++i) { float v = (float)((int)((i * 7 + s * 3) % 23) - 9) * 0.25f; if (dt == DT_F32) ((float *)q->host_ptr)[i] = v;"
+      "      else if (dt == DT_BF16) ((uint16_t *)q->host_ptr)[i] = rt_f32_to_bf16(v); else if (dt == DT_F16) ((uint16_t *)q->host_ptr)[i] = rt_f32_to_f16(v);"
+      "      else if (dt == DT_U8) ((uint8_t *)q->host_ptr)[i] = (uint8_t)(i * 37 + 11); else if (dt == DT_I64) ((int64_t *)q->host_ptr)[i] = nn == 3 ? i * 5 : nn == 5 ? i * 10 : i / 3;"
+      "      else if (dt == DT_I32) ((int32_t *)q->host_ptr)[i] = (int32_t)(nn == 3 ? i * 5 : nn == 5 ? i * 10 : i / 3); }"
+      "    w += sprintf(w, \"%\" PRIu64, h);"
+      "  }"
+      "  *w = 0; if (it > 0 && rnd(3)) for (uint32_t m = 1 + rnd(2); m; --m) mut_text(o, sizeof o, cu);"
+      "  if (it > 2 && rnd(5) == 0) st->cu.is_mock = false; if (it > 2 && rnd(6) == 0) setenv(\"ALIEN_ML_PLAN_CG_PATCH\", \"1\", 1); else unsetenv(\"ALIEN_ML_PLAN_CG_PATCH\");"
+      "  if (it > 2 && rnd(9) == 0) st->free_slot_head = 0, st->last_new_slot = RT_MAX_SLOTS - 1 - (int)rnd(4);"
+      "  lg(\"%d %s ->\", it, o); const int f = it > 1 && cu && rnd(2) ? 1 + (int)rnd(rnd(2) ? 12 : 90) : 0; g_calls = g_allocs = 0; g_fail = f; g_oom = g_oom_next; errno = 0; feclearexcept(FE_ALL_EXCEPT);"
+      "  if (!strncmp(o, \"V:\", 2)) { g_plain = it == 0; req(\"R\", o + 2); }"
+      "  else {"
+      "    char *bar = strchr(o, '|'); const char *in = \"0 0\"; if (bar) { *bar = 0; in = bar + 1; } int id = 0, fa = -7; char ec[64] = \"ECODE\", eb[256] = \"EBUF\";"
+      "    for (char *p = o; *p; ++p) if (*p == ';') *p = '\\n';"
+      "    bool ok = rt_plan_create_buf(st, o, strlen(o), &id, &fa, ec, eb, sizeof eb); lg(\" create=%d %d %s|%s\", ok, fa, ec, eb); state();"
+      "    if (ok) { char l[4096]; g_plain = it == 0; for (int r = 0; r < 4; ++r) { snprintf(l, sizeof l, \"PLAN_RUN %d %s\", id, in); req(\"run\", l); if (st->cu.is_capturing) lg(\"!cap\"); }"
+      "      snprintf(l, sizeof l, \"PLAN_INFO %d\", id); req(\"info\", l); snprintf(l, sizeof l, \"PLAN_FREE %d\", id); req(\"free\", l); }"
+      "  }"
+      "  g_plain = false; const int er = errno, fx = fp_flags(); g_fh = (g_fh ^ (uint64_t)(unsigned)(er * 32 + fx)) * UINT64_C(1099511628211); if (g_print) printf(\" e%d x%d\", er, fx); lg(\"\\n\"); g_fail = g_oom = 0;"
+      "}")
+    "\n"))
+
+;; Allocation failures with their own texts, and the list of kernels that must launch.
+(def- checks-src () -> str
+  (string-join
+    (list
+      "/* Fails each host allocation of a multi-tensor AdamW request in turn. The validation area and the descriptor report their own"
+      " * failure, and nothing is launched. */"
+      "static void test_adamw_oom(void) {"
+      "  static const char *const k_req[2] = { \"V:ADAMW_MULTI_STEP $S 0.01 0.9 0.999 1e-8 0.01 4 1 $f64 $f64 $f64 $f64\","
+      "    \"V:ADAMW_AMP_MULTI_STEP $S 0.01 0.9 0.999 1e-8 0.01 4 1 $f64 $b64 $f64 $f64 $b64\" };"
+      "  static const char *const k_want[2][2] = {"
+      "    { \"ERR_OOM ADAMW_MULTI_STEP alloc failed\", \"ERR_OOM ADAMW_MULTI_STEP descriptor alloc failed\" },"
+      "    { \"ERR_OOM ADAMW_AMP_MULTI_STEP alloc failed\", \"ERR_OOM ADAMW_AMP_MULTI_STEP descriptor alloc failed\" } };"
+      "  for (int amp = 0; amp < 2; ++amp) {"
+      "    int seen = 0;"
+      "    for (g_oom_next = 1;; ++g_oom_next) {"
+      "      g_quiet = 1; pd_case(k_req[amp], 0); g_quiet = 0;"
+      "      if (g_allocs < g_oom_next) break; /* the request makes no more of them */"
+      "      const bool a = strstr(g_reply, k_want[amp][0]) != NULL, d = strstr(g_reply, k_want[amp][1]) != NULL;"
+      "      if (a) assert(seen == 0); else if (d) assert(seen == 1); else { fprintf(stderr, \"allocation %d: %s\\n\", g_oom_next, g_reply); abort(); }"
+      "      assert(g_st->cuda_launches == 0 && !g_st->poisoned); seen += seen == (d ? 1 : 0);"
+      "    }"
+      "    assert(seen == 2 && strstr(g_reply, \"OK 9\") && g_st->cuda_launches == 1);"
+      "  }"
+      "  g_oom_next = 0;"
+      "}"
+      "/* A buffer whose address range holds a 64-bit scalar of the plan must not be patched, and none may be if the plan cannot be"
+      " * read. The first tally of a patched plan replaces its share of the session counters. */"
+      "static void test_patch_rules(void) {"
+      "  static const char k_plan[] = \"INPUTS 2\\nOUTPUTS 1 0\\nNOPS 1\\nKERNEL_LAUNCH 1 1 1 1 64 1 1 0 3 r:f32:p:0 w:f32:p:1 s:i64:1099511627876\"; /* 2^40 + 100 */"
+      "  int id = 0, fa = 0; char ec[64], eb[256]; RtState *st = g_st; g_quiet = 1; pd_fresh(true); assert(rt_plan_create_buf(st, k_plan, strlen(k_plan), &id, &fa, ec, eb, sizeof eb));"
+      "  RtCompiledPlan *pl = NULL; for (int i = 1; i < RT_MAX_PLANS; ++i) if (st->plans[i]) pl = st->plans[i]; assert(pl); RtPlanKernelLaunch *kl = (RtPlanKernelLaunch *)(uintptr_t)rt_plan_kl(&pl->ops[0]); assert(kl && kl->nargs == 3);"
+      "  for (int c = 0; c < 4; ++c) {"
+      "    RtCgpBufDesc d[2] = { { (CUdeviceptr)1 << 40, c == 1 ? 100 : 4096, 4096, true }, { (CUdeviceptr)1 << 41, 4096, 4096, true } }; if (c == 2) d[0].base += 101; if (c == 3) kl->nargs = -1;"
+      "    rt_plan_cgp_scalar_clash(pl, d, 2); kl->nargs = 3; assert(d[0].cand == (c == 1 || c == 2) && d[1].cand == (c != 3));"
+      "  }"
+      "  RtCgPatch *p = calloc(1, sizeof *p); assert(p && !pl->cg_patch); pl->cg_patch = p; pl->cg_patch_hits = st->cg_patch_hits = 5; st->cg_patch_hits += 100;"
+      "  rt_plan_cgp_release(st, pl); assert(st->cg_patch_hits == 100 + pl->cg_patch_hits); pl->cg_patch = NULL; free(p); g_quiet = 0;"
+      "}"
+      "/* Every kernel of both plan modules that a request can reach was launched by an unmodified case. */"
+      "static void test_launched(void) {"
+      "  int bad = 0;"
+      "  for (int i = 0; i < RT_PO_NFN; ++i) {"
+      "    bool ok = !strcmp(k_po_fn[i], \"alien_plan_padded_to_jagged_f32\"); /* loaded, but no verb launches it */"
+      "    for (int j = 0; j < g_nfn; ++j) ok = ok || (g_fns[j]->used && !strcmp(g_fns[j]->name, k_po_fn[i]));"
+      "    if (!ok) { fprintf(stderr, \"never launched: %s\\n\", k_po_fn[i]); bad = 1; }"
+      "  }"
+      "  if (bad) abort();"
+      "}")
+    "\n"))
+
+;; Harness main: traces every case, then checks the launched kernels.
+(def- main-src () -> str
+  (string-join
+    (list
+      "int main(int argc, char **argv) {"
+      "  g_st = calloc(1, sizeof *g_st); assert(g_st); const int n = argc > 1 ? atoi(argv[1]) : 1, only = argc > 2 ? atoi(argv[2]) : -1; g_print = only >= 0;"
+      "  int sv[2], bs = 4 << 20; assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, sv)); g_mfd = sv[0]; g_rfd = sv[1]; setsockopt(g_mfd, SOL_SOCKET, SO_SNDBUF, &bs, sizeof bs);"
+      "  rt_pool_init(&g_st->pool);"
+      "  for (int c = 0; c < (int)N_OF(k_cases); ++c) if (only < 0 || only == c) {"
+      "    const char *cs = k_cases[c]; const bool plan = strstr(cs, \"INPUTS\") || strstr(cs, \"V:\"); const int m = plan ? (n + 3) / 4 : n;"
+      "    g_h = g_fh = UINT64_C(14695981039346656037); g_rng = 0x9e3779b9u + (uint32_t)c * 7919u;"
+      "    for (int i = 0; i < m; ++i) if (plan) pd_case(cs, i); else run_case(cs, i);"
+      "#if defined(__GLIBC__) && !defined(__clang__) /* clang does not preserve FP exception flags */"
+      "    printf(\"%016\" PRIx64 \" %016\" PRIx64 \"\\n\", g_h, g_fh);"
+      "#else"
+      "    printf(\"%016\" PRIx64 \"\\n\", g_h);"
+      "#endif"
+      "  }"
+      "  if (only < 0) { test_launched(); test_adamw_oom(); test_patch_rules(); }"
+      "  pd_fresh(false); rt_session_scratch_free(g_st); rt_host_pool_drain(g_st); rt_pool_destroy(&g_st->pool);"
+      "  for (int i = 0; i < g_nfn; ++i) free(g_fns[i]);"
+      "  free(g_st); return 0;"
+      "}")
+    "\n"))
+
+;; Trace digest and base case. $f, $b, $h, $i, $l, $d and $u name an f32, bf16, f16, i32, i64, f64 or u8 tensor of n elements.
+(def- verb-cases () -> (list (pair str str))
+  (list
+    (cons "f3a152c300c5f8ec 2c1b93daafb34265" "EMB $f640 $l6 $l9 $f6 10 8 64 0")
+    (cons "6dd1200308b0d9bc 2c1b93daafb34265" "EMB $f640 $i6 $i9 0 10 8 64 1")
+    (cons "137b3b6ba6084791 2c1b93daafb34265" "EMB $f20480 $l6 $i9 0 10 8 2048 0")
+    (cons "f8539fa52ca2fb47 2c1b93daafb34265" "EMB $f640 $l6 $l9 0 10 0 64 0")
+    (cons "dd5fd593afba45fb 2c1b93daafb34265" "EMBB $f512 $l6 $l9 $f6 10 8 64 0")
+    (cons "09dfc7e2e9ad1415 2c1b93daafb34265" "EMBB $f512 $i0 $i9 0 10 8 64 1")
+    (cons "875b347af162626b 2c1b93daafb34265" "EMBB $f0 $i6 $i9 0 10 0 64 1")
+    (cons "2aa7e458c6985977 3c5c0f0b20dfc80d" "RWS $f640 $f640 $f10 10 64 0.01")
+    (cons "4a82a4a61f6879c2 2c1b93daafb34265" "RWS $f0 $f0 $f0 0 64 0.01")
+    (cons "77fe8f26da65bee6 be3d25823c0c4091" "RWP $f640 $f640 $f10 10 64 0.1 0.01 1e-8")
+    (cons "97b9416ea2c6fa51 2c1b93daafb34265" "J2P $f640 $l9 8 4 64 0 0.25")
+    (cons "c63bf5b14b49cff4 2c1b93daafb34265" "J2P $f640 $i9 8 4 64 0 -1.5")
+    (cons "8ce649382759a66b 2c1b93daafb34265" "J2P $f640 $i9 8 0 64 0 -1.5")
+    (cons "f0259596a0ceefa1 2c1b93daafb34265" "P2J $f2048 $l9 8 4 64 20")
+    (cons "81fdc1774d485011 2c1b93daafb34265" "P2J $l2048 $i9 8 4 64 20")
+    (cons "9ded32f5d330d6cd 2c1b93daafb34265" "P2J $d2048 $i9 8 4 64 20")
+    (cons "f70155e6d589781c 2c1b93daafb34265" "P2J $i2048 $i9 8 4 64 0")
+    (cons "ce86a3657e9e5624 2c1b93daafb34265" "BUCK $f1000 $f16 1")
+    (cons "e5a3be568c1016e7 2c1b93daafb34265" "BUCK $f1 $f16 0")
+    (cons "bd1bb699ef945ac2 2c1b93daafb34265" "BUCK $f0 $f16 0")
+    (cons "2128124d5adfde88 2c1b93daafb34265" "ARGS $l640 10 64 1 0")
+    (cons "f7935bc508731ce7 2c1b93daafb34265" "ARGS $l640 10 64 1 1")
+    (cons "d378d027d5f6346d 2c1b93daafb34265" "ARGS $l0 0 64 1 1")
+    (cons "d1977f203df6a08e 2c1b93daafb34265" "TBEF $f640 $l3 $l6 $i17 $f1024 8 2 64 0")
+    (cons "a7516715717b1ff7 2c1b93daafb34265" "TBEF $f160 $l3 $i6 $l17 0 8 2 16 1")
+    (cons "aea590aced326b2e 2c1b93daafb34265" "TBEF $b640 $i3 $i6 $i17 0 8 2 64 1")
+    (cons "f4a636d7f5c4fbc1 2c1b93daafb34265" "TBEF $h1280 $i3 $i6 $i17 0 8 2 128 1")
+    (cons "dc2e7bce6365c8c7 2c1b93daafb34265" "TBEF $h1290 $i3 $i6 $i17 0 8 2 129 1")
+    (cons "107316a9375ee078 2c1b93daafb34265" "TBEF $f70 $i3 $i6 $i17 0 8 2 7 1")
+    (cons "dd94673cdc239491 2c1b93daafb34265" "TBEF $f0 $i3 $i6 $i17 0 8 2 0 1")
+    (cons "a783486936921b4d 2c1b93daafb34265" "TBEF $f3000 $i3 $i6 $i17 $f6 8 2 300 0")
+    (cons "8db9950f22783c9e 2c1b93daafb34265" "TBEQ $u640 $f20 $l3 $l6 $i17 $f1024 8 2 64 8 0")
+    (cons "1059dca4f1e81474 2c1b93daafb34265" "TBEQ $u320 $f20 $i3 $l6 $l17 0 8 2 64 4 1")
+    (cons "c27eaf59da0d4f48 2c1b93daafb34265" "TBEQ $u640 $f10 $i3 $i6 $i17 0 8 2 64 9 1")
+    (cons "ff67e99f878be824 2c1b93daafb34265" "TBEQ $u0 $f0 $i3 $i6 $i17 0 0 2 64 8 1")
+    (cons "a61f2c32d1c91607 2c1b93daafb34265" "INTF $f128 $f1024 2 8 64")
+    (cons "87c74aa697d92511 2c1b93daafb34265" "INTF $f1280 $f655360 2 512 640")
+    (cons "7f8bbca43c2eb3cc 2c1b93daafb34265" "INTF $f128 $f896 2 7 64")
+    (cons "2164ab16eec72169 2c1b93daafb34265" "INTB $f184 $f128 $f896 2 7 64")
+    (cons "c0d1702585e346a4 2c1b93daafb34265" "INTB $f200 $f128 $f1024 2 8 64")
+    (cons "7468357f373403e9 2c1b93daafb34265" "INTB $f263936 $f1280 $f655360 2 512 640")
+    (cons "761cb4d9cdbe56a8 9bb73fbef2b66839" "BWD $f640 $f10 $f1024 $l3 $l6 $l17 $f6 8 2 64 0 0 0 0 0.1 1e-8 0.0")
+    (cons "dd4017d43e091e0a b7db14cf9e77f3e9" "BWD $f160 $f10 $f256 $i3 $i6 $i17 0 8 2 16 1 0 0 0 0.1 1e-8 0.01")
+    (cons "87af1a87ba123fc8 156fdd04d5f1b949" "BWD $b640 $f10 $f1024 $i3 $i6 $i17 0 8 2 64 1 1 9 4 0.1 1e-8 0.01")
+    (cons "8de9ce7a5cc0c5ea 15c827730fbc651d" "BWD $h130 $f10 $f208 $i3 $i6 $l17 0 8 2 13 1 1 9 4 0.1 1e-8 0.01")
+    (cons "776219b6ed0288e8 237aa9135a9ac32d" "BWD $b130 $f10 $f208 $l3 $i6 $l17 $f9 8 2 13 0 0 9 4 0.1 1e-8 0.01")
+    (cons "9d27f4a793a58c9f f90e3d7dfac42185" "BWD $f130 $f10 $f208 $l3 $i6 $l17 $f9 8 2 13 0 0 9 4 0.1 1e-8 0.01")
+    (cons "9c84d7d8ee78064e 2416520d77dc04d5" "BWD $f3000 $f10 $f4800 $l3 $i6 $l17 $f9 8 2 300 0 0 9 4 0.1 1e-8 0.01")
+    (cons "a06b2c64e1e54f39 72eb08c0acbfd945" "BWD $f130 $f10 $f208 $l3 $i0 $l17 0 8 2 13 0 0 9 4 0.1 1e-8 0.01")
+    (cons "578ae0561fb1b02c 7b4c5869404ffe35" "BWDC $f130 $f10 $f208 $l3 $i6 $l17 $f9 8 2 13 0 0 9 4 0.1 1e-8 0.01")
+    (cons "57b8fcfd5e3e2a91 0c94fbe5c3bc85e1" "BWDC $f640 $f10 $f1024 $l3 $l6 $l17 $f6 8 2 64 0 0 0 0 0.1 1e-8 0.0")
+    (cons "c16459cca5bec18e 73ec0b59e6ca5c3d" "DIRECT $f130 $f10 $f208 $l3 $i6 $l17 $f9 8 2 13 0 0 8 4 0.1 1e-8 0.01")
+    (cons "0046fd22991e73c8 266887fb1a03fa6d" "DIRECT $h130 $f10 $f208 $l3 $i6 $l17 0 8 2 13 0 1 9 4 0.1 1e-8 0.01")
+    (cons "d2cd9d7b3e0f5401 bba95164e3a15ddd" "HF $f5120 $f5120 $f5120 $l5 0 4 40 2 64 16 0 1 1 0.125")
+    (cons "e3ef3ef4e9f4f34e f3d408f9f0850de5" "HF $b5120 $b5120 $b5120 $i5 $f31 4 40 2 64 16 1 0 0 0.125")
+    (cons "49d9d5eca76b7247 af06e94e89407665" "HF $f5120 $f5120 $f5120 $i5 $f62 4 40 2 64 16 2 2 1 0.125")
+    (cons "7ba462a00f33e81a 09daa0c7073c6755" "HF $f5120 $f5120 $f5120 $i5 $f256 4 40 2 64 16 -1 0 1 0.125")
+    (cons "b56e52842d451b60 6bd8af3acb016aad" "HF $f5120 $f5120 $f5120 $i5 $f2048 4 40 2 64 16 -4 0 1 0.125")
+    (cons "7f971e7e24321098 f5b01658ef18271d" "HF $f1040 $f1040 $f1040 $i5 0 4 40 2 13 16 0 0 1 0.125")
+    (cons "546b8f047d368ef4 b4f5ef2350193ba5" "HF $b1040 $b1040 $b1040 $i5 0 4 40 2 13 16 0 0 1 0.125")
+    (cons "648f00e37f6f214f 2c1b93daafb34265" "HF $f0 $f0 $f0 $i5 0 4 0 2 13 16 0 0 1 0.125")
+    (cons "81cdb2c932eadf47 fb28d223615934b5" "HB $f5120 $f5120 $f5120 $f5120 $l5 0 4 40 2 64 16 0 1 1 0.125")
+    (cons "4569d10b26383e20 f701115952730f2d" "HB $b5120 $b5120 $b5120 $b5120 $i5 $f31 4 40 2 64 16 1 0 0 0.125")
+    (cons "01ccb8d649d9d6f7 1aba46f36a8e4985" "HB $f1040 $f1040 $f1040 $f1040 $i5 $f62 4 40 2 13 16 2 2 1 0.125")
+    (cons "94d4600a90c76e03 241ccc95f4553d05" "HB $f1040 $f1040 $f1040 $f1040 $i5 $f256 4 40 2 13 16 -1 0 1 0.125")
+    (cons "cb7e7bd85cc2711b 2fda478296dc3d55" "HB $b1040 $b1040 $b1040 $b1040 $i5 $f31 4 40 2 13 16 1 0 1 0.3")
+    (cons "158a6980ea0d03fc 2c1b93daafb34265" "HB $f1040 $f1040 $f1040 $f1040 $l5 $f8190 4 40 2 13 4096 1 0 1 0.3")
+    (cons "f31038f46dbfb2cf 7715130e528bb8d5" "HB $f1040 $f1040 $f1040 $f1040 $l5 0 4 40 2 13 0 0 1 1 0.3")
+    (cons "627e826e28b83dd8 2c1b93daafb34265" "TOPK $f64 $l16 4 16 4")
+    (cons "28bdfb59c1d57a73 2c1b93daafb34265" "TOPK $f64 $l0 4 16 0")))
+
+;; Plans and requests: '~' runs on the CPU, '^' captures a CUDA graph, else eager CUDA. $S is a new optimizer state, $T the last one.
+(def- plan-cases-a () -> (list (pair str str))
+  (list
+    (cons "6501058817645e17 1694cf37c9cb9cc5" "V:TBE_BWD_ADAGRAD_SR $f130 $f10 $f208 $l3 $i6 $l17 none 8 2 13 0.1 1e-8 0.01 0 1 0 9 4")
+    (cons "7d122b085aab1a59 3a52ef5cf1558b65" "V:TBE_BWD_ADAGRAD_SR $b130 $f10 $f208 $l3 $i6 $l17 $f9 8 2 13 0.1 1e-8 0.01 0 1 1 9 4")
+    (cons "0d8a41d642857a51 1fc05eb337858375" "V:UNIQUE_CONSECUTIVE $l64")
+    (cons "4f1b81249c7353a3 1fc05eb337858375" "V:UNIQUE_CONSECUTIVE $l0")
+    (cons "28778917116cc84f 1fc05eb337858375" "V:TOPK_F32 $f64 4 16 4 $l16")
+    (cons "17eda7987da1022b 1fc05eb337858375" "~V:TOPK_F32 $f64 4 16 4 $l16")
+    (cons "fa7673bff63248d1 5f7a7e261300aa35" "V:GEMM_EPI relu $f32 $f128 $f16 none 4 16 8 0 0")
+    (cons "e5d6834b3e63bd75 1fc05eb337858375" "V:GEMM_EPI none $f32 $f128 none none 4 16 8 0 0")
+    (cons "1ac6bf0e46e2caf7 1fc05eb337858375" "V:GEMM_EPI silu $f4 $f16 $f16 $f64 4 16 1 0 0")
+    (cons "f79482a8717b39cc 1fc05eb337858375" "V:TBE_QUANT_PACK $f640 10 64 8")
+    (cons "292a681540b7cc49 1fc05eb337858375" "V:TBE_QUANT_PACK $f640 10 64 4")
+    (cons "01a0fcdbb4bcf894 1fc05eb337858375" "V:TBE_QUANT_PACK $f640 10 64 fp8")
+    (cons "559a95faa8c33a7b 1fc05eb337858375" "V:BMM_EX $b64 $b64 2 4 4 8 0 0 bf16 1.0")
+    (cons "71e7ff67d6de8789 1fc05eb337858375" "V:BMM_EX $b64 $b64 2 4 4 8 0 1 f32 0.5")
+    (cons "7189665a72c06485 1fc05eb337858375" "V:BMM_EX $h64 $h64 2 4 4 8 1 0 f16 0.0")
+    (cons "8b09f9b2d905099c 1fc05eb337858375" "^INPUTS 3;OUTPUTS 1 0;NOPS 1;EMBEDDING_BAG_BWD p:0 p:1 p:2 none 10 8 64 0|3 $f512 $l6 $l9 0")
+    (cons "2488f5eff36c74aa 1fc05eb337858375" "^INPUTS 1;OUTPUTS 1 0;NOPS 1;ARGSORT p:0 10 64 1 0|1 $l640 0")
+    (cons "d0237ff0f7db03ef 1fc05eb337858375" "INPUTS 4;OUTPUTS 1 0;NOPS 1;TBE_FWD p:0 p:1 p:2 p:3 none 8 2 16 1|4 $f160 $l3 $i6 $l17 0")
+    (cons "bee5ab5de2ebb12e 1fc05eb337858375" "^INPUTS 4;OUTPUTS 1 0;NOPS 1;TBE_FWD p:0 p:1 p:2 p:3 none 8 2 16 1|4 $f160 $l3 $i6 $l17 0")
+    (cons "61bbbfb96ffd22f9 1fc05eb337858375" "INPUTS 4;OUTPUTS 1 0;NOPS 1;TBE_FWD p:0 p:1 p:2 p:3 none 8 2 7 1|4 $f70 $i3 $i6 $i17 0")
+    (cons "6f1b99d0b380bf9a 1fc05eb337858375" "^INPUTS 4;OUTPUTS 1 0;NOPS 1;TBE_FWD p:0 p:1 p:2 p:3 none 8 2 7 1|4 $f70 $i3 $i6 $i17 0")
+    (cons "7db35834ad9c4583 1fc05eb337858375" "INPUTS 4;OUTPUTS 1 0;NOPS 1;TBE_FWD p:0 p:1 p:2 p:3 none 1 1 1 0|4 $f2 $i2 $i2 $i2 0")
+    (cons "21cd13621d15f761 1fc05eb337858375" "^INPUTS 4;OUTPUTS 1 0;NOPS 1;TBE_FWD p:0 p:1 p:2 p:3 none 1 1 1 0|4 $f2 $i2 $i2 $i2 0")
+    (cons "dc68f2eaa4b16992 6faee68fee644d25" "^INPUTS 5;OUTPUTS 1 0;NOPS 1;HSTU_ATTN_BWD p:0 p:1 p:2 p:3 p:4 none 4 40 2 64 16 0 0.125 1 1|5 $f5120 $f5120 $f5120 $f5120 $l5 0")
+    (cons "4cb44d1687b4cc6f 1fc05eb337858375" "INPUTS 1;OUTPUTS 1 0;NOPS 1;UNIQUE_CONSECUTIVE p:0|1 $l64 0")
+    (cons "35d1c33b4635a063 1fc05eb337858375" "^INPUTS 1;OUTPUTS 1 0;NOPS 1;UNIQUE_CONSECUTIVE p:0|1 $l64 0")
+    (cons "b852e53b038567c0 1fc05eb337858375" "INPUTS 1;OUTPUTS 1 0;NOPS 1;UNIQUE_CONSECUTIVE p:0|1 $l0 0")
+    (cons "88169f63c872c969 1fc05eb337858375" "^INPUTS 1;OUTPUTS 1 0;NOPS 1;UNIQUE_CONSECUTIVE p:0|1 $l0 0")
+    (cons "2feec65b171f2147 1fc05eb337858375" "INPUTS 3;OUTPUTS 1 0;NOPS 1;GEMM_EPI relu p:0 p:1 p:2 none 4 16 8 0 0|3 $f32 $f128 $f16 0")
+    (cons "096f9744489d87b5 1fc05eb337858375" "^INPUTS 3;OUTPUTS 1 0;NOPS 1;GEMM_EPI relu p:0 p:1 p:2 none 4 16 8 0 0|3 $f32 $f128 $f16 0")
+    (cons "60c180c760d04e83 1fc05eb337858375" "INPUTS 2;OUTPUTS 1 0;NOPS 1;GEMM_EPI none p:0 p:1 none none 4 16 8 0 0|2 $f32 $f128 0")
+    (cons "202014b62e2afde9 1fc05eb337858375" "^INPUTS 2;OUTPUTS 1 0;NOPS 1;GEMM_EPI none p:0 p:1 none none 4 16 8 0 0|2 $f32 $f128 0")
+    (cons "ce4ef43a35df005f 1fc05eb337858375" "INPUTS 4;OUTPUTS 1 0;NOPS 1;GEMM_EPI silu p:0 p:1 p:2 p:3 4 16 1 0 0|4 $f4 $f16 $f16 $f64 0")
+    (cons "8a6fde063c20b788 1fc05eb337858375" "^INPUTS 4;OUTPUTS 1 0;NOPS 1;GEMM_EPI silu p:0 p:1 p:2 p:3 4 16 1 0 0|4 $f4 $f16 $f16 $f64 0")
+    (cons "73e4fa9b91045efe 1fc05eb337858375" "INPUTS 3;OUTPUTS 1 0;NOPS 1;LT_GEMM relu_bias p:0 p:1 p:2 4 16 8 0 0|3 $f32 $f128 $f16 0")
+    (cons "3bd2bfcdcb86ee5d 1fc05eb337858375" "^INPUTS 3;OUTPUTS 1 0;NOPS 1;LT_GEMM relu_bias p:0 p:1 p:2 4 16 8 0 0|3 $f32 $f128 $f16 0")
+    (cons "1e4f4c0e42929870 1fc05eb337858375" "~INPUTS 3;OUTPUTS 1 0;NOPS 1;LT_GEMM relu_bias p:0 p:1 p:2 4 16 8 0 0|3 $f32 $f128 $f16 0")
+    (cons "a70ced42d0b3d4a5 1fc05eb337858375" "INPUTS 2;OUTPUTS 1 0;NOPS 1;LT_GEMM none p:0 p:1 none 4 16 8 0 0 f32|2 $b32 $b128 0")
+    (cons "1cfba0fea1203df8 1fc05eb337858375" "^INPUTS 2;OUTPUTS 1 0;NOPS 1;LT_GEMM none p:0 p:1 none 4 16 8 0 0 f32|2 $b32 $b128 0")
+    (cons "dcf4466b659e9e69 1fc05eb337858375" "~INPUTS 2;OUTPUTS 1 0;NOPS 1;LT_GEMM none p:0 p:1 none 4 16 8 0 0 f32|2 $b32 $b128 0")
+    (cons "368697cd2fcadc43 1fc05eb337858375" "INPUTS 3;OUTPUTS 1 0;NOPS 1;LT_GEMM gelu_bias p:0 p:1 p:2 4 16 8 1 1|3 $f32 $f128 $f16 0")
+    (cons "367aeba2f6f17c8b 1fc05eb337858375" "^INPUTS 3;OUTPUTS 1 0;NOPS 1;LT_GEMM gelu_bias p:0 p:1 p:2 4 16 8 1 1|3 $f32 $f128 $f16 0")
+    (cons "fc9f787577c58e8f 1fc05eb337858375" "INPUTS 2;OUTPUTS 1 0;NOPS 1;LT_GEMM silu p:0 p:1 none 4 16 8 0 0|2 $b32 $b128 0")
+    (cons "e32e6b223846183e 1fc05eb337858375" "^INPUTS 2;OUTPUTS 1 0;NOPS 1;LT_GEMM silu p:0 p:1 none 4 16 8 0 0|2 $b32 $b128 0")
+    (cons "db0a7604d9b9ca77 1fc05eb337858375" "INPUTS 4;OUTPUTS 1 0;NOPS 1;LT_GEMM_ACC silu_bias p:0 p:1 p:2 p:3 4 16 8 0 0|4 $f32 $f128 $f16 $f64 0")
+    (cons "0bb38effdcaaeeae 1fc05eb337858375" "^INPUTS 4;OUTPUTS 1 0;NOPS 1;LT_GEMM_ACC silu_bias p:0 p:1 p:2 p:3 4 16 8 0 0|4 $f32 $f128 $f16 $f64 0")
+    (cons "d2af8f970fb73b52 1fc05eb337858375" "INPUTS 3;OUTPUTS 1 0;NOPS 1;LT_GEMM_ACC none p:0 p:1 none p:2 4 16 8 0 0 bf16|3 $b32 $b128 $f64 0")
+    (cons "3801a07c2c7f7631 1fc05eb337858375" "^INPUTS 3;OUTPUTS 1 0;NOPS 1;LT_GEMM_ACC none p:0 p:1 none p:2 4 16 8 0 0 bf16|3 $b32 $b128 $f64 0")
+    (cons "38a3a70557695b09 1fc05eb337858375" "~INPUTS 3;OUTPUTS 1 0;NOPS 1;LT_GEMM_ACC none p:0 p:1 none p:2 4 16 8 0 0 bf16|3 $b32 $b128 $f64 0")
+    (cons "a653765acf93e072 1fc05eb337858375" "INPUTS 2;OUTPUTS 1 0;NOPS 1;BMM_EX p:0 p:1 2 4 4 8 0 0 bf16 1.0|2 $b64 $b64 0")
+    (cons "2ae6141f4dae8b78 1fc05eb337858375" "^INPUTS 2;OUTPUTS 1 0;NOPS 1;BMM_EX p:0 p:1 2 4 4 8 0 0 bf16 1.0|2 $b64 $b64 0")
+    (cons "90f1faa1193464ae 1fc05eb337858375" "INPUTS 2;OUTPUTS 1 0;NOPS 1;BMM_EX p:0 p:1 2 4 4 8 0 1 f32 0.5|2 $b64 $b64 0")
+    (cons "9e583ae2b7d39e01 89e30035db617b01" "^INPUTS 2;OUTPUTS 1 0;NOPS 1;BMM_EX p:0 p:1 2 4 4 8 0 1 f32 0.5|2 $b64 $b64 0")
+    (cons "6853cc84b945c8ff 1fc05eb337858375" "INPUTS 2;OUTPUTS 1 0;NOPS 1;BMM_EX p:0 p:1 2 4 4 8 1 0 f16 0.0|2 $h64 $h64 0")
+    (cons "b4f6bdeb0ce62356 1fc05eb337858375" "^INPUTS 2;OUTPUTS 1 0;NOPS 1;BMM_EX p:0 p:1 2 4 4 8 1 0 f16 0.0|2 $h64 $h64 0")
+    (cons "fc32794b5a8bdb2e 1fc05eb337858375" "INPUTS 2;OUTPUTS 1 0;NOPS 1;GEMM p:0 p:1 4 16 8 0 0|2 $f32 $f128 0")
+    (cons "470e61e938af5fcb 1fc05eb337858375" "^INPUTS 2;OUTPUTS 1 0;NOPS 1;GEMM p:0 p:1 4 16 8 0 0|2 $f32 $f128 0")
+    (cons "eac117be8c4861d8 1fc05eb337858375" "~INPUTS 2;OUTPUTS 1 0;NOPS 1;GEMM p:0 p:1 4 16 8 0 0|2 $f32 $f128 0")
+    (cons "73aa5d521a3f163d 1fc05eb337858375" "INPUTS 2;OUTPUTS 1 0;NOPS 1;BMM p:0 p:1 2 4 4 8 0 0|2 $f64 $f64 0")
+    (cons "de0b462ce4c6fea0 1fc05eb337858375" "^INPUTS 2;OUTPUTS 1 0;NOPS 1;BMM p:0 p:1 2 4 4 8 0 0|2 $f64 $f64 0")
+    (cons "ecfcad7c6b96353a 1fc05eb337858375" "INPUTS 1;OUTPUTS 1 0;NOPS 1;EW_UNARY exp p:0|1 $f64 0")
+    (cons "f73cfa26ec63d26d 1fc05eb337858375" "^INPUTS 1;OUTPUTS 1 0;NOPS 1;EW_UNARY exp p:0|1 $f64 0")
+    (cons "b17c783d5b257994 1fc05eb337858375" "INPUTS 2;OUTPUTS 1 0;NOPS 1;EW_BINARY add p:0 p:1|2 $f64 $f64 0")
+    (cons "333f34356b365b0a 1fc05eb337858375" "^INPUTS 2;OUTPUTS 1 0;NOPS 1;EW_BINARY add p:0 p:1|2 $f64 $f64 0")
+    (cons "ad8505e48a86e26c 1fc05eb337858375" "~INPUTS 2;OUTPUTS 1 0;NOPS 1;EW_BINARY add p:0 p:1|2 $f64 $f64 0")
+    (cons "b70aa8e10c1be4ad 1fc05eb337858375" "INPUTS 2;OUTPUTS 1 0;NOPS 1;LT_GEMM bgradb p:0 p:1 h:$f16 4 16 8 0 0|2 $f32 $f128 0")
+    (cons "c0b97d8fe3729df8 1fc05eb337858375" "^INPUTS 2;OUTPUTS 1 0;NOPS 1;LT_GEMM bgradb p:0 p:1 h:$f16 4 16 8 0 0|2 $f32 $f128 0")
+    (cons "15ee4b349d14d681 1fc05eb337858375" "~INPUTS 2;OUTPUTS 1 0;NOPS 1;LT_GEMM bgradb p:0 p:1 h:$f16 4 16 8 0 0|2 $f32 $f128 0")
+    (cons "f0e1bb7d7c8c1a98 1fc05eb337858375" "INPUTS 2;OUTPUTS 1 0;NOPS 1;LT_GEMM bgradb p:0 p:1 h:$f16 4 16 8 0 1 f32|2 $b32 $b128 0")
+    (cons "54e6b623613b7604 1fc05eb337858375" "^INPUTS 2;OUTPUTS 1 0;NOPS 1;LT_GEMM bgradb p:0 p:1 h:$f16 4 16 8 0 1 f32|2 $b32 $b128 0")))
+
+;; More of plan-cases-a.
+(def- plan-cases-b () -> (list (pair str str))
+  (list
+    (cons "394b881e17f6be0d 1fc05eb337858375" "~INPUTS 2;OUTPUTS 1 0;NOPS 1;LT_GEMM bgradb p:0 p:1 h:$f16 4 16 8 0 1 f32|2 $b32 $b128 0")
+    (cons "f60667fc0be13baa 1fc05eb337858375" "INPUTS 2;OUTPUTS 1 0;NOPS 1;LT_GEMM bgrada p:0 p:1 h:$f4 4 16 8 0 0|2 $f32 $f128 0")
+    (cons "f29eb0fd8032308c 1fc05eb337858375" "^INPUTS 2;OUTPUTS 1 0;NOPS 1;LT_GEMM bgrada p:0 p:1 h:$f4 4 16 8 0 0|2 $f32 $f128 0")
+    (cons "230c0d194ed0f2bd 1fc05eb337858375" "~INPUTS 2;OUTPUTS 1 0;NOPS 1;LT_GEMM bgrada p:0 p:1 h:$f4 4 16 8 0 0|2 $f32 $f128 0")
+    (cons "f9595e16a868f799 1fc05eb337858375" "INPUTS 2;OUTPUTS 1 0;NOPS 1;LT_GEMM bgrada p:0 p:1 h:$h4 4 16 8 1 0|2 $h32 $h128 0")
+    (cons "ab8b299135b5b215 1fc05eb337858375" "^INPUTS 2;OUTPUTS 1 0;NOPS 1;LT_GEMM bgrada p:0 p:1 h:$h4 4 16 8 1 0|2 $h32 $h128 0")
+    (cons "50ec7647c88f2676 1fc05eb337858375" "~INPUTS 2;OUTPUTS 1 0;NOPS 1;LT_GEMM bgrada p:0 p:1 h:$h4 4 16 8 1 0|2 $h32 $h128 0")
+    (cons "57b4a578f50c16a3 1fc05eb337858375" "INPUTS 3;OUTPUTS 1 0;NOPS 1;LT_GEMM drelu_bgrad p:0 p:1 h:$f16 p:2 4 16 8 0 0|3 $f32 $f128 $u64 0")
+    (cons "927e22f3bfd048b3 1fc05eb337858375" "^INPUTS 3;OUTPUTS 1 0;NOPS 1;LT_GEMM drelu_bgrad p:0 p:1 h:$f16 p:2 4 16 8 0 0|3 $f32 $f128 $u64 0")
+    (cons "99262f4ec25fe089 1fc05eb337858375" "~INPUTS 3;OUTPUTS 1 0;NOPS 1;LT_GEMM drelu_bgrad p:0 p:1 h:$f16 p:2 4 16 8 0 0|3 $f32 $f128 $u64 0")
+    (cons "af75fa41c292e3cc 1fc05eb337858375" "INPUTS 3;OUTPUTS 1 0;NOPS 1;LT_GEMM drelu_bgrad p:0 p:1 h:$f16 p:2 4 16 8 0 0 f32|3 $b32 $b128 $u64 0")
+    (cons "6827dea0717c51f5 1fc05eb337858375" "^INPUTS 3;OUTPUTS 1 0;NOPS 1;LT_GEMM drelu_bgrad p:0 p:1 h:$f16 p:2 4 16 8 0 0 f32|3 $b32 $b128 $u64 0")
+    (cons "13ad8364a87ea51f 1fc05eb337858375" "~INPUTS 3;OUTPUTS 1 0;NOPS 1;LT_GEMM drelu_bgrad p:0 p:1 h:$f16 p:2 4 16 8 0 0 f32|3 $b32 $b128 $u64 0")
+    (cons "ad43ab2f177c786f b42ea636cdd47ab5" "INPUTS 4;OUTPUTS 1 0;NOPS 1;TBE_BWD_ADAGRAD h:$f130:f32:130 h:$f10:f32:10 p:0 p:1 p:2 p:3 none 8 2 13 0.1 1e-8 0.01 0 1|4 $f208 $l3 $i6 $l17 0")
+    (cons "627cbe8bd9759849 f17a34a7f077a315" "^INPUTS 4;OUTPUTS 1 0;NOPS 1;TBE_BWD_ADAGRAD h:$f130:f32:130 h:$f10:f32:10 p:0 p:1 p:2 p:3 none 8 2 13 0.1 1e-8 0.01 0 1|4 $f208 $l3 $i6 $l17 0")
+    (cons "00823279ae340e93 d97fd82631b05f15" "INPUTS 4;OUTPUTS 1 0;NOPS 1;TBE_BWD_ADAGRAD_SR h:$b130:bf16:130 h:$f10:f32:10 p:0 p:1 p:2 p:3 none 8 2 13 0.1 1e-8 0.01 0 1 1 9 4|4 $f208 $l3 $i6 $l17 0")
+    (cons "3aa00508b06aa135 be60368f5285b385" "^INPUTS 4;OUTPUTS 1 0;NOPS 1;TBE_BWD_ADAGRAD_SR h:$b130:bf16:130 h:$f10:f32:10 p:0 p:1 p:2 p:3 none 8 2 13 0.1 1e-8 0.01 0 1 1 9 4|4 $f208 $l3 $i6 $l17 0")
+    (cons "32f1b153ad50d427 54eee16328bd4995" "INPUTS 4;OUTPUTS 1 0;NOPS 1;TBE_BWD_ADAGRAD_SR h:$f130:f32:130 h:$f10:f32:10 p:0 p:1 p:2 p:3 none 8 2 13 0.1 1e-8 0.01 0 1 0 9 4|4 $f208 $l3 $i6 $l17 0")
+    (cons "ab7aa3781c0613b0 a9e5757e926998b5" "^INPUTS 4;OUTPUTS 1 0;NOPS 1;TBE_BWD_ADAGRAD_SR h:$f130:f32:130 h:$f10:f32:10 p:0 p:1 p:2 p:3 none 8 2 13 0.1 1e-8 0.01 0 1 0 9 4|4 $f208 $l3 $i6 $l17 0")
+    (cons "703cabdc3209becc 1fc05eb337858375" "INPUTS 1;OUTPUTS 1 2;NOPS 3;ALLOC f32 64 ZERO_ONCE;ALLOC i64 16;TOPK_F32 p:0 4 16 4 r:1|1 $f64 0")
+    (cons "c4bce06a705df164 1fc05eb337858375" "^INPUTS 1;OUTPUTS 1 2;NOPS 3;ALLOC f32 64 ZERO_ONCE;ALLOC i64 16;TOPK_F32 p:0 4 16 4 r:1|1 $f64 0")
+    (cons "14d7ac3de63bb37f 1fc05eb337858375" "~INPUTS 1;OUTPUTS 1 2;NOPS 3;ALLOC f32 64 ZERO_ONCE;ALLOC i64 16;TOPK_F32 p:0 4 16 4 r:1|1 $f64 0")
+    (cons "05f3a176977d055e 1fc05eb337858375" "INPUTS 1;OUTPUTS 2 0 1;NOPS 2;ALLOC i64 16 UNINIT;TOPK_F32 p:0 4 16 4 r:0|1 $f64 0")
+    (cons "93876482fc156a42 1fc05eb337858375" "^INPUTS 1;OUTPUTS 2 0 1;NOPS 2;ALLOC i64 16 UNINIT;TOPK_F32 p:0 4 16 4 r:0|1 $f64 0")
+    (cons "21905c79c8806869 1fc05eb337858375" "~INPUTS 1;OUTPUTS 2 0 1;NOPS 2;ALLOC i64 16 UNINIT;TOPK_F32 p:0 4 16 4 r:0|1 $f64 0")
+    (cons "3745bc06327ba351 1fc05eb337858375" "INPUTS 2;OUTPUTS 1 2;NOPS 3;ALLOC f32 32 ZERO_ONCE;EW_BINARY add p:0 p:1;EW_UNARY exp r:1|2 $f64 $f64 0")
+    (cons "13484784fd67557d 1fc05eb337858375" "^INPUTS 2;OUTPUTS 1 2;NOPS 3;ALLOC f32 32 ZERO_ONCE;EW_BINARY add p:0 p:1;EW_UNARY exp r:1|2 $f64 $f64 0")
+    (cons "20dd0abd78f05532 1fc05eb337858375" "INPUTS 2;OUTPUTS 2 2 1;NOPS 3;EW_BINARY add p:0 p:1;EW_UNARY exp r:0;EW_BINARY mul r:1 p:0|2 $f64 $f64 0")
+    (cons "c5bc2af752eae6a3 1fc05eb337858375" "^INPUTS 2;OUTPUTS 2 2 1;NOPS 3;EW_BINARY add p:0 p:1;EW_UNARY exp r:0;EW_BINARY mul r:1 p:0|2 $f64 $f64 0")
+    (cons "4153b6f37c3949cb 1fc05eb337858375" "INPUTS 2;OUTPUTS 1 2;NOPS 3;EW_BINARY add p:0 p:1;EW_UNARY exp r:0;VIEW r:1 f32 4 16|2 $f64 $f64 0")
+    (cons "bb88f54205e8bdea 1fc05eb337858375" "^INPUTS 2;OUTPUTS 1 2;NOPS 3;EW_BINARY add p:0 p:1;EW_UNARY exp r:0;VIEW r:1 f32 4 16|2 $f64 $f64 0")
+    (cons "82d268641b9e6307 1fc05eb337858375" "INPUTS 2;OUTPUTS 1 1;NOPS 2;GEMM p:0 p:1 4 16 8 0 0;EW_UNARY silu r:0|2 $f32 $f128 0")
+    (cons "77566afa3c4604ce 1fc05eb337858375" "^INPUTS 2;OUTPUTS 1 1;NOPS 2;GEMM p:0 p:1 4 16 8 0 0;EW_UNARY silu r:0|2 $f32 $f128 0")
+    (cons "477b524b110799fd 1fc05eb337858375" "INPUTS 2;OUTPUTS 1 1;NOPS 2;EW_BINARY add p:0 p:1;EW_UNARY exp r:0|2 $f64 $f64 1 $f7")
+    (cons "1dacb832dec1d9c2 1fc05eb337858375" "^INPUTS 2;OUTPUTS 1 1;NOPS 2;EW_BINARY add p:0 p:1;EW_UNARY exp r:0|2 $f64 $f64 1 $f7")
+    (cons "ff5534d783d9fc78 1fc05eb337858375" "INPUTS 2;OUTPUTS 1 0;NOPS 1;KERNEL_LAUNCH 1 1 1 1 64 1 1 0 3 r:f32:p:0 w:f32:p:1 s:i64:5|2 $f64 $f64 0")
+    (cons "046a095dc6a80134 1fc05eb337858375" "^INPUTS 2;OUTPUTS 1 0;NOPS 1;KERNEL_LAUNCH 1 1 1 1 64 1 1 0 3 r:f32:p:0 w:f32:p:1 s:i64:5|2 $f64 $f64 0")
+    (cons "dcf3acd7e12f2b7c 1fc05eb337858375" "~INPUTS 2;OUTPUTS 1 0;NOPS 1;KERNEL_LAUNCH 1 1 1 1 64 1 1 0 3 r:f32:p:0 w:f32:p:1 s:i64:5|2 $f64 $f64 0")
+    (cons "9bd3e0351b0e02cf 1fc05eb337858375" "INPUTS 1;OUTPUTS 1 1;NOPS 2;ALLOC f32 64;KERNEL_LAUNCH 1 1 1 1 64 1 1 0 3 r:f32:p:0 w:f32:r:0 s:f32:0.5|1 $f64 0")
+    (cons "ccecd4779ea45bd6 1fc05eb337858375" "^INPUTS 1;OUTPUTS 1 1;NOPS 2;ALLOC f32 64;KERNEL_LAUNCH 1 1 1 1 64 1 1 0 3 r:f32:p:0 w:f32:r:0 s:f32:0.5|1 $f64 0")
+    (cons "710695bcdc9154cc 1fc05eb337858375" "~INPUTS 1;OUTPUTS 1 1;NOPS 2;ALLOC f32 64;KERNEL_LAUNCH 1 1 1 1 64 1 1 0 3 r:f32:p:0 w:f32:r:0 s:f32:0.5|1 $f64 0")
+    (cons "dcccdbf4a70613f3 1fc05eb337858375" "INPUTS 1;OUTPUTS 1 1;NOPS 2;FILL f32 64 2.5;COPY_STRIDED p:0 2 0 8,4 4,1 80 0 9,1|1 $f64 0")
+    (cons "648aae9b56c4437e 324c1f2c6a021c45" "^INPUTS 1;OUTPUTS 1 1;NOPS 2;FILL f32 64 2.5;COPY_STRIDED p:0 2 0 8,4 4,1 80 0 9,1|1 $f64 0")
+    (cons "e12e7d48c60487e1 1fc05eb337858375" "~INPUTS 1;OUTPUTS 1 1;NOPS 2;FILL f32 64 2.5;COPY_STRIDED p:0 2 0 8,4 4,1 80 0 9,1|1 $f64 0")
+    (cons "a76284ff0e6df167 801c82910fdd2545" "INPUTS 0;OUTPUTS 1 0;NOPS 1;ADAMW_MULTI_STEP h:$S 0.01 0.9 0.999 1e-8 0.01 4 1 h:$f64 h:$f64 h:$f64 h:$f64|0 0")
+    (cons "4ed366cf43b4f654 505f3c67b970f1e5" "^INPUTS 0;OUTPUTS 1 0;NOPS 1;ADAMW_MULTI_STEP h:$S 0.01 0.9 0.999 1e-8 0.01 4 1 h:$f64 h:$f64 h:$f64 h:$f64|0 0")
+    (cons "4f71a07152f36f90 136d55644d9c0e2c" "~INPUTS 0;OUTPUTS 1 0;NOPS 1;ADAMW_MULTI_STEP h:$S 0.01 0.9 0.999 1e-8 0.01 4 1 h:$f64 h:$f64 h:$f64 h:$f64|0 0")
+    (cons "5fe4c6d301bfd8ce d7623629f73a2a75" "INPUTS 0;OUTPUTS 1 0;NOPS 1;ADAMW_MULTI_STEP h:$S 0.01 0.9 0.999 1e-8 0.0 8 2 h:$f64 h:$f64 h:$f64 h:$f64 h:$f5000 h:$f5000 h:$f5000 h:$f5000|0 0")
+    (cons "22d7c5a701f4f58b bba7720addf9ecc1" "^INPUTS 0;OUTPUTS 1 0;NOPS 1;ADAMW_MULTI_STEP h:$S 0.01 0.9 0.999 1e-8 0.0 8 2 h:$f64 h:$f64 h:$f64 h:$f64 h:$f5000 h:$f5000 h:$f5000 h:$f5000|0 0")
+    (cons "df9458d40df95a9c af21f7f48b61662a" "~INPUTS 0;OUTPUTS 1 0;NOPS 1;ADAMW_MULTI_STEP h:$S 0.01 0.9 0.999 1e-8 0.0 8 2 h:$f64 h:$f64 h:$f64 h:$f64 h:$f5000 h:$f5000 h:$f5000 h:$f5000|0 0")
+    (cons "dbec8b4f2149ae82 d729b6f47d94a485" "INPUTS 0;OUTPUTS 1 0;NOPS 1;ADAMW_AMP_MULTI_STEP h:$S 0.01 0.9 0.999 1e-8 0.01 4 1 h:$f64 h:$b64 h:$f64 h:$f64 h:$b64|0 0")
+    (cons "622fd32279b77cbf 825a3723018e45a5" "^INPUTS 0;OUTPUTS 1 0;NOPS 1;ADAMW_AMP_MULTI_STEP h:$S 0.01 0.9 0.999 1e-8 0.01 4 1 h:$f64 h:$b64 h:$f64 h:$f64 h:$b64|0 0")
+    (cons "e01a9c6b13887592 32a867d0bb4e1400" "~INPUTS 0;OUTPUTS 1 0;NOPS 1;ADAMW_AMP_MULTI_STEP h:$S 0.01 0.9 0.999 1e-8 0.01 4 1 h:$f64 h:$b64 h:$f64 h:$f64 h:$b64|0 0")
+    (cons "49a626aa19746757 bc5ac6088a5b9171" "INPUTS 0;OUTPUTS 1 0;NOPS 1;ADAMW_AMP_MULTI_STEP h:$S 0.01 0.9 0.999 1e-8 0.01 12 2 h:$f64 h:$b64 h:$f64 h:$f64 h:$b64 h:$f300000 h:$b300000 h:$f300000 h:$f300000 h:$b300000|0 0")
+    (cons "3aada5252bf6ea72 3ea86a616f6c4e15" "^INPUTS 0;OUTPUTS 1 0;NOPS 1;ADAMW_AMP_MULTI_STEP h:$S 0.01 0.9 0.999 1e-8 0.01 12 2 h:$f64 h:$b64 h:$f64 h:$f64 h:$b64 h:$f300000 h:$b300000 h:$f300000 h:$f300000 h:$b300000|0 0")
+    (cons "428991eab8aa2df2 557be09c74b3160a" "~INPUTS 0;OUTPUTS 1 0;NOPS 1;ADAMW_AMP_MULTI_STEP h:$S 0.01 0.9 0.999 1e-8 0.01 12 2 h:$f64 h:$b64 h:$f64 h:$f64 h:$b64 h:$f300000 h:$b300000 h:$f300000 h:$f300000 h:$b300000|0 0")
+    (cons "33b51f80cb06a96a f29079b6e841dd25" "INPUTS 0;OUTPUTS 1 1;NOPS 2;GRAD_NORM_MULTI h:$S 1.0 0 1 h:$f64;ADAMW_MULTI_STEP h:$T 0.01 0.9 0.999 1e-8 0.01 5 1 h:$f64 h:$f64 h:$f64 h:$f64|0 0")
+    (cons "4f29e04fe3d12820 7535e3ef32cf48d9" "^INPUTS 0;OUTPUTS 1 1;NOPS 2;GRAD_NORM_MULTI h:$S 1.0 0 1 h:$f64;ADAMW_MULTI_STEP h:$T 0.01 0.9 0.999 1e-8 0.01 5 1 h:$f64 h:$f64 h:$f64 h:$f64|0 0")
+    (cons "60d790223127b6e9 6977079bd5bf5e9d" "~INPUTS 0;OUTPUTS 1 1;NOPS 2;GRAD_NORM_MULTI h:$S 1.0 0 1 h:$f64;ADAMW_MULTI_STEP h:$T 0.01 0.9 0.999 1e-8 0.01 5 1 h:$f64 h:$f64 h:$f64 h:$f64|0 0")
+    (cons "f3a3b9641801b958 c8d9c8176de558d5" "INPUTS 0;OUTPUTS 1 0;NOPS 1;MUON_GNS_MULTI_STEP none 0.1 0.9 5 1e-7 0 0 1 h:$f64 h:$b64 h:$f64 h:$b64 8 8|0 0")
+    (cons "4efdbc4c8cbdb7cd 2e60a436f564e4d1" "^INPUTS 0;OUTPUTS 1 0;NOPS 1;MUON_GNS_MULTI_STEP none 0.1 0.9 5 1e-7 0 0 1 h:$f64 h:$b64 h:$f64 h:$b64 8 8|0 0")
+    (cons "3b72c8c5718b1e93 e86204499407e291" "~INPUTS 0;OUTPUTS 1 0;NOPS 1;MUON_GNS_MULTI_STEP none 0.1 0.9 5 1e-7 0 0 1 h:$f64 h:$b64 h:$f64 h:$b64 8 8|0 0")
+    (cons "0e17208bc515f926 1fc05eb337858375" "~INPUTS 1;OUTPUTS 1 0;NOPS 1;CPU_FUSED 4 16 input:0:3 relu:0:3|1 $f64 0")
+    (cons "06af3f9659ae309f 1fc05eb337858375" "~INPUTS 1;OUTPUTS 1 0;NOPS 1;CPU_FUSED 4 16 input:0:3 widen:0:3 relu:1:3 narrow:2:3|1 $f64 0")
+    (cons "ab49a619ac13bd5c 1fc05eb337858375" "INPUTS 1;OUTPUTS 1 0;NOPS 1;GRAD_FINITE_INIT h:$S|1 $f64 0")
+    (cons "9a0352d07dbfe9ce 1fc05eb337858375" "^INPUTS 1;OUTPUTS 1 0;NOPS 1;GRAD_FINITE_INIT h:$S|1 $f64 0")
+    (cons "79959779c3a89ab7 57425cb783e49cf5" "V:ADAMW_MULTI_STEP $S 0.01 0.9 0.999 1e-8 0.01 4 2 $f64 $f64 $f64 $f64 $f0 $f0 $f0 $f0")
+    (cons "704d17ccdc8b4a0d e585cc99e5c6af74" "~V:ADAMW_MULTI_STEP $S 0.01 0.9 0.999 1e-8 0.01 4 2 $f64 $f64 $f64 $f64 $f5 $f5 $f5 $f5")
+    (cons "d49310e8730cc850 9ed10eb000aceb69" "V:ADAMW_AMP_MULTI_STEP $S 0.01 0.9 0.999 1e-8 0.01 4 1 $f64 $b64 $f64 $f64 $b64")
+    (cons "d21dedbf4996753d bfb0407293899b3a" "~V:ADAMW_AMP_MULTI_STEP $S 0.01 0.9 0.999 1e-8 0.01 4 1 $f64 $b64 $f64 $f64 $b64")
+    (cons "70f06074468ea364 1fc05eb337858375" "~INPUTS 1;OUTPUTS 1 0;NOPS 1;EW_CHAIN p:0 2 relu neg|1 $f64 0")))
+
+;; Quotes each case as one C array element.
+(def- case-lines ((cs (list (pair str str))) (acc (list str))) -> (list str)
+  (if (null cs) (reverse acc) (case-lines (cdr cs) (cons (cat "  \"" (cdr (car cs)) "\",") acc))))
+
+;; Renders the case table as a C array.
+(def- case-array ((cs (list (pair str str)))) -> str
+  (cat "static const char *const k_cases[] = {\n" (string-join (case-lines cs nil) "\n") "\n};\n"))
+
+;; Compares digests in case order and names every mismatch. A case has a digest of the trace and one of errno and the FP
+;; exception flags, which the harness prints only where the compiler preserves them. Returns the number of mismatches.
+(def- compare! ((cs (list (pair str str))) (got (list str)) (i i64) (bad i64)) -> i64 !io
+  (cond
+    ((null cs) (if (null got) bad (fx+ bad 1)))
+    ((null got) (print (cat "missing digest for case " (str i))) (fx+ bad 1))
+    ((or (equal (car (car cs)) (s/trim (car got)))
+         (and (fx= (len (s/trim (car got))) 16) (s/starts-with (car (car cs)) (s/trim (car got)))))
+     (compare! (cdr cs) (cdr got) (fx+ i 1) bad))
+    (t (print (cat "trace differs, case " (str i) ": " (cdr (car cs)) " got " (car got) " want " (car (car cs))))
+       (compare! (cdr cs) (cdr got) (fx+ i 1) (fx+ bad 1)))))
+
+;; Builds the harness with cc and flags, and returns the binary path.
+(def- build! ((cc str) (dir str) (name str) (src str) (flags (list str)) (ov (list str))) -> str (!io !exec)
+  (let* ((bin (sh/path-join dir name))
+         (r (sh/exec-cmd (append (append (list cc "-std=c11" "-g" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror") flags)
+                                 (append (list "-I." "-Iext/ml" src) (append ov (list "-rdynamic" "-pthread" "-ldl" "-lm" "-o" bin)))) "")))
+    (check! (cat "build " name ": " (at r 2)) (fx= (at r 0) 0))
+    bin))
+
+;; Runs a harness binary over every case and checks the digests.
+(def- check-digests! ((bin str) (label str) (cs (list (pair str str)))) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (list bin "400") "")))
+    (check! (cat label " run failed: " (at r 2)) (fx= (at r 0) 0))
+    (check! (cat label " trace digests differ") (fx= (compare! cs (s/split-lines (s/trim (at r 1))) 0 0) 0))
+    (print (cat "[OK] " label ": " (str (len cs)) " cases with their mutations match the C reference traces"))))
+
+;; Checks the traces under the host compiler, Clang trapping UBSan and Valgrind.
+(def- run-all! ((dir str) (cc str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((pdir (sh/realpath dir))
+         (cs (append (verb-cases) (append (plan-cases-a) (plan-cases-b))))
+         (ov (rb/emit-ptx-overlays-into "." pdir "ptx"))
+         (_ov (check! (cat "emit PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok)))
+         (src (sh/path-join pdir "plan-traces.c"))
+         (_w (write-file src (cat (driver-src) "\n" (verb-src) "\n" (plan-src) "\n" (case-array cs) (checks-src) "\n" (main-src) "\n")))
+         (bin (build! cc pdir "plan-traces" src (list "-O2") (cdr ov)))
+         (clang (sh/which "clang"))
+         (vg (sh/which "valgrind")))
+    (check-digests! bin "host compiler" cs)
+    (if (stringp clang)
+      (check-digests! (build! clang pdir "plan-traces-ubsan" src (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") (cdr ov))
+                      "Clang trapping UBSan" cs)
+      (print "[SKIP] Clang trapping UBSan plan traces: clang not found"))
+    (if (stringp vg)
+      (let ((r (sh/exec-cmd (list vg "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible" bin "12") "")))
+        (check! (cat "Valgrind: " (at r 2)) (fx= (at r 0) 0))
+        (print "[OK] Valgrind Memcheck: 0 errors, 0 leaks"))
+      (print "[SKIP] Valgrind plan traces: valgrind not found"))
+    t))
+
+;; Entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))))
+    (if (null cc)
+      (progn (print "[SKIP] plan traces: C compiler not found") (print "M18_PLAN_TRACES_FS_SKIPPED") 0)
+      (let* ((dir (sh/mktemp-dir "m18_plan_traces_"))
+             (_d (check! "mktemp-dir failed" (stringp dir)))
+             (r (xa-try (lambda () -> bool (run-all! (str dir) (str cc))))))
+        (sh/rm-rf (str dir))
+        (if (eq (at r 0) 'ok)
+          (progn (print "M18_PLAN_TRACES_FS_OK") 0)
+          (progn (print-err (str (at r 1))) 1))))))

@@ -27,21 +27,39 @@ static inline bool rt_cuda_plan_err(CP_DIAG, const char *code, const char *msg) 
 #define CP_CODE(c) rt_cuda_plan_err(errcode, NULL, 0, (c), "")
 #define CP_OOM() CP_CODE("ERR_OOM")
 
-typedef struct {
-    CUfunction *fn;
-    const char *name;
-} RtPoModSym;
+/* Kernels of the plan-ops module (first RT_PO_NOPS) and of the RecSys plan module, in the order of their CudaApi members. */
+enum { RT_PO_NOPS = 9, RT_PO_NFN = 26 };
+static const char *const k_po_fn[RT_PO_NFN] = {
+    "alien_plan_embedding_bag_f32", "alien_plan_embedding_bag_bwd_f32", "alien_plan_rowwise_adagrad_state_f32",
+    "alien_plan_rowwise_adagrad_param_f32", "alien_plan_jagged_to_padded_f32", "alien_plan_padded_to_jagged_f32",
+    "alien_plan_bucketize_f32_i64", "alien_plan_argsort_i64_rank", "alien_plan_unique_consecutive_i64",
+    "alien_pr_tbe_fwd", "alien_pr_tbe_insert", "alien_pr_tbe_assign", "alien_pr_tbe_accum", "alien_pr_tbe_adagrad",
+    "alien_pr_tbe_quant_fwd", "alien_pr_interact_fwd", "alien_pr_interact_bwd", "alien_pr_interact_fwd_smem",
+    "alien_pr_interact_bwd_smem", "alien_pr_gemm_epi", "alien_pr_p2j_bsearch", "alien_pr_hstu_fwd", "alien_pr_hstu_dq",
+    "alien_pr_hstu_dkv", "alien_topk_f32_radix", "alien_plan_batch_copy"
+};
+_Static_assert(offsetof(CudaApi, fn_plan_unique_cons) == offsetof(CudaApi, fn_plan_emb_bag) + 8 * sizeof(CUfunction) &&
+               offsetof(CudaApi, fn_pr_bcopy) == offsetof(CudaApi, fn_pr_tbe_fwd) + 16 * sizeof(CUfunction),
+               "k_po_fn follows the CudaApi members");
 
-/* Shared symbol binder (callers invoke cuModuleLoadDataEx directly on PTX symbols so pack_ptx compresses them). */
+/* Address of the CudaApi member that holds kernel i. */
+static inline CUfunction *rt_po_fn(CudaApi *c, uint32_t i) {
+    size_t at = i < RT_PO_NOPS ? offsetof(CudaApi, fn_plan_emb_bag) + i * sizeof(CUfunction)
+                               : offsetof(CudaApi, fn_pr_tbe_fwd) + (i - RT_PO_NOPS) * sizeof(CUfunction);
+    return (CUfunction *)(void *)((char *)c + at);
+}
+
+/* Binds kernels [i, end) of a loaded module (callers invoke cuModuleLoadDataEx directly on PTX symbols so pack_ptx
+ * compresses them). */
 __attribute__((unused))
-static bool rt_po_bind_mod(RtState *st, CUmodule mod, CUresult load_r, CUmodule *dst_mod,
-                           const RtPoModSym *tab, size_t n, const char *tag, CP_DIAG) {
+static bool rt_po_bind_mod(RtState *st, CUmodule mod, CUresult load_r, CUmodule *dst_mod, uint32_t i, uint32_t end,
+                           const char *tag, CP_DIAG) {
     if (load_r != CUDA_SUCCESS || !mod)
         return rt_op_errf(CP_E, "ERR_CUDA", "cuModuleLoadDataEx(%s) failed: %d", tag, load_r);
-    for (size_t i = 0; i < n; ++i) {
-        if (st->cu.cuModuleGetFunction(tab[i].fn, mod, tab[i].name) != CUDA_SUCCESS) {
+    for (; i < end; ++i) {
+        if (st->cu.cuModuleGetFunction(rt_po_fn(&st->cu, i), mod, k_po_fn[i]) != CUDA_SUCCESS) {
             st->cu.cuModuleUnload(mod);
-            return rt_op_errf(CP_E, "ERR_CUDA", "cuModuleGetFunction(%s) failed", tab[i].name);
+            return rt_op_errf(CP_E, "ERR_CUDA", "cuModuleGetFunction(%s) failed", k_po_fn[i]);
         }
     }
     *dst_mod = mod;
@@ -55,21 +73,10 @@ static bool rt_cuda_ensure_plan_ops_mod(RtState *st, CP_DIAG) {
 #ifndef ALIEN_ML_HAVE_GENERATED_PTX
     return CP_ERR("ERR_NO_CUDA", "plan_ops: built without generated PTX overlay");
 #else
-    CudaApi *c = &st->cu;
-    RtPoModSym tab[9] = {
-        { &c->fn_plan_emb_bag, "alien_plan_embedding_bag_f32" },
-        { &c->fn_plan_emb_bag_bwd, "alien_plan_embedding_bag_bwd_f32" },
-        { &c->fn_plan_rwad_state, "alien_plan_rowwise_adagrad_state_f32" },
-        { &c->fn_plan_rwad_param, "alien_plan_rowwise_adagrad_param_f32" },
-        { &c->fn_plan_j2p, "alien_plan_jagged_to_padded_f32" }, { &c->fn_plan_p2j, "alien_plan_padded_to_jagged_f32" },
-        { &c->fn_plan_bucketize, "alien_plan_bucketize_f32_i64" },
-        { &c->fn_plan_argsort, "alien_plan_argsort_i64_rank" },
-        { &c->fn_plan_unique_cons, "alien_plan_unique_consecutive_i64" }
-    };
     memset(st->fn_plan_muon, 0, sizeof(st->fn_plan_muon));
     CUmodule mod = NULL;
-    CUresult r = c->cuModuleLoadDataEx(&mod, RT_CUDA_PLAN_OPS_PTX, 0, NULL, NULL);
-    return rt_po_bind_mod(st, mod, r, &c->plan_ops_mod, tab, 9, "plan_ops", CP_E);
+    CUresult r = st->cu.cuModuleLoadDataEx(&mod, RT_CUDA_PLAN_OPS_PTX, 0, NULL, NULL);
+    return rt_po_bind_mod(st, mod, r, &st->cu.plan_ops_mod, 0, RT_PO_NOPS, "plan_ops", CP_E);
 #endif
 }
 
@@ -90,21 +97,9 @@ static bool rt_cuda_ensure_plan_recsys_mod(RtState *st, CP_DIAG) {
     return CP_ERR("ERR_NO_CUDA", "plan_recsys: built without generated PTX overlay");
 #else
     CudaApi *c = &st->cu;
-    RtPoModSym tab[17] = {
-        { &c->fn_pr_tbe_fwd, "alien_pr_tbe_fwd" }, { &c->fn_pr_tbe_insert, "alien_pr_tbe_insert" },
-        { &c->fn_pr_tbe_assign, "alien_pr_tbe_assign" }, { &c->fn_pr_tbe_accum, "alien_pr_tbe_accum" },
-        { &c->fn_pr_tbe_adagrad, "alien_pr_tbe_adagrad" }, { &c->fn_pr_tbe_qfwd, "alien_pr_tbe_quant_fwd" },
-        { &c->fn_pr_interact_fwd, "alien_pr_interact_fwd" }, { &c->fn_pr_interact_bwd, "alien_pr_interact_bwd" },
-        { &c->fn_pr_interact_fwd_smem, "alien_pr_interact_fwd_smem" },
-        { &c->fn_pr_interact_bwd_smem, "alien_pr_interact_bwd_smem" },
-        { &c->fn_pr_gemm_epi, "alien_pr_gemm_epi" }, { &c->fn_pr_p2j, "alien_pr_p2j_bsearch" },
-        { &c->fn_pr_hstu_fwd, "alien_pr_hstu_fwd" }, { &c->fn_pr_hstu_dq, "alien_pr_hstu_dq" },
-        { &c->fn_pr_hstu_dkv, "alien_pr_hstu_dkv" }, { &c->fn_pr_topk, "alien_topk_f32_radix" },
-        { &c->fn_pr_bcopy, "alien_plan_batch_copy" }
-    };
     CUmodule mod = NULL;
     CUresult r = c->cuModuleLoadDataEx(&mod, RT_CUDA_PLAN_RECSYS_PTX, 0, NULL, NULL);
-    if (!rt_po_bind_mod(st, mod, r, &c->plan_recsys_mod, tab, 17, "plan_recsys", CP_E)) return false;
+    if (!rt_po_bind_mod(st, mod, r, &c->plan_recsys_mod, RT_PO_NOPS, RT_PO_NFN, "plan_recsys", CP_E)) return false;
     c->bcopy_probe_state = 0;
     rt_tbe_fast_bind(st, c->plan_recsys_mod, NULL);
     rt_hstu_fast_bind(st, c->plan_recsys_mod, NULL);
@@ -1422,12 +1417,6 @@ static bool rt_cuda_topk_f32(RtState *st, const RtSlot *x, int64_t B, int64_t N,
     if (!rt_cuda_ensure_plan_recsys_mod(st, CP_E)) return false;
     int fr = rt_topk_fast_run(st, x, B, N, K, 1, idx, out_h, CP_E);
     if (fr != 0) return fr > 0;
-    if (!st->cu.fn_pr_topk) {
-        CUfunction fn = NULL;
-        if (st->cu.cuModuleGetFunction(&fn, st->cu.plan_recsys_mod, "alien_topk_f32_radix") != CUDA_SUCCESS || !fn)
-            return CP_ERR("ERR_CUDA", "cuModuleGetFunction(alien_topk_f32_radix) failed");
-        st->cu.fn_pr_topk = fn;
-    }
     int slot = rt_alloc_slot_ex(st, DT_F32, B * K, false, out_h, errbuf, errsz);
     if (slot < 0) return CP_OOM();
     uint32_t n32 = (uint32_t)N, k32 = (uint32_t)K;
@@ -1470,13 +1459,6 @@ static int rt_cuda_bcopy_ready(RtState *st) {
     char ec[64], eb[256];
     if (st->poisoned) return -1;
     if (st->cu.is_capturing || !rt_cuda_ensure_plan_recsys_mod(st, ec, eb, sizeof(eb))) return st->poisoned ? -1 : 0;
-    if (!st->cu.fn_pr_bcopy) {
-        CUfunction fn = NULL;
-        if (st->cu.cuModuleGetFunction(&fn, st->cu.plan_recsys_mod, "alien_plan_batch_copy") != CUDA_SUCCESS || !fn)
-            return 0;
-        st->cu.fn_pr_bcopy = fn;
-        st->cu.bcopy_probe_state = 0;
-    }
     if (st->cu.bcopy_probe_state == 0) {
         int pr = rt_cuda_bcopy_probe(st);
         if (pr < 0) return -1;

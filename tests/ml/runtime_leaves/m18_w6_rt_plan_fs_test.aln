@@ -5,12 +5,12 @@
 ;;;   Gate 1: Fail-closed #ifndef ALIEN_ML_HAVE_W6_PLAN_LEAVES -> #error (zero #else fallback stubs)
 ;;;   Gate 2: Dual-target (x86-64 ELF64 + aarch64 Mach-O) freestanding leaves verified via Pure-Alien
 ;;;           ELF64/Mach-O64 symbol-table parsers (0 UND, 0 non-hidden, exact per-object counts
-;;;           parse=8 graph=5 valid=16 exec=37 total=66, 0 dead/helper exports, 66/66 production
+;;;           parse=8 graph=5 valid=14 exec=37 total=64, 0 dead/helper exports, 64/64 production
 ;;;           liveness in alien_ml_rt.c + compiled alien-ml-rt / libalien_ml_rt.so), SHA-256 cache hit +
 ;;;           byte-identical .o + --no-cache + symlinked alien + symlinked --archive ancestor refusal,
 ;;;           and 0 leaked w6{p,g,v,e}_* dynamic globals in libalien_ml_rt.so (Linux ELF + Darwin)
 ;;;   Gate 3: Direct C-ABI parity + R2/R3/R4 regressions (C1, M2, M3 Big-O, M6, L3 words, L4) + seeded
-;;;           hostile fuzz across ALL 66 exported leaves + live C runtime unit tests (C1 live
+;;;           hostile fuzz across ALL 64 exported leaves + live C runtime unit tests (C1 live
 ;;;           rt_plan_lt_gemm_cpu + M4 0-malloc poisoned teardown with >256 scratch pointers) + Valgrind
 ;;;   Gate 4: Standalone plain-C alien_ml_rt.c --backend cpu (-Wall -Wextra -Werror) boots READY and
 ;;;           executes compiled plans (including C1/M2 live daemon checks + NaN-rejecting exact parity)
@@ -161,7 +161,7 @@
             (fx= (cdr res) want-n))
     (cdr res)))
 
-;; Verifies all 4 leaf .o files in dir against exact per-object counts (parse:8, graph:5, valid:16, exec:37).
+;; Verifies all 4 leaf .o files in dir against exact per-object counts (parse:8, graph:5, valid:14, exec:37).
 (def- check-objs-exact! ((dir str) (specs (list (pair str i64))) (macho bool) (total i64)) -> i64 (!io !fs-ro)
   (if (null specs)
     total
@@ -277,12 +277,12 @@
        (scan-objdump-w6-refs b (fx+ gt 1) n m2)))
     (t (scan-objdump-w6-refs b (fx+ i 1) n m))))
 
-;; Gate 2 production-liveness check: asserts 66/66 exported w6* leaves are live in production
+;; Gate 2 production-liveness check: asserts 64/64 exported w6* leaves are live in production
 ;; alien_ml_rt.c AND in compiled ext/ml/build/{alien-ml-rt,libalien_ml_rt.so} when built.
 (def- check-prod-liveness! ((cc str) (dir str) (d-x64 str) (mods (list str)) (darwin bool) (w2-defs (list str))) -> bool (!io !fs !fs-ro !exec)
   (let* ((exported (collect-exported-w6-leaves! d-x64 mods nil))
-         (_ec (check! (cat "expected 66 exported w6* leaves for liveness check, got " (str (length exported)))
-                      (fx= (length exported) 66)))
+         (_ec (check! (cat "expected 64 exported w6* leaves for liveness check, got " (str (length exported)))
+                      (fx= (length exported) 64)))
          (prod-o (sh/path-join dir "alien_ml_rt_prod.o"))
          (rc (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
                                         "-I." "-Iext/ml")
@@ -411,14 +411,14 @@
                   (not (has-w6-sym? (s/split-lines (at nm-d 1))))))
         (check-elf64-so-no-w6-leaks! so)))))
 
-;; Gate 2: dual-target Pure-Alien symbol verification (exact 8+5+16+37=66), 66/66 production liveness, SHA-256 cache, M8 symlink guards, 0 .so leaks.
+;; Gate 2: dual-target Pure-Alien symbol verification (exact 8+5+14+37=64), 64/64 production liveness, SHA-256 cache, M8 symlink guards, 0 .so leaks.
 (def- gate2-dual-target-cache-visibility! ((cc str) (dir str) (w2-defs (list str))) -> str (!io !fs !fs-ro !exec)
   (let* ((ar (find-bin "build/alien-run" "alien-run"))
          (alien (find-bin "build/alien" "alien"))
          (darwin (darwin-host?))
          (mods (list "rt_plan_leaves_parse" "rt_plan_leaves_graph" "rt_plan_leaves_valid" "rt_plan_leaves_exec"))
          (specs (list (cons "rt_plan_leaves_parse" 8) (cons "rt_plan_leaves_graph" 5)
-                      (cons "rt_plan_leaves_valid" 16) (cons "rt_plan_leaves_exec" 37)))
+                      (cons "rt_plan_leaves_valid" 14) (cons "rt_plan_leaves_exec" 37)))
          (cache-dir (sh/path-join dir "cache"))
          (d-cold (sh/path-join dir "cold")) (d-warm (sh/path-join dir "warm"))
          (d-noc (sh/path-join dir "nocache")) (d-x64 (sh/path-join dir "x64elf")) (d-arm (sh/path-join dir "arm64"))
@@ -461,18 +461,18 @@
                                         "--target" "x86-64-none" "--format" "elf64" "--batch" "w6-plan" "--out-dir" d-x64) ""))
          (_cx (check! (cat "x86-64-none ELF64 w6-plan batch failed: " (at r-x64 2)) (fx= (at r-x64 0) 0)))
          (n-elf (check-objs-exact! d-x64 specs nil 0))
-         (_ne1 (check! (cat "expected exactly 66 ELF64 exported leaves, got " (str n-elf)) (fx= n-elf 66)))
+         (_ne1 (check! (cat "expected exactly 64 ELF64 exported leaves, got " (str n-elf)) (fx= n-elf 64)))
          (r-arm (sh/exec-env cenv (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                                         "--target" "aarch64-none" "--format" "macho64" "--batch" "w6-plan" "--out-dir" d-arm) ""))
          (_c4 (check! (cat "aarch64-none w6-plan batch build failed: " (at r-arm 2)) (fx= (at r-arm 0) 0)))
          (n-mac (check-objs-exact! d-arm specs t 0))
-         (_ne2 (check! (cat "expected exactly 66 Mach-O64 exported leaves, got " (str n-mac)) (fx= n-mac 66)))
+         (_ne2 (check! (cat "expected exactly 64 Mach-O64 exported leaves, got " (str n-mac)) (fx= n-mac 64)))
          (_live (check-prod-liveness! cc dir d-x64 mods darwin w2-defs))
          (_vis (check-so-visibility! cc dir w6-a darwin)))
-    (print "[PASS] Gate 2: Pure-Alien ELF64+Mach-O64 (parse=8 graph=5 valid=16 exec=37 total=66, 0 UND, 0 non-hidden, 66/66 production liveness), SHA-256 cache, M8 symlink guards, 0 .so leaks")
+    (print "[PASS] Gate 2: Pure-Alien ELF64+Mach-O64 (parse=8 graph=5 valid=14 exec=37 total=64, 0 UND, 0 non-hidden, 64/64 production liveness), SHA-256 cache, M8 symlink guards, 0 .so leaks")
     w6-a))
 
-;; C11 direct C-ABI harness part 1: prototypes for all 66 leaves + PRNG helpers.
+;; C11 direct C-ABI harness part 1: prototypes for all 64 leaves + PRNG helpers.
 (def- abi-fuzz-c-decls () -> str
   (cat "#define _POSIX_C_SOURCE 200809L\n"
        "#include <stdint.h>\n"
@@ -501,8 +501,6 @@
        "W6F(w6v_input_aliases_raw, W6R, W6I, W6R, W6I, W6W, W6I);\n"
        "W6F(w6v_adamw_hyper_ok, W6R, W6I, W6I);\n"
        "W6F(w6v_adamw_validate_raw, W6R, W6I, W6R, W6I, W6W, W6I);\n"
-       "W6F(w6v_adamw_desc_plan_raw, W6R, W6I, W6W, W6I);\n"
-       "W6F(w6v_adamw_desc_fill_raw, W6R, W6I, W6R, W6I, W6W, W6I);\n"
        "W6F(w6v_optim_rounds_step, W6R, W6I, W6W, W6I, W6W, W6I);\n"
        "W6F(w6v_paged_append_direct, W6R, W6I, W6R, W6I, W6W, W6I);\n"
        "W6F(w6v_donate_check_outputs, W6R, W6I, W6R, W6I, W6I);\n"
@@ -617,10 +615,6 @@
        "    if (ar == 1) alias_hit = 1;\n"
        "  }\n"
        "  CHK(alias_hit == 1, \"streamed >70k writes detected final alias\");\n"
-       "  uint64_t ahdr[8] = { 1, 0, 4096, (uint64_t)-1, 128, 128, 0, 16 }; uint8_t dslot[4 * 224]; memset(dslot, 0, sizeof(dslot));\n"
-       "  CHK(w6v_adamw_desc_fill_raw(dslot, sizeof(dslot), ahdr, sizeof(ahdr), txt, sizeof(txt)) == 0, \"adamw_desc_fill nblk=-1\");\n"
-       "  ahdr[3] = 0x2000000000000000ULL;\n"
-       "  CHK(w6v_adamw_desc_fill_raw(dslot, sizeof(dslot), ahdr, sizeof(ahdr), txt, sizeof(txt)) == 0, \"adamw_desc_fill nblk wrap\");\n"
        "  uint8_t scw[1024]; memset(scw, 0, sizeof(scw)); *(int64_t *)scw = 1; *(int64_t *)(scw + 8) = 0x2000000000000001LL;\n"
        "  uint8_t sdesc[32]; memset(sdesc, 0, sizeof(sdesc));\n"
        "  CHK(w6g_cgp_scalar_clash(txt, 16, sdesc, sizeof(sdesc), scw, sizeof(scw)) == 0, \"scalar_clash ns wrap\");\n"
@@ -675,25 +669,6 @@
        "  *(uint32_t *)(sc + 468) = 8u;\n"
        "  CHK(w6v_lt_gemm_cpu_check(sc, sizeof(sc), lio, sizeof(lio)) == 1, \"M4: same-dtype dbias numel N+1 ok\");\n"
        "  *(uint32_t *)(sc + 468) = 0u; *(uint64_t *)(sc + 472) = 2u;\n"
-       "  /* M6: w6v_adamw_desc_fill_raw rejects contradictory metadata BEFORE writing a single byte */\n"
-       "  uint8_t dslot[4 * 224]; memset(dslot, 0, sizeof(dslot)); *(uint64_t *)(dslot + 24) = 100u;\n"
-       "  uint8_t dout[512]; memset(dout, 0xA5, sizeof(dout));\n"
-       "  uint64_t bad_h1[8] = { 1, 0, 4096, 1, 0, 64, 0, 8 }; /* dbytes=64, boff=0 vs authoritative boff=192, dbytes=200 */\n"
-       "  CHK(w6v_adamw_desc_fill_raw(dslot, sizeof(dslot), bad_h1, sizeof(bad_h1), dout, sizeof(dout)) == 0, \"M6: reject dbytes=64 boff=0\");\n"
-       "  for (size_t i = 0; i < sizeof(dout); ++i) CHK(dout[i] == 0xA5, \"M6: zero bytes modified on bad_h1\");\n"
-       "  uint64_t bad_h2[8] = { 1, 0, 4096, 1, 0, 200, 0, 25 }; /* boff=0 */\n"
-       "  CHK(w6v_adamw_desc_fill_raw(dslot, sizeof(dslot), bad_h2, sizeof(bad_h2), dout, sizeof(dout)) == 0, \"M6: reject bad boff\");\n"
-       "  for (size_t i = 0; i < sizeof(dout); ++i) CHK(dout[i] == 0xA5, \"M6: zero bytes modified on bad_h2\");\n"
-       "  uint64_t bad_h3[8] = { 1, 0, 4096, 1, 192, 200, 1, 25 }; /* dummy=1 with non-empty tensor */\n"
-       "  CHK(w6v_adamw_desc_fill_raw(dslot, sizeof(dslot), bad_h3, sizeof(bad_h3), dout, sizeof(dout)) == 0, \"M6: reject dummy=1 with nm=100\");\n"
-       "  uint64_t bad_h4[8] = { 1, 0, 4096, 2, 192, 208, 0, 26 }; /* nblk=2 vs actual 1 */\n"
-       "  CHK(w6v_adamw_desc_fill_raw(dslot, sizeof(dslot), bad_h4, sizeof(bad_h4), dout, sizeof(dout)) == 0, \"M6: reject nblk mismatch\");\n"
-       "  for (size_t i = 0; i < sizeof(dout); ++i) CHK(dout[i] == 0xA5, \"M6: zero bytes modified on bad_h4\");\n"
-       "  uint64_t bad_h5[8] = { 1, 0, 4096, 1, 192, 200, 0, 1 }; /* R4 L3: contradictory words=1 vs exp_words=25 */\n"
-       "  CHK(w6v_adamw_desc_fill_raw(dslot, sizeof(dslot), bad_h5, sizeof(bad_h5), dout, sizeof(dout)) == 0, \"R4 L3: reject contradictory words=1 vs 25\");\n"
-       "  for (size_t i = 0; i < sizeof(dout); ++i) CHK(dout[i] == 0xA5, \"R4 L3: zero bytes modified on bad_h5\");\n"
-       "  uint64_t ok_h[8] = { 1, 0, 4096, 1, 192, 200, 0, 25 };\n"
-       "  CHK(w6v_adamw_desc_fill_raw(dslot, sizeof(dslot), ok_h, sizeof(ok_h), dout, sizeof(dout)) == 1, \"M6: valid descriptor succeeds\");\n"
        "  /* L4: AdamW 3-pass validation parity: mismatched-size g + i32 m -> -3 (ERR_INVALID_ARG) */\n"
        "  uint8_t st_sl[224]; memset(st_sl, 0, sizeof(st_sl));\n"
        "  st_sl[0] = 1; *(uint64_t *)(st_sl + 24) = 64u; *(uint64_t *)(st_sl + 32) = 256u; *(uint64_t *)(st_sl + 96) = 0x100000u;\n"
@@ -769,7 +744,7 @@
        "  return 0;\n"
        "}\n\n"))
 
-;; C11 direct C-ABI seeded hostile fuzz pass across ALL 66 exported W6-Plan leaves (part 4).
+;; C11 direct C-ABI seeded hostile fuzz pass across ALL 64 exported W6-Plan leaves (part 4).
 (def- abi-fuzz-c-p2 () -> str
   (cat "static int test_seeded_hostile_fuzz_all66(uint8_t *slots, uint8_t *pl) {\n"
        "  uint8_t *b1 = (uint8_t *)calloc(1, 200000);\n"
@@ -799,8 +774,6 @@
        "    (void)w6v_input_aliases_raw(b1, l1, b2, l2, b3, l3);\n"
        "    (void)w6v_adamw_hyper_ok(b1, l1, s1);\n"
        "    (void)w6v_adamw_validate_raw(b1, l1, b2, l2, b3, l3);\n"
-       "    (void)w6v_adamw_desc_plan_raw(b1, l1, b2, l2);\n"
-       "    (void)w6v_adamw_desc_fill_raw(b1, l1, b2, l2, b3, l3);\n"
        "    (void)w6v_optim_rounds_step(b1, l1, b2, l2, b3, l3);\n"
        "    (void)w6v_paged_append_direct(b1, l1, slots, sl_l, b3, l3);\n"
        "    (void)w6v_donate_check_outputs(b1, l1, b2, l2, s1);\n"
@@ -1109,7 +1082,7 @@
              (_v2 (check! (cat "Valgrind w6_rt_unit failed: " (at rv2 2))
                           (and (fx= (at rv2 0) 0) (s/contains (at rv2 1) "W6_RT_UNIT_OK")))))
         (print "[PASS] Gate 3b: Valgrind Memcheck w6_abi_fuzz + w6_rt_unit (0 errors, 0 leaks)")))
-    (print "[PASS] Gate 3: direct C-ABI + R2/R3/R4 (C1/M2/M3/M4/M6/L3/L4) + seeded fuzz all 66 leaves (0 SIGILL/UB)")
+    (print "[PASS] Gate 3: direct C-ABI + R2/R3/R4 (C1/M2/M3/M4/M6/L3/L4) + seeded fuzz all 64 leaves (0 SIGILL/UB)")
     ubin))
 
 ;; NaN-rejecting comparator: true iff every element satisfies |a[i] - b[i]| <= tol (NaN fails !(err <= tol)).
