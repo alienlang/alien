@@ -698,6 +698,24 @@
       (verify-repo-against-git git-bin (sh/path-join sup "sub") "submodule" t)
       (verify-repo-against-git git-bin lnk "submodule via symlink" t))))
 
+;; Return the message of an Err, or "OK".
+(def- (err-text a) ((r (res/Result a str))) -> str
+  (match r ((res/Ok _) "OK") ((res/Err m) m)))
+
+;; A split index keeps its entries in a shared file, so reading .git/index alone must fail instead of listing no files.
+(def- test-split-index ((git-bin str) (td str)) -> bool (!io !fs !exec !try)
+  (let* ((r (sh/path-join td "repo_split"))
+         (_mk (sh/mkdir-p r))
+         (_i (git-cmd git-bin r (list "init" "-q" "-b" "main") "1700009000" ""))
+         ;; An entry without file times never counts as just modified, so git moves it to the shared file every time.
+         (oid (chomp (git-cmd git-bin r (list "hash-object" "-w" "--stdin") "1700009000" "x\n")))
+         (_a (git-cmd git-bin r (list "update-index" "--add" "--cacheinfo" (cat "100644," oid ",a.txt")) "1700009000" ""))
+         (_s (git-cmd git-bin r (list "update-index" "--split-index") "1700009000" ""))
+         (n (len (git-cmd git-bin r (list "ls-files" "--stage") "1700009000" ""))))
+    (and (check (fx> n 0) "split index fixture lists a file")
+         (check (equal (err-text (gfs/git-fs-read-index (open-or-die r))) "git: unsupported index extension link")
+                "split index returns Err"))))
+
 ;; Run all live oracle phases inside temp workspace td: loose, aggressive OFS_DELTA, REF_DELTA, multi-pack,
 ;; index v3, worktree, bare repo, merge-base, ancestor, tree diff, and hardening regressions.
 (def- run-oracle-in ((git-bin str) (td str)) -> bool (!io !fs !exec !try)
@@ -776,8 +794,9 @@
          (_p10 (test-pseudo-refs git-bin td))
          (_p11 (test-per-worktree-refs git-bin td))
          (_p12 (test-branch-named-like-git-file git-bin td))
-         (_p13 (test-symlinked-submodule git-bin td)))
-    (and _p1 _chk-meta _p2 _p3 _p4 _chk-v3 _p5 _p6 _p7 _p8 _p9 _p10 _p11 _p12 _p13)))
+         (_p13 (test-symlinked-submodule git-bin td))
+         (_p14 (test-split-index git-bin td)))
+    (and _p1 _chk-meta _p2 _p3 _p4 _chk-v3 _p5 _p6 _p7 _p8 _p9 _p10 _p11 _p12 _p13 _p14)))
 
 ;; Entry point locating system `git` (emitting [SKIP] if absent) and running all differential oracle phases.
 (def main () -> str (!io !fs !exec !try)
