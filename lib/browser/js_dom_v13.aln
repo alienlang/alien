@@ -187,24 +187,6 @@
       (if (or (fx= (len s) 0) (fx> (len s) 1024))
         nil
         (match-sel-list-go s 0 (len s) tag id attrs 32))))
-  ;; True when `sel` contains a CSS combinator (`>`, `+`, `~`, or internal whitespace outside brackets/quotes).
-  (def- sel-has-combinator? ((s str) (i i64) (n i64) (brk i64) (q i64)) -> bool
-    (if (fx>= i n)
-      nil
-      (let ((b (lim/lim-b-at s i)))
-        (cond
-          ((fx> q 0) (sel-has-combinator? s (fx+ i 1) n brk (if (fx= b q) 0 q)))
-          ((or (fx= b 34) (fx= b 39)) (sel-has-combinator? s (fx+ i 1) n brk b))
-          ((fx= b 91) (sel-has-combinator? s (fx+ i 1) n (fx+ brk 1) 0))
-          ((fx= b 93) (sel-has-combinator? s (fx+ i 1) n (if (fx> brk 0) (fx- brk 1) 0) 0))
-          ((fx> brk 0) (sel-has-combinator? s (fx+ i 1) n brk 0))
-          ((or (fx= b 62) (fx= b 43) (fx= b 126)) t)
-          ((and (bi/jws? b)
-                (let ((prev (if (fx> i 0) (lim/lim-b-at s (fx- i 1)) 44))
-                      (next (let ((j (bi/skip-jws s (fx+ i 1) n))) (if (fx< j n) (lim/lim-b-at s j) 44))))
-                  (and (not (fx= prev 44)) (not (fx= next 44)))))
-           t)
-          (t (sel-has-combinator? s (fx+ i 1) n brk 0))))))
   ;; Truncate an ID list to at most `limit` items while preserving order.
   (def- cap-ids-go ((xs (list str)) (rem i64) (acc (list str))) -> (list str)
     (if (or (null xs) (fx<= rem 0))
@@ -213,21 +195,6 @@
   ;; Cap a matched node-ID list to `limit` items.
   (def v13-cap-ids ((ids (list str)) (limit i64)) -> (list str)
     (cap-ids-go ids limit nil))
-  ;; Walk DOM keys and collect matching IDs up to `rem` hits.
-  (def- qsa-walk-go ((dom (map str d11/JsDomNode)) (ks (list str)) (sel str) (rem i64) (acc (list str))) -> (list str)
-    (if (or (null ks) (fx<= rem 0))
-      (reverse acc)
-      (let* ((k (car ks)) (nd (get dom k)))
-        (if (v13-dom-node-matches? sel (d11/jsdomnode-tag nd) (d11/jsdomnode-id nd) (d11/jsdomnode-attrs nd))
-          (qsa-walk-go dom (cdr ks) sel (fx- rem 1) (cons k acc))
-          (qsa-walk-go dom (cdr ks) sel rem acc)))))
-  ;; Query `dom` for all nodes matching `sel`, strictly capped at 256 matches.
-  (def- v13-query-selector-all ((dom (map str d11/JsDomNode)) (sel str)) -> (list str)
-    (let ((s (bi/fg-trim sel)))
-      (cond
-        ((or (fx= (len s) 0) (fx> (len s) 1024)) nil)
-        ((sel-has-combinator? s 0 (len s) 0 0) (v13-cap-ids (d11/query-dom dom s t) (V13-MAX-QUERY-MATCHES)))
-        (t (qsa-walk-go dom (map-keys dom) s (V13-MAX-QUERY-MATCHES) nil)))))
   ;; --- 4. Bounded `JSON.parse` / `JSON.stringify` (<= 65536 B, depth <= 16, cycle-safe) ---
   ;; O(N) JSON nesting-depth pre-check ignoring brackets/braces inside quoted strings.
   (def- json-depth-go ((s str) (i i64) (n i64) (d i64) (max-d i64) (in-str bool)) -> bool
@@ -316,19 +283,6 @@
     (match (v13-json-parse-bounded s)
       ((res/Err e) (res/Err e))
       ((res/Ok raw) (res/Ok (dec-val-go raw 0 mk-null mk-bool mk-num mk-str mk-arr mk-obj)))))
-  ;; Extract string-valued entries from a raw JSON object map (capped at 512 entries).
-  (def- (smap-go Raw) ((m (map str Raw)) (ks (list str)) (rem i64) (acc (map str str))) -> (map str str)
-    (if (or (null ks) (fx<= rem 0))
-      acc
-      (let* ((k (car ks)) (v (get m k)))
-        (smap-go m (cdr ks) (fx- rem 1) (if (stringp v) (put acc k (raw-cast v)) acc)))))
-  ;; Parse a flat JSON object `{"k":"v",...}` into `(map str str)` under V13 bounds (empty map on non-object/empty).
-  (def- v13-json-parse-smap ((s str)) -> (map str str)
-    (if (fx= (len s) 0)
-      (map)
-      (match (v13-json-parse-bounded s)
-        ((res/Err _) (map))
-        ((res/Ok raw) (if (mapp raw) (smap-go (raw-cast raw) (map-keys (raw-cast raw)) 512 (map)) (map))))))
   ;; --- 5. Deterministic Fuel-Capped Timers, Microtasks & Fetch Queue ---
   ;; One queued deterministic timer entry.
   (struct JsTimerEntry
@@ -393,12 +347,6 @@
         (res/Ok (make-jsasyncstate (jsasyncstate-timers st) (jsasyncstate-next-tid st) (append ms (list code))
                                    (jsasyncstate-fetches st) (jsasyncstate-fetch-resps st)
                                    (jsasyncstate-csp-connect st) (jsasyncstate-ticks-used st))))))
-  ;; Pop all queued microtasks in FIFO order and clear the microtask queue.
-  (def- v13-async-pop-microtasks ((st JsAsyncState)) -> (pair (list str) JsAsyncState)
-    (cons (jsasyncstate-microtasks st)
-          (make-jsasyncstate (jsasyncstate-timers st) (jsasyncstate-next-tid st) nil
-                             (jsasyncstate-fetches st) (jsasyncstate-fetch-resps st)
-                             (jsasyncstate-csp-connect st) (jsasyncstate-ticks-used st))))
   ;; True when timer `a` fires before `b` (ascending `delay-ms`, then ascending `id` for FIFO on ties).
   (def- timer-lt? ((a JsTimerEntry) (b JsTimerEntry)) -> bool
     (let ((da (jstimerentry-delay-ms a)) (db (jstimerentry-delay-ms b)))
@@ -535,13 +483,6 @@
                  ((res/Err _) (cons t url-s))))
              (cons nil plan))))
         (t (cons t url-s)))))
-  ;; Filter elements of vector `xs` keeping those where `(keep? elem)` is true.
-  (def- (filter-vec-go Val) ((xs (vec Val)) (i i64) (n i64) (keep? (fn (Val) bool)) (acc (list Val))) -> (vec Val)
-    (if (fx>= i n) (apply vec (reverse acc))
-      (let ((x (at xs i)))
-        (filter-vec-go xs (fx+ i 1) n keep? (if (funcall keep? x) (cons x acc) acc)))))
-  (def- (v13-filter-vec Val) ((xs (vec Val)) (keep? (fn (Val) bool))) -> (vec Val)
-    (filter-vec-go xs 0 (len xs) keep? nil))
   ;; Return a new vector with element `nv` set at index `i` (or appended when `i == len(xs)`).
   (def (v13-vec-set-or-push Val) ((xs (vec Val)) (i i64) (nv Val)) -> (vec Val)
     (let ((n (len xs)))
