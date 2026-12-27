@@ -10,7 +10,7 @@
 ;;;      same-bucket `git mv` by OID, or cumulative <=60 LOC & <=4096 B .c/.h C-ABI stubs in strictly shrinking
 ;;;      tests/ buckets), zero gitlinks (160000), zero symlinks under code trees, zero non-alien-run 100644/100755
 ;;;      shebang scripts, zero newly tracked /node_modules/ or /build/ paths in frozen trees, and zero binary
-;;;      diffs (`-\t-`) on .aln, .md, .lean, or frozen non-.aln paths
+;;;      diffs (`-\t-`) on .aln, .md, .lean, or frozen non-.aln paths. Every .md blob must also be printable UTF-8 text
 ;;;   3. Zero OSS leaks: generic internal/corp domains and standalone local home and data paths
 ;;;      on EVERY added line of the net diff and every
 ;;;      introduced commit (`--text`, immune to .gitattributes), plus the hashed corporate addresses and
@@ -52,6 +52,7 @@
 (import perf_guard_verdict :as pgv)
 (import devtools.ci_coverage :as cicov)
 (import pre_push.coauthor :as coa)
+(import pre_push.docs_layout :as dl)
 (import oss_hygiene.ip :as ohi)
 ;; Lowercases ASCII uppercase bytes 'A'..'Z' in s in O(N) using !strbuf.
 (def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str (if (fx>= i n) (strbuf-to-str sb) (let ((b (at s i))) (ascii-lower-loop s (fx+ i 1) n
@@ -182,6 +183,8 @@
 (def- release-path-p ((p str)) -> bool (pgt/release-path-p p))
 ;; Canonical template Git hooks (delegated to unified `perf_guard_tradeoff` policy).
 (def- template-hook-p ((p str)) -> bool (pgt/template-hook-p p))
+;; True for Markdown paths. Their bytes are judged directly, because attributes and file size can hide binary data from Git.
+(def- md-path-p ((p str)) -> bool (s/ends-with (ascii-lower p) ".md"))
 ;; True when path p is a tracked text source/doc/proof file that must never carry a binary diff (`-\t-`).
 (def- text-source-p ((p str)) -> bool (or (release-path-p p) (template-hook-p p) (ends-with-any-p (ascii-lower p) (list ".aln" ".als" ".md" ".lean"))))
 ;; True when lowercased path lo has a compiled/VM rival benchmark language extension (excludes .py/.sh/.cu/.cuh).
@@ -776,7 +779,7 @@
 (def- valid-utf8-text-p ((s str)) -> bool (valid-utf8-text-loop s 0 (len s)))
 ;; True when any path in paths ends with ".md" (case-insensitive) or is an exempt bench data/doc artifact (so JSON-only refreshes like bench/browser/results.json still trigger trusted `sync-doc-links --check`!).
 (def- any-doc-sync-trigger-p ((paths (list str))) -> bool (cond ((null paths) nil)
-    ((or (s/ends-with (ascii-lower (car paths)) ".md") (bench-data-doc-p (car paths))) t) (t (any-doc-sync-trigger-p (cdr paths)))))
+    ((or (md-path-p (car paths)) (bench-data-doc-p (car paths))) t) (t (any-doc-sync-trigger-p (cdr paths)))))
 ;; True when path p can affect any Lean extraction-drift check or manifest audit.
 (def- lean-extract-trigger-p ((p0 str)) -> bool (let* ((p (if (s/ends-with p0 ".als") (cat (sub p0 0 (fx- (len p0) 4)) ".aln") p0)) (lo (ascii-lower p)))
     (or (s/ends-with lo ".lean") (and (s/contains lo "check") (s/ends-with lo "extraction.aln"))
@@ -845,7 +848,7 @@
            (ak (if is-padd (pgt/move-bag-key p p-tier new-m new-sha) ""))
            (db1 (if is-pdel (put del-bag dk (fx+ (if (has del-bag dk) (get del-bag dk) 0) 1)) del-bag))
            (ab1 (if is-padd (put add-bag ak (fx+ (if (has add-bag ak) (get add-bag ak) 0) 1)) add-bag))
-           (bp1 (if (or (and is-bd (equal new-m "100644")) (and (or (release-path-p p) (template-hook-p p)) (reg-mode-p new-m)))
+           (bp1 (if (or (and is-bd (equal new-m "100644")) (and (or (release-path-p p) (template-hook-p p) (md-path-p p)) (reg-mode-p new-m)))
                   (cons (cons p new-sha) bpairs) bpairs))
            (gls1 (if (equal new-m "160000") (cons p gls) gls))
            (syms1 (if (and (equal new-m "120000") (symlink-forbidden-p p)) (cons p syms) syms)))
@@ -904,7 +907,7 @@
            (is-reg (reg-mode-p mode))
            (need (and is-reg (has shas p)
                       (or (fx> (file-loc-cap p layout) 0) (and (ends-with-any-p (ascii-lower p) (list ".aln" ".als")) (not (generated-aln-p p layout)))
-                          (bench-data-doc-p p) (release-path-p p) (template-hook-p p) (equal p "README.md") (shebang-watch-path-p p) (tests-cabi-ext-p p)))))
+                          (bench-data-doc-p p) (release-path-p p) (template-hook-p p) (md-path-p p) (shebang-watch-path-p p) (tests-cabi-ext-p p)))))
       (collect-needed-blob-pairs (cdr paths) modes shas layout (if need (cons (cons p (get shas p)) acc) acc)))))
 ;; Reads ALL needed blobs in ONE SHA-verified `git cat-file --batch` call (safe for ALL Git-valid filenames!).
 (def- read-git-blobs-batch ((pairs (list any))) -> any (!io !fs-ro !exec !try) (if (null pairs) (map)
@@ -916,50 +919,6 @@
         (ends-with-any-p lo (list ".aln" ".als" ".lean" ".md"))
         (frozen-convertible-non-aln-p p) (bench-data-doc-p p))))
 ;; Checks committed/staged live paths using preloaded `modes` and `blobs` maps (fails closed on missing mode!): binary blobs, symlinks on tracked source/doc/perf_guard paths (incl. budgets.json!), LOC caps, & README layout.
-(def- kebab-stem-ok-loop ((s str) (i i64) (n i64) (prev-dash bool)) -> bool
-  (if (fx>= i n) (not prev-dash)
-    (let ((c (at s i)))
-      (cond ((or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57))) (kebab-stem-ok-loop s (fx+ i 1) n nil))
-        ((and (fx= c 45) (fx> i 0) (not prev-dash)) (kebab-stem-ok-loop s (fx+ i 1) n t))
-        (t nil)))))
-(def- kebab-md-name-p ((bn str)) -> bool
-  (and (s/ends-with bn ".md") (fx> (len bn) 3) (kebab-stem-ok-loop bn 0 (fx- (len bn) 3) nil)))
-(def- has-version-seg-loop ((s str) (i i64) (n i64)) -> bool
-  (cond ((fx> (fx+ i 3) n) nil)
-    ((and (fx= (at s i) 45) (fx= (at s (fx+ i 1)) 118) (let ((d (at s (fx+ i 2)))) (and (fx>= d 48) (fx<= d 57)))) t)
-    (t (has-version-seg-loop s (fx+ i 1) n))))
-(def- design-domain-ok-p ((d str)) -> bool
-  (equal-any-p d (list "audio" "compiler" "crypto" "db" "games" "media" "ml" "os" "touch" "web")))
-(def- doc-root-violation-msg ((p str)) -> str
-  (let ((lo (ascii-lower p)))
-    (if (or (not (s/starts-with lo "docs/")) (not (s/ends-with lo ".md"))) ""
-      (let ((rest (sub p 5 (len p))))
-        (cond ((or (equal p "docs/README.md") (equal p "docs/CHANGELOG.md") (equal p "docs/designs/README.md") (equal p "docs/reports/README.md")
-                   (equal p "docs/agents/README.md") (equal p "docs/rendered/README.md")
-                   (s/starts-with p "docs/rendered/") (s/starts-with p "docs/changelog/") (s/starts-with p "docs/agents/") (s/starts-with p "docs/agent-roles/")) "")
-          ((s/starts-with p "docs/designs/")
-           (let* ((subp (sub p 13 (len p))) (sl (bytes-find-byte-in subp 0 (len subp) 47)))
-             (if (fx<= sl 0) (cat "design doc must live under docs/designs/<domain>/<kebab>.md: " p)
-               (let ((dom (sub subp 0 sl)) (bn (sub subp (fx+ sl 1) (len subp))))
-                 (cond ((s/contains bn "/") (cat "nested subfolder under docs/designs/<domain>/ forbidden: " p))
-                   ((not (design-domain-ok-p dom)) (cat "unknown docs/designs/ domain '" dom "' in: " p))
-                   ((not (kebab-md-name-p bn)) (cat "non-kebab-case design doc filename (use lowercase kebab-case .md): " p))
-                   (t ""))))))
-          ((s/starts-with p "docs/reports/")
-           (let ((bn (sub p 13 (len p))))
-             (cond ((s/contains bn "/") (cat "nested subfolder under docs/reports/ forbidden: " p))
-               ((not (kebab-md-name-p bn)) (cat "non-kebab-case report filename (use lowercase kebab-case .md): " p))
-               (t ""))))
-          ((s/contains rest "/") (cat "unrecognized docs/ subfolder (use docs/designs/<domain>/ for design specs, docs/reports/ for reports, or docs/<kebab>.md for canonical guides): " p))
-          ((not (kebab-md-name-p rest))
-           (cat "top-level docs/*.md must use lowercase kebab-case .md (except README.md/CHANGELOG.md): " p))
-          ((or (s/starts-with rest "wave") (s/starts-with rest "phase")
-               (s/ends-with rest "-design.md") (s/ends-with rest "-addendum.md") (s/ends-with rest "-plan.md")
-               (s/ends-with rest "-audit.md") (s/ends-with rest "-audit-scope.md") (s/ends-with rest "-spec.md")
-               (s/contains rest "-wave") (s/contains rest "-phase")
-               (has-version-seg-loop rest 0 (len rest)))
-           (cat "point-in-time/versioned design doc forbidden at docs/ root (place under docs/designs/<domain>/): " p))
-          (t ""))))))
 (def- check-blob-paths-loop ((head-sha str) (paths (list str)) (modes any) (blobs any) (layout sym) (errs (list str))) -> (list str)
   (if (null paths) errs (let* ((p (car paths))
            (e0 (if (forbidden-build-artifact-p p)
@@ -975,10 +934,10 @@
                        e2)) (cons (cat "cannot read git blob " head-sha ":" p " for LOC check") e2)) e2))
            (e4 (if (and (equal p "README.md") has-m (not is-sym) (not is-gl)) (if (has blobs p) (check-readme-tables (s/split-lines (get blobs p)) e3)
                    (cons (cat "cannot read git blob " head-sha ":README.md for table check") e3)) e3))
-           (dmsg (doc-root-violation-msg p))
+           (dmsg (dl/layout-err p))
            (e4b (if (fx> (len dmsg) 0) (cons dmsg e4) e4))
-           (e5 (if (and (or (bench-data-doc-p p) (release-path-p p) (template-hook-p p)) has-m (not is-sym) (not is-gl)) (if (has blobs p) (if (not (valid-utf8-text-p (get blobs p)))
-                     (cons (cat "binary/non-UTF-8/control byte forbidden in distribution or benchmark text: " p) e4b) e4b)
+           (e5 (if (and (or (bench-data-doc-p p) (release-path-p p) (template-hook-p p) (md-path-p p)) has-m (not is-sym) (not is-gl)) (if (has blobs p) (if (not (valid-utf8-text-p (get blobs p)))
+                     (cons (cat "binary/non-UTF-8/control byte forbidden in distribution, benchmark or Markdown text: " p) e4b) e4b)
                    (cons (cat "cannot read git blob " head-sha ":" p " for text/UTF-8 check") e4b)) e4b)))
       (check-blob-paths-loop head-sha (cdr paths) modes blobs layout e5))))
 ;; Verifies `bench/perf_guard/budgets.json` exists as a regular Git blob (`100644`/`100755`, NOT symlink `120000`) at commit `rev-sha` (or staged index when `rev-sha == ""`). Returns t iff verified regular blob.
@@ -1055,10 +1014,10 @@
                    (e1 (if (and is-bin (or (text-source-p path) (bench-data-doc-p path) (frozen-convertible-non-aln-p path)))
                          (cons (cat "binary-classified diff in outgoing commit " sha " on text/data path: " path) errs)
                          errs))) (check-commit-binary-z sha (cdr recs) e1))))))))
-;; Verifies EVERY distribution or exempt bench data/doc blob in `pairs` (`(path . sha)`) from preloaded `blobs` map is strictly valid printable UTF-8 text (zero NULs, zero control/DEL bytes, zero invalid UTF-8 across the entire blob), failing closed.
+;; Verifies EVERY distribution, Markdown or exempt bench data/doc blob in `pairs` (`(path . sha)`) from preloaded `blobs` map is strictly valid printable UTF-8 text (zero NULs, zero control/DEL bytes, zero invalid UTF-8 across the entire blob), failing closed.
 (def- check-blobs-nul-loop ((ctx str) (pairs (list any)) (blobs any) (errs (list str))) -> (list str) (if (null pairs)
     errs (let* ((p (car (car pairs))) (e1 (if (has blobs p) (if (not (valid-utf8-text-p (get blobs p)))
-                   (cons (cat "binary/non-UTF-8/control byte in " ctx " on distribution or benchmark text: " p) errs)
+                   (cons (cat "binary/non-UTF-8/control byte in " ctx " on distribution, benchmark or Markdown text: " p) errs)
                    errs) (cons (cat "cannot read git blob in " ctx " for text/UTF-8 check: " p) errs)))) (check-blobs-nul-loop ctx (cdr pairs) blobs e1))))
 ;; Reverses every value list inside a trailer map `(map str (list str))` in O(total trailers).
 (def- rev-tmap-vals ((acc (map str (list str)))) -> (map str (list str))
@@ -2961,9 +2920,20 @@
                      "O(1)/line hunk scanner (C-quoted/TAB headers) & SHA-verified cat-file --batch parser (newline-safe) pass" f5))
          (ns (parse-name-status-z (list "A" "a\tb.o" "D" "docs/old.md" "M" "src/x.aln") nil nil nil nil))
          (f8 (st-chk-review-policy ns rs f6))
-         (f8b (st-chk (and (equal (doc-root-violation-msg "docs/README.md") "") (equal (doc-root-violation-msg "docs/CHANGELOG.md") "") (equal (doc-root-violation-msg "docs/designs/README.md") "") (equal (doc-root-violation-msg "docs/web.md") "") (equal (doc-root-violation-msg "docs/agent-roles/perf.md") "") (fx> (len (doc-root-violation-msg "docs/agent-roles-x/perf.md")) 0) (equal (doc-root-violation-msg "docs/designs/web/alien-web-wave8-design.md") "") (equal (doc-root-violation-msg "docs/reports/README.md") "") (equal (doc-root-violation-msg "docs/reports/audit-2026-12-23.md") "") (fx> (len (doc-root-violation-msg "docs/reports/BAD.md")) 0) (fx> (len (doc-root-violation-msg "docs/reports/sub/a.md")) 0) (fx> (len (doc-root-violation-msg "docs/reports/.md")) 0) (fx> (len (doc-root-violation-msg "docs/REPORTS/a.md")) 0) (fx> (len (doc-root-violation-msg "docs/reports/a.MD")) 0) (fx> (len (doc-root-violation-msg "docs/FOO-DESIGN.md")) 0) (fx> (len (doc-root-violation-msg "docs/foo.MD")) 0) (fx> (len (doc-root-violation-msg "docs/my_guide.md")) 0) (fx> (len (doc-root-violation-msg "docs/wave-t22.md")) 0) (fx> (len (doc-root-violation-msg "docs/phase2.md")) 0) (fx> (len (doc-root-violation-msg "docs/os-v2.md")) 0) (fx> (len (doc-root-violation-msg "docs/os-v5-spec.md")) 0) (fx> (len (doc-root-violation-msg "docs/designs/os/FOO.md")) 0) (fx> (len (doc-root-violation-msg "docs/designs/bogus/foo.md")) 0) (fx> (len (doc-root-violation-msg "docs/plans/wave-x-design.md")) 0) (md-table-line-p "note \\` <table><tr><td>x</td></tr></table> `" nil) (md-table-line-p "<div>` <table><tr><td>x</td></tr></table> `</div>" nil) (md-table-line-p "<table><tr><td>x</td></tr></table>" nil) (md-table-line-p "<table border=1>" nil) (md-table-line-p "note ` <table><tr><td>x</td></tr></table>" nil) (md-table-line-p "``a`b`` <table border=1>" nil) (md-table-line-p "see `x` then ` <table>" nil) (md-table-line-p "`<table><tr><td>x</td></tr></table>`" nil) (md-table-line-p "a <span title=x> <table><tr><td>x</td></tr></table> `" nil) (not (md-table-line-p "path `<table_dir>` and `<table_name>`" nil))) "doc-root/designs kebab guardrail & fail-closed HTML table tag check pass" f8))
-         (f9 (st-chk-legacy-archive (st-chk-tradeoff (st-chk-ci-coverage-staged (st-chk-pre-push-helpers (st-chk-ci-coverage (st-chk (pgv/cov-run-self-test (resolve-commit-sha "HEAD")) "perf_guard benchmark coverage hook policy & trusted-snapshot checks pass" f8b)))))))) (print (if (fx= f9 0) "check_pre_push self-test: ALL PASSED" (cat "check_pre_push self-test: " (str f9) " FAILED"))) f9))
-;; Self-test verifying a minimal gate archive (lib, check_pre_push.aln, its perf_guard_*, coauthor and oss_hygiene modules) runs `--self-test` without `tools/scripts/perf_guard/`.
+         (f8b (st-chk (and (md-table-line-p "note \\` <table><tr><td>x</td></tr></table> `" nil)
+                           (md-table-line-p "<div>` <table><tr><td>x</td></tr></table> `</div>" nil)
+                           (md-table-line-p "<table><tr><td>x</td></tr></table>" nil)
+                           (md-table-line-p "<table border=1>" nil)
+                           (md-table-line-p "note ` <table><tr><td>x</td></tr></table>" nil)
+                           (md-table-line-p "``a`b`` <table border=1>" nil)
+                           (md-table-line-p "see `x` then ` <table>" nil)
+                           (md-table-line-p "`<table><tr><td>x</td></tr></table>`" nil)
+                           (md-table-line-p "a <span title=x> <table><tr><td>x</td></tr></table> `" nil)
+                           (not (md-table-line-p "path `<table_dir>` and `<table_name>`" nil)))
+                     "HTML table tag check fails closed on unclosed, escaped and code-span lookalikes" f8))
+         (f8c (st-chk (dl/run-self-test) "docs/ layout: folders, kebab-case names and point-in-time names" f8b))
+         (f9 (st-chk-legacy-archive (st-chk-tradeoff (st-chk-ci-coverage-staged (st-chk-pre-push-helpers (st-chk-ci-coverage (st-chk (pgv/cov-run-self-test (resolve-commit-sha "HEAD")) "perf_guard benchmark coverage hook policy & trusted-snapshot checks pass" f8c)))))))) (print (if (fx= f9 0) "check_pre_push self-test: ALL PASSED" (cat "check_pre_push self-test: " (str f9) " FAILED"))) f9))
+;; Self-test verifying a minimal gate archive (lib, check_pre_push.aln, its perf_guard_*, coauthor, docs_layout and oss_hygiene modules) runs `--self-test` without `tools/scripts/perf_guard/`.
 (def- st-chk-legacy-archive ((fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
   (let ((f0 (st-chk (pgv/catalog-scan-self-test) "differential 5-bucket catalog scanner enrolls new compile stems for size.* & compile.*, keeps .gz9 host-only, & rejects comment-only edits" fails)))
   (if (equal (sh/getenv-or "ALIEN_PRE_PUSH_NO_ARCHIVE_TEST" "") "1") f0
@@ -2972,11 +2942,11 @@
                           ((fx> (len (sh/getenv-or "ALIEN_TRUSTED_RUN" "")) 0) (sh/getenv-or "ALIEN_TRUSTED_RUN" "")) (t ""))))
       (if (or (not (fx= (at has-lib 0) 0)) (fx= (len run-bin) 0)) f0
         (let* ((td (sh/mktemp-dir "prepush-legacy-st-")) (tf (cat td "/a.tar"))
-               (ra (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "archive" "--format=tar" "-o" tf "HEAD" "--" "lib" "tools/scripts/check_pre_push.aln" "tools/scripts/perf_guard_tradeoff.aln" "tools/scripts/perf_guard_verdict.aln" "tools/scripts/pre_push/coauthor.aln" "tools/scripts/oss_hygiene/ip.aln") ""))
+               (ra (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "archive" "--format=tar" "-o" tf "HEAD" "--" "lib" "tools/scripts/check_pre_push.aln" "tools/scripts/perf_guard_tradeoff.aln" "tools/scripts/perf_guard_verdict.aln" "tools/scripts/pre_push/coauthor.aln" "tools/scripts/pre_push/docs_layout.aln" "tools/scripts/oss_hygiene/ip.aln") ""))
                (rx (if (fx= (at ra 0) 0) (sh/exec-cmd (list "tar" "-xf" tf "-C" td) "") (vec 1 "" "")))
                (rr (if (fx= (at rx 0) 0) (sh/exec-cmd (list "env" "ALIEN_PRE_PUSH_NO_ARCHIVE_TEST=1" run-bin "--lib-dir" (cat td "/lib") (cat td "/tools/scripts/check_pre_push.aln") "--self-test") "") (vec 1 "" "")))
                (_rm (sh/rm-rf td)))
-          (st-chk (fx= (at rr 0) 0) "minimal hook archive (lib + check_pre_push.aln + perf_guard_{tradeoff,verdict} + pre_push/coauthor + oss_hygiene/ip, no perf_guard/) passes --self-test" f0)))))))
+          (st-chk (fx= (at rr 0) 0) "minimal hook archive (lib + check_pre_push.aln + perf_guard_{tradeoff,verdict} + pre_push/{coauthor,docs_layout} + oss_hygiene/ip, no perf_guard/) passes --self-test" f0)))))))
 ;; CLI entry point
 ;; True when Git confirms the cwd is the repo root. The gates read root-relative paths, so elsewhere (or under `diff.relative`) they would miss changes.
 (def- at-repo-root-p () -> bool (!exec !try)

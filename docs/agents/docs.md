@@ -26,9 +26,20 @@ Keep `README.md` concise and human-friendly (highlights, verified runnable examp
   specs (`*-v2*`/`v3`/`v4`), wave/phase plans, and addenda (`*-addendum.md`) under `docs/designs/<domain>/`,
   and standalone engineering audits, censuses, and benchmark reports under `docs/reports/<kebab>.md` (both
   indexed from [`docs/README.md`](../README.md) and enforced mechanically by
-  `tools/scripts/check_pre_push.aln`). All Alien specs, roadmaps, and engineering reports live canonically
-  in GitHub rather than off-repo trackers; keep per-round review summaries concise in commit `Reviewed-By:`
-  trailers, PR reviews, or `docs/`.
+  `tools/scripts/check_pre_push.aln`). Current-state guides may also live in three topic folders, under the
+  same naming rules as the `docs/` root:
+  - `docs/internals/<kebab>.md` for low-level appendix pages (for example `db-internals.md`)
+  - `docs/os/<kebab>.md` for AlienOS guides (for example `os-desktop.md`)
+  - `docs/ml/<kebab>.md` for Alien-ML guides (for example `ml-recsys.md`)
+
+  In these folders the gate rejects nested subfolders, files that are not `.md` and names that are not kebab-case
+  (including `README.md`). Here and at the `docs/` root it also rejects names that start with `wave` or `phase`,
+  contain `-wave`, `-phase` or `-v` plus a digit, or end in `-design`, `-addendum`, `-plan`, `-audit`,
+  `-audit-scope` or `-spec`. Link every guide from `docs/README.md` (`[ORPHAN-DOC]`) and keep only one copy of it
+  (`[DUP-GUIDE]`).
+
+  All Alien specs, roadmaps, and engineering reports live canonically in GitHub rather than off-repo trackers;
+  keep per-round review summaries concise in commit `Reviewed-By:` trailers, PR reviews, or `docs/`.
   Use the [design index](../designs/README.md) to choose a domain. Verification designs, including Lean extraction
   and proof provenance, belong in `docs/designs/compiler/`.
 - **One Data Point Per Sub-Bullet:** Always split lines packing multiple benchmark comparisons or metrics into separate sub-bullets (one comparison/metric per sub-bullet).
@@ -38,7 +49,7 @@ Keep `README.md` concise and human-friendly (highlights, verified runnable examp
 
 - **Keep [`docs/writing-style-guide.md`](../writing-style-guide.md) Current:** Whenever the project maintainer adopts a new documentation, tone, formatting, or visual-layout preference, update `docs/writing-style-guide.md` in the same commit.
 - **`README.md` Single-Owner & Anti-Bloat:** Route all human-written `README.md` updates through the documentation maintainer (excluding mechanical `update-bench-docs` `<!-- BENCH:* -->` refreshes). Cap every new feature or suite at 1 concise bullet using high-level summary ranges with links out to `docs/benchmarks.md` or pillar guides, trim older verbose bullets as highlights land, and never create dedicated single-rival sections or chart walls.
-- **Developer-First Guides & Cross-Links:** Lead every top-level pillar guide (canonical `docs/*.md` guides) with headline benchmarks and Light/Dark SVGs near the top; move low-level wire formats, VM opcodes, ABI tables, and exhaustive proof checklists to `docs/<pillar>-internals.md` with bidirectional links. Cross-link the first meaningful mention of subsystems, modules, source files, proofs, and benchmark JSONs per page without link clutter.
+- **Developer-First Guides & Cross-Links:** Lead every top-level pillar guide (canonical `docs/*.md` guides) with headline benchmarks and Light/Dark SVGs near the top; move low-level wire formats, VM opcodes, ABI tables, and exhaustive proof checklists to an internals appendix (`docs/internals/<pillar>-internals.md`) with bidirectional links. Cross-link the first meaningful mention of subsystems, modules, source files, proofs, and benchmark JSONs per page without link clutter.
 - **Timeless, Concrete & Scannable Prose:** Never mention Wave/Phase/Cycle/Round labels, commit hashes, or sprint dates in `README.md` or user guides (`[README-TIMELESS]`, `[GUIDE-TIMELESS]`). Lead with concrete speed, throughput, latency, memory, or binary-size comparisons rather than win-rate ratios, and break dense multi-metric paragraphs into short 1-metric sub-bullets.
 - **Live Verification & Same-Commit Mechanical Sync (`make sync-doc-links` / `sync-doc-links --check`):**
   - Test every new or modified `.aln` example **and CLI flag** against live `build/alien*` binaries (never copy stale counts or guess argument order).

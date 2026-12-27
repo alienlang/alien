@@ -1,7 +1,7 @@
 ;;; tools/scripts/sync_doc_checks/hygiene.aln -- Pure-Alien doc discovery and hygiene guards for sync-doc-links
 ;;;
 ;;; Discovers all non-rendered Markdown docs and benchmark result JSONs across the
-;;; repository, enforces docs/README.md index coverage, rejects prose em dashes,
+;;; repository, enforces docs/README.md index coverage and one home per guide, rejects prose em dashes,
 ;;; enforces the repo-wide No-Table Policy ([README-TABLE]
 ;;; on README.md allowing only delimited 2-column README-ICON-TABLE HTML blocks, and
 ;;; [NO-TABLE] across all other non-rendered docs), verifies paired
@@ -1051,11 +1051,28 @@
   ;; Returns t when doc-rel is any docs/*-GUIDE.md (except WRITING-STYLE-GUIDE.md) or one of the 14 other timeless user guides.
   (def- sdh-str-in-p ((x str) (xs (list str))) -> bool
     (cond ((null xs) nil) ((equal x (car xs)) t) (t (sdh-str-in-p x (cdr xs)))))
-  ;; Every top-level canonical docs/*.md guide is timeless by default (except indexes/meta & historical internals/ml-engine guides).
+  ;; Path of rel below its topic folder (docs/internals/, docs/os/ or docs/ml/), or "" when it is not Markdown in one of them.
+  (def- sdh-topic-rest ((rel str)) -> str
+    (let ((n (cond ((s/starts-with rel "docs/internals/") 15)
+                   ((or (s/starts-with rel "docs/os/") (s/starts-with rel "docs/ml/")) 8)
+                   (t 0))))
+      (if (and (fx> n 0) (s/ends-with rel ".md")) (sub rel n (len rel)) "")))
+  ;; True for guides: Markdown files directly in docs/ or anywhere in a topic folder.
+  (def- sdh-guide-p ((rel str)) -> bool
+    (or (not (equal (sdh-topic-rest rel) ""))
+        (and (s/starts-with rel "docs/") (s/ends-with rel ".md") (fx< (bytes-find-byte rel 5 47) 0))))
+  ;; Internals and ML engine guides that may tell history, at the paths they have in their topic folders. The list in
+  ;; sdh-timeless-guide-p names the same guides directly in docs/.
+  (def- sdh-topic-history-guides () -> (list str)
+    (list "docs/internals/db-internals.md" "docs/internals/dw-internals.md" "docs/internals/ml-internals.md"
+          "docs/internals/mvc-internals.md" "docs/internals/os-internals.md" "docs/internals/touch-internals.md"
+          "docs/internals/web-internals.md" "docs/ml/ml-audio-gpu.md" "docs/ml/ml-diffusion.md" "docs/ml/ml-embed.md"
+          "docs/ml/ml-fsm.md" "docs/ml/ml-recsys.md" "docs/ml/ml-serve.md" "docs/ml/ml-vlm.md"))
+  ;; Every canonical guide is timeless by default (except indexes/meta & historical internals/ml-engine guides).
   (def- sdh-timeless-guide-p ((doc-rel str)) -> bool
     (or (equal doc-rel "docs/designs/os/alien-os-smp-net.md")
-        (and (s/starts-with doc-rel "docs/") (s/ends-with doc-rel ".md")
-             (not (s/contains (sub doc-rel 5 (len doc-rel)) "/"))
+        (and (sdh-guide-p doc-rel)
+             (not (sdh-str-in-p doc-rel (sdh-topic-history-guides)))
              (not (sdh-str-in-p doc-rel
                     (list "docs/README.md" "docs/CHANGELOG.md" "docs/writing-style-guide.md"
                           "docs/design-review.md" "docs/how-alien-is-built.md" "docs/tradeoff-framework.md"
@@ -1262,28 +1279,34 @@
   (def sdh-check-json-lines ((rel str) (lines (list str))) -> (list str)
     (sdh-check-json-lines-loop rel lines 1 (sdh-md-ip-tokens) nil))
 
-  ;; Tests whether rel is a direct top-level docs/<name>.md entry excluding docs/README.md.
-  (def- sdh-direct-docs-md-p ((rel str)) -> bool
-    (and (s/starts-with rel "docs/")
-         (s/ends-with rel ".md")
-         (fx< (bytes-find-byte rel 5 47) 0)
-         (not (equal rel "docs/README.md"))))
+  ;; Reports guides with the same name in two places, which can be docs/ and a topic folder or two topic folders. `homes`
+  ;; maps each name to the first path that has it, so one pass over docs is enough.
+  (def- sdh-dup-guides-loop ((docs (list str)) (homes (map str str)) (errs-rev (list str))) -> (list str)
+    (cond
+      ((null docs) errs-rev)
+      ((not (sdh-guide-p (car docs))) (sdh-dup-guides-loop (cdr docs) homes errs-rev))
+      (t
+       (let* ((d (car docs)) (rest (sdh-topic-rest d)) (name (if (equal rest "") (sub d 5 (len d)) rest)))
+         (if (has homes name)
+           (sdh-dup-guides-loop (cdr docs) homes
+             (cons (cat "[DUP-GUIDE] " d " and " (get homes name) " both exist (keep one)") errs-rev))
+           (sdh-dup-guides-loop (cdr docs) (put homes name d) errs-rev))))))
 
-  ;; Checks every direct docs/<name>.md against the resolved link targets collected from docs/README.md.
+  ;; Checks every guide except docs/README.md itself against the resolved link targets collected from docs/README.md.
   (def- sdh-orphan-docs-loop ((docs (list str)) (indexed (map str bool)) (errs-rev (list str))) -> (list str)
     (if (null docs)
       (reverse errs-rev)
       (let* ((d (car docs))
-             (e2 (if (and (sdh-direct-docs-md-p d) (not (has indexed d)))
+             (e2 (if (and (sdh-guide-p d) (not (equal d "docs/README.md")) (not (has indexed d)))
                    (cons (cat "[ORPHAN-DOC] " d " is not linked from docs/README.md") errs-rev)
                    errs-rev)))
         (sdh-orphan-docs-loop (cdr docs) indexed e2))))
 
-  ;; Verifies all regular docs/*.md files are linked from docs/README.md when docs/README.md exists.
+  ;; Verifies that every guide is linked from docs/README.md and has one home, when docs/README.md exists.
   (def sdh-check-orphan-docs ((docs (list str)) (indexed (map str bool)) (has-docs-readme bool)) -> (list str)
     (if (not has-docs-readme)
       nil
-      (sdh-orphan-docs-loop docs indexed nil)))
+      (sdh-orphan-docs-loop docs indexed (sdh-dup-guides-loop docs (map) nil))))
 
   ;; ===========================================================================
   ;; Imperative Shell: Safe Recursive Doc & Bench-JSON Discovery

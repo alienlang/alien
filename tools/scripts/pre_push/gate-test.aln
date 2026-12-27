@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/pre_push/gate-test.aln -- Runs the whole check_pre_push.aln on small repositories to prove that the
-;;; directory density, pure-move, OS D2 and `Co-authored-by:` checks are wired in. Run from the repository root by `check_pre_push.aln --self-test`.
+;;; directory density, pure-move, OS D2, docs/ layout, Markdown byte and `Co-authored-by:` checks are wired in. Run from the repository root by `check_pre_push.aln --self-test`.
 ;;; Usage: tools/scripts/pre_push/gate-test.aln ALIEN_RUN ALIEN_FMT GATE_SCRIPT GATE_LIB
 (import sh :as sh)
 (import str :as s)
@@ -425,13 +425,31 @@
       (vec "a review does not excuse a malformed co-author" (cat co "mkdir -p docs; echo ok > docs/f.md; g add -A; co \"f\\n\\n$three\\nCo-authored-by: bad\\n\"") (to-pr "m0" nil) 1 "Co-authored-by: malformed value: bad")
       (vec "a push that deletes this check fails" (cat co "g rm -q tools/scripts/pre_push/coauthor.aln; ci \"d\\n\\n$three\"") (to-main "m0") 1 "forbidden deletion of tools/scripts/pre_push/coauthor.aln"))))
 
+;; Markdown must be text whatever Git makes of it: the `diff` attribute hides a NUL byte from its binary check, which reads
+;; only the first 8,000 bytes and never looks for invalid UTF-8. The layout of docs/ holds in every mode.
+(def- docs-cases () -> (list any)
+  (let ((w "new m0; mkdir -p docs/os docs/ml; echo '*.md text diff' > .gitattributes; ") (nul "printf '# G\\n\\000\\n' > ") (bad "Markdown text: "))
+    (list
+      (vec "a guide in a topic folder passes" (cat w "echo '# G' > docs/os/os-a.md; ci \"a\\n\\n$three\"") (to-main "m0") 0 "0 violations")
+      (vec "a nested guide fails" (cat w "mkdir docs/os/b; echo '# G' > docs/os/b/a.md; ci a") (topic "m0") 1 "docs/os/ allows only single-level")
+      (vec "it fails when staged too" "g reset -q --soft HEAD^" (staged "m0") 1 "docs/os/ allows only single-level")
+      (vec "a NUL byte in a topic guide fails under the text and diff attributes" (cat w nul "docs/os/os-a.md; ci \"a\\n\\n$three\"") (to-main "m0") 1 (cat bad "docs/os/os-a.md"))
+      (vec "it fails on a topic branch" "" (topic "m0") 1 (cat bad "docs/os/os-a.md"))
+      (vec "it fails when staged" "g reset -q --soft HEAD^" (staged "m0") 1 (cat bad "docs/os/os-a.md"))
+      (vec "a NUL byte directly in docs/ fails" (cat w nul "docs/a.md; ci \"a\\n\\n$three\"") (to-main "m0") 1 (cat bad "docs/a.md"))
+      (vec "it fails when staged as well" "g reset -q --soft HEAD^" (staged "m0") 1 (cat bad "docs/a.md"))
+      (vec "a late NUL byte fails without any attribute" "new m0; mkdir -p docs/ml; { printf '%09000d\\n' 0; printf '\\000\\n'; } > docs/ml/ml-a.md; ci a" (topic "m0") 1 (cat bad "docs/ml/ml-a.md"))
+      (vec "so does invalid UTF-8" "new m0; mkdir docs/ml; printf '# G\\n\\377\\n' > docs/ml/ml-a.md; ci a" (topic "m0") 1 (cat bad "docs/ml/ml-a.md"))
+      (vec "deleting the file later does not hide it" "g rm -q docs/ml/ml-a.md; ci b" (topic "m0") 1 (cat bad "docs/ml/ml-a.md"))
+      (vec "a push that deletes the layout rule fails" "new m0; g rm -q tools/scripts/pre_push/docs_layout.aln; ci \"d\\n\\n$three\"" (to-main "m0") 1 "forbidden deletion of tools/scripts/pre_push/docs_layout.aln"))))
+
 ;; Command line entry point.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec)
   (let ((a (cdr (sys-argv))) (td (sh/mktemp-dir "gate-test-")) (root (sh/cwd)))
     (if (or (not (fx= (len a) 4)) (not (stringp td)) (not (stringp root)))
       (progn (print-err "Usage: gate-test.aln ALIEN_RUN ALIEN_FMT GATE_SCRIPT GATE_LIB") 2)
       (let* ((env (child-env (car a) (nth 1 a))) (e (sh/exec-in-dir td env (list "/bin/sh" "-c" (cat (shell-lib) (history root) "; " (old-hook root (sh/dirname (car a))))) ""))
-             (cases (append (move-cases) (append (large-cases) (append (density-cases) (append (revert-cases) (append (settings-cases) (append (d2-cases) (append (pr-cases) (coauthor-cases)))))))))
+             (cases (append (move-cases) (append (large-cases) (append (density-cases) (append (revert-cases) (append (settings-cases) (append (d2-cases) (append (pr-cases) (append (docs-cases) (coauthor-cases))))))))))
              (fails (if (fx= (at e 0) 0) (run-cases env td (list (car a) "--lib-dir" (nth 3 a) (nth 2 a)) cases 0)
                       (progn (print (cat "  [FAIL] gate: history: " (at e 2))) 1)))
              (_rm (sh/rm-rf td)))

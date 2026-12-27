@@ -1253,6 +1253,15 @@
         (sdl-check-acr-readme-loop (cdr lines) (fx+ ln 1) nf (at cr 1)
           is-blank (or ind-now (and in-indent is-blank)) acr-pub e1))))
 
+  ;; Path of the AlienOS Desktop guide, which may still sit directly in docs/ or already in its topic folder. The topic folder
+  ;; wins, also when neither file exists. [DUP-GUIDE] reports a guide that exists in both places.
+  (def- sdl-desktop-guide ((root str)) -> str (!fs-ro !try)
+    (let ((old "docs/os-desktop.md") (new "docs/os/os-desktop.md"))
+      (if (and (null (sdl-try-lstat (path/normalize-lexical (sh/path-join root new))))
+               (not (null (sdl-try-lstat (path/normalize-lexical (sh/path-join root old))))))
+        old
+        new)))
+
   ;; Runs cross-doc Lean proof checks across core and pillar guides against live bench/verify/** files.
   (def- sdl-check-cross-docs ((root str) (cli-lines (list str)) (bmap (map str (vec i64)))
                               (fmap (map str (vec i64))) (bnmap (map str (vec i64)))
@@ -1307,7 +1316,7 @@
                    (at med-v 1) (at med-v 2)))
            (e-wf (sdl-check-pillar-doc root "docs/why-alien-is-fast.md" "why_media" "bench/verify/media/"
                    (at med-v 1) (at med-v 2)))
-           (e-dg (sdl-check-pillar-doc root "docs/os-desktop.md" "os_ui"
+           (e-dg (sdl-check-pillar-doc root (sdl-desktop-guide root) "os_ui"
                    "AlienOS Desktop (verify-os-ui)" (at ui-cnt 0) (at ui-cnt 1))))
       (append e-cli
         (append e-rm
