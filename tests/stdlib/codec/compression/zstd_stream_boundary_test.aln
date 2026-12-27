@@ -21,6 +21,7 @@
 ;;;
 ;;; Runs with --strict-types --caps none.
 (import zstd :as z)
+(import zstd_fse :as zf)
 (import zstd_wksp :as zw)
 (import compress_bytes :as b)
 (import result :as res)
@@ -410,9 +411,24 @@
          (batch (strbuf-to-str (oracle-one (large-segs) c))))
     (to-hex batch 0 (strbuf-new (fxshl (len batch) 1)))))
 
+;; Builds 32768 four-byte words whose permutations keep almost every match
+;; at the four-byte minimum, which is what makes the block sequence-dense.
+(def- dense-loop ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 32768) (strbuf-to-str sb)
+    (let ((sym (fxmod (fx* (fxmod i 71) (fx+ 1 (fxmod (fx/ i 71) 70))) 71)))
+      (dense-loop (fx+ i 1) (strbuf-push-u32! sb (fx* (fx+ sym 1) 1048577))))))
+
+;; Pins the standalone zstd_fse/encode-frame sequence buffer at its tight limit.
+;; This 128 KiB block emits 32695 sequences against a blen/4 + 4 limit of 32772,
+;; so a buffer sized for longer matches would overwrite its trailer or trap here.
+(def- dense-sequences () -> bool
+  (let* ((plain (dense-loop 0 (strbuf-new 131072)))
+         (c (zf/encode-frame plain 0 (len plain) 3)))
+    (and (fx= (len c) 80164) (expect "dense" (z/decompress c) plain))))
+
 ;; Entry point: boundary sweeps, reader-sized chunks, exact diagnostics, range
 ;; alignment and workspace reuse.
 (def main () -> str
-  (if (and (boundary-sweeps) (large-chunks) (exact-errors) (range-alignments)
+  (if (and (dense-sequences) (boundary-sweeps) (large-chunks) (exact-errors) (range-alignments)
            (equal (workspace-reuse) "ZSTD_STREAM_BOUNDARY_OK workspace"))
     "ZSTD_STREAM_BOUNDARY_OK ALL_TESTS_PASSED" "FAIL zstd_stream_boundary"))
