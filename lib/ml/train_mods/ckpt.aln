@@ -17,10 +17,14 @@
   (export safetensors-encode
           safetensors-decode
           safetensors-save
+          safetensors-save-with
           safetensors-load
           ckpt-save-resumable
           ckpt-load-resumable)
   (import common_util :as _cu)
+
+  ;; Realizes one lazy tensor. The type is !pure so callers with escaping effectful closures don't need !dyn.
+  (type Evaluator (fn (any) any !pure))
 
   ;; Constants and result helpers
 
@@ -605,9 +609,19 @@
                      (t (val-to-bool-byte (pvec-ref pv i))))))
         (pack-bool-pvec pv (fx+ i 1) end (sb-push-byte-val sb b)))))
 
+  ;; Realizes tval, rejecting an evaluator result that would not match the header already written for tval.
+  (def- realize-checked ((dt sym) (tval ten/Tensor) (evaluate Evaluator)) -> ten/Tensor
+    (if (ten/tensor-is-pure-p tval)
+      tval
+      (let ((r (evaluate tval)))
+        (if (and (ten/tensor-p r) (ten/tensor-is-pure-p r) (eq (ten/tensor-dtype r) dt)
+                 (equal (ten/tensor-shape r) (ten/tensor-shape tval)))
+          r
+          (error "safetensors-encode: evaluator must return a realized tensor with the input's dtype and shape")))))
+
   ;; Streams a contiguous tensor view (f32-vec or pvec) directly into the output !strbuf (zero per-tensor string copies).
-  (def- pack-tensor-into! ((dt sym) (tval ten/Tensor) (sb !strbuf)) -> !strbuf
-    (let* ((real0 (if (ten/tensor-is-pure-p tval) tval (ops/ml-eval-pure tval)))
+  (def- pack-tensor-into! ((dt sym) (tval ten/Tensor) (evaluate Evaluator) (sb !strbuf)) -> !strbuf
+    (let* ((real0 (realize-checked dt tval evaluate))
            (real (if (and (ten/tensor-is-pure-p real0) (not (ten/tensor-contiguous-p real0)))
                    (ten/ml-eval-pure (ten/t-contiguous real0))
                    real0)))
@@ -629,9 +643,10 @@
         (pack-elems-loop dt (ten/tensor-to-list real) sb))))
 
   ;; Streams all validated (dt . tensor) descriptors in order into the single pre-sized output !strbuf.
-  (def- pack-all-tensors-sb ((specs (list any)) (sb !strbuf)) -> str
+  (def- pack-all-tensors-sb ((specs (list any)) (evaluate Evaluator) (sb !strbuf)) -> str
     (if (null specs) (strbuf-to-str sb)
-      (let ((sp (car specs))) (pack-all-tensors-sb (cdr specs) (pack-tensor-into! (car sp) (cdr sp) sb)))))
+      (let ((sp (car specs)))
+        (pack-all-tensors-sb (cdr specs) evaluate (pack-tensor-into! (car sp) (cdr sp) evaluate sb)))))
 
   ;; safetensors-encode
 
@@ -754,8 +769,8 @@
            (json-str-map-loop (s/sort-strings keys) metadata t 0 nil)
            (err "safetensors-encode: metadata keys must be UTF-8 strings"))))))
 
-  ;; Encodes tensor-map and metadata-map into a canonical .safetensors byte string under the 64 MiB limit.
-  (def safetensors-encode ((tensor-map any) (metadata-map any)) -> (pair sym any)
+  ;; Encodes into a canonical .safetensors byte string under the 64 MiB limit, realizing lazy tensors with evaluate.
+  (def- encode-with ((tensor-map any) (metadata-map any) (evaluate Evaluator)) -> (pair sym any)
     (if (not (mapp tensor-map))
       (err "safetensors-encode: tensor-map must be a map")
       (let ((tkeys (map-keys tensor-map)))
@@ -789,7 +804,11 @@
                               (hdr-str (cat "{" (cat (join-comma-loop all-entries t nil) "}")))
                               ((sb0 !strbuf) (strbuf-push-u64! (strbuf-new total-bytes) hlen))
                               ((sb1 !strbuf) (strbuf-push-slice! (strbuf-push-str! sb0 hdr-str) "       " 0 padding)))
-                         (ok (pack-all-tensors-sb bin-chunks sb1))))))))))))))
+                         (ok (pack-all-tensors-sb bin-chunks evaluate sb1))))))))))))))
+
+  ;; Encodes tensor-map and metadata-map into a canonical .safetensors byte string under the 64 MiB limit.
+  (def safetensors-encode ((tensor-map any) (metadata-map any)) -> (pair sym any)
+    (encode-with tensor-map metadata-map ops/ml-eval-pure))
 
   ;; safetensors-decode validation and unpacking
 
@@ -1124,7 +1143,13 @@
 
   ;; Atomically writes tensor-map and metadata-map to path via temp file and sys-rename.
   (def safetensors-save ((path str) (tensor-map any) (metadata-map any)) -> (pair sym any) (!fs !try)
-    (let ((enc (safetensors-encode tensor-map metadata-map)))
+    (safetensors-save-with path tensor-map metadata-map ops/ml-eval-pure))
+
+  ;; Same as safetensors-save, but realizes lazy tensors with evaluate, so a program that passes a narrow
+  ;; evaluator such as ml.recsys/dlrm-eval does not link every ml.ops kernel.
+  (def safetensors-save-with ((path str) (tensor-map any) (metadata-map any) (evaluate Evaluator))
+    -> (pair sym any) (!fs !try)
+    (let ((enc (encode-with tensor-map metadata-map evaluate)))
       (cond
         ((not (ok-p enc)) enc)
         ((sh/write-atomic path (cdr enc) nil) (ok path))

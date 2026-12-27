@@ -1,0 +1,16 @@
+;;; tools/ml/build_rt_daemon.aln -- Builds or reuses the alien-ml-rt daemon and prints its path
+;;;
+;;; Serving binaries run this in a child process when no daemon is prebuilt, so they do not link
+;;; ml.runtime_build and its compiler probing.
+;;;
+;;; Run from repo root:
+;;;   build/alien-run --lib-dir lib tools/ml/build_rt_daemon.aln
+
+(import ml.runtime_build :as rb)
+
+;; Prints the daemon path and returns 0, or prints the build error to stderr and returns 1.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let ((r (rb/build-daemon "." nil)))
+    (if (eq (car r) 'ok)
+      (progn (print (str (cdr r))) 0)
+      (progn (print-err (str (cdr r))) 1))))

@@ -1048,12 +1048,160 @@
     (print "  [OK] Iterative RowWiseAdagrad handles 400-tensor parameter list")
     t))
 
+;; Reads every realized tensor of ts as a flat list.
+(def- tensor-lists (ts)
+  (if (null ts) nil (cons (ten/tensor-to-list (car ts)) (tensor-lists (cdr ts)))))
+
+;; Checks that dlrm-eval and ml-eval-pure agree bit for bit on a loss and every gradient leaf of its params.
+(def- check-dlrm-eval-loss (name loss-fn params)
+  (let* ((vg (ag/value-and-grad loss-fn params))
+         (grads (rec/flatten-param-tree (cdr vg)))
+         (outs (cons (car vg) (map-vals grads (map-keys grads)))))
+    (assert-true (cat "dlrm-eval matches ml-eval-pure: " name)
+                 (equal (tensor-lists (rec/dlrm-eval outs)) (tensor-lists (ops/ml-eval-pure outs))))))
+
+;; Rebuilds op node x with fusion spec (verb inputs args), keeping the ID, inputs, and attributes.
+(def- with-spec ((x ten/Tensor) (spec any)) -> ten/Tensor
+  (let ((nd (ten/tensor-node x)))
+    (ten/make-tensor (ten/tensor-id-lo x) (ten/tensor-id-hi x) (ten/tensor-dtype x) (ten/tensor-shape x)
+                     (ten/tensor-strides x) (ten/tensor-offset x) (ten/tensor-storage x)
+                     (list 'op (at nd 1) (at nd 2) (at nd 3) (at nd 4) (cons 'pure-fuse spec)))))
+
+;; Requires xa-try result r to be an error whose message contains why, so a later kernel failure does not count.
+(def- assert-raised (name why r)
+  (assert-true name (and (eq (at r 0) 'err) (strx/contains (str (at r 1)) why))))
+
+;; Requires dlrm-eval to reject graph x as unsupported.
+(def- assert-unsupported (name x) !try
+  (assert-raised (cat "dlrm-eval rejects " name) "dlrm-eval: unsupported op" (xa-try (lambda () (rec/dlrm-eval x)))))
+
+;; Rebuilds node x under the ID of other, leaving a node that is valid apart from its ID.
+(def- with-id-of ((x ten/Tensor) (other ten/Tensor)) -> ten/Tensor
+  (ten/make-tensor (ten/tensor-id-lo other) (ten/tensor-id-hi other) (ten/tensor-dtype x) (ten/tensor-shape x)
+                   (ten/tensor-strides x) (ten/tensor-offset x) (ten/tensor-storage x) (ten/tensor-node x)))
+
+;; Requires dlrm-eval to reject bad both cold and after x, which has the same ID, is realized.
+(def- assert-bad-twin (name x bad) !try
+  (let ((why "dlrm-eval: fusion does not match its op"))
+    (assert-raised (cat "cold " name) why (xa-try (lambda () (rec/dlrm-eval bad))))
+    (assert-raised (cat "memo hit " name) why (xa-try (lambda () (rec/dlrm-eval (list x bad)))))))
+
+;; Requires dlrm-eval to reject x carrying fusion spec instead of its own.
+(def- assert-forged (name x spec) !try (assert-bad-twin name x (with-spec x spec)))
+
+;; Copies list xs with element k replaced by v.
+(def- list-put (xs k v)
+  (if (fx= k 0) (cons v (cdr xs)) (cons (car xs) (list-put (cdr xs) (fx- k 1) v))))
+
+;; Forges each kernel argument of x from index k on.
+(def- check-forged-args (name x verb ins args k) !try
+  (if (fx>= k (length args)) t
+    (progn
+      (assert-forged (cat name " argument " (str k)) x (list verb ins (list-put args k 99)))
+      (check-forged-args name x verb ins args (fx+ k 1)))))
+
+;; Forges each part of the fusion spec of x: verb, spec length and tail, operands, and every kernel argument.
+(def- check-forged-op (name x other-verb) !try
+  (let* ((spec (cdr (at (ten/tensor-node x) 5))) (verb (car spec)) (ins (cadr spec)) (args (at spec 2))
+         (twin (with-spec x (list verb ins args)))
+         (in0 (car ins))
+         (swapped (ops/t-add in0 in0)))
+    (assert-true (cat name " accepts an honest twin")
+                 (equal (tensor-lists (rec/dlrm-eval (list x twin))) (tensor-lists (ops/ml-eval-pure (list x x)))))
+    (assert-forged (cat name " verb") x (list other-verb ins args))
+    (assert-forged (cat name " dotted tail") x (cons verb (cons ins (cons args 'junk))))
+    (assert-forged (cat name " extra element") x (list verb ins args nil))
+    (assert-forged (cat name " operand") x (list verb (cons swapped (cdr ins)) args))
+    (assert-forged (cat name " extra operand") x (list verb (append ins (list in0)) args))
+    (check-forged-args name x verb ins args 0)))
+
+;; Checks that dlrm-eval rejects every forged fusion of its five ops, and ops it has no kernel for.
+(def- test-dlrm-eval-rejections () (!io !try)
+  (let* ((x (ten/tensor-from-f32-list '(2 2) '(1.0 2.0 3.0 4.0)))
+         (sparse (ten/tensor-from-f32-list '(2 1 2) '(0.5 -1.0 2.0 0.25)))
+         (vals (ten/tensor-from-i64-list '(3) '(1 0 1)))
+         (offs (ten/tensor-from-i64-list '(3) '(0 2 3)))
+         (img (ten/tensor-ones '(1 1 2 2) 'f32)))
+    (check-forged-op "embedding-bag" (ops/t-embedding-bag x vals offs nil 'sum) 'pure-eb-bwd)
+    (check-forged-op "weighted embedding-bag"
+                     (ops/t-embedding-bag x vals offs (ten/tensor-ones '(3) 'f32) 'sum) 'pure-eb-bwd)
+    (check-forged-op "embedding-bag-bwd" (ops/t-embedding-bag-bwd x vals offs nil 2 'mean) 'pure-eb-fwd)
+    (check-forged-op "dot-interact" (ops/t-dot-interact x sparse) 'pure-di-bwd)
+    (check-forged-op "dot-interact-bwd" (ops/t-dot-interact-bwd (ten/tensor-ones '(2 3) 'f32) x sparse) 'pure-di-fwd)
+    (check-forged-op "tbe"
+                     (ops/t-tbe-fwd x (ten/tensor-from-i64-list '(2) '(0 2)) vals offs nil 2 1 2 'sum) 'pure-eb-fwd)
+    ;; A mean node that is valid by itself must not pass under the ID of the sum node over the same operands.
+    (let ((sum-bag (ops/t-embedding-bag x vals offs nil 'sum)) (mean-bag (ops/t-embedding-bag x vals offs nil 'mean)))
+      (assert-bad-twin "mean bag under a sum ID" sum-bag (with-id-of mean-bag sum-bag)))
+    (assert-unsupported "softmax" (ops/t-softmax x 1))
+    (assert-unsupported "LayerNorm" (ops/t-layer-norm x (ten/tensor-ones '(2) 'f32) nil 1e-5))
+    (assert-unsupported "transposed convolution" (ops/t-conv-transpose2d img img nil 0 0))
+    (print "  [OK] dlrm-eval rejects forged IDs, verbs, tails, operands and arguments, cold and on memo hits")))
+
+;; Requires saving lazy with evaluate to raise and leave path unwritten.
+(def- assert-save-rejects (name path lazy (evaluate (fn (any) any !pure))) (!fs !fs-ro !try)
+  (assert-raised (cat "save-with rejects " name) "evaluator must return a realized tensor"
+                 (xa-try (lambda () (ckpt/safetensors-save-with path lazy nil evaluate))))
+  (assert-true (cat "save-with publishes nothing for " name) (not (sh/exists-p path))))
+
+;; Checks that a custom evaluator can't make safetensors-save-with publish a file that disagrees with its header.
+(def- test-save-evaluator! () (!io !fs !fs-ro !exec !try)
+  (let* ((x (ten/tensor-from-f32-list '(2 2) '(1.0 2.0 3.0 4.0)))
+         (lazy (put (make-map) "w" (ops/t-add x x))))
+    (sh/with-temp-dir "m9-save-eval"
+      (lambda (dir)
+        (let ((path (sh/path-join dir "w.safetensors")))
+          (assert-save-rejects "a wrong dtype" path lazy (lambda (_t) (ten/tensor-zeros '(2 2) 'f64)))
+          (assert-save-rejects "a realized wrong dtype" path lazy
+            (lambda (_t) (ops/ml-eval-pure (ten/tensor-zeros '(2 2) 'f64))))
+          (assert-save-rejects "a short shape" path lazy (lambda (_t) (ten/tensor-from-f32-list '(2) '(1.0 2.0))))
+          (assert-save-rejects "a same-size shape" path lazy
+            (lambda (_t) (ten/tensor-from-f32-list '(4) '(1.0 2.0 3.0 4.0))))
+          (assert-save-rejects "a lazy tensor" path lazy (lambda (t0) t0))
+          (assert-save-rejects "a non-tensor" path lazy (lambda (_t) nil))
+          (assert-ok "save-with accepts a correct evaluator"
+            (ckpt/safetensors-save-with path lazy nil ops/ml-eval-pure)))))
+    (print "  [OK] safetensors-save-with rejects mismatched evaluator results before publishing")))
+
+;; Covers dlrm-eval on jagged, CSR and table-stack pooling, and safetensors-save-with byte parity.
+(def- test-dlrm-eval! () (!io !fs !fs-ro !exec !try)
+  (let* ((names '("a" "b"))
+         (cfg (rec/make-dlrmcfg 3 4 names '(5 6) '(4) '(6 1) 'sum))
+         (params (rec/init-dlrm cfg (ph/rng-key 11 7)))
+         (dense-x (ten/tensor-from-f32-list '(2 3) '(0.5 -0.25 1.0 -0.75 0.125 0.3)))
+         (labels (ten/tensor-from-f32-list '(2 1) '(1.0 0.0)))
+         (ja (rec/jagged-bag-from-offsets '(0 2 3) '(1 4 1) nil))
+         (jb (rec/jagged-bag-from-offsets '(0 0 2) '(5 0) nil))
+         (ca (rec/csr-bag-from-offsets '(0 2 3) '(1 4 1) nil))
+         (cb (rec/csr-bag-from-offsets '(0 0 2) '(5 0) nil))
+         (table (ops/t-concat (list (get (get params "sparse") "a") (get (get params "sparse") "b")) 0))
+         (row-offs (ten/tensor-from-i64-list '(3) '(0 5 11)))
+         (ids (ten/tensor-from-i64-list '(5) '(1 4 1 5 0)))
+         (bag-offs (ten/tensor-from-i64-list '(5) '(0 2 3 3 5)))
+         (jagged (lambda (p) (rec/dlrm-loss cfg p dense-x (put (put (make-map) "a" ja) "b" jb) labels nil nil)))
+         (wide (rec/flatten-param-tree (cdr (ag/value-and-grad jagged params)))))
+    (check-dlrm-eval-loss "jagged" jagged params)
+    (check-dlrm-eval-loss "csr"
+      (lambda (p) (rec/dlrm-loss-csr cfg p dense-x (put (put (make-map) "a" ca) "b" cb) labels nil nil)) params)
+    (check-dlrm-eval-loss "table stack and fused interaction"
+      (lambda (p) (rec/dlrm-loss-tbe cfg (get p "dense") table row-offs ids bag-offs nil dense-x labels nil)) params)
+    (sh/with-temp-dir "m9-dlrm-eval"
+      (lambda (dir)
+        (let ((f0 (sh/path-join dir "full.safetensors")) (f1 (sh/path-join dir "narrow.safetensors")))
+          (assert-ok "save lazy with ml-eval-pure" (ckpt/safetensors-save f0 wide nil))
+          (assert-ok "save lazy with dlrm-eval" (ckpt/safetensors-save-with f1 wide nil rec/dlrm-eval))
+          (assert-true "safetensors-save-with writes the same bytes" (equal (read-file f0) (read-file f1))))))
+    (print "  [OK] dlrm-eval == ml-eval-pure (jagged, CSR, table stack), identical safetensors")))
+
 ;; Runs all M9 RecSys / DLRM / ESR parity and GPU PTX verification tests.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((raw (read-file "tests/ml/fixtures/golden/m9_recsys_golden.json"))
          (golden (assert-ok "decode m9_recsys_golden.json" (sjson/decode raw)))
          (_t1 (test-embedding-bag-unit golden))
          (_t2 (test-bce-ne-dcn golden))
+         (_de (test-dlrm-eval!))
+         (_dr (test-dlrm-eval-rejections))
+         (_se (test-save-evaluator!))
          (rt-bin (assert-ok "build-rt" (rt/rt-build-daemon "." nil)))
          (sess (assert-ok "start-rt" (rt/rt-start rt-bin "auto")))
          (rt-res (xa-try

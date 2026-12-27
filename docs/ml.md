@@ -746,7 +746,13 @@ In Alien-ML, `autograd` operates on **immutable 120-bit content-addressed DAGs**
    - Nested traces with distinct tags (`ag.grad_tagged(..., "inner")` inside `ag.grad_tagged(..., "outer")`) isolate inner differentiation from outer variables.
    - Outer `backward` treats inner `TagLeaf` nodes as transparent identity ops so `grad(grad(f))` flows cleanly back to `x`.
 
-For dense models, pair `ml.autograd/value-and-grad-core` with `ml.ops/ml-eval-core` or `ml.ops/tensor-to-list-core`. These handle primitives, softmax, RMSNorm and LayerNorm without linking the audio, convolution, attention or recommendation kernels. Use `ml.autograd/value-and-grad` and `ml.ops/ml-eval-pure` (or `ml.ops/tensor-to-list`) for arbitrary supported graphs. `ml.tensor/ml-eval-pure` is primitive-only.
+For dense models, pair `ml.autograd/value-and-grad-core` with `ml.ops/ml-eval-core` or `ml.ops/tensor-to-list-core`.
+These handle primitives, softmax, RMSNorm and LayerNorm without linking the audio, convolution, attention or
+recommendation kernels. Use `ml.autograd/value-and-grad` and `ml.ops/ml-eval-pure` (or `ml.ops/tensor-to-list`) for
+arbitrary supported graphs. `ml.recsys/dlrm-eval` covers primitives plus embedding-bag, table-stack and
+dot-interaction ops, and rejects any fusion that does not match its op. `ml.tensor/ml-eval-pure` is primitive-only.
+`ml.ckpt/safetensors-save` links the full evaluator to realize lazy tensors, so pass a narrow one to
+`ml.ckpt/safetensors-save-with` in size-sensitive programs.
 
 Look at [`examples/ml/guide/guide_02_autograd.aln`](../examples/ml/guide/guide_02_autograd.aln) rendered verbatim as Python. Notice the renderer header: **`0 effectful`** (it compiles cleanly with `--caps none`):
 

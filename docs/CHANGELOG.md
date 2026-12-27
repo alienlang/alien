@@ -130,6 +130,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   when some loop variables restart from a constant there. A 14-variable test loop needs 1 register move instead of 5.
 - Fixed zstd decoding of Huffman literals that start 256 MiB or more into the input. They were rejected as corrupt.
 - `alien-ir-verify` no longer rejects valid AArch64 code that builds large constants with `movk`.
+- **Smaller RecSys example binaries:** `train_dlrm` is `18%` smaller (`2,487,232` to `2,045,328` bytes) and
+  `serve_recsys` is `10%` smaller (`2,312,312` to `2,089,096` bytes), with identical training output. DLRM programs can
+  now evaluate with `ml.recsys/dlrm-eval` and save with `ml.ckpt/safetensors-save-with`, which leave out the attention,
+  normalization and audio kernels that `ml.ops/ml-eval-pure` links. When no daemon is prebuilt, `serve_recsys` builds
+  it in an `alien-run` child, so the server no longer contains the build tooling.
 - **ML CPU decode burst and W7 daemon hardening:** Eliminate per-step daemon decode RPC overhead in
   `lib/ml/serve_mods/{infer_engine,spec_fast}.aln`, `lib/ml/plan_mods/static_plan.aln`, and
   `lib/ml/models_mods/hf_gpt2.aln` via donated BATCH_INLINE verify descriptors, `!strbuf`-formatted

@@ -801,6 +801,56 @@
                  (and (eq (car res) 'err)
                       (strx/contains (str (cdr res)) "unexpected weight key: dense.rogue.w")))))
 
+;; Source of a probe that prints how serve_recsys resolves the daemon when no --rt-bin is given.
+(def- resolve-probe-source () -> str
+  (cat "(import ml.recsys_serve_cli :as rsc)\n"
+       "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)\n"
+       "  (let ((r (rsc/resolve-rt-bin! \"\"))) (print (cat (str (car r)) \"|\" (str (cdr r)))) 0))\n"))
+
+;; Writes a fake alien-run shell script, then checks what the probe prints when run in dir with env-args set.
+(def- check-fake-runner! ((label str) (dir str) (probe str) (runner str) (body str) (env-args (list str)) (want str))
+  -> i64 (!io !fs !fs-ro !exec)
+  (let* ((_w (write-file runner (cat "#!/bin/sh\n" body "\n")))
+         (_c (sh/exec-cmd (list "chmod" "755" runner) ""))
+         (argv (append (list "/bin/sh" "-c" "cd \"$1\" && shift && exec env \"$@\"" "_" dir)
+                       (append env-args (list probe))))
+         (res (sh/exec-timeout 60 nil argv "")))
+    (expect-true (cat "daemon-build-" label ": " (str res))
+                 (and (fx= (at res 0) 0) (equal (strx/trim (str (at res 1))) want)))))
+
+;; Checks the child that builds a missing daemon: exact-path runners, PATH fallback, and a non-empty error every time.
+(def- test-daemon-build-child! () -> i64 (!io !fs !fs-ro !exec !try !dyn)
+  (sh/with-temp-dir "m32-rt-child"
+    (lambda ((tmp0 str)) -> i64
+      (let* ((tmp (str (or (sh/realpath tmp0) tmp0)))
+             (src (sh/path-join tmp "probe.aln"))
+             (probe (sh/path-join tmp "probe"))
+             (_w (write-file src (resolve-probe-source)))
+             (cr (sh/exec-timeout 120 nil (list "./build/alien" "--acr" "-O1" "--lib-dir" "lib"
+                                                "--file" src "--bin" probe) ""))
+             (c0 (expect-true (cat "compile-resolve-probe: " (at cr 2)) (fx= (at cr 0) 0)))
+             (eq-run (sh/path-join tmp "a=b-run"))
+             (bare (sh/path-join tmp "bare-run"))
+             (pdir (sh/path-join tmp "bin"))
+             (_mk (sh/mkdir-p pdir))
+             (on-path (sh/path-join pdir "alien-run"))
+             (use-eq (list (cat "ALIEN_RUN=" eq-run)))
+             (fail "err|failed to compile alien-ml-rt: ")
+             (script "tools/ml/build_rt_daemon.aln")
+             (c1 (check-fake-runner! "equals-in-path" tmp probe eq-run "echo /bin/sh" use-eq "ok|/bin/sh"))
+             (c2 (check-fake-runner! "bare-relative" tmp probe bare "echo /bin/sh"
+                                     (list "ALIEN_RUN=bare-run") "ok|/bin/sh"))
+             (c3 (check-fake-runner! "path-fallback" tmp probe on-path "echo /bin/sh"
+                                     (list "-u" "ALIEN_RUN" (cat "PATH=" pdir ":/usr/bin:/bin")) "ok|/bin/sh"))
+             (c4 (check-fake-runner! "stderr" tmp probe eq-run "echo no cc >&2; exit 1" use-eq (cat fail "no cc")))
+             (c5 (check-fake-runner! "silent-exit" tmp probe eq-run "exit 3" use-eq
+                                     (cat fail script " exited with status 3 and no error output")))
+             (c6 (check-fake-runner! "bad-path" tmp probe eq-run "echo /nope" use-eq
+                                     (cat fail script " did not print an executable path (got \"/nope\")")))
+             (c7 (check-fake-runner! "no-output" tmp probe eq-run "exit 0" use-eq
+                                     (cat fail script " did not print an executable path (got \"\")"))))
+        (fx+ c0 (fx+ (fx+ c1 (fx+ c2 c3)) (fx+ (fx+ c4 c5) (fx+ c6 c7))))))))
+
 ;; Runs live HTTP/1.1 loopback adversarial fuzzing and FD-leak regression against serve_recsys.
 (def- test-live-http-fuzz! () -> i64 (!io !fs !fs-ro !exec !try !dyn)
   (let ((rt-res (rsc/resolve-rt-bin! "")))
@@ -876,6 +926,7 @@
          (c6 (test-pool-and-reload-fsm))
          (c7 (test-dataloader-checkpoint-resume))
          (c8 (test-live-http-fuzz!))
-         (tot (fx+ (fx+ (fx+ c1 c2) (fx+ c3 c4)) (fx+ (fx+ c5 c6) (fx+ c7 c8)))))
+         (c9 (test-daemon-build-child!))
+         (tot (fx+ c9 (fx+ (fx+ (fx+ c1 c2) (fx+ c3 c4)) (fx+ (fx+ c5 c6) (fx+ c7 c8))))))
     (print (cat "M32_RECSYS_SECURITY_FUZZ_OK (" (str tot) " checks passed)"))
     0))

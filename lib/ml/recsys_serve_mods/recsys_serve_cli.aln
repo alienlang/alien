@@ -11,7 +11,6 @@
   (import ml.recsys_serve_util :as rsu)
   (import ml.recsys_serve_core :as rs)
   (import ml.serve_quant :as sq)
-  (import ml.runtime_build :as rb)
   (export
     RtSess make-rtsess rtsess-p rtsess-proc rtsess-daemon-pid rtsess-inner-pid
     rtsess-sock rtsess-backend rtsess-dir rtsess-shm-handle rtsess-shm-cap
@@ -1205,7 +1204,29 @@
         ((fx< (strx/index-of p "/") 0) (cat "./" p))
         (t p))))
 
-  ;; Resolves the alien-ml-rt daemon binary path: rt-bin-opt, else the make ml-runtime binary, else a build-daemon build.
+  ;; Returns the argv prefix that starts alien-run: $ALIEN_RUN or build/alien-run by exact path, else a PATH lookup.
+  (def- alien-run-argv () -> (list str) (!fs-ro !exec)
+    (let ((env-run (sh/getenv "ALIEN_RUN")))
+      (cond
+        ((sh/exec-p env-run) (list (normalize-exec-path (str env-run))))
+        ((sh/exec-p "build/alien-run") (list (normalize-exec-path "build/alien-run")))
+        (t (list "env" "--" "alien-run")))))
+
+  ;; Builds the daemon in an alien-run child. Calling ml.runtime_build here instead would link the full sh module
+  ;; and compiler probing into every serving binary.
+  (def- build-rt-bin! () -> (pair sym any) (!fs-ro !exec)
+    (let* ((script "tools/ml/build_rt_daemon.aln")
+           (res (sh/exec-cmd (append (alien-run-argv) (list "--lib-dir" "lib" script)) ""))
+           (rc (at res 0))
+           (path (strx/trim (str (at res 1))))
+           (err-text (strx/trim (str (at res 2)))))
+      (cond
+        ((and (fx= rc 0) (sh/exec-p path)) (cons 'ok path))
+        ((fx> (len err-text) 0) (cons 'err err-text))
+        ((fx= rc 0) (cons 'err (cat script " did not print an executable path (got \"" path "\")")))
+        (t (cons 'err (cat script " exited with status " (str rc) " and no error output"))))))
+
+  ;; Resolves the alien-ml-rt daemon path: rt-bin-opt, else the make ml-runtime binary, else a child-process build.
   (def resolve-rt-bin! ((rt-bin-opt str)) -> (pair sym any) (!io !fs !fs-ro !exec !try)
     (if (fx> (len rt-bin-opt) 0)
       (if (and (sh/file-p rt-bin-opt) (sh/exec-p rt-bin-opt))
@@ -1214,7 +1235,7 @@
       (let ((default-bin "ext/ml/build/alien-ml-rt"))
         (if (and (sh/file-p default-bin) (sh/exec-p default-bin))
           (cons 'ok (normalize-exec-path default-bin))
-          (let ((br (rb/build-daemon "." nil)))
+          (let ((br (build-rt-bin!)))
             (if (eq (car br) 'ok)
               (cons 'ok (normalize-exec-path (str (cdr br))))
               (cons 'err (cat "failed to compile alien-ml-rt: " (str (cdr br))))))))))
