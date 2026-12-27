@@ -1,0 +1,206 @@
+;;; Descriptive and inferential statistics cases for win64_num_stats_sci_parity_test.aln.
+
+(import result :as res)
+(import stats.core :as s)
+(import ns_show :as w)
+
+;; A sample of n values with many ties, which is what makes ranks and quantiles interesting.
+(def- tied ((n i64) (seed i64)) -> f64-vec (tied-into (f64-vec-make n 0.0) 0 seed))
+
+;; Lanes from i of a tied sample.
+(def- tied-into ((out !f64-vec) (i i64) (seed i64)) -> f64-vec
+  (if (fx>= i (len out)) out
+    (tied-into (f64-vec-set out i (f64 (fxmod (fx+ (fx+ (fx* i 37) (fx/ i 3)) seed) 11))) (fx+ i 1) seed)))
+
+;; Count and every moment.
+(def- moments ((r (res/Result s/Moments str))) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok m) (list (s/moments-count m) (s/moments-mean m) (s/moments-m2 m) (s/moments-m3 m) (s/moments-m4 m)))))
+
+;; Intercept and coefficients.
+(def- model ((r (res/Result s/LinearModel str))) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok m) (list (s/linearmodel-intercept m) (s/linearmodel-coefficients m)))))
+
+;; Statistic, p-value and degrees of freedom.
+(def- tested ((r (res/Result s/Test str))) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok v) (list (s/test-statistic v) (s/test-pvalue v) (s/test-df v)))))
+
+;; One summary of a sample: every descriptive entry point, and quantiles across the whole range.
+(def- describe ((x f64-vec)) -> any
+  (list (moments (s/summarize x)) (s/mean x) (s/variance x 0) (s/variance x 1) (s/variance x 2)
+    (s/stddev x 0) (s/stddev x 1) (s/skewness x) (s/kurtosis x) (s/median x)
+    (quantiles x (list 0.0 0.001 0.01 0.1 0.25 0.3333333333333333 0.5 0.64 0.75 0.9 0.99 0.999 1.0))))
+
+;; Quantiles and percentiles of one sample.
+(def- quantiles ((x f64-vec) (qs (list f64))) -> any
+  (if (null qs) nil
+    (cons (list (s/quantile x (car qs)) (s/percentile x (f64* 100.0 (car qs)))) (quantiles x (cdr qs)))))
+
+;; Moments and order statistics. The large sample is summed in blocks, so the order of the additions is part of
+;; the answer, and the offset samples are where a naive sum of squares would lose everything. The generated samples
+;; hold 9,000 values, past the 8,192 at which the parallel sort starts, and the correlation matrix and bootstrap
+;; are sized past their own cut-offs (65,536 pair rows and 32,768 resampled values), so every parallel entry point here
+;; takes the code that divides the work. Linux runs the parts on worker threads; stock Windows has none and runs them
+;; one after another. The huge samples are scaled, not shifted, because 1e300 plus a value near one is 1e300 again.
+;; At 1e70 all moments fit, at 1e150 the variance still does, and at 1e300 only the mean.
+(def- descriptive-cases () -> str
+  (let* ((x (w/gen 9000 151)) (y (w/gen 9000 152)) (t1 (tied 997 3))
+         (small (w/fv (list 1.0 4.0 2.0 1.0 8.0 3.0 0.0 7.0)))
+         (offset (w/shift x 1.0e9)) (unit (w/gen 500 153)) (huge (f64-vec-scale unit 1.0e150))
+         (table (w/gen 24000 156)) (short (w/gen 600 157)))
+    (cat (w/near "known mean" (w/must (s/mean small)) 3.25 1.0e-15)
+      (w/near "known variance" (w/must (s/variance small 1)) 8.5 1.0e-14)
+      (w/line "small sample" (describe small))
+      (w/line "generated sample" (describe x))
+      (w/line "tied sample" (describe t1))
+      (w/line "offset sample" (describe offset))
+      (w/near "variance grows with the square of the scale"
+        (f64/ (f64/ (w/must (s/variance huge 1)) 1.0e150) 1.0e150) (w/must (s/variance unit 1)) 1.0e-14)
+      (w/line "huge samples" (list (describe (f64-vec-scale unit 1.0e70)) (describe huge) (describe (f64-vec-scale unit 1.0e300))))
+      (w/line "merged moments"
+        (list (moments (s/merge-moments (w/must (s/summarize (w/gen 1234 154))) (w/must (s/summarize (w/gen 3766 155)))))
+          (moments (s/merge-moments (w/must (s/summarize small)) (w/must (s/summarize small))))
+          (moments (s/merge-moments (w/must (s/summarize (w/fv (list 1.0e300)))) (w/must (s/summarize (w/fv (list -1.0e300))))))))
+      (w/line "correlation" (list (s/pearson x y) (s/spearman x y) (s/pearson x x) (s/pearson t1 (tied 997 5))
+                              (s/spearman t1 (tied 997 5))
+                              (s/pearson offset (w/shift y -1.0e9))))
+      (w/holds "parallel spearman agrees with one thread"
+        (w/same? (s/spearman-par x y) (s/spearman x y)) (s/spearman x y))
+      (w/check "parallel correlation matrix agrees with one thread" (s/pearson-matrix-par table 3000 8) (s/pearson-matrix table 3000 8))
+      (w/check "parallel bootstrap agrees with one thread" (s/bootstrap-mean-par short 64 12345) (s/bootstrap-mean short 64 12345))
+      (w/line "bootstrap" (list (s/bootstrap-mean short 64 999)
+                            (s/bootstrap-mean small 1 7) (s/bootstrap-mean small 0 7)))
+      (w/line "one and two values" (list (describe (w/fv (list 3.5))) (describe (w/fv (list 3.5 -2.5)))
+                                     (describe (f64-vec-make 100 1.0)))))))
+
+;; A distribution function over a list of arguments, with each argument kept beside its answer.
+(def- over ((f (fn (f64) any)) (xs (list f64))) -> any
+  (if (null xs) nil (cons (list (car xs) (f (car xs))) (over f (cdr xs)))))
+
+;; Arguments that cross every branch of a special function: both tails, the places series give way to continued
+;; fractions, and the ends of the format.
+(def- spread () -> (list f64)
+  (list -1.0e308 -40.0 -10.0 -5.0 -3.0 -2.0 -1.0 -0.5 -0.1 -1.0e-8 -0.0 0.0 1.0e-8 0.1 0.5 1.0 1.5 2.0 3.0 5.0
+    10.0 40.0 100.0 1000.0 1.0e8 1.0e308))
+
+;; Probabilities, including the ones no quantile can take.
+(def- probs () -> (list f64)
+  (list 0.0 1.0e-12 1.0e-6 0.001 0.01 0.1 0.25 0.5 0.75 0.9 0.99 0.999 0.999999 0.999999999999 1.0 -0.1 1.1))
+
+;; Special functions and distributions, which are long polynomial and continued-fraction chains.
+(def- distribution-cases () -> str
+  (cat (w/near "normal cdf at one" (w/must (s/normal-cdf 1.0)) 0.8413447460685429 1.0e-14)
+    (w/near "normal quantile" (w/must (s/normal-ppf 0.975)) 1.959963984540054 1.0e-12)
+    (w/line "erf erfc lgamma" (list (over (lambda ((x f64)) -> any (s/erf x)) (spread))
+                                 (over (lambda ((x f64)) -> any (s/erfc x)) (spread))
+                                 (over (lambda ((x f64)) -> any (s/lgamma x)) (spread))))
+    (w/line "normal" (list (over (lambda ((x f64)) -> any (s/normal-pdf x)) (spread))
+                       (over (lambda ((x f64)) -> any (s/normal-cdf x)) (spread))
+                       (over (lambda ((p f64)) -> any (s/normal-ppf p)) (probs))))
+    (w/line "student t" (t-cases (list 0.5 1.0 2.0 5.0 30.0 1000.0)))
+    (w/line "chi squared" (chi-cases (list 0.5 1.0 2.0 7.0 50.0 500.0)))
+    (w/line "gamma and beta"
+      (list (over (lambda ((x f64)) -> any (list (s/gamma-cdf x 2.5 1.7) (s/gamma-inc 2.5 x) (s/beta-inc 2.0 5.0 x))) (spread))
+        (over (lambda ((p f64)) -> any (list (s/gamma-ppf p 2.5 1.7) (s/beta-ppf p 2.0 5.0) (s/beta-cdf p 2.0 5.0))) (probs))
+        (over (lambda ((x f64)) -> any (list (s/gamma-cdf x 0.3 0.1) (s/beta-inc 0.5 0.5 x))) (spread))))
+    (w/line "poisson and binomial" (counts (list 0 1 2 5 7 11 20 50 200 1000)))))
+
+;; Student t at each number of degrees of freedom.
+(def- t-cases ((dfs (list f64))) -> any
+  (if (null dfs) nil
+    (cons (list (car dfs) (over (lambda ((x f64)) -> any (s/student-t-cdf x (car dfs))) (spread))
+            (over (lambda ((p f64)) -> any (s/student-t-ppf p (car dfs))) (probs)))
+      (t-cases (cdr dfs)))))
+
+;; Chi squared at each number of degrees of freedom.
+(def- chi-cases ((dfs (list f64))) -> any
+  (if (null dfs) nil
+    (cons (list (car dfs) (over (lambda ((x f64)) -> any (s/chi2-cdf x (car dfs))) (spread))
+            (over (lambda ((p f64)) -> any (s/chi2-ppf p (car dfs))) (probs)))
+      (chi-cases (cdr dfs)))))
+
+;; Discrete distributions at each count.
+(def- counts ((ks (list i64))) -> any
+  (if (null ks) nil
+    (cons (list (car ks) (s/poisson-pmf (car ks) 8.1) (s/poisson-cdf (car ks) 8.1)
+            (s/poisson-pmf (car ks) 0.001) (s/poisson-cdf (car ks) 500.0)
+            (s/binomial-pmf (car ks) 20 0.8) (s/binomial-cdf (car ks) 20 0.8)
+            (s/binomial-pmf (car ks) 1000 0.003) (s/binomial-cdf (car ks) 1000 0.003))
+      (counts (cdr ks)))))
+
+;; Hypothesis tests and regression, on generated samples, tied samples and samples that are nearly degenerate. The
+;; two samples for the parallel rank and KS tests pool to 9,000 values, past the 8,192 at which their shared
+;; parallel sort starts, and the regression design holds 72,000 cells in eight columns, past the 65,536 at which
+;; the parallel Householder QR starts. The known intercept below is -60/547 exactly.
+(def- inference-cases () -> str
+  (let* ((x (w/gen 400 161)) (y (w/shift (w/gen 400 162) 0.2)) (z (w/gen 317 163))
+         (t1 (tied 211 3)) (t2 (tied 197 5))
+         (px (w/gen 4700 174)) (py (w/shift (w/gen 4300 175) 0.2))
+         (design (w/gen 72000 164)) (target (w/gen 9000 165)))
+    (cat (w/near "known welch statistic"
+           (s/test-statistic (w/must (s/welch-t-test (w/fv (list 1.0 4.0 2.0 1.0 8.0 3.0 0.0 7.0))
+                                                      (w/fv (list 2.0 4.0 6.0 20.0 2.0 9.0 8.0)))))
+           -1.5684866207161243 1.0e-12)
+      (w/line "t tests" (list (tested (s/welch-t-test x z)) (tested (s/student-t-test x z)) (tested (s/paired-t-test x y))
+                          (tested (s/welch-t-test t1 t2)) (tested (s/paired-t-test x x))
+                          (tested (s/welch-t-test (w/gen 3 166) (w/gen 4 167)))))
+      (w/line "rank and distribution tests"
+        (list (tested (s/mann-whitney-u x z)) (tested (s/mann-whitney-u t1 t2))
+          (tested (s/mann-whitney-u (w/fv (list 1.0 2.0 6.0)) (w/fv (list 3.0 4.0 9.0))))
+          (tested (s/ks-2sample x z)) (tested (s/ks-2sample t1 t2)) (tested (s/ks-2sample x x))))
+      (w/holds "parallel rank test agrees with one thread"
+        (w/same? (tested (s/mann-whitney-u-par px py)) (tested (s/mann-whitney-u px py))) (tested (s/mann-whitney-u px py)))
+      (w/holds "parallel ks test agrees with one thread"
+        (w/same? (tested (s/ks-2sample-par px py)) (tested (s/ks-2sample px py))) (tested (s/ks-2sample px py)))
+      (w/line "chi square tests"
+        (list (tested (s/chi-square-gof (w/fv (list 8.0 12.0 10.0)) (w/fv (list 10.0 10.0 10.0))))
+          (tested (s/chi-square-gof (w/fv (list 38.0 52.0 47.0 61.0 44.0 55.0 49.0 58.0 41.0 53.0 46.0 56.0)) (f64-vec-make 12 50.0)))
+          (tested (s/chi-square-independence (w/fv (list 17.0 2.0 1.0 6.0 7.0 9.0)) 2 3))
+          (tested (s/chi-square-independence (w/shift (f64-vec-scale (w/gen 60 169) 30.0) 40.0) 6 10))))
+      (w/near "known ols intercept"
+        (s/linearmodel-intercept (w/must (s/ols (w/fv (list 0.0 1.0 1.0 0.0 2.0 1.0 3.0 4.0 4.0 0.0 5.0 2.0))
+                                                 (w/fv (list 2.0 1.0 4.0 9.0 8.0 12.0)) 6 2)))
+        (f64/ -60.0 547.0) 1.0e-14)
+      (w/line "regression" (list (model (s/ols design target 9000 8)) (model (s/ridge design target 9000 8 2.5))
+                             (model (s/ridge design target 9000 8 0.0)) (model (s/ridge design target 9000 8 1.0e6))
+                             (model (s/ols (w/gen 12 170) (w/gen 12 171) 12 1))))
+      (w/check "parallel least squares agrees with one thread" (model (s/ols-par design target 9000 8)) (model (s/ols design target 9000 8)))
+      (w/check "parallel ridge agrees with one thread"
+        (model (s/ridge-par design target 9000 8 2.5)) (model (s/ridge design target 9000 8 2.5)))
+      (w/line "collinear regression"
+        (let ((c (w/gen 100 172)))
+          (list (model (s/ols (interleave c c 100) (w/gen 100 173) 100 2))
+            (model (s/ridge (interleave c c 100) (w/gen 100 173) 100 2 1.0))))))))
+
+;; Two columns side by side, row major.
+(def- interleave ((a f64-vec) (b f64-vec) (n i64)) -> f64-vec (interleave-into a b (f64-vec-make (fx* 2 n) 0.0) 0 n))
+
+;; Rows from i of a two-column design.
+(def- interleave-into ((a f64-vec) (b f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) out
+    (interleave-into a b (f64-vec-set (f64-vec-set out (fx* 2 i) (f64-vec-ref a i)) (fx+ (fx* 2 i) 1) (f64-vec-ref b i))
+      (fx+ i 1) n)))
+
+;; Subnormals, signed zeros and refusals.
+(def- edge-cases () -> str
+  (let* ((empty (f64-vec-make 0 0.0)) (bad (w/fv (list (w/nan) 0.0))) (constant (f64-vec-make 3 1.0)))
+    (cat (w/line "subnormals and signed zeros"
+           (list (describe (w/fv (list (bits->f64 1) (bits->f64 3) -0.0 0.0 (bits->f64 4503599627370495))))
+             (s/normal-cdf (bits->f64 1)) (s/erf (bits->f64 1)) (s/lgamma (bits->f64 1))))
+      (w/line "a count below zero has no probability" (list (s/poisson-pmf -1 2.0) (s/poisson-cdf -1 2.0) (s/binomial-pmf -1 10 0.5)))
+      (w/refused "refusals" (list (s/mean empty) (s/variance bad 0) (s/median bad) (s/pearson constant constant)
+                           (s/skewness constant) (s/normal-cdf (w/inf)) (s/normal-ppf (w/nan)) (s/normal-ppf 1.0)
+                           (s/lgamma -2.0) (s/student-t-ppf 0.5 0.0) (s/chi2-cdf 1.0 -1.0)
+                           (s/poisson-pmf -1 -2.0) (s/poisson-pmf 1 -2.0) (s/binomial-pmf 1 10 1.5)
+                           (model (s/ols constant constant 3 1)) (model (s/ridge constant constant 3 2 1.0))
+                           (tested (s/paired-t-test constant bad)) (tested (s/ks-2sample empty constant))
+                           (s/quantile constant 1.5) (s/variance constant 3) (s/beta-inc 0.0 1.0 0.5))))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (descriptive-cases) (distribution-cases) (inference-cases) (edge-cases))))

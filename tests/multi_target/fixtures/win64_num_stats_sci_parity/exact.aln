@@ -1,0 +1,154 @@
+;;; Decimal and rational cases for win64_num_stats_sci_parity_test.aln. The bridge back to binary64 is what
+;;; ties these to the rest of the suite: a subnormal, a signed zero and a halfway value all have to round the
+;;; same way on both targets.
+
+(import num.decimal :as d)
+(import num.rational :as q)
+(import num.rational_mat :as qm)
+(import result :as res)
+(import ns_show :as w)
+
+;; An exact decimal literal.
+(def- dx ((s str)) -> d/Dec (w/must (d/dec-parse-exact (d/dec-limits-default) s)))
+
+;; A decimal context of the given precision and rounding.
+(def- ctx ((prec i64) (rnd d/Rounding)) -> d/DecCtx (w/must (d/dec-ctx prec rnd)))
+
+;; Every rounding mode, by name.
+(def- modes () -> (list d/Rounding)
+  (list (d/rnd-half-even) (d/rnd-half-up) (d/rnd-half-down) (d/rnd-ceiling) (d/rnd-floor) (d/rnd-up) (d/rnd-down)
+    (d/rnd-05up)))
+
+;; Sign, coefficient, exponent and the three text forms of a decimal.
+(def- dec ((r (res/Result d/Dec str))) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok v) (list (d/dec-sign v) (d/dec-coef v) (d/dec-ex v) (d/dec-nd v) (d/dec-to-sci v) (d/dec-to-eng v)
+                  (d/dec-format v) (d/dec-to-f64 v)))))
+
+;; One operation under every rounding mode.
+(def- rounded ((f (fn (d/DecCtx) any)) (ms (list d/Rounding))) -> any
+  (if (null ms) nil
+    (cons (list (d/dec-rounding-name (car ms)) (f (ctx 12 (car ms)))) (rounded f (cdr ms)))))
+
+;; Decimal arithmetic at several precisions, the transcendental functions, and conversions in both directions.
+(def- decimal-cases () -> str
+  (let* ((c28 (ctx 28 (d/rnd-half-even))) (c50 (ctx 50 (d/rnd-half-even))) (c12 (ctx 12 (d/rnd-half-up))))
+    (cat (w/check "one third to 28 places" (d/dec-to-sci (w/must (d/dec-div c28 (dx "1") (dx "3"))))
+           "0.3333333333333333333333333333")
+      (w/line "decimal arithmetic"
+        (list (dec (d/dec-add c28 (dx "1.20") (dx "3.80"))) (dec (d/dec-sub c28 (dx "1") (dx "1.0000000000000000000000000001")))
+          (dec (d/dec-mul c50 (dx "123456789.987654321") (dx "-987654321.123456789")))
+          (dec (d/dec-div c50 (dx "22") (dx "7"))) (dec (d/dec-div-int c28 (dx "-100") (dx "7")))
+          (dec (d/dec-rem c28 (dx "-100") (dx "7"))) (dec (d/dec-fma c28 (dx "1.1") (dx "2.2") (dx "3.3")))
+          (dec (d/dec-add c28 (dx "1E+999") (dx "1"))) (dec (d/dec-add c28 (dx "1E-999") (dx "-1E-999")))
+          (dec (d/dec-mul c12 (dx "1E+500") (dx "1E+500"))) (dec (d/dec-div c28 (dx "1") (dx "0")))
+          (dec (d/dec-div c28 (dx "0") (dx "0")))))
+      (w/line "rounding modes"
+        (list (rounded (lambda ((c d/DecCtx)) -> any (dec (d/dec-div c (dx "2") (dx "3")))) (modes))
+          (rounded (lambda ((c d/DecCtx)) -> any (dec (d/dec-plus c (dx "-0.1250000000005")))) (modes))
+          (rounded (lambda ((c d/DecCtx)) -> any (dec (d/dec-quantize c (dx "2.675") (dx "0.01")))) (modes))))
+      (w/line "transcendental"
+        (list (dec (d/dec-sqrt c50 (dx "2"))) (dec (d/dec-sqrt c28 (dx "0.000000000001")))
+          (dec (d/dec-sqrt c28 (dx "1E+300"))) (dec (d/dec-exp c50 (dx "1"))) (dec (d/dec-exp c28 (dx "-7.5")))
+          (dec (d/dec-ln c50 (dx "10"))) (dec (d/dec-ln c28 (dx "0.001"))) (dec (d/dec-log10 c28 (dx "12345.6789")))
+          (dec (d/dec-pow c28 (dx "1.5") (dx "17"))) (dec (d/dec-pow c28 (dx "2") (dx "0.5")))
+          (dec (d/dec-pow c28 (dx "0.1") (dx "-30"))) (dec (d/dec-sqrt c28 (dx "-1")))
+          (dec (d/dec-ln c28 (dx "0")))))
+      (w/line "decimal from and to binary64"
+        (list (dec (d/dec-from-f64 0.1)) (dec (d/dec-from-f64 (bits->f64 1))) (dec (d/dec-from-f64 -0.0))
+          (dec (d/dec-from-f64 1.7976931348623157e308)) (dec (d/dec-from-f64 (w/nan))) (dec (d/dec-from-f64 (w/inf)))
+          (d/dec-to-f64 (dx "5E-324")) (d/dec-to-f64 (dx "2.5E-324")) (d/dec-to-f64 (dx "7.5E-324"))
+          (d/dec-to-f64 (dx "-2.5E-324")) (d/dec-to-f64 (dx "1.7976931348623158e308"))
+          (d/dec-to-f64 (dx "0.3000000000000000444089209850062616169452667236328125"))))
+      (w/line "parsing and shape"
+        (list (dec (d/dec-parse-exact (d/dec-limits-default) " 12.50 "))
+          (dec (d/dec-parse-exact (d/dec-limits-default) "_-0.00"))
+          (dec (d/dec-parse-exact (d/dec-limits-default) "1_000.000_001"))
+          (dec (d/dec-parse c28 "NaN")) (dec (d/dec-parse c28 "-Infinity")) (dec (d/dec-parse c28 "1_000"))
+          (dec (d/dec-parse c28 "1e999999999999")) (dec (d/dec-parse c28 "1e-999999999999"))
+          (dec (d/dec-normalize c28 (dx "1.2300"))) (dec (d/dec-round-places c28 (dx "123.456") -1))
+          (d/dec-to-plain (d/dec-limits-default) (dx "1.23E+8"))
+          (d/dec-compare (dx "-0.0") (dx "0.0")) (d/dec-adjusted (dx "1.23E+8"))
+          (dec (res/Ok (d/dec-to-integral (dx "-2.5") (d/rnd-half-even))))
+          (d/dec-to-int (d/dec-limits-default) (dx "-2.5") (d/rnd-floor)))))))
+
+;; An exact rational literal.
+(def- qx ((s str)) -> q/Rat (w/must (q/rat-from-str (q/rat-limits-default) s)))
+
+;; Numerator, denominator, text and the nearest binary64.
+(def- rat ((r (res/Result q/Rat str))) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok v) (list (q/rat-num v) (q/rat-den v) (q/rat-to-str v) (q/rat-to-f64 v)))))
+
+;; Rationals, continued fractions and exact matrices. A Hilbert determinant is a long exact computation whose
+;; answer is one fraction, so nothing about it can be nearly right.
+(def- rational-cases () -> str
+  (let* ((lim (q/rat-limits-default)) (mlim (qm/mat-limits-default))
+         (h6 (w/must (qm/rat-mat-hilbert mlim 6))) (h10 (w/must (qm/rat-mat-hilbert mlim 10))))
+    (cat (w/check "a third plus a sixth" (q/rat-to-str (q/rat-add (qx "1/3") (qx "1/6"))) "1/2")
+      (w/line "rational arithmetic"
+        (list (rat (res/Ok (q/rat-mul (qx "-2/9") (qx "3/4")))) (rat (q/rat-div (qx "22/7") (qx "-355/113")))
+          (rat (q/rat-pow lim (qx "2/3") 40)) (rat (q/rat-pow lim (qx "2/3") -17))
+          (rat (res/Ok (q/rat-sum (list (qx "1/2") (qx "1/3") (qx "1/7") (qx "1/43") (qx "1/1807")))))
+          (rat (res/Ok (q/rat-mediant (qx "1/3") (qx "1/2"))))
+          (rat (q/rat-limit-denom (qx "355/113") 100)) (rat (q/rat-limit-denom (qx "123456789/98765431") 1000))
+          (q/igcd 123456789012345678901234567890 98765432109876543210987654321)
+          (q/ilcm 123456789 987654321)
+          (list (q/rat-floor (qx "-22/7")) (q/rat-ceil (qx "-22/7")) (q/rat-trunc (qx "-22/7")) (q/rat-round (qx "-5/2"))
+            (q/rat-round (qx "5/2")) (q/rat-cmp (qx "22/7") (qx "355/113")))))
+      (w/line "continued fractions"
+        (list (q/rat-cf (qx "355/113")) (q/rat-cf (qx "-1234567/7654321"))
+          (rat (q/rat-from-cf (list 3 7 15 1 292 1 1 1 2)))
+          (convergents (q/rat-convergents (qx "1234567/7654321")))
+          (q/rat-to-fixed lim (qx "22/7") 40) (q/rat-to-fixed lim (qx "-1/3") 20)))
+      (w/line "rational from and to binary64"
+        (list (rat (q/rat-from-f64 0.1)) (rat (q/rat-from-f64 (bits->f64 1))) (rat (q/rat-from-f64 -0.0))
+          (rat (q/rat-from-f64 (w/nan))) (rat (q/rat-from-f64 (w/inf)))
+          (q/rat-to-f64 (w/must (q/rat-make 1 18014398509481984)))
+          (q/rat-to-f64 (w/must (q/rat-make 3 404804506614621236704990693437834614099113299528284236713802716054860679135990693783920767402874248990374155728633623822779617474771586953734026799881477019843034848553132722728933815484186432682479535356945490137124014966849385397236206711298319112681620113024717539104666829230461005064372655017292012526615415482186989568)))
+          (q/rat-to-f64 (w/must (q/rat-make -1 404804506614621236704990693437834614099113299528284236713802716054860679135990693783920767402874248990374155728633623822779617474771586953734026799881477019843034848553132722728933815484186432682479535356945490137124014966849385397236206711298319112681620113024717539104666829230461005064372655017292012526615415482186989568)))
+          (dec (q/rat-to-dec (ctx 30 (d/rnd-half-even)) (qx "22/7")))
+          (rat (q/rat-from-dec lim (dx "0.12345678901234567890")))))
+      (w/line "exact matrices"
+        (list (rat (qm/rat-mat-det mlim h6)) (rat (qm/rat-mat-det mlim h10))
+          (matrix (qm/rat-mat-inv mlim h6)) (matrix (qm/rat-mat-mul mlim h6 (w/must (qm/rat-mat-inv mlim h6))))
+          (rats (qm/rat-mat-solve mlim h6 (list (q/rat-one) (q/rat-zero) (qx "1/2") (q/rat-zero) (qx "-3/7") (q/rat-one))))
+          (reduced (qm/rat-mat-rref mlim (w/must (qm/rat-mat-from-rows mlim
+                                                  (list (list (qx "1/3") (qx "-2/5") (qx "3/7"))
+                                                    (list (qx "2/3") (qx "-4/5") (qx "6/7"))
+                                                    (list (qx "5/1") (qx "-3/7") (qx "1/11")))))))
+          (qm/rat-mat-rank mlim (w/must (qm/rat-mat-from-rows mlim
+                                          (list (list (qx "1/3") (qx "-2/5")) (list (qx "2/3") (qx "-4/5"))))))))
+      (w/refused "rational refusals"
+        (list (rat (q/rat-make 1 0)) (rat (q/rat-div (qx "1/2") (q/rat-zero))) (rat (q/rat-inv (q/rat-zero)))
+          (rat (q/rat-from-str lim "1/0")) (rat (q/rat-from-str lim "not a fraction"))
+          (matrix (qm/rat-mat-inv mlim (w/must (qm/rat-mat-from-rows mlim
+                                                 (list (list (qx "1/3") (qx "-2/5")) (list (qx "2/3") (qx "-4/5"))))))))))))
+
+;; Convergents in text.
+(def- convergents ((xs (list q/Rat))) -> any
+  (if (null xs) nil (cons (q/rat-to-str (car xs)) (convergents (cdr xs)))))
+
+;; A vector of rationals.
+(def- rats ((r (res/Result (list q/Rat) str))) -> any
+  (match r ((res/Err e) (res/Err e)) ((res/Ok xs) (convergents xs))))
+
+;; Shape and every entry of an exact matrix, as fractions.
+(def- matrix ((r (res/Result qm/RatMat str))) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok m) (list (qm/ratmat-rows m) (qm/ratmat-cols m) (rows (qm/rat-mat-to-rows m))))))
+
+;; Rows of fractions in text.
+(def- rows ((rs (list (list q/Rat)))) -> any
+  (if (null rs) nil (cons (convergents (car rs)) (rows (cdr rs)))))
+
+;; A reduced matrix with its pivot columns.
+(def- reduced ((r (res/Result (pair qm/RatMat (list i64)) str))) -> any
+  (match r ((res/Err e) (res/Err e)) ((res/Ok v) (list (matrix (res/Ok (car v))) (cdr v)))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (decimal-cases) (rational-cases))))

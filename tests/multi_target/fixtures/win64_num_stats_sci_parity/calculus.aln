@@ -1,0 +1,199 @@
+;;; Interpolation and quadrature cases for win64_num_stats_sci_parity_test.aln.
+
+(import ml.math_pure :as m)
+(import num.interp :as ip)
+(import num.interp_nd :as nd)
+(import num.interp_spline :as is)
+(import result :as res)
+(import ns_show :as w)
+
+;; Cubic that a not-a-knot spline must reproduce.
+(def- cubic ((x f64)) -> f64
+  (f64+ (f64+ (f64- 1.0 (f64* 2.0 x)) (f64* 0.5 (f64* x x))) (f64* 0.25 (f64* x (f64* x x)))))
+
+;; Map f over lanes from i.
+(def- vmap ((f (fn (f64) f64)) (xs f64-vec) (out !f64-vec) (i i64)) -> f64-vec
+  (if (fx>= i (len xs)) out (vmap f xs (f64-vec-set out i (f (f64-vec-ref xs i))) (fx+ i 1))))
+
+;; Knots, coefficients and the values, derivatives and integrals a spline gives at the query points. The integral
+;; runs over the knots themselves, because several query lists reach outside the domain and an integral taken
+;; between two of those points would only print a refusal.
+(def- spline-shown ((r (res/Result ip/Spline1D str)) (q f64-vec)) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok s) (let ((ks (ip/spline1d-x s)))
+                  (list (ip/spline1d-extrapolate s) ks (ip/spline1d-c s) (ip/spline-eval-vec s q)
+                    (ip/spline-deriv-vec s q 1) (ip/spline-deriv-vec s q 2) (ip/spline-deriv-vec s q 3)
+                    (ip/spline-integrate s (f64-vec-ref ks 0) (f64-vec-ref ks (fx- (len ks) 1))))))))
+
+;; Every boundary condition and every local method, on smooth data, on monotone data with flat stretches, and on
+;; generated knots. Queries sit on knots, between them and outside both ends, where some methods answer NaN.
+(def- spline-cases () -> str
+  (let* ((x (w/fv (list -1.0 -0.3 0.4 1.0 1.7 2.5 3.0))) (y (vmap cubic x (f64-vec-make 7 0.0) 0))
+         (q (w/fv (list -1.4 -1.0 -0.71 0.0 0.4 0.93 2.2 3.0 3.6)))
+         (mx (w/fv (list 0.0 1.0 2.0 3.0 4.0 5.0 6.0))) (my (w/fv (list 0.0 0.1 0.1 2.0 2.05 5.0 5.0)))
+         (mq (w/gen-range 25 -0.5 6.5))
+         (gx (w/gen-range 40 -3.0 5.0)) (gy (w/gen 40 131)) (gq (w/gen-range 97 -3.0 5.0)))
+    (cat (w/near "not-a-knot reproduces a cubic"
+           (ip/spline-eval (w/must (ip/cubic-spline x y 'not-a-knot)) 0.93) (cubic 0.93) 1.0e-12)
+      (w/near "two knots give the line"
+        (ip/spline-eval (w/must (ip/cubic-spline (w/fv (list 0.0 2.0)) (w/fv (list 1.0 5.0)) 'not-a-knot)) 1.5) 4.0 1.0e-14)
+      (w/line "boundary conditions" (list (spline-shown (ip/cubic-spline x y 'not-a-knot) q)
+                                       (spline-shown (ip/cubic-spline x y 'natural) q)
+                                       (spline-shown (ip/cubic-spline x y 'clamped) q)
+                                       (spline-shown (ip/cubic-spline-bc x y 1 -2.25 1 7.75) q)
+                                       (spline-shown (ip/cubic-spline-bc x y 2 0.5 0 0.0) q)
+                                       (spline-shown (ip/hermite-spline x y (w/gen 7 132)) q)))
+      (w/line "local methods" (list (spline-shown (ip/pchip mx my) mq) (spline-shown (ip/akima mx my) mq)
+                                (spline-shown (ip/makima mx my) mq)
+                                (spline-shown (ip/pchip gx gy) gq) (spline-shown (ip/akima gx gy) gq)))
+      (w/line "generated splines" (list (spline-shown (ip/cubic-spline gx gy 'not-a-knot) gq)
+                                    (spline-shown (ip/cubic-spline gx gy 'natural) gq)))
+      (w/line "small and flat" (list (spline-shown (ip/cubic-spline (w/fv (list 0.0 1.0 3.0)) (w/fv (list 1.0 2.0 10.0)) 'not-a-knot) q)
+                                 (spline-shown (ip/pchip mx (f64-vec-make 7 2.5)) mq)
+                                 (spline-shown (ip/cubic-spline mx (f64-vec-make 7 -0.0) 'natural) mq)))
+      (w/line "into a buffer and empty"
+        (list (ip/spline-eval-vec-into (w/must (ip/cubic-spline x y 'not-a-knot)) q (f64-vec-make 9 9.0))
+          (ip/spline-eval-vec (w/must (ip/cubic-spline x y 'not-a-knot)) (f64-vec-make 0 0.0))
+          (ip/interp-max-knots))))))
+
+;; Grid values of f, row major.
+(def- grid-fill ((f (fn (f64 f64) f64)) (x f64-vec) (y f64-vec) (out !f64-vec) (i i64) (j i64)) -> f64-vec
+  (cond
+    ((fx>= i (len x)) out)
+    ((fx>= j (len y)) (grid-fill f x y out (fx+ i 1) 0))
+    (t (grid-fill f x y (f64-vec-set out (fx+ (fx* i (len y)) j) (f (f64-vec-ref x i) (f64-vec-ref y j))) i (fx+ j 1)))))
+
+;; Two-dimensional grids and grids of more dimensions, with each policy for a point outside.
+(def- grid-cases () -> str
+  (let* ((gx (w/fv (list 0.0 0.4 1.0 1.5 2.3 3.0))) (gy (w/fv (list -1.0 -0.2 0.5 1.0 2.0)))
+         (bc (lambda ((a f64) (b f64)) -> f64
+               (f64+ (f64+ (f64- (f64* a (f64* a a)) (f64* 2.0 (f64* (f64* a a) b))) (f64* b (f64* b b))) (f64* a b))))
+         (z (grid-fill bc gx gy (f64-vec-make 30 0.0) 0 0))
+         (g1 (w/must (ip/interp2d-bilinear gx gy z nil))) (g3 (w/must (ip/interp2d-bicubic gx gy z nil)))
+         (g3e (w/must (ip/interp2d-bicubic gx gy z t)))
+         (qx (w/gen-range 23 -0.2 3.2)) (qy (w/gen-range 23 2.1 -1.1))
+         (lim (is/interp-default-limits))
+         (axes (vec (w/gen-range 6 0.0 3.0) (w/gen-range 5 -1.0 2.0) (w/gen-range 4 0.0 1.5))))
+    (cat (w/near "bicubic reproduces a tensor cubic" (ip/interp2d-eval g3 0.7 0.3) (bc 0.7 0.3) 1.0e-12)
+      (w/line "grids" (list (ip/interp2d-eval-vec g1 qx qy) (ip/interp2d-eval-vec g3 qx qy) (ip/interp2d-eval-vec g3e qx qy)
+                        (ip/interp2d-eval g3 3.2 0.0) (ip/interp2d-eval g3 (w/nan) 0.0)))
+      (w/line "generated grid"
+        (let ((g (w/must (ip/interp2d-bicubic (w/gen-range 17 -2.0 4.0) (w/gen-range 13 0.0 3.0) (w/gen 221 141) t))))
+          (ip/interp2d-eval-vec g (w/gen-range 61 -2.5 4.5) (w/gen-range 61 3.5 -0.5))))
+      (w/line "wide span"
+        (let ((g (w/must (ip/interp2d-bilinear (w/fv (list -1.0e308 1.0e308)) (w/fv (list 0.0 1.0))
+                           (w/fv (list 0.0 0.0 10.0 10.0)) nil))))
+          (list (ip/interp2d-eval g 0.0 0.5) (ip/interp2d-eval g 1.0e308 0.5) (ip/interp2d-eval g -1.0e308 0.25))))
+      (w/line "three dimensions" (nd-cases (nd/interp-grid-nd axes (w/gen 120 142) 1 'error lim)
+                                            (nd/interp-grid-nd axes (w/gen 120 142) 1 'clamp lim)
+                                            (nd/interp-grid-nd axes (w/gen 120 142) 1 'extrapolate lim)))
+      (w/line "bicubic gradient"
+        (match (nd/interp-bicubic gx gy z 'not-a-knot 'extrapolate lim)
+          ((res/Err e) (res/Err e))
+          ((res/Ok g) (list (nd/interp-bicubic-gradient g 0.7 0.3) (nd/interp-bicubic-gradient g 3.2 2.1)
+                        (nd/interp-bicubic-gradient-batch g (w/gen 40 143))
+                        (nd/interp-grid-at g (w/fv (list 0.7 0.3)) (i64-vec-from-list (list 1 1)))
+                        (nd/interp-grid-batch g (w/gen 40 144) (i64-vec-from-list (list 0 0)))))))
+      (w/refused "grid refusals" (list (ip/interp2d-eval-vec g3 qx (w/gen-range 22 0.0 1.0))
+                                (ip/interp2d-bicubic gx gy (f64-vec-make 29 0.0) nil)
+                                (ip/interp2d-bilinear (w/fv (list 0.0 0.0 1.0)) gy (f64-vec-make 15 0.0) nil)
+                                (nd-refusal (nd/interp-grid-nd axes (w/gen 119 145) 1 'error lim))
+                                (nd-refusal (nd/interp-grid-nd axes (w/gen 120 145) 2 'error lim)))))))
+
+;; Values and derivatives of three grids that differ only in what they do outside.
+(def- nd-cases ((a (res/Result nd/InterpGrid str)) (b (res/Result nd/InterpGrid str)) (c (res/Result nd/InterpGrid str))) -> any
+  (list (nd-one a) (nd-one b) (nd-one c)))
+
+;; One grid at points inside, on the faces and outside.
+(def- nd-one ((r (res/Result nd/InterpGrid str))) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok g) (list (nd/interp-grid-at g (w/fv (list 1.1 0.2 0.7)) (i64-vec-from-list (list 0 0 0)))
+                  (nd/interp-grid-at g (w/fv (list 0.0 -1.0 0.0)) (i64-vec-from-list (list 0 0 0)))
+                  (nd/interp-grid-at g (w/fv (list 3.0 2.0 1.5)) (i64-vec-from-list (list 0 0 0)))
+                  (nd/interp-grid-at g (w/fv (list 4.0 0.0 0.5)) (i64-vec-from-list (list 0 0 0)))
+                  (nd/interp-grid-at g (w/fv (list 1.1 0.2 0.7)) (i64-vec-from-list (list 1 0 0)))
+                  (nd/interp-grid-batch g (w/gen 90 146) (i64-vec-from-list (list 0 0 0)))))))
+
+;; Error of a grid that must not be built.
+(def- nd-refusal ((r (res/Result nd/InterpGrid str))) -> any
+  (match r ((res/Err e) (res/Err e)) ((res/Ok _) "built")))
+
+;; Value, error estimate, evaluations, panels and status of one integral. The counts show which panels the
+;; adaptive rule chose, which is the part a last-bit difference would change first.
+(def- quad-shown ((r (res/Result ip/QuadResult str))) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok q) (list (ip/quadresult-value q) (ip/quadresult-abserr q) (ip/quadresult-neval q)
+                  (ip/quadresult-nsub q) (ip/quadresult-status q) (ip/quad-status-name (ip/quadresult-status q))))))
+
+;; Smooth, oscillatory, peaked, singular and infinite integrals, plus the vectorized rule.
+(def- quad-cases () -> str
+  (let ((inf (w/inf)))
+    (cat (w/near "sine over a half period"
+           (ip/quadresult-value (w/must (ip/quad (lambda ((x f64)) -> f64 (m/sin x)) 0.0 3.141592653589793 1.0e-13 1.0e-13 50)))
+           2.0 1.0e-12)
+      (w/line "integrals"
+        (list (quad-shown (ip/quad (lambda ((x f64)) -> f64 (f64* x (f64* x (f64* x (f64* x x))))) 0.0 1.0 1.0e-14 1.0e-14 50))
+          (quad-shown (ip/quad (lambda ((x f64)) -> f64 (m/sin x)) 0.0 3.141592653589793 1.0e-13 1.0e-13 50))
+          (quad-shown (ip/quad (lambda ((x f64)) -> f64 (f64/ 1.0 (f64sqrt x))) 0.0 1.0 1.0e-12 1.0e-12 200))
+          (quad-shown (ip/quad (lambda ((x f64)) -> f64 (m/exp (f64- 0.0 x))) 0.0 inf 1.0e-12 1.0e-12 100))
+          (quad-shown (ip/quad (lambda ((x f64)) -> f64 (m/exp (f64- 0.0 (f64* x x)))) (f64- 0.0 inf) inf 1.0e-12 1.0e-12 100))
+          (quad-shown (ip/quad (lambda ((x f64)) -> f64 (m/sin (f64* 50.0 x))) 0.0 1.0 1.0e-12 1.0e-12 200))
+          (quad-shown (ip/quad (lambda ((x f64)) -> f64 (m/exp x)) 1.0 0.0 1.0e-13 1.0e-13 50))
+          (quad-shown (ip/quad (lambda ((x f64)) -> f64 (f64/ 1.0 (f64+ 1.0e-6 (f64* (f64- x 0.37) (f64- x 0.37)))))
+                        0.0 1.0 1.0e-10 1.0e-10 400))
+          (quad-shown (ip/quad (lambda ((x f64)) -> f64 (if (f64< x 0.5) 1.0 2.0)) 0.0 1.0 1.0e-12 1.0e-12 200))
+          (quad-shown (ip/quad m/exp 2.0 2.0 1.0e-10 1.0e-10 10))
+          (quad-shown (ip/quad (lambda ((x f64)) -> f64 (m/log x)) 0.0 1.0 1.0e-12 1.0e-12 200))))
+      (w/line "vectorized rule"
+        (list (quad-shown (ip/quad-vec (lambda ((xs f64-vec)) -> f64-vec (vmap (lambda ((x f64)) -> f64 (m/sin (f64* 7.0 x))) xs (f64-vec-make (len xs) 0.0) 0))
+                            0.0 3.0 1.0e-12 1.0e-12 200))
+          (ip/quad-gk15 (lambda ((x f64)) -> f64 (f64* x x)) 0.0 3.0)
+          (ip/quad-gk15 (lambda ((x f64)) -> f64 (m/exp x)) -1.0 2.0)
+          (ip/quad-gk15-vec (lambda ((xs f64-vec)) -> f64-vec (vmap (lambda ((x f64)) -> f64 (m/exp x)) xs (f64-vec-make (len xs) 0.0) 0)) -1.0 2.0)))
+      (w/line "quad statuses"
+        (list (quad-shown (ip/quad (lambda ((x f64)) -> f64 (w/nan)) 0.0 1.0 1.0e-10 1.0e-10 50))
+          (quad-shown (ip/quad (lambda ((x f64)) -> f64 (f64/ 1.0 (f64sqrt x))) 0.0 1.0 1.0e-14 1.0e-14 3))
+          (ip/quad-status-name 99)))
+      (w/refused "quad refusals"
+        (list (quad-shown (ip/quad m/exp (w/nan) 1.0 1.0e-10 1.0e-10 10))
+          (quad-shown (ip/quad m/exp 0.0 1.0 -1.0 1.0e-10 10))
+          (quad-shown (ip/quad m/exp 0.0 1.0 0.0 0.0 10))
+          (quad-shown (ip/quad m/exp 0.0 1.0 1.0e-10 1.0e-10 0)))))))
+
+;; Extreme scales and hostile knots. A monotone spline through subnormal knots and values does evaluate, and one
+;; at 1e-140 keeps finite coefficients of its own. The spline whose subnormal knots carry ordinary values cannot,
+;; because its derivatives overflow, so that one sits with the refusals where it belongs. Evaluation returns a bare
+;; float and cannot refuse: a NaN argument gives NaN, and a derivative above the third is zero.
+(def- edge-cases () -> str
+  (let* ((x (w/fv (list 0.0 1.0 2.0 3.0))) (y (w/fv (list 1.0 2.0 0.0 1.0))) (q (w/fv (list 0.0 1.5 3.0))))
+    (cat (w/line "extreme scale"
+           (spline-shown (ip/cubic-spline (w/fv (list 0.0 1.0e-300 2.0e-300)) (w/fv (list 0.0 1.0e300 -1.0e300)) 'natural)
+             (w/fv (list 0.0 5.0e-301 1.0e-300 2.0e-300))))
+      (w/line "subnormal and tiny knots"
+        (list (spline-shown (ip/pchip (w/fv (list 0.0 (bits->f64 1) (bits->f64 3) (bits->f64 7)))
+                                      (w/fv (list 0.0 (bits->f64 2) (bits->f64 6) (bits->f64 14))))
+                (w/fv (list 0.0 (bits->f64 2) (bits->f64 5) (bits->f64 7))))
+          (spline-shown (ip/pchip (w/fv (list 0.0 1.0 3.0 7.0)) (w/fv (list 0.0 (bits->f64 2) (bits->f64 3) (bits->f64 9))))
+            (w/fv (list 0.0 2.0 5.0 7.0)))
+          (spline-shown (ip/pchip (w/fv (list 0.0 1.0e-140 3.0e-140 7.0e-140)) (w/fv (list 0.0 2.0e-140 3.0e-140 9.0e-140)))
+            (w/fv (list 0.0 2.0e-140 5.0e-140 7.0e-140)))))
+      (w/line "values without an error" (list (ip/spline-eval (w/must (ip/pchip x y)) (w/nan))
+                                          (ip/spline-deriv (w/must (ip/pchip x y)) 1.5 9)))
+      (w/refused "refusals" (list (spline-shown (ip/pchip (w/fv (list 0.0 (bits->f64 1) (bits->f64 3) 1.0)) y) q)
+                           (spline-shown (ip/cubic-spline (w/fv (list 0.0 1.0 1.0 3.0)) y 'not-a-knot) q)
+                           (spline-shown (ip/pchip (w/fv (list 0.0 2.0 1.0 3.0)) y) q)
+                           (spline-shown (ip/akima x (w/fv (list 1.0 (w/nan) 0.0 1.0))) q)
+                           (spline-shown (ip/makima x (f64-vec-make 3 0.0)) q)
+                           (spline-shown (ip/cubic-spline (f64-vec-make 1 0.0) (f64-vec-make 1 0.0) 'natural) q)
+                           (spline-shown (ip/cubic-spline x y 'periodic) q)
+                           (spline-shown (ip/cubic-spline-bc x y 3 0.0 0 0.0) q)
+                           (spline-shown (ip/cubic-spline-bc x y 1 (w/inf) 0 0.0) q)
+                           (spline-shown (ip/hermite-spline x y (f64-vec-make 3 0.0)) q)
+                           (ip/spline-integrate (w/must (ip/pchip x y)) (w/nan) 1.0))))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (spline-cases) (grid-cases) (quad-cases) (edge-cases))))

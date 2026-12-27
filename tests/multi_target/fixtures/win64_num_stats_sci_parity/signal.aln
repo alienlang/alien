@@ -1,0 +1,207 @@
+;;; Fourier transform and signal processing cases for win64_num_stats_sci_parity_test.aln.
+
+(import num.dsp :as dsp)
+(import num.fft :as fft)
+(import result :as res)
+(import ns_show :as w)
+
+;; Real and imaginary lanes of a spectrum.
+(def- spectrum ((r (res/Result fft/ComplexVec str))) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok c) (list (fft/complex-vec-len c) (fft/complexvec-re c) (fft/complexvec-im c)))))
+
+;; The same, hashed lane by lane.
+(def- spectrum-hashed ((r (res/Result fft/ComplexVec str))) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok c) (list (fft/complex-vec-len c) (w/digest (fft/complexvec-re c)) (w/digest (fft/complexvec-im c))))))
+
+;; A two-dimensional spectrum, hashed.
+(def- matrix-hashed ((r (res/Result fft/ComplexMatrix str))) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok c) (list (fft/complexmatrix-rows c) (fft/complexmatrix-cols c) (w/digest (fft/complexmatrix-re c))
+                  (w/digest (fft/complexmatrix-im c))))))
+
+;; Frames of a time and frequency analysis, hashed.
+(def- frames ((r (res/Result dsp/DspFrames str))) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok f) (list (dsp/dsp-frames-rows f) (dsp/dsp-frames-cols f) (w/digest (dsp/dsp-frames-data f))))))
+
+;; A fallible vector, hashed.
+(def- vec-hashed ((r (res/Result f64-vec str))) -> any
+  (match r ((res/Err e) (res/Err e)) ((res/Ok v) (w/digest v))))
+
+;; Transform of generated complex data of length n, and its inverse.
+(def- round ((n i64) (seed i64)) -> any
+  (let ((c (w/must (fft/complex-vec-new (w/gen n seed) (w/gen n (fx+ seed 1))))))
+    (list n (spectrum-hashed (fft/fft c)) (spectrum-hashed (fft/ifft (w/must (fft/fft c)))))))
+
+;; Lengths for both kinds of plan: powers of two, and every other length, composite or prime, through the Bluestein
+;; chirp transform. Twiddle factors are where a target would drift first. The parallel two-dimensional transform gets
+;; 256 by 256, because its block-tiled pass makes one task per 64 rows or columns and the pool only splits four tasks
+;; or more. That split happens on Linux; stock Windows has no worker threads and runs the same tasks in the caller.
+(def- fft-cases () -> str
+  (let* ((impulse (w/must (fft/complex-vec-from-real (w/fv (list 1.0 0.0 0.0 0.0)))))
+         (x (w/gen 1024 51)) (plan (w/must (fft/fft-plan-create 256))))
+    (cat (w/check "transform of an impulse" (fft/complexvec-re (w/must (fft/fft impulse))) (f64-vec-make 4 1.0))
+      (w/near "direct current bin"
+        (f64-vec-ref (fft/complexvec-re (w/must (fft/fft-real (f64-vec-make 16 0.25)))) 0) 4.0 1.0e-14)
+      (w/line "short lengths" (list (spectrum (fft/fft-real (w/gen 1 52))) (spectrum (fft/fft-real (w/gen 2 53)))
+                                 (spectrum (fft/fft-real (w/gen 3 54))) (spectrum (fft/fft-real (w/gen 5 55)))
+                                 (spectrum (fft/fft-real (w/gen 7 56))) (spectrum (fft/fft-real (w/gen 13 57)))))
+      (w/line "both plan kinds" (list (round 16 58) (round 27 59) (round 25 60) (round 49 61) (round 60 62)
+                              (round 97 63) (round 128 64) (round 225 65) (round 256 66) (round 360 67)
+                              (round 509 68) (round 1024 69) (round 1536 70) (round 4096 71)))
+      (w/line "large" (list (round 65536 72) (round 45007 73)))
+      (w/line "real transforms" (list (spectrum-hashed (fft/rfft x)) (spectrum-hashed (fft/rfft (w/gen 999 74)))
+                                  (spectrum (fft/rfft (w/gen 17 75)))
+                                  (vec-hashed (fft/irfft (w/must (fft/rfft x)) 1024))
+                                  (vec-hashed (fft/irfft (w/must (fft/rfft (w/gen 999 74))) 999))))
+      (w/holds "a plan gives the unplanned answer"
+        (equal (spectrum-hashed (fft/fft-with-plan (w/must (fft/complex-vec-from-real (w/gen 256 76))) plan))
+               (spectrum-hashed (fft/fft (w/must (fft/complex-vec-from-real (w/gen 256 76))))))
+        (list (fft/fftplan-n plan) (fft/fftplan-kind plan)))
+      (w/line "plans" (list (plan-of 1) (plan-of 97) (plan-of 360) (plan-of 4096) (plan-of 0) (plan-of -8)
+                        (spectrum-hashed (fft/ifft-with-plan (w/must (fft/complex-vec-from-real (w/gen 256 77))) plan))
+                        (spectrum (fft/fft-with-plan (w/must (fft/complex-vec-from-real (w/gen 128 78))) plan))))
+      (w/line "two dimensions" (list (matrix-hashed (fft/fft2 (w/must (fft/complex-matrix-new 64 48 (w/gen 3072 79) (w/gen 3072 80)))))
+                                 (matrix-hashed (fft/fft2 (w/must (fft/complex-matrix-new 31 29 (w/gen 899 81) (w/gen 899 82)))))
+                                 (matrix-hashed (fft/ifft2 (w/must (fft/fft2 (w/must (fft/complex-matrix-new 32 32 (w/gen 1024 83) (w/gen 1024 84)))))))
+                                 (matrix-hashed (fft/fft2 (w/must (fft/complex-matrix-new 1 64 (w/gen 64 85) (w/gen 64 86)))))
+                                 (matrix-hashed (fft/fft2 (w/must (fft/complex-matrix-new 64 1 (w/gen 64 87) (w/gen 64 88)))))))
+      (let* ((big (w/must (fft/complex-matrix-new 256 256 (w/gen 65536 89) (w/gen 65536 90))))
+             (serial (matrix-hashed (fft/fft2 big))))
+        (w/holds "parallel two dimensions agree with one thread" (w/same? (matrix-hashed (fft/fft2-par big)) serial) serial))
+      (w/line "short time" (let ((s (w/must (fft/stft (w/gen 8192 91) 512 128 (w/must (dsp/dsp-window 'hann 512 0.0))))))
+                         (list (fft/stftresult-frames s) (fft/stftresult-bins s) (w/digest (fft/stftresult-re s))
+                           (w/digest (fft/stftresult-im s)) (vec-hashed (fft/stft-magnitude s))))))))
+
+;; Length and kind of a plan, or its error.
+(def- plan-of ((n i64)) -> any
+  (match (fft/fft-plan-create n)
+    ((res/Err e) (res/Err e))
+    ((res/Ok p) (list (fft/fftplan-n p) (fft/fftplan-kind p)))))
+
+;; Coefficients of a filter of sections.
+(def- sos ((r (res/Result dsp/Sos str))) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok s) (list (dsp/dsp-sos-sections s) (dsp/dsp-sos-stable-p s) (dsp/dsp-sos-coefs s) (dsp/dsp-sos-zi s)))))
+
+;; Windows, designed filters and their response to noise and to an impulse. A recursive filter carries one state
+;; through every sample, so nothing here can hide a difference.
+(def- filter-cases () -> str
+  (let* ((x (w/gen 4096 101)) (tone (w/must (dsp/dsp-osc-sine 440.0 48000.0 4096 0.3)))
+         (butter (w/must (dsp/dsp-butter-sos 8 1000.0 48000.0 'lowpass))))
+    (cat (w/near "lowpass gain at its corner"
+           (dsp/dsp-sos-gain-at (w/must (dsp/dsp-sos-new (w/must (dsp/dsp-biquad-coeffs 'lowpass 48000.0 1000.0 2.0 0.0))))
+                                1000.0 48000.0)
+           2.0 1.0e-9)
+      (w/line "windows" (list (vec-hashed (dsp/dsp-window 'hann 257 0.0)) (vec-hashed (dsp/dsp-window 'hamming 256 0.0))
+                          (vec-hashed (dsp/dsp-window 'blackman 255 0.0)) (vec-hashed (dsp/dsp-window 'kaiser 256 8.6))
+                          (dsp/dsp-window 'hann 8 0.0) (dsp/dsp-window 'hann 1 0.0) (dsp/dsp-window 'bogus 8 0.0)
+                          (dsp/dsp-window 'hann 0 0.0)))
+      (w/line "biquads" (biquads (list 'lowpass 'highpass 'bandpass 'notch 'allpass 'peaking 'lowshelf 'highshelf) x))
+      (w/line "butterworth" (list (sos (res/Ok butter)) (sos (dsp/dsp-butter-sos 3 100.0 2000.0 'lowpass))
+                              (sos (dsp/dsp-butter-sos 4 4000.0 48000.0 'highpass))
+                              (sos (dsp/dsp-butter-sos 12 8000.0 48000.0 'lowpass))
+                              (sos (dsp/dsp-butter-sos 1 1000.0 48000.0 'lowpass))
+                              (vec-hashed (dsp/dsp-sos-filter butter x))
+                              (vec-hashed (dsp/dsp-sos-filter butter tone))
+                              (vec-hashed (dsp/dsp-sos-filtfilt butter x))
+                              (dsp/dsp-sos-gain-at butter 0.0 48000.0) (dsp/dsp-sos-gain-at butter 1000.0 48000.0)
+                              (dsp/dsp-sos-gain-at butter 23999.0 48000.0)))
+      (w/line "finite impulse response"
+        (let ((h (w/must (dsp/dsp-firwin 129 (list 4000.0) 48000.0 'hamming 0.0 t))))
+          (list h (vec-hashed (dsp/dsp-firwin 101 (list 6000.0) 48000.0 'kaiser 8.0 nil))
+            (vec-hashed (dsp/dsp-firwin 128 (list 3000.0 9000.0) 48000.0 'blackman 0.0 nil))
+            (vec-hashed (dsp/dsp-firwin-kaiser 91 (list 5000.0) 48000.0 500.0 t))
+            (dsp/dsp-kaiserord 60.0 500.0 48000.0) (vec-hashed (dsp/dsp-fir-filter h x))
+            (vec-hashed (dsp/dsp-fir-filter h tone)))))
+      (w/line "convolution" (list (vec-hashed (dsp/dsp-convolve-direct (w/gen 300 102) (w/gen 57 103)))
+                              (vec-hashed (dsp/dsp-fft-convolve (w/gen 5000 104) (w/gen 333 105)))
+                              (vec-hashed (dsp/dsp-fft-convolve-mode (w/gen 5000 104) (w/gen 333 105) 'same))
+                              (vec-hashed (dsp/dsp-fft-convolve-mode (w/gen 5000 104) (w/gen 333 105) 'valid))
+                              (dsp/dsp-fft-convolve-mode (w/gen 10 106) (w/gen 20 107) 'valid)
+                              (dsp/dsp-convolve-direct (w/fv (list 1.0 2.0 3.0)) (w/fv (list 4.0 5.0)))))
+      (w/check "known convolution" (dsp/dsp-convolve-direct (w/fv (list 1.0 2.0 3.0)) (w/fv (list 4.0 5.0)))
+        (res/Ok (w/fv (list 4.0 13.0 22.0 15.0))))
+      (w/line "resampling" (list (vec-hashed (dsp/dsp-resample-poly x 3 2)) (vec-hashed (dsp/dsp-resample-poly x 2 3))
+                             (vec-hashed (dsp/dsp-resample-poly-scipy x 4 3))
+                             (vec-hashed (dsp/dsp-resample-poly-kaiser x 3 2 10 5.0))
+                             (vec-hashed (dsp/dsp-resample-poly tone 1 1))
+                             (dsp/dsp-resample-poly x 0 2))))))
+
+;; Each biquad kind: coefficients, gain at three frequencies, and its response to noise.
+(def- biquads ((kinds (list sym)) (x f64-vec)) -> any
+  (if (null kinds) nil
+    (let ((c (w/must (dsp/dsp-biquad-coeffs (car kinds) 48000.0 1500.0 1.4 5.0))))
+      (cons (list (car kinds) c (vec-hashed (dsp/dsp-biquad-filter c x))
+              (dsp/dsp-sos-gain-at (w/must (dsp/dsp-sos-new c)) 0.0 48000.0)
+              (dsp/dsp-sos-gain-at (w/must (dsp/dsp-sos-new c)) 1500.0 48000.0)
+              (dsp/dsp-sos-gain-at (w/must (dsp/dsp-sos-new c)) 23999.0 48000.0))
+        (biquads (cdr kinds) x)))))
+
+;; Spectral analysis, pitch, oscillators, dynamics and levels. The long signal holds 131,072 samples, which is
+;; 257 frames of 2,048 for the parallel spectrogram, past the 262,144 work units at which it splits, and well past the
+;; 400 ms that integrated loudness needs before it will measure anything.
+(def- analysis-cases () -> str
+  (let* ((x (w/gen 16384 111)) (long (w/gen 131072 113)) (tone (w/must (dsp/dsp-osc-sine 220.0 48000.0 16384 0.0))))
+    (cat (w/near "pitch of a tone" (w/must (dsp/dsp-yin-pitch tone 48000.0 60.0 2000.0 0.1)) 220.0 0.001)
+      (w/line "spectrograms" (list (frames (dsp/dsp-stft-power x 2048 512)) (frames (dsp/dsp-stft-power tone 512 128))
+                               (frames (dsp/dsp-mel-filterbank 22050.0 2048 128 0.0 11025.0 nil t))
+                               (frames (dsp/dsp-mel-spectrogram x 22050.0 2048 512 128 0.0 11025.0 nil))
+                               (frames (dsp/dsp-mel-spectrogram x 48000.0 1024 256 40 50.0 20000.0 t))
+                               (frames (dsp/dsp-mfcc x 22050.0 20 2048 512 128))
+                               (frames (dsp/dsp-power-to-db (w/must (dsp/dsp-stft-power x 512 128)) 1.0 1.0e-10 80.0))))
+      (w/holds "parallel spectrogram agrees with one thread"
+        (w/same? (frames (dsp/dsp-stft-power-par long 2048 512)) (frames (dsp/dsp-stft-power long 2048 512)))
+        (frames (dsp/dsp-stft-power long 2048 512)))
+      (w/line "pitch and scales" (list (dsp/dsp-yin-pitch x 48000.0 60.0 2000.0 0.05)
+                                   (vec-hashed (dsp/dsp-yin-track tone 48000.0 4096 2048 60.0 2000.0 0.1))
+                                   (dsp/dsp-hz-to-mel 3456.0 nil) (dsp/dsp-hz-to-mel 3456.0 t)
+                                   (dsp/dsp-mel-to-hz 2500.0 nil) (dsp/dsp-mel-to-hz 2500.0 t)
+                                   (dsp/dsp-db-to-amp -6.0) (dsp/dsp-amp-to-db 0.5) (dsp/dsp-amp-to-db 0.0)
+                                   (dsp/dsp-bessel-i0 3.5) (dsp/dsp-bessel-i0 0.0) (dsp/dsp-bessel-i0 700.0)))
+      (w/line "oscillators and envelope" (list (vec-hashed (dsp/dsp-osc-blep-saw 220.0 48000.0 4096))
+                                           (vec-hashed (dsp/dsp-osc-blep-square 220.0 48000.0 4096 0.3))
+                                           (vec-hashed (dsp/dsp-adsr 0.01 0.1 0.7 0.2 48000.0 20000 30000))))
+      (w/line "levels" (list (dsp/dsp-rms x) (dsp/dsp-peak x) (dsp/dsp-rms-dbfs x) (dsp/dsp-peak-dbfs x)
+                         (dsp/dsp-snr-db x tone) (dsp/dsp-thd tone 48000.0 220.0 5) (dsp/dsp-lufs long 48000.0)
+                         (sos (dsp/dsp-k-weighting 48000.0))
+                         (vec-hashed (dsp/dsp-compress x 48000.0 -18.0 4.0 6.0 5.0 80.0 0.0 'rms))
+                         (vec-hashed (dsp/dsp-limit x 48000.0 -3.0 50.0 5.0))))
+      (w/line "wave file" (match (dsp/dsp-wav-encode (w/gen 64 112) 48000 16)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok bytes) (list (len bytes) (dsp/dsp-wav-decode-mono bytes))))))))
+
+;; Subnormals, silence, huge samples and refusals.
+(def- edge-cases () -> str
+  (let ((quiet (f64-vec-make 64 (bits->f64 1))) (silence (f64-vec-make 1024 0.0))
+        (loud (f64-vec-make 64 1.0e308)))
+    (cat (w/line "silence and subnormals" (list (spectrum-hashed (fft/fft-real silence)) (spectrum (fft/fft-real quiet))
+                                            (dsp/dsp-rms silence) (dsp/dsp-rms-dbfs silence) (dsp/dsp-lufs (f64-vec-make 24000 0.0) 48000.0)
+                                            (vec-hashed (dsp/dsp-fir-filter (w/gen 31 121) quiet))
+                                            (frames (dsp/dsp-stft-power silence 256 64))))
+      (w/line "huge samples" (list (spectrum-hashed (fft/fft-real loud)) (dsp/dsp-rms loud) (dsp/dsp-peak loud)
+                               (vec-hashed (dsp/dsp-convolve-direct loud (w/gen 8 122)))))
+      (w/line "a short signal and the limit" (list (frames (dsp/dsp-stft-power (w/gen 100 126) 2048 512)) (fft/fft-max-len)))
+      (w/refused "refusals" (list (spectrum (fft/fft-real (f64-vec-make 0 0.0)))
+                           (spectrum (fft/fft-real (w/fv (list 1.0 (w/nan) 2.0 3.0))))
+                           (spectrum (fft/fft-real (w/fv (list 1.0 (w/inf) 2.0 3.0))))
+                           (fft/complex-vec-new (w/gen 4 123) (w/gen 5 124))
+                           (matrix-hashed (fft/complex-matrix-new 0 4 (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)))
+                           (fft/irfft (w/must (fft/rfft (w/gen 64 125))) 63)
+                           (sos (dsp/dsp-butter-sos 0 100.0 2000.0 'lowpass))
+                           (sos (dsp/dsp-butter-sos 4 24000.0 48000.0 'lowpass))
+                           (dsp/dsp-biquad-coeffs 'wah 48000.0 1000.0 1.0 0.0)
+                           (dsp/dsp-biquad-coeffs 'lowpass 48000.0 1000.0 0.0 0.0)
+                           (vec-hashed (dsp/dsp-firwin 64 (list 6000.0) 48000.0 'hamming 0.0 nil))
+                           (dsp/dsp-yin-pitch (w/gen 64 127) 48000.0 60.0 2000.0 0.1))))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (fft-cases) (filter-cases) (analysis-cases) (edge-cases))))

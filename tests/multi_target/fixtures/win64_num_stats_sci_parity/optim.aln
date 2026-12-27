@@ -1,0 +1,511 @@
+;;; Optimization, automatic differentiation and nonlinear least squares cases for
+;;; win64_num_stats_sci_parity_test.aln.
+
+(import ml.math_pure :as m)
+(import num.autodiff :as ad)
+(import num.autodiff_rev :as rev)
+(import num.autodiff_vec :as vrev)
+(import num.nlsq :as lm)
+(import num.optim :as o)
+(import result :as res)
+(import ns_show :as w)
+
+;; Square of a float.
+(def- sq ((x f64)) -> f64 (f64* x x))
+
+;; Rosenbrock over every adjacent pair, from i.
+(def- rosen-from ((x f64-vec) (i i64) (sum f64)) -> f64
+  (if (fx>= i (fx- (len x) 1)) sum
+    (let* ((a (f64-vec-ref x i)) (b (f64-vec-ref x (fx+ i 1))))
+      (rosen-from x (fx+ i 1) (f64+ sum (f64+ (sq (f64- a 1.0)) (f64* 100.0 (sq (f64- b (sq a))))))))))
+
+;; Rosenbrock value.
+(def- rosen-value ((x f64-vec)) -> f64 (rosen-from x 0 0.0))
+
+;; Its gradient lanes from i, carrying the term from the pair behind.
+(def- rosen-grad ((x f64-vec) (i i64) (last f64) (g !f64-vec)) -> f64-vec
+  (if (fx>= i (fx- (len x) 1)) (f64-vec-set g i last)
+    (let* ((a (f64-vec-ref x i)) (r (f64- (f64-vec-ref x (fx+ i 1)) (sq a))))
+      (rosen-grad x (fx+ i 1) (f64* 200.0 r)
+        (f64-vec-set g i (f64+ last (f64- (f64* 2.0 (f64- a 1.0)) (f64* (f64* 400.0 a) r))))))))
+
+;; Rosenbrock with its analytic gradient.
+(def- rosen ((x f64-vec)) -> o/Evaluation
+  (o/make-evaluation (rosen-value x) (rosen-grad x 0 0.0 (f64-vec-make (len x) 0.0))))
+
+;; Beale's function, whose minimum is at (3, 0.5).
+(def- beale ((x f64-vec)) -> f64
+  (let* ((a (f64-vec-ref x 0)) (b (f64-vec-ref x 1)) (c (sq b)))
+    (f64+ (f64+ (sq (f64+ 1.5 (f64* a (f64- b 1.0)))) (sq (f64+ 2.25 (f64* a (f64- c 1.0)))))
+      (sq (f64+ 2.625 (f64* a (f64- (f64* c b) 1.0)))))))
+
+;; Himmelblau's function, with four minima.
+(def- himmel ((x f64-vec)) -> f64
+  (let ((a (f64-vec-ref x 0)) (b (f64-vec-ref x 1)))
+    (f64+ (sq (f64- (f64+ (sq a) b) 11.0)) (sq (f64- (f64+ a (sq b)) 7.0)))))
+
+;; A rotated quadratic with its gradient.
+(def- quadratic ((x f64-vec)) -> o/Evaluation
+  (let ((a (f64-vec-ref x 0)) (b (f64-vec-ref x 1)))
+    (o/make-evaluation (f64+ (sq (f64+ a b)) (sq b))
+      (w/fv (list (f64* 2.0 (f64+ a b)) (f64* 2.0 (f64+ a (f64* 2.0 b))))))))
+
+;; Point, value and iterations of one solve.
+(def- solved ((r (res/Result o/Solution str))) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok s) (list (o/solution-iterations s) (o/solution-value s) (o/solution-x s)))))
+
+;; Scalar and multivariate optimizers and linear programming. The iteration counts print beside the points,
+;; because a line search that differed in its last bit would stop somewhere else.
+(def- optimizer-cases () -> str
+  (let* ((start (w/fv (list -1.2 1.0))) (second (w/fv (list 1.4 1.0)))
+         (far (f64-vec-make 100 0.7)) (near (f64-vec-make 100 0.998)))
+    (cat (w/near "brent root of x squared minus two"
+           (w/must (o/brent-root (lambda ((z f64)) -> f64 (f64- (sq z) 2.0)) 0.0 2.0 1.0e-13 128))
+           1.4142135623730951 1.0e-13)
+      (w/line "scalar"
+        (list (o/brent-root (lambda ((z f64)) -> f64 (m/cos z)) 0.0 3.0 1.0e-14 128)
+          (o/brent-root (lambda ((z f64)) -> f64 (f64- (m/exp z) 1000.0)) 0.0 20.0 1.0e-13 128)
+          (o/brent-root (lambda ((z f64)) -> f64 (f64* z (f64* z z))) -1.0 2.0 1.0e-14 200)
+          (o/brent-min (lambda ((z f64)) -> f64 (sq (f64- z 0.78))) -2.0 3.0 1.0e-13 128)
+          (o/brent-min (lambda ((z f64)) -> f64 (f64+ (m/sin (f64* 5.0 z)) (sq z))) -2.0 2.0 1.0e-13 200)
+          (o/brent-min (lambda ((z f64)) -> f64 z) -2.0 3.0 1.0e-13 128)
+          (o/brent-min (lambda ((z f64)) -> f64 (if (f64< z 0.0) (f64- 0.0 z) z)) -1.0 3.0 1.0e-13 200)))
+      (w/line "l-bfgs" (list (solved (o/lbfgs-minimize rosen start 10 1.0e-7 3000))
+                          (solved (o/lbfgs-minimize rosen far 12 1.0e-7 5000))
+                          (solved (o/lbfgs-minimize quadratic start 10 1.0e-7 5000))
+                          (solved (o/lbfgs-minimize rosen start 1 1.0e-7 3000))
+                          (solved (o/lbfgs-minimize rosen start 10 1.0e-7 3))))
+      (w/line "conjugate gradient" (list (solved (o/cg-minimize quadratic start 1.0e-7 3000))
+                                      (solved (o/cg-minimize rosen start 1.0e-7 5000))
+                                      (solved (o/cg-minimize rosen (f64-vec-make 20 0.5) 1.0e-7 5000))))
+      (w/line "nelder mead" (list (solved (o/nelder-mead rosen-value start 0.05 1.0e-9 5000))
+                              (solved (o/nelder-mead beale second 0.05 1.0e-9 5000))
+                              (solved (o/nelder-mead himmel second 0.05 1.0e-9 5000))
+                              (solved (o/nelder-mead himmel (w/fv (list -3.0 -3.0)) 0.2 1.0e-9 5000))
+                              (solved (o/nelder-mead rosen-value near 0.005 1.0e-6 300000))))
+      (w/line "linear programs"
+        (list (lp (o/lp-simplex (w/fv (list 1.0 1.0 1.0 0.0 0.0 1.0)) (w/fv (list 4.0 2.0 3.0)) (w/fv (list 3.0 2.0)) 1.0e-10 100))
+          (lp (o/lp-simplex (w/fv (list -1.0 1.0)) (w/fv (list -1.0 3.0)) (w/fv (list 1.0)) 1.0e-10 100))
+          (lp (o/lp-simplex (w/fv (list 0.5 -5.5 -2.5 9.0 0.5 -1.5 -0.5 1.0 1.0 0.0 0.0 0.0))
+                (w/fv (list 0.0 0.0 1.0)) (w/fv (list 10.0 -57.0 -9.0 -24.0)) 1.0e-10 100))
+          (lp (o/lp-simplex (w/shift (w/gen 200 231) 1.5) (f64-vec-make 20 20.0) (w/gen 10 232) 1.0e-10 1000))
+          (lp (o/lp-simplex (w/fv (list -1.0 1.0)) (w/fv (list -2.0 1.0)) (w/fv (list 1.0)) 1.0e-10 100))
+          (lp (o/lp-simplex (w/fv (list -1.0)) (w/fv (list 1.0)) (w/fv (list 1.0)) 1.0e-10 100)))))))
+
+;; One linear program answer.
+(def- lp ((r (res/Result o/LPSolution str))) -> any
+  (match r ((res/Err e) (res/Err e)) ((res/Ok s) (list (o/lpsolution-value s) (o/lpsolution-x s)))))
+
+;; Value and derivative of a dual number.
+(def- dual ((d ad/Dual)) -> any (list (ad/dual-val d) (ad/dual-dot d)))
+
+;; Value, both first derivatives and the mixed second of a hyper-dual number.
+(def- hyper ((d ad/HyperDual)) -> any
+  (list (ad/hyperdual-v d) (ad/hyperdual-d1 d) (ad/hyperdual-d2 d) (ad/hyperdual-d12 d)))
+
+;; Names of the unary rules.
+(def- unary-ops () -> (list sym) (list 'neg 'exp 'log 'sqrt 'sin 'cos 'tan 'tanh 'sigmoid 'softplus 'atan 'abs))
+
+;; Names of the binary rules.
+(def- binary-ops () -> (list sym) (list 'add 'sub 'mul 'div 'pow 'atan2 'hypot 'min 'max))
+
+;; Every unary rule at each point, in forward and hyper-dual form.
+(def- unary-rules ((ops (list sym)) (xs (list f64))) -> any
+  (if (null ops) nil
+    (cons (list (car ops) (unary-at (car ops) xs)) (unary-rules (cdr ops) xs))))
+
+;; One rule at each point.
+(def- unary-at ((op sym) (xs (list f64))) -> any
+  (if (null xs) nil
+    (cons (list (car xs) (dual (ad/dual-unary op (ad/make-dual (car xs) 1.0)))
+            (hyper (ad/hyper-unary op (ad/make-hyperdual (car xs) 1.0 0.25 0.0))))
+      (unary-at op (cdr xs)))))
+
+;; Every binary rule at each pair.
+(def- binary-rules ((ops (list sym))) -> any
+  (if (null ops) nil
+    (cons (list (car ops)
+            (dual (ad/dual-binary (car ops) (ad/make-dual 1.7 1.0) (ad/make-dual 0.6 -0.5)))
+            (dual (ad/dual-binary (car ops) (ad/make-dual -2.0 1.0) (ad/make-dual 3.0 0.25)))
+            (dual (ad/dual-binary (car ops) (ad/make-dual 0.0 1.0) (ad/make-dual 0.0 1.0)))
+            (dual (ad/dual-binary (car ops) (ad/make-dual 1.0e200 1.0) (ad/make-dual 1.0e-200 1.0)))
+            (hyper (ad/hyper-binary (car ops) (ad/make-hyperdual 1.7 1.0 0.0 0.0) (ad/make-hyperdual 0.6 0.0 1.0 0.0))))
+      (binary-rules (cdr ops)))))
+
+;; Residuals with shared and mixed partials.
+(def- vector-dual ((x (vec ad/Dual))) -> (vec ad/Dual)
+  (let ((a (at x 0)) (b (at x 1)))
+    (vec (ad/dual-mul a b) (ad/dual-atan2 b a) (ad/dual-softplus (ad/dual-sub a b)))))
+
+;; The same residuals on a tape.
+(def- vector-tape ((t0 rev/Tape) (_n i64)) -> rev/TapeOutputs
+  (let* ((t1 (rev/ad-tape-mul t0 0 1)) (t2 (rev/ad-tape-atan2 t1 1 0))
+         (t3 (rev/ad-tape-sub t2 0 1)) (t4 (rev/ad-tape-softplus t3 (rev/ad-tape-last t3))))
+    (rev/make-tapeoutputs t4 (i32-vec-from-list (list 2 3 5)))))
+
+;; A scalar function of duals with most of the rules in one chain.
+(def- chain-dual ((x (vec ad/Dual))) -> ad/Dual
+  (let* ((a (at x 0)) (b (at x 1)) (c (at x 2)))
+    (ad/dual-add
+      (ad/dual-mul (ad/dual-sin (ad/dual-mul a b)) (ad/dual-exp (ad/dual-neg (ad/dual-sq c))))
+      (ad/dual-div (ad/dual-hypot a c) (ad/dual-add (ad/make-dual 2.0 0.0) (ad/dual-sigmoid b))))))
+
+;; The same chain in hyper-duals.
+(def- chain-hyper ((x (vec ad/HyperDual))) -> ad/HyperDual
+  (let* ((a (at x 0)) (b (at x 1)) (c (at x 2)))
+    (ad/hyper-add
+      (ad/hyper-mul (ad/hyper-sin (ad/hyper-mul a b)) (ad/hyper-exp (ad/hyper-neg (ad/hyper-sq c))))
+      (ad/hyper-div (ad/hyper-hypot a c) (ad/hyper-add (ad/make-hyperdual 2.0 0.0 0.0 0.0) (ad/hyper-sigmoid b))))))
+
+;; Values and a Jacobian.
+(def- jacobian ((r (res/Result ad/AdJacobian str))) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok j) (list (ad/adjacobian-values j) (ad/adjacobian-jacobian j)))))
+
+;; Forward, reverse and second-order differentiation, including the points where a rule is not smooth.
+(def- autodiff-cases () -> str
+  (let* ((l (ad/ad-limits)) (x (w/fv (list 3.0 4.0))) (p (w/fv (list 0.7 -1.3 0.4))))
+    (cat (w/near "known jacobian entry"
+           (f64-vec-ref (ad/adjacobian-jacobian (w/must (ad/ad-fwd-jacobian vector-dual x 3 l))) 2) -0.16 1.0e-14)
+      (w/line "unary rules"
+        (unary-rules (unary-ops) (list -3.0 -0.5 -0.0 0.0 (bits->f64 1) 0.25 1.0 5.0 100.0 700.0)))
+      (w/line "binary rules" (binary-rules (binary-ops)))
+      (w/line "gradients and jacobians"
+        (list (jacobian (ad/ad-fwd-jacobian vector-dual x 3 l)) (jacobian (rev/ad-rev-jacobian vector-tape x 3 l))
+          (rev/ad-rev-vjp vector-tape x (w/fv (list 2.0 3.0 -1.0)) l)
+          (ad/ad-fwd-grad chain-dual p l) (ad/ad-fwd-eval vector-dual x 3 l)
+          (match (ad/ad-jvp vector-dual x (w/fv (list 0.25 -0.75)) 3 l)
+            ((res/Err e) (res/Err e))
+            ((res/Ok j) (list (ad/adjvp-values j) (ad/adjvp-tangent j))))))
+      (w/line "second order" (list (ad/ad-hessian chain-hyper p l) (rev/ad-hvp chain-hyper p (w/fv (list 1.0 -2.0 0.5)) l)
+                               (ad/ad-hessian chain-hyper (w/fv (list 0.0 0.0 0.0)) l)))
+      (w/line "wide gradient" (ad/ad-fwd-grad rosen-dual (w/gen 20 241) l))
+      (tape-cases l)
+      (w/line "vector tape" (vector-tape-cases l))
+      (vector-rule-cases (vector-ops) l)
+      (w/check "default limits are valid" (ad/ad-limits-valid? l) t)
+      (w/refused "autodiff refusals"
+        (list (ad/ad-fwd-grad chain-dual (w/fv (list (w/nan) 0.0 0.0)) l)
+          (ad/ad-fwd-grad chain-dual (f64-vec-make 0 0.0) l)
+          (jacobian (ad/ad-fwd-jacobian vector-dual x 2 l)))))))
+
+;; Appends one rule on the two given nodes to a recording; a unary rule takes only the first.
+(type TapeStep (fn (rev/Tape i64 i64) rev/Tape))
+
+;; The function of its own for each unary rule on the tape, in the order of unary-ops.
+(def- unary-steps () -> (list TapeStep)
+  (list (lambda ((t0 rev/Tape) (a i64) (_b i64)) -> rev/Tape (rev/ad-tape-neg t0 a))
+    (lambda ((t0 rev/Tape) (a i64) (_b i64)) -> rev/Tape (rev/ad-tape-exp t0 a))
+    (lambda ((t0 rev/Tape) (a i64) (_b i64)) -> rev/Tape (rev/ad-tape-log t0 a))
+    (lambda ((t0 rev/Tape) (a i64) (_b i64)) -> rev/Tape (rev/ad-tape-sqrt t0 a))
+    (lambda ((t0 rev/Tape) (a i64) (_b i64)) -> rev/Tape (rev/ad-tape-sin t0 a))
+    (lambda ((t0 rev/Tape) (a i64) (_b i64)) -> rev/Tape (rev/ad-tape-cos t0 a))
+    (lambda ((t0 rev/Tape) (a i64) (_b i64)) -> rev/Tape (rev/ad-tape-tan t0 a))
+    (lambda ((t0 rev/Tape) (a i64) (_b i64)) -> rev/Tape (rev/ad-tape-tanh t0 a))
+    (lambda ((t0 rev/Tape) (a i64) (_b i64)) -> rev/Tape (rev/ad-tape-sigmoid t0 a))
+    (lambda ((t0 rev/Tape) (a i64) (_b i64)) -> rev/Tape (rev/ad-tape-softplus t0 a))
+    (lambda ((t0 rev/Tape) (a i64) (_b i64)) -> rev/Tape (rev/ad-tape-atan t0 a))
+    (lambda ((t0 rev/Tape) (a i64) (_b i64)) -> rev/Tape (rev/ad-tape-abs t0 a))))
+
+;; The function of its own for each binary rule on the tape, in the order of binary-ops.
+(def- binary-steps () -> (list TapeStep)
+  (list rev/ad-tape-add
+    rev/ad-tape-sub
+    rev/ad-tape-mul
+    rev/ad-tape-div
+    rev/ad-tape-pow
+    rev/ad-tape-atan2
+    rev/ad-tape-hypot
+    rev/ad-tape-min
+    rev/ad-tape-max))
+
+;; Value and gradient of one recorded step, by a backward pass.
+(def- backward ((step TapeStep) (x f64-vec) (l ad/AdLimits)) -> any
+  (jacobian (rev/ad-rev-jacobian
+              (lambda ((t0 rev/Tape) (_n i64)) -> rev/TapeOutputs
+                (let ((t1 (funcall step t0 0 1))) (rev/make-tapeoutputs t1 (i32-vec-make 1 (rev/ad-tape-last t1)))))
+              x 1 l)))
+
+;; True when v is a finite number.
+(def- finite? ((v f64)) -> bool (f64= (f64- v v) 0.0))
+
+;; True when a and b are finite and a is within a few units in the last place of b. No comparison with a NaN is true, and an
+;; infinite b would allow any distance, so neither may reach the comparison.
+(def- close? ((a f64) (b f64)) -> bool
+  (let ((size (lambda ((z f64)) -> f64 (if (f64< z 0.0) (f64- 0.0 z) z))))
+    (and (finite? a) (finite? b) (not (f64> (size (f64- a b)) (f64* 1.0e-14 (size b)))))))
+
+;; The comparison behind the derivative checks must take equal numbers and refuse a NaN or an infinity on either side.
+(def- close-case () -> str
+  (let ((nan (w/nan)) (inf (w/inf)))
+    (w/holds "a derivative that is no finite number is refused"
+      (and (close? 1.0 1.0) (not (close? nan 1.0)) (not (close? 1.0 nan)) (not (close? nan nan))
+           (not (close? 1.0 inf)) (not (close? inf 1.0)) (not (close? inf inf)))
+      (list nan inf))))
+
+;; True when a backward pass gave the value and the partial for the last input that forward mode gives in da and db, and
+;; for the first input that in da, or was refused where forward mode has no finite answer. A unary rule gives da twice.
+(def- agrees? ((got any) (da ad/Dual) (db ad/Dual)) -> bool
+  (match got
+    ((res/Err _) (not (and (finite? (ad/dual-val da)) (finite? (ad/dual-dot da)) (finite? (ad/dual-val db)) (finite? (ad/dual-dot db)))))
+    (_ (let ((v (at (car got) 0)) (g (car (cdr got))))
+         (and (close? v (ad/dual-val da)) (close? v (ad/dual-val db))
+              (close? (at g 0) (ad/dual-dot da)) (close? (at g (fx- (len g) 1)) (ad/dual-dot db)))))))
+
+;; A unary rule at each point through its own function, which must agree with forward mode and with the rule by name.
+(def- tape-unary ((op sym) (step TapeStep) (xs (list f64)) (l ad/AdLimits)) -> any
+  (if (null xs) nil
+    (let* ((d (ad/dual-unary op (ad/make-dual (car xs) 1.0))) (got (backward step (w/fv (list (car xs))) l)))
+      (if (and (agrees? got d d)
+               (equal got (backward (lambda ((t0 rev/Tape) (a i64) (_b i64)) -> rev/Tape (rev/ad-tape-unary t0 op a)) (w/fv (list (car xs))) l)))
+        (cons got (tape-unary op step (cdr xs) l))
+        (error (cat "wrong tape rule " (str op) " at " (str (car xs)) ": " (w/show got)))))))
+
+;; The same for a binary rule at each pair of points.
+(def- tape-binary ((op sym) (step TapeStep) (xs (list f64-vec)) (l ad/AdLimits)) -> any
+  (if (null xs) nil
+    (let* ((x (car xs)) (a (f64-vec-ref x 0)) (b (f64-vec-ref x 1)) (got (backward step x l))
+           (da (ad/dual-binary op (ad/make-dual a 1.0) (ad/make-dual b 0.0)))
+           (db (ad/dual-binary op (ad/make-dual a 0.0) (ad/make-dual b 1.0))))
+      (if (and (agrees? got da db)
+               (equal got (backward (lambda ((t0 rev/Tape) (a i64) (b i64)) -> rev/Tape (rev/ad-tape-binary t0 op a b)) x l)))
+        (cons got (tape-binary op step (cdr xs) l))
+        (error (cat "wrong tape rule " (str op) " at " (w/show x) ": " (w/show got)))))))
+
+;; Every unary rule on the tape.
+(def- tape-unaries ((ops (list sym)) (steps (list TapeStep)) (l ad/AdLimits)) -> any
+  (if (null ops) nil
+    (cons (list (car ops) (tape-unary (car ops) (car steps) (list -3.0 -0.5 0.0 (bits->f64 1) 0.25 1.0 5.0 100.0 700.0) l))
+      (tape-unaries (cdr ops) (cdr steps) l))))
+
+;; Every binary rule on the tape.
+(def- tape-binaries ((ops (list sym)) (steps (list TapeStep)) (l ad/AdLimits)) -> any
+  (if (null ops) nil
+    (cons (list (car ops)
+            (tape-binary (car ops) (car steps)
+              (list (w/fv (list 1.7 0.6)) (w/fv (list 0.6 1.7)) (w/fv (list -2.0 3.0)) (w/fv (list 2.0 2.0)) (w/fv (list 1.0e200 1.0e-200))) l))
+      (tape-binaries (cdr ops) (cdr steps) l))))
+
+;; Append each step on nodes 3 and 4 and add its value to node acc.
+(def- add-steps ((t0 rev/Tape) (steps (list TapeStep)) (acc i64)) -> rev/Tape
+  (if (null steps) t0
+    (let* ((t1 (funcall (car steps) t0 3 4)) (t2 (rev/ad-tape-add t1 acc (rev/ad-tape-last t1))))
+      (add-steps t2 (cdr steps) (rev/ad-tape-last t2)))))
+
+;; Append every step k times.
+(def- add-rounds ((t0 rev/Tape) (steps (list TapeStep)) (k i64)) -> rev/Tape
+  (if (fx= k 0) t0 (add-rounds (add-steps t0 steps (rev/ad-tape-last t0)) steps (fx- k 1))))
+
+;; Sum of the first partials that forward mode gives for every rule at (a, b), with seeds da and db.
+(def- partials ((us (list sym)) (bs (list sym)) (a ad/Dual) (b ad/Dual) (sum f64)) -> f64
+  (cond
+    ((pairp us) (partials (cdr us) bs a b (f64+ sum (ad/dual-dot (ad/dual-unary (car us) a)))))
+    ((pairp bs) (partials us (cdr bs) a b (f64+ sum (ad/dual-dot (ad/dual-binary (car bs) a b)))))
+    (t sum)))
+
+;; A long recording of every rule. A tape packs its nodes into blocks of 256 once a rule names a recorded node further
+;; back than that, and sweeps the blocks with other code than the newest nodes. An input is never far away, so nodes 3
+;; and 4 hold copies of the two inputs, to which every rule in the 1,344 nodes behind them goes back.
+(def- long-tape ((t0 rev/Tape) (_n i64)) -> rev/Tape
+  (let ((copies (rev/ad-tape-add (rev/ad-tape-add (rev/ad-tape-const t0 0.0) 0 2) 1 2)))
+    (add-rounds (rev/ad-tape-const copies 0.0) (append (unary-steps) (binary-steps)) 32)))
+
+;; Every rule of the scalar tape through a backward pass, then the long recording and the reductions, whose gradients
+;; are known exactly. The flat tape in a reused buffer (ad-tbuf) is not run here.
+(def- tape-cases ((l ad/AdLimits)) -> str
+  (let* ((x3 (w/fv (list 1.5 -2.0 0.25))) (long (w/must (rev/ad-rev-grad long-tape (w/fv (list 0.6 1.7)) l)))
+         (ids (i32-vec-from-list (list 0 1 2))))
+    (cat (w/line "tape unary rules" (tape-unaries (unary-ops) (unary-steps) l))
+      (w/line "tape binary rules" (tape-binaries (binary-ops) (binary-steps) l))
+      (w/near "long tape, first partial" (f64-vec-ref long 0)
+        (f64* 32.0 (partials (unary-ops) (binary-ops) (ad/make-dual 0.6 1.0) (ad/make-dual 1.7 0.0) 0.0)) 1.0e-10)
+      (w/near "long tape, second partial" (f64-vec-ref long 1)
+        (f64* 32.0 (partials (unary-ops) (binary-ops) (ad/make-dual 0.6 0.0) (ad/make-dual 1.7 1.0) 0.0)) 1.0e-10)
+      (w/check "tape fixed power" (rev/ad-rev-grad (lambda ((t0 rev/Tape) (_n i64)) -> rev/Tape (rev/ad-tape-pow-const t0 1 3.0)) x3 l)
+        (res/Ok (w/fv (list 0.0 12.0 0.0))))
+      (w/check "tape sum" (rev/ad-rev-grad (lambda ((t0 rev/Tape) (_n i64)) -> rev/Tape (rev/ad-tape-sum t0 ids)) x3 l)
+        (res/Ok (w/fv (list 1.0 1.0 1.0))))
+      (w/check "tape dot"
+        (rev/ad-rev-grad (lambda ((t0 rev/Tape) (_n i64)) -> rev/Tape (rev/ad-tape-dot t0 ids (i32-vec-from-list (list 1 2 2)))) x3 l)
+        (res/Ok (w/fv (list -2.0 1.75 -1.5))))
+      (w/check "tape linear"
+        (rev/ad-rev-grad (lambda ((t0 rev/Tape) (_n i64)) -> rev/Tape (rev/ad-tape-linear t0 ids (w/fv (list 0.5 -3.0 7.0)))) x3 l)
+        (res/Ok (w/fv (list 0.5 -3.0 7.0))))
+      (w/check "raw tape adjoints"
+        (rev/ad-tape-backward (rev/ad-tape-mul (rev/ad-tape-const (rev/ad-tape-const (rev/ad-tape-new l) 3.0) -5.0) 0 1) 2)
+        (res/Ok (w/fv (list -5.0 3.0 1.0)))))))
+
+;; Adjoint lanes from i of one tape node.
+(def- adjoints ((a &vrev/VtapeAdj) (m &vrev/VtapeMeta) (id i64) (i i64) (n i64)) -> any
+  (if (fx>= i n) nil (cons (vrev/ad-vtape-adj-at a m id i) (adjoints a m id (fx+ i 1) n))))
+
+;; The vector tape on a sum of squares, including the digest that refuses a tape paired with values from
+;; another run, where one lane moved by one ulp.
+(def- vector-tape-cases ((l ad/AdLimits)) -> any
+  (let* ((x (w/gen 37 242)) (cap (fx+ (fx* 37 4) 64))
+         ((m vrev/VtapeMeta) (vrev/ad-vtape-rec-sum (vrev/ad-vtape-rec-sq
+                               (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 cap l) 37) 0) 1))
+         ((v vrev/VtapeVal) (vrev/ad-vtape-val-sum (vrev/ad-vtape-val-sq
+                              (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val cap l) m 0 x) m 1) m 2))
+         ((a vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj cap 8 l) m v 2))
+         (changed (f64-vec-set (f64-vec-make 37 1.0) 36 (bits->f64 (u64+ (f64->bits 1.0) 1))))
+         ((v2 vrev/VtapeVal) (vrev/ad-vtape-val-sum (vrev/ad-vtape-val-sq
+                               (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val cap l) m 0 changed) m 1) m 2)))
+    (list (vrev/ad-vtape-count m) (vrev/ad-vtape-val-at v m 2 0) (adjoints a m 0 0 37)
+      (vrev/ad-vtape-ok? m v a) (vrev/ad-vtape-sweep-ok? m v a) (vrev/ad-vtape-sweep-ok? m v2 a))))
+
+;; Names of the vector tape operations, each run on its own by vector-rule.
+(def- vector-ops () -> (list sym)
+  (list 'add 'sub 'mul 'div 'dot 'sum 'sq 'neg 'sin 'cos 'exp 'log 'sqrt 'scale 'rsub-const 'add-const 'pow-const 'slice 'const 'const-vec))
+
+;; Record one operation on nodes 0 and 1. A constant is multiplied by node 0, so that it has an effect.
+(def- vector-rec ((m vrev/VtapeMeta) (op sym)) -> vrev/VtapeMeta
+  (case op
+    ((add) (vrev/ad-vtape-rec-add m 0 1)) ((sub) (vrev/ad-vtape-rec-sub m 0 1)) ((mul) (vrev/ad-vtape-rec-mul m 0 1))
+    ((div) (vrev/ad-vtape-rec-div m 0 1)) ((dot) (vrev/ad-vtape-rec-dot m 0 1)) ((sum) (vrev/ad-vtape-rec-sum m 0))
+    ((sq) (vrev/ad-vtape-rec-sq m 0)) ((neg) (vrev/ad-vtape-rec-neg m 0)) ((sin) (vrev/ad-vtape-rec-sin m 0))
+    ((cos) (vrev/ad-vtape-rec-cos m 0)) ((exp) (vrev/ad-vtape-rec-exp m 0)) ((log) (vrev/ad-vtape-rec-log m 0))
+    ((sqrt) (vrev/ad-vtape-rec-sqrt m 0)) ((scale) (vrev/ad-vtape-rec-scale m 0)) ((rsub-const) (vrev/ad-vtape-rec-rsub-const m 0))
+    ((add-const) (vrev/ad-vtape-rec-add-const m 0)) ((pow-const) (vrev/ad-vtape-rec-pow-const m 0))
+    ((slice) (vrev/ad-vtape-rec-slice m 0 3 9))
+    (else (vrev/ad-vtape-rec-mul (vrev/ad-vtape-rec-const m 13) 0 2))))
+
+;; Compute the values of that operation. A slice shares the lanes of its parent and has none of its own.
+(def- vector-val ((v vrev/VtapeVal) (m &vrev/VtapeMeta) (op sym) (y f64-vec)) -> vrev/VtapeVal
+  (case op
+    ((add) (vrev/ad-vtape-val-add v m 2)) ((sub) (vrev/ad-vtape-val-sub v m 2)) ((mul) (vrev/ad-vtape-val-mul v m 2))
+    ((div) (vrev/ad-vtape-val-div v m 2)) ((dot) (vrev/ad-vtape-val-dot v m 2)) ((sum) (vrev/ad-vtape-val-sum v m 2))
+    ((sq) (vrev/ad-vtape-val-sq v m 2)) ((neg) (vrev/ad-vtape-val-neg v m 2)) ((sin) (vrev/ad-vtape-val-sin v m 2))
+    ((cos) (vrev/ad-vtape-val-cos v m 2)) ((exp) (vrev/ad-vtape-val-exp v m 2)) ((log) (vrev/ad-vtape-val-log v m 2))
+    ((sqrt) (vrev/ad-vtape-val-sqrt v m 2)) ((scale) (vrev/ad-vtape-val-scale v m 2 -1.75))
+    ((rsub-const) (vrev/ad-vtape-val-rsub-const v m 2 0.5)) ((add-const) (vrev/ad-vtape-val-add-const v m 2 0.5))
+    ((pow-const) (vrev/ad-vtape-val-pow-const v m 2 2.5)) ((slice) v)
+    ((const) (vrev/ad-vtape-val-mul (vrev/ad-vtape-val-const v m 2 1.25) m 3))
+    (else (vrev/ad-vtape-val-mul (vrev/ad-vtape-val-const-vec v m 2 y) m 3))))
+
+;; Forward derivative of that operation in lane i with respect to the same lane of node 0 and of node 1.
+(def- vector-want ((op sym) (i i64) (x f64) (y f64)) -> (pair f64 f64)
+  (let ((a1 (ad/make-dual x 1.0)) (a0 (ad/make-dual x 0.0)) (b1 (ad/make-dual y 1.0)) (b0 (ad/make-dual y 0.0)))
+    (case op
+      ((add sub mul div) (cons (ad/dual-dot (ad/dual-binary op a1 b0)) (ad/dual-dot (ad/dual-binary op a0 b1))))
+      ((dot) (cons y x)) ((sum add-const) (cons 1.0 0.0)) ((sq) (cons (f64* 2.0 x) 0.0)) ((scale) (cons -1.75 0.0))
+      ((rsub-const) (cons -1.0 0.0)) ((pow-const) (cons (ad/dual-dot (ad/dual-pow-const a1 2.5)) 0.0))
+      ((slice) (cons (if (and (fx>= i 3) (fx< i 12)) 1.0 0.0) 0.0)) ((const) (cons 1.25 0.0)) ((const-vec) (cons y 0.0))
+      (else (cons (ad/dual-dot (ad/dual-unary op a1)) 0.0)))))
+
+;; True when the adjoints of nodes 0 and 1 from lane i on are the forward derivatives times the weight of the lane.
+(def- lanes-ok? ((op sym) (x f64-vec) (y f64-vec) (ax f64-vec) (ay f64-vec) (weights f64-vec) (i i64)) -> bool
+  (or (fx>= i (len x))
+      (let* ((d (vector-want op i (f64-vec-ref x i) (f64-vec-ref y i))) (k (if (eq op 'slice) (fx- i 3) i)) (n (len weights))
+             (s (cond ((fx= n 1) (f64-vec-ref weights 0)) ((or (fx< k 0) (fx>= k n)) 0.0) (t (f64-vec-ref weights k)))))
+        (and (close? (f64-vec-ref ax i) (f64* s (car d))) (close? (f64-vec-ref ay i) (f64* s (cdr d)))
+             (lanes-ok? op x y ax ay weights (fx+ i 1))))))
+
+;; One vector tape operation on 13 lanes, which are one block of eight and a tail. The first sweep starts at the sum
+;; of the result, so that one number stands for all its adjoints; the second starts at the result with a weight for each
+;; lane. The arguments lie on both sides of pi/4, where sine and cosine change to another method.
+(def- vector-rule ((op sym) (l ad/AdLimits)) -> str
+  (let* ((x (w/gen-range 13 0.2 2.6)) (y (w/gen-range 13 1.9 0.4))
+         ((m0 vrev/VtapeMeta) (vector-rec (vrev/ad-vtape-rec-input (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 256 l) 13) 13) op))
+         (out (fx- (vrev/ad-vtape-count m0) 1)) ((m vrev/VtapeMeta) (vrev/ad-vtape-rec-sum m0 out))
+         ((v vrev/VtapeVal) (vrev/ad-vtape-val-sum
+                              (vector-val (vrev/ad-vtape-val-input (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 256 l) m 0 x) m 1 y) m op y)
+                              m (fx+ out 1)))
+         (weights (w/gen (cond ((or (eq op 'dot) (eq op 'sum)) 1) ((eq op 'slice) 9) (t 13)) 243))
+         ((a vrev/VtapeAdj) (vrev/ad-vtape-sweep (vrev/ad-vtape-new-adj 256 8 l) m v (fx+ out 1)))
+         ((b vrev/VtapeAdj) (vrev/ad-vtape-sweep-vjp (vrev/ad-vtape-new-adj 256 8 l) m v out weights))
+         (ax (vrev/ad-vtape-adj-vec a m 0)) (ay (vrev/ad-vtape-adj-vec a m 1)) (bx (vrev/ad-vtape-adj-vec b m 0)) (by (vrev/ad-vtape-adj-vec b m 1)))
+    (w/holds (cat "vector tape " (str op))
+      (and (vrev/ad-vtape-sweep-ok? m v a) (vrev/ad-vtape-sweep-ok? m v b)
+           (lanes-ok? op x y ax ay (f64-vec-make 1 1.0) 0) (lanes-ok? op x y bx by weights 0))
+      (list (vrev/ad-vtape-val-at v m (fx+ out 1) 0) ax ay bx by))))
+
+;; Every operation of the vector tape.
+(def- vector-rule-cases ((ops (list sym)) (l ad/AdLimits)) -> str
+  (if (null ops) "" (cat (vector-rule (car ops) l) (vector-rule-cases (cdr ops) l))))
+
+;; Rosenbrock in duals, from i.
+(def- rosen-dual-from ((x (vec ad/Dual)) (i i64) (sum ad/Dual)) -> ad/Dual
+  (if (fx>= i (fx- (len x) 1)) sum
+    (let* ((a (at x i)) (b (at x (fx+ i 1))) (r (ad/dual-sub b (ad/dual-sq a))))
+      (rosen-dual-from x (fx+ i 1)
+        (ad/dual-add sum (ad/dual-add (ad/dual-sq (ad/dual-sub a (ad/make-dual 1.0 0.0)))
+                           (ad/dual-scale 100.0 (ad/dual-sq r))))))))
+
+;; Rosenbrock in duals.
+(def- rosen-dual ((x (vec ad/Dual))) -> ad/Dual (rosen-dual-from x 0 (ad/make-dual 0.0 0.0)))
+
+;; Callback of the mode a solve does not use.
+(def- unused-rev ((t0 rev/Tape) (_n i64)) -> rev/TapeOutputs (rev/make-tapeoutputs t0 (i32-vec-make 0 0)))
+
+;; Callback of the mode an underdetermined solve does not use.
+(def- unused-fwd ((_v (vec ad/Dual))) -> (vec ad/Dual) (vec))
+
+;; One residual, x0 + x1 - 3, with two unknowns.
+(def- underdetermined ((t0 rev/Tape) (_n i64)) -> rev/TapeOutputs
+  (let* ((t1 (rev/ad-tape-add t0 0 1)) (t2 (rev/ad-tape-const t1 3.0)) (t3 (rev/ad-tape-sub t2 2 3)))
+    (rev/make-tapeoutputs t3 (i32-vec-make 1 4))))
+
+;; Residuals of a curve fit from i, against data made from known parameters.
+(def- curve-loop ((x (vec ad/Dual)) (kind i64) (i i64) (n i64) (out (!vec ad/Dual))) -> (vec ad/Dual)
+  (if (fx= i n) out
+    (let* ((t0 (f64/ (f64 i) 5.0)) (t1 (ad/make-dual t0 0.0)) (a (at x 0)) (b (at x 1))
+           (v (cond
+                ((fx= kind 0) (ad/dual-add (at x 2) (ad/dual-mul a (ad/dual-exp (ad/dual-neg (ad/dual-mul b t1))))))
+                ((fx= kind 1) (ad/dual-div (ad/dual-mul a t1) (ad/dual-add b t1)))
+                (t (let ((d (ad/dual-sub t1 b)))
+                     (ad/dual-mul a (ad/dual-exp (ad/dual-neg (ad/dual-mul (at x 2) (ad/dual-mul d d)))))))))
+           (target (cond
+                     ((fx= kind 0) (f64+ 0.3 (f64* 2.0 (m/exp (f64* -0.7 t0)))))
+                     ((fx= kind 1) (f64/ (f64* 3.0 t0) (f64+ 0.6 t0)))
+                     (t (let ((d (f64- t0 1.3))) (f64* 2.0 (m/exp (f64* -0.8 (f64* d d)))))))))
+      (curve-loop x kind (fx+ i 1) n (put out i (ad/dual-sub v (ad/make-dual target 0.0)))))))
+
+;; A curve fit of one kind.
+(def- fit-curve ((kind i64) (start f64-vec) (opts lm/NlsqOptions)) -> any
+  (fitted (lm/nlsq-solve
+            (lambda ((v (vec ad/Dual))) -> (vec ad/Dual) (curve-loop v kind 0 16 (vec-make 16 (ad/make-dual 0.0 0.0))))
+            unused-rev start 16 opts)))
+
+;; Parameters, cost, residuals, status and every count of a fit.
+(def- fitted ((r (res/Result lm/NlsqResult str))) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok s) (list (lm/nlsqresult-status s) (lm/nlsqresult-evals s) (lm/nlsqresult-accepted s)
+                  (lm/nlsqresult-rejected s) (lm/nlsqresult-cost s) (lm/nlsqresult-x s)
+                  (lm/nlsqresult-residuals s)))))
+
+;; Levenberg and Marquardt and Gauss-Newton fits, with bounds and with a rank-deficient Jacobian.
+(def- least-squares-cases () -> str
+  (let* ((o (lm/nlsq-options)) (box (lm/nlsq-with-bounds o (w/fv (list 0.0 0.0)) (w/fv (list 3.0 10.0))))
+         (rosen2 (lambda ((x (vec ad/Dual))) -> (vec ad/Dual)
+                   (let ((a (at x 0)) (b (at x 1)))
+                     (vec (ad/dual-mul (ad/make-dual 10.0 0.0) (ad/dual-sub b (ad/dual-mul a a)))
+                       (ad/dual-sub (ad/make-dual 1.0 0.0) a))))))
+    (cat (w/near "curve fit recovers the decay rate"
+           (f64-vec-ref (lm/nlsqresult-x (w/must (lm/nlsq-solve
+                                                   (lambda ((v (vec ad/Dual))) -> (vec ad/Dual)
+                                                     (curve-loop v 0 0 16 (vec-make 16 (ad/make-dual 0.0 0.0))))
+                                                   unused-rev (w/fv (list 1.0 0.3 0.0)) 16 o))) 1)
+           0.7 1.0e-8)
+      (w/line "fits" (list (fit-curve 0 (w/fv (list 1.0 0.3 0.0)) o) (fit-curve 1 (w/fv (list 0.8 1.1)) box)
+                       (fit-curve 2 (w/fv (list 1.5 1.0 1.0)) o)
+                       (fit-curve 0 (w/fv (list 1.0 0.3 0.0)) (lm/nlsq-gauss-newton o))))
+      (w/line "hard fits" (list (fitted (lm/nlsq-solve rosen2 unused-rev (w/fv (list -1.2 1.0)) 2 o))
+                            (fitted (lm/nlsq-solve unused-fwd underdetermined (w/fv (list 0.0 0.0)) 1 (lm/nlsq-gauss-newton o)))
+                            (fitted (lm/nlsq-solve rosen2 unused-rev (w/fv (list -1.2 1.0)) 2 box))))
+      (w/refused "least squares refusals"
+        (list (fitted (lm/nlsq-solve rosen2 unused-rev (w/fv (list (w/nan) 1.0)) 2 o))
+          (fitted (lm/nlsq-solve rosen2 unused-rev (f64-vec-make 0 0.0) 2 o))
+          (o/brent-root (lambda ((z f64)) -> f64 (f64+ 1.0 (sq z))) -1.0 1.0 1.0e-10 100)
+          (o/brent-min (lambda ((z f64)) -> f64 (f64/ z 0.0)) -1.0 1.0 1.0e-10 100)
+          (solved (o/lbfgs-minimize rosen (f64-vec-make 0 0.0) 5 1.0e-8 100))
+          (solved (o/cg-minimize rosen (w/fv (list (w/nan) 0.0)) 1.0e-8 100))
+          (solved (o/nelder-mead rosen-value (w/fv (list (w/inf) 0.0)) 0.1 1.0e-8 100)))))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (close-case) (optimizer-cases) (autodiff-cases) (least-squares-cases))))

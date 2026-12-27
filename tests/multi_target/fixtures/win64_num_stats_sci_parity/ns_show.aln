@@ -1,0 +1,127 @@
+;;; Lossless text form of numerical results, for win64_num_stats_sci_parity_test.aln.
+
+(module ns_show
+  (export must show same? line check near holds refused fv gen gen-range digest finish inf nan shift)
+  (import result :as res)
+
+  ;; Positive infinity, made at run time so no compiler folds it into a literal.
+  (def inf () -> f64 (f64/ 1.0 0.0))
+
+  ;; A quiet NaN with the payload the hardware gives 0.0 / 0.0.
+  (def nan () -> f64 (f64/ 0.0 0.0))
+
+  ;; Value of a call that must succeed.
+  (def (must a) ((r (res/Result a str))) -> a (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+  ;; Append every element of an indexable value between delimiters.
+  (def- put-items! ((b !strbuf) (x any) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) b
+      (put-items! (put! (strbuf-push-str! b (if (fx= i 0) "" " ")) (at x i)) x (fx+ i 1) n)))
+
+  ;; Append list elements and an improper tail.
+  (def- put-list! ((b !strbuf) (x any) (first bool)) -> !strbuf
+    (cond
+      ((null x) (strbuf-push-str! b ")"))
+      ((pairp x) (put-list! (put! (strbuf-push-str! b (if first "" " ")) (car x)) (cdr x) nil))
+      (t (strbuf-push-str! (put! (strbuf-push-str! b " . ") x) ")"))))
+
+  ;; Append map entries in the order map-keys returns, which is the canonical total order on keys that the
+  ;; language promises, independent of insertion order, the hash seed and the optimization level.
+  (def- put-keys! ((b !strbuf) (m any) (ks any)) -> !strbuf
+    (if (null ks) (strbuf-push-str! b "}")
+      (put-keys! (strbuf-push-str! (put! (strbuf-push-str! (put! b (car ks)) "=") (get m (car ks))) ";") m (cdr ks))))
+
+  ;; Append x. A float carries its decimal text and its IEEE bits, so a NaN payload, a subnormal and the sign of a
+  ;; zero all stay visible, and a string carries its byte length.
+  (def- put! ((b !strbuf) (x any)) -> !strbuf
+    (match x
+      ((res/Ok v) (put! (strbuf-push-str! b "Ok ") v))
+      ((res/Err e) (put! (strbuf-push-str! b "Err ") e))
+      (_ (put-plain! b x))))
+
+  ;; Append a value that is not a Result, which put! has already named.
+  (def- put-plain! ((b !strbuf) (x any)) -> !strbuf
+    (cond
+      ((null x) (strbuf-push-str! b "nil"))
+      ((stringp x) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! b (str (len x))) ":") x))
+      ((f64p x) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! b (str x)) "/") (str (f64->bits x))))
+      ((pairp x) (put-list! (strbuf-push-str! b "(") x t))
+      ((or (vecp x) (pvecp x) (i64-vecp x) (i32-vecp x) (f64-vecp x) (f32-vecp x) (u8-vecp x))
+       (strbuf-push-str! (put-items! (strbuf-push-str! b "#(") x 0 (len x)) ")"))
+      ((mapp x) (put-keys! (strbuf-push-str! b "{") x (map-keys x)))
+      (t (strbuf-push-str! b (str x)))))
+
+  ;; Render any value; Ok and Err are named at every depth, because their tags are no part of the answer.
+  (def show ((x any)) -> str (strbuf-to-str (put! (strbuf-new 256) x)))
+
+  ;; One named case.
+  (def line ((name str) (x any)) -> str (cat name " = " (show x) "\n"))
+
+  ;; True when both values print the same text, so a zero whose sign changed is a difference, which equal does not see.
+  (def same? ((a any) (b any)) -> bool (equal (show a) (show b)))
+
+  ;; Record a case whose answer is known independently, and stop the program when it is wrong. Without this a fault
+  ;; that both targets share would print the same wrong bytes twice and pass.
+  (def check ((name str) (got any) (want any)) -> str
+    (if (same? got want) (line name got)
+      (error (cat "wrong " name ": " (show got) ", expected " (show want)))))
+
+  ;; Record a case that must hold, printing the value it was judged on.
+  (def holds ((name str) (ok-p bool) (x any)) -> str
+    (if ok-p (line name x) (error (cat "wrong " name ": " (show x)))))
+
+  ;; Record a float that must lie within tol of an independently known value. A NaN never does, because the
+  ;; distance is checked to be a number first, since no comparison with a NaN is true.
+  (def near ((name str) (got f64) (want f64) (tol f64)) -> str
+    (let ((d (f64- got want)))
+      (holds name (and (f64= d d) (not (f64> (if (f64< d 0.0) (f64- 0.0 d) d) tol))) got)))
+
+  ;; True when every value in the list is an error.
+  (def- all-err? ((xs (list any))) -> bool
+    (or (null xs) (match (car xs) ((res/Err _) (all-err? (cdr xs))) (_ nil))))
+
+  ;; Record calls that must all be refused, so that one which quietly succeeds stops the program.
+  (def refused ((name str) (xs (list any))) -> str (holds name (all-err? xs) xs))
+
+  ;; Packed floats from a literal list.
+  (def fv ((xs (list f64))) -> f64-vec (f64-vec-from-list xs))
+
+  ;; Next state of a 31-bit linear congruential generator.
+  (def- lcg ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+  ;; Fill lanes from i with generated values in [-1, 1), so a kernel gets data with no pattern to fold.
+  (def- gen-into ((v !f64-vec) (i i64) (n i64) (seed i64)) -> !f64-vec
+    (if (fx>= i n) v
+      (let ((s (lcg seed)))
+        (gen-into (f64-vec-set v i (f64- (f64/ (f64 (fxmod s 2000003)) 1000001.5) 1.0)) (fx+ i 1) n s))))
+
+  ;; n generated values in [-1, 1).
+  (def gen ((n i64) (seed i64)) -> !f64-vec (gen-into (f64-vec-make n 0.0) 0 n seed))
+
+  ;; Fill lanes from i with a + i * h.
+  (def- range-into ((v !f64-vec) (i i64) (n i64) (a f64) (h f64)) -> f64-vec
+    (if (fx>= i n) v (range-into (f64-vec-set v i (f64+ a (f64* (f64 i) h))) (fx+ i 1) n a h)))
+
+  ;; n evenly spaced values over [a, b].
+  (def gen-range ((n i64) (a f64) (b f64)) -> f64-vec
+    (range-into (f64-vec-make n 0.0) 0 n a (if (fx<= n 1) 0.0 (f64/ (f64- b a) (f64 (fx- n 1))))))
+
+  ;; Fold the IEEE bits of every lane from i into an order-dependent word. A result too large to print whole still
+  ;; has every bit of every lane compared, because one changed lane changes the word.
+  (def- digest-from ((v f64-vec) (i i64) (h int)) -> int
+    (if (fx>= i (len v)) h
+      (digest-from v (fx+ i 1) (u64* (u64-rotl (u64-xor h (f64->bits (f64-vec-ref v i))) 23) 11400714819323198485))))
+
+  ;; Digest of a whole vector, with its length, so a truncated result cannot agree by accident.
+  (def digest ((v f64-vec)) -> any (list (len v) (digest-from v 0 1469598103934665603)))
+
+  ;; Every lane plus c, in a new vector.
+  (def shift ((v f64-vec) (c f64)) -> f64-vec (shift-into v c (f64-vec-make (len v) 0.0) 0))
+
+  ;; Lanes from i of a shifted copy.
+  (def- shift-into ((v f64-vec) (c f64) (out !f64-vec) (i i64)) -> f64-vec
+    (if (fx>= i (len v)) out (shift-into v c (f64-vec-set out i (f64+ (f64-vec-ref v i) c)) (fx+ i 1))))
+
+  ;; Print the cases and a last line that shows that nothing is missing.
+  (def finish ((cases str)) -> i64 (!io !exec)
+    (progn (write-stdout cases) (write-stdout "complete\n") 0)))
