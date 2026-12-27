@@ -5481,12 +5481,16 @@
     (sec "bpe" '((rat run-pdf-compiles ("bpe"))
       (ra run-opt-fallback-dual "bpe_merge @opt-hot" "lib/bpe_mods/bpe_merge.aln")
       (ra run-opt-fallback-dual "bpe @opt-hot" "lib/bpe_mods/bpe.aln")
+      (ra run-opt-fallback-dual "wordpiece" "lib/text/wordpiece.aln")
       (ra run-opt-fallback-dual-fn "o200k ASCII case runs" "lib/bpe_mods/bpe_pretok.aln"
         "bpe_pretok/scan-range8,bpe_pretok/upper-run,bpe_pretok/lower-run")
       (ra run-modes "bpe --strict-types --caps none" "tests/stdlib/text/bpe_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "bpe" "tests/stdlib/text/bpe_test.aln")
       (rat run-pure-wasm32-opts "bpe" "tests/stdlib/text/bpe_test.aln"
         ("--wasm-compact" "--wasm-no-tail-call" "--lib-dir" "tests/stdlib/text") " compact/no-tail-call" "_cmp")
+      (ra run-modes "wordpiece --strict-types --caps none" "tests/stdlib/text/wordpiece_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-pure-a64 "wordpiece" "tests/stdlib/text/wordpiece_test.aln")
+      (rat run-pure-wasm32-compact "wordpiece" "tests/stdlib/text/wordpiece_test.aln")
       (ra run-modes "bpe_pretok_w7z --strict-types --caps none" "tests/stdlib/text/bpe_pretok_w7z_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "bpe_pretok_w7z" "tests/stdlib/text/bpe_pretok_w7z_test.aln")
       (rat run-pure-wasm32-compact "bpe_pretok_w7z" "tests/stdlib/text/bpe_pretok_w7z_test.aln")
