@@ -527,24 +527,28 @@
       pos
       (dns-skip-ws s (fx+ pos 1) end)))
 
-  ;; Scan one non-whitespace token in s[pos..end).
+  ;; Scan one non-whitespace token in s[pos..end), four bytes above 32 at a time.
   (def- dns-scan-tok ((s str) (pos i64) (end i64)) -> i64
-    (if (or (fx>= pos end) (dns-ws-p (byte s pos)))
-      pos
-      (dns-scan-tok s (fx+ pos 1) end)))
+    (cond
+      ((and (fx<= (fx+ pos 4) end)
+            (let ((w (bytes-u32-at s pos)))
+              (fx= (fxand (fxor w (fx+ (fxand w 2139062143) 1600085855)) 2155905152) 2155905152)))
+       (dns-scan-tok s (fx+ pos 4) end))
+      ((or (fx>= pos end) (dns-ws-p (byte s pos))) pos)
+      (t (dns-scan-tok s (fx+ pos 1) end))))
 
-  ;; Find the comment cutoff (# or optionally ;) within s[pos..end).
-  (def- dns-strip-comment ((s str) (pos i64) (end i64) (semi-p bool)) -> i64
+  ;; Find the comment cutoff (# or ;) within a resolv.conf line s[pos..end).
+  (def- dns-strip-comment ((s str) (pos i64) (end i64)) -> i64
     (if (fx>= pos end)
       end
       (let ((c (byte s pos)))
-        (if (or (fx= c 35) (and semi-p (fx= c 59)))
+        (if (or (fx= c 35) (fx= c 59))
           pos
-          (dns-strip-comment s (fx+ pos 1) end semi-p)))))
+          (dns-strip-comment s (fx+ pos 1) end)))))
 
-  ;; Find the next newline byte (10) in s[pos..n), returning n if none.
-  (def- dns-find-nl ((s str) (pos i64) (n i64)) -> i64
-    (let ((idx (bytes-find-byte s pos 10)))
+  ;; Find the next byte b in s[pos..n), where n is the length of s, returning n if none.
+  (def- dns-find-or-end ((s str) (pos i64) (n i64) (b i64)) -> i64
+    (let ((idx (bytes-find-byte s pos b)))
       (if (fx< idx 0) n idx)))
 
   ;; Return t iff string x already appears in xs.
@@ -574,25 +578,28 @@
             t
             (dns-hosts-line-match-p txt p1 lim target-lc tlen))))))
 
+  ;; Prepend the address of hosts line txt[pos..lim) to acc if the line names target-lc and the address is new.
+  (def- dns-hosts-line ((txt str) (pos i64) (lim i64) (target-lc str) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= pos lim) acc)
+      ((dns-ws-p (byte txt pos)) (dns-hosts-line txt (fx+ pos 1) lim target-lc acc))
+      (t
+       (let ((end (dns-scan-tok txt pos lim)))
+         (if (and (fx< end lim)
+                  (dns-hosts-line-match-p txt end lim target-lc (len target-lc))
+                  (or (ipv4-lit-range-p txt pos end) (ipv6-lit-range-p txt pos end)))
+           (let ((ip (sub txt pos end))) (if (dns-str-mem-p ip acc) acc (cons ip acc)))
+           acc)))))
+
   ;; Scan /etc/hosts lines collecting all IP addresses matching target-lc without allocating on skipped lines.
-  (def- dns-hosts-loop ((txt str) (pos i64) (n i64) (target-lc str) (tlen i64) (acc (list str))) -> (list str)
+  ;; hash is the last "#" found, searched for again only once the scan has passed it.
+  (def- dns-hosts-loop ((txt str) (pos i64) (n i64) (target-lc str) (hash i64) (acc (list str))) -> (list str)
     (if (fx>= pos n)
       (reverse acc)
-      (let* ((nl (dns-find-nl txt pos n))
-             (lim (dns-strip-comment txt pos nl nil))
-             (next-pos (if (fx< nl n) (fx+ nl 1) n))
-             (ip0 (dns-skip-ws txt pos lim)))
-        (if (fx>= ip0 lim)
-          (dns-hosts-loop txt next-pos n target-lc tlen acc)
-          (let ((ip1 (dns-scan-tok txt ip0 lim)))
-            (if (and (fx< ip1 lim)
-                     (dns-hosts-line-match-p txt ip1 lim target-lc tlen)
-                     (or (ipv4-lit-range-p txt ip0 ip1) (ipv6-lit-range-p txt ip0 ip1)))
-              (let ((ip (sub txt ip0 ip1)))
-                (if (dns-str-mem-p ip acc)
-                  (dns-hosts-loop txt next-pos n target-lc tlen acc)
-                  (dns-hosts-loop txt next-pos n target-lc tlen (cons ip acc))))
-              (dns-hosts-loop txt next-pos n target-lc tlen acc)))))))
+      (let* ((nl (dns-find-or-end txt pos n 10))
+             (hash1 (if (fx< hash pos) (dns-find-or-end txt pos n 35) hash)))
+        (dns-hosts-loop txt (fx+ nl 1) n target-lc hash1
+          (dns-hosts-line txt pos (if (fx< hash1 nl) hash1 nl) target-lc acc)))))
 
   ;; Look up host in /etc/hosts via ACR dirty read-file, returning matching IP strings or nil.
   (def- dns-lookup-hosts ((host str)) -> (list str) (!fs-ro !try)
@@ -601,14 +608,14 @@
         nil
         (let* ((hlen (len host))
                (lc (if (dns-has-upper-p host 0 hlen) (string-downcase host) host)))
-          (dns-hosts-loop txt 0 (len txt) lc hlen nil)))))
+          (dns-hosts-loop txt 0 (len txt) lc -1 nil)))))
 
   ;; Scan /etc/resolv.conf lines collecting valid nameserver IP strings without allocating on skipped lines.
   (def- dns-resolv-loop ((txt str) (pos i64) (n i64) (acc (list str))) -> (list str)
     (if (fx>= pos n)
       (reverse acc)
-      (let* ((nl (dns-find-nl txt pos n))
-             (lim (dns-strip-comment txt pos nl t))
+      (let* ((nl (dns-find-or-end txt pos n 10))
+             (lim (dns-strip-comment txt pos nl))
              (next-pos (if (fx< nl n) (fx+ nl 1) n))
              (k0 (dns-skip-ws txt pos lim)))
         (if (fx>= k0 lim)
@@ -652,20 +659,18 @@
           nil
           (dns-bytes-clean-p s (fx+ pos 1) end)))))
 
-  ;; Encode dot-separated hostname labels into RFC-1035 wire QNAME chunks, rejecting empty or control bytes.
-  (def- dns-encode-labels ((s str) (pos i64) (n i64) (acc (list str))) -> (? str)
-    (if (fx>= pos n)
-      (bytes-concat (reverse (cons (bytes-byte 0) acc)))
-      (let* ((dot0 (bytes-find-byte s pos 46))
-             (dot (if (and (fx>= dot0 0) (fx< dot0 n)) dot0 -1))
-             (end (if (fx< dot 0) n dot))
-             (llen (fx- end pos)))
-        (if (or (fx<= llen 0) (fx> llen 63) (not (dns-bytes-clean-p s pos end)))
-          nil
-          (let ((acc1 (cons (sub s pos end) (cons (bytes-byte llen) acc))))
-            (if (fx< dot 0)
-              (bytes-concat (reverse (cons (bytes-byte 0) acc1)))
-              (dns-encode-labels s (fx+ dot 1) n acc1)))))))
+  ;; Append the dot-separated labels of s[pos..n) to sb in RFC-1035 wire form, rejecting empty or control bytes.
+  (def- dns-encode-labels ((sb !strbuf) (s str) (pos i64) (n i64)) -> (? str)
+    (let* ((dot0 (bytes-find-byte s pos 46))
+           (dot (if (fx< dot0 n) dot0 -1))
+           (end (if (fx< dot 0) n dot))
+           (llen (fx- end pos)))
+      (if (or (fx<= llen 0) (fx> llen 63) (not (dns-bytes-clean-p s pos end)))
+        nil
+        (let (((sb1 !strbuf) (strbuf-push-slice! (strbuf-push-byte! sb llen) s pos end)))
+          (if (fx< dot 0)
+            (strbuf-to-str (strbuf-push-byte! sb1 0))
+            (dns-encode-labels sb1 s (fx+ dot 1) n))))))
 
   ;; Encode host into an RFC-1035 wire QNAME, returning nil on invalid hostname, empty labels, or control bytes.
   (def- dns-encode-qname ((host str)) -> (? str)
@@ -673,7 +678,7 @@
            (n (if (and (fx> n0 0) (fx= (byte host (fx- n0 1)) 46)) (fx- n0 1) n0)))
       (if (or (fx<= n 0) (fx> n 253) (fx= (byte host (fx- n 1)) 46))
         nil
-        (dns-encode-labels host 0 n nil))))
+        (dns-encode-labels (strbuf-new (fx+ n 2)) host 0 n))))
 
   ;; Build a complete RFC-1035 standard recursive DNS query packet (RD=1, QDCOUNT=1) from an encoded qname.
   (def- dns-build-query-qname ((txid i64) (qname str) (qtype i64)) -> str
@@ -759,74 +764,70 @@
           ((not (dns-label-eq-ci-p pkt (fx+ off 1) qname (fx+ qoff 1) qb)) -1)
           (t (dns-match-qname pkt (fx+ (fx+ off 1) pb) plen qname (fx+ (fx+ qoff 1) qb) qlen))))))
 
+  ;; Append octet v (0..255) to sb in decimal as inline byte stores.
+  (def- dns-push-octet! ((sb !strbuf) (v i64)) -> !strbuf
+    (if (fx< v 10)
+      (strbuf-push-byte! sb (fx+ 48 v))
+      (let* ((q (fxshr (fx* v 205) 11)) (d0 (fx+ 48 (fx- v (fx* q 10)))))
+        (if (fx< v 100)
+          (strbuf-push-u16! sb (fxor (fx+ 48 q) (fxshl d0 8)))
+          (let ((h (if (fx< v 200) 1 2)))
+            (strbuf-push-byte! (strbuf-push-u16! sb (fxor (fx+ 48 h) (fxshl (fx+ 48 (fx- q (fx* h 10))) 8))) d0))))))
+
+  ;; Format four octets as a dotted-decimal IPv4 string in one allocation.
+  (def- dns-fmt-octets ((a i64) (b i64) (c i64) (d i64)) -> str
+    (let* (((s0 !strbuf) (strbuf-push-byte! (dns-push-octet! (strbuf-new 16) a) 46))
+           ((s1 !strbuf) (strbuf-push-byte! (dns-push-octet! s0 b) 46))
+           ((s2 !strbuf) (strbuf-push-byte! (dns-push-octet! s1 c) 46)))
+      (strbuf-to-str (dns-push-octet! s2 d))))
+
   ;; Format 4 bytes of A-record RDATA at pkt[off..off+4) as dotted-decimal IPv4 string.
   (def- dns-fmt-ipv4-rdata ((pkt str) (off i64)) -> str
-    (cat (str (byte pkt off)) "."
-         (str (byte pkt (fx+ off 1))) "."
-         (str (byte pkt (fx+ off 2))) "."
-         (str (byte pkt (fx+ off 3)))))
+    (dns-fmt-octets (byte pkt off) (byte pkt (fx+ off 1)) (byte pkt (fx+ off 2)) (byte pkt (fx+ off 3))))
 
   ;; Map a 4-bit nibble 0..15 to its lowercase ASCII hex byte code.
-  (def- dns-hex-nib ((nib i64)) -> i64
-    (if (fx< nib 10) (fx+ 48 nib) (fx+ 87 nib)))
+  (defmacro dns-hex-nib (nib) `(let ((n# ,nib)) (if (fx< n# 10) (fx+ 48 n#) (fx+ 87 n#))))
 
-  ;; Format a 16-bit integer v in lowercase hexadecimal without leading zeros using at most one slice.
-  (def- dns-hex16 ((v i64)) -> str
-    (if (fx< v 16)
-      (bytes-byte (dns-hex-nib v))
-      (let* ((c0 (dns-hex-nib (fxand (fxshr v 12) 15)))
-             (c1 (dns-hex-nib (fxand (fxshr v 8) 15)))
-             (c2 (dns-hex-nib (fxand (fxshr v 4) 15)))
-             (c3 (dns-hex-nib (fxand v 15)))
-             (w4 (bytes-u32 (fxor c0 (fxor (fxshl c1 8) (fxor (fxshl c2 16) (fxshl c3 24)))))))
-        (cond
-          ((fx>= v 4096) w4)
-          ((fx>= v 256) (sub w4 1 4))
-          (t (sub w4 2 4))))))
+  ;; Two lowercase hex digits of byte v as a little-endian word, high nibble first.
+  (defmacro dns-hex-pair (v) `(let ((v# ,v)) (fxor (dns-hex-nib (fxshr v# 4)) (fxshl (dns-hex-nib (fxand v# 15)) 8))))
 
-  ;; Drop k leading elements from a list of 16-bit words.
-  (def- dns-drop-words ((ws (list i64)) (k i64)) -> (list i64)
-    (if (or (fx<= k 0) (null ws))
-      ws
-      (dns-drop-words (cdr ws) (fx- k 1))))
-
-  ;; Extract the 8 big-endian 16-bit groups of an AAAA record at pkt[off..off+16).
-  (def- dns-ipv6-words ((pkt str) (off i64) (i i64) (acc (list i64))) -> (list i64)
-    (if (fx>= i 8)
-      (reverse acc)
-      (dns-ipv6-words pkt off (fx+ i 1)
-        (cons (dns-read-u16 pkt (fx+ off (fx* i 2))) acc))))
-
-  ;; Find the longest zero-word run of length >= 2 in ws, returning (cons best-pos best-len).
-  (def- dns-ipv6-best-run ((ws (list i64)) (i i64) (cur-pos i64) (cur-len i64) (best-pos i64) (best-len i64)) -> ParsePosVal
+  ;; Append a 16-bit integer v in lowercase hexadecimal without leading zeros.
+  (def- dns-push-hex16! ((sb !strbuf) (v i64)) -> !strbuf
     (cond
-      ((null ws) (cons best-pos best-len))
-      ((fx= (car ws) 0)
-       (let* ((cp (if (fx< cur-pos 0) i cur-pos))
-              (cl (fx+ cur-len 1))
-              (better (and (fx>= cl 2) (fx> cl best-len))))
-         (dns-ipv6-best-run (cdr ws) (fx+ i 1) cp cl
-           (if better cp best-pos)
-           (if better cl best-len))))
-      (t (dns-ipv6-best-run (cdr ws) (fx+ i 1) -1 0 best-pos best-len))))
+      ((fx< v 16) (strbuf-push-byte! sb (dns-hex-nib v)))
+      ((fx< v 256) (strbuf-push-u16! sb (dns-hex-pair v)))
+      ((fx< v 4096) (strbuf-push-u16! (strbuf-push-byte! sb (dns-hex-nib (fxshr v 8))) (dns-hex-pair (fxand v 255))))
+      (t (strbuf-push-u32! sb (fxor (dns-hex-pair (fxshr v 8)) (fxshl (dns-hex-pair (fxand v 255)) 16))))))
 
-  ;; Emit canonical RFC-5952 IPv6 text chunks from remaining 16-bit groups starting at index i.
-  (def- dns-fmt-ipv6-loop ((ws (list i64)) (i i64) (bpos i64) (blen i64) (acc (list str))) -> str
+  ;; Find the first longest run of zero groups of length >= 2 in the 16 address bytes at pkt[off..),
+  ;; scanning group i with cur zero groups just before it. Returns start * 16 + length, or 0 if none.
+  (def- dns-ipv6-best-run ((pkt str) (off i64) (i i64) (cur i64) (best i64)) -> i64
     (cond
-      ((or (fx>= i 8) (null ws)) (bytes-concat (reverse acc)))
-      ((and (fx>= blen 2) (fx= i bpos))
-       (dns-fmt-ipv6-loop (dns-drop-words ws blen) (fx+ i blen) bpos blen (cons "::" acc)))
-      (t
-       (let* ((need-sep (and (fx> i 0) (not (and (fx>= blen 2) (fx= i (fx+ bpos blen))))))
-              (grp (dns-hex16 (car ws)))
-              (acc1 (if need-sep (cons grp (cons ":" acc)) (cons grp acc))))
-         (dns-fmt-ipv6-loop (cdr ws) (fx+ i 1) bpos blen acc1)))))
+      ((fx>= i 8) best)
+      ((fx= (bytes-u16-at pkt (fx+ off (fx* i 2))) 0)
+       (let ((cl (fx+ cur 1)))
+         (dns-ipv6-best-run pkt off (fx+ i 1) cl
+           (if (and (fx>= cl 2) (fx> cl (fxand best 15))) (fx+ (fx* (fx- i cur) 16) cl) best))))
+      (t (dns-ipv6-best-run pkt off (fx+ i 1) 0 best))))
 
-  ;; Format 16 bytes of AAAA-record RDATA at pkt[off..off+16) as a canonical IPv6 string.
+  ;; Append the address groups at pkt[p..end) as hexadecimal separated by colons.
+  (def- dns-push-groups! ((sb !strbuf) (pkt str) (p i64) (end i64)) -> !strbuf
+    (if (fx>= p end)
+      sb
+      (let* (((sb1 !strbuf) (dns-push-hex16! sb (dns-read-u16 pkt p))) (next (fx+ p 2)))
+        (dns-push-groups! (if (fx= next end) sb1 (strbuf-push-byte! sb1 58)) pkt next end))))
+
+  ;; Format 16 bytes of AAAA-record RDATA at pkt[off..off+16) as a canonical RFC-5952 string.
   (def- dns-fmt-ipv6-rdata ((pkt str) (off i64)) -> str
-    (let* ((ws (dns-ipv6-words pkt off 0 nil))
-           (br (dns-ipv6-best-run ws 0 -1 0 -1 0)))
-      (dns-fmt-ipv6-loop ws 0 (car br) (cdr br) nil)))
+    (let* ((run (dns-ipv6-best-run pkt off 0 0 0))
+           (end (fx+ off 16))
+           (zs (fx+ off (fx* 2 (fxshr run 4))))
+           ((sb !strbuf) (strbuf-new 40)))
+      (strbuf-to-str
+        (if (fx= run 0)
+          (dns-push-groups! sb pkt off end)
+          (dns-push-groups! (strbuf-push-u16! (dns-push-groups! sb pkt off zs) 14906)
+            pkt (fx+ zs (fx* 2 (fxand run 15))) end)))))
 
   ;; Skip and validate rem Authority/Additional RRs starting at off, returning next offset or -1 on error.
   (def- dns-skip-rrs ((pkt str) (off i64) (plen i64) (rem i64)) -> i64
@@ -894,7 +895,9 @@
                     (nscount (dns-read-u16 pkt 8))
                     (arcount (dns-read-u16 pkt 10))
                     (aoff (if (fx= qdcount 1)
-                            (let ((qend (dns-match-qname pkt 12 plen expected-qname 0 (len expected-qname))))
+                            (let ((qend (if (string-eq-at pkt 12 expected-qname)
+                                          (fx+ 12 (len expected-qname))
+                                          (dns-match-qname pkt 12 plen expected-qname 0 (len expected-qname)))))
                               (if (or (fx< qend 0) (fx> (fx+ qend 4) plen))
                                 -1
                                 (let ((qtype (dns-read-u16 pkt qend))
@@ -934,6 +937,13 @@
     (if (fx<= n 0)
       acc
       (dns-prepend-zeros (fx- n 1) (cons 0 acc))))
+
+  ;; Pack 16-bit words as big-endian bytes.
+  (def- dns-words-to-bytes ((sb !strbuf) (ws (list i64))) -> str
+    (if (null ws)
+      (strbuf-to-str sb)
+      (let ((w (car ws)))
+        (dns-words-to-bytes (strbuf-push-u16! sb (fxor (fxshr w 8) (fxshl (fxand w 255) 8))) (cdr ws)))))
 
   ;; Parse a dotted-decimal IPv4 tail starting at pos into two 16-bit big-endian words.
   (def- dns-parse-ipv4-words ((s str) (pos i64) (n i64)) -> (list i64)
@@ -987,7 +997,7 @@
          (if (ipv4-canonical-p ip 0 n t)
            ip
            (let ((os (ipv4-octets ip 0 n nil)))
-             (cat (str (nth 0 os)) "." (str (nth 1 os)) "." (str (nth 2 os)) "." (str (nth 3 os)))))))
+             (dns-fmt-octets (nth 0 os) (nth 1 os) (nth 2 os) (nth 3 os))))))
       ((not is-v6) ip)
       ((or (equal ip "::1") (equal ip "::")) ip)
       (t
@@ -999,9 +1009,8 @@
               (head (reverse (car parsed)))
               (tail (reverse (cdr parsed)))
               (zcnt (fx- 8 (fx+ (len head) (len tail))))
-              (ws (append head (dns-prepend-zeros zcnt tail)))
-              (br (dns-ipv6-best-run ws 0 -1 0 -1 0)))
-         (dns-fmt-ipv6-loop ws 0 (car br) (cdr br) nil)))))
+              (ws (append head (dns-prepend-zeros zcnt tail))))
+         (dns-fmt-ipv6-rdata (dns-words-to-bytes (strbuf-new 16) ws) 0)))))
 
   ;; Clamp a positive millisecond timeout to [1, 86400000] (24h) so ns conversion never overflows 61-bit fixnums.
   (def- dns-clamp-timeout ((timeout-ms i64) (default-ms i64)) -> i64

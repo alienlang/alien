@@ -35,15 +35,46 @@
       ((fx< b 32) (cat "\\u00" (hex-digit (fxshr b 4)) (hex-digit (fxand b 15))))
       (t (bytes-byte b))))
 
-  ;; Tail-recursively escape bytes of s for RFC 8259 JSON string output.
-  (def- json-escape-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n)
-      (bytes-concat (reverse acc))
-      (json-escape-loop s (fx+ i 1) n (cons (json-escape-byte (byte s i)) acc))))
+  ;; Compare the four bytes of x, whose high bits are clear, with byte c. The high bit of each result lane is set iff
+  ;; that byte differs.
+  (defmacro lanes-ne (x c) `(fx+ (fxxor ,x ,(* c 16843009)) 2139062143))
 
-  ;; Escape string s for safe embedding inside double-quoted RFC 8259 JSON strings.
+  ;; True when no byte of 4-byte word w needs a JSON escape. ok has a lane's high bit set when its low 7 bits are
+  ;; at least 32 and neither '"' nor a backslash. Bytes from 128 up are always plain.
+  (defmacro json-plain-word? (w)
+    `(let* ((w# ,w) (lo# (fxand w# 2139062143))
+            (ok# (fxand (fx+ lo# 1616928864) (fxand (lanes-ne lo# 34) (lanes-ne lo# 92)))))
+       (fx= (fxand (fxor ok# w#) 2155905152) 2155905152)))
+
+  ;; True when byte b must be escaped in a JSON string.
+  (defmacro json-special? (b) `(let ((b# ,b)) (or (fx< b# 32) (fx= b# 34) (fx= b# 92))))
+
+  ;; Start of the plain run that ends at i: s[start..i) holds no byte for JSON to escape and is as long as possible.
+  (def- json-run-start ((s str) (i i64)) -> i64
+    (cond
+      ((and (fx>= i 4) (json-plain-word? (bytes-u32-at s (fx- i 4)))) (json-run-start s (fx- i 4)))
+      ((or (fx<= i 0) (json-special? (byte s (fx- i 1)))) i)
+      (t (json-run-start s (fx- i 1)))))
+
+  ;; Escape s[0..i) for JSON in front of acc, last byte first so the pieces need no reversal, or return s itself when
+  ;; nothing needed an escape (dirty). Copies a long plain run as one slice, but looks for one only at the end of s or
+  ;; after a plain byte (run), so text dense in escapes pays for few scans.
+  (def- json-escape-loop ((s str) (i i64) (run bool) (dirty bool) (acc (list str))) -> str
+    (if (fx<= i 0)
+      (if dirty (bytes-concat acc) s)
+      (let* ((p (fx- i 1)) (b (byte s p)))
+        (cond
+          ((json-special? b) (json-escape-loop s p nil t (cons (json-escape-byte b) acc)))
+          ((and run (fx>= i 4) (json-plain-word? (bytes-u32-at s (fx- i 4))))
+           (let ((start (json-run-start s (fx- i 4))))
+             (if (or dirty (fx> start 0))
+               (json-escape-loop s start nil dirty (cons (sub s start i) acc))
+               s)))
+          (t (json-escape-loop s p t dirty (cons (bytes-byte b) acc)))))))
+
+  ;; Escape string s for safe embedding inside double-quoted RFC 8259 JSON strings, returning clean text as is.
   (def json-escape-str ((s str)) -> str
-    (json-escape-loop s 0 (len s) nil))
+    (json-escape-loop s (len s) t nil nil))
 
   ;; Wrap string s in double quotes with full RFC 8259 JSON escaping.
   (def json-str ((s str)) -> str
@@ -59,28 +90,55 @@
       ((fx= b 39) "&#39;")
       (t (bytes-byte b))))
 
-  ;; Tail-recursively escape bytes of s for HTML XSS safety.
-  (def- html-escape-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n)
-      (bytes-concat (reverse acc))
-      (html-escape-loop s (fx+ i 1) n (cons (html-escape-byte (byte s i)) acc))))
+  ;; True when no byte of 4-byte word w is an HTML metacharacter. Masking bit 0 tests '&' and the apostrophe together,
+  ;; and masking bit 1 tests '<' and '>' together.
+  (defmacro html-plain-word? (w)
+    `(let* ((w# ,w) (lo# (fxand w# 2139062143))
+            (ok# (fxand (lanes-ne lo# 34)
+                   (fxand (lanes-ne (fxand lo# 2122219134) 38) (lanes-ne (fxand lo# 2105376125) 60)))))
+       (fx= (fxand (fxor ok# w#) 2155905152) 2155905152)))
 
-  ;; Escape HTML metacharacters (&, <, >, ", ') to prevent XSS injection.
+  ;; True when byte b is an HTML metacharacter (34, 38, 39, 60, or 62), looked up in a bit set based at 34.
+  (defmacro html-special? (b)
+    `(let ((d# (fxand (fx- ,b 34) 255))) (and (fx< d# 29) (fx= (fxand (fxshr 335544369 d#) 1) 1))))
+
+  ;; Start of the plain run that ends at i: s[start..i) holds no byte for HTML to escape and is as long as possible.
+  (def- html-run-start ((s str) (i i64)) -> i64
+    (cond
+      ((and (fx>= i 4) (html-plain-word? (bytes-u32-at s (fx- i 4)))) (html-run-start s (fx- i 4)))
+      ((or (fx<= i 0) (html-special? (byte s (fx- i 1)))) i)
+      (t (html-run-start s (fx- i 1)))))
+
+  ;; Escape s[0..i) for HTML in front of acc, last byte first so the pieces need no reversal, or return s itself when
+  ;; nothing needed an escape (dirty). Copies a long plain run as one slice, but looks for one only at the end of s or
+  ;; after a plain byte (run), so text dense in escapes pays for few scans.
+  (def- html-escape-loop ((s str) (i i64) (run bool) (dirty bool) (acc (list str))) -> str
+    (if (fx<= i 0)
+      (if dirty (bytes-concat acc) s)
+      (let* ((p (fx- i 1)) (b (byte s p)))
+        (cond
+          ((html-special? b) (html-escape-loop s p nil t (cons (html-escape-byte b) acc)))
+          ((and run (fx>= i 4) (html-plain-word? (bytes-u32-at s (fx- i 4))))
+           (let ((start (html-run-start s (fx- i 4))))
+             (if (or dirty (fx> start 0))
+               (html-escape-loop s start nil dirty (cons (sub s start i) acc))
+               s)))
+          (t (html-escape-loop s p t dirty (cons (bytes-byte b) acc)))))))
+
+  ;; Escape HTML metacharacters (&, <, >, ", ') to prevent XSS injection, returning clean text as is.
   (def html-escape-str ((s str)) -> str
-    (html-escape-loop s 0 (len s) nil))
+    (html-escape-loop s (len s) t nil nil))
 
-  ;; Encode raw binary bytes as a lowercase hexadecimal string.
-  (def- bytes-to-hex-loop ((b str) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n)
-      (bytes-concat (reverse acc))
-      (let ((v (byte b i)))
-        (bytes-to-hex-loop b (fx+ i 1) n
-          (cons (hex-digit (fxand v 15))
-            (cons (hex-digit (fxshr v 4)) acc))))))
+  ;; Encode b[0..i) as lowercase hexadecimal in front of acc, from the last byte to the first.
+  (def- bytes-to-hex-loop ((b str) (i i64) (acc (list str))) -> str
+    (if (fx<= i 0)
+      (bytes-concat acc)
+      (let ((v (byte b (fx- i 1))))
+        (bytes-to-hex-loop b (fx- i 1) (cons (hex-digit (fxshr v 4)) (cons (hex-digit (fxand v 15)) acc))))))
 
   ;; Encode raw bytes as lowercase hexadecimal (two characters per byte, high nibble first).
   (def bytes-to-hex ((b str)) -> str
-    (bytes-to-hex-loop b 0 (len b) nil))
+    (bytes-to-hex-loop b (len b) nil))
 
   ;; Constant-time byte comparison loop accumulating XOR differences across all bytes.
   (def- const-time-eq-loop ((a str) (b str) (i i64) (n i64) (diff i64)) -> bool
@@ -158,15 +216,17 @@
 
   ;; Accept a non-empty loopback Host (127.0.0.1, localhost, [::1], optional port 1..65535) so a
   ;; DNS-rebinding page (Host: attacker.example) cannot read the dashboard, its kill token, or the JSON APIs.
-  (def- loopback-host-p ((host0 str)) -> bool
-    (let* ((host (string-downcase host0))
-           (n (len host))
-           (c (cond ((string-eq-at host 0 "127.0.0.1") 9) ((string-eq-at host 0 "localhost") 9)
-                    ((string-eq-at host 0 "[::1]") 5) (t -1))))
+  (def- loopback-host-p ((host str)) -> bool
+    (let* ((n (len host))
+           (c (cond ((or (string-eq-at host 0 "127.0.0.1") (string-eq-at host 0 "localhost")) 9)
+                    ((string-eq-at host 0 "[::1]") 5)
+                    ((string-eq-at (string-downcase host) 0 "localhost") 9)
+                    (t -1))))
       (and (fx>= c 0)
            (or (fx= n c)
-               (and (fx= (byte host c) 58) (fx<= (parse-pos-i64 (sub host (fx+ c 1) n)) 65535)
-                    (fx> (parse-pos-i64 (sub host (fx+ c 1) n)) 0))))))
+               (and (fx= (byte host c) 58) (fx> n (fx+ c 1))
+                    (let ((port (parse-nonneg-i64-loop host (fx+ c 1) n 0)))
+                      (and (fx> port 0) (fx<= port 65535))))))))
 
   ;; Accept an absent Host field (HTTP/1.0, already gated by the HTTP parser) or a loopback one, and refuse
   ;; an explicitly empty "Host:" value, which carries no authority the loopback check could vouch for.
@@ -178,12 +238,12 @@
                                       (prefix str) (plen i64) (found bool) (val str)) -> QueryParamRes
     (if (fx>= pos qlen)
       (if found (QpFound val) (QpMissing))
-      (let* ((amp (string-find q "&" pos))
+      (let* ((amp (bytes-find-byte q pos 38))
              (seg-end (if (fx>= amp 0) amp qlen))
              (seg-len (fx- seg-end pos))
              (next-pos (if (fx>= amp 0) (fx+ amp 1) qlen))
-             (is-kv (and (fx>= seg-len plen) (equal (sub q pos (fx+ pos plen)) prefix)))
-             (is-bare (and (fx= seg-len klen) (equal (sub q pos seg-end) key))))
+             (is-kv (and (fx>= seg-len plen) (string-eq-at q pos prefix)))
+             (is-bare (and (fx= seg-len klen) (string-eq-at q pos key))))
         (cond
           ((or is-kv is-bare)
            (if found

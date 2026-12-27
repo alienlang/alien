@@ -67,6 +67,22 @@
     (send b 'quit)
     (check "replacement exit eviction" (evicted c "service" 100))))
 
+;; Bind three names to one actor and move one of them. An exit must evict exactly the names the actor still holds.
+(def- shared-target-case ((c cluster/ClusterNode)) -> bool (!actors !dyn)
+  (let ((a (spawn stand-by nil)) (b (spawn stand-by nil)))
+    (check "bind shared names"
+      (and (cluster/cluster-register c "kept" a) (cluster/cluster-register c "moved" a)
+           (cluster/cluster-register c "dropped" a)))
+    (check "move one name" (cluster/cluster-register c "moved" b))
+    (check "drop one name" (cluster/cluster-unregister c "dropped"))
+    (check "rebind the dropped name" (cluster/cluster-register c "dropped" b))
+    (send a 'quit)
+    (check "exit evicts the kept name" (evicted c "kept" 100))
+    (check "moved name survives" (equal b (cluster/cluster-whereis c "moved")))
+    (check "reused name survives" (equal b (cluster/cluster-whereis c "dropped")))
+    (send b 'quit)
+    (check "second exit evicts both names" (and (evicted c "moved" 100) (evicted c "dropped" 100)))))
+
 ;; Drain an ordered burst and report its exact count to the sending node.
 (def- (sink m) ((parent (pid m)) (next i64) (limit i64)) -> bool (!actors !dyn)
   (if (fx= next limit)
@@ -239,6 +255,7 @@
          (cert (tls/acr-tls-self-signed-cert))
          (pin (tls/acr-tls-cert-pubkey (car cert))))
     (registry-case c (cdr started))
+    (shared-target-case c)
     (check "register pre-listen PID" (cluster/cluster-register c "prelisten" prelisten))
     (send prelisten 'quit)
     (check "pre-listen PID eviction" (evicted c "prelisten" 100))
