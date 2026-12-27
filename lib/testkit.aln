@@ -516,11 +516,18 @@
            (w2 (if (and (fx> n 0) (fx= (at w (fx- n 1)) 58)) (sub w 0 (fx- n 1)) w)))
       (s/ends-with w2 "_FAILED")))
 
-  ;; Tests one output line, ignoring surrounding whitespace, for a failure report: `[FAIL]`, `FAIL:`, `FAIL `, `ERROR` or `LispError` at its start, or a leading `*_FAILED` banner word.
+  ;; Matches a FAIL status with a delimiter, allowing escaped tabs in returned strings.
+  (def- fail-status-p ((ln str) (quoted bool)) -> bool
+    (or (s/starts-with ln "[FAIL]") (equal ln "FAIL") (s/starts-with ln "FAIL:")
+        (and (s/starts-with ln "FAIL") (fx> (len ln) 4)
+             (or (hws-byte-p (at ln 4)) (and quoted (string-eq-at ln 4 "\\t"))))))
+
+  ;; Detects failure reports in raw output and explicit FAIL statuses in quoted runtime returns.
   (def- fail-line-p ((raw str)) -> bool
-    (let ((ln (trim-str raw)))
-      (or (s/starts-with ln "[FAIL]") (s/starts-with ln "FAIL:") (s/starts-with ln "FAIL ") (s/starts-with ln "ERROR")
-          (s/starts-with ln "LispError") (failed-banner-p ln))))
+    (let* ((ln (trim-str raw)) (n (len ln)))
+      (if (and (fx>= n 2) (fx= (at ln 0) 34) (fx= (at ln (fx- n 1)) 34))
+        (fail-status-p (sub ln 1 (fx- n 1)) t)
+        (or (fail-status-p ln nil) (s/starts-with ln "ERROR") (s/starts-with ln "LispError") (failed-banner-p ln)))))
 
   ;; Keeps the trimmed failure-report lines of lines, in order.
   (def- fail-lines-loop ((lines StrList) (acc StrList)) -> StrList
@@ -531,6 +538,7 @@
 
   ;; Failure-report lines of a captured output, in order (nil when nothing reported a failure), so a runner never
   ;; counts an exit-0 run that printed `[FAIL]`, `FAIL <name>`, `ERROR` or a `*_FAILED` banner as a pass or a skip.
+  ;; Runtime returns such as `"FAIL: ..."` count as failure reports too.
   ;; Raises on a non-string (e.g. a whole exec result vector), like skip-scan.
   (def fail-lines ((text CheckValue)) -> StrList
     (if (not (stringp text))

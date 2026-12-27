@@ -1401,6 +1401,14 @@
       (eq "fail-lines finds [FAIL], *_FAILED banners, ERROR, LispError and FAIL:"
           fl (list "[FAIL] a" "M9_X_FAILED" "Y_FAILED: why" "ERROR: e" "LispError: l" "FAIL: f" "FAIL t_x: rc=1"))
       (eq "fail-lines on clean output" (tk/fail-lines "[PASS] x\n[SKIP] y: z\nALL PASS\n") nil)
+      (eq "fail-lines sees returned FAIL statuses"
+          (tk/fail-lines "\"FAIL: test-x\"\n\"FAIL\"\n\"[FAIL] test-x\"\nFAIL\nFAIL\ttest-x\n")
+          (list "\"FAIL: test-x\"" "\"FAIL\"" "\"[FAIL] test-x\"" "FAIL" "FAIL\ttest-x"))
+      (eq "fail-lines sees a returned FAIL followed by an escaped tab"
+          (tk/fail-lines "\"FAIL\\toops\"\n") (list "\"FAIL\\toops\""))
+      (eq "fail-lines ignores returned input that lacks a FAIL status"
+          (tk/fail-lines (cat "\"ERROR-SHAPED INPUT\"\n\"ERROR: sample\"\n\"LispError: sample\"\n"
+                           "\"M9_X_FAILED\"\n\"FAILOVER ok\"\n\"not FAIL: x\"\n")) nil)
       (eq "sanitizer-flags tsan" (sp/sanitizer-flags 'tsan) (list "-fsanitize=thread"))
       (eq "probe-sanitizer-cc raises on an unknown kind" (at bad-kind 0) 'err)
       (has "probe pinned to a working cc returns ok" (at p-ok1 1) (cat "PROBE1 ok " cc-ok))
