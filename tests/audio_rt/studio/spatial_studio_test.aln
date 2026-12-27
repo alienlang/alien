@@ -7,7 +7,9 @@
 ;;; Verifies static IR/bounds/guards/work, audited Wasm32 & AArch64 ELF/Mach-O emission, DSP quality &
 ;;; edge-case invariants (ITD/ILD, HRIR peak/L1 rejection, PV unity/pitch/anti-phase/4-hop reversal,
 ;;; LR4 < 0.05 dB flat bypassed response), and 0-ULP bit-exact parity across x86-64 C11, Wasm32 (node),
-;;; and AArch64 NEON (qemu-aarch64).
+;;; and AArch64 NEON (qemu-aarch64). Also pins the reference-evaluator output bits of every spatial and studio node, checks
+;;; the vector 3-band compressor against three scalar ones, checks that unused vector lanes stay silent, and runs the C11
+;;; kernels with floating-point traps enabled.
 
 (import result :as res)
 (import sh :as sh)
@@ -28,6 +30,11 @@
 (import audio_rt.hrtf_synth :as hs)
 (import audio_rt.nodes_spatial :as nsp)
 (import audio_rt.nodes_studio :as nst)
+(import audio_rt.nodes_dyn :as ndyn)
+(import audio_rt.fft_common :as fc)
+(import audio_rt.kernels_w2 :as kw2)
+(import audio_rt_test_helpers :only (hex64))
+(import audio_rt_ref_helpers :only (region))
 (import audio_rt.nodes_reverb :as nrv)
 (import game.sfx_spatial :as gsp)
 
@@ -648,7 +655,7 @@
              (bu (sh/path-join wdir "ref_unfused"))
              (dx (sh/path-join tdir "dx.c"))
              (rc-u (sh/exec-cmd (list cc "-std=c11" "-O2" "-fno-fast-math" "-ffp-contract=off"
-                                      (cat "-I" tdir) dx cu1 cu2 cu3 cu4 cu5 cu6 "-o" bu) ""))
+                                      (cat "-I" tdir) dx cu1 cu2 cu3 cu4 cu5 cu6 "-lm" "-o" bu) ""))
              (_bu (need (fx= (at rc-u 0) 0) (cat "x64 unfused ref compile failed:\n" (at rc-u 2))))
              (ru (sh/exec-cmd (list bu) ""))
              (ref-u (s/trim (at ru 1)))
@@ -701,7 +708,7 @@
          (bx (sh/path-join tdir "dx"))
          (_dx (write-file dx (a64-parity-drv-src nil)))
          (rc-x (sh/exec-cmd (list cc "-std=c11" "-O2" "-mfma" "-fno-fast-math" "-ffp-contract=off"
-                                  (cat "-I" tdir) dx c1 c2 c3 c4 c5 c6 "-o" bx) ""))
+                                  (cat "-I" tdir) dx c1 c2 c3 c4 c5 c6 "-lm" "-o" bx) ""))
          (_bx (need (fx= (at rc-x 0) 0) (cat "x64 parity drv failed:\n" (at rc-x 2))))
          (rxp (sh/exec-cmd (list bx) ""))
          (ref-h (s/trim (at rxp 1)))
@@ -831,12 +838,325 @@
     (print "  [OK] hrtf_synth atan2-f64 NaN propagation, signed-zero, underflow & +/-Inf quadrants")
     0))
 
+;; ---- Pinned output bits and scalar/vector equivalence (reference evaluator) ----
+
+;; Next state of a 31-bit linear congruential generator.
+(def- lcg ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; f32 value of a 32-bit pattern.
+(def- fb ((u i64)) -> f64 (fe/f32-of-bits u))
+
+;; Input sample `i` of a block for signal class `cls`: 0 noise, 1 impulses, 2 silence, 3 subnormals and values near the
+;; 2^-100 flush limit, 4 noise with NaN, +-Inf, +-FLT_MAX and -0.0 mixed in, 5 a loud square wave, 6 one click of -1,
+;; 7 two tones at bins 508 and 512 of a 1024-point spectrum, continuous across blocks of 256.
+(def- sample ((cls i64) (i i64) (s i64)) -> f64
+  (let ((r (fxshr s 8)))
+    (case cls
+      (0 (fe/f32-round (f64- (f64/ (i2f (fxand r 65535)) 32768.0) 1.0)))
+      (1 (if (fx= (fxmod i 61) 7) (if (fx= (fxand r 1) 0) 1.0 -1.0) 0.0))
+      (2 0.0)
+      (3 (fb (fx+ (fxshl (fxand r 1) 31) (fx+ (fx* 226492416 (fxand (fxshr r 1) 1)) (fxand (fxshr r 2) 8388607)))))
+      (4 (case (fxand r 31)
+           (0 (fe/nan-c)) (1 (fb 2139095040)) (2 (fb 4286578688)) (3 (fb 2139095039)) (4 (fb 4286578687)) (5 (fb 2147483648))
+           (else (sample 0 i s))))
+      (5 (if (fx< (fxmod i 50) 25) 1.5 -1.5))
+      (6 (if (fx= i 0) -1.0 0.0))
+      (else (fe/f32-round (f64+ (if (fx= (fxand i 1) 0) 0.3 -0.3) (f64* 0.5 (mp/cos (f64* 3.117048960983623 (i2f i))))))))))
+
+;; `n` samples of class `cls`.
+(def- samples ((cls i64) (i i64) (n i64) (s i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc) (samples cls (fx+ i 1) n (lcg s) (cons (sample cls i s) acc))))
+
+;; Negate every sample.
+(def- negated ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs) (reverse acc) (negated (cdr xs) (cons (f64* -1.0 (car xs)) acc))))
+
+;; `chans` input channels of `n` samples, or for `chans` = -2 an exact anti-phase stereo pair.
+(def- block-in ((chans i64) (cls i64) (n i64) (s i64) (acc (list (list f64)))) -> (list (list f64))
+  (cond
+    ((fx= chans -2) (let ((l (samples cls 0 n s nil))) (list l (negated l nil))))
+    ((fx<= chans 0) acc)
+    (t (block-in (fx- chans 1) cls n (fx+ s 7919) (cons (samples cls 0 n s nil) acc)))))
+
+;; Fold the f32 bits of `xs` into 64-bit FNV-1a hash `h`.
+(def- fnv ((h int) (xs (list f64))) -> int
+  (if (null xs) h
+    (let ((lo (mod h 4294967296)) (u (fe/f32-bits (car xs))))
+      (fnv (mod (* (+ (- h lo) (if (fixnump lo) (fxxor lo (fxand u 4294967295)) 0)) 1099511628211) 18446744073709551616) (cdr xs)))))
+
+;; Fold every output channel into `h`.
+(def- fnv-chans ((h int) (chans (list (list f64)))) -> int
+  (if (null chans) h (fnv-chans (fnv h (car chans)) (cdr chans))))
+
+;; Unwrap a `(rc . state)` pair.
+(def- st-ok ((r (pair i64 sc/SchedState))) -> sc/SchedState
+  (if (fx= (car r) (sc/ADSP-OK)) (cdr r) (error (cat "spatial_studio_test: sched rc=" (str (car r))))))
+
+;; A run: block sizes with the signal class of each, and parameter events `(id . value)` cycled one per block at its middle.
+(struct Run (blocks (list (pair i64 i64))) (events (list (pair i64 f64))))
+
+;; Run `p` over the blocks and return the hash of all output bits. Odd-length blocks and mid-block events split segments.
+(def- run-hash ((p sc/Program) (chans i64) (r Run) (blocks (list (pair i64 i64))) (evs (list (pair i64 f64)))
+                (st sc/SchedState) (s i64) (h int)) -> int
+  (cond
+    ((null blocks) h)
+    ((null evs) (run-hash p chans r blocks (Run-events r) st s h))
+    (t
+     (let* ((n (car (car blocks)))
+            (ev (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) (car (car evs)) (fx+ (cdr (sc/sched-position st)) (fx/ n 2)) 0 (cdr (car evs))))
+            (st1 (st-ok (sc/sched-ring-push-n p st (list ev))))
+            (o (sc/sched-process p st1 (block-in chans (cdr (car blocks)) n s nil) n))
+            (_ (need (fx= (sc/schedout-status o) (sc/ADSP-OK)) "run-hash: process failed")))
+       (run-hash p chans r (cdr blocks) (cdr evs) (sc/schedout-state o) (lcg s) (fnv-chans h (sc/schedout-outs o)))))))
+
+;; Hash of `p`'s output over run `r` from a fresh start (table 0, when present, holds seeded noise of length `tbl`).
+(def- hash-of ((p sc/Program) (chans i64) (tbl i64) (r Run)) -> int
+  (let* ((s0 (st-ok (sc/sched-init p (sc/sched-empty p) 48000)))
+         (s1 (if (fx= tbl 0) s0 (st-ok (sc/sched-table-set p s0 0 (samples 0 0 tbl 77 nil))))))
+    (run-hash p chans r (Run-blocks r) (Run-events r) s1 4242 14695981039346656037)))
+
+;; Block plan for kernels of up to 128 frames: every signal class, with sizes 1, 64, 127 and 128.
+(def- plan-128 () -> (list (pair i64 i64))
+  (list (cons 128 0) (cons 1 0) (cons 127 5) (cons 128 4) (cons 64 2) (cons 128 0) (cons 128 3) (cons 1 4) (cons 127 1) (cons 128 0)))
+
+;; Block plan of 17 hops for the 256-frame pitch shifter, whose first output needs 4 hops. The opening click reaches the
+;; window center one hop later, where every bin has phase exactly `pi`, and noise follows.
+(def- plan-256 () -> (list (pair i64 i64))
+  (list (cons 256 6) (cons 256 2) (cons 256 0) (cons 256 0) (cons 256 0) (cons 1 0) (cons 255 0) (cons 256 1) (cons 128 1) (cons 128 0) (cons 256 5) (cons 256 0) (cons 256 4) (cons 256 0)
+        (cons 256 2) (cons 256 3) (cons 256 0) (cons 256 1)))
+
+;; Fail unless the fused and unfused programs hash to the pinned values.
+(def- pin ((label str) (pf sc/Program) (pu sc/Program) (chans i64) (tbl i64) (r Run) (want-f str) (want-u str)) -> i64 !io
+  (let ((hf (hex64 (hash-of pf chans tbl r))) (hu (hex64 (hash-of pu chans tbl r))))
+    (need (and (equal hf want-f) (equal hu want-u)) (cat label " output bits changed: fused " hf " (want " want-f "), unfused " hu " (want " want-u ")"))
+    0))
+
+;; Frame kernel exposing `eval-sincos-approx` of its input.
+(def- sincos-program ((fused bool)) -> sc/Program
+  (let ((body (append (nsp/eval-sincos-approx fused "sc" (fc/safe-f (ir/XIn 0)) "c" "s") (list (ir/SOut 0 (ir/XVar "c")) (ir/SOut 1 (ir/XVar "s"))))))
+    (sc/program-build
+      (ir/make-kernel "sincos_probe" 128 1 2 (list 48000) 6 16 8 fused 65536 (list (ir/make-region "g_params" (ir/EF32) 4 16 (ir/KParam) ""))
+                      (list (ir/make-step "sc" (ir/SKFrame) 1 2 body)))
+      0 (list (sc/make-paramspec 0 "u" "g_params" 0 0.0 1.0 0.0 t 0.0)) nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0) (sc/WireOut 0 1)) nil nil nil)))
+
+;; Angles at the folds of the quarter-wave reduction: 0, -0, +-pi/2, +-pi, their f32 neighbors, and out-of-range values.
+(def- edge-angles () -> (list f64)
+  (list 0.0 (fb 2147483648) (fb 1070141403) (fb 1070141402) (fb 1070141404) (fb 3217625051) (fb 3217625050) (fb 3217625052)
+        (fb 1078530011) (fb 1078530010) (fb 1078530012) (fb 3226013659) (fb 3226013658) (fb 3226013660) 7.0 -7.0 100.0 0.25 -2.5 3.0))
+
+;; Every spatial and studio node must reproduce the output bits recorded from its scalar form.
+(def- test-pinned-bits () -> i64 !io
+  (let* ((pitch (make-Run (plan-256) (list (cons 0 1.37) (cons 0 1.37) (cons 0 1.37) (cons 0 1.37) (cons 0 1.37) (cons 0 1.37) (cons 0 1.37) (cons 0 1.37) (cons 0 0.61) (cons 0 0.61) (cons 0 1.0) (cons 0 2.0) (cons 0 0.5))))
+         (hrtf (make-Run (plan-128) (list (cons 0 0.0) (cons 0 2.0) (cons 0 2.0) (cons 0 1.0) (cons 0 3.0))))
+         ;; Long enough at ~10 Hz for the LFO phase to pass pi and wrap.
+         (md (make-Run (append (plan-128) (append (plan-128) (plan-128))) (list (cons 0 9.7) (cons 1 1.9) (cons 3 -0.8) (cons 2 7.3) (cons 4 0.7) (cons 2 0.4) (cons 3 0.9))))
+         (mb (make-Run (append (plan-128) (plan-128)) (list (cons 0 0.05) (cons 5 0.11) (cons 10 0.02) (cons 1 8.0) (cons 6 1.0) (cons 11 90.0) (cons 9 3.5) (cons 15 0.4) (cons 3 0.2))))
+         (sn (lambda ((f bool)) -> str (hex64 (fnv-chans 14695981039346656037 (sc/schedout-outs (sc/sched-process (sincos-program f)
+                 (st-ok (sc/sched-init (sincos-program f) (sc/sched-empty (sincos-program f)) 48000)) (list (edge-angles)) 20)))))))
+    (pin "pitch_shift stereo" (nsp/pitch-shift-program 48000 2 t) (nsp/pitch-shift-program 48000 2 nil) 2 0 pitch "67415abb0c519606" "1a35d3f4288a181f")
+    (pin "pitch_shift anti-phase" (nsp/pitch-shift-program 48000 2 t) (nsp/pitch-shift-program 48000 2 nil) -2 0 pitch "3706a01b0e6bc1a3" "f69984c88a3df5cb")
+    (pin "pitch_shift mono" (nsp/pitch-shift-program 48000 1 t) (nsp/pitch-shift-program 48000 1 nil) 1 0 pitch "76266407e2057b70" "371959d39e9a750f")
+    (pin "binaural_hrtf" (nsp/binaural-hrtf-program 48000 4 2 t) (nsp/binaural-hrtf-program 48000 4 2 nil) 1 4224 hrtf "3e901050bf9a129c" "dfd1604804a71180")
+    (pin "chorus" (nst/chorus-program 48000 t) (nst/chorus-program 48000 nil) 2 0 md "241ad57ab4859262" "fcf509d9075d427b")
+    (pin "flanger" (nst/flanger-program 48000 t) (nst/flanger-program 48000 nil) 2 0 md "e9c65966b28a605e" "23d09d595fdbe678")
+    (pin "multiband_comp3" (nst/multiband-comp3-program 48000 t) (nst/multiband-comp3-program 48000 nil) 2 0 mb "66c8ca6102a9bf16" "812c40fdbb0b3e09")
+    (need (and (equal (sn t) "6b248977a6453635") (equal (sn nil) "50df241250792e3b")) (cat "eval-sincos-approx output bits changed: " (sn t) " " (sn nil)))
+    (print "  [OK] pinned output bits: pitch shift (mono, stereo), binaural HRTF, chorus, flanger, multiband comp3, sincos (fused + unfused)")
+    0))
+
+;; Fifteen compressor parameters, five per band, wide enough to reach every clamp.
+(def- comp3-params ((i i64) (acc (list sc/ParamSpec))) -> (list sc/ParamSpec)
+  (if (fx>= i 15) (reverse acc)
+    (let ((mk (lambda ((lo f64) (hi f64) (df f64)) -> sc/ParamSpec (sc/make-paramspec i (cat "p" (str i)) "g_params" i lo hi df t 0.0))))
+      (comp3-params (fx+ i 1)
+        (cons (case (fxmod i 5) (0 (mk 0.001 1.0 0.2)) (1 (mk 1.0 100.0 4.0)) (2 (mk 0.0 0.9999 0.7)) (3 (mk 0.0 0.9999 0.9)) (else (mk 0.1 16.0 1.5))) acc)))))
+
+;; Three-band compressor and sum over inputs `lo_l lo_r mid_l mid_r hi_l hi_r`: `lower-comp3-sum` when `vec-p` (its unused
+;; lane carries `hi_r`, which must not leak), else three `lower-comp` steps and a guarded `(lo + mid) + hi` step.
+(def- comp3-program ((vec-p bool) (fused bool)) -> sc/Program
+  (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4)) (ks (ir/KState)) (names (list "a" "b" "c"))
+         (in4 (lambda ((c i64)) -> ir/Expr
+                (ir/XInsert v4 2 (ir/XInsert v4 1 (ir/XInsert v4 0 (ir/XSplat v4 (ir/XIn 5)) (ir/XIn c)) (ir/XIn (fx+ c 2))) (ir/XIn (fx+ c 4)))))
+         (reg (lambda ((nm str) (el ir/Elem) (n i64) (own str)) -> ir/Region (ir/make-region nm el n 16 ks own)))
+         (band (lambda ((b i64)) -> ir/Step
+                 (let ((n (nth b names)))
+                   (ir/make-step n (ir/SKFrame) 2 2
+                     (ndyn/lower-comp fused (cat "st_" n) (list (cat "l_" n) (cat "r_" n)) 2 16 (fx* 5 b) (fx+ (fx* 5 b) 1) (fx+ (fx* 5 b) 2) (fx+ (fx* 5 b) 3) (fx+ (fx* 5 b) 4))))))
+         (bregs (lambda ((n str)) -> (list ir/Region) (list (reg (cat "st_" n) (ir/EF32) 4 n) (reg (cat "l_" n) (ir/EF32) 32 n) (reg (cat "r_" n) (ir/EF32) 32 n))))
+         (sum (lambda ((c i64)) -> ir/Stmt
+                (ir/SOut c (fc/safe-f (ir/XFBin (ir/FAdd) f32 (ir/XFBin (ir/FAdd) f32 (ir/XIn c) (ir/XIn (fx+ c 2))) (ir/XIn (fx+ c 4)))))))
+         (ins (list (sc/WireIn 0) (sc/WireIn 1) (sc/WireIn 2) (sc/WireIn 3) (sc/WireIn 4) (sc/WireIn 5)))
+         (outs (lambda ((s i64)) -> (list sc/Wire) (list (sc/WireOut s 0) (sc/WireOut s 1))))
+         (build (lambda ((regs (list ir/Region)) (dls (list sc/DelaySpec)) (steps (list ir/Step)) (wires (list (list sc/Wire))) (o (list sc/Wire))) -> sc/Program
+                  (sc/program-build
+                    (ir/make-kernel "comp3_probe" 128 6 2 (list 48000) 6 16 8 fused 1048576
+                      (cons (ir/make-region "g_params" (ir/EF32) 16 16 (ir/KParam) "") regs) steps)
+                    16 (comp3-params 0 nil) nil nil dls wires o nil nil nil))))
+    (if vec-p
+      (build (list (reg "st" (ir/EF32) 8 "v") (reg "dl" (ir/EF32) 64 "v") (reg "dr" (ir/EF32) 64 "v") (reg "wp" (ir/EI32) 4 "v")) nil
+             (list (ir/make-step "v" (ir/SKFrame) 6 2 (ndyn/lower-comp3-sum fused (in4 0) (in4 1) "st" "dl" "dr" "wp" 4 0)))
+             (list ins) (outs 0))
+      (build (append (bregs "a") (append (bregs "b") (bregs "c")))
+             (list (sc/make-delayspec "l_a" "a") (sc/make-delayspec "r_a" "a") (sc/make-delayspec "l_b" "b") (sc/make-delayspec "r_b" "b")
+                   (sc/make-delayspec "l_c" "c") (sc/make-delayspec "r_c" "c"))
+             (list (band 0) (band 1) (band 2) (ir/make-step "sum" (ir/SKFrame) 6 2 (list (sum 0) (sum 1))))
+             (list (list (sc/WireIn 0) (sc/WireIn 1)) (list (sc/WireIn 2) (sc/WireIn 3)) (list (sc/WireIn 4) (sc/WireIn 5))
+                   (append (outs 0) (append (outs 1) (outs 2))))
+             (outs 3)))))
+
+;; `lower-comp3-sum` must equal three `lower-comp` bands plus their sum bit for bit, in both profiles, across all signal
+;; classes, block sizes, and mid-block changes of every parameter kind (including out-of-range and NaN values).
+(def- test-comp3-equivalence () -> i64 !io
+  (let* ((evs (list (cons 0 0.01) (cons 6 1.0) (cons 12 0.0) (cons 3 0.0) (cons 9 12.0) (cons 11 400.0) (cons 5 (fe/nan-c)) (cons 10 0.9)
+                    (cons 1 2.5) (cons 14 0.1) (cons 7 0.9999) (cons 8 0.5) (cons 13 -3.0)))
+         (r (make-Run (append (plan-128) (append (plan-128) (plan-128))) evs))
+         (chk (lambda ((f bool)) -> bool (= (hash-of (comp3-program t f) 6 0 r) (hash-of (comp3-program nil f) 6 0 r)))))
+    (need (chk t) "lower-comp3-sum differs from three lower-comp bands (fused)")
+    (need (chk nil) "lower-comp3-sum differs from three lower-comp bands (unfused)")
+    (print "  [OK] lower-comp3-sum is bit-identical to three lower-comp bands plus their guarded sum (fused + unfused)")
+    0))
+
+;; ---- Floating-point exceptions ----
+
+;; State of `p` after `n` blocks of `len` frames of signal class `cls`.
+(def- signal-state ((p sc/Program) (chans i64) (cls i64) (len i64) (n i64) (st sc/SchedState) (s i64)) -> sc/SchedState
+  (if (fx<= n 0) st
+    (signal-state p chans cls len (fx- n 1) (sc/schedout-state (sc/sched-process p st (block-in chans cls len s nil) len)) (lcg s))))
+
+;; True when elements `i, i + step, ..` below `end` of region `rn` are zero for each `i` in `is`.
+(def- silent-p ((st sc/SchedState) (rn str) (is (list i64)) (step i64) (end i64)) -> bool
+  (or (null is) (and (zeros-p (region st rn) (car is) step end) (silent-p st rn (cdr is) step end))))
+
+;; True when elements `i, i + step, ..` below `end` of `v` are zero.
+(def- zeros-p ((v f64-vec) (i i64) (step i64) (end i64)) -> bool
+  (or (fx>= i end) (and (f64= (f64-vec-ref v i) 0.0) (zeros-p v (fx+ i step) step end))))
+
+;; Vector lanes that no output uses must hold zeros. Otherwise they compute on real signal, and can raise an exception in a
+;; host that enables floating-point traps.
+(def- test-silent-lanes () -> i64 !io
+  (let* ((go (lambda ((p sc/Program) (chans i64) (len i64)) -> sc/SchedState
+               (signal-state p chans 0 len 5 (st-ok (sc/sched-init p (sc/sched-empty p) 48000)) 4242)))
+         (hp (nsp/binaural-hrtf-program 48000 4 2 t))
+         (h0 (st-ok (sc/sched-table-set hp (st-ok (sc/sched-init hp (sc/sched-empty hp) 48000)) 0 (samples 0 0 4224 77 nil))))
+         (h (signal-state hp 1 0 128 5 h0 4242))
+         (m (go (nsp/pitch-shift-program 48000 1 t) 1 256))
+         (sp (nsp/pitch-shift-program 48000 2 t))
+         (s (go sp 2 256))
+         ;; Exact anti-phase takes another path out of the FFT. Energy near Nyquist mirrors into the pad bins.
+         (a (signal-state sp -2 7 256 6 (st-ok (sc/sched-param-set sp (st-ok (sc/sched-init sp (sc/sched-empty sp) 48000)) 0 1.37)) 4242))
+         (c (go (nst/multiband-comp3-program 48000 t) 2 128)))
+    ;; HRTF: bins 129..131 of both delay-line slots.
+    (need (and (silent-p h "fdl_r" (list 257 258 259 261 262 263) 264 264) (silent-p h "fdl_m" (list 257 258 259 261 262 263) 264 264))
+          "HRTF delay-line pad lanes carry signal")
+    ;; Pitch shift: bins 513..515.
+    (need (and (silent-p m "mag_0" (list 513) 1 516) (silent-p m "phi_0" (list 513) 1 516) (silent-p s "mag_0" (list 513) 1 516)
+               (silent-p s "mag_1" (list 513) 1 516))
+          "pitch shift pad bins carry signal")
+    (need (and (silent-p a "mag_0" (list 513) 1 516) (silent-p a "mag_1" (list 513) 1 516) (silent-p a "phi_0" (list 513) 1 516)
+               (silent-p a "phi_1" (list 513) 1 516))
+          "pitch shift pad bins carry signal in anti-phase")
+    (need (and (f64> (f64-vec-ref (region a "mag_0") 512) 1.0) (f64> (f64-vec-ref (region a "mag_1") 512) 1.0))
+          "pitch shift lost the Nyquist bin in anti-phase")
+    ;; Compressor: all-pass lanes 2 and 3, and band lane 3.
+    (need (and (silent-p c "xover_st" (list 34 35) 4 40) (silent-p c "comp_dl_l" (list 3) 4 64) (silent-p c "comp_dl_r" (list 3) 4 64)
+               (silent-p c "comp_st" (list 3) 4 4))
+          "multiband compressor spare lanes carry signal")
+    (print "  [OK] unused vector lanes hold zeros: HRTF delay line, pitch shift bins, crossover all-pass, compressor bands")
+    0))
+
+;; C driver that runs seven kernels through startup silence, a one-sample impulse, silence, and a tone, over three channel
+;; layouts and three parameter schedules, then three inputs whose unused intermediate values leave the f32 range. The first pass checks the exception
+;; flags after every block; the second enables traps where the C library can.
+(def- fp-trap-src () -> str
+  (cat
+    "#define _GNU_SOURCE\n#include <fenv.h>\n#include <math.h>\n#include <signal.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n#include <unistd.h>\n"
+    "#define K(n) extern int32_t n##_init(void*,uint32_t); extern int32_t n##_param_set(void*,uint32_t,double); extern int32_t n##_process(void*,const float*const*,float*const*,uint32_t);\n"
+    "K(adsp_binaural_hrtf_48k) K(adsp_pitch_shift_s_48k) K(adsp_pitch_shift_m_48k) K(adsp_chorus_48k) K(adsp_flanger_48k) K(adsp_multiband_comp3_48k) K(adsp_w6_comp_lim)\n"
+    "extern int32_t adsp_binaural_hrtf_48k_table_set(void*,uint32_t,const float*,uint32_t);\n"
+    "#define EX (FE_INVALID|FE_DIVBYZERO|FE_OVERFLOW|FE_UNDERFLOW)\n"
+    "#define R(n,ci,fr,pid,a,b) {#n,n##_init,n##_param_set,n##_process,ci,fr,pid,a,b}\n"
+    "static const struct { const char *nm; int32_t (*init)(void*,uint32_t); int32_t (*pset)(void*,uint32_t,double);\n"
+    "  int32_t (*proc)(void*,const float*const*,float*const*,uint32_t); int ci, n; uint32_t pid; double a, b; } KS[] = {\n"
+    "  R(adsp_binaural_hrtf_48k,1,128,0,0,5), R(adsp_pitch_shift_s_48k,2,256,0,1.0,1.37), R(adsp_pitch_shift_m_48k,1,256,0,1.0,0.7), R(adsp_chorus_48k,2,128,0,0.8,9.0),\n"
+    "  R(adsp_flanger_48k,2,128,3,0.5,-0.9), R(adsp_multiband_comp3_48k,2,128,1,2.0,90.0), R(adsp_w6_comp_lim,2,128,1,4.0,20.0) };\n"
+    "static uint8_t SLAB[1048576] __attribute__((aligned(128)));\n"
+    "static float ATL[24*528], in[2][256], out[2][256]; static const char *g_ph = \"\", *g_nm = \"\"; static int g_traps;\n"
+    "static void say(const char *s) { if (write(2, s, strlen(s)) < 0) _exit(8); }\n"
+    "static void on_fpe(int sig) { (void)sig; say(\"SIGFPE in \"); say(g_nm); say(\" during \"); say(g_ph); say(\"\\n\"); _exit(9); }\n"
+    "static int traps(int on) {\n#if defined(__GLIBC__)\n  return (on ? feenableexcept(EX) : fedisableexcept(EX)) != -1;\n#else\n  (void)on; return 0;\n#endif\n}\n"
+    "static void start(int k, double p) { KS[k].init(SLAB, 48000); if (k == 0) adsp_binaural_hrtf_48k_table_set(SLAB, 0, ATL, 24*528); KS[k].pset(SLAB, KS[k].pid, p); g_nm = KS[k].nm; }\n"
+    "static int block(int k, int chan, const char *ph) {\n"
+    "  const float *ip[2] = {in[0], in[1]}; float *op[2] = {out[0], out[1]}; g_ph = ph;\n"
+    "  if (KS[k].ci == 2) for (int i = 0; i < KS[k].n; i++) in[1][i] = chan == 0 ? in[0][i] : chan == 1 ? 0.0f : -in[0][i];\n"
+    "  feclearexcept(FE_ALL_EXCEPT); if (g_traps) traps(1);\n"
+    "  int32_t rc = KS[k].proc(SLAB, ip, op, (uint32_t)KS[k].n); if (g_traps) traps(0);\n"
+    "  int f = fetestexcept(EX); if (!f && rc == 0) return 0;\n"
+    "  fprintf(stderr, \"%s during %s (channels %d): rc=%d%s%s%s%s\\n\", KS[k].nm, ph, chan, rc, f & FE_INVALID ? \" FE_INVALID\" : \"\", f & FE_DIVBYZERO ? \" FE_DIVBYZERO\" : \"\",\n"
+    "          f & FE_OVERFLOW ? \" FE_OVERFLOW\" : \"\", f & FE_UNDERFLOW ? \" FE_UNDERFLOW\" : \"\"); return 1;\n}\n"
+    "static int kernel(int k, int chan, int set) {\n"
+    "  start(k, set == 1 ? KS[k].b : KS[k].a);\n"
+    "  for (int b = 0; b < 36; b++) {\n"
+    "    const char *ph = b < 5 ? \"startup silence\" : b == 5 ? \"impulse\" : b < 20 ? \"silence after the impulse\" : \"tone\"; memset(in, 0, sizeof in);\n"
+    "    if (b == 5) { in[0][KS[k].n / 3] = 1.0f; if (set == 2) KS[k].pset(SLAB, KS[k].pid, KS[k].b); }\n"
+    "    if (b >= 20) for (int i = 0; i < KS[k].n; i++) in[0][i] = 0.5f * sinf((float)(b * KS[k].n + i) * 0.05f);\n"
+    "    if (block(k, chan, ph)) return 1;\n  }\n  return 0;\n}\n"
+    "static int probes(void) {\n"
+    "  /* Four huge samples where the window is almost zero: only a sum over the channel difference could overflow. */\n"
+    "  start(1, 1.0); memset(in, 0, sizeof in); for (int i = 252; i < 256; i++) in[0][i] = 1.2e38f;\n"
+    "  if (block(1, 1, \"huge samples\")) return 1;\n"
+    "  /* Steady level at ratio 1: most bins are so far below the peak that their squared energy, needed only when shifting, underflows. */\n"
+    "  start(1, 1.0); for (int b = 0; b < 9; b++) { for (int i = 0; i < 256; i++) in[0][i] = 0.1f; if (block(1, 1, \"steady level\")) return 1; }\n"
+    "  /* Tiny anti-phase tone at ratio 1: the imaginary part of the inverse FFT is unused rounding residue. */\n"
+    "  start(1, 1.0); for (int b = 0; b < 3; b++) { for (int i = 0; i < 256; i++) in[0][i] = (float)(1e-24 * sin(0.0713 * (b * 256 + i))); if (block(1, 2, \"tiny anti-phase tone\")) return 1; }\n"
+    "  return 0;\n}\n"
+    "int main(void) {\n"
+    "  signal(SIGFPE, on_fpe); for (int i = 0; i < 24*528; i++) ATL[i] = 0.3f * sinf((float)i * 1.7f);\n"
+    "  for (int pass = 0; pass < 2; pass++) {\n"
+    "    if (pass) { if (!traps(1)) break; traps(0); g_traps = 1; }\n"
+    "    for (int k = 0; k < 7; k++) for (int c = 0; c < 3; c++) for (int s = 0; s < 3; s++) if (kernel(k, c, s)) return 1;\n"
+    "    if (probes()) return 1;\n  }\n"
+    "  puts(g_traps ? \"FP_OK flags and traps\" : \"FP_OK flags only\"); return 0;\n}\n"))
+
+;; Write the C11 source of each program as `<tag><i>.c` and return the paths.
+(def- write-kernels ((tdir str) (tag str) (i i64) (ps (list sc/Program)) (acc (list str))) -> (list str) !fs
+  (if (null ps) (reverse acc)
+    (let ((path (sh/path-join tdir (cat tag (str i) ".c"))))
+      (write-file path (res/ok-val (c11/emit-c11 (car ps))))
+      (write-kernels tdir tag (fx+ i 1) (cdr ps) (cons path acc)))))
+
+;; Build and run the trap driver for one profile. `-ftrapping-math` stops compilers from evaluating a skipped branch early.
+(def- run-fp-traps ((tdir str) (cc str) (tag str) (flags (list str)) (ps (list sc/Program))) -> str (!io !fs !fs-ro !exec)
+  (let* ((drv (sh/path-join tdir "fp_trap.c")) (bin (sh/path-join tdir (cat "fp_trap_" tag)))
+         (_ (write-file drv (fp-trap-src)))
+         (rc (sh/exec-cmd (append (list cc "-std=gnu11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-ftrapping-math")
+                                  (append flags (cons drv (append (write-kernels tdir tag 0 ps nil) (list "-lm" "-o" bin))))) ""))
+         (_b (need (fx= (at rc 0) 0) (cat "fp-trap driver compile failed (" tag "):\n" (at rc 2))))
+         (r (sh/exec-cmd (list bin) ""))
+         (_r (need (and (fx= (at r 0) 0) (s/starts-with (at r 1) "FP_OK")) (cat "floating-point exception in a C11 kernel (" tag "): " (at r 2)))))
+    (s/trim (at r 1))))
+
+;; No C11 kernel of this suite may raise an invalid, divide-by-zero, overflow, or underflow exception on ordinary input,
+;; silence included: a host may run with those traps enabled.
+(def- test-fp-traps ((tdir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((cc (or (sh/which "clang") (sh/which "gcc") ""))
+         (_ (need (not (equal cc "")) "no C compiler found"))
+         (ps (lambda ((f bool)) -> (list sc/Program)
+               (list (nsp/binaural-hrtf-program 48000 24 1 f) (nsp/pitch-shift-program 48000 2 f) (nsp/pitch-shift-program 48000 1 f)
+                     (nst/chorus-program 48000 f) (nst/flanger-program 48000 f) (nst/multiband-comp3-program 48000 f) (kw2/w6-comp-lim f))))
+         (rf (run-fp-traps tdir cc "ft_f" (list "-mfma") (ps t)))
+         (ru (run-fp-traps tdir cc "ft_u" nil (ps nil))))
+    (print (cat "  [OK] C11 floating-point exceptions, 7 kernels, silence/impulse/silence/tone: fused " rf ", unfused " ru))
+    0))
+
 ;; Main test entrypoint.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((_m (test-spatial-math-ir))
          (_h (test-hrir-and-game-bridge))
          (_a (test-atan2-edge-cases))
          (_f (test-freeverb-allpass-overflow-guard))
+         (_p (test-pinned-bits))
+         (_c3 (test-comp3-equivalence))
+         (_s (test-silent-lanes))
          (p-hrtf-f (nsp/binaural-hrtf-program 48000 24 1 t))
          (p-hrtf-u (nsp/binaural-hrtf-program 48000 24 1 nil))
          (p-pv-f   (nsp/pitch-shift-program 48000 2 t))
@@ -857,5 +1177,7 @@
          (_6 (verify-program-all-backends "freeverb_44k" p-rv-f p-rv-u)))
     (sh/with-temp-dir "adsp_spatial_studio"
       (lambda ((tdir str)) -> i64
-        (run-native-and-a64-oracle tdir p-hrtf-f p-pv-f p-ch-f p-fl-f p-mb-f p-rv-f
-                                   p-hrtf-u p-pv-u p-ch-u p-fl-u p-mb-u p-rv-u)))))
+        (progn
+          (test-fp-traps tdir)
+          (run-native-and-a64-oracle tdir p-hrtf-f p-pv-f p-ch-f p-fl-f p-mb-f p-rv-f
+                                     p-hrtf-u p-pv-u p-ch-u p-fl-u p-mb-u p-rv-u))))))
