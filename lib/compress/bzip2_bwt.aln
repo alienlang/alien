@@ -1133,31 +1133,33 @@
            ((d1 !u8-vec) (u8-vec-set-u56 (u8-vec-set-u56 d0 (fx+ meta 8) cap) (fx+ meta 32) stream-cap)))
       (expand-cut-segs pool 0 256 olen0 cap d1)))
 
-  ;; Serializes the byte preceding each sorted cyclic rotation and remembers the primary row (4x unrolled).
-  (def- column ((s str) (order i32-vec) (i i64) (n i64) (last i64) (orig i64) (out !strbuf)) -> Bwt
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let* ((p0 (i32-vec-ref order i)) (p1 (i32-vec-ref order (fx+ i 1)))
-              (p2 (i32-vec-ref order (fx+ i 2))) (p3 (i32-vec-ref order (fx+ i 3)))
-              (b0 (byte s (if (fx= p0 0) last (fx- p0 1))))
-              (b1 (byte s (if (fx= p1 0) last (fx- p1 1))))
-              (b2 (byte s (if (fx= p2 0) last (fx- p2 1))))
-              (b3 (byte s (if (fx= p3 0) last (fx- p3 1))))
-              (o1 (cond ((fx= p0 0) i) ((fx= p1 0) (fx+ i 1)) ((fx= p2 0) (fx+ i 2)) ((fx= p3 0) (fx+ i 3)) (t orig)))
-              (w (fxor (fxor b0 (fxshl b1 8)) (fxor (fxshl b2 16) (fxshl b3 24)))))
-         (column s order (fx+ i 4) n last o1 (strbuf-push-u32! out w))))
-      ((fx= i n) (make-bwt (strbuf-to-str out) orig))
-      (t (let ((p (i32-vec-ref order i)))
-           (column s order (fx+ i 1) n last (if (fx= p 0) i orig)
-                   (strbuf-push-byte! out (byte s (if (fx= p 0) last (fx- p 1)))))))))
+  ;; Serializes the byte preceding each row of a plain order and remembers the primary row.
+  (def- column ((s str) (order i32-vec) (i i64) (n i64) (orig i64) (out !strbuf)) -> Bwt
+    (if (fx= i n) (make-bwt (strbuf-to-str out) orig)
+      (let ((p (i32-vec-ref order i)))
+        (column s order (fx+ i 1) n (if (fx= p 0) i orig)
+                (strbuf-push-byte! out (byte s (fx- (if (fx= p 0) n p) 1)))))))
 
   ;; Returns true iff every byte in s[i..n) equals b0.
   (def- all-equal? ((s str) (i i64) (n i64) (b0 i64)) -> bool
     (or (fx= i n) (and (fx= (byte s i) b0) (all-equal? s (fx+ i 1) n b0))))
 
+  ;; Unpacks last-column bytes from bits 20..27 of a packed order (4x unrolled).
+  (def- packed-column ((order i32-vec) (i i64) (n i64) (out !strbuf)) -> Bwt
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (packed-column order (fx+ i 4) n
+                      (strbuf-push-u32! out (fxor (fxor (fxshr (i32-vec-ref order i) 20)
+                                                        (fxshl (fxshr (i32-vec-ref order (fx+ i 1)) 20) 8))
+                                                  (fxor (fxshl (fxshr (i32-vec-ref order (fx+ i 2)) 20) 16)
+                                                        (fxshl (fxshr (i32-vec-ref order (fx+ i 3)) 20) 24))))))
+      ((fx= i n) (make-bwt (strbuf-to-str out) (i32-vec-ref order n)))
+      (t (packed-column order (fx+ i 1) n (strbuf-push-byte! out (fxshr (i32-vec-ref order i) 20))))))
+
   ;; Computes the forward BWT in O(n) time and n-element cyclic SA-IS space (O(n) fast path for constant blocks).
   (def forward ((s str)) -> Bwt
     (let ((n (len s)))
-      (cond ((fx<= n 1) (make-bwt s 0))
-            ((all-equal? s 1 n (byte s 0)) (make-bwt s 0))
-            (t (column s (sort/suffix-order s) 0 n (fx- n 1) 0 (strbuf-new n)))))))
+      (if (or (fx<= n 1) (all-equal? s 1 n (byte s 0))) (make-bwt s 0)
+        (let ((order (sort/bwt-order s)))
+          (if (fx<= n 1048576) (packed-column order 0 n (strbuf-new n))
+            (column s order 0 n 0 (strbuf-new n))))))))
