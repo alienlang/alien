@@ -9,7 +9,8 @@
           webp-encode-vp8 webp-encode-vp8-opts
           webp-encode-vp8-u8 webp-encode-vp8-u8-opts
           vp8-enc-ftransform-4x4 webp-encode-vp8-with-prefilter-yuv
-          webp-encode-vp8-batch-par webp-encode-vp8-batch-opts-par)
+          webp-encode-vp8-batch-par webp-encode-vp8-batch-opts-par
+          par-wave)
 
   (import result :as res)
   (import image :as img)
@@ -35,7 +36,7 @@
   ;; qinfo packs qindex[0..7] | lf-level[8..15] | sharpness[16..19] | ch[20..23] | lf-auto[24] | sh-auto[25].
   (struct EncCfg
     (raw u8-vec) (chunks (vec u8-vec)) (chunk-rows i64)
-    (w i64) (h i64) (mb-w i64) (mb-h i64) (row-b i64)
+    (w i64) (h i64) (mb-w i64) (mb-h i64)
     (qinfo i64) (max-out i64)
     (dq i64-vec) (cost0 i64-vec) (bm-probs u8-vec))
 
@@ -179,8 +180,7 @@
                                              qi 0 0 0 (fxshl uvd 1) uvd))
                (cost0 (build-qtab! dq qi 0 256 (i64-vec-make 256 0)))
                (qinfo (fxor qi (fxor (fxshl lf-lv 8) (fxor (fxshl sh-lv 16) (fxor (fxshl ch 20) lf-flags))))))
-          (res/Ok (make-enccfg raw chunks crows w h mb-w mb-h (fx* w ch) qinfo max-out dq cost0
-                               (tbl/vp8-b-mode-probs)))))))
+          (res/Ok (make-enccfg raw chunks crows w h mb-w mb-h qinfo max-out dq cost0 (tbl/vp8-b-mode-probs)))))))
 
   ;; Validates img/Image + Vp8EncOpts (strictly Gray8 or RGB8) and builds EncCfg, or returns (res/Err ...).
   (def- validate-img-cfg ((im img/Image) (opts Vp8EncOpts)) -> (res/Result EncCfg str)
@@ -337,11 +337,11 @@
              (yv (fx+ (fxshr (fx+ (fx* 220 g) 128) 8) 16)))
         (conv-gray-row-x! b off w pw (u8-vec-set strip (fx+ yo x) yv) yo (fx+ x 1)))))
 
-  ;; Resolves clamped scanline row y of cfg into (pair buf byte-offset) via ops/row-u8-ref.
-  (def- cfg-row-ref ((cfg EncCfg) (y i64)) -> (pair u8-vec i64)
+  ;; Resolves clamped scanline row y of cfg (row-b bytes per row) into (pair buf byte-offset) via ops/row-u8-ref.
+  (def- cfg-row-ref ((cfg EncCfg) (row-b i64) (y i64)) -> (pair u8-vec i64)
     (let* ((h (enccfg-h cfg))
            (yc (if (fx< y h) y (fx- h 1))))
-      (ops/row-u8-ref (enccfg-raw cfg) (enccfg-chunks cfg) (enccfg-chunk-rows cfg) (enccfg-row-b cfg) yc)))
+      (ops/row-u8-ref (enccfg-raw cfg) (enccfg-chunks cfg) (enccfg-chunk-rows cfg) row-b yc)))
 
   ;; Populates 16-row Y and 8-row U/V strips for macroblock row mb-y in packed strip !u8-vec.
   (def- fill-strip-rows! ((cfg EncCfg) (y-base i64) (cr i64) (strip !u8-vec)) -> !u8-vec
@@ -354,8 +354,8 @@
              (cw (fxshl mb-w 3))
              (r0 (fxshl cr 1))
              (r1 (fx+ r0 1))
-             (s0 (cfg-row-ref cfg (fx+ y-base r0)))
-             (s1 (cfg-row-ref cfg (fx+ y-base r1)))
+             (s0 (cfg-row-ref cfg (fx* w ch) (fx+ y-base r0)))
+             (s1 (cfg-row-ref cfg (fx* w ch) (fx+ y-base r1)))
              (yo0 (fx* r0 pw))
              (yo1 (fx* r1 pw))
              (uo (fx+ (fx* 256 mb-w) (fx* cr cw)))
@@ -407,7 +407,7 @@
                      (fdct-horiz-row! mbst (fxshl r 2) d0 d1 d2 d3) (fx+ r 1)))))
 
   ;; Updates running zigzag last-nz+1 lp1 from column c's quantized coeffs o0, o4, o8, o12 (fast zero-column skip).
-  (def- upd-lp1 ((lp1 i64) (c i64) (o0 i64) (o4 i64) (o8 i64) (o12 i64) (skip-dc bool)) -> i64
+  (def- upd-lp1 ((lp1 i64) (c i64) (o0 i64) (o4 i64) (o8 i64) (o12 i64)) -> i64
     (if (fx= (fxor o0 (fxor o4 (fxor o8 o12))) 0)
       lp1
       (let* ((w (cond ((fx= c 0) 37664) ((fx= c 1) 43073) ((fx= c 2) 60277) (t 64966)))
@@ -415,7 +415,7 @@
                    ((not (fx= o12 0)) (fx+ (fxshr w 12) 1))
                    ((not (fx= o8 0)) (fx+ (fxand (fxshr w 8) 15) 1))
                    ((not (fx= o4 0)) (fx+ (fxand (fxshr w 4) 15) 1))
-                   ((and (not (fx= o0 0)) (not (and skip-dc (fx= c 0)))) (fx+ (fxand w 15) 1))
+                   ((not (fx= o0 0)) (fx+ (fxand w 15) 1))
                    (t 0))))
         (if (fx> cl lp1) cl lp1))))
 
@@ -444,7 +444,7 @@
              (o4 (q-coeff-u r4 zth bias inv))
              (o8 (q-coeff-u r8 zth bias inv))
              (o12 (q-coeff-u r12 zth bias inv))
-             (nlp1 (upd-lp1 lp1 c o0 o4 o8 o12 nil))
+             (nlp1 (upd-lp1 lp1 c o0 o4 o8 o12))
              (doff (fx+ (fxand dl 65535) c))
              ((m1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set mbst doff o0) (fx+ doff 4) o4)
                                                       (fx+ doff 8) o8)
@@ -467,7 +467,7 @@
            (o4 (q-coeff-u r4 zth bias inv))
            (o8 (q-coeff-u r8 zth bias inv))
            (o12 (q-coeff-u r12 zth bias inv))
-           (nlp1 (upd-lp1 0 0 0 o4 o8 o12 t))
+           (nlp1 (upd-lp1 0 0 0 o4 o8 o12))
            ((m0 !i64-vec) (i64-vec-set mbst y2-slot r0))
            ((m1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m0 dst 0) (fx+ dst 4) o4)
                                                     (fx+ dst 8) o8)
@@ -491,7 +491,7 @@
            (o4 (q-coeff-u r4 zth bias inv))
            (o8 (q-coeff-u r8 zth bias inv))
            (o12 (q-coeff-u r12 zth bias inv))
-           (nlp1 (upd-lp1 0 0 o0 o4 o8 o12 nil))
+           (nlp1 (upd-lp1 0 0 o0 o4 o8 o12))
            ((m1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set mbst dst o0) (fx+ dst 4) o4)
                                                     (fx+ dst 8) o8)
                                        (fx+ dst 12) o12)))
@@ -632,16 +632,18 @@
       p0
       (emit-pbits! (be/vp8-bool-enc-bit! p0 (fxand (fxshr seq 1) 255) (fxand seq 1)) (fxshr seq 9))))
 
-  ;; Emits I16x16 or I4x4 (B_PRED) luma mode(s) and UV chroma mode into Partition 0.
-  (def- emit-mb-modes! ((p0 !u8-vec) (cfg EncCfg) (strip &u8-vec) (mb-w i64) (mb-x i64) (is-i4 bool)) -> !u8-vec
+  ;; Emits the optional skip flag, I16x16 or I4x4 (B_PRED) luma mode(s) and UV chroma mode of one MB into Partition 0.
+  (def- emit-mb-modes! ((p0 !u8-vec) (cfg EncCfg) (strip &u8-vec) (mb-w i64) (mb-x i64)
+                        (skip-prob i64) (mb-skip bool) (is-i4 bool)) -> !u8-vec
     (let* ((ry-off (fx* 422 mb-w))
            (uvm (u8-vec-ref strip (fx+ ry-off 833)))
+           ((w1 !u8-vec) (if (fx> skip-prob 0) (be/vp8-bool-enc-bit! p0 skip-prob (if mb-skip 1 0)) p0))
            ((w2 !u8-vec)
             (if is-i4
-              (emit-i4-bmodes! (be/vp8-bool-enc-bit! p0 145 0) (enccfg-bm-probs cfg) strip
+              (emit-i4-bmodes! (be/vp8-bool-enc-bit! w1 145 0) (enccfg-bm-probs cfg) strip
                                (fx+ (fx* 418 mb-w) (fxshl mb-x 2)) (fx+ ry-off 1172) (fx+ ry-off 1156) 0)
               (let ((ym (u8-vec-ref strip (fx+ ry-off 832))))
-                (emit-pbits! p0 (case ym (0 85618979) (2 85881123) (3 67269411) (else 67531555))))))
+                (emit-pbits! w1 (case ym (0 85618979) (2 85881123) (3 67269411) (else 67531555))))))
            (uv-seq (case uvm (0 284) (2 117021) (3 96062237) (else 96324381))))
       (emit-pbits! w2 uv-seq)))
 
@@ -1330,7 +1332,7 @@
              (r12 (fxshr (fx+ (fx- (fx* a3 2217) (fx* a2 5352)) 51000) 16))
              (o0 (q-coeff-u r0 zth bias inv))
              (o4 (q-coeff-u r4 zth bias inv)) (o8 (q-coeff-u r8 zth bias inv)) (o12 (q-coeff-u r12 zth bias inv))
-             (nlp1 (upd-lp1 lp1 c o0 o4 o8 o12 nil))
+             (nlp1 (upd-lp1 lp1 c o0 o4 o8 o12))
              (do (fx+ cdst (fxshl c 1)))
              ((s1 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 strip do (fx+ o0 32768)) (fx+ do 8) (fx+ o4 32768))))
         (fdct-vqs-ac! (u8-vec-set-u16 (u8-vec-set-u16 s1 (fx+ do 16) (fx+ o8 32768)) (fx+ do 24) (fx+ o12 32768))
@@ -1353,7 +1355,7 @@
            (r12 (fxshr (fx+ (fx- (fx* a3 2217) (fx* a2 5352)) 51000) 16))
            (o0 (q-coeff r0 ibz-dc))
            (o4 (q-coeff-u r4 zth bias inv)) (o8 (q-coeff-u r8 zth bias inv)) (o12 (q-coeff-u r12 zth bias inv))
-           (nlp1 (upd-lp1 0 0 o0 o4 o8 o12 nil))
+           (nlp1 (upd-lp1 0 0 o0 o4 o8 o12))
            ((s1 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 strip cdst (fx+ o0 32768)) (fx+ cdst 8) (fx+ o4 32768)))
            ((s2 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 s1 (fx+ cdst 16) (fx+ o8 32768)) (fx+ cdst 24) (fx+ o12 32768))))
       (fdct-vqs-ac! s2 ftmp cdst lp1-off zth bias inv 1 nlp1)))
@@ -1670,24 +1672,11 @@
         ((res/Err e) (vp8e-err e))
         ((res/Ok bs) (res/Ok (cons bs (ops/freeze-u8-local cap)))))))
 
-  ;; Emits optional skip flag and macroblock intra mode(s) into Partition 0.
-  (def- emit-p0-mb! ((p0 !u8-vec) (cfg EncCfg) (strip &u8-vec) (mb-w i64) (mb-x i64)
-                     (skip-prob i64) (mb-skip bool) (is-i4 bool)) -> !u8-vec
-    (let (((p0s !u8-vec) (if (fx> skip-prob 0) (be/vp8-bool-enc-bit! p0 skip-prob (if mb-skip 1 0)) p0)))
-      (emit-mb-modes! p0s cfg strip mb-w mb-x is-i4)))
-
   ;; Syncs Partition 1 remaining budget from p0 and emits non-skipped residual tokens for one MB.
   (def- emit-p1-mb! ((p1 !u8-vec) (probs u8-vec) (mbst &i64-vec)
                      (rem-b i64) (mb-skip bool) (is-i4 bool)) -> !u8-vec
     (let (((p1a !u8-vec) (be/vp8-bool-enc-set-rem-budget! p1 rem-b)))
       (if mb-skip p1a (walk-mb-tokens! p1a probs mbst 0 is-i4 (if is-i4 1 0) 25))))
-
-  ;; Populates source rows for macroblock row mb-y and clears left 4x4 bmode context.
-  (def- load-mb-row! ((cfg EncCfg) (strip !u8-vec) (mb-y i64) (stride i64)) -> !u8-vec
-    (let* ((y-base (fxshl mb-y 4))
-           ((s0 !u8-vec) (if (fx> stride 0) (fill-top-from-src! cfg y-base strip) strip))
-           ((s1 !u8-vec) (fill-strip-rows! cfg y-base 0 s0)))
-      (u8-vec-fill s1 (fx+ (fx* 422 (enccfg-mb-w cfg)) 1172) 4 0)))
 
   ;; Streams macroblocks (10 register params!): sxy = (mb-x+1)[0..10]|mb-y[11..21]|skip-prob[22..29]|stride[30..33]|hi-sps[34..49].
   (def- encode-mbs! ((cfg EncCfg) (qt i64-vec) (probs u8-vec) (tlut i64-vec) (sxy i64)
@@ -1729,9 +1718,12 @@
                   (or (not (fx= (be/vp8-bool-enc-err p0) 0)) (not (fx= (be/vp8-bool-enc-err p1) 0)))))
          (finish-encode! cfg p0 p1 cap))
         ((fx< mb-x 0)
-         (encode-mbs! cfg qt probs tlut
-                      (fx+ (fx+ sxy 1) (if (fx> stride 0) 17179869184 0))
-                      (load-mb-row! cfg strip mb-y stride) (i64-vec-set mbst 473 0) p0 p1 cap))
+         ;; Row start: loads the source rows of macroblock row mb-y and clears the left 4x4 bmode context.
+         (let* ((y-base (fxshl mb-y 4))
+                ((s0 !u8-vec) (if (fx> stride 0) (fill-top-from-src! cfg y-base strip) strip))
+                ((s1 !u8-vec) (fill-strip-rows! cfg y-base 0 s0)))
+           (encode-mbs! cfg qt probs tlut (fx+ (fx+ sxy 1) (if (fx> stride 0) 17179869184 0))
+                        (u8-vec-fill s1 (fx+ (fx* 422 mb-w) 1172) 4 0) (i64-vec-set mbst 473 0) p0 p1 cap)))
         ((fx>= mb-x mb-w)
          (encode-mbs! cfg qt probs tlut
                       (fxor (fxand sxy -4194304) (fxshl (fx+ mb-y (if (fx> stride 0) stride 1)) 11))
@@ -1771,7 +1763,7 @@
                     ((m4 !i64-vec) (save-mb-left! m1b s6 mb-w mb-x next-tl 1)))
                (encode-mbs! cfg qt probs tlut (fx+ sxy 1) s6 m4 p0 st1 cap))
              (let* ((mb-skip (and (fx> skip-prob 0) (fx= (fxand (i64-vec-ref m1b 510) 3) 0)))
-                    ((p0a !u8-vec) (emit-p0-mb! p0 cfg s5b mb-w mb-x skip-prob mb-skip is-i4))
+                    ((p0a !u8-vec) (emit-mb-modes! p0 cfg s5b mb-w mb-x skip-prob mb-skip is-i4))
                     ((p1b !u8-vec) (emit-p1-mb! p1 probs m1b (be/vp8-bool-enc-rem-budget p0a) mb-skip is-i4))
                     ((p0b !u8-vec) (be/vp8-bool-enc-set-rem-budget! p0a (be/vp8-bool-enc-rem-budget p1b)))
                     ((m2 !i64-vec) (if (or mb-skip do-i4) m1b (prep-y2-i4! m1b dq)))
@@ -1780,33 +1772,25 @@
                     ((cap1 !u8-vec) (cap-mb-yuv! cap s12 mb-w mb-h mb-x mb-y)))
                (encode-mbs! cfg qt probs tlut (fx+ sxy 1) s12 m5 p0b p1b cap1))))))))
 
-  ;; Encodes validated EncCfg into a RIFF WEBP string without YUV capture.
-  (def- encode-cfg-str ((cfg EncCfg) (opts Vp8EncOpts)) -> (res/Result str str)
-    (match (encode-from-cfg cfg opts nil)
+  ;; Encodes the configuration in rc into a RIFF WEBP string without YUV capture, or passes its validation error on.
+  (def- encode-cfg-str ((rc (res/Result EncCfg str)) (opts Vp8EncOpts)) -> (res/Result str str)
+    (match rc
       ((res/Err e) (vp8e-err e))
-      ((res/Ok pr) (res/Ok (car pr)))))
+      ((res/Ok cfg)
+       (match (encode-from-cfg cfg opts nil)
+         ((res/Err e) (vp8e-err e))
+         ((res/Ok pr) (res/Ok (car pr)))))))
 
-  ;; Core encoder driver shared by Image and raw u8-vec entrypoints.
+  ;; Encodes a validated EncCfg, optionally capturing the reconstructed YUV planes.
   (def- encode-from-cfg ((cfg EncCfg) (opts Vp8EncOpts) (capture-yuv bool)) -> (res/Result (pair str u8-vec) str)
-    (let* ((mb-w (enccfg-mb-w cfg))
-           (mb-h (enccfg-mb-h cfg))
-           (max-out (enccfg-max-out cfg))
-           (mbs (fx* mb-w mb-h))
-           (cap-bytes (if capture-yuv
-                        (fx+ (eg/vp8-enc-cap-align (fxshl mbs 8))
-                             (fxshl (eg/vp8-enc-cap-align (fxshl mbs 6)) 1))
-                        0))
-           (peak (eg/vp8-enc-working-peak (enccfg-w cfg) max-out)))
-      (if (and capture-yuv (fx> (fx+ peak cap-bytes) (vp8encopts-max-working-bytes opts)))
+    (let* ((mb-w (enccfg-mb-w cfg)) (mb-h (enccfg-mb-h cfg)) (mbs (fx* mb-w mb-h)))
+      (if (and capture-yuv (fx> (fx+ (eg/vp8-enc-working-peak (enccfg-w cfg) (enccfg-max-out cfg))
+                                     (fx+ (eg/vp8-enc-cap-align (fxshl mbs 8))
+                                          (fxshl (eg/vp8-enc-cap-align (fxshl mbs 6)) 1)))
+                                (vp8encopts-max-working-bytes opts)))
         (vp8e-err "webp-vp8: working memory exceeds max-working-bytes")
         (let* ((qt (build-qtab! (enccfg-dq cfg) (fxand (enccfg-qinfo cfg) 255) 0 6 (i64-vec-make 6 0)))
-               (st0 (fxshr mb-h 3))
-               (stride
-                 (cond
-                   ((fx< mbs 16) 0)
-                   ((fx< st0 1) 1)
-                   ((fx> st0 8) 8)
-                   (t st0)))
+               (stride (if (fx< mbs 16) 0 (clamp-i (fxshr mb-h 3) 1 8)))
                (def-probs (tbl/vp8-default-coeffs-proba))
                (tlut0 (build-bm-lut! (enccfg-cost0 cfg) (enccfg-bm-probs cfg) 0 0
                                      (build-tok-lut! (enccfg-cost0 cfg) def-probs 0 (i64-vec-make 1384 0))))
@@ -1819,9 +1803,7 @@
 
   ;; Encodes an 8-bit Gray8 or RGB8 img/Image into a lossy VP8 WebP RIFF container using explicit Vp8EncOpts.
   (def webp-encode-vp8-opts ((im img/Image) (opts Vp8EncOpts)) -> (res/Result str str)
-    (match (validate-img-cfg im opts)
-      ((res/Err e) (vp8e-err e))
-      ((res/Ok cfg) (encode-cfg-str cfg opts))))
+    (encode-cfg-str (validate-img-cfg im opts) opts))
 
   ;; Encodes an 8-bit Gray8 or RGB8 img/Image into a lossy VP8 WebP RIFF container at quality in [0, 100].
   (def webp-encode-vp8 ((im img/Image) (quality i64)) -> (res/Result str str)
@@ -1838,17 +1820,15 @@
                    (t ""))))
       (if (fx> (len err-s) 0)
         (vp8e-err err-s)
-        (match (validate-cfg raw (vec) 0 w h ch opts)
-          ((res/Err e) (vp8e-err e))
-          ((res/Ok cfg) (encode-cfg-str cfg opts))))))
+        (encode-cfg-str (validate-cfg raw (vec) 0 w h ch opts) opts))))
 
   ;; Zero-copy encodes raw packed u8-vec (ch=1 Gray8, ch=3 RGB8, ch=4 RGBA8 dropping alpha) at quality in [0, 100].
   (def webp-encode-vp8-u8 ((raw u8-vec) (w i64) (h i64) (ch i64) (quality i64)) -> (res/Result str str)
     (webp-encode-vp8-u8-opts raw w h ch (vp8encopts-with-quality (vp8-enc-default-opts) quality)))
 
-  ;; Extracts slice src[off..off+n) into a fresh immutable u8-vec.
+  ;; Extracts slice src[off..off+n) into a fresh immutable u8-vec (non-acyclic: one shared copy for all three planes).
   (def- slice-u8 ((src u8-vec) (off i64) (n i64)) -> u8-vec
-    (ops/freeze-u8-local (u8-vec-copy (u8-vec-make n 0) 0 src off n)))
+    (if (fx< n 0) (slice-u8 src off 0) (ops/freeze-u8-local (u8-vec-copy (u8-vec-make n 0) 0 src off n))))
 
   ;; Encodes and also returns the encoder's exact pre-filter reconstructed Y, U, V planes for drift-oracle testing.
   (def webp-encode-vp8-with-prefilter-yuv ((im img/Image) (opts Vp8EncOpts))
@@ -1859,118 +1839,86 @@
        (match (encode-from-cfg cfg opts t)
          ((res/Err e) (vp8e-err e))
          ((res/Ok pr)
-          (let* ((mbs (fx* (enccfg-mb-w cfg) (enccfg-mb-h cfg)))
-                 (y-sz (fxshl mbs 8))
-                 (uv-sz (fxshl mbs 6))
-                 (cap (cdr pr)))
-            (res/Ok (vec (car pr) (slice-u8 cap 0 y-sz)
-                         (slice-u8 cap y-sz uv-sz)
+          (let* ((cap (cdr pr)) (uv-sz (fx/ (u8-vec-len cap) 6)) (y-sz (fxshl uv-sz 2)))
+            (res/Ok (vec (car pr) (slice-u8 cap 0 y-sz) (slice-u8 cap y-sz uv-sz)
                          (slice-u8 cap (fx+ y-sz uv-sz) uv-sz)))))))))
 
-  ;; Pads 2..3 image-slice jobs to length 4 with empty nil sentinels so pmap-vec forks on T=2..3.
-  (def- vp8-pad-jobs ((js (vec (list img/Image)))) -> (vec (list img/Image))
-    (let ((n (vec-len js)))
-      (cond
-        ((fx= n 2) (vec (vec-ref js 0) (vec-ref js 1) nil nil))
-        ((fx= n 3) (vec (vec-ref js 0) (vec-ref js 1) (vec-ref js 2) nil))
-        (t js))))
+  ;; ---------------------------------------------------------------------------
+  ;; Parallel slice scheduler and wave-bounded VP8 batch encoder
+  ;; ---------------------------------------------------------------------------
 
-  ;; Extracts images[base+lo .. base+hi) as an ascending list so each worker transfers only its own slice.
-  (def- vp8-slice-imgs ((images (vec img/Image)) (base i64) (lo i64) (i i64) (acc (list img/Image))) -> (list img/Image)
-    (if (fx< i lo) acc (vp8-slice-imgs images base lo (fx- i 1) (cons (vec-ref images (fx+ base i)) acc))))
+  ;; Plans the wave from v[pos + cnt..) within cap total weight and max-c <= 64 items, always taking one item; item maps
+  ;; an element to (weight . estimated peak bytes), a negative weight ending the wave. Returns the weights newest first, count,
+  ;; total weight and largest peak (count 0 when the first weight is negative; the item then runs alone).
+  (def- (wave-plan a) ((v (vec a)) (item (fn (a) (pair i64 i64))) (cap i64) (pos i64) (max-c i64) (cnt i64)
+                       (px i64) (mx i64) (ws (list i64))) -> (values (list i64) i64 i64 i64)
+    (let* ((i (fx+ pos cnt))
+           (it (if (or (fx>= i (vec-len v)) (fx>= cnt max-c)) (cons -1 0) (funcall item (vec-ref v i))))
+           (p (car it)) (pk (cdr it)))
+      (if (or (fx< p 0) (and (fx> cnt 0) (fx> (fx+ px p) cap)))
+        (values ws cnt px mx)
+        (wave-plan v item cap pos max-c (fx+ cnt 1) (fx+ px p) (if (fx> pk mx) pk mx) (cons p ws)))))
 
-  ;; Materializes pixel-balanced ranges (newest first) into ascending per-worker image slices.
-  (def- vp8-make-jobs ((images (vec img/Image)) (base i64) (rgs (list (pair i64 i64)))
-                       (acc (list (list img/Image)))) -> (list (list img/Image))
-    (if (null rgs) acc
-      (let ((rg (car rgs)))
-        (vp8-make-jobs images base (cdr rgs)
-                       (cons (vp8-slice-imgs images base (car rg) (fx- (cdr rg) 1) nil) acc)))))
+  ;; Cuts the first i items of planned wave v[pos..) from the back into left ascending slices balanced by its weights ws, so
+  ;; each worker transfers only its own items. cur (weight sum) is cut once it holds its share of the remaining weight rem
+  ;; or when only one item is left for each further slice.
+  (def- (par-jobs a) ((v (vec a)) (ws (list i64)) (pos i64) (i i64) (cur (list a)) (sum i64) (rem i64) (left i64)
+                      (acc (list (list a)))) -> (list (list a))
+    (if (fx<= i 0)
+      (cons cur acc)
+      (let* ((j (fx- i 1)) (cur1 (cons (vec-ref v (fx+ pos j)) cur)) (s1 (fx+ sum (car ws))))
+        (if (and (fx> left 1) (or (fx>= (fx* s1 left) rem) (fx< j left)))
+          (par-jobs v (cdr ws) pos j nil 0 (fx- rem s1) (fx- left 1) (cons cur1 acc))
+          (par-jobs v (cdr ws) pos j cur1 s1 rem left acc)))))
 
-  ;; Safe positive pixel estimate for wave bounding and load-balanced VP8 batch splitting.
-  (def- vp8-px-est ((im img/Image)) -> i64
-    (let ((w (img/image-width im)) (h (img/image-height im)))
-      (if (and (fx> w 0) (fx<= w 16383) (fx> h 0) (fx<= h 16383)) (fx* w h) 1)))
+  ;; Worker loop applying f to its slice inside per-item arenas, returning results newest first up to the first error.
+  (def- (par-work a b) ((f (fn (a) (res/Result b str))) (xs (list a)) (acc (list (res/Result b str)))) -> (list (res/Result b str))
+    (if (null xs)
+      acc
+      (let ((r (with-arena (funcall f (car xs)))))
+        (par-work f (match r ((res/Err _) nil) ((res/Ok _) (cdr xs))) (cons r acc)))))
 
-  ;; Plans wave end hi > pos covering <= 8388608 input pixels (32 MiB) and <= max-cnt images.
-  (def- vp8-wave-end ((images (vec img/Image)) (i i64) (n i64) (acc i64) (cnt i64) (max-cnt i64)) -> i64
-    (if (or (fx>= i n) (fx>= cnt max-cnt)) i
-      (let ((px (vp8-px-est (vec-ref images i))))
-        (if (and (fx> cnt 0) (fx> (fx+ acc px) 8388608)) i
-          (vp8-wave-end images (fx+ i 1) n (fx+ acc px) (fx+ cnt 1) max-cnt)))))
+  ;; Moves the newest-first worker lists xs and parts[0..i) onto acc in ascending order.
+  (def- (par-flatten a) ((parts (vec (list a))) (i i64) (xs (list a)) (acc (list a))) -> (list a)
+    (cond
+      ((not (null xs)) (par-flatten parts i (cdr xs) (cons (car xs) acc)))
+      ((fx<= i 0) acc)
+      (t (par-flatten parts (fx- i 1) (vec-ref parts (fx- i 1)) acc))))
 
-  ;; Sums pixel weights in [i .. hi) and splits [lo .. hi) into at most k pixel-balanced ranges.
-  (def- vp8-sum-px ((images (vec img/Image)) (base i64) (i i64) (hi i64) (acc i64)) -> i64
-    (if (fx>= i hi) acc (vp8-sum-px images base (fx+ i 1) hi (fx+ acc (vp8-px-est (vec-ref images (fx+ base i)))))))
-
-  ;; Advances index i until cumulative pixel weight reaches target or max-hi (advances by at least 1).
-  (def- vp8-adv-px ((images (vec img/Image)) (base i64) (i i64) (max-hi i64) (acc i64) (target i64)) -> i64
-    (if (fx>= i max-hi) max-hi
-      (let ((a1 (fx+ acc (vp8-px-est (vec-ref images (fx+ base i))))))
-        (if (fx>= a1 target) (fx+ i 1) (vp8-adv-px images base (fx+ i 1) max-hi a1 target)))))
-
-  ;; Splits [lo .. hi) into at most k contiguous pixel-balanced ranges (returned newest first).
-  (def- vp8-split-px ((images (vec img/Image)) (base i64) (lo i64) (hi i64) (k i64) (ci i64)
-                      (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (if (or (fx>= ci k) (fx>= lo hi)) acc
-      (let* ((left (fx- k ci))
-             (rem (vp8-sum-px images base lo hi 0))
-             (target (fx/ (fx+ rem (fx- left 1)) left))
-             (nhi (if (fx<= left 1) hi (vp8-adv-px images base lo (fx- hi (fx- left 1)) 0 target))))
-        (vp8-split-px images base nhi hi k (fx+ ci 1) (cons (cons lo nhi) acc)))))
-
-  ;; Sequential VP8 batch encode preserving exact first-error order.
-  (def- vp8-batch-seq ((images (vec img/Image)) (opts Vp8EncOpts) (i i64) (n i64) (acc (list str)))
-      -> (res/Result (vec str) str)
-    (if (fx>= i n) (res/Ok (apply vec (reverse acc)))
-      (match (webp-encode-vp8-opts (vec-ref images i) opts)
-        ((res/Err e) (vp8e-err e))
-        ((res/Ok s) (vp8-batch-seq images opts (fx+ i 1) n (cons s acc))))))
-
-  ;; Worker loop encoding its own image slice inside per-item arenas, stopping at first error.
-  (def- vp8-batch-worker ((xs (list img/Image)) (opts Vp8EncOpts) (acc (list str)))
-      -> (res/Result (list str) str)
-    (if (null xs) (res/Ok (reverse acc))
-      (match (with-arena (webp-encode-vp8-opts (car xs) opts))
-        ((res/Err e) (res/Err e))
-        ((res/Ok s) (vp8-batch-worker (cdr xs) opts (cons s acc))))))
-
-  ;; Returns first error across wave worker results or collects verified outputs onto reverse accumulator acc.
-  (def- vp8-batch-absorb ((parts (vec (res/Result (list str) str)))
-                          (i i64) (n i64) (acc (list str))) -> (res/Result (list str) str)
-    (if (fx>= i n) (res/Ok acc)
-      (match (vec-ref parts i)
-        ((res/Err e) (res/Err e))
-        ((res/Ok xs) (vp8-batch-absorb parts (fx+ i 1) n (append (reverse xs) acc))))))
-
-  ;; Runs wave-bounded parallel VP8 batch encoding across images[pos .. n).
-  (def- vp8-batch-waves ((images (vec img/Image)) (opts Vp8EncOpts) (pos i64) (n i64) (th i64) (acc (list str)))
-      -> (res/Result (vec str) str)
-    (if (fx>= pos n) (res/Ok (apply vec (reverse acc)))
-      (let* ((hi (vp8-wave-end images pos n 0 0 (let ((m (fx* th 8))) (if (fx> m 64) m 64))))
-             (wlen (fx- hi pos))
-             (k (if (fx< wlen th) wlen th)))
+  ;; Encodes the next wave of v from pos on up to th workers, using as many as keep the estimated peak under mem bytes, or
+  ;; only v[pos] when a single worker fits. Results are in order up to and including the first error of each slice. Empty
+  ;; jobs pad 2..3 slices to 4 because pmap-vec forks only from 4 items.
+  (def (par-wave a b) ((v (vec a)) (pos i64) (th i64) (cap i64) (mem i64) (item (fn (a) (pair i64 i64)))
+                       (enc (fn (a) (res/Result b str)))) -> (list (res/Result b str))
+    (bind (ws n px mx) (wave-plan v item cap pos (cond ((fx<= th 1) 1) ((fx> th 8) 64) (t (fxshl th 3))) 0 0 1 nil)
+      (let* ((q (fx/ mem mx)) (k0 (if (fx< n th) n th)) (k (if (fx< q k0) q k0)))
         (if (fx<= k 1)
-          (match (webp-encode-vp8-opts (vec-ref images pos) opts)
-            ((res/Err e) (vp8e-err e))
-            ((res/Ok s) (vp8-batch-waves images opts (fx+ pos 1) n th (cons s acc))))
-          (let* ((rgs (vp8-split-px images pos 0 wlen k 0 nil))
-                 (jobs (vp8-pad-jobs (apply vec (vp8-make-jobs images pos rgs nil))))
-                 (parts (pmap-vec (lambda ((xs (list img/Image))) -> (res/Result (list str) str)
-                                    (if (null xs) (res/Ok nil) (vp8-batch-worker xs opts nil)))
-                                  jobs)))
-            (match (vp8-batch-absorb parts 0 (vec-len jobs) acc)
-              ((res/Err e) (vp8e-err e))
-              ((res/Ok acc1) (vp8-batch-waves images opts hi n th acc1))))))))
+          (list (funcall enc (vec-ref v pos)))
+          (let* ((pad (cond ((fx= k 2) (list nil nil)) ((fx= k 3) (list nil)) (t nil)))
+                 (js (par-jobs v ws pos n nil 0 px k pad))
+                 (parts (pmap-vec (lambda ((xs (list a))) -> (list (res/Result b str)) (par-work enc xs nil)) (apply vec js))))
+            (par-flatten parts (vec-len parts) nil nil))))))
 
-  ;; Parallel wave-bounded VP8 lossy batch encoder with explicit Vp8EncOpts (bit-exact with webp-encode-vp8-opts).
+  ;; Encodes v[pos..) with enc in waves of at most cap total weight and 60 MiB estimated peak. rs holds the results of the
+  ;; current wave from pos on, so the first error in item order wins.
+  (def- (par-batch a) ((v (vec a)) (th i64) (cap i64) (item (fn (a) (pair i64 i64)))
+                      (enc (fn (a) (res/Result str str))) (pos i64) (rs (list (res/Result str str)))
+                      (acc (list str))) -> (res/Result (vec str) str)
+    (cond
+      ((not (null rs))
+       (match (car rs)
+         ((res/Err e) (at (vec (res/Err e)) 0)) ;; not a fresh return: avoids an unboxed-return clone at -Os
+         ((res/Ok s) (par-batch v th cap item enc (fx+ pos 1) (cdr rs) (cons s acc)))))
+      ((fx>= pos (vec-len v)) (res/Ok (apply vec (reverse acc))))
+      (t (par-batch v th cap item enc pos (par-wave v pos th cap 62914560 item enc) acc))))
+
+  ;; Parallel wave-bounded (<= 32 MiB input) VP8 lossy batch encoder with explicit Vp8EncOpts (bit-exact with
+  ;; webp-encode-vp8-opts).
   (def webp-encode-vp8-batch-opts-par ((images (vec img/Image)) (opts Vp8EncOpts) (threads i64))
       -> (res/Result (vec str) str)
-    (let ((n (vec-len images)) (th (clamp-i threads 1 256)))
-      (cond
-        ((fx<= n 0) (res/Ok (vec)))
-        ((or (fx<= th 1) (fx= n 1)) (vp8-batch-seq images opts 0 n nil))
-        (t (vp8-batch-waves images opts 0 n th nil)))))
+    (par-batch images threads 8388608 (lambda ((im img/Image)) -> (pair i64 i64)
+                    (cons (fx* (img/image-width im) (img/image-height im)) 1))
+                  (lambda ((im img/Image)) -> (res/Result str str) (webp-encode-vp8-opts im opts)) 0 nil nil))
 
   ;; Parallel wave-bounded VP8 lossy batch encoder at quality in [0, 100] (bit-exact with webp-encode-vp8).
   (def webp-encode-vp8-batch-par ((images (vec img/Image)) (quality i64) (threads i64))

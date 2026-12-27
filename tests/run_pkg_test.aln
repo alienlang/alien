@@ -3557,7 +3557,9 @@
                   nil nil tally)))
     (if (not (sh/file-p bin))
       built
-      (webp-alloc-checks repo-dir bin (list (list "pal" 400000) (list "abort" 400000) (list "cc" 1750000)) built))))
+      (webp-alloc-checks repo-dir bin
+                         (list (list "pal" 400000) (list "abort" 400000) (list "cc" 1750000) (list "seq1" 1000000))
+                         built))))
 
 ;; Builds and runs one pure --strict-types --caps none test file on aarch64-linux -O2 with a custom pass marker.
 (def- run-pure-a64-marker ((repo-dir str) (alien str) (tmp-dir str) (name str) (file str) (marker str)

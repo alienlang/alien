@@ -12,7 +12,8 @@
           pa-m0! pa-m1! pa-m2! pa-m7! pa-m11! pa-m12! pa-m13!
           pred-borders! match-worth? extend-match-bounded cc-update-span!
           run-lz77-p0 emit-main-single riff finish-riff-res webp-encode-peak-mem peak-mem-ok?
-          encode-preset0-opts p0-err vp8l-hdr-bw validate-enc-image)
+          encode-preset0-opts p0-err vp8l-hdr-bw validate-enc-image
+          cc-hash sub-argb-sg avg-argb adiff sad-argb clamp255 mix-full mix-half-ch mix-half lz-hash lz-hash3)
   (import result :as res)
   (import image :as img)
   (import image_codec :as c)
@@ -22,8 +23,6 @@
 
   ;; Result of exact ARGB palette scan (count = 0 means > 256 colors or probe-cap abort -> Branch B).
   (struct PalRes (count i64) (colors i32-vec) (indices u8-vec) (rem i64))
-
-  ;; Result of Branch B forward transform pipeline (pred-sub/cc-sub empty when disabled).
 
   ;; Result of bounded LZ77 matching (+ optional color cache at preset 0).
   (struct LzRes (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (rem i64))
@@ -45,14 +44,6 @@
   ;; Branchless signed-byte cost min(b, 256 - b) for b in 0..255.
   (defmacro bcost (b)
     `(let* ((s# (fx- (fxxor ,b 128) 128)) (m# (fxshr s# 60))) (fx- (fxxor s# m#) m#)))
-
-  ;; Branchless signed 8-bit interpretation of a byte in 0..255.
-  (defmacro s8-inl (v)
-    `(fx- (fxxor ,v 128) 128))
-
-  ;; Narrows unsigned 32-bit packed ARGB into signed i32 for i32-vec-set.
-  (defmacro s32-argb (px)
-    `(fx- (fxxor (fxand ,px 4294967295) 2147483648) 2147483648))
 
   ;; Modular per-byte subtraction x - y across all four ARGB channels.
   (defmacro sub-argb (x y)
@@ -99,8 +90,6 @@
                  (bcost (fxand (fx- (fx- (fxshr x# 16) (fxshr y# 16)) g#) 255)))
             (fx+ (bcost g#)
                  (bcost (fxand (fx- (fx- x# y#) g#) 255))))))
-
-  ;; Zero-centered log2 bit-cost of post-Subtract-Green residual (x - y) using 256-byte LUT clut.
 
   ;; Fast single-check clamp of integer v to [0, 255].
   (defmacro clamp255 (v)
@@ -163,36 +152,35 @@
            ((s4 !strbuf) (push-u32-5! s3 1312975972 790723190 1060207477 1582460259 1098675200)))
       (strbuf-to-str (push-u32-5! s4 1646268495 2104701038 1916821329 1349476734 1885372273))))
 
-  ;; Inverts dist-map-str into u8-vec[0..128) mapping (dy << 4) | (dx + 7) -> code in 1..120.
-  (def- dist-2d-inv! ((out !u8-vec) (dmap str) (code i64)) -> u8-vec
-    (if (fx> code 120)
-      out
-      (let* ((mv (byte dmap (fx- code 1)))
-             (idx (fxor (fxand mv 240) (fx- 15 (fxand mv 15)))))
-        (dist-2d-inv! (u8-vec-set out idx code) dmap (fx+ code 1)))))
-
-  ;; 128-entry static 2D distance LUT mapping (dy << 4) | (dx + 7) -> code in 1..120 (0 if absent).
+  ;; 128-entry static 2D distance LUT mapping (dy << 4) | (dx + 7) -> code in 1..120 (0 if absent): inverts dist-map-str.
   (def dist-2d-lut () -> str
-    (bytes-from-tvec (dist-2d-inv! (u8-vec-make 128 0) (dist-map-str) 1) 0 128))
+    (let* (((s0 !strbuf) (push-u32-5! (strbuf-new 128) 0 0 403572226 1632253992 472661072))
+           ((s1 !strbuf) (push-u32-5! s0 17041938 454101251 1716468523 573587544 84413462))
+           ((s2 !strbuf) (push-u32-5! s1 555027207 1733771055 657868892 219157534 639439631))
+           ((s3 !strbuf) (push-u32-5! s2 1784366901 843338853 387588133 824450841 1868845891))
+           ((s4 !strbuf) (push-u32-5! s3 1112432750 589966900 1093872937 1953324877 1381919091))
+           ((s5 !strbuf) (push-u32-5! s4 926563910 1363492153 2003986525 1668051318 1229739610)))
+      (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32! s5 1650021707) 2020962411))))
 
   ;; Converts 1D distance d (1 <= d <= 1,048,456) to verified 2D plane code (1..120) or 1D code (d + 120).
   ;; Fast-paths d in {1, w, w+1, w-1} for w >= 9 (exact match with dy=(d+7)/w) to avoid 30-cycle idiv on RLE/top matches.
   (def encode-dist ((d i64) (w i64) (dlut str) (dmap str)) -> i64
-    (cond
-      ((fx> d (fx+ (fxshl w 3) 8)) (fx+ d 120))
-      ((and (fx>= w 9) (fx= d 1)) 2)
-      ((and (fx>= w 9) (fx= d w)) 1)
-      ((and (fx>= w 9) (fx= d (fx+ w 1))) 3)
-      ((and (fx>= w 9) (fx= d (fx- w 1))) 4)
-      (t (let* ((dy (fx/ (fx+ d 7) w)) (dx (fx- d (fx* dy w))))
-           (if (and (fx>= dy 0) (fx<= dy 7) (fx>= dx -7) (fx<= dx 8))
-             (let ((code (byte dlut (fxor (fxshl dy 4) (fx+ dx 7)))))
-               (if (fx> code 0)
-                 (let* ((mv (byte dmap (fx- code 1)))
-                        (chk (fx+ (fx* (fxshr mv 4) w) (fx- 8 (fxand mv 15)))))
-                   (if (fx= (if (fx< chk 1) 1 chk) d) code (fx+ d 120)))
-                 (fx+ d 120)))
-             (fx+ d 120))))))
+    (let ((k (if (fx< w 9) -1 d)))
+      (cond
+        ((fx> d (fx+ (fxshl w 3) 8)) (fx+ d 120))
+        ((fx= k 1) 2)
+        ((fx= k w) 1)
+        ((fx= k (fx+ w 1)) 3)
+        ((fx= k (fx- w 1)) 4)
+        (t (let* ((dy (fx/ (fx+ d 7) w)) (dx (fx- d (fx* dy w))))
+             (if (and (fx>= dy 0) (fx<= dy 7) (fx>= dx -7) (fx<= dx 8))
+               (let ((code (byte dlut (fxor (fxshl dy 4) (fx+ dx 7)))))
+                 (if (fx> code 0)
+                   (let* ((mv (byte dmap (fx- code 1)))
+                          (chk (fx+ (fx* (fxshr mv 4) w) (fx- 8 (fxand mv 15)))))
+                     (if (fx= (if (fx< chk 1) 1 chk) d) code (fx+ d 120)))
+                   (fx+ d 120)))
+               (fx+ d 120)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Packing, canonical Image validation, and admission bounds (Section 4.4)
@@ -397,8 +385,8 @@
            (r (if pre? (pal-strided-ok? raw exact 0 (fxor (fx- (fxshr n 9) 1) 1) 512 (i64-vec-make 1024 0) 0 pmax) 0))
            (rem1 (if pre? (fx- rem0 (fx- pmax (if (fx< r 0) (fx- -1 r) r))) rem0)))
       (cond
-        ((and pre? (fx<= rem1 0)) (make-palres -1 (i32-vec-make 0 0) (u8-vec-make 0 0) 0))
-        ((and pre? (fx< r 0)) (make-palres 0 (i32-vec-make 0 0) (u8-vec-make 0 0) rem1))
+        ((and pre? (or (fx<= rem1 0) (fx< r 0)))
+         (make-palres (if (fx<= rem1 0) -1 0) (i32-vec-make 0 0) (u8-vec-make 0 0) rem1))
         (t (pal-loop raw exact 0 n 0 (fxshl n 2)
                      (i64-vec-make 1024 0) (i32-vec-make 256 0) (u8-vec-make n 0) 0 rem1)))))
 
@@ -825,7 +813,7 @@
                                   (i32-vec-set psub (fx+ (fx* ty tw) tx) -16777216) rem alpha? 0)
               (let ((rem1 (fx- rem (fxshl tpix 3))))
                 (if (fx<= rem1 0)
-                  (make-predp0res out psub rem1)
+                  (eh/opaque (make-predp0res out psub rem1))
                   (let* ((w4 (fxshl w 2)) (cols (fx- x1 x0))
                          (nc (fxshr (fx+ cols 3) 2)) (nr (fxshr (fx+ rows 3) 2))
                          (st (fxor (fxshl nr 8) (fxor (fxshl nc 4) nc)))
@@ -995,9 +983,9 @@
             (lz-p0-op-skip! (emit-op-px h3 px0 pos) src n2 (fx+ i 3) (fx+ pos 3)))
           (i32-vec-set ht 5440 i)))))
 
-  ;; Cold error constructor for merged ht LZ77 loops (non-acyclic so -Os keeps lz-p0-{op,alpha}-loop! compact).
-  (def- lz-op-fail ((ht !i32-vec) (code i64)) -> LzOpRes
-    (if (fx< (i32-vec-len ht) 0) (lz-op-fail ht code) (let ((f ht)) (make-lzopres f f code))))
+  ;; Result constructor for merged ht LZ77 loops, code = token count or error < 0 (non-acyclic so -Os keeps lz-p0-{op,alpha}-loop! compact).
+  (def- lz-op-res ((ht !i32-vec) (code i64)) -> LzOpRes
+    (if (fx< (i32-vec-len ht) 0) (lz-op-res ht code) (let ((f ht)) (make-lzopres f f code))))
 
   ;; L1D-hot 7-parameter self-recursive Preset-0 opaque LZ77 + histogram over merged ht ([0..5440) hh | [5442..) tok).
   ;; Delegates miss >= 16 streaks to 5-GP-param Loop-BCE leaf lz-p0-op-skip! (masked 31-bit htval eliminates i32 range checks).
@@ -1036,7 +1024,7 @@
   (def- lz-p0-op-fused! ((cfg LzCfg) (src i32-vec) (n2 i64) (ht !i32-vec)) -> LzOpRes
     (if (and (fx>= n2 0) (fx>= (i32-vec-len ht) (fx+ n2 5444)) (fx>= (i32-vec-len src) (fx+ n2 2)))
       (lz-p0-op-loop! ht cfg src n2 0 5442 0)
-      (lz-op-fail ht -1)))
+      (lz-op-res ht -1)))
 
   ;; Inline 3-channel (G/R/B) masked histogram update for da == 0 pixels in alpha skip loop (batches ht[9240] += 2 once/pair).
   (defmacro hist-a0-px (h px)
@@ -1083,10 +1071,10 @@
         (cond
           ((fx= px -2147483648)
            (if (fx> (fx+ ntok 2) tend)
-             (lz-op-fail h4 -2)
+             (lz-op-res h4 -2)
              (let (((h5 !i32-vec) (i32-vec-set h4 ntok -2147483648)))
                (lz-p0-alpha-tail! src (fx+ i 1) n (fx+ ntok 2) (i32-vec-set h5 (fx+ ntok 1) -1)))))
-          ((fx>= ntok tend) (lz-op-fail h4 -2))
+          ((fx>= ntok tend) (lz-op-res h4 -2))
           (t (lz-p0-alpha-tail! src (fx+ i 1) n (fx+ ntok 1) (i32-vec-set h4 ntok px)))))))
 
   ;; L1D-hot 7-parameter self-recursive Preset-0 alpha LZ77 + histogram over merged ht ([0..9536) hh | [9538..) tok).
@@ -1110,7 +1098,7 @@
                       (lz-p0-try-match cfg src i px0 px1 px2 e1 rle?))))
           (if (fx> hit 0)
             (if (fx> (fx+ ntok 2) tend)
-              (lz-op-fail ht -2)
+              (lz-op-res ht -2)
               (let* ((bl (fxshr hit 18))
                      (dcode (fxand hit 262143))
                      ((h1 !i32-vec) (i32-vec-set ht hv htval))
@@ -1124,10 +1112,10 @@
               (cond
                 ((fx= px0 -2147483648)
                  (if (fx> (fx+ ntok 2) tend)
-                   (lz-op-fail h5 -2)
+                   (lz-op-res h5 -2)
                    (let (((h6 !i32-vec) (i32-vec-set h5 ntok -2147483648)))
                      (lz-p0-alpha-loop! (i32-vec-set h6 (fx+ ntok 1) -1) cfg src n2 (fx+ i 1) (fx+ ntok 2) m1))))
-                ((fx>= ntok tend) (lz-op-fail h5 -2))
+                ((fx>= ntok tend) (lz-op-res h5 -2))
                 ((fx>= m1 24)
                  (let* ((diff (fx- ntok i))
                         (s1 (fx- (fx- tend 1) diff))
@@ -1141,7 +1129,7 @@
   (def- lz-p0-alpha-fused! ((cfg LzCfg) (src i32-vec) (n2 i64) (ht !i32-vec)) -> LzOpRes
     (if (and (fx>= n2 0) (fx>= (i32-vec-len ht) (fx+ n2 9540)) (fx>= (i32-vec-len src) (fx+ n2 2)))
       (lz-p0-alpha-loop! ht cfg src n2 0 9538 0)
-      (lz-op-fail ht -1)))
+      (lz-op-res ht -1)))
 
   ;; Shared cold-path bounded match verifier + distance coder for lz-p0-branch-b! (both Branch-B and palette/sub-image).
   ;; Returns (values bl dcode rem-after): bl=-1 budget exhaust, bl=0 miss/unworthy, bl>0 take match.
@@ -1234,7 +1222,7 @@
            (lz (run-lz77-p0 sub-px sw sn 0 t dlut dmap rem))
            (rem1 (fx- (lzres-rem lz) (fxshl sn 1))))
       (if (or (fx< (lzres-ntok lz) 0) (fx<= (lzres-rem lz) 0) (fx<= rem1 0))
-        (cons bw 0)
+        (eh/opaque (cons bw 0))
         (cons (eh/emit-subimage-bw bw (lzres-tok-a lz) (lzres-tok-b lz) (lzres-ntok lz)) rem1))))
 
   ;; Emits a single-group VP8L main image stream (no Meta-Huffman clustering) into a !strbuf payload.
@@ -1353,13 +1341,12 @@
   (def- lz-p0-pal-u8! ((ht !i32-vec) (src u8-vec) (cfg LzCfg) (i i64) (ntok i64) (rem i64)) -> LzOpRes
     (let* ((w (lzcfg-w cfg)) (n (lzcfg-n cfg)) (hmask (lzcfg-hmask cfg)) (hlen (fx+ hmask 1)))
       (cond
-        ((fx<= rem 0) (lz-op-fail ht -1))
+        ((fx<= rem 0) (lz-op-res ht -1))
         ((fx>= i n)
          (let* ((nlit (fx- (fx- ntok (fx+ hlen 1344)) (i32-vec-ref ht (fx+ hlen 536))))
                 ((h1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set ht (fx+ hlen 536) nlit)
-                                                         (fx+ hlen 792) nlit) (fx+ hlen 1303) nlit))
-                (f h1))
-           (make-lzopres f f ntok)))
+                                                         (fx+ hlen 792) nlit) (fx+ hlen 1303) nlit)))
+           (lz-op-res h1 ntok)))
         ((fx>= (fx+ i 1) n)
          (let ((b0 (u8-vec-ref src i)))
            (lz-p0-pal-u8! (i32-vec-set (inc-h31 ht (fx+ hlen b0)) ntok b0) src cfg (fx+ i 1) (fx+ ntok 1) (fx- rem 3))))
@@ -1379,7 +1366,7 @@
                 ((h1 !i32-vec) (i32-vec-set ht hv (fxand (fxor (fxshl tag 25) (fx+ i 1)) 2147483647)))
                 (hit (if (fx< cand 0) -4 (lz-p0-pal-u8-hit src cfg i cand b0 b1 (or rle? up?) rem))))
            (cond
-             ((fx= hit -1) (lz-op-fail h1 -1))
+             ((fx= hit -1) (lz-op-res h1 -1))
              ((fx> hit 0)
               (let* ((bl (fxshr hit 18)) (dcode (fxand hit 262143))
                      ((h2 !i32-vec) (inc-h31 h1 (fx+ hlen 536)))
@@ -1518,10 +1505,10 @@
                               (encode-palette-p0 (vp8l-hdr-bw cap w h hint) pal w h n cap dlut dmap)))
                            ((fx<= (palres-rem pal) n) (p0-err-k 0))
                            ((and (fx>= w 2) (fx>= h 2))
-                            (if (raw-all-opaque? raw 0 (fxshl n 2))
-                              (encode-branch-b-p0-raw! (vp8l-hdr-bw cap w h 0) raw w h n cap dlut dmap (palres-rem pal) nil t)
-                              (let ((raw1 (if exact raw (zero-trans-rgba! (u8-vec-make (fxshl n 2) 0) raw 0 (fxshl n 2)))))
-                                (encode-branch-b-p0-raw! (vp8l-hdr-bw cap w h 1) raw1 w h n cap dlut dmap (palres-rem pal) t exact))))
+                            (let ((op? (raw-all-opaque? raw 0 (fxshl n 2))))
+                              (encode-branch-b-p0-raw! (vp8l-hdr-bw cap w h (if op? 0 1))
+                                                       (if (or op? exact) raw (zero-trans-rgba! (u8-vec-make (fxshl n 2) 0) raw 0 (fxshl n 2)))
+                                                       w h n cap dlut dmap (palres-rem pal) (not op?) (or op? exact))))
                            (t
                             (let* ((argb (pack-argb-u8! raw 0 n exact 0 (i32-vec-make (fx+ n 1) 0)))
                                    (hint (i32-vec-ref argb n)))

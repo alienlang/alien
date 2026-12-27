@@ -133,12 +133,12 @@
   (def rgbaimg-data ((im RgbaImg)) -> u8-vec (c/rgbaimg-data im))
 
   ;; Validated GrayImg constructor under default limits.
-  (def vision-gray-new ((w i64) (h i64) (data u8-vec)) -> (res/Result GrayImg str) (c/vision-gray-new w h data))
+  (def vision-gray-new ((w i64) (h i64) (data u8-vec)) -> (res/Result GrayImg str) (c/vision-gray-new-opts w h data (c/vision-default-limits)))
   ;; Validated GrayImg constructor under explicit limits.
   (def vision-gray-new-opts ((w i64) (h i64) (data u8-vec) (lim VisionLimits)) -> (res/Result GrayImg str)
     (c/vision-gray-new-opts w h data lim))
   ;; Zero-filled GrayImg allocator under default limits.
-  (def vision-gray-zeros ((w i64) (h i64)) -> (res/Result GrayImg str) (c/vision-gray-zeros w h))
+  (def vision-gray-zeros ((w i64) (h i64)) -> (res/Result GrayImg str) (c/vision-gray-zeros-opts w h (c/vision-default-limits)))
   ;; Zero-filled GrayImg allocator under explicit limits.
   (def vision-gray-zeros-opts ((w i64) (h i64) (lim VisionLimits)) -> (res/Result GrayImg str)
     (c/vision-gray-zeros-opts w h lim))
@@ -148,12 +148,12 @@
   (def vision-gray-equal? ((a GrayImg) (b GrayImg)) -> bool (c/vision-gray-equal? a b))
 
   ;; Validated RgbaImg constructor under default limits.
-  (def vision-rgba-new ((w i64) (h i64) (data u8-vec)) -> (res/Result RgbaImg str) (c/vision-rgba-new w h data))
+  (def vision-rgba-new ((w i64) (h i64) (data u8-vec)) -> (res/Result RgbaImg str) (c/vision-rgba-new-opts w h data (c/vision-default-limits)))
   ;; Validated RgbaImg constructor under explicit limits.
   (def vision-rgba-new-opts ((w i64) (h i64) (data u8-vec) (lim VisionLimits)) -> (res/Result RgbaImg str)
     (c/vision-rgba-new-opts w h data lim))
   ;; Zero-filled RgbaImg allocator under default limits.
-  (def vision-rgba-zeros ((w i64) (h i64)) -> (res/Result RgbaImg str) (c/vision-rgba-zeros w h))
+  (def vision-rgba-zeros ((w i64) (h i64)) -> (res/Result RgbaImg str) (c/vision-rgba-zeros-opts w h (c/vision-default-limits)))
   ;; Zero-filled RgbaImg allocator under explicit limits.
   (def vision-rgba-zeros-opts ((w i64) (h i64) (lim VisionLimits)) -> (res/Result RgbaImg str)
     (c/vision-rgba-zeros-opts w h lim))
@@ -163,14 +163,14 @@
   (def vision-rgba-equal? ((a RgbaImg) (b RgbaImg)) -> bool (c/vision-rgba-equal? a b))
 
   ;; Converts image/Image into a validated 8-bit GrayImg under default limits.
-  (def vision-gray-from-image ((im img/Image)) -> (res/Result GrayImg str) (c/vision-gray-from-image im))
+  (def vision-gray-from-image ((im img/Image)) -> (res/Result GrayImg str) (c/vision-gray-from-image-opts im (c/vision-default-limits)))
   ;; Converts image/Image into a validated 8-bit GrayImg under explicit limits.
   (def vision-gray-from-image-opts ((im img/Image) (lim VisionLimits)) -> (res/Result GrayImg str)
     (c/vision-gray-from-image-opts im lim))
   ;; Converts GrayImg into a 1-channel 8-bit image/Image (encodable with png).
   (def vision-gray-to-image ((g GrayImg)) -> (res/Result img/Image str) (c/vision-gray-to-image g))
   ;; Converts image/Image into a validated 8-bit RgbaImg under default limits.
-  (def vision-rgba-from-image ((im img/Image)) -> (res/Result RgbaImg str) (c/vision-rgba-from-image im))
+  (def vision-rgba-from-image ((im img/Image)) -> (res/Result RgbaImg str) (c/vision-rgba-from-image-opts im (c/vision-default-limits)))
   ;; Converts image/Image into a validated 8-bit RgbaImg under explicit limits.
   (def vision-rgba-from-image-opts ((im img/Image) (lim VisionLimits)) -> (res/Result RgbaImg str)
     (c/vision-rgba-from-image-opts im lim))
@@ -244,28 +244,28 @@
   ;; Peak ZNCC score at (best-x, best-y).
   (def templatematchresult-best-score ((r TemplateMatchResult)) -> f64 (vf/templatematchresult-best-score r))
 
-  ;; Convolution, blur, gradient, Canny, bilateral, and median facade forwarders.
-  (def vision-gaussian-kernel ((sigma f64)) -> (res/Result f64-vec str) (vc/vision-gaussian-kernel sigma))
+  ;; Convolution, blur, gradient, Canny, bilateral, and median facade: default forms call the -opts variant to share its code.
+  (def vision-gaussian-kernel ((sigma f64)) -> (res/Result f64-vec str) (vc/vision-gaussian-kernel-opts sigma 0 (c/vision-default-limits)))
   ;; Normalized 1D Gaussian kernel with explicit radius and limits.
   (def vision-gaussian-kernel-opts ((sigma f64) (radius i64) (lim VisionLimits)) -> (res/Result f64-vec str)
     (vc/vision-gaussian-kernel-opts sigma radius lim))
   ;; General separable 1D convolution under default limits.
   (def vision-convolve-sep ((g GrayImg) (kx f64-vec) (ky f64-vec) (border BorderMode)) -> (res/Result GrayImg str)
-    (vc/vision-convolve-sep g kx ky border))
+    (vc/vision-convolve-sep-opts g kx ky border (c/vision-default-limits)))
   ;; General separable 1D convolution under explicit limits.
   (def vision-convolve-sep-opts ((g GrayImg) (kx f64-vec) (ky f64-vec) (border BorderMode)
                                  (lim VisionLimits)) -> (res/Result GrayImg str)
     (vc/vision-convolve-sep-opts g kx ky border lim))
   ;; Separable Gaussian blur under default limits.
   (def vision-gaussian-blur ((g GrayImg) (sigma f64) (border BorderMode)) -> (res/Result GrayImg str)
-    (vc/vision-gaussian-blur g sigma border))
+    (vc/vision-gaussian-blur-opts g sigma 0 border (c/vision-default-limits)))
   ;; Separable Gaussian blur with explicit radius and limits.
   (def vision-gaussian-blur-opts ((g GrayImg) (sigma f64) (radius i64) (border BorderMode)
                                   (lim VisionLimits)) -> (res/Result GrayImg str)
     (vc/vision-gaussian-blur-opts g sigma radius border lim))
   ;; Parallel pmap-vec separable Gaussian blur (bit-exact with vision-gaussian-blur).
   (def vision-gaussian-blur-par ((g GrayImg) (sigma f64) (border BorderMode)) -> (res/Result GrayImg str)
-    (vc/vision-gaussian-blur-par g sigma border))
+    (vc/vision-gaussian-blur-par-opts g sigma 0 border (c/vision-default-limits)))
   ;; Parallel pmap-vec separable Gaussian blur with explicit radius and limits.
   (def vision-gaussian-blur-par-opts ((g GrayImg) (sigma f64) (radius i64) (border BorderMode)
                                       (lim VisionLimits)) -> (res/Result GrayImg str)
@@ -284,7 +284,7 @@
     (vc/vision-gaussian-blur-rgba-par im sigma border))
   ;; Fast O(1)-per-pixel box blur under default limits.
   (def vision-box-blur ((g GrayImg) (radius i64) (border BorderMode)) -> (res/Result GrayImg str)
-    (vc/vision-box-blur g radius border))
+    (vc/vision-box-blur-opts g radius border (c/vision-default-limits)))
   ;; Fast O(1)-per-pixel box blur under explicit limits.
   (def vision-box-blur-opts ((g GrayImg) (radius i64) (border BorderMode)
                              (lim VisionLimits)) -> (res/Result GrayImg str)
@@ -293,33 +293,33 @@
   (def vision-box-blur-par ((g GrayImg) (radius i64) (border BorderMode)) -> (res/Result GrayImg str)
     (vc/vision-box-blur-par g radius border))
   ;; 3x3 Sobel gradient operator returning (gx, gy, mag, angle).
-  (def vision-sobel ((g GrayImg)) -> (res/Result SobelResult str) (vc/vision-sobel g))
+  (def vision-sobel ((g GrayImg)) -> (res/Result SobelResult str) (vc/vision-sobel-opts g nil (c/vision-default-limits)))
   ;; 3x3 Sobel/Scharr gradient operator under explicit limits.
   (def vision-sobel-opts ((g GrayImg) (scharr-p bool) (lim VisionLimits)) -> (res/Result SobelResult str)
     (vc/vision-sobel-opts g scharr-p lim))
   ;; Parallel 3x3 Sobel gradient operator.
   (def vision-sobel-par ((g GrayImg)) -> (res/Result SobelResult str) (vc/vision-sobel-par g))
   ;; 3x3 Scharr gradient operator returning (gx, gy, mag, angle).
-  (def vision-scharr ((g GrayImg)) -> (res/Result SobelResult str) (vc/vision-scharr g))
+  (def vision-scharr ((g GrayImg)) -> (res/Result SobelResult str) (vc/vision-sobel-opts g t (c/vision-default-limits)))
   ;; Converts SobelResult gradient magnitude to an 8-bit GrayImg.
   (def vision-sobel-mag-u8 ((sr SobelResult)) -> (res/Result GrayImg str) (vc/vision-sobel-mag-u8 sr))
   ;; Full Canny edge detector under default limits.
   (def vision-canny ((g GrayImg) (sigma f64) (low f64) (high f64)) -> (res/Result GrayImg str)
-    (vc/vision-canny g sigma low high))
+    (vc/vision-canny-opts g sigma low high (c/vision-default-limits)))
   ;; Full Canny edge detector under explicit limits.
   (def vision-canny-opts ((g GrayImg) (sigma f64) (low f64) (high f64)
                           (lim VisionLimits)) -> (res/Result GrayImg str)
     (vc/vision-canny-opts g sigma low high lim))
   ;; Parallel pmap-vec Canny edge detector (bit-exact with vision-canny).
   (def vision-canny-par ((g GrayImg) (sigma f64) (low f64) (high f64)) -> (res/Result GrayImg str)
-    (vc/vision-canny-par g sigma low high))
+    (vc/vision-canny-par-opts g sigma low high (c/vision-default-limits)))
   ;; Parallel pmap-vec Canny edge detector under explicit limits.
   (def vision-canny-par-opts ((g GrayImg) (sigma f64) (low f64) (high f64)
                               (lim VisionLimits)) -> (res/Result GrayImg str)
     (vc/vision-canny-par-opts g sigma low high lim))
   ;; Edge-preserving bilateral filter under default limits.
   (def vision-bilateral ((g GrayImg) (radius i64) (sigma-s f64) (sigma-r f64)) -> (res/Result GrayImg str)
-    (vc/vision-bilateral g radius sigma-s sigma-r))
+    (vc/vision-bilateral-opts g radius sigma-s sigma-r (c/vision-default-limits)))
   ;; Edge-preserving bilateral filter under explicit limits.
   (def vision-bilateral-opts ((g GrayImg) (radius i64) (sigma-s f64) (sigma-r f64)
                               (lim VisionLimits)) -> (res/Result GrayImg str)
@@ -328,7 +328,7 @@
   (def vision-bilateral-par ((g GrayImg) (radius i64) (sigma-s f64) (sigma-r f64)) -> (res/Result GrayImg str)
     (vc/vision-bilateral-par g radius sigma-s sigma-r))
   ;; Median filter (3x3 sorting network for r=1, Huang histogram for r>=2).
-  (def vision-median ((g GrayImg) (radius i64)) -> (res/Result GrayImg str) (vc/vision-median g radius))
+  (def vision-median ((g GrayImg) (radius i64)) -> (res/Result GrayImg str) (vc/vision-median-opts g radius (c/vision-default-limits)))
   ;; Median filter under explicit limits.
   (def vision-median-opts ((g GrayImg) (radius i64) (lim VisionLimits)) -> (res/Result GrayImg str)
     (vc/vision-median-opts g radius lim))
@@ -421,18 +421,18 @@
   ;; Parallel morphological dilation.
   (def vision-dilate-par ((g GrayImg) (radius i64)) -> (res/Result GrayImg str) (vf/vision-dilate-par g radius))
   ;; Morphological opening (erode then dilate).
-  (def vision-open ((g GrayImg) (radius i64)) -> (res/Result GrayImg str) (vf/vision-open g radius))
+  (def vision-open ((g GrayImg) (radius i64)) -> (res/Result GrayImg str) (vf/vision-open-opts g radius (c/vision-default-limits)))
   ;; Morphological opening under explicit limits.
   (def vision-open-opts ((g GrayImg) (radius i64) (lim VisionLimits)) -> (res/Result GrayImg str)
     (vf/vision-open-opts g radius lim))
   ;; Morphological closing (dilate then erode).
-  (def vision-close ((g GrayImg) (radius i64)) -> (res/Result GrayImg str) (vf/vision-close g radius))
+  (def vision-close ((g GrayImg) (radius i64)) -> (res/Result GrayImg str) (vf/vision-close-opts g radius (c/vision-default-limits)))
   ;; Morphological closing under explicit limits.
   (def vision-close-opts ((g GrayImg) (radius i64) (lim VisionLimits)) -> (res/Result GrayImg str)
     (vf/vision-close-opts g radius lim))
   ;; Two-pass Union-Find connected-component labeling (4- or 8-connectivity).
   (def vision-connected-components ((g GrayImg) (conn i64)) -> (res/Result CcResult str)
-    (vf/vision-connected-components g conn))
+    (vf/vision-connected-components-opts g conn (c/vision-default-limits)))
   ;; Connected-component labeling under explicit limits.
   (def vision-connected-components-opts ((g GrayImg) (conn i64) (lim VisionLimits)) -> (res/Result CcResult str)
     (vf/vision-connected-components-opts g conn lim))
@@ -461,7 +461,7 @@
     (vf/vision-fast9-corners-opts g thresh nms-p max-corners lim))
   ;; Zero-mean normalized cross-correlation (ZNCC) template matching.
   (def vision-match-template ((g GrayImg) (templ GrayImg)) -> (res/Result TemplateMatchResult str)
-    (vf/vision-match-template g templ))
+    (vf/vision-match-template-opts g templ (c/vision-default-limits)))
   ;; ZNCC template matching under explicit limits.
   (def vision-match-template-opts ((g GrayImg) (templ GrayImg)
                                    (lim VisionLimits)) -> (res/Result TemplateMatchResult str)

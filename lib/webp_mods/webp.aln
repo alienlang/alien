@@ -78,8 +78,17 @@
           ((fx< (len msg) -1) (webp-err msg))
           (t (res/Err msg))))
 
-  ;; Immutable animation decode context bundling loop-invariant state for anim-loop.
-  (struct AnimCtx (s str) (ly RiffLayout) (alim WebpAnimLimits) (opts i64) (t0 vd/Vp8Tables) (inv-a i32-vec))
+  ;; Returns a cold parser's Result unchanged. The opaque self-call keeps -Os from also emitting an unboxed clone.
+  (def- (webp-res a) ((r (res/Result a str)) (w i64)) -> (res/Result a str)
+    (if (fx< w 0) (webp-res r 0) r))
+
+  ;; Immutable animation decode context: opts packs fancy | r5-ok << 1 | keep << 2 (keep = 0 decodes every frame).
+  ;; `wave` returns the pending results with the next frame decoded or admitted at their head, given its spans and the
+  ;; exact running work and chunk budgets, so sequential decoders never link the parallel wave planner.
+  (struct AnimCtx
+    (s str) (ly RiffLayout) (alim WebpAnimLimits) (opts i64) (t0 vd/Vp8Tables) (inv-a i32-vec) (th i64) (wave-px i64)
+    (wave (fn (AnimCtx (list (pair i64 i64)) (list (res/Result (pair u8-vec i64-vec) str)) i64 i64)
+              (list (res/Result (pair u8-vec i64-vec) str)))))
 
   ;; Clamps integer n to [0, hi].
   (def- clamp0 ((n i64) (hi i64)) -> i64
@@ -87,7 +96,7 @@
 
   ;; Reads a 24-bit little-endian unsigned integer from s[p..p+3).
   (def- u24le ((s str) (p i64)) -> i64
-    (fxor (byte s p) (fxor (fxshl (byte s (fx+ p 1)) 8) (fxshl (byte s (fx+ p 2)) 16))))
+    (fxor (c/u16le s p) (fxshl (byte s (fx+ p 2)) 16)))
 
   ;; Constructs WebpDecodeOpts with caller limits and fancy-upsample flag.
   (def webp-decode-opts-make ((lim c/CodecLimits) (fancy bool)) -> WebpDecodeOpts
@@ -115,28 +124,28 @@
   (def- check-vp8-header ((s str) (s0 i64) (e0 i64) (ew i64) (eh i64) (lim c/CodecLimits)) -> (res/Result (pair i64 i64) str)
     (let ((sz (fx- e0 s0)))
       (if (fx< sz 10)
-        (res/Err "webp: truncated VP8 frame header")
+        (webp-err "webp: truncated VP8 frame header")
         (let* ((tag (u24le s s0))
                (ftype (fxand tag 1))
                (prof (fxand (fxshr tag 1) 7))
                (show (fxand (fxshr tag 4) 1))
                (p0len (fxshr tag 5)))
           (cond
-            ((not (fx= ftype 0)) (res/Err "webp: VP8 interframes are unsupported"))
-            ((fx> prof 3) (res/Err "webp: unsupported VP8 profile"))
-            ((fx= show 0) (res/Err "webp: VP8 frame not displayable"))
-            ((fx> (fx+ 10 p0len) sz) (res/Err "webp: truncated VP8 partition 0"))
+            ((not (fx= ftype 0)) (webp-err "webp: VP8 interframes are unsupported"))
+            ((fx> prof 3) (webp-err "webp: unsupported VP8 profile"))
+            ((fx= show 0) (webp-err "webp: VP8 frame not displayable"))
+            ((fx> (fx+ 10 p0len) sz) (webp-err "webp: truncated VP8 partition 0"))
             ((or (not (fx= (byte s (fx+ s0 3)) 157))
                  (not (fx= (byte s (fx+ s0 4)) 1))
                  (not (fx= (byte s (fx+ s0 5)) 42)))
-             (res/Err "webp: invalid VP8 sync code"))
+             (webp-err "webp: invalid VP8 sync code"))
             (t (let ((w (fxand (c/u16le s (fx+ s0 6)) 16383))
                      (h (fxand (c/u16le s (fx+ s0 8)) 16383)))
                  (cond
                    ((and (fx> ew 0) (or (not (fx= w ew)) (not (fx= h eh))))
-                    (res/Err "webp: VP8X canvas dimension mismatch"))
+                    (webp-err "webp: VP8X canvas dimension mismatch"))
                    ((or (fx<= w 0) (fx<= h 0) (fx< (c/raster-bytes w h lim) 0))
-                    (res/Err "webp: VP8 dimensions exceed limits"))
+                    (webp-err "webp: VP8 dimensions exceed limits"))
                    (t (res/Ok (cons w h)))))))))))
 
   ;; Writes pair (a, b) into st[idx..idx+1] without inlining two rt_fbip_i64_vec_set calls per caller arm.
@@ -300,23 +309,30 @@
                                      wfl (i64-vec-make 8 0) nil 16)))))))
               (else (res/Err "webp: unrecognized first WebP chunk"))))))))
 
+  ;; Non-acyclic parse-riff entry. It only tail-calls the parser, so -Os emits one copy of parse-riff and walk-vp8x
+  ;; instead of also emitting an unboxed-return clone of each for direct callers.
+  (def- riff-layout ((s str) (lim c/CodecLimits) (max-frames i64)) -> (res/Result RiffLayout str)
+    (cond ((fx< (len s) 0) (riff-layout s lim max-frames))
+          ((fx< (len s) 20) (webp-err "webp: invalid or oversized RIFF container"))
+          (t (parse-riff s lim max-frames))))
+
+  ;; Binds data, limits and frame cap (negative = unlimited) to the validated layout.
+  (def- parse-layout ((data str) (lim c/CodecLimits) (max-frames i64)) -> (res/Result ParsedWebpLayout str)
+    (match (riff-layout data lim max-frames)
+      ((res/Err e) (webp-err e))
+      ((res/Ok ly) (res/Ok (make-parsedwebplayout data lim max-frames ly)))))
+
   ;; Parses and validates the outer WebP RIFF/VP8X layout once; fails closed when max-frames <= 0.
   (def webp-parse-riff-layout ((data str) (lim c/CodecLimits) (max-frames i64)) -> (res/Result ParsedWebpLayout str)
-    (if (fx<= max-frames 0)
-      (webp-err "webp: max-frames must be >= 1")
-      (match (parse-riff data lim max-frames)
-        ((res/Err e) (webp-err e))
-        ((res/Ok ly) (res/Ok (make-parsedwebplayout data lim max-frames ly))))))
+    (if (fx<= max-frames 0) (webp-err "webp: max-frames must be >= 1") (parse-layout data lim max-frames)))
 
   ;; Parses and validates the outer WebP RIFF/VP8X layout without an ANMF frame-count cap (legacy frame-0 path).
   (def webp-parse-riff-layout-unlimited ((data str) (lim c/CodecLimits)) -> (res/Result ParsedWebpLayout str)
-    (match (parse-riff data lim -1)
-      ((res/Err e) (webp-err e))
-      ((res/Ok ly) (res/Ok (make-parsedwebplayout data lim -1 ly)))))
+    (parse-layout data lim -1))
 
   ;; Probes WebP container headers and limits without allocating pixel buffers.
   (def webp-probe ((s str) (lim c/CodecLimits)) -> (res/Result WebpProbe str)
-    (match (parse-riff s lim -1)
+    (match (riff-layout s lim -1)
       ((res/Err e) (webp-err e))
       ((res/Ok ly)
        (res/Ok (make-webpprobe (rifflayout-cw ly) (rifflayout-ch ly)
@@ -327,39 +343,29 @@
   ;; VP8L pixel packing and ALPH decoding (Section 6.2)
   ;; ---------------------------------------------------------------------------
 
-  ;; Decodes an ALPH chunk [as0, ae0) for a frame of size (fw, fh) under dual (rem-lut, rem-work) budgets.
+  ;; Decodes an ALPH chunk [as0, ae0) whose header passed check-alph-header for a frame of size (fw, fh) under dual
+  ;; (rem-lut, rem-work) budgets.
   (def- decode-alph ((s str) (as0 i64) (ae0 i64) (fw i64) (fh i64) (lim c/CodecLimits)
                      (rem-lut i64) (rem-work i64) (r5-ok i64)) -> (res/Result (pair u8-vec (pair i64 i64)) str)
-    (let* ((alen (fx- ae0 as0))
-           (hdr (byte s as0))
-           (rsv (fxand (fxshr hdr 6) 3))
-           (pre (fxand (fxshr hdr 4) 3))
+    (let* ((hdr (byte s as0))
            (filt (fxand (fxshr hdr 2) 3))
-           (comp (fxand hdr 3))
-           (max-px (let ((m (c/codeclimits-max-pixels lim))) (if (fx> m 33554432) 33554432 m))))
+           (mp (c/codeclimits-max-pixels lim))
+           (npx (fx* fw fh)))
       (cond
-        ((not (fx= rsv 0)) (res/Err "webp: non-zero ALPH reserved bits"))
-        ((fx> pre 1) (res/Err "webp: invalid ALPH preprocessing"))
-        ((fx> comp 1) (res/Err "webp: invalid ALPH compression"))
-        ((or (fx<= fw 0) (fx<= fh 0) (fx> fw (fx/ max-px fh)))
-         (res/Err "webp: ALPH dimensions exceed limits"))
-        ((fx= comp 0)
-         (let ((npx (fx* fw fh)))
-           (if (not (fx= (fx- alen 1) npx))
-             (res/Err "webp: invalid raw ALPH length")
-             (let* (((z !u8-vec) (u8-vec-make npx 0))
-                    ((buf !u8-vec) (u8-vec-byte-op 0 z 0 z 0 s (fx+ as0 1) npx)))
-               (res/Ok (cons (tr/alph-unfilter! buf fw fh filt 0) (cons rem-lut rem-work)))))))
-        (t
-         (let ((bi (h/make-bitinput s (fxshl ae0 3)))
-               (b0 (fxshl (fx+ as0 1) 3))
-               (mb (c/codeclimits-max-blocks lim))
-               (mp (c/codeclimits-max-pixels lim)))
-           (tr/decode-alph-u8-hw bi b0 fw fh filt mb mp rem-lut rem-work r5-ok))))))
+        ((or (fx<= fw 0) (fx<= fh 0) (fx> fw (fx/ (if (fx> mp 33554432) 33554432 mp) fh)))
+         (webp-err "webp: ALPH dimensions exceed limits"))
+        ((fx= (fxand hdr 3) 0)
+         (if (not (fx= (fx- (fx- ae0 as0) 1) npx))
+           (webp-err "webp: invalid raw ALPH length")
+           (let* (((z !u8-vec) (u8-vec-make npx 0))
+                  ((buf !u8-vec) (u8-vec-byte-op 0 z 0 z 0 s (fx+ as0 1) npx)))
+             (res/Ok (cons (tr/alph-unfilter! buf fw fh filt 0) (cons rem-lut rem-work))))))
+        (t (tr/decode-alph-u8-hw (h/make-bitinput s (fxshl ae0 3)) (fxshl (fx+ as0 1) 3) fw fh filt
+                                 (c/codeclimits-max-blocks lim) mp rem-lut rem-work r5-ok)))))
 
   ;; Decodes one VP8L chunk [s0, e0), validating expected (ew, eh) when ew > 0, returning (rgba . (alpha-used . (rlut . rwork))).
   ;; When exact-len == 0, R5 u8 rasters are RGBA-packed in place (length >= w*h*4) for zero-alloc animation sub-frames.
-  (def- decode-vp8l-rgba ((s str) (s0 i64) (e0 i64) (ew i64) (eh i64) (vp8x-check-alpha bool) (vp8x-alpha bool)
+  (def- decode-vp8l-rgba ((s str) (s0 i64) (e0 i64) (ew i64) (eh i64) (no-alpha? bool)
                           (lim c/CodecLimits) (rem-lut i64) (rem-work i64) (r5-ok i64) (exact-len i64))
                           -> (res/Result (pair (pair u8-vec bool) (pair i64 i64)) str)
     (if (or (fx< (fx- e0 s0) 5) (not (fx= (byte s s0) 47)))
@@ -378,7 +384,7 @@
            (res/Err "webp: invalid VP8L header or dimensions exceed limits"))
           ((and (fx> ew 0) (or (not (fx= w ew)) (not (fx= height eh))))
            (res/Err "webp: VP8X canvas dimension mismatch"))
-          ((and vp8x-check-alpha ha (not vp8x-alpha))
+          ((and no-alpha? ha)
            (res/Err "webp: VP8X alpha flag mismatch"))
           (t
            (let ((bi (h/make-bitinput s (fxshl e0 3)))
@@ -389,12 +395,11 @@
              (match (tr/decode-transforms-u8-hw bi b0 w height mb mp rem-lut rem-work r5-ok (fx- 1 exact-len))
                ((res/Err e0) (res/Err e0))
                ((res/Ok rdub)
-                (let ((buds (cdr rdub)))
-                  (match (car rdub)
-                    ((tr/RgbaU8 rdu)
-                     (res/Ok (cons (cons (if (fx> exact-len 0) (tr/vp8l-pack-rgba-u8 rdu npx) (tr/rgbareadyu8-data rdu)) ha) buds)))
-                    ((tr/RgbaI32 rd)
-                     (res/Ok (cons (cons (tr/vp8l-pack-rgba rd npx) ha) buds)))))))))))))
+                (let ((rgba (match (car rdub)
+                              ((tr/RgbaU8 rdu)
+                               (if (fx> exact-len 0) (tr/vp8l-pack-rgba-u8 rdu npx) (tr/rgbareadyu8-data rdu)))
+                              ((tr/RgbaI32 rd) (tr/vp8l-pack-rgba rd npx)))))
+                  (webp-res (res/Ok (cons (cons rgba ha) (cdr rdub))) npx))))))))))
 
   ;; Pre-validates an ALPH chunk header byte (reserved, preprocessing, compression) before any allocation; "" on ok.
   (def- check-alph-header ((s str) (as0 i64)) -> str
@@ -417,44 +422,51 @@
         (vy/vp8-yuv-to-rgba-nearest (vd/vp8yuv-y yuv) (vd/vp8yuv-u yuv) (vd/vp8yuv-v yuv)
                                     alpha w h (vd/vp8yuv-y-stride yuv) (vd/vp8yuv-uv-stride yuv)))))
 
+  ;; Clamps a codec dimension cap to the 14-bit VP8 maximum.
+  (def- vp8-cap ((m i64)) -> i64
+    (if (fx< m 16383) m 16383))
+
+  ;; Decodes the VP8 payload [s0, e0) into YUV planes under lim.
+  (def- decode-vp8-yuv ((s str) (s0 i64) (e0 i64) (lim c/CodecLimits)) -> (res/Result vd/Vp8Yuv str)
+    (vd/vp8-decode-yuv-limits s s0 e0 (vp8-cap (c/codeclimits-max-width lim)) (vp8-cap (c/codeclimits-max-height lim))
+                              (c/codeclimits-max-pixels lim) (c/codeclimits-max-bytes lim)))
+
   ;; Decodes the VP8 payload [s0, e0) of a validated (w, h) frame with pre-built Vp8Tables and decoded alpha plane.
   (def- decode-vp8-pixels ((s str) (s0 i64) (e0 i64) (alpha u8-vec) (lim c/CodecLimits) (fancy bool) (t0 vd/Vp8Tables))
                           -> (res/Result u8-vec str)
-    (let ((mw (let ((m (c/codeclimits-max-width lim))) (if (fx< m 16383) m 16383)))
-          (mh (let ((m (c/codeclimits-max-height lim))) (if (fx< m 16383) m 16383))))
-      (match (vd/vp8-decode-rgba-stream-alpha-tbl s s0 e0 mw mh (c/codeclimits-max-pixels lim)
-                                                  (c/codeclimits-max-bytes lim) fancy alpha t0)
-        ((res/Ok sr) (res/Ok (car sr)))
-        ((res/Err e)
-         (if (fx> (len e) 0)
-           (res/Err e)
-           (match (vd/vp8-decode-yuv-limits s s0 e0 mw mh (c/codeclimits-max-pixels lim) (c/codeclimits-max-bytes lim))
-             ((res/Err e2) (res/Err e2))
-             ((res/Ok yuv) (res/Ok (yuv-rgba yuv alpha fancy)))))))))
+    (match (vd/vp8-decode-rgba-stream-alpha-tbl s s0 e0 (vp8-cap (c/codeclimits-max-width lim))
+                                                (vp8-cap (c/codeclimits-max-height lim)) (c/codeclimits-max-pixels lim)
+                                                (c/codeclimits-max-bytes lim) fancy alpha t0)
+      ((res/Ok sr) (res/Ok (car sr)))
+      ((res/Err e)
+       (if (fx> (len e) 0)
+         (webp-err e)
+         (match (decode-vp8-yuv s s0 e0 lim)
+           ((res/Err e2) (webp-err e2))
+           ((res/Ok yuv) (res/Ok (yuv-rgba yuv alpha fancy))))))))
 
   ;; Decodes one VP8 chunk [s0, e0) with optional ALPH [as0, ae0) into RGBA u8-vec.
   ;; The ALPH plane is decoded first (after the zero-allocation VP8 header check) so no RGBA copy is ever made.
   (def- decode-vp8-rgba ((s str) (s0 i64) (e0 i64) (as0 i64) (ae0 i64) (ew i64) (eh i64)
                          (lim c/CodecLimits) (fancy bool) (rem-lut i64) (rem-work i64) (r5-ok i64) (t0 vd/Vp8Tables))
                          -> (res/Result (pair (pair u8-vec bool) (pair i64 i64)) str)
-    (if (and (fx> ew 0) (or (fx> ew 16383) (fx> eh 16383)))
-      (res/Err "webp: VP8 dimensions exceed limits")
-      (let ((aerr (if (fx> as0 0) (check-alph-header s as0) "")))
-        (if (fx> (len aerr) 0)
-          (res/Err aerr)
-          (match (check-vp8-header s s0 e0 ew eh lim)
-            ((res/Err e) (res/Err e))
-            ((res/Ok wh)
-             (if (fx> as0 0)
-               (match (decode-alph s as0 ae0 (car wh) (cdr wh) lim rem-lut rem-work r5-ok)
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok ab)
-                  (match (decode-vp8-pixels s s0 e0 (car ab) lim fancy t0)
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok rgba) (res/Ok (cons (cons rgba t) (cdr ab)))))))
-               (match (decode-vp8-pixels s s0 e0 (u8-vec-make 0 0) lim fancy t0)
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok rgba) (res/Ok (cons (cons rgba nil) (cons rem-lut rem-work))))))))))))
+    (let* ((alph? (fx> as0 0))
+           (aerr (cond ((and (fx> ew 0) (or (fx> ew 16383) (fx> eh 16383))) "webp: VP8 dimensions exceed limits")
+                       (alph? (check-alph-header s as0))
+                       (t ""))))
+      (if (fx> (len aerr) 0)
+        (webp-err aerr)
+        (match (check-vp8-header s s0 e0 ew eh lim)
+          ((res/Err e) (webp-err e))
+          ((res/Ok wh)
+           (match (if alph?
+                    (decode-alph s as0 ae0 (car wh) (cdr wh) lim rem-lut rem-work r5-ok)
+                    (res/Ok (cons (u8-vec-make 0 0) (cons rem-lut rem-work))))
+             ((res/Err e) (webp-err e))
+             ((res/Ok ab)
+              (match (decode-vp8-pixels s s0 e0 (car ab) lim fancy t0)
+                ((res/Err e) (webp-err e))
+                ((res/Ok rgba) (res/Ok (cons (cons rgba alph?) (cdr ab))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Animation compositing (exact libwebp 1.6.0 IsKeyFrame & BlendPixelNonPremult)
@@ -633,31 +645,36 @@
                    (walk-anmf-inner s nxt end nl 2 (set-pair! st 0 data stop) w1)))
                 (else (walk-anmf-inner s nxt end nl fl st w1))))))))))
 
-  ;; Zero-allocation header check for one ANMF inner VP8 or VP8L payload before any canvas allocation.
-  (def- precheck-anmf-inner ((s str) (d0 i64) (d1 i64) (fw i64) (fh i64) (rem-blocks i64)
-                             (lim c/CodecLimits)) -> (res/Result i64 str)
-    (match (walk-anmf-inner s (fx+ d0 16) d1 rem-blocks 0 (i64-vec-make 4 0) 0)
-      ((res/Err e) (res/Err e))
-      ((res/Ok inn)
-       (let ((s0 (anmfinner-img-start inn)) (e0 (anmfinner-img-end inn)) (rb (anmfinner-rem-blocks inn)))
-         (if (eq (anmfinner-img-kind inn) 'vp8)
-           (match (check-vp8-header s s0 e0 fw fh lim)
-             ((res/Err e) (res/Err e))
-             ((res/Ok _) (res/Ok rb)))
-           (let ((sz (fx- e0 s0)))
-             (cond
-               ((fx< sz 8) (res/Err "webp: truncated transform list"))
-               ((not (fx= (byte s s0) 47)) (res/Err "webp: invalid VP8L signature"))
-               (t (let* ((hdr (c/u32le s (fx+ s0 1)))
-                         (w (fx+ 1 (fxand hdr 16383)))
-                         (h (fx+ 1 (fxand (fxshr hdr 14) 16383)))
-                         (ver (fxshr hdr 29)))
-                    (cond
-                      ((not (fx= ver 0)) (res/Err "webp: unsupported VP8L version"))
-                      ((or (not (fx= w fw)) (not (fx= h fh))) (res/Err "webp: VP8L frame dimension mismatch"))
-                      (t (res/Ok rb))))))))))))
+  ;; Reads the canvas rectangle (x, y, w, h) of the ANMF payload at d0.
+  (def- anmf-rect ((s str) (d0 i64)) -> (values i64 i64 i64 i64)
+    (values (fxshl (u24le s d0) 1) (fxshl (u24le s (fx+ d0 3)) 1)
+            (fx+ 1 (u24le s (fx+ d0 6))) (fx+ 1 (u24le s (fx+ d0 9)))))
 
-  ;; Pre-validates animation frame count, ANMF rects, inner headers, reserved bits, cumulative pixel/work budgets, and chunk floor before canvas alloc; "" on ok.
+  ;; Non-acyclic walk-anmf-inner entry for the ANMF payload span sp, past its 16-byte frame header (tail call as above).
+  (def- anmf-inner ((s str) (sp (pair i64 i64)) (rem-blocks i64)) -> (res/Result AnmfInner str)
+    (let ((pos (fx+ (car sp) 16)))
+      (cond ((fx< pos 0) (anmf-inner s sp rem-blocks))
+            ((fx> pos (cdr sp)) (webp-err "webp: truncated ANMF sub-chunk"))
+            (t (walk-anmf-inner s pos (cdr sp) rem-blocks 0 (i64-vec-make 4 0) 0)))))
+
+  ;; Zero-allocation header check for one ANMF inner VP8 or VP8L payload before any canvas allocation; "" on ok.
+  (def- anmf-head-err ((s str) (inn AnmfInner) (fw i64) (fh i64) (lim c/CodecLimits)) -> str
+    (let ((s0 (anmfinner-img-start inn)) (e0 (anmfinner-img-end inn)))
+      (cond
+        ((eq (anmfinner-img-kind inn) 'vp8)
+         (match (check-vp8-header s s0 e0 fw fh lim) ((res/Err e) e) ((res/Ok _) "")))
+        ((fx< (fx- e0 s0) 8) "webp: truncated transform list")
+        ((not (fx= (byte s s0) 47)) "webp: invalid VP8L signature")
+        (t (let ((hdr (c/u32le s (fx+ s0 1))))
+             (cond
+               ((not (fx= (fxshr hdr 29) 0)) "webp: unsupported VP8L version")
+               ((or (not (fx= (fx+ (fxand hdr 16383) 1) fw))
+                    (not (fx= (fx+ (fxand (fxshr hdr 14) 16383) 1) fh)))
+                "webp: VP8L frame dimension mismatch")
+               (t "")))))))
+
+  ;; Pre-validates animation frame count, ANMF rects, inner headers, reserved bits, cumulative pixel/work budgets, and chunk
+  ;; floor before canvas alloc; "" on ok. Later stages rely on it and re-check only the measured work and chunk budgets.
   (def- precheck-anim-spans ((s str) (cw i64) (ch i64) (spans (list (pair i64 i64))) (alim WebpAnimLimits)
                              (keep i64) (rem-blocks i64) (idx i64) (cum-dec i64) (cum-comp i64) (min-work i64))
                              -> str
@@ -665,225 +682,149 @@
       ((or (null spans) (and (fx> keep 0) (fx>= idx keep))) "")
       ((fx>= idx (webpanimlimits-max-frames alim)) "webp: animation frame limit exceeded")
       (t
-       (let* ((sp (car spans))
-              (d0 (car sp))
-              (d1 (cdr sp))
-              (fx (fxshl (u24le s d0) 1))
-              (fy (fxshl (u24le s (fx+ d0 3)) 1))
-              (fw (fx+ 1 (u24le s (fx+ d0 6))))
-              (fh (fx+ 1 (u24le s (fx+ d0 9))))
-              (fl (byte s (fx+ d0 15)))
-              (rsv (fxand fl 252))
-              (cpx (fx* cw ch))
-              (dec1 (fx+ cum-dec (fx* fw fh)))
-              (comp1 (fx+ cum-comp cpx))
-              (work1 (fx+ min-work (fx+ 16 (fxshl cpx 2)))))
-         (cond
-           ((not (fx= rsv 0)) "webp: non-zero ANMF reserved bits")
-           ((not (mg/anmf-rect-in-canvas? fx fy fw fh cw ch)) "webp: ANMF rect out of canvas bounds")
-           ((fx> dec1 (webpanimlimits-max-decoded-pixels alim)) "webp: animation decoded pixel limit exceeded")
-           ((fx> comp1 (webpanimlimits-max-composited-pixels alim)) "webp: animation composited pixel limit exceeded")
-           ((fx> work1 (webpanimlimits-max-work alim)) "webp: animation work limit exceeded")
-           (t
-            (match (precheck-anmf-inner s d0 d1 fw fh rem-blocks (webpanimlimits-codec alim))
-              ((res/Err e) e)
-              ((res/Ok rb1)
-               (precheck-anim-spans s cw ch (cdr spans) alim keep rb1
-                                    (fx+ idx 1) dec1 comp1 work1)))))))))
+       (let* ((d0 (car (car spans))) (cpx (fx* cw ch)))
+         (bind (fx fy fw fh) (anmf-rect s d0)
+           (let ((dec1 (fx+ cum-dec (fx* fw fh))) (comp1 (fx+ cum-comp cpx))
+                 (work1 (fx+ min-work (fx+ 16 (fxshl cpx 2)))))
+             (cond
+               ((not (fx= (fxand (byte s (fx+ d0 15)) 252) 0)) "webp: non-zero ANMF reserved bits")
+               ((not (mg/anmf-rect-in-canvas? fx fy fw fh cw ch)) "webp: ANMF rect out of canvas bounds")
+               ((fx> dec1 (webpanimlimits-max-decoded-pixels alim)) "webp: animation decoded pixel limit exceeded")
+               ((fx> comp1 (webpanimlimits-max-composited-pixels alim)) "webp: animation composited pixel limit exceeded")
+               ((fx> work1 (webpanimlimits-max-work alim)) "webp: animation work limit exceeded")
+               (t
+                (match (anmf-inner s (car spans) rem-blocks)
+                  ((res/Err e) e)
+                  ((res/Ok inn)
+                   (let ((err (anmf-head-err s inn fw fh (webpanimlimits-codec alim))))
+                     (if (fx> (len err) 0) err
+                       (precheck-anim-spans s cw ch (cdr spans) alim keep (anmfinner-rem-blocks inn)
+                                            (fx+ idx 1) dec1 comp1 work1)))))))))))))
 
   ;; Computes pre-frame work estimate per Section 8 formula.
   (def- frame-base-work ((inn AnmfInner) (s str) (fw i64) (fh i64) (cw i64) (ch i64)) -> i64
-    (let* ((mbw (fxshr (fx+ fw 15) 4))
-           (mbh (fxshr (fx+ fh 15) 4))
+    (let* ((npx (fx* fw fh)) (vp8l-work (fx+ 65536 (fxshl npx 4))) (as0 (anmfinner-alph-start inn))
            (pwork (if (eq (anmfinner-img-kind inn) 'vp8)
-                    (fx* 24 (fxshl (fx* mbw mbh) 8))
-                    (fx+ 65536 (fxshl (fx* fw fh) 4))))
-           (awork (if (fx> (anmfinner-alph-start inn) 0)
-                    (let ((comp (fxand (byte s (anmfinner-alph-start inn)) 3)))
-                      (if (fx= comp 0) (fxshl (fx* fw fh) 1) (fx+ 65536 (fxshl (fx* fw fh) 4))))
-                    0))
-           (cwork (fxshl (fx* cw ch) 2)))
-      (fx+ (fx+ 16 (anmfinner-hdr-work inn)) (fx+ pwork (fx+ awork cwork)))))
+                    (fx* 6144 (fx* (fxshr (fx+ fw 15) 4) (fxshr (fx+ fh 15) 4)))
+                    vp8l-work))
+           (awork (cond ((fx<= as0 0) 0) ((fx= (fxand (byte s as0) 3) 0) (fxshl npx 1)) (t vp8l-work))))
+      (fx+ (fx+ 16 (anmfinner-hdr-work inn)) (fx+ pwork (fx+ awork (fxshl (fx* cw ch) 2))))))
 
-  ;; Returns true iff the next ANMF span overwrites the entire canvas (blend == 1, full cw x ch), making current canvas dead.
-  (def- next-full-overwrite? ((s str) (next-spans (list (pair i64 i64))) (cw i64) (ch i64)) -> bool
-    (if (null next-spans)
-      nil
-      (let* ((d0 (car (car next-spans)))
-             (fx (fxshl (u24le s d0) 1))
-             (fy (fxshl (u24le s (fx+ d0 3)) 1))
-             (fw (fx+ 1 (u24le s (fx+ d0 6))))
-             (fh (fx+ 1 (u24le s (fx+ d0 9))))
-             (blend (fxand (fxshr (byte s (fx+ d0 15)) 1) 1)))
-        (and (fx= fx 0) (fx= fy 0) (fx= fw cw) (fx= fh ch) (fx= blend 1)))))
+  ;; True iff the ANMF payload at d0 overwrites the entire canvas (blend == 1, full cw x ch), making the current canvas dead.
+  (def- full-overwrite? ((s str) (d0 i64) (cw i64) (ch i64)) -> bool
+    (bind (fx fy fw fh) (anmf-rect s d0)
+      (and (fx= (fxor fx fy) 0) (fx= fw cw) (fx= fh ch) (not (fx= (fxand (byte s (fx+ d0 15)) 2) 0)))))
 
-  ;; Updates persistent 10-slot animation state ast in place (8 register params: fxy=(fx<<16)|fy, fwh=(fw<<16)|fh, dk=(disp<<1)|key).
-  (def- update-ast! ((ast !i64-vec) (cdec i64) (ccomp i64) (rw i64) (rb i64) (fxy i64) (fwh i64) (dk i64)) -> !i64-vec
-    (let* (((a1 !i64-vec) (set-pair! (set-pair! ast 0 cdec ccomp) 2 rw rb))
-           ((a2 !i64-vec) (set-pair! (set-pair! a1 4 (fxshr dk 1) (fxshr fxy 16)) 6 (fxand fxy 65535) (fxshr fwh 16))))
-      (set-pair! a2 8 (fxand fwh 65535) (fxand dk 1))))
+  ;; Decodes one prechecked ANMF frame under the given work and chunk budgets, returning (rgba . meta7) with
+  ;; meta7 = [(x<<16)|y, (w<<16)|h, duration, dispose|(blend<<1), work used, chunks used, alpha|(vp8<<1)|(full<<2)].
+  (def- anim-decode-one ((ctx AnimCtx) (sp (pair i64 i64)) (rem-w i64) (rem-b i64)) -> (res/Result (pair u8-vec i64-vec) str)
+    (let* ((s (animctx-s ctx)) (ly (animctx-ly ctx)) (opts (animctx-opts ctx)) (d0 (car sp))
+           (cw (rifflayout-cw ly)) (ch (rifflayout-ch ly)) (r5-ok (fxand (fxshr opts 1) 1))
+           (lim (webpanimlimits-codec (animctx-alim ctx))))
+      (bind (fx fy fw fh) (anmf-rect s d0)
+        (match (anmf-inner s sp rem-b)
+          ((res/Err e) (webp-err e))
+          ((res/Ok inn)
+           (let* ((rw1 (fx- rem-w (frame-base-work inn s fw fh cw ch)))
+                  (s0 (anmfinner-img-start inn)) (e0 (anmfinner-img-end inn))
+                  (full (if (and (fx= fw cw) (fx= fh ch)) 1 0))
+                  (vp8? (eq (anmfinner-img-kind inn) 'vp8)))
+             (if (fx< rw1 0)
+               (webp-err "webp: animation work limit exceeded")
+               (match (if vp8?
+                        (decode-vp8-rgba s s0 e0 (anmfinner-alph-start inn) (anmfinner-alph-end inn) fw fh lim
+                                         (not (fx= (fxand opts 1) 0)) 8388608 rw1 r5-ok (animctx-t0 ctx))
+                        (decode-vp8l-rgba s s0 e0 fw fh nil lim 8388608 rw1 r5-ok full))
+                 ((res/Err e) (webp-err e))
+                 ((res/Ok okr)
+                  (let* (((m0 !i64-vec) (set-pair! (i64-vec-make 7 0) 0 (fxor (fxshl fx 16) fy) (fxor (fxshl fw 16) fh)))
+                         ((m1 !i64-vec) (set-pair! m0 2 (u24le s (fx+ d0 12)) (byte s (fx+ d0 15))))
+                         ((m2 !i64-vec) (set-pair! m1 4 (fx- rem-w (cdr (cdr okr))) (fx- rem-b (anmfinner-rem-blocks inn)))))
+                    (res/Ok (cons (car (car okr))
+                                  (i64-vec-set m2 6 (fxor (if (cdr (car okr)) 1 0)
+                                                          (fxor (if vp8? 2 0) (fxshl full 2))))))))))))))))
 
-  ;; Prepares and composites one non-full-overwrite frame onto affine canvas !u8-vec (monomorphic out-of-line helper).
-  ;; Flags bitmask: b0=is-full, b1=overwrite?, b2=is-key, b4=blend, b7=is-first.
-  (def- anim-comp-canvas! ((canvas !u8-vec) (rgba u8-vec) (inv-a i32-vec) (cw i64) (ch i64)
-                           (fx i64) (fy i64) (fw i64) (fh i64) (ast &i64-vec) (flags i64)) -> !u8-vec
-    (let* ((cbytes (fxshl (fx* cw ch) 2))
-           (fresh? (fx= (u8-vec-len canvas) 0))
-           (is-full (not (fx= (fxand flags 1) 0)))
-           (overwrite? (not (fx= (fxand flags 2) 0)))
-           (is-key (not (fx= (fxand flags 4) 0)))
-           (blend (fxand (fxshr flags 4) 1))
-           (first-fr (not (fx= (fxand flags 128) 0)))
-           (prev-disp (i64-vec-ref ast 4)) (prev-fx (i64-vec-ref ast 5))
-           (prev-fy (i64-vec-ref ast 6)) (prev-fw (i64-vec-ref ast 7)) (prev-fh (i64-vec-ref ast 8))
-           ((c0 !u8-vec) (if fresh? (u8-vec-make cbytes 0) canvas))
+  ;; Composite flags of a decoded frame against the previous-frame state ast: full | overwrite << 1 | key << 2.
+  (def- anim-flags ((mt i64-vec) (ast &i64-vec) (first? bool) (cwh i64)) -> i64
+    (let* ((mfl (i64-vec-ref mt 6)) (full (fxshr mfl 2))
+           (blend (fx> (i64-vec-ref mt 3) 1)) (alpha (not (fx= (fxand mfl 1) 0)))
+           (key (or first? (and (fx= full 1) (or blend (not alpha)))
+                    (and (fx= (i64-vec-ref ast 2) 1)
+                         (or (fx= (i64-vec-ref ast 3) 1)
+                             (and (fx= (i64-vec-ref ast 4) 0) (fx= (i64-vec-ref ast 5) cwh)))))))
+      (fxor full (cond (key 6) ((or blend (fx= (fxand mfl 3) 2)) 2) (t 0)))))
+
+  ;; Advances the running state ast in place past frame mt: [work left, chunks left, dispose, key, (x<<16)|y, (w<<16)|h].
+  (def- update-ast! ((ast !i64-vec) (mt i64-vec) (key i64)) -> !i64-vec
+    (let* ((rw (i64-vec-ref ast 0)) (rb (i64-vec-ref ast 1))
+           ((a1 !i64-vec) (set-pair! ast 0 (fx- rw (i64-vec-ref mt 4)) (fx- rb (i64-vec-ref mt 5)))))
+      (set-pair! (set-pair! a1 2 (fxand (i64-vec-ref mt 3) 1) key) 4 (i64-vec-ref mt 0) (i64-vec-ref mt 1))))
+
+  ;; Prepares and composites one frame that does not replace the whole canvas onto affine canvas !u8-vec (empty = fresh).
+  (def- anim-comp-canvas! ((canvas !u8-vec) (rgba u8-vec) (inv-a i32-vec) (cw i64) (ch i64) (mt i64-vec)
+                           (ast &i64-vec) (cfl i64)) -> !u8-vec
+    (let* ((cbytes (fxshl (fx* cw ch) 2)) (fxy (i64-vec-ref mt 0)) (fwh (i64-vec-ref mt 1))
+           (pxy (i64-vec-ref ast 4)) (pwh (i64-vec-ref ast 5))
+           (pfx (fxshr pxy 16)) (pfy (fxand pxy 65535)) (pfw (fxshr pwh 16)) (pfh (fxand pwh 65535))
+           (key? (fx>= cfl 4)) (prev-disp? (fx= (i64-vec-ref ast 2) 1))
            ((c1 !u8-vec)
             (cond
-              (is-key (if (or is-full fresh? first-fr) c0 (u8-vec-fill c0 0 cbytes 0)))
-              ((fx= prev-disp 1) (if fresh? c0 (clear-rect! c0 cw prev-fx prev-fy prev-fw prev-fh 0)))
-              (t c0)))
-           (hc (and (not is-key) (fx= blend 0) (fx= prev-disp 1))))
-      (comp-rect! c1 rgba inv-a cw fx fy fw fh overwrite? hc prev-fx prev-fy prev-fw prev-fh)))
+              ((fx= (u8-vec-len canvas) 0) (u8-vec-make cbytes 0))
+              (key? (u8-vec-fill canvas 0 cbytes 0))
+              (prev-disp? (clear-rect! canvas cw pfx pfy pfw pfh 0))
+              (t canvas))))
+      (comp-rect! c1 rgba inv-a cw (fxshr fxy 16) (fxand fxy 65535) (fxshr fwh 16) (fxand fwh 65535)
+                  (not (fx= (fxand cfl 2) 0)) (and (not key?) (fx<= (i64-vec-ref mt 3) 1) prev-disp?) pfx pfy pfw pfh)))
 
   ;; Non-acyclic frame builder + fold step shared across all 3 anim-loop canvas handoff paths (prevents 3x inlining).
-  (def- (anim-fold-step a) ((cw i64) (ch i64) (buf u8-vec) (dur i64) (fxy i64) (fwh i64) (db i64)
-                            (acc a) (fold (fn (a WebpFrame) a))) -> (res/Result a str)
+  (def- (anim-fold-step a) ((ly RiffLayout) (buf u8-vec) (mt i64-vec) (acc a) (fold (fn (a WebpFrame) a))) -> (res/Result a str)
     (if (fx< (u8-vec-len buf) 0)
-      (anim-fold-step cw ch buf dur fxy fwh db acc fold)
-      (match (img/image-make cw ch 4 8 buf)
+      (anim-fold-step ly buf mt acc fold)
+      (match (img/image-make (rifflayout-cw ly) (rifflayout-ch ly) 4 8 buf)
         ((res/Err e) (webp-err e))
         ((res/Ok im)
-         (res/Ok (funcall fold acc (make-webpframe im dur (fxshr fxy 16) (fxand fxy 65535)
-                                                   (fxshr fwh 16) (fxand fwh 65535)
-                                                   (fxand db 1) (fxshr db 1))))))))
+         (let ((fxy (i64-vec-ref mt 0)) (fwh (i64-vec-ref mt 1)) (db (i64-vec-ref mt 3)))
+           (res/Ok (funcall fold acc (make-webpframe im (i64-vec-ref mt 2) (fxshr fxy 16) (fxand fxy 65535)
+                                                     (fxshr fwh 16) (fxand fwh 65535)
+                                                     (fxand db 1) (fxshr db 1)))))))))
 
-  ;; Packs 9 decoded animation frame metadata scalars into an immutable i64-vec (zero struct .data overhead).
-  (def- pack-anim-meta ((fxy i64) (fwh i64) (dur i64) (db i64) (dec1 i64) (comp1 i64)
-                        (rw2 i64) (rb i64) (cfl i64)) -> i64-vec
-    (let* (((v0 !i64-vec) (set-pair! (set-pair! (i64-vec-make 9 0) 0 fxy fwh) 2 dur db))
-           ((v1 !i64-vec) (set-pair! (set-pair! v0 4 dec1 comp1) 6 rw2 rb)))
-      (i64-vec-set v1 8 cfl)))
-
-  ;; Monomorphic single-frame ANMF validator + VP8/VP8L decoder factored out of polymorphic anim-loop.
-  ;; Returns (res/Ok (rgba . meta9)) where meta9 = [fxy, fwh, dur, db, dec1, comp1, rw2, rb, cfl].
-  (def- anim-decode-frame ((ctx AnimCtx) (sp (pair i64 i64)) (next-spans (list (pair i64 i64)))
-                           (idx i64) (ast &i64-vec)) -> (res/Result (pair u8-vec i64-vec) str)
-    (let* ((s (animctx-s ctx)) (ly (animctx-ly ctx)) (alim (animctx-alim ctx))
-           (opts (animctx-opts ctx))
-           (fancy (not (fx= (fxand opts 1) 0))) (r5-ok (fxand (fxshr opts 1) 1)) (keep (fxshr opts 2))
-           (d0 (car sp)) (d1 (cdr sp))
-           (fx (fxshl (u24le s d0) 1)) (fy (fxshl (u24le s (fx+ d0 3)) 1))
-           (fw (fx+ 1 (u24le s (fx+ d0 6)))) (fh (fx+ 1 (u24le s (fx+ d0 9))))
-           (dur (u24le s (fx+ d0 12))) (fl (byte s (fx+ d0 15)))
-           (rsv (fxand fl 252)) (blend (fxand (fxshr fl 1) 1)) (dispose (fxand fl 1))
-           (cw (rifflayout-cw ly)) (ch (rifflayout-ch ly)) (lim (webpanimlimits-codec alim))
-           (dec1 (fx+ (i64-vec-ref ast 0) (fx* fw fh)))
-           (comp1 (fx+ (i64-vec-ref ast 1) (fx* cw ch)))
-           (rem-work (i64-vec-ref ast 2)) (rem-blocks (i64-vec-ref ast 3)))
-      (cond
-        ((not (fx= rsv 0)) (res/Err "webp: non-zero ANMF reserved bits"))
-        ((not (mg/anmf-rect-in-canvas? fx fy fw fh cw ch)) (res/Err "webp: ANMF rect out of canvas bounds"))
-        ((fx> dec1 (webpanimlimits-max-decoded-pixels alim))
-         (res/Err "webp: animation decoded pixel limit exceeded"))
-        ((fx> comp1 (webpanimlimits-max-composited-pixels alim))
-         (res/Err "webp: animation composited pixel limit exceeded"))
-        (t
-         (match (walk-anmf-inner s (fx+ d0 16) d1 rem-blocks 0 (i64-vec-make 4 0) 0)
-           ((res/Err e) (res/Err e))
-           ((res/Ok inn)
-            (let ((fwork (frame-base-work inn s fw fh cw ch)))
-              (if (fx> fwork rem-work)
-                (res/Err "webp: animation work limit exceeded")
-                (let* ((rw1 (fx- rem-work fwork))
-                       (is-full (and (fx= fx 0) (fx= fy 0) (fx= fw cw) (fx= fh ch)))
-                       (is-vp8 (eq (anmfinner-img-kind inn) 'vp8))
-                       (dres (if is-vp8
-                               (decode-vp8-rgba s (anmfinner-img-start inn) (anmfinner-img-end inn)
-                                                (anmfinner-alph-start inn) (anmfinner-alph-end inn)
-                                                fw fh lim fancy 8388608 rw1 r5-ok (animctx-t0 ctx))
-                               (decode-vp8l-rgba s (anmfinner-img-start inn) (anmfinner-img-end inn)
-                                                 fw fh nil nil lim 8388608 rw1 r5-ok (if is-full 1 0)))))
-                  (match dres
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok okr)
-                     (let* ((rgba (car (car okr))) (f-has-alpha (cdr (car okr))) (rw2 (cdr (cdr okr)))
-                            (prev-full (and (fx= (i64-vec-ref ast 5) 0) (fx= (i64-vec-ref ast 6) 0)
-                                            (fx= (i64-vec-ref ast 7) cw) (fx= (i64-vec-ref ast 8) ch)))
-                            (is-key (or (fx= idx 0)
-                                        (and is-full (or (fx= blend 1) (not f-has-alpha)))
-                                        (and (fx= (i64-vec-ref ast 4) 1)
-                                             (or prev-full (not (fx= (i64-vec-ref ast 9) 0))))))
-                            (overwrite? (or is-key (fx= blend 1) (and is-vp8 (not f-has-alpha))))
-                            (last-frame (or (null next-spans) (and (fx> keep 0) (fx>= (fx+ idx 1) keep))))
-                            (next-ow (if last-frame nil (next-full-overwrite? s next-spans cw ch)))
-                            (cfl (fxor (if is-full 1 0)
-                                       (fxor (if overwrite? 2 0)
-                                             (fxor (if is-key 4 0)
-                                                   (fxor (fxshl blend 4)
-                                                         (fxor (if last-frame 32 0)
-                                                               (fxor (if next-ow 64 0)
-                                                                     (if (fx= idx 0) 128 0)))))))))
-                       (res/Ok (cons rgba (pack-anim-meta (fxor (fxshl fx 16) fy) (fxor (fxshl fw 16) fh) dur
-                                                          (fxor dispose (fxshl blend 1)) dec1 comp1 rw2
-                                                          (anmfinner-rem-blocks inn) cfl)))))))))))))))
-
-  ;; Decodes and composites animation frames sequentially in O(N) on affine !u8-vec canvas (thin polymorphic loop).
-  (def- (anim-loop a)
-    ((ctx AnimCtx) (spans (list (pair i64 i64))) (idx i64) (ast !i64-vec)
-     (canvas !u8-vec) (acc a) (fold (fn (a WebpFrame) a))) -> (res/Result (pair a i64) str)
-    (let* ((ly (animctx-ly ctx)) (keep (fxshr (animctx-opts ctx) 2)))
-      (cond
-        ((or (null spans) (and (fx> keep 0) (fx>= idx keep)))
-         (res/Ok (cons acc (rifflayout-loop-count ly))))
-        ((fx>= idx (webpanimlimits-max-frames (animctx-alim ctx)))
-         (res/Err "webp: animation frame limit exceeded"))
-        (t
-         (match (anim-decode-frame ctx (car spans) (cdr spans) idx ast)
-           ((res/Err e) (res/Err e))
-           ((res/Ok fr)
-            (let* ((cw (rifflayout-cw ly)) (ch (rifflayout-ch ly)) (cbytes (fxshl (fx* cw ch) 2))
-                   (rgba (car fr)) (mt (cdr fr))
-                   (fxy (i64-vec-ref mt 0)) (fwh (i64-vec-ref mt 1))
-                   (dur (i64-vec-ref mt 2)) (db (i64-vec-ref mt 3)) (cfl (i64-vec-ref mt 8))
-                   (dispose (fxand db 1))
-                   (is-full (not (fx= (fxand cfl 1) 0))) (overwrite? (not (fx= (fxand cfl 2) 0)))
-                   (is-key (not (fx= (fxand cfl 4) 0)))
-                   (last-frame (not (fx= (fxand cfl 32) 0))) (next-ow (not (fx= (fxand cfl 64) 0))))
-              (if (and is-full overwrite?)
-                (match (anim-fold-step cw ch rgba dur fxy fwh db acc fold)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok acc1)
-                   (if last-frame
-                     (res/Ok (cons acc1 (rifflayout-loop-count ly)))
-                     (let (((ast1 !i64-vec)
-                            (update-ast! ast (i64-vec-ref mt 4) (i64-vec-ref mt 5)
-                                         (i64-vec-ref mt 6) (i64-vec-ref mt 7)
-                                         fxy fwh (fxor (fxshl dispose 1) (if is-key 1 0))))
-                           ((c-next !u8-vec)
-                            (if (or (fx= dispose 1) next-ow)
-                              canvas
-                              (let (((c0 !u8-vec) (if (fx= (u8-vec-len canvas) 0) (u8-vec-make cbytes 0) canvas)))
-                                (u8-vec-copy c0 0 rgba 0 cbytes)))))
-                       (anim-loop ctx (cdr spans) (fx+ idx 1) ast1 c-next acc1 fold)))))
-                (let* (((c2 !u8-vec) (anim-comp-canvas! canvas rgba (animctx-inv-a ctx) cw ch
-                                                        (fxshr fxy 16) (fxand fxy 65535)
-                                                        (fxshr fwh 16) (fxand fwh 65535) ast cfl))
-                       ((ast1 !i64-vec)
-                        (update-ast! ast (i64-vec-ref mt 4) (i64-vec-ref mt 5)
-                                     (i64-vec-ref mt 6) (i64-vec-ref mt 7)
-                                     fxy fwh (fxor (fxshl dispose 1) (if is-key 1 0))))
-                       (move? (or last-frame next-ow (and (fx= dispose 1) (or is-full is-key)))))
-                  (if move?
-                    (match (anim-fold-step cw ch c2 dur fxy fwh db acc fold)
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok acc1)
-                       (if last-frame
-                         (res/Ok (cons acc1 (rifflayout-loop-count ly)))
-                         (anim-loop ctx (cdr spans) (fx+ idx 1) ast1 (u8-vec-make 0 0) acc1 fold))))
-                    (match (anim-fold-step cw ch (u8-vec-copy (u8-vec-make cbytes 0) 0 c2 0 cbytes) dur fxy fwh db acc fold)
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok acc1)
-                       (anim-loop ctx (cdr spans) (fx+ idx 1) ast1 c2 acc1 fold)))))))))))))
+  ;; Decodes and composites animation frames in order in O(N) on affine !u8-vec canvas (strictly O(1) stack).
+  ;; rs holds the wave results from the previous frame onward; each step's `wave` call supplies the current one.
+  (def- (anim-loop a) ((ctx AnimCtx) (spans (list (pair i64 i64))) (idx i64) (rs (list (res/Result (pair u8-vec i64-vec) str)))
+                       (ast !i64-vec) (canvas !u8-vec) (acc a) (fold (fn (a WebpFrame) a))) -> (res/Result a str)
+    (let ((ly (animctx-ly ctx)) (keep (fxshr (animctx-opts ctx) 2)))
+      (if (or (null spans) (and (fx> keep 0) (fx>= idx keep)))
+        (res/Ok acc)
+        (let ((rs1 (funcall (animctx-wave ctx) ctx spans (if (null rs) nil (cdr rs)) (i64-vec-ref ast 0) (i64-vec-ref ast 1))))
+          (match (car rs1)
+            ((res/Err e) (webp-err e))
+            ((res/Ok fr)
+             (let* ((cw (rifflayout-cw ly)) (ch (rifflayout-ch ly)) (cbytes (fxshl (fx* cw ch) 2))
+                    (rgba (car fr)) (mt (cdr fr)) (rest (cdr spans)) (idx1 (fx+ idx 1))
+                    (cfl (anim-flags mt ast (fx= idx 0) (fxor (fxshl cw 16) ch))) (key (fxshr cfl 2))
+                    (disp? (fx= (fxand (i64-vec-ref mt 3) 1) 1))
+                    ;; No later frame reads this canvas after the last frame or before a full overwrite.
+                    (dead? (or (null rest) (and (fx> keep 0) (fx>= idx1 keep))
+                               (full-overwrite? (animctx-s ctx) (car (car rest)) cw ch))))
+               (if (fx= (fxand cfl 3) 3)
+                 (match (anim-fold-step ly rgba mt acc fold)
+                   ((res/Err e) (webp-err e))
+                   ((res/Ok acc1)
+                    (anim-loop ctx rest idx1 rs1 (update-ast! ast mt key)
+                               (if (or disp? dead?)
+                                 canvas
+                                 (let (((c0 !u8-vec) (if (fx= (u8-vec-len canvas) 0) (u8-vec-make cbytes 0) canvas)))
+                                   (u8-vec-copy c0 0 rgba 0 cbytes)))
+                               acc1 fold)))
+                 (let (((c2 !u8-vec) (anim-comp-canvas! canvas rgba (animctx-inv-a ctx) cw ch mt ast cfl)))
+                   (if (or dead? (and disp? (not (fx= (fxand cfl 5) 0))))
+                     (match (anim-fold-step ly c2 mt acc fold)
+                       ((res/Err e) (webp-err e))
+                       ((res/Ok acc1)
+                        (anim-loop ctx rest idx1 rs1 (update-ast! ast mt key) (u8-vec-make 0 0) acc1 fold)))
+                     (match (anim-fold-step ly (u8-vec-copy (u8-vec-make cbytes 0) 0 c2 0 cbytes) mt acc fold)
+                       ((res/Err e) (webp-err e))
+                       ((res/Ok acc1) (anim-loop ctx rest idx1 rs1 (update-ast! ast mt key) c2 acc1 fold)))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Public entry points (Section 6.1)
@@ -893,66 +834,56 @@
   (def- cons-frame ((acc (list WebpFrame)) (fr WebpFrame)) -> (list WebpFrame)
     (cons fr acc))
 
-  ;; Packs animation flags (fancy, r5-ok, keep) into one fixnum.
-  (def- anim-opts ((fancy bool) (keep i64)) -> i64
-    (fxor (if fancy 1 0) (fxor (if (p/vp8l-r5-hw-ok?) 2 0) (fxshl keep 2))))
+  ;; Sequential `wave`: decodes exactly the next frame.
+  (def- anim-seq-wave ((ctx AnimCtx) (spans (list (pair i64 i64))) (_rs (list (res/Result (pair u8-vec i64-vec) str)))
+                       (rem-w i64) (rem-b i64)) -> (list (res/Result (pair u8-vec i64-vec) str))
+    (list (anim-decode-one ctx (car spans) rem-w rem-b)))
 
-  ;; Shared precheck + anim-loop launcher used by webp-decode-with-layout, webp-decode-anim-fold, and webp-decode-anim.
-  (def- (launch-anim-fold a) ((s str) (ly RiffLayout) (alim WebpAnimLimits) (fancy bool) (keep i64)
-                              (rem-w i64) (init a) (fold (fn (a WebpFrame) a))) -> (res/Result (pair a i64) str)
-    (let* ((cw (rifflayout-cw ly)) (ch (rifflayout-ch ly)) (spans (rifflayout-anmf-spans ly))
-           (perr (precheck-anim-spans s cw ch spans alim keep (rifflayout-rem-blocks ly) 0 0 0 (rifflayout-hdr-work ly))))
+  ;; Shared budget check, precheck and anim-loop launcher behind every animated entry point.
+  (def- (launch-anim-fold a) ((s str) (ly RiffLayout) (alim WebpAnimLimits) (fancy bool) (keep i64) (th i64) (wave-px i64)
+                              (wave (fn (AnimCtx (list (pair i64 i64)) (list (res/Result (pair u8-vec i64-vec) str)) i64 i64)
+                                        (list (res/Result (pair u8-vec i64-vec) str))))
+                              (init a) (fold (fn (a WebpFrame) a))) -> (res/Result a str)
+    (let* ((spans (rifflayout-anmf-spans ly)) (hw (rifflayout-hdr-work ly)) (rb (rifflayout-rem-blocks ly))
+           (rw (fx- (webpanimlimits-max-work alim) hw))
+           (perr (if (fx< rw 0) "webp: animation work limit exceeded"
+                   (precheck-anim-spans s (rifflayout-cw ly) (rifflayout-ch ly) spans alim keep rb 0 0 0 hw))))
       (if (fx> (len perr) 0)
-        (res/Err perr)
-        (let* ((ctx (make-animctx s ly alim (anim-opts fancy keep) (vd/vp8-make-tables)
-                                  (fill-inv-alpha! 1 (i32-vec-make 256 0))))
-               ((ast0 !i64-vec) (set-pair! (i64-vec-make 10 0) 2 rem-w (rifflayout-rem-blocks ly))))
-          (anim-loop ctx spans 0 ast0 (u8-vec-make 0 0) init fold)))))
+        (webp-err perr)
+        (anim-loop (make-animctx s ly alim (fxor (if fancy 1 0) (fxor (if (p/vp8l-r5-hw-ok?) 2 0) (fxshl keep 2)))
+                                 (vd/vp8-make-tables) (fill-inv-alpha! 1 (i32-vec-make 256 0)) th wave-px wave)
+                   spans 0 nil (set-pair! (i64-vec-make 6 0) 0 rw rb) (u8-vec-make 0 0) init fold))))
 
   ;; Decodes a single-frame or animated WebP (frame 0 on animated) from an opaque bound ParsedWebpLayout.
   (def webp-decode-with-layout ((pl ParsedWebpLayout) (fancy bool)) -> (res/Result img/Image str)
-    (let* ((s (parsedwebplayout-data pl))
-           (lim (parsedwebplayout-limits pl))
-           (ly (parsedwebplayout-layout pl))
-           (cw (rifflayout-cw ly))
-           (ch (rifflayout-ch ly)))
+    (let* ((s (parsedwebplayout-data pl)) (lim (parsedwebplayout-limits pl)) (ly (parsedwebplayout-layout pl))
+           (cw (rifflayout-cw ly)) (ch (rifflayout-ch ly)) (px (fx* cw ch))
+           (vp8x? (eq (rifflayout-fmt ly) 'vp8x)) (ew (if vp8x? cw 0)) (eh (if vp8x? ch 0))
+           (s0 (rifflayout-img-start ly)) (e0 (rifflayout-img-end ly)) (as0 (rifflayout-alph-start ly))
+           (vp8? (eq (rifflayout-img-kind ly) 'vp8)) ((none (list WebpFrame)) nil))
       (cond
-        ((fx< (c/raster-bytes cw ch lim) 0)
-         (webp-err "webp: canvas exceeds limits"))
+        ((fx< (c/raster-bytes cw ch lim) 0) (webp-err "webp: canvas exceeds limits"))
         ((rifflayout-has-anim ly)
-         (let ((alim (webp-anim-limits lim 1 (fx* cw ch) (fx* cw ch) (fxshl (fx* cw ch) 2) 4294967296))
-               ((empty (list WebpFrame)) nil))
-           (match (launch-anim-fold s ly alim fancy 1 (fx- 4294967296 (rifflayout-hdr-work ly)) empty cons-frame)
-             ((res/Err e) (webp-err e))
-             ((res/Ok p)
-              (if (null (car p))
-                (webp-err "webp: animation has no ANMF frames")
-                (res/Ok (webpframe-image (car (car p)))))))))
-        ((eq (rifflayout-img-kind ly) 'vp8)
-         (let ((r5-ok (if (and (fx> (rifflayout-alph-start ly) 0) (p/vp8l-r5-hw-ok?)) 1 0)))
-           (match (decode-vp8-rgba s (rifflayout-img-start ly) (rifflayout-img-end ly)
-                                   (rifflayout-alph-start ly) (rifflayout-alph-end ly)
-                                   (if (eq (rifflayout-fmt ly) 'vp8x) cw 0)
-                                   (if (eq (rifflayout-fmt ly) 'vp8x) ch 0)
-                                   lim fancy 8388608 68719476736 r5-ok (vd/vp8-make-tables))
-             ((res/Err e) (webp-err e))
-             ((res/Ok r) (img/image-make cw ch 4 8 (car (car r)))))))
-        (t
-         (match (decode-vp8l-rgba s (rifflayout-img-start ly) (rifflayout-img-end ly)
-                                  (if (eq (rifflayout-fmt ly) 'vp8x) cw 0)
-                                  (if (eq (rifflayout-fmt ly) 'vp8x) ch 0)
-                                  (eq (rifflayout-fmt ly) 'vp8x) (rifflayout-has-alpha ly)
-                                  lim 8388608 68719476736 (if (p/vp8l-r5-hw-ok?) 1 0) 1)
+         (match (launch-anim-fold s ly (webp-anim-limits lim 1 px px (fxshl px 2) 4294967296) fancy 1 0 0 anim-seq-wave
+                                  none cons-frame)
            ((res/Err e) (webp-err e))
-           ((res/Ok r) (img/image-make cw ch 4 8 (car (car r)))))))))
+           ((res/Ok frs)
+            (if (null frs) (webp-err "webp: animation has no ANMF frames") (res/Ok (webpframe-image (car frs)))))))
+        (t
+         (let ((r5-ok (if (and (or (not vp8?) (fx> as0 0)) (p/vp8l-r5-hw-ok?)) 1 0)))
+           (match (if vp8?
+                    (decode-vp8-rgba s s0 e0 as0 (rifflayout-alph-end ly) ew eh lim fancy 8388608 68719476736 r5-ok
+                                     (vd/vp8-make-tables))
+                    (decode-vp8l-rgba s s0 e0 ew eh (and vp8x? (not (rifflayout-has-alpha ly))) lim 8388608 68719476736
+                                      r5-ok 1))
+             ((res/Err e) (webp-err e))
+             ((res/Ok r) (img/image-make cw ch 4 8 (car (car r))))))))))
 
   ;; Decodes a single-frame or animated WebP (frame 0 on animated) with full WebpDecodeOpts.
   (def webp-decode-ex ((s str) (opts WebpDecodeOpts)) -> (res/Result img/Image str)
-    (let ((lim (webpdecodeopts-limits opts)))
-      (match (parse-riff s lim -1)
-        ((res/Err e) (webp-err e))
-        ((res/Ok ly) (webp-decode-with-layout (make-parsedwebplayout s lim -1 ly)
-                                              (webpdecodeopts-fancy-upsample opts))))))
+    (match (parse-layout s (webpdecodeopts-limits opts) -1)
+      ((res/Err e) (webp-err e))
+      ((res/Ok pl) (webp-decode-with-layout pl (webpdecodeopts-fancy-upsample opts)))))
 
   ;; Decodes static or animated WebP (frame 0) with caller CodecLimits and fancy upsampling.
   (def webp-decode-opts ((s str) (lim c/CodecLimits)) -> (res/Result img/Image str)
@@ -964,642 +895,212 @@
 
   ;; Direct Stage 1 YUV420 entry point for simple VP8 or single-frame VP8X + VP8 without RGB upsampling.
   (def webp-decode-yuv ((s str) (lim c/CodecLimits)) -> (res/Result vd/Vp8Yuv str)
-    (match (parse-riff s lim -1)
+    (match (riff-layout s lim -1)
       ((res/Err e) (webp-err e))
       ((res/Ok ly)
        (if (or (rifflayout-has-anim ly) (not (eq (rifflayout-img-kind ly) 'vp8)))
          (webp-err "webp: not a single-frame VP8 lossy image")
-         (let ((cw (rifflayout-cw ly)) (ch (rifflayout-ch ly))
-               (ew (if (eq (rifflayout-fmt ly) 'vp8x) (rifflayout-cw ly) 0))
-               (eh (if (eq (rifflayout-fmt ly) 'vp8x) (rifflayout-ch ly) 0)))
-           (match (check-vp8-header s (rifflayout-img-start ly) (rifflayout-img-end ly) ew eh lim)
+         (let ((s0 (rifflayout-img-start ly)) (e0 (rifflayout-img-end ly)) (vp8x? (eq (rifflayout-fmt ly) 'vp8x)))
+           ;; The header check also pins VP8X canvas dimensions, which the decoder reads from the same bytes.
+           (match (check-vp8-header s s0 e0 (if vp8x? (rifflayout-cw ly) 0) (if vp8x? (rifflayout-ch ly) 0) lim)
              ((res/Err e) (webp-err e))
-             ((res/Ok _wh)
-              (let ((mw (let ((m (c/codeclimits-max-width lim))) (if (fx< m 16383) m 16383)))
-                    (mh (let ((m (c/codeclimits-max-height lim))) (if (fx< m 16383) m 16383))))
-                (match (vd/vp8-decode-yuv-limits s (rifflayout-img-start ly) (rifflayout-img-end ly)
-                                                 mw mh (c/codeclimits-max-pixels lim) (c/codeclimits-max-bytes lim))
-                  ((res/Err e) (webp-err e))
-                  ((res/Ok yuv)
-                   (if (and (eq (rifflayout-fmt ly) 'vp8x)
-                            (or (not (fx= (vd/vp8yuv-width yuv) cw)) (not (fx= (vd/vp8yuv-height yuv) ch))))
-                     (webp-err "webp: VP8X canvas dimension mismatch")
-                     (res/Ok yuv))))))))))))
+             ((res/Ok _wh) (decode-vp8-yuv s s0 e0 lim))))))))
+
+  ;; Folds every composited frame of s through `wave` on th threads, returning (acc . loop-count).
+  (def- (anim-fold-with a) ((s str) (alim WebpAnimLimits) (th i64)
+                            (wave (fn (AnimCtx (list (pair i64 i64)) (list (res/Result (pair u8-vec i64-vec) str)) i64 i64)
+                                      (list (res/Result (pair u8-vec i64-vec) str))))
+                            (init a) (fold (fn (a WebpFrame) a))) -> (res/Result (pair a i64) str)
+    (match (riff-layout s (webpanimlimits-codec alim) (webpanimlimits-max-frames alim))
+      ((res/Err e) (webp-err e))
+      ((res/Ok ly)
+       (if (not (rifflayout-has-anim ly))
+         (webp-err "webp: not an animated WebP")
+         (match (launch-anim-fold s ly alim t 0 th 1048576 wave init fold)
+           ((res/Err e) (webp-err e))
+           ((res/Ok acc) (res/Ok (cons acc (rifflayout-loop-count ly)))))))))
+
+  ;; Retains every composited frame of s decoded through `wave` on th threads while the frames fit max-retained-bytes.
+  (def- anim-list-with ((s str) (alim WebpAnimLimits) (th i64)
+                        (wave (fn (AnimCtx (list (pair i64 i64)) (list (res/Result (pair u8-vec i64-vec) str)) i64 i64)
+                                  (list (res/Result (pair u8-vec i64-vec) str))))) -> (res/Result WebpAnimation str)
+    (match (riff-layout s (webpanimlimits-codec alim) (webpanimlimits-max-frames alim))
+      ((res/Err e) (webp-err e))
+      ((res/Ok ly)
+       (let ((cw (rifflayout-cw ly)) (ch (rifflayout-ch ly)) ((none (list WebpFrame)) nil))
+         (cond
+           ((not (rifflayout-has-anim ly)) (webp-err "webp: not an animated WebP"))
+           ((fx> (len (rifflayout-anmf-spans ly)) (fx/ (webpanimlimits-max-retained-bytes alim) (fxshl (fx* cw ch) 2)))
+            (webp-err "webp: animation retained byte limit exceeded"))
+           (t
+            (match (launch-anim-fold s ly alim t 0 th 4194304 wave none cons-frame)
+              ((res/Err e) (webp-err e))
+              ((res/Ok frs)
+               (res/Ok (make-webpanimation (reverse frs) (rifflayout-loop-count ly) (rifflayout-bg-color ly) cw ch))))))))))
 
   ;; Streams composited frames through fold without retaining prior frames, returning (acc . loop-count).
   (def (webp-decode-anim-fold a) ((s str) (alim WebpAnimLimits) (init a) (fold (fn (a WebpFrame) a)))
                                  -> (res/Result (pair a i64) str)
-    (match (parse-riff s (webpanimlimits-codec alim) (webpanimlimits-max-frames alim))
-      ((res/Err e) (webp-err e))
-      ((res/Ok ly)
-       (cond
-         ((not (rifflayout-has-anim ly)) (webp-err "webp: not an animated WebP"))
-         ((fx> (rifflayout-hdr-work ly) (webpanimlimits-max-work alim))
-          (webp-err "webp: animation work limit exceeded"))
-         (t (launch-anim-fold s ly alim t 0 (fx- (webpanimlimits-max-work alim) (rifflayout-hdr-work ly)) init fold))))))
+    (anim-fold-with s alim 0 anim-seq-wave init fold))
 
   ;; Decodes an entire animation while cumulative retained bytes fit max-retained-bytes.
   (def webp-decode-anim ((s str) (alim WebpAnimLimits)) -> (res/Result WebpAnimation str)
-    (match (parse-riff s (webpanimlimits-codec alim) (webpanimlimits-max-frames alim))
-      ((res/Err e) (webp-err e))
-      ((res/Ok ly)
-       (let* ((cw (rifflayout-cw ly))
-              (ch (rifflayout-ch ly))
-              (cbytes (fxshl (fx* cw ch) 2))
-              (max-ret-frames (if (fx<= cbytes 0) 0 (fx/ (webpanimlimits-max-retained-bytes alim) cbytes)))
-              (n-anmf (len (rifflayout-anmf-spans ly))))
-         (cond
-           ((not (rifflayout-has-anim ly)) (webp-err "webp: not an animated WebP"))
-           ((fx> n-anmf (webpanimlimits-max-frames alim)) (webp-err "webp: animation frame limit exceeded"))
-           ((fx> n-anmf max-ret-frames) (webp-err "webp: animation retained byte limit exceeded"))
-           ((fx> (rifflayout-hdr-work ly) (webpanimlimits-max-work alim))
-            (webp-err "webp: animation work limit exceeded"))
-           (t
-            (let (((empty (list WebpFrame)) nil))
-              (match (launch-anim-fold s ly alim t 0 (fx- (webpanimlimits-max-work alim) (rifflayout-hdr-work ly))
-                                       empty cons-frame)
-                ((res/Err e) (webp-err e))
-                ((res/Ok p)
-                 (res/Ok (make-webpanimation (reverse (car p)) (cdr p) (rifflayout-bg-color ly) cw ch)))))))))))
+    (anim-list-with s alim 0 anim-seq-wave))
 
   ;; ---------------------------------------------------------------------------
   ;; Parallel WebP animation decode and wave-bounded batch decode (-par APIs)
   ;; ---------------------------------------------------------------------------
 
+  ;; Worker count for a wave of n items of at most mx decoded pixels: at most th, and under ~120 MiB of estimated peak.
+  (def- wave-workers ((n i64) (th i64) (mx i64)) -> i64
+    (let* ((q (fx/ 125829120 (fx+ 2097152 (fx* mx 24)))) (k (if (fx< n th) n th)))
+      (cond ((fx< k q) k) ((fx< q 1) 1) (t q))))
+
+  ;; Cuts the i wave items xs (newest first, with their weights ws) from the back into left ascending slices balanced by
+  ;; weight, so each worker transfers only its own items. cur (weight sum) is cut once it holds its share of the
+  ;; remaining weight rem or when only one item is left for each further slice.
+  (def- (par-jobs a) ((xs (list a)) (ws (list i64)) (i i64) (cur (list a)) (sum i64) (rem i64) (left i64) (acc (list (list a))))
+                      -> (list (list a))
+    (if (null xs)
+      (cons cur acc)
+      (let* ((j (fx- i 1)) (cur1 (cons (car xs) cur)) (s1 (fx+ sum (car ws))))
+        (if (and (fx> left 1) (or (fx>= (fx* s1 left) rem) (fx< j left)))
+          (par-jobs (cdr xs) (cdr ws) j nil 0 (fx- rem s1) (fx- left 1) (cons cur1 acc))
+          (par-jobs (cdr xs) (cdr ws) j cur1 s1 rem left acc)))))
+
+  ;; Worker loop applying f to its slice inside per-item arenas, returning results newest first up to the first error.
+  (def- (par-work a b) ((f (fn (a) (res/Result b str))) (xs (list a)) (acc (list (res/Result b str)))) -> (list (res/Result b str))
+    (if (null xs)
+      acc
+      (let ((r (with-arena (funcall f (car xs)))))
+        (par-work f (match r ((res/Err _) nil) ((res/Ok _) (cdr xs))) (cons r acc)))))
+
+  ;; Moves the newest-first worker lists xs and parts[0..i) onto acc in ascending order.
+  (def- (par-flatten a) ((parts (vec (list a))) (i i64) (xs (list a)) (acc (list a))) -> (list a)
+    (cond
+      ((not (null xs)) (par-flatten parts i (cdr xs) (cons (car xs) acc)))
+      ((fx<= i 0) acc)
+      (t (par-flatten parts (fx- i 1) (vec-ref parts (fx- i 1)) acc))))
+
+  ;; Applies f to the n wave items xs (newest first, weights ws, total weight px) on k >= 2 workers, returning results in
+  ;; order up to and including the first error of each slice. Empty jobs pad k = 2..3 to 4 because pmap-vec forks only
+  ;; from 4 items.
+  (def- (par-run a b) ((f (fn (a) (res/Result b str))) (xs (list a)) (ws (list i64)) (n i64) (px i64) (k i64))
+                       -> (list (res/Result b str))
+    (let* ((pad (cond ((fx= k 2) (list nil nil)) ((fx= k 3) (list nil)) (t nil)))
+           (parts (pmap-vec (lambda ((ys (list a))) -> (list (res/Result b str)) (par-work f ys nil))
+                            (apply vec (par-jobs xs ws n nil 0 px k pad)))))
+      (par-flatten parts (vec-len parts) nil nil)))
+
+  ;; Collects the next wave of ANMF spans (at most max-c and wave-px decoded pixels, always one frame) with pixel weights ws and
+  ;; decodes it in parallel, or decodes only the next frame when a single worker fits.
+  (def- anim-plan-wave ((ctx AnimCtx) (spans (list (pair i64 i64))) (rem-w i64) (rem-b i64) (xs (list (pair i64 i64)))
+                        (acc (list (pair i64 i64))) (ws (list i64)) (max-c i64) (cnt i64) (px i64) (mx i64))
+                        -> (list (res/Result (pair u8-vec i64-vec) str))
+    (let ((p (if (or (null xs) (fx>= cnt max-c)) -1
+               (bind (_x _y fw fh) (anmf-rect (animctx-s ctx) (car (car xs))) (fx* fw fh)))))
+      (if (and (fx>= p 0) (or (fx= cnt 0) (fx<= (fx+ px p) (animctx-wave-px ctx))))
+        (anim-plan-wave ctx spans rem-w rem-b (cdr xs) (cons (car xs) acc) (cons p ws) max-c (fx+ cnt 1) (fx+ px p)
+                        (if (fx> p mx) p mx))
+        (let ((k (wave-workers cnt (animctx-th ctx) mx)))
+          (if (fx<= k 1)
+            (anim-seq-wave ctx spans nil rem-w rem-b)
+            (par-run (lambda ((sp (pair i64 i64))) -> (res/Result (pair u8-vec i64-vec) str)
+                       (anim-decode-one ctx sp rem-w rem-b))
+                     acc ws cnt px k))))))
+
+  ;; Parallel `wave`: decodes a new wave when none is pending. Later frames of a wave were decoded under its starting
+  ;; budgets, so a failed or now over-budget one is decoded again under the exact budgets for the sequential error.
+  (def- anim-par-wave ((ctx AnimCtx) (spans (list (pair i64 i64))) (rs (list (res/Result (pair u8-vec i64-vec) str)))
+                       (rem-w i64) (rem-b i64)) -> (list (res/Result (pair u8-vec i64-vec) str))
+    (cond
+      ((null rs)
+       (let* ((th (animctx-th ctx)) (m (fxshl th 2)))
+         (anim-plan-wave ctx spans rem-w rem-b spans nil nil (if (fx<= th 1) 1 (if (fx> m 32) m 32)) 0 0 1)))
+      ((match (car rs)
+         ((res/Err _) nil)
+         ((res/Ok fr) (and (fx<= (i64-vec-ref (cdr fr) 4) rem-w) (fx<= (i64-vec-ref (cdr fr) 5) rem-b))))
+       rs)
+      (t
+       (match (anim-decode-one ctx (car spans) rem-w rem-b)
+         ((res/Err e) (list (res/Err e)))
+         ((res/Ok _) (match (car rs)
+                       ((res/Err _) rs)
+                       ((res/Ok _) (list (res/Err "webp: animation work limit exceeded")))))))))
+
   ;; Clamps parallel worker count to [1, 256].
   (def- clamp-th ((n i64)) -> i64
     (cond ((fx< n 1) 1) ((fx> n 256) 256) (t n)))
 
-  ;; Pads 2..3 index ranges to length 4 with empty (0 . 0) sentinels so pmap-vec forks on T=2..3.
-  (def- par-pad-ranges ((rs (vec (pair i64 i64)))) -> (vec (pair i64 i64))
-    (let ((n (vec-len rs)))
-      (cond
-        ((fx= n 2) (vec (vec-ref rs 0) (vec-ref rs 1) (cons 0 0) (cons 0 0)))
-        ((fx= n 3) (vec (vec-ref rs 0) (vec-ref rs 1) (vec-ref rs 2) (cons 0 0)))
-        (t rs))))
-
-  ;; Pixel count of ANMF frame i in spvec.
-  (def- anmf-px-at ((s str) (spvec (vec (pair i64 i64))) (i i64)) -> i64
-    (let ((d0 (car (vec-ref spvec i))))
-      (fx* (fx+ 1 (u24le s (fx+ d0 6))) (fx+ 1 (u24le s (fx+ d0 9))))))
-
-  ;; Sums pixel weights of ANMF frames spvec[i .. hi) for balanced range partitioning.
-  (def- anim-sum-px ((s str) (spvec (vec (pair i64 i64))) (i i64) (hi i64) (acc i64)) -> i64
-    (if (fx>= i hi) acc (anim-sum-px s spvec (fx+ i 1) hi (fx+ acc (anmf-px-at s spvec i)))))
-
-  ;; Advances i until cumulative ANMF pixel weight reaches target or max-hi (advances by at least 1).
-  (def- anim-adv-px ((s str) (spvec (vec (pair i64 i64))) (i i64) (max-hi i64) (acc i64) (target i64)) -> i64
-    (if (fx>= i max-hi) max-hi
-      (let ((a1 (fx+ acc (anmf-px-at s spvec i))))
-        (if (fx>= a1 target) (fx+ i 1) (anim-adv-px s spvec (fx+ i 1) max-hi a1 target)))))
-
-  ;; Splits [lo .. hi) into at most k contiguous pixel-balanced ANMF ranges (returned newest first).
-  (def- anim-split-px ((s str) (spvec (vec (pair i64 i64))) (lo i64) (hi i64) (k i64) (ci i64)
-                       (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (if (or (fx>= ci k) (fx>= lo hi))
-      acc
-      (let* ((left (fx- k ci))
-             (rem (anim-sum-px s spvec lo hi 0))
-             (target (fx/ (fx+ rem (fx- left 1)) left))
-             (nhi (if (fx<= left 1) hi (anim-adv-px s spvec lo (fx- hi (fx- left 1)) 0 target))))
-        (anim-split-px s spvec nhi hi k (fx+ ci 1) (cons (cons lo nhi) acc)))))
-
-  ;; Packs 8 per-frame parallel decode metadata scalars into an immutable i64-vec (zero new structs).
-  (def- pack-par-anim-meta ((fxy i64) (fwh i64) (dur i64) (db i64) (fwork i64) (dec-w i64) (chks i64) (fl i64))
-      -> i64-vec
-    (let* (((v0 !i64-vec) (set-pair! (set-pair! (i64-vec-make 8 0) 0 fxy fwh) 2 dur db))
-           ((v1 !i64-vec) (set-pair! v0 4 fwork dec-w)))
-      (set-pair! v1 6 chks fl)))
-
-  ;; Decodes one ANMF frame independently inside a worker arena, returning (rgba . meta8) or error.
-  (def- anim-par-decode-one ((ctx AnimCtx) (sp (pair i64 i64)) (rem-w i64) (rem-b i64))
-      -> (res/Result (pair u8-vec i64-vec) str)
-    (let* ((s (animctx-s ctx)) (ly (animctx-ly ctx)) (alim (animctx-alim ctx))
-           (opts (animctx-opts ctx))
-           (fancy (not (fx= (fxand opts 1) 0))) (r5-ok (fxand (fxshr opts 1) 1))
-           (d0 (car sp)) (d1 (cdr sp))
-           (fx (fxshl (u24le s d0) 1)) (fy (fxshl (u24le s (fx+ d0 3)) 1))
-           (fw (fx+ 1 (u24le s (fx+ d0 6)))) (fh (fx+ 1 (u24le s (fx+ d0 9))))
-           (dur (u24le s (fx+ d0 12))) (fl (byte s (fx+ d0 15)))
-           (rsv (fxand fl 252)) (blend (fxand (fxshr fl 1) 1)) (dispose (fxand fl 1))
-           (cw (rifflayout-cw ly)) (ch (rifflayout-ch ly)) (lim (webpanimlimits-codec alim)))
-      (cond
-        ((not (fx= rsv 0)) (res/Err "webp: non-zero ANMF reserved bits"))
-        ((not (mg/anmf-rect-in-canvas? fx fy fw fh cw ch)) (res/Err "webp: ANMF rect out of canvas bounds"))
-        (t
-         (match (walk-anmf-inner s (fx+ d0 16) d1 rem-b 0 (i64-vec-make 4 0) 0)
-           ((res/Err e) (res/Err e))
-           ((res/Ok inn)
-            (let ((fwork (frame-base-work inn s fw fh cw ch)))
-              (if (fx> fwork rem-w)
-                (res/Err "webp: animation work limit exceeded")
-                (let* ((rw1 (fx- rem-w fwork))
-                       (is-full (and (fx= fx 0) (fx= fy 0) (fx= fw cw) (fx= fh ch)))
-                       (is-vp8 (eq (anmfinner-img-kind inn) 'vp8))
-                       (dres (if is-vp8
-                               (decode-vp8-rgba s (anmfinner-img-start inn) (anmfinner-img-end inn)
-                                                (anmfinner-alph-start inn) (anmfinner-alph-end inn)
-                                                fw fh lim fancy 8388608 rw1 r5-ok (animctx-t0 ctx))
-                               (decode-vp8l-rgba s (anmfinner-img-start inn) (anmfinner-img-end inn)
-                                                 fw fh nil nil lim 8388608 rw1 r5-ok (if is-full 1 0)))))
-                  (match dres
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok okr)
-                     (let* ((rgba (car (car okr))) (f-has-alpha (cdr (car okr))) (rw2 (cdr (cdr okr)))
-                            (dec-w (fx- rw1 rw2))
-                            (chks (fx- rem-b (anmfinner-rem-blocks inn)))
-                            (mfl (fxor (if f-has-alpha 1 0) (fxor (if is-vp8 2 0) (if is-full 4 0)))))
-                       (res/Ok (cons rgba (pack-par-anim-meta (fxor (fxshl fx 16) fy) (fxor (fxshl fw 16) fh)
-                                                              dur (fxor dispose (fxshl blend 1))
-                                                              fwork dec-w chks mfl)))))))))))))))
-
-  ;; Worker loop decoding ANMF frames spvec[i .. hi) in order inside an arena (stops at first error in slice).
-  (def- anim-par-worker-loop ((ctx AnimCtx) (spvec (vec (pair i64 i64))) (i i64) (hi i64)
-                              (rem-w i64) (rem-b i64) (acc (list (res/Result (pair u8-vec i64-vec) str))))
-      -> (list (res/Result (pair u8-vec i64-vec) str))
-    (if (fx>= i hi)
-      (reverse acc)
-      (let ((r (with-arena (anim-par-decode-one ctx (vec-ref spvec i) rem-w rem-b))))
-        (match r
-          ((res/Err _) (reverse (cons r acc)))
-          ((res/Ok _) (anim-par-worker-loop ctx spvec (fx+ i 1) hi rem-w rem-b (cons r acc)))))))
-
-  ;; Flattens wave worker result lists into a single list in ascending frame index order.
-  (def- anim-par-flatten ((parts (vec (list (res/Result (pair u8-vec i64-vec) str)))) (i i64)
-                          (acc (list (res/Result (pair u8-vec i64-vec) str))))
-      -> (list (res/Result (pair u8-vec i64-vec) str))
-    (if (fx< i 0)
-      acc
-      (let ((xs (vec-ref parts i)))
-        (anim-par-flatten parts (fx- i 1) (if (null xs) acc (append xs acc))))))
-
-  ;; Plans wave (hi . max-px) covering <= wave-px decoded pixels and <= max-cnt frames.
-  (def- anim-par-wave-end ((s str) (spvec (vec (pair i64 i64))) (i i64) (n i64)
-                           (acc-px i64) (cnt i64) (max-cnt i64) (wave-px i64) (max-px i64)) -> (pair i64 i64)
-    (if (or (fx>= i n) (fx>= cnt max-cnt))
-      (cons i max-px)
-      (let* ((d0 (car (vec-ref spvec i)))
-             (px (fx* (fx+ 1 (u24le s (fx+ d0 6))) (fx+ 1 (u24le s (fx+ d0 9)))))
-             (mp1 (if (fx> px max-px) px max-px)))
-        (if (and (fx> cnt 0) (fx> (fx+ acc-px px) wave-px))
-          (cons i max-px)
-          (anim-par-wave-end s spvec (fx+ i 1) n (fx+ acc-px px) (fx+ cnt 1) max-cnt wave-px mp1)))))
-
-  ;; Sequential wave decode without with-arena (avoids promoting large 4 MiB frames to old-gen when k <= 1).
-  (def- anim-par-seq-wave ((ctx AnimCtx) (spvec (vec (pair i64 i64))) (i i64) (hi i64)
-                           (rem-w i64) (rem-b i64) (acc (list (res/Result (pair u8-vec i64-vec) str))))
-      -> (list (res/Result (pair u8-vec i64-vec) str))
-    (if (fx>= i hi)
-      (reverse acc)
-      (let ((r (anim-par-decode-one ctx (vec-ref spvec i) rem-w rem-b)))
-        (match r
-          ((res/Err _) (reverse (cons r acc)))
-          ((res/Ok _) (anim-par-seq-wave ctx spvec (fx+ i 1) hi rem-w rem-b (cons r acc)))))))
-
-  ;; True iff frame idx + 1 exists and overwrites the entire canvas (blend == 1, full cw x ch).
-  (def- next-full-overwrite-vec? ((s str) (spvec (vec (pair i64 i64))) (nxt-idx i64) (n i64) (cw i64) (ch i64)) -> bool
-    (if (fx>= nxt-idx n)
-      nil
-      (let* ((d0 (car (vec-ref spvec nxt-idx)))
-             (fx (fxshl (u24le s d0) 1)) (fy (fxshl (u24le s (fx+ d0 3)) 1))
-             (fw (fx+ 1 (u24le s (fx+ d0 6)))) (fh (fx+ 1 (u24le s (fx+ d0 9))))
-             (blend (fxand (fxshr (byte s (fx+ d0 15)) 1) 1)))
-        (and (fx= fx 0) (fx= fy 0) (fx= fw cw) (fx= fh ch) (fx= blend 1)))))
-
-  ;; Decodes one wave [pos .. hi) of ANMF frames in parallel (pixel-balanced, T=2/3 padded, wave-px & peak-mem capped).
-  (def- anim-par-decode-wave ((ctx AnimCtx) (spvec (vec (pair i64 i64))) (n i64) (pos i64)
-                              (rem-w i64) (rem-b i64) (wave-px i64))
-      -> (list (res/Result (pair u8-vec i64-vec) str))
-    (let* ((s (animctx-s ctx)) (th (fxshr (animctx-opts ctx) 2))
-           (max-c (let ((m (fx* th 4))) (if (fx> m 32) m 32)))
-           (plan (anim-par-wave-end s spvec pos n 0 0 max-c wave-px 1))
-           (hi (car plan))
-           (max-px (cdr plan))
-           (wlen (fx- hi pos))
-           (item-mem (fx+ 2097152 (fx* max-px 24)))
-           (k-mem (let ((q (fx/ 125829120 item-mem))) (if (fx< q 1) 1 q)))
-           (k0 (if (fx< wlen th) wlen th))
-           (k (if (fx< k0 k-mem) k0 k-mem)))
-      (if (fx<= k 1)
-        (anim-par-seq-wave ctx spvec pos hi rem-w rem-b nil)
-        (let* ((jobs (par-pad-ranges (apply vec (reverse (anim-split-px s spvec pos hi k 0 nil)))))
-               (parts (pmap-vec (lambda ((rg (pair i64 i64)))
-                                    -> (list (res/Result (pair u8-vec i64-vec) str))
-                                  (if (fx>= (car rg) (cdr rg)) nil
-                                    (anim-par-worker-loop ctx spvec (car rg) (cdr rg) rem-w rem-b nil)))
-                                jobs)))
-          (anim-par-flatten parts (fx- (vec-len parts) 1) nil)))))
-
-  ;; Re-validates decoded frame result r against exact running ast budgets and computes composite flags into a 9-slot i64-vec.
-  (def- anim-par-check-one ((ctx AnimCtx) (spvec (vec (pair i64 i64))) (n i64) (idx i64)
-                            (r (res/Result (pair u8-vec i64-vec) str)) (ast &i64-vec))
-      -> (res/Result (pair u8-vec i64-vec) str)
-    (let* ((ly (animctx-ly ctx)) (alim (animctx-alim ctx)) (s (animctx-s ctx))
-           (cw (rifflayout-cw ly)) (ch (rifflayout-ch ly))
-           (cur-rw (i64-vec-ref ast 2)) (cur-rb (i64-vec-ref ast 3))
-           (last-frame (fx>= (fx+ idx 1) n))
-           (next-ow (if last-frame nil (next-full-overwrite-vec? s spvec (fx+ idx 1) n cw ch))))
-      (match r
-        ((res/Err e)
-         (let ((nxt-sp (if last-frame nil (list (vec-ref spvec (fx+ idx 1))))))
-           (match (anim-decode-frame ctx (vec-ref spvec idx) nxt-sp idx ast)
-             ((res/Err e2) (res/Err e2))
-             ((res/Ok _) (res/Err e)))))
-        ((res/Ok fr)
-         (let* ((rgba (car fr)) (mt (cdr fr))
-                (fxy (i64-vec-ref mt 0)) (fwh (i64-vec-ref mt 1))
-                (dur (i64-vec-ref mt 2)) (db (i64-vec-ref mt 3))
-                (fwork (i64-vec-ref mt 4)) (dec-w (i64-vec-ref mt 5))
-                (chks (i64-vec-ref mt 6)) (mfl (i64-vec-ref mt 7))
-                (fw (fxshr fwh 16)) (fh (fxand fwh 65535))
-                (dec1 (fx+ (i64-vec-ref ast 0) (fx* fw fh)))
-                (comp1 (fx+ (i64-vec-ref ast 1) (fx* cw ch)))
-                (tot-w (fx+ fwork dec-w)))
-           (cond
-             ((fx> dec1 (webpanimlimits-max-decoded-pixels alim))
-              (res/Err "webp: animation decoded pixel limit exceeded"))
-             ((fx> comp1 (webpanimlimits-max-composited-pixels alim))
-              (res/Err "webp: animation composited pixel limit exceeded"))
-             ((fx> fwork cur-rw)
-              (res/Err "webp: animation work limit exceeded"))
-             ((or (fx> tot-w cur-rw) (fx> chks cur-rb))
-              (let ((nxt-sp (if last-frame nil (list (vec-ref spvec (fx+ idx 1))))))
-                (match (anim-decode-frame ctx (vec-ref spvec idx) nxt-sp idx ast)
-                  ((res/Err e2) (res/Err e2))
-                  ((res/Ok _) (res/Err "webp: animation work limit exceeded")))))
-             (t
-              (let* ((rw2 (fx- cur-rw tot-w)) (rb2 (fx- cur-rb chks))
-                     (blend (fxshr db 1))
-                     (f-has-alpha (not (fx= (fxand mfl 1) 0)))
-                     (is-vp8 (not (fx= (fxand mfl 2) 0)))
-                     (is-full (not (fx= (fxand mfl 4) 0)))
-                     (prev-full (and (fx= (i64-vec-ref ast 5) 0) (fx= (i64-vec-ref ast 6) 0)
-                                     (fx= (i64-vec-ref ast 7) cw) (fx= (i64-vec-ref ast 8) ch)))
-                     (is-key (or (fx= idx 0)
-                                 (and is-full (or (fx= blend 1) (not f-has-alpha)))
-                                 (and (fx= (i64-vec-ref ast 4) 1)
-                                      (or prev-full (not (fx= (i64-vec-ref ast 9) 0))))))
-                     (overwrite? (or is-key (fx= blend 1) (and is-vp8 (not f-has-alpha))))
-                     (cfl (fxor (if is-full 1 0)
-                                (fxor (if overwrite? 2 0)
-                                      (fxor (if is-key 4 0)
-                                            (fxor (fxshl blend 4)
-                                                  (fxor (if last-frame 32 0)
-                                                        (fxor (if next-ow 64 0)
-                                                              (if (fx= idx 0) 128 0)))))))))
-                (res/Ok (cons rgba (pack-anim-meta fxy fwh dur db dec1 comp1 rw2 rb2 cfl)))))))))))
-
-  ;; Wraps composited RGBA buffer buf into a WebpFrame (monomorphic helper shared by retained list loop).
-  (def- make-frame-res ((cw i64) (ch i64) (buf u8-vec) (dur i64) (fxy i64) (fwh i64) (db i64))
-      -> (res/Result WebpFrame str)
-    (match (img/image-make cw ch 4 8 buf)
-      ((res/Err e) (webp-err e))
-      ((res/Ok im)
-       (res/Ok (make-webpframe im dur (fxshr fxy 16) (fxand fxy 65535)
-                               (fxshr fwh 16) (fxand fwh 65535) (fxand db 1) (fxshr db 1))))))
-
-  ;; Composites one wave for webp-decode-anim-fold-par and calls fold in exact sequential order.
-  (def- (anim-par-commit a) ((ctx AnimCtx) (spvec (vec (pair i64 i64))) (n i64) (idx i64)
-                             (rs (list (res/Result (pair u8-vec i64-vec) str))) (ast !i64-vec)
-                             (canvas !u8-vec) (acc a) (fold (fn (a WebpFrame) a)))
-      -> (res/Result (pair a i64) str)
-    (if (null rs)
-      (anim-par-waves ctx spvec n idx ast canvas acc fold)
-      (match (anim-par-check-one ctx spvec n idx (car rs) ast)
-        ((res/Err e) (res/Err e))
-        ((res/Ok fr)
-         (let* ((ly (animctx-ly ctx)) (cw (rifflayout-cw ly)) (ch (rifflayout-ch ly)) (cbytes (fxshl (fx* cw ch) 2))
-                (rgba (car fr)) (mt (cdr fr))
-                (fxy (i64-vec-ref mt 0)) (fwh (i64-vec-ref mt 1)) (dur (i64-vec-ref mt 2)) (db (i64-vec-ref mt 3))
-                (cfl (i64-vec-ref mt 8)) (dispose (fxand db 1))
-                (is-full (not (fx= (fxand cfl 1) 0))) (overwrite? (not (fx= (fxand cfl 2) 0)))
-                (is-key (not (fx= (fxand cfl 4) 0))) (last-frame (not (fx= (fxand cfl 32) 0)))
-                (next-ow (not (fx= (fxand cfl 64) 0))))
-           (if (and is-full overwrite?)
-             (match (anim-fold-step cw ch rgba dur fxy fwh db acc fold)
-               ((res/Err e) (res/Err e))
-               ((res/Ok acc1)
-                (if last-frame (res/Ok (cons acc1 (rifflayout-loop-count ly)))
-                  (let (((ast1 !i64-vec)
-                         (update-ast! ast (i64-vec-ref mt 4) (i64-vec-ref mt 5) (i64-vec-ref mt 6) (i64-vec-ref mt 7)
-                                      fxy fwh (fxor (fxshl dispose 1) (if is-key 1 0))))
-                        ((c-next !u8-vec)
-                         (if (or (fx= dispose 1) next-ow) canvas
-                           (let (((c0 !u8-vec) (if (fx= (u8-vec-len canvas) 0) (u8-vec-make cbytes 0) canvas)))
-                             (u8-vec-copy c0 0 rgba 0 cbytes)))))
-                    (anim-par-commit ctx spvec n (fx+ idx 1) (cdr rs) ast1 c-next acc1 fold)))))
-             (let* (((c2 !u8-vec) (anim-comp-canvas! canvas rgba (animctx-inv-a ctx) cw ch
-                                                     (fxshr fxy 16) (fxand fxy 65535) (fxshr fwh 16) (fxand fwh 65535) ast cfl))
-                    ((ast1 !i64-vec)
-                     (update-ast! ast (i64-vec-ref mt 4) (i64-vec-ref mt 5) (i64-vec-ref mt 6) (i64-vec-ref mt 7)
-                                  fxy fwh (fxor (fxshl dispose 1) (if is-key 1 0))))
-                    (move? (or last-frame next-ow (and (fx= dispose 1) (or is-full is-key)))))
-               (if move?
-                 (match (anim-fold-step cw ch c2 dur fxy fwh db acc fold)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok acc1)
-                    (if last-frame (res/Ok (cons acc1 (rifflayout-loop-count ly)))
-                      (anim-par-commit ctx spvec n (fx+ idx 1) (cdr rs) ast1 (u8-vec-make 0 0) acc1 fold))))
-                 (match (anim-fold-step cw ch (u8-vec-copy (u8-vec-make cbytes 0) 0 c2 0 cbytes) dur fxy fwh db acc fold)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok acc1)
-                    (anim-par-commit ctx spvec n (fx+ idx 1) (cdr rs) ast1 c2 acc1 fold)))))))))))
-
-  ;; Wave driver for parallel streaming animation fold (bounds live decoded sub-frames <= 4 MiB RGBA per wave).
-  (def- (anim-par-waves a) ((ctx AnimCtx) (spvec (vec (pair i64 i64))) (n i64) (pos i64)
-                            (ast !i64-vec) (canvas !u8-vec) (acc a) (fold (fn (a WebpFrame) a)))
-      -> (res/Result (pair a i64) str)
-    (if (fx>= pos n)
-      (res/Ok (cons acc (rifflayout-loop-count (animctx-ly ctx))))
-      (let ((rs (anim-par-decode-wave ctx spvec n pos (i64-vec-ref ast 2) (i64-vec-ref ast 3) 1048576)))
-        (anim-par-commit ctx spvec n pos rs ast canvas acc fold))))
-
-  ;; Monomorphic retained-list wave commit for webp-decode-anim-par (zero closure construction, 0 opt fallbacks).
-  (def- anim-par-commit-list ((ctx AnimCtx) (spvec (vec (pair i64 i64))) (n i64) (idx i64)
-                              (rs (list (res/Result (pair u8-vec i64-vec) str))) (ast !i64-vec)
-                              (canvas !u8-vec) (acc (list WebpFrame))) -> (res/Result (list WebpFrame) str)
-    (if (null rs)
-      (anim-par-waves-list ctx spvec n idx ast canvas acc)
-      (match (anim-par-check-one ctx spvec n idx (car rs) ast)
-        ((res/Err e) (res/Err e))
-        ((res/Ok fr)
-         (let* ((ly (animctx-ly ctx)) (cw (rifflayout-cw ly)) (ch (rifflayout-ch ly)) (cbytes (fxshl (fx* cw ch) 2))
-                (rgba (car fr)) (mt (cdr fr))
-                (fxy (i64-vec-ref mt 0)) (fwh (i64-vec-ref mt 1)) (dur (i64-vec-ref mt 2)) (db (i64-vec-ref mt 3))
-                (cfl (i64-vec-ref mt 8)) (dispose (fxand db 1))
-                (is-full (not (fx= (fxand cfl 1) 0))) (overwrite? (not (fx= (fxand cfl 2) 0)))
-                (is-key (not (fx= (fxand cfl 4) 0))) (last-frame (not (fx= (fxand cfl 32) 0)))
-                (next-ow (not (fx= (fxand cfl 64) 0))))
-           (if (and is-full overwrite?)
-             (match (make-frame-res cw ch rgba dur fxy fwh db)
-               ((res/Err e) (res/Err e))
-               ((res/Ok wf)
-                (if last-frame (res/Ok (cons wf acc))
-                  (let (((ast1 !i64-vec)
-                         (update-ast! ast (i64-vec-ref mt 4) (i64-vec-ref mt 5) (i64-vec-ref mt 6) (i64-vec-ref mt 7)
-                                      fxy fwh (fxor (fxshl dispose 1) (if is-key 1 0))))
-                        ((c-next !u8-vec)
-                         (if (or (fx= dispose 1) next-ow) canvas
-                           (let (((c0 !u8-vec) (if (fx= (u8-vec-len canvas) 0) (u8-vec-make cbytes 0) canvas)))
-                             (u8-vec-copy c0 0 rgba 0 cbytes)))))
-                    (anim-par-commit-list ctx spvec n (fx+ idx 1) (cdr rs) ast1 c-next (cons wf acc))))))
-             (let* (((c2 !u8-vec) (anim-comp-canvas! canvas rgba (animctx-inv-a ctx) cw ch
-                                                     (fxshr fxy 16) (fxand fxy 65535) (fxshr fwh 16) (fxand fwh 65535) ast cfl))
-                    ((ast1 !i64-vec)
-                     (update-ast! ast (i64-vec-ref mt 4) (i64-vec-ref mt 5) (i64-vec-ref mt 6) (i64-vec-ref mt 7)
-                                  fxy fwh (fxor (fxshl dispose 1) (if is-key 1 0))))
-                    (move? (or last-frame next-ow (and (fx= dispose 1) (or is-full is-key)))))
-               (if move?
-                 (match (make-frame-res cw ch c2 dur fxy fwh db)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok wf)
-                    (if last-frame (res/Ok (cons wf acc))
-                      (anim-par-commit-list ctx spvec n (fx+ idx 1) (cdr rs) ast1 (u8-vec-make 0 0) (cons wf acc)))))
-                 (match (make-frame-res cw ch (u8-vec-copy (u8-vec-make cbytes 0) 0 c2 0 cbytes) dur fxy fwh db)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok wf)
-                    (anim-par-commit-list ctx spvec n (fx+ idx 1) (cdr rs) ast1 c2 (cons wf acc))))))))))))
-
-  ;; Monomorphic retained-list wave driver for webp-decode-anim-par (<= 16 MiB RGBA sub-frames per wave).
-  (def- anim-par-waves-list ((ctx AnimCtx) (spvec (vec (pair i64 i64))) (n i64) (pos i64)
-                             (ast !i64-vec) (canvas !u8-vec) (acc (list WebpFrame))) -> (res/Result (list WebpFrame) str)
-    (if (fx>= pos n)
-      (res/Ok acc)
-      (let ((rs (anim-par-decode-wave ctx spvec n pos (i64-vec-ref ast 2) (i64-vec-ref ast 3) 4194304)))
-        (anim-par-commit-list ctx spvec n pos rs ast canvas acc))))
-
   ;; Parallel streaming WebP animation decoder (wave-bounded <= 4 MiB RGBA sub-frames, 100% bit-exact with webp-decode-anim-fold).
   (def (webp-decode-anim-fold-par a) ((s str) (alim WebpAnimLimits) (threads i64)
                                       (init a) (fold (fn (a WebpFrame) a))) -> (res/Result (pair a i64) str)
-    (let ((th (clamp-th threads)))
-      (if (fx<= th 1)
-        (webp-decode-anim-fold s alim init fold)
-        (match (parse-riff s (webpanimlimits-codec alim) (webpanimlimits-max-frames alim))
-          ((res/Err e) (webp-err e))
-          ((res/Ok ly)
-           (cond
-             ((not (rifflayout-has-anim ly)) (webp-err "webp: not an animated WebP"))
-             ((fx> (rifflayout-hdr-work ly) (webpanimlimits-max-work alim))
-              (webp-err "webp: animation work limit exceeded"))
-             (t
-              (let* ((cw (rifflayout-cw ly)) (ch (rifflayout-ch ly)) (spans (rifflayout-anmf-spans ly))
-                     (perr (precheck-anim-spans s cw ch spans alim 0 (rifflayout-rem-blocks ly)
-                                                0 0 0 (rifflayout-hdr-work ly))))
-                (if (fx> (len perr) 0)
-                  (webp-err perr)
-                  (let* ((spvec (apply vec spans)) (n (vec-len spvec))
-                         (rem-w (fx- (webpanimlimits-max-work alim) (rifflayout-hdr-work ly))))
-                    (if (fx<= n 1)
-                      (launch-anim-fold s ly alim t 0 rem-w init fold)
-                      (let* ((ctx (make-animctx s ly alim (anim-opts t th) (vd/vp8-make-tables)
-                                                (fill-inv-alpha! 1 (i32-vec-make 256 0))))
-                             ((ast0 !i64-vec) (set-pair! (i64-vec-make 10 0) 2 rem-w (rifflayout-rem-blocks ly))))
-                        (anim-par-waves ctx spvec n 0 ast0 (u8-vec-make 0 0) init fold)))))))))))))
+    (anim-fold-with s alim (clamp-th threads) anim-par-wave init fold))
 
-  ;; Parallel retained WebP animation decoder (100% bit-exact with webp-decode-anim, exact first-error order).
+  ;; Parallel retained WebP animation decoder (<= 16 MiB RGBA per wave, 100% bit-exact with webp-decode-anim, exact first-error order).
   (def webp-decode-anim-par ((s str) (alim WebpAnimLimits) (threads i64)) -> (res/Result WebpAnimation str)
-    (let ((th (clamp-th threads)))
-      (if (fx<= th 1)
-        (webp-decode-anim s alim)
-        (match (parse-riff s (webpanimlimits-codec alim) (webpanimlimits-max-frames alim))
-          ((res/Err e) (webp-err e))
-          ((res/Ok ly)
-           (let* ((cw (rifflayout-cw ly)) (ch (rifflayout-ch ly))
-                  (cbytes (fxshl (fx* cw ch) 2))
-                  (max-ret-frames (if (fx<= cbytes 0) 0 (fx/ (webpanimlimits-max-retained-bytes alim) cbytes)))
-                  (spans (rifflayout-anmf-spans ly))
-                  (n-anmf (len spans)))
-             (cond
-               ((not (rifflayout-has-anim ly)) (webp-err "webp: not an animated WebP"))
-               ((fx> n-anmf (webpanimlimits-max-frames alim)) (webp-err "webp: animation frame limit exceeded"))
-               ((fx> n-anmf max-ret-frames) (webp-err "webp: animation retained byte limit exceeded"))
-               ((fx> (rifflayout-hdr-work ly) (webpanimlimits-max-work alim))
-                (webp-err "webp: animation work limit exceeded"))
-               (t
-                (let ((perr (precheck-anim-spans s cw ch spans alim 0 (rifflayout-rem-blocks ly)
-                                                 0 0 0 (rifflayout-hdr-work ly))))
-                  (if (fx> (len perr) 0)
-                    (webp-err perr)
-                    (let* ((spvec (apply vec spans)) (n (vec-len spvec))
-                           (rem-w (fx- (webpanimlimits-max-work alim) (rifflayout-hdr-work ly)))
-                           (ctx (make-animctx s ly alim (anim-opts t th) (vd/vp8-make-tables)
-                                              (fill-inv-alpha! 1 (i32-vec-make 256 0))))
-                           ((ast0 !i64-vec) (set-pair! (i64-vec-make 10 0) 2 rem-w (rifflayout-rem-blocks ly))))
-                      (match (anim-par-waves-list ctx spvec n 0 ast0 (u8-vec-make 0 0) nil)
-                        ((res/Err e) (webp-err e))
-                        ((res/Ok fs)
-                         (res/Ok (make-webpanimation (reverse fs) (rifflayout-loop-count ly)
-                                                     (rifflayout-bg-color ly) cw ch)))))))))))))))
+    (anim-list-with s alim (clamp-th threads) anim-par-wave))
 
-  ;; Sequential WebP batch decode preserving exact first-error order.
-  (def- batch-dec-seq ((inputs (vec str)) (opts WebpDecodeOpts) (i i64) (n i64) (acc (list img/Image)))
-      -> (res/Result (vec img/Image) str)
-    (if (fx>= i n)
-      (res/Ok (apply vec (reverse acc)))
-      (match (webp-decode-ex (vec-ref inputs i) opts)
-        ((res/Err e) (res/Err e))
-        ((res/Ok im) (batch-dec-seq inputs opts (fx+ i 1) n (cons im acc))))))
+  ;; Plans a batch wave from inputs[i..): peeks RIFF/VP8/VP8L/VP8X headers before pixel allocation while the wave stays under
+  ;; 4194304 decoded pixels (16 MiB RGBA) and max-c inputs, stopping at any bomb or invalid header so payload errors of
+  ;; earlier inputs still win. Returns (layouts and weights newest first, count, pixels, largest, header error or "").
+  (def- batch-dec-plan ((inputs (vec str)) (lim c/CodecLimits) (i i64) (max-c i64) (cnt i64) (px i64) (mx i64) (ws (list i64))
+                        (acc (list ParsedWebpLayout))) -> (tuple (list ParsedWebpLayout) (list i64) i64 i64 i64 str)
+    (if (or (fx>= i (vec-len inputs)) (fx>= cnt max-c))
+      (vec acc ws cnt px mx "")
+      (match (parse-layout (vec-ref inputs i) lim -1)
+        ((res/Err e) (vec acc ws cnt px mx e))
+        ((res/Ok pl)
+         (let* ((ly (parsedwebplayout-layout pl)) (cw (rifflayout-cw ly)) (ch (rifflayout-ch ly)) (p (fx* cw ch)))
+           (cond
+             ((fx< (c/raster-bytes cw ch lim) 0) (vec acc ws cnt px mx "webp: canvas exceeds limits"))
+             ((and (fx> cnt 0) (fx> (fx+ px p) 4194304)) (vec acc ws cnt px mx ""))
+             (t (batch-dec-plan inputs lim (fx+ i 1) max-c (fx+ cnt 1) (fx+ px p) (if (fx> p mx) p mx) (cons p ws)
+                                (cons pl acc)))))))))
 
-  ;; Peeks RIFF/VP8/VP8L/VP8X headers before pixel allocation to plan a wave <= 4194304 decoded pixels (16 MiB RGBA),
-  ;; stopping immediately at any bomb/invalid header so prefix payload errors still win in exact sequential order.
-  (def- batch-dec-plan ((inputs (vec str)) (lim c/CodecLimits) (i i64) (n i64) (acc-px i64) (cnt i64) (max-cnt i64)
-                        (lys (list RiffLayout))) -> (pair (list RiffLayout) (pair i64 str))
-    (if (or (fx>= i n) (fx>= cnt max-cnt))
-      (cons (reverse lys) (cons i ""))
-      (match (parse-riff (vec-ref inputs i) lim -1)
-        ((res/Err e) (cons (reverse lys) (cons i e)))
-        ((res/Ok ly)
-         (let ((cw (rifflayout-cw ly)) (ch (rifflayout-ch ly)))
-           (if (fx< (c/raster-bytes cw ch lim) 0)
-             (cons (reverse lys) (cons i "webp: canvas exceeds limits"))
-             (let ((px (fx* cw ch)))
-               (if (and (fx> cnt 0) (fx> (fx+ acc-px px) 4194304))
-                 (cons (reverse lys) (cons i ""))
-                 (batch-dec-plan inputs lim (fx+ i 1) n (fx+ acc-px px) (fx+ cnt 1) max-cnt (cons ly lys))))))))))
-
-  ;; Pixel count of pre-validated RiffLayout i in lyvec.
-  (def- ly-px-at ((lyvec (vec RiffLayout)) (i i64)) -> i64
-    (let ((ly (vec-ref lyvec i))) (fx* (rifflayout-cw ly) (rifflayout-ch ly))))
-
-  ;; Sums pixel counts of lyvec[i .. hi) for balanced batch decode partitioning.
-  (def- bdec-sum-px ((lyvec (vec RiffLayout)) (i i64) (hi i64) (acc i64)) -> i64
-    (if (fx>= i hi) acc (bdec-sum-px lyvec (fx+ i 1) hi (fx+ acc (ly-px-at lyvec i)))))
-
-  ;; Advances i until cumulative batch-decode pixel weight reaches target or max-hi (advances by at least 1).
-  (def- bdec-adv-px ((lyvec (vec RiffLayout)) (i i64) (max-hi i64) (acc i64) (target i64)) -> i64
-    (if (fx>= i max-hi) max-hi
-      (let ((a1 (fx+ acc (ly-px-at lyvec i))))
-        (if (fx>= a1 target) (fx+ i 1) (bdec-adv-px lyvec (fx+ i 1) max-hi a1 target)))))
-
-  ;; Splits [lo .. hi) into at most k contiguous pixel-balanced ranges (returned newest first).
-  (def- bdec-split-px ((lyvec (vec RiffLayout)) (lo i64) (hi i64) (k i64) (ci i64)
-                       (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (if (or (fx>= ci k) (fx>= lo hi))
-      acc
-      (let* ((left (fx- k ci))
-             (rem (bdec-sum-px lyvec lo hi 0))
-             (target (fx/ (fx+ rem (fx- left 1)) left))
-             (nhi (if (fx<= left 1) hi (bdec-adv-px lyvec lo (fx- hi (fx- left 1)) 0 target))))
-        (bdec-split-px lyvec nhi hi k (fx+ ci 1) (cons (cons lo nhi) acc)))))
-
-  ;; Maximum pixel count across pre-validated wave RiffLayouts lyvec[i .. cnt).
-  (def- batch-dec-max-px ((lyvec (vec RiffLayout)) (i i64) (cnt i64) (acc i64)) -> i64
-    (if (fx>= i cnt)
-      acc
-      (let ((px (ly-px-at lyvec i)))
-        (batch-dec-max-px lyvec (fx+ i 1) cnt (if (fx> px acc) px acc)))))
-
-  ;; Pads 2..3 decode-slice jobs to length 4 with empty nil sentinels so pmap-vec forks on T=2..3.
-  (def- batch-dec-pad-jobs ((js (vec (list (pair str RiffLayout))))) -> (vec (list (pair str RiffLayout)))
-    (let ((n (vec-len js)))
-      (cond
-        ((fx= n 2) (vec (vec-ref js 0) (vec-ref js 1) nil nil))
-        ((fx= n 3) (vec (vec-ref js 0) (vec-ref js 1) (vec-ref js 2) nil))
-        (t js))))
-
-  ;; Extracts (input . layout) pairs for [lo .. hi) so each worker transfers only its own slice.
-  (def- batch-dec-slice ((inputs (vec str)) (lyvec (vec RiffLayout)) (base i64) (lo i64) (i i64)
-                         (acc (list (pair str RiffLayout)))) -> (list (pair str RiffLayout))
-    (if (fx< i lo) acc
-      (batch-dec-slice inputs lyvec base lo (fx- i 1)
-                       (cons (cons (vec-ref inputs (fx+ base i)) (vec-ref lyvec i)) acc))))
-
-  ;; Materializes pixel-balanced ranges (newest first) into ascending per-worker decode slices.
-  (def- batch-dec-make-jobs ((inputs (vec str)) (lyvec (vec RiffLayout)) (base i64)
-                             (rgs (list (pair i64 i64))) (acc (list (list (pair str RiffLayout)))))
-      -> (list (list (pair str RiffLayout)))
-    (if (null rgs) acc
-      (let ((rg (car rgs)))
-        (batch-dec-make-jobs inputs lyvec base (cdr rgs)
-                             (cons (batch-dec-slice inputs lyvec base (car rg) (fx- (cdr rg) 1) nil) acc)))))
-
-  ;; Worker loop decoding its own (input . layout) slice inside per-item arenas (stops at first error in slice).
-  (def- batch-dec-worker-loop ((xs (list (pair str RiffLayout))) (lim c/CodecLimits)
-                               (fancy bool) (acc (list img/Image))) -> (res/Result (list img/Image) str)
-    (if (null xs)
-      (res/Ok (reverse acc))
-      (let ((it (car xs)))
-        (match (with-arena (webp-decode-with-layout (make-parsedwebplayout (car it) lim -1 (cdr it)) fancy))
-          ((res/Err e) (res/Err e))
-          ((res/Ok im) (batch-dec-worker-loop (cdr xs) lim fancy (cons im acc)))))))
-
-  ;; Returns first error string across batch decode worker results, or "" when every slice succeeded.
-  (def- batch-dec-first-err ((parts (vec (res/Result (list img/Image) str))) (i i64) (n i64)) -> str
-    (if (fx>= i n)
-      ""
-      (match (vec-ref parts i)
-        ((res/Err e) e)
-        ((res/Ok _) (batch-dec-first-err parts (fx+ i 1) n)))))
-
-  ;; Pushes a list of decoded images onto reverse accumulator acc.
-  (def- batch-dec-push ((xs (list img/Image)) (acc (list img/Image))) -> (list img/Image)
-    (if (null xs) acc (batch-dec-push (cdr xs) (cons (car xs) acc))))
-
-  ;; Collects verified batch decode worker results into reverse accumulator acc in exact index order.
-  (def- batch-dec-collect ((parts (vec (res/Result (list img/Image) str)))
-                            (i i64) (n i64) (acc (list img/Image))) -> (list img/Image)
-    (if (fx>= i n)
-      acc
-      (match (vec-ref parts i)
-        ((res/Err _) acc)
-        ((res/Ok xs) (batch-dec-collect parts (fx+ i 1) n (batch-dec-push xs acc))))))
-
-  ;; Sequential wave decode reusing already-parsed RiffLayouts when k <= 1 (avoids re-parsing wave headers).
-  (def- batch-dec-seq-wave ((inputs (vec str)) (lyvec (vec RiffLayout)) (base i64) (lim c/CodecLimits)
-                            (fancy bool) (i i64) (wlen i64) (acc (list img/Image)))
+  ;; Decodes a planned wave sequentially in input order using its already-parsed layouts.
+  (def- batch-dec-seq-wave ((dec (fn (ParsedWebpLayout) (res/Result img/Image str)))
+                            (xs (list ParsedWebpLayout)) (acc (list img/Image)))
       -> (res/Result (list img/Image) str)
-    (if (fx>= i wlen)
+    (if (null xs)
       (res/Ok acc)
-      (match (webp-decode-with-layout (make-parsedwebplayout (vec-ref inputs (fx+ base i)) lim -1 (vec-ref lyvec i))
-                                      fancy)
-        ((res/Err e) (res/Err e))
-        ((res/Ok im) (batch-dec-seq-wave inputs lyvec base lim fancy (fx+ i 1) wlen (cons im acc))))))
+      (match (funcall dec (car xs))
+        ((res/Err e) (webp-err e))
+        ((res/Ok im) (batch-dec-seq-wave dec (cdr xs) (cons im acc))))))
 
-  ;; Runs wave-bounded parallel WebP batch decoding across inputs[pos .. n).
-  (def- batch-dec-waves ((inputs (vec str)) (lim c/CodecLimits) (fancy bool) (pos i64) (n i64) (th i64)
-                         (acc (list img/Image))) -> (res/Result (vec img/Image) str)
-    (if (fx>= pos n)
-      (res/Ok (apply vec (reverse acc)))
-      (let* ((max-c (let ((m (fx* th 8))) (if (fx> m 64) m 64)))
-             (pl (batch-dec-plan inputs lim pos n 0 0 max-c nil))
-             (lys (car pl)) (hi (car (cdr pl))) (perr (cdr (cdr pl)))
-             (wlen (fx- hi pos)))
-        (if (fx<= wlen 0)
-          (webp-err perr)
-          (let* ((lyvec (apply vec lys))
-                 (max-px (batch-dec-max-px lyvec 0 wlen 1))
-                 (item-mem (fx+ 2097152 (fx* max-px 24)))
-                 (k-mem (let ((q (fx/ 125829120 item-mem))) (if (fx< q 1) 1 q)))
-                 (k0 (if (fx< wlen th) wlen th))
-                 (k (if (fx< k0 k-mem) k0 k-mem)))
-            (if (fx<= k 1)
-              (match (batch-dec-seq-wave inputs lyvec pos lim fancy 0 wlen acc)
-                ((res/Err e) (webp-err e))
-                ((res/Ok acc1)
-                 (if (fx> (len perr) 0) (webp-err perr)
-                   (batch-dec-waves inputs lim fancy hi n th acc1))))
-              (let* ((rgs (bdec-split-px lyvec 0 wlen k 0 nil))
-                     (jobs (batch-dec-pad-jobs (apply vec (batch-dec-make-jobs inputs lyvec pos rgs nil))))
-                     (parts (pmap-vec (lambda ((xs (list (pair str RiffLayout)))) -> (res/Result (list img/Image) str)
-                                        (if (null xs) (res/Ok nil)
-                                          (batch-dec-worker-loop xs lim fancy nil)))
-                                      jobs))
-                     (err (batch-dec-first-err parts 0 (vec-len jobs))))
-                (cond
-                  ((fx> (len err) 0) (webp-err err))
-                  ((fx> (len perr) 0) (webp-err perr))
-                  (t (batch-dec-waves inputs lim fancy hi n th
-                                      (batch-dec-collect parts 0 (vec-len jobs) acc)))))))))))
+  ;; Decodes inputs[pos..) with dec in waves on up to th workers. rs holds parallel wave results from pos on so first error wins.
+  (def- batch-dec-waves ((inputs (vec str)) (lim c/CodecLimits) (th i64) (dec (fn (ParsedWebpLayout) (res/Result img/Image str)))
+                         (pos i64) (rs (list (res/Result img/Image str))) (acc (list img/Image))) -> (res/Result (vec img/Image) str)
+    (cond
+      ((not (null rs))
+       (match (car rs)
+         ((res/Err e) (webp-err e))
+         ((res/Ok im) (batch-dec-waves inputs lim th dec (fx+ pos 1) (cdr rs) (cons im acc)))))
+      ((fx>= pos (vec-len inputs)) (res/Ok (apply vec (reverse acc))))
+      (t
+       (let* ((m (fxshl th 3))
+              (pl (batch-dec-plan inputs lim pos (if (fx<= th 1) 1 (if (fx> m 64) m 64)) 0 0 1 nil nil))
+              (xs (at pl 0))
+              (n (at pl 2))
+              (perr (at pl 5))
+              (k (wave-workers n th (at pl 4))))
+         (cond
+           ((null xs) (webp-err perr))
+           ((fx<= k 1)
+            (match (batch-dec-seq-wave dec (reverse xs) acc)
+              ((res/Err e) (webp-err e))
+              ((res/Ok acc1)
+               (if (fx> (len perr) 0) (webp-err perr)
+                 (batch-dec-waves inputs lim th dec (fx+ pos n) nil acc1)))))
+           (t
+            (batch-dec-waves inputs lim th dec pos (par-run dec xs (at pl 1) n (at pl 3) k) acc)))))))
 
   ;; Parallel batch WebP decoder with full WebpDecodeOpts (wave-bounded <= 16 MiB RGBA, pre-alloc bomb rejection, exact first-error order).
   (def webp-decode-batch-ex-par ((inputs (vec str)) (opts WebpDecodeOpts) (threads i64))
       -> (res/Result (vec img/Image) str)
-    (let ((n (vec-len inputs)) (th (clamp-th threads)))
-      (cond
-        ((fx<= n 0) (res/Ok (vec)))
-        ((or (fx<= th 1) (fx= n 1)) (batch-dec-seq inputs opts 0 n nil))
-        (t (batch-dec-waves inputs (webpdecodeopts-limits opts) (webpdecodeopts-fancy-upsample opts)
-                            0 n th nil)))))
+    (batch-dec-waves inputs (webpdecodeopts-limits opts) (clamp-th threads)
+      (lambda ((pl ParsedWebpLayout)) -> (res/Result img/Image str) (webp-decode-with-layout pl (webpdecodeopts-fancy-upsample opts)))
+      0 nil nil))
 
   ;; Parallel batch WebP decoder with caller CodecLimits and fancy upsampling (wave-bounded, exact first-error order).
   (def webp-decode-batch-opts-par ((inputs (vec str)) (lim c/CodecLimits) (threads i64))

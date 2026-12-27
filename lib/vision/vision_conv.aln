@@ -87,16 +87,25 @@
   ;; ---------------------------------------------------------------------------
   ;; 1D Gaussian kernel construction and Dual-AVX2 separable convolution engine
   ;; ---------------------------------------------------------------------------
+  ;; Evaluates strip (of type ty) for rows [0, h) when small?, else on nb balanced ranges with single-fork pmap-vec
+  ;; joined into one plane of px elements. Only the *-par entry points use it, so a caller of the sequential API
+  ;; links no thread pool.
+  (defmacro par-rows (ty join small? h px nb a b strip)
+    `(if ,small? (let ((,a 0) (,b ,h)) ,strip)
+       (,join (pmap-vec (lambda ((pr--rg (pair i64 i64))) -> ,ty (let ((,a (car pr--rg)) (,b (cdr pr--rg))) ,strip))
+                        (c/make-strip-ranges ,h ,nb))
+              ,px)))
   ;; Checks that every element of an f64-vec is finite.
   (def- all-finite-f64? ((v f64-vec) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
       ((not (c/f64-finite? (f64-vec-ref v i))) nil)
       (t (all-finite-f64? v (fx+ i 1) n))))
-  ;; Fills unnormalized symmetric Gaussian weights exp(-j^2 / (2*sigma^2)) into half-kernel kh[0..r].
-  (def- gauss-half-fill ((kh !f64-vec) (j i64) (r i64) (inv2s2 f64) (sum f64)) -> (pair f64-vec f64)
+  ;; Fills unnormalized symmetric Gaussian weights exp(-j^2 / (2*sigma^2)) into half-kernel kh[0..r] and their full
+  ;; two-sided sum into kh[r+1].
+  (def- gauss-half-fill ((kh !f64-vec) (j i64) (r i64) (inv2s2 f64) (sum f64)) -> f64-vec
     (if (fx> j r)
-      (cons kh sum)
+      (f64-vec-set kh j sum)
       (let* ((fj (f64 j))
              (w (if (fx= j 0) 1.0 (c/f64-exp (f64* (f64* fj fj) inv2s2))))
              (nsum (if (fx= j 0) (f64+ sum w) (f64+ sum (f64* 2.0 w)))))
@@ -127,9 +136,8 @@
              (if (fx> r rmax)
                (res/Err "vision: gaussian kernel radius exceeds limit")
                (let* ((inv2s2 (f64/ -0.5 (f64* sigma sigma)))
-                      (pr (gauss-half-fill (f64-vec-make (fx+ r 1) 0.0) 0 r inv2s2 0.0))
-                      (raw (car pr))
-                      (tot (cdr pr)))
+                      (raw (gauss-half-fill (f64-vec-make (fx+ r 2) 0.0) 0 r inv2s2 0.0))
+                      (tot (at raw (fx+ r 1))))
                  (if (or (not (c/f64-finite? tot)) (c/f64-le tot 0.0))
                    (res/Err "vision: degenerate gaussian kernel")
                    (res/Ok (scale-f64-loop raw (f64-vec-make (fx+ r 1) 0.0) 0 (fx+ r 1) (f64/ 1.0 tot)))))))))))
@@ -190,13 +198,13 @@
   ;; Builds a normalized 1D Gaussian kernel for sigma with default VisionLimits and radius = ceil(3*sigma).
   (def vision-gaussian-kernel ((sigma f64)) -> (res/Result f64-vec str)
     (vision-gaussian-kernel-opts sigma 0 (c/vision-default-limits)))
-  ;; Accumulates symmetric AVX2 f64-vec-axpy horizontal taps around pre-padded center cx (kept for vision-hpass-cols-f64).
-  (def- axpy-sym-col-inner ((cols (vec f64-vec)) (cx i64) (kh f64-vec) (j i64) (r i64) (acc !f64-vec)) -> f64-vec
+  ;; Accumulates symmetric AVX2 f64-vec-axpy taps j..r around center cx of the pre-padded columns (or halo rows) cols.
+  (def- axpy-sym-inner ((cols (vec f64-vec)) (cx i64) (kh f64-vec) (j i64) (r i64) (acc !f64-vec)) -> f64-vec
     (if (fx> j r)
       acc
       (let* ((kj (f64-vec-ref kh j))
              ((a1 !f64-vec) (f64-vec-axpy kj (vec-ref cols (fx- cx j)) acc)))
-        (axpy-sym-col-inner cols cx kh (fx+ j 1) r (f64-vec-axpy kj (vec-ref cols (fx+ cx j)) a1)))))
+        (axpy-sym-inner cols cx kh (fx+ j 1) r (f64-vec-axpy kj (vec-ref cols (fx+ cx j)) a1)))))
   ;; Runs 4-lane-aligned horizontal symmetric convolution across cw output columns (kept for vision-hpass-cols-f64).
   (def- hpass-sym-halo-cols ((cols (vec f64-vec)) (cw i64) (mh4 i64) (kh f64-vec) (r i64) (k0 f64)
                              (lx i64) (dst (!vec f64-vec))) -> (vec f64-vec)
@@ -204,15 +212,8 @@
       dst
       (let* ((cx (fx+ lx r))
              ((a0 !f64-vec) (f64-vec-axpy k0 (vec-ref cols cx) (f64-vec-make mh4 0.0)))
-             (res (axpy-sym-col-inner cols cx kh 1 r a0)))
+             (res (axpy-sym-inner cols cx kh 1 r a0)))
         (hpass-sym-halo-cols cols cw mh4 kh r k0 (fx+ lx 1) (vec-set dst lx res)))))
-  ;; Accumulates symmetric vertical taps for row cy in halo hrows (kept for vision-gauss-cols-to-rows-f64).
-  (def- vpass-sym-taps ((hrows (vec f64-vec)) (cy i64) (kh f64-vec) (j i64) (r i64) (acc !f64-vec)) -> f64-vec
-    (if (fx> j r)
-      acc
-      (let* ((kj (f64-vec-ref kh j))
-             ((a1 !f64-vec) (f64-vec-axpy kj (vec-ref hrows (fx- cy j)) acc)))
-        (vpass-sym-taps hrows cy kh (fx+ j 1) r (f64-vec-axpy kj (vec-ref hrows (fx+ cy j)) a1)))))
   ;; Writes symmetric vertical pass for rows [y, yend) into f64-vec tile dst (kept for vision-gauss-cols-to-rows-f64).
   (def- vpass-sym-f64-loop ((hrows (vec f64-vec)) (dst !f64-vec) (y i64) (yend i64) (hy0 i64) (ybase i64)
                             (cw i64) (cw4 i64) (kh f64-vec) (r i64) (k0 f64)) -> f64-vec
@@ -220,7 +221,7 @@
       dst
       (let* ((cy (fx- y hy0))
              ((a0 !f64-vec) (f64-vec-axpy k0 (vec-ref hrows cy) (f64-vec-make cw4 0.0)))
-             (res (vpass-sym-taps hrows cy kh 1 r a0))
+             (res (axpy-sym-inner hrows cy kh 1 r a0))
              ((d1 !f64-vec) (c/copy-f64-span dst (fx* (fx- y ybase) cw) res 0 cw)))
         (vpass-sym-f64-loop hrows d1 (fx+ y 1) yend hy0 ybase cw cw4 kh r k0))))
   ;; ---------------------------------------------------------------------------
@@ -253,74 +254,45 @@
             (a2# (f64+ a1# (f64* ,k4 (f64+ (f64-vec-ref ,src (fx- c1# 4)) (f64-vec-ref ,src (fx+ c1# 4))))))
             (b2# (f64+ b1# (f64* ,k5 (f64+ (f64-vec-ref ,src (fx- c1# 5)) (f64-vec-ref ,src (fx+ c1# 5)))))))
        (f64+ a2# b2#)))
-  ;; Fixed center-offset 9 and 5 fast-path 8-wide ZMM loops + 5-GPR wrapper (zero kernel arg spilling!).
-  (def- hconv-sym10-z ((dst !f64-vec) (src &f64-vec) (doff i64) (x i64) (cw i64)
-                       (k0 f64) (k1 f64) (k2 f64) (k3 f64) (k4 f64) (k5 f64) (k6 f64) (k7 f64) (k8 f64) (k9 f64)) -> !f64-vec
-    (if (fx>= x cw) dst
-      (hconv-sym10-z (f64-vec-set dst (fx+ doff x) (hconv-sym10-sum src (fx+ x 9) k0 k1 k2 k3 k4 k5 k6 k7 k8 k9))
-        src doff (fx+ x 1) cw k0 k1 k2 k3 k4 k5 k6 k7 k8 k9)))
-  (def- hconv-sym10-zk ((dst !f64-vec) (src &f64-vec) (doff i64) (cw i64) (kh f64-vec)) -> !f64-vec
-    (hconv-sym10-z dst src doff 0 cw (f64-vec-ref kh 0) (f64-vec-ref kh 1) (f64-vec-ref kh 2) (f64-vec-ref kh 3) (f64-vec-ref kh 4)
-      (f64-vec-ref kh 5) (f64-vec-ref kh 6) (f64-vec-ref kh 7) (f64-vec-ref kh 8) (f64-vec-ref kh 9)))
-  (def- hconv-sym6-z ((dst !f64-vec) (src &f64-vec) (doff i64) (x i64) (cw i64)
-                      (k0 f64) (k1 f64) (k2 f64) (k3 f64) (k4 f64) (k5 f64)) -> !f64-vec
-    (if (fx>= x cw) dst
-      (hconv-sym6-z (f64-vec-set dst (fx+ doff x) (hconv-sym6-sum src (fx+ x 5) k0 k1 k2 k3 k4 k5))
-        src doff (fx+ x 1) cw k0 k1 k2 k3 k4 k5)))
-  (def- hconv-sym6-zk ((dst !f64-vec) (src &f64-vec) (doff i64) (cw i64) (kh f64-vec)) -> !f64-vec
-    (hconv-sym6-z dst src doff 0 cw (f64-vec-ref kh 0) (f64-vec-ref kh 1) (f64-vec-ref kh 2)
-      (f64-vec-ref kh 3) (f64-vec-ref kh 4) (f64-vec-ref kh 5)))
-  ;; General-offset 8-wide ZMM single-pass 19-tap (r=9) and 11-tap (r=5) horizontal convolutions (dst param 0 PWF).
-  (def- hconv-sym10 ((dst !f64-vec) (src &f64-vec) (doff i64) (x i64) (cw i64) (r i64)
+  ;; 8-wide ZMM single-pass r=9 / r=5 horizontal passes dst[dd+c] = taps around src[c] for c in [c, ce), advancing one index
+  ;; for both rows (dst param 0 PWF).
+  (def- hconv-sym10 ((dst !f64-vec) (src &f64-vec) (dd i64) (c i64) (ce i64)
                      (k0 f64) (k1 f64) (k2 f64) (k3 f64) (k4 f64) (k5 f64) (k6 f64) (k7 f64) (k8 f64) (k9 f64)) -> !f64-vec
-    (if (fx>= x cw) dst
-      (hconv-sym10 (f64-vec-set dst (fx+ doff x) (hconv-sym10-sum src (fx+ x r) k0 k1 k2 k3 k4 k5 k6 k7 k8 k9))
-        src doff (fx+ x 1) cw r k0 k1 k2 k3 k4 k5 k6 k7 k8 k9)))
-  (def- hconv-sym6 ((dst !f64-vec) (src &f64-vec) (doff i64) (x i64) (cw i64) (cr i64)
+    (if (fx>= c ce) dst
+      (hconv-sym10 (f64-vec-set dst (fx+ dd c) (hconv-sym10-sum src c k0 k1 k2 k3 k4 k5 k6 k7 k8 k9))
+        src dd (fx+ c 1) ce k0 k1 k2 k3 k4 k5 k6 k7 k8 k9)))
+  (def- hconv-sym6 ((dst !f64-vec) (src &f64-vec) (dd i64) (c i64) (ce i64)
                     (k0 f64) (k1 f64) (k2 f64) (k3 f64) (k4 f64) (k5 f64)) -> !f64-vec
-    (if (fx>= x cw) dst
-      (hconv-sym6 (f64-vec-set dst (fx+ doff x) (hconv-sym6-sum src (fx+ x cr) k0 k1 k2 k3 k4 k5))
-        src doff (fx+ x 1) cw cr k0 k1 k2 k3 k4 k5)))
-  ;; 8-wide ZMM center-tap horizontal seed dst[doff+x] = k0 * src[x+cr] (dst param 0 PWF).
-  (def- hconv-sym-init1 ((dst !f64-vec) (src &f64-vec) (doff i64) (x i64) (cw i64) (cr i64) (k0 f64)) -> !f64-vec
-    (if (fx>= x cw) dst
-      (hconv-sym-init1 (f64-vec-set dst (fx+ doff x) (f64* k0 (f64-vec-ref src (fx+ x cr)))) src doff (fx+ x 1) cw cr k0)))
-  ;; 8-wide ZMM 1-pair symmetric horizontal accumulator for remainder taps (dst param 0 PWF).
-  (def- hconv-sym-acc1 ((dst !f64-vec) (src &f64-vec) (doff i64) (x i64) (cw i64) (cr i64) (j i64) (kj f64)) -> !f64-vec
-    (if (fx>= x cw) dst
-      (let* ((c1 (fx+ x cr)) (d (fx+ doff x))
-             (v (f64+ (f64-vec-ref dst d) (f64* kj (f64+ (f64-vec-ref src (fx- c1 j)) (f64-vec-ref src (fx+ c1 j)))))))
-        (hconv-sym-acc1 (f64-vec-set dst d v) src doff (fx+ x 1) cw cr j kj))))
+    (if (fx>= c ce) dst
+      (hconv-sym6 (f64-vec-set dst (fx+ dd c) (hconv-sym6-sum src c k0 k1 k2 k3 k4 k5)) src dd (fx+ c 1) ce k0 k1 k2 k3 k4 k5)))
+  ;; hconv-sym10 with the taps of kernel vector kh for cw pixels of a padded row centered at offset cr.
+  (defmacro hconv-sym10-k (dst src doff cw cr kh)
+    `(hconv-sym10 ,dst ,src (fx- ,doff ,cr) ,cr (fx+ ,cr ,cw) (f64-vec-ref ,kh 0) (f64-vec-ref ,kh 1) (f64-vec-ref ,kh 2)
+       (f64-vec-ref ,kh 3) (f64-vec-ref ,kh 4) (f64-vec-ref ,kh 5) (f64-vec-ref ,kh 6) (f64-vec-ref ,kh 7) (f64-vec-ref ,kh 8)
+       (f64-vec-ref ,kh 9)))
+  ;; Same for hconv-sym6, which has 6 taps.
+  (defmacro hconv-sym6-k (dst src doff cw cr kh)
+    `(hconv-sym6 ,dst ,src (fx- ,doff ,cr) ,cr (fx+ ,cr ,cw) (f64-vec-ref ,kh 0) (f64-vec-ref ,kh 1) (f64-vec-ref ,kh 2)
+       (f64-vec-ref ,kh 3) (f64-vec-ref ,kh 4) (f64-vec-ref ,kh 5)))
   ;; Loops remaining symmetric horizontal taps j..r via 8-wide ZMM single-pair passes.
   (def- hconv-sym-rest ((dst !f64-vec) (src &f64-vec) (doff i64) (cw i64) (cr i64) (kh f64-vec) (j i64) (r i64)) -> !f64-vec
     (if (fx> j r) dst
-      (hconv-sym-rest (hconv-sym-acc1 dst src doff 0 cw cr j (f64-vec-ref kh j)) src doff cw cr kh (fx+ j 1) r)))
+      (hconv-sym-rest (vconv-acc1 dst src doff 0 cw (fx- cr j) (fx+ cr j) (f64-vec-ref kh j)) src doff cw cr kh (fx+ j 1) r)))
   ;; Shared 8-wide ZMM symmetric horizontal convolution of padded row rbuf[soff..soff+cw+2r) into hbuf[doff..doff+cw).
   (def hconv-sym-row-at ((rbuf &f64-vec) (soff i64) (hbuf !f64-vec) (doff i64) (cw i64) (kh f64-vec) (r i64)) -> !f64-vec
     (let ((cr (fx+ soff r)))
       (cond
-        ((fx= r 9)
-         (hconv-sym10 hbuf rbuf doff 0 cw cr
-           (f64-vec-ref kh 0) (f64-vec-ref kh 1) (f64-vec-ref kh 2) (f64-vec-ref kh 3) (f64-vec-ref kh 4)
-           (f64-vec-ref kh 5) (f64-vec-ref kh 6) (f64-vec-ref kh 7) (f64-vec-ref kh 8) (f64-vec-ref kh 9)))
-        ((fx= r 5)
-         (hconv-sym6 hbuf rbuf doff 0 cw cr
-           (f64-vec-ref kh 0) (f64-vec-ref kh 1) (f64-vec-ref kh 2)
-           (f64-vec-ref kh 3) (f64-vec-ref kh 4) (f64-vec-ref kh 5)))
-        ((fx>= r 5)
-         (let (((h1 !f64-vec) (hconv-sym6 hbuf rbuf doff 0 cw cr
-                                (f64-vec-ref kh 0) (f64-vec-ref kh 1) (f64-vec-ref kh 2)
-                                (f64-vec-ref kh 3) (f64-vec-ref kh 4) (f64-vec-ref kh 5))))
-           (hconv-sym-rest h1 rbuf doff cw cr kh 6 r)))
-        (t (hconv-sym-rest (hconv-sym-init1 hbuf rbuf doff 0 cw cr (f64-vec-ref kh 0)) rbuf doff cw cr kh 1 r)))))
+        ((fx= r 9) (hconv-sym10-k hbuf rbuf doff cw cr kh))
+        ((fx>= r 5) (hconv-sym-rest (hconv-sym6-k hbuf rbuf doff cw cr kh) rbuf doff cw cr kh 6 r))
+        (t (hconv-sym-rest (vconv-init1 hbuf rbuf doff 0 cw cr (f64-vec-ref kh 0)) rbuf doff cw cr kh 1 r)))))
   ;; Shared 8-wide ZMM symmetric horizontal convolution of padded row rbuf[0..cw+2r) into hbuf[doff..doff+cw).
   (def hconv-sym-row ((rbuf &f64-vec) (hbuf !f64-vec) (doff i64) (cw i64) (kh f64-vec) (r i64)) -> !f64-vec
     (hconv-sym-row-at rbuf 0 hbuf doff cw kh r))
-  ;; 8-wide ZMM vertical center-tap seed dst[doff+x] = k0 * hbuf[o0+x] (dst param 0 PWF).
+  ;; 8-wide ZMM center-tap seed dst[doff+x] = k0 * hbuf[o0+x] of a vertical or horizontal pass (dst param 0 PWF).
   (def- vconv-init1 ((dst !f64-vec) (hbuf &f64-vec) (doff i64) (x i64) (cw i64) (o0 i64) (k0 f64)) -> !f64-vec
     (if (fx>= x cw) dst
       (vconv-init1 (f64-vec-set dst (fx+ doff x) (f64* k0 (f64-vec-ref hbuf (fx+ o0 x)))) hbuf doff (fx+ x 1) cw o0 k0)))
-  ;; 8-wide ZMM 1-pair symmetric vertical accumulator for remainder taps (dst param 0 PWF).
+  ;; 8-wide ZMM 1-pair symmetric accumulator for remainder taps of a vertical or horizontal pass (dst param 0 PWF).
   (def- vconv-acc1 ((dst !f64-vec) (hbuf &f64-vec) (doff i64) (x i64) (cw i64) (mj i64) (pj i64) (kj f64)) -> !f64-vec
     (if (fx>= x cw) dst
       (let* ((d (fx+ doff x))
@@ -496,81 +468,103 @@
            (n (fx* (fx- y1 y0) w))
            ((d !f64-vec) (gauss-cols-fbuf src w h y0 y1 0 step slots all-fit kh r border (f64-vec-make n 0.0))))
       (norm-f64-pos0 d 0 n)))
-  ;; Shared validated Gaussian blur implementation (par-p selects single-fork pmap-vec parallelism).
-  (def- gaussian-blur-u8-impl ((g GrayImg) (sigma f64) (radius i64) (border BorderMode)
-                               (lim VisionLimits) (par-p bool)) -> (res/Result GrayImg str)
+  ;; Validates g and builds the normalized half-kernel for sigma and radius. A non-empty err is the caller's own argument
+  ;; error, reported after those of g.
+  (def- gray-kernel ((g GrayImg) (sigma f64) (radius i64) (lim VisionLimits) (err str)) -> (res/Result f64-vec str)
     (match (c/vision-check-gray g lim)
       ((res/Err e) (res/Err e))
-      ((res/Ok px)
-       (match (build-gauss-half sigma radius lim)
-         ((res/Err e) (res/Err e))
-         ((res/Ok kh)
-          (let* ((w (c/grayimg-w g))
-                 (h (c/grayimg-h g))
-                 (src (c/grayimg-data g))
-                 (r (fx- (f64-vec-len kh) 1)))
-            (if (and par-p (fx>= h 32) (fx>= px 32768))
-              (let* ((nb (c/clamp-i64 (fx/ (fx+ h 127) 128) 8 32))
-                     (ranges (c/make-strip-ranges h nb))
-                     (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
-                                         (gauss-strip-u8 src w h (car rg) (cdr rg) kh r border))
-                                       ranges)))
-                (res/Ok (c/make-grayimg w h (c/concat-u8-strips strips px))))
-              (res/Ok (c/make-grayimg w h (gauss-strip-u8 src w h 0 h kh r border))))))))))
+      ((res/Ok _) (if (fx= (len err) 0) (build-gauss-half sigma radius lim) (res/Err err)))))
+  ;; Validates g and radius (0..cap) and returns the radius.
+  (defmacro gray-radius (g radius lim cap)
+    `(let ((gr--l ,lim))
+       (match (c/vision-check-gray ,g gr--l) ((res/Err e) (res/Err e)) ((res/Ok _) (c/vision-check-radius ,radius gr--l ,cap)))))
+  ;; Shared body of the sequential u8 blurs (kept out of the exports, so -Os does not specialize it per entry point).
+  (def- blur-u8 ((g GrayImg) (sigma f64) (radius i64) (border BorderMode) (lim VisionLimits)) -> (res/Result GrayImg str)
+    (match (gray-kernel g sigma radius lim "") ((res/Err e) (res/Err e))
+      ((res/Ok kh)
+       (let ((w (c/grayimg-w g)) (h (c/grayimg-h g)))
+         (res/Ok (c/make-grayimg w h (gauss-strip-u8 (c/grayimg-data g) w h 0 h kh (fx- (f64-vec-len kh) 1) border)))))))
   ;; Separable Gaussian blur with explicit radius (0 = auto ceil(3*sigma)), border mode, and VisionLimits.
-  (def vision-gaussian-blur-opts ((g GrayImg) (sigma f64) (radius i64) (border BorderMode) (lim VisionLimits)) -> (res/Result GrayImg str) (gaussian-blur-u8-impl g sigma radius border lim nil))
+  (def vision-gaussian-blur-opts ((g GrayImg) (sigma f64) (radius i64) (border BorderMode) (lim VisionLimits)) -> (res/Result GrayImg str)
+    (blur-u8 g sigma radius border lim))
   ;; Separable Gaussian blur under default VisionLimits.
-  (def vision-gaussian-blur ((g GrayImg) (sigma f64) (border BorderMode)) -> (res/Result GrayImg str) (gaussian-blur-u8-impl g sigma 0 border (c/vision-default-limits) nil))
+  (def vision-gaussian-blur ((g GrayImg) (sigma f64) (border BorderMode)) -> (res/Result GrayImg str)
+    (blur-u8 g sigma 0 border (c/vision-default-limits)))
+  ;; Shared body of the parallel u8 blurs: one strip per 128 rows, clamped to 8..32.
+  (def- blur-u8-par ((g GrayImg) (sigma f64) (radius i64) (border BorderMode) (lim VisionLimits)) -> (res/Result GrayImg str)
+    (match (gray-kernel g sigma radius lim "") ((res/Err e) (res/Err e))
+      ((res/Ok kh)
+       (let* ((w (c/grayimg-w g)) (h (c/grayimg-h g)) (px (fx* w h)) (src (c/grayimg-data g)) (r (fx- (f64-vec-len kh) 1)))
+         (res/Ok (c/make-grayimg w h
+                   (par-rows u8-vec c/concat-u8-strips (or (fx< h 32) (fx< px 32768)) h px (c/clamp-i64 (fx/ (fx+ h 127) 128) 8 32)
+                     a b (gauss-strip-u8 src w h a b kh r border))))))))
   ;; Parallel pmap-vec separable Gaussian blur (bit-exact with vision-gaussian-blur-opts).
-  (def vision-gaussian-blur-par-opts ((g GrayImg) (sigma f64) (radius i64) (border BorderMode) (lim VisionLimits)) -> (res/Result GrayImg str) (gaussian-blur-u8-impl g sigma radius border lim t))
+  (def vision-gaussian-blur-par-opts ((g GrayImg) (sigma f64) (radius i64) (border BorderMode) (lim VisionLimits)) -> (res/Result GrayImg str)
+    (blur-u8-par g sigma radius border lim))
   ;; Parallel pmap-vec separable Gaussian blur under default VisionLimits (bit-exact with vision-gaussian-blur).
-  (def vision-gaussian-blur-par ((g GrayImg) (sigma f64) (border BorderMode)) -> (res/Result GrayImg str) (gaussian-blur-u8-impl g sigma 0 border (c/vision-default-limits) t))
-  ;; Shared float-output Gaussian blur from GrayImg (used by Canny and high-precision SciPy/NumPy checks).
-  (def- gaussian-blur-f64-impl ((g GrayImg) (sigma f64) (radius i64) (border BorderMode) (lim VisionLimits) (par-p bool)) -> (res/Result f64-vec str)
-    (match (c/vision-check-gray g lim) ((res/Err e) (res/Err e))
-      ((res/Ok px)
-       (match (build-gauss-half sigma radius lim) ((res/Err e) (res/Err e))
-         ((res/Ok kh)
-          (let* ((w (c/grayimg-w g)) (h (c/grayimg-h g)) (src (c/grayimg-data g)) (r (fx- (f64-vec-len kh) 1)))
-            (if (and par-p (fx>= h 32) (fx>= px 32768))
-              (let* ((ranges (c/make-strip-ranges h (c/choose-par-strips h px 16 524288)))
-                     (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> f64-vec (gauss-strip-f64 src w h (car rg) (cdr rg) kh r border)) ranges)))
-                (res/Ok (c/concat-f64-strips strips px)))
-              (res/Ok (gauss-strip-f64 src w h 0 h kh r border)))))))))
+  (def vision-gaussian-blur-par ((g GrayImg) (sigma f64) (border BorderMode)) -> (res/Result GrayImg str)
+    (blur-u8-par g sigma 0 border (c/vision-default-limits)))
   ;; Separable Gaussian blur returning unquantized f64 pixel intensities.
-  (def vision-gaussian-blur-f64 ((g GrayImg) (sigma f64) (border BorderMode)) -> (res/Result f64-vec str) (gaussian-blur-f64-impl g sigma 0 border (c/vision-default-limits) nil))
+  (def vision-gaussian-blur-f64 ((g GrayImg) (sigma f64) (border BorderMode)) -> (res/Result f64-vec str)
+    (match (gray-kernel g sigma 0 (c/vision-default-limits) "") ((res/Err e) (res/Err e))
+      ((res/Ok kh)
+       (let ((h (c/grayimg-h g)))
+         (res/Ok (gauss-strip-f64 (c/grayimg-data g) (c/grayimg-w g) h 0 h kh (fx- (f64-vec-len kh) 1) border))))))
+  ;; Body of vision-gaussian-blur-f64-par.
+  (def- blur-f64-par ((g GrayImg) (sigma f64) (border BorderMode)) -> (res/Result f64-vec str)
+    (match (gray-kernel g sigma 0 (c/vision-default-limits) "") ((res/Err e) (res/Err e))
+      ((res/Ok kh)
+       (let* ((w (c/grayimg-w g)) (h (c/grayimg-h g)) (px (fx* w h)) (src (c/grayimg-data g)) (r (fx- (f64-vec-len kh) 1)))
+         (res/Ok (par-rows f64-vec c/concat-f64-strips (or (fx< h 32) (fx< px 32768)) h px (c/choose-par-strips h px 16 524288)
+                   a b (gauss-strip-f64 src w h a b kh r border)))))))
   ;; Parallel pmap-vec separable Gaussian blur returning unquantized f64 pixel intensities.
-  (def vision-gaussian-blur-f64-par ((g GrayImg) (sigma f64) (border BorderMode)) -> (res/Result f64-vec str) (gaussian-blur-f64-impl g sigma 0 border (c/vision-default-limits) t))
-  ;; Executes sequential or single-fork pmap-vec separable Gaussian blur over an f64-vec plane.
-  (def- blur-f64-buf-run ((src f64-vec) (w i64) (h i64) (kh f64-vec) (r i64) (border BorderMode) (px i64) (par-p bool)) -> f64-vec
-    (if (and par-p (fx>= h 32) (fx>= px 32768))
-      (let* ((ranges (c/make-strip-ranges h (c/choose-par-strips h px 16 524288)))
-             (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> f64-vec (gauss-strip-f64-buf src w h (car rg) (cdr rg) kh r border)) ranges)))
-        (c/concat-f64-strips strips px))
-      (gauss-strip-f64-buf src w h 0 h kh r border)))
-  ;; Separable Gaussian blur operating directly on a validated w x h f64-vec buffer (lazy overflow fallback up to DBL_MAX).
-  (def- gaussian-blur-f64-buf-impl ((buf f64-vec) (w i64) (h i64) (sigma f64) (border BorderMode) (lim VisionLimits) (par-p bool)) -> (res/Result f64-vec str)
-    (match (c/vision-check-gray-dims w h lim) ((res/Err e) (res/Err e))
-      ((res/Ok px)
-       (cond
-         ((not (fx= (f64-vec-len buf) px)) (res/Err "vision: f64 buffer length mismatch"))
-         ((not (fbuf-all-finite? buf px)) (res/Err "vision: f64 buffer contains non-finite value"))
-         (t (match (build-gauss-half sigma 0 lim) ((res/Err e) (res/Err e))
-              ((res/Ok kh)
-               (let* ((r (fx- (f64-vec-len kh) 1)) (raw (blur-f64-buf-run buf w h kh r border px par-p)))
-                 (if (fbuf-all-finite? raw px) (res/Ok raw)
-                   (res/Ok (unscale-f64-8 (blur-f64-buf-run (f64-vec-scale buf 0.125) w h kh r border px par-p) (f64-vec-make px 0.0) 0 px)))))))))))
+  (def vision-gaussian-blur-f64-par ((g GrayImg) (sigma f64) (border BorderMode)) -> (res/Result f64-vec str)
+    (blur-f64-par g sigma border))
+  ;; Validates a w x h f64 plane and builds its half-kernel.
+  (defmacro buf-kernel (buf w h sigma lim)
+    `(let ((bk--l ,lim))
+       (match (c/vision-check-gray-dims ,w ,h bk--l) ((res/Err e) (res/Err e))
+         ((res/Ok px)
+          (cond
+            ((not (fx= (f64-vec-len ,buf) px)) (res/Err "vision: f64 buffer length mismatch"))
+            ((not (fbuf-all-finite? ,buf px)) (res/Err "vision: f64 buffer contains non-finite value"))
+            (t (build-gauss-half ,sigma 0 bk--l)))))))
+  ;; Gaussian blur of a whole f64 plane as one strip.
+  (def- blur-buf-seq ((buf f64-vec) (w i64) (h i64) (kh f64-vec) (border BorderMode)) -> f64-vec
+    (gauss-strip-f64-buf buf w h 0 h kh (fx- (f64-vec-len kh) 1) border))
+  ;; Gaussian blur of a whole f64 plane in pmap-vec strips (small planes stay sequential).
+  (def- blur-buf-par ((buf f64-vec) (w i64) (h i64) (kh f64-vec) (border BorderMode)) -> f64-vec
+    (let ((px (fx* w h)) (r (fx- (f64-vec-len kh) 1)))
+      (par-rows f64-vec c/concat-f64-strips (or (fx< h 32) (fx< px 32768)) h px (c/choose-par-strips h px 16 524288)
+        a b (gauss-strip-f64-buf buf w h a b kh r border))))
+  ;; Blurs a validated w x h f64 plane with blur, retrying at 1/8 scale when an intermediate sum overflowed (up to DBL_MAX).
+  (defmacro blur-buf-opts (blur buf w h sigma border lim)
+    `(match (buf-kernel ,buf ,w ,h ,sigma ,lim) ((res/Err e) (res/Err e))
+       ((res/Ok kh)
+        (let ((raw (,blur ,buf ,w ,h kh ,border)) (px (fx* ,w ,h)))
+          (res/Ok (if (fbuf-all-finite? raw px) raw
+                    (unscale-f64-8 (,blur (f64-vec-scale ,buf 0.125) ,w ,h kh ,border) (f64-vec-make px 0.0) 0 px)))))))
+  ;; Shared body of the sequential f64-plane blurs.
+  (def- buf-seq ((buf f64-vec) (w i64) (h i64) (sigma f64) (border BorderMode) (lim VisionLimits)) -> (res/Result f64-vec str)
+    (blur-buf-opts blur-buf-seq buf w h sigma border lim))
   ;; Sequential separable Gaussian blur over an f64-vec plane under explicit limits.
-  (def vision-gaussian-blur-f64-buf-opts ((buf f64-vec) (w i64) (h i64) (sigma f64) (border BorderMode) (lim VisionLimits)) -> (res/Result f64-vec str) (gaussian-blur-f64-buf-impl buf w h sigma border lim nil))
+  (def vision-gaussian-blur-f64-buf-opts ((buf f64-vec) (w i64) (h i64) (sigma f64) (border BorderMode) (lim VisionLimits)) -> (res/Result f64-vec str)
+    (buf-seq buf w h sigma border lim))
   ;; Sequential separable Gaussian blur over an f64-vec plane under default limits.
-  (def vision-gaussian-blur-f64-buf ((buf f64-vec) (w i64) (h i64) (sigma f64) (border BorderMode)) -> (res/Result f64-vec str) (gaussian-blur-f64-buf-impl buf w h sigma border (c/vision-default-limits) nil))
+  (def vision-gaussian-blur-f64-buf ((buf f64-vec) (w i64) (h i64) (sigma f64) (border BorderMode)) -> (res/Result f64-vec str)
+    (buf-seq buf w h sigma border (c/vision-default-limits)))
+  ;; Shared body of the parallel f64-plane blurs.
+  (def- buf-par ((buf f64-vec) (w i64) (h i64) (sigma f64) (border BorderMode) (lim VisionLimits)) -> (res/Result f64-vec str)
+    (blur-buf-opts blur-buf-par buf w h sigma border lim))
   ;; Parallel pmap-vec separable Gaussian blur over an f64-vec plane under explicit limits.
-  (def vision-gaussian-blur-f64-buf-par-opts ((buf f64-vec) (w i64) (h i64) (sigma f64) (border BorderMode) (lim VisionLimits)) -> (res/Result f64-vec str) (gaussian-blur-f64-buf-impl buf w h sigma border lim t))
+  (def vision-gaussian-blur-f64-buf-par-opts ((buf f64-vec) (w i64) (h i64) (sigma f64) (border BorderMode) (lim VisionLimits)) -> (res/Result f64-vec str)
+    (buf-par buf w h sigma border lim))
   ;; Parallel pmap-vec separable Gaussian blur over an f64-vec plane under default limits.
-  (def vision-gaussian-blur-f64-buf-par ((buf f64-vec) (w i64) (h i64) (sigma f64) (border BorderMode)) -> (res/Result f64-vec str) (gaussian-blur-f64-buf-impl buf w h sigma border (c/vision-default-limits) t))
+  (def vision-gaussian-blur-f64-buf-par ((buf f64-vec) (w i64) (h i64) (sigma f64) (border BorderMode)) -> (res/Result f64-vec str)
+    (buf-par buf w h sigma border (c/vision-default-limits)))
   ;; Blurs RGB channels of RGBA strip [y0, y1) in one SIMD deinterleave -> 3x gauss-strip-u8 -> SIMD interleave pass.
-  (def- gauss-rgba-strip ((src u8-vec) (w i64) (h i64) (y0 i64) (y1 i64) (kh f64-vec) (r i64) (border BorderMode)) -> u8-vec
-    (let* ((hr (c/strip-halo-rows y0 y1 h r border)) (sy0 (car hr)) (sy1 (cdr hr))
+  (def- gauss-rgba-strip ((src u8-vec) (w i64) (h i64) (y0 i64) (y1 i64) (kh f64-vec) (border BorderMode)) -> u8-vec
+    (let* ((r (fx- (f64-vec-len kh) 1)) (hr (c/strip-halo-rows y0 y1 h r border)) (sy0 (car hr)) (sy1 (cdr hr))
            (sh (fx- sy1 sy0)) (sn (fx* sh w)) (oh (fx- y1 y0)) (on (fx* oh w)) (ly0 (fx- y0 sy0)) (ly1 (fx- y1 sy0))
            (planes (u8-vec-deinterleave (u8-vec-make (fxshl sn 2) 0) 0 sn src (fxshl (fx* sy0 w) 2) 4 sn))
            (rb (gauss-strip-u8 (c/copy-u8-span (u8-vec-make sn 0) 0 planes 0 sn) w sh ly0 ly1 kh r border))
@@ -580,24 +574,27 @@
            ((p1 !u8-vec) (c/copy-u8-span p0 on gb 0 on)) ((p2 !u8-vec) (c/copy-u8-span p1 (fxshl on 1) bb 0 on))
            (op (c/copy-u8-span p2 (fx* on 3) planes (fx+ (fx* sn 3) (fx* ly0 w)) on)))
       (u8-vec-interleave (u8-vec-make (fxshl on 2) 0) 0 op 0 on 4 on)))
-  ;; Applies Gaussian blur per channel to an RgbaImg (preserving alpha unchanged; single-fork pmap-vec when par-p).
-  (def- gaussian-blur-rgba-impl ((im RgbaImg) (sigma f64) (border BorderMode) (par-p bool)) -> (res/Result RgbaImg str)
-    (let ((lim (c/vision-default-limits)))
-      (match (c/vision-check-rgba im lim) ((res/Err e) (res/Err e))
-        ((res/Ok nb)
-         (match (build-gauss-half sigma 0 lim) ((res/Err e) (res/Err e))
-           ((res/Ok kh)
-            (let* ((w (c/rgbaimg-w im)) (h (c/rgbaimg-h im)) (px (fx* w h)) (src (c/rgbaimg-data im)) (r (fx- (f64-vec-len kh) 1)))
-              (if (and par-p (fx>= h 32) (fx>= px 32768))
-                (let* ((ranges (c/make-strip-ranges h (c/choose-par-strips h px 16 524288)))
-                       (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec (gauss-rgba-strip src w h (car rg) (cdr rg) kh r border)) ranges)))
-                  (res/Ok (c/make-rgbaimg w h (c/concat-u8-strips strips nb))))
-                (res/Ok (c/make-rgbaimg w h (gauss-rgba-strip src w h 0 h kh r border)))))))))))
+  ;; Validates im under the default limits and builds its half-kernel.
+  (defmacro rgba-kernel (im sigma)
+    `(let ((lim (c/vision-default-limits)))
+       (match (c/vision-check-rgba ,im lim) ((res/Err e) (res/Err e)) ((res/Ok _) (build-gauss-half ,sigma 0 lim)))))
   ;; Separable Gaussian blur over RGB channels of an RgbaImg (alpha preserved).
-  (def vision-gaussian-blur-rgba ((im RgbaImg) (sigma f64) (border BorderMode)) -> (res/Result RgbaImg str) (gaussian-blur-rgba-impl im sigma border nil))
+  (def vision-gaussian-blur-rgba ((im RgbaImg) (sigma f64) (border BorderMode)) -> (res/Result RgbaImg str)
+    (match (rgba-kernel im sigma) ((res/Err e) (res/Err e))
+      ((res/Ok kh)
+       (let ((w (c/rgbaimg-w im)) (h (c/rgbaimg-h im)))
+         (res/Ok (c/make-rgbaimg w h (gauss-rgba-strip (c/rgbaimg-data im) w h 0 h kh border)))))))
+  ;; Body of vision-gaussian-blur-rgba-par.
+  (def- blur-rgba-par ((im RgbaImg) (sigma f64) (border BorderMode)) -> (res/Result RgbaImg str)
+    (match (rgba-kernel im sigma) ((res/Err e) (res/Err e))
+      ((res/Ok kh)
+       (let* ((w (c/rgbaimg-w im)) (h (c/rgbaimg-h im)) (px (fx* w h)) (src (c/rgbaimg-data im)))
+         (res/Ok (c/make-rgbaimg w h
+                   (par-rows u8-vec c/concat-u8-strips (or (fx< h 32) (fx< px 32768)) h (fxshl px 2) (c/choose-par-strips h px 16 524288)
+                     a b (gauss-rgba-strip src w h a b kh border))))))))
   ;; Parallel pmap-vec Gaussian blur over RGB channels of an RgbaImg (alpha preserved).
   (def vision-gaussian-blur-rgba-par ((im RgbaImg) (sigma f64) (border BorderMode)) -> (res/Result RgbaImg str)
-    (gaussian-blur-rgba-impl im sigma border t))
+    (blur-rgba-par im sigma border))
   ;; 8-wide ZMM general horizontal tap accumulator dst[doff+x] += kj * src[x+j].
   (def- hconv-gen-acc1 ((src &f64-vec) (dst !f64-vec) (doff i64) (x i64) (cw i64) (j i64) (kj f64)) -> !f64-vec
     (if (fx>= x cw) dst
@@ -710,8 +707,8 @@
                      (fx+ (i32-vec-ref p w) (fx- (i32-vec-ref p (fx- w 1)) (i32-vec-ref p (fx+ (fx- period rem) 1)))))))
         (fx+ (fx* q sp) part))))
   ;; Evaluates exact O(1) 1D reflected box window sum [x-r .. x+r] directly from borrowed row prefix sum p.
-  (def- box-hsum-reflect ((p &i32-vec) (x i64) (w i64) (r i64)) -> i64
-    (fx- (box-reflect-prefix p w (fx+ (fx+ x r) 1)) (box-reflect-prefix p w (fx- x r))))
+  (defmacro box-hsum-reflect (p x w r)
+    `(fx- (box-reflect-prefix ,p ,w (fx+ (fx+ ,x ,r) 1)) (box-reflect-prefix ,p ,w (fx- ,x ,r))))
   ;; Fast interior horizontal box sum loop for x in [x, xend) where [x-r, x+r] is strictly in-bounds (hsum param 0 PWF).
   (def- box-hrow-in ((hsum !i32-vec) (p &i32-vec) (hoff i64) (x i64) (xend i64) (r i64) (r1 i64)) -> !i32-vec
     (if (fx>= x xend) hsum
@@ -780,29 +777,34 @@
     (let* ((hr (c/strip-halo-rows y0 y1 h r border)) (sy0 (car hr)) (sy1 (cdr hr))
            (hsum (box-hpass-range src w sy0 sy1 sy0 r border (i32-vec-make (fx+ w 1) 0) (i32-vec-make (fx* (fx- sy1 sy0) w) 0))))
       (box-vstrip hsum sy0 w h y0 y1 r border)))
-  ;; Shared validated O(1)-per-pixel box blur implementation (single-fork fused H+V pmap-vec when par-p).
-  (def- box-blur-impl ((g GrayImg) (radius i64) (border BorderMode) (lim VisionLimits) (par-p bool)) -> (res/Result GrayImg str)
-    (match (c/vision-check-gray g lim) ((res/Err e) (res/Err e))
-      ((res/Ok px)
-       (match (c/vision-check-radius radius lim 1024) ((res/Err e) (res/Err e))
-         ((res/Ok r)
-          (let ((w (c/grayimg-w g)) (h (c/grayimg-h g)) (src (c/grayimg-data g)))
-            (cond
-              ((fx= r 0) (res/Ok (c/make-grayimg w h (c/copy-u8-span (u8-vec-make px 0) 0 src 0 px))))
-              ((and par-p (fx>= h 32) (fx>= px 32768))
-               (let* ((nb (c/choose-par-strips h px 16 524288)) (ranges (c/make-strip-ranges h nb)))
-                 (if (fx<= (fx* (fx* r nb) 8) h)
-                   (res/Ok (c/make-grayimg w h (c/concat-u8-strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec (box-hv-strip src w h (car rg) (cdr rg) r border)) ranges) px)))
-                   (let ((hsum (box-hpass-range src w 0 h 0 r border (i32-vec-make (fx+ w 1) 0) (i32-vec-make px 0))))
-                     (res/Ok (c/make-grayimg w h (c/concat-u8-strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec (box-vstrip hsum 0 w h (car rg) (cdr rg) r border)) ranges) px)))))))
-              (t (let ((hsum (box-hpass-range src w 0 h 0 r border (i32-vec-make (fx+ w 1) 0) (i32-vec-make px 0))))
-                   (res/Ok (c/make-grayimg w h (box-vstrip hsum 0 w h 0 h r border))))))))))))
+  ;; Shared body of the sequential box blurs.
+  (def- box-seq ((g GrayImg) (radius i64) (border BorderMode) (lim VisionLimits)) -> (res/Result GrayImg str)
+    (match (gray-radius g radius lim 1024) ((res/Err e) (res/Err e))
+      ((res/Ok r)
+       (let ((w (c/grayimg-w g)) (h (c/grayimg-h g)))
+         (res/Ok (if (fx= r 0) g (c/make-grayimg w h (box-hv-strip (c/grayimg-data g) w h 0 h r border))))))))
   ;; Fast O(1)-per-pixel separable box blur under explicit limits.
-  (def vision-box-blur-opts ((g GrayImg) (radius i64) (border BorderMode) (lim VisionLimits)) -> (res/Result GrayImg str) (box-blur-impl g radius border lim nil))
+  (def vision-box-blur-opts ((g GrayImg) (radius i64) (border BorderMode) (lim VisionLimits)) -> (res/Result GrayImg str)
+    (box-seq g radius border lim))
   ;; Fast O(1)-per-pixel separable box blur under default limits.
-  (def vision-box-blur ((g GrayImg) (radius i64) (border BorderMode)) -> (res/Result GrayImg str) (box-blur-impl g radius border (c/vision-default-limits) nil))
+  (def vision-box-blur ((g GrayImg) (radius i64) (border BorderMode)) -> (res/Result GrayImg str)
+    (box-seq g radius border (c/vision-default-limits)))
+  ;; Body of vision-box-blur-par: fused H+V strips while their halos stay small, else vertical strips over shared row sums.
+  (def- box-par ((g GrayImg) (radius i64) (border BorderMode)) -> (res/Result GrayImg str)
+    (match (gray-radius g radius (c/vision-default-limits) 1024) ((res/Err e) (res/Err e))
+      ((res/Ok r)
+       (let* ((w (c/grayimg-w g)) (h (c/grayimg-h g)) (px (fx* w h)) (src (c/grayimg-data g)) (nb (c/choose-par-strips h px 16 524288))
+              (small? (or (fx< h 32) (fx< px 32768))))
+         (res/Ok
+           (if (fx= r 0) g
+             (c/make-grayimg w h
+               (if (or small? (fx<= (fx* (fx* r nb) 8) h))
+                 (par-rows u8-vec c/concat-u8-strips small? h px nb a b (box-hv-strip src w h a b r border))
+                 (let ((hsum (box-hpass-range src w 0 h 0 r border (i32-vec-make (fx+ w 1) 0) (i32-vec-make px 0))))
+                   (par-rows u8-vec c/concat-u8-strips nil h px nb a b (box-vstrip hsum 0 w h a b r border)))))))))))
   ;; Parallel pmap-vec O(1)-per-pixel box blur (bit-exact with vision-box-blur).
-  (def vision-box-blur-par ((g GrayImg) (radius i64) (border BorderMode)) -> (res/Result GrayImg str) (box-blur-impl g radius border (c/vision-default-limits) t))
+  (def vision-box-blur-par ((g GrayImg) (radius i64) (border BorderMode)) -> (res/Result GrayImg str)
+    (box-par g radius border))
   ;; ---------------------------------------------------------------------------
   ;; Sobel and Scharr 3x3 Gradients
   ;; ---------------------------------------------------------------------------
@@ -871,14 +873,11 @@
       ((res/Ok px)
        (let ((w (c/grayimg-w g)) (h (c/grayimg-h g)) (src (c/grayimg-data g)))
          (if (and (fx>= h 32) (fx>= px 32768))
-           (let* ((nb (c/choose-par-strips h px 16 524288))
-                  (ranges (c/make-strip-ranges h nb))
-                  (ns (vec-len ranges))
-                  (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> f64-vec
-                                      (let ((n (fx* (fx- (cdr rg) (car rg)) w)))
-                                        (sobel-packed-loop src w h (car rg) (cdr rg) (car rg) 0 n 1 2
-                                          (f64-vec-make (fxshl n 2) 0.0))))
-                                    ranges))
+           (let* ((strips (pmap-vec (lambda ((rg (pair i64 i64))) -> f64-vec
+                                      (let* ((a (car rg)) (b (cdr rg)) (n (fx* (fx- b a) w)))
+                                        (sobel-packed-loop src w h a b a 0 n 1 2 (f64-vec-make (fxshl n 2) 0.0))))
+                                    (c/make-strip-ranges h (c/choose-par-strips h px 16 524288))))
+                  (ns (vec-len strips))
                   (gx (unpack-sobel-plane strips 0 0 ns (f64-vec-make px 0.0) 0))
                   (gy (unpack-sobel-plane strips 1 0 ns (f64-vec-make px 0.0) 0))
                   (mg (unpack-sobel-plane strips 2 0 ns (f64-vec-make px 0.0) 0))
@@ -994,10 +993,11 @@
              ((b1 !f64-vec) (vconv6-2r-s648 bbuf hbuf 3240 x0 xe (f64-vec-ref kh 0) (f64-vec-ref kh 1) (f64-vec-ref kh 2)
                               (f64-vec-ref kh 3) (f64-vec-ref kh 4) (f64-vec-ref kh 5))))
         (canny-r5-vblur-sub b1 hbuf (fx+ s 2) send sx se kh))))
-  (def- canny-r5-vblur-go ((bbuf !f64-vec) (hbuf &f64-vec) (s i64) (send i64) (bw i64) (kh f64-vec)) -> !f64-vec
-    (let* ((mid (c/min-i64 256 bw))
-           ((b1 !f64-vec) (canny-r5-vblur-sub bbuf hbuf s send 0 mid kh)))
-      (if (fx< mid bw) (canny-r5-vblur-sub b1 hbuf s send mid bw kh) b1)))
+  ;; Radius-5 Canny vertical blur of rows s..send in two column tiles, the first 256 wide, to stay in L1.
+  (defmacro canny-r5-vblur-go (bbuf hbuf s send bw kh)
+    `(let* ((vg--s ,s) (vg--e ,send) (vg--m (c/min-i64 256 ,bw))
+            ((vg--b !f64-vec) (canny-r5-vblur-sub ,bbuf ,hbuf vg--s vg--e 0 vg--m ,kh)))
+       (if (fx< vg--m ,bw) (canny-r5-vblur-sub vg--b ,hbuf vg--s vg--e vg--m ,bw ,kh) vg--b)))
   ;; Zero-TLS (8-param) stride-648 sparse bit-drain 4-dir NMS for r=5 hot path (0 %gs: spills!).
   (def- canny-nms-r5-bits ((dst !u8-vec) (bbuf &f64-vec) (mbuf &f64-vec) (rc i64) (doff i64) (x0 i64) (mask i64) (high2 f64)) -> !u8-vec
     (if (fx= mask 0) dst
@@ -1096,7 +1096,7 @@
                      kh low2 high2 rbuf (copy-row-f64! hbuf (fx- ho 648) ho 0 bw) bbuf mbuf))
                  (let* ((cy (c/clamp-i64 gy 0 (fx- h 1)))
                         ((r1 !f64-vec) (pad-clamp-row! rbuf src (fx* cy w) w bx0 bw 5))
-                        ((h1 !f64-vec) (hconv-sym6-zk hbuf r1 (fx* hs 648) bw kh)))
+                        ((h1 !f64-vec) (hconv-sym6-k hbuf r1 (fx* hs 648) bw 5 kh)))
                    (canny-r5-tile-y dst src geom yspan y xpack npack (fx+ st 2)
                      kh low2 high2 r1 h1 bbuf mbuf))))
              (let* ((nx0 (fxshr npack 10))
@@ -1179,10 +1179,6 @@
              (let* ((by0 (c/max-i64 0 (fx- ya 2))) (by1 (c/min-i64 h (fx+ yb 2)))
                     (blur (gauss-strip-f64 src w h by0 by1 kh r 'clamp)))
                (canny-blur-win-go blur by0 w h y0 ya yb (fx- ya 1) low2 high2 (f64-vec-make (fx* 3 w) 0.0) dst))))))))
-  ;; Shared-return wrapper of canny-nms-into for pmap-vec parallel strips.
-  (def- canny-nms-tile ((src u8-vec) (w i64) (h i64) (y0 i64) (y1 i64) (kh f64-vec) (r i64)
-                        (low2 f64) (high2 f64)) -> u8-vec
-    (canny-nms-into src w h y0 y1 kh r low2 high2))
   ;; Concatenates parallel u8-vec strips directly into an affine !u8-vec for zero-copy in-place hysteresis.
   (def- concat-u8-uniq ((strips (vec u8-vec)) (i i64) (n i64) (dst !u8-vec) (off i64)) -> !u8-vec
     (if (fx>= i n)
@@ -1279,51 +1275,51 @@
     (if (fx>= i px)
       edges
       (canny-clear-weak (u8-vec-set edges i (fxand (fx- 0 (fxand (u8-vec-ref edges i) 1)) 255)) (fx+ i 1) px)))
-  ;; Shared validated Canny edge detector with streaming ring-buffer ZMM frontend and O(1)-stack hysteresis.
-  (def- canny-impl ((g GrayImg) (sigma f64) (low f64) (high f64) (lim VisionLimits)
-                    (par-p bool)) -> (res/Result GrayImg str)
-    (match (c/vision-check-gray g lim)
-      ((res/Err e) (res/Err e))
-      ((res/Ok px)
-       (cond
-         ((or (not (c/f64-finite? low)) (not (c/f64-finite? high)))
-          (res/Err "vision: canny thresholds must be finite"))
-         ((or (f64< low 0.0) (f64< high 0.0)) (res/Err "vision: canny thresholds must be non-negative"))
-         ((f64> low high) (res/Err "vision: canny low threshold must not exceed high threshold"))
-         (t (match (build-gauss-half sigma 0 lim)
-              ((res/Err e) (res/Err e))
-              ((res/Ok kh)
-               (let ((w (c/grayimg-w g)) (h (c/grayimg-h g)) (src (c/grayimg-data g)) (r (fx- (f64-vec-len kh) 1)))
-                 (if (or (fx< w 3) (fx< h 3))
-                   (res/Ok (c/make-grayimg w h (u8-vec-make px 0)))
-                   (let* ((low2 (f64* low low))
-                          (high2 (f64* high high))
-                          ((edges !u8-vec)
-                           (if (and par-p (fx>= h 32) (fx>= px 32768))
-                             (let* ((nb (c/choose-par-strips h px 16 524288))
-                                    (ranges (c/make-strip-ranges h nb))
-                                    (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
-                                                        (canny-nms-tile src w h (car rg) (cdr rg) kh r low2 high2))
-                                                      ranges)))
-                               (concat-u8-uniq strips 0 (vec-len strips) (u8-vec-make px 0) 0))
-                             (canny-nms-into src w h 0 h kh r low2 high2)))
-                          (init-cap (c/min-i64 px 65536))
-                          (p-end (fx- px w))
-                          (px64 (if (fx>= p-end 64) (fx- p-end 63) w))
-                          ((tracked !u8-vec) (canny-seed-go edges w 0 px64 p-end (i32-vec-make init-cap 0) 0 init-cap w)))
-                     (res/Ok (c/make-grayimg w h (canny-clear-weak tracked w p-end)))))))))))))
+  ;; Error text for bad Canny thresholds, or "" when they are usable.
+  (def- canny-err ((low f64) (high f64)) -> str
+    (cond
+      ((or (not (c/f64-finite? low)) (not (c/f64-finite? high))) "vision: canny thresholds must be finite")
+      ((or (f64< low 0.0) (f64< high 0.0)) "vision: canny thresholds must be non-negative")
+      ((f64> low high) "vision: canny low threshold must not exceed high threshold")
+      (t "")))
+  ;; Tracks weak edges of the w-wide px-byte affine plane edges connected to strong ones with O(1)-stack hysteresis and
+  ;; drops the rest.
+  (defmacro canny-track (w px edges)
+    `(let* ((init-cap (c/min-i64 ,px 65536)) (p-end (fx- ,px ,w)) (px64 (if (fx>= p-end 64) (fx- p-end 63) ,w))
+            ((tracked !u8-vec) (canny-seed-go ,edges ,w 0 px64 p-end (i32-vec-make init-cap 0) 0 init-cap ,w)))
+       (canny-clear-weak tracked ,w p-end)))
+  ;; Shared body of the sequential Canny detectors.
+  (def- canny-seq ((g GrayImg) (sigma f64) (low f64) (high f64) (lim VisionLimits)) -> (res/Result GrayImg str)
+    (match (gray-kernel g sigma 0 lim (canny-err low high)) ((res/Err e) (res/Err e))
+      ((res/Ok kh)
+       (let ((w (c/grayimg-w g)) (h (c/grayimg-h g)))
+         (res/Ok (c/make-grayimg w h
+                   (canny-track w (fx* w h)
+                     (canny-nms-into (c/grayimg-data g) w h 0 h kh (fx- (f64-vec-len kh) 1) (f64* low low) (f64* high high)))))))))
   ;; Full Canny edge detector under explicit VisionLimits.
   (def vision-canny-opts ((g GrayImg) (sigma f64) (low f64) (high f64) (lim VisionLimits)) -> (res/Result GrayImg str)
-    (canny-impl g sigma low high lim nil))
+    (canny-seq g sigma low high lim))
   ;; Full Canny edge detector (Gaussian -> Sobel -> 4-dir NMS -> iterative hysteresis) under default limits.
   (def vision-canny ((g GrayImg) (sigma f64) (low f64) (high f64)) -> (res/Result GrayImg str)
-    (canny-impl g sigma low high (c/vision-default-limits) nil))
+    (canny-seq g sigma low high (c/vision-default-limits)))
+  ;; Shared body of the parallel Canny detectors: pmap-vec strips joined into one affine buffer for in-place hysteresis.
+  (def- canny-par ((g GrayImg) (sigma f64) (low f64) (high f64) (lim VisionLimits)) -> (res/Result GrayImg str)
+    (match (gray-kernel g sigma 0 lim (canny-err low high)) ((res/Err e) (res/Err e))
+      ((res/Ok kh)
+       (let* ((w (c/grayimg-w g)) (h (c/grayimg-h g)) (px (fx* w h)) (src (c/grayimg-data g))
+              (r (fx- (f64-vec-len kh) 1)) (low2 (f64* low low)) (high2 (f64* high high))
+              ((edges !u8-vec)
+               (if (or (fx< h 32) (fx< px 32768)) (canny-nms-into src w h 0 h kh r low2 high2)
+                 (let ((strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec (canny-nms-into src w h (car rg) (cdr rg) kh r low2 high2))
+                                         (c/make-strip-ranges h (c/choose-par-strips h px 16 524288)))))
+                   (concat-u8-uniq strips 0 (vec-len strips) (u8-vec-make px 0) 0)))))
+         (res/Ok (c/make-grayimg w h (canny-track w px edges)))))))
   ;; Parallel pmap-vec Canny edge detector under explicit VisionLimits (bit-exact with vision-canny-opts).
   (def vision-canny-par-opts ((g GrayImg) (sigma f64) (low f64) (high f64) (lim VisionLimits)) -> (res/Result GrayImg str)
-    (canny-impl g sigma low high lim t))
+    (canny-par g sigma low high lim))
   ;; Parallel pmap-vec Canny edge detector under default limits (bit-exact with vision-canny).
   (def vision-canny-par ((g GrayImg) (sigma f64) (low f64) (high f64)) -> (res/Result GrayImg str)
-    (canny-impl g sigma low high (c/vision-default-limits) t))
+    (canny-par g sigma low high (c/vision-default-limits)))
   ;; ---------------------------------------------------------------------------
   ;; Edge-Preserving Bilateral Filter (Precomputed Spatial & 256-entry Range LUTs)
   ;; ---------------------------------------------------------------------------
@@ -1356,33 +1352,55 @@
     (cond ((fx>= y yend) dst) ((fx>= x w) (bilateral-strip-loop src w h (fx+ y 1) yend ybase 0 r k slut rlut dst))
           (t (let* ((c (u8-vec-ref src (fx+ (fx* y w) x))) (v (bilateral-px-loop src w h x y c r k (fx- 0 r) (fx- 0 r) slut rlut 0.0 0.0)))
                (bilateral-strip-loop src w h y yend ybase (fx+ x 1) r k slut rlut (u8-vec-set dst (fx+ (fx* (fx- y ybase) w) x) v))))))
-  ;; Shared validated bilateral filter implementation enforcing a 300M pixel-tap work budget before allocation.
-  (def- bilateral-impl ((g GrayImg) (radius i64) (sigma-s f64) (sigma-r f64) (lim VisionLimits) (par-p bool)) -> (res/Result GrayImg str)
-    (match (c/vision-check-gray g lim)
-      ((res/Err e) (res/Err e))
-      ((res/Ok px)
-       (match (c/vision-check-radius radius lim 64)
-         ((res/Err e) (res/Err e))
-         ((res/Ok r)
-          (let* ((k (fx+ (fxshl r 1) 1)) (work (c/checked-mul-max px (fx* k k) 300000000)))
-            (cond
-              ((or (not (c/f64-finite? sigma-s)) (c/f64-le sigma-s 0.0)) (res/Err "vision: bilateral sigma-spatial must be finite and positive"))
-              ((or (not (c/f64-finite? sigma-r)) (c/f64-le sigma-r 0.0)) (res/Err "vision: bilateral sigma-range must be finite and positive"))
-              ((fx< work 0) (res/Err "vision: bilateral filter work exceeds budget (300,000,000 pixel-taps)"))
-              ((fx= r 0) (res/Ok (c/make-grayimg (c/grayimg-w g) (c/grayimg-h g) (c/copy-u8-span (u8-vec-make px 0) 0 (c/grayimg-data g) 0 px))))
-              (t (let* ((w (c/grayimg-w g)) (h (c/grayimg-h g)) (src (c/grayimg-data g))
-                        (slut (build-spatial-lut (f64-vec-make (fx* k k) 0.0) (fx- 0 r) (fx- 0 r) r k (f64/ -0.5 (f64* sigma-s sigma-s))))
-                        (rlut (build-range-lut (f64-vec-make 256 0.0) 0 (f64/ -0.5 (f64* sigma-r sigma-r)))))
-                   (if (and par-p (fx>= h 16) (fx>= px 4096))
-                     (let* ((ranges (c/make-strip-ranges h (c/choose-par-strips h px 16 65536)))
-                            (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
-                                                (bilateral-strip-loop src w h (car rg) (cdr rg) (car rg) 0 r k slut rlut (u8-vec-make (fx* (fx- (cdr rg) (car rg)) w) 0))) ranges)))
-                       (res/Ok (c/make-grayimg w h (c/concat-u8-strips strips px))))
-                     (res/Ok (c/make-grayimg w h (bilateral-strip-loop src w h 0 h 0 0 r k slut rlut (u8-vec-make px 0))))))))))))))
-  ;; Edge-preserving bilateral filter wrappers.
-  (def vision-bilateral-opts ((g GrayImg) (radius i64) (sigma-s f64) (sigma-r f64) (lim VisionLimits)) -> (res/Result GrayImg str) (bilateral-impl g radius sigma-s sigma-r lim nil))
-  (def vision-bilateral ((g GrayImg) (radius i64) (sigma-s f64) (sigma-r f64)) -> (res/Result GrayImg str) (bilateral-impl g radius sigma-s sigma-r (c/vision-default-limits) nil))
-  (def vision-bilateral-par ((g GrayImg) (radius i64) (sigma-s f64) (sigma-r f64)) -> (res/Result GrayImg str) (bilateral-impl g radius sigma-s sigma-r (c/vision-default-limits) t))
+  ;; True for a finite positive sigma.
+  (defmacro sigma-ok? (s) `(and (f64> ,s 0.0) (c/f64-finite? ,s)))
+  ;; Error text for bad bilateral sigmas or a filter of px pixels and radius r past the 300M pixel-tap work budget, else "".
+  (defmacro bilateral-err (px r spatial-ok? range-ok?)
+    `(let ((k (fx+ (fxshl ,r 1) 1)))
+       (cond
+         ((not ,spatial-ok?) "vision: bilateral sigma-spatial must be finite and positive")
+         ((not ,range-ok?) "vision: bilateral sigma-range must be finite and positive")
+         ((fx< (c/checked-mul-max ,px (fx* k k) 300000000) 0) "vision: bilateral filter work exceeds budget (300,000,000 pixel-taps)")
+         (t ""))))
+  ;; Spatial (2*r + 1)^2 and 256-entry range weight tables.
+  (defmacro spatial-lut (r sigma)
+    `(let ((k (fx+ (fxshl ,r 1) 1)))
+       (build-spatial-lut (f64-vec-make (fx* k k) 0.0) (fx- 0 ,r) (fx- 0 ,r) ,r k (f64/ -0.5 (f64* ,sigma ,sigma)))))
+  ;; 256-entry bilateral range-weight table for sigma, indexed by absolute difference.
+  (defmacro range-lut (sigma) `(build-range-lut (f64-vec-make 256 0.0) 0 (f64/ -0.5 (f64* ,sigma ,sigma))))
+  ;; Shared body of the sequential bilateral filters.
+  (def- bilateral-seq ((g GrayImg) (radius i64) (sigma-s f64) (sigma-r f64) (lim VisionLimits)) -> (res/Result GrayImg str)
+    (match (gray-radius g radius lim 64) ((res/Err e) (res/Err e))
+      ((res/Ok r)
+       (let* ((w (c/grayimg-w g)) (h (c/grayimg-h g)) (px (fx* w h)) (err (bilateral-err px r (sigma-ok? sigma-s) (sigma-ok? sigma-r))))
+         (cond
+           ((fx> (len err) 0) (res/Err err))
+           ((fx= r 0) (res/Ok g))
+           (t (let ((slut (spatial-lut r sigma-s)) (rlut (range-lut sigma-r)))
+                (res/Ok (c/make-grayimg w h
+                          (bilateral-strip-loop (c/grayimg-data g) w h 0 h 0 0 r (fx+ (fxshl r 1) 1) slut rlut (u8-vec-make px 0)))))))))))
+  ;; Edge-preserving bilateral filter under explicit limits.
+  (def vision-bilateral-opts ((g GrayImg) (radius i64) (sigma-s f64) (sigma-r f64) (lim VisionLimits)) -> (res/Result GrayImg str)
+    (bilateral-seq g radius sigma-s sigma-r lim))
+  ;; Edge-preserving bilateral filter under default limits.
+  (def vision-bilateral ((g GrayImg) (radius i64) (sigma-s f64) (sigma-r f64)) -> (res/Result GrayImg str)
+    (bilateral-seq g radius sigma-s sigma-r (c/vision-default-limits)))
+  ;; Body of vision-bilateral-par.
+  (def- bilateral-par ((g GrayImg) (radius i64) (sigma-s f64) (sigma-r f64)) -> (res/Result GrayImg str)
+    (match (gray-radius g radius (c/vision-default-limits) 64) ((res/Err e) (res/Err e))
+      ((res/Ok r)
+       (let* ((w (c/grayimg-w g)) (h (c/grayimg-h g)) (px (fx* w h)) (src (c/grayimg-data g))
+              (err (bilateral-err px r (sigma-ok? sigma-s) (sigma-ok? sigma-r))))
+         (cond
+           ((fx> (len err) 0) (res/Err err))
+           ((fx= r 0) (res/Ok g))
+           (t (let ((slut (spatial-lut r sigma-s)) (rlut (range-lut sigma-r)))
+                (res/Ok (c/make-grayimg w h
+                          (par-rows u8-vec c/concat-u8-strips (or (fx< h 16) (fx< px 4096)) h px (c/choose-par-strips h px 16 65536)
+                            a b (bilateral-strip-loop src w h a b a 0 r (fx+ (fxshl r 1) 1) slut rlut (u8-vec-make (fx* (fx- b a) w) 0))))))))))))
+  ;; Parallel pmap-vec bilateral filter (bit-exact with vision-bilateral).
+  (def vision-bilateral-par ((g GrayImg) (radius i64) (sigma-s f64) (sigma-r f64)) -> (res/Result GrayImg str)
+    (bilateral-par g radius sigma-s sigma-r))
   ;; Median Filter (19-compare 3x3 Sorting Network + O(r) Huang Sliding Histogram).
   (def- sort2 ((a i64) (b i64)) -> (values i64 i64) (if (fx<= a b) (values a b) (values b a)))
   (def- sort3 ((a i64) (b i64) (c i64)) -> (values i64 i64 i64) (bind (a1 b1) (sort2 a b) (bind (b2 c2) (sort2 b1 c) (bind (a3 b3) (sort2 a1 b2) (values a3 b3 c2)))))
@@ -1422,33 +1440,34 @@
       (let* (((hist !i32-vec) (huang-row-init src w h y (fx- 0 r) r (i32-vec-make 256 0)))
              ((d1 !u8-vec) (huang-find-and-step src w h y 0 r half 0 0 hist dst (fx* (fx- y ybase) w))))
         (huang-strip src w h (fx+ y 1) yend ybase r half d1))))
-  ;; Shared validated median filter implementation.
-  (def- median-impl ((g GrayImg) (radius i64) (lim VisionLimits) (par-p bool)) -> (res/Result GrayImg str)
-    (match (c/vision-check-gray g lim)
-      ((res/Err e) (res/Err e))
-      ((res/Ok px)
-       (match (c/vision-check-radius radius lim 128)
-         ((res/Err e) (res/Err e))
-         ((res/Ok r)
-          (let ((w (c/grayimg-w g)) (h (c/grayimg-h g)) (src (c/grayimg-data g)))
-            (cond
-              ((fx= r 0) (res/Ok (c/make-grayimg w h (c/copy-u8-span (u8-vec-make px 0) 0 src 0 px))))
-              ((fx= r 1)
-               (if (and par-p (fx>= h 32) (fx>= px 32768))
-                 (let* ((ranges (c/make-strip-ranges h (c/choose-par-strips h px 16 524288)))
-                        (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec (median3-strip src w h (car rg) (cdr rg) (car rg) 0 (u8-vec-make (fx* (fx- (cdr rg) (car rg)) w) 0))) ranges)))
-                   (res/Ok (c/make-grayimg w h (c/concat-u8-strips strips px))))
-                 (res/Ok (c/make-grayimg w h (median3-strip src w h 0 h 0 0 (u8-vec-make px 0))))))
-              (t (let* ((k (fx+ (fxshl r 1) 1)) (half (fxshr (fx* k k) 1)))
-                   (if (and par-p (fx>= h 16) (fx>= px 8192))
-                     (let* ((ranges (c/make-strip-ranges h (c/choose-par-strips h px 16 65536)))
-                            (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec (huang-strip src w h (car rg) (cdr rg) (car rg) r half (u8-vec-make (fx* (fx- (cdr rg) (car rg)) w) 0))) ranges)))
-                       (res/Ok (c/make-grayimg w h (c/concat-u8-strips strips px))))
-                     (res/Ok (c/make-grayimg w h (huang-strip src w h 0 h 0 r half (u8-vec-make px 0))))))))))))))
-  ;; Median filter wrappers.
-  (def vision-median-opts ((g GrayImg) (radius i64) (lim VisionLimits)) -> (res/Result GrayImg str) (median-impl g radius lim nil))
-  (def vision-median ((g GrayImg) (radius i64)) -> (res/Result GrayImg str) (median-impl g radius (c/vision-default-limits) nil))
-  (def vision-median-par ((g GrayImg) (radius i64)) -> (res/Result GrayImg str) (median-impl g radius (c/vision-default-limits) t))
+  ;; Filters rows [a, b) into a fresh strip: 3x3 sorting network for r = 1, else the Huang histogram.
+  (defmacro median-rows (src w h r a b)
+    `(let* ((k (fx+ (fxshl ,r 1) 1)) ((dst !u8-vec) (u8-vec-make (fx* (fx- ,b ,a) ,w) 0)))
+       (if (fx= ,r 1) (median3-strip ,src ,w ,h ,a ,b ,a 0 dst) (huang-strip ,src ,w ,h ,a ,b ,a ,r (fxshr (fx* k k) 1) dst))))
+  ;; Shared body of the sequential median filters.
+  (def- median-seq ((g GrayImg) (radius i64) (lim VisionLimits)) -> (res/Result GrayImg str)
+    (match (gray-radius g radius lim 128) ((res/Err e) (res/Err e))
+      ((res/Ok r)
+       (let ((w (c/grayimg-w g)) (h (c/grayimg-h g)))
+         (res/Ok (if (fx= r 0) g (c/make-grayimg w h (median-rows (c/grayimg-data g) w h r 0 h))))))))
+  ;; Median filter under explicit limits.
+  (def vision-median-opts ((g GrayImg) (radius i64) (lim VisionLimits)) -> (res/Result GrayImg str)
+    (median-seq g radius lim))
+  ;; Median filter under default limits.
+  (def vision-median ((g GrayImg) (radius i64)) -> (res/Result GrayImg str) (median-seq g radius (c/vision-default-limits)))
+  ;; Body of vision-median-par. The costlier histogram path forks on smaller images than the 3x3 network.
+  (def- median-par ((g GrayImg) (radius i64)) -> (res/Result GrayImg str)
+    (match (gray-radius g radius (c/vision-default-limits) 128) ((res/Err e) (res/Err e))
+      ((res/Ok r)
+       (let* ((w (c/grayimg-w g)) (h (c/grayimg-h g)) (px (fx* w h)) (src (c/grayimg-data g)) (net? (fx= r 1)))
+         (res/Ok
+           (if (fx= r 0) g
+             (c/make-grayimg w h
+               (par-rows u8-vec c/concat-u8-strips (or (fx< h (if net? 32 16)) (fx< px (if net? 32768 8192))) h px
+                 (c/choose-par-strips h px 16 (if net? 524288 65536)) a b (median-rows src w h r a b)))))))))
+  ;; Parallel pmap-vec median filter (bit-exact with vision-median).
+  (def vision-median-par ((g GrayImg) (radius i64)) -> (res/Result GrayImg str)
+    (median-par g radius))
   ;; Zero-LUT direct 8x-unrolled u8->f64 unpacker & clamp-bordered row unpacker (zero LUT bounds checks & 2 KiB L1d saved!).
   (def- unpack-u8-rem! ((dst !f64-vec) (src u8-vec) (soff i64) (doff i64) (x i64) (n i64)) -> !f64-vec
     (if (fx>= x n) dst (unpack-u8-rem! (f64-vec-set dst (fx+ doff x) (f64 (u8-vec-ref src (fx+ soff x)))) src soff doff (fx+ x 1) n)))
@@ -1530,9 +1549,11 @@
              (q1 (if (f64> (f64- r1 4503599627370496.0) a1) (f64- r1 1.0) r1)) ((o1 !f64-vec) (f64-vec-set dst x q0)))
         (vconv-sym10-2rb (f64-vec-set o1 x2 q1) hbuf o0 (fx+ x 1) xe k6 k7 k8 k9))))
   ;; Dispatches bit-exact 2-pass 2-row r=9 vertical blur passes A (0..5) and B (6..9 + fused clamp-quant) over [x0, xe).
-  (def- vconv-sym10-2r-k ((dst !f64-vec) (hbuf &f64-vec) (o0 i64) (x0 i64) (xe i64) (kh f64-vec)) -> !f64-vec
-    (let (((d1 !f64-vec) (vconv-sym10-2ra dst hbuf (fx- o0 3240) x0 xe (f64-vec-ref kh 0) (f64-vec-ref kh 1) (f64-vec-ref kh 2) (f64-vec-ref kh 3) (f64-vec-ref kh 4) (f64-vec-ref kh 5))))
-      (vconv-sym10-2rb d1 hbuf (fx- o0 5832) x0 xe (f64-vec-ref kh 6) (f64-vec-ref kh 7) (f64-vec-ref kh 8) (f64-vec-ref kh 9))))
+  (defmacro vconv-sym10-2r-k (dst hbuf o0 x0 xe kh)
+    `(let* ((vk--o ,o0)
+            ((vk--d !f64-vec) (vconv-sym10-2ra ,dst ,hbuf (fx- vk--o 3240) ,x0 ,xe (f64-vec-ref ,kh 0) (f64-vec-ref ,kh 1) (f64-vec-ref ,kh 2)
+                                (f64-vec-ref ,kh 3) (f64-vec-ref ,kh 4) (f64-vec-ref ,kh 5))))
+       (vconv-sym10-2rb vk--d ,hbuf (fx- vk--o 5832) ,x0 ,xe (f64-vec-ref ,kh 6) (f64-vec-ref ,kh 7) (f64-vec-ref ,kh 8) (f64-vec-ref ,kh 9))))
   ;; Inline macro packing 8 quantized f64-bits lanes starting at vrow[off] into one u64 word + fused 2-row store.
   (defmacro pack-q8-u64 (vrow off)
     `(let* ((pq--o ,off)
@@ -1561,7 +1582,7 @@
            (let ((ho (fx* hslot 648)))
              (gauss-r9-s648-go dst src geom xw yspan y (fx+ hy 1) (fx+ st 4096) kh rbuf (copy-row-f64! hbuf (fx- ho 648) ho 0 cw) vrow))
            (let* ((cy (c/clamp-i64 hy 0 (fx- h 1))) ((r1 !f64-vec) (pad-clamp-row! rbuf src (fx* cy w) w x0 cw 9))
-                  ((h1 !f64-vec) (hconv-sym10-zk hbuf r1 (fx* hslot 648) cw kh)))
+                  ((h1 !f64-vec) (hconv-sym10-k hbuf r1 (fx* hslot 648) cw 9 kh)))
              (gauss-r9-s648-go dst src geom xw yspan y (fx+ hy 1) (fx+ st 4096) kh r1 h1 vrow))))
         ((fx< (fxshl sub 7) cw)
          (let ((vlim (fx- hslot 18)))
