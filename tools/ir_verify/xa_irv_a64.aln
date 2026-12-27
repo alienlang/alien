@@ -465,7 +465,9 @@
 
 ;; Check `adr-lbl` / `adr-lbl-add` target `lbl` against Tier A/B closure and cross-unit policies, and (both tiers)
 ;; reject runtime data, trampoline, or internal labels other than static closures and user-callable routines (the
-;; address of a runtime cell such as `rt_sa_main_tc` would hand MIR an untracked thread-context alias).
+;; address of a runtime cell such as `rt_sa_main_tc` would hand MIR an untracked thread-context alias). The raw-word
+;; stores stay forbidden here too: the compiler only ever calls them directly, and an address in a register would
+;; let a tail guard reach one past the lane and width checks, which resolve a guard target only within its block.
 (def- xav-a64-adr-policy-err (lbl (fn-entries xai-str-set) (local-lbls xai-str-set) (strict-p bool)
                               (fn-name str) (idx i64)) -> str
   (cond
@@ -477,7 +479,8 @@
     ((or (xav-amir-rt-reserved-lbl-p lbl) (xav-amir-rt-tramp-code-lbl-p lbl))
      (cat fn-name "@" (str idx) ": forbidden adr-lbl of runtime or trampoline label: " lbl))
     ((and (xav-str-starts-with-p lbl "rt_") (not (xav-a64-clo-lbl-p lbl))
-          (or (not (xav-amir-rt-callable-p lbl)) (fx> (xav-amir-vec-scratch-size lbl) 0) (equal lbl "rt_x64_wr_slow") (xav-rt-fpx-pa-p lbl)))
+          (or (xav-rt-raw-word-p lbl) (not (xav-amir-rt-callable-p lbl)) (fx> (xav-amir-vec-scratch-size lbl) 0)
+              (equal lbl "rt_x64_wr_slow") (xav-rt-fpx-pa-p lbl)))
      (cat fn-name "@" (str idx) ": forbidden adr-lbl of runtime data or internal label: " lbl))
     ((and strict-p (not (xav-amir-clo-strict-unpriv-p lbl)))
      (cat fn-name "@" (str idx) ": forbidden adr-lbl of effectful builtin closure under --strict-unpriv: " lbl))
@@ -1586,7 +1589,7 @@
   (cond
     ((not (stringp lbl)) 0)
     ((or (xav-a64-trap-lbl-p lbl) (xav-str-starts-with-p lbl "rt_tail_guard") (equal lbl "rt_alloc_clo")
-         (equal lbl "rt_arena_unwind_to")) 0)
+         (xav-rt-raw-word-p lbl) (equal lbl "rt_arena_unwind_to")) 0)
     ((not (equal (xav-a64-target-policy-err lbl fn-entries strict-p "" 0) "")) 0)
     ((fx> (xav-a64-clo-disp-kind lbl) 0) (xav-a64-disp-mark (xav-a64-clo-disp-kind lbl)))
     ((xav-rt-variadic-name-p lbl) 0)

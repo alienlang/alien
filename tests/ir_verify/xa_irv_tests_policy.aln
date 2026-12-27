@@ -2377,6 +2377,58 @@
       ("merged"  "xfn_pushwn9" (fr (4 7 7) (4 6 3) (4 2 4) (10 1 7) (5 "e" 1) (4 2 8) (0 1) (9 "rt_w1d_strbuf_push_raw_fbip")) "unproven")
       ("jmp"     "xfn_pushwn10" ((4 7 7) (4 6 3) (4 2 1000) (7 "rt_w1d_strbuf_push_raw_fbip")) "1000"))))
 
+;; Legal x86-64 raw-word transfers: both stores at a call and at either tail-jump form, with the
+;; leading lanes tagged (directly or through a `cmov` of two tagged words) and the word left raw.
+(def- xav-pol-pos-raw-word-cases () -> list
+  (xa-irv-pol-rows "raw-word-pos-" s-pos
+    ("set-call"     "xfn_rawp1" (fr (4 7 7) (4 6 8) (4 2 3) (9 "rt_fbip_u8_vec_set_u64_raw")))
+    ("set-jmp"      "xfn_rawp2" ((4 7 7) (4 6 8) (4 2 3) (7 "rt_fbip_u8_vec_set_u64_raw")))
+    ("set-jmp-far"  "xfn_rawp3" ((4 7 7) (4 6 8) (4 2 3) (8 "rt_fbip_u8_vec_set_u64_raw")))
+    ("push-jmp-far" "xfn_rawp4" ((4 7 7) (4 6 3) (4 2 4) (8 "rt_w1d_strbuf_push_raw_fbip")))
+    ("set-cmov-idx" "xfn_rawp5" (fr (4 7 7) (4 6 8) (4 8 16) (10 8 0) (76 "e" 6 8) (4 2 3) (9 "rt_fbip_u8_vec_set_u64_raw")))
+    ("push-cmov-b"  "xfn_rawp6" (fr (4 7 7) (4 8 16) (10 8 0) (76 "e" 7 8) (4 6 3) (4 2 8) (9 "rt_w1d_strbuf_push_raw_fbip")))
+    ("set-cmov-jmp" "xfn_rawp7" ((4 7 7) (4 6 8) (4 8 16) (10 8 0) (76 "ne" 6 8) (4 2 3) (7 "rt_fbip_u8_vec_set_u64_raw")))))
+
+;; Forbidden x86-64 raw-word transfers. A tail jump gets the same lane and width checks as a call, a
+;; `cmov` joins its operands so neither arm (nor a nested select) can launder a raw word into a
+;; tagged lane, and the remaining transfer forms can't name a store at all: a `jcc` may only reach a
+;; local label or a trap, and `lea-rip` won't materialize a runtime routine, which closes the
+;; indirect `call-r`/`jmp-r` and `rt_tail_guard` routes before they start.
+(def- xav-pol-neg-raw-word-cases () -> list
+  (xa-irv-pol-rows "raw-word-neg-" s-neg
+    ("set-call-raw-vec"  "xfn_rawn1" (fr (4 7 3) (4 6 8) (4 2 3) (9 "rt_fbip_u8_vec_set_u64_raw"))
+      "raw/unboxed value passed in rdi to rt_fbip_u8_vec_set_u64_raw")
+    ("set-jmp-raw-idx"   "xfn_rawn2" ((4 7 7) (4 6 3) (4 2 3) (7 "rt_fbip_u8_vec_set_u64_raw"))
+      "raw/unboxed value passed in rsi to rt_fbip_u8_vec_set_u64_raw")
+    ("set-jmp-far-raw"   "xfn_rawn3" ((4 7 3) (4 6 8) (4 2 3) (8 "rt_fbip_u8_vec_set_u64_raw"))
+      "raw/unboxed value passed in rdi to rt_fbip_u8_vec_set_u64_raw")
+    ("push-jmp-raw-b"    "xfn_rawn4" ((4 7 3) (4 6 3) (4 2 8) (7 "rt_w1d_strbuf_push_raw_fbip"))
+      "raw/unboxed value passed in rdi to rt_w1d_strbuf_push_raw_fbip")
+    ("push-jmp-far-w"    "xfn_rawn5" ((4 7 7) (4 6 3) (4 2 1000) (8 "rt_w1d_strbuf_push_raw_fbip"))
+      "rt_w1d_strbuf_push_raw_fbip width in rdx is 1000, not a constant 4 or 8")
+    ("push-cmov-width"   "xfn_rawn6" (fr (4 7 7) (4 6 3) (4 2 8) (4 8 4) (10 8 0) (76 "e" 2 8) (9 "rt_w1d_strbuf_push_raw_fbip"))
+      "rt_w1d_strbuf_push_raw_fbip width in rdx is unproven, not a constant 4 or 8")
+    ("set-cmov-raw-src"  "xfn_rawn7" (fr (4 7 7) (4 6 8) (4 8 3) (10 8 0) (76 "e" 6 8) (4 2 3) (9 "rt_fbip_u8_vec_set_u64_raw"))
+      "raw/unboxed value passed in rsi to rt_fbip_u8_vec_set_u64_raw")
+    ("set-cmov-raw-dst"  "xfn_rawn8" (fr (4 7 7) (4 6 3) (4 8 16) (10 8 0) (76 "e" 6 8) (4 2 3) (9 "rt_fbip_u8_vec_set_u64_raw"))
+      "raw/unboxed value passed in rsi to rt_fbip_u8_vec_set_u64_raw")
+    ("set-cmov-nested"   "xfn_rawn9" (fr (4 7 7) (4 6 8) (4 8 3) (4 9 16) (10 8 0) (76 "e" 9 8) (10 9 0) (76 "ne" 6 9) (4 2 3) (9 "rt_fbip_u8_vec_set_u64_raw"))
+      "raw/unboxed value passed in rsi to rt_fbip_u8_vec_set_u64_raw")
+    ("set-cmov-jmp-raw"  "xfn_rawn10" ((4 7 7) (4 6 8) (4 8 3) (10 8 0) (76 "e" 6 8) (4 2 3) (7 "rt_fbip_u8_vec_set_u64_raw"))
+      "raw/unboxed value passed in rsi to rt_fbip_u8_vec_set_u64_raw")
+    ("push-cmov-raw-b"   "xfn_rawn11" (fr (4 7 7) (4 8 3) (10 8 0) (76 "e" 7 8) (4 6 3) (4 2 8) (9 "rt_w1d_strbuf_push_raw_fbip"))
+      "raw/unboxed value passed in rdi to rt_w1d_strbuf_push_raw_fbip")
+    ("set-frame-idx"     "xfn_rawn12" (fr (12 4 16) (4 7 7) (14 6 5 -16) (4 2 3) (9 "rt_fbip_u8_vec_set_u64_raw"))
+      "frame pointer passed in rsi to rt_fbip_u8_vec_set_u64_raw")
+    ("set-jcc"           "xfn_rawn13" ((4 7 7) (4 6 8) (4 2 3) (10 7 0) (5 "e" "rt_fbip_u8_vec_set_u64_raw") (4 0 7) (21))
+      "jcc target neither local nor known trap: rt_fbip_u8_vec_set_u64_raw")
+    ("push-jcc-far"      "xfn_rawn14" ((4 7 7) (4 6 3) (4 2 8) (10 7 0) (6 "e" "rt_w1d_strbuf_push_raw_fbip") (4 0 7) (21))
+      "jcc target neither local nor known trap: rt_w1d_strbuf_push_raw_fbip")
+    ("set-lea-rip"       "xfn_rawn15" ((15 11 "rt_fbip_u8_vec_set_u64_raw") (4 0 7) (21))
+      "forbidden lea-rip of a label outside the user code and static data namespaces: rt_fbip_u8_vec_set_u64_raw")
+    ("push-lea-rip"      "xfn_rawn16" ((15 11 "rt_w1d_strbuf_push_raw_fbip") (4 0 7) (21))
+      "forbidden lea-rip of a label outside the user code and static data namespaces: rt_w1d_strbuf_push_raw_fbip")))
+
 ;; Negative soundness regressions for raw-return GC-root forgery, Tier A pal/lib wildcards, strict-unpriv
 ;; capability bypasses (`secret_slot_random`, `make_pid`, `rt_clo_pal_*`), and raw pointers into `rt_b_map_*_raw`.
 (def- xav-pol-neg-r360-cases () -> list
@@ -2416,7 +2468,7 @@
                   (xav-pol-pos-s1-nhr-scope-cases) (xav-pol-pos-s1-nhr-fphdr-cases)
                   (xav-pol-pos-jtbl-copy-cases) (xav-pol-pos-isr-cases) (xav-pol-pos-tsv-all)
                   (xav-pol-pos-fp3-cases) (xav-pol-pos-bsx-cases) (xav-pol-pos-link-cases)
-                  (xav-pol-pos-vscr-cases) (xav-pol-pos-vscr-ext-cases) (xav-pol-pos-push-width-cases))))
+                  (xav-pol-pos-vscr-cases) (xav-pol-pos-vscr-ext-cases) (xav-pol-pos-push-width-cases) (xav-pol-pos-raw-word-cases))))
         (negs (xav-pol-acr-neg (xav-pol-acr-internal)
                 (xa-irv-pol-cat
                   (xav-pol-neg-jtbl-cases) (xav-pol-neg-call-cases) (xav-pol-neg-v2-jtbl-cases)
@@ -2430,7 +2482,7 @@
                   (xav-pol-neg-isr-cases) (xav-pol-neg-tsv-all) (xav-pol-neg-fp3-cases)
                   (xav-pol-neg-fp3b-cases) (xav-pol-neg-bsx-cases) (xav-pol-neg-link-cases-a)
                   (xav-pol-neg-link-cases-b) (xav-pol-neg-link-adr-cases) (xav-pol-neg-vscr-cases)
-                  (xav-pol-neg-vscr-ext-cases) (xav-pol-neg-push-width-cases) (xav-pol-neg-r191-low4-cases)
+                  (xav-pol-neg-vscr-ext-cases) (xav-pol-neg-push-width-cases) (xav-pol-neg-raw-word-cases) (xav-pol-neg-r191-low4-cases)
                   (xav-pol-neg-r360-cases)))))
     (bind (oku erru) (xav-run-rslots-ubnd-unit-tests rt-a)
       (if (null oku)

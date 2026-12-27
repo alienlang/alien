@@ -2360,7 +2360,10 @@
         (ff (xav-a64-csp-real-dump comp td "a64_csp_simd_vmov" (xav-a64-csp-simd-vmov-src) t))
         (fg (xav-a64-csp-real-dump comp td "a64_csp_sw_lanes" (xav-a64-csp-sw-lanes-src) t))
         (fh (xav-a64-csp-real-dump comp td "a64_csp_jtbl_fv" (xav-a64-csp-jtbl-fixvec-src) t))
-        (fi (xav-a64-csp-real-dump comp td "a64_csp_ffi_nogc" (xav-a64-csp-ffi-nogc-src) t)))
+        (fi (xav-a64-csp-real-dump comp td "a64_csp_ffi_nogc" (xav-a64-csp-ffi-nogc-src) t))
+        (fj (xav-a64-csp-real-lib-dump comp td "a64_csp_scalar_o1" "lib/crypto_scalar25519.aln" "xa-dump-air-a64-mir-to"))
+        (fk (xav-a64-csp-real-lib-dump comp td "a64_csp_scalar_o2" "lib/crypto_scalar25519.aln" "xa-dump-air-a64-mir-o2-to"))
+        (fl (xav-a64-csp-real-lib-dump comp td "a64_csp_scalar_os" "lib/crypto_scalar25519.aln" "xa-dump-air-a64-mir-os-to")))
     (cond
       ((stringp fa) fa)
       ((stringp fb) fb)
@@ -2371,6 +2374,9 @@
       ((stringp fg) fg)
       ((stringp fh) fh)
       ((stringp fi) fi)
+      ((stringp fj) fj)
+      ((stringp fk) fk)
+      ((stringp fl) fl)
       (t
        (let ((pick (xav-a64-csp-pick-site (nth 4 fa) 0))
              (pfar (xav-a64-csp-pick-far (nth 4 fb) 0)))
@@ -2387,7 +2393,10 @@
                         (cons (list "a64-csp-real-simd-vmov-o2" nil ff)
                           (cons (list "a64-csp-real-sw-lanes-o2" nil fg)
                             (cons (list "a64-csp-real-jtbl-fixvec-o2" nil fh)
-                              (cons (list "a64-csp-real-ffi-nogc-o2" nil fi) (nth 0 far)))))))))
+                              (cons (list "a64-csp-real-ffi-nogc-o2" nil fi)
+                                (cons (list "a64-csp-real-scalar25519-o1" nil fj)
+                                  (cons (list "a64-csp-real-scalar25519-o2" nil fk)
+                                    (cons (list "a64-csp-real-scalar25519-os" nil fl) (nth 0 far))))))))))))
                 (append (xav-a64-csp-site-muts fa pick)
                   (append (xav-a64-csp-capture-mut fa pick) (append (xav-a64-csp-bind-muts fa (nth 0 pick)) (nth 1 far))))
                 (list (list "a64-csp-real-neg-v1-root"
@@ -2400,6 +2409,12 @@
          (_w (write-file sp src))
          (fn (if o2 "xa-dump-air-a64-mir-o2-to" "xa-dump-air-a64-mir-to")))
     (bind (ok msg) (xav-run-cmd (list comp "--call" fn "--aln-file-arg" sp "--arg" dp) (cat "dump-a64 " nm))
+      (if (not ok) msg (car (parse-lisp (read-file dp)))))))
+
+;; Parsed dump of a real library module, so verifier hardening can't quietly refuse valid code.
+(def- xav-a64-csp-real-lib-dump ((comp str) (td str) (nm str) (path str) (fn str)) -> any (!fs !exec !try)
+  (let ((dp (xav-path-join td (cat nm ".a64dump"))))
+    (bind (ok msg) (xav-run-cmd (list comp "--call" fn "--aln-file-arg" path "--arg" dp) (cat "dump-a64 " nm))
       (if (not ok) msg (car (parse-lisp (read-file dp)))))))
 
 ;; Verify `xav-a64-gpr-write-mask`, `xav-a64-gpr-val-read-mask`, and `xav-a64-csp-xb-step`

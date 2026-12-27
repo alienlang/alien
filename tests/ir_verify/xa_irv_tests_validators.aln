@@ -1194,6 +1194,41 @@
       "in 10 10) (0 1 main 10 11) (0 2 main 11 11) (0 3 main 11 13) (1 0 main 13 13) (1 1 main 13 14) (1 2 main 14 15) (1 3 main 15 15) (1 4 main 15 17) (2 0 main 17 17) (2 1 main 17 18) (2 2 main 18 18) (2 3 main 18 20) (3 0 main 20 21) (3 1 main 21 21) (3 2 main 21 23) (4 0 main 23 24) (4 1 main 24 25) (4 2 main 25 28) (4 3 main 28 32) (5 0 main 32 35) (6 0 main 35 38)) (def (\"l_1\" ( (main 10 0)) \"x2\") (\"l_4\" ( (main 13 0)) \"x2\") (\"l_5\" ( (main 14 0)) \"x2\") (\"l_9\" ( (main 17 0)) \"x2\") (\"l_11\" ( (main 20 0)) \"x2\") (\"v4\" ( (main 23 0)) \"x2\") (\"l_15\" ( (main 24 0)) \"x16\") (\"r7\" ( (main 27 0)) \"x0\") (\"l_0\" ( (main -1 0)) \"=v\") (\"l_8\" ( (main -1 0)) \"=s\") (\"v\" ( (main -2 0)) \"x0\") (\"s\" ( (main -2 0)) \"x1\")) (use) (calls (27 (air 4 2 main) 1) (33 (rt trap) 0) (36 (rt trap) 0))) (air-fn \"raw-store\") (tier2-v1 (sig (params val val)"
       " (rets val) legacy) (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls))))\n))\n"))
 
+;; A real `-Os` dump with two raw stores and two computed offsets, so a case can put an anchored
+;; select on each offset in a row.
+(def- xav-vt-raw-word-two-dump () -> str
+  (cat
+      "(xa-air-a64-mir-dump-v2 \"a64-os\"\n(air-module module\n  (attrs no-shake target-independent)\n  (func f ((v val) (s val) (x val) (q val) (n val)) -> (val)\n    (attrs (effects read write alloc move hp trap div) tgt-a64 opt-size loop-opt)\n    (block entry ((v val) (s val) (x val) (q val) (n val))\n      (= (v_g0 val) (h.check (kind u8-vec) v))\n      (= (s_g1 val) (h.check (kind string) s))\n      (= (x_g2 val) (h.check (kind fix) x))\n      (= (q_g3 val) (h.check (kind fix) q))\n      (= (n_g4 val) (h.check (kind fix) n))\n      (jump body_0 v_g0 s_g1 x_g2 q_g3 n_g4))\n    (block body_0 ((bp_5 val) (bp_6 val) (bp_7 val) (bp_8 val) (bp_9 val))\n      (= (v"
+      "10 val) (h.const (i 0)))\n      (= (r11 val) (call.rt (sym rt_b_bytes_u64_at) bp_6 v10))\n      (= (v12 val) (h.fx.add bp_7 bp_8))\n      (= (v13 val) (h.fx.add v12 bp_9))\n      (= (r14 val) (call.rt (sym rt_fbip_u8_vec_set_u64) bp_5 v12 r11))\n      (= (r15 val) (call.rt (sym rt_fbip_u8_vec_set_u64) r14 v13 r11))\n      (ret r15)))\n  (func main ((s val)) -> (val)\n    (attrs (effects read write alloc move hp trap div) tgt-a64 opt-size loop-opt)\n    (block entry ((s val))\n      (= (s_g0 val) (h.check (kind string) s))\n      (jump body_0 s_g0))\n    (block body_0 ((bp_1 val))\n      (= (r2 val) (call.rt (sym rt_b_len) bp_1))\n      (ret r2))))\n(air-mod"
+      "ule module\n  (attrs no-shake target-independent)\n  (func f ((v val) (s val) (x val) (q val) (n val)) -> (val)\n    (attrs (effects read write alloc move hp trap div noreturn) tgt-a64 opt-size loop-opt)\n    (block entry ((v val) (s val) (x val) (q val) (n val))\n      (= (l_0 i64) (l.val.bits v))\n      (= (l_1 i64) (l.and l_0 (i 7)))\n      (= (l_2 b1) (l.eq l_1 (i 5)))\n      (br l_2 lb_0 lb_3))\n    (block lb_0 ()\n      (= (l_3 val) (h.refine v (fact (tag 5))))\n      (= (l_4 i64) (l.load (type i64) l_3 (i -5)))\n      (= (l_5 i64) (l.and l_4 (i 248)))\n      (= (l_6 b1) (l.eq l_5 (i 248)))\n      (br l_6 lb_2 lb_3))\n    (block lb_2 ()\n      (= (l_8 "
+      "i64) (l.val.bits s))\n      (= (l_9 i64) (l.and l_8 (i 7)))\n      (= (l_10 b1) (l.eq l_9 (i 2)))\n      (br l_10 lb_4 lb_3))\n    (block lb_4 ()\n      (= (l_11 i64) (l.val.bits x))\n      (= (l_12 i64) (l.and l_11 (i 7)))\n      (= (l_13 b1) (l.eq l_12 (i 0)))\n      (br l_13 lb_5 (lb_6 x)))\n    (block lb_5 ()\n      (= (l_15 i64) (l.val.bits q))\n      (= (l_16 i64) (l.and l_15 (i 7)))\n      (= (l_17 b1) (l.eq l_16 (i 0)))\n      (br l_17 lb_7 (lb_6 q)))\n    (block lb_7 ()\n      (= (l_18 i64) (l.val.bits n))\n      (= (l_19 i64) (l.and l_18 (i 7)))\n      (= (l_20 b1) (l.eq l_19 (i 0)))\n      (br l_20 body_0 (lb_6 n)))\n    (block body_0 ()\n      (= (l_"
+      "21 i64) (l.load (type i64) s (i 6)))\n      (= (l_22 b1) (l.ult (i 7) l_21))\n      (br l_22 lb_11 lb_10))\n    (block lb_11 ()\n      (= (l_25 i64) (l.load (type i64) s (i 14)))\n      (= (l_28 i64) (l.add l_11 l_15))\n      (= (v12 val) (l.fix.word l_28) (attr tag0 t) (attr k1 \"fix\") (attr k0 \"fix\"))\n      (= (l_31 i64) (l.add l_28 l_18))\n      (= (v13 val) (l.fix.word l_31) (attr tag0 t) (attr k1 \"fix\") (attr k0 \"fix\"))\n      (= (r14 val) (call.rt (sym rt_fbip_u8_vec_set_u64_raw) v v12 l_25))\n      (= (r15 val) (call.rt (sym rt_fbip_u8_vec_set_u64_raw) r14 v13 l_25))\n      (ret r15))\n    (block lb_10 ()\n      (attrs cold)\n      (trap (sym bounds"
+      ")))\n    (block lb_6 ((l_14 val))\n      (attrs cold)\n      (trap (sym i64) l_14))\n    (block lb_3 ()\n      (attrs cold)\n      (trap (sym type))))\n  (func main ((s val)) -> (val)\n    (attrs (effects read trap noreturn) tgt-a64 opt-size loop-opt)\n    (block entry ((s val))\n      (= (l_0 i64) (l.val.bits s))\n      (= (l_1 i64) (l.and l_0 (i 7)))\n      (= (l_2 b1) (l.eq l_1 (i 2)))\n      (br l_2 body_0 lb_1))\n    (block body_0 ()\n      (= (l_3 i64) (l.load (type i64) s (i 6)))\n      (= (l_4 i64) (l.shl l_3 (i 3)))\n      (= (r2 val) (l.fix.word l_4) (attr tag0 t))\n      (ret r2))\n    (block lb_1 ()\n      (attrs cold)\n      (trap (sym type)))))\n(\n(\""
+      "xfn_1\" 1 96 nil\n(\n(lbl \"xfn_1\")\n(ldr-x 16 28 504)\n(cmp-sp 31 16)\n(bcond \"ls\" \"rt_sb_stack_err\")\n(stp-pre 29 30 31 -2)\n(mov-rr 29 31)\n(sub-i 31 31 32)\n(movz 16 1 0)\n(stp-off 19 16 29 -2)\n(stur-x 23 29 -24)\n(and-bm 5 0 0 2)\n(cmp-i 5 5)\n(bcond \"ne\" 13)\n(ldur-x 5 0 -5)\n(and-bm 5 5 61 4)\n(cmp-i 5 248)\n(bcond \"ne\" 13)\n(and-bm 5 1 0 2)\n(cmp-i 5 2)\n(bcond \"ne\" 13)\n(tst-bm 2 0 2)\n(bcond \"eq\" 7)\n(mov-rr 4 2)\n(b 12)\n(lbl 7)\n(tst-bm 3 0 2)\n(bcond \"eq\" 8)\n(mov-rr 4 3)\n(b 12)\n(lbl 8)\n(tst-bm 4 0 2)\n(bcond \"ne\" 12)\n(ldur-x 5 1 6)\n(cmp-i 5 7)\n(bcond \"ls\" 11)\n(ldur-x 23 1 14)\n(add-r 2 2 3)\n(mov-rr 1 2)\n(add-r 19 2 4)\n(mov-rr 2 23)\n(bl \"rt_fbip_u8_vec_set_u64_"
+      "raw\")\n(mov-rr 1 19)\n(mov-rr 2 23)\n(bl \"rt_fbip_u8_vec_set_u64_raw\")\n(str-x 31 28 224)\n(ldp-off 23 19 29 -3)\n(mov-rr 31 29)\n(ldp-post 29 30 31 2)\n(ret)\n(lbl 12)\n(mov-rr 0 4)\n(bl \"rt_err_i64_val\")\n(brk 0)\n(lbl 11)\n(bl \"rt_prim_oob\")\n(brk 0)\n(lbl 13)\n(bl \"rt_err_type\")\n(brk 0)\n) nil (ev 1 (csp-v1 1 8 (imap (fn \"f\") (0 0 main 10 10) (0 1 main 10 11) (0 2 main 11 11) (0 3 main 11 13) (1 0 main 13 13) (1 1 main 13 14) (1 2 main 14 15) (1 3 main 15 15) (1 4 main 15 17) (2 0 main 17 17) (2 1 main 17 18) (2 2 main 18 18) (2 3 main 18 20) (3 0 main 20 20) (3 1 main 20 20) (3 2 main 20 20) (3 3 main 20 24) (4 0 main 24 25) (4 1 main 25 25) (4 2 main 25 "
+      "25) (4 3 main 25 29) (5 0 main 29 30) (5 1 main 30 30) (5 2 main 30 30) (5 3 main 30 32) (6 0 main 32 33) (6 1 main 33 33) (6 2 main 33 35) (7 0 main 35 36) (7 1 main 36 37) (7 2 main 37 38) (7 3 main 38 39) (7 4 main 39 39) (7 5 main 39 41) (7 6 main 41 44) (7 7 main 44 49) (9 0 main 49 53) (8 0 main 53 56) (10 0 main 56 59)) (def (\"l_1\" ( (main 10 0)) \"x5\") (\"l_4\" ( (main 13 0)) \"x5\") (\"l_5\" ( (main 14 0)) \"x5\") (\"l_9\" ( (main 17 0)) \"x5\") (\"l_15\" ( (main -1 0)) \"=q\") (\"l_18\" ( (main -1 0)) \"=n\") (\"l_21\" ( (main 32 0)) \"x5\") (\"l_25\" ( (main 35 0)) \"x23\") (\"l_28\" ( (main 36 0)) \"x2\") (\"v12\" ( (main 37 0)) \"x1\") (\"l_31\" ( (main 38 0)) \"x19\") "
+      "(\"r14\" ( (main 40 0)) \"x0\") (\"r15\" ( (main 43 0)) \"x0\") (\"l_0\" ( (main -1 0)) \"=v\") (\"l_8\" ( (main -1 0)) \"=s\") (\"l_11\" ( (main -1 0)) \"=x\") (\"v13\" ( (main -1 0)) \"=l_31\") (\"v\" ( (main -2 0)) \"x0\") (\"s\" ( (main -2 0)) \"x1\") (\"x\" ( (main -2 0)) \"x2\") (\"q\" ( (main -2 0)) \"x3\") (\"n\" ( (main -2 0)) \"x4\") (\"l_14\" ( (main -2 0)) \"x4\")) (use) (calls (40 (air 7 5 main) 1) (43 (air 7 6 main) 1) (51 (rt trap) 0) (54 (rt trap) 0) (57 (rt trap) 0))) (air-fn \"f\") (tier2-v1 (sig (params val val val val val) (rets val) legacy) (layout (0 val gpr 0) (1 val gpr 1) (2 val gpr 2) (3 val gpr 3) (4 val gpr 4)) 0 0 (entry-copy 0 0) (calls))))\n(\"xfn_2\" 0 0 nil\n(\n(l"
+      "bl \"xfn_2\")\n(ldr-x 16 28 504)\n(cmp-sp 31 16)\n(bcond \"ls\" \"rt_sb_stack_err\")\n(and-bm 1 0 0 2)\n(cmp-i 1 2)\n(bcond \"ne\" 16)\n(ldur-x 0 0 6)\n(ubfm 0 0 61 60)\n(str-x 31 28 224)\n(ret)\n(lbl 16)\n(stp-pre 29 30 31 -2)\n(mov-rr 29 31)\n(bl \"rt_err_type\")\n(brk 0)\n) nil (ev 1 (csp-v1 0 -1 (imap (fn \"main\") (0 0 main 4 4) (0 1 main 4 5) (0 2 main 5 5) (0 3 main 5 7) (1 0 main 7 8) (1 1 main 8 9) (1 2 main 9 9) (1 3 main 9 11) (2 0 main 11 16)) (def (\"l_1\" ( (main 4 0)) \"x1\") (\"l_3\" ( (main 7 0)) \"x0\") (\"l_4\" ( (main 8 0)) \"x0\") (\"l_0\" ( (main -1 0)) \"=s\") (\"r2\" ( (main -1 0)) \"=l_4\") (\"s\" ( (main -2 0)) \"x0\")) (use) (calls (14 (rt trap) 0))) (air-fn \"main\") "
+      "(tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n"))
+
+;; The same two stores inside a loop, where the chained selects also travel around the back-edge.
+(def- xav-vt-raw-word-loop-dump () -> str
+  (cat
+      "(xa-air-a64-mir-dump-v2 \"a64-os\"\n(air-module module\n  (attrs no-shake target-independent)\n  (func f ((v val) (s val) (x val) (q val) (n val)) -> (val)\n    (attrs (effects read write alloc move hp trap div) tgt-a64 opt-size loop-opt)\n    (block entry ((v val) (s val) (x val) (q val) (n val))\n      (= (v_g0 val) (h.check (kind u8-vec) v))\n      (= (s_g1 val) (h.check (kind string) s))\n      (= (x_g2 val) (h.check (kind fix) x))\n      (= (q_g3 val) (h.check (kind fix) q))\n      (= (n_g4 val) (h.check (kind fix) n))\n      (jump body_0 v_g0 s_g1 x_g2 q_g3 n_g4))\n    (block body_0 ((bp_5 val) (bp_6 val) (bp_7 val) (bp_8 val) (bp_9 val))\n      (attr"
+      "s loop-header)\n      (= (v10 val) (h.const (i 0)))\n      (= (c11 b1) (h.fx.le bp_9 v10))\n      (br c11 thn_0 els_1))\n    (block thn_0 ()\n      (ret bp_5))\n    (block els_1 ()\n      (= (v12 val) (h.const (i 0)))\n      (= (r13 val) (call.rt (sym rt_b_bytes_u64_at) bp_6 v12))\n      (= (v14 val) (h.fx.add bp_7 bp_8))\n      (= (v15 val) (h.const (i 8)))\n      (= (v16 val) (h.fx.add v14 v15))\n      (= (r17 val) (call.rt (sym rt_fbip_u8_vec_set_u64) bp_5 v14 r13))\n      (= (r18 val) (call.rt (sym rt_fbip_u8_vec_set_u64) r17 v16 r13))\n      (= (v19 val) (h.const (i 1)))\n      (= (v20 val) (h.fx.sub bp_9 v19))\n      (= (pg21 val) (h.check (kind u8-vec"
+      ") r18))\n      (= (pg22 val) (h.check (kind string) bp_6))\n      (= (pg23 val) (h.check (kind fix) bp_7))\n      (= (pg24 val) (h.check (kind fix) bp_8))\n      (= (pg25 val) (h.check (kind fix) v20))\n      (jump body_0 pg21 pg22 pg23 pg24 pg25)))\n  (func main ((s val)) -> (val)\n    (attrs (effects read write alloc move hp trap div) tgt-a64 opt-size loop-opt)\n    (block entry ((s val))\n      (= (s_g0 val) (h.check (kind string) s))\n      (jump body_0 s_g0))\n    (block body_0 ((bp_1 val))\n      (= (r2 val) (call.rt (sym rt_b_len) bp_1))\n      (ret r2))))\n(air-module module\n  (attrs no-shake target-independent)\n  (func f ((v val) (s val) (x val) ("
+      "q val) (n val)) -> (val)\n    (attrs (effects read write alloc move hp trap div noreturn) tgt-a64 opt-size loop-opt)\n    (block entry ((v val) (s val) (x val) (q val) (n val))\n      (= (l_0 i64) (l.val.bits v))\n      (= (l_1 i64) (l.and l_0 (i 7)))\n      (= (l_2 b1) (l.eq l_1 (i 5)))\n      (br l_2 lb_0 lb_3))\n    (block lb_0 ()\n      (= (l_3 val) (h.refine v (fact (tag 5))))\n      (= (l_4 i64) (l.load (type i64) l_3 (i -5)))\n      (= (l_5 i64) (l.and l_4 (i 248)))\n      (= (l_6 b1) (l.eq l_5 (i 248)))\n      (br l_6 lb_2 lb_3))\n    (block lb_2 ()\n      (= (l_8 i64) (l.val.bits s))\n      (= (l_9 i64) (l.and l_8 (i 7)))\n      (= (l_10 b1) (l.eq l"
+      "_9 (i 2)))\n      (br l_10 lb_4 lb_3))\n    (block lb_4 ()\n      (= (l_11 i64) (l.val.bits x))\n      (= (l_12 i64) (l.and l_11 (i 7)))\n      (= (l_13 b1) (l.eq l_12 (i 0)))\n      (br l_13 lb_5 (lb_6 x)))\n    (block lb_5 ()\n      (= (l_15 i64) (l.val.bits q))\n      (= (l_16 i64) (l.and l_15 (i 7)))\n      (= (l_17 b1) (l.eq l_16 (i 0)))\n      (br l_17 lb_7 (lb_6 q)))\n    (block lb_7 ()\n      (= (l_18 i64) (l.val.bits n))\n      (= (l_19 i64) (l.and l_18 (i 7)))\n      (= (l_22 i64) (l.load (type i64) s (i 6)))\n      (= (l_20 b1) (l.eq l_19 (i 0)))\n      (br l_20 (body_0 v s l_18) (lb_6 n)))\n    (block body_0 ((bp_5 val ((kind u8-vec))) (bp_6 val (("
+      "kind string))) (l_21 i64))\n      (attrs loop-header)\n      (= (c11 b1) (l.le l_21 (i 0)) (attr k1 \"fix\") (attr k0 \"fix\"))\n      (br c11 thn_0 els_1))\n    (block thn_0 ()\n      (ret bp_5))\n    (block els_1 ()\n      (= (l_23 b1) (l.ult (i 7) l_22))\n      (br l_23 lb_11 lb_10))\n    (block lb_11 ()\n      (= (l_26 i64) (l.load (type i64) bp_6 (i 14)))\n      (= (l_27 i64) (l.val.bits x))\n      (= (l_28 i64) (l.val.bits q))\n      (= (l_29 i64) (l.add l_27 l_28))\n      (= (v14 val) (l.fix.word l_29) (attr tag0 t) (attr k1 \"fix\") (attr k0 \"fix\"))\n      (= (l_31 i64) (l.add l_29 (i 64)))\n      (= (v16 val) (l.fix.word l_31) (attr tag0 t) (attr k1 \"fix\""
+      ") (attr k0 \"fix\"))\n      (= (r17 val) (call.rt (sym rt_fbip_u8_vec_set_u64_raw) bp_5 v14 l_26))\n      (= (r18 val) (call.rt (sym rt_fbip_u8_vec_set_u64_raw) r17 v16 l_26))\n      (= (l_33 i64) (l.sub l_21 (i 8)))\n      (jump body_0 r18 bp_6 l_33))\n    (block lb_10 ()\n      (attrs cold)\n      (trap (sym bounds)))\n    (block lb_6 ((l_14 val))\n      (attrs cold)\n      (trap (sym i64) l_14))\n    (block lb_3 ()\n      (attrs cold)\n      (trap (sym type))))\n  (func main ((s val)) -> (val)\n    (attrs (effects read trap noreturn) tgt-a64 opt-size loop-opt)\n    (block entry ((s val))\n      (= (l_0 i64) (l.val.bits s))\n      (= (l_1 i64) (l.and l_0 (i 7)"
+      "))\n      (= (l_2 b1) (l.eq l_1 (i 2)))\n      (br l_2 body_0 lb_1))\n    (block body_0 ()\n      (= (l_3 i64) (l.load (type i64) s (i 6)))\n      (= (l_4 i64) (l.shl l_3 (i 3)))\n      (= (r2 val) (l.fix.word l_4) (attr tag0 t))\n      (ret r2))\n    (block lb_1 ()\n      (attrs cold)\n      (trap (sym type)))))\n(\n(\"xfn_1\" 5 144 nil\n(\n(lbl \"xfn_1\")\n(ldr-x 16 28 504)\n(cmp-sp 31 16)\n(bcond \"ls\" \"rt_sb_stack_err\")\n(stp-pre 29 30 31 -2)\n(mov-rr 29 31)\n(sub-i 31 31 80)\n(movz 16 5 0)\n(stp-off 19 16 29 -2)\n(stp-off 21 20 29 -4)\n(movz 16 7 0)\n(stp-off 16 22 29 -6)\n(stp-off 24 23 29 -8)\n(stur-x 25 29 -72)\n(mov-rr 19 2)\n(mov-rr 20 3)\n(and-bm 2 0 0 2)\n(cmp-i 2 5"
+      ")\n(bcond \"ne\" 15)\n(ldur-x 2 0 -5)\n(and-bm 2 2 61 4)\n(cmp-i 2 248)\n(bcond \"ne\" 15)\n(and-bm 2 1 0 2)\n(cmp-i 2 2)\n(bcond \"ne\" 15)\n(tst-bm 19 0 2)\n(bcond \"eq\" 7)\n(mov-rr 4 19)\n(b 14)\n(lbl 7)\n(tst-bm 3 0 2)\n(bcond \"eq\" 8)\n(mov-rr 4 3)\n(b 14)\n(lbl 8)\n(and-bm 2 4 0 2)\n(ldur-x 23 1 6)\n(cbnz 2 14)\n(mov-rr 21 1)\n(mov-rr 24 4)\n(b 9)\n(lbl 11)\n(cmp-i 23 7)\n(bcond \"ls\" 13)\n(ldur-x 25 21 14)\n(add-r 2 19 20)\n(mov-rr 1 2)\n(add-i 22 2 64)\n(mov-rr 2 25)\n(bl \"rt_fbip_u8_vec_set_u64_raw\")\n(mov-rr 1 22)\n(mov-rr 2 25)\n(bl \"rt_fbip_u8_vec_set_u64_raw\")\n(sub-i 24 24 8)\n(lbl 9)\n(cmp-i 24 0)\n(bcond \"gt\" 11)\n(str-x 31 28 224)\n(ldp-off 20 19 29 -3)\n(ldp-off 22 21 29 -5)\n"
+      "(ldp-off 24 23 29 -8)\n(ldur-x 25 29 -72)\n(mov-rr 31 29)\n(ldp-post 29 30 31 2)\n(ret)\n(lbl 14)\n(mov-rr 0 4)\n(bl \"rt_err_i64_val\")\n(brk 0)\n(lbl 13)\n(bl \"rt_prim_oob\")\n(brk 0)\n(lbl 15)\n(bl \"rt_err_type\")\n(brk 0)\n) nil (ev 1 (csp-v1 5 11 (imap (fn \"f\") (0 0 main 16 16) (0 1 main 16 17) (0 2 main 17 17) (0 3 main 17 19) (1 0 main 19 19) (1 1 main 19 20) (1 2 main 20 21) (1 3 main 21 21) (1 4 main 21 23) (2 0 main 23 23) (2 1 main 23 24) (2 2 main 24 24) (2 3 main 24 26) (3 0 main 26 26) (3 1 main 26 26) (3 2 main 26 26) (3 3 main 26 30) (4 0 main 30 31) (4 1 main 31 31) (4 2 main 31 31) (4 3 main 31 35) (5 0 main 35 36) (5 1 main 36 37) (5 2 main 3"
+      "7 38) (5 3 main 38 38) (5 4 main 38 42) (8 0 main 42 43) (8 1 main 43 45) (9 0 main 45 46) (9 1 main 46 46) (9 2 main 46 46) (9 3 main 46 47) (9 4 main 47 48) (9 5 main 48 49) (9 6 main 49 49) (9 7 main 49 51) (9 8 main 51 54) (9 9 main 54 55) (9 10 main 55 55) (6 0 main 55 56) (6 1 main 56 58) (7 0 main 58 66) (11 0 main 66 70) (10 0 main 70 73) (12 0 main 73 76)) (def (\"l_1\" ( (main 16 0)) \"x2\") (\"l_4\" ( (main 19 0)) \"x2\") (\"l_5\" ( (main 20 0)) \"x2\") (\"l_9\" ( (main 23 0)) \"x2\") (\"l_15\" ( (main -1 0)) \"=q\") (\"l_18\" ( (main -1 0)) \"=n\") (\"l_19\" ( (main 36 0)) \"x2\") (\"l_22\" ( (main 37 0)) \"x23\") (\"l_26\" ( (main 45 0)) \"x25\") (\"l_29\" ( (main 46"
+      " 0)) \"x2\") (\"v14\" ( (main 47 0)) \"x1\") (\"l_31\" ( (main 48 0)) \"x22\") (\"r17\" ( (main 50 0)) \"x0\") (\"r18\" ( (main 53 0)) \"x0\") (\"l_33\" ( (main 54 0)) \"x24\") (\"l_0\" ( (main -1 0)) \"=v\") (\"l_8\" ( (main -1 0)) \"=s\") (\"l_11\" ( (main -1 0)) \"=x\") (\"l_27\" ( (main -1 0)) \"=x\") (\"l_28\" ( (main -1 0)) \"=q\") (\"v16\" ( (main -1 0)) \"=l_31\") (\"v\" ( (main -2 0)) \"x0\") (\"s\" ( (main -2 0)) \"x1\") (\"x\" ( (main -2 0)) \"x19\") (\"q\" ( (main -2 0)) \"x20\") (\"n\" ( (main -2 0)) \"x4\") (\"bp_5\" ( (main -2 0)) \"x0\") (\"bp_6\" ( (main -2 0)) \"x21\") (\"l_21\" ( (main -2 0)) \"x24\") (\"l_14\" ( (main -2 0)) \"x4\")) (use) (calls (50 (air 9 7 main) 1) (53 (air 9 8 main) 1) (68 (rt trap)"
+      " 0) (71 (rt trap) 0) (74 (rt trap) 0))) (air-fn \"f\") (tier2-v1 (sig (params val val val val val) (rets val) legacy) (layout (0 val gpr 0) (1 val gpr 1) (2 val gpr 2) (3 val gpr 3) (4 val gpr 4)) 0 0 (entry-copy 0 0) (calls))))\n(\"xfn_2\" 0 0 nil\n(\n(lbl \"xfn_2\")\n(ldr-x 16 28 504)\n(cmp-sp 31 16)\n(bcond \"ls\" \"rt_sb_stack_err\")\n(and-bm 1 0 0 2)\n(cmp-i 1 2)\n(bcond \"ne\" 18)\n(ldur-x 0 0 6)\n(ubfm 0 0 61 60)\n(str-x 31 28 224)\n(ret)\n(lbl 18)\n(stp-pre 29 30 31 -2)\n(mov-rr 29 31)\n(bl \"rt_err_type\")\n(brk 0)\n) nil (ev 1 (csp-v1 0 -1 (imap (fn \"main\") (0 0 main 4 4) (0 1 main 4 5) (0 2 main 5 5) (0 3 main 5 7) (1 0 main 7 8) (1 1 main 8 9) (1 2 main 9 9) (1 3"
+      " main 9 11) (2 0 main 11 16)) (def (\"l_1\" ( (main 4 0)) \"x1\") (\"l_3\" ( (main 7 0)) \"x0\") (\"l_4\" ( (main 8 0)) \"x0\") (\"l_0\" ( (main -1 0)) \"=s\") (\"r2\" ( (main -1 0)) \"=l_4\") (\"s\" ( (main -2 0)) \"x0\")) (use) (calls (14 (rt trap) 0))) (air-fn \"main\") (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n"))
+
 ;; `txt` with the first `from` replaced by `to`, or "" when it isn't there, so a stale case fails instead of passing.
 (def- xav-vt-sub1 ((txt str) (from str) (to str)) -> str
   (let ((i (string-find txt from 0)))
@@ -1226,6 +1261,8 @@
                  (cat setup "(mov-rr 2 16)\n(movz 11 0 0)\n(mov-rr 31 29)\n(ldp-post 29 30 31 2)\n(adr-lbl 10 " tgt "(b \"rt_tail_guard\")\n"))))
          (nb (lambda ((setup str)) -> str
                (xav-vt-raw-word-tail 28 (cat setup "(mov-rr 2 16)\n(bl " tgt "(mov-rr 31 29)\n(ldp-post 29 30 31 2)\n(ret)\n"))))
+         (tz (lambda ((ins str) (setup str)) -> str
+               (xav-vt-raw-word-tail -1 (cat setup "(mov-rr 31 29)\n(ldp-post 29 30 31 2)\n" ins tgt "(ret)\n"))))
          (mv "(mov-rr 1 2)\n(mov-rr 2 16)\n"))
     (list
       (list "bl" (xav-vt-raw-word-dump) nil)
@@ -1245,13 +1282,33 @@
       (list "b-csel-raw-false" (funcall tb "(csel 1 2 16 \"eq\")\n(mov-rr 2 16)\n(movz 3 7 0)\n(movz 3 7 0)\n") "@31 x1")
       (list "b-csel-raw-x0" (funcall tb (cat mv "(csel 0 0 16 \"eq\")\n(movz 3 7 0)\n")) "@31 x0")
       (list "b-nested-raw" (funcall tb "(csel 1 16 2 \"eq\")\n(csel 1 2 1 \"ne\")\n(mov-rr 2 16)\n(movz 3 7 0)\n") "@31 x1")
-      (list "tail-guard-ok" (funcall tg "(mov-rr 1 2)\n") nil)
-      (list "tail-guard-raw-x1" (funcall tg "(mov-rr 1 16)\n") "@31 x1")
+      (list "tail-guard-adr" (funcall tg "(mov-rr 1 2)\n") "forbidden adr-lbl of runtime data or internal label: rt_fbip_u8_vec_set_u64_raw")
+      (list "tail-guard-raw-x1" (funcall tg "(mov-rr 1 16)\n") "forbidden adr-lbl of runtime data or internal label: rt_fbip_u8_vec_set_u64_raw")
       (list "bcond-ok" (funcall tc (cat mv "(movz 3 7 0)\n")) nil)
       (list "bcond-raw-x0" (funcall tc (cat mv "(mov-rr 0 16)\n")) "@30 x0")
       (list "bcond-raw-x1" (funcall tc "(mov-rr 1 16)\n(mov-rr 2 16)\n(movz 3 7 0)\n") "@30 x1")
       (list "bcond-csel-raw-true" (funcall tc "(csel 1 16 2 \"eq\")\n(mov-rr 2 16)\n(movz 3 7 0)\n") "@30 x1")
-      (list "bcond-csel-raw-false" (funcall tc "(csel 1 2 16 \"eq\")\n(mov-rr 2 16)\n(movz 3 7 0)\n") "@30 x1"))))
+      (list "bcond-csel-raw-false" (funcall tc "(csel 1 2 16 \"eq\")\n(mov-rr 2 16)\n(movz 3 7 0)\n") "@30 x1")
+      ;; The def anchor sits on the select in each of these, and the select transforms its second
+      ;; input or picks a word nothing names, so the anchor alone must not make the result a value.
+      (list "bl-csneg-ok" (funcall loop "(csneg 1 19 19 \"eq\")") nil)
+      (list "bl-csneg-ptr" (funcall loop "(csneg 1 19 20 \"eq\")") "@39 x1")
+      (list "bl-csinc-fresh" (funcall loop "(csinc 1 19 19 \"eq\")") "@39 x1")
+      (list "bl-csinv-fresh" (funcall loop "(csinv 1 19 19 \"eq\")") "@39 x1")
+      (list "bl-csinc-forged" (funcall loop "(csinc 1 19 31 \"eq\")") "@39 x1")
+      (list "bl-csinv-forged" (funcall loop "(csinv 1 19 31 \"eq\")") "@39 x1")
+      (list "cbz-ok" (funcall tz "(cbz 3 " (cat mv "(movz 3 7 0)\n")) nil)
+      (list "cbz-raw-x1" (funcall tz "(cbz 3 " "(mov-rr 1 16)\n(mov-rr 2 16)\n(movz 3 7 0)\n") "@30 x1")
+      (list "cbnz-raw-x0" (funcall tz "(cbnz 3 " (cat mv "(mov-rr 0 16)\n")) "@30 x0")
+      (list "tbz-raw-x1" (funcall tz "(tbz 3 0 " "(mov-rr 1 16)\n(mov-rr 2 16)\n(movz 3 7 0)\n") "@30 x1")
+      ;; Real two-store and loop dumps stay positive, and a direct csneg with a raw second input
+      ;; still fails. Chained selects are a documented limit of the one-pass guard.
+      (list "two-ok" (xav-vt-raw-word-two-dump) nil)
+      (list "loop-ok" (xav-vt-raw-word-loop-dump) nil)
+      (list "loop-csneg-counter-b" (xav-vt-sub1 (xav-vt-raw-word-loop-dump) "(mov-rr 1 2)" "(csneg 1 19 24 \"eq\")") "@50 x1")
+      (list "loop-csneg-tag0-a" (xav-vt-sub1 (xav-vt-sub1 (xav-vt-raw-word-loop-dump) "(cmp-i 23 7)" "(ubfm 5 23 61 60)") "(mov-rr 1 2)" "(csneg 1 5 24 \"eq\")") "@50 x1")
+      (list "loop-csneg-raw-b" (xav-vt-sub1 (xav-vt-raw-word-loop-dump) "(mov-rr 1 2)" "(csneg 1 19 25 \"eq\")") "@50 x1")
+      (list "tbnz-csel-raw" (funcall tz "(tbnz 3 0 " "(csel 1 2 16 \"eq\")\n(mov-rr 2 16)\n(movz 3 7 0)\n") "@30 x1"))))
 
 ;; Run every xav-vt-raw-word-cases dump through `xav-a64-verify-form-rt`, under the default tables and under
 ;; `--strict-binding`: the names of the cases that went wrong. Calling the guard directly wouldn't notice its
@@ -1260,8 +1317,8 @@
   (if (null cs)
     (reverse acc)
     (let* ((c (car cs)) (want (nth 2 c)) (pr (try-parse-lisp (nth 1 c)))
-           (msg (if (null want) ""
-                  (cat "[A-CSP] " (sub want 0 3) ": raw/unboxed value passed in " (sub want 4 6) " to rt_fbip_u8_vec_set_u64_raw")))
+           (msg (cond ((null want) "") ((fx> (len want) 6) want)
+                      (t (cat "[A-CSP] " (sub want 0 3) ": raw/unboxed value passed in " (sub want 4 6) " to rt_fbip_u8_vec_set_u64_raw"))))
            (ok (and (fx> (len (nth 1 c)) 0) (vecp pr) (eq (at pr 0) 'ok)
                     (xav-list-fold
                       (lambda ((acc1 bool) tb) -> bool
@@ -1842,9 +1899,112 @@
     (xav-a64-csp-fv-custom-dump fname "rt_b_i32_vec_make" 4
       '((movz 0 8 0) (movz 1 0 0)) nil (list h-mir) (list h-air))))
 
+;; A leaf AArch64 dump running `body`, for raw-word tail transfers that need no frame of their own.
+(def- xav-a64-raw-word-leaf ((body list)) -> list
+  (xav-a64-v2-sa-mv-dump (list (list "xfn_d" (append '((lbl "xfn_d")) body)))))
+
+;; Legal AIR-free AArch64 raw-word transfers: every branch form that can name a store and each
+;; select that really proves its result tagged. A tail guard isn't among them, since taking a
+;; store's address is forbidden.
+(def- xav-a64-pos-raw-word-cases () -> list
+  (xav-a64-csp-lmap
+    (lambda ((r list)) (list (cat "a64-pos-rt-raw-word-" (car r)) t (xav-a64-raw-word-leaf (nth 1 r))))
+    '(("set-b" ((movz 0 0 0) (movz 1 8 0) (movz 2 3 0) (b "rt_fbip_u8_vec_set_u64_raw")))
+      ("set-bcond" ((movz 0 0 0) (movz 1 8 0) (movz 2 3 0) (cmp-i 3 0) (bcond "eq" "rt_fbip_u8_vec_set_u64_raw") (ret)))
+      ("set-cbz" ((movz 0 0 0) (movz 1 8 0) (movz 2 3 0) (cbz 3 "rt_fbip_u8_vec_set_u64_raw") (ret)))
+      ("push-cbnz" ((movz 0 0 0) (movz 1 3 0) (movz 2 8 0) (cbnz 3 "rt_w1d_strbuf_push_raw_fbip") (ret)))
+      ("set-tbz" ((movz 0 0 0) (movz 1 8 0) (movz 2 3 0) (tbz 3 0 "rt_fbip_u8_vec_set_u64_raw") (ret)))
+      ("push-tbnz" ((movz 0 0 0) (movz 1 3 0) (movz 2 4 0) (tbnz 3 0 "rt_w1d_strbuf_push_raw_fbip") (ret)))
+      ("set-csel" ((movz 0 0 0) (movz 3 8 0) (movz 4 16 0) (cmp-i 3 0) (csel 1 3 4 "eq") (movz 2 3 0) (b "rt_fbip_u8_vec_set_u64_raw")))
+      ("set-csneg" ((movz 0 0 0) (movz 3 8 0) (movz 4 16 0) (cmp-i 3 0) (csneg 1 3 4 "eq") (movz 2 3 0) (b "rt_fbip_u8_vec_set_u64_raw")))
+      ("set-csinc" ((movz 0 0 0) (movz 3 8 0) (movz 4 7 0) (cmp-i 3 0) (csinc 1 3 4 "eq") (movz 2 3 0) (b "rt_fbip_u8_vec_set_u64_raw")))
+      ("set-csinv" ((movz 0 0 0) (movz 3 8 0) (movn 4 8 0) (cmp-i 3 0) (csinv 1 3 4 "eq") (movz 2 3 0) (b "rt_fbip_u8_vec_set_u64_raw"))))))
+
+;; Forbidden AIR-free AArch64 raw-word transfers. A conditional branch gets the same lane and
+;; width checks as a direct `bl`, a select joins or transforms its arms so none of them launders
+;; a raw word, and indirect, far and tail-guard forms can't name a store in the first place.
+(def- xav-a64-neg-raw-word-cases () -> list
+  (append
+    (xav-a64-csp-lmap
+      (lambda ((r list)) (list (cat "a64-neg-rt-raw-word-" (car r)) t (xav-a64-raw-word-leaf (nth 1 r)) (nth 2 r)))
+      '(("set-b-raw-idx" ((movz 0 0 0) (cmp-i 3 0) (cset 1 "eq") (movz 2 3 0) (b "rt_fbip_u8_vec_set_u64_raw"))
+         "R1 violation: raw/forged value in x1 at tail call rt_fbip_u8_vec_set_u64_raw")
+        ("set-bcond-raw-idx" ((movz 0 0 0) (cmp-i 3 0) (cset 1 "eq") (movz 2 3 0) (cmp-i 3 0) (bcond "eq" "rt_fbip_u8_vec_set_u64_raw") (ret))
+         "R1 violation: raw/forged value in x1 at branch rt_fbip_u8_vec_set_u64_raw")
+        ("set-cbz-raw-idx" ((movz 0 0 0) (cmp-i 3 0) (cset 1 "eq") (movz 2 3 0) (cbz 3 "rt_fbip_u8_vec_set_u64_raw") (ret))
+         "R1 violation: raw/forged value in x1 at branch rt_fbip_u8_vec_set_u64_raw")
+        ("push-cbnz-raw-b" ((cmp-i 3 0) (cset 0 "eq") (movz 1 3 0) (movz 2 8 0) (cbnz 3 "rt_w1d_strbuf_push_raw_fbip") (movz 0 7 0) (ret))
+         "R1 violation: raw/forged value in x0 at branch rt_w1d_strbuf_push_raw_fbip")
+        ("set-tbz-raw-vec" ((cmp-i 3 0) (cset 0 "eq") (movz 1 8 0) (movz 2 3 0) (tbz 3 0 "rt_fbip_u8_vec_set_u64_raw") (movz 0 7 0) (ret))
+         "R1 violation: raw/forged value in x0 at branch rt_fbip_u8_vec_set_u64_raw")
+        ("push-tbnz-width" ((movz 0 0 0) (movz 1 3 0) (movz 2 1000 0) (tbnz 3 0 "rt_w1d_strbuf_push_raw_fbip") (ret))
+         "rt_w1d_strbuf_push_raw_fbip width in x2 is 1000, not a constant 4 or 8")
+        ("push-csel-width" ((movz 0 0 0) (movz 1 3 0) (movz 3 4 0) (movz 4 8 0) (cmp-i 3 0) (csel 2 3 4 "eq") (b "rt_w1d_strbuf_push_raw_fbip"))
+         "rt_w1d_strbuf_push_raw_fbip width in x2 is unproven, not a constant 4 or 8")
+        ("set-csel-raw-true" ((movz 0 0 0) (cmp-i 3 0) (cset 3 "eq") (movz 4 16 0) (cmp-i 4 0) (csel 1 3 4 "eq") (movz 2 3 0) (b "rt_fbip_u8_vec_set_u64_raw"))
+         "R1 violation: raw/forged value in x1 at tail call rt_fbip_u8_vec_set_u64_raw")
+        ("set-csel-raw-false" ((movz 0 0 0) (movz 3 8 0) (cmp-i 3 0) (cset 4 "eq") (cmp-i 3 0) (csel 1 3 4 "eq") (movz 2 3 0) (b "rt_fbip_u8_vec_set_u64_raw"))
+         "R1 violation: raw/forged value in x1 at tail call rt_fbip_u8_vec_set_u64_raw")
+        ("set-csel-nested" ((movz 0 0 0) (movz 3 8 0) (cmp-i 3 0) (cset 4 "eq") (csel 5 3 4 "eq") (csel 1 3 5 "ne") (movz 2 3 0) (b "rt_fbip_u8_vec_set_u64_raw"))
+         "R1 violation: raw/forged value in x1 at tail call rt_fbip_u8_vec_set_u64_raw")
+        ("set-csneg-nil" ((movz 0 0 0) (movz 3 8 0) (movz 4 7 0) (cmp-i 3 0) (csneg 1 3 4 "eq") (movz 2 3 0) (b "rt_fbip_u8_vec_set_u64_raw"))
+         "R1 violation: raw/forged value in x1 at tail call rt_fbip_u8_vec_set_u64_raw")
+        ("set-csinc-forged" ((movz 0 0 0) (movz 3 8 0) (cmp-i 3 0) (csinc 1 3 31 "eq") (movz 2 3 0) (b "rt_fbip_u8_vec_set_u64_raw"))
+         "R1 violation: raw/forged value in x1 at tail call rt_fbip_u8_vec_set_u64_raw")
+        ("set-csinv-forged" ((movz 0 0 0) (movz 3 8 0) (cmp-i 3 0) (csinv 1 3 31 "eq") (movz 2 3 0) (b "rt_fbip_u8_vec_set_u64_raw"))
+         "R1 violation: raw/forged value in x1 at tail call rt_fbip_u8_vec_set_u64_raw")
+        ("set-tail-guard-raw" ((movz 0 0 0) (cmp-i 3 0) (cset 1 "eq") (movz 2 3 0) (movz 11 0 0) (adr-lbl 10 "rt_fbip_u8_vec_set_u64_raw") (b "rt_tail_guard"))
+         "forbidden adr-lbl of runtime data or internal label: rt_fbip_u8_vec_set_u64_raw")
+        ("set-tail-guard-bcond" ((movz 0 0 0) (cmp-i 3 0) (cset 1 "eq") (movz 2 3 0) (movz 11 0 0) (adr-lbl 10 "rt_fbip_u8_vec_set_u64_raw") (cmp-i 3 0) (bcond "eq" "rt_tail_guard") (ret))
+         "forbidden adr-lbl of runtime data or internal label: rt_fbip_u8_vec_set_u64_raw")
+        ("push-tail-guard-w" ((movz 0 0 0) (movz 1 3 0) (movz 2 1000 0) (movz 11 0 0) (adr-lbl 10 "rt_w1d_strbuf_push_raw_fbip") (b "rt_tail_guard"))
+         "forbidden adr-lbl of runtime data or internal label: rt_w1d_strbuf_push_raw_fbip")
+        ("set-blr" ((movz 0 0 0) (movz 1 8 0) (movz 2 3 0) (adr-lbl 16 "rt_fbip_u8_vec_set_u64_raw") (blr 16) (ret))
+         "forbidden adr-lbl of runtime data or internal label: rt_fbip_u8_vec_set_u64_raw")
+        ("set-br" ((movz 0 0 0) (movz 1 8 0) (movz 2 3 0) (adr-lbl 16 "rt_fbip_u8_vec_set_u64_raw") (br 16))
+         "forbidden adr-lbl of runtime data or internal label: rt_fbip_u8_vec_set_u64_raw")
+        ("set-b-far" ((movz 0 0 0) (movz 1 8 0) (movz 2 3 0) (b-far "rt_fbip_u8_vec_set_u64_raw"))
+         "unknown or disallowed AArch64 opcode: b-far")))
+    (append (list
+      (list "a64-neg-rt-raw-word-set-bl-raw-idx" t
+        (xav-a64-rt-setup-dump "rt_fbip_u8_vec_set_u64_raw" '((movz 0 0 0) (cmp-i 3 0) (cset 1 "eq") (movz 2 3 0)))
+        "R1 violation: raw/forged value in x1 at call rt_fbip_u8_vec_set_u64_raw")
+      (list "a64-neg-rt-raw-word-set-bl-tail-guard" t
+        (xav-a64-rt-setup-dump "rt_tail_guard"
+          '((movz 0 0 0) (cmp-i 3 0) (cset 1 "eq") (movz 2 3 0) (movz 11 0 0) (adr-lbl 10 "rt_fbip_u8_vec_set_u64_raw")))
+        "forbidden adr-lbl of runtime data or internal label: rt_fbip_u8_vec_set_u64_raw"))
+      (xav-a64-neg-raw-word-guard-cases))))
+
+;; Every way a tail guard's x10 can lose its same-block provenance, for both stores. The scan that
+;; resolves a guard target stops at a label, a branch or its own limit and returns nil, and nil
+;; used to mean no lane or width check at all, so each shape below reached the store unchecked.
+;; Taking the address is what's forbidden now, as it was before these routines became callable,
+;; which closes the route rather than chasing x10 across the control-flow graph.
+(def- xav-a64-neg-raw-word-guard-cases () -> list
+  (let* ((shapes
+          (list
+            (list "label" '((lbl 99) (b "rt_tail_guard")))
+            (list "jump-label" '((b 99) (lbl 99) (b "rt_tail_guard")))
+            (list "far" (append (xav-rep-ins '(movz 16 0 0) 300 nil) '((b "rt_tail_guard"))))
+            (list "join" '((cmp-i 3 0) (bcond "eq" 98) (movz 16 0 0) (b 99) (lbl 98) (movz 16 8 0)
+                           (lbl 99) (b "rt_tail_guard")))
+            (list "bcond" '((cmp-i 3 0) (bcond "eq" 98) (b "rt_tail_guard") (lbl 98) (movz 0 7 0) (ret)))))
+        (mk (lambda ((pfx str) (setup list) (tgt str)) -> list
+              (xav-a64-csp-lmap
+                (lambda ((r list))
+                  (list (cat "a64-neg-rt-raw-word-guard-" pfx "-" (car r)) t
+                    (xav-a64-raw-word-leaf
+                      (append setup (append (list (list 'adr-lbl 10 tgt)) (nth 1 r))))
+                    (cat "forbidden adr-lbl of runtime data or internal label: " tgt)))
+                shapes))))
+    (append (funcall mk "push-width1000" '((movz 0 0 0) (movz 1 3 0) (movz 2 1000 0) (movz 11 0 0))
+              "rt_w1d_strbuf_push_raw_fbip")
+      (funcall mk "set-raw-x0" '((cmp-i 3 0) (cset 0 "eq") (movz 1 8 0) (movz 2 3 0) (movz 11 0 0))
+        "rt_fbip_u8_vec_set_u64_raw"))))
+
 ;; Positive AArch64 MIR tests pinning `xav-amir-rt-arity`, `[A-CSP]` fix-vec `fa`/arity, and cold-range edge-stubs.
 (def xav-a64-pos-rt-arity-cases () -> list
-  (list
+  (append (list
     (list "a64-pos-rt-arity-u8-set-u64-dead-x3" t (xav-a64-rt-arity-dump "rt_fbip_u8_vec_set_u64" 3))
     ;; Both raw-word stores take three arguments, so a dead x3 is fine even though the word lane
     ;; itself holds a raw u64 that no tagged table may claim.
@@ -1872,7 +2032,8 @@
     (list "a64-csp-pos-cold-rejoin-edge-stub-movz" nil (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_p2" 'ok '((lbl ".Lstub2") (mov-rr 2 10) (movz 16 0 0) (movk 16 0 1) (movn 17 0 0)) nil))
     (list "a64-csp-pos-cold-rejoin-edge-stub-fmov" nil (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_p3" 'ok '((mov-rr 2 10) (fmov-dd 0 8) (fmov-ss 1 8)) nil))
     (list "a64-csp-pos-cold-rejoin-edge-stub-ldur" nil (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_p4" 'ok '((mov-rr 2 10) (ldur-x 16 31 0) (ldur-x 16 29 0)) nil))
-    (list "a64-csp-pos-cold-rejoin-edge-stub-ldp" nil (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_p5" 'ok '((mov-rr 2 10) (ldp-off 16 17 31 0) (ldp-off 16 17 29 0)) nil))))
+    (list "a64-csp-pos-cold-rejoin-edge-stub-ldp" nil (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_p5" 'ok '((mov-rr 2 10) (ldp-off 16 17 31 0) (ldp-off 16 17 29 0)) nil)))
+    (xav-a64-pos-raw-word-cases)))
 
 ;; Negative AArch64 MIR tests pinning `xav-amir-rt-arity`, `[A-CSP]` fix-vec `fa`/staged-`argv`, and cold edge-stubs.
 (def xav-a64-neg-rt-arity-cases () -> list
@@ -1944,7 +2105,8 @@
         (list "a64-csp-neg-cold-rejoin-ldur-heap-base-stub" nil (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_n4" 'ok '((ldur-x 2 10 0)) nil) cs-err)
         (list "a64-csp-neg-cold-rejoin-ldp-heap-base-stub" nil (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_n5" 'ok '((ldp-off 2 16 10 0)) nil) cs-err)
         (list "a64-csp-neg-cold-rejoin-bad-second-op-stub" nil (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_n6" 'ok '((mov-rr 2 10) (add-i 16 10 8)) nil) cs-err)
-        (list "a64-csp-neg-cold-rejoin-mid-succ-label" nil (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_n7" 'ok '((mov-rr 2 10)) t) cs-err)))))
+        (list "a64-csp-neg-cold-rejoin-mid-succ-label" nil (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_n7" 'ok '((mov-rr 2 10)) t) cs-err))
+      (xav-a64-neg-raw-word-cases))))
 
 ;; Verify `xav-a64-rt-arg-err`, `xav-a64-gc-val-arg-bad-reg` (`rt_otel_*` fail-closed to 8),
 ;; and `xav-a64-fv-call-bm` (`fo=99999900`, non-`argv` `fa`, callee-saved `fa`, `blr`, `ar`).

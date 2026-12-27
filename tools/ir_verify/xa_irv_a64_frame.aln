@@ -352,6 +352,7 @@
   (and (has (at st 13) 0)
        (let* ((v (get (at st 13) 0)) (tg (fxand v 7)))
          (and (xav-a64-k48-p v) (not (fx= tg 0)) (not (fx= v 7))))))
+
 ;; Check argument pointer and call-clobbered-dead provenance for direct `rt_*` and user calls/tail branches on AArch64:
 ;; enforces staged-array windows on variadic `rt_b_*` and `rt_call_clo`, verified catch-top on `rt_arena_unwind_to`, and
 ;; rejects frame/stack/TC/catch pointers or call-clobbered dead values in active argument GPRs of fixed-arity `rt_*`
@@ -425,9 +426,8 @@
            ((not (fx= bad 0)) (xav-a64-arg-bad-msg bad pm-ptr tgt fn-name idx))
            ((fx> ar 0) (xav-a64-otel-forged-arg-err tgt ar 0 st fn-name idx))
            (t ""))))
-      ;; A raw-word store keeps its trailing word raw, so the generic arity sweep below would
-      ;; reject every legitimate call if it also judged tags. Check the full arity for dead
-      ;; lanes, then only the leading tagged lanes for a forged tagged constant, then the append width.
+      ;; A raw-word store keeps its trailing word raw: check the full arity for dead lanes, then only the
+      ;; leading tagged lanes for a forged tagged constant, then the append width.
       ((xav-rt-raw-word-p tgt)
        (let* ((bad (fxand pm8 7))
               (fe (if (fx= bad 0) (xav-a64-otel-forged-arg-err tgt (xav-amir-rt-val-arg-n tgt) 0 st fn-name idx) ""))

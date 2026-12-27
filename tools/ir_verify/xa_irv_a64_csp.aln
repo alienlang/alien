@@ -1774,7 +1774,7 @@
        (let ((a (xav-a64-csp-gtok st (xav-i2 ins) nil)) (b (xav-a64-csp-gtok st (xav-i3 ins) nil)))
          (if (and (not (xav-a64-csp-frame-tok-p b)) (not (xav-a64-csp-tc-tok-p b))
                   (not (xav-a64-csp-ptr-src-p b (at cx 2) (at cx 6))) (xav-a64-csp-tag0-p b (at cx 6)))
-           (xav-a64-csp-gset st d (xav-a64-csp-sel-keep-raw (xav-a64-csp-csel-tok a 'tag0 (at cx 6)) a nil (at cx 2) (at cx 6)))
+           (xav-a64-csp-gset st d (xav-a64-csp-csneg-tok a b (at cx 2) (at cx 6)))
            (xav-a64-csp-step-mem st ins j cx))))
       ((csinc csinv) (xav-a64-csp-step-csop op st ins d j cx))
       ;; shifted bitwise/add ops: `b << sh` has low 3 bits == 000 whenever `sh >= 3` or `b` is `tag0` (`sh >= 0`);
@@ -1857,7 +1857,6 @@
       (else (xav-a64-csp-step-mem st ins j cx)))))
 
 ;; Memory and generic instructions of xav-a64-csp-step-raw (xav-a64-csp-step-mem) live in xa_irv_a64_csp_bind.aln.
-
 ;; Apply one checked `l.select` def anchor `(sl tk)` onto `s` using `s0[sl]` and arm `specs`: accepts a matching `csel`
 ;; or valid arm copy, clobbers a pure-variable heap-`val` `csel` with a definite wrong operand, and drops non-selects.
 (def- xav-a64-csp-apply-lsel ((s vec) (s0 vec) (sl i64) tk src (specs list) (gcs map) nm kill-p) -> vec
@@ -2974,7 +2973,6 @@
                    (or (equal cc "cc") (equal cc "lo") (equal cc "b"))
                    (or (equal cc "cs") (equal cc "hs") (equal cc "ae")))))
         (put st 15 (if (and ok (fx= (get-or om0 (fx+ 600 rv) 0) 1)) (put om0 (fx+ 600 ri) (fx+ (if sc8 82 50) rv)) om0))))))
-
 ;; Evaluate AArch64 condition code `cc` against 4-bit NZCV flags (`N=8, Z=4, C=2, V=1`): 1=true, 0=false, -1=unknown.
 (def xav-a64-nzcv-cc-eval ((cc str) (nzcv i64)) -> i64
   (let* ((n (not (fx= (fxand nzcv 8) 0))) (z (not (fx= (fxand nzcv 4) 0)))
