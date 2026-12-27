@@ -40,6 +40,15 @@
     (attrs any)
     (const-tensor any))
 
+  ;; Metadata retained until all children are available for a captured op.
+  (struct CaptureFinish
+    (tensor ten/Tensor)
+    (id Id120)
+    (kind sym)
+    (op sym)
+    (attrs any)
+    (arity i64))
+
   ;; Captured, CSE-deduplicated ML computation graph with canonical cache key.
   (struct MlGraph
     (name str)
@@ -103,7 +112,7 @@
   ;; Recursively unwraps any nested 'tag-leaf autograd wrappers around a Tensor. A wrapper carrying an rt handle stops the unwrap, so the DFS rejects the handle instead of losing it.
   (def- unwrap-tag-leaf ((t ten/Tensor)) -> ten/Tensor
     (let ((nd (ten/tensor-node t)))
-      (if (and (not (ten/tensor-is-rt-p t)) (pairp nd) (eq (car nd) 'tag-leaf))
+      (if (and (pairp nd) (eq (car nd) 'tag-leaf) (not (ten/tensor-is-rt-p t)))
         (unwrap-tag-leaf (car (cdr nd)))
         t)))
 
@@ -132,11 +141,21 @@
                             (cons node nodes-rev)
                             (put id->entry tid (list i sym-t nil)))))))
 
-  ;; Prepends ('enter . t) frames onto stk from reversed rev-ts so elements visit left-to-right.
-  (def- push-enter-frames ((rev-ts (list ten/Tensor)) (stk (list any))) -> (list any)
-    (if (null rev-ts)
-      stk
-      (push-enter-frames (cdr rev-ts) (cons (cons 'enter (car rev-ts)) stk))))
+  ;; Prepends reversed children onto the DFS stack in their original order.
+  (def- push-children ((rev-ts (list ten/Tensor)) (stk (list any))) -> (list any)
+    (if (null rev-ts) stk
+      (push-children (cdr rev-ts) (cons (car rev-ts) stk))))
+
+  ;; Schedules common small fan-ins with a single list copy; wider ops stay stack-safe.
+  (def- push-inputs ((ts (list ten/Tensor)) (n i64) (stk (list any))) -> (list any)
+    (cond ((fx= n 0) stk)
+          ((fx= n 1) (cons (car ts) stk))
+          ((fx= n 2) (cons (car ts) (cons (cadr ts) stk)))
+          (t (push-children (reverse ts) stk))))
+
+  ;; Drops indices from a twin traversal without building a replacement list.
+  (def- drop-idxs ((vals (list i64)) (n i64)) -> (list i64)
+    (if (fx<= n 0) vals (drop-idxs (cdr vals) (fx- n 1))))
 
   ;; Pops n child node indices from vals into left-to-right order, returning (in-idxs . rest-vals).
   (def- pop-n-idxs ((vals (list i64)) (n i64) (acc (list i64))) -> (pair (list i64) (list i64))
@@ -288,12 +307,19 @@
       (and (pairp nd) (or (eq (car nd) 'op) (eq (car nd) 'collective)) (pairp (cddr nd))
            (tensor-list-p (at nd 2)) (pairp (twin-kids (at nd 2) id->entry t nil)))))
 
-  ;; Self-tail-recursive explicit-stack DFS capturing Tensors into topological MlNodes with 120-bit ID CSE.
+  ;; Checks the dtype and shape shared by every tensor that may reuse a capture entry.
+  (def- same-descriptor-p ((x ten/Tensor) (prev ten/Tensor)) -> bool
+    (and (eq (ten/tensor-dtype x) (ten/tensor-dtype prev))
+         (equal (ten/tensor-shape x) (ten/tensor-shape prev))))
+
+  ;; Captures Tensors into topological MlNodes with 120-bit ID CSE. The explicit stack
+  ;; holds Tensors to enter or tagged pairs to finish, alias, or drop indices.
   ;; Each CSE entry is (idx captured-tensor validated-twin-nodes). A new same-ID node gets validated as if
   ;; it came first and its non-canonical children walk the same stack (a 'drop frame discards their
-  ;; indices), and every CSE hit still checks its kind and descriptor. Branching and deep twins are
+  ;; indices). Distinct tensors still check kind and descriptor. Branching and deep twins are
   ;; always remembered, since dropping one re-walks dense DAGs exponentially; a wide twin is
   ;; remembered while scanning its twins still beats rechecking its inputs.
+  ;; @opt-hot
   (def- capture-dfs-loop ((stk (list any)) (vals (list i64)) (nodes-rev (list MlNode))
                           (id->entry any) (next-idx i64)) -> (pair sym any)
     (if (null stk)
@@ -301,32 +327,32 @@
       (let ((frame (car stk))
             (rest (cdr stk)))
         (cond
-          ((eq (car frame) 'alias)
-           (if (and (has id->entry (nth 1 frame))
-                    (let ((prev (cadr (get id->entry (nth 1 frame)))))
-                      (not (and (eq (ten/tensor-dtype (nth 2 frame)) (ten/tensor-dtype prev))
-                                (equal (ten/tensor-shape (nth 2 frame)) (ten/tensor-shape prev))))))
-             (error "ml-capture: tensor descriptor mismatch")
-             (capture-dfs-loop rest vals nodes-rev
-                               (put id->entry (nth 1 frame) (list (car vals) (nth 2 frame) nil)) next-idx)))
-          ((eq (car frame) 'drop)
-           (capture-dfs-loop rest (cdr (pop-n-idxs vals (cdr frame) nil)) nodes-rev id->entry next-idx))
-          ((eq (car frame) 'finish)
-           (let* ((x (nth 1 frame))
-                  (tid (nth 2 frame))
-                  (kind (nth 3 frame))
-                  (op-sym (nth 4 frame))
-                  (attrs (nth 5 frame))
-                  (popped (pop-n-idxs vals (nth 6 frame) nil))
+          ((and (pairp frame) (eq (car frame) 'alias))
+           (let* ((tid (cadr frame))
+                  (x (cadr (cdr frame)))
+                  (entry (get-or id->entry tid nil)))
+             (if (and entry (not (same-descriptor-p x (cadr entry))))
+               (error "ml-capture: tensor descriptor mismatch")
+               (capture-dfs-loop rest vals nodes-rev
+                                 (put id->entry tid (list (car vals) x nil)) next-idx))))
+          ((and (pairp frame) (eq (car frame) 'drop))
+           (capture-dfs-loop rest (drop-idxs vals (cdr frame)) nodes-rev id->entry next-idx))
+          ((pairp frame)
+           (let* ((payload (cdr frame))
+                  (x (capturefinish-tensor payload))
+                  (tid (capturefinish-id payload))
+                  (kind (capturefinish-kind payload))
+                  (op-sym (capturefinish-op payload))
+                  (attrs (capturefinish-attrs payload))
+                  (popped (pop-n-idxs vals (capturefinish-arity payload) nil))
                   (in-idxs (car popped))
-                  (vals2 (cdr popped)))
-             (if (has id->entry tid)
-               ;; Only a descendant can have taken this ID while x was open. Capture already checked x itself before descending, so a matching descriptor is the same hit the reverse order produces, and a different one fails in both orders.
-               (let ((prev (cadr (get id->entry tid))))
-                 (if (and (eq (ten/tensor-dtype x) (ten/tensor-dtype prev))
-                          (equal (ten/tensor-shape x) (ten/tensor-shape prev)))
-                   (capture-dfs-loop rest (cons (car (get id->entry tid)) vals2) nodes-rev id->entry next-idx)
-                   (error "ml-capture: tensor descriptor mismatch")))
+                  (vals2 (cdr popped))
+                  (entry (get-or id->entry tid nil)))
+             (if entry
+               ;; A descendant may have claimed this ID while x was open.
+               (if (same-descriptor-p x (cadr entry))
+                 (capture-dfs-loop rest (cons (car entry) vals2) nodes-rev id->entry next-idx)
+                 (error "ml-capture: tensor descriptor mismatch"))
                (let ((node (make-mlnode next-idx (car tid) (cdr tid) kind op-sym
                                         (ten/tensor-dtype x) (ten/tensor-shape x)
                                         (ten/tensor-strides x) (ten/tensor-offset x)
@@ -334,22 +360,21 @@
                  (capture-dfs-loop rest (cons next-idx vals2) (cons node nodes-rev)
                                    (put id->entry tid (list next-idx x nil)) (fx+ next-idx 1))))))
           (t
-           (let ((x (unwrap-tag-leaf (cdr frame))))
+           (let ((x (unwrap-tag-leaf frame)))
              (if (ten/tensor-is-rt-p x)
                (cons 'err "ml-compile: captured realized handle must be passed as explicit input")
-               (let* ((nd (ten/tensor-node x))
-                      (tid (ten/tensor-id x))
-                      (entry (if (has id->entry tid) (get id->entry tid) nil))
-                      (op-p (and (pairp nd) (or (eq (car nd) 'op) (eq (car nd) 'collective))))
-                      (is-coll (and (pairp nd)
-                                    (or (eq (car nd) 'collective)
-                                        (and (eq (car nd) 'op) (collective-op-p (car (cdr nd))))))))
+               (let* ((tid (ten/tensor-id x))
+                      (entry (get-or id->entry tid nil))
+                      (nd (ten/tensor-node x))
+                      (op-p (and (pairp nd) (or (eq (car nd) 'op) (eq (car nd) 'collective)))))
                  (cond
-                   ((not (null entry))
+                   ;; The canonical tensor already passed capture validation.
+                   ((and entry (eq x (cadr entry)))
+                    (capture-dfs-loop rest (cons (car entry) vals) nodes-rev id->entry next-idx))
+                   (entry
                     (let ((prev (cadr entry)) (twins (at entry 2)))
                       (cond
-                        ((not (and (eq (ten/tensor-dtype x) (ten/tensor-dtype prev))
-                                   (equal (ten/tensor-shape x) (ten/tensor-shape prev))))
+                        ((not (same-descriptor-p x prev))
                          (error "ml-capture: tensor descriptor mismatch"))
                         ((and op-p (not (or (eq nd (ten/tensor-node prev)) (node-seen-p nd twins))))
                          (let* ((in-ts (cdr (check-capture-op x nd))) (n (length in-ts))
@@ -358,7 +383,7 @@
                                 (deep (and (pairp kids) (null (cdr kids)) (kid-expands-p (car kids) id->entry)))
                                 (keep (or branching deep
                                           (and (fx> n 4) (fx< (length twins) (if (fx> n 64) n 64))))))
-                           (capture-dfs-loop (push-enter-frames kids (cons (cons 'drop (length kids)) rest))
+                           (capture-dfs-loop (push-children kids (cons (cons 'drop (length kids)) rest))
                                              (cons (car entry) vals) nodes-rev
                                              (if keep (put id->entry tid (list (car entry) prev (cons nd twins))) id->entry)
                                              next-idx)))
@@ -378,11 +403,13 @@
                            (attrs (car (cdr (cdr (cdr nd)))))
                            (exp (car checked)))
                       (if (not (null exp))
-                        (capture-dfs-loop (cons (cons 'enter exp) (cons (list 'alias tid x) rest))
+                        (capture-dfs-loop (cons exp (cons (list 'alias tid x) rest))
                                           vals nodes-rev id->entry next-idx)
-                        (let* ((kind (if is-coll 'collective 'op))
-                               (fin (list 'finish x tid kind op-sym attrs (length in-ts)))
-                               (stk2 (push-enter-frames (reverse in-ts) (cons fin rest))))
+                        (let* ((kind (if (or (eq (car nd) 'collective) (collective-op-p op-sym))
+                                       'collective 'op))
+                               (n (length in-ts))
+                               (fin (cons 'finish (make-capturefinish x tid kind op-sym attrs n)))
+                               (stk2 (push-inputs in-ts n (cons fin rest))))
                           (capture-dfs-loop stk2 vals nodes-rev id->entry next-idx)))))
                    ((and (ten/tensor-is-pure-p x) (not (pure-buf-ok-p x)))
                     (cons 'err "ml-capture: malformed pure buffer"))
@@ -401,7 +428,7 @@
   ;; Visits a list of input Tensors during capture DFS in O(1) call stack, collecting their node indices.
   (def- capture-visit-list ((ts (list ten/Tensor)) (nodes-rev (list MlNode))
                             (id->entry any) (next-idx i64) (idxs-rev (list i64))) -> (pair sym any)
-    (capture-dfs-loop (push-enter-frames (reverse ts) nil) idxs-rev nodes-rev id->entry next-idx))
+    (capture-dfs-loop ts idxs-rev nodes-rev id->entry next-idx))
 
   ;; Captures a function over symbolic input specs into an MlGraph, propagating its effects.
   (def (ml-capture !e) ((name str) (version i64) (f (fn (any) any !e)) (input-specs (list any)) (fast-math-p bool)) -> (pair sym any) !e
@@ -492,8 +519,12 @@
       ((scalar-eq-f64-p (kern/pure-buf-ref pv i) target) (pvec-all-eq-f64-p pv (fx+ i 1) n target))
       (t nil)))
 
+  ;; Reads a rewritten input, preserving the error for a missing source index.
+  (def- rewrite-ref ((nodes (&vec any)) (idx any)) -> MlNode
+    (if (fixnump idx) (vec-ref nodes idx) (error "Expected integer")))
+
   ;; Returns t iff node represents a constant tensor whose elements all equal target.
-  (def- node-all-const-f64-p ((nd MlNode) (nodes-pv any) (target f64)) -> bool
+  (def- node-all-const-f64-p ((nd MlNode) (nodes (&vec any)) (target f64)) -> bool
     (let ((k (mlnode-kind nd))
           (op (mlnode-op nd)))
       (cond
@@ -513,7 +544,7 @@
         ((and (eq k 'op) (eq op 'expand))
          (let ((ins (mlnode-input-idxs nd)))
            (if (pairp ins)
-             (node-all-const-f64-p (pvec-ref nodes-pv (car ins)) nodes-pv target)
+             (node-all-const-f64-p (rewrite-ref nodes (car ins)) nodes target)
              nil)))
         (t nil))))
 
@@ -522,227 +553,196 @@
     (or (and (or (eq narrow 'bf16) (eq narrow 'f16)) (or (eq wide 'f32) (eq wide 'f64)))
         (and (eq narrow 'f32) (eq wide 'f64))))
 
-  ;; Rewrites a cast: to its input's own dtype it aliases the input (the runtime CAST copies bits); under
-  ;; fast-math cast(cast(x, wide), dtype(x)) aliases x when wide holds x exactly. Strict mode keeps the round
-  ;; trip because narrowing quiets a signaling NaN (bit-exact parity with the runtime CAST).
-  (def- rewrite-cast ((nd MlNode) (in-idxs (list i64)) (nodes-pv any) (fast-math-p bool)) -> (pair sym any)
-    (let* ((p (pvec-ref nodes-pv (car in-idxs)))
+  ;; Same-dtype casts preserve bits. Fast-math can also elide an exact widening round trip,
+  ;; which strict mode keeps because narrowing quiets signaling NaNs.
+  (def- rewrite-cast ((nd MlNode) (in-idxs (list i64)) (nodes (&vec any)) (fast-math-p bool)) -> (pair sym any)
+    (let* ((p (rewrite-ref nodes (car in-idxs)))
            (dt (mlnode-dtype nd))
            (pins (mlnode-input-idxs p))
            (x (if (and fast-math-p (eq (mlnode-kind p) 'op) (eq (mlnode-op p) 'cast) (pairp pins))
-                (pvec-ref nodes-pv (car pins))
+                (rewrite-ref nodes (car pins))
                 nil)))
       (cond
         ((and (eq (mlnode-dtype p) dt) (equal (mlnode-shape p) (mlnode-shape nd))) (cons 'alias (car in-idxs)))
         ((and (not (null x)) (eq (mlnode-dtype x) dt) (exact-widen-p dt (mlnode-dtype p))
               (equal (mlnode-shape x) (mlnode-shape nd)))
          (cons 'alias (car pins)))
-        (t (cons 'keep (make-mlnode (mlnode-idx nd) (mlnode-id-lo nd) (mlnode-id-hi nd) 'op 'cast dt (mlnode-shape nd)
-                                    (mlnode-strides nd) (mlnode-offset nd) in-idxs (mlnode-attrs nd) nil))))))
+        (t (cons 'keep in-idxs)))))
 
-  ;; Applies algebraic rewrites to a single node, returning either (cons 'alias target-idx) or (cons 'keep updated-node).
-  (def- rewrite-node ((nd MlNode) (in-idxs (list i64)) (nodes-pv any) (fast-math-p bool)) -> (pair sym any)
+  ;; Rewrites one node to an alias or returns the inputs of the kept node.
+  (def- rewrite-inputs ((nd MlNode) (in-idxs (list i64)) (nodes (&vec any)) (fast-math-p bool)) -> (pair sym any)
     (if (not (eq (mlnode-kind nd) 'op))
-      (cons 'keep (make-mlnode (mlnode-idx nd) (mlnode-id-lo nd) (mlnode-id-hi nd)
-                               (mlnode-kind nd) (mlnode-op nd) (mlnode-dtype nd)
-                               (mlnode-shape nd) (mlnode-strides nd) (mlnode-offset nd)
-                               in-idxs (mlnode-attrs nd) (mlnode-const-tensor nd)))
+      (cons 'keep in-idxs)
       (let ((op (mlnode-op nd)))
         (cond
           ;; transpose(transpose(x, d0, d1), d0, d1) -> x
           ((and (eq op 'transpose) (pairp in-idxs))
-           (let* ((p (pvec-ref nodes-pv (car in-idxs)))
+           (let* ((p (rewrite-ref nodes (car in-idxs)))
                   (attrs (mlnode-attrs nd)))
              (if (and (eq (mlnode-kind p) 'op) (eq (mlnode-op p) 'transpose)
                       (pairp (mlnode-input-idxs p)))
                (let* ((x-idx (car (mlnode-input-idxs p)))
-                      (x (pvec-ref nodes-pv x-idx))
+                      (x (rewrite-ref nodes x-idx))
                       (p-attrs (mlnode-attrs p))
                       (r (length (mlnode-shape x))))
                  (if (transpose-inverse-p (car p-attrs) (car (cdr p-attrs))
                                           (car attrs) (car (cdr attrs)) r)
                    (cons 'alias x-idx)
-                   (cons 'keep (make-mlnode (mlnode-idx nd) (mlnode-id-lo nd) (mlnode-id-hi nd)
-                                            'op op (mlnode-dtype nd) (mlnode-shape nd)
-                                            (mlnode-strides nd) (mlnode-offset nd)
-                                            in-idxs attrs nil))))
-               (cons 'keep (make-mlnode (mlnode-idx nd) (mlnode-id-lo nd) (mlnode-id-hi nd)
-                                        'op op (mlnode-dtype nd) (mlnode-shape nd)
-                                        (mlnode-strides nd) (mlnode-offset nd)
-                                        in-idxs attrs nil)))))
+                   (cons 'keep in-idxs)))
+               (cons 'keep in-idxs))))
           ;; permute(permute(x, p1), p2) -> x when compose(p1, p2) == identity
           ((and (eq op 'permute) (pairp in-idxs))
-           (let* ((p (pvec-ref nodes-pv (car in-idxs)))
+           (let* ((p (rewrite-ref nodes (car in-idxs)))
                   (attrs (mlnode-attrs nd)))
              (if (and (eq (mlnode-kind p) 'op) (eq (mlnode-op p) 'permute)
                       (pairp (mlnode-input-idxs p))
                       (permute-inverse-p (car (mlnode-attrs p)) (car attrs)))
                (cons 'alias (car (mlnode-input-idxs p)))
-               (cons 'keep (make-mlnode (mlnode-idx nd) (mlnode-id-lo nd) (mlnode-id-hi nd)
-                                        'op op (mlnode-dtype nd) (mlnode-shape nd)
-                                        (mlnode-strides nd) (mlnode-offset nd)
-                                        in-idxs attrs nil)))))
+               (cons 'keep in-idxs))))
           ;; contiguous reshape(reshape(x, s1), s2) -> reshape(x, s2)
           ((and (eq op 'reshape) (pairp in-idxs))
-           (let* ((p (pvec-ref nodes-pv (car in-idxs)))
-                  (attrs (mlnode-attrs nd)))
+           (let ((p (rewrite-ref nodes (car in-idxs))))
              (if (and (eq (mlnode-kind p) 'op) (eq (mlnode-op p) 'reshape)
                       (pairp (mlnode-input-idxs p)))
                (let* ((x-idx (car (mlnode-input-idxs p)))
-                      (x (pvec-ref nodes-pv x-idx)))
+                      (x (rewrite-ref nodes x-idx)))
                  (if (and (sh/shape-is-contiguous-p (mlnode-shape x) (mlnode-strides x))
                           (sh/shape-is-contiguous-p (mlnode-shape p) (mlnode-strides p))
                           (sh/shape-is-contiguous-p (mlnode-shape nd) (mlnode-strides nd)))
-                   (cons 'keep (make-mlnode (mlnode-idx nd) (mlnode-id-lo nd) (mlnode-id-hi nd)
-                                            'op op (mlnode-dtype nd) (mlnode-shape nd)
-                                            (mlnode-strides nd) (mlnode-offset nd)
-                                            (list x-idx) attrs nil))
-                   (cons 'keep (make-mlnode (mlnode-idx nd) (mlnode-id-lo nd) (mlnode-id-hi nd)
-                                            'op op (mlnode-dtype nd) (mlnode-shape nd)
-                                            (mlnode-strides nd) (mlnode-offset nd)
-                                            in-idxs attrs nil))))
-               (cons 'keep (make-mlnode (mlnode-idx nd) (mlnode-id-lo nd) (mlnode-id-hi nd)
-                                        'op op (mlnode-dtype nd) (mlnode-shape nd)
-                                        (mlnode-strides nd) (mlnode-offset nd)
-                                        in-idxs attrs nil)))))
+                   (cons 'keep (list x-idx))
+                   (cons 'keep in-idxs)))
+               (cons 'keep in-idxs))))
           ;; cast(x) to its own dtype -> x; fast-math: an exact widening round trip -> x
-          ((and (eq op 'cast) (pairp in-idxs)) (rewrite-cast nd in-idxs nodes-pv fast-math-p))
+          ((and (eq op 'cast) (pairp in-idxs)) (rewrite-cast nd in-idxs nodes fast-math-p))
           ;; neg(neg(x)) -> x
           ((and (eq op 'neg) (pairp in-idxs))
-           (let ((p (pvec-ref nodes-pv (car in-idxs))))
+           (let ((p (rewrite-ref nodes (car in-idxs))))
              (if (and (eq (mlnode-kind p) 'op) (eq (mlnode-op p) 'neg)
                       (pairp (mlnode-input-idxs p)))
                (cons 'alias (car (mlnode-input-idxs p)))
-               (cons 'keep (make-mlnode (mlnode-idx nd) (mlnode-id-lo nd) (mlnode-id-hi nd)
-                                        'op op (mlnode-dtype nd) (mlnode-shape nd)
-                                        (mlnode-strides nd) (mlnode-offset nd)
-                                        in-idxs (mlnode-attrs nd) nil)))))
+               (cons 'keep in-idxs))))
           ;; contiguous(contiguous(x)) -> contiguous(x)
           ((and (eq op 'contiguous) (pairp in-idxs))
-           (let ((p (pvec-ref nodes-pv (car in-idxs))))
+           (let ((p (rewrite-ref nodes (car in-idxs))))
              (if (and (eq (mlnode-kind p) 'op) (eq (mlnode-op p) 'contiguous))
                (cons 'alias (mlnode-idx p))
-               (cons 'keep (make-mlnode (mlnode-idx nd) (mlnode-id-lo nd) (mlnode-id-hi nd)
-                                        'op op (mlnode-dtype nd) (mlnode-shape nd)
-                                        (mlnode-strides nd) (mlnode-offset nd)
-                                        in-idxs (mlnode-attrs nd) nil)))))
+               (cons 'keep in-idxs))))
           ;; Fast-math only: add(x, 0.0) -> x, add(0.0, x) -> x
           ((and fast-math-p (eq op 'add) (pairp in-idxs) (pairp (cdr in-idxs)))
            (let* ((i0 (car in-idxs))
                   (i1 (car (cdr in-idxs)))
-                  (a (pvec-ref nodes-pv i0))
-                  (b (pvec-ref nodes-pv i1)))
+                  (a (rewrite-ref nodes i0))
+                  (b (rewrite-ref nodes i1)))
              (cond
-               ((and (node-all-const-f64-p b nodes-pv 0.0)
+               ((and (node-all-const-f64-p b nodes 0.0)
                      (eq (mlnode-dtype a) (mlnode-dtype nd))
                      (equal (mlnode-shape a) (mlnode-shape nd)))
                 (cons 'alias i0))
-               ((and (node-all-const-f64-p a nodes-pv 0.0)
+               ((and (node-all-const-f64-p a nodes 0.0)
                      (eq (mlnode-dtype b) (mlnode-dtype nd))
                      (equal (mlnode-shape b) (mlnode-shape nd)))
                 (cons 'alias i1))
                (t
-                (cons 'keep (make-mlnode (mlnode-idx nd) (mlnode-id-lo nd) (mlnode-id-hi nd)
-                                         'op op (mlnode-dtype nd) (mlnode-shape nd)
-                                         (mlnode-strides nd) (mlnode-offset nd)
-                                         in-idxs (mlnode-attrs nd) nil))))))
+                (cons 'keep in-idxs)))))
           ;; Fast-math only: mul(x, 1.0) -> x, mul(1.0, x) -> x
           ((and fast-math-p (eq op 'mul) (pairp in-idxs) (pairp (cdr in-idxs)))
            (let* ((i0 (car in-idxs))
                   (i1 (car (cdr in-idxs)))
-                  (a (pvec-ref nodes-pv i0))
-                  (b (pvec-ref nodes-pv i1)))
+                  (a (rewrite-ref nodes i0))
+                  (b (rewrite-ref nodes i1)))
              (cond
-               ((and (node-all-const-f64-p b nodes-pv 1.0)
+               ((and (node-all-const-f64-p b nodes 1.0)
                      (eq (mlnode-dtype a) (mlnode-dtype nd))
                      (equal (mlnode-shape a) (mlnode-shape nd)))
                 (cons 'alias i0))
-               ((and (node-all-const-f64-p a nodes-pv 1.0)
+               ((and (node-all-const-f64-p a nodes 1.0)
                      (eq (mlnode-dtype b) (mlnode-dtype nd))
                      (equal (mlnode-shape b) (mlnode-shape nd)))
                 (cons 'alias i1))
                (t
-                (cons 'keep (make-mlnode (mlnode-idx nd) (mlnode-id-lo nd) (mlnode-id-hi nd)
-                                         'op op (mlnode-dtype nd) (mlnode-shape nd)
-                                         (mlnode-strides nd) (mlnode-offset nd)
-                                         in-idxs (mlnode-attrs nd) nil))))))
+                (cons 'keep in-idxs)))))
           (t
-           (cons 'keep (make-mlnode (mlnode-idx nd) (mlnode-id-lo nd) (mlnode-id-hi nd)
-                                    'op op (mlnode-dtype nd) (mlnode-shape nd)
-                                    (mlnode-strides nd) (mlnode-offset nd)
-                                    in-idxs (mlnode-attrs nd) nil)))))))
+           (cons 'keep in-idxs))))))
 
-  ;; Runs the forward algebraic rewrite pass over all nodes in topological order.
-  (def- rewrite-pass-loop ((nodes (list MlNode)) (nodes-pv any) (remap any) (fast-math-p bool)) -> (pair any any)
+  ;; Rebuilds a node with its new index and dependencies, preserving the rest of its descriptor.
+  (def- reindex-node ((nd MlNode) (idx i64) (ins (list i64)) (ct any)) -> MlNode
+    (make-mlnode idx (mlnode-id-lo nd) (mlnode-id-hi nd) (mlnode-kind nd) (mlnode-op nd)
+                 (mlnode-dtype nd) (mlnode-shape nd) (mlnode-strides nd) (mlnode-offset nd)
+                 ins (mlnode-attrs nd) ct))
+
+  ;; Runs the forward rewrite in topological order, storing kept nodes at dense indices.
+  (def- rewrite-pass-loop ((nodes (list MlNode)) (kept (!vec any)) (next-idx i64) (remap any)
+                          (fast-math-p bool)) -> (list any)
     (if (null nodes)
-      (cons nodes-pv remap)
+      (list kept next-idx remap)
       (let* ((nd (car nodes))
              (old-idx (mlnode-idx nd))
              (in-idxs (remap-idxs (mlnode-input-idxs nd) remap))
-             (res (rewrite-node nd in-idxs nodes-pv fast-math-p)))
+             (res (rewrite-inputs nd in-idxs kept fast-math-p)))
         (if (eq (car res) 'alias)
-          (rewrite-pass-loop (cdr nodes) nodes-pv (put remap old-idx (cdr res)) fast-math-p)
-          (let* ((new-idx (pvec-len nodes-pv))
-                 (kn (cdr res))
-                 (updated (make-mlnode new-idx (mlnode-id-lo kn) (mlnode-id-hi kn)
-                                       (mlnode-kind kn) (mlnode-op kn) (mlnode-dtype kn)
-                                       (mlnode-shape kn) (mlnode-strides kn) (mlnode-offset kn)
-                                       (mlnode-input-idxs kn) (mlnode-attrs kn)
-                                       (mlnode-const-tensor kn))))
-            (rewrite-pass-loop (cdr nodes) (pvec-push nodes-pv updated)
-                               (put remap old-idx new-idx) fast-math-p))))))
+          (rewrite-pass-loop (cdr nodes) kept next-idx (put remap old-idx (cdr res)) fast-math-p)
+          (let* ((ct (if (eq (mlnode-kind nd) 'op) nil (mlnode-const-tensor nd)))
+                 (updated (reindex-node nd next-idx (cdr res) ct)))
+            (rewrite-pass-loop (cdr nodes) (vec-set kept next-idx updated) (fx+ next-idx 1)
+                               (put remap old-idx next-idx) fast-math-p))))))
 
-  ;; Marks every index in worklist stk and all of its transitive inputs as live in O(1) call stack.
-  (def- mark-live-list ((stk (list i64)) (nodes-pv any) (live any)) -> any
-    (if (null stk)
+  ;; Marks all dependencies or output indices in a byte vector indexed by rewritten node index.
+  ;; @opt-hot
+  (def- mark-live-idxs ((idxs (list i64)) (live !u8-vec)) -> !u8-vec
+    (if (null idxs)
       live
-      (let ((idx (car stk))
-            (rest (cdr stk)))
-        (if (has live idx)
-          (mark-live-list rest nodes-pv live)
-          (mark-live-list (_cu/rev-onto (mlnode-input-idxs (pvec-ref nodes-pv idx)) rest)
-                          nodes-pv (put live idx t))))))
+      (let ((idx (car idxs)))
+        (if (fixnump idx)
+          (mark-live-idxs (cdr idxs) (u8-vec-set live idx 1))
+          (error "Expected integer")))))
 
-  ;; Marks all 'collective nodes in nodes-pv as live so they are never pruned.
-  (def- mark-collectives-loop ((i i64) (n i64) (nodes-pv any) (live any)) -> any
-    (if (fx>= i n)
+  ;; Scans in reverse topological order so all consumers mark a dependency before its turn.
+  ;; Collectives are live roots even when no output refers to them.
+  ;; @opt-hot
+  (def- mark-live-loop ((i i64) (nodes (vec any)) (live !u8-vec)) -> u8-vec
+    (if (fx< i 0)
       live
-      (let ((nd (pvec-ref nodes-pv i)))
-        (if (eq (mlnode-kind nd) 'collective)
-          (mark-collectives-loop (fx+ i 1) n nodes-pv (mark-live-list (list i) nodes-pv live))
-          (mark-collectives-loop (fx+ i 1) n nodes-pv live)))))
+      (let ((nd (vec-ref nodes i)))
+        (mark-live-loop (fx- i 1) nodes
+                        (if (or (fx= (u8-vec-ref live i) 1) (eq (mlnode-kind nd) 'collective))
+                          (mark-live-idxs (mlnode-input-idxs nd) (u8-vec-set live i 1))
+                          live)))))
 
-  ;; Compacts live nodes from nodes-pv into a tightly re-indexed list and index remap.
-  (def- compact-live-loop ((i i64) (n i64) (nodes-pv any) (live any)
-                           (acc-rev (list MlNode)) (remap any) (next-idx i64)) -> (pair (list MlNode) any)
+  ;; Translates dense indices through the compaction table, preserving their order.
+  ;; @opt-hot
+  (def- remap-live-idxs ((idxs (list i64)) (remap &i64-vec) (acc (list i64))) -> (list i64)
+    (if (null idxs)
+      (reverse acc)
+      (remap-live-idxs (cdr idxs) remap (cons (i64-vec-ref remap (car idxs)) acc))))
+
+  ;; Compacts live nodes in topological order and records the new index of each retained node.
+  ;; @opt-hot
+  (def- compact-live-loop ((i i64) (n i64) (nodes (vec any)) (live u8-vec)
+                           (acc-rev (list MlNode)) (remap !i64-vec) (next-idx i64))
+      -> (pair (list MlNode) i64-vec)
     (cond
       ((fx>= i n) (cons (reverse acc-rev) remap))
-      ((not (has live i))
-       (compact-live-loop (fx+ i 1) n nodes-pv live acc-rev remap next-idx))
+      ((fx= (u8-vec-ref live i) 0)
+       (compact-live-loop (fx+ i 1) n nodes live acc-rev remap next-idx))
       (t
-       (let* ((nd (pvec-ref nodes-pv i))
-              (new-ins (remap-idxs (mlnode-input-idxs nd) remap))
-              (nd2 (make-mlnode next-idx (mlnode-id-lo nd) (mlnode-id-hi nd)
-                                (mlnode-kind nd) (mlnode-op nd) (mlnode-dtype nd)
-                                (mlnode-shape nd) (mlnode-strides nd) (mlnode-offset nd)
-                                new-ins (mlnode-attrs nd) (mlnode-const-tensor nd))))
-         (compact-live-loop (fx+ i 1) n nodes-pv live
-                            (cons nd2 acc-rev) (put remap i next-idx) (fx+ next-idx 1))))))
+       (let* ((nd (vec-ref nodes i))
+              ((remap2 !i64-vec) (i64-vec-set remap i next-idx))
+              (new-ins (remap-live-idxs (mlnode-input-idxs nd) remap2 nil))
+              (updated (reindex-node nd next-idx new-ins (mlnode-const-tensor nd))))
+         (compact-live-loop (fx+ i 1) n nodes live (cons updated acc-rev) remap2 (fx+ next-idx 1))))))
 
   ;; Optimizes an MlGraph with IEEE-/trap-sound rewrites and dead-node pruning.
   (def graph-optimize ((g MlGraph)) -> MlGraph
-    (let* ((rw (rewrite-pass-loop (mlgraph-nodes g) (pvec-empty) (map) (mlgraph-fast-math g)))
-           (nodes-pv (car rw))
-           (remap1 (cdr rw))
-           (outs1 (remap-idxs (mlgraph-output-idxs g) remap1))
-           (live0 (mark-live-list outs1 nodes-pv (map)))
-           (live1 (mark-collectives-loop 0 (pvec-len nodes-pv) nodes-pv live0))
-           (comp (compact-live-loop 0 (pvec-len nodes-pv) nodes-pv live1 '() (map) 0))
-           (final-nodes (car comp))
-           (remap2 (cdr comp))
-           (final-outs (remap-idxs outs1 remap2)))
+    (let* ((nodes (mlgraph-nodes g))
+           (rw (rewrite-pass-loop nodes (vec-make (length nodes) nil) 0 (map) (mlgraph-fast-math g)))
+           ((kept (vec any)) (car rw))
+           (n (cadr rw))
+           (outs1 (remap-idxs (mlgraph-output-idxs g) (cadr (cdr rw))))
+           (live (mark-live-loop (fx- n 1) kept (mark-live-idxs outs1 (u8-vec-make n 0))))
+           (comp (compact-live-loop 0 n kept live nil (i64-vec-make n 0) 0))
+           (final-outs (remap-live-idxs outs1 (cdr comp) nil)))
       (make-mlgraph (mlgraph-name g) (mlgraph-version g) (mlgraph-input-specs g)
-                    final-nodes final-outs (mlgraph-fast-math g) (mlgraph-cache-key g))))
+                    (car comp) final-outs (mlgraph-fast-math g) (mlgraph-cache-key g))))
 
   ;; Graph inspection helpers
 
