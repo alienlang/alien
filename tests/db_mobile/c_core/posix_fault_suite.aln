@@ -1,4 +1,4 @@
-;;; Native store-only POSIX fault and SIGKILL suite, linked by c_core_test.aln.
+;;; Native store-only POSIX fault and SIGKILL suite, linked by c_core_suite.aln.
 (import posix_fault_fixture :as fx)
 (import posix_fault_basic :as basic)
 

@@ -1,0 +1,9 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/engine_shards/c_core_test_4_test.aln -- Shard 4 of 8 of c_core_suite.aln:
+;;; the core, search and full engine profiles.
+;;; Running c_core_suite.aln without --shard still does the whole suite in order.
+
+(import engine_shard_wrapper :as w)
+
+;; Entry point: run this shard.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec) (w/run-shard "c_core" "c_core_test" 4 8))

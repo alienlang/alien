@@ -1,0 +1,9 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/engine_shards/c_core_test_6_test.aln -- Shard 6 of 8 of c_core_suite.aln:
+;;; the white-box drivers of the full profile, and the vector policy with its mutants.
+;;; Running c_core_suite.aln without --shard still does the whole suite in order.
+
+(import engine_shard_wrapper :as w)
+
+;; Entry point: run this shard.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec) (w/run-shard "c_core" "c_core_test" 6 8))

@@ -1,4 +1,4 @@
-;;; tests/db_mobile/c_core_test_core_s_helpers.aln -- adm_core_s.aln ASan/UBSan diff runners for c_core_test.aln.
+;;; tests/db_mobile/c_core_test_core_s_helpers.aln -- adm_core_s.aln ASan/UBSan diff runners for c_core_suite.aln.
 ;;; Builds and runs the Wave 6..11G ADRS/readback/scan differential, the Wave 11G engine-name differential, and the
 ;;; Wave 11R load-walk, Wave 12H ckpt-persist, Wave 12O rotate-walk, and Wave 12V open-scan checks: each Pure-Alien
 ;;; driver (tests/db_mobile/c_core/c_core_load_walk_suite.aln, tests/db_mobile/c_core/c_core_ckpt_persist_suite.aln,
@@ -13,8 +13,8 @@
   (import sh :as sh)
   (import str :as s)
   (import san_probe :as sp)
-  (export run-core-s-diff-check run-core-s-name-check run-core-s-walk-checks run-rpc-checks durable-mock durable-retries
-          vec-export-probe vec-oom-prelude)
+  (export run-core-s-diff-check run-core-s-name-check run-core-s-walk run-core-s-persist-wipe-check run-rpc-checks
+          durable-mock durable-retries vec-export-probe vec-oom-prelude)
 
   ;; Macro-time validators and unique substring patcher for fail-closed mutant tables.
   (def- m-plist-p (xs) (cond ((null xs) t) ((pairp xs) (m-plist-p (cdr xs))) (t nil)))
@@ -1107,8 +1107,8 @@
          "}\n"))
 
   ;; Build and run the ckpt_persist_locked heap wipe white-box driver (ASan/UBSan when available) against the objects
-  ;; c_core_test.aln already compiled into wd.
-  (def- run-core-s-persist-wipe-check ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+  ;; c_core_suite.aln already compiled into wd.
+  (def run-core-s-persist-wipe-check ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((objs (append (list "-DADM_NO_NATIVE_ENGINE" (sh/path-join root "ext/db_mobile/core/adm_store_posix.c"))
                         (append (wd-objs wd (list "adm_codec_s.o" "adm_core_leaf_s.o" "adm_store_leaf_s.o"
                                                   "adm_store_posix_leaf_s.o" "adm_core_s.o"))
@@ -1242,29 +1242,35 @@
                  "[PASS] adm_core_s reply differential" "reply" (reply-mutants)
                  "adm_store_leaf_s.o" "lib/db_mobile/adm_store_leaf_s.aln"))))
 
-  ;; Run the core plans before the checkpoint heap wipe check.
-  (def run-core-s-walk-checks ((root str) (wd str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
-    (let ((rc (run-walk-list root wd cc tgt
-                (list (walk-spec wd "load" "core_s_load" "c_core_load_walk_suite.aln" (core-s-load-shim-src) nil
-                                 "load-walk" "Section 7" (core-s-load-mutants))
-                      (walk-spec wd "ckpt persist" "core_s_persist" "c_core_ckpt_persist_suite.aln"
-                                 (core-s-persist-shim-src) "adm_store_leaf_s.o" "ckpt persist" "Section 8"
-                                 (core-s-persist-mutants))
-                      (walk-spec wd "rotate walk" "core_s_rotate" "c_core_rotate_walk_suite.aln"
-                                 (walk-shim-c "rtw_walk" "adm_s_rotate_walk") "adm_core_leaf_s.o" "rotate walk"
-                                 "Section 9" (core-s-rotate-mutants))
-                      (walk-spec wd "open scan" "core_s_scan" "c_core_open_scan_suite.aln"
-                                 (walk-shim-c "osw_walk" "adm_s_open_scan_walk") "adm_store_leaf_s.o" "open scan"
-                                 "Section 10" (core-s-scan-mutants))
-                      (walk-spec wd "durable" "core_s_durable" "c_core_durable_suite.aln" (durable-shim) nil
-                                 "durable" "Section 11" (durable-mutants))
-                      (walk-spec wd "vector" "core_s_vector" "c_core_vec_reserve_suite.aln"
-                                 "#include \"adm_leaf_s.h\"\n#include \"adm_core_s.h\"\n" nil "vector"
-                                 "Section 12" (vector-mutants))))))
-      (if (not (fx= rc 0))
-        rc
-        (let ((r2 (run-rpc-checks root wd cc tgt)))
-          (if (fx= r2 0) (run-core-s-persist-wipe-check root wd cc) r2)))))
+  ;; The spec of one core walk by its label, or nil for a label without one.
+  (def- core-walk-spec ((wd str) (lbl str)) -> (? (vec any))
+    (cond
+      ((equal lbl "load")
+       (walk-spec wd lbl "core_s_load" "c_core_load_walk_suite.aln" (core-s-load-shim-src) nil
+                  "load-walk" "Section 7" (core-s-load-mutants)))
+      ((equal lbl "ckpt persist")
+       (walk-spec wd lbl "core_s_persist" "c_core_ckpt_persist_suite.aln" (core-s-persist-shim-src)
+                  "adm_store_leaf_s.o" "ckpt persist" "Section 8" (core-s-persist-mutants)))
+      ((equal lbl "rotate walk")
+       (walk-spec wd lbl "core_s_rotate" "c_core_rotate_walk_suite.aln" (walk-shim-c "rtw_walk" "adm_s_rotate_walk")
+                  "adm_core_leaf_s.o" "rotate walk" "Section 9" (core-s-rotate-mutants)))
+      ((equal lbl "open scan")
+       (walk-spec wd lbl "core_s_scan" "c_core_open_scan_suite.aln" (walk-shim-c "osw_walk" "adm_s_open_scan_walk")
+                  "adm_store_leaf_s.o" "open scan" "Section 10" (core-s-scan-mutants)))
+      ((equal lbl "durable")
+       (walk-spec wd lbl "core_s_durable" "c_core_durable_suite.aln" (durable-shim) nil
+                  "durable" "Section 11" (durable-mutants)))
+      ((equal lbl "vector")
+       (walk-spec wd lbl "core_s_vector" "c_core_vec_reserve_suite.aln"
+                  "#include \"adm_leaf_s.h\"\n#include \"adm_core_s.h\"\n" nil "vector" "Section 12" (vector-mutants)))
+      (t nil)))
+
+  ;; Run one core walk with its mutants.
+  (def run-core-s-walk ((root str) (wd str) (cc str) (tgt str) (lbl str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((spec (core-walk-spec wd lbl)))
+      (if (null spec)
+        (progn (print-err (cat "[FAIL] unknown core walk " lbl)) 1)
+        (run-core-s-walk-check root wd cc tgt spec))))
 
   ;; Compile and run the ASan/UBSan C11 differential driver for ext/db_mobile/core/adm_core_s.aln against adm_leaf_s.h.
   (def run-core-s-diff-check ((root str) (wd str) (cc str) (cshdr str)) -> i64 (!io !fs !fs-ro !exec)

@@ -3633,6 +3633,10 @@ See [`lib/SCRIPTING.md`](../lib/SCRIPTING.md) for the complete API, capability t
   - **File:** [`lib/audit_mods/san_probe.aln`](../lib/audit_mods/san_probe.aln)
   - **Capabilities (max):** `pure` + `!io !fs-ro !exec` (imports `sh`)
   - **Key Exports & Role:** Cached sanitizer compiler probe (`probe-sanitizer-cc`, `probe-sanitizer-flags`, `san-cc-or-skip!`, `sanitizer-flags`): finds a compiler that compiles, links and runs a sanitized program; see [`SCRIPTING.md`](../lib/SCRIPTING.md#safety-notes).
+- **`shard_plan`:**
+  - **File:** [`lib/audit_mods/shard_plan.aln`](../lib/audit_mods/shard_plan.aln)
+  - **Capabilities (max):** `pure`
+  - **Key Exports & Role:** One ordered work list for a long script suite, cut into shards (`parse-shard`, `shard-items`, `plan-ok-p`, `run-shard-items`): a plan is accepted only when its shards do every pinned item exactly once.
 - **`devtools.prof`:**
   - **File:** [`lib/devtools/prof.aln`](../lib/devtools/prof.aln)
   - **Capabilities (max):** `pure` (`--caps none --strict-types`)

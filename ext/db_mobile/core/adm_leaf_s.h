@@ -3,7 +3,7 @@
  * (`lib/db_mobile/adm_{core,store}_leaf_s.aln` and `ext/db_mobile/core/adm_{store_posix_leaf,core}_s.aln`,
  * compiled via `--alien-s --hidden --out-obj`).
  * NOT exposed in public iOS/SwiftPM module headers (`adm_types.h`/`adm_store.h`/`adm_core.h`).
- * Verified 1:1 against `--emit-header` under strict C11 in `tests/db_mobile/c_core_test.aln`.
+ * Checked 1:1 against `--emit-header` under strict C11 in `tests/db_mobile/c_core_suite.aln`.
  */
 #ifndef ADM_LEAF_S_H
 #define ADM_LEAF_S_H

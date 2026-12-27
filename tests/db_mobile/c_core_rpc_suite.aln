@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; Standalone native RPC gate. The full c_core_test runner reuses the same linked checks.
+;;; Standalone native RPC gate. c_core_suite.aln reuses the same linked checks.
 
 (import c_core_test_core_s_helpers :as cs)
 (import sh :as sh)
