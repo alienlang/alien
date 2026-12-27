@@ -16,6 +16,7 @@
 
   ;; Strictly self-tail-recursive LZW decoder (O(1) stack even under --wasm-no-tail-call).
   ;; On the 99.8% interior path (prev>=0, next<mask), updates bits-=width and next+=1 in one op: st + (1024 - width).
+  ;; Slow exits update the packed state by the same field deltas (bits, next, and a width/mask bump only at next=mask).
   ;; dict[0]=end; n=(len out)-16. Uses u56 (7-byte) copies for k<=7 and two u56 for k<=14 (within 16B padding).
   (def- decode-loop ((s str) (p i64) (edge i64) (bb i64) (st i64) (dict !i64-vec)
                      (out !u8-vec) (pos i64) (prev i64)) -> (res/Result u8-vec str)
@@ -52,24 +53,20 @@
                                     (i64-vec-set dict next (fx+ prev 8388608)) o1 to (entry pos k))
                        (let* ((add (and (fx>= prev 0) (fx< next 4096)))
                               (nn (if add (fx+ next 1) next))
-                              (nw (if add (gg/gif-lzw-next-width width nn) width))
-                              ((d1 !i64-vec) (if add (i64-vec-set dict next (fx+ prev 8388608)) dict)))
+                              (nw (if add (gg/gif-lzw-next-width width nn) width)))
                          (decode-loop s p edge bb1
-                                      (pack-st (fx- bits width) nw nn (fxand st -34359738368))
-                                      d1 o1 to (entry pos k))))))
+                                      (fx+ (fx- st width) (if add (fx+ 1024 (if (fx> nw width) (fx+ 64 (fxshl (fx+ mask 1) 23)) 0)) 0))
+                                      (if add (i64-vec-set dict next (fx+ prev 8388608)) dict) o1 to (entry pos k))))))
                   ((fx= pos n) (res/Err "gif: invalid LZW code"))
                   ((fx> to n) (res/Err "gif: too many LZW pixels"))
                   (t
                    (let (((o1 !u8-vec) (u8-vec-copy out pos out src k)))
                      (if (fx= (fxshr st 48) 0)
                        (res/Ok o1)
-                       (let* ((add (and (fx>= prev 0) (fx< next 4096)))
-                              (nn (if add (fx+ next 1) next))
-                              (nw (if (and add (fx= nn (fx+ mask 1)) (fx< width 12)) (fx+ width 1) width))
-                              ((d1 !i64-vec) (if add (i64-vec-set dict next (fx+ prev 8388608)) dict)))
+                       (let ((add (and (fx>= prev 0) (fx< next 4096))))
                          (decode-loop s p edge bb1
-                                      (pack-st (fx- bits width) nw nn (fxand st -34359738368))
-                                      d1 o1 to (entry pos k)))))))))
+                                      (fx+ (fx- st width) (if add (fx+ 1024 (if (and (fx= next mask) (fx< width 12)) (fx+ 64 (fxshl (fx+ mask 1) 23)) 0)) 0))
+                                      (if add (i64-vec-set dict next (fx+ prev 8388608)) dict) o1 to (entry pos k)))))))))
              ((fx< code clear)
               (if (fx= pos n)
                 (res/Err "gif: invalid LZW code")
@@ -80,13 +77,10 @@
                      (decode-loop s p edge bb1 (fx+ st (fx- 1024 width))
                                   (i64-vec-set dict next (fx+ prev 8388608)) o1 to (entry pos 1)))
                     (t
-                     (let* ((add (and (fx>= prev 0) (fx< next 4096)))
-                            (nn (if add (fx+ next 1) next))
-                            (nw (if (and add (fx= nn (fx+ mask 1)) (fx< width 12)) (fx+ width 1) width))
-                            ((d1 !i64-vec) (if add (i64-vec-set dict next (fx+ prev 8388608)) dict)))
+                     (let ((add (and (fx>= prev 0) (fx< next 4096))))
                        (decode-loop s p edge bb1
-                                    (pack-st (fx- bits width) nw nn (fxand st -34359738368))
-                                    d1 o1 to (entry pos 1))))))))
+                                    (fx+ (fx- st width) (if add (fx+ 1024 (if (and (fx= next mask) (fx< width 12)) (fx+ 64 (fxshl (fx+ mask 1) 23)) 0)) 0))
+                                    (if add (i64-vec-set dict next (fx+ prev 8388608)) dict) o1 to (entry pos 1))))))))
              ((fx= code clear)
               (decode-loop s p edge bb1
                            (pack-st (fx- bits width) (fxand (fxshr st 44) 15) (fx+ eoi 1) (fxand st -34359738368))
@@ -113,13 +107,10 @@
                        (decode-loop s p edge bb1 (fx+ st (fx- 1024 width))
                                     (i64-vec-set dict next (fx+ prev 8388608)) o1 to (entry pos k)))
                       (t
-                       (let* ((add (and (fx>= prev 0) (fx< next 4096)))
-                              (nn (if add (fx+ next 1) next))
-                              (nw (if (and add (fx= nn (fx+ mask 1)) (fx< width 12)) (fx+ width 1) width))
-                              ((d1 !i64-vec) (if add (i64-vec-set dict next (fx+ prev 8388608)) dict)))
+                       (let ((add (and (fx>= prev 0) (fx< next 4096))))
                          (decode-loop s p edge bb1
-                                      (pack-st (fx- bits width) nw nn (fxand st -34359738368))
-                                      d1 o1 to (entry pos k))))))))))))
+                                      (fx+ (fx- st width) (if add (fx+ 1024 (if (and (fx= next mask) (fx< width 12)) (fx+ 64 (fxshl (fx+ mask 1) 23)) 0)) 0))
+                                      (if add (i64-vec-set dict next (fx+ prev 8388608)) dict) o1 to (entry pos k))))))))))))
         ((fx<= (fx+ p 7) edge)
          (decode-loop s (fx+ p 6) edge (fxor bb (fxshl (fxand (bytes-u56-at s p) 281474976710655) bits))
                       (fx+ st 48) dict out pos prev))

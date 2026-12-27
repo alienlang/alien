@@ -22,7 +22,7 @@
   (struct GifAnimation (frames (list GifFrame)) (loop-count i64))
 
   ;; Validated stream information shared by all image and extension blocks.
-  (struct Header (s str) (end i64) (width i64) (height i64) (bytes i64) (palette i64-vec) (ptab u8-vec)
+  (struct Header (s str) (end i64) (width i64) (height i64) (bytes i64) (colors i64) (ptab u8-vec)
                  (background i64) (bg-index i64) (first i64) (fold-budget i64) (limits c/CodecLimits))
 
   ;; Pending graphic control. A transparent index of -1 means all indices are opaque.
@@ -36,12 +36,6 @@
 
   ;; Freezes a finished affine !u8-vec into an immutable u8-vec without copying.
   (def- freeze-u8 ((v !u8-vec)) -> u8-vec v)
-
-  ;; Builds the packed RGB color table from a checked byte span.
-  (def- read-palette ((s str) (p i64) (i i64) (n i64) (tab !i64-vec)) -> i64-vec
-    (if (fx= i n) tab
-      (let ((rgb (fxor (c/u16le s p) (fxshl (byte s (fx+ p 2)) 16))))
-        (read-palette s (fx+ p 3) (fx+ i 1) n (i64-vec-set tab i (fxor rgb 4278190080))))))
 
   ;; Populates a 256-entry i32-vec with opaque RGBA32 words (alpha=0xFF -> signed -16777216) for R5 flt=8.
   (def- read-palette-i32! ((s str) (p i64) (i i64) (n i64) (tab !i32-vec)) -> !i32-vec
@@ -81,11 +75,10 @@
                    (pn (gg/gif-palette-size (byte s 10))) (first (fx+ 13 (fx* pn 3))))
               (if (fx>= first n)
                 (res/Err err-scr)
-                (let* ((pal (read-palette s 13 0 pn (i64-vec-make pn 0)))
-                       (ptab (read-palette-u8 s 13 pn))
+                (let* ((ptab (read-palette-u8 s 13 pn))
                        (bg (byte s 11))
                        (bg-idx (if (fx< bg pn) bg -1)))
-                  (res/Ok (make-header s n w h bytes pal ptab (if (fx>= bg-idx 0) (i64-vec-ref pal bg-idx) 0)
+                  (res/Ok (make-header s n w h bytes pn ptab (if (fx>= bg-idx 0) (u8-vec-u32-at ptab (fxshl bg-idx 2)) 0)
                                        bg-idx first (compute-fold-budget n lim) lim))))))))))
 
   ;; Scans sub-block framing without concatenating the payload. Returns (new offset . remaining budget).
@@ -174,15 +167,11 @@
            (let* ((nr (gg/gif-interlace-pass-rows th np))
                   (nd (if (fx> nr 0) (gg/gif-pixel-offset sw tleft ttop 0 (gg/gif-interlace-dst-y np 0)) 0)))
              (paint-tile raw i 0 tw th np 0 nr nd sw tleft ttop ptab trans out)))))
-      ((and (fx= x 0) (fx< trans 0) (fx> tw 0))
+      ((or (and (fx= x 0) (fx< trans 0)) (fx= x tw))
        (let* ((npy (fx+ py 1))
               (nd (if (fx< npy nrows) (gg/gif-pixel-offset sw tleft ttop 0 (gg/gif-interlace-dst-y pass npy)) 0)))
-         (paint-tile raw (fx+ i tw) 0 tw th pass npy nrows nd sw tleft ttop ptab trans
-                     (u8-vec-png-unfilter-row 8 4 out d raw i ptab 0 tw))))
-      ((fx= x tw)
-       (let* ((npy (fx+ py 1))
-              (nd (if (fx< npy nrows) (gg/gif-pixel-offset sw tleft ttop 0 (gg/gif-interlace-dst-y pass npy)) 0)))
-         (paint-tile raw i 0 tw th pass npy nrows nd sw tleft ttop ptab trans out)))
+         (paint-tile raw (if (fx= x tw) i (fx+ i tw)) 0 tw th pass npy nrows nd sw tleft ttop ptab trans
+                     (if (fx= x tw) out (u8-vec-png-unfilter-row 8 4 out d raw i ptab 0 tw)))))
       (t (let ((ix (u8-vec-ref raw i)))
            (paint-tile raw (fx+ i 1) (fx+ x 1) tw th pass py nrows (fx+ d 4) sw tleft ttop ptab trans
                        (if (fx= ix trans) out (u8-vec-set-u32 out d (u8-vec-u32-at ptab (fxshl ix 2)))))))))
@@ -425,7 +414,7 @@
                (lit (fx+ table (fx* pn 3))))
           (cond
             ((or (not (gg/gif-rect-in-screen? (header-width h) (header-height h) left top w hh))
-                 (fx>= lit end) (and (fx= pn 0) (fx= (i64-vec-len (header-palette h)) 0) (fx< (control-trans ctl) 0)))
+                 (fx>= lit end) (and (fx= pn 0) (fx= (header-colors h) 0) (fx< (control-trans ctl) 0)))
              (StepErr "gif: invalid image rectangle or missing palette"))
             ((not (gg/gif-lzw-min-bits-ok? (byte s lit)))
              (StepErr "gif: invalid LZW parameters"))
@@ -437,7 +426,7 @@
                    ((res/Ok raw)
                     (let* ((interlace (not (fx= (fxand flags 64) 0)))
                            (uni-bg (uniform-canvas-bg h base pending (control-trans ctl)))
-                           (eff-pn (if (fx= pn 0) (i64-vec-len (header-palette h)) pn))
+                           (eff-pn (if (fx= pn 0) (header-colors h) pn))
                            (ptab (if (fx= pn 0) (header-ptab h) (read-palette-u8 s table pn)))
                            (tile (make-tile left top w hh interlace)))
                       (paint-and-accept h q (cdr span) ctl count loop-count base pending uni-bg raw n ptab eff-pn
@@ -516,7 +505,7 @@
                       (w (c/u16le s (fx+ p 5))) (hh (c/u16le s (fx+ p 7)))
                       (pn (gg/gif-palette-size (byte s (fx+ p 9)))) (lit (fx+ (fx+ p 10) (fx* pn 3))))
                  (if (or (not (gg/gif-rect-in-screen? (header-width h) (header-height h) left top w hh))
-                         (fx>= lit end) (and (fx= pn 0) (fx= (i64-vec-len (header-palette h)) 0) (not has-trans)))
+                         (fx>= lit end) (and (fx= pn 0) (fx= (header-colors h) 0) (not has-trans)))
                    (res/Err "gif: invalid image rectangle or missing palette")
                    (let* ((mb (byte s lit)) (start (fx+ lit 1))
                           (span (blocks s start end budget)) (q (car span)) (rem (cdr span)))
@@ -623,7 +612,7 @@
     (if (not transparent-bg)
       h
       (make-header (header-s h) (header-end h) (header-width h) (header-height h) (header-bytes h)
-                   (header-palette h) (header-ptab h) 0 -1 (header-first h) (header-fold-budget h) (header-limits h))))
+                   (header-colors h) (header-ptab h) 0 -1 (header-first h) (header-fold-budget h) (header-limits h))))
 
   ;; Runs decode with optional web/mobile transparent-bg canvas initialization and disposal-2 clearing.
   (def- (start-decode-ex a !e) ((data str) (opts GifDecodeOpts) (keep i64) (init a)

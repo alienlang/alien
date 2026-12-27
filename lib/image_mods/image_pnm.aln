@@ -9,7 +9,7 @@
 
   ;; True iff byte b is Netpbm ASCII whitespace (space, tab, LF, VT, FF, CR).
   (def- pnm-ws? ((b i64)) -> bool
-    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 11) (fx= b 12) (fx= b 13)))
+    (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
 
   ;; Skips past a '#' comment until LF/CR or end of input.
   (def- skip-comment ((s str) (p i64) (n i64)) -> i64
@@ -154,6 +154,7 @@
                              ((fx> w (fx/ max-px h)) (res/Err "pnm: pixel count exceeds limit"))
                              (pbm (parse-pbm data n p-end w h (fx= kind 49) max-bytes))
                              (t (let* ((depth (if (fx<= mv 255) 8 16))
+                                       (target (if (fx= depth 8) 255 65535))
                                        (bps (fxshr depth 3))
                                        (bpp (fx* ch bps))
                                        (px (fx* w h)))
@@ -168,7 +169,7 @@
                                             (if (fx< (fx- n p-end) (fxshl nsamp 1))
                                               (res/Err "pnm: truncated ASCII pixel data")
                                               (match (read-ascii-samples data p-end n (u8-vec-make tot 0) 0 nsamp depth bps
-                                                                         (if (fx= depth 8) 255 65535) mv)
+                                                                         target mv)
                                                 ((res/Err e) (res/Err e))
                                                 ((res/Ok bv) (res/Ok (vec w h ch depth cs bv))))))
                                            (t (let ((dstart (raster-start data p-end n tot)))
@@ -176,10 +177,10 @@
                                                   ((fx< dstart 0) (res/Err "pnm: missing whitespace separator before binary data"))
                                                   ((fx< (fx- n dstart) tot) (res/Err "pnm: truncated binary pixel data"))
                                                   ((fx> (fx- n dstart) tot) (res/Err "pnm: trailing bytes after binary pixel data"))
-                                                  ((or (and (fx= depth 8) (fx= mv 255)) (and (fx= depth 16) (fx= mv 65535)))
+                                                  ((fx= mv target)
                                                    (res/Ok (vec w h ch depth cs (copy-bin-fast data dstart (u8-vec-make tot 0) 0 tot))))
                                                   (t (match (read-bin-samples data dstart (u8-vec-make tot 0) 0 nsamp depth bps
-                                                                              (if (fx= depth 8) 255 65535) mv (fxshr mv 1))
+                                                                              target mv (fxshr mv 1))
                                                        ((res/Err e) (res/Err e))
                                                        ((res/Ok bv) (res/Ok (vec w h ch depth cs bv))))))))))))))))))))))))))))
 
