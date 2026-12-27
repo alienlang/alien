@@ -315,15 +315,12 @@
            (regs (put (simmmio-regs m) (fx* 3 rw) 128)))
       (simbusimpl-with-mmio bus (simmmio-with-regs m regs))))
 
-  ;; Compute lowest set bit index of positive single-bit mask (0..31).
-  (def- mask-bit-idx ((m i64) (i i64)) -> i64
-    (if (or (fx>= i 32) (not (fx= (fxand m 1) 0))) i (mask-bit-idx (fxshr m 1) (fx+ i 1))))
-
   ;; Attach a separate GPIO chip-select window to an SPI model (defaults to output GPIO mode).
   (def sim-spi-with-gcs ((bus SimBus) (win i64) (set-off i64) (clr-off i64) (rd-off i64)
                          (mask i64) (active-high bool) (is-set-clr bool)) -> SimBus
     (let* ((gk (if is-set-clr 2 1))
-           (bidx (mask-bit-idx mask 0))
+           ;; Bit 32 preserves the sentinel for masks with no set bit in the low word.
+           (bidx (i64-ctz (fxor mask 4294967296)))
            (pin (if (and is-set-clr (fx= set-off 32)) (fx+ bidx 32) bidx)))
       (simbusimpl-with-gcs bus
                        (make-simgpiocs win gk pin set-off clr-off rd-off mask active-high is-set-clr

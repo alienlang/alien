@@ -528,95 +528,100 @@
            (res/Err "ERR_ARG"))
           (t (let* ((eb (page-down base)) (es (fx- (page-up (fx+ base sz)) eb)))
                (collect-bars bars (fx+ i 1) (cons (make-pcirange eb es) seen) seen-io)))))))
-  ;; Read unsigned 16-bit little-endian integer from cfg at off.
-  (def- cfg-u16 ((cfg str) (off i64)) -> i64 (fxor (byte cfg off) (fxshl (byte cfg (fx+ off 1)) 8)))
-  ;; Read unsigned 32-bit little-endian integer from cfg at off.
-  (def- cfg-u32 ((cfg str) (off i64)) -> i64 (fxor (cfg-u16 cfg off) (fxshl (cfg-u16 cfg (fx+ off 2)) 16)))
   ;; Walk standard (<= 48 steps) and extended (<= 1,024 steps) capabilities with cycle, OOB and duplicate detection.
   (def pci-walk-caps ((cfg str)) -> (res/Result PciCaps str)
     (let ((n (len cfg)))
       (cond
         ((fx< n 256) (res/Err "ERR_CORRUPT"))
-        ((fx= (cfg-u16 cfg (PCI-REG-VENDOR)) 65535) (res/Err "ERR_ARG"))
+        ((fx= (bytes-u16-at cfg (PCI-REG-VENDOR)) 65535) (res/Err "ERR_ARG"))
         (t
-         (let* ((sts (cfg-u16 cfg (PCI-REG-STATUS)))
-                (std-r (if (fx= (fxand sts (PCI-STATUS-CAP-LIST)) (PCI-STATUS-CAP-LIST))
-                         (let ((p0 (fxand (byte cfg (PCI-REG-CAP-PTR)) 252)))
-                           (if (fx= p0 0) (res/Ok (empty-caps)) (walk-std-caps cfg p0 0 nil (empty-caps))))
-                         (res/Ok (empty-caps)))))
-           (match std-r
-             ((res/Err e) (res/Err e))
-             ((res/Ok c1)
-              (cond
-                ;; PCIe devices MUST provide full 4096-byte ECAM space so ATS/PRI/PASID/ACS cannot be truncated away.
-                ((and (fx> (pcicaps-pcie-off c1) 0) (fx< n 4096)) (res/Err "ERR_CORRUPT"))
-                ((fx< n 4096) (res/Ok c1))
-                (t
-                 (let ((ehdr (cfg-u32 cfg 256)))
-                   (if (or (fx= ehdr 0) (fx= ehdr 4294967295))
-                     (res/Ok c1)
-                     (walk-ext-caps cfg 256 0 nil c1))))))))))))
-  ;; Bounded walk of standard PCI capabilities starting at ptr (<= 48 steps, >= 0x40, 4-byte aligned).
-  (def- walk-std-caps ((cfg str) (ptr i64) (steps i64) (seen (list i64)) (c PciCaps)) -> (res/Result PciCaps str)
+         (let* ((sts (bytes-u16-at cfg (PCI-REG-STATUS)))
+                (ptr (if (fx= (fxand sts (PCI-STATUS-CAP-LIST)) 0) 0
+                       (fxand (byte cfg (PCI-REG-CAP-PTR)) 252))))
+           (cond
+             ((fx= ptr 0)
+              (if (fx< n 4096) (res/Ok (empty-caps)) (walk-ext-start cfg (empty-caps))))
+             ((fx< ptr 64) (res/Err "ERR_CORRUPT"))
+             (t
+              (match (walk-std-caps cfg ptr 0 (empty-caps))
+                ((res/Err e) (res/Err e))
+                ((res/Ok c)
+                 (cond
+                   ((fx>= n 4096) (walk-ext-start cfg c))
+                   ;; PCIe requires full ECAM space so ATS/PRI/PASID/ACS cannot be truncated away.
+                   ((fx> (pcicaps-pcie-off c) 0) (res/Err "ERR_CORRUPT"))
+                   (t (res/Ok c))))))))))))
+  ;; The first extended header uses zero and all-ones as no-list sentinels.
+  (def- walk-ext-start ((cfg str) (c PciCaps)) -> (res/Result PciCaps str)
+    (let ((hdr (bytes-u32-at cfg 256)))
+      (cond
+        ((or (fx= hdr 0) (fx= hdr 4294967295)) (res/Ok c))
+        ((fx= (fxand (fxshr hdr 20) 4092) 0) (decode-ext-cap cfg 256 (fxand hdr 65535) c))
+        (t (walk-ext-caps cfg 256 0 0 c)))))
+  ;; Masked pointers select at most 48 aligned slots from 0x40 through 0xfc.
+  ;; One fixnum bit per slot rejects cycles and bounds the walk.
+  (def- walk-std-caps ((cfg str) (ptr i64) (seen i64) (c PciCaps)) -> (res/Result PciCaps str)
     (cond
       ((fx= ptr 0) (res/Ok c))
-      ((fx>= steps (PCI-CAP-MAX-STEPS)) (res/Err "ERR_CORRUPT"))
-      ((or (fx< ptr 64) (fx> (fx+ ptr 4) 256) (not (fx= (fxand ptr 3) 0))) (res/Err "ERR_CORRUPT"))
-      ((member ptr seen) (res/Err "ERR_CORRUPT"))
+      ((fx< ptr 64) (res/Err "ERR_CORRUPT"))
       (t
-       (let* ((cid (byte cfg ptr))
-              (nxt (fxand (byte cfg (fx+ ptr 1)) 252)))
-         (match (decode-std-cap cfg ptr cid c)
-           ((res/Err e) (res/Err e))
-           ((res/Ok c3) (walk-std-caps cfg nxt (fx+ steps 1) (cons ptr seen) c3)))))))
+       (let ((bit (fxshl 1 (fx- (fxshr ptr 2) 16))))
+         (if (fx= (fxand seen bit) 0)
+           (match (decode-std-cap cfg ptr (byte cfg ptr) c)
+             ((res/Err e) (res/Err e))
+             ((res/Ok c3) (walk-std-caps cfg (fxand (byte cfg (fx+ ptr 1)) 252) (fxor seen bit) c3)))
+           (res/Err "ERR_CORRUPT"))))))
   ;; Decode one standard capability at ptr into PciCaps, rejecting duplicate singleton capabilities.
   (def- decode-std-cap ((cfg str) (ptr i64) (cid i64) (c PciCaps)) -> (res/Result PciCaps str)
     (cond
       ((fx= cid (PCI-CAP-MSI))
        (if (fx> (pcicaps-msi-off c) 0)
          (res/Err "ERR_CORRUPT")
-         (let* ((mctl (cfg-u16 cfg (fx+ ptr 2))) (pvm (fx= (fxand mctl 256) 256)))
+         (let* ((mctl (bytes-u16-at cfg (fx+ ptr 2))) (pvm (fx= (fxand mctl 256) 256)))
            (res/Ok (pcicaps-with-msi-pvm (pcicaps-with-msi-off c ptr) pvm)))))
       ((fx= cid (PCI-CAP-PCIE))
        (cond
          ((or (fx> (pcicaps-pcie-off c) 0) (fx> (fx+ ptr 12) 256)) (res/Err "ERR_CORRUPT"))
          (t
-          (let* ((dcap (cfg-u32 cfg (fx+ ptr 4)))
+          (let* ((dcap (bytes-u32-at cfg (fx+ ptr 4)))
                  (flr (fx= (fxand dcap (PCI-PCIE-DEVCAP-FLR)) (PCI-PCIE-DEVCAP-FLR))))
             (res/Ok (pcicaps-with-flr-cap (pcicaps-with-pcie-off c ptr) flr))))))
       ((fx= cid (PCI-CAP-MSIX))
        (cond
          ((or (fx> (pcicaps-msix-off c) 0) (fx> (fx+ ptr 12) 256)) (res/Err "ERR_CORRUPT"))
          (t
-          (let* ((mctl (cfg-u16 cfg (fx+ ptr 2)))
+          (let* ((mctl (bytes-u16-at cfg (fx+ ptr 2)))
                  (tsz (fx+ (fxand mctl 2047) 1))
-                 (tw (cfg-u32 cfg (fx+ ptr 4)))
-                 (pw (cfg-u32 cfg (fx+ ptr 8)))
+                 (tw (bytes-u32-at cfg (fx+ ptr 4)))
+                 (pw (bytes-u32-at cfg (fx+ ptr 8)))
                  (mi (make-pcimsixinfo t tsz (fxand tw 7) (fxand tw 4294967288) (fxand pw 7) (fxand pw 4294967288))))
             (res/Ok (pcicaps-with-msix (pcicaps-with-msix-off c ptr) mi))))))
       (t (res/Ok c))))
-  ;; Bounded walk of PCIe extended capabilities starting at ptr (<= 1,024 steps, >= 0x100, 4-byte aligned).
-  (def- walk-ext-caps ((cfg str) (ptr i64) (steps i64) (seen (list i64)) (c PciCaps)) -> (res/Result PciCaps str)
+  ;; Brent cycle detection uses one checkpoint, updated at steps 0, 2, 6, 14, ...
+  ;; Masked links bound header reads and the step limit bounds even cyclic chains.
+  (def- walk-ext-caps ((cfg str) (ptr i64) (checkpoint i64) (steps i64) (c PciCaps))
+      -> (res/Result PciCaps str)
     (cond
       ((fx= ptr 0) (res/Ok c))
-      ((fx>= steps (PCI-ECAP-MAX-STEPS)) (res/Err "ERR_CORRUPT"))
-      ((or (fx< ptr 256) (fx> (fx+ ptr 4) 4096) (not (fx= (fxand ptr 3) 0))) (res/Err "ERR_CORRUPT"))
-      ((member ptr seen) (res/Err "ERR_CORRUPT"))
+      ((or (fx< ptr 256) (fx= ptr checkpoint) (fx>= steps (PCI-ECAP-MAX-STEPS)))
+       (res/Err "ERR_CORRUPT"))
       (t
-       (let* ((hdr (cfg-u32 cfg ptr))
-              (ecid (fxand hdr 65535))
+       (let* ((hdr (bytes-u32-at cfg ptr))
               (nxt (fxand (fxshr hdr 20) 4092)))
-         (match (decode-ext-cap cfg ptr ecid c)
+         (match (decode-ext-cap cfg ptr (fxand hdr 65535) c)
            ((res/Err e) (res/Err e))
-           ((res/Ok c3) (walk-ext-caps cfg nxt (fx+ steps 1) (cons ptr seen) c3)))))))
+           ((res/Ok c3)
+            (let ((step (fx+ steps 1)))
+              (walk-ext-caps cfg nxt
+                (if (fx= (fxand step (fx+ step 1)) 0) ptr checkpoint) step c3))))))))
   ;; Decode one PCIe extended capability at ptr into PciCaps, rejecting duplicate singleton capabilities.
   (def- decode-ext-cap ((cfg str) (ptr i64) (ecid i64) (c PciCaps)) -> (res/Result PciCaps str)
     (cond
       ((fx= ecid (PCI-ECAP-ACS))
        (if (or (fx> (pcicaps-acs-off c) 0) (fx> (fx+ ptr 8) 4096))
          (res/Err "ERR_CORRUPT")
-         (res/Ok (pcicaps-with-acs-ctrl (pcicaps-with-acs-cap (pcicaps-with-acs-off c ptr) (cfg-u16 cfg (fx+ ptr 4)))
-                                        (cfg-u16 cfg (fx+ ptr 6))))))
+         (res/Ok (pcicaps-with-acs-ctrl (pcicaps-with-acs-cap (pcicaps-with-acs-off c ptr) (bytes-u16-at cfg (fx+ ptr 4)))
+                                        (bytes-u16-at cfg (fx+ ptr 6))))))
       ((fx= ecid (PCI-ECAP-ATS))
        (if (or (fx> (pcicaps-ats-off c) 0) (fx> (fx+ ptr 8) 4096))
          (res/Err "ERR_CORRUPT") (res/Ok (pcicaps-with-ats-off c ptr))))
