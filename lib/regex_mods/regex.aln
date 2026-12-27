@@ -126,9 +126,6 @@
                        (put (put (put (put mem to v0) (fx+ to 1) v1) (fx+ to 2) v2) (fx+ to 3) v3)))
           ((fx<= k 0) mem)
           (t (let ((v (at mem from))) (copy-slots (put mem to v) (fx+ from 1) (fx+ to 1) (fx- k 1))))))
-  ;; Sets k slots from offset to to v.
-  (def- fill-slots ((mem !i32-vec) (to i64) (k i64) (v i64)) -> !i32-vec
-    (if (fx<= k 0) mem (fill-slots (put mem to v) (fx+ to 1) (fx- k 1) v)))
   ;; True when offset i of s holds an ASCII word byte.
   (def- word-at ((s str) (n i64) (i i64)) -> bool (and (fx>= i 0) (fx< i n) (word-byte-p (byte s i))))
   ;; True when assertion kind holds at offset pos of s.
@@ -185,9 +182,6 @@
               ((and (or (fx= (at mem 9) 0) (fx= pos (at mem 8)))
                     (not (and (fx= pos noempty) (fx= (at mem (fx+ (fx+ l (at mem 5)) (fx* i (at mem 4)))) pos)))) (take-match mem l i))
               (t (step prog ctab s mem pos c l cl nl ncl (fx+ i 1) noempty sp gen))))))
-  ;; Walks backward from k down to pos while s[k - 1] belongs to the 256-byte prefix charset table pre.
-  (def- pf-back-prefix ((s str) (pre str) (k i64) (pos i64)) -> i64
-    (if (and (fx> k pos) (fx= (byte pre (byte s (fx- k 1))) 1)) (pf-back-prefix s pre (fx- k 1) pos) k))
   ;; SIMD scan for the earliest byte in a 2- or 3-byte first-byte set sb at or after pos.
   (def- pf-find-sb ((s str) (pos i64) (sb i64-vec)) -> i64
     (let* ((p0 (bytes-find-byte s pos (at sb 0)))
@@ -220,7 +214,7 @@
                 (if (fx>= need n) -1
                   (let* ((pre (sx/pfspec-pre pfs))
                          (j (dfa/dfa-find-kind3 s (sx/pfspec-lit pfs) (sx/pfspec-b1 pfs) pre need n mn (sx/pfspec-b2 pfs) (sx/pfspec-d2 pfs))))
-                    (cond ((fx< j 0) -1) ((fx= (len pre) 0) pos) (t (pf-back-prefix s pre j pos)))))))
+                    (cond ((fx< j 0) -1) ((fx= (len pre) 0) pos) (t (dfa/dfa-back-prefix s pre j pos)))))))
              ((fx>= (len sb) 2) (pf-find-sb s pos sb)) ((fx>= (len lit) 2) (string-find s lit pos))
              ((fx>= pf1 0) (bytes-find-byte s pos pf1)) ((fx> (len pf) 0) (scan-first pf s pos n)) (t pos))))))
   ;; Zero-allocation initial prefilter check for a compiled Regex starting at offset pos.
@@ -234,7 +228,7 @@
     (pf-skip (vm-s x) pos (vm-n x) nil (vm-lit x) (vm-pf1 x) (vm-pf x) (vm-pfs x) (vm-pf-sb x) t))
   ;; First offset at or after i whose byte is in prefilter table pf, or -1.
   (def- scan-first ((pf str) (s str) (i i64) (n i64)) -> i64
-    (cond ((fx>= i n) -1) ((fx= (byte pf (byte s i)) 1) i) (t (scan-first pf s (fx+ i 1) n))))
+    (let ((j (word-skip-out-l s i n pf))) (if (fx>= j n) -1 j)))
 
   ;; Zero-slot Pike VM for short subjects (< 256 B): layout [0..2]=cntA/cntB/matched, [4..]=stamps/A/B/stack.
   ;; Visits state pc (or pops next pc when pc < 0) at offset pos in zero-slot mode (self-tail-recursive).
@@ -285,7 +279,7 @@
       (run0 re (regex-prog re) (regex-ctab re) s n full base (i32-vec-make (fx+ base (fx+ m 8)) 0) start la 0 lb 1 seed-at 1)))
   ;; Seeds a start thread (all slots unset) at offset pos into list l (stamp gen), below every thread already there.
   (def- seed ((prog i64-vec) (s str) (mem !i32-vec) (pos i64) (l i64) (cl i64) (sp i64) (gen i64)) -> !i32-vec
-    (let* ((scr (at mem 6)) (k (at mem 4))) (visit prog s (fill-slots mem scr k -1) pos l cl sp 0 gen)))
+    (let* ((scr (at mem 6)) (k (at mem 4))) (visit prog s (dfa/dfa-fill mem scr (fx+ scr k) -1) pos l cl sp 0 gen)))
   ;; Search loop at pos: seeds a start thread while no match is known (anywhere, or only at seed-at when >= 0) and
   ;; steps until no thread is left or a yes/no search (k = 0) matched; a prefilter skip seeds under a fresh stamp.
   (def- run ((x Vm) (prog i64-vec) (ctab str) (s str) (n i64) (sp i64) (mem !i32-vec) (pos i64) (l i64) (cl i64) (nl i64)
@@ -303,25 +297,20 @@
               (if (fx>= p n) mem2 (run x prog ctab s n sp (put mem2 cl 0) (fx+ p 1) nl ncl l cl noempty seed-at g1))))))))
   ;; Resets Pike VM visit stamps and counter word 3 before 32-bit overflow.
   (def- vm-reset-gen ((x Vm) (mem !i32-vec)) -> !i32-vec
-    (if (fx>= (at mem 3) 1073741824) (fill-slots (put mem 3 0) (vis0) (vm-m x) 0) mem))
-  ;; One search from offset start (no empty match at offset noempty, -1 for none); afterwards mem[2] is 1 on a match.
-  (def- search ((x Vm) (mem !i32-vec) (start i64) (noempty i64)) -> !i32-vec
-    (let* ((seed-at (cond ((vm-full x) start) ((vm-anch x) 0) (t -1)))
-           ((m0 !i32-vec) (vm-reset-gen x mem)) (gen (fx+ (at m0 3) 1)))
-      (run x (vm-prog x) (vm-ctab x) (vm-s x) (vm-n x) (fx+ (vm-stk x) 1) (put (put (put (put m0 0 0) 1 0) 2 0) 3 gen) start
-           (vm-la x) 0 (vm-lb x) 1 noempty seed-at gen)))
-  ;; Search anchored at offset start (no empty match at noempty): the leftmost-first match beginning exactly there.
-  (def- search-at ((x Vm) (mem !i32-vec) (start i64) (noempty i64)) -> !i32-vec
+    (if (fx>= (at mem 3) 1073741824) (dfa/dfa-fill (put mem 3 0) (vis0) (fx+ (vis0) (vm-m x)) 0) mem))
+  ;; One search from offset start (seeding only at seed-at when it is not -1, no empty match at noempty);
+  ;; afterwards mem[2] is 1 on a match.
+  (def- search-seed ((x Vm) (mem !i32-vec) (start i64) (noempty i64) (seed-at i64)) -> !i32-vec
     (let* (((m0 !i32-vec) (vm-reset-gen x mem)) (gen (fx+ (at m0 3) 1)))
       (run x (vm-prog x) (vm-ctab x) (vm-s x) (vm-n x) (fx+ (vm-stk x) 1) (put (put (put (put m0 0 0) 1 0) 2 0) 3 gen) start
-           (vm-la x) 0 (vm-lb x) 1 noempty start gen)))
-  ;; Copies k slots from read-only i32-vec src[from..from+k) into dst[to..to+k) (for cold Pike VM fallback).
-  (def- copy-from-vec ((src i32-vec) (dst !i32-vec) (from i64) (to i64) (k i64)) -> !i32-vec
-    (if (fx<= k 0) dst (copy-from-vec src (put dst to (at src from)) (fx+ from 1) (fx+ to 1) (fx- k 1))))
+           (vm-la x) 0 (vm-lb x) 1 noempty seed-at gen)))
+  ;; One search from offset start under the pattern's own anchoring.
+  (def- search ((x Vm) (mem !i32-vec) (start i64) (noempty i64)) -> !i32-vec
+    (search-seed x mem start noempty (cond ((vm-full x) start) ((vm-anch x) 0) (t -1))))
   ;; Cold fallback to a fresh Pike VM when DFA backtracker overflows or reverse DFA misses.
   (def- fallback-pike ((x Vm) (mem !i32-vec) (best-off i64) (start i64) (noempty i64) (anchored bool)) -> !i32-vec
-    (let (((pm !i32-vec) (if anchored (search-at x (vm-mem x) start noempty) (search x (vm-mem x) start noempty))))
-      (if (fx= (at pm 2) 0) (put mem 2 0) (let ((pm0 pm)) (put (copy-from-vec pm0 mem (vm-best x) best-off (vm-k x)) 2 1)))))
+    (let (((pm !i32-vec) (if anchored (search-seed x (vm-mem x) start noempty start) (search x (vm-mem x) start noempty))))
+      (if (fx= (at pm 2) 0) (put mem 2 0) (let ((pm0 pm)) (put (dfa/dfa-copy-from pm0 mem (vm-best x) best-off (vm-k x)) 2 1)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Bounded backtracker (16-bit bitset words in compact !i32-vec, hoisted constants)
@@ -352,8 +341,8 @@
            (bs (at mem 10)) (sl (at mem 11)) (sk (at mem 12)))
       (if (or (fx= bs 0) (fx> cells (fx* 16 (fx- sl bs)))) (put mem 2 -1)
         (let* (((m0 !i32-vec) (put (put (put mem 0 s0) 1 lim) 14 noempty))
-               ((m1 !i32-vec) (fill-slots m0 bs (fx+ (fxshr cells 4) 1) 0))
-               ((m2 !i32-vec) (fill-slots m1 sl k -1)))
+               ((m1 !i32-vec) (dfa/dfa-fill m0 bs (fx+ (fx+ bs (fxshr cells 4)) 1) 0))
+               ((m2 !i32-vec) (dfa/dfa-fill m1 sl (fx+ sl k) -1)))
           (bt-step (vm-prog x) (vm-ctab x) (vm-s x) m2 sk 0 s0)))))
   ;; Runs instruction pc (or pops next frame when pc < 0) at offset pos (self-tail-recursive; O(1) Wasm32 stack).
   (def- bt-step ((prog i64-vec) (ctab str) (s str) (mem !i32-vec) (sp i64) (pc i64) (pos i64)) -> !i32-vec
@@ -591,26 +580,22 @@
             (if (fx> (fx+ (strbuf-len out) (fx+ (fx- j last) (len rep))) (max-str-bytes)) (str-limit-error)
               (alt-replace-loop s lits reps k p1 (fx- limit 1) (fx+ j (len lit))
                                 (strbuf-push-str! (strbuf-push-slice! out s last j) rep))))))))
-  ;; True when ctab[off..off+256) is the exact ASCII word-byte class [A-Za-z0-9_].
-  (def- word-table-p ((ctab str) (off i64) (b i64)) -> bool
-    (cond ((fx>= b 256) t) ((fx= (byte ctab (fx+ off b)) (if (word-byte-p b) 1 0)) (word-table-p ctab off (fx+ b 1))) (t nil)))
   ;; Encodes a greedy C+ class as its table offset or (1<<20)|(lo<<8)|hi for an exact ASCII range.
   (def- cls-plus-plan ((ctab str) (off i64)) -> i64
     (let* ((enc (ftmpl-cls-enc ctab off 0 0 -1 -1 0)) (lo (fxshr enc 8)) (hi (fx+ lo (fxand enc 255))))
       (if (and (fx>= enc 0) (fx< hi 128)) (fxor 1048576 (fxor (fxshl lo 8) hi)) off)))
+  ;; True when code[i..] matches opcode template tpl, one digit per word with '.' for any value (compile time only).
+  (def- code-like ((code i64-vec) (tpl str) (i i64)) -> bool
+    (cond ((fx>= i (len tpl)) t)
+          ((or (fx= (byte tpl i) 46) (fx= (fx+ (at code i) 48) (byte tpl i))) (code-like code tpl (fx+ i 1))) (t nil)))
   ;; Detects greedy C+ or \b\w+\b (tag -2) from compiled NFA bytecode, else -1.
   (def- detect-cls-plus ((code i64-vec) (ctab str) (m i64) (ng i64) (elit str)) -> i64
     (cond
       ((or (fx> ng 0) (fx> (len elit) 0)) -1)
-      ((and (fx= m 5) (fx= (i64-vec-ref code 0) 5) (fx= (i64-vec-ref code 1) 0) (fx= (i64-vec-ref code 3) 1) (fx= (i64-vec-ref code 5) 2)
-            (fx= (i64-vec-ref code 6) 4) (fx= (i64-vec-ref code 7) 1) (fx= (i64-vec-ref code 8) 3) (fx= (i64-vec-ref code 9) 5)
-            (fx= (i64-vec-ref code 10) 1) (fx= (i64-vec-ref code 12) 2)) (cls-plus-plan ctab (i64-vec-ref code 4)))
-      ((and (fx= m 7) (fx= (i64-vec-ref code 0) 5) (fx= (i64-vec-ref code 1) 0) (fx= (i64-vec-ref code 3) 6) (fx= (i64-vec-ref code 4) 5)
-            (fx= (i64-vec-ref code 6) 1) (fx= (i64-vec-ref code 8) 3) (fx= (i64-vec-ref code 9) 4) (fx= (i64-vec-ref code 10) 2)
-            (fx= (i64-vec-ref code 11) 4) (fx= (i64-vec-ref code 12) 6) (fx= (i64-vec-ref code 13) 5) (fx= (i64-vec-ref code 15) 5)
-            (fx= (i64-vec-ref code 16) 1) (fx= (i64-vec-ref code 18) 2) (word-table-p ctab (i64-vec-ref code 7) 0)) -2)
+      ((and (fx= m 5) (code-like code "50.1.241351.2" 0)) (cls-plus-plan ctab (at code 4)))
+      ((and (fx= m 7) (code-like code "50.65.1.342465.51.2" 0) (string-eq-at ctab (at code 7) (word-lut))) -2)
       (t -1)))
-  ;; First offset >= i in s[0..n) that is an ASCII word byte, or n (single LUT load per byte).
+  ;; First offset >= i in s[0..n) whose byte is in the 256-byte table lut, or n (single LUT load per byte).
   (def- word-skip-out-l ((s str) (i i64) (n i64) (lut str)) -> i64
     (cond ((fx>= i n) n) ((fx= (byte lut (byte s i)) 1) i) (t (word-skip-out-l s (fx+ i 1) n lut))))
   ;; First offset >= i in s[0..n) that is NOT an ASCII word byte, or n, by one word-LUT load per byte.
@@ -626,8 +611,6 @@
            (let ((j (if (fx= hi 0) (fx+ i (fxshr (i64-ctz bad) 3)) i)))
              (if (fx= (byte lut (byte s j)) 1) (word-skip-in-lut s (fx+ j 1) n lut) j)))))
       ((fx>= i n) n) ((fx= (byte lut (byte s i)) 1) (word-skip-in-l s (fx+ i 1) n lut)) (t i)))
-  ;; First offset >= i in s[0..n) that is NOT an ASCII word byte, or n.
-  (def- word-skip-in ((s str) (i i64) (n i64)) -> i64 (word-skip-in-l s i n (word-lut)))
   ;; First offset >= i in s[0..n) belonging to class table ctab[off..off+256), or n.
   (def- cls-skip-out ((ctab str) (off i64) (s str) (i i64) (n i64)) -> i64
     (cond ((fx>= i n) n) ((fx= (byte ctab (fx+ off (byte s i))) 1) i) (t (cls-skip-out ctab off s (fx+ i 1) n))))
@@ -722,6 +705,8 @@
        (if (and (fx>= lo 0) (fx= cnt (fx+ (fx- hi lo) 1)))
          (fxor (fxshl idx 16) (fxor (fxshl lo 8) (fx- hi lo)))
          (fx- -1 (fxor (fxshl idx 24) off))))
+      ((and (fx= (fxand b 7) 0) (u64= (bytes-u64-at ctab (fx+ off b)) 0))
+       (ftmpl-cls-enc ctab off idx (fx+ b 8) lo hi cnt))
       ((fx= (byte ctab (fx+ off b)) 1)
        (ftmpl-cls-enc ctab off idx (fx+ b 1) (if (fx< lo 0) b lo) b (fx+ cnt 1)))
       (t (ftmpl-cls-enc ctab off idx (fx+ b 1) lo hi cnt))))
@@ -1254,7 +1239,7 @@
                   ((and (fx= op 2) (fx>= r 1) (fx<= lo 8) (or (fx> r 1) (fx= (byte ctab (fx+ cid sep0)) 0)))
                    (let* ((nv (fx* 2 (fx+ r 1))) ((d1 !i32-vec) (put (put dst (fx* 2 r) cid) (fx+ (fx* 2 r) 1) base))
                           ((d2 !i32-vec) (if (dchain-all-dig3? d1 1 r) (put d1 1 (fxor (i32-vec-ref d1 1) 8388608)) d1)))
-                     (copy-from-vec d2 (i32-vec-make nv 0) 0 0 nv)))
+                     (dfa/dfa-copy-from d2 (i32-vec-make nv 0) 0 0 nv)))
                   ((and (not ov) (fx= op 0) (fx= b (fx+ p2 1)) (fx< r 3))
                    (let* ((s0 (if (fx= r 0) a sep0)) (in-c (byte ctab (fx+ cid a)))
                           (ok (if (fx= r 0) (fx= in-c 0) (and (or (fx> hi 0) (fx= (byte ctab (fx+ cid s0)) 0)) (or (fx> r 1) (fx= (byte ctab (fx+ cid s0)) 0))))))
@@ -1515,7 +1500,7 @@
           ((fx> (len elit) 0) (if full (equal s elit) (fx>= (lit-find s elit 0) 0)))
           ((fx> (len alts) 0) (if full (alt-full-match-p s alts 0 (len alts)) (alt-match-p s alts 0 (len alts))))
           ((not (fx= cp -1))
-           (if full (and (fx> n 0) (fx= (cond ((fx= cp -2) (word-skip-in s 0 n)) ((fx>= cp 1048576) (range-skip s 0 n cp nil))
+           (if full (and (fx> n 0) (fx= (cond ((fx= cp -2) (word-skip-in-l s 0 n (word-lut))) ((fx>= cp 1048576) (range-skip s 0 n cp nil))
                                               (t (cls-skip-in (regex-ctab re) cp s 0 n))) n))
              (fx< (cls-next-start (regex-ctab re) cp s 0 n) n)))
           (full (cond ((not (full-match-possible-p re s n)) nil) ((fx>= n (dfa-min-input)) (dfa/dfa-yes-no (regex-dfa re) s t)) (t (pike-yes-no re s n 0 t))))
