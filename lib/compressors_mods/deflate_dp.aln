@@ -347,8 +347,10 @@
          (tj-fallback s prev (i32-vec-ref prev (fxand (if (fx> bd 0) (fx- pos bd) pos) 65535)) pos
                       (fxor m-tok (fxshl (if (fx> hops 8) 8 hops) 25)) (bytes-u32-at s pos)))
         (t
-         (tj-loop5 s prev (i32-vec-ref prev (fxand (fx+ pos del) 65535)) pos
-                   (fxor m-tok (fxor (fxshl hops 25) (fxshl del 35))))))))
+         ;; Most tails have no link in the window, so test that here and skip the call.
+         (let* ((anc (fx+ pos del)) (cand (i32-vec-ref prev (fxand anc 65535))))
+           (if (fx< cand (fx- anc 32767)) m-tok
+             (tj-loop5 s prev cand pos (fxor m-tok (fxor (fxshl hops 25) (fxshl del 35))))))))))
 
   ;; Three-hop break-on-first lazy-1 probe for 4-byte chains in the medium scanner (del = pl - 3).
   (defmacro lazy1-bof-gen (s prev pos pl pd)
@@ -608,7 +610,9 @@
              (bl1 (fxshr ext-m 16))
              (bd1 (fxand ext-m 65535))
              (d3 (if (or (fx= bl1 0) (and (fx= bl1 4) (fx> bd1 256)))
-                   (search-h3 s hp3 (i32-vec-ref hp3 (fxand i 32767)) i k32 6) 0))
+                   (let ((o3 (i32-vec-ref hp3 (fxand i 32767))))
+                     (if (fx< (fxor (fx- o3 1) (fx- o3 (fx- i 4095))) 0) 0 (search-h3 s hp3 o3 i k32 6)))
+                   0))
              (pld (cond
                     ((and (fx> d3 0) (or (fx= bl1 0) (fx>= (fxshr (fx- bd1 1) 6) (h/imax 4 (fx- d3 1)))))
                      (fxor i (fxor (fxshl 3 29) (fxshl d3 38))))

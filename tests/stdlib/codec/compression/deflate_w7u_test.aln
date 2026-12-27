@@ -1,6 +1,6 @@
 ;;; Pure-Alien (--strict-types --caps none) Wave-7U deflate regression & adversarial test suite.
 ;;; Covers Mode 2 inline unfused/overlap inflate, L9 h5-ins-rle1! + 512 MiB cutoff + base goldens, L6 DP binary
-;;; scan-chunk-bin!/search-h3/tj-loop5, hand-built BTYPE=1 fixed & 12..15-bit BTYPE=2 dynamic (r5-sec-go! + sw-fast-inflate!),
+;;; scan-chunk-bin!/search-h3/tj-loop5, L7..L9 window-edge, end-of-input and lazy-search goldens, hand-built BTYPE=1 fixed & 12..15-bit BTYPE=2 dynamic (r5-sec-go! + sw-fast-inflate!),
 ;;; and exact error codes/messages across string, -into!, and -into-ctx! APIs.
 
 (import deflate :as z)
@@ -562,6 +562,41 @@
          (match (z/deflate-compress-batch-par inc-v 0 inc-tot 16) ((res/Ok v) (equal v inc-c1)) (_ nil))
          (match (z/deflate-compress-batch-par inc-v 0 (fx- inc-tot 1) 16) ((res/Err e) (equal e "deflate: output exceeds limit")) (_ nil)))))
 
+;; Repeats three pseudo-random bytes every period bytes and follows each with a fresh byte, so only 3-byte matches repeat.
+(def- gen-trigrams ((i i64) (n i64) (period i64) (base str) (noise str) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((b (byte (if (fx= (fxand i 3) 3) noise base) (if (fx= (fxand i 3) 3) i (fxmod i period)))))
+      (gen-trigrams (fx+ i 1) n period base noise (strbuf-push-byte! sb b)))))
+
+;; Joins pseudo-random slices of words (1..8 bytes, sometimes 40..47) into text-like input with many short and overlapping matches.
+(def- gen-words ((k i64) (st i64) (words str) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb)
+    (let* ((nx (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (off (fxand (fxshr nx 9) 15)) (ln (fx+ (if (fx< (fxshr nx 27) 1) 40 1) (fxand (fxshr nx 20) 7))))
+      (gen-words (fx- k 1) nx words (strbuf-push-byte! (strbuf-push-str! sb (sub words off (fx+ off ln))) 32)))))
+
+;; Compresses s without its last cut bytes at level lv for each cut in [cut..end), folding the streams into one CRC-32.
+;; Returns -1 when a stream does not decode to its input.
+(def- cut-crc ((s str) (lv i64) (cut i64) (end i64) (acc i64)) -> i64
+  (if (fx>= cut end) acc
+    (let* ((d (sub s 0 (fx- (len s) cut))) (c (z/deflate-compress-level d lv)))
+      (if (ok-is (z/deflate-decompress-limit c (len d)) d) (cut-crc s lv (fx+ cut 1) end (z/crc32-update acc c)) -1))))
+
+;; Compares L7, L8 and L9 streams of s, over ends cut by 0..cuts-1 bytes, with pinned CRC-32 values.
+(def- high-is ((s str) (cuts i64) (c7 i64) (c8 i64) (c9 i64)) -> bool
+  (and (fx= (cut-crc s 7 0 cuts 0) c7) (fx= (cut-crc s 8 0 cuts 0) c8) (fx= (cut-crc s 9 0 cuts 0) c9)))
+
+;; Pins L7..L9 output at the search's edges: distances 32768 and 32769 for long matches, 4096 and 4100 for 3-byte ones,
+;; and text whose last matches end 0..15 bytes before the end of input.
+(def- high-goldens-ok? ((rnd str)) -> bool
+  (let* ((noise (sub rnd 4096 74096))
+         (words (gen-words 11000 77 rnd (strbuf-new 80000))))
+    (and (high-is (cat (sub rnd 0 32768) (sub rnd 0 33000)) 1 3174991135 3174991135 3174991135)
+         (high-is (cat (sub rnd 0 32769) (sub rnd 0 33000)) 1 2675964436 2675964436 2675964436)
+         (high-is (gen-trigrams 0 70000 4096 rnd noise (strbuf-new 70000)) 1 3325774416 3325774416 3325774416)
+         (high-is (gen-trigrams 0 70000 4100 rnd noise (strbuf-new 70000)) 1 466771766 466771766 466771766)
+         (high-is words 16 797195434 160075017 1028589602))))
+
 ;; Runs all Wave-7U regression & adversarial checks.
 (def- run-all () -> Tally
   (let* ((cx (z/deflate-fixed-ctx))
@@ -604,6 +639,7 @@
          (t5 (check "w7u-dp-bin-dispatch-and-L6-L9"
                     (and (fx>= hits-bdp 96) (fx< hits-bdp 1536)
                          (level-parity-ok? bdp 1 cx) (level-parity-ok? bdp 6 cx) (level-parity-ok? bdp 9 cx)
+                         (golden-is r-bdp-6 47431 3495286797)
                          (maxout-ok? bdp r-bdp-6 c-bdp-6 cx)) t4))
          (t6 (check "w7u-l9-h5-ins-rle1-goldens-and-parity"
                     (and (fx>= (len rle-t) 65536)
@@ -643,8 +679,10 @@
          (t14 (check "w3f4-gzip-deflate-par-suite"
                      (w3f4-par-ok?) t13))
          (t15 (check "w3f4-r3-softcap-and-budget-mutants"
-                     (w3f4-r3-mutant-ok?) t14)))
-    t15))
+                     (w3f4-r3-mutant-ok?) t14))
+         (t16 (check "w7u-l7-l9-window-edge-and-tail-goldens"
+                     (high-goldens-ok? rnd80k) t15)))
+    t16))
 
 ;; Formats failed check labels into a single space-separated string.
 (def- fmt-fails ((xs (list str)) (acc str)) -> str
