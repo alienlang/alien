@@ -3,7 +3,7 @@
 ;;; Covers extraction, recalibration/floor-lowering, P1/P0 step drops (including exact
 ;;; binary -5%/-10% boundaries), union backfill with missing/corrupt floors.json,
 ;;; dual-arch Grace Linux + Darwin M4 Pro ingestion, git commit resolution, conflict
-;;; fail-closed checks, and recursive qemu/arch/skip*/CPU/thread provenance rejection.
+;;; fail-closed checks, recursive qemu/arch/skip*/CPU/thread provenance rejection, and win64 row retention.
 
 (import sjson :as j)
 (import sh :as sh)
@@ -1721,6 +1721,94 @@
        (and (str-lt? sc2 sa2) (str-lt? sa2 sb2)
             (chk-json r2-rc 1 (a64-noise)) (rc= r2-ck 1) (commit-before? sl2 sa2 sb2))))))
 
+;; The measurement names that the Windows benchmark's source passes to measure and measure-if from pos on. Each
+;; stands between quotes in such a call, before two operation counts.
+(def- win64-names ((src str) (pos i64) (acc (list str))) -> (list str)
+  (let ((call (string-find src "\n    (measure" pos)))
+    (if (fx< call 0) (reverse acc)
+      (let ((en (win64-name-end src call)))
+        (win64-names src en (cons (sub src (win64-name-start src (fx- en 1)) en) acc))))))
+
+;; Index of the quote that is followed by a space and a digit, or -1.
+(def- win64-name-end ((line str) (i i64)) -> i64
+  (let ((q (string-find line "\" " i)))
+    (cond
+      ((or (fx< q 0) (fx>= (fx+ q 2) (len line))) -1)
+      ((and (fx>= (byte line (fx+ q 2)) 48) (fx<= (byte line (fx+ q 2)) 57)) q)
+      (t (win64-name-end line (fx+ q 1))))))
+
+;; Index just after the last quote at or before i.
+(def- win64-name-start ((line str) (i i64)) -> i64
+  (if (or (fx< i 0) (fx= (byte line i) 34)) (fx+ i 1) (win64-name-start line (fx- i 1))))
+
+;; The workloads of a win64 row, each spelled with a trailing zero that a decoder would drop.
+(def- win64-workloads ((names (list str)) (acc str)) -> str
+  (if (null names) acc
+    (win64-workloads (cdr names) (cat acc (if (equal acc "") "" ",") "\"" (car names) "_ns\":315.5610"))))
+
+;; Builds one win64 row for the tree sha, with its keys in ledger order. tail is the end of the row, from total on.
+(def- mk-win64-row ((sha str) (src str) (tail str)) -> str
+  (cat "{\"best\":{},\"commit\":\"" sha "\",\"delta_vs_best_pct\":{},\"delta_vs_prev_pct\":{},\"host_profile\":\"x86_64\","
+       "\"kind\":\"suites_summary\",\"schema\":1,\"sha\":\"" (sub sha 0 10) "\",\"source_sha256\":\"" src
+       "\",\"subject\":\"win64 base\",\"suite\":\"win64\"," tail "}\n"))
+
+;; True when --backfill, --check and --summary all refuse each ledger and leave it as it was.
+(def- all-win64-refused ((repo str) (bin str) (g str) (bads (list str))) -> bool (!fs !exec !try)
+  (or (null bads)
+      (let* ((_w (write-rel g (P-SL) (car bads)))
+             (bf (bh repo bin bf g)) (sm (bh repo bin sum g)) (ck (bh repo bin ck g)))
+        (and (rc= bf 2) (rc= sm 2) (rc= ck 2) (equal (read-sl g) (car bads))
+             (all-win64-refused repo bin g (cdr bads))))))
+
+;; Tests that --backfill keeps hand-measured win64 rows byte for byte in their chronological place, next to
+;; suites it rebuilds, and that a row without traceable provenance or with bad numbers fails closed.
+(mc-deftest test-win64-retained-and-validated
+  (let* ((g (mk-repo tmp "win64_keep"))
+         (sa (wcommit g "bench/awfy/results.json" (AWFY-2) "01" "win64 base"))
+         (_b0 (bh repo bin bf g))
+         (src "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (names (win64-names (read-file (sh/path-join repo "bench/win64/win64_runtime_bench.aln")) 0 nil))
+         (wls (win64-workloads names ""))
+         (tail-of (lambda ((total str) (w str)) -> str
+                    (cat "\"total\":" total ", \"ts_utc\":\"" (ts "01") "\",\"workloads\":{" w "}")))
+         (tail (tail-of "26" wls))
+         (row (mk-win64-row sa src tail))
+         (one (sub wls (fx+ (string-find wls "," 0) 1) (len wls)))
+         (swap (lambda ((old str) (new str)) -> str
+                 (let ((i (string-find row old 0)))
+                   (cat (sub row 0 i) new (sub row (fx+ i (len old)) (len row))))))
+         (sl0 (read-sl g))
+         (_w1 (write-rel g (P-SL) (cat sl0 row)))
+         (sb (wcommit g "bench/awfy/results.json"
+               "{\"geomean_vs_alien\":{\"c\":2.5},\"benchmarks\":[{\"id\":\"mandelbrot\",\"vs_c\":2.5}]}" "03" "later awfy"))
+         (b1 (bh repo bin bf g))
+         (sl1 (read-sl g))
+         (b2 (bh repo bin bf g))
+         (sl2 (read-sl g))
+         (ck (bh repo bin ck g))
+         (bads (list (mk-win64-row sa "" tail)
+                     (mk-win64-row sa (cat (sub src 0 63) "G") tail)
+                     (mk-win64-row sa src (tail-of "3" wls))
+                     (mk-win64-row sa src (tail-of "0" ""))
+                     (mk-win64-row sa src (tail-of "25" one))
+                     (mk-win64-row sa src (tail-of "26" one))
+                     (mk-win64-row sa src (tail-of "26" (cat one ",\"cpu_integer\":7")))
+                     (mk-win64-row sa src (tail-of "26" (cat one ",\"cpu_integer_ms\":7")))
+                     (mk-win64-row sa src (tail-of "27" (cat wls ",\"extra_ns\":7")))
+                     (mk-win64-row sa src (tail-of "26" (cat one ",\"cpu_integer_ns\":0")))
+                     (mk-win64-row sa src (tail-of "26" (cat one ",\"cpu_integer_ns\":\"7\"")))
+                     (swap "\"subject\":\"win64 base\"" "\"subject\":\"\"")
+                     (swap "\"subject\":\"win64 base\"," "")
+                     (swap "\"best\":{}" "\"best\":{\"cpu_integer_ns\":2}")
+                     (swap "\"delta_vs_best_pct\":{}" "\"delta_vs_best_pct\":{\"cpu_integer_ns\":0}")
+                     (swap "\"delta_vs_prev_pct\":{}" "\"delta_vs_prev_pct\":{\"cpu_integer_ns\":0}"))))
+    (mc-checks fails
+      ("win64: --backfill keeps the row byte for byte, before later suites, and stays idempotent"
+       (and (all-rc= 0 b1 b2 ck) (fx= (length names) 26) (str-contains row ":315.5610,") (str-contains sl1 row) (equal sl1 sl2) (fx= (count-substr-loop sl1 "\"suite\":\"win64\"" 0 0) 1)
+            (sub-before? sl1 row (cat "\"commit\":\"" sb "\""))))
+      ("win64: rows without a source hash, a subject, empty comparisons or exactly the benchmark's 26 positive _ns numbers are refused"
+       (all-win64-refused repo bin g bads)))))
+
 ;; Compiles tools/scripts/history/bench_history.aln and runs all multicore + AArch64 tests.
 (def- run-all ((repo str) (tmp str)) -> (list str) (!fs !exec !try)
   (let* ((bin (sh/path-join tmp "bench_history_mc_a64_bin"))
@@ -1749,7 +1837,8 @@
         test-same-sec-order-postclean-lat-and-mutants
         test-non-a64-same-sec-and-l1-mutants
         test-mixed-same-sec-batches
-        test-a64-distinct-sha-retain))))
+        test-a64-distinct-sha-retain
+        test-win64-retained-and-validated))))
 
 ;; Joins string list xs with "; " into sb in O(N).
 (def- join-fails-loop ((xs (list str)) (first bool) (sb !strbuf)) -> str
@@ -1769,7 +1858,7 @@
                     (run-all repo tmp)))))
     (if (null fails)
       (progn
-        (print "BENCH_HISTORY_MC_A64_PASSED 68 suites")
+        (print "BENCH_HISTORY_MC_A64_PASSED 70 suites")
         "BENCH_HISTORY_MC_A64_PASSED")
       (progn
         (print (cat "BENCH_HISTORY_MC_A64_FAILED: " (join-fails (reverse fails))))

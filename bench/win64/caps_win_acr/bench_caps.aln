@@ -1,0 +1,20 @@
+;;; bench/win64/caps_win_acr/bench_caps.aln -- Absent calls, for the Windows actor build.
+;;;
+;;; This twin of `caps_full/bench_caps.aln` exists only because the Windows x64 ACR compiler rejects any
+;;; program that mentions `fd-pread` or `sys-exec`. It adds no behavior of its own: it says both calls are
+;;; absent, and the benchmark prints a skip line for each. Nothing here should grow. A call that the
+;;; Windows actor runtime does implement belongs in the benchmark, where every build sees the same code.
+
+(module bench_caps
+  (export caps-pread-p caps-pread caps-exec)
+
+  ;; No positional reads on this runtime yet.
+  (def caps-pread-p () -> bool nil)
+
+  ;; Never called, because caps-pread-p says so first.
+  (def caps-pread ((fd i64) (n i64) (off i64)) -> str !fs
+    (error (cat "caps-pread is absent: " (str fd) " " (str n) " " (str off))))
+
+  ;; No child processes on this runtime yet.
+  (def caps-exec ((argv (list str))) -> str (!fs !exec !try)
+    (if (null argv) (error "caps-exec needs a program") "absent")))

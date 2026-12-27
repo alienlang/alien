@@ -1,0 +1,965 @@
+;;; bench/win64/win64_runtime_bench.aln -- Where is the Windows runtime slower than Linux?
+;;;
+;;; One unchanged program for Linux and Windows, for the stock runtime and for actors. It measures the
+;;; operations a runtime porter would suspect first, and it prints one machine-readable line per
+;;; measurement, so a plain text comparison can rank Windows time over Linux time. Correctness is already
+;;; covered elsewhere. Nothing here asserts a speed, so no run can fail because of a number.
+;;;
+;;; Usage: win64_runtime_bench -- <work-directory> acr|stock <workers> [path-to-this-executable]
+;;;   work-directory  a directory this run may fill with its own files; it refuses to write through a link there
+;;;   acr|stock       how this program was built; decides whether actors or main measure
+;;;   workers         ALIEN_ACR_WORKERS again, 1 to 256, because the runtime does not expose it; 0 for stock
+;;;   executable      this program's own path, so process start can re-run it with -- noop
+;;;
+;;; Building it:
+;;;   Linux actors    build/alien --acr -O2 --lib-dir lib --lib-dir bench/win64/caps_full \
+;;;                     --file bench/win64/win64_runtime_bench.aln --bin <out>
+;;;   Windows actors  the same, with --target win64, caps_win_acr and --out-obj
+;;;   stock, either   drop --acr and keep caps_full
+;;; The caps module holds only `fd-pread` and `sys-exec`, which the Windows actor compiler rejects by name.
+;;; See caps_full/bench_caps.aln. Every measurement below is shared code.
+;;;
+;;; Reading the output:
+;;;   WIN64_BENCH name=msg_roundtrip_small status=ok ops=120000 reps=7 ns_per_op=412.500
+;;;     median_ns_per_op=412.500 spread_ns_per_op=38.250 median_ns=49500000 min_ns=48000000
+;;;     max_ns=52590000 workers=4 runtime=acr driver=actor checksum=120000
+;;; ns_per_op is the median of 7 repetitions. The spread is the slowest repetition minus the fastest,
+;;; also per operation, so a noisy hosted machine shows up instead of hiding inside a mean. A call this
+;;; runtime lacks prints status=skip with a reason, and a measurement that raises prints status=error and
+;;; the run carries on, because the remaining numbers are still worth having. A call that exists and answers
+;;; wrongly is an error, never a skip. Print-to-a-pipe lines are a single dot, so a consumer can drop them
+;;; cheaply.
+;;;
+;;; Two choices matter for anyone comparing runs. First, each measurement calibrates its own operation
+;;; count toward about 60 ms per repetition, then reports the count it used. That keeps a measurement
+;;; well inside two seconds on both systems, including calibration, even when one system is fifty times
+;;; slower at it. Fixed counts could not promise that, which is rather the point of the exercise.
+;;; Second, both systems measure from the same place. With actors, every measurement gets a fresh actor,
+;;; because native main has its own mailbox lane, never gets preempted, and would flatter exactly the paths
+;;; this program exists to compare. Stock Windows cannot spawn, so the stock runtime measures from native
+;;; main on Linux too and skips the actor measurements on both. Every line names its driver.
+;;;
+;;; A measurement that fails must not disturb the next one. It closes its sockets and files and stops its
+;;; helper actors on every path, and whatever message still arrives late goes to an actor that no longer
+;;; exists. If a helper survives even a kill signal, or a file or socket will not close, the run stops with
+;;; status 1, because any number taken beside it would describe the leftover rather than the runtime.
+
+(import acr_net)
+(import acr_supervisor :as sup)
+(import bench_caps :as caps)
+(import str :as s)
+
+;; Everything a run needs that it cannot discover for itself. actors says who measures: an actor, or main.
+(struct Ctx (dir str) (runtime str) (workers i64) (self-path str) (actors bool))
+
+;;; Small helpers ----------------------------------------------------------------------------------------
+
+;; Fail this measurement, not the run, when a result is wrong.
+(def- check ((label str) ok) -> bool
+  (if ok t (error (cat "win64_runtime_bench " label))))
+
+;; The smaller of two counts.
+(def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+;; The larger of two counts.
+(def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+;; Bytes of s repeated or cut to exactly n, by doubling, so a 4 MiB fixture costs a handful of joins.
+(def- fill ((s str) (n i64)) -> str
+  (if (fx>= (len s) n) (sub s 0 n) (fill (cat s s) n)))
+
+;; Deterministic integer work whose answer depends on every iteration.
+(def- work ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (work (fx- n 1) (fxxor (fxand (fx+ (fx* acc 1103515245) 12345) 2147483647) (fxand n 65535)))))
+
+;; Insert one elapsed time into a sorted list. Seven repetitions never need a real sort.
+(def- insert-sorted ((x i64) (xs (list i64))) -> (list i64)
+  (cond
+    ((null xs) (list x))
+    ((fx<= x (car xs)) (cons x xs))
+    (t (cons (car xs) (insert-sorted x (cdr xs))))))
+
+;; Sorted elapsed times.
+(def- sort-times ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (sort-times (cdr xs) (insert-sorted (car xs) acc))))
+
+;; Elapsed times of the repetitions, without their checksums.
+(def- times-of ((runs (list (vec i64))) (acc (list i64))) -> (list i64)
+  (if (null runs) acc (times-of (cdr runs) (cons (at (car runs) 0) acc))))
+
+;; A count of thousandths as decimal text, so a 20 ns clock read does not round to a whole nanosecond.
+(def- decimal ((x1000 i64)) -> str
+  (let* ((whole (fx/ x1000 1000))
+         (frac (fxmod x1000 1000)))
+    (cat (str whole)
+      "."
+      (cond
+        ((fx< frac 10) "00")
+        ((fx< frac 100) "0")
+        (t ""))
+      (str frac))))
+
+;; Nanoseconds per operation, as decimal text. run-once has already refused a negative time.
+(def- per-op ((ns i64) (ops i64)) -> str
+  (decimal (fx/ (fx* ns 1000) (imax ops 1))))
+
+;; Keep an error on one key=value line: anything outside a small safe set becomes an underscore.
+(def- sanitize ((s str) (i i64) (acc (list str))) -> str
+  (if (fx>= i (len s)) (bytes-concat (reverse acc))
+    (let ((b (byte s i)))
+      (sanitize s (fx+ i 1)
+                (cons (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
+                              (and (fx>= b 97) (fx<= b 122)) (fx= b 95) (fx= b 45) (fx= b 46))
+                        (bytes-byte b) "_")
+                      acc)))))
+
+;; The next message, with a deadline generous enough for a very slow runtime and short enough that a
+;; genuinely stuck one still reports the measurements after it.
+(def- next-msg ((label str)) -> any !actors
+  (let ((r (recv-timeout 5000)))
+    (check (cat label " timed out") (pairp r))
+    (cdr r)))
+
+;; Run f in a new actor that this one already monitors, so f can never end before its exit notice has
+;; somewhere to go. The actor waits for its first message, and that message leaves only after monitor.
+(def- spawn-watched ((f (fn () any (!io !fs !actors !try !exec)))) -> bool (!io !fs !actors !try !exec)
+  (let ((p (spawn (lambda () (progn (recv) (f))) nil)))
+    (monitor p)
+    (send p 'go)
+    t))
+
+;;; Cleanup ----------------------------------------------------------------------------------------------
+
+;; Appears in the reason of a measurement that left a helper, a file or a socket behind, which ends the run.
+(def- leak-mark () -> str "helpers_outlived_cleanup")
+
+;; Run f, then clean, whether or not f failed. clean answers nil when something it owns is still there,
+;; and that outranks a failure of f, because it is the one that spoils later measurements.
+(def- (guarded a) ((f (fn () a (!io !fs !actors !try !exec)))
+                   (clean (fn () bool (!io !fs !actors !try !exec)))) -> a
+  (!io !fs !actors !try !exec)
+  (let* ((r (xa-try f)) (c (xa-try clean)))
+    (cond
+      ((not (eq (at c 0) 'ok)) (error (cat (leak-mark) " " (str (at c 1)))))
+      ((not (at c 1)) (error (leak-mark)))
+      ((not (eq (at r 0) 'ok)) (error (str (at r 1))))
+      (t (at r 1)))))
+
+;; Use fd in f and close it on every path.
+(def- (with-fd a) ((fd i64) (f (fn (i64) a (!io !fs !actors !try !exec)))) -> a
+  (!io !fs !actors !try !exec)
+  (guarded (lambda () (f fd)) (lambda () (fx= (fd-close fd) 0))))
+
+;; Send one message to every pid. A full mailbox must not stop the rest from hearing it.
+(def- tell-all ((ps (list pid)) (m sym)) -> bool (!actors !try)
+  (or (null ps)
+      (progn (xa-try (lambda () (send (car ps) m))) (tell-all (cdr ps) m))))
+
+;; Ask to hear when each actor is gone.
+(def- monitor-all ((ps (list pid))) -> bool !actors
+  (or (null ps) (progn (monitor (car ps)) (monitor-all (cdr ps)))))
+
+;; End every actor without its cooperation.
+(def- kill-all ((ps (list pid))) -> bool !actors
+  (or (null ps) (progn (sup/exit-actor (car ps) 'kill) (kill-all (cdr ps)))))
+
+;; The pids other than p.
+(def- without ((p pid) (ps (list pid)) (acc (list pid))) -> (list pid)
+  (if (null ps) acc (without p (cdr ps) (if (equal p (car ps)) acc (cons (car ps) acc)))))
+
+;; Wait until the deadline for monitored actors to end, dropping whatever else arrives meanwhile, and
+;; return the ones still running.
+(def- await-gone ((ps (list pid)) (deadline i64)) -> (list pid) (!io !actors)
+  (let ((ms (fx/ (fx- deadline (sys-time-ns)) 1000000)))
+    (if (or (null ps) (fx< ms 0)) ps
+      (let ((r (recv-timeout ms)))
+        (if (null r) ps
+          (let ((m (cdr r)))
+            (await-gone (if (and (pairp m) (eq (car m) 'down)) (without (nth 1 m) ps nil) ps) deadline)))))))
+
+;; Stop helper actors and prove they stopped: ask first, so they can close what they own, then kill. Six
+;; seconds outlast the five-second socket waits a server may be sitting in.
+(def- stop-all ((ps (list pid))) -> bool (!io !actors !try)
+  (monitor-all ps)
+  (tell-all ps 'stop)
+  (let ((left (await-gone ps (fx+ (sys-time-ns) 6000000000))))
+    (or (null left)
+        (progn (kill-all left)
+               (null (await-gone left (fx+ (sys-time-ns) 10000000000)))))))
+
+;; Use helper actors in f and stop them on every path.
+(def- (with-actors a) ((ps (list pid)) (f (fn () a (!io !fs !actors !try !exec)))) -> a
+  (!io !fs !actors !try !exec)
+  (guarded f (lambda () (stop-all ps))))
+
+;; Use helper actors in f and stop them only when f fails. For helpers that end by themselves whenever f
+;; succeeds, whose stopping would otherwise join the time being measured.
+(def- (stop-on-failure a) ((ps (list pid)) (f (fn () a (!io !fs !actors !try !exec)))) -> a
+  (!io !fs !actors !try !exec)
+  (let ((r (xa-try f)))
+    (if (eq (at r 0) 'ok) (at r 1)
+      (guarded (lambda () (error (str (at r 1)))) (lambda () (stop-all ps))))))
+
+;; Start up to n actors that each get this one's pid, and return theirs. When one will not start, return
+;; those that did, so they still get stopped, and leave it to the caller to count.
+(def- spawn-many ((entry (fn (pid) any !actors)) (me pid) (n i64) (acc (list pid))) -> (list pid) (!actors !try)
+  (if (fx<= n 0) acc
+    (let ((r (xa-try (lambda () (spawn entry (list me))))))
+      (if (eq (at r 0) 'ok) (spawn-many entry me (fx- n 1) (cons (at r 1) acc)) acc))))
+
+;; Run f in a helper and tell parent how it went: done, or the text of the error.
+(def- report-to ((parent pid) (done sym) (f (fn () bool (!io !fs !actors !try !exec)))) (!io !fs !actors !try !exec)
+  (let ((r (xa-try f)))
+    (send parent (if (eq (at r 0) 'ok) done (str (at r 1))))))
+
+;; Wait for a helper's report, and fail with its error when it had one.
+(def- await-report ((label str) (done sym)) -> bool !actors
+  (let ((m (next-msg label)))
+    (check (if (stringp m) (cat label " " m) label) (eq m done))))
+
+;;; The harness ------------------------------------------------------------------------------------------
+;;;
+;;; A measurement is a function from an operation count to #(elapsed-ns checksum). Setup sits outside its
+;;; own clock, and it checks its own results, so a fast wrong answer earns nothing.
+
+;; One run of a measurement. A clock that steps back is an error: clamping it would report a call that costs
+;; nothing at all.
+(def- run-once ((f (fn (i64) (vec i64) (!io !fs !actors !try !exec))) (ops i64)) -> (vec i64)
+  (!io !fs !actors !try !exec)
+  (let ((run (f ops)))
+    (check "clock stepped back" (fx>= (at run 0) 0))
+    run))
+
+;; Grow the operation count toward 60 ms a repetition. Starting counts are small on purpose, because the
+;; first call is the one that must survive a runtime nobody has measured yet.
+(def- calibrate ((f (fn (i64) (vec i64) (!io !fs !actors !try !exec))) (ops i64) (max-ops i64)) -> i64
+  (!io !fs !actors !try !exec)
+  (let ((ns (imax (at (run-once f ops) 0) 1)))
+    (cond
+      ;; Scale back down too. A queueing measurement can grow faster than its operation count, and seven
+      ;; repetitions still have to finish inside two seconds.
+      ((fx> ns 150000000) (imax 1 (fx/ (fx* ops 60000000) ns)))
+      ((or (fx>= ns 30000000) (fx>= ops max-ops)) ops)
+      (t (calibrate f (imin max-ops (fx* ops (imin 64 (imax 2 (fx/ 60000000 ns))))) max-ops)))))
+
+;; Seven repetitions of one measurement at one operation count.
+(def- repetitions ((f (fn (i64) (vec i64) (!io !fs !actors !try !exec))) (ops i64) (left i64)
+                   (acc (list (vec i64)))) -> (list (vec i64))
+  (!io !fs !actors !try !exec)
+  (if (fx<= left 0) acc (repetitions f ops (fx- left 1) (cons (run-once f ops) acc))))
+
+;; Who measured what, the end of every result line.
+(def- line-tail ((ctx Ctx) (checksum i64)) -> str
+  (cat " workers=" (str (Ctx-workers ctx)) " runtime=" (Ctx-runtime ctx)
+       " driver=" (if (Ctx-actors ctx) "actor" "main") " checksum=" (str checksum)))
+
+;; One result line for a measurement that ran.
+(def- ok-line ((ctx Ctx) (name str) (ops i64) (runs (list (vec i64)))) -> str
+  (let* ((sorted (sort-times (times-of runs nil) nil)) (median (nth 3 sorted))
+         (lo (nth 0 sorted)) (hi (nth 6 sorted)))
+    (check "clock never advanced" (fx> median 0))
+    (cat "WIN64_BENCH name=" name " status=ok ops=" (str ops) " reps=7 ns_per_op=" (per-op median ops)
+         " median_ns_per_op=" (per-op median ops) " spread_ns_per_op=" (per-op (fx- hi lo) ops)
+         " median_ns=" (str median) " min_ns=" (str lo) " max_ns=" (str hi)
+         (line-tail ctx (at (car runs) 1)))))
+
+;; One result line for a measurement without a number: status is skip or error.
+(def- empty-line ((ctx Ctx) (name str) (status str) (reason str)) -> str
+  (cat "WIN64_BENCH name=" name " status=" status " ops=0 reps=0 ns_per_op=0 median_ns_per_op=0"
+       " spread_ns_per_op=0 median_ns=0 min_ns=0 max_ns=0" (line-tail ctx 0) " reason=" reason))
+
+;; Calibrate and measure, and turn an error into a line too.
+(def- measured-line ((ctx Ctx) (name str) (start i64) (max-ops i64)
+                     (f (fn (i64) (vec i64) (!io !fs !actors !try !exec)))) -> str
+  (!io !fs !actors !try !exec)
+  (let ((r (xa-try (lambda () (progn
+                                ;; One discarded run, so a thread pool or reactor that starts on first
+                                ;; use does not decide the operation count for everything after it.
+                                (run-once f start)
+                                (let ((ops (calibrate f start max-ops)))
+                                  (ok-line ctx name ops (repetitions f ops 7 nil))))))))
+    (if (eq (at r 0) 'ok) (at r 1) (empty-line ctx name "error" (sanitize (str (at r 1)) 0 nil)))))
+
+;; Measure once, report and exit. Its mailbox goes with it.
+(def- runner ((parent pid) (ctx Ctx) (name str) (start i64) (max-ops i64)
+              (f (fn (i64) (vec i64) (!io !fs !actors !try !exec)))) (!io !fs !actors !try !exec)
+  (send parent (list 'measured (measured-line ctx name start max-ops f))))
+
+;; The line from a runner that has also exited, so nothing of it remains when the next one starts. A
+;; runner that died or hung may have left helpers behind, and then no later number would mean anything.
+(def- await-runner ((name str) (line str)) -> str !actors
+  (let* ((r (recv-timeout 300000)) (m (if (pairp r) (cdr r) (list 'timeout))))
+    (cond
+      ((eq (nth 0 m) 'measured) (await-runner name (nth 1 m)))
+      ((and (eq (nth 0 m) 'down) (eq (nth 2 m) 'normal) (fx> (len line) 0)) line)
+      (t (error (cat "win64_runtime_bench runner for " name " ended with " (format-sexp m)))))))
+
+;; Measure in a fresh actor, or in main for the stock runtime, and print one line. An error is a line as
+;; well and the suite moves on, unless a helper is still running.
+(def- measure ((ctx Ctx) (name str) (start i64) (max-ops i64)
+               (f (fn (i64) (vec i64) (!io !fs !actors !try !exec)))) -> bool
+  (!io !fs !actors !try !exec)
+  (let ((line (if (Ctx-actors ctx)
+                (let ((me (self)))
+                  (spawn-watched (lambda () (runner me ctx name start max-ops f)))
+                  (await-runner name ""))
+                (measured-line ctx name start max-ops f))))
+    (print line)
+    (check (cat name " " (leak-mark)) (fx< (string-find line (leak-mark) 0) 0))))
+
+;; Measure only when this runtime has what the measurement needs, and say plainly when it does not.
+(def- measure-if ((ctx Ctx) (available bool) (reason str) (name str) (start i64) (max-ops i64)
+                  (f (fn (i64) (vec i64) (!io !fs !actors !try !exec)))) -> bool
+  (!io !fs !actors !try !exec)
+  (if available (measure ctx name start max-ops f)
+    (progn (print (empty-line ctx name "skip" reason)) t)))
+
+;;; Processor, clock and heap ----------------------------------------------------------------------------
+;;;
+;;; Integer work comes first because hosted machines are not twins. A reader who knows how much of a gap
+;;; is simply a slower processor will draw better conclusions from every line after it.
+
+;; Plain integer loop, the yardstick for the machine itself.
+(def- bench-cpu ((ops i64)) -> (vec i64) (!io !fs !actors !try !exec)
+  (let* ((t0 (sys-time-ns)) (v (work ops 1)))
+    (vec (fx- (sys-time-ns) t0) v)))
+
+;; Monotonic clock reads, kept live by folding their low bits together.
+(def- clock-loop ((n i64) (acc i64)) -> i64 !io
+  (if (fx<= n 0) acc (clock-loop (fx- n 1) (fx+ acc (fxand (sys-time-ns) 1023)))))
+
+;; Clock reads.
+(def- bench-clock ((ops i64)) -> (vec i64) (!io !fs !actors !try !exec)
+  (let* ((t0 (sys-time-ns)) (v (clock-loop ops 0)))
+    (vec (fx- (sys-time-ns) t0) v)))
+
+;; Short-lived lists, vectors and strings. Each batch of a thousand stays reachable until the next one
+;; replaces it, so the optimizer cannot erase the objects and collection still has to reclaim them.
+(def- alloc-loop ((n i64) (acc i64) (keep (list any))) -> i64
+  (if (fx<= n 0) (fx+ acc (length keep))
+    (let ((x (list n (fx+ n 1) (vec n (fx+ n 2)) (cat "k" (str (fxand n 15))))))
+      (alloc-loop (fx- n 1)
+                  (fx+ acc (fx+ (fxand (car x) 15) (fx+ (fxand (nth 1 x) 15)
+                                                         (fx+ (fxand (at (nth 2 x) 1) 15) (len (nth 3 x))))))
+                  (cons x (if (fx= (fxand n 1023) 0) nil keep))))))
+
+;; Transient allocation.
+(def- bench-alloc ((ops i64)) -> (vec i64) (!io !fs !actors !try !exec)
+  (let* ((t0 (sys-time-ns)) (v (alloc-loop ops 0 nil)))
+    (vec (fx- (sys-time-ns) t0) v)))
+
+;; A live list of small objects, large enough that collection has to copy or scan what survives.
+(def- build-live ((n i64) (acc (list (list i64)))) -> (list (list i64))
+  (if (fx<= n 0) acc (build-live (fx- n 1) (cons (list n (fx+ n 1) (fx+ n 2) (fx+ n 3)) acc))))
+
+;; Sum the head of every live object, so the list cannot die before the clock stops.
+(def- sum-live ((xs (list (list i64))) (acc i64)) -> i64
+  (if (null xs) acc (sum-live (cdr xs) (fx+ acc (fxand (car (car xs)) 1023)))))
+
+;; Retained allocation, walked once and then dropped whole.
+(def- bench-retained ((ops i64)) -> (vec i64) (!io !fs !actors !try !exec)
+  (let* ((t0 (sys-time-ns)) (v (sum-live (build-live ops nil) 0)))
+    (vec (fx- (sys-time-ns) t0) v)))
+
+;;; Actors and messages ----------------------------------------------------------------------------------
+
+;; An actor that exits at once.
+(def- noop-actor () nil)
+
+;; Spawn and monitor n short-lived actors.
+(def- spawn-batch ((n i64)) -> bool !actors
+  (or (fx<= n 0)
+      (progn (monitor (spawn noop-actor nil)) (spawn-batch (fx- n 1)))))
+
+;; Collect n exit notices. A child may exit before its monitor lands, so noproc counts as an exit.
+(def- await-exits ((n i64)) -> bool !actors
+  (or (fx<= n 0)
+      (let ((m (next-msg "actor exit")))
+        (check "exit notice" (and (pairp m) (eq (nth 0 m) 'down) (or (eq (nth 2 m) 'normal) (eq (nth 2 m) 'noproc))))
+        (await-exits (fx- n 1)))))
+
+;; Spawn plus exit, in batches of 32. One at a time would measure mostly latency, while an unbounded
+;; wave would measure mostly how many fibers or threads the machine tolerates at once.
+(def- spawn-waves ((left i64)) -> bool !actors
+  (or (fx<= left 0)
+      (let ((k (imin 32 left)))
+        (spawn-batch k)
+        (await-exits k)
+        (spawn-waves (fx- left k)))))
+
+;; Actor creation and exit.
+(def- bench-spawn ((ops i64)) -> (vec i64) (!io !fs !actors !try !exec)
+  (let ((t0 (sys-time-ns)))
+    (spawn-waves ops)
+    (vec (fx- (sys-time-ns) t0) ops)))
+
+;; Echo every message back until told to stop.
+(def- echo-actor ((parent pid)) !actors
+  (let ((m (recv)))
+    (if (eq m 'stop) nil
+      (progn (send parent m) (echo-actor parent)))))
+
+;; Round trips carrying one small integer each.
+(def- roundtrip-small ((peer pid) (i i64) (n i64)) -> i64 !actors
+  (if (fx>= i n) i
+    (progn
+      (send peer i)
+      (check "small echo" (equal (next-msg "small echo") i))
+      (roundtrip-small peer (fx+ i 1) n))))
+
+;; Time n small round trips with a running peer.
+(def- time-roundtrips ((peer pid) (n i64)) -> (vec i64) (!io !actors)
+  (let* ((t0 (sys-time-ns)) (v (roundtrip-small peer 0 n)))
+    (vec (fx- (sys-time-ns) t0) v)))
+
+;; Message latency for a value that fits in a word.
+(def- bench-roundtrip-small ((ops i64)) -> (vec i64) (!io !fs !actors !try !exec)
+  (let ((peer (spawn echo-actor (list (self)))))
+    (with-actors (list peer) (lambda () (time-roundtrips peer ops)))))
+
+;; Round trips carrying 8 KiB each way. Checking the length is enough, because copying every byte again
+;; to compare it would add a second measurement inside the first.
+(def- roundtrip-big ((peer pid) (body str) (n i64) (acc i64)) -> i64 !actors
+  (if (fx<= n 0) acc
+    (progn
+      (send peer body)
+      (let ((m (next-msg "8 KiB echo")))
+        (check "8 KiB echo" (and (stringp m) (fx= (len m) 8192)))
+        (roundtrip-big peer body (fx- n 1) (fx+ acc (len m)))))))
+
+;; Message latency when the payload needs a real copy between heaps.
+(def- bench-roundtrip-8k ((ops i64)) -> (vec i64) (!io !fs !actors !try !exec)
+  (let ((body (fill "0123456789abcdef" 8192)) (peer (spawn echo-actor (list (self)))))
+    (with-actors (list peer)
+      (lambda () (let* ((t0 (sys-time-ns)) (v (roundtrip-big peer body ops 0)))
+                   (vec (fx- (sys-time-ns) t0) v))))))
+
+;; Take n messages as fast as they arrive, then tell the sender the mailbox has drained.
+(def- sink-actor ((parent pid) (n i64) (acc i64)) !actors
+  (if (fx<= n 0) (send parent (list 'drained acc))
+    (let ((m (recv)))
+      (sink-actor parent (fx- n 1) (fx+ acc (if (stringp m) (fx/ (len m) 8192) 1))))))
+
+;; Send one small integer n times without waiting.
+(def- flood-small ((peer pid) (n i64)) -> bool !actors
+  (or (fx<= n 0) (progn (send peer n) (flood-small peer (fx- n 1)))))
+
+;; Send one 8 KiB string n times without waiting.
+(def- flood-big ((peer pid) (body str) (n i64)) -> bool !actors
+  (or (fx<= n 0) (progn (send peer body) (flood-big peer body (fx- n 1)))))
+
+;; One-way throughput, counted only once the sink has taken everything. Timing the sender alone would
+;; reward a runtime that merely queues quickly and delivers slowly.
+(def- bench-oneway ((ops i64) (big bool)) -> (vec i64) (!io !fs !actors !try !exec)
+  (let ((body (fill "0123456789abcdef" 8192)) (peer (spawn sink-actor (list (self) ops 0))))
+    (with-actors (list peer)
+      (lambda ()
+        (let* ((t0 (sys-time-ns))
+               (_s (if big (flood-big peer body ops) (flood-small peer ops)))
+               (m (next-msg "sink drained")) (ns (fx- (sys-time-ns) t0)))
+          (check "sink count" (equal m (list 'drained ops)))
+          (vec ns (nth 1 m)))))))
+
+;;; Timers and preemption --------------------------------------------------------------------------------
+
+;; Empty receives that should return at once.
+(def- poll-loop ((n i64) (acc i64)) -> i64 !actors
+  (if (fx<= n 0) acc
+    (progn (check "empty poll" (null (recv-timeout 0))) (poll-loop (fx- n 1) (fx+ acc 1)))))
+
+;; The cost of asking whether mail has arrived, with no waiting involved.
+(def- bench-timer-poll ((ops i64)) -> (vec i64) (!io !fs !actors !try !exec)
+  (let* ((t0 (sys-time-ns)) (v (poll-loop ops 0)))
+    (vec (fx- (sys-time-ns) t0) v)))
+
+;; One-millisecond waits, back to back. A coarse system timer shows up here as plain overshoot, which
+;; is exactly what a reader needs to know before trusting any latency number on that machine.
+(def- timer-loop ((n i64) (acc i64)) -> i64 !actors
+  (if (fx<= n 0) acc
+    (progn (check "timer woke empty" (null (recv-timeout 1))) (timer-loop (fx- n 1) (fx+ acc 1)))))
+
+;; Shortest useful timer, waited out in full.
+(def- bench-timer-1ms ((ops i64)) -> (vec i64) (!io !fs !actors !try !exec)
+  (let* ((t0 (sys-time-ns)) (v (timer-loop ops 0)))
+    (vec (fx- (sys-time-ns) t0) v)))
+
+;; Sleep briefly and report.
+(def- sleeper ((parent pid)) !actors
+  (recv-timeout 2)
+  (send parent 'slept))
+
+;; Collect n identical reports.
+(def- await-sym ((label str) (want sym) (n i64)) -> bool !actors
+  (or (fx<= n 0)
+      (progn (check label (eq (next-msg label) want)) (await-sym label want (fx- n 1)))))
+
+;; Waves of 128 simultaneous timers. This one mixes spawning with arming and waking timers, and the name
+;; says so by carrying the wave size. A wave that fails takes its sleepers with it.
+(def- timer-waves ((me pid) (left i64)) -> bool (!io !fs !actors !try !exec)
+  (or (fx<= left 0)
+      (let* ((k (imin 128 left)) (sleepers (spawn-many sleeper me k nil)))
+        (stop-on-failure sleepers
+          (lambda ()
+            (check "sleeper count" (fx= (length sleepers) k))
+            (await-sym "sleeper report" 'slept k)))
+        (timer-waves me (fx- left k)))))
+
+;; Many timers at once.
+(def- bench-timer-many ((ops i64)) -> (vec i64) (!io !fs !actors !try !exec)
+  (let* ((me (self)) (t0 (sys-time-ns)))
+    (timer-waves me ops)
+    (vec (fx- (sys-time-ns) t0) ops)))
+
+;; Spin in long chunks, looking for a stop message only between them. A chunk far outlasts a scheduler
+;; slice, so other actors run during it only if preemption works. The report carries the accumulator, so
+;; no optimizer can call the work unused.
+(def- hog-loop ((parent pid) (acc i64)) !actors
+  (let ((v (work 300000 acc)))
+    (if (pairp (recv-timeout 0)) (send parent (list 'hog-done v)) (hog-loop parent v))))
+
+;; A busy actor that never receives during its work.
+(def- hog-actor ((parent pid)) !actors
+  (send parent 'hog-up)
+  (hog-loop parent 1))
+
+;; Collect the final accumulator of n hogs. The masks in work keep every one within 31 bits.
+(def- await-hogs ((n i64)) -> bool !actors
+  (or (fx<= n 0)
+      (let ((m (next-msg "hog stopped")))
+        (check "hog accumulator" (and (pairp m) (eq (nth 0 m) 'hog-done) (fx>= (nth 1 m) 0)
+                                      (fx<= (nth 1 m) 2147483647)))
+        (await-hogs (fx- n 1)))))
+
+;; Ping latency beside 32 busy actors. This is the number that says whether a scheduler shares its
+;; workers fairly, and it can look dreadful while every throughput line above it looks fine. A hog that
+;; survived this would slow every later measurement, so they stop here even when a ping never returns.
+(def- bench-preemption ((ops i64)) -> (vec i64) (!io !fs !actors !try !exec)
+  (let* ((me (self)) (hogs (spawn-many hog-actor me 32 nil)))
+    (with-actors hogs
+      (lambda ()
+        (check "hog count" (fx= (length hogs) 32))
+        (await-sym "hog started" 'hog-up 32)
+        (let* ((peer (spawn echo-actor (list me)))
+               (v (with-actors (list peer) (lambda () (time-roundtrips peer ops)))))
+          (tell-all hogs 'stop)
+          (await-hogs 32)
+          v)))))
+
+;;; Files ------------------------------------------------------------------------------------------------
+;;;
+;;; High-level calls and descriptor calls get separate lines. On Linux some of these run where the actor
+;;; stands, while Windows sends more of them to a dirty pool, and one blended file number would hide
+;;; precisely that difference. Everything reads from the page cache, because the fixture is written
+;;; before the suite starts. This measures the runtime and the system call path, not a disk.
+
+;; The 4 MiB fixture every descriptor measurement shares.
+(def- data-path ((ctx Ctx)) -> str (cat (Ctx-dir ctx) "/data.bin"))
+
+;; The 4 KiB fixture for whole-file reads.
+(def- small-path ((ctx Ctx)) -> str (cat (Ctx-dir ctx) "/small.bin"))
+
+;; The file whole-file writes truncate again and again.
+(def- write-path ((ctx Ctx)) -> str (cat (Ctx-dir ctx) "/write.bin"))
+
+;; The file descriptor writes truncate again and again.
+(def- scratch-path ((ctx Ctx)) -> str (cat (Ctx-dir ctx) "/scratch.bin"))
+
+;; The directory holding 256 entries.
+(def- many-dir ((ctx Ctx)) -> str (cat (Ctx-dir ctx) "/many"))
+
+;; Open and close an existing file, which is the smallest honest unit: opening alone would leak
+;; descriptors until the table ran out. A descriptor that will not close leaks just as surely, so it ends the
+;; run instead of only this measurement.
+(def- open-loop ((p str) (n i64) (acc i64)) -> i64 !fs
+  (if (fx<= n 0) acc
+    (let ((fd (fd-open p 0 0)))
+      (check "open" (fx>= fd 0))
+      (if (fx= (fd-close fd) 0) t (error (cat "win64_runtime_bench close " (leak-mark))))
+      (open-loop p (fx- n 1) (fx+ acc 1)))))
+
+;; Descriptor lifecycle.
+(def- bench-open ((ctx Ctx) (ops i64)) -> (vec i64) (!io !fs !actors !try !exec)
+  (let* ((p (data-path ctx)) (t0 (sys-time-ns)) (v (open-loop p ops 0)))
+    (vec (fx- (sys-time-ns) t0) v)))
+
+;; Read a whole 4 KiB file each time.
+(def- read-file-loop ((p str) (n i64) (acc i64)) -> i64 !fs
+  (if (fx<= n 0) acc
+    (let ((s (read-file p)))
+      (check "read-file length" (fx= (len s) 4096))
+      (read-file-loop p (fx- n 1) (fx+ acc (byte s 0))))))
+
+;; Whole-file reads.
+(def- bench-read-file ((ctx Ctx) (ops i64)) -> (vec i64) (!io !fs !actors !try !exec)
+  (let* ((p (small-path ctx)) (t0 (sys-time-ns)) (v (read-file-loop p ops 0)))
+    (vec (fx- (sys-time-ns) t0) v)))
+
+;; Rewrite a whole 4 KiB file each time, with no flush to disk.
+(def- write-file-loop ((p str) (body str) (n i64) (acc i64)) -> i64 !fs
+  (if (fx<= n 0) acc
+    (progn (write-file p body) (write-file-loop p body (fx- n 1) (fx+ acc 1)))))
+
+;; Whole-file writes.
+(def- bench-write-file ((ctx Ctx) (ops i64)) -> (vec i64) (!io !fs !actors !try !exec)
+  (let* ((p (write-path ctx)) (body (fill "0123456789abcdef" 4096)) (t0 (sys-time-ns))
+         (v (write-file-loop p body ops 0)))
+    (vec (fx- (sys-time-ns) t0) v)))
+
+;; A fresh read descriptor on the fixture.
+(def- open-data ((ctx Ctx)) -> i64 !fs
+  (let ((fd (fd-open (data-path ctx) 0 0)))
+    (check "open fixture" (fx>= fd 0))
+    fd))
+
+;; The number that opens the 16-byte cell of s at off, or a negative one when it is not four digits. s is a
+;; string or bytes, because the two descriptor reads return different ones.
+(def- cell-id (s (off i64) (i i64) (acc i64)) -> i64
+  (if (fx>= i 4) acc
+    (let ((d (fx- (at s (fx+ off i)) 48)))
+      (if (and (fx>= d 0) (fx<= d 9)) (cell-id s off (fx+ i 1) (fx+ (fx* acc 10) d)) -1))))
+
+;; Pass a block of the fixture through to its number, once its length and both ends prove it is the block
+;; asked for. A read that ignored its offset would return some other one.
+(def- check-block ((label str) s (block i64)) -> i64
+  (check label (and (fx= (len s) 4096) (fx= (cell-id s 0 0 0) block) (fx= (cell-id s 4080 0 0) block)))
+  block)
+
+;; Blocks i to n of an open fixture, in order. Each must be the block at that file position.
+(def- fd-read-loop ((fd i64) (i i64) (n i64) (acc i64)) -> i64 (!io !fs)
+  (if (fx>= i n) acc
+    (progn
+      (check-block "fd read block" (sys-fd-read-bytes fd 4096) i)
+      (fd-read-loop fd (fx+ i 1) n (fx+ acc 1)))))
+
+;; Sequential 4 KiB descriptor reads, reopening at the end of the 4 MiB fixture. The reopen lands once
+;; every thousand reads, so it cannot move the number.
+(def- fd-read-files ((ctx Ctx) (n i64) (acc i64)) -> i64 (!io !fs !actors !try !exec)
+  (if (fx<= n 0) acc
+    (let ((k (imin 1024 n)))
+      (fd-read-files ctx (fx- n k)
+                     (fx+ acc (with-fd (open-data ctx) (lambda ((fd i64)) (fd-read-loop fd 0 k 0))))))))
+
+;; Descriptor reads.
+(def- bench-fd-read ((ctx Ctx) (ops i64)) -> (vec i64) (!io !fs !actors !try !exec)
+  (let* ((t0 (sys-time-ns)) (v (fd-read-files ctx ops 0)))
+    (vec (fx- (sys-time-ns) t0) v)))
+
+;; A fresh truncated write descriptor.
+(def- open-scratch ((ctx Ctx)) -> i64 !fs
+  (let ((fd (fd-open (scratch-path ctx) 21 420)))
+    (check "open scratch" (fx>= fd 0))
+    fd))
+
+;; Write body n times to an open file.
+(def- fd-write-loop ((fd i64) (body str) (n i64) (acc i64)) -> i64 (!io !fs)
+  (if (fx<= n 0) acc
+    (progn
+      (check "fd write length" (fx= (sys-fd-write-bytes fd body 0 4096) 4096))
+      (fd-write-loop fd body (fx- n 1) (fx+ acc 1)))))
+
+;; Sequential 4 KiB descriptor writes, truncating every 4 MiB so the file stays small.
+(def- fd-write-files ((ctx Ctx) (body str) (n i64) (acc i64)) -> i64 (!io !fs !actors !try !exec)
+  (if (fx<= n 0) acc
+    (let ((k (imin 1024 n)))
+      (fd-write-files ctx body (fx- n k)
+                      (fx+ acc (with-fd (open-scratch ctx) (lambda ((fd i64)) (fd-write-loop fd body k 0))))))))
+
+;; Descriptor writes.
+(def- bench-fd-write ((ctx Ctx) (ops i64)) -> (vec i64) (!io !fs !actors !try !exec)
+  (let* ((body (fill "0123456789abcdef" 4096)) (t0 (sys-time-ns)) (v (fd-write-files ctx body ops 0)))
+    (vec (fx- (sys-time-ns) t0) v)))
+
+;; Positional 4 KiB reads at scattered offsets, the same sequence on every machine.
+(def- pread-loop ((fd i64) (i i64) (n i64) (acc i64)) -> i64 !fs
+  (if (fx>= i n) acc
+    (let ((block (fxmod (fx* i 2654435761) 1024)))
+      (pread-loop fd (fx+ i 1) n
+                  (fx+ acc (check-block "fd-pread block" (caps/caps-pread fd 4096 (fx* block 4096)) block))))))
+
+;; Positional reads, where the runtime has them at all.
+(def- bench-pread ((ctx Ctx) (ops i64)) -> (vec i64) (!io !fs !actors !try !exec)
+  (with-fd (open-data ctx)
+    (lambda ((fd i64)) (let* ((t0 (sys-time-ns)) (v (pread-loop fd 0 ops 0)))
+                         (vec (fx- (sys-time-ns) t0) v)))))
+
+;; Stat the same file again and again.
+(def- stat-loop ((p str) (n i64) (acc i64)) -> i64 !fs
+  (if (fx<= n 0) acc
+    (let ((s (sys-stat p)))
+      (check "stat" (and (pairp s) (fx= (car s) 4194304)))
+      (stat-loop p (fx- n 1) (fx+ acc 1)))))
+
+;; Metadata.
+(def- bench-stat ((ctx Ctx) (ops i64)) -> (vec i64) (!io !fs !actors !try !exec)
+  (let* ((p (data-path ctx)) (t0 (sys-time-ns)) (v (stat-loop p ops 0)))
+    (vec (fx- (sys-time-ns) t0) v)))
+
+;; List a directory of 256 entries, counting what came back.
+(def- readdir-loop ((p str) (n i64) (acc i64)) -> i64 !fs
+  (if (fx<= n 0) acc
+    (let ((names (sys-readdir p)))
+      (check "directory entries" (fx= (length names) 256))
+      (readdir-loop p (fx- n 1) (fx+ acc 1)))))
+
+;; Directory listing.
+(def- bench-readdir ((ctx Ctx) (ops i64)) -> (vec i64) (!io !fs !actors !try !exec)
+  (let* ((p (many-dir ctx)) (t0 (sys-time-ns)) (v (readdir-loop p ops 0)))
+    (vec (fx- (sys-time-ns) t0) v)))
+
+;;; Loopback TCP -----------------------------------------------------------------------------------------
+
+;; Read exactly n bytes from a socket, because a stream owes nobody a whole message at once.
+(def- tcp-read-exact ((fd i64) (n i64) (acc (list str))) -> str !io
+  (if (fx<= n 0) (bytes-concat (reverse acc))
+    (let ((s (acr_net/acr-tcp-read fd n 5000)))
+      (check "tcp read" (and (stringp s) (fx> (len s) 0)))
+      (tcp-read-exact fd (fx- n (len s)) (cons s acc)))))
+
+;; Close one socket. nil means the runtime refused, and every caller has to report that.
+(def- tcp-close ((fd i64)) -> bool !io
+  (acr_net/acr-tcp-close fd))
+
+;; Echo a stream until the client goes away.
+(def- tcp-echo ((fd i64)) -> bool !io
+  (let ((s (acr_net/acr-tcp-read fd 16384 10000)))
+    (or (null s) (fx= (len s) 0)
+      (progn
+        (check "tcp echo write" (equal (acr_net/acr-tcp-write fd s 5000) (len s)))
+        (tcp-echo fd)))))
+
+;; Accept one connection, echo it until it ends, and report. Nobody else would hear of a failure here.
+(def- tcp-server ((parent pid) (lfd i64)) (!io !fs !actors !try !exec)
+  (report-to parent 'served
+    (lambda ()
+      (let ((fd (acr_net/acr-tcp-accept lfd 5000)))
+        (check "tcp accept" (and (numberp fd) (fx>= fd 0)))
+        (guarded (lambda () (tcp-echo fd)) (lambda () (tcp-close fd)))))))
+
+;; A listening socket on a free loopback port.
+(def- tcp-listen () -> (pair i64 i64) !io
+  (let ((lp (acr_net/acr-tcp-listen 0)))
+    (check "tcp listen" (and (pairp lp) (fx> (cdr lp) 0)))
+    lp))
+
+;; Use a listening socket and its port in f, and close it on every path.
+(def- with-listener ((f (fn (i64 i64) (vec i64) (!io !fs !actors !try !exec)))) -> (vec i64)
+  (!io !fs !actors !try !exec)
+  (let ((lp (tcp-listen)))
+    (guarded (lambda () (f (car lp) (cdr lp))) (lambda () (tcp-close (car lp))))))
+
+;; Round trips of one fixed body over an established connection.
+(def- tcp-roundtrip-loop ((fd i64) (body str) (n i64) (acc i64)) -> i64 !io
+  (if (fx<= n 0) acc
+    (progn
+      (check "tcp write" (equal (acr_net/acr-tcp-write fd body 5000) (len body)))
+      (check "tcp echo length" (fx= (len (tcp-read-exact fd (len body) nil)) (len body)))
+      (tcp-roundtrip-loop fd body (fx- n 1) (fx+ acc 1)))))
+
+;; Loopback latency once the connection exists, so the reactor shows up on its own.
+(def- bench-tcp-roundtrip ((ops i64) (size i64)) -> (vec i64) (!io !fs !actors !try !exec)
+  (let ((body (fill "0123456789abcdef" size)))
+    (with-listener
+      (lambda ((lfd i64) (port i64))
+        (with-actors (list (spawn tcp-server (list (self) lfd)))
+          (lambda ()
+            (let ((fd (acr_net/acr-tcp-connect "127.0.0.1" port 10000)))
+              (check "tcp connect" (and (numberp fd) (fx>= fd 0)))
+              (let ((v (guarded (lambda () (let* ((t0 (sys-time-ns)) (v (tcp-roundtrip-loop fd body ops 0)))
+                                             (vec (fx- (sys-time-ns) t0) v)))
+                                (lambda () (tcp-close fd)))))
+                ;; Closing the client ended the echo, so the server's own close belongs to this measurement.
+                (await-report "tcp server" 'served)
+                v))))))))
+
+;; Accept n connections and hold them, then close them all and report. Holding them keeps the server
+;; from resetting a connection whose client has not finished connecting, which would turn a timing
+;; into an error, and the report still counts setup from both ends.
+(def- tcp-acceptor ((parent pid) (lfd i64) (n i64)) (!io !fs !actors !try !exec)
+  (report-to parent 'accepted-all (lambda () (tcp-accept-wave lfd n nil))))
+
+;; Accept n more connections beside the held ones, then close them all, also when one never comes.
+(def- tcp-accept-wave ((lfd i64) (n i64) (held (list i64))) -> bool !io
+  (if (fx<= n 0) (check (cat "tcp close after accept " (leak-mark)) (tcp-close-all held t))
+    (let ((fd (acr_net/acr-tcp-accept lfd 5000)))
+      (if (and (numberp fd) (fx>= fd 0)) (tcp-accept-wave lfd (fx- n 1) (cons fd held))
+        (error (cat "win64_runtime_bench tcp accept" (if (tcp-close-all held t) "" (cat " and " (leak-mark)))))))))
+
+;; Open n connections and keep them, so a wave cannot outrun the listen backlog.
+(def- tcp-connect-wave ((port i64) (n i64) (acc (list i64))) -> (list i64) !io
+  (if (fx<= n 0) acc
+    (let ((fd (acr_net/acr-tcp-connect "127.0.0.1" port 5000)))
+      (if (and (numberp fd) (fx>= fd 0)) (tcp-connect-wave port (fx- n 1) (cons fd acc))
+        (error (cat "win64_runtime_bench tcp connect" (if (tcp-close-all acc t) "" (cat " and " (leak-mark)))))))))
+
+;; Close every socket in a wave, also after one refuses. ok turns nil once any did.
+(def- tcp-close-all ((fds (list i64)) (ok bool)) -> bool !io
+  (if (null fds) ok
+    (let ((closed (tcp-close (car fds)))) (tcp-close-all (cdr fds) (and ok closed)))))
+
+;; Connection setup in waves of 32.
+(def- tcp-connect-waves ((port i64) (left i64)) -> bool !io
+  (or (fx<= left 0)
+      (let ((k (imin 32 left)))
+        (check (cat "tcp close after connect " (leak-mark)) (tcp-close-all (tcp-connect-wave port k nil) t))
+        (tcp-connect-waves port (fx- left k)))))
+
+;; Connect, accept and close. Name resolution sits outside this, since the address is a literal. The
+;; operation cap stays modest, because a run that exhausts ephemeral ports measures the port pool.
+(def- bench-tcp-connect ((ops i64)) -> (vec i64) (!io !fs !actors !try !exec)
+  (with-listener
+    (lambda ((lfd i64) (port i64))
+      (with-actors (list (spawn tcp-acceptor (list (self) lfd ops)))
+        (lambda ()
+          (let* ((t0 (sys-time-ns)) (_c (tcp-connect-waves port ops))
+                 (_r (await-report "tcp acceptor" 'accepted-all)))
+            (vec (fx- (sys-time-ns) t0) ops)))))))
+
+;;; Printing and processes -------------------------------------------------------------------------------
+
+;; One short line at a time, which is the shape that makes line-atomic output expensive.
+(def- print-loop ((n i64) (acc i64)) -> i64 !io
+  (if (fx<= n 0) acc (progn (print ".") (print-loop (fx- n 1) (fx+ acc 1)))))
+
+;; Printing to whatever the caller attached. The workflow attaches a pipe with a native consumer on the
+;; far end, because a redirected file would measure something else entirely.
+(def- bench-print ((ops i64)) -> (vec i64) (!io !fs !actors !try !exec)
+  (let* ((t0 (sys-time-ns)) (v (print-loop ops 0)))
+    (vec (fx- (sys-time-ns) t0) v)))
+
+;; Start this same program with -- noop and wait for it, n times.
+(def- exec-loop ((path str) (n i64) (acc i64)) -> i64 (!fs !exec !try)
+  (if (fx<= n 0) acc
+    (progn (check "child ran" (equal (caps/caps-exec (list path "--" "noop")) "")) (exec-loop path (fx- n 1) (fx+ acc 1)))))
+
+;; Process start plus exit, including this runtime's own startup in the child.
+(def- bench-process ((ctx Ctx) (ops i64)) -> (vec i64) (!io !fs !actors !try !exec)
+  (let* ((t0 (sys-time-ns)) (v (exec-loop (Ctx-self-path ctx) ops 0)))
+    (vec (fx- (sys-time-ns) t0) v)))
+
+;;; Fixtures, probes and the suite -----------------------------------------------------------------------
+
+;; Make way for one file of this run. An earlier run may have left a file there, and it goes, because its name
+;; could also be a hard link. Anything else stops the run: writing through a link would change a file outside.
+(def- clear-file ((p str)) -> bool !fs
+  (let ((st (sys-lstat p)))
+    (or (null st)
+        (progn (check (cat "refuses to write over a link or another special file: " p)
+                      (fx= (fxand (nth 2 st) 61440) 32768))
+               (sys-unlink p)
+               (check (cat "cannot remove an old file: " p) (null (sys-lstat p)))))))
+
+;; The 256 small files a directory listing walks.
+(def- make-many ((dir str) (i i64)) -> bool !fs
+  (or (fx>= i 256)
+      (let ((p (cat dir "/entry-" (str i) ".txt")))
+        (clear-file p)
+        (write-file p "x")
+        (make-many dir (fx+ i 1)))))
+
+;; Blocks 0 to n-1 of the shared fixture, last one first. Each repeats a 16-byte cell that opens with the
+;; block's own number in four digits, so every block differs and any end of it says which one it is.
+(def- fixture-blocks ((n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc
+    (let* ((i (fx- n 1)) (digits (str (fx+ 10000 i))))
+      (fixture-blocks i (cons (fill (cat (sub digits 1 5) "-block-data-") 4096) acc)))))
+
+;; Write every fixture before any clock starts, once nothing in the work directory can lead a write outside.
+;; The work directory itself may be a link, since the caller named it.
+(def- make-fixtures ((ctx Ctx)) -> bool !fs
+  (sys-mkdir (Ctx-dir ctx))
+  (clear-file (data-path ctx))
+  (clear-file (small-path ctx))
+  (clear-file (write-path ctx))
+  (clear-file (scratch-path ctx))
+  (let ((st (sys-lstat (many-dir ctx))))
+    (check (cat "refuses to fill a link or a file: " (many-dir ctx))
+           (or (null st) (fx= (fxand (nth 2 st) 61440) 16384))))
+  (sys-mkdir (many-dir ctx))
+  (write-file (data-path ctx) (bytes-concat (fixture-blocks 1024 nil)))
+  (write-file (small-path ctx) (fill "0123456789abcdef" 4096))
+  (make-many (many-dir ctx) 0))
+
+;; What starting a child gives here: "" when it works, "absent" without such a call, else what went wrong. A
+;; call that raises ends the run here, with status 1: a machine that cannot start one child is not fit to measure.
+(def- process-state ((ctx Ctx)) -> str (!fs !exec !try)
+  (if (equal (Ctx-self-path ctx) "") "absent" (caps/caps-exec (list (Ctx-self-path ctx) "--" "noop"))))
+
+;; Every measurement in one place, in an order a reader can follow: the machine, the heap, actors,
+;; timers, files, the network, and finally the two that involve other processes.
+(def- suite ((ctx Ctx)) -> bool (!io !fs !actors !try !exec)
+  (make-fixtures ctx)
+  (let* ((actors (Ctx-actors ctx)) (process (process-state ctx)))
+    (print (cat "WIN64_BENCH_BEGIN schema=1 runtime=" (Ctx-runtime ctx)
+                " workers=" (str (Ctx-workers ctx)) " driver=" (if actors "actor" "main")
+                " reps=7 target_ms=60"))
+    (measure ctx "cpu_integer" 200000 200000000 bench-cpu)
+    (measure ctx "clock_read" 10000 10000000 bench-clock)
+    (measure ctx "alloc_transient" 10000 5000000 bench-alloc)
+    (measure ctx "alloc_retained_gc" 5000 300000 bench-retained)
+    (measure-if ctx actors "no_actor_driver" "actor_spawn_exit" 256 100000 bench-spawn)
+    (measure-if ctx actors "no_actor_driver" "msg_roundtrip_small" 1000 500000 bench-roundtrip-small)
+    (measure-if ctx actors "no_actor_driver" "msg_roundtrip_8k" 200 50000 bench-roundtrip-8k)
+    (measure-if ctx actors "no_actor_driver" "msg_oneway_small" 5000 300000
+                (lambda ((ops i64)) (bench-oneway ops nil)))
+    (measure-if ctx actors "no_actor_driver" "msg_oneway_8k" 200 6000
+                (lambda ((ops i64)) (bench-oneway ops t)))
+    (measure ctx "timer_poll_0ms" 1000 1000000 bench-timer-poll)
+    (measure ctx "timer_1ms" 8 200 bench-timer-1ms)
+    (measure-if ctx actors "no_actor_driver" "timer_many_128" 128 8192 bench-timer-many)
+    (measure-if ctx actors "no_actor_driver" "preempt_ping_32_hogs" 50 20000 bench-preemption)
+    (measure ctx "file_open_close" 200 100000 (lambda ((ops i64)) (bench-open ctx ops)))
+    (measure ctx "file_read_4k" 100 50000 (lambda ((ops i64)) (bench-read-file ctx ops)))
+    (measure ctx "file_write_4k" 50 20000 (lambda ((ops i64)) (bench-write-file ctx ops)))
+    (measure ctx "fd_read_4k" 200 100000 (lambda ((ops i64)) (bench-fd-read ctx ops)))
+    (measure ctx "fd_write_4k" 100 50000 (lambda ((ops i64)) (bench-fd-write ctx ops)))
+    (measure-if ctx (caps/caps-pread-p) "fd_pread_unavailable" "fd_pread_4k" 200 100000
+                (lambda ((ops i64)) (bench-pread ctx ops)))
+    (measure ctx "file_stat" 200 100000 (lambda ((ops i64)) (bench-stat ctx ops)))
+    (measure ctx "dir_list_256" 20 10000 (lambda ((ops i64)) (bench-readdir ctx ops)))
+    (measure-if ctx actors "no_actor_driver" "tcp_connect_close" 20 800 bench-tcp-connect)
+    (measure-if ctx actors "no_actor_driver" "tcp_roundtrip_small" 100 50000
+                (lambda ((ops i64)) (bench-tcp-roundtrip ops 32)))
+    (measure-if ctx actors "no_actor_driver" "tcp_roundtrip_8k" 50 20000
+                (lambda ((ops i64)) (bench-tcp-roundtrip ops 8192)))
+    (measure ctx "print_pipe_line" 200 30000 bench-print)
+    ;; A child that starts and then fails still gets measured, so its failure shows up as an error.
+    (measure-if ctx (not (equal process "absent")) "process_unavailable" "process_start" 2 500
+                (lambda ((ops i64)) (bench-process ctx ops)))
+    (print (cat "WIN64_BENCH_END runtime=" (Ctx-runtime ctx) " workers=" (str (Ctx-workers ctx))))
+    t))
+
+;; The worker count in text when it fits this runtime, else -1. The driver label decides which counts exist:
+;; stock runs without workers, and the actor runtime accepts 1 to 256. One spelling per count keeps two runs
+;; of the same configuration comparable.
+(def- worker-count ((runtime str) (text str)) -> i64
+  (let ((n (if (and (fx> (len text) 0) (fx<= (len text) 3) (s/digits-p text)) (int text) -1)))
+    (if (and (equal (str n) text) (if (equal runtime "acr") (and (fx>= n 1) (fx<= n 256)) (fx= n 0))) n -1)))
+
+;; True for the arguments that name one run: a directory, a runtime, its worker count, and maybe a path.
+(def- run-args-p ((args (list str))) -> bool
+  (and (or (fx= (length args) 3) (fx= (length args) 4)) (fx> (len (nth 0 args)) 0)
+       (if (member (nth 1 args) (list "acr" "stock")) (fx>= (worker-count (nth 1 args) (nth 2 args)) 0) nil)))
+
+;; Run the suite as an ordinary actor and tell main when it is over, or why it stopped.
+(def- driver ((parent pid) (ctx Ctx)) (!io !fs !actors !try !exec)
+  (report-to parent 'done (lambda () (suite ctx))))
+
+;; Entry point. -- noop is the child that process start measures, so it must do nothing at all. The label
+;; decides who measures, never what happens to work on this system, so both systems always agree on it.
+(def xa-cli-main () -> i64 (!io !fs !actors !try !exec)
+  (let ((args (cli-args)))
+    (cond
+      ((equal args (list "noop")) 0)
+      ((not (run-args-p args))
+       (progn (print-err (cat "usage: win64_runtime_bench -- <work-directory> acr|stock <workers> [executable]\n"
+                              "workers is 1 to 256 for acr and 0 for stock")) 2))
+      (t
+       (let* ((actors (equal (nth 1 args) "acr"))
+              (ctx (make-ctx (nth 0 args) (nth 1 args) (worker-count (nth 1 args) (nth 2 args))
+                             (if (fx>= (length args) 4) (nth 3 args) "") actors)))
+         (if (not actors)
+           (progn (suite ctx) 0)
+           (let* ((me (self)) (_w (spawn-watched (lambda () (driver me ctx)))) (r (recv-timeout 900000)))
+             (if (and (pairp r) (eq (cdr r) 'done)) 0
+               (progn (print-err (cat "win64_runtime_bench driver did not finish: " (format-sexp r))) 1)))))))))

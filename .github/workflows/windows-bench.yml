@@ -1,0 +1,228 @@
+# Measure the same Alien runtime benchmark on hosted Linux and hosted Windows, then rank the gaps.
+#
+# cross-build  bootstraps the toolchain on Linux and builds bench/win64/win64_runtime_bench.aln at -O2
+#              four ways: Linux actors, Linux stock, Windows actors and Windows stock. The comparator
+#              gets built here too, so the last job needs no toolchain of its own.
+# linux        runs actors with one worker, actors with four, and stock (which measures from native main,
+#              as it has to on Windows).
+# windows      links with the Windows SDK, then runs the same three configurations.
+# compare      prints Windows time over Linux time for every matched measurement, largest gap first.
+#
+# Nothing here can fail because of a number. The checks only ask whether each run exited cleanly and
+# printed every measurement exactly once, since a crashed program and a slow one deserve different
+# responses. Hosted machines also are not twins, so the benchmark starts with plain integer work and the
+# comparison says to read that line first. Treat one run as a pointer toward the runtime paths worth
+# reading, not as a verdict.
+#
+# Both runners send standard output through a native pipe consumer (grep, findstr) that keeps the result
+# lines and drops the single dots from the printing measurement. A redirected file would measure the
+# file system instead of a pipe, and a shell pipeline in PowerShell would mostly measure PowerShell.
+name: Windows runtime benchmark
+
+on:
+  push:
+    branches: ['win-bench-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cross-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Bootstrap the compiler and CLI
+        run: |
+          set -euo pipefail
+          make assemble
+          cc -O3 -std=c11 -Wall -Wextra -o build/stage0_vm tools/bootstrap/stage0_vm.c -lm
+          build/stage0_vm --bootstrap build/xa_compiler_all.aln build/alien-compiler
+          make NO_CACHE=1 COMPILER=build/alien-compiler build/alien
+      - name: Build the benchmark four ways, plus the comparator
+        run: |
+          set -euo pipefail
+          mkdir -p stage
+          # Full literal paths: check-test-hygiene.aln fails when one of them does not exist.
+          # caps_full holds fd-pread and sys-exec. The Windows actor compiler rejects both names, so
+          # that build resolves the same module from caps_win_acr and reports the calls as absent.
+          build/alien --acr -O2 --lib-dir lib --lib-dir bench/win64/caps_full \
+            --file bench/win64/win64_runtime_bench.aln --bin stage/linux-acr
+          build/alien -O2 --lib-dir lib --lib-dir bench/win64/caps_full \
+            --file bench/win64/win64_runtime_bench.aln --bin stage/linux-stock
+          build/alien --acr --target x86-64-pc-windows-msvc -O2 --lib-dir lib \
+            --lib-dir bench/win64/caps_win_acr \
+            --file bench/win64/win64_runtime_bench.aln --out-obj stage/win-acr.obj
+          build/alien --target win64 -O2 --lib-dir lib --lib-dir bench/win64/caps_full \
+            --file bench/win64/win64_runtime_bench.aln --out-obj stage/win-stock.obj
+          build/alien -O2 --lib-dir lib \
+            --file bench/win64/compare_win64_bench.aln --bin stage/compare-win64-bench
+          stage/compare-win64-bench -- --self-check
+          ls -l stage
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: win64-bench-build
+          path: stage
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  linux:
+    needs: cross-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: win64-bench-build
+          path: stage
+      - name: Run the benchmark on Linux
+        run: |
+          set -euo pipefail
+          chmod +x stage/linux-acr stage/linux-stock stage/compare-win64-bench
+          mkdir -p work/acr1 work/acr4 work/stock
+          {
+            echo "commit ${{ github.sha }}"
+            uname -a
+            echo "processors $(nproc)"
+            grep -m1 'model name' /proc/cpuinfo || true
+          } > linux.txt
+          ALIEN_ACR_WORKERS=1 stage/linux-acr -- "$PWD/work/acr1" acr 1 "$PWD/stage/linux-acr" \
+            | grep '^WIN64_BENCH' >> linux.txt
+          ALIEN_ACR_WORKERS=4 stage/linux-acr -- "$PWD/work/acr4" acr 4 "$PWD/stage/linux-acr" \
+            | grep '^WIN64_BENCH' >> linux.txt
+          stage/linux-stock -- "$PWD/work/stock" stock 0 "$PWD/stage/linux-stock" \
+            | grep '^WIN64_BENCH' >> linux.txt
+          cat linux.txt
+          # Three finished runs of 26 measurements each. The numbers themselves get no say here.
+          test "$(grep -c '^WIN64_BENCH_END ' linux.txt)" = 3
+          test "$(grep -c '^WIN64_BENCH ' linux.txt)" = 78
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: win64-bench-linux
+          path: linux.txt
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  windows:
+    needs: cross-build
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: win64-bench-build
+          path: stage
+      - name: Link with the x64 Windows SDK
+        shell: cmd
+        run: |
+          "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath > vsroot.txt || exit /b 1
+          set "VSROOT="
+          set /p VSROOT=<vsroot.txt
+          if not defined VSROOT exit /b 1
+          call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          rem The same recipe windows-acr.yml uses without a CRT. Only actors use address waits, and only
+          rem they claim shadow-stack compatibility or need the larger stack reserve.
+          set "SYSLIBS=kernel32.lib ws2_32.lib bcrypt.lib"
+          link.exe /nologo /subsystem:console /entry:main /nodefaultlib /cetcompat /stack:8388608 /out:stage\win-acr.exe stage\win-acr.obj %SYSLIBS% synchronization.lib || exit /b 1
+          dumpbin /nologo /headers stage\win-acr.exe | findstr /r /c:"^ *800000 size of stack reserve" || (echo stack reserve of win-acr.exe is not 8 MiB& exit /b 1)
+          link.exe /nologo /subsystem:console /entry:main /nodefaultlib /out:stage\win-stock.exe stage\win-stock.obj %SYSLIBS% || exit /b 1
+          >>"%GITHUB_ENV%" echo WIN64_BENCH_LINKER=link.exe, MSVC %VCToolsVersion%, no CRT, SDK %WindowsSDKVersion%
+      - name: Record the machine
+        shell: pwsh
+        run: |
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+          @(
+            "commit ${{ github.sha }}"
+            [System.Environment]::OSVersion.VersionString
+            "processors $([System.Environment]::ProcessorCount)"
+            "cpu $($cpu.Name)"
+            "linker $env:WIN64_BENCH_LINKER"
+          ) | Set-Content -LiteralPath windows.txt
+      - name: Run the benchmark on Windows
+        shell: cmd
+        run: |
+          mkdir work\acr1 work\acr4 work\stock || exit /b 1
+          rem The status of a pipe is the status of findstr alone. A benchmark that fails, or crashes after
+          rem its last line, therefore leaves a marker, and the next step looks for it. The empty echo
+          rem ends any line the crash cut short, so the marker always starts one.
+          set "ALIEN_ACR_WORKERS=1"
+          (stage\win-acr.exe -- "%CD%\work\acr1" acr 1 "%CD%\stage\win-acr.exe" || (echo.& echo WIN64_BENCH_EXIT_FAIL)) | findstr /b WIN64_BENCH >> windows.txt || exit /b 1
+          set "ALIEN_ACR_WORKERS=4"
+          (stage\win-acr.exe -- "%CD%\work\acr4" acr 4 "%CD%\stage\win-acr.exe" || (echo.& echo WIN64_BENCH_EXIT_FAIL)) | findstr /b WIN64_BENCH >> windows.txt || exit /b 1
+          set "ALIEN_ACR_WORKERS="
+          (stage\win-stock.exe -- "%CD%\work\stock" stock 0 "%CD%\stage\win-stock.exe" || (echo.& echo WIN64_BENCH_EXIT_FAIL)) | findstr /b WIN64_BENCH >> windows.txt || exit /b 1
+          type windows.txt
+      - name: Check that every run finished
+        shell: pwsh
+        run: |
+          $lines = @(Get-Content -LiteralPath windows.txt)
+          if (@($lines | Where-Object { $_ -like 'WIN64_BENCH_EXIT_FAIL*' }).Count -ne 0) {
+            throw "A benchmark run ended with a nonzero exit status"
+          }
+          $ended = @($lines | Where-Object { $_ -like 'WIN64_BENCH_END *' }).Count
+          $measured = @($lines | Where-Object { $_ -like 'WIN64_BENCH *' }).Count
+          if ($ended -ne 3 -or $measured -ne 78) {
+            throw "Expected 3 finished runs and 78 measurements, got $ended and $measured"
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: win64-bench-windows
+          path: windows.txt
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  compare:
+    needs: [cross-build, linux, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: win64-bench-build
+          path: stage
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: win64-bench-linux
+          path: results
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: win64-bench-windows
+          path: results
+      - name: Rank Windows over Linux
+        run: |
+          set -euo pipefail
+          chmod +x stage/compare-win64-bench
+          head -n 4 results/linux.txt
+          head -n 5 results/windows.txt
+          # A fault in the inputs still leaves a report worth reading, so publish it before failing.
+          status=0
+          stage/compare-win64-bench -- results/linux.txt results/windows.txt | tee comparison.txt || status=$?
+          {
+            echo '### Windows over Linux, largest gap first'
+            echo
+            echo '```text'
+            cat comparison.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: win64-bench-comparison
+          path: |
+            comparison.txt
+            results/linux.txt
+            results/windows.txt
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7

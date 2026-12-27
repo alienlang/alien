@@ -267,16 +267,19 @@
                  (flat (put r "a64_flat" (jnode (flatten-loop wls (map-keys wls) (map))))))
             (group (cdr recs) (put m k (cons flat (get m k))) (if (has m k) keys (cons k keys))))))))
 
-  ;; Tail-recursive helper filtering aarch64_* rows preserving original ledger order.
-  (def- (preserved-loop v) ((recs (list (map str v))) (acc (list (map str v)))) -> (list (map str v))
+  ;; Tail-recursive helper filtering aarch64_* and named-suite rows preserving original ledger order.
+  (def- (preserved-loop v) ((recs (list (map str v))) (suites (list str)) (acc (list (map str v))))
+    -> (list (map str v))
     (if (null recs)
       (reverse acc)
       (let ((r (car recs)))
-        (preserved-loop (cdr recs) (if (suite-p r) (cons r acc) acc)))))
+        (preserved-loop (cdr recs) suites
+                        (if (or (suite-p r) (member (j/jget-str r "suite" "") suites)) (cons r acc) acc)))))
 
-  ;; aarch64_* rows exactly as stored: --backfill cannot rebuild hardware runs from git.
-  (def (preserved v) ((recs (list (map str v)))) -> (list (map str v))
-    (preserved-loop recs nil))
+  ;; aarch64_* rows, and those of the other suites named, exactly as stored: --backfill cannot rebuild
+  ;; hand-measured runs from git.
+  (def (preserved v) ((recs (list (map str v))) (suites (list str))) -> (list (map str v))
+    (preserved-loop recs suites nil))
 
   ;; Pushes xs onto acc in reverse, so concatenating all series stays linear.
   (def- (push-all v) ((xs (list (map str v))) (acc (list (map str v)))) -> (list (map str v))

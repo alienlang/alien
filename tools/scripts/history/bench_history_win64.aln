@@ -1,0 +1,81 @@
+;;; tools/scripts/history/bench_history_win64.aln -- The win64 suite rows for bench_history.aln.
+;;; Somebody measures bench/win64 by hand, so no results file in git can rebuild a row: --backfill keeps the
+;;; recorded ones byte for byte, and this module says what a row must carry to be traceable. commit is the tree whose
+;;; compiler and libraries were measured, and source_sha256 names the benchmark sources that ran on it,
+;;; since a first row cannot name the commit that adds them. Machines differ, so nothing compares rows.
+
+(module bench_history_win64
+  (export suite-name row-problem keep-line line-of)
+  (import sjson :as j)
+
+  ;; Suite name of these rows.
+  (def suite-name () -> str "win64")
+
+  ;; Every measurement of bench/win64/win64_runtime_bench.aln, in the order it prints them. A row is one
+  ;; whole run, so it has exactly these. The history tests compare this list with the benchmark itself.
+  (def- measurements () -> (list str)
+    (list "cpu_integer" "clock_read" "alloc_transient" "alloc_retained_gc" "actor_spawn_exit"
+          "msg_roundtrip_small" "msg_roundtrip_8k" "msg_oneway_small" "msg_oneway_8k" "timer_poll_0ms"
+          "timer_1ms" "timer_many_128" "preempt_ping_32_hogs" "file_open_close" "file_read_4k"
+          "file_write_4k" "fd_read_4k" "fd_write_4k" "fd_pread_4k" "file_stat" "dir_list_256"
+          "tcp_connect_close" "tcp_roundtrip_small" "tcp_roundtrip_8k" "print_pipe_line" "process_start"))
+
+  ;; Where a decoded win64 row keeps its own ledger line. It exists only in memory.
+  (def- line-key () -> str "_win64_line")
+
+  ;; View a value through the generic value type of a decoded row.
+  (def- (as-node input output) ((value input)) -> output
+    (let ((k 1)) (vec-ref (vec 0 value) k)))
+
+  ;; True for a row of this suite.
+  (def- (win64-p v) ((rec (map str v))) -> bool
+    (equal (j/jget-str rec "suite" "") (suite-name)))
+
+  ;; Attach the ledger line that a win64 row was decoded from. Encoding the decoded numbers again could
+  ;; spell them differently (315.5610 as 315.561), and nothing in git could restore the original.
+  (def (keep-line v) ((rec (map str v)) (line str)) -> (map str v)
+    (if (win64-p rec) (put rec (line-key) (as-node line)) rec))
+
+  ;; The ledger line of a win64 row that came from a ledger, or "" for every other row.
+  (def (line-of v) ((rec (map str v))) -> str
+    (if (win64-p rec) (j/jget-str rec (line-key) "") ""))
+
+  ;; True when every byte of s from i on is a lowercase hex digit.
+  (def- hex-from-p ((s str) (i i64)) -> bool
+    (or (fx>= i (len s))
+        (and (or (and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (and (fx>= (byte s i) 97) (fx<= (byte s i) 102)))
+             (hex-from-p s (fx+ i 1)))))
+
+  ;; The first of these measurements that is absent or not a finite positive number of nanoseconds, as a
+  ;; diagnosis, or "".
+  (def- (workloads-problem v) ((wls (map str v)) (names (list str))) -> str
+    (if (null names) ""
+      (let* ((name (cat (car names) "_ns")) (x (get wls name)))
+        (cond
+          ((not (has wls name)) (cat "win64 workload is missing: " name))
+          ((not (or (numberp x) (f64p x))) (cat "win64 workload is not a number: " name))
+          ((not (let ((f (f64 x))) (and (f64= (f64- f f) 0.0) (f64> f 0.0))))
+           (cat "win64 workload is not positive: " name))
+          (t (workloads-problem wls (cdr names)))))))
+
+  ;; The first of these fields that is not an empty object, as a diagnosis, or "". Rows of this suite are
+  ;; never compared, so a best or a delta would claim a comparison nobody made.
+  (def- (comparison-problem v) ((rec (map str v)) (keys (list str))) -> str
+    (if (null keys) ""
+      (let ((m (get rec (car keys))))
+        (if (and (mapp m) (fx= (len (map-keys m)) 0)) (comparison-problem rec (cdr keys))
+          (cat "win64 " (car keys) " must be an empty object")))))
+
+  ;; Why a win64 row is unusable, or "" (also "" for every other suite).
+  (def (row-problem v) ((rec (map str v))) -> str
+    (if (not (win64-p rec)) ""
+      (let ((wls (j/jget-map rec "workloads" (map))) (src (j/jget-str rec "source_sha256" ""))
+            (compared (comparison-problem rec (list "best" "delta_vs_prev_pct" "delta_vs_best_pct")))
+            (n (length (measurements))))
+        (cond
+          ((not (and (fx= (len src) 64) (hex-from-p src 0))) "win64 source_sha256 must be 64 lowercase hex digits")
+          ((equal (j/jget-str rec "subject" "") "") "win64 row has no subject")
+          ((not (equal compared "")) compared)
+          ((not (and (fx= (len wls) n) (fx= (j/jget-int rec "total" -1) n)))
+           (cat "win64 row must have total " (str n) " and exactly that many workloads"))
+          (t (workloads-problem wls (measurements))))))))

@@ -91,6 +91,7 @@
     ("vision" stdlib-rollup)
     ("wasm" stdlib-rollup)
     ("web" catalog "compile.app_web_starter_" "examples/web/starter_api.aln")
+    ("win64" history "win64")
     ("wire" stdlib-rollup)
     ("x509" tracked-standalone reviewed-defer
       "CA bundle parse and chain verification; no results.json for the rollup and no catalog workload")

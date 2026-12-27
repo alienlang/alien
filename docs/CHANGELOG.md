@@ -175,6 +175,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   and kernels that no verb launches lost their C wrappers. Driver calls, errors, `errno` and FP exception flags match the
   previous C in `tests/ml/ffi/cuda_leaves/m18_jagged_frames_fs_test.aln`: random and single faults of 90 requests, and
   requests at each limit of the planners.
+- The Windows runtime can now be measured against Linux instead of only tested for correctness. One
+  26-measurement program builds unchanged for both systems, with actors and with the stock runtime, and a
+  manual workflow runs it on hosted machines and ranks Windows time over Linux time. No number can fail
+  that workflow, and calls a runtime lacks appear as named skips rather than disappearing.
 - Hosted `--lib` exports can now take C structs by value on x86-64 SysV and AArch64 AAPCS64, including a
   128-byte struct between pointer and integer arguments in a function that also calls back into C. A small
   adapter decodes the exact C signature and then calls the ordinary hosted trampoline, so GC, threads,

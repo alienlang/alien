@@ -15,6 +15,7 @@
 (import bench_history_debt :as bhd)
 (import bench_history_a64 :as a64)
 (import bench_history_mc :as mc)
+(import bench_history_win64 :as w64)
 
 ;; ===========================================================================
 ;; Local strict-typed string & formatting helpers (zero lib/str, lib/cli deps)
@@ -1176,11 +1177,13 @@
            (is-d (rec-dirty-p r)))
       (annotate-records-loop (cdr recs) (if is-d prev-map (at res 0)) (if is-d best-map (at res 1)) (cons r2 acc)))))
 
-;; Encodes a list of records into newline-delimited compact JSONL in O(N) using !strbuf.
+;; Encodes a list of records into newline-delimited compact JSONL in O(N) using !strbuf. A win64 row that
+;; came from a ledger goes back as the line it was.
 (def- (encode-jsonl-loop v) ((recs (list (map str v))) (sb !strbuf)) -> str
   (if (null recs)
     (strbuf-to-str sb)
-    (encode-jsonl-loop (cdr recs) (strbuf-push-byte! (strbuf-push-str! sb (j/encode (car recs))) 10))))
+    (let* ((line (w64/line-of (car recs))) (text (if (equal line "") (j/encode (car recs)) line)))
+      (encode-jsonl-loop (cdr recs) (strbuf-push-byte! (strbuf-push-str! sb text) 10)))))
 
 ;; Encodes records to a JSONL string (empty string when recs is empty).
 (def- (encode-jsonl v) ((recs (list (map str v)))) -> str
@@ -1195,7 +1198,7 @@
         (decode-jsonl-loop (cdr lines) (fx+ line-no 1) acc)
         (let ((dec (j/decode tr)))
           (if (and (eq (car dec) 'ok) (mapp (cdr dec)))
-            (decode-jsonl-loop (cdr lines) (fx+ line-no 1) (cons (cdr dec) acc))
+            (decode-jsonl-loop (cdr lines) (fx+ line-no 1) (cons (w64/keep-line (cdr dec) (car lines)) acc))
             (cons 'err (jnode (cat "invalid JSONL object at line " (str line-no))))))))))
 
 ;; Reads and parses a JSONL ledger file at path, returning empty list when missing.
@@ -1788,7 +1791,8 @@
            ((equal expected-kind "suites_summary")
             (and (stringp (jstr-nonempty rec "suite"))
                  (equal (a64/row-problem rec) "")
-                 (equal (mc/row-problem rec) "")))
+                 (equal (mc/row-problem rec) "")
+                 (equal (w64/row-problem rec) "")))
            (is-pg
             (let ((src (jstr-nonempty rec "source")))
               (and (stringp src)
@@ -1806,7 +1810,7 @@
     (let ((r (car recs)))
       (if (not (valid-schema-v1-rec-p r expected-kind))
         (cat "schema v1 violation in " expected-kind " at record " (str idx) " "
-             (a64/row-problem r) (mc/row-problem r))
+             (a64/row-problem r) (mc/row-problem r) (w64/row-problem r))
         (let ((ts (j/jget-str r "ts_utc" "")))
           (if (and (fx> (len prev-ts) 0) (not (str-le prev-ts ts)))
             (cat "non-monotonic ts_utc in " expected-kind " at record " (str idx) ": " ts " < " prev-ts)
@@ -2039,7 +2043,7 @@
                                 (sort-suite-recs (append (cdr r-awfy) (append (cdr r-stdlib)
                                                    (append (cdr r-acr) (append (cdr r-rattle) (cdr r-mc))))))
                                 t (map) nil)
-                              (if (eq (car ex-s) 'ok) (a64/preserved (cdr ex-s)) nil)
+                              (if (eq (car ex-s) 'ok) (a64/preserved (cdr ex-s) (list (w64/suite-name))) nil)
                               nil)
                             nil))
                  (suites (annotate-records-loop suites0 (map) (map) nil))

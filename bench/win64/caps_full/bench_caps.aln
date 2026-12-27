@@ -1,0 +1,38 @@
+;;; bench/win64/caps_full/bench_caps.aln -- The two calls the Windows actor compiler refuses.
+;;;
+;;; `fd-pread` and `sys-exec` are not wired on Windows x64 ACR, and that compiler rejects a program that
+;;; merely mentions either one, however well the program guards the call at run time. The benchmark itself
+;;; therefore stays one unchanged file and imports this module. Linux (stock and actors) and stock Windows
+;;; resolve it here, where both calls exist. Windows actors resolve the twin in `caps_win_acr/`, which
+;;; reports the calls as absent, and the benchmark prints a skip line. Delete the twin, and point every
+;;; build here, as soon as the Windows actor runtime grows both calls.
+;;;
+;;; Every runtime that resolves this module reads positionally, so a short or failed read here is an error
+;;; and never an absent call. Stock Windows still compiles `sys-exec` and then raises at run time with the
+;;; same text that Linux uses for a real failure, such as running out of descriptors. Only a Windows path can
+;;; therefore turn that raise into an absent call. Everywhere else it stays an error.
+
+(module bench_caps
+  (export caps-pread-p caps-pread caps-exec)
+  (import str :as s)
+
+  ;; Positional reads exist here.
+  (def caps-pread-p () -> bool t)
+
+  ;; Positional read of up to n bytes at off.
+  (def caps-pread ((fd i64) (n i64) (off i64)) -> str !fs
+    (fd-pread fd n off))
+
+  ;; True on Windows, whose working directory reads like C:\dir or \\server\dir and never starts with a slash.
+  (def- windows-p () -> bool !fs
+    (let ((dir (sys-getcwd)))
+      (and (not (s/starts-with dir "/")) (s/contains dir "\\"))))
+
+  ;; Start one child process and wait for it. "" when it exited with status 0, "absent" when this runtime
+  ;; has no such call, and otherwise its status. A call that exists and fails raises its own error.
+  (def caps-exec ((argv (list str))) -> str (!fs !exec !try)
+    (let ((r (xa-try (lambda () (sys-exec argv "")))))
+      (cond
+        ((not (eq (at r 0) 'ok)) (if (windows-p) "absent" (error (cat "sys-exec failed: " (str (at r 1))))))
+        ((and (pairp (at r 1)) (equal (car (at r 1)) 0)) "")
+        (t (cat "child failed: " (format-sexp (at r 1))))))))
