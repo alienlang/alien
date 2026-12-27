@@ -225,34 +225,38 @@
          nil))
       (_ nil)))
 
-  ;; Precompiled simple comparison predicate @.key <op> lit with precomputed key text-cost.
+  ;; Precompiled simple predicate with precomputed key text-cost: @.key <op> lit, or with the caller's no-literal value as lit @.key (op 0) and !@.key (op 1).
   (struct (FastPred a) (op i64) (key str) (kcost i64) (lit a))
 
   ;; Precompiled filter expression for zero-trampoline array filtering (stop-on = nil for And, t for Or).
   (struct (FastFilt a) (stop-on bool) (ps (list (FastPred a))))
 
-  ;; Converts one ExCmp into a FastPred when it has the form @.k <op> lit, else nil.
-  (def- (extract-pred a) ((e (JpExpr a))) -> (? (FastPred a))
+  ;; Converts @.k <op> lit, @.k or !@.k into a FastPred, else nil.
+  (def- (extract-pred a) ((e (JpExpr a)) (none a)) -> (? (FastPred a))
     (match e
-      ((ExCmp op l r)
-       (let ((k (rel-field-name l)))
-         (if k (match r ((CmpLit lit) (make-fastpred op k (fxshr (len k) 6) lit)) (_ nil)) nil)))
+      ((ExCmp op l r) (match r ((CmpLit lit) (field-pred op l lit)) (_ nil)))
+      ((ExExists q) (field-pred 0 (CmpQuery q) none))
+      ((ExNot x) (match x ((ExExists q) (field-pred 1 (CmpQuery q) none)) (_ nil)))
       (_ nil)))
 
-  ;; Extracts a list of FastPreds from xs, returning nil if any element is not a simple @.k <op> lit comparison.
-  (def- (extract-preds a) ((xs (list (JpExpr a))) (acc (list (FastPred a)))) -> (list (FastPred a))
+  ;; FastPred of op on field query l, or nil when l is not of the form @.k.
+  (def- (field-pred a) ((op i64) (l (JpCmp a)) (lit a)) -> (? (FastPred a))
+    (let ((k (rel-field-name l)))
+      (if k (make-fastpred op k (fxshr (len k) 6) lit) nil)))
+
+  ;; Extracts a list of FastPreds from xs, returning nil if any element is not a simple field predicate.
+  (def- (extract-preds a) ((xs (list (JpExpr a))) (none a) (acc (list (FastPred a)))) -> (list (FastPred a))
     (if (null xs)
       (reverse acc)
-      (let ((p (extract-pred (car xs))))
-        (if p (extract-preds (cdr xs) (cons p acc)) nil))))
+      (let ((p (extract-pred (car xs) none)))
+        (if p (extract-preds (cdr xs) none (cons p acc)) nil))))
 
-  ;; Compiles a filter expression once per array into FastFilt when every term is @.k <op> lit, else nil.
-  (def- (compile-fast-filter a) ((e (JpExpr a))) -> (? (FastFilt a))
+  ;; Compiles a filter expression once per array into FastFilt when every term is a simple field predicate, else nil.
+  (def- (compile-fast-filter a) ((e (JpExpr a)) (none a)) -> (? (FastFilt a))
     (match e
-      ((ExCmp _ _ _) (let ((p (extract-pred e))) (if p (make-fastfilt nil (list p)) nil)))
-      ((ExAnd xs) (if (null xs) nil (let ((ps (extract-preds xs nil))) (if (pairp ps) (make-fastfilt nil ps) nil))))
-      ((ExOr xs) (if (null xs) nil (let ((ps (extract-preds xs nil))) (if (pairp ps) (make-fastfilt t ps) nil))))
-      (_ nil)))
+      ((ExAnd xs) (if (null xs) nil (let ((ps (extract-preds xs none nil))) (if (pairp ps) (make-fastfilt nil ps) nil))))
+      ((ExOr xs) (if (null xs) nil (let ((ps (extract-preds xs none nil))) (if (pairp ps) (make-fastfilt t ps) nil))))
+      (_ (let ((p (extract-pred e none))) (if p (make-fastfilt nil (list p)) nil)))))
 
   ;; True when a child segment has a single non-amplifying selector (SelName or SelIndex, output <= input).
   (def- (single-nonamp-child? a) ((desc bool) (sels (list (JpSel a)))) -> bool

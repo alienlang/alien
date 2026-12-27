@@ -186,23 +186,23 @@
 
   ;; Id of a structural key.
   (def- intern-key ((k str) (tab Intern)) -> (values i64 Intern)
-    (let ((ks (intern-keys tab)))
-      (if (has ks k)
-        (values (get ks k) tab)
+    (let* ((ks (intern-keys tab)) ((id (? i64)) (get ks k)))
+      (if (not (null id))
+        (values id tab)
         (values (intern-next tab) (make-intern (intern-strs tab) (intern-bigs tab) (put ks k (intern-next tab)) (fx+ (intern-next tab) 1))))))
 
   ;; Id of a string value or member name (the string itself is the key, never copied).
   (def- intern-str ((x str) (tab Intern)) -> (values i64 Intern)
-    (let ((ss (intern-strs tab)))
-      (if (has ss x)
-        (values (get ss x) tab)
+    (let* ((ss (intern-strs tab)) ((id (? i64)) (get ss x)))
+      (if (not (null id))
+        (values id tab)
         (values (intern-next tab) (make-intern (put ss x (intern-next tab)) (intern-bigs tab) (intern-keys tab) (fx+ (intern-next tab) 1))))))
 
   ;; Id of JBig digits that do not denote a fixnum.
   (def- intern-big ((d str) (tab Intern)) -> (values i64 Intern)
-    (let ((bs (intern-bigs tab)))
-      (if (has bs d)
-        (values (get bs d) tab)
+    (let* ((bs (intern-bigs tab)) ((id (? i64)) (get bs d)))
+      (if (not (null id))
+        (values id tab)
         (values (intern-next tab) (make-intern (intern-strs tab) (put bs d (intern-next tab)) (intern-keys tab) (fx+ (intern-next tab) 1))))))
 
   ;; True when JBig text d is valid and denotes a fixnum (so it is identical to a JInt).
@@ -389,41 +389,72 @@
       k))
 
   ;; Edit codes (0 keep, 1 remove a-element, 2 add b-element) of an LCS of a[off, off+n) and b[off, off+m).
+  ;; Bit-parallel (Hyyro 2004): row j holds, for each suffix start i of a, one bit telling whether dropping a[i] shortens
+  ;; the LCS of a[i..] and b[j..]. Bit n-1-i is packed 59 per word, so a row sum never leaves the fixnum range.
   (def- lcs-codes ((a i64-vec) (b i64-vec) (off i64) (n i64) (m i64)) -> (list i64)
-    (let ((tab (lcs-fill a b off (fx+ m 1) (fx- n 1) (i64-vec-make (fx* (fx+ n 1) (fx+ m 1)) 0))))
-      (reverse (lcs-walk a b off n m tab 0 0 nil))))
+    (let* ((w (fx/ (fx+ n 58) 59))
+           (last (fx- (fx+ off n) 1))
+           ((tab !i64-vec) (i64-vec-make (fx* (fx+ m 1) w) 0))
+           ((none (!map i64 i64)) (make-map))
+           ((slots (? (map i64 i64))) (if (fx= w 1) nil (lcs-slots b off (fx- m 1) w none)))
+           ((masks !i64-vec) (if (null slots) tab (lcs-masks a slots last off 0 1 tab))))
+      (reverse (lcs-walk a b off n m w (lcs-rows a b slots off last (fx- m 1) w masks) 0 0 nil))))
 
-  ;; Fills one row right to left, carrying both right neighbors from the previous column.
-  (def- lcs-fill-row ((id i64) (b i64-vec) (j i64) (off i64) (k i64) (w i64)
-                     (right i64) (diag i64) (tab !i64-vec)) -> !i64-vec
-    (if (fx< j off)
+  ;; Match mask of id over a[off, i], for a middle that fits one word (scanning beats a map there).
+  (def- lcs-scan ((a i64-vec) (id i64) (off i64) (i i64) (bit i64) (acc i64)) -> i64
+    (if (fx< i off) acc
+      (lcs-scan a id off (fx- i 1) (fxshl bit 1) (if (fx= (i64-vec-ref a i) id) (fxor acc bit) acc))))
+
+  ;; Maps each id of b[off, off+j] to the table offset of the first row holding it, where its match mask is built.
+  (def- lcs-slots ((b i64-vec) (off i64) (j i64) (w i64) (acc (!map i64 i64))) -> (map i64 i64)
+    (if (fx< j 0)
+      (let ((done acc)) done)
+      (lcs-slots b off (fx- j 1) w (put acc (i64-vec-ref b (fx+ off j)) (fx* j w)))))
+
+  ;; Sets the match-mask bit of each element a[off, i], from the last one (word k, bit value bit) back to the first.
+  (def- lcs-masks ((a i64-vec) (slots (map i64 i64)) (i i64) (off i64) (k i64) (bit i64) (tab !i64-vec)) -> !i64-vec
+    (if (fx< i off)
       tab
-      (let* ((down (i64-vec-ref tab (fx+ k w)))
-             (v
-               (cond
-                 ((fx= id (i64-vec-ref b j)) (fx+ diag 1))
-                 ((fx>= down right) down)
-                 (t right))))
-        (lcs-fill-row id b (fx- j 1) off (fx- k 1) w v down (i64-vec-set tab k v)))))
+      (let* (((s (? i64)) (get slots (i64-vec-ref a i)))
+             (top (fx= bit 288230376151711744))
+             (k2 (if top (fx+ k 1) k))
+             (bit2 (if top 1 (fxshl bit 1))))
+        (if (null s)
+          (lcs-masks a slots (fx- i 1) off k2 bit2 tab)
+          (let ((p (fx+ s k)))
+            (lcs-masks a slots (fx- i 1) off k2 bit2 (i64-vec-set tab p (fxor (i64-vec-ref tab p) bit))))))))
 
-  ;; Fills the LCS suffix lengths from the last row up. The sentinel row and column stay zero.
-  (def- lcs-fill ((a i64-vec) (b i64-vec) (off i64) (w i64) (i i64) (tab !i64-vec)) -> !i64-vec
-    (if (fx< i 0) tab
-      (let* ((id (i64-vec-ref a (fx+ off i)))
-             (j (fx- w 2)))
-        (lcs-fill a b off w (fx- i 1)
-          (lcs-fill-row id b (fx+ off j) off (fx+ (fx* i w) j) w 0 0 tab)))))
+  ;; Fills rows j down to 0. A mask sits in the lowest row that needs it (without slots, scanned into its own row), so it is read before that row replaces it.
+  (def- lcs-rows ((a i64-vec) (b i64-vec) (slots (? (map i64 i64))) (off i64) (last i64) (j i64) (w i64) (tab !i64-vec)) -> !i64-vec
+    (if (fx< j 0)
+      tab
+      (let ((d (fx* j w)) (id (i64-vec-ref b (fx+ off j))))
+        (lcs-rows a b slots off last (fx- j 1) w
+          (lcs-row (if (null slots) d (get-or slots id d)) d (fx+ d w) w 0
+                   (if (null slots) (i64-vec-set tab d (lcs-scan a id off last 1 0)) tab))))))
 
-  ;; Reads an edit script off the filled table from (i, j), consing codes onto acc in reverse.
-  (def- lcs-walk ((a i64-vec) (b i64-vec) (off i64) (n i64) (m i64) (tab i64-vec) (i i64) (j i64) (acc (list i64))) -> (list i64)
+  ;; Computes one row at d from the row w words later and the match mask at s, carrying between 59-bit words.
+  (def- lcs-row ((s i64) (d i64) (end i64) (w i64) (carry i64) (tab !i64-vec)) -> !i64-vec
+    (if (fx>= d end)
+      tab
+      (let* ((r (i64-vec-ref tab (fx+ d w)))
+             (x (i64-vec-ref tab s))
+             (v (fxxor r 576460752303423487))
+             (sum (fx+ (fx+ v (fxand v x)) carry)))
+        (lcs-row (fx+ s 1) (fx+ d 1) end w (fxshr sum 59)
+          (i64-vec-set tab d (fxand (fxor r x) (fxxor (fxand sum 576460752303423487) 576460752303423487)))))))
+
+  ;; Reads an edit script off the filled rows from (i, j), consing codes onto acc in reverse. Removing a[i] wins ties.
+  (def- lcs-walk ((a i64-vec) (b i64-vec) (off i64) (n i64) (m i64) (w i64) (tab i64-vec) (i i64) (j i64) (acc (list i64))) -> (list i64)
     (cond
-      ((and (fx>= i n) (fx>= j m)) acc)
-      ((fx>= i n) (lcs-walk a b off n m tab i (fx+ j 1) (cons 2 acc)))
-      ((fx>= j m) (lcs-walk a b off n m tab (fx+ i 1) j (cons 1 acc)))
-      ((fx= (i64-vec-ref a (fx+ off i)) (i64-vec-ref b (fx+ off j))) (lcs-walk a b off n m tab (fx+ i 1) (fx+ j 1) (cons 0 acc)))
-      ((fx>= (i64-vec-ref tab (fx+ (fx* (fx+ i 1) (fx+ m 1)) j)) (i64-vec-ref tab (fx+ (fx* i (fx+ m 1)) (fx+ j 1))))
-       (lcs-walk a b off n m tab (fx+ i 1) j (cons 1 acc)))
-      (t (lcs-walk a b off n m tab i (fx+ j 1) (cons 2 acc)))))
+      ((fx>= j m) (if (fx>= i n) acc (lcs-walk a b off n m w tab (fx+ i 1) j (cons 1 acc))))
+      ((fx>= i n) (lcs-walk a b off n m w tab i (fx+ j 1) (cons 2 acc)))
+      ((fx= (i64-vec-ref a (fx+ off i)) (i64-vec-ref b (fx+ off j))) (lcs-walk a b off n m w tab (fx+ i 1) (fx+ j 1) (cons 0 acc)))
+      (t
+       (let* ((c (fx- (fx- n 1) i)) (k (fx/ c 59)))
+         (if (fx= (fxand (fxshr (i64-vec-ref tab (fx+ (fx* j w) k)) (fx- c (fx* k 59))) 1) 0)
+           (lcs-walk a b off n m w tab (fx+ i 1) j (cons 1 acc))
+           (lcs-walk a b off n m w tab i (fx+ j 1) (cons 2 acc)))))))
 
   ;; The two arrays of one array diff: their elements, element ids and id trees (IdNone, or the IdLeaf of an array too wide to key, when they carry no element trees).
   (data (EdArrs a)
@@ -434,6 +465,8 @@
                        (loc (list str)) (depth i64) (acc (DAcc a)) (ks (list (DiffK a))))
                       -> (values (DS a) (DAcc a) (list (DiffK a)))
     (cond
+      ((and (pairp codes) (fx= (car codes) 0) (null dels) (null adds))
+       (gen-edits (cdr codes) ar (fx+ i 1) (fx+ j 1) (fx+ pos 1) nil nil loc depth acc ks))
       ((or (null codes) (fx= (car codes) 0))
        (values (DsRegion (reverse dels) (reverse adds) ar pos loc depth codes i j) acc ks))
       ((fx= (car codes) 1) (gen-edits (cdr codes) ar (fx+ i 1) j pos (cons i dels) adds loc depth acc ks))

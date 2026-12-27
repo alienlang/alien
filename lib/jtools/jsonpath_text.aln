@@ -4,7 +4,7 @@
   (export text-cost key-bytes max-text-bytes str-size emit-str
           str-cmp ptr-toks ptr-valid? escape-tok ptr-join qtok
           arr-index arr-index-span index-msg toks-equal? toks-prefix? esc-len
-          loc-len loc-ptr max-path-bytes steps-bytes path-join
+          loc-len loc-ptr max-path-bytes steps-bytes path-join-n
           emit-fail plain-keys? emit-jstr stringify-err sort-kv-pairs jpath-code-msg escape-checked
           fill-rev-vec vec-insert-at vec-remove-at big-str-cost
           map-key-bytes fill-raw-map take-n push-elems push-vals)
@@ -163,7 +163,7 @@
   ;; Renders a reversed diff location and debits its pointer budget, or returns no pointer with negative room.
   (def- loc-ptr ((loc (list str)) (room i64)) -> (values str i64)
     (let ((n (loc-len loc 0 room)))
-      (if (fx> n room) (values "" -1) (values (ptr-join (reverse loc)) (fx- room n)))))
+      (if (fx> n room) (values "" -1) (values (strbuf-to-str (format-toks (reverse loc) (strbuf-new n))) (fx- room n)))))
 
   ;; Joins reference tokens whose pointer is known to fit, escaping them straight into one buffer of the exact length.
   (def- ptr-join ((toks (list str))) -> str
@@ -250,7 +250,15 @@
     (if (or (null steps) (fx> acc cap))
       acc
       (let ((k (car steps)))
-        (steps-bytes (cdr steps) (fx+ acc (if (stringp k) (fx+ 4 (norm-len k 0 (len k) 0)) (fx+ 2 (len (str k))))) cap))))
+        (steps-bytes (cdr steps) (fx+ acc (if (stringp k) (fx+ 4 (if (norm-plain? k) (len k) (norm-len k 0 (len k) 0))) (fx+ 2 (dec-len k 1)))) cap))))
+
+  ;; Decimal width of k added to acc - 1.
+  (def- dec-len ((k i64) (acc i64)) -> i64
+    (cond ((fx< k 0) (len (str k))) ((fx< k 10) acc) (t (dec-len (fx/ k 10) (fx+ acc 1)))))
+
+  ;; True when member name k is valid UTF-8 without a byte to escape in a normalized path, so it is copied whole.
+  (def- norm-plain? ((k str)) -> bool
+    (let ((n (len k))) (fx= (lex/str-scan-run k 39 0 n) n)))
 
   ;; Escaped length of a member name inside a normalized path.
   (def- norm-len ((k str) (i i64) (n i64) (acc i64)) -> i64
@@ -263,9 +271,9 @@
                              ((fx< b 32) 6)
                              (t 1)))))))
 
-  ;; Renders path steps whose normalized path is known to fit, writing every piece into one buffer of the exact size (a list of pieces per escaped byte held 400 MB live for a 5 MB control-byte member name).
-  (def- path-join ((steps (list (or str i64)))) -> str
-    (strbuf-to-str (path-pieces steps (strbuf-push-byte! (strbuf-new (steps-bytes steps 1 (max-path-bytes))) 36))))
+  ;; Renders path steps whose normalized path takes exactly n bytes, writing every piece into one buffer of that size (a list of pieces per escaped byte held 400 MB live for a 5 MB control-byte member name).
+  (def- path-join-n ((steps (list (or str i64))) (n i64)) -> str
+    (strbuf-to-str (path-pieces steps (strbuf-push-byte! (strbuf-new n) 36))))
 
   ;; Writes the bracketed piece of each step in order.
   (def- path-pieces ((steps (list (or str i64))) (out !strbuf)) -> !strbuf
@@ -273,8 +281,9 @@
       out
       (let ((k (car steps)))
         (if (stringp k)
-          (let (((name !strbuf) (norm-name-run k 0 0 (len k) (strbuf-push-str! out "['"))))
-            (path-pieces (cdr steps) (strbuf-push-str! name "']")))
+          (let* (((o1 !strbuf) (strbuf-push-u16! out 10075))
+                 ((name !strbuf) (if (norm-plain? k) (strbuf-push-str! o1 k) (norm-name-run k 0 0 (len k) o1))))
+            (path-pieces (cdr steps) (strbuf-push-u16! name 23847)))
           (path-pieces (cdr steps) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! out 91) (str k)) 93))))))
 
   ;; True for the bytes a normalized-path member name escapes: ', \ and control characters (see norm-len).

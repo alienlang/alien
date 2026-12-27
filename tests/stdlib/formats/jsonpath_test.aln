@@ -6,6 +6,7 @@
 ;;; trips, nesting limits and BigInt-sized caps.
 
 (import jtools.jsonpath :as jp)
+(import jtools.jsonpatch :as jpt)
 (import jtools.jsonpath_lex :as jplex)
 (import jtools.jsonpath_text :as jptxt)
 (import json_scan :as jscan)
@@ -956,6 +957,382 @@
     (ck "jsonpath_lex 0..33B SWAR name/string/escape/UTF-8/utf8-count/digit bounds" (jp-swar-loop 0))
     (ck "jsonpath_lex parse-string high-byte quote (>= 0x80) SWAR/tail parity" (jp-hi-quote-test))))
 
+;; ---------------------------------------------------------------------------
+;; Bit-parallel LCS, direct filters, direct patch operations and exact budgets
+;; ---------------------------------------------------------------------------
+
+;; k pseudo-random integers below alpha from seed s, prepended to acc.
+(def- lr-ints ((k i64) (s i64) (alpha i64) (acc (list i64))) -> (list i64)
+  (if (fx<= k 0) acc (lr-ints (fx- k 1) (fxmod (fx+ (fx* s 1103515245) 12345) 2147483647) alpha (cons (fxmod (fxshr s 8) alpha) acc))))
+
+;; JSON array of the integers xs.
+(def- lr-arr ((xs (list i64)) (acc (list jp/JVal))) -> jp/JVal
+  (if (null xs) (jp/jval-array (reverse acc)) (lr-arr (cdr xs) (cons (jp/JInt (car xs)) acc))))
+
+;; Length of the common prefix of two lists.
+(def- lr-common ((a (list i64)) (b (list i64)) (k i64)) -> i64
+  (if (and (pairp a) (pairp b) (fx= (car a) (car b))) (lr-common (cdr a) (cdr b) (fx+ k 1)) k))
+
+;; Reference LCS suffix table (one cell per pair, w cells per row), filled from cell k down.
+(def- lr-table ((a i64-vec) (b i64-vec) (w i64) (k i64) (tab !i64-vec)) -> i64-vec
+  (if (fx< k 0) (let ((done tab)) done)
+    (let ((i (fx/ k w)) (j (fxmod k w)))
+      (if (or (fx>= i (len a)) (fx>= j (fx- w 1))) (lr-table a b w (fx- k 1) tab)
+        (let* ((down (i64-vec-ref tab (fx+ k w))) (right (i64-vec-ref tab (fx+ k 1)))
+               (v (cond ((fx= (i64-vec-ref a i) (i64-vec-ref b j)) (fx+ 1 (i64-vec-ref tab (fx+ (fx+ k w) 1)))) ((fx>= down right) down) (t right))))
+          (lr-table a b w (fx- k 1) (i64-vec-set tab k v)))))))
+
+;; Flushes one changed region at pos (dels removed elements, then the added values) as compact operations; returns (text . next-pos).
+(def- lr-flush ((dels i64) (adds (list i64)) (pos i64) (out str)) -> (pair str i64)
+  (cond
+    ((and (fx> dels 0) (pairp adds)) (lr-flush (fx- dels 1) (cdr adds) (fx+ pos 1) (cat out "=" (str pos) ":" (str (car adds)) " ")))
+    ((fx> dels 0) (lr-flush (fx- dels 1) nil pos (cat out "-" (str pos) " ")))
+    ((pairp adds) (lr-flush 0 (cdr adds) (fx+ pos 1) (cat out "+" (str pos) ":" (str (car adds)) " ")))
+    (t (cons out pos))))
+
+;; Expected compact operations: walks the reference table, removing before adding on ties.
+(def- lr-walk ((a i64-vec) (b i64-vec) (w i64) (tab i64-vec) (i i64) (j i64) (dels i64) (adds (list i64)) (pos i64) (out str)) -> str
+  (let ((n (len a)) (m (fx- w 1)))
+    (cond
+      ((and (fx>= i n) (fx>= j m)) (car (lr-flush dels (reverse adds) pos out)))
+      ((and (fx< i n) (fx< j m) (fx= (i64-vec-ref a i) (i64-vec-ref b j)))
+       (let ((r (lr-flush dels (reverse adds) pos out))) (lr-walk a b w tab (fx+ i 1) (fx+ j 1) 0 nil (fx+ (cdr r) 1) (car r))))
+      ((or (fx>= j m) (and (fx< i n) (fx>= (i64-vec-ref tab (fx+ (fx* (fx+ i 1) w) j)) (i64-vec-ref tab (fx+ (fx* i w) (fx+ j 1))))))
+       (lr-walk a b w tab (fx+ i 1) j (fx+ dels 1) adds pos out))
+      (t (lr-walk a b w tab i (fx+ j 1) dels (cons (i64-vec-ref b j) adds) pos out)))))
+
+;; Compact form of the operations of a diff between integer arrays.
+(def- lr-ops ((ops (list jp/JPatchOp)) (out str)) -> str
+  (if (null ops) out
+    (lr-ops (cdr ops)
+      (match (car ops)
+        ((jp/PReplace p (jp/JInt v)) (cat out "=" (sub p 1 (len p)) ":" (str v) " "))
+        ((jp/PAdd p (jp/JInt v)) (cat out "+" (sub p 1 (len p)) ":" (str v) " "))
+        ((jp/PRemove p) (cat out "-" (sub p 1 (len p)) " "))
+        (_ (cat out "?"))))))
+
+;; First k elements of xs.
+(def- lr-take ((xs (list i64)) (k i64) (acc (list i64))) -> (list i64)
+  (if (or (null xs) (fx<= k 0)) (reverse acc) (lr-take (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+;; True when jpatch-diff emits exactly the operations of the reference table for a and b (common ends are kept first).
+(def- lr-case? ((a (list i64)) (b (list i64))) -> bool
+  (let* ((na (length a)) (nb (length b)) (pre (lr-common a b 0)) (lo (fx- (if (fx< na nb) na nb) pre))
+         (suf0 (lr-common (reverse a) (reverse b) 0)) (suf (if (fx< suf0 lo) suf0 lo))
+         (am (i64-vec-from-list (reverse (lr-take (reverse (lr-take a (fx- na suf) nil)) (fx- (fx- na suf) pre) nil))))
+         (bm (i64-vec-from-list (reverse (lr-take (reverse (lr-take b (fx- nb suf) nil)) (fx- (fx- nb suf) pre) nil))))
+         (w (fx+ (len bm) 1)) (cells (fx* (fx+ (len am) 1) w))
+         (tab (lr-table am bm w (fx- cells 1) (i64-vec-make cells 0))))
+    (match (jp/jpatch-diff (lr-arr a nil) (lr-arr b nil))
+      ((res/Ok ops) (equal (lr-ops ops "") (lr-walk am bm w tab 0 0 0 nil pre "")))
+      ((res/Err _) nil))))
+
+;; Checks array lengths around the 59-bit words of a bit-parallel row, against few and many distinct values.
+(def- lr-sizes? ((ns (list i64)) (s i64)) -> bool
+  (if (null ns) t
+    (let ((n (car ns)))
+      (and (lr-case? (lr-ints n s 3 nil) (lr-ints (fx+ 1 (fxmod (fx* n 7) 70)) (fx+ s 1) 3 nil))
+           (lr-case? (lr-ints n (fx+ s 2) 40 nil) (lr-ints n (fx+ s 3) 40 nil))
+           (lr-case? (lr-ints 5 (fx+ s 4) 9 nil) (lr-ints n (fx+ s 5) 9 nil))
+           (lr-sizes? (cdr ns) (fx+ s 977))))))
+
+;; Smallest max-steps in [s, 400] under which q selects from doc, or -1.
+(def- min-steps ((q str) (doc jp/JVal) (s i64)) -> i64
+  (if (fx> s 400) -1
+    (match (jp/jpath-query-opts q doc (res/result-unwrap-or (jp/jpath-opts 4096 64 1000 s) (jp/default-jpath-opts)))
+      ((res/Ok _) s) ((res/Err _) (min-steps q doc (fx+ s 1))))))
+
+;; Asserts results, paths and the exact step cost of q (quotes swapped in expected).
+(def- ck-cost ((q str) (doc jp/JVal) (steps i64) (expected str) (paths str) (tl Tally)) -> Tally
+  (->> tl (ck-q q q doc expected) (ck-qp (cat q " paths") q doc paths) (ck (cat q " costs " (str (min-steps q doc 1)) " steps") (fx= (min-steps q doc 1) steps))))
+
+;; Asserts q fails on doc under the given depth and nodelist caps with an error naming what.
+(def- ck-cap ((q str) (doc jp/JVal) (depth i64) (nodes i64) (what str) (tl Tally)) -> Tally
+  (ck (cat q " exceeds " what)
+      (match (jp/jpath-query-opts q doc (res/result-unwrap-or (jp/jpath-opts 4096 depth nodes 1000) (jp/default-jpath-opts)))
+        ((res/Ok _) nil) ((res/Err e) (fx>= (string-find e what 0) 0))) tl))
+
+;; Existence, negated and object filters give the RFC 9535 results at unchanged step costs.
+(def- t-direct-filters ((tl Tally)) -> Tally
+  (let ((arr (pj "[{'a':1,'b':null},{'b':2},7,{'a':false},[1],{'a':3,'b':{'a':4}}]"))
+        (obj (pj "{'k':{'a':1},'j':5,'i':{'b':{'a':2}},'h':[{'a':9},'s'],'e':{}}")))
+    (->> tl
+      (ck-cap "$[?!@.a]" obj 64 3 "max-nodes (3)") (ck-cap "$[?@.a, ?!@.a]" arr 64 5 "max-nodes (5)")
+      (ck-cap "$[?@.a, ?@.b][?@.a]" (pj "{'k':{'a':1,'b':{'a':2}}}") 1 9 "max-depth (1)")
+      (ck-cost "$[?@.a]" arr 22 "[{'a':1,'b':null},{'a':false},{'a':3,'b':{'a':4}}]" "$[0] $[3] $[5]")
+      (ck-cost "$[?!@.a]" arr 22 "[{'b':2},7,[1]]" "$[1] $[2] $[4]")
+      (ck-cost "$[?@.a && @.b]" arr 27 "[{'a':1,'b':null},{'a':3,'b':{'a':4}}]" "$[0] $[5]")
+      (ck-cost "$[?!@.a || @.b == 2]" arr 29 "[{'b':2},7,[1]]" "$[1] $[2] $[4]")
+      (ck-cost "$..[?@.a]" arr 76 "[{'a':1,'b':null},{'a':false},{'a':3,'b':{'a':4}},{'a':4}]" "$[0] $[3] $[5] $[5]['b']")
+      (ck-cost "$[?(@.a || @.b) && !@.b]" arr 34 "[{'a':false}]" "$[3]")
+      (ck-cost "$[?@.a]" obj 17 "[{'a':1}]" "$['k']")
+      (ck-cost "$[?!@.a]" obj 20 "[{},[{'a':9},'s'],{'b':{'a':2}},5]" "$['e'] $['h'] $['i'] $['j']")
+      (ck-cost "$..[?@.a > 1]" obj 59 "[{'a':9},{'a':2}]" "$['h'][0] $['i']['b']")
+      (ck-cost "$..[?@.zz]" obj 57 "[]" "")
+      (ck-cost "$..[?!@.a, 'a']" obj 80 "[{},[{'a':9},'s'],{'b':{'a':2}},5,'s',9,9,2,2,1,1]" "$['e'] $['h'] $['i'] $['j'] $['h'][1] $['h'][0]['a'] $['h'][0]['a'] $['i']['b']['a'] $['i']['b']['a'] $['k']['a'] $['k']['a']"))))
+
+;; Runs a patch document under caps o through every applier: the direct loop on the document, the typed operations and their fast path.
+(def- both-patch ((doc jp/JVal) (patch str) (o jp/JPatchOpts)) -> str
+  (let ((p (pj patch)))
+    (cat (match (jpt/json-patch-apply-opts doc p o) ((res/Ok v) (sj v)) ((res/Err e) e)) " | "
+         (match (jp/jpatch-from-jval p)
+           ((res/Ok ops)
+            (cat (match (jp/jpatch-apply-opts doc ops o) ((res/Ok v) (sj v)) ((res/Err e) e)) " | "
+                 (match (jpt/json-patch-apply-ops doc ops o) ((res/Ok v) (sj v)) ((res/Err e) e))))
+           ((res/Err e) e)))))
+
+;; Asserts all appliers give the same expected document or error text after the module prefix, under the default caps.
+(def- ck-both ((label str) (doc jp/JVal) (patch str) (expected str) (tl Tally)) -> Tally
+  (ck-both-opts label doc patch (jpt/default-patch-opts) expected tl))
+
+;; Asserts all appliers give the same expected document or error text after the module prefix, under caps o.
+(def- ck-both-opts ((label str) (doc jp/JVal) (patch str) (o jp/JPatchOpts) (expected str) (tl Tally)) -> Tally
+  (let ((e (th/swap-json-quotes expected)) (got (both-patch doc patch o)))
+    (ck (cat label " (got " got ")")
+        (or (equal got (cat e " | " e " | " e)) (equal got (cat "jsonpatch: " e " | jsonpath: " e " | jsonpatch: " e))) tl)))
+
+;; One test, copy and move across the array and object of the patch test document.
+(def- cost-patch () -> jp/JVal
+  (pj "[{'op':'test','path':'/b/x','value':'y'},{'op':'copy','from':'/a/1','path':'/a/0'},{'op':'move','from':'/a/3','path':'/b/m'}]"))
+
+;; Smallest max-steps in [s, 200] under which patch applies to doc, or -1.
+(def- min-patch-steps ((doc jp/JVal) (patch jp/JVal) (s i64)) -> i64
+  (if (fx> s 200) -1
+    (match (jpt/json-patch-apply-opts doc patch (res/result-unwrap-or (jpt/patch-opts 100 20 s) (jpt/default-patch-opts)))
+      ((res/Ok _) s) ((res/Err _) (min-patch-steps doc patch (fx+ s 1))))))
+
+;; test, move and copy in the direct loop match the typed operation path, errors included.
+(def- t-direct-patch ((tl Tally)) -> Tally
+  (let ((d (pj "{'a':[1,2,3],'b':{'x':'y'},'n':1}")))
+    (->> tl
+      (ck-both "test then edit" d "[{'op':'test','path':'/b/x','value':'y'},{'op':'replace','path':'/b/x','value':0}]" "{'a':[1,2,3],'b':{'x':0},'n':1}")
+      (ck-both "test compares numbers by value" d "[{'op':'test','path':'/n','value':1.0},{'op':'test','path':'','value':{'a':[1,2,3],'b':{'x':'y'},'n':1}}]" "{'a':[1,2,3],'b':{'x':'y'},'n':1}")
+      (ck-both "failed test names its operation" d "[{'op':'remove','path':'/n'},{'op':'test','path':'/a/0','value':2}]" "patch op 1 (test): test failed: values differ")
+      (ck-both "test of a missing target" d "[{'op':'test','path':'/z','value':2}]" "patch op 0 (test): member \"z\" not found")
+      (ck-both "copy a container and append" d "[{'op':'copy','from':'/a','path':'/c'},{'op':'copy','from':'/n','path':'/a/-'}]" "{'a':[1,2,3,1],'b':{'x':'y'},'c':[1,2,3],'n':1}")
+      (ck-both "move within an array" d "[{'op':'move','from':'/a/0','path':'/a/2'}]" "{'a':[2,3,1],'b':{'x':'y'},'n':1}")
+      (ck-both "move onto itself" d "[{'op':'move','from':'/a','path':'/a'}]" "{'a':[1,2,3],'b':{'x':'y'},'n':1}")
+      (ck-both "move to a name that extends the source" d "[{'op':'move','from':'/a','path':'/ab'}]" "{'ab':[1,2,3],'b':{'x':'y'},'n':1}")
+      (ck-both "move into its own child" d "[{'op':'move','from':'/b','path':'/b/c'}]" "patch op 0 (move): cannot move a location into one of its own children")
+      (ck-both "move into the element that takes the source index" (pj "{'a':[{'p':1},{'q':2}]}") "[{'op':'move','from':'/a/0','path':'/a/0/c'}]" "patch op 0 (move): cannot move a location into one of its own children")
+      (ck-both "edits of an array root" (pj "[{'p':1},{'q':2},3]") "[{'op':'remove','path':'/0/p'},{'op':'replace','path':'/1/q','value':[5]},{'op':'add','path':'/0/r','value':6},{'op':'remove','path':'/2'}]" "[{'r':6},{'q':[5]}]")
+      (ck-both "remove needs an existing root member" d "[{'op':'remove','path':'/z'}]" "patch op 0 (remove): member \"z\" not found")
+      (ck-both "replace needs an existing root member" d "[{'op':'remove','path':'/n'},{'op':'replace','path':'/n','value':1}]" "patch op 1 (replace): member \"n\" not found")
+      (ck-both "replace needs an existing member" d "[{'op':'replace','path':'/b/z','value':1}]" "patch op 0 (replace): member \"z\" not found")
+      (ck-both "replace overwrites an element" d "[{'op':'replace','path':'/a/1','value':9}]" "{'a':[1,9,3],'b':{'x':'y'},'n':1}")
+      (ck (cat "test, copy and move cost " (str (min-patch-steps d (cost-patch) 1)) " steps") (fx= (min-patch-steps d (cost-patch) 1) 28))
+      (ck-both "copy the root into a member" d "[{'op':'copy','from':'','path':'/b/r'}]" "{'a':[1,2,3],'b':{'r':{'a':[1,2,3],'b':{'x':'y'},'n':1},'x':'y'},'n':1}")
+      (ck-both "copy from a bad index" d "[{'op':'copy','from':'/a/3','path':'/c'}]" "patch op 0 (copy): from: array index \"3\" out of range"))))
+
+;; Filters that step through general logic: each connective, existence, comparison and function form at its exact cost on members and elements.
+(def- t-logic-filters ((tl Tally)) -> Tally
+  (let ((arr (pj "[{'a':1,'b':{'a':0}},{'b':2},7,{'a':'x','b':[3]},[1]]")) (obj (pj "{'k':{'a':1},'j':5,'i':{'b':{'a':2}}}")))
+    (->> tl
+      (ck-cost "$[?(@.a && @.b) || !@.b]" arr 30 "[{'a':1,'b':{'a':0}},7,{'a':'x','b':[3]},[1]]" "$[0] $[2] $[3] $[4]")
+      (ck-cost "$[?(@.a && @.b) || !@.b]" obj 20 "[5,{'a':1}]" "$['j'] $['k']")
+      (ck-cost "$[?!(@.a || @.b)]" arr 24 "[7,[1]]" "$[2] $[4]")
+      (ck-cost "$[?!(@.a == 1) && @.b]" arr 28 "[{'b':2},{'a':'x','b':[3]}]" "$[1] $[3]")
+      (ck-cost "$[?(@.a != 1 || @.b) && @.b.a]" arr 34 "[{'a':1,'b':{'a':0}}]" "$[0]")
+      (ck-cost "$[?@.b.a || @.a == 'x']" arr 30 "[{'a':1,'b':{'a':0}},{'a':'x','b':[3]}]" "$[0] $[3]")
+      (ck-cost "$[?@.b[0] || $[1].b == @.b]" arr 39 "[{'b':2},{'a':'x','b':[3]}]" "$[1] $[3]")
+      (ck-cost "$[?@.* && !@.a]" arr 32 "[{'b':2},[1]]" "$[1] $[4]")
+      (ck-cost "$[?1 == @.a || count(@.*) == 1]" arr 37 "[{'a':1,'b':{'a':0}},{'b':2},[1]]" "$[0] $[1] $[4]")
+      (ck-cost "$..[?(@.a || @.b) && !(@.a < 1)]" obj 49 "[{'b':{'a':2}},{'a':1},{'a':2}]" "$['i'] $['k'] $['i']['b']"))))
+
+;; Caps with one budget tight: 0 limits steps, 1 inserted nodes and 2 nesting.
+(def- tight ((which i64) (cap i64)) -> jp/JPatchOpts
+  (res/result-unwrap-or (jpt/patch-opts (if (fx= which 1) cap 1000) (if (fx= which 2) cap 64) (if (fx= which 0) cap 100000)) (jpt/default-patch-opts)))
+
+;; True when every cap from cap down to 1 makes all appliers name budget which: "exceeds max-steps", "max-nodes" or "max-depth" at that cap.
+(def- over-below? ((doc jp/JVal) (patch str) (which i64) (cap i64)) -> bool
+  (or (fx< cap 1)
+      (let ((got (both-patch doc patch (tight which cap)))
+            (what (cat (cond ((fx= which 0) "exceeds max-steps (") ((fx= which 1) "inserts more than max-nodes (") (t "nests deeper than max-depth (")) (str cap) ")")))
+        (and (fx= (count-of got what 0 0) 3) (over-below? doc patch which (fx- cap 1))))))
+
+;; Occurrences of what in s from position i on, added to k.
+(def- count-of ((s str) (what str) (i i64) (k i64)) -> i64
+  (let ((j (string-find s what i))) (if (fx< j 0) k (count-of s what (fx+ j 1) (fx+ k 1)))))
+
+;; Asserts all appliers accept patch with budget which at cap, giving expected (a document or the error found once the budget suffices), reject it one below with the error text err, and name the budget at every smaller cap.
+(def- ck-limit ((label str) (doc jp/JVal) (patch str) (which i64) (cap i64) (expected str) (err str) (tl Tally)) -> Tally
+  (let ((over (cat err " (" (str (fx- cap 1)) ")" (if (fx= which 1) " nodes" ""))))
+    (->> tl
+      (ck-both-opts (cat label " fits " (str cap)) doc patch (tight which cap) expected)
+      (ck-both-opts (cat label " exceeds " (str (fx- cap 1))) doc patch (tight which (fx- cap 1)) over)
+      (ck (cat label " exceeds every smaller cap") (over-below? doc patch which (fx- cap 1))))))
+
+;; True when every cap from cap down to 1 makes q name budget which at that cap.
+(def- query-over-below? ((q str) (doc jp/JVal) (which i64) (cap i64)) -> bool
+  (or (fx< cap 1)
+      (let ((what (cond ((fx= which 0) "query exceeds max-steps (") ((fx= which 1) "nodelist exceeds max-nodes (") (t "document nesting exceeds max-depth ("))))
+        (and (equal (query-at q doc which cap) (cat "jsonpath: " what (str cap) ")")) (query-over-below? q doc which (fx- cap 1))))))
+
+;; Asserts q selects expected from doc with budget which at cap, and names the budget at every smaller cap (0 steps, 1 nodelist, 2 nesting).
+(def- ck-qlimit ((q str) (doc jp/JVal) (which i64) (cap i64) (expected str) (tl Tally)) -> Tally
+  (->> tl
+    (ck (cat q " fits " (str cap)) (equal (query-at q doc which cap) (th/swap-json-quotes expected)))
+    (ck (cat q " exceeds every cap below " (str cap) " (got " (query-at q doc which (fx- cap 1)) ")") (query-over-below? q doc which (fx- cap 1)))))
+
+;; Result or error text of q on doc with budget which at cap.
+(def- query-at ((q str) (doc jp/JVal) (which i64) (cap i64)) -> str
+  (match (jp/jpath-opts 4096 (if (fx= which 2) cap 64) (if (fx= which 1) cap 1000) (if (fx= which 0) cap 100000))
+    ((res/Err e) e)
+    ((res/Ok o) (match (jp/jpath-query-opts q doc o) ((res/Ok vs) (sj (jp/jval-array vs))) ((res/Err e) e)))))
+
+;; A root object, a root array and patches that touch the root, its members and nested values.
+(def- root-doc () -> jp/JVal (pj "{'a':1,'b':[1,2],'c':{'d':3}}"))
+
+;; Every operation on members of a root object and on the root itself, alone and between nested edits.
+(def- t-root-object ((tl Tally)) -> Tally
+  (let ((d (root-doc)) (same "{'a':1,'b':[1,2],'c':{'d':3}}"))
+    (->> tl
+      (ck-both "root add inserts a member" d "[{'op':'add','path':'/z','value':{'y':[]}}]" "{'a':1,'b':[1,2],'c':{'d':3},'z':{'y':[]}}")
+      (ck-both "root add overwrites a member" d "[{'op':'add','path':'/a','value':[4]}]" "{'a':[4],'b':[1,2],'c':{'d':3}}")
+      (ck-both "root add of the empty name" d "[{'op':'add','path':'/','value':0}]" "{'':0,'a':1,'b':[1,2],'c':{'d':3}}")
+      (ck-both "root replace keeps the other members" d "[{'op':'replace','path':'/b','value':null}]" "{'a':1,'b':null,'c':{'d':3}}")
+      (ck-both "root replace of a missing member" d "[{'op':'replace','path':'/z','value':1}]" "patch op 0 (replace): member \"z\" not found")
+      (ck-both "root remove drops one member" d "[{'op':'remove','path':'/b'}]" "{'a':1,'c':{'d':3}}")
+      (ck-both "root remove twice" d "[{'op':'remove','path':'/a'},{'op':'remove','path':'/a'}]" "patch op 1 (remove): member \"a\" not found")
+      (ck-both "root remove of every member" d "[{'op':'remove','path':'/a'},{'op':'remove','path':'/b'},{'op':'remove','path':'/c'}]" "{}")
+      (ck-both "root test passes" d "[{'op':'test','path':'/c','value':{'d':3.0}}]" same)
+      (ck-both "root test fails" d "[{'op':'test','path':'/a','value':2}]" "patch op 0 (test): test failed: values differ")
+      (ck-both "root move renames a member" d "[{'op':'move','from':'/a','path':'/z'}]" "{'b':[1,2],'c':{'d':3},'z':1}")
+      (ck-both "root move replaces a member" d "[{'op':'move','from':'/a','path':'/c'}]" "{'b':[1,2],'c':1}")
+      (ck-both "root move of a missing member" d "[{'op':'move','from':'/z','path':'/a'}]" "patch op 0 (move): from: member \"z\" not found")
+      (ck-both "root copy duplicates a member" d "[{'op':'copy','from':'/c','path':'/z'}]" "{'a':1,'b':[1,2],'c':{'d':3},'z':{'d':3}}")
+      (ck-both "root copy of a missing member" d "[{'op':'copy','from':'/z','path':'/a'}]" "patch op 0 (copy): from: member \"z\" not found")
+      (ck-both "root edits between nested edits" d
+        "[{'op':'add','path':'/c/e','value':4},{'op':'add','path':'/z','value':5},{'op':'replace','path':'/c/d','value':6},{'op':'remove','path':'/a'},{'op':'remove','path':'/b/0'},{'op':'replace','path':'/z','value':[]},{'op':'add','path':'/z/-','value':7}]"
+        "{'b':[2],'c':{'d':6,'e':4},'z':[7]}")
+      (ck-both "nested edit under a removed member" d "[{'op':'remove','path':'/c'},{'op':'add','path':'/c/e','value':1}]" "patch op 1 (add): member \"c\" not found")
+      (ck-both "whole document add" d "[{'op':'add','path':'','value':{'n':1}},{'op':'add','path':'/m','value':2}]" "{'m':2,'n':1}")
+      (ck-both "whole document replace" d "[{'op':'replace','path':'','value':[1]},{'op':'add','path':'/-','value':2}]" "[1,2]")
+      (ck-both "whole document remove" d "[{'op':'remove','path':''}]" "patch op 0 (remove): cannot remove the document root")
+      (ck-both "whole document test" d "[{'op':'test','path':'','value':{'a':1,'b':[1,2],'c':{'d':3}}}]" same)
+      (ck-both "whole document test fails" d "[{'op':'test','path':'','value':{'a':1,'b':[1,2],'c':{'d':4}}}]" "patch op 0 (test): test failed: values differ")
+      (ck-both "whole document copied into a member" d "[{'op':'copy','from':'','path':'/a'}]" "{'a':{'a':1,'b':[1,2],'c':{'d':3}},'b':[1,2],'c':{'d':3}}")
+      (ck-both "member copied over the whole document" d "[{'op':'copy','from':'/c','path':''}]" "{'d':3}")
+      (ck-both "member moved over the whole document" d "[{'op':'move','from':'/b','path':''}]" "[1,2]")
+      (ck-both "whole document moved into a member" d "[{'op':'move','from':'','path':'/a'}]" "patch op 0 (move): cannot move a location into one of its own children"))))
+
+;; Step budget: every operation fits its exact cost and fails one step below, on root members, nested values, root arrays and filters.
+(def- t-limit-steps ((tl Tally)) -> Tally
+  (let ((d (root-doc)) (arr (pj "[1,[2,3],{'a':4}]")) (docs (pj "{'k':{'a':1},'j':5,'i':{'b':{'a':2}},'h':[{'a':9},'s']}")))
+    (->> tl
+      (ck-limit "steps: root add" d "[{'op':'add','path':'/z','value':0}]" 0 3 "{'a':1,'b':[1,2],'c':{'d':3},'z':0}" "patch op 0 (add): patch exceeds max-steps")
+      (ck-limit "steps: root add of a container" d "[{'op':'add','path':'/z','value':[1,{'y':2}]}]" 0 6 "{'a':1,'b':[1,2],'c':{'d':3},'z':[1,{'y':2}]}" "patch op 0 (add): patch exceeds max-steps")
+      (ck-limit "steps: root replace" d "[{'op':'replace','path':'/a','value':0}]" 0 3 "{'a':0,'b':[1,2],'c':{'d':3}}" "patch op 0 (replace): patch exceeds max-steps")
+      (ck-limit "steps: root remove" d "[{'op':'remove','path':'/a'}]" 0 2 "{'b':[1,2],'c':{'d':3}}" "patch op 0 (remove): patch exceeds max-steps")
+      (ck-limit "steps: second root edit" d "[{'op':'remove','path':'/a'},{'op':'add','path':'/z','value':0}]" 0 5 "{'b':[1,2],'c':{'d':3},'z':0}" "patch op 1 (add): patch exceeds max-steps")
+      (ck-limit "steps: root test" d "[{'op':'test','path':'/b','value':[1,2]}]" 0 5 "{'a':1,'b':[1,2],'c':{'d':3}}" "patch op 0 (test): patch exceeds max-steps")
+      (ck-limit "steps: root test of an object" d "[{'op':'test','path':'/c','value':{'d':3}}]" 0 5 "{'a':1,'b':[1,2],'c':{'d':3}}" "patch op 0 (test): patch exceeds max-steps")
+      (ck-limit "steps: root test of a different value" d "[{'op':'test','path':'/a','value':2}]" 0 3 "patch op 0 (test): test failed: values differ" "patch op 0 (test): patch exceeds max-steps")
+      (ck-limit "steps: root copy into a scalar" d "[{'op':'copy','from':'/a','path':'/a/x'}]" 0 3 "patch op 0 (copy): token 'x' applied to a value that is not an object or array" "patch op 0 (copy): patch exceeds max-steps")
+      (ck-limit "steps: root move" d "[{'op':'move','from':'/b','path':'/z'}]" 0 9 "{'a':1,'c':{'d':3},'z':[1,2]}" "patch op 0 (move): patch exceeds max-steps")
+      (ck-limit "steps: root copy" d "[{'op':'copy','from':'/b','path':'/z'}]" 0 7 "{'a':1,'b':[1,2],'c':{'d':3},'z':[1,2]}" "patch op 0 (copy): patch exceeds max-steps")
+      (ck-limit "steps: whole document" d "[{'op':'replace','path':'','value':7}]" 0 2 "7" "patch op 0 (replace): patch exceeds max-steps")
+      (ck-limit "steps: nested array insert" d "[{'op':'add','path':'/b/0','value':0}]" 0 6 "{'a':1,'b':[0,1,2],'c':{'d':3}}" "patch op 0 (add): patch exceeds max-steps")
+      (ck-limit "steps: nested object member" d "[{'op':'replace','path':'/c/d','value':0}]" 0 4 "{'a':1,'b':[1,2],'c':{'d':0}}" "patch op 0 (replace): patch exceeds max-steps")
+      (ck-limit "steps: nested remove" d "[{'op':'remove','path':'/c/d'}]" 0 3 "{'a':1,'b':[1,2],'c':{}}" "patch op 0 (remove): patch exceeds max-steps")
+      (ck-limit "steps: array root" arr "[{'op':'replace','path':'/2/a','value':0}]" 0 7 "[1,[2,3],{'a':0}]" "patch op 0 (replace): patch exceeds max-steps")
+      (ck-limit "steps: array root element" arr "[{'op':'remove','path':'/1/0'},{'op':'add','path':'/-','value':5}]" 0 14 "[1,[3],{'a':4},5]" "patch op 1 (add): patch exceeds max-steps")
+      (ck-qlimit "$[?!@]" (pj "[-1]") 0 3 "[]")
+      (ck-qlimit (cat "$[?!(@." (th/rep "k" 70) " != 'a')]") (pj "[{'k':1}]") 0 5 "[]")
+      (ck-qlimit "$[?@.x]" (pj "{'b':1}") 0 4 "[]")
+      (ck-qlimit "$[?!@.c][?@<2]" (pj "{'a':1}") 0 6 "[]")
+      (ck-qlimit "$..[-1]" (pj "['e']") 0 5 "['e']")
+      (ck-qlimit "$..[4]" (pj "0") 0 2 "[]")
+      (ck "long member names are charged before the nesting check"
+          (match (jp/jpath-opts 4096 1 9 3)
+            ((res/Err _) nil)
+            ((res/Ok o) (match (jp/jpath-query-opts "$[0][?@.b < 3]" (pj (cat "[{'" (th/rep "k" 70) "':1}]")) o)
+                          ((res/Ok _) nil) ((res/Err e) (equal e "jsonpath: query exceeds max-steps (3)"))))))
+      (ck-qlimit "$[?@.a]" docs 0 14 "[{'a':1}]")
+      (ck-qlimit "$[?!@.a || @.b]" docs 0 18 "[[{'a':9},'s'],{'b':{'a':2}},5]")
+      (ck-qlimit "$[?!(@.a || @.b)]" docs 0 21 "[[{'a':9},'s'],5]")
+      (ck-qlimit "$.h[?@.a]" docs 0 10 "[{'a':9}]")
+      (ck-qlimit "$..[?@.zz]" docs 0 52 "[]")
+      (ck-qlimit "$..[?@.a]" docs 0 55 "[{'a':1},{'a':9},{'a':2}]"))))
+
+;; Node budget: inserted values fit their exact size and fail one node below; removed, tested and moved values are free.
+(def- t-limit-nodes ((tl Tally)) -> Tally
+  (let ((d (root-doc)) (arr (pj "[1,[2,3],{'a':4}]")) (docs (pj "{'k':{'a':1},'i':{'a':2},'h':[{'a':9},{'a':8},'s']}")))
+    (->> tl
+      (ck-limit "nodes: second root add" d "[{'op':'add','path':'/y','value':0},{'op':'add','path':'/z','value':0}]" 1 2 "{'a':1,'b':[1,2],'c':{'d':3},'y':0,'z':0}" "patch op 1 (add): patch inserts more than max-nodes")
+      (ck-limit "nodes: root add of a flat container" d "[{'op':'add','path':'/z','value':[1,2,3]}]" 1 4 "{'a':1,'b':[1,2],'c':{'d':3},'z':[1,2,3]}" "patch op 0 (add): patch inserts more than max-nodes")
+      (ck-limit "nodes: root replace by a nested container" d "[{'op':'replace','path':'/a','value':{'x':[1,2]}}]" 1 4 "{'a':{'x':[1,2]},'b':[1,2],'c':{'d':3}}" "patch op 0 (replace): patch inserts more than max-nodes")
+      (ck-limit "nodes: root copy of an object" d "[{'op':'copy','from':'/c','path':'/z'}]" 1 2 "{'a':1,'b':[1,2],'c':{'d':3},'z':{'d':3}}" "patch op 0 (copy): patch inserts more than max-nodes")
+      (ck-limit "nodes: whole document" d "[{'op':'add','path':'','value':{'n':1}}]" 1 2 "{'n':1}" "patch op 0 (add): patch inserts more than max-nodes")
+      (ck-limit "nodes: nested array insert" d "[{'op':'add','path':'/b/-','value':0},{'op':'add','path':'/b/-','value':[5]}]" 1 3 "{'a':1,'b':[1,2,0,[5]],'c':{'d':3}}" "patch op 1 (add): patch inserts more than max-nodes")
+      (ck-limit "nodes: nested object member" d "[{'op':'add','path':'/c/e','value':[0]},{'op':'replace','path':'/c/e','value':1}]" 1 3 "{'a':1,'b':[1,2],'c':{'d':3,'e':1}}" "patch op 1 (replace): patch inserts more than max-nodes")
+      (ck-limit "nodes: array root" arr "[{'op':'replace','path':'/0','value':0},{'op':'add','path':'/1/0','value':{}}]" 1 2 "[0,[{},2,3],{'a':4}]" "patch op 1 (add): patch inserts more than max-nodes")
+      (ck-limit "nodes: array root element member" arr "[{'op':'add','path':'/2/b','value':0},{'op':'add','path':'/2/c','value':0}]" 1 2 "[1,[2,3],{'a':4,'b':0,'c':0}]" "patch op 1 (add): patch inserts more than max-nodes")
+      (ck-both-opts "nodes: remove, test and move are free" d "[{'op':'remove','path':'/a'},{'op':'test','path':'/b','value':[1,2]},{'op':'move','from':'/b','path':'/z'}]" (tight 1 1) "{'c':{'d':3},'z':[1,2]}")
+      (ck-qlimit "$[?@.a]" docs 1 2 "[{'a':2},{'a':1}]")
+      (ck-qlimit "$.h[?@.a]" docs 1 2 "[{'a':9},{'a':8}]")
+      (ck-qlimit "$[?!(@.a || @.b)]" docs 1 1 "[[{'a':9},{'a':8},'s']]")
+      (ck-qlimit "$.h[?(@.a || @.b) && @.a]" docs 1 2 "[{'a':9},{'a':8}]")
+      (ck-qlimit "$..[?@.a]" docs 1 4 "[{'a':2},{'a':1},{'a':9},{'a':8}]"))))
+
+;; k nested one-element arrays around 1.
+(def- nest-text ((k i64) (acc str)) -> str (if (fx<= k 0) acc (nest-text (fx- k 1) (cat "[" acc "]"))))
+
+;; Nesting budget: the target depth plus the value's own depth fits exactly and fails one level below.
+(def- t-limit-depth ((tl Tally)) -> Tally
+  (let ((d (root-doc)) (deep (pj "{'a':[[[1]]]}")) (over-add "patch op 0 (add): patch nests deeper than max-depth") (docs (pj "{'k':{'a':1},'h':[{'a':9,'b':{'a':1}}]}")))
+    (->> tl
+      (ck-limit "depth: root add of a container" d "[{'op':'add','path':'/z','value':[[1]]}]" 2 3 "{'a':1,'b':[1,2],'c':{'d':3},'z':[[1]]}" over-add)
+      (ck-limit "depth: whole document" d "[{'op':'add','path':'','value':{'n':{'m':1}}}]" 2 2 "{'n':{'m':1}}" over-add)
+      (ck-limit "depth: nested scalar" d "[{'op':'add','path':'/c/e','value':1}]" 2 2 "{'a':1,'b':[1,2],'c':{'d':3,'e':1}}" over-add)
+      (ck-limit "depth: nested flat container" d "[{'op':'add','path':'/c/e','value':[1]}]" 2 3 "{'a':1,'b':[1,2],'c':{'d':3,'e':[1]}}" over-add)
+      (ck-limit "depth: copy" d "[{'op':'copy','from':'/c','path':'/b/0'}]" 2 3 "{'a':1,'b':[{'d':3},1,2],'c':{'d':3}}" "patch op 0 (copy): patch nests deeper than max-depth")
+      (ck-limit "depth: copy of nested arrays" deep "[{'op':'copy','from':'/a','path':'/a/0/0/0'}]" 2 7 "{'a':[[[[[[1]]],1]]]}" "patch op 0 (copy): patch nests deeper than max-depth")
+      (ck-limit "depth: move" d "[{'op':'move','from':'/b','path':'/c/e'}]" 2 3 "{'a':1,'c':{'d':3,'e':[1,2]}}" "patch op 0 (move): patch nests deeper than max-depth")
+      (ck-limit "depth: value of 24 levels under the root" d (cat "[{'op':'add','path':'/z','value':" (nest-text 24 "1") "}]") 2 25 "{'a':1,'b':[1,2],'c':{'d':3},'z':[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]}" over-add)
+      (ck-limit "depth: value of 25 levels under a member" d (cat "[{'op':'add','path':'/c/z','value':" (nest-text 25 "1") "}]") 2 27 "{'a':1,'b':[1,2],'c':{'d':3,'z':[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]}}" over-add)
+      (ck-limit "depth: array root" (pj "[[1]]") "[{'op':'add','path':'/0/0','value':{'x':2}}]" 2 3 "[[{'x':2},1]]" over-add)
+      (ck-qlimit "$[*][?@.a]" docs 2 2 "[{'a':9,'b':{'a':1}}]")
+      (ck-qlimit "$.h[0][?@['a','b']]" docs 2 4 "[{'a':1}]")
+      (ck-qlimit "$..[?@.zz]" docs 2 4 "[]")
+      (ck-qlimit "$..[0]" (pj "{'a':{'b':{'c':{'d':[]}}}}") 2 4 "[]")
+      (ck-qlimit "$..[?@.zz]" (pj "[[[]],[[1]]]") 2 3 "[]"))))
+
+;; Smallest canonical-key cap in [k, 400] that fits v, or -1.
+(def- min-key-cap ((v jp/JVal) (k i64)) -> i64
+  (cond ((fx> k 400) -1) ((null (jpt/json-canonical-key v k)) (min-key-cap v (fx+ k 1))) (t k)))
+
+;; Prepends path step k.
+(def- step-cons ((k jp/JStep) (ks (list jp/JStep))) -> (list jp/JStep) (cons k ks))
+
+;; Path steps holding integers of every width and sign, and an escaped name.
+(def- wide-steps () -> (list jp/JStep)
+  (step-cons 0 (step-cons 9 (step-cons 10 (step-cons 99 (step-cons 100 (step-cons -1 (step-cons -9 (step-cons -10
+    (step-cons 1152921504606846975 (step-cons -1152921504606846976 (step-cons "it's" nil))))))))))))
+
+;; The normalized path of wide-steps.
+(def- wide-path () -> str
+  "$[0][9][10][99][100][-1][-9][-10][1152921504606846975][-1152921504606846976]['it\\'s']")
+
+;; Merge patches, canonical keys and normalized paths keep their exact text and budgets.
+(def- t-direct-text ((tl Tally)) -> Tally
+  (let ((a (pj "{'k':{'x':1,'y':[1]},'s':'t','z':1}")) (b (pj "{'k':{'x':2,'y':[1]},'s':'u','w':{'q':[null]}}"))
+        (ks (pj "[1,-20,2.0,2.5,null,true,'s',{'b':false,'a':[]},12345678901234567890]")))
+    (->> tl
+      (ck "merge diff lists removals as null" (equal (match (jpt/json-merge-diff a b) ((res/Ok v) (sj v)) ((res/Err e) e)) (th/swap-json-quotes "{'k':{'x':2},'s':'u','w':{'q':[null]},'z':null}")))
+      (ck "merge diff replays" (match (jpt/json-merge-diff a b) ((res/Ok p) (match (jpt/json-merge-patch a p) ((res/Ok v) (jp/jval-identical? v b)) (_ nil))) (_ nil)))
+      (ck "merge diff rejects a null member" (res/err-p (jpt/json-merge-diff a (pj "{'s':null}"))))
+      (ck "canonical key text" (equal (match (jpt/json-canonical-key ks 1000) (k (if (null k) "" k))) "[i1,i-20,i2,d2.5,n,t,s1:s,{s1:a=[],s1:b=f},i12345678901234567890]"))
+      (ck (cat "canonical key cap " (str (min-key-cap ks 1))) (fx= (min-key-cap ks 1) 125))
+      (ck "canonical key cap of a short integer" (fx= (min-key-cap (jp/JInt 1) 1) 2))
+      (ck "normalized path of integers of every width"
+          (equal (match (jp/jpath-format-path (wide-steps)) ((res/Ok s) s) ((res/Err e) e)) (wide-path)))
+      (ck "normalized path size is exact" (fx= (jptxt/steps-bytes (wide-steps) 1 1000) (len (wide-path)))))))
+
+;; LCS edit scripts match the reference table, ties included.
+(def- t-lcs-words ((tl Tally)) -> Tally
+  (ck "jpatch-diff equals the reference LCS table across row word sizes" (lr-sizes? (list 1 2 7 57 58 59 60 61 117 118 119 130) 20260101) tl))
+
 ;; Runs the suite and returns ALL_TESTS_PASSED or raises with the failing checks.
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
@@ -973,7 +1350,16 @@
               (t-review)
               (t-nested-filter-o1-stack)
               (t-codec-fast)
-              (t-swar-bounds))))
+              (t-swar-bounds)
+              (t-direct-filters)
+              (t-logic-filters)
+              (t-direct-patch)
+              (t-root-object)
+              (t-limit-steps)
+              (t-limit-nodes)
+              (t-limit-depth)
+              (t-direct-text)
+              (t-lcs-words))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "jsonpath_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"

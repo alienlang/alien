@@ -7,7 +7,7 @@
           byte-in? byte-is? name-char-len name-end blank?
           parse-opt-int parse-int scan-number parse-string cmp-op-at
           fn-result fn-name-end fn-id fn-params slice-norm
-          utf8-count POk PFail hex4 utf8-encode f64-integral? f64-floor-exact)
+          utf8-count POk PFail str-scan-run hex4 utf8-encode f64-integral? f64-floor-exact)
   (import json_scan :as scan)
   (import common_util :as _cu)
 
