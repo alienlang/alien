@@ -74,8 +74,10 @@
              (b1 (if (and (eq (at hdr-nd 0) 'list) (pairp (at hdr-nd 1)) (pairp (cdr (at hdr-nd 1))))
                    (put bound '__xaf_fn_tparams__
                      (xaf-bind-tparams-map (cdr (at hdr-nd 1)) (get-or bound '__xaf_fn_tparams__ (map))))
-                   bound)))
-        (bind (bchg bnd2) (xaf-xform-type-node (xaf-item-node base-it) b1 flags)
+                   bound))
+             (fld-nd (if (fx= n 4) (xaf-item-node (nth 3 items)) nil))
+             (fld (if (and (not (null fld-nd)) (xaf-is-sym-node fld-nd)) (at fld-nd 2) "val")))
+        (bind (bchg bnd2) (xaf-xform-type-node (xaf-item-node base-it) (put b1 fld t) flags)
           (let* ((base-it2 (if bchg (xaf-item-with-node base-it bnd2) base-it))
                  (items2 (if (fx= n 4)
                            (list hd-it hdr-it base-it2 (nth 3 items))

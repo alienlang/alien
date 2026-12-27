@@ -2886,7 +2886,32 @@
       (xaf-st-case "par-let-lhs-refinement-unshadowed-flattens"
         "(def f () -> i64\n  (let ((x 1))\n    (let ((y 2)\n          ((a (i64 p (= p x))) 1))\n      (+ a x y))))\n"
         "(def f () -> i64\n  (let* ((x 1)\n         (y 2)\n         ((a (i64 p (= p x))) 1))\n    (+ a x y)))\n"
-        all))))
+        all)
+      (xaf-st-header-scope
+        (list (list "def-param-t" "(def f (t (x " ")) -> i64 x)\n")
+          (list "def-return-t" "(def f (t (x i64)) -> " " x)\n")
+          (list "lambda-param-t" "(def f () (lambda (t (x " ")) x))\n")
+          (list "lambda-return-t" "(def f () (lambda (t x) -> " " x))\n")
+          (list "bind-t" "(def f () (bind (t (x " ")) (values nil 0) x))\n")
+          (list "mvlet-t" "(def f () (mv-let (t (x " ")) (values nil 0) x))\n")
+          (list "struct-t" "(struct S (t bool) (x " "))\n")
+          (list "struct-grouped-t" "(struct S ((t bool) (x " ")))\n")
+          (list "data-t" "(data D (C (t bool) (x " ")))\n")
+          (list "trait-t" "(trait (C a) (m ((self a) (t bool) (x " ")) -> i64))\n")
+          (list "trait-return-t" "(trait (C a) (m ((self a) (t bool) (x i64)) -> " "))\n")
+          (list "impl-t" "(trait (C a) (m ((self a) (t bool) (x i64)) -> i64))\n(struct S (v i64))\n(impl (C S) (def m ((self S) (t bool) (x " ")) -> i64 x))\n")
+          (list "let-t" "(def f () (let (((t " ") 1)) t))\n")
+          (list "letstar-t" "(def f () (let* ((y 2) ((t " ") y)) (g t y)))\n")
+          (list "parlet-t" "(def f () (par-let (((t " ") 1) (y 2)) (g t y)))\n")
+          (list "ifsome-cond" "(def f (x)\n  (if-some (((cond " ") x)) (g cond) 0))\n")
+          (list "whensome-cond" "(def f (x)\n  (when-some (((cond " ") x)) (g cond)))\n")
+          (list "newtype-t" "(newtype W " " t)\n")) all))))
+
+;; Check that an if-chain in a refinement stays an if-chain when the same header binds t or cond (cases: name, before, after).
+(def- xaf-st-header-scope ((cases (list (list str))) (flags vec)) -> bool (!io)
+  (or (null cases)
+      (let* ((c (car cases)) (src (cat (cadr c) "(i64 q (if (> q 0) 1 (if (< q 0) nil 1)))" (nth 2 c))))
+        (and (xaf-st-unchanged (cat "annotation-header-" (car c)) src flags) (xaf-st-header-scope (cdr cases) flags)))))
 
 ;; Verify `xaf-format-source` succeeds, rewrites when `want-chg`, contains `needle`, and is fixed-point idempotent.
 (def- xaf-st-check-idem ((src str) (flags vec) (want-chg bool) (needle str)) -> bool
@@ -2971,5 +2996,5 @@
            (xaf-run-wave-t21-self-tests)
            (xaf-run-wave-t21a-self-tests))))
     (if ok
-      (progn (print "[PASS] alien-fmt self-test: 319/319 cases passed") 0)
+      (progn (print "[PASS] alien-fmt self-test: 337/337 cases passed") 0)
       (progn (print "[FAIL] alien-fmt self-test failed") (error "alien-fmt self-test failed")))))
