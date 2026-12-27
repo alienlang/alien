@@ -348,11 +348,8 @@
   (def- (chan-ctrl-owner-dead a) ((worker (pid (BoundedFrame a))) (reason sym) (sent bool)) -> bool !actors
     (recv-match
       ((ChanCredit from _) :when (equal from worker)
-       (if sent
-         (chan-ctrl-owner-dead worker reason t)
-         (progn
-           (send worker (BoundedAbort reason))
-           (chan-ctrl-owner-dead worker reason t))))
+       (if sent nil (send worker (BoundedAbort reason)))
+       (chan-ctrl-owner-dead worker reason t))
       ((ChanDrained from) :when (equal from worker)
        (chan-ctrl-owner-dead worker reason t))
       ((list 'down from _) :when (equal from worker) t)))
@@ -381,9 +378,7 @@
       ((ChanDrained from) :when (equal from worker)
        (chan-ctrl-joining owner worker t))
       ((list 'down from reason) :when (equal from worker)
-       (if (and drained (eq reason 'normal))
-         (send owner (ChanAck (self) t))
-         (send owner (ChanAck (self) (make-sessionclosed reason))))
+       (send owner (ChanAck (self) (if (and drained (eq reason 'normal)) t (make-sessionclosed reason))))
        t)
       ((list 'down from _) :when (equal from owner) t)))
 
@@ -407,14 +402,10 @@
       ((ChanCredit from count) :when (equal from worker)
        (chan-ctrl-loop owner worker (fx+ credits count) pending-send waiting-close))
       ((list 'down from reason) :when (equal from worker)
-       (cond
-         (waiting-close
-          (send owner (ChanAck (self) (make-sessionclosed reason)))
-          t)
-         ((pending-send-p pending-send)
-          (send owner (ChanAck (self) (make-sessionclosed reason)))
-          (chan-ctrl-dead owner reason))
-         (t (chan-ctrl-dead owner reason))))
+       (if (or waiting-close (pending-send-p pending-send))
+         (send owner (ChanAck (self) (make-sessionclosed reason)))
+         nil)
+       (if waiting-close t (chan-ctrl-dead owner reason)))
       ((list 'down from reason) :when (equal from owner)
        (if (fx> credits 0)
          (progn
