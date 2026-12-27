@@ -395,4 +395,5 @@
       ((equal op "cat") "str-cat")
       ((equal op "slice") "str-slice-bytes")
       ((equal op "from-int") "int->str")
+      ((equal op "starts-with") "str-starts-with?")
       (t (cat "str-" op)))))

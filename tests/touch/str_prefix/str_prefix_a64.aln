@@ -1,0 +1,20 @@
+;;; tests/touch/str_prefix/str_prefix_a64.aln -- AArch64 driver for str_prefix_cases: direct ARM64 and C11 AOT under
+;;; qemu-aarch64. It links ../test_arm64_struct_vec_parity.c for the start code, the storage and the two vtables.
+
+(import touch_abi :only (abi-off))
+(import str_prefix_cases :as sp)
+
+(extern-c c-mem "am_parity_mem" ((i i32)) -> c-ptr)
+(extern-c c-ctx "am_parity_ctx" ((i i32)) -> c-ptr)
+(extern-c c-arena "am_parity_arena" ((i i32)) -> c-ptr)
+(extern-c c-words "am_parity_words" () -> c-ptr)
+(extern-c c-vtable "am_parity_vtable" ((i i32)) -> c-ptr)
+
+;; Vtable which (0 direct ARM64, 1 C11) as an engine.
+(def- engine ((name str) (which i64)) -> sp/Engine !ffi
+  (sp/make-engine name (ffi-read-ptr (c-vtable which) (abi-off "AmAotVTable" "fn_update"))))
+
+;; Each area holds 65,536 bytes, so 65,528 is the longest string with its header.
+(def main () -> i64 (!io !ffi)
+  (sp/run-cases (sp/make-bench (c-mem 0) (c-mem 1) 65536 (c-arena 0) 0 (c-ctx 0) (c-words))
+                (list (engine "direct ARM64" 0) (engine "C11 AOT (AArch64)" 1)) 65528 20000))

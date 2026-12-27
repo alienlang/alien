@@ -1,9 +1,10 @@
 ;;; Structural equality in Wasm. Mirrors val_eq_rec in am_vm.c, including
 ;;; its work charge before the identity fast path and tail walks of lists.
+;;; Also the string prefix test, which no shared runtime import offers.
 ;;; Reads cur_ctx from global 3 and cur_err from global 4.
 (module touch.aot_wasm32_eq
   (import touch.aot_wasm32_enc :as w)
-  (export build-eq build-eq-immediate)
+  (export build-eq build-eq-immediate build-str-starts)
 
   ;; Concatenate instruction fragments into a single Wasm body fragment.
   (def- seq ((xs (list str)) (buf !strbuf)) -> str
@@ -102,6 +103,33 @@
                           (g 3) (k 6) (o (w/OP-I32-GT-U)) (ret-if 9)
                           (ptr obj trap 0 4) (ptr obj trap 1 5)
                           (eq-pair trap self) (eq-aggregate trap self) (o (w/OP-END)) (o (w/OP-END))))))
+      (cat (w/u32-leb (len body)) body)))
+
+  ;; Resolve string argument arg into dst, or trap with AM_ERR_INVALID.
+  (def- str-ptr ((obj i64) (trap i64) (arg i64) (dst i64)) -> str
+    (code (list (g arg) (k 2) (u (w/OP-CALL) obj) (tee dst) (o (w/OP-I32-EQZ)) (trap-if trap -1))))
+  ;; Load the byte of string p at offset i.
+  (def- str-byte ((p i64) (i i64)) -> str
+    (code (list (g p) (g i) (o (w/OP-I32-ADD)) (mem (w/OP-I32-LOAD8-U) 0 8))))
+  ;; Emit __w_str_starts(text:i64, prefix:i64) -> i64, equal to am_rt_str_starts_with. Only apps that use the
+  ;; operator link it. The work charge comes first and does not depend on where the strings differ.
+  ;; Locals: 2=text, 3=prefix, 4=n (-1 when the prefix is longer), 5=i (4 i32), 6=work (1 i64).
+  (def build-str-starts ((trap i64) (obj i64)) -> str
+    (let ((body (code (list (bytes-byte 2) (bytes-byte 4) (o (w/VAL-I32)) (bytes-byte 1) (o (w/VAL-I64))
+                          (str-ptr obj trap 0 2) (str-ptr obj trap 1 3)
+                          (g 3) (mem (w/OP-I32-LOAD) 2 4) (tee 4) (k -1)
+                          (g 4) (g 2) (mem (w/OP-I32-LOAD) 2 4) (o (w/OP-I32-LE-U)) (o (w/OP-SELECT)) (s 4)
+                          (gg 3) (mem (w/OP-I64-LOAD) 3 56)
+                          (g 4) (k 4) (o (w/OP-I32-SHR-U)) (k 0) (g 4) (k 0) (o (w/OP-I32-GE-S)) (o (w/OP-SELECT))
+                          (k 1) (o (w/OP-I32-ADD)) (o (w/OP-I64-EXTEND-I32-U)) (o (w/OP-I64-SUB)) (tee 6)
+                          (q 0) (o (w/OP-I64-LT-S)) (block (w/OP-IF))
+                          (gg 3) (q 0) (mem (w/OP-I64-STORE) 3 56) (k -5) (u (w/OP-CALL) trap) (o (w/OP-RETURN)) (o (w/OP-END))
+                          (gg 3) (g 6) (mem (w/OP-I64-STORE) 3 56)
+                          (g 4) (k 0) (o (w/OP-I32-LT-S)) (ret-if 9)
+                          (block (w/OP-LOOP)) (g 5) (g 4) (o (w/OP-I32-EQ)) (ret-if 17)
+                          (str-byte 2 5) (str-byte 3 5) (o (w/OP-I32-NE)) (ret-if 9)
+                          (g 5) (k 1) (o (w/OP-I32-ADD)) (s 5) (u (w/OP-BR) 0) (o (w/OP-END))
+                          (o (w/OP-UNREACHABLE)) (o (w/OP-END))))))
       (cat (w/u32-leb (len body)) body)))
 
   ;; Compare against an immediate: __w_eq_imm(a:i64, b:i64) -> i64.

@@ -638,7 +638,8 @@
       ((not (fx= n (bi/ctorinfo-arity ci))) (ExErr (p/AM-ERR-INVALID) (cat "constructor arity mismatch: " hd)))
       (t (ExOk (MEMkStruct (bi/ctorinfo-type-idx ci) (bi/ctorinfo-ctor-id ci) args)))))
   ;; Lower a call to a constructor, accessor, predicate, or user function in env via O(1) HAMT maps (cold ascii-lower retry for ctors only).
-  (def- lower-call-env ((hd str) (args (list MirExpr)) (n i64) (env FeEnv) (in-tail bool)) -> ExprRes (let ((ci (get-or (feenv-ctors env) hd nil)))
+  ;; An operator that came after apps could use its name is only tried last, so whatever an app defines under that name wins.
+  (def- lower-call-env ((hd str) (args (list MirExpr)) (n i64) (env FeEnv) (locals (list str)) (in-tail bool)) -> ExprRes (let ((ci (get-or (feenv-ctors env) hd nil)))
       (if (not (null ci)) (lower-ctor-ci ci hd args n) (let ((ai (get-or (feenv-accessors env) hd nil)))
           (if (not (null ai)) (if (fx= n 1) (ExOk (MEStructGet (car args) (bi/accessorinfo-field-idx ai) (bi/accessorinfo-type-idx ai)))
               (ExErr (p/AM-ERR-INVALID) (cat "accessor expects 1 arg: " hd))) (let ((pi (get-or (feenv-preds env) hd nil)))
@@ -647,8 +648,8 @@
                   (if (not (null fs)) (if (not (fx= n (len (fnsig-params fs)))) (ExErr (p/AM-ERR-INVALID) (cat "call arity mismatch: " hd))
                       (ExOk (MECall hd (fnsig-fn-idx fs) args in-tail (and in-tail (equal hd (feenv-current-fn env))))))
                     (let* ((lhd (sx/ascii-lower hd)) (ci2 (if (equal lhd hd) nil (get-or (feenv-ctors env) lhd nil))))
-                      (if (not (null ci2)) (lower-ctor-ci ci2 hd args n)
-                        (ExErr (p/AM-ERR-INVALID) (cat "unknown function or operator: " hd)))))))))))))
+                      (cond ((not (null ci2)) (lower-ctor-ci ci2 hd args n)) ((equal hd "str-starts-with?") (lower-starts-with hd args env locals))
+                        (t (ExErr (p/AM-ERR-INVALID) (cat "unknown function or operator: " hd))))))))))))))
   ;; Lower variadic +, -, * (and mob+/mob-/mob*) with fast 2-arg path and 128-arg nesting cap (out-of-line for Wasm32).
   (def- lower-variadic-arith ((op str) (args (list MirExpr)) (n i64)) -> ExprRes (cond
       ((fx< n 0) (lower-variadic-arith op args 0)) ((fx= n 2) (ExOk (MEBinOp op (car args) (car (cdr args)))))
@@ -656,6 +657,38 @@
       ((fx= n 1) (ExOk (if (equal op "-") (MEBinOp "-" (MEInt 0) (car args)) (car args))))
       ((fx= n 0) (cond ((equal op "+") (ExOk (MEInt 0))) ((equal op "*") (ExOk (MEInt 1))) (t (ExErr (p/AM-ERR-INVALID) "- expects >=1 args"))))
       (t (ExOk (fold-binop op (car args) (cdr args))))))
+  ;; Type of argument e as far as the front end knows it, else MTAny. Locals are untyped, so only a parameter of the
+  ;; current function that no inner binding hides has a type.
+  (def- arg-type ((e MirExpr) (env FeEnv) (locals (list str))) -> MirType (match e
+      ((MEVar nm) (let ((fs (get-or (feenv-fn-index env) (feenv-current-fn env) nil))) (if (null fs) (MTAny) (param-type nm (fnsig-params fs) locals))))
+      ((MECall nm _ _ _ _) (let ((fs (get-or (feenv-fn-index env) nm nil))) (if (null fs) (MTAny) (fnsig-ret-ty fs))))
+      ((MEStructGet _ fidx tidx) (cond ((fx= tidx 32000) (if (fx= fidx 7) (MTStr) (MTI59)))
+         (t (match (find-typedef-idx (feenv-types env) tidx) ((res/None) (MTAny))
+              ((res/Some td) (let ((fs (mirtypedef-fields td))) (if (fx< fidx (len fs)) (mirfield-ty (nth fidx fs)) (MTAny))))))))
+      ((MEPrim op _) (cond ((equal op "vec") (MTVec (MTAny)))
+         ((sx/str-in-list? op (list "vec-len" "mob-min" "mob-max" "mob-abs" "mob-clamp")) (MTI59))
+         ((sx/str-in-list? op (list "nilp" "pairp" "vecp" "strp" "intp" "structp")) (MTBool)) (t (MTAny))))
+      ((MENot _) (MTBool)) ((MEStructPred _ _ _) (MTBool)) (_ (infer-expr-type e (feenv-types env)))))
+  ;; Declared type of parameter nm, or MTAny when it is no parameter or an inner binding of that name hides it.
+  (def- param-type ((nm str) (ps (list MirParam)) (locals (list str))) -> MirType (cond ((null ps) (MTAny))
+      ((not (equal (mirparam-name (car ps)) nm)) (param-type nm (cdr ps) locals))
+      ((sx/str-in-list? nm (rest-after nm locals)) (MTAny)) (t (mirparam-ty (car ps)))))
+  ;; The names after the first nm in xs.
+  (def- rest-after ((nm str) (xs (list str))) -> (list str)
+    (cond ((null xs) nil) ((equal (car xs) nm) (cdr xs)) (t (rest-after nm (cdr xs)))))
+  ;; Source spelling of a type in a diagnostic.
+  (def- type-label ((ty MirType)) -> str (match ty ((MTNil) "nil") ((MTBool) "bool") ((MTI59) "i64") ((MTStr) "str") ((MTVNode) "VNode")
+      ((MTStyle) "Style") ((MTEffect) "Effect") ((MTEvent) "Event") ((MTAmstVal) "AmstVal") ((MTViewTree) "ViewTree")
+      ((MTList _) "list") ((MTVec _) "vec") ((MTPair _ _) "pair") ((MTRef _ nm) nm) ((MTAny) "any")))
+  ;; Error for argument number i, called what, of hd unless its type is str or known only at run time; "" when it may be a str.
+  (def- str-arg-error ((hd str) (i i64) (what str) (ty MirType)) -> str (match ty ((MTStr) "") ((MTAny) "")
+      (_ (cat hd " argument " (str i) " (" what ") must be str, got " (type-label ty)))))
+  ;; Lower (str-starts-with? text prefix).
+  (def- lower-starts-with ((hd str) (args (list MirExpr)) (env FeEnv) (locals (list str))) -> ExprRes
+    (if (not (fx= (len args) 2)) (ex-arity hd "2")
+      (let* ((e1 (str-arg-error hd 1 "text" (arg-type (car args) env locals)))
+             (e (if (equal e1 "") (str-arg-error hd 2 "prefix" (arg-type (car (cdr args)) env locals)) e1)))
+        (if (equal e "") (ExOk (MEStrOp "starts-with" args)) (ExErr (p/AM-ERR-INVALID) e)))))
   ;; Reverse a 1..3-element MirExpr list inline before falling back to rt_b_reverse, returning (values reversed len).
   (def- rev-mir-len ((xs (list MirExpr))) -> (values (list MirExpr) i64) (if (null xs) (values nil 0) (let ((r1 (cdr xs))) (if (null r1) (values xs 1)
           (let ((r2 (cdr r1))) (if (null r2) (values (cons (car r1) (cons (car xs) nil)) 2)
@@ -680,7 +713,7 @@
               (ExErr (p/AM-ERR-INVALID) (bi/opspec-err sp)))) ((res/None) (match (bi/strop-fixed-spec hd) ((res/Some sp)
                (if (fx= n (bi/opspec-arity sp)) (ExOk (MEStrOp (bi/opspec-op sp) args)) (ExErr (p/AM-ERR-INVALID) (bi/opspec-err sp))))
               ((res/None) (match (bi/prim-fixed-spec hd) ((res/Some sp) (if (fx= n (bi/opspec-arity sp)) (ExOk (MEPrim (bi/opspec-op sp) args))
-                    (ExErr (p/AM-ERR-INVALID) (bi/opspec-err sp)))) ((res/None) (lower-call-env hd args n env in-tail)))))))))))
+                    (ExErr (p/AM-ERR-INVALID) (bi/opspec-err sp)))) ((res/None) (lower-call-env hd args n env locals in-tail)))))))))))
   ;; Finish an LfList continuation once all element expressions have been lowered.
   (def- finish-list ((kind i64) (hd str) (es (list MirExpr)) (n i64) (env FeEnv) (locals (list str)) (in-tail bool) (stk (list LowFrame))) -> LowStep
     (cond ((fx= kind 0) (LsRet (MEPrim "vec" es) stk)) ((fx= kind 1) (LsRet (MEAnd es) stk)) ((fx= kind 2) (LsRet (MEOr es) stk))
@@ -922,7 +955,7 @@
       ((MEIf _ te ee) (let ((t1 (infer-expr-type te types)) (t2 (infer-expr-type ee types))) (if (mirtype-same? t1 t2) t1 (MTAny))))
       ((MEProgn es) (if (null es) (MTNil) (infer-expr-type (car (reverse es)) types)))
       ((MEBinOp op _ _) (if (sx/str-in-list? op (list "=" "<" "<=" ">" ">=")) (MTBool) (MTI59)))
-      ((MEStrOp op _) (cond ((or (equal op "byte-len") (equal op "codepoints")) (MTI59)) ((equal op "eq") (MTBool)) (t (MTStr)))) (_ (MTAny))))
+      ((MEStrOp op _) (cond ((or (equal op "byte-len") (equal op "codepoints")) (MTI59)) ((or (equal op "eq") (equal op "starts-with")) (MTBool)) (t (MTStr)))) (_ (MTAny))))
   ;; Resolve the root State MirType from State type def, init return annotation, or init body.
   (def- resolve-state-type ((types (list MirTypeDef)) (init-fn MirFn)) -> MirType (let ((rty (mirfn-ret-ty init-fn)))
       (match rty ((MTAny) (match (find-typedef types "State")

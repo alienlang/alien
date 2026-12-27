@@ -80,8 +80,8 @@
             ;; String and primitive arities, two bits per ID, least significant first.
             (if (or (= op 27) (= op 35))
               (progn
-                (if (>= c (if (= op 27) 6 17)) (return -22))
-                (if (> (+ b (bit-and (shr (if (= op 27) 0x7a5 0x1555aee56) (* c 2)) 3)) limit) (return -22))
+                (if (>= c (if (= op 27) 7 17)) (return -22))
+                (if (> (+ b (bit-and (shr (if (= op 27) 0x27a5 0x1555aee56) (* c 2)) 3)) limit) (return -22))
                 (continue)))
             (if (or (= op 1) (= op 20) (= op 30) (= op 33)) (continue))
             ;; Remaining known opcodes use three registers; VEC_SET also reads r[c+1].

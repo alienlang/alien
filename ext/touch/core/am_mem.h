@@ -76,15 +76,6 @@ static inline void *am_memcpy(void *dst, const void *src, size_t n) {
 #endif
 }
 
-static inline void *am_memmove(void *dst, const void *src, size_t n) {
-    if (n != 0) __builtin_memmove(dst, src, n);
-    return dst;
-}
-static inline void *am_memset(void *dst, int v, size_t n) {
-    if (n != 0) __builtin_memset(dst, v, n);
-    return dst;
-}
-
 static inline int am_memcmp(const void *a, const void *b, size_t n) {
 #if defined(__OPTIMIZE_SIZE__)
     return (n != 0) ? __builtin_memcmp(a, b, n) : 0;
@@ -101,6 +92,7 @@ static inline int am_memcmp(const void *a, const void *b, size_t n) {
     return 0;
 #endif
 }
+#define AM_MEM_BULK 0
 #else
 #if defined(AM_WASM_AOT_ONLY) && defined(__wasm32__) && defined(__wasm_bulk_memory__)
 /* memory.copy and memory.fill accept a zero length. */
@@ -108,33 +100,11 @@ static inline void *am_memcpy(void *dst, const void *src, size_t n) {
     __builtin_memcpy(dst, src, n);
     return dst;
 }
-static inline void *am_memmove(void *dst, const void *src, size_t n) {
-    __builtin_memmove(dst, src, n);
-    return dst;
-}
-static inline void *am_memset(void *dst, int v, size_t n) {
-    __builtin_memset(dst, v, n);
-    return dst;
-}
-#if defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)
-int am_memcmp(const void *a, const void *b, size_t n);
-#else
-AM_OUT_LINK int am_memcmp(const void *a, const void *b, size_t n) {
-    const uint8_t *pa = (const uint8_t *)a;
-    const uint8_t *pb = (const uint8_t *)b;
-    for (size_t i = 0; i < n; ++i) {
-        if (pa[i] != pb[i]) {
-            return (pa[i] < pb[i]) ? -1 : 1;
-        }
-    }
-    return 0;
-}
-#endif
+#define AM_MEM_BULK 1
 #elif defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)
 void *am_memcpy(void *dst, const void *src, size_t n);
 void *am_memmove(void *dst, const void *src, size_t n);
 void *am_memset(void *dst, int v, size_t n);
-int am_memcmp(const void *a, const void *b, size_t n);
 #else
 AM_OUT_LINK void *am_memcpy(void *dst, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dst;
@@ -165,13 +135,16 @@ AM_OUT_LINK void *am_memmove(void *dst, const void *src, size_t n) {
 
 AM_OUT_LINK void *am_memset(void *dst, int v, size_t n) {
     uint8_t *d = (uint8_t *)dst;
-    uint8_t b = (uint8_t)v;
     for (size_t i = 0; i < n; ++i) {
-        d[i] = b;
+        d[i] = (uint8_t)v;
     }
     return dst;
 }
+#endif
 
+#if defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)
+int am_memcmp(const void *a, const void *b, size_t n);
+#else
 AM_OUT_LINK int am_memcmp(const void *a, const void *b, size_t n) {
     const uint8_t *pa = (const uint8_t *)a;
     const uint8_t *pb = (const uint8_t *)b;
@@ -185,6 +158,17 @@ AM_OUT_LINK int am_memcmp(const void *a, const void *b, size_t n) {
 #endif
 #endif
 
+#ifdef AM_MEM_BULK
+static inline void *am_memmove(void *dst, const void *src, size_t n) {
+    if (AM_MEM_BULK || n) __builtin_memmove(dst, src, n);
+    return dst;
+}
+static inline void *am_memset(void *dst, int v, size_t n) {
+    if (AM_MEM_BULK || n) __builtin_memset(dst, v, n);
+    return dst;
+}
+#endif
+
 static inline bool am_ct_memeq(const uint8_t *a, const uint8_t *b, size_t n) {
     uint8_t diff = 0;
     for (size_t i = 0; i < n; ++i) {
@@ -196,6 +180,17 @@ static inline bool am_ct_memeq(const uint8_t *a, const uint8_t *b, size_t n) {
 /* ========================================================================= */
 /* Explicit little-endian wire readers/writers (zero unaligned struct casts) */
 /* ========================================================================= */
+
+/* Two's complement without implementation-defined casts. */
+static inline int64_t am_u64_to_i64(uint64_t u) {
+    if (u <= (uint64_t)INT64_MAX) return (int64_t)u;
+    return -(int64_t)(~u) - 1;
+}
+
+static inline int32_t am_u32_to_i32(uint32_t u) {
+    if (u <= 0x7FFFFFFFU) return (int32_t)u;
+    return -(int32_t)(~u) - 1;
+}
 
 #if (defined(AM_WASM_AOT_ONLY) && defined(__wasm32__)) || (!defined(__wasm__) && defined(__OPTIMIZE_SIZE__) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && (defined(__clang__) || defined(__GNUC__)))
 /* Little-endian unaligned loads/stores via __builtin_memcpy (zero UB/aliasing issues). */
@@ -226,19 +221,11 @@ static inline uint64_t am_rd_u64(const uint8_t *p) {
 }
 
 static inline int32_t am_rd_i32(const uint8_t *p) {
-    uint32_t u = am_rd_u32(p);
-    if (u <= 0x7FFFFFFFU) {
-        return (int32_t)u;
-    }
-    return -(int32_t)(0xFFFFFFFFU - u) - 1;
+    return am_u32_to_i32(am_rd_u32(p));
 }
 
 static inline int64_t am_rd_i64(const uint8_t *p) {
-    uint64_t u = am_rd_u64(p);
-    if (u <= 0x7FFFFFFFFFFFFFFFULL) {
-        return (int64_t)u;
-    }
-    return -(int64_t)(0xFFFFFFFFFFFFFFFFULL - u) - 1;
+    return am_u64_to_i64(am_rd_u64(p));
 }
 
 static inline void am_wr_u16(uint8_t *p, uint16_t v) {
@@ -259,13 +246,11 @@ static inline void am_wr_u64(uint8_t *p, uint64_t v) {
 }
 
 static inline void am_wr_i32(uint8_t *p, int32_t v) {
-    uint32_t u = (v >= 0) ? (uint32_t)v : (0xFFFFFFFFU - (uint32_t)(-(v + 1)));
-    am_wr_u32(p, u);
+    am_wr_u32(p, (uint32_t)v);
 }
 
 static inline void am_wr_i64(uint8_t *p, int64_t v) {
-    uint64_t u = (v >= 0) ? (uint64_t)v : (0xFFFFFFFFFFFFFFFFULL - (uint64_t)(-(v + 1)));
-    am_wr_u64(p, u);
+    am_wr_u64(p, (uint64_t)v);
 }
 #endif
 

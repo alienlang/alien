@@ -1,0 +1,200 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/str_prefix/test_str_prefix.aln -- (str-starts-with? text prefix) on every native engine.
+;;;
+;;; str_prefix_cases.aln holds the cases and the reference. This runner builds one app and checks it on the VM and the
+;;; C11 AOT (-O2, trapping UBSan, Valgrind), and on the direct ARM64 AOT under qemu-aarch64. Then it shows that the
+;;; checks can fail: an app with exchanged arguments on each engine, and faults in am_vm.c.
+;;; Last, a VM whose verifier predates the operator must refuse the app at load. Wasm runs in
+;;; tests/web/touch_wasm32_aot_test.aln.
+;;; Usage: build/alien-run --lib-dir lib tests/touch/str_prefix/test_str_prefix.aln SCRATCH_DIR
+
+(import sh :as sh)
+(import str :as s)
+(import touch.aot_arm64 :as a64)
+(import touch.aot_c11 :as c11)
+(import touch.bc_emit :as bc)
+
+;; An app whose update is the operator on its two arguments.
+(def- app-src ((call str)) -> str
+  (cat "(def init () -> i64 0)\n(def update ((text str) (prefix str)) (str-starts-with? " call "))\n"
+       "(def view ((s i64)) (v-text 1 (default-style) \"\"))\n"))
+
+(def- ok ((what str)) -> i64 !io (progn (print (cat "[PASS] " what)) 0))
+(def- fail ((what str)) -> i64 !io (progn (print (cat "[FAIL] " what)) 1))
+
+;; Run argv with a time limit: (status . output).
+(def- exec ((argv (list str))) -> (pair i64 str) !exec
+  (let ((r (sh/exec-timeout 300 nil argv nil))) (cons (at r 0) (cat (at r 1) (at r 2)))))
+
+;; Run every command until one fails.
+(def- all-ok ((what str) (cmds (list (list str)))) -> bool (!io !exec)
+  (or (null cmds)
+      (let ((r (exec (car cmds))))
+        (if (= (car r) 0) (all-ok what (cdr cmds))
+          (progn (print (cat "[FAIL] " what ": " (string-join (car cmds) " ") "\n" (cdr r))) nil)))))
+
+;; Write the app for every engine under dir with symbol stem adv: app.ambc, app.c (C11) and app.o (ARM64 ELF).
+(def- emit-app ((dir str) (call str)) -> bool (!io !fs !exec)
+  (let ((src (app-src call)))
+    (sh/mkdir-p dir)
+    (match (bc/bc-compile-src src)
+      ((bc/BcErr _ m) (= 0 (fail m)))
+      ((bc/BcOk b)
+       (write-file (cat dir "/app.ambc") b)
+       (match (a64/aot-arm64-compile-src src "adv_a64" (a64/TgtAndroidArm64) 0)
+         ((a64/AotArm64Err _ m) (= 0 (fail m)))
+         ((a64/AotArm64Ok o)
+          (write-file (cat dir "/app.o") o)
+          (let ((c (c11/aot-compile-src src "adv_c11")))
+            (if (c11/aot-err? c) (= 0 (fail (c11/aot-err-msg c)))
+              (progn (write-file (cat dir "/app.c") (c11/aot-ok-c c)) t)))))))))
+
+;; Typed Alien-S leaves of the core: (name source tier).
+(def- leaves () -> (list (vec str))
+  (list (vec "core" "lib/touch/am_core_leaf_s.aln" "-O2") (vec "aot" "lib/touch/am_core_aot_leaf_s.aln" "-O2")
+        (vec "vm" "ext/touch/core/am_vm_leaf_s.aln" "-O2") (vec "codec" "ext/touch/core/am_codec_leaf_s.aln" "-Os")
+        (vec "layout" "ext/touch/core/am_layout_leaf_s.aln" "-O2") (vec "reconcile" "ext/touch/core/am_reconcile_leaf_s.aln" "-O2")
+        (vec "reload" "lib/touch/am_core_reload_leaf_s.aln" "-O2") (vec "delta" "ext/touch/core/am_reload_leaf_s.aln" "-Os")))
+(def- leaf-cmd ((tgt str) (tier str) (src str) (obj str)) -> (list str)
+  (list "build/alien" "--alien-s" "--hidden" "--target" tgt tier "--verify-ir" "--file" src "--out-obj" obj))
+(def- leaf-cmds ((dir str) (tgt str) (ls (list (vec str)))) -> (list (list str))
+  (if (null ls) nil (cons (leaf-cmd tgt (at (car ls) 2) (at (car ls) 1) (cat dir "/leaf_" (at (car ls) 0) ".o")) (leaf-cmds dir tgt (cdr ls)))))
+(def- leaf-objs ((dir str) (ls (list (vec str)))) -> (list str)
+  (if (null ls) nil (cons (cat dir "/leaf_" (at (car ls) 0) ".o") (leaf-objs dir (cdr ls)))))
+
+(def- driver-cmd ((tgt str) (name str) (obj str)) -> (list str)
+  (list "build/alien" "--target" tgt "--lib-dir" "lib" "--lib-dir" "tests/touch/c11" "--lib-dir" "tests/touch/str_prefix"
+        "--strict-types" "--caps" "ffi,io,fs-ro,try" "-O2" "--file" (cat "tests/touch/str_prefix/" name ".aln") "--out-obj" obj))
+
+;; The core C sources other than am_vm.c, which the mutants replace.
+(def- core-names () -> (list str) (list "am_codec" "am_layout" "am_reconcile" "am_reload" "am_runtime"))
+(def- paths ((pre str) (xs (list str)) (post str)) -> (list str) (if (null xs) nil (cons (cat pre (car xs) post) (paths pre (cdr xs) post))))
+(def- cc-base ((clang str)) -> (list str)
+  (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core" "-DAM_TEST_VTABLES=V(adv_c11)"))
+
+;; Link a hosted driver from app C, one am_vm source or object, the leaf objects and the rest.
+(def- link-host ((clang str) (flags (list str)) (dir str) (app-c str) (vm str) (rest (list str)) (objs (list str)) (bin str)) -> (list str)
+  (append (cc-base clang)
+    (append flags
+      (append (list (cat dir "/drv.o") "tests/touch/touch_test_abi.c" app-c vm) (append rest (append objs (list "-lm" "-lpthread" "-o" bin)))))))
+
+;; The driver must succeed and say so.
+(def- must-pass ((label str) (argv (list str))) -> i64 (!io !exec)
+  (let ((r (exec argv)))
+    (if (and (= (car r) 0) (s/contains (cdr r) "[PASS]")) (ok (cat label ": " (s/trim (cdr r)))) (fail (cat label ":\n" (cdr r))))))
+
+;; The driver must fail with a report that starts with needle.
+(def- must-fail ((label str) (needle str) (argv (list str))) -> i64 (!io !exec)
+  (let ((r (exec argv)))
+    (cond ((and (= (car r) 1) (s/contains (cdr r) (cat "[FAIL] " needle)))
+           (ok (cat "control, " label ": " (s/trim (car (s/split-lines (cdr r)))))))
+          (t (fail (cat "control, " label ", was not caught as " needle " (status " (str (car r)) "):\n" (cdr r)))))))
+
+;; Replace the only occurrence of old in text.
+(def- swap ((text str) (old str) (new str)) -> str
+  (let ((i (string-find text old 0)))
+    (if (or (< i 0) (>= (string-find text old (+ i 1)) 0)) (error (cat "fault site is not unique: " old))
+      (cat (sub text 0 i) new (sub text (+ i (len old)) (len text))))))
+
+;; Faults in am_vm.c: (label old new).
+(def- faults () -> (list (vec str))
+  (list (vec "no length check" "    bool fits = pn <= tn;\n" "    bool fits = pn <= tn || tn != 0U;\n")
+        (vec "longer prefix accepted" "am_val_from_bool(fits && am_memcmp(t, p, pn) == 0)" "am_val_from_bool(!fits || am_memcmp(t, p, pn) == 0)")
+        (vec "equality instead" "    bool fits = pn <= tn;\n" "    bool fits = pn == tn;\n")
+        (vec "work per 8 bytes" "fits ? pn / 16U : 0U" "fits ? pn / 8U : 0U")
+        (vec "work of the text length" "fits ? pn / 16U : 0U" "fits ? tn / 16U : 0U")
+        (vec "a longer prefix pays for its length" "fits ? pn / 16U : 0U" "pn / 16U")
+        (vec "last byte skipped" "am_memcmp(t, p, pn) == 0" "am_memcmp(t, p, pn == 0U ? 0U : pn - 1U) == 0")
+        (vec "one byte too many" "am_memcmp(t, p, pn) == 0" "am_memcmp(t, p, pn + 1U) == 0")
+        (vec "exchanged arguments" "case AM_STR_STARTS_WITH: return am_rt_str_starts_with(ctx, w[0], w[1], err);"
+             "case AM_STR_STARTS_WITH: return am_rt_str_starts_with(ctx, w[1], w[0], err);")
+        (vec "wrong type accepted" "        return rt_err(ctx, err, AM_ERR_INVALID);\n    bool fits" "        return AM_FALSE;\n    bool fits")))
+
+;; Build and run each fault against the hosted driver.
+(def- run-faults ((clang str) (dir str) (text str) (fs (list (vec str))) (objs (list str))) -> i64 (!io !fs !exec !try)
+  (if (null fs) 0
+    (let* ((f (car fs)) (src (cat dir "/fault.c")) (obj (cat dir "/fault.o")) (bin (cat dir "/fault")))
+      (write-file src (swap text (at f 1) (at f 2)))
+      (+ (if (all-ok (at f 0)
+               (list (append (cc-base clang) (list "-O2" "-c" src "-o" obj))
+                     (link-host clang (list "-O2") dir (cat dir "/app.c") obj (paths (cat dir "/") (core-names) ".o") objs bin)))
+           (must-fail (at f 0) "VM" (list bin (cat dir "/app.ambc") "1000")) 1)
+         (run-faults clang dir text (cdr fs) objs)))))
+
+;; The verifier as it was before the operator: six string operations and their arities.
+(def- old-verifier ((text str)) -> str !try (swap (swap text "(if (= op 27) 7 17)" "(if (= op 27) 6 17)") "0x27a5" "0x7a5"))
+(def- check-old-vm ((clang str) (dir str) (htgt str) (objs (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((src (cat dir "/old_vm_leaf.aln")) (obj (cat dir "/old_vm_leaf.o")) (bin (cat dir "/old_vm")))
+    (write-file src (old-verifier (read-file "ext/touch/core/am_vm_leaf_s.aln")))
+    (if (all-ok "older verifier"
+          (list (leaf-cmd htgt "-O2" src obj)
+                (link-host clang (list "-O2") dir (cat dir "/app.c") (cat dir "/am_vm.o") (paths (cat dir "/") (core-names) ".o")
+                           (cons (car objs) (cons (cadr objs) (cons obj (cddr (cdr objs))))) bin)))
+      (+ (must-pass "older VM refuses the app" (list bin (cat dir "/app.ambc") "refuse"))
+         (must-fail "current VM does not refuse the app" "load of" (list (cat dir "/host") (cat dir "/app.ambc") "refuse")))
+      1)))
+
+;; VM and C11 AOT on the host.
+(def- check-host ((clang str) (dir str) (htgt str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((objs (leaf-objs dir (leaves))) (app (cat dir "/app.c")) (bc (cat dir "/app.ambc")) (bin (cat dir "/host"))
+         (rest (paths (cat dir "/") (core-names) ".o")) (srcs (paths "ext/touch/core/" (core-names) ".c"))
+         (compile (lambda ((n str)) -> (list str) (append (cc-base clang) (list "-O2" "-c" (cat "ext/touch/core/" n ".c") "-o" (cat dir "/" n ".o")))))
+         (san (cat dir "/host_ubsan")) (vg (sh/sys-which "valgrind")))
+    (if (not (all-ok "hosted build"
+               (append (cons (driver-cmd htgt "str_prefix_host" (cat dir "/drv.o")) (leaf-cmds dir htgt (leaves)))
+                 (append (map-list compile (cons "am_vm" (core-names)))
+                   (list (link-host clang (list "-O2") dir app (cat dir "/am_vm.o") rest objs bin)
+                         (link-host clang (list "-O1" "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") dir app "ext/touch/core/am_vm.c" srcs objs san)
+                         (link-host clang (list "-O2") dir (cat dir "/swapped/app.c") (cat dir "/am_vm.o") rest objs (cat bin "_swapped")))))))
+      1
+      (+ (must-pass "-O2" (list bin bc "200000"))
+         (must-pass "trapping UBSan" (list san bc "50000"))
+         (if (null vg) (progn (print "[SKIP] Valgrind: valgrind not found") 0)
+           (must-pass "Valgrind" (list vg "-q" "--error-exitcode=9" "--leak-check=no" bin bc "500")))
+         (must-fail "exchanged arguments in the bytecode" "VM" (list bin (cat dir "/swapped/app.ambc") "1000"))
+         (must-fail "exchanged arguments in the C11 app" "C11 AOT" (list (cat bin "_swapped") bc "1000"))
+         (run-faults clang dir (read-file "ext/touch/core/am_vm.c") (faults) objs)
+         (check-old-vm clang dir htgt objs)))))
+
+(def- map-list ((f (fn (str) (list str))) (xs (list str))) -> (list (list str))
+  (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
+
+;; Direct ARM64 and C11 AOT under qemu-aarch64, linked without a libc.
+(def- check-a64 ((clang str) (lld str) (qemu str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((d (cat dir "/a64")) (tgt "aarch64-linux") (three (list (car (leaves)) (cadr (leaves)) (nth 3 (leaves))))
+         (cc (lambda ((src str)) -> (list str)
+               (list clang "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding" "-mno-outline-atomics" "-fno-builtin"
+                     "-Wall" "-Wextra" "-Werror" "-ffunction-sections" "-fdata-sections" "-DAM_NO_HOST_ALLOC" "-DALIEN_TOUCH_AOT_ONLY"
+                     "-Iext/touch/core" "-c" src "-o" (cat d "/" (s/replace-all (s/replace-all src "/" "_") dir "") ".o"))))
+         (srcs (list "tests/touch/test_arm64_struct_vec_parity.c" "ext/touch/core/am_vm.c" "ext/touch/core/am_codec.c"
+                     "ext/touch/core/am_runtime.c" (cat dir "/app.c")))
+         (cmds (map-list cc srcs)) (objs (cons (cat d "/drv.o") (append (last-args cmds) (leaf-objs d three))))
+         (link (lambda ((app str)) -> (list str)
+                 (append (list lld "-static" "--gc-sections" "-e" "_start" app) (append objs (list "-o" (cat d "/run")))))))
+    (sh/mkdir-p d)
+    (if (not (all-ok "AArch64 build"
+               (cons (driver-cmd tgt "str_prefix_a64" (cat d "/drv.o")) (append (leaf-cmds d tgt three) (append cmds (list (funcall link (cat dir "/app.o"))))))))
+      1
+      (+ (must-pass "qemu-aarch64" (list qemu (cat d "/run")))
+         (if (all-ok "AArch64 control" (list (funcall link (cat dir "/swapped/app.o"))))
+           (must-fail "exchanged arguments in the ARM64 app" "direct ARM64" (list qemu (cat d "/run"))) 1)))))
+(def- last-args ((cmds (list (list str)))) -> (list str)
+  (if (null cmds) nil (cons (car (reverse (car cmds))) (last-args (cdr cmds)))))
+
+(def- host-target () -> str !exec
+  (let ((u (s/trim (cdr (exec (list "uname" "-sm"))))))
+    (cond ((equal u "Linux x86_64") "x86-64-linux") ((equal u "Linux aarch64") "aarch64-linux") (t ""))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((args (cdr (sys-argv))) (clang (sh/sys-which "clang")) (htgt (host-target)))
+    (cond
+      ((not (= (len args) 1)) (print-err "usage: test_str_prefix.aln SCRATCH_DIR") 2)
+      ((or (null clang) (equal htgt "")) (print "[SKIP] test_str_prefix: clang on Linux not found") 0)
+      (t
+       (let* ((dir (car args)) (lld (sh/sys-which "ld.lld")) (qemu (sh/find-qemu-aarch64))
+              (fails (if (not (and (emit-app dir "text prefix") (emit-app (cat dir "/swapped") "prefix text"))) 1
+                       (+ (check-host clang dir htgt)
+                          (if (or (null lld) (null qemu)) (progn (print "[SKIP] direct ARM64: ld.lld or qemu-aarch64 not found") 0)
+                            (check-a64 clang lld qemu dir))))))
+         (print (if (= fails 0) "[PASS] test_str_prefix" (cat "[FAIL] test_str_prefix: " (str fails) " failure(s)")))
+         (if (= fails 0) 0 1))))))

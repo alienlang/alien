@@ -232,6 +232,10 @@ extension " app-name "Runtime {\n  public static func mkStr(_ ctx: ExecCtx, _ by
   public static func strEq(_ ctx: ExecCtx, _ a: AlienVal, _ b: AlienVal) throws -> AlienVal {
     guard case .strVal(let sa) = a, case .strVal(let sb) = b else {\n      throw AlienTrap(AmStatus.errInvalid)\n    }
     try ctx.chargeWork(1 + Swift.Int64(sa.bytes.count / 16))\n    return .boolVal(sa.bytes == sb.bytes)\n  }
+  public static func strStartsWith(_ ctx: ExecCtx, _ a: AlienVal, _ b: AlienVal) throws -> AlienVal {
+    guard case .strVal(let s) = a, case .strVal(let p) = b else {\n      throw AlienTrap(AmStatus.errInvalid)\n    }
+    let n = p.bytes.count\n    try ctx.chargeWork(1 + Swift.Int64(n <= s.bytes.count ? n / 16 : 0))
+    return .boolVal(s.bytes.starts(with: p.bytes))\n  }
   public static func strCat(_ ctx: ExecCtx, _ a: AlienVal, _ b: AlienVal) throws -> AlienVal {
     guard case .strVal(let sa) = a, case .strVal(let sb) = b else {\n      throw AlienTrap(AmStatus.errInvalid)\n    }
     let total = sa.bytes.count + sb.bytes.count\n    try ctx.chargeWork(1 + Swift.Int64(total / 16))

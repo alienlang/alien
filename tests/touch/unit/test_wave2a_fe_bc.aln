@@ -4,6 +4,7 @@
 (import touch.proto_ids :as p)
 (import touch.fe :as fe)
 (import touch.fe_sexpr :as sx)
+(import touch.fe_builtins :as bi)
 (import touch.fe_emit :as fem)
 (import touch.bc_emit :as bc)
 (import touch.aot_c11 :as aot)
@@ -973,11 +974,98 @@
                            (match r-ty100 ((fe/FeOk m) (fx> (len (fem/fe-emit-native-alien m)) 100)) ((fe/FeErr _ _) nil))))))))))))
 
 ;; Keep generated AMBC and temporary driver files in the caller's scratch directory.
+;; An app whose helper g has a text parameter, an integer, an unannotated value and the State, and body e.
+(def- src-prefix ((e str)) -> str
+  (cat "(struct State (q str) (n i64) (tags (vec str)))\n(def- size ((a str)) -> i64 (str-byte-len a))\n"
+       "(def init () -> State (make-State \"a\" 0 (vec)))\n(def- g ((s State) (title str) (n i64) u) -> bool " e ")\n"
+       "(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) -> VNode (v-text 1 (default-style) (if (g s \"abc\" 3 1) \"y\" \"n\")))\n"))
+
+;; Rejected calls of str-starts-with?: (expression diagnostic).
+(def- prefix-rejects () -> (list (pair str str))
+  (list (cons "(str-starts-with? title n)" "argument 2 (prefix) must be str, got i64")
+        (cons "(str-starts-with? n title)" "argument 1 (text) must be str, got i64")
+        (cons "(str-starts-with? n n)" "argument 1 (text) must be str, got i64")
+        (cons "(str-starts-with? title 7)" "argument 2 (prefix) must be str, got i64")
+        (cons "(str-starts-with? nil title)" "argument 1 (text) must be str, got nil")
+        (cons "(str-starts-with? title (str-eq title title))" "argument 2 (prefix) must be str, got bool")
+        (cons "(str-starts-with? title (str-starts-with? title title))" "argument 2 (prefix) must be str, got bool")
+        (cons "(str-starts-with? title (size title))" "argument 2 (prefix) must be str, got i64")
+        (cons "(str-starts-with? (State-n s) title)" "argument 1 (text) must be str, got i64")
+        (cons "(str-starts-with? (State-tags s) title)" "argument 1 (text) must be str, got vec")
+        (cons "(str-starts-with? title (vec title))" "argument 2 (prefix) must be str, got vec")
+        (cons "(str-starts-with? s title)" "argument 1 (text) must be str, got state")
+        (cons "(str-starts-with? title (let ((k 1)) (+ k 1)))" "argument 2 (prefix) must be str, got i64")
+        (cons "(str-starts-with? title)" "str-starts-with? expects 2 args")
+        (cons "(str-starts-with? title title title)" "str-starts-with? expects 2 args")))
+(def- check-prefix-rejects ((xs (list (pair str str))) (fails i64)) -> i64 !io
+  (if (null xs) fails
+    (check-prefix-rejects (cdr xs) (+ fails (check-reject-has "str-starts-with?" (cdr (car xs)) (src-prefix (car (car xs))))))))
+
+;; Accepted calls. A binding hides a parameter's type, and an unannotated value is left to the run time.
+(def- check-prefix-accepts ((xs (list str)) (fails i64)) -> i64 !io
+  (if (null xs) fails
+    (check-prefix-accepts (cdr xs) (+ fails (check (cat "accepts " (car xs)) (fe/fe-ok? (fe/fe-compile (src-prefix (car xs)))))))))
+
+;; Whether b holds the word of STR_OP (27) with sub-opcode 6, from offset i on.
+(def- has-prefix-op? ((b str) (i i64)) -> bool
+  (and (<= (+ i 4) (len b)) (or (and (= (byte b i) 27) (= (byte b (+ i 3)) 6)) (has-prefix-op? b (+ i 4)))))
+;; The function that the body of function name calls, or "" when the body is no call.
+(def- called ((fns (list fe/MirFn)) (name str)) -> str
+  (cond ((null fns) "") ((equal (fe/mirfn-name (car fns)) name) (match (fe/mirfn-body (car fns)) ((fe/MECall nm _ _ _ _) nm) (_ "")))
+        (t (called (cdr fns) name))))
+
+;; An app with declaration decl whose helper g has a text parameter b and body e.
+(def- src-own ((decl str) (e str)) -> str
+  (cat decl "\n(struct State (q str))\n(def init () -> State (make-State \"a\"))\n(def update ((s State) (ev Event)) (cons s nil))\n"
+       "(def- g ((b str)) " e ")\n(def view ((s State)) -> VNode (progn (g \"x\") (v-text 1 (default-style) \"y\")))\n"))
+;; What the body of function name is: "ctor", "field", "pred", "call", or "" for anything else, such as an operator.
+(def- body-kind ((fns (list fe/MirFn)) (name str)) -> str
+  (cond ((null fns) "") ((not (equal (fe/mirfn-name (car fns)) name)) (body-kind (cdr fns) name))
+        (t (match (fe/mirfn-body (car fns)) ((fe/MEMkStruct _ _ _) "ctor") ((fe/MEStructGet _ _ _) "field") ((fe/MEStructPred _ _ _) "pred")
+             ((fe/MECall _ _ _ _ _) "call") (_ "")))))
+;; Whatever an app defines under the name of a later operator wins: (declaration expression kind). Before the operator
+;; these apps compiled, and with string fields one of them could otherwise compile to the operator.
+(def- own-names () -> (list (vec str))
+  (list (vec "(data D (str-starts-with? (a i64) (b i64)))" "(str-starts-with? 1 2)" "ctor")
+        (vec "(data D (str-starts-with? (a str) (b str)))" "(str-starts-with? b b)" "ctor")
+        (vec "(data D (str-starts-with? (a str)))" "(str-starts-with? b)" "ctor")
+        (vec "(struct str (starts-with? i64))" "(str-starts-with? (make-str 1))" "field")
+        (vec "(struct str (starts-with? str))" "(str-starts-with? (make-str b))" "field")
+        (vec "(struct str-starts (with? str))" "(str-starts-with? (make-str-starts b))" "field")
+        (vec "(struct Str (n i64) (starts-with? str))" "(str-starts-with? (make-Str 1 b))" "field")
+        (vec "(def- str-starts-with? ((a str) (b str)) a)" "(str-starts-with? b b)" "call")
+        (vec "(def- str-starts-with? ((a i64)) a)" "(str-starts-with? 4)" "call")))
+(def- check-own-names ((xs (list (vec str))) (fails i64)) -> i64 !io
+  (if (null xs) fails
+    (let* ((x (car xs)) (src (src-own (at x 0) (at x 1))) (r (fe/fe-compile src)))
+      (check-own-names (cdr xs)
+        (+ fails (check (cat "an app's own name wins: " (at x 0))
+                   (and (fe/fe-ok? r) (equal (body-kind (fe/mirmod-fns (fe/fe-ok-mir r)) "g") (at x 2)) (bc/bc-ok? (bc/bc-compile-src src)))))))))
+
+;; The front end and the bytecode of str-starts-with?.
+(def- test-str-prefix () -> i64 !io
+  (let* ((body "(str-starts-with? title (State-q s))") (m (fe/fe-compile (src-prefix body)))
+         (own (cat "(def- str-starts-with? ((prefix str) (text str) (n i64)) -> i64 (+ n 1))\n(def init () -> i64 (str-starts-with? \"a\" \"b\" 41))\n"
+                   "(def update ((s i64) (ev Event)) (cons s nil))\n(def view ((s i64)) (v-text 1 (default-style) \"\"))\n")))
+    (+ (check-prefix-rejects (prefix-rejects) 0)
+       (check-prefix-accepts (list body "(str-starts-with? u u)" "(let ((n (int->str n))) (str-starts-with? title n))"
+                                   "(if (str-starts-with? title \"x\") t (str-starts-with? (str-cat title \"y\") (int->str n)))") 0)
+       (check "bytecode holds STR_OP 6" (match (bc/bc-compile-src (src-prefix body)) ((bc/BcOk b) (has-prefix-op? b 0)) (_ nil)))
+       (check "other apps do not" (match (bc/bc-compile-src (src-prefix "(str-eq title (State-q s))")) ((bc/BcOk b) (not (has-prefix-op? b 0))) (_ nil)))
+       (check "emitted Alien source" (r15-contains? (fem/fe-emit-native-alien (fe/fe-ok-mir m)) "(str-starts-with? title "))
+       (check-own-names (own-names) 0)
+       (check-reject-has "the arity of an own accessor" "expects 1 arg" (src-own "(struct str (starts-with? str))" "(str-starts-with? b b)"))
+       ;; Tools that generate names treat these as reserved.
+       (check "the name is not reserved" (res/none-p (bi/strop-fixed-spec "str-starts-with?")))
+       ;; An app that already had a function of this name keeps calling it.
+       (check "an app's own function wins" (equal (called (fe/mirmod-fns (fe/fe-ok-mir (fe/fe-compile own))) "init") "str-starts-with?")))))
+
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let ((args (cdr (sys-argv))))
     (if (= (len args) 1)
       (let ((f1 (test-fe-bc (car args)))
             (f2 (test-sexpr-direct-pins))
-            (f3 (test-fe-depth-hardening)))
-        (if (and (= f1 0) (= f2 0) (= f3 0)) 0 1))
+            (f3 (test-fe-depth-hardening))
+            (f4 (test-str-prefix)))
+        (if (and (= f1 0) (= f2 0) (= f3 0) (= f4 0)) 0 1))
       (progn (print "usage: test_wave2a_fe_bc.aln SCRATCH_DIR") 2))))

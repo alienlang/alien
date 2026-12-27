@@ -581,6 +581,10 @@
       "tests/touch/unit/test_r57_touch_parity_regress.aln"
       "tests/touch/unit/test_r60_view_order_regress.aln"
       "tests/touch/test_r79_aot_branch_work.aln"
+      "tests/touch/str_prefix/test_str_prefix.aln"
+      "tests/touch/str_prefix/str_prefix_cases.aln"
+      "tests/touch/str_prefix/str_prefix_host.aln"
+      "tests/touch/str_prefix/str_prefix_a64.aln"
       "tests/touch/unit/test_ui_v1_dsl.aln"
       "tests/touch/unit/test_touch_primitives.aln"
       "tests/touch/unit/test_touch_layout_v2.aln"
@@ -1870,6 +1874,8 @@
          (f13 (r48-suite r48))
          (f15 (run "R79 VM == AOT case/match/predicate work metering parity"
                 (list "build/alien-run" "--no-cache" "tests/touch/test_r79_aot_branch_work.aln" (cat root "/r79"))))
+         (f15b (run "str-starts-with? on the VM, C11 and direct ARM64 AOT, and its refusal by an older VM"
+                 (list "build/alien-run" "--no-cache" "tests/touch/str_prefix/test_str_prefix.aln" (cat root "/str_prefix"))))
          (f16 (ui-v1-suite r15))
          (f17 (run "R79 VM == AOT per-code-slot string literal interning parity"
                 (list "build/alien-run" "--no-cache" "tests/touch/aot/test_r79_aot_const_str.aln" (cat root "/r79str"))))
@@ -1915,7 +1921,7 @@
          (f43 (errpaths-suite s4))
          (f44 (allocfail-suite s4))
          (f42 (run "C engine bench drivers self-check (engine_leaf_test, injected faults, exact latencies)" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "bench/touch/run_touch_bench.aln" "--self-check" (cat s4 "/bench_drivers")))))
-    (+ f13 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f25 (+ f27 (+ f29 (+ f30 (+ f31 (+ f32 (+ f33 (+ f34 (+ f35 (+ f36 (+ f38 (+ f39 (+ f40 (+ f41 (+ f42 (+ f43 f44)))))))))))))))))))))))))))
+    (+ f13 (+ (+ f15 f15b) (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f25 (+ f27 (+ f29 (+ f30 (+ f31 (+ f32 (+ f33 (+ f34 (+ f35 (+ f36 (+ f38 (+ f39 (+ f40 (+ f41 (+ f42 (+ f43 f44)))))))))))))))))))))))))))
 
 ;; Run all 4 shards sequentially (--inner mode) after building shared AMBC fixtures once.
 (def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec !try)

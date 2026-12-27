@@ -158,6 +158,60 @@ Every checked `AM_PROFILE_UI_V1` AlienTouch app defines a state `struct` plus th
   - `app-step` ingests `AMEV v1` event bytes and produces a staged `(pair (AppRuntime s) PatchEnvelope)` carrying the `AMBP v1` patch buffer.
   - `app-commit` / `app-abort` finalize or roll back the dual-epoch transaction; `app-read-effects` / `app-ack-effects` drain committed host effects.
 
+### Strings: Search and Deep Links
+
+`(str-starts-with? text prefix)` tells whether `text` begins with `prefix`. It compares bytes, so case matters, and
+for two strings it never fails: an empty prefix always matches, and a prefix longer than the text never does. Don't
+cut the text to compare its beginning. `(str-slice-bytes title 0 n)` fails when `n` is past the end or inside a
+character, such as an accented letter, and then the whole turn is lost.
+
+This app filters a list while the user types and opens a photo from a deep link:
+
+```lisp
+(struct State (query str) (photo str) (titles (vec str)))
+
+(def init () -> State
+  (make-State "" "none" (vec "Paris" "Parma" "Oslo")))
+
+;; The titles from index i on that start with the typed text.
+(def- matches ((titles (vec str)) (query str) (i i64) (found (vec str))) -> (vec str)
+  (cond
+    ((= i (vec-len titles)) found)
+    ((str-starts-with? (vec-get titles i) query)
+     (matches titles query (+ i 1) (vec-push found (vec-get titles i))))
+    (t (matches titles query (+ i 1) found))))
+
+;; The photo that a link such as "/photo/12" names. The prefix matched, so byte 7 begins a character.
+(def- link-photo ((url str)) -> str
+  (if (str-starts-with? url "/photo/") (str-slice-bytes url 7 (str-byte-len url)) "none"))
+
+(def update ((s State) (ev Event)) -> (pair State (list Effect))
+  (match ev
+    ((EvTextChange _ _ _ _ _ _ _ text) (cons (make-State text (State-photo s) (State-titles s)) nil))
+    ((EvDeepLink _ _ _ _ _ _ _ url) (cons (make-State (State-query s) (link-photo url) (State-titles s)) nil))
+    (_ (cons s nil))))
+
+(def- rows ((found (vec str)) (i i64) (out (vec VNode))) -> (vec VNode)
+  (if (= i (vec-len found)) out
+    (rows found (+ i 1) (vec-push out (v-text (+ i 10) (default-style) (vec-get found i))))))
+
+(def view ((s State)) -> VNode
+  (v-vstack 1 (default-style)
+    (vec
+      (v-text-field 2 (default-style) 1 (State-query s) 1)
+      (v-text 3 (default-style) (str-cat "Photo: " (State-photo s)))
+      (v-vstack 4 (default-style) (rows (matches (State-titles s) (State-query s) 0 (vec)) 0 (vec))))))
+```
+
+- **Types:** both arguments must be strings. The compiler reports one that it knows is not, such as `argument 2
+  (prefix) must be str, got i64`. A wrong value that only shows at run time ends the turn with `AM_ERR_INVALID`.
+- **Your own names win:** an app that already defines a function, a constructor or a field accessor called
+  `str-starts-with?` keeps it, and the operator is not available there.
+- **Cost:** 1 work unit, plus 1 for every full 16 bytes of the prefix unless it is longer than the text. Where the
+  two differ does not matter.
+- **Older hosts:** bytecode that uses it needs a host built from this version or later. An older one refuses the
+  whole app when it loads, with `AM_ERR_VERIFY` (`-22`), and keeps running the app it has.
+
 ### Core View & Widget Primitives (`lib/touch/runtime_mods/ui.aln`, `AM_VIEW_*`)
 
 Every widget takes a stable integer `key` (preserving native view identity and animations across frames) and a fixed-point `Style`. Lengths use **Q4 points (`16 = 1 pt`)**, and colors use packed signed 32-bit `RGBA` integers (`(dsl/rgba r g b a)`):

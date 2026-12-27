@@ -296,6 +296,7 @@ AmVal am_rt_str_from_int(AmExecCtx *ctx, int64_t n, int *err);
 int64_t am_rt_str_byte_len(AmExecCtx *ctx, AmVal s, int *err);
 int64_t am_rt_str_codepoints(AmExecCtx *ctx, AmVal s, int *err);
 bool  am_rt_str_eq(AmExecCtx *ctx, AmVal a, AmVal b, int *err);
+AmVal am_rt_str_starts_with(AmExecCtx *ctx, AmVal text, AmVal prefix, int *err);
 
 AmVal am_rt_mk_pair(AmExecCtx *ctx, AmVal car, AmVal cdr, int *err);
 AmVal am_rt_car(AmExecCtx *ctx, AmVal p, int *err);
