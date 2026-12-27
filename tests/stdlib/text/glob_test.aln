@@ -645,6 +645,35 @@
       (ck-glob-opts "gs case-insensitive segment start" "**/TEST_*.PY" "a/test_x.py"
                     (g/make-globopts 4096 4096 256 64 t t) t))))
 
+;; Verifies compiled glob-matches? directly (exercises inline fast-mode dispatch, not just glob-matches-checked).
+(def- ck-glob-direct ((label str) (pat str) (path str) (want bool) (fails (list str))) -> (list str)
+  (match (g/glob-compile pat)
+    ((r/Err e) (cons (cat label " (compile err: " e ")") fails))
+    ((r/Ok gl)
+     (let ((b (g/glob-matches? gl path)))
+       (if (eq b want) fails (cons (cat label " (direct got " (if b "t" "nil") ")") fails))))))
+
+;; Pins P24 glob fast paths: direct glob-matches? mode-9 pair windows (incl. max-p boundary), no-nul? (16..49B), & hoisted mode 2/3.
+(def- test-p24-fastpaths ((fails (list str))) -> (list str)
+  (let ((nul (bytes-byte 0)))
+    (->> fails
+      (ck-glob-direct "p24 mode9 max-p span=6 hit" "**/node_modules/**" "01234/node_modules/" t)
+      (ck-glob-direct "p24 mode9 max-p span=7 hit" "**/node_modules/**" "012345/node_modules/" t)
+      (ck-glob-direct "p24 mode9 max-p span=8 hit" "**/node_modules/**" "0123456/node_modules/" t)
+      (ck-glob-direct "p24 mode9 span=8 miss" "**/node_modules/**" "0123456/node_modulex/z" nil)
+      (ck-glob-direct "p24 mode9 span=32 hit" "**/node_modules/**" (cat (th/rep "a" 31) "/node_modules/z") t)
+      (ck-glob-direct "p24 mode9 span=32 near-miss" "**/node_modules/**" (cat (th/rep "a" 31) "/node_modulex/z") nil)
+      (ck-glob "p24 no-nul 17B clean" "**/*.aln" (cat (th/rep "a" 17) ".aln") t)
+      (ck-err "p24 no-nul 17B nul" (g/glob-match-str? "**/*.aln" (cat (th/rep "a" 16) nul ".aln")) "NUL")
+      (ck-glob "p24 no-nul 32B clean" "**/*.aln" (cat (th/rep "a" 32) ".aln") t)
+      (ck-err "p24 no-nul 32B nul" (g/glob-match-str? "**/*.aln" (cat (th/rep "a" 31) nul ".aln")) "NUL")
+      (ck-glob "p24 no-nul 33B clean" "**/*.aln" (cat (th/rep "a" 33) ".aln") t)
+      (ck-err "p24 no-nul 33B nul" (g/glob-match-str? "**/*.aln" (cat (th/rep "a" 32) nul ".aln")) "NUL")
+      (ck-glob "p24 no-nul 48B clean" "**/*.aln" (cat (th/rep "a" 48) ".aln") t)
+      (ck-err "p24 no-nul 48B nul" (g/glob-match-str? "**/*.aln" (cat (th/rep "a" 47) nul ".aln")) "NUL")
+      (ck-glob-direct "p24 mode2/3 ext" "**/*.rs" "src/main.rs" t)
+      (ck-glob-direct "p24 mode2/3 miss" "**/*.rs" "src/main.rx" nil))))
+
 ;; Runs all pure glob and .gitignore test suites and returns ALL_TESTS_PASSED or raises on failure.
 (def main () -> str
   (let ((fails (->> nil
@@ -657,7 +686,8 @@
                  (test-gitignore)
                  (test-audit-regressions)
                  (test-dotdot-normalization)
-                 (test-globstar-segment-starts))))
+                 (test-globstar-segment-starts)
+                 (test-p24-fastpaths))))
     (if (null fails)
       "ALL_TESTS_PASSED"
       (error (cat "glob_test failed:\n" (join-fails (reverse fails)))))))
