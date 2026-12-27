@@ -271,9 +271,10 @@
   (def- fnv-byte ((h i64) (b i64)) -> i64
     (fxand (fx* (fxxor h (fxand b 255)) 16777619) 4294967295))
 
-  ;; FNV-1a fold over string bytes from i to n.
+  ;; FNV-1a fold over [i, n). Each step preserves the low 32 bits, so mask once at the end.
   (def- fnv-str ((h i64) (s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n) h (fnv-str (fnv-byte h (byte s i)) s (fx+ i 1) n)))
+    (if (fx>= i n) (fxand h 4294967295)
+      (fnv-str (fx* (fxxor h (byte s i)) 16777619) s (fx+ i 1) n)))
 
   ;; Deterministic state-machine digest transition for one applied LogEntry.
   (def- sm-apply-hash ((h i64) (e rl/LogEntry)) -> i64
@@ -349,7 +350,8 @@
 
   ;; True when node id exists and is currently alive (not crashed).
   (def sim-node-alive-p ((sim SimCluster) (id i64)) -> bool
-    (and (has (simcluster-slots sim) id) (simnodeslot-alive (get (simcluster-slots sim) id))))
+    (let* ((slots (simcluster-slots sim)) (sl (map-get slots id)))
+      (and (or (not (null sl)) (map-has slots id)) (simnodeslot-alive sl))))
 
   ;; Scan ids for the highest-term alive Leader, returning its node ID or 0 if none.
   (def- find-leader-loop ((ids (list i64)) (slots (map i64 SimNodeSlot)) (best-id i64) (best-term i64)) -> i64
@@ -446,13 +448,14 @@
     -> (values (map i64 rl/LogEntry) str)
     (if (fx> idx last-i)
       (values prev "")
-      (let ((cur (rl/raft-log-entry-at lg idx)))
-        (if (has prev idx)
-          (if (not (rl/raft-entry-eq-p cur (get prev idx)))
+      (let* ((cur (rl/raft-log-entry-at lg idx))
+             (old (map-get prev idx)))
+        (if (or (not (null old)) (map-has prev idx))
+          (if (not (rl/raft-entry-eq-p cur old))
             (values prev (cat "Leader Append-Only violated: leader " (str nid) " term " (str term)
                               " overwrote entry at index " (str idx)))
             (check-leader-append-loop lg (fx+ idx 1) last-i prev term nid))
-          (check-leader-append-loop lg (fx+ idx 1) last-i (put prev idx cur) term nid)))))
+          (check-leader-append-loop lg (fx+ idx 1) last-i (map-put prev idx cur) term nid)))))
 
   ;; Check Election Safety and Leader Append-Only on node nd when it is an alive Leader.
   (def- check-election-and-append ((o SafetyOracle) (nd rf/RaftNode)) -> SafetyOracle
@@ -719,11 +722,10 @@
   (def sim-inject-input ((sim SimCluster) (id i64) (input rf/RaftInput)) -> SimCluster
     (match sim
       ((SC now sq ids slots net cfg blk q ora rng st)
-       (if (or (fx> (len (safetyoracle-violation ora)) 0)
-               (not (has slots id)))
+       (if (fx> (len (safetyoracle-violation ora)) 0)
          sim
-         (let ((sl (get slots id)))
-           (if (not (simnodeslot-alive sl))
+         (let ((sl (map-get slots id)))
+           (if (or (and (null sl) (not (map-has slots id))) (not (simnodeslot-alive sl)))
              sim
              (let ((nd (simnodeslot-node sl)))
                (bind ((nd2 rf/RaftNode) (rpcs (list rl/RaftRpc)) (ready (list rf/ReadyItem)) (pers (list rf/PersistAction)))
@@ -733,7 +735,7 @@
                                                (simnodeslot-applied-index sl) (simnodeslot-sm-hash sl))))
                    (bind ((sl2 SimNodeSlot) (o1 SafetyOracle) (prej i64))
                      (process-ready-items ready sl1 ora (rf/raftnode-current-term nd2) 0)
-                     (let* ((slots2 (put slots id sl2))
+                     (let* ((slots2 (map-put slots id sl2))
                             (o2 (check-election-and-append o1 nd2))
                             (log-changed? (or (pairp pers) (not (fx= (rf/raft-last-index nd2) (rf/raft-last-index nd)))))
                             (o3 (if log-changed? (check-log-matching-vs o2 id (rf/raftnode-log nd2) ids slots2) o2))
@@ -867,8 +869,8 @@
               (let ((q2 (heap-merge l r)))
                 (match ev
                   ((EvDeliverRpc rpc)
-                   (let ((to (rl/raftrpc-to rpc)))
-                     (if (and (has slots to) (simnodeslot-alive (get slots to)))
+                   (let* ((to (rl/raftrpc-to rpc)) (sl (map-get slots to)))
+                     (if (and (or (not (null sl)) (map-has slots to)) (simnodeslot-alive sl))
                        (let ((st2 (simstats-with-rpcs-delivered st (fx+ (simstats-rpcs-delivered st) 1))))
                          (deliver-due (sim-inject-input (SC now sq ids slots net cfg blk q2 ora rng st2) to (rf/InRpc rpc))))
                        (deliver-due (SC now sq ids slots net cfg blk q2 ora rng st))))))))))))))

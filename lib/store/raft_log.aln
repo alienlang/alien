@@ -68,46 +68,39 @@
   ;; Exclusive upper bound for valid Raft log indices and RPC sequence numbers (strictly below 2^60 - 1).
   (def raft-max-index () -> i64 1152921504500000000)
 
-  ;; Convert unsigned 32-bit CRC word into signed i32 range for i32-vec-set.
-  (def- u32->s32 ((v i64)) -> i64
-    (if (fx>= v 2147483648) (fx- v 4294967296) v))
+  ;; T0[128] is the reflected polynomial. Each lower basis word takes one more CRC bit step.
+  (def- fill-crc-basis ((bas !i32-vec) (k i64) (word i64)) -> !i32-vec
+    (if (fx< k 0) bas
+      (let* ((signed (fx- (fxxor word 2147483648) 2147483648))
+             (shifted (fxshr word 1))
+             (next (if (fx= (fxand word 1) 0) shifted (fxxor shifted 3988292384))))
+        (fill-crc-basis (i32-vec-set bas k signed) (fx- k 1) next))))
 
-  ;; Compute one 8-bit reflected IEEE 802.3 CRC-32 table entry (poly 0xEDB88320).
-  (def- crc-entry-bits ((c i64) (bit i64)) -> i64
-    (if (fx>= bit 8)
-      c
-      (let ((s (fxshr c 1)))
-        (crc-entry-bits (if (fx= (fxand c 1) 1) (fxxor s 3988292384) s) (fx+ bit 1)))))
-
-  ;; Fill the base d=0 IEEE CRC-32 slice T0[0..255].
-  (def- fill-crc-t0 ((t0 !i32-vec) (i i64)) -> !i32-vec
-    (if (fx>= i 256) t0 (fill-crc-t0 (i32-vec-set t0 i (u32->s32 (crc-entry-bits i 0))) (fx+ i 1))))
-
-  ;; XOR 256 entries from src[idx+shift mod 256] into dst[base..base+255] (unsigned 32-bit wrapped to signed i32).
+  ;; XOR 256 entries from src[idx+shift mod 256] into dst[base..base+255].
+  ;; XOR of sign-extended i32 words is itself sign-extended.
   (def- xor-crc-slice ((src &i32-vec) (dst !i32-vec) (base i64) (sh i64) (i i64)) -> !i32-vec
     (if (fx>= i 256)
       dst
-      (let* ((a (fxand (i32-vec-ref dst (fx+ base i)) 4294967295))
-             (b (fxand (i32-vec-ref src (fxand (fx+ i sh) 255)) 4294967295)))
-        (xor-crc-slice src (i32-vec-set dst (fx+ base i) (u32->s32 (fxxor a b))) base sh (fx+ i 1)))))
+      (let ((a (i32-vec-ref dst (fx+ base i)))
+            (b (i32-vec-ref src (fxand (fx+ i sh) 255))))
+        (xor-crc-slice src (i32-vec-set dst (fx+ base i) (fxxor a b)) base sh (fx+ i 1)))))
 
-  ;; Initialize (init?=t: bas[k]=t0[1<<k]) or advance (init?=nil) the 8 GF(2) CRC basis words by one trailing zero byte via T0.
-  (def- step-crc-basis ((t0 &i32-vec) (bas !i32-vec) (k i64) (init? bool)) -> !i32-vec
+  ;; Advance the eight GF(2) CRC basis words by one trailing zero byte via T0.
+  (def- step-crc-basis ((t0 &i32-vec) (bas !i32-vec) (k i64)) -> !i32-vec
     (if (fx>= k 8) bas
-      (let ((nv (if init? (i32-vec-ref t0 (fxshl 1 k))
-                  (let ((v (fxand (i32-vec-ref bas k) 4294967295)))
-                    (u32->s32 (fxxor (fxshr v 8) (fxand (i32-vec-ref t0 (fxand v 255)) 4294967295)))))))
-        (step-crc-basis t0 (i32-vec-set bas k nv) (fx+ k 1) init?))))
+      (let* ((v (fxand (i32-vec-ref bas k) 4294967295))
+             (nv (fxxor (fxshr v 8) (i32-vec-ref t0 (fxand v 255)))))
+        (step-crc-basis t0 (i32-vec-set bas k nv) (fx+ k 1)))))
 
-  ;; Reconstruct full 256-entry linear CRC slice cur[0..255] from its 8 GF(2) basis words bas[0..7] (single tail-recursive loop).
-  (def- expand-crc-basis ((bas &i32-vec) (cur !i32-vec) (k i64) (bit i64) (bv i64) (j i64)) -> !i32-vec
+  ;; Double the populated prefix for each basis bit, reusing its word for all entries in that prefix.
+  (def- expand-crc-basis ((bas &i32-vec) (cur !i32-vec) (bit i64) (bv i64) (j i64)) -> !i32-vec
     (cond
       ((fx< j bit)
-       (let ((a (fxand (i32-vec-ref cur j) 4294967295)))
-         (expand-crc-basis bas (i32-vec-set cur (fxor bit j) (u32->s32 (fxxor a bv))) k bit bv (fx+ j 1))))
-      ((fx>= k 7) cur)
-      (t (let ((nk (fx+ k 1)))
-           (expand-crc-basis bas cur nk (fxshl bit 1) (fxand (i32-vec-ref bas nk) 4294967295) 0)))))
+       (let ((a (i32-vec-ref cur j)))
+         (expand-crc-basis bas (i32-vec-set cur (fxor bit j) (fxxor a bv)) bit bv (fx+ j 1))))
+      ((fx= bit 128) cur)
+      (t (let ((next-bit (fxshl bit 1)))
+           (expand-crc-basis bas cur next-bit (i32-vec-ref bas (i64-ctz next-bit)) 0)))))
 
   ;; Walk packed 81-byte printable ASCII slice spec (3 bytes/entry: d+35, slice+35, sh+48) and XOR matching slices.
   (def- accum-crc-loop ((cur &i32-vec) (out !i32-vec) (d i64) (spec str) (i i64) (n i64)) -> !i32-vec
@@ -122,10 +115,10 @@
            (need? (cond ((fx< d 16) t)
                         ((fx< d 57) (not (fx= (fxand (fxshr 1928469798928 (fx- d 16)) 1) 0)))
                         (t (fx= (fxand d 7) 0))))
-           ((c1 !i32-vec) (if need? (expand-crc-basis bas (i32-vec-set cur 0 0) 0 1 (fxand (i32-vec-ref bas 0) 4294967295) 0) cur))
+           ((c1 !i32-vec) (if need? (expand-crc-basis bas cur 1 (i32-vec-ref bas 0) 0) cur))
            ((o0 !i32-vec) (if (fx< d 16) (xor-crc-slice c1 out (fxshl d 8) 0 0) out))
            ((o1 !i32-vec) (if need? (accum-crc-loop c1 o0 d spec 0 sn) o0)))
-      (if (fx>= d 88) o1 (build-crc-slices t0 (step-crc-basis t0 bas 0 nil) c1 o1 (fx+ d 1) spec))))
+      (if (fx>= d 88) o1 (build-crc-slices t0 (step-crc-basis t0 bas 0) c1 o1 (fx+ d 1) spec))))
 
   ;; Push k zero u64 words into sb (compact helper for build-crc-tbl dynamic base verification).
   (def- push-zero-u64 ((sb !strbuf) (k i64)) -> !strbuf
@@ -137,8 +130,8 @@
            (b-req (strbuf-to-str (strbuf-push-u32! (strbuf-push-byte! (push-zero-u64 (strbuf-push-u32! (push-zero-u64 (strbuf-push-u64! (strbuf-new 97) 5503200675410) 8) 1) 2) 0) 16))))
       (if (and (fx= (crc32-ieee-str 0 b-resp 0 65) 1344516823)
                (fx= (fxxor (crc32-ieee-str 0 b-req 0 97) 4294967295) 650917247))
-        (let* (((t0 !i32-vec) (fill-crc-t0 (i32-vec-make 256 0) 0))
-               ((bas !i32-vec) (step-crc-basis t0 (i32-vec-make 8 0) 0 t))
+        (let* (((bas !i32-vec) (fill-crc-basis (i32-vec-make 8 0) 7 3988292384))
+               ((t0 !i32-vec) (expand-crc-basis bas (i32-vec-make 256 0) 1 (i32-vec-ref bas 0) 0))
                (spec "(80@80)70A70*60B60K50S40[30->0A>0I>0Y>0.=0B=0J=0Z=0/<1C<1K<0[<07;0S;0k;0c90{90s:0"))
           (build-crc-slices t0 bas (i32-vec-make 256 0) (i32-vec-make 7168 0) 0 spec))
         (i32-vec-make 0 0))))
