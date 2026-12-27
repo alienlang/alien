@@ -95,16 +95,16 @@
 
 ;; Test #11 / Neon R1 MEDIUM-1 / Sol R1 B4: Win64 leaf XMM temporary list self-test cases.
 (def xa-be-leaf-stc-xmm-cases ()
-  (let* ((f29 (xa-air-list-to-vec (xa-be-leaf-st-rep nil 29 nil)))
-         (fw (xa-be-x64-fr-with-xmm-cands f29 '(5 4 3 2 1 0)))
+  (let* ((f30 (xa-air-list-to-vec (xa-be-leaf-st-rep nil 30 nil)))
+         (fw (xa-be-x64-fr-with-xmm-cands f30 '(5 4 3 2 1 0)))
          (nw (xa-be-leaf-stc-w64-mir t t)) (no (xa-be-leaf-stc-w64-mir nil t)))
     (xa-blc-checks
-      ("w64-frame-default-candidates" (xa-be-x64-fr-xmm-cands f29) '(15 14 0 1 2 3))
+      ("w64-frame-default-candidates" (xa-be-x64-fr-xmm-cands f30) '(15 14 0 1 2 3))
       ("w64-frame-leaf-candidates" (xa-be-x64-fr-xmm-cands fw) '(5 4 3 2 1 0))
-      ("w64-frame-nil-candidates-unchanged" (eq (xa-be-x64-fr-with-xmm-cands f29 nil) f29) t)
+      ("w64-frame-nil-candidates-unchanged" (eq (xa-be-x64-fr-with-xmm-cands f30 nil) f30) t)
       ("w64-picker-first-volatile" (xa-be-x64-pick-xmm-temp fw nil) 5)
       ("w64-picker-forbid-skips" (xa-be-x64-pick-xmm-temp fw '(5 4)) 3)
-      ("default-picker-unchanged" (xa-be-x64-pick-xmm-temp f29 '(15)) 14)
+      ("default-picker-unchanged" (xa-be-x64-pick-xmm-temp f30 '(15)) 14)
       ("w64-direct-temps-no-xmm-above-5" (fx<= (xa-be-leaf-stc-max-xmm nw) 5) t)
       ("w64-direct-temps-clone-tier1" (xa-be-leaf-stc-w64-tier nw t) 1)
       ("w64-forced-old-picker-names-xmm14-15" (fx>= (xa-be-leaf-stc-max-xmm no) 14) t)

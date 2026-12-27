@@ -206,8 +206,8 @@ outgoing TC until Windows saves it. A resumed fiber recovers its own `r15`.
 
 Alien arguments start in `rdi,rsi,rdx,rcx,r8,r9`. A native entry receives its
 first argument in `rcx`. Save external nonvolatiles (`rbx,rbp,rdi,rsi,r12-r15`
-and low 128 bits of `xmm6-15`) and FP control state. Keep Alien vector
-temporaries in `xmm0-5`. External calls use `rcx,rdx,r8,r9`, stack arguments
+and low 128 bits of `xmm6-15`) and FP control state, so Alien code may use
+every XMM register. External calls use `rcx,rdx,r8,r9`, stack arguments
 after 32 bytes of home space, 16-byte pre-call alignment and no red zone.
 Narrow Win32 results before testing sign or zero.
 

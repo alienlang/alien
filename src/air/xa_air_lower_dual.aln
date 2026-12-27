@@ -1097,11 +1097,11 @@
     (t (xa-air-int-conv-atom-p conv tag))))
 ;; True when RA target `target` is AArch64.
 (def- xa-air-int-a64-p (target) (and (vecp target) (equal (xa-air-ra-tgt-name target) "aarch64")))
-;; True when RA target `target` is hosted Windows x64 (`xmm0..xmm5` only); the freestanding Win64 target, which has its
-;; own positional layout, is not (see `xa-air-ra-tgt-win64-fs-p`).
+;; True when RA target `target` is hosted Windows x64 (FP arguments and results in `xmm0..xmm5` only); the freestanding
+;; Win64 target, which has its own positional layout, is not (see `xa-air-ra-tgt-win64-fs-p`).
 (def xa-air-int-win64-p (target)
   (and (vecp target) (equal (xa-air-ra-tgt-name target) "x86-64") (not (xa-air-ra-tgt-win64-fs-p target))
-       (fx<= (xa-list-len (xa-air-ra-tgt-fp target)) 6)))
+       (fx<= (xa-air-ra-tgt-fp-args target) 6)))
 ;; True when any representation in `reps` is SIMD (disqualifies scalar `raw-f64-v2` layout).
 (def- xa-air-int-has-simd-p (reps)
   (cond
@@ -1110,10 +1110,12 @@
     (t (xa-air-int-has-simd-p (cdr reps)))))
 ;; GPR argument registers the direct conventions fill before TC `extra-args` (8 on AArch64, 6 on x86-64).
 (def- xa-air-int-gpr-arg-count (target) (if (xa-air-int-a64-p target) 8 6))
-;; FP argument registers the legacy conventions fill before TC `extra-args`: the first 8 FP registers of `target`, or
-;; all of them when it has fewer (6 on Win64).
-(def- xa-air-int-fp-arg-count (target)
-  (let ((n (xa-list-len (xa-air-ra-tgt-fp target)))) (if (fx< n 8) n 8)))
+;; FP argument registers the legacy conventions fill before TC `extra-args`: at most 8, or fewer when `target` allows
+;; fewer (6 on Win64).
+(def xa-air-int-fp-arg-count (target)
+  (let ((n (xa-air-ra-tgt-fp-args target))) (if (fx< n 8) n 8)))
+;; Register counts of `target` as a layout without entries, for operands that carry no layout of their own.
+(def xa-air-int-legacy-counts (target) (let ((n (xa-air-int-fp-arg-count target))) (list nil nil (list n 0 n))))
 ;; FP argument register count under `raw-f64-v2`: 16 on AArch64 (`d0..d7, d16..d23`), 15 on x86-64 SysV
 ;; (`xmm0..xmm14`), 6 on Win64.
 (def- xa-air-int-fp-v2-count (target)
@@ -1234,9 +1236,9 @@
 (def xa-air-int-tier2-count (lay) (if (null lay) 0 (nth 1 (nth 2 lay))))
 ;; 16-byte aligned stack area in bytes for `m` Tier-2 8-byte slots (0 when `m <= 0`).
 (def xa-air-int-tier2-bytes (m) (if (fx<= m 0) 0 (fx* (fx/ (fx+ (fx* m 8) 15) 16) 16)))
-;; True when the `fidx`-th FP/SIMD-class argument travels in an FP register under layout `lay` (nil: today's rule).
+;; True when the `fidx`-th FP/SIMD-class argument travels in an FP register under layout `lay` (nil: the first 8, AArch64).
 (def xa-air-int-fp-arg-reg-p (lay fidx) -> bool (fx< fidx (if (null lay) 8 (nth 0 (nth 2 lay)))))
-;; True when the `fidx`-th FP/SIMD-class result returns in an FP register under layout `lay` (nil: today's rule).
+;; True when the `fidx`-th FP/SIMD-class result returns in an FP register under layout `lay` (nil: the first 8, AArch64).
 (def xa-air-int-fp-ret-reg-p (lay fidx) -> bool (fx< fidx (if (null lay) 8 (nth 2 (nth 2 lay)))))
 ;; Extract the `(convs (params ...) (rets ...))` payload of an instruction or terminator's `(attr abi ...)` clause.
 (def xa-air-int-abi-attr (ins)

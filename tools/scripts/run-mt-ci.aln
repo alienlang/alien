@@ -117,6 +117,7 @@
         "e2e_mt_harden_r15_test.aln"
         "wasm32_serial_par_r6_test.aln"
         "w13b_mv_f64_abi_test.aln"
+        "win64_wide_simd_test.aln"
         "irv_regress_test.aln"
         "win64_large_buf_mem_parity_test.aln"))
 

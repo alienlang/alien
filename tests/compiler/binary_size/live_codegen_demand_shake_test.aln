@@ -573,7 +573,7 @@
                    (tail " 8 (\"rdi\" \"rsi\" \"rdx\" \"rcx\" \"r8\" \"r9\") (\"rax\" \"rdx\" \"rcx\" \"r8\"))")
                    (a-x64 (cat "(\"x86-64\" (\"rbx\" \"r14\" \"r15\") nil " sc " " fps " nil (\"r12\" \"r13\" \"rbp\" \"rsp\") (\"r11\" \"xmm15\")" tail))
                    (a-nhr (cat "(\"x86-64\" (\"rbx\" \"r14\" \"r15\" \"r12\" \"r13\") nil " sc " " fps " nil (\"rbp\" \"rsp\") (\"r11\" \"xmm15\")" tail)))
-              (if (or (null vw) (not (fx= (vec-len vw) 28)))
+              (if (or (null vw) (not (fx= (vec-len vw) 29)))
                 (cat "xa-air-ra-target-win64 call/parse failed: " (at rw 2))
                 (let ((e1 (check-ra-target-one comp cpfx "xa-air-ra-target-x64" a-x64 vs1 vw)))
                   (if (not (null e1)) e1 (check-ra-target-one comp cpfx "xa-air-ra-target-x64-nhr" a-nhr vs2 vw))))))))))))

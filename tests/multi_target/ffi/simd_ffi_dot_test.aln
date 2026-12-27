@@ -9,9 +9,9 @@
 ;;;   * IEEE-754 NaN, +Inf, -Inf, and -0.0 propagation.
 ;;;   * -O1 == -O2 == GC64K parity on x86-64.
 ;;;   * AArch64 --target aarch64-linux cross-compile + live execution under qemu-aarch64 when present.
-;;;   * Win64 --target x86-64-pc-windows-msvc COFF builds (-O1/-O2): Win64 allocates only xmm0..xmm5, so
-;;;     rt_pal_f64_dot_norm_avx runs rt_pal_f64_dot_avx twice there; an x86-64 run proves that form is
-;;;     bit-identical to the fused 8-accumulator kernel for n=0..300 at two alignments and around 2^16.
+;;;   * Win64 --target x86-64-pc-windows-msvc COFF builds (-O1/-O2) of the same 8-accumulator kernel.
+;;;   * An x86-64 run proves that the fused kernel equals two separate dot passes bit for bit, for n=0..300 at two
+;;;     alignments and around 2^16.
 ;;;   * Head-to-head 325,885 x 128-dim cosine-KNN dot+norm microbenchmark vs gcc -O3.
 ;;; Usage: [ALIEN_MT_TMPDIR=dir] ./tests/multi_target/ffi/simd_ffi_dot_test.aln
 
@@ -284,7 +284,7 @@
     "}\n"))
 
 ;; Standalone x86-64 program: (ffi-f64-dot-norm-ptr a b n) must equal (ffi-f64-dot-ptr a b n) and (ffi-f64-dot-ptr b b n)
-;; bit for bit (compared as 8-byte strings), which is exactly how the Win64 rt_pal_f64_dot_norm_avx computes it.
+;; bit for bit (compared as 8-byte strings).
 (def sd-bitwise-src () -> str
   (cat
     "(def lcg ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))\n"
@@ -424,14 +424,14 @@
                (tally-skip st "aarch64-qemu-live" "qemu-aarch64")
                (let ((rq (if (fx= (nth 0 ra64-exe) 0) (run-log-stdout-stderr "run-a64-qemu" (list qemu-a64 a64-bin)) ra64-exe)))
                  (tally-check st "aarch64-qemu-live" (ok-marker-p rq "A64_SIMD_FFI_DOT_OK")))))
-         ;; 6. x86-64 bitwise parity of the fused kernel with two dot passes (the Win64 rt_pal_f64_dot_norm_avx form)
+         ;; 6. x86-64 bitwise parity of the fused kernel with two dot passes
          (bw-aln (cat tmp "/sd_bitwise.aln"))
          (bw-bin (cat tmp "/sd_bitwise"))
          (_ (write-file bw-aln (sd-bitwise-src)))
          (rbw (run-log-stdout-stderr "compile-bitwise" (list alien "-O2" "--file" bw-aln "--out-elf" bw-bin)))
          (st (tally-check st "x64-dot-norm-bitwise-equals-two-dot-passes"
                (ok-marker-p (if (fx= (nth 0 rbw) 0) (run-log-stdout-stderr "run-bitwise" (list bw-bin)) rbw) "BITWISE_DOT_NORM_OK")))
-         ;; 7. Win64 COFF builds of the library (rt_pal_f64_dot_norm_avx fits xmm0..xmm5 there)
+         ;; 7. Win64 COFF builds of the library
          (rw1 (run-log-stdout-stderr "compile-win64-O1" (list alien "-O1" "--target" "x86-64-pc-windows-msvc" "--lib" "--out-obj"
                                            (cat tmp "/sd_win_o1.obj") "--file" lib-aln)))
          (st (tally-check st "win64-lib-O1-compiles" (fx= (nth 0 rw1) 0)))

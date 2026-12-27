@@ -102,15 +102,15 @@
   (list 'quote (reverse (xa-be-x64-stb-pwf-rows neg nil (xa-be-x64-stb-pwf-rows pos t nil)))))
 
 ;; True when `pred` returns truthy for every element of `xs`.
-(def- xa-be-x64-stb-all-p (pred xs)
+(def xa-be-x64-stb-all-p (pred xs)
   (cond ((null xs) t) ((funcall pred (car xs)) (xa-be-x64-stb-all-p pred (cdr xs))) (t nil)))
 
 ;; Tail-recursively map `f` over list `xs` into reversed accumulator `acc`.
-(def- xa-be-x64-stb-map-list (f xs acc)
+(def xa-be-x64-stb-map-list (f xs acc)
   (if (null xs) (reverse acc) (xa-be-x64-stb-map-list f (cdr xs) (cons (funcall f (car xs)) acc))))
 
 ;; Verify `ir` contains every exact instruction in `ex`, every opcode in `ops`, none of `no-ex`, and none of `no-ops`.
-(def- xa-be-x64-stb-ops-ok-p (ir ex ops no-ex no-ops)
+(def xa-be-x64-stb-ops-ok-p (ir ex ops no-ex no-ops)
   (and (xa-be-x64-stb-all-p (lambda (x) (xa-be-x64-ir-has-exact-op-p ir x)) ex)
        (xa-be-x64-stb-all-p (lambda (o) (xa-be-x64-ir-has-op-p ir o)) ops)
        (xa-be-x64-stb-all-p (lambda (x) (not (xa-be-x64-ir-has-exact-op-p ir x))) no-ex)
@@ -2105,8 +2105,8 @@
     (let ((nxt (cat "s" (str i))))
       (xa-be-x64-st-vp-adds (fx+ i 1) nxt (cat acc "      (= (" nxt " (vec i32 4)) (v.add " prev " k" (str i) "))\n")))))
 
-;; Verify x86-64 128-bit `v.pack (type (vec i32 4)) i64 i64` across equal, distinct, Win64 occupied-scratch,
-;; and spilled-destination forms, plus zero cross-class `'tied` hints and exact `xa-check-enc-sizes`.
+;; Verify x86-64 128-bit `v.pack (type (vec i32 4)) i64 i64` across equal, distinct and spilled-destination forms on
+;; SysV and hosted Win64 (which both build the high half in the free scratch xmm15), plus zero cross-class `'tied` hints and exact `xa-check-enc-sizes`.
 (def- xa-be-x64-st-vpack-i64-ok () -> bool
   (let* ((vp-txt
            (cat "(air-module m\n"
@@ -2139,7 +2139,7 @@
          (not (xa-air-err-p r0)) (not (xa-air-err-p r1)) (not (xa-air-err-p r2))
          (not (xa-air-err-p rw)) (not (xa-air-err-p rsp))
          (xa-be-x64-stb-ops-ok-p cs nil '(79 101) nil '(87 82))
-         (xa-be-x64-stb-ops-ok-p cw nil '(79 151 81) nil '(87 82))
+         (xa-be-x64-stb-ops-ok-p cw nil '(79 101) nil '(87 82))
          (xa-be-x64-stb-ops-ok-p csp nil nil nil '(87 82))
          (funcall sz-ok cs) (funcall sz-ok cw) (funcall sz-ok csp))))
 
@@ -2780,6 +2780,7 @@
   (let* ((fr0 (vec 'x64-frame nil nil 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 (map) nil 0))
          (fr-sysv (xa-be-x64-fr-with-scratch fr0 (xa-air-ra-target-x64)))
          (fr-w64 (xa-be-x64-fr-with-scratch fr0 (xa-air-ra-target-win64)))
+         (fr-leaf (xa-be-x64-fr-with-scratch fr0 (xa-be-x64-leaf-ra-tgt-win64)))
          ;; (1) Pos: duplicate 3-insn imm3 (-0.0f) hoisted to zmm15 and deduplicated; 2-bit SSE+vzeroupper deadness.
          (ir-imm '((7 ".Lt") (191) (0 ".Lb")
                    (210 9 0 6 0 2 6) (4 11 2147483648) (259 10 11) (308 10 10) (310 9 9 10)
@@ -2815,7 +2816,8 @@
          (o-cse (xa-be-x64-lea-cse ir-cse (map) nil nil))
          (p4 (and (xa-air-rt-in-list-p '(125 7 1 15 0) o-125)
                   (fx= (xa-list-len o-cse) 6) (equal (nth 4 o-cse) '(148 11 1 10 2 0))))
-         ;; (7) Neg controls: destructive FMA on dst, live zmm15, unkilled SSE read, Win64 callee-saved xmm6..15,
+         ;; (7) Neg controls: destructive FMA on dst, live zmm15, unkilled SSE read, Win64 leaf frame (xmm6..15 belong to its
+         ;; caller; a hosted Win64 frame owns them, so there the constant moves out of the loop as on SysV),
          ;; IV-clobbered lea-sib, multi-entry L_body, r11 live after imm3, mv-ret protecting r8.
          (ir-destr '((7 ".Lt") (0 ".Lb") (309 8 5 -120) (409 8 6 7) (307 0 0 8) (11 6 16) (0 ".Lt") (22 6 2) (5 "le" ".Lb") (105) (21)))
          (ir-live15 '((7 ".Lt") (0 ".Lb") (113 4 4 4) (316 3 3 4) (307 0 0 3) (11 6 16) (0 ".Lt") (22 6 2) (5 "le" ".Lb") (310 0 0 15) (105) (21)))
@@ -2827,10 +2829,12 @@
                    (23 10 9) (23 7 6) (23 2 1) (11 3 16) (0 ".Lt") (22 3 0) (5 "le" ".Lb") (105) (21)))
          (o-live15 (xa-be-x64-hoist-simd-loops ir-live15 (map) fr-sysv -160 nil nil 2 t))
          (o-sseread (xa-be-x64-hoist-simd-loops ir-sseread (map) fr-sysv -160 nil nil 2 t))
+         (o-w64 (xa-be-x64-hoist-simd-loops ir-w64 (map) fr-w64 -160 nil nil 2 t))
          (n1 (and (eq (xa-be-x64-hoist-simd-loops ir-destr (map) fr-sysv -160 nil nil 2 t) ir-destr)
                   (not (xa-air-rt-in-list-p '(113 15 15 15) o-live15))
                   (not (xa-air-rt-in-list-p '(113 15 15 15) o-sseread))
-                  (eq (xa-be-x64-hoist-simd-loops ir-w64 (map) fr-w64 -160 nil nil 2 t) ir-w64)
+                  (xa-air-rt-in-list-p '(113 15 15 15) o-w64) (equal o-w64 (xa-be-x64-hoist-simd-loops ir-w64 (map) fr-sysv -160 nil nil 2 t))
+                  (eq (xa-be-x64-hoist-simd-loops ir-w64 (map) fr-leaf -160 nil nil 2 t) ir-w64)
                   (eq (xa-be-x64-hoist-simd-loops ir-ivlea (map) fr-sysv -160 nil nil 2 t) ir-ivlea)
                   (eq (xa-be-x64-hoist-simd-loops ir-imm (put (map) ".Lb" t) fr-sysv -160 nil nil 2 t) ir-imm)
                   (eq (xa-be-x64-hoist-simd-loops ir-r11use (map) fr-sysv -160 nil nil 2 t) ir-r11use)

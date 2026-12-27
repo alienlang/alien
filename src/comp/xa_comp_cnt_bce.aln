@@ -1093,7 +1093,7 @@
     (if (or (not (vecp blks)) (not (fx= (fxand csp-off 4096) 0))
             (and (mapp flm) (or (has flm 'xa-no-pa-fpx) (has flm 'xa-fast-ra-p) (has flm 'xa-opt-size-p)))
             (not (equal (xa-air-ra-tgt-name target) "x86-64"))
-            (fx<= (xa-list-len (xa-air-ra-tgt-fp target)) 6)
+            (fx<= (xa-air-ra-tgt-fp-args target) 6)
             (and (stringp nm) (fx>= (len nm) 3) (string-eq-at nm 0 "rt_"))
             (xa-air-v-has-attr-p at "opt-size")
             (xa-air-v-has-attr-p at "freestanding") (xa-air-v-has-attr-p at "no-rt") (xa-air-v-has-attr-p at "isr"))

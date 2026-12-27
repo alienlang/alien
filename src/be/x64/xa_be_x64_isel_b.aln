@@ -2149,6 +2149,8 @@
       ((or (fx< dx 0) (fx< ax 0) (fx< bx 0)) nil)
       ((and (fx= tb 16) (equal ety "i32") (equal opstr "v.mul"))
        (xa-be-x64-v-fast-i32-mul dx ax bx fr st))
+      ((and (fx= tb 16) (equal ety "i64") (equal opstr "v.mul"))
+       (xa-be-x64-v-fast-i64-mul16 dx ax bx fr st))
       ((and (fx= tb 16) (equal ety "i32") (or (equal opstr "v.min") (equal opstr "v.max")))
        (xa-be-x64-v-fast-i32-minmax (equal opstr "v.min") dx ax bx fr st))
       ((and (fx= tb 16) (equal ety "f32") (or (equal opstr "v.cmpeq") (equal opstr "v.cmpgt")))
@@ -2259,7 +2261,7 @@
            ((fx>= sx 0) (xa-be-x64-emit (list opc dx sx) st))
            ;; Spilled f64/f32 scalar splats straight from its slot via VEX/EVEX vbroadcastsd/vbroadcastss (no legacy SSE).
            ((and (pairp sl) (eq (car sl) 'mem)) (xa-be-x64-emit (list mopc dx 5 (cdr sl)) st))
-           ;; Win64 passes a fifth f64 argument on the stack and allocates only xmm0..xmm5, so the scalar may be
+           ;; Win64 passes a fifth f64 argument on the stack, so the scalar may be
            ;; spilled: splat it from the destination register after loading it there (no scratch register).
            ((eq tag 'var)
             (->> st
@@ -2553,7 +2555,7 @@
 (def- xa-be-x64-pow2-i64 ((n i64))
   (cond ((fx<= n 59) (fxshl 1 n)) ((fx= n 60) 1152921504606846976) ((fx= n 61) 2305843009213693952) (t 4611686018427387904)))
 
-;; Register-resident 32/64-byte lowering for `v.umulhs` (32B `i32`), `v.shr`, `v.shl`, and `v.sar` (`i32`/`i64`).
+;; Register-resident lowering for `v.umulhs` (32B `i32`) and 16/32/64-byte `v.shr`, `v.shl`, and `v.sar` (`i32`/`i64`).
 (def- xa-be-x64-v-fast-i32-ext (opstr args d0-xloc d0-ty loc-map vmap fr st)
   (let* ((vi (xa-be-x64-vec-info d0-ty)) (ety (nth 0 vi)) (tb (nth 3 vi))
          (um-p (equal opstr "v.umulhs")) (i64-p (equal ety "i64"))
@@ -2564,9 +2566,10 @@
     (cond
       ((or (not (or (equal ety "i32") (and (not um-p) i64-p))) (fx< dx 0) (fx< ax 0)
            (and um-p (or (not (fx= tb 32)) (fx< bx 0)))
-           (and (not um-p) (not (or (fx= tb 32) (fx= tb 64))))) nil)
+           (and (not um-p) (not (or (fx= tb 16) (fx= tb 32) (fx= tb 64))))) nil)
       ((and (not um-p) (fx= k 0))
-       (if (fx= dx ax) st (xa-be-x64-emit (list (if (fx= tb 64) 295 164) dx ax) st)))
+       (if (fx= dx ax) st (xa-be-x64-emit (list (cond ((fx= tb 64) 295) ((fx= tb 32) 164) (t 152)) dx ax) st)))
+      ((fx= tb 16) (xa-be-x64-v-fast-shift16 opstr i64-p k dx ax fr st))
       ((and (not um-p) i64-p (fx= tb 32) (equal opstr "v.sar"))
        (let* ((t0 (xa-be-x64-pick-xmm-temp fr (list dx ax)))
               (f0 (xa-be-x64-xmm-free-p fr t0)) (tmp3 (xa-be-x64-fr-tmp3 fr))
@@ -2609,45 +2612,36 @@
               (s5 (if f1 s4 (xa-be-x64-emit (list 127 t1 5 tmp1) s4))))
          (if f0 s5 (xa-be-x64-emit (list 127 t0 5 tmp3) s5)))))))
 
-;; Lane loop for 128-bit staged fallback of `v.umulhs`, `v.shr`, `v.shl`, and `v.sar` over `i32` or `i64` lanes.
-(def- xa-be-x64-v-i32-ext-loop (opstr i64-p k idx lanes tmp0 tmp1 st)
+;; Lane loop for the 128-bit staged fallback of `v.umulhs` over `i32` lanes.
+(def- xa-be-x64-v-umulhs-loop (k idx lanes tmp0 tmp1 st)
   (if (fx>= idx lanes)
     st
-    (let* ((d-a (fx+ tmp0 (fx* idx (if i64-p 8 4))))
-           (s1 (xa-be-x64-emit (list (cond (i64-p 2) ((equal opstr "v.sar") 261) (t 135)) 0 5 d-a) st))
-           (s2 (cond
-                 ((equal opstr "v.umulhs")
-                  (->> s1
-                    (xa-be-x64-emit (list 135 11 5 (fx+ tmp1 (fx* idx 4))))
-                    (xa-be-x64-emit (list 37 0 11))
-                    (xa-be-x64-emit (list 35 0 (fx+ 32 k)))))
-                 ((and (equal opstr "v.shr") (fx> k 0)) (xa-be-x64-emit (list 35 0 k) s1))
-                 ((and (equal opstr "v.shl") (fx> k 0)) (xa-be-x64-emit (list 34 0 k) s1))
-                 ((and (equal opstr "v.sar") (fx> k 0)) (xa-be-x64-emit (list 36 0 k) s1))
-                 (t s1))))
-      (xa-be-x64-v-i32-ext-loop opstr i64-p k (fx+ idx 1) lanes tmp0 tmp1
-        (xa-be-x64-emit (list (if i64-p 3 136) 5 d-a 0) s2)))))
+    (let ((d-a (fx+ tmp0 (fx* idx 4))))
+      (xa-be-x64-v-umulhs-loop k (fx+ idx 1) lanes tmp0 tmp1
+        (xa-be-x64-emit-seq
+          (list (list 135 0 5 d-a) (list 135 11 5 (fx+ tmp1 (fx* idx 4))) (list 37 0 11) (list 35 0 (fx+ 32 k)) (list 136 5 d-a 0))
+          st)))))
 
-;; 128-bit staged scalar fallback for `v.umulhs`, `v.shr`, `v.shl`, and `v.sar` on `(vec i32 4)` / `(vec i64 2)` (baseline SSE2).
+;; Staged fallback for 128-bit `v.umulhs` and for `v.shr`, `v.shl`, and `v.sar` with a spilled operand or result.
 (def xa-be-x64-emit-v-i32-ext (opstr d0-xloc d0-ty args loc-map vmap fr data-map st)
   (let* ((vi (xa-be-x64-vec-info d0-ty)) (um-p (equal opstr "v.umulhs"))
-         (i64-p (equal (nth 0 vi) "i64")) (lanes (nth 1 vi))
          (op-a (nth 0 args)) (op-b (if um-p (nth 1 args) nil))
          (k (xa-air-v-op-arg1 (nth (if um-p 2 1) args)))
          (tmp0 (xa-be-x64-fr-tmp0 fr)) (tmp1 (xa-be-x64-fr-tmp1 fr)) (tmp2 (xa-be-x64-fr-tmp2 fr))
          (ax (xa-be-x64-v-op-xid op-a loc-map vmap fr))
          (bx (if um-p (xa-be-x64-v-op-xid op-b loc-map vmap fr) -1))
          (tx (xa-be-x64-pick-xmm-temp fr (list ax bx)))
-         (s0 (->> st (xa-be-x64-emit-xmm-tmp-save fr 5 tmp2 tx) (xa-be-x64-emit (list 18 0))))
-         (s1 (->> s0 (xa-be-x64-load-op-xmm op-a tx loc-map vmap fr data-map) (xa-be-x64-emit (list 98 5 tmp0 tx))))
-         (s2 (if (not um-p) s1
-               (->> s1 (xa-be-x64-load-op-xmm op-b tx loc-map vmap fr data-map) (xa-be-x64-emit (list 98 5 tmp1 tx)))))
-         (s3 (->> s2 (xa-be-x64-v-i32-ext-loop opstr i64-p k 0 lanes tmp0 tmp1)
-               (xa-be-x64-emit (list 19 0)) (xa-be-x64-emit-xmm-tmp-rest fr tx 5 tmp2)))
+         (s0 (->> st (xa-be-x64-emit-xmm-tmp-save fr 5 tmp2 tx) (xa-be-x64-load-op-xmm op-a tx loc-map vmap fr data-map)))
+         (s1 (if (or um-p (fx= k 0)) s0 (xa-be-x64-v-fast-shift16 opstr (equal (nth 0 vi) "i64") k tx tx fr s0)))
+         (s2 (xa-be-x64-emit (list 98 5 tmp0 tx) s1))
+         (s3 (if (not um-p) s2
+               (->> s2 (xa-be-x64-load-op-xmm op-b tx loc-map vmap fr data-map) (xa-be-x64-emit (list 98 5 tmp1 tx))
+                 (xa-be-x64-emit (list 18 0)) (xa-be-x64-v-umulhs-loop k 0 (nth 1 vi) tmp0 tmp1) (xa-be-x64-emit (list 19 0)))))
+         (s4 (xa-be-x64-emit-xmm-tmp-rest fr tx 5 tmp2 s3))
          (dx (xa-be-x64-op-xmm-id d0-xloc)))
     (if (fx>= dx 0)
-      (xa-be-x64-emit (list 97 dx 5 tmp0) s3)
-      (xa-be-x64-mov-xloc d0-xloc (cons 'mem-simd tmp0) fr s3))))
+      (xa-be-x64-emit (list 97 dx 5 tmp0) s4)
+      (xa-be-x64-mov-xloc d0-xloc (cons 'mem-simd tmp0) fr s4))))
 
 ;; Collect labels that can be entered by fallthrough (including function entry and consecutive label aliases).
 (def- xa-be-x64-smj-ft-lbls (xs prev-term (ft-m !map)) -> !map

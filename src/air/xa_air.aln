@@ -1245,7 +1245,8 @@
       (if (xa-air-v-fp-type-p ty)
         (xa-air-v-count-mv-dsts (cdr dsts) gcnt (fx+ fcnt 1))
         (xa-air-v-count-mv-dsts (cdr dsts) (fx+ gcnt 1) fcnt)))))
-;; Counts overflow qwords spilled into TC extra-args beyond 6 GPR and 8 XMM parameter registers.
+;; Counts overflow qwords spilled into TC extra-args beyond 6 GPR and 8 XMM parameter registers. The verifier knows no
+;; target. Win64 passes only 6 floats in registers, so its backend checks the same limit again with its own count.
 (def xa-air-v-extra-qwords-params (params gidx fidx eidx)
   (xa-air-v-extra-qwords-ops params 'params gidx fidx eidx))
 ;; Counts overflow qwords needed in TC extra-args for a call site's argument operands (or param list when `valtbl == 'params`).
