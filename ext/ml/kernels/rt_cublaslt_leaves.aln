@@ -1310,6 +1310,7 @@
 
     ;; Validates Hopper sm_90a dense FP16/BF16 GEMM-acc (D = A @ B^T + C, beta=1.0) eligibility and
     ;; packs 4 x 4 u64 2D TMA descriptor configs (A, B, C, D) into out[0..128).
+    ;; Requires full-SM tile occupancy (tot >= nsms) so low-CTA prefill shapes fall back to cuBLASLt.
     ;; Returns gx | (is_bf16 << 32) > 0, or 0 if ineligible.
     (def lt_as_f16_acc_plan ((key (slice u8)) (ptrs (slice u8)) (sms i64) (out (slice u8 mut))) -> i64
       (if (or (slice-null? key) (slice-null? ptrs) (slice-null? out)
@@ -1344,11 +1345,10 @@
           (return 0))
         (let* ((mt i64 (shr m 7))
                (nt i64 (shr n 8))
-               (tot i64 (* mt nt)))
-          (if (or (<= tot 0) (> tot 2147483647)) (return 0))
-          (let* ((nsms i64 (if (and (> sms 0) (<= sms 2147483647)) sms 132))
-                 (gx i64 (if (< tot nsms) tot nsms))
-                 (kb i64 (shl k 1))
+               (tot i64 (* mt nt))
+               (nsms i64 (if (and (> sms 0) (<= sms 2147483647)) sms 132)))
+          (if (or (<= tot 0) (< tot nsms) (> tot 2147483647)) (return 0))
+          (let* ((kb i64 (shl k 1))
                  (nb i64 (shl n 1))
                  (box_ab i64 (bit-or 64 (shl 128 32)))
                  (box_cd i64 (bit-or 64 (shl 64 32))))
@@ -1356,4 +1356,4 @@
             (put-u64! out 32 k)  (put-u64! out 40 n)  (put-u64! out 48 kb) (put-u64! out 56 box_ab)
             (put-u64! out 64 n)  (put-u64! out 72 m)  (put-u64! out 80 nb) (put-u64! out 88 box_cd)
             (put-u64! out 96 n)  (put-u64! out 104 m) (put-u64! out 112 nb) (put-u64! out 120 box_cd)
-            (return (bit-or gx (shl is_bf 32)))))))))
+            (return (bit-or nsms (shl is_bf 32)))))))))
