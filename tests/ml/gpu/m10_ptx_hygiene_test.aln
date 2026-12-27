@@ -119,6 +119,37 @@
                (not (line-is-zero-stack-p "ptxas info : 16 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads")))
   (assert-true "0 bytes stack frame accepted"
                (line-is-zero-stack-p "ptxas info : 0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"))
+  (assert-true "unsupported ptxas .version still skips"
+               (equal (ptxas-nonzero-skip-reason "RT_X_PTX" "sm_80" "255"
+                                                 "ptxas x.ptx, line 1; error   : Unsupported .version 8.7; current version is 8.5\n")
+                      "this ptxas does not support the module's PTX .version"))
+  (assert-true "unsupported ptxas gpu-name skips that target"
+               (equal (ptxas-nonzero-skip-reason "RT_X_PTX" "sm_100f" "255"
+                                                 "ptxas fatal   : Value 'sm_100f' is not defined for option 'gpu-name'\n")
+                      "this ptxas does not support this GPU target"))
+  (assert-true "real ptxas syntax error still fails"
+               (ptxas-nonzero-fails-p "sm_80" "255"
+                                      (cat "ptxas x.ptx, line 4; error   : Not a name of any known instruction: 'bogus'\n"
+                                           "ptxas fatal   : Ptx assembly aborted due to errors\n")))
+  (assert-true "ptxas syntax error does not become a gpu-name skip"
+               (ptxas-nonzero-fails-p "sm_100f" "255"
+                                      (cat "ptxas fatal   : Value 'sm_100f' is not defined for option 'gpu-name'\n"
+                                           "ptxas x.ptx, line 4; error   : Not a name of any known instruction: 'bogus'\n")))
+  (assert-true "ptxas signal crash does not become a gpu-name skip"
+               (ptxas-nonzero-fails-p "sm_100f" "139"
+                                      "ptxas fatal   : Value 'sm_100f' is not defined for option 'gpu-name'\n"))
+  (assert-true "ptxas gpu-name for another target still fails"
+               (ptxas-nonzero-fails-p "sm_100f" "255"
+                                      "ptxas fatal   : Value 'sm_120' is not defined for option 'gpu-name'\n"))
+  (assert-true "gate2 summary skips when ptxas assembled nothing"
+               (equal (gate2-ptxas-summary 0 3 2 5)
+                      "[SKIP] gate2_builtin_ptx: this ptxas assembled 0 of 3 jobs (extracted 2 modules / 5 kernels)"))
+  (assert-true "gate2 summary names a partial ptxas run"
+               (equal (gate2-ptxas-summary 2 3 2 5)
+                      "[PASSED-WITH-SKIPS] gate2_builtin_ptx: 2 of 3 jobs assembled with 0 B spill and 0 B stack (extracted 2 modules / 5 kernels)"))
+  (assert-true "gate2 summary passes only a complete ptxas run"
+               (equal (gate2-ptxas-summary 3 3 2 5)
+                      "[PASS] gate2_builtin_ptx: 3 of 3 jobs assembled with 0 B spill and 0 B stack (2 modules, 5 kernels)"))
   (assert-true "symbol scanner catches non-RT_CUDA PTX names and skips locals/pointers/empty stubs"
                (let ((found (extract-c-char-arrays-lines
                               (list "static const char RT_L3_PTX[] ="
@@ -557,10 +588,40 @@
       (if (fx= (at res 0) 0) t (error (cat "ptxas batch runner failed: " (at res 2)))))
     (run-ptxas-batch ptxas td (cdr batch) (cons (format-sh-job (car batch)) lines))))
 
-;; Verify the recorded exit status, 0-spill, and 0-stack reports for every job in batch.
-(def- check-ptxas-batch ((td str) (batch (list (pair str str)))) -> bool (!io !fs-ro)
+;; Raise the recorded ptxas failure for one module and target, keeping the tool output intact.
+(def- ptxas-fail ((sym str) (arch str) (rc-str str) (out str)) -> str
+  (error (cat "PTXAS FAIL (" sym " " arch " rc=" rc-str "): " out)))
+
+;; True when ptxas reported an error in the PTX itself, rather than refusing the command line.
+(def- ptxas-assembly-error-p ((out str)) -> bool
+  (or (s/contains out "; error")
+      (s/contains out " error   :")
+      (s/contains out "Ptx assembly aborted")))
+
+;; Return why a nonzero ptxas result skips this one target, or raise the failure. An older toolkit can
+;; refuse a module's PTX version or a GPU name it doesn't know. Crashes still fail, and a PTX error
+;; can't become a gpu-name skip.
+(def- ptxas-nonzero-skip-reason ((sym str) (arch str) (rc-str str) (out str)) -> str
+  (let ((rc (s/parse-int-strict rc-str)))
+    (cond
+      ((null rc) (ptxas-fail sym arch rc-str out))
+      ((or (fx<= rc 0) (and (fx> rc 128) (fx<= rc 192)) (fx> rc 255))
+       (ptxas-fail sym arch rc-str out))
+      ((s/contains out "Unsupported .version")
+       "this ptxas does not support the module's PTX .version")
+      ((ptxas-assembly-error-p out) (ptxas-fail sym arch rc-str out))
+      ((s/contains out (cat "Value '" arch "' is not defined for option 'gpu-name'"))
+       "this ptxas does not support this GPU target")
+      (t (ptxas-fail sym arch rc-str out)))))
+
+;; True when a nonzero ptxas result raises instead of giving a skip reason.
+(def- ptxas-nonzero-fails-p ((arch str) (rc-str str) (out str)) -> bool !try
+  (not (eq (at (xa-try (lambda () (ptxas-nonzero-skip-reason "RT_X_PTX" arch rc-str out))) 0) 'ok)))
+
+;; Verify the recorded exit status, 0-spill, and 0-stack reports for batch, returning how many jobs assembled.
+(def- check-ptxas-batch ((td str) (batch (list (pair str str)))) -> i64 (!io !fs-ro)
   (if (null batch)
-    t
+    0
     (let* ((job (car batch))
            (sym (car job))
            (arch (cdr job))
@@ -568,27 +629,42 @@
            (out (read-file (sh/path-join td (cat sym "_" arch ".log"))))
            (lines (s/split-lines out)))
       (if (not (equal rc-str "0"))
-        (if (s/contains out "Unsupported .version")
-          (progn
-            (print (cat "[SKIP] gate2: " sym " " arch ": this ptxas does not support the module's PTX .version"))
-            (check-ptxas-batch td (cdr batch)))
-          (error (cat "PTXAS FAIL (" sym " " arch " rc=" rc-str "): " out)))
+        (progn
+          (print (cat "[SKIP] gate2: " sym " " arch ": " (ptxas-nonzero-skip-reason sym arch rc-str out)))
+          (check-ptxas-batch td (cdr batch)))
         (let ((bad-spill (find-nonzero-spill-line lines))
               (bad-stack (find-nonzero-stack-line lines)))
           (cond
             ((not (null bad-spill)) (error (cat "PTXAS SPILL FAIL (" sym " " arch "): " bad-spill)))
             ((not (null bad-stack)) (error (cat "PTXAS STACK FAIL (" sym " " arch "): " bad-stack)))
-            (t (check-ptxas-batch td (cdr batch)))))))))
+            (t (fx+ 1 (check-ptxas-batch td (cdr batch))))))))))
 
-;; Assemble and validate all (sym . arch) ptxas jobs in bounded parallel batches of width 8.
-(def- verify-ptxas-jobs ((ptxas str) (td str) (jobs (list (pair str str)))) -> bool (!io !fs-ro !exec)
+;; Assemble and validate all (sym . arch) ptxas jobs in batches of width 8, returning how many assembled.
+(def- verify-ptxas-jobs ((ptxas str) (td str) (jobs (list (pair str str)))) -> i64 (!io !fs-ro !exec)
   (if (null jobs)
-    t
+    0
     (let* ((chunk (take-n jobs 8 nil))
-           (batch (car chunk)))
-      (run-ptxas-batch ptxas td batch nil)
-      (check-ptxas-batch td batch)
-      (verify-ptxas-jobs ptxas td (cdr chunk)))))
+           (batch (car chunk))
+           (_run (run-ptxas-batch ptxas td batch nil))
+           (assembled (check-ptxas-batch td batch)))
+      (fx+ assembled (verify-ptxas-jobs ptxas td (cdr chunk))))))
+
+;; The Gate 2 ptxas summary. Only a complete run passes, since skipped jobs weren't verified at all.
+(def- gate2-ptxas-summary ((assembled i64) (jobs i64) (n-mods i64) (tot-k i64)) -> str
+  (cond
+    ((or (fx<= jobs 0) (fx< assembled 0) (fx> assembled jobs))
+     (error (cat "gate2_builtin_ptx: impossible ptxas count " (str assembled) " of " (str jobs))))
+    ((fx= assembled 0)
+     (cat "[SKIP] gate2_builtin_ptx: this ptxas assembled 0 of " (str jobs) " jobs (extracted "
+          (str n-mods) " modules / " (str tot-k) " kernels)"))
+    ((fx< assembled jobs)
+     (cat "[PASSED-WITH-SKIPS] gate2_builtin_ptx: " (str assembled) " of " (str jobs)
+          " jobs assembled with 0 B spill and 0 B stack (extracted "
+          (str n-mods) " modules / " (str tot-k) " kernels)"))
+    (t
+     (cat "[PASS] gate2_builtin_ptx: " (str assembled) " of " (str jobs)
+          " jobs assembled with 0 B spill and 0 B stack ("
+          (str n-mods) " modules, " (str tot-k) " kernels)"))))
 
 ;; Extract the body substring of a named `.visible .entry <kname>` block from PTX module text.
 (def- extract-entry-body ((ptx str) (kname str)) -> str
@@ -907,10 +983,8 @@
                           (if (null ptxas)
                             (print (cat "[SKIP] gate2_builtin_ptx: ptxas not found (extracted "
                                         (str n-mods) " modules / " (str tot-k) " kernels)"))
-                            (progn
-                              (verify-ptxas-jobs ptxas td jobs)
-                              (print (cat "[PASS] gate2_builtin_ptx: " (str n-mods) " modules, "
-                                          (str tot-k) " kernels (sm_80/sm_89/sm_90 0 B spill, 0 B stack)"))))
+                            (print (gate2-ptxas-summary (verify-ptxas-jobs ptxas td jobs)
+                                                        (length jobs) n-mods tot-k)))
                           t))))))
              (_rm (sh/rm-rf td)))
         (if (eq (at r 0) 'ok)
