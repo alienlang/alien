@@ -363,6 +363,11 @@
       (assert-fnum wb "Data" "=ROUND(1234.56, -2)" 1200.0 1e-12)
       (assert-fnum wb "Data" "=FLOOR(7.9, 2)" 6.0 1e-12)
       (assert-fnum wb "Data" "=CEILING(7.1, 2)" 8.0 1e-12)
+      ;; Signed cases from the published FLOOR and CEILING example tables.
+      (assert-fval wb "Data" "=FLOOR(-2.5, -2)" (xt/XNum -2.0))
+      (assert-fval wb "Data" "=FLOOR(2.5, -2)" (xt/XErr "#NUM!"))
+      (assert-fval wb "Data" "=CEILING(-2.5, -2)" (xt/XNum -4.0))
+      (assert-fval wb "Data" "=CEILING(-2.5, 2)" (xt/XNum -2.0))
       (assert-fnum wb "Data" "=SQRT(81)" 9.0 1e-12)
       (assert-fval wb "Data" "=SQRT(-1)" (xt/XErr "#NUM!"))
       (assert-fnum wb "Data" "=POWER(2, 0.5)" 1.4142135623730951 1e-12)
