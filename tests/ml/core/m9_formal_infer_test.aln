@@ -719,6 +719,12 @@
                (assert-err "duplicate live seq" (kp/pager-alloc-seq st2 -1 ns (list 7))))
     (assert-eq "duplicate batch request" "duplicate seq_id in write reqs"
                (assert-err "duplicate zero writes" (kp/pager-prepare-writes st2 (list (cons -1 0) (cons -1 0)))))
+    (assert-eq "duplicate after an empty request" "duplicate seq_id in write reqs"
+               (assert-err "duplicate empty then write"
+                           (kp/pager-prepare-writes st1 (list (cons -1 0) (cons -1 1)))))
+    (assert-eq "duplicate after a writing request" "duplicate seq_id in write reqs"
+               (assert-err "duplicate write then empty"
+                           (kp/pager-prepare-writes st1 (list (cons -1 1) (cons -1 0)))))
     (assert-eq "matched block cannot be evicted to satisfy its own prompt" "OOM"
                (assert-err "one block prefix plus tail cannot fit" (kp/pager-alloc-seq st2 2 ns (list 5 7))))
     (assert-eq "zero table limit" '() (kp/pager-seq-block-table st2 -1 0))
@@ -1157,8 +1163,456 @@
     (assert-eq "deep-chain invariants hold" 'ok (car inv))
     (print "  [PASS] Deep 1200-block Radix chain O(N) namespace invalidation")))
 
+;; ---------------------------------------------------------------------------
+;; Section 11: Incremental leaf index and persistent block tables
+;; ---------------------------------------------------------------------------
+
+;; The n consecutive tokens starting at lo, built without a second pass.
+(def- lruo-range-loop ((lo i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (lruo-range-loop lo (fx- n 1) (cons (fx+ lo (fx- n 1)) acc))))
+
+;; The n consecutive tokens starting at lo.
+(def- lruo-range ((lo i64) (n i64)) -> (list i64) (lruo-range-loop lo n '()))
+
+;; Brute-force oldest unreferenced, unpinned leaf by (last-tick, entry-id), or -1 when none
+;; exists. This full fold is the oracle the incremental index has to match on every eviction.
+(def- lruo-brute-victim ((st kp/KvPagerState) (pinned (map i64 bool))) -> i64
+  (let ((refs (kp/kvpagerstate-seq-refs st)))
+    (cdr (map-fold
+           (lambda ((best (pair i64 i64)) (eid i64) (ent kp/RadixEntry)) -> (pair i64 i64)
+             (let ((tick (kp/radixentry-last-tick ent)))
+               (if (and (fx= (kp/radixentry-child-count ent) 0)
+                        (not (get refs (kp/radixentry-phys-block ent)))
+                        (not (get pinned (kp/radixentry-phys-block ent)))
+                        (or (fx< (cdr best) 0) (fx< tick (car best))
+                            (and (fx= tick (car best)) (fx< eid (cdr best)))))
+                 (cons tick eid)
+                 best)))
+           (cons 0 -1) (kp/kvpagerstate-radix-by-id st)))))
+
+;; Prepare and commit toks for one live sequence, without the milestone invariant checks.
+(def- lruo-commit! ((st kp/KvPagerState) (sid i64) (toks (list i64))) -> kp/KvPagerState
+  (let ((pr (assert-ok "leaf-index prepare" (kp/pager-prepare-writes st (list (cons sid (length toks)))))))
+    (assert-ok "leaf-index commit" (kp/pager-commit-writes (car pr) (list (cons sid toks))))))
+
+;; Admit, fill, and free one full block of width tokens, leaving an idle leaf behind.
+(def- lruo-idle-leaf! ((st kp/KvPagerState) (ns kp/CacheNamespace) (base i64) (width i64))
+    -> kp/KvPagerState
+  (let* ((toks (lruo-range base width))
+         (st1 (assert-ok "idle leaf alloc" (kp/pager-alloc-seq st 900 ns toks))))
+    (kp/pager-free-seq (lruo-commit! st1 900 toks) 900)))
+
+;; Leave k idle leaves with disjoint token runs starting at base.
+(def- lruo-fill-idle! ((st kp/KvPagerState) (ns kp/CacheNamespace) (base i64) (width i64) (k i64))
+    -> kp/KvPagerState
+  (if (fx<= k 0)
+    st
+    (lruo-fill-idle! (lruo-idle-leaf! st ns base width) ns (fx+ base (fx* width 2)) width (fx- k 1))))
+
+;; Force k one-block evictions in a full pool. Before each admission the brute-force fold names
+;; the victim, and the admission has to remove exactly that entry and no other. Returns the
+;; final state paired with the victims in eviction order.
+(def- lruo-oracle-evicts! ((st kp/KvPagerState) (ns kp/CacheNamespace) (base i64) (width i64)
+                            (k i64) (victims (list i64)))
+    -> (pair kp/KvPagerState (list i64))
+  (if (fx<= k 0)
+    (cons (check-inv! "oracle evictions done" st) (reverse victims))
+    (let* ((want (lruo-brute-victim st (map)))
+           (before (len (kp/kvpagerstate-radix-by-id st)))
+           (toks (lruo-range base width))
+           (st1 (assert-ok "oracle evicting alloc" (kp/pager-alloc-seq st 901 ns toks))))
+      (assert-true "oracle found an evictable leaf" (fx> want 0))
+      (assert-true "index evicted the brute-force victim"
+                   (not (has (kp/kvpagerstate-radix-by-id st1) want)))
+      (assert-eq "one-block admission evicted exactly one entry" (fx- before 1)
+                 (len (kp/kvpagerstate-radix-by-id st1)))
+      (lruo-oracle-evicts! (kp/pager-free-seq (lruo-commit! st1 901 toks) 901) ns
+                           (fx+ base (fx* width 2)) width (fx- k 1) (cons want victims)))))
+
+;; Equal ticks, which live traffic never creates because every touch advances the clock, still
+;; have to break ties by entry ID. A hand-built snapshot also proves the public constructor
+;; derives the same index internal transitions maintain, including a parent that cascades into
+;; the index at its own older tick and a referenced leaf that is older than every new leaf.
+(def test-lru-tie-breaking! () -> any !io
+  (let* ((ns (kp/make-cachenamespace 5 "" 0 'f32))
+         (e1 (kp/make-radixentry 1 -1 1 ns (list 1) 0 5))
+         (e2 (kp/make-radixentry 2 1 0 ns (list 2) 1 10))
+         (e3 (kp/make-radixentry 3 -1 0 ns (list 3) 2 10))
+         (e4 (kp/make-radixentry 4 -1 0 ns (list 4) 3 10))
+         (e5 (kp/make-radixentry 5 -1 0 ns (list 5) 4 12))
+         (held (kp/make-seqkventry ns (list 4) 1 (list 5) t))
+         (st0 (check-inv! "tie snapshot"
+                          (kp/make-kvpagerstate (kp/make-pagedkvconfig 5 1 4) '() (map 4 1)
+                                                (map 0 t 1 t 2 t 3 t 4 t) (map 9 held)
+                                                (map "tie" (list 1 2 3 4 5))
+                                                (map 1 e1 2 e2 3 e3 4 e4 5 e5)
+                                                6 12 (map 9 (list 5)) (map) "tie")))
+         (res (lruo-oracle-evicts! st0 ns 100 1 6 '())))
+    ;; 2 wins the three-way tie at tick 10, its parent 1 then cascades in at tick 5, and 3 and
+    ;; 4 follow in ID order. Held entry 5 stays put while newer leaves 6 and 7 come and go.
+    (assert-eq "tie and cascade eviction order" (list 2 1 3 4 6 7) (cdr res))
+    (assert-true "referenced leaf survived younger evictions"
+                 (has (kp/kvpagerstate-radix-by-id (car res)) 5))
+    (print "  [PASS] leaf index tie-breaking, cascading parent, and referenced-leaf oracle")))
+
+;; Promotion by prefix match, holding a matched leaf through an admission that needs a block,
+;; and releasing it again all have to move exactly one index key each.
+(def test-lru-promotion-and-hold! () -> any !io
+  (let* ((ns (kp/make-cachenamespace 6 "" 0 'f32))
+         (st0 (check-inv! "promotion pool full"
+                          (lruo-fill-idle! (kp/pager-init 4 2 4) ns 0 2 4)))
+         ;; Touch the oldest leaf, so entry 2 becomes the brute-force victim.
+         (st1 (check-inv! "promotion touch" (car (kp/pager-match-prefix st0 ns (list 0 1 99)))))
+         (_b1 (assert-eq "promotion moved the victim" 2 (lruo-brute-victim st1 (map))))
+         ;; Matching entry 2 for a live sequence promotes and then holds it, so the oracle on
+         ;; the matched state with its block pinned names the leaf the admission must evict.
+         (mr (kp/pager-match-prefix st1 ns (list 4 5 99)))
+         (phys2 (kp/radixentry-phys-block (get (kp/kvpagerstate-radix-by-id st1) 2)))
+         (want (lruo-brute-victim (car mr) (map phys2 t)))
+         (st2 (check-inv! "holding admission"
+                          (assert-ok "holding alloc" (kp/pager-alloc-seq st1 7 ns (list 4 5 99))))))
+    (assert-eq "held leaf was not the victim" 3 want)
+    (assert-true "admission evicted the pinned oracle victim"
+                 (not (has (kp/kvpagerstate-radix-by-id st2) want)))
+    (assert-true "held leaf stayed cached" (has (kp/kvpagerstate-radix-by-id st2) 2))
+    (let* ((st3 (check-inv! "released hold" (kp/pager-free-seq st2 7)))
+           ;; The evicted block is still free, so refill it before forcing more evictions.
+           (st4 (lruo-idle-leaf! st3 ns 400 2))
+           (res (lruo-oracle-evicts! st4 ns 500 2 3 '())))
+      (assert-eq "release rejoined the index in tick order" (list 4 1 2) (cdr res))
+      (print "  [PASS] leaf promotion, matched-leaf hold, and release match the brute-force oracle"))))
+
+;; A CoW source is pinned only for its batch. The batch must evict the next leaf instead, and
+;; the source has to be the first victim once the batch commits and the pin goes away.
+(def test-lru-batch-pin-and-unpin! () -> any !io
+  (let* ((ns (kp/make-cachenamespace 7 "" 0 'f32))
+         (st0 (kp/pager-init 5 4 4))
+         (st1 (lruo-commit! (assert-ok "pin A alloc" (kp/pager-alloc-seq st0 1 ns (list 1 2 3 4)))
+                            1 (list 1 2 3 4)))
+         (st2 (assert-ok "pin A truncate" (kp/pager-truncate-seq st1 1 2)))
+         (st3 (lruo-fill-idle! st2 ns 100 4 2))
+         (st4 (lruo-commit! (assert-ok "pin live alloc" (kp/pager-alloc-seq st3 5 ns (list 77))) 5 (list 77)))
+         (st5 (check-inv! "pin pool has one free block"
+                          (assert-ok "pin writer alloc" (kp/pager-alloc-seq st4 6 ns (list 88)))))
+         (phys-a (kp/radixentry-phys-block (get (kp/kvpagerstate-radix-by-id st5) 1)))
+         ;; Sequence 1 copies entry 1 into the only free block, which pins entry 1 at tick 1.
+         ;; Sequence 6 still needs a block, so entry 2 is the only correct victim.
+         (pr (assert-ok "pinned batch" (kp/pager-prepare-writes st5 (list (cons 1 1) (cons 6 1)))))
+         (prep (check-inv! "pinned batch prepared" (car pr))))
+    (assert-eq "batch left one free block for the copy" 1 (length (kp/kvpagerstate-free-list st5)))
+    (assert-eq "pinned oracle skips the surviving source" 3 (lruo-brute-victim prep (map phys-a t)))
+    (assert-true "pinned CoW source survived its batch" (has (kp/kvpagerstate-radix-by-id prep) 1))
+    (assert-true "batch evicted the next leaf" (not (has (kp/kvpagerstate-radix-by-id prep) 2)))
+    (let* ((done (check-inv! "pinned batch committed"
+                             (assert-ok "pinned commit"
+                                        (kp/pager-commit-writes prep (list (cons 1 (list 55))
+                                                                           (cons 6 (list 88)))))))
+           (res (lruo-oracle-evicts! done ns 900 4 1 '())))
+      (assert-eq "unpinned source is the next victim" (list 1) (cdr res))
+      (print "  [PASS] batch pin skips the CoW source and unpin restores it as the next victim"))))
+
+;; Append left tokens starting at tok in chunks that deliberately miss block boundaries.
+(def- lruo-write-chunks! ((st kp/KvPagerState) (sid i64) (tok i64) (left i64) (chunk i64))
+    -> kp/KvPagerState
+  (if (fx<= left 0)
+    st
+    (let ((n (if (fx< left chunk) left chunk)))
+      (lruo-write-chunks! (lruo-commit! st sid (lruo-range tok n)) sid (fx+ tok n) (fx- left n) chunk))))
+
+;; A 385-block sequence grows in odd chunks, forks, copies its shared tail on divergence, and
+;; truncates deep into cached blocks before regrowing through the same table slots. Filling the
+;; pool afterwards turns the freed branch into a cascading eviction chain, which the oracle
+;; checks victim by victim while the surviving fork keeps its exact table.
+(def test-long-sequence-oracle! () -> any !io
+  (let* ((ns (kp/make-cachenamespace 8 "" 0 'f32))
+         (st0 (kp/pager-init 640 4 512))
+         (st1 (assert-ok "long alloc" (kp/pager-alloc-seq st0 1 ns (list 100000))))
+         (st2 (check-inv! "long grown" (lruo-write-chunks! st1 1 100000 1538 31)))
+         (st3 (assert-ok "long fork" (kp/pager-fork-seq st2 1 2)))
+         (pr (assert-ok "long divergence"
+                        (kp/pager-prepare-writes st3 (list (cons 1 5) (cons 2 5)))))
+         (prep (check-inv! "long divergence prepared" (car pr)))
+         (st4 (check-inv! "long diverged"
+                          (assert-ok "long divergence commit"
+                                     (kp/pager-commit-writes
+                                       prep (list (cons 1 (lruo-range 200000 5))
+                                                  (cons 2 (lruo-range 300000 5)))))))
+         (bt1 (kp/pager-seq-block-table st4 1 386))
+         (bt2 (kp/pager-seq-block-table st4 2 386)))
+    (assert-eq "long shared tail copied once" 1 (length (kp/kvapplyplan-copy-ops (cdr pr))))
+    (assert-eq "long forks share every full prefix block" (kvo-take bt1 384 '()) (kvo-take bt2 384 '()))
+    (assert-true "long forks diverged at the copied tail" (not (fx= (nth 384 bt1) (nth 384 bt2))))
+    (let* ((st5 (check-inv! "long fork truncated"
+                            (assert-ok "long truncate" (kp/pager-truncate-seq st4 2 1001))))
+           (st6 (check-inv! "long fork regrown" (lruo-write-chunks! st5 2 400000 403 29)))
+           (bt2r (kp/pager-seq-block-table st6 2 351)))
+      (assert-eq "truncate and regrow kept the fork length exact" 1404 (kp/pager-seq-len st6 2))
+      (assert-eq "regrown fork shares the untouched prefix" (kvo-take bt1 250 '()) (kvo-take bt2r 250 '()))
+      (assert-true "regrown fork copied the truncated cached block"
+                   (not (fx= (nth 250 bt1) (nth 250 bt2r))))
+      (assert-eq "original table survived fork truncation" bt1 (kp/pager-seq-block-table st6 1 386))
+      (assert-eq "public block accessor still returns the table list" bt2r
+                 (kp/seqkventry-blocks (get (kp/kvpagerstate-seq-tables st6) 2)))
+      (let* ((st7 (check-inv! "long original freed" (kp/pager-free-seq st6 1)))
+             (st8 (check-inv! "long pool filled"
+                              (lruo-fill-idle! st7 ns 500000 4 (length (kp/kvpagerstate-free-list st7)))))
+             (res (lruo-oracle-evicts! st8 ns 600000 4 24 '())))
+        (assert-eq "filled pool has no free block" 0 (length (kp/kvpagerstate-free-list st8)))
+        (assert-eq "cascading evictions spared the live fork" bt2r
+                   (kp/pager-seq-block-table (car res) 2 351))
+        (print "  [PASS] long-sequence chunked growth, fork, CoW, truncate/regrow, and 24 oracle evictions")))))
+
+;; The next k victims a full rescan would pick from st, in order, without evicting anything.
+;; gone holds modeled evictions and kids counts how many children each parent has lost to them.
+(def- lruo-model-victims ((st kp/KvPagerState) (pinned (map i64 bool)) (k i64)
+                          (gone (map i64 bool)) (kids (map i64 i64)) (acc (list i64))) -> (list i64)
+  (if (fx<= k 0)
+    (reverse acc)
+    (let* ((refs (kp/kvpagerstate-seq-refs st))
+           (rby (kp/kvpagerstate-radix-by-id st))
+           (best (map-fold
+                   (lambda ((best (pair i64 i64)) (eid i64) (ent kp/RadixEntry)) -> (pair i64 i64)
+                     (let ((tick (kp/radixentry-last-tick ent)) (phys (kp/radixentry-phys-block ent)))
+                       (if (and (not (has gone eid)) (not (get refs phys)) (not (get pinned phys))
+                                (fx= (kp/radixentry-child-count ent) (get-or kids eid 0))
+                                (or (fx< (cdr best) 0) (fx< tick (car best))
+                                    (and (fx= tick (car best)) (fx< eid (cdr best)))))
+                         (cons tick eid)
+                         best)))
+                   (cons 0 -1) rby))
+           (eid (cdr best)))
+      (assert-true "model found another victim" (fx> eid 0))
+      (let ((pid (kp/radixentry-parent-id (get rby eid))))
+        (lruo-model-victims st pinned (fx- k 1) (put gone eid t)
+                            (put kids pid (fx+ (get-or kids pid 0) 1)) (cons eid acc))))))
+
+;; True when none of eids is still cached.
+(def- lruo-all-gone-p ((eids (list i64)) (rby (map i64 kp/RadixEntry))) -> bool
+  (or (null eids) (and (not (has rby (car eids))) (lruo-all-gone-p (cdr eids) rby))))
+
+;; Physical blocks of the given Radix entries, in the same order.
+(def- lruo-phys-of ((st kp/KvPagerState) (eids (list i64)) (acc (list i64))) -> (list i64)
+  (if (null eids)
+    (reverse acc)
+    (lruo-phys-of st (cdr eids)
+                  (cons (kp/radixentry-phys-block (get (kp/kvpagerstate-radix-by-id st) (car eids))) acc))))
+
+;; Open sequences [sid, end), each holding one token of a cached four-token block. The next
+;; write to such a sequence copies that block and pins the source for the rest of its batch.
+;; Every odd sequence also leaves an idle child behind, so evicting the child exposes the pin.
+(def- lruo-pin-seqs! ((st kp/KvPagerState) (ns kp/CacheNamespace) (sid i64) (end i64)) -> kp/KvPagerState
+  (if (fx>= sid end)
+    st
+    (let* ((toks (lruo-range (fx* sid 100) (if (fx= (fxmod sid 2) 1) 8 4)))
+           (st1 (assert-ok "pin source alloc" (kp/pager-alloc-seq st sid ns toks))))
+      (lruo-pin-seqs! (assert-ok "pin source truncate"
+                                 (kp/pager-truncate-seq (lruo-commit! st1 sid toks) sid 1))
+                      ns (fx+ sid 1) end))))
+
+;; One-token write requests for sequences [sid, end), ahead of acc.
+(def- lruo-pin-reqs ((sid i64) (end i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx>= sid end) acc (cons (cons sid 1) (lruo-pin-reqs (fx+ sid 1) end acc))))
+
+;; One-token write requests for every other sequence from sid through last, ahead of acc.
+(def- lruo-pin-reqs-by ((sid i64) (last i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx> sid last) acc (cons (cons sid 1) (lruo-pin-reqs-by (fx+ sid 2) last acc))))
+
+;; One-token commits matching lruo-pin-reqs, ahead of acc.
+(def- lruo-pin-toks ((sid i64) (end i64) (acc (list (pair i64 (list i64))))) -> (list (pair i64 (list i64)))
+  (if (fx>= sid end) acc (cons (cons sid (list 7)) (lruo-pin-toks (fx+ sid 1) end acc))))
+
+;; Mark every listed block as pinned.
+(def- lruo-pin-set ((blks (list i64)) (acc (map i64 bool))) -> (map i64 bool)
+  (if (null blks) acc (lruo-pin-set (cdr blks) (put acc (car blks) t))))
+
+;; First Radix-owned block of each sequence in [sid, end), which its next write will pin.
+(def- lruo-pin-blocks ((st kp/KvPagerState) (sid i64) (end i64)) -> (list i64)
+  (if (fx>= sid end)
+    '()
+    (cons (car (kp/pager-seq-block-table st sid 1)) (lruo-pin-blocks st (fx+ sid 1) end))))
+
+;; A pool whose oldest cached blocks are p future pins, followed by idle two-block chains and
+;; idle single leaves, with free blocks left over and one empty-handed sequence 800 that will
+;; ask for the batch's blocks. The first chain's parent is touched last, so it cascades late.
+(def- lruo-pinned-pool! ((p i64) (chains i64) (idle i64) (free i64)) -> kp/KvPagerState
+  (let* ((ns (kp/make-cachenamespace 10 "" 0 'f32))
+         (total (fx+ (fx+ (fx+ p (fx/ p 2)) (fx* chains 2)) (fx+ idle free)))
+         (st0 (lruo-pin-seqs! (kp/pager-init total 4 total) ns 1 (fx+ p 1)))
+         (chained (lruo-fill-idle! st0 ns 500000 8 chains))
+         (filled (lruo-fill-idle! chained ns 1000000 4 idle))
+         (st1 (car (kp/pager-match-prefix filled ns (lruo-range 500000 5)))))
+    (assert-eq "pinned pool leaves the planned free blocks" free (length (kp/kvpagerstate-free-list st1)))
+    (assert-ok "bulk writer alloc" (kp/pager-alloc-seq st1 800 ns (list 5)))))
+
+;; One batch pins the 24 oldest cached blocks and then evicts 30 blocks past them, including
+;; parents that cascade both ahead of and behind other leaves. Victims, their order, and the
+;; blocks handed out must match a model that rescans the pool for each one.
+;; Twelve pinned blocks also lose their only child in the batch, so each becomes an unreferenced
+;; leaf that is older than every remaining victim and still must not be evicted.
+(def test-lru-batched-pinned-eviction! () -> any !io
+  (let* ((p 24)
+         (st0 (check-inv! "pinned pool" (lruo-pinned-pool! p 5 30 30)))
+         (sources (lruo-pin-blocks st0 1 (fx+ p 1)))
+         (pinned (lruo-pin-set sources (map)))
+         (want (lruo-model-victims st0 pinned 30 (map) (map) '()))
+         (reqs (lruo-pin-reqs 1 (fx+ p 1) (list (cons 800 144))))
+         (before (kp/kvpagerstate-radix-by-id st0))
+         (prep (check-inv! "pinned eviction prepared"
+                           (car (assert-ok "pinned eviction" (kp/pager-prepare-writes st0 reqs)))))
+         (left (kp/kvpagerstate-radix-by-id prep)))
+    (assert-eq "batch evicted exactly the missing blocks" (fx- (len before) 30) (len left))
+    (assert-true "every modeled victim left the cache" (lruo-all-gone-p want left))
+    (assert-eq "blocks arrive free-first, then in victim order"
+               (append (drop-n (kp/kvpagerstate-free-list st0) p) (lruo-phys-of st0 want '()))
+               (kp/pager-seq-block-table prep 800 36))
+    ;; Naming the even sequences first gives the batch two runs of pins that are out of tick order.
+    (let* ((mixed-reqs (lruo-pin-reqs-by 2 p (lruo-pin-reqs-by 1 p (list (cons 800 144)))))
+           (mixed (check-inv! "pins out of tick order"
+                              (car (assert-ok "mixed pins" (kp/pager-prepare-writes st0 mixed-reqs))))))
+      (assert-eq "request order does not change the victims" (map-keys left)
+                 (map-keys (kp/kvpagerstate-radix-by-id mixed)))
+      (assert-eq "request order does not change the next victims"
+                 (lruo-model-victims prep (map) 20 (map) (map) '())
+                 (lruo-model-victims mixed (map) 20 (map) (map) '())))
+    (assert-eq "one block too many fails the whole batch" 'err
+               (car (kp/pager-prepare-writes st0 (lruo-pin-reqs 1 (fx+ p 1) (list (cons 800 260))))))
+    (assert-eq "failed batch left its snapshot intact" before (kp/kvpagerstate-radix-by-id st0))
+    (let* ((done (check-inv! "pinned eviction committed"
+                             (assert-ok "pinned eviction commit"
+                                        (kp/pager-commit-writes
+                                          prep (lruo-pin-toks 1 (fx+ p 1)
+                                                              (list (cons 800 (lruo-range 900000 144))))))))
+           (next (lruo-model-victims done (map) 6 (map) (map) '()))
+           (res (lruo-oracle-evicts! done (kp/make-cachenamespace 10 "" 0 'f32) 2000000 4 6 '())))
+      (assert-eq "former pins are the next victims" (lruo-phys-of done next '()) (kvo-take sources 6 '()))
+      (assert-eq "later admissions evict them in order" next (cdr res))
+      (print "  [PASS] batched eviction past 24 pinned blocks matches the rescan model, order and rollback"))))
+
+;; Time one prepared batch that pins p old blocks and evicts 2p leaves. Preparation is pure, so
+;; every call repeats the same work from the same snapshot.
+(def- lruo-time-pinned! ((st kp/KvPagerState) (p i64)) -> i64 !io
+  (let* ((reqs (lruo-pin-reqs 1 (fx+ p 1) (list (cons 800 (fx* p 8)))))
+         (t0 (sys-time-ns))
+         (r (kp/pager-prepare-writes st reqs))
+         (dt (fx- (sys-time-ns) t0)))
+    (assert-eq "timed pinned batch" 'ok (car r))
+    dt))
+
+;; Best times over rounds for both pool sizes, alternating so a busy host slows both alike.
+(def- lruo-best-pinned! ((small kp/KvPagerState) (large kp/KvPagerState) (rounds i64)
+                         (bs i64) (bl i64)) -> (pair i64 i64) !io
+  (if (fx<= rounds 0)
+    (cons bs bl)
+    (let* ((ts (lruo-time-pinned! small 96)) (tl (lruo-time-pinned! large 768)))
+      (lruo-best-pinned! small large (fx- rounds 1) (if (or (fx< bs 0) (fx< ts bs)) ts bs)
+                         (if (or (fx< bl 0) (fx< tl bl)) tl bl)))))
+
+;; Eight times the pins and evictions may cost about eight times as much. Walking past every pin
+;; for every victim would cost 64 times as much, so the bound sits between the two.
+(def test-lru-pinned-scaling! () -> any (!io !exec)
+  (let* ((best (lruo-best-pinned! (lruo-pinned-pool! 96 0 192 96) (lruo-pinned-pool! 768 0 1536 768)
+                                  15 -1 -1))
+         (t96 (car best))
+         (t768 (cdr best)))
+    (if (equal (sh/getenv "ALIEN_KV_PAGER_TIMING") "1")
+      (print (cat "    kv_pager pinned batch: P=96 K=192 " (str t96) " ns, P=768 K=1536 " (str t768) " ns"))
+      nil)
+    (assert-true "pinned batch eviction stays near linear from 96 to 768 pins" (fx< t768 (fx* t96 24)))
+    (print "  [PASS] batched eviction scaling with 96 and 768 pinned blocks")))
+
+;; Truncate sequence 2 of snapshot st to every length in cuts. Each result must read back the
+;; exact prefix, regrow without disturbing any other snapshot, and pass invariant (g), which
+;; rejects a block table that still stores anything past its logical length.
+(def- lruo-check-cuts! ((st kp/KvPagerState) (table (list i64)) (n i64) (cuts (list i64))) -> bool
+  (if (null cuts)
+    t
+    (let* ((k (car cuts))
+           (cut (check-inv! "cut" (assert-ok "cut truncate" (kp/pager-truncate-seq st 2 k))))
+           (prefix (kvo-take table k '()))
+           (padded (append prefix (list -1 -1)))
+           (grown (check-inv! "cut regrown" (lruo-commit! cut 2 (lruo-range 700000 40)))))
+      (assert-eq "cut keeps the exact prefix" prefix
+                 (kp/seqkventry-blocks (get (kp/kvpagerstate-seq-tables cut) 2)))
+      (assert-eq "cut keeps one entry ID per full block" k
+                 (length (kp/seqkventry-block-entry-ids (get (kp/kvpagerstate-seq-tables cut) 2))))
+      (assert-eq "cut table pads past its end" padded (kp/pager-seq-block-table cut 2 (fx+ k 2)))
+      (assert-eq "short export stops early" (kvo-take prefix (fx- k 1) '())
+                 (kp/pager-seq-block-table cut 2 (fx- k 1)))
+      (assert-eq "regrown fork extends the prefix" prefix (kp/pager-seq-block-table grown 2 k))
+      (assert-eq "regrown fork has the new length" (fx+ k 40)
+                 (length (kp/seqkventry-blocks (get (kp/kvpagerstate-seq-tables grown) 2))))
+      (assert-eq "regrowth left the cut snapshot alone" padded (kp/pager-seq-block-table cut 2 (fx+ k 2)))
+      (assert-eq "source sequence kept its table" table (kp/pager-seq-block-table grown 1 n))
+      (assert-eq "older snapshot kept its fork" table (kp/pager-seq-block-table st 2 n))
+      (lruo-check-cuts! st table n (cdr cuts)))))
+
+;; Truncation prunes chunks and whole levels of a block table while forks and older snapshots
+;; keep theirs. The cuts straddle every chunk and level boundary of a three-level table.
+(def test-truncate-prunes-persistently! () -> any !io
+  (let* ((ns (kp/make-cachenamespace 11 "" 0 'f32))
+         (n 1100)
+         (st0 (assert-ok "prune alloc" (kp/pager-alloc-seq (kp/pager-init 1200 1 1200) 1 ns (list 1))))
+         (st1 (lruo-write-chunks! st0 1 1 n 97))
+         (st2 (check-inv! "prune fork" (assert-ok "prune fork" (kp/pager-fork-seq st1 1 2))))
+         (table (kp/pager-seq-block-table st2 1 n)))
+    (assert-true "source table is complete" (not (member -1 table)))
+    (lruo-check-cuts! st2 table n (list 1100 1099 1057 1056 1055 1025 1024 1023 993 992 33 32 31 1 0))
+    ;; Dropping both holders of the long table after a cut still accounts for every block.
+    (let* ((cut (assert-ok "final cut" (kp/pager-truncate-seq st2 2 3)))
+           (freed (check-inv! "source freed under a cut fork" (kp/pager-free-seq cut 1))))
+      (assert-eq "cut fork outlives its source" (kvo-take table 3 '()) (kp/pager-seq-block-table freed 2 3))
+      (print "  [PASS] truncation prunes 3-level tables at 15 cuts while forks and snapshots persist"))))
+
+;; Run k steady one-block admissions in a full one-token pool, timing only the evicting
+;; admission. Victims in this workload are known exactly, since every leaf is older than the
+;; leaf that replaced it, so each timed admission also checks the entry it removed.
+(def- lruo-steady! ((st kp/KvPagerState) (ns kp/CacheNamespace) (i i64) (k i64) (total i64))
+    -> (pair kp/KvPagerState i64) !io
+  (if (fx>= i k)
+    (cons st total)
+    (let* ((tok (fx+ 1000000 i))
+           (t0 (sys-time-ns))
+           (st1 (assert-ok "steady alloc" (kp/pager-alloc-seq st 1 ns (list tok))))
+           (dt (fx- (sys-time-ns) t0)))
+      (assert-true "steady admission evicted the known oldest leaf"
+                   (not (has (kp/kvpagerstate-radix-by-id st1) (fx+ i 1))))
+      (lruo-steady! (kp/pager-free-seq (lruo-commit! st1 1 (list tok)) 1) ns (fx+ i 1) k
+                    (fx+ total dt)))))
+
+;; Best admission total over rounds of k, which keeps scheduler noise out of a ratio between
+;; pool sizes without hiding a scan that grows with the pool.
+(def- lruo-best-steady! ((st kp/KvPagerState) (ns kp/CacheNamespace) (done i64) (k i64)
+                          (rounds i64) (best i64)) -> i64 !io
+  (if (fx<= rounds 0)
+    best
+    (let ((r (lruo-steady! st ns done (fx+ done k) 0)))
+      (lruo-best-steady! (car r) ns (fx+ done k) k (fx- rounds 1)
+                         (if (or (fx< best 0) (fx< (cdr r) best)) (cdr r) best)))))
+
+;; Fill a pool of n leaves and time its steady one-block admissions.
+(def- lruo-scaling-one! ((n i64) (k i64) (rounds i64)) -> i64 !io
+  (let* ((ns (kp/make-cachenamespace 9 "" 0 'f32))
+         (st (lruo-fill-idle! (kp/pager-init n 1 1) ns 0 1 n)))
+    (assert-eq "scaling pool is full" 0 (length (kp/kvpagerstate-free-list st)))
+    (lruo-best-steady! st ns 0 k rounds -1)))
+
+;; An eightfold pool must not make steady eviction anywhere near eightfold slower. Raw timings
+;; print only under ALIEN_KV_PAGER_TIMING=1, because cross-target parity needs exact stdout.
+(def test-lru-scaling! () -> any (!io !exec)
+  (let* ((k 400)
+         (t256 (lruo-scaling-one! 256 k 5))
+         (t2048 (lruo-scaling-one! 2048 k 5)))
+    (if (equal (sh/getenv "ALIEN_KV_PAGER_TIMING") "1")
+      (print (cat "    kv_pager steady eviction: N=256 " (str (fx/ t256 k)) " ns/admission ("
+                  (str t256) " ns best of 5x" (str k) "), N=2048 " (str (fx/ t2048 k))
+                  " ns/admission (" (str t2048) " ns)"))
+      nil)
+    (assert-true "steady eviction stays logarithmic from 256 to 2048 leaves"
+                 (fx< t2048 (fx* t256 3)))
+    (print "  [PASS] steady one-block eviction scaling at N=256 and N=2048, exact victim each time")))
+
 ;; Entrypoint executing all runtime pager checks without invoking host-side Lean tools.
-(def test-runtime! () -> i64 (!io !try)
+(def test-runtime! () -> i64 (!io !exec !try)
   (test-basic-and-exact-multiple!)
   (test-forced-hash-collisions!)
   (test-cascading-leaf-lru-eviction!)
@@ -1175,6 +1629,14 @@
   (test-exhaustive-fuzz!)
   (test-kv-content-oracle!)
   (test-deep-chain-invalidation!)
+  (test-lru-tie-breaking!)
+  (test-lru-promotion-and-hold!)
+  (test-lru-batch-pin-and-unpin!)
+  (test-lru-batched-pinned-eviction!)
+  (test-long-sequence-oracle!)
+  (test-truncate-prunes-persistently!)
+  (test-lru-scaling!)
+  (test-lru-pinned-scaling!)
   0)
 
 ;; Run both the kernel audit and the pager verification suite.
