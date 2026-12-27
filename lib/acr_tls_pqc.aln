@@ -10,8 +10,9 @@
     tls-record-seal tls-record-open tls-next-traffic tls-mldsa-level tls-mldsa-scheme-kind tls-mldsa-sign
     tls-mldsa-verify tls-pqc-self-check
     tls-slot-alg tls-slot-klen-tag tls-slot-from-key tls-slot-seal tls-slot-open
-    tls-slot-next-traffic tls-slot-wipe-all!)
+    tls-slot-next-traffic tls-app-slots tls-slot-wipe-all!)
   (import acr_tls_crypto)
+  (import secret_slots :as ssl)
   (import result :as r)
   (import crypto_mldsa :as mldsa)
 
@@ -84,16 +85,24 @@
 
   ;; RFC 8446 Section 7.2 KeyUpdate directly SecretSlot -> SecretSlot: derives next traffic secret, key, and 12-B IV
   ;; without materializing any secret or key on the GC heap, then deterministically wipes old sec-slot and key-slot.
+  ;; When the process runs out of SecretSlots, this raises, leaves no new slot, and the old ones stay usable.
   (def tls-slot-next-traffic ((cipher i64) (sec-slot i64) (key-slot i64)) -> (tuple i64 i64 str)
     (let* ((halg (if (fx= cipher 4866) 2 1))
            (hl (if (fx= cipher 4866) 48 32))
-           (kl (if (fx= cipher 4865) 16 32))
-           (nsec (secret-slot-hkdf-expand halg sec-slot (tls-hkdf-label-info hl "traffic upd") hl))
-           (nkey (secret-slot-hkdf-expand halg nsec (tls-hkdf-label-info kl "key") kl))
-           (niv (secret-slot-hkdf-iv12 halg nsec (tls-hkdf-label-info 12 "iv")))
-           (_w1 (if (fx> key-slot 0) (secret-slot-wipe! key-slot) nil))
-           (_w2 (if (fx> sec-slot 0) (secret-slot-wipe! sec-slot) nil)))
-      (vec nsec nkey niv)))
+           (kl (if (fx= cipher 4865) 16 32)))
+      (ssl/fresh-slots-until sec-slot
+        ((nsec (secret-slot-hkdf-expand halg sec-slot (tls-hkdf-label-info hl "traffic upd") hl))
+         (nkey (secret-slot-hkdf-expand halg nsec (tls-hkdf-label-info kl "key") kl)))
+        (let* ((next (vec nsec nkey (secret-slot-hkdf-iv12 halg nsec (tls-hkdf-label-info 12 "iv"))))
+               (_w1 (ssl/slot-drop! key-slot))
+               (_w2 (ssl/slot-drop! sec-slot)))
+          next))))
+
+  ;; Slots #(client-key server-key client-secret server-secret) for the application traffic keys and secrets, all or none.
+  (def tls-app-slots ((ckey str) (skey str) (csec str) (ssec str)) -> (tuple i64 i64 i64 i64)
+    (ssl/fresh-slots ((cks (tls-slot-from-key ckey)) (sks (tls-slot-from-key skey))
+                      (css (secret-slot-from-bytes csec)) (sss (secret-slot-from-bytes ssec)))
+      (vec cks sks css sss)))
 
   ;; Deterministically wipe up to four SecretSlots (0 entries are no-ops).
   (def tls-slot-wipe-all! ((s1 i64) (s2 i64) (s3 i64) (s4 i64)) -> bool
