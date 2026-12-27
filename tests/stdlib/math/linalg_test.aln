@@ -135,6 +135,23 @@
     (assert-true (f64< (lc/f64-abs (f64- (f64/ (ok-f (la/mat-norm-fro tiny) "tiny fro") 5.0e-200) 1.0)) 1.0e-13) "tiny fro")
     (assert-true (f64< (lc/f64-abs (f64- (f64/ (ok-f (la/mat-norm-fro huge) "huge fro") 5.0e200) 1.0)) 1.0e-13) "huge fro")))
 
+;; Sums |row i| left to right and keeps the larger of that sum and best.
+(def- ref-norm-inf ((d f64-vec) (i i64) (j i64) (rows i64) (cols i64) (acc f64) (best f64)) -> f64
+  (cond
+    ((fx= i rows) best)
+    ((fx= j cols) (ref-norm-inf d (fx+ i 1) 0 rows cols 0.0 (if (f64> acc best) acc best)))
+    (t (ref-norm-inf d i (fx+ j 1) rows cols (f64+ acc (lc/f64-abs (f64-vec-ref d (fx+ (fx* i cols) j)))) best))))
+
+;; Requires the paired-row infinity norm to match the ordered reference bit for bit for odd and even row counts.
+(def- test-norm-inf-order ((rows i64)) -> bool
+  (if (fx> rows 7)
+    t
+    (let ((a (gen-mat rows 23 (fx+ rows 900))))
+      (assert-true
+        (f64= (ok-f (la/mat-norm-inf a) "norm-inf order") (ref-norm-inf (la/matrix-data a) 0 0 rows 23 0.0 0.0))
+        "norm-inf keeps the ordered row sums")
+      (test-norm-inf-order (fx+ rows 1)))))
+
 ;; Naive triple-loop GEMM cell (i, j) for reference comparison.
 (def- ref-gemm-cell ((ad f64-vec) (bd f64-vec) (i i64) (j i64) (k i64) (kk i64) (n i64) (acc f64)) -> f64
   (if (fx>= k kk)
@@ -221,6 +238,8 @@
     (assert-err (la/mat-inv sing) "mat-inv singular")
     (assert-true (f64< (rel-fro-err (ok-m (la/mat-mul m16 inv16) "A*Ainv") id16 id16) 1.0e-12) "A*A^-1 == I")
     (assert-true (f64< (rel-fro-err (ok-m (la/mat-mul m16 xmat) "A*X") mrhs mrhs) 1.0e-12) "lu-solve-mat")
+    (let* ((wide (gen-mat 64 32 407)) (xw (ok-m (la/lu-solve-mat a64 wide) "lu-solve-mat wide")))
+      (assert-true (f64< (rel-fro-err (ok-m (la/mat-mul a64 xw) "A*X wide") wide wide) 1.0e-12) "blocked lu-solve-mat 32 RHS"))
     (let* ((d1 (ok-f (la/mat-det m16) "d1"))
            (m16b (gen-mat 16 16 406))
            (d2 (ok-f (la/mat-det m16b) "d2"))
@@ -1384,16 +1403,81 @@
       (assert-true (and (fx= (lc/matrix-rows zmul) 4) (fx= (lc/matrix-cols zmul) 5) (fx= (f64-vec-len (lc/matrix-data zmul)) 20)) "4x0*0x5")
       t)))
 
+;; Builds w copies of the RHS (h, 0, -h, 0, 0, 0, 0, 0, h, 0, -h, 0, ..., 0, 3) in row-major order.
+(def- retry-rhs ((data !f64-vec) (i i64) (w i64) (h f64)) -> f64-vec
+  (if (fx= i (fx* 18 w)) data
+    (let* ((row (fx/ i w)) (lane (fxand row 7))
+           (v (cond ((fx= row 17) 3.0) ((fx> row 10) 0.0) ((fx= lane 0) h) ((fx= lane 2) (f64- 0.0 h)) (t 0.0))))
+      (retry-rhs (f64-vec-set data i v) (fx+ i 1) w h))))
+
+;; The last row sums +g, -g, +g, -g from columns 0, 2, 8 and 10, where 2g overflows. Eight dot lanes overflow and
+;; two lanes cancel, so every width must retry the sum and return the RHS unchanged.
+(def- test-solve-overflow-retry ((a la/Matrix) (widths (list i64)) (h f64)) -> bool
+  (if (null widths) t
+    (let* ((w (car widths)) (b (retry-rhs (f64-vec-make (fx* 18 w) 0.0) 0 w h)))
+      (assert-true (equal (la/matrix-data (ok-m (la/lu-solve-mat a (ok-m (la/mat-new 18 w b) "retry RHS")) "overflow retry")) b)
+        (cat "overflow retry width " (str w)))
+      (test-solve-overflow-retry a (cdr widths) h))))
+
+;; Runs the overflow retry on both sides of the packed-strip dispatch.
+(def- test-lu-overflow-retry () -> bool
+  (let* (((d !f64-vec) (f64-vec-scale (la/matrix-data (ok-m (la/mat-eye 18) "eye 18")) 1.0))
+         (a (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set d 306 0.75) 308 0.75) 314 0.75) 316 0.75)))
+    (test-solve-overflow-retry (ok-m (la/mat-new 18 18 a) "retry matrix") (list 1 8 47 48 65) 1.348269851146737e308)))
+
+;; Requires the same overflow error in the scalar, packed, and packed-with-scalar-tail paths.
+(def- test-solve-nonfinite ((a la/Matrix) (widths (list i64))) -> bool
+  (if (null widths) t
+    (let* ((w (car widths)) ((b !f64-vec) (f64-vec-make w 0.0))
+           (rhs (ok-m (la/mat-new 1 w (f64-vec-set b (fx- w 1) 1e308)) "overflow RHS")))
+      (match (la/lu-solve-mat a rhs)
+        ((r/Err e) (assert-true (equal e "linalg: singular or ill-conditioned matrix in lu-solve") e))
+        ((r/Ok _) (error "linalg_test FAIL (expected solve overflow)")))
+      (test-solve-nonfinite a (cdr widths)))))
+
+;; Extracts column j of a row-major n x w buffer.
+(def- column-of ((d f64-vec) (j i64) (w i64) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx= i n) out
+    (column-of d j w (f64-vec-set out i (f64-vec-ref d (fx+ (fx* i w) j))) (fx+ i 1) n)))
+
+;; Compares exact bits, including the sign of zero.
+(def- solve-column-bits? ((x f64-vec) (want f64-vec) (j i64) (w i64) (i i64) (n i64)) -> bool
+  (or (fx= i n)
+      (and (u64= (f64->bits (f64-vec-ref x (fx+ (fx* i w) j))) (f64->bits (f64-vec-ref want i)))
+           (solve-column-bits? x want j w (fx+ i 1) n))))
+
+;; Requires every column of x to carry the same bits as lu-solve on that column of b.
+(def- check-solve-columns ((a la/Matrix) (b f64-vec) (x f64-vec) (j i64) (n i64) (w i64)) -> bool
+  (if (fx= j w) t
+    (let ((want (ok-v (la/lu-solve a (column-of b j w (f64-vec-make n 0.0) 0 n)) "lu-solve column")))
+      (assert-true (solve-column-bits? x want j w 0 n)
+        (cat "lu-solve-mat column " (str j) " of " (str w) " at n=" (str n)))
+      (check-solve-columns a b x (fx+ j 1) n w))))
+
+;; Compares multi-RHS solves and inverses with one-column solves around the packing, lane and strip boundaries.
+(def- test-solve-columns ((shapes (list (list i64)))) -> bool
+  (if (null shapes) t
+    (let* ((n (car (car shapes))) (w (nth 1 (car shapes))) (a (gen-mat n n (fx+ n 510))) (b (gen-mat n w (fx+ w 610)))
+           (eye (ok-m (la/mat-eye n) "eye")))
+      (check-solve-columns a (la/matrix-data b) (la/matrix-data (ok-m (la/lu-solve-mat a b) "lu-solve-mat")) 0 n w)
+      (check-solve-columns a (la/matrix-data eye) (la/matrix-data (ok-m (la/mat-inv a) "mat-inv")) 0 n n)
+      (test-solve-columns (cdr shapes)))))
+
 ;; Runs all num.linalg tests and returns ALL_TESTS_PASSED on success.
 (def main () -> str
   (progn
     (test-utils)
+    (test-norm-inf-order 1)
     (test-vecn-kernels)
     (test-gemm)
     (test-gemm-column-bands)
     (test-gemm-chunk-chain-parity)
     (test-exported-core-guards)
     (test-lu)
+    (test-lu-overflow-retry)
+    (test-solve-nonfinite (ok-m (la/mat-new 1 1 (f64-vec-make 1 0.25)) "overflow diagonal") (list 8 48 65))
+    (test-solve-columns (list (list 1 5) (list 4 4) (list 7 8) (list 16 8) (list 17 33) (list 24 31) (list 32 8)
+                          (list 33 8) (list 40 48) (list 41 65) (list 60 47) (list 65 64) (list 74 48) (list 74 112) (list 106 64)))
     (test-blocked-lu-boundaries)
     (test-chol)
     (test-qr)

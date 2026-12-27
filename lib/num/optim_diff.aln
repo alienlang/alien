@@ -46,22 +46,10 @@
              (s2 (f64* sc (f64+ s1 (f64* c2 (f64-vec-ref v2 i))))))
         (axpy3-scale-zmm! (f64-vec-set q i s2) v0 v1 v2 (fx+ i 1) n0 c0 c1 c2 sc))))
 
-  ;; Rejects nonfinite trial coordinates before invoking a domain-sensitive callback.
-  (def- finite-lanes? ((v &f64-vec) (i i64) (size i64)) -> bool
-    (if (fx= i size) t
-      (let ((x (f64-vec-ref v i))) (and (f64= (f64- x x) 0.0) (finite-lanes? v (fx+ i 1) size)))))
-
-  ;; A finite AVX2 lane sum certifies every lane is finite; overflow on huge finite inputs falls back to scalar check.
-  (def- finite-trial? ((v &f64-vec)) -> bool
-    (let ((size (f64-vec-len v)))
-      (if (fx>= size 16)
-        (let ((q (f64-vec-sum v))) (or (f64= (f64- q q) 0.0) (finite-lanes? v 0 size)))
-        (finite-lanes? v 0 size))))
-
   ;; Checks callback output before any directional derivative or convergence comparison uses it.
   (def- valid-eval? ((e Evaluation) (d i64)) -> bool
     (let ((v (evaluation-value e)) (g (evaluation-gradient e)))
-      (and (f64= (f64- v v) 0.0) (fx= d (f64-vec-len g)) (finite-trial? g))))
+      (and (f64= (f64- v v) 0.0) (fx= d (f64-vec-len g)) (n/finite-vector? g))))
 
   ;; Checks one gradient lane against [-tol, tol], rejecting NaN.
   (defmacro lane-ok (g i tol lo)
@@ -77,7 +65,7 @@
 
   ;; Evaluates one trial; a finite dot(dir, g) certifies every lane of g is finite without a second scan.
   (def- trial ((f Objective) (x f64-vec) (dir f64-vec) (alpha f64)) -> Step
-    (let* ((xx (f64-vec-axpy alpha dir x)) (valid (finite-trial? xx))
+    (let* ((xx (f64-vec-axpy alpha dir x)) (valid (n/finite-vector? xx))
            (e (if valid (f xx) (make-evaluation (f64/ 0.0 0.0) x)))
            (fv (evaluation-value e)) (g (evaluation-gradient e))
            (ok0 (and valid (f64= (f64- fv fv) 0.0) (fx= (f64-vec-len x) (f64-vec-len g))))

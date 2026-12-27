@@ -955,11 +955,44 @@
        (rosen-scale-ok? 1.0e200 1.0e193 45 450)
        (optim-normal-and-reset-ok?)))
 
+;; Checks single-row elimination beside zero-factor rows, including a final live constraint.
+(def- review-lp-alternating-zero () -> bool
+  (let ((a (f64-vec-from-list (list 1.0 0.0 0.0  0.0 0.0 0.0  1.0 1.0 0.0  0.0 0.0 0.0  1.0 0.0 1.0)))
+        (b (f64-vec-from-list (list 2.0 0.0 5.0 0.0 6.0)))
+        (c (f64-vec-from-list (list 3.0 1.0 1.0))))
+    (match (o/lp-simplex a b c 1.0e-10 100)
+      ((res/Err _) nil)
+      ((res/Ok sol)
+       (let ((x (o/lpsolution-x sol)))
+         (and (f64= (o/lpsolution-value sol) 13.0)
+           (f64= (f64-vec-ref x 0) 2.0)
+           (f64= (f64-vec-ref x 1) 3.0)
+           (f64= (f64-vec-ref x 2) 4.0)))))))
+
+;; Fills 16 rows x 7 columns: row 2k bounds x[k], odd rows below 14 are zero, row 14 sums x and row 15 adds x[0] and x[6].
+(def- wide-lp-rows ((a !f64-vec) (i i64)) -> f64-vec
+  (if (fx= i 112) a
+    (let* ((row (fx/ i 7)) (j (fxmod i 7))
+           (one (cond ((fx= row 14) t) ((fx= row 15) (or (fx= j 0) (fx= j 6))) (t (fx= row (fx* j 2))))))
+      (wide-lp-rows (f64-vec-set a i (if one 1.0 0.0)) (fx+ i 1)))))
+
+;; Checks paired elimination across zero rows, the pivot row and a leftover row on a tableau of 9 columns.
+(def- review-lp-wide-zero () -> bool
+  (match (o/lp-simplex (wide-lp-rows (f64-vec-make 112 0.0) 0)
+           (f64-vec-from-list (list 1.0 0.0 2.0 0.0 3.0 0.0 4.0 0.0 5.0 0.0 6.0 0.0 7.0 0.0 100.0 5.0))
+           (f64-vec-from-list (list 1.0 1.0 1.0 1.0 1.0 1.0 3.0)) 1.0e-10 100)
+    ((res/Err _) nil)
+    ((res/Ok sol)
+     (and (f64= (o/lpsolution-value sol) 35.0)
+       (equal (o/lpsolution-x sol) (f64-vec-from-list (list 0.0 2.0 3.0 4.0 5.0 6.0 5.0)))))))
+
 ;; Runs each independently reproducible numerical regression within the package matrix.
 (def main () -> str
   (cond ((not (review-student-tail)) (error "Student-t small tail cancellation"))
     ((not (review-student-overflow)) (error "Student-t extreme quantile overflow"))
     ((not (review-kmeans-distance)) (error "k-means cancellation and Elkan pruning"))
+    ((not (review-lp-alternating-zero)) (error "LP alternating zero rows"))
+    ((not (review-lp-wide-zero)) (error "LP wide zero rows"))
     ((not (review-lp-phase1)) (error "phase-I primal certificate"))
     ((not (review-beta-large)) (error "large-beta normalization"))
     ((not (review-gamma-large)) (error "large-gamma transition"))
