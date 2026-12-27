@@ -1,0 +1,374 @@
+;;; Git history and signed repair conformance tests.
+
+(module bench_protocol.git_history
+  (import bench_fx.mlm_bench_fx_base :as fb)
+  (import sh :as sh)
+  (import str :as s)
+  (import bench_protocol.fixtures :as fxs)
+
+  (export check-git-history-bp09)
+
+  ;; Run a sequence of `git -C repo ...` subcommands, evaluating `repo` once.
+  (defmacro git-seq! (repo &rest cmds)
+    (if (null cmds)
+      nil
+      (let ((rs `r#))
+        `(let ((,rs ,repo))
+           (sh/exec-cmd (list "git" "-C" ,rs ,@(car cmds)) "")
+           (git-seq! ,rs ,@(cdr cmds))))))
+
+  ;; Run `gen-bin --check --repo-only --root repo`.
+  (def- run-repo-check ((gen-bin str) (repo str)) -> (vec any) (!io !exec)
+    (sh/exec-cmd (list gen-bin "--check" "--repo-only" "--root" repo) ""))
+
+  ;; Run `gen-bin --verify-git-history base-sha --root repo`.
+  (def- run-git-verify ((gen-bin str) (base-sha str) (repo str)) -> (vec any) (!io !exec)
+    (sh/exec-cmd (list gen-bin "--verify-git-history" base-sha "--root" repo) ""))
+
+  ;; Run `gen-bin --render --root repo`.
+  (def- run-render ((gen-bin str) (repo str)) -> (vec any) (!io !exec)
+    (sh/exec-cmd (list gen-bin "--render" "--root" repo) ""))
+
+  ;; Initialize a test git repo on `main` with test maintainer identity.
+  (def- git-init-repo! ((repo str)) -> any (!io !exec)
+    (progn
+      (sh/exec-cmd (list "git" "init" "-b" "main" repo) "")
+      (git-seq! repo ("config" "user.name" "Test Maintainer") ("config" "user.email" "test@example.com"))))
+
+  ;; Stage all changes and create an unsigned git commit.
+  (def- git-commit! ((repo str) (msg str)) -> any (!io !exec)
+    (git-seq! repo ("add" "-A") ("commit" "-m" msg)))
+
+  ;; Stage all changes and create an SSH-signed git commit using `keyf`.
+  (def- git-commit-signed! ((repo str) (keyf str) (msg str)) -> any (!io !exec)
+    (git-seq! repo ("add" "-A") ("-c" "gpg.format=ssh" "-c" (cat "user.signingkey=" keyf) "commit" "-S" "-m" msg)))
+
+  ;; Hard-reset `repo` to `sha`.
+  (def- git-reset! ((repo str) (sha str)) -> any (!io !exec)
+    (sh/exec-cmd (list "git" "-C" repo "reset" "--hard" sha) ""))
+
+  ;; Read trimmed `HEAD` SHA of `repo`.
+  (def- git-head ((repo str)) -> str (!io !exec)
+    (s/trim (at (sh/exec-cmd (list "git" "-C" repo "rev-parse" "HEAD") "") 1)))
+
+  ;; Generate an unencrypted ed25519 SSH keypair at `keyf` and return the trimmed `.pub` content.
+  (def- ssh-keygen-pub! ((keyf str)) -> str (!io !fs-ro !exec)
+    (progn
+      (sh/exec-cmd (list "ssh-keygen" "-t" "ed25519" "-N" "" "-f" keyf "-q") "")
+      (s/trim (read-file (cat keyf ".pub")))))
+
+  ;; Format one `.github/ALLOWED_SIGNERS` line for `email` and SSH public key `pub`.
+  (def- signer-line ((email str) (pub str)) -> str (cat email " namespaces=\"git\" " pub "\n"))
+
+  ;; Stage `integrity_repair` archive/note/cohorts files on disk (optionally deleting `b1.json`).
+  (def- stage-repair-files! ((adir str) (cpath str) (evs (vec any)) (rm-b1 bool)) -> any (!io !fs !exec)
+    (progn
+      (if rm-b1 (sh/exec-cmd (list "rm" "-f" (sh/path-join adir "b1.json")) "") nil)
+      (fxs/write-note adir "rn.json" "r" "lost")
+      (fxs/write-json cpath (fxs/jobj! "events" evs))))
+
+  ;; Test BP-33 2-commit git PoC: commit 1 temporarily loosens models.json (sanity_nll_caps=100) and registers a cohort;
+  ;; commit 2 restores strict models.json while keeping "1.20x win" + active_headline=false -> MUST FAIL `--check --repo-only`,
+  ;; and once projected as "stale-pins" + re-rendered via `--render`, MUST PASS with ZERO "1.20x win" on any SVG!
+  (def- check-bp33-git-2commit-poc ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((repo (sh/path-join scratch "git_bp33_2commit")))
+      (fxs/with-paths! repo ((bdir "bench/ml_mobile") (sdir "docs/assets/bench/ml") (ghdir ".github"))
+        (let* ((_ (sh/mkdir-p sdir))
+               (_ (sh/mkdir-p ghdir))
+               (_ (git-init-repo! repo))
+               (_ (write-file (sh/path-join ghdir "ALLOWED_SIGNERS") (read-file ".github/ALLOWED_SIGNERS")))
+               ;; Commit 1: loosened models.json (sanity_nll_caps = 100.0) matching bundle.json!
+               (c0 (fb/mk-verified-corpus 4 4 4))
+               (m0 (fb/base-models-pins))
+               (lax-m (fxs/jput-in! m0 ("sanity_nll_caps" "model_src_sha1") 100.0))
+               (rdoc1 (fxs/stage-real-e2e-dir gen-bin bdir 1.0 nil nil nil nil nil (fxs/jobj! "corpus" c0 "models" lax-m)))
+               (_ (fxs/write-json (sh/path-join bdir "models.json") lax-m))
+               (b-svgs (sh/path-join bdir "svgs"))
+               (_ (sh/exec-cmd (list "cp" (sh/path-join b-svgs "ml-mobile-linux-light.svg")
+                                     (sh/path-join sdir "ml-mobile-linux-light.svg")) ""))
+               (_ (sh/exec-cmd (list "cp" (sh/path-join b-svgs "ml-mobile-linux-dark.svg")
+                                     (sh/path-join sdir "ml-mobile-linux-dark.svg")) ""))
+               (_ (sh/exec-cmd (list "rm" "-rf" b-svgs) ""))
+               (_ (git-commit! repo "commit 1: temporary lax models + cohort"))
+               ;; Commit 2: restore strict models.json, set active_headline=false, keep "1.20x win" in verdicts[]!
+               (_ (fxs/write-json (sh/path-join bdir "models.json") m0))
+               (hc-off (put (at (get rdoc1 "headline_cohorts") 0) "active_headline" (fb/jf)))
+               (_ (fxs/write-json (sh/path-join bdir "results_linux.json") (put rdoc1 "headline_cohorts" (vec hc-off))))
+               (_ (git-commit! repo "commit 2: restore strict models, keep win verdict"))
+               (r-win (run-repo-check gen-bin repo))
+               ;; Now project canonically as stale-pins, re-render SVGs via --render, and verify ZERO "1.20x" in SVG!
+               (hc-sp (fxs/jput! hc-off "stale_pins" (fb/jt) "median_win_ratio" (fb/jn)
+                             "min_win_ratio" (fb/jn) "max_win_ratio" (fb/jn)))
+               (_ (fxs/write-json (sh/path-join bdir "results_linux.json")
+                              (fxs/jput! rdoc1 "headline_cohorts" (vec hc-sp)
+                                     "verdicts" (vec (fxs/mk-e2e-nonpub-verdict "E2E" "s1" "e2e_a1" "e2e_c1" "stale-pins")))))
+               (r-ren (run-render gen-bin repo))
+               (r-sp (run-repo-check gen-bin repo))
+               (lsvg (read-file (sh/path-join sdir "ml-mobile-linux-light.svg"))))
+          (fxs/checks!
+            (:fail "bp33-git-2commit-win-reject" r-win "BP-33 2-commit lax->strict win passed --check --repo-only!")
+            (:ok "bp33-git-2commit-render-ok" r-ren "BP-33 stale-pins --render failed: ")
+            (:true "bp33-git-2commit-stale-svg-clean"
+                   (and (fx= (at r-sp 0) 0) (not (s/contains lsvg "1.20x")) (not (s/contains lsvg "win")))
+                   (cat "BP-33 stale-pins check/SVG failed: " (at r-sp 2))))))))
+
+  ;; Test Opus's exact BP-31 PoC + BP-34 (--render refuses to write SVGs on tampered git history!).
+  (def- check-bp31-main-eq-origin-poc ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((repo (sh/path-join scratch "git_bp31_main")))
+      (fxs/with-paths! repo ((bdir "bench/ml_mobile") (adir "bench/ml_mobile/archive_linux")
+                         (ghdir ".github") (cpath "bench/ml_mobile/cohorts_linux.json"))
+        (let* ((atk-key (sh/path-join scratch "bp31_attacker_ed25519"))
+               (_ (sh/mkdir-p adir))
+               (_ (sh/mkdir-p ghdir))
+               (_ (git-init-repo! repo))
+               (anchor-txt (read-file ".github/ALLOWED_SIGNERS"))
+               (_ (write-file (sh/path-join ghdir "ALLOWED_SIGNERS") anchor-txt))
+               (c0 (fb/mk-verified-corpus 4 4 4))
+               (m0 (fb/base-models-pins))
+               (_ (fxs/write-json (sh/path-join bdir "corpus.json") c0))
+               (_ (fxs/write-json (sh/path-join bdir "models.json") m0))
+               (bsha (fxs/write-bundle adir "b1.json" c0 m0))
+               (a1 (fxs/mk-dec-a "m31a" "matched" 100000000))
+               (c1 (fxs/mk-dec-c "m31c" "matched" 120000000 "matched_to_row_id" "m31a"))
+               (e0 (fxs/ev-reg (fb/jn) "M31" "decode" 1 (list "s1") a1 c1 "archive_linux/b1.json" bsha))
+               (_ (fxs/write-json cpath (fxs/jobj! "events" (vec e0))))
+               (_ (git-commit! repo "init anchor main"))
+               (_ (git-seq! repo ("update-ref" "refs/remotes/origin/main" "HEAD")))
+               (r-clean (run-repo-check gen-bin repo))
+               ;; Now reproduce Opus's exact BP-31 PoC on main with origin/main == HEAD!
+               (atk-pub (ssh-keygen-pub! atk-key))
+               (_ (write-file (sh/path-join ghdir "ALLOWED_SIGNERS")
+                              (cat anchor-txt (signer-line "attacker@example.com" atk-pub))))
+               (rn-sha (fxs/write-note adir "rn.json" "r" "lost"))
+               (e-rep (fxs/ev-repair (get e0 "entry_sha256") (get e0 "entry_sha256")
+                                 "archive-lost" "archive_linux/rn.json" rn-sha))
+               (_ (stage-repair-files! adir cpath (vec e0 e-rep) t))
+               (_ (git-commit! repo "unsigned main attack: inject signer + repair"))
+               (_ (git-seq! repo ("update-ref" "refs/remotes/origin/main" "HEAD")))
+               (r-atk (run-repo-check gen-bin repo))
+               ;; BP-34: `--render` MUST ALSO refuse when git history fails and MUST NOT create docs/assets/bench/ml!
+               (r-ren-bad (run-render gen-bin repo))
+               (svg-dir-exists (sh/dir-p (sh/path-join repo "docs/assets/bench/ml"))))
+          (fxs/checks!
+            (:ok "bp31-clean-main-eq-origin-pass" r-clean "clean main failed --check --repo-only: ")
+            (:fail "bp31-main-eq-origin-attack-rej" r-atk "BP-31 main==origin/main unsigned signer+repair attack passed!")
+            (:true "bp34-render-refuses-bad-git" (and (not (fx= (at r-ren-bad 0) 0)) (not svg-dir-exists))
+                   "BP-34 --render succeeded or wrote SVGs on tampered git history!"))))))
+
+  ;; Copy pure bench_*.aln modules into `dst-dir` so scratch-compiled test-anchor binary resolves sibling imports cleanly.
+  (def- copy-pure-mods ((mods (list str)) (dst-dir str)) -> bool (!fs !fs-ro)
+    (if (null mods)
+      t
+      (let ((m (car mods)))
+        (progn (write-file (sh/path-join dst-dir (sh/basename m)) (read-file m))
+               (copy-pure-mods (cdr mods) dst-dir)))))
+
+  ;; Return true if lowercased `hay` contains any string in `needles`.
+  (def- has-any-sub? ((hay str) (needles (list str))) -> bool
+    (cond ((null needles) nil) ((s/contains hay (car needles)) t) (t (has-any-sub? hay (cdr needles)))))
+
+  ;; Scan `gen_charts.aln` and all 7 sibling pure `bench_*.aln` modules for any getenv or trust-anchor override bypass (BP-42).
+  (def- files-clean-of-anchor-bypass? ((paths (list str))) -> bool (!fs-ro)
+    (if (null paths)
+      t
+      (let ((lo (string-downcase (read-file (car paths))))
+            (forbidden (list "getenv" "--trust-anchor" "--anchor" "--signers"
+                             "trust_anchor" "anchor-override" "anchor_override" "allowed_signers_override")))
+        (and (not (has-any-sub? lo forbidden)) (files-clean-of-anchor-bypass? (cdr paths))))))
+
+  ;; Test BP-35 / BP-38 / BP-42 with a scratch-compiled test-anchor binary (production sources keep zero bypasses!):
+  ;; (a) K1 bootstrapped via test anchor -> ACCEPTED; (b) K1-signed rotation to K2 -> ACCEPTED;
+  ;; (c) unsigned rollback to anchor content -> REJECTED; (d) K1-signed (old key) rollback -> REJECTED;
+  ;; (e) uncommitted worktree signer edit to anchor while HEAD has K2 -> REJECTED; (f) K2-signed rollback -> ACCEPTED!
+  (def- check-bp38-test-anchor-bp35-e2e ((gen-src str) (pmods (list str)) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
+    (fxs/with-paths! scratch ((repo "git_bp38_anchor") (src-dir "bp38_src")
+                          (k1f "bp38_k1_ed25519") (k2f "bp38_k2_ed25519") (bp38-bin "gen_charts_bp38_bin"))
+      (let* ((bdir (sh/path-join repo "bench/ml_mobile"))
+             (ghdir (sh/path-join repo ".github"))
+             (sig-p (sh/path-join ghdir "ALLOWED_SIGNERS"))
+             (_ (sh/mkdir-p src-dir)) (_ (sh/mkdir-p bdir)) (_ (sh/mkdir-p ghdir))
+             (_ (copy-pure-mods pmods src-dir))
+             (k1-txt (signer-line "k1@example.com" (ssh-keygen-pub! k1f)))
+             (k2-txt (signer-line "k2@example.com" (ssh-keygen-pub! k2f)))
+             (k1-sha (fb/write-text-hashed (sh/path-join scratch "bp38_k1_signers.txt") k1-txt))
+             (prod-sha (fb/write-text-hashed (sh/path-join scratch "bp38_prod_signers.txt")
+                                             (read-file ".github/ALLOWED_SIGNERS")))
+             (src-txt (read-file gen-src))
+             (anchor-def (cat "(def- trust-anchor-signers-sha256 () -> str\n  \"" prod-sha "\")"))
+             (no-bypass (and (s/contains src-txt anchor-def) (files-clean-of-anchor-bypass? (cons gen-src pmods))))
+             (patched-path (sh/path-join src-dir "bp38_gen_charts_test.aln"))
+             (_ (write-file patched-path (s/replace-all src-txt prod-sha k1-sha)))
+             (bld (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file" patched-path "--bin" bp38-bin) "")))
+        (if (or (not no-bypass) (not (fx= (at bld 0) 0)))
+          (fb/check-true "bp38-build-test-anchor-bin" nil
+                         (cat "BP-38 test-anchor build or zero-bypass check failed: " (at bld 2)))
+          (let* ((_ (git-init-repo! repo))
+                 (_ (fxs/write-json (sh/path-join bdir "corpus.json") (fb/mk-verified-corpus 4 4 4)))
+                 (_ (fxs/write-json (sh/path-join bdir "models.json") (fb/base-models-pins)))
+                 ;; (a) K1 bootstrapped via test anchor -> ACCEPTED!
+                 (_ (write-file sig-p k1-txt))
+                 (_ (git-commit! repo "a: bootstrap K1 via test anchor"))
+                 (ra (run-repo-check bp38-bin repo))
+                 ;; (b) K1-signed rotation to K2 -> ACCEPTED!
+                 (_ (write-file sig-p k2-txt))
+                 (_ (git-commit-signed! repo k1f "b: K1-signed rotation to K2"))
+                 (rot-sha (git-head repo))
+                 (rb (run-repo-check bp38-bin repo))
+                 ;; (c) unsigned rollback to anchor content (K1) -> REJECTED!
+                 (_ (write-file sig-p k1-txt))
+                 (_ (git-commit! repo "c: unsigned rollback to anchor K1"))
+                 (rc (run-repo-check bp38-bin repo))
+                 ;; (d) K1-signed (old key) rollback to anchor content -> REJECTED!
+                 (_ (git-reset! repo rot-sha))
+                 (_ (write-file sig-p k1-txt))
+                 (_ (git-commit-signed! repo k1f "d: old-key K1-signed rollback"))
+                 (rd (run-repo-check bp38-bin repo))
+                 ;; (e) uncommitted worktree signer edit to anchor while HEAD has K2 -> REJECTED!
+                 (_ (git-reset! repo rot-sha))
+                 (_ (write-file sig-p k1-txt))
+                 (re (run-repo-check bp38-bin repo))
+                 ;; (f) K2-signed rollback to anchor content -> ACCEPTED!
+                 (_ (git-commit-signed! repo k2f "f: K2-signed rollback to K1"))
+                 (rf (run-repo-check bp38-bin repo)))
+            (fxs/checks!
+              (:ok "bp38-a-k1-anchor-bootstrap-ok" ra "BP-38(a) failed: ")
+              (:ok "bp38-b-k1-signed-rotate-k2-ok" rb "BP-38(b) failed: ")
+              (:fail "bp38-c-unsigned-anchor-rollback-rej" rc "BP-38(c) unsigned rollback accepted!")
+              (:fail "bp38-d-old-key-k1-rollback-rej" rd "BP-38(d) old-key K1 rollback accepted!")
+              (:fail "bp38-e-worktree-anchor-edit-rej" re "BP-38(e) worktree anchor edit accepted!")
+              (:ok "bp38-f-k2-signed-rollback-ok" rf "BP-38(f) failed: ")))))))
+
+  ;; Stage and commit one BP-22 mismatched-bundle registration attack using `gctx`, returning `--verify-git-history` result.
+  (def- run-bp22-git-bundle-attack ((gen-bin str) (gctx (map str any)) (bfile str) (cid str)
+                                    (corpus (map str any)) (models (map str any)) (msg str)) -> (vec any) (!io !fs !exec)
+    (let* ((repo (get gctx "repo"))
+           (e1 (get gctx "e1"))
+           (_ (git-reset! repo (get gctx "clean-sha")))
+           (bsha (fxs/write-bundle (get gctx "adir") bfile corpus models))
+           (eg (fxs/ev-reg (get e1 "entry_sha256") cid "decode" 2 (list "s1")
+                       (get gctx "a1") (get gctx "c1") (cat "archive_linux/" bfile) bsha))
+           (_ (fxs/write-json (get gctx "cpath") (fxs/jobj! "events" (vec (get gctx "e0") e1 eg))))
+           (_ (git-commit! repo msg)))
+      (run-git-verify gen-bin (get gctx "base-sha") repo)))
+
+  ;; Test Round 2/3/4/5 git-history attacks (BP-23 signer self-injection, BP-24 --no-ff merge unsigned repair,
+  ;; BP-22 registration bundle models & corpus mismatch at commit, BP-31/34 main==origin/main + --render gate,
+  ;; BP-33 2-commit lax->strict PoC, and BP-35/38 compiled test-anchor bootstrap/rotate/rollback sequence).
+  (def- check-git-history-r2-attacks ((gen-bin str) (gen-src str) (pmods (list str)) (scratch str) (gctx (map str any)))
+    -> i64 (!io !fs !fs-ro !exec)
+    (let* ((repo (get gctx "repo")) (base-sha (get gctx "base-sha")) (clean-sha (get gctx "clean-sha"))
+           (adir (get gctx "adir")) (ghdir (get gctx "ghdir")) (cpath (get gctx "cpath"))
+           (rep-evs (vec (get gctx "e0") (get gctx "e1") (get gctx "e-rep")))
+           ;; 6. BP-23: Commit adding attacker key to .github/ALLOWED_SIGNERS + attacker-signed integrity_repair -> FAIL!
+           (atk-key (sh/path-join scratch "bp23_attacker_ed25519"))
+           (atk-pub (ssh-keygen-pub! atk-key))
+           (_ (git-reset! repo clean-sha))
+           (_ (write-file (sh/path-join ghdir "ALLOWED_SIGNERS")
+                          (cat (signer-line "test@example.com" (get gctx "pub"))
+                               (signer-line "attacker@example.com" atk-pub))))
+           (_ (stage-repair-files! adir cpath rep-evs t))
+           (_ (git-commit-signed! repo atk-key "attacker self-injects signer key + signed repair"))
+           (r-bp23 (run-git-verify gen-bin base-sha repo))
+           ;; 7. BP-24: Unsigned integrity_repair appended inside a --no-ff merge commit -> FAIL!
+           (_ (git-reset! repo clean-sha))
+           (_ (git-seq! repo ("checkout" "-b" "bp24-side")))
+           (_ (write-file (sh/path-join repo "side_note.txt") "innocent side branch commit\n"))
+           (_ (git-seq! repo ("add" "side_note.txt") ("commit" "-m" "side branch commit") ("checkout" "main")))
+           (_ (write-file (sh/path-join repo "main_note.txt") "innocent main advance\n"))
+           (_ (git-seq! repo ("add" "main_note.txt") ("commit" "-m" "main advance")
+                        ("merge" "--no-ff" "--no-commit" "bp24-side")))
+           (_ (stage-repair-files! adir cpath rep-evs t))
+           (_ (git-commit! repo "merge bp24-side with unsigned repair"))
+           (r-bp24 (run-git-verify gen-bin base-sha repo))
+           ;; 8-9. BP-22 (git history): cohort_registered whose bundle.models or bundle.corpus diverges at commit -> FAIL!
+           (m0 (fb/base-models-pins))
+           (r-bp22m (run-bp22-git-bundle-attack gen-bin gctx "b2.json" "G2"
+                      (fb/mk-verified-corpus 4 4 4) (fxs/jput-in! m0 ("sanity_nll_caps" "model_src_sha1") 999.0)
+                      "register cohort with mismatched bundle.models"))
+           (r-bp22c (run-bp22-git-bundle-attack gen-bin gctx "b3.json" "G3"
+                      (fxs/mk-lax-corpus) m0 "register cohort with lax bundle.corpus"))
+           ;; 11. BP-35: Uncommitted deletion of .github/ALLOWED_SIGNERS when HEAD has active keys MUST FAIL!
+           (_ (git-reset! repo clean-sha))
+           (_ (sh/exec-cmd (list "rm" "-f" (sh/path-join ghdir "ALLOWED_SIGNERS")) ""))
+           (r-bp35-del (run-repo-check gen-bin repo))
+           (_ (git-seq! repo ("checkout" "--" ".github/ALLOWED_SIGNERS"))))
+      (fxs/checks!
+        (:expr (check-bp31-main-eq-origin-poc gen-bin scratch))
+        (:expr (check-bp33-git-2commit-poc gen-bin scratch))
+        (:expr (check-bp38-test-anchor-bp35-e2e gen-src pmods scratch))
+        (:fail "bp23-signer-self-inject-rej" r-bp23 "attacker signer self-injection accepted!")
+        (:fail "bp24-noff-merge-unsigned-repair-rej" r-bp24 "--no-ff merge unsigned repair accepted!")
+        (:fail "bp22-git-bundle-models-mismatch-rej" r-bp22m "mismatched bundle.models at reg commit accepted!")
+        (:fail "bp22-git-bundle-corpus-mismatch-rej" r-bp22c "lax bundle.corpus at reg commit accepted!")
+        (:true "bp35-worktree-delete-signers-rej"
+               (and (not (fx= (at r-bp35-del 0) 0))
+                    (s/contains (at r-bp35-del 2) "uncommitted deletion of .github/ALLOWED_SIGNERS"))
+               "BP-35 uncommitted ALLOWED_SIGNERS deletion not rejected by the worktree signer check!"))))
+
+  ;; Test BP-09/22/23/24/29/31/33/34/35/38 --verify-git-history with git/ssh-keygen preflight!
+  (def check-git-history-bp09 ((gen-bin str) (gen-src str) (pmods (list str)) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
+    (cond
+      ((null (sh/which "git")) (progn (print "[SKIP] bench_protocol git history: git not found") 0))
+      ((null (sh/which "ssh-keygen")) (progn (print "[SKIP] bench_protocol git history: ssh-keygen not found") 0))
+      (t
+       (fxs/with-paths! scratch ((repo "git_bp09") (keyf "bp09_ed25519"))
+         (fxs/with-paths! repo ((bdir "bench/ml_mobile") (adir "bench/ml_mobile/archive_linux")
+                            (ghdir ".github") (cpath "bench/ml_mobile/cohorts_linux.json"))
+           (let* ((_ (sh/mkdir-p adir)) (_ (sh/mkdir-p ghdir))
+                  (_ (git-init-repo! repo))
+                  (pub (ssh-keygen-pub! keyf))
+                  (_ (write-file (sh/path-join ghdir "ALLOWED_SIGNERS") (signer-line "test@example.com" pub)))
+                  (c0 (fb/mk-verified-corpus 4 4 4))
+                  (m0 (fb/base-models-pins))
+                  (_ (fxs/write-json (sh/path-join bdir "corpus.json") c0))
+                  (_ (fxs/write-json (sh/path-join bdir "models.json") m0))
+                  (bsha (fxs/write-bundle adir "b1.json" c0 m0))
+                  (a1 (fxs/mk-dec-a "ga1" "matched" 100000000))
+                  (c1 (fxs/mk-dec-c "gc1" "matched" 120000000 "matched_to_row_id" "ga1"))
+                  (e0 (fxs/ev-reg (fb/jn) "G1" "decode" 1 (list "s1") a1 c1 "archive_linux/b1.json" bsha))
+                  (_ (fxs/write-json cpath (fxs/jobj! "events" (vec e0))))
+                  (_ (git-commit! repo "base"))
+                  (base-sha (git-head repo))
+                  ;; 1. Clean append-only session_started commit -> PASS!
+                  (e1 (fxs/ev-start (get e0 "entry_sha256") "G1" "decode" "s1" "n1" "1000" (get a1 "engine_sha256")))
+                  (_ (fxs/write-json cpath (fxs/jobj! "events" (vec e0 e1))))
+                  (_ (git-commit! repo "append start"))
+                  (clean-sha (git-head repo))
+                  (r-ok (run-git-verify gen-bin base-sha repo))
+                  ;; 2. Unsigned integrity_repair commit -> FAIL!
+                  (rn-sha (fxs/write-note adir "rn.json" "r" "lost"))
+                  (e-rep (fxs/ev-repair (get e1 "entry_sha256") (get e0 "entry_sha256")
+                                    "archive-lost" "archive_linux/rn.json" rn-sha))
+                  (rep-evs (vec e0 e1 e-rep))
+                  (_ (stage-repair-files! adir cpath rep-evs t))
+                  (_ (git-commit! repo "unsigned repair"))
+                  (r-unsig (run-git-verify gen-bin base-sha repo))
+                  ;; 3. Reset to clean-sha, commit SSH-signed repair targeting genuinely missing archive -> PASS!
+                  (_ (git-reset! repo clean-sha))
+                  (_ (stage-repair-files! adir cpath rep-evs t))
+                  (_ (git-commit-signed! repo keyf "signed repair missing archive"))
+                  (r-sig-ok (run-git-verify gen-bin base-sha repo))
+                  ;; 4. Reset to clean-sha, commit SSH-signed repair targeting INTACT healthy archive -> FAIL (--fresh-repair-check)!
+                  (_ (git-reset! repo clean-sha))
+                  (_ (stage-repair-files! adir cpath rep-evs nil))
+                  (_ (git-commit-signed! repo keyf "signed repair healthy archive"))
+                  (r-fresh-bad (run-git-verify gen-bin base-sha repo))
+                  ;; 5. Reset to clean-sha, rewrite prior event e0 (recomputing valid chain) -> FAIL (append-only)!
+                  (_ (git-reset! repo clean-sha))
+                  (e0-rew (fb/chain-ev (fb/jn) (put (del (del e0 "entry_sha256") "prev_entry_sha256") "waiver" "rewritten")))
+                  (_ (fxs/write-json cpath (fxs/jobj! "events" (vec e0-rew))))
+                  (_ (git-commit! repo "rewrite history"))
+                  (r-rew (run-git-verify gen-bin base-sha repo))
+                  (gctx (fxs/jobj! "repo" repo "base-sha" base-sha "clean-sha" clean-sha "adir" adir "ghdir" ghdir
+                               "cpath" cpath "pub" pub "e0" e0 "e1" e1 "e-rep" e-rep "a1" a1 "c1" c1))
+                  (tot (fxs/checks!
+                         (:expr (check-git-history-r2-attacks gen-bin gen-src pmods scratch gctx))
+                         (:ok "bp09-append-only-ok" r-ok)
+                         (:fail "bp09-unsigned-repair-rej" r-unsig "unsigned repair accepted!")
+                         (:ok "bp09-signed-repair-ok" r-sig-ok)
+                         (:fail "bp09-fresh-repair-healthy-rej" r-fresh-bad "repair on healthy archive accepted!")
+                         (:fail "bp09-history-rewrite-rej" r-rew "history rewrite accepted!"))))
+             (if (fx= tot 0)
+               (print "[PASS] bench_protocol CI git-history append-only, SSH-signed repair, BP-22/23/24/31/33/34/35/38 attacks (21 tests)")
+               nil)
+             tot)))))))
