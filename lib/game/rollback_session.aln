@@ -148,11 +148,15 @@
                (plan-tick st tick 9 out)
                0))))
 
+  ;; After replaying a correction, confirm known inputs and retire old ring slots.
+  (def- rbs-finish ((st int)) -> i64 !ffi
+    (rbs-advance st)
+    (rbs-prune st))
+
   ;; Commit the simulated tick.
   (def rbs-end ((st int)) -> i64 !ffi
     (sw st 0 (fx+ (gw st 0) 1))
-    (rbs-advance st)
-    (rbs-prune st))
+    (rbs-finish st))
 
   ;; Accept one authoritative remote input. Returns 1 when it contradicts an already simulated tick.
   (def rbs-accept ((st int) (tick i64) (in int)) -> i64 !ffi
@@ -199,6 +203,26 @@
     (fxand v 4294967295))
 
   (def- w-accept ((st int) (tick i64) (in int)) -> i64 !ffi (rbs-accept st (u32 tick) in))
+  ;; Stage an input already coerced by the host into the shared five-word ABI layout.
+  (def- w-pack-input ((in int) (down i64) (pressed i64) (x i64) (y i64) (flags i64)) -> int !ffi
+    (sw in 0 down) (sw in 1 pressed)
+    (sw in 2 x) (sw in 3 y) (sw in 4 flags)
+    in)
+
+  ;; Accept a packet and fold its mismatch into the earliest tick in the bundle (-1 on the wire means none).
+  (def- w-accept-earliest ((st int) (tick i64) (in int) (earliest i64)) -> i64 !ffi
+    (let ((t32 (u32 tick)))
+      (if (and (fx= (rbs-accept st t32 in) 1) (fx< t32 (u32 earliest)))
+        tick
+        earliest)))
+
+  ;; Prune the ring and plan a rewind, or confirm the bundle immediately if it agrees with predictions.
+  (def- w-bundle-target ((st int) (earliest i64)) -> i64 !ffi
+    (rbs-prune st)
+    (if (fx= earliest -1)
+      (progn (rbs-advance st) -1)
+      (s32 (rb/rb-clamp-rollback-target (gw st 0) (gw st 1) (u32 earliest)))))
+
   (def- w-fail ((st int) (tick i64)) -> i64 !ffi (rbs-fail st (u32 tick)))
   (def- w-rewind ((st int) (tick i64)) -> i64 !ffi (rbs-rewind st (u32 tick)))
   (def- w-resim ((st int) (tick i64) (out int)) -> i64 !ffi (rbs-resim st (u32 tick) out))
@@ -209,6 +233,10 @@
   (export-c "ag_wc_rbs_begin" rbs-begin ((st c-ptr) (in c-ptr) (out c-ptr)) -> i32)
   (export-c "ag_wc_rbs_end" rbs-end ((st c-ptr)) -> i32)
   (export-c "ag_wc_rbs_accept" w-accept ((st c-ptr) (tick i32) (in c-ptr)) -> i32)
+  (export-c "ag_wc_rbs_pack_input" w-pack-input ((in c-ptr) (down i32) (pressed i32) (x i32) (y i32) (flags i32)) -> c-ptr)
+  (export-c "ag_wc_rbs_accept_earliest" w-accept-earliest ((st c-ptr) (tick i32) (in c-ptr) (earliest i32)) -> i32)
+  (export-c "ag_wc_rbs_bundle_target" w-bundle-target ((st c-ptr) (earliest i32)) -> i32)
+  (export-c "ag_wc_rbs_finish" rbs-finish ((st c-ptr)) -> i32)
   (export-c "ag_wc_rbs_fail" w-fail ((st c-ptr) (tick i32)) -> i32)
   (export-c "ag_wc_rbs_rewind" w-rewind ((st c-ptr) (tick i32)) -> i32)
   (export-c "ag_wc_rbs_resim" w-resim ((st c-ptr) (tick i32) (out c-ptr)) -> i32))

@@ -6,7 +6,7 @@ const { encodeAgin } = hostMod;
 // The rollback kernel has no JS twin: give a slow first core load a longer second try before failing closed.
 const core = hostMod.webCore ?? await import('./game_share.mjs').then((m) => m.loadWebCoreWith({ timeoutMs: 15000 })).catch(() => null);
 function wc() {
-  if (typeof core?.ex?.ag_wc_rbs_init !== 'function') throw new Error('AlienGames rollback requires a current alien_games_web_core.wasm');
+  if (typeof core?.ex?.ag_wc_rbs_bundle_target !== 'function') throw new Error('AlienGames rollback requires a current alien_games_web_core.wasm');
   return core;
 }
 
@@ -28,18 +28,17 @@ export function sanitizeInput(raw) {
     ptrFlags: (s.ptrFlags | 0) >>> 0,
   };
 }
-function packInput(s) { // s is a sanitizeInput record, read from the caller exactly once
-  const p = inPtr(0);
-  new Int32Array(core.ex.memory.buffer, p, 5).set([s.keysDown, s.keysPressed, s.ptrX, s.ptrY, s.ptrFlags]);
-  return p;
+function packInput({ keysDown, keysPressed, ptrX, ptrY, ptrFlags }) {
+  return core.ex.ag_wc_rbs_pack_input(inPtr(0), keysDown, keysPressed, ptrX, ptrY, ptrFlags);
 }
 const mergedAt = (p) => ({ ...readAt(p), vw: 360, vh: 640, touches: [] });
 // Stage a session state block, run one kernel step and copy the block back (synchronous, so peers never interleave).
 function step(st, name, ...args) {
   const { ex, bufPtr } = wc();
-  new Int32Array(ex.memory.buffer, bufPtr, ST_WORDS).set(st);
+  const words = new Int32Array(ex.memory.buffer, bufPtr, ST_WORDS);
+  words.set(st);
   const rc = ex[name](bufPtr, ...args);
-  st.set(new Int32Array(ex.memory.buffer, bufPtr, ST_WORDS));
+  st.set(words);
   return rc;
 }
 
@@ -94,16 +93,15 @@ export class AlienRollbackSession {
     if (!Array.isArray(bundle) || !bundle.length) return 0;
     let earliest = -1;
     for (let bi = 0; bi < Math.min(bundle.length, RB_MAX_WINDOW * 2); bi++) {
-      const pkt = bundle[bi];
-      if (!pkt || !Number.isInteger(pkt.tick) || pkt.tick < 0 || pkt.tick > RB_MAX_TICK || !pkt.input || typeof pkt.input !== 'object') continue;
-      const t = pkt.tick;
+      const pkt = bundle[bi], t = pkt?.tick;
+      if (!Number.isInteger(t) || t < 0 || t > RB_MAX_TICK || !pkt.input || typeof pkt.input !== 'object') continue;
       let remote;
       try { remote = sanitizeInput(pkt.input); } catch (_) { continue; } // a hostile packet must not drop its bundle
-      if (step(this.st, 'ag_wc_rbs_accept', t | 0, packInput(remote)) === 1 && (earliest < 0 || t < earliest)) earliest = t;
+      earliest = step(this.st, 'ag_wc_rbs_accept_earliest', t | 0, packInput(remote), earliest);
     }
-    step(this.st, 'ag_wc_rbs_prune');
-    if (earliest < 0) { step(this.st, 'ag_wc_rbs_advance'); return 0; }
-    const target = rbTargetClamped(this.confirmedTick, this.currentTick, earliest), tSlot = rbSlot(target), snap = this.snapRing[tSlot];
+    const plan = step(this.st, 'ag_wc_rbs_bundle_target', earliest);
+    if (plan === -1) return 0;
+    const target = plan >>> 0, tSlot = rbSlot(target), snap = this.snapRing[tSlot];
     if (!snap || !this.snapValid[tSlot] || this.snapTicks[tSlot] !== (target >>> 0) || this.host.restore(snap) !== 0) {
       step(this.st, 'ag_wc_rbs_fail', target | 0);
       return 0;
@@ -127,7 +125,7 @@ export class AlienRollbackSession {
     }
     this.rollbackCount++; this.totalResimSteps += steps;
     if (steps > this.maxResimSteps) this.maxResimSteps = steps;
-    step(this.st, 'ag_wc_rbs_advance'); step(this.st, 'ag_wc_rbs_prune');
+    step(this.st, 'ag_wc_rbs_finish');
     this._rehash();
     return steps;
   }

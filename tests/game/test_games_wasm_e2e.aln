@@ -310,6 +310,9 @@
               (equal (j/jget-str ed "badR" "") "invalid-ed25519-signature")
               (j/jget-bool ed "ok2" nil) (j/jget-bool ed "crOk" nil) (fx= (j/jget-int ed "mutGen" 0) 42))
          "Ed25519 Agmp1StreamGate accept/reject + live Saucer Breaker apply")
+    (let* ((want (vec 0 1 3 1 2 4294967295 2147483648 -499910 500240 17))
+           (bundles (j/jget-vec res "bundles" (vec))))
+      (chk (equal bundles (vec want want want want)) (cat "rollback bundle plan at unsigned ticks: " (str bundles))))
     (verify-rollback-conv (j/jget-vec rb "conv" (vec)) 0)
     (let ((eg (get-or rb "edge" nil))
           (fz (get-or rb "fuzz" nil)))
@@ -408,11 +411,34 @@
                   "assert.equal(sw.remoteAuth.size, 33);\n"
                   "await sw.stepLocal({});\n"
                   "assert.equal(sw.remoteAuth.size, 32, 'slots below the prune floor are swept');\n"
+                  "// The rewind starts at the earliest mismatch, also ahead of the confirmed tick and across the sign bit of an i32.\n"
+                  "const rewind = async (base, steps, ticks, confirm = base) => {\n"
+                  "  let s, from = -1;\n"
+                  "  const h = mkHost(); h.snapshot = () => Object.assign(new Uint8Array(16), { tick: s.currentTick }); h.restore = (p) => { from = p.tick; return 0; };\n"
+                  "  s = new AlienRollbackSession(h, 0); s.currentTick = base; s.confirmedTick = base; s._pruneCursor = Math.max(0, base - 16);\n"
+                  "  for (let i = 0; i < steps; i++) await s.stepLocal({});\n"
+                  "  s.confirmedTick = confirm;\n"
+                  "  return [await s.receiveRemoteBundle(ticks.map((tick) => ({ tick, input: { keysDown: 8 } }))), from, h.steps.length - steps, s.desynced];\n"
+                  "};\n"
+                  "for (const ticks of [[0x7fffffff, 0x80000000], [0x80000000, 0x7fffffff]]) assert.deepEqual(await rewind(0x7ffffffe, 4, ticks), [3, 0x7fffffff, 3, false]);\n"
+                  "assert.deepEqual(await rewind(0, 6, [4]), [2, 4, 2, false], 'no resimulation between the confirmed tick and the mismatch');\n"
+                  "assert.deepEqual((await rewind(0, 20, [18])).slice(0, 3), [2, 18, 2], 'the snapshot of the confirmed tick has left the ring');\n"
+                  "assert.deepEqual(await rewind(0, 6, [1], 3), [3, 3, 3, false], 'never behind the confirmed tick');\n"
+                  "// The planner itself: [target, prune floor, prune cursor] for a current, a confirmed and an earliest tick.\n"
+                  "const plan = (cur, conf, earliest) => {\n"
+                  "  const { ex, bufPtr } = webCore; ex.ag_wc_rbs_init(bufPtr);\n"
+                  "  const w = new Int32Array(ex.memory.buffer, bufPtr, 648); w[0] = cur; w[1] = conf; w[6] = Math.max(0, cur - 18);\n"
+                  "  return [ex.ag_wc_rbs_bundle_target(bufPtr, earliest | 0) >>> 0, w[2] >>> 0, w[6] >>> 0];\n"
+                  "};\n"
+                  "assert.deepEqual([plan(20, 10, 15), plan(20, 10, 5), plan(20, 10, 25), plan(40, 0, 5)], [[15, 4, 4], [10, 4, 4], [20, 4, 4], [24, 24, 24]]);\n"
+                  "assert.deepEqual([plan(0x80000004, 0x7ffffff8, 0x7ffffffc), plan(0x80000020, 0x80000012, 0x80000018), plan(20, 10, -1)],\n"
+                  "  [[0x7ffffffc, 0x7ffffff4, 0x7ffffff4], [0x80000018, 0x80000010, 0x80000010], [0xffffffff, 4, 4]]);\n"
                   "assert.equal(hashBytes32(new Uint8Array(262145)), 3900464415);\n"
                   "{\n"
-                  "  // A missing core is loaded once more; a core without the kernel fails closed with a clear error.\n"
+                  "  // A missing core is loaded once more; a core without the kernel, or with the one of the previous release, fails closed with a clear error.\n"
+                  "  const previous = ['init', 'advance', 'prune', 'begin', 'end', 'accept', 'fail', 'rewind', 'resim'].map((n) => `ag_wc_rbs_${n}() { return 0; }`);\n"
                   "  const { mkdtempSync, writeFileSync, copyFileSync, rmSync } = await import('node:fs');\n"
-                  "  for (const [stubCore, loads] of [['null', 1], ['{ ex: {} }', 0]]) {\n"
+                  "  for (const [stubCore, loads] of [['null', 1], ['{ ex: {} }', 0], [`{ bufPtr: 0, ex: { memory: { buffer: new ArrayBuffer(4096) }, ${previous} } }`, 0]]) {\n"
                   "    const dir = mkdtempSync('/tmp/ag-core-load-');\n"
                   "    copyFileSync('ext/game/web/game_rollback_net.mjs', dir + '/game_rollback_net.mjs');\n"
                   "    writeFileSync(dir + '/alien_game_host.mjs', `export const webCore = ${stubCore}; export function encodeAgin() {}\\n`);\n"
