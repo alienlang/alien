@@ -1814,3 +1814,160 @@
       ((not (eq (get (at a-priv-ovr 7) "dup-fn") t))
        "pre-inert self-test: private def- overwrote public t in tdefs")
       (t nil))))
+
+;; Verify SAN1/SMN1 binary round-trip, truncated inner summary blob rejection, and 64 MiB publication guard.
+(def- xal-st-l51-san-smn () -> (? str) !try
+  (let* ((src "(module demo (export f)\n  (def f ((v !vec)) -> !vec !io v))\n")
+         (sha (xal-sha256-hex src))
+         (a (xal-sc-analyze-unit-src src))
+         (sm (xal-scan-summary src (len src) 0 sha))
+         (enc (xal-sc-sana-encode a sm))
+         (dec (xal-sc-sana-decode enc (len src) sha))
+         ;; Build a framing-valid SAN1 with a truncated inner summary blob (top-ord-bin = 2 bytes).
+         (bad-sm (put sm 4 "xx"))
+         (bad-enc (xal-sc-sana-encode a bad-sm))
+         (bad-sm2 (put sm 8 "12345"))
+         (bad-enc2 (xal-sc-sana-encode a bad-sm2))
+         (bad-sm3 (put sm 7 "not-64-hex"))
+         (bad-enc3 (xal-sc-sana-encode a bad-sm3))
+         (rt-fam "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (pins (list "p0" "" "p2"))
+         (psyms (put (put (map) "demo/f" t) "v" t))
+         (smn (xal-sc-enc-bundle-man rt-fam pins psyms))
+         (smn-ok (xal-sc-dec-bundle-man smn rt-fam))
+         (smn-wrong (xal-sc-dec-bundle-man smn "wrong-rt"))
+         (smn-trunc (xal-sc-dec-bundle-man (sub smn 0 (fx- (len smn) 2)) rt-fam)))
+    (cond
+      ((or (null dec) (not (equal (at (car dec) 1) (at a 1))) (not (equal (at (cdr dec) 4) (at sm 4)))
+           (not (equal (at (cdr dec) 8) (at sm 8))) (not (equal (at (cdr dec) 9) (at sm 9))))
+       "l51-warm self-test: SAN1 round-trip mismatch")
+      ((not (null (xal-sc-sana-decode bad-enc (len src) sha)))
+       "l51-warm self-test: SAN1 accepted truncated inner top-ord-bin")
+      ((not (null (xal-sc-sana-decode bad-enc2 (len src) sha)))
+       "l51-warm self-test: SAN1 accepted truncated inner uniq-bin")
+      ((not (null (xal-sc-sana-decode bad-enc3 (len src) sha)))
+       "l51-warm self-test: SAN1 accepted malformed decls-h16")
+      ((or (not (xal-sc-sana-can-publish-p 1024 72))
+           (xal-sc-sana-can-publish-p 67108800 72))
+       "l51-warm self-test: SAN1 64 MiB publication guard failed")
+      ((or (null smn-ok) (not (equal (cdr smn-ok) pins)) (not (has (car smn-ok) "demo/f"))
+           (not (null smn-wrong)) (not (null smn-trunc)))
+       "l51-warm self-test: SMN1 round-trip or mismatch/truncation check failed")
+      (t nil))))
+
+;; Verify O_NOFOLLOW native temp-dir creation/cleanup, shared `.xmp` materialization, and exact XIF1 synthesis guards.
+(def xal-st-l51-warm () -> (? str) (!io !fs !exec !try)
+  (or (xal-st-l51-san-smn) (xal-st-l51-imports) (xal-st-l51-tmpdirs)
+      (let* ((xok (xal-sc-synth-inert-xif "(import sjson :as j)\n(def- h ((x i64)) -> i64 x)\n(def xa-cli-main () -> i64 !io 0)\n" nil))
+             (xrec (xal-sc-synth-inert-xif "(def xa-cli-main () -> i64 !io (let ((r (record :a 1))) 0))\n" nil))
+             (xdup (xal-sc-synth-inert-xif "(def main () -> i64 !io 0)\n(def xa-cli-main () -> i64 !io 0)\n" nil))
+             (ximp (xal-sc-synth-inert-xif "(import sjson :bogus x)\n(def xa-cli-main () -> i64 !io 0)\n" nil))
+             (xrsv (xal-sc-synth-inert-xif "(def- xa-std-parse-lisp () -> i64 0)\n(def xa-cli-main () -> i64 !io 0)\n" nil)))
+        (cond
+          ((not (equal xok "XIF1\nT\nS xa-cli-main 0 (def xa-cli-main nil -> i64 nil)\n"))
+           "l51-warm self-test: exact XIF1 synthesis mismatch on valid inert unit")
+          ((or (not (null xrec)) (not (null xdup)) (not (null ximp)) (not (null xrsv)))
+           "l51-warm self-test: XIF1 synthesis failed to fall back on record/multi-entry/malformed-import/reserved-name")
+          (t (bind (h err) (xal-sc-mktemp-dir-in "xa_st_l51" "/tmp")
+               (if (or err (not (vecp h)))
+                 "l51-warm self-test: xal-sc-mktemp-dir-in failed on /tmp"
+                 (let* ((d (at h 0))
+                        (subd (xal-path-join d "nested"))
+                        (_m (fd-mkdirat (at h 3) "nested" 448))
+                        (_wf (xal-sc-fd-atomic-write subd (xal-path-join subd "f.txt") "hi" 384))
+                        ;; Shared .xmp materialization: 3 calls must share ONE path and write ONE file.
+                        (pp (vec d "(xao-pre-mods nil)\n" (xal-path-join d "pre_shared.xmp")))
+                        (p1 (bind (p _e) (xal-sc-ensure-pre-path pp) p))
+                        (p2 (bind (p _e) (xal-sc-ensure-pre-path pp) p))
+                        (p3 (bind (p _e) (xal-sc-ensure-pre-path pp) p))
+                        (ents-xmp (fd-readdir (at h 3)))
+                        ;; Symlinked base must be rejected by O_NOFOLLOW (576).
+                        (sym (xal-path-join d "sym_base"))
+                        (_ls (sys-exec (list "/bin/ln" "-s" subd sym) ""))
+                        (sym-h (bind (sh _se) (xal-sc-mktemp-dir-in "xa_st_sym" sym) sh))
+                        ;; Swapped (dev, ino) handle must be refused by xal-sc-rm-temp-dir.
+                        (swapped-rm (let* ((dfd2 (fd-openat (at h 1) (at h 2) 576 0))
+                                           (bfd2 (fd-open "/tmp" 576 0))
+                                           (bh (vec d bfd2 (at h 2) dfd2 (at h 4) (+ (at h 5) 1) (at h 6))))
+                                      (xal-sc-rm-temp-dir bh)))
+                        (still-there (not (null (sys-lstat d))))
+                        (rm-ok (xal-sc-rm-temp-dir h))
+                        (gone (null (sys-lstat d))))
+                   (cond
+                     ((or (not (stringp p1)) (not (equal p1 p2)) (not (equal p2 p3))
+                          (not (fx= (xal-list-len ents-xmp) 2)))
+                      "l51-warm self-test: shared .xmp path was not reused (expected only nested + 1 .xmp)")
+                     ((not (null sym-h))
+                      "l51-warm self-test: xal-sc-mktemp-dir-in followed symlinked base")
+                     ((or swapped-rm (not still-there))
+                      "l51-warm self-test: xal-sc-rm-temp-dir unlinked mismatched inode handle")
+                     ((or (not rm-ok) (not gone))
+                      "l51-warm self-test: xal-sc-rm-temp-dir failed to remove nested scratch dir")
+                     (t nil))))))))))
+
+;; True when XIF1 synthesis declines every import spelling in `xs`, leaving its diagnostic to the compiler's interface pass.
+(def- xal-st-l51-declines-p ((xs xal-StrList)) -> bool !try
+  (cond ((null xs) t)
+        ((xal-sc-synth-inert-xif (cat (car xs) "\n(def xa-cli-main () -> i64 !io 0)\n") nil) nil)
+        (t (xal-st-l51-declines-p (cdr xs)))))
+
+;; Names the compiler rejects (reserved, malformed, too long or too deep), and prefixes two imports share, must never be synthesized.
+(def xal-st-l51-imports () -> (? str) !try
+  (let ((x64 "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx") (ok "XIF1\nT\nS xa-cli-main 0 (def xa-cli-main nil -> i64 nil)\n"))
+    (cond
+      ((not (xal-st-l51-declines-p
+              (list "(import __xa_foo)" "(import __xam_foo)" "(import __xat_foo)" "(import 123abc)" "(import a:b)" "(import !io)"
+                    "(import quote)" "(import -a)" "(import a..b)" "(import .a)" "(import a.)" "(import a.1b)" "(import a/b)" "(import a+b)"
+                    "(import |a b|)" "(import nil)" "(import \"s\")" "(import a.b.c.d.e.f.g.h.i)" (cat "(import " x64 "x)")
+                    "(import m :as __xa_foo)" "(import m :as 123abc)" "(import m :as a:b)" "(import m :as !io)" "(import m :as quote)"
+                    "(import m :as a.b)" (cat "(import m :as " x64 "x)") "(import m :only (f))" "(import m :as)")))
+       "l51-warm self-test: XIF1 synthesis accepted a module name or alias the compiler rejects")
+      ((not (xal-st-l51-declines-p (list "(import a :as z)\n(import b :as z)" "(import a)\n(import b :as a)" "(import a :as b)\n(import b)")))
+       "l51-warm self-test: XIF1 synthesis accepted two imports under one prefix")
+      ((not (equal ok (xal-sc-synth-inert-xif (cat "(import a.b-c.d_1 :as _z-9)\n(import " x64 ")\n(import a.b.c.d.e.f.g.h)\n(def xa-cli-main () -> i64 !io 0)\n") nil)))
+       "l51-warm self-test: XIF1 synthesis declined valid module names")
+      (t nil))))
+
+;; Open descriptors of this process.
+(def- xal-st-fd-count () -> i64 (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-readdir "/proc/self/fd"))))) (if (eq (at r 0) 'ok) (xal-list-len (at r 1)) -1)))
+;; Create `n` nested directories `d` below `fd` (consumed).
+(def- xal-st-nest ((fd i64) (n i64)) (!fs !try)
+  (if (or (fx< fd 0) (fx<= n 0)) (if (fx>= fd 0) (fd-close fd) 0)
+    (let* ((_m (fd-mkdirat fd "d" 448)) (cfd (fd-openat fd "d" 576 0)) (_c (fd-close fd))) (xal-st-nest cfd (fx- n 1)))))
+;; Create a build dir under `$TMPDIR` value `tv`, returning its parent directory (nil on failure) after removing it.
+(def- xal-st-l51-mk-parent (tv) -> any (!io !fs !exec !try)
+  (bind (h _e) (xal-sc-mktemp-dir "xa_st_l51" tv) (if (and (vecp h) (xal-sc-rm-temp-dir h)) (xal-path-dirname (at h 0)) nil)))
+
+;; Temp-dir edge cases: symlinked, missing, and setgid `TMPDIR`; store containment; read-only and too-deep subdirectories (an
+;; entry that cannot be removed never strands its siblings); a refused extern-context write; and no leaked fd on any path.
+(def xal-st-l51-tmpdirs () -> (? str) (!io !fs !exec !try)
+  (bind (h err) (xal-sc-mktemp-dir-in "xa_st_l51" (or (xal-realpath-missing "/tmp") "/tmp"))
+    (if (or err (not (vecp h))) "l51-warm self-test: cannot create scratch directory"
+      (let* ((d (at h 0)) (n0 (xal-st-fd-count)) (real (cat d "/real")) (lnk (cat d "/lnk"))
+             (_s (sys-exec (list "/bin/sh" "-c" "cd \"$1\" && mkdir -m 0700 real sg && chmod 2700 sg && ln -s real lnk && ln -s gone dang && mkdir -p real/ro/in real/none && : > real/ro/f && chmod 0500 real/ro && chmod 0 real/none" "_" d) ""))
+             (di (lambda (p) (let* ((fd (fd-open p 576 0)) (r (xal-sc-di (xal-sc-fstat fd))) (_c (if (fx>= fd 0) (fd-close fd) 0))) r)))
+             (tmp-r (xal-path-dirname d))
+             (p-lnk (xal-st-l51-mk-parent lnk)) (p-gone (xal-st-l51-mk-parent (cat d "/dang"))) (p-rel (xal-st-l51-mk-parent "rel/x"))
+             (p-sg (xal-st-l51-mk-parent (cat d "/sg")))
+             (o-neg (or (xal-sc-fd-outside-p -1 "1:1" 0) (xal-sc-path-outside-p (cat d "/gone") "1:1") (xal-sc-path-outside-p d "")
+                        (xal-sc-path-outside-p real (di d)) (xal-sc-path-outside-p real (di real)) (xal-sc-path-outside-p real (di "/"))))
+             (o-pos (and (xal-sc-path-outside-p d (di real)) (xal-sc-path-outside-p "/" (di d))))
+             (we (bind (_x _s e) (xal-sc-compile-unit-xaoa "/bin/true" (cat d "/gone") "s" "o" "x" "x86_64-linux" "" nil nil "own" "" nil) (or e "")))
+             (n1 (xal-st-fd-count))
+             ;; `real` holds read-only and mode-0 subdirectories; the 70-deep chain then exceeds the 64-level bound.
+             (ro-ok (xal-sc-rm-subdir (at h 3) "real" (fd-fstatat (at h 3) "real" 1) (at h 6) 0)) (ro-gone (null (sys-lstat real)))
+             (_n (progn (fd-mkdirat (at h 3) "deep" 448) (xal-st-nest (fd-openat (at h 3) "deep" 576 0) 70)))
+             (n2 (xal-st-fd-count)) (deep-rm (xal-sc-rm-temp-dir h)) (n3 (xal-st-fd-count))
+             (left (let ((r (xa-try (lambda () (sys-readdir d))))) (if (eq (at r 0) 'ok) (at r 1) nil)))
+             (_c (sys-exec (list "/bin/sh" "-c" "chmod -R u+rwx \"$1\"; rm -rf -- \"$1\"" "_" d) "")))
+        (cond
+          ((not (equal p-lnk real)) "l51-warm self-test: symlinked TMPDIR was not canonicalized")
+          ((not (and (equal p-gone tmp-r) (equal p-rel tmp-r))) "l51-warm self-test: unusable TMPDIR did not fall back to /tmp")
+          ((not (equal p-sg (cat d "/sg"))) "l51-warm self-test: setgid TMPDIR was rejected")
+          ((or o-neg (not o-pos)) "l51-warm self-test: store containment walk gave a wrong answer")
+          ((fx< (string-find we "Cannot write private extern context for own" 0) 0) "l51-warm self-test: extern-context write failure was ignored")
+          ((not (and ro-ok ro-gone)) "l51-warm self-test: read-only subdirectory was stranded")
+          ((or deep-rm (not (equal left (list "deep")))) "l51-warm self-test: over-deep cleanup must fail and still remove its siblings")
+          ((not (and (fx> n0 0) (fx= n1 n0) (fx= n2 n0) (fx= n3 (fx- n0 2)))) "l51-warm self-test: temp-dir helpers leaked a descriptor")
+          (t nil))))))

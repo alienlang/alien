@@ -2178,6 +2178,169 @@
       "A0: --prebuild-stdlib succeeds and the first sjson + crypto build has zero stdlib misses over a positive unit count"
       (cat "prebuild rc=" (str (at rp 0)) " " (at rp 2) " build=" (at rb 1) (at rb 2)) fail)))
 
+;; H13a: `--stdlib-cache-strict --stdlib-cache-verify-ir` must leave a 2-hour-old mode-0600 `.tmp_verify_probe` in a
+;; mode-0700 store completely untouched (same bytes and mtime) while still succeeding with byte-identical output.
+(def- test-h13a-verify-ro-tmp ((alien str) (tmp str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((st (cat tmp "/h13a_store")) (kd (cat tmp "/h13a_key")) (_m (and (mkdir700 st) (mkdir700 kd)))
+         (env (list (cat "ALIEN_XAO_KEY_FILE=" kd "/xao.key")))
+         (src (cat tmp "/h13a_app.aln")) (e1 (cat tmp "/h13a_1.elf")) (e2 (cat tmp "/h13a_2.elf"))
+         (probe (cat st "/.tmp_verify_probe"))
+         (_w (write-txt src "(import sjson :as j)\n(def xa-cli-main () -> i64 !io (print (j/encode (cdr (j/decode \"[7]\")))) 0)\n"))
+         (r1 (run-env env (list alien "--lib-dir" "lib" "--file" src "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" e1)))
+         (_tp (sh/exec-cmd (list "/bin/sh" "-c" "printf 'verify-probe-keep' > \"$1\" && chmod 0600 \"$1\" && touch -d '2 hours ago' \"$1\"" "_" probe) ""))
+         (mt0 (sh/exec-cmd (list "/usr/bin/stat" "-c" "%Y:%a" "--" probe) ""))
+         (r2 (run-env env (list alien "--lib-dir" "lib" "--file" src "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--stdlib-cache-verify-ir" "--json" "--bin" e2)))
+         (mt1 (sh/exec-cmd (list "/usr/bin/stat" "-c" "%Y:%a" "--" probe) ""))
+         (txt (if (sh/file-p probe) (read-file probe) "")))
+    (chk-full-detail
+      (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (sh/file-p probe) (equal txt "verify-probe-keep")
+           (fx= (at mt0 0) 0) (equal (at mt0 1) (at mt1 1)) (equal (sha256-file e1) (sha256-file e2)))
+      "H13a: --stdlib-cache-strict --stdlib-cache-verify-ir leaves 2-hour-old mode-0600 .tmp_verify_probe untouched"
+      (cat "r2=" (str (at r2 0)) " mt0=" (s/trim (at mt0 1)) " mt1=" (s/trim (at mt1 1)) " txt=[" txt "] err=" (at r2 2)) fail)))
+
+;; H13b: Macro-free fast path preserves `Macro expansion failed` JSON diagnostic on forbidden internal op / bad import,
+;; and `record` in a pre-inert user unit preserves `M (__xa_xif_feat "t15")` XIF1 byte parity with direct -O2.
+(def- test-h13b-macro-diag-and-record-xif ((alien str) (tmp str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((st (cat tmp "/h13b_store")) (kd (cat tmp "/h13b_key")) (_m (and (mkdir700 st) (mkdir700 kd)))
+         (env (list (cat "ALIEN_XAO_KEY_FILE=" kd "/xao.key")))
+         (bad-op (cat tmp "/h13b_badop.aln")) (bad-imp (cat tmp "/h13b_badimp.aln"))
+         (rec-u (cat tmp "/h13b_rec.aln")) (rec-n (cat tmp "/h13b_rec_nomod.aln"))
+         (rec-xif (cat tmp "/h13b_rec.xif1")) (ed (cat tmp "/h13b_rec_d.elf"))
+         (es1 (cat tmp "/h13b_rec_s1.elf")) (es2 (cat tmp "/h13b_rec_s2.elf"))
+         (_w1 (write-txt bad-op "(import sjson :as j)\n(def xa-cli-main () -> i64 !io (__xa_bogus 1))\n"))
+         (_w2 (write-txt bad-imp "(import sjson :bogus x)\n(def xa-cli-main () -> i64 !io 0)\n"))
+         (_w3 (write-txt rec-u "(import sjson :as j)\n(def xa-cli-main () -> i64 !io (let ((v (match (map ':a 42) ((record (:a x)) x)))) (print (cat (str v) \":\" (j/encode (cdr (j/decode \"[1]\"))))) 0))\n"))
+         (_w4 (write-txt rec-n "(def xa-cli-main () -> i64 !io (let ((v (match (map ':a 42) ((record (:a x)) x)))) (print (str v)) 0))\n"))
+         (r-rec-d (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" rec-u "-O2" "--bin" ed) ""))
+         (r-rec-s1 (run-env env (list alien "--lib-dir" "lib" "--file" rec-u "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" es1)))
+         (r-rec-s2 (run-env env (list alien "--lib-dir" "lib" "--file" rec-u "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" es2)))
+         (od (if (fx= (at r-rec-d 0) 0) (sh/exec-cmd (list ed) "") (vec 1 "" "")))
+         (os (if (fx= (at r-rec-s2 0) 0) (sh/exec-cmd (list es2) "") (vec 1 "" "")))
+         (r-xif (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-xao-iface" "--aln-file-arg" rec-n "--raw" "--out" rec-xif) ""))
+         (xif-txt (if (fx= (at r-xif 0) 0) (read-file rec-xif) ""))
+         (r-op (run-env env (list alien "--lib-dir" "lib" "--file" bad-op "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" (cat tmp "/h13b_bo.elf"))))
+         (r-imp (run-env env (list alien "--lib-dir" "lib" "--file" bad-imp "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" (cat tmp "/h13b_bi.elf"))))
+         (op-all (cat (at r-op 1) (at r-op 2))) (imp-all (cat (at r-imp 1) (at r-imp 2))))
+    (chk-full-detail
+      (and (fx= (at r-rec-d 0) 0) (fx= (at r-rec-s1 0) 0) (fx= (at r-rec-s2 0) 0)
+           (equal (s/trim (at od 1)) "42:[1]") (equal (s/trim (at os 1)) "42:[1]")
+           (equal (sha256-file es1) (sha256-file es2))
+           (fx>= (string-find xif-txt "M (__xa_xif_feat \"t15\")" 0) 0)
+           (not (fx= (at r-op 0) 0)) (fx>= (string-find op-all "Macro expansion failed" 0) 0)
+           (not (fx= (at r-imp 0) 0)) (fx>= (string-find imp-all "Macro expansion failed" 0) 0))
+      "H13b: bad internal op/import keeps Macro expansion failed diag & record keeps (__xa_xif_feat \"t15\") XIF1 parity"
+      (cat "rec=" (str (at r-rec-s2 0)) " out=" (s/trim (at od 1)) "/" (s/trim (at os 1)) " op=[" op-all "] imp=[" imp-all "]") fail)))
+
+;; Build an ALNXSTD2 authenticated container with a framing-valid `SAN1` payload whose inner `top-ord-bin` is truncated.
+(def- h13c-bad-san1-container ((secret str) (name str)) -> str
+  (let* ((z (bytes-u32 0))
+         (pay (bytes-concat (list "SAN1" z z z z z z z z z z (bytes-u32 2) "xx" z z z z z z z)))
+         (mac (sha256-hex-loop (hmac-sha256 secret (cat "ALNXSTD2-MAC\n" (str (len name)) ":" name "\n" pay)) 0 (strbuf-new 64))))
+    (cat "ALNXSTD2" mac pay)))
+
+;; H13c: Valid-HMAC framing-valid `SAN1` with truncated inner summary blob fails closed under `--stdlib-cache-strict`
+;; and falls back cleanly (stdlib_cache_active:false, ELF == direct) under default `--stdlib-cache`.
+(def- test-h13c-san1-corrupt-fallback ((alien str) (tmp str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((st (cat tmp "/h13c_store")) (kd (cat tmp "/h13c_key")) (_m (and (mkdir700 st) (mkdir700 kd)))
+         (kf (cat kd "/xao.key")) (env (list (cat "ALIEN_XAO_KEY_FILE=" kf)))
+         (src (cat tmp "/h13c_app.aln")) (ed (cat tmp "/h13c_d.elf")) (e1 (cat tmp "/h13c_1.elf")) (e2 (cat tmp "/h13c_2.elf"))
+         (_w (write-txt src "(import sjson :as j)\n(def xa-cli-main () -> i64 !io (print (j/encode (cdr (j/decode \"[9]\")))) 0)\n"))
+         (rd (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" src "-O2" "--bin" ed) ""))
+         (r1 (run-env env (list alien "--lib-dir" "lib" "--file" src "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" e1)))
+         (ls (sh/exec-cmd (list "/bin/sh" "-c" "ls -1 \"$1\"/sana_*.bin | head -n 1" "_" st) ""))
+         (sp (s/trim (at ls 1))) (bn (s/trim (at (sh/exec-cmd (list "/usr/bin/basename" "--" sp) "") 1)))
+         (sec (s/trim (read-file kf)))
+         (_cor (if (fx> (len sp) 0) (bytes-write-file (h13c-bad-san1-container sec bn) sp 384) nil))
+         (rs (run-env env (list alien "--lib-dir" "lib" "--file" src "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" (cat tmp "/h13c_s.elf"))))
+         (rf (run-env env (list alien "--lib-dir" "lib" "--file" src "-O2" "--stdlib-cache" st "--json" "--bin" e2)))
+         (jf (parse-json-obj (at rf 1))) (rs-all (cat (at rs 1) (at rs 2))))
+    (chk-full-detail
+      (and (fx= (at rd 0) 0) (fx= (at r1 0) 0) (fx> (len sp) 0)
+           (not (fx= (at rs 0) 0)) (fx>= (string-find rs-all "malformed cached source analysis" 0) 0)
+           (fx= (at rf 0) 0) (jfalse jf "stdlib_cache_active") (equal (sha256-file ed) (sha256-file e2)))
+      "H13c: truncated inner SAN1 summary fails closed under --stdlib-cache-strict & falls back cleanly by default"
+      (cat "sp=" sp " rs=" (str (at rs 0)) " [" rs-all "] rf=" (str (at rf 0)) " " (at rf 1) (at rf 2)) fail)))
+
+;; H13d: 3 user units all invoking an imported stdlib macro (`internal_util/u64->fx`) share ONE `.xmp` prelude and
+;; link through the compacted XAOA shaker with exact runtime parity (42) and cold==warm byte-identical ELF.
+(def- test-h13d-shared-xmp-and-shake ((alien str) (tmp str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((st (cat tmp "/h13d_store")) (kd (cat tmp "/h13d_key")) (ud (cat tmp "/h13d_src"))
+         (_m (and (mkdir700 st) (mkdir700 kd) (mkdir700 ud)))
+         (env (list (cat "ALIEN_XAO_KEY_FILE=" kd "/xao.key")))
+         (u1 (cat ud "/h13d_u1.aln")) (u2 (cat ud "/h13d_u2.aln")) (u3 (cat ud "/h13d_u3.aln"))
+         (man (cat ud "/h13d.man")) (ec (cat tmp "/h13d_c.elf")) (ew (cat tmp "/h13d_w.elf"))
+         (_w1 (write-txt u1 "(module h13d_u1 (export f1) (import internal_util :as iu)\n  (def f1 ((x i64)) -> i64 (iu/u64->fx (u64 x))))\n"))
+         (_w2 (write-txt u2 "(module h13d_u2 (export f2) (import internal_util :as iu)\n  (def f2 ((x i64)) -> i64 (iu/u64->fx (u64 (fx+ x 1)))))\n"))
+         (_w3 (write-txt u3 "(import internal_util :as iu)\n(import h13d_u1 :as a)\n(import h13d_u2 :as b)\n(def- dead-helper ((x i64)) -> i64 (fx* x 99))\n(def xa-cli-main () -> i64 !io (print (str (fx+ (a/f1 20) (fx+ (b/f2 10) (iu/u64->fx (u64 11)))))) 0)\n"))
+         (_wm (write-txt man (cat "lib/internal_util.aln\n" u1 "\n" u2 "\n" u3 "\n")))
+         (rc (run-env env (list "build/alien-link" "--manifest" man "--out-elf" ec "--compiler" "build/alien-compiler"
+                                "--cli-bin" alien "--stdlib-cache" st "--stdlib-cache-strict" "--stdlib-root" "lib" "-O2" "--json")))
+         (rw (run-env env (list "build/alien-link" "--manifest" man "--out-elf" ew "--compiler" "build/alien-compiler"
+                                "--cli-bin" alien "--stdlib-cache" st "--stdlib-cache-strict" "--stdlib-root" "lib" "-O2" "--json")))
+         (jw (parse-json-obj (at rw 1)))
+         (oc (if (fx= (at rc 0) 0) (sh/exec-cmd (list ec) "") (vec 1 "" "")))
+         (ow (if (fx= (at rw 0) 0) (sh/exec-cmd (list ew) "") (vec 1 "" ""))))
+    (chk-full-detail
+      (and (fx= (at rc 0) 0) (fx= (at rw 0) 0) (jbool jw "stdlib_cache_active") (jbool jw "xaoa_compacted")
+           (fx= (jint jw "stdlib_units_hit") 1) (fx= (jint jw "stdlib_units_miss") 0)
+           (fx< (jint jw "fspans_kept") (jint jw "fspans_total"))
+           (fx< (jint jw "dspans_kept") (jint jw "dspans_total"))
+           (equal (sha256-file ec) (sha256-file ew))
+           (equal (s/trim (at oc 1)) "42") (equal (s/trim (at ow 1)) "42"))
+      "H13d: 3 macro-invoking user units + shaken-linker compaction match cold==warm byte-for-byte (42)"
+      (cat "rc=" (str (at rc 0)) " rw=" (str (at rw 0)) " out=" (s/trim (at oc 1)) "/" (s/trim (at ow 1)) " json=" (at rw 1) (at rw 2)) fail)))
+
+;; Units that fail both the compiler's interface pass and its object compile: reserved or malformed import names and aliases,
+;; two imports under one prefix, an undefined alias inside a body or signature, and malformed or duplicate `let` bindings.
+(def- h13e-bad-units () -> (list str)
+  (let ((e "\n(def xa-cli-main () -> i64 !io 0)\n"))
+    (list (cat "(import __xa_foo)" e) (cat "(import 123abc)" e) (cat "(import a:b)" e) (cat "(import !io)" e) (cat "(import quote)" e)
+          (cat "(import h13e_m :as !io)" e) (cat "(import h13e_m :as __xa_foo)" e) (cat "(import h13e_m :as 123abc)" e)
+          (cat "(import h13e_m :as a:b)" e) (cat "(import a)\n(import h13e_m :as a)" e)
+          (cat "(import h13e_m :as m)\n(def- h () -> i64 (zz/f 1))" e) (cat "(import h13e_m :as m)\n(def- h ((x zz/T)) -> i64 1)" e)
+          (cat "(import h13e_m :as m)\n(def- h () -> i64 (let))" e) (cat "(import h13e_m :as m)\n(def- h () -> i64 (let ((a 1) (a 2)) a))" e))))
+
+;; Labels of the units whose `--stdlib-cache` diagnostic is not exactly `XIF1 compile failed: ` + the interface pass's own error.
+(def- h13e-loop ((us (list str)) (env (list str)) (st str) (d str) (acc str)) -> str (!io !fs !exec)
+  (if (null us) acc
+    (let* ((src (cat d "/h13e_app.aln")) (man (cat d "/h13e.man"))
+           (_w (and (write-txt src (car us)) (write-txt man (cat d "/h13e_m.aln\n" src "\n"))))
+           (ri (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-xao-iface" "--aln-file-arg" src "--raw" "--out" (cat d "/h13e.xif")) ""))
+           (rl (run-env env (list "build/alien-link" "--manifest" man "--out-elf" (cat d "/h13e.elf") "--compiler" "build/alien-compiler"
+                                  "--cli-bin" "build/alien" "--stdlib-cache" st "--stdlib-cache-strict" "--stdlib-root" "lib" "-O2" "--json")))
+           (want (s/trim (cat "XIF1 compile failed: " (at ri 2) (at ri 1))))
+           (ok (and (not (fx= (at ri 0) 0)) (fx= (at rl 0) 1) (fx>= (string-find (cat (at rl 1) (at rl 2)) want 0) 0))))
+      (h13e-loop (cdr us) env st d (if ok acc (cat acc "[" (car us) " want=" want " got=" (at rl 1) (at rl 2) "]"))))))
+
+;; H13e: a unit whose XIF1 would be synthesized reports the compiler's own interface diagnostic when it is invalid.
+(def- test-h13e-xif-diag-parity ((tmp str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((st (cat tmp "/h13e_store")) (kd (cat tmp "/h13e_key")) (d (cat tmp "/h13e_src")) (_m (and (mkdir700 st) (mkdir700 kd) (mkdir700 d)))
+         (_w (write-txt (cat d "/h13e_m.aln") "(module h13e_m (export f)\n  (def f ((x i64)) -> i64 (fx+ x 1)))\n"))
+         (bad (h13e-loop (h13e-bad-units) (list (cat "ALIEN_XAO_KEY_FILE=" kd "/xao.key")) st d "")))
+    (chk-full-detail (equal bad "") "H13e: 14 invalid import/alias/body units keep the exact XIF1 compile failed diagnostic" bad fail)))
+
+;; H13f: normal and `--stdlib-cache-verify-ir` builds succeed byte-identically through a symlinked `TMPDIR`, a setgid one, and
+;; `umask 0277` (which strips the owner write bit from every new directory); no build, including one that fails under
+;; `umask 0177`, leaves a private build dir behind.
+(def- test-h13f-tmpdir-umask ((tmp str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((d (cat tmp "/h13f")) (_m (mkdir700 d)) (src (cat d "/app.aln"))
+         (_w (and (write-txt src "(import h13f_m :as m)\n(def xa-cli-main () -> i64 !io (print (str (m/f 41))) 0)\n")
+                  (write-txt (cat d "/m.aln") "(module h13f_m (export f)\n  (def f ((x i64)) -> i64 (fx+ x 1)))\n")
+                  (write-txt (cat d "/man") (cat d "/m.aln\n" src "\n"))))
+         (r (sh/exec-cmd (list "/bin/sh" "-c"
+                               (cat "d=$1; mkdir -m 0700 $d/real $d/sg $d/key && chmod 2700 $d/sg && ln -s $d/real $d/lnk || exit 9; n=0; "
+                                    "b() { n=$((n+1)); mkdir -m 0700 $d/st$n; (umask $1; TMPDIR=$2 ALIEN_XAO_KEY_FILE=$d/key/k exec build/alien-link --manifest $d/man "
+                                    "--out-elf $d/o$n --compiler build/alien-compiler --cli-bin build/alien --stdlib-cache $d/st$n --stdlib-cache-strict "
+                                    "--stdlib-root lib -O2 --json $3) >$d/log$n 2>&1; }; "
+                                    "b 022 $d/real || exit 1; b 022 $d/lnk || exit 2; b 022 $d/sg || exit 3; b 0277 $d/real || exit 4; "
+                                    "b 022 $d/lnk --stdlib-cache-verify-ir || exit 5; b 0277 $d/lnk --stdlib-cache-verify-ir || exit 6; b 0177 $d/real; "
+                                    "cmp $d/o1 $d/o2 && cmp $d/o1 $d/o3 && cmp $d/o1 $d/o4 && cmp $d/o5 $d/o6 || exit 7; "
+                                    "test -z \"$(ls -A $d/real $d/sg | grep xa_sc_build)\" || exit 8; $d/o2")
+                               "_" d) "")))
+    (chk-full-detail (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "42"))
+      "H13f: symlinked/setgid TMPDIR and umask 0277 builds match byte-for-byte and strand no private build dir"
+      (cat "rc=" (str (at r 0)) " " (at r 1) (at r 2)) fail)))
+
 ;; Entry point running Groups A..H inside an isolated private mode-0700 scratch directory.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((alien "build/alien")
@@ -2237,8 +2400,10 @@
              (h7 (test-h7-private-chain alien tmp h6))
              (h8 (test-h12-prelude-cache-adv alien tmp (test-h12-prelude-cache-cd alien tmp (test-h12-prelude-cache-ab alien tmp
                    (test-h11-mod-macro-scope alien tmp (test-h10b-dash-heavy tmp (test-h10-pfx-index tmp (test-h9-end-marker-field tmp (test-h8-lows alien tmp h7)))))))))
+             (h9 (test-h13f-tmpdir-umask tmp (test-h13e-xif-diag-parity tmp (test-h13d-shared-xmp-and-shake alien tmp
+                   (test-h13c-san1-corrupt-fallback alien tmp (test-h13b-macro-diag-and-record-xif alien tmp (test-h13a-verify-ro-tmp alien tmp h8)))))))
              (_h5 (print "=== T3 Group E: Crafted Phase-1 Rejections Independent of Liveness ==="))
-             (f22 (test-e2-phase1-plan tmp (test-e1-phase1-crafted tmp h8)))
+             (f22 (test-e2-phase1-plan tmp (test-e1-phase1-crafted tmp h9)))
              (_cl (sh/exec-cmd (list "/bin/rm" "-rf" tmp) "")))
         (if (fx= f22 0)
           (progn (print "ALL T3 XAOA + ALNXIS1 + STDLIB-CACHE CHECKS PASSED (0 failures)") 0)
