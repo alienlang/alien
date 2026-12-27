@@ -154,9 +154,9 @@
         (list 'let (list (list ssym x))
           (list 'if ssym next-expr nil)))))
 
-  ;; Turns as-> step forms into sequential let* re-bindings of the user-chosen placeholder symbol.
+  ;; Turns every as-> form but the last into a let* re-binding of name; the last form is the let* body.
   (def- as-thread-bindings (name forms)
-    (if (null forms)
+    (if (null (cdr forms))
       nil
       (cons (list name (car forms))
             (as-thread-bindings name (cdr forms)))))
@@ -330,7 +330,7 @@
       (error "some->: steps must be a proper list")
       (expand-some-thread x forms `s# 0)))
 
-  ;; Threads expr through forms by re-binding name in a let*, allowing placement in any argument slot.
+  ;; Threads expr through forms by re-binding name in a let*, keeping the last form in tail position.
   (defmacro as-> (expr name &rest forms)
     (if (null (valid-binder-p name))
       (error (cat "as->: invalid binding variable " (format-sexp name)))
@@ -340,7 +340,7 @@
           expr
           `(let* ((,name ,expr)
                   ,@(as-thread-bindings name forms))
-             ,name)))))
+             ,(nth (- (len forms) 1) forms))))))
 
   ;; Threads expr through test/form pairs, applying each step (thread-first) only when its test is truthy.
   (defmacro cond-> (expr &rest clauses)
