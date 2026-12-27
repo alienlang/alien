@@ -1,0 +1,26 @@
+;;; Linked host for busy_lib.aln. A parked green actor keeps shutdown from freeing a library that is still in use.
+
+(import lib_host_util :as u)
+
+(extern-c lib-init "lh_addr_alien_lib_init" () -> c-ptr)
+(extern-c lib-detach "lh_addr_alien_lib_thread_detach" () -> c-ptr)
+(extern-c lib-shutdown "lh_addr_alien_lib_shutdown" () -> c-ptr)
+(extern-c start-actor "lh_addr_bz_start" () -> c-ptr)
+(extern-c stop-actor "lh_addr_bz_stop" () -> c-ptr)
+
+;; Try shutdown while the actor is parked, then stop it through the same library and retry.
+(def- check () -> bool (!io !ffi)
+  (let* ((i (u/life (lib-init)))
+         (a (u/call1 (start-actor) 0))
+         (d1 (u/life (lib-detach)))
+         (s1 (u/life (lib-shutdown)))
+         (b (u/call1 (stop-actor) 0))
+         (_wait (u/nap 100000))
+         (d2 (u/life (lib-detach)))
+         (s2 (u/life (lib-shutdown))))
+    (print (cat "BUSY:init=" (str i) " start=" (str a) " shutdown_busy=" (str s1) " stop=" (str b) " shutdown=" (str s2)))
+    (and (= i 0) (= a 1) (= d1 0) (= s1 -1) (= b 1) (= d2 0) (= s2 0))))
+
+;; Linked as main.
+(def host-main () -> i64 (!io !ffi !try) (u/run "BUSY" (check)))
+(export-c "h_main" host-main () -> i32 :on-error 1)

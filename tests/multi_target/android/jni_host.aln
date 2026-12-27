@@ -1,0 +1,44 @@
+;;; No JVM is needed for this host: invoke the JNI entry points with null env/class on five native threads.
+
+(import lib_host_util :as u)
+
+(extern-c compute "lh_addr_Java_com_example_AlienBridge_compute" () -> c-ptr)
+(extern-c sum16 "lh_addr_Java_com_example_AlienBridge_sum16" () -> c-ptr)
+(extern-c fn-addr "lh_fn" ((f (c-fn ((arg c-ptr)) -> c-ptr))) -> c-ptr)
+
+;; Count mismatches in twenty calls on this thread.
+(def- bad-rounds ((n i64) (left i64) (bad i64)) -> i64 !ffi
+  (if (= left 0)
+    bad
+    (bad-rounds (+ n 1) (- left 1) (+ bad (if (= (u/call (compute) 0 0 n) (+ 215 (* 12 n))) 0 1)))))
+
+;; Each block contains pthread_t, the worker's input base, and the resulting mismatch count.
+(def worker ((block int)) -> int !ffi
+  (ffi-write-i64 block 16 (bad-rounds (ffi-read-i64 block 8) 20 0))
+  0)
+
+;; Keep a failure sentinel until this worker completes all twenty rounds.
+(def- init-block ((block int) (base i64)) -> i64 !ffi
+  (ffi-write-i64 block 8 base)
+  (ffi-write-i64 block 16 -1)
+  0)
+
+;; Exercise the two entry points on the main thread and check every result from four pthreads.
+(def- check () -> bool (!io !ffi)
+  (let* ((a (u/call (compute) 0 0 1))
+         (s (u/call (sum16) 0 0 0))
+         (blocks (u/alloc 96))
+         (_0 (init-block blocks 0))
+         (_1 (init-block (ffi-ptr-add blocks 24) 100))
+         (_2 (init-block (ffi-ptr-add blocks 48) 200))
+         (_3 (init-block (ffi-ptr-add blocks 72) 300))
+         (ok (and (u/start-all (fn-addr (ffi-callback worker ((arg c-ptr)) -> c-ptr)) blocks 24 4)
+                  (u/join-all blocks 24 4)))
+         (b0 (ffi-read-i64 blocks 16)) (b1 (ffi-read-i64 blocks 40))
+         (b2 (ffi-read-i64 blocks 64)) (b3 (ffi-read-i64 blocks 88)))
+    (print (cat "JNIHOST:compute=" (str a) " sum16=" (str s) " threaded_bad=" (str (list b0 b1 b2 b3))))
+    (and ok (= a 227) (= s 136) (= b0 0) (= b1 0) (= b2 0) (= b3 0))))
+
+;; Linked as main.
+(def host-main () -> i64 (!io !ffi !try) (u/run "JNIHOST" (check)))
+(export-c "h_main" host-main () -> i32 :on-error 1)

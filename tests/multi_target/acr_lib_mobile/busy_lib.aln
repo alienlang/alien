@@ -1,4 +1,4 @@
-;;; tests/multi_target/acr_lib_mobile/busy_lib.aln -- --acr --lib fixture behind busy_host.c: a green actor left
+;;; tests/multi_target/acr_lib_mobile/busy_lib.aln -- --acr --lib fixture behind busy_host.aln: a green actor left
 ;;; parked in recv keeps alien_lib_shutdown failing closed (-1, EBUSY) with the library still usable; once the host
 ;;; stops it, a second shutdown joins every ACR thread and returns 0.
 

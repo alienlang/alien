@@ -10,8 +10,8 @@
 ;;;   while a green actor is alive, with the library still usable, and returns 0 once it exits; fail_*_lib.aln prove
 ;;;   that init code which spawns an actor and then fails rolls every ACR thread back (init -1, shutdown 0 after the
 ;;;   actor exits, -1 while it lives) without releasing globals a live thread still uses; rbuf_lib.aln proves 8 host
-;;;   threads reading TCP at once never receive another connection's bytes; m4_caller.c is the plain C99 caller of the
-;;;   generated header and also runs in the static Bionic builds;
+;;;   threads reading TCP at once never receive another connection's bytes; the linked Alien host runs the same
+;;;   workload in a native and two static Bionic builds, using an API table compiled from the generated header;
 ;;; - aarch64-linux: builds the host object and audits the library object, then links and runs the 3 glibc
 ;;;   dlopen cycles when the cross toolchain and QEMU are available;
 ;;; - Android: zero TPIDR_EL0 writes / x18 / %gs / raw clone / statx / io_uring / epoll_pwait2 in the objects, an NDK
@@ -25,7 +25,7 @@
 (import str :as s)
 (import runner_fixtures :only (count-substr-from has-substr-p))
 (import mt_test_helpers :only (android-bad-needles build-lib-host dec-prefix-value file-exists-p find-a64-objdump first-exe
-                               hex-prefix-value lib-host-call lib-host-call-flags lib-host-fill0 lib-host-link live-bytes
+                               hex-prefix-value lib-host-fill0 lib-host-link live-bytes
                                page-round tally3-check tally3-skip unmap-range))
 
 ;; True when every needle occurs in haystack.
@@ -233,23 +233,40 @@
        (m4t-host "x86-64-linux" "m4_host" dir "m4_host")
        (m4t-ok (lib-host-link (list cc) "x86-64-linux" (cat dir "/m4_host.o") (list "-ldl" "-pthread") (cat dir "/m4_host")))))
 
-;; Compile m4_caller.c as strict C99 against dir/<tag>.h with cmd (a compiler and its target flags), link it with
-;; m4_linked.aln and dir/<tag>.o into dir/<tag>_caller, and run that (via pre) in dir; returns (status stdout stderr).
+;; Strict C99 header and link probe. The Alien host uses the populated table for the workload.
+(def m4t-header-probe () -> str
+  (cat
+    "#include \"m4.h\"\n"
+    "\n"
+    "struct m4_api {\n"
+    "  int32_t (*life[3])(void);\n"
+    "  int64_t (*n[3])(int64_t), (*timers)(void), (*dir[2])(const char *, int64_t, int64_t);\n"
+    "};\n"
+    "static const struct m4_api api = {\n"
+    "  {m4_alien_lib_init, m4_alien_lib_thread_detach, m4_alien_lib_shutdown},\n"
+    "  {m4_fan, m4_ping, m4_tcp}, m4_timers, {m4_ux, m4_file}\n"
+    "};\n"
+    "uint32_t (*const m4_header_abi_version)(void) = m4_alien_abi_version;\n"
+    "const char *(*const m4_header_last_error)(void) = m4_alien_last_error;\n"
+    "const struct m4_api *m4_header_api(void) { return &api; }\n"))
+
+;; Compile the generated-header probe, link the Alien host, and run it with each ABI probe fill.
 (def m4t-caller ((cmd (list str)) (tgt str) (dir str) (tag str) (pre (list str))) -> (list any) (!io !fs !exec)
-  (let ((inc (cat dir "/" tag "_inc")) (exe (cat dir "/" tag "_caller")))
+  (let* ((inc (cat dir "/" tag "_inc"))
+         (probe (cat inc "/header_probe.c"))
+         (exe (cat dir "/" tag "_caller")))
     (sh/mkdir-p inc)
     (sh/cp-file (cat dir "/" tag ".h") (cat inc "/m4.h"))
+    (write-file probe (m4t-header-probe))
     (if (and (m4t-host tgt "m4_linked" dir (cat tag "_linked"))
-             (m4t-ok (append cmd (append (list "-std=c99" "-O2" "-Wall" "-Wextra" "-Werror" "-I" inc (m4t-fx "m4_caller.c"))
-                                         (append (lib-host-call-flags tgt)
-                                                 (list (lib-host-call tgt) (cat dir "/" tag "_linked.o") (cat dir "/" tag ".o")
-                                                       "-o" exe "-pthread"))))))
+             (m4t-ok (lib-host-link (append cmd (list "-std=c99" "-O2" "-Wall" "-Wextra" "-Werror" "-I" inc))
+                       tgt (cat dir "/" tag "_linked.o") (list probe (cat dir "/" tag ".o") "-pthread") exe)))
       (let ((r (m4t-run (append pre (list exe dir))))
             (r0 (m4t-run (lib-host-fill0 (append pre (list exe dir))))))
-        (if (fx= (nth 0 r0) 0) r r0))
+        (if (m4t-caller-ok-p r0) r r0))
       (list 1 "" "link failed"))))
 
-;; True when m4_caller passed and the failed second init left its error text.
+;; True when the linked host passed and the failed second init left its error text.
 (def m4t-caller-ok-p ((r (list any))) -> bool
   (and (fx= (nth 0 r) 0) (has-substr-p (nth 1 r) "\nM4:reinit=-1 alien_lib: library has been shut down\nM4:PASS\n")))
 
@@ -268,7 +285,7 @@
          (n1 "x86-64-linux: 3 dlopen -> m4_alien_lib_init -> ACR workload -> detach -> m4_alien_lib_shutdown == 0 -> dlclose cycles (threads and fds back to baseline)")
          (n2 "x86-64-linux: strace shows 0 library-mapped anonymous bytes left after each of 3 shutdowns")
          (n3 "x86-64-linux: generated header compiles as C++ (extern \"C\")")
-         (n4 "x86-64-linux: a plain C99 caller links the object through the generated header; re-init is -1 with an error text"))
+         (n4 "x86-64-linux: linked Alien host uses the C99 API table from the generated header; re-init is -1 with an error text"))
     (cond
       ((not host-x64) (tally3-skip (tally3-skip (tally3-skip st n1 "x86_64 Linux host") n2 "x86_64 Linux host") n4 "x86_64 Linux host"))
       ((fx= (len cc) 0) (tally3-skip (tally3-skip (tally3-skip st n1 "cc") n2 "cc") n4 "cc"))
@@ -301,7 +318,8 @@
          (bin (cat dir "/busy_host"))
          (b (and (m4t-ok (list "build/alien" "--acr" "--lib" "--target" "x86-64-linux" "--file" (m4t-fx "busy_lib.aln")
                                "--out-obj" obj))
-                 (m4t-ok (list cc "-std=c99" "-O2" "-D_DEFAULT_SOURCE" (m4t-fx "busy_host.c") obj "-o" bin "-pthread"))))
+                 (m4t-host "x86-64-linux" "busy_host" dir "busy_host")
+                 (m4t-ok (lib-host-link (list cc) "x86-64-linux" (cat bin ".o") (list obj "-pthread") bin))))
          (r (if b (m4t-run (list bin)) (list 1 "" ""))))
     (print (cat "  [INFO] " (s/replace-all (s/trim-right (nth 1 r)) "\n" " | ")))
     (tally3-check st "x86-64-linux: shutdown fails closed (-1, EBUSY) while a green actor is alive, the library stays usable, then returns 0"
@@ -552,7 +570,7 @@
 (def xa-cli-main () (!io !fs !exec)
   (if (null (sh/find-timeout))
     (error "acr_lib_mobile_test requires GNU timeout or gtimeout") nil)
-  (let ((tmp (sh/mktemp-dir "m4_acr_lib.")))
+  (let ((tmp (sh/mktemp-dir "m4_acr_lib")))
     (if (null tmp)
       (progn (print "  [FAIL] cannot create a temporary directory") 1)
       (let ((rc (m4t-suite tmp)))

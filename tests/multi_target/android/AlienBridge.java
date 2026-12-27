@@ -1,4 +1,4 @@
-/* tests/multi_target/android/AlienBridge.java -- Java side of the JNI bridge (jni_bridge.c + the Alien --lib object
+/* tests/multi_target/android/AlienBridge.java -- Java side of the JNI bridge (jni_bridge.aln + the Alien --lib object
  * linked into libalien_jni_test.so). Loads the library with System.loadLibrary, checks compute(1) == 227 and
  * sum16() == 136, then calls compute concurrently from 4 java.lang.Thread workers (20 calls each). Runs on a host JVM
  * (android_ndk_test.aln) and, dexed with d8, on Android ART:

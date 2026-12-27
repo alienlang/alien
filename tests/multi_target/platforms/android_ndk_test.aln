@@ -260,42 +260,128 @@
 (def and-fx ((name str)) -> str
   (cat "tests/multi_target/android/" name))
 
+;; Check the exported function declarations in the generated and_lib.h against their expected C99 types.
+(def and-header-probe () -> str
+  (cat
+    "#include \"and_lib.h\"\n"
+    "\n"
+    "struct and_lib_api {\n"
+    "  uint32_t (*abi_version)(void);\n"
+    "  int32_t (*life[3])(void);\n"
+    "  const char *(*last_error)(void);\n"
+    "  int64_t (*n[4])(int64_t);\n"
+    "  int64_t (*bridge)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,\n"
+    "    int64_t);\n"
+    "  int64_t (*sum16)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,\n"
+    "                   int64_t, int64_t, int64_t, int64_t, int64_t);\n"
+    "  int64_t (*stat_ok)(const char *);\n"
+    "};\n"
+    "\n"
+    "const struct and_lib_api and_lib_header_api = {alien_abi_version,\n"
+    "  {alien_lib_init, alien_lib_thread_detach, alien_lib_shutdown},\n"
+    "  alien_last_error,\n"
+    "  {alien_android_compute, and_par, and_fold, and_fut},\n"
+    "  alien_android_bridge,\n"
+    "  alien_android_sum16,\n"
+    "  alien_android_stat_ok};\n"))
+
+;; C side of the smoke ABI test: a 16-word call and a call through an Alien callback pointer.
+(def and-smoke-probe () -> str
+  (cat
+    "#include <stdint.h>\n"
+    "\n"
+    "int64_t and_c_sum16(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, int64_t h,\n"
+    "                    int64_t i, int64_t j, int64_t k, int64_t l, int64_t m, int64_t n, int64_t o, int64_t p) {\n"
+    "  return a + b + c + d + e + f + g + h + i + j + k + l + m + n + o + p;\n"
+    "}\n"
+    "\n"
+    "int64_t and_c_apply2(int64_t (*fn)(int64_t, int64_t), int64_t x, int64_t y) { return fn(x, y); }\n"))
+
+;; The platform JNI types, pthread_once initializer and variadic logger stay at the C boundary.
+;; Android provides liblog for shared builds. The static and host JVM links report the same message to stderr.
+(def and-jni-probe () -> str
+  (cat
+    "#include <jni.h>\n"
+    "#include <pthread.h>\n"
+    "#include \"and_lib.h\"\n"
+    "#ifdef ALIEN_JNI_LIBLOG\n"
+    "#include <android/log.h>\n"
+    "#else\n"
+    "#include <stdio.h>\n"
+    "#endif\n"
+    "\n"
+    "int64_t and_jni_compute(int64_t);\n"
+    "int64_t and_jni_sum16(void);\n"
+    "\n"
+    "static pthread_once_t once = PTHREAD_ONCE_INIT;\n"
+    "static int init_rc = -1;\n"
+    "static void init_library(void) { init_rc = alien_lib_init(); }\n"
+    "int and_jni_init_once(void) { pthread_once(&once, init_library); return init_rc; }\n"
+    "\n"
+    "int and_jni_log_init_error(int rc) {\n"
+    "#ifdef ALIEN_JNI_LIBLOG\n"
+    "  return __android_log_print(ANDROID_LOG_ERROR, \"AlienBridge\", \"alien_lib_init failed: %d\", rc);\n"
+    "#else\n"
+    "  return fprintf(stderr, \"[log 6 AlienBridge] alien_lib_init failed: %d\\n\", rc);\n"
+    "#endif\n"
+    "}\n"
+    "\n"
+    "JNIEXPORT jlong JNICALL Java_com_example_AlienBridge_compute(JNIEnv *env, jclass cls, jlong n) {\n"
+    "  (void)env; (void)cls;\n"
+    "  return (jlong)and_jni_compute((int64_t)n);\n"
+    "}\n"
+    "\n"
+    "JNIEXPORT jlong JNICALL Java_com_example_AlienBridge_sum16(JNIEnv *env, jclass cls) {\n"
+    "  (void)env; (void)cls;\n"
+    "  return (jlong)and_jni_sum16();\n"
+    "}\n"))
+
 ;; Compile the compile-only C99 user of dir/and_lib.h with cmd (a compiler and its target flags); t on success. The
 ;; Alien host reaches the library through probes, so this is what checks the generated declarations themselves.
 ;; Cross-compiler wrappers often add linker flags that a compile-only clang run would otherwise call an error.
-(def and-header-check ((cmd (list str)) (dir str)) -> bool (!io !exec)
-  (and-run-ok (append cmd (list "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wno-unused-command-line-argument" "-I" dir "-c" (and-fx "lib_header_check.c")
-                                "-o" (cat dir "/lib_header_check.o")))))
+(def and-header-check ((cmd (list str)) (dir str)) -> bool (!io !fs !exec)
+  (let ((src (cat dir "/header_probe.c")))
+    (write-file src (and-header-probe))
+    (and-run-ok (append cmd (list "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wno-unused-command-line-argument" "-I" dir "-c" src
+                                  "-o" (cat dir "/header_probe.o"))))))
 
 ;; Compile the host tests/multi_target/android/<name>.aln for tgt into dir/<name>.o; t on success.
 (def and-host-obj ((tgt str) (name str) (dir str)) -> bool (!io !exec !fs-ro)
   (build-lib-host tgt "android" (cat "android/" name ".aln") (cat dir "/" name ".o")))
 
+;; Give the JNI bridge its own runtime prefix. The static JNI host also links its own Alien runtime.
+(def and-jni-obj ((tgt str) (dir str)) -> bool (!io !exec !fs-ro)
+  (and-cli-build tgt (and-fx "jni_bridge.aln") (cat dir "/jni_bridge.o")
+    (list "--lib" "--lib-prefix" "j_" "--strict-types" "-O2" "--verify-ir")))
+
 ;; Compile the smoke (--gc-size 1 MiB), --lib fixture and Alien host objects of one ISA into dir; t on success.
-(def and-ndk-objs ((comp str) (isa (list str)) (dir str) (hdr str)) -> bool (!io !exec !fs-ro)
-  (and (and-host-obj (nth 3 isa) "lib_host" dir)
+(def and-ndk-objs ((comp str) (isa (list str)) (dir str) (hdr str)) -> bool (!io !fs !exec)
+  (write-file (cat dir "/smoke_probe.c") (and-smoke-probe))
+  (write-file (cat dir "/jni_probe.c") (and-jni-probe))
+  (and (and-jni-obj (nth 3 isa) dir)
+       (and-host-obj (nth 3 isa) "jni_host" dir)
+       (and-host-obj (nth 3 isa) "lib_host" dir)
        (and-host-obj (nth 3 isa) "dl_host" dir)
        (and-build-opts comp (nth 3 isa) (and-fx "smoke.aln") (cat dir "/smoke.o") "" nil (list "--gc-size" "1048576"))
        (and-build-opts comp (nth 3 isa) (and-fx "lib.aln") (cat dir "/lib.o") hdr t nil)))
 
 ;; Link the Bionic API 26 shared library and PIE executables (android_dlhost dlopens the .so) of one ISA in dir with NDK clang (16 KiB-aligned LOAD
 ;; segments, so they also load on 16 KiB page-size Android 15 devices); t on success.
-(def and-ndk-link ((clang str) (isa (list str)) (dir str) (inc str)) -> bool (!io !exec)
+(def and-ndk-link ((clang str) (isa (list str)) (dir str) (inc str)) -> bool (!io !fs !exec)
   (let* ((tg (cat "--target=" (nth 1 isa)))
          (w (list "-O2" "-Wall" "-Wextra" "-Werror" "-Wl,-z,max-page-size=16384" "-I" inc))
          (so (cat dir "/libalien_jni_test.so")))
     (and (and-header-check (list clang tg) inc)
          (and-run-ok (append (list clang tg "-shared" "-fPIC" "-Wl,-z,defs" "-Wl,--no-undefined"
                                    "-Wl,-soname,libalien_jni_test.so")
-                       (append w (list (and-fx "jni_bridge.c") (cat dir "/lib.o") "-llog" "-o" so))))
+                       (append w (list "-DALIEN_JNI_LIBLOG" (cat dir "/jni_probe.c") (cat dir "/jni_bridge.o") (cat dir "/lib.o") "-llog" "-o" so))))
          (and-run-ok (append (list clang tg "-fPIE" "-pie")
-                       (append w (list (and-fx "smoke_ffi.c") (cat dir "/smoke.o")
+                       (append w (list (cat dir "/smoke_probe.c") (cat dir "/smoke.o")
                                        "-o" (cat dir "/android_smoke_" (nth 0 isa))))))
          (and-run-ok (lib-host-link (append (list clang tg "-fPIE" "-pie") w) (nth 3 isa) (cat dir "/lib_host.o")
                        (list (cat dir "/lib.o")) (cat dir "/android_libhost_" (nth 0 isa))))
-         (and-run-ok (append (list clang tg "-fPIE" "-pie")
-                       (append w (list (and-fx "jni_host.c") so "-Wl,-rpath,$ORIGIN"
-                                       "-o" (cat dir "/android_jnihost_" (nth 0 isa))))))
+         (and-run-ok (lib-host-link (append (list clang tg "-fPIE" "-pie") w) (nth 3 isa) (cat dir "/jni_host.o")
+                       (list so "-Wl,-rpath,$ORIGIN") (cat dir "/android_jnihost_" (nth 0 isa))))
          (and-run-ok (lib-host-link (append (list clang tg "-fPIE" "-pie") w) (nth 3 isa) (cat dir "/dl_host.o")
                        (list "-ldl") (cat dir "/android_dlhost_" (nth 0 isa)))))))
 
@@ -305,12 +391,12 @@
   (let ((tg (cat "--target=" (nth 2 isa)))
         (w (list "-O2" "-static" "-I" inc)))
     (and (and-run-ok (append (list clang tg)
-                       (append w (list (and-fx "smoke_ffi.c") (cat dir "/smoke.o") "-o" (cat dir "/static_smoke")))))
+                       (append w (list (cat dir "/smoke_probe.c") (cat dir "/smoke.o") "-o" (cat dir "/static_smoke")))))
          (and-run-ok (lib-host-link (append (list clang tg) w) (nth 3 isa) (cat dir "/lib_host.o") (list (cat dir "/lib.o"))
                        (cat dir "/static_libhost")))
-         (and-run-ok (append (list clang tg)
-                       (append w (list (and-fx "jni_host.c") (and-fx "jni_bridge.c") (and-fx "log_stub.c")
-                                       (cat dir "/lib.o") "-o" (cat dir "/static_jnihost"))))))))
+         (and-run-ok (lib-host-link (append (list clang tg) w) (nth 3 isa) (cat dir "/jni_host.o")
+                       (list (cat dir "/jni_probe.c") (cat dir "/jni_bridge.o") (cat dir "/lib.o"))
+                       (cat dir "/static_jnihost"))))))
 
 ;; The linked ELF files of one ISA in dir.
 (def and-ndk-elfs ((isa (list str)) (dir str)) -> (list str)
@@ -484,14 +570,12 @@
              (art0 (sh/getenv "ALIEN_ANDROID_ARTIFACTS"))
              (art (if (null art0) "" art0))
              (_p (print (cat "  [INFO] Android NDK: " root))))
-        (and-java-suite
+        (and-acr-isa
           (and-acr-isa
-            (and-acr-isa
-              (and-ndk-isa (and-ndk-isa st comp bin sysroot (nth 0 (and-isas)) tmp qemu host-m art)
-                comp bin sysroot (nth 1 (and-isas)) tmp qemu host-m art)
-              bin sysroot (nth 0 (and-isas)) tmp qemu host-m art)
-            bin sysroot (nth 1 (and-isas)) tmp qemu host-m art)
-          comp bin tmp host-m art)))))
+            (and-ndk-isa (and-ndk-isa st comp bin sysroot (nth 0 (and-isas)) tmp qemu host-m art)
+              comp bin sysroot (nth 1 (and-isas)) tmp qemu host-m art)
+            bin sysroot (nth 0 (and-isas)) tmp qemu host-m art)
+          bin sysroot (nth 1 (and-isas)) tmp qemu host-m art)))))
 
 ;; ------------------------------------------------------------------------------------------------
 ;; --acr on Android: ACR green actors (epoll reactor, Bionic pthreads) and stock OS-thread actors.
@@ -510,6 +594,7 @@
 (def and-acr-objs ((isa (list str)) (dir str)) -> bool (!io !exec !fs-ro)
   (let ((tgt (nth 3 isa)))
     (and (and-host-obj tgt "acr_lib_host" dir)
+         (and-host-obj tgt "actors_lib_host" dir)
          (and-cli-build tgt (and-fx "acr.aln") (cat dir "/acr.o") (list "--acr" "--lib-dir" "lib"))
          (and-cli-build tgt (and-fx "acr_lib.aln") (cat dir "/acrlib.o") (list "--acr" "--lib"))
          (and-cli-build tgt (and-fx "actors.aln") (cat dir "/actors.o") nil)
@@ -525,9 +610,8 @@
                        (list (cat dir "/acrlib.o")) (cat dir "/android_acrlib_" tag)))
          (and-run-ok (append (list clang tg)
                        (append w (list (cat dir "/actors.o") "-o" (cat dir "/android_actors_" tag)))))
-         (and-run-ok (append (list clang tg)
-                       (append w (list (and-fx "actors_lib_host.c") (cat dir "/actlib.o")
-                                       "-o" (cat dir "/android_actorslib_" tag))))))))
+         (and-run-ok (lib-host-link (append (list clang tg) w) (nth 3 isa) (cat dir "/actors_lib_host.o")
+                       (list (cat dir "/actlib.o")) (cat dir "/android_actorslib_" tag))))))
 
 ;; Link static Bionic builds of the four executables for a host run (AArch64 at API 29, as in and-ndk-link-static).
 (def and-acr-link-static ((clang str) (isa (list str)) (dir str)) -> bool (!io !exec)
@@ -536,8 +620,8 @@
          (and-run-ok (lib-host-link (list clang tg "-O2" "-static") (nth 3 isa) (cat dir "/acr_lib_host.o")
                        (list (cat dir "/acrlib.o")) (cat dir "/static_acrlib")))
          (and-run-ok (list clang tg "-O2" "-static" (cat dir "/actors.o") "-o" (cat dir "/static_actors")))
-         (and-run-ok (list clang tg "-O2" "-static" (and-fx "actors_lib_host.c") (cat dir "/actlib.o")
-                           "-o" (cat dir "/static_actorslib"))))))
+         (and-run-ok (lib-host-link (list clang tg "-O2" "-static") (nth 3 isa) (cat dir "/actors_lib_host.o")
+                       (list (cat dir "/actlib.o")) (cat dir "/static_actorslib"))))))
 
 ;; The four linked actor executables of one ISA in dir.
 (def and-acr-elfs ((isa (list str)) (dir str)) -> (list str)
@@ -605,7 +689,10 @@
          (q (sh/find-qemu-aarch64)))
     (if (or (null xcc) (null q))
       (tally3-skip s1 (cat "aarch64-linux-android: " n) "aarch64-linux-gnu-gcc + qemu-aarch64")
-      (and-libc-hosts s1 comp xcc "aarch64-linux-android" "aarch64-linux" (list q) tmp))))
+      (let ((r (exec-argv (list xcc "-print-file-name=libc.a"))))
+        (if (and (fx= (nth 0 r) 0) (equal (s-trim-nl (nth 1 r)) "libc.a"))
+          (tally3-skip s1 (cat "aarch64-linux-android: " n) "AArch64 static glibc cross sysroot")
+          (and-libc-hosts s1 comp xcc "aarch64-linux-android" "aarch64-linux" (list q) tmp))))))
 
 ;; Android --acr and stock-actor checks for one ISA; returns the updated counters.
 (def and-acr-isa ((st (list i64)) (bin str) (sysroot str) (isa (list str)) (tmp str) (qemu str) (host-m str)
@@ -739,7 +826,7 @@
       (t nil))))
 
 ;; Java checks: javac compile, host JVM JNI run (x86-64 hosts) and d8 dex; returns the updated counters.
-(def and-java-suite ((st (list i64)) (comp str) (bin str) (tmp str) (host-m str) (art str)) -> (list i64)
+(def and-java-suite ((st (list i64)) (comp str) (tmp str) (host-m str) (art str)) -> (list i64)
   (!io !fs !exec)
   (let* ((javac (and-tool (list "javac")))
          (java (and-tool (list "java")))
@@ -756,25 +843,23 @@
                (tally3-skip st "javac compiles com.example.AlienBridge (System.loadLibrary + 4 java.lang.Thread)" "javac")
                (tally3-check st "javac compiles com.example.AlienBridge (System.loadLibrary + 4 java.lang.Thread)" b-cls)))
          (jdk (if (fx> (len javac) 0) (and-jdk-home javac) ""))
-         (shim (cat dir "/shim/android"))
-         (_s (sh/mkdir-p shim))
-         (_h (write-file (cat shim "/log.h")
-               (cat "#ifndef ALIEN_SHIM_ANDROID_LOG_H\n#define ALIEN_SHIM_ANDROID_LOG_H\n#define ANDROID_LOG_ERROR 6\n"
-                    "int __android_log_print(int prio, const char *tag, const char *fmt, ...);\n#endif\n")))
+         (jni (cat dir "/jni_probe.c"))
+         (_w (write-file jni (and-jni-probe)))
          (jvm-name (cat "host JVM: System.loadLibrary(\"alien_jni_test\") over the x86-64-linux-android --lib object,"
                         " compute(1)=227, sum16()=136, 4 concurrent java.lang.Thread callers"))
          (host-ok (equal host-m "x86_64"))
          (s2 (cond
                ((not host-ok) (tally3-skip s1 jvm-name "x86_64 host"))
-               ((fx= (len java) 0) (tally3-skip s1 jvm-name "java"))
+               ((or (equal java "") (equal javac "")) (tally3-skip s1 jvm-name "java and javac"))
                ((fx= (len cc) 0) (tally3-skip s1 jvm-name "cc"))
                (t (let* ((obj (cat dir "/lib_x64.o"))
-                         (b (and-build comp "x86-64-linux-android" (and-fx "lib.aln") obj (cat dir "/and_lib.h")))
+                         (b (and (and-build comp "x86-64-linux-android" (and-fx "lib.aln") obj (cat dir "/and_lib.h"))
+                                 (and-jni-obj "x86-64-linux-android" dir)))
                          (so (cat dir "/libalien_jni_test.so"))
                          (rl (if b
-                               (exec-argv (list cc "-shared" "-fPIC" "-O2" "-pthread" "-I" (cat jdk "/include")
-                                              "-I" (cat jdk "/include/linux") "-I" (cat dir "/shim") "-I" dir
-                                              (and-fx "jni_bridge.c") (and-fx "log_stub.c") obj "-o" so))
+                               (exec-argv (list cc "-shared" "-fPIC" "-O2" "-pthread" "-Wall" "-Wextra" "-Werror"
+                                              "-I" (cat jdk "/include") "-I" (cat jdk "/include/linux") "-I" dir
+                                              jni (cat dir "/jni_bridge.o") obj "-o" so))
                                (list 1 "" "not built")))
                          (rr (if (and b-cls (fx= (nth 0 rl) 0))
                                (sh/exec-timeout 120 nil (list java (cat "-Djava.library.path=" dir) "-cp" (cat dir "/cls")
@@ -795,9 +880,10 @@
                (vec 1 "" "no d8")))
          (magic (if (file-exists-p dex) (sub (read-file dex) 0 4) ""))
          (d8-name "d8 dexes AlienBridge into AlienBridge.dex (dex 03x magic, --min-api 26) for Android ART dalvikvm")
-         (s3 (if (null d8)
-               (tally3-skip s2 d8-name "d8 (or ALIEN_R8_JAR)")
-               (tally3-check s2 d8-name (and (fx= (at rd 0) 0) (equal magic "dex\n")))))
+         (s3 (cond
+               ((null d8) (tally3-skip s2 d8-name "d8 (or ALIEN_R8_JAR)"))
+               ((not b-cls) (tally3-skip s2 d8-name "javac output (AlienBridge.class)"))
+               (t (tally3-check s2 d8-name (and (fx= (at rd 0) 0) (equal magic "dex\n"))))))
          (_a (if (and (fx> (len art) 0) (file-exists-p dex))
                (progn
                  (sh/mkdir-p (cat art "/arm64"))
@@ -1129,7 +1215,7 @@
          (ldir (cat tmp "/local"))
          (_l (sh/mkdir-p ldir))
          (hdr (cat ldir "/and_lib.h"))
-         (jni-c (cat ldir "/jni_bridge.c"))
+         (jni-c (cat ldir "/jni_syntax_probe.c"))
          (_w1 (write-file lib-aln (and-lib-src)))
          (_w2 (write-file (cat tmp "/bad_exec.aln") (and-denied-src "exec")))
          (_w3 (write-file (cat tmp "/bad_actors.aln") (and-denied-src "actors")))
@@ -1242,7 +1328,9 @@
                                                (fx= (at wdr0 0) 0) (has-substr-p (at wdr0 1) "WDHOST:PASS"))))))
          (st10d (and-libc-suite st10c comp cc host-x64 tmp))
          (st11 (and-ndk-suite st10d comp tmp uname-m))
-         (sta (and-audit tmp st11 comp od cc host-x64 par-x64 par-hdr b-px)))
+         (art (or (sh/getenv "ALIEN_ANDROID_ARTIFACTS") ""))
+         (st12 (and-java-suite st11 comp tmp uname-m art))
+         (sta (and-audit tmp st12 comp od cc host-x64 par-x64 par-hdr b-px)))
     (print (cat "=== android_ndk_test: PASS=" (str (nth 0 sta)) " FAIL=" (str (nth 1 sta))
                 " SKIP=" (str (nth 2 sta)) " ==="))
     (cond

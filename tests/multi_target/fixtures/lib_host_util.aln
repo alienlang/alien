@@ -127,17 +127,28 @@
   ;; initialize and shut the library down under both.
   (def set-fill ((i i64)) -> i64 !ffi (c-set-fill (if (fx= (fxand i 1) 0) (c-junk) 0)))
 
-  ;; Run the thread function at address f on a new thread for each of n stride-byte blocks, whose first word receives the
-  ;; pthread_t; false when a create fails.
-  (def start-all ((f int) (blocks int) (stride i64) (n i64)) -> bool !ffi
-    (or (fx= n 0)
-        (and (fx= (c-create blocks 0 f blocks) 0) (start-all f (ffi-ptr-add blocks stride) stride (fx- n 1)))))
+  ;; Start threads until n have been created or a create fails. Return the number started.
+  (def- start-count ((f int) (block int) (stride i64) (n i64) (started i64)) -> i64 !ffi
+    (if (or (fx= started n) (not (fx= (c-create block 0 f block) 0)))
+      started
+      (start-count f (ffi-ptr-add block stride) stride n (fx+ started 1))))
 
-  ;; Join the threads of start-all; false when a join fails.
+  ;; Attempt every join, even if an earlier join failed.
+  (def- join-threads ((block int) (stride i64) (n i64) (ok bool)) -> bool !ffi
+    (if (fx= n 0)
+      ok
+      (let ((joined (fx= (c-join (ffi-read-u64 block 0) 0) 0)))
+        (join-threads (ffi-ptr-add block stride) stride (fx- n 1) (and joined ok)))))
+
+  ;; Join all threads from a successful start-all, reporting whether every join succeeded.
   (def join-all ((blocks int) (stride i64) (n i64)) -> bool !ffi
-    (or (fx= n 0)
-        (and (fx= (c-join (ffi-read-u64 blocks 0) 0) 0)
-             (join-all (ffi-ptr-add blocks stride) stride (fx- n 1)))))
+    (join-threads blocks stride n t))
+
+  ;; Run f for each stride-byte block, whose first word receives its pthread_t. On a create failure,
+  ;; join the threads that started before returning false.
+  (def start-all ((f int) (blocks int) (stride i64) (n i64)) -> bool !ffi
+    (let ((started (start-count f blocks stride n 0)))
+      (if (fx= started n) t (progn (join-all blocks stride started) nil))))
 
   ;; Exit status of a host: prints <tag>:PASS or <tag>:FAIL, after the text of the error that ended its body, if any.
   (def finish ((tag str) (ok bool) (err str)) -> i64 !io
