@@ -5339,19 +5339,129 @@
         (alien "--strict-types" "--check-only" "--lib-dir" "lib" "--file" "tools/scripts/check_stack_depth.aln") nil nil)
       (ra run-modes-call "stack_depth verifier suite" "tests/tooling/check_stack_depth_test.aln" nil "xa-cli-main" nil "STACK_DEPTH_TESTS_PASSED" all)))))
 
+;; Runs the whole-piece regression alone to keep unrelated scale fixtures out of the WASI heap.
+(def- run-bpe-whole-piece-wasi (repo-dir alien tmp-dir tally) (!io !fs !exec)
+  (let* ((src (read-file (sh/path-join repo-dir "tests/stdlib/text/bpe_scale_test.aln")))
+         (file (sh/path-join tmp-dir "bpe_whole_piece_wasi.aln"))
+         (body (s/replace-all src "(def main () -> str" "(def scale-main () -> str"))
+         (_ (write-file file (cat body "\n(def main () -> i64 !io (progn (print (check-whole-piece-memory)) 0))\n"))))
+    (->> tally
+      (run-wasm32-compact-exact-line repo-dir alien tmp-dir "bpe_whole_piece_8m" file
+        (list "--strict-types" "--caps" "io" "--wasm-max-pages" "128") "BPE_WHOLE_PIECE_OK")
+      (run-wasm32-compact-exact-line repo-dir alien tmp-dir "bpe_whole_piece_16m" file
+        (list "--strict-types" "--caps" "io" "--wasm-max-pages" "256") "BPE_WHOLE_PIECE_OK"))))
+
+;; Runs one BPE allocation probe in its own process and returns #(rc output).
+(def- bpe-alloc-probe (bin fn) (!io !exec)
+  (let ((r (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" fn) "")))
+    (vec (at r 0) (cat (at r 1) (at r 2)))))
+
+;; One word-width case: #(probe label marker max-alloc max-collections).
+(def- bpe-alloc-case (bin case tally) (!io !exec)
+  (let* ((r (bpe-alloc-probe bin (at case 0))) (out (at r 1))
+         (alloc (stat-figure out "ALLOC_BYTES="))
+         (collections (stat-figure out "GC_COLLECTIONS="))
+         (ok (and (fx= (at r 0) 0) (s/contains out (at case 2))
+                  (fx> alloc 0) (fx<= alloc (at case 3))
+                  (fx>= collections 0) (fx<= collections (at case 4)))))
+    (print (cat (if ok "[PASS] " "[FAIL] ") (at case 1) " ALLOC_BYTES=" (str alloc)
+                " <= " (str (at case 3)) " GC_COLLECTIONS=" (str collections) " <= " (str (at case 4))))
+    (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))
+
+;; Runs the allocation cases in order, threading the tally.
+(def- bpe-alloc-cases (bin cases tally) (!io !exec)
+  (if (null cases) tally (bpe-alloc-cases bin (cdr cases) (bpe-alloc-case bin (car cases) tally))))
+
+;; Eight encodes of a document whose pieces all hit the whole-piece map must not
+;; start the piece cache. The setup probe builds the same model and input, so the
+;; difference is encode-only: even a 4,096-word cache per encode would add
+;; 262,144 bytes and fail, while the deferred path costs about 155,000 in total.
+(def- bpe-whole-piece-cache-case (bin tally) (!io !exec)
+  (let* ((r0 (bpe-alloc-probe bin "check-whole-piece-setup"))
+         (r1 (bpe-alloc-probe bin "check-whole-piece-alloc"))
+         (a0 (stat-figure (at r0 1) "ALLOC_BYTES="))
+         (a1 (stat-figure (at r1 1) "ALLOC_BYTES="))
+         (delta (fx- a1 a0))
+         (ok (and (fx= (at r0 0) 0) (fx= (at r1 0) 0)
+                  (s/contains (at r0 1) "BPE_WHOLE_PIECE_PROBE_OK")
+                  (s/contains (at r1 1) "BPE_WHOLE_PIECE_PROBE_OK")
+                  (fx> a0 0) (fx> delta 0) (fx<= delta 262144))))
+    (print (cat (if ok "[PASS] " "[FAIL] ")
+                "bpe whole-piece piece cache stays deferred: 8 encodes add " (str delta)
+                " ALLOC_BYTES <= 262144 over setup " (str a0)))
+    (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))
+
+;; Times one native encode in a fresh process, with the fixture and result checked outside the timer.
+(def- bpe-time-probe (bin fn marker) (!io !exec)
+  (let* ((r (sh/exec-timeout 60 nil (list bin "--call" fn) ""))
+         (out (at r 1)))
+    (if (and (fx= (at r 0) 0) (s/contains out marker)) (stat-figure out "ns=") -1)))
+
+;; Takes paired samples across fresh processes so startup and a preempted sample
+;; cannot determine the width comparison.
+(def- bpe-time-pairs (bin rounds best3 best4) (!io !exec)
+  (if (fx= rounds 0) (cons best3 best4)
+    (let* ((n3 (bpe-time-probe bin "check-cl100k-width3" "BPE_CL100K_MISSES_OK"))
+           (n4 (bpe-time-probe bin "check-cl100k-width4" "BPE_CL100K_MISSES_OK")))
+      (if (or (fx<= n3 0) (fx<= n4 0)) (cons -1 -1)
+        (bpe-time-pairs bin (fx- rounds 1)
+          (if (fx< n3 best3) n3 best3) (if (fx< n4 best4) n4 best4))))))
+
+;; Times the width-4 solver against the width-3 control on the same host.
+;; The linked-list fallback exceeded 1.5x; allow 1.4x for cross-host variation.
+(def- bpe-short-rank-timing-case (bin tally) (!io !exec)
+  (let* ((times (bpe-time-pairs bin 5 60000000000 60000000000))
+         (sparse (bpe-time-probe bin "check-gpt2-repeat-sparse" "BPE_GPT2_REPEAT_OK"))
+         (dense (bpe-time-probe bin "check-gpt2-repeat-dense" "BPE_GPT2_REPEAT_OK"))
+         (n3 (car times)) (n4 (cdr times))
+         (ok (and (fx> n3 0) (fx> n4 0) (fx<= (fx* n4 10) (fx* n3 14))
+                  (fx> sparse 0) (fx> dense 0))))
+    (print (cat (if ok "[PASS] " "[FAIL] ") "bpe short rank misses ns"
+                " cl100k width 3=" (str n3) " width 4=" (str n4)
+                " GPT-2 sparse=" (str sparse) " dense=" (str dense)))
+    (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))
+
+;; The caps are the previous solver's own medians for these exact probes (five runs
+;; each, -O2 --gc-size 65536), so every width and mode has to match or beat it.
+;; Widths 5 and 8 are the point: a scratch vector per uncached piece would add
+;; tens of megabytes there, while the reused buffer stays well under those caps.
+(def- run-bpe-short-word-alloc (repo-dir alien tmp-dir label file tally) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "bpe_alloc"))
+         (t1 (run-marker-check repo-dir (cat label " build -O2")
+               (list alien "-O2" "--strict-types" "--caps" "io" "--lib-dir" "lib" "--file" file "--bin" bin)
+               nil nil tally)))
+    (if (not (sh/file-p bin)) t1
+      (bpe-short-rank-timing-case bin
+        (bpe-whole-piece-cache-case bin
+          (bpe-alloc-cases bin
+            (list (vec "check-alloc-rank-4" "bpe 64k distinct rank width 4" "BPE_SHORT_WORDS_OK" 13455392 134)
+                  (vec "check-alloc-rank-5" "bpe 64k distinct rank width 5" "BPE_SHORT_WORDS_OK" 21816328 261)
+                  (vec "check-alloc-rank-8" "bpe 64k distinct rank width 8" "BPE_SHORT_WORDS_OK" 33086688 363)
+                  (vec "check-short-word-scale" "bpe 64k distinct explicit-rule width 4" "BPE_SHORT_WORDS_OK" 19671680 229)
+                  (vec "check-alloc-rule-5" "bpe 64k distinct explicit-rule width 5" "BPE_SHORT_WORDS_OK" 21851072 261)
+                  (vec "check-alloc-rule-8" "bpe 64k distinct explicit-rule width 8" "BPE_SHORT_WORDS_OK" 33154216 364))
+            t1))))))
+
 ;; Section rows, part 8 of 12, in `all` execution order (see section-table).
 (def- section-rows-8 () (!io !fs !exec !dyn)
   (list
     ;; Runs the pure tokenizer suite, no-capability compile checks, and optional live reference.
     (sec "bpe" '((rat run-pdf-compiles ("bpe"))
-      (ra run-opt-fallback-dual "bpe_merge (12 @opt-hot)" "lib/bpe_mods/bpe_merge.aln")
-      (ra run-opt-fallback-dual "bpe (9 @opt-hot)" "lib/bpe_mods/bpe.aln")
+      (ra run-opt-fallback-dual "bpe_merge @opt-hot" "lib/bpe_mods/bpe_merge.aln")
+      (ra run-opt-fallback-dual "bpe @opt-hot" "lib/bpe_mods/bpe.aln")
+      (ra run-opt-fallback-dual-fn "o200k ASCII case runs" "lib/bpe_mods/bpe_pretok.aln"
+        "bpe_pretok/scan-range8,bpe_pretok/upper-run,bpe_pretok/lower-run")
       (ra run-modes "bpe --strict-types --caps none" "tests/stdlib/text/bpe_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "bpe" "tests/stdlib/text/bpe_test.aln")
+      (rat run-pure-wasm32-opts "bpe" "tests/stdlib/text/bpe_test.aln"
+        ("--wasm-compact" "--wasm-no-tail-call" "--lib-dir" "tests/stdlib/text") " compact/no-tail-call" "_cmp")
       (ra run-modes "bpe_pretok_w7z --strict-types --caps none" "tests/stdlib/text/bpe_pretok_w7z_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "bpe_pretok_w7z" "tests/stdlib/text/bpe_pretok_w7z_test.aln")
       (rat run-pure-wasm32-compact "bpe_pretok_w7z" "tests/stdlib/text/bpe_pretok_w7z_test.aln")
-      (ra run-modes "bpe shared-prefix and WordPiece scale" "tests/stdlib/text/bpe_scale_test.aln" ("--strict-types" "--caps" "io") "BPE_SCALE_OK" (o2))
+      (ra run-modes "bpe and WordPiece scale" "tests/stdlib/text/bpe_scale_test.aln" ("--strict-types" "--caps" "io") "BPE_SCALE_OK" all)
+      (rat run-pure-wasm32-compact "bpe_scale" "tests/stdlib/text/bpe_scale_test.aln")
+      (rat run-bpe-whole-piece-wasi)
+      (rat run-bpe-short-word-alloc "bpe uncached GPT-2 word allocation" "tests/stdlib/text/bpe_scale_test.aln")
       (rat run-bpe-oracle)))
     ;; Section audio: zero-caps strict compile of the codec modules, the pure suite in every mode and on AArch64, the hostile
     ;; and mutation gate, the review regressions, the float WAV heap bound, the bit-exact reference oracle, wav_checked,

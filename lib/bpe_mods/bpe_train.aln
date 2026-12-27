@@ -58,15 +58,16 @@
       (let* ((old (get stats key)) (left (fx- (car old) w)))
         (if (fx= left 0) (del stats key) (put stats key (cons left (cdr old)))))))
 
-  ;; Updates pair frequency and prepends position i in place on affine stats.
-  (def- add-pair-map ((stats Index) (key i64) (i i64) (w i64)) -> Index
-    (if (fx< key 0) stats
-      (let ((old (get-or stats key (cons 0 nil))))
-        (put stats key (cons (fx+ (car old) w) (cons i (cdr old)))))))
-
-  ;; Records key in pending only when it is newly active (currently absent or zero count).
-  (def- add-pair-key ((stats (&map i64 (pair i64 (list i64)))) (key i64) (pending (list i64))) -> (list i64)
-    (if (or (fx< key 0) (fx> (car (get-or stats key (cons 0 nil))) 0)) pending (cons key pending)))
+  ;; Updates pair frequency and prepends position i in place on affine stats, recording the key
+  ;; in pending only when it is newly active. One lookup answers both questions.
+  ;; A macro, because the affine index cannot travel inside a values result. It binds the
+  ;; updated index and pending list to st and p2 around body.
+  (defmacro add-pair-m (stats key i w pending st p2 body)
+    `(let* ((key# ,key) (old# (if (fx< key# 0) (cons 0 nil) (get-or ,stats key# (cons 0 nil))))
+            ((,st Index) (if (fx< key# 0) ,stats
+                           (put ,stats key# (cons (fx+ (car old#) ,w) (cons ,i (cdr old#))))))
+            (,p2 (if (or (fx< key# 0) (fx> (car old#) 0)) ,pending (cons key# ,pending))))
+       ,body))
 
   ;; Initializes the bytes in one piece; links cannot cross pre-token boundaries.
   (def- init-piece ((s str) (w i64) (off i64) (i i64) (nodes !i32-vec)) -> !i32-vec
@@ -95,9 +96,8 @@
     (let ((j (fx+ i 1)))
       (cond
         ((fx< j (len s))
-         (let* ((key (m/pair-key (byte s i) (byte s j)))
-                (p2 (add-pair-key stats key pending)))
-           (initial-index ks s j off w hist (add-pair-map stats key (fx+ off i) w) p2 nodes target cap by-id known ents0 left)))
+         (add-pair-m stats (m/pair-key (byte s i) (byte s j)) (fx+ off i) w pending st p2
+           (initial-index ks s j off w hist st p2 nodes target cap by-id known ents0 left)))
         ((null ks)
          (let ((q0 (enqueue stats pending (Empty))))
            (learn stats q0 nodes 256 target cap by-id known ents0 nil left nil -1 nil)))
@@ -148,11 +148,10 @@
                     (after (i32-vec-ref nodes (fx+ (fxshl right 2) 1))) (w (i32-vec-ref nodes (fx+ lane 3)))
                     ((a Index) (remove-pair (remove-pair (remove-pair stats (key-at nodes prev) w) rule-key w) (key-at nodes right) w))
                     ((v !i32-vec) (splice nodes i right after id))
-                    (kp (key-at v prev)) (k1 (add-pair-key a kp pending))
-                    ((b Index) (add-pair-map a kp prev w))
-                    (ki (key-at v i)) (k2 (add-pair-key b ki k1))
-                    ((updated Index) (add-pair-map b ki i w)))
-               (learn updated q v id target cap by-id known entries rules left (cdr pos) rule-key k2))))))
+                    (kp (key-at v prev)) (ki (key-at v i)))
+               (add-pair-m a kp prev w pending b k1
+                 (add-pair-m b ki i w k1 updated k2
+                   (learn updated q v id target cap by-id known entries rules left (cdr pos) rule-key k2))))))))
       ((fx= id target) (values entries rules))
       (t (match q
            ((Empty) (values entries rules))
