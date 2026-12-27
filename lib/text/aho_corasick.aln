@@ -97,11 +97,17 @@
     (if (fx= i end) out
       (roots shape (fx+ i 1) end (i32-vec-set out (fxand (parent-byte shape i) 255) i))))
 
+  ;; Finds byte b among the sorted children lo..hi-1 of a known-valid node, or 0. Most deep nodes have a single child.
+  (def- child-in ((shape i32-vec) (b i64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi) 0
+      (let* ((m (fxshr (fx+ lo hi) 1)) (c (fxand (parent-byte shape m) 255)))
+        (cond ((fx= c b) m) ((fx< c b) (child-in shape b (fx+ m 1) hi)) (t (child-in shape b lo m))))))
+
   ;; Each link triplet stores failure, longest terminal suffix (not self), and total output multiplicity.
-  (def- sparse-step ((tree tr/Trie) (links &i32-vec) (root i32-vec) (node i64) (b i64)) -> i64
+  (def- sparse-step ((shape i32-vec) (links &i32-vec) (root i32-vec) (node i64) (b i64)) -> i64
     (if (fx= node 0) (i32-vec-ref root b)
-      (let ((next (tr/child tree node b)))
-        (if (fx> next 0) next (sparse-step tree links root (i32-vec-ref links (fx* node 3)) b)))))
+      (let* ((o (fx* node 5)) (next (child-in shape b (i32-vec-ref shape o) (i32-vec-ref shape (fx+ o 1)))))
+        (if (fx> next 0) next (sparse-step shape links root (i32-vec-ref links (fx* node 3)) b)))))
 
   ;; Records a resolved link and inherits its dictionary suffix and output count.
   (def- record-link ((shape i32-vec) (xs (vec (pair str (list i64)))) (node i64) (fail i64)
@@ -114,12 +120,12 @@
       (i32-vec-set b (fx+ slot 2) count)))
 
   ;; BFS visits each failure target earlier than its referencing state and never stores self-links.
-  (def- link-all ((tree tr/Trie) (shape i32-vec) (xs (vec (pair str (list i64)))) (root i32-vec) (node i64) (n i64)
+  (def- link-all ((shape i32-vec) (xs (vec (pair str (list i64)))) (root i32-vec) (node i64) (n i64)
                     (links !i32-vec)) -> i32-vec
     (if (fx= node n) links
       (let* ((edge (parent-byte shape node)) (p (fxshr edge 8))
-             (fail (if (fx= p 0) 0 (sparse-step tree links root (i32-vec-ref links (fx* p 3)) (fxand edge 255)))))
-        (link-all tree shape xs root (fx+ node 1) n (record-link shape xs node fail links)))))
+             (fail (if (fx= p 0) 0 (sparse-step shape links root (i32-vec-ref links (fx* p 3)) (fxand edge 255)))))
+        (link-all shape xs root (fx+ node 1) n (record-link shape xs node fail links)))))
 
   ;; Assigns codes 0..w-1 to active edge bytes (-1 for inactive) and stores width w in lane 256.
   (def- alphabet ((shape i32-vec) (i i64) (n i64) (w i64) (out !i32-vec)) -> i32-vec
@@ -134,22 +140,28 @@
     (if (fx>= i w) dfa
       (inherit (i32-vec-set dfa (fx+ base i) (i32-vec-ref dfa (fx+ src i))) base src (fx+ i 1) w)))
 
-  ;; Direct trie arcs override inherited transitions. Non-matching states store pre-multiplied row offset i*w.
-  ;; @opt-hot
-  (def- overlay ((tree tr/Trie) (code i32-vec) (links i32-vec) (i i64) (end i64) (base i64) (w i64) (dfa !i32-vec))
-      -> !i32-vec
-    (if (fx>= i end) dfa
+  ;; Packs the arc into each node i..n-1 as its transition times 256 plus its edge code. Non-matching states store a
+  ;; pre-multiplied row offset i*w (below 2^21), and the others -1 - i.
+  (def- pack-arcs ((shape i32-vec) (code i32-vec) (links i32-vec) (w i64) (i i64) (n i64) (out !i32-vec)) -> i32-vec
+    (if (fx>= i n) out
       (let ((target (if (fx= (i32-vec-ref links (fx+ (fx* i 3) 2)) 0) (fx* i w) (fx- -1 i))))
-        (overlay tree code links (fx+ i 1) end base w
-          (i32-vec-set dfa (fx+ base (i32-vec-ref code (tr/label tree i))) target)))))
+        (pack-arcs shape code links w (fx+ i 1) n
+          (i32-vec-set out i (fxor (fxshl target 8) (i32-vec-ref code (fxand (parent-byte shape i) 255))))))))
+
+  ;; Direct trie arcs override inherited transitions.
+  ;; @opt-hot
+  (def- overlay ((arcs i32-vec) (i i64) (end i64) (base i64) (dfa !i32-vec)) -> !i32-vec
+    (if (fx>= i end) dfa
+      (let ((arc (i32-vec-ref arcs i)))
+        (overlay arcs (fx+ i 1) end base (i32-vec-set dfa (fx+ base (fxand arc 255)) (fxshr arc 8))))))
 
   ;; Completes rows in BFS order, avoiding a failure-link walk per dense cell.
-  (def- complete ((tree tr/Trie) (shape i32-vec) (code i32-vec) (links i32-vec) (w i64) (node i64) (n i64) (out !i32-vec)) -> i32-vec
+  (def- complete ((shape i32-vec) (arcs i32-vec) (links i32-vec) (w i64) (node i64) (n i64) (out !i32-vec)) -> i32-vec
     (if (fx>= node n) out
       (let* ((base (fx* node w)) (lane (fx* node 5))
              ((a !i32-vec) (if (fx= node 0) out (inherit out base (fx* (i32-vec-ref links (fx* node 3)) w) 0 w))))
-        (complete tree shape code links w (fx+ node 1) n
-          (overlay tree code links (i32-vec-ref shape lane) (i32-vec-ref shape (fx+ lane 1)) base w a)))))
+        (complete shape arcs links w (fx+ node 1) n
+          (overlay arcs (i32-vec-ref shape lane) (i32-vec-ref shape (fx+ lane 1)) base a)))))
 
   ;; Maps the low 40 bits of a 56-bit word directly to a 21-bit bitmap index (avoids 64-bit movabs 0xffffffffff mask).
   (defmacro wm-hash21-56 (w56)
@@ -241,14 +253,15 @@
     (match (tr/build xs l)
       ((res/Err e) (res/Err e))
       ((res/Ok tree)
-       (let* ((shape (tr/trie-shape tree)) (n (tr/node-count tree))
+       (let* ((shape (tr/trie-shape tree)) (n (fx/ (len shape) 5))
               (first (i32-vec-ref shape 0)) (last (i32-vec-ref shape 1))
               (root (roots shape first last (i32-vec-make 256 0)))
-              (links (link-all tree shape xs root 1 n (i32-vec-make (fx* n 3) 0)))
+              (links (link-all shape xs root 1 n (i32-vec-make (fx* n 3) 0)))
               (code (alphabet shape 1 n 0 (i32-vec-make 257 -1)))
               (w (i32-vec-ref code 256)) (cells (fx* n w))
               (dfa (if (and (fx> w 0) (fx<= cells 2097152) (fx<= cells (lim/automatalimits-lanes l)))
-                     (complete tree shape code links w 0 n (i32-vec-make cells 0)) (i32-vec-make 0 0)))
+                     (let (((rows !i32-vec) (i32-vec-make cells 0)))
+                       (complete shape (pack-arcs shape code links w 1 n (i32-vec-make n 0)) links w 0 n rows)) (i32-vec-make 0 0)))
               (prefix (if (fx= (fx- last first) 1) (fxand (parent-byte shape first) 255) -1)))
          (res/Ok (make-machine tree links root code w dfa prefix xs
                    (if use-wm (build-wm xs l (fx+ (fx* n 5) (len dfa))) nil)))))))
@@ -543,7 +556,7 @@
                            (p (if (and (fx>= prefix 0) (fx> state 0) (fx< (fx- j i) 8)) -1 prefix)))
                       (bind ((left2 i64) (out2 (list AcMatch))) (emit-state m j node left out)
                         (if (fx< left2 0) (res/Err "ac: result limit") (scan m s j node left2 out2 p))))))))
-        (t (let ((next (sparse-step (machine-trie m) (machine-links m) (machine-root m) state (byte s i))))
+        (t (let ((next (sparse-step (tr/trie-shape (machine-trie m)) (machine-links m) (machine-root m) state (byte s i))))
              (if (fx= (i32-vec-ref (machine-links m) (fx+ (fx* next 3) 2)) 0)
                (scan m s (fx+ i 1) next left out prefix)
                (bind ((left2 i64) (out2 (list AcMatch))) (emit-state m (fx+ i 1) next left out)
@@ -574,42 +587,89 @@
                       ((fx< e 0) (res/Ok (reverse out)))
                       (t (scan m text (fx- e 1) (warm-node m text (fx- e 1) (fx- (fxshr (i32-vec-ref hd 65538) 3) 8)) (fx- lim-r (len out)) out -1))))))))))
 
-  ;; Reading bytes backward turns the longest terminal suffix into the longest hit at this start.
+  ;; True iff p[i..] occurs in s at off + i. The caller checked that all of p fits there.
+  (def- occurs-at? ((s str) (off i64) (p str) (i i64)) -> bool
+    (or (fx>= i (len p)) (and (fx= (byte s (fx+ off i)) (byte p i)) (occurs-at? s off p (fx+ i 1)))))
+
+  ;; Prefilter pass of leftmost-longest: writes -1 - key at the start of every match with end e or later, where a longer
+  ;; match overwrites a shorter one because ends ascend. cur >= 0 walks a hash bucket at e. Otherwise ends e..lim pass
+  ;; the end-bits filter, and past lim one 5-gram probe per stride skips text that no pattern overlaps. The pass stops
+  ;; once the verification work spent passes four bytes per text byte. The last lane then receives the first start left
+  ;; to the automaton: a match that starts earlier ends before e, so it is recorded.
   ;; @opt-hot
-  (def- best-starts ((m Machine) (dfa i32-vec) (code i32-vec) (w i64) (s str) (i i64) (row i64) (out !i32-vec)) -> i32-vec
+  (def- wm-starts ((wbits u8-vec) (bkt i32-vec) (hd i32-vec) (entries (vec (pair str (list i64)))) (s str) (e i64) (lim i64)
+                   (cur i64) (spent i64) (out !i32-vec)) -> !i32-vec
     (cond
-      ((fx< i 0) out)
+      ((fx>= cur 0)
+       (let* ((o (fx* cur 3)) (nxt (i32-vec-ref bkt o)) (st (fx- e (i32-vec-ref bkt (fx+ o 2)))))
+         (wm-starts wbits bkt hd entries s (if (fx< nxt 0) (fx+ e 1) e) lim nxt spent
+           (if (and (fx>= st 0) (occurs-at? s st (car (at entries cur)) 0)) (i32-vec-set out st (fx- -1 cur)) out))))
+      ((fx> e (len s)) (i32-vec-set out (len s) e))
+      ((fx> e lim)
+       (let* ((h (wm-hash21-56 (read-u40 s (fx- e 5)))) (st (i32-vec-ref hd 65537)) (nxt (fx+ e st)))
+         (if (fx= (fxand (u8-vec-ref wbits (fxshr h 3)) (fxshl 1 (fxand h 7))) 0)
+           (wm-starts wbits bkt hd entries s nxt e -1 spent out)
+           (wm-starts wbits bkt hd entries s e (fx- nxt 1) -1 spent out))))
+      (t
+       (let ((h (wm-hash16 (bytes-u32-at s (fx- e 4)))))
+         (cond
+           ((fx= (fxand (u8-vec-ref wbits (fx+ 262144 (fxshr h 3))) (fxshl 1 (fxand h 7))) 0)
+            (wm-starts wbits bkt hd entries s (fx+ e 1) lim -1 spent out))
+           ((fx> spent (fx+ (fxshl e 2) 8192))
+            (i32-vec-set out (len s) (fx- (fx+ e 8) (fxshr (i32-vec-ref hd 65538) 3))))
+           (t (wm-starts wbits bkt hd entries s e lim (i32-vec-ref hd h) (fx+ spent (i32-vec-ref hd 65538)) out)))))))
+
+  ;; One plus the key index of the longest terminal at node, which has one: the node itself or its first suffix link.
+  (def- first-key ((shape i32-vec) (links i32-vec) (node i64)) -> i64
+    (let ((k (terminal-lane shape node)))
+      (if (fx< k 0) (fx- 0 k) (fx- 0 (terminal-lane shape (i32-vec-ref links (fx+ (fx* node 3) 1)))))))
+
+  ;; Reading bytes backward turns the longest terminal suffix into the longest hit at this start, for starts from lo.
+  ;; @opt-hot
+  (def- best-starts ((m Machine) (dfa i32-vec) (code i32-vec) (w i64) (s str) (lo i64) (i i64) (row i64) (out !i32-vec)) -> i32-vec
+    (cond
+      ((fx< i lo) out)
       ((fx> (len dfa) 0)
        (let ((c (i32-vec-ref code (byte s i))))
          (if (fx< c 0)
-           (best-starts m dfa code w s (fx- i 1) 0 out)
+           (best-starts m dfa code w s lo (fx- i 1) 0 out)
            (let ((next (i32-vec-ref dfa (fx+ row c))))
              (if (fx>= next 0)
-               (best-starts m dfa code w s (fx- i 1) next out)
+               (best-starts m dfa code w s lo (fx- i 1) next out)
                (let ((node (fx- -1 next)))
-                 (best-starts m dfa code w s (fx- i 1) (fx* node w) (i32-vec-set out i (first-terminal m node)))))))))
+                 (best-starts m dfa code w s lo (fx- i 1) (fx* node w) (i32-vec-set out i (first-key (tr/trie-shape (machine-trie m)) (machine-links m) node)))))))))
       (t
-       (let ((next (sparse-step (machine-trie m) (machine-links m) (machine-root m) row (byte s i))))
-         (best-starts m dfa code w s (fx- i 1) next
-           (if (fx= (i32-vec-ref (machine-links m) (fx+ (fx* next 3) 2)) 0) out
-             (i32-vec-set out i (first-terminal m next))))))))
+       (let* ((shape (tr/trie-shape (machine-trie m))) (links (machine-links m))
+              (next (sparse-step shape links (machine-root m) row (byte s i))))
+         (best-starts m dfa code w s lo (fx- i 1) next
+           (if (fx= (i32-vec-ref links (fx+ (fx* next 3) 2)) 0) out
+             (i32-vec-set out i (first-key shape links next))))))))
 
-  ;; Greedy selection jumps over accepted spans and chooses the earliest original ID on ties.
-  (def- select ((m Machine) (starts i32-vec) (i i64) (left i64) (out (list AcMatch))) -> (res/Result (list AcMatch) str)
-    (cond ((fx= i (len starts)) (res/Ok (reverse out)))
-          ((fx= (i32-vec-ref starts i) 0) (select m starts (fx+ i 1) left out))
-          ((fx<= left 0) (res/Err "ac: result limit"))
-          (t (let* ((key (tr/terminal (machine-trie m) (i32-vec-ref starts i)))
-                    (entry (at (machine-entries m) key)) (end (fx+ i (len (car entry)))))
-               (select m starts end (fx- left 1) (cons (make-acmatch i end (car (cdr entry))) out))))))
+  ;; Greedy selection jumps over accepted spans and chooses the earliest original ID on ties. A start holds one plus a
+  ;; key index of the backward machine or, from the prefilter, -1 minus one of the forward machine.
+  (def- select ((bwd (vec (pair str (list i64)))) (fwd (vec (pair str (list i64)))) (starts i32-vec) (i i64) (left i64) (out (list AcMatch)))
+                -> (res/Result (list AcMatch) str)
+    (let ((v (i32-vec-ref starts i)))
+      (cond ((fx= i (fx- (len starts) 1)) (res/Ok (reverse out)))
+            ((fx= v 0) (select bwd fwd starts (fx+ i 1) left out))
+            ((fx<= left 0) (res/Err "ac: result limit"))
+            (t (let* ((entry (if (fx< v 0) (at fwd (fx- -1 v)) (at bwd (fx- v 1))))
+                      (end (fx+ i (len (car entry)))))
+                 (select bwd fwd starts end (fx- left 1) (cons (make-acmatch i end (car (cdr entry))) out)))))))
 
   ;; Leftmost-longest runs in linear time even when the overlapping result would be enormous.
   (def ac-find-leftmost-longest ((idx AcIndex) (text str)) -> (res/Result (list AcMatch) str)
     (if (not (ac-raw-ok? idx)) (res/Err "ac: invalid index")
       (let* ((l (acindex-limits idx)) (n (len text)) (m (acindex-backward idx)))
         (if (or (fx> n (lim/automatalimits-text l)) (fx> n (lim/automatalimits-lanes l))) (res/Err "ac: text limit")
-          (select m (best-starts m (machine-dfa m) (machine-code m) (machine-width m) text (fx- n 1) 0 (i32-vec-make n 0))
-            0 (lim/automatalimits-results l) nil)))))
+          (let* ((fwd (acindex-forward idx)) (xs (machine-entries fwd)) (wm (machine-wm fwd))
+                 ((st0 !i32-vec) (i32-vec-make (fx+ n 1) 0))
+                 ((st !i32-vec) (if (or (null wm) (fx< n 8192)) st0
+                                  (let* ((hd (wm-head wm)) (ml (i32-vec-ref hd 65536)))
+                                    (wm-starts (wm-bits wm) (wm-bkt wm) hd xs text ml (fx- ml 1) -1 0 st0))))
+                 (lo (i32-vec-ref st n)))
+            (select (machine-entries m) xs (best-starts m (machine-dfa m) (machine-code m) (machine-width m) text (if (fx< lo 0) 0 lo) (fx- n 1) 0 st)
+              0 (lim/automatalimits-results l) nil))))))
 
   ;; Measures disjoint unchanged spans plus replacements, enforcing the byte cap before building the output.
   (def- replacement-size ((xs (list AcMatch)) (rs (vec str)) (n i64) (prev i64) (left i64)) -> i64
@@ -619,8 +679,8 @@
 
   ;; Splices exactly the premeasured spans into one affine builder.
   (def- splice ((s str) (xs (list AcMatch)) (rs (vec str)) (prev i64) (out !strbuf)) -> str
-    (if (null xs) (strbuf-to-str (strbuf-push-str! out (sub s prev (len s))))
-      (let* ((hit (car xs)) ((a !strbuf) (strbuf-push-str! out (sub s prev (acmatch-start hit)))))
+    (if (null xs) (strbuf-to-str (strbuf-push-slice! out s prev (len s)))
+      (let* ((hit (car xs)) ((a !strbuf) (strbuf-push-slice! out s prev (acmatch-start hit))))
         (splice s (cdr xs) rs (acmatch-end hit) (strbuf-push-str! a (at rs (acmatch-pat-id hit)))))))
 
   ;; Replacements do not cascade. One entry is required per original pattern, even for ignored empties.
@@ -677,12 +737,12 @@
   (def- warmup-sparse ((m Machine) (s str) (i i64) (end i64) (node i64)) -> i64
     (if (fx>= i end) node
       (warmup-sparse m s (fx+ i 1) end
-        (sparse-step (machine-trie m) (machine-links m) (machine-root m) node (byte s i)))))
+        (sparse-step (tr/trie-shape (machine-trie m)) (machine-links m) (machine-root m) node (byte s i)))))
 
   ;; Counts sparse matches over [i..end), stopping once acc passes lim.
   (def- count-sparse-range ((m Machine) (s str) (i i64) (end i64) (node i64) (acc i64) (lim i64)) -> i64
     (if (fx>= i end) acc
-      (let* ((next (sparse-step (machine-trie m) (machine-links m) (machine-root m) node (byte s i)))
+      (let* ((next (sparse-step (tr/trie-shape (machine-trie m)) (machine-links m) (machine-root m) node (byte s i)))
              (nacc (fx+ acc (i32-vec-ref (machine-links m) (fx+ (fx* next 3) 2)))))
         (if (fx> nacc lim) nacc
           (count-sparse-range m s (fx+ i 1) end next nacc lim)))))
@@ -824,7 +884,7 @@
   ;; Walks dictionary links at byte end i, writing (start, end, pat-id) triples into pre-sized !i32-vec buf (slot 0 = next pos).
   (def- emit-state-flat ((m Machine) (i i64) (node i64) (pos i64) (buf !i32-vec)) -> !i32-vec
     (if (fx= node 0) (i32-vec-set buf 0 pos)
-      (let* ((entry (at (machine-entries m) (tr/terminal (machine-trie m) node)))
+      (let* ((entry (at (machine-entries m) (fx- -1 (terminal-lane (tr/trie-shape (machine-trie m)) node))))
              (suffix (i32-vec-ref (machine-links m) (fx+ (fx* node 3) 1)))
              ((buf2 !i32-vec) (emit-flat i (cdr entry) (fx- i (len (car entry))) pos buf))
              (pos2 (i32-vec-ref buf2 0)))
@@ -843,7 +903,7 @@
                     (pos2 (i32-vec-ref buf2 0)))
                (scan-range-flat m s j hi node pos2 buf2)))))
         (t
-         (let ((next (sparse-step (machine-trie m) (machine-links m) (machine-root m) state (byte s i))))
+         (let ((next (sparse-step (tr/trie-shape (machine-trie m)) (machine-links m) (machine-root m) state (byte s i))))
            (if (fx= (i32-vec-ref (machine-links m) (fx+ (fx* next 3) 2)) 0)
              (scan-range-flat m s (fx+ i 1) hi next pos buf)
              (let* (((buf2 !i32-vec) (emit-state-flat m (fx+ i 1) (first-terminal m next) pos buf))

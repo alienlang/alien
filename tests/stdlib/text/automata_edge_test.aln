@@ -616,10 +616,115 @@
          (check (err (ac/ac-find-leftmost-longest ac-badf "ushers")) "forged ac-leftmost tampered machine")
          (check (err (ac/ac-replace-all ac-nneg "ushers" (vec "A" "B" "C"))) "forged ac-replace negative n"))))
 
+;; Key i of a dictionary whose lengths straddle every switch of the fuzzy search (packed rows, bit rows, bands, split
+;; halves). Even keys share one of five prefixes and odd ones share a suffix, so either half can match many keys.
+(def- reach-key ((i i64)) -> str
+  (let* ((n (at (list 5 6 7 8 9 17 26 27 40 64 66) (fxmod i 11))) (h (fxshr n 1))
+         (stem (mk-lcg16 0 h (fx* 7919 (fx+ 1 (fxmod i 5))) (strbuf-new h)))
+         (rest (mk-lcg-low 0 (fx- n h) (fx* i 104729) nil (strbuf-new n))))
+    (if (fx= (fxand i 1) 0) (cat stem rest) (cat rest stem))))
+
+;; Collects n such keys in a sorted map.
+(def- reach-map ((i i64) (n i64) (m (map str i64))) -> (map str i64)
+  (if (fx= i n) m (reach-map (fx+ i 1) n (put m (reach-key i) i))))
+
+;; Pairs sorted keys with their positions, keeping only those within k bytes of length n (all of them if n < 0).
+(def- reach-entries ((ks (list str)) (n i64) (k i64) (i i64) (out (list (pair str i64)))) -> (vec (pair str i64))
+  (if (null ks) (apply vec (reverse out))
+    (let ((d (fx- (len (car ks)) n)))
+      (reach-entries (cdr ks) n k (fx+ i 1)
+        (if (or (fx< n 0) (and (fx<= d k) (fx<= (fx- 0 k) d))) (cons (cons (car ks) i) out) out)))))
+
+;; Leaves q alone, replaces its first byte, drops a middle byte, or drops the first and inserts one near the end.
+(def- reach-edit ((q str) (kind i64)) -> str
+  (let* ((n (len q)) (m (fxshr n 1)))
+    (case kind ((0) q) ((1) (cat "?" (sub q 1 n))) ((2) (cat (sub q 0 m) (sub q (fx+ m 1) n)))
+      (else (cat (sub q 1 (fx- n 1)) "?" (sub q (fx- n 1) n))))))
+
+;; Checks radii 1 and 2 for every edit of every seventh key against the DP oracle.
+(def- reach-loop ((f (fst/Fst i64)) (ks (list str)) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let ((q (reach-edit (reach-key i) (fxand (fxshr i 1) 3))))
+      (and (check (check-fst-oracle (reach-entries ks (len q) 1 0 nil) q 1 0 (ok (fst/fst-fuzzy-search f q 1))) (cat "FST k=1 " q))
+           (check (check-fst-oracle (reach-entries ks (len q) 2 0 nil) q 2 0 (ok (fst/fst-fuzzy-search f q 2))) (cat "FST k=2 " q))
+           (reach-loop f ks (fx+ i 7) n)))))
+
+;; Zero bytes before or after the query must cost one edit each, although a band also reads zeros outside of it.
+(def- fst-zero-bytes ((q str)) -> bool
+  (let* ((z (bytes-byte 0)) (xs (vec (cons (cat z z q) 0) (cons (cat z q) 1) (cons (cat z q z) 2) (cons q 3) (cons (cat q z) 4) (cons (cat q z z) 5)))
+         (f (ok (fst/fst-build xs))))
+    (check (and (check-fst-oracle xs q 1 0 (ok (fst/fst-fuzzy-search f q 1))) (check-fst-oracle xs q 2 0 (ok (fst/fst-fuzzy-search f q 2)))) "FST zero bytes")))
+
+;; Runs that check with (1,100 keys) and without (300 keys) the reversed index, which starts at 1,024 keys.
+(def- fst-reach-lengths () -> bool
+  (let ((big (map-keys (reach-map 0 1100 (map)))) (small (map-keys (reach-map 0 300 (map)))))
+    (and (reach-loop (ok (fst/fst-build (reach-entries big -1 0 0 nil))) big 0 1100)
+         (reach-loop (ok (fst/fst-build (reach-entries small -1 0 0 nil))) small 0 300))))
+
+;; Longest pattern of ps[j..] that starts at byte i, as its index, preferring the first of equals.
+(def- naive-longest ((s str) (i i64) (ps (vec str)) (j i64) (best i64)) -> i64
+  (if (fx= j (len ps)) best
+    (let* ((p (at ps j)) (n (len p)))
+      (naive-longest s i ps (fx+ j 1)
+        (if (and (fx<= (fx+ i n) (len s)) (or (fx< best 0) (fx> n (len (at ps best)))) (span-eq2 s i p 0)) j best)))))
+
+;; True iff p[k..] occurs in s at byte i + k.
+(def- span-eq2 ((s str) (i i64) (p str) (k i64)) -> bool
+  (or (fx= k (len p)) (and (fx= (byte s (fx+ i k)) (byte p k)) (span-eq2 s i p (fx+ k 1)))))
+
+;; Matches hits against a scan that tries every pattern at every byte.
+(def- check-leftmost ((s str) (ps (vec str)) (i i64) (hits (list ac/AcMatch))) -> bool
+  (if (fx>= i (len s)) (null hits)
+    (let ((j (naive-longest s i ps 0 -1)))
+      (if (fx< j 0) (check-leftmost s ps (fx+ i 1) hits)
+        (let ((end (fx+ i (len (at ps j)))))
+          (and (not (null hits)) (fx= (ac/acmatch-start (car hits)) i) (fx= (ac/acmatch-end (car hits)) end)
+               (fx= (ac/acmatch-pat-id (car hits)) j) (check-leftmost s ps end (cdr hits))))))))
+
+;; Leftmost-longest over texts that its prefilter scans alone, hands to the automaton after a clean start, or gives up on
+;; because near misses keep passing the filter, plus one just below the size at which the prefilter starts.
+(def- ac-leftmost-prefilter () -> bool
+  (let* ((pl (list "abcdefgh" "bcdefghijk" "abcdef" "cdefghijklmnop" "abcdef" "ponmlk" "efghijkl" "abcdefg"))
+         (ps (apply vec pl)) (m (ok (ac/ac-compile pl))) (rnd (mk-lcg16 0 12000 99 (strbuf-new 12000)))
+         (mix (cat (sub rnd 0 5000) "abcdefghijklmnop" (sub rnd 5000 9001) "abcdefgzponmlk" (sub rnd 9001 12000) "abcdefgh"))
+         (dense (cat rnd (th/rep "abcdefghijkxcdefghijklmnopponmlk" 400) "bcdefghijk"))
+         (near (cat "abcdef" (th/rep "xbcdefghiyefghijk" 900) "abcdefghijklmnop"))
+         (tiny (sub mix 0 8191)))
+    (and (check (check-leftmost mix ps 0 (ok (ac/ac-find-leftmost-longest m mix))) "AC leftmost sparse")
+         (check (check-leftmost dense ps 0 (ok (ac/ac-find-leftmost-longest m dense))) "AC leftmost handoff")
+         (check (check-leftmost near ps 0 (ok (ac/ac-find-leftmost-longest m near))) "AC leftmost near misses")
+         (check (check-leftmost tiny ps 0 (ok (ac/ac-find-leftmost-longest m tiny))) "AC leftmost below prefilter size"))))
+
+;; The 66th copy starts at the first unverified byte when the prefilter's work budget expires.
+(def- ac-handoff-boundary () -> bool
+  (let* ((p "abcdefghijklmnop")
+         (ps (list p "qrstuvwxyzabcdef" "0123456789ABCDEF" "!@#$%^&*()_+=:;?"))
+         (s (th/rep p 600))
+         (m (ok (ac/ac-compile ps))))
+    (check (check-leftmost s (apply vec ps) 0 (ok (ac/ac-find-leftmost-longest m s))) "AC first start after handoff")))
+
+;; The failure link from xad must find ad, the rightmost of three children of a.
+(def- ac-right-child () -> bool
+  (let* ((m (ok (ac/ac-compile (list "ab" "ac" "ad" "xad"))))
+         (hits (ok (ac/ac-find-all m "xad"))))
+    (check (and (fx= (len hits) 2)
+                (fx= (ac/acmatch-pat-id (car hits)) 3) (fx= (ac/acmatch-start (car hits)) 0) (fx= (ac/acmatch-end (car hits)) 3)
+                (fx= (ac/acmatch-pat-id (car (cdr hits))) 2) (fx= (ac/acmatch-start (car (cdr hits))) 1)
+                (fx= (ac/acmatch-end (car (cdr hits))) 3)) "AC rightmost child in failure link")))
+
+;; Two extra leading query bytes put every matching byte at the band's fifth position.
+(def- fst-fifth-position () -> bool
+  (let* ((k "abcdefghijklmnopqrstuvwxyz")
+         (d (ok (fst/fst-build (vec (cons k 7)))))
+         (hits (ok (fst/fst-fuzzy-search d "XYabcdefghijklmnopqrstuvwxyz" 2))))
+    (check (equal (distances hits nil) (list 2)) "FST fifth band position")))
+
 ;; The marker is emitted only after the entire suite terminates without a raise.
 (def main () -> str
   (if (and (caps) (sparse) (empties) (invalid-wire) (oversized) (radix-bounds) (fst-reach-edges) (ac-wasm-stack)
-           (ac-quadratic-handoff) (ac-count-flat)
+           (ac-quadratic-handoff) (ac-count-flat) (ac-leftmost-prefilter) (ac-handoff-boundary) (ac-right-child)
+           (fst-reach-lengths) (fst-fifth-position)
+           (fst-zero-bytes "abcdefghij") (fst-zero-bytes "abcdefghijklmnopqrstuvwxyz0123456789")
            (sa-fm-regress) (sa-plcp2-regress) (fm-wasm-stack) (fm-slice-wrap) (fm-low-entropy-route)
            (trie-hardening) (sa-fm-hardening) (ac-hardening)
            (cross-cutoff "abcdefghijklmnopqrstuvwxyz")

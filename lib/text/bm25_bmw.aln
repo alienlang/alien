@@ -7,7 +7,7 @@
   (export bm25-score-doc bm25-search bm25-search-bmw bm25-search-exhaustive
           bm25-search-filter bm25-search-terms-bmw bm25-search-terms-exhaustive
           bm25-search-batch bm25-search-batch-par
-          extract-query-terms posting-seek-ge
+          extract-query-terms posting-seek-ge gallop-blk-ge group-terms accum-union
           topk-worse? topk-push-and-next topk-drain topk-rank-scored)
   (import result :as res)
   (import text.search_limits :as lim)
@@ -84,7 +84,7 @@
           (bsearch-ge v lo mid target)))))
 
   ;; Galloping exponential probe in bdoc[lo..bend) to bracket target in O(log(jump)).
-  (def- gallop-blk-ge ((bdoc i32-vec) (lo i64) (step i64) (bend i64) (target i64)) -> i64
+  (def gallop-blk-ge ((bdoc i32-vec) (lo i64) (step i64) (bend i64) (target i64)) -> i64
     (let ((hi (fx+ lo step)))
       (cond
         ((fx>= hi bend) (bsearch-ge bdoc lo bend target))
@@ -188,6 +188,10 @@
            (qscan-toks idx (cdr toks) max-qt (fx+ qcnt 1) (insert-qterm tid acc))
            (qscan-toks idx (cdr toks) max-qt (fx+ qcnt 1) acc))))))
 
+  ;; Sorted unique (tid . qtf) terms of already-normalized tokens, skipping unknown ones.
+  (def group-terms ((idx core/Bm25Index) (toks (list str)) (max-qt i64)) -> (res/Result (list (pair i64 i64)) str)
+    (qscan-toks idx toks max-qt 0 nil))
+
   ;; Extracts sorted unique (tid . qtf) query terms for query against idx, enforcing query limits.
   (def extract-query-terms ((idx core/Bm25Index) (query str)) -> (res/Result (list (pair i64 i64)) str)
     (let* ((cfg (core/bm25index-cfg idx))
@@ -236,38 +240,35 @@
       (let ((par (fxshr (fx- pos 1) 1)))
         (heap-up-f64 (f64-vec-set v pos (f64-vec-ref v par)) k par dst))))
 
-  ;; Traces sift-down path for (d, hscs[k]) from pos in a full k-element heap; returns (dep<<30)|right-mask (6 params, zero npos pack).
-  (def- heap-down-path ((hids &i32-vec) (hscs &f64-vec) (pos i64) (pdep i64) (k i64) (d i64)) -> i64
+  ;; Finds the slot where (d, hscs[k]) stops sinking from pos in a full k-element heap; returns (dep<<30)|slot. Slots
+  ;; count from 1 there, so that slot >> s is the ancestor s levels up and the slot alone tells the whole path.
+  (def- heap-down-path ((hids &i32-vec) (hscs &f64-vec) (pos i64) (dep i64) (k i64) (d i64)) -> i64
     (let ((left (fx+ (fxshl pos 1) 1)))
       (if (fx>= left k)
-        pdep
+        (fxor (fxshl dep 30) (fx+ pos 1))
         (let* ((right (fx+ left 1))
                (lid (i32-vec-ref hids left))
                (lsc (f64-vec-ref hscs left))
                (use-r (and (fx< right k) (worse? (f64-vec-ref hscs right) (i32-vec-ref hids right) lsc lid)))
-               (ch (if use-r right left))
                (cid (if use-r (i32-vec-ref hids right) lid))
                (csc (if use-r (f64-vec-ref hscs right) lsc)))
           (if (worse? csc cid (f64-vec-ref hscs k) d)
-            (let* ((dep (fxshr pdep 30))
-                   (path (fxand pdep 1073741823))
-                   (npath (if use-r (fxor path (fxshl 1 dep)) path)))
-              (heap-down-path hids hscs ch (fxor (fxshl (fx+ dep 1) 30) npath) k d))
-            pdep)))))
+            (heap-down-path hids hscs (if use-r right left) (fx+ dep 1) k d)
+            (fxor (fxshl dep 30) (fx+ pos 1)))))))
 
-  ;; Replays sift-down path of length dep on !i32-vec v from pos and writes val at final slot (5 params).
-  (def- heap-down-i32 ((v !i32-vec) (pos i64) (path i64) (dep i64) (val i64)) -> !i32-vec
+  ;; Moves the i32 elements on the path of length dep from pos to slot up one level and writes val at its end (5 params).
+  (def- heap-down-i32 ((v !i32-vec) (pos i64) (slot i64) (dep i64) (val i64)) -> !i32-vec
     (if (fx<= dep 0)
       (i32-vec-set v pos val)
-      (let ((ch (fx+ (fx+ (fxshl pos 1) 1) (fxand path 1))))
-        (heap-down-i32 (i32-vec-set v pos (i32-vec-ref v ch)) ch (fxshr path 1) (fx- dep 1) val))))
+      (let* ((s (fx- dep 1)) (ch (fx- (fxshr slot s) 1)))
+        (heap-down-i32 (i32-vec-set v pos (i32-vec-ref v ch)) ch slot s val))))
 
-  ;; Replays sift-down path of length dep on !f64-vec v from pos and writes v[n] at final slot (5 fixnum/! params).
-  (def- heap-down-f64 ((v !f64-vec) (n i64) (pos i64) (path i64) (dep i64)) -> !f64-vec
+  ;; Moves the f64 elements on that path up one level and writes v[n] at its end (5 fixnum/! params).
+  (def- heap-down-f64 ((v !f64-vec) (n i64) (pos i64) (slot i64) (dep i64)) -> !f64-vec
     (if (fx<= dep 0)
       (f64-vec-set v pos (f64-vec-ref v n))
-      (let ((ch (fx+ (fx+ (fxshl pos 1) 1) (fxand path 1))))
-        (heap-down-f64 (f64-vec-set v pos (f64-vec-ref v ch)) n ch (fxshr path 1) (fx- dep 1)))))
+      (let* ((s (fx- dep 1)) (ch (fx- (fxshr slot s) 1)))
+        (heap-down-f64 (f64-vec-set v pos (f64-vec-ref v ch)) n ch slot s))))
 
   ;; Plans min-heap insertion for pending (d, hscs[k]): returns dst >= 0 for sift-up, or (-1 - dp) < 0 for sift-down.
   (def- heap-plan ((hids &i32-vec) (hscs &f64-vec) (k i64) (hlen i64) (d i64)) -> i64
@@ -358,11 +359,10 @@
     (if (null qts)
       acc
       (let* ((tid (car (car qts)))
-             (qtf (cdr (car qts)))
              (tf (term-tf-in-doc idx tid d)))
         (if (fx<= tf 0)
           (score-doc-loop idx d dnorm (cdr qts) acc)
-          (let* ((ik1 (f64* (f64 qtf) (f64-vec-ref (core/bm25index-term-idf-k1 idx) tid)))
+          (let* ((ik1 (core/term-weight (core/bm25index-term-idf-k1 idx) tid (cdr (car qts))))
                  (ftf (f64 tf))
                  (sc (f64/ (f64* ik1 ftf) (f64+ ftf dnorm))))
             (score-doc-loop idx d dnorm (cdr qts) (f64+ acc sc)))))))
@@ -505,10 +505,8 @@
   (def- init-ik1s ((idx core/Bm25Index) (qts (list (pair i64 i64))) (i i64) (out !f64-vec)) -> f64-vec
     (if (null qts)
       out
-      (let* ((tid (car (car qts)))
-             (qf (f64 (cdr (car qts))))
-             (ik1 (f64* qf (f64-vec-ref (core/bm25index-term-idf-k1 idx) tid))))
-        (init-ik1s idx (cdr qts) (fx+ i 1) (f64-vec-set out i ik1)))))
+      (init-ik1s idx (cdr qts) (fx+ i 1)
+                 (f64-vec-set out i (core/term-weight (core/bm25index-term-idf-k1 idx) (car (car qts)) (cdr (car qts)))))))
 
   ;; Bubbles one newly-advanced cursor at index r rightward until cs[0..q-1] is sorted ascending!
   (def- bubble-right ((cs !i64-vec) (r i64) (q1 i64) (val i64)) -> !i64-vec
@@ -1130,6 +1128,69 @@
                     (bmw2-loop pdocs ptfs bdoc bq dnorms k pp0 bb0 tmq0 ik10 nc0 pp1 bb1 tmq1 ik11 nc1 hids hscs hthr)
                     (bmw2-push! pdocs ptfs bdoc bq dnorms k pp0 bb0 tmq0 ik10 nc0 pp1 bb1 tmq1 ik11 nc1 hids hscs hlen doc0 sc)))))))))))
 
+  ;; ---------------------------------------------------------------------------
+  ;; Term-at-a-time accumulator for many-term queries
+  ;; ---------------------------------------------------------------------------
+
+  ;; Adds the scores of postings [p..p1), weighted by ik1, and then of every term in qts to the per-document sums acc.
+  ;; Terms go in order, so each sum is bit-identical to scoring document by document. Every score is positive, so 0.0
+  ;; marks a document without any of the terms.
+  (def- accum-terms ((acc !f64-vec) (pdocs i32-vec) (ptfs i32-vec) (dnorms f64-vec) (p i64) (p1 i64) (ik1 f64)
+                     (idx core/Bm25Index) (qts (list (pair i64 i64)))) -> f64-vec
+    (cond
+      ((fx< p p1)
+       (let* ((d (i32-vec-ref pdocs p)) (ftf (f64 (i32-vec-ref ptfs p))))
+         (accum-terms (f64-vec-set acc d (f64+ (f64-vec-ref acc d) (f64/ (f64* ik1 ftf) (f64+ ftf (f64-vec-ref dnorms d)))))
+                      pdocs ptfs dnorms (fx+ p 1) p1 ik1 idx qts)))
+      ((null qts) acc)
+      (t (let* ((tid (car (car qts))) (po (core/bm25index-term-post-off idx)))
+           (accum-terms acc pdocs ptfs dnorms (i32-vec-ref po tid) (i32-vec-ref po (fx+ tid 1))
+                        (core/term-weight (core/bm25index-term-idf-k1 idx) tid (cdr (car qts))) idx (cdr qts))))))
+
+  ;; Per-document score sums of qts over all documents.
+  (def- score-sums ((idx core/Bm25Index) (qts (list (pair i64 i64)))) -> f64-vec
+    (accum-terms (lim/f64-vec-zeros (core/bm25index-num-docs idx)) (core/bm25index-post-docs idx) (core/bm25index-post-tfs idx)
+                 (core/bm25index-doc-norms idx) 0 0 0.0 idx qts))
+
+  ;; True iff the terms besides the most frequent one have at least num-docs / 24 postings together. One pass over a
+  ;; dense accumulator then costs less than keeping that many cursors ordered; below that, skipping blocks wins.
+  (def- accum-worth? ((idx core/Bm25Index) (qts (list (pair i64 i64))) (sum i64) (mx i64)) -> bool
+    (if (null qts) (fx>= (fx* (fx- sum mx) 24) (core/bm25index-num-docs idx))
+      (let ((df (core/bm25-term-df idx (car (car qts)))))
+        (accum-worth? idx (cdr qts) (fx+ sum df) (lim/max-i64 mx df)))))
+
+  ;; Lists the documents below i that have a sum, walking backward so the result needs no reverse.
+  (def- accum-to-list ((sums f64-vec) (i i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (if (fx<= i 0) acc
+      (let* ((d (fx- i 1)) (sc (f64-vec-ref sums d)))
+        (accum-to-list sums d (if (f64> sc 0.0) (cons (cons d sc) acc) acc)))))
+
+  ;; Ascending (doc-id . score) union of qts, or nil if an accumulator would not pay off (or there is no match). Merging
+  ;; up to three lists is as fast as a pass over all documents.
+  (def accum-union ((idx core/Bm25Index) (qts (list (pair i64 i64)))) -> (list (pair i64 f64))
+    (let ((nd (core/bm25index-num-docs idx)))
+      (if (and (fx<= nd 16384) (fx> (len qts) 3) (accum-worth? idx qts 0 0))
+        (accum-to-list (score-sums idx qts) nd nil) nil)))
+
+  ;; First document at or after d whose sum exceeds thr, or the length of acc.
+  (def- next-accum-above ((acc f64-vec) (d i64) (thr f64)) -> i64
+    (if (or (fx>= d (f64-vec-len acc)) (f64> (f64-vec-ref acc d) thr)) d (next-accum-above acc (fx+ d 1) thr)))
+
+  ;; Selects the top k documents of a filled accumulator. Documents come in ascending order, so a tie with the heap
+  ;; root always loses.
+  (def- rank-accum ((acc f64-vec) (d0 i64) (k i64) (filt (? (fn (i64) bool)))
+                    (hids !i32-vec) (hscs !f64-vec) (hlen i64)) -> (list core/Bm25Hit)
+    (let ((d (next-accum-above acc d0 (if (fx= hlen k) (f64-vec-ref hscs 0) 0.0))))
+      (cond
+        ((fx>= d (f64-vec-len acc)) (drain-loop hids hscs hlen nil))
+        ((and (not (null filt)) (not (funcall filt d))) (rank-accum acc (fx+ d 1) k filt hids hscs hlen))
+        (t
+         (let* (((hs0 !f64-vec) (f64-vec-set hscs k (f64-vec-ref acc d)))
+                (plan (heap-plan hids hs0 k hlen d))
+                ((hi1 !i32-vec) (heap-apply-i32 hids hlen plan d))
+                ((hs1 !f64-vec) (heap-apply-f64 hs0 k hlen plan)))
+           (rank-accum acc (fx+ d 1) k filt hi1 hs1 (if (fx< hlen k) (fx+ hlen 1) hlen)))))))
+
   ;; Runs Block-Max WAND over already-canonicalized sorted unique (tid . qtf) query terms.
   (def bm25-search-terms-bmw ((idx core/Bm25Index) (qts (list (pair i64 i64))) (k i64)
                               (filt (? (fn (i64) bool)))) -> (list core/Bm25Hit)
@@ -1141,7 +1202,7 @@
         ((and (fx= q 1) (fx<= keff (hthr-max-hlen)))
          (let* ((tid (car (car qts)))
                 (qtf (cdr (car qts)))
-                (ik1 (f64* (f64 qtf) (f64-vec-ref (core/bm25index-term-idf-k1 idx) tid)))
+                (ik1 (core/term-weight (core/bm25index-term-idf-k1 idx) tid qtf))
                 (p0 (i32-vec-ref (core/bm25index-term-post-off idx) tid))
                 (p1 (i32-vec-ref (core/bm25index-term-post-off idx) (fx+ tid 1)))
                 (b0 (i32-vec-ref (core/bm25index-term-blk-off idx) tid))
@@ -1182,7 +1243,13 @@
         ((or (fx> q 256) (fx>= nd (doc-sentinel))
              (fx> (core/bm25index-num-postings idx) 134217727)
              (fx> (i32-vec-len (core/bm25index-blk-max-doc idx)) 134217727))
-         (bm25-search-terms-exhaustive idx qts k filt))
+         (exhaustive-search idx qts k filt))
+        ;; Bound the extra working set for small indexes. On large indexes, keep pruning unless the heap cannot fill
+        ;; before the last possible hit. Check density only when the query can use the accumulator.
+        ((and (fx> q 3) (or (and (fx<= nd 16384) (or (fx>= q 8) (fx>= keff 10))) (fx= keff nd))
+              (accum-worth? idx qts 0 0))
+         (rank-accum (score-sums idx qts) 0 keff filt
+                     (i32-vec-make (fx+ keff 1) 0) (lim/f64-vec-zeros (fx+ keff 1)) 0))
         (t
          (let* (((cs0 !i64-vec) (sort-cs (init-packed-cs idx qts 0 (i64-vec-make q 0)) q 1))
                 (cm (init-cmeta idx qts 0 (i32-vec-make (fxshl q 3) 0)))
@@ -1257,8 +1324,8 @@
              (exh-eval-doc env doc (fx+ ti 1) cs hids hscs hlen)))))))
 
   ;; Exhaustive document-at-a-time BM25 scorer over canonical sorted unique (tid . qtf) terms.
-  (def bm25-search-terms-exhaustive ((idx core/Bm25Index) (qts (list (pair i64 i64))) (k i64)
-                                     (filt (? (fn (i64) bool)))) -> (list core/Bm25Hit)
+  (def- exhaustive-search ((idx core/Bm25Index) (qts (list (pair i64 i64))) (k i64)
+                           (filt (? (fn (i64) bool)))) -> (list core/Bm25Hit)
     (let* ((nd (core/bm25index-num-docs idx))
            (keff (lim/min-i64 k nd))
            (q (len qts)))
@@ -1270,6 +1337,11 @@
                                  (core/bm25index-blk-max-doc idx) (core/bm25index-blk-max-q idx)
                                  (core/bm25index-doc-norms idx) ik1s (i32-vec-make 0 0) q keff filt)))
           (exh-eval-doc env 0 -1 cs0 (i32-vec-make (fx+ keff 1) 0) (lim/f64-vec-zeros (fx+ keff 1)) 0)))))
+
+  ;; Public form of exhaustive-search. The engine itself is private so that BMW's fallback links just one copy of it.
+  (def bm25-search-terms-exhaustive ((idx core/Bm25Index) (qts (list (pair i64 i64))) (k i64)
+                                     (filt (? (fn (i64) bool)))) -> (list core/Bm25Hit)
+    (exhaustive-search idx qts k filt))
 
   ;; ---------------------------------------------------------------------------
   ;; Public search entry points
@@ -1294,7 +1366,7 @@
   (def bm25-search-exhaustive ((idx core/Bm25Index) (query str) (k i64)) -> (res/Result (list core/Bm25Hit) str)
     (match (extract-query-terms idx query)
       ((res/Err e) (res/Err e))
-      ((res/Ok qts) (res/Ok (bm25-search-terms-exhaustive idx qts k nil)))))
+      ((res/Ok qts) (res/Ok (exhaustive-search idx qts k nil)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Batch BM25 search: sequential (zero pmap-vec) and flat f64-vec parallel -par
