@@ -45,6 +45,9 @@
 ;;   +0: a (u32: sbuf-off for STR/NUM, els for ARR, oid for OBJ, 0 for LIT)
 ;;   +4: (tag << 28) | b (tag 0=NULL, 1=TRUE, 2=FALSE, 3=NUMBER, 4=STRING, 5=ARRAY, 6=OBJECT;
 ;;       b = slen for STR/NUM, cnt for ARR/OBJ, 0 for LIT)
+;; Node ids only ever increase, and `mem-make` zeroes the arena while `mem-grow` copies
+;; exactly the live nodes into a fresh zeroed one. A fresh node slot is therefore already
+;; the all-zero NULL record, so the hot loop doesn't rewrite it.
 ;; Compact 8-byte container frame at `b-frm + fsp*8`:
 ;;   +0: (base << 1) | kind (kind 0=ARRAY with atsp base, 1=OBJECT with tsp base)
 ;;   +4: ksid_raw = (slot << 27) | ksid (object frames only)
@@ -54,7 +57,9 @@
 (def- pack-u64 ((lo i64) (hi i64)) -> int
   (u64-or (u64 lo) (u64-shl (u64 hi) 32)))
 
-;; Allocate a unified flat JSON DOM and parser-stack arena with 8-byte aligned frames.
+;; Allocate a unified flat JSON DOM and parser-stack arena with 8-byte aligned frames. Adjacent
+;; header pairs go in as single 64-bit stores under a dominating length guard, which keeps the
+;; compiler from emitting a checked runtime call for every 32-bit field.
 (def- mem-make ((ncap i64) (scap i64) (ecap i64) (kcap i64) (ocap i64)
                 (fcap i64) (tcap i64) (sbcap i64)) -> !u8-vec
   (let* ((b-nd 128)
@@ -70,26 +75,19 @@
          (tot (fx+ b-oht (fxshl ocap 5))))
     (if (fx> tot 2147483640)
       (error "Json arena exceeds 32-bit offset limit")
-      (let* (((m0 !u8-vec) (u8-vec-make tot 0))
-             ((m1 !u8-vec) (u8-vec-set-u32 m0 32 1))
-             ((m2 !u8-vec) (u8-vec-set-u32 m1 40 ncap))
-             ((m3 !u8-vec) (u8-vec-set-u32 m2 44 scap))
-             ((m4 !u8-vec) (u8-vec-set-u32 m3 48 ecap))
-             ((m5 !u8-vec) (u8-vec-set-u32 m4 52 kcap))
-             ((m6 !u8-vec) (u8-vec-set-u32 m5 56 ocap))
-             ((m7 !u8-vec) (u8-vec-set-u32 m6 60 fcap))
-             ((m8 !u8-vec) (u8-vec-set-u32 m7 64 tcap))
-             ((m9 !u8-vec) (u8-vec-set-u32 m8 68 b-atmp))
-             ((m10 !u8-vec) (u8-vec-set-u32 m9 72 b-sm))
-             ((m11 !u8-vec) (u8-vec-set-u32 m10 76 b-el))
-             ((m12 !u8-vec) (u8-vec-set-u32 m11 80 b-kv))
-             ((m13 !u8-vec) (u8-vec-set-u32 m12 84 b-om))
-             ((m14 !u8-vec) (u8-vec-set-u32 m13 88 b-oht))
-             ((m15 !u8-vec) (u8-vec-set-u32 m14 92 b-frm))
-             ((m16 !u8-vec) (u8-vec-set-u32 m15 96 b-tmp))
-             ((m17 !u8-vec) (u8-vec-set-u32 m16 100 b-sbuf))
-             ((m18 !u8-vec) (u8-vec-set-u32 m17 104 b-sbuf)))
-        (u8-vec-set-u32 m18 108 (fx+ b-sbuf (fx- sbcap 32)))))))
+      (let (((m0 !u8-vec) (u8-vec-make tot 0)))
+        (if (fx< (u8-vec-len m0) 128)
+          m0
+          (let* (((m1 !u8-vec) (u8-vec-set-u32 m0 32 1))
+                 ((m2 !u8-vec) (u8-vec-set-u64 m1 40 (pack-u64 ncap scap)))
+                 ((m3 !u8-vec) (u8-vec-set-u64 m2 48 (pack-u64 ecap kcap)))
+                 ((m4 !u8-vec) (u8-vec-set-u64 m3 56 (pack-u64 ocap fcap)))
+                 ((m5 !u8-vec) (u8-vec-set-u64 m4 64 (pack-u64 tcap b-atmp)))
+                 ((m6 !u8-vec) (u8-vec-set-u64 m5 72 (pack-u64 b-sm b-el)))
+                 ((m7 !u8-vec) (u8-vec-set-u64 m6 80 (pack-u64 b-kv b-om)))
+                 ((m8 !u8-vec) (u8-vec-set-u64 m7 88 (pack-u64 b-oht b-frm)))
+                 ((m9 !u8-vec) (u8-vec-set-u64 m8 96 (pack-u64 b-tmp b-sbuf))))
+            (u8-vec-set-u64 m9 104 (pack-u64 b-sbuf (fx+ b-sbuf (fx- sbcap 32))))))))))
 
 ;; Compute grown capacity for one arena region: strictly O(N) space and amortized copy work.
 (def- grow-region-cap ((cur i64) (need i64) (live i64) (esz i64) (cap-max i64)) -> i64
@@ -434,28 +432,17 @@
              ((m3 !u8-vec) (u8-vec-set-u32 m2 104 dst1)))
         (emit-node-cold m3 nid 805306368 dst0 (fx- dst1 dst0))))))
 
-;; Copy `prev` object KV pairs from `ksrc` to `kdst` and populate the 32-slot HashIndexTable (`cnt <= 255`).
-(def- copy-obj-oht-fast ((mem !u8-vec) (kdst i64) (ksrc i64) (hbase i64) (i i64) (prev i64)) -> !u8-vec
+;; Copy `prev` object KV pairs from `ksrc` to `kdst` and populate the 32-slot HashIndexTable. An index at
+;; or past 255 doesn't fit a hash byte, so it clears its slot and lookup falls back to a scan.
+(def- copy-obj-oht ((mem !u8-vec) (kdst i64) (ksrc i64) (hbase i64) (i i64) (prev i64)) -> !u8-vec
   (if (fx>= i prev)
     mem
     (let* ((o8 (fxshl i 3))
-           (vnd (u8-vec-u32-at mem (fx+ ksrc (fx+ o8 4))))
+           (w (u8-vec-u64-at mem (fx+ ksrc o8)))
            (raw (u8-vec-u32-at mem (fx+ ksrc o8)))
            (slot (fxshr raw 27))
-           ((m1 !u8-vec) (u8-vec-set-u64 mem (fx+ kdst o8) (pack-u64 raw vnd))))
-      (copy-obj-oht-fast (u8-vec-set m1 (fx+ hbase slot) (fxand (fx+ i 1) 255)) kdst ksrc hbase (fx+ i 1) prev))))
-
-;; Copy `prev` object KV pairs and populate 32-slot HashIndexTable for `> 255` keys (index >= 255 clears slot to 0).
-(def- copy-obj-oht-slow ((mem !u8-vec) (kdst i64) (ksrc i64) (hbase i64) (i i64) (prev i64)) -> !u8-vec
-  (if (fx>= i prev)
-    mem
-    (let* ((o8 (fxshl i 3))
-           (raw (u8-vec-u32-at mem (fx+ ksrc o8)))
-           (vnd (u8-vec-u32-at mem (fx+ ksrc (fx+ o8 4))))
-           (slot (fxshr raw 27))
-           (entry (if (fx< i 255) (fx+ i 1) 0))
-           ((m1 !u8-vec) (u8-vec-set-u64 mem (fx+ kdst o8) (pack-u64 raw vnd))))
-      (copy-obj-oht-slow (u8-vec-set m1 (fx+ hbase slot) entry) kdst ksrc hbase (fx+ i 1) prev))))
+           ((m1 !u8-vec) (u8-vec-set-u64 mem (fx+ kdst o8) w)))
+      (copy-obj-oht (u8-vec-set m1 (fx+ hbase slot) (if (fx< i 255) (fx+ i 1) 0)) kdst ksrc hbase (fx+ i 1) prev))))
 
 ;; Finalize a non-empty JsonObject at `}` (`pos`), copying `prev` KV pairs and building its 32-slot HashIndexTable.
 (def- close-object-cold ((mem !u8-vec) (pos i64)) -> !u8-vec
@@ -481,15 +468,13 @@
               (let* ((kdst (fx+ (u8-vec-u32-at mem 80) (fxshl kvs 3)))
                      (ksrc (fx+ (u8-vec-u32-at mem 96) (fxshl base 3)))
                      (hbase (fx+ (u8-vec-u32-at mem 88) (fxshl oid 5)))
-                     ((m1 !u8-vec) (if (fx<= cnt 255)
-                                     (copy-obj-oht-fast mem kdst ksrc hbase 0 prev)
-                                     (copy-obj-oht-slow mem kdst ksrc hbase 0 prev)))
+                     ((m1 !u8-vec) (copy-obj-oht mem kdst ksrc hbase 0 prev))
                      ((m2 !u8-vec) (u8-vec-set-u64 m1 (fx+ kdst (fxshl prev 3)) (pack-u64 ksid-raw (fx- nid 1))))
                      ((m3 !u8-vec) (u8-vec-set m2 (fx+ hbase (fxshr ksid-raw 27)) (if (fx< prev 255) cnt 0)))
                      (omo (fx+ (u8-vec-u32-at m3 84) (fxshl oid 3)))
                      ((m4 !u8-vec) (u8-vec-set-u64 m3 omo (pack-u64 kvs cnt)))
-                     ((m5 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 m4 12 (fx+ oid 1)) 16 (fx+ kvs cnt)))
-                     ((m6 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 m5 20 (fx- fsp 1)) 24 base))
+                     ((m5 !u8-vec) (u8-vec-set-u64 m4 12 (pack-u64 (fx+ oid 1) (fx+ kvs cnt))))
+                     ((m6 !u8-vec) (u8-vec-set-u64 m5 20 (pack-u64 (fx- fsp 1) base)))
                      ((m7 !u8-vec) (emit-node-cold m6 nid 1610612736 oid cnt)))
                 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 m7 112 (fx+ pos 1)) 116 2) 120 0)))))))))
 
@@ -691,13 +676,17 @@
 ;; Call-free 6-arg __pwf hot parser loop (unboxed pos, st, nid, dst0 in registers)
 ;; ---------------------------------------------------------------------------
 
-;; Copy `cnt` contiguous u32 array elements from `mem[asrc..]` into `mem[edst..]` (unit-stride IV for unboxing).
+;; Copy `cnt` contiguous u32 array elements from `mem[asrc..]` into `mem[edst..]`, two at a time.
 (def- copy-arr-atmp ((mem !u8-vec) (edst i64) (asrc i64) (i i64) (cnt i64)) -> !u8-vec
-  (if (fx>= i cnt)
-    mem
-    (let* ((o4 (fxshl i 2))
-           (v (u8-vec-u32-at mem (fx+ asrc o4))))
-      (copy-arr-atmp (u8-vec-set-u32 mem (fx+ edst o4) v) edst asrc (fx+ i 1) cnt))))
+  (cond
+    ((fx>= i cnt) mem)
+    ((fx< (fx+ i 1) cnt)
+     (let ((o4 (fxshl i 2)))
+       (copy-arr-atmp (u8-vec-set-u64 mem (fx+ edst o4) (u8-vec-u64-at mem (fx+ asrc o4)))
+                      edst asrc (fx+ i 2) cnt)))
+    (t
+     (let ((o4 (fxshl i 2)))
+       (u8-vec-set-u32 mem (fx+ edst o4) (u8-vec-u32-at mem (fx+ asrc o4)))))))
 
 ;; Compute 8-byte SWAR stop-byte mask in parallel (minimal critical-path latency for ILP).
 (def- swar8-bad ((w int)) -> int
@@ -787,13 +776,13 @@
                   (let* ((kdst (fx+ (u8-vec-u32-at ,mem-e 80) (fxshl kvs 3)))
                          (ksrc (fx+ b-tmp (fxshl base 3)))
                          (hbase (fx+ (u8-vec-u32-at ,mem-e 88) (fxshl oid 5)))
-                         ((m1 !u8-vec) (if (fx> prev 0) (copy-obj-oht-fast ,mem-e kdst ksrc hbase 0 prev) ,mem-e))
+                         ((m1 !u8-vec) (if (fx> prev 0) (copy-obj-oht ,mem-e kdst ksrc hbase 0 prev) ,mem-e))
                          ((m2 !u8-vec) (u8-vec-set-u64 m1 (fx+ kdst (fxshl prev 3)) (pack-u64 ksid-raw (fx- ,nid-e 1))))
                          ((m3 !u8-vec) (u8-vec-set m2 (fx+ hbase (fxshr ksid-raw 27)) (fxand cnt 255)))
                          (omo (fx+ (u8-vec-u32-at m3 84) (fxshl oid 3)))
                          ((m4 !u8-vec) (u8-vec-set-u64 m3 omo (pack-u64 kvs cnt)))
-                         ((m5 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 m4 12 (fx+ oid 1)) 16 (fx+ kvs cnt)))
-                         ((m6 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 m5 20 (fx- fsp 1)) 24 base))
+                         ((m5 !u8-vec) (u8-vec-set-u64 m4 12 (pack-u64 (fx+ oid 1) (fx+ kvs cnt))))
+                         ((m6 !u8-vec) (u8-vec-set-u64 m5 20 (pack-u64 (fx- fsp 1) base)))
                          ((m7 !u8-vec) (u8-vec-set-u64 m6 (fx+ 128 (fxshl ,nid-e 3)) (pack-u64 oid (fx+ 1610612736 cnt)))))
                     (parse-fast-loop ,s-e (fx+ ,pos-e 1) 2 (fx+ ,nid-e 1) ,dst0-e m7)))))))))
      ((fx= ,ch-e 44)
@@ -940,9 +929,8 @@
              ((fx= ch 110)
               (if (or (fx>= nid (u8-vec-u32-at mem 40)) (not (fx= (bytes-u32-at s pos) 1819047278)))
                 (mem-yield mem nid dst0 pos 0 101)
-                (let* ((np (fx+ pos 4))
-                       ((m1 !u8-vec) (u8-vec-set-u64 mem (fx+ 128 (fxshl nid 3)) (u64 0))))
-                  (after-val-arr-comma s np (byte s np) nid dst0 m1))))
+                (let ((np (fx+ pos 4)))
+                  (after-val-arr-comma s np (byte s np) nid dst0 mem))))
              ((fx= ch 91)
               (let* ((b-frm (u8-vec-u32-at mem 92))
                      (fsp (u8-vec-u32-at mem 20)))
