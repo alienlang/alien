@@ -1,0 +1,1074 @@
+;;; bench/ml/serve_scale/gate_a_engine.aln -- Engine suites of Gate A that need only token ids.
+;;;
+;;; This program runs smoke's C-ABI half, the Llama smoke, routing, the adversarial sampler and
+;;; negative ABI suite, and the isolated routing, sanitizer and collective-timeout subtests. It
+;;; stays on the raw frozen C ABI rather than the flat as_ffi_* helpers, because certifying the
+;;; struct layouts and descriptor validation of that ABI is much of what these suites are for.
+;;; gate_a_oracle.py keeps the command line, report, tokenizer, PyTorch reference and the BF16
+;;; and AWQ suites. It copies the library under test to a private file and hashes that copy, so
+;;; the absolute path below names exactly the bytes this program opens. Every function is
+;;; resolved on that dlopen handle, including the ones these suites don't call, as the Python
+;;; library loader resolved them all.
+;;;
+;;;   gate_a_engine OP LIBRARY MODELS_DIR MODEL TP_DEVICES IDS [EXTRA...]
+;;;
+;;; IDS is a comma list the driver tokenized before any engine opened. EXTRA is the racecheck
+;;; engine list or the sampler's patched RoPE directory. Subtests print SUBTEST_JSON: and the
+;;; other operations print GATE_JSON:, in both cases only after every check has passed. The
+;;; driver compiles and links it:
+;;;   build/alien -O2 --lib-dir lib --lib-dir bench/ml/serve --file <this file> --out-obj engine.o
+;;;   cc -O2 engine.o -ldl -lpthread -lm -o engine
+(import bench_harness_core :as core)
+(import result :as res)
+(import result_io :as rio)
+(import sjson :as j)
+(import str :as s)
+
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
+(extern-c c-dlopen "dlopen" ((path c-str) (mode i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-dlerror "dlerror" () -> c-ptr)
+
+(type Ids (list i64))
+;; What the driver handed over: the resolved library, model location, devices and token ids.
+(struct Ctx (api (vec int)) (models str) (model str) (devcsv str) (devs any) (ids Ids) (extra (list str)))
+;; A live engine and the info structs its creation filled.
+(struct Eng (x Ctx) (h int) (minfo int) (tpinfo int))
+
+;; Raise unless a check holds.
+(def- check ((ok bool) (what str)) -> bool (if ok t (error what)))
+;; Zeroed memory.
+(def- alloc ((bytes i64)) -> int !ffi
+  (let ((p (c-calloc 1 (if (fx< bytes 1) 1 bytes)))) (check (not (= p 0)) "out of memory") p))
+;; Memory for the engine to fill, all bits set, so a field that it doesn't write is -1 or NaN and not a plausible zero.
+(def- alloc-out ((bytes i64)) -> int !ffi (let ((p (alloc bytes))) (c-memset p 255 bytes) p))
+;; Milliseconds on the monotonic clock.
+(def- now-ms () -> f64 !io (f64/ (f64 (sys-time-ns)) 1000000.0))
+;; f over a list, in order.
+(def- (each-loop a b !e) ((f (fn (a) b !e)) (xs (list a)) (acc (list b))) -> (list b) !e
+  (if (null xs) (reverse acc) (each-loop f (cdr xs) (cons (funcall f (car xs)) acc))))
+(def- (each a b !e) ((f (fn (a) b !e)) (xs (list a))) -> (list b) !e (each-loop f xs nil))
+;; The integers from i to below n.
+(def- range-from ((i i64) (n i64) (acc Ids)) -> Ids
+  (if (fx>= i n) (reverse acc) (range-from (fx+ i 1) n (cons i acc))))
+(def- ints ((n i64)) -> Ids (range-from 0 n nil))
+;; n copies of x.
+(def- repeat ((x any) (n i64) (acc (list any))) -> (list any)
+  (if (fx<= n 0) acc (repeat x (fx- n 1) (cons x acc))))
+;; True when every id equals x.
+(def- all-eq ((xs Ids) (x i64)) -> bool
+  (and (not (null xs)) (or (null (cdr xs)) (and (fx= (car xs) x) (all-eq (cdr xs) x))) (fx= (car xs) x)))
+;; True when the ids don't diverge.
+(def- uniform-p ((xs Ids)) -> bool (and (not (null xs)) (all-eq xs (car xs))))
+;; Ids as Python printed a set or list in the messages these suites keep.
+(def- show-ids ((xs Ids)) -> str
+  (cat "{" (string-join (each (lambda ((x i64)) -> str (str x)) xs) ", ") "}"))
+;; How many distinct ids there are. Rows here number in the dozens.
+(def- distinct ((xs Ids) (seen Ids)) -> i64
+  (if (null xs) (len seen)
+    (distinct (cdr xs) (if (member (car xs) seen) seen (cons (car xs) seen)))))
+;; True when every id lies in allowed.
+(def- subset-p ((xs Ids) (allowed Ids)) -> bool
+  (or (null xs) (and (not (null (member (car xs) allowed))) (subset-p (cdr xs) allowed))))
+;; True when every id lies in [lo, hi).
+(def- in-range-p ((xs Ids) (lo i64) (hi i64)) -> bool
+  (or (null xs) (and (fx>= (car xs) lo) (fx< (car xs) hi) (in-range-p (cdr xs) lo hi))))
+;; True when some id satisfies the bound, by kind.
+(def- some-p ((xs Ids) (x i64) (below bool)) -> bool
+  (and (not (null xs))
+       (or (if below (fx< (car xs) x) (and (fx>= (car xs) x) (fx< (car xs) (fx+ x 64))))
+           (some-p (cdr xs) x below))))
+;; A JSON array of ids.
+(def- ids-vec ((xs Ids)) -> any (apply vec xs))
+;; Integers of a comma list. The empty string has none, which is how no devices arrive.
+(def- parse-ids ((text str)) -> Ids
+  (each (lambda ((x str)) -> i64 (or (s/parse-int-strict x) (error (cat "not an integer: " x))))
+        (filled (s/split-char text 44) nil)))
+;; The trimmed parts that aren't empty, in order.
+(def- filled ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc)
+    (let ((x (s/trim (car xs)))) (filled (cdr xs) (if (equal x "") acc (cons x acc))))))
+;; The first n ids.
+(def- take ((xs Ids) (n i64) (acc Ids)) -> Ids
+  (if (or (null xs) (fx= n 0)) (reverse acc) (take (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; ---- The library ----
+;; Every symbol the Python loader touched, by index. The ones these suites call are create_ex 1,
+;; destroy 2, desc 3, result 4, launch 5, wait 6, copy logits 8, tp info 11, tp parity 12,
+;; self-test 14, used graph 15, sample rows 17, clear 18 and as_ffi_create_tp 20.
+(def- api-names () -> (list str)
+  (list "as_engine_create" "as_engine_create_ex" "as_engine_destroy" "as_engine_get_desc_buf"
+        "as_engine_get_result_buf" "as_engine_launch_step" "as_engine_wait_step" "as_engine_poll_step"
+        "as_engine_copy_logits_fp32" "as_engine_verify_awq_dequant" "as_engine_verify_awq_proj"
+        "as_engine_get_tp_info" "as_engine_verify_tp_parity" "as_engine_verify_awq_gemm"
+        "as_engine_get_tp_selftest_info" "as_engine_last_step_used_graph" "as_engine_graph_captures"
+        "as_engine_test_sample_rows" "as_engine_clear_seq_slot" "as_engine_gpu_mem_used"
+        "as_ffi_create_tp" "as_ffi_get_tp_info" "as_ffi_clear_seq_slot" "as_ffi_destroy"
+        "as_ffi_reset_step" "as_ffi_add_block_delta" "as_ffi_add_token" "as_ffi_add_decode_row"
+        "as_ffi_add_prefill_seq" "as_ffi_add_logits_row" "as_ffi_launch" "as_ffi_wait" "as_ffi_get_sampled"))
+;; True when a line of /proc/self/maps maps the file at path with the given inode.
+(def- mapped-line-p ((line str) (path str) (inode str)) -> bool
+  (and (fx> (len line) (len path)) (equal (sub line (fx- (len line) (len path)) (len line)) path)
+       (fx>= (string-find line (cat " " inode " ") 0) 0)))
+;; True when any line from byte i on maps the file.
+(def- mapped-from ((text str) (i i64) (path str) (inode str)) -> bool
+  (and (fx< i (len text))
+       (let* ((nl (string-find text "\n" i)) (end (if (fx< nl 0) (len text) nl)))
+         (or (mapped-line-p (sub text i end) path inode) (mapped-from text (fx+ end 1) path inode)))))
+;; The loader must have mapped the private copy that was hashed, inode and all, so a preloaded
+;; library with the same name can't stand in for it.
+(def- check-library ((path str)) -> bool !fs
+  (let ((st (fd-fstatat -100 path 0)))
+    (check (vecp st) (cat "cannot stat the engine library " path))
+    (check (mapped-from (read-file "/proc/self/maps") 0 path (str (at st 1)))
+           (cat "the mapped engine library is not the library that was hashed: " path))))
+;; Open the library and resolve all of its functions on that handle.
+(def- load-api ((path str)) -> (vec int) (!ffi !fs)
+  (let ((dl (c-dlopen path 2)))
+    (if (= dl 0)
+      (let ((e (c-dlerror)))
+        (error (cat "cannot open the engine library " path ": "
+                    (if (= e 0) "unknown error" (or (ffi-read-cstr e 1024) "unknown error")))))
+      (progn (check-library path)
+             (apply vec (each (lambda ((name str)) -> int
+                                (let ((fp (c-dlsym dl name)))
+                                  (check (not (= fp 0)) (cat "the engine library has no " name)) fp))
+                              (api-names)))))))
+(def- api-fn ((x Ctx) (i i64)) -> int (at (ctx-api x) i))
+;; The model directory of the named model.
+(def- mdir ((x Ctx)) -> str (cat (ctx-models x) "/" (ctx-model x)))
+
+;; ---- Structs ----
+;; Byte offsets and sizes of alien_serve_cuda.h. The test checks this list with offsetof, and the
+;; mock's call log hashes whole descriptors, so a wrong offset can't hide in either place.
+(def- layout () -> Ids
+  (list 120 179312 1068 64 56 0 4 16 32 40 44 80 88 104 112 0 4 8 12 16 20 24 28 108 16492 32876
+        49260 65644 66668 67692 68716 69740 70764 71788 72812 73836 74860 75888 77936 78960 0 4 0 24
+        56 60 8 24 32 36 40 44 48))
+;; Write i32 fields at consecutive word offsets from off.
+(def- put-i32s ((p int) (off i64) (xs Ids)) -> bool !ffi
+  (or (null xs) (progn (ffi-write-i32 p off (car xs)) (put-i32s p (fx+ off 4) (cdr xs)))))
+;; An AsTpConfig. devs is nil for auto devices and a list otherwise, as in Python.
+(def- tp-config ((tp i64) (tmode i64) (mb i64) (devs any) (timeout i64)) -> int !ffi
+  (let ((c (alloc 64)))
+    (check (fx<= (len devs) 8) (cat "a TP configuration holds at most 8 device ids, not " (str (len devs))))
+    (put-i32s c 0 (list 64 1 tp tmode mb (if (null devs) 0 (len devs))))
+    (if (null devs) t (put-i32s c 24 devs))
+    (ffi-write-i32 c 60 timeout) c))
+;; The devices for a tp size: all of them, or the first few.
+(def- devs-for ((x Ctx) (tp i64)) -> any
+  (if (null (ctx-devs x)) nil (take (ctx-devs x) tp nil)))
+;; Create an engine. The handle may be null, which the negative suites expect.
+(def- create ((x Ctx) (dir str) (util f64) (blocks i64) (graphs i64) (cfg int) (tpinfo-p bool)) -> Eng !ffi
+  (let* ((minfo (alloc-out 120)) (tpinfo (alloc-out 56)))
+    (ffi-write-i32 tpinfo 0 56)
+    (make-eng x (call-c-fn (c-fn (c-str f32 i32 i32 c-ptr c-ptr c-ptr) -> c-ptr) (api-fn x 1)
+                           dir util blocks graphs cfg minfo (if tpinfo-p tpinfo 0))
+              minfo tpinfo)))
+;; An engine that must have been created.
+(def- engine ((x Ctx) (dir str) (util f64) (blocks i64) (graphs i64) (cfg int) (tpinfo-p bool) (what str)) -> Eng !ffi
+  (let ((e (create x dir util blocks graphs cfg tpinfo-p)))
+    (check (not (= (eng-h e) 0)) what)
+    (check (and (fx> (vocab e) 1024) (fx<= (vocab e) 1048576))
+           (cat "the engine reports a vocabulary of " (str (vocab e))))
+    (if tpinfo-p (tp-info-written (eng-tpinfo e)) t)
+    e))
+;; The AsTpInfo fields that the gate reads are flags, counts and small enumerations, so -1 means the engine left one out.
+(def- tp-info-written ((info int)) -> int !ffi
+  (check (in-range-p (each (lambda ((off i64)) -> i64 (ffi-read-i32 info off)) (list 8 24 32 36 40 44)) 0 1024)
+         "the engine left AsTpInfo fields unwritten")
+  info)
+;; Run f over an engine and destroy it afterwards, checks failing or not.
+(def- (with-eng !e) ((e Eng) (f (fn (Eng) any !e))) -> any (!ffi !e)
+  (unwind-protect (funcall f e)
+                  (call-c-fn (c-fn (c-ptr) -> void)  (api-fn (eng-x e) 2) (eng-h e))))
+;; Fields of AsModelInfo and AsTpInfo, by offset.
+(def- mi ((e Eng) (off i64)) -> i64 !ffi (ffi-read-i32 (eng-minfo e) off))
+(def- ti ((e Eng) (off i64)) -> i64 !ffi (ffi-read-i32 (eng-tpinfo e) off))
+(def- vocab ((e Eng)) -> i64 !ffi (ffi-read-i32 (eng-minfo e) 32))
+;; Fresh AsTpInfo from the engine. Its struct_size goes in first, as the caller owes.
+(def- tp-info ((e Eng)) -> int !ffi
+  (let ((info (alloc-out 56)))
+    (ffi-write-i32 info 0 56)
+    (let ((rc (call-c-fn (c-fn (c-ptr c-ptr) -> i32)  (api-fn (eng-x e) 11) (eng-h e) info)))
+      (check (fx= rc 0) (cat "as_engine_get_tp_info failed rc=" (str rc))) (tp-info-written info))))
+;; One field of a fresh AsTpInfo.
+(def- info-field ((e Eng) (off i64)) -> i64 !ffi (ffi-read-i32 (tp-info e) off))
+;; The self-test outcomes, as #(u64 atomic, peer DMA qualified, max fused rows). The outputs
+;; start at -1, so an engine that writes nothing can't look qualified.
+(def- selftest ((e Eng)) -> any !ffi
+  (let ((b (alloc 24)))
+    (put-i32s b 0 (list -1 0 -1 0 -1))
+    (let ((rc (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr) -> i32)  (api-fn (eng-x e) 14) (eng-h e)
+                         b (ffi-ptr-add b 8) (ffi-ptr-add b 16))))
+      (check (fx= rc 0) (cat "as_engine_get_tp_selftest_info failed with rc=" (str rc)))
+      (vec (ffi-read-i32 b 0) (ffi-read-i32 b 8) (ffi-read-i32 b 16)))))
+;; Inter-rank parity. The counts start at -1 for the same reason.
+(def- parity ((e Eng) (hidden i64) (logits i64) (label str)) -> bool !ffi
+  (let ((b (alloc 16)))
+    (put-i32s b 0 (list -1 0 -1))
+    (let ((rc (call-c-fn (c-fn (c-ptr i32 i32 c-ptr c-ptr) -> i32)  (api-fn (eng-x e) 12) (eng-h e)
+                         hidden logits b (ffi-ptr-add b 8))))
+      (check (fx= rc 0) (cat "[" label "] as_engine_verify_tp_parity failed with rc=" (str rc)))
+      (check (fx= (ffi-read-i32 b 0) 0)
+             (cat "[" label "] TP inter-rank bit mismatch: mismatch_bits=" (str (ffi-read-i32 b 0))))
+      (check (fx= (ffi-read-i32 b 8) 0)
+             (cat "[" label "] TP non-finite output detected: nonfinite_count=" (str (ffi-read-i32 b 8)))))))
+;; Logits of one row. The buffer starts full of NaNs and every value must be finite, because a
+;; copy that writes nothing, or only a prefix, would otherwise satisfy an equality check.
+(def- copy-logits ((e Eng) (row i64) (n i64)) -> int !ffi
+  (let ((b (alloc (fx* n 4))))
+    (c-memset b 255 (fx* n 4))
+    (let ((rc (copy-logits-rc e row b n)))
+      (check (fx= rc 0) (cat "as_engine_copy_logits_fp32(row=" (str row) ", V=" (str n) ") failed rc=" (str rc)))
+      (check (finite-f32-p b 0 n) (cat "as_engine_copy_logits_fp32(row=" (str row) ") returned non-finite logits"))
+      b)))
+;; The bare copy, for the suites that expect it to fail.
+(def- copy-logits-rc ((e Eng) (row i64) (b int) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr i32 c-ptr i32) -> i32)  (api-fn (eng-x e) 8) (eng-h e) row b n))
+;; True when n float32 values from i on are finite.
+(def- finite-f32-p ((b int) (i i64) (n i64)) -> bool !ffi
+  (or (fx>= i n) (let ((x (ffi-read-f32 b (fx* i 4))))
+                   (and (f64= (f64- x x) 0.0) (finite-f32-p b (fx+ i 1) n)))))
+;; True when n float32 values from i on are equal as numbers, so 0.0 equals -0.0.
+(def- same-f32-p ((a int) (b int) (i i64) (n i64)) -> bool !ffi
+  (or (fx>= i n) (and (f64= (ffi-read-f32 a (fx* i 4)) (ffi-read-f32 b (fx* i 4))) (same-f32-p a b (fx+ i 1) n))))
+;; Clear a sequence slot, unchecked where the original left it unchecked.
+(def- clear ((e Eng) (seq i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr i32) -> i32)  (api-fn (eng-x e) 18) (eng-h e) seq))
+(def- clear! ((e Eng) (seq i64)) -> bool !ffi (check (fx= (clear e seq) 0) "as_engine_clear_seq_slot failed"))
+;; The pinned descriptor or result buffer of a slot, which must exist.
+(def- desc-buf ((e Eng) (slot i64)) -> int !ffi
+  (let ((d (call-c-fn (c-fn (c-ptr i32) -> c-ptr)  (api-fn (eng-x e) 3) (eng-h e) slot)))
+    (check (not (= d 0)) "as_engine_get_desc_buf returned NULL") d))
+(def- result-buf ((e Eng) (slot i64)) -> int !ffi
+  (let ((r (call-c-fn (c-fn (c-ptr i32) -> c-ptr)  (api-fn (eng-x e) 4) (eng-h e) slot)))
+    (check (not (= r 0)) "as_engine_get_result_buf returned NULL") r))
+(def- launch ((e Eng) (slot i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr i32) -> i32)  (api-fn (eng-x e) 5) (eng-h e) slot))
+;; Launch a step whose outputs will be read. The slot is idle and its host result buffer is output only, so the count
+;; and tokens of the step before are wiped first and can't pass for the results of this one.
+(def- launch-fresh ((e Eng) (slot i64)) -> i64 !ffi (c-memset (result-buf e slot) 255 1028) (launch e slot))
+(def- wait-step ((e Eng) (slot i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr i32) -> i32)  (api-fn (eng-x e) 6) (eng-h e) slot))
+
+;; ---- Descriptors ----
+;; Resetting touches only the counts, exactly as the Python gate did. Stale fields beyond them
+;; stay in the pinned buffer, which is part of what the engine has to ignore.
+(def- reset-desc ((d int) (slot i64) (pure i64)) -> bool !ffi
+  (put-i32s d 0 (list slot pure 0 0 0 0 0 0)))
+;; The count at off, before one more entry goes in. Entry arrays have fixed sizes.
+(def- bump ((d int) (off i64) (cap i64) (what str)) -> i64 !ffi
+  (let ((i (ffi-read-i32 d off)))
+    (check (and (fx>= i 0) (fx< i cap)) (cat "descriptor " what " overflow"))
+    (ffi-write-i32 d off (fx+ i 1)) i))
+(def- add-delta ((d int) (seq i64) (logical i64) (physical i64)) -> i64 !ffi
+  (let* ((i (bump d 24 8192 "block_deltas")))
+    (put-i32s d (fx+ 78960 (fx* i 12)) (list seq logical physical)) i))
+(def- add-token ((d int) (tok i64) (pos i64) (seq i64) (prev i64)) -> i64 !ffi
+  (let* ((i (bump d 8 4096 "tokens")) (o (fx* i 4)))
+    (ffi-write-i32 d (fx+ 108 o) tok) (ffi-write-i32 d (fx+ 16492 o) pos)
+    (ffi-write-i32 d (fx+ 32876 o) seq) (ffi-write-i32 d (fx+ 49260 o) prev) i))
+;; Raise max_kv_len to kv.
+(def- raise-kv ((d int) (kv i64)) -> bool !ffi
+  (if (fx> kv (ffi-read-i32 d 28)) (progn (ffi-write-i32 d 28 kv) t) t))
+(def- add-decode ((d int) (seq i64) (kv i64)) -> i64 !ffi
+  (let* ((i (bump d 12 256 "decode rows")) (o (fx* i 4)))
+    (ffi-write-i32 d (fx+ 65644 o) seq) (ffi-write-i32 d (fx+ 66668 o) kv) (raise-kv d kv) i))
+(def- add-prefill ((d int) (seq i64) (off i64) (n i64) (kv i64)) -> i64 !ffi
+  (let* ((i (bump d 16 256 "prefill sequences")) (o (fx* i 4)))
+    (ffi-write-i32 d (fx+ 67692 o) seq) (ffi-write-i32 d (fx+ 68716 o) off)
+    (ffi-write-i32 d (fx+ 69740 o) n) (ffi-write-i32 d (fx+ 70764 o) kv) (raise-kv d kv) i))
+;; Sampling parameters are #(temp top-p top-k seed), which every batch shares but for the seed.
+(def- greedy () -> any (vec 0.0 1.0 0 42))
+(def- add-logits ((d int) (tok-idx i64) (p any) (seed i64) (pos i64)) -> i64 !ffi
+  (let* ((i (bump d 20 256 "logits rows")) (o (fx* i 4)))
+    (ffi-write-i32 d (fx+ 71788 o) tok-idx)
+    (ffi-write-f32 d (fx+ 72812 o) (at p 0)) (ffi-write-f32 d (fx+ 73836 o) (at p 1))
+    (ffi-write-i32 d (fx+ 74860 o) (at p 2)) (ffi-write-u64 d (fx+ 75888 (fx* i 8)) seed)
+    (ffi-write-i32 d (fx+ 77936 o) pos) i))
+
+;; ---- Block maps and batches ----
+;; A block map is foreign memory: 256 counts, then 256 physical blocks per sequence. The
+;; suites build batches imperatively, and this keeps them reading like the Python did.
+(def- bmap-new () -> int !ffi (alloc (fx+ 1024 (fx* 256 1024))))
+(def- bmap-count ((m int) (seq i64)) -> i64 !ffi (ffi-read-i32 m (fx* seq 4)))
+(def- bmap-at ((m int) (seq i64) (lb i64)) -> i64 !ffi
+  (ffi-read-i32 m (fx+ 1024 (fx+ (fx* seq 1024) (fx* lb 4)))))
+(def- bmap-push ((m int) (seq i64) (pb i64)) -> bool !ffi
+  (let ((n (bmap-count m seq)))
+    (check (fx< n 256) "a sequence needs more blocks than the gate map holds")
+    (ffi-write-i32 m (fx+ 1024 (fx+ (fx* seq 1024) (fx* n 4))) pb)
+    (ffi-write-i32 m (fx* seq 4) (fx+ n 1)) t))
+;; The next physical block, from a cell the caller keeps.
+(def- next-pb ((cell int)) -> i64 !ffi
+  (let ((v (ffi-read-i32 cell 0))) (ffi-write-i32 cell 0 (fx+ v 1)) v))
+(def- pb-cell ((base i64)) -> int !ffi (let ((c (alloc 8))) (ffi-write-i32 c 0 base) c))
+;; Map blocks until a sequence has need of them, adding deltas as it goes.
+(def- ensure-blocks ((d int) (m int) (seq i64) (need i64) (pb int)) -> bool !ffi
+  (if (fx>= (bmap-count m seq) need) t
+    (let ((p (next-pb pb)))
+      (add-delta d seq (bmap-count m seq) p) (bmap-push m seq p) (ensure-blocks d m seq need pb))))
+;; Tokens of a prompt at their positions.
+(def- add-tokens ((d int) (ids Ids) (i i64) (seq i64)) -> bool !ffi
+  (or (null ids) (progn (add-token d (car ids) i seq -1) (add-tokens d (cdr ids) (fx+ i 1) seq))))
+;; One prompt per row, from row r and token offset off on.
+(def- prefill-rows ((d int) (rows (list any)) (slots Ids) (m int) (pb int) (emit bool) (p any)
+                    (r i64) (off i64)) -> bool !ffi
+  (or (null rows)
+      (let* ((ids (car rows)) (seq (car slots)) (n (len ids)))
+        (ensure-blocks d m seq (fx/ (fx+ n 15) 16) pb)
+        (add-tokens d ids 0 seq)
+        (add-prefill d seq off n n)
+        (if emit (add-logits d (fx- (fx+ off n) 1) p (fx+ (at p 3) r) (fx- n 1)) 0)
+        (prefill-rows d (cdr rows) (cdr slots) m pb emit p (fx+ r 1) (fx+ off n)))))
+;; Run a step and collect its outputs. The count must match the logits rows exactly and every
+;; token must be in the vocabulary, so a short result can't slip past an equality check.
+(def- run-step ((e Eng) (d int) (slot i64) (what str)) -> Ids !ffi
+  (let ((want (ffi-read-i32 d 20)))
+    (launch! e slot what) (wait! e slot what) (outputs e slot want what)))
+(def- launch! ((e Eng) (slot i64) (what str)) -> bool !ffi
+  (let ((rc (launch-fresh e slot))) (check (fx= rc 0) (cat what " launch failed rc=" (str rc)))))
+(def- wait! ((e Eng) (slot i64) (what str)) -> bool !ffi
+  (let ((rc (wait-step e slot))) (check (fx= rc 0) (cat what " wait failed wrc=" (str rc)))))
+;; Sampled tokens of a finished step, which owed want of them.
+(def- outputs ((e Eng) (slot i64) (want i64) (what str)) -> Ids !ffi
+  (let* ((r (result-buf e slot)) (n (ffi-read-i32 r 0)))
+    (check (fx= n want) (cat what ": " (str n) " outputs for " (str want) " logits rows"))
+    (let ((xs (each (lambda ((i i64)) -> i64 (ffi-read-i32 r (fx+ 4 (fx* i 4)))) (ints n))))
+      (check (in-range-p xs 0 (vocab e)) (cat what ": sampled token outside the vocabulary: " (show-ids xs)))
+      xs)))
+;; Prefill rows into slots, returning #(outputs block-map next-block-cell).
+(def- prefill-batch ((e Eng) (rows (list any)) (slots Ids) (base i64) (slot i64) (emit bool) (p any)) -> any !ffi
+  (let* ((d (desc-buf e slot)) (m (bmap-new)) (pb (pb-cell base)))
+    (reset-desc d slot 0)
+    (prefill-rows d rows slots m pb emit p 0 0)
+    (vec (run-step e d slot "prefill") m pb)))
+;; One decode row per sequence.
+(def- decode-rows ((d int) (toks Ids) (poss Ids) (slots Ids) (m int) (pb int) (p any) (prevs any) (r i64)) -> bool !ffi
+  (or (null toks)
+      (let ((pos (car poss)) (seq (car slots)))
+        (ensure-blocks d m seq (fx+ (fx/ pos 16) 1) pb)
+        (add-token d (car toks) pos seq (if (null prevs) -1 (car prevs)))
+        (add-decode d seq (fx+ pos 1))
+        (add-logits d r p (fx+ (at p 3) r) pos)
+        (decode-rows d (cdr toks) (cdr poss) (cdr slots) m pb p (if (null prevs) nil (cdr prevs)) (fx+ r 1)))))
+;; Decode one token for each sequence.
+(def- decode-batch ((e Eng) (toks Ids) (poss Ids) (slots Ids) (m int) (pb int) (slot i64) (p any)
+                    (prevs any) (pure i64)) -> Ids !ffi
+  (let ((d (desc-buf e slot)))
+    (reset-desc d slot pure)
+    (decode-rows d toks poss slots m pb p prevs 0)
+    (run-step e d slot "decode")))
+;; B copies of a prompt, greedily, into the given slots.
+(def- prefill-b ((e Eng) (ids Ids) (slots Ids) (base i64)) -> any !ffi
+  (prefill-batch e (repeat ids (len slots) nil) slots base 0 t (greedy)))
+;; A greedy decode of one token per slot at one position.
+(def- decode-b ((e Eng) (tok i64) (pos i64) (slots Ids) (m int) (pb int) (slot i64)) -> Ids !ffi
+  (decode-batch e (repeat tok (len slots) nil) (repeat pos (len slots) nil) slots m pb slot (greedy) nil 1))
+
+;; ---- Smoke and Llama ----
+;; Greedy tokens after a prefill, for steps decode steps. parity-label names each check, or is
+;; "" for none. Returns the tokens in order, the prefill one first.
+(def- greedy-steps ((e Eng) (ids Ids) (steps i64) (label str)) -> any !ffi
+  (let* ((p (prefill-batch e (list ids) (list 0) 0 0 t (greedy))) (m (at p 1)) (pb (at p 2)))
+    (if (equal label "") t (parity e (len ids) 1 (cat label "_prefill")))
+    (greedy-from e m pb steps 0 (len ids) label (list (car (at p 0))) nil)))
+;; The same, from decode step i on, with the tokens and schedules so far in reverse.
+(def- greedy-from ((e Eng) (m int) (pb int) (steps i64) (i i64) (pos i64) (label str) (acc Ids)
+                   (scheds Ids)) -> any !ffi
+  (if (fx= i steps) (vec (reverse acc) (reverse scheds))
+    (let* ((slot (fxand (fx+ i 1) 1))
+           (out (decode-batch e (list (car acc)) (list pos) (list 0) m pb slot (greedy) nil 1)))
+      (if (equal label "") t (parity e 1 1 (cat label "_decode_" (str i))))
+      (greedy-from e m pb steps (fx+ i 1) (fx+ pos 1) label (cons (car out) acc) scheds))))
+;; Smoke's C-ABI half: the frozen ABI, self-test and a short TP=2 generation. The driver
+;; decodes the tokens, because only the tokenizer can say whether they spell Tokyo.
+(def- op-smoke ((x Ctx)) -> any !ffi
+  (with-eng (engine x (mdir x) 0.85 512 1 (tp-config 2 0 -1 (ctx-devs x) 0) t
+                    "smoke: as_engine_create_ex TP=2 Qwen3-8B failed")
+    (lambda ((e Eng)) -> any
+      (check (fx= (ti e 8) 2) "smoke: tp_size is not 2")
+      (check (fx= (ti e 36) 0) "smoke: the engine starts poisoned")
+      (let ((st (selftest e)))
+        (check (fx= (at st 0) 1) (cat "smoke selftest info: u64=" (str (at st 0))))
+        (check (and (fx>= (at st 2) 1) (fx<= (at st 2) 64))
+               (cat "smoke selftest info: max_fused_rows=" (str (at st 2))))
+        (check (fx= (at st 1) (if (fx= (ti e 32) 0) 0 1))
+               (cat "smoke selftest info: peer_dma_qualified=" (str (at st 1)))))
+      (check (fx= (mi e 0) 1) "smoke: arch is not Qwen3")
+      (check (fx= (mi e 4) 0) "smoke: quant_mode is not BF16")
+      (check (fx>= (mi e 40) 64) "smoke: too few KV blocks")
+      (check (fx= (mi e 44) (fx* (mi e 40) 16)) "smoke: KV capacity is not blocks times 16")
+      (map "tokens" (ids-vec (at (greedy-steps e (ctx-ids x) 4 "smoke") 0))))))
+;; The stretch Llama smoke. Its decodes also read logits back and record schedules, which is
+;; why it doesn't share greedy-steps.
+(def- op-llama ((x Ctx)) -> any (!ffi !io)
+  (let* ((t0 (now-ms))
+         (e (engine x (mdir x) 0.90 0 1 (tp-config 2 0 1 (ctx-devs x) 0) t
+                    "llama70b_smoke: as_engine_create_ex TP=2 failed"))
+         (create-s (f64/ (f64- (now-ms) t0) 1000.0)))
+    (with-eng e
+      (lambda ((e Eng)) -> any
+        (check (fx= (mi e 0) 0) "llama70b_smoke: arch is not Llama3")
+        (check (fx= (mi e 4) 1) "llama70b_smoke: quant_mode is not AWQ")
+        (check (fx= (ti e 8) 2) "llama70b_smoke: tp_size is not 2")
+        (check (fx= (mi e 44) (fx* (mi e 40) 16)) "llama70b_smoke: KV capacity is not blocks times 16")
+        (check (fx>= (mi e 44) 8192) "llama70b_smoke: KV capacity below 8192 tokens")
+        (let* ((ids (ctx-ids x)) (p (prefill-batch e (list ids) (list 0) 0 0 t (greedy))))
+          (parity e (len ids) 1 "llama70b_prefill")
+          (let ((done (llama-decodes e (at p 1) (at p 2) 0 (len ids) (list (car (at p 0))) nil)))
+            (map "create_s" (core/round-decimals create-s 1)
+                 "num_kv_blocks" (mi e 40) "kv_capacity_tokens" (mi e 44)
+                 "weight_bytes_total" (size-of e 80 "weight_bytes") "kv_cache_bytes_total" (size-of e 88 "kv_cache_bytes")
+                 "load_ms" (whole-ms e 104 "load_time_ms") "graph_capture_ms" (whole-ms e 112 "graph_capture_ms")
+                 "tokens" (ids-vec (at done 0)) "decode_schedules" (ids-vec (at done 1)))))))))
+;; A time from AsModelInfo in whole milliseconds. It has to be finite, because rounding would turn NaN into 0.
+(def- whole-ms ((e Eng) (off i64) (what str)) -> int !ffi
+  (let ((x (ffi-read-f64 (eng-minfo e) off)))
+    (check (f64= (f64- x x) 0.0) (cat "llama70b_smoke: " what " is not finite")) (int (core/round-decimals x 0))))
+;; A byte count from AsModelInfo, which starts as -1.
+(def- size-of ((e Eng) (off i64) (what str)) -> i64 !ffi
+  (let ((n (ffi-read-i64-fx (eng-minfo e) off))) (check (fx>= n 0) (cat "llama70b_smoke: the engine left out " what)) n))
+;; Eight Llama decodes, each with its logits and schedule.
+(def- llama-decodes ((e Eng) (m int) (pb int) (i i64) (pos i64) (acc Ids) (scheds Ids)) -> any !ffi
+  (if (fx= i 8) (vec (reverse acc) (reverse scheds))
+    (let ((out (decode-batch e (list (car acc)) (list pos) (list 0) m pb (fxand (fx+ i 1) 1)
+                             (greedy) nil 1)))
+      (parity e 1 1 (cat "llama70b_decode_" (str i)))
+      (copy-logits e 0 (vocab e))
+      (llama-decodes e m pb (fx+ i 1) (fx+ pos 1) (cons (car out) acc)
+                     (cons (info-field e 44) scheds)))))
+
+;; ---- Routing ----
+;; B=24 forced into bucket 48, whose B half is empty.
+(def- op-b24 ((x Ctx)) -> any !ffi
+  (with-eng (engine x (mdir x) 0.88 1024 1 (tp-config 2 3 1 (ctx-devs x) 0) t
+                    (cat "subtest_b24_min_bucket48: create_ex failed for " (ctx-model x)))
+    (lambda ((e Eng)) -> any
+      (let* ((ids (ctx-ids x)) (slots (ints 24)) (p (prefill-b e ids slots 0)))
+        (parity e (fx* 24 (len ids)) 24 "b24_prefill")
+        (check (uniform-p (at p 0)) "B=24 prefill diverged across rows")
+        (let ((out (decode-b e (car (at p 0)) (len ids) slots (at p 1) (at p 2) 1)))
+          (parity e 24 24 "b24_forced_bucket48")
+          (let ((sched (info-field e 44)))
+            (check (fx= sched 3)
+                   (cat "Expected AS_TP_SCHED_DMA_MB2 for B=24 forced into bucket 48, got " (str sched)))
+            (check (uniform-p out) (cat "B=24 forced bucket 48 diverged across rows: " (show-ids out)))
+            (map "ok" (j/SJTrue) "tok" (car out) "sched" sched)))))))
+;; One cell of the routing matrix: #(label transport mb small small-sched large large-sched).
+(def- matrix () -> (list any)
+  (list (vec "AUTO_mb1" 0 1 1 1 48 3) (vec "P2P_mb1" 1 1 1 1 48 3) (vec "HOST_mb0" 2 0 1 1 64 4)
+        (vec "DMA_mb1" 3 1 4 2 48 3) (vec "DMA_mb0" 3 0 4 2 48 2)))
+;; Prefill B prompts and check parity.
+(def- routing-prefill ((e Eng) (ids Ids) (b i64) (label str) (which str)) -> any !ffi
+  (let ((p (prefill-b e ids (ints b) 0)))
+    (parity e (fx* b (len ids)) b (cat label "_prefill_" which)) p))
+;; Decode B sequences from tok, returning #(tokens block-map next-block schedule transport).
+(def- routing-decode ((e Eng) (ids Ids) (b i64) (p any) (tok i64) (label str) (which str)) -> any !ffi
+  (let ((out (decode-b e tok (len ids) (ints b) (at p 1) (at p 2) 1)))
+    (parity e b b (cat label "_decode_" which))
+    (let ((info (tp-info e)))
+      (vec out (at p 1) (at p 2) (ffi-read-i32 info 44) (ffi-read-i32 info 40)))))
+;; Eager M=33 right after a large batch dirtied the padding rows the graph would replay.
+(def- eager-m33 ((e Eng) (ids Ids) (large any) (ref i64) (label str)) -> bool !ffi
+  (let* ((d (desc-buf e 0)) (m (at large 1)) (pb (at large 2)) (pos (fx+ (len ids) 1)))
+    (reset-desc d 0 0)
+    (each (lambda ((r i64)) -> i64
+            (ensure-blocks d m r (fx+ (fx/ pos 16) 1) pb)
+            (add-token d ref pos r -1) (add-decode d r (fx+ pos 1))
+            (add-logits d r (greedy) 42 pos))
+          (ints 33))
+    (check (fx= (launch-fresh e 0) 0) (cat label "_eager_M33 launch failed"))
+    (check (fx= (wait-step e 0) 0) (cat label "_eager_M33 wait failed"))
+    (parity e 33 33 (cat label "_eager_M33_dirty_pad"))
+    (let ((xs (outputs e 0 33 (cat label "_eager_M33"))))
+      (check (uniform-p xs) (cat label " eager M=33 diverged: " (show-ids xs))))))
+;; Two logits rows for one token, inside the captured decode graph.
+(def- dup-logits ((e Eng) (ids Ids) (slots Ids) (ref-dec i64) (label str)) -> bool !ffi
+  (each (lambda ((seq i64)) -> i64 (clear e seq)) slots)
+  (let* ((p (prefill-batch e (list ids) (list 0) 0 0 t (greedy)))
+         (d (desc-buf e 1)) (pos (len ids)))
+    (reset-desc d 1 1)
+    (ensure-blocks d (at p 1) 0 (fx+ (fx/ pos 16) 1) (at p 2))
+    (add-token d (car (at p 0)) pos 0 -1)
+    (add-decode d 0 (fx+ pos 1))
+    (add-logits d 0 (greedy) 101 pos)
+    (add-logits d 0 (greedy) 102 pos)
+    (check (fx= (launch-fresh e 1) 0) (cat label "_dup_logits launch failed"))
+    (check (fx= (wait-step e 1) 0) (cat label "_dup_logits wait failed"))
+    (check (fx= (call-c-fn (c-fn (c-ptr) -> i32)  (api-fn (eng-x e) 15) (eng-h e)) 1)
+           (cat label "_dup_logits_1to2_graph did NOT execute captured decode graph!"))
+    (parity e 1 2 (cat label "_dup_logits_1to2_graph"))
+    (let ((xs (outputs e 1 2 (cat label "_dup_logits"))))
+      (check (and (fx= (car xs) (cadr xs)) (fx= (car xs) ref-dec))
+             (cat label " duplicate logits rows disagreed: " (show-ids xs))))))
+;; One routing cell. refs holds the reference tokens of the first cell, or is nil there.
+;; Returns #(cell refs).
+(def- routing-cell ((x Ctx) (cell any) (refs any)) -> any !ffi
+  (let ((label (at cell 0)) (ids (ctx-ids x)))
+    (with-eng (engine x (mdir x) 0.85 1024 1 (tp-config 2 (at cell 1) (at cell 2) (ctx-devs x) 0) t
+                      (cat "routing_matrix " label ": create_ex failed"))
+      (lambda ((e Eng)) -> any
+        ;; A chunked prefill asks for no logits, so copying any must fail.
+        (prefill-batch e (list ids) (list 0) 0 0 nil (greedy))
+        (parity e (len ids) 0 (cat label "_chunked_zero_logits"))
+        (check (not (fx= (copy-logits-rc e 0 (alloc (fx* (vocab e) 4)) (vocab e)) 0))
+               (cat label ": copy_logits_fp32 should fail after zero-logit chunked prefill"))
+        (clear e 0)
+        (let* ((sp (routing-prefill e ids (at cell 3) label "small"))
+               (refs (if (null refs) (vec (car (at sp 0)) nil) refs)))
+          (check (all-eq (at sp 0) (at refs 0))
+                 (cat label " small prefill mismatch: " (show-ids (at sp 0)) " vs " (str (at refs 0))))
+          (let ((small (routing-decode e ids (at cell 3) sp (at refs 0) label "small")))
+            (check (fx= (at small 3) (at cell 4))
+                   (cat label " small B=" (str (at cell 3)) ": expected sched=" (str (at cell 4))
+                        ", got " (str (at small 3))))
+            (let ((refs (if (null (at refs 1)) (vec (at refs 0) (car (at small 0))) refs)))
+              (check (all-eq (at small 0) (at refs 1))
+                     (cat label " small decode mismatch: " (show-ids (at small 0)) " vs " (str (at refs 1))))
+              (each (lambda ((seq i64)) -> i64 (clear e seq)) (ints (at cell 3)))
+              (let* ((lp (routing-prefill e ids (at cell 5) label "large"))
+                     (large (routing-decode e ids (at cell 5) lp (at refs 0) label "large")))
+                (check (fx= (at large 3) (at cell 6))
+                       (cat label " large B=" (str (at cell 5)) ": expected sched=" (str (at cell 6))
+                            ", got " (str (at large 3))))
+                (check (all-eq (at large 0) (at refs 1)) (cat label " large decode mismatch"))
+                (if (member label (list "AUTO_mb1" "HOST_mb0" "DMA_mb1"))
+                  (eager-m33 e ids large (at refs 1) label) t)
+                (if (member label (list "AUTO_mb1" "DMA_mb1"))
+                  (dup-logits e ids (ints (at cell 5)) (at refs 1) label) t)
+                (vec (map "label" label "small_sched" (at small 3) "large_sched" (at large 3)
+                          "small_transport" (at small 4) "large_transport" (at large 4))
+                     refs)))))))))
+;; The whole matrix, cell by cell.
+(def- routing-cells ((x Ctx) (cells (list any)) (refs any) (acc (list any))) -> any !ffi
+  (if (null cells) (apply vec (reverse acc))
+    (let ((done (routing-cell x (car cells) refs)))
+      (routing-cells x (cdr cells) (at done 1) (cons (at done 0) acc)))))
+(def- op-routing-matrix ((x Ctx)) -> any !ffi
+  (map "ok" (j/SJTrue) "cells" (routing-cells x (matrix) nil nil)))
+;; Forced no-P2P and forced unqualified PeerDMA must both fail closed, and AUTO must route
+;; around them. mode is "no_p2p" or "no_dma_qual".
+(def- op-no-peer ((x Ctx) (mode str)) -> any !ffi
+  (let ((ids (ctx-ids x)))
+    (each (lambda ((forced any)) -> bool
+            (check (= (eng-h (create x (mdir x) 0.85 256 1
+                                     (tp-config 2 (at forced 0) -1 (ctx-devs x) 0) t)) 0)
+                   (cat "mode=" mode ": forced " (at forced 1) " must fail closed!")))
+          (list (vec 1 "P2P") (vec 3 "DMA")))
+    (with-eng (engine x (mdir x) 0.85 512 1 (tp-config 2 0 -1 (ctx-devs x) 0) t
+                      (cat "mode=" mode ": AUTO fallback failed!"))
+      (lambda ((e Eng)) -> any
+        (let ((st (selftest e)))
+          (check (fx= (at st 0) 1) (cat "mode=" mode ": u64 atomicity self-test not OK"))
+          (check (fx= (at st 1) 0) (cat "mode=" mode ": expected peer_dma_qualified==0, got " (str (at st 1)))))
+        (if (equal mode "no_p2p")
+          (check (fx= (ti e 32) 0) (cat "Expected p2p_all_pairs==0, got " (str (ti e 32))))
+          (progn
+            (check (fx= (ti e 32) 1)
+                   (cat "mode=" mode ": expected p2p_all_pairs==1 (only DMA qual forced off), got " (str (ti e 32))))
+            (check (fx= (ti e 24) 0) (cat "mode=" mode ": mb=2 must be disabled without PeerDMA qualification"))))
+        (let ((p (prefill-batch e (list ids) (list 0) 0 0 t (greedy))))
+          (parity e (len ids) 1 (cat mode "_prefill"))
+          (decode-b e (car (at p 0)) (len ids) (list 0) (at p 1) (at p 2) 1)
+          (parity e 1 1 (cat mode "_decode_small"))
+          (check (fx= (info-field e 44) 1) (cat "mode=" mode ": small decode was not fused"))
+          (clear e 0)
+          (let* ((slots (ints 64)) (p64 (prefill-b e ids slots 0)))
+            (decode-b e (car (at p64 0)) (len ids) slots (at p64 1) (at p64 2) 1)
+            (parity e 64 64 (cat mode "_decode_large"))
+            (let ((sched (info-field e 44)))
+              (check (fx= sched 4)
+                     (cat "mode=" mode ": expected AS_TP_SCHED_HOST_DMA for large B=64, got " (str sched)))
+              (map "ok" (j/SJTrue) "mode" mode "p2p" (ti e 32) "large_sched" sched))))))))
+;; Seeded logits generations crossing 2^31 and 2^32, with sparse idle rows and mixed greedy
+;; and stochastic steps. cur and pos live in foreign memory, four sequences each.
+(def- op-gen-boundary ((x Ctx)) -> any !ffi
+  (with-eng (engine x (mdir x) 0.85 512 1 (tp-config 2 0 1 (ctx-devs x) 0) nil
+                    "subtest_logits_gen_boundary: create_ex failed")
+    (lambda ((e Eng)) -> any
+      (let* ((ids (ctx-ids x)) (p (prefill-b e ids (list 0 1 2 3) 0)) (st (alloc 64)))
+        (parity e (fx* 4 (len ids)) 4 "gen_boundary_prefill")
+        (put-i32s st 0 (at p 0))
+        (put-i32s st 16 (repeat (len ids) 4 nil))
+        (gen-steps e (at p 1) (at p 2) st 0)
+        (map "ok" (j/SJTrue)
+             "final_toks" (ids-vec (each (lambda ((i i64)) -> i64 (ffi-read-i32 st (fx* i 4))) (ints 4))))))))
+;; The first n words at off.
+(def- words ((st int) (off i64) (n i64)) -> Ids !ffi
+  (each (lambda ((i i64)) -> i64 (ffi-read-i32 st (fx+ off (fx* i 4)))) (ints n)))
+;; Record a decode of the first n sequences: new tokens, positions advanced.
+(def- gen-record ((st int) (out Ids) (n i64)) -> bool !ffi
+  (put-i32s st 0 out)
+  (each (lambda ((i i64)) -> bool
+          (ffi-write-i32 st (fx+ 16 (fx* i 4)) (fx+ (ffi-read-i32 st (fx+ 16 (fx* i 4))) 1)) t)
+        (ints n))
+  t)
+;; Ten steps: sparse B=1, stochastic B=2, full B=4, repeat.
+(def- gen-steps ((e Eng) (m int) (pb int) (st int) (step i64)) -> bool !ffi
+  (if (fx= step 10)
+    t
+    (let* ((slot (fxand (fx+ step 1) 1))
+           (kind (fxmod step 3))
+           (n
+             (cond
+               ((fx= kind 0) 1)
+               ((fx= kind 1) 2)
+               (t 4)))
+           (p (if (fx= kind 1) (vec 0.8 0.9 40 (fx+ 700 step)) (greedy)))
+           (out (decode-batch e (words st 0 n) (words st 16 n) (ints n) m pb slot p nil 1)))
+      (parity e
+        n
+        n
+        (cat "gen_boundary_"
+          (cond
+            ((fx= kind 0) "sparse")
+            ((fx= kind 1) "stoch")
+            (t "full"))
+          "_"
+          (str step)))
+      (gen-record st out n)
+      (gen-steps e m pb st (fx+ step 1)))))
+
+;; ---- The adversarial sampler ----
+;; BF16 bits of a number, by truncating its float32 bits as the Python gate did.
+(def- bf16 ((x f64)) -> i64 (fxshr (f64->f32-bits x) 16))
+;; A row of v copies of one bit pattern.
+(def- row-new ((v i64) (bits i64)) -> int !ffi
+  (let ((b (alloc (fx* v 2))))
+    (each (lambda ((i i64)) -> bool (ffi-write-u16 b (fx* i 2) bits) t) (ints v)) b))
+(def- row-set ((b int) (i i64) (bits i64)) -> bool !ffi (ffi-write-u16 b (fx* i 2) bits) t)
+;; Set [lo, hi) of a row.
+(def- row-range ((b int) (lo i64) (hi i64) (bits i64)) -> bool !ffi
+  (or (fx>= lo hi) (progn (row-set b lo bits) (row-range b (fx+ lo 1) hi bits))))
+;; A row from a fill and a list of #(index bits) patches.
+(def- row-of ((v i64) (bits i64) (patches (list any))) -> int !ffi
+  (let ((b (row-new v bits)))
+    (each (lambda ((p any)) -> bool (row-set b (at p 0) (at p 1))) patches) b))
+;; Seeds from base on, and positions from 0.
+(def- seeds ((base i64) (n i64)) -> Ids (each (lambda ((i i64)) -> i64 (fx+ base i)) (ints n)))
+;; Write the parameters of rows i to below n, walking the lists together.
+(def- put-samples ((tb int) (pb int) (kb int) (sb int) (ab int) (out int) (ts (list any)) (ps (list any)) (ks Ids)
+                   (seeds Ids) (poss Ids) (i i64) (n i64)) -> bool !ffi
+  (or (fx>= i n)
+      (progn
+        (ffi-write-f32 tb (fx* i 4) (car ts)) (ffi-write-f32 pb (fx* i 4) (car ps))
+        (ffi-write-i32 kb (fx* i 4) (car ks)) (ffi-write-u64 sb (fx* i 8) (car seeds))
+        (ffi-write-i32 ab (fx* i 4) (car poss)) (ffi-write-i32 out (fx* i 4) -999)
+        (put-samples tb pb kb sb ab out (cdr ts) (cdr ps) (cdr ks) (cdr seeds) (cdr poss) (fx+ i 1) n))))
+;; Sample a matrix of BF16 rows. Outputs start at -999, as they did in Python.
+(def- run-sample ((x Ctx) (mat int) (n i64) (v i64) (ts (list any)) (ps (list any)) (ks Ids)
+                  (seeds Ids) (poss Ids)) -> Ids !ffi
+  (let* ((tb (alloc (fx* n 4))) (pb (alloc (fx* n 4))) (kb (alloc (fx* n 4)))
+         (sb (alloc (fx* n 8))) (ab (alloc (fx* n 4))) (out (alloc (fx* n 4))))
+    (put-samples tb pb kb sb ab out ts ps ks seeds poss 0 n)
+    (let ((rc (call-c-fn (c-fn (c-ptr i32 i32 c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr) -> i32)
+                         (api-fn x 17) mat n v tb pb kb sb ab out)))
+      (check (fx= rc 0) (cat "as_engine_test_sample_rows failed rc=" (str rc)))
+      (each (lambda ((i i64)) -> i64 (ffi-read-i32 out (fx* i 4))) (ints n)))))
+;; The same row tiled n times.
+(def- run-tiled ((x Ctx) (row int) (n i64) (v i64) (ts (list any)) (ps (list any)) (ks Ids)
+                 (seeds Ids) (poss Ids)) -> Ids !ffi
+  (let ((mat (alloc (fx* n (fx* v 2)))) (bytes (ffi-read-str row (fx* v 2))))
+    (each (lambda ((i i64)) -> bool (ffi-write-bytes (ffi-ptr-add mat (fx* i (fx* v 2))) (len bytes) bytes) t)
+          (ints n))
+    (run-sample x mat n v ts ps ks seeds poss)))
+;; A tiled row under one set of parameters, seeds from base on.
+(def- sample-same ((x Ctx) (row int) (n i64) (v i64) (temp f64) (top-p f64) (top-k i64) (base i64)) -> Ids !ffi
+  (run-tiled x row n v (repeat temp n nil) (repeat top-p n nil) (repeat top-k n nil)
+             (seeds base n) (ints n)))
+;; True when two id lists agree everywhere.
+(def- ids-eq ((xs Ids) (ys Ids)) -> bool
+  (and (fx= (len xs) (len ys))
+       (or (null xs) (and (fx= (car xs) (car ys)) (ids-eq (cdr xs) (cdr ys))))))
+;; The sampler must pick from the positive-weight tokens, and not always the same one.
+;; The sampler must pick from the positive-weight tokens, and not always the same one.
+(def- check-draws ((out Ids) (allowed Ids) (what str)) -> bool
+  (check (subset-p out allowed) (cat what " failed (selected zero-weight): " (show-ids out)))
+  (check (fx>= (distinct out nil) 2) (cat what " failed (degenerate): " (show-ids out))))
+;; BF16 NaN, +Inf and -Inf bit patterns.
+(def- b-nan () -> i64 32704)
+(def- b-pinf () -> i64 32640)
+(def- b-ninf () -> i64 65408)
+;; Rows with no finite mass at all, then rows with one finite survivor.
+(def- sampler-nonfinite ((x Ctx)) -> bool !ffi
+  (let ((mat (alloc (fx* 3 32))))
+    (each (lambda ((i i64)) -> bool
+            (ffi-write-u16 mat (fx* i 2) (b-nan))
+            (ffi-write-u16 mat (fx+ 32 (fx* i 2)) (if (fx= (fxmod i 2) 0) (b-pinf) (b-ninf)))
+            (ffi-write-u16 mat (fx+ 64 (fx* i 2))
+                           (nth (fxmod i 4) (list (b-nan) (b-pinf) (b-ninf) (b-nan)))) t)
+          (ints 16))
+    (check (ids-eq (run-sample x mat 3 16 (list 0.0 1.0 0.7) (list 1.0 0.9 0.5) (list 0 0 8)
+                               (list 1 2 3) (list 0 1 2))
+                   (list -1 -1 -1))
+           "all-non-finite sampler rows did not return -1")
+    (let ((row (row-of 16 (b-nan) (list (vec 0 (b-pinf)) (vec 3 (b-ninf)) (vec 11 (bf16 -5.0))))))
+      (check (ids-eq (run-tiled x row 4 16 (list 0.0 1.0 1.0 0.5) (list 1.0 1.0 0.5 0.9)
+                                (list 0 0 4 1) (list 10 20 30 40) (list 1 2 3 4))
+                     (list 11 11 11 11))
+             "partial-NaN sampler rows did not pick the finite survivor"))))
+;; Zero-weight underflow and extreme finite logits, on both sampler paths.
+(def- sampler-extremes ((x Ctx)) -> bool !ffi
+  (let ((fast (row-of 64 (bf16 -1000.0) (list (vec 10 (bf16 0.0)) (vec 27 (bf16 0.0)) (vec 42 (bf16 0.0))))))
+    (check-draws (sample-same x fast 64 64 0.5 1.0 0 0) (list 10 27 42) "u=0 underflow fast path"))
+  (let ((fb (row-of 512 (bf16 -1000.0) (list (vec 17 (bf16 0.0)) (vec 199 (bf16 0.0)) (vec 411 (bf16 0.0))))))
+    (check-draws (sample-same x fb 64 512 0.5 1.0 0 100) (list 17 199 411) "u=0 underflow fallback path (V=512)"))
+  (let ((row (row-of 16 (bf16 -2.0e38) (list (vec 9 (bf16 2.0e38))))))
+    (check (ids-eq (run-tiled x row 4 16 (list 0.0 1.0 1.0 100.0) (list 1.0 0.9 0.5 0.95)
+                              (list 0 0 8 4) (list 1 2 3 4) (list 0 1 2 3))
+                   (list 9 9 9 9))
+           "extreme finite BF16 logits failed on the fast path"))
+  (let ((row (row-of 1024 (bf16 -2.0e38) (list (vec 777 (bf16 2.0e38))))))
+    (check (ids-eq (run-tiled x row 4 1024 (list 0.0 1.0 1.0 100.0) (list 1.0 0.9 0.5 0.95)
+                              (list 0 0 512 512) (list 1 2 3 4) (list 0 1 2 3))
+                   (list 777 777 777 777))
+           "extreme finite BF16 logits failed on the fallback path")))
+;; Shortest nuclei: equal maxima at top_p=0.49, and top_p=0.99995 over [0, -10].
+(def- sampler-nuclei ((x Ctx)) -> bool !ffi
+  (let ((row (row-of 16 (bf16 -100.0) (list (vec 4 (bf16 0.0)) (vec 9 (bf16 0.0))))))
+    (check (all-eq (sample-same x row 32 16 1.0 0.49 0 100) 4)
+           "equal-maxima top_p=0.49 fast path failed shortest nucleus"))
+  (let ((row (row-of 1024 (bf16 -100.0) (list (vec 5 (bf16 0.0)) (vec 800 (bf16 0.0))))))
+    (check (all-eq (sample-same x row 32 1024 1.0 0.49 0 200) 5)
+           "equal-maxima top_p=0.49 fallback (top_k=0) failed shortest nucleus")
+    (check (all-eq (sample-same x row 32 1024 1.0 0.49 512 300) 5)
+           "equal-maxima top_p=0.49 fallback (top_k=512) failed shortest nucleus"))
+  (let ((row (row-of 2 (bf16 0.0) (list (vec 1 (bf16 -10.0))))))
+    (check (all-eq (sample-same x row 32 2 1.0 0.99995 0 400) 0)
+           "top_p=0.99995 fast path failed to filter -10"))
+  (let ((row (row-of 1024 (bf16 -1000.0) (list (vec 0 (bf16 0.0)) (vec 1 (bf16 -10.0))))))
+    (check (all-eq (sample-same x row 32 1024 1.0 0.99995 0 500) 0)
+           "top_p=0.99995 fallback failed to filter -10")))
+;; Top-k boundaries, ascending-ID ties, and the multi-level BF16 nucleus.
+(def- sampler-topk ((x Ctx)) -> bool !ffi
+  (let ((tie (row-new 1024 (bf16 -50.0))))
+    (row-range tie 0 600 (bf16 2.0))
+    (check (ids-eq (run-tiled x tie 1 1024 (list 1.0) (list 1.0) (list 1) (list 77) (list 0)) (list 0))
+           "top_k==1 ascending-ID tie-break failed")
+    (let ((k256 (row-new 1024 (bf16 -50.0))))
+      (row-range k256 10 266 (bf16 2.0))
+      (check (in-range-p (sample-same x k256 64 1024 1.0 1.0 256 600) 10 266)
+             "top_k==256 fast path escaped set"))
+    (check (in-range-p (sample-same x tie 64 1024 1.0 1.0 512 700) 0 512)
+           "top_k==512 radix fallback violated ascending-ID tie-break")
+    (let* ((t2 (row-new 32 (bf16 -50.0))) (_r (row-range t2 3 11 (bf16 2.0)))
+           (out (sample-same x t2 64 32 1.0 1.0 2 800)))
+      (check (subset-p out (list 3 4)) "top_k==2 ascending-ID tie-break escaped {3, 4}")
+      (check (fx= (distinct out nil) 2) "top_k==2 ascending-ID tie-break was degenerate"))
+    ;; 128 logits each at 0, -1e-7 and -2e-7 plus one at -20: at top_p=0.5 the shortest
+    ;; nucleus is exactly 192 tokens, and draws must reach both of its tiers.
+    (let ((ml (row-new 385 (bf16 -20.0))))
+      (row-range ml 0 128 (bf16 0.0))
+      (row-range ml 128 256 (bf16 -1.0e-7))
+      (row-range ml 256 384 (bf16 -2.0e-7))
+      (let ((out (sample-same x ml 128 385 1.0 0.5 0 900)))
+        (check (in-range-p out 0 192)
+               "multi-level BF16 fallback leaked outside exact 192-token shortest nucleus")
+        (check (some-p out 128 t) "multi-level BF16 fallback never drew the 0.0 nucleus tier")
+        (check (some-p out 128 nil) "multi-level BF16 fallback never drew the -1e-7 nucleus tier")))))
+
+;; Creation must fail closed on bad configs, raw int64 FFI overflow and RoPE overflow.
+(def- sampler-negative-create ((x Ctx)) -> bool !ffi
+  (each (lambda ((bad i64)) -> bool
+          (let ((c (tp-config 2 0 -1 (ctx-devs x) 0)))
+            (ffi-write-i32 c 0 bad)
+            (check (= (eng-h (create x (mdir x) 0.85 64 0 c nil)) 0)
+                   (cat "Expected bad struct_size=" (str bad) " to fail closed"))))
+        (list 0 60 68))
+  (each (lambda ((bad i64)) -> bool
+          (let ((c (tp-config 2 0 -1 (ctx-devs x) 0)))
+            (ffi-write-i32 c 4 bad)
+            (check (= (eng-h (create x (mdir x) 0.85 64 0 c nil)) 0)
+                   (cat "Expected bad abi_version=" (str bad) " to fail closed"))))
+        (list 0 2 99))
+  (each (lambda ((bad i64)) -> bool
+          (check (= (eng-h (create x (mdir x) 0.85 64 0 (tp-config bad 0 -1 nil 0) nil)) 0)
+                 (cat "Expected tp_size=" (str bad) " to fail closed in v1")))
+        (list 0 -1 3 4 8))
+  (each (lambda ((bad f64)) -> bool
+          (check (= (eng-h (create x (mdir x) bad 64 0 (tp-config 2 0 -1 (ctx-devs x) 0) nil)) 0)
+                 (cat "Expected gpu_mem_util=" (str bad) " to fail closed")))
+        (list 0.0 -0.5 1.05 (f32-bits->f64 2143289344) (f32-bits->f64 2139095040)))
+  ;; 4294967298 narrows to 2 if the flat FFI checks after narrowing instead of before.
+  (each (lambda ((a any)) -> bool
+          (check (fx= (call-c-fn (c-fn (c-str i64 i64 i64 i64 i64 i64 c-str) -> i64) (api-fn x 20)
+                                 (mdir x) (at a 0) 64 0 (at a 1) (at a 2) (at a 3) (ctx-devcsv x)) 0)
+                 (at a 4)))
+        (list (vec 850 4294967298 0 -1 "FFI tp_size int64 overflow accepted!")
+              (vec 4294968146 2 0 -1 "FFI util_milli int64 overflow accepted!")
+              (vec 850 2 4294967296 -1 "FFI transport int64 overflow accepted!")
+              (vec 850 2 0 4294967297 "FFI enable_mb int64 overflow accepted!")))
+  (check (= (eng-h (create x (car (ctx-extra x)) 0.85 64 0 (tp-config 2 0 -1 (ctx-devs x) 0) nil)) 0)
+         "Expected rope_theta=1e-38 overflow to fail closed"))
+;; One negative descriptor: a single token whose launch must return code.
+(def- bad-step ((e Eng) (d int) (pure i64) (code i64) (what str)) -> bool !ffi
+  (let ((rc (launch e 1)))
+    (check (fx= rc code) (cat "Expected rc=" (str code) " for " what ", got " (str rc)))))
+;; Negative descriptors on a live engine, in the original order. ids and out0 anchor them to
+;; the valid prefill in slot 0.
+(def- sampler-negatives ((e Eng) (ids Ids) (out0 i64) (m int)) -> bool !ffi
+  (let ((d (desc-buf e 1)) (n (len ids)))
+    (reset-desc d 1 0)
+    (add-delta d 1 0 100) (add-delta d 1 0 101)
+    (add-token d (car ids) 0 1 -1) (add-prefill d 1 0 1 1) (add-logits d 0 (greedy) 42 0)
+    (bad-step e d 0 -7 "duplicate block delta")
+    (reset-desc d 1 0)
+    (add-token d (car ids) 0 2 -1) (add-prefill d 2 0 1 1) (add-logits d 0 (greedy) 42 0)
+    (bad-step e d 0 -8 "unmapped -1 KV write")
+    (reset-desc d 1 0)
+    (add-delta d 3 0 110)
+    (add-token d (car ids) 5 3 -1) (add-prefill d 3 0 1 1) (add-logits d 0 (greedy) 42 0)
+    (bad-step e d 0 -10 "prefill pos mismatch")
+    (each (lambda ((bad any)) -> bool
+            (reset-desc d 1 1)
+            (add-token d out0 n 0 -1) (add-decode d 0 (fx+ n 1))
+            (add-logits d 0 (vec (at bad 0) (at bad 1) 0 42) 42 n)
+            (bad-step e d 1 -13 (cat "temp=" (str (at bad 0)) ", top_p=" (str (at bad 1)))))
+          (list (vec (f32-bits->f64 2143289344) 1.0) (vec (f32-bits->f64 2139095040) 1.0) (vec -0.1 1.0) (vec 100000.0 1.0)
+                (vec 0.5 (f32-bits->f64 2143289344)) (vec 0.5 0.0) (vec 0.5 1.2)))
+    (reset-desc d 1 1)
+    (add-token d 0 n 0 5) (add-decode d 0 (fx+ n 1)) (add-logits d 0 (greedy) 42 n)
+    (bad-step e d 1 -14 "out-of-bounds token_prev_out")
+    ;; Writing into a block another sequence still maps is -15, until that sequence clears.
+    (let ((shared (bmap-at m 0 0)))
+      (reset-desc d 1 0)
+      (add-delta d 4 0 shared)
+      (add-token d (car ids) 0 4 -1) (add-prefill d 4 0 1 1) (add-logits d 0 (greedy) 42 0)
+      (bad-step e d 0 -15 "shared-prefix KV write (phys_ref > 1)")
+      (check (fx= (clear e 0) 0) "clearing seq_slot=0 failed")
+      (reset-desc d 1 0)
+      (add-delta d 4 0 shared)
+      (add-token d (car ids) 0 4 -1) (add-prefill d 4 0 1 1) (add-logits d 0 (greedy) 42 0)
+      (check (fx= (launch e 1) 0) "Write into released block failed after clear_seq_slot")
+      (check (fx= (wait-step e 1) 0) "waiting for the released-block write failed"))
+    ;; An in-flight slot refuses a relaunch, a clear of its sequence and a logits copy.
+    (let ((d0 (desc-buf e 0)))
+      (reset-desc d0 0 1)
+      (add-token d0 (car ids) 1 4 -1) (add-decode d0 4 2) (add-logits d0 0 (greedy) 42 1)
+      (check (fx= (launch e 0) 0) "the in-flight setup launch failed")
+      (let ((rc (launch e 0)))
+        (check (fx= rc -12) (cat "Expected rc=-12 launching into InFlight slot, got " (str rc))))
+      (let ((rc (clear e 4)))
+        (check (fx= rc -12) (cat "Expected rc=-12 clearing active InFlight seq_slot, got " (str rc))))
+      (let ((rc (copy-logits-rc e 0 (alloc (fx* (vocab e) 4)) (vocab e))))
+        (check (fx= rc -2) (cat "Expected rc=-2 calling copy_logits_fp32 while InFlight, got " (str rc))))
+      (check (fx= (wait-step e 0) 0) "waiting for the in-flight slot failed"))
+    (check (fx= (info-field e 36) 0) "Non-poisoning validation error poisoned engine!")))
+;; Philox determinism, and for TP=2 a high-temperature gather across both vocab shards.
+(def- sampler-stochastic ((e Eng) (ids Ids) (tp i64)) -> bool !ffi
+  (clear e 4)
+  (let* ((p (vec 1.0 0.95 50 98765))
+         (a (car (at (prefill-batch e (list ids) (list 5) 10 0 t p) 0)))
+         (_c (clear e 5))
+         (b (car (at (prefill-batch e (list ids) (list 6) 10 0 t p) 0))))
+    (check (fx= a b) (cat "Stochastic Philox determinism failed: " (str a) " vs " (str b)))
+    (if (fx= tp 2)
+      (let* ((half (fx* (fx/ (fx+ (fx/ (vocab e) 2) 15) 16) 16))
+             (samples (each (lambda ((sd i64)) -> i64
+                              (clear e 7)
+                              (car (at (prefill-batch e (list ids) (list 7) 20 0 t
+                                                      (vec 5.0 1.0 0 (fx* sd 17))) 0)))
+                            (seeds 1 32))))
+        (check (some-p samples half t) "TP=2 2D stochastic gather missed the rank 0 vocab shard")
+        (check (not (in-range-p samples 0 half)) "TP=2 2D stochastic gather missed the rank 1 vocab shard"))
+      t)))
+;; One live tp size: prefix logits, negatives, then stochastic checks.
+(def- sampler-live ((x Ctx) (tp i64)) -> bool !ffi
+  (with-eng (engine x (mdir x) 0.85 512 1
+                    (tp-config tp 0 (if (fx= tp 2) 1 0) (devs-for x tp) 0) t
+                    (cat "sampler_abi tp=" (str tp) ": create_ex failed"))
+    (lambda ((e Eng)) -> bool
+      (let* ((ids (ctx-ids x)) (p (prefill-batch e (list ids) (list 0) 0 0 t (greedy)))
+             (prefix (copy-logits e 0 1024)) (full (copy-logits e 0 (vocab e))))
+        (check (same-f32-p prefix full 0 1024)
+               "copy_logits_fp32 prefix mismatch")
+        (sampler-negatives e ids (car (at p 0)) (at p 1))
+        (sampler-stochastic e ids tp)))))
+;; The sampler suite. The driver ran the server command-line checks just before this.
+(def- op-sampler ((x Ctx)) -> any (!ffi !io)
+  (sampler-nonfinite x) (sampler-extremes x) (sampler-nuclei x) (sampler-topk x)
+  (sampler-negative-create x)
+  (sampler-live x 1) (sampler-live x 2)
+  (print (cat "[PASS] Gate A sampler_abi: TP=[1, 2] negative codes (-7,-8,-10,-12,-13,-14,-15), "
+              "raw int64 FFI overflow, invalid struct_size/util/RoPE, CLI fail-closed exit 2 (--tp 4/--port abc/--max-batch xyz) + --selftest-broker, "
+              "adversarial k_sample_rows (NaN/Inf/all-NaN/u=0/+-2e38/equal-maxima top_p=0.49/top_p=0.99995/top_k=1,256,512/tie-break), "
+              "2D stochastic vocab gather & Philox determinism OK"))
+  (map "checked_tp_sizes" (vec 1 2) "adversarial_sampler_ok" (j/SJTrue)))
+
+;; ---- Sanitizer targets and collective timeout ----
+;; A prompt stretched to n tokens by repetition.
+(def- stretch ((ids Ids) (n i64)) -> Ids
+  (take (apply append (repeat ids (fx+ (fx/ n (len ids)) 1) nil)) n nil))
+;; Prefill B prompts of plen tokens and decode them stochastically-or-not, checking parity and
+;; clearing every slot. This is the racecheck target's one shape.
+(def- race-b ((e Eng) (ids Ids) (b i64) (label str) (temp f64) (plen any)) -> str !ffi
+  (let* ((p-ids (if (null plen) ids (stretch ids plen))) (slots (ints b))
+         (p (prefill-b e p-ids slots 0)))
+    (decode-batch e (repeat (car (at p 0)) b nil) (repeat (len p-ids) b nil) slots (at p 1) (at p 2)
+                  1 (vec temp 0.9 40 7) nil 1)
+    (parity e b b (cat "race_" label))
+    (each (lambda ((seq i64)) -> bool (clear! e seq)) slots)
+    label))
+;; An engine for a sanitizer target: graphs on or off by the caller.
+(def- san-engine ((x Ctx) (tmode i64) (mb i64) (graphs i64) (tpinfo-p bool) (what str)) -> Eng !ffi
+  (engine x (mdir x) 0.70 256 graphs (tp-config 2 tmode mb (ctx-devs x) 0) tpinfo-p what))
+;; The TP=1 cascade batch: 16 sequences sharing eight prefix blocks, decoded as a cascade so
+;; the TP=1-only kernels genuinely launch.
+(def- race-cascade ((x Ctx) (ids Ids)) -> str !ffi
+  (with-eng (engine x (mdir x) 0.70 256 0 (tp-config 1 0 -1 (devs-for x 1) 0) nil
+                    "racecheck: TP=1 create failed")
+    (lambda ((e Eng)) -> str
+      (let* ((shared (stretch ids 144)) (p (vec 0.8 0.9 40 42))
+             (lead (prefill-batch e (list shared) (list 0) 0 0 t p))
+             (m (at lead 1)) (pb (at lead 2)) (d (desc-buf e 0)))
+        (reset-desc d 0 0)
+        (each (lambda ((seq i64)) -> i64
+                (each (lambda ((lb i64)) -> i64
+                        (bmap-push m seq (bmap-at m 0 lb)) (add-delta d seq lb (bmap-at m 0 lb)))
+                      (ints 8))
+                (let ((own (next-pb pb)))
+                  (bmap-push m seq own) (add-delta d seq 8 own))
+                (add-token d (car ids) 128 seq -1)
+                (add-prefill d seq (fx- seq 1) 1 129)
+                (add-logits d (fx- seq 1) p (fx+ 42 seq) 128))
+              (seeds 1 15))
+        (check (fx= (launch-fresh e 0) 0) "racecheck cascade prefill launch failed")
+        (check (fx= (wait-step e 0) 0) "racecheck cascade prefill wait failed")
+        (let ((toks (cons (car (at lead 0)) (outputs e 0 15 "racecheck cascade"))))
+          (decode-batch e toks (cons 144 (repeat 129 15 nil)) (ints 16) m pb 1
+                        (vec 0.8 0.9 40 7) nil 2)
+          (each (lambda ((seq i64)) -> bool (clear! e seq)) (ints 16))
+          "TP1_cascade_sampler_B16")))))
+;; True when every racecheck engine name is known.
+(def- racecheck-engines-p ((xs (list str))) -> bool
+  (or (null xs) (and (member (car xs) (list "auto" "host" "tp1")) (racecheck-engines-p (cdr xs)))))
+;; The bounded racecheck target. The driver names the model and the engine list, which the
+;; orchestrator also puts in the environment for the library's own test hooks.
+(def- op-racecheck ((x Ctx)) -> any !ffi
+  (let* ((ids (ctx-ids x)) (engines (s/split-char (car (ctx-extra x)) 44))
+         (qwen (equal (ctx-model x) "Qwen3-8B"))
+         ;; Only this model reads the list. A name that isn't known would quietly drop coverage.
+         (_k (check (or (not qwen) (racecheck-engines-p engines))
+                    (cat "racecheck: unknown engine in " (car (ctx-extra x)))))
+         (covered
+          (if qwen
+            (append
+             (if (member "auto" engines)
+               (with-eng (san-engine x 0 1 0 nil "racecheck: create_ex(Qwen3-8B, transport=0) failed")
+                 (lambda ((e Eng)) -> (list str)
+                   (list (race-b e ids 1 "P2PFused_B1" 0.0 nil) (race-b e ids 24 "P2PFused_B24" 0.0 nil)
+                         (race-b e ids 48 "PeerDMA_B48" 0.0 nil) (race-b e ids 2 "stochastic_B2" 0.8 nil)
+                         (race-b e ids 6 "decode_long_ctx600" 0.0 600))))
+               nil)
+             (append
+              (if (member "host" engines)
+                (with-eng (san-engine x 2 0 0 nil "racecheck: create_ex(Qwen3-8B, transport=2) failed")
+                  (lambda ((e Eng)) -> (list str)
+                    (list (race-b e ids 1 "HostFused_B1" 0.0 nil)
+                          (race-b e ids 64 "StagedHostDMA_B64" 0.0 nil))))
+                nil)
+              (if (member "tp1" engines) (list (race-cascade x ids)) nil)))
+            (with-eng (san-engine x 0 1 0 nil
+                                  (cat "racecheck: create_ex(" (ctx-model x) ", transport=0) failed"))
+              (lambda ((e Eng)) -> (list str)
+                (append (each (lambda ((b i64)) -> str (race-b e ids b (cat "AWQ_M" (str b)) 0.0 nil))
+                              (list 1 16 32 48 64))
+                        (list (race-b e ids 1 "AWQ_prefill_192" 0.0 192)
+                              (race-b e ids 1 "AWQ_prefill_dequant_385" 0.0 385))))))))
+    (map "ok" (j/SJTrue) "covered" (apply vec covered) "model" (ctx-model x))))
+;; One memcheck batch, with its schedule where the suite names one.
+(def- san-b ((e Eng) (ids Ids) (b i64) (base i64) (sched any) (label str) (temp f64)) -> str !ffi
+  (let* ((slots (ints b)) (p (prefill-b e ids slots (fx* base 4))))
+    (parity e (fx* b (len ids)) b (cat "san_" label "_prefill"))
+    (decode-batch e (repeat (car (at p 0)) b nil) (repeat (len ids) b nil) slots (at p 1) (at p 2)
+                  1 (vec temp 0.9 40 4242) nil 1)
+    (parity e b b (cat "san_" label))
+    (if (null sched) t
+      (let ((got (info-field e 44)))
+        (check (fx= got sched) (cat "sanitizer " label ": sched=" (str got) " != " (str sched)))))
+    (each (lambda ((seq i64)) -> bool (clear! e seq)) slots)
+    label))
+;; The memcheck target, covering every TP execution path across three engines.
+(def- op-sanitizer-step ((x Ctx)) -> any !ffi
+  (let* ((ids (ctx-ids x))
+         (a (with-eng (san-engine x 0 1 1 t "sanitizer: create_ex(transport=0, mb=1) failed")
+              (lambda ((e Eng)) -> (list str)
+                (check (fx= (ti e 32) 1) "sanitizer: PeerDMA mb=2 not qualified (no P2P)")
+                (check (fx= (ti e 24) 1) "sanitizer: PeerDMA mb=2 not qualified")
+                (list (san-b e ids 1 0 1 "P2PFused_B1" 0.0) "prefill_PeerDMA_single_eager"
+                      (san-b e ids 48 0 3 "PeerDMA_mb2_B48" 0.0)
+                      (san-b e ids 2 0 nil "stochastic_sampler_B2" 0.8) "clear_seq_slot"))))
+         (b (with-eng (san-engine x 3 0 1 t "sanitizer: create_ex(transport=3, mb=0) failed")
+              (lambda ((e Eng)) -> (list str) (list (san-b e ids 4 0 2 "PeerDMA_single_B4" 0.0)))))
+         (c (with-eng (san-engine x 2 0 1 t "sanitizer: create_ex(transport=2, mb=0) failed")
+              (lambda ((e Eng)) -> (list str)
+                (list (san-b e ids 1 0 1 "HostFused_B1" 0.0)
+                      (san-b e ids 64 0 4 "StagedHostDMA_B64" 0.0))))))
+    (map "ok" (j/SJTrue) "covered" (apply vec (append a (append b c))))))
+;; The collective timeout through the C ABI: -300, a permanent poison, and a bounded drain.
+(def- op-cabi ((x Ctx)) -> any (!ffi !io)
+  (with-eng (engine x (mdir x) 0.85 256 1 (tp-config 2 0 -1 (ctx-devs x) 200) nil
+                    "cabi_collective_timeout: create_ex failed")
+    (lambda ((e Eng)) -> any
+      (let* ((ids (ctx-ids x)) (d (desc-buf e 0)))
+        (reset-desc d 0 0)
+        (add-delta d 0 0 0)
+        (add-tokens d ids 0 0)
+        (add-prefill d 0 0 (len ids) (len ids))
+        (add-logits d (fx- (len ids) 1) (greedy) 42 (fx- (len ids) 1))
+        (let* ((t0 (now-ms)) (lrc (launch e 0))
+               (wrc (if (fx= lrc 0) (wait-step e 0) lrc))
+               (elapsed (f64- (now-ms) t0)))
+          (check (fx= wrc -300)
+                 (cat "Expected collective timeout rc=-300, got lrc=" (str lrc) ", wrc=" (str wrc)))
+          (let ((poisoned (info-field e 36)))
+            (check (fx= poisoned 1) (cat "Expected poisoned==1 after -300, got " (str poisoned))))
+          (let ((rc2 (launch e 1)))
+            (check (fx= rc2 -301) (cat "Expected rc=-301 after poison, got " (str rc2)))
+            (check (f64< elapsed 900.0)
+                   (cat "Collective timeout drain exceeded bound: " (s/fmt-f64-1 elapsed) "ms"))
+            (map "ok" (j/SJTrue) "wrc" wrc "rc2" rc2
+                 "elapsed_ms" (core/round-decimals elapsed 1))))))))
+
+;; ---- Entry ----
+;; Run the operation the driver named. Subtests keep their SUBTEST_JSON line, because the
+;; orchestrator reads exactly that.
+(def- dispatch ((op str) (x Ctx)) -> any (!ffi !io)
+  (cond ((equal op "smoke") (op-smoke x))
+        ((equal op "llama70b_smoke") (op-llama x))
+        ((equal op "sampler_abi") (op-sampler x))
+        ((equal op "routing_matrix") (op-routing-matrix x))
+        ((equal op "no_p2p") (op-no-peer x "no_p2p"))
+        ((equal op "no_dma_qual") (op-no-peer x "no_dma_qual"))
+        ((equal op "b24_min_bucket48") (op-b24 x))
+        ((equal op "logits_gen_boundary") (op-gen-boundary x))
+        ((equal op "racecheck_step") (op-racecheck x))
+        ((equal op "sanitizer_step") (op-sanitizer-step x))
+        ((equal op "cabi_collective_timeout") (op-cabi x))
+        (t (error (cat "unknown Gate A engine operation: " op)))))
+(def- subtest-p ((op str)) -> bool
+  (not (null (member op (list "routing_matrix" "no_p2p" "no_dma_qual" "b24_min_bucket48"
+                              "logits_gen_boundary" "racecheck_step" "sanitizer_step"
+                              "cabi_collective_timeout")))))
+(def xa-cli-main () -> i64 (!io !fs !ffi !try)
+  (let ((args (cdr (sys-argv))))
+    (match (rio/try-result
+            (lambda () -> i64
+              (cond ((and (fx= (len args) 1) (equal (car args) "layout"))
+                     (print (string-join (each (lambda ((n i64)) -> str (str n)) (layout)) " ")) 0)
+                    ((or (fx< (len args) 6) (fx> (len args) 7))
+                     (error "usage: gate_a_engine OP LIBRARY MODELS_DIR MODEL TP_DEVICES IDS [EXTRA...]"))
+                    (t (let* ((op (car args)) (devs (parse-ids (nth 4 args)))
+                              (x (make-ctx (load-api (nth 1 args)) (nth 2 args) (nth 3 args)
+                                           (nth 4 args) (if (null devs) nil devs)
+                                           (parse-ids (nth 5 args))
+                                           (if (fx> (len args) 6) (list (nth 6 args)) (list "")))))
+                         (check (not (null (ctx-ids x))) "the driver handed over no token ids")
+                         (print (cat (if (subtest-p op) "SUBTEST_JSON:" "GATE_JSON:")
+                                     (j/encode (dispatch op x))))
+                         0)))))
+      ((res/Ok rc) rc)
+      ((res/Err e) (print-err e) 1))))

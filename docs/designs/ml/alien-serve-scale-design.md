@@ -111,13 +111,20 @@ Both files under `bench/verify/serve_scale/` compile cleanly under `lean -Dwarni
 
 ## 8. Verification Gates and Benchmark Methodology
 
-### 8.1 Gate A: Numerical, Protocol, Perturbation, Fault-Injection & Sanitizer Certification (`bench/ml/serve_scale/gate_a_oracle.py` and `gate_a_http_process.aln`)
+### 8.1 Gate A: Numerical, Protocol, Perturbation, Fault-Injection & Sanitizer Certification (`bench/ml/serve_scale/gate_a_oracle.py`, `gate_a_http_process.aln` and `gate_a_engine.aln`)
 
 Certifies: `mismatch_bits == 0 && nonfinite_count == 0` across `Qwen3-8B` /`Qwen3-32B` BF16 and `Qwen3-32B-AWQ` under all transports and `0..500 us` delays; tolerance parity vs PyTorch FP32/BF16 & `TP=1` (Wave 2A certified `gate_a_summary.json`, plus per-GEMM Marlin V4 parity `as_engine_verify_awq_gemm` vs FP64-accumulated FP32); unified finite sampler (NaN/`+Inf`/zero-mass/`R5-S04` edge cases), duplicate `logits_tok_idx`, radix
 eviction under `free-cnt == 0`, negative ABI/descriptor codes (`-7..-15`), split collective-timeout (`< 500 ms` drain -> `503` ) vs non-collective stall (`_exit(1)` bound), zero-spill `ptxas`, and `compute-sanitizer` `memcheck` (`0` errors) + scoped `racecheck`.
-The Python file holds the PyTorch reference and the `ctypes` engine suites. Server lifecycle, soak,
-fault injection, sanitizer orchestration and isolated-subtest launches run in `gate_a_http_process.aln`,
-which `tests/ml/serve_scale/gate_a_http_process_test.aln` exercises against mocks with planted defects.
+The Python file holds the command line, report, tokenizer, PyTorch reference and the BF16 and AWQ suites, whose
+references are still interleaved with engine calls. Server lifecycle, soak, fault injection and sanitizer
+orchestration run in `gate_a_http_process.aln`. Engine suites that need only token ids (smoke, Llama, routing,
+the sampler and the isolated routing, sanitizer and timeout subtests) run in `gate_a_engine.aln` on the raw
+frozen C ABI, and the driver copies the library under test to a private file before hashing it, so a rebuild
+during the run can't make these suites test another library than the report names. The server suites still start
+the binary at `--bin` in place, with the libraries next to it, so don't rebuild while they run. Smoke, Llama and
+the sampler now run in their own engine processes, so a GPU leak between suites can no longer show up in a later
+suite; leaks within a suite still can. Mock tests with planted defects cover both programs without a GPU. That is not a certification result: the Alien engine program hasn't run on a GPU host,
+and the recorded Gate A results still belong to the earlier Python runs.
 
 ### 8.2 Gate B: Pure-Alien Interleaved ABBA Benchmark Suite (`bench/ml/serve_scale/bench_scale.aln`)
 

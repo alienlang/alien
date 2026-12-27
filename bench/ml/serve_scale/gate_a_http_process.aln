@@ -2,7 +2,8 @@
 ;;;
 ;;; This program runs the part of AlienServe-Scale certification that needs no GPU library:
 ;;; server lifecycle, soak, fault injection, compute-sanitizer orchestration and isolated
-;;; subtests. The ctypes suites and PyTorch reference stay in gate_a_oracle.py, which
+;;; subtests. Those subtests run gate_a_engine.aln directly, so compute-sanitizer instruments
+;;; the engine program itself rather than a wrapper, and the driver in gate_a_oracle.py
 ;;; compiles this program and calls it once per operation with one JSON object. A failed
 ;;; check exits 1 with no GATE_JSON line, so the driver never sees a partial result.
 ;;; Sockets need --acr; session launch and cleanup come from bench/ml/serve/bench_session.aln.
@@ -284,14 +285,28 @@
                     (error (cat "Server exited during the checks (rc=" (str rc) "):\n"
                                 (tail log 2000)))
                     (vec v log))))))
-;; The command for one oracle subtest. Sanitizer children get no --port, as before.
-(def- subtest-cmd ((cfg any) (name str) (with-port bool)) -> (list str)
-  (let* ((base (append (list (jstr cfg "python") (jstr cfg "oracle") "--subtest" name
-                             "--models-dir" (jstr cfg "models_dir") "--bin" (jstr cfg "bin")
-                             "--so" (jstr cfg "so"))
-                       (if with-port (list "--port" (str (jint cfg "port" 18180))) nil)))
-         (devs (jstr cfg "tp_devices")))
-    (if (equal devs "") base (append base (list "--tp-devices" devs)))))
+;; The command for one engine operation, with the token ids the driver handed over.
+;; Sanitizer targets use this directly, because compute-sanitizer has to instrument the
+;; program that opens the engine, not a Python wrapper around it.
+(def- engine-cmd ((cfg any) (op str) (model str) (ids str) (extra str)) -> (list str)
+  (check (and (not (equal (jstr cfg "engine_bin") "")) (not (equal ids "")))
+         (cat "the driver gave no engine program or token ids for " op))
+  (list (jstr cfg "engine_bin") op (jstr cfg "so") (jstr cfg "models_dir") model
+        (jstr cfg "tp_devices") ids extra))
+;; Token ids the driver tokenized under one key.
+(def- cfg-ids ((cfg any) (key str)) -> str (jstr (get-or cfg "ids" (map)) key))
+;; Token ids of the one subtest the driver asked for, or else those under a suite's own key.
+(def- ids-or ((cfg any) (key str)) -> str
+  (let ((ids (cfg-ids cfg "subtest"))) (if (equal ids "") (cfg-ids cfg key) ids)))
+;; The command for one isolated subtest, by the name the suites have always used.
+(def- subtest-cmd ((cfg any) (name str)) -> (list str)
+  (cond ((equal name "b24_min_bucket48_32b")
+         (engine-cmd cfg "b24_min_bucket48" "Qwen3-32B" (ids-or cfg "capital") ""))
+        ((equal name "b24_min_bucket48_8b")
+         (engine-cmd cfg "b24_min_bucket48" "Qwen3-8B" (ids-or cfg "capital") ""))
+        ((equal name "cabi_collective_timeout")
+         (engine-cmd cfg name "Qwen3-8B" (ids-or cfg "cabi") ""))
+        (t (engine-cmd cfg name "Qwen3-8B" (ids-or cfg "capital") ""))))
 ;; Only the last SUBTEST_JSON line counts, and only it is decoded.
 (def- subtest-json ((lines (list str)) (last any)) -> any
   (cond ((null lines) (if (null last) nil
@@ -314,7 +329,7 @@
   (check-cancelled (get cfg "watcher"))
   (check (fx> timeout-s 0) (cat "Subtest " name " needs a positive timeout"))
   (let* ((t0 (now-ms))
-         (r (exec-raw timeout-s env (subtest-cmd cfg name t))))
+         (r (exec-raw timeout-s env (subtest-cmd cfg name))))
     (check (or (fx< expect-rc 0) (fx= (at r 0) expect-rc))
            (cat "Subtest " name " failed: expected rc=" (str expect-rc) ", got rc=" (str (at r 0))
                 "\nSTDOUT:\n" (at r 1) "\nSTDERR:\n" (at r 2)))
@@ -814,7 +829,10 @@
                       (cons "AS_RACECHECK_ENGINES" engine)
                       (cons "AS_LAUNCH_AUDIT_OUT" out-json)
                       (cons "LD_PRELOAD" (if (equal preload "") spy-so (cat spy-so ":" preload)))))
-           (r (exec-raw 0 env (subtest-cmd cfg "racecheck_step" nil)))
+           (r (exec-raw 3600 env
+                        (engine-cmd cfg "racecheck_step" model
+                                    (cfg-ids cfg (if (equal model "Qwen3-8B") "race8" "raceawq"))
+                                    engine)))
            (combined (cat (at r 1) "\n" (at r 2))))
       (check (and (fx= (at r 0) 0) (not (s/contains combined "[launch_spy] FAIL-CLOSED")))
              (cat "launch_audit(" model ", " engine ") FAIL-CLOSED rc=" (str (at r 0))
@@ -960,8 +978,12 @@
                    (append cmd0 (list "--racecheck-report" "all" "--kernel-name" (cat "regex=" exact)
                                       "--launch-count" "6"))
                    cmd0))
-           (cmd (append cmd1 (subtest-cmd cfg (if (equal tool "racecheck")
-                                                "racecheck_step" "sanitizer_step") nil)))
+           (cmd (append cmd1
+                        (if (equal tool "racecheck")
+                          (engine-cmd cfg "racecheck_step" model
+                                      (cfg-ids cfg (if (equal model "Qwen3-8B") "race8" "raceawq"))
+                                      engine)
+                          (engine-cmd cfg "sanitizer_step" "Qwen3-8B" (cfg-ids cfg "sanitizer") ""))))
            (out (or (sh/mktemp-file nil "as_sanitizer_out") (error "cannot create a sanitizer output file")))
            (t0 (now-ms))
            (p (spawn-session cfg cmd env1 out))
@@ -1019,6 +1041,7 @@
 ;; memcheck and racecheck over every TP path.
 (def- op-sanitizer ((cfg any)) -> any (!io !fs !fs-ro !exec !actors !try)
   (let ((cs (jstr cfg "compute_sanitizer")))
+      (check (not (null (split-csv (jstr cfg "sanitizer_tools")))) "no sanitizer tool named, so nothing would run")
       (check (sh/file-p cs) (cat "compute-sanitizer not found at " cs))
       (let* ((named (jstr cfg "sanitizer_log_dir"))
              (log-dir (if (equal named "")

@@ -51,6 +51,9 @@
   (merge (map "op" op
                           "python" (at c 3)
                           "oracle" "gate_a_oracle.py"
+                          "engine_bin" (at c 3)
+                          "ids" (map "capital" "10,20" "cabi" "10,20" "sanitizer" "10,20"
+                                     "race8" "10,20" "raceawq" "10,20" "subtest" "10,20")
                           "models_dir" models
                           "bin" (at c 2)
                           "so" "libalien_serve_cuda.so"

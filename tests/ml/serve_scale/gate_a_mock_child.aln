@@ -1,7 +1,7 @@
 ;;; tests/ml/serve_scale/gate_a_mock_child.aln -- Stand-ins for the oracle subtests and for
 ;;; compute-sanitizer, for gate_a_http_process_test.aln.
 ;;;
-;;; Called as the Python interpreter, it answers one --subtest the way gate_a_oracle.py
+;;; Called as the engine program, it answers one operation the way gate_a_engine.aln
 ;;; does, with a SUBTEST_JSON line, and it records the environment it was given so the test
 ;;; can prove each subtest got its own forced transport. When the launch audit preloads
 ;;; its spy, the mock writes the counts file the spy would have written. Called as
@@ -66,10 +66,10 @@
 
 ;; Answer one oracle subtest.
 (def- subtest ((args (list str))) -> i64 (!io !fs !exec !try)
-  (let* ((name (opt args "--subtest"))
+  (let* ((name (car args))
          (fault (env-or "GATE_MOCK_CS_FAULT"))
          (audit (env-or "AS_LAUNCH_AUDIT_OUT")))
-    (append-file (cat (opt args "--models-dir") "/subtests.log")
+    (append-file (cat (nth 2 args) "/subtests.log")
                  (cat name
                       " jitter=" (env-or "ALIEN_SERVE_TEST_JITTER_US")
                       " no_p2p=" (env-or "ALIEN_SERVE_TEST_FORCE_NO_P2P")
@@ -80,7 +80,7 @@
                       " engines=" (env-or "AS_RACECHECK_ENGINES")
                       " preload=" (if (s/contains (env-or "LD_PRELOAD") "_launch_spy.so") "spy" "")
                       " threaded=" (env-or "ALIEN_SERVE_TEST_THREADED_GRAPH_LAUNCH")
-                      " port=" (opt args "--port") "\n"))
+                      " model=" (nth 3 args) "\n"))
     ;; The real spy is preloaded into this process and its destructor overwrites the
     ;; counts file with the launches it saw, which is none. A short-lived watcher puts
     ;; the mock counts back after this process exits; it holds the stderr pipe open, so

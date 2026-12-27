@@ -1,0 +1,476 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/serve_scale/gate_a_engine_test.aln -- The engine suites of Gate A against a mock
+;;; library, with no GPU, model weights or PyTorch.
+;;;
+;;; The call-log hashes below came from the Python suites these replaced, run on this same
+;;; mock with the same token ids. Each log line carries the arguments of one C-ABI call and a
+;;; checksum of whole configs, descriptors and sampler matrices, so dropping a call or
+;;; moving a field changes the hash. Planted defects then cover the checks themselves: the
+;;; mock misbehaves in one way at a time, and the suite has to fail naming that check, which
+;;; means disabling any one of them fails this test. The driver cases at the end run the real
+;;; Python command line, including a library swapped after the driver copied it.
+;;; Usage, from the root of the checkout:
+;;;   build/alien-run --lib-dir lib tests/ml/serve_scale/gate_a_engine_test.aln
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+(import str :as s)
+
+(def- require ((ok bool) (label str)) -> bool
+  (if ok t (error (cat "gate_a_engine_test: " label))))
+(def- holds-p ((text str) (part str)) -> bool (fx>= (string-find text part 0) 0))
+(def- env ((k str) (v str)) -> any (list (cons k v)))
+;; Run a command that must work, or say what it printed.
+(def- run! ((argv (list str)) (what str)) -> any !exec
+  (let ((r (sh/exec-cmd (append (list "timeout" "-k" "2" "300") argv) "")))
+    (require (fx= (at r 0) 0) (cat what ": " (at r 1) (at r 2))) r))
+;; Cases are #(name op model environment extra calls log-hash). Extra is "patched" for the
+;; sampler's RoPE directory, which the test builds, and a literal otherwise.
+(def- cases () -> (list any)
+  (list
+   (vec "smoke" "smoke" "Qwen3-8B" nil "" 28 "12510551d9b46deefdb412b901263f598aaa8f974fdbbbdf1d787bcf201d0f4c")
+   (vec "llama" "llama70b_smoke" "Llama-3.1-70B-Instruct-AWQ" nil "" 63 "905306b75571ddabfc00f7924a42cd09858714c6e1f3bbe63aadffcbde3aad5d")
+   (vec "sampler" "sampler_abi" "Qwen3-8B" nil "patched" 279 "93da32f9aede3a19389f39b071c5763da194ffcccf23d437b7a6ddfe6abfcf10")
+   (vec "routing" "routing_matrix" "Qwen3-8B" (env "ALIEN_SERVE_TEST_JITTER_US" "500") "" 297 "d2f6b4358bb6dcebded100cc07b0ea487757da5db28f5af3c2a8e659451b528f")
+   (vec "no_p2p" "no_p2p" "Qwen3-8B" (env "ALIEN_SERVE_TEST_FORCE_NO_P2P" "1") "" 27 "572843e681a9853745e78fe1e1a9b148add2e21e81acbfc7e7c7393c58a9f5c3")
+   (vec "no_dma" "no_dma_qual" "Qwen3-8B" (env "ALIEN_SERVE_TEST_FORCE_NO_DMA_QUAL" "1") "" 27 "572843e681a9853745e78fe1e1a9b148add2e21e81acbfc7e7c7393c58a9f5c3")
+   (vec "b24" "b24_min_bucket48" "Qwen3-8B" (env "ALIEN_SERVE_TEST_MIN_BUCKET" "48") "" 13 "985f01c71173d36e7ecee43bd9c0fa25a5c0844e8a880498d53cfdcfbeaa584b")
+   (vec "gen" "logits_gen_boundary" "Qwen3-8B" (env "ALIEN_SERVE_TEST_SEED_LOGITS_GEN" "2147483645") "" 57 "c50cfddef8faa308ab36f8c85455b885c479713f36914faa31c268948c5ff3ea")
+   (vec "race" "racecheck_step" "Qwen3-8B"
+        (list (cons "AS_RACECHECK_MODEL" "Qwen3-8B") (cons "AS_RACECHECK_ENGINES" "auto,host,tp1"))
+        "auto,host,tp1" 243 "ea1198a02aed11bd7cd3befde72265ab68c6081bfd3883906624dc35ccaf6a7d")
+   (vec "raceawq" "racecheck_step" "Qwen3-32B-AWQ"
+        (list (cons "AS_RACECHECK_MODEL" "Qwen3-32B-AWQ") (cons "AS_RACECHECK_ENGINES" "auto"))
+        "auto" 228 "7743a6260332067603a77b98ad70e31415c24427e50dfb4936a6acedfa3eeffc")
+   (vec "san" "sanitizer_step" "Qwen3-8B" nil "" 191 "f55f2facba196df71e655de3ccd309b5f4d041a690c061d38b277c66d127a44e")
+   (vec "cabi" "cabi_collective_timeout" "Qwen3-8B"
+        (list (cons "ALIEN_SERVE_TEST_STALL_RANK1_MS" "400") (cons "ALIEN_SERVE_TP_TIMEOUT_MS" "200"))
+        "" 7 "86df2d924267896fde5c839220edea0ae2e64d00d2a3ee4b9ee9527bb9e9ed39")))
+;; The case with a name.
+(def- case-of ((name str) (xs (list any))) -> any
+  (if (equal (at (car xs) 0) name) (car xs) (case-of name (cdr xs))))
+;; Run one case, with extra environment, returning #(result call-log).
+(def- run-case ((dir str) (c any) (extra-env (list any))) -> any (!fs !exec)
+  (let ((log (cat dir "/log")))
+    (write-file log "")
+    (let ((r (sh/exec-env (append (list (cons "AS_GATE_LOG" log))
+                                  (append (at c 3) extra-env))
+                          (list "timeout" "-k" "2" "120" (cat dir "/engine") (at c 1)
+                                (cat dir "/libalien_serve_cuda.so") (cat dir "/models") (at c 2)
+                                "" "10,20,30,40,50,60,70,80,90,100"
+                                (if (equal (at c 4) "patched") (cat dir "/patched") (at c 4))) "")))
+      (vec r (read-file log)))))
+;; A call log without the fetches of the result buffer right before a launch. The program wipes the buffer there, and
+;; the Python suites didn't.
+(def- without-wipes ((lines (list str)) (acc (list str))) -> str
+  (cond ((null lines) (cat (string-join (reverse acc) "\n") "\n"))
+        ((and (s/starts-with (car lines) "result ") (not (null (cdr lines)))
+              (s/starts-with (cadr lines) (cat "launch " (sub (car lines) 7 (len (car lines))) " ")))
+         (without-wipes (cdr lines) acc))
+        (t (without-wipes (cdr lines) (cons (car lines) acc)))))
+;; Every case must reproduce the Python call log exactly and report a result.
+(def- check-cases ((dir str) (xs (list any))) -> bool (!fs !exec)
+  (or (null xs)
+      (let* ((c (car xs)) (done (run-case dir c nil)) (r (at done 0)) (log (without-wipes (s/split-lines (at done 1)) nil)))
+        (require (fx= (at r 0) 0) (cat (at c 0) " status " (str (at r 0)) "\n" (at r 1) (at r 2)))
+        (require (or (holds-p (at r 1) "GATE_JSON:") (holds-p (at r 1) "SUBTEST_JSON:"))
+                 (cat (at c 0) " reported no result"))
+        (require (fx= (len (s/split-lines log)) (at c 5))
+                 (cat (at c 0) " made " (str (len (s/split-lines log))) " calls, Python made " (str (at c 5))))
+        (require (equal (s/bytes-to-hex (sha256 log)) (at c 6))
+                 (cat (at c 0) " call log differs from the Python one: " (s/bytes-to-hex (sha256 log))))
+        (check-cases dir (cdr xs)))))
+
+;; Defects are #(fault case message). The mock's own validation stands in for the engine's,
+;; so accept-<code> means the engine waved a bad descriptor through.
+(def- faults () -> (list any)
+  (list
+   (vec "create-fail" "smoke" "create_ex TP=2 Qwen3-8B failed")
+   (vec "tpinfo-tp" "smoke" "tp_size is not 2")
+   (vec "tpinfo-poisoned" "smoke" "starts poisoned")
+   (vec "selftest-rc" "smoke" "get_tp_selftest_info failed")
+   (vec "selftest-nowrite" "smoke" "selftest info: u64=-1")
+   (vec "selftest-u64" "smoke" "selftest info: u64=0")
+   (vec "selftest-fused-low" "smoke" "max_fused_rows=0")
+   (vec "selftest-fused-high" "smoke" "max_fused_rows=65")
+   (vec "selftest-dma0" "smoke" "peer_dma_qualified=0")
+   (vec "minfo-arch" "smoke" "arch is not Qwen3")
+   (vec "minfo-quant" "smoke" "quant_mode is not BF16")
+   (vec "minfo-blocks" "smoke" "too few KV blocks")
+   (vec "minfo-capacity" "smoke" "KV capacity is not blocks")
+   (vec "minfo-vocab" "smoke" "vocabulary of 12")
+   (vec "desc-null" "smoke" "get_desc_buf returned NULL")
+   (vec "result-null" "smoke" "get_result_buf returned NULL")
+   (vec "launch-rc" "smoke" "launch failed")
+   (vec "wait-rc" "smoke" "wait failed")
+   (vec "parity-rc" "smoke" "verify_tp_parity failed")
+   (vec "parity-mismatch" "smoke" "mismatch_bits=3")
+   (vec "parity-nonfinite" "smoke" "nonfinite_count=2")
+   (vec "parity-nowrite" "smoke" "mismatch_bits=-1")
+   (vec "outputs-short" "smoke" "outputs for")
+   (vec "outputs-nowrite" "smoke" "-1 outputs for")
+   (vec "token-nowrite" "smoke" "outside the vocabulary: {")
+   (vec "tpinfo-nowrite" "smoke" "left AsTpInfo fields unwritten")
+   (vec "tpinfo-p2p-nowrite" "smoke" "left AsTpInfo fields unwritten")
+   (vec "tp-info-nowrite" "sampler" "left AsTpInfo fields unwritten")
+   (vec "tp-info-nowrite" "llama" "left AsTpInfo fields unwritten")
+   (vec "minfo-weight-nowrite" "llama" "left out weight_bytes")
+   (vec "minfo-kv-nowrite" "llama" "left out kv_cache_bytes")
+   (vec "minfo-load-nan" "llama" "load_time_ms is not finite")
+   (vec "outputs-long" "smoke" "outputs for")
+   (vec "token-oob" "smoke" "outside the vocabulary")
+   (vec "token-negative" "smoke" "outside the vocabulary")
+   (vec "minfo-capacity-small" "llama" "below 8192")
+   (vec "logits-nan" "llama" "non-finite logits")
+   (vec "logits-inf" "llama" "non-finite logits")
+   (vec "logits-nowrite" "llama" "non-finite logits")
+   (vec "logits-partial" "llama" "non-finite logits")
+   (vec "logits-rc" "llama" "copy_logits_fp32(row=0, V=128256) failed")
+   (vec "tp-info-rc" "llama" "get_tp_info failed")
+   (vec "logits-zero-ok" "routing" "should fail after zero-logit")
+   (vec "token-small-prefill" "routing" "small prefill mismatch")
+   (vec "token-small-decode" "routing" "small decode mismatch")
+   (vec "sched-small" "routing" "small B=1: expected sched=")
+   (vec "sched-large" "routing" "large B=48: expected sched=")
+   (vec "token-large-decode" "routing" "large decode mismatch")
+   (vec "token-m33" "routing" "eager M=33 diverged")
+   (vec "no-graph" "routing" "did NOT execute captured decode graph")
+   (vec "token-dup" "routing" "duplicate logits rows disagreed")
+   (vec "token-mismatch" "b24" "B=24 prefill diverged")
+   (vec "token-b24-decode" "b24" "diverged across rows")
+   (vec "sched" "b24" "forced into bucket 48, got 0")
+   (vec "create-forced" "no_p2p" "must fail closed")
+   (vec "selftest-dma" "no_p2p" "expected peer_dma_qualified==0")
+   (vec "tpinfo-p2p" "no_p2p" "Expected p2p_all_pairs==0")
+   (vec "tpinfo-p2p" "no_dma" "expected p2p_all_pairs==1")
+   (vec "tpinfo-mb" "no_dma" "mb=2 must be disabled")
+   (vec "sched-small" "no_p2p" "small decode was not fused")
+   (vec "sched-large" "no_p2p" "expected AS_TP_SCHED_HOST_DMA")
+   (vec "clear-rc" "race" "clear_seq_slot failed")
+   (vec "tpinfo-p2p" "san" "not qualified (no P2P)")
+   (vec "tpinfo-mb" "san" "PeerDMA mb=2 not qualified")
+   (vec "sched" "san" "sanitizer P2PFused_B1: sched=0")
+   (vec "timeout-ok" "cabi" "Expected collective timeout")
+   (vec "poison-lost" "cabi" "Expected poisoned==1")
+   (vec "accept-301" "cabi" "Expected rc=-301")
+   (vec "launch-m33" "routing" "_eager_M33 launch failed")
+   (vec "wait-m33" "routing" "_eager_M33 wait failed")
+   (vec "launch-dup" "routing" "_dup_logits launch failed")
+   (vec "wait-dup" "routing" "_dup_logits wait failed")
+   (vec "token-dup-ref" "routing" "duplicate logits rows disagreed")
+   (vec "launch-cascade" "race" "cascade prefill launch failed")
+   (vec "wait-cascade" "race" "cascade prefill wait failed")
+   (vec "minfo-arch" "llama" "arch is not Llama3")
+   (vec "minfo-quant" "llama" "quant_mode is not AWQ")
+   (vec "tpinfo-tp" "llama" "tp_size is not 2")
+   (vec "minfo-capacity" "llama" "KV capacity is not blocks")
+   (vec "selftest-u64" "no_p2p" "u64 atomicity self-test not OK")
+   (vec "timeout-slow" "cabi" "drain exceeded bound")))
+;; The sampler's defects, kept apart because there are as many as the rest together.
+(def- sampler-faults () -> (list any)
+  (list
+   (vec "sample-rc" "sampler" "test_sample_rows failed")
+   (vec "sample-nonfinite" "sampler" "did not return -1")
+   (vec "sample-partial" "sampler" "finite survivor")
+   (vec "sample-uf-fast" "sampler" "selected zero-weight")
+   (vec "sample-uf-fast-deg" "sampler" "degenerate")
+   (vec "sample-uf-fb" "sampler" "selected zero-weight")
+   (vec "sample-uf-fb-deg" "sampler" "degenerate")
+   (vec "sample-ext16" "sampler" "extreme finite BF16 logits failed on the fast")
+   (vec "sample-ext1k" "sampler" "extreme finite BF16 logits failed on the fallback")
+   (vec "sample-eq16" "sampler" "top_p=0.49 fast path")
+   (vec "sample-eq1k0" "sampler" "top_p=0.49 fallback (top_k=0)")
+   (vec "sample-eq1k512" "sampler" "top_p=0.49 fallback (top_k=512)")
+   (vec "sample-tp-fast" "sampler" "top_p=0.99995 fast")
+   (vec "sample-tp-fb" "sampler" "top_p=0.99995 fallback")
+   (vec "sample-k1" "sampler" "top_k==1")
+   (vec "sample-k256" "sampler" "top_k==256")
+   (vec "sample-k512" "sampler" "top_k==512")
+   (vec "sample-k2" "sampler" "escaped {3, 4}")
+   (vec "sample-k2-deg" "sampler" "tie-break was degenerate")
+   (vec "sample-ml" "sampler" "outside exact 192-token")
+   (vec "sample-ml-tier0" "sampler" "never drew the 0.0")
+   (vec "sample-ml-tier1" "sampler" "never drew the -1e-7")
+   (vec "create-struct-size" "sampler" "bad struct_size=")
+   (vec "create-abi" "sampler" "bad abi_version=")
+   (vec "create-tp" "sampler" "tp_size=0 to fail closed")
+   (vec "create-util" "sampler" "gpu_mem_util=")
+   (vec "ffi-tp" "sampler" "FFI tp_size int64 overflow")
+   (vec "ffi-util" "sampler" "FFI util_milli int64 overflow")
+   (vec "ffi-mode" "sampler" "FFI transport int64 overflow")
+   (vec "ffi-mb" "sampler" "FFI enable_mb int64 overflow")
+   (vec "create-rope" "sampler" "rope_theta=1e-38")
+   (vec "logits-prefix" "sampler" "prefix mismatch")
+   (vec "accept-7" "sampler" "rc=-7 for duplicate")
+   (vec "accept-8" "sampler" "rc=-8 for unmapped")
+   (vec "accept-10" "sampler" "rc=-10 for prefill")
+   (vec "accept-13" "sampler" "rc=-13")
+   (vec "accept-14" "sampler" "rc=-14")
+   (vec "accept-15" "sampler" "rc=-15")
+   (vec "clear-rc" "sampler" "clearing seq_slot=0 failed")
+   (vec "accept-12" "sampler" "launching into InFlight")
+   (vec "accept-clear-12" "sampler" "clearing active InFlight")
+   (vec "accept-2" "sampler" "while InFlight")
+   (vec "tpinfo-poisoned" "sampler" "poisoned engine")
+   (vec "token-stochastic" "sampler" "Philox determinism failed")
+   (vec "gather-r0" "sampler" "missed the rank 0")
+   (vec "launch-released" "sampler" "Write into released block failed")
+   (vec "wait-released" "sampler" "released-block write failed")
+   (vec "launch-inflight" "sampler" "in-flight setup launch failed")
+   (vec "wait-inflight" "sampler" "in-flight slot failed")
+   (vec "gather-r1" "sampler" "missed the rank 1")))
+;; Each defect must fail its case, name its check, and report no result.
+(def- check-faults ((dir str) (xs (list any))) -> bool (!fs !exec)
+  (or (null xs)
+      (let* ((f (car xs))
+             (done (run-case dir (case-of (at f 1) (cases))
+                             (list (cons "AS_GATE_FAULT" (at f 0)))))
+             (r (at done 0)))
+        (require (and (fx= (at r 0) 1) (holds-p (at r 2) (at f 2))
+                      (not (holds-p (at r 1) "_JSON:")) (not (holds-p (at r 1) "[PASS]")))
+                 (cat "fault " (at f 0) " in " (at f 1) ": status " (str (at r 0))
+                      "\n" (at r 1) (at r 2)))
+        (check-faults dir (cdr xs)))))
+
+;; ---- Layout, loading and the driver ----
+;; The layout the program claims, against offsetof on the real header.
+(def- check-layout ((dir str)) -> bool (!fs !exec)
+  (write-file (cat dir "/layout.c")
+              (cat "#include <stdio.h>\n#include <stddef.h>\n#include \"alien_serve_cuda.h\"\n"
+                   "#define P(s,f) printf(\"%zu \",offsetof(s,f))\n"
+                   "int main(){printf(\"%zu %zu %zu %zu %zu \",sizeof(AsModelInfo),sizeof(AsStepDesc),"
+                   "sizeof(AsStepResult),sizeof(AsTpConfig),sizeof(AsTpInfo));\n"
+                   "P(AsModelInfo,arch);P(AsModelInfo,quant_mode);P(AsModelInfo,num_hidden_layers);"
+                   "P(AsModelInfo,vocab_size);P(AsModelInfo,num_kv_blocks);P(AsModelInfo,kv_capacity_tokens);"
+                   "P(AsModelInfo,weight_bytes);P(AsModelInfo,kv_cache_bytes);P(AsModelInfo,load_time_ms);"
+                   "P(AsModelInfo,graph_capture_ms);\n"
+                   "P(AsStepDesc,slot);P(AsStepDesc,is_pure_decode);P(AsStepDesc,num_tokens);"
+                   "P(AsStepDesc,num_decode_rows);P(AsStepDesc,num_prefill_seqs);P(AsStepDesc,num_logits_rows);"
+                   "P(AsStepDesc,num_block_deltas);P(AsStepDesc,max_kv_len);P(AsStepDesc,token_ids);"
+                   "P(AsStepDesc,token_pos);P(AsStepDesc,token_seq_slot);P(AsStepDesc,token_prev_out);"
+                   "P(AsStepDesc,decode_seq_slot);P(AsStepDesc,decode_kv_len);P(AsStepDesc,prefill_seq_slot);"
+                   "P(AsStepDesc,prefill_tok_off);P(AsStepDesc,prefill_tok_len);P(AsStepDesc,prefill_kv_len);"
+                   "P(AsStepDesc,logits_tok_idx);P(AsStepDesc,sample_temp);P(AsStepDesc,sample_top_p);"
+                   "P(AsStepDesc,sample_top_k);P(AsStepDesc,sample_seed);P(AsStepDesc,sample_abs_pos);"
+                   "P(AsStepDesc,block_deltas);\n"
+                   "P(AsStepResult,num_outputs);P(AsStepResult,sampled_tokens);"
+                   "P(AsTpConfig,struct_size);P(AsTpConfig,device_ids);P(AsTpConfig,ar_cutoff_bytes);"
+                   "P(AsTpConfig,timeout_ms);P(AsTpInfo,tp_size);P(AsTpInfo,mb_overlap_enabled);"
+                   "P(AsTpInfo,p2p_all_pairs);P(AsTpInfo,poisoned);P(AsTpInfo,last_step_transport);"
+                   "P(AsTpInfo,last_step_schedule);P(AsTpInfo,total_gpu_mem_bytes);printf(\"\\n\");return 0;}\n"))
+  (run! (list "cc" "-Iext/ml/serve" (cat dir "/layout.c") "-o" (cat dir "/layout")) "compiling the layout check")
+  (let ((want (s/trim (at (run! (list (cat dir "/layout")) "the layout check") 1)))
+        (got (s/trim (at (run! (list (cat dir "/engine") "layout") "the program's layout") 1))))
+    (require (equal want got) (cat "C-ABI layout:\nheader " want "\nprogram " got))))
+;; A preloaded copy of one function supplies nothing, and a library missing a symbol or
+;; missing altogether fails at load rather than certifying something else.
+(def- check-loading ((dir str)) -> bool (!fs !exec)
+  (write-file (cat dir "/stub.c")
+              "int as_engine_verify_tp_parity(void*e,int a,int b,int*m,int*n){*m=0;*n=0;return 0;}\n")
+  (run! (list "cc" "-shared" "-fPIC" (cat dir "/stub.c") "-o" (cat dir "/stub.so")) "the preload stub")
+  (run! (list "cc" "-shared" "-fPIC" "-x" "c" "/dev/null" "-o" (cat dir "/empty.so")) "the empty library")
+  (let* ((smoke (case-of "smoke" (cases)))
+         (pre (at (run-case dir smoke (list (cons "AS_GATE_FAULT" "parity-mismatch")
+                                            (cons "LD_PRELOAD" (cat dir "/stub.so")))) 0)))
+    (require (and (fx= (at pre 0) 1) (holds-p (at pre 2) "mismatch_bits=3"))
+             (cat "a preloaded verifier stood in for the engine's: " (at pre 1) (at pre 2))))
+  (each-devices dir (list (vec "0, 1," 0 "") (vec "0,1,2,3,4,5,6,7,8" 1 "at most 8 device ids, not 9")))
+  (each-library dir (list (vec "empty.so" "has no as_engine_create")
+                          (vec "missing.so" "cannot open the engine library"))))
+(def- each-library ((dir str) (xs (list any))) -> bool (!fs !exec)
+  (or (null xs)
+      (let ((r (sh/exec-cmd (list "timeout" "-k" "2" "60" (cat dir "/engine") "smoke"
+                                  (cat dir "/" (at (car xs) 0)) (cat dir "/models") "Qwen3-8B"
+                                  "" "10,20" "") "")))
+        (require (and (fx= (at r 0) 1) (holds-p (at r 2) (at (car xs) 1)))
+                 (cat (at (car xs) 0) ": " (at r 1) (at r 2)))
+        (each-library dir (cdr xs)))))
+;; Device lists for smoke: a trailing comma is fine, and more ids than the C struct holds are refused.
+(def- each-devices ((dir str) (xs (list any))) -> bool (!fs !exec)
+  (or (null xs)
+      (let ((r (sh/exec-cmd (list "timeout" "-k" "2" "60" (cat dir "/engine") "smoke" (cat dir "/libalien_serve_cuda.so")
+                                  (cat dir "/models") "Qwen3-8B" (at (car xs) 0) "10,20,30" "") "")))
+        (require (and (fx= (at r 0) (at (car xs) 1)) (holds-p (at r 2) (at (car xs) 2)))
+                 (cat "devices " (at (car xs) 0) ": " (at r 1) (at r 2)))
+        (each-devices dir (cdr xs)))))
+;; Library stubs for the driver: a tokenizer with fixed ids, and nothing else. Encoding can
+;; also replace the named library, which is how the swap case proves the private copy.
+(def- write-stubs ((dir str)) -> bool !fs
+  (let ((stubs (cat dir "/stubs")))
+    (sh/mkdir-p (cat stubs "/safetensors"))
+    (write-file (cat stubs "/torch.py") "__version__='stub'\n")
+    (write-file (cat stubs "/numpy.py") "")
+    (write-file (cat stubs "/safetensors/__init__.py") "def safe_open(*a,**k): pass\n")
+    (write-file (cat stubs "/safetensors/torch.py") "def save_file(*a,**k): pass\n")
+    (write-file (cat stubs "/transformers.py")
+                (cat "import os\nclass AutoTokenizer:\n"
+                     " @classmethod\n def from_pretrained(cls,d): return cls()\n"
+                     " def encode(self,p):\n"
+                     "  swap=os.environ.get('AS_GATE_SWAP_SO')\n"
+                     "  if swap: open(swap,'wb').write(b'not a library')\n"
+                     "  return [10,20,30,40,50,60,70,80,90,100]\n"
+                     " def decode(self,ids): return ' Tokyo' if os.environ.get('AS_GATE_TEXT','1')=='1' else ' Paris'\n"
+                     "class AutoModelForCausalLM: pass\n"))
+    (write-file (cat dir "/server")
+                (cat "#!/bin/sh\ncase \"$*\" in *--selftest-broker*) echo '[selftest-broker PASS]'; exit 0;; esac\n"
+                     "exit 2\n"))
+    t))
+;; Run the real Python command line with stubs in front of its imports.
+(def- driver ((dir str) (env (list any)) (args (list str))) -> any !exec
+  (sh/exec-env (append (list (cons "PYTHONPATH" (cat dir "/stubs"))
+                             (cons "AS_GATE_LOG" (cat dir "/log"))) env)
+               (append (list "timeout" "-k" "2" "300" "python3"
+                             "bench/ml/serve_scale/gate_a_oracle.py") args) ""))
+;; Racecheck refuses an engine list that names nothing or something unknown.
+(def- each-engines ((dir str) (bins (list any)) (xs (list str))) -> bool (!fs !exec)
+  (or (null xs)
+      (let ((r (driver dir (append bins (list (cons "AS_RACECHECK_ENGINES" (car xs))))
+                       (list "--subtest" "racecheck_step" "--models-dir" (cat dir "/models")
+                             "--so" (cat dir "/libalien_serve_cuda.so")))))
+        (require (and (fx= (at r 0) 1) (holds-p (at r 2) "unknown engine in"))
+                 (cat "racecheck engines " (car xs) ":\n" (at r 1) (at r 2)))
+        (each-engines dir bins (cdr xs)))))
+;; TERM to the driver ends the helper and whatever the helper leaves behind, and no further suite runs, also with
+;; --keep-going. This helper exits on TERM and leaves a sleeper in a process group of its own, as timeout(1) would.
+(def- check-cancel ((dir str)) -> bool (!fs !exec)
+  (let ((stub (cat dir "/leaver")) (pid (cat dir "/leaver.pid")))
+    (write-file stub (cat "#!/bin/bash\nset -m\nsleep 300 </dev/null >/dev/null 2>&1 &\necho $! >\"$LEAVER_PID.tmp\"\n"
+                          "mv \"$LEAVER_PID.tmp\" \"$LEAVER_PID\"\n[ -z \"$LEAVER_FAILS\" ] || exit 1\n"
+                          "trap 'exit 3' TERM\nwhile :; do sleep 0.1; done\n"))
+    (run! (list "chmod" "+x" stub) "the leaving helper")
+    (let ((r (sh/exec-env (list (cons "PYTHONPATH" (cat dir "/stubs")) (cons "LEAVER_PID" pid)
+                                (cons "ALIEN_GATE_A_ENGINE_BIN" stub) (cons "ALIEN_GATE_A_HTTP_BIN" (cat dir "/http")))
+                          (list "timeout" "-k" "2" "100" "bash" "-c"
+                                (cat "python3 bench/ml/serve_scale/gate_a_oracle.py --suite llama70b_smoke,routing_perturb --keep-going "
+                                     "--models-dir \"$1/models\" --so \"$1/libalien_serve_cuda.so\" & p=$!\n"
+                                     "for i in $(seq 1 600); do [ -s \"$LEAVER_PID\" ] && break; sleep 0.1; done\n"
+                                     "kill -s TERM \"$p\"; wait \"$p\"; echo \"status $?\"\n"
+                                     "c=$(cat \"$LEAVER_PID\"); for i in $(seq 1 50); do read -r _ _ s _ 2>/dev/null <\"/proc/$c/stat\" || s=Z; [ \"$s\" = Z ] && { echo gone; exit 0; }; sleep 0.1; done\n"
+                                     "kill -9 \"$c\"; echo alive\n") "bash" dir) "")))
+      (require (and (holds-p (at r 1) "status 143") (holds-p (at r 1) "gone") (not (holds-p (at r 1) "[FAIL]"))
+                    (not (holds-p (at r 1) "GATE A FAIL")))
+               (cat "cancelling the driver:\n" (at r 1) (at r 2))))))
+;; The same helper failing on its own. The sleeper has to be gone when the driver returns, with no signal involved, so
+;; no moment of a signal can keep it alive.
+(def- check-leftover ((dir str)) -> bool (!fs !exec !try)
+  (let* ((pid (cat dir "/leaver.pid"))
+         (r (driver dir (list (cons "LEAVER_PID" pid) (cons "LEAVER_FAILS" "1") (cons "ALIEN_GATE_A_ENGINE_BIN" (cat dir "/leaver")))
+                    (list "--suite" "llama70b_smoke" "--models-dir" (cat dir "/models") "--so" (cat dir "/libalien_serve_cuda.so"))))
+         (stat (sh/read-file-or (cat "/proc/" (s/trim (sh/read-file-or pid "0")) "/stat") "")))
+    (require (and (fx= (at r 0) 1) (or (equal stat "") (holds-p stat ") Z ")))
+             (cat "a failed helper left a process: " stat "\n" (at r 1) (at r 2)))))
+;; The driver compiles the engine program, certifies its private copy even when the named
+;; library is swapped under it, and keeps its suites, report and exit codes.
+(def- check-driver ((dir str)) -> bool (!io !fs !exec !try)
+  (if (null (sh/which "python3"))
+    (progn (print "[SKIP] gate_a_engine driver: python3 not found") t)
+    (progn
+      (write-stubs dir)
+      (run! (list "chmod" "+x" (cat dir "/server")) "the server stub")
+      (run! (list "cp" (cat dir "/libalien_serve_cuda.so") (cat dir "/driver.so")) "the driver library")
+      (let* ((want (s/bytes-to-hex (sha256 (read-file (cat dir "/driver.so")))))
+             ;; The driver's own temporary directory goes below a symbolic link here.
+             (_d (run! (list "mkdir" (cat dir "/real")) "a directory"))
+             (_l (run! (list "ln" "-s" "real" (cat dir "/link")) "a link to it"))
+             (r (driver dir (list (cons "AS_GATE_SWAP_SO" (cat dir "/driver.so")) (cons "TMPDIR" (cat dir "/link")))
+                        (list "--suite" "llama70b_smoke" "--models-dir" (cat dir "/models")
+                              "--so" (cat dir "/driver.so") "--out" (cat dir "/llama.json"))))
+             (report (sh/read-file-or (cat dir "/llama.json") "")))
+        (require (and (fx= (at r 0) 0) (holds-p (at r 1) "[PASS] Gate A llama70b_smoke")
+                      (holds-p report want) (holds-p report "\"decode_schedules\""))
+                 (cat "a library swapped after the driver copied it:\n" (at r 1) (at r 2) report)))
+      (let ((bins (list (cons "ALIEN_GATE_A_ENGINE_BIN" (cat dir "/engine"))
+                        (cons "ALIEN_GATE_A_HTTP_BIN" (cat dir "/http")))))
+        (let* ((r (driver dir bins
+                          (list "--suite" "routing_perturb,sampler_abi"
+                                "--models-dir" (cat dir "/models") "--bin" (cat dir "/server")
+                                "--so" (cat dir "/libalien_serve_cuda.so")
+                                "--out" (cat dir "/gate.json"))))
+               (report (sh/read-file-or (cat dir "/gate.json") "")))
+          (require (and (fx= (at r 0) 0) (holds-p (at r 1) "2/2 SUITES PASSED")
+                        (holds-p report "\"jitter_matrix\"") (holds-p report "\"cli_tp4_rc\":2"))
+                   (cat "routing and sampler through the driver:\n" (at r 1) (at r 2))))
+        (let ((r (driver dir (append bins (list (cons "AS_GATE_FAULT" "parity-mismatch")))
+                         (list "--suite" "llama70b_smoke" "--keep-going"
+                               "--models-dir" (cat dir "/models")
+                               "--so" (cat dir "/libalien_serve_cuda.so")
+                               "--out" (cat dir "/fail.json")))))
+          (require (and (fx= (at r 0) 1) (holds-p (at r 1) "[FAIL] Gate A llama70b_smoke")
+                        (holds-p (sh/read-file-or (cat dir "/fail.json") "") "\"status\":\"FAIL\""))
+                   (cat "a failing engine suite under --keep-going:\n" (at r 1) (at r 2))))
+        ;; The library appears only while the driver tokenizes, too late to be the one that was hashed.
+        (let ((r (driver dir (append bins (list (cons "AS_GATE_SWAP_SO" (cat dir "/late.so"))))
+                         (list "--suite" "llama70b_smoke" "--models-dir" (cat dir "/models") "--so" (cat dir "/late.so")))))
+          (require (and (fx= (at r 0) 1) (holds-p (at r 2) "engine library not found when the gate started"))
+                   (cat "a library that appears late:\n" (at r 1) (at r 2))))
+        (let ((r (driver dir (append bins (list (cons "AS_GATE_SWAP_SO" (cat dir "/late2.so"))))
+                         (list "--subtest" "routing_matrix" "--models-dir" (cat dir "/models") "--so" (cat dir "/late2.so")))))
+          (require (and (fx= (at r 0) 1) (holds-p (at r 2) "engine library not found when the gate started"))
+                   (cat "a library that appears late, in a subtest:\n" (at r 1) (at r 2))))
+        (let ((r (driver dir bins (list "--suite" "sanitizer" "--sanitizer-tools" "," "--models-dir" (cat dir "/models")
+                                        "--so" (cat dir "/libalien_serve_cuda.so")))))
+          (require (and (fx= (at r 0) 1) (holds-p (at r 2) "no sanitizer tool named"))
+                   (cat "no sanitizer tools:\n" (at r 1) (at r 2))))
+        (each-engines dir bins (list "" "auto,hostt,tp1"))
+        ;; The reference worker doesn't need the library, so one that can't be read doesn't matter to it.
+        (run! (list "chmod" "000" (cat dir "/driver.so")) "an unreadable library")
+        (let ((r (driver dir nil (list "--subtest" "pt_ref" "--models-dir" (cat dir "/models") "--so" (cat dir "/driver.so")))))
+          (require (not (holds-p (at r 2) "Permission")) (cat "the reference worker opened the library:\n" (at r 2))))
+        (check-cancel dir)
+        (check-leftover dir)
+        (let ((r (driver dir (append bins (list (cons "AS_GATE_TEXT" "0")))
+                         (list "--suite" "llama70b_smoke" "--models-dir" (cat dir "/models")
+                               "--so" (cat dir "/libalien_serve_cuda.so")))))
+          (require (and (not (fx= (at r 0) 0)) (holds-p (at r 2) "incoherent continuation"))
+                   (cat "incoherent text:\n" (at r 1) (at r 2))))
+        (let ((r (driver dir bins
+                         (list "--subtest" "routing_matrix" "--models-dir" (cat dir "/models")
+                               "--so" (cat dir "/libalien_serve_cuda.so")))))
+          (require (and (fx= (at r 0) 0) (holds-p (at r 1) "SUBTEST_JSON:"))
+                   (cat "a standalone subtest:\n" (at r 1) (at r 2))))))))
+
+;; Build the mock and both programs, then run everything.
+(def- check-program ((dir str)) -> bool (!io !fs !exec !try)
+  (each-model dir (list "Qwen3-8B" "Qwen3-32B" "Qwen3-32B-AWQ" "Llama-3.1-70B-Instruct-AWQ"))
+  (sh/mkdir-p (cat dir "/patched"))
+  (write-file (cat dir "/patched/config.json") "{\"rope_theta\": 1e-38}")
+  (run! (list "build/alien" "--lib" "-O2" "--lib-dir" "lib"
+              "--file" "tests/ml/serve_scale/gate_a_engine_mock.aln"
+              "--link-shared" (cat dir "/libalien_serve_cuda.so")) "building the mock")
+  (run! (list "build/alien" "-O2" "--lib-dir" "lib" "--lib-dir" "bench/ml/serve"
+              "--file" "bench/ml/serve_scale/gate_a_engine.aln"
+              "--out-obj" (cat dir "/engine.o")) "building the engine program")
+  (run! (list "cc" "-O2" (cat dir "/engine.o") "-ldl" "-lpthread" "-lm" "-o" (cat dir "/engine"))
+        "linking the engine program")
+  (run! (list "build/alien" "--acr" "-O2" "--lib-dir" "lib" "--lib-dir" "bench/ml/serve"
+              "--file" "bench/ml/serve_scale/gate_a_http_process.aln"
+              "--bin" (cat dir "/http")) "building the orchestrator")
+  (check-layout dir)
+  (check-cases dir (cases))
+  (check-faults dir (append (faults) (sampler-faults)))
+  (check-loading dir)
+  (check-driver dir))
+(def- each-model ((dir str) (xs (list str))) -> bool !fs
+  (or (null xs)
+      (progn (sh/mkdir-p (cat dir "/models/" (car xs)))
+             (write-file (cat dir "/models/" (car xs) "/config.json") "{\"rope_theta\": 1000000.0}")
+             (each-model dir (cdr xs)))))
+;; True when cc can really link a program and a shared object here.
+(def- cc-works-p ((dir str)) -> bool (!fs !exec)
+  (progn
+    (write-file (cat dir "/probe.c") "int gate_probe(void){return 1;} int main(void){return 0;}\n")
+    (and (fx= (at (sh/exec-cmd (list "cc" "-shared" "-fPIC" (cat dir "/probe.c")
+                                     "-o" (cat dir "/probe.so")) "") 0) 0)
+         (fx= (at (sh/exec-cmd (list "cc" (cat dir "/probe.c") "-ldl" "-lpthread" "-lm"
+                                     "-o" (cat dir "/probe")) "") 0) 0))))
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((tmp (or (sh/mktemp-dir "as_gate_engine_test") (error "cannot create a test directory")))
+         (r (rio/try-result
+             (lambda () -> bool
+               (if (not (and (sh/file-p "/proc/self/maps") (cc-works-p tmp)))
+                 (progn (print "[SKIP] gate_a_engine_test: needs Linux with /proc and a working cc") nil)
+                 (progn (check-program tmp) t))))))
+    (sh/rm-rf tmp)
+    (match r
+      ((res/Ok ran) (if ran (print "gate_a_engine_test: PASS") nil) 0)
+      ((res/Err e) (print-err e) 1))))
