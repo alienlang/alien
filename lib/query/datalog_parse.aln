@@ -90,20 +90,41 @@
           ((fx= (byte src (fx+ p 1)) 47) (fx+ p 2))
           (t (skip-block-comment src (fx+ p 1) n))))))
 
-  ;; Skips whitespace and %, //, /* */ comments using carry-free 8-byte SWAR; returns -1 on unterminated comment.
+  ;; Skips whitespace and %, //, /* */ comments; returns -1 on an unterminated block comment. Runs of two
+  ;; or more whitespace bytes use the 8-byte SWAR skipper.
   (def- skip-ws-comments ((src str) (i i64) (n i64)) -> i64
     (if (fx>= i n) i
       (let ((c (byte src i)))
         (cond
-          ((fx> c 47) i)
-          ((ws-byte? c) (skip-ws-comments src (skip-ws-8 src (fx+ i 1) n) n))
-          ((fx= c 37) (skip-ws-comments src (skip-line-comment src (fx+ i 1) n) n))
-          ((and (fx= c 47) (fx< 1 (fx- n i)) (fx= (byte src (fx+ i 1)) 47))
-           (skip-ws-comments src (skip-line-comment src (fx+ i 2) n) n))
-          ((and (fx= c 47) (fx< 1 (fx- n i)) (fx= (byte src (fx+ i 1)) 42))
-           (let ((nx (skip-block-comment src (fx+ i 2) n)))
-             (if (fx< nx 0) -1 (skip-ws-comments src nx n))))
+          ((fx> c 32)
+           (cond
+             ((fx= c 37) (skip-ws-comments src (skip-line-comment src (fx+ i 1) n) n))
+             ((and (fx= c 47) (fx< 1 (fx- n i)))
+              (let ((c2 (byte src (fx+ i 1))))
+                (cond
+                  ((fx= c2 47) (skip-ws-comments src (skip-line-comment src (fx+ i 2) n) n))
+                  ((fx= c2 42)
+                   (let ((nx (skip-block-comment src (fx+ i 2) n)))
+                     (if (fx< nx 0) -1 (skip-ws-comments src nx n))))
+                  (t i))))
+             (t i)))
+          ((ws-byte? c)
+           (let ((j (fx+ i 1)))
+             (skip-ws-comments src (if (and (fx< j n) (fx<= (byte src j) 32)) (skip-ws-8 src j n) j) n)))
           (t i)))))
+
+  ;; skip-ws-comments with an inline exit when the byte at p cannot start whitespace or a comment.
+  (defmacro skip-peek (src p n)
+    `(let ((sp--p ,p))
+       (if (and (fx< sp--p ,n) (fx> (byte ,src sp--p) 37) (not (fx= (byte ,src sp--p) 47))) sp--p
+         (skip-ws-comments ,src sp--p ,n))))
+
+  ;; skip-ws-comments with an inline exit for the usual gap before an argument: at most one space, then a
+  ;; letter, digit or underscore.
+  (defmacro skip-gap (src p n)
+    `(let* ((sg--p ,p)
+            (sg--q (if (and (fx< sg--p ,n) (fx= (byte ,src sg--p) 32)) (fx+ sg--p 1) sg--p)))
+       (if (and (fx< sg--q ,n) (fx> (byte ,src sg--q) 47)) sg--q (skip-ws-comments ,src sg--q ,n))))
 
   ;; Carry-free 8-byte u64 SWAR identifier scanner over src[i..n).
   (def- scan-ident ((src str) (i i64) (n i64)) -> i64
@@ -113,6 +134,11 @@
          (if (u64= bad 0) (scan-ident src (fx+ i 8) n) (fx+ i (fxshr (i64-ctz bad) 3)))))
       ((and (fx< i n) (ident-cont? (byte src i))) (scan-ident src (fx+ i 1) n))
       (t i)))
+
+  ;; scan-ident with an inline exit for names that end right at p.
+  (defmacro ident-end (src p n)
+    `(let ((ie--p ,p))
+       (if (and (fx< ie--p ,n) (fx< (byte ,src ie--p) 48)) ie--p (scan-ident ,src ie--p ,n))))
 
   ;; Single-pass carry-free 8-byte u64 SWAR scanner for next NUL, '"', or '\\' in src[i..n).
   (def- scan-str-stop ((src str) (i i64) (n i64)) -> i64
@@ -136,13 +162,13 @@
                  ((s1 !strbuf) (strbuf-push-byte! sb ch)))
             (if (fx>= i n)
               (values "" i (parse-err i "unterminated string literal"))
-              (let ((p (scan-str-stop src i n)))
+              (let ((p (if (fx= (byte src i) 92) i (scan-str-stop src i n))))
                 (if (fx>= p n)
                   (values "" n (parse-err n "unterminated string literal"))
                   (let ((c (byte src p)))
                     (if (fx= c 0)
                       (values "" p (parse-err p "NUL byte in string literal"))
-                      (let (((s2 !strbuf) (if (fx> p i) (strbuf-push-str! s1 (sub src i p)) s1)))
+                      (let (((s2 !strbuf) (if (fx> p i) (strbuf-push-slice! s1 src i p) s1)))
                         (if (fx= c 34)
                           (values (strbuf-to-str s2) (fx+ p 1) nil)
                           (scan-string-sb src p n s2)))))))))))))
@@ -160,21 +186,30 @@
               ((fx= c 34) (values (sub src i p) (fx+ p 1) nil))
               (t
                (let* (((sb0 !strbuf) (strbuf-new (fx+ (fx- p i) 32)))
-                      ((sb1 !strbuf) (if (fx> p i) (strbuf-push-str! sb0 (sub src i p)) sb0)))
+                      ((sb1 !strbuf) (if (fx> p i) (strbuf-push-slice! sb0 src i p) sb0)))
                  (scan-string-sb src p n sb1)))))))))
 
-  ;; Parses unsigned decimal digits with 4-byte SWAR chunks and exact 61-bit fixnum overflow diagnostics.
+  ;; Multiplies acc by 10^k.
+  (def- scale10 ((acc i64) (k i64)) -> i64 (if (fx<= k 0) acc (scale10 (fx* acc 10) (fx- k 1))))
+
+  ;; Parses unsigned decimal digits, up to 8 per step with u64 SWAR while acc is far from overflow, then one
+  ;; at a time with exact 61-bit fixnum overflow diagnostics.
   (def- scan-int-digits ((src str) (i i64) (n i64) (neg bool) (acc i64)) -> (values i64 i64 (? str))
     (cond
-      ((and (fx<= 4 (fx- n i)) (fx<= acc 11529215046068)
-            (let* ((w (bytes-u32-at src i))
-                   (lo (fxand w 2139062143)))
-              (fx= (fxand (fxand (fxand (fx+ lo 1347440720) (fxxor (fx+ lo 1179010630) -1)) (fxxor w -1)) 2155905152)
-                   2155905152)))
-       (let* ((d (fx- (bytes-u32-at src i) 808464432))
-              (p (fx+ (fx* (fxand d 16711935) 10) (fxand (fxshr d 8) 16711935)))
-              (v4 (fx+ (fx* (fxand p 65535) 100) (fxshr p 16))))
-         (scan-int-digits src (fx+ i 4) n neg (fx+ (fx* acc 10000) v4))))
+      ((and (fx<= 8 (fx- n i)) (fx<= acc 11529215045))
+       (let* ((x (u64-xor (bytes-u64-at src i) (dl-u64-splat 48)))
+              (bad (u64-and (u64-or (u64+ x (dl-u64-splat 118)) x) (dl-u64-splat 128)))
+              (k (if (u64= bad 0) 8 (fxshr (i64-ctz bad) 3))))
+         (if (fx= k 0)
+           (values (if neg (fx- 0 acc) acc) i nil)
+           (let* ((a (u64-shl x (fx- 64 (fxshl k 3))))
+                  (b (u64-and (u64+ (u64* a 10) (u64-shr a 8)) 71777214294589695))
+                  (c (u64-and (u64+ (u64* b 100) (u64-shr b 16)) 281470681808895))
+                  (v (fx+ (if (fx= acc 0) 0 (scale10 acc k))
+                          (ast/lim-i64 (u64-and (u64+ (u64* c 10000) (u64-shr c 32)) 4294967295)))))
+             (if (fx< k 8)
+               (values (if neg (fx- 0 v) v) (fx+ i k) nil)
+               (scan-int-digits src (fx+ i 8) n neg v))))))
       ((or (fx>= i n) (not (digit-byte? (byte src i))))
        (values (if neg (fx- 0 acc) acc) i nil))
       (t
@@ -201,16 +236,21 @@
   ;; Zero-reverse vector materializers (eliminating apply vec / reverse allocs)
   ;; ---------------------------------------------------------------------------
 
-  ;; Fills dst[i..0] from newest-first list of DlVal.
-  (def- rfill-val ((xs (list ast/DlVal)) (i i64) (dst (!vec ast/DlVal))) -> (vec ast/DlVal)
-    (if (null xs) dst (rfill-val (cdr xs) (fx- i 1) (vec-set dst i (car xs)))))
+  ;; Copies xs into a vector, with an inline case for one and two elements.
+  (def- (list->vec a) ((xs (list a))) -> (vec a)
+    (if (null xs) (vec)
+      (let ((r (cdr xs)))
+        (cond
+          ((null r) (vec (car xs)))
+          ((null (cdr r)) (vec (car xs) (car r)))
+          (t (apply vec xs))))))
 
-  ;; Materializes a newest-first list of k DlVals into source-order vector (fast paths for arity 1..2).
-  (def- rlist->vec-val ((xs (list ast/DlVal)) (k i64)) -> (vec ast/DlVal)
+  ;; Materializes a non-empty newest-first list of k elements into a source-order vector.
+  (def- (rlist->vec a) ((xs (list a)) (k i64)) -> (vec a)
     (cond
       ((fx= k 1) (vec (car xs)))
       ((fx= k 2) (vec (cadr xs) (car xs)))
-      (t (rfill-val xs (fx- k 1) (vec-make k (ast/DlInt 0))))))
+      (t (apply vec (reverse xs)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Unboxed recursive-descent parser (zero ParseCtx / Result / pair boxing)
@@ -238,7 +278,7 @@
       (values (ast/DlConst (ast/DlInt 0)) p anon (parse-err p "unexpected end of input while parsing term"))
       (let ((ch (byte src p)))
         (if (or (upper-byte? ch) (fx= ch 95))
-          (let ((e (scan-ident src (fx+ p 1) n)))
+          (let ((e (ident-end src (fx+ p 1) n)))
             (if (and (fx= (fx- e p) 1) (fx= ch 95))
               (values (ast/DlVar (cat (if allow-wild-pos "$w" "$u") (str anon))) e (fx+ anon 1) nil)
               (values (ast/DlVar (sub src p e)) e anon nil)))
@@ -248,29 +288,29 @@
               (values (ast/DlConst (ast/DlInt 0)) p anon (parse-err p "expected term"))))))))
 
   ;; Fast-path ground-fact argument parser (zero HTTerm/DlConst alloc); returns next-p = -1 if non-ground.
-  (def- parse-fact-args ((src str) (n i64) (p i64) (max-ar i64) (cnt i64) (acc (list ast/DlVal)))
-    -> (values (vec ast/DlVal) i64 (? str))
-    (let ((p1 (skip-ws-comments src p n)))
+  ;; Recurses once per argument, at most max-ar (<= 64) deep, so the list needs no reversal.
+  (def- parse-fact-args ((src str) (n i64) (p i64) (max-ar i64) (cnt i64)) -> (values (list ast/DlVal) i64 (? str))
+    (let ((p1 (skip-gap src p n)))
       (cond
-        ((fx< p1 0) (values (vec) p (ubc-err p)))
-        ((and (fx= cnt 0) (fx< p1 n) (fx= (byte src p1) 41)) (values (vec) (fx+ p1 1) nil))
-        ((fx>= cnt max-ar) (values (vec) p1 (parse-err p1 "max-arity exceeded")))
-        ((fx>= p1 n) (values (vec) p1 (parse-err p1 "unexpected end of input while parsing term")))
+        ((fx< p1 0) (values nil p (ubc-err p)))
+        ((and (fx= cnt 0) (fx< p1 n) (fx= (byte src p1) 41)) (values nil (fx+ p1 1) nil))
+        ((fx>= cnt max-ar) (values nil p1 (parse-err p1 "max-arity exceeded")))
+        ((fx>= p1 n) (values nil p1 (parse-err p1 "unexpected end of input while parsing term")))
         (t
          (bind ((ok bool) (v ast/DlVal) (nx i64) (err (? str))) (parse-ground-at src n p1)
            (cond
-             ((not ok) (values (vec) -1 nil))
-             ((not (null err)) (values (vec) nx err))
+             ((not ok) (values nil -1 nil))
+             ((not (null err)) (values nil nx err))
              (t
-              (let ((p2 (skip-ws-comments src nx n)))
+              (let ((p2 (skip-peek src nx n)))
                 (cond
-                  ((fx< p2 0) (values (vec) nx (ubc-err nx)))
-                  ((and (fx< p2 n) (fx= (byte src p2) 40) (lower-byte? (byte src p1))) (values (vec) -1 nil))
+                  ((fx< p2 0) (values nil nx (ubc-err nx)))
+                  ((and (fx< p2 n) (fx= (byte src p2) 40) (lower-byte? (byte src p1))) (values nil -1 nil))
                   ((and (fx< p2 n) (fx= (byte src p2) 44))
-                   (parse-fact-args src n (fx+ p2 1) max-ar (fx+ cnt 1) (cons v acc)))
-                  ((and (fx< p2 n) (fx= (byte src p2) 41))
-                   (values (rlist->vec-val (cons v acc) (fx+ cnt 1)) (fx+ p2 1) nil))
-                  (t (values (vec) p2 (parse-err p2 "expected ',' or ')' in head"))))))))))))
+                   (bind ((vs (list ast/DlVal)) (px i64) (ex (? str))) (parse-fact-args src n (fx+ p2 1) max-ar (fx+ cnt 1))
+                     (values (cons v vs) px ex)))
+                  ((and (fx< p2 n) (fx= (byte src p2) 41)) (values (cons v nil) (fx+ p2 1) nil))
+                  (t (values nil p2 (parse-err p2 "expected ',' or ')' in head"))))))))))))
 
   ;; Parses aggregate argument `(Var)` after `nm(` at p3 (offset of '('), returning (values ht-or-nil next-p next-anon err).
   (def- parse-agg-tail ((src str) (n i64) (p0 i64) (p3 i64) (anon i64) (nm str))
@@ -299,7 +339,7 @@
   (def- parse-head-args ((src str) (n i64) (p i64) (anon i64) (max-ar i64)
                          (cnt i64) (acc (list ast/DlHeadTerm)))
     -> (values (vec ast/DlHeadTerm) i64 i64 (? str))
-    (let ((p1 (skip-ws-comments src p n)))
+    (let ((p1 (skip-gap src p n)))
       (cond
         ((fx< p1 0) (values (vec) p anon (ubc-err p)))
         ((and (fx= cnt 0) (fx< p1 n) (fx= (byte src p1) 41)) (values (vec) (fx+ p1 1) anon nil))
@@ -327,14 +367,14 @@
                      ((and (fx< p4 n) (fx= (byte src p4) 44))
                       (parse-head-args src n (fx+ p4 1) a4 max-ar (fx+ cnt 1) (cons ht acc)))
                      ((and (fx< p4 n) (fx= (byte src p4) 41))
-                      (values (apply vec (reverse (cons ht acc))) (fx+ p4 1) a4 nil))
+                      (values (rlist->vec (cons ht acc) (fx+ cnt 1)) (fx+ p4 1) a4 nil))
                      (t (values (vec) p4 a4 (parse-err p4 "expected ',' or ')' in head")))))))))))))
 
   ;; Parses comma-separated literal arguments after '(' up to ')', enforcing max-arity.
   (def- parse-term-args ((src str) (n i64) (p i64) (anon i64) (max-ar i64)
                          (allow-wild-pos bool) (cnt i64) (acc (list ast/DlTerm)))
     -> (values (vec ast/DlTerm) i64 i64 (? str))
-    (let ((p1 (skip-ws-comments src p n)))
+    (let ((p1 (skip-gap src p n)))
       (cond
         ((fx< p1 0) (values (vec) p anon (ubc-err p)))
         ((and (fx= cnt 0) (fx< p1 n) (fx= (byte src p1) 41)) (values (vec) (fx+ p1 1) anon nil))
@@ -343,13 +383,13 @@
          (bind ((tm ast/DlTerm) (p2 i64) (a2 i64) (e1 (? str))) (parse-term-at src n p1 anon allow-wild-pos)
            (if (not (null e1))
              (values (vec) p2 a2 e1)
-             (let ((p3 (skip-ws-comments src p2 n)))
+             (let ((p3 (skip-peek src p2 n)))
                (cond
                  ((fx< p3 0) (values (vec) p2 a2 (ubc-err p2)))
                  ((and (fx< p3 n) (fx= (byte src p3) 44))
                   (parse-term-args src n (fx+ p3 1) a2 max-ar allow-wild-pos (fx+ cnt 1) (cons tm acc)))
                  ((and (fx< p3 n) (fx= (byte src p3) 41))
-                  (values (apply vec (reverse (cons tm acc))) (fx+ p3 1) a2 nil))
+                  (values (rlist->vec (cons tm acc) (fx+ cnt 1)) (fx+ p3 1) a2 nil))
                  (t (values (vec) p3 a2 (parse-err p3 "expected ',' or ')' in literal")))))))))))
 
   ;; Parses a comparison operator (=, !=, <=, <, >=, >) and rhs term after already-skipped p1.
@@ -457,34 +497,50 @@
         ((ast/HTAgg _ _) "datalog: aggregate not allowed in ground fact")
         (_ (check-head-fact-err hargs (fx+ i 1) n)))))
 
-  ;; Parses statements (facts and rules) until EOF, checking rule and fact tuple caps.
+  ;; True iff src[p..p+i) equals s[0..i). Compares from the end, where similar names usually differ.
+  (def- name-at? ((src str) (p i64) (s str) (i i64)) -> bool
+    (cond
+      ((fx>= i 4)
+       (let ((j (fx- i 4)))
+         (if (fx= (bytes-u32-at src (fx+ p j)) (bytes-u32-at s j)) (name-at? src p s j) nil)))
+      ((fx<= i 0) t)
+      (t (let ((j (fx- i 1)))
+           (if (fx= (byte src (fx+ p j)) (byte s j)) (name-at? src p s j) nil)))))
+
+  ;; Parses statements (facts and rules) until EOF, checking rule and fact tuple caps. A statement whose
+  ;; predicate (of at most 32 bytes) repeats that of the last fact shares its string, so dl-stratify can
+  ;; skip repeated lookups.
   (def- parse-stmts ((src str) (n i64) (p i64) (anon i64) (lim ast/DatalogLimits)
                      (nfacts i64) (nrules i64) (facts (list ast/DlFact)) (rules (list ast/DlRule)))
     -> (r/Result ast/DlProgram str)
     (let ((p1 (skip-ws-comments src p n)))
       (cond
         ((fx< p1 0) (r/Err (ubc-err p)))
-        ((fx>= p1 n) (r/Ok (ast/make-dlprogram (reverse facts) (reverse rules))))
+        ((fx>= p1 n) (r/Ok (ast/make-dlprogram (if (null facts) nil (reverse facts)) (if (null rules) nil (reverse rules)))))
         ((not (lower-byte? (byte src p1))) (r/Err (parse-err p1 "expected lowercase identifier")))
         (t
          (let* ((e (scan-ident src (fx+ p1 1) n))
-                (pred (sub src p1 e))
-                (p2 (skip-ws-comments src e n))
+                (prev (if (null facts) "" (ast/dlfact-pred (car facts))))
+                (k (fx- e p1))
+                (pred (if (and (fx= (len prev) k) (fx<= k 32) (fx= (byte src (fx- e 1)) (byte prev (fx- k 1)))
+                               (name-at? src p1 prev (fx- k 1)))
+                        prev (sub src p1 e)))
+                (p2 (skip-peek src e n))
                 (max-ar (ast/lim-i64 (ast/dataloglimits-max-arity lim))))
            (cond
              ((fx< p2 0) (r/Err (ubc-err e)))
              ((or (fx>= p2 n) (not (fx= (byte src p2) 40))) (r/Err (parse-err p2 "expected '('")))
              (t
-              (bind ((fvals (vec ast/DlVal)) (p3 i64) (e1 (? str)))
-                    (parse-fact-args src n (fx+ p2 1) max-ar 0 nil)
-                (let ((p4f (if (and (null e1) (fx>= p3 0)) (skip-ws-comments src p3 n) -2)))
+              (bind ((fvals (list ast/DlVal)) (p3 i64) (e1 (? str)))
+                    (parse-fact-args src n (fx+ p2 1) max-ar 0)
+                (let ((p4f (if (and (null e1) (fx>= p3 0)) (skip-peek src p3 n) -2)))
                   (cond
                     ((not (null e1)) (r/Err e1))
                     ((and (fx>= p4f 0) (fx< p4f n) (fx= (byte src p4f) 46))
                      (if (fx>= nfacts (ast/lim-i64 (ast/dataloglimits-max-tuples lim)))
                        (r/Err "datalog: max-tuples exceeded while parsing facts")
                        (parse-stmts src n (fx+ p4f 1) anon lim (fx+ nfacts 1) nrules
-                         (cons (ast/make-dlfact pred fvals) facts) rules)))
+                         (cons (ast/make-dlfact pred (if (null fvals) (vec) (list->vec fvals))) facts) rules)))
                     (t
                      (bind ((hargs (vec ast/DlHeadTerm)) (p3h i64) (a3 i64) (eh (? str)))
                            (parse-head-args src n (fx+ p2 1) anon max-ar 0 nil)
@@ -536,317 +592,301 @@
   (def rule-has-agg? ((rl ast/DlRule)) -> bool
     (let ((ha (ast/dlrule-head-args rl))) (head-has-agg-loop ha 0 (vec-len ha))))
 
-  ;; Predicate table accumulator during program validation.
-  (struct PredReg (pmap (map str i64)) (metas (pvec ast/DlPredMeta)) (count i64))
-
-  ;; Registers predicate name with arity via single HAMT lookup, rejecting arity mismatches or budget overflow.
-  (def- reg-pred ((reg PredReg) (name str) (arity i64) (lim ast/DatalogLimits)) -> (r/Result PredReg str)
+  ;; Registers predicate name with arity via one HAMT lookup in pm, rejecting arity mismatches and budget
+  ;; overflow. metas lists every registered predicate, newest first. Returns (values pm metas meta err);
+  ;; meta describes name and is only meaningful when err is nil.
+  (def- reg-pred ((pm (map str ast/DlPredMeta)) (metas (list ast/DlPredMeta)) (name str) (arity i64)
+                  (lim ast/DatalogLimits))
+    -> (values (map str ast/DlPredMeta) (list ast/DlPredMeta) (? ast/DlPredMeta) (? str))
     (cond
-      ((fx= (len name) 0) (r/Err "datalog: empty predicate name"))
+      ((fx= (len name) 0) (values pm metas nil "datalog: empty predicate name"))
       ((fx> arity (ast/lim-i64 (ast/dataloglimits-max-arity lim)))
-       (r/Err (cat "datalog: max-arity exceeded for " name)))
+       (values pm metas nil (cat "datalog: max-arity exceeded for " name)))
       (t
-       (let* ((pm (predreg-pmap reg))
-              (pid (get-or pm name -1)))
-         (cond
-           ((fx>= pid 0)
-            (let ((prev (ast/dlpredmeta-arity (pvec-ref (predreg-metas reg) pid))))
-              (if (fx= prev arity) (r/Ok reg)
-                (r/Err (cat "datalog: arity mismatch for predicate " name
-                            " (expected " (str prev) ", got " (str arity) ")")))))
-           ((fx>= (predreg-count reg) (ast/lim-i64 (ast/dataloglimits-max-preds lim)))
-            (r/Err "datalog: max-preds exceeded"))
-           (t
-            (let ((nid (predreg-count reg)))
-              (r/Ok (make-predreg (put pm name nid)
-                      (pvec-push (predreg-metas reg) (ast/make-dlpredmeta nid name arity))
-                      (fx+ nid 1))))))))))
+       (let ((hit (map-get pm name)))
+         (if (not (null hit))
+           (let ((prev (ast/dlpredmeta-arity hit)))
+             (values pm metas hit
+               (if (fx= prev arity) nil
+                 (cat "datalog: arity mismatch for predicate " name
+                      " (expected " (str prev) ", got " (str arity) ")"))))
+           (let ((nid (if (null metas) 0 (fx+ (ast/dlpredmeta-id (car metas)) 1))))
+             (if (fx>= nid (ast/lim-i64 (ast/dataloglimits-max-preds lim)))
+               (values pm metas nil "datalog: max-preds exceeded")
+               (let ((m (ast/make-dlpredmeta nid name arity)))
+                 (values (put pm name m) (cons m metas) m nil)))))))))
 
-  ;; Registers all predicates appearing in EDB facts.
-  (def- reg-facts ((fs (list ast/DlFact)) (reg PredReg) (cnt i64) (lim ast/DatalogLimits)) -> (r/Result PredReg str)
+  ;; Registers all predicates appearing in EDB facts. A run of facts that share one predicate string
+  ;; and arity (as the parser produces them) is looked up once.
+  (def- reg-facts ((fs (list ast/DlFact)) (pm (map str ast/DlPredMeta)) (metas (list ast/DlPredMeta)) (cnt i64)
+                   (lim ast/DatalogLimits) (last str) (last-ar i64))
+    -> (values (map str ast/DlPredMeta) (list ast/DlPredMeta) (? str))
     (cond
-      ((null fs) (r/Ok reg))
+      ((null fs) (values pm metas nil))
       ((fx>= cnt (ast/lim-i64 (ast/dataloglimits-max-tuples lim)))
-       (r/Err "datalog: max-tuples exceeded by input facts"))
+       (values pm metas "datalog: max-tuples exceeded by input facts"))
       (t
-       (let ((f (car fs)))
-         (match (reg-pred reg (ast/dlfact-pred f) (vec-len (ast/dlfact-args f)) lim)
-           ((r/Err e) (r/Err e))
-           ((r/Ok r1) (reg-facts (cdr fs) r1 (fx+ cnt 1) lim)))))))
+       (let* ((f (car fs))
+              (name (ast/dlfact-pred f))
+              (ar (vec-len (ast/dlfact-args f))))
+         (if (and (eq name last) (fx= ar last-ar))
+           (reg-facts (cdr fs) pm metas (fx+ cnt 1) lim last last-ar)
+           (bind ((pm1 (map str ast/DlPredMeta)) (ms1 (list ast/DlPredMeta)) (_ (? ast/DlPredMeta)) (e (? str)))
+                 (reg-pred pm metas name ar lim)
+             (if (not (null e)) (values pm1 ms1 e)
+               (reg-facts (cdr fs) pm1 ms1 (fx+ cnt 1) lim name ar))))))))
 
-  ;; Registers all predicates appearing in one rule's body literals.
-  (def- reg-body-lits ((lits (vec ast/DlLit)) (i i64) (n i64) (reg PredReg) (lim ast/DatalogLimits))
-    -> (r/Result PredReg str)
-    (if (fx>= i n) (r/Ok reg)
+  ;; Packs dependency edge u -> v and its negative/aggregate barrier flag into one fixnum.
+  ;; Predicate ids stay below the 65,536 hard ceiling, so v needs 16 bits.
+  (defmacro dep-edge (u v neg) `(fx+ (fxshl ,u 17) (fx+ (fxshl ,v 1) (if ,neg 1 0))))
+  (defmacro dep-u (e) `(fxshr ,e 17))
+  (defmacro dep-v (e) `(fxand (fxshr ,e 1) 65535))
+
+  ;; Registers all predicates of one rule's body literals, consing one dependency edge per literal onto edges.
+  (def- reg-body-lits ((hid i64) (agg bool) (lits (vec ast/DlLit)) (i i64) (n i64) (pm (map str ast/DlPredMeta))
+                       (metas (list ast/DlPredMeta)) (lim ast/DatalogLimits) (edges (list i64)))
+    -> (values (map str ast/DlPredMeta) (list ast/DlPredMeta) (list i64) (? str))
+    (if (fx>= i n) (values pm metas edges nil)
       (let ((lt (vec-ref lits i)))
-        (match (reg-pred reg (ast/dllit-pred lt) (vec-len (ast/dllit-args lt)) lim)
-          ((r/Err e) (r/Err e))
-          ((r/Ok r1) (reg-body-lits lits (fx+ i 1) n r1 lim))))))
+        (bind ((pm1 (map str ast/DlPredMeta)) (ms1 (list ast/DlPredMeta)) (m (? ast/DlPredMeta)) (e (? str)))
+              (reg-pred pm metas (ast/dllit-pred lt) (vec-len (ast/dllit-args lt)) lim)
+          (if (or (null m) (not (null e))) (values pm1 ms1 edges e)
+            (reg-body-lits hid agg lits (fx+ i 1) n pm1 ms1 lim
+              (cons (dep-edge hid (ast/dlpredmeta-id m) (or (ast/dllit-negated lt) agg)) edges)))))))
 
-  ;; Registers all predicates appearing in rules, checking max-rules and max-body-lits.
-  (def- reg-rules ((rs (list ast/DlRule)) (reg PredReg) (cnt i64) (lim ast/DatalogLimits)) -> (r/Result PredReg str)
+  ;; Registers all predicates appearing in rules, checking max-rules and max-body-lits. Returns the
+  ;; predicates, every rule's head predicate id and every dependency edge, all newest first.
+  (def- reg-rules ((rs (list ast/DlRule)) (pm (map str ast/DlPredMeta)) (metas (list ast/DlPredMeta)) (cnt i64)
+                   (lim ast/DatalogLimits) (hids (list i64)) (edges (list i64)))
+    -> (values (list ast/DlPredMeta) (list i64) (list i64) (? str))
     (cond
-      ((null rs) (r/Ok reg))
-      ((fx>= cnt (ast/lim-i64 (ast/dataloglimits-max-rules lim))) (r/Err "datalog: max-rules exceeded"))
+      ((null rs) (values metas hids edges nil))
+      ((fx>= cnt (ast/lim-i64 (ast/dataloglimits-max-rules lim)))
+       (values metas hids edges "datalog: max-rules exceeded"))
       (t
        (let* ((rl (car rs))
+              (hp (ast/dlrule-head-pred rl))
               (body (ast/dlrule-body rl)))
          (if (fx> (fx+ (vec-len body) (vec-len (ast/dlrule-conds rl)))
                   (ast/lim-i64 (ast/dataloglimits-max-body-lits lim)))
-           (r/Err (cat "datalog: max-body-lits exceeded in rule for " (ast/dlrule-head-pred rl)))
-           (match (reg-pred reg (ast/dlrule-head-pred rl) (vec-len (ast/dlrule-head-args rl)) lim)
-             ((r/Err e) (r/Err e))
-             ((r/Ok r1)
-              (match (reg-body-lits body 0 (vec-len body) r1 lim)
-                ((r/Err e) (r/Err e))
-                ((r/Ok r2) (reg-rules (cdr rs) r2 (fx+ cnt 1) lim))))))))))
+           (values metas hids edges (cat "datalog: max-body-lits exceeded in rule for " hp))
+           (bind ((pm1 (map str ast/DlPredMeta)) (ms1 (list ast/DlPredMeta)) (m (? ast/DlPredMeta)) (e1 (? str)))
+                 (reg-pred pm metas hp (vec-len (ast/dlrule-head-args rl)) lim)
+             (if (or (null m) (not (null e1))) (values ms1 hids edges e1)
+               (let ((hid (ast/dlpredmeta-id m)))
+                 (bind ((pm2 (map str ast/DlPredMeta)) (ms2 (list ast/DlPredMeta)) (ed2 (list i64)) (e2 (? str)))
+                       (reg-body-lits hid (rule-has-agg? rl) body 0 (vec-len body) pm1 ms1 lim edges)
+                   (if (not (null e2)) (values ms2 hids ed2 e2)
+                     (reg-rules (cdr rs) pm2 ms2 (fx+ cnt 1) lim (cons hid hids) ed2)))))))))))
 
-  ;; Collects variable names from a single literal's argument vector into pv.
-  (def- collect-lit-vars ((args (vec ast/DlTerm)) (i i64) (n i64) (pv (map str bool))) -> (map str bool)
-    (if (fx>= i n) pv
-      (match (vec-ref args i)
-        ((ast/DlVar vn) (collect-lit-vars args (fx+ i 1) n (put pv vn t)))
-        (_ (collect-lit-vars args (fx+ i 1) n pv)))))
+  ;; Bit of a one-letter variable name (bytes 64..123) in a rule's variable mask, or 0 for any other name.
+  (def- var-bit ((vn str)) -> i64
+    (if (fx= (len vn) 1)
+      (let ((k (fx- (byte vn 0) 64))) (if (and (fx>= k 0) (fx< k 60)) (fxshl 1 k) 0))
+      0))
 
-  ;; Collects all variables appearing in positive body literals of a rule.
-  (def- collect-pos-vars ((body (vec ast/DlLit)) (i i64) (n i64) (pv (map str bool))) -> (map str bool)
-    (if (fx>= i n) pv
-      (let ((lt (vec-ref body i)))
-        (collect-pos-vars body (fx+ i 1) n
-          (if (ast/dllit-negated lt) pv
-            (collect-lit-vars (ast/dllit-args lt) 0 (vec-len (ast/dllit-args lt)) pv))))))
+  ;; True iff variable vn was collected into mask or pv.
+  (def- bound? ((vn str) (mask i64) (pv (map str bool))) -> bool
+    (let ((b (var-bit vn))) (if (fx= b 0) (has pv vn) (not (fx= (fxand mask b) 0)))))
 
-  ;; Verifies every variable in head-args is bound in pos-vars.
-  (def- check-head-safe ((pred str) (args (vec ast/DlHeadTerm)) (i i64) (n i64) (pv (map str bool))) -> (? str)
-    (if (fx>= i n) nil
-      (match (vec-ref args i)
-        ((ast/HTTerm (ast/DlVar vn))
-         (if (has pv vn) (check-head-safe pred args (fx+ i 1) n pv)
-           (cat "datalog: unsafe head variable " vn " in rule for " pred)))
-        ((ast/HTAgg _ vn)
-         (if (has pv vn) (check-head-safe pred args (fx+ i 1) n pv)
-           (cat "datalog: unsafe aggregate variable " vn " in rule for " pred)))
-        (_ (check-head-safe pred args (fx+ i 1) n pv)))))
+  ;; Collects variables of positive literals: arguments args[i..n), then those of body[bi..bn). One-letter
+  ;; names go into mask, all others into pv.
+  (def- collect-pos-vars ((args (vec ast/DlTerm)) (i i64) (n i64) (body (vec ast/DlLit)) (bi i64) (bn i64)
+                          (mask i64) (pv (!map str bool))) -> (values i64 (map str bool))
+    (cond
+      ((fx< i n)
+       (match (vec-ref args i)
+         ((ast/DlVar vn)
+          (let ((b (var-bit vn)))
+            (if (fx= b 0) (collect-pos-vars args (fx+ i 1) n body bi bn mask (put pv vn t))
+              (collect-pos-vars args (fx+ i 1) n body bi bn (fxor mask b) pv))))
+         (_ (collect-pos-vars args (fx+ i 1) n body bi bn mask pv))))
+      ((fx>= bi bn) (values mask pv))
+      (t (let* ((lt (vec-ref body bi)) (la (ast/dllit-args lt)))
+           (collect-pos-vars la 0 (if (ast/dllit-negated lt) 0 (vec-len la)) body (fx+ bi 1) bn mask pv)))))
 
-  ;; Verifies every variable in a negated literal's argument vector is bound in pos-vars.
-  (def- check-neg-args-safe ((hpred str) (lpred str) (args (vec ast/DlTerm)) (i i64) (n i64) (pv (map str bool)))
+  ;; Verifies every variable in head-args is bound in a positive body literal.
+  (def- check-head-safe ((pred str) (args (vec ast/DlHeadTerm)) (i i64) (n i64) (mask i64) (pv (map str bool)))
     -> (? str)
     (if (fx>= i n) nil
       (match (vec-ref args i)
+        ((ast/HTTerm (ast/DlVar vn))
+         (if (bound? vn mask pv) (check-head-safe pred args (fx+ i 1) n mask pv)
+           (cat "datalog: unsafe head variable " vn " in rule for " pred)))
+        ((ast/HTAgg _ vn)
+         (if (bound? vn mask pv) (check-head-safe pred args (fx+ i 1) n mask pv)
+           (cat "datalog: unsafe aggregate variable " vn " in rule for " pred)))
+        (_ (check-head-safe pred args (fx+ i 1) n mask pv)))))
+
+  ;; Verifies every variable in a negated literal's argument vector is bound in a positive body literal.
+  (def- check-neg-args-safe ((hpred str) (lpred str) (args (vec ast/DlTerm)) (i i64) (n i64) (mask i64)
+                             (pv (map str bool))) -> (? str)
+    (if (fx>= i n) nil
+      (match (vec-ref args i)
         ((ast/DlVar vn)
-         (if (has pv vn) (check-neg-args-safe hpred lpred args (fx+ i 1) n pv)
+         (if (bound? vn mask pv) (check-neg-args-safe hpred lpred args (fx+ i 1) n mask pv)
            (cat "datalog: unsafe negated variable " vn " in !" lpred " of rule " hpred)))
-        (_ (check-neg-args-safe hpred lpred args (fx+ i 1) n pv)))))
+        (_ (check-neg-args-safe hpred lpred args (fx+ i 1) n mask pv)))))
 
   ;; Verifies every negated literal in body has all variables range-restricted.
-  (def- check-negs-safe ((hpred str) (body (vec ast/DlLit)) (i i64) (n i64) (pv (map str bool))) -> (? str)
+  (def- check-negs-safe ((hpred str) (body (vec ast/DlLit)) (i i64) (n i64) (mask i64) (pv (map str bool))) -> (? str)
     (if (fx>= i n) nil
       (let ((lt (vec-ref body i)))
-        (if (not (ast/dllit-negated lt)) (check-negs-safe hpred body (fx+ i 1) n pv)
-          (let ((e (check-neg-args-safe hpred (ast/dllit-pred lt) (ast/dllit-args lt) 0 (vec-len (ast/dllit-args lt)) pv)))
-            (if (not (null e)) e (check-negs-safe hpred body (fx+ i 1) n pv)))))))
+        (if (not (ast/dllit-negated lt)) (check-negs-safe hpred body (fx+ i 1) n mask pv)
+          (let ((e (check-neg-args-safe hpred (ast/dllit-pred lt) (ast/dllit-args lt) 0 (vec-len (ast/dllit-args lt)) mask pv)))
+            (if (not (null e)) e (check-negs-safe hpred body (fx+ i 1) n mask pv)))))))
 
   ;; Verifies a single term's variable (if any) appears in pos-vars.
-  (def- check-term-safe ((hpred str) (tm ast/DlTerm) (pv (map str bool))) -> (? str)
+  (def- check-term-safe ((hpred str) (tm ast/DlTerm) (mask i64) (pv (map str bool))) -> (? str)
     (match tm
-      ((ast/DlVar vn) (if (has pv vn) nil (cat "datalog: unsafe filter variable " vn " in rule for " hpred)))
+      ((ast/DlVar vn) (if (bound? vn mask pv) nil (cat "datalog: unsafe filter variable " vn " in rule for " hpred)))
       (_ nil)))
 
   ;; Verifies every comparison filter has both operands range-restricted.
-  (def- check-conds-safe ((hpred str) (conds (vec ast/DlCond)) (i i64) (n i64) (pv (map str bool))) -> (? str)
+  (def- check-conds-safe ((hpred str) (conds (vec ast/DlCond)) (i i64) (n i64) (mask i64) (pv (map str bool))) -> (? str)
     (if (fx>= i n) nil
       (let* ((cd (vec-ref conds i))
-             (e1 (check-term-safe hpred (ast/dlcond-lhs cd) pv)))
+             (e1 (check-term-safe hpred (ast/dlcond-lhs cd) mask pv)))
         (if (not (null e1)) e1
-          (let ((e2 (check-term-safe hpred (ast/dlcond-rhs cd) pv)))
-            (if (not (null e2)) e2 (check-conds-safe hpred conds (fx+ i 1) n pv)))))))
+          (let ((e2 (check-term-safe hpred (ast/dlcond-rhs cd) mask pv)))
+            (if (not (null e2)) e2 (check-conds-safe hpred conds (fx+ i 1) n mask pv)))))))
 
   ;; Validates range-restriction safety and max 256 distinct variables per rule.
   (def- check-rules-safe ((rs (list ast/DlRule))) -> (? str)
     (if (null rs) nil
       (let* ((rl (car rs))
              (hp (ast/dlrule-head-pred rl))
+             (ha (ast/dlrule-head-args rl))
              (body (ast/dlrule-body rl))
-             (pv (collect-pos-vars body 0 (vec-len body) (map))))
-        (if (fx> (len pv) 256)
-          (cat "datalog: rule for " hp " exceeds max 256 distinct variables")
-          (let ((e1 (check-head-safe hp (ast/dlrule-head-args rl) 0 (vec-len (ast/dlrule-head-args rl)) pv)))
-            (if (not (null e1)) e1
-              (let ((e2 (check-negs-safe hp body 0 (vec-len body) pv)))
-                (if (not (null e2)) e2
-                  (let ((e3 (check-conds-safe hp (ast/dlrule-conds rl) 0 (vec-len (ast/dlrule-conds rl)) pv)))
-                    (if (not (null e3)) e3 (check-rules-safe (cdr rs))))))))))))
+             (cds (ast/dlrule-conds rl)))
+        (bind ((mask i64) (pv (map str bool))) (collect-pos-vars (vec) 0 0 body 0 (vec-len body) 0 (map))
+          (if (fx> (fx+ (i64-popcnt mask) (len pv)) 256)
+            (cat "datalog: rule for " hp " exceeds max 256 distinct variables")
+            (let ((e1 (check-head-safe hp ha 0 (vec-len ha) mask pv)))
+              (if (not (null e1)) e1
+                (let ((e2 (check-negs-safe hp body 0 (vec-len body) mask pv)))
+                  (if (not (null e2)) e2
+                    (let ((e3 (check-conds-safe hp cds 0 (vec-len cds) mask pv)))
+                      (if (not (null e3)) e3 (check-rules-safe (cdr rs)))))))))))))
 
-  ;; Ensures every ground argument in args[i..n) is interned in tab without holding a live mutable i32-vec.
-  (def- ensure-fact-args ((args (vec ast/DlVal)) (i i64) (n i64) (tab ast/DlInterner) (max-atoms i64))
-    -> (r/Result ast/DlInterner str)
-    (if (fx>= i n) (r/Ok tab)
-      (let* ((v (vec-ref args i))
-             (hit (match v
-                    ((ast/DlInt x) (if (fixnump x) (get-or (ast/dlinterner-int-ids tab) (fx+ x 0) -1) -1))
-                    ((ast/DlSym s) (get-or (ast/dlinterner-sym-ids tab) s -1))
-                    ((ast/DlStr s) (get-or (ast/dlinterner-str-ids tab) s -1)))))
-        (if (fx>= hit 0)
-          (ensure-fact-args args (fx+ i 1) n tab max-atoms)
-          (match (ast/intern-val tab v max-atoms)
-            ((r/Err e) (r/Err e))
-            ((r/Ok pr) (ensure-fact-args args (fx+ i 1) n (car pr) max-atoms)))))))
+  ;; Conses the constant in tm (if any) onto acc.
+  (def- cons-const ((tm ast/DlTerm) (acc (list ast/DlVal))) -> (list ast/DlVal)
+    (match tm ((ast/DlConst v) (cons v acc)) (_ acc)))
 
-  ;; Fills packed dst[i..n) using strictly read-only map lookups (100% PWF-clean, returns nil on miss).
-  (def- fill-fact-row-pwf ((args (vec ast/DlVal)) (i i64) (n i64) (tab ast/DlInterner) (dst !i32-vec)) -> (? i32-vec)
-    (if (fx>= i n) dst
-      (let* ((v (vec-ref args i))
-             (hit (match v
-                    ((ast/DlInt x) (if (fixnump x) (get-or (ast/dlinterner-int-ids tab) (fx+ x 0) -1) -1))
-                    ((ast/DlSym s) (get-or (ast/dlinterner-sym-ids tab) s -1))
-                    ((ast/DlStr s) (get-or (ast/dlinterner-str-ids tab) s -1)))))
-        (if (fx< hit 0) nil
-          (fill-fact-row-pwf args (fx+ i 1) n tab (i32-vec-set dst i hit))))))
+  ;; Prepends the constants of head terms args[0..i] to acc, in order.
+  (def- head-consts ((args (vec ast/DlHeadTerm)) (i i64) (acc (list ast/DlVal))) -> (list ast/DlVal)
+    (if (fx< i 0) acc
+      (head-consts args (fx- i 1) (match (vec-ref args i) ((ast/HTTerm tm) (cons-const tm acc)) (_ acc)))))
 
-  ;; Interns all ground facts directly into a pre-allocated DlFactRow vector without list reverse/apply.
-  (def- intern-facts-fill ((fs (list ast/DlFact)) (pmap (map str i64)) (tab ast/DlInterner)
-                           (max-atoms i64) (i i64) (dst (!vec ast/DlFactRow)))
+  ;; Prepends the constants of terms args[0..i] to acc, in order.
+  (def- term-consts ((args (vec ast/DlTerm)) (i i64) (acc (list ast/DlVal))) -> (list ast/DlVal)
+    (if (fx< i 0) acc (term-consts args (fx- i 1) (cons-const (vec-ref args i) acc))))
+
+  ;; Prepends the constants of body literals body[0..i] to acc, in order.
+  (def- body-consts ((body (vec ast/DlLit)) (i i64) (acc (list ast/DlVal))) -> (list ast/DlVal)
+    (if (fx< i 0) acc
+      (let ((args (ast/dllit-args (vec-ref body i))))
+        (body-consts body (fx- i 1) (term-consts args (fx- (vec-len args) 1) acc)))))
+
+  ;; Prepends the constants of comparison filters conds[0..i] to acc, in order.
+  (def- cond-consts ((conds (vec ast/DlCond)) (i i64) (acc (list ast/DlVal))) -> (list ast/DlVal)
+    (if (fx< i 0) acc
+      (let ((cd (vec-ref conds i)))
+        (cond-consts conds (fx- i 1) (cons-const (ast/dlcond-lhs cd) (cons-const (ast/dlcond-rhs cd) acc))))))
+
+  ;; Constants of the first rule in rs that has any, in head, body, filter order, and the rules after it.
+  (def- next-consts ((rs (list ast/DlRule))) -> (values (list ast/DlVal) (list ast/DlRule))
+    (if (null rs) (values nil nil)
+      (let* ((rl (car rs))
+             (ha (ast/dlrule-head-args rl))
+             (body (ast/dlrule-body rl))
+             (cds (ast/dlrule-conds rl))
+             (cs (->> nil (cond-consts cds (fx- (vec-len cds) 1)) (body-consts body (fx- (vec-len body) 1))
+                   (head-consts ha (fx- (vec-len ha) 1)))))
+        (if (null cs) (next-consts (cdr rs)) (values cs (cdr rs))))))
+
+  ;; Interns args[i..n) into row with one lookup per atom, then moves on to the next fact of fs, storing
+  ;; rows in dst[k..). The atom tables are unique maps, so new atoms are added in place. Once fs is empty
+  ;; the constants of each rule in rs are interned the same way (k is -1 and their row is discarded).
+  (def- intern-all ((args (vec ast/DlVal)) (i i64) (n i64) (row !i32-vec) (pid i64) (last str)
+                    (fs (list ast/DlFact)) (rs (list ast/DlRule)) (k i64) (dst (!vec ast/DlFactRow))
+                    (sm (!map str i64)) (qm (!map str i64)) (im (!map i64 i64)) (vals (pvec ast/DlVal)) (cnt i64)
+                    (pmap (map str i64)) (max-atoms i64))
     -> (r/Result (pair ast/DlInterner (vec ast/DlFactRow)) str)
-    (if (null fs) (r/Ok (cons tab dst))
-      (let* ((f (car fs))
-             (pid (get pmap (ast/dlfact-pred f)))
-             (args (ast/dlfact-args f))
-             (ar (vec-len args))
-             (fast (fill-fact-row-pwf args 0 ar tab (i32-vec-make ar 0))))
-        (if (not (null fast))
-          (intern-facts-fill (cdr fs) pmap tab max-atoms (fx+ i 1)
-            (vec-set dst i (ast/make-dlfactrow pid fast)))
-          (match (ensure-fact-args args 0 ar tab max-atoms)
-            ((r/Err e) (r/Err e))
-            ((r/Ok t1)
-             (let ((row (fill-fact-row-pwf args 0 ar t1 (i32-vec-make ar 0))))
-               (if (null row)
-                 (r/Err "datalog: failed to intern fact argument")
-                 (intern-facts-fill (cdr fs) pmap t1 max-atoms (fx+ i 1)
-                   (vec-set dst i (ast/make-dlfactrow pid row)))))))))))
+    (cond
+      ((fx< i n)
+       (let* ((v (vec-ref args i))
+              (hit (match v
+                     ((ast/DlInt x) (if (fixnump x) (map-get im (fx+ x 0)) -1))
+                     ((ast/DlSym s) (map-get sm s))
+                     ((ast/DlStr s) (map-get qm s)))))
+         (cond
+           ((null hit)
+            (if (fx>= cnt max-atoms) (r/Err "datalog: max-atoms exceeded")
+              (let (((r1 !i32-vec) (i32-vec-set row i cnt))
+                    (vals1 (pvec-push vals v)))
+                (match v
+                  ((ast/DlInt x)
+                   (intern-all args (fx+ i 1) n r1 pid last fs rs k dst sm qm (put im (ast/lim-i64 x) cnt)
+                     vals1 (fx+ cnt 1) pmap max-atoms))
+                  ((ast/DlSym s)
+                   (intern-all args (fx+ i 1) n r1 pid last fs rs k dst (put sm s cnt) qm im
+                     vals1 (fx+ cnt 1) pmap max-atoms))
+                  ((ast/DlStr s)
+                   (intern-all args (fx+ i 1) n r1 pid last fs rs k dst sm (put qm s cnt) im
+                     vals1 (fx+ cnt 1) pmap max-atoms))))))
+           ((fx< hit 0) (r/Err "datalog: integer atom out of 61-bit fixnum range"))
+           (t (intern-all args (fx+ i 1) n (i32-vec-set row i hit) pid last fs rs k dst sm qm im vals cnt
+                pmap max-atoms)))))
+      (t
+       (let (((d1 (!vec ast/DlFactRow)) (if (fx> k 0) (vec-set dst (fx- k 1) (ast/make-dlfactrow pid row)) dst)))
+         (cond
+           ((not (null fs))
+            (let* ((f (car fs))
+                   (name (ast/dlfact-pred f))
+                   (fa (ast/dlfact-args f))
+                   (ar (vec-len fa)))
+              (intern-all fa 0 ar (i32-vec-make ar 0) (if (eq name last) pid (get pmap name)) name (cdr fs) rs
+                (fx+ k 1) d1 sm qm im vals cnt pmap max-atoms)))
+           (t
+            (bind ((cs (list ast/DlVal)) (rs1 (list ast/DlRule))) (next-consts rs)
+              (if (null cs) (r/Ok (cons (ast/make-dlinterner sm qm im vals cnt) d1))
+                (let* ((ca (list->vec cs)) (nc (vec-len ca)))
+                  (intern-all ca 0 nc (i32-vec-make nc 0) 0 last nil rs1 -1 d1 sm qm im vals cnt
+                    pmap max-atoms))))))))))
 
-  ;; Interns all ground facts directly into a pre-allocated DlFactRow vector.
-  (def- intern-facts ((fs (list ast/DlFact)) (pmap (map str i64)) (max-atoms i64))
+  ;; Interns every fact argument, then every rule constant, in source order.
+  (def- intern-prog ((fs (list ast/DlFact)) (rs (list ast/DlRule)) (pmap (map str i64)) (max-atoms i64))
     -> (r/Result (pair ast/DlInterner (vec ast/DlFactRow)) str)
     (let ((nf (len fs)))
-      (if (fx= nf 0)
-        (r/Ok (cons (ast/interner-empty) (vec)))
-        (intern-facts-fill fs pmap (ast/interner-empty) max-atoms 0
-          (vec-make nf (ast/make-dlfactrow 0 (i32-vec-make 0 0)))))))
-
-  ;; Interns one optional constant DlTerm into tab.
-  (def- intern-one-term ((tm ast/DlTerm) (tab ast/DlInterner) (max-atoms i64)) -> (r/Result ast/DlInterner str)
-    (match tm
-      ((ast/DlConst v)
-       (match (ast/intern-val tab v max-atoms)
-         ((r/Err e) (r/Err e))
-         ((r/Ok pr) (r/Ok (car pr)))))
-      (_ (r/Ok tab))))
-
-  ;; Interns constants appearing in a vector of DlTerms.
-  (def- intern-terms ((args (vec ast/DlTerm)) (i i64) (n i64) (tab ast/DlInterner) (max-atoms i64))
-    -> (r/Result ast/DlInterner str)
-    (if (fx>= i n) (r/Ok tab)
-      (match (intern-one-term (vec-ref args i) tab max-atoms)
-        ((r/Err e) (r/Err e))
-        ((r/Ok t1) (intern-terms args (fx+ i 1) n t1 max-atoms)))))
-
-  ;; Interns constants appearing in rule head terms.
-  (def- intern-head-terms ((args (vec ast/DlHeadTerm)) (i i64) (n i64) (tab ast/DlInterner) (max-atoms i64))
-    -> (r/Result ast/DlInterner str)
-    (if (fx>= i n) (r/Ok tab)
-      (match (vec-ref args i)
-        ((ast/HTTerm tm)
-         (match (intern-one-term tm tab max-atoms)
-           ((r/Err e) (r/Err e))
-           ((r/Ok t1) (intern-head-terms args (fx+ i 1) n t1 max-atoms))))
-        (_ (intern-head-terms args (fx+ i 1) n tab max-atoms)))))
-
-  ;; Interns constants appearing in body literals.
-  (def- intern-body-consts ((body (vec ast/DlLit)) (i i64) (n i64) (tab ast/DlInterner) (max-atoms i64))
-    -> (r/Result ast/DlInterner str)
-    (if (fx>= i n) (r/Ok tab)
-      (let ((lt (vec-ref body i)))
-        (match (intern-terms (ast/dllit-args lt) 0 (vec-len (ast/dllit-args lt)) tab max-atoms)
-          ((r/Err e) (r/Err e))
-          ((r/Ok t1) (intern-body-consts body (fx+ i 1) n t1 max-atoms))))))
-
-  ;; Interns constants appearing in rule comparison conditions.
-  (def- intern-cond-consts ((conds (vec ast/DlCond)) (i i64) (n i64) (tab ast/DlInterner) (max-atoms i64))
-    -> (r/Result ast/DlInterner str)
-    (if (fx>= i n) (r/Ok tab)
-      (let ((cd (vec-ref conds i)))
-        (match (intern-one-term (ast/dlcond-lhs cd) tab max-atoms)
-          ((r/Err e) (r/Err e))
-          ((r/Ok t1)
-           (match (intern-one-term (ast/dlcond-rhs cd) t1 max-atoms)
-             ((r/Err e) (r/Err e))
-             ((r/Ok t2) (intern-cond-consts conds (fx+ i 1) n t2 max-atoms))))))))
-
-  ;; Interns all constants across all rules.
-  (def- intern-rule-consts ((rs (list ast/DlRule)) (tab ast/DlInterner) (max-atoms i64))
-    -> (r/Result ast/DlInterner str)
-    (if (null rs) (r/Ok tab)
-      (let ((rl (car rs)))
-        (match (intern-head-terms (ast/dlrule-head-args rl) 0 (vec-len (ast/dlrule-head-args rl)) tab max-atoms)
-          ((r/Err e) (r/Err e))
-          ((r/Ok t1)
-           (match (intern-body-consts (ast/dlrule-body rl) 0 (vec-len (ast/dlrule-body rl)) t1 max-atoms)
-             ((r/Err e) (r/Err e))
-             ((r/Ok t2)
-              (match (intern-cond-consts (ast/dlrule-conds rl) 0 (vec-len (ast/dlrule-conds rl)) t2 max-atoms)
-                ((r/Err e) (r/Err e))
-                ((r/Ok t3) (intern-rule-consts (cdr rs) t3 max-atoms))))))))))
+      (intern-all (vec) 0 0 (i32-vec-make 0 0) 0 "" fs rs 0
+        (if (fx= nf 0) (vec) (vec-make nf (ast/make-dlfactrow 0 (i32-vec-make 0 0))))
+        (map) (map) (map) (pvec-empty) 0 pmap max-atoms)))
 
   ;; ---------------------------------------------------------------------------
   ;; Iterative Tarjan SCC Stratification (O(V + E), O(1) native stack)
   ;; ---------------------------------------------------------------------------
 
-  ;; Predicate dependency edge (head -> body-pred) with negative/aggregate barrier flag.
-  (struct DepEdge (u i64) (v i64) (neg bool))
-
-  ;; Collects dependency edges for one rule's body literals.
-  (def- rule-dep-edges ((hid i64) (has-agg bool) (body (vec ast/DlLit)) (i i64) (n i64)
-                        (pmap (map str i64)) (acc (list DepEdge))) -> (list DepEdge)
-    (if (fx>= i n) acc
-      (let* ((lt (vec-ref body i))
-             (bid (get pmap (ast/dllit-pred lt))))
-        (rule-dep-edges hid has-agg body (fx+ i 1) n pmap
-          (cons (make-depedge hid bid (or (ast/dllit-negated lt) has-agg)) acc)))))
-
-  ;; Collects all predicate dependency edges across all rules.
-  (def- all-dep-edges ((rules (vec ast/DlRule)) (i i64) (n i64) (pmap (map str i64))
-                       (acc (list DepEdge))) -> (list DepEdge)
-    (if (fx>= i n) acc
-      (let* ((rl (vec-ref rules i))
-             (hid (get pmap (ast/dlrule-head-pred rl)))
-             (body (ast/dlrule-body rl)))
-        (all-dep-edges rules (fx+ i 1) n pmap
-          (rule-dep-edges hid (rule-has-agg? rl) body 0 (vec-len body) pmap acc)))))
-
   ;; Counts outgoing edges per vertex into deg[0..np) and marks self-edges in deg[np..2*np).
-  (def- count-out-deg ((edges (list DepEdge)) (np i64) (deg !i32-vec)) -> i32-vec
+  (def- count-out-deg ((edges (list i64)) (np i64) (deg !i32-vec)) -> i32-vec
     (if (null edges) deg
       (let* ((e (car edges))
-             (u (depedge-u e))
+             (u (dep-u e))
              ((d1 !i32-vec) (i32-vec-set deg u (fx+ (i32-vec-ref deg u) 1)))
-             ((d2 !i32-vec) (if (fx= u (depedge-v e)) (i32-vec-set d1 (fx+ np u) 1) d1)))
+             ((d2 !i32-vec) (if (fx= u (dep-v e)) (i32-vec-set d1 (fx+ np u) 1) d1)))
         (count-out-deg (cdr edges) np d2))))
 
-  ;; Computes CSR prefix offsets off[0..np] from degree counts deg[0..np).
+  ;; Stores the CSR start offset of each vertex i in off[i+1], leaving off[0] = 0. fill-csr-adj then
+  ;; advances off[i+1] to the end of i's targets, which is the start of vertex i+1.
   (def- build-csr-off ((i i64) (np i64) (sum i64) (deg &i32-vec) (off !i32-vec)) -> !i32-vec
-    (let (((o1 !i32-vec) (i32-vec-set off i sum)))
-      (if (fx>= i np) o1 (build-csr-off (fx+ i 1) np (fx+ sum (i32-vec-ref deg i)) deg o1))))
+    (if (fx>= i np) off
+      (build-csr-off (fx+ i 1) np (fx+ sum (i32-vec-ref deg i)) deg (i32-vec-set off (fx+ i 1) sum))))
 
-  ;; Copies n lanes of borrowed src into unique dst.
-  (def- copy-i32 ((src &i32-vec) (dst !i32-vec) (i i64) (n i64)) -> !i32-vec
-    (if (fx>= i n) dst (copy-i32 src (i32-vec-set dst i (i32-vec-ref src i)) (fx+ i 1) n)))
-
-  ;; Fills CSR edge target array adj[0..ne) using mutable write cursors cur[0..np).
-  (def- fill-csr-adj ((edges (list DepEdge)) (cur !i32-vec) (adj !i32-vec)) -> i32-vec
-    (if (null edges) adj
-      (let* ((e (car edges)) (u (depedge-u e)) (p (i32-vec-ref cur u)))
-        (fill-csr-adj (cdr edges) (i32-vec-set cur u (fx+ p 1)) (i32-vec-set adj p (depedge-v e))))))
+  ;; Fills CSR edge target array adj[0..ne), using off[1..np] as write cursors; returns (values off adj).
+  (def- fill-csr-adj ((edges (list i64)) (off !i32-vec) (adj !i32-vec)) -> (values i32-vec i32-vec)
+    (if (null edges) (values off adj)
+      (let* ((e (car edges)) (c (fx+ (dep-u e) 1)) (p (i32-vec-ref off c)))
+        (fill-csr-adj (cdr edges) (i32-vec-set off c (fx+ p 1)) (i32-vec-set adj p (dep-v e))))))
 
   ;; Tarjan flat arena layout for np vertices (offsets 8 + k*np):
   ;;   [0..7]: header (np, timer, scc-cnt, t-top, d-top, ...);
@@ -923,10 +963,10 @@
         (init-tarjan-arena s2 (fx+ i 1) np))))
 
   ;; Verifies that no negative or aggregate dependency edge lies inside a single SCC.
-  (def- check-neg-cycles ((edges (list DepEdge)) (st i32-vec) (np i64) (metas (vec ast/DlPredMeta))) -> (? str)
+  (def- check-neg-cycles ((edges (list i64)) (st i32-vec) (np i64) (metas (vec ast/DlPredMeta))) -> (? str)
     (if (null edges) nil
-      (let* ((e (car edges)) (u (depedge-u e)) (b3 (fx+ 8 (fx* 3 np))))
-        (if (and (depedge-neg e) (fx= (i32-vec-ref st (fx+ b3 u)) (i32-vec-ref st (fx+ b3 (depedge-v e)))))
+      (let* ((e (car edges)) (u (dep-u e)) (b3 (fx+ 8 (fx* 3 np))))
+        (if (and (fx= (fxand e 1) 1) (fx= (i32-vec-ref st (fx+ b3 u)) (i32-vec-ref st (fx+ b3 (dep-v e)))))
           (cat "datalog: unstratifiable negation/aggregation cycle involving predicate "
                (ast/dlpredmeta-name (vec-ref metas u)))
           (check-neg-cycles (cdr edges) st np metas)))))
@@ -937,12 +977,12 @@
       (let ((sid (i32-vec-ref st (fx+ b3 v))))
         (bucket-scc-preds (fx- v 1) st b3 (vec-set dst sid (cons v (vec-ref dst sid)))))))
 
-  ;; Buckets rule indices nr-1..0 into their head predicate's SCC lists in ascending order (O(R)).
-  (def- bucket-scc-rules ((rules (vec ast/DlRule)) (i i64) (pmap (map str i64))
-                          (st i32-vec) (b3 i64) (dst (!vec (list i64)))) -> (vec (list i64))
-    (if (fx< i 0) dst
-      (let ((sid (i32-vec-ref st (fx+ b3 (get pmap (ast/dlrule-head-pred (vec-ref rules i)))))))
-        (bucket-scc-rules rules (fx- i 1) pmap st b3 (vec-set dst sid (cons i (vec-ref dst sid)))))))
+  ;; Buckets rule indices i..0 into their head predicate's SCC lists in ascending order (O(R)).
+  ;; hids holds the head predicate ids of rules i..0.
+  (def- bucket-scc-rules ((hids (list i64)) (i i64) (st i32-vec) (b3 i64) (dst (!vec (list i64)))) -> (vec (list i64))
+    (if (null hids) dst
+      (let ((sid (i32-vec-ref st (fx+ b3 (car hids)))))
+        (bucket-scc-rules (cdr hids) (fx- i 1) st b3 (vec-set dst sid (cons i (vec-ref dst sid)))))))
 
   ;; Builds DlStratum records in bottom-up topological order in O(V + R) from pre-bucketed SCC vectors.
   (def- build-strata-fill ((sid i64) (nscc i64) (np i64) (sp (vec (list i64))) (sr (vec (list i64)))
@@ -955,10 +995,35 @@
         (build-strata-fill (fx+ sid 1) nscc np sp sr deg
           (vec-set dst sid (ast/make-dlstratum pvec ridxs rec))))))
 
-  ;; Materializes a pvec of DlPredMeta into a flat vec.
-  (def- pvec-to-pred-vec ((pv (pvec ast/DlPredMeta)) (i i64) (n i64) (dst (!vec ast/DlPredMeta)))
-    -> (vec ast/DlPredMeta)
-    (if (fx>= i n) dst (pvec-to-pred-vec pv (fx+ i 1) n (vec-set dst i (pvec-ref pv i)))))
+  ;; Fills dst[0..i] from newest-first metas.
+  (def- fill-metas ((metas (list ast/DlPredMeta)) (i i64) (dst (!vec ast/DlPredMeta))) -> (vec ast/DlPredMeta)
+    (if (null metas) dst (fill-metas (cdr metas) (fx- i 1) (vec-set dst i (car metas)))))
+
+  ;; Maps every predicate name in metas to its id.
+  (def- name-ids ((metas (list ast/DlPredMeta)) (acc (!map str i64))) -> (map str i64)
+    (if (null metas) acc
+      (let ((m (car metas))) (name-ids (cdr metas) (put acc (ast/dlpredmeta-name m) (ast/dlpredmeta-id m))))))
+
+  ;; Stratifies the registered predicates over their dependency edges and assembles the DlPlan.
+  (def- plan-strata ((ms (list ast/DlPredMeta)) (pmap (map str i64)) (rules (vec ast/DlRule)) (hids (list i64)) (edges (list i64))
+                     (fpr (pair ast/DlInterner (vec ast/DlFactRow)))) -> (r/Result ast/DlPlan str)
+    (let* ((np (len ms))
+           (metas (fill-metas ms (fx- np 1) (vec-make np (ast/make-dlpredmeta 0 "" 0))))
+           (deg (count-out-deg edges np (i32-vec-make (fx* 2 np) 0))))
+      (bind ((off i32-vec) (adj i32-vec))
+            (fill-csr-adj edges (build-csr-off 0 np 0 deg (i32-vec-make (fx+ np 1) 0)) (i32-vec-make (len edges) 0))
+        (let* ((tst (tarjan-all 0 np (init-tarjan-arena (i32-vec-make (fx+ 8 (fx* 7 np)) 0) 0 np) off adj))
+               (ce (check-neg-cycles edges tst np metas)))
+          (if (not (null ce))
+            (r/Err ce)
+            (let* ((nscc (i32-vec-ref tst 2))
+                   (b3 (fx+ 8 (fx* 3 np)))
+                   (sp (bucket-scc-preds (fx- np 1) tst b3 (vec-make nscc nil)))
+                   (sr (bucket-scc-rules hids (fx- (vec-len rules) 1) tst b3 (vec-make nscc nil)))
+                   (strata (if (fx= nscc 0) (vec)
+                             (build-strata-fill 0 nscc np sp sr deg
+                               (vec-make nscc (ast/make-dlstratum (vec) (vec) nil))))))
+              (r/Ok (ast/make-dlplan (car fpr) metas pmap (cdr fpr) rules strata))))))))
 
   ;; Validates arity consistency, range-restriction safety, and Tarjan SCC stratification, producing DlPlan.
   (def dl-stratify ((prog ast/DlProgram) (lim ast/DatalogLimits)) -> (r/Result ast/DlPlan str)
@@ -966,49 +1031,18 @@
       ((r/Err e) (r/Err e))
       ((r/Ok vlim)
        (let ((facts (ast/dlprogram-facts prog))
-             (rules-list (ast/dlprogram-rules prog))
-             (mat (ast/lim-i64 (ast/dataloglimits-max-atoms vlim))))
-         (match (reg-facts facts (make-predreg (map) (pvec-empty) 0) 0 vlim)
-           ((r/Err e) (r/Err e))
-           ((r/Ok r1)
-            (match (reg-rules rules-list r1 0 vlim)
-              ((r/Err e) (r/Err e))
-              ((r/Ok r2)
-               (let ((se (check-rules-safe rules-list)))
-                 (if (not (null se))
-                   (r/Err se)
-                   (let* ((np (predreg-count r2))
-                          (pmap (predreg-pmap r2))
-                          (metas (pvec-to-pred-vec (predreg-metas r2) 0 np
-                                   (vec-make np (ast/make-dlpredmeta 0 "" 0))))
-                          (rules (apply vec rules-list))
-                          (nr (vec-len rules)))
-                     (match (intern-facts facts pmap mat)
+             (rules-list (ast/dlprogram-rules prog)))
+         (bind ((pm1 (map str ast/DlPredMeta)) (ms1 (list ast/DlPredMeta)) (e1 (? str)))
+               (reg-facts facts (map) nil 0 vlim "" -1)
+           (if (not (null e1)) (r/Err e1)
+             (bind ((ms2 (list ast/DlPredMeta)) (hids (list i64)) (edges (list i64)) (e2 (? str)))
+                   (reg-rules rules-list pm1 ms1 0 vlim nil nil)
+               (let ((se (if (null e2) (check-rules-safe rules-list) e2)))
+                 (if (not (null se)) (r/Err se)
+                   (let ((pmap (name-ids ms2 (map))))
+                     (match (intern-prog facts rules-list pmap (ast/lim-i64 (ast/dataloglimits-max-atoms vlim)))
                        ((r/Err e) (r/Err e))
-                       ((r/Ok fpr)
-                        (match (intern-rule-consts rules-list (car fpr) mat)
-                          ((r/Err e) (r/Err e))
-                          ((r/Ok tab)
-                           (let* ((edges (all-dep-edges rules 0 nr pmap nil))
-                                  (deg (count-out-deg edges np (i32-vec-make (fx* 2 np) 0)))
-                                  ((off0 !i32-vec) (i32-vec-make (fx+ np 1) 0))
-                                  (off (build-csr-off 0 np 0 deg off0))
-                                  ((cur0 !i32-vec) (copy-i32 off (i32-vec-make np 0) 0 np))
-                                  ((adj0 !i32-vec) (i32-vec-make (len edges) 0))
-                                  (adj (fill-csr-adj edges cur0 adj0))
-                                  ((st0 !i32-vec) (init-tarjan-arena (i32-vec-make (fx+ 8 (fx* 7 np)) 0) 0 np))
-                                  (tst (tarjan-all 0 np st0 off adj))
-                                  (ce (check-neg-cycles edges tst np metas)))
-                             (if (not (null ce))
-                               (r/Err ce)
-                               (let* ((nscc (i32-vec-ref tst 2))
-                                      (b3 (fx+ 8 (fx* 3 np)))
-                                      (sp (bucket-scc-preds (fx- np 1) tst b3 (vec-make nscc nil)))
-                                      (sr (bucket-scc-rules rules (fx- nr 1) pmap tst b3 (vec-make nscc nil)))
-                                      (strata (if (fx= nscc 0) (vec)
-                                                (build-strata-fill 0 nscc np sp sr deg
-                                                  (vec-make nscc (ast/make-dlstratum (vec) (vec) nil))))))
-                                 (r/Ok (ast/make-dlplan tab metas pmap (cdr fpr) rules strata))))))))))))))))))))
+                       ((r/Ok fpr) (plan-strata ms2 pmap (apply vec rules-list) hids edges fpr)))))))))))))
 
   ;; Convenience validator using default-datalog-limits.
   (def dl-validate ((prog ast/DlProgram)) -> (r/Result ast/DlPlan str)
