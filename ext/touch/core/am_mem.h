@@ -21,8 +21,7 @@ extern "C" {
  * Wasm32 shared helpers are emitted once in am_codec.c (AM_WASM_OUTLINE_IMPL).
  * Under explicit -DAM_NATIVE_OUTLINE_HELPERS, selected large cold helpers are
  * emitted once in am_runtime.c (AM_NATIVE_OUTLINE_IMPL) while all hot per-node
- * and per-value accessors remain static inline. Default native builds keep
- * every helper static inline regardless of -O2/-Os so mixed-TU links stay safe. */
+ * and per-value accessors remain static inline. */
 #if defined(AM_WASM_OUTLINE_HELPERS) && defined(AM_NATIVE_OUTLINE_HELPERS)
 #  error "Define only one of AM_WASM_OUTLINE_HELPERS or AM_NATIVE_OUTLINE_HELPERS"
 #endif
@@ -36,6 +35,17 @@ extern "C" {
 #  define AM_COLD_LINK
 #else
 #  define AM_COLD_LINK static inline
+#endif
+/* Size builds share cold helpers as hidden weak symbols, so no unit gains a dependency. The private
+ * link name keeps an app from replacing one. ELF needs --gc-sections to drop spare copies. */
+#if defined(__OPTIMIZE_SIZE__) && (defined(__APPLE__) || defined(__linux__)) && \
+    !defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_NATIVE_OUTLINE_HELPERS)
+#  define AM_SHARED(link, type, name, args) \
+    __attribute__((weak, visibility("hidden"))) type name args __asm__("am_priv_" #name); type name args
+#  define AM_SIZE_NOINLINE __attribute__((noinline))
+#else
+#  define AM_SHARED(link, type, name, args) link type name args
+#  define AM_SIZE_NOINLINE
 #endif
 
 /* ========================================================================= */
@@ -265,12 +275,11 @@ static inline void am_wr_i64(uint8_t *p, int64_t v) {
 #if defined(AM_WASM_OUTLINE_HELPERS) || defined(AM_COLD_OUTLINE)
 bool am_utf8_valid(const uint8_t *s, size_t len);
 #endif
-#if (defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)) || (defined(AM_COLD_OUTLINE) && !defined(AM_NATIVE_OUTLINE_IMPL))
-#else
+#if !((defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)) || (defined(AM_COLD_OUTLINE) && !defined(AM_NATIVE_OUTLINE_IMPL)))
 #if defined(AM_COLD_OUTLINE)
 AM_COLD_LINK bool am_utf8_valid(const uint8_t *s, size_t len) {
 #else
-AM_OUT_LINK bool am_utf8_valid(const uint8_t *s, size_t len) {
+AM_SHARED(AM_OUT_LINK, bool, am_utf8_valid, (const uint8_t *s, size_t len)) {
 #endif
     size_t i = 0;
     while (i < len) {
@@ -521,7 +530,7 @@ static inline uint32_t am_rotr32(uint32_t x, unsigned n) {
 #if defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)
 void am_sha256_transform(uint32_t st[8], const uint8_t *blk);
 #else
-AM_OUT_LINK void am_sha256_transform(uint32_t st[8], const uint8_t *blk) {
+AM_SHARED(AM_OUT_LINK, void, am_sha256_transform, (uint32_t st[8], const uint8_t *blk)) {
     static const uint32_t k[64] = {
         0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U,
         0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,

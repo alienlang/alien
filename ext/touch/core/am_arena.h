@@ -58,14 +58,6 @@ AM_OUT_LINK bool am_arena_contains(const AmArena *a, const void *p, size_t n) {
 }
 #endif
 
-/* True iff p points anywhere inside the arena's full capacity. */
-static inline bool am_arena_owns(const AmArena *a, const void *p) {
-    if (a == NULL || a->base == NULL) return false;
-    uintptr_t b = (uintptr_t)a->base;
-    uintptr_t x = (uintptr_t)p;
-    return x >= b && (x - b) < a->cap;
-}
-
 /* Allocates an 8-byte aligned raw block (no header). Returns NULL on OOM. */
 #if defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)
 void *am_arena_alloc_raw(AmArena *a, size_t bytes);

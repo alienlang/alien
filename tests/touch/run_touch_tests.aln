@@ -646,6 +646,7 @@
       "tests/touch/c11/touch_ios_ffi.aln"
       "tests/touch/c11/test_alienpic_ios_host.aln"
       "tests/touch/c11/test_ambp_stream_c.aln"
+      "tests/touch/c11/app_symbols.als"
       "tests/touch/c11/test_counter_ios_mock.aln"
       "tests/touch/c11/test_counter_smoke.aln"
       "tests/touch/c11/test_ios_ui_v1.aln"
@@ -707,6 +708,69 @@
                (append (list "git" "grep" "-n" "ext/touch") core-paths)))
          (f5 (pure-loop (pure-touch-modules) dir 0)))
     (+ f1 (+ f2 (+ f3 (+ f4 f5))))))
+
+;; Compile each C source at -Os to its own object named from `pre` and keep prebuilt objects as they are.
+;; Returns the failure count and the objects.
+(def- size-objs ((cc str) (srcs (list str)) (pre str) (n i64) (fails i64) (acc (list str)))
+  -> (pair i64 (list str)) (!io !exec)
+  (cond
+    ((null srcs) (cons fails acc))
+    ((s/ends-with (car srcs) ".o") (size-objs cc (cdr srcs) pre n fails (cons (car srcs) acc)))
+    (t
+     (let* ((o (cat pre (str n) ".o"))
+            (f (run (cat "Size build " (car srcs))
+                 (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Os" "-DALIEN_TOUCH_RELEASE"
+                       "-Iext/touch/core" "-Iext/touch/ios" "-c" (car srcs) "-o" o))))
+       (size-objs cc (cdr srcs) pre (+ n 1) (+ fails f) (cons o acc))))))
+
+;; Count the shared helpers whose private link name is missing from the `nm` text of a size build. Without
+;; those names the build shares nothing, so its contract tests would prove nothing about name clashes.
+(def- shared-names-missing ((names (list str)) (syms str) (fails i64)) -> i64 !io
+  (cond
+    ((null names) fails)
+    ((s/contains syms (cat "am_priv_" (car names))) (shared-names-missing (cdr names) syms fails))
+    (t
+     (progn
+       (print-err (cat "[FAIL] size build does not share " (car names) " under a private link name"))
+       (shared-names-missing (cdr names) syms (+ fails 1))))))
+
+;; Link -Os archives into apps that own strong functions named like the shared helpers. The helper
+;; contracts and the compact-slab suite (`slab-o`, `args`) must still get the engine's own copies.
+(def- app-symbol-gate ((dir str) (cc str) (srcs (list str)) (slab-o str) (args (list str))) -> i64 (!io !exec !fs-ro)
+  (if (or (null (sh/sys-which "ar")) (null (sh/sys-which "nm")))
+    (progn (print "[SKIP] Size-build archive with app-owned helper names: ar or nm not found") 0)
+    (let* ((pre (cat dir "/app-names-"))
+           (app (cat pre "leaf.o"))
+           (p0-o (cat pre "phase0.o"))
+           (p0-abi (cat pre "phase0-abi.o"))
+           (p0-lib (cat pre "phase0.a"))
+           (lib (cat pre "engine.a"))
+           (p0-bin (cat pre "phase0"))
+           (slab-bin (cat pre "slab"))
+           (f1 (run "Compile app-owned helper names"
+                 (list "build/alien" "--alien-s" "--target" (dbm-host-alien-target) "-O2" "--verify-ir"
+                       "--file" "tests/touch/c11/app_symbols.als" "--out-obj" app)))
+           (f2 (build-aln-obj "Size-build helper contracts" "tests/touch/c11/test_phase0_c.aln" "ffi,io" p0-o))
+           (f3 (run "Size build Phase 0 bridge"
+                 (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Os" "-DAM_TEST_ONLY_PHASE0"
+                       "-Iext/touch/core" "-c" "tests/touch/touch_test_abi.c" "-o" p0-abi)))
+           (objs (size-objs cc srcs pre 0 0 nil))
+           (built (+ f1 f2 f3 (car objs))))
+      (if (> built 0)
+        built
+        (let* ((f4 (run "Archive the size build" (append (list "ar" "rcs" lib) (cdr objs))))
+               (f5 (run "Archive the Phase 0 bridge" (list "ar" "rcs" p0-lib p0-abi)))
+               (f6 (shared-names-missing
+                     (list "am_utf8_valid" "am_sha256_transform" "am_val_obj" "am_profile_event_admitted"
+                           "am_profile_event_bindable" "am_prop_i32_default")
+                     (at (sh/exec-cmd (list "nm" lib) "") 1) 0))
+               (f7 (run "Link helper contracts into an app that owns the names"
+                     (list cc p0-o app p0-lib "-o" p0-bin)))
+               (f8 (if (= f7 0) (run "Helper contracts beside app-owned names" (list p0-bin)) 1))
+               (f9 (run "Link the compact-slab suite into an app that owns the names"
+                     (list cc slab-o app lib "-lm" "-o" slab-bin)))
+               (f10 (if (= f9 0) (run "Compact-slab suite beside app-owned names" (cons slab-bin args)) 1)))
+          (+ f4 f5 f6 f7 f8 f9 f10))))))
 
 ;; R15 regression gate: the core suite, the iOS smoke suite and the R15 iOS
 ;; regressions under trapping UBSan and Valgrind, plus a release-mode R15 run.
@@ -794,8 +858,13 @@
                        "wasm32-unknown-unknown" "-DALIEN_TOUCH_RELEASE" nil
                        (core-srcs) wasm-dir 0 0)
                      (layout-leaf-build "core wasm32 Typed Alien-S layout leaf cross-compile" "wasm32-none" "-Os" nil
-                       (cat wasm-dir "/am_layout_leaf_s.o")))))
-        (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 f12)))))))))))))))
+                       (cat wasm-dir "/am_layout_leaf_s.o"))))
+             (f13 (if (= f9a 0)
+                    (app-symbol-gate dir clang-opt
+                      (cons "tests/touch/touch_test_abi.c" (append (core-rel-link dir) adapter)) cs-o
+                      (list (cat assets "/counter.ambc") (cat assets "/pulse_feed.ambc") (cat assets "/alienpic.ambc")))
+                    1)))
+        (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 f13))))))))))))))))
 
 ;; Build tests/touch/<sub>/<name>.aln under strict types with only !io, then run its main; returns failures.
 (def- alien-regress ((dir str) (label str) (name str)) -> i64 (!io !exec)
@@ -1335,6 +1404,17 @@
                  (os-ok (aot-only-os-gate dir cc core-ios)))
             (+ c-ok (+ a-ok (+ par (+ san os-ok))))))))))
 
+;; Run the animation suite from a GCC -Os build. GCC compares floats with instructions that raise FE_INVALID on
+;; NaN where Clang picks quiet ones, so only this build catches a finiteness check that compares.
+(def- anim-gcc-suite ((dir str) (srcs (list str))) -> i64 (!io !exec !fs-ro)
+  (if (null (sh/sys-which "gcc"))
+    (progn (print "[SKIP] Touch am_anim GCC -Os: gcc not found") 0)
+    (let* ((bin (cat dir "/anim-gcc"))
+           (f (run "Touch am_anim GCC -Os compile"
+                (append (list "gcc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-Os" "-DAM_TEST_ONLY_ANIM"
+                              "-DAM_TEST_WITH_ANIM" "-Iext/touch/core" "-o" bin) srcs))))
+      (if (= f 0) (run "Touch am_anim GCC -Os run" (list bin)) f))))
+
 ;; Run Wave 14C checked VarList + Primitives host E2E (including UBSan/Valgrind/ASan) and CLI a11y-lint.
 (def- varlist-prim-e2e-suite ((dir str)) -> i64 (!io !exec !fs-ro)
   (let ((cc (or (find-clang) (sh/sys-which "cc"))))
@@ -1657,9 +1737,10 @@
          (f31 (+ (run "120 Hz interruptible physics & hero animation engine (touch.anim + am_anim)"
                    (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/unit/test_touch_anim.aln"))
                  (if (= (build-aln-obj "Touch am_anim Pure-Alien" "tests/touch/c11/test_anim_engine.aln" "ffi,io" anim-o) 0)
-                   (c11-sanitize s4 "Touch am_anim C11" "anim" (list "-DAM_TEST_ONLY_ANIM" "-DAM_TEST_WITH_ANIM")
-                                 (list "ext/touch/core/am_anim.c" (anim-leaf-obj s4) "tests/touch/touch_test_abi.c"
-                                       anim-o "-lm"))
+                   (let ((srcs (list "ext/touch/core/am_anim.c" (anim-leaf-obj s4) "tests/touch/touch_test_abi.c"
+                                     anim-o "-lm")))
+                     (+ (c11-sanitize s4 "Touch am_anim C11" "anim" (list "-DAM_TEST_ONLY_ANIM" "-DAM_TEST_WITH_ANIM") srcs)
+                        (anim-gcc-suite s4 srcs)))
                    1)))
          (f32 (primitives-suite s4))
          (f33 (layout-v2-suite s4))

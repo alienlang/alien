@@ -54,8 +54,9 @@ static inline double am_bits_to_f64(uint64_t u) {
     return v.d;
 }
 
+/* Not a mask test: Clang folds one to true under -ffast-math. */
 static inline bool am_isfinite_d(double x) {
-    return (am_f64_to_bits(x) & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL;
+    return am_f64_to_bits(x) << 1 < 0xFFE0000000000000ULL;
 }
 
 static inline double am_fabs_d(double x) { return am_bits_to_f64(am_f64_to_bits(x) & 0x7FFFFFFFFFFFFFFFULL); }

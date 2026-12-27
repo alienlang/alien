@@ -13,6 +13,17 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   switch still runs no `CPUID` and no `XGETBV`, while the transfer leaves now check the area, the mask and
   the restore header. The FXSAVE fallback keeps its own module, because the probe traps on a CPU without
   XSAVE. A live differential covers 4,015 cases against the raw instructions, scrubbed areas included.
+- **Smaller AlienTouch engine in size-optimized native builds:** the arm64 AOT-only engine loses 3,392 B of
+  dead-stripped text at the release benchmark flags and 7,552 B at the `-Os` flags the generated Xcode project
+  uses. The Android engine loses 6,024 B, and no Wasm, debug or `-O2` build grows.
+  - Large or cold header helpers share one hidden weak copy instead of one static copy per translation unit.
+    Its private link name keeps an app's own function from replacing it. Small per-value accessors stay inline,
+    because sharing those measured slower on the frame workloads.
+  - The core leaf's wire writer sits last, so it forms its own Mach-O atom and strips from apps whose host
+    writes events itself.
+  - The Android SDK library now links with section collection.
+  - Patch traces, error codes and animation checksums don't change. The `-Os` frame runs 0.3% to 1.8% more
+    instructions, and the `-Oz` frame runs 0.3% to 0.9% fewer.
 - Unicode scans use in-bounds word checks before continuing long ASCII runs, with a separate entry scan for whole
   strings. Word segmentation batches ASCII letters and digits and consumes the following space when it is already
   in the loaded word.

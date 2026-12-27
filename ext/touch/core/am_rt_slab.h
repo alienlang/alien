@@ -39,7 +39,7 @@ static void slab_take_arena(SlabCursor *c, AmArena *dst, size_t bytes, uint8_t i
 }
 
 #ifdef AM_RT_AOT_ONLY
-static void slab_take_slot(SlabCursor *c, void **dst, size_t bytes) {
+AM_SIZE_NOINLINE static void slab_take_slot(SlabCursor *c, void **dst, size_t bytes) {
     uint8_t *p = slab_take(c, bytes);
     if (dst != NULL) *dst = p;
 }
@@ -171,23 +171,7 @@ static AmApp *app_init_in(uint32_t profile, void *mem, size_t len, uint32_t poli
     app->slab = (uint8_t *)mem;
     app->slab_free = fr;
     am_memset(app->mcache, 0, (size_t)cfg->mcache_slots * sizeof(AmMEntry));
-#ifdef AM_RT_AOT_ONLY
-    for (uint32_t i = 0; i < 2U; ++i) {
-        am_memset(app->tree_buf[i], 0, sizeof(AmTreeHdr));
-    }
-#else
-    app->mcache_count = 0;
-    app->mcache_pool_used = 0;
-    app->mcache_env_gen = 0;
-    for (uint32_t i = 0; i < 2U; ++i) {
-        am_memset(app->tree_buf[i], 0, sizeof(AmTreeHdr));
-        app->code[i].loaded = false;
-    }
-    app->committed_view_epoch = 0;
-    app->committed_frame_seq = 0;
-    app->committed_measure_env_gen = 0;
-    app->turn_state = AM_TURN_IDLE;
-#endif
+    for (uint32_t i = 0; i < 2U; ++i) am_memset(app->tree_buf[i], 0, sizeof(AmTreeHdr));
     app->next_view_epoch = 1;
     app->committed_code_epoch = 1;
     app->committed_vp.scale = AM_SCALE_Q4_MIN;
