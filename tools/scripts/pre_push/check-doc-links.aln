@@ -1,0 +1,221 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/pre_push/check-doc-links.aln -- Rejects a change that breaks a documentation link.
+;;; A code edit that shifts a line breaks every `file#L<line>` link that points past it, and no doc file changes to show it.
+;;; check_pre_push.aln runs this from the trusted ref on every change, because documentation may link to any file.
+;;; It runs the sync-doc-links.aln beside it, so the candidate's copy is only ever read as data.
+;;;   --staged   judges the index against HEAD
+;;;   --base     judges the tree of --head against --base
+;;;   --pr       judges the merge of --head into --base against --base. A failed merge fails.
+;;; Any problem fails a change that touches documentation. Otherwise a problem fails when the base does not have it, or when it names a
+;;; file that the change touches. Any other problem was there before and is not this author's to fix, so it only warns. The base is
+;;; unpacked and checked only when the candidate has a problem. Output that is not a complete report excuses nothing. The change is what
+;;; differs between the base and the tree that a mode judges, so a stale pull request counts only for what its merge would change.
+;;; Both trees are unpacked byte for byte from Git objects. The working tree, sparse checkouts, attributes and settings have no
+;;; say, because each of them can turn a document into text without links. A tree without a documentation index on both sides,
+;;; such as gh-pages, has nothing to check.
+;;; Usage: tools/scripts/pre_push/check-doc-links.aln --runner ALIEN_RUN (--staged | [--pr] --base REV --head REV) | --self-test
+;;; It shares the rule for benchmark data with the gate, so run it with `--lib-dir lib --lib-dir tools/scripts`.
+(import sh :as sh)
+(import str :as s)
+(import path :as path)
+(import git_changes :as gc)
+(import perf_guard_tradeoff :as pgt)
+
+;; Command that repairs shifted anchors. sync-doc-links.aln writes unless it is given --check, and has no --fix flag.
+(def- repair () -> str "build/alien-run --lib-dir lib tools/scripts/sync-doc-links.aln")
+
+;; Lines of a report without blank ones.
+(def- keep-text ((ls (list str)) (acc (list str))) -> (list str)
+  (if (null ls) (reverse acc) (keep-text (cdr ls) (if (equal (s/trim (car ls)) "") acc (cons (car ls) acc)))))
+
+;; Read a checker run into #(state problems): "clean" or "report" when its last line is the matching summary, else "broken". Exit code 0
+;; without that line proves nothing, because a checker that never ran its checks also returns it.
+(def- read-report ((rc i64) (out str)) -> (vec any)
+  (let* ((ls (keep-text (s/split-lines out) nil)) (rv (reverse ls)) (end (if (pairp rv) (car rv) "")))
+    (cond
+      ((and (fx= rc 0) (s/starts-with end "[OK] Verified ") (s/ends-with end " docs (0 errors, 0 drift).")) (vec "clean" nil))
+      ((and (fx= rc 1) (pairp rv) (pairp (cdr rv)) (s/starts-with end "[FAIL] ") (s/contains end " drifted link(s), ")) (vec "report" (reverse (cdr rv))))
+      (t (vec "broken" ls)))))
+
+;; Read a link target as the checker does. `\_` stands for `_`, `%20` for a space, and `\%20` for a space too, because escapes go first.
+(def- hex-val ((b i64)) -> i64 (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48)) ((and (fx>= b 65) (fx<= b 70)) (fx- b 55)) ((and (fx>= b 97) (fx<= b 102)) (fx- b 87)) (t -1)))
+(def- punct-p ((b i64)) -> bool
+  (or (and (fx>= b 33) (fx<= b 47)) (and (fx>= b 58) (fx<= b 64)) (and (fx>= b 91) (fx<= b 96)) (and (fx>= b 123) (fx<= b 126))))
+(def- plain-loop ((x str) (i i64) (n i64) (sb !strbuf)) -> str
+  (cond
+    ((fx>= i n) (strbuf-to-str sb))
+    ((and (fx= (at x i) 92) (fx< (fx+ i 1) n) (punct-p (at x (fx+ i 1))) (not (fx= (at x (fx+ i 1)) 37))) (plain-loop x (fx+ i 2) n (strbuf-push-byte! sb (at x (fx+ i 1)))))
+    ((and (fx= (at x i) 92) (fx< (fx+ i 1) n) (fx= (at x (fx+ i 1)) 37)) (plain-loop x (fx+ i 1) n sb))
+    ((and (fx= (at x i) 37) (fx< (fx+ i 2) n) (fx>= (hex-val (at x (fx+ i 1))) 0) (fx>= (hex-val (at x (fx+ i 2))) 0))
+     (plain-loop x (fx+ i 3) n (strbuf-push-byte! sb (fx+ (fx* 16 (hex-val (at x (fx+ i 1)))) (hex-val (at x (fx+ i 2)))))))
+    (t (plain-loop x (fx+ i 1) n (strbuf-push-byte! sb (at x i))))))
+(def- plain ((x str)) -> str (plain-loop x 0 (len x) (strbuf-new (len x))))
+
+;; Document that a problem line is about: the text between `] ` and `:<line>:`, else up to the first `: `. It may hold spaces.
+(def- digits-end ((ln str) (i i64)) -> i64 (if (and (fx< i (len ln)) (fx>= (at ln i) 48) (fx<= (at ln i) 57)) (digits-end ln (fx+ i 1)) i))
+(def- doc-loop ((ln str) (from i64) (i i64) (alt i64)) -> str
+  (let* ((c (string-find ln ":" i)) (e (if (fx< c 0) 0 (digits-end ln (fx+ c 1)))))
+    (cond
+      ((fx< c 0) (if (fx< alt 0) "" (sub ln from alt)))
+      ((and (fx> e (fx+ c 1)) (fx< e (len ln)) (fx= (at ln e) 58)) (sub ln from c))
+      (t (doc-loop ln from (fx+ c 1) (if (and (fx< alt 0) (fx< (fx+ c 1) (len ln)) (fx= (at ln (fx+ c 1)) 32)) c alt))))))
+(def- doc-of ((ln str)) -> str (let ((i (string-find ln "] " 0))) (if (fx< i 0) "" (doc-loop ln (fx+ i 2) (fx+ i 2) -1))))
+
+;; True when a link target that starts at `from` names a touched path. A name may itself hold `)`, `#` or `?`, so every one of them is
+;; tried as the end of the path.
+(def- target-in-p ((ln str) (from i64) (i i64) (dir str) (touched (map str bool))) -> bool
+  (cond
+    ((fx>= i (len ln)) nil)
+    ((and (or (fx= (at ln i) 41) (fx= (at ln i) 35) (fx= (at ln i) 63)) (has touched (path/normalize-lexical (cat dir "/" (plain (sub ln from i)))))) t)
+    (t (target-in-p ln from (fx+ i 1) dir touched))))
+(def- targets-in-p ((ln str) (i i64) (dir str) (touched (map str bool))) -> bool
+  (let ((j (string-find ln "](" i))) (cond ((fx< j 0) nil) ((target-in-p ln (fx+ j 2) (fx+ j 2) dir touched) t) (t (targets-in-p ln (fx+ j 2) dir touched)))))
+
+;; True when the line holds one of `paths` in full, spelled from the repository root: `missing target 'lib/a b.aln' in`.
+(def- edge-p ((ln str) (i i64)) -> bool
+  (or (fx< i 0) (fx>= i (len ln))
+      (let ((b (at ln i))) (or (fx<= b 32) (fx= b 34) (fx= b 35) (fx= b 39) (fx= b 40) (fx= b 41) (fx= b 44) (fx= b 58) (fx= b 59) (fx= b 91) (fx= b 93) (fx= b 96)))))
+(def- holds-p ((ln str) (p str) (i i64)) -> bool
+  (let ((j (string-find ln p i))) (cond ((fx< j 0) nil) ((and (edge-p ln (fx- j 1)) (edge-p ln (fx+ j (len p)))) t) (t (holds-p ln p (fx+ j 1))))))
+(def- holds-any-p ((ln str) (paths (list str))) -> bool (cond ((null paths) nil) ((holds-p ln (car paths) 0) t) (t (holds-any-p ln (cdr paths)))))
+
+;; True when a problem line names a touched path, from the repository root or as a link of the document it is about:
+;; `[DRIFT] docs/a.md:46: [f](../lib/a%20b.aln#L3) -> ../lib/a%20b.aln#L4`.
+(def- names-touched-p ((ln str) (touched (map str bool))) -> bool (or (targets-in-p ln 0 (gc/dir-of (doc-of ln)) touched) (holds-any-p ln (map-keys touched))))
+
+;; Split the candidate's problems into #(new old). `base` holds the problems of the base.
+(def- judge ((ls (list str)) (base (map str bool)) (touched (map str bool)) (bad (list str)) (old (list str))) -> (vec any)
+  (cond
+    ((null ls) (vec (reverse bad) (reverse old)))
+    ((and (has base (car ls)) (not (names-touched-p (car ls) touched))) (judge (cdr ls) base touched bad (cons (car ls) old)))
+    (t (judge (cdr ls) base touched (cons (car ls) bad) old))))
+
+(def- str-set ((xs (list str)) (m (map str bool))) -> (map str bool) (if (null xs) m (str-set (cdr xs) (put m (car xs) t))))
+(def- path-set ((cs (list any)) (m (map str bool))) -> (map str bool) (if (null cs) m (path-set (cdr cs) (put m (at (car cs) 5) t))))
+
+;; Unpack `tree` into `dir` byte for byte and return "" or why Git could not. An empty repository that borrows the objects of this one does
+;; it, so no sparse checkout, filter or line ending setting applies. Its info/attributes outranks every other source of attributes, such
+;; as a .gitattributes file that the change itself adds.
+(def- git-steps ((env (list any)) (steps (list (list str)))) -> str !exec
+  (if (null steps)
+    ""
+    (let ((r (sh/exec-env env (append (list "git" "-c" "core.hooksPath=/dev/null" "-c" "checkout.workers=8") (car steps)) "")))
+      (if (fx= (at r 0) 0) (git-steps env (cdr steps)) (cat "git " (caar steps) " failed: " (s/trim (at r 2)))))))
+(def- unpack ((tree str) (td str) (dir str)) -> str (!fs !exec !try)
+  (let* ((o (gc/run-git (list "rev-parse" "--path-format=absolute" "--git-path" "objects"))) (gd (cat td "/git"))
+         (env (list (cons "GIT_DIR" gd) (cons "GIT_WORK_TREE" td) (cons "GIT_INDEX_FILE" (cat dir ".idx")) (cons "GIT_OBJECT_DIRECTORY" (s/rstrip-nl (at o 1))) (cons "GIT_COMMON_DIR" nil)
+                    (cons "GIT_CONFIG_GLOBAL" "/dev/null") (cons "GIT_CONFIG_NOSYSTEM" "1") (cons "GIT_CONFIG_COUNT" nil) (cons "GIT_CONFIG_PARAMETERS" nil))))
+    (cond
+      ((not (at o 0)) (cat "git rev-parse failed: " (at o 2)))
+      ((not (and (sh/mkdir-p (cat gd "/info")) (sh/write-atomic (cat gd "/info/attributes") "* -text !eol -ident !filter !working-tree-encoding\n" nil))) "cannot write the attributes file")
+      (t (git-steps env (list (list "init" "-q" "--template=" gd) (list "read-tree" tree) (list "checkout-index" "-a" "-q" (cat "--prefix=" dir "/"))))))))
+
+;; Run the trusted checker, which lies one folder above this script, over the tree in `dir`.
+(def- run-checker ((run str) (dir str)) -> (vec any) (!fs-ro !exec !try)
+  (let* ((here (sh/dirname (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))) (up (sh/dirname here)) (chk (cat up "/sync-doc-links.aln")))
+    (if (not (sh/file-p chk))
+      (vec "broken" (list (cat "cannot find the trusted sync-doc-links.aln at " chk)))
+      (let ((r (sh/exec-cmd (list run "--lib-dir" (cat (sh/dirname (sh/dirname up)) "/lib") chk "--check" "--root" dir) "")))
+        (read-report (at r 0) (cat (at r 1) (at r 2)))))))
+
+;; Print each line behind `tag`, then return `rc`.
+(def- print-all ((tag str) (ls (list str)) (rc i64)) -> i64 !io (if (null ls) rc (progn (print (cat tag (car ls))) (print-all tag (cdr ls) rc))))
+(def- fail ((ls (list str))) -> i64 !io
+  (progn
+    (print-all "[FAIL] doc-links: " ls 1)
+    (print (cat "[FAIL] doc-links: to sync shifted #L anchors run `" (repair) "` (no flags: it rewrites them), repair any other line by hand, "
+                "and commit the changed docs together with this change"))
+    1))
+
+;; Run the checker over `tree`. A tree that Git cannot unpack is a broken run that says why.
+(def- check-tree ((run str) (td str) (tree str) (name str)) -> (vec any) (!fs-ro !fs !exec !try)
+  (let* ((dir (cat td "/" name)) (e (unpack tree td dir))) (if (equal e "") (run-checker run dir) (vec "broken" (list (cat "cannot unpack " tree ": " e))))))
+
+;; Judge the problems `ls` of a change `cs` from `base` that touches no documentation. A base that gives no report excuses nothing.
+(def- judge-change ((run str) (td str) (base str) (cs (list any)) (ls (list str))) -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((b (check-tree run td base "base")))
+    (if (equal (at b 0) "broken")
+      (fail (append (cons "cannot check the base, so every problem counts as new" (at b 1)) ls))
+      (let ((j (judge ls (str-set (at b 1) (make-map)) (path-set cs (make-map)) nil nil)))
+        (print-all "[WARN] doc-links: already broken before this change: " (at j 1) 0)
+        (if (null (at j 0)) (progn (print "[PASS] check-doc-links: this change breaks no documentation link") 0) (fail (at j 0)))))))
+
+;; True when a change touches documentation: a .md file in any case, or benchmark data that documentation quotes.
+(def- md-p ((p str)) -> bool (or (s/ends-with p ".md") (s/ends-with p ".MD") (s/ends-with p ".Md") (s/ends-with p ".mD")))
+(def- docs-p ((cs (list any))) -> bool (cond ((null cs) nil) ((or (md-p (at (car cs) 5)) (pgt/bench-data-doc-p (at (car cs) 5))) t) (t (docs-p (cdr cs)))))
+
+;; True when `rev` has a documentation index, or when Git cannot tell.
+(def- indexed-p ((rev str)) -> bool !exec
+  (let ((r (gc/run-git (list "ls-tree" "--full-tree" rev "docs/README.md")))) (or (not (at r 0)) (not (equal (s/trim (at r 1)) "")))))
+
+;; Check the tree `tree` of a change that starts from the commit `base`.
+(def- run-check ((run str) (base str) (tree str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((td (sh/mktemp-dir "doc-links-")) (ch (gc/read-changes base tree)))
+    (cond
+      ((not (stringp td)) (fail (list "cannot create a temporary directory (check TMPDIR)")))
+      ((not (at ch 0)) (sh/rm-rf td) (fail (list "cannot read the change")))
+      ((and (not (indexed-p base)) (not (indexed-p tree))) (sh/rm-rf td) (print "[PASS] check-doc-links: no documentation index on either side") 0)
+      (t
+       (let* ((r (check-tree run td tree "tree"))
+              (rc (cond
+                    ((equal (at r 0) "clean") (print "[PASS] check-doc-links: every documentation link resolves") 0)
+                    ((or (equal (at r 0) "broken") (docs-p (at ch 1))) (fail (if (null (at r 1)) (list "the checker failed without a report") (at r 1))))
+                    (t (judge-change run td base (at ch 1) (at r 1)))))
+              (_rm (sh/rm-rf td)))
+         rc)))))
+
+;; Tree that a mode judges, as #(ok tree-or-reason): the index, the merge of a pull request, or the tree of `head`.
+(def- tree-of ((mode str) (base str) (head str)) -> (vec any) !exec
+  (let* ((r (gc/run-git (cond ((equal mode "--staged") (list "write-tree")) ((equal mode "--pr") (list "merge-tree" "--write-tree" "--name-only" "--no-messages" base head))
+                              (t (list "rev-parse" "--verify" "--quiet" "--end-of-options" (cat head "^{tree}")))))) (ls (s/split-lines (at r 1))) (id (if (pairp ls) (s/trim (car ls)) "")))
+    (cond
+      ((and (at r 0) (fx>= (len id) 40)) (vec t id))
+      ((equal mode "--staged") (vec nil (cat "cannot read the index: " (at r 2))))
+      ((equal mode "--pr") (vec nil (cat "the pull request does not merge into its base branch" (if (and (pairp ls) (pairp (cdr ls))) (cat ", starting with " (cadr ls)) (cat ": " (at r 2))))))
+      (t (vec nil "cannot resolve the commits")))))
+(def- run-mode ((run str) (mode str) (base0 str) (head0 str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((base (gc/resolve-commit base0)) (head (gc/resolve-commit head0)) (tr (if (or (equal base "") (equal head "")) (vec nil "cannot resolve the commits") (tree-of mode base head))))
+    (if (at tr 0) (run-check run base (at tr 1)) (fail (list (at tr 1))))))
+
+;; Judge `ls` in the self-test against the problems `base` and the paths `touched`.
+(def- st-judge ((ls (list str)) (base (list str)) (touched (list str))) -> (vec any) (judge ls (str-set base (make-map)) (str-set touched (make-map)) nil nil))
+(def- st-names ((ln str) (p str)) -> bool (names-touched-p ln (str-set (list p) (make-map))))
+(def- st-change ((p str)) -> any (vec "M" "100644" "100644" "1" "2" p))
+;; Check the pure rules. gate-test.aln covers the whole path through the gate.
+(def- run-self-test () -> bool
+  (let* ((d "[DRIFT] docs/x/a.md:4: [`f`](../../lib/m/a.aln#L3) -> ../../lib/m/a.aln#L4") (e "[ERROR] docs/b.md:9: missing target 'src/gone.aln' in [g](../src/gone.aln)")
+         (n "[ERROR] lib/README.md:2: line #L9 out of bounds (1..3) in lib/c.aln") (sum "[FAIL] 2 drifted link(s), 0 BENCH drift(s), and 1 error(s) across 3 docs.") (ok "[OK] Verified 9 local links across 3 docs (0 errors, 0 drift).")
+         (all (list d e n)) (rep (read-report 1 (cat d "\n\n" e "\n" sum "\n"))))
+    (and (equal (at rep 0) "report") (equal (at rep 1) (list d e)) (equal (at (read-report 0 (cat ok "\n")) 0) "clean")
+         ;; Silence, other text, a problem before the summary's exit code, a trap, a usage error and a lost summary are no result.
+         (equal (at (read-report 0 "") 0) "broken") (equal (at (read-report 0 "[OK]") 0) "broken") (equal (at (read-report 0 (cat d "\n" sum)) 0) "broken") (equal (at (read-report 1 ok) 0) "broken")
+         (equal (at (read-report 1 (cat d "\n")) 0) "broken") (equal (at (read-report 2 (cat d "\n" sum)) 0) "broken") (equal (at (read-report 1 sum) 0) "broken")
+         (equal (at (read-report 1 "") 0) "broken") (equal (at (read-report 139 (cat d "\n" sum)) 0) "broken")
+         ;; Without base problems everything is new. Known problems pass until the change touches the file they name.
+         (equal (st-judge all nil nil) (vec (list d e n) nil)) (equal (st-judge all all nil) (vec nil (list d e n))) (equal (st-judge all (list d n) nil) (vec (list e) (list d n)))
+         (equal (st-judge all all (list "lib/m/a.aln")) (vec (list d) (list e n))) (equal (st-judge all all (list "src/gone.aln")) (vec (list e) (list d n)))
+         (equal (st-judge all all (list "lib/c.aln")) (vec (list n) (list d e))) (equal (st-judge all all (list "m/a.aln" "a.aln" "lib/m/a.alnx" "c.aln")) (vec nil (list d e n)))
+         ;; A shift of a line that was already wrong gives a new target, so it is new.
+         (equal (at (st-judge all (list "[DRIFT] docs/x/a.md:4: [`f`](../../lib/m/a.aln#L3) -> ../../lib/m/a.aln#L5" e n) nil) 0) (list d))
+         ;; A link inside its own folder is relative to the document.
+         (st-names "[DRIFT] lib/README.md:1: [f](c.aln#L1) -> c.aln#L2" "lib/c.aln")
+         ;; Names with spaces, commas, quotes, brackets, escapes and `%20`, and a document in a folder with a space.
+         (st-names "[DRIFT] docs/my dir/g.md:7: [f](../../lib/a%20b.aln#L1) -> ../../lib/a%20b.aln#L2" "lib/a b.aln") (st-names "[ERROR] docs/b.md:9: line #L9 out of bounds (1..3) in lib/a b.aln" "lib/a b.aln")
+         (st-names "[ERROR] docs/b.md:9: missing target 'lib/a,b.aln' in [g](../lib/a,b.aln)" "lib/a,b.aln") (st-names "[DRIFT] docs/b.md:9: [g](../lib/it%27s%2c.aln#L1) -> x" "lib/it's,.aln")
+         (st-names "[DRIFT] docs/b.md:9: [g](../lib/a(1)#2.aln#L1) -> x" "lib/a(1)#2.aln") (st-names "[DRIFT] docs/b.md:9: [g](../lib/a\\_b\\%2A.aln#L1) -> x" "lib/a_b*.aln")
+         (st-names "[ERROR] docs/my dir/g.md: failed to read [f](../../lib/c.aln)" "lib/c.aln") (not (st-names "[DRIFT] docs/my dir/g.md:7: [f](../../lib/a%20b.aln#L1) -> x" "lib/a%20b.aln"))
+         (not (st-names "[DRIFT] docs/b.md:9: [f](../lib/a%2.aln#L1) -> x" "lib/a.aln")) (equal (plain "%zz%4") "%zz%4")
+         ;; Documentation is a .md file in any case, or benchmark data.
+         (docs-p (list (st-change "lib/a.aln") (st-change "x/A.md"))) (docs-p (list (st-change "A.mD"))) (docs-p (list (st-change "bench/x/results.json")))
+         (not (docs-p (list (st-change "docs/a.svg") (st-change "tests/md") (st-change "a.mdx") (st-change "a-md") (st-change "bench/perf_guard/results.json")))))))
+
+;; Command line entry point.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((a (cdr (sys-argv))) (run (if (and (fx> (len a) 2) (equal (car a) "--runner")) (cadr a) "")) (m (if (equal run "") nil (cddr a))) (n (len m)))
+    (cond
+      ((equal a (list "--self-test"))
+       (if (run-self-test) (progn (print "[PASS] check-doc-links self-test") 0) (progn (print "[FAIL] check-doc-links self-test") 1)))
+      ((equal m (list "--staged")) (run-mode run "--staged" "HEAD" "HEAD"))
+      ((and (or (fx= n 4) (and (fx= n 5) (equal (car m) "--pr"))) (equal (nth (fx- n 4) m) "--base") (equal (nth (fx- n 2) m) "--head"))
+       (run-mode run (if (fx= n 5) "--pr" "--base") (nth (fx- n 3) m) (nth (fx- n 1) m)))
+      (t (print-err "Usage: check-doc-links.aln --runner ALIEN_RUN (--staged | [--pr] --base REV --head REV) | --self-test") 2))))
