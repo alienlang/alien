@@ -284,7 +284,7 @@ header can't then pull libc in first.
     [`adsp_auv3_render_c.c`](../ext/audio_rt/apple/adsp_auv3_render_c.c), verified live on macOS 26.6 /
     Xcode 27.1 SDK with `-Werror` and zero ObjC/ARC/Swift/heap/lock symbols on the audio thread), and
     Windows WASAPI exclusive/shared shim (`ext/audio_rt/windows/adsp_wasapi.{h,c}`).
-  - Strictly opt-in zero-core-bloat bridges for AlienOS (`ext/audio_rt/native/adsp_os_media_gate.{h,c}` + `lib/audio_rt/os_media_bridge.aln` with Boehm-fenced C11 seqlock and revocation-safe 4-slot SPSC ring), AlienBrowser (`lib/browser/web_audio_dsp.aln` lowering `AudioContext` subgraphs into audited Wasm32 modules), and AlienGames ([`examples/games/spatial_audio_demo.aln`](../examples/games/spatial_audio_demo.aln)).
+  - Strictly opt-in zero-core-bloat bridges for AlienOS (`ext/audio_rt/native/adsp_os_media_gate.{h,c}`, `adsp_os_media_state.als`, and `lib/audio_rt/os_media_bridge.aln` with a Boehm-fenced seqlock and revocation-safe 4-slot SPSC ring; embedders link the state exports without `--hidden`, the hidden v128 block leaves with `--allow-fp-simd`, and the small callback unit), AlienBrowser (`lib/browser/web_audio_dsp.aln` lowering `AudioContext` subgraphs into audited Wasm32 modules), and AlienGames ([`examples/games/spatial_audio_demo.aln`](../examples/games/spatial_audio_demo.aln)).
 - **Web AudioWorklet ([`ext/audio_rt/web/`](../ext/audio_rt/web/README.md))**: COOP/COEP `SharedArrayBuffer`
   and MessagePort single-grant processors (`adsp_processor.mjs`) with zero-GC dual-slot latency-compensated
   raised-cosine hot-swap and shared-mode SAB event mirroring, main-thread retirement controller, and
