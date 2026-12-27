@@ -1,0 +1,260 @@
+;;; tools/scripts/pre_push/os_d2_test.aln -- Runs check-os-d2.aln on a real Git repository in a temp folder.
+;;; The repository carries a small D2 manifest with the same shape as the real one: a library
+;;; entry module and the module it imports, the flash-journal design, the normalized runner, a
+;;; normative design body and an outer pin. Every case states the exit code and a phrase the output must contain, so a failure for
+;;; the wrong reason is caught too.
+
+(module os_d2_test
+  (import sh :as sh)
+  (import str :as s)
+  (export run-scenarios)
+
+  ;; Setup shell shared by all cases. `regen` rewrites the manifest from the files as they stand,
+  ;; the way the runner's --write-manifest does, from the sorted plain rows P and
+  ;; the module count N, which a case can set to write other rows than the runner names. `pin` then copies the manifest hash into the
+  ;; outer pin; `pair` is the properly paired edit. The design keeps its status paragraph on
+  ;; line 3, so the normative body starts on line 5.
+  (def- shell-lib () -> str
+    (cat "set -eu; g() { git -c core.hooksPath=/dev/null -c commit.gpgsign=false \"$@\"; }; "
+         "ci() { g add -A; g commit -q --allow-empty -m \"$1\"; }; new() { g checkout -q -f -B work \"$1\"; g clean -fdq; }; "
+         "M=bench/verify/os/flash_journal_d2_manifest.json; R=tests/run_alienfs_hw_storage_test.aln; "
+         "D=docs/designs/os/alien-fs-hw-storage-design.md; F=docs/designs/os/alien-os-hw-hal-flash-journal-design.md; "
+         "P=\"$F lib/crypto.aln lib/str.aln\"; N=2; B=lib/os/box_mods/box.aln; "
+         "h() { sha256sum \"$1\" | cut -d' ' -f1; }; "
+         "regen() { n=$(sed -E 's/\"[0-9a-f]{64}\"/\"<PINNED_D2_MANIFEST_SHA256>\"/' $R | sha256sum | cut -d' ' -f1); "
+         "d=$(tail -n +5 $D | sha256sum | cut -d' ' -f1); "
+         "r=; c=1; for p in $P; do r=\"$r\\\"$p\\\":\\\"$(h $p)\\\",\"; c=$((c+1)); done; "
+         "printf '{\"design_normative_body_sha256\":\"%s\",\"file_count\":%s,\"files\":{%s\"%s#normalized\":\"%s\"},\"schema\":\"aosej2-d2-ratification-manifest-v1\",\"transitive_module_count\":%s}\\n' "
+         "\"$d\" $c \"$r\" \"$R\" \"$n\" $N > $M; }; "
+         "box() { mkdir -p lib/os/box_mods; echo box > $B; echo '(import os.box)' >> lib/crypto.aln; }; rows() { P=\"$F lib/crypto.aln $B lib/str.aln\"; N=3; }; "
+         "pin() { sed -i -E \"s/\\\"[0-9a-f]{64}\\\"/\\\"$(h $M)\\\"/\" $R; }; pair() { regen; pin; }; "))
+
+  ;; Environment of every child: no user configuration, and nothing inherited that points at another repository.
+  (def- clean-env () -> (list any)
+    (list (cons "GIT_CONFIG_GLOBAL" "/dev/null") (cons "GIT_CONFIG_NOSYSTEM" "1") (cons "GIT_CONFIG_COUNT" nil) (cons "GIT_CONFIG_PARAMETERS" nil)
+          (cons "GIT_DIR" nil) (cons "GIT_INDEX_FILE" nil) (cons "GIT_WORK_TREE" nil) (cons "GIT_COMMON_DIR" nil) (cons "GIT_PREFIX" nil)
+          (cons "GIT_OBJECT_DIRECTORY" nil) (cons "GIT_ALTERNATE_OBJECT_DIRECTORIES" nil)
+          (cons "GIT_AUTHOR_NAME" nil) (cons "GIT_AUTHOR_EMAIL" nil) (cons "GIT_AUTHOR_DATE" nil)
+          (cons "GIT_COMMITTER_NAME" nil) (cons "GIT_COMMITTER_EMAIL" nil) (cons "GIT_COMMITTER_DATE" nil)))
+
+  ;; Run one setup script in the repository. Returns "" or its error output.
+  (def- setup ((td str) (body str)) -> str !exec
+    (let ((r (sh/exec-in-dir td (clean-env) (list "/bin/sh" "-c" (cat (shell-lib) body)) "")))
+      (if (fx= (at r 0) 0) "" (cat "setup failed: " (at r 1) (at r 2)))))
+
+  ;; One case: `#(label setup-script arguments exit-code phrase)`. The arguments `("in" DIR ARG...)` run
+  ;; the check in a folder of the repository instead of at its root.
+  (def- run-case ((self str) (td str) (c (vec any)) (fails i64)) -> i64 (!io !fs-ro !exec !try)
+    (let ((e (setup td (at c 1))))
+      (if (not (equal e ""))
+        (progn (print (cat "  [FAIL] os-d2: " (at c 0) ": " e)) (fx+ fails 1))
+        (let* ((in (equal (car (at c 2)) "in"))
+               (r (sh/exec-in-dir (if in (cat td "/" (cadr (at c 2))) td) (clean-env) (cons self (if in (cddr (at c 2)) (at c 2))) "")) (out (cat (at r 1) (at r 2)))
+               (ok (and (fx= (at r 0) (at c 3)) (s/contains out (at c 4)))))
+          (print (if ok (cat "  [PASS] os-d2: " (at c 0)) (cat "  [FAIL] os-d2: " (at c 0) ": exit " (str (at r 0)) ", " out)))
+          (if ok fails (fx+ fails 1))))))
+  (def- run-cases ((self str) (td str) (cs (list any)) (fails i64)) -> i64 (!io !fs-ro !exec !try)
+    (if (null cs) fails (run-cases self td (cdr cs) (run-case self td (car cs) fails))))
+
+  ;; Argument lists. HEAD is the candidate of a range, and the index is the candidate when staged.
+  (def- range ((base str)) -> (list str) (list "--base" base "--head" "HEAD"))
+  (def- staged () -> (list str) (list "--staged"))
+  (def- merged ((base str)) -> (list str) (list "--pr" "--base" base "--head" "HEAD"))
+
+  ;; History: `none` has no manifest at all, and `m0` introduces a valid one. In `box` a pinned
+  ;; module imports the topic folder module, while in `entry` the runner names that same module
+  ;; as an entry that nobody imports, which is how six of the real entries stand.
+  (def- history () -> str
+    (cat "g init -q -b work .; g config user.name T; g config user.email 1+t@users.noreply.github.com; "
+         "echo note > note.txt; ci none; g tag none; mkdir -p bench/verify/os tests docs/designs/os lib; "
+         "echo '(import crypto :as c)' > lib/str.aln; echo crypto > lib/crypto.aln; echo alien-topic-folders 1 > lib/TOPIC-FOLDERS; "
+         "printf '(def- D2-MANIFEST-PINNED-SHA256 () -> str \"%064d\")\\n(def- code () -> i64 1)\\n(def- build-d2-manifest-json () -> str !fs-ro\\n' 0 > $R; "
+         "printf '  (let* ((trans-mods (closure-bfs (list \"lib/str.aln\") (map))) (extra (list \"%s\"))) (cat trans-mods extra)))\\n' $F >> $R; "
+         "printf '# Design\\n\\n**Status: Approved.** One paragraph.\\n\\nNormative body.\\n' > $D; "
+         "echo flash > $F; pair; ci m0; g tag m0; box; rows; pair; ci box; g tag box; "
+         "new m0; mkdir -p lib/os/box_mods; echo box > $B; sed -i 's|(list \"lib/str.aln\")|(list \"lib/str.aln\" \"lib/os/box_mods/box.aln\")|' $R; "
+         "rows; pair; ci entry; g tag entry"))
+
+  ;; Changes that need no hashing, and the live manifest verified directly.
+  (def- pass-cases () -> (list any)
+    (list
+      (vec "a range that touches no D2 input passes without hashing" "new m0; echo x >> note.txt; ci a" (range "m0") 0 "doesn't touch a D2 input")
+      (vec "a staged change that touches no D2 input passes without hashing" "new m0; echo x >> note.txt; g add note.txt" (staged) 0 "doesn't touch a D2 input")
+      (vec "an empty range passes" "new m0; true" (range "m0") 0 "doesn't touch a D2 input")
+      (vec "the valid manifest verifies directly" "true" (list "--verify-tree" "m0") 0 "4 pinned row(s)")
+      (vec "introducing a valid manifest passes" "new m0; true" (list "--base" "none" "--head" "m0") 0 "4 pinned row(s)")
+      (vec "a repository without a manifest passes a runner edit" "new none; mkdir -p tests; echo x > $R; ci a" (range "none") 0 "no D2 manifest on either side")
+      (vec "a repository without a manifest passes a staged design" "new none; mkdir -p docs/designs/os; echo x > $D; g add -A" (staged) 0 "no D2 manifest on either side")
+      (vec "a dirty pinned file that isn't staged doesn't fail the commit" "new m0; echo bad >> lib/str.aln; echo x >> note.txt; g add note.txt" (staged) 0 "doesn't touch a D2 input")
+      (vec "editing only the status paragraph keeps the normative hash" "new m0; sed -i 's/Approved/Ratified/' $D; ci a" (range "m0") 0 "4 pinned row(s)")
+      (vec "a mode-only change to a pinned file passes" "new m0; chmod +x lib/str.aln; ci a" (range "m0") 0 "4 pinned row(s)")
+      (vec "a properly paired edit passes in a range" "new m0; echo x >> lib/str.aln; echo y >> lib/crypto.aln; pair; ci a" (range "m0") 0 "4 pinned row(s)")
+      (vec "a paired edit of every input passes when staged"
+           "new m0; echo x >> lib/str.aln; echo More. >> $D; echo more >> $F; sed -i 's/i64 1/i64 2/' $R; pair; g add -A" (staged) 0 "4 pinned row(s)")
+      (vec "a paired range stays valid with a dirty working tree" "new m0; echo x >> lib/str.aln; pair; ci a; echo dirty >> lib/str.aln" (range "m0") 0 "4 pinned row(s)")
+      (vec "an intermediate stale commit that the branch repairs passes" "new m0; echo x >> lib/str.aln; ci a; pair; ci b" (range "m0") 0 "4 pinned row(s)")
+      (vec "staging the first commit of a repository verifies its manifest" "new m0; g checkout -q --orphan fresh" (staged) 0 "4 pinned row(s)")))
+
+  ;; Each pin going stale on its own, plus the working tree disagreeing with what Git holds.
+  (def- stale-cases () -> (list any)
+    (list
+      (vec "an unpaired pinned edit fails in a range" "new m0; echo x >> lib/str.aln; ci a" (range "m0") 1 "stale manifest row for lib/str.aln")
+      (vec "an unpaired pinned edit fails when staged" "new m0; echo x >> lib/crypto.aln; g add lib/crypto.aln" (staged) 1 "stale manifest row for lib/crypto.aln")
+      (vec "the staged check reads the index, not a repaired working tree"
+           "new m0; echo x >> lib/str.aln; g add lib/str.aln; g show m0:lib/str.aln > lib/str.aln" (staged) 1 "stale manifest row for lib/str.aln")
+      (vec "the range check reads the head tree, not a repaired working tree"
+           "new m0; echo x >> lib/str.aln; ci a; g show m0:lib/str.aln > lib/str.aln" (range "m0") 1 "stale manifest row for lib/str.aln")
+      (vec "a stale row from an earlier commit still fails the push" "new m0; echo x >> lib/str.aln; ci a; echo y >> note.txt; ci b" (range "m0") 1 "stale manifest row for lib/str.aln")
+      (vec "refreshing the rows without the outer pin fails" "new m0; echo x >> lib/str.aln; regen; ci a" (range "m0") 1 "stale outer pin")
+      (vec "refreshing the rows without the outer pin fails when staged" "new m0; echo x >> lib/str.aln; regen; g add -A" (staged) 1 "stale outer pin")
+      (vec "a normative design edit without its hash fails" "new m0; echo More. >> $D; ci a" (range "m0") 1 "stale design_normative_body_sha256")
+      (vec "an unpaired flash-journal design edit fails" "new m0; echo more >> $F; ci a" (range "m0") 1 "alien-os-hw-hal-flash-journal-design.md")
+      (vec "a runner edit outside the pin fails its normalized row" "new m0; sed -i 's/i64 1/i64 2/' $R; ci a" (range "m0") 1 "#normalized")
+      (vec "deleting a pinned file fails" "new m0; g rm -q lib/crypto.aln; ci a" (range "m0") 1 "lib/crypto.aln, which the candidate doesn't have")
+      (vec "turning a pinned file into a link fails" "new m0; rm lib/str.aln; ln -s crypto.aln lib/str.aln; ci a" (range "m0") 1 "must stay a regular file, and its mode is 120000")
+      (vec "deleting the runner fails" "new m0; g rm -q $R; ci a" (range "m0") 1 "which the candidate doesn't have")
+      (vec "deleting the normative design fails" "new m0; g rm -q $D; ci a" (range "m0") 1 "which the candidate doesn't have")
+      (vec "a conflicted pinned file fails when staged"
+           (cat "new m0; echo side >> lib/str.aln; ci s; g tag -f side; new m0; echo main >> lib/str.aln; ci a; g merge --no-commit side || true")
+           (staged) 1 "its mode is unmerged")
+      (vec "a merge that keeps its own tree can't drop the manifest" "new none; echo a >> note.txt; ci a; g merge -q --no-commit -s ours m0" (staged) 1 "the candidate doesn't")))
+
+  ;; A manifest or an outer pin that can't be trusted. `pin` runs after most edits here, so the
+  ;; named fault is the one that has to fail rather than a stale outer pin beside it.
+  (def- shape-cases () -> (list any)
+    (list
+      (vec "deleting the manifest fails in a range" "new m0; g rm -q $M; ci a" (range "m0") 1 "the base had")
+      (vec "deleting the manifest fails when staged" "new m0; g rm -q $M" (staged) 1 "the base had")
+      (vec "a manifest that isn't JSON fails" "new m0; echo '{' > $M; ci a; g tag -f bad" (range "m0") 1 "isn't valid JSON")
+      (vec "an unrelated change over a malformed manifest still fails" "echo x >> note.txt; ci b" (range "bad") 1 "isn't valid JSON")
+      (vec "repairing a malformed manifest passes" "new bad; g show m0:$M > $M; ci fix" (range "bad") 0 "4 pinned row(s)")
+      (vec "another schema fails" "new m0; sed -i 's/-v1/-v2/' $M; pin; ci a" (range "m0") 1 "the manifest schema isn't")
+      (vec "a file_count that disagrees with the rows fails" "new m0; sed -i 's/\"file_count\":4/\"file_count\":5/' $M; pin; ci a" (range "m0") 1 "file_count doesn't match")
+      (vec "a transitive count outside the rows fails" "new m0; sed -i 's/:2}/:9}/' $M; pin; ci a" (range "m0") 1 "transitive_module_count isn't within")
+      (vec "an added top-level key fails" "new m0; sed -i 's/^{/{\"extra\":1,/' $M; pin; ci a" (range "m0") 1 "doesn't hold exactly")
+      (vec "a duplicate JSON key fails" "new m0; sed -i 's/^{/{\"file_count\":4,/' $M; pin; ci a" (range "m0") 1 "isn't valid JSON")
+      (vec "a pinned path that leaves the repository fails" "new m0; sed -i 's|lib/str.aln|../str.aln|' $M; pin; ci a" (range "m0") 1 "canonical repository-relative")
+      (vec "a manifest without the normalized runner fails" "new m0; sed -i 's|#normalized||' $M; pin; ci a" (range "m0") 1 "doesn't pin")
+      (vec "a row that isn't a hash fails" "new m0; sed -i -E 's|(\"lib/str.aln\":\")[0-9a-f]{64}|\\1ABC|' $M; pin; ci a" (range "m0") 1 "isn't a SHA-256 hash")
+      (vec "turning the manifest into a link fails" "new m0; rm $M; ln -s ../../../note.txt $M; ci a" (range "m0") 1 "must stay a regular file")
+      (vec "turning the manifest into a directory fails" "new m0; rm $M; mkdir $M; echo x > $M/x; ci a" (range "m0") 1 "the base had")
+      (vec "a runner without the outer pin fails" "new m0; sed -i 's/D2-MANIFEST-PINNED-SHA256/OTHER-PIN/' $R; ci a" (range "m0") 1 "doesn't define D2-MANIFEST-PINNED-SHA256")
+      (vec "a second outer pin fails" "new m0; sed -n 1p $R > t; cat t >> $R; rm t; ci a" (range "m0") 1 "more than once")
+      (vec "an outer pin that isn't a hash fails" "new m0; sed -i -E 's/\"[0-9a-f]{64}\"/\"x\"/' $R; ci a" (range "m0") 1 "with one SHA-256 literal as its whole body")
+      (vec "a runner that doesn't parse fails" "new m0; echo '(def- x (' >> $R; ci a" (range "m0") 1 "doesn't parse as Alien")
+      (vec "a reformatted manifest with a fresh outer pin fails" "new m0; sed -i 's/^{/{ /' $M; pin; ci a" (range "m0") 1 "isn't the canonical output")
+      (vec "a base that doesn't resolve fails" "new m0; true" (list "--base" "0000000000000000000000000000000000000000" "--head" "HEAD") 1 "can't resolve")))
+
+  ;; Rows and counts that the manifest can't choose for itself. Each manifest here is fresh and its
+  ;; outer pin is right, so only the comparison with the runner's own closure can fail.
+  (def- closure-cases () -> (list any)
+    (list
+      (vec "a dropped row can't hide an edit" "new m0; echo x >> lib/crypto.aln; P=\"$F lib/str.aln\"; N=1; pair; ci a" (range "m0") 1 "the manifest has no row for lib/crypto.aln")
+      (vec "a dropped row can't hide a staged edit" "new m0; echo x >> lib/crypto.aln; P=\"$F lib/str.aln\"; N=1; pair; g add -A" (staged) 1 "the manifest has no row for lib/crypto.aln")
+      (vec "a manifest with only the runner's row fails" "new m0; P=; N=1; pair; ci a" (range "m0") 1 "the manifest has no row for lib/str.aln")
+      (vec "a dropped entry module fails" "new m0; P=\"$F lib/crypto.aln\"; N=1; pair; ci a" (range "m0") 1 "the manifest has no row for lib/str.aln")
+      (vec "deleting the flash-journal design with its row fails" "new m0; g rm -q $F; P=\"lib/crypto.aln lib/str.aln\"; pair; ci a" (range "m0") 1 "the manifest has no row for docs/designs/os/alien-os-hw-hal-flash-journal-design.md")
+      (vec "dropping that design from the runner too still fails"
+           "new m0; g rm -q $F; sed -i \"s|(list \\\"$F\\\")|(list \\\"note.txt\\\")|\" $R; P=\"lib/crypto.aln lib/str.aln note.txt\"; pair; ci a" (range "m0") 1 "no longer names its entry modules and extra files")
+      (vec "a new import without its row fails" "new m0; box; pair; ci a" (range "m0") 1 "the manifest has no row for lib/os/box_mods/box.aln")
+      (vec "a new import without its row fails when staged" "new m0; box; pair; g add -A" (staged) 1 "the manifest has no row for lib/os/box_mods/box.aln")
+      (vec "the same import with its row passes" "new m0; box; rows; pair; ci a" (range "m0") 0 "5 pinned row(s)")
+      (vec "an import inside a module form counts" "new m0; mkdir -p lib/os/box_mods; echo box > $B; echo '(module crypto (export f) (import os.box :as b) (def f () -> i64 1))' > lib/crypto.aln; pair; ci a" (range "m0") 1 "the manifest has no row for lib/os/box_mods/box.aln")
+      (vec "an import of a missing module fails" "new m0; echo '(import os.gone)' >> lib/crypto.aln; pair; ci a" (range "m0") 1 "imports os.gone, which isn't exactly one library file")
+      (vec "a dropped import with a row left behind fails" "new box; echo crypto > lib/crypto.aln; rows; N=2; pair; ci a" (range "box") 1 "the runner doesn't pin the manifest row lib/os/box_mods/box.aln")
+      (vec "a file that takes over an import fails without a pinned edit" "new box; echo other > lib/os/box.aln; ci a" (range "box") 1 "the manifest has no row for lib/os/box.aln")
+      (vec "a second extension for a pinned module fails" "new m0; echo other > lib/crypto.als; ci a" (range "m0") 1 "imports crypto, which isn't exactly one library file")
+      (vec "a second topic folder for a pinned module fails" "new box; mkdir lib/os/bag_mods; echo other > lib/os/bag_mods/box.aln; ci a" (range "box") 1 "imports os.box, which isn't exactly one library file")
+      (vec "removing the topic folder marker fails" "new box; g rm -q lib/TOPIC-FOLDERS; ci a" (range "box") 1 "imports os.box, which isn't exactly one library file")
+      (vec "an extra row fails" "new m0; P=\"$P note.txt\"; pair; ci a" (range "m0") 1 "the runner doesn't pin the manifest row note.txt")
+      (vec "a wrong module count fails" "new m0; N=1; pair; ci a" (range "m0") 1 "transitive_module_count is 1 and the import closure has 2 modules")
+      (vec "a runner that lists a file twice fails on its own count" "new m0; sed -i \"s|(list \\\"$F\\\")|(list \\\"$F\\\" \\\"lib/str.aln\\\")|\" $R; pair; ci a" (range "m0") 1 "file_count is 4 and the runner pins 5 files")
+      (vec "a runner and manifest that gain an extra file together pass"
+           "new m0; sed -i \"s|(list \\\"$F\\\")|(list \\\"$F\\\" \\\"note.txt\\\")|\" $R; P=\"$P note.txt\"; pair; ci a" (range "m0") 0 "5 pinned row(s)")
+      (vec "a runner whose lists aren't literal fails" "new m0; sed -i 's/(closure-bfs (list/(closure-bfs (cdr (list/; s/) (map)))/)) (map)))/' $R; pair; ci a" (range "m0") 1 "no longer names its entry modules and extra files")
+      (vec "a pinned module that doesn't parse fails" "new m0; echo '(def- x (' >> lib/crypto.aln; pair; ci a" (range "m0") 1 "lib/crypto.aln doesn't parse as Alien")))
+
+  ;; What the live resolver would load, rather than what the literal entry paths name. The shadow
+  ;; cases touch no pinned file, the macro cases pair every pin, and the folder cases sit in
+  ;; packages the manifest never pinned, so only the named fault can fail each one.
+  (def- resolver-cases () -> (list any)
+    (list
+      (vec "an exact-path file that shadows an unimported entry fails" "new entry; echo other > lib/os/box.aln; ci a" (range "entry") 1
+           "the runner entry module lib/os/box_mods/box.aln doesn't resolve to itself")
+      (vec "the same shadow fails when staged" "new entry; echo other > lib/os/box.aln; g add -A" (staged) 1 "doesn't resolve to itself")
+      (vec "an opposite extension beside an unimported entry fails" "new entry; echo other > lib/os/box_mods/box.als; ci a" (range "entry") 1 "doesn't resolve to itself")
+      (vec "an opposite extension at the exact path fails" "new entry; echo other > lib/os/box.als; ci a" (range "entry") 1 "doesn't resolve to itself")
+      (vec "a second topic folder for an unimported entry fails" "new entry; mkdir lib/os/bag_mods; echo other > lib/os/bag_mods/box.aln; ci a" (range "entry") 1
+           "doesn't resolve to itself")
+      (vec "removing the marker strands an unimported entry" "new entry; g rm -q lib/TOPIC-FOLDERS; ci a" (range "entry") 1 "doesn't resolve to itself")
+      (vec "the unimported entry itself verifies" "new entry; true" (list "--verify-tree" "entry") 0 "5 pinned row(s)")
+      (vec "a macro that would redefine the outer pin fails"
+           "new m0; echo '(defmacro shadow-pin () (quote (def- D2-MANIFEST-PINNED-SHA256 () -> str \"x\")))' >> $R; echo '(shadow-pin)' >> $R; pair; ci a" (range "m0") 1
+           "isn't an aliased import, def, def- or struct")
+      (vec "a macro that would redefine the generator fails"
+           "new m0; echo '(defmacro shadow-build () (quote (def- build-d2-manifest-json () -> str \"x\")))' >> $R; echo '(shadow-build)' >> $R; pair; ci a" (range "m0") 1
+           "macros and other top-level forms can redefine")
+      (vec "an unaliased import in the runner fails" "new m0; echo '(import str)' >> $R; pair; ci a" (range "m0") 1 "isn't an aliased import")
+      (vec "another top-level form in the runner fails" "new m0; echo '(progn 1)' >> $R; pair; ci a" (range "m0") 1 "isn't an aliased import")
+      (vec "a generic second outer pin fails" "new m0; echo '(def- (D2-MANIFEST-PINNED-SHA256 a) () -> str \"x\")' >> $R; pair; ci a" (range "m0") 1 "more than once")
+      (vec "a marker from a version the resolver doesn't know fails" "new box; echo alien-topic-folders 999 > lib/TOPIC-FOLDERS; ci a" (range "box") 1
+           "doesn't start with \"alien-topic-folders 1\"")
+      (vec "that marker fails even with no topic folder" "new m0; echo alien-topic-folders 999 > lib/TOPIC-FOLDERS; ci a" (range "m0") 1 "the only marker the live resolver accepts")
+      (vec "an empty marker fails" "new m0; : > lib/TOPIC-FOLDERS; ci a" (range "m0") 1 "the only marker the live resolver accepts")
+      (vec "a linked marker fails" "new m0; rm lib/TOPIC-FOLDERS; ln -s str.aln lib/TOPIC-FOLDERS; ci a" (range "m0") 1 "lib/TOPIC-FOLDERS must stay a regular file")
+      (vec "a marker with a carriage return passes" "new box; printf 'alien-topic-folders 1\\r\\n\\nModules.\\n' > lib/TOPIC-FOLDERS; ci a" (range "box") 0 "5 pinned row(s)")
+      (vec "an uppercase topic folder fails" "new m0; mkdir -p lib/os/BAD_mods; echo x > lib/os/BAD_mods/note.txt; ci a" (range "m0") 1
+           "sits in an invalid topic folder name")
+      (vec "a topic folder that starts with a digit fails" "new m0; mkdir -p lib/9bad_mods; echo x > lib/9bad_mods/note.txt; ci a" (range "m0") 1 "invalid topic folder name")
+      (vec "a bare reserved suffix fails when staged" "new m0; mkdir -p lib/_mods; echo x > lib/_mods/note.txt; g add -A" (staged) 1 "invalid topic folder name")
+      (vec "a linked topic folder fails" "new box; ln -s box_mods lib/os/evil_mods; ci a" (range "box") 1 "isn't a real topic folder directory")
+      (vec "a plain file where a topic folder belongs fails" "new m0; echo x > lib/evil_mods; ci a" (range "m0") 1 "isn't a real topic folder directory")
+      (vec "a link inside a topic folder fails" "new box; ln -s box.aln lib/os/box_mods/link.aln; ci a" (range "box") 1
+           "inside a topic folder must stay a regular file")
+      (vec "a valid topic folder nobody pinned passes" "new m0; mkdir -p lib/zz_mods; echo x > lib/zz_mods/note.txt; ci a" (range "m0") 0 "4 pinned row(s)")))
+
+  ;; An outer pin must be exactly one literal. Each case rewrites the definition on the runner's first
+  ;; line with `sed` and then pairs the pins, so the hash inside it is right and only its shape is wrong.
+  (def- pin-form ((label str) (from str) (to str)) -> (vec any)
+    (vec label (cat "new m0; sed -i -E '1s/" from "/" to "/' $R; pair; ci a") (range "m0") 1 "isn't exactly () -> str with one SHA-256 literal"))
+  (def- pin-cases () -> (list any)
+    (list
+      (pin-form "a let around the outer pin fails" "(\"[0-9a-f]{64}\")" "(let ((_ \\1)) (fake-pin))")
+      (pin-form "a progn around the outer pin fails" "(\"[0-9a-f]{64}\")" "(progn \\1 (fake-pin))")
+      (pin-form "a call around the outer pin fails" "(\"[0-9a-f]{64}\")" "(fake-pin \\1)")
+      (pin-form "a second body expression fails" "(\"[0-9a-f]{64}\")" "\\1 (fake-pin)")
+      (pin-form "an outer pin with a parameter fails" "\\(\\) -> str" "((x str)) -> str")
+      (pin-form "an outer pin with another return type fails" "-> str" "-> any")
+      (pin-form "an outer pin without a return type fails" "-> str " "")
+      (pin-form "an outer pin defined as a macro fails" "def- " "defmacro ")))
+
+  ;; Pull requests, where the merged result is what counts, then index entries without content and
+  ;; runs outside the repository root. In `pinned` the base has pinned note.txt since m0.
+  (def- merge-cases () -> (list any)
+    (list
+      (vec "a clean merge that leaves a stale manifest fails"
+           "new m0; sed -i \"s|(list \\\"$F\\\")|(list \\\"$F\\\" \\\"note.txt\\\")|\" $R; P=\"$P note.txt\"; pair; ci p; g tag pinned; new m0; echo x >> note.txt; ci a" (merged "pinned") 1 "stale manifest row for note.txt")
+      (vec "the same branch passes against its own base" "true" (range "m0") 0 "doesn't touch a D2 input")
+      (vec "an unrelated branch passes against that base" "new m0; echo x > other.txt; ci a" (merged "pinned") 0 "doesn't touch a D2 input")
+      (vec "a branch from that base with a paired edit passes" "new pinned; echo x >> note.txt; P=\"$P note.txt\"; pair; ci a" (merged "pinned") 0 "5 pinned row(s)")
+      (vec "a branch that conflicts with its base fails" "new m0; echo x >> lib/str.aln; pair; ci a" (merged "pinned") 1 "does not merge into its base branch")
+      (vec "a branch with no common history fails" "new m0; g checkout -q --orphan alone; ci a" (merged "pinned") 1 "can't merge the pull request")
+      (vec "a pull request with a base that doesn't resolve fails" "new m0; true" (merged "0000000000000000000000000000000000000000") 1 "can't resolve")
+      (vec "an empty pinned file passes" "new m0; : > lib/crypto.aln; pair; ci a; g tag -f empty" (range "m0") 0 "4 pinned row(s)")
+      (vec "an intent-to-add entry can't stand in for it" "new empty; g rm -q --cached lib/crypto.aln; g add -N lib/crypto.aln" (staged) 1 "the manifest needs lib/crypto.aln, which the candidate doesn't have")
+      (vec "an intent-to-add file beside an unrelated change passes" "new m0; echo x > new.txt; g add -N new.txt; echo x >> note.txt; g add note.txt" (staged) 0 "doesn't touch a D2 input")
+      (vec "a range check in a subdirectory fails" "new m0; echo x >> lib/str.aln; ci a" (list "in" "lib" "--base" "m0" "--head" "HEAD") 1 "run this check from the repository root")
+      (vec "a staged check in a subdirectory fails" "true" (list "in" "docs/designs" "--staged") 1 "run this check from the repository root")
+      (vec "a direct check in a subdirectory fails" "true" (list "in" "tests" "--verify-tree" "m0") 1 "run this check from the repository root")))
+
+  ;; Run every case against the program at `self`. Returns t when all of them hold.
+  (def run-scenarios ((self str)) -> bool (!io !fs-ro !exec !try)
+    (let ((td (sh/mktemp-dir "os-d2-")))
+      (if (not (stringp td))
+        (progn (print "  [FAIL] os-d2: cannot create a temporary directory") nil)
+        (let* ((e (setup td (history))) (cases (append (pass-cases) (append (stale-cases) (append (shape-cases) (append (closure-cases) (append (resolver-cases) (append (pin-cases) (merge-cases))))))))
+               (fails (if (equal e "") (run-cases self td cases 0) (progn (print (cat "  [FAIL] os-d2: history: " e)) 1)))
+               (_rm (sh/rm-rf td)))
+          (print (if (fx= fails 0) (cat "[PASS] check-os-d2 self-test: " (str (len cases)) " cases")
+                   (cat "[FAIL] check-os-d2 self-test: " (str fails) " failed")))
+          (fx= fails 0))))))

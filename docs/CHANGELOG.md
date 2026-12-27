@@ -6,6 +6,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The pre-commit and pre-push hooks now [check the OS flash D2 pins](../tools/scripts/pre_push/check-os-d2.aln), so an edit to a
+  pinned file can't land without a regenerated manifest, outer pin and normative design hash. The manifest's rows must match the
+  runner's import closure, and pull requests are judged as merged. Capability enforcement also keeps the no-OpenAI Tier 3 review
+  panel.
 - **Hopper `sm_90a` WGMMA grouped GEMM serpentine swizzle, TMA L2 hints, FA3 hoist, and FP8 autotune:**
   Added serpentine (zigzag) `GROUP_M=16` N-tile swizzle, TMA `.L2::cache_hint` (`evict_last` for A,
   `evict_normal` for B via `wgmma_isa/tma-l2`), fast shift/mask decoding for `gmr in {8, 16}`, and

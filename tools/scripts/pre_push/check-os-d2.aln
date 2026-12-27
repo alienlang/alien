@@ -1,0 +1,655 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/pre_push/check-os-d2.aln -- Rejects stale rows in the OS flash-journal D2 manifest.
+;;; check_pre_push.aln runs this from the trusted ref for staged commits and for pushed ranges,
+;;; so a change is never judged by its own copy. The check reads only Git objects: the index for
+;;; --staged and the head tree for a range, never the working tree.
+;;;
+;;; The D2 manifest pins the transitive inputs of the strict flash gate in
+;;; tests/run_alienfs_hw_storage_test.aln. Editing one pinned input without regenerating the
+;;; manifest, its outer pin in that runner and the normative design hash used to pass the hooks
+;;; and break the flash gate later. When a change touches the manifest, the runner, either
+;;; design document, or any path that the base or candidate manifest pins, this check verifies
+;;; every pinned row, the normative design body and the outer pin, and it fails closed on a
+;;; missing, malformed or non-regular piece. A change that touches none of them pays for no
+;;; hashing, and a repository with no manifest on either side passes, while deleting a
+;;; manifest that the base had fails.
+;;;
+;;; The candidate manifest never chooses its own rows. The check reads the entry modules and
+;;; the extra files from build-d2-manifest-json in the candidate runner, follows the imports
+;;; through the candidate tree, and requires exactly those rows and those counts. Reading the
+;;; lists from the candidate lets one commit change the runner and its manifest together.
+;;;
+;;; Usage: tools/scripts/pre_push/check-os-d2.aln --staged | [--pr] --base REV --head REV
+;;;                                               | --verify-tree REV | --self-test
+;;; --pr judges the merge of --base and --head, so a branch from before a file was pinned can't
+;;; merge cleanly into a base whose manifest pins that file. Run it from the repository root.
+(import sh :as sh)
+(import str :as s)
+(import sjson :as js)
+(import json :as json)
+(import git_changes :as gc)
+(import os_d2_test :as d2t)
+
+;; The D2 manifest, the gate runner that holds its outer pin, and the two design documents.
+;; The normative hash covers part of alien-fs-hw-storage-design.md, while the flash-journal
+;; design is an ordinary pinned row; both documents trigger the check either way.
+(def- manifest-path () -> str "bench/verify/os/flash_journal_d2_manifest.json")
+(def- runner-path () -> str "tests/run_alienfs_hw_storage_test.aln")
+(def- normalized-key () -> str "tests/run_alienfs_hw_storage_test.aln#normalized")
+(def- design-path () -> str "docs/designs/os/alien-fs-hw-storage-design.md")
+(def- flash-design-path () -> str "docs/designs/os/alien-os-hw-hal-flash-journal-design.md")
+;; Marker that lets a library module live in a topic folder. Changing it can change every import.
+(def- marker-path () -> str "lib/TOPIC-FOLDERS")
+(def- manifest-schema () -> str "aosej2-d2-ratification-manifest-v1")
+
+;; True when `x` is an element of `xs`.
+(def- member-p ((x str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((equal x (car xs)) t) (t (member-p x (cdr xs)))))
+
+;; True when `x` is exactly 64 lowercase hex characters, the spelling the generator writes.
+(def- hex64-loop ((x str) (i i64)) -> bool
+  (if (fx>= i 64)
+    t
+    (let ((b (at x i)))
+      (and (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102))) (hex64-loop x (fx+ i 1))))))
+(def- hex64-p ((x any)) -> bool (and (stringp x) (fx= (len x) 64) (hex64-loop x 0)))
+
+;; True when every byte of `p` can appear in a pinned path. The manifest is candidate data,
+;; so its paths reach Git only as literal argv entries, and controls or quoting would also
+;; make the diagnostics below unsafe to print.
+(def- path-bytes-ok-p ((p str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((let ((b (at p i))) (or (fx< b 33) (fx> b 126) (fx= b 34) (fx= b 35) (fx= b 58) (fx= b 92))) nil)
+    (t (path-bytes-ok-p p (fx+ i 1) n))))
+;; True when `p` is one canonical repository-relative path.
+(def- path-ok-p ((p str)) -> bool
+  (let ((n (len p)))
+    (and (fx> n 0) (fx<= n 1024) (path-bytes-ok-p p 0 n)
+         (not (s/starts-with p "/")) (not (s/ends-with p "/"))
+         (not (s/contains p "//")) (not (s/contains p "/./")) (not (s/contains p "/../"))
+         (not (s/starts-with p "./")) (not (s/starts-with p "../"))
+         (not (s/ends-with p "/.")) (not (s/ends-with p "/.."))
+         (not (equal p ".")) (not (equal p "..")))))
+
+;; Repository path behind one manifest key, dropping the `#normalized` suffix where it belongs.
+(def- key-path ((k str)) -> str (if (equal k (normalized-key)) (runner-path) k))
+
+;; The empty tree. Diffing against it lists a whole tree or the index, and it is also the
+;; base for a repository whose first commit is being staged.
+(def- empty-tree () -> str !exec
+  (let ((r (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "hash-object" "-t" "tree" "--stdin") "")))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+;; Turn the additions in `cs` into `#(ok modes oids)`. A conflicted path gets the mode
+;; "unmerged", so it can't look like one regular file that its other stages contradict.
+(def- entry-maps ((cs (list any)) (modes (map str str)) (oids (map str str))) -> (vec any)
+  (if (null cs)
+    (vec t modes oids)
+    (let* ((c (car cs)) (p (at c 5)))
+      (entry-maps (cdr cs) (put modes p (if (or (has modes p) (not (equal (at c 0) "A"))) "unmerged" (at c 2))) (put oids p (at c 4))))))
+;; Modes and object ids of the files at or below `paths` in commit or tree `rev`, or in the
+;; index when `rev` is "". A `git add -N` entry holds no content, so it counts as absent.
+(def- read-entries ((rev str) (paths (list str))) -> (vec any) !exec
+  (let* ((et (empty-tree)) (r (if (equal et "") (vec nil nil) (gc/read-changes-in et rev paths))))
+    (if (at r 0) (entry-maps (at r 1) (make-map) (make-map)) (vec nil (make-map) (make-map)))))
+
+;; Read one `cat-file --batch` answer per pair, checking each object id, type, size and the
+;; trailing newline, and requiring the stream to end exactly there. Returns `#(ok blobs)`.
+(def- parse-blobs ((pairs (list any)) (out str) (pos i64) (n i64) (m (map str str))) -> (vec any)
+  (if (null pairs)
+    (vec (fx= pos n) m)
+    (let* ((nl (bytes-find-byte-in out pos n 10)) (f (if (fx> nl pos) (s/split-char (sub out pos nl) 32) nil))
+           (v (if (fx= (len f) 3) (s/parse-int-strict (nth 2 f)) nil)) (sz (if (fixnump v) v -1)))
+      (cond
+        ((or (fx<= nl pos) (not (fx= (len f) 3)) (not (equal (car f) (cdr (car pairs))))
+             (not (equal (nth 1 f) "blob")) (fx< sz 0) (fx> (fx+ (fx+ nl 1) sz) n)) (vec nil m))
+        ((not (and (fx< (fx+ (fx+ nl 1) sz) n) (fx= (at out (fx+ (fx+ nl 1) sz)) 10))) (vec nil m))
+        (t (parse-blobs (cdr pairs) out (fx+ (fx+ (fx+ nl 1) sz) 1) n
+                        (put m (car (car pairs)) (sub out (fx+ nl 1) (fx+ (fx+ nl 1) sz)))))))))
+;; Object ids of `pairs`, one per line, for `git cat-file --batch`.
+(def- batch-input ((pairs (list any)) (sb !strbuf)) -> str
+  (if (null pairs)
+    (strbuf-to-str sb)
+    (batch-input (cdr pairs) (strbuf-push-byte! (strbuf-push-str! sb (cdr (car pairs))) 10))))
+;; Bytes of the blobs that `pairs` names as `(path . oid)`, in one Git process.
+(def- read-blobs ((pairs (list any))) -> (vec any) !exec
+  (if (null pairs)
+    (vec t (make-map))
+    (let ((r (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "cat-file" "--batch") (batch-input pairs (strbuf-new 256)))))
+      (if (fx= (at r 0) 0) (parse-blobs pairs (at r 1) 0 (len (at r 1)) (make-map)) (vec nil (make-map))))))
+
+;; True for the two regular-file modes. A link or a gitlink would change what the bytes mean.
+(def- regular-p ((m str)) -> bool (or (equal m "100644") (equal m "100755")))
+
+;; Why `files` isn't a valid row map, or "". Duplicate JSON keys never arrive here, because
+;; the decoder rejects them, and the normalized runner is the only key that isn't a plain path.
+(def- rows-error ((ks (list str)) (files any)) -> str
+  (cond
+    ((null ks) "")
+    ((not (or (equal (car ks) (normalized-key)) (path-ok-p (car ks))))
+     "the manifest pins a path that isn't one canonical repository-relative path")
+    ((not (hex64-p (get files (car ks)))) (cat "the manifest row for " (car ks) " isn't a SHA-256 hash"))
+    (t (rows-error (cdr ks) files))))
+;; Parse the manifest into `#(error files design-hash module-count)`. The shape is the generator's exact
+;; shape, so an added key or a row count that disagrees with the map fails here rather than
+;; in the flash gate.
+(def- parse-manifest ((txt str)) -> (vec any)
+  (let* ((d (js/decode txt)) (root (if (eq (car d) 'ok) (cdr d) nil))
+         (keys (list "schema" "design_normative_body_sha256" "transitive_module_count" "file_count" "files"))
+         (files (if (mapp root) (get root "files") nil)) (count (if (mapp root) (get root "file_count") nil))
+         (mods (if (mapp root) (get root "transitive_module_count") nil))
+         (rows (if (mapp files) (rows-error (map-keys files) files) "")))
+    (cond
+      ((not (mapp root)) (vec "the manifest isn't valid JSON with one top-level object" nil "" 0))
+      ((not (and (fx= (map-len root) 5) (has root (car keys)) (has root (nth 1 keys)) (has root (nth 2 keys))
+                 (has root (nth 3 keys)) (has root (nth 4 keys))))
+       (vec "the manifest doesn't hold exactly schema, design_normative_body_sha256, transitive_module_count, file_count and files" nil "" 0))
+      ((not (equal (get root "schema") (manifest-schema)))
+       (vec (cat "the manifest schema isn't " (manifest-schema)) nil "" 0))
+      ((not (and (mapp files) (fixnump count) (fx> count 0) (fx= count (map-len files))))
+       (vec "the manifest file_count doesn't match its files map" nil "" 0))
+      ((not (and (fixnump mods) (fx> mods 0) (fx<= mods count)))
+       (vec "the manifest transitive_module_count isn't within its file_count" nil "" 0))
+      ((not (hex64-p (get root "design_normative_body_sha256")))
+       (vec "the manifest design_normative_body_sha256 isn't a SHA-256 hash" nil "" 0))
+      ((not (has files (normalized-key))) (vec (cat "the manifest doesn't pin " (normalized-key)) nil "" 0))
+      ((not (equal rows "")) (vec rows nil "" 0))
+      ;; The generator's exact bytes, so a reformatted manifest with a fresh outer pin can't
+      ;; pass here and then fail the flash gate over bytes the generator would never write.
+      ((not (equal txt (cat (json/stringify (map "schema" (manifest-schema)
+                                                 "design_normative_body_sha256" (get root "design_normative_body_sha256")
+                                                 "transitive_module_count" mods "file_count" count "files" files)) "\n")))
+       (vec "the manifest isn't the canonical output of --write-manifest" nil "" 0))
+      (t (vec "" files (get root "design_normative_body_sha256") mods)))))
+
+;; The manifest in `rev` as `#(kind text error files design-hash module-count)`, where kind is "absent",
+;; "bad" or "ok". A failed Git read is "bad", since mistaking one for a repository without
+;; a manifest would switch the check off.
+(def- load-manifest ((rev str)) -> (vec any) !exec
+  (let* ((e (read-entries rev (list (manifest-path)))) (modes (at e 1)) (p (manifest-path)))
+    (cond
+      ((not (at e 0)) (vec "bad" "" (cat "git can't inspect " p) nil "" 0))
+      ((not (has modes p)) (vec "absent" "" "" nil "" 0))
+      ((not (regular-p (get modes p)))
+       (vec "bad" "" (cat p " must stay a regular file, and its mode is " (get modes p)) nil "" 0))
+      (t
+       (let ((b (read-blobs (list (cons p (get (at e 2) p))))))
+         (if (not (at b 0))
+           (vec "bad" "" (cat "git can't read " p) nil "" 0)
+           (let* ((txt (get (at b 1) p)) (m (parse-manifest txt)))
+             (if (equal (at m 0) "") (vec "ok" txt "" (at m 1) (at m 2) (at m 3)) (vec "bad" txt (at m 0) nil "" 0)))))))))
+
+;; Top-level forms of `raw`, as `#(ok forms)`.
+(def- parse-forms ((raw str)) -> (vec any) !try
+  (let ((r (xa-try (lambda () (parse-lisp raw))))) (if (eq (at r 0) 'ok) (vec t (at r 1)) (vec nil nil))))
+;; Name a definition form declares, unwrapping a generic `(name a)`, or nil. Without the
+;; unwrapping a generic second definition of the pin wouldn't count as a definition at all.
+(def- defined-name (f) -> any
+  (if (and (pairp f) (pairp (cdr f))) (let ((n (cadr f))) (if (pairp n) (car n) n)) nil))
+;; Top-level forms in `forms` that define `name`, whatever defining form they use.
+(def- defs-of (forms (name sym)) -> (list any)
+  (cond
+    ((not (pairp forms)) nil)
+    ((eq (defined-name (car forms)) name) (cons (car forms) (defs-of (cdr forms) name)))
+    (t (defs-of (cdr forms) name))))
+;; True when `f` is a function of no arguments that returns a str and whose whole body is one
+;; SHA-256 literal. Any wrapper around the literal could return something else at run time.
+(def- pin-shape-p (f) -> bool
+  (and (fx= (len f) 6) (or (eq (car f) 'def-) (eq (car f) 'def)) (null (nth 2 f)) (eq (nth 3 f) '->) (eq (nth 4 f) 'str) (hex64-p (nth 5 f))))
+;; The outer pin that the runner declares, as `#(pin error)`. Reading the parsed source instead
+;; of matching its text means a commented-out copy can't pass, and a second definition can't
+;; hide behind the first.
+(def- outer-pin (forms) -> (vec any)
+  (let ((defs (defs-of forms 'd2-manifest-pinned-sha256)))
+    (cond
+      ((null defs) (vec "" (cat (runner-path) " doesn't define D2-MANIFEST-PINNED-SHA256, the outer pin")))
+      ((pairp (cdr defs)) (vec "" (cat (runner-path) " defines D2-MANIFEST-PINNED-SHA256 more than once, so the outer pin is ambiguous")))
+      ((not (pin-shape-p (car defs)))
+       (vec "" "D2-MANIFEST-PINNED-SHA256 isn't exactly () -> str with one SHA-256 literal as its whole body"))
+      (t (vec (nth 5 (car defs)) "")))))
+;; True when `f` is exactly `(import module :as alias)`. An unaliased import could bring a name
+;; into the runner that the definitions this check reads would never show.
+(def- aliased-import-p (f) -> bool
+  (and (fx= (len f) 4) (symbolp (cadr f)) (eq (nth 2 f) ':as) (symbolp (nth 3 f))))
+;; True when `f` has one of the top-level heads the runner actually uses.
+(def- runner-form-p (f) -> bool
+  (and (pairp f)
+       (cond
+         ((eq (car f) 'import) (aliased-import-p f))
+         ((or (eq (car f) 'def) (eq (car f) 'def-) (eq (car f) 'struct)) (symbolp (defined-name f)))
+         (t nil))))
+;; Why the runner's top-level forms can't be trusted, or "". This check reads unexpanded source,
+;; so a macro definition, a macro call or any other head could redefine the outer pin or the
+;; generator when the runner runs, while the literal definitions here still look right.
+(def- runner-form-error (forms) -> str
+  (cond
+    ((null forms) "")
+    ((not (pairp forms)) (cat (runner-path) " doesn't hold a list of top-level forms"))
+    ((runner-form-p (car forms)) (runner-form-error (cdr forms)))
+    (t (cat (runner-path) " holds a top-level form that isn't an aliased import, def, def- or struct; "
+            "macros and other top-level forms can redefine its outer pin or generator after expansion"))))
+
+;; True when every element of `xs` is a string that spells one canonical repository path.
+(def- paths-p (xs) -> bool
+  (cond ((null xs) t) ((not (pairp xs)) nil) ((not (stringp (car xs))) nil) ((not (path-ok-p (car xs))) nil) (t (paths-p (cdr xs)))))
+;; Paths in a `(list "a" "b")` form, or nil when `f` isn't a non-empty one.
+(def- literal-paths (f) -> (list str)
+  (if (and (pairp f) (eq (car f) 'list) (pairp (cdr f)) (paths-p (cdr f))) (cdr f) nil))
+;; Values that the `let*` bindings `bs` give to `name`.
+(def- bound-to (bs (name sym)) -> (list any)
+  (cond
+    ((not (pairp bs)) nil)
+    ((let ((b (car bs))) (and (pairp b) (eq (car b) name) (pairp (cdr b)))) (cons (cadr (car bs)) (bound-to (cdr bs) name)))
+    (t (bound-to (cdr bs) name))))
+;; The entry modules and the extra files that the runner's generator pins, as
+;; `#(ok entries extras)`. Both must stay literal lists, because nothing here runs the
+;; candidate's code. The flash-journal design is a D2 input that no runner edit may drop.
+(def- runner-lists (forms) -> (vec any)
+  (let* ((defs (defs-of forms 'build-d2-manifest-json)) (body (if (fx= (len defs) 1) (car (reverse (car defs))) nil))
+         (bs (if (and (pairp body) (eq (car body) 'let*) (pairp (cdr body))) (cadr body) nil))
+         (tm (bound-to bs 'trans-mods)) (ex (bound-to bs 'extra))
+         (call (if (fx= (len tm) 1) (car tm) nil))
+         (entries (if (and (pairp call) (eq (car call) 'closure-bfs) (pairp (cdr call))) (literal-paths (cadr call)) nil))
+         (extras (if (fx= (len ex) 1) (literal-paths (car ex)) nil)))
+    (vec (and (pairp entries) (member-p (flash-design-path) extras)) entries extras)))
+
+;; True when `e[i..n)` holds only lowercase letters, digits and underscores.
+(def- topic-word-p ((e str) (i i64) (n i64)) -> bool
+  (or (fx>= i n)
+      (let ((c (at e i)))
+        (and (or (and (fx>= c 97) (fx<= c 122)) (fx= c 95) (and (fx>= c 48) (fx<= c 57))) (topic-word-p e (fx+ i 1) n)))))
+;; True when `e` ends in the reserved suffix `_mods`, valid topic folder or not.
+(def- reserved-mods-p ((e str)) -> bool (and (fx>= (len e) 5) (s/ends-with e "_mods")))
+;; True for a valid topic folder name, with the live resolver's rules in lib/devtools/mod_path.aln:
+;; a lowercase letter first, then lowercase letters, digits and underscores. A folder such as
+;; `BAD_mods` or `9bad_mods` spoils the whole package it sits in.
+(def- topic-p ((e str)) -> bool
+  (let ((n (len e))) (and (fx> n 5) (reserved-mods-p e) (fx>= (at e 0) 97) (fx<= (at e 0) 122) (topic-word-p e 0 n))))
+;; True when some component of `cs` ends in `_mods`.
+(def- mods-part-p ((cs (list str))) -> bool
+  (and (pairp cs) (or (reserved-mods-p (car cs)) (mods-part-p (cdr cs)))))
+;; True when `p` is below `lib/` and some component of it ends in `_mods`, whether that component
+;; is a folder, a bad name or a link standing where a folder belongs.
+(def- mods-component-p ((p str)) -> bool (and (s/starts-with p "lib/") (mods-part-p (cdr (s/split-char p 47)))))
+
+;; Library path `p` without its extension, or "" when `p` isn't a library source file.
+(def- module-stem ((p str)) -> str
+  (if (and (s/starts-with p "lib/") (or (s/ends-with p ".aln") (s/ends-with p ".als"))) (sub p 0 (fx- (len p) 4)) ""))
+;; Library path `p` as an import names it: no extension, and no valid topic folder `<topic>_mods`.
+(def- module-key ((p str)) -> str
+  (let* ((m (module-stem p)) (d (gc/dir-of m)) (parent (car (reverse (s/split-char d 47)))))
+    (if (topic-p parent) (cat (gc/dir-of d) (sub m (len d) (len m))) m)))
+;; Every library file by the names that can import it. A file in a topic folder answers to its
+;; full path as well, and to its short name only while the library root has the marker.
+(def- add-name ((idx (map str (list str))) (k str) (p str)) -> (map str (list str)) (put idx k (cons p (get-or idx k nil))))
+(def- module-index ((ps (list str)) (topics bool) (idx (map str (list str)))) -> (map str (list str))
+  (if (null ps)
+    idx
+    (let* ((p (car ps)) (m (module-stem p)) (k (module-key p)))
+      (module-index (cdr ps) topics
+        (cond ((equal m "") idx) ((equal m k) (add-name idx m p)) (topics (add-name (add-name idx m p) k p)) (t (add-name idx m p)))))))
+;; Split `hits` for the import `k` into `#(exact-paths topic-paths)`.
+(def- split-hits ((hits (list str)) (k str) (ex (list str)) (tp (list str))) -> (vec any)
+  (cond
+    ((null hits) (vec ex tp))
+    ((equal (module-stem (car hits)) k) (split-hits (cdr hits) k (cons (car hits) ex) tp))
+    (t (split-hits (cdr hits) k ex (cons (car hits) tp)))))
+;; True when some path in `ps` has another extension than `p`.
+(def- other-ext-p ((ps (list str)) (p str)) -> bool
+  (cond ((null ps) nil) ((not (equal (sub (car ps) -4 (len (car ps))) (sub p -4 (len p)))) t) (t (other-ext-p (cdr ps) p))))
+;; File behind the import `k`, or "" when there is none or more than one. The rules are those
+;; of lib/devtools/mod_path.aln, which the runner uses: an exact path wins over a topic folder,
+;; and two files that differ in place or extension are ambiguous.
+(def- resolve-import ((k str) (idx (map str (list str)))) -> str
+  (let* ((h (split-hits (get-or idx k nil) k nil nil)) (ex (at h 0)) (tp (at h 1)))
+    (cond
+      ((and (fx= (len ex) 1) (not (other-ext-p tp (car ex)))) (car ex))
+      ((and (null ex) (fx= (len tp) 1)) (car tp))
+      (t ""))))
+
+;; `p` as a diagnostic may show it. Git paths from the candidate can hold controls, and an error
+;; line mustn't carry them into a log.
+(def- shown-path ((p str)) -> str (if (path-ok-p p) p "a library path"))
+;; Why the components `cs` of `p` don't make a real topic folder, or "". Git holds a linked or
+;; plain-file topic folder as one entry that ends in `_mods`, because a real folder only ever
+;; appears through the files below it.
+(def- topic-part-error ((p str) (cs (list str))) -> str
+  (cond
+    ((null cs) "")
+    ((and (null (cdr cs)) (reserved-mods-p (car cs)))
+     (cat (shown-path p) " isn't a real topic folder directory in the candidate: Git holds it as a file or a link"))
+    ((and (pairp (cdr cs)) (reserved-mods-p (car cs)) (not (topic-p (car cs))))
+     (cat (shown-path p) " sits in an invalid topic folder name, which the live resolver refuses"))
+    (t (topic-part-error p (cdr cs)))))
+;; Every topic folder fault among the library paths `ps`. The live resolver scans a whole package
+;; before it answers an import, and the runner walks the library too, so a bad folder that no
+;; pinned module imports still breaks the gate this check protects.
+(def- topic-errors ((ps (list str)) (modes (map str str)) (acc (list str))) -> (list str)
+  (if (null ps)
+    (reverse acc)
+    (let* ((p (car ps)) (lib (s/starts-with p "lib/")) (e (if lib (topic-part-error p (cdr (s/split-char p 47))) "")))
+      (topic-errors (cdr ps) modes
+        (cond
+          ((not (equal e "")) (cons e acc))
+          ((and (mods-component-p p) (not (regular-p (get modes p))))
+           (cons (cat (shown-path p) " inside a topic folder must stay a regular file, and its mode is " (get modes p)) acc))
+          (t acc))))))
+;; The topic folder marker in entries `e`, as `#(error marked)`. A regular file isn't enough:
+;; the live resolver refuses every first line but `alien-topic-folders 1`, so a marker that says
+;; version 999 would crash the runner while a presence check waved it through.
+(def- marker-state ((e (vec any))) -> (vec any) !exec
+  (let ((modes (at e 1)) (p (marker-path)))
+    (cond
+      ((not (has modes p)) (vec "" nil))
+      ((not (regular-p (get modes p)))
+       (vec (cat p " must stay a regular file, and its mode is " (get modes p)) nil))
+      (t
+       (let ((b (read-blobs (list (cons p (get (at e 2) p))))))
+         (cond
+           ((not (at b 0)) (vec (cat "git can't read " p) nil))
+           ((let ((l (car (s/split-char (get (at b 1) p) 10))))
+              (or (equal l "alien-topic-folders 1") (equal l "alien-topic-folders 1\r"))) (vec "" t))
+           (t (vec (cat p " doesn't start with \"alien-topic-folders 1\", the only marker the live resolver accepts") nil))))))))
+
+;; Names that `forms` import, at the top level and inside a module form, as the runner scans them.
+(def- imports-in (forms (acc (list str))) -> (list str)
+  (if (not (pairp forms))
+    acc
+    (let ((f (car forms)))
+      (imports-in (cdr forms)
+        (cond
+          ((or (not (pairp f)) (not (pairp (cdr f)))) acc)
+          ((eq (car f) 'import) (cons (str (cadr f)) acc))
+          ((eq (car f) 'module) (imports-in (cddr f) acc))
+          (t acc))))))
+;; Files behind the imports `ns` of `p`, added to `acc`, as `#(error paths)`.
+(def- resolve-imports ((p str) (ns (list str)) (idx (map str (list str))) (acc (list str))) -> (vec any)
+  (if (null ns)
+    (vec "" acc)
+    (let* ((k (cat "lib/" (s/replace-all (car ns) "." "/"))) (f (resolve-import k idx)))
+      (if (equal f "")
+        (vec (cat p " imports " (if (path-ok-p k) (car ns) "a module") ", which isn't exactly one library file in the candidate") nil)
+        (resolve-imports p (cdr ns) idx (cons f acc))))))
+;; Imports of every file in `ps`, as `#(error paths)`.
+(def- level-imports ((ps (list str)) (blobs (map str str)) (idx (map str (list str))) (acc (list str))) -> (vec any) !try
+  (if (null ps)
+    (vec "" acc)
+    (let* ((p (car ps)) (r (parse-forms (get blobs p))) (i (if (at r 0) (resolve-imports p (imports-in (at r 1) nil) idx acc) (vec "" nil))))
+      (cond
+        ((not (at r 0)) (vec (cat p " doesn't parse as Alien, so its imports are unknown") nil))
+        ((not (equal (at i 0) "")) i)
+        (t (level-imports (cdr ps) blobs idx (at i 1)))))))
+;; Paths of `ps` that `vis` lacks, once each, as `#(new-paths vis)`.
+(def- take-new ((ps (list str)) (vis (map str bool)) (acc (list str))) -> (vec any)
+  (cond
+    ((null ps) (vec acc vis))
+    ((has vis (car ps)) (take-new (cdr ps) vis acc))
+    (t (take-new (cdr ps) (put vis (car ps) t) (cons (car ps) acc)))))
+
+;; The normative design body, with the runner's extraction rule kept exactly: everything
+;; after the status paragraph, or the whole document when there's no status paragraph.
+(def- normative-body ((raw str)) -> str
+  (let* ((st (s/index-of raw "**Status:"))
+         (e1 (if (fx< st 0) -1 (s/index-of (sub raw st (len raw)) "\n\n"))))
+    (if (fx< e1 0) raw (sub raw (fx+ st (fx+ e1 2)) (len raw)))))
+;; The runner with only its quoted outer pin replaced, which is how the generator can pin
+;; the runner without a circular self-hash.
+(def- normalized-runner ((raw str) (pin str)) -> str
+  (s/replace-all raw (cat "\"" pin "\"") "\"<PINNED_D2_MANIFEST_SHA256>\""))
+;; Lowercase hex SHA-256 of `txt`.
+(def- digest ((txt str)) -> str (s/bytes-to-hex (sha256 txt)))
+
+;; Paths that `files` pins, added to the set `acc` alongside the fixed trigger paths.
+(def- add-keys ((ks (list str)) (acc (map str bool))) -> (map str bool)
+  (if (null ks) acc (add-keys (cdr ks) (put acc (key-path (car ks)) t))))
+;; Module names behind the pinned paths. A new file with one of these names, such as a copy
+;; outside the topic folder, can take over an import without touching a pinned path.
+(def- add-modules ((ks (list str)) (acc (map str bool))) -> (map str bool)
+  (if (null ks)
+    acc
+    (let ((k (module-key (car ks)))) (add-modules (cdr ks) (if (equal k "") acc (put acc k t))))))
+(def- add-manifest ((m (vec any)) (acc (map str bool))) -> (map str bool)
+  (if (equal (at m 0) "ok") (add-modules (map-keys (at m 3)) (add-keys (map-keys (at m 3)) acc)) acc))
+(def- trigger-set ((ms (list any)) (acc (map str bool))) -> (map str bool)
+  (if (null ms) acc (trigger-set (cdr ms) (add-manifest (car ms) acc))))
+;; True when the change touches a D2 input. Any `_mods` component below `lib/` counts, even an
+;; invalid or linked one in a package the manifest never pinned, because its name alone decides
+;; whether the live resolver can read that package.
+(def- touched-p ((paths (list str)) (set (map str bool))) -> bool
+  (cond
+    ((null paths) nil)
+    ((or (has set (car paths)) (has set (module-key (car paths))) (mods-component-p (car paths))) t)
+    (t (touched-p (cdr paths) set))))
+
+;; Paths of one change list.
+(def- change-paths ((cs (list any)) (acc (list str))) -> (list str)
+  (if (null cs) (reverse acc) (change-paths (cdr cs) (cons (at (car cs) 5) acc))))
+;; Every path that differs between a base and the candidate, as `#(ok paths)`. A staged
+;; merge compares the index with each parent, so keeping one parent's tree can't carry a
+;; stale manifest past the other parent.
+(def- changed-paths ((bases (list str)) (rev str) (acc (list str))) -> (vec any) !exec
+  (if (null bases)
+    (vec t acc)
+    (let ((r (gc/read-changes (car bases) rev)))
+      (if (at r 0) (changed-paths (cdr bases) rev (append acc (change-paths (at r 1) nil))) (vec nil acc)))))
+
+;; `(path . oid)` pairs for the regular files among `paths`.
+(def- blob-pairs ((paths (list str)) (modes (map str str)) (oids (map str str)) (acc (list any))) -> (list any)
+  (cond
+    ((null paths) (reverse acc))
+    ((and (has modes (car paths)) (regular-p (get modes (car paths))))
+     (blob-pairs (cdr paths) modes oids (cons (cons (car paths) (get oids (car paths))) acc)))
+    (t (blob-pairs (cdr paths) modes oids acc))))
+;; One error per needed path that isn't a regular file in the candidate.
+(def- entry-errors ((paths (list str)) (modes (map str str)) (acc (list str))) -> (list str)
+  (cond
+    ((null paths) (reverse acc))
+    ((not (has modes (car paths)))
+     (entry-errors (cdr paths) modes (cons (cat "the manifest needs " (car paths) ", which the candidate doesn't have") acc)))
+    ((not (regular-p (get modes (car paths))))
+     (entry-errors (cdr paths) modes (cons (cat (car paths) " must stay a regular file, and its mode is " (get modes (car paths))) acc)))
+    (t (entry-errors (cdr paths) modes acc))))
+;; One error per row whose hash disagrees with the candidate. A row whose file the entry
+;; check already reported, and the normalized row when there's no usable outer pin to
+;; replace, add nothing here.
+(def- row-errors ((ks (list str)) (files any) (blobs (map str str)) (pin str) (acc (list str))) -> (list str)
+  (if (null ks)
+    (reverse acc)
+    (let* ((k (car ks)) (p (key-path k)) (norm (equal k (normalized-key))))
+      (row-errors (cdr ks) files blobs pin
+        (if (or (not (has blobs p)) (and norm (equal pin "")))
+          acc
+          (let ((got (digest (if norm (normalized-runner (get blobs p) pin) (get blobs p)))))
+            (if (equal got (get files k))
+              acc
+              (cons (cat "stale manifest row for " k ": the manifest pins " (get files k)
+                         " and the candidate hashes to " got) acc))))))))
+;; Append `e` when it says anything.
+(def- with-error ((errs (list str)) (e str)) -> (list str) (if (equal e "") errs (append errs (list e))))
+
+;; One error per path in `need` that isn't a row, and per row that isn't in `need`.
+(def- absent-keys ((ks (list str)) (m (map str any)) (what str) (acc (list str))) -> (list str)
+  (cond ((null ks) (reverse acc)) ((has m (car ks)) (absent-keys (cdr ks) m what acc)) (t (absent-keys (cdr ks) m what (cons (cat what (car ks)) acc)))))
+;; Files that the entry modules `ps` reach through imports in `rev`, one import level per Git
+;; read, as `#(error set)`.
+(def- closure ((ps (list str)) (e (vec any)) (idx (map str (list str))) (vis (map str bool))) -> (vec any) (!exec !try)
+  (let* ((n (take-new ps vis nil)) (new (at n 0)))
+    (if (null new)
+      (vec "" vis)
+      (let ((bad (entry-errors new (at e 1) nil)) (b (read-blobs (blob-pairs new (at e 1) (at e 2) nil))))
+        (cond
+          ((pairp bad) (vec (car bad) vis))
+          ((not (at b 0)) (vec "git can't read the modules that the runner pins" vis))
+          (t
+           (let ((i (level-imports new (at b 1) idx nil)))
+             (if (equal (at i 0) "") (closure (at i 1) e idx (at n 1)) (vec (at i 0) vis)))))))))
+;; Add every path of `ps` to the set `acc`.
+(def- path-set ((ps (list str)) (acc (map str bool))) -> (map str bool) (if (null ps) acc (path-set (cdr ps) (put acc (car ps) t))))
+;; One error per entry module that its own module name doesn't resolve to. Seeding the closure
+;; with literal paths proves nothing about the modules nobody imports: the runner still loads
+;; them by name, so a file at the exact path, an opposite extension or a second topic folder
+;; must fail here rather than hijack that load.
+(def- entry-resolution-errors ((ps (list str)) (idx (map str (list str))) (acc (list str))) -> (list str)
+  (cond
+    ((null ps) (reverse acc))
+    ((equal (resolve-import (module-key (car ps)) idx) (car ps)) (entry-resolution-errors (cdr ps) idx acc))
+    (t (entry-resolution-errors (cdr ps) idx
+         (cons (cat "the runner entry module " (car ps) " doesn't resolve to itself through the library: "
+                    "another file shadows it, or its module name is ambiguous or missing") acc)))))
+;; Every way in which the rows and counts of manifest `m` differ from what the runner in the
+;; same candidate generates. Without this a dropped row would leave its file unchecked.
+(def- closure-errors ((rev str) (m (vec any)) (forms any)) -> (list str) (!exec !try)
+  (let* ((l (runner-lists forms)) (files (at m 3)))
+    (if (not (at l 0))
+      (list (cat "build-d2-manifest-json in " (runner-path) " no longer names its entry modules and extra files, including " (flash-design-path)
+                 ", as literal lists this check can read, so update check-os-d2.aln first"))
+      (let ((e (read-entries rev (cons "lib" (at l 1)))))
+        (if (not (at e 0))
+          (list "git can't list the library")
+          (let* ((bad (topic-errors (s/sort-strings (map-keys (at e 1))) (at e 1) nil)) (mk (marker-state e)))
+            (if (or (pairp bad) (not (equal (at mk 0) "")))
+              (with-error bad (at mk 0))
+              (let* ((idx (module-index (map-keys (at e 1)) (at mk 1) (make-map)))
+                     (shadowed (entry-resolution-errors (at l 1) idx nil))
+                     (c (if (pairp shadowed) (vec "" nil) (closure (at l 1) e idx (make-map)))))
+                (cond
+                  ((pairp shadowed) shadowed)
+                  ((not (equal (at c 0) "")) (list (at c 0)))
+                  (t
+                   (let* ((mods (map-len (at c 1))) (count (fx+ (fx+ mods (len (at l 2))) 1))
+                          (need (put (path-set (at l 2) (at c 1)) (normalized-key) t)))
+                     (append
+                       (append (absent-keys (s/sort-strings (map-keys need)) files "the manifest has no row for " nil)
+                               (absent-keys (s/sort-strings (map-keys files)) need "the runner doesn't pin the manifest row " nil))
+                       (with-error
+                         (if (fx= mods (at m 5)) nil
+                           (list (cat "the manifest transitive_module_count is " (str (at m 5)) " and the import closure has " (str mods) " modules")))
+                         (if (fx= count (map-len files)) ""
+                           (cat "the manifest file_count is " (str (map-len files)) " and the runner pins " (str count) " files")))))))))))))))
+
+;; Every disagreement between manifest `m` and the candidate in `rev`. Hashing all rows is
+;; cheap and catches a row that went stale in an earlier commit of the branch, which the
+;; changed files alone would never show.
+(def- verify ((rev str) (m (vec any))) -> (list str) (!exec !try)
+  (cond
+    ((equal (at m 0) "absent") (list (cat "the candidate doesn't have " (manifest-path))))
+    ((equal (at m 0) "bad") (list (at m 2)))
+    (t
+     (let* ((files (at m 3))
+            (need (s/sort-strings (map-keys (put (put (add-keys (map-keys files) (make-map)) (runner-path) t) (design-path) t))))
+            (e (read-entries rev need)))
+       (if (not (at e 0))
+         (list "git can't inspect the files that the manifest pins")
+         (let* ((modes (at e 1)) (b (read-blobs (blob-pairs need modes (at e 2) nil))))
+           (if (at b 0) (append (entry-errors need modes nil) (content-errors rev m (at b 1))) (list "git can't read the files that the manifest pins"))))))))
+;; Disagreements of manifest `m` with the contents `blobs` of the pinned files and the runner.
+(def- content-errors ((rev str) (m (vec any)) (blobs (map str str))) -> (list str) (!exec !try)
+  (let* ((run (has blobs (runner-path))) (r (if run (parse-forms (get blobs (runner-path))) (vec nil nil)))
+         (pin (cond ((not run) (vec "" "")) ((at r 0) (outer-pin (at r 1))) (t (vec "" (cat "git has a copy of " (runner-path) " that doesn't parse as Alien")))))
+         (outer (digest (at m 1))) (norm (if (has blobs (design-path)) (digest (normative-body (get blobs (design-path)))) (at m 4)))
+         (rows (row-errors (s/sort-strings (map-keys (at m 3))) (at m 3) blobs (at pin 0) nil)))
+    (with-error
+      (with-error
+        (with-error (with-error (append (if (at r 0) (closure-errors rev m (at r 1)) nil) rows) (if (at r 0) (runner-form-error (at r 1)) "")) (at pin 1))
+        (if (or (equal (at pin 0) "") (equal (at pin 0) outer))
+          ""
+          (cat "stale outer pin: D2-MANIFEST-PINNED-SHA256 in " (runner-path) " is " (at pin 0) " and the manifest hashes to " outer)))
+      (if (equal norm (at m 4))
+        ""
+        (cat "stale design_normative_body_sha256: the manifest pins " (at m 4) " and the normative body of " (design-path) " hashes to " norm)))))
+
+;; True when any manifest in `ms` has kind `kind`.
+(def- any-kind-p ((ms (list any)) (kind str)) -> bool
+  (cond ((null ms) nil) ((equal (at (car ms) 0) kind) t) (t (any-kind-p (cdr ms) kind))))
+;; The manifests of `revs`, in order.
+(def- load-all ((revs (list str)) (acc (list any))) -> (list any) !exec
+  (if (null revs) (reverse acc) (load-all (cdr revs) (cons (load-manifest (car revs)) acc))))
+
+;; Print the failures and return the exit code. `fail` adds the canonical repair.
+(def- print-errors ((errs (list str))) -> i64 !io
+  (if (null errs)
+    1
+    (progn (print (cat "[FAIL] os-d2: " (car errs))) (print-errors (cdr errs)))))
+(def- fail ((errs (list str))) -> i64 !io
+  (let ((_ (print-errors errs)))
+    (print (cat "[FAIL] os-d2: regenerate canonically with `build/alien-run --lib-dir lib " (runner-path)
+                " --write-manifest`, copy the printed sha256 into D2-MANIFEST-PINNED-SHA256, then run the runner with --require-flash"))
+    1))
+;; Report a full verification of `m` in `rev`.
+(def- report ((rev str) (m (vec any))) -> i64 (!io !exec !try)
+  (let ((errs (verify rev m)))
+    (if (null errs)
+      (progn (print (cat "[PASS] check-os-d2: " (str (map-len (at m 3)))
+                         " pinned row(s), the normative design body and the outer pin all agree")) 0)
+      (fail errs))))
+
+;; Check the candidate in `rev` against the bases. A manifest that can't be parsed leaves
+;; no way to prove that a change is unrelated, so it always leads to a full verification.
+(def- run-check ((bases (list str)) (rev str)) -> i64 (!io !exec !try)
+  (let* ((m (load-manifest rev)) (ms (load-all bases nil)) (ch (changed-paths bases rev nil))
+         (fixed (list (manifest-path) (runner-path) (design-path) (flash-design-path) (marker-path))))
+    (cond
+      ((not (at ch 0)) (fail (list "git can't read the change")))
+      ((and (equal (at m 0) "absent") (not (any-kind-p ms "ok")) (not (any-kind-p ms "bad")))
+       (print "[PASS] check-os-d2: no D2 manifest on either side") 0)
+      ((equal (at m 0) "absent")
+       (fail (list (cat "the base had " (manifest-path) " and the candidate doesn't, so the D2 pins would disappear"))))
+      ((or (equal (at m 0) "bad") (any-kind-p ms "bad")
+           (touched-p (at ch 1) (trigger-set (cons m ms) (add-keys fixed (make-map)))))
+       (report rev m))
+      (t (print "[PASS] check-os-d2: the change doesn't touch a D2 input") 0))))
+
+;; Resolve each merge parent, or return nil when one of them doesn't resolve.
+(def- resolve-all ((xs (list str)) (acc (list str))) -> (list str) !exec
+  (if (null xs)
+    (reverse acc)
+    (let ((c (gc/resolve-commit (car xs))))
+      (if (equal c "") nil (resolve-all (cdr xs) (cons c acc))))))
+;; Parents of the commit being staged, as `#(ok bases)`.
+(def- staged-bases () -> (vec any) (!fs-ro !exec !try)
+  (let* ((p (gc/run-git (list "rev-parse" "--git-path" "MERGE_HEAD")))
+         (mh (if (at p 0) (s/split-ws (sh/read-file-or (s/rstrip-nl (at p 1)) "")) nil))
+         (heads (resolve-all mh nil)) (head (gc/resolve-commit "HEAD")))
+    (cond
+      ((or (not (at p 0)) (and (pairp mh) (null heads))) (vec nil nil))
+      ((pairp heads) (vec t (cons (if (equal head "") (empty-tree) head) heads)))
+      ((not (equal head "")) (vec t (list head)))
+      (t (let ((et (empty-tree))) (vec (not (equal et "")) (list et)))))))
+
+;; Judge the merge of `head` into `base` against `base`. A merge that fails or conflicts has
+;; no tree to judge, so it fails.
+(def- check-merge ((base str) (head str)) -> i64 (!io !exec !try)
+  (let* ((r (gc/run-git (list "merge-tree" "--write-tree" "--name-only" "--no-messages" base head)))
+         (ls (s/split-lines (at r 1))) (tree (if (pairp ls) (s/trim (car ls)) "")))
+    (cond
+      ((and (at r 0) (fx>= (len tree) 40)) (run-check (list base) tree))
+      ((and (pairp ls) (pairp (cdr ls)))
+       (print-errors (list (cat "the pull request does not merge into its base branch, starting with " (cadr ls)))))
+      (t (print-errors (list (cat "git can't merge the pull request into its base branch: " (at r 2))))))))
+;; Resolve both ends of a range or pull request and check it. The caller passes resolved
+;; commits; resolving them again keeps the helper honest when it's run by hand.
+(def- check-range ((pr bool) (base0 str) (head0 str)) -> i64 (!io !exec !try)
+  (let ((base (gc/resolve-commit base0)) (head (gc/resolve-commit head0)))
+    (cond
+      ((or (equal base "") (equal head "")) (print-errors (list "git can't resolve the base and head commits")))
+      (pr (check-merge base head))
+      (t (run-check (list base) head)))))
+;; True at the top of the working tree. The pinned paths are relative to it, and below it Git
+;; would find none of them and the check would pass.
+(def- at-root-p () -> bool !exec
+  (let ((r (gc/run-git (list "rev-parse" "--show-prefix")))) (and (at r 0) (equal (s/rstrip-nl (at r 1)) ""))))
+
+;; Command line entry point.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((a (cdr (sys-argv))) (k (if (pairp a) (car a) "")) (n (len a)) (pr (and (equal k "--pr") (fx= n 5))) (r (if pr (cdr a) a)))
+    (cond
+      ((and (equal k "--self-test") (fx= n 1)) (if (d2t/run-scenarios (car (sys-argv))) 0 1))
+      ((not (at-root-p)) (print-errors (list "run this check from the repository root")))
+      ((and (equal k "--staged") (fx= n 1))
+       (let ((b (staged-bases)))
+         (if (at b 0) (run-check (at b 1) "") (fail (list "git can't find the parents of the commit being staged")))))
+      ((and (or pr (fx= n 4)) (equal (car r) "--base") (equal (nth 2 r) "--head")) (check-range pr (nth 1 r) (nth 3 r)))
+      ((and (equal k "--verify-tree") (fx= n 2))
+       (let ((head (gc/resolve-commit (nth 1 a))))
+         (if (equal head "") (fail (list "git can't resolve the commit to verify")) (report head (load-manifest head)))))
+      (t (print-err "Usage: check-os-d2.aln --staged | [--pr] --base REV --head REV | --verify-tree REV | --self-test") 2))))

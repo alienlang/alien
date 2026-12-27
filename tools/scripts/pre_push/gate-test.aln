@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/pre_push/gate-test.aln -- Runs the whole check_pre_push.aln on small repositories to prove that the
-;;; directory density and pure-move checks are wired in. Run from the repository root by `check_pre_push.aln --self-test`.
+;;; directory density, pure-move and OS D2 checks are wired in. Run from the repository root by `check_pre_push.aln --self-test`.
 ;;; Usage: tools/scripts/pre_push/gate-test.aln ALIEN_RUN ALIEN_FMT GATE_SCRIPT GATE_LIB
 (import sh :as sh)
 (import str :as s)
@@ -12,7 +12,13 @@
        "mk() { mkdir -p \"$1\"; i=1; while [ $i -le $2 ]; do echo \"$1 $i\" > \"$1/f$i.txt\"; i=$((i+1)); done; }; "
        "ci() { g add -A; m=\"$1\"; shift; for x in \"$@\"; do m=\"$m\n\n$x\"; done; printf '%b\\n' \"$m\" | g commit -q -F -; }; "
        "new() { rm -f .git/shallow .git/info/grafts; cp .git/config.clean .git/config; for r in $(g replace -l); do g replace -d $r > /dev/null; done; g checkout -q -f -B work \"$1\"; g clean -fdq; }; "
-       "three='Reviewed-By: gemini-4-neon, claude-opus-5-6, muse (0C/0H/0M)'; two='Reviewed-By: gemini-4-neon, muse (0C/0H/0M)'; one='Reviewed-By: claude-opus-5-6 (0C/0H/0M)'; "))
+       "three='Reviewed-By: gemini-4-neon, claude-opus-5-6, muse (0C/0H/0M)'; two='Reviewed-By: gemini-4-neon, muse (0C/0H/0M)'; one='Reviewed-By: claude-opus-5-6 (0C/0H/0M)'; "
+       "M=bench/verify/os/flash_journal_d2_manifest.json; R=tests/run_alienfs_hw_storage_test.aln; D=docs/designs/os/alien-fs-hw-storage-design.md; "
+       "F=docs/designs/os/alien-os-hw-hal-flash-journal-design.md; K=docs/designs/os/alien-os-boot-pkg-keystore-design.md; W=bench/alien_os/alienfs_hw_storage_ram.aln; h() { sha256sum \"$1\" | cut -d' ' -f1; }; "
+       "regen() { n=$(sed -E 's/\"[0-9a-f]{64}\"/\"<PINNED_D2_MANIFEST_SHA256>\"/' $R | sha256sum | cut -d' ' -f1); d=$(tail -n +5 $D | sha256sum | cut -d' ' -f1); "
+       "e=; c=6; if [ -n \"${X:-}\" ]; then e=\"\\\"$X\\\":\\\"$(h $X)\\\",\"; c=7; fi; "
+       "printf '{\"design_normative_body_sha256\":\"%s\",\"file_count\":%s,\"files\":{%s\"a/pinned.txt\":\"%s\",\"%s\":\"%s\",\"%s\":\"%s\",\"%s\":\"%s\",\"lib/d2_pinned.aln\":\"%s\",\"%s#normalized\":\"%s\"},\"schema\":\"aosej2-d2-ratification-manifest-v1\",\"transitive_module_count\":1}\\n' "
+       "\"$d\" $c \"$e\" \"$(h a/pinned.txt)\" \"$W\" \"$(h $W)\" \"$K\" \"$(h $K)\" \"$F\" \"$(h $F)\" \"$(h lib/d2_pinned.aln)\" \"$R\" \"$n\" > $M; }; pin() { sed -i -E s/[0-9a-f]{64}/$(h $M)/ $R; }; pair() { regen; pin; }; "))
 
 ;; Environment of every child: no user configuration, nothing inherited from a calling hook or gate, and the given toolchain.
 (def- child-env ((run str) (fmt str)) -> (list any)
@@ -52,7 +58,7 @@
   (cat "h=.git/oldhook; mkdir -p $h/tools/scripts $h/lib; cp '" root "/.githooks/pre-push' $h/; echo '(def xa-cli-main () -> i64 0)' > $h/tools/scripts/check_pre_push.aln; "
        "for b in alien-compiler alien alien-run alien-fmt alien-lean; do if [ -x '" bin "/'$b ]; then ln -s '" bin "/'$b $h/$b; else printf '#!/bin/sh\\nexit 1\\n' > $h/$b; chmod +x $h/$b; fi; done"))
 
-;; m0 has unformatted a/x.aln and a/y.aln, full/ with 50 files and big/ with 60, plus the library, scripts and budget that
+;; m0 has unformatted a/x.aln and a/y.aln, full/ with 50 files, big/ with 60 and a small valid D2 manifest, plus what
 ;; the gate reads. `old` is the same tree without the helpers, as an earlier main would be. m1 splits big/.
 (def- history ((root str)) -> str
   (cat "g init -q -b work .; g config user.name T; g config user.email 1+t@users.noreply.github.com; mkdir -p lib/devtools tools/scripts; cp '" root "'/lib/*.aln lib/; "
@@ -61,7 +67,11 @@
        "echo '(def xa-cli-main () -> i64 0)' > tools/scripts/sync-doc-links.aln; echo '; stub' > bench/verify/stub.txt; "
        "for s in tools/os_lean_extract.aln tools/os_unified_extract.aln tools/os_whole_audit.aln tests/browser/check_browser_extraction.aln; do echo '; stub' > \"$s\"; done; "
        "bad a/x.aln 1; bad a/y.aln 2; mk full 50; mk big 60; mk ext/ml 1; ci old; g tag old; cp -R '" root "/tools/scripts/pre_push' tools/scripts/; "
-       "for f in check_pre_push perf_guard_tradeoff perf_guard_verdict; do cp '" root "/tools/scripts/'$f.aln tools/scripts/; done; ci m0; g tag m0; "
+       "for f in check_pre_push perf_guard_tradeoff perf_guard_verdict; do cp '" root "/tools/scripts/'$f.aln tools/scripts/; done; "
+       "mkdir -p bench/verify/os bench/alien_os tests docs/designs/os; echo pinned > a/pinned.txt; echo '(def d2-pinned () -> i64 1)' > lib/d2_pinned.aln; echo '(def d2-ram () -> i64 1)' > $W; echo keystore > $K; "
+       "printf '(def- D2-MANIFEST-PINNED-SHA256 () -> str \"%064d\")\\n(def- build-d2-manifest-json () -> str\\n  (let* ((trans-mods (closure-bfs (list \"lib/d2_pinned.aln\") (map)))\\n' 0 > $R; "
+       "printf '         (extra (list \"a/pinned.txt\" \"%s\" \"%s\" \"%s\")))\\n    (cat trans-mods extra)))\\n' $W $K $F >> $R; "
+       "printf '# Design\\n\\n**Status: Approved.** One paragraph.\\n\\nNormative body.\\n' > $D; echo flash > $F; pair; ci m0; g tag m0; "
        "mkdir big/t; for i in $(seq 21 60); do g mv big/f$i.txt big/t/; done; ci m1; g tag m1; cp .git/config .git/config.clean"))
 
 (def- staged ((tr str)) -> (list str) (list "--staged" "--trusted-ref" tr))
@@ -173,6 +183,47 @@
       (vec "a reviewed revert passes under all such settings, with comment character D" (cat rv "ci r '---' \"$tr\n$three\"; " odd "g config core.commentChar D") hook 0 "may go back to their size")
       (vec "and with comment character R" "g config core.commentChar R" hook 0 "may go back to their size"))))
 
+;; The OS D2 pins through the whole gate. os_d2_test.aln covers each pin on its own; these cases
+;; prove that the staged and range gates both run the trusted helper and honor its verdict.
+(def- d2-cases () -> (list any)
+  (list
+    (vec "an unpaired pinned edit fails on a topic push" "new m0; echo x >> a/pinned.txt; ci a" (topic "m0") 1 "stale manifest row for a/pinned.txt")
+    (vec "an unpaired pinned edit fails when staged" "new m0; echo x >> a/pinned.txt; g add a/pinned.txt" (staged "m0") 1 "stale manifest row for a/pinned.txt")
+    (vec "refreshing the manifest without the outer pin fails" "new m0; echo x >> a/pinned.txt; regen; ci a" (topic "m0") 1 "stale outer pin")
+    (vec "a normative design edit without its hash fails" "new m0; echo More. >> $D; ci a" (topic "m0") 1 "stale design_normative_body_sha256")
+    (vec "deleting the manifest fails" "new m0; g rm -q $M; ci a" (topic "m0") 1 "the base had")
+    (vec "a properly paired edit passes on a topic push" "new m0; echo x >> a/pinned.txt; pair; ci a" (topic "m0") 0 "0 violations")
+    (vec "a properly paired edit passes when staged" "new m0; echo x >> a/pinned.txt; pair; g add -A" (staged "m0") 0 "0 violations")
+    (vec "an edit that touches no D2 input passes" "new m0; echo x > note; ci a" (topic "m0") 0 "0 violations")
+    (vec "an earlier main without the D2 helper does not block" "new old; echo x > note; ci a" (topic "old") 0 "[PENDING] check-os-d2.aln")
+    (vec "an earlier main without it can't judge a new manifest" "new old; mkdir -p bench/verify/os; echo '{}' > $M; ci a" (topic "old") 1 "land check-os-d2.aln first")
+    (vec "nor the deletion of the manifest" "new m0; g rm -q tools/scripts/pre_push/check-os-d2.aln; ci b; g tag -f nod2; g rm -q $M; ci a" (topic "nod2") 1 "land check-os-d2.aln first")
+    (vec "nor its deletion when staged" "g reset -q --soft HEAD^" (staged "nod2") 1 "land check-os-d2.aln first")
+    (vec "nor an edit of the runner" "new nod2; echo '; x' >> $R; ci a" (topic "nod2") 1 "land check-os-d2.aln first")
+    (vec "nor an edit of a design document" "new nod2; echo x >> $D; g add -A" (staged "nod2") 1 "land check-os-d2.aln first")
+    (vec "nor an edit of the flash-journal design" "new nod2; echo x >> $F; ci a" (topic "nod2") 1 "land check-os-d2.aln first")
+    ;; Rows past the fixed inputs: the trusted manifest names them, so the bootstrap can still see them.
+    (vec "nor an edit of a pinned design the fixed list never named" "new nod2; echo x >> $K; ci a" (topic "nod2") 1 "land check-os-d2.aln first")
+    (vec "nor that edit when staged" "g reset -q --soft HEAD^" (staged "nod2") 1 "land check-os-d2.aln first")
+    (vec "nor an edit of the pinned RAM checker" "new nod2; echo '; x' >> $W; ci a" (topic "nod2") 1 "land check-os-d2.aln first")
+    (vec "nor an edit of any other pinned row" "new nod2; echo x >> a/pinned.txt; ci a" (topic "nod2") 1 "land check-os-d2.aln first")
+    (vec "nor deleting a pinned row" "new nod2; g rm -q $K; ci a" (topic "nod2") 1 "land check-os-d2.aln first")
+    (vec "nor a file that takes over a pinned module name" "new nod2; echo '(def d2-shadow () -> i64 1)' > lib/d2_pinned.als; ci a" (topic "nod2") 1 "land check-os-d2.aln first")
+    (vec "nor the topic folder marker" "new nod2; echo alien-topic-folders 1 > lib/TOPIC-FOLDERS; ci a" (topic "nod2") 1 "land check-os-d2.aln first")
+    (vec "nor any topic folder below lib" "new nod2; mkdir -p lib/zz_mods; echo x > lib/zz_mods/note.txt; ci a" (topic "nod2") 1 "land check-os-d2.aln first")
+    (vec "nor a staged merge while the manifest exists"
+         "new nod2; echo s > side.txt; ci s; g tag -f d2side; new nod2; echo m > main.txt; ci m; g merge -q --no-commit --no-ff d2side" (staged "nod2") 1 "land check-os-d2.aln first")
+    (vec "nor a staged merge that keeps its own tree, with no staged path" "g merge --abort; g merge -q --no-commit -s ours d2side" (staged "nod2") 1 "land check-os-d2.aln first")
+    (vec "but it accepts the change that adds the helper" "g merge --abort; new nod2; g checkout -q m0 -- tools/scripts/pre_push/check-os-d2.aln; ci a" (topic "nod2") 0 "[PENDING] check-os-d2.aln")
+    (vec "a dropped manifest row fails through the gate" "new m0; echo x >> a/pinned.txt; pair; sed -i -E 's|\"a/pinned.txt\":\"[0-9a-f]{64}\",||; s/\"file_count\":6/\"file_count\":5/' $M; pin; ci a" (topic "m0") 1
+         "the manifest has no row for a/pinned.txt")
+    (vec "a pull request that merges cleanly into a stale manifest fails"
+         "new m0; echo n > a/extra.txt; ci n; g tag -f d0; sed -i 's|(extra (list |(extra (list \"a/extra.txt\" |' $R; X=a/extra.txt; pair; ci p; g tag -f d1; new d0; echo z >> a/extra.txt; ci a" (to-pr "d1" (skip)) 1
+         "stale manifest row for a/extra.txt")
+    (vec "the same branch passes against the base it started from" "true" (to-pr "d0" (skip)) 0 "0 violations")
+    (vec "a pull request that updates the pins passes" "new d1; echo z >> a/extra.txt; X=a/extra.txt; pair; ci a" (to-pr "d1" (skip)) 0 "0 violations")
+    (vec "deleting the D2 helper fails" "new m0; g rm -q tools/scripts/pre_push/check-os-d2.aln; ci a" (topic "m0") 1 "forbidden deletion of tools/scripts/pre_push/check-os-d2.aln")))
+
 ;; Pull requests: `--pr` compares the merged result and leaves the review check to its own flags.
 (def- pr-cases () -> (list any)
   (list
@@ -190,6 +241,10 @@
     (vec "--pr on Tier 1 docs/diagram.svg rejects duplicate muse" "g reset -q --soft HEAD^; ci a 'Reviewed-By: muse, muse (0C/0H/0M)'" (to-pr "m0" nil) 1 "duplicate reviewer family")
     (vec "--pr on Tier 1 docs/diagram.svg accepts bare muse" "g reset -q --soft HEAD^; ci a 'Reviewed-By: muse (0C/0H/0M)'" (to-pr "m0" nil) 0 "0 violations")
     ;; Machine-enforced no-OpenAI crypto panel rule (pure crypto + mixed-path retention):
+    (vec "capability enforcement accepts Gemini+Claude+Muse" "new m0; mkdir -p src/comp/types; echo '(def g () -> i64 1)' > src/comp/types/xa_comp_caps.aln; ci c \"$three\"" (to-pr "m0" nil) 0 "0 violations")
+    (vec "capability enforcement rejects an OpenAI panel" "g reset -q --soft HEAD^; ci c 'Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.2-sol (0C/0H/0M)'" (to-pr "m0" nil) 1 "forbids OpenAI")
+    (vec "capability enforcement rejects OpenAI beside the approved panel" "g reset -q --soft HEAD^; ci c 'Reviewed-By: gemini-4-neon, claude-opus-5-6, muse, gpt-6.2-sol (0C/0H/0M)'" (to-pr "m0" nil) 1 "forbids OpenAI")
+    (vec "a neighbour of capability enforcement keeps the ordinary Tier 3 panel" "new m0; mkdir -p src/comp/types; echo '(def g () -> i64 1)' > src/comp/types/xa_comp_types.aln; ci c 'Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.2-sol (0C/0H/0M)'" (to-pr "m0" nil) 0 "0 violations")
     (vec "crypto path accepts Gemini+Claude+Muse" "new m0; mkdir -p lib/crypto; echo '(def g () -> i64 1)' > lib/crypto/aead.aln; ci c \"$three\"" (to-pr "m0" nil) 0 "0 violations")
     (vec "crypto path rejects OpenAI panel" "g reset -q --soft HEAD^; ci c 'Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.2-sol (0C/0H/0M)'" (to-pr "m0" nil) 1 "forbids OpenAI")
     (vec "crypto path rejects OpenAI even with 3 approved families" "g reset -q --soft HEAD^; ci c 'Reviewed-By: gemini-4-neon, claude-opus-5-6, muse, gpt-6.2-sol (0C/0H/0M)'" (to-pr "m0" nil) 1 "forbids OpenAI")
@@ -238,7 +293,7 @@
     (if (or (not (fx= (len a) 4)) (not (stringp td)) (not (stringp root)))
       (progn (print-err "Usage: gate-test.aln ALIEN_RUN ALIEN_FMT GATE_SCRIPT GATE_LIB") 2)
       (let* ((env (child-env (car a) (nth 1 a))) (e (sh/exec-in-dir td env (list "/bin/sh" "-c" (cat (shell-lib) (history root) "; " (old-hook root (sh/dirname (car a))))) ""))
-             (cases (append (move-cases) (append (large-cases) (append (density-cases) (append (revert-cases) (append (settings-cases) (pr-cases)))))))
+             (cases (append (move-cases) (append (large-cases) (append (density-cases) (append (revert-cases) (append (settings-cases) (append (d2-cases) (pr-cases))))))))
              (fails (if (fx= (at e 0) 0) (run-cases env td (list (car a) "--lib-dir" (nth 3 a) (nth 2 a)) cases 0)
                       (progn (print (cat "  [FAIL] gate: history: " (at e 2))) 1)))
              (_rm (sh/rm-rf td)))
