@@ -485,9 +485,11 @@
 (def- checks-src () -> str
   (string-join
     (list
+      "/* The host page size, read once: 64 KiB pages make fixed 4096-byte guards land inside a page. */"
+      "static size_t guard_page(void) { static size_t p; if (!p) { const long n = sysconf(_SC_PAGESIZE); assert(n > 0); p = (size_t)n; } return p; }"
       "/* Copies n bytes so that they end at an unreadable page. */"
-      "static uint8_t *at_guard(uint8_t *map, const void *p, size_t n) { uint8_t *q = map + 8192 - n; memcpy(q, p, n); return q; }"
-      "static uint8_t *guard_map(void) { uint8_t *m = mmap(NULL, 12288, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); assert(m != MAP_FAILED && mprotect(m + 8192, 4096, PROT_NONE) == 0); return m; }"
+      "static uint8_t *at_guard(uint8_t *map, const void *p, size_t n) { assert(n <= 2 * guard_page()); uint8_t *q = map + 2 * guard_page() - n; memcpy(q, p, n); return q; }"
+      "static uint8_t *guard_map(void) { const size_t p = guard_page(); uint8_t *m = mmap(NULL, 3 * p, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); assert(m != MAP_FAILED && mprotect(m + 2 * p, p, PROT_NONE) == 0); return m; }"
       "/* Fills the frame of a request with the dispatcher's own code. Returns its verb, or 0 if it is rejected or not one of 1..8. */"
       "static int fill_frame(const char *c, RtJagFrame *f) {"
       "  char ec[64], eb[256]; fresh(); build(c); const int na = g_nt - 3, v = (int)jag_as_classify_verb((const uint8_t *)g_tok[2], (int64_t)strlen(g_tok[2]), na);"
@@ -576,7 +578,7 @@
       "    if (act != 2) assert(act >= -4 && act && !memcmp(gw, ws, sizeof ws) && !memcmp(gr, r, sizeof r) && !memcmp(gu, u, sizeof u)); else { int64_t t[8]; memcpy(t, gi, 64); assert(t[0] >= 0 && t[0] < t[3] && t[3] <= 32 && t[4] >= io[4] && t[4] <= 32 && t[2] <= 32); }"
       "    assert(jag_as_ws_step(gw, sizeof ws - 1, gr, sizeof r, gu, sizeof u, gi, sizeof io) == -4 && jag_as_ws_step(gw, sizeof ws, gr, sizeof r, gu, sizeof u, gi, sizeof io - 1) == -4);"
       "  }"
-      "  for (int i = 0; i < 4; ++i) munmap(m[i], 12288);"
+      "  for (int i = 0; i < 4; ++i) munmap(m[i], 3 * guard_page());"
       "}"
       "/* A request that is rejected, or fails at its tile map, must not trap: no float is narrowed or divided before that. */"
       "static void test_fp_traps(void) {"
