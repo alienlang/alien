@@ -579,6 +579,7 @@
     ((and coff-p (or (get opts "allow-tls") (has opts "tls-model"))) (error "freestanding: --allow-tls is not supported on Windows COFF targets"))
     ((and coff-p (get opts "allow-syscall")) (error "freestanding: --allow-syscall is not supported on Windows COFF targets"))
     ((and coff-p (has opts "embed-blobs-rev")) (error "freestanding: --embed-blob is not supported on Windows COFF targets"))
+    ((and coff-p (get opts "hidden")) (error "freestanding: --hidden is only supported on ELF64 and Mach-O64 targets; got x86-64-pc-windows-msvc"))
     ((and (not coff-p) (has opts "export-dll")) (error "freestanding: --export-dll requires a Windows COFF target"))
     ((and (get opts "tsan-atomics") (or is-wasm has-elf has-bin (not has-obj)))
      (error "freestanding: --tsan-atomics requires --out-obj on a native ELF64 or Mach-O64 target"))

@@ -1093,7 +1093,7 @@ build/alien --alien-s --target x86-64-windows -O2 --verify-ir --allow-fp-simd \
 - **Traps:** a failed bounds check runs `ud2` inside its own function. With `--trap-mode extern` or `sym:NAME` it calls
   that symbol first.
 - **DLL exports:** `--export-dll encode,table:data` adds linker directives for public leaves and, with `:data`, for exported
-  statics. Nothing is exported by default.
+  statics. Nothing is exported by default. COFF has no hidden visibility, so `--hidden` is an error.
 - **Imports:** the linker rejects an `extern-leaf` whose owner has another signature or was built without
   `--emit-leaf-sigs`. Under `--verify-ir`, list each import as `NAME:win64:SLOTS:RET:DIGEST`: one letter per argument
   position (`i` integer or pointer, `s` `f32`, `d` `f64`, or a single `-` for no arguments), one return letter (`i`, `s` or

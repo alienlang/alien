@@ -243,6 +243,10 @@
 (def- xac-fs-win64-flag ((opts xac-Opts)) -> any
   (xac-first-active-key opts (list "allow-syscall" "allow-tls" "tls-model" "tsan-atomics" "section" "embed-blobs-rev" "smap" "allow-priv-isa")))
 
+;; `--hidden` diagnostic for target `tgt`, shared by hosted and Typed Alien-S builds.
+(def xac-hidden-target-err ((tgt str)) -> str
+  (cat "--hidden is only supported on ELF64 and Mach-O64 targets; got " tgt))
+
 ;; Validate a list of non-empty control-char-free string option keys, returning the first error or nil.
 (def- xac-fs-check-str-opts ((opts xac-Opts) (keys xac-StrList)) -> any
   (if (null keys)
@@ -303,6 +307,7 @@
       ((and (not (null (get opts "entry"))) (not has-elf)) "--entry requires --out-elf")
       ((and (not (null (get opts "section"))) (not has-obj)) "--section requires --out-obj")
       ((and (get opts "hidden") (not has-obj)) "--hidden requires --out-obj")
+      ((and (get opts "hidden") (xac-windows-target-p opts)) (xac-hidden-target-err tgt))
       ((and (get opts "header-size-t") (null (get opts "emit-header"))) "--header-size-t requires --emit-header <path>")
       ((and (get opts "emit-struct-defs") (null (get opts "emit-header"))) "--emit-struct-defs requires --emit-header <path>")
       ((and wasm-none-p (get opts "header-size-t")) "--header-size-t is not supported on wasm32-none (requires 64-bit size_t)")

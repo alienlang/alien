@@ -1011,9 +1011,8 @@ Exact gate lift AND missing-guard sites (strictly gated on `--out-obj`, keeping 
   - `--file`, `--quoted-def`, `--out-obj`, `-O1`, `-O2`, `-Os`, `--caps none`, `--json`.
   - `--emit-header`, `--emit-struct-defs`, `--header-size-t`, `--emit-symmap`, `--emit-mir`, `--verify-ir`,
     `--ir-verify-bin`.
-  - `--leaf-align <1|4|16|32|64>`, `--sym-prefix`, `--trap-mode <inline|extern|sym:NAME>`, `--hidden` (validated
-    no-op because PE/COFF globals are already DLL-private unless exported), `--export-dll <sym[:data],...>` (opt-in
-    `.drectve` DLL exports).
+  - `--leaf-align <1|4|16|32|64>`, `--sym-prefix`, `--trap-mode <inline|extern|sym:NAME>`,
+    `--export-dll <sym[:data],...>` (opt-in `.drectve` DLL exports).
   - `--allow-fp-simd`, `--allow-crc32`, `--allow-isa <list>` (`S3-3`), `--allow-static-mut`, `--allow-extern-leaf`,
     `--allow-extern-c` (`P5`/`S3-1`), `--allow-extern-object` (`S3-8a`), `--emit-leaf-sigs`,
     `--allow-bounded-recursion`, `--max-stack-bytes`.
@@ -1024,6 +1023,8 @@ Exact gate lift AND missing-guard sites (strictly gated on `--out-obj`, keeping 
     `--allow-priv-isa`, `--smap`, `--allow-boot-stubs` (and `(attrs hw-isr)`, `(attrs hw-isr-err)`, `x64-iretq-enter!`,
     `x64-sysretq-enter!`, `syscall-entry`, `def-x86-boot32`).
   - **ELF-only TLS / TSan:** `--allow-tls`, `--tls-model`, `--tsan-atomics`.
+  - **ELF and Mach-O symbol visibility:** `--hidden`, as in stock and `--lib` builds. PE/COFF has no hidden symbols, and
+    globals stay private to the DLL unless `--export-dll` names them.
   - **Non-Windows target or hosted-runtime flags:** `--allow-wasm-grow`, `--allow-wasm-atomics`, `--minos`,
     `--sdk-version`, `--android-api`, `--a64-lse`, `--no-a64-lse`, `--lib`, `--freestanding`, `--acr`, `--otel`, `-g`.
 
@@ -1363,8 +1364,7 @@ module is added to all `COMPILER_MODULES` / `IR_VERIFY_MODULES` mirrors.
       generated prototypes after the inline definitions and the object would never be exercised.
     - The COFF test asserts that every shim object built with the define carries undefined `adsp_s_*` references
       (Section 9), which is what proves the inline copies are really off.
-    - The generated header wraps its prototypes in a hidden-visibility pragma that only GCC and Clang see, so
-      MSVC reads plain prototypes.
+    - The generated header declares plain prototypes with no visibility pragma, because COFF rejects `--hidden`.
     - Without the define, Windows builds compile the same inline C as today.
   - *Existing tests that change because Win64 becomes a valid target:*
     - [`tests/multi_target/freestanding/alien_s_gt6_param_words_test.aln`](../../../tests/multi_target/freestanding/alien_s_gt6_param_words_test.aln#L724-L725)

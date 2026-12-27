@@ -270,8 +270,21 @@
                   (fx<= (fx+ (pe/pesection-raw-ptr sec) (pe/pesection-raw-size sec)) n))
              (code-section-p secs (fx+ i 1) n)))))
 
-;; Why the file isn't an AMD64 COFF object with code and symbols, or "" when it is one.
-(def- coff-problem ((path str)) -> str !fs-ro
+;; True when symbol table entry i or a later one defines external symbol `name` in .text. Section numbers start at 1.
+(def- defined-code-symbol-p ((syms (vec pe/PeCoffSym)) (secs (vec pe/PeSection)) (name str) (i i64)) -> bool
+  (and (fx< i (len syms))
+       (let* ((sym (at syms i))
+              (sec (pe/pecoffsym-section-number sym)))
+         (or (and (equal (pe/pecoffsym-name sym) name)
+                  (fx= (pe/pecoffsym-storage-class sym) 2)
+                  (fx> sec 0)
+                  (fx<= sec (len secs))
+                  (equal (pe/pesection-name (at secs (fx- sec 1))) ".text"))
+             (defined-code-symbol-p syms secs name (fx+ i 1))))))
+
+;; Why the file isn't an AMD64 COFF object with code and symbols, or "" when it is one. A nonempty `symbol` must be
+;; defined in .text too.
+(def- coff-problem ((path str) (symbol str)) -> str !fs-ro
   (if (not (sh/file-p path))
     (cat "no object at " path)
     (let ((bytes (read-file path)))
@@ -282,11 +295,14 @@
            ((not (fx= (pe/pecoffheader-machine (pe/pefile-coff obj)) 34404)) "the object isn't AMD64")
            ((not (code-section-p (pe/pefile-sections obj) 0 (len bytes))) "the object has no code section")
            ((fx= (len (pe/pefile-coff-syms obj)) 0) "the object has no symbols")
+           ((not (or (equal symbol "")
+                     (defined-code-symbol-p (pe/pefile-coff-syms obj) (pe/pefile-sections obj) symbol 0)))
+            (cat "the object doesn't define external symbol " symbol " in .text"))
            (t "")))))))
 
 ;; Why compile result r isn't a success that left an object at path, or "". Exit status 0 alone proves nothing.
 (def- compile-problem ((r any) (path str)) -> str !fs-ro
-  (if (fx= (at r 0) 0) (coff-problem path) (brief r)))
+  (if (fx= (at r 0) 0) (coff-problem path "") (brief r)))
 
 ;; Check that a compile succeeded and left an object at path.
 (def- check-compiled ((st (list i64)) (name str) (r any) (path str)) -> (list i64) (!io !fs-ro)
@@ -701,12 +717,13 @@
   (sh/exec-cmd (append (list "timeout" "300" (cat (ctx-repo ctx) "/build/alien")) args) ""))
 
 ;; One flag expectation: (list name arguments accepted? text-the-compiler-must-print). OUT in the arguments stands
-;; for an output path that only this case uses.
+;; for an output path that only this case uses. An accepted case may add an external symbol that .text must define.
 (def- flag-cases ((ctx (list any))) -> (list any)
   (let* ((dir (ctx-dir ctx))
          (hello (cat dir "/hello.aln"))
          (actors (cat dir "/actors.aln"))
-         (leaf (cat dir "/leaf.als")))
+         (leaf (cat dir "/leaf.als"))
+         (no-hidden "--hidden is only supported on ELF64 and Mach-O64 targets; got x86-64-pc-windows-msvc"))
     (list
       (list "stock -O0" (list "--target" "win64" "-O0" "--file" hello "--out-obj" "OUT") t "")
       (list "stock -Os" (list "--target" "win64" "-Os" "--file" hello "--out-obj" "OUT") t "")
@@ -716,9 +733,15 @@
       (list "stock --out-elf" (list "--target" "win64" "--file" hello "--out-elf" "OUT") nil
         "--out-elf is not supported on x86-64-pc-windows-msvc")
       (list "stock --hidden" (list "--target" "win64" "--hidden" "--file" hello "--out-obj" "OUT") nil
-        "--hidden is only supported on ELF64 and Mach-O64")
+        no-hidden)
       (list "freestanding --alien-s"
-        (list "--target" "win64" "--alien-s" "--file" leaf "--out-obj" "OUT") t "")
+        (list "--target" "win64" "--alien-s" "--file" leaf "--out-obj" "OUT") t "" "add_one")
+      (list "freestanding --alien-s --out-elf"
+        (list "--target" "win64" "--alien-s" "--file" leaf "--out-elf" "OUT") nil
+        "in Typed Alien-S mode (use --out-obj)")
+      (list "freestanding --alien-s --hidden"
+        (list "--target" "win64" "--alien-s" "--hidden" "--file" leaf "--out-obj" "OUT") nil
+        no-hidden)
       (list "hosted --alien-s"
         (list "--target" "win64" "--alien-s" "--file" hello "--out-obj" "OUT") nil
         "Alien-S: expected a statement")
@@ -749,7 +772,8 @@
            (out (cat (ctx-dir ctx) "/flag-" (str i) ".obj"))
            (r (alien-cmd ctx (with-output (nth 1 c) out)))
            (st1 (if (nth 2 c)
-                  (check-compiled st (cat "flags: " (nth 0 c) " is accepted") r out)
+                  (let ((why (if (fx= (at r 0) 0) (coff-problem out (or (nth 4 c) "")) (brief r))))
+                    (check st (cat "flags: " (nth 0 c) " is accepted") (equal why "") why))
                   (check st (cat "flags: " (nth 0 c) " fails closed")
                     (and (fx= (at r 0) 1) (diagnostic-says r (nth 3 c)) (not (sh/exists-p out)))
                     (brief r)))))
@@ -1548,7 +1572,8 @@
          (st3 (guide-wine ctx blocks st2))
          (flags (check st3 "guide: Typed Alien-S describes freestanding AMD64 COFF and hosted refusal"
                   (s/contains guide (cat "`--alien-s --target win64 --out-obj` compiles freestanding Typed Alien-S leaves to AMD64 COFF. "
-                                        "The compiler refuses hosted programs with `--alien-s`."))
+                                        "The compiler refuses hosted programs with `--alien-s`. "
+                                        "See [Typed Alien-S Windows x64 Objects](alien-s.md#windows-x64-objects)."))
                   "update the Compiler Flags section alongside the Typed Alien-S flag cases"))
          (st4 (flag-checks ctx (flag-cases ctx) 0 flags))
          (st5 (dll-check ctx st4))

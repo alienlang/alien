@@ -1013,7 +1013,7 @@
        (cond
          ((null (get opts "out-obj")) (cons "cli" "--hidden requires --out-obj <path.o>"))
          ((or wasm (xac-windows-target-p opts))
-          (cons "cli" (cat "--hidden is only supported on ELF64 and Mach-O64 targets; got " tgt)))
+          (cons "cli" (xac-hidden-target-err tgt)))
          (t (cons "cli" "--emit-lib-rt does not accept --hidden (runtime exports are already hidden)"))))
       ((and (not (null (get opts "emit-header"))) (not (xac-obj-mode-p opts)))
        (cons "cli" "--emit-header requires --out-obj, --link-exe, --link-shared, or --link-staticlib"))

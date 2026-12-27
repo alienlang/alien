@@ -641,6 +641,14 @@
                              "--lib" "--emit-lib-rt" "--hidden" "--file" f-acr "--out-obj" (cat d "/bad_acr_a64.o")) ""))
          (st (chk (and (not (fx= (at n7 0) 0)) (s/contains (cat (at n7 1) (at n7 2)) "--emit-lib-rt"))
                "neg: direct xa-acr-compile-a64-obj-cli rejects --hidden --emit-lib-rt" (cat (at n7 1) (at n7 2)) st))
+         ;; COFF has no hidden visibility, so Typed Alien-S must refuse the flag even without the public CLI in front.
+         (o8 (cat d "/bad_s.obj"))
+         (h8 (cat d "/bad_s.h"))
+         (n8 (sys-exec (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-pc-windows-msvc"
+                             "--alien-s" "--hidden" "--file" f-s "--out-obj" o8 "--emit-header" h8) ""))
+         (st (chk (and (not (fx= (at n8 0) 0)) (not (sh/exists-p o8)) (not (sh/exists-p h8))
+                       (s/contains (cat (at n8 1) (at n8 2)) "--hidden is only supported on ELF64 and Mach-O64 targets"))
+               "neg: direct xa-compile-air-obj-cli rejects --alien-s --hidden on COFF" (cat (at n8 1) (at n8 2)) st))
          ;; Default (without --hidden) must still emit STV_DEFAULT (ELF) and 0x0f (Mach-O) and pragma-free headers
          (od-e (cat d "/def_elf.o"))
          (hd-e (cat d "/def_elf.h"))
