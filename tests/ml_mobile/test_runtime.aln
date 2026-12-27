@@ -399,7 +399,7 @@
       (patch-str (cat (sub s 0 idx) (cat (bytes-byte v) (sub s (fx+ idx 1) (len s)))) (cdr ps)))))
 
 ;; Build EMBED(golden Q4_K or Q6_K, Layout 3) -> KV_WRITE + ATTN(to scratch b5) -> LOGITS(F32 identity on b4)
-;; package to verify dequant_row_k end-to-end while satisfying all 7 plan predicates.
+;; package to verify ampk_scalar_dequant end-to-end while satisfying all 7 plan predicates.
 (def- build-kquant-embed-pkg ((q6 bool)) -> str
   (let* ((blk
           (if q6

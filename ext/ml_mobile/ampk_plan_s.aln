@@ -812,7 +812,7 @@
           (return 1))
         (let* ((op0 i64 (+ o0 (shl (+ first_op idx) 6))) (in_vid i64 (load-u32 plan (+ op0 12)))
                (out0 i64 (load-u32 plan (+ op0 16))) (out1 i64 0) (cnt i64 1) (k i64 1))
-          (if (< (at plan (+ op0 4)) 3) (return 1))
+          (if (or (!= (load-u16 plan op0) 6) (< (at plan (+ op0 4)) 3)) (return 1))
           (if (= (call-leaf fuse_view_ok plan v0 nv m nb in_vid n 0) 0) (return 1))
           (if (= (call-leaf fuse_out_ok plan v0 nv m nb (load-u32 plan (+ op0 8)) out0 in_vid n) 0)
             (return 1))
