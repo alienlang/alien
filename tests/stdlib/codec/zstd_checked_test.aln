@@ -1,6 +1,6 @@
 ;;; tests/stdlib/codec/zstd_checked_test.aln -- RFC 8878 Zstandard Frame Header, Window-Bomb Guard,
 ;;; Skippable Frames, Block-Chain Anti-CVE Validator, Canonical Raw Encoder,
-;;; Short-Meta Clearing, Zero-Alloc Reuse & Bidirectional lib/compressors_mods/zstd.aln Interop Suite
+;;; Short-Meta Clearing, Zero-Alloc Reuse, Boundary-Value Tables & Bidirectional lib/compressors_mods/zstd.aln Interop Suite
 ;;; (`--caps none --strict-types --fail-on-opt-fallback`).
 ;;; Clean-room checked-wire pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
@@ -323,6 +323,490 @@
       (zc/zstd-valid? host-ck 0 77 0 134217728 1048576 16)
       (not (zc/zstd-valid? host-ck 0 77 8 134217728 1048576 16)))))
 
+;;; Boundary-value tables for the RFC 8878 framing contract.
+;;;
+;;; These tables pin the header widths and resource ceilings at their exact
+;;; edges, rather than relying on a few representative frames. Entropy
+;;; payloads remain outside this module's scope, so a Compressed row here
+;;; judges only its block header, wire length, and place in the chain. The
+;;; full decoder also accepts a single-segment Compressed wire block larger
+;;; than Frame_Content_Size. Such rows are deliberately absent because the
+;;; checked ceiling and its Lean proof need to change together.
+
+;; Write the low `n` bytes of `v` in little endian, starting at byte `i`.
+(def- bv-put-le-loop ((dst !u8-vec) (p i64) (v i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (bv-put-le-loop (u8-vec-set dst (fx+ p i) (fxand (fxshr v (fx* i 8)) 255)) p v (fx+ i 1) n)))
+
+;; Write the low `n` bytes of `v` in little endian at `dst[p..p+n)`.
+(def- bv-put-le ((dst !u8-vec) (p i64) (v i64) (n i64)) -> !u8-vec
+  (bv-put-le-loop dst p v 0 n))
+
+;; Write a short list of literal bytes at `dst[p..)`.
+(def- bv-put-bytes ((dst !u8-vec) (p i64) (xs (list i64))) -> !u8-vec
+  (if (null xs) dst (bv-put-bytes (u8-vec-set dst p (car xs)) (fx+ p 1) (cdr xs))))
+
+;; Read a 24-bit little-endian word, which is how the tables check block headers.
+(def- bv-le24 ((buf &u8-vec) (p i64)) -> i64
+  (fx+ (fx+ (u8-vec-ref buf p) (fxshl (u8-vec-ref buf (fx+ p 1)) 8))
+       (fxshl (u8-vec-ref buf (fx+ p 2)) 16)))
+
+;; Make a zero-filled Zstandard buffer whose only initial fields are the magic and descriptor.
+(def- bv-zstd-buf ((total i64) (fhd i64)) -> !u8-vec
+  (bv-put-bytes (u8-vec-make total 0) 0 (list 40 181 47 253 fhd)))
+
+;; Stamp one 3-byte block header from its last bit, type, and declared size.
+(def- bv-put-block ((dst !u8-vec) (p i64) (last i64) (kind i64) (size i64)) -> !u8-vec
+  (bv-put-le dst p (fx+ (fx* size 8) (fx+ (fx* kind 2) last)) 3))
+
+;; Total wire bytes for block rows of the form `(last type declared-size present-payload)`.
+(def- bv-chain-size ((rows (list (tuple i64 i64 i64 i64))) (acc i64)) -> i64
+  (if (null rows)
+    acc
+    (bv-chain-size (cdr rows) (fx+ acc (fx+ 3 (at (car rows) 3))))))
+
+;; Stamp every block header in `rows`, leaving each present payload as zeroes.
+(def- bv-put-blocks ((dst !u8-vec) (p i64) (rows (list (tuple i64 i64 i64 i64)))) -> !u8-vec
+  (if (null rows)
+    dst
+    (let ((row (car rows)))
+      (bv-put-blocks (bv-put-block dst p (at row 0) (at row 1) (at row 2))
+                     (fx+ p (fx+ 3 (at row 3))) (cdr rows)))))
+
+;; Build a non-single-segment frame with no FCS, window descriptor `wd`, and the given blocks.
+(def- bv-ns-chain ((wd i64) (rows (list (tuple i64 i64 i64 i64)))) -> !u8-vec
+  (bv-put-blocks (u8-vec-set (bv-zstd-buf (fx+ 6 (bv-chain-size rows 0)) 0) 5 wd) 6 rows))
+
+;; Build a single-segment frame whose one-byte FCS is `fcs`, followed by the given blocks.
+(def- bv-ss-chain ((fcs i64) (rows (list (tuple i64 i64 i64 i64)))) -> !u8-vec
+  (bv-put-blocks (u8-vec-set (bv-zstd-buf (fx+ 6 (bv-chain-size rows 0)) 32) 5 fcs) 6 rows))
+
+;; Build a single-segment frame with a four-byte FCS, followed by the given blocks.
+(def- bv-ss4-chain ((fcs i64) (rows (list (tuple i64 i64 i64 i64)))) -> !u8-vec
+  (bv-put-blocks (bv-put-le (bv-zstd-buf (fx+ 9 (bv-chain-size rows 0)) 160) 5 fcs 4) 9 rows))
+
+;; Validate `buf[0..end)` and return only the status or absolute next position.
+(def- bv-rc-end ((buf &u8-vec) (end i64) (flags i64) (mw i64) (mo i64) (mb i64)) -> i64
+  (zc/zstd-validate buf 0 end flags mw mo mb))
+
+;; Validate the whole buffer and return only the status or next position.
+(def- bv-rc ((buf &u8-vec) (flags i64) (mw i64) (mo i64) (mb i64)) -> i64
+  (bv-rc-end buf (u8-vec-len buf) flags mw mo mb))
+
+;; Parse only `buf[0..end)`'s header into fresh metadata.
+(def- bv-hdr ((buf &u8-vec) (end i64) (flags i64) (mw i64) (mo i64)) -> !i64-vec
+  (zc/zstd-parse-header-into buf 0 end flags mw mo (zc/zstd-meta-new)))
+
+;; Check one of the 256 frame-header descriptors against the RFC width tables.
+;; The sweep covers the reserved bit, ignored unused bit, checksum, dictionary, and every FCS width.
+(def- bv-fhd-one ((fhd i64)) -> bool
+  (let* ((ss (if (fx= (fxand fhd 32) 0) 0 1))
+         (ck (if (fx= (fxand fhd 4) 0) 0 1))
+         (did (at (vec 0 1 2 4) (fxand fhd 3)))
+         (fcs-w (at (if (fx= ss 1) (vec 1 2 4 8) (vec 0 2 4 8)) (fxshr fhd 6)))
+         (hdr (fx+ 5 (fx+ (fx- 1 ss) (fx+ did fcs-w))))
+         (fcs (if (fx= fcs-w 2) 256 0))
+         (buf (bv-zstd-buf 32 fhd))
+         ((m !i64-vec) (bv-hdr buf hdr 0 1024 256))
+         ((m-trunc !i64-vec) (bv-hdr buf (fx- hdr 1) 0 1024 256))
+         ((m-dict !i64-vec) (bv-hdr buf hdr 2 1024 256)))
+    (and
+      ;; Removing even the final header byte always gives -3. A reserved descriptor
+      ;; also gives -3 at full length, with no stale metadata left behind.
+      (fx= (zc/zstd-meta-rc m-trunc) -3)
+      (if (not (fx= (fxand fhd 8) 0))
+        (and (fx= (zc/zstd-meta-rc m) -3) (i64-all-eq? m 1 10 -1) (fx= (zc/zstd-meta-rc m-dict) -3))
+        (and (fx= (zc/zstd-meta-rc m) hdr)
+             (fx= (i64-vec-ref m 1) (if (fx= ss 1) fcs 1024))
+             (fx= (i64-vec-ref m 2) (if (fx> fcs-w 0) 1 0))
+             (fx= (i64-vec-ref m 3) fcs)
+             (fx= (i64-vec-ref m 4) ck)
+             (fx= (i64-vec-ref m 5) (if (fx> did 0) 1 0))
+             (fx= (i64-vec-ref m 6) 0) (fx= (i64-vec-ref m 7) 0) (fx= (i64-vec-ref m 8) hdr)
+             (fx= (i64-vec-ref m 9) (fx+ (fx* ss 2) (fx+ (fx* ck 4) (if (fx> did 0) 8 0))))
+             ;; A present Dictionary_ID counts even when its value is zero.
+             (fx= (zc/zstd-meta-rc m-dict) (if (fx> did 0) -4 hdr)))))))
+
+;; Run the descriptor check over all 256 descriptor bytes.
+(def- bv-fhd-loop ((fhd i64) (ok bool)) -> bool
+  (if (fx>= fhd 256) ok (bv-fhd-loop (fx+ fhd 1) (and ok (bv-fhd-one fhd)))))
+
+;; Check one window descriptor against the RFC base-plus-mantissa formula and both window ceilings.
+(def- bv-window-one ((wd i64)) -> bool
+  (let* ((base (fxshl 1 (fx+ 10 (fxshr wd 3))))
+         (win (fx+ base (fx* (fxshr base 3) (fxand wd 7))))
+         (buf (u8-vec-set (bv-zstd-buf 6 0) 5 wd)))
+    (and (fx= (zc/zstd-window-size wd) win)
+         (if (fx<= wd 175)
+           ;; 175 is the last descriptor under the local 3.75 GiB ceiling. The caller
+           ;; ceiling accepts equality here and rejects exactly one byte below it.
+           (and (fx= (zc/zstd-meta-rc (bv-hdr buf 6 0 win 0)) 6)
+                (fx= (zc/zstd-meta-rc (bv-hdr buf 6 0 (fx- win 1) 0)) -4))
+           ;; From 176 onward, even a caller ceiling equal to the RFC window can't admit it.
+           (fx= (zc/zstd-meta-rc (bv-hdr buf 6 0 win 0)) -4)))))
+
+;; Run the window formula and ceiling check over all 256 descriptors.
+(def- bv-window-loop ((wd i64) (ok bool)) -> bool
+  (if (fx>= wd 256) ok (bv-window-loop (fx+ wd 1) (and ok (bv-window-one wd)))))
+
+;; Build a header whose FCS field starts at `p`, spans `width` bytes, and contains `raw`.
+(def- bv-fcs-buf ((fhd i64) (p i64) (width i64) (raw i64)) -> !u8-vec
+  (bv-put-le (bv-zstd-buf (fx+ p width) fhd) p raw width))
+
+;; Check FCS rows `(descriptor field-offset width raw decoded)` at equality and one under the output cap.
+(def- bv-fcs-rows ((rows (list (tuple i64 i64 i64 i64 i64))) (ok bool)) -> bool
+  (if (null rows)
+    ok
+    (let* ((row (car rows))
+           (fhd (at row 0)) (p (at row 1)) (width (at row 2)) (want (at row 4))
+           (ss (not (fx= (fxand fhd 32) 0)))
+           (mw (if ss want 1024))
+           (buf (bv-fcs-buf fhd p width (at row 3)))
+           ((m !i64-vec) (bv-hdr buf (fx+ p width) 0 mw want)))
+      (bv-fcs-rows (cdr rows)
+                   (and ok
+                        (fx= (zc/zstd-meta-rc m) (fx+ p width))
+                        (fx= (i64-vec-ref m 1) mw)
+                        (fx= (i64-vec-ref m 2) (if (fx> width 0) 1 0))
+                        (fx= (i64-vec-ref m 3) want)
+                        (or (fx= want 0)
+                            (and (fx= (zc/zstd-meta-rc (bv-hdr buf (fx+ p width) 0 mw (fx- want 1))) -5)
+                                 (or (not ss)
+                                     (fx= (zc/zstd-meta-rc (bv-hdr buf (fx+ p width) 0 (fx- mw 1) want)) -5)))))))))
+
+;; Build a non-single-segment header with an explicit eight-byte FCS.
+(def- bv-fcs8-buf ((xs (list i64))) -> !u8-vec
+  (bv-put-bytes (bv-zstd-buf 14 192) 6 xs))
+
+;; Pin FCS widths, the two-byte offset, 61-bit overflow, and the single-segment policy ceiling.
+(def- bv-test-fcs () -> bool
+  (let* ((max61 (bv-fcs8-buf (list 255 255 255 255 255 255 255 15)))
+         (over61 (bv-fcs8-buf (list 0 0 0 0 0 0 0 16)))
+         (all-ones (bv-fcs8-buf (list 255 255 255 255 255 255 255 255)))
+         (ss-over4 (bv-fcs-buf 160 5 4 4026531841))
+         (ss-over8 (bv-fcs-buf 224 5 8 4026531841)))
+    (and
+      (bv-fcs-rows
+        (list
+          ;; No field, then the two-byte +256 encoding at both ends.
+          (vec 0 6 0 0 0)
+          (vec 64 6 2 0 256) (vec 64 6 2 1 257) (vec 64 6 2 65535 65791)
+          ;; Four and eight bytes don't acquire an offset.
+          (vec 128 6 4 0 0) (vec 128 6 4 1 1) (vec 128 6 4 4294967295 4294967295)
+          (vec 192 6 8 0 0) (vec 192 6 8 1 1) (vec 192 6 8 4294967296 4294967296)
+          ;; Single-segment frames use FCS as the window, including the implicit one-byte field.
+          (vec 32 5 1 0 0) (vec 32 5 1 1 1) (vec 32 5 1 255 255)
+          (vec 96 5 2 0 256) (vec 96 5 2 65535 65791)
+          (vec 160 5 4 4026531840 4026531840) (vec 224 5 8 4026531840 4026531840))
+        t)
+      ;; 2^60 - 1 is the largest representable value. Equality passes, a cap one lower
+      ;; fails as a cap, and 2^60 itself fails as overflow even under a huge cap.
+      (fx= (zc/zstd-meta-rc (bv-hdr max61 14 0 1024 1152921504606846975)) 14)
+      (fx= (i64-vec-ref (bv-hdr max61 14 0 1024 1152921504606846975) 3) 1152921504606846975)
+      (fx= (zc/zstd-meta-rc (bv-hdr max61 14 0 1024 1152921504606846974)) -5)
+      (fx= (zc/zstd-meta-rc (bv-hdr over61 14 0 1024 1152921504606846975)) -5)
+      (fx= (zc/zstd-meta-rc (bv-hdr all-ones 14 0 1024 1152921504606846975)) -5)
+      ;; Generous caller caps can't raise the local single-segment window ceiling.
+      (fx= (zc/zstd-meta-rc (bv-hdr ss-over4 9 0 5000000000 5000000000)) -5)
+      (fx= (zc/zstd-meta-rc (bv-hdr ss-over8 13 0 5000000000 5000000000)) -5))))
+
+;; Build a skippable-frame buffer with low magic byte `low`, declared `size`, and room for truncation.
+(def- bv-skip-buf ((low i64) (size i64) (total i64)) -> !u8-vec
+  (bv-put-le (bv-put-bytes (u8-vec-make total 0) 0 (list low 42 77 24)) 4 size 4))
+
+;; Check every skippable low byte plus the neighboring values that the magic range must exclude.
+(def- bv-skip-magic-loop ((low i64) (ok bool)) -> bool
+  (if (fx> low 96)
+    ok
+    (let ((buf (bv-skip-buf low 0 8)))
+      (bv-skip-magic-loop (fx+ low 1)
+                          (and ok
+                               (if (and (fx>= low 80) (fx<= low 95))
+                                 (and (zc/zstd-is-skippable? buf 0 8) (fx= (bv-rc buf 0 0 0 0) 8))
+                                 (and (not (zc/zstd-is-skippable? buf 0 8)) (fx= (bv-rc buf 0 0 0 0) -2))))))))
+
+;; Check rows `(declared-skip-size span-end flags expected)` against a 16-byte skippable buffer.
+(def- bv-skip-rows ((rows (list (tuple i64 i64 i64 i64))) (ok bool)) -> bool
+  (if (null rows)
+    ok
+    (let ((row (car rows)))
+      (bv-skip-rows (cdr rows)
+                    (and ok (fx= (bv-rc-end (bv-skip-buf 80 (at row 0) 16) (at row 1) (at row 2) 0 0 0)
+                                 (at row 3)))))))
+
+;; Check successive span lengths for a frame that becomes complete only at the last length.
+(def- bv-span-loop ((buf &u8-vec) (end i64) (wants (list i64)) (ok bool)) -> bool
+  (if (null wants)
+    ok
+    (bv-span-loop buf (fx+ end 1) (cdr wants)
+                  (and ok (fx= (bv-rc-end buf end 0 1048576 1048576 16) (car wants))))))
+
+;; Pin both magics, every truncation length, skip-size edges, and trailing-byte policy.
+(def- bv-test-magic-and-skippable () -> bool
+  (let* ((empty (bv-ns-chain 0 (list (vec 1 0 0 0))))
+         (skip0 (bv-skip-buf 95 0 8)))
+    (and
+      (bv-skip-magic-loop 79 t)
+      ;; Zstandard spans move from bad or missing magic (-2) through a missing window
+      ;; descriptor (-3) and an incomplete block header (-6) to the complete empty frame.
+      (bv-span-loop empty 0 (list -2 -2 -2 -2 -2 -3 -6 -6 -6 9) t)
+      ;; Skippable spans need four bytes to identify the magic and eight for the size.
+      (bv-span-loop skip0 0 (list -2 -2 -2 -2 -9 -9 -9 -9 8) t)
+      (bv-skip-rows
+        (list (vec 0 8 0 8) (vec 0 9 0 -11) (vec 0 9 1 8)
+              (vec 1 9 0 9) (vec 7 15 0 15) (vec 8 16 0 16)
+              ;; Each of these declares at least one byte beyond the caller's span.
+              (vec 8 15 0 -9) (vec 9 16 0 -9) (vec 4294967295 16 0 -9)
+              (vec 0 8 4 -9))
+        t)
+      ;; Corrupting any fixed byte of either magic makes the span unrecognizable.
+      (fx= (bv-rc (hex-u8 "29b52ffd0000010000") 0 1024 1024 16) -2)
+      (fx= (bv-rc (hex-u8 "28b62ffd0000010000") 0 1024 1024 16) -2)
+      (fx= (bv-rc (hex-u8 "28b530fd0000010000") 0 1024 1024 16) -2)
+      (fx= (bv-rc (hex-u8 "28b52ffe0000010000") 0 1024 1024 16) -2)
+      (fx= (bv-rc (hex-u8 "502b4d1800000000") 0 0 0 0) -2)
+      (fx= (bv-rc (hex-u8 "502a4e1800000000") 0 0 0 0) -2)
+      (fx= (bv-rc (hex-u8 "502a4d1900000000") 0 0 0 0) -2)
+      ;; Header-only parsing doesn't accept a skippable frame in place of a Zstandard one.
+      (fx= (zc/zstd-meta-rc (bv-hdr skip0 8 0 1024 1024)) -2))))
+
+;; Check one-block rows `(last type declared-size present-payload expected)` for window `wd`.
+(def- bv-block-rows ((wd i64) (rows (list (tuple i64 i64 i64 i64 i64))) (ok bool)) -> bool
+  (if (null rows)
+    ok
+    (let ((row (car rows)))
+      (bv-block-rows wd (cdr rows)
+                     (and ok
+                          (fx= (bv-rc (bv-ns-chain wd (list (vec (at row 0) (at row 1) (at row 2) (at row 3))))
+                                      0 1048576 131072 1)
+                               (at row 4)))))))
+
+;; Check checksum trailer rows `(present-trailer-bytes flags expected)` after an empty last block.
+(def- bv-cksum-rows ((rows (list (tuple i64 i64 i64))) (ok bool)) -> bool
+  (if (null rows)
+    ok
+    (let* ((row (car rows))
+           (buf (bv-put-block (bv-zstd-buf (fx+ 9 (at row 0)) 4) 6 1 0 0)))
+      (bv-cksum-rows (cdr rows) (and ok (fx= (bv-rc buf (at row 1) 1024 0 1) (at row 2)))))))
+
+;; Pin every block type at zero, one, the window ceiling, 128 KiB, and one byte beyond.
+(def- bv-test-blocks () -> bool
+  (and
+    ;; Descriptor 56 gives a window of exactly 131072 bytes, so these rows isolate
+    ;; the 128 KiB block ceiling. Payloads are present for 131073, which proves that
+    ;; the rejection comes from the declared size instead of truncation.
+    (bv-block-rows 56
+      (list
+        (vec 1 0 0 0 9) (vec 1 0 1 1 10) (vec 1 0 131071 131071 131080)
+        (vec 1 0 131072 131072 131081) (vec 1 0 131073 131073 -6)
+        ;; RLE always carries one wire byte, including a regenerated size of zero.
+        (vec 1 1 0 1 10) (vec 1 1 1 1 10) (vec 1 1 131071 1 10)
+        (vec 1 1 131072 1 10) (vec 1 1 131073 1 -6)
+        ;; The framing layer doesn't judge entropy, but it bounds the Compressed wire size.
+        (vec 1 2 0 0 9) (vec 1 2 1 1 10) (vec 1 2 131071 131071 131080)
+        (vec 1 2 131072 131072 131081) (vec 1 2 131073 131073 -6)
+        ;; Reserved type 3 fails at any declared size and with either last bit.
+        (vec 1 3 0 0 -6) (vec 0 3 1 0 -6) (vec 1 3 131072 0 -6)
+        ;; The 21-bit size field can name far more than the ceiling.
+        (vec 1 0 2097151 0 -6) (vec 1 1 2097151 1 -6)
+        (vec 1 2 2097151 0 -6) (vec 1 3 2097151 0 -6))
+      t)
+    ;; Descriptor 0 gives a 1024-byte window. Every usable type accepts equality,
+    ;; rejects 1025, and separately rejects a payload that's one byte short.
+    (bv-block-rows 0
+      (list
+        (vec 1 0 1024 1024 1033) (vec 1 0 1025 1025 -6)
+        (vec 1 1 1024 1 10) (vec 1 1 1025 1 -6)
+        (vec 1 2 1024 1024 1033) (vec 1 2 1025 1025 -6)
+        (vec 1 0 1 0 -6) (vec 1 0 1024 1023 -6)
+        (vec 1 1 0 0 -6) (vec 1 1 1024 0 -6)
+        (vec 1 2 1 0 -6) (vec 1 2 1024 1023 -6)
+        ;; A well-formed non-last block at the end still leaves the frame unterminated.
+        (vec 0 0 0 0 -6) (vec 0 1 1 1 -6) (vec 0 2 1 1 -6))
+      t)
+    ;; Descriptor 55 is the last window below 128 KiB, at 122880 bytes. Descriptor 64
+    ;; gives a 262144-byte window, where 128 KiB rather than the window is the limit.
+    (bv-block-rows 55 (list (vec 1 1 122880 1 10) (vec 1 1 122881 1 -6)) t)
+    (bv-block-rows 64
+      (list (vec 1 1 131072 1 10) (vec 1 1 131073 1 -6) (vec 1 2 131073 131073 -6)) t)
+    (fx= (bv-rc (bv-ss4-chain 131072 (list (vec 1 1 131072 1))) 0 131072 131072 1) 13)
+    (fx= (bv-rc (bv-ss4-chain 262144 (list (vec 1 1 131073 1))) 0 262144 262144 1) -6)
+    (fx= (bv-rc (bv-ss4-chain 131072 (list (vec 1 2 131072 131072))) 0 131072 131072 1) 131084)
+    ;; Single-segment Raw and RLE blocks can't outgrow even a tiny FCS.
+    (fx= (bv-rc (bv-ss-chain 0 (list (vec 1 0 0 0))) 0 0 0 1) 9)
+    (fx= (bv-rc (bv-ss-chain 0 (list (vec 1 0 1 1))) 0 0 1 1) -6)
+    (fx= (bv-rc (bv-ss-chain 0 (list (vec 1 1 0 1))) 0 0 0 1) 10)
+    (fx= (bv-rc (bv-ss-chain 2 (list (vec 1 0 3 3))) 0 2 3 1) -6)
+    (fx= (bv-rc (bv-ss-chain 2 (list (vec 1 1 3 1))) 0 2 3 1) -6)
+    ;; The optional checksum needs all four bytes, while a fifth is trailing data.
+    (bv-cksum-rows (list (vec 0 0 -6) (vec 1 0 -6) (vec 2 0 -6) (vec 3 0 -6)
+                         (vec 4 0 13) (vec 5 0 -11) (vec 5 1 13)) t)))
+
+;; Fill the remaining empty Raw blocks in a chain, marking only the final block last.
+(def- bv-empty-blocks ((dst !u8-vec) (p i64) (left i64)) -> !u8-vec
+  (if (fx<= left 0)
+    dst
+    (bv-empty-blocks (bv-put-block dst p (if (fx= left 1) 1 0) 0 0) (fx+ p 3) (fx- left 1))))
+
+;; Build a frame containing exactly `n` empty Raw blocks.
+(def- bv-empty-chain ((n i64)) -> !u8-vec
+  (bv-empty-blocks (bv-zstd-buf (fx+ 6 (fx* n 3)) 0) 6 n))
+
+;; Check exact block-count, output, FCS-consistency, and truncated-next-header boundaries.
+(def- bv-test-resource-limits () -> bool
+  (let* ((one (bv-empty-chain 1))
+         (two (bv-empty-chain 2))
+         (storm (bv-empty-chain 1000))
+         ;; Two RLE blocks regenerate 600 + 424 bytes, so the second block crosses a 1023 cap.
+         (rle1024 (bv-ns-chain 0 (list (vec 0 1 600 1) (vec 1 1 424 1))))
+         ;; Compressed wire bytes don't add decoded bytes, but the Raw bytes before them do.
+         (mixed10 (bv-ns-chain 0 (list (vec 0 0 10 10) (vec 1 2 1 1))))
+         (fcs9 (bv-ss-chain 10 (list (vec 1 1 9 1))))
+         (fcs10 (bv-ss-chain 10 (list (vec 1 1 10 1))))
+         (fcs11 (bv-ss-chain 10 (list (vec 0 1 6 1) (vec 1 1 5 1))))
+         (mix-exact (bv-ss-chain 10 (list (vec 0 1 10 1) (vec 1 2 0 0))))
+         (mix-over (bv-ss-chain 10 (list (vec 0 1 6 1) (vec 0 1 5 1) (vec 1 2 0 0))))
+         ;; A non-last empty block followed by 0, 1, or 2 bytes has no complete next header.
+         (cut-base (bv-ns-chain 0 (list (vec 0 0 0 0) (vec 1 0 0 0)))))
+    (and
+      ;; Max-blocks accepts equality and rejects one fewer, at small counts and in a storm.
+      (fx= (bv-rc one 0 1024 0 1) 9) (fx= (bv-rc one 0 1024 0 0) -7)
+      (fx= (bv-rc two 0 1024 0 2) 12) (fx= (bv-rc two 0 1024 0 1) -7)
+      (fx= (bv-rc storm 0 1024 0 1000) 3006) (fx= (bv-rc storm 0 1024 0 999) -7)
+      (fx= (i64-vec-ref (zc/zstd-validate-into storm 0 3006 0 1024 0 1000 (zc/zstd-meta-new)) 6) 1000)
+      ;; Max-output likewise accepts the cumulative total and rejects one byte under it.
+      (fx= (bv-rc rle1024 0 1024 1024 2) 14) (fx= (bv-rc rle1024 0 1024 1023 2) -8)
+      (fx= (bv-rc rle1024 0 1024 600 2) -8)
+      (fx= (bv-rc mixed10 0 1024 10 2) 23) (fx= (bv-rc mixed10 0 1024 9 2) -8)
+      (fx= (bv-rc one 0 1024 0 1) 9)
+      (fx= (bv-rc (bv-ns-chain 0 (list (vec 1 1 1 1))) 0 1024 0 1) -8)
+      ;; Raw/RLE-only frames must land exactly on FCS. A mixed frame may land its
+      ;; known Raw/RLE portion on FCS, because entropy could add nothing, but not over it.
+      (fx= (bv-rc fcs9 0 10 10 1) -8) (fx= (bv-rc fcs10 0 10 10 1) 10)
+      (fx= (bv-rc fcs11 0 10 1024 2) -8)
+      (fx= (bv-rc mix-exact 0 10 10 2) 13) (fx= (bv-rc mix-over 0 10 1024 3) -8)
+      (fx= (bv-rc-end cut-base 9 0 1024 0 2) -6)
+      (fx= (bv-rc-end cut-base 10 0 1024 0 2) -6)
+      (fx= (bv-rc-end cut-base 11 0 1024 0 2) -6)
+      (fx= (bv-rc-end cut-base 12 0 1024 0 2) 12))))
+
+;; Check every combination of the four policy flags against a skippable and a dictionary frame.
+(def- bv-flags-loop ((flags i64) (ok bool)) -> bool
+  (if (fx> flags 15)
+    ok
+    (let* ((allow (not (fx= (fxand flags 1) 0)))
+           ;; One trailing byte follows an otherwise complete skippable frame.
+           (skip (bv-skip-buf 80 0 9))
+           ;; Descriptor 1 carries a one-byte Dictionary_ID, then a Compressed block and trailing byte.
+           (dict (bv-put-block (u8-vec-set (bv-zstd-buf 12 1) 6 7) 7 1 2 1))
+           (want-skip (cond ((not (fx= (fxand flags 4) 0)) -9) (allow 8) (t -11)))
+           (want-dict (cond ((not (fx= (fxand flags 2) 0)) -4)
+                            ((not (fx= (fxand flags 8) 0)) -10)
+                            (allow 11) (t -11))))
+      (bv-flags-loop (fx+ flags 1)
+                     (and ok (zc/zstd-flags-valid? flags)
+                          (fx= (bv-rc skip flags 1024 1024 16) want-skip)
+                          (fx= (bv-rc dict flags 1024 1024 16) want-dict))))))
+
+;; Pin policy precedence, rich metadata, reuse hygiene, embedded spans, and zero resource caps.
+(def- bv-test-flags-meta-spans () -> bool
+  (let* (;; Dictionary_ID (2 bytes), checksum, Raw then Compressed, and a four-byte trailer.
+         (rich (bv-put-blocks (bv-put-bytes (bv-zstd-buf 21 6) 6 (list 52 18))
+                              8 (list (vec 0 0 2 2) (vec 1 2 1 1))))
+         ((m !i64-vec) (zc/zstd-validate-into rich 0 21 0 1024 1024 2 (i64-vec-make 10 777)))
+         ;; The same metadata then sees forbidden Compressed data and can't retain rich fields.
+         ((m-bad !i64-vec) (zc/zstd-validate-into rich 0 21 8 1024 1024 2 m))
+         (empty (bv-ns-chain 0 (list (vec 1 0 0 0))))
+         (embedded (copy-bytes (u8-vec-make 20 170) 5 empty 0 0 9)))
+    (and
+      (bv-flags-loop 0 t)
+      (not (zc/zstd-flags-valid? -1)) (not (zc/zstd-flags-valid? 16))
+      ;; Window 1024, no FCS, checksum and dictionary set, two blocks, two known decoded
+      ;; bytes, and flags_seen 4 + 8 + 16 + 32. Slots past a failure return to -1.
+      (fx= (i64-vec-ref m-bad 0) -10) (i64-all-eq? m-bad 1 10 -1)
+      (let (((r !i64-vec) (zc/zstd-validate-into rich 0 21 0 1024 1024 2 (zc/zstd-meta-new))))
+        (and (fx= (i64-vec-ref r 0) 21) (fx= (i64-vec-ref r 1) 1024)
+             (fx= (i64-vec-ref r 2) 0) (fx= (i64-vec-ref r 3) 0)
+             (fx= (i64-vec-ref r 4) 1) (fx= (i64-vec-ref r 5) 1)
+             (fx= (i64-vec-ref r 6) 2) (fx= (i64-vec-ref r 7) 2)
+             (fx= (i64-vec-ref r 8) 21) (fx= (i64-vec-ref r 9) 60)))
+      ;; Positions are absolute, and bytes outside the caller's span don't count as trailing.
+      (fx= (zc/zstd-validate embedded 5 14 0 1024 0 1) 14)
+      (fx= (zc/zstd-validate embedded 5 15 0 1024 0 1) -11)
+      (fx= (zc/zstd-validate embedded 5 15 1 1024 0 1) 14)
+      (zc/zstd-has-magic? embedded 5 14) (not (zc/zstd-has-magic? embedded 4 14))
+      (not (zc/zstd-has-magic? embedded 5 8)) (not (zc/zstd-has-magic? embedded -1 14))
+      (not (zc/zstd-has-magic? embedded 5 21)) (not (zc/zstd-is-skippable? embedded 14 5))
+      ;; Zero is a real ceiling, unlike a negative argument.
+      (fx= (bv-rc empty 0 0 0 1) -4)
+      (fx= (bv-rc (bv-ss-chain 0 (list (vec 1 0 0 0))) 0 0 0 1) 9)
+      (fx= (bv-rc empty 0 1024 0 0) -7)
+      (fx= (zc/zstd-validate empty 0 9 0 -1 0 1) -1)
+      (fx= (zc/zstd-validate empty 0 9 0 1024 -1 1) -1)
+      (fx= (zc/zstd-validate empty 0 9 0 1024 0 -1) -1)
+      (fx= (zc/zstd-validate empty 9 9 0 1024 0 1) -2)
+      (fx= (zc/zstd-validate empty 8 7 0 1024 0 1) -1)
+      ;; Header-only parsing stops at the header even when no blocks follow, while
+      ;; full validation requires the chain. Extra metadata slots stay caller-owned.
+      (fx= (zc/zstd-meta-rc (bv-hdr rich 8 0 1024 1024)) 8)
+      (fx= (bv-rc-end rich 8 0 1024 1024 2) -6)
+      (let (((r12 !i64-vec) (zc/zstd-validate-into rich 0 21 0 1024 1024 2 (i64-vec-make 12 777))))
+        (and (fx= (zc/zstd-meta-rc r12) 21) (fx= (i64-vec-ref r12 10) 777)
+             (fx= (i64-vec-ref r12 11) 777))))))
+
+;; Check encoder size rows `(payload encoded)` and the destination capacity one byte under each size.
+(def- bv-enc-size-rows ((rows (list (tuple i64 i64))) (ok bool)) -> bool
+  (if (null rows)
+    ok
+    (let ((n (at (car rows) 0)) (sz (at (car rows) 1)))
+      (bv-enc-size-rows (cdr rows)
+                        (and ok (fx= (zc/zstd-encode-raw-size n) sz)
+                             (fx= (zc/zstd-encode-raw-check n sz 0) sz)
+                             (fx= (zc/zstd-encode-raw-check n (fx- sz 1) 0) -12)
+                             (fx= (zc/zstd-encode-raw-check n (fx+ sz 7) 7) sz)
+                             (fx= (zc/zstd-encode-raw-check n (fx+ sz 7) 8) -12))))))
+
+;; Encode `n` bytes and require exactly `blocks` Raw blocks under an exact block ceiling.
+(def- bv-enc-wire ((n i64) (blocks i64)) -> bool
+  (let* ((sz (zc/zstd-encode-raw-size n))
+         (dst (zc/zstd-encode-raw-into (u8-vec-make n 65) 0 n (u8-vec-make sz 0) 0))
+         ((m !i64-vec) (zc/zstd-validate-into dst 0 sz 8 1048576 1048576 blocks (zc/zstd-meta-new))))
+    (and (fx= (zc/zstd-meta-rc m) sz) (fx= (i64-vec-ref m 3) n)
+         (fx= (i64-vec-ref m 6) blocks) (fx= (i64-vec-ref m 7) n)
+         (fx= (zc/zstd-validate dst 0 sz 8 1048576 1048576 (fx- blocks 1)) -7))))
+
+;; Pin encoder FCS transitions, full-block splits, offsets, and untouched destinations on errors.
+(def- bv-test-encoder-boundaries () -> bool
+  (let* ((n 131073)
+         (sz (zc/zstd-encode-raw-size n))
+         (dst (zc/zstd-encode-raw-into (mk-pattern n) 0 n (u8-vec-make sz 0) 0))
+         (src (mk-pattern 12))
+         ;; An offset source ending exactly at the buffer end is valid. Extending it by
+         ;; one byte isn't, and that error can't disturb the destination canary.
+         (good (zc/zstd-encode-raw-into src 7 5 (u8-vec-make 20 170) 3))
+         (bad-src (zc/zstd-encode-raw-into src 7 6 (u8-vec-make 20 170) 3))
+         (bad-off (zc/zstd-encode-raw-into src 13 0 (u8-vec-make 20 170) 3)))
+    (and
+      (bv-enc-size-rows
+        (list (vec 0 9) (vec 1 10) (vec 255 264) (vec 256 266) (vec 257 267)
+              (vec 65791 65801) (vec 65792 65804)
+              (vec 131071 131083) (vec 131072 131084) (vec 131073 131088)
+              (vec 262144 262159) (vec 262145 262163)
+              (vec 4026531840 4026624009))
+        t)
+      (fx= (zc/zstd-encode-raw-size -1) -1) (fx= (zc/zstd-encode-raw-size 4026531841) -1)
+      (bv-enc-wire 131071 1) (bv-enc-wire 131072 1) (bv-enc-wire 262144 2)
+      ;; 131073 bytes become one full non-last block and a one-byte last block. Checking
+      ;; both headers catches a split that has the right total size but the wrong chunks.
+      (fx= (bv-le24 dst 9) (fx* 131072 8))
+      (fx= (bv-le24 dst (fx+ 12 131072)) 9)
+      (fx= (u8-vec-ref dst (fx- sz 1)) (fxand (fx+ (fx* 131072 37) 13) 255))
+      (fx= (zc/zstd-validate dst 0 sz 8 1048576 1048576 2) sz)
+      (fx= (zc/zstd-validate good 3 17 8 1024 1024 1) 17)
+      (u8-all-eq? good 0 3 170) (u8-all-eq? good 17 20 170)
+      (u8-eq? bad-src (u8-vec-make 20 170)) (u8-eq? bad-off (u8-vec-make 20 170)))))
+
 ;; Spin zero-alloc encode + validate for `n` iterations reusing `buf` and `meta`.
 (def- spin-zero-alloc ((i i64) (n i64) (src &u8-vec) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec
   (if (fx>= i n)
@@ -348,5 +832,13 @@
     ((not (test-header-errors-2-to-5)) (error "zstd_checked_test: header errors -2..-5 failed"))
     ((not (test-body-errors-6-to-11)) (error "zstd_checked_test: body errors -6..-11 failed"))
     ((not (test-encoder-and-zstd-interop)) (error "zstd_checked_test: encoder / lib/zstd interop failed"))
+    ((not (bv-fhd-loop 0 t)) (error "zstd_checked_test: frame-header descriptor boundary table failed"))
+    ((not (bv-window-loop 0 t)) (error "zstd_checked_test: window descriptor boundary table failed"))
+    ((not (bv-test-fcs)) (error "zstd_checked_test: frame content size boundary table failed"))
+    ((not (bv-test-magic-and-skippable)) (error "zstd_checked_test: magic / skippable boundary table failed"))
+    ((not (bv-test-blocks)) (error "zstd_checked_test: block type / size boundary table failed"))
+    ((not (bv-test-resource-limits)) (error "zstd_checked_test: resource limit boundary table failed"))
+    ((not (bv-test-flags-meta-spans)) (error "zstd_checked_test: flags / metadata / span boundary table failed"))
+    ((not (bv-test-encoder-boundaries)) (error "zstd_checked_test: encoder boundary table failed"))
     ((not (fx= (gc-probe 500) 266)) (error "zstd_checked_test: zero-alloc spin failed"))
     (t "ZSTD_CHECKED_OK ALL_TESTS_PASSED")))
