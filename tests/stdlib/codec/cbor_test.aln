@@ -1561,6 +1561,76 @@
       (ck "cbor-tape-skip and find-text-key return exact end and -1 absent on tail-end nested map" skip-tail-ok)
       (ck "forged out-of-order and invalid-UTF8 CTape fail closed on encode" forged-bad))))
 
+;; Covers the scalar-key, multibyte-run, dense-tape, fused-encode, and direct map-get fast paths.
+(def- t-fast-path-regressions ((tl Tally)) -> Tally
+  (let* ((alt (rep (cat "a" (hx "e4b8adc3a9")) 400))
+         (intmap (cmap (list (cons (iv 1) (iv 10)) (cons (iv 24) (iv 20)) (cons (iv 256) (iv 30)) (cons (iv 65536) (tv "x")))))
+         (mixed (cmap (list (cons (iv 1) (iv 1)) (cons (bstr "b") (iv 2)) (cons (tv "a") (iv 3)) (cons (c/cbor-bool t) (iv 4)))))
+         (dense (cat (hx "99003c") (rep (hx "1818") 60)))
+         (trunc (as-cbor (vec (raw-tag (arr nil)) 'cbor-record (list (as-cbor (vec (raw-tag (tv "x")) 'cbor-record)) (iv 1)) 2 10 3)))
+         (badchild (as-cbor (vec (raw-tag (arr nil)) 'cbor-record (list (as-cbor (vec (raw-tag (iv 1)) 'cbor-record "x" 0)) (iv 1)) 2 10 3)))
+         (shared (rep (cat (hx "7864") (rep "a" 100)) 8000))
+         (shared-arr (cat (hx "991f40") shared)))
+    (->> tl
+      (ck-enc "ascending integer keys stream through fast encode" intmap "a4010a181814190100181e1a000100006178")
+      (ck "mixed scalar keys encode in canonical order"
+          (match (c/cbor-decode-deterministic (hx (enc-hex mixed))) ((res/Ok v) (c/cbor-equal? v mixed)) (_ nil)))
+      (ck-enc-err "scalar fast encode still rejects duplicate integer keys"
+                  (cmap (list (cons (iv 1) (iv 1)) (cons (iv 1) (iv 2)))) "duplicate")
+      (ck-enc-err "float keys keep semantic -0.0 duplicate rejection"
+                  (cmap (list (cons (fv 0.0) (iv 1)) (cons (fv -0.0) (iv 2)))) "duplicate")
+      (ck-dec-err "scalar fast decode rejects duplicate integer keys" "a201010102" "duplicate")
+      (ck "out-of-order integer keys still decode through the general path"
+          (equal (canon "a202020101") "a201010202"))
+      (ck "long alternating ASCII and multibyte text round-trips"
+          (match (c/cbor-decode (hx (enc-hex (arr (list (tv alt) (tv alt))))))
+            ((res/Ok v) (fx= (len (enc-hex v)) (len (enc-hex (arr (list (tv alt) (tv alt))))))) (_ nil)))
+      (ck-dec-err "multibyte run rejects an overlong sequence after ASCII" "64e0808061" "UTF-8")
+      (ck-dec-err "multibyte run rejects a surrogate after a valid character" "65c3a9eda080" "UTF-8")
+      (ck "dense tape integers keep exact canonical bytes"
+          (match (c/cbor-decode dense) ((res/Ok v) (equal (enc-hex v) (cat "983c" (rep "1818" 60)))) (_ nil)))
+      (ck-det-only "tape integer arms reject non-shortest heads" "81190018" "non-shortest")
+      (ck-enc-err "fused encode rejects a truncated nested record" trunc "invalid CBOR value shape")
+      (ck-enc-err "fused encode rejects a wrong-typed nested field" badchild "invalid CBOR value shape")
+      (ck "direct text map-get finds a late key and misses cleanly"
+          (let ((m (cmap (list (cons (tv "aaaa") (iv 1)) (cons (tv "bbbb") (iv 2)) (cons (tv "cccc") (iv 3))))))
+            (and (match (c/cbor-map-get m (tv "cccc")) ((res/Some v) (c/cbor-equal? v (iv 3))) (_ nil))
+                 (res/none-p (c/cbor-map-get m (tv "dddd"))))))
+      (ck "tape growth clamps estimated capacity to the runtime vector ceiling"
+          (and (fx= (ct/cbor-tape-ncap 12075674 12075671 62500970 20775675 55033193) 33554432)
+               (fx= (ct/cbor-tape-ncap 5000000 4999997 62500970 6000000 60000000) 33554432)
+               (fx= (ct/cbor-tape-ncap 33554431 33554428 67108864 33554428 33554436) 33554432)
+               (fx= (ct/cbor-tape-ncap 64 61 1000 990 10) 128)))
+      (ck "tape growth bails cleanly at, past, and outside the vector ceiling"
+          (and (fx= (ct/cbor-tape-ncap 33554432 33554432 67108864 1 67108864) 0)
+               (fx= (ct/cbor-tape-ncap 33554433 33554432 67108864 1 67108864) 0)
+               (fx= (ct/cbor-tape-ncap 0 0 0 0 0) 0)
+               (fx= (ct/cbor-tape-ncap 64 -1 1000 1 10) 0)
+               (fx= (ct/cbor-tape-ncap 64 61 67108865 1 10) 0)
+               (fx= (ct/cbor-tape-ncap 64 33554432 67108864 67108864 0) 0)))
+      (ck "many ASCII texts sharing one all-low-byte buffer decode, materialize, and re-encode exactly"
+          (match (c/cbor-decode shared-arr)
+            ((res/Ok v)
+             (and (match (c/cbor-items v) ((res/Some xs) (fx= (len xs) 8000)) (_ nil))
+                  (match (c/cbor-encode v) ((res/Ok b) (equal b shared-arr)) (_ nil))
+                  (match (c/cbor-decode-seq shared) ((res/Ok xs) (fx= (len xs) 8000)) (_ nil))))
+            (_ nil)))
+      (ck "paired 3-byte UTF-8 fast path honors scalar restrictions and the span end"
+          (and (ct/cbor-span-utf8? (hx "e4b8ade4b8ad61") 0 7)
+               (ct/cbor-span-utf8? (hx "e4b8ade4b8adff") 0 6)
+               (ct/cbor-span-utf8? (hx "e4b8ade0a08061") 0 7)
+               (not (ct/cbor-span-utf8? (hx "e4b8ade0808061") 0 7))
+               (not (ct/cbor-span-utf8? (hx "e4b8adeda08061") 0 7))
+               (not (ct/cbor-span-utf8? (hx "e4b8ade4b8ad") 0 5))))
+      (ck "lone ASCII bytes between multibyte characters stay strict"
+          (let ((good (rep (cat "a" (hx "e4b8ad")) 500)))
+            (and (ct/cbor-span-utf8? good 0 (len good))
+                 (not (ct/cbor-span-utf8? (cat good (hx "61eda080")) 0 (fx+ (len good) 4)))
+                 (not (ct/cbor-span-utf8? (cat good (hx "61c3")) 0 (fx+ (len good) 2))))))
+      (ck "text map-get falls back when an inspected key is not text"
+          (let ((m (cmap (list (cons (iv 1) (iv 1)) (cons (tv "cccc") (iv 3))))))
+            (match (c/cbor-map-get m (tv "cccc")) ((res/Some v) (c/cbor-equal? v (iv 3))) (_ nil)))))))
+
 ;; Runs the complete cbor suite and returns ALL_TESTS_PASSED or raises with the failing checks.
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
@@ -1587,7 +1657,8 @@
               (t-tape-redteam)
               (t-tape-skip-bounds)
               (t-checked-scalar-regressions)
-              (t-wire-tape-regressions))))
+              (t-wire-tape-regressions)
+              (t-fast-path-regressions))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "cbor_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"
