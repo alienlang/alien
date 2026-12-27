@@ -1,0 +1,105 @@
+;;; CPU-only graph capture and optimization checks, also runnable as a standalone target.
+
+(module graph_topology_checks
+  (import ml.graph :as gr)
+  (import ml.tensor :as ten)
+  (export check-graphs)
+
+  ;; Names the topology invariant violated by a regression.
+  (def- check ((ok bool) (label str)) -> bool
+    (if ok t (error (cat "graph topology: " label))))
+
+  ;; Gives the fixture two distinct ops whose ordered inputs meet again in the next layer.
+  (def- branch ((op sym) (a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
+    (ten/make-op-tensor op 'f32 '(1) (list a b) nil))
+
+  ;; Builds two shared branches per layer and rebuilds the final right branch for a content-ID hit.
+  (def- dag ((left ten/Tensor) (right ten/Tensor) (n i64) (rev (list ten/Tensor)))
+      -> (pair (list ten/Tensor) (list ten/Tensor))
+    (let* ((a (branch 'add left right))
+           (b (branch 'mul right left))
+           (next (cons b (cons a rev))))
+      (if (fx= n 1)
+        (cons (list a b (branch 'mul right left) a) (reverse next))
+        (dag a b (fx- n 1) next))))
+
+  ;; Checks every node's descriptor, both ID halves and incoming edge order against the fixture.
+  (def- check-nodes ((ns (list gr/MlNode)) (ts (list ten/Tensor)) (i i64) (inputs i64) (spec-offset i64)) -> bool
+    (if (null ts)
+      (check (null ns) "unexpected node")
+      (let* ((nd (car ns))
+             (tensor (car ts))
+             (input-p (fx< i inputs))
+             (left-p (fx= (fxand (fx- i inputs) 1) 0))
+             (op
+               (cond
+                 (input-p 'input)
+                 (left-p 'add)
+                 (t 'mul)))
+             (ins (cond (input-p nil)
+                        (left-p (list (fx- i 2) (fx- i 1)))
+                        (t (list (fx- i 2) (fx- i 3))))))
+        (check (and (gr/mlnode-p nd)
+                    (fx= (gr/mlnode-idx nd) i)
+                    (fx= (gr/mlnode-id-lo nd) (ten/tensor-id-lo tensor))
+                    (fx= (gr/mlnode-id-hi nd) (ten/tensor-id-hi tensor))
+                    (eq (gr/mlnode-kind nd) (if input-p 'input 'op))
+                    (eq (gr/mlnode-op nd) op)
+                    (eq (gr/mlnode-dtype nd) (ten/tensor-dtype tensor))
+                    (equal (gr/mlnode-shape nd) (ten/tensor-shape tensor))
+                    (equal (gr/mlnode-strides nd) (ten/tensor-strides tensor))
+                    (fx= (gr/mlnode-offset nd) (ten/tensor-offset tensor))
+                    (equal (gr/mlnode-input-idxs nd) ins)
+                    (equal (gr/mlnode-attrs nd) (if input-p (fx+ i spec-offset) nil))
+                    (null (gr/mlnode-const-tensor nd))) (cat "node " (str i)))
+        (check-nodes (cdr ns) (cdr ts) (fx+ i 1) inputs spec-offset))))
+
+  ;; Exercises left-to-right capture, CSE, and compaction after dropping an unused input.
+  (def- check-dag ((layers i64)) -> bool
+    (let* ((specs '(("dead" f32 (1)) ("left" f32 (1)) ("right" f32 (1))))
+           (dead (ten/tensor-symbolic "dead" 'f32 '(1)))
+           (left (ten/tensor-symbolic "left" 'f32 '(1)))
+           (right (ten/tensor-symbolic "right" 'f32 '(1)))
+           (payload (dag left right layers nil))
+           (r (gr/ml-capture "diamond" 7 (lambda (ignored) (car payload)) specs nil))
+           (g (if (eq (car r) 'ok) (cdr r) (error (cdr r))))
+           (opt (gr/graph-optimize g))
+           (last (fx+ (fx* layers 2) 2))
+           (nodes (cons left (cons right (cdr payload)))))
+      (check (equal (gr/mlgraph-output-idxs g) (list (fx- last 1) last last (fx- last 1))) "CSE outputs")
+      (check (equal (gr/mlgraph-output-idxs opt) (list (fx- last 2) (fx- last 1) (fx- last 1) (fx- last 2)))
+             "compacted outputs")
+      (check (and (equal (gr/mlgraph-input-specs opt) specs)
+                  (equal (gr/graph-cache-key opt) (gr/graph-cache-key g))
+                  (equal (gr/mlgraph-name opt) "diamond")
+                  (fx= (gr/mlgraph-version opt) 7)
+                  (not (gr/mlgraph-fast-math opt))) "graph metadata")
+      (check-nodes (gr/mlgraph-nodes g) (cons dead nodes) 0 3 0)
+      (check-nodes (gr/mlgraph-nodes opt) nodes 0 2 1)))
+
+  ;; Builds a node with sparse indices and distinctive metadata for the DCE check.
+  (def- fixture-node ((idx i64) (kind sym) (op sym) (ins (list i64))) -> gr/MlNode
+    (gr/make-mlnode idx 91 123 kind op 'f32 '(1) '(2) 4 ins '(fixture) nil))
+
+  ;; Keeps a collective and its dependencies with no outputs, while dropping dead and aliased nodes.
+  (def- check-collective () -> bool
+    (let* ((a (fixture-node -7 'input 'input nil))
+           (dead (fixture-node 10 'input 'input nil))
+           (neg (fixture-node 23 'op 'neg '(-7)))
+           (alias (fixture-node 999 'op 'neg '(23)))
+           (comm (fixture-node 8 'collective 'all-reduce '(999 999)))
+           (g (gr/make-mlgraph "collective" 1 nil (list a dead neg alias comm) nil nil "key"))
+           (opt (gr/graph-optimize g)))
+      (check (equal (gr/mlgraph-nodes opt)
+                    (list (fixture-node 0 'input 'input nil)
+                          (fixture-node 1 'collective 'all-reduce '(0 0)))) "collective roots")
+      (check (null (gr/mlgraph-output-idxs opt)) "no outputs")))
+
+  ;; Runs deterministic checks on empty, sparse and shared DAGs at two scales.
+  (def check-graphs () -> str
+    (let ((g (gr/make-mlgraph "empty" 0 nil nil nil nil "")))
+      (check (equal (gr/graph-optimize g) g) "empty graph"))
+    (check-collective)
+    (check-dag 256)
+    (check-dag 4096)
+    "GRAPH_TOPOLOGY_OK"))

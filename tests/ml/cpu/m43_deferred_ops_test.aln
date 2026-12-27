@@ -8,6 +8,7 @@
 (import ml.ops :as ops)
 (import ml.autograd :as ag)
 (import ml.graph :as gr)
+(import graph_topology_checks :as topology)
 
 ;; Applies an effectful callback so effectful closures escape and whole-program !dyn isolation applies.
 (def- apply-io (f x) (!io !dyn)
@@ -1809,5 +1810,6 @@
   (test-exact-flat-and-declarations)
   (test-twin-storage-and-contiguous)
   (test-wide-deep-shallow-twins)
+  (check "graph topology" (equal (topology/check-graphs) "GRAPH_TOPOLOGY_OK"))
   (apply-io (lambda (msg) (print msg)) "M43_DEFERRED_OPS_PASSED")
   0)
