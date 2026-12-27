@@ -6,6 +6,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The Linux audio real-time tests now keep 44 C lines instead of 124. The interposer driver makes 18 of its 32
+  negative calls directly from Alien, and C keeps the 14 whose symbol the fortified headers or the compiler choose.
+  The forwarding check now runs all 32 calls outside a callback and compares each result. Reads take 4 bytes of
+  `/dev/zero` into a poisoned buffer and check both the count and the bytes, so a stub that never reads fails.
+  Struct offsets live in one Alien table, which the suite renders as about 120 lines of C and checks against the
+  real headers under GCC and Clang. That unit also holds the callback that allocates on purpose. Without a checker
+  the run with that callback has to finish 4 periods with no errors, and four planted faults have to break it.
+
 - AlienDB Mobile now uses verified Typed Alien-S to admit bounded reads, publish their sizes, and route
   manifest and edition records to their codecs. The POSIX adapter still issues the reads and owns the
   descriptors. Differential tests compare 10,304 cases with the prior C decisions and catch 21 planted

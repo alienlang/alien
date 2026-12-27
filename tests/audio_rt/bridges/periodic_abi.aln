@@ -1,0 +1,130 @@
+;;; tests/audio_rt/bridges/periodic_abi.aln -- the C ABI that tests/audio_rt/linux_rt_driver.aln relies on, as data.
+;;; The driver looks up every struct offset here, and tests/audio_rt/linux_rt_test.aln renders the same
+;;; rows as a C unit that checks them against the real headers, so the offsets the driver uses are
+;;; the ones C checked. That unit also holds the two things Alien can't supply. The emitted kernels have
+;;; hidden visibility, so `dlsym` can't find them, and only C can take their addresses. The bad callback
+;;; has to reach `malloc` on the harness's own thread, which no Alien callback can (see the driver).
+;;; Both go in real `adsp_kernel_ops_t` values, which makes C check every signature too.
+
+(module bridges.periodic_abi
+  (export c-unit field-count kernel-slots offset-of size-of struct-count)
+
+
+  (type abi-field (pair str (pair i64 i64)))
+  (type abi-struct (pair str (pair i64 (list abi-field))))
+
+  ;; One field row: its name, byte offset, and byte size.
+  (def- fld ((name str) (off i64) (size i64)) -> abi-field
+    (cons name (cons off size)))
+
+  ;; Every struct the driver packs or reads: its C type, total size, and the fields it touches.
+  (def- structs () -> (list abi-struct)
+    (list
+      (cons "adsp_periodic_cfg_t"
+            (cons 40 (list (fld "sample_rate" 0 4) (fld "frames" 4 4) (fld "periods" 8 4) (fld "period_ns_override" 12 4)
+                           (fld "fifo_priority" 16 4) (fld "producer_events" 24 8) (fld "producer_event_count" 32 4))))
+      (cons "adsp_periodic_result_t"
+            (cons 128 (list (fld "used_sched_fifo" 4 4) (fld "interposer_active" 12 4) (fld "periods_completed" 16 4)
+                            (fld "callback_errors" 20 4) (fld "producer_pushed" 28 4) (fld "producer_errors" 36 4)
+                            (fld "final_position" 40 4) (fld "p50_exec_ns" 56 8) (fld "p99_exec_ns" 64 8)
+                            (fld "max_exec_ns" 72 8) (fld "total_cpu_ns" 88 8) (fld "rt_minflt" 96 8) (fld "rt_majflt" 104 8)
+                            (fld "max_abs_output" 112 4) (fld "output_fnv1a" 120 8))))
+      (cons "adsp_kernel_ops_t"
+            (cons 120 (list (fld "name" 0 8) (fld "abi_version" 8 8) (fld "layout_hash" 16 8) (fld "slab_bytes" 24 8)
+                            (fld "slab_align" 32 8) (fld "channels_in" 40 8) (fld "channels_out" 48 8) (fld "max_frames" 56 8)
+                            (fld "init" 64 8) (fld "prefault" 72 8) (fld "ring_push_n" 80 8) (fld "process" 88 8)
+                            (fld "position" 96 8) (fld "replay_setup" 104 8) (fld "user_ctx" 112 8))))
+      (cons "struct adsp_event"
+            (cons 24 (list (fld "kind" 0 2) (fld "flags" 2 2) (fld "target" 4 4) (fld "when" 8 4) (fld "group" 12 4) (fld "value" 16 8))))))
+
+  ;; The kernels under test, in the driver's `kind` order. One more kind follows them, the first
+  ;; kernel with the bad callback as its `process`.
+  (def- kernels () -> (list str)
+    (list "adsp_w1_gain_mix" "adsp_w1_biquad8" "adsp_w2_svf16" "adsp_w1_delay"))
+
+  ;; The vtable slots that a kernel fills with a `<kernel>_<slot>` function. Alien fills the rest. The C
+  ;; unit checks how many there are against the real struct, since a slot left out here would stay null
+  ;; unnoticed unless the harness happens to call it.
+  (def kernel-slots () -> (list str)
+    (list "abi_version" "layout_hash" "slab_bytes" "slab_align" "channels_in" "channels_out" "max_frames" "init"
+          "prefault" "ring_push_n" "process" "position"))
+
+  ;; Find the struct row for C type `ty`, failing on a type the C unit doesn't check.
+  (def- struct-of ((ty str) (xs (list abi-struct))) -> abi-struct
+    (cond ((null xs) (error (cat "periodic_abi: unchecked C type " ty)))
+          ((equal (car (car xs)) ty) (car xs))
+          (t (struct-of ty (cdr xs)))))
+
+  ;; Find the offset of `name` among `xs`, failing on a field the C unit doesn't check.
+  (def- field-off ((name str) (xs (list abi-field))) -> i64
+    (cond ((null xs) (error (cat "periodic_abi: unchecked C field " name)))
+          ((equal (car (car xs)) name) (car (cdr (car xs))))
+          (t (field-off name (cdr xs)))))
+
+  ;; Total byte size of C type `ty`.
+  (def size-of ((ty str)) -> i64
+    (car (cdr (struct-of ty (structs)))))
+
+  ;; Byte offset of field `name` in C type `ty`.
+  (def offset-of ((ty str) (name str)) -> i64
+    (field-off name (cdr (cdr (struct-of ty (structs))))))
+
+  ;; Add up the field counts of `xs`.
+  (def- count-fields ((xs (list abi-struct)) (n i64)) -> i64
+    (if (null xs) n (count-fields (cdr xs) (fx+ n (len (cdr (cdr (car xs))))))))
+
+  ;; Number of fields in all structs, which is how many assertions a wrong offset or field size trips.
+  (def field-count () -> i64 (count-fields (structs) 0))
+
+  ;; Number of structs.
+  (def struct-count () -> i64 (len (structs)))
+
+  ;; Render every item of `xs` with `f` and join the pieces.
+  (def- (render-all a) ((f (fn (a) str)) (xs (list a))) -> str
+    (if (null xs) "" (cat (f (car xs)) (render-all f (cdr xs)))))
+
+  ;; Render one C static assertion whose message starts with `[layout]`.
+  (def- c-assert ((cond-src str) (label str)) -> str
+    (cat "_Static_assert(" cond-src ", \"[layout] " label "\");\n"))
+
+  ;; Render a struct's size assertion, then two assertions for each of its fields.
+  (def- c-struct ((s abi-struct) (d-off i64) (d-size i64)) -> str
+    (let ((ty (car s)))
+      (cat (c-assert (cat "sizeof(" ty ") == " (str (fx+ (car (cdr s)) d-size))) (cat "sizeof " ty))
+           (render-all
+             (lambda ((f abi-field)) -> str
+                    (let ((nm (car f)))
+                      (cat (c-assert (cat "offsetof(" ty ", " nm ") == " (str (fx+ (car (cdr f)) d-off))) (cat "offsetof " ty "." nm))
+                           (c-assert (cat "sizeof(((" ty " *)0)->" nm ") == " (str (fx+ (cdr (cdr f)) d-size)))
+                                     (cat "sizeof " ty "." nm)))))
+                  (cdr (cdr s))))))
+
+  ;; Render one kernel's typed vtable value, with `process` as its process function.
+  (def- c-kernel ((k str) (process str) (slots (list str))) -> str
+    (cat "  {" (render-all (lambda ((s str)) -> str (cat " ." s " = " (if (equal s "process") process (cat k "_" s)) ",")) slots) " },\n"))
+
+  ;; The bad callback: a well-behaved `process` function apart from allocating on the audio thread. The
+  ;; volatile pointer keeps the compiler from dropping the `malloc`.
+  (def- c-bad-process () -> str
+    (cat "static int32_t adsp_lrt_bad_process(void *slab, const float *const *in, float *const *out, uint32_t frames) {\n"
+         "  (void)slab; (void)in; (void)out; (void)frames;\n"
+         "  unsigned char *volatile p = malloc(64);\n  if (!p) return ADSP_ERR_ARG;\n"
+         "  *(volatile unsigned char *)p = 1;\n  free(p);\n  return ADSP_OK;\n}\n"))
+
+  ;; Render the C unit. The real build passes 0, 0 and `kernel-slots`. The test passes other values to
+  ;; prove that every offset and size assertion, and the slot count, can fail.
+  (def c-unit ((d-off i64) (d-size i64) (slots (list str))) -> str
+    (cat "/* Generated by tests/audio_rt/bridges/periodic_abi.aln. */\n#include <stddef.h>\n#include <stdlib.h>\n"
+         "#include \"linux/adsp_linux_periodic.h\"\n"
+         (render-all (lambda ((k str)) -> str (cat "#include \"" k ".h\"\n")) (kernels))
+         (render-all (lambda ((s abi-struct)) -> str (c-struct s d-off d-size)) (structs))
+         (c-assert "ADSP_OK == 0 && ADSP_ERR_ARG == -2" "status codes")
+         (c-assert (cat "(offsetof(adsp_kernel_ops_t, replay_setup) - offsetof(adsp_kernel_ops_t, abi_version)) / sizeof(void (*)(void)) == "
+                        (str (len slots)))
+                   "kernel slot count")
+         (c-bad-process)
+         "const adsp_kernel_ops_t *adsp_lrt_kernel(int32_t kind);\n"
+         "const adsp_kernel_ops_t *adsp_lrt_kernel(int32_t kind) {\n  static const adsp_kernel_ops_t t[] = {\n"
+         (render-all (lambda ((k str)) -> str (c-kernel k (cat k "_process") slots)) (kernels))
+         (c-kernel (car (kernels)) "adsp_lrt_bad_process" slots)
+         "  };\n  return (kind >= 0 && kind < (int32_t)(sizeof(t) / sizeof(t[0]))) ? &t[kind] : NULL;\n}\n")))

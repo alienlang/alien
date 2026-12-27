@@ -8,6 +8,7 @@
 (import sh :as sh)
 (import str :as s)
 (import audio_rt.manifest :as man)
+(import bridges.periodic_abi :as abi)
 
 ;; Fail immediately with a diagnostic message.
 (def- fail ((msg str)) -> i64
@@ -167,6 +168,11 @@
                    (cat "interpose_neg " mode " missing expected violation (" want-substr "):\n" comb))
       0)))
 
+;; Like `check-interpose-neg` for a mode whose call no compiler rewrites, so the violation has to
+;; name exactly `sym` and not another symbol that contains it.
+(def- check-interpose-exact ((neg-bin str) (so-path str) (mode str) (sym str)) -> i64 (!io !fs-ro !exec)
+  (check-interpose-neg neg-bin so-path mode (cat "[ADSP_RT_VIOLATION] " sym " called inside audio callback")))
+
 ;; Determine canonical Alien host target for --out-obj (Linux x86-64 / AArch64).
 ;; Determine Linux Alien host target for --out-obj, or "" when unsupported.
 (def- host-alien-target () -> str !exec
@@ -183,6 +189,7 @@
   (let* ((tgt (host-alien-target))
          (_ (assert-true (not (equal tgt "")) "linux_rt_test requires Linux x86_64 or aarch64 host"))
          (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
+                               "--lib-dir" (sh/path-join root "tests/audio_rt")
                                "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
                                "--target" tgt "--file" src "--out-obj" obj)
                          "")))
@@ -590,9 +597,114 @@
                     (s/join-nonempty (append ran (list "generated header 13/13" "unit oracle (Alien-S + active standalone translation unit + inactive-copy negative control)")) ", ") ")"))
         0))))
 
+;; Type-check an ABI unit `src` that has something wrong in it, and return the diagnostics.
+;; `extra` turns source excerpts off, since those would repeat the message text.
+;; The compile has to fail, and one line per failed assertion makes the failures countable.
+(def- bad-abi-errors ((root str) (cc str) (extra (list str)) (tdir str) (src str)) -> str (!io !fs !fs-ro !exec)
+  (let ((path (sh/path-join tdir "linux_rt_abi_bad.c")))
+    (write-file path src)
+    (let ((rc (sh/exec-cmd (append (list cc "-fsyntax-only" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                                         (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" (sh/path-join tdir "emitted")))
+                                   (append extra (list path)))
+                           "")))
+      (assert-true (not (fx= (at rc 0) 0)) (cat "ABI unit with a wrong layout compiled under " cc))
+      (at rc 2))))
+
+;; Drop `name` from `xs`.
+(def- without ((name str) (xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((equal (car xs) name) (without name (cdr xs))) (t (cons (car xs) (without name (cdr xs))))))
+
+;; Slot-count negative control. The harness never calls `abi_version` or `layout_hash`, so only the count
+;; notices when one of them is missing. Each has to fail that assertion and nothing else.
+(def- check-slot-controls ((root str) (cc str) (name str) (extra (list str)) (tdir str) (drops (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (if (null drops)
+    0
+    (let ((errs (bad-abi-errors root cc extra tdir (abi/c-unit 0 0 (without (car drops) (abi/kernel-slots))))))
+      (assert-true (and (fx= (ip-count-text errs "[layout] kernel slot count" 0 0) 1) (fx= (ip-count-text errs "[layout] " 0 0) 1))
+                   (cat "ABI unit without " (car drops) " must fail only the slot count under " name ":\n" errs))
+      (check-slot-controls root cc name extra tdir (cdr drops)))))
+
+;; Layout negative control. Shifting every expected offset by one has to trip every offset assertion
+;; and no size assertion, and shifting every expected size the reverse, so no assertion is vacuous.
+(def- check-abi-controls ((root str) (cc str) (name str) (extra (list str)) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((offs (bad-abi-errors root cc extra tdir (abi/c-unit 1 0 (abi/kernel-slots))))
+         (sizes (bad-abi-errors root cc extra tdir (abi/c-unit 0 1 (abi/kernel-slots))))
+         (nf (abi/field-count)))
+    (assert-true (and (fx> nf 0) (fx= (ip-count-text offs "[layout] offsetof " 0 0) nf) (fx= (ip-count-text offs "[layout] sizeof " 0 0) 0))
+                 (cat "shifted offsets must fail exactly " (str nf) " offset assertions under " name ":\n" offs))
+    (assert-true (and (fx= (ip-count-text sizes "[layout] sizeof " 0 0) (fx+ nf (abi/struct-count)))
+                      (fx= (ip-count-text sizes "[layout] offsetof " 0 0) 0))
+                 (cat "shifted sizes must fail exactly " (str (fx+ nf (abi/struct-count))) " size assertions under " name ":\n" sizes))
+    (assert-true (fx= (len (abi/kernel-slots)) 12) (cat "expected exactly 12 kernel slots, got " (str (len (abi/kernel-slots)))))
+    (check-slot-controls root cc name extra tdir (list "abi_version" "layout_hash" "process"))
+    (print (cat "[OK] linux_rt_test: ABI unit under " name " rejected " (str nf) " shifted offsets and "
+                (str (fx+ nf (abi/struct-count))) " shifted sizes, and 3 missing kernel slots"))
+    0))
+
+;; Link the periodic driver with the emitted kernels, the real harness, and `extra` sources or flags.
+(def- link-rt-driver ((root str) (clang str) (tdir str) (objs (list str)) (extra (list str)) (out str)) -> i64 (!io !fs-ro !exec)
+  (let* ((emit-dir (sh/path-join tdir "emitted"))
+         (r (sh/exec-cmd (append (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off"
+                                       (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir) (cat "-I" emit-dir))
+                                 (append objs
+                                   (append extra
+                                     (list (sh/path-join root "ext/audio_rt/linux/adsp_linux_periodic.c")
+                                           (sh/path-join emit-dir "adsp_w1_gain_mix.c") (sh/path-join emit-dir "adsp_w1_biquad8.c")
+                                           (sh/path-join emit-dir "adsp_w2_svf16.c") (sh/path-join emit-dir "adsp_w1_delay.c")
+                                           "-lm" "-ldl" "-pthread" "-o" out))))
+                         "")))
+    (assert-true (fx= (at r 0) 0) (cat "compile linux_rt_driver failed:\n" (at r 1) (at r 2)))
+    0))
+
+;; C source that wraps `adsp_linux_periodic_run` and spoils one outcome of the clean `--bad-callback` run.
+;; `c` makes the callback itself fail in every timed period of the real harness. `r`, `e`, and `p` change
+;; only the return code, the error count, or the period count, so each of the three checks stands alone.
+(def- rt-fault-src () -> str
+  (cat "#include <stdlib.h>\n#include \"linux/adsp_linux_periodic.h\"\n"
+       "int32_t __real_adsp_linux_periodic_run(const adsp_kernel_ops_t *, const adsp_periodic_cfg_t *, adsp_periodic_result_t *);\n"
+       "int32_t __wrap_adsp_linux_periodic_run(const adsp_kernel_ops_t *, const adsp_periodic_cfg_t *, adsp_periodic_result_t *);\n"
+       "static uint32_t calls;\n"
+       "static int32_t fail_timed(void *s, const float *const *in, float *const *out, uint32_t n) {\n"
+       "  (void)s; (void)in; (void)out; (void)n; return calls++ ? ADSP_ERR_ARG : ADSP_OK;\n}\n"
+       "int32_t __wrap_adsp_linux_periodic_run(const adsp_kernel_ops_t *ops, const adsp_periodic_cfg_t *cfg, adsp_periodic_result_t *res) {\n"
+       "  const char *env = getenv(\"ADSP_LRT_FAULT\");\n  char f = env ? env[0] : 0;\n"
+       "  if (!ops) return -1;\n  adsp_kernel_ops_t o = *ops;\n  if (f == 'c') o.process = fail_timed;\n"
+       "  int32_t rc = __real_adsp_linux_periodic_run(&o, cfg, res);\n"
+       "  if (f == 'r') rc = -8;\n  if (f == 'e') res->callback_errors = 1u;\n  if (f == 'p') res->periods_completed = 3u;\n"
+       "  return rc;\n}\n"))
+
+;; Run `--bad-callback` on the wrapped driver with fault `f` and require exactly the outcome `want` on
+;; stderr along with exit code 1.
+(def- check-rt-fault ((bin str) (f str) (want str)) -> i64 (!io !fs-ro !exec)
+  (let ((r (sh/exec-env (list (cons "ADSP_LRT_FAULT" f)) (list bin "--bad-callback") "")))
+    (assert-true (and (fx= (at r 0) 1) (s/contains (at r 2) (cat "[FAIL] linux_rt_driver: bad callback " want "\n")))
+                 (cat "--bad-callback with fault " f " must fail with " want ", got rc=" (str (at r 0)) ":\n" (at r 1) (at r 2)))
+    0))
+
+;; Prove that the clean `--bad-callback` run means something: it has to finish all 4 periods with return
+;; code 0 and no callback error, and any one of those going wrong has to fail it.
+(def- check-bad-callback-clean ((root str) (clang str) (tdir str) (objs (list str)) (drv-bin str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (sh/path-join tdir "rt_fault.c"))
+         (bin (sh/path-join tdir "linux_rt_driver_fault"))
+         (want "[OK] bad callback rc=0 periods=4/4 errors=0"))
+    (write-file src (rt-fault-src))
+    (link-rt-driver root clang tdir objs (list src "-Wl,--wrap=adsp_linux_periodic_run") bin)
+    (let ((r (sh/exec-cmd (list drv-bin "--bad-callback") ""))
+          (rw (sh/exec-cmd (list bin "--bad-callback") "")))
+      (assert-true (and (fx= (at r 0) 0) (equal (s/rstrip-nl (at r 1)) want))
+                   (cat "--bad-callback did not finish cleanly without the interposer:\n" (at r 1) (at r 2)))
+      (assert-true (and (fx= (at rw 0) 0) (equal (s/rstrip-nl (at rw 1)) want))
+                   (cat "wrapped --bad-callback without a fault did not finish cleanly:\n" (at rw 1) (at rw 2))))
+    (check-rt-fault bin "c" "rc=-17 periods=4/4 errors=4")
+    (check-rt-fault bin "r" "rc=-8 periods=4/4 errors=0")
+    (check-rt-fault bin "e" "rc=0 periods=4/4 errors=1")
+    (check-rt-fault bin "p" "rc=0 periods=3/4 errors=0")
+    (print "[OK] linux_rt_test: --bad-callback finishes 4 periods without the interposer, and failed on all 4 planted faults")
+    0))
+
 ;; Run full RealtimeSanitizer positive + negative verification when clang -fsanitize=realtime is available,
 ;; otherwise emit an explicit [SKIP] per section 6.7.
-(def- check-rtsan ((root str) (clang str) (tdir str) (emit-dir str) (drv-obj str) (shim-obj str) (periodic-obj str)) -> i64 (!io !fs !fs-ro !exec)
+(def- check-rtsan ((root str) (clang str) (tdir str) (emit-dir str) (drv-obj str) (abi-c str) (shim-obj str) (periodic-obj str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((probe-c (sh/path-join tdir "rtsan_probe.c"))
          (probe-bin (sh/path-join tdir "rtsan_probe"))
          (_ (write-file probe-c "int main(void) { return 0; }\n"))
@@ -606,8 +718,7 @@
                                     "-ffp-contract=off" "-fsanitize=realtime" "-DADSP_USE_RTSAN=1"
                                     (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir)
                                     (cat "-I" emit-dir)
-                                    drv-obj shim-obj periodic-obj
-                                    (sh/path-join root "tests/audio_rt/linux_rt_driver.c")
+                                    drv-obj shim-obj periodic-obj abi-c
                                     (sh/path-join root "ext/audio_rt/linux/adsp_linux_periodic.c")
                                     (sh/path-join emit-dir "adsp_w1_gain_mix.c")
                                     (sh/path-join emit-dir "adsp_w1_biquad8.c")
@@ -635,13 +746,13 @@
     (progn
       (assert-true (fx= (at r-ok 0) 0) (cat "interpose_neg ok failed:\n" (at r-ok 1) (at r-ok 2)))
       (assert-true (fx= (at r-fwd 0) 0) (cat "interpose_neg ok_forward failed:\n" (at r-fwd 1) (at r-fwd 2)))
-      (check-interpose-neg neg-bin so-path "malloc" "malloc")
-      (check-interpose-neg neg-bin so-path "calloc" "calloc")
-      (check-interpose-neg neg-bin so-path "realloc" "realloc")
-      (check-interpose-neg neg-bin so-path "mutex" "pthread_mutex_lock")
-      (check-interpose-neg neg-bin so-path "mutex_timed" "pthread_mutex_timedlock")
-      (check-interpose-neg neg-bin so-path "sleep" "nanosleep")
-      (check-interpose-neg neg-bin so-path "yield" "sched_yield")
+      (check-interpose-exact neg-bin so-path "malloc" "malloc")
+      (check-interpose-exact neg-bin so-path "calloc" "calloc")
+      (check-interpose-exact neg-bin so-path "realloc" "realloc")
+      (check-interpose-exact neg-bin so-path "mutex" "pthread_mutex_lock")
+      (check-interpose-exact neg-bin so-path "mutex_timed" "pthread_mutex_timedlock")
+      (check-interpose-exact neg-bin so-path "sleep" "nanosleep")
+      (check-interpose-exact neg-bin so-path "yield" "sched_yield")
       (check-interpose-neg neg-bin so-path "openat" "openat")
       (check-interpose-neg neg-bin so-path "openat_dyn" (if strict-gcc "__openat_2" "openat"))
       (check-interpose-neg neg-bin so-path "openat64" "openat64")
@@ -649,25 +760,66 @@
       (check-interpose-neg neg-bin so-path "read" (if strict-gcc "__read_chk" "read"))
       (check-interpose-neg neg-bin so-path "pread" (if strict-gcc "__pread_chk" "pread"))
       (check-interpose-neg neg-bin so-path "pread64" "pread64")
-      (check-interpose-neg neg-bin so-path "pwrite64" "pwrite64")
+      (check-interpose-exact neg-bin so-path "pwrite64" "pwrite64")
       (check-interpose-neg neg-bin so-path "fread_warm" "__fread_chk")
       (check-interpose-neg neg-bin so-path "fread_unlocked_warm" (if strict-gcc "__fread_unlocked_chk" "fread_unlocked"))
       (check-interpose-neg neg-bin so-path "poll_sized" (if strict-gcc "__poll_chk" "poll"))
       (check-interpose-neg neg-bin so-path "ppoll_sized" (if strict-gcc "__ppoll_chk" "ppoll"))
-      (check-interpose-neg neg-bin so-path "chk_openat_2" "__openat_2")
-      (check-interpose-neg neg-bin so-path "chk_openat64_2" "__openat64_2")
-      (check-interpose-neg neg-bin so-path "chk_pread" "__pread_chk")
-      (check-interpose-neg neg-bin so-path "chk_pread64" "__pread64_chk")
-      (check-interpose-neg neg-bin so-path "chk_fread" "__fread_chk")
-      (check-interpose-neg neg-bin so-path "chk_fread_unlocked" "__fread_unlocked_chk")
-      (check-interpose-neg neg-bin so-path "chk_poll" "__poll_chk")
-      (check-interpose-neg neg-bin so-path "chk_ppoll" "__ppoll_chk")
-      (check-interpose-neg neg-bin so-path "write" "write")
-      (check-interpose-neg neg-bin so-path "puts" "puts")
+      (check-interpose-exact neg-bin so-path "chk_openat_2" "__openat_2")
+      (check-interpose-exact neg-bin so-path "chk_openat64_2" "__openat64_2")
+      (check-interpose-exact neg-bin so-path "chk_pread" "__pread_chk")
+      (check-interpose-exact neg-bin so-path "chk_pread64" "__pread64_chk")
+      (check-interpose-exact neg-bin so-path "chk_fread" "__fread_chk")
+      (check-interpose-exact neg-bin so-path "chk_fread_unlocked" "__fread_unlocked_chk")
+      (check-interpose-exact neg-bin so-path "chk_poll" "__poll_chk")
+      (check-interpose-exact neg-bin so-path "chk_ppoll" "__ppoll_chk")
+      (check-interpose-exact neg-bin so-path "write" "write")
+      (check-interpose-exact neg-bin so-path "puts" "puts")
       (check-interpose-neg neg-bin so-path "printf" "printf")
       (check-interpose-neg neg-bin so-path "fprintf" "fprintf")
       (check-interpose-neg neg-bin so-path "putchar" "putc")
       0)))
+
+;; Put a stub for one read symbol in front of the interposer and require the forwarding mode to reject it.
+;; Each stub runs three ways: returning 0 or the right count of 4 without touching the buffer, and
+;; zeroing the 4 bytes but returning 0. `rows` pairs each symbol with the first probe that calls it.
+(def- check-read-stubs ((cc str) (tdir str) (neg-bin str) (so-path str) (rows (list (pair str str)))) -> i64 (!io !fs-ro !exec)
+  (if (null rows)
+    0
+    (let* ((sym (car (car rows)))
+           (stub-so (sh/path-join tdir (cat "stub" sym ".so")))
+           (rc (sh/exec-cmd (list cc "-O2" "-Wall" "-Wextra" "-Werror" "-fno-builtin" "-shared" "-fPIC" (cat "-DSTUB=" sym)
+                                  (if (s/contains sym "fread") "-DBUF=a" "-DBUF=b") (sh/path-join tdir "read_stub.c") "-o" stub-so) ""))
+           (_ (assert-true (fx= (at rc 0) 0) (cat "compile read stub " sym " failed:\n" (at rc 2))))
+           (preload (cons "LD_PRELOAD" (cat stub-so ":" so-path)))
+           (r0 (sh/exec-env (list preload (cons "ADSP_STUB" "0")) (list neg-bin "ok_forward") ""))
+           (r4 (sh/exec-env (list preload (cons "ADSP_STUB" "4")) (list neg-bin "ok_forward") ""))
+           (rz (sh/exec-env (list preload (cons "ADSP_STUB" "z")) (list neg-bin "ok_forward") ""))
+           (want (cat "interposer forwarded " (cdr (car rows)) " wrongly: ")))
+      (assert-true (and (fx= (at r0 0) 7) (s/contains (at r0 2) (cat want "0\n")))
+                   (cat "ok_forward accepted " sym " returning 0 without reading:\n" (at r0 1) (at r0 2)))
+      (assert-true (and (fx= (at r4 0) 7) (s/contains (at r4 2) (cat want "4\n")))
+                   (cat "ok_forward accepted " sym " returning 4 without reading:\n" (at r4 1) (at r4 2)))
+      (assert-true (and (fx= (at rz 0) 7) (s/contains (at rz 2) (cat want "0\n")))
+                   (cat "ok_forward accepted " sym " filling the buffer but returning 0:\n" (at rz 1) (at rz 2)))
+      (check-read-stubs cc tdir neg-bin so-path (cdr rows)))))
+
+;; Run the read stubs that apply to one compiler's binary. GCC turns the sized calls into their checked
+;; forms and Clang keeps most plain, so the probe that reaches a symbol first differs.
+(def- run-read-stubs ((cc str) (name str) (tdir str) (neg-bin str) (so-path str) (strict-gcc bool)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((rows (if strict-gcc
+                (list (cons "__read_chk" "read") (cons "__pread_chk" "pread") (cons "__pread64_chk" "pread64")
+                      (cons "__fread_chk" "fread_warm") (cons "__fread_unlocked_chk" "fread_unlocked_warm"))
+                (list (cons "read" "read") (cons "pread" "pread") (cons "pread64" "pread64") (cons "__pread_chk" "chk_pread")
+                      (cons "__pread64_chk" "chk_pread64") (cons "__fread_chk" "fread_warm") (cons "fread_unlocked" "fread_unlocked_warm")
+                      (cons "__fread_unlocked_chk" "chk_fread_unlocked")))))
+    (write-file (sh/path-join tdir "read_stub.c")
+                (cat "#include <stdlib.h>\n#include <string.h>\nlong STUB(char *a, char *b);\n"
+                     "long STUB(char *a, char *b) {\n  const char *s = getenv(\"ADSP_STUB\");\n  (void)a; (void)b;\n"
+                     "  if (s && s[0] == 'z') { memset(BUF, 0, 4); return 0; }\n  return s ? s[0] - '0' : 0;\n}\n"))
+    (check-read-stubs cc tdir neg-bin so-path rows)
+    (print (cat "[OK] linux_rt_test: ok_forward under " name " rejected " (str (len rows)) " stubbed read symbols, each with a wrong count or an unread buffer"))
+    0))
 
 ;; Build and run exact oracle verifying O(1) incremental period scheduler parity (4,408 cases) and
 ;; worst-case O(n) BFPRT `adsp_s_sh_periodic_stats` parity vs `qsort` (duplicates, unsigned extremes, ranks).
@@ -1067,6 +1219,7 @@
          (neg-bin (sh/path-join tdir "interpose_neg"))
          (neg-gcc-bin (sh/path-join tdir "interpose_neg_gcc"))
          (drv-bin (sh/path-join tdir "linux_rt_driver"))
+         (abi-c (sh/path-join tdir "linux_rt_abi.c"))
          (gcc (sh/which "gcc")))
     (progn
       ;; 1. Test emit_kernel.aln on all 4 fused Wave 1 kernels + unfused variant + negative CLI & symlink cases.
@@ -1101,6 +1254,7 @@
                                 "")))
         (assert-true (fx= (at r-neg 0) 0) (cat "compile interpose_neg (clang) failed:\n" (at r-neg 1) (at r-neg 2))))
       (run-interpose-modes neg-bin so-path nil)
+      (run-read-stubs clang "clang" tdir neg-bin so-path nil)
       (if (null gcc)
         (print "[SKIP] linux_rt_test: gcc not found; fortified GCC interposer pass skipped")
         (let ((r-gneg (sh/exec-cmd (list gcc "-O2" "-D_FORTIFY_SOURCE=2" "-Wall" "-Wextra" "-Werror"
@@ -1111,6 +1265,7 @@
           (progn
             (assert-true (fx= (at r-gneg 0) 0) (cat "compile interpose_neg (gcc) failed:\n" (at r-gneg 1) (at r-gneg 2)))
             (run-interpose-modes neg-gcc-bin so-path t)
+            (run-read-stubs gcc "gcc" tdir neg-gcc-bin so-path t)
             (print "[OK] linux_rt_test: fortified GCC (-O2 -D_FORTIFY_SOURCE=2) interposer pass caught all 32 RT violations"))))
       (print "[OK] linux_rt_test: LD_PRELOAD interposer passed positive + forwarding checks and caught all 32 fortified RT violations")
 
@@ -1124,22 +1279,16 @@
         (run-periodic-probe root clang tdir shim-obj periodic-obj)
         (run-fp-env-parity root clang tdir)
 
-        ;; 5. Build and run Pure-Alien linux_rt_driver.aln (it builds the vtables from the hidden kernel addresses) on all 4 emitted Wave 1 kernels + bracketing negative test.
-        (let* ((drv-obj (sh/path-join tdir "linux_rt_driver.o"))
-               (_ (compile-aln-driver root (sh/path-join root "tests/audio_rt/linux_rt_driver.aln") drv-obj))
-               (r-drv (sh/exec-cmd (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off"
-                                         (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir)
-                                         (cat "-I" emit-dir)
-                                         drv-obj shim-obj periodic-obj
-                                         (sh/path-join root "tests/audio_rt/linux_rt_driver.c")
-                                         (sh/path-join root "ext/audio_rt/linux/adsp_linux_periodic.c")
-                                         (sh/path-join emit-dir "adsp_w1_gain_mix.c")
-                                         (sh/path-join emit-dir "adsp_w1_biquad8.c")
-                                         (sh/path-join emit-dir "adsp_w2_svf16.c")
-                                         (sh/path-join emit-dir "adsp_w1_delay.c")
-                                         "-lm" "-ldl" "-pthread" "-o" drv-bin)
-                                   "")))
-          (assert-true (fx= (at r-drv 0) 0) (cat "compile linux_rt_driver failed:\n" (at r-drv 1) (at r-drv 2))))
+        ;; 5. Build and run Pure-Alien linux_rt_driver.aln with the C unit that checks its struct offsets and holds the hidden kernels and the bad callback, on all 4 emitted Wave 1 kernels + bracketing negative test.
+        (write-file abi-c (abi/c-unit 0 0 (abi/kernel-slots)))
+        (let ((drv-obj (sh/path-join tdir "linux_rt_driver.o")))
+          (compile-aln-driver root (sh/path-join root "tests/audio_rt/linux_rt_driver.aln") drv-obj)
+          (link-rt-driver root clang tdir (list drv-obj shim-obj periodic-obj abi-c) nil drv-bin)
+          (check-bad-callback-clean root clang tdir (list drv-obj shim-obj periodic-obj abi-c) drv-bin))
+        (check-abi-controls root clang "clang" (list "-ferror-limit=0" "-fno-caret-diagnostics") tdir)
+        (if (null gcc)
+          (print "[SKIP] linux_rt_test (ABI unit controls under gcc): gcc not found")
+          (check-abi-controls root gcc "gcc" (list "-fno-diagnostics-show-caret") tdir))
         (let ((r-run (sh/exec-env (list (cons "LD_PRELOAD" so-path))
                                   (list drv-bin "--require-interpose" "--periods" "48") ""))
               (r-bad (sh/exec-env (list (cons "LD_PRELOAD" so-path))
@@ -1149,7 +1298,7 @@
             (assert-true (fx= (at r-run 0) 0)
                          (cat "linux_rt_driver failed under LD_PRELOAD:\n" (at r-run 1) (at r-run 2)))
             (assert-true (and (not (fx= (at r-bad 0) 0))
-                              (s/contains (cat (at r-bad 1) (at r-bad 2)) "[ADSP_RT_VIOLATION] malloc"))
+                              (s/contains (cat (at r-bad 1) (at r-bad 2)) "[ADSP_RT_VIOLATION] malloc called inside audio callback"))
                          (cat "periodic harness failed to catch --bad-callback malloc:\n" (at r-bad 1) (at r-bad 2)))
             (print "[OK] linux_rt_test: periodic harness bracketing negative control caught malloc inside process")))
 
@@ -1184,7 +1333,7 @@
             (print "[OK] linux_rt_test: bench/audio_rt/probe/run_probe.aln per-row and negative checks passed")))
 
         ;; 7. Run RealtimeSanitizer positive + negative verification when runtime is present (section 6.7).
-        (check-rtsan root clang tdir emit-dir (sh/path-join tdir "linux_rt_driver.o") shim-obj periodic-obj))
+        (check-rtsan root clang tdir emit-dir (sh/path-join tdir "linux_rt_driver.o") abi-c shim-obj periodic-obj))
       0)))
 
 ;; Suite entry point: skips cleanly on non-Linux hosts or without clang; returns 0 when all checks pass.
