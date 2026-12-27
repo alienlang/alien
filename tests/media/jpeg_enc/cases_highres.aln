@@ -1,0 +1,297 @@
+;;; JPEG encoder test cases highres.
+
+(module jpeg_enc.cases_highres
+  (import result :as res)
+  (import image :as img)
+  (import jpeg :as jd)
+  (import jpeg_thumb :as jth)
+  (import jpeg_color :as jc)
+  (import jpeg_enc_geom :as eg)
+  (import jpeg_fdct :as fdct)
+  (import jpeg_enc :as je)
+  (import media_simd_helpers :as simd)
+  (import jpeg_enc.common :as h)
+  (import jpeg_enc.cases_fast :as c)
+  (export test-m1h-u8-vec-highres test-opt-sizing-regressions test-portable-parity test-portable-min-size test-portable-errors)
+
+  (def- m1h-tile-blk! ((dst !u8-vec) (blk &u8-vec) (blen i64) (off i64) (end i64)) -> u8-vec
+    (if (fx>= off end)
+      dst
+      (let ((n (let ((r (fx- end off))) (if (fx< r blen) r blen))))
+        (m1h-tile-blk! (u8-vec-copy dst off blk 0 n) blk blen (fx+ off n) end))))
+
+  ;; Asserts valid JPEG SOI/EOI framing and SOF0 header dimensions (w, h, nc).
+  (def- m1h-chk-frame ((bs str) (w i64) (h i64) (nc i64) (tag str)) -> i64
+    (h/chk (and (fx>= (len bs) 100) (fx= (byte bs 0) 255) (fx= (byte bs 1) 216)
+              (fx= (byte bs (fx- (len bs) 2)) 255) (fx= (byte bs (fx- (len bs) 1)) 217))
+         (cat tag " SOI/EOI"))
+    (m1h-chk-sof0 bs 0 w h nc tag))
+
+  ;; Verifies 48 MP (8000x6000 = 144,000,000 B, 187,500 MCUs) RGB8 encode across fast-u8, opt-u8, and y444 u8-opts + 1/8 decode parity.
+  (def- m1h-chk-48mp-encode () -> i64
+    (let* ((w 8000) (h 6000) (rb (fx* w 3))
+           (row (c/m1g-fill-stress (u8-vec-make rb 0) 0 rb w 3))
+           (buf (m1h-tile-blk! (u8-vec-make (fx* rb h) 0) row rb 0 (fx* rb h)))
+           (jf (match (je/jpeg-encode-fast-u8 buf w h 3 75) ((res/Ok s) s) ((res/Err e) (error (cat "m1h 48mp fast: " e)))))
+           (jo (match (je/jpeg-encode-u8 buf w h 3 75) ((res/Ok s) s) ((res/Err e) (error (cat "m1h 48mp opt: " e)))))
+           (j4 (match (je/jpeg-encode-u8-opts buf w h 3 (je/jpeg-enc-opts 80 'y444 nil 0 67108864))
+                 ((res/Ok s) s) ((res/Err e) (error (cat "m1h 48mp y444: " e)))))
+           (lim (img/image-limits 8192 8192 67108864 268435456))
+           (df (match (jth/jpeg-decode-scaled jf 8 lim) ((res/Ok im) im) ((res/Err e) (error (cat "m1h 48mp dec fast: " e)))))
+           (do (match (jth/jpeg-decode-scaled jo 8 lim) ((res/Ok im) im) ((res/Err e) (error (cat "m1h 48mp dec opt: " e))))))
+      (h/chk (fx< (len jo) (len jf)) "m1h 48mp opt smaller than fast")
+      (m1h-chk-frame jf w h 3 "m1h 48mp fast")
+      (m1h-chk-frame jo w h 3 "m1h 48mp opt")
+      (m1h-chk-frame j4 w h 3 "m1h 48mp y444")
+      (h/chk (and (fx= (img/image-width df) 1000) (fx= (img/image-height df) 750) (fx= (img/image-channels df) 3))
+           "m1h 48mp 1/8 dims")
+      (h/chk (equal (img/image-bytes df) (img/image-bytes do)) "m1h 48mp 1/8 opt==fast decode parity")
+      0))
+
+  ;; Verifies periodic opt-tb-budget! err=3 fallback on smooth-top (rows 0..127), high-entropy Q100 band (rows 128..511), smooth-bottom Gray8.
+  (def- m1h-chk-opt-budget-fallback () -> i64
+    (let* ((w 4096) (h 6144)
+           (nblk (h/fill-rand-u8 (u8-vec-make (fx* w 8) 0) 0 (fx* w 8) 1234567))
+           (buf (m1h-tile-blk! (u8-vec-make (fx* w h) 128) nblk (fx* w 8) (fx* w 128) (fx* w 512)))
+           (jf (match (je/jpeg-encode-fast-u8 buf w h 1 100) ((res/Ok s) s) ((res/Err e) (error (cat "m1h err3 fast: " e)))))
+           (jo (match (je/jpeg-encode-u8 buf w h 1 100) ((res/Ok s) s) ((res/Err e) (error (cat "m1h err3 opt: " e)))))
+           (lim (img/image-limits 8192 8192 67108864 268435456))
+           (df (match (jth/jpeg-decode-scaled jf 8 lim) ((res/Ok im) im) ((res/Err e) (error (cat "m1h err3 dec fast: " e)))))
+           (do (match (jth/jpeg-decode-scaled jo 8 lim) ((res/Ok im) im) ((res/Err e) (error (cat "m1h err3 dec opt: " e))))))
+      (h/chk (fx< (len jo) (len jf)) "m1h err3 opt smaller than fast")
+      (m1h-chk-frame jf w h 1 "m1h err3 fast")
+      (m1h-chk-frame jo w h 1 "m1h err3 opt")
+      (h/chk (and (fx= (img/image-width df) 512) (fx= (img/image-height df) 768) (fx= (img/image-channels df) 1))
+           "m1h err3 1/8 dims")
+      (h/chk (equal (img/image-bytes df) (img/image-bytes do)) "m1h err3 1/8 opt==fast decode parity")
+      0))
+
+  ;; Scans JPEG markers to verify SOI, EOI, and SOF0 frame dimensions (w, h, ncomp) without full raster allocation.
+  (def- m1h-chk-sof0 ((bs str) (pos i64) (w i64) (h i64) (nc i64) (tag str)) -> i64
+    (let ((n (len bs)))
+      (cond
+        ((fx>= (fx+ pos 9) n) (error (cat tag ": missing SOF0 marker")))
+        ((not (fx= (byte bs pos) 255)) (error (cat tag ": expected 0xFF marker prefix")))
+        (t (let ((m (byte bs (fx+ pos 1))))
+             (cond
+               ((fx= m 192)
+                (let ((sh (fxor (fxshl (byte bs (fx+ pos 5)) 8) (byte bs (fx+ pos 6))))
+                      (sw (fxor (fxshl (byte bs (fx+ pos 7)) 8) (byte bs (fx+ pos 8))))
+                      (sc (byte bs (fx+ pos 9))))
+                  (h/chk (and (fx= sw w) (fx= sh h) (fx= sc nc))
+                       (cat tag ": SOF0 mismatch got " (str sw) "x" (str sh) " ch=" (str sc)))))
+               ((or (fx= m 216) (fx= m 217) (and (fx>= m 208) (fx<= m 215)))
+                (m1h-chk-sof0 bs (fx+ pos 2) w h nc tag))
+               (t
+                (let ((seg (fxor (fxshl (byte bs (fx+ pos 2)) 8) (byte bs (fx+ pos 3)))))
+                  (m1h-chk-sof0 bs (fx+ pos (fx+ 2 seg)) w h nc tag)))))))))
+
+  ;; Verifies bit-exact parity of jpeg-encode-*-u8 against jpeg-encode* for one image geometry.
+  (def- m1h-chk-u8-parity ((w i64) (h i64) (ch i64) (q i64) (tag str)) -> i64
+    (let* ((im (h/make-rand-img w h ch (fx+ (fx* w 97) (fx+ (fx* h 13) ch))))
+           (buf (img/image-bytes im))
+           (ef (match (je/jpeg-encode-fast im q) ((res/Ok s) s) ((res/Err e) (error e))))
+           (eo (match (je/jpeg-encode im q) ((res/Ok s) s) ((res/Err e) (error e))))
+           (uf (match (je/jpeg-encode-fast-u8 buf w h ch q) ((res/Ok s) s) ((res/Err e) (error e))))
+           (uo (match (je/jpeg-encode-u8 buf w h ch q) ((res/Ok s) s) ((res/Err e) (error e))))
+           (sub (if (fx= ch 1) 'gray 'y444))
+           (opts (je/jpeg-enc-opts q sub t 3 67108864))
+           (eop (match (je/jpeg-encode-opts im opts) ((res/Ok s) s) ((res/Err e) (error e))))
+           (uop (match (je/jpeg-encode-u8-opts buf w h ch opts) ((res/Ok s) s) ((res/Err e) (error e)))))
+      (h/chk (equal uf ef) (cat tag " fast-u8 == fast"))
+      (h/chk (equal uo eo) (cat tag " opt-u8 == opt"))
+      (h/chk (equal uop eop) (cat tag " u8-opts == opts"))
+      0))
+
+  ;; Verifies Wave M1H zero-copy u8-vec JPEG encode entrypoints, negative guards, 48 MP RGB8 encode, and opt-tb-budget! fallback.
+  (def test-m1h-u8-vec-highres () -> i64
+    ;; 1) Bit-exact parity across aligned, partial-bottom, odd, and grayscale images.
+    (m1h-chk-u8-parity 64 48 3 75 "m1h rgb 64x48")
+    (m1h-chk-u8-parity 64 56 3 82 "m1h rgb 64x56 partial-bottom")
+    (m1h-chk-u8-parity 37 29 3 80 "m1h rgb 37x29 odd")
+    (m1h-chk-u8-parity 64 48 1 75 "m1h gray 64x48")
+    (m1h-chk-u8-parity 19 13 1 85 "m1h gray 19x13 odd")
+    ;; 2) Negative contract checks (alpha, bad channels, bad dims, length mismatch, bad options, tight output cap).
+    (let ((b4 (u8-vec-make 4 128))
+          (b3 (u8-vec-make 3 128))
+          (d (je/jpeg-enc-default-opts)))
+      (h/chk-err (je/jpeg-encode-u8 b4 1 1 4 75)
+               "jpeg: alpha channel unsupported in JPEG; convert to RGB8 first" "m1h u8 ch=4")
+      (h/chk-err (je/jpeg-encode-u8 b4 2 1 2 75)
+               "jpeg: unsupported colorspace or channel count" "m1h u8 ch=2")
+      (h/chk-err (je/jpeg-encode-u8 b3 0 1 3 75)
+               "jpeg: image dimensions out of range" "m1h u8 w=0")
+      (h/chk-err (je/jpeg-encode-u8 b3 65536 1 3 75)
+               "jpeg: image dimensions out of range" "m1h u8 w=65536")
+      (h/chk-err (je/jpeg-encode-fast-u8 b3 2 2 3 75)
+               "jpeg: image buffer length does not match dimensions" "m1h u8 short len")
+      (h/chk-err (je/jpeg-encode-u8 b3 1 1 3 0)
+               "jpeg: quality out of range (1..100)" "m1h u8 q=0")
+      (h/chk-err (je/jpeg-encode-u8-opts b3 1 1 3 (je/jpegencopts-with-subsampling d 'gray))
+               "jpeg: subsampling incompatible with image channels" "m1h u8 rgb+gray")
+      (let ((hi (img/image-bytes (h/make-rand-img 64 64 3 1215))))
+        (h/chk-err (je/jpeg-encode-u8-opts hi 64 64 3 (je/jpeg-enc-opts 95 'y444 nil 0 1024))
+                 "jpeg: encoded output exceeds max-output-bytes" "m1h u8 tight cap")))
+    ;; 3) 48 MP (8000x6000x3 = 144,000,000 B, 187,500 MCUs) RGB8 encode + 1/8 decode parity.
+    (m1h-chk-48mp-encode)
+    ;; 4) Smooth-top / noisy-band opt-tb-budget! periodic err=3 fallback + 1/8 decode parity.
+    (m1h-chk-opt-budget-fallback)
+    0)
+
+  ;; 1D DCT basis weight for u=7: round(11 * cos((2k+1)*7*pi/16)) for k in 0..7.
+  (def- dct-w7 ((k i64)) -> i64
+    (cond ((fx= k 0) 2) ((fx= k 1) -6) ((fx= k 2) 9) ((fx= k 3) -11)
+          ((fx= k 4) 11) ((fx= k 5) -9) ((fx= k 6) 6) (t -2)))
+
+  ;; Fills a 512x512 Gray8 raster with alternating constant blocks (pure EOB) and (7,7) DCT-basis blocks (3x ZRL 0xF0/block).
+  (def- fill-eob-zrl! ((buf !u8-vec) (y i64) (x i64)) -> u8-vec
+    (cond
+      ((fx>= y 512) buf)
+      ((fx>= x 512) (fill-eob-zrl! buf (fx+ y 1) 0))
+      (t
+       (let* ((bx (fxshr x 3))
+              (by (fxshr y 3))
+              (v (if (fx= (fxand (fx+ bx by) 1) 0)
+                   128
+                   (fx+ 128 (fx* (dct-w7 (fxand x 7)) (dct-w7 (fxand y 7)))))))
+         (fill-eob-zrl! (u8-vec-set buf (fx+ (fxshl y 9) x) v) y (fx+ x 1))))))
+
+  ;; Returns true iff the JPEG's AC DHT segment (tc-th = 0x10) contains symbol target (e.g. 240 = ZRL 0xF0).
+  (def- dht-ac-has-sym? ((bs str) (pos i64) (target i64)) -> bool
+    (let ((n (len bs)))
+      (cond
+        ((fx>= (fx+ pos 4) n) nil)
+        ((not (fx= (byte bs pos) 255)) nil)
+        (t
+         (let ((m (byte bs (fx+ pos 1))))
+           (cond
+             ((or (fx= m 216) (fx= m 217)) (dht-ac-has-sym? bs (fx+ pos 2) target))
+             ((fx= m 218) nil)
+             (t
+              (let ((seg (fxor (fxshl (byte bs (fx+ pos 2)) 8) (byte bs (fx+ pos 3)))))
+                (if (and (fx= m 196) (fx> seg 19) (fx= (byte bs (fx+ pos 4)) 16))
+                  (let ((hv0 (fx+ pos 21)) (hve (fx+ pos (fx+ 2 seg))))
+                    (if (fx>= (bytes-find-byte-in bs hv0 hve target) 0)
+                      t
+                      (dht-ac-has-sym? bs (fx+ pos (fx+ 2 seg)) target)))
+                  (dht-ac-has-sym? bs (fx+ pos (fx+ 2 seg)) target))))))))))
+
+  ;; Verifies exact-bitcount opt output sizing, Q100 token-buffer growth, EOB/ZRL parity, tok-lim cap, and 6144B/18432B etab.
+  (def test-opt-sizing-regressions () -> i64
+    (let* ((zz (fdct/zz-to-nat-vec))
+           (q0 (je/jpeg-enc-build-dqt (vec 16 11 10 16 24 40 51 61 12 12 14 19 26 58 60 55
+                                           14 13 16 24 40 57 69 56 14 17 22 29 51 87 80 62
+                                           18 22 37 56 68 109 103 77 24 35 55 64 81 104 113 92
+                                           49 64 78 87 103 121 120 101 72 92 95 98 112 100 103 99) 75))
+           (et-opt (fdct/build-r5-enc-tab-u8 q0 q0 3 zz (u8-vec-make 0 0)))
+           (et-fast (fdct/build-r5-enc-tab-u8 q0 q0 3 zz (u8-vec-make 4096 0)))
+           ;; High-entropy 128x96 RGB8 and Gray8 at Q100 (exercises grow-tok-u8! past initial 304/72 B/MCU estimate).
+           (im-rgb (h/make-rand-img 128 96 3 9001))
+           (im-g8 (h/make-rand-img 128 96 1 9002))
+           (raw-rgb (bytes-from-tvec (img/image-bytes im-rgb) 0 (u8-vec-len (img/image-bytes im-rgb))))
+           (raw-g8 (bytes-from-tvec (img/image-bytes im-g8) 0 (u8-vec-len (img/image-bytes im-g8))))
+           (j-rgb (match (je/jpeg-encode im-rgb 100) ((res/Ok s) s) ((res/Err e) (error e))))
+           (j-rgb-r (match (je/jpeg-encode-raw raw-rgb 128 96 3 100) ((res/Ok s) s) ((res/Err e) (error e))))
+           (j-g8 (match (je/jpeg-encode im-g8 100) ((res/Ok s) s) ((res/Err e) (error e))))
+           (j-g8-r (match (je/jpeg-encode-raw raw-g8 128 96 1 100) ((res/Ok s) s) ((res/Err e) (error e))))
+           ;; Deterministic EOB + ZRL (0xF0) coverage at Q95: verify AC DHT emits 0x00 and 0xF0, raw==img, fast==opt, exact-fit cap.
+           (im-ez (match (img/image-make 512 512 1 8 (fill-eob-zrl! (u8-vec-make 262144 0) 0 0))
+                    ((res/Ok im) im) ((res/Err e) (error e))))
+           (raw-ez (bytes-from-tvec (img/image-bytes im-ez) 0 262144))
+           (j-ez (match (je/jpeg-encode im-ez 95) ((res/Ok s) s) ((res/Err e) (error e))))
+           (j-ez-r (match (je/jpeg-encode-raw raw-ez 512 512 1 95) ((res/Ok s) s) ((res/Err e) (error e))))
+           (j-ez-f (match (je/jpeg-encode-fast im-ez 95) ((res/Ok s) s) ((res/Err e) (error e))))
+           (d-ez (match (jd/jpeg-decode-image j-ez) ((res/Ok im) im) ((res/Err e) (error e))))
+           (d-ez-f (match (jd/jpeg-decode-image j-ez-f) ((res/Ok im) im) ((res/Err e) (error e))))
+           ;; Tight max-output-bytes: exact fit succeeds, exact-1 fails closed, and early sb+4>max-out rejects before out alloc.
+           (sz-rgb (len j-rgb))
+           (sz-g8 (len j-g8))
+           (sz-ez (len j-ez))
+           (exact-rgb (match (je/jpeg-encode-opts im-rgb (je/jpeg-enc-opts 100 'y420 t 0 sz-rgb))
+                        ((res/Ok s) s) ((res/Err e) (error e))))
+           (exact-g8 (match (je/jpeg-encode-opts im-g8 (je/jpeg-enc-opts 100 'gray t 0 sz-g8))
+                       ((res/Ok s) s) ((res/Err e) (error e))))
+           (exact-ez (match (je/jpeg-encode-opts im-ez (je/jpeg-enc-opts 95 'gray t 0 sz-ez))
+                       ((res/Ok s) s) ((res/Err e) (error e))))
+           ;; Large 1024x1024 noisy Gray8 (geom lower bound 4100 <= 8192) enters R5 and hits per-row tok-lim early rejection.
+           (im-big (h/make-rand-img 1024 1024 1 9003))
+           ;; Giant 16384x12288 chunked Gray8 (3,145,728 blocks -> min 786,436B) rejects before pixel processing under 4096B cap.
+           (ch16 (u8-vec-make (fx* 16384 16) 128))
+           (im-giant (match (img/image-make-chunked 16384 12288 1 8 'gray (vec-make 768 ch16) 16)
+                       ((res/Ok im) im) ((res/Err e) (error e)))))
+      (h/chk (fx= (u8-vec-len et-opt) 6144) "opt build-r5-enc-tab-u8 must be 6144B")
+      (h/chk (fx= (u8-vec-len et-fast) 18432) "fast build-r5-enc-tab-u8 must be 18432B")
+      (h/chk (dht-ac-has-sym? j-ez 0 0) "EOB/ZRL fixture AC DHT must contain EOB 0x00")
+      (h/chk (dht-ac-has-sym? j-ez 0 240) "EOB/ZRL fixture AC DHT must contain ZRL 0xF0")
+      (h/chk (equal j-rgb j-rgb-r) "Q100 RGB opt raw==img")
+      (h/chk (equal j-g8 j-g8-r) "Q100 Gray8 opt raw==img")
+      (h/chk (equal j-ez j-ez-r) "EOB/ZRL opt raw==img")
+      (h/chk (equal (img/image-bytes d-ez) (img/image-bytes d-ez-f)) "EOB/ZRL opt==fast decode parity")
+      (h/chk (equal exact-rgb j-rgb) "Q100 RGB exact max-out parity")
+      (h/chk (equal exact-g8 j-g8) "Q100 Gray8 exact max-out parity")
+      (h/chk (equal exact-ez j-ez) "EOB/ZRL exact max-out parity")
+      (h/chk-err (je/jpeg-encode-opts im-rgb (je/jpeg-enc-opts 100 'y420 t 0 (fx- sz-rgb 1)))
+               "jpeg: encoded output exceeds max-output-bytes" "opt exact-1 RGB")
+      (h/chk-err (je/jpeg-encode-opts im-g8 (je/jpeg-enc-opts 100 'gray t 0 (fx- sz-g8 1)))
+               "jpeg: encoded output exceeds max-output-bytes" "opt exact-1 Gray8")
+      (h/chk-err (je/jpeg-encode-opts im-ez (je/jpeg-enc-opts 95 'gray t 0 (fx- sz-ez 1)))
+               "jpeg: encoded output exceeds max-output-bytes" "opt exact-1 EOB/ZRL")
+      (h/chk-err (je/jpeg-encode-opts im-rgb (je/jpeg-enc-opts 100 'y420 t 0 (fxshr sz-rgb 1)))
+               "jpeg: encoded output exceeds max-output-bytes" "opt early sb+4 reject RGB")
+      (h/chk-err (je/jpeg-encode-opts im-rgb (je/jpeg-enc-opts 100 'y420 t 0 4096))
+               "jpeg: encoded output exceeds max-output-bytes" "opt 4096 cap RGB")
+      (h/chk-err (je/jpeg-encode-opts im-big (je/jpeg-enc-opts 95 'gray t 0 8192))
+               "jpeg: encoded output exceeds max-output-bytes" "opt 1024x1024 tok-lim 8192 cap")
+      (h/chk-err (je/jpeg-encode-opts im-giant (je/jpeg-enc-opts 75 'gray t 0 4096))
+               "jpeg: encoded output exceeds max-output-bytes" "opt 16384x12288 pre-pixel geometric lower-bound cap")
+      0))
+
+  ;; Requires jpeg-encode-portable to return exactly what jpeg-encode-opts returns (bytes or error) for im.
+  (def- chk-portable ((im img/Image) (q i64) (max-out i64)) -> (res/Result str str)
+    (let ((want (je/jpeg-encode-opts im (je/jpeg-enc-opts q 'auto t 0 max-out)))
+          (got (je/jpeg-encode-portable im q max-out)))
+      (if (equal want got) got
+        (error (cat "portable JPEG differs at q=" (str q) " max-out=" (str max-out) " w=" (str (img/image-width im)))))))
+
+  ;; Compares both encoders for im at several qualities, on the tokenized (large cap) and the streaming (cap < 64 KiB) path,
+  ;; and with the cap set exactly to and one byte below the encoded size.
+  (def- chk-portable-image ((im img/Image) (qs (list i64))) -> i64
+    (if (null qs) 0
+      (match (chk-portable im (car qs) 16777216)
+        ((res/Err e) (error (cat "portable JPEG failed: " e)))
+        ((res/Ok bs)
+         (chk-portable im (car qs) 65535)
+         (chk-portable im (car qs) 1024)
+         (if (fx> (len bs) 1024)
+           (match (chk-portable im (car qs) (len bs))
+             ((res/Ok _) (if (res/ok-p (chk-portable im (car qs) (fx- (len bs) 1))) (error "portable JPEG ignores max-out") 0))
+             ((res/Err e) (error (cat "portable JPEG rejects an exact cap: " e))))
+           0)
+         (chk-portable-image im (cdr qs))))))
+
+  ;; jpeg-encode-portable, the entry point of the full Wasm bundle, equals jpeg-encode-opts on smooth and noisy images.
+  (def test-portable-parity ((dims (list (pair i64 i64)))) -> i64
+    (if (null dims) 0
+      (let ((w (car (car dims))) (h (cdr (car dims))) (qs (list 1 50 75 100)))
+        (chk-portable-image (h/make-grad-img w h 3) qs)
+        (chk-portable-image (h/make-grad-img w h 1) qs)
+        (chk-portable-image (h/make-rand-img w h 3 (fx+ w h)) qs)
+        (test-portable-parity (cdr dims)))))
+
+  ;; A flat gray picture is close to the smallest scan that validate-cfg's size check allows, so a stricter check fails here:
+  ;; both encoders accept it at its exact size and refuse it one byte below.
+  (def test-portable-min-size () -> i64
+    (match (img/image-make 640 480 1 8 (u8-vec-make 307200 128))
+      ((res/Err e) (error e))
+      ((res/Ok im) (chk-portable-image im (list 75)))))
+
+  ;; Both encoders reject the same bad options and images with the same text.
+  (def test-portable-errors () -> i64
+    (let ((rgb (h/make-grad-img 16 16 3)) (rgba (h/make-grad-img 16 16 4)))
+      (if (or (res/ok-p (chk-portable rgb 0 65536)) (res/ok-p (chk-portable rgb 101 65536))
+              (res/ok-p (chk-portable rgb 75 1023)) (res/ok-p (chk-portable rgb 75 67108865))
+              (res/ok-p (chk-portable rgba 75 65536)) (res/ok-p (chk-portable (h/make-grad-img 640 480 3) 75 1024)))
+        (error "portable JPEG accepted a bad request") 0)))
+
+  ;; Main entrypoint: runs all JPEG encoder tests and prints MEDIA_JPEG_ENC_OK.
+)

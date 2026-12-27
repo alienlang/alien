@@ -1,0 +1,471 @@
+;;; JPEG encoder test cases fast.
+
+(module jpeg_enc.cases_fast
+  (import result :as res)
+  (import image :as img)
+  (import jpeg :as jd)
+  (import jpeg_thumb :as jth)
+  (import jpeg_color :as jc)
+  (import jpeg_enc_geom :as eg)
+  (import jpeg_fdct :as fdct)
+  (import jpeg_enc :as je)
+  (import media_simd_helpers :as simd)
+  (import jpeg_enc.common :as h)
+  (import jpeg_enc.cases_wire :as a)
+  (export test-w40-c0-case test-w40-bc60-boundary test-w40-jdec-regressions test-m1a-subsampling-parity test-large-direct-r5-parity test-m1e-raw-zero-copy-opt test-m1g-etab-hygiene test-m1g-fast-enc-regressions m1g-fill-stress)
+
+  (def- w40-put-bits ((acc str) (bb i64) (bc i64) (v i64) (nb i64)) -> (values str i64 i64)
+    (if (fx<= nb 0)
+      (values acc bb bc)
+      (let* ((nb1 (fx- nb 1))
+             (bb1 (fxor (fxshl bb 1) (fxand (fxshr v nb1) 1)))
+             (bc1 (fx+ bc 1)))
+        (if (fx= bc1 8)
+          (let* ((s1 (cat acc (bytes-byte bb1)))
+                 (s2 (if (fx= bb1 255) (cat s1 (bytes-byte 0)) s1)))
+            (w40-put-bits s2 0 0 v nb1))
+          (w40-put-bits acc bb1 bc1 v nb1)))))
+
+  ;; Pads and flushes remaining JPEG bits with 1-bits (and 0xFF 0x00 stuffing if 0xFF).
+  (def- w40-flush-bits ((acc str) (bb i64) (bc i64)) -> str
+    (if (fx= bc 0)
+      acc
+      (let* ((pad (fx- 8 bc))
+             (b (fxor (fxshl bb pad) (fx- (fxshl 1 pad) 1)))
+             (s1 (cat acc (bytes-byte b))))
+        (if (fx= b 255) (cat s1 (bytes-byte 0)) s1))))
+
+  ;; Repeats byte b exactly n times into a raw string.
+  (def- w40-rep-b ((b i64) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (w40-rep-b b (fx- n 1) (strbuf-push-byte! sb (fxand b 255)))))
+
+  ;; Builds a minimal valid Baseline 4:2:0 JPEG from width, height, flat qval, DC/AC DHTs, and entropy bytes.
+  (def- w40-mk-jpg ((w i64) (h i64) (qval i64) (dc-dht str) (ac-dht str) (ent str)) -> str
+    (let ((b1 (lambda ((x i64)) -> str (bytes-byte (fxand x 255))))
+          (a/be16 (lambda ((x i64)) -> str (cat (bytes-byte (fxand (fxshr x 8) 255)) (bytes-byte (fxand x 255))))))
+      (cat (b1 255) (b1 216)
+           (b1 255) (b1 219) (a/be16 67) (b1 0) (w40-rep-b qval 64 (strbuf-new 64))
+           dc-dht ac-dht
+           (b1 255) (b1 192) (a/be16 17) (b1 8) (a/be16 h) (a/be16 w) (b1 3)
+           (b1 1) (b1 34) (b1 0) (b1 2) (b1 17) (b1 0) (b1 3) (b1 17) (b1 0)
+           (b1 255) (b1 218) (a/be16 12) (b1 3)
+           (b1 1) (b1 0) (b1 2) (b1 0) (b1 3) (b1 0) (b1 0) (b1 63) (b1 0)
+           ent (b1 255) (b1 217))))
+
+  ;; Emits n zero blocks (2 zero bits each: 1-bit DC cat 0 + 1-bit AC EOB).
+  (def- w40-zero-blks ((n i64) (s str) (bb i64) (bc i64)) -> (values str i64 i64)
+    (if (fx<= n 0)
+      (values s bb bc)
+      (bind ((s1 str) (b1v i64) (c1 i64)) (w40-put-bits s bb bc 0 2)
+        (w40-zero-blks (fx- n 1) s1 b1v c1))))
+
+  ;; Verifies extreme DC*q0 (|c0| > 1023) with non-zero AC never overflows 32-bit NEON IDCT (rolls back cleanly).
+  (def test-w40-c0-case ((dc-cat i64) (dc-bits i64) (qval i64) (want-px i64)) -> i64
+    (let* ((dc-dht (cat (bytes-byte 255) (bytes-byte 196) (bytes-byte 0) (bytes-byte 22) (bytes-byte 0)
+                        (bytes-byte 1) (bytes-byte 1) (bytes-byte 1) (w40-rep-b 0 13 (strbuf-new 13))
+                        (bytes-byte 0) (bytes-byte 9) (bytes-byte 11)))
+           (ac-dht (cat (bytes-byte 255) (bytes-byte 196) (bytes-byte 0) (bytes-byte 21) (bytes-byte 16)
+                        (bytes-byte 1) (bytes-byte 1) (w40-rep-b 0 14 (strbuf-new 14))
+                        (bytes-byte 0) (bytes-byte 1))))
+      (bind ((s1 str) (bb1 i64) (bc1 i64))
+            (if (fx= dc-cat 9) (w40-put-bits "" 0 0 2 2) (w40-put-bits "" 0 0 6 3))
+        (bind ((s2 str) (bb2 i64) (bc2 i64)) (w40-put-bits s1 bb1 bc1 dc-bits dc-cat)
+          (bind ((s3 str) (bb3 i64) (bc3 i64)) (w40-put-bits s2 bb2 bc2 10 4)
+            (bind ((s4 str) (bb4 i64) (bc4 i64)) (w40-zero-blks 11 s3 bb3 bc3)
+              (let ((jpg (w40-mk-jpg 32 16 qval dc-dht ac-dht (w40-flush-bits s4 bb4 bc4))))
+                (match (jd/jpeg-decode-image jpg)
+                  ((res/Err e) (error (cat "w40 c0 case failed: " e)))
+                  ((res/Ok im)
+                   (let ((px (img/image-bytes im)))
+                     (h/chk (and (fx= (u8-vec-ref px 0) want-px) (fx= (u8-vec-ref px 1) want-px)
+                               (fx= (u8-vec-ref px 2) want-px))
+                          (cat "w40 c0 overflow mismatch want=" (str want-px) " got=" (str (u8-vec-ref px 0))))))))))))))
+
+  ;; Verifies MCU-row boundary refill with 0xFF 0x00 keeps bc <= 60 (zero 61-bit fixnum truncation of bb across rows).
+  (def test-w40-bc60-boundary () -> i64
+    (let* ((dc-dht (cat (bytes-byte 255) (bytes-byte 196) (bytes-byte 0) (bytes-byte 22) (bytes-byte 0)
+                        (bytes-byte 1) (bytes-byte 1) (bytes-byte 1) (w40-rep-b 0 13 (strbuf-new 13))
+                        (bytes-byte 0) (bytes-byte 1) (bytes-byte 8)))
+           (ac-dht (cat (bytes-byte 255) (bytes-byte 196) (bytes-byte 0) (bytes-byte 22) (bytes-byte 16)
+                        (bytes-byte 1) (bytes-byte 1) (bytes-byte 1) (w40-rep-b 0 13 (strbuf-new 13))
+                        (bytes-byte 0) (bytes-byte 7) (bytes-byte 5))))
+      (bind ((s1 str) (bb1 i64) (bc1 i64)) (w40-zero-blks 11 "" 0 0)
+        (bind ((s2 str) (bb2 i64) (bc2 i64)) (w40-put-bits s1 bb1 bc1 0 1)
+          (bind ((s3 str) (bb3 i64) (bc3 i64)) (w40-put-bits s2 bb2 bc2 321 9)
+            (bind ((s4 str) (bb4 i64) (bc4 i64)) (w40-put-bits s3 bb3 bc3 209 8)
+              (bind ((s5 str) (bb5 i64) (bc5 i64)) (w40-put-bits s4 bb4 bc4 0 1)
+                (bind ((s6 str) (bb6 i64) (bc6 i64)) (w40-put-bits s5 bb5 bc5 4 3)
+                  (bind ((s7 str) (bb7 i64) (bc7 i64)) (w40-put-bits s6 bb6 bc6 383 9)
+                    (bind ((s8 str) (bb8 i64) (bc8 i64)) (w40-put-bits s7 bb7 bc7 383 9)
+                      (bind ((s9 str) (bb9 i64) (bc9 i64)) (w40-put-bits s8 bb8 bc8 383 9)
+                        (bind ((s10 str) (bb10 i64) (bc10 i64)) (w40-put-bits s9 bb9 bc9 383 9)
+                          (bind ((s11 str) (bb11 i64) (bc11 i64)) (w40-put-bits s10 bb10 bc10 383 9)
+                            (bind ((s12 str) (bb12 i64) (bc12 i64)) (w40-put-bits s11 bb11 bc11 383 9)
+                              (bind ((s13 str) (bb13 i64) (bc13 i64)) (w40-put-bits s12 bb12 bc12 0 1)
+                                (bind ((s14 str) (bb14 i64) (bc14 i64)) (w40-zero-blks 11 s13 bb13 bc13)
+                                  (let ((jpg (w40-mk-jpg 32 32 1 dc-dht ac-dht (w40-flush-bits s14 bb14 bc14))))
+                                    (match (jd/jpeg-decode-image jpg)
+                                      ((res/Err e) (error (cat "w40 bc60 failed: " e)))
+                                      ((res/Ok im)
+                                       (let* ((px (img/image-bytes im))
+                                              (raw (bytes-from-tvec px 0 (u8-vec-len px)))
+                                              (dg (sha256 raw)))
+                                         ;; Exact scalar reference digest (first byte 0x66, last byte 0xb8).
+                                         (h/chk (and (fx= (byte dg 0) 102) (fx= (byte dg 1) 87)
+                                                   (fx= (byte dg 30) 48) (fx= (byte dg 31) 184))
+                                              "w40 bc60 MCU-row bit-buffer parity mismatch")))))))))))))))))))))
+
+  ;; Runs Wave 40 fused 4:2:0 decoder regressions (c0 IDCT range check + bc <= 60 MCU-row refill cap).
+  (def test-w40-jdec-regressions () -> i64
+    (test-w40-c0-case 9 257 255 255)
+    (test-w40-c0-case 11 2047 255 255)
+    (test-w40-c0-case 11 0 255 0)
+    (test-w40-c0-case 11 1024 64 255)
+    (test-w40-bc60-boundary))
+
+  ;; Emits n deterministic non-zero AC blocks (DC cat 5 + 3 non-zero AC coeffs + EOB) for 4:2:2 R5 SIMD-vs-scalar parity.
+  (def- m1a-ac-blks ((i i64) (n i64) (s str) (bb i64) (bc i64)) -> (values str i64 i64)
+    (if (fx>= i n)
+      (values s bb bc)
+      (let ((dcv (fxand (fx+ (fx* i 13) 7) 31))
+            (ac1 (fxand (fx+ (fx* i 5) 3) 15))
+            (ac2 (fxand (fx+ (fx* i 9) 1) 15)))
+        (bind ((s1 str) (b1 i64) (c1 i64)) (w40-put-bits s bb bc (fxor (fxshl 2 5) dcv) 7)
+          (bind ((s2 str) (b2 i64) (c2 i64)) (w40-put-bits s1 b1 c1 (fxor (fxshl 2 4) ac1) 6)
+            (bind ((s3 str) (b3 i64) (c3 i64)) (w40-put-bits s2 b2 c2 (fxor (fxshl 6 4) ac2) 7)
+              (bind ((s4 str) (b4 i64) (c4 i64)) (w40-put-bits s3 b3 c3 0 1)
+                (m1a-ac-blks (fx+ i 1) n s4 b4 c4))))))))
+
+  ;; Builds a valid baseline 4:2:2 JPEG (H1=2, V1=1, no DRI) with rich non-zero AC blocks exercising flt=16 mode=5 + dmode=3.
+  (def- m1a-mk-422-jpg ((w i64) (h i64)) -> str
+    (let* ((b1 (lambda ((x i64)) -> str (bytes-byte x)))
+           (a/be16 (lambda ((x i64)) -> str (cat (bytes-byte (fxshr x 8)) (bytes-byte (fxand x 255)))))
+           (dc-dht (cat (b1 255) (b1 196) (a/be16 21) (b1 0) (b1 1) (b1 1) (w40-rep-b 0 14 (strbuf-new 14))
+                        (b1 0) (b1 5)))
+           (ac-dht (cat (b1 255) (b1 196) (a/be16 22) (b1 16) (b1 1) (b1 1) (b1 1) (w40-rep-b 0 13 (strbuf-new 13))
+                        (b1 0) (b1 4) (b1 20)))
+           (nblks (fx* (fx* (fxshr (fx+ w 15) 4) (fxshr (fx+ h 7) 3)) 4)))
+      (bind ((es str) (bb i64) (bc i64)) (m1a-ac-blks 0 nblks "" 0 0)
+        (cat (b1 255) (b1 216)
+             (b1 255) (b1 219) (a/be16 67) (b1 0) (w40-rep-b 4 64 (strbuf-new 64))
+             dc-dht ac-dht
+             (b1 255) (b1 192) (a/be16 17) (b1 8) (a/be16 h) (a/be16 w) (b1 3)
+             (b1 1) (b1 33) (b1 0) (b1 2) (b1 17) (b1 0) (b1 3) (b1 17) (b1 0)
+             (b1 255) (b1 218) (a/be16 12) (b1 3)
+             (b1 1) (b1 0) (b1 2) (b1 0) (b1 3) (b1 0) (b1 0) (b1 63) (b1 0)
+             (w40-flush-bits es bb bc) (b1 255) (b1 217)))))
+
+  ;; Fills a non-constant RGB24 or Gray8 buffer with steep high-frequency AC gradients for Wave M1A bit-exact parity.
+  (def- m1a-fill-img ((v !u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n) v
+      (m1a-fill-img (u8-vec-set v i (fxand (fx+ (fx* i 37) (fxshr (fx* i i) 5)) 255)) (fx+ i 1) n)))
+
+  ;; Checks exact 4-byte SHA-256 prefix+suffix of raw bytes s against expected values (catches any +-1 rounding drift).
+  (def- chk-sha4 ((s str) (b0 i64) (b1 i64) (b30 i64) (b31 i64) (msg str)) -> i64
+    (let ((dg (sha256 s)))
+      (h/chk (and (fx= (byte dg 0) b0) (fx= (byte dg 1) b1) (fx= (byte dg 30) b30) (fx= (byte dg 31) b31))
+           (cat msg " got=" (str (byte dg 0)) "," (str (byte dg 1)) "," (str (byte dg 30)) "," (str (byte dg 31))))))
+
+  ;; Helper constructing a high-AC gradient Image (unwrapping Result).
+  (def- m1a-mk-im ((w i64) (h i64) (c i64)) -> img/Image
+    (match (img/image-make w h c 8 (m1a-fill-img (u8-vec-make (fx* (fx* w h) c) 0) 0 (fx* (fx* w h) c)))
+      ((res/Ok im) im)
+      ((res/Err e) (error e))))
+
+  ;; Runs Wave M1A byte-exact parity for 4:4:4 (mode 13 + mode 12 + mode 4), Gray (mode 6), and 4:2:2 (mode 5 + dmode=3).
+  (def test-m1a-subsampling-parity () -> i64
+    (let* ((im64 (m1a-mk-im 64 16 3))
+           (im61 (m1a-mk-im 61 19 3))
+           (ig64 (m1a-mk-im 64 16 1))
+           (ig63 (m1a-mk-im 63 17 1))
+           (o444 (je/jpeg-enc-opts 85 'y444 nil 0 1048576))
+           (ogry (je/jpeg-enc-opts 85 'gray nil 0 1048576))
+           (e64 (match (je/jpeg-encode-opts im64 o444) ((res/Ok s) s) ((res/Err e) (error e))))
+           (e61 (match (je/jpeg-encode-opts im61 o444) ((res/Ok s) s) ((res/Err e) (error e))))
+           (eg64 (match (je/jpeg-encode-opts ig64 ogry) ((res/Ok s) s) ((res/Err e) (error e))))
+           (eg63 (match (je/jpeg-encode-opts ig63 ogry) ((res/Ok s) s) ((res/Err e) (error e))))
+           (d444-64 (match (jd/jpeg-decode-image e64) ((res/Ok im) (let ((p (img/image-bytes im))) (bytes-from-tvec p 0 (u8-vec-len p)))) ((res/Err e) (error e))))
+           (d444-61 (match (jd/jpeg-decode-image e61) ((res/Ok im) (let ((p (img/image-bytes im))) (bytes-from-tvec p 0 (u8-vec-len p)))) ((res/Err e) (error e))))
+           (dg64 (match (jd/jpeg-decode-image eg64) ((res/Ok im) (let ((p (img/image-bytes im))) (bytes-from-tvec p 0 (u8-vec-len p)))) ((res/Err e) (error e))))
+           (dg63 (match (jd/jpeg-decode-image eg63) ((res/Ok im) (let ((p (img/image-bytes im))) (bytes-from-tvec p 0 (u8-vec-len p)))) ((res/Err e) (error e))))
+           (d422-64 (match (jd/jpeg-decode-image (m1a-mk-422-jpg 64 16)) ((res/Ok im) (let ((p (img/image-bytes im))) (bytes-from-tvec p 0 (u8-vec-len p)))) ((res/Err e) (error e))))
+           (d422-63 (match (jd/jpeg-decode-image (m1a-mk-422-jpg 63 17)) ((res/Ok im) (let ((p (img/image-bytes im))) (bytes-from-tvec p 0 (u8-vec-len p)))) ((res/Err e) (error e)))))
+      (chk-sha4 e64 82 58 244 152 "m1a y444 enc64")
+      (chk-sha4 e61 141 47 137 1 "m1a y444 enc61")
+      (chk-sha4 d444-64 121 185 255 188 "m1a y444 dec64")
+      (chk-sha4 d444-61 124 224 103 226 "m1a y444 dec61")
+      (chk-sha4 dg64 241 2 159 48 "m1a gray dec64")
+      (chk-sha4 dg63 96 152 57 170 "m1a gray dec63")
+      (chk-sha4 d422-64 18 198 73 125 "m1a 422 dec64")
+      (chk-sha4 d422-63 196 232 233 63 "m1a 422 dec63")))
+
+  ;; Fills a u8-vec with deterministic high-entropy PRNG bytes (LCG) for tight-cap opt regressions.
+  (def- m4c-fill-noise ((v !u8-vec) (i i64) (n i64) (s i64)) -> !u8-vec
+    (if (fx>= i n) v
+      (let ((s1 (fxand (fx+ (fx* s 1664525) 1013904223) 4294967295)))
+        (m4c-fill-noise (u8-vec-set v i (fxand (fxshr s1 24) 255)) (fx+ i 1) n s1))))
+
+  ;; Tests >33.5 MiB worst-tok-bytes R5 direct encoding: golden SHA-256 parity, partial-bottom tight cap, & >65K-MCU raw.
+  (def test-large-direct-r5-parity () -> i64
+    (let* ((w 3008) (h 2000) (n (fx* (fx* w h) 3))
+           (pix (m1a-fill-img (u8-vec-make n 0) 0 n))
+           (im (match (img/image-make w h 3 8 pix) ((res/Ok i) i) ((res/Err e) (error e))))
+           (bf (match (je/jpeg-encode-fast im 82) ((res/Ok s) s) ((res/Err e) (error e))))
+           (bo (match (je/jpeg-encode im 82) ((res/Ok s) s) ((res/Err e) (error e))))
+           (cap-fast (je/jpeg-encode-opts im (je/jpeg-enc-opts 82 'y420 nil 0 4096)))
+           (cap-opt (je/jpeg-encode-opts im (je/jpeg-enc-opts 82 'y420 t 0 4096)))
+           (im-part (match (img/image-make 4096 24 3 8 (m4c-fill-noise (u8-vec-make 294912 0) 0 294912 42))
+                      ((res/Ok i) i) ((res/Err e) (error e))))
+           (cap-part (je/jpeg-encode-opts im-part (je/jpeg-enc-opts 100 'y420 t 0 4096)))
+           ;; >65536 MCUs (4096x1032 Gray8 = 66,048 MCUs): jpeg-encode-fast-raw matches jpeg-encode-fast byte-for-byte.
+           (gn (fx* 4096 1032))
+           (gpix (m1a-fill-img (u8-vec-make gn 0) 0 gn))
+           (graw (bytes-from-tvec gpix 0 gn))
+           (gim (match (img/image-make 4096 1032 1 8 gpix) ((res/Ok i) i) ((res/Err e) (error e))))
+           (gb-im (match (je/jpeg-encode-fast gim 82) ((res/Ok s) s) ((res/Err e) (error e))))
+           (gb-raw (match (je/jpeg-encode-fast-raw graw 4096 1032 1 82) ((res/Ok s) s) ((res/Err e) (error e))))
+           ;; Wide-thin partial-bottom RGB8 (65520x8 Q100 opt): must stay fast under GC64K (no arena FBIP fallback).
+           (wn (fx* (fx* 65520 8) 3))
+           (wim (match (img/image-make 65520 8 3 8 (u8-vec-make wn 137)) ((res/Ok i) i) ((res/Err e) (error e))))
+           (wres (je/jpeg-encode-opts wim (je/jpeg-enc-opts 100 'y420 t 0 67108864))))
+      (chk-sha4 bf 191 247 38 103 "m4c 3008x2000 fast sha")
+      (chk-sha4 bo 122 190 166 167 "m4c 3008x2000 opt sha")
+      (h/chk (and (fx= (len bf) 4169347) (fx= (len bo) 3948407)) "m4c 3008x2000 exact lens")
+      (h/chk (match cap-fast ((res/Err e) (equal e "jpeg: encoded output exceeds max-output-bytes")) ((res/Ok _) nil))
+           "m4c large fast max-out 4096")
+      (h/chk (match cap-opt ((res/Err e) (equal e "jpeg: encoded output exceeds max-output-bytes")) ((res/Ok _) nil))
+           "m4c large opt max-out 4096")
+      (h/chk (match cap-part ((res/Err e) (equal e "jpeg: encoded output exceeds max-output-bytes")) ((res/Ok _) nil))
+           "m4c partial-bottom noisy opt max-out 4096")
+      (h/chk (equal gb-raw gb-im) "m4c >65536-MCU gray raw == image fast")
+      (h/chk (match wres ((res/Ok s) (and (fx> (len s) 1000) (fx= (byte s 0) 255) (fx= (byte s 1) 216))) ((res/Err _) nil))
+           "m4c 65520x8 wide-thin partial-bottom Q100 opt")))
+
+  ;; Checks byte-exact parity between jpeg-encode/jpeg-encode-fast and zero-copy jpeg-encode-raw/jpeg-encode-fast-raw.
+  (def- chk-raw-zero-copy ((w i64) (h i64) (ch i64) (q i64) (tag str)) -> i64
+    (let* ((n (fx* (fx* w h) ch))
+           (pix (m1a-fill-img (u8-vec-make n 0) 0 n))
+           (raw (bytes-from-tvec pix 0 n))
+           (im (match (img/image-make w h ch 8 pix) ((res/Ok i) i) ((res/Err e) (error e))))
+           (bf (match (je/jpeg-encode-fast im q) ((res/Ok s) s) ((res/Err e) (error e))))
+           (brf (match (je/jpeg-encode-fast-raw raw w h ch q) ((res/Ok s) s) ((res/Err e) (error e))))
+           (bo (match (je/jpeg-encode im q) ((res/Ok s) s) ((res/Err e) (error e))))
+           (bro (match (je/jpeg-encode-raw raw w h ch q) ((res/Ok s) s) ((res/Err e) (error e)))))
+      (h/chk (equal brf bf) (cat tag " fast-raw == fast"))
+      (h/chk (equal bro bo) (cat tag " opt-raw == opt"))
+      0))
+
+  ;; Verifies zero-copy jpeg-encode-raw / jpeg-encode-fast-raw across aligned, partial-bottom (h%16=8 like 1080p), odd, and gray.
+  (def test-m1e-raw-zero-copy-opt () -> i64
+    (chk-raw-zero-copy 64 48 3 75 "m1e rgb 64x48")
+    (chk-raw-zero-copy 64 56 3 82 "m1e rgb 64x56 partial-bottom h%16=8")
+    (chk-raw-zero-copy 32 24 3 90 "m1e rgb 32x24 partial-bottom h%16=8")
+    (chk-raw-zero-copy 37 29 3 75 "m1e rgb 37x29 odd")
+    (chk-raw-zero-copy 64 48 1 80 "m1e gray 64x48")
+    (chk-raw-zero-copy 32 20 1 85 "m1e gray 32x20 partial-bottom h%8=4")
+    (chk-raw-zero-copy 19 13 1 75 "m1e gray 19x13 odd")
+    ;; Multi-row SW fallback parity (16 MCU rows -> exercises single-build cat-lut propagation under ALIEN_NO_HW_MEDIA=1)
+    (chk-raw-zero-copy 128 256 3 75 "m1e rgb 128x256 multi-row")
+    (chk-raw-zero-copy 128 264 3 75 "m1e rgb 128x264 multi-row partial-bottom")
+    (h/chk (match (je/jpeg-encode-raw "abc" 1 1 3 0) ((res/Err e) (equal e "jpeg: quality out of range (1..100)")) ((res/Ok _) nil))
+         "m1e raw q=0 rejected")
+    (h/chk (match (je/jpeg-encode-raw "abcd" 1 1 4 75) ((res/Err e) (equal e "jpeg: unsupported colorspace or channel count")) ((res/Ok _) nil))
+         "m1e raw ch=4 rejected")
+    (h/chk (match (je/jpeg-encode-raw "ab" 1 1 3 75) ((res/Err e) (equal e "jpeg: image buffer length does not match dimensions")) ((res/Ok _) nil))
+         "m1e raw short len rejected")
+    0)
+
+  ;; Builds a high-contrast alternating-block image (0x00/0xFF stripes + gradients) to exercise Q100 |DC|=1024, ZRL, and 0xFF stuffing.
+  (def m1g-fill-stress ((buf !u8-vec) (i i64) (n i64) (w i64) (ch i64)) -> u8-vec
+    (if (fx>= i n)
+      buf
+      (let* ((px (fx/ i ch))
+             (x (fxmod px w))
+             (y (fx/ px w))
+             (bx (fxshr x 3))
+             (by (fxshr y 3))
+             (v (cond
+                  ((fx= (fxand by 3) 0) (if (fx= (fxand bx 1) 0) 0 255))
+                  ((fx= (fxand by 3) 1) (if (fx= (fxand (fx+ x y) 1) 0) 0 255))
+                  (t (fxand (fx+ (fx* x 13) (fx* y 29)) 255)))))
+        (m1g-fill-stress (u8-vec-set buf i v) (fx+ i 1) n w ch))))
+
+  ;; Verifies round-trip decode validity and raw == Image bit-exactness for one (w, h, ch, sub, q) fast-encode case.
+  (def- chk-m1g-case ((w i64) (h i64) (ch i64) (sub sym) (q i64) (tag str)) -> i64
+    (let* ((n (fx* (fx* w h) ch))
+           (pix (m1g-fill-stress (u8-vec-make n 0) 0 n w ch))
+           (raw (bytes-from-tvec pix 0 n))
+           (im (match (img/image-make w h ch 8 pix) ((res/Ok i) i) ((res/Err e) (error e))))
+           (opts (je/jpeg-enc-opts q sub nil 0 67108864))
+           (bs (match (je/jpeg-encode-opts im opts) ((res/Ok s) s) ((res/Err e) (error (cat tag ": " e)))))
+           (dec (match (jd/jpeg-decode-image bs) ((res/Ok d) d) ((res/Err e) (error (cat tag " decode: " e))))))
+      (h/chk (and (fx= (img/image-width dec) w) (fx= (img/image-height dec) h)) (cat tag " dims"))
+      (if (not (eq sub 'y444))
+        (let ((br (match (je/jpeg-encode-fast-raw raw w h ch q) ((res/Ok s) s) ((res/Err e) (error (cat tag " raw: " e))))))
+          (h/chk (equal br bs) (cat tag " raw == image")))
+        0)
+      0))
+
+  ;; Overwrites n 8-byte (code, len) entries in an R5 flt=15 ehuf64 table at byte offset base.
+  (def- m1g-fill-ehuf64! ((v !u8-vec) (base i64) (i i64) (n i64) (code i64) (nb i64)) -> !u8-vec
+    (if (fx>= i n)
+      v
+      (let* ((o (fx+ base (fxshl i 3)))
+             ((v1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 v o code) (fx+ o 4) nb)))
+        (m1g-fill-ehuf64! v1 base (fx+ i 1) n code nb))))
+
+  ;; Builds a valid 18432B flt=15 encoder table with hostile ehuf_dc64/ehuf_ac64 bit-lengths (within runtime caps).
+  (def- m1g-mk-hostile-etab ((dc-c i64) (dc-n i64) (ac-c i64) (ac-n i64)) -> u8-vec
+    (let* ((zz (fdct/zz-to-nat-vec))
+           (qp (fdct/build-qpack (i64-vec-make 64 4) zz))
+           (base (fdct/build-r5-enc-tab-u8 qp qp 3 zz (u8-vec-make 4096 0)))
+           ((t0 !u8-vec) (u8-vec-copy (u8-vec-make 18432 0) 0 base 0 18432))
+           ((t1 !u8-vec) (m1g-fill-ehuf64! t0 1792 0 32 dc-c dc-n)))
+      (m1g-fill-ehuf64! t1 14336 0 512 ac-c ac-n)))
+
+  ;; Initializes a 4096B flt=15 output buffer prefilled with byte fill and entry bit-buffer state (bb, bc).
+  (def- m1g-mk-d0 ((bb i64) (bc i64) (fill i64)) -> !u8-vec
+    (let* (((o0 !u8-vec) (u8-vec-make 4096 fill))
+           ((o1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 o0 0 64) 4 4096) 8 4096))
+           ((o2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 o1 12 bb) 16 0) 20 bc))
+           ((o3 !u8-vec) (u8-vec-set-u32 o2 24 0)))
+      (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 o3 28 2048) 32 2048) 36 2048)))
+
+  ;; Computes the exact MSB-first JPEG-stuffed reference bitstream for 6 all-zero blocks (4 Y + Cb + Cr).
+  (def- m1g-ref-6blks ((k i64) (acc str) (bb i64) (bc i64) (dc-c i64) (dc-n i64) (ac-c i64) (ac-n i64)) -> (values str i64 i64)
+    (if (fx>= k 6)
+      (values acc bb bc)
+      (bind ((s1 str) (b1 i64) (c1 i64)) (w40-put-bits acc bb bc dc-c dc-n)
+        (bind ((s2 str) (b2 i64) (c2 i64)) (w40-put-bits s1 b1 c1 ac-c ac-n)
+          (m1g-ref-6blks (fx+ k 1) s2 b2 c2 dc-c dc-n ac-c ac-n)))))
+
+  ;; Verifies that no byte in v[i..end) equals forbidden sentinel bad.
+  (def- m1g-chk-no-byte ((v u8-vec) (i i64) (end i64) (bad i64) (tag str)) -> i64
+    (if (fx>= i end)
+      0
+      (progn
+        (h/chk (not (fx= (u8-vec-ref v i) bad)) (cat tag " leaked byte=" (str bad) " at " (str i)))
+        (m1g-chk-no-byte v (fx+ i 1) end bad tag))))
+
+  ;; Probe the independent row decoder, which uses the same AVX2/NEON dispatch flag.
+  (def- jpeg-row-kernel-active? () -> bool
+    (let* ((tab (simd/flat-jpeg-row-table))
+           (out (u8-vec-png-unfilter-row 16 0 (u8-vec-make 448 0) 16
+                                         (bytes-from-tvec (u8-vec-make 32 0) 0 32) 32 tab 384 1)))
+      (fx= (u8-vec-u32-at out 432) 1)))
+
+  ;; Verifies flt=15 mode=14 dummy-block flush parity against mode=1 and exact reference bits on hostile etab lengths.
+  (def- m1g-chk-dummy-trigger ((bb i64) (bc i64) (fill i64) (no-byte i64) (dc-c i64) (dc-n i64) (ac-c i64) (ac-n i64) (want-done i64) (tag str)) -> i64
+    (let* ((raw (u8-vec-make 384 128))
+           (etab (m1g-mk-hostile-etab dc-c dc-n ac-c ac-n))
+           (o14 (u8-vec-png-unfilter-row 15 14 (m1g-mk-d0 bb bc fill) 16 raw 0 etab 0 1))
+           (o1 (u8-vec-png-unfilter-row 15 1 (m1g-mk-d0 bb bc fill) 16 raw 0 etab 0 1))
+           (d14 (u8-vec-u32-at o14 56))
+           (d1 (u8-vec-u32-at o1 56)))
+      (h/chk (and (fx= d14 want-done) (fx= d1 want-done)) (cat tag " done parity"))
+      (if (fx= d14 1)
+        (bind ((ref-s str) (ref-bb i64) (ref-bc i64)) (m1g-ref-6blks 0 "" bb bc dc-c dc-n ac-c ac-n)
+          (let* ((p14 (u8-vec-u32-at o14 0))
+                 (p1 (u8-vec-u32-at o1 0))
+                 (want-p (fx+ 64 (len ref-s)))
+                 (b14 (bytes-from-tvec o14 64 (fx- p14 64)))
+                 (b1 (bytes-from-tvec o1 64 (fx- p1 64))))
+            (h/chk (and (fx= (u8-vec-u32-at o14 24) 0) (fx= (u8-vec-u32-at o1 24) 0)) (cat tag " err==0"))
+            (h/chk (and (fx= p14 want-p) (fx= p1 want-p)) (cat tag " pos==" (str want-p) " got=" (str p14)))
+            (h/chk (and (fx= (u8-vec-u32-at o14 20) ref-bc) (fx= (u8-vec-u32-at o1 20) ref-bc)) (cat tag " bc"))
+            (h/chk (and (fx= (u8-vec-u32-at o14 12) ref-bb) (fx= (u8-vec-u32-at o1 12) ref-bb)
+                      (fx= (u8-vec-u32-at o14 16) 0) (fx= (u8-vec-u32-at o1 16) 0)) (cat tag " bb"))
+            (h/chk (and (equal b14 ref-s) (equal b1 ref-s)) (cat tag " bytes == mode1 == ref"))
+            (if (fx>= no-byte 0) (m1g-chk-no-byte o14 64 p14 no-byte tag) 0)))
+        0)))
+
+  ;; Clones a valid baseline 18432B flt=15 encoder table for targeted single-entry hostile-etab mutation checks.
+  (def- m1g-clone-base-etab () -> !u8-vec
+    (let* ((zz (fdct/zz-to-nat-vec))
+           (qp (fdct/build-qpack (i64-vec-make 64 4) zz))
+           (base (fdct/build-r5-enc-tab-u8 qp qp 3 zz (u8-vec-make 4096 0))))
+      (u8-vec-copy (u8-vec-make 18432 0) 0 base 0 18432)))
+
+  ;; Asserts that rt_w1r5_jpeg_enc_row_ext accepts (want-done=1) or rejects (want-done=0) etab on both mode 1 and mode 14.
+  (def- m1g-chk-etab-gate ((etab u8-vec) (want-done i64) (tag str)) -> i64
+    (let* ((raw (u8-vec-make 384 128))
+           (o1 (u8-vec-png-unfilter-row 15 1 (m1g-mk-d0 0 0 0) 16 raw 0 etab 0 1))
+           (o14 (u8-vec-png-unfilter-row 15 14 (m1g-mk-d0 0 0 0) 16 raw 0 etab 0 1))
+           (d1 (u8-vec-u32-at o1 56))
+           (d14 (u8-vec-u32-at o14 56)))
+      (h/chk (and (fx= d1 want-done) (fx= d14 want-done))
+           (cat tag " want-done=" (str want-done) " got=(" (str d1) "," (str d14) ")"))
+      (if (fx= want-done 1)
+        (let* ((p1 (u8-vec-u32-at o1 0))
+               (p14 (u8-vec-u32-at o14 0)))
+          (h/chk (and (fx= p1 p14) (equal (bytes-from-tvec o1 64 (fx- p1 64)) (bytes-from-tvec o14 64 (fx- p14 64))))
+               (cat tag " mode1 == mode14")))
+        0)
+      0))
+
+  ;; Verifies dirty-tab pack-r5-enc-extra! zeroing and fail-closed flt=15 etab width/code validation across x86-64 & AArch64.
+  (def test-m1g-etab-hygiene ((want-done i64)) -> i64
+    (let* ((dirty (fdct/pack-r5-enc-extra! (u8-vec-make 4096 0) (u8-vec-make 18432 170)))
+           (zz (fdct/zz-to-nat-vec))
+           (qp (fdct/build-qpack (i64-vec-make 64 4) zz))
+           (clean (fdct/build-r5-enc-tab-u8 qp qp 3 zz (u8-vec-make 4096 0)))
+           ;; Reuse a dirty 18432B buffer (0xAA in nb_val) after copying only header/qms/zz/htab [0..6144).
+           (reused (fdct/pack-r5-enc-extra! (u8-vec-make 4096 0)
+                                            (u8-vec-copy (u8-vec-make 18432 170) 0 clean 0 6144))))
+      (h/chk (fx= (u8-vec-u32-at dirty 10240) 0) "pack-r5-enc-extra! must zero nb_val c=0")
+      (h/chk (fx= (u8-vec-u32-at dirty 6144) 0) "pack-r5-enc-extra! must zero nb_val c=-1024")
+      (m1g-chk-etab-gate reused want-done "m1g reused dirty etab accepted"))
+    ;; nb_val: val must fit in nb bits (val >> nb == 0).
+    (m1g-chk-etab-gate (u8-vec-set-u32 (m1g-clone-base-etab) 10240 1) 0 "m1g nb_val nb=0 val=1 rejected")
+    (m1g-chk-etab-gate (u8-vec-set-u32 (m1g-clone-base-etab) 10244 (fxor (fxshl 10 16) 1024)) 0 "m1g nb_val nb=10 val=1024 rejected")
+    (m1g-chk-etab-gate (u8-vec-set-u32 (m1g-clone-base-etab) 10244 (fxor (fxshl 10 16) 1023)) want-done "m1g nb_val nb=10 val=1023 accepted")
+    ;; ehuf_ac64: code >> tl == 0 and tl >= nb for nb <= 10 (unused nb > 10 may have tl=0, code=0).
+    (m1g-chk-etab-gate (u8-vec-set-u32 (u8-vec-set-u32 (m1g-clone-base-etab) 14336 1) 14340 0) 0 "m1g ac64 nb=0 tl=0 c=1 rejected")
+    (m1g-chk-etab-gate (u8-vec-set-u32 (u8-vec-set-u32 (m1g-clone-base-etab) 14336 256) 14340 8) 0 "m1g ac64 nb=0 tl=8 c=256 rejected")
+    (m1g-chk-etab-gate (u8-vec-set-u32 (u8-vec-set-u32 (m1g-clone-base-etab) 14344 0) 14348 0) 0 "m1g ac64 nb=1 tl=0 c=0 rejected")
+    (m1g-chk-etab-gate (u8-vec-set-u32 (u8-vec-set-u32 (m1g-clone-base-etab) 14416 0) 14420 9) 0 "m1g ac64 nb=10 tl=9 c=0 rejected")
+    (m1g-chk-etab-gate (u8-vec-set-u32 (u8-vec-set-u32 (m1g-clone-base-etab) 14424 0) 14428 0) want-done "m1g ac64 nb=11 tl=0 c=0 accepted")
+    (m1g-chk-etab-gate (u8-vec-set-u32 (u8-vec-set-u32 (m1g-clone-base-etab) 14336 0) 14340 0) want-done "m1g ac64 nb=0 tl=0 c=0 accepted")
+    ;; ehuf_dc64: code >> tl == 0 and tl >= cat for cat <= 11 (unused cat > 11 may have tl=0, code=0).
+    (m1g-chk-etab-gate (u8-vec-set-u32 (u8-vec-set-u32 (m1g-clone-base-etab) 1792 254) 1796 0) 0 "m1g dc64 cat=0 tl=0 c=254 rejected")
+    (m1g-chk-etab-gate (u8-vec-set-u32 (u8-vec-set-u32 (m1g-clone-base-etab) 1792 256) 1796 1) 0 "m1g dc64 cat=0 tl=1 c=256 rejected")
+    (m1g-chk-etab-gate (u8-vec-set-u32 (u8-vec-set-u32 (m1g-clone-base-etab) 1872 0) 1876 0) 0 "m1g dc64 cat=10 tl=0 c=0 rejected")
+    (m1g-chk-etab-gate (u8-vec-set-u32 (u8-vec-set-u32 (m1g-clone-base-etab) 1880 0) 1884 10) 0 "m1g dc64 cat=11 tl=10 c=0 rejected")
+    (m1g-chk-etab-gate (u8-vec-set-u32 (u8-vec-set-u32 (m1g-clone-base-etab) 1888 0) 1892 0) want-done "m1g dc64 cat=12 tl=0 c=0 accepted")
+    (m1g-chk-etab-gate (u8-vec-set-u32 (u8-vec-set-u32 (m1g-clone-base-etab) 1792 0) 1796 0) want-done "m1g dc64 cat=0 tl=0 c=0 accepted")
+    (m1g-chk-etab-gate (u8-vec-set-u32 (u8-vec-set-u32 (m1g-clone-base-etab) 16384 1) 16388 0) 0 "m1g ac64 C nb=0 tl=0 c=1 rejected")
+    (m1g-chk-etab-gate (u8-vec-set-u32 (m1g-clone-base-etab) 18428 27) 0 "m1g ac64 C sym=255 tl=27 rejected")
+    (m1g-chk-etab-gate (u8-vec-set-u32 (u8-vec-set-u32 (m1g-clone-base-etab) 1920 254) 1924 0) 0 "m1g dc64 C cat=0 tl=0 c=254 rejected")
+    (m1g-chk-etab-gate (u8-vec-set-u32 (m1g-clone-base-etab) 2044 28) 0 "m1g dc64 C cat=15 tl=28 rejected")
+    (m1g-chk-etab-gate (u8-vec-set-u32 (m1g-clone-base-etab) 10244 (fxor (fxshl 10 16) 32768)) 0 "m1g nb_val nb=10 val=32768 rejected")
+    0)
+
+  ;; Verifies Wave M1G 256-bit FDCT, MSB 2x branchless Huffman, Q100 |DC|=1024 slow-range, and mode 14 partial-bottom fast encode.
+  (def test-m1g-fast-enc-regressions () -> i64
+    ;; Mode 14 partial-bottom strips (h % 16 in {1, 2, 5, 7, 8}) + odd/aligned widths + Q1..Q100 stress.
+    (chk-m1g-case 32 17 3 'y420 75 "m1g y420 32x17 h%16=1")
+    (chk-m1g-case 48 18 3 'y420 85 "m1g y420 48x18 h%16=2")
+    (chk-m1g-case 64 21 3 'y420 95 "m1g y420 64x21 h%16=5")
+    (chk-m1g-case 32 23 3 'y420 100 "m1g y420 32x23 Q100 |DC|=1024")
+    (chk-m1g-case 64 24 3 'y420 75 "m1g y420 64x24 h%16=8")
+    (chk-m1g-case 32 8 3 'y420 100 "m1g y420 32x8 single-half-row Q100")
+    (chk-m1g-case 16 1 3 'y420 1 "m1g y420 16x1 Q1")
+    (chk-m1g-case 64 48 3 'y444 100 "m1g y444 64x48 Q100")
+    (chk-m1g-case 32 32 1 'gray 100 "m1g gray 32x32 Q100 |DC|=1024")
+    (chk-m1g-case 48 40 3 'y420 50 "m1g y420 48x40 Q50")
+    ;; Hostile etab flt=15 mode=14 Lr5j_dummy regressions: r13=-22 (bc=86) stale-byte leak & r13=0 (bc=64) shl-mod-64 no-op.
+    (let ((want-done (if (jpeg-row-kernel-active?) 1 0)))
+      (m1g-chk-dummy-trigger 127 7 204 204 1 27 1 26 want-done "m1g dummy r13=-22")
+      (m1g-chk-dummy-trigger 0 0 204 255 174762 18 1398101 22 want-done "m1g dummy r13=0")
+      (test-m1g-etab-hygiene want-done))
+    ;; Tight max-output-bytes on mode 14 bottom-half row must fail cleanly with Err.
+    (let* ((n (fx* (fx* 64 24) 3))
+           (pix (m1g-fill-stress (u8-vec-make n 0) 0 n 64 3))
+           (im (match (img/image-make 64 24 3 8 pix) ((res/Ok i) i) ((res/Err e) (error e))))
+           (tight (je/jpeg-encode-opts im (je/jpeg-enc-opts 100 'y420 nil 0 1024))))
+      (h/chk (match tight ((res/Err e) (equal e "jpeg: encoded output exceeds max-output-bytes")) ((res/Ok _) nil))
+           "m1g tight max-output-bytes on partial-bottom"))
+    0)
+
+  ;; Tiles template slice blk[0..blen) across dst[off..end) to build large deterministic >64 MiB frames quickly.
+)
