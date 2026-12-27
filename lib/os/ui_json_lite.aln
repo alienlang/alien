@@ -240,11 +240,8 @@
                            (values nil (json-node "JSON float overflow (non-finite)") start))))
                       ((fx> digits 4300)
                        (values nil (json-node "JSON integer literal exceeds 4300 digits") start))
-                      ((and (fx= p-int p1) (fx<= digits 18))
-                       (let ((iv (if neg (fx- 0 acc) acc)))
-                         (if (and (fx>= iv -1152921504606846976) (fx<= iv 1152921504606846975))
-                           (values t (json-node iv) p-end)
-                           (values t (json-node (int (sub s start p-end))) p-end))))
+                      ;; Eighteen decimal digits always fit in a fixnum.
+                      ((fx<= digits 18) (values t (json-node (if neg (fx- 0 acc) acc)) p-end))
                       (t (values t (json-node (int (sub s start p-end))) p-end))))))))))))
 
   ;; Explicit parser frame for O(1)-stack iterative JSON array and object decoding.
@@ -332,8 +329,8 @@
               (t
                (bind ((ok bool) val (nx i64)) (parse-scalar s i n b)
                  (if (not ok)
-                   (values nil (json-node val) nx r1)
-                   (parse-iter s n max-d 1 nx d r1 (json-node val) stk)))))))))
+                   (values nil val nx r1)
+                   (parse-iter s n max-d 1 nx d r1 val stk)))))))))
       ((null stk) (values t cur i rem))
       (t
        (let ((p (skip-ws s i n)) (rest (cdr stk)))
@@ -372,9 +369,9 @@
          (bind ((ok bool) val (pos i64) (_rem i64))
                (parse-iter s n max-d 0 (skip-ws s 0 n) 0 (max-nodes) (json-node 0) nil)
            (cond
-             ((not ok) (cons nil (json-node val)))
+             ((not ok) (cons nil val))
              ((not (fx= (skip-ws s pos n) n)) (cons nil (json-node "trailing characters after JSON value")))
-             (t (cons t (json-node val)))))))))
+             (t (cons t val))))))))
 
   ;; Alias for parse-capped matching lib/json.aln (parse-capped always rejects duplicate object keys).
   (def (parse-unique-capped v) ((s str) (cap i64)) -> (ParseResult v)
@@ -382,19 +379,13 @@
 
   ;; Append one JSON-escaped special byte (`"`, `\`, or control < 32) into !strbuf.
   (def- push-esc ((out !strbuf) (b i64)) -> !strbuf
-    (case b
-      (34 (strbuf-push-str! out "\\\""))
-      (92 (strbuf-push-str! out "\\\\"))
-      (8  (strbuf-push-str! out "\\b"))
-      (12 (strbuf-push-str! out "\\f"))
-      (10 (strbuf-push-str! out "\\n"))
-      (13 (strbuf-push-str! out "\\r"))
-      (9  (strbuf-push-str! out "\\t"))
-      (else
-       (let ((hx "0123456789abcdef"))
-         (strbuf-push-byte!
-           (strbuf-push-byte! (strbuf-push-str! out "\\u00") (byte hx (fxshr b 4)))
-           (byte hx (fxand b 15)))))))
+    (let ((ch (case b (34 34) (92 92) (8 98) (12 102) (10 110) (13 114) (9 116) (else 0))))
+      (if (fx> ch 0)
+        (strbuf-push-u16! out (fxor 92 (fxshl ch 8)))
+        (let ((hx "0123456789abcdef"))
+          (strbuf-push-byte!
+            (strbuf-push-byte! (strbuf-push-str! out "\\u00") (byte hx (fxshr b 4)))
+            (byte hx (fxand b 15)))))))
 
   ;; Enforce the 64 MiB output cap incrementally so oversized payloads fail before unbounded growth.
   (def- check-out-cap! ((out !strbuf)) -> !strbuf
@@ -413,20 +404,16 @@
   ;; Serialize an exact integer (fixnum or BigInt <= 4300 digits) into !strbuf, matching lib/json.aln.
   (def- (write-int a) ((raw-val a) (out !strbuf)) -> !strbuf
     (let ((val (json-node raw-val)))
-      (cond
-        ((fixnump val) (check-out-cap! (strbuf-push-i64! out val)))
-        ((and (>= val -1152921504606846976) (<= val 1152921504606846975))
-         (check-out-cap! (strbuf-push-str! out (number-to-string val))))
-        (t
-         (let ((neg (< val 0)))
-           (if (if neg
-                 (> val -340282366920938463463374607431768211456)
-                 (< val 340282366920938463463374607431768211456))
-             (check-out-cap! (strbuf-push-str! out (number-to-string val)))
-             (let ((bound (pow-int-loop 10 4300 1)))
-               (if (if neg (> val (- 0 bound)) (< val bound))
-                 (check-out-cap! (strbuf-push-str! out (number-to-string val)))
-                 (error "json/stringify: integer exceeds 4300 digits")))))))))
+      (if (fixnump val)
+        (check-out-cap! (strbuf-push-i64! out val))
+        (let ((neg (< val 0)))
+          (if (or (if neg
+                    (> val -340282366920938463463374607431768211456)
+                    (< val 340282366920938463463374607431768211456))
+                  (let ((bound (pow-int-loop 10 4300 1)))
+                    (if neg (> val (- 0 bound)) (< val bound))))
+            (check-out-cap! (strbuf-push-str! out (number-to-string val)))
+            (error "json/stringify: integer exceeds 4300 digits"))))))
 
   ;; Append valid UTF-8 s[i..n) with JSON escapes and closing `"` into !strbuf.
   (def- write-esc-loop ((s str) (i i64) (j i64) (n i64) (out !strbuf)) -> !strbuf
@@ -486,11 +473,9 @@
         ((stringp val) (write-quoted val out))
         ((fixnump val) (strbuf-push-i64! out val))
         ((numberp val) (write-int val out))
-        ((eq val 'json-null) (strbuf-push-u32! out 1819047278))
-        ((eq val 'json-true) (strbuf-push-u32! out 1702195828))
+        ((or (eq val 'json-null) (null val)) (strbuf-push-u32! out 1819047278))
+        ((or (eq val 'json-true) (eq val t)) (strbuf-push-u32! out 1702195828))
         ((eq val 'json-false) (strbuf-push-byte! (strbuf-push-u32! out 1936482662) 101))
-        ((null val) (strbuf-push-u32! out 1819047278))
-        ((eq val t) (strbuf-push-u32! out 1702195828))
         ((f64p val)
          (if (f64-finite-p val) (strbuf-push-str! out (f64->str val)) (strbuf-push-u32! out 1819047278)))
         ((symbolp val) (write-quoted (str val) out))

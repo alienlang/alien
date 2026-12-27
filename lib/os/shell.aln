@@ -126,10 +126,6 @@
   (def- member-s ((x str) (xs (list str))) -> bool
     (and (not (null xs)) (or (equal x (car xs)) (member-s x (cdr xs)))))
 
-  ;; True when dom_id is already present in entries.
-  (def- has-dom-p ((es (list UiShellEntry)) (dom i64)) -> bool
-    (and (not (null es)) (or (fx= (uishellentry-dom-id (car es)) dom) (has-dom-p (cdr es) dom))))
-
   ;; Collect skeletons of all entries in es.
   (def- entry-skels ((es (list UiShellEntry)) (acc (list str))) -> (list str)
     (if (null es) acc (entry-skels (cdr es) (cons (prof/os-ui-prof-skeleton (uishellentry-name (car es))) acc))))
@@ -149,11 +145,10 @@
       ((fx= (uishellentry-dom-id (car es)) dom) (car es))
       (t (find-dom-loop (cdr es) dom))))
 
-  ;; True when (x, y) lies inside [rx, rx + rw) x [ry, ry + rh) without 61-bit overflow.
-  (def- in-box ((x i64) (y i64) (rx i64) (ry i64) (rw i64) (rh i64)) -> bool
-    (and (fx> rw 0) (fx> rh 0) (fx>= x rx) (fx>= y ry)
-         (if (and (fx>= x 0) (fx< rx 0)) (and (fx< x rw) (fx> rx (fx- x rw))) (fx< (fx- x rx) rw))
-         (if (and (fx>= y 0) (fx< ry 0)) (and (fx< y rh) (fx> ry (fx- y rh))) (fx< (fx- y ry) rh))))
+  ;; Return the domain in a layout slot, or zero when no entry occupies it.
+  (def- slot-dom ((sh UiShell) (i i64)) -> i64
+    (let ((entry (nth-entry (uishell-entries sh) i)))
+      (if (null entry) 0 (uishellentry-dom-id entry))))
 
   ;; Rebuild UiShell preserving fixed-skels and dock presentation state while updating launcher/entries/grants.
   (def- shell-with ((sh UiShell) (es (list UiShellEntry)) (open bool) (sel i64) (pres bool) (pus i64) (pseq i64)
@@ -222,7 +217,7 @@
     (cond
       ((or (not (ui/os-ui-valid-id-p dom)) (fx< dom (UI-INSTALLED-DOM-MIN)))
        (res/Err "ERR_ARG: installed dom_id out of allocated range"))
-      ((has-dom-p (uishell-entries sh) dom) (res/Err "ERR_EXIST: dom_id already registered"))
+      ((not (null (os-shell-entry-for-dom sh dom))) (res/Err "ERR_EXIST: dom_id already registered"))
       ((not (install-holder-tc-ok-p holder trust-class))
        (res/Err "ERR_PERM: installed holder and trust class mismatch"))
       ((not (prof/os-ui-prof-name-valid-p name)) (res/Err "ERR_ARG: invalid display name"))
@@ -264,7 +259,7 @@
         (fx/ (fx- screen-w margin2) step))))
 
   ;; Screen rectangle [x, y, 112, 112] of launcher tile index idx on screen-w with strip height strip-h.
-  ;; Saturates large column/row products against 61-bit fixnum wraparound.
+  ;; The grid width bounds x. Saturate y before 61-bit fixnum overflow.
   (def os-shell-tile-rect ((screen-w i64) (strip-h i64) (idx i64)) -> (vec i64)
     (let* ((ii (max-i 0 idx))
            (cols (os-shell-grid-cols screen-w))
@@ -272,8 +267,7 @@
            (margin (UI-LAUNCHER-MARGIN))
            (max-i61 1152921504606846975)
            (c (fxmod ii cols)) (r (fx/ ii cols))
-           (c-cap (fx/ (fx- max-i61 margin) step))
-           (x (if (fx> c c-cap) max-i61 (fx+ margin (fx* c step))))
+           (x (fx+ margin (fx* c step)))
            (sh (max-i 0 strip-h))
            (y0 (if (fx> sh (fx- max-i61 margin)) max-i61 (fx+ sh margin)))
            (r-cap (fx/ (fx- max-i61 y0) step))
@@ -283,45 +277,38 @@
   ;; Hit-test launcher point (x, y) clipped to [0, screen-w) x [strip-h, screen-h - UI-DOCK-H): returns bound
   ;; dom_id when launcher is open and (x, y) hits an in-viewport 112 x 112 tile, else 0.
   (def os-shell-launcher-hit ((sh UiShell) (screen-w i64) (screen-h i64) (strip-h i64) (x i64) (y i64)) -> i64
-    (if (or (not (uishell-launcher-open sh))
-            (fx<= screen-w 0) (fx< screen-h (UI-DOCK-H)) (fx< strip-h 0)
-            (fx> screen-w (ui/UI-MAX-ID)) (fx> screen-h (ui/UI-MAX-ID)) (fx> strip-h (ui/UI-MAX-ID))
-            (fx< x 0) (fx>= x screen-w) (fx< y strip-h) (fx>= y (fx- screen-h (UI-DOCK-H))))
-      0
-      (launcher-hit-loop (uishell-entries sh) screen-w (fx- screen-h (UI-DOCK-H)) strip-h x y 0)))
-
-  ;; Loop behind os-shell-launcher-hit.
-  (def- launcher-hit-loop ((es (list UiShellEntry)) (sw i64) (max-y i64) (sh i64) (x i64) (y i64) (i i64)) -> i64
-    (if (null es)
-      0
-      (let* ((rc (os-shell-tile-rect sw sh i))
-             (rx (vec-ref rc 0)) (ry (vec-ref rc 1)) (rw (vec-ref rc 2)) (rh (vec-ref rc 3)))
-        (if (and (fx<= (fx+ rx rw) sw) (fx<= (fx+ ry rh) max-y) (in-box x y rx ry rw rh))
-          (uishellentry-dom-id (car es))
-          (launcher-hit-loop (cdr es) sw max-y sh x y (fx+ i 1))))))
+    (let ((margin (UI-LAUNCHER-MARGIN)))
+      (if (or (not (uishell-launcher-open sh)) (fx< strip-h 0) (fx< screen-h (UI-DOCK-H))
+              (fx> screen-w (ui/UI-MAX-ID)) (fx> screen-h (ui/UI-MAX-ID)) (fx> strip-h (ui/UI-MAX-ID))
+              (fx< x margin) (fx>= x screen-w) (fx< y (fx+ strip-h margin))
+              (fx>= y (fx- screen-h (UI-DOCK-H))))
+        0
+        (let* ((step (UI-LAUNCHER-STEP-PX)) (tile (UI-LAUNCHER-TILE-PX)) (bottom (fx- screen-h (UI-DOCK-H)))
+               (dx (fx- x margin)) (dy (fx- y (fx+ strip-h margin)))
+               (ox (fxmod dx step)) (oy (fxmod dy step))
+               (col (fx/ dx step)) (row (fx/ dy step)) (cols (os-shell-grid-cols screen-w)))
+          ;; Require the entire tile to fit, and reject indices outside the fixnum range.
+          (if (or (fx>= ox tile) (fx>= oy tile) (fx>= col cols)
+                  (fx> (fx+ (fx- x ox) tile) screen-w) (fx> (fx+ (fx- y oy) tile) bottom)
+                  (fx> row (fx/ (fx- 1152921504606846975 col) cols)))
+            0
+            (slot-dom sh (fx+ (fx* row cols) col)))))))
 
   ;; Hit-test dock point (x, y) inside bottom band [screen-h - UI-DOCK-H, screen-h) clipped to [0, screen-w).
   (def os-shell-dock-hit ((sh UiShell) (screen-w i64) (screen-h i64) (x i64) (y i64)) -> i64
     (if (or (fx<= screen-w 0) (fx< screen-h (UI-DOCK-H))
             (fx> screen-w (ui/UI-MAX-ID)) (fx> screen-h (ui/UI-MAX-ID)))
       (DOCK-HIT-NONE)
-      (let ((dy (fx- screen-h (UI-DOCK-H))))
+      (let ((top (fx- screen-h (fx- (UI-DOCK-H) 6))) (w (UI-DOCK-BTN-W)))
         (cond
-          ((or (fx< x 0) (fx>= x screen-w) (fx< y dy) (fx>= y screen-h)) (DOCK-HIT-NONE))
-          ((and (fx<= (fx+ 8 (UI-DOCK-BTN-W)) screen-w)
-                (in-box x y 8 (fx+ dy 6) (UI-DOCK-BTN-W) (fx- (UI-DOCK-H) 12)))
-           (DOCK-HIT-LAUNCHER))
-          (t (dock-hit-loop (uishell-entries sh) screen-w dy x y 0))))))
-
-  ;; Loop behind os-shell-dock-hit.
-  (def- dock-hit-loop ((es (list UiShellEntry)) (sw i64) (dy i64) (x i64) (y i64) (i i64)) -> i64
-    (if (null es)
-      (DOCK-HIT-NONE)
-      (let ((bx (fx+ 80 (fx* i 72))))
-        (if (and (fx<= (fx+ bx (UI-DOCK-BTN-W)) sw)
-                 (in-box x y bx (fx+ dy 6) (UI-DOCK-BTN-W) (fx- (UI-DOCK-H) 12)))
-          (uishellentry-dom-id (car es))
-          (dock-hit-loop (cdr es) sw dy x y (fx+ i 1))))))
+          ((or (fx< x 8) (fx>= x screen-w) (fx< y top) (fx>= y (fx- screen-h 6))) (DOCK-HIT-NONE))
+          ((fx< x 80)
+           (if (and (fx< x (fx+ 8 w)) (fx<= (fx+ 8 w) screen-w)) (DOCK-HIT-LAUNCHER) (DOCK-HIT-NONE)))
+          (t
+           (let ((ox (fxmod (fx- x 80) 72)))
+             (if (and (fx< ox w) (fx<= (fx+ (fx- x ox) w) screen-w))
+               (slot-dom sh (fx/ (fx- x 80) 72))
+               (DOCK-HIT-NONE))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Launcher/dock presentation, navigation and Root 11 matched activation

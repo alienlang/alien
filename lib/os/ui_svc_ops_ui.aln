@@ -5,7 +5,7 @@
 
 (module os.ui_svc_ops_ui
   (export
-    os-ui-svc-inspect-page os-ui-svc-check-watchdog-gap os-ui-svc-host-prefilter
+    os-ui-svc-inspect-page os-ui-svc-check-watchdog-gap os-ui-svc-watchdog-state os-ui-svc-host-prefilter
     dispatch-surface-ops)
 
   (import os.ui_svc_state :as s)
@@ -114,28 +114,42 @@
       ((fx>= now 0) (fx> now (fx+ prev stall)))
       (t (fx> (fx- now prev) stall))))
 
-  ;; Separately committed scheduling-gap prelude run before every kernel entry.
+  ;; Reset queued input and presentation state after a scheduling gap.
+  (def- reset-after-gap ((st s/UiKernelState) (now-ms i64) (wall-ms i64)) -> s/UiKernelState
+    (let* ((foc (s/uikernelstate-focus st))
+           (foc1 (s/foc-bump foc (s/kernelfocusrecord-dom foc) (s/kernelfocusrecord-gen foc)
+                             (s/kernelfocusrecord-surface foc) (s/kernelfocusrecord-surf-epoch foc)
+                             (fx+ (s/kernelfocusrecord-accepted-evidence-gen foc) 1) (s/kernelfocusrecord-secure-mode foc)))
+           (lg1 (cop/os-consent-ledger-bump-lock-evidence (s/uikernelstate-ledger st) now-ms))
+           (mp (s/pause-all-media (map-keys (med/uimediabroker-sessions (s/uikernelstate-media st)))
+                                  (med/os-media-revoke-all-permits (s/uikernelstate-media st)) (s/uikernelstate-effects st)))
+           (qs1 (s/reset-all-queues (map-keys (s/uikernelstate-queues st)) (s/uikernelstate-queues st)))
+           (st0 (io/os-ui-svc-derive-cancel-all
+                  (s/st-set-gestures (s/st-set-f (s/st-set-f (s/st-set-media (s/st-set-ledger st lg1) (car mp)) 5 foc1) 19 qs1)
+                                     (inp/os-input-gestures-new)) 0))
+           (pf1 (s/make-uipresfacts (s/uipresfacts-fseq (s/uikernelstate-pres-facts st0))
+                                    (s/uipresfacts-ms (s/uikernelstate-pres-facts st0)) nil nil))
+           (st1 (s/st-set-draw (s/st-set-effects (s/st-set-f (s/st-set-clocks st0 now-ms now-ms wall-ms wall-ms) 28 pf1) (cdr mp))
+                               (s/uikernelstate-pending-draw-id st0) (s/uikernelstate-pending-draw-written st0) t t)))
+      (v2/os-ui-v2-clip-wipe st1)))
+
+  ;; Check the monotonic and wall clock gaps against the same stall limit.
+  (def- watchdog-gap-p ((st s/UiKernelState) (now-ms i64) (wall-ms i64) (stall i64)) -> bool
+    (or (clock-gap-p now-ms (s/uikernelstate-watchdog-ms st) stall)
+        (clock-gap-p wall-ms (s/uikernelstate-watchdog-wall-ms st) stall)))
+
+  ;; Update the clocks on steady ticks and reset state after a gap.
+  (def- watchdog-update ((st s/UiKernelState) (now-ms i64) (wall-ms i64) (gap bool)) -> s/UiKernelState
+    (if gap (reset-after-gap st now-ms wall-ms) (s/st-set-clocks st now-ms now-ms wall-ms wall-ms)))
+
+  ;; Run the prelude for callers that only consume the updated kernel state.
+  (def os-ui-svc-watchdog-state ((st s/UiKernelState) (now-ms i64) (wall-ms i64) (stall i64)) -> s/UiKernelState
+    (watchdog-update st now-ms wall-ms (watchdog-gap-p st now-ms wall-ms stall)))
+
+  ;; Run the prelude and report whether it detected a scheduling gap.
   (def os-ui-svc-check-watchdog-gap ((st s/UiKernelState) (now-ms i64) (wall-ms i64) (present-stall-ms i64)) -> (pair s/UiKernelState bool)
-    (let ((gap (or (clock-gap-p now-ms (s/uikernelstate-watchdog-ms st) present-stall-ms)
-                   (clock-gap-p wall-ms (s/uikernelstate-watchdog-wall-ms st) present-stall-ms))))
-      (if (not gap)
-        (cons (s/st-set-clocks st now-ms now-ms wall-ms wall-ms) nil)
-        (let* ((foc (s/uikernelstate-focus st))
-               (foc1 (s/foc-bump foc (s/kernelfocusrecord-dom foc) (s/kernelfocusrecord-gen foc)
-                                 (s/kernelfocusrecord-surface foc) (s/kernelfocusrecord-surf-epoch foc)
-                                 (fx+ (s/kernelfocusrecord-accepted-evidence-gen foc) 1) (s/kernelfocusrecord-secure-mode foc)))
-               (lg1 (cop/os-consent-ledger-bump-lock-evidence (s/uikernelstate-ledger st) now-ms))
-               (mp (s/pause-all-media (map-keys (med/uimediabroker-sessions (s/uikernelstate-media st)))
-                                      (med/os-media-revoke-all-permits (s/uikernelstate-media st)) (s/uikernelstate-effects st)))
-               (qs1 (s/reset-all-queues (map-keys (s/uikernelstate-queues st)) (s/uikernelstate-queues st)))
-               (st0 (io/os-ui-svc-derive-cancel-all
-                      (s/st-set-gestures (s/st-set-f (s/st-set-f (s/st-set-media (s/st-set-ledger st lg1) (car mp)) 5 foc1) 19 qs1)
-                                         (inp/os-input-gestures-new)) 0))
-               (pf1 (s/make-uipresfacts (s/uipresfacts-fseq (s/uikernelstate-pres-facts st0))
-                                        (s/uipresfacts-ms (s/uikernelstate-pres-facts st0)) nil nil))
-               (st1 (s/st-set-draw (s/st-set-effects (s/st-set-f (s/st-set-clocks st0 now-ms now-ms wall-ms wall-ms) 28 pf1) (cdr mp))
-                                   (s/uikernelstate-pending-draw-id st0) (s/uikernelstate-pending-draw-written st0) t t)))
-          (cons (v2/os-ui-v2-clip-wipe st1) t)))))
+    (let ((gap (watchdog-gap-p st now-ms wall-ms present-stall-ms)))
+      (cons (watchdog-update st now-ms wall-ms gap) gap)))
 
   ;; Handle ui_host_present strict variant table (write-cut, report, cancelled; settle-once).
   (def- host-present-op ((st s/UiKernelState) (args (vec any))) -> (pair s/UiKernelState s/UiOutcome)
