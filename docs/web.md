@@ -282,7 +282,7 @@ For HS256 tokens, double-submit CSRF, OAuth2 PKCE and rate limiting without the 
 
 ### Opt-in response compression and request decoding
 
-- **Route-audited response compression ([`web.compress`](../lib/web/compress.aln)):**
+- **Route-audited response compression ([`web.compress`](../lib/web/compress_mods/compress.aln)):**
   - Configure a validated `CompressCfg` and a method-qualified route audit from `route-inventory`; unclassified routes never compress.
   - `CompressPublic` asserts the response is identical across clients and secret-free (the only policy that permits HTML). `CompressExplicitOptInNoSecrets` allows private or `no-store` non-HTML responses while still refusing credentials, sensitive headers, CSRF markers, and `no-transform` (a marker scan is not a proof of safety).
 - **Middleware placement:** install `mw-compress` outside the router as the sole owner of `GET` and `HEAD` validators.
@@ -290,7 +290,7 @@ For HS256 tokens, double-submit CSRF, OAuth2 PKCE and rate limiting without the 
 - **Content negotiation & validators:**
   - The shared negotiator joins repeated `Accept-Encoding` fields, excludes `q=0`, and picks identity for absent, empty, or oversized input (sending identity rather than `406` when no offered coding is acceptable).
   - Eligible responses merge `Vary: Accept-Encoding` even when sent uncompressed. `EtagWeaken` shares one weak validator; `EtagVariantHash` hashes exact encoded bytes. Compression strips the identity body's `Content-Length`, `Content-Digest`, and `Repr-Digest` from headers and trailers.
-- **Bounded request decoding ([`web.compress_req`](../lib/web/compress_req.aln)):**
+- **Bounded request decoding ([`web.compress_req`](../lib/web/compress_mods/compress_req.aln)):**
   - Install `mw-decompress-req` after rate admission and never inside `with-arena` (the same arena rule applies to `req-decode` and `req-decode-body`, using trap mode 0 or 3). Reject active codings in pre-body hooks that bypass the decoder.
   - Refuses stacked codings; accepts one gzip member, one non-skippable zstd frame, or (when opted in via `CodingBr` in `ReqDecodeCfg.allow`, off by default in `req-decode-cfg-default`) one RFC 7932 Brotli stream via [`brotli`](../lib/compressors_mods/brotli.aln), enforcing input, output, window, ratio, and work limits.
   - **Ratio & block caps:** the default 100:1 ratio can reject legitimate repetitive bodies with `413` (output cap floor: 64 bytes). Data blocks cap at `1 + cap / 1024`; empty stored/fixed DEFLATE flush blocks do not spend the empty table-building budget. After decoding, the middleware sets one decoded `Content-Length` and strips `Transfer-Encoding` and old digests.
@@ -315,7 +315,7 @@ In-memory assets also support byte ranges and precompressed variants:
   - Multi-range, malformed or reversed specs, and two or more `Range` field lines (RFC 9110 5.3 joins them into one multi-range list), fall back to a full `200`, and so does an `If-Range` that is weak or does not match the strong ETag.
   - A non-zero suffix range of an empty asset is satisfiable per RFC 9110 but has no `206` form, so it also gets the full `200`; `bytes=-0` and every `S-` or `S-E` range of an empty asset get `416`. `static-parse-byte-range` returns the `ByteRange` ADT (`RangeValid`, `RangeUnsatisfiable`, `RangeIgnore`) for your own handlers.
 - **Pre-compressed br, zstd and gzip:**
-  - [`static-bundle-add-precompressed`](../lib/web/compress_static.aln) builds gzip and verifies offline zstd variants against registered in-memory identity bytes; [`static-bundle-add-precompressed-br`](../lib/web/compress_static.aln) verifies offline Brotli variants via [`brotli`](../lib/compressors_mods/brotli.aln) (`brotli-decompress-limits`).
+  - [`static-bundle-add-precompressed`](../lib/web/compress_mods/compress_static.aln) builds gzip and verifies offline zstd variants against registered in-memory identity bytes; [`static-bundle-add-precompressed-br`](../lib/web/compress_mods/compress_static.aln) verifies offline Brotli variants via [`brotli`](../lib/compressors_mods/brotli.aln) (`brotli-decompress-limits`).
   - Only strictly smaller variants that decode byte-identically are registered (with strong tags of their encoded bytes); a verified variant that is not smaller removes any prior variant of that coding without affecting siblings.
   - `static-bundle-add-encoded` (deprecated for `br`; prefer `static-bundle-add-precompressed-br`) attaches an unverified variant with a derived weak tag such as `W/"v1-js-br"`, which never satisfies `If-Range`. `static-bundle-add-encoded-tagged` instead accepts a distinct strong tag whose byte accuracy is the caller's responsibility.
   - **Bounded-chunk streaming compression ([`web.compress_stream`](../lib/web/compress_stream.aln)):** affine `!record` `CStream` (`cstream-new`, `cstream-push!`, `cstream-finish!`) over `deflate/deflate-compress-chunk` across 1..65,535-byte chunks with zero spurious empty blocks.
@@ -1075,11 +1075,11 @@ pub fn main() -> list<?str> {
 
 Three strictly opt-in production batteries provide compression, bounded caching, and GCRA rate limiting (see [the production batteries design](designs/web/alien-web-wave7-design.md)):
 
-- **BREACH-safe compression & conditional HTTP ([`web.http_cond`](../lib/web/http_cond.aln), [`web.compress_core`](../lib/web/compress_core.aln), [`web.conditional`](../lib/web/conditional.aln), `web.compress`, `web.compress_static`, `web.compress_req`):**
+- **BREACH-safe compression & conditional HTTP ([`web.http_cond`](../lib/web/http_cond.aln), [`web.compress_core`](../lib/web/compress_mods/compress_core.aln), [`web.conditional`](../lib/web/conditional.aln), `web.compress`, `web.compress_static`, `web.compress_req`):**
   - Shared RFC 9110 `Accept-Encoding` negotiation, canonical `Vary` merging, strict entity-tag parsing (`if-list-parse`), and `cond-eval` / `cond-write-plan`.
   - Dynamic response compression (`mw-compress`) runs only on audited routes (`CompressPublic` or `CompressExplicitOptInNoSecrets`) above a non-overridable BREACH floor (refusing auth/cookie/secret headers, `no-transform`, and the seven wire CSRF markers). Never stack `mw-compress` with `mw-conditional` or `mw-gzip`.
   - Bounded request decoding (`mw-decompress-req` / `req-decode-body`) caps compressed bytes, decoded bytes, expansion ratio, empty dynamic blocks, and single-member/single-frame structure.
-- **Bounded S3-FIFO/TTL cache & HTTP response caching ([`web.cache_core`](../lib/web/cache_core.aln), [`web.cache_http`](../lib/web/cache_http.aln), [`web.cache`](../lib/web/cache.aln)):**
+- **Bounded S3-FIFO/TTL cache & HTTP response caching ([`web.cache_core`](../lib/web/cache_mods/cache_core.aln), [`web.cache_http`](../lib/web/cache_http.aln), [`web.cache`](../lib/web/cache_mods/cache.aln)):**
   - Fixed-K two-actor slot-gate shell (`cache-start`, `cache-get!`, `cache-put!`, `cache-del!`, `cache-purge!`, `cache-stop`) with zero per-call actor spawns or monitors, dual-half slot liveness probes on bind and recycle, hard shard mailbox bounds (`K + persist-window + 64`), and fail-closed `/proc/self/environ` limit checks.
   - `web.cache_http` provides validated `Cache-Control` construction (`cache-control-build`), `response-cache-validate` (`max-value-bytes`, per-principal `authz` + `realm`, explicit `HEAD` overlap), length-framed HTTP keys, binary `AWC1` envelopes, and zero-`!dyn` middleware macros (`mw-response-cache`, `cache-with-response-cache`).
   - `CacheShared` refuses credentials, TLS peer certificates, `Set-Cookie`, secret markers, CSP nonces, `private`, `no-store`, `no-cache`, `max-age=0`, and pre-encoded responses; `CachePerPrincipal` runs `authz` before lookup and never persists entries; `HEAD` hits a `GET` entry only when `head-equivalent-to-get = t` and never populates the cache.
