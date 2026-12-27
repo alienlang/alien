@@ -523,6 +523,89 @@
       (gen-sparse-score-go (fx+ k 1)
                            (strbuf-push-str! s2 (gen-prng 0 23936 (fx+ 31337 (fx* k 101)) nil (strbuf-new 23936)))))))
 
+;; Generates n biased PRNG bytes with all 256 byte values seeded once and 75% concentrated in [shift..shift+31].
+(def- gen-biased-256-go ((i i64) (n i64) (shift i64) (st i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((nx (lcg st))
+           (v (fxshr nx 16))
+           (b (cond
+                ((fx< i 256) i)
+                ((fx< (fxand v 3) 3) (fxand (fx+ shift (fxand (fxshr v 2) 31)) 255))
+                (t (fxand (fxshr v 2) 255)))))
+      (gen-biased-256-go (fx+ i 1) n shift nx (strbuf-push-byte! sb b)))))
+
+;; Builds the C1 reused-workspace regression stream: 2 stored blocks (131 KiB) + dynamic nlen=286 block crossing the
+;; 196,608-byte chunk-flush seam (reusing w2) + short-nlen dynamic block (all 256 bytes, no long matches) + repeating
+;; 1,024-byte random motif (0 hits in 512B windows -> stays route 3 and hits length-258 matches inside d2-scan).
+(def- gen-c1-stale-nlen () -> str
+  (let* ((b12 (gen-prng 0 131068 9001 nil (strbuf-new 131068)))
+         (m300 (gen-prng 0 300 9002 nil (strbuf-new 300)))
+         (b3 (cat (gen-prng 0 1000 9003 nil (strbuf-new 1000)) m300
+                  (gen-prng 0 724 9004 nil (strbuf-new 724)) m300
+                  (gen-prng 0 65000 9005 nil (strbuf-new 65000))))
+         (b4 (gen-biased-256-go 0 75000 0 9006 (strbuf-new 75000)))
+         (b5 (rep (gen-prng 0 1024 9007 nil (strbuf-new 1024)) 128)))
+    (cat b12 b3 b4 b5)))
+
+;; Verifies C1 stale-tail regression: route-3 dispatch, str + into! round-trip, and compact compressed size (< 290 KiB).
+(def- c1-stale-nlen-ok? ((cx z/DeflateCtx)) -> bool
+  (let* ((s (gen-c1-stale-nlen))
+         (st (ext/repeat-stat s (len s)))
+         (c (z/deflate-compress-level s 6)))
+    (and (fx< st 96) (fx< (len c) 290000) (level-roundtrip-ok? s 6 cx))))
+
+;; Verifies H2 multi-regime sparse->dense->random->sparse and sparse-alphabet-shift transitions stay compact and valid.
+(def- h2-multi-regime-ok? ((cx z/DeflateCtx)) -> bool
+  (let* ((sp1 (gen-biased-256-go 0 98304 0 8101 (strbuf-new 98304)))
+         (dns (rep (gen-prng 0 1024 8102 nil (strbuf-new 1024)) 192))
+         (rnd (gen-prng 0 131072 8103 nil (strbuf-new 131072)))
+         (sp2 (gen-biased-256-go 0 98304 128 8104 (strbuf-new 98304)))
+         (multi (cat sp1 dns rnd sp2))
+         (alpha (cat sp1 (gen-biased-256-go 0 229376 128 8105 (strbuf-new 229376))))
+         (cm (z/deflate-compress-level multi 6))
+         (ca (z/deflate-compress-level alpha 6)))
+    (and (fx< (ext/repeat-stat multi (len multi)) 96)
+         (fx< (ext/repeat-stat alpha (len alpha)) 96)
+         (fx< (len cm) 305000)
+         (fx< (len ca) 285000)
+         (level-roundtrip-ok? multi 6 cx)
+         (level-roundtrip-ok? alpha 6 cx))))
+
+;; Appends n PRNG bytes drawn from byte values 0..199 only and returns the builder.
+(def- push-alpha200! ((i i64) (n i64) (st i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n) sb
+    (let ((nx (lcg st)))
+      (push-alpha200! (fx+ i 1) n nx (strbuf-push-byte! sb (fxmod (fxshr nx 16) 200))))))
+
+;; Appends k records of 420 fresh bytes plus the 200-byte motif slice (k mod 48), so every match lies 29,760 bytes back.
+(def- gen-cross-block-go ((k i64) (end i64) (motif str) (sb !strbuf)) -> str
+  (if (fx>= k end) (strbuf-to-str sb)
+    (let* (((s1 !strbuf) (push-alpha200! 0 420 (fx+ 52001 (fx* k 7919)) sb)) (o (fx* (fxmod k 48) 200)))
+      (gen-cross-block-go (fx+ k 1) end motif (strbuf-push-str! s1 (sub motif o (fx+ o 200)))))))
+
+;; Verifies that blocks whose 200-symbol alphabet makes direct emit decline keep the trained hash table: a fresh table
+;; per block loses the first ~30 KiB of matches in each block and exceeds the bound (390,288 and 392,940 B vs 375,934 B).
+(def- sparse-alpha-cross-block-ok? ((cx z/DeflateCtx)) -> bool
+  (let* ((motif (strbuf-to-str (push-alpha200! 0 9600 52000 (strbuf-new 9600))))
+         (s (gen-cross-block-go 0 800 motif (strbuf-new 496000)))
+         (c (z/deflate-compress-level s 6))
+         ((u !u8-vec) (z/deflate-compress-into! s 6 (u8-vec-make 0 0))))
+    (and (fx= (len s) 496000)
+         (fx< (ext/repeat-stat s (len s)) 96)
+         (fx< (len c) 377500)
+         (fx< (z/deflate-into-len u) 377500)
+         (level-roundtrip-ok? s 6 cx))))
+
+;; Verifies the direct-emit range guard at the 64 KiB tail minimum and at the 29-bit position limit shared with s2-run.
+(def- d2-fits-bounds-ok? () -> bool
+  (and (ext/d2-fits? 65536 0)
+       (not (ext/d2-fits? 65535 0))
+       (not (ext/d2-fits? 200000 134465))
+       (ext/d2-fits? 536870652 536805116)
+       (not (ext/d2-fits? 536870653 0))
+       (not (ext/d2-fits? 536870912 536800000))
+       (not (ext/d2-fits? 700000000 536870912))))
+
 ;; Checks that L6 framed, -into!, and batch all match want bit-identically and round-trip to plain.
 (def- l6-dispatch-parity-ok? ((plain str) (want str) (cx z/DeflateCtx)) -> bool
   (let* ((framed (z/deflate-compress-level plain 6))
@@ -622,8 +705,12 @@
                           (l6-dispatch-parity-ok? near200k (dp/enc-dp-l6-str near200k "" "") cx)) t24))
          (t26 (check "r4-l6-sparse-score-floor-dp-dispatch"
                      (and (fx= (len sparse96k) 98304) (fx= sp-hits 1356) (fx< sp-st 8192)
-                          (l6-dispatch-parity-ok? sparse96k (dp/enc-dp-l6-str sparse96k "" "") cx)) t25)))
-    t26))
+                          (l6-dispatch-parity-ok? sparse96k (dp/enc-dp-l6-str sparse96k "" "") cx)) t25))
+         (t27 (check "r5-2way-c1-stale-nlen-tail" (c1-stale-nlen-ok? cx) t26))
+         (t28 (check "r5-2way-h2-multi-regime-transitions" (h2-multi-regime-ok? cx) t27))
+         (t29 (check "r6-2way-sparse-alphabet-cross-block" (sparse-alpha-cross-block-ok? cx) t28))
+         (t30 (check "r6-2way-direct-emit-position-guard" (d2-fits-bounds-ok?) t29)))
+    t30))
 
 ;; Formats failed check labels into a single space-separated string.
 (def- fmt-fails ((xs (list str)) (acc str)) -> str
