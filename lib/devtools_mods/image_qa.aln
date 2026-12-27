@@ -103,10 +103,6 @@
   (def- clamp-u8 ((v i64)) -> i64
     (cond ((fx< v 0) 0) ((fx> v 255) 255) (t v)))
 
-  ;; Absolute difference between two fixnum values.
-  (def- abs-diff ((a i64) (b i64)) -> i64
-    (if (fx>= a b) (fx- a b) (fx- b a)))
-
   ;; Minimum of two fixnums.
   (def- min-i ((a i64) (b i64)) -> i64
     (if (fx<= a b) a b))
@@ -196,6 +192,12 @@
   (def- f64-le-p ((a f64) (b f64)) -> bool
     (or (f64< a b) (f64= a b)))
 
+  ;; Load one pixel as a little-endian RGBA word, with alpha 255 for RGB8.
+  (def- rgba-at ((buf u8-vec) (off i64) (ch i64)) -> i64
+    (if (fx= ch 4)
+      (u8-vec-u32-at buf off)
+      (fxor (u8-vec-u16-at buf off) (fxor (fxshl (u8-vec-ref buf (fx+ off 2)) 16) 4278190080))))
+
   ;; Tail-recursive single-pass pixel statistics scan across RGB8/RGBA8 pixel bytes.
   (def- inspect-loop ((buf u8-vec) (off i64) (tot i64) (ch i64)
                       (min-l i64) (max-l i64) (sum-l i64) (sum-sq i64)
@@ -237,14 +239,11 @@
   ;; Bounded crop
   ;; ---------------------------------------------------------------------------
 
-  ;; Copy h scanline rows from src into affine dst for a bounded crop rectangle.
-  (def- crop-rows-loop ((dst !u8-vec) (src u8-vec) (srow i64) (drow i64) (xoff i64)
-                        (y0 i64) (row i64) (h i64)) -> u8-vec
-    (if (fx>= row h)
+  ;; Copy h scanline rows from src into affine dst via native u8-vec-copy.
+  (def- copy-rows-2d ((dst !u8-vec) (doff i64) (drow i64) (src u8-vec) (soff i64) (srow i64) (wbytes i64) (h i64)) -> !u8-vec
+    (if (fx<= h 0)
       dst
-      (let ((soff (fx+ (fx* (fx+ y0 row) srow) xoff))
-            (doff (fx* row drow)))
-        (crop-rows-loop (u8-vec-copy dst doff src soff drow) src srow drow xoff y0 (fx+ row 1) h))))
+      (copy-rows-2d (u8-vec-copy dst doff src soff wbytes) (fx+ doff drow) drow src (fx+ soff srow) srow wbytes (fx- h 1))))
 
   ;; Extract a strictly bounds-checked rectangular crop from an RGB8 or RGBA8 image.
   (def crop ((im img/Image) (x i64) (y i64) (w i64) (h i64)) -> (res/Result img/Image str)
@@ -265,8 +264,8 @@
               ((res/Ok tot)
                (let* ((srow (fx* iw ch))
                       (drow (fx* w ch))
-                      (xoff (fx* x ch))
-                      (out (crop-rows-loop (u8-vec-make tot 0) (img/image-bytes im) srow drow xoff y 0 h)))
+                      (soff (fx+ (fx* y srow) (fx* x ch)))
+                      (out (copy-rows-2d (u8-vec-make tot 0) 0 drow (img/image-bytes im) soff srow drow h)))
                  (img/image-make w h ch 8 out))))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -391,28 +390,20 @@
                        (min-i (diffacc-min-x acc) x0) (min-i (diffacc-min-y acc) y0)
                        (max-i (diffacc-max-x acc) x1) (max-i (diffacc-max-y acc) y1))))))
 
-  ;; Load pixel i as a little-endian RGBA word, with alpha 255 for RGB8. A macro keeps the load inside the loop.
-  ;; Every read is bounds-checked and stays inside the pixel's own ch bytes.
-  (defmacro pixel-word (buf i ch)
-    `(if (fx= ,ch 4)
-       (u8-vec-u32-at ,buf (fx* ,i 4))
-       (fxor (u8-vec-u16-at ,buf (fx* ,i 3))
-             (fxor (fxshl (u8-vec-ref ,buf (fx+ (fx* ,i 3) 2)) 16) 4278190080))))
-
-  ;; Spread the four channels of a pixel word into 16-bit lanes (R, B, G, A), so one integer operation handles all four.
+  ;; Spread a pixel into 16-bit lanes (R, B, G, A) by keeping alternating bytes from the original and shifted words.
   (def- spread-chans ((p i64)) -> i64
-    (fxor (fxand p 16711935) (fxshl (fxand p 4278255360) 24)))
+    (fxand (fxor p (fxshl p 24)) 71777214294589695))
 
   ;; Lane-wise absolute difference. Bit 8 of a lane of (a + 256 - b) is clear when a < b, and those lanes are negated.
   (def- lane-abs-diff ((a i64) (b i64)) -> i64
     (let* ((d (fx- (fxor a 72058693566333184) b))
-           (lt (fxxor (fxand (fxshr d 8) 281479271743489) 281479271743489)))
-      (fxand (fx+ (fxxor d (fx- (fxshl lt 9) lt)) lt) 71777214294589695)))
+           (neg (fxand (fxxor d 72058693566333184) 72058693566333184))
+           (lo (fxshr neg 8)))
+      (fxand (fx+ (fxxor d (fx- neg lo)) lo) 71777214294589695)))
 
-  ;; Sum of the four lanes of v (at most 1020).
+  ;; Gather the lane sum (at most 1020) in the high lane. The low ten bits of that lane survive fixnum wraparound.
   (def- lane-sum ((v i64)) -> i64
-    (let ((t (fx+ v (fxshr v 32))))
-      (fxand (fx+ t (fxshr t 16)) 2047)))
+    (fxand (fxshr (fx* v 281479271743489) 48) 1023))
 
   ;; Largest lane of v.
   (def- lane-max ((v i64)) -> i64
@@ -427,116 +418,105 @@
   (def- lane-over-p ((v i64) (lim i64)) -> bool
     (not (fx= (fxand (fx+ v lim) 72058693566333184) 0)))
 
-  ;; Scan pixels [i..end) of row y and fold them into acc. Totals stay in scalar arguments, so only a row that differs
-  ;; allocates. lim and top are limit words for the threshold and for the largest delta so far. first is -1 until a
-  ;; pixel exceeds the threshold, and row0 is the index of the row's first pixel.
-  (def- exact-row-loop ((ba u8-vec) (bb u8-vec) (ca i64) (cb i64) (mask i64) (lim i64) (i i64) (end i64)
-                        (top i64) (dsum i64) (cnt i64) (first i64) (last i64)
-                        (row0 i64) (y i64) (acc DiffAcc)) -> DiffAcc
+  ;; Inline the bounds-checked pixel load with a constant stride for each layout.
+  (defmacro pixel-word (buf i ch)
+    `(if (fx= ,ch 4)
+       (u8-vec-u32-at ,buf (fxshl ,i 2))
+       (let ((off# (fx+ ,i (fxshl ,i 1))))
+         (fxor (u8-vec-u16-at ,buf off#)
+               (fxor (fxshl (u8-vec-ref ,buf (fx+ off# 2)) 16) 4278190080)))))
+
+  ;; Scan pixels [i..end) of row y and record the totals and changed bounds once per row.
+  (def- exact-row-loop ((ba u8-vec) (bb u8-vec) (ca i64) (cb i64) (mask i64) (lim i64)
+                        (i i64) (end i64) (top i64) (dsum i64)
+                        (cnt i64) (first i64) (last i64) (row0 i64) (y i64) (acc DiffAcc)) -> DiffAcc
     (if (fx>= i end)
-      (let ((pmax (fx- 255 (fxand top 255))))
-        (cond
-          ((fx= dsum 0) acc)
-          ((fx= cnt 0) (acc-record-change acc 0 y 0 y pmax dsum 0 nil))
-          (t (acc-record-change acc (fx- first row0) y (fx- last row0) y pmax dsum cnt t))))
+      (if (fx= dsum 0)
+        acc
+        (acc-record-change acc (fx- first row0) y (fx- last row0) y (fx- 255 (fxand top 255)) dsum cnt (fx> cnt 0)))
       (let ((pa (fxand (pixel-word ba i ca) mask))
-            (pb (fxand (pixel-word bb i cb) mask)))
+            (pb (fxand (pixel-word bb i cb) mask))
+            (ni (fx+ i 1)))
         (if (fx= pa pb)
-          (exact-row-loop ba bb ca cb mask lim (fx+ i 1) end top dsum cnt first last row0 y acc)
+          (exact-row-loop ba bb ca cb mask lim ni end top dsum cnt first last row0 y acc)
           (let* ((d (lane-abs-diff (spread-chans pa) (spread-chans pb)))
                  (nsum (fx+ dsum (lane-sum d)))
                  (ntop (if (lane-over-p d top) (lane-limit (lane-max d)) top)))
             (if (lane-over-p d lim)
-              (exact-row-loop ba bb ca cb mask lim (fx+ i 1) end ntop nsum (fx+ cnt 1)
+              (exact-row-loop ba bb ca cb mask lim ni end ntop nsum (fx+ cnt 1)
                               (if (fx< first 0) i first) i row0 y acc)
-              (exact-row-loop ba bb ca cb mask lim (fx+ i 1) end ntop nsum cnt first last row0 y acc)))))))
+              (exact-row-loop ba bb ca cb mask lim ni end ntop nsum cnt first last row0 y acc)))))))
 
-  ;; Exact diff scan across rows [y..h) of a wide image. Rows with equal bytes in a shared layout are skipped whole.
-  ;; Clearing the alpha byte through mask makes pixels that differ only in excluded alpha compare equal.
-  (def- wide-diff-loop ((ba u8-vec) (bb u8-vec) (w i64) (h i64) (ca i64) (cb i64)
+  ;; Scan rows [y..h), skipping wide rows with identical bytes in the same layout.
+  (def- exact-diff-rows ((ba u8-vec) (bb u8-vec) (w i64) (h i64) (ca i64) (cb i64)
                         (mask i64) (lim i64) (y i64) (acc DiffAcc)) -> DiffAcc
     (if (fx>= y h)
       acc
-      (let ((row0 (fx* y w))
-            (row-b (fx* w ca)))
-        (if (and (fx= ca cb) (u8-vec-eq-range ba (fx* y row-b) bb (fx* y row-b) row-b))
-          (wide-diff-loop ba bb w h ca cb mask lim (fx+ y 1) acc)
-          (wide-diff-loop ba bb w h ca cb mask lim (fx+ y 1)
+      (let* ((row0 (fx* y w))
+             (oa (fx* row0 ca))
+             (ra (fx* w ca)))
+        (if (and (fx>= w 8) (fx= ca cb) (u8-vec-eq-range ba oa bb oa ra))
+          (exact-diff-rows ba bb w h ca cb mask lim (fx+ y 1) acc)
+          (exact-diff-rows ba bb w h ca cb mask lim (fx+ y 1)
                           (exact-row-loop ba bb ca cb mask lim row0 (fx+ row0 w)
                                           (lane-limit (diffacc-max-delta acc)) 0 0 -1 -1 row0 y acc))))))
 
-  ;; Exact diff of a narrow image, one pixel at a time. Rows are too short here to repay the setup in exact-row-loop.
-  (def- narrow-diff-loop ((ba u8-vec) (bb u8-vec) (w i64) (h i64) (ca i64) (cb i64)
-                          (inc-a bool) (thresh i64) (x i64) (y i64) (acc DiffAcc)) -> DiffAcc
-    (cond
-      ((fx>= y h) acc)
-      ((fx>= x w) (narrow-diff-loop ba bb w h ca cb inc-a thresh 0 (fx+ y 1) acc))
-      (t
-       (let* ((idx (fx+ (fx* y w) x))
-              (oa (fx* idx ca))
-              (ob (fx* idx cb))
-              (dr (abs-diff (u8-vec-ref ba oa) (u8-vec-ref bb ob)))
-              (dg (abs-diff (u8-vec-ref ba (fx+ oa 1)) (u8-vec-ref bb (fx+ ob 1))))
-              (db (abs-diff (u8-vec-ref ba (fx+ oa 2)) (u8-vec-ref bb (fx+ ob 2))))
-              (da (if inc-a
-                    (abs-diff (if (fx= ca 4) (u8-vec-ref ba (fx+ oa 3)) 255)
-                              (if (fx= cb 4) (u8-vec-ref bb (fx+ ob 3)) 255))
-                    0))
-              (pm (max-i (max-i dr dg) (max-i db da)))
-              (ds (fx+ (fx+ dr dg) (fx+ db da)))
-              (acc2 (acc-record-change acc x y x y pm ds 1 (fx> pm thresh))))
-         (narrow-diff-loop ba bb w h ca cb inc-a thresh (fx+ x 1) y acc2)))))
-
-  ;; Exact diff of two validated images. Both loops give the same totals. Below 8 pixels per row, the per-row setup
-  ;; costs more than the wide loop saves when every pixel differs.
+  ;; Exact diff of two validated images with whole-buffer identical fast path.
   (def- exact-diff ((ba u8-vec) (bb u8-vec) (w i64) (h i64) (ca i64) (cb i64)
                     (inc-a bool) (thresh i64) (init DiffAcc)) -> DiffAcc
-    (if (fx< w 8)
-      (narrow-diff-loop ba bb w h ca cb inc-a thresh 0 0 init)
-      (wide-diff-loop ba bb w h ca cb (if inc-a 4294967295 16777215) (lane-limit thresh) 0 init)))
+    (if (and (fx= ca cb) (u8-vec-eq-range ba 0 bb 0 (fx* (fx* w h) ca)))
+      init
+      (exact-diff-rows ba bb w h ca cb (if inc-a 4294967295 16777215) (lane-limit thresh) 0 init)))
 
-  ;; Sum channel c values inside block [x0..x1) x [y0..y1) for one image buffer (alpha defaults to 255 for RGB8).
-  (def- block-chan-sum ((buf u8-vec) (w i64) (ch i64) (c i64) (x0 i64) (x1 i64) (y0 i64) (y1 i64)
-                        (x i64) (y i64) (acc i64)) -> i64
-    (cond
-      ((fx>= y y1) acc)
-      ((fx>= x x1) (block-chan-sum buf w ch c x0 x1 y0 y1 x0 (fx+ y 1) acc))
-      (t
-       (let ((v (if (and (fx= c 3) (fx= ch 3))
-                  255
-                  (u8-vec-ref buf (fx+ (fx* (fx+ (fx* y w) x) ch) c)))))
-         (block-chan-sum buf w ch c x0 x1 y0 y1 (fx+ x 1) y (fx+ acc v))))))
+  ;; Accumulate the RGBA lane sums of a block row without unrolling pixel loads.
+  (def- block-row-sum ((buf u8-vec) (off i64) (end i64) (ch i64) (acc i64)) -> i64
+    (if (fx>= off end)
+      acc
+      (block-row-sum buf (fx+ off ch) end ch (fx+ acc (spread-chans (rgba-at buf off ch))))))
 
-  ;; Rounded integer mean delta between two 4x4 block sums over cnt pixels.
-  (def- block-mean-delta ((sa i64) (sb i64) (cnt i64)) -> i64
-    (let ((ma (fx/ (fx+ (fxshl sa 1) cnt) (fxshl cnt 1)))
-          (mb (fx/ (fx+ (fxshl sb 1) cnt) (fxshl cnt 1))))
-      (abs-diff ma mb)))
+  ;; Accumulate the four lane sums across a block of up to 4x4 pixels (max 4080 per lane).
+  (def- block-sum ((buf u8-vec) (off i64) (row-b i64) (span i64) (ch i64) (rem i64) (acc i64)) -> i64
+    (if (fx<= rem 0)
+      acc
+      (block-sum buf (fx+ off row-b) row-b span ch (fx- rem 1)
+                 (block-row-sum buf off (fx+ off span) ch acc))))
 
-  ;; 4x4 anti-aliasing-tolerant block diff loop across all 4x4 tiles covering [0..w) x [0..h).
-  (def- aa-diff-loop ((ba u8-vec) (bb u8-vec) (w i64) (h i64) (ca i64) (cb i64)
+  ;; Round the mean of each packed 16-bit lane of sums for a partial block.
+  (def- block-means ((sums i64) (cnt i64) (shift i64) (acc i64)) -> i64
+    (if (fx>= shift 64)
+      acc
+      (let ((mean (fx/ (fx+ (fxand sums 65535) (fxshr cnt 1)) cnt)))
+        (block-means (fxshr sums 16) cnt (fx+ shift 16) (fxor acc (fxshl mean shift))))))
+
+  ;; Full blocks round by adding eight to every lane and shifting all lanes together.
+  (def- mean-lanes ((sums i64) (cnt i64) (mask i64)) -> i64
+    (fxand (if (fx= cnt 16) (fxshr (fx+ sums 2251834173947912) 4) (block-means sums cnt 0 0)) mask))
+
+  ;; Unified 4x4 AA-tolerant block diff loop across [0..w) x [0..h), skipping equal 4-row bands via u8-vec-eq-range.
+  (def- aa-diff-loop ((ba u8-vec) (bb u8-vec) (w i64) (h i64) (ca i64) (cb i64) (ra i64) (rb i64)
                       (inc-a bool) (thresh i64) (x0 i64) (y0 i64) (acc DiffAcc)) -> DiffAcc
     (cond
       ((fx>= y0 h) acc)
-      ((fx>= x0 w) (aa-diff-loop ba bb w h ca cb inc-a thresh 0 (fx+ y0 4) acc))
+      ((fx>= x0 w) (aa-diff-loop ba bb w h ca cb ra rb inc-a thresh 0 (fx+ y0 4) acc))
+      ((and (fx= x0 0) (fx= ca cb)
+            (u8-vec-eq-range ba (fx* y0 ra) bb (fx* y0 ra) (fx* (fx- (min-i (fx+ y0 4) h) y0) ra)))
+       (aa-diff-loop ba bb w h ca cb ra rb inc-a thresh 0 (fx+ y0 4) acc))
       (t
        (let* ((x1 (min-i (fx+ x0 4) w))
               (y1 (min-i (fx+ y0 4) h))
-              (cnt (fx* (fx- x1 x0) (fx- y1 y0)))
-              (dr (block-mean-delta (block-chan-sum ba w ca 0 x0 x1 y0 y1 x0 y0 0)
-                                    (block-chan-sum bb w cb 0 x0 x1 y0 y1 x0 y0 0) cnt))
-              (dg (block-mean-delta (block-chan-sum ba w ca 1 x0 x1 y0 y1 x0 y0 0)
-                                    (block-chan-sum bb w cb 1 x0 x1 y0 y1 x0 y0 0) cnt))
-              (db (block-mean-delta (block-chan-sum ba w ca 2 x0 x1 y0 y1 x0 y0 0)
-                                    (block-chan-sum bb w cb 2 x0 x1 y0 y1 x0 y0 0) cnt))
-              (da (if inc-a
-                    (block-mean-delta (block-chan-sum ba w ca 3 x0 x1 y0 y1 x0 y0 0)
-                                      (block-chan-sum bb w cb 3 x0 x1 y0 y1 x0 y0 0) cnt)
-                    0))
-              (bm (max-i (max-i dr dg) (max-i db da)))
-              (dsum (fx* cnt (fx+ (fx+ dr dg) (fx+ db da))))
-              (acc2 (acc-record-change acc x0 y0 (fx- x1 1) (fx- y1 1) bm dsum cnt (fx> bm thresh))))
-         (aa-diff-loop ba bb w h ca cb inc-a thresh (fx+ x0 4) y0 acc2)))))
+              (bw (fx- x1 x0))
+              (bh (fx- y1 y0))
+              (cnt (fx* bw bh))
+              (sa (block-sum ba (fx+ (fx* y0 ra) (fx* x0 ca)) ra (fx* bw ca) ca bh 0))
+              (sb (block-sum bb (fx+ (fx* y0 rb) (fx* x0 cb)) rb (fx* bw cb) cb bh 0)))
+         (if (fx= sa sb)
+           (aa-diff-loop ba bb w h ca cb ra rb inc-a thresh (fx+ x0 4) y0 acc)
+           (let* ((mask (if inc-a 71777214294589695 1095233372415))
+                  (d (lane-abs-diff (mean-lanes sa cnt mask) (mean-lanes sb cnt mask)))
+                  (bm (lane-max d))
+                  (bsum (fx* (lane-sum d) cnt)))
+             (aa-diff-loop ba bb w h ca cb ra rb inc-a thresh (fx+ x0 4) y0
+                           (acc-record-change acc x0 y0 (fx- x1 1) (fx- y1 1) bm bsum cnt (fx> bm thresh)))))))))
 
   ;; Convert a completed DiffAcc into a public DiffReport.
   (def- finish-diff-report ((w i64) (h i64) (aa bool) (cmp-ch i64) (acc DiffAcc)) -> DiffReport
@@ -573,6 +553,7 @@
                       (acc (if aa
                              (aa-diff-loop (img/image-bytes a) (img/image-bytes b) w h
                                            (img/image-channels a) (img/image-channels b)
+                                           (fx* w (img/image-channels a)) (fx* w (img/image-channels b))
                                            inc-a thresh 0 0 init)
                              (exact-diff (img/image-bytes a) (img/image-bytes b) w h
                                          (img/image-channels a) (img/image-channels b)

@@ -567,11 +567,22 @@
         (p/LNil)
         (p/LCons (deep-shrink-rose (fx- k 1)) (lambda () -> (p/LSeq (p/Rose i64)) (p/LNil)))))))
 
-;; Verifies O(1) stack depth under Wasm32 --wasm-no-tail-call for deep sexp-render and deep shrink walks.
+;; True when s is an atomic Sexp (not a list, vector, dotted pair, or quote).
+(def- sexp-atom-p ((x p/Sexp)) -> bool
+  (match x
+    ((p/SexpInt _) t)
+    ((p/SexpF64 _) t)
+    ((p/SexpStr _) t)
+    ((p/SexpSym _) t)
+    (_ nil)))
+
+;; Verifies O(1) stack depth under Wasm32 --wasm-no-tail-call for deep sexp-render, negative-size sexp atoms, and shrinks.
 (def- wasm-stack-checks ((fails (list str))) -> (list str)
   (let* ((deep-s (p/sexp-render (build-deep-sexp 1500 (p/SexpInt "7"))))
          (dot-empty (p/sexp-render (p/SexpDot nil (p/SexpSym "x"))))
          (dot-pair (p/sexp-render (p/SexpDot (list (p/SexpInt "1") (p/SexpInt "2")) (p/SexpInt "3"))))
+         (neg-atoms (and (all-p sexp-atom-p (p/gen-sample (p/gen-resize -25 (p/gen-sexp-tree)) 7 50))
+                         (all-p sexp-atom-p (p/gen-sample (p/gen-resize -1000 (p/gen-sexp-tree)) 9 50))))
          (gen (lambda ((_r p/PropRng) (_s i64)) -> (p/Rose i64) (deep-shrink-rose 2000)))
          (pc (p/prop-for-all "deep-shrink" gen (lambda ((_x i64)) -> bool nil)))
          (cfg (p/propconfig-with-shrink-budget (p/prop-config 1 1) 2500))
@@ -581,6 +592,7 @@
         (and (fx= (len deep-s) 3001) (fx= (byte deep-s 0) 40) (fx= (byte deep-s 1500) 55) (fx= (byte deep-s 3000) 41)))
       (check "sexp-render preserves SexpDot empty and multi-item shapes"
         (and (equal dot-empty "x") (equal dot-pair "(1 2 . 3)")))
+      (check "gen-sexp-tree produces atoms for negative sizes (d <= 0)" neg-atoms)
       (check "prop-check greedy shrink handles 2000 steps in O(1) stack"
         (and (eq (p/propreport-status rep) 'fail)
              (fx= (p/propreport-shrink-steps rep) 2000)

@@ -281,20 +281,47 @@
          (_15 (assert-eq "arity on Type error classifies as arity_error"
                          "arity_error" (dj/classify-code "Arity mismatch: Type error expects 2, got 1")))
          (_16 (assert-eq "type error in Unbound variable classifies as type_error"
-                         "type_error" (dj/classify-code "Type error in Unbound variable: expected i64"))))
+                         "type_error" (dj/classify-code "Type error in Unbound variable: expected i64")))
+         ;; 11. `(def (defmacro ...))` and `(def (|defmacro| ...))` decline lexical fallback -> 0:0.
+         (j-dm1 (dj/compiler-error-to-json "LispError: Type error in foo: mismatch\n"
+                                           "dm1.aln" "(def (defmacro a) 1) (def foo () 2)"))
+         (_17 (assert-diag-json "(def (defmacro a) ...) declines with 0:0" j-dm1 "dm1.aln" 0 0 "type_error" "Type error in foo"))
+         (j-dm2 (dj/compiler-error-to-json "LispError: Type error in foo: mismatch\n"
+                                           "dm2.aln" "(def (|defmacro| a) 1) (def foo () 2)"))
+         (_18 (assert-diag-json "(def (|defmacro| a) ...) declines with 0:0" j-dm2 "dm2.aln" 0 0 "type_error" "Type error in foo"))
+         ;; 12. Arrow line failing strict arrow parse falls back to Pass 2 SOL parsing.
+         (sp-arr-fb (dj/parse-span "--> foo.aln:1:2: extra"))
+         (_19 (assert-eq "arrow fallback found" t (dj/spanhit-found sp-arr-fb)))
+         (_20 (assert-eq "arrow fallback file" "--> foo.aln" (dj/spanhit-file sp-arr-fb)))
+         (_21 (assert-eq "arrow fallback line" 1 (dj/spanhit-line sp-arr-fb)))
+         (_22 (assert-eq "arrow fallback col" 2 (dj/spanhit-col sp-arr-fb))))
     t))
 
-;; Test O(N) offset-based prefix stripping on 8,192 stacked `error: ` prefixes (< 50 ms).
+;; Test O(N) prefix stripping, 100k non-matching lines in parse-span, and 6k backticks in locate-def.
 (def- test-unit-stacked-prefix-linear () -> bool !io
   (let* ((stacked (cat (repeat-str "error: " 8192 nil) "real.aln:12:4: err"))
          (t0 (sys-time-ns))
          (sp (dj/parse-span stacked))
-         (el-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+         (el-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (lines100k (repeat-str "ordinary non-matching compiler output line\n" 100000 nil))
+         (t1 (sys-time-ns))
+         (sp2 (dj/parse-span lines100k))
+         (el2-ms (fx/ (fx- (sys-time-ns) t1) 1000000))
+         (bt6k (cat (repeat-str "`x " 6000 nil) "(def foo () 1)"))
+         (t2 (sys-time-ns))
+         (r-bt (dj/parse-compiler-error "error: Type mismatch in foo" "bt.aln" bt6k))
+         (el3-ms (fx/ (fx- (sys-time-ns) t2) 1000000))
+         (d-bt (car (dj/diagreport-diagnostics r-bt))))
     (assert-eq "8192 stacked error: prefixes found" t (dj/spanhit-found sp))
     (assert-eq "8192 stacked error: prefixes file" "real.aln" (dj/spanhit-file sp))
     (assert-eq "8192 stacked error: prefixes line" 12 (dj/spanhit-line sp))
     (assert-eq "8192 stacked error: prefixes col" 4 (dj/spanhit-col sp))
-    (assert-true (cat "8192 stacked error: prefixes O(N) <50ms (got " (str el-ms) "ms)") (fx< el-ms 50))))
+    (assert-true (cat "8192 stacked error: prefixes O(N) <50ms (got " (str el-ms) "ms)") (fx< el-ms 50))
+    (assert-eq "100k non-matching lines parse-span miss" nil (dj/spanhit-found sp2))
+    (assert-true (cat "100k non-matching lines O(N) <200ms (got " (str el2-ms) "ms)") (fx< el2-ms 200))
+    (assert-eq "6k backticks locate-def line" 1 (dj/diag-line d-bt))
+    (assert-eq "6k backticks locate-def col" 18006 (dj/diag-col d-bt))
+    (assert-true (cat "6k backticks locate-def O(N) <100ms (got " (str el3-ms) "ms)") (fx< el3-ms 100))))
 
 ;; Test unambiguous fallback rules (no false blame on arity or unbound_variable) and UTF-8 JSON sanitization.
 (def- test-unit-no-false-blame-and-utf8 () -> bool

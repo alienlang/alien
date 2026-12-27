@@ -6,7 +6,7 @@
 (module devtools.prof_text
   (export digit-p ws-p skip-ws trim-end starts-p ends-p has-p split-lines-loop split-byte last-index last-byte
           count-byte last-component sep1 uint-loop hex-val hex-loop parse-hex pad-left pad-right cap59 sat-add
-          mul-div-pos utf8-len utf8-enc nonchar-p escape clean-p clean-name fit-label dec-uint list-to-vec word4 eq4 skip-plain at-byte)
+          mul-div-pos utf8-len utf8-enc nonchar-p escape push-escape! line-end clean-end clean-p clean-name fit-end fit-label dec-uint list-to-vec word7 eq7 plain-end at-byte)
 
   ;; UTF-8 text of U+FFFD as one string literal, built at compile time because the source is ASCII.
   (defmacro fffd () (bytes-concat (list (bytes-byte 239) (bytes-byte 191) (bytes-byte 189))))
@@ -41,12 +41,15 @@
   (def has-p ((s str) (needle str)) -> bool
     (fx>= (string-find s needle 0) 0))
 
+  ;; Index of the LF that ends the line at i, or n.
+  (def line-end ((s str) (i i64) (n i64)) -> i64
+    (let ((j (bytes-find-byte s i 10))) (if (fx< j 0) n j)))
+
   ;; Collects the lines of s[i..n), dropping one trailing CR per line.
   (def split-lines-loop ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
     (if (fx>= i n)
       (reverse acc)
-      (let* ((j0 (bytes-find-byte s i 10))
-             (j (if (fx< j0 0) n j0))
+      (let* ((j (line-end s i n))
              (e (if (and (fx> j i) (fx= (byte s (fx- j 1)) 13)) (fx- j 1) j)))
         (split-lines-loop s (fx+ j 1) n (cons (sub s i e) acc)))))
 
@@ -179,21 +182,22 @@
            (div-wide (fx- r room) lo tt (fx- bit 1) (fx+ (fx+ q q) 1))
            (div-wide (fx+ r (fx- tt room)) lo tt (fx- bit 1) (fx+ q q)))))))
 
-  ;; Little-endian word of the next 4 bytes of s[i..n), with zero bytes past n.
-  (def word4 ((s str) (i i64) (n i64)) -> i64
-    (if (fx<= (fx+ i 4) n) (bytes-u32-at s i) (tail4 s i n)))
-
-  ;; word4 for fewer than 4 remaining bytes.
-  (def- tail4 ((s str) (i i64) (n i64)) -> i64
+  ;; Little-endian word of the next 7 bytes of s[i..n), a fixnum without boxing, with zero bytes past n
+  ;; (i is at most n).
+  (def word7 ((s str) (i i64) (n i64)) -> i64
     (cond
-      ((fx>= n 4) (fxshr (bytes-u32-at s (fx- n 4)) (fx* 8 (fx- (fx+ i 4) n))))
-      ((fx>= i n) 0)
-      (t (fxor (byte s i) (fxshl (tail4 s (fx+ i 1) n) 8)))))
+      ((fx<= (fx+ i 7) n) (bytes-u56-at s i))
+      ((fx>= n 7) (fxshr (bytes-u56-at s (fx- n 7)) (fx* 8 (fx- (fx+ i 7) n))))
+      (t (tail7 s i n))))
+
+  ;; Little-endian word of the bytes s[i..n), fewer than 7.
+  (def- tail7 ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) 0 (fxor (byte s i) (fxshl (tail7 s (fx+ i 1) n) 8))))
 
   ;; Length of the RFC 3629 UTF-8 sequence at s[i] (1 for ASCII), or 0 when invalid or truncated: one masked compare
   ;; checks the lead and continuation bits, then lead byte b and second byte c exclude overlongs, surrogates and > U+10FFFF.
   (def utf8-len ((s str) (i i64) (n i64)) -> i64
-    (let* ((w (word4 s i n))
+    (let* ((w (word7 s i n))
            (b (fxand w 255))
            (c (fxand w 65280)))
       (cond
@@ -234,80 +238,81 @@
       ((fx= b 34) "&quot;")
       (t "&#39;")))
 
-  ;; Escapes s[seg..n) into reversed chunks, where i is the first character at or after seg that needs it.
-  (def- esc-loop ((s str) (seg i64) (i i64) (n i64) (json bool) (acc (list str))) -> (list str)
-    (if (fx>= i n)
-      (cons (sub s seg n) acc)
-      (let* ((b (byte s i))
-             (nx (fx+ i (if (and (fx>= b 128) (fx= (utf8-len s i n) 3)) 3 1))))
-        (esc-loop s nx (plain-end s nx n json) n json (cons (esc-text b json) (cons (sub s seg i) acc))))))
+  ;; Appends s[i..n) escaped for a JSON string body or for XML text and quoted attributes, one plain run at a time.
+  (def push-escape! ((sb !strbuf) (s str) (i i64) (n i64) (json bool)) -> !strbuf
+    (let* ((j (plain-end s i n json))
+           ((s1 !strbuf) (strbuf-push-slice! sb s i j)))
+      (if (fx>= j n)
+        s1
+        (let ((b (byte s j)))
+          (push-escape! (strbuf-push-str! s1 (esc-text b json)) s (fx+ j (if (and (fx>= b 128) (fx= (utf8-len s j n) 3)) 3 1)) n
+                        json)))))
 
-  ;; Copy of s escaped for a JSON string body or for XML text and quoted attributes (s itself when nothing needs it).
+  ;; Copy of s escaped by push-escape! (s itself when nothing needs it).
   (def escape ((s str) (json bool)) -> str
-    (let* ((n (len s))
-           (i (plain-end s 0 n json)))
-      (if (fx>= i n) s (string-join (reverse (esc-loop s 0 i n json nil)) ""))))
+    (let ((n (len s)))
+      (if (fx>= (plain-end s 0 n json) n) s (strbuf-to-str (push-escape! (strbuf-new (fx+ n 16)) s 0 n json)))))
 
-  ;; High bits mark the bytes of the 4-byte word w that equal the byte repeated in pat (exact up to the first match).
-  (def eq4 ((w i64) (pat i64)) -> i64
-    (let ((x (fxxor w pat))) (fxand (fx- x 16843009) (fxxor x -1))))
+  ;; High bits mark the bytes of the 7-byte word w that equal the byte repeated in pat (exact up to the first match).
+  (def eq7 ((w i64) (pat i64)) -> i64
+    (let ((x (fxxor w pat))) (fxand (fx- x 282578800148737) (fxxor x -1))))
 
-  ;; High bits mark the bytes of the 4-byte word w outside printable ASCII (32..126), exact up to the first one.
-  (def- ctl4 ((w i64)) -> i64
-    (fxor w (fxor (fx- w 538976288) (fx+ w 16843009))))
+  ;; High bits mark the bytes of the 7-byte word w outside printable ASCII (32..126), exact up to the first one.
+  (def- ctl7 ((w i64)) -> i64
+    (fxor w (fxor (fx- w 9042521604759584) (fx+ w 282578800148737))))
 
-  ;; Index (>= n when there is none) of the first byte of s[i..n) that is a control, DEL, non-ASCII or special to the
-  ;; format, using 4-byte fixnum SWAR (& and ' differ in bit 0, < and > in bit 1).
-  (def skip-plain ((s str) (i i64) (n i64) (json bool)) -> i64
+  ;; Index of the first character of s[i..n) that needs escaping, or n, using 7-byte fixnum SWAR (& and ' differ in bit 0,
+  ;; < and > in bit 1): DEL is kept in JSON, tab, LF and CR in XML.
+  (def plain-end ((s str) (i i64) (n i64) (json bool)) -> i64
     (if (fx>= i n)
       n
-      (let* ((w (word4 s i n))
-             (m (fxand (fxor (fxor (ctl4 w) (eq4 w 572662306))
+      (let* ((w (word7 s i n))
+             (m (fxand (fxor (fxor (ctl7 w) (eq7 w 9607679205057058))
                              (if json
-                               (eq4 w 1549556828)
-                               (fxor (eq4 (fxor w 16843009) 656877351) (eq4 (fxor w 33686018) 1044266558))))
-                       2155905152)))
-        (if (fx= m 0) (skip-plain s (fx+ i 4) n json) (fx+ i (fxshr (i64-ctz m) 3))))))
+                               (eq7 w 25997249613683804)
+                               (fxor (eq7 (fxor w 282578800148737) 11020573205800743)
+                                     (eq7 (fxor w 565157600297474) 17519885609221694))))
+                       36170086419038336)))
+        (if (fx= m 0)
+          (plain-end s (fx+ i 7) n json)
+          (let ((j (fx+ i (fxshr (i64-ctz m) 3))))
+            (if (fx>= j n)
+              n
+              (let* ((b (byte s j))
+                     (k (cond
+                          ((fx>= b 128) (utf8-len s j n))
+                          ((if json (fx= b 127) (ws-p b)) 1)
+                          (t 0))))
+                (if (or (fx= k 0) (and (fx= k 3) (not json) (nonchar-p s j))) j (plain-end s (fx+ j k) n json)))))))))
 
-  ;; Index of the first character of s[i..n) that needs escaping, or n: DEL is kept in JSON, tab, LF and CR in XML.
-  (def- plain-end ((s str) (i i64) (n i64) (json bool)) -> i64
-    (if (fx>= i n)
-      n
-      (let ((b (byte s i)))
-        (if (fx< b 128)
-          (let ((j (skip-plain s i n json)))
-            (if (and (fx= j i) (not (if json (fx= b 127) (ws-p b)))) i (plain-end s (if (fx= j i) (fx+ i 1) j) n json)))
-          (let ((k (utf8-len s i n)))
-            (if (or (fx= k 0) (and (fx= k 3) (not json) (nonchar-p s i))) i (plain-end s (fx+ i k) n json)))))))
-
-  ;; Replaces control characters (C0 bytes, DEL and the U+0080..U+009F C1 controls) of s[seg..n) with '?' and invalid
-  ;; UTF-8 with U+FFFD, collecting reversed chunks; i is the first such character at or after seg.
-  (def- clean-loop ((s str) (seg i64) (i i64) (acc (list str))) -> (list str)
-    (if (fx>= i (len s))
-      (cons (sub s seg (len s)) acc)
-      (let* ((k (utf8-len s i (len s)))
-             (nx (fx+ i (if (fx= k 2) 2 1))))
-        (clean-loop s nx (clean-end s nx (len s) (len s)) (cons (if (fx= k 0) (fffd) "?") (cons (sub s seg i) acc))))))
+  ;; Appends s[i..n) with control characters (C0 bytes, DEL and the U+0080..U+009F C1 controls) replaced by '?' and invalid
+  ;; UTF-8 by U+FFFD.
+  (def- push-clean! ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+    (let* ((j (clean-end s i n n))
+           ((s1 !strbuf) (strbuf-push-slice! sb s i (if (fx< j n) j n))))
+      (if (fx>= j n)
+        s1
+        (let ((k (utf8-len s j n)))
+          (push-clean! (strbuf-push-str! s1 (if (fx= k 0) (fffd) "?")) s (fx+ j (if (fx= k 2) 2 1)) n)))))
 
   ;; True when the valid 2-byte UTF-8 sequence at s[i] is a C1 control (U+0080..U+009F): terminals that honour 8-bit
   ;; controls treat U+009B and U+009D like ESC [ and ESC ], so a frame name could otherwise drive the user's terminal.
   (def- c1-p ((s str) (i i64)) -> bool
     (and (fx= (byte s i) 194) (fx< (byte s (fx+ i 1)) 160)))
 
-  ;; Index (>= lim when there is none) of the first byte of s[i..lim) outside printable ASCII (32..126), using 4-byte
-  ;; fixnum SWAR.
-  (def- skip-clean4 ((s str) (i i64) (lim i64)) -> i64
+  ;; Index of the first character starting in s[i..lim) that is not printable ASCII or valid non-C1 UTF-8, else >= lim,
+  ;; using 7-byte fixnum SWAR.
+  (def clean-end ((s str) (i i64) (lim i64) (n i64)) -> i64
     (if (fx>= i lim)
       i
-      (let ((m (fxand (ctl4 (word4 s i lim)) 2155905152)))
-        (if (fx= m 0) (skip-clean4 s (fx+ i 4) lim) (fx+ i (fxshr (i64-ctz m) 3))))))
-
-  ;; Index of the first character starting in s[i..lim) that is not printable ASCII or valid non-C1 UTF-8, else >= lim.
-  (def- clean-end ((s str) (i i64) (lim i64) (n i64)) -> i64
-    (cond
-      ((fx>= i lim) i)
-      ((fx< (byte s i) 128) (let ((j (skip-clean4 s i lim))) (if (fx= j i) i (clean-end s j lim n))))
-      (t (let ((k (utf8-len s i n))) (if (or (fx= k 0) (and (fx= k 2) (c1-p s i))) i (clean-end s (fx+ i k) lim n))))))
+      (let ((m (fxand (ctl7 (word7 s i lim)) 36170086419038336)))
+        (if (fx= m 0)
+          (clean-end s (fx+ i 7) lim n)
+          (let ((j (fx+ i (fxshr (i64-ctz m) 3))))
+            (if (or (fx>= j lim) (fx< (byte s j) 128))
+              j
+              (let ((k (utf8-len s j n)))
+                (if (or (fx= k 0) (and (fx= k 2) (c1-p s j))) j (clean-end s (fx+ j k) lim n)))))))))
 
   ;; True when s holds only printable ASCII or valid UTF-8 without control characters (C0, DEL or C1).
   (def clean-p ((s str) (i i64) (n i64)) -> bool
@@ -323,8 +328,8 @@
   (def clean-name ((s str)) -> str
     (let* ((n (len s))
            (lim (if (fx> n 1025) 1025 n))
-           (i (clean-end s 0 lim n))
-           (c (if (fx>= i lim) s (string-join (reverse (clean-loop (if (fx> n 2056) (sub s 0 2056) s) 0 i nil)) ""))))
+           (m (if (fx> n 2056) 2056 n))
+           (c (if (fx>= (clean-end s 0 lim n) lim) s (strbuf-to-str (push-clean! (strbuf-new (fx+ m 16)) s 0 m)))))
       (cond
         ((fx= n 0) "[unknown]")
         ((fx<= (len c) 1024) c)
@@ -332,20 +337,29 @@
 
   ;; Byte offset just past the first k UTF-8 characters of s (or n); an invalid or truncated byte counts as one.
   (def- utf8-prefix ((s str) (i i64) (n i64) (k i64)) -> i64
-    (if (or (fx>= i n) (fx<= k 0))
-      i
-      (let ((w (if (fx< (byte s i) 128) 1 (utf8-len s i n))))
-        (utf8-prefix s (fx+ i (if (fx= w 0) 1 w)) n (fx- k 1)))))
+    (cond
+      ((or (fx>= i n) (fx<= k 0)) i)
+      ((and (fx>= k 7) (fx<= (fx+ i 7) n) (fx= (fxand (bytes-u56-at s i) 36170086419038336) 0))
+       (utf8-prefix s (fx+ i 7) n (fx- k 7)))
+      (t
+       (let ((w (if (fx< (byte s i) 128) 1 (utf8-len s i n))))
+         (utf8-prefix s (fx+ i (if (fx= w 0) 1 w)) n (fx- k 1))))))
+
+  ;; Bytes of name that a label of at most k characters shows: all of them when it fits, 0 when k < 3, else the cut before
+  ;; the ".." mark.
+  (def fit-end ((name str) (k i64)) -> i64
+    (let ((n (len name)))
+      (cond
+        ((fx< k 3) 0)
+        ((fx<= n k) n)
+        (t
+         (let ((p (utf8-prefix name 0 n (fx- k 2))))
+           (if (fx>= (utf8-prefix name p n 2) n) n p))))))
 
   ;; Shortens name to at most k characters, marking a cut with "..".
   (def fit-label ((name str) (k i64)) -> str
-    (let ((n (len name)))
-      (cond
-        ((fx< k 3) "")
-        ((fx<= n k) name)
-        (t
-         (let ((p (utf8-prefix name 0 n (fx- k 2))))
-           (if (fx>= (utf8-prefix name p n 2) n) name (cat (sub name 0 p) "..")))))))
+    (let ((p (fit-end name k)))
+      (if (or (fx= p 0) (fx= p (len name))) (sub name 0 p) (cat (sub name 0 p) ".."))))
 
   ;; Strict unsigned decimal parse of 1 to 18 digits (no sign, spaces or exponent), or -1 when invalid.
   (def dec-uint ((s str)) -> i64

@@ -61,7 +61,8 @@
         (if (or (fx< j 0) (fx>= (fx- va (at (at sv j) 0)) (at (at sv j) 3))) -1 j))))
 
   ;; NUL-terminated printable name at va (at most 4096 bytes) strictly within its file-backed segment, or "", so crafted
-  ;; pointers cannot cross past p_offset + p_filesz into unmapped file bytes or scan unbounded tails.
+  ;; pointers cannot cross past p_offset + p_filesz into unmapped file bytes or scan unbounded tails; the NUL is the first
+  ;; byte that is not printable.
   (def- cstr-at ((img str) (sv (vec Seg)) (va i64)) -> str
     (let ((j (run-at sv va 0 (len sv))))
       (if (fx< j 0)
@@ -69,13 +70,10 @@
         (let* ((g (at sv j))
                (d (fx- va (at g 0)))
                (o (fx+ (at g 2) d))
-               (e (fx+ o (nul-at img o (fx- (at g 3) d) 128))))
-          (if (or (fx<= e o) (not (clean-p img o e))) "" (sub img o e))))))
-
-  ;; Offset from o of the first NUL among the next min(room, 4097) bytes of img, or -1; tries a w-byte window first.
-  (def- nul-at ((img str) (o i64) (room i64) (w i64)) -> i64
-    (let ((j (bytes-find-byte (sub img o (fx+ o (if (fx> room w) w room))) 0 0)))
-      (if (and (fx< j 0) (fx= w 128) (fx> room w)) (nul-at img o room 4097) j)))
+               (room (fx- (at g 3) d))
+               (lim (fx+ o (if (fx> room 4097) 4097 room)))
+               (e (clean-end img o lim lim)))
+          (if (and (fx> e o) (fx< e lim) (fx= (byte img e) 0)) (sub img o e) "")))))
 
   ;; va when it is an address in (0, 2^59) inside the executable runs ev, else -1.
   (def- code-va ((ev (vec Seg)) (va i64)) -> i64
@@ -91,11 +89,11 @@
           (if (fx< (fx- (at g 3) d) 16) -1 (code-va ev (u64-at img (fx+ (fx+ (at g 2) d) 8))))))))
 
   ;; Records name nm ("" for a runtime barrier) at a positive code address unless a non-empty name is already known.
-  (def- add-sym ((m (map i64 str)) (start i64) (nm str)) -> (map i64 str)
+  (def- add-sym ((m (!map i64 str)) (start i64) (nm str)) -> (!map i64 str)
     (if (or (fx<= start 0) (fx> (len (get-or m start "")) 0)) m (put m start nm)))
 
   ;; Reads extended BTBL1 records (name, closure, barrier) from i until the zero terminator.
-  (def- btbl1-loop ((img str) (sv (vec Seg)) (ev (vec Seg)) (i i64) (k i64) (m (map i64 str))) -> (map i64 str)
+  (def- btbl1-loop ((img str) (sv (vec Seg)) (ev (vec Seg)) (i i64) (k i64) (m (!map i64 str))) -> (!map i64 str)
     (let ((nv (u64-at img i))
           (clo (u64-at img (fx+ i 8))))
       (cond
@@ -106,16 +104,17 @@
 
   ;; Reads compact records from i within [i, end) until a complete (0, 0) terminator: 8-byte BTBL3 self-relative s32
   ;; (name, function) pairs when w is 8, else 16-byte BTBL2 (name_vaddr, fn_start_vaddr) pairs; vdel is the table's
-  ;; vaddr minus its file offset. A name of 1 marks a runtime barrier (""); strict-p fails closed on malformed pointers.
-  (def- recs-loop ((img str) (sv (vec Seg)) (ev (vec Seg)) (i i64) (end i64) (vdel i64) (w i64) (k i64)
-                   (m (map i64 str)) (strict-p bool)) -> (r/Result (map i64 str) str)
+  ;; vaddr minus its file offset. A name of 1 marks a runtime barrier (""); strict-p fails closed on malformed pointers. The
+  ;; terminator finishes the table of the image whose segments are segs and whose exports end before term.
+  (def- recs-loop ((img str) (sv (vec Seg)) (ev (vec Seg)) (segs (list Seg)) (term i64) (i i64) (end i64) (vdel i64)
+                   (w i64) (k i64) (m (!map i64 str)) (strict-p bool)) -> (r/Result (vec (pair i64 str)) str)
     (if (or (fx< i 0) (fx> i (fx- end w)) (fx>= k 1000000))
       (table-err "truncated" w "table")
       (let* ((rel (fx= w 8))
              (no (word-at img i w))
              (fo (word-at img (fx+ i (fxshr w 1)) w)))
         (cond
-          ((and (fx= no 0) (fx= fo 0)) (r/Ok m))
+          ((and (fx= no 0) (fx= fo 0)) (r/Ok (finish img sv ev segs term m)))
           ((or (fx= no 0) (and (not rel) (fx< no 0))) (table-err "truncated" w "table"))
           (t
            (let* ((va (if rel (fx+ i vdel) 0))
@@ -124,10 +123,10 @@
              (cond
                ((and strict-p (fx< start 0)) (table-err "malformed" w "function pointer"))
                ((and strict-p (not (fx= no 1)) (fx= (len nm) 0)) (table-err "malformed" w "name pointer"))
-               (t (recs-loop img sv ev (fx+ i w) end vdel w (fx+ k 1) (add-sym m start nm) strict-p)))))))))
+               (t (recs-loop img sv ev segs term (fx+ i w) end vdel w (fx+ k 1) (add-sym m start nm) strict-p)))))))))
 
   ;; Error for a compact table whose records are w bytes long.
-  (def- table-err ((what str) (w i64) (part str)) -> (r/Result (map i64 str) str)
+  (def- table-err ((what str) (w i64) (part str)) -> (r/Result (vec (pair i64 str)) str)
     (r/Err (cat what (if (fx= w 8) " BTBL3 " " BTBL2 ") part)))
 
   ;; Half of a compact record at byte i of img: a signed 32-bit integer when w is 8, else u64-at.
@@ -135,7 +134,7 @@
     (if (fx= w 8) (let ((u (bytes-u32-at img i))) (if (fx>= u 2147483648) (fx- u 4294967296) u)) (u64-at img i)))
 
   ;; Reads the exported-function table backwards from the terminator at i while its records stay valid.
-  (def- exports-loop ((img str) (sv (vec Seg)) (ev (vec Seg)) (i i64) (k i64) (m (map i64 str))) -> (map i64 str)
+  (def- exports-loop ((img str) (sv (vec Seg)) (ev (vec Seg)) (i i64) (k i64) (m (!map i64 str))) -> (!map i64 str)
     (if (or (fx< i 0) (fx>= k 100000))
       m
       (let ((nm (cstr-at img sv (u64-at img i)))
@@ -161,6 +160,10 @@
        (let ((segs (elf-segs img (u64-at img 32) 0 (bytes-u16-at img 56) (bytes-u16-at img 54) nil)))
          (if (null segs) (r/Err "ELF file has no loadable segments") (parse-tables img segs 8 strict-p))))))
 
+  ;; Symbol vector of the backtrace symbols m plus the exports listed before term and the segment end sentinels.
+  (def- finish ((img str) (sv (vec Seg)) (ev (vec Seg)) (segs (list Seg)) (term i64) (m (!map i64 str))) -> (vec (pair i64 str))
+    (let ((done (seg-ends segs (exports-loop img sv ev (fx- term 24) 0 m)))) (sym-vec (map-keys done) done nil)))
+
   ;; Finds the newest table format present (records of w = 8, 16, then 24 bytes) and reads its symbols.
   (def- parse-tables ((img str) (segs (list Seg)) (w i64) (strict-p bool)) -> (r/Result (vec (pair i64 str)) str)
     (let ((term (find-term img (bytes-u64 (fx- 1112817989 (fxshr w 3))) 0)))
@@ -171,14 +174,10 @@
                 (sv (seg-runs xs nil 0 nil))
                 (ev (seg-runs xs t 0 nil))
                 (g (table-seg segs term (vec 0 0 0 -1 nil)))
-                ((m1 (map i64 str)) (map))
-                (res (if (fx= w 24)
-                       (r/Ok (btbl1-loop img sv ev (fx+ term 24) 0 m1))
-                       (recs-loop img sv ev (fx+ term 24) (fx+ (at g 2) (at g 3)) (fx- (at g 0) (at g 2)) w 0 m1 strict-p))))
-           (match res
-             ((r/Err e) (r/Err e))
-             ((r/Ok m)
-              (let ((m2 (seg-ends segs (exports-loop img sv ev (fx- term 24) 0 m)))) (r/Ok (sym-vec (map-keys m2) m2 nil)))))))
+                ((m1 (!map i64 str)) (map)))
+           (if (fx= w 24)
+             (r/Ok (finish img sv ev segs term (btbl1-loop img sv ev (fx+ term 24) 0 m1)))
+             (recs-loop img sv ev segs term (fx+ term 24) (fx+ (at g 2) (at g 3)) (fx- (at g 0) (at g 2)) w 0 m1 strict-p))))
         ((fx= w 24) (r/Err "no BTBL backtrace table found (not an Alien binary?)"))
         (t (parse-tables img segs (fx+ w 8) strict-p)))))
 
@@ -191,9 +190,9 @@
         (t (find-term img magic (fx+ j 1))))))
 
   ;; Adds an end-of-code sentinel for every executable segment so addresses past user code resolve to "".
-  (def- seg-ends ((segs (list Seg)) (m (map i64 str))) -> (map i64 str)
+  (def- seg-ends ((segs (list Seg)) (m (!map i64 str))) -> (map i64 str)
     (if (null segs)
-      m
+      (let (((done (map i64 str)) m)) done)
       (let* ((g (car segs))
              (e (sat-add (at g 0) (at g 3))))
         (seg-ends (cdr segs) (if (and (at g 4) (not (has m e))) (put m e "") m)))))
