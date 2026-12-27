@@ -6,6 +6,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **The AUv3 render decisions now live in Typed Alien-S.** A render machine in the plugin leaf module
+  validates buffers, drains note-offs, applies dirty parameters and events, allocates voices and arms
+  the suffix scan, while the C file keeps only what the compiler can't express yet: the public
+  signatures, the callback gate, the kernel vtable calls, the buffer copies and gathering the pointers
+  the machine asks for, in the order the old code read them. Behavior matches the original across
+  randomized renders with failing callbacks on both architectures, and the helper costs a few hundred
+  nanoseconds more per typical call because each callback now takes a round trip through the boundary.
 - **Zstandard compression, levels 1 to 19:** `z/compress`, `z/compress-level` and the reusable `z/CCtx` now encode complete
   RFC 8878 frames in pure Alien, with Huffman literals, FSE sequence tables, repeated tables and raw or RLE fallback at
   every level. Levels 1 to 3 use hash tables, 4 to 12 hash buckets with lookahead, and 13 to 19 rows and binary trees

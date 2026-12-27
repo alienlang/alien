@@ -189,20 +189,10 @@
                     (progn (print "[SKIP] native_leaf_s_test (AArch64 disasm): no AArch64-capable objdump found") 1)))))
     (if (or (fx< x64-r 0) (fx< a64-r 0)) -1 (fx+ x64-r a64-r))))
 
-;; Extract `static const double adsp_au_midi_hz[128] = { ... };` verbatim from `ext/audio_rt/apple/adsp_auv3_render_c.c`
-;; so the C test pins all 128 AUv3 table entries bit-for-bit against `adsp_s_clap_midi_hz_bits`.
-(def- extract-au-midi-table ((root str)) -> str (!fs-ro)
-  (let* ((txt (read-file (sh/path-join root "ext/audio_rt/apple/adsp_auv3_render_c.c")))
-         (start (string-find txt "static const double adsp_au_midi_hz[128] = {" 0))
-         (end (if (fx>= start 0) (string-find txt "};" start) -1)))
-    (if (and (fx>= start 0) (fx> end start))
-      (cat (sub txt start (fx+ end 2)) "\n")
-      "")))
-
-;; Emit exact 0.5-ULP 128-entry MIDI Hz golden table + live AUv3 `adsp_au_midi_hz[128]` bit-for-bit parity check.
-(def- midi-golden-c ((au-tbl str)) -> str
+;; Emit the exact 0.5-ULP 128-entry MIDI Hz golden check. The AUv3 machine carries the same
+;; formula in the plugin leaf module, and plugin_shim_test pins that copy against this table.
+(def- midi-golden-c () -> str
   (cat
-    au-tbl
     "static int test_midi_golden_128(void) {\n"
     "  static const uint64_t b12[12] = {\n"
     "    0x40205a0250c2b956ull, 0x402152ec0e758e6full, 0x40225aa2e3af0b21ull, 0x4023720820155764ull,\n"
@@ -212,7 +202,7 @@
     "  for (int k = 0; k < 128; k++) {\n"
     "    uint64_t want = b12[k % 12] + ((uint64_t)(k / 12) << 52);\n"
     "    uint64_t got = (uint64_t)adsp_s_clap_midi_hz_bits(k);\n"
-    "    CHK(got == want && f2b(adsp_au_midi_hz[k]) == got, 71);\n"
+    "    CHK(got == want, 71);\n"
     "    double hz = b2f(got), ref = 440.0 * pow(2.0, ((double)k - 69.0) / 12.0);\n"
     "    CHK(fabs(hz - ref) <= 1e-11 * ref, 72);\n"
     "    if (k < 116) CHK(b2f((uint64_t)adsp_s_clap_midi_hz_bits(k + 12)) == 2.0 * hz, 73);\n"
@@ -221,13 +211,13 @@
     "}\n"))
 
 ;; Emit C11 CLAP leaf edge-case test function `test_clap_leaves(void)` covering all 23 Typed Alien-S CLAP leaves
-;; (ctz64, NaN/Inf/-0.0/subnormal clamp, 128-note exact MIDI+AUv3 golden, O(1) LUT + dup first-match, local clamped return,
+;; (ctz64, NaN/Inf/-0.0/subnormal clamp, 128-note exact MIDI golden, O(1) LUT + dup first-match, local clamped return,
 ;; voice steal + u64 age wrap, fail-closed note_mask_evs, state pack/apply, and CLAP 1.2 param flags == 32).
-(def- clap-leaf-tests-c ((au-tbl str)) -> str
+(def- clap-leaf-tests-c () -> str
   (cat
     "static uint64_t f2b(double v) { uint64_t b = 0u; memcpy(&b, &v, 8u); return b; }\n"
     "static double b2f(uint64_t b) { double v = 0.0; memcpy(&v, &b, 8u); return v; }\n"
-    (midi-golden-c au-tbl)
+    (midi-golden-c)
     "static int test_clap_leaves(void) {\n"
     "  CHK(adsp_s_clap_ctz64(0) == 64 && adsp_s_clap_ctz64(1) == 0 && adsp_s_clap_ctz64((int64_t)(1ull << 63)) == 63, 60);\n"
     "  uint64_t lo0 = f2b(0.0), hi1 = f2b(1.0), df05 = f2b(0.5);\n"
@@ -512,7 +502,7 @@
     (unit-c-source-pause-pins)))
 
 ;; Emit C11 leaf tests for wraparound, state precedence, CLAP parity, and atomic contention.
-(def- unit-c-source ((emit-hdr str) (au-tbl str)) -> str
+(def- unit-c-source ((emit-hdr str)) -> str
   (cat
     "#define _POSIX_C_SOURCE 200809L\n"
     "#include <math.h>\n#include <pthread.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
@@ -524,7 +514,7 @@
     "#include \"native/adsp_swap_rack.h\"\n"
     "#include \"clap/adsp_clap_adapter.h\"\n\n"
     "#define CHK(c, code) do { if (!(c)) { fprintf(stderr, \"FAIL %d line %d\\n\", (code), __LINE__); return (code); } } while (0)\n\n"
-    (clap-leaf-tests-c au-tbl)
+    (clap-leaf-tests-c)
     "static int g_bad_vt_calls = 0;\n"
     "static uint32_t bad_abi_v(void) { return 99u; }\n"
     "static uint32_t ok_abi_v(void) { g_bad_vt_calls++; return 1u; }\n"
@@ -908,7 +898,7 @@
     "        mm[1] == 0u && mm[2] == 0u, 108); }\n"))
 
 ;; Exercise the _WIN32 header fallback under UBSan, including wraparound and aliasing.
-(def- win32-fallback-c-source ((au-tbl str)) -> str
+(def- win32-fallback-c-source () -> str
   (cat
     "#define ADSP_WIN32_INLINE_LEAVES 1\n"
     "#include <math.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
@@ -916,7 +906,7 @@
     "#include \"native/adsp_swap_rack.h\"\n"
     "#include \"clap/adsp_clap_adapter.h\"\n"
     "#define CHK(c, code) do { if (!(c)) { fprintf(stderr, \"WIN32 FAIL %d line %d\\n\", (code), __LINE__); return (code); } } while (0)\n"
-    (clap-leaf-tests-c au-tbl)
+    (clap-leaf-tests-c)
     "int main(void) {\n"
     "  struct adsp_spsc_fifo f; float ring[512]; int64_t plan[4] = {0, 0, 0, 0};\n"
     "  CHK(adsp_s_fifo_init((uint8_t *)&f, (int64_t)sizeof(f), (int64_t)(uintptr_t)ring, 16, 2) == 0, 1);\n"
@@ -1091,10 +1081,10 @@
     "  CHK(s50a == 1 && s50b == -6 && s50c == 0 && s50d == -6, 50);\n"))
 
 ;; Build and run the -D_WIN32 fallback harness under strict C11 -Wall -Wextra -Werror (+ UBSan when available).
-(def- run-win32-fallback-check ((cc str) (inc str) (wd str) (au-tbl str)) -> i64 (!io !fs !exec)
+(def- run-win32-fallback-check ((cc str) (inc str) (wd str)) -> i64 (!io !fs !exec)
   (let* ((src (sh/path-join wd "win32_fallback_unit.c"))
          (bin (sh/path-join wd "win32_fallback_unit"))
-         (_ (write-file src (win32-fallback-c-source au-tbl)))
+         (_ (write-file src (win32-fallback-c-source)))
          (ub-fl (list "-g" "-fsanitize=undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
          (has-ub (probe-san cc wd ub-fl))
          (flags (if has-ub ub-fl nil))
@@ -1190,10 +1180,9 @@
       (progn (print "[SKIP] native_leaf_s_test (unit+ASan): unsupported host target") 1)
       (if-some (cc (or (find-tool "clang") (find-tool "gcc")))
         (let* ((inc (sh/path-join root "ext/audio_rt"))
-               (au-tbl (extract-au-midi-table root))
                (c99 (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-x" "c" hdr) ""))
                (src (sh/path-join wd "leaf_unit.c"))
-               (_ (write-file src (unit-c-source hdr au-tbl)))
+               (_ (write-file src (unit-c-source hdr)))
                (obj (sh/path-join wd (cat "adsp_leaf_" htgt ".o")))
                (plg-obj (sh/path-join wd (cat "adsp_plugin_leaf_" htgt ".o")))
                (r-plg (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--target" htgt
@@ -1228,11 +1217,10 @@
                            (progn (print "[OK] native_leaf_s_test (Valgrind 0 errors, 0 leaks)") 0)
                            (progn (print-err (cat "[FAIL] native_leaf_s_test Valgrind:\n" (at vr 1) (at vr 2))) -1)))
                        (progn (print "[SKIP] native_leaf_s_test (Valgrind): valgrind not found") 1)))
-               (r-w32 (run-win32-fallback-check cc inc wd au-tbl))
+               (r-w32 (run-win32-fallback-check cc inc wd))
                (r-cxx (run-cxx-header-check inc wd))
                (r-coff (run-coff-switch-check root cc inc wd)))
           (cond
-            ((equal au-tbl "") (progn (print-err "[FAIL] native_leaf_s_test: could not extract adsp_au_midi_hz[128]") -1))
             ((not (fx= (at c99 0) 0)) (progn (print-err (cat "[FAIL] --emit-header C99:\n" (at c99 2))) -1))
             ((not (fx= (at r-plg 0) 0)) (progn (print-err (cat "[FAIL] compile adsp_plugin_leaf_s.aln:\n" (at r-plg 1) (at r-plg 2))) -1))
             ((not (fx= (at e-o2 0) 0)) (progn (print-err (cat "[FAIL] unit O2:\n" (at e-o2 1) (at e-o2 2))) -1))

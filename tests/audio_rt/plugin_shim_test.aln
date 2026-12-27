@@ -2,7 +2,7 @@
 ;;; industry plugin adapters & Windows WASAPI shim (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md sections 4.2-4.4):
 ;;;   1. Builds a real loadable `.so` CLAP v1.2 plugin wrapping W1 (`biquad8`), W3 (`synth64`), W5 (`freeverb`);
 ;;;   2. Symbol-audits `adsp_auv3_render_c.o` (`nm -u`: zero ObjC/ARC/Swift/heap/locks/`__atomic_*` libcalls);
-;;;   3. Runs CLAP + AUv3 pure-C render helper + WASAPI mock COM harness under:
+;;;   3. Runs CLAP + AUv3 render helper + WASAPI mock COM harness under:
 ;;;      - `LD_PRELOAD=libadsp_rt_interpose.so` (zero malloc/lock/sleep/I/O inside every RT callback),
 ;;;      - UBSan trap (`-g -fsanitize=undefined -fsanitize-trap=undefined`),
 ;;;      - Valgrind (`--fair-sched=yes --error-exitcode=42 --leak-check=full`);
@@ -444,10 +444,10 @@
           obj
           (progn (print-err (cat "[FAIL] compile adsp_native_leaf_s.aln:\n" (at r 1) (at r 2))) nil))))))
 
-;; True iff every `adsp_s_plg_` line in `readelf -sW` carries `HIDDEN` and zero `DEFAULT` (count == 21).
+;; True iff every `adsp_s_plg_` line in `readelf -sW` carries `HIDDEN` and zero `DEFAULT` (count == 25).
 (def- plg-syms-hidden-p ((lines (list str)) (seen i64)) -> bool
   (cond
-    ((null lines) (fx= seen 21))
+    ((null lines) (fx= seen 25))
     ((s/contains (car lines) "adsp_s_plg_")
      (if (and (s/contains (car lines) "HIDDEN") (not (s/contains (car lines) "DEFAULT")))
        (plg-syms-hidden-p (cdr lines) (fx+ seen 1))
@@ -507,7 +507,7 @@
            -1))
         (t (macho-check-syms b symoff stroff strsz (fx+ i 1) nsyms seen))))))
 
-;; Find `LC_SYMTAB` (cmd == 2) in Mach-O 64-bit load commands and verify 0 UND + 21 N_PEXT symbols.
+;; Find `LC_SYMTAB` (cmd == 2) in Mach-O 64-bit load commands and verify 0 UND + 25 N_PEXT symbols.
 (def- macho-find-symtab ((b str) (off i64) (left i64)) -> i64
   (if (or (fx<= left 0) (fx> (fx+ off 8) (len b)))
     -1
@@ -528,7 +528,7 @@
                (macho-check-syms b symoff stroff strsz 0 nsyms 0)))))
         (t (macho-find-symtab b (fx+ off cmdsz) (fx- left 1)))))))
 
-;; Audit an `aarch64-apple-darwin` Mach-O 64-bit object directly in Pure Alien (0 UND, 21 N_PEXT).
+;; Audit an `aarch64-apple-darwin` Mach-O 64-bit object directly in Pure Alien (0 UND, 25 N_PEXT).
 (def- audit-macho-plugin-obj ((path str)) -> bool (!fs-ro)
   (let ((b (read-file path)))
     (if (fx< (len b) 32)
@@ -536,9 +536,9 @@
       (let ((magic (rd-u32-le b 0))
             (ncmds (rd-u32-le b 16)))
         (and (fx= magic 4277009103)
-             (fx= (macho-find-symtab b 32 ncmds) 21))))))
+             (fx= (macho-find-symtab b 32 ncmds) 25))))))
 
-;; Fail-closed ELF audit for one compiled plugin-leaf `.o`: checks exit codes, 0 UND, and 21 STV_HIDDEN (0 DEFAULT).
+;; Fail-closed ELF audit for one compiled plugin-leaf `.o`: checks exit codes, 0 UND, and 25 STV_HIDDEN (0 DEFAULT).
 (def- audit-elf-plugin-obj ((obj str) (label str) (nm (? str)) (re (? str))) -> bool (!io !exec)
   (let* ((nm-ok (if (null nm)
                   (progn (print (cat "[SKIP] plugin_shim_test (" label " nm -u): nm not found")) t)
@@ -558,7 +558,7 @@
                       ((not (fx= (at r 0) 0))
                        (progn (print-err (cat "[FAIL] readelf -sW " label " rc=" (str (at r 0)) ":\n" (at r 2))) nil))
                       ((not (plg-syms-hidden-p (s/split-lines (at r 1)) 0))
-                       (progn (print-err (cat "[FAIL] " label " visibility/count mismatch (need 21 STV_HIDDEN, 0 DEFAULT)")) nil))
+                       (progn (print-err (cat "[FAIL] " label " visibility/count mismatch (need 25 STV_HIDDEN, 0 DEFAULT)")) nil))
                       (t t))))))
     (and nm-ok re-ok)))
 
@@ -572,7 +572,7 @@
           ((fx= magic 1179403647) (audit-elf-plugin-obj obj "host adsp_plugin_leaf_s.o" nm re))
           ((fx= magic 4277009103)
            (if (audit-macho-plugin-obj obj) t
-             (progn (print-err "[FAIL] host Mach-O adsp_plugin_leaf_s.o audit failed (need 0 UND, 21 N_PEXT)") nil)))
+             (progn (print-err "[FAIL] host Mach-O adsp_plugin_leaf_s.o audit failed (need 0 UND, 25 N_PEXT)") nil)))
           (t (progn (print-err (cat "[FAIL] host adsp_plugin_leaf_s.o unknown magic=" (str magic))) nil)))))))
 
 ;; Check whether `out` contains any of `needles`.
@@ -718,7 +718,7 @@
           ((not (audit-host-plugin-obj obj nm re)) nil)
           ((not (audit-elf-plugin-obj a64 "aarch64-linux adsp_plugin_leaf_s.o" nm re)) nil)
           ((not (audit-macho-plugin-obj mac))
-           (progn (print-err "[FAIL] aarch64-apple-darwin Mach-O audit failed (need 0 UND, 21 N_PEXT)") nil))
+           (progn (print-err "[FAIL] aarch64-apple-darwin Mach-O audit failed (need 0 UND, 25 N_PEXT)") nil))
           (t
            (let ((elf-ok (if (null aod)
                            (progn (print "[SKIP] plugin_shim_test (aarch64-linux ELF x18/x28 disasm): no AArch64-capable objdump found") t)
@@ -730,7 +730,7 @@
                nil
                (progn
                  (if (and (not (null nm)) (not (null re)) (not (null aod)) (not (null mcmd)))
-                   (print "[OK] plugin_shim_test (adsp_plugin_leaf_s.o: host+aarch64 21 STV_HIDDEN/0 UND, Mach-O 21 N_PEXT/0 UND, 0 ELF+Mach-O AArch64 x18/x28)")
+                   (print "[OK] plugin_shim_test (adsp_plugin_leaf_s.o: host+aarch64 25 STV_HIDDEN/0 UND, Mach-O 25 N_PEXT/0 UND, 0 ELF+Mach-O AArch64 x18/x28)")
                    (print "[OK] plugin_shim_test (adsp_plugin_leaf_s.o: compiled 3 targets + Mach-O N_PEXT + available disasm verified; see [SKIP] above)"))
                  obj)))))))))
 
@@ -947,6 +947,48 @@
     "  if (adsp_s_plg_au_alloc_voice((const uint8_t *)&vb, (int64_t)sizeof(vb), 64) != 1) return 63;\n"
     "  vb.active_voice_mask &= ~(1ull << 17);\n"
     "  if (adsp_s_plg_au_alloc_voice((const uint8_t *)&vb, (int64_t)sizeof(vb), 64) != 17) return 64;\n\n"
+    "  /* 5. The AUv3 MIDI frequencies the render machine pushes, bit-for-bit over all 128 notes. */\n"
+    "  static const uint64_t b12[12] = {0x40205a0250c2b956ull, 0x402152ec0e758e6full, 0x40225aa2e3af0b21ull,\n"
+    "    0x4023720820155764ull, 0x40249a0a791e127bull, 0x4025d3a6d600cabcull, 0x40271fe927ca0de9ull,\n"
+    "    0x40287fed4e47adffull, 0x4029f4e00a91d08eull, 0x402b800000000000ull, 0x402d229ec465c8a2ull,\n"
+    "    0x402ede22007f791aull};\n"
+    "  for (int k = 0; k < 128; ++k) {\n"
+    "    uint64_t got = (uint64_t)adsp_s_plg_au_midi_hz_bits(k);\n"
+    "    if (got != b12[k % 12] + ((uint64_t)(k / 12) << 52)) return 65;\n"
+    "    double hz; memcpy(&hz, &got, 8);\n"
+    "    if (fabs(hz - 440.0 * pow(2.0, ((double)k - 69.0) / 12.0)) > 1e-11 * hz) return 66;\n"
+    "  }\n"
+    "  /* 6. AUv3 parameter set/get leaves: round-trip, NaN/Inf clamp, missing id, pc>64 sentinel, short slices. */\n"
+    "  uint8_t ad_buf[696]; memset(ad_buf, 0, sizeof(ad_buf));\n"
+    "  struct { uint32_t id; uint32_t pad; const char *name; double min_v, max_v, def_v; } pm[2];\n"
+    "  memset(pm, 0, sizeof(pm));\n"
+    "  pm[0].id = 10; pm[0].min_v = -2.0; pm[0].max_v = 4.0; pm[0].def_v = 0.5;\n"
+    "  pm[1].id = 20; pm[1].min_v = 0.0; pm[1].max_v = 1.0; pm[1].def_v = 0.25;\n"
+    "  uint64_t out_bits = 0, sentinel_dirty = 0x55aa55aa55aa55aaull;\n"
+    "  memcpy(ad_buf + 688, &sentinel_dirty, 8);\n"
+    "  if (adsp_s_plg_au_param_set(ad_buf, 696, (const uint8_t *)pm, (int64_t)sizeof(pm), 65, 999, 1.5) != 0) return 67;\n"
+    "  uint64_t cur_dirty = 0; memcpy(&cur_dirty, ad_buf + 688, 8);\n"
+    "  if (cur_dirty != sentinel_dirty) return 68;\n"
+    "  if (adsp_s_plg_au_param_get(ad_buf, 696, (const uint8_t *)pm, (int64_t)sizeof(pm), 65, 999, (uint8_t *)&out_bits, 8) != 0) return 69;\n"
+    "  if (adsp_s_plg_au_param_set(ad_buf, 695, (const uint8_t *)pm, (int64_t)sizeof(pm), 2, 10, 1.5) != 0) return 70;\n"
+    "  if (adsp_s_plg_au_param_get(ad_buf, 687, (const uint8_t *)pm, (int64_t)sizeof(pm), 2, 10, (uint8_t *)&out_bits, 8) != 0) return 71;\n"
+    "  if (adsp_s_plg_au_param_get(ad_buf, 696, (const uint8_t *)pm, (int64_t)sizeof(pm), 2, 10, (uint8_t *)&out_bits, 7) != 0) return 72;\n"
+    "  memset(ad_buf + 688, 0, 8);\n"
+    "  if (adsp_s_plg_au_param_set(ad_buf, 696, (const uint8_t *)pm, (int64_t)sizeof(pm), 2, 10, 2.25) != 1) return 73;\n"
+    "  if (adsp_s_plg_au_param_get(ad_buf, 696, (const uint8_t *)pm, (int64_t)sizeof(pm), 2, 10, (uint8_t *)&out_bits, 8) != 1) return 74;\n"
+    "  double got_v = 0.0; memcpy(&got_v, &out_bits, 8);\n"
+    "  if (got_v != 2.25) return 75;\n"
+    "  memcpy(&cur_dirty, ad_buf + 688, 8); if (cur_dirty != 1ull) return 76;\n"
+    "  if (adsp_s_plg_au_param_set(ad_buf, 696, (const uint8_t *)pm, (int64_t)sizeof(pm), 2, 10, INFINITY) != 1) return 77;\n"
+    "  adsp_s_plg_au_param_get(ad_buf, 696, (const uint8_t *)pm, (int64_t)sizeof(pm), 2, 10, (uint8_t *)&out_bits, 8);\n"
+    "  memcpy(&got_v, &out_bits, 8); if (got_v != 4.0) return 78;\n"
+    "  if (adsp_s_plg_au_param_set(ad_buf, 696, (const uint8_t *)pm, (int64_t)sizeof(pm), 2, 10, -INFINITY) != 1) return 79;\n"
+    "  adsp_s_plg_au_param_get(ad_buf, 696, (const uint8_t *)pm, (int64_t)sizeof(pm), 2, 10, (uint8_t *)&out_bits, 8);\n"
+    "  memcpy(&got_v, &out_bits, 8); if (got_v != -2.0) return 80;\n"
+    "  if (adsp_s_plg_au_param_set(ad_buf, 696, (const uint8_t *)pm, (int64_t)sizeof(pm), 2, 10, NAN) != 1) return 81;\n"
+    "  adsp_s_plg_au_param_get(ad_buf, 696, (const uint8_t *)pm, (int64_t)sizeof(pm), 2, 10, (uint8_t *)&out_bits, 8);\n"
+    "  memcpy(&got_v, &out_bits, 8); if (got_v != 0.5) return 82;\n"
+    "  if (adsp_s_plg_au_param_get(ad_buf, 696, (const uint8_t *)pm, (int64_t)sizeof(pm), 2, 777, (uint8_t *)&out_bits, 8) != 0) return 83;\n"
     "  int rc = diff_clap_decode();\n"
     "  return rc != 0 ? rc : diff_wasapi_leaves();\n"
     "}\n"))
