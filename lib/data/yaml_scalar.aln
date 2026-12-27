@@ -67,17 +67,34 @@
                               (e3 (lex/scan-digits s e2 n)))
                          (and (fx> e3 e2) (fx= e3 n)))
                        nil))))))))))
+  ;; Tests only the Core Schema spellings for null (1), false (2), and true (3).
+  ;; Set the first letter's lowercase bit for the lower/title-case comparison.
+  (def- core-keyword-kind ((s str) (lo i64) (n i64)) -> i64
+    (cond
+      ((fx= n 4)
+       (let* ((w (bytes-u32-at s lo)) (lower-first (fxor w 32)))
+         (cond
+           ((or (fx= lower-first 1819047278) (fx= w 1280070990)) 1)
+           ((or (fx= lower-first 1702195828) (fx= w 1163219540)) 3)
+           (t 0))))
+      ((fx= n 5)
+       (let ((w (bytes-u32-at s lo)) (last (byte s (fx+ lo 4))))
+         (if (or (and (fx= (fxor w 32) 1936482662) (fx= last 101))
+                 (and (fx= w 1397506374) (fx= last 69)))
+           2 0)))
+      (t 0)))
+
   ;; Returns t when s matches YAML 1.2 Core Schema null spellings.
   (def- core-null-str? ((s str)) -> bool
     (let ((n (len s)))
       (cond ((fx= n 0) t) ((fx= n 1) (fx= (byte s 0) 126))
-            ((fx= n 4) (or (equal s "null") (equal s "Null") (equal s "NULL"))) (t nil))))
-  ;; Returns t when s matches YAML 1.2 Core Schema true spellings (no YAML 1.1 yes/on/y).
+            (t (fx= (core-keyword-kind s 0 n) 1)))))
+  ;; Returns t when s matches YAML 1.2 Core Schema true spellings.
   (def- core-true-str? ((s str)) -> bool
-    (and (fx= (len s) 4) (or (equal s "true") (equal s "True") (equal s "TRUE"))))
-  ;; Returns t when s matches YAML 1.2 Core Schema false spellings (no YAML 1.1 no/off/n).
+    (fx= (core-keyword-kind s 0 (len s)) 3))
+  ;; Returns t when s matches YAML 1.2 Core Schema false spellings.
   (def- core-false-str? ((s str)) -> bool
-    (and (fx= (len s) 5) (or (equal s "false") (equal s "False") (equal s "FALSE"))))
+    (fx= (core-keyword-kind s 0 (len s)) 2))
   ;; Returns t when s matches YAML 1.2 Core Schema positive infinity spellings.
   (def- core-pos-inf-str? ((s str)) -> bool
     (let ((n (len s)))
@@ -162,13 +179,7 @@
       (cond
         ((fx= n 0) nil)
         ((and as-key? (or (fx> n 512) (equal s "<<"))) nil)
-        ((or (lex/hspace-byte? (byte s 0)) (lex/hspace-byte? (byte s (fx- n 1)))) nil)
-        ((let ((b0 (byte s 0)))
-           (or (fx= b0 45) (fx= b0 63) (fx= b0 58) (fx= b0 44) (fx= b0 91) (fx= b0 93)
-               (fx= b0 123) (fx= b0 125) (fx= b0 35) (fx= b0 38) (fx= b0 42) (fx= b0 33)
-               (fx= b0 124) (fx= b0 62) (fx= b0 39) (fx= b0 34) (fx= b0 37) (fx= b0 64)
-               (fx= b0 96)))
-         nil)
+        ((or (not (lex/fast-plain-start? (byte s 0))) (lex/hspace-byte? (byte s (fx- n 1)))) nil)
         ((and (fx>= n 3) (string-eq-at s 0 "...") (or (fx= n 3) (lex/hspace-byte? (byte s 3)))) nil)
         ((core-non-str? s) nil)
         (t (plain-body-safe? s 0 n)))))
@@ -397,13 +408,20 @@
         (if (or (fx< d 0) (fx> d 9) (fx>= ndig 15))
           (values 0 0.0)
           (scan-simple-f64-frac s (fx+ i 1) hi (fx+ (fx* mant 10) d) (fx+ ndig 1) (fx+ fdig 1) neg?)))))
-  ;; Classifies a signed/unsigned numeric slice s[lo..hi) reusing scan-num-to-nl (requires full-slice match te == hi).
+  ;; An unfinished numeric scan leaves the first non-digit unconsumed.
+  ;; Only a decimal point or exponent can turn that integer prefix into a float.
   (def- classify-num-slice ((s str) (lo i64) (i i64) (hi i64) (neg? bool)) -> (values i64 i64 f64)
-    (bind (k te _nxt iv fv) (scan-num-to-nl s lo i hi 0 0 neg?)
+    (bind (k te _nxt iv fv) (scan-num-to-nl s i hi 0 0 neg?)
       (cond
         ((and (fx>= k 0) (fx= te hi)) (values k iv fv))
-        ((all-digits? s i hi) (values -1 0 0.0))
-        (t (classify-float-fallback s lo hi)))))
+        (t
+         (let ((end (if (fx= k -1) (lex/scan-digits s te hi) te)))
+           (if (fx>= end hi)
+             (values -1 0 0.0)
+             (let ((b (byte s end)))
+               (if (or (fx= b 46) (fx= b 101) (fx= b 69))
+                 (classify-float-fallback s lo hi)
+                 (values 0 0 0.0)))))))))
   ;; Fallback float classifier for scientific notation, >15-digit floats, .inf, and .nan over s[lo..hi).
   (def- classify-float-fallback ((s str) (lo i64) (hi i64)) -> (values i64 i64 f64)
     (let ((raw (sub s lo hi)))
@@ -443,16 +461,9 @@
                        (t (values 0 0 0.0))))))
             ((fx= b0 46) (classify-float-fallback s lo hi))
             ((fx= b0 126) (if (fx= n 1) (values 1 0 0.0) (values 0 0 0.0)))
-            ((or (fx= b0 110) (fx= b0 78))
-             (if (and (fx= n 4) (or (string-eq-at s lo "null") (string-eq-at s lo "Null") (string-eq-at s lo "NULL")))
-               (values 1 0 0.0) (values 0 0 0.0)))
-            ((or (fx= b0 116) (fx= b0 84))
-             (if (and (fx= n 4) (or (string-eq-at s lo "true") (string-eq-at s lo "True") (string-eq-at s lo "TRUE")))
-               (values 2 1 0.0) (values 0 0 0.0)))
-            ((or (fx= b0 102) (fx= b0 70))
-             (if (and (fx= n 5) (or (string-eq-at s lo "false") (string-eq-at s lo "False") (string-eq-at s lo "FALSE")))
-               (values 2 0 0.0) (values 0 0 0.0)))
-            (t (values 0 0 0.0)))))))
+            (t
+             (let ((k (core-keyword-kind s lo n)))
+               (if (fx< k 2) (values k 0 0.0) (values 2 (fx- k 2) 0.0)))))))))
   ;; Broadcasts byte c (0..255) across all 8 lanes of an untagged u64 (compile-time fold on literal c).
   (defmacro swar8-u64 (c)
     (if (numberp c) (* 72340172838076673 c) `(u64* 72340172838076673 (u64-or ,c 0))))
@@ -464,15 +475,17 @@
   (defmacro nl-mask-u64 (w)
     `(let ((nl--x (u64-xor ,w (swar8-u64 10))))
        (u64-and (u64-and (u64- nl--x (swar8-u64 1)) (u64-not nl--x)) (swar8-u64 128))))
-  ;; 8-byte u64 '\'' (39), '\n' (10), or non-ASCII (>= 128) SWAR mask: cross-lane carries from >= 128 bytes can perturb
-  ;; higher lanes after an earlier match, so only the lowest flagged bit (consumed via i64-ctz) is guaranteed exact.
+  ;; Combines candidate lanes for ASCII targets. A subtraction borrow after
+  ;; a hit may mark a later lane, so callers use only the first set bit.
+  (defmacro ascii-match-candidate (w b)
+    `(u64- (u64-xor ,w (swar8-u64 ,b)) (swar8-u64 1)))
+
+  ;; Matches apostrophe or LF while allowing UTF-8 bytes to remain in the span.
   (defmacro sq-nl-u64 (w)
-    `(let ((sq--w ,w))
-       (u64-and
-         (u64-or sq--w
-           (u64-not (u64-and (u64+ (u64-xor sq--w (swar8-u64 39)) (swar8-u64 127))
-                             (u64+ (u64-xor sq--w (swar8-u64 10)) (swar8-u64 127)))))
-         (swar8-u64 128))))
+    `(let ((word ,w))
+       (u64-and (u64-and (u64-or (ascii-match-candidate word 39) (ascii-match-candidate word 10))
+                         (u64-not word))
+                (swar8-u64 128))))
   ;; 9-op 8-byte u64 SWAR mask for byte < 32, >= 128, '"' (34), or '\\' (92): cross-lane carries from >= 128 bytes can
   ;; flag higher lanes after an earlier match, so only the lowest flagged bit (consumed via i64-ctz) is guaranteed exact.
   (defmacro dq-spec-u64 (w)
@@ -488,14 +501,16 @@
   (def- find-nl-swar ((s str) (i i64) (n i64)) -> i64
     (cond ((fx<= (fx+ i 8) n) (let ((m0 (nl-mask-u64 (bytes-u64-at s i)))) (if (u64= m0 0) (find-nl-swar s (fx+ i 8) n) (fx+ i (swar8-hit m0)))))
           ((fx< i n) (if (fx= (byte s i) 10) i (find-nl-swar s (fx+ i 1) n))) (t -1)))
-  ;; 8B u64 SWAR finder for '\'' (39) or '\n' (10) extracting hit byte directly from loaded u64 (zero extra byte load).
+  ;; Finds apostrophe or LF in 8-byte windows followed by a short scalar tail.
   (def- find-sq-nl-swar ((s str) (i i64) (n i64)) -> i64
-    (cond ((fx<= (fx+ i 8) n)
-           (let* ((w0 (bytes-u64-at s i)) (m0 (sq-nl-u64 w0)))
-             (if (u64= m0 0) (find-sq-nl-swar s (fx+ i 8) n)
-               (let* ((tz (i64-ctz m0)) (hit (fx+ i (fxshr tz 3))))
-                 (if (u64>= (u64-and (u64-shr w0 (fxand tz -8)) 255) 128) (find-sq-nl-swar s (fx+ hit 1) n) hit)))))
-          ((fx< i n) (let ((b (byte s i))) (if (or (fx= b 39) (fx= b 10)) i (find-sq-nl-swar s (fx+ i 1) n)))) (t n)))
+    (cond
+      ((fx<= (fx+ i 8) n)
+       (let ((m (sq-nl-u64 (bytes-u64-at s i))))
+         (if (u64= m 0) (find-sq-nl-swar s (fx+ i 8) n) (fx+ i (swar8-hit m)))))
+      ((fx< i n)
+       (let ((b (byte s i)))
+         (if (or (fx= b 39) (fx= b 10)) i (find-sq-nl-swar s (fx+ i 1) n))))
+      (t n)))
   ;; 8B u64 SWAR finder for '"' (34), '\\' (92), < 32, or >= 128 using direct unboxed l.ctz (zero loads >= n).
   (def- scan-dq-swar ((s str) (i i64) (n i64)) -> i64
     (cond ((fx<= (fx+ i 8) n) (let ((m0 (dq-spec-u64 (bytes-u64-at s i)))) (if (u64= m0 0) (scan-dq-swar s (fx+ i 8) n) (fx+ i (swar8-hit m0)))))
@@ -566,26 +581,21 @@
   ;; Fused identifier key scan + 120-slot first-write-wins key interner directly from s[p..n) without prior EOL scan.
   ;; Returns (values col key slot kc1); col = -1 on non-identifier/Core-Schema-bool/null key.
   (def- scan-and-intern-key ((s str) (p i64) (n i64) (kc (vec str))) -> (values i64 str i64 (vec str))
-    (if (fx>= p n) (values -1 "" -1 kc)
+    (if (fx>= p n)
+      (values -1 "" -1 kc)
       (let ((b0 (byte s p)))
         (if (or (and (fx>= b0 97) (fx<= b0 122)) (and (fx>= b0 65) (fx<= b0 90)) (fx= b0 95))
           (let ((c (scan-fast-key-loop s (fx+ p 1) n)))
-            (if (or (fx< c 0)
-                    (and (fx< (fx+ c 1) n)
-                         (let ((nb (byte s (fx+ c 1)))) (and (not (fx= nb 32)) (not (fx= nb 10)) (not (fx= nb 9))))))
-              (values -1 "" -1 kc)
-              (let ((klen (fx- c p)))
-                (if (and (fx>= klen 4) (fx<= klen 5)
-                         (or (fx= b0 116) (fx= b0 84) (fx= b0 102) (fx= b0 70) (fx= b0 110) (fx= b0 78))
-                         (let ((w4 (bytes-u32-at s p)))
-                           (if (fx= klen 4)
-                             (or (fx= w4 1702195828) (fx= w4 1702195796) (fx= w4 1163219540)
-                                 (fx= w4 1819047278) (fx= w4 1819047246) (fx= w4 1280070990))
-                             (let ((b4 (byte s (fx+ p 4))))
-                               (or (and (fx= b4 101) (or (fx= w4 1936482662) (fx= w4 1936482630)))
-                                   (and (fx= b4 69) (fx= w4 1397506374)))))))
-                  (values -1 "" -1 kc)
-                  (bind (ks sl kc1) (intern-slot s p c kc) (values c ks sl kc1))))))
+            (cond
+              ((or (fx< c 0)
+                   (and (fx< (fx+ c 1) n)
+                        (let ((nb (byte s (fx+ c 1)))) (and (not (fx= nb 32)) (not (fx= nb 10)) (not (fx= nb 9))))))
+               (values -1 "" -1 kc))
+              ((and (not (lex/fast-plain-str-byte? b0))
+                    (fx> (core-keyword-kind s p (fx- c p)) 0))
+               (values -1 "" -1 kc))
+              (t
+               (bind (ks sl kc1) (intern-slot s p c kc) (values c ks sl kc1)))))
           (values -1 "" -1 kc)))))
   ;; Compile-time 256-byte key-byte LUT literal: 0=ident [a-zA-Z0-9_-./], 1=':' (58), 2=other (zero runtime allocation).
   (defmacro make-key-lut-lit ()
@@ -612,17 +622,13 @@
       (go go 0 nil)))
   ;; Static compile-time 256-byte LUT for 4-byte unrolled plain-scalar-to-LF scanning.
   (def- pnl-lut () -> str (make-pnl-lut-lit))
-  ;; 9-op 8-byte u64 SWAR mask for byte <= 32, >= 128, '#' (35), or ':' (58): cross-lane carries from >= 128 bytes can
-  ;; flag higher lanes after an earlier match, so only the lowest flagged bit (consumed via i64-ctz) is guaranteed exact.
+  ;; Stops on ASCII whitespace, '#' or ':', with UTF-8 bytes left in the span.
   (defmacro pnl-spec-u64 (w)
-    `(let ((ps--w ,w))
-       (u64-and
-         (u64-or ps--w
-           (u64-not
-             (u64-and (u64+ ps--w (swar8-u64 95))
-               (u64-and (u64+ (u64-xor ps--w (swar8-u64 35)) (swar8-u64 127))
-                        (u64+ (u64-xor ps--w (swar8-u64 58)) (swar8-u64 127))))))
-         (swar8-u64 128))))
+    `(let ((word ,w))
+       (u64-and (u64-and (u64-or (u64- word (swar8-u64 33))
+                                 (u64-or (ascii-match-candidate word 35) (ascii-match-candidate word 58)))
+                         (u64-not word))
+                (swar8-u64 128))))
   ;; Unsigned decimal integer scanner for flow collections `[8000, 443]` / `{weight: 10}`; stops at `,`, `]`, `}`.
   (def- scan-flow-uint ((s str) (i i64) (eol i64) (acc i64) (nd i64)) -> (values i64 i64)
     (if (or (fx>= i eol) (fx> nd 15)) (values -1 -1)
@@ -633,13 +639,11 @@
   ;; Tight 1-byte LUT safe-plain span scanner over s[i..n) (fallback after the SWAR prefix).
   (def- scan-pnl-run ((s str) (i i64) (n i64) (lut str)) -> i64
     (if (and (fx< i n) (fx= (byte lut (byte s i)) 0)) (scan-pnl-run s (fx+ i 1) n lut) i))
-  ;; 8B u64 SWAR safe-plain span scanner (extracts hit byte from loaded u64, zero extra byte load on ASCII).
+  ;; Finds the first plain-scalar separator in 8-byte windows and a short tail.
   (def- scan-pnl-swar ((s str) (i i64) (n i64)) -> i64
     (if (fx<= (fx+ i 8) n)
-      (let* ((w0 (bytes-u64-at s i)) (m0 (pnl-spec-u64 w0)))
-        (if (u64= m0 0) (scan-pnl-swar s (fx+ i 8) n)
-          (let* ((tz (i64-ctz m0)) (h (fx+ i (fxshr tz 3))))
-            (if (u64>= (u64-and (u64-shr w0 (fxand tz -8)) 255) 128) (scan-pnl-run s h n (pnl-lut)) h))))
+      (let ((m (pnl-spec-u64 (bytes-u64-at s i))))
+        (if (u64= m 0) (scan-pnl-swar s (fx+ i 8) n) (fx+ i (swar8-hit m))))
       (scan-pnl-run s i n (pnl-lut))))
   ;; Single-pass 8B SWAR + LUT scan from s[i..n) until '\n' or ' #', rejecting ': '/':\n'.
   (def- scan-plain-to-nl ((s str) (i i64) (n i64) (last-nw i64) (prev-ws? bool)) -> (values i64 i64)
@@ -659,34 +663,29 @@
              (if (or (fx= (fx+ q 1) n) (let ((nb (byte s (fx+ q 1)))) (or (fx= nb 32) (fx= nb 9) (fx= nb 10))))
                (values -1 -1)
                (scan-plain-to-nl s (fx+ q 1) n (fx+ q 1) nil))))))))
-  ;; Single-pass fast unsigned decimal int or Clinger float scan up to '\n' (zero extra pass); returns (values kind te nxt iv fv).
-  ;; kind: -2 = bail/fallback, -1 = int overflow, 0 = str, 1 = null, 2 = bool, 3 = int, 4 = float.
-  (def- scan-num-to-nl ((s str) (lo i64) (i i64) (n i64) (acc i64) (ndig i64) (neg? bool)) -> (values i64 i64 i64 i64 f64)
-    (if (fx>= i n)
-      (if (fx= ndig 0) (values -2 lo n 0 0.0) (values 3 i n acc 0.0))
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 10) (if (fx= ndig 0) (values -2 lo (fx+ i 1) 0 0.0) (values 3 i (fx+ i 1) acc 0.0)))
-          ((and (fx>= b 48) (fx<= b 57))
-           (let ((d (fx- b 48)))
-             (cond
-               (neg?
-                (if (or (fx< acc -115292150460684697) (and (fx= acc -115292150460684697) (fx> d 6)))
-                  (values -2 lo n 0 0.0)
-                  (scan-num-to-nl s lo (fx+ i 1) n (fx- (fx* acc 10) d) (fx+ ndig 1) t)))
-               ((or (fx> acc 115292150460684697) (and (fx= acc 115292150460684697) (fx> d 5)))
-                (values -2 lo n 0 0.0))
-               (t
-                (scan-num-to-nl s lo (fx+ i 1) n (fx+ (fx* acc 10) d) (fx+ ndig 1) nil)))))
-          ((and (fx= b 46) (fx<= ndig 15))
-           (let* ((p1 (fx+ i 1))
-                  (mant (if neg? (fx- 0 acc) acc))
-                  (nl (find-nl-swar s p1 n))
-                  (eol (if (fx< nl 0) n nl))
-                  (nxt (if (fx< nl 0) n (fx+ nl 1))))
-             (bind (ok fv) (scan-simple-f64-frac s p1 eol mant ndig 0 neg?)
-               (if (fx= ok 1) (values 4 eol nxt 0 fv) (values -2 lo n 0 0.0)))))
-          (t (values -2 lo n 0 0.0))))))
+  ;; Scans a decimal integer or Clinger float up to LF or EOF.
+  ;; Accumulate negatively so the minimum fixnum fits, then apply the sign at the end.
+  ;; On overflow (-1) or unsupported syntax (-2), return the position that stopped the scan.
+  (def- scan-num-to-nl ((s str) (i i64) (n i64) (acc i64) (ndig i64) (neg? bool)) -> (values i64 i64 i64 i64 f64)
+    (let ((b (if (fx< i n) (byte s i) 10)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57))
+         (let ((d (fx- b 48)))
+           (if (or (fx< acc -115292150460684697)
+                   (and (fx= acc -115292150460684697) (fx> d (if neg? 6 5))))
+             (values -1 i n 0 0.0)
+             (scan-num-to-nl s (fx+ i 1) n (fx- (fx* acc 10) d) (fx+ ndig 1) neg?))))
+        ((fx= b 10)
+         (let ((nxt (if (fx< i n) (fx+ i 1) n)))
+           (if (fx= ndig 0) (values -2 i nxt 0 0.0) (values 3 i nxt (if neg? acc (fx- 0 acc)) 0.0))))
+        ((and (fx= b 46) (fx<= ndig 15))
+         (let* ((p1 (fx+ i 1))
+                (nl (find-nl-swar s p1 n))
+                (eol (if (fx< nl 0) n nl))
+                (nxt (if (fx< nl 0) n (fx+ nl 1))))
+           (bind (ok fv) (scan-simple-f64-frac s p1 eol (fx- 0 acc) ndig 0 neg?)
+             (if (fx= ok 1) (values 4 eol nxt 0 fv) (values -2 i n 0 0.0)))))
+        (t (values -2 i n 0 0.0)))))
   ;; Fused single-pass plain scalar scanner + Core Schema classifier directly from s[p1..n) without prior EOL scan.
   ;; Returns (values kind te nxt iv fv): kind -1 = bail/error, 0 = str (s[p1..te)), 1 = null, 2 = bool, 3 = int, 4 = float.
   (def- scan-and-classify-plain ((s str) (p1 i64) (n i64)) -> (values i64 i64 i64 i64 f64)
@@ -702,7 +701,7 @@
           ((and (fx>= b0 48) (fx<= b0 57))
            (if (and (fx< (fx+ p1 1) n) (fx= (byte s (fx+ p1 1)) 10))
              (values 3 (fx+ p1 1) (fx+ p1 2) (fx- b0 48) 0.0)
-             (bind (k te nxt iv fv) (scan-num-to-nl s p1 (fx+ p1 1) n (fx- b0 48) 1 nil)
+             (bind (k te nxt iv fv) (scan-num-to-nl s (fx+ p1 1) n (fx- 48 b0) 1 nil)
                (if (fx>= k 0) (values k te nxt iv fv)
                  (bind (te2 nxt2) (scan-plain-to-nl s p1 n p1 nil)
                    (if (fx<= te2 p1) (values -1 p1 n 0 0.0)
@@ -713,11 +712,10 @@
            (values 2 (fx+ p1 5) (fx+ p1 6) 0 0.0))
           ((and (fx= b0 110) (fx<= (fx+ p1 5) n) (fx= (bytes-u32-at s p1) 1819047278) (fx= (byte s (fx+ p1 4)) 10))
            (values 1 (fx+ p1 4) (fx+ p1 5) 0 0.0))
-          ((and (fx> b0 32) (not (fx= b0 34)) (not (fx= b0 39)) (not (fx= b0 38)) (not (fx= b0 33))
-                (not (fx= b0 42)) (not (fx= b0 91)) (not (fx= b0 93)) (not (fx= b0 123)) (not (fx= b0 125))
-                (not (fx= b0 44)) (not (fx= b0 58)) (not (fx= b0 63)) (not (fx= b0 124)) (not (fx= b0 62))
-                (not (fx= b0 35)) (not (fx= b0 37)) (not (fx= b0 64)) (not (fx= b0 96))
-                (not (and (fx= b0 45) (or (fx= (fx+ p1 1) n) (let ((b1 (byte s (fx+ p1 1)))) (or (fx= b1 32) (fx= b1 9) (fx= b1 10)))))))
+          ((or (lex/fast-plain-start? b0)
+               (and (fx= b0 45) (fx< (fx+ p1 1) n)
+                    (let ((b1 (byte s (fx+ p1 1))))
+                      (not (or (fx= b1 32) (fx= b1 9) (fx= b1 10))))))
            (bind (te nxt) (scan-plain-to-nl s p1 n p1 nil)
              (if (fx<= te p1) (values -1 p1 n 0 0.0)
                (bind (k iv fv) (classify-core-slice s p1 te) (values k te nxt iv fv)))))
@@ -772,87 +770,48 @@
         (if (or (lex/fast-plain-start? b0) (and (fx= b0 45) (fx< (fx+ p 1) eol) (let ((b1 (byte s (fx+ p 1)))) (and (fx>= b1 48) (fx<= b1 57)))))
           (scan-fast-flow-plain-loop s p eol p nil)
           (values -1 -1)))))
-  ;; Maps YAML double-quoted simple escape byte e to decoded ASCII byte, or -1 (compact cond avoids 110-entry sparse Wasm br_table).
-  (def- dq-esc ((e i64)) -> i64
-    (cond ((fx= e 34) 34) ((fx= e 92) 92) ((fx= e 110) 10) ((fx= e 116) 9) ((fx= e 114) 13)
-          ((fx= e 47) 47) ((fx= e 48) 0) ((fx= e 97) 7) ((fx= e 98) 8) ((fx= e 118) 11)
-          ((fx= e 102) 12) ((fx= e 101) 27) ((fx= e 32) 32) ((fx= e 9) 9) (t -1)))
-  ;; Push low k (1..8) bytes of u64 word w into !strbuf using compact inline stores (1 call for k=8, 3-branch u32/u16/byte for 1..7).
-  (defmacro push-u64-k-dq! (sb w k)
-    `(let ((__pk ,k) (__pw ,w))
-       (if (fx= __pk 8) (strbuf-push-u64! ,sb __pw)
-         (let* (((,sb !strbuf) (if (fx>= __pk 4) (strbuf-push-u32! ,sb (u64-and __pw 4294967295)) ,sb))
-                (__pw1 (if (fx>= __pk 4) (u64-shr __pw 32) __pw))
-                (__pk1 (fxand __pk 3))
-                ((,sb !strbuf) (if (fx>= __pk1 2) (strbuf-push-u16! ,sb (u64-and __pw1 65535)) ,sb))
-                (__pw2 (if (fx>= __pk1 2) (u64-shr __pw1 16) __pw1)))
-           (if (fx= (fxand __pk1 1) 1)
-             (let ((__ub (u64-and __pw2 255))) (if (fixnump __ub) (strbuf-push-byte! ,sb __ub) ,sb))
-             ,sb)))))
-  ;; Inlined 8B SWAR double-quoted escape loop (sb param 0, in-word escape decode, zero discarded w1 load, zero-copy freeze).
+  ;; Copies each clean span once, appending the decoded byte at an escape.
   (def- scan-fast-dq-sb ((sb !strbuf) (s str) (p i64) (n i64)) -> (values str i64)
-    (cond
-      ((fx<= (fx+ p 8) n)
-       (let* ((w0 (bytes-u64-at s p))
-              (m0 (dq-spec-u64 w0)))
-         (if (u64= m0 0)
-           (scan-fast-dq-sb (strbuf-push-u64! sb w0) s (fx+ p 8) n)
-           (let* ((tz (i64-ctz m0)) (sh (fxand tz -8)) (k (fxshr tz 3)) (b (u64-and (u64-shr w0 sh) 255)))
-             (cond
-               ((u64= b 34) (values (strbuf-to-str (if (fx= k 0) sb (push-u64-k-dq! sb w0 k))) (fx+ (fx+ p k) 1)))
-               ((u64= b 92)
-                (let ((j1 (fx+ (fx+ p k) 1)))
-                  (if (fx>= j1 n)
-                    (values "" -1)
-                    (let ((out (if (fx< k 7)
-                                 (let ((eb (u64-and (u64-shr w0 (fx+ sh 8)) 255)))
-                                   (cond ((u64= eb 34) 34) ((u64= eb 92) 92) ((u64= eb 110) 10) ((u64= eb 116) 9) (t (dq-esc (byte s j1)))))
-                                 (let ((eb (byte s j1)))
-                                   (cond ((fx= eb 34) 34) ((fx= eb 92) 92) ((fx= eb 110) 10) ((fx= eb 116) 9) (t (dq-esc eb)))))))
-                      (cond
-                        ((fx< out 0) (values "" -1))
-                        ((fx= k 0) (scan-fast-dq-sb (strbuf-push-byte! sb out) s (fx+ j1 1) n))
-                        (t (let ((wo (u64-or (u64-and w0 (u64- (u64-shl 1 sh) 1)) (u64-shl (u64-or out 0) sh))))
-                             (scan-fast-dq-sb (push-u64-k-dq! sb wo (fx+ k 1)) s (fx+ j1 1) n))))))))
-               ((u64>= b 128)
-                (scan-fast-dq-sb (strbuf-push-slice! sb s p (fx+ (fx+ p k) 1)) s (fx+ (fx+ p k) 1) n))
-               (t (values "" -1)))))))
-      ((fx>= p n) (values "" -1))
-      (t (let ((b (byte s p)))
-           (cond
-             ((fx= b 34) (values (strbuf-to-str sb) (fx+ p 1)))
-             ((and (fx= b 92) (fx< (fx+ p 1) n))
-              (let ((out (dq-esc (byte s (fx+ p 1)))))
-                (if (fx< out 0) (values "" -1) (scan-fast-dq-sb (strbuf-push-byte! sb out) s (fx+ p 2) n))))
-             ((fx>= b 32) (scan-fast-dq-sb (strbuf-push-byte! sb b) s (fx+ p 1) n))
-             (t (values "" -1)))))))
-  ;; Finishes an escaped double-quoted scalar whose first special byte was already found at j by scan-dq-swar (zero double-scan).
+    (let ((j (scan-dq-swar s p n)))
+      (if (fx>= j n) (values "" -1)
+        (let ((b (byte s j)))
+          (cond
+            ((fx= b 34)
+             (values (strbuf-to-str (strbuf-push-slice! sb s p j)) (fx+ j 1)))
+            ((and (fx= b 92) (fx< (fx+ j 1) n))
+             (let ((out (lex/dquote-ascii-escape (byte s (fx+ j 1)))))
+               (if (fx< out 0) (values "" -1)
+                 (scan-fast-dq-sb (strbuf-push-byte! (strbuf-push-slice! sb s p j) out) s (fx+ j 2) n))))
+            ((fx>= b 128)
+             (scan-fast-dq-sb (strbuf-push-slice! sb s p (fx+ j 1)) s (fx+ j 1) n))
+            (t (values "" -1)))))))
+
+  ;; Starts the affine buffer only after a supported single-line escape.
+  (def- scan-fast-dq-from-escape ((s str) (start i64) (j i64) (n i64)) -> (values str i64)
+    (if (fx>= (fx+ j 1) n) (values "" -1)
+      (let ((out (lex/dquote-ascii-escape (byte s (fx+ j 1)))))
+        (if (fx< out 0) (values "" -1)
+          (let (((sb !strbuf) (strbuf-push-slice! (strbuf-new (fx+ (fx- j start) 64)) s start j)))
+            (scan-fast-dq-sb (strbuf-push-byte! sb out) s (fx+ j 2) n))))))
+
+  ;; Finishes an escaped double-quoted scalar and verifies the rest of its line.
   (def scan-fast-dquote-at ((s str) (start i64) (j i64) (n i64)) -> (values str i64)
     (if (and (fx< (fx+ j 1) n) (fx= (byte s j) 92))
-      (let* ((eb (byte s (fx+ j 1)))
-             (out (cond ((fx= eb 34) 34) ((fx= eb 92) 92) ((fx= eb 110) 10) ((fx= eb 116) 9) (t (dq-esc eb)))))
-        (if (fx< out 0) (values "" -1)
-          (let* ((plen (fx- j start))
-                 ((sb0 !strbuf) (if (fx= plen 8) (strbuf-push-u64! (strbuf-new 64) (bytes-u64-at s start))
-                                  (strbuf-push-slice! (strbuf-new (fx+ plen 56)) s start j))))
-            (bind (txt p2) (scan-fast-dq-sb (strbuf-push-byte! sb0 out) s (fx+ j 2) n)
-              (if (fx< p2 0) (values "" -1)
-                (values txt (if (and (fx< p2 n) (fx= (byte s p2) 10)) (fx+ p2 1) (fast-tail-ok? s p2 n))))))))
+      (bind (txt p2) (scan-fast-dq-from-escape s start j n)
+        (if (fx< p2 0) (values "" -1)
+          (values txt (if (and (fx< p2 n) (fx= (byte s p2) 10)) (fx+ p2 1) (fast-tail-ok? s p2 n)))))
       (values "" -1)))
-  ;; Fast single-line double-quoted scalar starting at '"' (p) within s[p..n); 16B SWAR, zero strbuf when unescaped.
+
+  ;; Returns a direct substring for unescaped single-line double quotes.
   (def- scan-fast-dquote ((s str) (p i64) (n i64)) -> (values str i64)
     (let* ((start (fx+ p 1)) (j (scan-dq-swar s start n)))
       (if (fx>= j n) (values "" -1)
         (let ((b (byte s j)))
           (cond
             ((fx= b 34) (values (sub s start j) (fx+ j 1)))
-            ((and (fx= b 92) (fx< (fx+ j 1) n))
-             (let* ((eb (byte s (fx+ j 1)))
-                    (out (cond ((fx= eb 34) 34) ((fx= eb 92) 92) ((fx= eb 110) 10) ((fx= eb 116) 9) (t (dq-esc eb)))))
-               (if (fx< out 0) (values "" -1)
-                 (let (((sb !strbuf) (strbuf-push-byte! (strbuf-push-slice! (strbuf-new (fx+ (fx- j start) 64)) s start j) out)))
-                   (scan-fast-dq-sb sb s (fx+ j 2) n)))))
+            ((fx= b 92) (scan-fast-dq-from-escape s start j n))
             (t (values "" -1)))))))
+
   ;; Escaped single-line single-quoted loop via 1-pass SWAR find-sq-nl-swar (sb param 0, zero-copy FBIP freeze).
   (def- scan-fast-sq-sb ((sb !strbuf) (s str) (p i64) (n i64)) -> (values str i64)
     (let ((j (find-sq-nl-swar s p n)))
@@ -988,10 +947,7 @@
         (let ((b0 (byte s 0)) (blast (byte s (fx- n 1))))
           (cond
             ((and as-key? (or (fx> n 512) (and (fx= n 2) (fx= b0 60) (fx= blast 60)))) nil)
-            ((or (lex/hspace-byte? b0) (lex/hspace-byte? blast)) nil)
-            ((or (fx= b0 45) (fx= b0 63) (fx= b0 58) (fx= b0 44) (fx= b0 91) (fx= b0 93)
-                 (fx= b0 123) (fx= b0 125) (fx= b0 35) (fx= b0 38) (fx= b0 42) (fx= b0 33)
-                 (fx= b0 124) (fx= b0 62) (fx= b0 39) (fx= b0 34) (fx= b0 37) (fx= b0 64) (fx= b0 96)) nil)
+            ((or (not (lex/fast-plain-start? b0)) (lex/hspace-byte? blast)) nil)
             ((and (fx>= n 3) (fx= b0 46) (string-eq-at s 0 "...") (or (fx= n 3) (lex/hspace-byte? (byte s 3)))) nil)
             ((not (lex/ascii-plain-body? s 0 n)) nil)
             ((lex/fast-plain-str-byte? b0) t)

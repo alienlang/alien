@@ -1,7 +1,7 @@
 ;;; Internal to yaml. SIMD/SWAR cursor and lexical scanners for YAML streams, properties, and scalar styles.
 
 (module data.yaml_lex
-  (export ascii-plain-body? check-line-end comment-start-at? consume-nl digit-byte? doc-marker-at? end-or-ws-or-flow?
+  (export ascii-plain-body? check-line-end comment-start-at? consume-nl digit-byte? doc-marker-at? dquote-ascii-escape end-or-ws-or-flow?
           end-or-ws? err-snippet fast-plain-start? fast-plain-str-byte? flow-ind-byte? has-bom? hex-val hspace-byte? line-has-block-map-colon?
           make-pctx pctx-src pctx-len pctx-opts pctx-no-cr pctx-tag-handles pctx-with-tag-handles PCtx
           make-panc panc-count panc-anchors panc-active PAnc
@@ -12,10 +12,6 @@
           validate-source-checked)
   (import json_scan :as jscan)
   (import internal_util :as _iu)
-
-  ;; Broadcasts an 8-bit byte constant across all four lanes of a 32-bit SWAR mask at compile time.
-  (defmacro swar4 (b)
-    (* b 16843009))
 
   ;; Generates a 256-byte RO-data table marking bytes that require special handling in a plain scalar line:
   ;; block mode marks LF(10), CR(13), SP(32), TAB(9), '#'(35), ':'(58); flow mode also marks , [ ] { }.
@@ -58,18 +54,17 @@
   (def- digit-byte? ((b i64)) -> bool
     (and (fx>= b 48) (fx<= b 57)))
 
-  ;; Returns t when byte b can safely begin a single-line plain scalar in flow/block fast loops.
+  ;; Tests the ASCII indicator bits for bytes 33..96, then handles the braces and pipe.
   (def fast-plain-start? ((b i64)) -> bool
-    (and (fx> b 32) (not (fx= b 34)) (not (fx= b 39)) (not (fx= b 38)) (not (fx= b 33)) (not (fx= b 42))
-         (not (fx= b 91)) (not (fx= b 93)) (not (fx= b 123)) (not (fx= b 125)) (not (fx= b 44))
-         (not (fx= b 58)) (not (fx= b 63)) (not (fx= b 45)) (not (fx= b 124)) (not (fx= b 62))
-         (not (fx= b 35)) (not (fx= b 37)) (not (fx= b 64)) (not (fx= b 96))))
+    (cond
+      ((fx<= b 32) nil)
+      ((fx<= b 96) (u64= (u64-and (u64-shr 10664523921404992119 (fx- b 33)) 1) 0))
+      (t (or (fx< b 123) (fx> b 125)))))
 
-  ;; Returns t when byte b starts a plain ASCII scalar guaranteed to stay a YStr under Core Schema.
+  ;; The bitset covers ASCII letters except T/F/N and t/f/n, plus underscore.
   (def fast-plain-str-byte? ((b i64)) -> bool
-    (or (and (fx>= b 97) (fx<= b 122) (not (fx= b 116)) (not (fx= b 102)) (not (fx= b 110)))
-        (and (fx>= b 65) (fx<= b 90) (not (fx= b 84)) (not (fx= b 70)) (not (fx= b 78)))
-        (fx= b 95)))
+    (and (fx>= b 65) (fx<= b 122)
+         (not (fx= (fxand (fxshr 285943251372335071 (fx- b 65)) 1) 0))))
 
   ;; Returns t when byte b is an ASCII octal digit 0..7.
   (def- oct-byte? ((b i64)) -> bool
@@ -208,52 +203,27 @@
            (if (and (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 10)) (fx+ p 2) (fx+ p 1)))
           (t p)))))
 
-  ;; Advances i past ASCII spaces (0x20) using 4-byte SWAR for indentation runs.
+  ;; Advances past spaces used for indentation, with a fast exit for unindented lines.
   (def- skip-spaces-idx ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (fx= (byte s i) 32))
-      (let ((i1 (fx+ i 1)))
-        (if (and (fx< i1 n) (fx= (byte s i1) 32))
-          (skip-spaces-swar s (fx+ i1 1) n)
-          i1))
-      i))
-
-  ;; SWAR continuation for multi-space indentation runs.
-  (def- skip-spaces-swar ((s str) (i i64) (n i64)) -> i64
     (cond
-      ((and (fx<= (fx+ i 4) n) (fx= (bytes-u32-at s i) (swar4 32)))
-       (skip-spaces-swar s (fx+ i 4) n))
-      ((and (fx< i n) (fx= (byte s i) 32))
-       (skip-spaces-swar s (fx+ i 1) n))
-      (t i)))
+      ((or (fx>= i n) (not (fx= (byte s i) 32))) i)
+      ((fx<= (fx+ i 8) n)
+       (let ((diff (u64-xor (bytes-u64-at s i) (swar8-u64 32))))
+         (if (u64= diff 0)
+           (skip-spaces-idx s (fx+ i 8) n)
+           (fx+ i (fxshr (i64-ctz diff) 3)))))
+      (t (skip-spaces-idx s (fx+ i 1) n))))
 
-  ;; Advances i past ASCII spaces and tabs (0x20, 0x09) with inline 0/1-space fast path.
+  ;; Advances past ASCII spaces and tabs.
   (def- skip-hspace-idx ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      i
-      (let ((b0 (byte s i)))
-        (cond
-          ((fx= b0 32)
-           (let ((i1 (fx+ i 1)))
-             (if (and (fx< i1 n) (let ((b1 (byte s i1))) (or (fx= b1 32) (fx= b1 9))))
-               (skip-hspace-loop s (fx+ i1 1) n)
-               i1)))
-          ((fx= b0 9) (skip-hspace-loop s (fx+ i 1) n))
-          (t i)))))
-
-  ;; Tail loop for multi-byte horizontal whitespace runs.
-  (def- skip-hspace-loop ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (let ((b (byte s i))) (or (fx= b 32) (fx= b 9))))
-      (skip-hspace-loop s (fx+ i 1) n)
+    (if (and (fx< i n) (hspace-byte? (byte s i)))
+      (skip-hspace-idx s (fx+ i 1) n)
       i))
 
   ;; Advances i to the next LF, CR, or EOF using SIMD bytes-find-byte-in.
   (def- skip-to-eol-idx ((s str) (i i64) (n i64) (no-cr bool)) -> i64
-    (let ((nl (bytes-find-byte-in s i n 10)))
-      (if no-cr
-        (if (fx< nl 0) n nl)
-        (let* ((lim (if (fx< nl 0) n nl))
-               (cr (bytes-find-byte-in s i lim 13)))
-          (if (fx>= cr 0) cr lim)))))
+    (let ((nl (find-nl-in s i n no-cr)))
+      (if (fx< nl 0) n nl)))
 
   ;; Returns t when byte at idx is EOF, space, tab, LF, or CR.
   (def- end-or-ws? ((s str) (idx i64) (n i64)) -> bool
@@ -532,15 +502,34 @@
             j
             (find-dquote-stop s (fx+ j 1) n))))))
 
+  ;; Generates a byte table for single-byte YAML escapes, reserving zero for a miss.
+  (defmacro make-dquote-escape-lut ()
+    (let* ((escapes '((9 9) (32 32) (34 34) (47 47) (48 0) (92 92)
+                     (97 7) (98 8) (101 27) (102 12) (110 10) (114 13) (116 9) (118 11)))
+           (go (lambda (self i acc)
+                 (if (> i 118)
+                   (bytes-concat (reverse acc))
+                   (let ((match (assoc i escapes)))
+                     (self self (+ i 1) (cons (bytes-byte (if match (+ (cadr match) 1) 0)) acc)))))))
+      (go go 9 nil)))
+
+  ;; Decodes a simple ASCII escape, returning -1 for Unicode and other escapes.
+  (def- dquote-ascii-escape ((b i64)) -> i64
+    (if (and (fx>= b 9) (fx<= b 118))
+      (fx- (byte (make-dquote-escape-lut) (fx- b 9)) 1)
+      -1))
+
   ;; Decodes one double-quoted escape starting after '\' at p1, returning (values err cp next-p next-ls):
   ;; cp >= 0 pushes UTF-8 code point, cp = -1 pushes nothing, cp <= -2 pushes (- -1 cp) newlines.
   (def- decode-dquote-esc ((s str) (p1 i64) (ls i64) (n i64) (no-cr bool) (in-flow? bool) (min-indent i64))
     -> (values str i64 i64 i64)
     (if (fx>= p1 n)
       (values "yaml: unterminated escape in double-quoted string" -1 p1 ls)
-      (let ((e (byte s p1))
-            (p2 (fx+ p1 1)))
+      (let* ((e (byte s p1))
+             (p2 (fx+ p1 1))
+             (ascii (dquote-ascii-escape e)))
         (cond
+          ((fx>= ascii 0) (values "" ascii p2 ls))
           ((or (fx= e 10) (fx= e 13))
            (let ((lp (consume-nl s p1 n no-cr)))
              (cond
@@ -561,20 +550,6 @@
                        (values "yaml: tab character not allowed in indentation" -1 lp lp)
                        (values "yaml: insufficient indentation in multiline double-quoted string" -1 lp lp)))
                     (t (values "" -1 p3 lp))))))))
-          ((fx= e 110) (values "" 10 p2 ls))
-          ((fx= e 116) (values "" 9 p2 ls))
-          ((fx= e 34)  (values "" 34 p2 ls))
-          ((fx= e 92)  (values "" 92 p2 ls))
-          ((fx= e 114) (values "" 13 p2 ls))
-          ((fx= e 48)  (values "" 0 p2 ls))
-          ((fx= e 97)  (values "" 7 p2 ls))
-          ((fx= e 98)  (values "" 8 p2 ls))
-          ((fx= e 9)   (values "" 9 p2 ls))
-          ((fx= e 118) (values "" 11 p2 ls))
-          ((fx= e 102) (values "" 12 p2 ls))
-          ((fx= e 101) (values "" 27 p2 ls))
-          ((fx= e 32)  (values "" 32 p2 ls))
-          ((fx= e 47)  (values "" 47 p2 ls))
           ((fx= e 78)  (values "" 133 p2 ls))
           ((fx= e 95)  (values "" 160 p2 ls))
           ((fx= e 76)  (values "" 8232 p2 ls))
@@ -886,66 +861,59 @@
              (values 3 eerr txt p3 ls2)))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Plain scalar scanners (4-byte LUT accelerated, zero PState allocation)
+  ;; Plain scalar scanners
   ;; ---------------------------------------------------------------------------
 
   ;; Returns t when byte b is forbidden as the very first byte of a plain scalar (YAML 1.2 section 7.3.3).
   (def- plain-forbidden-first? ((s str) (p i64) (n i64) (in-flow? bool)) -> bool
     (let ((b (byte s p)))
       (cond
-        ((or (fx= b 44) (fx= b 91) (fx= b 93) (fx= b 123) (fx= b 125)
-             (fx= b 35) (fx= b 38) (fx= b 42) (fx= b 33) (fx= b 124) (fx= b 62)
-             (fx= b 39) (fx= b 34) (fx= b 37) (fx= b 64) (fx= b 96))
-         t)
         ((or (fx= b 45) (fx= b 63) (fx= b 58))
          (if in-flow? (end-or-ws-or-flow? s (fx+ p 1) n) (end-or-ws? s (fx+ p 1) n)))
-        (t nil))))
+        (t (and (fx> b 32) (not (fast-plain-start? b)))))))
 
-  ;; 8-byte untagged u64 SWAR + i64-ctz scanner for block plain-scalar runs (stops on <= 32, #, :, or non-ASCII).
+  ;; The earliest matching ASCII lane is exact. A borrow can only mark a later
+  ;; lane after that match. The final mask discards all lanes with bit 7 set.
+  (defmacro plain-stop-mask (w in-flow?)
+    (let ((one 72340172838076673))
+      `(let* ((word ,w)
+              (hash (u64- (u64-xor word ,(* one 35)) ,one))
+              (colon (u64- (u64-xor word ,(* one 58)) ,one))
+              (block (u64-or (u64- word ,(* one 33)) (u64-or hash colon)))
+              (stops ,(if in-flow?
+                         `(let* ((brackets (u64-or word ,(* one 32)))
+                                 (left (u64- (u64-xor brackets ,(* one 123)) ,one))
+                                 (right (u64- (u64-xor brackets ,(* one 125)) ,one))
+                                 (comma (u64- (u64-xor word ,(* one 44)) ,one)))
+                            (u64-or block (u64-or comma (u64-or left right))))
+                         'block)))
+         (u64-and (u64-and stops (u64-not word)) ,(* one 128)))))
+
+  ;; Scans 8-byte windows for whitespace, '#' and ':' in a block plain scalar.
   (def- scan-plain-block-swar7 ((s str) (i i64) (n i64) (lut str)) -> i64
     (if (fx<= (fx+ i 8) n)
-      (let* ((w (bytes-u64-at s i))
-             (m0 (u64-or w (u64- w (swar8-u64 33))))
-             (m1 (u64-or m0 (u64- (u64-xor w (swar8-u64 35)) (swar8-u64 1))))
-             (m (u64-and (u64-or m1 (u64- (u64-xor w (swar8-u64 58)) (swar8-u64 1))) (swar8-u64 128))))
+      (let ((m (plain-stop-mask (bytes-u64-at s i) nil)))
         (if (u64= m 0)
           (scan-plain-block-swar7 s (fx+ i 8) n lut)
-          (let ((hit (fx+ i (swar8-hit m))))
-            (if (fx>= (byte s hit) 128)
-              (scan-plain-block-swar7 s (skip-hi-run s (fx+ hit 1) n) n lut)
-              hit))))
+          (fx+ i (swar8-hit m))))
       (scan-plain-run1 s i n lut)))
 
-  ;; 8-byte untagged u64 SWAR + i64-ctz scanner for flow plain-scalar runs (stops on <= 32, #, ,, :, [, ], {, }).
+  ;; Also stops on flow collection punctuation.
   (def- scan-plain-flow-swar7 ((s str) (i i64) (n i64) (lut str)) -> i64
     (if (fx<= (fx+ i 8) n)
-      (let* ((w (bytes-u64-at s i))
-             (hi (u64-or w (swar8-u64 32)))
-             (m0 (u64-or w (u64- w (swar8-u64 33))))
-             (m1 (u64-or m0 (u64- (u64-xor w (swar8-u64 35)) (swar8-u64 1))))
-             (m2 (u64-or m1 (u64- (u64-xor w (swar8-u64 44)) (swar8-u64 1))))
-             (m3 (u64-or m2 (u64- (u64-xor w (swar8-u64 58)) (swar8-u64 1))))
-             (m4 (u64-or m3 (u64- (u64-xor hi (swar8-u64 123)) (swar8-u64 1))))
-             (m (u64-and (u64-or m4 (u64- (u64-xor hi (swar8-u64 125)) (swar8-u64 1))) (swar8-u64 128))))
+      (let ((m (plain-stop-mask (bytes-u64-at s i) t)))
         (if (u64= m 0)
           (scan-plain-flow-swar7 s (fx+ i 8) n lut)
-          (let ((hit (fx+ i (swar8-hit m))))
-            (if (fx>= (byte s hit) 128)
-              (scan-plain-flow-swar7 s (skip-hi-run s (fx+ hit 1) n) n lut)
-              hit))))
+          (fx+ i (swar8-hit m))))
       (scan-plain-run1 s i n lut)))
 
-  ;; Skips a run of non-ASCII bytes (>= 128), which never end a plain scalar, before resuming a SWAR7 scan.
-  (def- skip-hi-run ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (fx>= (byte s i) 128)) (skip-hi-run s (fx+ i 1) n) i))
-
-  ;; Scalar tail for SWAR7 plain-scalar run scanners (< 7 bytes remaining).
+  ;; Scalar tail for plain-scalar run scanners (fewer than eight bytes remaining).
   (def- scan-plain-run1 ((s str) (i i64) (n i64) (lut str)) -> i64
     (if (and (fx< i n) (fx= (byte lut (byte s i)) 0))
       (scan-plain-run1 s (fx+ i 1) n lut)
       i))
 
-  ;; Inner loop for scan-plain-line jumping over non-special runs 7 bytes at a time via SWAR7.
+  ;; Skips plain spans between bytes that may end the scalar.
   (def- scan-plain-line-loop ((s str) (p i64) (n i64) (in-flow? bool) (lut str) (last-nonws i64) (prev-ws? bool)) -> (values i64 i64 bool)
     (let* ((q (if in-flow? (scan-plain-flow-swar7 s p n lut) (scan-plain-block-swar7 s p n lut)))
            (lnw (if (fx> q p) q last-nonws))
