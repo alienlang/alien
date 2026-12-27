@@ -27,6 +27,10 @@
   (struct Lane
     (pc i64) (done-p bool) (wait-bar-p bool) (wait-shfl-p bool) (regs any))
 
+  ;; State after a successful sweep of the block's runnable lanes.
+  (struct BlockStep
+    (lanes any) (smem any) (gmem any) (pending-warps i64))
+
   (struct BlockCtx
     (prog any) (gx i64) (gy i64) (gz i64) (nx i64) (ny i64) (nz i64) (bx i64) (by i64) (bz i64) (param-map any))
 
@@ -326,13 +330,6 @@
   ;; Builds an initial zero-filled register vector for a lane.
   (def- init-regs-loop ((reg-tys any) (i i64) (n i64) (pv any)) -> any
     (if (fx>= i n) pv (init-regs-loop reg-tys (fx+ i 1) n (pvec-push pv (reg-zero-val (vec-ref reg-tys i))))))
-
-  ;; Builds initial Lane states for all bdim threads in a block.
-  (def- init-lanes-loop ((reg-tys any) (nregs i64) (i i64) (bdim i64) (pv any)) -> any
-    (if (fx>= i bdim) pv
-      (let* ((regs (init-regs-loop reg-tys 0 nregs (pvec-empty)))
-             (lane (make-lane 0 nil nil nil regs)))
-        (init-lanes-loop reg-tys nregs (fx+ i 1) bdim (pvec-push pv lane)))))
 
   ;; Evaluates a 32-bit PTX special register for a given lane and block context.
   (def- eval-sreg ((ctx any) (tid i64) (sreg sym)) -> i64
@@ -1389,31 +1386,34 @@
            (mat-b (ptx-mma-assemble-b ctx lanes b-regs wstart 0 (f64-vec-make 128 0.0))))
       (ptx-mma-scatter ctx lanes mat-a mat-b c-regs d-regs wstart 0)))
 
-  ;; Checks and resolves any ready warp shuffles, warp votes, warp barriers, or warp MMA ops across all warps.
-  (def- resolve-warp-shfls ((ctx any) (insts any) (lanes any) (wstart i64) (bdim i64)) -> (pair sym any)
-    (if (fx>= wstart bdim) (cons 'ok lanes)
-      (let* ((wend (let* ((e (fx+ wstart 32))) (if (fx< e bdim) e bdim)))
+  ;; Resolves pending warp operations in ascending warp order, including waits left over from earlier steps.
+  (def- resolve-warp-shfls ((ctx any) (insts any) (lanes any) (pending i64) (bdim i64)) -> (pair sym any)
+    (if (fx= pending 0) (cons 'ok lanes)
+      (let* ((wstart (fxshl (i64-ctz pending) 5))
+             (remaining (fxand pending (fx- pending 1)))
+             (wend (let* ((e (fx+ wstart 32))) (if (fx< e bdim) e bdim)))
              (r (resolve-one-warp ctx insts lanes wstart (fx- wend wstart) 0)))
         (if (eq (car r) 'err) r
-          (resolve-warp-shfls ctx insts (cdr r) (fx+ wstart 32) bdim)))))
+          (resolve-warp-shfls ctx insts (cdr r) remaining bdim)))))
 
-  ;; Steps all runnable lanes in tid = 0..bdim-1 order by one instruction.
+  ;; Steps runnable lanes in thread order and records which warps still need synchronization.
   (def- step-lanes-loop ((ctx any) (insts any) (ninsts i64) (lanes any)
-                         (i i64) (bdim i64) (smem any) (gmem any)) -> (pair sym any)
-    (if (fx>= i bdim) (cons 'ok (list lanes smem gmem))
-      (let* ((l (pvec-ref lanes i)))
-        (if (or (lane-done-p l) (lane-wait-bar-p l) (lane-wait-shfl-p l))
-          (step-lanes-loop ctx insts ninsts lanes (fx+ i 1) bdim smem gmem)
+                         (i i64) (bdim i64) (smem any) (gmem any) (pending i64)) -> (pair sym any)
+    (if (fx>= i bdim) (cons 'ok (make-blockstep lanes smem gmem pending))
+      (let* ((l (pvec-ref lanes i)) (waiting (lane-wait-shfl-p l)))
+        (if (or (lane-done-p l) (lane-wait-bar-p l) waiting)
+          (step-lanes-loop ctx insts ninsts lanes (fx+ i 1) bdim smem gmem
+                           (if waiting (fxor pending (fxshl 1 (fxshr i 5))) pending))
           (let* ((pc (lane-pc l)))
             (if (fx>= pc ninsts)
-              (step-lanes-loop ctx insts ninsts (pvec-set lanes i (lane-with-done-p l t)) (fx+ i 1) bdim smem gmem)
+              (step-lanes-loop ctx insts ninsts (pvec-set lanes i (lane-with-done-p l t)) (fx+ i 1) bdim smem gmem pending)
               (let* ((inst (vec-ref insts pc))
                      (pred (pp/ptxinst-pred inst)) (pneg (pp/ptxinst-pred-neg inst))
                      (active-p (if (fx< pred 0)
                                  t (let* ((pv (pvec-ref (lane-regs l) pred))) (if pneg (not pv) pv)))))
                 (if (not active-p)
                   (step-lanes-loop ctx insts ninsts (pvec-set lanes i (lane-with-pc l (fx+ pc 1)))
-                                   (fx+ i 1) bdim smem gmem)
+                                   (fx+ i 1) bdim smem gmem pending)
                   (let* ((op (pp/ptxinst-op inst)))
                     (cond
                       ((or (equal op "bar.sync") (equal op "bar.red.popc.u32"))
@@ -1421,7 +1421,7 @@
                               (bid (lane-bar-id ctx lanes bop i)))
                          (if (fx> bid 15) (cons 'err (cat "PTX bar.sync barrier id outside 0..15: " (str bid)))
                            (step-lanes-loop ctx insts ninsts (pvec-set lanes i (lane-with-wait-bar-p l t))
-                                            (fx+ i 1) bdim smem gmem))))
+                                            (fx+ i 1) bdim smem gmem pending))))
                       ((or (equal op "shfl.sync.down.b32")
                            (equal op "shfl.sync.bfly.b32")
                            (equal op "shfl.sync.idx.b32")
@@ -1430,14 +1430,14 @@
                            (equal op "bar.warp.sync")
                            (equal op "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"))
                        (step-lanes-loop ctx insts ninsts (pvec-set lanes i (lane-with-wait-shfl-p l t))
-                                        (fx+ i 1) bdim smem gmem))
+                                        (fx+ i 1) bdim smem gmem (fxor pending (fxshl 1 (fxshr i 5)))))
                       (t
                        (let* ((res (exec-inst ctx i l inst smem gmem)))
                          (if (eq (car res) 'err) res
                            (let* ((l1 (car (cdr res)))
                                   (smem1 (cadr (cdr res))) (gmem1 (nth 2 (cdr res))))
                              (step-lanes-loop ctx insts ninsts (pvec-set lanes i l1)
-                                              (fx+ i 1) bdim smem1 gmem1)))))))))))))))
+                                              (fx+ i 1) bdim smem1 gmem1 pending)))))))))))))))
 
   ;; Returns t if any lane in lanes[0..bdim-1] is waiting on a barrier.
   (def- any-lane-bar-p ((lanes any) (i i64) (bdim i64)) -> bool
@@ -1473,11 +1473,11 @@
     (cond
       ((all-lanes-done-p lanes 0 bdim) (cons 'ok gmem)) ((fx<= budget 0) (cons 'err "PTX step budget exceeded"))
       (t
-       (let* ((step-res (step-lanes-loop ctx insts ninsts lanes 0 bdim smem gmem)))
+       (let* ((step-res (step-lanes-loop ctx insts ninsts lanes 0 bdim smem gmem 0)))
          (if (eq (car step-res) 'err) step-res
-           (let* ((lanes1 (car (cdr step-res)))
-                  (smem1 (cadr (cdr step-res))) (gmem1 (nth 2 (cdr step-res)))
-                  (shfl-res (resolve-warp-shfls ctx insts lanes1 0 bdim)))
+           (let* ((step (cdr step-res))
+                  (smem1 (blockstep-smem step)) (gmem1 (blockstep-gmem step))
+                  (shfl-res (resolve-warp-shfls ctx insts (blockstep-lanes step) (blockstep-pending-warps step) bdim)))
              (if (eq (car shfl-res) 'err) shfl-res
                (let ((lanes2 (cdr shfl-res)))
                  (cond
@@ -1515,9 +1515,9 @@
       (t
        (let* ((bdim (fx* (fx* bx by) bz))
               (ctx (make-blockctx prog gx gy gz nx ny nz bx by bz pmap))
-              (lanes (init-lanes-loop (pp/ptxprog-reg-tys prog)
-                                      (pp/ptxprog-nregs prog)
-                                      0 bdim (pvec-empty)))
+              (regs (init-regs-loop (pp/ptxprog-reg-tys prog) 0 (pp/ptxprog-nregs prog) (pvec-empty)))
+              ;; Persistent register updates let every lane start from the same immutable state.
+              (lanes (pvec-fill bdim (make-lane 0 nil nil nil regs) (pvec-empty)))
               (smem (pvec-fill (pp/ptxprog-smem-total prog) 0 (pvec-empty))) (insts (pp/ptxprog-insts prog))
               (res (run-block-loop ctx insts (vec-len insts) lanes bdim smem gmem budget)))
          (if (eq (car res) 'err) res
