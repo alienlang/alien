@@ -416,6 +416,12 @@
 ;;;         zero-caps strict compile checks of all 7 modules, 146-check exact semi-naive == naive oracle + safety/Tarjan
 ;;;         stratification + unification/SLD + review regressions (--strict-types --caps none, pinned SHA-256 across -O1/-O2/GC64K/AArch64),
 ;;;         and 11 crafted hostile attacks + 60,000-mutant fuzz suite across all modes + AArch64 (0 raises, bounded RSS).
+;;;   diag_json lib/devtools_mods/diag_json.aln zero-caps strict check plus unit and CLI `--error-format json` E2E suite
+;;;         (tests/test_diag_json.aln, -O1/-O2).
+;;;   proc_group lib/devtools_mods/proc_group.aln strict check plus isolated process-group reaping and portability E2E suite
+;;;         (tests/test_proc_group.aln, -O1/-O2).
+;;;   image_qa lib/devtools_mods/image_qa.aln zero-caps strict check plus RGB8/RGBA8 inspection, crop, contact-sheet, and AA diff suite
+;;;         (tests/test_image_qa.aln, -O1/-O2/GC64K).
 ;;; The *_mem_test.aln bounds run each case in its own process under --gc-stats and a 120 s timeout, bounding
 ;;; PEAK_LIVE, ALLOC_BYTES and (for files that print VMHWM_KB= from /proc/self/status) the peak RSS, -O1/-O2.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
@@ -733,6 +739,12 @@
   (if (pkg-fast-p)
     (list 'o2 'o2gc)
     (list 'o1 'o2 'o1gc 'o2gc)))
+
+;; Non-GC optimization matrix for host/CLI suites (-O1/-O2 in --full; -O2 only in --fast).
+(def opt-modes () (!io !exec)
+  (if (pkg-fast-p)
+    (list 'o2)
+    (list 'o1 'o2)))
 
 ;; Returns t when want is non-empty and matches at least one line in lines exactly.
 (def- exact-line-in? ((lines (list str)) (want str)) -> bool
@@ -3911,12 +3923,13 @@
     (cons (let ((c (byte roles i))) (cond ((fx= c 114) repo) ((fx= c 97) alien) (t tmp)))
           (role-args roles (fx+ i 1) repo alien tmp))))
 
-;; Evaluates one spec argument: `all` is (all-modes), `alien` the CLI, `strict` the --strict-types --caps none flags,
+;; Evaluates one spec argument: `all` is (all-modes), `opt` is (opt-modes), `alien` the CLI, `strict` the --strict-types --caps none flags,
 ;; (tmp p) and (repo p) paths under tmp-dir and repo-dir, (mem live alloc rss) mem-limits, (lim live alloc rss secs)
 ;; explicit limits and (pair a b) a cons; other lists map elementwise and other atoms stand for themselves.
 (def- step-arg (x (repo str) (alien str) (tmp str)) (!io !exec)
   (cond
     ((eq x 'all) (all-modes))
+    ((eq x 'opt) (opt-modes))
     ((eq x 'alien) alien)
     ((eq x 'strict) (list "--strict-types" "--caps" "none"))
     ((not (pairp x)) x)
@@ -5811,7 +5824,19 @@
       (ra run-modes "os.widget_host headless suite" "tests/os/ui/test_os_widget_host.aln" ("--caps" "io") "ALL_TESTS_PASSED" all)
       (ra run-modes "os.hal_virtio_media headless suite" "tests/os/ui/test_os_hal_virtio_media.aln" ("--caps" "io") "ALL_TESTS_PASSED" all)
       (r run-marker-check "os.ui zero-import wasm32 -O2 + --caps none gate"
-        ("build/alien-run" "--lib-dir" "lib" "tests/os/ui/run_os_ui_wasm_test.aln") nil "OS_UI_WASM_TESTS_PASSED")))))
+        ("build/alien-run" "--lib-dir" "lib" "tests/os/ui/run_os_ui_wasm_test.aln") nil "OS_UI_WASM_TESTS_PASSED")))
+    (sec "diag_json" '((r run-marker-check "devtools_mods.diag_json --strict-types --caps none --check-only"
+        (alien "--strict-types" "--caps" "none" "--check-only" "-O2" "--lib-dir" "lib" "--file" "lib/devtools_mods/diag_json.aln") nil nil)
+      (ra run-modes-call "diag_json --strict-types" "tests/test_diag_json.aln" ("--strict-types") "xa-cli-main" nil
+        "test_diag_json: ALL_TESTS_PASSED" opt)))
+    (sec "proc_group" '((r run-marker-check "devtools_mods.proc_group --strict-types --check-only"
+        (alien "--strict-types" "--check-only" "-O2" "--lib-dir" "lib" "--file" "lib/devtools_mods/proc_group.aln") nil nil)
+      (ra run-modes-call "proc_group --strict-types" "tests/test_proc_group.aln" ("--strict-types") "xa-cli-main" nil
+        "test_proc_group: ALL_TESTS_PASSED" opt)))
+    (sec "image_qa" '((r run-marker-check "devtools_mods.image_qa --strict-types --caps none --check-only"
+        (alien "--strict-types" "--caps" "none" "--check-only" "-O2" "--lib-dir" "lib" "--file" "lib/devtools_mods/image_qa.aln") nil nil)
+      (ra run-modes-call "image_qa --strict-types --caps io" "tests/test_image_qa.aln" ("--strict-types" "--caps" "io") "xa-cli-main" nil
+        "test_image_qa: ALL_TESTS_PASSED" all)))))
 
 ;; Runs tests/stdlib/net/x509_<name>_test.aln for AArch64 -O2 under qemu-aarch64 using its main-a64 entrypoint.
 (def run-x509-a64-call ((repo-dir str) (alien str) (tmp-dir str) (name str) (marker str) (tally (pair i64 i64)))
@@ -6076,7 +6101,7 @@
     "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "mysql_checked" "jpeg_checked" "peg"
     "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog" "vector" "textidx"
     "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "ttf_checked"
-    "snappy_checked" "sqlite_checked" "stack_depth" "os_svc" "os_ui"))
+    "snappy_checked" "sqlite_checked" "stack_depth" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa"))
 
 ;; True iff every section argument in xs is a recognized section name (O(S + A)).
 (def all-valid-sections-p (xs) (!io !fs !exec !dyn)
@@ -6127,7 +6152,7 @@
     "tsdb" "search" "xlsx" "raster" "x509" "gif" "media" "automata" "raft" "cryptoproto"
     "ropecrdt" "tls13" "http2" "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked"
     "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog"
-    "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked" "os_svc" "os_ui"))
+    "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa"))
 
 ;; Expand umbrella aliases ("all", "dw") into individual section names, deduplicating in deterministic order.
 (def- expand-sections-loop ((xs (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
@@ -6366,7 +6391,7 @@
     (cond
       ((not (valid-sections-in-idx-p sections idx (fx= cid 0)))
        (progn
-         (print-err "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|cryptoproto|wasm|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|base64|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|stack_depth] ...")
+         (print-err "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|cryptoproto|wasm|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|base64|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|stack_depth|os_svc|os_ui|diag_json|proc_group|image_qa] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/tooling/pkg_test.aln"))))
        (progn

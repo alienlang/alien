@@ -502,7 +502,7 @@ build/alien-compiler-selftest: build/xa_compiler_selftest_all.aln $(compiler-pre
 endif
 
 # Build the native Alien tools (ordered LPT for optimal `make -j` scheduling).
-tools: build/alien-test build/alien build/alien-tv build/alien-lean build/alien-air-eval build/alien-verify build/alien-eval build/alien-render build/alien-link build/alien-opt build/alien-fmt build/alien-ir-verify build/alien-fuzz build/alien-run build/alien-runner build/alien-mvc build/alien-pkg
+tools: build/alien-test build/alien build/alien-tv build/alien-lean build/alien-air-eval build/alien-verify build/alien-eval build/alien-render build/alien-link build/alien-opt build/alien-fmt build/alien-ir-verify build/alien-fuzz build/alien-run build/alien-runner build/alien-mvc build/alien-pkg build/alien-surface
 
 build/xa_cli_all.aln: $(CLI_MODULES) Makefile | build
 	@set -eu; tmp=$$(mktemp build/.xa_cli_all.XXXXXX); \
@@ -2405,12 +2405,12 @@ $(ML_RT_BUILD)/libalien_ml_rt.so: $(ML_RT_DIR)/alien_ml_rt_lib.c $(ML_RT_DIR)/al
 PKG_TEST_JOBS ?= 16
 PKG_TEST_SECTIONS ?= all
 PKG_TEST_HAL ?= 1
-test-lib: build/alien-compiler build/alien build/alien-run build/alien-eval build/alien-air-eval
+test-lib: build/alien-compiler build/alien build/alien-run build/alien-eval build/alien-air-eval build/alien-surface
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_pkg_test.aln --jobs $(PKG_TEST_JOBS) $(PKG_TEST_ARGS) $(PKG_TEST_SECTIONS)
 	@if [ "$(PKG_TEST_HAL)" = "1" ]; then set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir tests/os tests/os/hal/run_alienhal_platform_test.aln; fi
 
 # Fast library tier (-O2 + -O2 GC64K across PKG_TEST_JOBS workers; omits -O1 duplicates & QEMU aarch64).
-test-lib-fast: build/alien-compiler build/alien build/alien-run build/alien-eval build/alien-air-eval
+test-lib-fast: build/alien-compiler build/alien build/alien-run build/alien-eval build/alien-air-eval build/alien-surface
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_pkg_test.aln --fast --jobs $(PKG_TEST_JOBS) $(PKG_TEST_ARGS) all
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir tests/os tests/os/hal/run_alienhal_platform_test.aln
 

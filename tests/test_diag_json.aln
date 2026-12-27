@@ -108,17 +108,21 @@
          (_8 (assert-diag-json "unit ignores temp span" j-tmp "real.aln" 3 6 "type_error" "Type error in target")))
     t))
 
-;; Test Layer-3 --mod-cache eligibility using a mode-0700 directory directly under /tmp (ignoring TMPDIR).
+;; Test Layer-3 --mod-cache eligibility using a mode-0700 directory directly under /tmp (ignoring TMPDIR
+;; and clearing global/script cache-bypass env vars so runs under NO_CACHE=1 / ALIEN_SCRIPT_NO_CACHE=1 pass).
 (def- test-mod-cache-under-tmp ((alien str) (f-ok str) (bin-out str)) -> bool (!io !fs !exec !try)
   (let* ((mc-dir (cat "/tmp/diag_json_mc_" (str (sys-time-ns)) "_" (sh/rand-hex 6)))
          (mk (sys-exec (list "/bin/mkdir" "-m" "0700" mc-dir) "")))
     (if (not (fx= (car mk) 0))
       (error (cat "test_diag_json: failed to create /tmp mod-cache dir: " mc-dir))
-      (let* ((tr (xa-try
+      (let* ((mc-argv (list "/usr/bin/env" "-u" "NO_CACHE" "-u" "ALIEN_NO_MOD_CACHE"
+                            "-u" "ALIEN_NO_DERIVED_CACHE" "-u" "ALIEN_SCRIPT_NO_CACHE"
+                            alien "--mod-cache" mc-dir "--error-format" "text" "--file" f-ok "--bin" bin-out))
+             (tr (xa-try
                    (lambda ()
-                     (let* ((r-mc1 (exec-cli (list alien "--mod-cache" mc-dir "--error-format" "text" "--file" f-ok "--bin" bin-out)))
+                     (let* ((r-mc1 (exec-cli mc-argv))
                             (_17 (assert-eq "mod-cache populate with --error-format text" 0 (clires-rc r-mc1)))
-                            (r-mc2 (exec-cli (list alien "--mod-cache" mc-dir "--error-format" "text" "--file" f-ok "--bin" bin-out)))
+                            (r-mc2 (exec-cli mc-argv))
                             (_18 (assert-eq "mod-cache hit with --error-format text" 0 (clires-rc r-mc2)))
                             (_19 (assert-true "mod-cache hit reported" (fx>= (string-find (clires-out r-mc2) "mod-cache" 0) 0))))
                        t))))
