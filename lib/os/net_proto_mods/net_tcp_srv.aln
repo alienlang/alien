@@ -620,30 +620,32 @@
           (sweep-accept-loop (cdr q) now-ms kept (fx+ evicted 1))
           (sweep-accept-loop (cdr q) now-ms (cons c kept) evicted)))))
 
-  ;; Private non-acyclic worker for os-net-tcp-srv-sweep-accept-queue (1 copy at -O2).
+  ;; Private non-acyclic worker for os-net-tcp-srv-sweep-accept-queue (1 copy at -O2; zero-alloc when 0 evicted).
   (def- sweep-accept-queue-impl ((tbl TcpSrvTable) (listen-id i64) (now-ms i64)) -> TcpSrvTable
-    (let ((lsn (get-or (tcpsrvtable-listeners tbl) listen-id nil)))
+    (let ((lsn (map-get-or (tcpsrvtable-listeners tbl) listen-id nil)))
       (cond
         ((fx< (len (tcpsrvtable-listeners tbl)) 0) (sweep-accept-queue-impl tbl listen-id now-ms))
-        ((null lsn) tbl)
+        ((or (null lsn) (null (tcplistener-accept-queue lsn))) tbl)
         (t
          (let* ((sw (sweep-accept-loop (tcplistener-accept-queue lsn) now-ms nil 0))
-                (evicted (cdr sw))
-                (lsn2 (lsn-with lsn (tcplistener-ifc-epoch lsn) (tcplistener-open lsn)
-                                (tcplistener-cur-cookie-epoch lsn) (tcplistener-prev-cookie-epoch lsn)
-                                (tcplistener-active-conns-count lsn)
-                                (sub-clamp0 (tcplistener-reserved-conns lsn) evicted)
-                                (tcplistener-syn-backlog lsn) (car sw) (tcplistener-consumed-cookies lsn)
-                                (tcplistener-syn-rate lsn) (tcplistener-cookie-ack-rate lsn)
-                                (tcplistener-ctrl-rate lsn) (tcplistener-next-child-id lsn)
-                                (tcplistener-last-cookie-rotate-ms lsn)))
-                (tw2 (tw-release-n (tcpsrvtable-tw-table tbl) evicted)))
-           (tbl-with tbl (put (tcpsrvtable-listeners tbl) listen-id lsn2)
-                     (tcpsrvtable-active-conns tbl) tw2
-                     (tcpsrvtable-next-tcp-id tbl) (tcpsrvtable-next-tcp-gen tbl)
-                     (tcpsrvtable-active-count tbl)
-                     (sub-clamp0 (tcpsrvtable-total-reserved-conns tbl) evicted)
-                     (tcpsrvtable-conn-listeners tbl)))))))
+                (evicted (cdr sw)))
+           (if (fx= evicted 0)
+             tbl
+             (let* ((lsn2 (lsn-with lsn (tcplistener-ifc-epoch lsn) (tcplistener-open lsn)
+                                    (tcplistener-cur-cookie-epoch lsn) (tcplistener-prev-cookie-epoch lsn)
+                                    (tcplistener-active-conns-count lsn)
+                                    (sub-clamp0 (tcplistener-reserved-conns lsn) evicted)
+                                    (tcplistener-syn-backlog lsn) (car sw) (tcplistener-consumed-cookies lsn)
+                                    (tcplistener-syn-rate lsn) (tcplistener-cookie-ack-rate lsn)
+                                    (tcplistener-ctrl-rate lsn) (tcplistener-next-child-id lsn)
+                                    (tcplistener-last-cookie-rotate-ms lsn)))
+                    (tw2 (tw-release-n (tcpsrvtable-tw-table tbl) evicted)))
+               (tbl-with tbl (map-put (tcpsrvtable-listeners tbl) listen-id lsn2)
+                         (tcpsrvtable-active-conns tbl) tw2
+                         (tcpsrvtable-next-tcp-id tbl) (tcpsrvtable-next-tcp-gen tbl)
+                         (tcpsrvtable-active-count tbl)
+                         (sub-clamp0 (tcpsrvtable-total-reserved-conns tbl) evicted)
+                         (tcpsrvtable-conn-listeners tbl)))))))))
 
   ;; Evict unaccepted children older than ACCEPT-QUEUE-TTL (30 s), releasing their pre-reserved TW & conn credits.
   (def os-net-tcp-srv-sweep-accept-queue ((tbl TcpSrvTable) (listen-id i64)
@@ -1034,11 +1036,11 @@
              (srvacceptauth-anc-alive auth) lease-ok ep-ok
              (srvacceptauth-quarantined auth)))))
 
-  ;; Private non-acyclic worker for os-net-tcp-srv-on-ack (1 uncloned copy at -O2).
+  ;; Private non-acyclic worker for os-net-tcp-srv-on-ack (1 uncloned copy at -O2; fast path for empty syn-backlog).
   (def- on-ack-impl ((tbl TcpSrvTable) (listen-id i64) (auth SrvAcceptAuth)
                      (peer-ip str) (peer-port i64) (seg-seq i64) (seg-ack i64)
                      (peer-zone i64) (peer-family-bit i64) (now-ms i64)) -> TcpSrvStepOut
-    (let ((lsn-pre (get-or (tcpsrvtable-listeners tbl) listen-id nil)))
+    (let ((lsn-pre (map-get-or (tcpsrvtable-listeners tbl) listen-id nil)))
       (cond
         ((fx< (len peer-ip) 0)
          (on-ack-impl tbl listen-id auth peer-ip peer-port seg-seq seg-ack peer-zone peer-family-bit now-ms))
@@ -1046,11 +1048,12 @@
         ((or (fx= (len peer-ip) 0) (fx< peer-port 1) (fx> peer-port 65535)) (step-err tbl "ERR_ARG"))
         (t
          (let* ((lsn0 (maybe-auto-rotate-cookie lsn-pre now-ms nil))
-                (bl-sw (sweep-syn-backlog (tcplistener-syn-backlog lsn0) now-ms nil))
-                (lsn (lsn-with-syn lsn0 bl-sw (tcplistener-syn-rate lsn0)))
-                (tbl-sw (table-put-listener tbl listen-id (tcplistener-open lsn-pre) lsn))
-                (tk (take-syn-entry bl-sw peer-ip peer-port nil))
-                (ent (car tk)))
+                (bl0 (tcplistener-syn-backlog lsn0))
+                (bl-sw (if (null bl0) nil (sweep-syn-backlog bl0 now-ms nil)))
+                (lsn (if (null bl0) lsn0 (lsn-with-syn lsn0 bl-sw (tcplistener-syn-rate lsn0))))
+                (tbl-sw (if (eq lsn lsn-pre) tbl (table-put-listener tbl listen-id (tcplistener-open lsn-pre) lsn)))
+                (tk (if (null bl-sw) nil (take-syn-entry bl-sw peer-ip peer-port nil)))
+                (ent (if (null tk) nil (car tk))))
            (if (null ent)
              (if (tcplistener-require-syn-cookie lsn)
                (promote-cookie-ack tbl-sw lsn auth peer-ip peer-port seg-seq seg-ack
@@ -1220,15 +1223,27 @@
         (tcp/tcpconn-caller-close-witness c) (tcp/tcpconn-hs-bytes-used c)
         (tcp/tcpconn-tw-reserved-held c))))
 
+  ;; Replace active-conns entry id with c2 via shared tbl-with (avoids pulling extra struct updater into -Os).
+  (def- tbl-put-conn ((tbl TcpSrvTable) (id i64) (c2 tcp/TcpConn)) -> TcpSrvTable
+    (tbl-with tbl (tcpsrvtable-listeners tbl) (map-put (tcpsrvtable-active-conns tbl) id c2)
+              (tcpsrvtable-tw-table tbl) (tcpsrvtable-next-tcp-id tbl) (tcpsrvtable-next-tcp-gen tbl)
+              (tcpsrvtable-active-count tbl) (tcpsrvtable-total-reserved-conns tbl)
+              (tcpsrvtable-conn-listeners tbl)))
+
+  ;; Shared compact SrvEmitSeg ACK builder (deduplicates 14-field ADT construction across challenge/on-seg/rx-consume).
+  (def- srv-emit-ack-c ((lid i64) (c tcp/TcpConn) (ack i64) (rwnd i64)) -> TcpSrvOutCmd
+    (SrvEmitSeg lid (tcp/tcpconn-ifc-id c) (tcp/tcpconn-ifc-epoch c)
+                (tcp/tcpconn-family c) (tcp/tcpconn-local-ip c)
+                (tcp/tcpconn-local-port c) (tcp/tcpconn-peer-ip c)
+                (tcp/tcpconn-peer-port c) (tcp/tcpconn-snd-nxt c)
+                ack (tcp/TCP-FLAG-ACK) rwnd 0 ""))
+
   ;; Consume per-conn challenge-win AND owning listener ctrl-rate (100/s) before emitting a challenge ACK.
   (def- try-emit-challenge ((tbl TcpSrvTable) (tcp-id i64) (c tcp/TcpConn) (sst i64)
                             (live SrvLiveAuth) (now-ms i64)) -> TcpSrvStepOut
     (cond
       ((fx< (len (tcpsrvtable-listeners tbl)) 0) (try-emit-challenge tbl tcp-id c sst live now-ms))
-      ((not (sa/os-net-tcp-srv-tx-ok
-              sst (srvliveauth-cap-live live) (srvliveauth-anc-alive live)
-              (srvliveauth-lease-ok live) (srvliveauth-ifc-ep-match live)
-              (srvliveauth-quarantined live)))
+      ((not (os-net-tcp-srv-tx-cut sst live))
        (step-err tbl "ERR_REVOKED"))
       (t
        (match (l2/l2l3-rate-window-try (tcp/tcpconn-challenge-win c) now-ms)
@@ -1259,19 +1274,12 @@
                                       (tcpsrvtable-tw-table tbl) (tcpsrvtable-next-tcp-id tbl)
                                       (tcpsrvtable-next-tcp-gen tbl) (tcpsrvtable-active-count tbl)
                                       (tcpsrvtable-total-reserved-conns tbl) (tcpsrvtable-conn-listeners tbl))))
-                 (step-out tbl2
-                           (list (SrvEmitSeg lid (tcp/tcpconn-ifc-id c) (tcp/tcpconn-ifc-epoch c)
-                                             (tcp/tcpconn-family c) (tcp/tcpconn-local-ip c)
-                                             (tcp/tcpconn-local-port c) (tcp/tcpconn-peer-ip c)
-                                             (tcp/tcpconn-peer-port c) (tcp/tcpconn-snd-nxt c)
-                                             (tcp/tcpconn-rcv-nxt c) (tcp/TCP-FLAG-ACK)
-                                             (tcp/tcpconn-rcv-wnd c) 0 ""))
-                           ""))))))))))
+                 (step-out tbl2 (list (srv-emit-ack-c lid c (tcp/tcpconn-rcv-nxt c) (tcp/tcpconn-rcv-wnd c))) ""))))))))))
 
   ;; Private non-acyclic worker for os-net-tcp-srv-on-seg (1 uncloned copy at -O2).
   (def- on-seg-impl ((tbl TcpSrvTable) (tcp-id i64) (live SrvLiveAuth)
                      (seg tcp/TcpSegment) (now-ms i64)) -> TcpSrvStepOut
-    (let ((c (get-or (tcpsrvtable-active-conns tbl) tcp-id nil)))
+    (let ((c (map-get-or (tcpsrvtable-active-conns tbl) tcp-id nil)))
       (cond
         ((fx< (len (tcpsrvtable-listeners tbl)) 0) (on-seg-impl tbl tcp-id live seg now-ms))
         ((null c) (step-err tbl "ERR_ENOENT"))
@@ -1331,32 +1339,29 @@
                      (new-rcv (ta/os-net-tcp-u32 (fx+ (tcp/tcpconn-rcv-nxt c) adv)))
                      (new-rx-used (fx+ (tcp/tcpconn-rx-credit-used c) plen))
                      (new-rwnd (sub-clamp0 (tcp/tcpconn-rcv-wnd c) plen))
-                     (c2 (conn-update-rx c (srv-to-conn-state nxt-s) new-una new-rcv
-                                         new-rx-used new-rwnd (tcp/tcpconn-challenge-win c)))
-                     (tbl2 (if (fx= nxt-s (sa/SRV-CLOSED))
-                             (conn-retire-impl tbl tcp-id)
-                             (tbl-with tbl (tcpsrvtable-listeners tbl)
-                                       (put (tcpsrvtable-active-conns tbl) tcp-id c2)
-                                       (tcpsrvtable-tw-table tbl) (tcpsrvtable-next-tcp-id tbl)
-                                       (tcpsrvtable-next-tcp-gen tbl) (tcpsrvtable-active-count tbl)
-                                       (tcpsrvtable-total-reserved-conns tbl)
-                                       (tcpsrvtable-conn-listeners tbl))))
-                     (tx-ok (sa/os-net-tcp-srv-tx-ok
-                              sst (srvliveauth-cap-live live) (srvliveauth-anc-alive live)
-                              (srvliveauth-lease-ok live) (srvliveauth-ifc-ep-match live)
-                              (srvliveauth-quarantined live)))
-                     (lid (get-or (tcpsrvtable-conn-listeners tbl) tcp-id 0))
-                     (ack-cmd (SrvEmitSeg lid (tcp/tcpconn-ifc-id c) (tcp/tcpconn-ifc-epoch c)
-                                          (tcp/tcpconn-family c) (tcp/tcpconn-local-ip c)
-                                          (tcp/tcpconn-local-port c) (tcp/tcpconn-peer-ip c)
-                                          (tcp/tcpconn-peer-port c) (tcp/tcpconn-snd-nxt c)
-                                          new-rcv (tcp/TCP-FLAG-ACK) new-rwnd 0 ""))
-                     (cmds (if (or (fx> plen 0) eff-fin)
-                             (let ((deliv (SrvDeliverRx tcp-id (tcp/tcpconn-tcp-gen c)
-                                                        (tcp/tcpsegment-payload seg) eff-fin)))
-                               (if tx-ok (list deliv ack-cmd) (list deliv)))
-                             nil)))
-                (step-out tbl2 cmds "")))))))))
+                     (new-cst (srv-to-conn-state nxt-s)))
+                (if (and (fx= plen 0) (not eff-fin)
+                         (not (fx= nxt-s (sa/SRV-CLOSED)))
+                         (fx= new-cst (tcp/tcpconn-state c))
+                         (fx= new-una (tcp/tcpconn-snd-una c))
+                         (fx= new-rcv (tcp/tcpconn-rcv-nxt c))
+                         (fx= new-rwnd (tcp/tcpconn-rcv-wnd c)))
+                  (step-out tbl nil "")
+                  (let* ((tbl2 (if (fx= nxt-s (sa/SRV-CLOSED))
+                                 (conn-retire-impl tbl tcp-id)
+                                 (tbl-put-conn tbl tcp-id
+                                   (conn-update-rx c new-cst new-una new-rcv new-rx-used new-rwnd
+                                                   (tcp/tcpconn-challenge-win c)))))
+                         (cmds (if (or (fx> plen 0) eff-fin)
+                                 (let* ((deliv (SrvDeliverRx tcp-id (tcp/tcpconn-tcp-gen c)
+                                                             (tcp/tcpsegment-payload seg) eff-fin))
+                                        (tx-ok (os-net-tcp-srv-tx-cut sst live)))
+                                   (if tx-ok
+                                     (let ((lid (map-get-or (tcpsrvtable-conn-listeners tbl) tcp-id 0)))
+                                       (list deliv (srv-emit-ack-c lid c new-rcv new-rwnd)))
+                                     (list deliv)))
+                                 nil)))
+                    (step-out tbl2 cmds "")))))))))))
 
   ;; Handle synchronized segment on an accepted server connection: enforces RFC 5961 RST/SYN/ACK
   ;; and exact seq/window validation via os-net-tcp-srv-seg-ok, routes ALL state transitions via
@@ -1369,17 +1374,14 @@
   ;; Private non-acyclic worker for os-net-tcp-srv-rx-consume (1 uncloned copy at -O2).
   (def- rx-consume-impl ((tbl TcpSrvTable) (conn-id i64) (nbytes i64)
                          (auth SrvLiveAuth) (now-ms i64)) -> TcpSrvStepOut
-    (let ((c (get-or (tcpsrvtable-active-conns tbl) conn-id nil)))
+    (let ((c (map-get-or (tcpsrvtable-active-conns tbl) conn-id nil)))
       (cond
         ((fx< (len (tcpsrvtable-listeners tbl)) 0) (rx-consume-impl tbl conn-id nbytes auth now-ms))
         ((null c) (step-err tbl "ERR_ENOENT"))
         ((fx< nbytes 0) (step-err tbl "ERR_ARG"))
         (t
          (let* ((sst (conn-to-srv-state (tcp/tcpconn-state c)))
-                (tx-ok (sa/os-net-tcp-srv-tx-ok
-                         sst (srvliveauth-cap-live auth) (srvliveauth-anc-alive auth)
-                         (srvliveauth-lease-ok auth) (srvliveauth-ifc-ep-match auth)
-                         (srvliveauth-quarantined auth))))
+                (tx-ok (os-net-tcp-srv-tx-cut sst auth)))
            (if (not tx-ok)
              (step-err tbl "ERR_REVOKED")
              (let* ((new-rx-used (sub-clamp0 (tcp/tcpconn-rx-credit-used c) nbytes))
@@ -1390,18 +1392,9 @@
                     (c2 (conn-update-rx c (tcp/tcpconn-state c) (tcp/tcpconn-snd-una c)
                                         (tcp/tcpconn-rcv-nxt c) new-rx-used new-rwnd
                                         (tcp/tcpconn-challenge-win c)))
-                    (tbl2 (tbl-with tbl (tcpsrvtable-listeners tbl)
-                                    (put (tcpsrvtable-active-conns tbl) conn-id c2)
-                                    (tcpsrvtable-tw-table tbl) (tcpsrvtable-next-tcp-id tbl)
-                                    (tcpsrvtable-next-tcp-gen tbl) (tcpsrvtable-active-count tbl)
-                                    (tcpsrvtable-total-reserved-conns tbl) (tcpsrvtable-conn-listeners tbl)))
-                    (lid (get-or (tcpsrvtable-conn-listeners tbl) conn-id 0))
-                    (ack-cmd (SrvEmitSeg lid (tcp/tcpconn-ifc-id c) (tcp/tcpconn-ifc-epoch c)
-                                         (tcp/tcpconn-family c) (tcp/tcpconn-local-ip c)
-                                         (tcp/tcpconn-local-port c) (tcp/tcpconn-peer-ip c)
-                                         (tcp/tcpconn-peer-port c) (tcp/tcpconn-snd-nxt c)
-                                         (tcp/tcpconn-rcv-nxt c) (tcp/TCP-FLAG-ACK)
-                                         new-rwnd 0 "")))
+                    (tbl2 (tbl-put-conn tbl conn-id c2))
+                    (lid (map-get-or (tcpsrvtable-conn-listeners tbl) conn-id 0))
+                    (ack-cmd (srv-emit-ack-c lid c (tcp/tcpconn-rcv-nxt c) new-rwnd)))
                (step-out tbl2 (list ack-cmd) ""))))))))
 
   ;; Release nbytes of consumed RX credit (clamped at 0), reopen rcv-wnd up to 65,535
