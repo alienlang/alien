@@ -19,7 +19,7 @@
 (import acr_net :as net)
 (import acr_http :as http)
 (import acr_supervisor :as sup)
-(import acr_test_helpers :only (env-get))
+(import acr_test_helpers :only (env-get windows-acr-p))
 (import acr_actor_helpers :only (sleep-ms))
 (import acr_pure_helpers :only (repeat-to))
 
@@ -35,9 +35,9 @@
 (def- __acr_rt_tcp_write ((fd i64) (spec (vec any)) (timeout-ms i64)) -> (? i64) !io
   (if (fx= (sys-time-ns) timeout-ms) (fx+ fd (len spec)) nil))
 
-;; Read a reactor counter through the test-only socket op (selectors 16..25 are Wave 8A's).
+;; Read a reactor counter through the test-only socket op (selectors 16..25 are Wave 8A's), always 0 on Windows.
 (def- uring-stat ((which i64)) -> i64 !io
-  (let ((r (__acr_rt_tcp_write 0 (vec 5 "" which 0 "") 0)))
+  (let ((r (if (windows-acr-p) nil (__acr_rt_tcp_write 0 (vec 5 "" which 0 "") 0))))
     (if (null r) 0 r)))
 
 ;; Number of rings that registered a provided buffer ring.
@@ -160,6 +160,11 @@
          (_c (assert-ok "pair connect" (not (null c))))
          (s (accept-one (car lp))))
     (cons c s)))
+
+;; Close both ends of a loopback pair.
+(def- close-pair ((pr (pair i64 i64))) -> bool !io
+  (net/acr-tcp-close (car pr))
+  (net/acr-tcp-close (cdr pr)))
 
 ;; Writer actor: writes payload in one tcp-write and reports the returned count.
 (def- big-writer ((fd i64) (payload str) (parent pid)) (!io !actors)
@@ -363,15 +368,29 @@
     want))
 
 ;; Phase c4: tcp-read header -> splice body (stash relayed and RECV disarmed first): body across the
-;; stash and later arrivals, a count inside the stash, and a relay to EOF.
+;; stash and later arrivals, a count inside the stash, and a relay to EOF. Windows has no splice(2).
 (def- run-splice () -> i64 (!io !actors)
   (let* ((lp (net/acr-tcp-listen 0))
          (_l (assert-ok "splice listen" (pairp lp)))
-         (a (splice-case lp 40000 100000 140000 11))
-         (b (splice-case lp 20000 0 1000 13))
-         (c (splice-case lp 9000 30000 -1 17)))
+         (n (if (windows-acr-p)
+              (splice-refused lp)
+              (let* ((a (splice-case lp 40000 100000 140000 11))
+                     (b (splice-case lp 20000 0 1000 13)))
+                (fx+ a (fx+ b (splice-case lp 9000 30000 -1 17)))))))
     (net/acr-tcp-close (car lp))
-    (fx+ a (fx+ b c))))
+    n))
+
+;; On Windows a relay between live sockets must return nil at once and leave the source bytes readable.
+(def- splice-refused ((lp (pair i64 i64))) -> i64 !io
+  (let* ((src (tcp-pair lp))
+         (dst (tcp-pair lp)))
+    (assert-ok "refused splice write" (equal (net/acr-tcp-write (car src) "kept" 5000) 4))
+    (assert-ok "refused splice" (null (net/acr-net-splice (cdr src) (cdr dst) 4 10000)))
+    (assert-ok "bytes after a refused splice" (equal (read-exact (cdr src) 4 4 5000 nil 0) "kept"))
+    (close-pair src)
+    (close-pair dst)
+    (print "[SKIP] t60 splice relay: Windows has no splice(2)")
+    0))
 
 ;; Wait up to tries x 5 ms until no ring keeps a provided buffer ring.
 (def- await-retired ((tries i64)) -> bool (!io !actors)
@@ -526,9 +545,10 @@
       (assert-ok "multishot RECV arms" (fx> (uring-stat 17) 0))
       (uring-stat 19))))
 
-;; Open descriptor count from /proc/self/fd, or -1 when /proc is unavailable.
-(def- fd-count () -> i64 !fs-ro
-  (let ((ents (sys-readdir "/proc/self/fd")))
+;; Open descriptor count from /proc/self/fd, or -1 when /proc is unavailable. Windows has none, but Wine shows the
+;; host's, which counts Wine's own descriptors.
+(def- fd-count () -> i64 (!io !fs-ro)
+  (let ((ents (if (windows-acr-p) nil (sys-readdir "/proc/self/fd"))))
     (if (null ents) -1 (len ents))))
 
 ;; Wait for the descriptor count to fall back to base (stopped servers close listeners lazily).

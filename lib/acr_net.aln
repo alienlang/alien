@@ -60,8 +60,8 @@
          (,guard ,success)
          (t ,failure))))
 
-  ;; Target-selected DNS discovery hook: returns t on Windows ACR (literals and localhost only, never
-  ;; /etc/hosts or /etc/resolv.conf) and nil elsewhere. Calls (sys-time-ns) to prevent stock leaf inlining.
+  ;; Target-selected hook: t on Windows ACR, where DNS discovery serves only literals and localhost (never /etc/hosts
+  ;; or /etc/resolv.conf) and net-xfer refuses every spec, else nil. (sys-time-ns) prevents stock leaf inlining.
   (def- __acr_rt_dns_local_only () -> bool !io
     (let ((_t (sys-time-ns)))
       (if (fx= _t 0) t nil)))
@@ -1150,8 +1150,13 @@
 
   ;; Zero-copy transfer spec #(op path a b head): __acr_rt_tcp_sendfile takes op 1 (write head, then
   ;; sendfile b bytes of path from offset a); __acr_rt_tcp_write accepts op 2 (splice b bytes from TCP
-  ;; handle a) and op 3 (probe io_uring) in place of bytes.
+  ;; handle a), op 3 (probe io_uring) and op 4 (count io_uring shards) in place of bytes.
   (type XferSpec (tuple i64 str i64 i64 str))
+
+  ;; Run a spec through the write hook. The Windows hook accepts only strings and raises on a spec, because Windows
+  ;; has neither splice(2) nor io_uring, so there this returns nil (not available) without calling it.
+  (def- net-xfer ((fd i64) (spec XferSpec) (timeout-ms i64)) -> (? i64) !io
+    (if (__acr_rt_dns_local_only) nil (__acr_rt_tcp_write fd spec timeout-ms)))
 
   ;; Zero-copy send of count bytes (count < 0 = to EOF) of regular file path from byte offset onto TCP
   ;; socket fd via sendfile(2), with one timeout-ms deadline for the whole transfer (< 0 infinite).
@@ -1183,22 +1188,22 @@
   ;; Zero-copy relay of up to count bytes (count < 0 = until EOF) from TCP socket src-fd onto TCP socket
   ;; dst-fd through a kernel pipe via splice(2), with one timeout-ms deadline for the whole relay (< 0
   ;; infinite). Closing either socket ends the relay. Returns bytes delivered (fewer when src-fd reached
-  ;; EOF first), or nil on error, timeout or a kill of the relaying actor.
+  ;; EOF first), or nil on error, timeout or a kill of the relaying actor, and always on Windows and Apple.
   (def acr-net-splice ((src-fd i64) (dst-fd i64) (count i64) (timeout-ms i64)) -> (? i64) !io
     (if (fx= src-fd dst-fd)
       nil
-      (__acr_rt_tcp_write dst-fd (vec 2 "" src-fd count "") timeout-ms)))
+      (net-xfer dst-fd (vec 2 "" src-fd count "") timeout-ms)))
 
   ;; Probe whether the kernel grants io_uring rings to this process: 1 when it does, else the negative
-  ;; errno io_uring_setup(2) returned (-38 ENOSYS, -1 EPERM under a sysctl/seccomp policy, ...).
+  ;; errno io_uring_setup(2) returned (-38 ENOSYS, -1 EPERM under a sysctl/seccomp policy, ...). Always -38 on Windows.
   ;; This does not select the backend; use acr-net-uring-shards to check what is running.
   (def acr-net-uring-probe () -> i64 !io
-    (let ((r (__acr_rt_tcp_write 0 (vec 3 "" 0 0 "") 0)))
+    (let ((r (net-xfer 0 (vec 3 "" 0 0 "") 0)))
       (if (null r) -38 r)))
 
   ;; Count active io_uring shards without initializing the reactor (0 = inactive or all epoll).
   (def acr-net-uring-shards () -> i64 !io
-    (let ((r (__acr_rt_tcp_write 0 (vec 4 "" 0 0 "") 0)))
+    (let ((r (net-xfer 0 (vec 4 "" 0 0 "") 0)))
       (if (null r) 0 r)))
 
   ;; Exported strict RFC 3986/4291 IPv6 literal check over slice s[start..end) (zero allocation).

@@ -36,7 +36,9 @@ before release. The mechanisms and tests below are proposals, not results.
   and close; UDP bind, send-to, receive-from and close; monotonic time.
   Include IPv4 and IPv6. Reject reuse-port, sendfile, splice, UDP batch
   send/receive, GRO and GSO. Reject transfer tuples at the write boundary
-  even when the value's shape is known only at runtime.
+  even when the value's shape is known only at runtime. The library sends none
+  there: `acr-net-uring-probe` returns -38, `acr-net-uring-shards` 0 and
+  `acr-net-splice` nil.
 - Accept numeric addresses and the API's local `localhost` shortcut (family
   loopback), not implicit hostname lookup. Keep explicit `acr-dns-query-server`
   over UDP. Split platform discovery out of `acr-dns-resolve` behind a

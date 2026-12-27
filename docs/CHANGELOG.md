@@ -125,6 +125,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   the pure `sh/win-abs-path`, which works on any host. `sh/cwd` itself is unchanged, and new tests pin what it does on Linux:
   `nil` once the path of the working directory no longer exists, which includes the `/proc` directory of an ended
   process, and an error when a parent directory cannot be searched.
+- **ACR on Windows:** `acr-net-uring-probe`, `acr-net-uring-shards` and `acr-net-splice` no longer raise `Expected string`.
+  Windows has neither `io_uring` nor `splice`. The first two now answer `-38` and `0`, like a Linux kernel without
+  `io_uring`, and `acr-net-splice` returns `nil`. Three socket suites written for the Linux reactor join the Windows
+  live suite. On Apple, which has no `splice` either, `acr-net-splice` of zero bytes now returns `nil` instead of `0`, and
+  no call opens a pipe first.
 - **Hopper `sm_90a` WGMMA grouped GEMM serpentine swizzle, TMA L2 hints, FA3 hoist, and FP8 autotune:**
   Added serpentine (zigzag) `GROUP_M=16` N-tile swizzle, TMA `.L2::cache_hint` (`evict_last` for A,
   `evict_normal` for B via `wgmma_isa/tma-l2`), fast shift/mask decoding for `gmr in {8, 16}`, and

@@ -1497,7 +1497,7 @@ and never unlocks `_WIN32` C deletion.
 
 New GitHub Actions workflow `.github/workflows/windows-als-coff.yml` (proposed, modeled on the two-stage Linux
 cross-build -> Windows native artifact handoff in
-[`.github/workflows/windows-acr.yml`](../../../.github/workflows/windows-acr.yml) (lines 28, 81-106):
+[`.github/workflows/windows-acr.yml`](../../../.github/workflows/windows-acr.yml), jobs `cross-build` (`ubuntu-24.04`, `upload-artifact`) and `native` (`download-artifact`, `path: obj`)):
 
 - **Stage 1 (`cross-build` on `ubuntu-24.04`):** bootstraps the tools, builds every `.als` fixture to `.obj`, `.mir`, and
   `.h`, verifies each object with that fixture's explicit policy flags (Section 9.1), and uploads the results.

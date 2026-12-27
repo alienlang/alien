@@ -2,7 +2,8 @@
 ;;; Exercises the same reactor surface on the epoll backend and, when the new
 ;;; backend is selected with ALIEN_ACR_IO_URING=1, on the io_uring backend:
 ;;;   a) TCP echo with 16 concurrent clients, several rounds each, one 20 KiB round
-;;;   b) SO_REUSEPORT accept fan-in: 4 listeners on one port, 32 clients, all served
+;;;   b) SO_REUSEPORT accept fan-in: 4 listeners on one port, 32 clients, all served. Windows gives a port to one
+;;;      listener, so there the other three must be refused and the first serves every client
 ;;;   c) HTTP/1.1 keep-alive: 48 spaced turns on one connection (with MORE/ADD
 ;;;      checks for inline rings), pipelining, EOF on close, and concurrent clients
 ;;;   d) UDP echo with 8 concurrent clients, prompt recv timeout, and peer identity
@@ -24,7 +25,7 @@
 (import acr_net :as net)
 (import acr_http :as http)
 (import acr_supervisor :as sup)
-(import acr_test_helpers :only (env-get))
+(import acr_test_helpers :only (env-get windows-acr-p))
 (import acr_actor_helpers :only (sleep-ms))
 
 ;; Assert that cond-ok is truthy, aborting with a clear diagnostic otherwise.
@@ -44,9 +45,9 @@
 (def- __acr_rt_tcp_write ((fd i64) (spec (vec any)) (timeout-ms i64)) -> (? i64) !io
   (if (fx= (sys-time-ns) timeout-ms) (fx+ fd (len spec)) nil))
 
-;; Read counters from the test-only socket op without adding public library API.
+;; Read counters from the test-only socket op without adding public library API. Windows has neither, so 0 there.
 (def- uring-stat ((which i64)) -> i64 !io
-  (let ((r (__acr_rt_tcp_write 0 (vec 5 "" which 0 "") 0)))
+  (let ((r (if (windows-acr-p) nil (__acr_rt_tcp_write 0 (vec 5 "" which 0 "") 0))))
     (if (null r) 0 r)))
 
 ;; Read exactly want bytes from fd, failing on timeout or EOF.
@@ -213,41 +214,48 @@
       (net/acr-tcp-close (car fds))
       (close-fds (cdr fds)))))
 
-;; Run the reuseport fan-in phase: 4 listeners, 32 clients, every client served.
+;; Open n more listeners on port and prepend their fds to acc. Windows must refuse every one of them.
+(def- rp-more ((port i64) (n i64) (acc (list i64))) -> (list i64) !io
+  (if (fx= n 0)
+    acc
+    (let ((lp (net/acr-tcp-listen-reuseport port)))
+      (cond
+        ((windows-acr-p) (assert-ok "rp-listen-refused" (null lp)) (rp-more port (fx- n 1) acc))
+        (t
+         (assert-ok "rp-listen-all" (and (pairp lp) (fx= (cdr lp) port)))
+         (assert-ok "rp-distinct-fds" (null (member (car lp) acc)))
+         (rp-more port (fx- n 1) (cons (car lp) acc)))))))
+
+;; Start one accept loop per listener.
+(def- spawn-rp-loops ((fds (list i64)) (parent pid) (acc (list pid))) -> (list pid) (!io !actors)
+  (if (null fds)
+    acc
+    (spawn-rp-loops (cdr fds) parent (cons (spawn rp-accept-loop (list (car fds) parent)) acc))))
+
+;; Tell every accept loop to stop.
+(def- stop-rp-loops ((loops (list pid))) -> bool !actors
+  (if (null loops)
+    t
+    (progn
+      (send (car loops) 'stop)
+      (stop-rp-loops (cdr loops)))))
+
+;; Run the reuseport fan-in phase: 4 listeners (1 on Windows), 32 clients, every client served.
 (def- run-reuseport () -> i64 (!io !actors)
   (let* ((me (self))
          (lp1 (net/acr-tcp-listen-reuseport 0))
          (_c1 (assert-ok "rp-listen-1" (pairp lp1)))
          (port (cdr lp1))
          (_cp (assert-ok "rp-port" (fx> port 0)))
-         (lp2 (net/acr-tcp-listen-reuseport port))
-         (lp3 (net/acr-tcp-listen-reuseport port))
-         (lp4 (net/acr-tcp-listen-reuseport port))
-         (_c2 (assert-ok "rp-listen-all"
-                (and (pairp lp2) (pairp lp3) (pairp lp4)
-                     (fx= (cdr lp2) port) (fx= (cdr lp3) port) (fx= (cdr lp4) port))))
-         (fds (list (car lp1) (car lp2) (car lp3) (car lp4)))
-         (_d (assert-ok "rp-distinct-fds"
-               (and (not (fx= (car lp1) (car lp2)))
-                    (not (fx= (car lp1) (car lp3)))
-                    (not (fx= (car lp1) (car lp4)))
-                    (not (fx= (car lp2) (car lp3)))
-                    (not (fx= (car lp2) (car lp4)))
-                    (not (fx= (car lp3) (car lp4))))))
-         (l1 (spawn rp-accept-loop (list (car lp1) me)))
-         (l2 (spawn rp-accept-loop (list (car lp2) me)))
-         (l3 (spawn rp-accept-loop (list (car lp3) me)))
-         (l4 (spawn rp-accept-loop (list (car lp4) me)))
+         (fds (rp-more port 3 (list (car lp1))))
+         (loops (spawn-rp-loops fds me nil))
          (_clis (spawn-tcp-clients port 0 32 me))
          ;; Clients report 'tcp-ok and handlers report 'rp-ok on the same
          ;; mailbox; await-rp-phase drains both and counts server bytes.
          (total (await-rp-phase 32 32 0))
-         (_s1 (send l1 'stop))
-         (_s2 (send l2 'stop))
-         (_s3 (send l3 'stop))
-         (_s4 (send l4 'stop))
+         (_st (stop-rp-loops loops))
          (_cc (close-fds fds))
-         (_aw (await-rp-loops 4)))
+         (_aw (await-rp-loops (len fds))))
     total))
 
 ;; Handler for GET /ping returning plain text "pong".
@@ -509,16 +517,18 @@
          (_ps (send psrv 'stop))
          (_pd (assert-ok "deadline-partial-done" (got-p 'partial-done)))
          (_p5 (net/acr-tcp-close pfd))
-         ;; Refused connect to a just-closed ephemeral port returns nil promptly.
+         ;; Refused connect to a just-closed ephemeral port returns nil promptly. Windows itself retries a refused
+         ;; loopback connect for a while first, so there it only has to beat a longer timeout.
+         (win (windows-acr-p))
          (lp2 (net/acr-tcp-listen 0))
          (_c3 (assert-ok "deadline-refused-listen" (pairp lp2)))
          (dead-port (cdr lp2))
          (_c4 (net/acr-tcp-close (car lp2)))
          (t3 (net/acr-monotonic-ns))
-         (refused (net/acr-tcp-connect "127.0.0.1" dead-port 3000))
+         (refused (net/acr-tcp-connect "127.0.0.1" dead-port (if win 15000 3000)))
          (ref-ms (elapsed-ms t3))
          (_r3 (assert-ok "deadline-connect-refused-nil" (null refused)))
-         (_r4 (assert-ok "deadline-connect-refused-prompt" (fx< ref-ms 2000)))
+         (_r4 (assert-ok "deadline-connect-refused-prompt" (fx< ref-ms (if win 12000 2000))))
          (_c5 (net/acr-tcp-close lfd))
          (slow (if (fx> rd-ms acc-ms) rd-ms acc-ms)))
     (if (fx> part-ms slow) part-ms slow)))
@@ -674,18 +684,24 @@
       ((fx<= tries 0) nil)
       (t (sleep-ms 10) (await-udp-rebind port (fx- tries 1))))))
 
+;; Open descriptors in /proc/self/fd, or 0 without /proc. Windows has none, but Wine shows the host's, which counts
+;; Wine's own descriptors.
+(def- fd-count () -> i64 (!io !fs-ro)
+  (if (windows-acr-p) 0 (len (sys-readdir "/proc/self/fd"))))
+
 ;; Verify shared-fd cancellation releases all waiters and the kernel's socket reference.
 (def- run-cancel-batch () -> i64 (!io !actors !fs-ro)
-  (let* ((baseline (len (sys-readdir "/proc/self/fd")))
+  (let* ((baseline (fd-count))
          (sock (net/acr-udp-bind "127.0.0.1" 0))
          (_bound (assert-ok "batch UDP bind" (pairp sock)))
          (fd (car sock)))
+    (if (windows-acr-p) (print "[SKIP] t56 descriptor leak check: /proc/self/fd unavailable") nil)
     (batch-spawn (self) fd 300)
     (batch-await 'batch-ready 300)
     (sleep-ms 30)
     (assert-ok "batch UDP close" (net/acr-udp-close fd))
     (batch-await 'batch-done 300)
-    (assert-ok "batch descriptor leak" (fx<= (len (sys-readdir "/proc/self/fd")) baseline))
+    (assert-ok "batch descriptor leak" (fx<= (fd-count) baseline))
     (assert-ok "batch poll retained the closed socket" (await-udp-rebind (cdr sock) 100))
     300))
 
@@ -891,7 +907,7 @@
 ;; Force a mid-flight retirement before sending any data. Migration must preserve
 ;; both the blocked read and the finite wait's deadline, not wake either with EIO.
 (def- run-migration () -> i64 (!io !actors !fs-ro)
-  (let* ((before (len (sys-readdir "/proc/self/fd")))
+  (let* ((before (fd-count))
          (a (net/acr-udp-bind "127.0.0.1" 0))
          (b (net/acr-udp-bind "127.0.0.1" 0))
          (tx (net/acr-udp-bind "127.0.0.1" 0)))
@@ -911,7 +927,7 @@
     (net/acr-udp-close (car b))
     (net/acr-udp-close (car tx))
     (assert-ok "migration released the ring and socket descriptors"
-      (fx< (len (sys-readdir "/proc/self/fd")) before))
+      (fx< (fd-count) before))
     (print "PASS t56_acr_io_uring_reactor: live migration to epoll")
     0))
 
@@ -928,6 +944,7 @@
          (disable-defer (equal (env-get "ALIEN_ACR_IO_URING_DEFER") "0"))
          (backend
            (cond
+             ((windows-acr-p) "winsock")
              ((fx> shards 0) "uring")
              (requested "epoll-fallback")
              (t "epoll"))))

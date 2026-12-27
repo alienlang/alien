@@ -3,7 +3,8 @@
 ;;;   a) Burst accept: 64 concurrent clients (32 IPv4 + 32 IPv6, 3 rounds each) plus
 ;;;      8 clients connected before the accept loop starts (ready-queue hits)
 ;;;   b) SO_REUSEPORT fan-in: 4 IPv4 listeners on one port serving 32 clients, and
-;;;      2 IPv6 reuseport listeners serving 16 clients when IPv6 is available
+;;;      2 IPv6 reuseport listeners serving 16 clients when IPv6 is available. Windows gives a
+;;;      port to one listener, so there every further one must be refused
 ;;;   c) Rapid listener open/connect/close and listen-only churn with /proc/self/fd checks
 ;;;   d) Accept timeout returning nil, a killed actor parked in accept, a killed actor
 ;;;      parked in read, and a subsequent accept that still works with no leaked fds
@@ -34,7 +35,7 @@
 (import acr_net :as net)
 (import acr_http :as http)
 (import acr_supervisor :as sup)
-(import acr_test_helpers :only (env-get))
+(import acr_test_helpers :only (env-get windows-acr-p))
 (import acr_actor_helpers :only (sleep-ms))
 (import acr_pure_helpers :only (repeat-to))
 
@@ -50,9 +51,9 @@
 (def- __acr_rt_tcp_write ((fd i64) (spec (vec any)) (timeout-ms i64)) -> (? i64) !io
   (if (fx= (sys-time-ns) timeout-ms) (fx+ fd (len spec)) nil))
 
-;; Read a reactor counter through the test-only socket op.
+;; Read a reactor counter through the test-only socket op, always 0 on Windows.
 (def- uring-stat ((which i64)) -> i64 !io
-  (let ((r (__acr_rt_tcp_write 0 (vec 5 "" which 0 "") 0)))
+  (let ((r (if (windows-acr-p) nil (__acr_rt_tcp_write 0 (vec 5 "" which 0 "") 0))))
     (if (null r) 0 r)))
 
 ;; One-line summary of the Phase 2 counters, for the PASS line and diagnostics.
@@ -64,9 +65,10 @@
        " alloc_fail33=" (str (uring-stat 33)) " combined34=" (str (uring-stat 34))
        " sqes35=" (str (uring-stat 35)) " term38=" (str (uring-stat 38))))
 
-;; Open descriptor count from /proc/self/fd, or -1 when /proc is unavailable.
-(def- fd-count () -> i64 !fs-ro
-  (let ((ents (sys-readdir "/proc/self/fd")))
+;; Open descriptor count from /proc/self/fd, or -1 when /proc is unavailable. Windows has none, but Wine shows the
+;; host's, which counts Wine's own descriptors.
+(def- fd-count () -> i64 (!io !fs-ro)
+  (let ((ents (if (windows-acr-p) nil (sys-readdir "/proc/self/fd"))))
     (if (null ents) -1 (len ents))))
 
 ;; Wait for the descriptor count to fall back to base (servers close lazily).
@@ -295,28 +297,29 @@
       (await-rp-loops (len fds))
       total)))
 
-;; Reuseport phase: 4 IPv4 listeners on one port, 32 clients, every client served.
+;; Open n more listeners on port (IPv6 when v6) after those in acc. Windows must refuse every one of them.
+(def- rp-more ((label str) (port i64) (n i64) (v6 bool) (acc (list i64))) -> (list i64) !io
+  (if (fx= n 0)
+    acc
+    (let ((lp (if v6 (net/acr-tcp6-listen-reuseport port) (net/acr-tcp-listen-reuseport port)))
+          (win (windows-acr-p)))
+      (assert-ok label (if win (null lp) (and (pairp lp) (fx= (cdr lp) port))))
+      (rp-more label port (fx- n 1) v6 (if win acc (cons (car lp) acc))))))
+
+;; Reuseport phase: 4 IPv4 listeners on one port (1 on Windows), 32 clients, every client served.
 (def- run-reuseport () -> i64 (!io !actors)
   (let* ((lp1 (net/acr-tcp-listen-reuseport 0))
          (_c1 (assert-ok "rp-listen-1" (pairp lp1)))
-         (port (cdr lp1))
-         (lp2 (net/acr-tcp-listen-reuseport port))
-         (lp3 (net/acr-tcp-listen-reuseport port))
-         (lp4 (net/acr-tcp-listen-reuseport port))
-         (_c2 (assert-ok "rp-listen-all"
-                (and (pairp lp2) (pairp lp3) (pairp lp4)
-                     (fx= (cdr lp2) port) (fx= (cdr lp3) port) (fx= (cdr lp4) port)))))
-    (serve-reuseport (list (car lp1) (car lp2) (car lp3) (car lp4)) port 32 3 nil)))
+         (port (cdr lp1)))
+    (serve-reuseport (rp-more "rp-listen-all" port 3 nil (list (car lp1))) port 32 3 nil)))
 
 ;; IPv6 reuseport phase, or a skip when IPv6 loopback is unavailable.
 (def- run-reuseport6 () -> i64 (!io !actors !fs-ro)
   (let ((lp1 (net/acr-tcp6-listen-reuseport 0)))
     (if (null lp1)
       (progn (print "[SKIP] t66 IPv6 reuseport: ::1 listen unavailable") 0)
-      (let* ((port (cdr lp1))
-             (lp2 (net/acr-tcp6-listen-reuseport port)))
-        (assert-ok "rp6-listen-all" (and (pairp lp2) (fx= (cdr lp2) port)))
-        (serve-reuseport (list (car lp1) (car lp2)) port 16 2 t)))))
+      (let ((port (cdr lp1)))
+        (serve-reuseport (rp-more "rp6-listen-all" port 1 t (list (car lp1))) port 16 2 t)))))
 
 ;; One churn round: listen, connect, accept, echo one payload, close everything.
 (def- churn-round ((i i64)) -> bool (!io !actors)

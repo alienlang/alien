@@ -251,7 +251,7 @@
     ok))
 
 ;; Worker count from ALIEN_ACR_WORKERS, or 0 when unset or malformed.
-(def- env-workers () -> i64 !fs-ro
+(def- env-workers () -> i64 (!io !fs-ro)
   (let ((v (env-get "ALIEN_ACR_WORKERS")))
     (if (or (null v) (fx= (len v) 0)) 0 (parse-dec v 0 0))))
 
