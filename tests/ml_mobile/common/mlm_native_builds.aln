@@ -1,0 +1,256 @@
+;;; ML mobile Typed Alien-S test objects and freestanding build and link helpers.
+
+(module common.mlm_native_builds
+  (import devtools.mod_path :as mp)
+  (import sh :as sh)
+  (import str :as s)
+  (import common.mlm_toolchain :as tc)
+  (export build-open-leaf-one view-obj plan-obj nolibc-objs leaf-obj counters-obj counters-path
+          wasm-mem-obj layout-obj fs-member-names e10-member-names build-e10-leaves-pfx build-e10-leaves
+          e10-shipping-objs e10-prof-objs fp-link-a64 fp-link-wasm wt-obj runtime-leaves fs-core-objs
+          text-native-objs open-native-objs build-metal-native-obj build-metal-e3-obj
+          build-metal-apple-e3-obj build-fs-core-pair build-open-native-pair)
+
+  ;; Map an Alien target triple to (fs-target fmt plat minos) for build_fs_leaf_obj.aln, or nil if unsupported.
+  (def- open-leaf-spec ((tgt str)) -> (list str)
+    (cond
+      ((or (equal tgt "x86-64-linux") (equal tgt "x86-64-linux-android") (equal tgt "x86-64-none"))
+       (list "x86-64-none" "elf64" "macos" "14.0"))
+      ((or (equal tgt "aarch64-linux") (equal tgt "aarch64-linux-android") (equal tgt "aarch64-none"))
+       (list "aarch64-none" "elf64" "macos" "14.0"))
+      ((equal tgt "x86-64-apple-darwin") (list "x86-64-none" "macho64" "macos" "14.0"))
+      ((or (equal tgt "aarch64-apple-darwin") (equal tgt "aarch64-apple-none"))
+       (list "aarch64-none" "macho64" "macos" "14.0"))
+      ((equal tgt "aarch64-apple-ios")
+       (list "aarch64-none" "macho64" "ios" "15.0"))
+      ((equal tgt "aarch64-apple-ios-sim")
+       (list "aarch64-none" "macho64" "iossim" "15.0"))
+      (t nil)))
+
+  ;; Build one freestanding Typed Alien-S open_native leaf object via build_fs_leaf_obj.aln.
+  (def build-open-leaf-one ((src str) (qdef str) (tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
+    (let ((sp (open-leaf-spec tgt)))
+      (if (null sp)
+        (vec 1 "" (cat "unsupported freestanding target: " tgt))
+        (let ((args (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                          "--src" src "--quoted-def" qdef "--target" (nth 0 sp) "--format" (nth 1 sp)
+                          "--visibility" "hidden" "--platform" (nth 2 sp) "--minos" (nth 3 sp) "--out" out)))
+          (sh/exec-cmd (cond
+                         ((equal qdef "xa-mlm-scalar-src") (append args (list "--optimize-size" "--allow-fp-simd")))
+                         ((or (equal qdef "xa-mlm-view-src") (equal qdef "xa-mlm-ops-src")
+                              (equal qdef "xa-mlm-xxh64-e11-src")) (append args (list "--optimize-size")))
+                         (t args)) "")))))
+
+  ;; Exercise the same size-optimized, IR-verified validator objects as the shipping Wasm open.
+  (def- validator-obj ((tgt str) (dir str) (unit str) (root str)) -> str !exec
+    (let* ((obj (cat dir "/" unit "-" tgt ".o"))
+           (r (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "-Os" "--verify-ir" "--target" tgt
+                                 "--file" (cat "ext/ml_mobile/" unit ".aln") "--quoted-def" root "--out-obj" obj) "")))
+      (if (fx= (at r 0) 0) obj (error (cat unit " " tgt ": " (at r 1) (at r 2))))))
+
+  ;; Structural and tokenizer entry points are also used without a full PLAN validator.
+  (def view-obj ((tgt str) (dir str)) -> str !exec
+    (validator-obj tgt dir "ampk_view_s" "xa-mlm-view-src"))
+
+  ;; Full PLAN operation and workspace checks.
+  (def plan-obj ((tgt str) (dir str)) -> str !exec
+    (validator-obj tgt dir "ampk_plan_s" "xa-mlm-ops-src"))
+
+  ;; Compile only for a harness link, never the production archive or footprint probes.
+  (def- harness-obj ((src str) (target str) (dir str) (flags (list str))) -> str !exec
+    (let* ((out (cat dir "/" (sh/basename src) "-" target ".o"))
+           (r (sh/exec-cmd (append (list "build/alien" "--alien-s" "--hidden" "-O2" "--verify-ir"
+                                         "--target" target "--file" src "--out-obj" out) flags) "")))
+      (if (fx= (at r 0) 0) out (error (cat src " " target ": " (at r 1) (at r 2))))))
+
+  ;; The AArch64 startup shim needs byte operations and Linux I/O, in that order.
+  (def nolibc-objs ((mem str) (io str) (dir str)) -> (list str) !exec
+    (list (harness-obj mem "aarch64-linux" dir nil)
+          (harness-obj io "aarch64-linux" dir (list "--allow-syscall" "--allow-static-mut"))))
+
+  ;; One Typed Alien-S test leaf file with the authority flags it needs.
+  (def leaf-obj ((src str) (tgt str) (dir str) (flags (list str))) -> str !exec (harness-obj src tgt dir flags))
+
+  ;; The allocation-event counters keep module-level state. counters-path names a host build of them made earlier in dir.
+  (def counters-obj ((src str) (tgt str) (dir str)) -> str !exec (leaf-obj src tgt dir (list "--allow-static-mut")))
+
+  (def counters-path ((dir str)) -> str (!io !exec) (cat dir "/rt_interpose.aln-" (tc/host-alien-target) ".o"))
+
+  ;; Wasm32 shares the byte operations but needs neither syscall nor static authority.
+  (def wasm-mem-obj ((src str) (dir str)) -> str !exec (harness-obj src "wasm32-none" dir nil))
+
+  ;; Standalone runtime links without open_native_fits.o need its portable layout leaf.
+  (def layout-obj ((src str) (tgt str) (dir str)) -> str !exec
+    (let* ((obj (cat dir "/layout-" tgt ".o"))
+           (r (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--verify-ir" "-Os" "--target" tgt
+                                 "--file" src "--quoted-def"
+                                 (if (equal tgt "wasm32-none") "xa-mlm-wasm-src" "xa-mlm-layout-src")
+                                 "--out-obj" obj) "")))
+      (if (fx= (at r 0) 0) obj (error (cat "slab layout " tgt ": " (at r 1) (at r 2))))))
+
+  ;; Map mlm target string to Wave E10 Alien-S --target string.
+  (def- e10-target ((tgt str)) -> str
+    (cond
+      ((or (equal tgt "x86_64-linux") (equal tgt "x86-64-linux") (equal tgt "x86-64-none")) "x86-64-none")
+      ((or (equal tgt "aarch64-linux") (equal tgt "aarch64-none")) "aarch64-none")
+      ((or (equal tgt "aarch64-apple-darwin") (equal tgt "aarch64-apple-ios")
+           (equal tgt "aarch64-apple-ios-sim") (equal tgt "aarch64-apple-none")) tgt)
+      ((or (equal tgt "wasm32") (equal tgt "wasm32-none")) "wasm32-none")
+      (t "")))
+
+  ;; Return all sixteen freestanding Alien-S archive member names in build/ml_mobile/libampk.a.
+  (def fs-member-names () -> (list str)
+    (append (list "open_native_fits.o" "open_native_proc.o" "metal_meta_native.o"
+                  "metal_e3_native.o" "host_e3_native.o" "ampk_view_s.o" "ampk_plan_s.o"
+                  "tok_native.o" "whisper_native.o" "xxh64_native.o")
+            (e10-member-names)))
+
+  ;; Use the link list itself for both the member and binding audits.
+  (def e10-member-names () -> (list str)
+    (e10-paths "" (e10-specs-for "all")))
+
+  ;; Return Wave E10 (src qdef basename) specs for profile ("all", "shipping", "text", "scalar", "vision", "speech").
+  (def- e10-specs-for ((prof str)) -> (list (list str))
+    (let ((sc (list "lib/ml_mobile_mods/ml_mobile_scalar_native.aln" "xa-mlm-scalar-e10-src" "scalar_e10_native.o"))
+          (packed (list "ext/ml_mobile/ampk_scalar_s.aln" "xa-mlm-scalar-src" "ampk_scalar_s.o"))
+          (sm (list "lib/ml_mobile_mods/ml_mobile_sample_native.aln" "xa-mlm-sample-e10-src" "sample_e10_native.o"))
+          (ma (list "lib/ml_mobile_mods/ml_mobile_math_native.aln" "xa-mlm-math-e10-src" "math_e10_native.o"))
+          (vi (list "lib/ml_mobile_mods/ml_mobile_vision_native.aln" "xa-mlm-vision-e10-src" "vision_e10_native.o"))
+          (sp (list "lib/ml_mobile_mods/ml_mobile_speech_native.aln" "xa-mlm-speech-e10-src" "speech_e10_native.o")))
+      (cond
+        ((equal prof "scalar") (list sc ma packed))
+        ((equal prof "text") (list sc ma sm packed))
+        ((equal prof "vision") (list sc ma sm vi packed))
+        ((equal prof "speech") (list sc ma sm sp packed))
+        (t (list sc ma sm vi sp packed)))))
+
+  ;; Compile one list of Wave E10 leaves into dir with filename prefix pfx; returns (rc-vec . objs).
+  (def- build-e10-loop ((specs (list (list str))) (etgt str) (dir str) (pfx str) (acc (list str)))
+    -> (pair (vec any) (list str)) (!io !fs-ro !exec)
+    (if (null specs)
+      (cons (vec 0 "" "") (reverse acc))
+      (let* ((sp (car specs))
+             (out (cat dir (cat "/" (cat pfx (nth 2 sp)))))
+             (minos (cond ((s/starts-with etgt "aarch64-apple-ios") (list "--minos" "15.0"))
+                          ((equal etgt "aarch64-apple-darwin") (list "--minos" "14.0")) (t nil)))
+             (args (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" etgt "--hidden" "-Os"
+                         "--file" (nth 0 sp) "--quoted-def" (nth 1 sp) "--out-obj" out))
+             (r (if (and (equal (nth 1 sp) "xa-mlm-scalar-src") (not (equal etgt "wasm32-none")))
+                  (build-open-leaf-one (car sp) (cadr sp) etgt out)
+                  (sh/exec-cmd (append args minos (list "--verify-ir")) ""))))
+        (if (fx= (at r 0) 0)
+          (build-e10-loop (cdr specs) etgt dir pfx (cons out acc))
+          (cons r nil)))))
+
+  ;; Build Wave E10 FP/SIMD leaves with prefix pfx for target tgt and profile prof into dir; returns (rc-vec . objs).
+  (def build-e10-leaves-pfx ((tgt str) (prof str) (dir str) (pfx str)) -> (pair (vec any) (list str)) (!io !fs-ro !exec)
+    (let ((etgt (e10-target tgt)))
+      (if (fx= (len etgt) 0)
+        (cons (vec 1 "" (cat "unsupported E10 target: " tgt)) nil)
+        (build-e10-loop (e10-specs-for prof) etgt dir pfx nil))))
+
+  ;; Build Wave E10 FP/SIMD leaf objects for target tgt and profile prof into dir; returns (rc-vec . objs).
+  (def build-e10-leaves ((tgt str) (prof str) (dir str)) -> (pair (vec any) (list str)) (!io !fs-ro !exec)
+    (build-e10-leaves-pfx tgt prof dir ""))
+
+  ;; Derive link paths from the same specs that produced them.
+  (def- e10-paths ((dir str) (specs (list (list str)))) -> (list str)
+    (if (null specs) nil (cons (sh/path-join dir (nth 2 (car specs))) (e10-paths dir (cdr specs)))))
+
+  ;; Reuse the full build across footprint links.
+  (def e10-shipping-objs ((dir str)) -> (list str)
+    (e10-paths dir (e10-specs-for "shipping")))
+
+  ;; Shipping order: scalar f32, math, sample, vision, speech, packed scalar.
+  (def e10-prof-objs ((e10 (list str)) (prof str)) -> (list str)
+    (cond
+      ((equal prof "kernels") (list (car e10) (nth 1 e10) (nth 5 e10)))
+      ((equal prof "text") (list (car e10) (nth 1 e10) (nth 2 e10) (nth 5 e10)))
+      ((equal prof "vision") (list (car e10) (nth 1 e10) (nth 2 e10) (nth 3 e10) (nth 5 e10)))
+      ((equal prof "speech") (list (car e10) (nth 1 e10) (nth 2 e10) (nth 4 e10) (nth 5 e10)))
+      (t e10)))
+
+  ;; Match the AArch64 GNU/Linux Clang driver and size_report: one GNU symbol hash, not LLD's two tables.
+  (def fp-link-a64 ((lld str) (out str) (fsc (list str)) (e10 (list str)) (prof str) (objs (list str)))
+    -> (vec any) (!io !fs-ro !exec)
+    (let ((all (append fsc (append (e10-prof-objs e10 prof) objs))))
+      (sh/exec-cmd (cons lld (append (list "-shared" "--strip-all" "--hash-style=gnu" "-o" out) all)) "")))
+
+  ;; Link one stripped Wasm32 footprint .wasm with exports, C objs, and Wave E10 profile objs.
+  (def fp-link-wasm ((wbase (list str)) (exps (list str)) (out str) (objs (list str))
+                     (e10 (list str)) (prof str)) -> (vec any) (!io !fs-ro !exec)
+    (let ((all (append objs (e10-prof-objs e10 prof))))
+      (sh/exec-cmd (append (append wbase exps) (cons "-o" (cons out all))) "")))
+
+  ;; Match the archive flags, including the ELF wrapper for Intel macOS.
+  (def- build-wt ((name str) (tgt str) (obj str)) -> (vec any) (!io !fs-ro !exec)
+    (let* ((src (mp/locate "." (cat "lib/ml_mobile_" name "_native.aln"))) (q (cat "xa-mlm-" name (if (equal name "xxh64") "-e11-src" "-e9-src")))
+           (spec (open-leaf-spec tgt))
+           (target (cond ((null spec) tgt) ((equal (cadr spec) "elf64") (car spec)) (t tgt)))
+           (flags (if (and (pairp spec) (equal (cadr spec) "macho64")) (list "--minos" (nth 3 spec)) nil)))
+      (if (equal tgt "x86-64-apple-darwin")
+        (build-open-leaf-one src q tgt obj)
+        (sh/exec-cmd (append (list "build/alien" "--alien-s" "--hidden" "-Os" "--verify-ir" "--target" target
+                                   "--file" src "--quoted-def" q "--out-obj" obj) flags) ""))))
+
+  ;; Standalone links must not silently fall back to an earlier object's bytes on compiler failure.
+  (def wt-obj ((name str) (tgt str) (dir str)) -> str (!io !fs-ro !exec)
+    (let* ((obj (cat dir "/" name "-" tgt ".o")) (r (build-wt name tgt obj)))
+      (if (fx= (at r 0) 0) obj (error (cat name " " tgt ": " (at r 1) (at r 2))))))
+
+  ;; Keep the speech-only leaf out of standalone text and vision profiles.
+  (def runtime-leaves ((src str) (tgt str) (dir str) (speech bool)) -> (list str) (!io !fs-ro !exec)
+    (let ((base (list (view-obj tgt dir) (plan-obj tgt dir) (layout-obj src tgt dir)
+                      (wt-obj "tok" tgt dir) (wt-obj "xxh64" tgt dir))))
+      (if speech (cons (wt-obj "whisper" tgt dir) base) base)))
+
+  ;; Return the ten core portable integer freestanding native object paths in dir (with Whisper last).
+  (def fs-core-objs ((dir str)) -> (list str)
+    (append (text-native-objs dir) (list (cat dir "/whisper_native.o"))))
+
+  ;; Text and vision omit the Whisper object even on linkers without dead stripping.
+  (def text-native-objs ((dir str)) -> (list str)
+    (list (cat dir "/open_native_fits.o") (cat dir "/open_native_proc.o") (cat dir "/metal_meta_native.o")
+          (cat dir "/metal_e3_native.o") (cat dir "/host_e3_native.o") (cat dir "/ampk_view_s.o")
+          (cat dir "/ampk_plan_s.o") (cat dir "/tok_native.o") (cat dir "/xxh64_native.o")))
+
+  ;; Hosted integration tests link all the same native objects as the archive.
+  (def open-native-objs ((dir str)) -> (list str)
+    (append (fs-core-objs dir) (e10-paths dir (e10-specs-for "all"))))
+
+  ;; Compile freestanding Typed Alien-S metal_meta_native.o from src for target tgt into out.
+  (def build-metal-native-obj ((src str) (tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
+    (build-open-leaf-one src "xa-mlm-metal-meta-src" tgt out))
+
+  ;; Compile freestanding Typed Alien-S metal_e3_native.o (portable) or metal_apple_e3_native.o (Apple probes/ops).
+  (def build-metal-e3-obj ((tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
+    (build-open-leaf-one "lib/ml_mobile_mods/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-meta-src" tgt out))
+
+  ;; Build the Apple-only Metal probes separately from the portable metadata leaf.
+  (def build-metal-apple-e3-obj ((tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
+    (build-open-leaf-one "lib/ml_mobile_mods/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-apple-src" tgt out))
+
+  ;; Compile only the ten core portable freestanding Typed Alien-S native objects into dir for target tgt.
+  (def build-fs-core-pair ((src str) (msrc str) (tgt str) (dir str)) -> (vec any) (!io !fs-ro !exec)
+    (let* ((r1 (build-open-leaf-one src "xa-mlm-open-fits-src" tgt (cat dir "/open_native_fits.o")))
+           (r2 (if (fx= (at r1 0) 0)
+                 (build-open-leaf-one src "xa-mlm-open-proc-src" tgt (cat dir "/open_native_proc.o")) r1))
+           (r3 (if (fx= (at r2 0) 0) (build-metal-native-obj msrc tgt (cat dir "/metal_meta_native.o")) r2))
+           (r4 (if (fx= (at r3 0) 0) (build-metal-e3-obj tgt (cat dir "/metal_e3_native.o")) r3))
+           (r5 (if (fx= (at r4 0) 0)
+                 (build-open-leaf-one "lib/ml_mobile_mods/ml_mobile_host_native.aln" "xa-mlm-host-e3-src"
+                   tgt (cat dir "/host_e3_native.o")) r4))
+           (r6 (if (fx= (at r5 0) 0)
+                 (build-open-leaf-one "ext/ml_mobile/ampk_view_s.aln" "xa-mlm-view-src" tgt (cat dir "/ampk_view_s.o"))
+                 r5))
+           (ops (if (fx= (at r6 0) 0)
+                  (build-open-leaf-one "ext/ml_mobile/ampk_plan_s.aln" "xa-mlm-ops-src" tgt (cat dir "/ampk_plan_s.o"))
+                  r6))
+           (r7 (if (fx= (at ops 0) 0) (build-wt "tok" tgt (cat dir "/tok_native.o")) ops))
+           (r8 (if (fx= (at r7 0) 0) (build-wt "xxh64" tgt (cat dir "/xxh64_native.o")) r7)))
+      (if (fx= (at r8 0) 0) (build-wt "whisper" tgt (cat dir "/whisper_native.o")) r8)))
+
+  ;; Compile sixteen freestanding objects (10 core + 6 FP/SIMD) into dir for target tgt.
+  (def build-open-native-pair ((src str) (msrc str) (tgt str) (dir str)) -> (vec any) (!io !fs-ro !exec)
+    (let ((r (build-fs-core-pair src msrc tgt dir)))
+      (if (fx= (at r 0) 0) (car (build-e10-leaves tgt "all" dir)) r))))
