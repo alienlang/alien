@@ -325,12 +325,31 @@
                (t (error "str/split-char: expected 1-byte string or byte int")))))
       (split-char-loop s 0 (len s) b nil)))
 
-  ;; Scans forward to find the end of a non-whitespace token starting at i.
-  (def- scan-non-ws ((s str) (i i64) (n i64)) -> i64
+  ;; Scans forward to find the end of a non-whitespace token starting at i, 8 bytes per step via u64 SWAR.
+  ;; The hasless mask flags bytes <= 32; its lowest set lane is exact (no borrow reaches it), and a
+  ;; flagged control byte that is not whitespace just resumes the scan one byte later.
+  (def- scan-non-ws-wide ((s str) (i i64) (n i64)) -> i64
     (cond
+      ((fx<= (fx+ i 8) n)
+       (let* ((w (bytes-u64-at s i))
+              (m (u64-and (u64-and (u64- w 2387225703656530209) (u64-not w)) 9259542123273814144)))
+         (if (u64= m 0)
+           (scan-non-ws-wide s (fx+ i 8) n)
+           (let ((j (fx+ i (fxshr (i64-ctz m) 3))))
+             (if (ws-byte-p (byte s j)) j (scan-non-ws-wide s (fx+ j 1) n))))))
       ((fx>= i n) n)
       ((ws-byte-p (byte s i)) i)
-      (t (scan-non-ws s (fx+ i 1) n))))
+      (t (scan-non-ws-wide s (fx+ i 1) n))))
+
+  ;; Finds the end of the token starting at i (the caller guarantees i < n and s[i] is not whitespace),
+  ;; answering short tokens scalar before the wide scan.
+  (def- scan-non-ws ((s str) (i i64) (n i64)) -> i64
+    (if (fx< (fx+ i 2) n)
+      (cond
+        ((ws-byte-p (byte s (fx+ i 1))) (fx+ i 1))
+        ((ws-byte-p (byte s (fx+ i 2))) (fx+ i 2))
+        (t (scan-non-ws-wide s (fx+ i 3) n)))
+      (scan-non-ws-wide s i n)))
 
   ;; Collects whitespace-delimited non-empty tokens from s[pos..n).
   (def- split-ws-loop ((s str) (pos i64) (n i64) (acc StrList)) -> StrList
@@ -570,12 +589,6 @@
               ((sb !strbuf) (strbuf-push-slice! (strbuf-new (fx+ rn (fx/ dlen 3))) raw 0 cut)))
          (push-commas-str raw cut rn sb)))))
 
-  ;; Returns acc * 10^p for a small non-negative digit count p.
-  (def- pow10-loop ((p i64) (acc i64)) -> i64
-    (if (fx<= p 0)
-      acc
-      (pow10-loop (fx- p 1) (* acc 10))))
-
   ;; Extracts the exact binary expansion of an f64 fraction 0 <= f < 1 as (num . den) with den = 2^k; doubling and
   ;; subtracting 1.0 are exact in IEEE-754, so this terminates after at most 1074 steps.
   (def- frac-bits ((f f64) num den) -> (pair i64 i64)
@@ -593,9 +606,9 @@
       (* (f64->int av) mult)
       (f64-int-part (f64* av 0.5) (* mult 2))))
 
-  ;; Renders the exact value ipart + num/den with places decimals, rounding half away from zero at exact ties.
+  ;; Renders the exact value ipart + num/den with places (1 or 2) decimals, rounding half away from zero at exact ties.
   (def- fixed-digits (ipart num den (places i64)) -> str
-    (let* ((scale (pow10-loop places 1))
+    (let* ((scale (if (fx= places 1) 10 100))
            (scaled (* num scale))
            (q (/ scaled den))
            (r (- scaled (* q den)))
@@ -1178,19 +1191,14 @@
   (def- heapsort-i64 ((v !i64-vec) (lo i64) (m i64)) -> !i64-vec
     (if (fx<= m 1) v (heap-drain-i64 (heap-build-i64 v lo (fx- (fxshr m 1) 1) m) lo (fx- m 1))))
 
-  ;; Moves the minimum of fixnum v[lo..hi) to v[lo] (k == lo fast path).
-  (def- min-range-i64 ((v !i64-vec) (lo i64) (i i64) (hi i64) (best i64) (bi i64)) -> !i64-vec
+  ;; Swaps the extreme (minimum when low, else maximum; seeded by best at bi) of v[..hi) into v[dest].
+  (def- ext-range-i64 ((v !i64-vec) (dest i64) (i i64) (hi i64) (best i64) (bi i64) (low bool)) -> !i64-vec
     (if (fx>= i hi)
-      (if (fx= bi lo) v (let ((old (i64-vec-ref v lo))) (i64-vec-set (i64-vec-set v lo best) bi old)))
+      (if (fx= bi dest) v (let ((old (i64-vec-ref v dest))) (i64-vec-set (i64-vec-set v dest best) bi old)))
       (let ((x (i64-vec-ref v i)))
-        (if (fx< x best) (min-range-i64 v lo (fx+ i 1) hi x i) (min-range-i64 v lo (fx+ i 1) hi best bi)))))
-
-  ;; Moves the maximum of fixnum v[lo..hi1] to v[hi1] (k == hi - 1 fast path).
-  (def- max-range-i64 ((v !i64-vec) (hi1 i64) (i i64) (best i64) (bi i64)) -> !i64-vec
-    (if (fx> i hi1)
-      (if (fx= bi hi1) v (let ((old (i64-vec-ref v hi1))) (i64-vec-set (i64-vec-set v hi1 best) bi old)))
-      (let ((x (i64-vec-ref v i)))
-        (if (fx> x best) (max-range-i64 v hi1 (fx+ i 1) x i) (max-range-i64 v hi1 (fx+ i 1) best bi)))))
+        (if (if low (fx< x best) (fx> x best))
+          (ext-range-i64 v dest (fx+ i 1) hi x i low)
+          (ext-range-i64 v dest (fx+ i 1) hi best bi low)))))
 
   ;; Advances l past fixnums strictly less than pivot (sentinel-bounded).
   (def- hoare-scan-l-i64 ((v &i64-vec) (l i64) (pivot i64)) -> i64
@@ -1206,8 +1214,8 @@
       (let ((m (fx- hi lo)))
         (cond
           ((fx<= m 1) v)
-          ((fx= k lo) (let ((v0 (i64-vec-ref v lo))) (min-range-i64 v lo (fx+ lo 1) hi v0 lo)))
-          ((fx= k (fx- hi 1)) (let ((v0 (i64-vec-ref v lo))) (max-range-i64 v (fx- hi 1) (fx+ lo 1) v0 lo)))
+          ((fx= k lo) (let ((v0 (i64-vec-ref v lo))) (ext-range-i64 v lo (fx+ lo 1) hi v0 lo t)))
+          ((fx= k (fx- hi 1)) (let ((v0 (i64-vec-ref v lo))) (ext-range-i64 v (fx- hi 1) (fx+ lo 1) hi v0 lo nil)))
           ((fx<= m 7) (ins-sort-i64 v lo (fx+ lo 1) hi))
           ((fx<= limit 0) (heapsort-i64 v lo m))
           (t
@@ -1358,19 +1366,14 @@
   (def- heapsort-f64 ((v !f64-vec) (lo i64) (m i64)) -> !f64-vec
     (if (fx<= m 1) v (heap-drain-f64 (heap-build-f64 v lo (fx- (fxshr m 1) 1) m) lo (fx- m 1))))
 
-  ;; Moves the minimum of NaN-free v[lo..hi) to v[lo] (k == lo fast path).
-  (def- min-range-f64 ((v !f64-vec) (lo i64) (i i64) (hi i64) (best f64) (bi i64)) -> !f64-vec
+  ;; Swaps the extreme (minimum when low, else maximum; seeded by best at bi) of v[..hi) into v[dest].
+  (def- ext-range-f64 ((v !f64-vec) (dest i64) (i i64) (hi i64) (best f64) (bi i64) (low bool)) -> !f64-vec
     (if (fx>= i hi)
-      (if (fx= bi lo) v (let ((old (f64-vec-ref v lo))) (f64-vec-set (f64-vec-set v lo best) bi old)))
+      (if (fx= bi dest) v (let ((old (f64-vec-ref v dest))) (f64-vec-set (f64-vec-set v dest best) bi old)))
       (let ((x (f64-vec-ref v i)))
-        (if (f64< x best) (min-range-f64 v lo (fx+ i 1) hi x i) (min-range-f64 v lo (fx+ i 1) hi best bi)))))
-
-  ;; Moves the maximum of NaN-free v[lo..hi1] to v[hi1] (k == hi - 1 fast path).
-  (def- max-range-f64 ((v !f64-vec) (hi1 i64) (i i64) (best f64) (bi i64)) -> !f64-vec
-    (if (fx> i hi1)
-      (if (fx= bi hi1) v (let ((old (f64-vec-ref v hi1))) (f64-vec-set (f64-vec-set v hi1 best) bi old)))
-      (let ((x (f64-vec-ref v i)))
-        (if (f64> x best) (max-range-f64 v hi1 (fx+ i 1) x i) (max-range-f64 v hi1 (fx+ i 1) best bi)))))
+        (if (if low (f64< x best) (f64> x best))
+          (ext-range-f64 v dest (fx+ i 1) hi x i low)
+          (ext-range-f64 v dest (fx+ i 1) hi best bi low)))))
 
   ;; Advances l past NaN-free f64 values strictly less than pivot (sentinel-bounded).
   (def- hoare-scan-l-f64 ((v &f64-vec) (l i64) (pivot f64)) -> i64
@@ -1386,8 +1389,8 @@
       (let ((m (fx- hi lo)))
         (cond
           ((fx<= m 1) v)
-          ((fx= k lo) (let ((v0 (f64-vec-ref v lo))) (min-range-f64 v lo (fx+ lo 1) hi v0 lo)))
-          ((fx= k (fx- hi 1)) (let ((v0 (f64-vec-ref v lo))) (max-range-f64 v (fx- hi 1) (fx+ lo 1) v0 lo)))
+          ((fx= k lo) (let ((v0 (f64-vec-ref v lo))) (ext-range-f64 v lo (fx+ lo 1) hi v0 lo t)))
+          ((fx= k (fx- hi 1)) (let ((v0 (f64-vec-ref v lo))) (ext-range-f64 v (fx- hi 1) (fx+ lo 1) hi v0 lo nil)))
           ((fx<= m 7) (ins-sort-f64 v lo (fx+ lo 1) hi))
           ((fx<= limit 0) (heapsort-f64 v lo m))
           (t
