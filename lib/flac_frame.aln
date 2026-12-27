@@ -330,7 +330,8 @@
                   (if (or (fx= prec 16) (fx>= (fxand ph 31) 16)) -2
                     (walk-sub wk (fx+ ch 1) (walk-res wk order (fx+ (fx+ b1 9) (fx* order prec))))))))))))
 
-  ;; Walks the residual of an order-order subframe from bit b: coding method, partition order, then the partitions.
+  ;; Walks a residual from bit b. Here and in both decoders a partition may hold exactly order samples: RFC 9639 section
+  ;; 9.2.7 asks for more, but FFmpeg writes and reads such frames, whose first partition holds no residual.
   (def- walk-res ((wk Walk) (order i64) (b i64)) -> i64
     (let* ((h (rd (walk-src wk) b 6)) (po (fxand h 15)) (bs (framerec-bs (walk-fr wk))) (psize (fxshr bs po)))
       (if (or (fx> (fxshr h 4) 1) (not (fx= (fxshl psize po) bs)) (fx< psize order)) -2
