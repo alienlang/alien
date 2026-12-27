@@ -6,6 +6,19 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Dual-arch P1-B Batch-2A Core RecSys certification vs official PyTorch cu128 wheel `2.11.0+cu128`:** Replaced
+  the provisional `2.17.0a0` eager-only offline-host scorecards across all 5 Batch-2A JSONs
+  (`results_a100_p1b_b2a_pure_aln.json`, `results_h100_recsys_{cross,mmoe,loss}.json`,
+  `results_h100_listwise_attn.json`; 29 cells/GPU: 24 Pure-Alien PTX + 5 mixed PTX+cuBLASLt `recsys_cross` cells)
+  using strict `allow_tf32=False`, live `PLAN_INFO cgraph=1 cg_patch=0` across all 29 cells (with output-copy bytes
+  per replay recorded per row), 6 interleaved alternating suite rounds (`PT->ALN, ALN->PT x3`; 30 pooled trials/side;
+  paired-block bootstrap CI; 3% tie band), unweakened `torch.compile` arms (`default` + `max-autotune-no-cudagraphs`
+  with unique per-`(cell, arm)` code objects, zero-recompile assertion, and per-round timed-graph parity), live
+  104-tensor float64 parity verified on all 6 rounds, Gate S (`136/136` across exact 68 PTX kernels on CUDA `12.8.93`
+  & `13.0.88`), Gate M (`cert_p1b_b2a` eager/plan smoke, CUDA Graphs disabled, `4/4 0/0/0/0` on both GPUs), and
+  log-bound deterministic transactional reduction: H100 `7/29 WIN` (`0` ties, `22` Active WIP, `0.7433x` overall;
+  `listwise_attn` `7/8` `1.3405x`) and A100-80GB `8/29 WIN` (`0` ties, `21` Active WIP, `0.7770x` overall;
+  `listwise_attn` `8/8` `1.3908x`).
 - **Windows paths in `alien-lsp` and `alien-test`:** on Windows, the language server finds imports, `rootPath`, `libDir`
   and the workspace API reference on drives and `//server/share` directories, and names those files by the URIs that the
   client uses, whatever the case of a drive or server name. `wsl$` and IPv6 servers work too. It starts without child

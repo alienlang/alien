@@ -1,30 +1,820 @@
 {
-  "schema": "alien_ml_h100_recsys_loss_pure_aln_v1",
+  "schema": "alien_ml_h100_recsys_loss_pure_aln_v2",
   "suite": "recsys_loss",
-  "date_utc": "2026-12-20T08:57:29Z",
-  "benchmark_status": "provisional_offline_host_pytorch",
-  "hardware": {"gpu":"NVIDIA H100","compute_capability":"sm_90","sm_count":132,"total_memory_gib":95.07,"gpu_uuid":"674d21f4-e9fe-3e5e-86d9-f4119569f458"},
-  "software": {"pytorch_version":"2.17.0a0","pytorch_build_note":"offline host PyTorch build (pinned public PyPI wheel rerun required for upstream release)","cuda_version":"13.3.0"},
+  "date_utc": "2026-12-27T13:33:18Z",
+  "benchmark_status": "certified_public_pypi_pytorch",
+  "hardware": {
+    "gpu": "NVIDIA H100",
+    "compute_capability": "sm_90",
+    "sm_count": 132,
+    "total_memory_gib": 95.07,
+    "pci_bus_id": null,
+    "allocation": "single_gpu_captured_132sm"
+  },
+  "software": {
+    "pytorch_version": "2.11.0+cu128",
+    "cuda_version": "12.8",
+    "triton_version": "3.6.0",
+    "tf32_enabled": false,
+    "torch_wheel": {
+      "dist_origin": "official_pytorch_cu128_wheel_installed_dist_info",
+      "provenance_note": "Raw-byte hashes of installed dist-info RECORD/METADATA/WHEEL files; original .whl archives are not retained after pip install.",
+      "torch_version": "2.11.0+cu128",
+      "dist_name": "torch==2.11.0+cu128",
+      "wheel_tags": [
+        "cp314-cp314-manylinux_2_28_x86_64"
+      ],
+      "installer": "pip",
+      "installed_record_raw_sha256": "a0c826b8c5aed89b960757d2f79b8a8acc0aa4fdf6179cf62075e87eddaf4748",
+      "dist_info_metadata_sha256": "de881a744ff66b27fffc338c1624660cf7c87d3019574ad71e3dda886b2a172b",
+      "dist_info_wheel_file_sha256": "31dd866a935a959679b86804364abd496557a1837c86126738913ea64c75750d",
+      "triton": {
+        "dist_name": "triton==3.6.0",
+        "wheel_tags": [
+          "cp314-cp314-manylinux_2_27_x86_64",
+          "cp314-cp314-manylinux_2_28_x86_64"
+        ],
+        "installer": "pip",
+        "installed_record_raw_sha256": "ee725021eb9d308e3aeca418320e2b20ed1c42e6f3b5ef4176d67f520a9c1245",
+        "dist_info_metadata_sha256": "5c9071db9b057bec89cd6d7f76f61e5f28a5e8d3717ff6c85420cf8015ee0321",
+        "dist_info_wheel_file_sha256": "0c03cf8555af1aae4119514b828f4abe6c5b688c2d6172304a5145b78e6bb3bf"
+      }
+    }
+  },
+  "interleaving": {
+    "schedule": "6 interleaved alternating suite rounds (PT->ALN, ALN->PT x3; 12 exposures)",
+    "rounds": 6,
+    "round_order": [
+      "PT->ALN",
+      "ALN->PT",
+      "PT->ALN",
+      "ALN->PT",
+      "PT->ALN",
+      "ALN->PT"
+    ],
+    "trials_per_round": 5,
+    "pooled_trials": 30,
+    "ci_method": "paired_block_bootstrap_2000"
+  },
   "provenance": {
+    "implementation": "0 non-.aln LOC growth under ext/ml/; 24/29 Batch-2A cells run 100% Pure-Alien (.aln -> PTX) kernels (all 8 recsys_mmoe, all 6 recsys_loss, all 8 listwise_attn, and both BF16 Bilinear-FM cells); the remaining 5/29 recsys_cross cells (4 DCN-v2 + 1 FP32 Bilinear-FM) combine Pure-Alien PTX fused ops with cuBLASLt GEMM stages (tagged arch_ptx+cublaslt per row).",
+    "reproduce_build": "make ml-runtime && ./build/alien --lib-dir lib --lib-dir lib/ml/cuda_recsys_mods --lib-dir lib/ml/cuda_ops_mods --lib-dir lib/ptx_mods --file bench/ml/bench_p1b_b2a_pure_aln.aln --bin <out>",
+    "closure_scope": "9 selected Batch-2A files (6 kernel modules plus benchmark driver, Python orchestrator/reducer, and sanitizer cert driver); compiled executables alien-ml-rt, bench_p1b_b2a_pure_aln, and cert_p1b_b2a are independently bound by whole-binary SHA-256 across bins-dir, checkout, raw captures, and Gate M receipts.",
     "source_count": 6,
     "closure_count": 9,
-    "source_manifest_sha256": "026766597720f7789748ae1adbee3786314ee8d46dc333a2707af60d9a35383b",
-    "closure_manifest_sha256": "bcb83136adaa16742e09ec71087d0fe9dae23e286fcf7e1056645281eaf98a1c",
-    "binary_manifest_sha256": "d9632b664253e2d62708597ef4874ea3612460ef3bd37577a77c9fd2326d1b4f",
-    "runner_sha256": "f3333342da2eaffc67f3cbd6068ed653729adfe16a0478b22d4999fd26aa51c7",
-    "files": {"lib/ml/cuda_bfm_tc.aln":"46e58583545f5a8784dd8cc164d67f46c19dbaf39ae200eea3e3c014fa161c60","lib/ml/cuda_listwise_attn.aln":"78447a7f4b3f2de59dab866a5f39fe59f58a64aceb68cdbd1bdba62ade4af40e","lib/ml/cuda_listwise_attn_tc.aln":"7c235789997f067ff95c101e7d5e68c10fe4163bf4c09cb9c690f3ce63992cf0","lib/ml/cuda_recsys_cross.aln":"0260a6a092e17c3f1f8fe6dbe23632dac02144748c8196a2d4dd6b6ba2a1ea51","lib/ml/cuda_recsys_loss.aln":"ae5e34566e669bf53b9f1c0fef04a5cfe9aeee13863ac4861eb35f7767570eb8","lib/ml/cuda_recsys_mmoe.aln":"3e0bdb05f3efaa2f4b6e0095fa3be8b3b080e940f3a390cddadf5957c983ffd1"},
-    "closure_files": {"bench/ml/bench_p1b_b2a_pure_aln.aln":"29dfdf30415478e789945b1bf71bbc223e844ec6f5e4087d153cb2c4c6a90db5","bench/ml/bench_p1b_b2a_pure_aln_pt.py":"f3333342da2eaffc67f3cbd6068ed653729adfe16a0478b22d4999fd26aa51c7","bench/ml/test_p1b_b2a_pure_aln_cert.aln":"3429ff45fc2eb11aff197db1c5dbc812f876c2596572a515e2778def6a1bb187","lib/ml/cuda_bfm_tc.aln":"46e58583545f5a8784dd8cc164d67f46c19dbaf39ae200eea3e3c014fa161c60","lib/ml/cuda_listwise_attn.aln":"78447a7f4b3f2de59dab866a5f39fe59f58a64aceb68cdbd1bdba62ade4af40e","lib/ml/cuda_listwise_attn_tc.aln":"7c235789997f067ff95c101e7d5e68c10fe4163bf4c09cb9c690f3ce63992cf0","lib/ml/cuda_recsys_cross.aln":"0260a6a092e17c3f1f8fe6dbe23632dac02144748c8196a2d4dd6b6ba2a1ea51","lib/ml/cuda_recsys_loss.aln":"ae5e34566e669bf53b9f1c0fef04a5cfe9aeee13863ac4861eb35f7767570eb8","lib/ml/cuda_recsys_mmoe.aln":"3e0bdb05f3efaa2f4b6e0095fa3be8b3b080e940f3a390cddadf5957c983ffd1"},
-    "binary_files": {"alien-ml-rt":"6808ce12854effe6625fc7a9f27d09d3277f0bbf286cf294dce095b046bd34d0","bench_p1b_b2a_pure_aln":"9a469ccf38d5a538f24aeac78d6949ed962e9efa3dd2f0c281477f976d3dda0f"}
+    "source_manifest_sha256": "adcbb5469815466d994265f0da83b9cc88c06efeb53c18d78ea632e3ff392e05",
+    "closure_manifest_sha256": "50f55b893bdffc80745b4adbb5fd2b9c8a93be76435a2f7f375453bbdcf4fe53",
+    "binary_manifest_sha256": "aa18f4e405565fbc219578522ba4ae2bf1f4e5e3f1675fa1b0e5d814a4032b48",
+    "runner_sha256": "1684a84398a6ddc781709b9ddb8a8e00e840eb7480112a30add91b8b8fb26d0a",
+    "binary_files": {
+      "alien-ml-rt": "1c4f03fc618f06aa4afc9bd15566aadc996a7c2fa90aec46f917ee6a330ec77c",
+      "bench_p1b_b2a_pure_aln": "998d87542c9ee37dc187efb6f5fe747fab53a44de1fe7caddaf52b1ba5a2edbc"
+    },
+    "files": {
+      "lib/ml/cuda_ops_mods/cuda_bfm_tc.aln": "caf3d129d56b6ec5df0debfa9900a5b810c71311e9370f76f23328005f80a03e",
+      "lib/ml/cuda_recsys_mods/cuda_listwise_attn.aln": "759d4c8a3250c5a9042a620412092b32be85a6d31259094ee3c4309c25649fb1",
+      "lib/ml/cuda_recsys_mods/cuda_listwise_attn_tc.aln": "0dd9a6260a9794ad8aa5092d998cba40ffc970b25631875a6a6d6455918cfb34",
+      "lib/ml/cuda_recsys_mods/cuda_recsys_cross.aln": "c6eb40ec3ac42674e781839651947b43183651d26c4e82de58d54d49a7320b1e",
+      "lib/ml/cuda_recsys_mods/cuda_recsys_loss.aln": "5b9548a3903ae484cbe065bb484e80f78b7cfb969081db1fcad7437453e2db5c",
+      "lib/ml/cuda_recsys_mods/cuda_recsys_mmoe.aln": "df31e437548b495de1ca8fdacc042b4c4e85baa6d36bd72e61bae299af7044b1"
+    },
+    "closure_files": {
+      "bench/ml/bench_p1b_b2a_pure_aln.aln": "78141b0072f29c5027b8160f915279bb93a7b961b3e2be07e119341ae5b314e4",
+      "bench/ml/bench_p1b_b2a_pure_aln_pt.py": "1684a84398a6ddc781709b9ddb8a8e00e840eb7480112a30add91b8b8fb26d0a",
+      "bench/ml/test_p1b_b2a_pure_aln_cert.aln": "3429ff45fc2eb11aff197db1c5dbc812f876c2596572a515e2778def6a1bb187",
+      "lib/ml/cuda_ops_mods/cuda_bfm_tc.aln": "caf3d129d56b6ec5df0debfa9900a5b810c71311e9370f76f23328005f80a03e",
+      "lib/ml/cuda_recsys_mods/cuda_listwise_attn.aln": "759d4c8a3250c5a9042a620412092b32be85a6d31259094ee3c4309c25649fb1",
+      "lib/ml/cuda_recsys_mods/cuda_listwise_attn_tc.aln": "0dd9a6260a9794ad8aa5092d998cba40ffc970b25631875a6a6d6455918cfb34",
+      "lib/ml/cuda_recsys_mods/cuda_recsys_cross.aln": "c6eb40ec3ac42674e781839651947b43183651d26c4e82de58d54d49a7320b1e",
+      "lib/ml/cuda_recsys_mods/cuda_recsys_loss.aln": "5b9548a3903ae484cbe065bb484e80f78b7cfb969081db1fcad7437453e2db5c",
+      "lib/ml/cuda_recsys_mods/cuda_recsys_mmoe.aln": "df31e437548b495de1ca8fdacc042b4c4e85baa6d36bd72e61bae299af7044b1"
+    }
   },
-  "certification": {"zero_non_aln_growth":"PASS (0 non-.aln LOC added under ext/ml/, src/, tools/, or root README.md; all custom kernels in .aln -> PTX, cuBLASLt cells explicitly tagged in kernel_backend)","ptxas_dual_0spill":"PASS (0 bytes stack frame, 0 bytes spill stores/loads across sm_80, sm_86, sm_90, sm_100, and sm_120 under BOTH ptxas 12.8 -O3 and ptxas 13.0 -O3: 972/972 listwise_attn compiles + 48/48 recsys_mmoe + 28/28 recsys_loss)","compute_sanitizer_4tool":"PASS (4-tool compute-sanitizer 0/0/0/0 on both A100 and H100 exercising BFM TC, launched DCN-v2 fwd/bwd/colsum_s2, MMoE fwd+bwd, BCE + Focal loss, and Self D=64 + Masked PMA D=128)","unit_tests_and_oracles":"PASS (m24/m25/m27/m29 unit tests + finite-checked CPU FP64 oracles on all 4 families including DCN-v2, Focal, and Masked PMA D=128)","live_parity_rel_l2":"PASS (29/29 cells, all 104/104 output tensors directly from post-replay zeroed-buffer CUDA-Graph outputs using fused aten._scaled_dot_product_efficient_attention with stride-8-aligned mask on all 8 listwise_attn cells, verifying in-graph FP32 lse by rel_l2 <= 0.005, max_abs <= 0.05, and independent FP32 logsumexp oracle on both A100 and H100)"},
-  "protocol": "Matched queued async on-device CUDA-event CUDA-Graph replay timing on both Alien (rt-plan-run-async + PLAN_CG_PATCH + exact PLAN_INFO dcap=0 & drep=reps*trials assertion + ml.cuda_streams) and PyTorch (torch.cuda.Event on dedicated capture stream, eager PyTorch CUDA Graphs without torch.compile); 15 trials x 25 reps (50 reps for recsys_loss) recorded explicitly on every row (1000-sample bootstrap 95% CI, raw per-trial samples + unified linear-interpolated p95 preserved; WIN iff ci95_lo > 1.0, TIE iff ci95_lo <= 1.0 <= ci95_hi, ACTIVE_WIP iff ci95_hi < 1.0); whole-tensor float64 relative-L2 parity verified on identical binary input tensors for all 104 output tensors across all 29 cells directly from post-replay zeroed-buffer CUDA-Graph outputs (listwise_attn uses fused aten._scaled_dot_product_efficient_attention with stride-8-aligned mask on all 8 cells with zero math fallback, returning in-graph FP32 lse verified by both rel_l2 <= 0.005 and max_abs <= 0.05 plus cross-check against an independent FP32 logsumexp oracle, asserting exact equality between dumped alien_*.bin files and parity reference keys). Fused multi-task masked BCE and Focal loss forward + d_logits backward + in-graph task_stats in a single pass.",
-  "summary": {"total_cells":6,"wins":6,"ties":0,"active_wip":0,"win_rate":"6/6 (100.0%)"},
+  "raw_capture_sha256": "9a5a80577b5e1e4e402fc08b68dbebf7d35f3d380eaf1b49c767c43dbc7d39b1",
+  "certification": {
+    "pure_alien_gpu": true,
+    "execution_scope": "pure_alien_ptx_only",
+    "pure_alien_cells": 6,
+    "cublaslt_cells": 0,
+    "parity_tensors_verified": 18,
+    "cu_budget": 0,
+    "graph_mechanism": "plan_info_cgraph",
+    "cg_patch": 0,
+    "device_capability": "sm_90",
+    "gate_m_scope_note": "cert_p1b_b2a eager/plan smoke scope (CUDA Graphs disabled; does not exercise CUDA-Graph capture or replay; exercises all 4 Batch-2A Pure-Alien PTX kernel families; cuBLASLt-backed DCN-v2/F32-BFM GEMM stages are excluded from sanitizer smoke to avoid external CUTLASS racecheck noise and are parity-verified live across all 104 output tensors in bench_p1b_b2a_pure_aln_pt.py; verified 4/4 tools 0/0/0/0 on both H100 and A100).",
+    "gate_s_ptxas_12_8_and_13_0": {
+      "status": "PASS",
+      "toolchains": [
+        "12.8",
+        "13.0"
+      ],
+      "ptx_files": 68,
+      "total": 136,
+      "passed": 136,
+      "warns": 0,
+      "stacks": 0,
+      "spills": 0,
+      "fails": 0,
+      "kernels": [
+        "sm_80_bfm_tc_bwd_dv_s1_bf16",
+        "sm_80_bfm_tc_bwd_dv_s2_bf16",
+        "sm_80_bfm_tc_bwd_dx_bf16",
+        "sm_80_bfm_tc_fwd_bf16_infer",
+        "sm_80_bfm_tc_fwd_bf16_train",
+        "sm_80_lw_attn_bwd_dkv_bf16_d128",
+        "sm_80_lw_attn_bwd_dkv_bf16_d64",
+        "sm_80_lw_attn_bwd_dkv_f32_d64",
+        "sm_80_lw_attn_bwd_dq_bf16_d128",
+        "sm_80_lw_attn_bwd_dq_bf16_d64",
+        "sm_80_lw_attn_bwd_dq_f32_d64",
+        "sm_80_lw_attn_fwd_bf16_d128",
+        "sm_80_lw_attn_fwd_bf16_d64",
+        "sm_80_lw_attn_fwd_f32_d64",
+        "sm_80_rc_add2_bf16",
+        "sm_80_rc_bfm_bwd_merge_f32",
+        "sm_80_rc_bfm_bwd_prep_f32",
+        "sm_80_rc_bfm_combine_f32",
+        "sm_80_rc_colsum_s2_bf16",
+        "sm_80_rc_cross_bwd_bf16_none",
+        "sm_80_rc_cross_bwd_bf16_silu",
+        "sm_80_rc_cross_fwd_bf16_none",
+        "sm_80_rc_cross_fwd_bf16_silu",
+        "sm_80_rc_sq_f32",
+        "sm_80_rl_bce_bf16",
+        "sm_80_rl_bce_f32",
+        "sm_80_rl_focal_bf16",
+        "sm_80_rl_focal_f32",
+        "sm_80_rl_reduce",
+        "sm_80_rmmoe_bwd_bf16",
+        "sm_80_rmmoe_bwd_f32",
+        "sm_80_rmmoe_fwd_bf16",
+        "sm_80_rmmoe_fwd_f32",
+        "sm_80_rmmoe_tc_fwd_bf16",
+        "sm_90_bfm_tc_bwd_dv_s1_bf16",
+        "sm_90_bfm_tc_bwd_dv_s2_bf16",
+        "sm_90_bfm_tc_bwd_dx_bf16",
+        "sm_90_bfm_tc_fwd_bf16_infer",
+        "sm_90_bfm_tc_fwd_bf16_train",
+        "sm_90_lw_attn_bwd_dkv_bf16_d128",
+        "sm_90_lw_attn_bwd_dkv_bf16_d64",
+        "sm_90_lw_attn_bwd_dkv_f32_d64",
+        "sm_90_lw_attn_bwd_dq_bf16_d128",
+        "sm_90_lw_attn_bwd_dq_bf16_d64",
+        "sm_90_lw_attn_bwd_dq_f32_d64",
+        "sm_90_lw_attn_fwd_bf16_d128",
+        "sm_90_lw_attn_fwd_bf16_d64",
+        "sm_90_lw_attn_fwd_f32_d64",
+        "sm_90_rc_add2_bf16",
+        "sm_90_rc_bfm_bwd_merge_f32",
+        "sm_90_rc_bfm_bwd_prep_f32",
+        "sm_90_rc_bfm_combine_f32",
+        "sm_90_rc_colsum_s2_bf16",
+        "sm_90_rc_cross_bwd_bf16_none",
+        "sm_90_rc_cross_bwd_bf16_silu",
+        "sm_90_rc_cross_fwd_bf16_none",
+        "sm_90_rc_cross_fwd_bf16_silu",
+        "sm_90_rc_sq_f32",
+        "sm_90_rl_bce_bf16",
+        "sm_90_rl_bce_f32",
+        "sm_90_rl_focal_bf16",
+        "sm_90_rl_focal_f32",
+        "sm_90_rl_reduce",
+        "sm_90_rmmoe_bwd_bf16",
+        "sm_90_rmmoe_bwd_f32",
+        "sm_90_rmmoe_fwd_bf16",
+        "sm_90_rmmoe_fwd_f32",
+        "sm_90_rmmoe_tc_fwd_bf16"
+      ]
+    },
+    "gate_m_compute_sanitizer": {
+      "status": "PASS",
+      "scope": "cert_p1b_b2a_smoke_cg_patch_0",
+      "gpu": "NVIDIA H100",
+      "compute_capability": "sm_90",
+      "sm_count": 132,
+      "cg_patch": 0,
+      "cert_pass": true,
+      "cert_binary_sha256": "86ea765a3ced7736d476d73d296c51f78d760d5d85fa337c26452f01a9af3b0d",
+      "rt_binary_sha256": "1c4f03fc618f06aa4afc9bd15566aadc996a7c2fa90aec46f917ee6a330ec77c",
+      "tools": {
+        "memcheck": 0,
+        "racecheck": 0,
+        "initcheck": 0,
+        "synccheck": 0
+      }
+    },
+    "companion_a100_summary": {
+      "total_cells": 6,
+      "wins": 0,
+      "ties": 0,
+      "active_wip": 6,
+      "win_rate": "0/6 (0.0%)",
+      "geomean_vs_best_pt": 0.5812
+    }
+  },
+  "protocol": "6 interleaved alternating suite rounds (PT->ALN, ALN->PT x3; 5 trials/round = 30 pooled trials per side; paired-block 2000-resample bootstrap CI preserving round pairing) using queued async on-device CUDA-event CUDA-Graph replay timing on both Alien (live PLAN_INFO cgraph=1 cg_patch=0 on all 29 cells; allow_tf32=False across all 4 suites; note: cg_patch=0 performs a device-to-device copy of every output buffer per replay inside Alien's timed window, recorded in alien_copied_bytes_per_replay, whereas PyTorch writes outputs in-place, which strictly penalizes Alien) and official PyTorch cu128 wheel 2.11.0+cu128 (allow_tf32=False, fastest valid arm across Eager CG, torch.compile(default)+CG, and torch.compile(max-autotune-no-cudagraphs)+CG with unique per-(cell,arm) code objects, zero-recompile assertion during timed rounds, and zeroed-buffer post-replay verification on every timed graph; listwise_attn uses fused aten._scaled_dot_product_efficient_attention plus independent FP32 logsumexp oracle), classified under the 3% tie band (>=1.03x and paired 95% CI > 1.0 WIN; <=0.97x or paired 95% CI < 1.0 ACTIVE_WIP; else TIE) and live whole-tensor float64 parity across all 18 suite output tensors (104 total across all 29 cells).",
+  "summary": {
+    "total_cells": 6,
+    "wins": 0,
+    "ties": 0,
+    "active_wip": 6,
+    "win_rate": "0/6 (0.0%)",
+    "geomean_vs_best_pt": 0.5984
+  },
   "rows": [
-    {"cell":"bce_f32_b4096_t7","arch":"sm_90","kernel_backend":"sm_90_ptx","pt_backend":"eager_cudagraph","trials":15,"reps":50,"alien_us":20.459,"alien_p95_us":20.657,"pt_cudagraph_us":54.992,"pt_p95_us":55.018,"speedup_vs_pt":2.688,"ci95_lo":2.661,"ci95_hi":2.694,"status":"WIN","parity_rel_l2":{"d_logits":0.0,"task_stats":0.0,"total_loss":0.0},"alien_samples_us":[20.395,20.553,20.538,20.598,20.367,20.779,20.36,20.444,20.442,20.464,20.417,20.291,20.476,20.459,20.605],"pt_samples_us":[54.439,54.448,54.456,54.449,54.454,54.57,55.025,54.997,55.004,54.992,54.988,55.007,55.011,55.015,54.996]},
-    {"cell":"bce_bf16_b4096_t8","arch":"sm_90","kernel_backend":"sm_90_ptx","pt_backend":"eager_cudagraph","trials":15,"reps":50,"alien_us":21.285,"alien_p95_us":21.443,"pt_cudagraph_us":64.799,"pt_p95_us":64.85,"speedup_vs_pt":3.044,"ci95_lo":3.038,"ci95_hi":3.052,"status":"WIN","parity_rel_l2":{"d_logits":2.1e-05,"task_stats":0.0,"total_loss":0.0},"alien_samples_us":[21.48,21.302,21.411,21.344,21.3,21.26,21.325,21.236,21.428,21.197,21.282,21.218,21.232,21.285,21.157],"pt_samples_us":[64.805,64.944,64.794,64.799,64.796,64.806,64.798,64.81,64.79,64.792,64.788,64.777,64.805,64.81,64.802]},
-    {"cell":"bce_f32_b10240_t3","arch":"sm_90","kernel_backend":"sm_90_ptx","pt_backend":"eager_cudagraph","trials":15,"reps":50,"alien_us":25.602,"alien_p95_us":25.69,"pt_cudagraph_us":57.027,"pt_p95_us":57.103,"speedup_vs_pt":2.227,"ci95_lo":2.222,"ci95_hi":2.233,"status":"WIN","parity_rel_l2":{"d_logits":0.0,"task_stats":0.0,"total_loss":0.0},"alien_samples_us":[25.607,25.656,25.541,25.677,25.578,25.705,25.506,25.648,25.494,25.602,25.62,25.683,25.511,25.564,25.521],"pt_samples_us":[56.885,56.899,56.857,56.917,56.876,56.989,57.044,57.088,57.011,57.043,57.066,57.027,57.13,57.044,57.091]},
-    {"cell":"focal_f32_b4096_t7","arch":"sm_90","kernel_backend":"sm_90_ptx","pt_backend":"eager_cudagraph","trials":15,"reps":50,"alien_us":20.403,"alien_p95_us":20.66,"pt_cudagraph_us":72.468,"pt_p95_us":72.489,"speedup_vs_pt":3.552,"ci95_lo":3.549,"ci95_hi":3.559,"status":"WIN","parity_rel_l2":{"d_logits":0.0,"task_stats":0.0,"total_loss":0.0},"alien_samples_us":[20.597,20.367,20.335,20.265,20.411,20.404,20.357,20.427,20.365,20.418,20.442,20.324,20.808,20.403,20.369],"pt_samples_us":[72.5,72.484,72.483,72.442,72.48,72.468,72.457,72.483,72.463,72.463,72.45,72.443,72.484,72.474,72.462]},
-    {"cell":"focal_bf16_b4096_t8","arch":"sm_90","kernel_backend":"sm_90_ptx","pt_backend":"eager_cudagraph","trials":15,"reps":50,"alien_us":21.327,"alien_p95_us":21.505,"pt_cudagraph_us":82.532,"pt_p95_us":82.571,"speedup_vs_pt":3.87,"ci95_lo":3.86,"ci95_hi":3.882,"status":"WIN","parity_rel_l2":{"d_logits":3.8e-05,"task_stats":0.0,"total_loss":0.0},"alien_samples_us":[21.291,21.327,21.617,21.2,21.457,21.38,21.29,21.19,21.259,21.216,21.251,21.376,21.437,21.42,21.377],"pt_samples_us":[82.537,82.513,82.538,82.552,82.504,82.52,82.536,82.516,82.522,82.534,82.533,82.504,82.532,82.474,82.617]},
-    {"cell":"focal_f32_b10240_t3","arch":"sm_90","kernel_backend":"sm_90_ptx","pt_backend":"eager_cudagraph","trials":15,"reps":50,"alien_us":25.558,"alien_p95_us":25.715,"pt_cudagraph_us":74.403,"pt_p95_us":74.435,"speedup_vs_pt":2.911,"ci95_lo":2.908,"ci95_hi":2.916,"status":"WIN","parity_rel_l2":{"d_logits":0.0,"task_stats":0.0,"total_loss":0.0},"alien_samples_us":[25.539,25.612,25.565,25.754,25.513,25.58,25.524,25.482,25.56,25.551,25.698,25.478,25.613,25.558,25.515],"pt_samples_us":[74.421,74.408,74.419,74.371,74.443,74.396,74.41,74.374,74.429,74.378,74.381,74.398,74.394,74.431,74.403]}
+    {
+      "cell": "bce_f32_b4096_t7",
+      "arch": "sm_90",
+      "kernel_backend": "sm_90_ptx",
+      "graph_mechanism": "plan_info_cgraph",
+      "plan_info_checked": true,
+      "cgraph": 1,
+      "cg_patch": 0,
+      "alien_copied_bytes_per_replay": 114804,
+      "trials": 30,
+      "reps": 50,
+      "alien_us": 25.501,
+      "alien_p95_us": 26.523,
+      "pt_us": 17.04,
+      "pt_p95_us": 17.186,
+      "pt_best_arm": "compile_max-autotune-no-cudagraphs_cudagraph",
+      "pt_eager_cg_us": 48.368,
+      "pt_arms": {
+        "eager_cudagraph": {
+          "status": "ok",
+          "us": 48.368,
+          "round_trials_us": [
+            [48.443, 48.404, 48.4, 48.344, 48.394],
+            [48.341, 48.275, 48.305, 48.26, 48.28],
+            [48.321, 48.257, 48.282, 48.298, 48.286],
+            [48.433, 48.41, 48.374, 48.461, 48.37],
+            [48.716, 48.742, 48.721, 48.697, 48.705],
+            [48.392, 48.367, 48.36, 48.361, 48.345]
+          ],
+          "round_medians_us": [48.4, 48.28, 48.286, 48.41, 48.716, 48.361],
+          "graph_breaks": 0,
+          "replay_rel_l2": 0.0,
+          "replay_max_abs": 0.0
+        },
+        "compile_default_cudagraph": {
+          "status": "ok",
+          "us": 17.169,
+          "round_trials_us": [
+            [17.199, 17.17, 17.174, 17.148, 17.172],
+            [17.359, 17.324, 17.309, 17.313, 17.325],
+            [17.207, 17.168, 17.167, 17.166, 17.161],
+            [17.068, 17.032, 17.028, 17.027, 17.027],
+            [17.408, 17.372, 17.359, 17.363, 17.387],
+            [17.03, 16.994, 16.995, 17.005, 16.975]
+          ],
+          "round_medians_us": [17.172, 17.324, 17.167, 17.028, 17.372, 16.995],
+          "graph_breaks": 1,
+          "replay_rel_l2": 0.0,
+          "replay_max_abs": 0.000244
+        },
+        "compile_max-autotune-no-cudagraphs_cudagraph": {
+          "status": "ok",
+          "us": 17.04,
+          "round_trials_us": [
+            [17.183, 17.144, 17.149, 17.16, 17.137],
+            [16.867, 16.821, 16.815, 16.806, 16.811],
+            [17.14, 17.11, 17.105, 17.096, 17.098],
+            [16.984, 16.953, 16.934, 16.929, 16.92],
+            [16.773, 16.745, 16.742, 16.744, 16.748],
+            [17.188, 17.254, 17.153, 17.156, 17.161]
+          ],
+          "round_medians_us": [17.149, 16.815, 17.105, 16.934, 16.745, 17.161],
+          "graph_breaks": 1,
+          "replay_rel_l2": 0.0,
+          "replay_max_abs": 0.000244
+        }
+      },
+      "speedup": 0.668,
+      "ci95_lo": 0.656,
+      "ci95_hi": 0.681,
+      "status": "ACTIVE_WIP",
+      "parity_reference": "canonical_eager_cudagraph",
+      "parity_rel_l2": {
+        "d_logits": 0.0,
+        "task_stats": 0.0,
+        "total_loss": 0.0
+      },
+      "max_rel_l2": 0.0,
+      "alien_trials_us": [25.178, 24.796, 25.415, 24.765, 24.694, 26.856, 25.693, 25.886, 25.926, 25.555, 28.388, 25.993, 25.644, 25.894, 25.619, 26.116, 25.428, 25.164, 25.207, 25.112, 25.453, 25.055, 24.867, 24.98, 24.733, 25.553, 25.621, 25.549, 25.571, 25.357],
+      "pt_trials_us": [17.183, 17.144, 17.149, 17.16, 17.137, 16.867, 16.821, 16.815, 16.806, 16.811, 17.14, 17.11, 17.105, 17.096, 17.098, 16.984, 16.953, 16.934, 16.929, 16.92, 16.773, 16.745, 16.742, 16.744, 16.748, 17.188, 17.254, 17.153, 17.156, 17.161],
+      "alien_round_trials_us": [
+        [25.178, 24.796, 25.415, 24.765, 24.694],
+        [26.856, 25.693, 25.886, 25.926, 25.555],
+        [28.388, 25.993, 25.644, 25.894, 25.619],
+        [26.116, 25.428, 25.164, 25.207, 25.112],
+        [25.453, 25.055, 24.867, 24.98, 24.733],
+        [25.553, 25.621, 25.549, 25.571, 25.357]
+      ],
+      "pt_round_trials_us": [
+        [17.183, 17.144, 17.149, 17.16, 17.137],
+        [16.867, 16.821, 16.815, 16.806, 16.811],
+        [17.14, 17.11, 17.105, 17.096, 17.098],
+        [16.984, 16.953, 16.934, 16.929, 16.92],
+        [16.773, 16.745, 16.742, 16.744, 16.748],
+        [17.188, 17.254, 17.153, 17.156, 17.161]
+      ],
+      "alien_round_medians_us": [24.796, 25.886, 25.894, 25.207, 24.98, 25.553],
+      "pt_round_medians_us": [17.149, 16.815, 17.105, 16.934, 16.745, 17.161]
+    },
+    {
+      "cell": "bce_bf16_b4096_t8",
+      "arch": "sm_90",
+      "kernel_backend": "sm_90_ptx",
+      "graph_mechanism": "plan_info_cgraph",
+      "plan_info_checked": true,
+      "cgraph": 1,
+      "cg_patch": 0,
+      "alien_copied_bytes_per_replay": 65668,
+      "trials": 30,
+      "reps": 50,
+      "alien_us": 26.495,
+      "alien_p95_us": 27.331,
+      "pt_us": 16.539,
+      "pt_p95_us": 16.753,
+      "pt_best_arm": "compile_max-autotune-no-cudagraphs_cudagraph",
+      "pt_eager_cg_us": 61.103,
+      "pt_arms": {
+        "eager_cudagraph": {
+          "status": "ok",
+          "us": 61.103,
+          "round_trials_us": [
+            [60.726, 60.703, 60.683, 60.696, 60.69],
+            [61.116, 61.064, 61.034, 61.05, 61.061],
+            [60.773, 60.767, 60.704, 60.715, 60.708],
+            [61.224, 61.187, 61.188, 61.177, 61.164],
+            [61.166, 61.169, 61.139, 61.153, 61.133],
+            [61.155, 61.13, 61.1, 61.107, 61.133]
+          ],
+          "round_medians_us": [60.696, 61.061, 60.715, 61.187, 61.153, 61.13],
+          "graph_breaks": 0,
+          "replay_rel_l2": 0.0,
+          "replay_max_abs": 0.0
+        },
+        "compile_default_cudagraph": {
+          "status": "ok",
+          "us": 17.49,
+          "round_trials_us": [
+            [17.585, 17.56, 17.556, 17.544, 17.574],
+            [17.507, 17.485, 17.456, 17.495, 17.483],
+            [17.516, 17.551, 17.49, 17.487, 17.491],
+            [17.478, 17.45, 17.435, 17.423, 17.424],
+            [17.73, 17.704, 17.718, 17.688, 17.699],
+            [17.313, 17.305, 17.294, 17.276, 17.276]
+          ],
+          "round_medians_us": [17.56, 17.485, 17.491, 17.435, 17.704, 17.294],
+          "graph_breaks": 1,
+          "replay_rel_l2": 0.0,
+          "replay_max_abs": 0.000244
+        },
+        "compile_max-autotune-no-cudagraphs_cudagraph": {
+          "status": "ok",
+          "us": 16.539,
+          "round_trials_us": [
+            [16.525, 16.486, 16.492, 16.488, 16.482],
+            [16.686, 16.658, 16.662, 16.646, 16.653],
+            [16.506, 16.472, 16.454, 16.452, 16.456],
+            [16.797, 16.756, 16.73, 16.749, 16.749],
+            [16.378, 16.328, 16.315, 16.325, 16.337],
+            [16.604, 16.591, 16.575, 16.609, 16.554]
+          ],
+          "round_medians_us": [16.488, 16.658, 16.456, 16.749, 16.328, 16.591],
+          "graph_breaks": 1,
+          "replay_rel_l2": 0.0,
+          "replay_max_abs": 0.000244
+        }
+      },
+      "speedup": 0.624,
+      "ci95_lo": 0.619,
+      "ci95_hi": 0.63,
+      "status": "ACTIVE_WIP",
+      "parity_reference": "canonical_eager_cudagraph",
+      "parity_rel_l2": {
+        "d_logits": 2.1e-05,
+        "task_stats": 0.0,
+        "total_loss": 0.0
+      },
+      "max_rel_l2": 2.1e-05,
+      "alien_trials_us": [26.434, 26.534, 26.081, 25.72, 25.743, 27.292, 27.041, 27.363, 28.432, 26.824, 26.363, 26.702, 26.47, 26.685, 26.026, 26.262, 27.044, 26.394, 26.525, 26.531, 26.362, 26.385, 26.322, 26.39, 26.246, 26.9, 26.309, 26.52, 26.566, 26.657],
+      "pt_trials_us": [16.525, 16.486, 16.492, 16.488, 16.482, 16.686, 16.658, 16.662, 16.646, 16.653, 16.506, 16.472, 16.454, 16.452, 16.456, 16.797, 16.756, 16.73, 16.749, 16.749, 16.378, 16.328, 16.315, 16.325, 16.337, 16.604, 16.591, 16.575, 16.609, 16.554],
+      "alien_round_trials_us": [
+        [26.434, 26.534, 26.081, 25.72, 25.743],
+        [27.292, 27.041, 27.363, 28.432, 26.824],
+        [26.363, 26.702, 26.47, 26.685, 26.026],
+        [26.262, 27.044, 26.394, 26.525, 26.531],
+        [26.362, 26.385, 26.322, 26.39, 26.246],
+        [26.9, 26.309, 26.52, 26.566, 26.657]
+      ],
+      "pt_round_trials_us": [
+        [16.525, 16.486, 16.492, 16.488, 16.482],
+        [16.686, 16.658, 16.662, 16.646, 16.653],
+        [16.506, 16.472, 16.454, 16.452, 16.456],
+        [16.797, 16.756, 16.73, 16.749, 16.749],
+        [16.378, 16.328, 16.315, 16.325, 16.337],
+        [16.604, 16.591, 16.575, 16.609, 16.554]
+      ],
+      "alien_round_medians_us": [26.081, 27.292, 26.47, 26.525, 26.362, 26.566],
+      "pt_round_medians_us": [16.488, 16.658, 16.456, 16.749, 16.328, 16.591]
+    },
+    {
+      "cell": "bce_f32_b10240_t3",
+      "arch": "sm_90",
+      "kernel_backend": "sm_90_ptx",
+      "graph_mechanism": "plan_info_cgraph",
+      "plan_info_checked": true,
+      "cgraph": 1,
+      "cg_patch": 0,
+      "alien_copied_bytes_per_replay": 122932,
+      "trials": 30,
+      "reps": 50,
+      "alien_us": 31.24,
+      "alien_p95_us": 31.91,
+      "pt_us": 18.065,
+      "pt_p95_us": 18.32,
+      "pt_best_arm": "compile_max-autotune-no-cudagraphs_cudagraph",
+      "pt_eager_cg_us": 50.589,
+      "pt_arms": {
+        "eager_cudagraph": {
+          "status": "ok",
+          "us": 50.589,
+          "round_trials_us": [
+            [50.364, 50.329, 50.27, 50.338, 50.333],
+            [50.371, 50.332, 50.339, 50.269, 50.359],
+            [50.592, 50.557, 50.595, 50.528, 50.545],
+            [50.667, 50.649, 50.646, 50.628, 50.607],
+            [50.684, 50.586, 50.63, 50.684, 50.584],
+            [50.879, 50.845, 50.852, 50.82, 50.794]
+          ],
+          "round_medians_us": [50.333, 50.339, 50.557, 50.646, 50.63, 50.845],
+          "graph_breaks": 0,
+          "replay_rel_l2": 0.0,
+          "replay_max_abs": 0.0
+        },
+        "compile_default_cudagraph": {
+          "status": "ok",
+          "us": 18.194,
+          "round_trials_us": [
+            [18.739, 18.722, 18.703, 18.716, 18.703],
+            [18.26, 18.238, 18.239, 18.216, 18.232],
+            [18.173, 18.129, 18.13, 18.131, 18.133],
+            [18.124, 18.088, 18.1, 18.097, 18.093],
+            [18.445, 18.424, 18.409, 18.404, 18.41],
+            [18.013, 17.996, 17.992, 17.983, 17.981]
+          ],
+          "round_medians_us": [18.716, 18.238, 18.131, 18.097, 18.41, 17.992],
+          "graph_breaks": 1,
+          "replay_rel_l2": 0.0,
+          "replay_max_abs": 0.000488
+        },
+        "compile_max-autotune-no-cudagraphs_cudagraph": {
+          "status": "ok",
+          "us": 18.065,
+          "round_trials_us": [
+            [17.595, 17.548, 17.553, 17.574, 17.546],
+            [17.902, 17.894, 17.855, 17.861, 17.867],
+            [18.35, 18.321, 18.318, 18.309, 18.299],
+            [18.259, 18.206, 18.192, 18.228, 18.212],
+            [17.981, 17.925, 17.946, 17.932, 17.923],
+            [18.204, 18.164, 18.163, 18.148, 18.155]
+          ],
+          "round_medians_us": [17.553, 17.867, 18.318, 18.212, 17.932, 18.163],
+          "graph_breaks": 1,
+          "replay_rel_l2": 0.0,
+          "replay_max_abs": 0.000488
+        }
+      },
+      "speedup": 0.578,
+      "ci95_lo": 0.567,
+      "ci95_hi": 0.59,
+      "status": "ACTIVE_WIP",
+      "parity_reference": "canonical_eager_cudagraph",
+      "parity_rel_l2": {
+        "d_logits": 0.0,
+        "task_stats": 0.0,
+        "total_loss": 0.0
+      },
+      "max_rel_l2": 0.0,
+      "alien_trials_us": [31.267, 31.401, 31.002, 31.038, 30.961, 32.138, 31.461, 31.569, 31.37, 31.632, 31.213, 31.084, 30.763, 30.673, 30.793, 31.441, 30.926, 32.621, 31.142, 31.339, 30.42, 30.566, 30.879, 30.564, 30.776, 31.588, 31.492, 31.307, 31.309, 31.399],
+      "pt_trials_us": [17.595, 17.548, 17.553, 17.574, 17.546, 17.902, 17.894, 17.855, 17.861, 17.867, 18.35, 18.321, 18.318, 18.309, 18.299, 18.259, 18.206, 18.192, 18.228, 18.212, 17.981, 17.925, 17.946, 17.932, 17.923, 18.204, 18.164, 18.163, 18.148, 18.155],
+      "alien_round_trials_us": [
+        [31.267, 31.401, 31.002, 31.038, 30.961],
+        [32.138, 31.461, 31.569, 31.37, 31.632],
+        [31.213, 31.084, 30.763, 30.673, 30.793],
+        [31.441, 30.926, 32.621, 31.142, 31.339],
+        [30.42, 30.566, 30.879, 30.564, 30.776],
+        [31.588, 31.492, 31.307, 31.309, 31.399]
+      ],
+      "pt_round_trials_us": [
+        [17.595, 17.548, 17.553, 17.574, 17.546],
+        [17.902, 17.894, 17.855, 17.861, 17.867],
+        [18.35, 18.321, 18.318, 18.309, 18.299],
+        [18.259, 18.206, 18.192, 18.228, 18.212],
+        [17.981, 17.925, 17.946, 17.932, 17.923],
+        [18.204, 18.164, 18.163, 18.148, 18.155]
+      ],
+      "alien_round_medians_us": [31.038, 31.569, 30.793, 31.339, 30.566, 31.399],
+      "pt_round_medians_us": [17.553, 17.867, 18.318, 18.212, 17.932, 18.163]
+    },
+    {
+      "cell": "focal_f32_b4096_t7",
+      "arch": "sm_90",
+      "kernel_backend": "sm_90_ptx",
+      "graph_mechanism": "plan_info_cgraph",
+      "plan_info_checked": true,
+      "cgraph": 1,
+      "cg_patch": 0,
+      "alien_copied_bytes_per_replay": 114804,
+      "trials": 30,
+      "reps": 50,
+      "alien_us": 26.073,
+      "alien_p95_us": 26.623,
+      "pt_us": 15.016,
+      "pt_p95_us": 15.509,
+      "pt_best_arm": "compile_max-autotune-no-cudagraphs_cudagraph",
+      "pt_eager_cg_us": 65.133,
+      "pt_arms": {
+        "eager_cudagraph": {
+          "status": "ok",
+          "us": 65.133,
+          "round_trials_us": [
+            [65.417, 65.267, 65.217, 65.263, 65.225],
+            [65.345, 65.363, 65.364, 65.337, 65.315],
+            [64.866, 64.897, 64.829, 64.844, 64.848],
+            [64.974, 64.979, 64.936, 64.909, 64.951],
+            [65.359, 65.386, 65.349, 65.343, 65.354],
+            [65.05, 64.989, 64.99, 65.036, 65.012]
+          ],
+          "round_medians_us": [65.263, 65.345, 64.848, 64.951, 65.354, 65.012],
+          "graph_breaks": 0,
+          "replay_rel_l2": 0.0,
+          "replay_max_abs": 0.0
+        },
+        "compile_default_cudagraph": {
+          "status": "ok",
+          "us": 15.895,
+          "round_trials_us": [
+            [15.992, 15.979, 15.965, 15.965, 15.942],
+            [15.541, 15.514, 15.513, 15.505, 15.503],
+            [15.848, 15.842, 15.839, 15.823, 15.827],
+            [16.221, 16.202, 16.179, 16.165, 16.16],
+            [15.791, 15.789, 15.768, 15.775, 15.772],
+            [16.287, 16.266, 16.241, 16.244, 16.25]
+          ],
+          "round_medians_us": [15.965, 15.513, 15.839, 16.179, 15.775, 16.25],
+          "graph_breaks": 1,
+          "replay_rel_l2": 0.0,
+          "replay_max_abs": 0.000244
+        },
+        "compile_max-autotune-no-cudagraphs_cudagraph": {
+          "status": "ok",
+          "us": 15.016,
+          "round_trials_us": [
+            [14.952, 14.921, 14.927, 14.928, 14.918],
+            [15.354, 15.334, 15.323, 15.315, 15.323],
+            [14.911, 14.874, 14.881, 14.868, 14.877],
+            [15.067, 15.057, 15.038, 15.032, 15.039],
+            [15.557, 15.509, 15.482, 15.503, 15.508],
+            [15.0, 14.968, 14.956, 14.952, 14.948]
+          ],
+          "round_medians_us": [14.927, 15.323, 14.877, 15.039, 15.508, 14.956],
+          "graph_breaks": 1,
+          "replay_rel_l2": 0.0,
+          "replay_max_abs": 0.000488
+        }
+      },
+      "speedup": 0.576,
+      "ci95_lo": 0.566,
+      "ci95_hi": 0.59,
+      "status": "ACTIVE_WIP",
+      "parity_reference": "canonical_eager_cudagraph",
+      "parity_rel_l2": {
+        "d_logits": 0.0,
+        "task_stats": 0.0,
+        "total_loss": 0.0
+      },
+      "max_rel_l2": 0.0,
+      "alien_trials_us": [26.06, 25.697, 25.74, 25.88, 25.607, 26.68, 25.615, 26.007, 26.266, 26.037, 26.411, 26.385, 26.503, 26.553, 26.365, 26.204, 26.127, 26.388, 26.087, 26.273, 26.026, 26.044, 26.169, 27.147, 26.122, 25.784, 25.724, 25.647, 25.679, 25.767],
+      "pt_trials_us": [14.952, 14.921, 14.927, 14.928, 14.918, 15.354, 15.334, 15.323, 15.315, 15.323, 14.911, 14.874, 14.881, 14.868, 14.877, 15.067, 15.057, 15.038, 15.032, 15.039, 15.557, 15.509, 15.482, 15.503, 15.508, 15.0, 14.968, 14.956, 14.952, 14.948],
+      "alien_round_trials_us": [
+        [26.06, 25.697, 25.74, 25.88, 25.607],
+        [26.68, 25.615, 26.007, 26.266, 26.037],
+        [26.411, 26.385, 26.503, 26.553, 26.365],
+        [26.204, 26.127, 26.388, 26.087, 26.273],
+        [26.026, 26.044, 26.169, 27.147, 26.122],
+        [25.784, 25.724, 25.647, 25.679, 25.767]
+      ],
+      "pt_round_trials_us": [
+        [14.952, 14.921, 14.927, 14.928, 14.918],
+        [15.354, 15.334, 15.323, 15.315, 15.323],
+        [14.911, 14.874, 14.881, 14.868, 14.877],
+        [15.067, 15.057, 15.038, 15.032, 15.039],
+        [15.557, 15.509, 15.482, 15.503, 15.508],
+        [15.0, 14.968, 14.956, 14.952, 14.948]
+      ],
+      "alien_round_medians_us": [25.74, 26.037, 26.411, 26.204, 26.122, 25.724],
+      "pt_round_medians_us": [14.927, 15.323, 14.877, 15.039, 15.508, 14.956]
+    },
+    {
+      "cell": "focal_bf16_b4096_t8",
+      "arch": "sm_90",
+      "kernel_backend": "sm_90_ptx",
+      "graph_mechanism": "plan_info_cgraph",
+      "plan_info_checked": true,
+      "cgraph": 1,
+      "cg_patch": 0,
+      "alien_copied_bytes_per_replay": 65668,
+      "trials": 30,
+      "reps": 50,
+      "alien_us": 26.553,
+      "alien_p95_us": 26.988,
+      "pt_us": 16.727,
+      "pt_p95_us": 16.975,
+      "pt_best_arm": "compile_max-autotune-no-cudagraphs_cudagraph",
+      "pt_eager_cg_us": 78.315,
+      "pt_arms": {
+        "eager_cudagraph": {
+          "status": "ok",
+          "us": 78.315,
+          "round_trials_us": [
+            [78.339, 78.315, 78.284, 78.305, 78.3],
+            [78.165, 78.157, 78.136, 78.14, 78.163],
+            [78.354, 78.321, 78.321, 78.315, 78.312],
+            [78.401, 78.369, 78.375, 78.385, 78.355],
+            [78.058, 78.012, 78.025, 78.029, 78.022],
+            [78.401, 78.365, 78.372, 78.367, 78.381]
+          ],
+          "round_medians_us": [78.305, 78.157, 78.321, 78.375, 78.025, 78.372],
+          "graph_breaks": 0,
+          "replay_rel_l2": 0.0,
+          "replay_max_abs": 0.0
+        },
+        "compile_default_cudagraph": {
+          "status": "ok",
+          "us": 17.294,
+          "round_trials_us": [
+            [17.281, 17.268, 17.261, 17.254, 17.25],
+            [17.635, 17.623, 17.608, 17.624, 17.604],
+            [17.342, 17.312, 17.309, 17.306, 17.308],
+            [17.233, 17.18, 17.197, 17.249, 17.195],
+            [17.398, 17.366, 17.368, 17.362, 17.37],
+            [17.213, 17.174, 17.173, 17.19, 17.181]
+          ],
+          "round_medians_us": [17.261, 17.623, 17.309, 17.197, 17.368, 17.181],
+          "graph_breaks": 1,
+          "replay_rel_l2": 0.0,
+          "replay_max_abs": 0.000244
+        },
+        "compile_max-autotune-no-cudagraphs_cudagraph": {
+          "status": "ok",
+          "us": 16.727,
+          "round_trials_us": [
+            [16.664, 16.622, 16.632, 16.61, 16.612],
+            [16.514, 16.492, 16.485, 16.477, 16.488],
+            [16.771, 16.745, 16.732, 16.728, 16.726],
+            [16.984, 16.949, 16.946, 16.937, 16.958],
+            [16.756, 16.72, 16.701, 16.698, 16.697],
+            [16.964, 16.915, 16.92, 16.898, 16.985]
+          ],
+          "round_medians_us": [16.622, 16.488, 16.732, 16.949, 16.701, 16.92],
+          "graph_breaks": 1,
+          "replay_rel_l2": 0.0,
+          "replay_max_abs": 0.000244
+        }
+      },
+      "speedup": 0.63,
+      "ci95_lo": 0.624,
+      "ci95_hi": 0.637,
+      "status": "ACTIVE_WIP",
+      "parity_reference": "canonical_eager_cudagraph",
+      "parity_rel_l2": {
+        "d_logits": 3.8e-05,
+        "task_stats": 0.0,
+        "total_loss": 0.0
+      },
+      "max_rel_l2": 3.8e-05,
+      "alien_trials_us": [26.208, 26.274, 26.545, 26.537, 26.569, 26.639, 27.249, 26.73, 26.136, 26.122, 26.662, 26.693, 26.892, 26.341, 26.442, 27.067, 26.594, 26.561, 26.577, 26.627, 26.379, 26.346, 26.144, 26.412, 26.079, 26.472, 26.569, 26.625, 26.656, 26.523],
+      "pt_trials_us": [16.664, 16.622, 16.632, 16.61, 16.612, 16.514, 16.492, 16.485, 16.477, 16.488, 16.771, 16.745, 16.732, 16.728, 16.726, 16.984, 16.949, 16.946, 16.937, 16.958, 16.756, 16.72, 16.701, 16.698, 16.697, 16.964, 16.915, 16.92, 16.898, 16.985],
+      "alien_round_trials_us": [
+        [26.208, 26.274, 26.545, 26.537, 26.569],
+        [26.639, 27.249, 26.73, 26.136, 26.122],
+        [26.662, 26.693, 26.892, 26.341, 26.442],
+        [27.067, 26.594, 26.561, 26.577, 26.627],
+        [26.379, 26.346, 26.144, 26.412, 26.079],
+        [26.472, 26.569, 26.625, 26.656, 26.523]
+      ],
+      "pt_round_trials_us": [
+        [16.664, 16.622, 16.632, 16.61, 16.612],
+        [16.514, 16.492, 16.485, 16.477, 16.488],
+        [16.771, 16.745, 16.732, 16.728, 16.726],
+        [16.984, 16.949, 16.946, 16.937, 16.958],
+        [16.756, 16.72, 16.701, 16.698, 16.697],
+        [16.964, 16.915, 16.92, 16.898, 16.985]
+      ],
+      "alien_round_medians_us": [26.537, 26.639, 26.662, 26.594, 26.346, 26.569],
+      "pt_round_medians_us": [16.622, 16.488, 16.732, 16.949, 16.701, 16.92]
+    },
+    {
+      "cell": "focal_f32_b10240_t3",
+      "arch": "sm_90",
+      "kernel_backend": "sm_90_ptx",
+      "graph_mechanism": "plan_info_cgraph",
+      "plan_info_checked": true,
+      "cgraph": 1,
+      "cg_patch": 0,
+      "alien_copied_bytes_per_replay": 122932,
+      "trials": 30,
+      "reps": 50,
+      "alien_us": 30.8,
+      "alien_p95_us": 31.069,
+      "pt_us": 16.164,
+      "pt_p95_us": 16.24,
+      "pt_best_arm": "compile_max-autotune-no-cudagraphs_cudagraph",
+      "pt_eager_cg_us": 67.403,
+      "pt_arms": {
+        "eager_cudagraph": {
+          "status": "ok",
+          "us": 67.403,
+          "round_trials_us": [
+            [67.444, 67.437, 67.462, 67.427, 67.484],
+            [67.423, 67.416, 67.37, 67.376, 67.392],
+            [67.404, 67.402, 67.428, 67.4, 67.453],
+            [67.309, 67.272, 67.265, 67.309, 67.32],
+            [67.676, 67.635, 67.615, 67.6, 67.616],
+            [67.154, 67.214, 67.196, 67.183, 67.172]
+          ],
+          "round_medians_us": [67.444, 67.392, 67.404, 67.309, 67.616, 67.183],
+          "graph_breaks": 0,
+          "replay_rel_l2": 0.0,
+          "replay_max_abs": 0.0
+        },
+        "compile_default_cudagraph": {
+          "status": "ok",
+          "us": 16.771,
+          "round_trials_us": [
+            [16.805, 16.781, 16.769, 16.762, 16.773],
+            [16.623, 16.596, 16.603, 16.588, 16.592],
+            [16.746, 16.698, 16.688, 16.688, 16.68],
+            [16.928, 16.928, 16.929, 16.876, 16.893],
+            [16.815, 16.772, 16.764, 16.771, 16.767],
+            [16.854, 16.822, 16.83, 16.818, 16.84]
+          ],
+          "round_medians_us": [16.773, 16.596, 16.688, 16.928, 16.771, 16.83],
+          "graph_breaks": 1,
+          "replay_rel_l2": 0.0,
+          "replay_max_abs": 0.000977
+        },
+        "compile_max-autotune-no-cudagraphs_cudagraph": {
+          "status": "ok",
+          "us": 16.164,
+          "round_trials_us": [
+            [16.239, 16.198, 16.206, 16.173, 16.175],
+            [16.241, 16.199, 16.206, 16.202, 16.211],
+            [16.243, 16.211, 16.207, 16.197, 16.199],
+            [16.139, 16.125, 16.117, 16.109, 16.132],
+            [15.974, 15.949, 15.943, 15.946, 15.969],
+            [16.155, 16.12, 16.107, 16.102, 16.135]
+          ],
+          "round_medians_us": [16.198, 16.206, 16.207, 16.125, 15.949, 16.12],
+          "graph_breaks": 1,
+          "replay_rel_l2": 0.0,
+          "replay_max_abs": 0.000977
+        }
+      },
+      "speedup": 0.525,
+      "ci95_lo": 0.521,
+      "ci95_hi": 0.527,
+      "status": "ACTIVE_WIP",
+      "parity_reference": "canonical_eager_cudagraph",
+      "parity_rel_l2": {
+        "d_logits": 0.0,
+        "task_stats": 0.0,
+        "total_loss": 0.0
+      },
+      "max_rel_l2": 0.0,
+      "alien_trials_us": [30.71, 30.719, 30.862, 30.735, 30.801, 30.585, 31.028, 30.914, 30.984, 30.851, 30.732, 30.502, 30.799, 31.001, 30.879, 30.867, 30.732, 31.135, 30.713, 30.445, 30.552, 30.364, 30.125, 30.541, 30.566, 31.046, 31.02, 30.963, 31.087, 31.004],
+      "pt_trials_us": [16.239, 16.198, 16.206, 16.173, 16.175, 16.241, 16.199, 16.206, 16.202, 16.211, 16.243, 16.211, 16.207, 16.197, 16.199, 16.139, 16.125, 16.117, 16.109, 16.132, 15.974, 15.949, 15.943, 15.946, 15.969, 16.155, 16.12, 16.107, 16.102, 16.135],
+      "alien_round_trials_us": [
+        [30.71, 30.719, 30.862, 30.735, 30.801],
+        [30.585, 31.028, 30.914, 30.984, 30.851],
+        [30.732, 30.502, 30.799, 31.001, 30.879],
+        [30.867, 30.732, 31.135, 30.713, 30.445],
+        [30.552, 30.364, 30.125, 30.541, 30.566],
+        [31.046, 31.02, 30.963, 31.087, 31.004]
+      ],
+      "pt_round_trials_us": [
+        [16.239, 16.198, 16.206, 16.173, 16.175],
+        [16.241, 16.199, 16.206, 16.202, 16.211],
+        [16.243, 16.211, 16.207, 16.197, 16.199],
+        [16.139, 16.125, 16.117, 16.109, 16.132],
+        [15.974, 15.949, 15.943, 15.946, 15.969],
+        [16.155, 16.12, 16.107, 16.102, 16.135]
+      ],
+      "alien_round_medians_us": [30.735, 30.914, 30.799, 30.732, 30.541, 31.02],
+      "pt_round_medians_us": [16.198, 16.206, 16.207, 16.125, 15.949, 16.12]
+    }
   ]
 }
