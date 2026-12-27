@@ -644,24 +644,25 @@
               (let* ((sf (pow2-scale-factors mx)) (sd (scale-f64-vec-2step d (at sf 0) (at sf 1))))
                 (finite-or (scale-f64-2step (f64sqrt (f64-vec-dot sd sd)) (at sf 2) (at sf 3)) "linalg: overflow in mat-norm-fro"))))))))
 
-  ;; Sums |data[off + j]| across row j = 0..cols-1.
-  (def- row-abs-sum ((d f64-vec) (off i64) (j i64) (cols i64) (acc f64)) -> f64
-    (if (fx>= j cols)
-      acc
-      (row-abs-sum d off (fx+ j 1) cols (f64+ acc (f64-abs (f64-vec-ref d (fx+ off j)))))))
+  ;; Loads |d[p]| without a branch (+0.0 for either zero), so random signs cannot stall the row sums.
+  (defmacro abs-lane (d p)
+    `(let* ((x# (f64-vec-ref ,d ,p)) (nx# (f64- 0.0 x#))) (if (f64< nx# x#) x# nx#)))
 
-  ;; Computes max_i sum_j |A[i, j]| over rows i = 0..rows-1.
-  (def- norm-inf-loop ((d f64-vec) (i i64) (rows i64) (cols i64) (best f64)) -> f64
-    (if (fx>= i rows)
-      best
-      (let ((rs (row-abs-sum d (fx* i cols) 0 cols 0.0)))
-        (norm-inf-loop d (fx+ i 1) rows cols (if (f64> rs best) rs best)))))
+  ;; Computes max_i sum_j |A[i, j]| two rows at a time, summing each row left to right: p walks the first row up to e and
+  ;; the second row starts st lanes later. An odd last row pairs with itself.
+  (def- norm-inf-loop ((d &f64-vec) (p i64) (e i64) (st i64) (cols i64) (s0 f64) (s1 f64) (best f64)) -> f64
+    (if (fx< p e)
+      (norm-inf-loop d (fx+ p 1) e st cols (f64+ s0 (abs-lane d p)) (f64+ s1 (abs-lane d (fx+ p st))) best)
+      (let* ((b0 (if (f64> s0 best) s0 best)) (b1 (if (f64> s1 b0) s1 b0)) (q (fx+ p st)) (left (fx- (f64-vec-len d) q)))
+        (if (fx<= left 0)
+          b1
+          (norm-inf-loop d q (fx+ q cols) (if (fx> left cols) cols 0) cols 0.0 0.0 b1)))))
 
   ;; Returns the infinity norm (maximum absolute row sum) of A (Err on overflow).
   (def mat-norm-inf ((a Matrix)) -> (res/Result f64 str)
     (with-mat a tot
       (if (fx= tot 0) (res/Ok 0.0)
-        (finite-or (norm-inf-loop (matrix-data a) 0 (matrix-rows a) (matrix-cols a) 0.0) "linalg: overflow in mat-norm-inf"))))
+        (finite-or (norm-inf-loop (matrix-data a) 0 0 0 (matrix-cols a) 0.0 0.0 0.0) "linalg: overflow in mat-norm-inf"))))
 
   ;; Sums diagonal entries A[i, i] for i in [0, n).
   (def- trace-loop ((d f64-vec) (i i64) (n i64) (acc f64)) -> f64

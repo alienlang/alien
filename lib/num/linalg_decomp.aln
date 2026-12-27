@@ -201,84 +201,43 @@
       (let ((cj (fx+ coff j)))
         (lu-axpy1-self! (f64-vec-set v cj (f64+ (f64-vec-ref v cj) (f64* (f64-vec-ref v (fx+ lcoff j)) a0))) coff lcoff a0 (fx+ j 1) w))))
 
-  ;; Single-latch BCE 4x4 register-blocked extract of 4 panel columns [c..c+3] over rows [r..r4) into col-major cpan.
-  (def- lu-ext4-rows ((lu &f64-vec) (dst !f64-vec) (r i64) (r4 i64) (sbase i64) (d0-base i64) (ch i64) (n i64)) -> !f64-vec
-    (if (fx>= r r4) dst
-      (let* ((s0 (fx+ sbase (fx* r n))) (s1 (fx+ s0 n)) (s2 (fx+ s1 n)) (s3 (fx+ s2 n))
-             (d0 (fx+ d0-base r)) (d1 (fx+ d0 ch)) (d2 (fx+ d1 ch)) (d3 (fx+ d2 ch))
-             (a00 (f64-vec-ref lu s0)) (a10 (f64-vec-ref lu s1)) (a20 (f64-vec-ref lu s2)) (a30 (f64-vec-ref lu s3))
-             ((m1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst d0 a00) (fx+ d0 1) a10) (fx+ d0 2) a20) (fx+ d0 3) a30))
-             (a01 (f64-vec-ref lu (fx+ s0 1))) (a11 (f64-vec-ref lu (fx+ s1 1))) (a21 (f64-vec-ref lu (fx+ s2 1))) (a31 (f64-vec-ref lu (fx+ s3 1)))
-             ((m2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m1 d1 a01) (fx+ d1 1) a11) (fx+ d1 2) a21) (fx+ d1 3) a31))
-             (a02 (f64-vec-ref lu (fx+ s0 2))) (a12 (f64-vec-ref lu (fx+ s1 2))) (a22 (f64-vec-ref lu (fx+ s2 2))) (a32 (f64-vec-ref lu (fx+ s3 2)))
-             ((m3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m2 d2 a02) (fx+ d2 1) a12) (fx+ d2 2) a22) (fx+ d2 3) a32))
-             (a03 (f64-vec-ref lu (fx+ s0 3))) (a13 (f64-vec-ref lu (fx+ s1 3))) (a23 (f64-vec-ref lu (fx+ s2 3))) (a33 (f64-vec-ref lu (fx+ s3 3)))
-             ((m4 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m3 d3 a03) (fx+ d3 1) a13) (fx+ d3 2) a23) (fx+ d3 3) a33)))
-        (lu-ext4-rows lu m4 (fx+ r 4) r4 sbase d0-base ch n))))
+  ;; Copies one source row into a column-major panel tile.
+  (def- panel-row ((src &f64-vec) (dst !f64-vec) (m i64) (roff i64) (r i64) (c i64) (c1 i64)) -> !f64-vec
+    (if (fx>= c c1)
+      dst
+      (panel-row src
+        (f64-vec-set dst (fx+ (fx* c m) r) (f64-vec-ref src (fx+ roff c)))
+        m roff r (fx+ c 1) c1)))
 
-  ;; Scalar single-column extract for edge rows/cols in lu-extract-cpan.
-  (def- lu-ext1-col ((lu &f64-vec) (dst !f64-vec) (r i64) (h i64) (sbase i64) (dbase i64) (n i64)) -> !f64-vec
-    (if (fx>= r h) dst
-      (lu-ext1-col lu (f64-vec-set dst (fx+ dbase r) (f64-vec-ref lu (fx+ sbase (fx* r n)))) (fx+ r 1) h sbase dbase n)))
+  ;; Copies four source rows into adjacent destination lanes, one column per step.
+  (def- panel-rows4 ((dst !f64-vec) (src &f64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64)
+                     (r i64) (c i64) (c1 i64) (m i64)) -> !f64-vec
+    (if (fx>= c c1)
+      dst
+      (let* ((d (fx+ (fx* c m) r))
+             ((out !f64-vec) (f64-vec-set
+                               (f64-vec-set (f64-vec-set (f64-vec-set dst d (f64-vec-ref src (fx+ s0 c)))
+                                 (fx+ d 1) (f64-vec-ref src (fx+ s1 c))) (fx+ d 2) (f64-vec-ref src (fx+ s2 c)))
+                               (fx+ d 3) (f64-vec-ref src (fx+ s3 c)))))
+        (panel-rows4 out src s0 s1 s2 s3 r (fx+ c 1) c1 m))))
 
-  ;; Extracts h x pb panel from lu[k0..k0+h, k0..k0+pb) into pb x ch column-major cpan via BCE 4x4 strips.
-  (def- lu-extract-cpan ((lu &f64-vec) (dst !f64-vec) (k0 i64) (c i64) (h i64) (ch i64) (pb i64) (n i64)) -> !f64-vec
+  ;; Copies one tile transposed: dst[db + c*m + r] = src[sb + r*n + c] for r in [r..r1), c in [c0..c1).
+  ;; LU uses it to move panels between row-major lu and column-major cpan.
+  (def- panel-tile ((src &f64-vec) (dst !f64-vec) (sb i64) (db i64) (m i64) (n i64) (r i64) (r1 i64) (c0 i64) (c1 i64)) -> !f64-vec
     (cond
-      ((fx<= (fx+ c 4) pb)
-       (let* ((r4 (fxand h -4)) (sb (fx+ (fx* k0 n) (fx+ k0 c))) (db (fx* c ch))
-              ((d1 !f64-vec) (if (fx> r4 0) (lu-ext4-rows lu dst 0 r4 sb db ch n) dst))
-              ((d2 !f64-vec) (if (fx< r4 h)
-                               (lu-ext1-col lu (lu-ext1-col lu (lu-ext1-col lu (lu-ext1-col lu d1 r4 h sb db n)
-                                 r4 h (fx+ sb 1) (fx+ db ch) n) r4 h (fx+ sb 2) (fx+ db (fxshl ch 1)) n)
-                                 r4 h (fx+ sb 3) (fx+ db (fx* 3 ch)) n) d1)))
-         (lu-extract-cpan lu d2 k0 (fx+ c 4) h ch pb n)))
-      ((fx< c pb)
-       (lu-extract-cpan lu (lu-ext1-col lu dst 0 h (fx+ (fx* k0 n) (fx+ k0 c)) (fx* c ch) n) k0 (fx+ c 1) h ch pb n))
-      (t dst)))
+      ((fx>= r r1) dst)
+      ((fx> (fx+ r 4) r1)
+       (panel-tile src (panel-row src dst m (fx+ sb (fx* r n)) (fx+ db r) c0 c1) sb db m n (fx+ r 1) r1 c0 c1))
+      (t (let* ((s0 (fx+ sb (fx* r n))) (s1 (fx+ s0 n)) (s2 (fx+ s1 n)) (s3 (fx+ s2 n))
+                ((out !f64-vec) (panel-rows4 dst src s0 s1 s2 s3 (fx+ db r) c0 c1 m)))
+           (panel-tile src out sb db m n (fx+ r 4) r1 c0 c1)))))
 
-  ;; Single-latch BCE 4x4 register-blocked writeback of 4 panel columns [c..c+3] over rows [r..r4) into row-major lu.
-  (def- lu-wri4-rows ((cpan &f64-vec) (lu !f64-vec) (r i64) (r4 i64) (s0-base i64) (dbase i64) (ch i64) (n i64)) -> !f64-vec
-    (if (fx>= r r4) lu
-      (let* ((s0 (fx+ s0-base r)) (s1 (fx+ s0 ch)) (s2 (fx+ s1 ch)) (s3 (fx+ s2 ch))
-             (d0 (fx+ dbase (fx* r n))) (d1 (fx+ d0 n)) (d2 (fx+ d1 n)) (d3 (fx+ d2 n))
-             (a00 (f64-vec-ref cpan s0)) (a01 (f64-vec-ref cpan s1)) (a02 (f64-vec-ref cpan s2)) (a03 (f64-vec-ref cpan s3))
-             ((m1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set lu d0 a00) (fx+ d0 1) a01) (fx+ d0 2) a02) (fx+ d0 3) a03))
-             (a10 (f64-vec-ref cpan (fx+ s0 1))) (a11 (f64-vec-ref cpan (fx+ s1 1))) (a12 (f64-vec-ref cpan (fx+ s2 1))) (a13 (f64-vec-ref cpan (fx+ s3 1)))
-             ((m2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m1 d1 a10) (fx+ d1 1) a11) (fx+ d1 2) a12) (fx+ d1 3) a13))
-             (a20 (f64-vec-ref cpan (fx+ s0 2))) (a21 (f64-vec-ref cpan (fx+ s1 2))) (a22 (f64-vec-ref cpan (fx+ s2 2))) (a23 (f64-vec-ref cpan (fx+ s3 2)))
-             ((m3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m2 d2 a20) (fx+ d2 1) a21) (fx+ d2 2) a22) (fx+ d2 3) a23))
-             (a30 (f64-vec-ref cpan (fx+ s0 3))) (a31 (f64-vec-ref cpan (fx+ s1 3))) (a32 (f64-vec-ref cpan (fx+ s2 3))) (a33 (f64-vec-ref cpan (fx+ s3 3)))
-             ((m4 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m3 d3 a30) (fx+ d3 1) a31) (fx+ d3 2) a32) (fx+ d3 3) a33)))
-        (lu-wri4-rows cpan m4 (fx+ r 4) r4 s0-base dbase ch n))))
-
-  ;; Scalar single-column writeback for edge rows/cols in lu-write-cpan.
-  (def- lu-wri1-col ((cpan &f64-vec) (lu !f64-vec) (r i64) (h i64) (sbase i64) (dbase i64) (n i64)) -> !f64-vec
-    (if (fx>= r h) lu
-      (lu-wri1-col cpan (f64-vec-set lu (fx+ dbase (fx* r n)) (f64-vec-ref cpan (fx+ sbase r))) (fx+ r 1) h sbase dbase n)))
-
-  ;; Writes one 16-row L1D-hot band [r0..r1) across all pb columns of cpan back into row-major lu (1 cache pass per line).
-  (def- lu-write-band ((cpan &f64-vec) (lu !f64-vec) (k0 i64) (c i64) (r0 i64) (r1 i64) (r4 i64) (ch i64) (pb i64) (n i64)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ c 4) pb)
-       (let* ((sb (fx* c ch)) (db (fx+ (fx* k0 n) (fx+ k0 c)))
-              ((l1 !f64-vec) (if (fx> r4 r0) (lu-wri4-rows cpan lu r0 r4 sb db ch n) lu))
-              ((l2 !f64-vec) (if (fx< r4 r1)
-                               (lu-wri1-col cpan (lu-wri1-col cpan (lu-wri1-col cpan (lu-wri1-col cpan l1 r4 r1 sb db n)
-                                 r4 r1 (fx+ sb ch) (fx+ db 1) n) r4 r1 (fx+ sb (fxshl ch 1)) (fx+ db 2) n)
-                                 r4 r1 (fx+ sb (fx* 3 ch)) (fx+ db 3) n) l1)))
-         (lu-write-band cpan l2 k0 (fx+ c 4) r0 r1 r4 ch pb n)))
-      ((fx< c pb)
-       (lu-write-band cpan (lu-wri1-col cpan lu r0 r1 (fx* c ch) (fx+ (fx* k0 n) (fx+ k0 c)) n)
-         k0 (fx+ c 1) r0 r1 r4 ch pb n))
-      (t lu)))
-
-  ;; Writes pb x ch column-major cpan back into flat lu[k0..k0+h, k0..k0+pb) in 16-row L1D-hot tiles.
+  ;; Writes pb x ch column-major cpan back into flat lu[k0..k0+h, k0..k0+pb) in L1D-hot bands of 32 rows.
   (def- lu-write-cpan ((cpan &f64-vec) (lu !f64-vec) (k0 i64) (r0 i64) (h i64) (ch i64) (pb i64) (n i64)) -> !f64-vec
     (if (fx>= r0 h)
       lu
-      (let* ((r1 (let ((e (fx+ r0 16))) (if (fx< e h) e h)))
-             (r4 (fx+ r0 (fxand (fx- r1 r0) -4))))
-        (lu-write-cpan cpan (lu-write-band cpan lu k0 0 r0 r1 r4 ch pb n) k0 r1 h ch pb n))))
+      (let ((r1 (let ((e (fx+ r0 32))) (if (fx< e h) e h))))
+        (lu-write-cpan cpan (panel-tile cpan lu 0 (fx+ (fx* k0 n) k0) n ch 0 pb r0 r1) k0 r1 h ch pb n))))
 
   ;; Pads column stride ch by +8 when h is a multiple of 32 (preserves 64B stride spacing and avoids L1D set conflicts).
   (def- lu-pad-h ((h i64)) -> i64
@@ -421,7 +380,7 @@
            ((fx>= p pb)
             (let* ((nh (fx- n k1)) (nch (lu-pad-h nh)) (npb (lu-panel-width nh))
                    (np1 (if (fx< npb 4) npb 4))
-                   ((cp0 !f64-vec) (lu-extract-cpan lu cpan k1 0 nh nch npb n)))
+                   ((cp0 !f64-vec) (panel-tile lu cpan (fx+ (fx* k1 n) k1) 0 nch n 0 nh 0 npb)))
               (lu-factor-panel 0 lu cp0 u8 lpiv piv sgn 0 0 np1 0 k1 npb nh nch n)))
            ((fx>= sub w)
             (lu-factor-panel 3 lu cpan u8 lpiv piv sgn (fx+ p 8) p0 p1 0 k0 pb h ch n))
@@ -517,7 +476,7 @@
                    (cpan-sz (let ((c1 (fx* (fx+ n 8) pb))) (if (fx> c1 576) c1 576)))
                    ((cpan-raw !f64-vec) (f64-vec-make cpan-sz 0.0))
                    ((lu0 !f64-vec) (f64-vec-scale ad 1.0))
-                   ((cpan0 !f64-vec) (lu-extract-cpan lu0 cpan-raw 0 0 n ch pb n)))
+                   ((cpan0 !f64-vec) (panel-tile lu0 cpan-raw 0 0 ch n 0 n 0 pb)))
               (lu-factor-panel 0 lu0 cpan0 u8 lpiv0 piv0 1 0 0 p1 0 0 pb n ch n))))))))
 
   ;; Computes partial-pivoting LU factorization P*A = L*U for any finite square matrix (singular allowed).
@@ -536,29 +495,23 @@
              (res/Ok (make-lufactor n (lc/make-matrix n n ldata) (lc/make-matrix n n udata)
                        (luraw-piv raw) (luraw-sign raw)))))))))
 
-  ;; Permutes RHS vector w[k] = b[piv[k]] into dst.
-  (def- perm-gather ((b &f64-vec) (piv i64-vec) (dst !f64-vec) (k i64) (n i64)) -> !f64-vec
-    (if (fx>= k n)
-      dst
-      (perm-gather b piv (f64-vec-set dst k (f64-vec-ref b (i64-vec-ref piv k))) (fx+ k 1) n)))
-
-  ;; In-place unit-lower forward substitution L*y = P*b directly over flat row-major lu.
-  (def- lu-fwd-flat ((lu f64-vec) (x !f64-vec) (i i64) (n i64)) -> !f64-vec
+  ;; In-place unit-lower forward substitution L*y = P*b in one contiguous column at off.
+  (def- lu-fwd-flat ((lu f64-vec) (x !f64-vec) (off i64) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n)
       x
-      (let ((s (flat-dot lu (fx* i n) x 0 0 i 0.0)))
-        (lu-fwd-flat lu (f64-vec-set x i (f64- (f64-vec-ref x i) s)) (fx+ i 1) n))))
+      (let* ((p (fx+ off i)) (s (flat-dot lu (fx* i n) x off 0 i 0.0)))
+        (lu-fwd-flat lu (f64-vec-set x p (f64- (f64-vec-ref x p) s)) off (fx+ i 1) n))))
 
-  ;; In-place upper-triangular backward substitution U*x = y directly over flat row-major lu.
-  (def- lu-bwd-flat ((lu f64-vec) (x !f64-vec) (i i64) (n i64)) -> f64-vec
+  ;; In-place upper-triangular backward substitution U*x = y in one contiguous column at off.
+  (def- lu-bwd-flat ((lu f64-vec) (x !f64-vec) (off i64) (i i64) (n i64)) -> !f64-vec
     (if (fx< i 0)
       x
-      (let* ((ioff (fx* i n))
-             (s (flat-dot lu (fx+ ioff (fx+ i 1)) x (fx+ i 1) 0 (fx- (fx- n 1) i) 0.0)))
-        (lu-bwd-flat lu (f64-vec-set x i (f64/ (f64- (f64-vec-ref x i) s) (f64-vec-ref lu (fx+ ioff i))))
-          (fx- i 1) n))))
+      (let* ((ioff (fx* i n)) (p (fx+ off i))
+             (s (flat-dot lu (fx+ ioff (fx+ i 1)) x (fx+ p 1) 0 (fx- (fx- n 1) i) 0.0)))
+        (lu-bwd-flat lu (f64-vec-set x p (f64/ (f64- (f64-vec-ref x p) s) (f64-vec-ref lu (fx+ ioff i))))
+          off (fx- i 1) n))))
 
-  ;; In-place AVX2 backward substitution R*x = y using column vectors (retained for qr-solve).
+  ;; Back-substitutes R*x = y using R's column vectors.
   (def- lu-bwd-loop ((y !f64-vec) (u-cols (vec f64-vec)) (j i64)) -> f64-vec
     (if (fx< j 0)
       y
@@ -568,16 +521,172 @@
           (lu-bwd-loop (f64-vec-set y j 0.0) u-cols (fx- j 1))
           (lu-bwd-loop (f64-vec-set (f64-vec-axpy (f64- 0.0 xj) ucol y) j xj) u-cols (fx- j 1))))))
 
-  ;; Solves A*x = b using an already-verified non-singular flat LuRaw factorization.
-  (def- lu-solve-raw-vec ((raw LuRaw) (b f64-vec)) -> (res/Result f64-vec str)
-    (let* ((n (luraw-n raw))
-           (lu-d (luraw-lu raw))
-           ((y0 !f64-vec) (perm-gather b (luraw-piv raw) (f64-vec-make n 0.0) 0 n))
-           ((y1 !f64-vec) (lu-fwd-flat lu-d y0 1 n))
-           (x (lu-bwd-flat lu-d y1 (fx- n 1) n)))
-      (if (lc/f64-vec-all-finite-p x)
-        (res/Ok x)
-        (res/Err "linalg: singular or ill-conditioned matrix in lu-solve"))))
+  ;; Copies w columns at j using a 65-lane packed stride. Nonempty piv packs; empty piv unpacks.
+  (def- strip-copy ((src &f64-vec) (dst !f64-vec) (piv i64-vec) (k i64) (n i64) (j i64) (w i64) (cols i64)) -> !f64-vec
+    (if (fx>= k n)
+      dst
+      (let* ((pack (fx> (i64-vec-len piv) 0)) (tile (fx* k 65))
+             (flat (fx+ (fx* (if pack (i64-vec-ref piv k) k) cols) j)))
+        (strip-copy src (copy-slice-off src (if pack flat tile) dst (if pack tile flat) 0 w)
+          piv (fx+ k 1) n j w cols))))
+
+  ;; Subtracts the row 0 total plus four more ordered terms, from adjacent packed rows starting at uo, from row xo of x.
+  (def- strip-finish! ((x !f64-vec) (xo i64) (acc &f64-vec) (uo i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64) (j i64) (w i64)) -> !f64-vec
+    (if (fx>= j w) x
+      (let* ((xj (fx+ xo j)) (uj (fx+ uo j))
+             (s (f64+ (f64+ (f64+ (f64+ (f64-vec-ref acc j) (f64* (f64-vec-ref x uj) a0))
+                                  (f64* (f64-vec-ref x (fx+ uj 65)) a1))
+                            (f64* (f64-vec-ref x (fx+ uj 130)) a2))
+                      (f64* (f64-vec-ref x (fx+ uj 195)) a3))))
+        (strip-finish! (f64-vec-set x xj (f64- (f64-vec-ref x xj) s)) xo acc uo a0 a1 a2 a3 (fx+ j 1) w))))
+
+  ;; Subtracts completed sums from one packed row when no ordered terms remain.
+  (def- strip-sub! ((x !f64-vec) (xo i64) (acc &f64-vec) (j i64) (w i64)) -> !f64-vec
+    (if (fx>= j w) x
+      (let ((p (fx+ xo j)))
+        (strip-sub! (f64-vec-set x p (f64- (f64-vec-ref x p) (f64-vec-ref acc j))) xo acc (fx+ j 1) w))))
+
+  ;; Adds four ordered terms from adjacent packed rows to row 0.
+  (def- strip-axpy4! ((acc !f64-vec) (u &f64-vec) (uoff i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64) (j i64) (w i64)) -> !f64-vec
+    (if (fx>= j w) acc
+      (let* ((uj (fx+ uoff j))
+             (s (f64+ (f64+ (f64+ (f64+ (f64-vec-ref acc j) (f64* (f64-vec-ref u uj) a0))
+                                  (f64* (f64-vec-ref u (fx+ uj 65)) a1))
+                            (f64* (f64-vec-ref u (fx+ uj 130)) a2))
+                      (f64* (f64-vec-ref u (fx+ uj 195)) a3))))
+        (strip-axpy4! (f64-vec-set acc j s) u uoff a0 a1 a2 a3 (fx+ j 1) w))))
+
+  ;; Adds eight ordered terms from every eighth packed row to accumulator row ao.
+  (def- strip-axpy8! ((acc !f64-vec) (ao i64) (from i64) (u &f64-vec) (uo i64)
+                      (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64) (j i64) (w i64)) -> !f64-vec
+    (if (fx>= j w) acc
+      (let* ((aj (fx+ ao j)) (uj (fx+ uo j))
+             (s (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64-vec-ref acc (fx+ from j))
+                (f64* (f64-vec-ref u uj) a0)) (f64* (f64-vec-ref u (fx+ uj 520)) a1))
+                (f64* (f64-vec-ref u (fx+ uj 1040)) a2)) (f64* (f64-vec-ref u (fx+ uj 1560)) a3))
+                (f64* (f64-vec-ref u (fx+ uj 2080)) a4)) (f64* (f64-vec-ref u (fx+ uj 2600)) a5))
+                (f64* (f64-vec-ref u (fx+ uj 3120)) a6)) (f64* (f64-vec-ref u (fx+ uj 3640)) a7))))
+        (strip-axpy8! (f64-vec-set acc aj s) ao from u uo a0 a1 a2 a3 a4 a5 a6 a7 (fx+ j 1) w))))
+
+  ;; Finishes lanes l and l + 1 with up to four terms each and stores their sum at ho.
+  (def- strip-pair! ((acc !f64-vec) (ho i64) (ao i64) (u &f64-vec) (uo i64)
+                     (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64) (j i64) (w i64)) -> !f64-vec
+    (if (fx>= j w) acc
+      (let* ((aj (fx+ ao j)) (uj (fx+ uo j))
+             (s0 (f64+ (f64+ (f64+ (f64+ (f64-vec-ref acc aj)
+                 (f64* (f64-vec-ref u uj) a0)) (f64* (f64-vec-ref u (fx+ uj 520)) a1))
+                 (f64* (f64-vec-ref u (fx+ uj 1040)) a2)) (f64* (f64-vec-ref u (fx+ uj 1560)) a3)))
+             (s1 (f64+ (f64+ (f64+ (f64+ (f64-vec-ref acc (fx+ aj 64))
+                 (f64* (f64-vec-ref u (fx+ uj 65)) a4)) (f64* (f64-vec-ref u (fx+ uj 585)) a5))
+                 (f64* (f64-vec-ref u (fx+ uj 1105)) a6)) (f64* (f64-vec-ref u (fx+ uj 1625)) a7))))
+        (strip-pair! (f64-vec-set acc (fx+ ho j) (f64+ s0 s1)) ho ao u uo a0 a1 a2 a3 a4 a5 a6 a7 (fx+ j 1) w))))
+
+  ;; Adds the eight rows from b on in flat-dot8's pairwise order into row 0.
+  (def- strip-sum8 ((acc !f64-vec) (b i64) (j i64) (w i64)) -> !f64-vec
+    (if (fx>= j w) acc
+      (let* ((p (fx+ b j))
+             (s (f64+ (f64+ (f64+ (f64-vec-ref acc p) (f64-vec-ref acc (fx+ p 64))) (f64+ (f64-vec-ref acc (fx+ p 128)) (f64-vec-ref acc (fx+ p 192))))
+                      (f64+ (f64+ (f64-vec-ref acc (fx+ p 256)) (f64-vec-ref acc (fx+ p 320)))
+                            (f64+ (f64-vec-ref acc (fx+ p 384)) (f64-vec-ref acc (fx+ p 448)))))))
+        (strip-sum8 (f64-vec-set acc j s) b (fx+ j 1) w))))
+
+  ;; Reads LU factor lu[r], or 0.0 from the row end re on. A macro, because a call per factor costs more than the read.
+  (defmacro strip-factor (lu r re)
+    `(let ((r# ,r)) (if (fx< r# ,re) (f64-vec-ref ,lu r#) 0.0)))
+
+  ;; Sums lu[r..m) over eight flat-dot lanes, then lu[m..re) in order (lane 9). Lane 8 reduces the four pairs stored in
+  ;; rows 9, 11, 13 and 15. The first group reads persistent zeros from rows 17 and 18; later groups read the saved lanes.
+  (def- strip-row ((lu &f64-vec) (acc !f64-vec) (x &f64-vec) (r i64) (m i64) (re i64) (u i64) (l i64) (w i64) (first bool)) -> !f64-vec
+    (cond
+      ((fx= l 9)
+       (if (fx>= r re)
+         acc
+         (strip-row lu (strip-axpy4! acc x u (f64-vec-ref lu r) (f64-vec-ref lu (fx+ r 1))
+                         (f64-vec-ref lu (fx+ r 2)) (f64-vec-ref lu (fx+ r 3)) 0 w)
+           x (fx+ r 4) m re (fx+ u 260) 9 w first)))
+      ((or (fx= l 8) (fx>= (fx- r l) m))
+       (strip-row lu (strip-sum8 acc (if (fx= l 8) 576 64) 0 w) x m m re (fx+ u (fx* (fx- m r) 65)) 9 w first))
+      (t
+       (let* ((pair (fx<= (fx- m (fx- r l)) 32)) (q (fx+ r (if pair 1 32))) (ao (fx+ (fx* l 64) 64)) (from (if first 1088 ao))
+              (a0 (strip-factor lu r m)) (a1 (strip-factor lu (fx+ r 8) m))
+              (a2 (strip-factor lu (fx+ r 16) m)) (a3 (strip-factor lu (fx+ r 24) m))
+              (a4 (strip-factor lu q m)) (a5 (strip-factor lu (fx+ q 8) m))
+              (a6 (strip-factor lu (fx+ q 16) m)) (a7 (strip-factor lu (fx+ q 24) m)))
+         (if pair
+           (strip-row lu (strip-pair! acc (fx+ 512 ao) from x u a0 a1 a2 a3 a4 a5 a6 a7 0 w)
+             x (fx+ r 2) m re (fx+ u 130) (fx+ l 2) w first)
+           (let* (((acc1 !f64-vec) (strip-axpy8! acc ao from x u a0 a1 a2 a3 a4 a5 a6 a7 0 w)) (wrap (fx= l 7)) (step (if wrap 57 1)))
+             (strip-row lu acc1 x (fx+ r step) m re (fx+ u (fx* step 65)) (if wrap 0 (fx+ l 1)) w (and first (not wrap)))))))))
+
+  ;; Solves a packed strip in flat-dot order. Only the short, ordered sum needs to clear its accumulator.
+  (def- strip-solve ((lu f64-vec) (x !f64-vec) (acc !f64-vec) (i i64) (n i64) (w i64) (up bool)) -> f64-vec
+    (cond
+      ((fx>= i n) (strip-solve lu x acc (fx- n 1) n w nil))
+      ((fx< i 0) x)
+      (t
+       (let* ((ro (fx* i n)) (lo (if up 0 (fx+ i 1))) (end (if up i n)) (len (fx- end lo)) (short (fx< len 16))
+              (mid (if short lo (fx- end (fxand len 7))))
+              ((acc0 !f64-vec) (if short (wy-zero-buf acc 0 w) acc))
+              (k0 (if (fx= mid end) mid (fx+ mid (fxand (fx- (fx- end mid) 1) -4))))
+              (r (fx+ ro k0)) (re (fx+ ro end)) (xo (fx* i 65))
+              ((acc1 !f64-vec) (strip-row lu acc0 x (fx+ ro lo) (fx+ ro mid) r (fx* lo 65) (if short 9 0) w t))
+              ((x1 !f64-vec) (if (fx= r re) (strip-sub! x xo acc1 0 w)
+                               (strip-finish! x xo acc1 (fx* k0 65) (strip-factor lu r re) (strip-factor lu (fx+ r 1) re)
+                                 (strip-factor lu (fx+ r 2) re) (strip-factor lu (fx+ r 3) re) 0 w))))
+         (strip-solve lu (if up x1 (flat-div! x1 xo 0 w (f64-vec-ref lu (fx+ ro i))))
+           acc1 (if up (fx+ i 1) (fx- i 1)) n w up)))))
+
+  ;; Packs up to four pivoted rows into contiguous RHS columns at a time.
+  (def- transpose-rhs ((b &f64-vec) (out !f64-vec) (piv i64-vec) (i i64) (n i64) (start i64) (cols i64))
+    -> !f64-vec
+    (cond
+      ((fx>= i n) out)
+      ((fx> (fx+ i 4) n)
+       (transpose-rhs b
+         (panel-row b out n (fx+ (fx* (i64-vec-ref piv i) cols) start) i 0 (fx- cols start))
+         piv (fx+ i 1) n start cols))
+      (t
+       (let* ((s0 (fx+ (fx* (i64-vec-ref piv i) cols) start))
+              (s1 (fx+ (fx* (i64-vec-ref piv (fx+ i 1)) cols) start))
+              (s2 (fx+ (fx* (i64-vec-ref piv (fx+ i 2)) cols) start))
+              (s3 (fx+ (fx* (i64-vec-ref piv (fx+ i 3)) cols) start)))
+         (transpose-rhs b (panel-rows4 out b s0 s1 s2 s3 i 0 (fx- cols start) n) piv (fx+ i 4) n start cols)))))
+
+  ;; Solves in place over the transposed RHS, whose columns are already in pivot order.
+  (def- solve-scalar-columns ((lu f64-vec) (bt !f64-vec) (off i64) (n i64) (end i64)) -> f64-vec
+    (if (fx>= off end)
+      bt
+      (solve-scalar-columns lu (lu-bwd-flat lu (lu-fwd-flat lu bt off 1 n) off (fx- n 1) n) (fx+ off n) n end)))
+
+  ;; Solves columns before stop in strips of up to 64. An empty buffer signals a non-finite packed result.
+  (def- solve-strips ((raw LuRaw) (b f64-vec) (out !f64-vec) (j i64) (stop i64) (n i64) (cols i64)) -> !f64-vec
+    (if (fx>= j stop)
+      out
+      (let* ((r (fx- stop j)) (w (if (fx< r 64) r 64))
+             (rows (fx+ n (if (fx< n 17) 4 56)))
+             (y (strip-solve (luraw-lu raw) (strip-copy b (f64-vec-make (fx* rows 65) 0.0) (luraw-piv raw) 0 n j w cols)
+                  (f64-vec-make (if (fx< n 17) 64 1216) 0.0) 1 n w t)))
+        (if (lc/f64-vec-all-finite-p y)
+          (solve-strips raw b (strip-copy y out (i64-vec-make 0 0) 0 n j w cols) (fx+ j w) stop n cols)
+          (f64-vec-make 0 0.0)))))
+
+  ;; Packs strips of 48 to 64 columns, retrying with scalar flat-dot overflow recovery after a non-finite packed result.
+  (def- solve-matrix ((raw LuRaw) (b f64-vec) (n i64) (cols i64)) -> (res/Result lc/Matrix str)
+    (if (lc/u-zero-diag-p (luraw-lu raw) (luraw-ss raw) n)
+      (res/Err "linalg: singular matrix")
+      (let* ((rem (fxand cols 63)) (stop (if (fx>= rem 48) cols (fx- cols rem)))
+             ((packed !f64-vec) (solve-strips raw b (f64-vec-make (if (fx= stop 0) 0 (fx* n cols)) 0.0) 0 stop n cols))
+             (start (if (fx> (f64-vec-len packed) 0) stop 0))
+             (w (fx- cols start)))
+        (if (fx= w 0)
+          (res/Ok (lc/make-matrix n cols packed))
+          (let* ((len (fx* n w))
+                 ((bt !f64-vec) (transpose-rhs b (f64-vec-make len 0.0) (luraw-piv raw) 0 n start cols))
+                 (x (solve-scalar-columns (luraw-lu raw) bt 0 n len)))
+            (if (lc/f64-vec-all-finite-p x)
+              (res/Ok (lc/make-matrix n cols (if (fx= start 0) (lc/transpose-flat x w n)
+                                              (panel-tile x packed 0 start cols n 0 w 0 n))))
+              (res/Err "linalg: singular or ill-conditioned matrix in lu-solve")))))))
 
   ;; Solves linear system A*x = b via partial-pivoting LU (returns Err on singular or mismatched inputs).
   (def lu-solve ((a lc/Matrix) (b f64-vec)) -> (res/Result f64-vec str)
@@ -594,17 +703,11 @@
               (t
                (if (lc/u-zero-diag-p (luraw-lu raw) (luraw-ss raw) n)
                  (res/Err "linalg: singular matrix")
-                 (lu-solve-raw-vec raw b))))))))))
-
-  ;; Solves multi-RHS linear system A*X = B column by column from transposed B.
-  (def- lu-solve-cols ((raw LuRaw) (bt f64-vec) (j i64) (n i64) (nrhs i64) (out (!vec f64-vec)))
-    -> (res/Result (vec f64-vec) str)
-    (if (fx>= j nrhs)
-      (res/Ok out)
-      (let ((bj (lc/copy-f64-into bt (fx* j n) (f64-vec-make n 0.0) 0 0 n)))
-        (match (lu-solve-raw-vec raw bj)
-          ((res/Err msg) (res/Err msg))
-          ((res/Ok xj) (lu-solve-cols raw bt (fx+ j 1) n nrhs (vec-set out j xj)))))))
+                 (let* ((lu (luraw-lu raw)) ((pb !f64-vec) (transpose-rhs b (f64-vec-make n 0.0) (luraw-piv raw) 0 n 0 1))
+                        (x (lu-bwd-flat lu (lu-fwd-flat lu pb 0 1 n) 0 (fx- n 1) n)))
+                   (if (lc/f64-vec-all-finite-p x)
+                     (res/Ok x)
+                     (res/Err "linalg: singular or ill-conditioned matrix in lu-solve"))))))))))))
 
   ;; Solves multi-RHS system A*X = B via LU factorization (B must have a.rows rows).
   (def lu-solve-mat ((a lc/Matrix) (b lc/Matrix)) -> (res/Result lc/Matrix str)
@@ -619,13 +722,7 @@
             (cond
               ((not (fx= (lc/matrix-rows b) n)) (res/Err "linalg: lu-solve-mat row mismatch"))
               ((or (fx= n 0) (fx= nrhs 0)) (res/Ok (lc/make-matrix n nrhs (f64-vec-make 0 0.0))))
-              (t
-               (if (lc/u-zero-diag-p (luraw-lu raw) (luraw-ss raw) n)
-                 (res/Err "linalg: singular matrix")
-                 (let ((bt (lc/transpose-flat (lc/matrix-data b) n nrhs)))
-                   (match (lu-solve-cols raw bt 0 n nrhs (vec-make nrhs (empty-f64v)))
-                     ((res/Err msg) (res/Err msg))
-                     ((res/Ok xcols) (res/Ok (lc/cols-to-mat xcols n nrhs))))))))))))))
+              (t (solve-matrix raw (lc/matrix-data b) n nrhs)))))))))
 
   ;; Computes exact determinant det(A) via LU factorization using overflow-safe mantissa-exponent accumulation.
   (def mat-det ((a lc/Matrix)) -> (res/Result f64 str)
@@ -641,14 +738,7 @@
       ((res/Err msg) (res/Err msg))
       ((res/Ok raw)
         (let ((n (luraw-n raw)))
-          (cond
-            ((fx= n 0) (res/Ok (lc/make-matrix 0 0 (f64-vec-make 0 0.0))))
-            ((lc/u-zero-diag-p (luraw-lu raw) (luraw-ss raw) n)
-             (res/Err "linalg: singular matrix"))
-            (t
-             (match (lu-solve-cols raw (wy-init-eye (f64-vec-make (fx* n n) 0.0) 0 n) 0 n n (vec-make n (empty-f64v)))
-               ((res/Err msg) (res/Err msg))
-               ((res/Ok icols) (res/Ok (lc/cols-to-mat icols n n))))))))))
+          (solve-matrix raw (wy-init-eye (f64-vec-make (fx* n n) 0.0) 0 n) n n)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Blocked Right-Looking Cholesky (Zero-Spill 512-bit AVX-512 / 256-bit AVX2 1x8 Slab)
@@ -1646,23 +1736,17 @@
           (nq (col-norm2 wq)))
       (if (or (not (f64> np 0.0)) (not (f64> nq 0.0)))
         (f64/ 0.0 0.0)
-        (let ((cpq (col-cos-scaled wp np wq nq 0 m 0.0)))
+        (let* ((cpq (col-cos-scaled wp np wq nq 0 m 0.0))
+               (lt (f64< np nq))
+               (r (if lt (f64/ np nq) (f64/ nq np))))
           (cond
             ((not (f64> (fabs cpq) 1.0e-15)) (f64/ 0.0 0.0))
-            ((not (f64< np nq))
-             (let ((r (f64/ nq np)))
-               (if (f64< r 1.0e-16)
-                 (f64- 0.0 (f64* cpq r))
-                 (let* ((tau (f64/ (f64- r (f64/ 1.0 r)) (f64* 2.0 cpq)))
-                        (h (lc/f64-hypot 1.0 tau)))
-                   (if (not (f64< tau 0.0)) (f64/ 1.0 (f64+ tau h)) (f64/ -1.0 (f64- h tau)))))))
+            ((f64< r 1.0e-16) (if lt (f64* cpq r) (f64- 0.0 (f64* cpq r))))
             (t
-             (let ((r (f64/ np nq)))
-               (if (f64< r 1.0e-16)
-                 (f64* cpq r)
-                 (let* ((tau (f64/ (f64- (f64/ 1.0 r) r) (f64* 2.0 cpq)))
-                        (h (lc/f64-hypot 1.0 tau)))
-                   (if (not (f64< tau 0.0)) (f64/ 1.0 (f64+ tau h)) (f64/ -1.0 (f64- h tau))))))))))))
+             (let* ((inv (f64/ 1.0 r))
+                    (tau (f64/ (if lt (f64- inv r) (f64- r inv)) (f64* 2.0 cpq)))
+                    (h (lc/f64-hypot 1.0 tau)))
+               (if (not (f64< tau 0.0)) (f64/ 1.0 (f64+ tau h)) (f64/ -1.0 (f64- h tau))))))))))
 
   ;; One fused FMA pass writes c*a + k*b into fresh d (was scale + axpy, two passes).
   (def- jacobi-rot ((a &f64-vec) (b &f64-vec) (d !f64-vec) (i i64) (n i64) (c f64) (k f64)) -> f64-vec
