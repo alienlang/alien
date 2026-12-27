@@ -5455,7 +5455,9 @@
   (sec (list "dw" "dw_core" "dw_core_a") '((ra run-modes "dw zone pruning at its boundaries --strict-types --caps none" "tests/dw/dw_zone_prune_boundary_test.aln" strict
       "PASS dw_zone_prune_boundary_test 2851530 predicates, 748 spans" all)
     (ra run-modes "dw fast paths over the whole integer domain --strict-types" "tests/dw/dw_wide_domain_test.aln" ("--strict-types")
-      "PASS dw_wide_domain_test 224 queries, 11629 answers at zone edges" all))))
+      "PASS dw_wide_domain_test 224 queries, 11629 answers at zone edges" all)
+    (ra run-modes "dw optimizer and model rules --strict-types" "tests/dw/dw_model_rules_test.aln" ("--strict-types" "--lib-dir" "tests/dw")
+      "PASS dw_model_rules_test" all))))
 
 ;; Section rows, part 6 of 12, in `all` execution order (see section-table).
 (def- section-rows-6 () (!io !fs !exec !dyn !try)

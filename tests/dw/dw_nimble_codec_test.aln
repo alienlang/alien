@@ -391,6 +391,7 @@
   (assert-err (nb/dw-nimble-decode-stripe (buf-set-u32 b-rle 56 99999)) "rle num_runs > elem_count")
   (assert-err (nb/dw-nimble-decode-stripe (buf-set-u32 b-rle 60 0)) "rle run_len == 0")
   (assert-err (nb/dw-nimble-decode-stripe (buf-set-u32 b-rle 60 2147483647)) "rle huge run_len")
+  (assert-err (nb/dw-nimble-decode-stripe (buf-set-u32 b-rle 60 19)) "rle runs sum to one less than the row count")
   ;; 4. BitPack: bad bit-widths (0, 33, 255) & truncated payload
   (assert-err (nb/dw-nimble-decode-stripe (buf-set-byte b-bp 56 0)) "bp width 0")
   (assert-err (nb/dw-nimble-decode-stripe (buf-set-byte b-bp 56 33)) "bp width 33")

@@ -153,7 +153,10 @@
                (compare-filter s c0 a 'SecondaryEq) (compare-filter s c (aq/AqlAnd a b) 'CompositeSeek)
                (compare-filter s c0 (aq/AqlBetween 1 (dbt/DbInt 1) (dbt/DbInt 2)) 'SecondaryRange)
                (compare-filter s c (aq/AqlAnd a (aq/AqlAnd (aq/AqlGt 2 (dbt/DbInt 3)) (aq/AqlLe 2 (dbt/DbInt 5)))) 'CompositeRange)
-               (compare-filter s c (aq/AqlTrue) 'FullScan))))
+               (compare-filter s c (aq/AqlTrue) 'FullScan)
+               (compare-filter s c (aq/AqlOr (aq/AqlEq 0 (dbt/DbInt 20)) (aq/AqlEq 0 (dbt/DbInt 22))) 'any)
+               (compare-filter s c0 (aq/AqlGe 1 (dbt/DbInt 9)) 'any) (compare-filter s c0 (aq/AqlGt 1 (dbt/DbInt 9)) 'any)
+               (compare-filter s c0 (aq/AqlLe 1 (dbt/DbInt 1)) 'any) (compare-filter s c0 (aq/AqlLt 1 (dbt/DbInt 1)) 'any))))
          (_keys (misaligned-key s)) (_multimodal (multimodal s c))
          (_random (check "150 generated filters agree with brute-force scans" (randomized-filters s c 0)))
          (_joins (check "16 generated cyclic joins agree with nested-loop oracle" (joins s c 0)))
@@ -176,7 +179,7 @@
          (ac (db-ok (br/branch-commit parent a 10 110))) (bc (db-ok (br/branch-commit fork b 20 120)))
          (rev (br/branch-revision-as-of bc 25))
          (_history (check "O(1) fork shares root and commits leave ancestors and siblings unchanged"
-                     (and (eq (br/branch-head fork) base) (eq (br/branch-as-of ac 9) base) (eq (br/branch-as-of bc 19) base)
+                     (and (eq (br/branch-head fork) base) (eq (br/branch-as-of ac 9) base) (eq (br/branch-as-of bc 19) base) (eq (br/branch-as-of bc 20) (br/branch-head bc)) (eq (br/branch-as-of bc 0) base)
                        (null (br/branch-as-of bc -1)) (not (null rev)) (fx= (br/revision-timestamp rev) 120)
                        (fx= (st/db-snap-count (br/branch-head ac) 1) 2)
                        (equal (aq/aql-pk (br/branch-head bc) 1 1) (aq/aql-pk base 1 1)))))
@@ -194,7 +197,7 @@
     (check "delete/update conflict is deterministic and a duplicate LSN is rejected"
       (and (match (db-ok (br/branch-merge base (set-row base 1 2 21 0) b))
              ((br/Conflicted (list c)) (and (fx= 2 (br/mergeconflict-key c)) (null (br/mergeconflict-theirs c)))) (_ nil))
-           (match (br/branch-commit ac a 10 111) ((res/Err _) t) (_ nil))))))
+           (match (br/branch-commit ac a 10 111) ((res/Err _) t) (_ nil)) (match (br/branch-commit ac a 9 111) ((res/Err _) t) (_ nil))))))
 
 ;; Random edits over tables 1..2: puts, deletes and rewrites of a row with the values it already holds.
 (def- churn ((s st/DbSnap) (r i64) (n i64) (m i64)) -> st/DbSnap

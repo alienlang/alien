@@ -295,6 +295,17 @@
          (e5 (match c-a ((res/Ok pr) (car pr)) (_ e4)))
          (c-b (st/db-commit-si e5 tx-b1 1100))
          (conflict-ok (match c-b ((res/Err (dbt/DbErrConflict _)) t) (_ nil)))
+         ;; A transaction that begins after that commit may write the same key: history at its base is not a conflict.
+         (p-si-after (st/db-begin-si e5 1000 500))
+         (tx-after (res/result-unwrap-or (st/db-txn-put (cdr p-si-after) 1 (account->dbrow (make-account 1 "alice" 440 2))) (cdr p-si-after)))
+         (p-si-dis (st/db-begin-si (car p-si-after) 1000 500))
+         (tx-dis (res/result-unwrap-or (st/db-txn-put (cdr p-si-dis) 1 (account->dbrow (make-account 2 "bob" 305 1))) (cdr p-si-dis)))
+         (e-dis (match (st/db-commit-si (car p-si-dis) tx-dis 1100) ((res/Ok pr) (car pr)) (_ (car p-si-dis))))
+         (after-ok (res/ok-p (st/db-commit-si e-dis tx-after 1100)))
+         ;; No schema-alter operation exists, so forge the touched version to reach the guard itself.
+         (tx-schema (st/make-dbtxn (st/dbtxn-base-snap tx-after) (st/dbtxn-staging-snap tx-after) (st/dbtxn-ops tx-after)
+                      (st/dbtxn-touched-keys tx-after) (put (map) 1 999) (st/dbtxn-lease-id tx-after) (st/dbtxn-lease-deadline tx-after)))
+         (schema-ok (match (st/db-commit-si (car p-si-after) tx-schema 1100) ((res/Err (dbt/DbErrConflict _)) t) (_ nil)))
          ;; Expired lease MUST fail with DbErrLeaseExpired!
          (p-si3 (st/db-begin-si e5 1000 100))
          (e6 (car p-si3))
@@ -333,6 +344,8 @@
                          (match (st/db-col-sum-where-ge seg 400) ((res/Ok pr) (and (= (car pr) 450) (= (cdr pr) 1))) (_ nil))))
                    (_ nil))))
     (and (chk "si-fcw-conflict-rejected" conflict-ok)
+         (chk "si-base-commit-not-conflict" after-ok)
+         (chk "si-schema-version-guard" schema-ok)
          (chk "si-lease-expired-rejected" lease-ok)
          (chk "si-forged-lease-rejected" forged-ok)
          (chk "si-double-commit-rejected" double-ok)

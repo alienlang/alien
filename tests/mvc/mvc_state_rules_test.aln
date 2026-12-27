@@ -1,6 +1,9 @@
 ;;; tests/mvc/mvc_state_rules_test.aln -- Pure AlienMVC decision rules checked over complete small domains: the sync
 ;;; cursor (every state against every event, snapshot and reauthorization), capability attenuation, and the CSRF,
 ;;; strong-parameter and parameter-namespace rules that the request suites reach only through the full pipeline.
+;;; It also holds the HTML builder at every small byte cap and at its depth limit with every embed refusal, the
+;;; method-override and Origin combinations, both CSRF copies on each ambiguity, both guard runners, changeset
+;;; chains and the cross-platform id parser.
 ;;; main returns 42 on success. The expected results come from the rules written here, not from the code under test.
 (import result :as res)
 (import mvc.core :as core)
@@ -13,7 +16,10 @@
 (import mvc.universal :as u)
 (import web.mw :as mw)
 (import web.types :as w)
-(import mvc_test_kit :only (chk ok))
+(import mvc_test_kit :only (chk ok count-of rep))
+(import web.html :as h)
+(import mvc.changeset :as cs)
+(import touch.mvc :as tm)
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Sync cursor. A position is generation * 10 + sequence, so ordering positions is the lexicographic order.
@@ -267,6 +273,235 @@
               (and (equal (ok (p/ctx-body-param ctx "id")) "9") (equal (ok (p/ctx-query-param ctx "id")) "7")))
          (chk "a query-only key is absent from the body" (null (ok (p/ctx-body-param ctx "only")))))))
 
+
+;; ---------------------------------------------------------------------------
+;; 4. The HTML builder at its byte and depth limits, and every embed refusal
+;; ---------------------------------------------------------------------------
+
+;; n nested divs opened on b.
+(def- nested ((b h/SafeHtmlBuilder) (n i64)) -> h/SafeHtmlBuilder
+  (if (fx= n 0) b (nested (h/html-sb-open b 'div) (fx- n 1))))
+;; A finished document of n nested divs.
+(def- deep-doc ((n i64)) -> h/SafeHtml (h/html-sb-finish (nested (h/html-builder-new) n)))
+;; Bytes of b finished, or "ERR" when it overflowed.
+(def- checked-bytes ((b h/SafeHtmlBuilder)) -> str
+  (match (h/html-sb-finish-checked b) ((res/Ok d) (h/safehtml-bytes d)) ((res/Err _) "ERR")))
+;; Bytes of b finished without the checked wrapper.
+(def- built ((b h/SafeHtmlBuilder)) -> str (h/safehtml-bytes (h/html-sb-finish b)))
+
+;; Every cap up to 40 for three documents: the document appears exactly when its whole length fits, because an
+;; open reserves its close tag and the pending ">" before it admits anything.
+(def- caps-loop ((cap i64)) -> bool
+  (or (fx> cap 40)
+      (let ((a "<div>hi</div>") (b "<div><br></div>") (c "<div><div><div>x</div></div></div>"))
+        (and (chk (cat "html cap " (str cap))
+                  (and (equal (checked-bytes (h/html-sb-text (h/html-sb-open (h/html-builder-new-with-limit cap) 'div) "hi"))
+                              (if (fx>= cap (len a)) a "ERR"))
+                       (equal (checked-bytes (h/html-sb-close (h/html-sb-open (h/html-sb-open (h/html-builder-new-with-limit cap) 'div) 'br)))
+                              (if (fx>= cap (len b)) b "ERR"))
+                       (equal (checked-bytes (h/html-sb-text (nested (h/html-builder-new-with-limit cap) 3) "x"))
+                              (if (fx>= cap (len c)) c "ERR"))))
+             (caps-loop (fx+ cap 1))))))
+
+;; A tree of n nested divs around text.
+(def- deep-tree ((n i64)) -> h/HtmlNode
+  (if (fx= n 0) (h/h-text "x") (h/h-el 'div nil (list (deep-tree (fx- n 1))))))
+
+;; Depth: the builder and the tree renderer both stop at 128 elements, a void leaf keeps its parent, and text
+;; inside an ordinary element at the limit is dropped with the rest of that level.
+(def- html-depth-tests () -> bool
+  (let* ((deep (built (nested (h/html-builder-new) 140))) (tree (h/html-render (deep-tree 140)))
+         (leaf127 (built (h/html-sb-leaf (nested (h/html-builder-new) 127) 'p "x")))
+         (leaf128 (built (h/html-sb-leaf (nested (h/html-builder-new) 128) 'p "x"))))
+    (and (chk "builder stops at depth 128" (and (fx= (count-of deep "<div>" 0 0) 128) (fx= (count-of deep "</div>" 0 0) 128)))
+         (chk "tree renderer stops at depth 128" (and (fx= (count-of tree "<div>" 0 0) 128) (fx= (count-of tree "</div>" 0 0) 128)))
+         (chk "leaf at 127 fits and leaf at 128 does not"
+              (and (fx= (count-of leaf127 "<p></p>" 0 0) 1) (fx= (count-of leaf128 "<p>" 0 0) 0)))
+         (chk "void leaf keeps its parent"
+              (equal (built (h/html-sb-text (h/html-sb-leaf (h/html-sb-open (h/html-builder-new) 'div) 'br "ignored") "in"))
+                     "<div><br>in</div>"))
+         (chk "close after overflow still closes what was reserved"
+              (equal (built (h/html-sb-text (h/html-sb-open (h/html-builder-new-with-limit 11) 'div) "too long")) "")))))
+
+;; True iff embedding frag into b is refused and leaves b exactly as it was, pending tag included.
+(def- embed-refused-p ((b h/SafeHtmlBuilder) (frag h/SafeHtml)) -> bool
+  (and (match (h/html-sb-embed-checked b frag) ((res/Err _) t) ((res/Ok _) nil))
+       (equal (built (h/html-sb-embed b frag)) (built b))))
+
+;; A document holding tag around text.
+(def- tag-doc ((tag sym)) -> h/SafeHtml
+  (h/html-sb-finish (h/html-sb-text (h/html-sb-open (h/html-builder-new) tag) "x")))
+;; A document whose only content is one JSON script.
+(def- json-doc ((id str)) -> h/SafeHtml (h/html-sb-finish (h/html-sb-json-script (h/html-builder-new) id "{}")))
+
+;; Every embed refusal on its own, plus the depth sums on both sides of 128.
+(def- html-embed-tests () -> bool
+  (let* ((dup (h/html-render-safe (h/h-frag (list (h/h-json-script "aw-a" "{}") (h/h-json-script "aw-a" "{}")))))
+         (pending (h/html-sb-open (h/html-sb-open (h/html-builder-new) 'div) 'br))
+         (live (h/html-sb-finish (h/html-sb-live-root-open (h/html-builder-new)))))
+    (and (chk "embed depth sums"
+              (and (not (embed-refused-p (nested (h/html-builder-new) 64) (deep-doc 64)))
+                   (embed-refused-p (nested (h/html-builder-new) 64) (deep-doc 65))
+                   (not (embed-refused-p (nested (h/html-builder-new) 127) (deep-doc 1)))
+                   (embed-refused-p (nested (h/html-builder-new) 128) (deep-doc 0))
+                   (embed-refused-p (nested (h/html-builder-new) 128) (deep-doc 1))))
+         (chk "embed refusals"
+              (and (embed-refused-p (h/html-builder-new) dup)
+                   (embed-refused-p (h/html-sb-open (h/html-builder-new) 'div) (tag-doc 'body))
+                   (embed-refused-p (h/html-sb-text (h/html-builder-new) "x") (tag-doc 'html))
+                   (embed-refused-p (h/html-sb-open (h/html-builder-new) 'form) (tag-doc 'form))
+                   (embed-refused-p (h/html-sb-open (h/html-builder-new) 'a) (tag-doc 'button))
+                   (embed-refused-p (h/html-sb-open (h/html-builder-new) 'button) (tag-doc 'a))
+                   (embed-refused-p (h/html-sb-open (h/html-builder-new) 'textarea) (tag-doc 'p))
+                   (embed-refused-p (h/html-sb-json-script (h/html-builder-new) "aw-a" "{}") (json-doc "aw-a"))
+                   (embed-refused-p (h/html-sb-live-root-open (h/html-builder-new)) live)))
+         (chk "a document root alone and a plain fragment are admitted"
+              (and (not (embed-refused-p (h/html-builder-new) (tag-doc 'body)))
+                   (equal (built (h/html-sb-embed (h/html-sb-open (h/html-builder-new) 'div) (tag-doc 'p))) "<div><p>x</p></div>")))
+         (chk "a refused embed keeps the pending void tag open for attributes"
+              (equal (built (h/html-sb-attr (h/html-sb-embed pending dup) 'class "c")) "<div><br class=\"c\"></div>"))
+         (chk "an embed past the cap overflows without emitting"
+              (equal (checked-bytes (h/html-sb-embed (h/html-builder-new-with-limit 10) (deep-doc 3))) "ERR"))
+         (chk "json script ids are taken once and the live root id never"
+              (and (fx= (count-of (built (h/html-sb-json-script (h/html-sb-json-script (h/html-builder-new) "aw-a" "{}") "aw-a" "{}")) "<script" 0 0) 1)
+                   (equal (built (h/html-sb-json-script (h/html-builder-new) "aw-live-root" "{}")) "")))
+         (chk "fragments refuse roots, duplicates, the live root and oversize"
+              (and (match (h/safehtml-to-fragment (tag-doc 'p)) ((res/Ok f) (equal (h/safehtml-fragment-bytes f) "<p>x</p>")) ((res/Err _) nil))
+                   (match (h/safehtml-to-fragment (tag-doc 'body)) ((res/Err _) t) ((res/Ok _) nil))
+                   (match (h/safehtml-to-fragment dup) ((res/Err _) t) ((res/Ok _) nil))
+                   (match (h/safehtml-to-fragment live) ((res/Err _) t) ((res/Ok _) nil))
+                   (match (h/safehtml-to-fragment (h/html-sb-finish (h/html-sb-text (h/html-builder-new) (rep "a" 262144)))) ((res/Ok _) t) ((res/Err _) nil))
+                   (match (h/safehtml-to-fragment (h/html-sb-finish (h/html-sb-text (h/html-builder-new) (rep "a" 262145)))) ((res/Err _) t) ((res/Ok _) nil)))))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Method override, Origin, CSRF ambiguity, parameters, guards, changesets
+;; ---------------------------------------------------------------------------
+
+;; The effective method as text, or "ERR".
+(def- eff ((mode sym) (method str) (kind sym) (body str)) -> str
+  (match (p/params-effective-method mode method kind (ok (p/params-parse-form body)))
+    ((res/Ok m) m) ((res/Err _) "ERR")))
+;; Every kind against one override attempt.
+(def- eff-kinds ((mode sym) (method str) (body str) (ks (list sym)) (want (list str))) -> bool
+  (or (null ks) (and (equal (eff mode method (car ks) body) (car want)) (eff-kinds mode method body (cdr ks) (cdr want)))))
+
+;; Only a session POST with a form or multipart body may be overridden, only to PATCH, PUT or DELETE. A query
+;; string never reaches this function: the body alone decides, which mvc_core_test checks through dispatch.
+(def- method-tests () -> bool
+  (and (chk "override kinds"
+            (and (eff-kinds 'session "POST" "_method=DELETE" (list 'form 'multipart 'json 'other) (list "DELETE" "DELETE" "POST" "POST"))
+                 (eff-kinds 'bearer "POST" "_method=DELETE" (list 'form 'multipart 'json 'other) (list "POST" "POST" "POST" "POST"))))
+       (chk "override only from POST"
+            (and (equal (eff 'session "GET" 'form "_method=DELETE") "GET") (equal (eff 'session "HEAD" 'form "_method=DELETE") "HEAD")
+                 (equal (eff 'session "PUT" 'form "_method=DELETE") "PUT") (equal (eff 'session "POST" 'form "") "POST")))
+       (chk "override targets are exactly the mutating three"
+            (and (equal (eff 'session "POST" 'form "_method=PATCH") "PATCH") (equal (eff 'session "POST" 'form "_method=PUT") "PUT")
+                 (equal (eff 'session "POST" 'form "_method=GET") "ERR") (equal (eff 'session "POST" 'form "_method=HEAD") "ERR")
+                 (equal (eff 'session "POST" 'form "_method=OPTIONS") "ERR") (equal (eff 'session "POST" 'form "_method=POST") "ERR")
+                 (equal (eff 'session "POST" 'form "_method=delete") "ERR")))))
+
+;; Origin and Sec-Fetch-Site: at least one, at most one of each, and each exactly right when present.
+(def- origin-tests () -> bool
+  (let* ((org "https://app.example.test") (o (cons "Origin" org)) (f (cons "Sec-Fetch-Site" "same-origin"))
+         (yes (lambda ((hs (list (pair str str)))) -> bool (s/session-origin-ok-p (post hs) org))))
+    (chk "origin combinations"
+         (and (yes (list o)) (yes (list f)) (yes (list o f)) (not (yes nil)) (not (yes (list o o))) (not (yes (list f f)))
+              (not (yes (list (cons "Origin" "https://evil.test")))) (not (yes (list (cons "Origin" "null"))))
+              (not (yes (list o (cons "Sec-Fetch-Site" "cross-site")))) (not (yes (list f (cons "Origin" "https://evil.test"))))))))
+
+;; Both CSRF copies (session-csrf-verify in dispatch, session-csrf-check in the app) on each ambiguity.
+(def- csrf-ambiguity-tests () -> bool
+  (let* ((org "https://app.example.test") (key "0123456789abcdef0123456789abcdef") (e (ok (tc/test-entropy 0 11)))
+         (cc (mw/make-cookiecfg "session" "k1" (put (map) "k1" key) "example.test" t 60 "Lax")) (cfg (s/make-sessioncfg cc key org 3600))
+         (sd (ok (s/session-start cfg e 1000))) (token (ok (s/session-csrf-token key (mt/sessiondata-sid sd) e)))
+         (o (list (cons "Origin" org))) (hdr (cons "X-CSRF-Token" token))
+         (both (lambda ((hs (list (pair str str))) (form core/RawParams)) -> (pair i64 i64)
+                 (cons (code-of (s/session-csrf-verify cfg sd (post hs) form nil))
+                       (match (s/session-csrf-check cfg sd (post hs) form) ((res/Ok _) 200) ((res/Err x) (w/web-err-status x))))))
+         (field (core/rawparams-add (core/rawparams-empty) "_csrf" token))
+         (other (core/rawparams-add (core/rawparams-empty) "_csrf" (cat token "x"))))
+    (and (chk "csrf header alone and matching pair pass both copies"
+              (and (equal (both (cons hdr o) (core/rawparams-empty)) (cons 200 200)) (equal (both (cons hdr o) field) (cons 200 200))))
+         (chk "csrf ambiguities are 400 in both copies"
+              (and (equal (both (cons hdr (cons hdr o)) (core/rawparams-empty)) (cons 400 400))
+                   (equal (both (cons (cons "X-CSRF-Token" (cat token "," token)) o) (core/rawparams-empty)) (cons 400 400))
+                   (equal (both (cons (cons "X-CSRF-Token" (cat token " x")) o) (core/rawparams-empty)) (cons 400 400))
+                   (equal (both (cons hdr o) other) (cons 400 400))
+                   (equal (both o (core/rawparams-add field "_csrf" token)) (cons 400 400))))
+         (chk "a token for another session and a short token are 403"
+              (and (equal (both o (core/rawparams-add (core/rawparams-empty) "_csrf" "short")) (cons 403 403))
+                   (equal (both nil field) (cons 403 403)))))))
+
+;; One u- prefix, spelling conflicts in both orders and parsers, control keys, and the three namespaces.
+(def- param-spelling-tests () -> bool
+  (let* ((err (lambda ((r (res/Result core/RawParams core/ParamErr))) -> bool (match r ((res/Err _) t) ((res/Ok _) nil))))
+         (mp (lambda ((body str)) -> (res/Result core/RawParams core/ParamErr) (p/params-parse-multipart "multipart/form-data; boundary=B" body)))
+         (part (lambda ((name str) (v str)) -> str (cat "--B\r\nContent-Disposition: form-data; name=\"" name "\"\r\n\r\n" v "\r\n")))
+         (q (ok (p/params-parse-query "id=7"))) (b (ok (p/params-parse-form "id=9")))
+         (ctx (mt/make-mvcctx (post nil) (w/make-reqenv 1 1000 "n" nil "" "") (ok (tc/test-entropy 0 1)) (mt/make-routepolicy 0 'session 'html)
+                "POST" (put (map) "id" "5") q b (mt/make-sessiondata "" 0 0 0 (mt/FlashNone) nil) nil "")))
+    (and (chk "one prefix is stripped"
+              (and (equal (ok (p/params-get-scalar (ok (p/params-parse-form "u-u-x=1")) "u-x")) "1")
+                   (equal (ok (p/params-get-scalar (ok (p/params-parse-form "u-x=2")) "x")) "2")))
+         (chk "spelling conflicts and control keys"
+              (and (err (p/params-parse-form "u-x=1&x=2")) (err (p/params-parse-form "x=2&u-x=1"))
+                   (err (p/params-parse-query "u-x=1&x=2")) (err (mp (cat (part "u-x" "1") (part "x" "2") "--B--\r\n")))
+                   (err (p/params-parse-form "_csrf=a&_csrf=b")) (err (p/params-parse-form "_method=PUT&_method=DELETE"))
+                   (err (p/params-parse-form "u-_csrf=a&_csrf=b"))
+                   (match (p/params-get-scalar (ok (p/params-parse-form "x=1&x=2")) "x") ((res/Err _) t) ((res/Ok _) nil))))
+         (chk "path, query and body keep separate values for one key"
+              (and (equal (mt/ctx-path-param ctx "id") "5") (equal (ok (p/ctx-query-param ctx "id")) "7")
+                   (equal (ok (p/ctx-body-param ctx "id")) "9") (null (mt/ctx-path-param ctx "absent"))))
+         (chk "permit keeps listed keys only, at every arity"
+              (let ((raw (ok (p/params-parse-form "a=1&b=2&c=3&d=4&role=admin"))))
+                (and (null (core/permitted-get (ok (sch/mvc__permit1 raw "a")) "role"))
+                     (null (core/permitted-get (ok (sch/mvc__permit3 raw "a" "b" "c")) "d"))
+                     (equal (core/permitted-get (ok (sch/mvc__permit4 raw "a" "b" "c" "d")) "d") "4")
+                     (match (sch/mvc__permit2 (ok (p/params-parse-form "a=1&a=2&b=3")) "a" "b") ((res/Err _) t) ((res/Ok _) nil))))))))
+
+;; Both guard runners: a halt at each place skips the rest and the action, and continuing guards hand on
+;; exactly the context they made. A guard that must not run raises.
+(def- guard-tests () -> bool
+  (let* ((inc (lambda ((c i64)) -> (core/BeforeOutcome i64 str) (core/BeforeContinue (fx+ c 1))))
+         (halt (lambda ((c i64)) -> (core/BeforeOutcome i64 str) (core/BeforeHalt (cat "halt" (str c)))))
+         (never (lambda ((c i64)) -> (core/BeforeOutcome i64 str) (error "FAIL: a guard after a halt ran")))
+         (act (lambda ((c i64)) -> str (cat "acted" (str c)))))
+    (and (chk "universal guards"
+              (and (equal (u/mvc-run-guards (list halt never) 0 act) "halt0")
+                   (equal (u/mvc-run-guards (list inc halt never) 0 act) "halt1")
+                   (equal (u/mvc-run-guards (list inc inc) 0 act) "acted2") (equal (u/mvc-run-guards nil 3 act) "acted3")))
+         (chk "touch guards"
+              (and (equal (tm/run-before-actions (list halt never) 0 act) "halt0")
+                   (equal (tm/run-before-actions (list inc halt never) 0 act) "halt1")
+                   (equal (tm/run-before-actions (list inc inc) 0 act) "acted2"))))))
+
+;; Validators only ever keep a changeset or record an error, so an invalid one stays invalid through any
+;; chain and the write gate refuses it. There is no data-edit operation in the shipped code.
+(def- changeset-tests () -> bool
+  (let* ((good (cs/cs-for-create 'post 7)) (bad (cs/cs-add-error good "title" "bad" "no"))
+         (chain (lambda ((c (core/Changeset i64))) -> (core/Changeset i64)
+                  (cs/validate-inclusion (cs/validate-range-i64 (cs/validate-required c "title" "ok") "n" 5 0 9) "k" "a" (list "a" "b")))))
+    (and (chk "changeset validity through chains"
+              (and (cs/cs-valid-p (chain good)) (not (cs/cs-valid-p (chain bad)))
+                   (not (cs/cs-valid-p (chain (cs/validate-required good "title" ""))))
+                   (fx= (len (cs/cs-errors (chain bad))) 1)))
+         (chk "write gate"
+              (and (null (cs/cs-write-refusal good 'post 'create)) (null (cs/cs-write-refusal good 'post 'upsert))
+                   (not (null (cs/cs-write-refusal (chain bad) 'post 'create)))
+                   (not (null (cs/cs-write-refusal good 'other 'create)))
+                   (not (null (cs/cs-write-refusal good 'post 'update)))
+                   (not (null (cs/cs-write-refusal (cs/cs-for-update 'post 3 7) 'post 'create))))))))
+
+;; The cross-platform id parser on both sides of 2^52 - 1.
+(def- id-tests () -> bool
+  (chk "cross-platform ids"
+       (and (equal (u/universal-parse-id "0") 0) (equal (u/universal-parse-id "4503599627370495") 4503599627370495)
+            (null (u/universal-parse-id "4503599627370496")) (null (u/universal-parse-id "9007199254740991"))
+            (null (u/universal-parse-id "-1")) (null (u/universal-parse-id "+1")) (null (u/universal-parse-id "01"))
+            (null (u/universal-parse-id "")) (null (u/universal-parse-id "1x")))))
+
 ;; Run every group; 42 means that all of them passed.
 (def main () -> i64
-  (if (and (cursor-tests) (caps-ok-p 0) (csrf-tests) (compare-tests) (params-tests)) 42 0))
+  (if (and (cursor-tests) (caps-ok-p 0) (csrf-tests) (compare-tests) (params-tests) (caps-loop 0) (html-depth-tests) (html-embed-tests)
+           (method-tests) (origin-tests) (csrf-ambiguity-tests) (param-spelling-tests) (guard-tests) (changeset-tests)
+           (id-tests)) 42 0))

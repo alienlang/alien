@@ -202,6 +202,8 @@
          (bad-snaps (put snaps 0 bad-s0)))
     (and (check (r/err-p (dht/dist-htap-open bad-ranges snaps sc 8))
                 "overlapping shard ranges must be rejected")
+         (check (r/err-p (dht/dist-htap-open (reverse bad-ranges) snaps sc 8))
+                "overlapping shard ranges must be rejected in either order")
          (check (r/err-p (dht/dist-htap-open ranges bad-snaps sc 8))
                 "initial row outside shard PK range must be rejected")
          (check (r/err-p (dht/dist-htap-apply-shard-batch c1 0 25 nil))

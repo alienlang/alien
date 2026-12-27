@@ -634,6 +634,8 @@
           (w/ReqBytes (cat form "&_method=GET"))) 400))
       (check "effective method requires CSRF" (status (tc/test-request ready "POST" "/posts/7" headers
           (w/ReqBytes "_method=DELETE")) 403))
+      (check "query method does not override dispatch" (status (tc/test-request ready "POST" "/posts/7?_method=DELETE" headers
+          (w/ReqBytes (cat "u-_csrf=" token))) 405))
       (check "JSON cannot supply csrf field" (status (tc/test-request ready "POST" "/json"
           (list (cookie-header ready) (cons "Content-Type" "application/json") (cons "Origin" (fixture-origin)))
           (w/ReqBytes (cat "{\"_csrf\":" (json/quote-str token) "}"))) 403))
