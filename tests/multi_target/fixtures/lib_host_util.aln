@@ -1,0 +1,154 @@
+;;; tests/multi_target/fixtures/lib_host_util.aln -- Shared parts of the Alien hosts that load or link Alien libraries:
+;;; acr_lib_mobile/{m4,fail,rbuf}_host.aln, android/{lib,dl,acr_lib,worker_detach}_host.aln and
+;;; fixtures/mobile_ml_{sampler,jni}_host.aln. mt_test_helpers.aln builds and links them: each is a `--lib --lib-prefix
+;;; h_` object whose export h_main is the C main. The lh_* probes of leaf_cabi/cs_{x64,a64}.S carry the calls into the
+;;; library under test. On x86-64 Linux a host keeps its thread context in the other register than the library (r15 for a
+;;; gs library, gs for an Android r15 library), so a library that fails to load its own context never finds the host's.
+
+(module lib_host_util
+  (export arg text alloc cstr threads settle nap fds open-lib close-lib sym call call1 call-n life open-calls start-all
+    join-all raw-call prepare set-fill finish run)
+
+  (extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+  (extern-c c-dlsym "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
+  (extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+  (extern-c c-dlerror "dlerror" () -> c-ptr)
+  (extern-c c-usleep "usleep" ((us u32)) -> i32)
+  (extern-c c-getpid "getpid" () -> i32)
+  (extern-c c-call "lh_call" ((f c-ptr) (a c-ptr) (b c-ptr) (c c-ptr) (d c-ptr)) -> i64)
+  (extern-c c-call-i "lh_call_i" ((f c-ptr) (a c-ptr) (b c-ptr) (c c-ptr) (d c-ptr)) -> i32)
+  (extern-c c-call-n "lh_call_n" ((f c-ptr) (args c-ptr) (n i64)) -> i64)
+  (extern-c c-set-fill "lh_set_fill" ((v i64)) -> i64)
+  (extern-c c-fill "lh_fill" () -> i64)
+  (extern-c c-junk "lh_junk" () -> i64)
+  (extern-c c-open "lh_open" () -> i64)
+  (extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+  (extern-c c-key-create "pthread_key_create" ((key c-ptr) (dtor c-ptr)) -> i32)
+  (extern-c c-create "pthread_create" ((th c-ptr) (attr c-ptr) (f c-ptr) (a c-ptr)) -> i32)
+  (extern-c c-join "pthread_join" ((th u64) (res c-ptr)) -> i32)
+
+  ;; Command-line argument i, or dflt when absent.
+  (def arg ((argc i64) (argv int) (i i64) (dflt str)) -> str !ffi
+    (if (fx< i argc) (text (ffi-read-ptr argv (fx* 8 i))) dflt))
+
+  ;; Copy of the C string at p ("(null)" for NULL).
+  (def text ((p int)) -> str !ffi
+    (or (ffi-read-cstr p 65536) "(null)"))
+
+  ;; Zeroed C block of n bytes. Hosts are one-shot processes and never free these.
+  (def alloc ((n i64)) -> int !ffi
+    (let ((p (ffi-alloc-buf n))) (ffi-memset p 0 n) p))
+
+  ;; C copy of s.
+  (def cstr ((s str)) -> int !ffi
+    (let ((p (alloc (fx+ (len s) 1)))) (ffi-write-bytes p (len s) s) p))
+
+  ;; Decimal digits of s from offset i.
+  (def- digits ((s str) (i i64) (acc i64)) -> i64
+    (if (and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+      (digits s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48)))
+      acc))
+
+  ;; Threads of this process: the Threads: line of /proc/self/status or, given the address of Darwin's proc_pidinfo,
+  ;; pti_threadnum of PROC_PIDTASKINFO. -1 when neither can be read.
+  (def threads ((pidinfo int)) -> i64 (!ffi !fs-ro)
+    (if (= pidinfo 0)
+      (let* ((s (read-file "/proc/self/status")) (i (string-find s "\nThreads:\t" 0)))
+        (if (fx< i 0) -1 (digits s (fx+ i 10) 0)))
+      (let ((b (alloc 96)))
+        (if (= (call-c-fn (c-fn (i32 i32 u64 c-ptr i32) -> i32) pidinfo (c-getpid) 4 0 b 96) 96) (ffi-read-i32 b 84) -1))))
+
+  ;; Thread count once it equals base, or after n more tries us microseconds apart (qemu-user retires joined threads
+  ;; late).
+  (def settle ((pidinfo int) (base i64) (n i64) (us i64)) -> i64 (!ffi !fs-ro)
+    (let ((k (threads pidinfo)))
+      (if (or (fx= k base) (fx<= n 0)) k (progn (nap us) (settle pidinfo base (fx- n 1) us)))))
+
+  ;; Sleep us microseconds, in chunks below a second: POSIX allows usleep to fail at once for a second or more.
+  (def nap ((us i64)) -> i64 !ffi
+    (if (fx<= us 0) 0 (progn (c-usleep (if (fx< us 500000) us 500000)) (nap (fx- us 500000)))))
+
+  ;; Open descriptors of this process, counting the one that lists them.
+  (def fds ((dir str)) -> i64 !fs-ro (len (sys-readdir dir)))
+
+  ;; dlopen(path, RTLD_NOW | RTLD_LOCAL); prints dlerror() and returns 0 when it fails. RTLD_LOCAL is 0 on Linux and 4 on
+  ;; Darwin.
+  (def open-lib ((tag str) (path str)) -> int (!io !ffi !fs-ro)
+    (let ((h (c-dlopen path (if (null (sys-stat "/proc/self/status")) 6 2))))
+      (if (= h 0) (print (cat tag ":dlopen " (text (c-dlerror)))) nil)
+      h))
+  (def close-lib ((h int)) -> i64 !ffi (c-dlclose h))
+
+  ;; Address of name in h; a missing symbol raises an error that names it.
+  (def sym ((h int) (name str)) -> int !ffi
+    (let ((p (c-dlsym h name))) (if (= p 0) (error (cat "missing symbol " name)) p)))
+
+  ;; Value for argument registers that the called function does not use: this run's fill, which is either junk
+  ;; (unmapped as an address, ruinous as a size) or 0. The probe leaves the same value in scratch registers and in
+  ;; dead stack, and drivers run each host with both, because some faults show only with one of them.
+  (def- junk () -> i64 !ffi (c-fill))
+
+  ;; Call an int64_t function with three or one integer or pointer arguments, or an `int32_t f(void)` lifecycle function.
+  (def call ((f int) (a int) (b int) (c int)) -> int !ffi (c-call f a b c (junk)))
+  (def call1 ((f int) (a int)) -> int !ffi (c-call f a (junk) (junk) (junk)))
+  (def life ((f int)) -> i64 !ffi (c-call-i f (junk) (junk) (junk) (junk)))
+
+  ;; Store vs from word i of b.
+  (def- store-args ((b int) (vs (list i64)) (i i64)) -> int !ffi
+    (if (null vs) b (progn (ffi-write-i64 b (fx* 8 i) (car vs)) (store-args b (cdr vs) (fx+ i 1)))))
+
+  ;; Call f with vs as its integer arguments, including the ones that spill to the stack, through the same probe.
+  (def call-n ((f int) (vs (list i64))) -> int !ffi
+    (c-call-n f (store-args (alloc 128) vs 0) (len vs)))
+
+  ;; Probe calls that haven't returned through their checks. Threads that a host joined leave this at 0.
+  (def open-calls () -> i64 !ffi (c-open))
+
+  ;; Result of the library function at address f run as the start routine of a new thread, where the library is the first
+  ;; code: every other thread has already run this host's runtime.
+  (def raw-call ((f int) (a int)) -> int !ffi
+    (let ((b (alloc 16)))
+      (if (and (fx= (c-create b 0 f a) 0) (fx= (c-join (ffi-read-u64 b 0) (ffi-ptr-add b 8)) 0))
+        (ffi-read-i64 b 8)
+        (error "raw thread failed"))))
+
+  ;; Take a few pthread keys before the library creates its own, so that its key is not a small number that a stale
+  ;; register often holds.
+  (def- spare-keys ((n i64)) -> i64 !ffi
+    (if (fx= n 0) 0 (progn (c-key-create (alloc 8) 0) (spare-keys (fx- n 1)))))
+
+  ;; Choose this process's fill (ALIEN_LIB_HOST_FILL=0 for zeros, junk otherwise), then take n spare keys. Lifecycle
+  ;; calls happen once in a linked host, so the drivers start a second process for the other fill.
+  (def prepare ((n i64)) -> i64 !ffi
+    (c-set-fill (if (equal (text (c-getenv "ALIEN_LIB_HOST_FILL")) "0") 0 (c-junk)))
+    (spare-keys n))
+
+  ;; Fill for cycle i of a host that reloads its library: junk on even cycles, 0 on odd ones, so three cycles
+  ;; initialize and shut the library down under both.
+  (def set-fill ((i i64)) -> i64 !ffi (c-set-fill (if (fx= (fxand i 1) 0) (c-junk) 0)))
+
+  ;; Run the thread function at address f on a new thread for each of n stride-byte blocks, whose first word receives the
+  ;; pthread_t; false when a create fails.
+  (def start-all ((f int) (blocks int) (stride i64) (n i64)) -> bool !ffi
+    (or (fx= n 0)
+        (and (fx= (c-create blocks 0 f blocks) 0) (start-all f (ffi-ptr-add blocks stride) stride (fx- n 1)))))
+
+  ;; Join the threads of start-all; false when a join fails.
+  (def join-all ((blocks int) (stride i64) (n i64)) -> bool !ffi
+    (or (fx= n 0)
+        (and (fx= (c-join (ffi-read-u64 blocks 0) 0) 0)
+             (join-all (ffi-ptr-add blocks stride) stride (fx- n 1)))))
+
+  ;; Exit status of a host: prints <tag>:PASS or <tag>:FAIL, after the text of the error that ended its body, if any.
+  (def finish ((tag str) (ok bool) (err str)) -> i64 !io
+    (if (equal err "") nil (print (cat tag ":error " err)))
+    (print (cat tag (if ok ":PASS" ":FAIL")))
+    (if ok 0 1))
+
+  ;; Run body, a bool expression, and report through finish. An error in it counts as a failure, and so does a
+  ;; library call that returned past the probe's checks, which is only visible once the host's threads have joined.
+  (defmacro run (tag body)
+    `(let ((r# (xa-try (lambda () (prepare 4) ,body))))
+       (if (eq (at r# 0) 'ok)
+         (finish ,tag (and (eq (at r# 1) t) (= (open-calls) 0)) "")
+         (finish ,tag nil (str (at r# 1)))))))

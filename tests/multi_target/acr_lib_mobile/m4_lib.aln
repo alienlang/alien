@@ -1,4 +1,4 @@
-;;; tests/multi_target/acr_lib_mobile/m4_lib.aln -- --acr --lib --lib-prefix m4_ fixture behind m4_host.c: export-c
+;;; tests/multi_target/acr_lib_mobile/m4_lib.aln -- --acr --lib --lib-prefix m4_ fixture behind m4_host.aln: export-c
 ;;; entry points that run real green-actor workloads from the calling host thread (fanout, ping-pong, recv-timeout
 ;;; timers on the reactor, TCP 127.0.0.1 and AF_UNIX echo, dirty-I/O file round trips), so every ACR scheduler,
 ;;; reactor and dirty-I/O thread is started before m4_alien_lib_shutdown stops and joins them.

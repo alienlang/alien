@@ -1,4 +1,4 @@
-;;; tests/multi_target/acr_lib_mobile/fail_short_lib.aln -- --acr --lib fixture behind fail_host.c: top-level init
+;;; tests/multi_target/acr_lib_mobile/fail_short_lib.aln -- --acr --lib fixture behind fail_host.aln: top-level init
 ;;; code spawns a short-lived green actor and then fails, so alien_lib_init must roll back every ACR thread (-1),
 ;;; return the thread count to its baseline and let alien_lib_shutdown return 0 before dlclose.
 

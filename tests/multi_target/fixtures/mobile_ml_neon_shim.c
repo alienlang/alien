@@ -1,24 +1,15 @@
 /* tests/multi_target/fixtures/mobile_ml_neon_shim.c
- * Razor-thin C11 boundary shim exposing ext/ml/rt_neon_ops.h static-inline NEON/SDOT kernels,
- * pthreads row-split dispatch, optional Alien sampler lifecycle bridge (-DMOBILE_ML_WITH_ALIEN),
- * and optional Android JNI bridge (-DMOBILE_ML_JNI) to Pure-Alien mobile_ml_kernel_bench.aln. */
+ * C11 boundary of mobile_ml_kernel_bench.aln: linkable names for the static-inline NEON/SDOT kernels of
+ * ext/ml/rt_neon_ops.h, the optional Alien sampler (-DMOBILE_ML_WITH_ALIEN) and two platform facts. */
 #if !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
 
-#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
-#include <time.h>
 #include <unistd.h>
 
 #include "../../../ext/ml/rt_neon_ops.h"
-
-#ifdef MOBILE_ML_JNI
-#include <jni.h>
-extern int32_t mobile_ml_run_parity(void);
-extern double mobile_ml_bench_decode_tok_per_sec(int32_t mode, int32_t iters);
-#endif
 
 #ifdef MOBILE_ML_WITH_ALIEN
 extern uint32_t alien_abi_version(void);
@@ -58,6 +49,9 @@ int32_t ml_neon_quantize_row_q8_s8(const void *x, void *q, int64_t n, void *sc) 
 void ml_neon_gemm_f32(const void *a, const void *b, void *c, int64_t m, int64_t n, int64_t k, int32_t ta, int32_t tb) {
   rt_neon_gemm_f32((const float *)a, (const float *)b, (float *)c, m, n, k, ta != 0, tb != 0);
 }
+void ml_neon_gemm_rows_f32(const void *a, const void *b, void *c, int64_t n, int64_t k, int64_t r0, int64_t r1) {
+  rt_neon_gemm_f32_tile((const float *)a, (const float *)b, (float *)c, n, n, k, false, false, r0, r1, 0, n);
+}
 void ml_neon_gemv_f32(const void *x, const void *w, void *y, int64_t n, int64_t k, int32_t tw) {
   rt_neon_gemv_f32((const float *)x, (const float *)w, (float *)y, n, k, tw != 0);
 }
@@ -94,11 +88,6 @@ void ml_neon_paged_attn_head_f32(const void *q, const void *kp, const void *vp, 
                               hkv, kvh, bsz, d, klim, (float)sc, (float *)out);
 }
 
-double ml_now_sec(void) {
-  struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
-}
-int64_t ml_page_size(void) { return (int64_t)sysconf(_SC_PAGESIZE); }
 int32_t ml_online_cpus(void) { long n = sysconf(_SC_NPROCESSORS_ONLN); return n < 1 ? 1 : (n > 16 ? 16 : (int32_t)n); }
 int32_t ml_arch_id(void) {
 #if defined(__aarch64__)
@@ -109,53 +98,3 @@ int32_t ml_arch_id(void) {
   return 0;
 #endif
 }
-
-typedef struct { int32_t kind; const void *p0, *p1, *p2, *p3; void *out; double asc; int64_t n, k, r0, r1; } MtTask;
-static void *mt_row_worker(void *raw) {
-  const MtTask *t = (const MtTask *)raw;
-  if (t->r0 >= t->r1) return NULL;
-  if (t->kind == 0) {
-    rt_neon_gemm_f32_tile((const float *)t->p0, (const float *)t->p1, (float *)t->out, t->n, t->n, t->k, false, false, t->r0, t->r1, 0, t->n);
-  } else if (t->kind == 1) {
-    rt_neon_q8_sdot_gemv_f32((const int8_t *)t->p0, (float)t->asc, (const int8_t *)t->p2 + t->r0 * t->k,
-                             (const float *)t->p3 + t->r0, (float *)t->out + t->r0, t->r1 - t->r0, t->k);
-  } else {
-    int64_t ng = t->k / 32;
-    rt_neon_q4_g32_sdot_gemv_f32((const int8_t *)t->p0, (const float *)t->p1, (const uint8_t *)t->p2 + t->r0 * (t->k / 2),
-                                 (const float *)t->p3 + t->r0 * ng, (float *)t->out + t->r0, t->r1 - t->r0, t->k);
-  }
-  return NULL;
-}
-
-int32_t ml_mt_row_split(int32_t kind, const void *p0, const void *p1, const void *p2, const void *p3,
-                        void *out, double asc, int64_t n, int64_t k, int32_t nthreads) {
-  if (nthreads < 1) nthreads = 1;
-  if (nthreads > 16) nthreads = 16;
-  int64_t chunks = (n + 7) / 8;
-  pthread_t th[16];
-  MtTask tk[16];
-  for (int32_t i = 0; i < nthreads; i++) {
-    int64_t r0 = ((chunks * i) / nthreads) * 8;
-    int64_t r1 = (i + 1 == nthreads) ? n : ((chunks * (i + 1)) / nthreads) * 8;
-    if (r0 > n) r0 = n;
-    if (r1 > n) r1 = n;
-    tk[i] = (MtTask){ kind, p0, p1, p2, p3, out, asc, n, k, r0, r1 };
-  }
-  int32_t spawned = 0;
-  for (int32_t i = 1; i < nthreads; i++) {
-    if (pthread_create(&th[i], NULL, mt_row_worker, &tk[i]) == 0) spawned++;
-    else { mt_row_worker(&tk[i]); th[i] = 0; }
-  }
-  mt_row_worker(&tk[0]);
-  for (int32_t i = 1; i < nthreads; i++) if (th[i]) pthread_join(th[i], NULL);
-  return spawned + 1;
-}
-
-#ifdef MOBILE_ML_JNI
-JNIEXPORT jint JNICALL Java_dev_alien_ml_MobileMlBridge_runParity(JNIEnv *env, jclass cls) {
-  (void)env; (void)cls; return (jint)mobile_ml_run_parity();
-}
-JNIEXPORT jdouble JNICALL Java_dev_alien_ml_MobileMlBridge_benchDecodeTokPerSec(JNIEnv *env, jclass cls, jint m, jint it) {
-  (void)env; (void)cls; return (jdouble)mobile_ml_bench_decode_tok_per_sec((int32_t)m, (int32_t)it);
-}
-#endif

@@ -1,0 +1,31 @@
+;;; tests/multi_target/android/acr_lib_host.aln -- host for the Android --acr --lib fixture acr_lib.aln. "pure": init, a
+;;; pure call, detach and shutdown == 0 (no ACR thread started). "fan": 64 green actors spawned from the host thread, then
+;;; alien_lib_shutdown stops and joins every ACR scheduler / reactor pthread (0) and the thread count returns to its value
+;;; before init (qemu-user gets up to 1 s to retire joined host threads); a later alien_lib_init fails closed (-1: the
+;;; library stays shut down).
+
+(import lib_host_util :as u)
+
+(extern-c lib-init "lh_addr_alien_lib_init" () -> c-ptr)
+(extern-c lib-detach "lh_addr_alien_lib_thread_detach" () -> c-ptr)
+(extern-c lib-shutdown "lh_addr_alien_lib_shutdown" () -> c-ptr)
+(extern-c twice "lh_addr_gl_twice" () -> c-ptr)
+(extern-c fan-out "lh_addr_gl_fan" () -> c-ptr)
+
+(def- check ((mode str)) -> bool (!io !ffi !fs-ro)
+  ;; The raw-call thread must be gone before the fan is measured, and the count right before the fan is its baseline:
+  ;; qemu-user retires a joined guest thread late, and one still counted there could stand in for an ACR thread.
+  (let* ((fan (equal mode "fan")) (t0 (u/threads 0)) (i (u/life (lib-init))) (a (u/call1 (twice) 21))
+         (a2 (u/raw-call (twice) 21)) (tp (u/settle 0 t0 200 5000)) (f (if fan (u/call1 (fan-out) 64) 0))
+         (tm (u/threads 0)) (d (u/life (lib-detach))) (s (u/life (lib-shutdown))) (t1 (u/settle 0 t0 200 5000))
+         (again (u/life (lib-init))))
+    (print (cat "ACRLIB:mode=" mode " init=" (str i) " twice=" (str a) "/" (str a2) " fan=" (str f) " detach=" (str d) " shutdown="
+                (str s) " threads=" (str t0) "/" (str tp) "/" (str tm) "/" (str t1) " reinit=" (str again)))
+    (and (fx= i 0) (= a 42) (= a2 42) (fx= d 0) (fx= s 0) (fx> t0 0) (fx= t1 t0) (fx= again -1)
+         (or (not fan) (and (= f 85344) (fx> tm tp))))))
+
+;; Linked as main; an unknown mode is a usage error rather than a quiet pure run.
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (let ((mode (u/arg argc argv 1 "pure")))
+    (if (or (equal mode "pure") (equal mode "fan")) (u/run "ACRLIB" (check mode)) 2)))
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

@@ -629,6 +629,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
     ring & 65,520 B window edge, LZ4 parallel block/content checksum, content size & `lz4-dec-scalar-blocks!`
     content-size/content-checksum/multi-frame-cap coverage, and deflate exact cumulative encode budget (+/-1) plus
     full-wave 18-item oversized encode retry coverage.
+- Ported seven C hosts of the multi-target library tests, the mobile ML sampler harness and the thread split of the mobile
+  ML benchmark to Alien. The [hosts](../tests/multi_target/fixtures/lib_host_util.aln) now also run the Android objects on
+  glibc for both ISAs, and they call the libraries through assembly probes that check callee-saved registers and the
+  caller's stack. Plain C callers still use the generated headers.
 - Proved 77 claims about decision rules of the [database](db.md), the [web framework](mvc.md), the [data warehouse](dw.md)
   and the compiler's capability check, over code extracted from the shipped sources. They cover in-doubt transactions,
   replica quorums, log frames, page slots, recovery targets, serializable isolation, redirects, session nonces,

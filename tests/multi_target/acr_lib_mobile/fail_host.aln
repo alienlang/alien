@@ -1,0 +1,57 @@
+;;; tests/multi_target/acr_lib_mobile/fail_host.aln -- host for the failed-init --acr --lib fixtures (fail_*_lib.aln),
+;;; whose top-level init code spawns a green actor and then raises an error.
+;;;
+;;; fail_host <lib.so> short:   init == -1, the thread count is back at its baseline, shutdown == 0, dlclose.
+;;; fail_host <lib.so> busy:    init == -1 with the actor still parked (threads above baseline), shutdown == -1 while it
+;;;                             is parked, then (after it exits) shutdown == 0, threads back at baseline, dlclose.
+;;; fail_host <lib.so> forever: init == -1, two shutdowns == -1 with the ACR threads still running; no dlclose.
+;;;
+;;; Prints FAIL:<mode> ... and FAIL:PASS or FAIL:FAIL; exits 0 only on FAIL:PASS.
+
+(import lib_host_util :as u)
+
+(extern-c c-exit "_exit" ((rc i32)) -> void)
+
+(def- show ((mode str) (init i64) (threads str) (shutdown str)) -> bool !io
+  (print (cat "FAIL:" mode " init=" (str init) " threads=" threads " shutdown=" shutdown)))
+
+(def- short-mode ((h int) (init i64) (down int) (t0 i64)) -> bool (!io !ffi !fs-ro)
+  (let* ((t1 (u/settle 0 t0 200 5000)) (s (u/life down)) (t2 (u/settle 0 t0 200 5000)))
+    (show "short" init (cat (str t0) "/" (str t1) "/" (str t2)) (str s))
+    (and (fx= init -1) (fx= t1 t0) (fx= s 0) (fx= t2 t0) (fx= (u/close-lib h) 0))))
+
+(def- busy-mode ((h int) (init i64) (down int) (t0 i64)) -> bool (!io !ffi !fs-ro)
+  (let* ((t1 (u/threads 0))
+         (s1 (u/life down))
+         (t2 (u/threads 0))
+         (_n (u/nap 7000000))
+         (s2 (u/life down))
+         (t3 (u/settle 0 t0 200 5000)))
+    (show "busy" init (cat (str t0) "/" (str t1) "/" (str t2) "/" (str t3)) (cat (str s1) "/" (str s2)))
+    (and (fx= init -1) (fx> t1 t0) (fx= s1 -1) (fx> t2 t0) (fx= s2 0) (fx= t3 t0) (fx= (u/close-lib h) 0))))
+
+(def- forever-mode ((init i64) (down int) (t0 i64)) -> bool (!io !ffi !fs-ro)
+  (let* ((s1 (u/life down)) (s2 (u/life down)) (t1 (u/threads 0)))
+    (show "forever" init (cat (str t0) "/" (str t1)) (cat (str s1) "/" (str s2)))
+    (and (fx= init -1) (fx= s1 -1) (fx= s2 -1) (fx> t1 t0))))
+
+;; Load the library at path, initialize it and check mode.
+(def- check ((path str) (mode str)) -> bool (!io !ffi !fs-ro)
+  (let* ((t0 (u/threads 0)) (h (u/open-lib "FAIL" path)))
+    (if (or (fx< t0 1) (= h 0))
+      nil
+      (let* ((down (u/sym h "alien_lib_shutdown")) (init (u/life (u/sym h "alien_lib_init"))))
+        (cond
+          ((equal mode "short") (short-mode h init down t0))
+          ((equal mode "busy") (busy-mode h init down t0))
+          ((equal mode "forever") (forever-mode init down t0))
+          (t nil))))))
+
+;; Linked as main; a missing or unknown mode is a usage error, checked before the library is loaded. forever: the ACR
+;; threads still run library code, so exit without unloading it.
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (let ((mode (u/arg argc argv 2 "")))
+    (if (or (fx< argc 3) (not (or (equal mode "short") (equal mode "busy") (equal mode "forever"))))
+      2
+      (let ((rc (u/run "FAIL" (check (u/arg argc argv 1 "") mode)))) (c-exit rc) rc))))
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

@@ -1,0 +1,51 @@
+;;; tests/multi_target/acr_lib_mobile/m4_cycle.aln -- one init -> green-actor workload (fanout, ping-pong, timers, TCP +
+;;; AF_UNIX echo, dirty-I/O files) -> detach -> shutdown pass over the m4_lib.aln library, shared by m4_host.aln (dlopen)
+;;; and m4_linked.aln (linked by m4_caller.c). The library is given as a table of entry points in the order of
+;;; struct m4_api in m4_caller.c: init, detach, shutdown, fan, ping, tcp, timers, ux, file.
+
+(module m4_cycle
+  (import lib_host_util :as u)
+  (export Base baseline cycle)
+
+  (extern-c c-getpid "getpid" () -> i32)
+
+  ;; Counts before the library runs: address of Darwin's proc_pidinfo (0 on Linux), directory of open descriptors, threads
+  ;; and fds.
+  (struct Base (pidinfo int) (fd-dir str) (threads i64) (fds i64))
+
+  ;; Take and print those counts. Printing makes the host map its own buffers before the first strace window.
+  (def baseline ((pidinfo int)) -> Base (!io !ffi !fs-ro)
+    (let* ((dir (if (= pidinfo 0) "/proc/self/fd" "/dev/fd")) (b (make-Base pidinfo dir (u/threads pidinfo) (u/fds dir))))
+      (print (cat "M4:baseline threads=" (str (Base-threads b)) " fds=" (str (Base-fds b))))
+      b))
+
+  ;; Entry point i of api.
+  (def- fn-at ((api int) (i i64)) -> int !ffi (ffi-read-ptr api (fx* 8 i)))
+  (def- call-n ((api int) (i i64) (n i64)) -> int !ffi (u/call1 (fn-at api i) n))
+  (def- call-dir ((api int) (i i64) (dir int) (id i64)) -> int !ffi
+    (u/call (fn-at api i) dir id 4))
+
+  ;; One init -> workload -> detach -> shutdown pass; true when every result matches.
+  (def cycle ((api int) (k i64) (dir int) (b Base)) -> bool (!io !ffi !fs-ro)
+    (let* ((id (fx+ (fx* (c-getpid) 16) k))
+           (i (u/life (fn-at api 0)))
+           (fan (call-n api 3 64))
+           (raw (u/raw-call (fn-at api 3) 64))
+           (ping (call-n api 4 300))
+           (tim (call-n api 6 0))
+           (tcp (call-n api 5 4))
+           (ux (call-dir api 7 dir id))
+           (file (call-dir api 8 dir id))
+           (tm (u/threads (Base-pidinfo b)))
+           (d (u/life (fn-at api 1)))
+           (s (u/life (fn-at api 2)))
+           (t0 (Base-threads b))
+           (t1 (u/settle (Base-pidinfo b) t0 200 5000))
+           (f1 (u/fds (Base-fd-dir b)))
+           (ok (and (fx= i 0) (= fan 85344) (= raw 85344) (= ping 300) (= tim 1) (= tcp 5) (= ux 4) (= file 4) (fx= d 0)
+                    (fx= s 0) (fx> t0 0) (fx> tm t0) (fx= t1 t0) (fx> f1 0) (fx= f1 (Base-fds b)))))
+      (print (cat "M4:cycle=" (str k) " init=" (str i) " fan=" (str fan) "/" (str raw) " ping=" (str ping)
+                  " timers=" (str tim) " tcp=" (str tcp) " ux=" (str ux) " file=" (str file) " detach=" (str d) " shutdown=" (str s)
+                  " threads=" (str t0) "/" (str tm) "/" (str t1) " fds=" (str (Base-fds b)) "/" (str f1)
+                  (if ok " ok" " BAD")))
+      ok)))

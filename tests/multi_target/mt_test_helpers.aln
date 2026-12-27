@@ -25,7 +25,7 @@
     u16-le nul-cstr enc-u16 zero-bytes words-to-bytes a64-movz a64-movk a64-emit a64-bl a64-movz-masked a64-load-imm
     a64-assert-eq a64-start-s elf-find-sec count-und run-a64-nostdlib wasm-uleb missing-wasm-tools find-in-safe-dirs
     unmap-range live-bytes page-round android-bad-needles llvm-extra-dirs vk-kernel-names section-named
-    required-targets wasi-short-write-imports-js)
+    required-targets wasi-short-write-imports-js build-lib-host lib-host-call lib-host-call-flags lib-host-fill0 lib-host-link native-target)
 
   ;; Node 22.23.4 can crash in host GC inside the native fd_write callback with Wasm on stack.
   ;; A JS import avoids that path; cap writes to keep it cold (Wave-4U prints one line in two writes).
@@ -1144,4 +1144,43 @@
   (def required-targets () -> (list str)
     (list "x86-64-linux" "aarch64-linux" "aarch64-apple-darwin" "aarch64-apple-ios"
           "aarch64-apple-ios-sim" "aarch64-linux-android" "x86-64-linux-android"
-          "x86-64-pc-windows-msvc" "wasm32-unknown-unknown" "wasm32-wasi")))
+          "x86-64-pc-windows-msvc" "wasm32-unknown-unknown" "wasm32-wasi"))
+
+  ;; ---- Alien hosts for libraries under test (fixtures/lib_host_util.aln) ----
+
+  ;; Target triple of this machine.
+  (def native-target () -> str !exec
+    (let ((m (sh-out "uname -m")) (os (sh-out "uname -s")))
+      (cond ((equal os "Darwin") "aarch64-apple-darwin") ((equal m "x86_64") "x86-64-linux") (t "aarch64-linux"))))
+
+  ;; Assembly with the lh_* call probes that every host for tgt links.
+  (def lib-host-call ((tgt str)) -> str
+    (cat "tests/multi_target/fixtures/leaf_cabi/" (if (has-substr-p tgt "aarch64") "cs_a64.S" "cs_x64.S")))
+
+  ;; Flags that the probe file for tgt needs: the AArch64 hosts want the full probe, not the small signal one.
+  (def lib-host-call-flags ((tgt str)) -> (list str) (if (has-substr-p tgt "aarch64") (list "-DCS_FULL_PROBE") nil))
+
+  ;; Command that links host object obj for tgt with rest into exe: cmd is a compiler and its flags. The host's export
+  ;; h_main becomes the C main.
+  (def lib-host-link ((cmd (list str)) (tgt str) (obj str) (rest (list str)) (exe str)) -> (list str)
+    (append cmd
+            (append (list (if (has-substr-p tgt "apple") "-Wl,-alias,_h_main,_main" "-Wl,--defsym=main=h_main"))
+                    (append (lib-host-call-flags tgt)
+                            (append (list (lib-host-call tgt) obj) (append rest (list "-o" exe)))))))
+
+  ;; argv with the probe's dead-stack fill set to 0. Drivers run a linked host once as built (junk fill) and once
+  ;; through this, because its library initializes only once per process and uninitialized locals don't all show
+  ;; under the same fill. Hosts that reload their library alternate fills across their own cycles instead.
+  (def lib-host-fill0 ((argv (list str))) -> (list str)
+    (append (list "/usr/bin/env" "ALIEN_LIB_HOST_FILL=0") argv))
+
+  ;; Compile the host tests/multi_target/<src> for tgt into out; t on success (compiler errors go to stderr). lib-tgt is
+  ;; the target of the library under test: when both keep their thread context in %gs, the host moves to r15.
+  (def build-lib-host ((tgt str) (lib-tgt str) (src str) (out str)) -> bool (!io !fs-ro !exec)
+    (let ((r (sh/exec-timeout 300 nil
+               (append (list "build/alien" "--lib" "--lib-prefix" "h_" "--strict-types" "-O2" "--verify-ir" "--lib-dir"
+                             "tests/multi_target/fixtures" "--target" tgt "--file" (cat "tests/multi_target/" src)
+                             "--out-obj" out)
+                       (if (and (equal tgt "x86-64-linux") (equal lib-tgt tgt)) (list "--lib-tc=r15") nil))
+               "")))
+      (if (and (fx= (at r 0) 0) (sh/file-p out)) t (progn (print-err (cat "  [HOST] " src ": " (at r 1) (at r 2))) nil)))))

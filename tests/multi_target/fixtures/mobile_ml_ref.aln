@@ -4,7 +4,7 @@
 
 (module mobile_ml_ref
   (export
-    rd-f32 wr-f32 rd-i8 wr-i8 m-sqrt m-exp m-cos m-sin m-pow
+    now-sec rd-f32 wr-f32 rd-i8 wr-i8 m-sqrt m-exp m-cos m-sin m-pow
     guard-alloc guard-free
     prng-new fill-f32
     quantize-mat-q8 quantize-mat-q4-g32 quantize-act-g32
@@ -19,6 +19,9 @@
   (extern-c c-cos "cos" ((x f64)) -> f64)
   (extern-c c-sin "sin" ((x f64)) -> f64)
   (extern-c c-pow "pow" ((x f64) (y f64)) -> f64)
+
+  ;; Monotonic time in seconds.
+  (def now-sec () -> f64 !io (f64* (f64 (sys-time-ns)) 1e-9))
 
   (def m-sqrt ((x f64)) -> f64 !ffi (c-sqrt x))
   (def m-exp ((x f64)) -> f64 !ffi (c-exp x))

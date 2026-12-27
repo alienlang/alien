@@ -1,6 +1,7 @@
 ;;; tests/multi_target/fixtures/mobile_ml_kernel_bench.aln
 ;;; Pure-Alien Mobile ML NEON/SDOT parity & benchmark suite (replaces 1,765-LOC mobile_ml_kernel_bench.c).
-;;; Links with razor-thin mobile_ml_neon_shim.c (ext/ml/rt_neon_ops.h + pthreads row-split + optional JNI/sampler bridge).
+;;; Links with mobile_ml_neon_shim.c (ext/ml/rt_neon_ops.h kernels + optional sampler). Built with --lib for an Android
+;;; target it also is the JNI library behind dev.alien.ml.MobileMlBridge.
 
 (import mobile_ml_ref :as r)
 (import mobile_ml_llama :as ll)
@@ -20,12 +21,10 @@
 (extern-c c-silu "ml_neon_silu_mul_f32" ((g c-ptr) (u c-ptr) (y c-ptr) (n i64)) -> void)
 (extern-c c-pa "ml_neon_paged_attn_head_f32"
   ((q c-ptr) (kp c-ptr) (vp c-ptr) (bt c-ptr) (hkv i64) (kvh i64) (bsz i64) (d i64) (klim i64) (sc f64) (out c-ptr)) -> void)
-(extern-c c-now "ml_now_sec" () -> f64)
-(extern-c c-pagesz "ml_page_size" () -> i64)
+(extern-c c-gemm-rows "ml_neon_gemm_rows_f32" ((a c-ptr) (b c-ptr) (c c-ptr) (n i64) (k i64) (r0 i64) (r1 i64)) -> void)
+(extern-c c-pagesz "getpagesize" () -> i32)
 (extern-c c-cpus "ml_online_cpus" () -> i32)
 (extern-c c-arch "ml_arch_id" () -> i32)
-(extern-c c-mt-split "ml_mt_row_split"
-  ((kind i32) (p0 c-ptr) (p1 c-ptr) (p2 c-ptr) (p3 c-ptr) (out c-ptr) (asc f64) (n i64) (k i64) (nt i32)) -> i32)
 (extern-c c-al-en "ml_al_enabled" () -> i32)
 (extern-c c-al-shut "ml_al_shutdown" () -> i32)
 
@@ -200,91 +199,169 @@
     f7))
 
 (def ml-decode-step-q8 ((seed i64) (ot int) (ol int)) -> i64 !ffi (ll/decode-step-q8 seed ot ol))
-(def ml-bench-decode ((mode i64) (iters i64)) -> f64 !ffi (ll/bench-decode-tok-per-sec mode iters))
+(def ml-bench-decode ((mode i64) (iters i64)) -> f64 (!io !ffi) (ll/bench-decode-tok-per-sec mode iters))
 
 (def ml-sampler-edges () -> i64 (!io !ffi) (sc/run-sampler-edge-checks))
 
-(export-c "mobile_ml_run_parity" ml-run-parity () -> i32)
-(export-c "mobile_ml_decode_step_q8" ml-decode-step-q8 ((seed i32) (out-top1 c-ptr) (out-logit c-ptr)) -> i32)
+;; A trapped export must not read as success: 0 failures and a decode step's 0 are both passes, so the integer
+;; exports name an error value outside their passing range (-3 is decode-step-q8's guard error). The f64 benchmark
+;; can't, but its trapped 0.0 already fails every caller, which wants a positive rate.
+(export-c "mobile_ml_run_parity" ml-run-parity () -> i32 :on-error -1)
+(export-c "mobile_ml_decode_step_q8" ml-decode-step-q8 ((seed i32) (out-top1 c-ptr) (out-logit c-ptr)) -> i32 :on-error -3)
 (export-c "mobile_ml_bench_decode_tok_per_sec" ml-bench-decode ((mode i32) (iters i32)) -> f64)
-(export-c "mobile_ml_sampler_edge_checks" ml-sampler-edges () -> i32)
+(export-c "mobile_ml_sampler_edge_checks" ml-sampler-edges () -> i32 :on-error -1)
 
-;; Benchmark suite helpers (1-thread + bit-exact pthreads row-split --threads N).
+;; JNI entry points of dev.alien.ml.MobileMlBridge (static methods; neither uses JNIEnv or jclass).
+(def jni-parity ((env int) (cls int)) -> i64 (!io !ffi) (ml-run-parity))
+(def jni-bench ((env int) (cls int) (mode i64) (iters i64)) -> f64 (!io !ffi) (ml-bench-decode mode iters))
+(export-c "Java_dev_alien_ml_MobileMlBridge_runParity" jni-parity ((env c-ptr) (cls c-ptr)) -> i32 :on-error -1)
+(export-c "Java_dev_alien_ml_MobileMlBridge_benchDecodeTokPerSec" jni-bench
+  ((env c-ptr) (cls c-ptr) (mode i32) (iters i32)) -> f64)
+
+;; Benchmark suite helpers (1-thread + bit-exact row split over --threads N OS threads).
 (def- arch-name () -> str !ffi
   (let ((id (c-arch))) (cond ((fx= id 2) "aarch64") ((fx= id 1) "x86_64") (t "unknown"))))
 
 (def- bytes-eq-loop ((a int) (b int) (i i64) (n i64)) -> bool !ffi
   (cond ((fx>= i n) t) ((fx= (ffi-read-u8 a i) (ffi-read-u8 b i)) (bytes-eq-loop a b (fx+ i 1) n)) (t nil)))
 
-(def- bench-st-loop ((kind i64) (p0 int) (p1 int) (p2 int) (p3 int) (out int) (asc f64) (n i64) (k i64) (t0 f64) (it i64)) -> (pair i64 f64) !ffi
-  (cond
-    ((fx= kind 0) (c-gemm p0 p1 out n n k 0 0))
-    ((fx= kind 1) (c-q8s-gemv p0 asc p2 p3 out n k))
-    (t (c-q4s-gemv p0 p1 p2 p3 out n k)))
-  (let ((nit (fx+ it 1)) (dt (f64- (c-now) t0)))
+;; One benchmark kernel: kind (0 square GEMM, 1 Q8_0 SDOT GEMV, 2 Q4_G32 SDOT GEMV), its buffers and an n x k shape.
+(struct Job (kind i64) (p0 int) (p1 int) (p2 int) (p3 int) (out int) (asc f64) (n i64) (k i64))
+
+;; Rows r0..r1-1 of j.
+(def- run-rows ((j Job) (r0 i64) (r1 i64)) -> i64 !ffi
+  (let ((k (Job-k j)) (p2 (Job-p2 j)) (p3 (Job-p3 j)) (out (Job-out j)) (m (fx- r1 r0)))
+    (cond
+      ((fx<= m 0) nil)
+      ((fx= (Job-kind j) 0) (c-gemm-rows (Job-p0 j) (Job-p1 j) out (Job-n j) k r0 r1))
+      ((fx= (Job-kind j) 1) (c-q8s-gemv (Job-p0 j) (Job-asc j) (+ p2 (fx* r0 k)) (+ p3 (fx* r0 4)) (+ out (fx* r0 4)) m k))
+      (t (c-q4s-gemv (Job-p0 j) (Job-p1 j) (+ p2 (fx* r0 (fxshr k 1))) (+ p3 (fx* (fx* r0 (fxshr k 5)) 4))
+           (+ out (fx* r0 4)) m k)))
+    m))
+
+;; First row of part i of nt: parts are whole blocks of 8 rows, except that the last one ends at n.
+(def- row-cut ((n i64) (i i64) (nt i64)) -> i64
+  (if (fx= i nt) n (fx* 8 (/ (fx* (/ (fx+ n 7) 8) i) nt))))
+
+;; Worker thread: compute part i of nt of j for every round it is sent, reply with that round, and stop on round 0.
+;; The reply names the round, the part and the rows computed, so a stale, repeated or short reply is not finished work.
+(def- rows-worker ((parent pid) (j Job) (i i64) (nt i64)) (!ffi !actors)
+  (let ((round (recv)))
+    (if (= round 0)
+      nil
+      (progn
+        (send parent (list 'rows round i (run-rows j (row-cut (Job-n j) i nt) (row-cut (Job-n j) (fx+ i 1) nt))))
+        (rows-worker parent j i nt)))))
+
+;; Start monitored workers for parts i..nt-1 of j. They wait for a round first, so none can exit before its monitor.
+(def- mt-start ((j Job) (i i64) (nt i64)) -> (list pid) (!ffi !actors)
+  (if (fx>= i nt)
+    nil
+    (let ((w (spawn rows-worker (list (self) j i nt))))
+      (monitor w)
+      (cons w (mt-start j (fx+ i 1) nt)))))
+(def- mt-tell ((ws (list pid)) (round i64)) -> i64 !actors
+  (if (null ws) 0 (progn (send (car ws) round) (mt-tell (cdr ws) round))))
+
+;; The next worker message, or an error when none comes: workers that may still hold the buffers are never freed under.
+(def- mt-recv ((what str)) !actors
+  (let ((r (recv-timeout 60000))) (if (null r) (error (cat "benchmark worker " what)) (cdr r))))
+
+;; Collect left replies for round, each from a part not in seen and covering that whole part. A worker that died, timed
+;; out, or answered for another round stops the benchmark instead of counting as work done, and the timed rounds go
+;; through here too, so no iteration is measured from a missing split.
+(def- mt-wait ((j Job) (nt i64) (round i64) (seen i64) (left i64)) -> i64 !actors
+  (if (fx= left 0)
+    0
+    (let ((m (mt-recv "did not reply")))
+      (cond
+        ((not (and (pairp m) (eq (car m) 'rows)))
+         (error (cat "benchmark worker died or sent " (str m))))
+        (t (let ((i (nth 2 m)))
+             (if (and (= (nth 1 m) round) (fx>= i 1) (fx< i nt) (fx= (fxand seen (fxshl 1 i)) 0)
+                      (= (nth 3 m) (fx- (row-cut (Job-n j) (fx+ i 1) nt) (row-cut (Job-n j) i nt))))
+               (mt-wait j nt round (fxor seen (fxshl 1 i)) (fx- left 1))
+               (error (cat "benchmark reply does not match round " (str round) ": " (str m))))))))))
+
+;; Stop the workers and wait until every one has exited normally, so their buffers can be freed.
+(def- mt-down ((left i64)) -> i64 !actors
+  (if (fx= left 0)
+    0
+    (let ((m (mt-recv "did not stop")))
+      (if (and (pairp m) (eq (car m) 'down) (eq (nth 2 m) 'normal))
+        (mt-down (fx- left 1))
+        (error (cat "benchmark worker did not stop cleanly: " (str m)))))))
+(def- mt-stop ((ws (list pid))) -> i64 !actors (mt-tell ws 0) (mt-down (len ws)))
+
+;; Compute all rows of j in round: part 0 on this thread, the others on ws.
+(def- mt-split ((j Job) (ws (list pid)) (nt i64) (round i64)) -> i64 (!ffi !actors)
+  (mt-tell ws round)
+  (run-rows j 0 (row-cut (Job-n j) 1 nt))
+  (mt-wait j nt round 0 (len ws)))
+
+;; Iterations and seconds of j, on ws when nt > 1: at least 20 iterations and 5 ms.
+(def- bench-loop ((j Job) (ws (list pid)) (nt i64) (t0 f64) (it i64)) -> (pair i64 f64) (!io !ffi !actors)
+  (if (fx= nt 1) (run-rows j 0 (Job-n j)) (mt-split j ws nt (fx+ it 2)))
+  (let ((nit (fx+ it 1)) (dt (f64- (r/now-sec) t0)))
     (if (and (or (fx< nit 20) (f64< dt 0.005)) (fx< nit 100000))
-      (bench-st-loop kind p0 p1 p2 p3 out asc n k t0 nit)
+      (bench-loop j ws nt t0 nit)
       (cons nit dt))))
 
-(def- bench-mt-loop ((kind i64) (p0 int) (p1 int) (p2 int) (p3 int) (out int) (asc f64) (n i64) (k i64) (nt i64) (t0 f64) (it i64)) -> (pair i64 f64) !ffi
-  (c-mt-split kind p0 p1 p2 p3 out asc n k nt)
-  (let ((nit (fx+ it 1)) (dt (f64- (c-now) t0)))
-    (if (and (or (fx< nit 20) (f64< dt 0.005)) (fx< nit 100000))
-      (bench-mt-loop kind p0 p1 p2 p3 out asc n k nt t0 nit)
-      (cons nit dt))))
+;; work units per iteration over the time of r, in 1e9 per second.
+(def- giga-rate ((work f64) (r (pair i64 f64))) -> f64
+  (if (f64> (cdr r) 0.0) (f64/ (f64* work (f64 (car r))) (f64* (cdr r) 1e9)) 0.0))
 
-(def- run-one-bench ((name str) (unit str) (work f64) (kind i64) (p0 int) (p1 int) (p2 int) (p3 int)
-                     (out int) (out-bytes i64) (asc f64) (n i64) (k i64) (nt i64)) -> i64 (!io !ffi)
-  (cond ((fx= kind 0) (c-gemm p0 p1 out n n k 0 0))
-        ((fx= kind 1) (c-q8s-gemv p0 asc p2 p3 out n k))
-        (t (c-q4s-gemv p0 p1 p2 p3 out n k)))
-  (let* ((st (bench-st-loop kind p0 p1 p2 p3 out asc n k (c-now) 0))
-         (rate (if (f64> (cdr st) 0.0) (f64/ (f64* work (f64 (car st))) (f64* (cdr st) 1e9)) 0.0)))
+(def- run-one-bench ((name str) (unit str) (work f64) (j Job) (out-bytes i64) (nt i64)) -> i64 (!io !ffi !actors)
+  (run-rows j 0 (Job-n j))
+  (let ((rate (giga-rate work (bench-loop j nil 1 (r/now-sec) 0))) (out (Job-out j)))
     (print (cat name " " unit "=" (str rate)))
     (if (fx<= nt 1)
       0
       (let* ((ref (ffi-alloc-buf out-bytes))
              (_cp (ffi-memcpy ref out out-bytes))
              (_z (ffi-memset out 0 out-bytes))
-             (_m0 (c-mt-split kind p0 p1 p2 p3 out asc n k nt))
+             (ws (mt-start j 1 nt))
+             (_m0 (mt-split j ws nt 1))
              (exact (bytes-eq-loop out ref 0 out-bytes))
-             (mt (bench-mt-loop kind p0 p1 p2 p3 out asc n k nt (c-now) 0))
-             (mrate (if (f64> (cdr mt) 0.0) (f64/ (f64* work (f64 (car mt))) (f64* (cdr mt) 1e9)) 0.0))
+             (mrate (giga-rate work (bench-loop j ws nt (r/now-sec) 0)))
              (spd (if (f64> rate 0.0) (f64/ mrate rate) 0.0)))
+        (mt-stop ws)
         (ffi-free-buf ref out-bytes)
         (print (cat name " threads=" (str nt) " " unit "=" (str mrate) " speedup=" (str spd)
                     "x bitexact=" (if exact "1" "0")))
         (if exact 0 1)))))
 
+;; Benchmark inputs. Weights and scales differ from row to row, so a part computed from the wrong rows is not bit-exact.
+(def- row-scale ((i i64)) -> f64 (f64* 0.0001 (f64 (fx+ 100 (mod i 101)))))
 (def- fill-q8-bench ((aq int) (wq int) (ws int) (i i64) (n i64) (k i64)) -> i64 !ffi
   (if (fx< i k) (r/wr-i8 aq i (fx- (mod i 127) 63)) nil)
-  (if (fx< i n) (r/wr-f32 ws i 0.01) nil)
+  (if (fx< i n) (r/wr-f32 ws i (row-scale i)) nil)
   (if (fx>= i (fx* n k)) 0
     (progn (r/wr-i8 wq i (fx- (mod (fx* i 7) 127) 63)) (fill-q8-bench aq wq ws (fx+ i 1) n k))))
 
 (def- fill-q4-bench ((aq int) (as int) (wq int) (ws int) (i i64) (n i64) (k i64) (ng i64)) -> i64 !ffi
   (if (fx< i k) (r/wr-i8 aq i (fx- (mod i 127) 63)) nil)
   (if (fx< i ng) (r/wr-f32 as i 0.01) nil)
-  (if (fx< i (fx* n ng)) (r/wr-f32 ws i 0.02) nil)
+  (if (fx< i (fx* n ng)) (r/wr-f32 ws i (row-scale i)) nil)
   (if (fx>= i (fx* n (fxshr k 1))) 0
-    (progn (ffi-write-u8 wq i (fxand i 255)) (fill-q4-bench aq as wq ws (fx+ i 1) n k ng))))
+    (progn (ffi-write-u8 wq i (fxand (fx+ i (fxshr i 10)) 255)) (fill-q4-bench aq as wq ws (fx+ i 1) n k ng))))
 
-(def- run-bench-suite ((nt i64)) -> i64 (!io !ffi)
+(def- run-bench-suite ((nt i64)) -> i64 (!io !ffi !actors)
   (print (cat "bench arch=" (arch-name) " dotprod=" (str (c-has-dot)) " page_size=" (str (c-pagesz))))
   (if (fx> nt 1) (print (cat "bench threads requested=" (str nt) " active=" (str nt))) nil)
   (let* ((rng (r/prng-new 3203342374))
          (a (ffi-alloc-buf 262144)) (b (ffi-alloc-buf 262144)) (c (ffi-alloc-buf 262144))
          (_fa (r/fill-f32 rng a 65536 -1.0 1.0)) (_fb (r/fill-f32 rng b 65536 -1.0 1.0))
-         (f0 (run-one-bench "gemm_f32 256x256" "gflops" 33554432.0 0 a b 0 0 c 262144 0.0 256 256 nt))
+         (f0 (run-one-bench "gemm_f32 256x256" "gflops" 33554432.0 (make-Job 0 a b 0 0 c 0.0 256 256) 262144 nt))
          (_f1 (ffi-free-buf a 262144)) (_f2 (ffi-free-buf b 262144)) (_f3 (ffi-free-buf c 262144))
          (_fr (ffi-free-buf rng 8))
          (aq (ffi-alloc-buf 2048)) (wq (ffi-alloc-buf 4194304)) (ws (ffi-alloc-buf 8192)) (out (ffi-alloc-buf 8192))
          (_fq8 (fill-q8-bench aq wq ws 0 2048 2048))
-         (f1 (fx+ f0 (run-one-bench "q8_0_gemv 2048x2048" "gbs" 4204544.0 1 aq 0 wq ws out 8192 0.01 2048 2048 nt)))
+         (f1 (fx+ f0 (run-one-bench "q8_0_gemv 2048x2048" "gbs" 4204544.0 (make-Job 1 aq 0 wq ws out 0.01 2048 2048) 8192 nt)))
          (_g1 (ffi-free-buf wq 4194304)) (_g2 (ffi-free-buf ws 8192))
          (as (ffi-alloc-buf 256)) (wq4 (ffi-alloc-buf 2097152)) (ws4 (ffi-alloc-buf 524288))
          (_fq4 (fill-q4-bench aq as wq4 ws4 0 2048 2048 64))
-         (f2 (fx+ f1 (run-one-bench "q4_g32_gemv 2048x2048" "gbs" 2623488.0 2 aq as wq4 ws4 out 8192 0.0 2048 2048 nt)))
+         (f2 (fx+ f1 (run-one-bench "q4_g32_gemv 2048x2048" "gbs" 2623488.0 (make-Job 2 aq as wq4 ws4 out 0.0 2048 2048) 8192 nt)))
          (_h1 (ffi-free-buf aq 2048)) (_h2 (ffi-free-buf out 8192)) (_h3 (ffi-free-buf as 256))
          (_h4 (ffi-free-buf wq4 2097152)) (_h5 (ffi-free-buf ws4 524288)))
     (let* ((t0 (ll/bench-decode-tok-per-sec 0 10))
@@ -321,7 +398,7 @@
     (t (parse-args (cdr args) db nt))))
 
 ;; CLI entry point: run parity + optional --bench [--threads N|auto] + shutdown + summary.
-(def main () -> i64 (!io !ffi)
+(def main () -> i64 (!io !ffi !actors)
   (let* ((p (parse-args (cdr (sys-argv)) nil 1))
          (do-bench (car p))
          (nt (cdr p)))
