@@ -114,11 +114,12 @@
           (fill-rev-str acc (vec-make (fx+ cnt 1) (sub s i n)) (fx- cnt 1))
           (split-lines-loop s (fx+ k 1) n (cons (sub s i (fx+ k 1)) acc) (fx+ cnt 1))))))
 
-  ;; Checks whether ref[idx] equals s[i..end) byte-for-byte without allocating a substring.
-  (def- ref-line-eq? ((ref (vec str)) (idx i64) (nref i64) (s str) (i i64) (w i64)) -> bool
-    (and (fx>= idx 0) (fx< idx nref)
-         (let ((r (vec-ref ref idx)))
-           (and (fx= (len r) w) (string-eq-at s i r)))))
+  ;; Reuses ref[idx] when it equals the input slice byte-for-byte.
+  (def- matching-line ((ref (vec str)) (idx i64) (nref i64) (s str) (i i64) (w i64)) -> (? str)
+    (if (and (fx>= idx 0) (fx< idx nref))
+      (let ((line (vec-ref ref idx)))
+        (if (and (fx= (len line) w) (string-eq-at s i line)) line nil))
+      nil))
 
   ;; Tokenizes lines of s while reusing identical string handles from ref via a sliding alignment offset.
   (def- split-lines-sharing ((s str) (ref (vec str))) -> (vec str)
@@ -136,27 +137,22 @@
            (w (fx- end i))
            (ai (fx+ cnt off)))
       (bind ((tok str) (off2 i64) (m2 i64))
-        (cond
-          ((ref-line-eq? ref ai nref s i w) (values (vec-ref ref ai) off 0))
-          ((ref-line-eq? ref (fx+ ai 1) nref s i w) (values (vec-ref ref (fx+ ai 1)) (fx+ off 1) 0))
-          ((ref-line-eq? ref (fx- ai 1) nref s i w) (values (vec-ref ref (fx- ai 1)) (fx- off 1) 0))
-          (t (values (sub s i end) off (fx+ miss 1))))
+        (let ((same (matching-line ref ai nref s i w)))
+          (if (not (null same))
+            (values same off 0)
+            (let ((next (matching-line ref (fx+ ai 1) nref s i w)))
+              (if (not (null next))
+                (values next (fx+ off 1) 0)
+                (let ((prev (matching-line ref (fx- ai 1) nref s i w)))
+                  (if (not (null prev))
+                    (values prev (fx- off 1) 0)
+                    (values (sub s i end) off (fx+ miss 1))))))))
         (cond
           ((or (fx< k 0) (fx>= end n))
            (fill-rev-str acc (vec-make (fx+ cnt 1) tok) (fx- cnt 1)))
           ((fx>= m2 16)
            (split-lines-loop s end n (cons tok acc) (fx+ cnt 1)))
           (t (split-share-loop s end n ref nref off2 m2 (cons tok acc) (fx+ cnt 1)))))))
-
-  ;; Number of lines split-lines returns for s[i..n), counted without allocating (fast 7-byte LF run skip).
-  (def- count-lines ((s str) (i i64) (n i64) (acc i64)) -> i64
-    (cond
-      ((fx>= i n) acc)
-      ((and (fx<= (fx+ i 7) n) (fx= (bytes-u56-at s i) 2825788001487370))
-       (count-lines s (fx+ i 7) n (fx+ acc 7)))
-      (t
-       (let ((k (bytes-find-byte s i 10)))
-         (if (fx< k 0) (fx+ acc 1) (count-lines s (fx+ k 1) n (fx+ acc 1)))))))
 
   ;; Token class of a byte via 128-byte ASCII table: 0 word ([A-Za-z0-9_] and >=128), 1 whitespace, 2 other.
   (def- byte-class ((b i64)) -> i64
@@ -195,32 +191,19 @@
   (def- run-end ((mk u8-vec) (base i64) (i i64) (n i64)) -> i64
     (if (or (fx>= i n) (fx= (u8-vec-ref mk (fx+ base i)) 0)) i (run-end mk base (fx+ i 1) n)))
 
-  ;; Single-step tail of same-run, used once a mark or the end is within 8 pairs.
-  (def- same-run1 ((mk u8-vec) (na i64) (nb i64) (i i64) (j i64) (k i64)) -> i64
-    (if (and (fx< i na) (fx< j nb) (fx= (u8-vec-ref mk (fx+ 1 i)) 0) (fx= (u8-vec-ref mk (fx+ (fx+ na 3) j)) 0))
-      (same-run1 mk na nb (fx+ i 1) (fx+ j 1) (fx+ k 1))
-      k))
-
-  ;; Sum of side a's 8 marks for tokens i..i+7; zero means the whole run is unmarked.
-  (def- marks-a8 ((mk u8-vec) (i i64)) -> i64
-    (fx+ (fx+ (fx+ (u8-vec-ref mk (fx+ 1 i)) (u8-vec-ref mk (fx+ 2 i)))
-              (fx+ (u8-vec-ref mk (fx+ 3 i)) (u8-vec-ref mk (fx+ 4 i))))
-         (fx+ (fx+ (u8-vec-ref mk (fx+ 5 i)) (u8-vec-ref mk (fx+ 6 i)))
-              (fx+ (u8-vec-ref mk (fx+ 7 i)) (u8-vec-ref mk (fx+ 8 i))))))
-
-  ;; Sum of side b's 8 marks for tokens j..j+7; zero means the whole run is unmarked.
-  (def- marks-b8 ((mk u8-vec) (na i64) (j i64)) -> i64
-    (fx+ (fx+ (fx+ (u8-vec-ref mk (fx+ (fx+ na 3) j)) (u8-vec-ref mk (fx+ (fx+ na 4) j)))
-              (fx+ (u8-vec-ref mk (fx+ (fx+ na 5) j)) (u8-vec-ref mk (fx+ (fx+ na 6) j))))
-         (fx+ (fx+ (u8-vec-ref mk (fx+ (fx+ na 7) j)) (u8-vec-ref mk (fx+ (fx+ na 8) j)))
-              (fx+ (u8-vec-ref mk (fx+ (fx+ na 9) j)) (u8-vec-ref mk (fx+ (fx+ na 10) j))))))
-
-  ;; Length of the run of unmarked token pairs starting at (i, j), 8 clear pairs at a time.
+  ;; Counts unmarked pairs, skipping eight at a time and locating the first nonzero byte.
   ;; @opt-hot
-  (def- same-run ((mk u8-vec) (na i64) (nb i64) (i i64) (j i64) (k i64)) -> i64
-    (if (and (fx<= (fx+ i 8) na) (fx<= (fx+ j 8) nb) (fx= (fx+ (marks-a8 mk i) (marks-b8 mk na j)) 0))
-      (same-run mk na nb (fx+ i 8) (fx+ j 8) (fx+ k 8))
-      (same-run1 mk na nb i j k)))
+  (def- same-run ((mk u8-vec) (a i64) (b i64) (n i64) (k i64)) -> i64
+    (cond
+      ((fx>= k n) k)
+      ((fx<= (fx+ k 8) n)
+       (let ((marks (u64-or (u8-vec-u64-at mk (fx+ a k)) (u8-vec-u64-at mk (fx+ b k)))))
+         (if (u64= marks 0)
+           (same-run mk a b n (fx+ k 8))
+           (fx+ k (fxshr (i64-ctz marks) 3)))))
+      ((fx= (fx+ (u8-vec-ref mk (fx+ a k)) (u8-vec-ref mk (fx+ b k))) 0)
+       (same-run mk a b n (fx+ k 1)))
+      (t k)))
 
   ;; Edit script read off the marks: at each point a Delete run, then an Insert run, else a Same run.
   (def- build-edits ((mk u8-vec) (na i64) (nb i64) (i i64) (j i64) (acc (list Edit))) -> (list Edit)
@@ -233,7 +216,7 @@
        (let ((e (run-end mk (fx+ na 3) j nb)))
          (build-edits mk na nb i e (cons (Insert i j (fx- e j)) acc))))
       (t
-       (let ((k (same-run mk na nb i j 0)))
+       (let ((k (same-run mk (fx+ i 1) (fx+ (fx+ na 3) j) (imin (fx- na i) (fx- nb j)) 0)))
          (if (fx= k 0)
            (reverse (if (fx< i na) (cons (Delete i j (fx- na i)) acc) (cons (Insert i j (fx- nb j)) acc)))
            (build-edits mk na nb (fx+ i k) (fx+ j k) (cons (Same i j k) acc)))))))
@@ -243,7 +226,7 @@
     (cond
       ((and (fx>= i na) (fx>= j nb)) (reverse acc))
       ((and (fx< i na) (fx< j nb) (fx= (u8-vec-ref mk (fx+ 1 i)) 0) (fx= (u8-vec-ref mk (fx+ (fx+ na 3) j)) 0))
-       (let ((k (same-run mk na nb (fx+ i 1) (fx+ j 1) 1)))
+       (let ((k (same-run mk (fx+ i 1) (fx+ (fx+ na 3) j) (imin (fx- na i) (fx- nb j)) 1)))
          (marks-changes mk na nb (fx+ i k) (fx+ j k) swapped acc)))
       (t
        (let* ((ei (if (and (fx< i na) (fx= (u8-vec-ref mk (fx+ 1 i)) 1)) (run-end mk 1 (fx+ i 1) na) i))
@@ -307,14 +290,18 @@
   (def- limits-nonneg-p ((lim DiffLimits)) -> bool
     (and (fx>= (difflimits-max-edit-d lim) 0) (fx>= (difflimits-max-work lim) 0)))
 
+  ;; Builds the zero-edit script and shares the token vector across both sides.
+  (def- same-diff ((v (vec str))) -> (res/Result Diff str)
+    (let ((n (len v)))
+      (res/Ok (make-diff v v (if (fx= n 0) nil (list (Same 0 0 n)))))))
+
   ;; Line diff under lim in mode with horizon h (see diff-core); checks line counts before allocating lines.
   (def- diff-lines-mode ((lim DiffLimits) (a str) (b str) (mode i64) (h i64)) -> (res/Result Diff str)
     (let ((ml (difflimits-max-lines lim)))
       (cond
         ((or (lines-over-p a ml) (lines-over-p b ml)) (res/Err "diff: input exceeds max-lines"))
         ((and (limits-nonneg-p lim) (equal a b))
-         (let ((va (split-lines a)))
-           (res/Ok (make-diff va va (if (fx= (len va) 0) nil (list (Same 0 0 (len va))))))))
+         (same-diff (split-lines a)))
         (t
          (let* ((va (split-lines a))
                 (vb (split-lines-sharing b va)))
@@ -347,8 +334,7 @@
       (cond
         ((or (words-over-p a ml) (words-over-p b ml)) (res/Err "diff: input exceeds max-lines"))
         ((and (limits-nonneg-p lim) (equal a b))
-         (let ((va (split-words a)))
-           (res/Ok (make-diff va va (if (fx= (len va) 0) nil (list (Same 0 0 (len va))))))))
+         (same-diff (split-words a)))
         (t (diff-core lim (split-words a) (split-words b) 0 0)))))
 
   ;; Exact shortest word edit script between two texts under the default limits.
@@ -646,22 +632,24 @@
              ((s5 !strbuf) (sb-push s4 " @@" (hunk-heading h) "\n")))
         (render-hunks (render-lines s5 (hunk-lines h)) (cdr hs)))))
 
-  ;; Appends the "--- old" and "+++ new" header lines of p.
-  (def- push-header ((sb !strbuf) (p Patch)) -> !strbuf
-    (sb-push sb "--- " (patch-old-label p) "\n" "+++ " (patch-new-label p) "\n"))
+  ;; Appends the "--- old" and "+++ new" file headers.
+  (def- push-header ((sb !strbuf) (old-label str) (new-label str)) -> !strbuf
+    (sb-push sb "--- " old-label "\n+++ " new-label "\n"))
 
   ;; GNU unified text of p (nothing at all when p has no hunks). The exact size is computed first, so the text is
   ;; built only when it fits max-bytes (capped at 64 MiB); Err for a newline in a label or heading.
   (def unified-render ((p Patch) (max-bytes i64)) -> (res/Result str str)
-    (cond
-      ((null (patch-hunks p)) (res/Ok ""))
-      ((or (has-nl (patch-old-label p)) (has-nl (patch-new-label p))) (res/Err "diff: label contains a newline"))
-      (t
-       (let ((cap (imin (imax max-bytes 0) (max-str-bytes))))
-         (let-result ((n (hunks-size (patch-hunks p) (fx+ 10 (fx+ (len (patch-old-label p)) (len (patch-new-label p)))) cap)))
-           (if (fx> n cap)
-             (res/Err (out-msg))
-             (sized-str (render-hunks (push-header (strbuf-new (fx+ n 1)) p) (patch-hunks p)) n)))))))
+    (let ((hs (patch-hunks p)) (old (patch-old-label p)) (new (patch-new-label p)))
+      (cond
+        ((null hs) (res/Ok ""))
+        ((or (has-nl old) (has-nl new)) (res/Err "diff: label contains a newline"))
+        (t
+         (let ((cap (imin (imax max-bytes 0) (max-str-bytes)))
+               (head-size (fx+ 10 (fx+ (len old) (len new)))))
+           (let-result ((n (hunks-size hs head-size cap)))
+             (if (fx> n cap)
+               (res/Err (out-msg))
+               (sized-str (render-hunks (push-header (strbuf-new (fx+ n 1)) old new) hs) n))))))))
 
   ;; GNU `diff -U ctx --label old-label --label new-label` of texts a and b (Myers, or patience when set) under lim.
   (def unified-format-with ((lim DiffLimits) (ctx i64) (patience bool) (old-label str) (new-label str) (a str) (b str))
@@ -853,7 +841,7 @@
         (t
          (let* ((e1 (line-next text h))
                 (e2 (line-next text e1))
-                (ln (fx+ (count-lines text 0 h 0) 1)))
+                (ln (fx+ (count-lines-lim text 0 h h 0) 1)))
            (if (fx< e2 0)
              (res/Err (line-err "patch ends without a newline" (fx+ ln 1)))
              (let-result ((hs (parse-hunks text e2 (fx+ ln 2) 0 0 nil nil)))
