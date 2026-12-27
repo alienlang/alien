@@ -1551,7 +1551,7 @@
                (xa-be-x64-ir-has-exact-op-p
                  (xa-be-x64-peep-run (funcall wrap '((28 2 2) (0 10) (76 "e" 8 1)))
                    (cons (xa-be-x64-stb-set 10) (map)) -1000000000 nil nil nil nil nil nil) '(28 2 2)) t))))
-    (xa-be-x64-tsc-loop (xa-append-fast cases (xa-append-fast (xa-be-x64-scg-cases) (xa-append-fast (xa-be-x64-inv-br-cases) (xa-be-x64-lcall-lv-cases)))) 0)))
+    (xa-be-x64-tsc-loop (xa-append-fast cases (xa-append-fast (xa-be-x64-scg-cases) (xa-append-fast (xa-be-x64-inv-br-cases) (xa-append-fast (xa-be-x64-hbm-exit-cases) (xa-be-x64-lcall-lv-cases))))) 0)))
 ;; Build one `-O2` inversion case around the branch `br`, the instructions `mid` before the jump, and the suffix `post`.
 ;; Below `-O2` it must have the same result without `mid`, and leave the code as it is otherwise.
 (def- xa-be-x64-inv-br-case (name br mid jmp post want)
@@ -1597,6 +1597,42 @@
       (xa-be-x64-inv-br-case "inv-br-parity" '(5 "p" ".L1") nil j2 l1 nil)
       (list "inv-br-scan-flag"
         (fxand (nth 4 (xa-be-x64-pp-r2-scan (append (cons ge lu) (cons j2 l1)) 0 t nil (map) (map) (map) (map) (map) nil 0)) 8) 8))))
+;; Whether three equal `bt` masks hoist into the callee-saved `r`, saved with `saves` and reloaded by the first of two
+;; exits. `other` is the code of the second exit. The mask register is an argument register, so it is cleared after the
+;; last `bt`: an external jump would keep it live, and the pass would stop before it looks at the exits.
+(def- xa-be-x64-hbm-exit-case (name (r i64) saves other want)
+  (let* ((bt '((4 1 4294967297) (263 1 7))) (bt3 (append bt (append bt (append bt '((4 1 0))))))
+         (exit1 (list '(10 7 9) '(5 "e" ".Lb") '(4 0 1) (list 2 r 5 -16) '(1 4 5) '(19 5) '(21) '(0 ".Lb")))
+         (ir (append '((0 "xfn_hbm") (18 5) (1 5 4) (20 0) (12 4 32)) (append saves (append bt3 (append exit1 other))))))
+    (list (cat "hbm-exit-" name "-r" (str r)) (xa-be-x64-ir-has-exact-op-p (xa-be-x64-pp-hoist-bt-mask ir t) (list 263 r 7)) want)))
+;; `bt` mask hoisting borrows a saved register only when every exit restores it: an earlier pass drops the reload on a
+;; path which never wrote the register. A second saved register which every exit restores is used instead.
+(def- xa-be-x64-hbm-exit-reg-cases ((r i64) acc)
+  (let* ((sv (list (list 3 5 -16 r))) (ld (list 2 r 5 -16)) (leave '((1 4 5) (19 5))) (epi '((1 4 5) (19 5) (21)))
+         (r2 (if (fx= r 13) 12 13)) (sv2 (append sv (list (list 3 5 -24 r2)))) (epi2 (cons (list 2 r2 5 -24) epi)))
+    (append
+      (list
+        (xa-be-x64-hbm-exit-case "restored" r sv (cons '(4 0 2) (cons ld epi)) t)
+        (xa-be-x64-hbm-exit-case "restored-result-move" r sv (cons '(1 0 7) (cons ld epi)) t)
+        (xa-be-x64-hbm-exit-case "trap" r sv '((9 "rt_err_type") (75)) t)
+        (xa-be-x64-hbm-exit-case "ret" r sv (cons '(4 0 2) epi) nil)
+        (xa-be-x64-hbm-exit-case "ret-result-move" r sv (cons '(1 0 7) epi) nil)
+        (xa-be-x64-hbm-exit-case "ret-bare" r sv '((4 0 2) (21)) nil)
+        ;; Two paths join at `.Lc`: neither reloads, then only the second one does.
+        (xa-be-x64-hbm-exit-case "ret-shared-tail" r sv (append '((4 0 2) (5 "l" ".Lc") (4 0 3) (0 ".Lc")) epi) nil)
+        (xa-be-x64-hbm-exit-case "ret-shared-tail-one-reload" r sv (append (list '(4 0 2) '(5 "l" ".Lc") ld '(0 ".Lc")) epi) nil)
+        (xa-be-x64-hbm-exit-case "tail-jump" r sv (append leave '((7 "xfn_g"))) nil)
+        (xa-be-x64-hbm-exit-case "tail-jump-short" r sv (append leave '((8 "xfn_g"))) nil)
+        (xa-be-x64-hbm-exit-case "tail-jump-indirect" r sv (append leave '((60 10))) nil)
+        (xa-be-x64-hbm-exit-case "tail-jump-conditional" r sv (append '((5 "l" "xfn_g") (4 0 2)) (cons ld epi)) nil)
+        (xa-be-x64-hbm-exit-case "tail-jump-conditional-short" r sv (append '((6 "l" "xfn_g") (4 0 2)) (cons ld epi)) nil)
+        (list (cat "hbm-exit-next-register-r" (str r))
+          (nth 1 (xa-be-x64-hbm-exit-case "" r2 (list (list 3 5 -16 r2) (list 3 5 -24 r)) (cons '(4 0 2) (cons (list 2 r2 5 -16) epi)) t)) t)
+        (xa-be-x64-hbm-exit-case "other-restored" r sv2 (cons '(4 0 2) epi2) nil))
+      acc)))
+(def xa-be-x64-hbm-exit-cases ()
+  (->> nil (xa-be-x64-hbm-exit-reg-cases 14) (xa-be-x64-hbm-exit-reg-cases 15) (xa-be-x64-hbm-exit-reg-cases 3)
+    (xa-be-x64-hbm-exit-reg-cases 12) (xa-be-x64-hbm-exit-reg-cases 13)))
 ;; Local-label call liveness & sibling lv-ctx regression cases (preserve GPRs and RFLAGS across direct/indirect local calls).
 (def xa-be-x64-lcall-lv-cases ()
   (let* ((ir-lv '((0 "xfn_lc_lv") (4 11 42) (9 ".Lsub") (21) (0 ".Lsub") (1 0 11) (21)))

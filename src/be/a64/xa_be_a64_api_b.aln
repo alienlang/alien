@@ -1735,14 +1735,15 @@
       (and (fx>= lm 0) (fx= (fxand lm (fxshl 1 r)) 0)))))
 
 ;; True when GPR `r` (`0..25`) is provably dead immediately before `xs` using bounded forward scan + `lbl-m`/`lin-m`.
-;; At `ret`, only `x0` is live when `single-ret-p` or when `(str-x 31 28 224)` clears MV-return state (non-`raw-mv-p`).
+;; At `ret`, `x19` and up are live (an earlier pass may have dropped the reload of an unchanged register), and of `x0..x18`
+;; only `x0` when `single-ret-p` or when `(str-x 31 28 224)` clears MV-return state (non-`raw-mv-p`), else `x0..x7`.
 (def xa-be-a64-pp-dead-after-p (r xs lbl-m lin-m call-use-m single-ret-p orig-sr raw-mv-p fuel)
   (cond
     ((or (null xs) (fx<= fuel 0) (fx< r 0) (fx> r 25)) nil)
     (t
      (let* ((ins (car xs)) (op (car ins)) (rb (fxshl 1 r)))
        (case op
-         (ret (if single-ret-p (not (fx= r 0)) (fx> r 7)))
+         (ret (and (fx< r 19) (if single-ret-p (not (fx= r 0)) (fx> r 7))))
          (brk t)
          ;; Indirect `br` (jump-table dispatch) has unknown successors: never prove `r` dead across it.
          (br nil)
