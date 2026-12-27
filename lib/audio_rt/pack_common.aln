@@ -1,21 +1,19 @@
 ;;; audio_rt.pack_common -- Shared internal `.rodata` / `__TEXT,__const` little-endian packing helpers
 ;;; for `audio_rt.x64_enc` and `audio_rt.a64_buf`. Pure (`--caps none --strict-types`).
-;;; Minimal leaf closure (`ir`, `layout`, `eval`, `f32_exact`, `sched` only; zero `opt_licm` dependency).
+;;; Minimal leaf closure (`ir`, `layout`, `eval`, `sched` only; zero `opt_licm` dependency).
 (module audio_rt.pack_common
   (export
     u64-halves ro-pack-vals ro-pack-u32s ro-pack-f32s ro-pack-param-meta-bytes)
 
   (import audio_rt.ir :as ir)
   (import audio_rt.layout :as lay)
-  (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
   (import audio_rt.sched :as sc)
 
-  ;; Split exact 64-bit unsigned `int` into `(lo32 . hi32)` fixnum pair.
+  ;; Split the low 64 bits of an exact integer into a `(lo32 . hi32)` fixnum pair.
   (def u64-halves ((u int)) -> (pair i64 i64)
-    (let* ((lo-i (mod u 4294967296))
-           (hi-i (mod (/ (- u lo-i) 4294967296) 4294967296)))
-      (cons (if (fixnump lo-i) lo-i 0) (if (fixnump hi-i) hi-i 0))))
+    (let ((word (bytes-u64 u)))
+      (cons (bytes-u32-at word 0) (bytes-u32-at word 4))))
 
   ;; Push a list of `ev/Val` values with element type `el` into `!strbuf`.
   (def- push-vals! ((sb !strbuf) (el ir/Elem) (vs (list ev/Val))) -> !strbuf
@@ -24,19 +22,10 @@
              ((sb1 !strbuf)
               (match el
                 ((ir/EF32) (strbuf-push-f32! sb (match v ((ev/VF x) x) (_ 0.0))))
-                ((ir/EF64)
-                 (let ((pr (u64-halves (fe/f64-bits-u (match v ((ev/VF x) x) (_ 0.0))))))
-                   (strbuf-push-u32! (strbuf-push-u32! sb (car pr)) (cdr pr))))
+                ((ir/EF64) (strbuf-push-f64! sb (match v ((ev/VF x) x) (_ 0.0))))
                 ((ir/EI32) (strbuf-push-u32! sb (match v ((ev/VI n) (if (fixnump n) n 0)) (_ 0))))
-                ((ir/EI64)
-                 (let* ((n (match v ((ev/VI k) k) (_ 0)))
-                        (lo (if (fixnump (mod n 4294967296)) (mod n 4294967296) 0))
-                        (hi (if (fixnump (mod (/ (- n lo) 4294967296) 4294967296))
-                              (mod (/ (- n lo) 4294967296) 4294967296) 0)))
-                   (strbuf-push-u32! (strbuf-push-u32! sb lo) hi)))
-                ((ir/EI16)
-                 (let ((n (match v ((ev/VI k) (if (fixnump k) k 0)) (_ 0))))
-                   (strbuf-push-byte! (strbuf-push-byte! sb (fxand n 255)) (fxand (fxshr n 8) 255)))))))
+                ((ir/EI64) (strbuf-push-u64! sb (match v ((ev/VI n) n) (_ 0))))
+                ((ir/EI16) (strbuf-push-u16! sb (match v ((ev/VI n) (if (fixnump n) n 0)) (_ 0)))))))
         (push-vals! sb1 el (cdr vs)))))
 
   ;; Serialize a list of `ev/Val` with element type `el` into raw little-endian bytes.
@@ -63,18 +52,15 @@
   (def- push-param-meta! ((tag str) (p sc/Program) (ps (list sc/ParamSpec)) (sb !strbuf)) -> !strbuf
     (if (null ps) sb
       (let* ((pr (car ps))
-             (lo (u64-halves (fe/f64-bits-u (sc/paramspec-lo pr))))
-             (hi (u64-halves (fe/f64-bits-u (sc/paramspec-hi pr))))
-             (df (u64-halves (fe/f64-bits-u (sc/paramspec-def pr))))
              (eb (if (sc/paramspec-f32-p pr) 4 8))
              (r-off (if-some (pl (lay/layout-find (sc/program-layout p) (sc/paramspec-region pr)))
                       (lay/placed-offset pl)
                       (error (cat tag ": missing param region " (sc/paramspec-region pr)))))
              (off (fx+ r-off (fx* (sc/paramspec-index pr) eb)))
              (f32p (if (sc/paramspec-f32-p pr) 1 0))
-             ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! sb (car lo)) (cdr lo)))
-             ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s1 (car hi)) (cdr hi)))
-             ((s3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s2 (car df)) (cdr df)))
+             ((s1 !strbuf) (strbuf-push-f64! sb (sc/paramspec-lo pr)))
+             ((s2 !strbuf) (strbuf-push-f64! s1 (sc/paramspec-hi pr)))
+             ((s3 !strbuf) (strbuf-push-f64! s2 (sc/paramspec-def pr)))
              ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s3 off) f32p)))
         (push-param-meta! tag p (cdr ps) s4))))
 

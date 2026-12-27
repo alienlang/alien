@@ -17,7 +17,9 @@
     R-AARCH64-ADR-PREL-PG-HI21 R-AARCH64-ADD-ABS-LO12-NC
     ObjSym make-objsym objsym-name objsym-sec objsym-offset objsym-size objsym-exported
     ObjReloc make-objreloc objreloc-offset objreloc-sym objreloc-rtype objreloc-addend
-    emit-elf64-reloc emit-elf64-exec link-elf64-exec)
+    emit-elf64-reloc emit-elf64-exec link-elf64-exec
+    check-object-symbol-names check-object-symbol-spans check-object-relocs
+    split-object-symbols build-object-strtab)
 
   (import result :as res)
   (import audio_rt.a64_enc :as enc)
@@ -92,14 +94,14 @@
            (not (and (fx>= n 3) (equal (sub nm 0 3) "$d.")))
            (oc/ascii-ident-loop nm 0 n))))
 
-  ;; Check symbol names for validity and duplicates in O(n).
-  (def- dup-sym-p ((syms (list ObjSym)) (seen (map str bool))) -> (? str)
+  ;; Reject invalid or duplicate names in declaration order, applying the format's naming rules.
+  (def check-object-symbol-names ((macho bool) (syms (list ObjSym)) (seen (map str bool))) -> (? str)
     (if (null syms) nil
       (let ((nm (objsym-name (car syms))))
         (cond
-          ((not (valid-sym-name-p nm)) (cat "invalid symbol name: " nm))
+          ((not (if macho (oc/valid-sym-name-p nm) (valid-sym-name-p nm))) (cat "invalid symbol name: " nm))
           ((map-has seen nm) (cat "duplicate symbol name: " nm))
-          (t (dup-sym-p (cdr syms) (map-put seen nm t)))))))
+          (t (check-object-symbol-names macho (cdr syms) (map-put seen nm t)))))))
 
   ;; Build indexed `SymSpan` list in declaration order for strictly O(n log n) overlap detection.
   (def- syms-to-spans ((syms (list ObjSym)) (idx i64) (acc (list oc/SymSpan))) -> (list oc/SymSpan)
@@ -109,18 +111,19 @@
                        (cons (oc/make-symspan idx (objsym-name s) (objsym-sec s) (objsym-offset s) (objsym-size s)) acc)))))
 
   ;; Pass 1: validate symbol section, alignment, positive size, and bounds.
-  (def- check-syms-bounds ((syms (list ObjSym)) (tlen i64) (rlen i64)) -> (? str)
+  (def- check-syms-bounds ((macho bool) (syms (list ObjSym)) (tlen i64) (rlen i64)) -> (? str)
     (if (null syms) nil
       (let ((s (car syms)))
-        (or (oc/check-a64-sym-one nil (objsym-name s) (objsym-sec s) (objsym-offset s)
+        (or (oc/check-a64-sym-one macho (objsym-name s) (objsym-sec s) (objsym-offset s)
                                   (objsym-size s) (objsym-exported s) tlen rlen)
-            (check-syms-bounds (cdr syms) tlen rlen)))))
+            (check-syms-bounds macho (cdr syms) tlen rlen)))))
 
   ;; Two-pass symbol validation (O(n) bounds, then strictly O(n log n) exact first-overlap detection).
-  (def- check-syms ((syms (list ObjSym)) (tlen i64) (rlen i64)) -> (? str)
-    (or (check-syms-bounds syms tlen rlen)
+  (def check-object-symbol-spans ((macho bool) (syms (list ObjSym)) (tlen i64) (rlen i64)) -> (? str)
+    (or (check-syms-bounds macho syms tlen rlen)
         (if-some (pr (oc/first-overlap-names (syms-to-spans syms 0 nil)))
-          (cat "overlapping symbols in same section: " (car pr) " and " (cdr pr))
+          (cat (if macho "overlapping or duplicate-offset Mach-O atom symbols: " "overlapping symbols in same section: ")
+               (car pr) " and " (cdr pr))
           nil)))
 
   ;; Build O(1) symbol lookup map `name -> ObjSym`.
@@ -139,19 +142,20 @@
                           acc)))))
 
   ;; Pass 1: validate relocation bounds, uniqueness, zero addend, target, zero-imm opcode, and non-x18/x31 regs in O(R).
-  (def- check-relocs-pass1 ((rels (list ObjReloc)) (sym-map (map str ObjSym)) (text str)
+  (def- check-relocs-pass1 ((macho bool) (rels (list ObjReloc)) (sym-map (map str ObjSym)) (text str)
                             (seen (map i64 bool))) -> (? str)
     (if (null rels) nil
       (let* ((r (car rels)) (off (objreloc-offset r)) (nm (objreloc-sym r))
              (sym (map-get sym-map nm))
              (ssec (if (null sym) -1 (objsym-sec sym)))
-             (e (oc/check-a64-reloc-one nil off (objreloc-rtype r) (objreloc-addend r)
+             (e (oc/check-a64-reloc-one macho off (objreloc-rtype r) (objreloc-addend r)
                                         nm ssec (map-has seen off) text)))
         (if (not (null e)) e
-          (check-relocs-pass1 (cdr rels) sym-map text (map-put seen off t))))))
+          (check-relocs-pass1 macho (cdr rels) sym-map text (map-put seen off t))))))
 
-  ;; Pass 2: verify every `ADD_ABS_LO12_NC` at `off` follows an adjacent `ADR_PREL_PG_HI21` at `off - 4` in O(R).
-  (def- check-relocs-pass2 ((rels (list ObjReloc)) (adrp-map (map i64 str)) (text str)) -> (? str)
+  ;; Require adjacent ADRP/ADD pairs for the same symbol and register, within one atom on Mach-O.
+  (def- check-relocs-pass2 ((macho bool) (rels (list ObjReloc)) (adrp-map (map i64 str))
+                            (text-offs (map i64 bool)) (text str)) -> (? str)
     (if (null rels) nil
       (let ((r (car rels)))
         (if (fx= (objreloc-rtype r) (R-AARCH64-ADD-ABS-LO12-NC))
@@ -160,36 +164,42 @@
                  (prev-off (fx- off 4))
                  (prev-sym (if (fx>= off 4) (map-get adrp-map prev-off) nil)))
             (if (and (not (null prev-sym))
+                     (not (and macho (map-has text-offs off)))
                      (equal prev-sym (objreloc-sym r))
                      (fx= (fxand (read-u32-le text prev-off) 31) rn))
-              (check-relocs-pass2 (cdr rels) adrp-map text)
-              (cat "ADD_ABS_LO12_NC requires immediately preceding ADRP for same symbol/reg at " (str off))))
-          (check-relocs-pass2 (cdr rels) adrp-map text)))))
+              (check-relocs-pass2 macho (cdr rels) adrp-map text-offs text)
+              (cat (if macho "PAGEOFF12 requires immediately preceding PAGE21 in same atom at "
+                     "ADD_ABS_LO12_NC requires immediately preceding ADRP for same symbol/reg at ") (str off))))
+          (check-relocs-pass2 macho (cdr rels) adrp-map text-offs text)))))
 
-  ;; Two-pass relocation validation in O(S + R) (bounds/opcodes first, then adjacent ADRP/ADD pairing).
-  (def- check-relocs ((rels (list ObjReloc)) (syms (list ObjSym)) (text str)) -> (? str)
-    (let ((smap (build-sym-map syms (map))))
-      (or (check-relocs-pass1 rels smap text (map))
-          (check-relocs-pass2 rels (build-adrp-map rels (map)) text))))
+  ;; Validate each relocation before checking pairs, preserving declaration-order diagnostics in O(R).
+  (def check-object-relocs ((macho bool) (rels (list ObjReloc)) (sym-map (map str ObjSym))
+                            (text-offs (map i64 bool)) (text str)) -> (? str)
+    (or (check-relocs-pass1 macho rels sym-map text (map))
+        (check-relocs-pass2 macho rels (build-adrp-map rels (map)) text-offs text)))
 
-  ;; Partition symbols into `(locals . globals)` preserving relative order (ELF `.symtab` requires all locals first).
-  (def- split-syms ((syms (list ObjSym)) (locs (list ObjSym)) (glbs (list ObjSym)))
+  ;; Partition into reversed local and global lists so each writer can apply its ordering rules.
+  (def split-object-symbols ((syms (list ObjSym)) (locs (list ObjSym)) (glbs (list ObjSym)))
       -> (pair (list ObjSym) (list ObjSym))
-    (if (null syms) (cons (reverse locs) (reverse glbs))
+    (if (null syms) (cons locs glbs)
       (let ((s (car syms)))
         (if (objsym-exported s)
-          (split-syms (cdr syms) locs (cons s glbs))
-          (split-syms (cdr syms) (cons s locs) glbs)))))
+          (split-object-symbols (cdr syms) locs (cons s glbs))
+          (split-object-symbols (cdr syms) (cons s locs) glbs)))))
 
-  ;; Build `.strtab` and name->strtab-offset map + ordered symbol index map (starting at `idx`).
-  (def- build-strtab ((ordered (list ObjSym)) (idx i64) (sb !strbuf) (offs (map str i64)) (idxs (map str i64)))
-      -> (pair str (pair (map str i64) (map str i64)))
+  ;; Build the string table and index maps, adding underscore prefixes and padding for Mach-O.
+  (def build-object-strtab ((macho bool) (ordered (list ObjSym)) (idx i64) (sb !strbuf)
+                           (offs (map str i64)) (idxs (map str i64))) -> (pair str (pair (map str i64) (map str i64)))
     (if (null ordered)
-      (cons (strbuf-to-str sb) (cons offs idxs))
+      (let (((end !strbuf) (if macho
+                             (let ((target (align-up (strbuf-len sb) 8))) (pad-to! sb target))
+                             sb)))
+        (cons (strbuf-to-str end) (cons offs idxs)))
       (let* ((nm (objsym-name (car ordered)))
              (off (strbuf-len sb))
-             ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-str! sb nm) 0)))
-        (build-strtab (cdr ordered) (fx+ idx 1) sb1 (map-put offs nm off) (map-put idxs nm idx)))))
+             ((prefix !strbuf) (if macho (strbuf-push-byte! sb 95) sb))
+             ((next !strbuf) (strbuf-push-byte! (strbuf-push-str! prefix nm) 0)))
+        (build-object-strtab macho (cdr ordered) (fx+ idx 1) next (map-put offs nm off) (map-put idxs nm idx)))))
 
   ;; Serialize one 24-byte `Elf64_Sym` entry.
   (def- push-sym! ((sb !strbuf) (st-name i64) (st-info i64) (st-other i64) (st-shndx i64) (st-val i64) (st-sz i64))
@@ -287,17 +297,17 @@
                    (enc/a64-text-forbidden-err text)
                    (if (or (not (pow2-p rodata-align)) (fx< rodata-align 16) (fx> rodata-align 4096))
                      "rodata-align must be power of two in [16, 4096]" nil)
-                   (dup-sym-p syms (map))
-                   (check-syms syms (len text) (len rodata))
-                   (check-relocs rels syms text))))
+                   (check-object-symbol-names nil syms (map))
+                   (check-object-symbol-spans nil syms (len text) (len rodata))
+                   (check-object-relocs nil rels (build-sym-map syms (map)) (map) text))))
       (if (not (null err))
         (res/Err (cat "obj_elf: " err))
         (let* ((has-mx (fx> (len text) 0))
                (has-md (fx> (len rodata) 0))
                (n-map (fx+ (if has-mx 1 0) (if has-md 1 0)))
-               (sp (split-syms syms nil nil))
-               (locs (car sp))
-               (glbs (cdr sp))
+               (sp (split-object-symbols syms nil nil))
+               (locs (reverse (car sp)))
+               (glbs (reverse (cdr sp)))
                (ordered (append locs glbs))
                (first-global (fx+ (fx+ 1 n-map) (len locs)))
                ;; Pre-populate `.strtab` with NUL + optional `$x\0` + optional `$d\0`.
@@ -306,7 +316,7 @@
                ((str1 !strbuf) (if has-mx (push-cstr! str0 "$x") str0))
                (md-off (strbuf-len str1))
                ((str2 !strbuf) (if has-md (push-cstr! str1 "$d") str1))
-               (st-res (build-strtab ordered (fx+ 1 n-map) str2 (map) (map)))
+               (st-res (build-object-strtab nil ordered (fx+ 1 n-map) str2 (map) (map)))
                (strtab (car st-res))
                (sym-offs (car (cdr st-res)))
                (sym-idxs (cdr (cdr st-res)))
@@ -437,9 +447,9 @@
                                  (fx< rw-va min-rw-va)
                                  (fx> rw-va 1073741824)))
                       "invalid, overlapping, or unaligned rw segment vaddr/memsz" nil)
-                    (dup-sym-p syms (map))
-                    (check-syms syms (len text) (len rodata))
-                    (check-relocs rels syms text))))
+                    (check-object-symbol-names nil syms (map))
+                    (check-object-symbol-spans nil syms (len text) (len rodata))
+                    (check-object-relocs nil rels (build-sym-map syms (map)) (map) text))))
       (if (not (null err))
         (res/Err (cat "obj_elf: " err))
         (let* ((text-va (fx+ base-va off-text))

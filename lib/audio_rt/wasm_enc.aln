@@ -426,16 +426,12 @@
   ;; Active data segment initialized at fixed linear-memory byte offset `offset`.
   (struct WasmData (offset i64) (bytes str))
 
-  ;; Convert an exact `int` in [0, 255] safely to `i64`.
-  (def- to-byte ((x int)) -> i64 (let ((m (mod x 256))) (if (fixnump m) m 0)))
-
   ;; Push canonical unsigned LEB128 for `u` in [0, 2^32 - 1] onto `sb`.
   (def- sb-u32-loop! ((sb !strbuf) (u i64)) -> !strbuf
-    (let ((b (fxand u 127))
-          (r (fxshr u 7)))
-      (if (fx= r 0)
-        (strbuf-push-byte! sb b)
-        (sb-u32-loop! (strbuf-push-byte! sb (fxor b 128)) r))))
+    (let* ((r (fxshr u 7))
+           (more (not (fx= r 0)))
+           ((next !strbuf) (strbuf-push-byte! sb (fxor (fxand u 127) (if more 128 0)))))
+      (if more (sb-u32-loop! next r) next)))
 
   ;; Push canonical unsigned 32-bit LEB128 (masked to low 32 bits so negative or oversized inputs stay bounded).
   (def sb-u32! ((sb !strbuf) (v i64)) -> !strbuf
@@ -446,10 +442,9 @@
     (let* ((m (mod v 128))
            (b (if (fixnump m) m 0))
            (r (/ (- v m) 128))
-           (sign-set (not (fx= (fxand b 64) 0))))
-      (if (or (and (= r 0) (not sign-set)) (and (= r -1) sign-set))
-        (strbuf-push-byte! sb b)
-        (sb-sleb! (strbuf-push-byte! sb (fxor b 128)) r))))
+           (more (not (= r (if (fx< b 64) 0 -1))))
+           ((next !strbuf) (strbuf-push-byte! sb (fxor b (if more 128 0)))))
+      (if more (sb-sleb! next r) next)))
 
   ;; Normalize any exact integer into signed 32-bit range [-2^31, 2^31 - 1] and push signed LEB128.
   (def sb-s32! ((sb !strbuf) (v int)) -> !strbuf
@@ -465,24 +460,11 @@
 
   ;; Push 4 little-endian bytes of unsigned 32-bit `u` onto `sb`.
   (def sb-u32-le! ((sb !strbuf) (u i64)) -> !strbuf
-    (strbuf-push-byte!
-      (strbuf-push-byte!
-        (strbuf-push-byte!
-          (strbuf-push-byte! sb (fxand u 255))
-          (fxand (fxshr u 8) 255))
-        (fxand (fxshr u 16) 255))
-      (fxand (fxshr u 24) 255)))
+    (strbuf-push-u32! sb u))
 
   ;; Push 8 little-endian bytes of exact unsigned 64-bit `u` onto `sb`.
   (def sb-u64-le! ((sb !strbuf) (u int)) -> !strbuf
-    (sb-u64-le-loop! sb (mod u 18446744073709551616) 8))
-
-  ;; Push `k` little-endian bytes from exact non-negative `u` onto `sb`.
-  (def- sb-u64-le-loop! ((sb !strbuf) (u int) (k i64)) -> !strbuf
-    (if (fx<= k 0)
-      sb
-      (let ((b (to-byte u)))
-        (sb-u64-le-loop! (strbuf-push-byte! sb b) (/ (- u b) 256) (fx- k 1)))))
+    (strbuf-push-u64! sb u))
 
   ;; Push 4 raw IEEE binary32 bytes from `bits` (0 .. 2^32 - 1).
   (def sb-f32-bits! ((sb !strbuf) (bits i64)) -> !strbuf (sb-u32-le! sb bits))
@@ -733,10 +715,7 @@
 
   ;; WebAssembly magic header `00 61 73 6d 01 00 00 00`.
   (def- wasm-magic () -> str
-    (strbuf-to-str
-      (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
-        (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
-          (strbuf-new 8) 0) 97) 115) 109) 1) 0) 0) 0)))
+    (bytes-u64 6131245312))
 
   ;; Assemble a complete canonical WebAssembly module binary (zero imports, zero tables, fixed min=max memory).
   (def encode-module ((types (list WasmType)) (funcs (list WasmFunc)) (pages i64) (shared bool)

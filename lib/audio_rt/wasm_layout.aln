@@ -23,7 +23,6 @@
   (import audio_rt.ir :as ir)
   (import common_util :as _cu)
   (import audio_rt.layout :as lay)
-  (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
   (import audio_rt.sched :as sc)
   (import audio_rt.wasm_enc :as we)
@@ -236,16 +235,11 @@
   ;; Push little-endian bytes for one `ev/Val` according to element type `el`.
   (def- sb-val-elem! ((sb !strbuf) (el ir/Elem) (v ev/Val)) -> !strbuf
     (match el
-      ((ir/EF32) (we/sb-u32-le! sb (match v ((ev/VF x) (fe/f32-bits x)) (_ 0))))
-      ((ir/EF64) (we/sb-u64-le! sb (match v ((ev/VF x) (fe/f64-bits-u x)) (_ 0))))
-      ((ir/EI32)
-       (let ((iv (match v ((ev/VI x) x) (_ 0))))
-         (we/sb-u32-le! sb (let ((m (mod iv 4294967296))) (if (fixnump m) m 0)))))
-      ((ir/EI64) (we/sb-u64-le! sb (match v ((ev/VI x) x) (_ 0))))
-      ((ir/EI16)
-       (let* ((iv (match v ((ev/VI x) x) (_ 0)))
-              (u (let ((m (mod iv 65536))) (if (fixnump m) m 0))))
-         (strbuf-push-byte! (strbuf-push-byte! sb (fxand u 255)) (fxand (fxshr u 8) 255))))))
+      ((ir/EF32) (strbuf-push-f32! sb (match v ((ev/VF x) x) (_ 0.0))))
+      ((ir/EF64) (strbuf-push-f64! sb (match v ((ev/VF x) x) (_ 0.0))))
+      ((ir/EI32) (strbuf-push-u32! sb (match v ((ev/VI x) x) (_ 0))))
+      ((ir/EI64) (strbuf-push-u64! sb (match v ((ev/VI x) x) (_ 0))))
+      ((ir/EI16) (strbuf-push-u16! sb (match v ((ev/VI x) x) (_ 0))))))
 
   ;; Encode all elements of a `ConstInit` list into raw little-endian bytes.
   (def- enc-const-vals! ((sb !strbuf) (el ir/Elem) (vs (list ev/Val))) -> !strbuf
@@ -288,9 +282,9 @@
              (dst (fx+ (wasm-region-addr p wl (sc/paramspec-region pr)) (fx* (sc/paramspec-index pr) eb)))
              ((s1 !strbuf) (we/sb-u32-le! sb dst))
              ((s2 !strbuf) (we/sb-u32-le! s1 (if (sc/paramspec-f32-p pr) 1 0)))
-             ((s3 !strbuf) (we/sb-f64-bits! s2 (fe/f64-bits-u (sc/paramspec-lo pr))))
-             ((s4 !strbuf) (we/sb-f64-bits! s3 (fe/f64-bits-u (sc/paramspec-hi pr))))
-             ((s5 !strbuf) (we/sb-f64-bits! s4 (fe/f64-bits-u (sc/paramspec-def pr)))))
+             ((s3 !strbuf) (strbuf-push-f64! s2 (sc/paramspec-lo pr)))
+             ((s4 !strbuf) (strbuf-push-f64! s3 (sc/paramspec-hi pr)))
+             ((s5 !strbuf) (strbuf-push-f64! s4 (sc/paramspec-def pr))))
         (enc-param-meta! s5 p wl (cdr ps)))))
 
   ;; Build active Data segment for parameter metadata table (empty when kernel has no parameters).
