@@ -1,5 +1,5 @@
 ;;; tests/ml/cpu/hot_kernels/m48_cpu_opt_hot_batch5_test.aln -- Wave 10C / Batch 5 CPU @opt-hot & Big-O verification suite.
-;;; Locks in exact active target-function sets and 0 target fallbacks across 78 ;; @opt-hot kernels in 10 lib/ml/ modules,
+;;; Locks in exact active target sets and 0 target fallbacks across 85 ;; @opt-hot kernels in 10 lib/ml/ modules,
 ;;; plus bit-exact parity, edge-case, error-precedence, scaling, and isolated TMPDIR 0-leak checks.
 ;;;
 ;;; Run:
@@ -37,16 +37,19 @@
 (def- try-err-p ((r any) (needle str)) -> bool
   (and (vecp r) (eq (at r 0) 'err) (has-sub (str (at r 1)) needle)))
 
-;; Expected (file expected-targets require-zero-total-bailouts) specs covering all 78 ;; @opt-hot Batch 5 kernels.
+;; Expected (file expected-targets require-zero-total-bailouts) specs covering all 85 ;; @opt-hot Batch 5 kernels.
 (def- opt-hot-specs () -> (list any)
   (list (vec "lib/ml/bpe.aln"
              (list "ml.bpe/fill-nexts" "ml.bpe/fill-prevs" "ml.bpe/hp1-sift-down" "ml.bpe/hp1-sift-up"
                    "ml.bpe/hp2-sift-down" "ml.bpe/hp2-sift-up" "ml.bpe/tr-fill-toks")
              t)
         (vec "lib/ml/data.aln"
-             (list "ml.data/decode-f32-loop" "ml.data/decode-f64-loop" "ml.data/decode-i32-loop"
-                   "ml.data/decode-i64-loop" "ml.data/encode-f32-loop" "ml.data/encode-f64-loop"
-                   "ml.data/encode-i32-loop" "ml.data/encode-i64-loop" "ml.data/read-csr-offsets")
+             (list "ml.data/canon-f32-loop" "ml.data/copy-f64-loop" "ml.data/copy-i32-loop"
+                   "ml.data/copy-i64-loop" "ml.data/decode-f64-loop" "ml.data/decode-i32-loop"
+                   "ml.data/decode-i64-loop" "ml.data/encode-f32-buf" "ml.data/encode-f64-buf"
+                   "ml.data/encode-i32-buf" "ml.data/encode-i64-buf" "ml.data/f32-range-nan-p"
+                   "ml.data/f64-range-nan-p" "ml.data/i64-vec-fixnums-p" "ml.data/rebase-csr-offsets"
+                   "ml.data/widen-i32-loop")
              t)
         (vec "lib/ml/recsys_core_mods/eval_recsys.aln"
              (list "ml.eval_recsys/any-nan-loop" "ml.eval_recsys/apply-platt-loop" "ml.eval_recsys/bce-stats-loop"
@@ -542,13 +545,13 @@
     (print "  [PASS] ml.ptx_opt unroll, scalarize, fresh LICM name parity, DSU liveness & cap")
     t))
 
-;; Runs all 10 parallel @opt-hot gates (78 targets, 0 fallbacks) and all 10 Batch 5 parity/edge suites.
+;; Runs all 10 parallel @opt-hot gates (85 targets, 0 fallbacks) and all 10 Batch 5 parity/edge suites.
 (def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (print "=== M48 Wave 10C Batch 5 CPU @opt-hot & Big-O Gate ===")
   (let* ((specs (opt-hot-specs))
          (res (sh/run-parallel 4 (make-opt-jobs specs nil)))
          (tot (check-opt-results specs res 0)))
-    (chk "exact 78 active @opt-hot targets across 10 Batch 5 modules" (fx= tot 78))
+    (chk "exact 85 active @opt-hot targets across 10 Batch 5 modules" (fx= tot 85))
     (test-bpe)
     (test-data)
     (test-eval-recsys)

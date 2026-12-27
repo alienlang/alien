@@ -1,5 +1,5 @@
 ;;; tests/ml/cpu/hot_kernels/m44_cpu_opt_hot_test.aln -- Fail-closed --fail-on-opt-fallback gates & bit-exact parity for CPU ML hot kernels.
-;;; Locks in exact active target-function sets and 0 target fallbacks across 43 ;; @opt-hot kernels in 17 lib/ml/ modules,
+;;; Locks in exact active target sets and 0 target fallbacks across 47 ;; @opt-hot kernels in 17 lib/ml/ modules,
 ;;; plus bit-exact differential / golden checks covering all R1-R4 and Wave 8E core lib/ml/ invariants.
 ;;;
 ;;; Run:
@@ -43,7 +43,7 @@
 (def- try-err-p ((r any) (needle str)) -> bool
   (and (vecp r) (eq (at r 0) 'err) (has-sub (str (at r 1)) needle)))
 
-;; Expected (file expected-targets require-zero-total-bailouts) specs covering all 43 ;; @opt-hot CPU ML kernels.
+;; Expected (file expected-targets require-zero-total-bailouts) specs covering all 47 ;; @opt-hot CPU ML kernels.
 (def- opt-hot-specs () -> (list any)
   (list (vec "lib/ml/gpu_mods/philox.aln" (list "ml.philox/fill-normal-loop" "ml.philox/fill-uniform-loop") t)
         (vec "lib/ml/bin_codec.aln" (list "ml.bin_codec/unpack-f64-loop") t)
@@ -81,7 +81,9 @@
              nil)
         (vec "lib/ml/serve_mods/infer_model.aln" (list "ml.infer_model/rope-pack-lanes") nil)
         (vec "lib/ml/tensor.aln"
-             (list "ml.tensor/matmul-dot-loop" "ml.tensor/matmul-row-axpy1" "ml.tensor/matmul-row-axpy4")
+             (list "ml.tensor/hash-f32-vec" "ml.tensor/hash-f64-vec" "ml.tensor/matmul-dot-loop"
+                   "ml.tensor/matmul-row-axpy1" "ml.tensor/matmul-row-axpy4" "ml.tensor/vec-i32-pvec"
+                   "ml.tensor/vec-i64-pvec")
              nil)
         (vec "lib/ml/models_mods/llama3_scheduler.aln"
              (list "ml.llama3_scheduler/rx-evict-go" "ml.llama3_scheduler/rx-lru-merge")
@@ -931,13 +933,13 @@
     (chk "rsc encode-predict-binary rejects num-sparse < 0" (try-err-p neg-sp "num-sparse must be >= 0"))
     t))
 
-;; Runs all 43 @opt-hot gates in parallel plus bit-exact differential & golden checks.
+;; Runs all 47 @opt-hot gates in parallel plus bit-exact differential & golden checks.
 (def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((specs (opt-hot-specs))
          (jobs (make-opt-jobs specs nil))
          (res (sh/run-parallel 4 jobs))
          (tot (check-opt-results specs res 0)))
-    (chk "exact 43 @opt-hot kernels verified" (fx= tot 43))
+    (chk "exact 47 @opt-hot kernels verified" (fx= tot 47))
     (check-rope-no-boxed-mul!)
     (check-bin-codec-and-runtime)
     (check-philox)
