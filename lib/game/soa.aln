@@ -34,19 +34,15 @@
         ((fx= lv lp) (f64-vec-axpy dt vel pos))
         (t (integrate-axis-loop dt vel pos 0 (_cu/imin lv lp))))))
 
-  ;; Deterministic X-axis coordinate seeder over [0, w].
-  (def- seed-x-loop ((v !f64-vec) (i i64) (n i64) (rng i64) (w f64)) -> !f64-vec
-    (if (fx>= i n) v
+  ;; Fill xs over [0, w] and ys over [0, h] from one RNG stream: odd draws seed X, even draws seed Y.
+  (def- seed-loop ((xs !f64-vec) (ys !f64-vec) (i i64) (n i64) (rng i64) (w f64) (h f64)) -> (tuple f64-vec f64-vec)
+    (if (fx>= i n)
+      (vec xs ys)
       (let* ((r1 (gcore/ag-rng-next rng))
              (r2 (gcore/ag-rng-next r1)))
-        (seed-x-loop (f64-vec-set v i (f64* (gcore/ag-rng-f64 r1) w)) (fx+ i 1) n r2 w))))
-
-  ;; Deterministic Y-axis coordinate seeder over [0, h].
-  (def- seed-y-loop ((v !f64-vec) (i i64) (n i64) (rng i64) (h f64)) -> !f64-vec
-    (if (fx>= i n) v
-      (let* ((r1 (gcore/ag-rng-next rng))
-             (r2 (gcore/ag-rng-next r1)))
-        (seed-y-loop (f64-vec-set v i (f64* (gcore/ag-rng-f64 r2) h)) (fx+ i 1) n r2 h))))
+        (seed-loop (f64-vec-set xs i (f64* (gcore/ag-rng-f64 r1) w))
+                   (f64-vec-set ys i (f64* (gcore/ag-rng-f64 r2) h))
+                   (fx+ i 1) n r2 w h))))
 
   ;; Clamp an untrusted SoA count to `[0, cap]`.
   (def- clamp-n ((n i64) (cap i64)) -> i64
@@ -61,11 +57,8 @@
 
   ;; Seed two deterministic coordinate vectors inside [0, w] x [0, h] with clamped count and finite bounds.
   (def soa-seed-pair ((n i64) (seed i64) (w f64) (h f64)) -> (tuple f64-vec f64-vec)
-    (let ((cnt (clamp-n n 1048576))
-          (ws (safe-extent w))
-          (hs (safe-extent h)))
-      (vec (seed-x-loop (f64-vec-make cnt 0.0) 0 cnt seed ws)
-           (seed-y-loop (f64-vec-make cnt 0.0) 0 cnt seed hs))))
+    (let ((cnt (clamp-n n 1048576)))
+      (seed-loop (f64-vec-make cnt 0.0) (f64-vec-make cnt 0.0) 0 cnt seed (safe-extent w) (safe-extent h))))
 
   ;; Pass 1 (G1): Branch-free SLP/SIMD vectorized chase update on unique !f64-vec pair.
   ;; Zero branches inside loop + direct tail-call f64-vec-set triggers -O2 hoisted FBIP + 8-wide %zmm / v128!

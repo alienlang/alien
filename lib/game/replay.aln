@@ -92,16 +92,20 @@
     (total-ticks i64)
     (done bool))
 
-  ;; Validate buttons in [0, 255] and quantized coordinates tx, ty in [0, 65535].
+  ;; Validate buttons in [0, 255] and quantized coordinates tx, ty in [0, 65535]. One mask test per field width: any bit
+  ;; above the field, including the sign bit, is out of range.
   (def input-frame-valid? ((f InputFrame)) -> bool
-    (let ((b (inputframe-buttons f)) (x (inputframe-tx f)) (y (inputframe-ty f)))
-      (and (fx>= b 0) (fx<= b 255) (fx>= x 0) (fx<= x 65535) (fx>= y 0) (fx<= y 65535))))
+    (fx= (fxor (fxand (inputframe-buttons f) -256)
+               (fxand (fxor (inputframe-tx f) (inputframe-ty f)) -65536))
+         0))
 
   ;; Validate repeat in [1, 255], buttons in [0, 255], and tx, ty in [0, 65535].
   (def rle-span-valid? ((sp RleSpan)) -> bool
-    (let ((r (rlespan-repeat sp)) (b (rlespan-buttons sp)) (x (rlespan-tx sp)) (y (rlespan-ty sp)))
-      (and (fx>= r 1) (fx<= r (REPLAY-MAX-REPEAT))
-           (fx>= b 0) (fx<= b 255) (fx>= x 0) (fx<= x 65535) (fx>= y 0) (fx<= y 65535))))
+    (let ((r (rlespan-repeat sp)))
+      (and (fx= (fxor (fxand (fxor r (rlespan-buttons sp)) -256)
+                      (fxand (fxor (rlespan-tx sp) (rlespan-ty sp)) -65536))
+                0)
+           (not (fx= r 0)))))
 
   ;; Clamp the requested budget to [0, wire limit] so every recording can be encoded.
   (def recorder-new-capped ((max-spans i64)) -> ReplayRecorder
@@ -171,15 +175,15 @@
         (vec)
         (fill-span-vec-rev rev1 (fx- cnt 1) (vec-make cnt (car rev1))))))
 
-  ;; Sum total ticks across decoded spans, returning -1 if any span is invalid or exceeds REPLAY-MAX-TICKS.
+  ;; Sum total ticks across spans, returning -1 if any span is invalid. The caller caps n at REPLAY-MAX-SPANS-DEFAULT,
+  ;; so valid spans of at most 255 ticks can never exceed REPLAY-MAX-TICKS.
   (def- total-ticks-loop ((spans (vec RleSpan)) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n)
       acc
       (let ((sp (at spans i)))
-        (if (not (rle-span-valid? sp))
-          -1
-          (let ((nxt (fx+ acc (rlespan-repeat sp))))
-            (if (fx> nxt (REPLAY-MAX-TICKS)) -1 (total-ticks-loop spans (fx+ i 1) n nxt)))))))
+        (if (rle-span-valid? sp)
+          (total-ticks-loop spans (fx+ i 1) n (fx+ acc (rlespan-repeat sp)))
+          -1))))
 
   ;; Return -1 on invalid or over-budget input, including hand-built span vectors.
   (def replay-total-ticks ((spans (vec RleSpan))) -> i64
@@ -208,22 +212,19 @@
         (res/Err (ReplayBudgetExceeded "span count exceeds REPLAY-MAX-SPANS-DEFAULT"))
         (encode-bytes-loop spans 0 n (strbuf-new (fx* n (REPLAY-RECORD-BYTES)))))))
 
-  ;; Decode packed 6-byte records from raw[off..n) into pre-sized affine vector out.
-  (def- decode-bytes-loop ((raw str) (off i64) (idx i64) (n i64) (ticks i64) (out (!vec RleSpan)))
+  ;; Decode packed 6-byte records from raw[off..n) into pre-sized affine vector out. The caller caps the record
+  ;; count, so u8 repeats can never exceed REPLAY-MAX-TICKS.
+  (def- decode-bytes-loop ((raw str) (off i64) (idx i64) (n i64) (out (!vec RleSpan)))
       -> (res/Result (vec RleSpan) ReplayErr)
     (if (fx>= off n)
       (res/Ok out)
-      (let* ((rep (byte raw off))
-             (btn (byte raw (fx+ off 1)))
-             (tx (bytes-u16-at raw (fx+ off 2)))
-             (ty (bytes-u16-at raw (fx+ off 4))))
-        (cond
-          ((fx< rep 1) (res/Err (ReplayCorrupt "zero repeat count in RLE record")))
-          ((fx> (fx+ ticks rep) (REPLAY-MAX-TICKS))
-           (res/Err (ReplayBudgetExceeded "decoded ticks exceeds REPLAY-MAX-TICKS")))
-          (t
-           (decode-bytes-loop raw (fx+ off 6) (fx+ idx 1) n (fx+ ticks rep)
-                              (vec-set out idx (make-rlespan rep btn tx ty))))))))
+      (let* ((w (bytes-u32-at raw off))
+             (rep (fxand w 255)))
+        (if (fx= rep 0)
+          (res/Err (ReplayCorrupt "zero repeat count in RLE record"))
+          (decode-bytes-loop raw (fx+ off 6) (fx+ idx 1) n
+                             (vec-set out idx (make-rlespan rep (fxand (fxshr w 8) 255) (fxshr w 16)
+                                                            (bytes-u16-at raw (fx+ off 4)))))))))
 
   ;; Decode packed 6-byte little-endian binary records into a validated span vector.
   (def replay-decode-bytes ((raw str)) -> (res/Result (vec RleSpan) ReplayErr)
@@ -234,43 +235,50 @@
         ((fx> cnt (REPLAY-MAX-SPANS-DEFAULT))
          (res/Err (ReplayBudgetExceeded "span count exceeds REPLAY-MAX-SPANS-DEFAULT")))
         ((fx= cnt 0) (res/Ok (vec)))
-        (t (decode-bytes-loop raw 0 0 n 0 (vec-make cnt (make-rlespan 1 0 0 0)))))))
+        (t (decode-bytes-loop raw 0 0 n (vec-make cnt (make-rlespan 1 0 0 0)))))))
 
-  ;; Convert a 4-bit nibble 0..15 to its lowercase ASCII hex byte.
-  (def- nibble-to-hex ((v i64)) -> i64
-    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+  ;; Map four nibbles, one per byte of v, to lowercase ASCII hex. Adding 6 carries into bit 4 only for 10..15.
+  (def- nibbles-to-hex4 ((v i64)) -> i64
+    (fx+ (fx+ v 808464432) (fx* (fxand (fxshr (fx+ v 101058054) 4) 16843009) 39)))
 
-  ;; Keep the codec strict and small: str has dynamic aliases, and only ASCII pairs are legal.
-  (def- hex-to-nibble ((b i64)) -> i64
-    (cond
-      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
-      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
-      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
-      (t -1)))
+  ;; Write four lowercase digits for bytes a and b of the split word a + (b << 16), high nibble first.
+  (def- push-hex4! ((sb !strbuf) (w i64)) -> !strbuf
+    (strbuf-push-u32! sb (nibbles-to-hex4 (fxor (fxand (fxshr w 4) 983055) (fxshl (fxand w 983055) 8)))))
 
-  ;; Write two lowercase digits for each byte in a single pre-sized buffer.
-  (def- bytes-to-hex-loop ((raw str) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str sb)
-      (let ((b (byte raw i)))
-        (bytes-to-hex-loop raw (fx+ i 1) n
-          (strbuf-push-byte! (strbuf-push-byte! sb (nibble-to-hex (fxshr b 4)))
-                             (nibble-to-hex (fxand b 15)))))))
-
-  ;; Decode complete pairs only after the caller bounds the payload to whole records.
-  (def- hex-to-bytes-loop ((hx str) (i i64) (n i64) (sb !strbuf)) -> (res/Result str ReplayErr)
+  ;; Append the 12 digits of each span record for spans[i..n) into sb: repeat and buttons, then x, then y.
+  (def- encode-hex-loop ((spans (vec RleSpan)) (i i64) (n i64) (sb !strbuf)) -> (res/Result str ReplayErr)
     (if (fx>= i n)
       (res/Ok (strbuf-to-str sb))
-      (let ((hi (hex-to-nibble (byte hx i))) (lo (hex-to-nibble (byte hx (fx+ i 1)))))
-        (if (or (fx< hi 0) (fx< lo 0))
-          (res/Err (ReplayCorrupt "invalid hexadecimal character in replay payload"))
-          (hex-to-bytes-loop hx (fx+ i 2) n (strbuf-push-byte! sb (fxor (fxshl hi 4) lo)))))))
+      (let* ((sp (at spans i))
+             (r (rlespan-repeat sp)) (b (rlespan-buttons sp)) (x (rlespan-tx sp)) (y (rlespan-ty sp)))
+        (if (rle-span-valid? sp)
+          (encode-hex-loop spans (fx+ i 1) n
+            (push-hex4!
+              (push-hex4!
+                (push-hex4! sb (fxor r (fxshl b 16)))
+                (fxand (fxor x (fxshl x 8)) 16711935))
+              (fxand (fxor y (fxshl y 8)) 16711935)))
+          (res/Err (ReplayBadInput "cannot encode invalid RleSpan"))))))
+
+  ;; Decode four digits at a time, or nil on a bad digit; the caller has checked that hx holds whole 12-digit records.
+  ;; Folds A-F to a-f, extracts nibbles, then accepts the group only if encoding them gives the same text back.
+  (def- hex-to-bytes-loop ((hx str) (i i64) (sb !strbuf)) -> (? str)
+    (if (fx>= i (len hx))
+      (strbuf-to-str sb)
+      (let* ((x (bytes-u32-at hx i))
+             (alpha (fxand (fxshr x 6) 16843009))
+             (v (fxand (fx+ (fxand x 252645135) (fx* alpha 9)) 252645135)))
+        (if (fx= (nibbles-to-hex4 v) (fxor x (fxshl alpha 5)))
+          (let ((b (fxand (fxor (fxshl v 4) (fxshr v 8)) 16711935)))
+            (hex-to-bytes-loop hx (fx+ i 4) (strbuf-push-u16! sb (fxor b (fxshr b 8)))))
+          nil))))
 
   ;; Encode spans into a lowercase hexadecimal wire string (12 chars per span).
   (def replay-encode-hex ((spans (vec RleSpan))) -> (res/Result str ReplayErr)
-    (match (replay-encode-bytes spans)
-      ((res/Err e) (res/Err e))
-      ((res/Ok raw) (res/Ok (bytes-to-hex-loop raw 0 (len raw) (strbuf-new (fx* (len raw) 2)))))))
+    (let ((n (len spans)))
+      (if (fx> n (REPLAY-MAX-SPANS-DEFAULT))
+        (res/Err (ReplayBudgetExceeded "span count exceeds REPLAY-MAX-SPANS-DEFAULT"))
+        (encode-hex-loop spans 0 n (strbuf-new (fx* n 12))))))
 
   ;; Decode a hexadecimal wire string into validated 6-byte RLE spans.
   (def replay-decode-hex ((hx str)) -> (res/Result (vec RleSpan) ReplayErr)
@@ -281,9 +289,10 @@
         ((fx> (fx/ n 12) (REPLAY-MAX-SPANS-DEFAULT))
          (res/Err (ReplayBudgetExceeded "hex span count exceeds REPLAY-MAX-SPANS-DEFAULT")))
         (t
-         (match (hex-to-bytes-loop hx 0 n (strbuf-new (fx/ n 2)))
-           ((res/Err e) (res/Err e))
-           ((res/Ok raw) (replay-decode-bytes raw)))))))
+         (let ((raw (hex-to-bytes-loop hx 0 (strbuf-new (fx/ n 2)))))
+           (if (null raw)
+             (res/Err (ReplayCorrupt "invalid hexadecimal character in replay payload"))
+             (replay-decode-bytes raw)))))))
 
   ;; Cross-ISA Deterministic 60-Bit State Hashing & 16-Hex Checksum
 
@@ -305,11 +314,13 @@
            (h3 (replay-mix-u60 h2 (inputframe-ty f))))
       (replay-mix-u60 h3 sim-digest)))
 
-  ;; Render the 60-bit checksum with one leading zero and 15 lowercase hex digits.
+  ;; Render the 60-bit checksum with one leading zero and 15 lowercase hex digits, 16 bits at a time from the top.
   (def- u60-to-hex16-loop ((x i64) (shift i64) (sb !strbuf)) -> str
     (if (fx< shift 0)
       (strbuf-to-str sb)
-      (u60-to-hex16-loop x (fx- shift 4) (strbuf-push-byte! sb (nibble-to-hex (fxand (fxshr x shift) 15))))))
+      (let ((w (fxshr x shift)))
+        (u60-to-hex16-loop x (fx- shift 16)
+          (push-hex4! sb (fxor (fxand (fxshr w 8) 255) (fxshl (fxand w 255) 16)))))))
 
   ;; Compute canonical 16-hex verification checksum over (seed, config-bits, ticks, score, state-hash).
   (def replay-checksum-hex ((seed i64) (config-bits i64) (ticks i64) (score i64) (state-hash i64)) -> str
@@ -319,7 +330,7 @@
            (h3 (replay-mix-u60 h2 ticks))
            (h4 (replay-mix-u60 h3 score))
            (h5 (replay-mix-u60 h4 state-hash)))
-      (u60-to-hex16-loop h5 60 (strbuf-new 16))))
+      (u60-to-hex16-loop h5 48 (strbuf-new 16))))
 
   ;; Verify that a ReplayHeader's checksum matches its fields and final state hash.
   (def replay-verify-checksum ((hdr ReplayHeader)) -> (res/Result bool ReplayErr)
@@ -387,16 +398,21 @@
         ((fx>= target-tick tot) (make-ghostcursor spans (len spans) 0 tot tot t))
         (t (seek-loop spans 0 (len spans) target-tick target-tick tot)))))
 
-  ;; Tail-recursive simulation playback loop for replay-run-deterministic.
-  (def- (run-det-loop s) ((st s) (cur GhostCursor) (step-fn (fn (s InputFrame i64) s))
-                          (digest-fn (fn (s) i64)) (h i64)) -> (pair s i64)
-    (match (ghost-cursor-sample cur)
-      ((res/None) (cons st h))
-      ((res/Some frame)
-       (let* ((tk (ghostcursor-tick cur))
-              (st1 (step-fn st frame tk))
-              (h1 (replay-state-hash-step h tk frame (digest-fn st1))))
-         (run-det-loop st1 (ghost-cursor-step cur) step-fn digest-fn h1)))))
+  ;; Tail-recursive playback over validated spans: left counts the ticks remaining in the span before index i, and
+  ;; every tick of a span shares its one immutable InputFrame, so ticks allocate nothing beyond the callbacks.
+  (def- (run-det-loop s) ((st s) (spans (vec RleSpan)) (i i64) (left i64) (frame InputFrame) (tk i64)
+                          (step-fn (fn (s InputFrame i64) s)) (digest-fn (fn (s) i64)) (h i64)) -> (pair s i64)
+    (cond
+      ((fx> left 0)
+       (let ((st1 (step-fn st frame tk)))
+         (run-det-loop st1 spans i (fx- left 1) frame (fx+ tk 1) step-fn digest-fn
+                       (replay-state-hash-step h tk frame (digest-fn st1)))))
+      ((fx>= i (len spans)) (cons st h))
+      (t
+       (let ((sp (at spans i)))
+         (run-det-loop st spans (fx+ i 1) (rlespan-repeat sp)
+                       (make-inputframe (rlespan-buttons sp) (rlespan-tx sp) (rlespan-ty sp))
+                       tk step-fn digest-fn h)))))
 
   ;; Validate before invoking callbacks, then compare score and state hash exactly.
   (def (replay-run-deterministic s) ((init-state s) (step-fn (fn (s InputFrame i64) s))
@@ -411,8 +427,7 @@
          (match (replay-verify-checksum hdr)
            ((res/Err e) (res/Err e))
            ((res/Ok _)
-            (let* ((cur (make-ghostcursor spans 0 0 0 tot (fx= tot 0)))
-                   (pr (run-det-loop init-state cur step-fn digest-fn 0))
+            (let* ((pr (run-det-loop init-state spans 0 0 (make-inputframe 0 0 0) 0 step-fn digest-fn 0))
                    (final-score (score-fn (car pr))))
               (cond
                 ((not (fx= final-score (replayheader-score hdr)))
