@@ -137,6 +137,10 @@
                 "  add.u32 %r_sm_off, %r_sm_off, 8192;"
                 (load-slab "%r_sm_off" "%rd_tmv" "64" "%r_hkv32" "%r_krow" "%r_mb_cur")
                 (cat gap "L_P_START:")
+                "  and.b32 %r_dglo, %r_ltid, 15; shr.u32 %r_t0, %r_ltid, 4; and.b32 %r_pair, %r_t0, 1;"
+                "  shr.u32 %r_w, %r_ltid, 5;"
+                "  shl.b32 %r_dg, %r_pair, 4; or.b32 %r_dg, %r_dg, %r_dglo; shl.b32 %r_d, %r_dg, 2;"
+                "  and.b32 %r_swe, %r_dglo, 1; shl.b32 %r_swe, %r_swe, 1; or.b32 %r_swo, %r_swe, 1;"
                 "  mov.u64 %rd_tile, 0;"
                 "L_PROD_LOOP:"
                 "  setp.ge.u64 %p0, %rd_tile, %rd_ntiles; @%p0 bra L_DONE;"
@@ -188,13 +192,9 @@
               (list "L_P_DO_VTR:"
                 "  mul.lo.u32 %r_sm_vr, %r_vrs, 16384; add.u32 %r_sm_vr, %r_sm_vr, %r_sm; add.u32 %r_sm_vr, %r_sm_vr, 114688;"
                 "  mul.lo.u32 %r_sm_vt, %r_stg, 16384; add.u32 %r_sm_vt, %r_sm_vt, %r_sm; add.u32 %r_sm_vt, %r_sm_vt, 65536;"
-                "  and.b32 %r_dglo, %r_ltid, 15; shr.u32 %r_t0, %r_ltid, 4; and.b32 %r_pair, %r_t0, 1;"
-                "  shr.u32 %r_w, %r_ltid, 5;"
-                "  shl.b32 %r_dg, %r_pair, 4; or.b32 %r_dg, %r_dg, %r_dglo; shl.b32 %r_d, %r_dg, 2;"
                 "  mul.lo.u32 %r_vrbase, %r_pair, 8192; add.u32 %r_vrbase, %r_vrbase, %r_sm_vr;"
                 "  shl.b32 %r_t0, %r_dglo, 2; add.u32 %r_vrbase, %r_vrbase, %r_t0;"
-                "  shl.b32 %r_vtbase, %r_d, 6; add.u32 %r_vtbase, %r_vtbase, %r_sm_vt;"
-                "  and.b32 %r_swe, %r_dglo, 1; shl.b32 %r_swe, %r_swe, 1; or.b32 %r_swo, %r_swe, 1;")))
+                "  shl.b32 %r_vtbase, %r_d, 6; add.u32 %r_vtbase, %r_vtbase, %r_sm_vt;")))
            ((sb10 !strbuf) (push-fp8-vtr-go! sb9 0 0)))
       (c/push-lines! sb10
         (list "  shl.b32 %r_t1, %r_vrs, 3; add.u32 %r_mb_cur, %r_mb, 128; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"
@@ -338,25 +338,10 @@
           "  add.u32 %r_widx, %r_widx, %r_t0;"
           "  bra L_P_WORK;"))))
 
-  ;; Emits FP8 grid setup (L2-GQA grid, dense/jagged range) for D=128 FA3.
-  (def- push-fp8-grid! ((sb !strbuf) (gap str)) -> !strbuf
+  ;; Emits jagged cu_seqlens Q/K range load shared by FP8 and non-persistent BF16 grids.
+  (def- push-jagged-range! ((sb !strbuf) (ok-lbl str)) -> !strbuf
     (c/push-lines! sb
-      (list "  mov.u32 %r_t0, %ctaid.y; cvt.u64.u32 %rd_t0, %r_t0;"
-        "  div.u64 %rd_b, %rd_t0, %rd_Hkv; rem.u64 %rd_hkv, %rd_t0, %rd_Hkv;"
-        "  setp.ge.u64 %p0, %rd_b, %rd_B; @%p0 bra L_DONE;"
-        "  div.u64 %rd_G, %rd_H, %rd_Hkv;"
-        "  mov.u32 %r_t0, %ctaid.x; cvt.u64.u32 %rd_t0, %r_t0;"
-        "  div.u64 %rd_qt_ord, %rd_t0, %rd_G; rem.u64 %rd_gh, %rd_t0, %rd_G;"
-        "  mad.lo.u64 %rd_h, %rd_hkv, %rd_G, %rd_gh;"
-        (cat gap "  and.b32 %r_t0, %rs_mode, 1; setp.ne.u32 %p_causal, %r_t0, 0;")
-        "  and.b32 %r_t0, %rs_mode, 2; setp.ne.u32 %p_hstu, %r_t0, 0;"
-        "  mov.u32 %r_t1, %nctaid.x; cvt.u64.u32 %rd_t0, %r_t1; div.u64 %rd_nqt, %rd_t0, %rd_G;"
-        "  @%p_causal sub.u64 %rd_t0, %rd_nqt, 1;"
-        "  @%p_causal sub.u64 %rd_qt_ord, %rd_t0, %rd_qt_ord;"
-        "  shl.b64 %rd_qtile, %rd_qt_ord, 7;"
-        (cat gap "  setp.eq.u64 %p_dense, %rd_cuq, 0;")
-        "  @%p_dense bra L_DENSE_RANGE;"
-        "  shl.b64 %rd_t0, %rd_b, 2;"
+      (list "  shl.b64 %rd_t0, %rd_b, 2;"
         "  add.u64 %rd_idx, %rd_cuq, %rd_t0;"
         "  ld.global.s32 %rs_s, [%rd_idx]; ld.global.s32 %rs_e, [%rd_idx+4];"
         "  max.s32 %rs_s, %rs_s, 0; max.s32 %rs_e, %rs_e, %rs_s;"
@@ -369,69 +354,83 @@
         "  cvt.u64.s32 %rd_ks, %rs_s; cvt.u64.s32 %rd_ke, %rs_e;"
         "  min.u64 %rd_ks, %rd_ks, %rd_totK; min.u64 %rd_ke, %rd_ke, %rd_totK;"
         "  sub.u64 %rd_klen, %rd_ke, %rd_ks;"
-        "  bra L_RANGE_OK;"
-        "L_DENSE_RANGE:"
+        (cat "  bra " ok-lbl ";"))))
+
+  ;; Emits dense uniform-sequence Q/K range load shared by FP8 and BF16 single-tile paths.
+  (def- push-dense-range! ((sb !strbuf) (lbl str)) -> !strbuf
+    (c/push-lines! sb
+      (list (cat lbl ":")
         "  div.u64 %rd_qlen, %rd_totQ, %rd_B; mul.lo.u64 %rd_qs, %rd_b, %rd_qlen; add.u64 %rd_qe, %rd_qs, %rd_qlen;"
-        "  div.u64 %rd_klen, %rd_totK, %rd_B; mul.lo.u64 %rd_ks, %rd_b, %rd_klen; add.u64 %rd_ke, %rd_ks, %rd_klen;"
-        "L_RANGE_OK:"
-        "  setp.ge.u64 %p0, %rd_qtile, %rd_qlen; @%p0 bra L_DONE;"
-        "  cvt.s32.u64 %r_klen32, %rd_klen;")))
+        "  div.u64 %rd_klen, %rd_totK, %rd_B; mul.lo.u64 %rd_ks, %rd_b, %rd_klen; add.u64 %rd_ke, %rd_ks, %rd_klen;")))
+
+  ;; Emits FP8 grid setup (L2-GQA grid, dense/jagged range) for D=128 FA3.
+  (def- push-fp8-grid! ((sb !strbuf) (gap str)) -> !strbuf
+    (let* (((sb1 !strbuf)
+            (c/push-lines! sb
+              (list "  mov.u32 %r_t0, %ctaid.y; cvt.u64.u32 %rd_t0, %r_t0;"
+                "  div.u64 %rd_b, %rd_t0, %rd_Hkv; rem.u64 %rd_hkv, %rd_t0, %rd_Hkv;"
+                "  setp.ge.u64 %p0, %rd_b, %rd_B; @%p0 bra L_DONE;"
+                "  div.u64 %rd_G, %rd_H, %rd_Hkv;"
+                "  mov.u32 %r_t0, %ctaid.x; cvt.u64.u32 %rd_t0, %r_t0;"
+                "  div.u64 %rd_qt_ord, %rd_t0, %rd_G; rem.u64 %rd_gh, %rd_t0, %rd_G;"
+                "  mad.lo.u64 %rd_h, %rd_hkv, %rd_G, %rd_gh;"
+                (cat gap "  and.b32 %r_t0, %rs_mode, 1; setp.ne.u32 %p_causal, %r_t0, 0;")
+                "  and.b32 %r_t0, %rs_mode, 2; setp.ne.u32 %p_hstu, %r_t0, 0;"
+                "  mov.u32 %r_t1, %nctaid.x; cvt.u64.u32 %rd_t0, %r_t1; div.u64 %rd_nqt, %rd_t0, %rd_G;"
+                "  @%p_causal sub.u64 %rd_t0, %rd_nqt, 1;"
+                "  @%p_causal sub.u64 %rd_qt_ord, %rd_t0, %rd_qt_ord;"
+                "  shl.b64 %rd_qtile, %rd_qt_ord, 7;"
+                (cat gap "  setp.eq.u64 %p_dense, %rd_cuq, 0;")
+                "  @%p_dense bra L_DENSE_RANGE;")))
+           ((sb2 !strbuf) (push-jagged-range! sb1 "L_RANGE_OK"))
+           ((sb3 !strbuf) (push-dense-range! sb2 "L_DENSE_RANGE")))
+      (c/push-lines! sb3
+        (list "L_RANGE_OK:"
+          "  setp.ge.u64 %p0, %rd_qtile, %rd_qlen; @%p0 bra L_DONE;"
+          "  cvt.s32.u64 %r_klen32, %rd_klen;"))))
 
   ;; Emits BF16 grid setup (persistent dense or non-persistent jagged) for D=128 FA3.
   (def- push-bf16-grid! ((sb !strbuf) (gap str)) -> !strbuf
-    (c/push-lines! sb
-      (list "  div.u64 %rd_G, %rd_H, %rd_Hkv;"
-        "  and.b32 %r_t0, %rs_mode, 1; setp.ne.u32 %p_causal, %r_t0, 0;"
-        "  and.b32 %r_t0, %rs_mode, 2; setp.ne.u32 %p_hstu, %r_t0, 0;"
-        "  setp.eq.u64 %p_dense, %rd_cuq, 0;"
-        "  mov.u32 %r_t0, %nctaid.y; setp.eq.u32 %p_pers, %r_t0, 1;"
-        "  and.pred %p_pers, %p_pers, %p_dense;"
-        (cat "  @%p_pers bra L_PERS_SETUP;" (if (not (equal gap "")) "\n\n  // Non-persistent jagged / 2D-grid path (gx = G * qt, gy = B * H_kv): 1 work tile per CTA." ""))
-        "  mov.u32 %r_t0, %ctaid.y; cvt.u64.u32 %rd_t0, %r_t0;"
-        "  div.u64 %rd_b, %rd_t0, %rd_Hkv; rem.u64 %rd_hkv, %rd_t0, %rd_Hkv;"
-        "  setp.ge.u64 %p0, %rd_b, %rd_B; @%p0 bra L_DONE;"
-        "  mov.u32 %r_t0, %ctaid.x; cvt.u64.u32 %rd_t0, %r_t0;"
-        "  div.u64 %rd_qt_ord, %rd_t0, %rd_G; rem.u64 %rd_gh, %rd_t0, %rd_G;"
-        "  mad.lo.u64 %rd_h, %rd_hkv, %rd_G, %rd_gh;"
-        "  mov.u32 %r_t1, %nctaid.x; cvt.u64.u32 %rd_t0, %r_t1; div.u64 %rd_nqt, %rd_t0, %rd_G;"
-        "  @%p_causal sub.u64 %rd_t0, %rd_nqt, 1;"
-        "  @%p_causal sub.u64 %rd_qt_ord, %rd_t0, %rd_qt_ord;"
-        "  shl.b64 %rd_qtile, %rd_qt_ord, 7;"
-        "  @%p_dense bra L_DENSE_SINGLE;"
-        "  shl.b64 %rd_t0, %rd_b, 2;"
-        "  add.u64 %rd_idx, %rd_cuq, %rd_t0;"
-        "  ld.global.s32 %rs_s, [%rd_idx]; ld.global.s32 %rs_e, [%rd_idx+4];"
-        "  max.s32 %rs_s, %rs_s, 0; max.s32 %rs_e, %rs_e, %rs_s;"
-        "  cvt.u64.s32 %rd_qs, %rs_s; cvt.u64.s32 %rd_qe, %rs_e;"
-        "  min.u64 %rd_qs, %rd_qs, %rd_totQ; min.u64 %rd_qe, %rd_qe, %rd_totQ;"
-        "  sub.u64 %rd_qlen, %rd_qe, %rd_qs;"
-        "  add.u64 %rd_idx, %rd_cuk, %rd_t0;"
-        "  ld.global.s32 %rs_s, [%rd_idx]; ld.global.s32 %rs_e, [%rd_idx+4];"
-        "  max.s32 %rs_s, %rs_s, 0; max.s32 %rs_e, %rs_e, %rs_s;"
-        "  cvt.u64.s32 %rd_ks, %rs_s; cvt.u64.s32 %rd_ke, %rs_e;"
-        "  min.u64 %rd_ks, %rd_ks, %rd_totK; min.u64 %rd_ke, %rd_ke, %rd_totK;"
-        "  sub.u64 %rd_klen, %rd_ke, %rd_ks;"
-        "  bra L_SINGLE_OK;"
-        "L_DENSE_SINGLE:"
-        "  div.u64 %rd_qlen, %rd_totQ, %rd_B; mul.lo.u64 %rd_qs, %rd_b, %rd_qlen; add.u64 %rd_qe, %rd_qs, %rd_qlen;"
-        "  div.u64 %rd_klen, %rd_totK, %rd_B; mul.lo.u64 %rd_ks, %rd_b, %rd_klen; add.u64 %rd_ke, %rd_ks, %rd_klen;"
-        "L_SINGLE_OK:"
-        "  setp.ge.u64 %p0, %rd_qtile, %rd_qlen; @%p0 bra L_DONE;"
-        "  mov.u32 %r_widx, 0; mov.u32 %r_nwork, 1;"
-        "  bra L_RANGE_OK;"
-        (cat gap "L_PERS_SETUP:")
-        "  div.u64 %rd_qlen, %rd_totQ, %rd_B; div.u64 %rd_klen, %rd_totK, %rd_B;"
-        "  setp.eq.u64 %p0, %rd_qlen, 0; @%p0 bra L_DONE;"
-        "  add.u64 %rd_nqt, %rd_qlen, 127; shr.u64 %rd_nqt, %rd_nqt, 7;"
-        "  setp.gt.u64 %p0, %rd_B, 2147483647; @%p0 bra L_DONE;"
-        "  setp.gt.u64 %p0, %rd_H, 2147483647; @%p0 bra L_DONE;"
-        "  setp.gt.u64 %p0, %rd_nqt, 2147483647; @%p0 bra L_DONE;"
-        "  mul.lo.u64 %rd_t0, %rd_B, %rd_H; setp.gt.u64 %p0, %rd_t0, 2147483647; @%p0 bra L_DONE;"
-        "  mul.lo.u64 %rd_t0, %rd_t0, %rd_nqt; setp.gt.u64 %p0, %rd_t0, 2147483647; @%p0 bra L_DONE;"
-        "  cvt.u32.u64 %r_nwork, %rd_t0;"
-        "  mov.u32 %r_widx, %ctaid.x;"
-        "L_RANGE_OK:"
-        "  cvt.u32.u64 %r_qlen32, %rd_qlen; cvt.s32.u64 %r_klen32, %rd_klen;")))
+    (let* (((sb1 !strbuf)
+            (c/push-lines! sb
+              (list "  div.u64 %rd_G, %rd_H, %rd_Hkv;"
+                "  and.b32 %r_t0, %rs_mode, 1; setp.ne.u32 %p_causal, %r_t0, 0;"
+                "  and.b32 %r_t0, %rs_mode, 2; setp.ne.u32 %p_hstu, %r_t0, 0;"
+                "  setp.eq.u64 %p_dense, %rd_cuq, 0;"
+                "  mov.u32 %r_t0, %nctaid.y; setp.eq.u32 %p_pers, %r_t0, 1;"
+                "  and.pred %p_pers, %p_pers, %p_dense;"
+                (cat "  @%p_pers bra L_PERS_SETUP;" (if (not (equal gap "")) "\n\n  // Non-persistent jagged / 2D-grid path (gx = G * qt, gy = B * H_kv): 1 work tile per CTA." ""))
+                "  mov.u32 %r_t0, %ctaid.y; cvt.u64.u32 %rd_t0, %r_t0;"
+                "  div.u64 %rd_b, %rd_t0, %rd_Hkv; rem.u64 %rd_hkv, %rd_t0, %rd_Hkv;"
+                "  setp.ge.u64 %p0, %rd_b, %rd_B; @%p0 bra L_DONE;"
+                "  mov.u32 %r_t0, %ctaid.x; cvt.u64.u32 %rd_t0, %r_t0;"
+                "  div.u64 %rd_qt_ord, %rd_t0, %rd_G; rem.u64 %rd_gh, %rd_t0, %rd_G;"
+                "  mad.lo.u64 %rd_h, %rd_hkv, %rd_G, %rd_gh;"
+                "  mov.u32 %r_t1, %nctaid.x; cvt.u64.u32 %rd_t0, %r_t1; div.u64 %rd_nqt, %rd_t0, %rd_G;"
+                "  @%p_causal sub.u64 %rd_t0, %rd_nqt, 1;"
+                "  @%p_causal sub.u64 %rd_qt_ord, %rd_t0, %rd_qt_ord;"
+                "  shl.b64 %rd_qtile, %rd_qt_ord, 7;"
+                "  @%p_dense bra L_DENSE_SINGLE;")))
+           ((sb2 !strbuf) (push-jagged-range! sb1 "L_SINGLE_OK"))
+           ((sb3 !strbuf) (push-dense-range! sb2 "L_DENSE_SINGLE")))
+      (c/push-lines! sb3
+        (list "L_SINGLE_OK:"
+          "  setp.ge.u64 %p0, %rd_qtile, %rd_qlen; @%p0 bra L_DONE;"
+          "  mov.u32 %r_widx, 0; mov.u32 %r_nwork, 1;"
+          "  bra L_RANGE_OK;"
+          (cat gap "L_PERS_SETUP:")
+          "  div.u64 %rd_qlen, %rd_totQ, %rd_B; div.u64 %rd_klen, %rd_totK, %rd_B;"
+          "  setp.eq.u64 %p0, %rd_qlen, 0; @%p0 bra L_DONE;"
+          "  add.u64 %rd_nqt, %rd_qlen, 127; shr.u64 %rd_nqt, %rd_nqt, 7;"
+          "  setp.gt.u64 %p0, %rd_B, 2147483647; @%p0 bra L_DONE;"
+          "  setp.gt.u64 %p0, %rd_H, 2147483647; @%p0 bra L_DONE;"
+          "  setp.gt.u64 %p0, %rd_nqt, 2147483647; @%p0 bra L_DONE;"
+          "  mul.lo.u64 %rd_t0, %rd_B, %rd_H; setp.gt.u64 %p0, %rd_t0, 2147483647; @%p0 bra L_DONE;"
+          "  mul.lo.u64 %rd_t0, %rd_t0, %rd_nqt; setp.gt.u64 %p0, %rd_t0, 2147483647; @%p0 bra L_DONE;"
+          "  cvt.u32.u64 %r_nwork, %rd_t0;"
+          "  mov.u32 %r_widx, %ctaid.x;"
+          "L_RANGE_OK:"
+          "  cvt.u32.u64 %r_qlen32, %rd_qlen; cvt.s32.u64 %r_klen32, %rd_klen;"))))
 
   ;; Emits FP8 consumer warpgroups body (WG0/WG1) + epilogue for D=128 FA3.
   (def- push-fp8-consumer! ((sb !strbuf) (out-dt str) (s-csv str) (o-csv str) (gap str)) -> !strbuf

@@ -4,7 +4,7 @@
 
 (cu-budget 0 0)
 (py-budget 0 0)
-(aln-ptx-budget 46998 7)
+(aln-ptx-budget 46553 7)
 
 
 (aln-ptx-entry "ext/ml/hopper/hopper_fa3.aln" 20704)

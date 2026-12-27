@@ -6,9 +6,18 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Hopper `sm_90a` WGMMA grouped GEMM serpentine swizzle, TMA L2 hints, FA3 hoist, and FP8 autotune:**
+  Added serpentine (zigzag) `GROUP_M=16` N-tile swizzle, TMA `.L2::cache_hint` (`evict_last` for A,
+  `evict_normal` for B via `wgmma_isa/tma-l2`), fast shift/mask decoding for `gmr in {8, 16}`, and
+  unit-scale (`alpha == 1.0f`) epilogue fast-path skip in `wgmma_standalone_gemm.aln` (0 spills,
+  168 regs, 4-tool `compute-sanitizer` 0/0/0/0 on H100). Hoisted loop-invariant FP8 V-transpose
+  index math and deduplicated jagged/dense range helpers in `emit_sm90a_wgmma_attn_d128.aln`,
+  ratcheting `ext/ml/` raw PTX bytes down from `46,998` to `46,553`. Expanded large-shape FP8
+  cuBLASLt autotuning (`lim_cnt=48`, `prewarm=4`, `probe_rep=3`) in `rt_cublaslt_fp8_leaves.aln`,
+  and restored the `250e9` FMA `n_samples` boundary in `rt_cublaslt_leaves.aln` so slow large BF16
+  GEMMs stay within the 800 ms plain autotuning budget contract.
 - Android AAudio and Apple CoreAudio shims delegate context setup, callback telemetry, and buffer preparation to
   Typed Alien-S. Native tests cover packed channel masks, chunk offsets, and duplex accounting.
-
 - **Zstandard workspace, small and incompressible frames:** The zero-allocation runner now decodes more one-block
   frames without entering the block stages, and reuses tables it already holds. Against the previous workspace at
   `-O2` (medians of 9 interleaved rounds, AMD EPYC 9D64, shared host):
