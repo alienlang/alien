@@ -5,13 +5,8 @@ const spec = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
 const engine = typeof Bun !== "undefined" ? `bun-${Bun.version}` : `node-${process.version}`;
 const fb = new ArrayBuffer(8), f64v = new Float64Array(fb), u64v = new BigUint64Array(fb);
 const h32 = (u) => (u >>> 0).toString(16).padStart(8, "0");
-const h64 = (u) => BigInt.asUintN(64, u).toString(16).padStart(16, "0");
 const hf64 = (h) => { u64v[0] = BigInt("0x" + h); return f64v[0]; };
-const wrEv = (dv, o, e) => {
-  dv.setUint16(o, e.kind & 0xffff, true); dv.setUint16(o + 2, e.flags & 0xffff, true);
-  dv.setUint32(o + 4, e.target >>> 0, true); dv.setUint32(o + 8, e.when >>> 0, true);
-  dv.setUint32(o + 12, e.group >>> 0, true); dv.setFloat64(o + 16, hf64(e.val_hex), true);
-};
+const wrEv = (dv, o, h) => { for (let i = 0; i < 24; i++) dv.setUint8(o + i, parseInt(h.slice(i * 2, i * 2 + 2), 16)); };
 const rng = (n, fn) => Array.from({ length: n }, (_, i) => fn(i));
 
 function runVariant(c, variant) {
@@ -20,9 +15,7 @@ function runVariant(c, variant) {
   const ex = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
   const dv = new DataView(ex.memory.buffer), u32 = new Uint32Array(ex.memory.buffer), sb = c.slab_offset;
   const wrH = (o, v) => (variant === "shared" ? Atomics.store(u32, (sb + o) >>> 2, v >>> 0) : dv.setUint32(sb + o, v >>> 0, true));
-  const rdEl = (el, b, i) => el === "f32" || el === "i32" ? h32(dv.getUint32(b + i * 4, true))
-    : el === "f64" || el === "i64" ? h64(dv.getBigUint64(b + i * 8, true))
-    : el === "i16" ? dv.getUint16(b + i * 2, true).toString(16).padStart(4, "0") : "ERR";
+  const rdBytes = (o, n) => Array.from(new Uint8Array(ex.memory.buffer, o, n), (b) => b.toString(16).padStart(2, "0")).join("");
   const runStep = (st) => {
     switch (st.op) {
       case "init": return ex.init(st.rate);
@@ -47,7 +40,7 @@ function runVariant(c, variant) {
       }
       case "check_pos": return ex.position() >>> 0;
       case "check_hdr": return [dv.getUint32(sb, true), dv.getUint32(sb + 4, true), String(dv.getBigUint64(sb + 8, true)), dv.getUint32(sb + 16, true), dv.getUint32(sb + 128, true), dv.getUint32(sb + 256, true), dv.getUint32(sb + 260, true), ex.position() >>> 0];
-      case "check_regions": return st.regions.map((r) => rng(r.want_hex.length, (i) => rdEl(r.elem, r.addr, i)));
+      case "check_regions": return st.regions.map((r) => rdBytes(r.addr, r.bytes));
       default: return "UNKNOWN_OP";
     }
   };

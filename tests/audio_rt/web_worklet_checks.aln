@@ -26,6 +26,47 @@
     (let ((d (f64- (to-f64 got) want)))
       (f64le (if (f64< d 0.0) (f64- 0.0 d) d) tol)))
 
+  ;; Strict JSON true, so a truthy non-boolean from the host never passes.
+  (def- true-p ((x any)) -> bool (eq x '__sjson_true))
+
+  ;; Strict JSON false, as above.
+  (def- false-p ((x any)) -> bool (eq x '__sjson_false))
+
+  ;; True when `[type code]` messages `xs` hold an error with `code`.
+  (def- has-err-p ((xs (vec any)) (code str) (i i64)) -> bool
+    (cond ((fx>= i (len xs)) nil)
+          ((and (equal (str (at (at xs i) 0)) "error") (equal (str (at (at xs i) 1)) code)) t)
+          (t (has-err-p xs code (fx+ i 1)))))
+
+  ;; Peak absolute sample in `xs`, or -1 when any sample is not a JSON number.
+  ;; JSON can't carry NaN or an infinity, so a number here is a finite sample.
+  (def- peak ((xs (vec any)) (i i64) (acc f64)) -> f64
+    (if (fx>= i (len xs)) acc
+      (let ((x (at xs i)))
+        (if (or (fixnump x) (f64p x))
+          (let* ((v (to-f64 x)) (a (if (f64< v 0.0) (f64- 0.0 v) v)))
+            (peak xs (fx+ i 1) (if (f64> a acc) a acc)))
+          -1.0))))
+
+  ;; True when two JSON integer vectors match in length and in every element.
+  (def- int-vecs-eq-p ((a (vec any)) (b (vec any)) (i i64)) -> bool
+    (and (fx= (len a) (len b))
+         (or (fx>= i (len a))
+             (and (fx= (int (at a i)) (int (at b i))) (int-vecs-eq-p a b (fx+ i 1))))))
+
+  ;; True when every sample in `xs` is exactly 0.
+  (def- zeros-p ((xs (vec any)) (i i64)) -> bool
+    (or (fx>= i (len xs)) (and (f64= (to-f64 (at xs i)) 0.0) (zeros-p xs (fx+ i 1)))))
+
+  ;; First index of event `x` in a host event log, or -1, matching `indexOf`.
+  (def- log-idx ((xs (vec any)) (x str) (i i64)) -> i64
+    (cond ((fx>= i (len xs)) -1) ((equal (str (at xs i)) x) i) (t (log-idx xs x (fx+ i 1)))))
+
+  ;; True when events `a`, `b` and `c` all appear and first occur in that order in the log.
+  (def- ord3-p ((xs (vec any)) (a str) (b str) (c str)) -> bool
+    (let ((ia (log-idx xs a 0)) (ib (log-idx xs b 0)) (ic (log-idx xs c 0)))
+      (and (fx>= ia 0) (fx< ia ib) (fx< ib ic))))
+
   ;; Verify Group 1: startup fail-closed checks (SHA, TOCTOU copy, LAYOUT_HASH, 5 getter mutations, quantum, sr, DataClone).
   (def- check-g1 ((g (map str any))) -> bool
     (let ((me (get g "mutErrs")))
@@ -39,18 +80,18 @@
       (chk (s/contains (str (at me 3)) "LAYOUT_BOUNDS") "bad_ring_io")
       (chk (s/contains (str (at me 4)) "LAYOUT_BOUNDS") "bad_hdr_off")
       (chk (s/contains (j/jget-str g "errQ64" "") "QUANTUM_SIZE") "startup_quantum_64")
-      (chk (jtrue g "badSrOk") "startup_bad_sr_silence")
+      (chk (let ((b (get g "badSr"))) (and (true-p (at b 0)) (f64= (to-f64 (at b 1)) 0.0))) "startup_bad_sr_silence")
       (chk (and (fx= (int (get g "otherCalls")) 1) (s/contains (j/jget-str g "errOther" "") "NotSupported"))
            "startup_no_fallback_other")))
 
   ;; Verify Group 2 (_applySetup) and Group 3 (synth64 + two-bus manifest layout).
   (def- check-g23 ((g2 (map str any)) (g3 (map str any))) -> bool
-    (let ((tc (get g3 "twoCh")) (tv (get g3 "twoVals")))
+    (let ((tc (get g3 "twoCh")) (tv (get g3 "twoVals")) (ot (get g2 "overTbl")) (si (get g3 "synIn")))
       (chk (equal (j/jget-str g2 "goodVar" "") "unshared") "setup_valid_ok")
-      (chk (jtrue g2 "overTblRej") "setup_oversize_table_rej")
-      (chk (jtrue g2 "aliasIdRej") "setup_alias_id_rej")
-      (chk (jtrue g3 "synNoIn") "synth_no_inputs")
-      (chk (and (f64> (to-f64 (get g3 "synMax")) 0.001) (jtrue g3 "synFin")) "synth_audible")
+      (chk (and (false-p (at ot 0)) (has-err-p (at ot 1) "SETUP_TABLE" 0)) "setup_oversize_table_rej")
+      (chk (has-err-p (get g2 "aliasMsgs") "SETUP_PARAM" 0) "setup_alias_id_rej")
+      (chk (and (fx= (int (at si 0)) 0) (false-p (at si 1)) (fx= (int (at si 2)) 0)) "synth_no_inputs")
+      (chk (f64> (peak (get g3 "synOut") 0 0.0) 0.001) "synth_audible")
       (chk (and (fx= (int (at tc 0)) 1) (fx= (int (at tc 1)) 6)) "twobus_from_manifest")
       (chk (near-p (at tv 0) 0.5 1.0e-6) "twobus_b0")
       (chk (and (near-p (at tv 1) 0.5 1.0e-6) (near-p (at tv 2) 0.75 1.0e-6) (near-p (at tv 3) 1.0 1.0e-6)
@@ -73,7 +114,7 @@
       (chk (and (fx= (len (get g "diffBiq")) 8) (pairs-eq-p (get g "diffBiq") 0)) "diff_biq 8 batches")
       (chk (fx= (int (get g "rcNull")) -4) "null_member_rej")
       (chk (fx= (int (get g "rcBig")) -4) "bigint_val_rej")
-      (chk (jtrue g "slabUnch") "no_slab_write_on_rej")
+      (chk (let ((sn (get g "slabSnaps"))) (and (fx= (len (at sn 0)) 192) (int-vecs-eq-p (at sn 0) (at sn 1) 0))) "no_slab_write_on_rej")
       (chk (fx= (int (get g "natWInit")) 0) "nat_whole_init")
       (chk (and (fx= (int (at wp 0)) -4) (fx= (int (at wp 1)) -4)) "whole_rejects_partial")
       (chk (and (fx= (int (at wf 0)) 0) (fx= (int (at wf 1)) 0)) "whole_accepts_full")
@@ -83,65 +124,83 @@
       (chk (and (near-p (at pv 0) 0.25 1.0e-6) (near-p (at pv 1) 0.75 1.0e-6)) "pg3_ch0/1")
       (chk (fx= (int (get g "stopPos")) -1) "shared_pos_stopped")))
 
-  ;; True when every element of JSON vector xs is strict JSON true.
-  (def- all-true-p ((xs (vec any)) (i i64)) -> bool
-    (cond ((fx>= i (len xs)) t) ((eq (at xs i) '__sjson_true) (all-true-p xs (fx+ i 1))) (t nil)))
+  ;; True when every `[grant-delta has-grant]` row shows exactly one fresh grant, still held.
+  (def- regrants-p ((xs (vec any)) (i i64)) -> bool
+    (cond ((fx>= i (len xs)) t)
+          ((and (fx= (int (at (at xs i) 0)) 1) (true-p (at (at xs i) 1))) (regrants-p xs (fx+ i 1)))
+          (t nil)))
 
   ;; Verify Group 5 (Unshared single-grant) and Group 6 (Retirement & 2-point probe).
   (def- check-g56 ((g5 (map str any)) (g6 (map str any))) -> bool
     (let ((ig (get g5 "initG")) (l2 (get g5 "lead200")) (kr (get g5 "kernRej"))
           (uv (get g5 "unshVals")) (wv (get g5 "wrapVals")) (qr (get g5 "qRcs")))
       (chk (fx= (int (get g5 "maxRelOffset")) 1073741824) "max_rel_offset_exact_boundary")
-      (chk (jtrue g5 "badRegrantNoMut") "bad_regrant_no_ring_push_or_mut")
-      (chk (jtrue g5 "okMaxRelAcc") "max_rel_offset_minus_1_accepted")
-      (chk (jtrue g5 "gcStatNegOk") "gc_stat_strict_validation")
-      (chk (and (jtrue g5 "badNan") (jtrue g5 "badInf")) "bad_queue_nan/inf")
+      (chk (and (jtrue g5 "badRegrantNoMut") (fx= (int (get g5 "badPushCalls")) 0)) "bad_regrant_no_ring_push_or_mut")
+      (chk (let ((o (get g5 "okMax"))) (and (fx= (int (at o 0)) 1) (fx= (int (at o 1)) 1073741823))) "max_rel_offset_minus_1_accepted")
+      (chk (and (not (equal (j/jget-str g5 "errNan" "") "")) (not (equal (j/jget-str g5 "errInf" "") ""))) "bad_queue_nan/inf")
       (chk (and (fx= (int (at ig 0)) 1) (eq (at ig 1) '__sjson_true)) "unshared_init_grant")
       (chk (fx= (int (get g5 "rcPgEnq")) 0) "unshared_pg_enq")
       (chk (and (fx= (int (at l2 0)) 200) (fx= (int (at l2 1)) 2)) "unshared_lead_200")
       (chk (and (fx= (int (at kr 0)) 1) (fx= (int (at kr 1)) 200) (f64= (to-f64 (at kr 2)) 0.0)) "unshared_kern_rej")
       (chk (and (fx= (int (get g5 "rcEnq2")) 0) (fx= (int (get g5 "raisedSt")) 1)) "unshared_enq2/raised")
       (chk (and (near-p (at uv 0) 0.75 1.0e-5) (near-p (at uv 1) 0.5 1.0e-5)) "unshared_pg_ch0/1")
-      (chk (and (fx= (len (get g5 "badRegrants")) 4) (all-true-p (get g5 "badRegrants") 0)) "unshared_bad_regrant")
+      (chk (and (fx= (len (get g5 "badRegrants")) 4) (regrants-p (get g5 "badRegrants") 0)) "unshared_bad_regrant")
       (chk (fx= (int (get g5 "pushFailLead")) 0) "unshared_push_fail_lead")
       (chk (and (near-p (at wv 0) 0.75 1.0e-5) (near-p (at wv 1) 0.125 1.0e-5)) "unshared_wrap_before/after")
-      (chk (jtrue g5 "depletedNoG") "unshared_depleted_no_grant")
+      (chk (false-p (get g5 "grantDepleted")) "unshared_depleted_no_grant")
       (chk (and (fx= (int (at qr 0)) 0) (fx= (int (at qr 1)) 0) (fx= (int (at qr 2)) -3) (fx= (int (at qr 3)) 1))
            "unshared_q1/q2/q3_drop")
-      (chk (jtrue g5 "regrantDrain") "unshared_regranted_after_drain")
-      (chk (and (jtrue g6 "sfSame") (jtrue g6 "sfOk") (equal (j/jget-str g6 "sfStatus" "") "quiescent")) "retire_single_flight")
-      (chk (and (jtrue g6 "postAck") (jtrue g6 "slabZeroDiff")) "post_ack_false & slab_zero_diff")
-      (chk (and (jtrue g6 "suspOk") (equal (j/jget-str g6 "suspStatus" "") "no_progress")) "retire_suspended_probe")
-      (chk (and (jtrue g6 "invOk") (equal (j/jget-str g6 "invStatus" "") "invoked_after_ack")
-                (fx= (int (get g6 "invCalls")) 0) (jtrue g6 "invSlabUnch"))
-           "retire_invoked_after_ack_probe")
-      (chk (jtrue g6 "dropRetained") "retire_timeout_retains")))
+      (chk (let ((d (get g5 "drainGrants"))) (fx> (int (at d 1)) (int (at d 0)))) "unshared_regranted_after_drain")
+      (let ((sf (get g6 "sf")) (pa (get g6 "postAck")) (su (get g6 "susp")) (iv (get g6 "inv")) (dr (get g6 "drop")))
+        (chk (and (jtrue g6 "sfSame") (true-p (at sf 0)) (true-p (at sf 1)) (equal (str (at sf 2)) "quiescent")) "retire_single_flight")
+        (chk (and (false-p (at pa 0)) (fx= (int (at pa 1)) 1) (jtrue g6 "slabZeroDiff")) "post_ack_false & slab_zero_diff")
+        (chk (and (true-p (at su 0)) (equal (str (at su 1)) "no_progress")) "retire_suspended_probe")
+        (chk (and (true-p (at iv 0)) (equal (str (at iv 1)) "invoked_after_ack")
+                  (fx= (int (at iv 2)) 0) (true-p (at iv 3)))
+             "retire_invoked_after_ack_probe")
+        (chk (and (false-p (at dr 0)) (true-p (at dr 1)) (true-p (at dr 2))) "retire_timeout_retains"))))
 
   ;; Verify Group 7: section 8.5 capture-generation controller matrix + adsp_processor.mjs u32 static checks.
   (def- check-g7 ((root str) (g (map str any))) -> bool !fs-ro
     (let* ((r0a (get g "r0a")) (r0b (get g "r0b")) (rp (get g "rPre"))
            (rs (get g "rSim")) (rd (get g "rDisc")) (r3 (get g "r3rd"))
+           (ms (get g "manShape")) (mu (get g "mut")) (rc (get g "rec")) (ls (get g "logStart"))
            (psrc (read-file (sh/path-join root "ext/audio_rt/web/adsp_processor.mjs"))))
-      (chk (jtrue g "ordStartConn") "cap_order_start_before_conn")
+      (chk (fx= (int (get g "genMin")) 8388608) "cap_gen_min_2_23")
+      (chk (and (fx>= (log-idx ls "const.start" 0) 0)
+                (fx> (log-idx ls "merger.connect" 0) (log-idx ls "const.start" 0)))
+           "cap_order_start_before_conn")
       (chk (and (f64= (to-f64 (at r0a 0)) 0.0) (f64= (to-f64 (at r0a 1)) 1.0)
                 (f64= (to-f64 (at r0a 2)) 1.0) (f64= (to-f64 (at r0a 3)) 0.0)) "cap_first_render_connected")
       (chk (and (f64= (to-f64 (at r0b 0)) 1.0) (f64= (to-f64 (at r0b 1)) 1.0)
                 (f64= (to-f64 (at r0b 2)) 0.0)) "cap_silent_valid_all1")
-      (chk (jtrue g "manNoVal") "cap_manifest_no_val_port")
+      (chk (and (fx= (int (at ms 0)) 2) (true-p (at ms 1)) (fx= (int (at ms 2)) 2)) "cap_manifest_no_val_port")
       (chk (and (f64= (to-f64 (at rp 0)) 0.0) (f64= (to-f64 (at rp 1)) 0.0)) "cap_pre_connect_0")
-      (chk (and (jtrue g "mutDiff") (jtrue g "ordDis") (jtrue g "ordEn")
-                (jtrue g "disDet") (jtrue g "endAtt") (jtrue g "endDet") (jtrue g "recOk")) "cap_mute/order/end/rec")
+      (chk (and (f64= (to-f64 (at mu 0)) 0.0) (f64= (to-f64 (at mu 1)) 0.0)
+                (f64= (to-f64 (at mu 2)) 1.0) (f64= (to-f64 (at mu 3)) 0.0)) "cap_mute_diff")
+      (chk (not (ord3-p (vec "const.stop" "track.enabled=false") "merger.disconnect" "const.stop" "track.enabled=false"))
+           "ord3_missing_first_neg")
+      (chk (ord3-p (get g "logDis") "merger.disconnect" "const.stop" "track.enabled=false") "cap_order_disable")
+      (chk (ord3-p (get g "logEn") "track.enabled=true" "const.start" "merger.connect") "cap_order_enable")
+      (chk (and (false-p (get g "disActive")) (jtrue g "endAtt") (false-p (get g "endActive"))
+                (true-p (at rc 0)) (fx= (int (at rc 2)) (fx+ (int (at rc 1)) 1))) "cap_end/rec")
       (chk (and (f64= (to-f64 (at rs 0)) 0.0) (f64= (to-f64 (at rs 1)) 1.0)) "cap_swap_simul")
       (chk (and (f64= (to-f64 (at rd 0)) 0.0) (f64= (to-f64 (at rd 1)) 1.0)) "cap_swap_disc")
-      (chk (jtrue g "ovZero") "cap_real_overlap")
+      (chk (and (fx= (len (get g "ov")) 4) (zeros-p (get g "ov") 0)) "cap_real_overlap")
       (chk (and (f64= (to-f64 (at r3 0)) 0.0) (f64= (to-f64 (at r3 1)) 1.0)) "cap_third_after_ov")
       (chk (near-p (get g "realSamp") 0.3 1.0e-6) "cap_real_sample")
-      (chk (and (jtrue g "midZero") (f64= (to-f64 (get g "postMid0")) 0.0)) "cap_mid_quantum")
+      (chk (and (fx= (len (get g "mid")) 2) (zeros-p (get g "mid") 0) (f64= (to-f64 (get g "postMid0")) 0.0))
+           "cap_mid_quantum")
       (chk (and (fx= (int (get g "rcFut")) 0) (fx= (int (get g "lead128")) 128) (fx= (int (get g "leadAbs")) 0)
                 (fx= (int (get g "rcImm")) 0) (near-p (get g "immSpk0") 0.75 1.0e-6)) "cap_absent_imm_frame0")
-      (chk (and (jtrue g "pendAtt") (jtrue g "attWhilePend0") (jtrue g "sameNodeRej") (jtrue g "pendAck")
-                (jtrue g "rep1Live") (jtrue g "rep2Mut") (jtrue g "rep2Unm") (jtrue g "genExhOnce") (jtrue g "ordStop"))
-           "cap_pending/replace/exhaust/stop")
+      (let ((aw (get g "attWhilePend")) (pa (get g "pendAck")) (r1 (get g "rep1"))
+            (r2 (get g "rep2")) (ge (get g "genExhSt")) (gm (int (get g "genMin"))))
+        (chk (and (jtrue g "pendAtt") (false-p (at aw 0)) (fx= (int (at aw 1)) 0)
+                  (false-p (get g "sameNodeRet")) (true-p (at pa 0)) (true-p (at pa 1))) "cap_pending")
+        (chk (and (true-p (at r1 0)) (fx= (int (at r1 1)) gm) (false-p (get g "rep2MutActive"))
+                  (true-p (at r2 0)) (fx= (int (at r2 1)) gm)) "cap_replace")
+        (chk (and (fx= (int (at ge 0)) 1) (false-p (at ge 1))) "cap_gen_exhausted_once")
+        (chk (ord3-p (get g "logStop") "merger.disconnect" "const.stop" "track.stop") "cap_order_stop"))
       (chk (and (s/contains psrc "new Uint32Array(chIn)") (s/contains psrc "new Uint32Array(chOut)")) "u32_in_addrs")
       (chk (and (s/contains psrc "ex.io_in_offset(i) >>> 0") (s/contains psrc "ex.io_out_offset(i) >>> 0")) "u32_io_offsets")
       (chk (and (s/contains psrc "ex.table_stage_offset(t) >>> 0") (s/contains psrc "ex.bank_stage_offset(b) >>> 0")) "u32_stage_offsets")))

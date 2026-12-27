@@ -98,14 +98,23 @@
 (def- map-planar ((chs (list (list f64))) (acc (list str))) -> (list str)
   (if (null chs) (reverse acc) (map-planar (cdr chs) (cons (json-f32-arr (car chs)) acc))))
 
-;; Format one `sc/Event` as JSON object.
+;; Encode `v` (already reduced to the field width) as `bytes` little-endian bytes in hex.
+(def- le-hex ((v int) (bytes i64) (acc str)) -> str
+  (if (fx<= bytes 0) acc (le-hex (/ v 256) (fx- bytes 1) (cat acc (hex-n (mod v 256) 2 "")))))
+
+;; Encode one `sc/Event` as its exact 24-byte little-endian ring record, in hex.
+;; The host shim only copies these bytes into Wasm memory, so the record layout lives here.
 (def- json-event ((e sc/Event)) -> str
-  (cat "{\"kind\":" (str (sc/event-kind e))
-       ",\"flags\":" (str (sc/event-flags e))
-       ",\"target\":" (str (sc/event-target e))
-       ",\"when\":" (str (sc/event-when e))
-       ",\"group\":" (str (sc/event-group e))
-       ",\"val_hex\":\"" (hex-f64-val (sc/event-value e)) "\"}"))
+  (cat "\"" (le-hex (mod (sc/event-kind e) 65536) 2 "")
+       (le-hex (mod (sc/event-flags e) 65536) 2 "")
+       (le-hex (mod (sc/event-target e) 4294967296) 4 "")
+       (le-hex (mod (sc/event-when e) 4294967296) 4 "")
+       (le-hex (mod (sc/event-group e) 4294967296) 4 "")
+       (le-hex (fe/f64-bits-u (sc/event-value e)) 8 "") "\""))
+
+;; Byte width of one slab element `el`.
+(def- elem-size ((el ir/Elem)) -> i64
+  (match el ((ir/EF32) 4) ((ir/EF64) 8) ((ir/EI32) 4) ((ir/EI64) 8) ((ir/EI16) 2)))
 
 ;; Format list of `sc/Event` as JSON array.
 (def- json-events ((es (list sc/Event)) (acc (list str))) -> str
@@ -135,7 +144,8 @@
 (def- step-check-regions ((p sc/Program) (wml wl/WasmMemLayout) (st sc/SchedState)) -> str
   (let* ((regs (collect-persistent-json p wml (sc/schedstate-slab st) (ir/kernel-regions (sc/program-kernel p)) nil))
          (st-reg (cat "{\"name\":\"_adsp_stats\",\"addr\":" (str (wl/wasm-region-addr p wml (sc/program-stats p)))
-                      ",\"elem\":\"i64\",\"want_hex\":" (json-str-arr (stats-hex st 0 nil)) "}"))
+                      ",\"elem\":\"i64\",\"bytes\":" (str (fx* (sc/STAT-COUNT) 8))
+                      ",\"want_hex\":" (json-str-arr (stats-hex st 0 nil)) "}"))
          (all (append regs (list st-reg))))
     (cat "{\"op\":\"check_regions\",\"regions\":[" (join-sep all "," t "") "]}")))
 
@@ -150,7 +160,9 @@
         (let* ((el (ir/region-elem r))
                (hs (slab-region-hex sl rn el (ir/region-count r) 0 nil))
                (obj (cat "{\"name\":\"" rn "\",\"addr\":" (str (wl/wasm-region-addr p wml rn))
-                         ",\"elem\":\"" (elem-tag el) "\",\"want_hex\":" (json-str-arr hs) "}")))
+                         ",\"elem\":\"" (elem-tag el) "\",\"bytes\":"
+                         (str (fx* (ir/region-count r) (elem-size el)))
+                         ",\"want_hex\":" (json-str-arr hs) "}")))
           (collect-persistent-json p wml sl (cdr rs) (cons obj acc)))
         (collect-persistent-json p wml sl (cdr rs) acc)))))
 

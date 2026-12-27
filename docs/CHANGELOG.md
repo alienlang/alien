@@ -6,6 +6,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The audio web test shims now run the live host and hand back what they saw, without judging it. Alien encodes
+  each oracle event record, decodes the slab bytes that come back, checks the GC gate's processor counters and
+  every worklet ordering log, and settles the live Studio page from its raw text. No check got weaker, and a few
+  got stricter, since a missing processor name or a wrong quantum count can't pass any more.
 - **The AUv3 render decisions now live in Typed Alien-S.** A render machine in the plugin leaf module
   validates buffers, drains note-offs, applies dirty parameters and events, allocates voices and arms
   the suffix scan, while the C file keeps only what the compiler can't express yet: the public

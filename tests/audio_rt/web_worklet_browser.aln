@@ -170,6 +170,43 @@
     (let ((d (f64-abs (f64- (to-f64 (at got i)) (at want i)))))
       (max-abs-diff got want (fx+ i 1) (if (f64> d acc) d acc)))))
 
+;; True when head bytes `b` are exactly the Wasm magic, `\0asm`.
+(def- wasm-magic-p ((b any)) -> bool
+  (and (vecp b) (fx= (len b) 4) (fx= (int (at b 0)) 0) (fx= (int (at b 1)) 97)
+       (fx= (int (at b 2)) 115) (fx= (int (at b 3)) 109)))
+
+;; True when the host created at least one node, always under the one processor name.
+(def- proc-names-p ((xs (vec any)) (i i64)) -> bool
+  (and (fx> (len xs) 0)
+       (or (fx>= i (len xs))
+           (and (equal (str (at xs i)) "adsp-audio-worklet") (proc-names-p xs (fx+ i 1))))))
+
+;; True when two JSON float vectors match in length and in every value, exactly.
+;; Both sides crossed the same JSON text, so equal samples stay equal here.
+(def- f64-vecs-eq-p ((a (vec any)) (b (vec any)) (i i64)) -> bool
+  (and (fx= (len a) (len b))
+       (or (fx>= i (len a))
+           (and (or (fixnump (at a i)) (f64p (at a i))) (or (fixnump (at b i)) (f64p (at b i)))
+                (f64= (to-f64 (at a i)) (to-f64 (at b i)))
+                (f64-vecs-eq-p a b (fx+ i 1))))))
+
+;; True when convolver tables `xs` are the four 1056-sample setup tables, in order.
+(def- conv-tbls-p ((xs any) (i i64)) -> bool
+  (and (vecp xs) (fx= (len xs) 4)
+       (or (fx>= i 4)
+           (let ((t1 (at xs i)))
+             (and (fx= (int (at t1 0)) i) (fx= (len (at t1 1)) 1056)
+                  (or (fixnump (at (at t1 1) 0)) (f64p (at (at t1 1) 0)))
+                  (conv-tbls-p xs (fx+ i 1)))))))
+
+;; True when the bundle options carry the same four tables, sample for sample.
+(def- conv-match-p ((a any) (b any) (i i64)) -> bool
+  (and (conv-tbls-p a 0) (vecp b) (fx= (len b) 4)
+       (or (fx>= i 4)
+           (and (fx= (int (at (at b i) 0)) (int (at (at a i) 0)))
+                (f64-vecs-eq-p (at (at a i) 1) (at (at b i) 1) 0)
+                (conv-match-p a b (fx+ i 1))))))
+
 ;; Verify headless studio/cert contract checks for one variant (shared or unshared).
 (def- verify-variant-contract ((fv str) (v (map str any)) (xn (vec f64))) -> bool
   (let* ((gmo (get v "gmOut"))
@@ -179,7 +216,10 @@
          (flat-diff (max-abs-diff (get v "yFlat") xn 0 0.0))
          (eq-ref (biquad-ref-8 xn eq-bank 0))
          (eq-diff (max-abs-diff (get v "yEq") eq-ref 0 0.0)))
-    (chk (not (jtrue v "badProcName")) (cat "unexpected processorName (" fv ")"))
+    (chk (proc-names-p (get v "procNames") 0) (cat "unexpected processorName (" fv ")"))
+    (let ((f6 (get v "fix64")))
+      (chk (and (fx= (int (at f6 0)) 64) (wasm-magic-p (at f6 1)) (wasm-magic-p (at f6 2)))
+           (cat "invalid gain_mix_64 fixture (" fv ")")))
     (chk (equal (j/jget-str v "picked" "") fv) (cat "detectVariant mismatch for " fv))
     (chk (jtrue v "gmHasIn") (cat "gain_mix missing inputGains[0] (" fv ")"))
     (chk (and (f64le (f64-abs (f64- (to-f64 (at gmo 0)) 0.25)) 1.0e-4)
@@ -266,7 +306,7 @@
            (got-sha (if (fx> (len row) 2) (str (at row 2)) ""))
            (want-sha (map-get-or shas fname "")))
       (chk (eq (at row 0) '__sjson_true) (cat "Studio HTTP fetch failed: " fname))
-      (if want-w (chk (eq (at row 1) '__sjson_true) (cat "Studio invalid wasm magic: " fname)) t)
+      (if want-w (chk (wasm-magic-p (at row 1)) (cat "Studio invalid wasm magic: " fname)) t)
       (chk (valid-sha256-p want-sha) (cat "Studio manifest missing valid 64-hex SHA-256 for " fname))
       (chk (equal got-sha want-sha) (cat "Studio HTTP SHA-256 mismatch for " fname))
       (verify-studio-fetches (cdr plan) chks shas (fx+ i 1)))))
@@ -336,7 +376,7 @@
            "cert HTML failed worklet API contract check")
       (verify-variant-contract "shared" (get vs "shared") xn)
       (verify-variant-contract "unshared" (get vs "unshared") xn)
-      (chk (and (jtrue ct "convOk") (jtrue ct "convMatch")) "convolver_1s setupTables check failed")
+      (chk (conv-match-p (get ct "conv") (get ct "cvSetup") 0) "convolver_1s setupTables check failed")
       (print "[OK] [BROWSER] local COOP/COEP + MessagePort bundle servers & headless studio/cert contract verified"))
     nil)
   (if want-studio
@@ -372,20 +412,40 @@
     nil)
   0)
 
-;; Verify live browser certification result entries.
+;; Verify one live Studio page from the raw text the host read out of it, and report it.
+;; Overflow and page errors are null on the CDP path, which captures neither.
+(def- verify-studio-page ((eng str) (mode str) (st (vec any))) -> bool !io
+  (let* ((errs (at st 0)) (ov (at st 1)) (rtf-txt (str (at st 2)))
+         (tr (str (at st 3))) (status (str (at st 4)))
+         (want-tr (if (equal mode "studio-shared") "SharedArrayBuffer" "MessagePort")))
+    (chk (or (eq errs '__sjson_null) (fx= (len errs) 0)) (cat "[BROWSER:" eng ":" mode "] page errors: " (j/encode errs)))
+    (chk (or (eq ov '__sjson_null) (fx<= (int ov) 0))
+         (cat "[BROWSER:" eng ":" mode "] 390px overflow: " (str ov) "px"))
+    (chk (equal rtf-txt "19 / 19") (cat "[BROWSER:" eng ":" mode "] modules: " rtf-txt))
+    (chk (s/contains tr want-tr) (cat "[BROWSER:" eng ":" mode "] transport mismatch: " tr))
+    (chk (not (s/contains (string-downcase status) "error:"))
+         (cat "[BROWSER:" eng ":" mode "] status error: " status))
+    (print (cat "[OK] [BROWSER:" eng ":" mode "] studio 19/19 (" tr "), status=" status))
+    t))
+
+;; Verify live browser certification result entries. The cert page reports its own
+;; checks, since only the page can run them; Studio entries arrive as raw page text.
 (def- verify-browser-results ((rs (vec any)) (i i64)) -> i64 !io
   (if (fx>= i (len rs))
     0
     (let* ((r (at rs i))
            (eng (j/jget-str r "engine" ""))
-           (mode (j/jget-str r "mode" ""))
-           (errs (get r "errors"))
-           (chks (get r "checks")))
-      (chk (and (jtrue r "ok") (fx= (len errs) 0))
-           (cat "[BROWSER:" eng ":" mode "] failed: " (j/encode errs)))
-      (print (cat "[OK] [BROWSER:" eng ":" mode "] " (str (len chks)) " checks PASSED; RTF=" (j/encode (get r "rtf"))))
+           (mode (j/jget-str r "mode" "")))
+      (if (has r "studio")
+        (verify-studio-page eng mode (get r "studio"))
+        (let ((errs (get r "errors")) (chks (get r "checks")))
+          (chk (and (jtrue r "ok") (fx= (len errs) 0))
+               (cat "[BROWSER:" eng ":" mode "] failed: " (j/encode errs)))
+          (chk (or (not (has r "pageErrors")) (fx= (len (get r "pageErrors")) 0))
+               (cat "[BROWSER:" eng ":" mode "] page errors: "
+                    (if (has r "pageErrors") (j/encode (get r "pageErrors")) "")))
+          (print (cat "[OK] [BROWSER:" eng ":" mode "] " (str (len chks)) " checks PASSED; RTF=" (j/encode (get r "rtf"))))))
       (verify-browser-results rs (fx+ i 1)))))
-
 ;; Probe host Chrome/Chromium binary via env vars and PATH.
 (def- find-chrome () -> str (!fs-ro !exec)
   (let* ((c1 (or (sh/getenv "CHROME_BIN") ""))

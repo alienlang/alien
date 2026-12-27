@@ -14,6 +14,7 @@
 (import result :as res)
 (import sh :as sh)
 (import str :as s)
+(import sjson :as j)
 (import audio_rt.ir :as ir)
 (import audio_rt.sched :as sc)
 (import audio_rt.graph :as gr)
@@ -144,6 +145,62 @@
            (scan-gc-log (cdr lines) variant nil seen-s seen-e (fx+ pre 1) post)))
         (t (scan-gc-log (cdr lines) variant after-start seen-s seen-e pre post))))))
 
+;; True for a finite JSON number. The host writes a missing, NaN or infinite
+;; counter as JSON null, and a string or boolean keeps its own type, so all of
+;; those fail here just as a `typeof` plus `isFinite` check in the host would.
+(def- gc-num-p ((x any)) -> bool
+  (or (fixnump x) (and (f64p x) (f64= x x) (f64= (f64- x x) 0.0))))
+
+;; Convert a JSON number to f64.
+(def- gc-to-f64 ((x any)) -> f64 (if (f64p x) x (f64 (int x))))
+
+;; Why counter `x` of the GC gate is wrong, or "" when it is exactly 0.
+(def- gc-zero-err ((x any) (name str)) -> str
+  (if (and (gc-num-p x) (f64= (gc-to-f64 x) 0.0)) "" (cat name "=" (str x) " (expected 0)")))
+
+;; Validate the processor counters the GC shim reports, in the order it writes
+;; them. Returns the first problem, or "" when the window ran cleanly.
+(def- gc-stats-err ((st (vec any))) -> str
+  (let ((e1 (gc-zero-err (at st 0) "viewResizeCount"))
+        (e2 (gc-zero-err (at st 1) "shapeErrors"))
+        (e3 (gc-zero-err (at st 2) "kernelErrors"))
+        (o (at st 3)))
+    (cond
+      ((not (equal e1 "")) e1)
+      ((not (equal e2 "")) e2)
+      ((not (equal e3 "")) e3)
+      ((and (gc-num-p o)
+            (let ((d (f64- (gc-to-f64 o) 0.5)))
+              (or (f64< (if (f64< d 0.0) (f64- 0.0 d) d) 1.0e-6)
+                  (f64= (if (f64< d 0.0) (f64- 0.0 d) d) 1.0e-6))))
+       "")
+      (t (cat "out0=" (str o) " (expected 0.5+/-1e-6)")))))
+
+;; One counter row as the shim writes it, with each field kept untyped.
+(def- gc-row ((a any) (b any) (c any) (d any)) -> (vec any) (vec a b c d))
+
+;; Negative controls for `gc-stats-err`, so a laxer counter check can't land quietly.
+(def- check-gc-stat-cases () -> bool
+  (let ((bad (list (cons (gc-row '__sjson_null 0 0 0.5) "viewResizeCount")
+                   (cons (gc-row "0" 0 0 0.5) "viewResizeCount")
+                   (cons (gc-row 0 1 0 0.5) "shapeErrors")
+                   (cons (gc-row 0 0 '__sjson_null 0.5) "kernelErrors")
+                   (cons (gc-row 0 0 0 '__sjson_null) "out0")
+                   (cons (gc-row 0 0 0 0.6) "out0"))))
+    (and (equal (gc-stats-err (gc-row 0 0 0 0.5)) "") (gc-stat-cases-bad bad))))
+
+;; True when every bad counter row is refused for the field it corrupts.
+(def- gc-stat-cases-bad ((xs (list (pair (vec any) str)))) -> bool
+  (or (null xs)
+      (and (s/contains (gc-stats-err (car (car xs))) (cdr (car xs)))
+           (gc-stat-cases-bad (cdr xs)))))
+
+;; The JSON tail of the shim's one `GC_RESULT ` line, or "" when it printed none.
+(def- gc-result-line ((lines (list str))) -> str
+  (cond ((null lines) "")
+        ((s/starts-with (car lines) "GC_RESULT ") (sub (car lines) 10 (len (car lines))))
+        (t (gc-result-line (cdr lines)))))
+
 ;; Run the functional worklet matrix on `eng-name` (`node` or `bun`), or print [SKIP] if absent.
 (def- run-functional-engine ((root str) (spec-path str) (eng-name str)) -> i64 (!io !fs-ro !exec)
   (if-some (bin (sh/which eng-name))
@@ -165,10 +222,14 @@
          (out (at r 1))
          (err (at r 2))
          (comb (cat out "\n" err))
-         (scan (scan-gc-log (split-lines comb 0 (len comb) 0 nil) variant nil nil nil 0 0))
+         (lines (split-lines comb 0 (len comb) 0 nil))
+         (scan (scan-gc-log lines variant nil nil nil 0 0))
          (markers-ok (car scan))
          (pre-hits (car (cdr scan)))
-         (post-hits (cdr (cdr scan))))
+         (post-hits (cdr (cdr scan)))
+         (res-txt (gc-result-line lines))
+         (dec (if (equal res-txt "") (cons 'none (vec)) (j/decode res-txt)))
+         (res (if (eq (car dec) 'ok) (cdr dec) (vec))))
     (progn
       (if (and (not expect-gc) (not (equal out ""))) (print (s/trim out)) nil)
       (cond
@@ -182,7 +243,20 @@
          (error (cat "web_worklet gc-gate(" variant ") saw " (str post-hits) " GC events after GC_WINDOW_START:\n" comb)))
         ((and expect-gc (fx< post-hits 1))
          (error (cat "web_worklet gc-gate negative control failed to trip GC detector:\n" comb)))
-        (t 0)))))
+        ((not (fx= (len res) 7))
+         (error (cat "web_worklet gc-gate(" variant ") printed no usable GC_RESULT line:\n" comb)))
+        ((not (fx= (int (at res 0)) (if expect-gc 60000 1000000)))
+         (error (cat "web_worklet gc-gate(" variant ") ran " (str (at res 0)) " quanta")))
+        ((not (and (gc-num-p (at res 2)) (fx= (int (at res 2)) 64)))
+         (error (cat "web_worklet gc-gate(" variant ") warmup sink mismatch: " (str (at res 2)))))
+        ((not (equal (gc-stats-err (vec (at res 3) (at res 4) (at res 5) (at res 6))) ""))
+         (error (cat "web_worklet gc-gate(" variant ") "
+                     (gc-stats-err (vec (at res 3) (at res 4) (at res 5) (at res 6))))))
+        (t (progn
+             (if expect-gc nil
+               (print (cat "[OK] gc_gate[" variant "]: " (str (at res 0)) " quanta in "
+                           (str (at res 1)) " ms (viewResizes=0)")))
+             0))))))
 
 ;; Run the Section 12 10^6-quanta `node --trace-gc` gate for shared, unshared, and the negative allocation control.
 (def- run-node-gc-gates ((root str) (spec-path str)) -> i64 (!io !fs-ro !exec)
@@ -226,7 +300,8 @@
 
 ;; Emit all 8 audited bundles into `tdir` and run functional + separate-process GC + [BROWSER] gates.
 (def- run-in-tmp ((root str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((model (read-file (sh/path-join root "bench/verify/audio_rt/AdspModel.lean.in")))
+  (let* ((_c (if (check-gc-stat-cases) 0 (error "web_worklet gc_stat_strict_validation")))
+         (model (read-file (sh/path-join root "bench/verify/audio_rt/AdspModel.lean.in")))
          (e1 (write-bundle-buses tdir model "gain_mix" (gain-mix-custom 128 6) nil nil))
          (e2 (write-bundle-buses tdir model "gain_mix_r7" (gain-mix-custom 128 7) nil nil))
          (e3 (write-bundle-buses tdir model "gain_mix_64" (gain-mix-custom 64 6) nil nil))
