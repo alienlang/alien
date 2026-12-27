@@ -314,12 +314,12 @@
         "al_f64_fma" "al_f32_fma" "al_f64_floor" "al_f64_ceil" "al_f64_trunc" "al_f32_round" "al_f16_widen" "al_f16_narrow" "al_soft_fma" "al_round_f32"
         "al_div" "al_mod" "al_wrap" "al_len" "al_sub" "al_bytes" "al_int" "al_idx" "al_str" "sym" "raise_err"))
 
-;; Scan rendered output for `<helper>(` (or standalone float helper identifiers) to emit only referenced prelude helpers.
+;; Scan rendered output for `<helper>(` (or standalone float helper and `al_str` identifiers) to emit only referenced prelude helpers.
 (def xar-helpers-used-loop (hs body acc)
   (if (null hs)
     (reverse acc)
     (let* ((h (car hs))
-           (hit (if (xar-fpx-helper-name-p h)
+           (hit (if (or (xar-fpx-helper-name-p h) (equal h "al_str"))
                   (xar-str-has-ident-p body h 0 (len body))
                   (xar-str-contains-p body (cat h "(")))))
       (xar-helpers-used-loop (cdr hs) body (if hit (cons h acc) acc)))))
@@ -335,6 +335,7 @@
                 "_al_syms = {}\n"
                 "def sym(s): return _al_syms.setdefault(s, _AlSym(s))\n"))
     ("raise_err" "class AlienError(RuntimeError): pass\ndef raise_err(message): raise AlienError(message)\n")
+    ("al_str" "def al_str(x): return \"nil\" if x is None or x is False else (\"t\" if x is True else str(x))  # str: nil and t keep their Alien spelling, never None or True\n")
     ("al_truthy" "def al_truthy(x): return x is not None and x is not False  # only nil is false (0, \"\", [] are true)\n")
     ("al_bool" "def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)\n")
     ("al_num_eq" "def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)\n")
@@ -1395,9 +1396,9 @@
          ((null vals) "\"\"")
          ((null (cdr vals)) (car vals))
          (t (cat "(" (string-join vals " + ") ")")))))
-    ((and (equal hn "str") (fx= n 1))
+    ((and (equal hn "str") (fx= n 1) (not (and (equal lang "py") (xar-fpx-shadowed-p hn env stbl))))
      (let ((x (xar-render-expr (car args) env stbl lang)))
-       (xar-lang-case lang (cat "str(" x ")") (cat "al_str(" x ")") (cat (xar-wrap-recv x) ".to_string()"))))
+       (xar-lang-case lang (cat "al_str(" x ")") (cat "al_str(" x ")") (cat (xar-wrap-recv x) ".to_string()"))))
     ((and (xar-str-eq2 hn "string-to-symbol" "sym") (fx= n 1))
      (cat (xar-env-lookup-str "string-to-symbol" env lang) "(" (xar-render-expr (car args) env stbl lang) ")"))
     ((and (equal hn "int") (fx= n 1))
@@ -1758,6 +1759,7 @@
                 (cat vname "()")))))
          ((and (not (xar-fpx-shadowed-p raw env stbl)) (xar-fpx-builtin-p (string-downcase raw)))
           (xar-fpx-val-name raw lang))
+         ((and (equal lang "py") (equal raw "str") (not (xar-fpx-shadowed-p raw env stbl))) "al_str")
          (t (xar-env-lookup-in raw env stbl lang)))))
     ((vecp expr)
      (bind (cnt inner) (xar-peel-singleton-vec expr 0)
