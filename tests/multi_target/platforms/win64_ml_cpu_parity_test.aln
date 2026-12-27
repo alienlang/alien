@@ -1,0 +1,1054 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/platforms/win64_ml_cpu_parity_test.aln -- CPU machine learning gives the same bits on Linux and Windows x64
+;;; Builds fixtures/win64_ml/ for both targets at -O1 and -O2 and compares the raw bytes of every result. No tolerance is
+;;; needed: the pure Alien kernels use the same instructions in the same order on both targets. Conversions, round trips and
+;;; status codes must also be right on each target alone.
+;;; 1. Kernels: math functions, matmul, bmm, linear, convolutions, softmax, normalization, RoPE, attention, embeddings,
+;;;    and f16, bf16, int8, q8_0, q4_0, q4_K and q6_K conversion and products.
+;;; 2. Training: gradients, losses and weights of an SGD network, a clipped AdamW transformer, a bf16 step with loss
+;;;    scaling and LoRA adapters, plus seeded sampling.
+;;; 3. Media: spectra, mel energies, LSTM, image resizing and pooling, plus learning-rate schedules.
+;;; 4. Text: BPE training, four tokenizers, special tokens, UTF-8, invalid UTF-8 and CRLF.
+;;; 5. Files: both targets write the same bytes in safetensors, GGUF, checkpoint, bundle, data shard and tokenizer files,
+;;;    each reads the files of the other, and Windows accepts its usual path spellings.
+;;; 6. C ABI: the same results through a DLL whose calls keep rbx, rbp, rdi, rsi, r12..r15, rsp, xmm6..xmm15, the MXCSR
+;;;    control bits, the x87 control word and a clear direction flag.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_ml_cpu_parity_test.aln [--no-skip]
+;;; Env (a relative path is resolved in the starting directory; a tool that is set but not usable fails the run):
+;;;   ALIEN_REPO  checkout with build/alien, default the working directory
+;;;   TMPDIR      parent of the scratch directory, default /tmp. The compiler and the linker put their own files into the latter.
+;;;   WIN64_LINK  linker, default win64-link and then lld-link on PATH. An executable named lld or lld-link is called with
+;;;               lld-link options and the MinGW import libraries (or those of LIB). Any other executable is an adapter, run as
+;;;               `$WIN64_LINK <object> <output> [lld-link option]...`: it adds the import libraries, and passes the options
+;;;               on last, because /dll, /entry, /export and /stack must win over its own.
+;;;   WIN64_RUN   runner of Windows programs, default wine on PATH
+;;;   WINEPREFIX  used, and its server is left alone. Without it the suite makes a prefix and stops its server, which is
+;;;               WINESERVER, else wineserver beside the runner, beside the file it links to, or on PATH. Every WIN64_RUN
+;;;               needs one of the two, also a wrapper with another name.
+;;; Without a linker or runner the Linux checks and the COFF builds still run, and the rest is skipped. A skip fails the run
+;;; with --no-skip, with CI=1, and with ALIEN_NO_SKIP unless CI=true, because hosted Linux CI has no Wine. A [GAP] is a known
+;;; library gap on Windows. It is not a skip: the case ran and failed with exactly the error that is listed below.
+;;; Programs run one at a time, because one compiler alone can use more than 4 GiB. The whole suite ends within 600 s.
+;;; A small shell process in a session of its own supervises the suite. SIGTERM, SIGINT and SIGHUP are passed on to it, and
+;;; with `ps` it notices when alien-run or this program dies, even when SIGKILL hits the whole process group of the caller. It
+;;; then stops the suite, its running command and the private Wine server, and removes the scratch directory.
+
+(import sh :as sh)
+(import str :as s)
+(import pe :as pe)
+(import result :as res)
+(import mt_test_helpers :only (env-or which-or-empty))
+
+;; Check counts. gap counts the known library gaps on Windows.
+(struct Tally (pass i64) (fail i64) (skip i64) (gap i64))
+
+;; How to link. A direct linker gets every option and library; an adapter knows most of them itself.
+(struct Linker (tool str) (direct bool) (libs (list str)))
+
+;; Compiler, linker, runner and Wine setup. private is true when prefix belongs to the suite, which then stops its server.
+;; top is the scratch directory, and end the monotonic time in nanoseconds at which the suite must stop starting work.
+(struct Tools (alien str) (repo str) (link (? Linker)) (run str) (server str) (prefix str) (private bool) (top str) (end i64))
+
+;; Programs of one optimization level. exe is "" when it cannot run. Linux works in directory l and Windows in w.
+(struct Built (top str) (linux str) (exe str) (l str) (w str))
+
+;; Result of a command: exit status, standard output and standard error.
+(type Result (tuple i64 str str))
+
+;; ---- Counting ----
+
+;; Count one check.
+(def check ((st Tally) (name str) (ok bool)) -> Tally !io
+  (progn
+    (print (cat (if ok "  [PASS] " "  [FAIL] ") name))
+    (make-tally (fx+ (tally-pass st) (if ok 1 0)) (fx+ (tally-fail st) (if ok 0 1)) (tally-skip st) (tally-gap st))))
+
+;; Count one check that cannot run.
+(def skip ((st Tally) (name str) (why str)) -> Tally !io
+  (progn (print (cat "  [SKIP] " name ": " why)) (make-tally (tally-pass st) (tally-fail st) (fx+ (tally-skip st) 1) (tally-gap st))))
+
+;; Count one known library gap.
+(def gap ((st Tally) (name str) (why str)) -> Tally !io
+  (progn (print (cat "  [GAP] " name ": " why)) (make-tally (tally-pass st) (tally-fail st) (tally-skip st) (fx+ (tally-gap st) 1))))
+
+;; ---- Running commands ----
+
+;; Seconds from the start of the suite in which it starts work, its controls included. A command can take 5 s longer, because
+;; SIGTERM comes first. Then the cleanup waits at most 7 s for a command and 2 * 25 s for the Wine server. That makes 542 s,
+;; and leaves 58 s of the 600 s of the callers to compile this file and to remove the scratch directory.
+(def work-seconds () -> i64 480)
+
+;; Run "$@" for at most $4 seconds without input, with its output in files $2 and $3. Files and not pipes, because Wine's
+;; services inherit the output and outlive the program. `timeout` leads its own process group, so it ends the whole group.
+;; The file $1/pid names it to the supervisor, which writes $1/stop before it reads that file: no command can slip through.
+(def run-script () -> str
+  (cat "echo $$ >\"$1/pid\" && [ ! -e \"$1/stop\" ] || exit 143\n"
+       "out=$2; err=$3; limit=$4; shift 4\n"
+       "exec timeout -k 5 \"$limit\" \"$@\" </dev/null >\"$out\" 2>\"$err\"\n"))
+
+;; Kill what is left of the process group in file $1. A child can outlive its command, whether that failed, ran out of time or
+;; exited with 0. The Wine server and its services are not hit: each has a session of its own. dash does not take a group after
+;; `-KILL --`, only with `-s KILL`.
+(def kill-script () -> str "kill -s KILL -- \"-$(cat \"$1\" 2>/dev/null)\" 2>/dev/null || :")
+
+;; Shell function that replaces the shell by "$@" with SIGINT at its default action. A shell ignores SIGINT in what it starts
+;; with `&`, a shell started that way cannot trap it, and `trap - INT` does not help in every shell.
+(def fresh-function () -> str
+  (cat "fresh() {\n"
+       "  if env --default-signal=INT true 2>/dev/null; then exec env --default-signal=INT \"$@\"; fi\n"
+       "  if command -v perl >/dev/null; then exec perl -e '$SIG{INT} = \"DEFAULT\"; exec { $ARGV[0] } @ARGV; exit 127' \"$@\"; fi\n"
+       "  if command -v python3 >/dev/null; then\n"
+       "    exec python3 -c 'import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])' \"$@\"\n"
+       "  fi\n"
+       "  exec \"$@\"\n"
+       "}\n"))
+
+;; Start the supervisor $1 with the parent's id and the other arguments, pass signals on to it, and return its exit status. It
+;; gets its own session, or at least its own process group, so that SIGKILL to the group of the caller does not reach it.
+;; `set +m` is for a caller with SHELLOPTS=monitor: a job that leads its process group makes setsid fork and exit with 0 at once.
+(def launcher () -> str
+  (cat (fresh-function)
+       "script=$1; shift; pid=; got=\n"
+       "pass() { got=$1; [ -z \"$pid\" ] || kill -s \"$1\" \"$pid\" 2>/dev/null; }\n"
+       "trap 'pass HUP' HUP; trap 'pass INT' INT; trap 'pass TERM' TERM\n"
+       "if command -v setsid >/dev/null; then own=setsid; set +m; else own=; set -m; fi\n"
+       "fresh $own /bin/sh -c \"$script\" sh \"$PPID\" \"$@\" </dev/null & pid=$!\n"
+       ;; A signal that came before the process was recorded.
+       "[ -z \"$got\" ] || pass \"$got\"\n"
+       ;; A signal also ends `wait`.
+       "while :; do wait \"$pid\"; status=$?; kill -0 \"$pid\" 2>/dev/null || exit $status; done\n"))
+
+;; Run `$4 --in DIR "$@"` in a new directory DIR below $2, and remove DIR at the end. $3 is the server of the Wine prefix
+;; DIR/wine, or "". A signal stops only recorded processes: the suite, then the command in DIR/pid with its own group. The
+;; watcher sends SIGTERM when process $1, this program, is gone, a zombie, or left by its own parent, which is alien-run.
+(def supervisor () -> str
+  (cat (fresh-function)
+       "main=$1; tmp=$2; server=$3; self=$4; shift 4; stop=0; suite=; bad=0\n"
+       ;; `command` keeps a failed redirection from ending the shell.
+       "halt() { stop=$1; [ -z \"$suite\" ] || { command : 2>/dev/null >\"$top/stop\" || :; kill -TERM \"$suite\" 2>/dev/null; }; }\n"
+       "runner() { ps -o ppid= -o stat= -p \"$main\" | { read -r parent state; case $state in ''|[XZ]*) ;; *) echo \"$parent\";; esac; }; }\n"
+       "trap 'halt 129' HUP; trap 'halt 130' INT; trap 'halt 143' TERM\n"
+       "ps -o stat= -p $$ >/dev/null || { echo '[FAIL] ps is needed to notice the end of this program' >&2; exit 1; }\n"
+       "first=$(runner)\n"
+       "top=$(trap '' HUP INT TERM; mktemp -d \"$tmp/alien-win64-ml.XXXXXX\") || exit 1\n"
+       ;; The inner shell is there because `env` would take a path with `=` for a variable.
+       "fresh /bin/sh -c 'exec \"$@\"' sh \"$self\" --in \"$top\" \"$@\" </dev/null & suite=$!\n"
+       "[ $stop = 0 ] || halt $stop\n"
+       "(trap - HUP INT TERM; while sleep 1; now=$(runner); [ -n \"$now\" ] && [ \"$now\" = \"$first\" ]; do :; done; kill -TERM $$) >/dev/null 2>&1 &\n"
+       "watcher=$!\n"
+       "while :; do wait \"$suite\"; status=$?; kill -0 \"$suite\" 2>/dev/null || break; done\n"
+       ;; From here nothing may interrupt the cleanup, not even a closed output. The suite can also have died by itself, so the
+       ;; file `stop` is written here in every case, before the id of a command is read.
+       "trap '' HUP INT TERM PIPE; kill \"$watcher\" 2>/dev/null\n"
+       "chmod u+rwx \"$top\" 2>/dev/null; command : 2>/dev/null >\"$top/stop\" || :\n"
+       "if pid=$(cat \"$top/pid\" 2>/dev/null) && [ -n \"$pid\" ]; then\n"
+       "  kill -TERM \"$pid\" 2>/dev/null; n=0\n"
+       "  while kill -0 \"$pid\" 2>/dev/null && [ $n -lt 7 ]; do sleep 1; n=$((n + 1)); done\n"
+       "  kill -s KILL -- \"-$pid\" 2>/dev/null\n"
+       "fi\n"
+       ;; `-k` exits with 1 when no server runs, and `-w` waits until it is gone.
+       "if [ -n \"$server\" ] && [ -d \"$top/wine\" ]; then\n"
+       "  export WINEPREFIX=\"$top/wine\"\n"
+       "  timeout -k 5 20 \"$server\" -k; k=$?; timeout -k 5 20 \"$server\" -w; w=$?\n"
+       "  case $k$w in 00|10) ;; *) bad=1; echo \"[FAIL] the private Wine server did not stop: -k $k, -w $w\" >&2;; esac\n"
+       "fi\n"
+       "chmod -R u+rwx \"$top\" 2>/dev/null; rm -rf \"$top\"; [ ! -e \"$top\" ] || { bad=1; echo \"[FAIL] cannot remove $top\" >&2; }\n"
+       "[ $stop = 0 ] || { echo \"stopped by signal $((stop - 128)), cleanup status $bad: $top\" >&2; exit $stop; }\n"
+       "[ $status != 0 ] || status=$bad\n"
+       "exit $status\n"))
+
+;; First number from i that no earlier command used for its output files.
+(def free-log ((logs str) (i i64)) -> i64 !fs-ro
+  (if (sh/exists-p (cat logs "/" (str i) ".out")) (free-log logs (fx+ i 1)) i))
+
+;; Contents of a file, or "".
+(def contents ((path str)) -> str !fs-ro (if (sh/file-p path) (read-file path) ""))
+
+;; Run argv in dir with changed environment variables for at most secs seconds. What is left of its process
+;; group then ends too.
+(def run-for ((w Tools) (secs i64) (dir str) (env (list (pair str str))) (argv (list str))) -> Result (!fs !fs-ro !exec)
+  (let* ((top (tools-top w)) (stem (cat top "/logs/" (str (free-log (cat top "/logs") 0)))) (out (cat stem ".out")) (err (cat stem ".err"))
+         (r (sh/exec-in-dir dir env (append (list "/bin/sh" "-c" (run-script) "sh" top out err (str secs)) argv) "")))
+    (progn
+      (sh/exec-cmd (list "/bin/sh" "-c" (kill-script) "sh" (cat top "/pid")) "")
+      (sys-unlink (cat top "/pid"))
+      (vec (at r 0) (contents out) (cat (at r 2) (contents err))))))
+
+;; Run argv for at most cap seconds, or for what is left of the suite's time.
+(def run ((w Tools) (cap i64) (dir str) (env (list (pair str str))) (argv (list str))) -> Result (!io !fs !fs-ro !exec)
+  (let ((left (fx/ (fx- (tools-end w) (sys-time-ns)) 1000000000)))
+    (if (fx< left 1) (vec 124 "" "the suite has used up its time")
+      (run-for w (if (fx< left cap) left cap) dir env argv))))
+
+;; Environment of compilers and linkers. Their temporary files go into the scratch directory, which is removed in any case.
+(def tool-env ((w Tools)) -> (list (pair str str)) (list (cons "TMPDIR" (cat (tools-top w) "/tmp"))))
+
+;; Environment of a Windows program.
+(def wine-env ((w Tools)) -> (list (pair str str))
+  (append (list (cons "WINEDEBUG" "-all") (cons "WINEDLLOVERRIDES" "mscoree,mshtml=") (cons "WINEPREFIX" (tools-prefix w)))
+    (if (equal (tools-server w) "") nil (list (cons "WINESERVER" (tools-server w))))))
+
+;; Run a program of the suite in dir. A Windows program gets the runner in front.
+(def run-program ((w Tools) (win bool) (exe str) (dir str) (args (list str))) -> Result (!io !fs !fs-ro !exec)
+  (let ((argv (cons exe (cons "--" args))))
+    (if win (run w 240 dir (wine-env w) (cons (tools-run w) argv)) (run w 240 dir nil argv))))
+
+;; Standard output without the carriage returns that a Windows console adds.
+(def text ((r Result)) -> str (s/replace-all (at r 1) "\r\n" "\n"))
+
+;; Exit status and messages of a failed command.
+(def describe ((r Result)) -> str (cat "    exit " (str (at r 0)) "\n" (at r 1) (at r 2)))
+
+;; Report a failed command. True when it succeeded.
+(def ran ((r Result)) -> bool !io (or (fx= (at r 0) 0) (progn (print (describe r)) nil)))
+
+;; ---- Frame files ----
+
+;; End of the frame at i, or -1 when the bytes end before it: name length, name, verdict byte, data length, data.
+(def frame-end ((x str) (i i64)) -> i64
+  (if (fx> (fx+ i 4) (len x)) -1
+    (let ((j (fx+ i (fx+ 5 (bytes-u32-at x i)))))
+      (if (fx> (fx+ j 4) (len x)) -1
+        (let ((e (fx+ j (fx+ 4 (bytes-u32-at x j))))) (if (fx> e (len x)) -1 e))))))
+
+;; Name of the frame at i.
+(def frame-name ((x str) (i i64)) -> str (sub x (fx+ i 4) (fx+ i (fx+ 4 (bytes-u32-at x i)))))
+
+;; First index below n at which two strings differ, or n.
+(def diff-at ((x str) (y str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (not (fx= (byte x i) (byte y i)))) i (diff-at x y (fx+ i 1) n)))
+
+;; Describe the first frame that differs between two frame files, from offset i in both.
+(def first-diff ((want str) (got str) (i i64)) -> str
+  (let ((e (frame-end want i)) (g (frame-end got i)))
+    (cond
+      ((and (fx= i (len want)) (fx= i (len got))) "")
+      ((fx< e 0) (cat "    more or broken frames after " (str i) " bytes"))
+      ((fx< g 0) (cat "    \"" (frame-name want i) "\" is missing or broken"))
+      ((equal (sub want i e) (sub got i g)) (first-diff want got e))
+      (t (let* ((n (if (fx< e g) e g)) (k (diff-at want got i n)))
+           (cat "    \"" (frame-name want i) "\" is " (str (fx- e i)) " bytes and \"" (frame-name got i) "\" is " (str (fx- g i))
+                ", first difference at byte " (str (fx- k i))
+                (if (fx< k n) (cat ": want " (str (byte want k)) ", got " (str (byte got k))) "")))))))
+
+;; What is wrong with frame file x, or "". It must hold the frames called names, in this order, each with verdict 1, and
+;; nothing after them. The walk is at frame k and offset i.
+(def frames-problem ((x str) (names (list str)) (k i64) (i i64) (wrong (list str))) -> str
+  (let ((e (frame-end x i)))
+    (cond
+      ((fx= i (len x))
+       (cond ((pairp names) (cat "only " (str k) " frames: \"" (car names) "\" is missing")) ((null wrong) "")
+             (t (cat "wrong on their own: " (str (reverse wrong))))))
+      ((fx< e 0) (cat "cut or broken after " (str k) " frames, at byte " (str i)))
+      ((null names) (cat "more than " (str k) " frames"))
+      (t (let ((name (frame-name x i)))
+           (if (not (equal name (car names))) (cat "frame " (str k) " is \"" name "\" and not \"" (car names) "\"")
+             (frames-problem x (cdr names) (fx+ k 1) e (if (fx= (byte x (fx+ i (fx+ 4 (len name)))) 1) wrong (cons name wrong)))))))))
+
+;; n copies of xs, one after the other.
+(def times ((n i64) (xs (list str))) -> (list str) (if (fx<= n 0) nil (append xs (times (fx- n 1) xs))))
+
+;; Names for the seven vector operations from i, each at five lengths and in two float types.
+(def unary-names ((i i64)) -> (list str)
+  (if (fx= i 7) nil (append (times 5 (list (cat "unary-f32v op" (str i)) (cat "unary-f64v op" (str i)))) (unary-names (fx+ i 1)))))
+
+;; Names of the results of row group i. All names are written down here, so that a lost, renamed or moved row cannot pass on
+;; both targets.
+(def group-names ((i i64)) -> (list str)
+  (case i
+    (0 (append
+         (list "exp" "exp2" "log" "log2" "sin" "cos" "tanh" "rsqrt" "sigmoid" "silu" "erf" "gelu-tanh" "gelu-exact" "pow"
+               "floor" "f32-round" "exp special" "log special" "tanh special" "sigmoid special" "silu special"
+               "erf special" "gelu-exact special" "sin special")
+         (append (times 4 (list "softmax-f32v")) (unary-names 0))))
+    (1
+     (list "matmul small f32(2 2)" "matmul f32 f32(17 23)" "matmul f64 f64(17 23)" "matmul f16 f16(17 23)"
+           "matmul bf16 bf16(17 23)" "matmul transposed f32(23 17)" "bmm f32 f32(3 16 21)" "bmm f64 f64(2 5 9)"
+           "linear with bias f32(17 5)"))
+    (2
+     (list "conv1d f32(2 6 17)" "conv1d stride f32(2 6 9)" "conv1d depthwise f32(2 4 17)" "conv2d f32(2 6 7 9)"
+           "conv2d patches f32(2 6 2 3)" "conv2d f16 f16(2 6 5 7)" "conv-transpose2d f32(1 2 5 6)"))
+    (3
+     (list "softmax f32(3 5 37)" "softmax axis 1 f32(3 5 37)" "softmax f16 f16(3 5 37)" "log-softmax f32(3 5 37)"
+           "rmsnorm f32(3 5 37)" "rmsnorm bf16 bf16(3 5 37)" "layernorm f32(3 5 37)" "layer-norm fused f32(3 5 37)"
+           "layer-norm backward f32(629)" "gelu f32(3 5 37)" "gelu-tanh f32(3 5 37)" "silu f32(3 5 37)"
+           "swiglu f32(3 5 37)" "tanh f32(3 5 37)" "sigmoid f32(3 5 37)" "exp f32(3 5 37)"))
+    (4
+     (list "rope f32(2 3 9 16)" "rope offset f32(2 3 9 16)" "rope pair q f32(2 3 9 16)" "rope pair k f32(2 3 9 16)"
+           "rope interleaved f32(2 3 9 16)" "causal sdpa f32(2 3 9 16)" "causal sdpa f16 f16(2 3 9 16)"
+           "sdpa f32(2 3 9 16)" "sdpa bias f32(2 3 9 16)" "decode attention f32(2 3 1 16)"))
+    (5
+     (list "cross-entropy f32nil" "embedding f32(2 3 9)" "embedding-bag f32(4 9)" "embedding-bag weighted f32(4 9)"
+           "embedding-bag backward f32(13 9)" "scatter-add f32(13 9)" "dot-interact f32(3 23)" "jagged f32(4 4 4)"
+           "argsort i64(6 11)" "bucketize i64(6 11)" "sum f32(11)" "mean f32(6 1)" "max f32(6)" "div broadcast f32(6 11)"
+           "pow broadcast f32(6 11)" "where f32(6 11)" "cast i32 i32(6 11)" "istft f64(20)"))
+    (6
+     (list "f16 narrow" "f16 widen" "f16 widen all" "f16 round-trip failures" "f16 narrow special" "bf16 narrow"
+           "bf16 widen" "bf16 widen all" "bf16 round-trip failures" "bf16 narrow special" "cast f16 f16(200)"
+           "cast bf16 bf16(200)"))
+    (7
+     (list "int8 weights" "int8 scales" "int8 mse scales" "int8 dequantized" "int8 activations" "matmul f64 reference"
+           "matmul w8a16" "matmul w8a8 dynamic" "matmul w8a8 static" "w8a8 metrics"))
+    (8
+     (list "q8_0 blocks" "a8_32 blocks" "a8_256 blocks" "q8_0 gemv" "q8_0 dot" "q4_0 dot" "q4_K dot" "q6_K dot" "f32 dot"
+           "q4_0 layout 1" "q4_0 layout 2" "q8_0 layout 1" "q8_0 layout 2" "q4_K layout 3" "q6_K layout 3"))
+    (9 (sgd-names 2))
+    (10 (adamw-names 1))
+    (11
+     (list "hann window" "stft power status 0" "mel log status 0" "speech conv1d status 0" "lstm status 0"
+           "speech attention status 0" "speech sigmoid status 0" "speech exp32" "speech tanh32" "speech erf32"
+           "speech gelu32" "image resize" "image normalize" "image resize" "image normalize" "vision layernorm status 0"
+           "vision gelu status 0" "vision l2 norm status 0" "vision matmul" "vision mean pool status 0" "schedule cosine"
+           "schedule linear" "schedule step" "schedule one-cycle" "data order"))
+    ;; Ten samples go through each tokenizer, and the mobile one stands for four model families.
+    (else
+     (append (times 10 (list "bpe cl100k"))
+       (append (times 10 (list "bpe gpt2"))
+         (append (times 10 (list "bpe o200k"))
+           (append
+             (list "bpe special tokens" "bpe model image" "bpe hugging face" "bpe hugging face crlf file" "bpe rank file"
+                   "bpe rank file with crlf" "ml.bpe vocabulary")
+             (append (times 10 (list "ml.bpe"))
+               (append
+                 (list "llama3" "llama3" "llama3 repairs invalid UTF-8" "llama3 chat" "llama3 split character")
+                 (times 4 (append (times 10 (list "mobile bpe")) (list "mobile special" "mobile tokenizer section"))))))))))))
+
+;; Number of row groups behind the C ABI.
+(def group-count () -> i64 13)
+
+;; Names of the groups from i up to n, one after the other.
+(def joined-groups ((i i64) (n i64)) -> (list str) (if (fx>= i n) nil (append (group-names i) (joined-groups (fx+ i 1) n))))
+
+;; Results of n steps of the SGD network.
+(def sgd-names ((n i64)) -> (list str) (times n (list "sgd loss f32nil" "sgd gradients" "sgd weights")))
+
+;; Results of n steps of the transformer.
+(def adamw-names ((n i64)) -> (list str)
+  (append (list "initial weights")
+    (append (times n (list "transformer loss f32nil" "gradient norm f32nil" "learning rate" "adamw weights"))
+      (list "adamw first moments" "adamw second moments"))))
+
+;; Names of the results of each mode, in order.
+(def frame-names ((mode str)) -> (list str)
+  (cond
+    ((equal mode "kernels") (append (list "signaling NaN f32(2)" "quiet NaN f32(2)" "NaN view f32(2)") (joined-groups 0 9)))
+    ((equal mode "train")
+     (append (sgd-names 4)
+       (append (adamw-names 4)
+         (list "bf16 scaled loss f32nil" "bf16 unscaled gradients" "bf16 master weights" "lora adapters"
+               "lora loss f32nil" "lora gradients" "lora merged" "philox" "sampled tokens" "mobile sampled tokens"))))
+    ((equal mode "media") (group-names 11))
+    ((equal mode "text") (group-names 12))
+    ((equal mode "read")
+     (append
+       (list "a\\b f16(3 5)" "empty f32(0 4)" "f64 f64(4)" "i32 i32(3)" "i64 i64(2)" "layers/0/w f32(3 5)" "mask bool(3)"
+             (cat "poids_" (bytes-byte 195) (bytes-byte 169) " bf16(3 5)") "scalar f32nil" "metadata note" "metadata path"
+             "u8 u8(5)" "w f32(3 4)" "gguf metadata" "gguf token_embd.weight" "gguf blk.0.w" "gguf half" "gguf q4")
+       ;; Parameters and both moments.
+       (append (times 3
+                 (list "blocks.0.attn.wk f32(16 16)" "blocks.0.attn.wo f32(16 16)" "blocks.0.attn.wq f32(16 16)"
+                       "blocks.0.attn.wv f32(16 16)" "blocks.0.mlp.w_down f32(16 24)" "blocks.0.mlp.w_gate f32(24 16)"
+                       "blocks.0.mlp.w_up f32(24 16)" "blocks.0.norm1.w f32(16)" "blocks.0.norm2.w f32(16)"
+                       "lm_head.w f32(29 16)" "ln_f.w f32(16)" "tok_emb f32(29 16)"))
+         (list "checkpoint" "tokenizer.json" "tokenizer.json decoded" "stream header" "mobile header" "bundle"
+               "shard rows" "shard batch f32(4 3)" "tokenizer image" "text file"))))
+    (t (error (cat "no frame names for " mode)))))
+
+;; Check that a run succeeded, that its file holds the frames of mode in order, each right on its own, and that the bytes are
+;; those of want. An empty want accepts any bytes.
+(def check-frames ((name str) (r Result) (path str) (mode str) (want str) (st Tally)) -> Tally (!io !fs-ro)
+  (let* ((got (contents path)) (problem (frames-problem got (frame-names mode) 0 0 nil)) (same (or (equal want "") (equal got want))))
+    (progn
+      (if (and (fx= (at r 0) 0) (equal problem "") same) nil (print (describe r)))
+      (if (equal problem "") nil (print (cat "    " problem)))
+      (if same nil (print (first-diff want got 0)))
+      (check st name (and (fx= (at r 0) 0) (equal problem "") same)))))
+
+;; ---- Building ----
+
+;; True when a section has all flags in mask.
+(def flagged-p ((x pe/PeSection) (mask i64)) -> bool (fx= (fxand (pe/pesection-characteristics x) mask) mask))
+
+;; True when a section holds machine code from the file (0x20000000: executable). Without a place there it is only reserved space.
+(def code-p ((x pe/PeSection)) -> bool
+  (and (fx> (pe/pesection-raw-size x) 0) (fx> (pe/pesection-raw-ptr x) 0) (flagged-p x 536870912)))
+
+;; True when a section from index i holds code.
+(def any-code-p ((xs (vec pe/PeSection)) (i i64)) -> bool
+  (and (fx< i (len xs)) (or (code-p (at xs i)) (any-code-p xs (fx+ i 1)))))
+
+;; True when n bytes at offset p lie in a file of size bytes, behind its headers, which end at head.
+(def inside-p ((p i64) (n i64) (head i64) (size i64)) -> bool (and (fx>= p head) (fx<= n (fx- size p))))
+
+;; How many bytes an AMD64 relocation of this type changes: none for ABSOLUTE, 8 for ADDR64, 2 for SECTION, 1 for SECREL7, else 4.
+(def reloc-size ((type i64)) -> i64
+  (cond ((fx= type 0) 0) ((fx= type 1) 8) ((fx= type 10) 2) ((fx= type 12) 1) (t 4)))
+
+;; True when each of the n relocations at offset p stays within the first room bytes of its section with all the bytes that it
+;; changes, and names one of syms symbols. The last two bytes of a relocation are its type.
+(def relocs-p ((x str) (p i64) (n i64) (room i64) (syms i64)) -> bool
+  (or (fx<= n 0)
+      (and (fx<= (fx+ (bytes-u32-at x p) (reloc-size (fxshr (bytes-u32-at x (fx+ p 6)) 16))) room) (fx< (bytes-u32-at x (fx+ p 4)) syms) (relocs-p x (fx+ p 10) (fx- n 1) room syms))))
+
+;; What is wrong with the sections of a file from index i, or "". Data and relocations must lie in the file behind the headers,
+;; which end at head. Only a section of an object without initial data (0x80) may have a size and no place. In an image, every
+;; section must end within limit bytes.
+(def sections-problem ((x str) (f pe/PeFile) (head i64) (limit i64) (i i64)) -> str
+  (if (fx>= i (len (pe/pefile-sections f))) ""
+    (let* ((s (at (pe/pefile-sections f) i)) (raw (pe/pesection-raw-size s)) (p (pe/pesection-raw-ptr s)) (r (pe/pesection-reloc-ptr s))
+           (n (pe/pesection-nrelocs s)) (obj (pe/pefile-is-coff-obj f)))
+      (cond
+        ((and (fx> raw 0) (not (inside-p p raw head (len x))) (not (and obj (fx= p 0) (flagged-p s 128))))
+         (cat "the data of section " (str i) " is not in the file"))
+        ((and (fx> n 0) (not (inside-p r (fx* n 10) head (len x)))) (cat "the relocations of section " (str i) " are not in the file"))
+        ((not (relocs-p x r n raw (pe/pecoffheader-num-syms (pe/pefile-coff f)))) (cat "a relocation of section " (str i) " has no symbol or no place"))
+        ((and (not obj) (fx> (fx+ (pe/pesection-virtual-address s) (pe/pesection-virtual-size s)) limit)) (cat "section " (str i) " is not in the image"))
+        (t (sections-problem x f head limit (fx+ i 1)))))))
+
+;; True when every symbol from index i is absolute (-1), for debuggers (-2), undefined (0) or in one of n sections.
+(def symbols-p ((xs (vec pe/PeCoffSym)) (n i64) (i i64)) -> bool
+  (or (fx>= i (len xs))
+      (let ((k (pe/pecoffsym-section-number (at xs i)))) (and (fx>= k -2) (fx<= k n) (symbols-p xs n (fx+ i 1))))))
+
+;; True when a symbol from index i is called name and lies in the code of one of the sections, whose numbers start at 1.
+(def defines-p ((xs (vec pe/PeCoffSym)) (secs (vec pe/PeSection)) (i i64) (name str)) -> bool
+  (and (fx< i (len xs))
+       (or (let* ((x (at xs i)) (k (pe/pecoffsym-section-number x)))
+             (and (equal (pe/pecoffsym-name x) name) (fx> k 0) (fx<= k (len secs)) (code-p (at secs (fx- k 1)))
+                  (fx< (pe/pecoffsym-value x) (pe/pesection-raw-size (at secs (fx- k 1))))))
+           (defines-p xs secs (fx+ i 1) name))))
+
+;; True when address rva is in code that a section from index i takes from the file. What a section has in memory beyond that
+;; is zeros.
+(def in-code-p ((xs (vec pe/PeSection)) (i i64) (rva i64)) -> bool
+  (and (fx< i (len xs))
+       (or (let* ((x (at xs i)) (d (fx- rva (pe/pesection-virtual-address x))))
+             (and (code-p x) (fx>= d 0) (fx< d (pe/pesection-raw-size x)) (fx< d (pe/pesection-virtual-size x))))
+           (in-code-p xs (fx+ i 1) rva))))
+
+;; What is wrong with an object file, or "". Its sections, relocations, symbols and strings must be sound, and it must define
+;; sym in code for AMD64 (0x8664).
+(def object-problem ((x str) (sym str)) -> str
+  (match (pe/pe-parse-coff-obj x)
+    ((res/Err e) e)
+    ((res/Ok f)
+     (let* ((secs (pe/pefile-sections f)) (syms (pe/pefile-coff-syms f)) (p (sections-problem x f (fx+ 20 (fx* 40 (len secs))) 0 0)))
+       (cond ((not (fx= (pe/pecoffheader-machine (pe/pefile-coff f)) 34404)) "the machine is not AMD64")
+             ((not (equal p "")) p)
+             ((not (symbols-p syms (len secs) 0)) "a symbol is in a section that does not exist")
+             ((not (any-code-p secs 0)) "no section holds code")
+             ((not (defines-p syms secs 0 sym)) (cat "it does not define " sym " in code"))
+             (t ""))))))
+
+;; True when an export from index i is called name and is itself code of the file, not the name of a function elsewhere.
+(def exports-p ((xs (vec pe/PeExportFn)) (secs (vec pe/PeSection)) (i i64) (name str)) -> bool
+  (and (fx< i (len xs))
+       (or (let ((x (at xs i))) (and (equal (pe/peexportfn-name x) name) (equal (pe/peexportfn-forwarder x) "") (in-code-p secs 0 (pe/peexportfn-rva x))))
+           (exports-p xs secs (fx+ i 1) name))))
+
+;; First of these names that a library does not export as code, or "".
+(def missing-export ((names (list str)) (xs (vec pe/PeExportFn)) (secs (vec pe/PeSection))) -> str
+  (cond ((null names) "") ((exports-p xs secs 0 (car names)) (missing-export (cdr names) xs secs)) (t (car names))))
+
+;; What is wrong with a linked file, or "". It must be a PE32+ image for AMD64 with sound headers and tables, whose entry
+;; point lies in code. dll tells a library, which must have all exports, from a program, which must reserve an 8 MiB stack.
+(def image-problem ((x str) (dll bool)) -> str
+  (if (not (pe/pe-p x)) "no MZ or PE signature"
+    (match (pe/pe-parse x)
+      ((res/Err e) e)
+      ((res/Ok f)
+       (match (pe/pefile-opt f)
+         ((res/None) "no optional header")
+         ((res/Some o)
+          (let* ((c (pe/pefile-coff f)) (secs (pe/pefile-sections f)) (size (pe/peoptheader-size-of-image o))
+                 (p (sections-problem x f (fx+ (pe/pefile-lfanew f) (fx+ 24 (fx+ (pe/pecoffheader-opt-hdr-size c) (fx* 40 (len secs))))) size 0)))
+            (cond
+              ((not (fx= (pe/pecoffheader-machine c) 34404)) "the machine is not AMD64")
+              ((not (pe/peoptheader-is-pe32-plus o)) "it is not PE32+")
+              ((fx< (len secs) 1) "it has no sections")
+              ((fx< size 1) "the size of the image is 0")
+              ((not (equal p "")) p)
+              ((not (symbols-p (pe/pefile-coff-syms f) (len secs) 0)) "a symbol is in a section that does not exist")
+              ((not (in-code-p secs 0 (pe/peoptheader-entry-rva o))) "the entry point is not in code")
+              ((not (eq dll (not (fx= (fxand (pe/pecoffheader-characteristics c) 8192) 0)))) "it is a program and not a library, or the reverse")
+              (dll (let ((m (missing-export (export-names) (match (pe/pefile-exports f) ((res/None) (vec)) ((res/Some d) (pe/peexportdir-exports d))) secs)))
+                     (if (equal m "") "" (cat "it does not export " m " as code"))))
+              ;; The parser has checked that the optional header holds the stack size, which is 72 bytes into it.
+              ((not (= (bytes-u64-at x (fx+ (pe/pefile-lfanew f) 96)) 8388608)) "the stack is not 8 MiB")
+              (t "")))))))))
+
+;; Report a problem. True when there is none.
+(def sound ((path str) (problem str)) -> bool !io
+  (or (equal problem "") (progn (print (cat "    " path ": " problem)) nil)))
+
+;; Compile one program. args names the source and the output.
+(def compile ((w Tools) (dir str) (opt str) (src str) (args (list str))) -> bool (!io !fs !fs-ro !exec)
+  (let ((f (cat (tools-repo w) "/tests/multi_target/fixtures/win64_ml")))
+    (ran (run w 240 dir (tool-env w)
+           (append (list (tools-alien w) "--lib-dir" (cat (tools-repo w) "/lib") "--lib-dir" f opt "--file" (cat f "/" src)) args)))))
+
+;; Compile one Windows object and check it. sym is a function that it must define.
+(def compile-win ((w Tools) (dir str) (opt str) (what str) (src str) (obj str) (sym str) (args (list str)) (st Tally)) -> Tally (!io !fs !fs-ro !exec)
+  (check st (cat opt " Windows " what " compiles to an AMD64 object")
+    (and (compile w dir opt src (append (list "--target" "win64") (append args (list "--out-obj" obj))))
+         (sound obj (object-problem (contents (cat dir "/" obj)) sym)))))
+
+;; Command that links obj into out.
+(def link-command ((k Linker) (obj str) (out str) (opts (list str))) -> (list str)
+  (if (linker-direct k)
+    ;; Tool lookup can resolve the name lld-link to the generic driver, which needs to be told its flavor.
+    (append (list (linker-tool k) "-flavor" "link" "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib" (cat "/out:" out) obj)
+      (append opts (linker-libs k)))
+    (append (list (linker-tool k) obj out) opts)))
+
+;; Exports of the library.
+(def export-names () -> (list str)
+  (list "ml_alien_lib_init" "ml_alien_lib_thread_detach" "ml_group" "ml_scalar0" "ml_scalar1" "ml_scalar2" "ml_scalar3" "ml_scalar4"
+        "ml_scalar5" "ml_scalar6" "ml_scalar7"))
+
+;; Linker options for exports.
+(def export-options ((names (list str)) (acc (list str))) -> (list str)
+  (if (null names) (reverse acc) (export-options (cdr names) (cons (cat "/export:" (car names)) acc))))
+
+;; Link one image and check it. Its absolute paths do not depend on the adapter's working directory.
+(def link ((w Tools) (k Linker) (dir str) (obj str) (out str) (dll bool) (opts (list str))) -> bool (!io !fs !fs-ro !exec)
+  (and (ran (run w 120 dir (tool-env w) (link-command k (cat dir "/" obj) (cat dir "/" out) opts)))
+       (sound out (image-problem (contents (cat dir "/" out)) dll))))
+
+;; Link the program, its host and the DLL. Programs need a stack of 8 MiB. ml_alien_abi_version always returns 1, which a DLL
+;; entry point returns for success.
+(def link-all ((w Tools) (k Linker) (dir str)) -> bool (!io !fs !fs-ro !exec)
+  (and (link w k dir "main.obj" "main.exe" nil (list "/stack:8388608")) (link w k dir "host.obj" "host.exe" nil (list "/stack:8388608"))
+       (link w k dir "lib.obj" "ml.dll" t (append (list "/dll" "/entry:ml_alien_abi_version") (export-options (export-names) nil)))))
+
+;; Compile everything at one level, one program after the other, then link if there is a linker.
+(def build ((w Tools) (dir str) (opt str) (st Tally)) -> (pair Tally Built) (!io !fs !fs-ro !exec)
+  (let* ((k (tools-link w)) (main (cat dir "/main"))
+         (linux (and (compile w dir opt "win64_ml_main.aln" (list "--bin" "main")) (sh/exec-p main)))
+         (st1 (->> (check st (cat opt " Linux program compiles") linux)
+                (compile-win w dir opt "program" "win64_ml_main.aln" "main.obj" "main" nil)
+                (compile-win w dir opt "library" "win64_ml_lib.aln" "lib.obj" "ml_group" (list "--lib" "--lib-prefix" "ml_"))
+                (compile-win w dir opt "library host" "win64_ml_host.aln" "host.obj" "main" nil)))
+         (none (make-built dir main "" (cat dir "/l") (cat dir "/w"))) (name (cat opt " Windows programs link")))
+    (cond
+      ((not (fx= (tally-fail st1) (tally-fail st))) (cons st1 none))
+      ((null k) (cons (skip st1 name "WIN64_LINK, win64-link and lld-link not found") none))
+      (t (let* ((ok (link-all w k dir)) (st2 (check st1 name ok)))
+           (cons st2 (if (and ok (not (equal (tools-run w) ""))) (make-built dir main (cat dir "/main.exe") (built-l none) (built-w none)) none)))))))
+
+;; ---- Checks at one level ----
+
+;; Skip a check that needs a Windows program.
+(def skip-run ((st Tally) (name str)) -> Tally !io (skip st name "no linker or no runner for Windows programs"))
+
+;; Run each result mode on Linux, require the bytes of the other level when there is one, and compare Windows with it.
+;; seen maps a mode to the Linux frames of an earlier level.
+(def check-modes ((w Tools) (b Built) (opt str) (modes (list str)) (seen (map str str)) (st Tally))
+    -> (pair Tally (map str str)) (!io !fs !fs-ro !exec)
+  (if (null modes) (cons st seen)
+    (let* ((m (car modes)) (file (cat m ".frames")) (path (cat (built-l b) "/" file)) (args (list m file))
+           (st1 (check-frames (cat opt " Linux " m (if (map-has seen m) " results match the other level" " results"))
+                  (run-program w nil (built-linux b) (built-l b) args) path m (map-get-or seen m "") st))
+           (out (contents path))
+           (st2 (if (equal (built-exe b) "") (skip-run st1 (cat opt " Windows " m))
+                  (check-frames (cat opt " Windows " m " results match Linux bit for bit")
+                    (run-program w t (built-exe b) (built-w b) args) (cat (built-w b) "/" file) m (if (equal out "") "no Linux frames" out) st1))))
+      (check-modes w b opt (cdr modes) (map-put seen m out) st2))))
+
+;; Files that both targets must write with identical bytes.
+(def file-names () -> (list str)
+  (list "model.safetensors" "raw.safetensors" "stream.safetensors" "model.gguf" "mobile.gguf" "rows.alndata" "tokenizer.bin"
+        "tokenizer.json" "corpus.txt" "ckpt/latest.manifest" "ckpt/ckpt-1/meta.json" "ckpt/ckpt-1/weights.safetensors"
+        "ckpt/ckpt-1/optim.safetensors" "bundle/manifest.json" "bundle/weights.safetensors"))
+
+;; Files of names that are missing, empty or different in two directories.
+(def differing ((l str) (x str) (names (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null names) (reverse acc)
+    (let* ((p (cat l "/" (car names))) (q (cat x "/" (car names)))
+           (same (and (fx> (len (contents p)) 0) (equal (contents p) (contents q)))))
+      (differing l x (cdr names) (if same acc (cons (car names) acc))))))
+
+;; Read the files in dir with the program of one target and compare its frames.
+(def check-read ((w Tools) (b Built) (name str) (win bool) (dir str) (out str) (want str) (st Tally)) -> Tally (!io !fs !fs-ro !exec)
+  (check-frames name (run-program w win (if win (built-exe b) (built-linux b)) dir (list "read" out)) (cat dir "/" out) "read" want st))
+
+;; Write the files with the program of one target in its own directory.
+(def write-files ((w Tools) (b Built) (win bool)) -> bool (!io !fs !fs-ro !exec)
+  (ran (run-program w win (if win (built-exe b) (built-linux b)) (if win (built-w b) (built-l b)) (list "write"))))
+
+;; Linux writes and reads model files. Then Windows writes them, and each target reads the files of the other.
+(def check-exchange ((w Tools) (b Built) (opt str) (st Tally)) -> Tally (!io !fs !fs-ro !exec)
+  (let* ((l (built-l b)) (x (built-w b))
+         (st1 (->> (check st (cat opt " Linux writes its files") (write-files w b nil))
+                (check-read w b (cat opt " Linux reads its own files") nil l "read.frames" "")))
+         (want (contents (cat l "/read.frames"))))
+    (cond
+      ((not (fx= (tally-fail st1) (tally-fail st))) st1)
+      ((equal (built-exe b) "") (skip-run st1 (cat opt " file exchange with Windows")))
+      (t
+       (let* ((wrote (write-files w b t)) (bad (differing l x (file-names) nil)))
+         (progn (if (null bad) nil (print (cat "    missing or different: " (str bad))))
+           (->> (check st1 (cat opt " Windows writes " (str (length (file-names))) " files with the bytes of Linux") (and wrote (null bad)))
+             (check-read w b (cat opt " Windows reads the files of Linux") t l "read-windows.frames" want)
+             (check-read w b (cat opt " Linux reads the files of Windows") nil x "read-linux.frames" want)
+             (check-read w b (cat opt " Windows reads its own files") t x "read.frames" want))))))))
+
+;; A library gap on Windows: the row of Linux, the row of Windows with its whole error, and the reason.
+(struct Gap (want str) (got str) (why str))
+
+;; Every known gap. Another error in the same case is a failure, and a gap that closes is a pass.
+(def gaps () -> (list Gap)
+  (list
+    (make-gap "nested checkpoint, native separators ok"
+      "nested checkpoint, native separators FAILS: ckpt-save-resumable: failed to create directory <cwd>\\new1\\ckpt"
+      "ml.recsys_serve_fs/mkdir-p does not split a path at backslashes")
+    (make-gap "nested bundle, native separators ok"
+      "nested bundle, native separators FAILS: safetensors-save: failed to atomically write <cwd>\\new2\\bundle/weights.safetensors"
+      "ml.recsys_serve_fs/mkdir-p does not split a path at backslashes")
+    ;; -38 means that the call is not supported. It must be the answer to NOFOLLOW alone, while a plain open works.
+    (make-gap "mobile package ok" "mobile package FAILS: failed to open input GGUF: mobile.gguf (open 0, NOFOLLOW -38)"
+      "ml_mobile packers open their input with NOFOLLOW, which fd-open lacks on Windows")))
+
+;; Reason of the known gap that turns row want into row got, or nil.
+(def known-gap ((gs (list Gap)) (want str) (got str)) -> (? str)
+  (cond ((null gs) nil)
+        ((and (equal (gap-want (car gs)) want) (equal (gap-got (car gs)) got)) (gap-why (car gs)))
+        (t (known-gap (cdr gs) want got))))
+
+;; Compare equally long lists of rows one by one.
+(def check-rows ((opt str) (want (list str)) (got (list str)) (st Tally)) -> Tally !io
+  (if (null want) st
+    (let* ((x (car want)) (g (car got)) (why (known-gap (gaps) x g)) (name (cat opt " Windows " (sub x 0 (fx- (len x) 3)))))
+      (check-rows opt (cdr want) (cdr got)
+        (if (null why) (progn (if (equal g x) nil (print (cat "    got:  " g))) (check st name (equal g x))) (gap st name why))))))
+
+;; Rows of a program's output, exactly as they are. Empty output has none.
+(def rows-of ((r Result)) -> (list str) (s/split-lines (text r)))
+
+;; Rows that each mode must print, without their outcome.
+(def row-names ((mode str)) -> (list str)
+  (if (equal mode "pack") (list "mobile package")
+    (list "path relative" "path replaced" "path dot" "path subdirectory" "path spaces" "path non-ascii" "path absolute"
+          "path native absolute" "path native relative" "nested checkpoint, forward slashes" "nested checkpoint, native separators"
+          "nested bundle, native separators")))
+
+;; True when the rows are exactly these names, each followed by end and, unless exact, by more text.
+(def named-p ((rows (list str)) (names (list str)) (end str) (exact bool)) -> bool
+  (cond ((or (null rows) (null names)) (and (null rows) (null names)))
+        ((not (if exact (equal (car rows) (cat (car names) end)) (s/starts-with (car rows) (cat (car names) end)))) nil)
+        (t (named-p (cdr rows) (cdr names) end exact))))
+
+;; Path spellings or the mobile packer, in the directory of files that the same target wrote. Windows must exit with 0 and
+;; print the expected rows before their outcomes count. Also returns the rows of Windows.
+(def check-local ((w Tools) (b Built) (opt str) (mode str) (st Tally)) -> (pair Tally (list str)) (!io !fs !fs-ro !exec)
+  (let* ((names (row-names mode)) (r (run-program w nil (built-linux b) (built-l b) (list mode))) (want (rows-of r))
+         (good (and (ran r) (named-p want names " ok" t)))
+         (st1 (progn (if good nil (print (text r))) (check st (cat opt " Linux " mode) good))))
+    (cond
+      ((not good) (cons st1 nil))
+      ((equal (built-exe b) "") (cons (skip-run st1 (cat opt " Windows " mode)) nil))
+      (t (let* ((x (run-program w t (built-exe b) (built-w b) (list mode))) (got (rows-of x))
+                (whole (and (fx= (at x 0) 0) (named-p got names " " nil)))
+                (st2 (progn (if whole nil (print (describe x)))
+                       (check st1 (cat opt " Windows " mode " exits with 0 and the " (str (length names)) " expected rows") whole))))
+           (cons (if whole (check-rows opt want got st2) st2) got))))))
+
+;; True when the Windows package is right: the bytes of Linux when the packer reported success, else nothing at all,
+;; not even a link to a missing file.
+(def package-p ((b Built) (packed bool)) -> bool !fs-ro
+  (if packed (null (differing (built-l b) (built-w b) (list "mobile.ampk") nil))
+    (let ((path (cat (built-w b) "/mobile.ampk"))) (not (or (sh/exists-p path) (sh/symlink-p path))))))
+
+;; Linux must have written a package. What Windows must have written depends on its rows, which are nil when it did not run.
+(def check-package ((b Built) (opt str) (rows (list str)) (st Tally)) -> Tally (!io !fs-ro)
+  (let ((st1 (check st (cat opt " Linux mobile package is not empty") (fx> (len (contents (cat (built-l b) "/mobile.ampk"))) 0)))
+        (packed (not (null (member "mobile package ok" rows)))))
+    (if (null rows) st1
+      (check st1 (cat opt (if packed " Windows mobile package has the bytes of Linux" " Windows leaves no mobile package when it refuses its input"))
+        (package-p b packed)))))
+
+;; Rows of the groups from i.
+(def group-rows ((i i64)) -> (list str)
+  (if (fx>= i (group-count)) nil (cons (cat "group " (str i) " frames " (str (length (group-names i)))) (group-rows (fx+ i 1)))))
+
+;; Frame file of each group from i.
+(def group-files ((i i64)) -> (list str)
+  (if (fx>= i (group-count)) nil (cons (cat "group" (str i) ".frames") (group-files (fx+ i 1)))))
+
+;; True when x consists of digits from byte i on.
+(def digits-p ((x str) (i i64)) -> bool
+  (and (fx< i (len x)) (fx>= (byte x i) 48) (fx<= (byte x i) 57) (or (fx= (fx+ i 1) (len x)) (digits-p x (fx+ i 1)))))
+
+;; True when x from byte i on is an unsigned 64-bit number as `str` writes it: without a sign, spaces or a leading zero.
+(def u64-p ((x str) (i i64)) -> bool
+  (let* ((n (fx- (len x) i)) (top "18446744073709551615") (k (if (fx= n 20) (diff-at (sub x i (len x)) top 0 20) 0)))
+    (and (digits-p x i) (or (fx= n 1) (not (fx= (byte x i) 48))) (or (fx< n 20) (and (fx= n 20) (or (fx= k 20) (fx< (byte x (fx+ i k)) (byte top k))))))))
+
+;; True for the rows after the groups: the bits of eight scalars from i, then the line about registers.
+(def tail-rows-p ((rows (list str)) (i i64)) -> bool
+  (let ((start (cat "scalar " (str i) " ")))
+    (cond ((fx= i 8) (equal rows (list "registers preserved")))
+          ((or (null rows) (not (s/starts-with (car rows) start)) (not (u64-p (car rows) (len start)))) nil)
+          (t (tail-rows-p (cdr rows) (fx+ i 1))))))
+
+;; True when rows starts with all of want and the scalars follow.
+(def abi-rows-p ((rows (list str)) (want (list str))) -> bool
+  (cond ((null want) (tail-rows-p rows 0)) ((or (null rows) (not (equal (car rows) (car want)))) nil) (t (abi-rows-p (cdr rows) (cdr want)))))
+
+;; Problem of the first unsound file in dir from group i, or "".
+(def groups-problem ((dir str) (i i64)) -> str !fs-ro
+  (if (fx>= i (group-count)) ""
+    (let ((p (frames-problem (contents (cat dir "/group" (str i) ".frames")) (group-names i) 0 0 nil)))
+      (if (equal p "") (groups-problem dir (fx+ i 1)) (cat "group " (str i) ": " p)))))
+
+;; Results through the DLL. The host fails when a call damages something that the callee must preserve, and it must give up
+;; with status 3 on a callee that never returns.
+(def check-abi ((w Tools) (b Built) (opt str) (st Tally)) -> Tally (!io !fs !fs-ro !exec)
+  (let* ((r (run-program w nil (built-linux b) (built-l b) (list "abi"))) (files (group-files 0))
+         (good (and (ran r) (abi-rows-p (rows-of r) (group-rows 0)) (sound "Linux" (groups-problem (built-l b) 0))))
+         (st1 (progn (if good nil (print (text r))) (check st (cat opt " Linux has 13 row groups and 8 scalars") good))))
+    (cond
+      ((not good) st1)
+      ((equal (built-exe b) "") (skip-run st1 (cat opt " Windows library calls")))
+      (t (let* ((host (cat (built-top b) "/host.exe")) (x (run-program w t host (built-w b) (list "../ml.dll"))) (same (equal (text x) (text r)))
+                (bad (differing (built-l b) (built-w b) files nil)) (h (run-program w t host (built-w b) (list "../ml.dll" "hang")))
+                (hung (and (fx= (at h 0) 3) (equal (text h) "hung callee never returned\n"))))
+           (progn
+             (if (and same (fx= (at x 0) 0)) nil (print (describe x)))
+             (if (null bad) nil (print (cat "    missing or different: " (str bad))))
+             (if hung nil (print (describe h)))
+             (let ((st2 (check st1 (cat opt " Windows library calls match Linux and preserve all registers") (and same (fx= (at x 0) 0) (null bad)))))
+               (check st2 (cat opt " Windows library host gives up on a hung call") hung))))))))
+
+;; All checks at one level. Returns the counts and the Linux frames.
+(def check-level ((w Tools) (top str) (opt str) (seen (map str str)) (st Tally)) -> (pair Tally (map str str)) (!io !fs !fs-ro !exec)
+  (let* ((dir (cat top "/o" (sub opt 2 3)))
+         (_ (list (sys-mkdir dir) (sys-mkdir (cat dir "/l")) (sys-mkdir (cat dir "/w"))))
+         (p (build w dir opt st))
+         (b (cdr p)))
+    (if (not (fx= (tally-fail (car p)) (tally-fail st)))
+      (cons (car p) seen)
+      (let* ((m (check-modes w b opt (list "kernels" "train" "media" "text") seen (car p)))
+             (pack (->> (check-exchange w b opt (car m)) (check-local w b opt "paths") (car) (check-local w b opt "pack"))))
+        (cons (->> (car pack) (check-package b opt (cdr pack)) (check-abi w b opt)) (cdr m))))))
+
+;; ---- Wine ----
+
+;; True when an executable is Wine itself, by its own name or by that of the file it links to.
+(def wine-p ((run str)) -> bool !exec
+  (or (s/starts-with (sh/basename run) "wine") (s/starts-with (sh/basename (or (sh/realpath run) run)) "wine")))
+
+;; Create the private prefix with a first command, so that a broken Wine is reported as such. Wine 11.22 sometimes crashes when
+;; it starts any program, so its own shell gets n tries. Programs of the suite get only one.
+(def boots-p ((w Tools) (n i64)) -> bool (!io !fs !fs-ro !exec)
+  (and (fx> n 0)
+       (or (ran (run w 120 "/" (wine-env w) (list (tools-run w) "cmd" "/c" "exit" "0"))) (boots-p w (fx- n 1)))))
+
+;; Check that a private prefix can be created, when there is anything to run in it.
+(def boot ((w Tools) (st Tally)) -> Tally (!io !fs !fs-ro !exec)
+  (if (or (null (tools-link w)) (equal (tools-run w) "") (not (tools-private w)) (not (wine-p (tools-run w)))) st
+    (check st "a private Wine prefix starts" (boots-p w 2))))
+
+;; ---- Controls ----
+
+;; Build a frame.
+(def frame ((name str) (verdict i64) (data str)) -> str (cat (bytes-u32 (len name)) name (bytes-byte verdict) (bytes-u32 (len data)) data))
+
+;; True when the reader takes two good frames and refuses a cut one, more bytes, other verdicts, another number and other names.
+(def frames-control () -> bool
+  (let* ((a (frame "a" 1 "xyz")) (b (frame "b" 1 "z")) (x (cat a b))
+         (bad (lambda ((y str)) -> bool (not (equal (frames-problem y (list "a" "b") 0 0 nil) "")))))
+    (and (not (funcall bad x)) (funcall bad (sub x 0 (fx- (len x) 1))) (funcall bad (sub x 0 (fx+ (len a) 3))) (funcall bad (cat x "z"))
+         (funcall bad (cat a (frame "b" 2 "z"))) (funcall bad (cat a (frame "b" 0 "z"))) (funcall bad a) (funcall bad (cat x a)) (funcall bad "")
+         (funcall bad (cat a (frame "c" 1 "z"))) (funcall bad (cat b a)))))
+
+;; True when only a canonical unsigned 64-bit number is taken for the bits of a scalar.
+(def scalar-control () -> bool
+  (let ((good (lambda ((x str)) -> bool (u64-p (cat "scalar 0 " x) 9))))
+    (and (funcall good "0") (funcall good "4611716986771507591") (funcall good "18446744073709551615") (not (funcall good "18446744073709551616"))
+         (not (funcall good "20000000000000000000")) (not (funcall good "100000000000000000000")) (not (funcall good "007")) (not (funcall good ""))
+         (not (funcall good "-1")) (not (funcall good "1 ")))))
+
+;; n zero bytes.
+(def zeros ((n i64)) -> str (if (fx<= n 0) "" (cat (bytes-byte 0) (zeros (fx- n 1)))))
+
+;; A 168-byte file with the magic number of PE32+ and an 8 MiB stack where an image has them, but with these signatures.
+(def hollow ((mz str) (sig str)) -> str (cat mz (zeros 58) (bytes-u32 64) sig (zeros 20) (bytes-u32 523) (zeros 68) (bytes-u64 8388608)))
+
+;; True when files with little more than magic numbers are refused, both as an object and as an image.
+(def headers-control () -> bool
+  (let ((object (cat (bytes-u32 34404) (zeros 17))) (refused (lambda ((x str)) -> bool (and (not (equal (image-problem x nil) "")) (not (equal (image-problem x t) ""))))))
+    (and (fx= (len object) 21) (not (equal (object-problem object "main") "")) (not (equal (object-problem (cat (bytes-u32 99940) (zeros 80)) "main") ""))
+         (fx= (len (hollow "MZ" (zeros 4))) 168) (funcall refused (hollow (zeros 2) (zeros 4))) (funcall refused (hollow "MZ" (zeros 4)))
+         (funcall refused (hollow "MZ" (cat "PE" (zeros 2)))) (funcall refused object))))
+
+;; Two little-endian bytes.
+(def u16 ((x i64)) -> str (sub (bytes-u32 x) 0 2))
+
+;; A 126-byte object with one section of 16 bytes of code, a relocation and the symbols main and x. The arguments are the offsets
+;; of the code and of the relocation, which are 60 and 76, then the number of its symbol, which is 0 or 1, and the numbers of the
+;; sections of main and x, which are 1.
+(def tiny-object ((code i64) (reloc i64) (sym i64) (main i64) (other i64)) -> str
+  (let ((symbol (lambda ((name str) (section i64)) -> str
+          (cat name (zeros (fx- 12 (len name))) (u16 section) (u16 32) (bytes-byte 2) (bytes-byte 0)))))
+    (cat (u16 34404) (u16 1) (zeros 4) (bytes-u32 86) (bytes-u32 2) (zeros 4)
+         ".text" (zeros 11) (bytes-u32 16) (bytes-u32 code) (bytes-u32 reloc) (zeros 4) (u16 1) (zeros 2) (bytes-u32 1610612768)
+         (zeros 16) (bytes-u32 4) (bytes-u32 sym) (u16 4)
+         (funcall symbol "main" main) (funcall symbol "x" other) (bytes-u32 4))))
+
+;; x with the bytes y at offset i.
+(def patched ((x str) (i i64) (y str)) -> str (cat (sub x 0 i) y (sub x (fx+ i (len y)) (len x))))
+
+;; The address of each name in a table of strings at address p.
+(def name-table ((names (list str)) (p i64)) -> str
+  (if (null names) "" (cat (bytes-u32 p) (name-table (cdr names) (fx+ p (fx+ 1 (len (car names))))))))
+
+;; Names with a zero byte after each.
+(def name-bytes ((names (list str))) -> str (if (null names) "" (cat (car names) (zeros 1) (name-bytes (cdr names)))))
+
+;; n copies of the word x.
+(def words ((n i64) (x i64)) -> str (if (fx<= n 0) "" (cat (bytes-u32 x) (words (fx- n 1) x))))
+
+;; Numbers from i below n as 16-bit words.
+(def ordinals ((i i64) (n i64)) -> str (if (fx>= i n) "" (cat (u16 i) (ordinals (fx+ i 1) n))))
+
+;; A library with all exports. Its one section is executable and has 4096 bytes at address 4096, of which the first 1024 are in
+;; the file: 16 bytes of code, then the export tables. The arguments are the size of the image, which is 8192, and the addresses
+;; of the entry point and of all exported functions.
+(def tiny-library ((size i64) (entry i64) (function i64)) -> str
+  (let* ((names (export-names)) (n (length names)) (strings (name-bytes names)) (used (fx+ 56 (fx+ (fx* n 10) (len strings)))))
+    (cat "MZ" (zeros 58) (bytes-u32 64) "PE" (zeros 2) (u16 34404) (u16 1) (zeros 12) (u16 240) (u16 8226)
+         (u16 523) (zeros 14) (bytes-u32 entry) (zeros 36) (bytes-u32 size) (zeros 12) (bytes-u64 8388608) (zeros 28) (bytes-u32 16)
+         (bytes-u32 4112) (bytes-u32 (fx- used 16)) (zeros 120)
+         ".text" (zeros 3) (bytes-u32 4096) (bytes-u32 4096) (bytes-u32 1024) (bytes-u32 512) (zeros 12) (bytes-u32 1610612768) (zeros 144)
+         (zeros 32) (bytes-u32 1) (bytes-u32 n) (bytes-u32 n) (bytes-u32 4152) (bytes-u32 (fx+ 4152 (fx* n 4))) (bytes-u32 (fx+ 4152 (fx* n 8)))
+         (words n function) (name-table names (fx+ 4152 (fx* n 10))) (ordinals 0 n) strings (zeros (fx- 1024 used)))))
+
+;; True when a sound object and a sound library are taken, and each is refused with one wrong field: no place for the code or one
+;; behind the file, code without initial data (0x80), relocations in the headers, behind the file, across the end of the code
+;; (which depends on their type) or for a symbol that does not exist, another symbol or main in section 999, main in no section, an image of size 0 or too small,
+;; and an entry point or exports behind the code in the file or outside the image.
+(def layout-control () -> bool
+  (let ((good (tiny-object 60 76 1 1 1))
+        (object (lambda ((code i64) (reloc i64) (sym i64) (main i64) (other i64)) -> bool
+          (equal (object-problem (tiny-object code reloc sym main other) "main") "")))
+        (library (lambda ((size i64) (entry i64) (function i64)) -> bool (equal (image-problem (tiny-library size entry function) t) ""))))
+    (and (equal (object-problem (patched good 76 (bytes-u32 12)) "main") "") (not (equal (object-problem (patched good 76 (bytes-u32 13)) "main") ""))
+         (equal (object-problem (patched good 76 (cat (bytes-u32 14) (bytes-u32 1) (u16 10))) "main") "")
+         (not (equal (object-problem (patched good 76 (cat (bytes-u32 15) (bytes-u32 1) (u16 10))) "main") ""))
+         (equal (object-problem (patched good 76 (cat (bytes-u32 8) (bytes-u32 1) (u16 1))) "main") "")
+         (not (equal (object-problem (patched good 76 (cat (bytes-u32 9) (bytes-u32 1) (u16 1))) "main") ""))
+         (equal (object-problem (patched good 76 (cat (bytes-u32 15) (bytes-u32 1) (u16 12))) "main") "")
+         (not (equal (object-problem (patched good 76 (cat (bytes-u32 16) (bytes-u32 1) (u16 12))) "main") ""))
+         (not (equal (object-problem (patched good 76 (cat (bytes-u32 13) (bytes-u32 1) (u16 13))) "main") ""))
+         (not (equal (object-problem (patched (tiny-object 0 76 1 1 1) 56 (bytes-u32 1610612896)) "main") ""))
+         (funcall object 60 76 1 1 1) (not (funcall object 0 76 1 1 1)) (not (funcall object 120 76 1 1 1)) (not (funcall object 60 26 1 1 1))
+         (not (funcall object 60 1000 1 1 1)) (not (funcall object 60 76 2 1 1)) (not (funcall object 60 76 1 1 999))
+         (not (funcall object 60 76 1 999 1)) (not (funcall object 60 76 1 0 1))
+         (funcall library 8192 4096 4096) (not (funcall library 0 4096 4096)) (not (funcall library 8191 4096 4096)) (not (funcall library 8192 5120 4096))
+         (not (funcall library 8192 12288 4096)) (not (funcall library 8192 4096 5120)) (not (funcall library 8192 4096 12288)))))
+
+;; True when only a refused NOFOLLOW counts as the gap of the mobile packer, not another reason for the same message.
+(def gaps-control () -> bool
+  (let ((known (lambda ((tail str)) -> bool (not (null (known-gap (gaps) "mobile package ok" (cat "mobile package FAILS: failed to open input GGUF: mobile.gguf" tail)))))))
+    (and (funcall known " (open 0, NOFOLLOW -38)") (not (funcall known "")) (not (funcall known " (open -24, NOFOLLOW -24)"))
+         (not (funcall known " (open -24, NOFOLLOW -38)")) (not (funcall known " (open 0, NOFOLLOW -38) ")))))
+
+;; True when a package file, or a link without a target, next to a refusal of the packer is noticed.
+(def package-control ((w Tools)) -> bool (!fs !fs-ro !exec)
+  (let* ((dir (cat (tools-top w) "/package")) (b (make-built dir "" "" dir dir)))
+    (and (sys-mkdir dir) (package-p b nil) (fx= (at (sh/exec-cmd (list "ln" "-s" "missing" (cat dir "/mobile.ampk")) "") 0) 0) (not (package-p b nil))
+         (sys-unlink (cat dir "/mobile.ampk")) (package-p b nil) (progn (write-file (cat dir "/mobile.ampk") "") (not (package-p b nil))))))
+
+;; True when `..` behind a link leads to the parent of the link's target, and a runner without a server for its private prefix
+;; is noticed whatever its name is.
+(def settings-control ((w Tools)) -> bool (!fs !fs-ro !exec)
+  (let* ((dir (cat (tools-top w) "/links")) (made (sh/exec-cmd (list "/bin/sh" "-c" "mkdir -p \"$1/a/b\" && ln -s a/b \"$1/link\"" "sh" dir) "")))
+    (and (fx= (at made 0) 0) (equal (absolute (cat dir "/link/../prefix")) (cat (absolute dir) "/a/prefix"))
+         (unstoppable-p "/opt/run-it" "" "") (unstoppable-p "/opt/wine" "" "") (not (unstoppable-p "/opt/run-it" "/prefix" ""))
+         (not (unstoppable-p "/opt/run-it" "" "/opt/wineserver")) (not (unstoppable-p "" "" "")))))
+
+;; Exit with 0 as soon as the process in file $1 has ended. A zombie counts as ended.
+(def ended-script () -> str
+  "for i in 1 2 3 4 5; do case $(ps -o stat= -p \"$(cat \"$1\")\") in ''|Z*) exit 0;; esac; sleep 1; done; exit 1")
+
+;; True when the process in a file has ended.
+(def ended-p ((path str)) -> bool !exec (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" (ended-script) "sh" path) "") 0) 0))
+
+;; True when a child that ignores SIGTERM ends with its command, both when that runs too long and when it exits with 0.
+(def children-control ((w Tools) (last str) (status i64)) -> bool (!fs !fs-ro !exec)
+  (let* ((pid (cat (tools-top w) "/child" (str status)))
+         (r (run-for w 1 "/" nil (list "/bin/sh" "-c" (cat "(trap '' TERM; while :; do sleep 1; done) & echo $! >\"$1\"; " last) "sh" pid))))
+    (and (fx= (at r 0) status) (not (equal (contents pid) "")) (ended-p pid))))
+
+;; A stand-in for the suite, called as --in DIR LOG RUN-SCRIPT HOW. It starts a command and then ends the run in some way: a
+;; signal to the supervisor, also when it cannot write DIR/stop, SIGINT to this process alone, or SIGKILL to the process that
+;; started the launcher or to its whole group.
+(def fake-suite () -> str
+  (cat "#!/bin/sh\nup() { ps -o ppid= -p \"$1\" | tr -d ' '; }\n"
+       "mkdir \"$2/wine\"; printf %s \"$2\" >\"$3.top\"; echo $$ >\"$3.suite\"; main=$(up \"$(up $PPID)\"); echo \"$main\" >\"$3.main\"\n"
+       "/bin/sh -c \"$4\" sh \"$2\" \"$2/out\" \"$2/err\" 30 sleep 30 &\n"
+       "while [ ! -s \"$2/pid\" ]; do sleep 1; done; cp \"$2/pid\" \"$3.pid\"\n"
+       "case $5 in\n"
+       "  term|monitor) kill -TERM $PPID;;\n"
+       "  blocked) mkdir \"$2/stop\"; kill -TERM $PPID;;\n"
+       "  alone) kill -INT $$;;\n"
+       "  zombie) kill -KILL \"$main\";;\n"
+       "  group) kill -s KILL -- \"-$main\";;\n"
+       "esac; wait\n"))
+
+;; Wait at most 10 s until path $1 is gone.
+(def gone-script () -> str "for i in 1 2 3 4 5 6 7 8 9 10; do [ -e \"$1\" ] || exit 0; sleep 1; done; exit 1")
+
+;; True when the supervisor stops its suite, the command of the suite and the server, and removes the directory, after the run
+;; ended in the way how. prefix goes in front of the launcher, status is what the command returns, and state the state of the
+;; launcher's parent during the cleanup, or "" for any.
+(def cleanup-control ((w Tools) (how str) (prefix (list str)) (status i64) (state str)) -> bool (!fs !fs-ro !exec)
+  (let* ((log (cat (tools-top w) "/" how)) (suite (cat log ".sh")) (server (cat log "-server.sh")))
+    (progn
+      (write-file suite (fake-suite))
+      (write-file server (cat "#!/bin/sh\necho \"$1 $WINEPREFIX\" >>'" log ".wine'\nps -o stat= -p \"$(cat '" log ".main')\" >'" log ".state'\n"))
+      (sh/chmod "755" suite) (sh/chmod "755" server)
+      (let* ((r (run-for w 40 "/" nil (append prefix (list "/bin/sh" "-c" (launcher) "sh" (supervisor) (tools-top w) server suite log (run-script) how))))
+             (top (contents (cat log ".top"))) (gone (sh/exec-cmd (list "/bin/sh" "-c" (gone-script) "sh" top) "")))
+        (and (fx= (at r 0) status) (not (equal top "")) (fx= (at gone 0) 0) (ended-p (cat log ".suite")) (ended-p (cat log ".pid"))
+             (equal (contents (cat log ".wine")) (cat "-k " top "/wine\n-w " top "/wine\n")) (s/starts-with (contents (cat log ".state")) state))))))
+
+;; Command prefix whose process never collects its child, the parent of the launcher, which so stays a zombie after its death.
+(def careless () -> (list str)
+  (list "/bin/sh" "-c" "\"$@\" & exec sleep 8" "sh" "/bin/sh" "-c" "\"$@\"; exit $?" "sh"))
+
+;; Show that the checks and the cleanup of this suite notice what they are for.
+(def controls ((w Tools) (st Tally)) -> Tally (!io !fs !fs-ro !exec)
+  (->> (check st "a cut, longer, wrong, missing, renamed or moved frame is refused" (frames-control))
+    (check-that "only a canonical unsigned 64-bit scalar is taken" (scalar-control))
+    (check-that "an object or image with only magic numbers is refused" (headers-control))
+    (check-that "an object or library with one wrong field is refused" (layout-control))
+    (check-that "another open error is not taken for the NOFOLLOW gap" (gaps-control))
+    (check-that "a package file next to the NOFOLLOW gap is refused" (package-control w))
+    (check-that "links in paths and a runner without a server are noticed" (settings-control w))
+    (check-that "a time limit ends all processes of a command" (children-control w "wait" 124))
+    (check-that "a command that exits with 0 leaves no process" (children-control w "exit 0" 0))
+    (check-that "SIGTERM stops the suite, its command and its Wine server" (cleanup-control w "term" nil 143 ""))
+    (check-that "SIGTERM does so when SHELLOPTS turns job control on" (cleanup-control w "monitor" (list "env" "SHELLOPTS=monitor") 143 ""))
+    (check-that "SIGTERM does so when the scratch directory refuses the stop file" (cleanup-control w "blocked" nil 143 ""))
+    (check-that "SIGINT to the suite alone does so" (cleanup-control w "alone" nil 130 ""))
+    (check-that "SIGKILL to the process group of the caller does so" (cleanup-control w "group" nil 137 ""))
+    (check-that "SIGKILL to a parent that stays a zombie does so" (cleanup-control w "zombie" (careless) 0 "Z"))))
+
+;; Count one check at the end of a chain.
+(def check-that ((name str) (ok bool) (st Tally)) -> Tally !io (check st name ok))
+
+;; Run the controls and both levels.
+(def suite ((w Tools)) -> Tally (!io !fs !fs-ro !exec)
+  (let* ((s0 (controls w (make-tally 0 0 0 0))) (st (if (fx> (tally-fail s0) 0) s0 (boot w s0))))
+    (if (fx> (tally-fail st) 0) st
+      (let ((a (check-level w (tools-top w) "-O1" (map) st))) (car (check-level w (tools-top w) "-O2" (cdr a) (car a)))))))
+
+;; ---- Setup ----
+
+;; Absolute form of a path, which is relative to the directory that the suite starts in. Links are resolved first, as the system
+;; does it, so `..` behind a link is the parent of its target.
+(def absolute ((path str)) -> str (!fs-ro !exec) (or (sh/realpath path) (sh/abs-path path) path))
+
+;; Absolute path of an executable given by name or path, or "". Its own name stays even if it is a link, because a tool can
+;; depend on the name it is called by.
+(def executable ((name str)) -> str (!fs-ro !exec)
+  (cond ((equal name "") "")
+        ((s/contains name "/") (if (and (sh/file-p name) (sh/exec-p name)) (sh/path-join (absolute (sh/dirname name)) (sh/basename name)) ""))
+        (t (which-or-empty name))))
+
+;; First of these variables that is set to something that is not an executable, or "".
+(def bad-tool ((keys (list str))) -> str (!fs-ro !exec)
+  (cond ((null keys) "")
+        ((and (not (equal (env-or (car keys) "") "")) (equal (executable (env-or (car keys) "")) "")) (car keys))
+        (t (bad-tool (cdr keys)))))
+
+;; MinGW import libraries of these names, or nil when one is missing. The compiler driver runs under the time limits too.
+(def import-libs ((w Tools) (gcc str) (names (list str)) (acc (list str))) -> (list str) (!io !fs !fs-ro !exec)
+  (if (or (equal gcc "") (null names)) (reverse acc)
+    (let* ((r (run w 20 "/" (tool-env w) (list gcc (cat "-print-file-name=lib" (car names) ".a")))) (p (s/trim (at r 1))))
+      (if (and (fx= (at r 0) 0) (s/starts-with p "/") (sh/file-p p)) (import-libs w gcc (cdr names) (cons p acc)) nil))))
+
+;; lld-link with its import libraries, or nil when there are none.
+(def direct-linker ((w Tools) (tool str)) -> (? Linker) (!io !fs !fs-ro !exec)
+  (let ((libs (if (equal tool "") nil (import-libs w (which-or-empty "x86_64-w64-mingw32-gcc") (list "kernel32" "ws2_32" "bcrypt") nil))))
+    (cond ((equal tool "") nil)
+          ((pairp libs) (make-linker tool t libs))
+          ((equal (env-or "LIB" "") "") nil)
+          (t (make-linker tool t (list "kernel32.lib" "ws2_32.lib" "bcrypt.lib"))))))
+
+;; The linker that WIN64_LINK names, or the first one on PATH.
+(def find-linker ((w Tools)) -> (? Linker) (!io !fs !fs-ro !exec)
+  (let* ((set (executable (env-or "WIN64_LINK" ""))) (name (sh/basename set)) (adapter (executable "win64-link")))
+    (cond ((or (equal name "lld") (s/starts-with name "lld-link")) (direct-linker w set))
+          ((not (equal set "")) (make-linker set nil nil))
+          ((not (equal adapter "")) (make-linker adapter nil nil))
+          (t (direct-linker w (executable "lld-link"))))))
+
+;; The server of a runner: WINESERVER, or wineserver beside the runner, beside the file it links to, or on PATH. "" for none.
+(def find-server ((run str)) -> str (!fs-ro !exec)
+  (let ((near (cat (sh/dirname run) "/wineserver")) (real (cat (sh/dirname (or (sh/realpath run) run)) "/wineserver")))
+    (cond ((not (equal (env-or "WINESERVER" "") "")) (executable (env-or "WINESERVER" "")))
+          ((equal run "") "")
+          ((sh/exec-p near) near)
+          ((sh/exec-p real) real)
+          (t (executable "wineserver")))))
+
+;; True when a runner would use a private prefix, because WINEPREFIX is not set, and there is no server to stop.
+(def unstoppable-p ((run str) (set str) (server str)) -> bool (and (not (equal run "")) (equal set "") (equal server "")))
+
+;; What is wrong with the settings, or "". Everything that the caller asks for must be usable.
+(def bad-setting ((repo str) (link (? Linker))) -> str (!fs-ro !exec)
+  (let* ((key (bad-tool (list "WIN64_LINK" "WIN64_RUN" "WINESERVER"))) (run (executable (env-or "WIN64_RUN" ""))) (set (env-or "WINEPREFIX" "")))
+    (cond
+      ((not (sh/exec-p (cat repo "/build/alien"))) (cat "no build/alien in " repo " (set ALIEN_REPO)"))
+      ((not (equal key "")) (cat key " is not an executable: " (env-or key "")))
+      ((and (not (equal (env-or "WIN64_LINK" "") "")) (null link)) "WIN64_LINK is lld-link, but neither MinGW nor LIB gives its import libraries")
+      ((and (not (equal set "")) (null (sh/realpath set))) (cat "WINEPREFIX is not in an existing directory: " set))
+      ((unstoppable-p run set (find-server run)) "WIN64_RUN has no wineserver to stop its private prefix (set WINESERVER or WINEPREFIX)")
+      (t ""))))
+
+;; True when a skip fails the run. Hosted Linux CI sets CI=true and ALIEN_NO_SKIP but has no Wine.
+(def strict-p () -> bool (!io !exec)
+  (let ((no-skip (env-or "ALIEN_NO_SKIP" "0")) (ci (env-or "CI" "")))
+    (or (not (null (member "--no-skip" (sys-argv)))) (equal ci "1") (and (not (equal no-skip "0")) (not (equal ci "true"))))))
+
+;; Tools without the linker. All paths are absolute, because every command runs in another directory.
+(def find-tools ((top str)) -> Tools (!io !fs-ro !exec)
+  (let* ((end (fx+ (sys-time-ns) (fx* (work-seconds) 1000000000))) (repo (absolute (env-or "ALIEN_REPO" ".")))
+         (set (env-or "WINEPREFIX" "")) (private (equal set "")) (found (executable (env-or "WIN64_RUN" "wine")))
+         (server (if private (find-server found) (executable (env-or "WINESERVER" ""))))
+         ;; Wine on PATH without a server cannot be stopped, so it counts as missing.
+         (run (if (unstoppable-p found set server) "" found)))
+    (make-tools (cat repo "/build/alien") repo nil run server (if private (cat top "/wine") (absolute set)) private top end)))
+
+;; Tools with the linker.
+(def with-linker ((w Tools) (k (? Linker))) -> Tools
+  (make-tools (tools-alien w) (tools-repo w) k (tools-run w) (tools-server w) (tools-prefix w) (tools-private w) (tools-top w) (tools-end w)))
+
+;; Run the suite in directory top, which the supervisor made and will remove, and return the exit status.
+(def run-suite ((top str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((_ (list (sys-mkdir (cat top "/logs")) (sys-mkdir (cat top "/tmp")))) (w (find-tools top)) (k (find-linker w)) (problem (bad-setting (tools-repo w) k)))
+    (if (not (equal problem "")) (progn (print (cat "[FAIL] " problem)) 1)
+      (let* ((_ (print "=== Windows x64 CPU machine learning parity ===")) (st (suite (with-linker w k))) (strict (strict-p))
+             (bad (or (fx> (tally-fail st) 0) (and strict (fx> (tally-skip st) 0)))))
+        (print (cat "=== SUMMARY: PASS=" (str (tally-pass st)) " FAIL=" (str (tally-fail st)) " SKIP=" (str (tally-skip st)) " GAP=" (str (tally-gap st))
+                    " " (cond (bad "FAILED") ((fx> (tally-skip st) 0) "PASSED-WITH-SKIPS") (t "PASSED")) " ==="))
+        (if (and strict (fx> (tally-skip st) 0)) (print "[FAIL] skips are not allowed here") nil)
+        (if bad 1 0)))))
+
+;; Run this program again below the supervisor and pass on its output and exit status.
+(def supervise ((args (list str))) -> i64 (!io !fs-ro !exec)
+  (let ((tmp (absolute (env-or "TMPDIR" "/tmp"))) (self (or (sys-readlink "/proc/self/exe") (car (sys-argv))))
+        (server (if (equal (env-or "WINEPREFIX" "") "") (find-server (executable (env-or "WIN64_RUN" "wine"))) "")))
+    (if (not (sh/dir-p tmp)) (progn (print (cat "[FAIL] TMPDIR is not a directory: " tmp)) 1)
+      (let ((r (sh/exec-cmd (append (list "/bin/sh" "-c" (launcher) "sh" (supervisor) tmp server self) args) "")))
+        (progn (write-stdout (at r 1)) (if (equal (at r 2) "") nil (print-err (at r 2))) (at r 0))))))
+
+;; Entry point: exit 0 when nothing failed, 1 for a failure and 2 for wrong usage. The supervisor adds `--in DIR`.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let ((args (cdr (sys-argv))))
+    (cond ((and (pairp args) (equal (car args) "--in") (pairp (cdr args))) (run-suite (car (cdr args))))
+          ((or (null args) (equal args (list "--no-skip"))) (supervise args))
+          (t (progn (print-err "usage: win64_ml_cpu_parity_test.aln [--no-skip]") 2)))))

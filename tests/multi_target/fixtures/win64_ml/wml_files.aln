@@ -1,0 +1,217 @@
+;;; Model files of the Windows ML parity fixtures. `write-files` creates them in the working directory with the same
+;;; bytes on every target; `read-files` frames what it finds there, whichever target wrote it.
+
+(module wml_files
+  (import sh :as sh)
+  (import str :as s)
+  (import result :as res)
+  (import bpe :as b)
+  (import ml.tensor :as ten)
+  (import ml.ops :as ops)
+  (import ml.optim :as opt)
+  (import ml.ckpt :as ckpt)
+  (import ml.data :as data)
+  (import ml.safetensors :as st)
+  (import ml.gguf :as gg)
+  (import ml.llama3_tokenizer :as l3)
+  (import ml_mobile.safetensors_stream :as sts)
+  (import ml_mobile.gguf_stream :as gs)
+  (import ml_mobile.gguf_pack_io :as pio)
+  (import ml_mobile.packer_plan :as pp)
+  (import ml_mobile.ref_numerics :as rn)
+  (import wml_frame :as d)
+  (import wml_kernels :as k)
+  (import wml_text :as tx)
+  (import wml_train :as tr)
+  (export write-files read-files path-rows pack-row)
+
+  ;; Unwrap an (ok . value) result or stop with its message.
+  (def- ok ((r (pair sym any))) -> any (if (eq (car r) 'ok) (cdr r) (error (str (cdr r)))))
+
+  ;; Unwrap a (true . value) result of the mobile packers.
+  (def- done ((r (pair bool any))) -> any (if (car r) (cdr r) (error (str (cdr r)))))
+
+  ;; The letter e with an acute accent in UTF-8.
+  (def- e-acute () -> str (tx/chars (list 195 169)))
+
+  ;; Tensors of every stored dtype, under names with a slash, a backslash and non-ASCII letters.
+  (def- tensors () -> (map str ten/Tensor)
+    (let ((x (d/f32t (list 3 5) 101 2.0)))
+      (map "layers/0/w" (ops/ml-eval-pure x) "f64" (d/f64t (list 4) 102 1.0) "a\\b" (ops/ml-eval-pure (ops/t-cast x 'f16))
+           (cat "poids_" (e-acute)) (ops/ml-eval-pure (ops/t-cast x 'bf16)) "i32" (ten/tensor-from-i32-list (list 3) (list -1 0 2147483647))
+           "i64" (ten/tensor-from-i64-list (list 2) (list -5 1099511627776)) "mask" (ten/tensor-from-bool-list (list 3) (list t nil t))
+           "scalar" (ten/tensor-scalar-f32 0.5) "empty" (ten/tensor-from-f32-list (list 0 4) nil))))
+
+  ;; One entry of each block type for the server GGUF writer, as (name type dims bytes).
+  (def- gguf-entries () -> (list (list any))
+    (let ((f (k/f32-bytes (d/gen 256 103 1.0))))
+      (list (list "token_embd.weight" 8 (list 64 4) (sts/q8-0-quantize f 64 4)) (list "blk.0.w" 0 (list 64 4) f)
+            (list "half" 1 (list 256) (done (sts/f32-bytes-to-f16 f))) (list "q4" 2 (list 32 2) (sub f 0 36)))))
+
+  ;; Metadata with integers, floats and text that must survive as binary.
+  (def- gguf-kvs () -> (list any)
+    (list (cons "general.architecture" "llama") (cons "general.name" (cat "line one\r\nline two " (e-acute))) (cons "llama.block_count" 1)
+          (cons "llama.rope.freq_base" 500000.0) (cons "big" 1099511627776)))
+
+  ;; Integer metadata entry of the mobile GGUF writer.
+  (def- kv-int ((key str) (v i64)) -> gs/GgufKv (gs/make-ggufkv key 4 0 v t "" 0 nil nil))
+
+  ;; Text metadata entry.
+  (def- kv-str ((key str) (v str)) -> gs/GgufKv (gs/make-ggufkv key 8 0 0 nil v 0 nil nil))
+
+  ;; Float metadata entry.
+  (def- kv-f32 ((key str) (v f64)) -> gs/GgufKv (gs/make-ggufkv key 6 0 0 nil "" (rn/f32-bits (rn/r32 v)) nil nil))
+
+  ;; The byte alphabet in GPT-2 spelling, one merge and two control tokens.
+  (def- vocab ((i i64) (acc (list str))) -> (list str)
+    (if (fx< i 0) acc (vocab (fx- i 1) (cons (pp/gpt2-byte-to-utf8 i) acc))))
+
+  ;; Token types: 1 for ordinary tokens, 3 for control tokens.
+  (def- types ((n i64) (acc (list i64))) -> (list i64) (if (fx<= n 0) acc (types (fx- n 1) (cons 1 acc))))
+
+  ;; Metadata of a one-layer Llama that the mobile packer accepts.
+  (def- mobile-kvs () -> (list gs/GgufKv)
+    (list (kv-str "general.architecture" "llama") (kv-str "tokenizer.ggml.pre" "llama-bpe") (kv-int "llama.block_count" 1)
+          (kv-int "llama.embedding_length" 64) (kv-int "llama.feed_forward_length" 64) (kv-int "llama.attention.head_count" 2)
+          (kv-int "llama.attention.head_count_kv" 1) (kv-int "llama.context_length" 128) (kv-int "llama.attention.key_length" 32)
+          (kv-f32 "llama.attention.layer_norm_rms_epsilon" 1.0e-5) (kv-f32 "llama.rope.freq_base" 500000.0)
+          (kv-str "tokenizer.ggml.model" "gpt2")
+          (gs/make-ggufkv "tokenizer.ggml.tokens" 9 8 259 t "" 0 (vocab 255 (list "hi" "<|begin_of_text|>" "<|eot_id|>")) nil)
+          (gs/make-ggufkv "tokenizer.ggml.token_type" 9 5 259 t "" 0 nil (types 257 (list 3 3)))
+          (gs/make-ggufkv "tokenizer.ggml.merges" 9 8 1 t "" 0 (list "h i") nil)
+          (kv-int "tokenizer.ggml.bos_token_id" 257) (kv-int "tokenizer.ggml.eos_token_id" 258)))
+
+  ;; Seeded matrix in q8_0 blocks, or a vector in f32.
+  (def- weight ((name str) (cols i64) (rows i64) (seed i64)) -> gs/GgufWriteTensor
+    (let ((f (k/f32-bytes (d/gen (fx* cols rows) seed 1.0))))
+      (if (fx= rows 1) (gs/make-ggufwritetensor name (list cols) 0 f)
+        (gs/make-ggufwritetensor name (list cols rows) 8 (sts/q8-0-quantize f cols rows)))))
+
+  ;; Weights of that one-layer Llama.
+  (def- mobile-weights () -> (list gs/GgufWriteTensor)
+    (list (weight "token_embd.weight" 64 259 1) (weight "output_norm.weight" 64 1 2) (weight "blk.0.attn_norm.weight" 64 1 3)
+          (weight "blk.0.attn_q.weight" 64 64 4) (weight "blk.0.attn_k.weight" 64 32 5) (weight "blk.0.attn_v.weight" 64 32 6)
+          (weight "blk.0.attn_output.weight" 64 64 7) (weight "blk.0.ffn_norm.weight" 64 1 8) (weight "blk.0.ffn_gate.weight" 64 64 9)
+          (weight "blk.0.ffn_up.weight" 64 64 10) (weight "blk.0.ffn_down.weight" 64 64 11)))
+
+  ;; Model image of the trained tokenizer.
+  (def- tokenizer-image () -> str
+    (match (b/bpe-encode-binary (tx/byte-model)) ((res/Ok x) x) ((res/Err e) (error e))))
+
+  ;; Create every file. The checkpoint holds a trained transformer and its AdamW state.
+  (def write-files () -> i64 (!fs !fs-ro !exec !try)
+    (let* ((p (tr/gpt-state 1)) (f (k/f32-bytes (d/gen 12 104 1.0))))
+      (progn
+        (ok (ckpt/safetensors-save "model.safetensors" (tensors) (map "note" (cat "a\r\nb " (e-acute)) "path" "C:\\models\\x")))
+        (ok (st/st-write-raw! "raw.safetensors" (list (list "w" "F32" (list 3 4) f) (list "u8" "U8" (list 5) (tx/chars (list 13 10 0 26 255))))))
+        (write-file "stream.safetensors" (sts/st-write (list (sts/make-stwritetensor "w" "F32" (list 12) f)) (list (cons "k" "v"))))
+        (write-file "model.gguf" (gg/gguf-encode (gguf-kvs) (gguf-entries)))
+        (write-file "mobile.gguf" (gs/gguf-write-v3 (mobile-kvs) (mobile-weights)))
+        (ok (ckpt/ckpt-save-resumable "ckpt" 1 (car p) (cdr p) (cons 11 22) 333))
+        (ok (data/save-infer-bundle "bundle" "minigpt" 3 (map "layers" 1) (tensors)))
+        (ok (data/alndata-write-shard "rows.alndata" 6 (map "x" (d/f32t (list 6 3) 105 1.0)) (map)))
+        (write-file "tokenizer.bin" (tokenizer-image))
+        (write-file "tokenizer.json" (tx/tokenizer-json "\r\n"))
+        (write-file "corpus.txt" (tx/corpus-text))
+        0)))
+
+  ;; Pack the mobile GGUF file into mobile.ampk through file descriptors, and report success or the refusal. The packer hides
+  ;; why it cannot open its input, so a refusal also says how a plain open and one with NOFOLLOW (64) end: 0 or an error.
+  (def pack-row () -> str (!fs !fs-ro)
+    (let ((r (pio/pack-gguf-file-ex "mobile.gguf" "mobile.ampk" 2 1 8 2 96)))
+      (if (car r) "mobile package ok"
+        (cat "mobile package FAILS: " (cdr r) " (open " (str (try-open "mobile.gguf" 0)) ", NOFOLLOW " (str (try-open "mobile.gguf" 64)) ")"))))
+
+  ;; Open a file and close it again. Returns 0 or the error.
+  (def- try-open ((path str) (flags i64)) -> i64 !fs
+    (let ((fd (fd-open path flags 0))) (if (fx< fd 0) fd (fd-close fd))))
+
+  ;; Frame each tensor of a decoded map in key order.
+  (def- map-rows ((ks (list str)) (m any) (acc (list d/Frame))) -> (list d/Frame)
+    (if (null ks) (reverse acc) (map-rows (cdr ks) m (cons (d/row-t (car ks) (map-get m (car ks))) acc))))
+
+  ;; Frame the directory of a server GGUF file.
+  (def- gguf-rows ((g gg/GgufFile) (names (list str)) (acc (list d/Frame))) -> (list d/Frame)
+    (if (null names)
+      (cons (d/row-bytes "gguf metadata" (str (list (gg/gguf-kv-int g "big" 0) (gg/gguf-kv-f64 g "llama.rope.freq_base" 0.0)))) (reverse acc))
+      (let ((x (map-get (gg/gguffile-tensors g) (car names))))
+        (gguf-rows g (cdr names)
+          (cons (d/row-bytes (cat "gguf " (car names))
+                      (str (list (gg/gguftensor-type x) (gg/gguftensor-dims x) (gg/gguftensor-offset x) (gg/gguftensor-nbytes x)))) acc)))))
+
+  ;; Frame a resumable checkpoint.
+  (def- ckpt-rows ((c any)) -> (list d/Frame)
+    (let ((p (map-get c "params")) (m (map-get c "m")) (v (map-get c "v")))
+      (append (map-rows (map-keys p) p nil)
+        (append (map-rows (map-keys m) m nil)
+          (append (map-rows (map-keys v) v nil)
+            (list (d/row-bytes "checkpoint"
+                    (str (list (map-get c "step") (map-get c "opt_step") (map-get c "rng_key") (map-get c "data_offset"))))))))))
+
+  ;; Read every file and frame its contents.
+  (def read-files () -> (list d/Frame) (!fs-ro !try)
+    (let* ((m (ok (ckpt/safetensors-load "model.safetensors"))) (raw (ok (ckpt/safetensors-load "raw.safetensors")))
+           (sh1 (cdr (done (sts/st-parse-header (read-file "stream.safetensors"))))) (g (ok (gg/gguf-open "model.gguf")))
+           (mh (cdr (done (gs/gguf-parse-header (read-file "mobile.gguf"))))) (bu (ok (data/load-infer-bundle "bundle")))
+           (al (ok (data/alndata-open "rows.alndata")))
+           (tok (match (b/bpe-decode-binary (read-file "tokenizer.bin") (b/bpe-default-limits)) ((res/Ok x) x) ((res/Err e) (error e)))))
+      (append (map-rows (map-keys (car m)) (car m) nil)
+        (append (list (d/row-bytes "metadata note" (map-get (cdr m) "note")) (d/row-bytes "metadata path" (map-get (cdr m) "path")))
+          (append (map-rows (map-keys (car raw)) (car raw) nil)
+            (append (gguf-rows g (gg/gguffile-order g) nil)
+              (append (ckpt-rows (ok (ckpt/ckpt-load-resumable "ckpt")))
+                (append (tx/model-rows "tokenizer.json" (ok (l3/l3tok-load-hf "tokenizer.json")))
+                  (list (d/row-bytes "stream header" (str sh1)) (d/row-bytes "mobile header" (str mh)) (d/row-bytes "bundle" (str bu))
+                        (d/row-ints "shard rows" (list (data/alndatashard-num-rows al)))
+                        (d/row-t "shard batch" (ok (data/alndata-read-dense-batch al "x" 1 5)))
+                        (same "tokenizer image" (read-file "tokenizer.bin") (match (b/bpe-encode-binary tok) ((res/Ok x) x) ((res/Err e) e)))
+                        (same "text file" (read-file "corpus.txt") (tx/corpus-text)))))))))))
+
+  ;; Frame bytes read from a file, which are wrong when they differ from want.
+  (def- same ((name str) (got str) (want str)) -> d/Frame (d/verdict (d/row-bytes name got) (equal got want)))
+
+  ;; "ok", or the error of a failed step with the working directory shortened to <cwd> in either spelling.
+  (def- outcome ((r (pair sym any)) (cwd str)) -> str
+    (if (eq (car r) 'ok) "ok"
+      (cat "FAILS: " (s/replace-all (s/replace-all (str (cdr r)) cwd "<cwd>") (s/replace-all cwd "\\" "/") "<cwd>"))))
+
+  ;; True when the map of loaded tensors m holds "w" with the values of x.
+  (def- kept ((m any) (x ten/Tensor)) -> bool (and (map-has m "w") (equal (ops/tensor-to-list (map-get m "w")) (ops/tensor-to-list x))))
+
+  ;; Report a load: an error, or whether the tensors that `weights` finds in the result have the values of x.
+  (def- loaded ((r (pair sym any)) (weights (fn (any) any)) (x ten/Tensor) (cwd str)) -> str
+    (if (and (eq (car r) 'ok) (not (kept (weights (cdr r)) x))) "FAILS: other values" (outcome r cwd)))
+
+  ;; Save one tensor file through a path, load it back and compare the values.
+  (def- path-row ((cwd str) (name str) (path str)) -> str (!fs !fs-ro !try)
+    (let* ((x (d/f32t (list 2 2) 106 1.0)) (w (ckpt/safetensors-save path (map "w" x) (map)))
+           (r (if (eq (car w) 'ok) (ckpt/safetensors-load path) w)))
+      (cat "path " name " " (loaded r (lambda ((v any)) -> any (car v)) x cwd))))
+
+  ;; Report whether a save into a directory whose parent is new succeeds and loads back with the values of x.
+  (def- nested-row ((cwd str) (name str) (x ten/Tensor) (saved (pair sym any)) (load (fn () (pair sym any) (!fs-ro !try)))
+                    (weights (fn (any) any))) -> str (!fs-ro !try)
+    (cat "nested " name " " (loaded (if (eq (car saved) 'ok) (funcall load) saved) weights x cwd)))
+
+  ;; Use the path spellings of the platform: relative, absolute, with spaces, non-ASCII and, on Windows, backslashes.
+  ;; `sep` is the native separator; `cwd` the working directory.
+  (def- spellings ((cwd str) (sep str)) -> (list str) (!fs !fs-ro !try)
+    (let ((root (s/replace-all cwd "\\" "/")))
+      (list (path-row cwd "relative" "p1.safetensors") (path-row cwd "replaced" "p1.safetensors") (path-row cwd "dot" "./p2.safetensors")
+            (path-row cwd "subdirectory" "bundle/p3.safetensors") (path-row cwd "spaces" "p 4 (1).safetensors")
+            (path-row cwd "non-ascii" (cat "mod" (tx/chars (list 195 168 108 101 95 230 168 161 229 158 139)) ".safetensors"))
+            (path-row cwd "absolute" (cat root "/p5.safetensors"))
+            (path-row cwd "native absolute" (cat (s/replace-all root "/" sep) sep "p6.safetensors"))
+            (path-row cwd "native relative" (cat "bundle" sep "p7.safetensors")))))
+
+  ;; Path spellings, then a checkpoint and a bundle in new nested directories written with the native separator.
+  (def path-rows () -> (list str) (!fs !fs-ro !exec !try)
+    (let* ((c (sh/cwd)) (cwd (if (null c) (error "no working directory") c)) (sep (if (s/contains cwd "\\") "\\" "/"))
+           (x (d/f32t (list 2 2) 106 1.0)) (w (map "w" x)) (params (lambda ((v any)) -> any (map-get v "params"))) (ck (cat cwd sep "new1" sep "ckpt")) (bu (cat cwd sep "new2" sep "bundle")))
+      (append (spellings cwd sep)
+        (list (nested-row cwd "checkpoint, forward slashes" x (ckpt/ckpt-save-resumable "new0/ckpt" 1 w nil (cons 1 2) 3)
+                (lambda () -> (pair sym any) (ckpt/ckpt-load-resumable "new0/ckpt")) params)
+              (nested-row cwd "checkpoint, native separators" x (ckpt/ckpt-save-resumable ck 1 w nil (cons 1 2) 3)
+                (lambda () -> (pair sym any) (ckpt/ckpt-load-resumable ck)) params)
+              (nested-row cwd "bundle, native separators" x (data/save-infer-bundle bu "a" 1 (map) w)
+                (lambda () -> (pair sym any) (data/load-infer-bundle bu)) (lambda ((v any)) -> any (cdr v))))))))

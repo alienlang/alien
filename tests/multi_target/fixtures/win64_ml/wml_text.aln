@@ -1,0 +1,154 @@
+;;; Tokenizer rows of the Windows ML parity fixtures: training, loading, UTF-8 and CRLF text, special tokens.
+
+(module wml_text
+  (import result :as res)
+  (import base64 :as b64)
+  (import bpe :as b)
+  (import bpe_pretok :as pre)
+  (import ml.bpe :as mb)
+  (import ml.llama3_tokenizer :as l3)
+  (import ml_mobile.ref_tok :as rt)
+  (import ml_mobile.tok_unicode :as tu)
+  (import wml_frame :as d)
+  (export chars samples corpus-text tokenizer-json byte-model text-rows model-rows)
+
+  ;; Decode a list of byte values.
+  (def chars ((xs (list i64))) -> str (chars-loop xs (strbuf-new 32)))
+
+  ;; Append each byte.
+  (def- chars-loop ((xs (list i64)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (chars-loop (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+  ;; Texts whose tokens depend on byte-exact input: Windows and Unix line ends, a lone CR, a byte order mark, accents,
+  ;; CJK, Arabic, emoji joined by U+200D, a no-break space, invalid UTF-8, NUL and Ctrl-Z.
+  (def samples () -> (list str)
+    (list "" "hello hello\r\nhello\n\r\n  hi 12345's\r" "\r\n\r\n\t if (x) {\r\n\t\treturn 1;\r\n\t}\r\n"
+          (cat (chars (list 239 187 191)) "caf" (chars (list 195 169)) " na" (chars (list 195 175)) "ve\r\n")
+          (chars (list 228 189 160 229 165 189 239 188 140 228 184 150 231 149 140 13 10))
+          (cat (chars (list 216 167 217 132 216 179 217 132 216 167 217 133)) " 42")
+          (chars (list 240 159 145 169 226 128 141 240 159 146 187 194 160 226 128 168))
+          (cat "a" (chars (list 128 192 175 237 160 128 244 144 128 128 255)) "b")
+          (cat "C:\\models\\new" (chars (list 0 26)) "end") "aaaaaaaaaaaaaaaa abababab"))
+
+  ;; Repeated text gives the trainers clear merge counts, with ties to break.
+  (def corpus-text () -> str
+    (rep 6 (cat "low lower lowest new newer newest\r\n" (chars (list 195 169 116 195 169 32 228 189 160 229 165 189)) "\n12 123\r\n") ""))
+
+  ;; Concatenate n copies.
+  (def- rep ((n i64) (s str) (acc str)) -> str (if (fx<= n 0) acc (rep (fx- n 1) s (cat acc s))))
+
+  ;; Unwrap a Result or stop with its message.
+  (def- (ok a) ((r (res/Result a str))) -> a (match r ((res/Ok x) x) ((res/Err e) (error e))))
+
+  ;; Error text of a Result, or "accepted".
+  (def- (refusal a) ((r (res/Result a str))) -> str (match r ((res/Err e) e) ((res/Ok _) "accepted")))
+
+  ;; Token ids as a list.
+  (def- id-list ((v i32-vec)) -> (list i64) (id-loop v (i32-vec-len v) nil))
+
+  ;; Walk an i32-vec from its end.
+  (def- id-loop ((v i32-vec) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx<= i 0) acc (id-loop v (fx- i 1) (cons (i32-vec-ref v (fx- i 1)) acc))))
+
+  ;; Encode each sample, then check that decoding returns the same bytes.
+  (def- (coded-rows m) ((name str) (m m) (enc (fn (m str) (list i64))) (dec (fn (m (list i64)) str)) (ss (list str)) (acc (list d/Frame)))
+      -> (list d/Frame)
+    (if (null ss) (reverse acc)
+      (let ((xs (enc m (car ss))))
+        (coded-rows name m enc dec (cdr ss)
+          (cons (d/verdict (d/row-ints name xs) (equal (dec m xs) (car ss))) acc)))))
+
+  ;; Encode with the general BPE module.
+  (def- enc-bpe ((m b/BpeModel) (s str)) -> (list i64) (id-list (ok (b/bpe-encode m s))))
+
+  ;; Decode to raw bytes, which also covers the invalid UTF-8 sample.
+  (def- dec-bpe ((m b/BpeModel) (xs (list i64))) -> str (ok (b/bpe-decode-bytes m (i32-vec-from-list xs))))
+
+  ;; A rank file for all bytes plus two merges, with the given line end.
+  (def- rank-file ((i i64) (eol str) (sb !strbuf)) -> str
+    (if (fx= i 256) (strbuf-to-str (strbuf-push-str! sb (cat "aGU= 256" eol "bGw= 257" eol)))
+      (rank-file (fx+ i 1) eol (strbuf-push-str! sb (cat (b64/base64-encode (bytes-byte i)) " " (str i) eol)))))
+
+  ;; Hugging Face tokenizer file with escapes, a special token and the given line end between members.
+  (def tokenizer-json ((eol str)) -> str
+    (cat "{" eol "\"model\":{\"type\":\"BPE\"," eol "\"vocab\":{\"a\":0,\"b\":1,\"c\":2,\"ab\":3,\"bc\":4,\"abc\":5,\"\\u0120\":6,\""
+         (chars (list 196 138)) "\":7,\"" (chars (list 196 141)) "\":8,\"\\u00c3\":9,\"\\u00a9\":10}," eol
+         "\"merges\":[\"b c\",\"a b\"]}," eol "\"added_tokens\":[{\"id\":20,\"content\":\"<|eot_id|>\",\"special\":true}]," eol
+         "\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}" eol))
+
+  ;; Trained byte-level model with two overlapping special tokens.
+  (def byte-model () -> b/BpeModel
+    (ok (b/bpe-with-specials (ok (b/bpe-train (corpus-text) 300 (pre/Cl100k) (b/bpe-default-limits)))
+          (list (cons "<|eot|>" 400) (cons "<|eot|>\r\n" 401)))))
+
+  ;; Encode one string that holds special tokens and line ends.
+  (def- special-row ((m b/BpeModel)) -> d/Frame
+    (d/row-ints "bpe special tokens" (id-list (ok (b/bpe-encode-with-special m "new<|eot|>\r\nlow<|eot|>\n" (b/AllowAll))))))
+
+  ;; General BPE: training, three split patterns, special tokens, and both line ends in the text formats.
+  (def- bpe-rows () -> (list d/Frame)
+    (let* ((l (b/bpe-default-limits)) (m (byte-model))
+           (g (ok (b/bpe-train (corpus-text) 280 (pre/Gpt2) l))) (o (ok (b/bpe-train (corpus-text) 280 (pre/O200k) l)))
+           (hf (ok (b/bpe-load-hf-json (tokenizer-json "\n") l))) (hf2 (ok (b/bpe-load-hf-json (tokenizer-json "\r\n") l)))
+           (tk (ok (b/bpe-load-tiktoken (rank-file 0 "\n" (strbuf-new 4096)) (pre/Cl100k) l))))
+      (append (coded-rows "bpe cl100k" m enc-bpe dec-bpe (samples) nil)
+        (append (coded-rows "bpe gpt2" g enc-bpe dec-bpe (samples) nil)
+          (append (coded-rows "bpe o200k" o enc-bpe dec-bpe (samples) nil)
+            (list (special-row m) (d/row-bytes "bpe model image" (ok (b/bpe-encode-binary m)))
+                  (d/row-ints "bpe hugging face" (enc-bpe hf "abc ab\r\nbc"))
+                  (d/row-ints "bpe hugging face crlf file" (enc-bpe hf2 "abc ab\r\nbc"))
+                  (d/row-ints "bpe rank file" (enc-bpe tk "hello\r\n"))
+                  (d/row-bytes "bpe rank file with crlf"
+                    (refusal (b/bpe-load-tiktoken (rank-file 0 "\r\n" (strbuf-new 4096)) (pre/Cl100k) l)))))))))
+
+  ;; Vocabulary of all bytes followed by merged and special tokens, as (bytes . special).
+  (def- mobile-vocab ((i i64) (acc (list (pair str bool)))) -> (list (pair str bool))
+    (if (fx< i 0) acc (mobile-vocab (fx- i 1) (cons (cons (bytes-byte i) nil) acc))))
+
+  ;; Tokens after the byte alphabet, ids 256 and up.
+  (def- mobile-tail () -> (list (pair str bool))
+    (list (cons "he" nil) (cons "ll" nil) (cons "hell" nil) (cons "hello" nil) (cons "\r\n" nil) (cons "aa" nil) (cons "<|eot|>" t)))
+
+  ;; Merges as (left right result rank).
+  (def- mobile-merges () -> (list (list i64))
+    (list (list 104 101 256 0) (list 108 108 257 1) (list 256 257 258 2) (list 258 111 259 3) (list 13 10 260 4) (list 97 97 261 5)))
+
+  ;; Mobile tokenizer for the families Llama 3, Qwen, SmolLM2 and Whisper (1 to 4), its binary section, and special-token parsing.
+  (def- mobile-rows ((fam i64) (acc (list d/Frame))) -> (list d/Frame)
+    (if (fx> fam 4) (reverse acc)
+      (let* ((v (append (mobile-vocab 255 nil) (mobile-tail)))
+             (r (rt/init-reftok fam v (mobile-merges) (tu/unicode-ranges-vec) (tu/unicode-range-count)))
+             (sec (rt/build-tok-section fam v (mobile-merges) (tu/unicode-ranges-bytes) (tu/unicode-range-count))))
+        (mobile-rows (fx+ fam 1)
+          (cons (d/row-bytes "mobile tokenizer section" (car sec))
+            (cons (d/row-ints "mobile special" (rt/ref-tokenize r "hello<|eot|>\r\nhello" t))
+              (append (mobile-samples r (samples) nil) acc)))))))
+
+  ;; Tokenize every sample.
+  (def- mobile-samples ((r rt/RefTok) (ss (list str)) (acc (list d/Frame))) -> (list d/Frame)
+    (if (null ss) acc (mobile-samples r (cdr ss) (cons (d/row-ints "mobile bpe" (rt/ref-tokenize r (car ss) nil)) acc))))
+
+  ;; Llama 3 rows for any loaded tokenizer.
+  (def model-rows ((name str) (tok any)) -> (list d/Frame)
+    (list (d/row-ints name (l3/l3tok-encode tok "abc ab\r\nbc<|eot_id|>"))
+          (d/row-bytes (cat name " decoded") (l3/l3tok-decode tok (l3/l3tok-encode tok "abc ab\r\nbc")))))
+
+  ;; Synthetic Llama 3 tokenizer: samples, chat template, and a UTF-8 character split across two tokens.
+  (def- llama-rows () -> (list d/Frame)
+    (let* ((tok (l3/l3tok-make-synthetic 400)) (u (l3/l3tok-utf8-push (l3/l3tok-utf8-new) (chars (list 97 228 189)))))
+      (append (coded-rows "llama3" tok (lambda ((k any) (s str)) -> (list i64) (l3/l3tok-encode k s))
+                (lambda ((k any) (xs (list i64))) -> str (l3/l3tok-decode k xs)) (list (corpus-text) (car (cdr (samples)))) nil)
+        (list (d/row-bytes "llama3 repairs invalid UTF-8" (l3/l3tok-decode tok (l3/l3tok-encode tok (chars (list 97 128 192 98)))))
+              (d/row-ints "llama3 chat" (l3/l3tok-encode-chat tok (list (map "role" "user" "content" "hi\r\n"))))
+              (d/row-bytes "llama3 split character" (cat (car u) "|" (car (l3/l3tok-utf8-push (cdr u) (bytes-byte 160)))))))))
+
+  ;; Byte-pair tokenizer of the training stack.
+  (def- small-rows () -> (list d/Frame)
+    (let ((tok (mb/bpe-train (corpus-text) 24)))
+      (cons (d/row-ints "ml.bpe vocabulary" (list (mb/bpe-vocab-size tok)))
+        (coded-rows "ml.bpe" tok (lambda ((k mb/BpeTokenizer) (s str)) -> (list i64) (mb/bpe-encode k s))
+          (lambda ((k mb/BpeTokenizer) (xs (list i64))) -> str (mb/bpe-decode k xs)) (samples) nil))))
+
+  ;; Every row of this module.
+  (def text-rows () -> (list d/Frame)
+    (append (bpe-rows) (append (small-rows) (append (llama-rows) (mobile-rows 1 nil))))))

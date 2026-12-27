@@ -1,0 +1,196 @@
+;;; Windows host that calls the ML library through a machine-code stub and checks everything that the Windows x64
+;;; calling convention makes the callee preserve: rbx, rbp, rdi, rsi, r12..r15, rsp, the full xmm6..xmm15, the control
+;;; bits of MXCSR, the x87 control word and a clear direction flag. Each call has its own thread, which detaches from the
+;;; library before it ends.
+;;; Usage: win64_ml_host.exe -- DLL        call every export in turn
+;;;        win64_ml_host.exe -- DLL hang   call code that never returns; the host must give up with exit status 3
+
+(import wml_abi_rows :as a)
+
+(extern-c c-load "LoadLibraryA" ((name c-str)) -> i64)
+(extern-c c-proc "GetProcAddress" ((lib i64) (name c-str)) -> i64)
+(extern-c c-alloc "VirtualAlloc" ((p i64) (n i64) (kind i32) (prot i32)) -> i64)
+(extern-c c-thread "CreateThread" ((attr i64) (stack i64) (start i64) (arg i64) (flags i32) (id i64)) -> i64)
+(extern-c c-wait "WaitForSingleObject" ((h i64) (ms i32)) -> i32)
+(extern-c c-close "CloseHandle" ((h i64)) -> i32)
+(extern-c c-terminate "TerminateProcess" ((h i64) (code i32)) -> i32)
+
+;; The stub's argument block. Offsets of the callee, its integer and float argument, and both results.
+(def off-fn () -> i64 0)
+(def off-int () -> i64 8)
+(def off-f64 () -> i64 16)
+(def off-rax () -> i64 24)
+(def off-xmm0 () -> i64 32)
+;; Ten 16-byte vector values before and after the call, then eight 8-byte integer values before and after.
+(def off-xmm-in () -> i64 64)
+(def off-xmm-out () -> i64 224)
+(def off-gpr-in () -> i64 384)
+(def off-gpr-out () -> i64 448)
+;; Stack pointer, MXCSR and x87 control word before and after the call, and the flags after it.
+(def off-rsp-in () -> i64 512)
+(def off-rsp-out () -> i64 520)
+(def off-csr-in () -> i64 528)
+(def off-csr-out () -> i64 536)
+(def off-cw-in () -> i64 544)
+(def off-cw-out () -> i64 552)
+(def off-flags () -> i64 560)
+;; Thread detach function of the library, or 0, and its result.
+(def off-detach () -> i64 568)
+(def off-detach-rc () -> i64 576)
+
+;; The block starts this far behind the stub, in the same allocation.
+(def block-gap () -> i64 4096)
+
+;; Little-endian bytes of a 32-bit displacement.
+(def disp ((d i64)) -> (list i64)
+  (list (fxand d 255) (fxand (fxshr d 8) 255) (fxand (fxshr d 16) 255) (fxand (fxshr d 24) 255)))
+
+;; Encode an instruction with a register and a [base+disp32] operand. rex-w is 8 for 64-bit integers.
+(def enc ((prefix (list i64)) (rex-w i64) (op (list i64)) (reg i64) (base i64) (d i64)) -> (list i64)
+  (append prefix
+    (append (list (fxor (fxor 64 rex-w) (fxor (fxshl (fxshr reg 3) 2) (fxshr base 3))))
+      (append op
+        (append (list (fxor 128 (fxor (fxshl (fxand reg 7) 3) (fxand base 7))))
+          (append (if (fx= (fxand base 7) 4) (list 36) nil) (disp d)))))))
+
+;; Registers in the order of the argument block: rbx rbp rdi rsi r12 r13 r14 r15.
+(def gprs () -> (list i64) (list 3 5 7 6 12 13 14 15))
+
+;; Move all listed integer registers from (op 139) or to (op 137) consecutive slots.
+(def move-gprs ((op i64) (rs (list i64)) (base i64) (d i64)) -> (list i64)
+  (if (null rs) nil (append (enc nil 8 (list op) (car rs) base d) (move-gprs op (cdr rs) base (fx+ d 8)))))
+
+;; Move xmm6..xmm15 from (op 16) or to (op 17) consecutive 16-byte slots.
+(def move-xmms ((op i64) (r i64) (base i64) (d i64)) -> (list i64)
+  (if (fx> r 15) nil (append (enc nil 0 (list 15 op) r base d) (move-xmms op (fx+ r 1) base (fx+ d 16)))))
+
+;; Push (80) in order or pop (88) in the given order.
+(def stack-op ((op i64) (rs (list i64))) -> (list i64)
+  (if (null rs) nil (append (list (fxor 64 (fxshr (car rs) 3)) (fx+ op (fxand (car rs) 7))) (stack-op op (cdr rs)))))
+
+;; First half of the thread procedure: keep the thread's own registers, load the test values and call.
+;; Frame: 32 bytes of home space, then xmm6..xmm15 at 48. rax, rcx, rsp and r11 are 0, 1, 4 and 11.
+(def stub-call () -> (list i64)
+  (join
+    (list (stack-op 80 (gprs)) (list 72 129 236) (disp 232) (move-xmms 17 6 4 48) (list 72 137 200)
+          (enc nil 0 (list 15 174) 3 0 (off-csr-in)) (enc nil 0 (list 217) 7 0 (off-cw-in))
+          (move-xmms 16 6 0 (off-xmm-in)) (move-gprs 139 (gprs) 0 (off-gpr-in)) (enc nil 8 (list 137) 4 0 (off-rsp-in))
+          (enc (list 242) 0 (list 15 16) 0 0 (off-f64)) (enc nil 8 (list 139) 1 0 (off-int)) (enc nil 0 (list 255) 2 0 (off-fn))) nil))
+
+;; lea r11,[rip+d] at offset pos of the stub, which finds the block without trusting anything that a callee can damage.
+(def anchor ((pos i64)) -> (list i64) (append (list 76 141 29) (disp (fx- (block-gap) (fx+ pos 7)))))
+
+;; Second half: store what came back. The old stack pointer returns before the first push, and the direction flag is
+;; cleared (252) right after the flags are stored. Then the control words return to the thread's own.
+(def stub-store ((pos i64)) -> (list i64)
+  (join
+    (list (anchor pos) (enc nil 8 (list 137) 0 11 (off-rax))
+          (enc nil 8 (list 137) 4 11 (off-rsp-out)) (enc nil 8 (list 139) 4 11 (off-rsp-in))
+          (list 156 88 252) (enc nil 8 (list 137) 0 11 (off-flags)) (enc (list 242) 0 (list 15 17) 0 11 (off-xmm0))
+          (move-xmms 17 6 11 (off-xmm-out)) (move-gprs 137 (gprs) 11 (off-gpr-out))
+          (enc nil 0 (list 15 174) 3 11 (off-csr-out)) (enc nil 0 (list 217) 7 11 (off-cw-out))
+          (enc nil 0 (list 15 174) 2 11 (off-csr-in)) (enc nil 0 (list 217) 5 11 (off-cw-in))) nil))
+
+;; Call the detach function when there is one, store its 32-bit result, and leave the thread. The jump (116) skips the call.
+(def stub-leave ((pos i64)) -> (list i64)
+  (let* ((load (append (enc nil 8 (list 139) 0 11 (off-detach)) (list 72 133 192)))
+         (call-pos (fx+ pos (fx+ (length load) 2)))
+         (call (append (list 255 208) (append (anchor (fx+ call-pos 2)) (enc nil 0 (list 137) 0 11 (off-detach-rc))))))
+    (join
+      (list load (list 116 (length call)) call
+            (move-xmms 16 6 4 48) (list 72 129 196) (disp 232) (stack-op 88 (reverse (gprs))) (list 49 192 195)) nil)))
+
+;; The thread procedure.
+(def stub () -> (list i64)
+  (let* ((x (stub-call)) (y (stub-store (length x)))) (append x (append y (stub-leave (fx+ (length x) (length y)))))))
+
+;; Concatenate code fragments.
+(def join ((xs (list (list i64))) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (join (cdr xs) (append acc (car xs)))))
+
+;; A callee that breaks every rule: clear xmm9's upper half (movq xmm9,xmm9) and ebx, return with a stack pointer that is 8
+;; too low, round down in MXCSR (16256) and in the x87 control word (3711), and set the direction flag.
+(def bad-callee () -> (list i64)
+  (list 243 69 15 126 201 49 219 88 104 128 63 0 0 15 174 20 36 199 4 36 127 14 0 0 217 44 36 253 255 224))
+
+;; A callee that never returns: a jump to itself.
+(def hung-callee () -> (list i64) (list 235 254))
+
+;; Store bytes at an address.
+(def poke ((p i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) p (progn (ffi-write-u8 p 0 (car xs)) (poke (fx+ p 1) (cdr xs)))))
+
+;; Fill the test values: every byte of the 28 eight-byte words differs from its neighbours.
+(def fill ((b i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) i (progn (ffi-write-u8 b i (fxand (fx+ 17 (fx* i 37)) 255)) (fill b (fx+ i 1) n))))
+
+;; Offsets below n at which two byte ranges differ.
+(def diffs ((p i64) (q i64) (i i64) (n i64) (acc (list i64))) -> (list i64) !ffi
+  (if (fx>= i n) (reverse acc)
+    (diffs p q (fx+ i 1) n (if (fx= (ffi-read-u8 p i) (ffi-read-u8 q i)) acc (cons i acc)))))
+
+;; Damage after a call: changed xmm bytes, changed integer register bytes, then the names of other broken rules.
+(def damage ((b i64)) -> (list any) !ffi
+  (let ((x (diffs (fx+ b (off-xmm-in)) (fx+ b (off-xmm-out)) 0 160 nil))
+        (g (diffs (fx+ b (off-gpr-in)) (fx+ b (off-gpr-out)) 0 64 nil))
+        (s (null (diffs (fx+ b (off-rsp-in)) (fx+ b (off-rsp-out)) 0 8 nil)))
+        (c (fx= (fxand (ffi-read-u32 b (off-csr-in)) 65472) (fxand (ffi-read-u32 b (off-csr-out)) 65472)))
+        (w (fx= (ffi-read-u16 b (off-cw-in)) (ffi-read-u16 b (off-cw-out))))
+        (f (fx= (fxand (ffi-read-u32 b (off-flags)) 1024) 0))
+        (d (fx= (ffi-read-u32 b (off-detach-rc)) 0)))
+    (list x g (if s nil 'rsp) (if c nil 'mxcsr) (if w nil 'x87) (if f nil 'direction) (if d nil 'detach))))
+
+;; Leave at once. The hung thread still uses the block, so nothing here can run on.
+(def give-up ((what str)) -> any (!io !ffi)
+  (progn (print (cat what " never returned")) (c-terminate -1 3)))
+
+;; Call fn on a fresh thread with an 8 MiB stack, wait ms for it and return the damage.
+(def call-checked ((code i64) (b i64) (detach i64) (what str) (ms i64) (fn i64) (n i64) (x f64)) -> any (!io !ffi)
+  (progn
+    (fill (fx+ b (off-xmm-in)) 0 160) (fill (fx+ b (off-gpr-in)) 0 64)
+    (ffi-write-i64 b (off-fn) fn) (ffi-write-i64 b (off-int) n) (ffi-write-f64 b (off-f64) x)
+    (ffi-write-i64 b (off-detach) detach) (ffi-write-i64 b (off-detach-rc) (if (fx= detach 0) 0 1))
+    (let ((h (c-thread 0 8388608 code b 65536 0)))
+      (cond ((fx= h 0) 'no-thread)
+            ((not (fx= (c-wait h ms) 0)) (give-up what))
+            ((fx= (c-close h) 0) 'no-close)
+            (t (damage b))))))
+
+;; Longest wait for one library call. All calls together must end within the 240 s that the test gives this program.
+(def patience () -> i64 60000)
+
+;; Clean result of `damage`.
+(def clean () -> (list any) (list nil nil nil nil nil nil nil))
+
+;; Call every export and print its result, with the damage if there is any. Returns the number of bad calls.
+(def run-all ((lib i64) (detach i64) (code i64) (b i64) (i i64) (bad i64)) -> i64 (!io !ffi)
+  (if (fx>= i (fx+ (a/group-count) (a/scalar-count))) bad
+    (let* ((grp (fx< i (a/group-count))) (name (if grp "ml_group" (cat "ml_scalar" (str (fx- i (a/group-count)))))) (fn (c-proc lib name))
+           (r (if (fx= fn 0) 'no-export (call-checked code b detach name (patience) fn i 0.7))) (ok (equal r (clean))))
+      (progn
+        (print (cat (a/abi-row i (ffi-read-i64 b (off-rax)) (ffi-read-f64 b (off-xmm0))) (if ok "" (cat " registers " (str r)))))
+        (run-all lib detach code b (fx+ i 1) (if ok bad (fx+ bad 1)))))))
+
+;; Load and initialize the library, prove that the stub notices a bad callee, then check every export.
+(def check-library ((path str) (code i64) (b i64) (bad i64)) -> i64 (!io !ffi)
+  (let* ((control (call-checked code b 0 "bad callee" (patience) bad 0 0.0)) (lib (c-load path))
+         (init (if (fx= lib 0) 0 (c-proc lib "ml_alien_lib_init"))) (detach (if (fx= lib 0) 0 (c-proc lib "ml_alien_lib_thread_detach"))))
+    (cond
+      ((not (equal control (list (list 56 57 58 59 60 61 62 63) (list 0 1 2 3 4 5 6 7) 'rsp 'mxcsr 'x87 'direction nil)))
+       (progn (print (cat "the stub missed a bad callee: " (str control))) 1))
+      ((or (fx= init 0) (fx= detach 0)) (progn (print "library or lifecycle export not found") 1))
+      (t (let ((r (call-checked code b detach "ml_alien_lib_init" (patience) init 0 0.0)))
+           (cond
+             ((or (not (equal r (clean))) (not (fx= (ffi-read-u32 b (off-rax)) 0))) (progn (print (cat "library init: " (str r))) 1))
+             ((fx= (run-all lib detach code b 0 0) 0) (progn (print "registers preserved") 0))
+             (t 1)))))))
+
+;; Place the stub, its block and the two test callees in one executable allocation.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((args (cli-args)) (code (c-alloc 0 8192 12288 64)) (b (fx+ code (block-gap))) (bad (fx+ code 3072)) (hung (fx+ code 3584)))
+    (cond
+      ((or (fx= code 0) (null args)) (progn (print "usage: win64_ml_host.exe -- DLL [hang]") 2))
+      (t (progn
+           (poke code (stub)) (poke bad (bad-callee)) (poke hung (hung-callee))
+           (if (equal (cdr args) (list "hang")) (progn (call-checked code b 0 "hung callee" 500 hung 0 0.0) 1)
+             (check-library (car args) code b bad)))))))
