@@ -647,11 +647,11 @@
               (field-put! Fp8TunePlan eligible out 0 1)
               (field-put! Fp8TunePlan tune_bytes out 0 tb)
               (field-put! Fp8TunePlan is_large out 0 large)
-              (field-put! Fp8TunePlan lim_cnt out 0 (if (!= large 0) 8 64))
-              (field-put! Fp8TunePlan prewarm out 0 (if (!= large 0) 0 10))
-              (field-put! Fp8TunePlan probe_rep out 0 (if (!= large 0) 1 6))
-              (field-put! Fp8TunePlan final_rep out 0 (if (!= large 0) 0 16))
-              (field-put! Fp8TunePlan n_rep_h2h out 0 (if (!= huge 0) 3 6))
+              (field-put! Fp8TunePlan lim_cnt out 0 (if (!= large 0) 32 64))
+              (field-put! Fp8TunePlan prewarm out 0 (if (!= large 0) 2 10))
+              (field-put! Fp8TunePlan probe_rep out 0 (if (!= large 0) 2 8))
+              (field-put! Fp8TunePlan final_rep out 0 (if (!= large 0) 0 24))
+              (field-put! Fp8TunePlan n_rep_h2h out 0 (if (!= huge 0) 4 6))
               (return 1))))))
 
     ;; Inserts (cand_i, ms_u32) into ascending top-K finalist table (idx[4] at 0..16, ms[4] at 16..32).
