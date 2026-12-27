@@ -9,8 +9,8 @@
 ;;;      Windows. They're checked token for token here, and these parts of the workflows behind them are pinned:
 ;;;        - on: of multi-target.yml, windows-acr.yml and windows-host.yml, whole.
 ;;;        - strategy: and env: of the job `native` in windows-acr.yml, present or absent.
-;;;        - Ten steps: no if: on the step or its job and no continue-on-error: other than false, the effective shell:
-;;;          and the decoded run:.
+;;;        - Ten steps: no if: on the step or its job and no continue-on-error: other than false or empty, the
+;;;          effective shell: and the decoded run:.
 ;;;        - runs-on: of the job windows-x64-stock, by name.
 ;;;      Any change to one fails here until somebody reads the guide again and updates the pin. Nothing else in the
 ;;;      workflows is checked, and that includes needs:, other env: blocks and the path classifier.
@@ -618,7 +618,7 @@
                       "89a38f17cd0be184e68d24284349de5b7a72d9bbddbdc81ae6e5e3918361ef41")))
          (acr-build (pin-problem acr
                       (list "cross-build" "Emit COFF objects via public CLI" "bash"
-                        "71a92f3d5c3cfed7b78e6c37878ce3cfad7380e42440441feb7ab64268b49c58")))
+                        "60f7550011884b13fbbccae8e1884cb2be139fb94878e53ce7e7052842ad7731")))
          (acr-link (first-problem
                      (list acr-matrix
                            (pin-problem acr
