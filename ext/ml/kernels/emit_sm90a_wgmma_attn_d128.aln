@@ -15,6 +15,9 @@
   ;; Drain every pending warpgroup before reusing the staged tiles.
   (def- drain () -> str (instruction (backend/fmt-wgmma-sync-line 'wait 0 'sm_90a (cons 8 7))))
 
+  ;; Emit one warpgroup-leader arrival on %r_mb_cur.
+  (def- arrive-lt0 () -> str "  @%p_lt0 mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];")
+
   ;; Validate the tensor rank and Hopper PTX target before loading a slab.
   (def- load-slab ((dst str) (desc str) (col str) (head str) (row str) (mbar str)) -> str
     (instruction (backend/fmt-tma-load-line 3 dst desc (list col head row) mbar 'sm_90a (cons 8 7))))
@@ -45,8 +48,8 @@
             (if is-fp8
               sb1
               (c/push-lines! sb1
-                '("  mbarrier.init.shared::cta.b64 [%r_mb+16], 128;"
-                  "  mbarrier.init.shared::cta.b64 [%r_mb+24], 128;"))))
+                '("  mbarrier.init.shared::cta.b64 [%r_mb+16], 1;"
+                  "  mbarrier.init.shared::cta.b64 [%r_mb+24], 1;"))))
            ((sb3 !strbuf) (push-init-mb-stg! sb2 0 mb-kf mb-vf mb-ke mb-ve vf-cnt))
            ((sb4 !strbuf)
             (if is-fp8
@@ -67,8 +70,8 @@
           (c/push-lines! sb
             (list (cat "  mbarrier.init.shared::cta.b64 [%r_mb+" (str (fx+ mb-kf o)) "], 1;")
                   (cat "  mbarrier.init.shared::cta.b64 [%r_mb+" (str (fx+ mb-vf o)) "], " vf-cnt ";")
-                  (cat "  mbarrier.init.shared::cta.b64 [%r_mb+" (str (fx+ mb-ke o)) "], 256;")
-                  (cat "  mbarrier.init.shared::cta.b64 [%r_mb+" (str (fx+ mb-ve o)) "], 256;")))
+                  (cat "  mbarrier.init.shared::cta.b64 [%r_mb+" (str (fx+ mb-ke o)) "], 2;")
+                  (cat "  mbarrier.init.shared::cta.b64 [%r_mb+" (str (fx+ mb-ve o)) "], 2;")))
           (fx+ s 1) mb-kf mb-vf mb-ke mb-ve vf-cnt))))
 
   ;; Emits diagonal-XOR 4x4 prmt.b32 V-transpose inner loop for FP8 WG2 producer.
@@ -489,7 +492,8 @@
            ((sb8 !strbuf)
             (c/push-lines! sb7
               (list (drain)
-                "  add.u32 %r_mb_cur, %r_mb, 64; mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];"
+                "  add.u32 %r_mb_cur, %r_mb, 64;"
+                (arrive-lt0)
                 "  @!%p_is_wg1 bar.arrive 2, 256;"
                 "  @%p_is_wg1  bar.arrive 1, 256;"
                 (cat gap "  mov.u64 %rd_k0, 0;"))))
@@ -518,7 +522,7 @@
             (c/push-lines! sb16
               (list (drain)
                 "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, 88; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"
-                "  mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];"
+                (arrive-lt0)
                 "  @!%p_is_wg1 bar.arrive 2, 256;"
                 "  @%p_is_wg1  bar.arrive 1, 256;"
                 "  bra L_EPILOGUE;"
@@ -534,7 +538,7 @@
             (c/push-lines! sb19
               (list (drain)
                 "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, 88; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"
-                "  mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];"
+                (arrive-lt0)
                 "  @!%p_is_wg1 bar.arrive 2, 256;"
                 "  @%p_is_wg1  bar.arrive 1, 256;"
                 (cat gap "L_EPILOGUE:"))))
@@ -607,7 +611,7 @@
             (c/push-lines! sb9
               (list (drain)
                 "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, 80; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"
-                "  mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];"
+                (arrive-lt0)
                 "  @!%p_is_wg1 bar.arrive 2, 256;"
                 "  @%p_is_wg1  bar.arrive 1, 256;"
                 (cat gap "  mov.u64 %rd_k0, 0;"))))
@@ -626,7 +630,7 @@
               (list "  bra L_LOOP;"
                 (cat gap "L_END_A:")
                 "  add.u32 %r_mb_cur, %r_mb, 16; @%p_is_wg1 add.u32 %r_mb_cur, %r_mb_cur, 8;"
-                "  mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];"
+                (arrive-lt0)
                 "  @!%p_is_wg1 bar.sync 1, 256; @%p_is_wg1 bar.sync 2, 256;")))
            ((sb17 !strbuf) (ops/push-d128-rescale-only! sb16 "EA"))
            ((sb18 !strbuf) (c/push-ln! sb17 "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, 56; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"))
@@ -639,7 +643,7 @@
             (c/push-lines! sb20
               (list (drain)
                 "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, 104; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"
-                "  mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];")))
+                (arrive-lt0))))
            ((sb22 !strbuf) (ops/push-d128-adv-stg! sb21 "%r_stg" "%r_ph" "%r_stg" "%r_ph"))
            ((sb23 !strbuf)
             (c/push-lines! sb22
@@ -648,7 +652,7 @@
                 "  bra L_EPILOGUE;"
                 (cat gap "L_END_B:")
                 "  add.u32 %r_mb_cur, %r_mb, 16; @%p_is_wg1 add.u32 %r_mb_cur, %r_mb_cur, 8;"
-                "  mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];"
+                (arrive-lt0)
                 "  @!%p_is_wg1 bar.sync 1, 256; @%p_is_wg1 bar.sync 2, 256;")))
            ((sb24 !strbuf) (ops/push-d128-rescale-only! sb23 "EB"))
            ((sb25 !strbuf) (c/push-ln! sb24 "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, 56; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"))
@@ -661,7 +665,7 @@
             (c/push-lines! sb27
               (list (drain)
                 "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, 104; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"
-                "  mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];")))
+                (arrive-lt0))))
            ((sb29 !strbuf) (ops/push-d128-adv-stg! sb28 "%r_stg" "%r_ph" "%r_stg" "%r_ph"))
            ((sb30 !strbuf)
             (c/push-lines! sb29

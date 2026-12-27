@@ -29,7 +29,7 @@
   (def smem ((arch str) (dt str) (d i64)) -> i64
     (let ((h (equal arch "sm_90a")) (fp8 (equal dt "e4m3")))
       (cond
-        ((fx= d 0) (if h 148480 0))
+        ((fx= d 0) (if h 216064 0))
         ((and h (fx= d 128)) (if fp8 148480 230400))
         (h (fx+ 1024 (if fp8 (fx+ (fx* 256 d) 4096) (fx* 512 d))))
         (t (let* ((native (and (equal arch "sm_89") fp8))

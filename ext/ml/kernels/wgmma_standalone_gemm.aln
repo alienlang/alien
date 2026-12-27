@@ -24,23 +24,70 @@
   (def- push-wgmma-stage! ((sb !strbuf) (is-fp8 bool) (acc (list str)) (sc-d0 i64)) -> !strbuf
     (push-wgmma-stage-go! (c/push-ln! sb (cat "  " (isa/nullary 'wgmma.fence.sync.aligned))) 0 is-fp8 acc sc-d0))
 
-  ;; Emits GROUP_M=8 L2 super-tile swizzle coordinate decoding for one persistent tile.
+  ;; Emits GROUP_M=16 L2 super-tile swizzle coordinate decoding for one persistent tile.
   (def- push-tile-map! ((sb !strbuf)) -> !strbuf
     (c/push-lines! sb
       (list (cat "  " (isa/ternary 'sub.u64 "%rd_loc" "%rd_myt" "%rd_tcur"))
-        (cat "  " (isa/ternary 'shl.b64 "%rd_t0" "%rd_ntiles" "3"))
+        (cat "  " (isa/ternary 'shl.b64 "%rd_t0" "%rd_ntiles" "4"))
         (cat "  " (isa/ternary 'div.u64 "%rd_sup" "%rd_loc" "%rd_t0"))
         (cat "  " (isa/ternary 'rem.u64 "%rd_rem" "%rd_loc" "%rd_t0"))
-        (cat "  " (isa/ternary 'shl.b64 "%rd_mbase" "%rd_sup" "3"))
+        (cat "  " (isa/ternary 'shl.b64 "%rd_mbase" "%rd_sup" "4"))
         (cat "  " (isa/ternary 'sub.u64 "%rd_t0" "%rd_gmt" "%rd_mbase"))
-        (cat "  " (isa/ternary 'min.u64 "%rd_gmr" "%rd_t0" "8"))
+        (cat "  " (isa/ternary 'min.u64 "%rd_gmr" "%rd_t0" "16"))
         (cat "  " (isa/ternary 'div.u64 "%rd_nt" "%rd_rem" "%rd_gmr"))
         (cat "  " (isa/ternary 'rem.u64 "%rd_t0" "%rd_rem" "%rd_gmr"))
         (cat "  " (isa/ternary 'add.u64 "%rd_mt" "%rd_mbase" "%rd_t0"))
         (cat "  " (isa/ternary 'shl.b64 "%rd_ms" "%rd_mt" "7") " " (isa/ternary 'add.u64 "%rd_ms" "%rd_m0" "%rd_ms"))
         (cat "  " (isa/ternary 'shl.b64 "%rd_n0" "%rd_nt" "8")))))
 
-  ;; Emits 32 vectorized unbranched store lines for one row of the fast epilogue.
+  ;; Emits 8 st.shared.b32 writes for one 64-col chunk ch (rows grp & grp+8) of the coalesced BF16 epilogue.
+  (def- push-bf16-smem-chunk! ((sb !strbuf) (ch i64) (k i64)) -> !strbuf
+    (if (fx>= k 8)
+      sb
+      (let* ((nt (fx+ (fx* ch 8) k))
+             (b4 (fx* 4 nt))
+             (r0 (cat "%c_" (str b4))) (r1 (cat "%c_" (str (fx+ b4 1))))
+             (r2 (cat "%c_" (str (fx+ b4 2)))) (r3 (cat "%c_" (str (fx+ b4 3))))
+             (off0 (str (fx* k 16)))
+             (off1 (str (fx+ 1152 (fx* k 16)))))
+        (push-bf16-smem-chunk!
+          (c/push-lines! sb
+            (list (cat "  " (isa/ternary 'mul.f32 r0 r0 "%f_ag_tot") " " (isa/ternary 'mul.f32 r1 r1 "%f_ag_tot") " " (isa/ternary 'cvt.rn.bf16x2.f32 "%r_v0" r1 r0) " " (isa/binary 'st.shared.b32 (cat "[%r_epw+" off0 "]") "%r_v0"))
+                  (cat "  " (isa/ternary 'mul.f32 r2 r2 "%f_ag_tot") " " (isa/ternary 'mul.f32 r3 r3 "%f_ag_tot") " " (isa/ternary 'cvt.rn.bf16x2.f32 "%r_v1" r3 r2) " " (isa/binary 'st.shared.b32 (cat "[%r_epw+" off1 "]") "%r_v1"))))
+          ch (fx+ k 1)))))
+
+  ;; Emits 4 coalesced 128B st.global.cs.v4.b32 stores (rows +0,+4,+8,+12) using hoisted row base %rd_ob1 & stride %rd_idx.
+  (def- push-bf16-v4-stores! ((sb !strbuf) (ch i64) (rr i64)) -> !strbuf
+    (if (fx>= rr 16)
+      sb
+      (let* ((soff (str (fx* rr 144)))
+             (coff (str (fx* ch 128)))
+             (lbl (cat "L_EPV_" (str ch) "_" (str rr)))
+             (ptr-str (if (fx= ch 0) "[%rd_t0]" (cat "[%rd_t0+" coff "]"))))
+        (push-bf16-v4-stores!
+          (c/push-lines! sb
+            (list (cat "  " (isa/ternary 'add.u64 "%rd_t0" "%rd_ob0" (str rr)) " " (isa/ternary 'setp.lt.u64 "%p0" "%rd_t0" "%rd_m1") " " (isa/guard "!%p0" (isa/unary 'bra lbl)))
+                  (cat "  " (isa/binary 'ld.shared.v4.b32 "{%r_v0, %r_v1, %r_v2, %r_v3}" (cat "[%r_epr+" soff "]")))
+                  (if (fx= rr 0)
+                    (cat "  " (isa/binary 'mov.u64 "%rd_t0" "%rd_ob1"))
+                    (if (fx= rr 4)
+                      (cat "  " (isa/ternary 'add.u64 "%rd_t0" "%rd_ob1" "%rd_idx"))
+                      (cat "  " (isa/quaternary 'mad.lo.u64 "%rd_t0" (str (fx/ rr 4)) "%rd_idx" "%rd_ob1"))))
+                  (cat "  " (isa/binary 'st.global.cs.v4.b32 ptr-str "{%r_v0, %r_v1, %r_v2, %r_v3}"))
+                  (cat lbl ":")))
+          ch (fx+ rr 4)))))
+
+  ;; Emits all 4 64-col chunks of the warp-private 128B coalesced BF16 fast epilogue.
+  (def- push-bf16-fast-ep-chunks! ((sb !strbuf) (ch i64)) -> !strbuf
+    (if (fx>= ch 4)
+      sb
+      (let* (((sb1 !strbuf) (push-bf16-smem-chunk! sb ch 0))
+             ((sb2 !strbuf) (c/push-ln! sb1 (cat "  " (isa/unary 'bar.warp.sync "0xffffffff"))))
+             ((sb3 !strbuf) (push-bf16-v4-stores! sb2 ch 0))
+             ((sb4 !strbuf) (c/push-ln! sb3 (cat "  " (isa/unary 'bar.warp.sync "0xffffffff")))))
+        (push-bf16-fast-ep-chunks! sb4 (fx+ ch 1)))))
+
+  ;; Emits 32 vectorized unbranched store lines for one row of the fast epilogue (non-bf16).
   (def- push-fast-ep-row! ((sb !strbuf) (nt i64) (q-base i64) (ob str) (out-dt str) (nt-stride-b i64)) -> !strbuf
     (if (fx>= nt 32)
       sb
@@ -48,8 +95,6 @@
              (r1 (cat "%c_" (str (fx+ (fx+ (fx* 4 nt) q-base) 1))))
              (off (str (fx* nt nt-stride-b)))
              (ln (cond
-                   ((equal out-dt "bf16")
-                    (cat "  " (isa/ternary 'mul.f32 r0 r0 "%f_ag_tot") " " (isa/ternary 'mul.f32 r1 r1 "%f_ag_tot") " " (isa/ternary 'cvt.rn.bf16x2.f32 "%r_v0" r1 r0) " " (isa/binary 'st.global.b32 (cat "[" ob "+" off "]") "%r_v0")))
                    ((equal out-dt "f32")
                     (cat "  " (isa/ternary 'mul.f32 r0 r0 "%f_ag_tot") " " (isa/ternary 'mul.f32 r1 r1 "%f_ag_tot") " " (isa/binary 'st.global.v2.f32 (cat "[" ob "+" off "]") (cat "{" r0 ", " r1 "}"))))
                    (t
@@ -59,7 +104,7 @@
   ;; Emits fast unbranched epilogue (ep==0, no bias, aligned, full N-tile).
   (def- push-fast-ep! ((sb !strbuf) (out-dt str)) -> !strbuf
     (let* ((o-eb (cond ((equal out-dt "f32") 4) ((equal out-dt "bf16") 2) (t 1)))
-           (o-al (cond ((equal out-dt "f32") 7) ((equal out-dt "bf16") 3) (t 1)))
+           (o-al (cond ((equal out-dt "f32") 7) ((equal out-dt "bf16") 15) (t 1)))
            (o-sh (cond ((equal out-dt "f32") 2) ((equal out-dt "bf16") 1) (t 0)))
            (nt-stride-b (fx* 8 o-eb))
            (sh0 (if (fx> o-sh 0) (cat "  " (isa/ternary 'shl.b64 "%rd_ob0" "%rd_ob0" (str o-sh)) " ") "  "))
@@ -75,19 +120,32 @@
                     (cat "  " (isa/ternary 'and.pred "%p_fast_ep" "%p_fast_ep" "%p_oaln"))
                     (cat "  " (isa/ternary 'add.u64 "%rd_t0" "%rd_n0" "256") " " (isa/ternary 'setp.le.u64 "%p0" "%rd_t0" "%rd_N") " " (isa/ternary 'and.pred "%p_fast_ep" "%p_fast_ep" "%p0"))
                     (cat "  " (isa/guard "!%p_fast_ep" (isa/unary 'bra "L_EP_SLOW")))
-                    (cat "  " (isa/ternary 'mul.f32 "%f_ag_tot" "%f_ag" "%f_oinv"))
-                    (cat "  " (isa/guard "!%p_r0" (isa/unary 'bra "L_EPF_R1")))
-                    (cat "  " (isa/quaternary 'mad.lo.u64 "%rd_ob0" "%rd_mr0" "%rd_N" "%rd_n0") " " (isa/ternary 'add.u64 "%rd_ob0" "%rd_ob0" "%rd_csub2"))
-                    (cat sh0 (isa/ternary 'add.u64 "%rd_ob0" "%rd_out" "%rd_ob0")))))
-           ((sb2 !strbuf) (push-fast-ep-row! sb1 0 0 "%rd_ob0" out-dt nt-stride-b))
-           ((sb3 !strbuf)
-            (c/push-lines! sb2
-              (list "L_EPF_R1:"
-                    (cat "  " (isa/guard "!%p_r1" (isa/unary 'bra "L_TILE_NEXT")))
-                    (cat "  " (isa/quaternary 'mad.lo.u64 "%rd_ob1" "%rd_mr1" "%rd_N" "%rd_n0") " " (isa/ternary 'add.u64 "%rd_ob1" "%rd_ob1" "%rd_csub2"))
-                    (cat sh1 (isa/ternary 'add.u64 "%rd_ob1" "%rd_out" "%rd_ob1")))))
-           ((sb4 !strbuf) (push-fast-ep-row! sb3 0 2 "%rd_ob1" out-dt nt-stride-b)))
-      (c/push-ln! sb4 (cat "  " (isa/unary 'bra "L_TILE_NEXT")))))
+                    (cat "  " (isa/ternary 'mul.f32 "%f_ag_tot" "%f_ag" "%f_oinv"))))))
+      (if (equal out-dt "bf16")
+        (let* (((sb2 !strbuf)
+                (c/push-lines! sb1
+                  (list (cat "  " (isa/ternary 'shl.b32 "%r_t0" "%r_wid" "4") " " (isa/guard "%p_is_wg1" (isa/ternary 'add.u32 "%r_t0" "%r_t0" "64")))
+                        (cat "  " (isa/ternary 'shr.u32 "%r_t1" "%r_lane" "3") " " (isa/ternary 'add.u32 "%r_t0" "%r_t0" "%r_t1"))
+                        (cat "  " (isa/binary 'cvt.u64.u32 "%rd_ob0" "%r_t0") " " (isa/ternary 'add.u64 "%rd_ob0" "%rd_ms" "%rd_ob0"))
+                        (cat "  " (isa/ternary 'and.b32 "%r_t0" "%r_lane" "7") " " (isa/ternary 'shl.b32 "%r_t0" "%r_t0" "4") " " (isa/binary 'cvt.u64.u32 "%rd_t0" "%r_t0"))
+                        (cat "  " (isa/quaternary 'mad.lo.u64 "%rd_ob1" "%rd_ob0" "%rd_N" "%rd_n0") " " (isa/ternary 'shl.b64 "%rd_ob1" "%rd_ob1" "1") " " (isa/ternary 'add.u64 "%rd_ob1" "%rd_ob1" "%rd_t0") " " (isa/ternary 'add.u64 "%rd_ob1" "%rd_out" "%rd_ob1"))
+                        (cat "  " (isa/ternary 'shl.b64 "%rd_idx" "%rd_N" "3")))))
+               ((sb3 !strbuf) (push-bf16-fast-ep-chunks! sb2 0)))
+          (c/push-ln! sb3 (cat "  " (isa/unary 'bra "L_TILE_NEXT"))))
+        (let* (((sb2 !strbuf)
+                (c/push-lines! sb1
+                  (list (cat "  " (isa/guard "!%p_r0" (isa/unary 'bra "L_EPF_R1")))
+                        (cat "  " (isa/quaternary 'mad.lo.u64 "%rd_ob0" "%rd_mr0" "%rd_N" "%rd_n0") " " (isa/ternary 'add.u64 "%rd_ob0" "%rd_ob0" "%rd_csub2"))
+                        (cat sh0 (isa/ternary 'add.u64 "%rd_ob0" "%rd_out" "%rd_ob0")))))
+               ((sb3 !strbuf) (push-fast-ep-row! sb2 0 0 "%rd_ob0" out-dt nt-stride-b))
+               ((sb4 !strbuf)
+                (c/push-lines! sb3
+                  (list "L_EPF_R1:"
+                        (cat "  " (isa/guard "!%p_r1" (isa/unary 'bra "L_TILE_NEXT")))
+                        (cat "  " (isa/quaternary 'mad.lo.u64 "%rd_ob1" "%rd_mr1" "%rd_N" "%rd_n0") " " (isa/ternary 'add.u64 "%rd_ob1" "%rd_ob1" "%rd_csub2"))
+                        (cat sh1 (isa/ternary 'add.u64 "%rd_ob1" "%rd_out" "%rd_ob1")))))
+               ((sb5 !strbuf) (push-fast-ep-row! sb4 0 2 "%rd_ob1" out-dt nt-stride-b)))
+          (c/push-ln! sb5 (cat "  " (isa/unary 'bra "L_TILE_NEXT")))))))
 
   ;; Emits one row (ri in 0..1) of one N-tile inside the general slow epilogue.
   (def- push-slow-ep-row! ((sb !strbuf) (nt i64) (ri i64) (pr str) (mr str) (q0 i64) (q1 i64) (out-dt str)) -> !strbuf
@@ -166,6 +224,9 @@
                     (cat "  " (isa/ternary 'shr.u32 "%r_wid" "%r_ltid" "5") " " (isa/ternary 'and.b32 "%r_lane" "%r_ltid" "31"))
                     (cat "  " (isa/ternary 'shr.u32 "%r_grp" "%r_lane" "2") " " (isa/ternary 'and.b32 "%r_csub" "%r_lane" "3") " " (isa/ternary 'shl.b32 "%r_csub2" "%r_csub" "1"))
                     (cat "  " (isa/binary 'cvt.u64.u32 "%rd_csub2" "%r_csub2"))
+                    (cat "  " (isa/ternary 'shl.b32 "%r_t0" "%r_wg" "2") " " (isa/ternary 'or.b32 "%r_t0" "%r_t0" "%r_wid") " " (isa/ternary 'mul.lo.u32 "%r_t0" "%r_t0" "2304") " " (isa/ternary 'add.u32 "%r_t0" "%r_t0" "196608") " " (isa/ternary 'add.u32 "%r_t0" "%r_sm" "%r_t0"))
+                    (cat "  " (isa/ternary 'mul.lo.u32 "%r_t1" "%r_grp" "144") " " (isa/ternary 'add.u32 "%r_epw" "%r_t0" "%r_t1") " " (isa/ternary 'shl.b32 "%r_t1" "%r_csub" "2") " " (isa/ternary 'add.u32 "%r_epw" "%r_epw" "%r_t1"))
+                    (cat "  " (isa/ternary 'shr.u32 "%r_t1" "%r_lane" "3") " " (isa/ternary 'mul.lo.u32 "%r_t1" "%r_t1" "144") " " (isa/ternary 'add.u32 "%r_epr" "%r_t0" "%r_t1") " " (isa/ternary 'and.b32 "%r_t1" "%r_lane" "7") " " (isa/ternary 'shl.b32 "%r_t1" "%r_t1" "4") " " (isa/ternary 'add.u32 "%r_epr" "%r_epr" "%r_t1"))
                     (cat "  " (isa/ternary 'setp.ne.u64 "%p_bias" "%rd_bias" "0"))
                     (cat "  " (isa/ternary 'setp.ne.u32 "%p_bf32" "%rs_bf32" "0"))
                     (cat "\n" "  " (isa/ternary 'shr.u32 "%r_t0" "%r_sm" "4") " " (isa/binary 'cvt.u64.u32 "%rd_da0" "%r_t0") " " (isa/ternary 'or.b64 "%rd_da0" "%rd_da0" (c/WGMMA-DESC-SWZ128)))
@@ -192,8 +253,8 @@
                 (cat "  " (isa/ternary 'add.u64 "%rd_mr0" "%rd_ms" "%rd_idx") " " (isa/ternary 'add.u64 "%rd_mr1" "%rd_mr0" "8"))
                 (cat "  " (isa/ternary 'setp.lt.u64 "%p_r0" "%rd_mr0" "%rd_m1") " " (isa/ternary 'setp.lt.u64 "%p_r1" "%rd_mr1" "%rd_m1"))
                 (cat "\n" "  " (isa/ternary 'setp.eq.u64 "%p0" "%rd_ktiles" "0") " " (isa/guard "%p0" (isa/unary 'bra "L_ZERO_C")))
-                (cat "\n" "  " (isa/ternary 'rem.u32 "%r_pstg" "%r_gk" "3"))
-                (cat "  " (isa/ternary 'div.u32 "%r_ph" "%r_gk" "3") " " (isa/ternary 'and.b32 "%r_ph" "%r_ph" "1"))
+                (cat "\n" "  " (isa/ternary 'and.b32 "%r_pstg" "%r_gk" "3"))
+                (cat "  " (isa/ternary 'shr.u32 "%r_ph" "%r_gk" "2") " " (isa/ternary 'and.b32 "%r_ph" "%r_ph" "1"))
                 (cat "  " (isa/ternary 'shl.b32 "%r_t1" "%r_pstg" "3") " " (isa/ternary 'add.u32 "%r_mb_cur" "%r_mb" "%r_t1")))))
            ((sb4 !strbuf) (c/push-mbar-wait! sb3 "L_WF0" "%r_mb_cur" "%r_ph"))
            ((sb5 !strbuf)
@@ -207,8 +268,8 @@
                 (cat "\n" "  " (isa/binary 'mov.u64 "%rd_kt" "1"))
                 "L_C_KLOOP:"
                 (cat "  " (isa/ternary 'setp.ge.u64 "%p0" "%rd_kt" "%rd_ktiles") " " (isa/guard "%p0" (isa/unary 'bra "L_C_DRAIN")))
-                (cat "  " (isa/ternary 'rem.u32 "%r_stg" "%r_gk" "3"))
-                (cat "  " (isa/ternary 'div.u32 "%r_ph" "%r_gk" "3") " " (isa/ternary 'and.b32 "%r_ph" "%r_ph" "1"))
+                (cat "  " (isa/ternary 'and.b32 "%r_stg" "%r_gk" "3"))
+                (cat "  " (isa/ternary 'shr.u32 "%r_ph" "%r_gk" "2") " " (isa/ternary 'and.b32 "%r_ph" "%r_ph" "1"))
                 (cat "  " (isa/ternary 'shl.b32 "%r_t1" "%r_stg" "3") " " (isa/ternary 'add.u32 "%r_mb_cur" "%r_mb" "%r_t1")))))
            ((sb8 !strbuf) (c/push-mbar-wait! sb7 "L_WF" "%r_mb_cur" "%r_ph"))
            ((sb9 !strbuf)
@@ -219,16 +280,16 @@
            ((sb11 !strbuf)
             (c/push-lines! sb10
               (list (cat "  " (isa/unary 'wgmma.wait_group.sync.aligned "1"))
-                (cat "  " (isa/ternary 'shl.b32 "%r_t1" "%r_pstg" "3") " " (isa/ternary 'add.u32 "%r_mb_cur" "%r_mb" "24") " " (isa/ternary 'add.u32 "%r_mb_cur" "%r_mb_cur" "%r_t1"))
-                (cat "  " (isa/binary 'mbarrier.arrive.shared::cta.b64 "_" "[%r_mb_cur]"))
+                (cat "  " (isa/ternary 'shl.b32 "%r_t1" "%r_pstg" "3") " " (isa/ternary 'add.u32 "%r_mb_cur" "%r_mb" "32") " " (isa/ternary 'add.u32 "%r_mb_cur" "%r_mb_cur" "%r_t1"))
+                (cat "  " (isa/guard "%p_lt0" (isa/binary 'mbarrier.arrive.shared::cta.b64 "_" "[%r_mb_cur]")))
                 (cat "  " (isa/binary 'mov.u32 "%r_pstg" "%r_stg"))
                 (cat "  " (isa/ternary 'add.u32 "%r_gk" "%r_gk" "1"))
                 (cat "  " (isa/ternary 'add.u64 "%rd_kt" "%rd_kt" "1"))
                 (cat "  " (isa/unary 'bra "L_C_KLOOP"))
                 "\nL_C_DRAIN:"
                 (cat "  " (isa/unary 'wgmma.wait_group.sync.aligned "0"))
-                (cat "  " (isa/ternary 'shl.b32 "%r_t1" "%r_pstg" "3") " " (isa/ternary 'add.u32 "%r_mb_cur" "%r_mb" "24") " " (isa/ternary 'add.u32 "%r_mb_cur" "%r_mb_cur" "%r_t1"))
-                (cat "  " (isa/binary 'mbarrier.arrive.shared::cta.b64 "_" "[%r_mb_cur]"))
+                (cat "  " (isa/ternary 'shl.b32 "%r_t1" "%r_pstg" "3") " " (isa/ternary 'add.u32 "%r_mb_cur" "%r_mb" "32") " " (isa/ternary 'add.u32 "%r_mb_cur" "%r_mb_cur" "%r_t1"))
+                (cat "  " (isa/guard "%p_lt0" (isa/binary 'mbarrier.arrive.shared::cta.b64 "_" "[%r_mb_cur]")))
                 (cat "  " (isa/unary 'bra "L_TILE_EP"))
                 "\nL_ZERO_C:")))
            ((sb12 !strbuf) (c/push-zero-range! sb11 "%c_" 0 128))
@@ -273,10 +334,10 @@
                 (cat "  " (isa/binary 'mov.u64 "%rd_kt" "0"))
                 "L_P_KLOOP:"
                 (cat "  " (isa/ternary 'setp.ge.u64 "%p0" "%rd_kt" "%rd_ktiles") " " (isa/guard "%p0" (isa/unary 'bra "L_P_TILE_NEXT")))
-                (cat "  " (isa/ternary 'rem.u32 "%r_stg" "%r_gk" "3"))
-                (cat "  " (isa/ternary 'setp.lt.u32 "%p0" "%r_gk" "3") " " (isa/guard "%p0" (isa/unary 'bra "L_P_ISSUE")))
-                (cat "  " (isa/ternary 'sub.u32 "%r_t1" "%r_gk" "3") " " (isa/ternary 'div.u32 "%r_ph" "%r_t1" "3") " " (isa/ternary 'and.b32 "%r_ph" "%r_ph" "1"))
-                (cat "  " (isa/ternary 'shl.b32 "%r_t1" "%r_stg" "3") " " (isa/ternary 'add.u32 "%r_mb_cur" "%r_mb" "24") " " (isa/ternary 'add.u32 "%r_mb_cur" "%r_mb_cur" "%r_t1")))))
+                (cat "  " (isa/ternary 'and.b32 "%r_stg" "%r_gk" "3"))
+                (cat "  " (isa/ternary 'setp.lt.u32 "%p0" "%r_gk" "4") " " (isa/guard "%p0" (isa/unary 'bra "L_P_ISSUE")))
+                (cat "  " (isa/ternary 'sub.u32 "%r_t1" "%r_gk" "4") " " (isa/ternary 'shr.u32 "%r_ph" "%r_t1" "2") " " (isa/ternary 'and.b32 "%r_ph" "%r_ph" "1"))
+                (cat "  " (isa/ternary 'shl.b32 "%r_t1" "%r_stg" "3") " " (isa/ternary 'add.u32 "%r_mb_cur" "%r_mb" "32") " " (isa/ternary 'add.u32 "%r_mb_cur" "%r_mb_cur" "%r_t1")))))
            ((sb4 !strbuf) (c/push-mbar-wait! sb3 "L_P_WE" "%r_mb_cur" "%r_ph")))
       (c/push-lines! sb4
         (list "L_P_ISSUE:"
@@ -331,11 +392,11 @@
                     ")"
                     ".reqntid 384, 1, 1"
                     "{"
-                    "  .shared .align 8 .u64 mbar[6];"
-                    (isa/reg 'pred (list "%p0" "%p_t0" "%p_t1" "%p_bias" "%p_bf32" "%p_oaln" "%p_fast_ep" "%p_r0" "%p_r1" "%p_c0" "%p_c1" "%p_pair" "%p_is_wg1" "%p_is_prod"))
+                    "  .shared .align 8 .u64 mbar[8];"
+                    (isa/reg 'pred (list "%p0" "%p_t0" "%p_t1" "%p_lt0" "%p_bias" "%p_bf32" "%p_oaln" "%p_fast_ep" "%p_r0" "%p_r1" "%p_c0" "%p_c1" "%p_pair" "%p_is_wg1" "%p_is_prod"))
                     (isa/reg 'b16 (list "%h0" "%h1"))
-                    (isa/reg 'b32 (list "%r_v0"))
-                    (isa/reg 'u32 (list "%r_tid" "%r_wg" "%r_ltid" "%r_wid" "%r_lane" "%r_grp" "%r_csub" "%r_csub2" "%r_sm" "%r_mb"))
+                    (isa/reg 'b32 (list "%r_v0" "%r_v1" "%r_v2" "%r_v3"))
+                    (isa/reg 'u32 (list "%r_tid" "%r_wg" "%r_ltid" "%r_wid" "%r_lane" "%r_grp" "%r_csub" "%r_csub2" "%r_sm" "%r_mb" "%r_epw" "%r_epr"))
                     (isa/reg 'u32 (list "%r_g32" "%r_m032" "%r_n032" "%r_k32" "%r_gk" "%r_stg" "%r_pstg" "%r_ph" "%r_mb_cur" "%r_sm_off" "%r_t0" "%r_t1"))
                     (isa/reg 's32 (list "%rs_s" "%rs_e" "%rs_ep" "%rs_bf32"))
                     (isa/reg 's64 (list "%rds_t"))
@@ -366,18 +427,20 @@
                     (cat "  " (isa/ternary 'setp.eq.u64 "%p0" "%rd_totM" "0") " " (isa/guard "%p0" (isa/unary 'bra "L_DONE")))
                     (cat "  " (isa/ternary 'setp.eq.u64 "%p0" "%rd_N" "0") " " (isa/guard "%p0" (isa/unary 'bra "L_DONE")))
                     (cat "\n" "  " (isa/binary 'mov.u32 "%r_tid" "%tid.x") " " (isa/ternary 'shr.u32 "%r_wg" "%r_tid" "7") " " (isa/ternary 'and.b32 "%r_ltid" "%r_tid" "127"))
-                    (cat "  " (isa/ternary 'setp.eq.u32 "%p_t0" "%r_tid" "0"))
+                    (cat "  " (isa/ternary 'setp.eq.u32 "%p_t0" "%r_tid" "0") " " (isa/ternary 'setp.eq.u32 "%p_lt0" "%r_ltid" "0"))
                     (cat "  " (isa/ternary 'setp.eq.u32 "%p_is_prod" "%r_wg" "2"))
                     (cat "  " (isa/ternary 'setp.eq.u32 "%p_is_wg1" "%r_wg" "1"))
                     (cat "\n" "  " (isa/binary 'mov.u32 "%r_sm" "dyn_smem") " " (isa/ternary 'add.u32 "%r_sm" "%r_sm" "1023") " " (isa/ternary 'and.b32 "%r_sm" "%r_sm" "0xfffffc00"))
                     (cat "  " (isa/binary 'mov.u32 "%r_mb" "mbar"))
                     (cat "  " (isa/guard "!%p_t0" (isa/unary 'bra "L_MB_INIT_DONE")))
                     (cat "  " (isa/binary 'mbarrier.init.shared::cta.b64 "[%r_mb+0]" "1"))
-                    (cat "  " (isa/binary 'mbarrier.init.shared::cta.b64 "[%r_mb+24]" "256"))
+                    (cat "  " (isa/binary 'mbarrier.init.shared::cta.b64 "[%r_mb+32]" "2"))
                     (cat "  " (isa/binary 'mbarrier.init.shared::cta.b64 "[%r_mb+8]" "1"))
-                    (cat "  " (isa/binary 'mbarrier.init.shared::cta.b64 "[%r_mb+32]" "256"))
+                    (cat "  " (isa/binary 'mbarrier.init.shared::cta.b64 "[%r_mb+40]" "2"))
                     (cat "  " (isa/binary 'mbarrier.init.shared::cta.b64 "[%r_mb+16]" "1"))
-                    (cat "  " (isa/binary 'mbarrier.init.shared::cta.b64 "[%r_mb+40]" "256"))
+                    (cat "  " (isa/binary 'mbarrier.init.shared::cta.b64 "[%r_mb+48]" "2"))
+                    (cat "  " (isa/binary 'mbarrier.init.shared::cta.b64 "[%r_mb+24]" "1"))
+                    (cat "  " (isa/binary 'mbarrier.init.shared::cta.b64 "[%r_mb+56]" "2"))
                     "L_MB_INIT_DONE:"
                     (cat "  " (isa/nullary 'fence.mbarrier_init.release.cluster))
                     (cat "  " (isa/unary 'bar.sync "0"))

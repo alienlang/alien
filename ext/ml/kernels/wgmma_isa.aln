@@ -137,7 +137,7 @@
   ;; Control-flow labels and immediate barrier slots.
   (def unary ((op sym) (a str)) -> str
     (case op
-      ((bar.sync bra cp.async.wait_group wgmma.wait_group.sync.aligned) (cat (str op) " " (operand a) ";"))
+      ((bar.sync bar.warp.sync bra cp.async.wait_group wgmma.wait_group.sync.aligned) (cat (str op) " " (operand a) ";"))
       (else (error "invalid unary opcode"))))
 
   ;; Two operands: loads/stores, moves, conversions and unary math.
@@ -145,10 +145,10 @@
     (case op
       ((clz.b32 cvt.rn.bf16.f32 cvt.u32.u16 cvt.u32.u64 cvt.u64.s32 cvt.u64.u32 cvta.param.u64
         ex2.approx.ftz.f32 ld.global.b16 ld.global.f32 ld.global.s32 ld.global.u16 ld.global.u8
-        ld.param.f32 ld.param.s32 ld.param.u64 ld.shared.b32 ld.shared.u8 lg2.approx.f32
+        ld.param.f32 ld.param.s32 ld.param.u64 ld.shared.b32 ld.shared.u8 ld.shared.v4.b32 lg2.approx.f32
         mbarrier.arrive.shared::cta.b64 mbarrier.init.shared::cta.b64 mov.b16 mov.b32 mov.b64 mov.f32
-        mov.u32 mov.u64 not.pred rcp.approx.ftz.f32 rcp.rn.f32 st.global.b16 st.global.b32 st.global.f32
-        st.global.u8 st.global.v2.f32 st.shared.b16 st.shared.b32 st.shared.u8 st.shared.v4.b32)
+        mov.u32 mov.u64 not.pred rcp.approx.ftz.f32 rcp.rn.f32 st.global.b16 st.global.b32 st.global.cs.v4.b32
+        st.global.f32 st.global.u8 st.global.v2.f32 st.shared.b16 st.shared.b32 st.shared.u8 st.shared.v4.b32)
        (cat (str op) " " (operand a) ", " (operand b) ";"))
       (else (error "invalid binary opcode"))))
 
