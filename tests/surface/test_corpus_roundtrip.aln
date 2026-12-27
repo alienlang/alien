@@ -391,6 +391,16 @@
               (eq (at tr 0) 'ok) (sx/ast-exact-eq (parse-lisp src) (parse-lisp (at (at tr 1) 0))))
          (cat "container union types print as generics, got " al) fails)))
 
+;; Comments on their own lines before a module's closing brace stay there, and same-line ones stay on their line.
+(def- test-module-closing-comments ((fails i64)) -> i64 (!io !try)
+  (let* ((al0 (cat "module m {\n  // lead\n  fn f() -> i64 { 1 } // same line\n\n"
+                   "  fn g() -> i64 { 2 }\n  // own line\n\n  /// own doc\n}\n\n"
+                   "module n {\n  fn h() -> i64 { 3 } // same\n  // own\n}\n"))
+         (tr (sp/transpile-al al0 "close.alh" "close.aln"))
+         (pr (if (eq (at tr 0) 'ok) (spr/from-aln (at (at tr 1) 0)) tr)))
+    (chk (and (eq (at pr 0) 'ok) (equal (at pr 1) (s/replace-all al0 "/// own doc" "//; own doc")))
+         (cat "module closing comments keep their lines, got " (str (at pr 1))) fails)))
+
 ;; Entrypoint running corpus sweep, differential execution, trivia/pragma, capped depth/comment, and property tests.
 (def main () -> i64 (!io !fs !exec !try)
   (let* ((f1 (test-corpus-sweep 0))
@@ -403,7 +413,7 @@
                    (test-r5-hoist-pragma-and-nodup td fd)))))
          (f3 (test-trivia-and-pragmas f2))
          (f4 (test-gen-prop 0 60 1337 f3))
-         (f5 (test-container-union-print (test-module-blank-fixed-point (test-option-a-roundtrip-and-wrap f4)))))
+         (f5 (test-module-closing-comments (test-container-union-print (test-module-blank-fixed-point (test-option-a-roundtrip-and-wrap f4))))))
     (if (fx= f5 0)
       (progn (print "[PASS] test_corpus_roundtrip") 0)
       (progn (print-err (cat "[FAIL] test_corpus_roundtrip: " (str f5) " failure(s)")) 1))))

@@ -1288,6 +1288,19 @@
   (def- drop-lead-blanks ((cs list)) -> list
     (if (and (pairp cs) (eq (at (car cs) 2) 'blank)) (drop-lead-blanks (cdr cs)) cs))
 
+  ;; Returns the first byte after spaces and tabs in s[i..n), or LF at the end.
+  (def- next-visible-byte ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) 10
+      (let ((b (byte s i))) (if (or (fx= b 32) (fx= b 9)) (next-visible-byte s (fx+ i 1) n) b))))
+
+  ;; Prints comments after module member m, keeping one that sits on its own line before the closing ')' on its own line.
+  (def- print-member-trail ((m any) (indent i64) (orig-src (? str))) -> str
+    (let ((cs (sx/snode-trail m)))
+      (if (or (null orig-src) (not (has-nonblank-comment-p cs))
+              (fx= (next-visible-byte orig-src (sx/snode-end m) (len orig-src)) 59))
+        (ph/print-trail-comments cs indent)
+        (let ((own (ph/print-comments cs indent nil))) (cat "\n" (sub own 0 (fx- (len own) 1)))))))
+
   ;; Prints module body members as ropes with leading/trailing comments and verbatim sexp fallback.
   (def- print-module-members ((ms list) (indent i64) (orig-src (? str)) (acc list)) -> (? list)
     (if (null ms)
@@ -1295,7 +1308,7 @@
       (let* ((m (car ms))
              (lead-cs (if (null acc) (sx/snode-lead m) (drop-lead-blanks (sx/snode-lead m))))
              (lead (ph/print-comments lead-cs indent (is-def-node-p m)))
-             (trail (ph/print-trail-comments (sx/snode-trail m) indent))
+             (trail (print-member-trail m indent orig-src))
              (body (if (node-needs-verbatim-sexp-p m)
                      (ph/print-sexp-escape (node-verbatim m orig-src))
                      (let ((p (print-top-form m indent orig-src)))
