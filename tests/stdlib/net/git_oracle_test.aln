@@ -759,6 +759,18 @@
     (and _k1 _k2 _k3 _k4 _k5 _k6 (check-refs-match git-bin wt names)
          (check-revs-match git-bin wt (open-or-die wt) revs))))
 
+;; Git never looks up FETCH_HEAD or MERGE_HEAD in packed-refs, but it does so for every other absent root ref.
+(def- test-packed-root-refs ((git-bin str) (td str)) -> bool (!io !fs !exec !try)
+  (let* ((r (sh/path-join td "repo_packed_root"))
+         (_mk (sh/mkdir-p r))
+         (_i (git-cmd git-bin r (list "init" "-q" "-b" "main") "1700005100" ""))
+         (_c0 (commit-file git-bin r "0" "1700005100"))
+         (oid (chomp (git-cmd git-bin r (list "rev-parse" "HEAD") "1700005100" "")))
+         (_w (write-file (sh/path-join r ".git/packed-refs")
+                         (cat oid " CHERRY_PICK_HEAD\n" oid " FETCH_HEAD\n" oid " MERGE_HEAD\n" oid " ORIG_HEAD\n"
+                              oid " refs/heads/p\n"))))
+    (check-revs-match git-bin r (open-or-die r) (list "FETCH_HEAD" "MERGE_HEAD" "CHERRY_PICK_HEAD" "ORIG_HEAD" "p"))))
+
 ;; Point branch name at HEAD for every name.
 (def- branch-each ((git-bin str) (dir str) (names (list str))) -> bool (!io !exec)
   (if (null names)
@@ -894,7 +906,7 @@
          (_p8 (and (test-shallow-clone git-bin td) (test-shallow-commit-headers git-bin td) (test-shallow-file-format git-bin td)))
          (_p9 (test-skip-hash-index git-bin td))
          (_p10 (test-pseudo-refs git-bin td))
-         (_p11 (test-per-worktree-refs git-bin td))
+         (_p11 (and (test-per-worktree-refs git-bin td) (test-packed-root-refs git-bin td)))
          (_p12 (test-branch-named-like-git-file git-bin td))
          (_p13 (test-symlinked-submodule git-bin td))
          (_p14 (test-split-index git-bin td)))
