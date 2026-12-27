@@ -164,21 +164,24 @@
   (def openapi-spec-new ((title str) (version str) (desc str)) -> OpenApiSpec
     (make-openapispec title version desc nil nil nil nil))
 
+  ;; xs with x at its end.
+  (def- (snoc a) ((xs (list a)) (x a)) -> (list a) (append xs (cons x nil)))
+
   ;; Append a server base URL.
   (def openapi-add-server ((s OpenApiSpec) (url str)) -> OpenApiSpec
-    (openapispec-with-servers s (reverse (cons url (reverse (openapispec-servers s))))))
+    (openapispec-with-servers s (snoc (openapispec-servers s) url)))
 
   ;; Append a component schema.
   (def openapi-add-schema ((s OpenApiSpec) (sc OaSchema)) -> OpenApiSpec
-    (openapispec-with-schemas s (reverse (cons sc (reverse (openapispec-schemas s))))))
+    (openapispec-with-schemas s (snoc (openapispec-schemas s) sc)))
 
   ;; Append a security scheme.
   (def openapi-add-security ((s OpenApiSpec) (sec OaSecScheme)) -> OpenApiSpec
-    (openapispec-with-security s (reverse (cons sec (reverse (openapispec-security s))))))
+    (openapispec-with-security s (snoc (openapispec-security s) sec)))
 
   ;; Append a REST route.
   (def openapi-add-route ((s OpenApiSpec) (r OpenApiRoute)) -> OpenApiSpec
-    (openapispec-with-routes s (reverse (cons r (reverse (openapispec-routes s))))))
+    (openapispec-with-routes s (snoc (openapispec-routes s) r)))
 
   ;; Find the binding for method name m.
   (def- find-bind ((bs (list OaRpcBind)) (m str)) -> (? OaRpcBind)
@@ -256,9 +259,20 @@
   (def- canon-param ((s str)) -> str
     (let ((n (if (fx> (len s) 64) 64 (len s)))) (if (fx= n 0) "param" (param-loop s 0 n (strbuf-new n)))))
 
+  ;; First name base, base_2, base_3, ... that is not in used, and neither is what comes with it: the with- setter of a
+  ;; field (kind 1), or the -request and -parse functions of an operation (kind 2).
+  (def- first-free ((base str) (used (map str bool)) (kind i64) (k i64)) -> str
+    (let ((c (if (fx= k 1) base (cat base "_" (str k)))))
+      (if (or (has used c) (and (fx= kind 1) (has used (cat "with-" c)))
+              (and (fx= kind 2) (or (has used (cat c "-request")) (has used (cat c "-parse")))))
+        (first-free base used kind (fx+ k 1)) c)))
+
   ;; First name base, base_2, base_3, ... not yet in used.
-  (def- unique-name ((base str) (used (map str bool)) (k i64)) -> str
-    (let ((c (if (fx= k 1) base (cat base "_" (str k))))) (if (has used c) (unique-name base used (fx+ k 1)) c)))
+  (def- unique-name ((base str) (used (map str bool))) -> str (first-free base used 0 1))
+
+  ;; used with every name of xs.
+  (def- mark ((used (map str bool)) (xs (list str))) -> (map str bool)
+    (if (null xs) used (mark (put used (car xs) t) (cdr xs))))
 
   ;; Doc text for code comments: printable ASCII only (others ' '), "*/" broken up, at most 300 bytes.
   (def- comment-loop ((s str) (i i64) (n i64) (prev i64) (sb !strbuf)) -> str
@@ -316,9 +330,10 @@
   (def- method-canon ((m str)) -> str
     (let ((l (string-downcase m)))
       (if (or (equal l "get") (equal l "post") (equal l "put") (equal l "patch") (equal l "delete")
-              (equal l "head") (equal l "options"))
-        l
-        "")))
+              (equal l "head") (equal l "options")) l "")))
+
+  ;; True iff the lowercase method m has no request body.
+  (def- safe-method-p ((m str)) -> bool (or (equal m "get") (equal m "head")))
 
   ;; Quote s for a POSIX shell ('...' with ' as '\'', bytes outside 32..126 -> ' ') when sh, else as an Alien string
   ;; literal (controls -> ' ').
@@ -361,16 +376,16 @@
 
   ;; Deduplicate schemas by canonical name (first wins), renaming each to its canonical name.
   (def- norm-schemas ((xs (list OaSchema)) (seen (map str bool)) (acc (list OaSchema)))
-    -> (pair (list OaSchema) (map str bool))
-    (if (null xs) (cons (reverse acc) seen)
+    -> (values (list OaSchema) (map str bool))
+    (if (null xs) (values (reverse acc) seen)
       (let ((c (openapi-schema-name (oaschema-name (car xs)))))
         (if (has seen c) (norm-schemas (cdr xs) seen acc)
           (norm-schemas (cdr xs) (put seen c t) (cons (oaschema-with-name (car xs) c) acc))))))
 
   ;; Deduplicate security schemes by canonical name (first wins).
   (def- norm-secs ((xs (list OaSecScheme)) (m (map str OaSecKind)) (acc (list OaSecScheme)))
-    -> (pair (list OaSecScheme) (map str OaSecKind))
-    (if (null xs) (cons (reverse acc) m)
+    -> (values (list OaSecScheme) (map str OaSecKind))
+    (if (null xs) (values (reverse acc) m)
       (let ((c (openapi-ident (oasecscheme-name (car xs)) "auth")))
         (if (has m c) (norm-secs (cdr xs) m acc)
           (norm-secs (cdr xs) (put m c (oasecscheme-kind (car xs))) (cons (oasecscheme-with-name (car xs) c) acc))))))
@@ -378,15 +393,17 @@
   ;; Location keyword.
   (def- loc-str ((l OaParamIn)) -> str (match l ((InPath) "path") ((InQuery) "query") ((InHeader) "header")))
 
+  ;; True iff p is a path parameter.
+  (def- path-param-p ((p OaParam)) -> bool (match (oaparam-loc p) ((InPath) t) (_ nil)))
+
   ;; Canonical params (dedup by location+name, path params required) plus undeclared path variables.
   (def- norm-params ((ps (list OaParam)) (seen (map str bool)) (acc (list OaParam)))
-    -> (pair (list OaParam) (map str bool))
-    (if (null ps) (cons acc seen)
-      (let* ((p (car ps)) (nm (canon-param (oaparam-name p))) (k (cat (loc-str (oaparam-loc p)) ":" nm))
-             (path-p (match (oaparam-loc p) ((InPath) t) (_ nil))))
+    -> (values (list OaParam) (map str bool))
+    (if (null ps) (values acc seen)
+      (let* ((p (car ps)) (nm (canon-param (oaparam-name p))) (k (cat (loc-str (oaparam-loc p)) ":" nm)))
         (if (has seen k) (norm-params (cdr ps) seen acc)
           (norm-params (cdr ps) (put seen k t)
-            (cons (make-oaparam nm (oaparam-loc p) (oaparam-ty p) (or path-p (oaparam-required p)) (oaparam-desc p)) acc))))))
+            (cons (oaparam-with-required (oaparam-with-name p nm) (or (oaparam-required p) (path-param-p p))) acc))))))
 
   ;; Add string path params for template variables without a declaration.
   (def- add-path-vars ((parts (list PathPart)) (seen (map str bool)) (acc (list OaParam))) -> (list OaParam)
@@ -405,11 +422,10 @@
       (let* ((r (car rs)) (m (method-canon (openapiroute-method r))) (parts (parse-path (openapiroute-path r)))
              (key (parts-key-loop parts nil)) (sk (cat m " " key)))
         (if (or (fx= (len m) 0) (has seen sk)) (norm-routes (cdr rs) seen ops acc)
-          (let* ((op (unique-name (openapi-ident (openapiroute-op-id r) (openapi-ident (cat m "_" key) "op")) ops 1))
-                 ((s0 (map str bool)) (map)) (np (norm-params (openapiroute-params r) s0 nil))
-                 (params (add-path-vars parts (cdr np) (car np))))
-            (norm-routes (cdr rs) (put seen sk t) (put ops op t)
-              (cons (make-nroute r m op key parts params) acc)))))))
+          (let ((op (unique-name (openapi-ident (openapiroute-op-id r) (openapi-ident (cat m "_" key) "op")) ops)))
+            (bind ((ps (list OaParam)) (have (map str bool))) (norm-params (openapiroute-params r) (map) nil)
+              (norm-routes (cdr rs) (put seen sk t) (put ops op t)
+                (cons (make-nroute r m op key parts (add-path-vars parts have ps)) acc))))))))
 
   ;; Build O(1) operation-id -> OaOpMeta lookup map in one O(M) pass (opts-error guarantees unique ids).
   (def- index-op-meta ((ms (list OaOpMeta)) (acc (map str OaOpMeta))) -> (map str OaOpMeta)
@@ -417,10 +433,13 @@
 
   ;; Canonicalize a whole spec once for every emitter.
   (def- normalize ((s OpenApiSpec) (opts OaEmitOpts)) -> NSpec
-    (let* (((s0 (map str bool)) (map)) ((k0 (map str OaSecKind)) (map)) ((m0 (map str OaOpMeta)) (map))
-           (sch (norm-schemas (openapispec-schemas s) s0 nil)) (secs (norm-secs (openapispec-security s) k0 nil)))
-      (make-nspec s (car sch) (cdr sch) (car secs) (cdr secs) (norm-routes (openapispec-routes s) s0 s0 nil)
-        opts (index-op-meta (oaemitopts-op-meta opts) m0))))
+    (bind ((sch (list OaSchema)) (known (map str bool))) (norm-schemas (openapispec-schemas s) (map) nil)
+      (bind ((secs (list OaSecScheme)) (kinds (map str OaSecKind))) (norm-secs (openapispec-security s) (map) nil)
+        (make-nspec s sch known secs kinds (norm-routes (openapispec-routes s) (map) (map) nil)
+          opts (index-op-meta (oaemitopts-op-meta opts) (map))))))
+
+  ;; Method of nr in upper case.
+  (def- method-up ((nr NRoute)) -> str (bytes-ascii-upcase (nroute-method nr)))
 
   ;; Find the wire contract for a normalized route in O(1), if explicitly supplied.
   (def- route-meta ((ns NSpec) (nr NRoute)) -> (? OaOpMeta) (get (nspec-meta-map ns) (nroute-op nr)))
@@ -458,7 +477,7 @@
     (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (sort-code-runs (merge-code-pairs runs nil)))))
 
   ;; Sort and deduplicate a list of HTTP status codes in ascending numeric order in O(N log N) time and O(1) stack.
-  (def- sort-dedup-codes ((xs (list i64)) (_acc (list i64))) -> (list i64) (sort-code-runs (code-runs-init xs nil)))
+  (def- sort-dedup-codes ((xs (list i64))) -> (list i64) (sort-code-runs (code-runs-init xs nil)))
 
   ;; Reject invalid, orphaned or duplicate metadata before any emitter can use it.
   (def- opts-error ((ms (list OaOpMeta)) (methods (map str str)) (known (map str bool)) (seen (map str bool))) -> (? str)
@@ -478,7 +497,10 @@
 
   ;; Validate the per-operation options using the same canonical IDs as the emitters.
   (def openapi-validate-opts ((spec OpenApiSpec) (opts OaEmitOpts)) -> (res/Result bool str)
-    (let ((e (normalized-opts-error (normalize spec opts)))) (if (null e) (res/Ok t) (res/Err e))))
+    (error->result (normalized-opts-error (normalize spec opts))))
+
+  ;; Ok unless there is an error.
+  (def- error->result ((e (? str))) -> (res/Result bool str) (if (null e) (res/Ok t) (res/Err e)))
 
   ;; No additional restrictions apply to legacy specs without explicitly supplied contracts.
   (def- normalized-opts-error ((ns NSpec)) -> (? str)
@@ -495,7 +517,7 @@
 
   ;; Resolved JSON request body schema of a route (never for GET/HEAD), else nil.
   (def- route-body ((ns NSpec) (nr NRoute)) -> (? str)
-    (if (or (equal (nroute-method nr) "get") (equal (nroute-method nr) "head")) nil
+    (if (safe-method-p (nroute-method nr)) nil
       (resolve-schema ns (openapiroute-req-schema (nroute-route nr)))))
 
   ;; Resolved security scheme (canonical name . kind) of a route, else nil.
@@ -532,14 +554,16 @@
 
   ;; Scalar spelling per output column: 0 JSON Schema, 1 TypeScript, 2 Alien, 3 docs, 4 example JSON value.
   (def- scalar-name ((ty OaType) (col i64)) -> str
-    (at (match ty
-          ((OaString) (list "{\"type\":\"string\"}" "string" "str" "string" "\"string\""))
-          ((OaInteger) (list "{\"type\":\"integer\",\"format\":\"int64\"}" "number" "i64" "integer" "0"))
-          ((OaNumber) (list "{\"type\":\"number\",\"format\":\"double\"}" "number" "f64" "number" "0.0"))
-          ((OaBoolean) (list "{\"type\":\"boolean\"}" "boolean" "bool" "boolean" "false"))
-          ((OaAny) (list "{}" "unknown" "str" "any" "null"))
-          ((OaRef _) (list "{}" "unknown" "str" "object" "{}")))
-        col))
+    (match ty
+      ((OaString) (nth-of col "{\"type\":\"string\"}" "string" "str" "string" "\"string\""))
+      ((OaInteger) (nth-of col "{\"type\":\"integer\",\"format\":\"int64\"}" "number" "i64" "integer" "0"))
+      ((OaNumber) (nth-of col "{\"type\":\"number\",\"format\":\"double\"}" "number" "f64" "number" "0.0"))
+      ((OaBoolean) (nth-of col "{\"type\":\"boolean\"}" "boolean" "bool" "boolean" "false"))
+      ((OaAny) (nth-of col "{}" "unknown" "str" "any" "null"))
+      ((OaRef _) (nth-of col "{}" "unknown" "str" "object" "{}"))))
+
+  ;; Text number col of the five.
+  (def- nth-of ((col i64) (a str) (b str) (c str) (d str) (e str)) -> str (case col (0 a) (1 b) (2 c) (3 d) (else e)))
 
   ;; JSON Schema for a possibly-array type with an optional description.
   (def- type-json ((ty OaType) (arr bool) (desc str) (ns NSpec)) -> str
@@ -657,9 +681,8 @@
            (extra (if (null m) nil (oaopmeta-extra-statuses m)))
            (raw-codes (append (oaemitopts-base-errors opts) (if secured (oaemitopts-auth-errors opts) nil)
                         (if (null rq) nil (oaemitopts-body-errors opts)) extra))
-           (codes (if (null raw-codes) nil (sort-dedup-codes raw-codes nil)))
-           (safe-p (or (equal (nroute-method nr) "get") (equal (nroute-method nr) "head")))
-           ((seen0 (map i64 bool)) (map)) (seen (put (if safe-p seen0 (put seen0 304 t)) code t)))
+           (codes (sort-dedup-codes raw-codes))
+           ((seen0 (map i64 bool)) (map)) (seen (put (if (safe-method-p (nroute-method nr)) seen0 (put seen0 304 t)) code t)))
       (cat ",\"responses\":{\"" (str code) "\":{\"description\":" (json/quote-str (success-reason code))
            (if (null m) (if (null rs) "" (cat ",\"content\":" (content-json rs))) (success-content ns m))
            "}" (errors-json codes ns seen nil) ",\"default\":{\"description\":\"Error\"}}")))
@@ -681,10 +704,10 @@
 
   ;; Group normalized routes by canonical path key in O(R), preserving first-seen key order and route order.
   (def- group-path-routes ((rs (list NRoute)) (order (list str)) (groups (map str (list NRoute))))
-    -> (pair (list str) (map str (list NRoute)))
-    (if (null rs) (cons (reverse order) groups)
-      (let* ((nr (car rs)) (key (nroute-key nr)) (seen (has groups key)) (prev (if seen (get groups key) nil)))
-        (group-path-routes (cdr rs) (if seen order (cons key order)) (put groups key (cons nr prev))))))
+    -> (values (list str) (map str (list NRoute)))
+    (if (null rs) (values (reverse order) groups)
+      (let* ((nr (car rs)) (key (nroute-key nr)) (prev (get-or groups key nil)))
+        (group-path-routes (cdr rs) (if (null prev) (cons key order) order) (put groups key (cons nr prev))))))
 
   ;; Emit every operation in one path's grouped route list in route order.
   (def- emit-group-ops! ((sb !strbuf) (ns NSpec) (ops (list NRoute)) (first bool)) -> !strbuf
@@ -700,8 +723,8 @@
 
   ;; Emit the paths object grouping operations by path key (first appearance order, no duplicate keys) in O(R).
   (def- paths-json! ((sb !strbuf) (ns NSpec) (rs (list NRoute))) -> !strbuf
-    (let* (((g0 (map str (list NRoute))) (map)) (g (group-path-routes rs nil g0)))
-      (paths-json-loop! sb ns (car g) (cdr g) t)))
+    (bind ((keys (list str)) (groups (map str (list NRoute)))) (group-path-routes rs nil (map))
+      (paths-json-loop! sb ns keys groups t)))
 
   ;; Emit the servers array.
   (def- servers-json ((xs (list str)) (acc (list str))) -> str
@@ -766,7 +789,7 @@
     -> (list (pair OaParam str))
     (if (null ps) (reverse acc)
       (let* ((p (car ps)) (nm (oaparam-name p))
-             (k (if (has used nm) (unique-name (cat nm "_" (loc-str (oaparam-loc p))) used 1) nm)))
+             (k (if (has used nm) (unique-name (cat nm "_" (loc-str (oaparam-loc p))) used) nm)))
         (ts-param-keys (cdr ps) (put used k t) (cons (cons p k) acc)))))
 
   ;; TS params object type for an operation's keyed parameters.
@@ -777,13 +800,12 @@
           (cons (cat (json/quote-str (cdr (car ks))) (if (oaparam-required p) ": " "?: ")
                      (ts-base-type (oaparam-ty p) known)) acc)))))
 
-  ;; Params-object key of path variable v (v itself when no path param matches).
-  (def- ts-path-key ((ks (list (pair OaParam str))) (v str)) -> str
+  ;; Name given to path variable v in ks, or other if it is no parameter.
+  (def- path-key ((ks (list (pair OaParam str))) (v str) (other str)) -> str
     (cond
-      ((null ks) v)
-      ((and (equal (oaparam-name (car (car ks))) v) (match (oaparam-loc (car (car ks))) ((InPath) t) (_ nil)))
-       (cdr (car ks)))
-      (t (ts-path-key (cdr ks) v))))
+      ((null ks) other)
+      ((and (equal (oaparam-name (car (car ks))) v) (path-param-p (car (car ks)))) (cdr (car ks)))
+      (t (path-key (cdr ks) v other))))
 
   ;; TS expression building the request path from literal parts and encoded params.
   (def- ts-path-expr ((parts (list PathPart)) (ks (list (pair OaParam str))) (acc (list str))) -> str
@@ -791,7 +813,7 @@
       (ts-path-expr (cdr parts) ks
         (cons (match (car parts)
                 ((PLit t0) (json/quote-str t0))
-                ((PVar v) (cat "this.encodePathParam(params[" (json/quote-str (ts-path-key ks v)) "])")))
+                ((PVar v) (cat "this.encodePathParam(params[" (json/quote-str (path-key ks v v)) "])")))
               acc))))
 
   ;; TS statements copying query and header params (read by their unique key, sent under their wire name).
@@ -826,8 +848,7 @@
 
   ;; Accept the advertised media; bodyless and legacy operations keep the default header.
   (def- route-accept ((m (? OaOpMeta))) -> str
-    (if (or (null m) (equal (oa-media-normalize (oaopmeta-media m)) "")) "application/json"
-      (oa-media-normalize (oaopmeta-media m))))
+    (let ((x (if (null m) "" (oa-media-normalize (oaopmeta-media m))))) (if (equal x "") "application/json" x)))
 
   ;; Response checking mode: empty, any JSON type, or the exact advertised text type.
   (def- route-parser ((m (? OaOpMeta))) -> str
@@ -847,7 +868,7 @@
   ;; Collect all assigned primary TS method names so companion _with_headers helpers never collide with a route.
   (def- ts-reserve-primary ((rs (list NRoute)) (used (map str bool))) -> (map str bool)
     (if (null rs) used
-      (let ((nm (unique-name (nroute-op (car rs)) used 1))) (ts-reserve-primary (cdr rs) (put used nm t)))))
+      (let ((nm (unique-name (nroute-op (car rs)) used))) (ts-reserve-primary (cdr rs) (put used nm t)))))
 
   ;; Emit one async client method (or its _with_headers companion exposing status, ETag, and headers).
   (def- ts-one-method! ((sb !strbuf) (ns NSpec) (nr NRoute) (nm str) (shaped bool) (with-hdrs bool)) -> !strbuf
@@ -857,7 +878,7 @@
            (req-fn (if with-hdrs "this.requestWithHeaders<" "this.request<"))
            (args (cat (if (null ps) "" (cat "params: " (ts-params-type ks known nil)))
                       (if (null rq) "" (cat (if (null ps) "" ", ") "body: " rq))))
-           ((sb1 !strbuf) (push-all! sb (list "\n  /** " (bytes-ascii-upcase (nroute-method nr)) " " (comment-text (nroute-key nr))
+           ((sb1 !strbuf) (push-all! sb (list "\n  /** " (method-up nr) " " (comment-text (nroute-key nr))
                                           ": " (comment-text (openapiroute-summary r))
                                           (if with-hdrs " (with response status, ETag, and headers)" "") " */\n  async "
                                           nm "(" args "): Promise<" ret-t "> {\n    const query = new URLSearchParams();\n"
@@ -865,7 +886,7 @@
                                           (json/quote-str (if shaped (route-accept m) "application/json")) " };\n")))
            ((sb2 !strbuf) (ts-param-stmts! sb1 ks)))
       (push-all! sb2 (list (ts-auth-stmt (resolve-auth ns r)) "    return " req-fn rs-t ">("
-                       (json/quote-str (bytes-ascii-upcase (nroute-method nr))) ", "
+                       (json/quote-str (method-up nr)) ", "
                        (ts-path-expr (nroute-parts nr) ks nil) ", query, headers, "
                        (if (null rq) "undefined" "body")
                        (if shaped (cat ", " (json/quote-str (route-parser m))) "") ");\n  }\n"))))
@@ -874,15 +895,14 @@
   (def- ts-methods! ((sb !strbuf) (ns NSpec) (rs (list NRoute)) (used (map str bool))
                      (reserved (map str bool)) (shaped bool)) -> !strbuf
     (if (null rs) sb
-      (let* ((nr (car rs)) (nm (unique-name (nroute-op nr) used 1)) (hnm (cat nm "_with_headers"))
+      (let* ((nr (car rs)) (nm (unique-name (nroute-op nr) used)) (hnm (cat nm "_with_headers"))
              (emit-h (and shaped (not (has reserved hnm)))) ((sb1 !strbuf) (ts-one-method! sb ns nr nm shaped nil))
              ((sb2 !strbuf) (if emit-h (ts-one-method! sb1 ns nr hnm shaped t) sb1)))
         (ts-methods! sb2 ns (cdr rs) (put used nm t) (if emit-h (put reserved hnm t) reserved) shaped))))
 
   ;; Class member names the generated ApiClient already owns.
   (def- ts-member-seed ((shaped bool)) -> (map str bool)
-    (let* (((e (map str bool)) (map))
-           (base (put (put (put (put (put (put (put e "constructor" t) "request" t) "encodePathParam" t) "opts" t) "baseUrl" t) "fetchImpl" t) "__proto__" t)))
+    (let ((base (mark (map) (list "constructor" "request" "encodePathParam" "opts" "baseUrl" "fetchImpl" "__proto__"))))
       (if shaped (put base "requestWithHeaders" t) base)))
 
   ;; Fixed TS prelude: error type, options, and (when shaped) ApiResponse<T> exposing status, ETag, and headers.
@@ -1000,20 +1020,15 @@
     (let ((k (aln-sym name "field")))
       (if (or (equal k "nil") (equal k "t") (equal k "p") (equal k "with") (string-eq-at k 0 "with-")) (cat k "-f") k)))
 
-  ;; First field symbol base, base_2, base_3, ... whose getter and with- setter are both free in used.
-  (def- unique-field-sym ((base str) (used (map str bool)) (k i64)) -> str
-    (let ((c (if (fx= k 1) base (cat base "_" (str k)))))
-      (if (or (has used c) (has used (cat "with-" c))) (unique-field-sym base used (fx+ k 1)) c)))
-
   ;; Unique kebab field symbols, in field order, preventing getter vs with-setter collisions.
   (def- aln-field-syms-loop ((fs (list OaField)) (used (map str bool)) (acc (list str))) -> (list str)
     (if (null fs) (reverse acc)
-      (let ((fnm (unique-field-sym (aln-field-sym (oafield-name (car fs))) used 1)))
-        (aln-field-syms-loop (cdr fs) (put (put used fnm t) (cat "with-" fnm) t) (cons fnm acc)))))
+      (let ((fnm (first-free (aln-field-sym (oafield-name (car fs))) used 1 1)))
+        (aln-field-syms-loop (cdr fs) (mark used (list fnm (cat "with-" fnm))) (cons fnm acc)))))
 
   ;; Field symbols of a struct (shared by struct emission and the export list).
   (def- aln-field-syms ((fs (list OaField))) -> (list str)
-    (let (((e (map str bool)) (put (put (put (map) "p" t) "nil" t) "t" t))) (aln-field-syms-loop fs e nil)))
+    (aln-field-syms-loop fs (mark (map) (list "p" "nil" "t")) nil))
 
   ;; Accessor export names " <struct>-<field>...".
   (def- accessor-exports ((lower str) (syms (list str)) (acc (list str))) -> str
@@ -1037,7 +1052,7 @@
   (def- struct-name-free-p ((lo str) (fs (list str)) (used (map str bool))) -> bool
     (let ((mk (cat "make-" lo)) (pr (cat lo "-p")))
       (and (not (has used lo)) (not (has used mk)) (not (has used pr))
-           (struct-fields-free-p lo fs (put (put (put used lo t) mk t) pr t)))))
+           (struct-fields-free-p lo fs (mark used (list lo mk pr))))))
 
   ;; First lowercase struct prefix base, base_2, base_3, ... whose generated symbols are all free in used.
   (def- unique-struct-name ((base str) (fs (list str)) (used (map str bool)) (k i64)) -> str
@@ -1065,7 +1080,7 @@
   ;; Unique p-<name> argument symbols for params, as (param . sym) pairs.
   (def- aln-args ((ps (list OaParam)) (used (map str bool)) (acc (list (pair OaParam str)))) -> (list (pair OaParam str))
     (if (null ps) (reverse acc)
-      (let ((a (unique-name (cat "p-" (aln-sym (oaparam-name (car ps)) "param")) used 1)))
+      (let ((a (unique-name (cat "p-" (aln-sym (oaparam-name (car ps)) "param")) used)))
         (aln-args (cdr ps) (put used a t) (cons (cons (car ps) a) acc)))))
 
   ;; Parameter list text " (p-x str) (p-y (? str))".
@@ -1080,16 +1095,8 @@
       (aln-path-expr (cdr parts) as
         (cons (match (car parts)
                 ((PLit t0) (aln-lit t0))
-                ((PVar v) (cat "(api--path-seg " (aln-path-arg as v) ")")))
+                ((PVar v) (cat "(api--path-seg " (path-key as v "\"\"") ")")))
               acc))))
-
-  ;; Argument symbol of path variable v.
-  (def- aln-path-arg ((as (list (pair OaParam str))) (v str)) -> str
-    (cond
-      ((null as) "\"\"")
-      ((and (equal (oaparam-name (car (car as))) v) (match (oaparam-loc (car (car as))) ((InPath) t) (_ nil)))
-       (cdr (car as)))
-      (t (aln-path-arg (cdr as) v))))
 
   ;; Nested pair-list expression for params at location want, folded onto tail.
   (def- aln-pairs-expr ((as (list (pair OaParam str))) (want i64) (tail str)) -> str
@@ -1141,11 +1148,11 @@
       (let* ((nr (car rs)) (r (nroute-route nr)) (nm (car nms)) ((e (map str bool)) (map))
              (as (aln-args (nroute-params nr) (put e "p-body" t) nil)) (rq (route-body ns nr))
              (rs-c (resolve-schema ns (openapiroute-resp-schema r))) (m (route-meta ns nr))
-             (doc (cat (bytes-ascii-upcase (nroute-method nr)) " " (comment-text (nroute-key nr)))))
+             (doc (cat (method-up nr) " " (comment-text (nroute-key nr)))))
         (aln-ops! (push-all! sb (list "  ;; " doc ": " (comment-text (openapiroute-summary r))
                                   "\n  (def " nm "-request ((c ApiClient)" (aln-arg-decls as nil)
                                   (if (null rq) "" " (p-body str)") ") -> ApiRequest\n    (make-apirequest "
-                                  (aln-lit (bytes-ascii-upcase (nroute-method nr)))
+                                  (aln-lit (method-up nr))
                                   "\n      (api--with-query (cat (apiclient-base-url c) " (aln-path-expr (nroute-parts nr) as nil)
                                   ") " (aln-pairs-expr (reverse as) 1 "nil") ")\n      "
                                   (aln-pairs-expr (reverse as) 2 (aln-hdr-base (resolve-auth ns r) (not (null rq))
@@ -1169,20 +1176,18 @@
   ;; Record <lo>-<f> accessors and <lo>-with-<f> updaters of struct fields fs in used.
   (def- seed-fields ((lo str) (fs (list str)) (used (map str bool))) -> (map str bool)
     (if (null fs) used
-      (seed-fields lo (cdr fs) (put (put used (cat lo "-" (car fs)) t) (cat lo "-with-" (car fs)) t))))
+      (seed-fields lo (cdr fs) (mark used (list (cat lo "-" (car fs)) (cat lo "-with-" (car fs)))))))
 
   ;; Record a struct's type name, constructor, predicate and field symbols (lowercase struct prefix) in used.
   (def- seed-struct ((lo str) (fs (list str)) (used (map str bool))) -> (map str bool)
-    (seed-fields lo fs (put (put (put used lo t) (cat "make-" lo) t) (cat lo "-p") t)))
+    (seed-fields lo fs (mark used (list lo (cat "make-" lo) (cat lo "-p")))))
 
   ;; Reserved symbols defined by the generated client prelude (types, constructors, predicates, accessors, helpers).
   (def- aln-prelude-seed () -> (map str bool)
-    (let (((e (map str bool)) (map)))
-      (seed-struct "apirequest" (list "method" "url" "headers" "body")
-        (seed-struct "apiclient" (list "base-url" "token" "api-key")
-          (put (put (put (put (put (put (put (put (put (put e "result" t) "option" t)
-            "api--enc" t) "api--path-seg" t) "api--opt-pair" t) "api--query-join" t) "api--with-query" t)
-            "api--json-headers" t) "api--bearer" t) "api--json-body" t)))))
+    (seed-struct "apirequest" (list "method" "url" "headers" "body")
+      (seed-struct "apiclient" (list "base-url" "token" "api-key")
+        (mark (map) (list "result" "option" "api--enc" "api--path-seg" "api--opt-pair" "api--query-join" "api--with-query"
+                      "api--json-headers" "api--bearer" "api--json-body")))))
 
   ;; Every symbol the generated module defines besides ops: ApiClient, ApiRequest and each schema struct.
   (def- aln-sym-seed ((xs (list OaSchema)) (names (map str str)) (used (map str bool))) -> (map str bool)
@@ -1195,21 +1200,12 @@
   (def- aln-op-seed ((ns NSpec) (names (map str str))) -> (map str bool)
     (aln-sym-seed (nspec-schemas ns) names (aln-prelude-seed)))
 
-  ;; True iff op name c and its <c>-request / <c>-parse definitions collide with no generated symbol.
-  (def- op-name-free-p ((c str) (used (map str bool))) -> bool
-    (not (or (has used c) (has used (cat c "-request")) (has used (cat c "-parse")))))
-
-  ;; First op name base, base_2, base_3, ... whose definitions are all free.
-  (def- unique-op-name ((base str) (used (map str bool)) (k i64)) -> str
-    (let ((c (if (fx= k 1) base (cat base "_" (str k)))))
-      (if (op-name-free-p c used) c (unique-op-name base used (fx+ k 1)))))
-
   ;; Unique kebab op names in route order (shared by aln-ops! and the export list); used is seeded with every
   ;; struct, constructor, predicate and accessor symbol so <op>-request / <op>-parse never shadow one.
   (def- aln-op-names ((rs (list NRoute)) (used (map str bool)) (acc (list str))) -> (list str)
     (if (null rs) (reverse acc)
-      (let ((nm (unique-op-name (aln-sym (nroute-op (car rs)) "op") used 1)))
-        (aln-op-names (cdr rs) (put (put (put used nm t) (cat nm "-request") t) (cat nm "-parse") t) (cons nm acc)))))
+      (let ((nm (first-free (aln-sym (nroute-op (car rs)) "op") used 2 1)))
+        (aln-op-names (cdr rs) (mark used (list nm (cat nm "-request") (cat nm "-parse"))) (cons nm acc)))))
 
   ;; Op export entries.
   (def- aln-op-exports ((nms (list str)) (acc (list str))) -> str
@@ -1334,9 +1330,6 @@
         (example-json (cdr fs) (put seen (json-key (oafield-name f)) t)
           (cons (cat (json/quote-str (oafield-name f)) ":" (if (oafield-array f) (cat "[" v "]") v)) acc))))))
 
-  ;; Fresh empty name set.
-  (def- oaschema-seen () -> (map str bool) (let (((e (map str bool)) (map))) e))
-
   ;; Schema by canonical name.
   (def- find-schema ((xs (list OaSchema)) (c str)) -> (? OaSchema)
     (cond ((null xs) nil) ((equal (oaschema-name (car xs)) c) (car xs)) (t (find-schema (cdr xs) c))))
@@ -1345,8 +1338,8 @@
   (def- curl-example ((ns NSpec) (nr NRoute) (effective-origin str)) -> str
     (let* ((r (nroute-route nr)) (rq (route-body ns nr)) (sc (if (null rq) nil (find-schema (nspec-schemas ns) rq)))
            (au (resolve-auth ns r)) (base (base-url (nspec-spec ns)))
-           (safe (or (equal (nroute-method nr) "get") (equal (nroute-method nr) "head"))))
-      (cat "curl -X " (bytes-ascii-upcase (nroute-method nr)) " " (sh-quote (cat base (nroute-key nr)))
+           (safe (safe-method-p (nroute-method nr))))
+      (cat "curl -X " (method-up nr) " " (sh-quote (cat base (nroute-key nr)))
            " -H " (sh-quote (cat "Accept: " (route-accept (route-meta ns nr))))
            (if (null au) ""
              (match (cdr au)
@@ -1356,7 +1349,8 @@
                      (sh-quote (cat "Origin: " (if (equal effective-origin "") base effective-origin)))
                      (if safe "" " -H 'X-CSRF-Token: ...'")))
                (_ " -H \"Authorization: Bearer ${TOKEN}\"")))
-           (if (null sc) "" (cat " -H 'Content-Type: application/json' -d " (sh-quote (example-json (oaschema-fields sc) (oaschema-seen) nil)))))))
+           (if (null sc) "" (cat " -H 'Content-Type: application/json' -d "
+                                 (sh-quote (example-json (oaschema-fields sc) (map) nil)))))))
 
   ;; Schema reference line linking to its documentation anchor.
   (def- hb-schema-ref ((b html/SafeHtmlBuilder) (label str) (c (? str))) -> html/SafeHtmlBuilder
@@ -1367,7 +1361,8 @@
   (def- hb-endpoint ((b html/SafeHtmlBuilder) (ns NSpec) (nr NRoute) (origin str)) -> html/SafeHtmlBuilder
     (let* ((r (nroute-route nr)) (au (resolve-auth ns r)) (rpc (openapiroute-rpc r))
            (b1 (html/html-sb-attr (hb-open-id b 'article (cat "op-" (nroute-op nr))) 'class "endpoint"))
-           (b2 (html/html-sb-close (hb-el (html/html-sb-text (hb-el-c (html/html-sb-open b1 'h3) 'code "method" (bytes-ascii-upcase (nroute-method nr))) " ")
+           (b2 (html/html-sb-close (hb-el (html/html-sb-text (hb-el-c (html/html-sb-open b1 'h3) 'code "method"
+                                                                                     (method-up nr)) " ")
                                      'code (nroute-key nr))))
            (b3 (hb-el (hb-p-opt (hb-p-opt b2 (openapiroute-summary r)) (openapiroute-desc r))
                  'p (cat "operationId: " (nroute-op nr) ". Auth: " (if (null au) "none" (car au)))))
@@ -1401,7 +1396,7 @@
     (if (null rs) b
       (let ((nr (car rs)))
         (hb-nav-items (html/html-sb-close (hb-link (html/html-sb-open b 'li) (cat "#u-op-" (nroute-op nr))
-                                            (cat (bytes-ascii-upcase (nroute-method nr)) " " (nroute-key nr))))
+                                            (cat (method-up nr) " " (nroute-key nr))))
           (cdr rs)))))
 
   ;; Field table rows of a schema.
@@ -1482,7 +1477,7 @@
           ((not (equal (canon-param nm) nm)) (cat "openapi: invalid parameter name " (comment-text nm)))
           ((has seen k) (cat "openapi: duplicate parameter " nm))
           ((not (type-ok-p (oaparam-ty p) known)) "openapi: unresolved parameter schema reference")
-          ((and (match (oaparam-loc p) ((InPath) t) (_ nil)) (fx< (string-find key (cat "{" nm "}") 0) 0))
+          ((and (path-param-p p) (fx< (string-find key (cat "{" nm "}") 0) 0))
            (cat "openapi: path parameter " nm " not in path"))
           (t (params-error (cdr ps) key known (put seen k t)))))))
 
@@ -1494,7 +1489,7 @@
                       (seen (map str bool)) (ops (map str bool))) -> (? str)
     (if (null rs) nil
       (let* ((r (car rs)) (m (method-canon (openapiroute-method r))) (p (openapiroute-path r))
-             (op (openapiroute-op-id r)) ((e (map str bool)) (map))
+             (op (openapiroute-op-id r)) (k (cat m " " p)) ((e (map str bool)) (map))
              (pe (params-error (openapiroute-params r) p known e)) (a (openapiroute-auth r)))
         (cond
           ((fx= (len m) 0) (cat "openapi: invalid HTTP method " (comment-text (openapiroute-method r))))
@@ -1502,16 +1497,16 @@
            (cat "openapi: protocol-relative path " (comment-text p)))
           ((or (not (equal (openapi-canonical-path p) p)) (fx> (len p) 2048))
            (cat "openapi: invalid path " (comment-text p)))
-          ((has seen (cat m " " p)) (cat "openapi: duplicate route " m " " p))
+          ((has seen k) (cat "openapi: duplicate route " k))
           ((not (equal (openapi-ident op "") op)) (cat "openapi: invalid operationId " (comment-text op)))
           ((has ops op) (cat "openapi: duplicate operationId " op))
-          ((and (not (null (openapiroute-req-schema r))) (or (equal m "get") (equal m "head")))
+          ((and (not (null (openapiroute-req-schema r))) (safe-method-p m))
            (cat "openapi: GET/HEAD operation " op " must not declare a request body"))
           ((not (null pe)) pe)
           ((not (opt-ref-ok-p (openapiroute-req-schema r) known)) (cat "openapi: unresolved request schema in " op))
           ((not (opt-ref-ok-p (openapiroute-resp-schema r) known)) (cat "openapi: unresolved response schema in " op))
           ((and (not (null a)) (not (has secs a))) (cat "openapi: unknown security scheme in " op))
-          (t (routes-error (cdr rs) known secs (put seen (cat m " " p) t) (put ops op t)))))))
+          (t (routes-error (cdr rs) known secs (put seen k t) (put ops op t)))))))
 
   ;; True iff u passes html-safe-url unchanged and has no space/control/quote/angle/backtick bytes.
   (def- safe-url-p ((u str)) -> bool
@@ -1556,12 +1551,13 @@
            (t (infra-error nil (cdr secs) (put seen nm t))))))))
 
   ;; Strict validation: canonical identifiers, unique names/routes/operationIds, resolved references, safe URLs.
-  (def openapi-validate ((spec OpenApiSpec)) -> (res/Result bool str)
-    (let* ((ns (normalize spec (oa-emit-default))) ((e (map str bool)) (map))
-           (se (schemas-error (openapispec-schemas spec) (nspec-known ns) e))
-           (ie (infra-error (openapispec-servers spec) (openapispec-security spec) e))
-           (re (routes-error (openapispec-routes spec) (nspec-known ns) (nspec-sec-map ns) e e)))
-      (cond
-        ((or (fx= (len (openapispec-title spec)) 0) (fx= (len (openapispec-version spec)) 0))
-         (res/Err "openapi: title and version are required"))
-        (t (let ((err (or se ie re))) (if (null err) (res/Ok t) (res/Err err))))))))
+  (def openapi-validate ((spec OpenApiSpec)) -> (res/Result bool str) (error->result (spec-error spec)))
+
+  ;; First error of spec, or nil.
+  (def- spec-error ((spec OpenApiSpec)) -> (? str)
+    (let ((ns (normalize spec (oa-emit-default))) ((e (map str bool)) (map)))
+      (if (or (fx= (len (openapispec-title spec)) 0) (fx= (len (openapispec-version spec)) 0))
+        "openapi: title and version are required"
+        (or (schemas-error (openapispec-schemas spec) (nspec-known ns) e)
+            (infra-error (openapispec-servers spec) (openapispec-security spec) e)
+            (routes-error (openapispec-routes spec) (nspec-known ns) (nspec-sec-map ns) e e))))))
