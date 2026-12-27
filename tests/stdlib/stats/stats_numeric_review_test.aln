@@ -111,6 +111,31 @@
          (equal (s/gamma-cdf 0.0 0.5 1e200) (res/Ok 0.0))
          (equal (s/gamma-cdf 1e200 1e308 1e-200) (res/Ok 1.0)))))
 
+;; Checks that f never decreases or fails over n consecutive binary64 inputs starting at x.
+(def- ulp-monotone ((f (fn (f64) (res/Result f64 str))) (x f64) (n i64) (prev f64)) -> bool
+  (if (fx= n 0) t
+    (match (funcall f x)
+      ((res/Ok y) (if (f64< y prev) nil (ulp-monotone f (bits->f64 (u64+ (f64->bits x) 1)) (fx- n 1) y)))
+      ((res/Err _) nil))))
+
+;; A subnormal x/scale has lost bits; references are 90-digit Decimal power series for P(a, x/scale).
+(def review-gamma-subnormal-argument () -> bool
+  (let ((u3 (bits->f64 3)) (tiny 2.2250738585072014e-308) (below (bits->f64 4503599627370495)))
+    (and (relative (s/gamma-cdf 2.47e-200 0.5 1e124) 1.7733870630789691e-162 2e-13) ; ratio rounds to 0
+         (relative (s/gamma-cdf 2.48e-200 0.5 1e124) 1.776973289316191e-162 2e-13) ; ratio rounds to 2^-1074
+         (relative (s/gamma-cdf 2.48e-200 0.9 1e124) 5.91476056475623e-292 2e-13)
+         (relative (s/chi2-cdf u3 1.0) 3.0718005745332645e-162 2e-13)
+         (relative (s/chi2-cdf u3 1.8) 1.5842327254687507e-291 2e-13)
+         (relative (res/Ok (sd/chi2-tail u3 1e-10)) 3.7172868866509526e-8 2e-13)
+         ;; Both sides of the smallest normal ratio, then monotonicity over each seam.
+         (relative (s/gamma-cdf below 0.9 1.0) 1.347536830959515e-277 2e-13)
+         (relative (s/gamma-cdf tiny 0.9 1.0) 1.3475368309595153e-277 2e-13)
+         (ulp-monotone (lambda ((x f64)) -> (res/Result f64 str) (s/gamma-cdf x 0.012980991817710244 1.0))
+           (bits->f64 4503599627370446) 100 0.0)
+         (chi2-ulp-noninc? 8.816589096311156e-12 4.450147717014373e-308 120 -1.0)
+         (ulp-monotone (lambda ((x f64)) -> (res/Result f64 str) (s/gamma-cdf x 0.5 1e308))
+           2.470328229205986e-16 1000 0.0))))
+
 ;; Gamma(1/2) has P(z) = erf(sqrt(z)), so the tiny quantile is pi*p^2/4 times scale.
 (def review-gamma-quantile-underflow () -> bool
   (and (relative (s/gamma-ppf 1e-200 0.5 1e300) 7.853981633974483e-101 2e-13)
@@ -922,6 +947,7 @@
     ((not (review-beta-large)) (error "large-beta normalization"))
     ((not (review-gamma-large)) (error "large-gamma transition"))
     ((not (review-gamma-argument-underflow)) (error "gamma CDF unit-scale argument underflow"))
+    ((not (review-gamma-subnormal-argument)) (error "gamma CDF subnormal unit-scale argument"))
     ((not (review-gamma-quantile-underflow)) (error "gamma quantile underflow before scaling"))
     ((not (review-t-scale)) (error "unneeded higher moments in t-test"))
     ((not (review-radius-underflow)) (error "KD radius underflow"))

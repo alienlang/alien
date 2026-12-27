@@ -765,12 +765,14 @@
                        (grow (lambda ((x f64)) -> f64 (student-tail x df)) q 0.0 1.0 nil))))
            (n/finite-result (if (f64< p 0.5) (f64- 0.0 z) z))))))
 
-  ;; Keeps the leading incomplete-gamma term when the positive unit-scale argument rounds to zero.
+  ;; Uses the leading incomplete-gamma term when the unit-scale argument is subnormal or zero and has lost bits,
+  ;; bounded by the value at the smallest normal argument so rounding cannot reverse the order there.
   (def- gamma-scaled-tail ((a f64) (x f64) (scale f64) (upper bool)) -> f64
     (let ((z (f64/ x scale)))
-      (if (and (f64= z 0.0) (f64> x 0.0) (f64> a 0.0) (f64< a 1.0))
-        (let ((lp (f64- (f64* a (f64- (m/log x) (m/log scale))) (lg1p a))))
-          (if upper (f64- 0.0 (expm1 lp)) (m/exp lp)))
+      (if (and (f64< z 2.2250738585072014e-308) (f64> x 0.0) (f64> a 0.0) (f64< a 1.0))
+        (let ((lp (f64- (f64* a (f64- (m/log x) (m/log scale))) (lg1p a)))
+              (edge (gamma-tail a 2.2250738585072014e-308 upper)))
+          (if upper (n/max-f edge (f64- 0.0 (expm1 lp))) (n/min-f edge (m/exp lp))))
         (gamma-tail a z upper))))
 
   ;; Returns the upper chi-squared tail without cancellation (internal kernel).
