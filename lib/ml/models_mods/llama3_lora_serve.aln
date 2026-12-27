@@ -27,25 +27,21 @@
   (import ml.llama3_serve :as l3)
   (export lr-pool-new! lr-pool-free! lr-pool-get lr-targets lr-target-shape lr-pow2-p
           lr-set-target! lr-clear-slot! lr-load-synthetic! lr-load-peft!
-          lr-scratch! lr-plan! lr-proj! lr-seg-adapter lr-step-lora-p lr-step-ids lr-upload-ids! lr-root lr-check-adapter)
+          lr-scratch! lr-plan! lr-proj! lr-seg-adapter lr-step-lora-p lr-step-ids lr-upload-ids! lr-root lr-check-adapter lr-hoff)
 
   ;; Transport helpers
-
-  ;; Raw command that raises on error, returning the payload.
-  (def- call! ((sess rt/RtSession) (cmd str)) -> str (!io !net !try)
-    (l3/l3-call! sess cmd))
 
   ;; Formats every element with str (strings unchanged).
   (def- map-str ((xs (list any)) (acc (list str))) -> (list str)
     (if (null xs) (reverse acc) (map-str (cdr xs) (cons (if (stringp (car xs)) (car xs) (str (car xs))) acc))))
 
-  ;; Space-joined tokens.
-  (def- j ((xs (list any))) -> str
-    (string-join (map-str xs nil) " "))
+  ;; Raw command over the space-joined words that raises on error, returning the payload.
+  (def- cmd! ((sess rt/RtSession) (words (list any))) -> str (!io !net !try)
+    (l3/l3-call! sess (string-join (map-str words nil) " ")))
 
-  ;; Wire token for element offset off of handle h ("h" or "h+off").
-  (def- hoff ((h i64) (off i64)) -> str
-    (if (fx= off 0) (str h) (cat (str h) "+" (str off))))
+  ;; Wire token for element offset off of handle h ("h" or "h+off"; 0 stays "0").
+  (def lr-hoff ((h i64) (off i64)) -> str
+    (if (or (fx= h 0) (fx= off 0)) (str h) (cat (str h) "+" (str off))))
 
   ;; Allocates an uninitialized device slot.
   (def- alloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try)
@@ -54,7 +50,7 @@
   ;; Allocates and zero-fills a slot.
   (def- zalloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try)
     (let ((h (alloc! sess dt n)))
-      (call! sess (j (list "SV_ZERO" h (if (fx< n 1) 1 n))))
+      (cmd! sess (list "SV_ZERO" h (if (fx< n 1) 1 n)))
       h))
 
   ;; n copies of v.
@@ -80,22 +76,20 @@
 
   ;; (N K) of a target projection: B is [N, r], A is [r, K].
   (def lr-target-shape ((c any) (tg sym)) -> (list i64)
-    (let* ((w (widths c)) (d (nth 0 w)) (qd (nth 1 w)) (kvw (nth 2 w)) (f (nth 3 w)))
-      (cond ((eq tg 'q) (list qd d)) ((or (eq tg 'k) (eq tg 'v)) (list kvw d)) ((eq tg 'o) (list d qd))
-            ((or (eq tg 'gate) (eq tg 'up)) (list f d)) (t (list d f)))))
+    (let ((pl (place c tg))) (list (nth 4 pl) (nth 2 pl))))
 
-  ;; Pool placement of a target: (a-index a-seg K b-index b-row0 N-fused), where the per-layer handle vector is
-  ;; [aqkv ao agu adn bqkv bo bgu bdn]: A rows of fused part a-seg start at a-seg * R, B rows of the target start at
-  ;; fused column b-row0 (row stride = the slot rank).
+  ;; Pool placement of a target: (index a-seg K b-row0 N N-fused), where the per-layer handle vector is
+  ;; [aqkv ao agu adn bqkv bo bgu bdn]: the A pool is at index and the B pool at index + 4, A rows of fused part a-seg
+  ;; start at a-seg * R, B rows of the target start at fused column b-row0 (row stride = the slot rank).
   (def- place ((c any) (tg sym)) -> (list i64)
     (let* ((w (widths c)) (d (nth 0 w)) (qd (nth 1 w)) (kvw (nth 2 w)) (f (nth 3 w)) (qw (nth 4 w)))
-      (cond ((eq tg 'q) (list 0 0 d 4 0 qw))
-            ((eq tg 'k) (list 0 1 d 4 qd qw))
-            ((eq tg 'v) (list 0 2 d 4 (fx+ qd kvw) qw))
-            ((eq tg 'o) (list 1 0 qd 5 0 d))
-            ((eq tg 'gate) (list 2 0 d 6 0 (fx* 2 f)))
-            ((eq tg 'up) (list 2 1 d 6 f (fx* 2 f)))
-            (t (list 3 0 f 7 0 d)))))
+      (cond ((eq tg 'q) (list 0 0 d 0 qd qw))
+            ((eq tg 'k) (list 0 1 d qd kvw qw))
+            ((eq tg 'v) (list 0 2 d (fx+ qd kvw) kvw qw))
+            ((eq tg 'o) (list 1 0 qd 0 d d))
+            ((eq tg 'gate) (list 2 0 d 0 f (fx* 2 f)))
+            ((eq tg 'up) (list 2 1 d f f (fx* 2 f)))
+            (t (list 3 0 f 0 d d)))))
 
   ;; Elements per adapter slot of each of the 8 per-layer pools.
   (def- slot-sizes ((c any) (rr i64)) -> (list i64)
@@ -157,7 +151,7 @@
 
   ;; Zeroes every pool region of a slot and its rank (the adapter becomes the identity: zero delta).
   (def lr-clear-slot! ((sess rt/RtSession) (pool any) (slot i64)) -> bool (!io !net !try)
-    (call! sess (j (list "SV_SET_I32" (hoff (get pool 'rtab) slot) 0)))
+    (cmd! sess (list "SV_SET_I32" (lr-hoff (get pool 'rtab) slot) 0))
     (clear-layers! sess (get pool 'layers) (get pool 'sizes) slot))
   ;; Clears the slot in every layer.
   (def- clear-layers! ((sess rt/RtSession) (ls (list any)) (sizes (list i64)) (slot i64)) -> bool (!io !net !try)
@@ -166,7 +160,7 @@
   (def- clear-vec! ((sess rt/RtSession) (v any) (sizes (list i64)) (slot i64) (i i64)) -> bool (!io !net !try)
     (if (null sizes)
       t
-      (progn (call! sess (j (list "SV_ZERO" (hoff (at v i) (fx* slot (car sizes))) (car sizes))))
+      (progn (cmd! sess (list "SV_ZERO" (lr-hoff (at v i) (fx* slot (car sizes))) (car sizes)))
              (clear-vec! sess v (cdr sizes) slot (fx+ i 1)))))
 
   ;; Writes one target of one layer into a slot: a-h bf16 [r, K], b-h [N, r] in the pool B dtype; alpha is folded into
@@ -175,7 +169,7 @@
   (def lr-set-target! ((sess rt/RtSession) (pool any) (slot i64) (layer i64) (tg sym) (a-h i64) (b-h i64) (r i64) (alpha f64))
     -> bool (!io !net !try)
     (let* ((c (get pool 'cfg)) (rr (get pool 'rank)) (pl (place c tg)) (v (nth layer (get pool 'layers)))
-           (kk (nth 2 pl)) (nf (nth 5 pl)) (nn (nth 0 (lr-target-shape c tg))) (sizes (get pool 'sizes)))
+           (kk (nth 2 pl)) (nf (nth 5 pl)) (nn (nth 4 pl)) (sizes (get pool 'sizes)))
       (if (or (fx< slot 0) (fx>= slot (get pool 'n)) (fx< r 1) (fx> r rr) (not (fx= (fxand r 7) 0)))
         (error (cat "llama3_lora_serve: slot " (str slot) " rank " (str r) " does not fit the pool (rank <= "
                     (str rr) ", multiple of 8)"))
@@ -184,22 +178,24 @@
         (error "llama3_lora_serve: a bf16 B pool holds alpha * B exactly only for power-of-two alpha (use an f32 pool)")
         nil)
       (slot-rank! sess pool slot r)
-      (call! sess (j (list "SV_COPY" (hoff (at v (nth 0 pl)) (fx+ (fx* slot (nth (nth 0 pl) sizes)) (fx* (fx* (nth 1 pl) rr) kk)))
-                           a-h (fx* r kk))))
-      (call! sess (j (list (if (equal (get pool 'bdt) "bf16") "COPY_2D_SLICE_BF16" "COPY_2D_SLICE") b-h (at v (nth 3 pl))
-                           nn r 0 r (fx+ (fx* slot (fx* nf rr)) (fx* (nth 4 pl) r)) r alpha)))
+      (cmd! sess (list "SV_COPY" (lr-hoff (at v (nth 0 pl)) (fx+ (fx* slot (nth (nth 0 pl) sizes)) (fx* (fx* (nth 1 pl) rr) kk)))
+                       a-h (fx* r kk)))
+      (cmd! sess (list (if (equal (get pool 'bdt) "bf16") "COPY_2D_SLICE_BF16" "COPY_2D_SLICE") b-h (at v (fx+ (nth 0 pl) 4))
+                       nn r 0 r (fx+ (fx* slot (fx* nf rr)) (fx* (nth 3 pl) r)) r alpha))
       t))
   ;; Sets the rank of a fresh slot (rank table 0) to r; raises when the slot already holds another rank.
   (def- slot-rank! ((sess rt/RtSession) (pool any) (slot i64) (r i64)) -> bool (!io !net !try)
-    (let ((cur (s/parse-int-strict (call! sess (j (list "SV_GET_I32" (hoff (get pool 'rtab) slot) 1))))))
+    (let* ((rh (lr-hoff (get pool 'rtab) slot)) (cur (s/parse-int-strict (cmd! sess (list "SV_GET_I32" rh 1)))))
       (cond ((fx= cur r) t)
-            ((fx= cur 0) (progn (call! sess (j (list "SV_SET_I32" (hoff (get pool 'rtab) slot) r))) t))
+            ((fx= cur 0) (progn (cmd! sess (list "SV_SET_I32" rh r)) t))
             (t (error (cat "llama3_lora_serve: slot " (str slot) " holds rank " (str cur) " (clear it before loading rank "
                            (str r) ")"))))))
 
-  ;; Records slot metadata in the pool map (returns the new pool).
-  (def- note-slot ((pool any) (slot i64) (r i64) (alpha f64) (src str)) -> any
-    (put pool 'slots (put (get pool 'slots) slot (list r alpha src))))
+  ;; Result of an adapter load: (ok . pool with the slot metadata recorded) or (err . message).
+  (def- loaded ((res any) (pool any) (slot i64) (r i64) (alpha f64) (src str)) -> (pair sym any)
+    (if (eq (at res 0) 'ok)
+      (cons 'ok (put pool 'slots (put (get pool 'slots) slot (list r alpha src))))
+      (cons 'err (str (at res 1)))))
 
   ;; Loads a deterministic random adapter of rank r and scaling alpha into a slot (A ~ N(0, 1/K), B ~ N(0, bstd)): (ok . pool).
   (def lr-load-synthetic! ((sess rt/RtSession) (pool any) (slot i64) (r i64) (alpha f64) (seed i64) (bstd f64))
@@ -207,30 +203,25 @@
     (let* ((_e (rt/rt-epoch-push sess))
            (res (xa-try (lambda ()
                           (lr-clear-slot! sess pool slot)
-                          (synth-layers! sess pool slot r alpha seed bstd 0)
-                          (call! sess "SYNC"))))
+                          (synth-targets! sess pool slot 0 (lr-targets) r alpha seed bstd)
+                          (l3/l3-call! sess "SYNC"))))
            (_p (rt/rt-epoch-pop sess nil)))
-      (if (eq (at res 0) 'ok) (cons 'ok (note-slot pool slot r alpha (cat "synthetic:" (str seed)))) (cons 'err (str (at res 1))))))
-  ;; Every layer of a synthetic adapter.
-  (def- synth-layers! ((sess rt/RtSession) (pool any) (slot i64) (r i64) (alpha f64) (seed i64) (bstd f64) (l i64)) -> bool
-    (!io !net !try)
-    (if (fx>= l (get (get pool 'cfg) 'n-layers))
-      t
-      (progn (synth-targets! sess pool slot l (lr-targets) r alpha (fx+ seed (fx* l 64)) bstd)
-             (synth-layers! sess pool slot r alpha seed bstd (fx+ l 1)))))
-  ;; Every target of one layer (fresh A/B temporaries per target).
+      (loaded res pool slot r alpha (cat "synthetic:" (str seed)))))
+  ;; Targets tgs of layer l and every target of the later layers, with fresh A/B temporaries and two seeds per target (layers are 64 seeds apart).
   (def- synth-targets! ((sess rt/RtSession) (pool any) (slot i64) (l i64) (tgs (list sym)) (r i64) (alpha f64) (seed i64)
                         (bstd f64)) -> bool (!io !net !try)
-    (if (null tgs)
-      t
-      (let* ((sh (lr-target-shape (get pool 'cfg) (car tgs))) (nn (nth 0 sh)) (kk (nth 1 sh))
+    (cond
+      ((fx>= l (get (get pool 'cfg) 'n-layers)) t)
+      ((null tgs) (synth-targets! sess pool slot (fx+ l 1) (lr-targets) r alpha (fx+ seed 50) bstd))
+      (t
+       (let* ((sh (lr-target-shape (get pool 'cfg) (car tgs))) (nn (nth 0 sh)) (kk (nth 1 sh))
              (a (alloc! sess "bf16" (fx* r kk))) (b (alloc! sess (get pool 'bdt) (fx* nn r))))
-        (call! sess (j (list "L3_RANDN" a seed 1 0 (f64/ 1.0 (f64sqrt (f64 kk))))))
-        (call! sess (j (list "L3_RANDN" b (fx+ seed 1) 1 0 bstd)))
+        (cmd! sess (list "L3_RANDN" a seed "1 0" (f64/ 1.0 (f64sqrt (f64 kk)))))
+        (cmd! sess (list "L3_RANDN" b (fx+ seed 1) "1 0" bstd))
         (lr-set-target! sess pool slot l (car tgs) a b r alpha)
-        (call! sess "SYNC")
+        (l3/l3-call! sess "SYNC")
         (l3/l3-free-all! sess (list a b))
-        (synth-targets! sess pool slot l (cdr tgs) r alpha (fx+ seed 2) bstd))))
+        (synth-targets! sess pool slot l (cdr tgs) r alpha (fx+ seed 2) bstd)))))
 
   ;; Raw JSON scalar following "key" ("" when absent).
   (def- json-raw ((txt str) (key str)) -> str
@@ -253,45 +244,40 @@
       (if (or (null r) (fx< r 1) (fx> r (get pool 'rank)) (not (fx= (fxand r 7) 0)))
         (cons 'err "llama3_lora_serve: invalid or unsupported adapter_config.json rank r")
         (let* ((la (f64 (json-raw txt "lora_alpha")))
-               (alpha (if (equal (json-raw txt "use_rslora") "true") (f64/ la (f64sqrt (f64 r))) (f64/ la (f64 r))))
+               (alpha (f64/ la (if (equal (json-raw txt "use_rslora") "true") (f64sqrt (f64 r)) (f64 r))))
                (o (st/st-open! sess (cat dir "/adapter_model.safetensors"))))
           (if (eq (car o) 'err)
             o
             (let* ((fid (car (cdr o)))
                    (ls (st/st-list! sess fid))
-                   (names (if (eq (car ls) 'ok) (peft-names (cdr ls) (map)) (map)))
+                   (names (peft-names (if (eq (car ls) 'ok) (cdr ls) nil) (map)))
                    (_e (rt/rt-epoch-push sess))
                    (res (xa-try (lambda ()
                                   (lr-clear-slot! sess pool slot)
-                                  (peft-layers! sess pool slot fid names r alpha 0)
-                                  (call! sess "SYNC"))))
+                                  (peft-targets! sess pool slot fid names 0 (lr-targets) r alpha)
+                                  (l3/l3-call! sess "SYNC"))))
                    (_p (rt/rt-epoch-pop sess nil)))
               (st/st-close! sess fid)
-              (if (eq (at res 0) 'ok) (cons 'ok (note-slot pool slot r alpha dir)) (cons 'err (str (at res 1))))))))))
+              (loaded res pool slot r alpha dir)))))))
   ;; Set of tensor names in a safetensors listing.
   (def- peft-names ((ls (list any)) (m any)) -> any
     (if (null ls) m (peft-names (cdr ls) (put m (nth 1 (car ls)) t))))
-  ;; Every layer of a PEFT adapter.
-  (def- peft-layers! ((sess rt/RtSession) (pool any) (slot i64) (fid i64) (names any) (r i64) (alpha f64) (l i64)) -> bool
-    (!io !net !try)
-    (if (fx>= l (get (get pool 'cfg) 'n-layers))
-      t
-      (progn (peft-targets! sess pool slot fid names l (lr-targets) r alpha)
-             (peft-layers! sess pool slot fid names r alpha (fx+ l 1)))))
-  ;; Loads lora_A / lora_B of every present target of layer l.
+  ;; Loads lora_A / lora_B of every present target of tgs of layer l and of the later layers.
   (def- peft-targets! ((sess rt/RtSession) (pool any) (slot i64) (fid i64) (names any) (l i64) (tgs (list sym)) (r i64)
                        (alpha f64)) -> bool (!io !net !try)
-    (if (null tgs)
-      t
-      (let* ((pre (cat "base_model.model.model.layers." (str l) "." (target-path (car tgs)) "."))
+    (cond
+      ((fx>= l (get (get pool 'cfg) 'n-layers)) t)
+      ((null tgs) (peft-targets! sess pool slot fid names (fx+ l 1) (lr-targets) r alpha))
+      (t
+       (let* ((pre (cat "base_model.model.model.layers." (str l) "." (target-path (car tgs)) "."))
              (an (cat pre "lora_A.weight")) (bn (cat pre "lora_B.weight")))
         (if (and (map-has names an) (map-has names bn))
           (let* ((a (load-or-raise! sess fid an "bf16")) (b (load-or-raise! sess fid bn (get pool 'bdt))))
             (lr-set-target! sess pool slot l (car tgs) a b r alpha)
-            (call! sess "SYNC")
+            (l3/l3-call! sess "SYNC")
             (l3/l3-free-all! sess (list a b)))
           nil)
-        (peft-targets! sess pool slot fid names l (cdr tgs) r alpha))))
+        (peft-targets! sess pool slot fid names l (cdr tgs) r alpha)))))
   ;; Loads one tensor converted to dt (raises on failure).
   (def- load-or-raise! ((sess rt/RtSession) (fid i64) (n str) (dt str)) -> i64 (!io !net !try)
     (let ((r (st/st-load! sess fid n dt)))
@@ -312,7 +298,7 @@
   (def lr-scratch! ((sess rt/RtSession) (pool any) (c any) (tmax i64)) -> any (!io !net !try)
     (let* ((w (widths c)) (rr (get pool 'rank)) (d (nth 0 w)) (mc (maxch pool tmax))
            (aids (alloc! sess "i32" tmax))
-           (_a (call! sess (j (list "SV_SET_I32" aids (string-join (map-str (rep -1 tmax nil) nil) ",")))))
+           (_a (cmd! sess (list "SV_SET_I32" aids (string-join (map-str (rep -1 tmax nil) nil) ","))))
            (tab (zalloc! sess "i32" (fx+ (fx+ 2 (fx* 4 mc)) tmax)))
            (lf (zalloc! sess "f32" (fx* tmax (_cu/imax (nth 4 w) (_cu/imax d (fx* 2 (nth 3 w)))))))
            (ws (zalloc! sess "f32" (fx* tmax (_cu/imax (_cu/imax (ws-row rr d 3) (ws-row rr (nth 1 w) 1)) (ws-row rr (nth 3 w) 1)))))
@@ -322,7 +308,7 @@
   ;; Groups the rows of a tt-row step by adapter (SV_LORA_PLAN over the uploaded ids): once per LoRA forward.
   (def lr-plan! ((sess rt/RtSession) (e any) (tt i64)) -> bool (!io !net !try)
     (let ((pool (get e 'lora)) (lsc (get e 'lsc)))
-      (call! sess (j (list "SV_LORA_PLAN" (get lsc 'aids) tt (get pool 'n) (get lsc 'tab) (maxch pool tt))))
+      (cmd! sess (list "SV_LORA_PLAN" (get lsc 'aids) tt (get pool 'n) (get lsc 'tab) (maxch pool tt)))
       t))
 
   ;; Adapter of a step segment (row pos0 tokens want-logits [adapter]): -1 when absent.
@@ -348,7 +334,7 @@
 
   ;; Uploads the adapter ids of a step (synchronous, before the graph replay).
   (def lr-upload-ids! ((sess rt/RtSession) (e any) (segs (list any)) (tb i64)) -> bool (!io !net !try)
-    (call! sess (j (list "SV_SET_I32" (get (get e 'lsc) 'aids) (string-join (map-str (lr-step-ids segs tb) nil) ","))))
+    (cmd! sess (list "SV_SET_I32" (get (get e 'lsc) 'aids) (string-join (map-str (lr-step-ids segs tb) nil) ",")))
     t)
 
   ;; Radix-cache root of an adapter: 0 for the base model, -(a + 1) for adapter a (the parent key of first blocks).
@@ -366,14 +352,16 @@
   ;; and rounds once (the row grouping comes from the step's lr-plan!, or is rebuilt here outside a planned forward).
   (def lr-proj! ((sess rt/RtSession) (e any) (verb str) (kind sym) (l i64) (x i64) (pk i64) (sc i64) (res i64) (out i64)
                  (tt i64) (n i64) (k i64)) -> bool (!io !net !try)
-    (if (not (get e 'lora-cap))
-      (progn (call! sess (j (list verb x pk sc res out (get e 'ws) (get e 'sem) tt n k 0))) t)
-      (let* ((pool (get e 'lora)) (lsc (get e 'lsc)) (v (nth l (get pool 'layers))) (w (widths (get pool 'cfg)))
-             (qd (nth 1 w)) (kvw (nth 2 w)) (f (nth 3 w))
-             (pr (cond ((eq kind 'qkv) (list 0 4 3 qd (fx+ qd kvw))) ((eq kind 'o) (list 1 5 1 n n))
-                       ((eq kind 'gu) (list 2 6 2 f n)) (t (list 3 7 1 n n)))))
-        (call! sess (j (list verb x pk sc 0 (get lsc 'lf) (get e 'ws) (get e 'sem) tt n k 0)))
-        (if (get e 'lora-planned) nil (lr-plan! sess e tt))
-        (call! sess (j (list "SV_LORA_SGMV" x (at v (nth 0 pr)) (at v (nth 1 pr)) (get pool 'rtab) (get lsc 'tab) (get lsc 'lf) res out
-                             (get lsc 'ws) (get lsc 'ctr) tt n k (get pool 'rank) (nth 2 pr) (nth 3 pr) (nth 4 pr) (maxch pool tt))))
-        t))))
+    (let ((lo (get e 'lora-cap)) (lsc (get e 'lsc)))
+      (cmd! sess (list verb x pk sc (if lo 0 res) (if lo (get lsc 'lf) out) (get e 'ws) (get e 'sem) tt n k 0))
+      (if (not lo)
+        t
+        (let* ((pool (get e 'lora)) (v (nth l (get pool 'layers))) (w (widths (get pool 'cfg))) (qd (nth 1 w)) (f (nth 3 w))
+               ;; Pool index (B pools follow at + 4), part count and the ends of the first two fused output parts.
+               (pr (cond ((eq kind 'qkv) (list 0 3 qd (fx+ qd (nth 2 w)))) ((eq kind 'o) (list 1 1 n n))
+                         ((eq kind 'gu) (list 2 2 f n)) (t (list 3 1 n n)))))
+          (if (get e 'lora-planned) nil (lr-plan! sess e tt))
+          (cmd! sess (list "SV_LORA_SGMV" x (at v (nth 0 pr)) (at v (fx+ (nth 0 pr) 4)) (get pool 'rtab) (get lsc 'tab)
+                           (get lsc 'lf) res out (get lsc 'ws) (get lsc 'ctr) tt n k (get pool 'rank) (nth 1 pr) (nth 2 pr)
+                           (nth 3 pr) (maxch pool tt)))
+          t)))))

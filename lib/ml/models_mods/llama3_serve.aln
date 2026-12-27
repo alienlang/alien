@@ -29,6 +29,7 @@
   (import ml.cuda_paged_attn :as pa)
   (import ml.cuda_sampling :as cs)
   (import ml.cuda_quant_w4_turbo :as w4t)
+  (import ml.ml_run_util :as mru)
   (export L3Config make-l3config l3config-n-layers l3config-dim l3config-n-heads l3config-n-kv
           l3config-head-dim l3config-ffn l3config-vocab l3config-theta l3config-eps
           L3RopeScaling make-l3ropescaling l3ropescaling-factor l3ropescaling-low-freq
@@ -36,7 +37,7 @@
           l3-config-8b l3-config-scaled l3-parse-config-json l3-config-tie-embeddings l3-select-lm-head-name
           l3-param-names l3-param-count
           L3Sampling make-l3sampling l3-greedy
-          l3-x! l3-call! l3-alloc! l3-free-all! l3-set-ctx!
+          l3-x! l3-call! l3-alloc! l3-zalloc! l3-free-all! l3-result l3-epoch-end! l3-set-ctx!
           l3-make-random-checkpoint!
           L3Model l3model-cfg l3model-rope-scaling l3model-handles l3model-load-ms l3model-weight-bytes
           l3-load! l3-load-with-rope! l3-load-dir! l3-model-free!
@@ -82,11 +83,6 @@
   (def l3-config-scaled ((n-layers i64)) -> L3Config
     (make-l3config n-layers 4096 32 8 128 14336 128256 500000.0 0.00001))
 
-  ;; Reads key as a fixnum i64, returning bad on BigInt overflow or default when absent/non-int.
-  (def- cfg-int ((m any) (key str) (default i64) (bad i64)) -> i64
-    (let ((v (sj/jget-int m key default)))
-      (if (fixnump v) v bad)))
-
   ;; Parses a HuggingFace Llama config.json string into (ok . (L3Config . L3RopeScaling-or-nil)).
   (def l3-parse-config-json ((src str)) -> (pair sym any)
     (let ((dec (sj/decode src)))
@@ -95,12 +91,12 @@
         (let ((m (cdr dec)))
           (if (not (mapp m))
             (cons 'err "l3-parse-config-json: root must be a JSON object")
-            (let* ((nl (cfg-int m "num_hidden_layers" 0 -1))
-                   (d (cfg-int m "hidden_size" 0 -1))
-                   (nh (cfg-int m "num_attention_heads" 0 -1))
-                   (nkv (cfg-int m "num_key_value_heads" nh -1))
-                   (ffn (cfg-int m "intermediate_size" 0 -1))
-                   (v (cfg-int m "vocab_size" 0 -1))
+            (let* ((nl (mru/cfg-int m "num_hidden_layers" 0 -1))
+                   (d (mru/cfg-int m "hidden_size" 0 -1))
+                   (nh (mru/cfg-int m "num_attention_heads" 0 -1))
+                   (nkv (mru/cfg-int m "num_key_value_heads" nh -1))
+                   (ffn (mru/cfg-int m "intermediate_size" 0 -1))
+                   (v (mru/cfg-int m "vocab_size" 0 -1))
                    (theta (sj/jget-f64 m "rope_theta" 500000.0))
                    (eps (sj/jget-f64 m "rms_norm_eps" 0.00001))
                    (rsm (sj/jget-map m "rope_scaling" nil))
@@ -108,7 +104,7 @@
                    (rs-fac (if is-l3-rs (sj/jget-f64 rsm "factor" 8.0) 8.0))
                    (rs-lo (if is-l3-rs (sj/jget-f64 rsm "low_freq_factor" 1.0) 1.0))
                    (rs-hi (if is-l3-rs (sj/jget-f64 rsm "high_freq_factor" 4.0) 4.0))
-                   (rs-orig (if is-l3-rs (cfg-int rsm "original_max_position_embeddings" 8192 -1) 8192))
+                   (rs-orig (if is-l3-rs (mru/cfg-int rsm "original_max_position_embeddings" 8192 -1) 8192))
                    (rs-bad (and is-l3-rs (or (not (f64> rs-fac 0.0)) (not (f64> rs-lo 0.0)) (not (f64> rs-hi rs-lo)) (fx< rs-orig 1))))
                    (rs (if (and is-l3-rs (not rs-bad)) (make-l3ropescaling rs-fac rs-lo rs-hi rs-orig) nil)))
               (if (or (fx< nl 1) (fx> nl 1024) (fx< d 1) (fx> d 65536) (fx< nh 1) (fx> nh 1024)
@@ -161,23 +157,26 @@
   (def- q-width ((c L3Config)) -> i64
     (fx* (l3config-n-heads c) (l3config-head-dim c)))
 
+  ;; Conses the init spec (name shape 0.0 sd) of the [n, k] matrix name of layer l onto acc.
+  (def- mat-spec ((l i64) (name str) (n i64) (k i64) (sd f64) (acc (list any))) -> (list any)
+    (cons (list (_cu/lname l name) (list n k) 0.0 sd) acc))
   ;; Accumulates (name shape mean std) for every parameter of layers l..n-1 (reversed). Residual output projections use the Megatron / GPT-2 scaled init 0.02 / sqrt(2 * n-layers).
   (def- layer-params ((c L3Config) (l i64) (acc (list any))) -> (list any)
     (if (fx>= l (l3config-n-layers c))
       acc
       (let* ((d (l3config-dim c)) (f (l3config-ffn c)) (q (q-width c)) (kv (kv-width c))
-             (os (f64/ 0.02 (f64sqrt (f64 (fx* 2 (l3config-n-layers c)))))))
-        (layer-params c (fx+ l 1)
-                      (append (list (list (_cu/lname l "mlp.down_proj.weight") (list d f) 0.0 os)
-                                    (list (_cu/lname l "mlp.up_proj.weight") (list f d) 0.0 0.02)
-                                    (list (_cu/lname l "mlp.gate_proj.weight") (list f d) 0.0 0.02)
-                                    (list (_cu/lname l "self_attn.o_proj.weight") (list d q) 0.0 os)
-                                    (list (_cu/lname l "self_attn.v_proj.weight") (list kv d) 0.0 0.02)
-                                    (list (_cu/lname l "self_attn.k_proj.weight") (list kv d) 0.0 0.02)
-                                    (list (_cu/lname l "self_attn.q_proj.weight") (list q d) 0.0 0.02)
-                                    (list (_cu/lname l "post_attention_layernorm.weight") (list d) 1.0 0.05)
-                                    (list (_cu/lname l "input_layernorm.weight") (list d) 1.0 0.05))
-                              acc)))))
+             (os (f64/ 0.02 (f64sqrt (f64 (fx* 2 (l3config-n-layers c))))))
+             (norm (list (list d) 1.0 0.05)))
+        (->> (cons (cons (_cu/lname l "input_layernorm.weight") norm) acc)
+             (cons (cons (_cu/lname l "post_attention_layernorm.weight") norm))
+             (mat-spec l "self_attn.q_proj.weight" q d 0.02)
+             (mat-spec l "self_attn.k_proj.weight" kv d 0.02)
+             (mat-spec l "self_attn.v_proj.weight" kv d 0.02)
+             (mat-spec l "self_attn.o_proj.weight" d q os)
+             (mat-spec l "mlp.gate_proj.weight" f d 0.02)
+             (mat-spec l "mlp.up_proj.weight" f d 0.02)
+             (mat-spec l "mlp.down_proj.weight" d f os)
+             (layer-params c (fx+ l 1))))))
 
   ;; Every HF parameter as (name shape init-mean init-std), embeddings first; lm-std is the LM head init std.
   (def l3-param-names ((c L3Config) (lm-std f64)) -> (list any)
@@ -196,27 +195,38 @@
 
   ;; Transport: S1 shared-ring RPCs (socket fallback) that raise on error
 
-  ;; Positive request id from the monotonic clock.
-  (def- next-id () -> i64 !io
-    (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999)))
+  ;; Payload of the reply rr to request rid: (ok . payload) | (err . msg).
+  (def- v1-reply ((cmd str) (rid str) (rr (pair sym any))) -> (pair sym any)
+    (if (eq (car rr) 'err)
+      rr
+      (let ((resp (cdr rr)) (okp (cat "OK " rid)))
+        (cond
+          ((equal resp okp) (cons 'ok ""))
+          ((s/starts-with resp (cat okp " ")) (cons 'ok (sub resp (fx+ (len okp) 1) (len resp))))
+          (t (cons 'err (cat cmd " -> " resp)))))))
 
-  ;; Sends one V1 command over the shared ring when attached (socket otherwise): (ok . payload) | (err . msg).
+  ;; Sends one V1 command, with a positive request id from the monotonic clock, over the shared ring when attached (socket otherwise): (ok . payload) | (err . msg).
   (def l3-x! ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
-    (let* ((rid (str (next-id)))
-           (line (cat "V1 " rid " " cmd))
-           (rr (if (fx<= (len line) 2000) (rt/rt-fast-raw-rpc! sess line) (rt/rt-raw-rpc sess line))))
-      (if (eq (car rr) 'err)
-        rr
-        (let ((resp (cdr rr)) (okp (cat "OK " rid)))
-          (cond
-            ((equal resp okp) (cons 'ok ""))
-            ((s/starts-with resp (cat okp " ")) (cons 'ok (sub resp (fx+ (len okp) 1) (len resp))))
-            (t (cons 'err (cat cmd " -> " resp))))))))
+    (let* ((rid (str (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999)))) (line (cat "V1 " rid " " cmd)))
+      (v1-reply cmd rid (if (fx<= (len line) 2000) (rt/rt-fast-raw-rpc! sess line) (rt/rt-raw-rpc sess line)))))
 
   ;; l3-x! that raises on failure and returns the payload.
   (def l3-call! ((sess rt/RtSession) (cmd str)) -> str (!io !net !try)
     (let ((r (l3-x! sess cmd)))
       (if (eq (car r) 'ok) (cdr r) (error (cat "llama3_serve: " (str (cdr r)))))))
+
+  ;; l3-call! over the space-joined words of a command.
+  (def- cmd! ((sess rt/RtSession) (words (list any))) -> str (!io !net !try)
+    (l3-call! sess (_iu/join-any words)))
+
+  ;; Turns an xa-try result into (ok . value) or (err . message).
+  (def l3-result ((r any)) -> (pair sym any)
+    (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1)))))
+
+  ;; Closes the open epoch of an xa-try result, keeping the handles of a successful value: (ok . value) or (err . message).
+  (def l3-epoch-end! ((sess rt/RtSession) (r any) (keep (list i64))) -> (pair sym any) (!io !net !try)
+    (let ((p (rt/rt-epoch-pop sess keep)))
+      (if (and (eq (at r 0) 'ok) (eq (car p) 'err)) p (l3-result r))))
 
   ;; Raises unless a client-module call returned (ok . _).
   (def- ok! ((what str) (r (pair sym any))) -> any
@@ -261,7 +271,7 @@
       acc
       (let* ((p (car ps))
              (h (l3-alloc! sess "bf16" (_cu/prod (nth 1 p)))))
-        (l3-call! sess (_iu/join-any (list "L3_RANDN" h seed idx (nth 2 p) (nth 3 p))))
+        (cmd! sess (list "L3_RANDN" h seed idx (nth 2 p) (nth 3 p)))
         (ok! "save add" (st/st-save-add! sess wid (nth 0 p) (nth 1 p) h))
         (gen-params sess wid (cdr ps) seed (fx+ idx 1) (cons h acc)))))
 
@@ -277,9 +287,8 @@
                             (gen-params sess wid (l3-param-names c lm-std) seed 0 nil)
                             (ok! "save commit" (st/st-save-commit! sess wid)))))
                (_p (rt/rt-epoch-pop sess nil)))
-          (if (eq (at r 0) 'ok)
-            (cons 'ok (at r 1))
-            (let ((_a (st/st-save-abort! sess wid))) (cons 'err (str (at r 1)))))))))
+          (if (eq (at r 0) 'ok) nil (st/st-save-abort! sess wid))
+          (l3-result r)))))
 
   ;; Model loading
 
@@ -308,26 +317,40 @@
   (def- alloc-w4! ((sess rt/RtSession) (n i64) (k i64)) -> (pair i64 i64) (!io !net !try)
     (cons (l3-alloc! sess "u32" (w4t/w4t-packed-numel n k)) (l3-alloc! sess "f32" (fx* n (fx/ k 128)))))
 
+  ;; Four W4 projection specs (tag n k tensor-names) of layer l, fused QKV and gate+up rows.
+  (def- proj-specs ((c L3Config) (l i64)) -> (list any)
+    (let ((d (l3config-dim c)) (f (l3config-ffn c)))
+      (list (list "qkv" (qkv-width c) d (list (_cu/lname l "self_attn.q_proj.weight") (_cu/lname l "self_attn.k_proj.weight")
+                                              (_cu/lname l "self_attn.v_proj.weight")))
+            (list "o" d (q-width c) (list (_cu/lname l "self_attn.o_proj.weight")))
+            (list "gu" (fx* 2 f) d (list (_cu/lname l "mlp.gate_proj.weight") (_cu/lname l "mlp.up_proj.weight")))
+            (list "down" d f (list (_cu/lname l "mlp.down_proj.weight"))))))
+
+  ;; Loads one bf16 tensor, naming what in errors.
+  (def- load-bf16! ((sess rt/RtSession) (fid i64) (what str) (name str)) -> i64 (!io !net !try)
+    (ok! what (st/st-load! sess fid name "bf16")))
+
   ;; Loads and quantizes one fused projection (rows of names concatenated).
   (def- load-w4! ((sess rt/RtSession) (fid i64) (n i64) (k i64) (names (list str))) -> (pair i64 i64) (!io !net !try)
     (let ((ps (alloc-w4! sess n k)))
       (ok! (cat "quantize " (car names)) (st/st-load-quant-w4! sess fid (car ps) (cdr ps) 0 128 names))
       ps))
+  ;; Loads every projection spec as (packed . scales), in order.
+  (def- load-projs! ((sess rt/RtSession) (fid i64) (specs (list any)) (acc (list any))) -> (list any) (!io !net !try)
+    (if (null specs)
+      (reverse acc)
+      (let ((sp (car specs)))
+        (load-projs! sess fid (cdr specs) (cons (load-w4! sess fid (nth 1 sp) (nth 2 sp) (nth 3 sp)) acc)))))
 
   ;; Loads layers l..n-1 (reversed onto acc).
   (def- load-layers ((sess rt/RtSession) (fid i64) (c L3Config) (l i64) (acc (list L3Layer))) -> (list L3Layer)
     (!io !net !try)
     (if (fx>= l (l3config-n-layers c))
       (reverse acc)
-      (let* ((d (l3config-dim c)) (f (l3config-ffn c))
-             (an (ok! "attn norm" (st/st-load! sess fid (_cu/lname l "input_layernorm.weight") "bf16")))
-             (fn (ok! "ffn norm" (st/st-load! sess fid (_cu/lname l "post_attention_layernorm.weight") "bf16")))
-             (qkv (load-w4! sess fid (qkv-width c) d
-                            (list (_cu/lname l "self_attn.q_proj.weight") (_cu/lname l "self_attn.k_proj.weight")
-                                  (_cu/lname l "self_attn.v_proj.weight"))))
-             (o (load-w4! sess fid d (q-width c) (list (_cu/lname l "self_attn.o_proj.weight"))))
-             (gu (load-w4! sess fid (fx* 2 f) d (list (_cu/lname l "mlp.gate_proj.weight") (_cu/lname l "mlp.up_proj.weight"))))
-             (dn (load-w4! sess fid d f (list (_cu/lname l "mlp.down_proj.weight")))))
+      (let* ((an (load-bf16! sess fid "attn norm" (_cu/lname l "input_layernorm.weight")))
+             (fn (load-bf16! sess fid "ffn norm" (_cu/lname l "post_attention_layernorm.weight")))
+             (ps (load-projs! sess fid (proj-specs c l) nil))
+             (qkv (nth 0 ps)) (o (nth 1 ps)) (gu (nth 2 ps)) (dn (nth 3 ps)))
         (load-layers sess fid c (fx+ l 1)
                      (cons (make-l3layer an fn (car qkv) (cdr qkv) (car o) (cdr o) (car gu) (cdr gu) (car dn) (cdr dn))
                            acc)))))
@@ -379,12 +402,10 @@
         o
         (let* ((fid (car (cdr o)))
                (_e (rt/rt-epoch-push sess))
-               (r (load-body sess c rope-scaling fid lm-mode tie-emb))
+               (r (xa-try (lambda () (load-body sess c rope-scaling fid lm-mode tie-emb))))
                (_c (st/st-close! sess fid)))
           ;; Keep the model slots on success; release everything allocated so far on failure.
-          (if (eq (car r) 'ok)
-            (let ((p (rt/rt-epoch-pop sess (l3model-handles (cdr r))))) (if (eq (car p) 'err) p r))
-            (let ((_p (rt/rt-epoch-pop sess nil))) r))))))
+          (l3-epoch-end! sess r (if (eq (at r 0) 'ok) (l3model-handles (at r 1)) nil))))))
 
   ;; Loads a HuggingFace checkpoint directory (reads config.json + model.safetensors.index.json or model.safetensors): (ok . L3Model).
   (def l3-load-dir! ((sess rt/RtSession) (dir str) (lm-mode sym)) -> (pair sym any) (!io !fs-ro !net !try)
@@ -407,26 +428,24 @@
                  (load-with-opts! sess (car (cdr parsed)) ckpt-path lm-mode (cdr (cdr parsed))
                                   (l3-config-tie-embeddings (at raw 1)))))))))))
 
-  ;; Model loading body (inside an epoch, file already open): (ok . L3Model) or (err . msg).
+  ;; Model loading body inside an epoch with the file already open (raises on failure).
   (def- load-body ((sess rt/RtSession) (c L3Config) (rope-scaling any) (fid i64) (lm-mode sym) (tie-emb bool))
-    -> (pair sym any) (!io !net !try)
-    (let ((r (xa-try (lambda ()
-                       (let* ((t0 (sys-time-ns))
-                              (_p (l3-call! sess "L3_PREPARE"))
-                              (emb (ok! "embed" (st/st-load! sess fid "model.embed_tokens.weight" "bf16")))
-                              (layers (load-layers sess fid c 0 nil))
-                              (fnorm (ok! "final norm" (st/st-load! sess fid "model.norm.weight" "bf16")))
-                              (lm-name (str (ok! "lm head info" (l3-select-lm-head-name tie-emb (st/st-info! sess fid "lm_head.weight")))))
-                              (lmh (if (eq lm-mode 'w4) 0 (ok! "lm head" (st/st-load! sess fid lm-name "bf16"))))
-                              (lmq (if (eq lm-mode 'w4)
-                                     (load-w4! sess fid (l3config-vocab c) (l3config-dim c) (list lm-name))
-                                     (cons 0 0)))
-                              (_s (l3-call! sess "SYNC"))
-                              (hs (append (list emb fnorm) (append (if (eq lm-mode 'w4) (list (car lmq) (cdr lmq)) (list lmh))
-                                                                   (layer-handles layers nil)))))
-                         (make-l3model c rope-scaling emb fnorm lm-mode lmh (car lmq) (cdr lmq) layers hs
-                                       (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0) (model-bytes c lm-mode)))))))
-      (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1))))))
+    -> L3Model (!io !net !try)
+    (let* ((t0 (sys-time-ns))
+           (_p (l3-call! sess "L3_PREPARE"))
+           (emb (load-bf16! sess fid "embed" "model.embed_tokens.weight"))
+           (layers (load-layers sess fid c 0 nil))
+           (fnorm (load-bf16! sess fid "final norm" "model.norm.weight"))
+           (lm-name (str (ok! "lm head info" (l3-select-lm-head-name tie-emb (st/st-info! sess fid "lm_head.weight")))))
+           (lmh (if (eq lm-mode 'w4) 0 (load-bf16! sess fid "lm head" lm-name)))
+           (lmq (if (eq lm-mode 'w4)
+                  (load-w4! sess fid (l3config-vocab c) (l3config-dim c) (list lm-name))
+                  (cons 0 0)))
+           (_s (l3-call! sess "SYNC"))
+           (hs (append (list emb fnorm) (append (if (eq lm-mode 'w4) (list (car lmq) (cdr lmq)) (list lmh))
+                                                (layer-handles layers nil)))))
+      (make-l3model c rope-scaling emb fnorm lm-mode lmh (car lmq) (cdr lmq) layers hs
+                    (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0) (model-bytes c lm-mode))))
 
   ;; Re-quantizes every projection of a checkpoint keeping the INT4 codes and writes them with their scales to out-path as l<i>.<qkv|o|gu|down>.codes (u32 [N, K/8]) / .scales (f32 [N, K/128]) for reference checks.
   (def l3-export-w4-codes! ((sess rt/RtSession) (c L3Config) (ckpt str) (out-path str)) -> (pair sym any) (!io !net !try)
@@ -442,22 +461,15 @@
                               (ok! "save commit" (st/st-save-commit! sess wid))))))
                (_p (rt/rt-epoch-pop sess nil))
                (_c (st/st-close! sess fid)))
-          (if (eq (at r 0) 'ok)
-            (cons 'ok (at r 1))
-            (let ((_a (if (eq (car b) 'ok) (st/st-save-abort! sess (cdr b)) nil))) (cons 'err (str (at r 1)))))))))
+          (if (and (eq (at r 0) 'err) (eq (car b) 'ok)) (st/st-save-abort! sess (cdr b)) nil)
+          (l3-result r)))))
 
   ;; Quantizes the four projections of layers l.. into writer wid; returns all temporary handles.
   (def- export-layers ((sess rt/RtSession) (fid i64) (wid i64) (c L3Config) (l i64) (acc (list i64))) -> (list i64)
     (!io !net !try)
     (if (fx>= l (l3config-n-layers c))
       acc
-      (let* ((d (l3config-dim c)) (f (l3config-ffn c))
-             (specs (list (list "qkv" (qkv-width c) d (list (_cu/lname l "self_attn.q_proj.weight") (_cu/lname l "self_attn.k_proj.weight")
-                                                            (_cu/lname l "self_attn.v_proj.weight")))
-                          (list "o" d (q-width c) (list (_cu/lname l "self_attn.o_proj.weight")))
-                          (list "gu" (fx* 2 f) d (list (_cu/lname l "mlp.gate_proj.weight") (_cu/lname l "mlp.up_proj.weight")))
-                          (list "down" d f (list (_cu/lname l "mlp.down_proj.weight"))))))
-        (export-layers sess fid wid c (fx+ l 1) (export-specs sess fid wid l specs acc)))))
+      (export-layers sess fid wid c (fx+ l 1) (export-specs sess fid wid l (proj-specs c l) acc))))
 
   ;; Quantizes each (tag n k names) spec with a codes slot and adds codes + scales to the writer.
   (def- export-specs ((sess rt/RtSession) (fid i64) (wid i64) (l i64) (specs (list any)) (acc (list i64))) -> (list i64)
@@ -501,7 +513,7 @@
     (if (null shapes)
       acc
       (let* ((sh (car shapes))
-             (p (s/split-ws (l3-call! sess (_iu/join-any (list "L3_PLAN" m (car sh) (nth 1 sh))))))
+             (p (s/split-ws (cmd! sess (list "L3_PLAN" m (car sh) (nth 1 sh)))))
              (w (s/parse-int-strict (nth 1 p))))
         (ws-need sess m (cdr shapes) (if (fx> w acc) w acc)))))
 
@@ -514,24 +526,23 @@
                  (m i64) (n i64) (k i64)) -> bool (!io !net !try)
     (if (use-w4t e m)
       (ok! "w4t gemv" (w4t/w4t-gemv! sess x wp ws 0 0 res out m n k 128))
-      (l3-call! sess (_iu/join-any (list "L3_W4_GEMM" x wp ws res out (l3engine-ws e) (l3engine-sem e) m n k 0))))
+      (cmd! sess (list "L3_W4_GEMM" x wp ws res out (l3engine-ws e) (l3engine-sem e) m n k 0)))
     t)
+
+  ;; Verb suffix of a KV dtype.
+  (def- kv-tag ((kdt sym)) -> str
+    (cond ((eq kdt 'bf16) "BF16") ((eq kdt 'int8) "INT8") (t "FP8")))
+  ;; KV pool operands (kc vc), plus the scale pools (ks vs) of quantized dtypes, before rest.
+  (def- kv-args ((kdt sym) (kc i64) (vc i64) (ks i64) (vs i64) (rest (list any))) -> (list any)
+    (cons kc (cons vc (if (eq kdt 'bf16) rest (cons ks (cons vs rest))))))
 
   ;; Fused QKV split + RoPE(Q, K) + PagedKV write(K, V) in ONE kernel launch per layer (bf16, int8, or fp8).
   (def- rope-kv-write! ((sess rt/RtSession) (e L3Engine) (kc i64) (vc i64) (ks i64) (vs i64)) -> bool (!io !net !try)
-    (let* ((c (l3model-cfg (l3engine-model e)))
-           (b (l3engine-max-batch e)) (hq (l3config-n-heads c)) (hkv (l3config-n-kv c))
-           (hd (l3config-head-dim c)) (kdt (l3engine-kv-dtype e)))
-      (cond
-        ((eq kdt 'bf16)
-         (l3-call! sess (_iu/join-any (list "L3_ROPE_KV_WRITE_BF16" (l3engine-qkv e) (l3engine-cos-rows e) (l3engine-sin-rows e)
-                                 (l3engine-slots e) (l3engine-q e) kc vc b hq hkv hd 16))))
-        ((eq kdt 'int8)
-         (l3-call! sess (_iu/join-any (list "L3_ROPE_KV_WRITE_INT8" (l3engine-qkv e) (l3engine-cos-rows e) (l3engine-sin-rows e)
-                                 (l3engine-slots e) (l3engine-q e) kc vc ks vs b hq hkv hd 16))))
-        (t
-         (l3-call! sess (_iu/join-any (list "L3_ROPE_KV_WRITE_FP8" (l3engine-qkv e) (l3engine-cos-rows e) (l3engine-sin-rows e)
-                                 (l3engine-slots e) (l3engine-q e) kc vc ks vs b hq hkv hd 16)))))
+    (let ((c (l3model-cfg (l3engine-model e))) (kdt (l3engine-kv-dtype e)))
+      (cmd! sess (append (list (cat "L3_ROPE_KV_WRITE_" (kv-tag kdt)) (l3engine-qkv e) (l3engine-cos-rows e) (l3engine-sin-rows e)
+                               (l3engine-slots e) (l3engine-q e))
+                         (kv-args kdt kc vc ks vs (list (l3engine-max-batch e) (l3config-n-heads c) (l3config-n-kv c)
+                                                        (l3config-head-dim c) 16))))
       t))
 
   ;; Emits one decoder layer of the decode step (h holds residual stream, xn holds pre-normed input; fuses residual add + next-norm RMSNorm, QKV split + RoPE + PagedKV write, and SwiGLU).
@@ -544,25 +555,24 @@
            (kdt (l3engine-kv-dtype e)) (sc (f64/ 1.0 (f64sqrt (f64 hd)))))
       (l3-gemm! sess e (l3engine-xn e) (l3layer-qkv-p ly) (l3layer-qkv-s ly) 0 qkv b qw d)
       (rope-kv-write! sess e kc vc ks vs)
-      (cond
-        ((eq kdt 'bf16)
-         (ok! "paged attn" (pa/pa-decode! sess (l3engine-attn e) (l3engine-q e) kc vc (l3engine-bt e) (l3engine-attn-len e)
-                                          b hq hkv hd 16 (l3engine-mbps e) sc)))
-        ((eq kdt 'int8)
-         (l3-call! sess (_iu/join-any (list "PAGED_ATTN_DECODE_INT8" (l3engine-attn e) (l3engine-q e) kc vc ks vs
-                                 (l3engine-bt e) (l3engine-attn-len e) b hq hkv hd 16 (l3engine-mbps e) sc 0 0))))
-        (t
-         (l3-call! sess (_iu/join-any (list "PAGED_ATTN_DECODE_FP8" (l3engine-attn e) (l3engine-q e) kc vc ks vs
-                                 (l3engine-bt e) (l3engine-attn-len e) b hq hkv hd 16 (l3engine-mbps e) sc 0 0)))))
+      (if (eq kdt 'bf16)
+        (ok! "paged attn" (pa/pa-decode! sess (l3engine-attn e) (l3engine-q e) kc vc (l3engine-bt e) (l3engine-attn-len e)
+                                         b hq hkv hd 16 (l3engine-mbps e) sc))
+        (cmd! sess (list (cat "PAGED_ATTN_DECODE_" (kv-tag kdt)) (l3engine-attn e) (l3engine-q e) kc vc ks vs
+                         (l3engine-bt e) (l3engine-attn-len e) b hq hkv hd 16 (l3engine-mbps e) sc "0 0")))
       (l3-gemm! sess e (l3engine-attn e) (l3layer-o-p ly) (l3layer-o-s ly) 0 (l3engine-h2 e) b d (q-width c))
-      (l3-call! sess (_iu/join-any (list "L3_ADD_RMSNORM_BF16" (l3engine-h e) (l3engine-h2 e) (l3layer-ffn-norm ly)
-                              (l3engine-h e) (l3engine-xn e) b d eps)))
+      (cmd! sess (list "L3_ADD_RMSNORM_BF16" (l3engine-h e) (l3engine-h2 e) (l3layer-ffn-norm ly)
+                       (l3engine-h e) (l3engine-xn e) b d eps))
       (l3-gemm! sess e (l3engine-xn e) (l3layer-gu-p ly) (l3layer-gu-s ly) 0 (l3engine-gu e) b (fx* 2 f) d)
-      (l3-call! sess (_iu/join-any (list "L3_SWIGLU_FUSED_BF16" (l3engine-gu e) (l3engine-act e) b f)))
+      (cmd! sess (list "L3_SWIGLU_FUSED_BF16" (l3engine-gu e) (l3engine-act e) b f))
       (l3-gemm! sess e (l3engine-act e) (l3layer-down-p ly) (l3layer-down-s ly) 0 (l3engine-h2 e) b d f)
-      (l3-call! sess (_iu/join-any (list "L3_ADD_RMSNORM_BF16" (l3engine-h e) (l3engine-h2 e) next-norm
-                              (l3engine-h e) (l3engine-xn e) b d eps)))
+      (cmd! sess (list "L3_ADD_RMSNORM_BF16" (l3engine-h e) (l3engine-h2 e) next-norm
+                       (l3engine-h e) (l3engine-xn e) b d eps))
       t))
+
+  ;; Norm fused into a layer's last residual add: the attn norm of the next layer, or the final norm.
+  (def- next-norm ((e L3Engine) (ls (list L3Layer))) -> i64
+    (if (null ls) (l3model-final-norm (l3engine-model e)) (l3layer-attn-norm (car ls))))
 
   ;; Emits every layer, fusing each layer's down_proj residual with the next layer's attn norm (or final norm).
   (def- decode-layers! ((sess rt/RtSession) (e L3Engine) (ls (list L3Layer)) (kcs (list i64)) (vcs (list i64))
@@ -570,16 +580,16 @@
     -> bool (!io !net !try)
     (if (null ls)
       t
-      (let ((next (if (null (cdr ls)) (l3model-final-norm (l3engine-model e)) (l3layer-attn-norm (car (cdr ls))))))
-        (decode-layer! sess e (car ls) next (car kcs) (car vcs) (if (null kss) 0 (car kss)) (if (null vss) 0 (car vss)))
-        (decode-layers! sess e (cdr ls) (cdr kcs) (cdr vcs) (if (null kss) nil (cdr kss)) (if (null vss) nil (cdr vss))))))
+      (let ((next (next-norm e (cdr ls))))
+        (decode-layer! sess e (car ls) next (car kcs) (car vcs) (_cu/nth-i64 kss 0) (_cu/nth-i64 vss 0))
+        (decode-layers! sess e (cdr ls) (cdr kcs) (cdr vcs) (cdr kss) (cdr vss)))))
 
   ;; LM head into f32 logits [M, V] for activations x [M, D] (bf16 cuBLAS or W4).
   (def- lm-head! ((sess rt/RtSession) (e L3Engine) (x i64) (logits i64) (m i64)) -> bool (!io !net !try)
     (let* ((md (l3engine-model e)) (c (l3model-cfg md)))
       (if (eq (l3model-lm-mode md) 'w4)
-        (l3-call! sess (_iu/join-any (list "L3_W4_GEMM" x (l3model-lm-p md) (l3model-lm-s md) 0 logits (l3engine-ws e) (l3engine-sem e)
-                                m (l3config-vocab c) (l3config-dim c) 0)))
+        (cmd! sess (list "L3_W4_GEMM" x (l3model-lm-p md) (l3model-lm-s md) 0 logits (l3engine-ws e) (l3engine-sem e)
+                         m (l3config-vocab c) (l3config-dim c) 0))
         (ok! "lm head gemm" (xf/xf-gemm! sess x (l3model-lm-head md) logits 1 m (l3config-vocab c) (l3config-dim c)
                                          nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
       t))
@@ -602,23 +612,23 @@
   (def- decode-step-ops! ((sess rt/RtSession) (e L3Engine)) -> bool (!io !net !try)
     (let* ((md (l3engine-model e)) (c (l3model-cfg md)) (b (l3engine-max-batch e))
            (first-norm (l3layer-attn-norm (car (l3model-layers md)))))
-      (l3-call! sess (_iu/join-any (list "L3_STEP_PREP" (l3engine-ctx e) (l3engine-bt e) (l3engine-tok e) (l3engine-hist e)
-                              (l3engine-pos e) (l3engine-slots e) (l3engine-attn-len e) (l3engine-cos-tab e)
-                              (l3engine-sin-tab e) (l3engine-cos-rows e) (l3engine-sin-rows e) b (l3engine-mbps e)
-                              (l3engine-max-ctx e) (l3engine-err e))))
+      (cmd! sess (list "L3_STEP_PREP" (l3engine-ctx e) (l3engine-bt e) (l3engine-tok e) (l3engine-hist e)
+                       (l3engine-pos e) (l3engine-slots e) (l3engine-attn-len e) (l3engine-cos-tab e)
+                       (l3engine-sin-tab e) (l3engine-cos-rows e) (l3engine-sin-rows e) b (l3engine-mbps e)
+                       (l3engine-max-ctx e) (l3engine-err e)))
       (ok! "embed" (xf/xf-embed-fwd-v! sess (l3model-embed md) (l3engine-tok e) nil (l3engine-h e) b (l3config-dim c) 1 1 nil
                                        (l3config-vocab c) 0))
-      (l3-call! sess (_iu/join-any (list "L3_ADD_RMSNORM_BF16" (l3engine-h e) 0 first-norm 0 (l3engine-xn e)
-                              b (l3config-dim c) (l3config-eps c))))
+      (cmd! sess (list "L3_ADD_RMSNORM_BF16" (l3engine-h e) 0 first-norm 0 (l3engine-xn e)
+                       b (l3config-dim c) (l3config-eps c)))
       (decode-layers! sess e (l3model-layers md) (l3engine-kc e) (l3engine-vc e) (l3engine-ks e) (l3engine-vs e))
       (lm-head! sess e (l3engine-xn e) (l3engine-logits e) b)
       (sample! sess e (l3engine-logits e) (l3engine-tok e) b (l3engine-hist e) (l3engine-max-ctx e))
       t))
 
   ;; Allocates and zero-fills a slot.
-  (def- zalloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try)
+  (def l3-zalloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try)
     (let ((h (l3-alloc! sess dt n)))
-      (l3-call! sess (_iu/join-any (list "XFORM_ZERO" h n)))
+      (cmd! sess (list "XFORM_ZERO" h n))
       h))
 
   ;; Initializes page padding for vector loads that run before the attention mask is applied.
@@ -626,7 +636,7 @@
     (if (fx<= left 0)
       h
       (let ((n (if (fx> left 2147483647) 2147483647 left)))
-        (l3-call! sess (_iu/join-any (list "SV_ZERO" (cat (str h) "+" (str start)) n)))
+        (cmd! sess (list "SV_ZERO" (cat (str h) "+" (str start)) n))
         (zero-pool! sess h (fx+ start n) (fx- left n)))))
 
   ;; Allocates and initializes per-layer KV pools, accumulating handles in reverse order.
@@ -650,10 +660,7 @@
     (let* ((_e (rt/rt-epoch-push sess))
            (r (xa-try (lambda () (engine-new sess md max-batch max-ctx sp gemm use-graph kv-dtype)))))
       ;; Keep the engine slots on success; free every partially allocated buffer on failure.
-      (if (eq (at r 0) 'ok)
-        (let ((p (rt/rt-epoch-pop sess (l3engine-handles (at r 1)))))
-          (if (eq (car p) 'err) p (cons 'ok (at r 1))))
-        (let ((_p (rt/rt-epoch-pop sess nil))) (cons 'err (str (at r 1)))))))
+      (l3-epoch-end! sess r (if (eq (at r 0) 'ok) (l3engine-handles (at r 1)) nil))))
 
   ;; Engine construction (raises on failure).
   (def- engine-new ((sess rt/RtSession) (md L3Model) (b i64) (max-ctx i64) (sp L3Sampling) (gemm sym)
@@ -678,31 +685,31 @@
            (ks (if quant-p (alloc-pools sess "f16" nl sc-pool nil) nil))
            (vs (if quant-p (alloc-pools sess "f16" nl sc-pool nil) nil))
            (kv-bytes (if quant-p (fx* 2 (fx* nl (fx+ pool (fx* 2 sc-pool)))) (fx* 4 (fx* nl pool))))
-           (tok (zalloc! sess "i32" b))
+           (tok (l3-zalloc! sess "i32" b))
            (ctx (upload-i32! sess (rep -1 b)))
-           (bt (zalloc! sess "i32" (fx* b mbps)))
-           (pos (zalloc! sess "i32" b)) (slots (zalloc! sess "i32" b)) (attn-len (zalloc! sess "i32" b))
-           (err (zalloc! sess "i32" 1))
+           (bt (l3-zalloc! sess "i32" (fx* b mbps)))
+           (pos (l3-zalloc! sess "i32" b)) (slots (l3-zalloc! sess "i32" b)) (attn-len (l3-zalloc! sess "i32" b))
+           (err (l3-zalloc! sess "i32" 1))
            (hist (if (sampling-penalties-p sp) (upload-i32! sess (rep -1 (fx* b max-ctx))) 0))
            (step (ok! "step" (cs/cs-new-step! sess 0)))
            (cos-tab (l3-alloc! sess "f32" (fx* max-ctx half))) (sin-tab (l3-alloc! sess "f32" (fx* max-ctx half)))
            (rs (l3model-rope-scaling md))
            (_rt (if (null rs)
-                  (l3-call! sess (_iu/join-any (list "L3_ROPE_TABLE" cos-tab sin-tab max-ctx half (l3config-theta c))))
-                  (l3-call! sess (_iu/join-any (list "L3_ROPE_TABLE_LLAMA3" cos-tab sin-tab max-ctx half (l3config-theta c)
-                                          (l3ropescaling-factor rs) (l3ropescaling-low-freq rs)
-                                          (l3ropescaling-high-freq rs) (l3ropescaling-orig-max-pos rs))))))
-           (cos-rows (zalloc! sess "f32" (fx* b half))) (sin-rows (zalloc! sess "f32" (fx* b half)))
-           (h (zalloc! sess "bf16" (fx* b d))) (h2 (zalloc! sess "bf16" (fx* b d))) (xn (zalloc! sess "bf16" (fx* b d)))
-           (qkv (zalloc! sess "bf16" (fx* b (qkv-width c)))) (q (zalloc! sess "bf16" (fx* b (q-width c))))
-           (knew (zalloc! sess "bf16" (fx* b (kv-width c)))) (vnew (zalloc! sess "bf16" (fx* b (kv-width c))))
-           (attn (zalloc! sess "bf16" (fx* b (q-width c))))
-           (gu (zalloc! sess "bf16" (fx* b (fx* 2 f)))) (act (zalloc! sess "bf16" (fx* b f)))
-           (logits (zalloc! sess "f32" (fx* b v)))
+                  (cmd! sess (list "L3_ROPE_TABLE" cos-tab sin-tab max-ctx half (l3config-theta c)))
+                  (cmd! sess (list "L3_ROPE_TABLE_LLAMA3" cos-tab sin-tab max-ctx half (l3config-theta c)
+                                   (l3ropescaling-factor rs) (l3ropescaling-low-freq rs)
+                                   (l3ropescaling-high-freq rs) (l3ropescaling-orig-max-pos rs)))))
+           (cos-rows (l3-zalloc! sess "f32" (fx* b half))) (sin-rows (l3-zalloc! sess "f32" (fx* b half)))
+           (h (l3-zalloc! sess "bf16" (fx* b d))) (h2 (l3-zalloc! sess "bf16" (fx* b d))) (xn (l3-zalloc! sess "bf16" (fx* b d)))
+           (qkv (l3-zalloc! sess "bf16" (fx* b (qkv-width c)))) (q (l3-zalloc! sess "bf16" (fx* b (q-width c))))
+           (knew (l3-zalloc! sess "bf16" (fx* b (kv-width c)))) (vnew (l3-zalloc! sess "bf16" (fx* b (kv-width c))))
+           (attn (l3-zalloc! sess "bf16" (fx* b (q-width c))))
+           (gu (l3-zalloc! sess "bf16" (fx* b (fx* 2 f)))) (act (l3-zalloc! sess "bf16" (fx* b f)))
+           (logits (l3-zalloc! sess "f32" (fx* b v)))
            (wsn (ws-need sess (fx* 64 (fx/ (fx+ b 63) 64))
                          (list (list (qkv-width c) d) (list d (q-width c)) (list (fx* 2 f) d) (list d f) (list v d)) 1))
            (ws (l3-alloc! sess "f32" (fx* wsn (fx/ (fx+ b 63) 64))))
-           (sem (zalloc! sess "i32" (fx+ 1 (fx/ v 64))))
+           (sem (l3-zalloc! sess "i32" (fx+ 1 (fx/ v 64))))
            (wbuf (l3-alloc! sess "bf16" (max-wbuf c)))
            (hs (append kc (append vc (append ks (append vs (list tok ctx bt pos slots attn-len err step cos-tab sin-tab
                                                                  cos-rows sin-rows h h2 xn qkv q knew vnew attn gu act
@@ -724,18 +731,7 @@
                (gid (if (eq (at cap 0) 'ok)
                       (ok! "graph end" (cg/cg-end! sess))
                       (error (cat "llama3_serve: decode capture failed: " (str (at cap 1)))))))
-          (set-gid e0 gid)))))
-
-  ;; Copy of an engine with a graph id.
-  (def- set-gid ((e L3Engine) (gid i64)) -> L3Engine
-    (make-l3engine (l3engine-model e) (l3engine-max-batch e) (l3engine-max-ctx e) (l3engine-mbps e) (l3engine-nblocks e)
-                   (l3engine-sampling e) (l3engine-gemm e) (l3engine-kv-dtype e) (l3engine-kc e) (l3engine-vc e)
-                   (l3engine-ks e) (l3engine-vs e) (l3engine-tok e) (l3engine-ctx e)
-                   (l3engine-bt e) (l3engine-pos e) (l3engine-slots e) (l3engine-attn-len e) (l3engine-err e) (l3engine-hist e)
-                   (l3engine-step e) (l3engine-cos-tab e) (l3engine-sin-tab e) (l3engine-cos-rows e) (l3engine-sin-rows e)
-                   (l3engine-h e) (l3engine-h2 e) (l3engine-xn e) (l3engine-qkv e) (l3engine-q e) (l3engine-knew e)
-                   (l3engine-vnew e) (l3engine-attn e) (l3engine-gu e) (l3engine-act e) (l3engine-logits e) (l3engine-ws e)
-                   (l3engine-sem e) (l3engine-wbuf e) gid (l3engine-handles e) (l3engine-kv-bytes e)))
+          (l3engine-with-gid e0 gid)))))
 
   ;; Largest projection matrix (bf16 dequant scratch for prefill).
   (def- max-wbuf ((c L3Config)) -> i64
@@ -759,7 +755,7 @@
     (let ((v (car (download-i32! sess (l3engine-err e) 1))))
       (if (fx= v 0)
         t
-        (progn (l3-call! sess (_iu/join-any (list "XFORM_ZERO" (l3engine-err e) 1)))
+        (progn (cmd! sess (list "XFORM_ZERO" (l3engine-err e) 1))
                (error (cat "llama3_serve: decode step fault (err=" (str v) "): a sequence exceeded its KV blocks"))))))
 
   ;; Scheduler-aware decode step: replays the step, checks the device error word and mirrors the device-side
@@ -803,6 +799,12 @@
 
   ;; Prefill
 
+  ;; out[m, n] = x[m, k] @ W^T through cuBLASLt, with the W4T weights (wp, ws) dequantized into the bf16 scratch wb.
+  (def- dense-gemm! ((sess rt/RtSession) (wp i64) (ws i64) (wb i64) (x i64) (out i64) (m i64) (n i64) (k i64)) -> str
+    (!io !net !try)
+    (cmd! sess (list "L3_W4_DEQUANT" wp ws wb n k))
+    (cmd! sess (list "LT_GEMM none" x wb out m n k "0 1 0 0")))
+
   ;; Emits one prefill layer over T = bp * s tokens (h holds the residual stream, xn the normed input).
   (def- prefill-layer! ((sess rt/RtSession) (e L3Engine) (ly L3Layer) (next-norm i64) (kc i64) (vc i64)
                         (ks i64) (vs i64) (bufs (list i64)) (bp i64) (sl i64)) -> bool (!io !net !try)
@@ -814,27 +816,21 @@
            (ktok (nth 5 bufs)) (vtok (nth 6 bufs)) (kb (nth 7 bufs)) (vb (nth 8 bufs)) (o4 (nth 9 bufs))
            (lse (nth 10 bufs)) (attn (nth 11 bufs)) (proj (nth 12 bufs)) (gu (nth 13 bufs)) (act (nth 14 bufs))
            (slots (nth 15 bufs)) (ct (l3engine-cos-tab e)) (stb (l3engine-sin-tab e)))
-      (l3-call! sess (_iu/join-any (list "L3_W4_DEQUANT" (l3layer-qkv-p ly) (l3layer-qkv-s ly) wb qw d)))
-      (l3-call! sess (_iu/join-any (list "LT_GEMM" "none" xn wb qkv tt qw d 0 1 0 0)))
-      (l3-call! sess (_iu/join-any (list "XFORM_ROPE_FWD" qkv 0 0 q4 0 0 ct stb bp sl hq hd 1 0 qw 1 0 0 0)))
-      (l3-call! sess (_iu/join-any (list "XFORM_ROPE_FWD" (xf/xf-at qkv qd) (xf/xf-at qkv (fx+ qd kvw)) 0 ktok vtok 0 ct stb
-                              bp sl hkv hd 1 0 qw 0 kvw 0 0)))
-      (cond
-        ((eq kdt 'bf16) (l3-call! sess (_iu/join-any (list "PAGED_KV_WRITE" ktok vtok kc vc slots hkv hd 16))))
-        ((eq kdt 'int8) (l3-call! sess (_iu/join-any (list "PAGED_KV_WRITE_INT8" ktok vtok kc vc ks vs slots hkv hd 16))))
-        (t (l3-call! sess (_iu/join-any (list "PAGED_KV_WRITE_FP8" ktok vtok kc vc ks vs slots hkv hd 16)))))
-      (l3-call! sess (_iu/join-any (list "XFORM_ROPE_FWD" ktok vtok 0 kb vb 0 0 0 bp sl hkv hd 0 0 kvw 1 0 0 0)))
-      (l3-call! sess (_iu/join-any (list "FLASH_ATTN_FWD" q4 kb vb o4 lse 0 bp hq hkv sl sl hd (f64/ 1.0 (f64sqrt (f64 hd))) 1)))
-      (l3-call! sess (_iu/join-any (list "XFORM_ROPE_FWD" o4 0 0 attn 0 0 0 0 bp sl hq hd 0 1 0 0 qd 0 0)))
-      (l3-call! sess (_iu/join-any (list "L3_W4_DEQUANT" (l3layer-o-p ly) (l3layer-o-s ly) wb d qd)))
-      (l3-call! sess (_iu/join-any (list "LT_GEMM" "none" attn wb proj tt d qd 0 1 0 0)))
-      (l3-call! sess (_iu/join-any (list "L3_ADD_RMSNORM_BF16" h proj (l3layer-ffn-norm ly) h2 xn tt d eps)))
-      (l3-call! sess (_iu/join-any (list "L3_W4_DEQUANT" (l3layer-gu-p ly) (l3layer-gu-s ly) wb (fx* 2 f) d)))
-      (l3-call! sess (_iu/join-any (list "LT_GEMM" "none" xn wb gu tt (fx* 2 f) d 0 1 0 0)))
-      (l3-call! sess (_iu/join-any (list "L3_SWIGLU_FUSED_BF16" gu act tt f)))
-      (l3-call! sess (_iu/join-any (list "L3_W4_DEQUANT" (l3layer-down-p ly) (l3layer-down-s ly) wb d f)))
-      (l3-call! sess (_iu/join-any (list "LT_GEMM" "none" act wb proj tt d f 0 1 0 0)))
-      (l3-call! sess (_iu/join-any (list "L3_ADD_RMSNORM_BF16" h2 proj next-norm h xn tt d eps)))
+      (dense-gemm! sess (l3layer-qkv-p ly) (l3layer-qkv-s ly) wb xn qkv tt qw d)
+      (cmd! sess (list "XFORM_ROPE_FWD" qkv "0 0" q4 "0 0" ct stb bp sl hq hd "1 0" qw "1 0 0 0"))
+      (cmd! sess (list "XFORM_ROPE_FWD" (xf/xf-at qkv qd) (xf/xf-at qkv (fx+ qd kvw)) 0 ktok vtok 0 ct stb
+                       bp sl hkv hd "1 0" qw 0 kvw "0 0"))
+      (cmd! sess (append (list (if (eq kdt 'bf16) "PAGED_KV_WRITE" (cat "PAGED_KV_WRITE_" (kv-tag kdt))) ktok vtok)
+                         (kv-args kdt kc vc ks vs (list slots hkv hd 16))))
+      (cmd! sess (list "XFORM_ROPE_FWD" ktok vtok 0 kb vb "0 0 0" bp sl hkv hd "0 0" kvw "1 0 0 0"))
+      (cmd! sess (list "FLASH_ATTN_FWD" q4 kb vb o4 lse 0 bp hq hkv sl sl hd (f64/ 1.0 (f64sqrt (f64 hd))) 1))
+      (cmd! sess (list "XFORM_ROPE_FWD" o4 "0 0" attn "0 0 0 0" bp sl hq hd "0 1 0 0" qd "0 0"))
+      (dense-gemm! sess (l3layer-o-p ly) (l3layer-o-s ly) wb attn proj tt d qd)
+      (cmd! sess (list "L3_ADD_RMSNORM_BF16" h proj (l3layer-ffn-norm ly) h2 xn tt d eps))
+      (dense-gemm! sess (l3layer-gu-p ly) (l3layer-gu-s ly) wb xn gu tt (fx* 2 f) d)
+      (cmd! sess (list "L3_SWIGLU_FUSED_BF16" gu act tt f))
+      (dense-gemm! sess (l3layer-down-p ly) (l3layer-down-s ly) wb act proj tt d f)
+      (cmd! sess (list "L3_ADD_RMSNORM_BF16" h2 proj next-norm h xn tt d eps))
       t))
 
   ;; Emits every prefill layer.
@@ -842,27 +838,16 @@
                          (kss (list i64)) (vss (list i64)) (bufs (list i64)) (bp i64) (sl i64)) -> bool (!io !net !try)
     (if (null ls)
       t
-      (let ((next (if (null (cdr ls)) (l3model-final-norm (l3engine-model e)) (l3layer-attn-norm (car (cdr ls))))))
+      (let ((next (next-norm e (cdr ls))))
         (prefill-layer! sess e (car ls) next (car kcs) (car vcs)
-                        (if (null kss) 0 (car kss)) (if (null vss) 0 (car vss)) bufs bp sl)
+                        (_cu/nth-i64 kss 0) (_cu/nth-i64 vss 0) bufs bp sl)
         (prefill-layers! sess e (cdr ls) (cdr kcs) (cdr vcs)
-                         (if (null kss) nil (cdr kss)) (if (null vss) nil (cdr vss)) bufs bp sl))))
+                         (cdr kss) (cdr vss) bufs bp sl))))
 
   ;; True when every prompt has n tokens.
   ;; @opt-hot
   (def- same-len ((ps (list any)) (n i64)) -> bool
     (cond ((null ps) t) ((not (fx= (length (car ps)) n)) nil) (t (same-len (cdr ps) n))))
-
-  ;; Flattens prompt token lists.
-  (def- flat ((xs (list any)) (acc (list i64))) -> (list i64)
-    (if (null xs) (reverse acc) (flat (cdr xs) (_cu/rev-onto (car xs) acc))))
-
-  ;; Paged-KV slot mapping for positions 0..sl-1 of every sequence's block list.
-  (def- prefill-slots ((blocks (list any)) (sl i64) (acc (list i64))) -> (list i64)
-    (if (null blocks) (reverse acc) (prefill-slots (cdr blocks) sl (seq-slots (car blocks) 0 sl acc))))
-  ;; Slot ids of positions p..sl-1 of one block list (reversed onto acc).
-  (def- seq-slots ((bl (list i64)) (p i64) (sl i64) (acc (list i64))) -> (list i64)
-    (pa/pa-slots-onto bl p sl 16 acc))
 
   ;; Prefills bp equal-length prompts whose KV blocks are given (lists of physical block ids), writing the KV
   ;; cache and sampling each sequence's first token. Returns (first-tokens . logits-handle-or-0); when
@@ -876,6 +861,10 @@
         (let ((_p (rt/rt-epoch-pop sess nil)))
           (error (str (at r 1)))))))
 
+  ;; Allocates one bf16 slot per element count, in order.
+  (def- alloc-bf16s! ((sess rt/RtSession) (ns (list i64)) (acc (list i64))) -> (list i64) (!io !net !try)
+    (if (null ns) (reverse acc) (alloc-bf16s! sess (cdr ns) (cons (l3-alloc! sess "bf16" (car ns)) acc))))
+
   ;; Prefill body inside an open epoch; pops it (keeping the logits slot when asked) on success.
   (def- prefill-body ((sess rt/RtSession) (e L3Engine) (prompts (list any)) (blocks (list any)) (keep-logits bool))
     -> (pair (list i64) i64) (!io !fs !fs-ro !net !try)
@@ -887,25 +876,22 @@
                          (not (fx= (length blocks) bp)))
                    (error "llama3_serve: prefill needs 1..64 prompts of one length <= max-ctx, one block list each")
                    nil))
-           (ids (upload-i32! sess (flat prompts nil)))
-           (slots (upload-i32! sess (prefill-slots blocks sl nil)))
+           (ids (upload-i32! sess (mru/flat-i64 prompts nil)))
+           (slots (upload-i32! sess (mru/prefill-slots blocks sl nil)))
            (lidx (upload-i32! sess (_cu/last-idx bp sl 0 nil)))
-           (adt "bf16")
-           (bufs (list (l3-alloc! sess "bf16" (fx* tt d)) (l3-alloc! sess "bf16" (fx* tt d)) (l3-alloc! sess "bf16" (fx* tt d))
-                       (l3-alloc! sess "bf16" (fx* tt (qkv-width c))) (l3-alloc! sess adt (fx* tt qd))
-                       (l3-alloc! sess "bf16" (fx* tt kvw)) (l3-alloc! sess "bf16" (fx* tt kvw))
-                       (l3-alloc! sess adt (fx* tt kvw)) (l3-alloc! sess adt (fx* tt kvw))
-                       (l3-alloc! sess adt (fx* tt qd)) (l3-alloc! sess "f32" (fx* bp (fx* hq sl)))
-                       (l3-alloc! sess "bf16" (fx* tt qd)) (l3-alloc! sess "bf16" (fx* tt d))
-                       (l3-alloc! sess "bf16" (fx* tt (fx* 2 f))) (l3-alloc! sess "bf16" (fx* tt f)) slots))
+           (bufs (append (alloc-bf16s! sess (list (fx* tt d) (fx* tt d) (fx* tt d) (fx* tt (qkv-width c)) (fx* tt qd) (fx* tt kvw)
+                                                  (fx* tt kvw) (fx* tt kvw) (fx* tt kvw) (fx* tt qd)) nil)
+                         (cons (l3-alloc! sess "f32" (fx* bp (fx* hq sl)))
+                               (append (alloc-bf16s! sess (list (fx* tt qd) (fx* tt d) (fx* tt (fx* 2 f)) (fx* tt f)) nil)
+                                       (list slots)))))
            (xlast (l3-alloc! sess "bf16" (fx* bp d)))
            (logits (l3-alloc! sess "f32" (fx* bp v)))
            (tok (l3-alloc! sess "i32" bp))
            (first-norm (l3layer-attn-norm (car (l3model-layers md)))))
-      (l3-call! sess (_iu/join-any (list "XFORM_EMBED_FWD" (l3model-embed md) ids 0 (nth 0 bufs) tt d 1 1 0 v 0)))
-      (l3-call! sess (_iu/join-any (list "L3_ADD_RMSNORM_BF16" (nth 0 bufs) 0 first-norm 0 (nth 2 bufs) tt d (l3config-eps c))))
+      (cmd! sess (list "XFORM_EMBED_FWD" (l3model-embed md) ids 0 (nth 0 bufs) tt d "1 1 0" v 0))
+      (cmd! sess (list "L3_ADD_RMSNORM_BF16" (nth 0 bufs) 0 first-norm 0 (nth 2 bufs) tt d (l3config-eps c)))
       (prefill-layers! sess e (l3model-layers md) (l3engine-kc e) (l3engine-vc e) (l3engine-ks e) (l3engine-vs e) bufs bp sl)
-      (l3-call! sess (_iu/join-any (list "XFORM_EMBED_FWD" (nth 2 bufs) lidx 0 xlast bp d 1 1 0 tt 0)))
+      (cmd! sess (list "XFORM_EMBED_FWD" (nth 2 bufs) lidx 0 xlast bp d "1 1 0" tt 0))
       (lm-head! sess e xlast logits bp)
       ;; Penalties for the first token see the prompt: ids is [bp, sl] row-major.
       (sample! sess e logits tok bp ids sl)
@@ -954,7 +940,7 @@
       t
       (let* ((h (l3engine-max-ctx e))
              (row (upload-i32! sess (append prompt (rep -1 (fx- h (length prompt)))))))
-        (l3-call! sess (_iu/join-any (list "L3_COPY_I32" row (l3engine-hist e) (fx* slot h) h)))
+        (cmd! sess (list "L3_COPY_I32" row (l3engine-hist e) (fx* slot h) h))
         (l3-call! sess (cat "FREE " (str row)))
         t)))
 
@@ -994,15 +980,8 @@
 
   ;; Fresh scheduler state for an engine: (free-blocks ctx-lens next-tokens block-lists).
   (def l3-sched-init ((e L3Engine)) -> (list any)
-    (sched-init e))
-
-  ;; Fresh scheduler state (internal).
-  (def- sched-init ((e L3Engine)) -> (list any)
     (list (pa/pa-bm-new (l3engine-nblocks e)) (rep -1 (l3engine-max-batch e)) (rep 0 (l3engine-max-batch e))
-          (rep-nil (l3engine-max-batch e) nil)))
-  ;; List of n nils.
-  (def- rep-nil ((n i64) (acc (list any))) -> (list any)
-    (if (fx<= n 0) acc (rep-nil (fx- n 1) (cons nil acc))))
+          (mru/rep-nil (l3engine-max-batch e) nil)))
 
   ;; Request bookkeeping per slot: (id remaining out-tokens-reversed) or nil.
   ;; Runs the generation loop: admits queued (id prompt max-new) requests into idle slots, steps the decode
@@ -1010,10 +989,9 @@
   ;; ((id . tokens) ...) in completion order.
   (def l3-generate! ((sess rt/RtSession) (e L3Engine) (requests (list any)) (stop-token i64)) -> (pair sym any)
     (!io !fs !fs-ro !net !try)
-    (let ((r (xa-try (lambda ()
-                       (validate-requests e requests)
-                       (gen-loop sess e requests stop-token (sched-init e) (rep-nil (l3engine-max-batch e) nil) nil)))))
-      (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1))))))
+    (l3-result (xa-try (lambda ()
+                         (validate-requests e requests)
+                         (gen-loop sess e requests stop-token (l3-sched-init e) (mru/rep-nil (l3engine-max-batch e) nil) nil)))))
 
   ;; Rejects the whole queue before any work when a request cannot fit (prompt >= 1 token, max-new >= 1, prompt + max-new <= max-ctx).
   (def- validate-requests ((e L3Engine) (rs (list any))) -> bool
@@ -1090,20 +1068,11 @@
   ;; Returns (ok . (prefill-ns decode-ns first-tokens step-token-lists)).
   (def l3-generate-batch! ((sess rt/RtSession) (e L3Engine) (prompts (list any)) (warmup i64) (steps i64) (chunk i64))
     -> (pair sym any) (!io !fs !fs-ro !net !try)
-    (let ((r (xa-try (lambda () (batch-run sess e prompts warmup steps chunk)))))
-      (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1))))))
+    (l3-result (xa-try (lambda () (batch-run sess e prompts warmup steps chunk)))))
 
   ;; Splits xs into the first n elements and the rest.
   (def- take ((xs (list any)) (n i64) (acc (list any))) -> (pair (list any) (list any))
     (if (or (fx<= n 0) (null xs)) (cons (reverse acc) xs) (take (cdr xs) (fx- n 1) (cons (car xs) acc))))
-
-  ;; Allocates block lists for n sequences of need blocks each (reversed).
-  (def- alloc-seqs ((free (list i64)) (n i64) (need i64) (acc (list any))) -> (pair (list any) (list i64))
-    (if (fx<= n 0)
-      (cons (reverse acc) free)
-      (let ((al (pa/pa-bm-alloc free need)))
-        (if (eq (car al) 'err) (error (cat "llama3_serve: " (str (cdr al)))) nil)
-        (alloc-seqs (cdr (cdr al)) (fx- n 1) need (cons (car (cdr al)) acc)))))
 
   ;; Prefills prompt chunks; returns first tokens in order.
   (def- prefill-chunks ((sess rt/RtSession) (e L3Engine) (prompts (list any)) (blocks (list any)) (chunk i64) (acc (list i64)))
@@ -1132,7 +1101,7 @@
                  (error "llama3_serve: batch exceeds engine max-batch or max-ctx")
                  nil))
            (need (pa/pa-blocks-needed (fx+ sl (fx+ warmup (fx+ steps 1))) 16))
-           (al (alloc-seqs (pa/pa-bm-new (l3engine-nblocks e)) b need nil))
+           (al (mru/alloc-seqs "llama3_serve: " (pa/pa-bm-new (l3engine-nblocks e)) b need nil))
            (blocks (car al))
            (ck
              (cond
@@ -1147,7 +1116,7 @@
            (t1 (sys-time-ns))
            (ctxs (append (rep sl b) (rep -1 (fx- (l3engine-max-batch e) b))))
            (toks (append firsts (rep 0 (fx- (l3engine-max-batch e) b))))
-           (tables (append blocks (rep-nil (fx- (l3engine-max-batch e) b) nil))))
+           (tables (append blocks (mru/rep-nil (fx- (l3engine-max-batch e) b) nil))))
       (update-i32! sess (l3engine-bt e) (block-table tables (l3engine-mbps e)))
       (update-i32! sess (l3engine-ctx e) ctxs)
       (update-i32! sess (l3engine-tok e) toks)
