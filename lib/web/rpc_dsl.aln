@@ -52,100 +52,94 @@
       ((RpcClientStream) 'client-stream)
       ((RpcBidiStream) 'bidi-stream)))
 
-  ;; Build service maps, schema digest string, and MethodMeta list in one pass.
-  (def- (build-svc-loop !e) ((pkg str) (name str) (ms (list (RpcMethod !e)))
-                             (by-id (map i64 (RpcMethod !e))) (by-nm (map str (RpcMethod !e)))
-                             (metas (list alnr/MethodMeta)) (sig-sb !strbuf))
-    -> (res/Result (RpcService !e) str) !e
-    (if (null ms)
-      (let* ((sh (alnr/abv-u60-hash (strbuf-to-str sig-sb)))
-             (sid (fxand (alnr/abv-u60-hash (cat pkg "." name)) 4294967295))
-             (sm (alnr/make-servicemeta pkg name sh (reverse metas))))
-        (res/Ok (make-rpcservice pkg name sid sh by-id by-nm sm)))
-      (let* ((m (car ms))
-             (mid (rpcmethod-id m))
-             (mnm (rpcmethod-name m)))
-        (cond
-          ((fx<= mid 0) (res/Err "rpc: method id must be positive"))
-          ((has by-id mid) (res/Err (cat "rpc: duplicate method id " (str mid))))
-          ((has by-nm mnm) (res/Err (cat "rpc: duplicate method name " mnm)))
-          (t
-           (let* ((ks (kind-sym (rpcmethod-kind m)))
-                  (mm (alnr/make-methodmeta mid mnm ks (cat "/rpc/" pkg "." name "/" mnm)))
-                  ((sb1 !strbuf) (strbuf-push-str! sig-sb (cat "|" (str mid) ":" mnm ":" (str ks)))))
-             (build-svc-loop pkg name (cdr ms) (put by-id mid m) (put by-nm mnm m) (cons mm metas) sb1)))))))
+  ;; Build service maps, MethodMeta list and schema digest string in one pass; the first result is an error or nil.
+  (def- (index-methods !e) ((path str) (ms (list (RpcMethod !e))) (by-id (map i64 (RpcMethod !e)))
+                            (by-nm (map str (RpcMethod !e))) (metas (list alnr/MethodMeta)) (sig-sb !strbuf))
+    -> (values (? str) (map i64 (RpcMethod !e)) (map str (RpcMethod !e)) (list alnr/MethodMeta) str) !e
+    (if (null ms) (values nil by-id by-nm (reverse metas) (strbuf-to-str sig-sb))
+      (let* ((m (car ms)) (mid (rpcmethod-id m)) (mnm (rpcmethod-name m)) (ks (kind-sym (rpcmethod-kind m)))
+             (err (cond ((fx<= mid 0) "rpc: method id must be positive")
+                        ((has by-id mid) (cat "rpc: duplicate method id " (str mid)))
+                        ((has by-nm mnm) (cat "rpc: duplicate method name " mnm)) (t nil))))
+        (if (not (null err)) (values err by-id by-nm nil "")
+          (index-methods path (cdr ms) (put by-id mid m) (put by-nm mnm m)
+            (cons (alnr/make-methodmeta mid mnm ks (cat "/rpc/" path "/" mnm)) metas)
+            (strbuf-push-str! sig-sb (cat "|" (str mid) ":" mnm ":" (str ks))))))))
 
   ;; Compile a typed RpcService with deterministic u60 schema fingerprint and duplicate-ID checks.
   (def (rpc-service-build !e) ((pkg str) (name str) (methods (list (RpcMethod !e))))
     -> (res/Result (RpcService !e) str) !e
-    (let (((sb0 !strbuf) (strbuf-new 128))
-          ((empty-id (map i64 (RpcMethod !e))) (map))
-          ((empty-nm (map str (RpcMethod !e))) (map)))
-      (build-svc-loop pkg name methods empty-id empty-nm nil (strbuf-push-str! sb0 (cat pkg "." name)))))
+    (let ((path (cat pkg "." name)) ((ids (map i64 (RpcMethod !e))) (map)) ((nms (map str (RpcMethod !e))) (map)))
+      (bind ((err (? str)) (by-id (map i64 (RpcMethod !e))) (by-nm (map str (RpcMethod !e)))
+            (metas (list alnr/MethodMeta)) (sig str))
+        (index-methods path methods ids nms nil (strbuf-push-str! (strbuf-new 128) path))
+        (if (not (null err)) (res/Err err)
+          (let ((sh (alnr/abv-u60-hash sig)))
+            (res/Ok (make-rpcservice pkg name (fxand (alnr/abv-u60-hash path) 4294967295) sh by-id by-nm
+                      (alnr/make-servicemeta pkg name sh metas))))))))
+
+  ;; Failed call without detail.
+  (def- rpc-fail ((code i64) (msg str)) -> (res/Result str RpcErr) (res/Err (make-rpcerr code msg "")))
 
   ;; Direct zero-hop unary in-process RPC call by method ID (enforces RpcUnary kind).
   (def (rpc-call-local !e) ((svc (RpcService !e)) (method-id i64) (payload str) (env wt/ReqEnv))
     -> (res/Result str RpcErr) !e
     (let ((m (get (rpcservice-by-id svc) method-id)))
       (if (null m)
-        (res/Err (make-rpcerr (wt/RPC-UNIMPLEMENTED) "method not found" ""))
+        (rpc-fail (wt/RPC-UNIMPLEMENTED) "method not found")
         (match (rpcmethod-kind m)
           ((RpcUnary) (funcall (rpcmethod-handler m) payload env))
-          (_ (res/Err (make-rpcerr (wt/RPC-UNIMPLEMENTED) "method requires streaming transport" "")))))))
+          (_ (rpc-fail (wt/RPC-UNIMPLEMENTED) "method requires streaming transport"))))))
 
   ;; True iff req carries exactly one Content-Type header matching want (case-insensitive, trims OWS before ';').
   (def- req-ct-is-p ((req wt/WebReq) (want str)) -> bool
     (let ((cts (wt/req-headers-all req "content-type")))
-      (if (or (null cts) (not (null (cdr cts))))
-        nil
-        (let* ((ct (car cts))
-               (semi (bytes-find-byte ct 0 59))
-               (ess (wt/ascii-lower (wt/trim-ows (if (fx< semi 0) ct (sub ct 0 semi))))))
-          (equal ess want)))))
+      (and (not (null cts)) (null (cdr cts))
+           (let* ((ct (car cts)) (semi (bytes-find-byte ct 0 59)))
+             (equal (wt/ascii-lower (wt/trim-ows (if (fx< semi 0) ct (sub ct 0 semi)))) want)))))
 
-  ;; True iff method m is declared RpcUnary.
-  (def- (method-unary-p !e) ((m (RpcMethod !e))) -> bool
-    (match (rpcmethod-kind m) ((RpcUnary) t) (_ nil)))
+  ;; The unary method of svc called name, or nil.
+  (def- (unary-method !e) ((svc (RpcService !e)) (name str)) -> (? (RpcMethod !e))
+    (let ((m (get (rpcservice-by-name svc) name)))
+      (if (null m) nil (match (rpcmethod-kind m) ((RpcUnary) m) (_ nil)))))
+
+  ;; Body bytes of req.
+  (def- req-body ((req wt/WebReq)) -> str (match (wt/webreq-body req) ((wt/ReqBytes b) b) ((wt/ReqEmpty) "")))
+
+  ;; resp with the RPC status code in its header.
+  (def- with-status ((resp wt/WebResp) (code i64)) -> wt/WebResp (wt/resp-with-header resp "x-alien-rpc-status" (str code)))
 
   ;; Dispatch an HTTP-encapsulated ALNR v1 unary call requiring application/x-alien-rpc & single x-alien-schema-hash.
   (def (rpc-dispatch-alnr-http !e) ((svc (RpcService !e)) (method-name str) (req wt/WebReq) (env wt/ReqEnv))
     -> wt/WebResp !e
-    (let ((m (get (rpcservice-by-name svc) method-name))
-          (sh-hdrs (wt/req-headers-all req "x-alien-schema-hash"))
-          (want-sh (str (rpcservice-schema-hash svc))))
+    (let ((m (unary-method svc method-name)) (sh-hdrs (wt/req-headers-all req "x-alien-schema-hash")))
       (cond
-        ((or (null m) (not (method-unary-p m))) (wt/resp-text 501 "Unimplemented"))
+        ((null m) (wt/resp-text 501 "Unimplemented"))
         ((not (req-ct-is-p req "application/x-alien-rpc"))
          (wt/resp-text 415 "Unsupported Media Type: expected application/x-alien-rpc"))
-        ((or (null sh-hdrs) (not (null (cdr sh-hdrs))) (not (equal (car sh-hdrs) want-sh)))
-         (wt/resp-with-header (wt/resp-text 412 "Schema Mismatch") "x-alien-rpc-status" (str (wt/RPC-SCHEMA-MISMATCH))))
+        ((or (null sh-hdrs) (not (null (cdr sh-hdrs))) (not (equal (car sh-hdrs) (str (rpcservice-schema-hash svc)))))
+         (with-status (wt/resp-text 412 "Schema Mismatch") (wt/RPC-SCHEMA-MISMATCH)))
         (t
-         (let ((body (match (wt/webreq-body req) ((wt/ReqBytes b) b) ((wt/ReqEmpty) ""))))
-           (match (funcall (rpcmethod-handler m) body env)
-             ((res/Ok out)
-              (let ((r0 (wt/resp-bytes 200 "application/x-alien-rpc" out)))
-                (wt/resp-with-header r0 "x-alien-rpc-status" "0")))
-             ((res/Err e)
-              (let* ((wc (rpcerr-wire-code e))
-                     (r0 (wt/resp-text (wt/rpc-code-to-http wc) (rpcerr-msg e))))
-                (wt/resp-with-header r0 "x-alien-rpc-status" (str wc))))))))))
+         (match (funcall (rpcmethod-handler m) (req-body req) env)
+           ((res/Ok out) (with-status (wt/resp-bytes 200 "application/x-alien-rpc" out) 0))
+           ((res/Err e)
+            (let ((wc (rpcerr-wire-code e))) (with-status (wt/resp-text (wt/rpc-code-to-http wc) (rpcerr-msg e)) wc))))))))
 
   ;; Dispatch a JSON-over-HTTP unary RPC request requiring application/json (prevents simple-form CSRF).
   (def (rpc-dispatch-json-http !e) ((svc (RpcService !e)) (method-name str) (req wt/WebReq) (env wt/ReqEnv))
     -> wt/WebResp !e
-    (let ((m (get (rpcservice-by-name svc) method-name)))
+    (let ((m (unary-method svc method-name)))
       (cond
-        ((or (null m) (not (method-unary-p m))) (wt/resp-json 501 "{\"code\":12,\"message\":\"UNIMPLEMENTED\"}"))
+        ((null m) (wt/resp-json 501 "{\"code\":12,\"message\":\"UNIMPLEMENTED\"}"))
         ((not (req-ct-is-p req "application/json"))
          (wt/resp-text 415 "Unsupported Media Type: expected application/json"))
         (t
-         (let ((body (match (wt/webreq-body req) ((wt/ReqBytes b) b) ((wt/ReqEmpty) ""))))
-           (match (funcall (rpcmethod-handler m) body env)
-             ((res/Ok out) (wt/resp-json 200 out))
-             ((res/Err e)
-              (let ((wc (rpcerr-wire-code e)))
-                (wt/resp-json (wt/rpc-code-to-http wc)
-                  (cat "{\"code\":" (str wc) ",\"message\":" (json/quote-str (rpcerr-msg e)) "}"))))))))))
+         (match (funcall (rpcmethod-handler m) (req-body req) env)
+           ((res/Ok out) (wt/resp-json 200 out))
+           ((res/Err e)
+            (let ((wc (rpcerr-wire-code e)))
+              (wt/resp-json (wt/rpc-code-to-http wc)
+                (cat "{\"code\":" (str wc) ",\"message\":" (json/quote-str (rpcerr-msg e)) "}")))))))))
 
   ;; Format a strict JSON-RPC 2.0 error envelope with integer or string/null request id.
   (def- jrpc-err-json ((code i64) (msg str) (id-json str)) -> str
@@ -164,18 +158,17 @@
                 (ver (json/json-get-str obj "jsonrpc" ""))
                 (mname (json/json-get-str obj "method" ""))
                 (raw-id (get obj "id"))
-                (valid-id (and (has obj "id") (or (numberp raw-id) (stringp raw-id))))
                 (id-json (cond
                            ((numberp raw-id) (str raw-id))
                            ((stringp raw-id) (json/quote-str raw-id))
                            (t "null")))
-                (has-p (has obj "params"))
                 (p-val (get obj "params"))
-                (m (get (rpcservice-by-name svc) mname)))
+                (has-p (or (not (null p-val)) (has obj "params")))
+                (m (unary-method svc mname)))
            (cond
-             ((or (not (equal ver "2.0")) (fx= (len mname) 0) (not valid-id))
+             ((or (not (equal ver "2.0")) (fx= (len mname) 0) (not (or (numberp raw-id) (stringp raw-id))))
               (jrpc-err-json -32600 "Invalid Request" id-json))
-             ((or (null m) (not (method-unary-p m))) (jrpc-err-json -32601 "Method not found" id-json))
+             ((null m) (jrpc-err-json -32601 "Method not found" id-json))
              ((and has-p (not (mapp p-val)) (not (vecp p-val))) (jrpc-err-json -32602 "Invalid params" id-json))
              (t
               (match (funcall (rpcmethod-handler m) (if has-p (json/stringify p-val) "{}") env)
@@ -188,8 +181,8 @@
   ;; Dispatch a 5-byte length-prefixed gRPC unary frame via lib/acr_proto.aln, returning (grpc-status . framed-bytes).
   (def (rpc-dispatch-grpc-frame !e) ((svc (RpcService !e)) (method-name str) (raw-frame str) (env wt/ReqEnv))
     -> (pair i64 str) !e
-    (let ((m (get (rpcservice-by-name svc) method-name)))
-      (if (or (null m) (not (method-unary-p m)))
+    (let ((m (unary-method svc method-name)))
+      (if (null m)
         (cons (wt/RPC-UNIMPLEMENTED) "")
         (match (pb/grpc-decode-frame raw-frame)
           ((res/Err _) (cons (wt/RPC-INVALID-ARGUMENT) ""))
@@ -208,19 +201,19 @@
     ((query str) (max-depth i64) (max-complexity i64) (resolver (fn (gql/GqlDoc gql/GqlAnalysis) (res/Result str RpcErr) !e)))
     -> (res/Result str RpcErr) !e
     (match (gql/gql-parse query)
-      ((res/Err e) (res/Err (make-rpcerr (wt/RPC-INVALID-ARGUMENT) e "")))
+      ((res/Err e) (rpc-fail (wt/RPC-INVALID-ARGUMENT) e))
       ((res/Ok doc)
        (let ((verrs (gql/gql-validate doc)))
          (if (not (null verrs))
-           (res/Err (make-rpcerr (wt/RPC-INVALID-ARGUMENT) (car verrs) ""))
+           (rpc-fail (wt/RPC-INVALID-ARGUMENT) (car verrs))
            (match (gql/gql-analyze doc)
-             ((res/Err e) (res/Err (make-rpcerr (wt/RPC-RESOURCE-EXHAUSTED) e "")))
+             ((res/Err e) (rpc-fail (wt/RPC-RESOURCE-EXHAUSTED) e))
              ((res/Ok ana)
               (cond
                 ((fx> (gql/gqlanalysis-depth ana) max-depth)
-                 (res/Err (make-rpcerr (wt/RPC-RESOURCE-EXHAUSTED) "graphql: max depth exceeded" "")))
+                 (rpc-fail (wt/RPC-RESOURCE-EXHAUSTED) "graphql: max depth exceeded"))
                 ((fx> (gql/gqlanalysis-complexity ana) max-complexity)
-                 (res/Err (make-rpcerr (wt/RPC-RESOURCE-EXHAUSTED) "graphql: max complexity exceeded" "")))
+                 (rpc-fail (wt/RPC-RESOURCE-EXHAUSTED) "graphql: max complexity exceeded"))
                 (t (funcall resolver doc ana))))))))))
 
   ;; Build one field-encoding form for (defmsg ...) at macro-expansion time.

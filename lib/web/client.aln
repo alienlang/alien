@@ -2,6 +2,7 @@
 ;;; Bounded gate + fixed worker pool (zero monitors), per-hop SSRF + breaker, explicit reservation handoff.
 (module web.client
   (import result :as res)
+  (import macros :only (let-result))
   (import cidr :as cidr)
   (import acr_net :as net)
   (import acr_http_pool :as pool)
@@ -48,10 +49,9 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Synchronous replies delivered to client-request, client-stats and client-stop callers.
+  ;; A CgAck says 'ok, 'busy or 'stopped to a reservation, 'cancelled to a cancellation, and 'closed or 'open to a stop.
   (data CallerReply
-    (CgReserved (ref i64)) (CgReserveBusy (ref i64)) (CgReserveStopped (ref i64)) (CgCancelAck (ref i64))
-    (CgDone (ref i64) (result cc/ClientResult))
-    (CgStatsRes (ref i64) (stats ClientStats)) (CgStopped (ref i64) (ok bool)))
+    (CgAck (ref i64) (what sym)) (CgDone (ref i64) (result cc/ClientResult)) (CgStatsRes (ref i64) (stats ClientStats)))
 
   ;; Messages sent from the gate to worker actors.
   (data WorkerMsg
@@ -78,23 +78,19 @@
     (CgStats (ref i64) (reply (pid CallerReply)))
     (CgStop (ref i64) (deadline-ms i64) (reply (pid CallerReply))))
 
-  ;; Queued call waiting for an idle worker slot.
+  ;; Call without a worker slot: queued for one, or kept until wake-ms to be tried again.
   (struct QueuedCall
     (ref i64) (hop cc/ClientHopReq) (bytes i64) (retries i64) (attempts i64)
-    (deadline-ms i64) (reply (pid CallerReply)))
+    (deadline-ms i64) (reply (pid CallerReply)) (wake-ms i64))
 
-  ;; Backoff retry timer stored in the gate outside worker slots.
-  (struct RetryTimer
-    (ref i64) (hop cc/ClientHopReq) (bytes i64) (retries i64) (attempts i64)
-    (deadline-ms i64) (wake-ms i64) (reply (pid CallerReply)))
-
-  ;; Mutable-by-threading gate runtime state wrapping pure cc/GateState plus pid maps, sentinel and queues.
+  ;; Gate runtime state wrapping pure cc/GateState plus pid maps, sentinel, queues, the answers that a test wants lost
+  ;; once, the deadline of a stop (-1 while the client runs) and the callers waiting for it.
   (struct GateRt
     (g cc/GateState) (hp pool/HttpPool) (ca str) (marker (pid MarkerCmd)) (hooks ClientTestHooks)
     (worker-pids (map i64 (pid WorkerMsg))) (wedged-pids (map i64 (pid WorkerMsg)))
     (resv-pids (map i64 (pid CallerReply))) (active-replies (map i64 (pid CallerReply)))
-    (wait-queue (list QueuedCall)) (retry-timers (list RetryTimer))
-    (next-tick-ms i64) (drop-resv bool) (drop-free-ack bool) (drop-retire-ack bool) (drop-hop-ack bool))
+    (wait-queue (list QueuedCall)) (retry-timers (list QueuedCall)) (next-tick-ms i64) (drops (map sym bool))
+    (stop-dl i64) (waiters (list (pair i64 (pid CallerReply)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Low-Level Runtime Helpers (Zero Monitors, Safe Sends, Env Gate)
@@ -113,6 +109,10 @@
 
   ;; Sleep ms milliseconds without consuming mailbox messages.
   (def- sleep-ms ((ms i64)) -> bool !actors (if (fx<= ms 0) t (recv-match ((:after ms) t))))
+
+  ;; Report a failed call to its caller.
+  (def- fail ((reply (pid CallerReply)) (ref i64) (err cc/ClientErr) (attempts i64)) -> bool (!actors !try)
+    (safe-send reply (CgDone ref (cc/ClientFail err attempts))))
 
   ;; Return next bounded 0..50 ms polling slice until dl-ms.
   (def- poll-slice ((dl-ms i64)) -> i64 !io
@@ -172,420 +172,380 @@
   ;; 4. Worker Actor (Per-Hop SSRF, Pinned Pool Dial, Closing Handshake)
   ;; ---------------------------------------------------------------------------
 
-  ;; Re-send control msg every retry-ms until gate answers WkAck or WkAckRetire for (lease, op-seq).
-  ;; Any incoming WkAssign waits untouched in the mailbox until the closing handshake completes.
-  (def- worker-await-ack-loop ((gate (pid GateMsg)) (msg GateMsg) (lease cc/ClientLease)
-                               (op-seq i64) (retry-ms i64)) -> sym (!io !actors !try)
+  ;; Next message for this worker within ms, or nil. Until it is idle an assignment or a stop stays in the mailbox. Any
+  ;; answer is taken out, so that one to an old question can never pass for the answer to a later one.
+  (def- worker-recv ((idle bool) (ms i64)) -> (? WorkerMsg) !actors
     (recv-match
-      ((WkAck l q) :when (and (cc/lease-eq-p l lease) (fx= q op-seq)) 'ack)
-      ((WkAckRetire l q) :when (and (cc/lease-eq-p l lease) (fx= q op-seq)) 'retire)
-      ((WkAck _ _) (worker-await-ack-loop gate msg lease op-seq retry-ms))
-      ((WkAckRetire _ _) (worker-await-ack-loop gate msg lease op-seq retry-ms))
-      ((:after retry-ms)
-       (if (not (__acr_rt_pid_alive gate)) 'gone
-         (progn (safe-send gate msg) (worker-await-ack-loop gate msg lease op-seq retry-ms))))))
+      (m :when (match m
+                 ((or (WkAssign _ _ _ _ _ _ _) (WkStop)) idle)
+                 ((or (WkAck _ _) (WkAckRetire _ _) (WkHopOk _ _ _ _) (WkHopDenied _ _ _)) t) (_ nil))
+       m)
+      ((:after ms) nil)))
 
-  ;; Send msg once and wait for its matching (lease, op-seq) acknowledgement from the gate.
+  ;; Re-send control msg every retry-ms until the gate acknowledges (lease, op-seq). True iff the worker may go on; nil
+  ;; when it has to retire or the gate is gone.
+  (def- await-ack-loop ((gate (pid GateMsg)) (msg GateMsg) (lease cc/ClientLease) (op-seq i64)
+                          (retry-ms i64)) -> bool (!actors !try)
+    (let ((m (worker-recv nil retry-ms)))
+      (match m
+        ((WkAck l q) :when (and (fx= q op-seq) (cc/lease-eq-p l lease)) t)
+        ((WkAckRetire l q) :when (and (fx= q op-seq) (cc/lease-eq-p l lease)) nil)
+        (_ (if (or (not (null m)) (and (__acr_rt_pid_alive gate) (progn (safe-send gate msg) t)))
+             (await-ack-loop gate msg lease op-seq retry-ms) nil)))))
+
+  ;; Send msg and wait for its matching (lease, op-seq) acknowledgement from the gate.
   (def- worker-send-acked ((gate (pid GateMsg)) (msg GateMsg) (lease cc/ClientLease)
-                           (op-seq i64) (hooks ClientTestHooks)) -> sym (!io !actors !try)
-    (let ((rm (let ((v (clienttesthooks-worker-ack-retry-ms hooks))) (if (fx> v 0) v 100))))
-      (safe-send gate msg)
-      (worker-await-ack-loop gate msg lease op-seq rm)))
+                           (op-seq i64) (hooks ClientTestHooks)) -> bool (!actors !try)
+    (safe-send gate msg)
+    (await-ack-loop gate msg lease op-seq (let ((v (clienttesthooks-worker-ack-retry-ms hooks))) (if (fx> v 0) v 100))))
 
   ;; Reply to caller with result and complete the CgFree closing handshake; returns t to keep looping.
   (def- worker-finish ((gate (pid GateMsg)) (lease cc/ClientLease) (op-seq i64) (ref i64)
-                       (reply (pid CallerReply)) (result cc/ClientResult) (hooks ClientTestHooks)) -> bool (!io !actors !try)
+                       (reply (pid CallerReply)) (result cc/ClientResult) (hooks ClientTestHooks)) -> bool (!actors !try)
     (let (((me (pid WorkerMsg)) (self)))
       (safe-send reply (CgDone ref result))
-      (eq (worker-send-acked gate (CgFree lease op-seq me) lease op-seq hooks) 'ack)))
+      (worker-send-acked gate (CgFree lease op-seq me) lease op-seq hooks)))
 
   ;; Resolve host or wrap literal IP, validate every answer against SsrfPolicy, and pick the first IPv4 literal.
   (def- worker-resolve-hop ((plan cc/ClientPlan) (u whc/WebhookUrl) (dl-ms i64)
                             (hooks ClientTestHooks)) -> (res/Result str cc/ClientErr) (!io !actors !fs-ro !try)
-    (let* ((rem (fx- dl-ms (now-ms)))
-           (dns-ms (if (fx< rem 3000) rem 3000))
-           (raw (whc/webhookurl-ip u)))
-      (if (fx<= dns-ms 0)
-        (res/Err (cc/ClientErrTimeout))
-        (let* ((ov (clienttesthooks-dns-overrides hooks))
-               (host (whc/webhookurl-host u))
-               (answers
-                 (cond
-                   ((not (null raw)) (list (cidr/ip-format raw)))
-                   ((has ov host) (get-or ov host nil))
-                   (t (net/acr-dns-resolve host dns-ms)))))
-          (if (fx>= (now-ms) dl-ms) (res/Err (cc/ClientErrTimeout))
-            (match (cc/client-validate-ips plan answers)
-              ((res/Err e) (res/Err e))
-              ((res/Ok ips)
-               (let ((ip4 (cc/client-pick-ipv4 ips)))
-                 (if (null ip4) (res/Err (cc/ClientErrNetwork)) (res/Ok ip4))))))))))
+    (let* ((rem (fx- dl-ms (now-ms))) (raw (whc/webhookurl-ip u))
+           (ov (clienttesthooks-dns-overrides hooks)) (host (whc/webhookurl-host u))
+           (answers
+             (cond
+               ((fx<= rem 0) nil)
+               ((not (null raw)) (list (cidr/ip-format raw)))
+               ((has ov host) (get-or ov host nil))
+               (t (net/acr-dns-resolve host (if (fx< rem 3000) rem 3000))))))
+      (if (fx>= (now-ms) dl-ms) (res/Err (cc/ClientErrTimeout))
+        (let-result ((ips (cc/client-validate-ips plan answers)))
+          (let ((ip4 (cc/client-pick-ipv4 ips)))
+            (if (null ip4) (res/Err (cc/ClientErrNetwork)) (res/Ok ip4)))))))
 
-  ;; Wait for gate's WkHopOk or WkHopDenied for (lease, hop-seq) up to dl-ms, returning (br-gen . is-probe).
-  (def- worker-await-hop ((gate (pid GateMsg)) (lease cc/ClientLease) (hop-seq i64)
-                          (dl-ms i64)) -> (res/Result (pair i64 bool) cc/ClientErr) (!io !actors)
-    (recv-match
-      ((WkHopOk l hs g pr) :when (and (cc/lease-eq-p l lease) (fx= hs hop-seq)) (res/Ok (cons g pr)))
-      ((WkHopDenied l hs e) :when (and (cc/lease-eq-p l lease) (fx= hs hop-seq)) (res/Err e))
-      ((WkHopOk _ _ _ _) (worker-await-hop gate lease hop-seq dl-ms))
-      ((WkHopDenied _ _ _) (worker-await-hop gate lease hop-seq dl-ms))
-      ((:after (poll-slice dl-ms))
-       (cond ((not (__acr_rt_pid_alive gate)) (res/Err (cc/ClientErrStopped)))
-             ((fx>= (now-ms) dl-ms) (res/Err (cc/ClientErrTimeout)))
-             (t (worker-await-hop gate lease hop-seq dl-ms))))))
+  ;; Wait for the gate's WkHopOk or WkHopDenied for (lease, hop-seq) up to dl-ms.
+  (def- worker-await-hop ((gate (pid GateMsg)) (lease cc/ClientLease) (hop-seq i64) (dl-ms i64)) -> (? WorkerMsg) (!io !actors)
+    (let ((m (worker-recv nil (poll-slice dl-ms))))
+      (match m
+        ((or (WkHopOk l q _ _) (WkHopDenied l q _)) :when (and (fx= q hop-seq) (cc/lease-eq-p l lease)) m)
+        (_ (cond ((not (__acr_rt_pid_alive gate)) (WkHopDenied lease hop-seq (cc/ClientErrStopped)))
+                 ((fx>= (now-ms) dl-ms) (WkHopDenied lease hop-seq (cc/ClientErrTimeout)))
+                 (t (worker-await-hop gate lease hop-seq dl-ms)))))))
+
+  ;; Apply the faults that hooks want of a worker whose hop is admitted: a crash, stale CgFree messages or a delay.
+  (def- worker-faults ((gate (pid GateMsg)) (lease cc/ClientLease) (is-probe bool)
+                        (hooks ClientTestHooks)) -> bool (!actors !try)
+    (let* (((me (pid WorkerMsg)) (self)) (id (cc/clientlease-worker-id lease)) (gen (cc/clientlease-assign-gen lease))
+           (hang (clienttesthooks-worker-hang-gen1-ms hooks)))
+      (if (and is-probe (clienttesthooks-crash-on-probe-once hooks)) (error "test-probe-crash") nil)
+      (if (and (clienttesthooks-send-stale-free-once hooks) (fx= gen 2))
+        (progn
+          (safe-send gate (CgFree (cc/make-clientlease id 0) 1 me))
+          (safe-send gate (CgFree (cc/make-clientlease id 1) 2 me)))
+        nil)
+      (if (and (fx= id 1) (fx= gen 1)) (sleep-ms hang) t)))
+
+  ;; Resolve hop and have the gate admit it. Gives the address to dial and the breaker generation.
+  (def- worker-open-hop ((gate (pid GateMsg)) (plan cc/ClientPlan) (hooks ClientTestHooks) (lease cc/ClientLease)
+                         (hop cc/ClientHopReq) (hop-seq i64) (dl-ms i64))
+      -> (res/Result (pair str i64) cc/ClientErr) (!io !actors !fs-ro !try)
+    (let ((u (cc/clienthopreq-url hop)) ((me (pid WorkerMsg)) (self)))
+      (let-result ((ip (worker-resolve-hop plan u dl-ms hooks)))
+        (let ((pkey (cc/client-phys-key (whc/webhookurl-scheme u) ip (whc/webhookurl-port u) (whc/webhookurl-authority u)
+                      (cc/client-hop-partition hop))))
+          (if (not (safe-send gate (CgHop lease hop-seq (whc/webhook-url-origin u) pkey (cc/clienthopreq-scope hop) dl-ms me)))
+            (res/Err (cc/ClientErrStopped))
+            (match (worker-await-hop gate lease hop-seq dl-ms)
+              ((WkHopOk _ _ gen is-probe) (worker-faults gate lease is-probe hooks) (res/Ok (cons ip gen)))
+              ((WkHopDenied _ _ e) (res/Err e))
+              (_ (res/Err (cc/ClientErrProtocol)))))))))
 
   ;; Execute one pinned HTTP/1.1+TLS exchange against dial-ip under absolute deadline dl-ms.
   (def- worker-dial-pool ((hp pool/HttpPool) (plan cc/ClientPlan) (ca str) (hop cc/ClientHopReq)
                           (dial-ip str) (dl-ms i64) (seed str) (tseq i64))
       -> (res/Result pool/HttpPoolRespEx pool/HttpPoolErr) (!io !fs-ro !actors !try)
     (let* ((cfg (cc/clientplan-cfg plan)) (u (cc/clienthopreq-url hop)) (scheme (whc/webhookurl-scheme u))
-           (part (cc/client-hop-partition hop)) (nr (cc/client-hop-no-reuse-p hop))
-           (topts (if (equal scheme "https") (put (map) 'ca-pem ca) (map)))
-           (dial (pool/make-httppooldial dial-ip (whc/webhookurl-authority u) part topts (cc/clientcfg-max-body-bytes cfg)))
-           (tp (cc/client-traceparent-header (cc/clienthopreq-trace hop) seed tseq))
-           (hmap (cc/client-headers->map (cc/clienthopreq-headers hop) tp))
-           (dl-ns (let ((m (fx/ (cc/CLIENT-I61-MAX) 1000000))) (if (fx>= dl-ms m) (cc/CLIENT-I61-MAX) (fx* dl-ms 1000000))))
-           (ropts (pool/make-httppoolreqopts dl-ns (cc/clientcfg-max-header-bytes cfg)
-                    (cc/clientcfg-max-body-bytes cfg) nr)))
+           (cap (cc/clientcfg-max-body-bytes cfg)) (mx (cc/CLIENT-I61-MAX))
+           (dial (pool/make-httppooldial dial-ip (whc/webhookurl-authority u) (cc/client-hop-partition hop)
+                   (if (equal scheme "https") (put (map) 'ca-pem ca) (map)) cap))
+           (hmap (cc/client-headers->map (cc/clienthopreq-headers hop)
+                   (cc/client-traceparent-header (cc/clienthopreq-trace hop) seed tseq)))
+           (ropts (pool/make-httppoolreqopts (if (fx>= dl-ms (fx/ mx 1000000)) mx (fx* dl-ms 1000000))
+                    (cc/clientcfg-max-header-bytes cfg) cap (cc/client-hop-no-reuse-p hop))))
       (pool/http-pool-request-pinned-ex hp scheme dial (whc/webhookurl-port u)
         (cc/clienthopreq-method hop) (whc/webhookurl-target u) hmap (cc/clienthopreq-body hop) ropts)))
 
-  ;; Schedule retry backoff outside the worker slot via CgRetryAt with fallback result and await closing ack.
-  (def- worker-schedule-retry ((gate (pid GateMsg)) (lease cc/ClientLease) (op-seq i64) (ref i64)
-                               (hop cc/ClientHopReq) (retries i64) (attempts i64) (dl-ms i64) (delay-ms i64)
-                               (fallback cc/ClientResult) (reply (pid CallerReply)) (hooks ClientTestHooks)) -> bool (!io !actors !try)
-    (let* (((me (pid WorkerMsg)) (self)) (wake (cc/client-safe-add (now-ms) delay-ms))
-           (msg (CgRetryAt lease op-seq ref hop (fx+ retries 1) attempts dl-ms wake fallback reply me)))
-      (eq (worker-send-acked gate msg lease op-seq hooks) 'ack)))
-
-  ;; Execute a call hop by hop (redirects + retries under one deadline), returning t to continue worker loop.
+  ;; Execute a call hop by hop (redirects + retries under one deadline), returning t to continue worker loop. A retry
+  ;; waits in the gate, outside the worker slot, and carries res for a gate with no room for it.
   (def- worker-run-hops ((gate (pid GateMsg)) (hp pool/HttpPool) (plan cc/ClientPlan) (ca str) (seed str)
                          (hooks ClientTestHooks) (lease cc/ClientLease) (ref i64) (hop cc/ClientHopReq)
                          (retries i64) (attempts i64) (dl-ms i64) (reply (pid CallerReply))
                          (hop-seq i64) (op-seq i64) (tseq i64)) -> bool (!io !actors !fs-ro !try)
-    (if (fx>= (now-ms) dl-ms)
-      (worker-finish gate lease op-seq ref reply (cc/ClientFail (cc/ClientErrTimeout) attempts) hooks)
-      (let* ((u (cc/clienthopreq-url hop)) (scheme (whc/webhookurl-scheme u)) (origin (whc/webhook-url-origin u)))
-        (match (worker-resolve-hop plan u dl-ms hooks)
-          ((res/Err e) (worker-finish gate lease op-seq ref reply (cc/ClientFail e attempts) hooks))
-          ((res/Ok dial-ip)
-           (let* ((part (cc/client-hop-partition hop)) ((me (pid WorkerMsg)) (self))
-                  (pkey (cc/client-phys-key scheme dial-ip (whc/webhookurl-port u) (whc/webhookurl-authority u) part)))
-             (if (not (safe-send gate (CgHop lease hop-seq origin pkey (cc/clienthopreq-scope hop) dl-ms me)))
-               (worker-finish gate lease op-seq ref reply (cc/ClientFail (cc/ClientErrStopped) attempts) hooks)
-               (match (worker-await-hop gate lease hop-seq dl-ms)
-                 ((res/Err e) (worker-finish gate lease op-seq ref reply (cc/ClientFail e attempts) hooks))
-                 ((res/Ok bg-pr)
-                  (let ((br-gen (car bg-pr)) (is-probe (cdr bg-pr)))
-                    (if (and is-probe (clienttesthooks-crash-on-probe-once hooks))
-                      (error "test-probe-crash")
-                      nil)
-                    (if (and (clienttesthooks-send-stale-free-once hooks) (fx= (cc/clientlease-assign-gen lease) 2))
-                      (progn
-                        (safe-send gate (CgFree (cc/make-clientlease (cc/clientlease-worker-id lease) 0) 1 me))
-                        (safe-send gate (CgFree (cc/make-clientlease (cc/clientlease-worker-id lease) 1) 2 me)))
-                      nil)
-                    (if (and (fx> (clienttesthooks-worker-hang-gen1-ms hooks) 0)
-                             (fx= (cc/clientlease-worker-id lease) 1) (fx= (cc/clientlease-assign-gen lease) 1))
-                      (sleep-ms (clienttesthooks-worker-hang-gen1-ms hooks)) nil)
-                    (let* ((attempts1 (fx+ attempts 1))
-                           (pr (worker-dial-pool hp plan ca hop dial-ip dl-ms seed tseq))
-                           (out (match pr
-                                  ((res/Ok rp) (cc/HopStatus (pool/httppoolrespex-status rp)
-                                                 (cc/client-extract-retry-after (pool/httppoolrespex-header-list rp))))
-                                  ((res/Err pe) (pool-err->outcome pe))))
-                           (hd-ack (worker-send-acked gate (CgHopDone lease hop-seq op-seq br-gen (cc/breaker-outcome-of out) me)
-                                     lease op-seq hooks))
-                           (op1 (fx+ op-seq 1)))
-                      (if (not (eq hd-ack 'ack)) nil
-                        (match pr
-                          ((res/Ok rp)
-                           (let* ((st (pool/httppoolrespex-status rp)) (hs (pool/httppoolrespex-header-list rp))
-                                  (ok-res (cc/ClientOk st hs (pool/httppoolrespex-body rp)
-                                            (cat origin (whc/webhookurl-target u)) attempts1)))
-                             (match (cc/client-redirect-next plan hop st hs)
-                               ((cc/RedirectFollow next-hop)
-                                (worker-run-hops gate hp plan ca seed hooks lease ref next-hop retries attempts1
-                                  dl-ms reply (fx+ hop-seq 1) op1 (fx+ tseq 1)))
-                               ((cc/RedirectRefuse err)
-                                (worker-finish gate lease op1 ref reply (cc/ClientFail err attempts1) hooks))
-                               ((cc/RedirectNone)
-                                (match (cc/client-retry-next plan (cc/clienthopreq-method hop) out retries (draw-u60) (fx- dl-ms (now-ms)))
-                                  ((cc/RetryAfter delay)
-                                   (worker-schedule-retry gate lease op1 ref hop retries attempts1 dl-ms delay ok-res reply hooks))
-                                  ((cc/RetryStop _) (worker-finish gate lease op1 ref reply ok-res hooks)))))))
-                          ((res/Err _)
-                           (match (cc/client-retry-next plan (cc/clienthopreq-method hop) out retries (draw-u60) (fx- dl-ms (now-ms)))
-                             ((cc/RetryAfter delay)
-                              (let ((fb (cc/ClientFail (or (cc/client-outcome->err out) (cc/ClientErrNetwork)) attempts1)))
-                                (worker-schedule-retry gate lease op1 ref hop retries attempts1 dl-ms delay fb reply hooks)))
-                             ((cc/RetryStop me-err)
-                              (worker-finish gate lease op1 ref reply
-                                (cc/ClientFail (or me-err (cc/ClientErrNetwork)) attempts1) hooks)))))))))))))))))
+    (match (worker-open-hop gate plan hooks lease hop hop-seq dl-ms)
+      ((res/Err e) (worker-finish gate lease op-seq ref reply (cc/ClientFail e attempts) hooks))
+      ((res/Ok open)
+       (let* (((me (pid WorkerMsg)) (self)) (n (fx+ attempts 1)) (op1 (fx+ op-seq 1)) (u (cc/clienthopreq-url hop))
+              (pr (worker-dial-pool hp plan ca hop (car open) dl-ms seed tseq))
+              (out (match pr
+                     ((res/Ok rp) (cc/HopStatus (pool/httppoolrespex-status rp)
+                                    (cc/client-extract-retry-after (pool/httppoolrespex-header-list rp))))
+                     ((res/Err pe) (pool-err->outcome pe)))))
+         (if (not (worker-send-acked gate (CgHopDone lease hop-seq op-seq (cdr open) (cc/breaker-outcome-of out) me)
+                   lease op-seq hooks))
+           nil
+           (let ((res (match pr
+                        ((res/Ok rp) (cc/ClientOk (pool/httppoolrespex-status rp) (pool/httppoolrespex-header-list rp)
+                                       (pool/httppoolrespex-body rp)
+                                       (cat (whc/webhook-url-origin u) (whc/webhookurl-target u)) n))
+                        (_ (cc/ClientFail (or (cc/client-outcome->err out) (cc/ClientErrNetwork)) n)))))
+             (match (match res ((cc/ClientOk st hs _ _ _) (cc/client-redirect-next plan hop st hs)) (_ (cc/RedirectNone)))
+               ((cc/RedirectFollow next)
+                (worker-run-hops gate hp plan ca seed hooks lease ref next retries n dl-ms reply
+                  (fx+ hop-seq 1) op1 (fx+ tseq 1)))
+               ((cc/RedirectRefuse err) (worker-finish gate lease op1 ref reply (cc/ClientFail err n) hooks))
+               ((cc/RedirectNone)
+                (match (cc/client-retry-next plan (cc/clienthopreq-method hop) out retries (draw-u60) (fx- dl-ms (now-ms)))
+                  ((cc/RetryAfter delay)
+                   (worker-send-acked gate
+                     (CgRetryAt lease op1 ref hop (fx+ retries 1) n dl-ms (cc/client-safe-add (now-ms) delay) res reply me)
+                     lease op1 hooks))
+                  (_ (worker-finish gate lease op1 ref reply res hooks)))))))))))
 
   ;; Main worker actor loop: takes one assignment at a time with fresh monotonic per-call trace seed, exits on WkStop or WkAckRetire.
   (def- worker-loop ((gate (pid GateMsg)) (hp pool/HttpPool) (plan cc/ClientPlan) (ca str)
                      (seed str) (hooks ClientTestHooks) (wseq i64)) -> bool (!io !actors !fs-ro !try)
-    (recv-match
+    (match (worker-recv t 500)
       ((WkAssign lease ref hop retries attempts dl-ms reply)
-       (let* ((call-seed (cat seed "|" (str (cc/clientlease-worker-id lease)) "|"
-                              (str (cc/clientlease-assign-gen lease)) "|" (str wseq) "|" (str ref)))
-              (next-wseq (if (fx>= wseq (cc/CLIENT-I61-MAX)) 1 (fx+ wseq 1))))
+       (let ((call-seed (cat seed "|" (str (cc/clientlease-worker-id lease)) "|"
+                             (str (cc/clientlease-assign-gen lease)) "|" (str wseq) "|" (str ref))))
          (if (worker-run-hops gate hp plan ca call-seed hooks lease ref hop retries attempts dl-ms reply 1 1 (fx+ attempts 1))
-           (worker-loop gate hp plan ca seed hooks next-wseq)
+           (worker-loop gate hp plan ca seed hooks (if (fx>= wseq (cc/CLIENT-I61-MAX)) 1 (fx+ wseq 1)))
            t)))
       ((WkStop) t)
-      ((WkAck _ _) (worker-loop gate hp plan ca seed hooks wseq))
-      ((WkAckRetire _ _) (worker-loop gate hp plan ca seed hooks wseq))
-      ((WkHopOk _ _ _ _) (worker-loop gate hp plan ca seed hooks wseq))
-      ((WkHopDenied _ _ _) (worker-loop gate hp plan ca seed hooks wseq))
-      ((:after 500) (if (__acr_rt_pid_alive gate) (worker-loop gate hp plan ca seed hooks wseq) t))))
+      (_ (if (__acr_rt_pid_alive gate) (worker-loop gate hp plan ca seed hooks wseq) t))))
 
-  ;; Spawn one fresh worker actor bound lexically to gate, pool, plan, CA and hooks.
-  (def- spawn-worker ((gate (pid GateMsg)) (hp pool/HttpPool) (plan cc/ClientPlan) (ca str)
-                      (hooks ClientTestHooks)) -> (pid WorkerMsg) (!io !actors !fs-ro !try)
-    (let ((seed (match (res/from-try (xa-try (lambda () (sys-random-bytes 16))))
-                  ((res/Ok bs) (if (and (stringp bs) (fx>= (len bs) 16)) bs (cat "aw8-" (str (net/acr-monotonic-ns)))))
-                  (_ (cat "aw8-" (str (net/acr-monotonic-ns)))))))
-      (spawn (lambda () (worker-loop gate hp plan ca seed hooks 1)) nil)))
+  ;; 16 random bytes for the trace ids of one worker, or a text from the clock if the RNG fails.
+  (def- worker-seed () -> str (!io !fs-ro !try)
+    (match (res/from-try (xa-try (lambda () (sys-random-bytes 16))))
+      ((res/Ok bs) :when (and (stringp bs) (fx>= (len bs) 16)) bs)
+      (_ (cat "aw8-" (str (net/acr-monotonic-ns))))))
 
-  ;; Spawn initial worker pool slots 1..n.
-  (def- spawn-workers-loop ((i i64) (n i64) (gate (pid GateMsg)) (hp pool/HttpPool) (plan cc/ClientPlan)
-                            (ca str) (hooks ClientTestHooks) (acc (map i64 (pid WorkerMsg))))
-      -> (map i64 (pid WorkerMsg)) (!io !actors !fs-ro !try)
-    (if (fx> i n) acc
-      (spawn-workers-loop (fx+ i 1) n gate hp plan ca hooks
-        (put acc i (spawn-worker gate hp plan ca hooks)))))
+  ;; Fill slot sid with a fresh worker actor bound lexically to gate, pool, plan, CA and hooks.
+  (def- new-worker ((rt GateRt) (sid i64)) -> GateRt (!io !actors !fs-ro !try)
+    (let (((gate (pid GateMsg)) (self)) (hp (gatert-hp rt)) (plan (cc/gatestate-plan (gatert-g rt))) (ca (gatert-ca rt))
+          (hooks (gatert-hooks rt)) (seed (worker-seed)))
+      (gatert-with-worker-pids rt
+        (put (gatert-worker-pids rt) sid (spawn (lambda () (worker-loop gate hp plan ca seed hooks 1)) nil)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Gate Actor (Accounting, Maintenance, Wedged Workers & Shutdown)
   ;; ---------------------------------------------------------------------------
 
-  ;; Rebuild GateRt in a single allocation, updating the mutable runtime maps/queues/tick fields.
-  (def- rt-set ((rt GateRt) (g cc/GateState) (wp (map i64 (pid WorkerMsg))) (wdp (map i64 (pid WorkerMsg)))
-                (rp (map i64 (pid CallerReply))) (ar (map i64 (pid CallerReply)))
-                (wq (list QueuedCall)) (rts (list RetryTimer)) (nt i64)) -> GateRt
-    (make-gatert g (gatert-hp rt) (gatert-ca rt) (gatert-marker rt) (gatert-hooks rt)
-      wp wdp rp ar wq rts nt (gatert-drop-resv rt) (gatert-drop-free-ack rt)
-      (gatert-drop-retire-ack rt) (gatert-drop-hop-ack rt)))
+  ;; Number of worker slots of rt.
+  (def- worker-count ((rt GateRt)) -> i64 (cc/clientcfg-workers (cc/clientplan-cfg (cc/gatestate-plan (gatert-g rt)))))
 
-  ;; Update GateRt.g and remove ref from resv-pids in a single allocation.
-  (def- rt-drop-resv ((rt GateRt) (g cc/GateState) (ref i64)) -> GateRt
-    (rt-set rt g (gatert-worker-pids rt) (gatert-wedged-pids rt) (del (gatert-resv-pids rt) ref)
-      (gatert-active-replies rt) (gatert-wait-queue rt) (gatert-retry-timers rt) (gatert-next-tick-ms rt)))
+  ;; Fill the slots i..n with workers.
+  (def- new-workers ((rt GateRt) (i i64) (n i64)) -> GateRt (!io !actors !fs-ro !try)
+    (if (fx> i n) rt (new-workers (new-worker rt i) (fx+ i 1) n)))
+
+  ;; Update the pure state and forget the caller that held reservation ref.
+  (def- drop-resv ((rt GateRt) (g cc/GateState) (ref i64)) -> GateRt
+    (gatert-with-resv-pids (gatert-with-g rt g) (del (gatert-resv-pids rt) ref)))
 
   ;; Build a ClientStats snapshot from the gate runtime state.
-  (def- rt-stats ((rt GateRt) (stopped bool)) -> ClientStats
+  (def- rt-stats ((rt GateRt)) -> ClientStats
     (let ((g (gatert-g rt)))
       (make-clientstats (cc/gatestate-queued-bytes g) (fx+ (len (gatert-wait-queue rt)) (len (gatert-retry-timers rt)))
-        (cc/gate-active-worker-count g) (len (cc/gatestate-wedged g)) (len (cc/gatestate-permits g)) stopped)))
+        (cc/gate-active-worker-count g) (len (cc/gatestate-wedged g)) (len (cc/gatestate-permits g))
+        (fx>= (gatert-stop-dl rt) 0))))
 
-  ;; Zero-timeout selective receive checking if a dead caller already enqueued CgCall or CgCancel for ref.
-  (def- scan-dead-resv-mbox ((ref i64)) -> (? GateMsg) !actors
-    (recv-match
-      ((CgCall r hop b dl rep) :when (fx= r ref) (CgCall r hop b dl rep))
-      ((CgCancel r dl rep) :when (fx= r ref) (CgCancel r dl rep))
-      ((:after 0) nil)))
-
-  ;; Reclaim reservations only for callers confirmed dead with no CgCall or CgCancel pending in the mailbox.
-  (def- reap-dead-resvs ((ks (list i64)) (rt GateRt) (now i64)) -> GateRt (!io !actors !try)
+  ;; Release the reservations of dead callers. A CgCall or CgCancel that one of them had sent finds none and is refused.
+  (def- reap-dead-resvs ((ks (list i64)) (rt GateRt)) -> GateRt !actors
     (if (null ks) rt
-      (let* ((ref (car ks)) (pid (get (gatert-resv-pids rt) ref)))
-        (if (and (not (null pid)) (__acr_rt_pid_alive pid))
-          (reap-dead-resvs (cdr ks) rt now)
-          (let ((g1 (match (scan-dead-resv-mbox ref)
-                      ((CgCall r _ b _ rep)
-                       (let ((h (cc/gate-handoff-call (gatert-g rt) r b)))
-                         (safe-send rep (CgDone r (cc/ClientFail (cc/ClientErrTimeout) 0)))
-                         (if (car h) (cc/gate-release-call-bytes (cdr h) b) (cc/gate-release-dead-resv (gatert-g rt) r))))
-                      ((CgCancel r dl rep)
-                       (let ((cr (cc/gate-cancel (gatert-g rt) r dl now))) (safe-send rep (CgCancelAck r)) (cdr cr)))
-                      (_ (cc/gate-release-dead-resv (gatert-g rt) ref)))))
-            (reap-dead-resvs (cdr ks) (rt-drop-resv rt g1 ref) now))))))
-
-  ;; Update GateRt.g and active-replies in a single allocation.
-  (def- rt-set-ar ((rt GateRt) (g cc/GateState) (ar (map i64 (pid CallerReply)))) -> GateRt
-    (rt-set rt g (gatert-worker-pids rt) (gatert-wedged-pids rt) (gatert-resv-pids rt) ar
-      (gatert-wait-queue rt) (gatert-retry-timers rt) (gatert-next-tick-ms rt)))
+      (let ((pid (get (gatert-resv-pids rt) (car ks))))
+        (reap-dead-resvs (cdr ks)
+          (if (and (not (null pid)) (__acr_rt_pid_alive pid)) rt
+            (drop-resv rt (cc/gate-release-dead-resv (gatert-g rt) (car ks)) (car ks)))))))
 
   ;; Reap confirmed-dead wedged workers so their slots under the K cap and residual permits are released.
   (def- reap-dead-wedged ((ws (list cc/WedgedEntry)) (rt GateRt)) -> GateRt !actors
     (if (null ws) rt
       (let* ((id (cc/wedgedentry-id (car ws))) (wp (get (gatert-wedged-pids rt) id)))
-        (if (and (not (null wp)) (__acr_rt_pid_alive wp))
-          (reap-dead-wedged (cdr ws) rt)
-          (reap-dead-wedged (cdr ws)
-            (rt-set rt (cc/gate-reap-dead-wedged (gatert-g rt) id) (gatert-worker-pids rt)
-              (del (gatert-wedged-pids rt) id) (gatert-resv-pids rt) (gatert-active-replies rt)
-              (gatert-wait-queue rt) (gatert-retry-timers rt) (gatert-next-tick-ms rt)))))))
+        (reap-dead-wedged (cdr ws)
+          (if (and (not (null wp)) (__acr_rt_pid_alive wp)) rt
+            (gatert-with-wedged-pids (gatert-with-g rt (cc/gate-reap-dead-wedged (gatert-g rt) id))
+              (del (gatert-wedged-pids rt) id)))))))
 
-  ;; Detect dead or wedged busy workers (past deadline + wedge-grace-ms), replacing live wedged slots up to cap K.
-  (def- scan-busy-workers ((ks (list i64)) (rt GateRt) (now i64) (grace i64)) -> GateRt (!io !actors !fs-ro !try)
-    (if (null ks) rt
-      (let* ((sid (car ks)) (slot (cc/gate-slot-get (gatert-g rt) sid)))
-        (if (or (null slot) (not (cc/workerslot-busy slot)))
-          (scan-busy-workers (cdr ks) rt now grace)
-          (let* ((wp (get (gatert-worker-pids rt) sid)) (alive (and (not (null wp)) (__acr_rt_pid_alive wp)))
-                 (rep (get (gatert-active-replies rt) sid)) (cref (cc/workerslot-call-ref slot))
-                 (lease (cc/make-clientlease sid (cc/workerslot-gen slot))) ((me (pid GateMsg)) (self)))
-            (cond
-              ((not alive)
-               (if (not (null rep)) (safe-send rep (CgDone cref (cc/ClientFail (cc/ClientErrNetwork) 0))) nil)
-               (let* ((fr (cc/gate-free (gatert-g rt) lease (fx+ (cc/workerslot-last-op-seq slot) 1) t))
-                      (hk1 (clienttesthooks-with-crash-on-probe-once (gatert-hooks rt) nil))
-                      (nw (spawn-worker me (gatert-hp rt) (cc/gatestate-plan (gatert-g rt)) (gatert-ca rt) hk1)))
-                 (scan-busy-workers (cdr ks)
-                   (rt-set rt (cdr fr) (put (gatert-worker-pids rt) sid nw) (gatert-wedged-pids rt)
-                     (gatert-resv-pids rt) (del (gatert-active-replies rt) sid) (gatert-wait-queue rt)
-                     (gatert-retry-timers rt) (gatert-next-tick-ms rt))
-                   now grace)))
-              ((fx>= now (cc/client-safe-add (cc/workerslot-deadline-ms slot) grace))
-               (if (not (null rep)) (safe-send rep (CgDone cref (cc/ClientFail (cc/ClientErrTimeout) 0))) nil)
-               (let* ((wr (cc/gate-wedge-worker (gatert-g rt) sid)) (we (car wr)) (ar1 (del (gatert-active-replies rt) sid)))
-                 (if (null we)
-                   (scan-busy-workers (cdr ks) (rt-set-ar rt (cdr wr) ar1) now grace)
-                   (let ((nw (spawn-worker me (gatert-hp rt) (cc/gatestate-plan (cdr wr)) (gatert-ca rt) (gatert-hooks rt)))
-                         (wdp1 (if (null wp) (gatert-wedged-pids rt) (put (gatert-wedged-pids rt) (cc/wedgedentry-id we) wp))))
-                     (scan-busy-workers (cdr ks)
-                       (rt-set rt (cdr wr) (put (gatert-worker-pids rt) sid nw) wdp1 (gatert-resv-pids rt) ar1
-                         (gatert-wait-queue rt) (gatert-retry-timers rt) (gatert-next-tick-ms rt))
-                       now grace)))))
-              (t (scan-busy-workers (cdr ks) rt now grace))))))))
+  ;; Free the slot of a dead busy worker and, unless the client stops, fill it again (a crash wanted by a test is over).
+  ;; Move a live one that is late to the wedged table, as long as that has room, and fill its slot.
+  (def- replace-worker ((rt GateRt) (sid i64) (slot cc/WorkerSlot) (wp (? (pid WorkerMsg)))) -> GateRt (!io !actors !fs-ro !try)
+    (let ((g (gatert-g rt)))
+      (if (null wp)
+        (let ((rt1 (gatert-with-g rt (cdr (cc/gate-free g (cc/make-clientlease sid (cc/workerslot-gen slot))
+                                            (fx+ (cc/workerslot-last-op-seq slot) 1) t)))))
+          (if (fx>= (gatert-stop-dl rt) 0) (gatert-with-worker-pids rt1 (del (gatert-worker-pids rt) sid))
+            (new-worker (gatert-with-hooks rt1 (clienttesthooks-with-crash-on-probe-once (gatert-hooks rt) nil)) sid)))
+        (let* ((wr (cc/gate-wedge-worker g sid)) (we (car wr)) (rt1 (gatert-with-g rt (cdr wr))))
+          (if (null we) rt1
+            (new-worker (gatert-with-wedged-pids rt1 (put (gatert-wedged-pids rt) (cc/wedgedentry-id we) wp)) sid))))))
 
-  ;; Move due retry timers back into wait-queue, failing expired timers immediately.
-  (def- wake-retry-timers ((ts (list RetryTimer)) (now i64) (keep (list RetryTimer)) (ready (list QueuedCall))
-                           (g cc/GateState)) -> (tuple (list RetryTimer) (list QueuedCall) cc/GateState) (!actors !try)
-    (if (null ts) (vec (reverse keep) (reverse ready) g)
-      (let ((tm (car ts)))
+  ;; Detect dead busy workers in the slots from sid up and, unless the client stops, those past deadline + wedge-grace-ms.
+  (def- scan-busy-workers ((sid i64) (rt GateRt) (now i64)) -> GateRt (!io !actors !fs-ro !try)
+    (if (fx> sid (worker-count rt)) rt
+      (let ((slot (cc/gate-slot-get (gatert-g rt) sid)))
+        (scan-busy-workers (fx+ sid 1)
+          (if (or (null slot) (not (cc/workerslot-busy slot))) rt
+            (let* ((wp0 (get (gatert-worker-pids rt) sid)) (wp (if (and (not (null wp0)) (__acr_rt_pid_alive wp0)) wp0 nil))
+                   (ms (clienttesthooks-wedge-after-ms (gatert-hooks rt)))
+                   (reps (gatert-active-replies rt)) (rep (get reps sid)))
+              (if (and (not (null wp)) (or (fx>= (gatert-stop-dl rt) 0)
+                                           (fx< now (cc/client-safe-add (cc/workerslot-deadline-ms slot)
+                                                                        (if (fx> ms 0) ms 1000)))))
+                rt
+                (progn
+                  (if (null rep) nil (fail rep (cc/workerslot-call-ref slot)
+                                     (if (null wp) (cc/ClientErrNetwork) (cc/ClientErrTimeout)) 0))
+                  (replace-worker (gatert-with-active-replies rt (del reps sid)) sid slot wp)))))
+          now))))
+
+  ;; Fail call q without a worker and release its bytes.
+  (def- fail-queued ((g cc/GateState) (q QueuedCall) (err cc/ClientErr)) -> cc/GateState (!actors !try)
+    (fail (queuedcall-reply q) (queuedcall-ref q) err (queuedcall-attempts q))
+    (cc/gate-release-call-bytes g (queuedcall-bytes q)))
+
+  ;; Fail the calls qs of a client that stops.
+  (def- fail-stopped ((qs (list QueuedCall)) (g cc/GateState)) -> cc/GateState (!actors !try)
+    (if (null qs) g (fail-stopped (cdr qs) (fail-queued g (car qs) (cc/ClientErrStopped)))))
+
+  ;; Move due retry timers of ts back into wait-queue, failing expired timers immediately.
+  (def- wake-retry-timers ((ts (list QueuedCall)) (rt GateRt) (now i64) (keep (list QueuedCall)) (ready (list QueuedCall)))
+      -> GateRt (!actors !try)
+    (if (null ts)
+      (gatert-with-wait-queue (gatert-with-retry-timers rt (reverse keep)) (append (gatert-wait-queue rt) (reverse ready)))
+      (let ((q (car ts)))
         (cond
-          ((fx>= now (retrytimer-deadline-ms tm))
-           (safe-send (retrytimer-reply tm) (CgDone (retrytimer-ref tm) (cc/ClientFail (cc/ClientErrTimeout) (retrytimer-attempts tm))))
-           (wake-retry-timers (cdr ts) now keep ready (cc/gate-release-call-bytes g (retrytimer-bytes tm))))
-          ((fx<= (retrytimer-wake-ms tm) now)
-           (wake-retry-timers (cdr ts) now keep
-             (cons (make-queuedcall (retrytimer-ref tm) (retrytimer-hop tm) (retrytimer-bytes tm)
-                     (retrytimer-retries tm) (retrytimer-attempts tm) (retrytimer-deadline-ms tm) (retrytimer-reply tm)) ready) g))
-          (t (wake-retry-timers (cdr ts) now (cons tm keep) ready g))))))
+          ((fx>= now (queuedcall-deadline-ms q))
+           (wake-retry-timers (cdr ts) (gatert-with-g rt (fail-queued (gatert-g rt) q (cc/ClientErrTimeout))) now keep ready))
+          ((fx<= (queuedcall-wake-ms q) now) (wake-retry-timers (cdr ts) rt now keep (cons q ready)))
+          (t (wake-retry-timers (cdr ts) rt now (cons q keep) ready))))))
 
   ;; Assign queued calls to idle worker slots, dropping expired calls at dequeue without executing them.
   (def- dispatch-queued ((rt GateRt) (now i64)) -> GateRt (!io !actors !fs-ro !try)
-    (let* ((wq (gatert-wait-queue rt)) (g (gatert-g rt)))
-      (if (or (null wq) (cc/gate-wedged-full-p g)) rt
-        (let ((sid (cc/gate-free-slot-id g)))
-          (if (null sid) rt
-            (let ((q (car wq)))
-              (if (fx>= now (queuedcall-deadline-ms q))
-                (progn
-                  (safe-send (queuedcall-reply q) (CgDone (queuedcall-ref q) (cc/ClientFail (cc/ClientErrTimeout) (queuedcall-attempts q))))
-                  (dispatch-queued (rt-set rt (cc/gate-release-call-bytes g (queuedcall-bytes q)) (gatert-worker-pids rt)
-                                     (gatert-wedged-pids rt) (gatert-resv-pids rt) (gatert-active-replies rt)
-                                     (cdr wq) (gatert-retry-timers rt) (gatert-next-tick-ms rt)) now))
-                (let* (((me (pid GateMsg)) (self))
-                       (wp0 (get (gatert-worker-pids rt) sid))
-                       (wp (if (and (not (null wp0)) (__acr_rt_pid_alive wp0)) wp0
-                             (spawn-worker me (gatert-hp rt) (cc/gatestate-plan g) (gatert-ca rt) (gatert-hooks rt))))
-                       (ar (cc/gate-assign-worker g sid (queuedcall-ref q) (queuedcall-bytes q) (queuedcall-deadline-ms q)))
-                       (lease (car ar)) (g1 (cdr ar)))
-                  (safe-send wp (WkAssign lease (queuedcall-ref q) (queuedcall-hop q) (queuedcall-retries q)
-                                  (queuedcall-attempts q) (queuedcall-deadline-ms q) (queuedcall-reply q)))
-                  (dispatch-queued
-                    (rt-set rt g1 (put (gatert-worker-pids rt) sid wp) (gatert-wedged-pids rt) (gatert-resv-pids rt)
-                      (put (gatert-active-replies rt) sid (queuedcall-reply q)) (cdr wq)
-                      (gatert-retry-timers rt) (gatert-next-tick-ms rt))
-                    now)))))))))
+    (let* ((wq (gatert-wait-queue rt)) (g (gatert-g rt))
+           (sid (if (or (null wq) (cc/gate-wedged-full-p g)) nil (cc/gate-free-slot-id g))))
+      (if (null sid) rt
+        (let ((q (car wq)) (rt1 (gatert-with-wait-queue rt (cdr wq))))
+          (dispatch-queued
+            (if (fx>= now (queuedcall-deadline-ms q)) (gatert-with-g rt1 (fail-queued g q (cc/ClientErrTimeout)))
+              (let* ((wp0 (get (gatert-worker-pids rt) sid))
+                     (rt2 (if (and (not (null wp0)) (__acr_rt_pid_alive wp0)) rt1 (new-worker rt1 sid)))
+                     (wp (get (gatert-worker-pids rt2) sid)) (ref (queuedcall-ref q))
+                     (dl (queuedcall-deadline-ms q)) (rep (queuedcall-reply q))
+                     (ar (cc/gate-assign-worker g sid ref (queuedcall-bytes q) dl)))
+                (if (null wp) nil
+                  (safe-send wp (WkAssign (car ar) ref (queuedcall-hop q) (queuedcall-retries q)
+                                (queuedcall-attempts q) dl rep)))
+                (gatert-with-active-replies (gatert-with-g rt2 (cdr ar)) (put (gatert-active-replies rt2) sid rep))))
+            now)))))
 
   ;; Run periodic maintenance if now >= next-tick-ms (cannot be starved by continuous traffic).
   (def- maybe-tick ((rt GateRt) (now i64)) -> GateRt (!io !actors !fs-ro !try)
     (if (fx< now (gatert-next-tick-ms rt)) rt
-      (let* ((rt1 (rt-set rt (cc/gate-tick (gatert-g rt) now) (gatert-worker-pids rt) (gatert-wedged-pids rt)
-                    (gatert-resv-pids rt) (gatert-active-replies rt) (gatert-wait-queue rt)
-                    (gatert-retry-timers rt) (cc/client-safe-add now 50)))
-             (rt2 (reap-dead-resvs (map-keys (cc/gatestate-resvs (gatert-g rt1))) rt1 now))
-             (rt3 (reap-dead-wedged (cc/gatestate-wedged (gatert-g rt2)) rt2))
-             (grace (let ((v (clienttesthooks-wedge-after-ms (gatert-hooks rt3)))) (if (fx> v 0) v 1000)))
-             (rt4 (scan-busy-workers (map-keys (cc/gatestate-slots (gatert-g rt3))) rt3 now grace))
-             (wt (wake-retry-timers (gatert-retry-timers rt4) now nil nil (gatert-g rt4)))
-             (rt5 (rt-set rt4 (at wt 2) (gatert-worker-pids rt4) (gatert-wedged-pids rt4) (gatert-resv-pids rt4)
-                    (gatert-active-replies rt4) (append (gatert-wait-queue rt4) (at wt 1))
-                    (at wt 0) (gatert-next-tick-ms rt4))))
-        (dispatch-queued rt5 now))))
+      (let* ((g (cc/gate-tick (gatert-g rt) now))
+             (rt1 (reap-dead-resvs (map-keys (cc/gatestate-resvs g))
+                    (gatert-with-next-tick-ms (gatert-with-g rt g) (cc/client-safe-add now 50))))
+             (rt2 (scan-busy-workers 1 (reap-dead-wedged (cc/gatestate-wedged g) rt1) now)))
+        (wake-retry-timers (gatert-retry-timers rt2) rt2 now nil nil))))
 
-  ;; Emit a GateEmit acknowledgement to worker wpid, applying one-shot test drop hooks when configured.
-  (def- emit-worker-ack ((rt GateRt) (em cc/GateEmit) (wpid (pid WorkerMsg)) (is-hop bool)) -> GateRt (!actors !try)
-    (match em
-      ((cc/GateEmitNone) rt)
-      ((cc/GateEmitCancelAck _) rt)
-      ((cc/GateEmitAck l q)
-       (cond
-         ((and is-hop (gatert-drop-hop-ack rt)) (gatert-with-drop-hop-ack rt nil))
-         ((and (not is-hop) (gatert-drop-free-ack rt)) (gatert-with-drop-free-ack rt nil))
-         (t (safe-send wpid (WkAck l q)) rt)))
-      ((cc/GateEmitAckRetire l q)
-       (if (gatert-drop-retire-ack rt) (gatert-with-drop-retire-ack rt nil)
-         (progn (safe-send wpid (WkAckRetire l q)) rt)))))
+  ;; Send msg to p, unless a test wants the first answer of kind what lost.
+  (def- (answer m) ((rt GateRt) (what sym) (p (pid m)) (msg m)) -> GateRt (!actors !try)
+    (if (has (gatert-drops rt) what) (gatert-with-drops rt (del (gatert-drops rt) what)) (progn (safe-send p msg) rt)))
 
-  ;; Handle an incoming CgCall: hand off reservation, drop if expired/full/wedged-full, else queue and dispatch.
+  ;; Take over the state of transition r and send its acknowledgement to worker wp.
+  (def- emit ((rt GateRt) (r (pair cc/GateEmit cc/GateState)) (wp (pid WorkerMsg)) (what sym)) -> GateRt (!actors !try)
+    (let ((rt1 (gatert-with-g rt (cdr r))))
+      (match (car r)
+        ((cc/GateEmitAck l q) (answer rt1 what wp (WkAck l q)))
+        ((cc/GateEmitAckRetire l q) (answer rt1 'retire wp (WkAckRetire l q)))
+        (_ rt1))))
+
+  ;; Free the slot of lease, with the bytes of its call or without them, and answer worker wp.
+  (def- free-lease ((rt GateRt) (lease cc/ClientLease) (op-seq i64) (bytes bool) (wp (pid WorkerMsg))) -> GateRt (!actors !try)
+    (let ((g (gatert-g rt)) (ar (gatert-active-replies rt)))
+      (emit (if (null (cc/gate-lease-slot g lease)) rt
+              (gatert-with-active-replies rt (del ar (cc/clientlease-worker-id lease))))
+        (cc/gate-free g lease op-seq bytes) wp 'free)))
+
+  ;; Handle an incoming CgCall: hand off reservation, fail if stopping/expired/full/wedged-full, else queue.
   (def- handle-cg-call ((rt GateRt) (ref i64) (hop cc/ClientHopReq) (bytes i64) (dl-ms i64)
-                        (reply (pid CallerReply)) (now i64)) -> GateRt (!io !actors !fs-ro !try)
-    (let* ((ho (cc/gate-handoff-call (gatert-g rt) ref bytes)) (ok (car ho)) (g1 (cdr ho))
-           (cfg (cc/clientplan-cfg (cc/gatestate-plan g1))))
+                        (reply (pid CallerReply)) (now i64)) -> GateRt (!actors !try)
+    (let* ((ho (cc/gate-handoff-call (gatert-g rt) ref bytes)) (g1 (cdr ho)) (wq (gatert-wait-queue rt))
+           (err (cond ((fx>= (gatert-stop-dl rt) 0) (cc/ClientErrStopped))
+                      ((not (car ho)) (cc/ClientErrBusy))
+                      ((fx>= now dl-ms) (cc/ClientErrTimeout))
+                      ((or (cc/gate-wedged-full-p g1)
+                           (and (null (cc/gate-free-slot-id g1))
+                                (fx>= (len wq) (cc/clientcfg-queue (cc/clientplan-cfg (cc/gatestate-plan g1))))))
+                       (cc/ClientErrBusy))
+                      (t nil))))
       (cond
-        ((not ok) (safe-send reply (CgDone ref (cc/ClientFail (cc/ClientErrBusy) 0))) rt)
-        ((or (fx>= now dl-ms) (cc/gate-wedged-full-p g1)
-             (and (null (cc/gate-free-slot-id g1)) (fx>= (len (gatert-wait-queue rt)) (cc/clientcfg-queue cfg))))
-         (safe-send reply (CgDone ref (cc/ClientFail (if (fx>= now dl-ms) (cc/ClientErrTimeout) (cc/ClientErrBusy)) 0)))
-         (rt-drop-resv rt (cc/gate-release-call-bytes g1 bytes) ref))
-        (t (dispatch-queued
-             (rt-set rt g1 (gatert-worker-pids rt) (gatert-wedged-pids rt) (del (gatert-resv-pids rt) ref)
-               (gatert-active-replies rt) (append (gatert-wait-queue rt) (list (make-queuedcall ref hop bytes 0 0 dl-ms reply)))
-               (gatert-retry-timers rt) (gatert-next-tick-ms rt)) now)))))
+        ((null err) (gatert-with-wait-queue (drop-resv rt g1 ref)
+            (append wq (list (make-queuedcall ref hop bytes 0 0 dl-ms reply 0)))))
+        (t (fail reply ref err 0) (if (car ho) (drop-resv rt (cc/gate-release-call-bytes g1 bytes) ref) rt)))))
 
-  ;; True iff lease matches the current active busy assignment of its worker slot.
-  (def- active-lease-p ((g cc/GateState) (l cc/ClientLease)) -> bool
-    (let ((slot (cc/gate-slot-get g (cc/clientlease-worker-id l))))
-      (and (not (null slot)) (cc/workerslot-busy slot) (fx= (cc/workerslot-gen slot) (cc/clientlease-assign-gen l)))))
+  ;; Handle CgRetryAt: schedule timer outside worker slot and free slot; the caller gets the fallback if the timer table is full.
+  (def- handle-cg-retry ((rt GateRt) (lease cc/ClientLease) (op-seq i64) (q QueuedCall) (fallback cc/ClientResult)
+                         (wp (pid WorkerMsg)) (now i64)) -> GateRt (!actors !try)
+    (let* ((g (gatert-g rt)) (slot (cc/gate-lease-slot g lease))
+           (ts (gatert-retry-timers rt)) (stopping (fx>= (gatert-stop-dl rt) 0))
+           (err (cond (stopping (cc/ClientErrStopped)) ((fx>= now (queuedcall-deadline-ms q)) (cc/ClientErrTimeout))
+                      ((fx>= (len ts) (cc/clientcfg-queue (cc/clientplan-cfg (cc/gatestate-plan g))))
+                       (cc/ClientErrBusy)) (t nil)))
+           (rt1 (free-lease rt lease op-seq (or (null slot) (not (null err))) wp)))
+      (cond
+        ((null slot) rt1)
+        ((null err) (gatert-with-retry-timers rt1 (cons (queuedcall-with-bytes q (cc/workerslot-call-bytes slot)) ts)))
+        (t (safe-send (queuedcall-reply q)
+             (CgDone (queuedcall-ref q)
+               (match fallback ((cc/ClientOk _ _ _ _ _) :when (not stopping) fallback)
+                 (_ (cc/ClientFail err (queuedcall-attempts q))))))
+           rt1))))
 
-  ;; Handle CgRetryAt: schedule timer outside worker slot and free slot; returns fallback response if timer table is full.
-  (def- handle-cg-retry ((rt GateRt) (lease cc/ClientLease) (op-seq i64) (ref i64) (hop cc/ClientHopReq)
-                         (retries i64) (attempts i64) (dl-ms i64) (wake-ms i64) (fallback cc/ClientResult)
-                         (reply (pid CallerReply)) (wpid (pid WorkerMsg)) (now i64)) -> GateRt (!io !actors !fs-ro !try)
-    (let* ((g (gatert-g rt)) (sid (cc/clientlease-worker-id lease)) (slot (cc/gate-slot-get g sid))
-           (cur-p (and (not (null slot)) (cc/workerslot-busy slot)
-                       (fx= (cc/workerslot-gen slot) (cc/clientlease-assign-gen lease)))))
-      (if (not cur-p)
-        (let ((fr (cc/gate-free g lease op-seq t))) (emit-worker-ack (gatert-with-g rt (cdr fr)) (car fr) wpid nil))
-        (let* ((cfg (cc/clientplan-cfg (cc/gatestate-plan g)))
-               (cbytes (if (null slot) 0 (cc/workerslot-call-bytes slot)))
-               (can-q (and (fx< now dl-ms) (fx< (len (gatert-retry-timers rt)) (cc/clientcfg-queue cfg)))))
-          (if (not can-q)
-            (let ((fr (cc/gate-free g lease op-seq t))
-                  (term-res (match fallback
-                              ((cc/ClientOk _ _ _ _ _) fallback)
-                              (_ (cc/ClientFail (if (fx>= now dl-ms) (cc/ClientErrTimeout) (cc/ClientErrBusy)) attempts)))))
-              (safe-send reply (CgDone ref term-res))
-              (dispatch-queued (emit-worker-ack (rt-set-ar rt (cdr fr) (del (gatert-active-replies rt) sid)) (car fr) wpid nil) now))
-            (let* ((fr (cc/gate-free g lease op-seq nil))
-                   (tm (make-retrytimer ref hop cbytes retries attempts dl-ms wake-ms reply)))
-              (dispatch-queued
-                (emit-worker-ack
-                  (rt-set rt (cdr fr) (gatert-worker-pids rt) (gatert-wedged-pids rt) (gatert-resv-pids rt)
-                    (del (gatert-active-replies rt) sid) (gatert-wait-queue rt) (cons tm (gatert-retry-timers rt))
-                    (gatert-next-tick-ms rt))
-                  (car fr) wpid nil) now)))))))
-
-  ;; Fail all queued calls and retry timers with ClientErrStopped during shutdown.
-  (def- fail-queued-stopped ((wq (list QueuedCall)) (g cc/GateState)) -> cc/GateState (!actors !try)
-    (if (null wq) g
-      (let ((q (car wq)))
-        (safe-send (queuedcall-reply q) (CgDone (queuedcall-ref q) (cc/ClientFail (cc/ClientErrStopped) (queuedcall-attempts q))))
-        (fail-queued-stopped (cdr wq) (cc/gate-release-call-bytes g (queuedcall-bytes q))))))
-
-  ;; Fail all pending retry timers with ClientErrStopped during shutdown.
-  (def- fail-timers-stopped ((ts (list RetryTimer)) (g cc/GateState)) -> cc/GateState (!actors !try)
-    (if (null ts) g
-      (let ((tm (car ts)))
-        (safe-send (retrytimer-reply tm) (CgDone (retrytimer-ref tm) (cc/ClientFail (cc/ClientErrStopped) (retrytimer-attempts tm))))
-        (fail-timers-stopped (cdr ts) (cc/gate-release-call-bytes g (retrytimer-bytes tm))))))
+  ;; Handle one message that comes within ms, or give nil. Nothing is admitted once the client stops.
+  (def- gate-step ((rt GateRt) (ms i64)) -> (? GateRt) (!io !actors !try)
+    (match (recv-timeout ms)
+      ((cons _ m)
+       (let ((now (now-ms)) (g (gatert-g rt)) (stopping (fx>= (gatert-stop-dl rt) 0)))
+         (match m
+           ((CgReserve ref bytes dl rep)
+            (let ((rr (if stopping (cons nil g) (cc/gate-reserve g ref bytes dl now))))
+              (if (car rr)
+                (answer (gatert-with-resv-pids (gatert-with-g rt (cdr rr)) (put (gatert-resv-pids rt) ref rep))
+                  'resv rep (CgAck ref 'ok))
+                (progn (safe-send rep (CgAck ref (if stopping 'stopped 'busy))) (gatert-with-g rt (cdr rr))))))
+           ((CgCancel ref dl rep)
+            (safe-send rep (CgAck ref 'cancelled))
+            (drop-resv rt (cdr (cc/gate-cancel g ref dl now)) ref))
+           ((CgCall ref hop bytes dl rep) (handle-cg-call rt ref hop bytes dl rep now))
+           ((CgHop lease hs origin pkey scope dl wp)
+            (if (or stopping (fx>= now dl))
+              (progn (safe-send wp (WkHopDenied lease hs (if stopping (cc/ClientErrStopped) (cc/ClientErrTimeout)))) rt)
+              (match (cc/gate-hop-admit g lease hs origin pkey scope now)
+                ((cc/GateHopDenied g1 err) (safe-send wp (WkHopDenied lease hs err)) (gatert-with-g rt g1))
+                ((cc/GateHopOk g1 bg pr) (safe-send wp (WkHopOk lease hs bg pr)) (gatert-with-g rt g1)))))
+           ((CgHopDone lease hs q bg out wp) (emit rt (cc/gate-hop-done g lease hs q bg out now) wp 'hop))
+           ((CgRetryAt lease q ref hop retries attempts dl wake fb rep wp)
+            (handle-cg-retry rt lease q (make-queuedcall ref hop 0 retries attempts dl rep wake) fb wp now))
+           ((CgFree lease q wp) (free-lease rt lease q t wp))
+           ((CgStats ref rep) (safe-send rep (CgStatsRes ref (rt-stats rt))) rt)
+           ((CgStop ref dl rep)
+            (let ((rt1 (gatert-with-waiters rt (cons (cons ref rep) (gatert-waiters rt)))))
+              (if stopping rt1
+                (gatert-with-stop-dl
+                  (gatert-with-g (gatert-with-wait-queue (gatert-with-retry-timers rt1 nil) nil)
+                    (fail-stopped (append (gatert-wait-queue rt) (gatert-retry-timers rt)) g))
+                  dl))))
+           (_ rt))))
+      (_ nil)))
 
   ;; Send WkStop to all worker pids in the map.
   (def- stop-all-workers ((ks (list i64)) (m (map i64 (pid WorkerMsg)))) -> bool (!actors !try)
@@ -600,181 +560,71 @@
       (let ((p (get m (car ks))))
         (if (and (not (null p)) (__acr_rt_pid_alive p)) nil (all-pids-dead-p (cdr ks) m)))))
 
-  ;; Reply (CgStopped ref ok) to every pending stop waiter.
+  ;; True iff every worker of rt has exited, wedged ones too.
+  (def- workers-dead-p ((rt GateRt)) -> bool !actors
+    (let ((wp (gatert-worker-pids rt)) (wd (gatert-wedged-pids rt)))
+      (and (all-pids-dead-p (map-keys wp) wp) (all-pids-dead-p (map-keys wd) wd))))
+
+  ;; Reply ok to every pending stop waiter.
   (def- reply-stop-waiters ((ws (list (pair i64 (pid CallerReply)))) (ok bool)) -> bool (!actors !try)
     (if (null ws) t
-      (progn (safe-send (cdr (car ws)) (CgStopped (car (car ws)) ok)) (reply-stop-waiters (cdr ws) ok))))
+      (progn (safe-send (cdr (car ws)) (CgAck (car (car ws)) (if ok 'closed 'open))) (reply-stop-waiters (cdr ws) ok))))
 
   ;; Wait up to dl-ms for all active workers and wedged pids to exit after WkStop.
   (def- await-workers-exit ((rt GateRt) (dl-ms i64)) -> bool (!io !actors)
-    (let ((dead (and (all-pids-dead-p (map-keys (gatert-worker-pids rt)) (gatert-worker-pids rt))
-                     (all-pids-dead-p (map-keys (gatert-wedged-pids rt)) (gatert-wedged-pids rt)))))
-      (cond (dead t) ((fx>= (now-ms) dl-ms) nil) (t (sleep-ms 10) (await-workers-exit rt dl-ms)))))
+    (cond ((workers-dead-p rt) t) ((fx>= (now-ms) dl-ms) nil) (t (sleep-ms 10) (await-workers-exit rt dl-ms))))
 
   ;; Zero-capture sentinel actor: stopped synchronously by gate ONLY on clean stop (ok = t).
   ;; Stays parked alive on deadline expiry or gate crash so late client-stop calls always observe nil.
-  (def- stop-marker-loop () -> bool !actors (recv-match ((MarkerStop) t)))
+  (def- stop-marker-loop () -> bool !actors (match (recv) ((MarkerStop) t) (_ (stop-marker-loop))))
 
-  ;; Wait until sentinel pid exits or dl-ms passes using registration-free liveness probes.
+  ;; Stop the stop-outcome sentinel before gate exits on a clean stop (ok = t): true once its pid has exited, by dl-ms.
   (def- await-marker-dead ((p (pid MarkerCmd)) (dl-ms i64)) -> bool (!io !actors)
     (cond ((not (__acr_rt_pid_alive p)) t) ((fx>= (now-ms) dl-ms) nil) (t (sleep-ms 5) (await-marker-dead p dl-ms))))
 
-  ;; Stop the stop-outcome sentinel synchronously before gate exits on a clean stop (ok = t).
-  (def- stop-marker-sync ((marker (pid MarkerCmd))) -> bool (!io !actors !try)
-    (if (not (__acr_rt_pid_alive marker)) t
-      (progn (safe-send marker (MarkerStop)) (await-marker-dead marker (cc/client-safe-add (now-ms) 500)))))
+  ;; Answer after the stop. A clean one (ok) drains the mailbox and ends; one that timed out goes on, without closing the
+  ;; pool again, until the last worker has exited.
+  (def- gate-stopped-loop ((rt GateRt) (ok bool)) -> bool (!io !actors !try)
+    (reply-stop-waiters (gatert-waiters rt) ok)
+    (if (and (not ok) (workers-dead-p rt)) t
+      (let* ((rt0 (gatert-with-waiters rt nil)) (rt1 (gate-step rt0 (if ok 0 50))))
+        (if (and ok (null rt1)) t (gate-stopped-loop (or rt1 rt0) ok)))))
 
-  ;; Permanent stop outcome once gate has exited: t iff sentinel was stopped on clean stop, nil on timeout/crash.
-  (def- dead-gate-stop-outcome ((marker (pid MarkerCmd))) -> bool !actors (not (__acr_rt_pid_alive marker)))
-
-  ;; Reap crashed busy workers during shutdown drain without spawning replacements so stop does not stall.
-  (def- reap-dead-busy-drain ((ks (list i64)) (rt GateRt)) -> GateRt (!actors !try)
-    (if (null ks) rt
-      (let* ((sid (car ks)) (slot (cc/gate-slot-get (gatert-g rt) sid)))
-        (if (or (null slot) (not (cc/workerslot-busy slot)))
-          (reap-dead-busy-drain (cdr ks) rt)
-          (let ((wp (get (gatert-worker-pids rt) sid)))
-            (if (and (not (null wp)) (__acr_rt_pid_alive wp))
-              (reap-dead-busy-drain (cdr ks) rt)
-              (let* ((rep (get (gatert-active-replies rt) sid))
-                     (lease (cc/make-clientlease sid (cc/workerslot-gen slot)))
-                     (fr (cc/gate-free (gatert-g rt) lease (fx+ (cc/workerslot-last-op-seq slot) 1) t)))
-                (if (not (null rep))
-                  (safe-send rep (CgDone (cc/workerslot-call-ref slot) (cc/ClientFail (cc/ClientErrNetwork) 0)))
-                  nil)
-                (reap-dead-busy-drain (cdr ks)
-                  (rt-set rt (cdr fr) (del (gatert-worker-pids rt) sid) (gatert-wedged-pids rt) (gatert-resv-pids rt)
-                    (del (gatert-active-replies rt) sid) (gatert-wait-queue rt) (gatert-retry-timers rt)
-                    (gatert-next-tick-ms rt))))))))))
-
-  ;; Selective receive over only the 9 GateMsg constructors while stopped (leaves any unrelated messages in mailbox).
-  (defmacro recv-stopped-gate (rt-expr clean-expr after-ms on-after on-loop)
-    `(recv-match
-       ((CgStop r _ rep) (safe-send rep (CgStopped r ,clean-expr)) ,on-loop)
-       ((CgStats r rep) (safe-send rep (CgStatsRes r ,(if clean-expr '(make-clientstats 0 0 0 0 0 t) `(rt-stats ,rt-expr t)))) ,on-loop)
-       ((CgReserve r _ _ rep) (safe-send rep (CgReserveStopped r)) ,on-loop)
-       ((CgCancel r _ rep) (safe-send rep (CgCancelAck r)) ,on-loop)
-       ((CgCall r _ _ _ rep) (safe-send rep (CgDone r (cc/ClientFail (cc/ClientErrStopped) 0))) ,on-loop)
-       ((CgHop l hs _ _ _ _ wp) (safe-send wp (WkHopDenied l hs (cc/ClientErrStopped))) ,on-loop)
-       ((CgHopDone l _ q _ _ wp) (safe-send wp (WkAck l q)) ,on-loop)
-       ((CgRetryAt l q r _ _ a _ _ _ rep wp)
-        (safe-send rep (CgDone r (cc/ClientFail (cc/ClientErrStopped) a))) (safe-send wp (WkAckRetire l q)) ,on-loop)
-       ((CgFree l q wp) (safe-send wp (WkAckRetire l q)) ,on-loop)
-       ((:after ,after-ms) ,on-after)))
-
-  ;; Drain any already-queued GateMsg messages before gate exits after a clean stop (ok = t).
-  (def- gate-exit-drain-clean () -> bool (!actors !try)
-    (recv-stopped-gate nil t 0 t (gate-exit-drain-clean)))
-
-  ;; Post-timeout stopped state when client-stop timed out: replies nil without re-closing pool; marker stays alive after exit.
-  (def- gate-stopped-loop ((rt GateRt)) -> bool (!io !actors !try)
-    (if (and (all-pids-dead-p (map-keys (gatert-worker-pids rt)) (gatert-worker-pids rt))
-             (all-pids-dead-p (map-keys (gatert-wedged-pids rt)) (gatert-wedged-pids rt)))
-      t
-      (recv-stopped-gate rt nil 50 (gate-stopped-loop rt) (gate-stopped-loop rt))))
-
-  ;; Drain active workers until dl-ms (probing worker liveness), then stop workers and close pool once.
-  (def- gate-drain-loop ((rt GateRt) (dl-ms i64) (waiters (list (pair i64 (pid CallerReply))))) -> bool (!io !actors !try)
-    (let* ((rt0 (reap-dead-wedged (cc/gatestate-wedged (gatert-g rt)) rt))
-           (rt1 (reap-dead-busy-drain (map-keys (cc/gatestate-slots (gatert-g rt0))) rt0))
-           (now (now-ms))
-           (idle (and (fx= (cc/gate-active-worker-count (gatert-g rt1)) 0) (null (cc/gatestate-wedged (gatert-g rt1))))))
-      (if (or idle (fx>= now dl-ms))
-        (progn
-          (stop-all-workers (map-keys (gatert-worker-pids rt1)) (gatert-worker-pids rt1))
-          (let* ((w-ok (await-workers-exit rt1 dl-ms))
-                 (p-ok (pool/http-pool-close (gatert-hp rt1)))
-                 (ok0 (and idle w-ok p-ok (fx<= (now-ms) dl-ms)))
-                 (ok (if ok0 (stop-marker-sync (gatert-marker rt1)) nil)))
-            (reply-stop-waiters waiters ok)
-            (if ok (gate-exit-drain-clean) (gate-stopped-loop rt1))))
-        (let ((w (let ((r (fx- dl-ms now))) (cond ((fx> r 25) 25) ((fx< r 1) 1) (t r)))))
-          (recv-match
-            ((CgStop r _ rep) (gate-drain-loop rt1 dl-ms (cons (cons r rep) waiters)))
-            ((CgStats r rep) (safe-send rep (CgStatsRes r (rt-stats rt1 t))) (gate-drain-loop rt1 dl-ms waiters))
-            ((CgReserve r _ _ rep) (safe-send rep (CgReserveStopped r)) (gate-drain-loop rt1 dl-ms waiters))
-            ((CgCancel r dl rep)
-             (let ((cr (cc/gate-cancel (gatert-g rt1) r dl (now-ms))))
-               (safe-send rep (CgCancelAck r))
-               (gate-drain-loop (rt-drop-resv rt1 (cdr cr) r) dl-ms waiters)))
-            ((CgCall r _ b _ rep)
-             (let* ((ho (cc/gate-handoff-call (gatert-g rt1) r b))
-                    (g2 (if (car ho) (cc/gate-release-call-bytes (cdr ho) b) (gatert-g rt1))))
-               (safe-send rep (CgDone r (cc/ClientFail (cc/ClientErrStopped) 0)))
-               (gate-drain-loop (rt-drop-resv rt1 g2 r) dl-ms waiters)))
-            ((CgHop l hs _ _ _ _ wp) (safe-send wp (WkHopDenied l hs (cc/ClientErrStopped))) (gate-drain-loop rt1 dl-ms waiters))
-            ((CgHopDone l hs q bg out wp)
-             (let ((hd (cc/gate-hop-done (gatert-g rt1) l hs q bg out (now-ms))))
-               (gate-drain-loop (emit-worker-ack (gatert-with-g rt1 (cdr hd)) (car hd) wp t) dl-ms waiters)))
-            ((CgRetryAt l q r _ _ a _ _ _ rep wp)
-             (let* ((cur (active-lease-p (gatert-g rt1) l)) (fr (cc/gate-free (gatert-g rt1) l q t))
-                    (ar1 (if cur (del (gatert-active-replies rt1) (cc/clientlease-worker-id l)) (gatert-active-replies rt1))))
-               (if cur (safe-send rep (CgDone r (cc/ClientFail (cc/ClientErrStopped) a))) nil)
-               (gate-drain-loop (emit-worker-ack (rt-set-ar rt1 (cdr fr) ar1) (car fr) wp nil) dl-ms waiters)))
-            ((CgFree l q wp)
-             (let* ((cur (active-lease-p (gatert-g rt1) l)) (fr (cc/gate-free (gatert-g rt1) l q t))
-                    (ar1 (if cur (del (gatert-active-replies rt1) (cc/clientlease-worker-id l)) (gatert-active-replies rt1))))
-               (gate-drain-loop (emit-worker-ack (rt-set-ar rt1 (cdr fr) ar1) (car fr) wp nil) dl-ms waiters)))
-            ((:after w) (gate-drain-loop rt1 dl-ms waiters)))))))
+  ;; Drain active workers until the stop deadline (probing worker liveness), then stop workers and close pool once.
+  (def- gate-drain-loop ((rt GateRt)) -> bool (!io !actors !fs-ro !try)
+    (let* ((now (now-ms)) (dl (gatert-stop-dl rt)) (wp (gatert-worker-pids rt))
+           (rt1 (scan-busy-workers 1 (reap-dead-wedged (cc/gatestate-wedged (gatert-g rt)) rt) now)) (g (gatert-g rt1))
+           (idle (and (fx= (cc/gate-active-worker-count g) 0) (null (cc/gatestate-wedged g)))))
+      (if (or idle (fx>= now dl))
+        (let* ((_s (stop-all-workers (map-keys wp) wp)) (w-ok (await-workers-exit rt1 dl))
+               (p-ok (pool/http-pool-close (gatert-hp rt1)))
+               (marker (gatert-marker rt1)))
+          (if (and idle w-ok p-ok (fx<= (now-ms) dl)
+                   (progn (safe-send marker (MarkerStop)) (await-marker-dead marker (cc/client-safe-add (now-ms) 500))))
+            (gate-stopped-loop (gatert-with-g rt1 (cc/gate-state-new (cc/gatestate-plan g))) t)
+            (gate-stopped-loop rt1 nil)))
+        (gate-drain-loop (or (gate-step rt1 (let ((r (fx- dl now))) (if (fx> r 25) 25 r))) rt1)))))
 
   ;; Main gate actor event loop; runs maintenance on absolute next-tick-ms after every message.
   (def- gate-loop ((rt GateRt)) -> bool (!io !actors !fs-ro !try)
-    (let* ((rt0 (maybe-tick rt (now-ms)))
-           (rem (fx- (gatert-next-tick-ms rt0) (now-ms)))
-           (wait (cond ((fx<= rem 0) 1) ((fx> rem 50) 50) (t rem))))
-      (recv-match
-        ((CgReserve ref bytes dl rep)
-         (let ((rr (cc/gate-reserve (gatert-g rt0) ref bytes dl (now-ms))))
-           (if (not (car rr))
-             (progn (safe-send rep (CgReserveBusy ref)) (gate-loop (gatert-with-g rt0 (cdr rr))))
-             (let ((rt1 (rt-set rt0 (cdr rr) (gatert-worker-pids rt0) (gatert-wedged-pids rt0)
-                          (put (gatert-resv-pids rt0) ref rep) (gatert-active-replies rt0)
-                          (gatert-wait-queue rt0) (gatert-retry-timers rt0) (gatert-next-tick-ms rt0))))
-               (if (gatert-drop-resv rt1)
-                 (gate-loop (gatert-with-drop-resv rt1 nil))
-                 (progn (safe-send rep (CgReserved ref)) (gate-loop rt1)))))))
-        ((CgCancel ref dl rep)
-         (let ((cr (cc/gate-cancel (gatert-g rt0) ref dl (now-ms))))
-           (safe-send rep (CgCancelAck ref))
-           (gate-loop (rt-drop-resv rt0 (cdr cr) ref))))
-        ((CgCall ref hop bytes dl rep) (gate-loop (handle-cg-call rt0 ref hop bytes dl rep (now-ms))))
-        ((CgHop lease hs origin pkey scope dl wp)
-         (let ((now (now-ms)))
-           (if (fx>= now dl)
-             (progn (safe-send wp (WkHopDenied lease hs (cc/ClientErrTimeout))) (gate-loop rt0))
-             (match (cc/gate-hop-admit (gatert-g rt0) lease hs origin pkey scope now)
-               ((cc/GateHopDenied g1 err) (safe-send wp (WkHopDenied lease hs err)) (gate-loop (gatert-with-g rt0 g1)))
-               ((cc/GateHopOk g1 bg pr) (safe-send wp (WkHopOk lease hs bg pr)) (gate-loop (gatert-with-g rt0 g1)))))))
-        ((CgHopDone lease hs q bg out wp)
-         (let ((hd (cc/gate-hop-done (gatert-g rt0) lease hs q bg out (now-ms))))
-           (gate-loop (emit-worker-ack (gatert-with-g rt0 (cdr hd)) (car hd) wp t))))
-        ((CgRetryAt lease q ref hop retries attempts dl wake fb rep wp)
-         (gate-loop (handle-cg-retry rt0 lease q ref hop retries attempts dl wake fb rep wp (now-ms))))
-        ((CgFree lease q wp)
-         (let* ((cur (active-lease-p (gatert-g rt0) lease)) (fr (cc/gate-free (gatert-g rt0) lease q t))
-                (ar1 (if cur (del (gatert-active-replies rt0) (cc/clientlease-worker-id lease)) (gatert-active-replies rt0)))
-                (rt1 (emit-worker-ack (rt-set-ar rt0 (cdr fr) ar1) (car fr) wp nil)))
-           (gate-loop (dispatch-queued rt1 (now-ms)))))
-        ((CgStats ref rep) (safe-send rep (CgStatsRes ref (rt-stats rt0 nil))) (gate-loop rt0))
-        ((CgStop ref dl rep)
-         (let* ((g1 (fail-queued-stopped (gatert-wait-queue rt0) (gatert-g rt0)))
-                (g2 (fail-timers-stopped (gatert-retry-timers rt0) g1))
-                (rt1 (rt-set rt0 g2 (gatert-worker-pids rt0) (gatert-wedged-pids rt0) (gatert-resv-pids rt0)
-                       (gatert-active-replies rt0) nil nil (gatert-next-tick-ms rt0))))
-           (gate-drain-loop rt1 dl (list (cons ref rep)))))
-        ((:after wait) (gate-loop rt0)))))
+    (let* ((now (now-ms)) (rt0 (dispatch-queued (maybe-tick rt now) now))
+           (rt1 (or (gate-step rt0 (poll-slice (gatert-next-tick-ms rt0))) rt0)))
+      (if (fx>= (gatert-stop-dl rt1) 0) (gate-drain-loop rt1) (gate-loop rt1))))
+
+  ;; Answers that the hooks want lost once.
+  (def- drops-of ((hooks ClientTestHooks)) -> (map sym bool)
+    (let* ((m0 (map)) (m1 (if (clienttesthooks-drop-reserved-once hooks) (put m0 'resv t) m0))
+           (m2 (if (clienttesthooks-drop-free-ack-once hooks) (put m1 'free t) m1))
+           (m3 (if (clienttesthooks-drop-retire-ack-once hooks) (put m2 'retire t) m2)))
+      (if (clienttesthooks-drop-hop-done-ack-once hooks) (put m3 'hop t) m3)))
 
   ;; Gate actor entrypoint: spawns the fixed K worker pool then enters gate-loop.
   (def- gate-entry ((plan cc/ClientPlan) (hp pool/HttpPool) (ca str) (marker (pid MarkerCmd))
                     (hooks ClientTestHooks)) -> bool (!io !actors !fs-ro !try)
-    (let* (((me (pid GateMsg)) (self))
-           (n (cc/clientcfg-workers (cc/clientplan-cfg plan)))
-           (wp (spawn-workers-loop 1 n me hp plan ca hooks (map)))
-           (rt (make-gatert (cc/gate-state-new plan) hp ca marker hooks wp (map) (map) (map) nil nil
-                 (cc/client-safe-add (now-ms) 50)
-                 (clienttesthooks-drop-reserved-once hooks) (clienttesthooks-drop-free-ack-once hooks)
-                 (clienttesthooks-drop-retire-ack-once hooks) (clienttesthooks-drop-hop-done-ack-once hooks))))
-      (gate-loop rt)))
+    (gate-loop
+      (new-workers (make-gatert (cc/gate-state-new plan) hp ca marker hooks (map) (map) (map) (map) nil nil
+                     (cc/client-safe-add (now-ms) 50) (drops-of hooks) -1 nil)
+        1 (cc/clientcfg-workers (cc/clientplan-cfg plan)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. Public Client API & Caller Handoff Protocol
@@ -783,88 +633,77 @@
   ;; Start a client with optional test hooks (refused unless ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST=1 when hooks set).
   (def client-start-with-hooks ((cfg cc/ClientCfg) (ca str) (hooks ClientTestHooks))
       -> (res/Result Client str) (!io !actors !fs-ro !try)
-    (let ((env-allow (loopback-test-env-p))
-          (has-hooks (or (fx> (len (clienttesthooks-dns-overrides hooks)) 0) (clienttesthooks-drop-reserved-once hooks)
-                         (clienttesthooks-drop-free-ack-once hooks) (clienttesthooks-drop-retire-ack-once hooks)
-                         (clienttesthooks-drop-hop-done-ack-once hooks) (fx> (clienttesthooks-caller-delay-before-call-ms hooks) 0)
-                         (clienttesthooks-fail-call-send hooks) (fx> (clienttesthooks-wedge-after-ms hooks) 0)
-                         (fx> (clienttesthooks-worker-ack-retry-ms hooks) 0)
-                         (fx> (clienttesthooks-worker-hang-gen1-ms hooks) 0)
-                         (clienttesthooks-crash-on-probe-once hooks) (clienttesthooks-send-stale-free-once hooks)
-                         (clienttesthooks-crash-after-reserve hooks))))
-      (if (and has-hooks (not env-allow))
+    (let ((env-allow (loopback-test-env-p)))
+      (if (and (not env-allow) (not (equal hooks (client-test-hooks-none))))
         (res/Err "client: test hooks require ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST=1")
-        (match (cc/client-cfg-validate cfg)
-          ((res/Err e) (res/Err e))
-          ((res/Ok plan0)
-           (let ((ca-pem (trust/load-ca-or-system ca)))
-             (if (null ca-pem) (res/Err "client: failed to load CA trust bundle")
-               (let* ((plan (cc/client-plan-with-loopback plan0 env-allow))
-                      (hp (pool/http-pool-new (pool/make-httppoolopts (cc/clientcfg-conns-per-origin cfg)
-                                                (cc/clientcfg-idle-ms cfg) (cc/clientcfg-request-timeout-ms cfg) 1 (map))))
-                      ((marker (pid MarkerCmd)) (spawn (lambda () -> bool (stop-marker-loop)) nil))
-                      ((gate (pid GateMsg)) (spawn (lambda () (gate-entry plan hp ca-pem marker hooks)) nil)))
-                 (res/Ok (make-client gate marker plan (clienttesthooks-caller-delay-before-call-ms hooks)
-                           (clienttesthooks-fail-call-send hooks) (clienttesthooks-crash-after-reserve hooks)))))))))))
+        (let-result ((plan0 (cc/client-cfg-validate cfg)))
+          (let ((ca-pem (trust/load-ca-or-system ca)))
+            (if (null ca-pem) (res/Err "client: failed to load CA trust bundle")
+              (let* ((plan (cc/client-plan-with-loopback plan0 env-allow))
+                     (hp (pool/http-pool-new (pool/make-httppoolopts (cc/clientcfg-conns-per-origin cfg)
+                                               (cc/clientcfg-idle-ms cfg) (cc/clientcfg-request-timeout-ms cfg) 1 (map))))
+                     ((marker (pid MarkerCmd)) (spawn (lambda () -> bool (stop-marker-loop)) nil))
+                     ((gate (pid GateMsg)) (spawn (lambda () (gate-entry plan hp ca-pem marker hooks)) nil)))
+                (res/Ok (make-client gate marker plan (clienttesthooks-caller-delay-before-call-ms hooks)
+                          (clienttesthooks-fail-call-send hooks) (clienttesthooks-crash-after-reserve hooks))))))))))
 
   ;; Start a production resilient outbound HTTP/1.1+TLS client (snapshots loopback env once, fail-closed CA).
   (def client-start ((cfg cc/ClientCfg) (ca str)) -> (res/Result Client str) (!io !actors !fs-ro !try)
     (client-start-with-hooks cfg ca (client-test-hooks-none)))
 
-  ;; Drain stale CallerReply messages from the caller's mailbox before issuing a new synchronous call.
-  (def- drain-caller-replies () -> bool !actors
+  ;; Next reply for ref, or for any call if ref is -1, within ms. Other messages of the caller stay in its mailbox.
+  (def- take-reply ((ref i64) (ms i64)) -> (? CallerReply) !actors
     (recv-match
-      ((CgReserved _) (drain-caller-replies)) ((CgReserveBusy _) (drain-caller-replies))
-      ((CgReserveStopped _) (drain-caller-replies)) ((CgCancelAck _) (drain-caller-replies))
-      ((CgDone _ _) (drain-caller-replies)) ((CgStatsRes _ _) (drain-caller-replies))
-      ((CgStopped _ _) (drain-caller-replies)) ((:after 0) t)))
+      (m :when (match m ((or (CgAck r _) (CgDone r _) (CgStatsRes r _)) (or (fx= r ref) (fx< ref 0))) (_ nil)) m)
+      ((:after ms) nil)))
 
-  ;; Retry sending CgCancel with doubling backoff until enqueued or gate exits, then wait <= 1 s for CgCancelAck.
-  (def- cancel-send-loop ((gate (pid GateMsg)) (ref i64) (dl-ms i64) (me (pid CallerReply)) (attempt i64)) -> bool (!actors !try)
+  ;; Drain stale CallerReply messages from the caller's mailbox before issuing a new synchronous call.
+  (def- drain-caller-replies () -> bool !actors (if (null (take-reply -1 0)) t (drain-caller-replies)))
+
+  ;; Reply of gate for ref by dl-ms, or nil. A gate that has exited may have replied before, so the mailbox has the last word.
+  (def- await-reply ((gate (pid GateMsg)) (ref i64) (dl-ms i64)) -> (? CallerReply) (!io !actors)
+    (let ((m (take-reply ref (poll-slice dl-ms))))
+      (if (or (not (null m)) (fx>= (now-ms) dl-ms)) m
+        (await-reply gate ref (if (__acr_rt_pid_alive gate) dl-ms 0)))))
+
+  ;; Retry sending msg with doubling backoff until enqueued, the gate exits or dl-ms passes. True iff it is enqueued.
+  (def- send-loop ((gate (pid GateMsg)) (msg GateMsg) (dl-ms i64) (attempt i64)) -> bool (!io !actors !try)
     (cond
       ((not (__acr_rt_pid_alive gate)) nil)
-      ((safe-send gate (CgCancel ref dl-ms me)) t)
-      (t (sleep-ms (cc/client-cancel-backoff-ms attempt)) (cancel-send-loop gate ref dl-ms me (fx+ attempt 1)))))
+      ((safe-send gate msg) t)
+      ((fx>= (now-ms) dl-ms) nil)
+      (t (sleep-ms (cc/client-cancel-backoff-ms attempt)) (send-loop gate msg dl-ms (fx+ attempt 1)))))
 
-  ;; Await CgCancelAck for ref up to ack-dl-ms, draining any late CgReserved, CgReserveBusy or CgReserveStopped for ref.
-  (def- await-cancel-ack ((gate (pid GateMsg)) (ref i64) (ack-dl-ms i64)) -> bool (!io !actors)
-    (let* ((rem (fx- ack-dl-ms (now-ms))) (w (cond ((fx<= rem 0) 0) ((fx> rem 50) 50) (t rem))))
-      (recv-match
-        ((CgCancelAck r) :when (fx= r ref) t)
-        ((CgReserved r) :when (fx= r ref) (await-cancel-ack gate ref ack-dl-ms))
-        ((CgReserveBusy r) :when (fx= r ref) (await-cancel-ack gate ref ack-dl-ms))
-        ((CgReserveStopped r) :when (fx= r ref) (await-cancel-ack gate ref ack-dl-ms))
-        ((:after w)
-         (if (or (fx>= (now-ms) ack-dl-ms) (not (__acr_rt_pid_alive gate))) nil
-           (await-cancel-ack gate ref ack-dl-ms))))))
+  ;; Await the acknowledgement of a cancellation up to dl-ms, draining any late one of the reservation.
+  (def- await-cancelled ((gate (pid GateMsg)) (ref i64) (dl-ms i64)) -> bool (!io !actors)
+    (match (await-reply gate ref dl-ms)
+      ((CgAck _ what) (if (eq what 'cancelled) t (await-cancelled gate ref dl-ms)))
+      (_ nil)))
 
-  ;; Complete the caller-side reservation cancellation handoff before returning to application code.
-  (def- caller-cancel-handoff ((gate (pid GateMsg)) (ref i64) (dl-ms i64) (me (pid CallerReply))) -> bool (!io !actors !try)
-    (if (cancel-send-loop gate ref dl-ms me 0)
-      (await-cancel-ack gate ref (cc/client-safe-add (now-ms) 1000))
-      nil))
+  ;; Complete the caller-side reservation cancellation handoff before returning err to application code.
+  (def- cancel-call ((gate (pid GateMsg)) (ref i64) (dl-ms i64)
+                      (me (pid CallerReply)) (err cc/ClientErr)) -> cc/ClientErr (!io !actors !try)
+    (if (send-loop gate (CgCancel ref dl-ms me) (cc/CLIENT-I61-MAX) 0)
+      (await-cancelled gate ref (cc/client-safe-add (now-ms) 1000)) nil)
+    err)
 
-  ;; Wait for CgReserved, CgReserveBusy or CgReserveStopped for ref until dl-ms.
-  (def- await-reserved ((gate (pid GateMsg)) (ref i64) (dl-ms i64)) -> sym (!io !actors)
-    (let* ((rem (fx- dl-ms (now-ms))) (w (cond ((fx<= rem 0) 0) ((fx> rem 50) 50) (t rem))))
-      (recv-match
-        ((CgReserved r) :when (fx= r ref) 'ok)
-        ((CgReserveBusy r) :when (fx= r ref) 'busy)
-        ((CgReserveStopped r) :when (fx= r ref) 'stopped)
-        ((:after w)
-         (cond ((not (__acr_rt_pid_alive gate)) 'stopped)
-               ((fx>= (now-ms) dl-ms) 'timeout)
-               (t (await-reserved gate ref dl-ms)))))))
+  ;; What a caller learns of a gate that did not answer or take its message: err, unless it has exited.
+  (def- gate-err ((gate (pid GateMsg)) (err cc/ClientErr)) -> cc/ClientErr !actors
+    (if (__acr_rt_pid_alive gate) err (cc/ClientErrStopped)))
 
-  ;; Wait for CgDone carrying ref up to dl-ms + 1000 ms.
-  (def- await-done ((gate (pid GateMsg)) (ref i64) (wait-dl-ms i64)) -> cc/ClientResult (!io !actors)
-    (let* ((rem (fx- wait-dl-ms (now-ms))) (w (cond ((fx<= rem 0) 0) ((fx> rem 50) 50) (t rem))))
-      (recv-match
-        ((CgDone r res) :when (fx= r ref) res)
-        ((:after w)
-         (cond ((not (__acr_rt_pid_alive gate)) (cc/ClientFail (cc/ClientErrStopped) 0))
-               ((fx>= (now-ms) wait-dl-ms) (cc/ClientFail (cc/ClientErrTimeout) 0))
-               (t (await-done gate ref wait-dl-ms)))))))
+  ;; Reserve the body bytes of call ref before it is sent. Gives nil, or why the call cannot be made.
+  (def- reserve-bytes ((c Client) (ref i64) (bytes i64) (dl-ms i64)
+                        (me (pid CallerReply))) -> (? cc/ClientErr) (!io !actors !try)
+    (let ((gate (client-gate c)))
+      (if (not (safe-send gate (CgReserve ref bytes dl-ms me))) (gate-err gate (cc/ClientErrBusy))
+        (let* ((m (await-reply gate ref dl-ms)) (what (match m ((CgAck _ w) w) (_ 'none))))
+          (cond
+            ((eq what 'busy) (cc/ClientErrBusy))
+            ((or (eq what 'stopped) (not (__acr_rt_pid_alive gate))) (cc/ClientErrStopped))
+            ((or (null m) (fx>= (now-ms) dl-ms)) (cancel-call gate ref dl-ms me (cc/ClientErrTimeout)))
+            (t (sleep-ms (client-caller-delay-ms c))
+               (if (client-crash-after-reserve c) (error "test-caller-crash") nil)
+               (if (client-fail-call-send c) (cancel-call gate ref dl-ms me (cc/ClientErrBusy)) nil)))))))
 
   ;; Execute a validated outbound HTTP request with pre-enqueue byte admission and explicit cancel handoff.
   (def client-request ((c Client) (req cc/ClientReq)) -> cc/ClientResult (!io !actors !fs-ro !try)
@@ -872,83 +711,35 @@
     (match (cc/client-req-validate (client-plan c) req)
       ((res/Err e) (cc/ClientFail e 0))
       ((res/Ok hop)
-       (let* ((gate (client-gate c)) (cfg (cc/clientplan-cfg (client-plan c)))
-              (ref (draw-u56)) (bytes (len (cc/clienthopreq-body hop)))
-              (dl-ms (cc/client-safe-add (now-ms) (cc/clientcfg-request-timeout-ms cfg)))
-              ((me (pid CallerReply)) (self)))
+       (let* ((gate (client-gate c)) (ref (draw-u56)) (bytes (len (cc/clienthopreq-body hop))) ((me (pid CallerReply)) (self))
+              (dl-ms (cc/client-safe-add (now-ms) (cc/clientcfg-request-timeout-ms (cc/clientplan-cfg (client-plan c)))))
+              (err (cond ((fx= ref 0) (cc/ClientErrInvalid "rng"))
+                         ((not (__acr_rt_pid_alive gate)) (cc/ClientErrStopped))
+                         ((fx> bytes 0) (reserve-bytes c ref bytes dl-ms me)) (t nil))))
          (cond
-           ((fx= ref 0) (cc/ClientFail (cc/ClientErrInvalid "rng") 0))
-           ((not (__acr_rt_pid_alive gate)) (cc/ClientFail (cc/ClientErrStopped) 0))
-           ((fx> bytes 0)
-            (if (not (safe-send gate (CgReserve ref bytes dl-ms me)))
-              (cc/ClientFail (if (__acr_rt_pid_alive gate) (cc/ClientErrBusy) (cc/ClientErrStopped)) 0)
-              (let ((st (await-reserved gate ref dl-ms)))
-                (cond
-                  ((eq st 'busy) (cc/ClientFail (cc/ClientErrBusy) 0))
-                  ((eq st 'stopped) (cc/ClientFail (cc/ClientErrStopped) 0))
-                  ((eq st 'timeout) (caller-cancel-handoff gate ref dl-ms me) (cc/ClientFail (cc/ClientErrTimeout) 0))
-                  ((fx>= (now-ms) dl-ms) (caller-cancel-handoff gate ref dl-ms me) (cc/ClientFail (cc/ClientErrTimeout) 0))
-                  (t (if (fx> (client-caller-delay-ms c) 0) (sleep-ms (client-caller-delay-ms c)) nil)
-                     (if (client-crash-after-reserve c) (error "test-caller-crash") nil)
-                     (let ((sent (if (client-fail-call-send c) nil
-                                   (safe-send gate (CgCall ref hop bytes dl-ms me)))))
-                       (if (not sent)
-                         (progn (caller-cancel-handoff gate ref dl-ms me) (cc/ClientFail (cc/ClientErrBusy) 0))
-                         (await-done gate ref (cc/client-safe-add dl-ms 1000)))))))))
-           (t (if (not (safe-send gate (CgCall ref hop 0 dl-ms me)))
-                (cc/ClientFail (if (__acr_rt_pid_alive gate) (cc/ClientErrBusy) (cc/ClientErrStopped)) 0)
-                (await-done gate ref (cc/client-safe-add dl-ms 1000)))))))))
-
-  ;; Wait for CgStopped carrying ref until wait-dl-ms, falling back to exact sentinel outcome if gate exited.
-  (def- await-stopped ((gate (pid GateMsg)) (marker (pid MarkerCmd)) (ref i64) (wait-dl-ms i64)) -> bool (!io !actors)
-    (let* ((rem (fx- wait-dl-ms (now-ms))) (w (cond ((fx<= rem 0) 0) ((fx> rem 50) 50) (t rem))))
-      (recv-match
-        ((CgStopped r ok) :when (fx= r ref) ok)
-        ((:after w)
-         (cond ((not (__acr_rt_pid_alive gate))
-                (recv-match
-                  ((CgStopped r ok) :when (fx= r ref) ok)
-                  ((:after 0) (dead-gate-stop-outcome marker))))
-               ((fx>= (now-ms) wait-dl-ms) nil)
-               (t (await-stopped gate marker ref wait-dl-ms)))))))
-
-  ;; Retry sending CgStop inside xa-try up to abs-dl if gate mailbox is full, probing gate liveness.
-  (def- send-stop-loop ((gate (pid GateMsg)) (marker (pid MarkerCmd)) (msg GateMsg) (abs-dl i64)) -> sym (!io !actors !try)
-    (cond
-      ((not (__acr_rt_pid_alive gate)) (if (dead-gate-stop-outcome marker) 'dead-t 'dead-nil))
-      ((safe-send gate msg) 'sent)
-      ((fx>= (now-ms) abs-dl) 'fail)
-      (t (sleep-ms 10) (send-stop-loop gate marker msg abs-dl))))
+           ((not (null err)) (cc/ClientFail err 0))
+           ((safe-send gate (CgCall ref hop bytes dl-ms me))
+            (match (await-reply gate ref (cc/client-safe-add dl-ms 1000))
+              ((CgDone _ r) r)
+              (_ (cc/ClientFail (gate-err gate (cc/ClientErrTimeout)) 0))))
+           ((fx> bytes 0) (cc/ClientFail (cancel-call gate ref dl-ms me (cc/ClientErrBusy)) 0))
+           (t (cc/ClientFail (gate-err gate (cc/ClientErrBusy)) 0)))))))
 
   ;; Idempotently stop the client, draining in-flight calls for relative duration deadline-ms (>= 0) and closing the pool once.
-  ;; Caches the exact first stop result (t vs nil) permanently via a zero-capture sentinel actor across gate exit or crash.
+  ;; Without a reply of the gate the zero-capture sentinel actor tells: it exits with the gate on a clean stop only.
   (def client-stop ((c Client) (deadline-ms i64)) -> bool (!io !actors !try)
-    (let* ((gate (client-gate c)) (marker (client-marker c))
-           (ref (net/acr-monotonic-ns)) ((me (pid CallerReply)) (self))
-           (dur (if (fx> deadline-ms 0) deadline-ms 0)) (abs-dl (cc/client-safe-add (now-ms) dur)))
+    (let* ((gate (client-gate c)) (ref (net/acr-monotonic-ns)) ((me (pid CallerReply)) (self))
+           (abs-dl (cc/client-safe-add (now-ms) deadline-ms)))
       (drain-caller-replies)
-      (let ((st (send-stop-loop gate marker (CgStop ref abs-dl me) abs-dl)))
-        (cond
-          ((eq st 'dead-t) t)
-          ((eq st 'sent) (await-stopped gate marker ref (cc/client-safe-add abs-dl 2000)))
-          (t nil)))))
+      (match (if (send-loop gate (CgStop ref abs-dl me) abs-dl 0) (await-reply gate ref (cc/client-safe-add abs-dl 2000)) nil)
+        ((CgAck _ what) (eq what 'closed))
+        (_ (not (or (__acr_rt_pid_alive gate) (__acr_rt_pid_alive (client-marker c))))))))
 
-  ;; Wait for CgStatsRes carrying ref up to 2 s.
-  (def- await-stats ((gate (pid GateMsg)) (ref i64) (dl-ms i64)) -> ClientStats (!io !actors)
-    (let* ((rem (fx- dl-ms (now-ms))) (w (cond ((fx<= rem 0) 0) ((fx> rem 50) 50) (t rem))))
-      (recv-match
-        ((CgStatsRes r st) :when (fx= r ref) st)
-        ((:after w)
-         (if (or (not (__acr_rt_pid_alive gate)) (fx>= (now-ms) dl-ms))
-           (make-clientstats 0 0 0 0 0 t)
-           (await-stats gate ref dl-ms))))))
-
-  ;; Query a point-in-time ClientStats snapshot from the gate actor.
+  ;; Query a point-in-time ClientStats snapshot from the gate actor, for up to 2 s.
   (def client-stats ((c Client)) -> ClientStats (!io !actors)
     (let* ((gate (client-gate c)) (ref (net/acr-monotonic-ns)) ((me (pid CallerReply)) (self)))
       (drain-caller-replies)
-      (if (not (__acr_rt_pid_alive gate))
-        (make-clientstats 0 0 0 0 0 t)
-        (progn
-          (send gate (CgStats ref me))
-          (await-stats gate ref (cc/client-safe-add (now-ms) 2000)))))))
+      (if (__acr_rt_pid_alive gate) (send gate (CgStats ref me)) nil)
+      (match (await-reply gate ref (cc/client-safe-add (now-ms) 2000))
+        ((CgStatsRes _ st) st)
+        (_ (make-clientstats 0 0 0 0 0 t))))))

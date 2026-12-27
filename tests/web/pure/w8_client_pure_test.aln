@@ -593,10 +593,44 @@
     (chk "the report of that connection frees it"
       (let* ((s6 (cdr (cc/gate-hop-done (cdr c) l1 2 2 1 (cc/BrSuccess) 1003)))) (not (null (hop s6 (car c) 1)))))))
 
+;; Admit and release 70 distinct keys at ts to push idle heap size past idle-cap and trigger rebuild.
+(def- rewind-pump ((st cc/GateState) (l1 cc/ClientLease) (i i64) (ts i64)) -> cc/GateState
+  (if (fx>= i 70) st
+    (let* ((seq (fx+ 10 i))
+           (s1 (match (cc/gate-hop-admit st l1 seq (cat "https://p" (str i) ".test")
+                        (cat "fill-" (str i)) (cat "sf-" (str i)) ts)
+                 ((cc/GateHopOk s _ _) s) (_ (error "FAIL: rewind pump admit"))))
+           (s2 (cdr (cc/gate-hop-done s1 l1 seq seq 1 (cc/BrSuccess) ts))))
+      (rewind-pump s2 l1 (fx+ i 1) ts))))
+
+;; Clock rewind + idle-heap rebuild must never orphan a live scope timestamp (queue-idle walks gatenet-key-scopes).
+(def- test-gate-clock-rewind-rebuild () -> bool
+  (let* ((cfg (cc/make-clientcfg 5 2 200 10000 30000 16384 4194304 1048576 (list 443) nil nil
+                (list "x-api-key") 5 30000 1 8 64 16777216 128 1 4 500))
+         (plan (match (cc/client-cfg-validate cfg) ((res/Ok p) p) ((res/Err e) (error e))))
+         (st0 (cc/gate-state-new plan))
+         (a (cc/gate-assign-worker st0 1 1 0 90000)) (l1 (car a)) (st1 (cdr a))
+         (admit-rel (lambda ((st cc/GateState) (seq i64) (org str) (pk str) (sc str) (ts i64)) -> cc/GateState
+                      (let ((s1 (match (cc/gate-hop-admit st l1 seq org pk sc ts) ((cc/GateHopOk s _ _) s) (_ (error "FAIL: rewind admit")))))
+                        (cdr (cc/gate-hop-done s1 l1 seq seq 1 (cc/BrSuccess) ts)))))
+         ;; 1. Admit and release pk in scope A at 1000 ms, then same pk in scope B at 100 ms (clock rewind).
+         (st2 (funcall admit-rel st1 1 "https://a.test" "pk0" "scope-a" 1000))
+         (st3 (funcall admit-rel st2 2 "https://a.test" "pk0" "scope-b" 100))
+         ;; 2. Tick at 1100 ms (global=100 & scope-b=100 expire, scope-a=1000 stays live), then queue >= 65 idle entries to force rebuild.
+         (st4 (cc/gate-tick st3 1100))
+         (pump (rewind-pump st4 l1 0 1100))
+         ;; 3. Tick at 2000 ms: scope-a's timestamp at 1000 ms must expire, and a fresh key in scope-a must admit!
+         (st5 (cc/gate-tick pump 2000))
+         (sk (cc/gatestate-scope-keys st5))
+         (admitted (match (cc/gate-hop-admit st5 l1 200 "https://z.test" "pk-new" "scope-a" 2000)
+                     ((cc/GateHopOk _ _ _) t) (_ nil))))
+    (chk "clock rewind rebuild expires scope-a" (not (has sk "scope-a")))
+    (chk "clock rewind rebuild admits new key in scope-a" admitted)))
+
 ;; Run all pure web.client_core tests without capabilities.
 (def main () -> str
   (if (and (test-cfg-validation) (test-req-validation) (test-redirects-core) (test-redirects-cross-origin)
-           (test-gate-leases)
+           (test-gate-leases) (test-gate-clock-rewind-rebuild)
            (test-retry-ip-trace) (test-breaker) (test-gate-reservations) (test-gate-leases-wedged)
            (test-gate-breaker-bound-and-crash) (test-uri-checked-cve-regress))
     "PASS w8_client_pure_test" (error "FAIL w8_client_pure_test")))
