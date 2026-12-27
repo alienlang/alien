@@ -6,6 +6,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The CoreAudio core now uses verified Typed Alien-S for buffer silencing, callback plans and telemetry,
+  capture and chunk decisions, and manager transitions. Its C shell keeps allocation, gate atomics and calls
+  through function pointers, and the shell drops from 257 to 232 lines. Build the policy with
+  `build/alien --alien-s --hidden -O2 --verify-ir --target aarch64-apple-darwin --minos 14.0 --file ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.aln --out-obj adsp_coreaudio_core_leaf_s.o --emit-header adsp_coreaudio_core_leaf_s.h`. The object costs 4,568 B on x86-64 Linux, 4,600 B on AArch64 Linux and 4,120 B on Apple AArch64,
+  with no data, BSS or undefined symbols.
+
 - Moved AUv3 buffer and parameter span decoding and audio transfers into checked Typed Alien-S leaves.
   Overlapping outputs use memmove. Disjoint copies validate their span lengths before the vector loop.
   With a simple gain kernel, interleaved callback medians on unpinned Linux x86-64, in ns at

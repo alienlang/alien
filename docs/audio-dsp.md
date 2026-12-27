@@ -332,6 +332,16 @@ header can't then pull libc in first.
   For iOS use `aarch64-apple-ios` and for iOS Simulator use `aarch64-apple-ios-sim`, both with
   `--minos 17.0`. Put the generated header on the include path and link the leaf object with
   `adsp_coreaudio_host.c`.
+
+  The core render and lifecycle policy lives in verified Typed Alien-S
+  ([`adsp_coreaudio_core_leaf_s.aln`](../ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.aln)): buffer silencing,
+  callback plans and telemetry, capture and chunk decisions, and manager transitions. The C shell keeps
+  allocation, gate atomics and calls through function pointers in their old order, and it drops from 257 to
+  232 lines. Build the policy object with `build/alien --alien-s --hidden -O2 --verify-ir --target aarch64-apple-darwin --minos 14.0 --file ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.aln --out-obj adsp_coreaudio_core_leaf_s.o --emit-header adsp_coreaudio_core_leaf_s.h`, replacing the target and dropping `--minos` for Linux.
+  Add the generated header's directory to the C include path, and link the object with the shell. The object
+  costs 4,568 B on x86-64 Linux, 4,600 B on AArch64 Linux and 4,120 B on Apple AArch64, with no data, no BSS
+  and no undefined symbols. Its callback leaves allocate nothing, and the shell makes a fixed number of leaf
+  calls per callback plus one chunk decision per kernel call.
 - **Android AAudio & Oboe (`ext/audio_rt/android/adsp_aaudio*.{h,c}`, `adsp_oboe_host.hpp`)**: split `open_stream`/`start_stream` API-29 lifecycle manager, Oboe `AudioStreamDataCallback` + `AudioStreamErrorCallback` comparator adapter, and full-duplex paired input/output restart unit (`adsp_aaudio_duplex.{h,c}`) with drift-controlled capture FIFO, bounded xrun drain, and exact frame-accounting conservation.
   Build the Oboe adapter's policy object with `--alien-s --verify-ir --hidden` and
   `--emit-header adsp_oboe_host_leaf_s.h`. Add the generated header's directory to the C++ include path and
@@ -380,7 +390,7 @@ Apple arm64 is the deployment target and was not timed.
 # Pure dependency-light audio_rt suites (39 suites, --strict-types --caps none -O2)
 build/alien-run --lib-dir lib tests/run_pkg_test.aln audio_rt
 
-# Full audio_rt runner (78 suites: 39 pure and 39 effectful + Lean 4 gate over 175 theorems; make verify-audio-rt adds the source faults; pass --fast to skip long parity runs)
+# Full audio_rt runner (79 suites: 39 pure and 40 effectful + Lean 4 gate over 175 theorems; make verify-audio-rt adds the source faults; pass --fast to skip long parity runs)
 make test-audio-rt
 
 # Run the AAudio duplex leaf differential suite by itself

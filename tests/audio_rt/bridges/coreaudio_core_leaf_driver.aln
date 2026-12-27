@@ -1,0 +1,313 @@
+;;; Differential driver for the CoreAudio core leaves. The reference decisions below
+;;; restate the C shell's behavior from before the migration, including which state a
+;;; failed manager step must leave behind.
+
+(extern-c alloc "calloc" ((count u64) (size u64)) -> c-ptr)
+(extern-c release "free" ((p c-ptr)) -> void)
+(extern-c extra-n "adsp_s_cac_extra_n" ((ctx c-ptr) (n i64)) -> i64)
+(extern-c ctx-complete "adsp_s_cac_ctx_complete" ((ctx c-ptr) (n i64)) -> i64)
+(extern-c zero-masked "adsp_s_cac_zero_masked" ((bufs c-ptr) (n i64) (mask i64) (frames i64)) -> i64)
+(extern-c zero-range "adsp_s_cac_zero_range" ((bufs c-ptr) (n i64) (chans i64) (start i64) (frames i64)) -> i64)
+(extern-c cb-unready "adsp_s_cac_cb_unready" ((st c-ptr) (n i64)) -> i64)
+(extern-c cb-reject "adsp_s_cac_cb_reject" ((act i64) (err i64)) -> i64)
+(extern-c cb-admitted "adsp_s_cac_cb_admitted"
+  ((st c-ptr) (n i64) (err i64) (over i64) (frames i64) (gap i64) (jump i64)) -> i64)
+(extern-c audio-in "adsp_s_cac_audio_in" ((ctx c-ptr) (n i64)) -> i64)
+(extern-c capture "adsp_s_cac_capture" ((ctx c-ptr) (n i64) (cap i64) (gap i64) (jump i64)) -> i64)
+(extern-c chunk "adsp_s_cac_chunk" ((ctx c-ptr) (n i64) (off i64) (frames i64)) -> i64)
+(extern-c chunk-error "adsp_s_cac_chunk_error" ((st c-ptr) (n i64) (off i64)) -> i64)
+(extern-c rendered "adsp_s_cac_rendered" ((st c-ptr) (n i64) (frames i64)) -> i64)
+(extern-c silence "adsp_s_cac_silence" ((flags c-ptr) (on i64)) -> i64)
+(extern-c mgr-preflight "adsp_s_cac_mgr_preflight" ((mgr c-ptr) (n i64)) -> i64)
+(extern-c mgr-pause "adsp_s_cac_mgr_pause" ((mgr c-ptr) (n i64) (ok i64)) -> i64)
+(extern-c teardown-begin "adsp_s_cac_mgr_teardown_begin" ((mgr c-ptr) (n i64)) -> i64)
+(extern-c teardown-step "adsp_s_cac_mgr_teardown_step" ((mgr c-ptr) (n i64) (step i64) (rc i64)) -> i64)
+(extern-c mgr-slab "adsp_s_cac_mgr_slab" ((mgr c-ptr) (n i64) (step i64) (slab c-ptr) (dims i64)) -> i64)
+(extern-c mgr-setup "adsp_s_cac_mgr_setup" ((step i64) (ok i64)) -> i64)
+(extern-c unit-ok "adsp_s_cac_mgr_unit_ok" ((mgr c-ptr) (n i64) (crc i64) (rates i64) (slice i64)) -> i64)
+(extern-c unit-cleanup "adsp_s_cac_mgr_unit_cleanup" ((step i64) (rc i64) (has i64)) -> i64)
+(extern-c unit-failed "adsp_s_cac_mgr_unit_failed" ((mgr c-ptr) (n i64) (ctx c-ptr)) -> i64)
+(extern-c mgr-publish "adsp_s_cac_mgr_publish" ((mgr c-ptr) (n i64) (ctx c-ptr) (unit c-ptr) (had i64)) -> i64)
+(extern-c destroy-step "adsp_s_cac_mgr_destroy_step" ((mgr c-ptr) (n i64) (step i64)) -> i64)
+
+;; Pack two unsigned words the way the C shell does.
+(def- pack ((lo i64) (hi i64)) -> i64 (fxor lo (fxshl hi 32)))
+
+;; Advance the deterministic 31-bit Park-Miller generator.
+(def- next ((seed i64)) -> i64 (mod (* seed 48271) 2147483647))
+
+;; A callback plan keeps its status in the low word and its effects above it.
+(def- old-plan ((effects i64) (status i64)) -> i64
+  (fxor (fxshl effects 32) (fxand status 4294967295)))
+
+;; Held callbacks changed nothing. A closed gate silenced a valid block, silenced the
+;; valid channels of a bad block, and left an oversized block alone.
+(def- old-reject ((act i64) (err i64)) -> i64
+  (cond ((= act 1) (old-plan 1 (if (= err 0) -10863 err)))
+        ((= act 2) (old-plan 1 -10874))
+        ((= act 3) (old-plan 3 err))
+        ((= act 4) (old-plan 5 0))
+        (t 0)))
+
+;; Invalid admitted callbacks marked a gap, and only a bad list got its valid
+;; channels silenced. Empty callbacks carried a gap only when one was pending.
+(def- old-admitted ((err i64) (over i64) (frames i64) (gap i64) (jump i64)) -> i64
+  (cond ((not (= err 0)) (old-plan (if (= over 1) 9 11) err))
+        ((= frames 0) (old-plan (if (or (= gap 1) (= jump 1)) 9 1) 0))
+        (t 0)))
+
+;; Seed every telemetry counter with a distinct value.
+(def- seed-stats ((st int) (i i64) (k i64)) -> i64 !ffi
+  (if (= k 12)
+    0
+    (progn (ffi-write-i64 st (fx* k 8) (fx+ 500 (fx+ (fx* k 31) (mod i 17)))) (seed-stats st i (fx+ k 1)))))
+
+;; Compare all twelve counters, so an increment at the wrong offset can't hide.
+(def- stats-ok? ((st int) (i i64) (present bool) (err i64) (over i64) (jump i64) (n i64) (k i64)) -> bool !ffi
+  (or (= k 12)
+    (let ((add
+            (cond
+              ((not present) 0)
+              ((= k 1) 1)
+              ((and (= k 4) (not (= err 0)) (= over 1)) 1)
+              ((and (= k 5) (not (= err 0)) (= over 0)) 1)
+              ((= k 6) 1)
+              ((= k 7) jump)
+              ((= k 9) n)
+              (t 0))))
+      (and (= (ffi-read-i64 st (fx* k 8)) (fx+ 500 (fx+ (fx* k 31) (fx+ (mod i 17) add))))
+           (stats-ok? st i present err over jump n (fx+ k 1))))))
+
+;; One callback case covers rejection, admission and the telemetry that follows it.
+(def- callback-case? ((st int) (i i64)) -> bool !ffi
+  (seed-stats st i 0)
+  (let* ((act (mod i 5))
+         (err (at (vec 0 -50 -10874 77) (mod (fx/ i 5) 4)))
+         (over (mod (fx/ i 20) 2))
+         (frames (at (vec 0 1 7 512 4097) (mod (fx/ i 40) 5)))
+         (gap (mod (fx/ i 200) 2))
+         (jump (mod (fx/ i 400) 2))
+         (present (not (= (mod i 7) 0)))
+         (p (if present st 0)) (n (if present 96 0))
+         (off (at (vec 0 1 37) (mod i 3)))
+         (done (* (mod i 5) 10))
+         (flags0 (fx+ 4096 (mod i 251)))
+         (on (mod i 2)))
+    (ffi-write-i32 (+ st 128) 0 flags0)
+    (and (= (cb-reject act err) (old-reject act err))
+         (= (cb-admitted p n err over frames gap jump) (old-admitted err over frames gap jump))
+         (progn (cb-unready p n) t)
+         (= (chunk-error p n off) (if (= off 0) 1 0))
+         (progn (rendered p n done) t)
+         (= (silence 0 on) 0)
+         (= (silence (+ st 128) on) 1)
+         (= (ffi-read-u32 (+ st 128) 0)
+            (if (= on 1) (fxor flags0 16) (fxand flags0 4294967279)))
+         (stats-ok? st i present err over jump done 0))))
+
+;; Run the callback cross product with rotating telemetry presence and starting values.
+(def- callbacks ((st int) (i i64)) -> bool (!ffi !io)
+  (cond ((= i 4096) t)
+        ((callback-case? st i) (callbacks st (fx+ i 1)))
+        (t (print (cat "[FAIL] coreaudio core leaf callback " (str i))) nil)))
+
+;; Fill 32 audio slots and their descriptors. One slot may have no data pointer.
+(def- fill-buffers ((bufs int) (audio int) (missing i64) (c i64)) -> i64 !ffi
+  (if (= c 32)
+    0
+    (progn
+      (ffi-write-i64 bufs (fx+ (fx* c 16) 8) (if (= c missing) 0 (+ audio (fx* c 64))))
+      (fill-words audio c 0)
+      (fill-buffers bufs audio missing (fx+ c 1)))))
+
+;; Give each sample a value that names its channel and frame.
+(def- fill-words ((audio int) (c i64) (f i64)) -> i64 !ffi
+  (if (= f 16)
+    0
+    (progn (ffi-write-i32 (+ audio (fx* c 64)) (fx* f 4) (fx+ 777000 (fx+ (fx* c 100) f)))
+           (fill-words audio c (fx+ f 1)))))
+
+;; Check every sample of every slot, including slots the descriptor slice didn't contain.
+(def- audio-ok? ((audio int) (present i64) (missing i64) (mask i64) (chans i64) (start i64) (frames i64) (c i64) (f i64))
+    -> bool !ffi
+  (cond ((= c 32) t)
+        ((= f 16) (audio-ok? audio present missing mask chans start frames (fx+ c 1) 0))
+        (t (let* ((selected (if (< mask 0) (< c chans) (not (= (fxand mask (fxshl 1 c)) 0))))
+                  (zero (and (< c present) (not (= c missing)) selected (<= start f) (< f frames))))
+             (and (= (ffi-read-u32 (+ audio (fx* c 64)) (fx* f 4))
+                     (if zero 0 (fx+ 777000 (fx+ (fx* c 100) f))))
+                  (audio-ok? audio present missing mask chans start frames c (fx+ f 1)))))))
+
+;; Alternate masked and range silencing across channel counts, masks and frame ranges.
+(def- buffer-case? ((bufs int) (audio int) (i i64) (seed i64)) -> bool !ffi
+  (ffi-memset bufs 0 512)
+  (let* ((present (fx+ 1 (mod i 32)))
+         (missing (mod (fx* i 7) 33))
+         (frames (mod (fx/ i 32) 10))
+         (start (if (= frames 0) 0 (mod i (fx+ frames 1))))
+         (masked (= (mod i 2) 0))
+         (mask (fx+ seed (if (= (mod i 3) 0) 2147483648 0)))
+         (chans (fx+ present (mod i 3))))
+    (fill-buffers bufs audio missing 0)
+    (if masked
+      (zero-masked bufs (fx* present 16) mask frames)
+      (zero-range bufs (fx* present 16) chans start frames))
+    (audio-ok? audio present missing (if masked mask -1) chans (if masked 0 start) frames 0 0)))
+
+;; Deterministic masks keep buffer failures reproducible.
+(def- buffers ((bufs int) (audio int) (i i64) (seed i64)) -> bool (!ffi !io)
+  (cond ((= i 1024) t)
+        ((buffer-case? bufs audio i seed) (buffers bufs audio (fx+ i 1) (next seed)))
+        (t (print (cat "[FAIL] coreaudio core leaf buffers " (str i) " seed " (str seed))) nil)))
+
+;; Context sizing, allocation completeness, capture flags and chunk limits.
+(def- capture-case? ((ctx int) (i i64)) -> bool !ffi
+  (ffi-memset ctx 90 280)
+  (let* ((h (at (vec 1 7 512 4096 65536) (mod i 5)))
+         (extra (mod i 32)) (ci (mod (fx* i 7) 33))
+         (has (at (vec 0 1 7) (mod i 3)))
+         (cap (mod i 2)) (gap (mod (fx/ i 2) 2)) (jump (mod (fx/ i 4) 2))
+         (limit (at (vec 0 1 13 512 4096) (mod (fx/ i 5) 5)))
+         (frames (at (vec 0 1 64 512 4096) (mod (fx/ i 25) 5)))
+         (off (mod (fx* i 11) 4100))
+         (ptrs (mod i 8))
+         (in (if (= has 0) ci (fxand (fx- ci 1) 4294967295)))
+         (frame0 (if (or (= gap 1) (= jump 1)) 1 0))
+         (flags (fxor has (fxor (fxshl cap 1) (fxshl frame0 2))))
+         (plan (fxor flags (fxor (fxshl (if (and (not (= has 0)) (= cap 0)) 1 0) 32)
+                                 (fxshl (if (and (= cap 1) (> in 0)) 1 0) 33)))))
+    (ffi-write-i32 ctx 12 h) (ffi-write-i32 ctx 20 ci) (ffi-write-i32 ctx 28 has)
+    (ffi-write-i32 ctx 192 limit) (ffi-write-i32 ctx 224 extra)
+    (ffi-write-i64 ctx 200 (if (not (= (fxand ptrs 1) 0)) 11000 0))
+    (ffi-write-i64 ctx 208 (if (not (= (fxand ptrs 2) 0)) 12000 0))
+    (ffi-write-i64 ctx 216 (if (not (= (fxand ptrs 4) 0)) 13000 0))
+    (and (= (extra-n ctx 280) (if (> extra 0) (* extra h) 1))
+         (= (ctx-complete ctx 280) (if (= ptrs 7) 1 0))
+         (= (audio-in ctx 280) in)
+         (= (capture ctx 280 cap gap jump) plan)
+         (= (chunk ctx 280 off frames)
+            (cond ((<= frames off) 0) ((> (fx- frames off) limit) limit) (t (fx- frames off))))
+         (= (ffi-read-u32 ctx 276) 1515870810))))
+
+;; Rotate every context dimension through its boundaries.
+(def- captures ((ctx int) (i i64)) -> bool (!ffi !io)
+  (cond ((= i 1024) t)
+        ((capture-case? ctx i) (captures ctx (fx+ i 1)))
+        (t (print (cat "[FAIL] coreaudio core leaf capture " (str i))) nil)))
+
+;; Reset a manager to poisoned bytes with a valid ceiling and restart count.
+(def- reset-mgr ((mgr int) (i i64)) -> i64 !ffi
+  (ffi-memset mgr 90 208)
+  (ffi-write-i32 mgr 180 512) (ffi-write-i64 mgr 120 (fx+ 40 (mod i 9))) 0)
+
+;; Teardown stops at its first failure and keeps the retired context in that case.
+(def- teardown-case? ((mgr int) (i i64)) -> bool !ffi
+  (reset-mgr mgr i)
+  (let* ((active (if (= (mod i 5) 0) 0 (fx+ 120000 i)))
+         (bad (mod i 4)))
+    (ffi-write-i64 mgr 136 active) (ffi-write-i64 mgr 144 130000)
+    (ffi-write-i64 mgr 152 999) (ffi-write-i32 mgr 200 0)
+    (let* ((began (teardown-begin mgr 208))
+           (r0 (if (= began 1) (teardown-step mgr 208 0 (if (= bad 0) 5 0)) 0))
+           (r1 (if (and (= began 1) (= r0 0)) (teardown-step mgr 208 1 (if (= bad 1) -7 0)) 0))
+           (r2 (if (and (= began 1) (= r0 0) (= r1 0)) (teardown-step mgr 208 2 (if (= bad 2) 9 0)) 0))
+           (r3 (if (and (= began 1) (= r0 0) (= r1 0) (= r2 0)) (teardown-step mgr 208 3 0) 0))
+           (failed (and (= began 1) (< bad 3))))
+      (and (= began (if (= active 0) 0 1))
+           (= r0 (if (and (= began 1) (= bad 0)) -10 0))
+           (= r1 (if (and (= began 1) (= bad 1)) -11 0))
+           (= r2 (if (and (= began 1) (= bad 2)) -12 0))
+           (= r3 0)
+           (= (ffi-read-i64 mgr 136) 0)
+           (= (ffi-read-i64 mgr 144) (if (= began 1) 0 130000))
+           (= (ffi-read-i64 mgr 152) (cond ((= began 0) 999) (failed active) (t 0)))
+           (= (ffi-read-u32 mgr 200) (if failed 1 0))
+           (= (ffi-read-u32 mgr 204) 1515870810)))))
+
+;; A failed allocation keeps stale slab dimensions. Publishing counts only real restarts.
+(def- slab-case? ((mgr int) (i i64)) -> bool !ffi
+  (reset-mgr mgr i)
+  (ffi-write-i64 mgr 160 140000) (ffi-write-i32 mgr 168 123) (ffi-write-i32 mgr 172 128)
+  (ffi-write-i32 mgr 176 7) (ffi-write-i32 mgr 200 0)
+  (let* ((mode (mod i 3))
+         (had (mod i 2))
+         (rc (cond ((= mode 0) (mgr-slab mgr 208 0 0 0))
+                   ((= mode 1) (mgr-slab mgr 208 1 0 (pack 456 256)))
+                   (t (mgr-slab mgr 208 1 150000 (pack 456 256))))))
+    (and (= rc (if (= mode 1) -4 0))
+         (= (ffi-read-i64 mgr 160) (if (= mode 2) 150000 0))
+         (= (ffi-read-u32 mgr 168) (cond ((= mode 0) 0) ((= mode 1) 123) (t 456)))
+         (= (ffi-read-u32 mgr 172) (cond ((= mode 0) 0) ((= mode 1) 128) (t 256)))
+         (= (ffi-read-u32 mgr 176) (if (= mode 0) 0 7))
+         (= (mgr-setup 0 0) -2) (= (mgr-setup 1 0) -5) (= (mgr-setup 2 0) -6)
+         (= (mgr-setup 3 0) -7) (= (mgr-setup (mod i 4) 1) 0)
+         (= (mgr-publish mgr 208 160000 170000 had) 0)
+         (= (ffi-read-i64 mgr 136) 160000) (= (ffi-read-i64 mgr 144) 170000)
+         (= (ffi-read-i64 mgr 120) (fx+ 40 (fx+ (mod i 9) had))))))
+
+;; Unit acceptance and cleanup. A failed stop never reaches the disposal step.
+(def- unit-case? ((mgr int) (i i64)) -> bool !ffi
+  (reset-mgr mgr i)
+  (let* ((crc (at (vec 0 -100 -1 3) (mod i 4)))
+         (eff (if (= (mod i 3) 0) 44100 48000))
+         (slice (at (vec 0 511 512 513 4096) (mod (fx/ i 4) 5)))
+         (has (mod (fx/ i 2) 2))
+         (stop (if (= (mod (fx/ i 4) 2) 0) 0 -5))
+         (dispose (if (= (mod (fx/ i 8) 2) 0) 0 6))
+         (c0 (unit-cleanup 0 crc has))
+         (want0 (cond ((= crc -100) 0) ((= has 0) 1) (t 2)))
+         (c1 (if (= c0 2) (unit-cleanup 1 stop 0) c0))
+         (want1 (if (= want0 2) (if (= stop 0) 3 0) want0))
+         (c2 (if (= c1 3) (unit-cleanup 2 dispose 0) c1))
+         (want2 (if (= want1 3) (if (= dispose 0) 1 0) want1)))
+    (ffi-write-i32 mgr 200 0) (ffi-write-i64 mgr 152 999)
+    (and (= (unit-ok mgr 208 crc (pack 48000 eff) slice)
+            (if (and (= crc 0) (= eff 48000) (<= slice 512)) 1 0))
+         (= c0 want0) (= c1 want1) (= c2 want2)
+         (= (unit-failed mgr 208 180000) -8)
+         (= (ffi-read-u32 mgr 200) 1) (= (ffi-read-i64 mgr 152) 180000))))
+
+;; Failed managers skip destruction, and a producer that won't pause sticks the flag.
+(def- destroy-case? ((mgr int) (i i64)) -> bool !ffi
+  (reset-mgr mgr i)
+  (let* ((failed (if (= (mod i 4) 0) 1 0))
+         (active (if (= (mod i 2) 0) 190000 0))
+         (slab (if (= (mod (fx/ i 2) 2) 0) 200000 0))
+         (ok (mod (fx/ i 4) 2)))
+    (ffi-write-i32 mgr 200 failed) (ffi-write-i64 mgr 136 active) (ffi-write-i64 mgr 160 slab)
+    (let ((pre (mgr-preflight mgr 208))
+          (d0 (destroy-step mgr 208 0)) (d1 (destroy-step mgr 208 1)) (d2 (destroy-step mgr 208 2))
+          (rc (mgr-pause mgr 208 ok)))
+      (and (= pre (if (= failed 1) -1 0))
+           (= d0 (if (and (= failed 0) (not (= active 0))) 1 0))
+           (= d1 (if (= failed 0) 1 0))
+           (= d2 (if (and (= failed 0) (not (= slab 0))) 1 0))
+           (= rc (if (= ok 1) 0 -3))
+           (= (ffi-read-u32 mgr 200) (if (or (= failed 1) (= ok 0)) 1 0))))))
+
+;; Every manager case walks all four transition groups from a fresh image.
+(def- managers ((mgr int) (i i64)) -> bool (!ffi !io)
+  (cond ((= i 1024) t)
+        ((and (teardown-case? mgr i) (slab-case? mgr i) (unit-case? mgr i) (destroy-case? mgr i))
+         (managers mgr (fx+ i 1)))
+        (t (print (cat "[FAIL] coreaudio core leaf manager " (str i))) nil)))
+
+;; Short slices fail closed rather than reading a field that isn't there.
+(def- short? ((p int)) -> bool !ffi
+  (ffi-memset p 0 512)
+  (and (= (extra-n p 279) 1) (= (ctx-complete p 279) 0) (= (audio-in p 279) 0)
+       (= (capture p 279 1 1 1) 0) (= (chunk p 279 0 10) 0)
+       (= (mgr-preflight p 207) -1) (= (mgr-pause p 207 1) -3)
+       (= (teardown-begin p 207) 0) (= (teardown-step p 207 0 0) -10)
+       (= (mgr-slab p 207 1 p 0) -4) (= (unit-ok p 207 0 0 0) 0)
+       (= (destroy-step p 207 1) 0)))
+
+;; A planted production fault must hit the same assertions as a normal failure.
+(def main () -> i64 (!ffi !io)
+  (let ((p (alloc 1 8192)))
+    (if (= p 0)
+      (progn (print "[FAIL] coreaudio core leaf allocation") 1)
+      (let ((ok (and (callbacks p 0) (buffers (+ p 512) (+ p 1024) 0 20261227)
+                     (captures (+ p 4096) 0) (managers (+ p 4608) 0) (short? (+ p 5120)))))
+        (release p)
+        (if ok (progn (print "[OK] coreaudio core leaf parity: 7168 cases") 0) 1)))))

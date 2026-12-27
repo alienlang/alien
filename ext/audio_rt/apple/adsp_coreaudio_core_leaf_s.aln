@@ -1,0 +1,236 @@
+;;; CoreAudio core policy for adsp_coreaudio_core.c. The C shell owns allocation, gate
+;;; atomics and every call through a function pointer. These leaves own buffer silencing,
+;;; callback plans and telemetry, capture and chunk decisions, and manager transitions.
+;;; Struct offsets come from adsp_coreaudio.h and adsp_gate.h. The C shell pins each one
+;;; with a static assertion, and an absent stats slice has length 0.
+
+;; Add a positive delta to a relaxed u64 telemetry counter when the whole counter is present.
+(def- ca-stat-add ((st (slice u8 mut)) (off i64) (d i64)) -> i64
+  (if (or (< (len st) (+ off 8)) (<= d 0)) (return 0))
+  (let ((_p i64 (atomic-xadd-u64! st off d :relaxed))) (return 0)))
+
+;; Recover an audio buffer address that the platform stored in a buffer descriptor.
+(def- ca-as-u32 ((addr i64)) -> (values (ptr u32 mut) i64) (return (values addr 0)))
+
+;; Pack a callback status into the low word and its required effects into the high word.
+;; Effects are stop=1, silence valid buffers=2, silence all output=4 and mark a gap=8.
+(def- ca-plan ((effects i64) (status i64)) -> i64
+  (return (bit-or (shl effects 32) (bit-and status 4294967295))))
+
+;; Silence one descriptor's frame range. A short descriptor slice or a null data
+;; pointer has no writable buffer, so the leaf leaves it alone.
+(def- ca-zero-chan ((bufs (slice u8)) (c i64) (start i64) (frames i64)) -> i64
+  (if (or (< c 0) (> (+ (* c 16) 16) (len bufs)) (<= frames start) (< start 0)) (return 0))
+  (let ((addr i64 (load-u64 bufs (+ (* c 16) 8))))
+    (if (= addr 0) (return 0))
+    (let-mv ((p (ptr u32 mut)) (_x i64)) (call-leaf ca-as-u32 addr)
+      (let ((i i64 start))
+        (while (< i frames) (ptr-put-u32! p i 0) (set! i (+ i 1))))
+      (return 1))))
+
+;; The non-speaker scratch holds one span per extra channel. It still gets one word
+;; when there are no extra channels, so creation has a uniform failure check.
+(def adsp_s_cac_extra_n ((ctx (slice u8))) -> i64
+  (if (< (len ctx) 280) (return 1))
+  (let ((extra i64 (load-u32 ctx 224)))
+    (return (if (> extra 0) (* extra (load-u32 ctx 12)) 1))))
+
+;; Creation succeeds only when the zero, validity and extra-output allocations all arrived.
+(def adsp_s_cac_ctx_complete ((ctx (slice u8))) -> i64
+  (if (< (len ctx) 280) (return 0))
+  (return (if (and (!= (load-u64 ctx 200) 0) (!= (load-u64 ctx 208) 0) (!= (load-u64 ctx 216) 0)) 1 0)))
+
+;; Silence the channels named by a validity mask. CoreAudio admits at most 32 channels,
+;; so bits beyond that range can't name an output.
+(def adsp_s_cac_zero_masked ((bufs (slice u8)) (mask i64) (frames i64)) -> i64
+  (let ((c i64 0) (m i64 (bit-and mask 4294967295)))
+    (while (!= m 0)
+      (if (!= (bit-and m 1) 0) (call-leaf ca-zero-chan bufs c 0 frames))
+      (set! c (+ c 1))
+      (set! m (shr m 1)))
+    (return 0)))
+
+;; Silence a frame range on every speaker channel whose descriptor is present.
+(def adsp_s_cac_zero_range ((bufs (slice u8)) (chans i64) (start i64) (frames i64)) -> i64
+  (let ((c i64 0) (n i64 (if (< chans (sar (len bufs) 4)) chans (sar (len bufs) 4))))
+    (while (< c n)
+      (call-leaf ca-zero-chan bufs c start frames)
+      (set! c (+ c 1)))
+    (return 0)))
+
+;; Count a callback that arrived before the context was published.
+(def adsp_s_cac_cb_unready ((st (slice u8 mut))) -> i64
+  (return (call-leaf ca-stat-add st 8 1)))
+
+;; Plan a callback the gate didn't admit. The shared shim leaf has already recorded
+;; telemetry and classified the gate as held=1, closed oversized=2, closed bad=3 or
+;; closed valid=4. A valid closed block becomes silence, while a bad one keeps the
+;; buffers that were valid only after those channels are silenced.
+(def adsp_s_cac_cb_reject ((act i64) (val_err i64)) -> i64
+  (if (= act 1) (return (call-leaf ca-plan 1 (if (!= val_err 0) val_err -10863))))
+  (if (= act 2) (return (call-leaf ca-plan 1 -10874)))
+  (if (= act 3) (return (call-leaf ca-plan 3 val_err)))
+  (if (= act 4) (return (call-leaf ca-plan 5 0)))
+  (return 0))
+
+;; Record the timestamp and validation outcome of an admitted callback, then say
+;; whether the shell must stop. Invalid callbacks always leave a gap. Oversized
+;; input gets no buffer write, a bad list silences its valid channels, and an empty
+;; callback only carries forward a gap it took or a timestamp jump it saw.
+(def adsp_s_cac_cb_admitted ((st (slice u8 mut)) (val_err i64) (oversized i64) (frames i64) (gap i64) (jump i64)) -> i64
+  (if (!= jump 0) (call-leaf ca-stat-add st 56 1))
+  (if (!= val_err 0)
+    (progn
+      (call-leaf ca-stat-add st (if (!= oversized 0) 32 40) 1)
+      (return (call-leaf ca-plan (if (!= oversized 0) 9 11) val_err))))
+  (if (= frames 0)
+    (return (call-leaf ca-plan (if (or (!= gap 0) (!= jump 0)) 9 1) 0)))
+  (return 0))
+
+;; The validity bus takes the last kernel input when one is present.
+(def adsp_s_cac_audio_in ((ctx (slice u8))) -> i64
+  (if (< (len ctx) 280) (return 0))
+  (let ((ci i64 (load-u32 ctx 20)))
+    (return (if (!= (load-u32 ctx 28) 0) (bit-and (- ci 1) 4294967295) ci))))
+
+;; Plan capture after the shell has checked the input list. The low word holds the
+;; shared validity flags unchanged, bit 32 asks the shell to mark a gate gap before
+;; it fills validity, and bit 33 says an input mask is worth computing afterward.
+(def adsp_s_cac_capture ((ctx (slice u8)) (cap_ok i64) (gap i64) (jump i64)) -> i64
+  (if (< (len ctx) 280) (return 0))
+  (let* ((has i64 (load-u32 ctx 28))
+         (cap i64 (if (!= cap_ok 0) 1 0))
+         (frame0 i64 (if (or (!= gap 0) (!= jump 0)) 1 0))
+         (flags i64 (bit-or has (bit-or (shl cap 1) (shl frame0 2))))
+         (mark i64 (if (and (!= has 0) (= cap 0)) 1 0))
+         (mask i64 (if (and (!= cap 0) (> (call-leaf adsp_s_cac_audio_in ctx) 0)) 1 0)))
+    (return (bit-or flags (bit-or (shl mark 32) (shl mask 33))))))
+
+;; One kernel call takes the rest of the callback or the kernel's frame limit, whichever is smaller.
+(def adsp_s_cac_chunk ((ctx (slice u8)) (off i64) (frames i64)) -> i64
+  (if (or (< (len ctx) 280) (<= frames off)) (return 0))
+  (let ((rem i64 (- frames off)) (limit i64 (load-u32 ctx 192)))
+    (return (if (> rem limit) limit rem))))
+
+;; Count a failed chunk. The result tells the shell whether the whole output is
+;; silence, which is true only when the first chunk failed.
+(def adsp_s_cac_chunk_error ((st (slice u8 mut)) (off i64)) -> i64
+  (call-leaf ca-stat-add st 48 1)
+  (return (if (= off 0) 1 0)))
+
+;; Add rendered frames. A first-chunk failure passes zero and records nothing.
+(def adsp_s_cac_rendered ((st (slice u8 mut)) (frames i64)) -> i64
+  (return (call-leaf ca-stat-add st 72 frames)))
+
+;; Set or clear CoreAudio's output-is-silence action flag when the platform supplied one.
+(def adsp_s_cac_silence ((flags (ptr u32 mut)) (silence i64)) -> i64
+  (if (ptr-null? flags) (return 0))
+  (ptr-put-u32! flags 0
+                (if (!= silence 0)
+                  (bit-or (ptr-load-u32 flags 0) 16)
+                  (bit-and (ptr-load-u32 flags 0) 4294967279)))
+  (return 1))
+
+;; A failed manager stays failed. The shell checks this before it calls any kernel code.
+(def adsp_s_cac_mgr_preflight ((mgr (slice u8))) -> i64
+  (if (< (len mgr) 208) (return -1))
+  (return (if (!= (load-u32 mgr 200) 0) -1 0)))
+
+;; A producer that wouldn't pause makes the manager unusable, since its state is unknown.
+(def adsp_s_cac_mgr_pause ((mgr (slice u8 mut)) (ok i64)) -> i64
+  (if (< (len mgr) 208) (return -3))
+  (if (!= ok 0) (return 0))
+  (put-u32! mgr 200 1)
+  (return -3))
+
+;; Retire the active stream before teardown starts. The retired context remains the
+;; only owner the manager names until disposal succeeds.
+(def adsp_s_cac_mgr_teardown_begin ((mgr (slice u8 mut))) -> i64
+  (if (or (< (len mgr) 208) (= (load-u64 mgr 136) 0)) (return 0))
+  (put-u64! mgr 152 (load-u64 mgr 136))
+  (put-u64! mgr 136 0)
+  (put-u64! mgr 144 0)
+  (return 1))
+
+;; Advance teardown through gate=0, stop=1, dispose=2 and finish=3. A nonzero
+;; result from the first three steps sticks the failed flag and keeps the retired
+;; context alive. Finish runs after the shell destroys that context.
+(def adsp_s_cac_mgr_teardown_step ((mgr (slice u8 mut)) (step i64) (rc i64)) -> i64
+  (if (< (len mgr) 208) (return -10))
+  (if (= step 3) (progn (put-u64! mgr 152 0) (return 0)))
+  (if (= rc 0) (return 0))
+  (put-u32! mgr 200 1)
+  (return (- 0 (+ 10 step))))
+
+;; Clear a freed slab at step 0, or store an allocation at step 1. The shell writes
+;; the locked flag through the allocator's out parameter, so a failed allocation
+;; doesn't erase dimensions that belonged to an already absent slab. dims packs
+;; slab bytes in the low word and alignment in the high word.
+(def adsp_s_cac_mgr_slab ((mgr (slice u8 mut)) (step i64) (slab c-ptr) (dims i64)) -> i64
+  (if (< (len mgr) 208) (return -4))
+  (if (= step 0)
+    (progn
+      (put-u64! mgr 160 0) (put-u32! mgr 168 0) (put-u32! mgr 172 0) (put-u32! mgr 176 0)
+      (return 0)))
+  (put-u64! mgr 160 slab)
+  (if (= slab 0) (return -4))
+  (put-u32! mgr 168 (bit-and dims 4294967295))
+  (put-u32! mgr 172 (shr dims 32))
+  (return 0))
+
+;; Map the sequential setup checks to their public result codes. The shell keeps
+;; the calls in order because several of them run kernel or caller code. Steps are
+;; configuration=0, init and prefault=1, replay=2 and context creation=3.
+(def adsp_s_cac_mgr_setup ((step i64) (ok i64)) -> i64
+  (if (!= ok 0) (return 0))
+  (if (= step 0) (return -2))
+  (if (= step 1) (return -5))
+  (if (= step 2) (return -6))
+  (return -7))
+
+;; A started unit must keep the requested rate and stay within the admission ceiling.
+;; rates packs the requested sample rate below the effective one.
+(def adsp_s_cac_mgr_unit_ok ((mgr (slice u8)) (crc i64) (rates i64) (eff_slice i64)) -> i64
+  (if (< (len mgr) 208) (return 0))
+  (return (if (and (= crc 0) (= (bit-and rates 4294967295) (shr rates 32))
+                   (<= eff_slice (load-u32 mgr 180)))
+            1
+            0)))
+
+;; Drive cleanup of a unit that didn't start cleanly. Step 0 takes the creation
+;; result and whether a unit exists, step 1 takes the stop result, and step 2 takes
+;; the disposal result. Results are keep the context=0, disposed=1, stop next=2 and
+;; dispose next=3. A -100 creation result means disposal is already uncertain, and
+;; a failed stop must not be followed by disposal.
+(def adsp_s_cac_mgr_unit_cleanup ((step i64) (rc i64) (has_unit i64)) -> i64
+  (if (= step 0)
+    (progn
+      (if (= rc -100) (return 0))
+      (return (if (= has_unit 0) 1 2))))
+  (if (= step 1) (return (if (= rc 0) 3 0)))
+  (return (if (= rc 0) 1 0)))
+
+;; Retain a new context when its unit couldn't be disposed. Callbacks may still hold it.
+(def adsp_s_cac_mgr_unit_failed ((mgr (slice u8 mut)) (ctx c-ptr)) -> i64
+  (if (< (len mgr) 208) (return -8))
+  (put-u32! mgr 200 1)
+  (put-u64! mgr 152 ctx)
+  (return -8))
+
+;; Publish the new stream and count a restart. The shell opens the callback gate and
+;; resumes the producer only after this transition is complete.
+(def adsp_s_cac_mgr_publish ((mgr (slice u8 mut)) (ctx c-ptr) (unit c-ptr) (had_active i64)) -> i64
+  (if (< (len mgr) 208) (return -1))
+  (put-u64! mgr 136 ctx)
+  (put-u64! mgr 144 unit)
+  (if (!= had_active 0)
+    (let ((_p i64 (atomic-xadd-u64! mgr 120 1 :relaxed))) (return 0)))
+  (return 0))
+
+;; Destruction asks three questions in order: stop an active stream=0, pause the
+;; producer=1, then free the slab=2. A failed manager skips every later step.
+(def adsp_s_cac_mgr_destroy_step ((mgr (slice u8)) (step i64)) -> i64
+  (if (or (< (len mgr) 208) (!= (load-u32 mgr 200) 0)) (return 0))
+  (if (= step 0) (return (if (!= (load-u64 mgr 136) 0) 1 0)))
+  (if (= step 1) (return 1))
+  (return (if (!= (load-u64 mgr 160) 0) 1 0)))
