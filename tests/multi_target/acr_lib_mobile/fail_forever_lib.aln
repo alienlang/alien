@@ -1,4 +1,4 @@
-;;; tests/multi_target/acr_lib_mobile/fail_forever_lib.aln -- --acr --lib fixture behind fail_host.c: top-level init
+;;; tests/multi_target/acr_lib_mobile/fail_forever_lib.aln -- --acr --lib fixture behind fail_host.aln: top-level init
 ;;; code spawns a green actor parked forever and then fails. alien_lib_init returns -1 and every alien_lib_shutdown
 ;;; fails closed (-1) with the ACR threads still running, so the host never dlcloses live code.
 

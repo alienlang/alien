@@ -1,0 +1,50 @@
+;;; tests/multi_target/android/worker_detach_host.aln -- checks that x86-64-linux-android pthread pool workers mark
+;;; TC+70072 = 1 (runtime-owned) inside rt_pal_pthread_trampoline_prep, so alien_lib_thread_detach() refuses (-1) instead
+;;; of unmapping a live worker's TC (a worker that unmaps its TC crashes). The library is linked with
+;;; -Wl,--wrap=pthread_setspecific and this executable with -Wl,--defsym=__wrap_pthread_setspecific=lh_wd_setspecific, so
+;;; each pool worker calls alien_lib_thread_detach() right after it binds rt_lib_tc_key: worker_detach_host <lib.so>.
+;;; The assembly stub traps first when the library enters it with a misaligned stack, in attach or in detach.
+
+(import lib_host_util :as u)
+
+(extern-c st-get "wd_get" ((i i64)) -> i64)
+(extern-c st-set "wd_set" ((i i64) (v i64)) -> i64)
+(extern-c st-inc "wd_inc" ((i i64)) -> i64)
+(extern-c c-setspecific "pthread_setspecific" ((key u32) (val c-ptr)) -> i32)
+(extern-c c-self "pthread_self" () -> i64)
+
+;; Shared words (worker_detach_state.als).
+(def- w-detach () -> i64 0)
+(def- w-main () -> i64 1)
+(def- w-calls () -> i64 2)
+(def- w-refused () -> i64 3)
+(def- w-bad () -> i64 4)
+
+;; The library's pthread_setspecific: bind the key, then try to detach when a pool worker bound a context.
+(def hook ((key i64) (val int)) -> i64 !ffi
+  (let ((rc (c-setspecific key val)))
+    (if (or (= val 0) (= (c-self) (st-get (w-main))))
+      nil
+      (progn (st-inc (w-calls))
+             (st-inc (if (fx= (u/life (st-get (w-detach))) -1) (w-refused) (w-bad)))))
+    rc))
+(export-c "h_wd_setspecific" hook ((key u32) (val c-ptr)) -> i32 :on-error -1)
+
+(def- check ((path str)) -> bool (!io !ffi !fs-ro)
+  (let ((h (u/open-lib "WDHOST" path)))
+    (if (= h 0)
+      nil
+      (let* ((init (u/sym h "alien_lib_init")) (par (u/sym h "and_par")) (shutdown (u/sym h "alien_lib_shutdown"))
+             (detach (u/sym h "alien_lib_thread_detach"))
+             (_m (progn (st-set (w-main) (c-self)) (st-set (w-detach) detach)))
+             (i (u/life init)) (p (if (fx= i 0) (u/call1 par 10) -1))
+             (d (u/life detach)) (s (u/life shutdown))
+             (calls (st-get (w-calls))) (refused (st-get (w-refused))) (bad (st-get (w-bad))))
+        (print (cat "WDHOST:init=" (str i) " par=" (str p) " detach=" (str d) " shut=" (str s) " workers=" (str calls)
+                    " refused=" (str refused) " bad=" (str bad)))
+        (u/close-lib h)
+        (and (fx= i 0) (= p 95) (fx= d 0) (fx= s 0) (>= calls 1) (= refused calls) (= bad 0))))))
+
+;; Linked as main.
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try) (u/run "WDHOST" (check (u/arg argc argv 1 ""))))
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

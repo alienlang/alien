@@ -13,10 +13,12 @@
 ;;; and runs statically linked Bionic builds of the same objects on this host (x86-64 natively, AArch64 under
 ;;; qemu-aarch64), proving several OS threads ran pool tasks and that alien_lib_shutdown joins every Bionic pool
 ;;; worker (shutdown 0, back to 1 thread, repeated runs). An x86-64 build host also dlopens the x86-64 Android par
-;;; object linked into a host .so for 3 init/par/shutdown/dlclose cycles. ALIEN_ANDROID_ARTIFACTS=<dir> copies the PIE
-;;; executables and shared libraries there for a live device or emulator run. The mt2 audit 45871a80 section pins
-;;; the AArch64 (arch-id) open flags / stat layout on aarch64-linux-android and aarch64-linux --lib objects, the
-;;; Android newfstatat-only stat path (no seccomp-killed statx), a zero-leak alien_lib_shutdown under strace, and
+;;; object linked into a host .so for 3 init/par/shutdown/dlclose cycles, and both ISAs run lib_host.aln and
+;;; acr_lib_host.aln with their Android objects linked against glibc (AArch64 under qemu-aarch64).
+;;; ALIEN_ANDROID_ARTIFACTS=<dir> copies the PIE executables and shared libraries there for a live device or
+;;; emulator run. The mt2 audit 45871a80 section pins the AArch64 (arch-id) open flags / stat layout on
+;;; aarch64-linux-android and aarch64-linux --lib objects, the Android newfstatat-only stat path (no seccomp-killed
+;;; statx), a zero-leak alien_lib_shutdown under strace, and
 ;;; --gc-size reaching the pool / actor nurseries of an x86-64 Linux object. The --acr section builds the Android ACR
 ;;; green-actor fixtures (epoll reactor on Bionic pthreads, tc-r15 on x86-64, zero TPIDR_EL0 writes on AArch64) and
 ;;; stock OS-thread actor fixtures for both ISAs, links PIE android_acr_* / android_actors_* / android_acrlib_* /
@@ -30,9 +32,9 @@
 (import sh :as sh)
 (import str :as s)
 (import runner_fixtures :only (has-substr-p))
-(import mt_test_helpers :only (android-bad-needles dec-prefix-value disasm-fn-slice exec-argv file-exists-p
-                               file-nonempty-p hex-prefix-value live-bytes llvm-extra-dirs no-skip-mode-p page-round
-                               probe-dirs tally3-check tally3-skip unmap-range))
+(import mt_test_helpers :only (android-bad-needles build-lib-host dec-prefix-value disasm-fn-slice exec-argv
+                               file-exists-p file-nonempty-p hex-prefix-value lib-host-fill0 lib-host-link live-bytes
+                               llvm-extra-dirs no-skip-mode-p page-round probe-dirs tally3-check tally3-skip unmap-range))
 
 ;; Resolve the first available tool among names (e.g. llvm-nm, llvm-nm-18): each through sh/which (/usr/bin,
 ;; /bin, /usr/local/bin, safe $HOME tool dirs, then PATH), then under the extra LLVM directories. "" if none.
@@ -258,9 +260,22 @@
 (def and-fx ((name str)) -> str
   (cat "tests/multi_target/android/" name))
 
-;; Compile the smoke (--gc-size 1 MiB) and --lib fixture objects of one ISA into dir; t on success.
+;; Compile the compile-only C99 user of dir/and_lib.h with cmd (a compiler and its target flags); t on success. The
+;; Alien host reaches the library through probes, so this is what checks the generated declarations themselves.
+;; Cross-compiler wrappers often add linker flags that a compile-only clang run would otherwise call an error.
+(def and-header-check ((cmd (list str)) (dir str)) -> bool (!io !exec)
+  (and-run-ok (append cmd (list "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wno-unused-command-line-argument" "-I" dir "-c" (and-fx "lib_header_check.c")
+                                "-o" (cat dir "/lib_header_check.o")))))
+
+;; Compile the host tests/multi_target/android/<name>.aln for tgt into dir/<name>.o; t on success.
+(def and-host-obj ((tgt str) (name str) (dir str)) -> bool (!io !exec !fs-ro)
+  (build-lib-host tgt "android" (cat "android/" name ".aln") (cat dir "/" name ".o")))
+
+;; Compile the smoke (--gc-size 1 MiB), --lib fixture and Alien host objects of one ISA into dir; t on success.
 (def and-ndk-objs ((comp str) (isa (list str)) (dir str) (hdr str)) -> bool (!io !exec !fs-ro)
-  (and (and-build-opts comp (nth 3 isa) (and-fx "smoke.aln") (cat dir "/smoke.o") "" nil (list "--gc-size" "1048576"))
+  (and (and-host-obj (nth 3 isa) "lib_host" dir)
+       (and-host-obj (nth 3 isa) "dl_host" dir)
+       (and-build-opts comp (nth 3 isa) (and-fx "smoke.aln") (cat dir "/smoke.o") "" nil (list "--gc-size" "1048576"))
        (and-build-opts comp (nth 3 isa) (and-fx "lib.aln") (cat dir "/lib.o") hdr t nil)))
 
 ;; Link the Bionic API 26 shared library and PIE executables (android_dlhost dlopens the .so) of one ISA in dir with NDK clang (16 KiB-aligned LOAD
@@ -269,21 +284,20 @@
   (let* ((tg (cat "--target=" (nth 1 isa)))
          (w (list "-O2" "-Wall" "-Wextra" "-Werror" "-Wl,-z,max-page-size=16384" "-I" inc))
          (so (cat dir "/libalien_jni_test.so")))
-    (and (and-run-ok (append (list clang tg "-shared" "-fPIC" "-Wl,-z,defs" "-Wl,--no-undefined"
+    (and (and-header-check (list clang tg) inc)
+         (and-run-ok (append (list clang tg "-shared" "-fPIC" "-Wl,-z,defs" "-Wl,--no-undefined"
                                    "-Wl,-soname,libalien_jni_test.so")
                        (append w (list (and-fx "jni_bridge.c") (cat dir "/lib.o") "-llog" "-o" so))))
          (and-run-ok (append (list clang tg "-fPIE" "-pie")
                        (append w (list (and-fx "smoke_ffi.c") (cat dir "/smoke.o")
                                        "-o" (cat dir "/android_smoke_" (nth 0 isa))))))
-         (and-run-ok (append (list clang tg "-fPIE" "-pie")
-                       (append w (list (and-fx "lib_host.c") (cat dir "/lib.o")
-                                       "-o" (cat dir "/android_libhost_" (nth 0 isa))))))
+         (and-run-ok (lib-host-link (append (list clang tg "-fPIE" "-pie") w) (nth 3 isa) (cat dir "/lib_host.o")
+                       (list (cat dir "/lib.o")) (cat dir "/android_libhost_" (nth 0 isa))))
          (and-run-ok (append (list clang tg "-fPIE" "-pie")
                        (append w (list (and-fx "jni_host.c") so "-Wl,-rpath,$ORIGIN"
                                        "-o" (cat dir "/android_jnihost_" (nth 0 isa))))))
-         (and-run-ok (append (list clang tg "-fPIE" "-pie")
-                       (append w (list (and-fx "dl_host.c") "-ldl"
-                                       "-o" (cat dir "/android_dlhost_" (nth 0 isa)))))))))
+         (and-run-ok (lib-host-link (append (list clang tg "-fPIE" "-pie") w) (nth 3 isa) (cat dir "/dl_host.o")
+                       (list "-ldl") (cat dir "/android_dlhost_" (nth 0 isa)))))))
 
 ;; Link statically linked Bionic builds of the three executables for a host run (AArch64 uses API 29, whose
 ;; crtbegin_static aligns the TLS segment to the 64 bytes arm64 Bionic requires; the objects are identical).
@@ -292,8 +306,8 @@
         (w (list "-O2" "-static" "-I" inc)))
     (and (and-run-ok (append (list clang tg)
                        (append w (list (and-fx "smoke_ffi.c") (cat dir "/smoke.o") "-o" (cat dir "/static_smoke")))))
-         (and-run-ok (append (list clang tg)
-                       (append w (list (and-fx "lib_host.c") (cat dir "/lib.o") "-o" (cat dir "/static_libhost")))))
+         (and-run-ok (lib-host-link (append (list clang tg) w) (nth 3 isa) (cat dir "/lib_host.o") (list (cat dir "/lib.o"))
+                       (cat dir "/static_libhost")))
          (and-run-ok (append (list clang tg)
                        (append w (list (and-fx "jni_host.c") (and-fx "jni_bridge.c") (and-fx "log_stub.c")
                                        (cat dir "/lib.o") "-o" (cat dir "/static_jnihost"))))))))
@@ -349,6 +363,15 @@
 (def and-host-run ((pre (list str)) (argv (list str))) -> (list any) (!fs-ro !exec)
   (let ((r (sh/exec-timeout 300 nil (append pre argv) "")))
     (list (at r 0) (at r 1))))
+
+;; The same host under the probe's 0 fill.
+(def and-host-run0 ((pre (list str)) (argv (list str))) -> (list any) (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 300 nil (lib-host-fill0 (append pre argv)) "")))
+    (list (at r 0) (at r 1))))
+
+;; A host that must pass under both fills: the failing run, or the first one.
+(def and-host-run-both ((pre (list str)) (argv (list str))) -> (list any) (!fs-ro !exec)
+  (let ((r (and-host-run pre argv)) (r0 (and-host-run0 pre argv))) (if (fx= (nth 0 r0) 0) r r0)))
 
 ;; NDK checks for one ISA; returns the updated counters.
 (def and-ndk-isa ((st (list i64)) (comp str) (bin str) (sysroot str) (isa (list str)) (tmp str) (qemu str)
@@ -413,7 +436,7 @@
          (b-st (and runnable b-obj (and-ndk-link-static clang isa dir dir)))
          (r-smk (if b-st (and-host-run pre (list (cat dir "/static_smoke") dir)) (list 1 "")))
          (r-lib (if b-st (and-host-run pre (list (cat dir "/static_libhost"))) (list 1 "")))
-         (r-lib2 (if b-st (and-host-run pre (list (cat dir "/static_libhost"))) (list 1 "")))
+         (r-lib2 (if b-st (and-host-run0 pre (list (cat dir "/static_libhost"))) (list 1 "")))
          (r-lib3 (if b-st (and-host-run pre (list (cat dir "/static_libhost"))) (list 1 "")))
          (r-jni (if b-st (and-host-run pre (list (cat dir "/static_jnihost"))) (list 1 "")))
          (run-name (cat tag ": static Bionic smoke run (pure, par-let/pmap-vec/pfold/future on several OS threads,"
@@ -482,10 +505,12 @@
       t
       (progn (print-err (cat "  [CMD] " (str cmd) "\n" (at r 2))) nil))))
 
-;; Compile the four actor fixtures of one ISA into dir: ACR exe + ACR --lib, stock-actor exe + stock-actor --lib.
+;; Compile the four actor fixtures of one ISA into dir (ACR exe + ACR --lib, stock-actor exe + stock-actor --lib) and the
+;; host of the ACR --lib one.
 (def and-acr-objs ((isa (list str)) (dir str)) -> bool (!io !exec !fs-ro)
   (let ((tgt (nth 3 isa)))
-    (and (and-cli-build tgt (and-fx "acr.aln") (cat dir "/acr.o") (list "--acr" "--lib-dir" "lib"))
+    (and (and-host-obj tgt "acr_lib_host" dir)
+         (and-cli-build tgt (and-fx "acr.aln") (cat dir "/acr.o") (list "--acr" "--lib-dir" "lib"))
          (and-cli-build tgt (and-fx "acr_lib.aln") (cat dir "/acrlib.o") (list "--acr" "--lib"))
          (and-cli-build tgt (and-fx "actors.aln") (cat dir "/actors.o") nil)
          (and-cli-build tgt (and-fx "actors_lib.aln") (cat dir "/actlib.o") (list "--lib")))))
@@ -496,9 +521,8 @@
         (w (list "-O2" "-Wall" "-Wextra" "-Werror" "-Wl,-z,max-page-size=16384" "-fPIE" "-pie"))
         (tag (nth 0 isa)))
     (and (and-run-ok (append (list clang tg) (append w (list (cat dir "/acr.o") "-o" (cat dir "/android_acr_" tag)))))
-         (and-run-ok (append (list clang tg)
-                       (append w (list (and-fx "acr_lib_host.c") (cat dir "/acrlib.o")
-                                       "-o" (cat dir "/android_acrlib_" tag)))))
+         (and-run-ok (lib-host-link (append (list clang tg) w) (nth 3 isa) (cat dir "/acr_lib_host.o")
+                       (list (cat dir "/acrlib.o")) (cat dir "/android_acrlib_" tag)))
          (and-run-ok (append (list clang tg)
                        (append w (list (cat dir "/actors.o") "-o" (cat dir "/android_actors_" tag)))))
          (and-run-ok (append (list clang tg)
@@ -509,8 +533,8 @@
 (def and-acr-link-static ((clang str) (isa (list str)) (dir str)) -> bool (!io !exec)
   (let ((tg (cat "--target=" (nth 2 isa))))
     (and (and-run-ok (list clang tg "-O2" "-static" (cat dir "/acr.o") "-o" (cat dir "/static_acr")))
-         (and-run-ok (list clang tg "-O2" "-static" (and-fx "acr_lib_host.c") (cat dir "/acrlib.o")
-                           "-o" (cat dir "/static_acrlib")))
+         (and-run-ok (lib-host-link (list clang tg "-O2" "-static") (nth 3 isa) (cat dir "/acr_lib_host.o")
+                       (list (cat dir "/acrlib.o")) (cat dir "/static_acrlib")))
          (and-run-ok (list clang tg "-O2" "-static" (cat dir "/actors.o") "-o" (cat dir "/static_actors")))
          (and-run-ok (list clang tg "-O2" "-static" (and-fx "actors_lib_host.c") (cat dir "/actlib.o")
                            "-o" (cat dir "/static_actorslib"))))))
@@ -536,6 +560,52 @@
   (if (null objs)
     acc
     (and-dis-all od (cdr objs) (cat acc "\n" (nth 1 (exec-argv (list od "-d" "--no-show-raw-insn" (car objs))))))))
+
+;; ------------------------------------------------------------------------------------------------
+;; Alien hosts over the Android objects on this host's libc. The objects import only libc / pthread symbols that glibc
+;; also provides, so both ISAs run without an NDK. The x86-64 objects keep their thread context in r15 and these hosts
+;; are x86-64-linux ones, which use %gs, so a library that fails to load its own context cannot run on the host's.
+;; ------------------------------------------------------------------------------------------------
+
+;; Link host name (with extra flags) for tgt into dir/<name>; t on success.
+(def and-libc-link ((cc str) (tgt str) (name str) (extra (list str)) (dir str)) -> bool (!io !exec !fs-ro)
+  (and (and-host-obj tgt name dir)
+       (and-run-ok (lib-host-link (list cc) tgt (cat dir "/" name ".o") (append extra (list "-pthread" "-ldl")) (cat dir "/" name)))))
+
+;; Run lib_host and acr_lib_host with the objects of Android triple and-tgt: cc links for the libc triple tgt, pre runs it.
+(def and-libc-hosts ((st (list i64)) (comp str) (cc str) (and-tgt str) (tgt str) (pre (list str)) (tmp str)) -> (list i64)
+  (!io !fs !exec)
+  (let* ((dir (cat tmp "/libc_" and-tgt))
+         (_d (sh/mkdir-p dir))
+         (lib (cat dir "/lib.o"))
+         (acr (cat dir "/acrlib.o"))
+         (st-flag (if (null pre) nil (list "-static")))
+         (b1 (and (and-build-opts comp and-tgt (and-fx "lib.aln") lib (cat dir "/and_lib.h") t nil)
+                  (and-header-check (list cc) dir)
+                  (and-libc-link cc tgt "lib_host" (cons lib st-flag) dir)))
+         (r1 (if b1 (and-host-run-both pre (list (cat dir "/lib_host"))) (list 1 "")))
+         (_i (print (cat "  [INFO] " and-tgt " on glibc: " (s/replace-all (s-trim-nl (nth 1 r1)) "\n" " | "))))
+         (s1 (tally3-check st (cat and-tgt ": lib_host on glibc: every export from 5 host threads, shutdown joins every worker, C99 user of and_lib.h compiles")
+               (and-shutdown-ok r1 (not (null pre)))))
+         (b2 (and (and-cli-build and-tgt (and-fx "acr_lib.aln") acr (list "--acr" "--lib"))
+                  (and-libc-link cc tgt "acr_lib_host" (cons acr st-flag) dir)))
+         (rp (if b2 (and-host-run-both pre (list (cat dir "/acr_lib_host") "pure")) (list 1 "")))
+         (rf (if b2 (and-host-run-both pre (list (cat dir "/acr_lib_host") "fan")) (list 1 ""))))
+    (print (cat "  [INFO] " and-tgt " on glibc: " (s/replace-all (s-trim-nl (cat (nth 1 rp) (nth 1 rf))) "\n" " | ")))
+    (tally3-check s1 (cat and-tgt ": acr_lib_host on glibc: pure and 64-actor runs shut down (0, threads back), re-init -1")
+      (and (fx= (nth 0 rp) 0) (fx= (nth 0 rf) 0) (has-substr-p (nth 1 rp) "ACRLIB:PASS") (has-substr-p (nth 1 rf) "ACRLIB:PASS")))))
+
+;; Both ISAs: x86-64 natively with cc, AArch64 with aarch64-linux-gnu-gcc under qemu-aarch64.
+(def and-libc-suite ((st (list i64)) (comp str) (cc str) (host-x64 bool) (tmp str)) -> (list i64) (!io !fs !exec)
+  (let* ((n "Android --lib / --acr --lib objects under lib_host + acr_lib_host on glibc")
+         (s1 (if (and host-x64 (file-exists-p cc))
+               (and-libc-hosts st comp cc "x86-64-linux-android" "x86-64-linux" nil tmp)
+               (tally3-skip st (cat "x86-64-linux-android: " n) "x86_64 host + cc")))
+         (xcc (sh/which "aarch64-linux-gnu-gcc"))
+         (q (sh/find-qemu-aarch64)))
+    (if (or (null xcc) (null q))
+      (tally3-skip s1 (cat "aarch64-linux-android: " n) "aarch64-linux-gnu-gcc + qemu-aarch64")
+      (and-libc-hosts s1 comp xcc "aarch64-linux-android" "aarch64-linux" (list q) tmp))))
 
 ;; Android --acr and stock-actor checks for one ISA; returns the updated counters.
 (def and-acr-isa ((st (list i64)) (bin str) (sysroot str) (isa (list str)) (tmp str) (qemu str) (host-m str)
@@ -593,8 +663,8 @@
          (b-st (and runnable b-obj (and-acr-link-static clang isa dir)))
          (r-acr (if b-st (and-host-run pre (list (cat dir "/static_acr") dir)) (list 1 "")))
          (r-act (if b-st (and-host-run pre (list (cat dir "/static_actors"))) (list 1 "")))
-         (r-lp (if b-st (and-host-run pre (list (cat dir "/static_acrlib") "pure")) (list 1 "")))
-         (r-lf (if b-st (and-host-run pre (list (cat dir "/static_acrlib") "fan")) (list 1 "")))
+         (r-lp (if b-st (and-host-run-both pre (list (cat dir "/static_acrlib") "pure")) (list 1 "")))
+         (r-lf (if b-st (and-host-run-both pre (list (cat dir "/static_acrlib") "fan")) (list 1 "")))
          (r-al (if b-st (and-host-run pre (list (cat dir "/static_actorslib"))) (list 1 "")))
          (_i (if b-st
                (print (cat "  [INFO] " tag " acr: " (s/replace-all (s-trim-nl (nth 1 r-acr)) "\n" " | ") " || "
@@ -1141,7 +1211,8 @@
          (dl-bin (cat tmp "/and_dl_host"))
          (dl-ok (and host-x64 has-cc b-px
                      (fx= (nth 0 (exec-argv (list cc "-shared" "-pthread" par-x64 "-o" dl-so))) 0)
-                     (fx= (nth 0 (exec-argv (list cc "-O2" "-pthread" (and-fx "dl_host.c") "-ldl" "-o" dl-bin))) 0)))
+                     (and-host-obj "x86-64-linux" "dl_host" tmp)
+                     (and-run-ok (lib-host-link (list cc "-pthread") "x86-64-linux" (cat tmp "/dl_host.o") (list "-ldl") dl-bin))))
          (dr (if dl-ok (sh/exec-timeout 120 nil (list dl-bin dl-so) "") (vec 1 "" "not built")))
          (_dl (if dl-ok (print (cat "  [INFO] x64 dlopen: " (s/replace-all (s-trim-nl (at dr 1)) "\n" " | "))) nil))
          (dl-name "x86-64-linux-android .so: 3x dlopen/init/par-let/detach/shutdown==0/threads==1/dlclose cycles")
@@ -1152,17 +1223,25 @@
          ;; Neon-4 R41 Mission 3: runtime worker TCs must set TC+70072 = 1 in rt_pal_pthread_trampoline_prep so
          ;; alien_lib_thread_detach() refuses (-1) instead of unmapping a live worker TC.
          (wd-bin (cat tmp "/and_wd_host"))
-         (wd-ok (and host-x64 has-cc b-px dl-ok
-                     (fx= (nth 0 (exec-argv (list cc "-O2" "-pthread" "-rdynamic" (and-fx "worker_detach_host.c")
-                                           "-ldl" "-o" wd-bin)))
-                       0)))
-         (wdr (if wd-ok (sh/exec-timeout 60 nil (list wd-bin dl-so) "") (vec 1 "" "not built")))
+         (wd-so (cat tmp "/libandpar_wd.so"))
+         (wd-st (cat tmp "/worker_detach_state.o"))
+         (wd-ok (and dl-ok (and-host-obj "x86-64-linux" "worker_detach_host" tmp)
+                     (and-run-ok (list "build/alien" "--target" "x86-64-linux" "-O2" "--allow-static-mut" "--trap-mode"
+                                       "inline" "--verify-ir" "--file" (and-fx "worker_detach_state.als") "--out-obj" wd-st))
+                     (and-run-ok (list cc "-shared" "-pthread" "-Wl,--wrap=pthread_setspecific" par-x64 "-o" wd-so))
+                     (and-run-ok (lib-host-link
+                                   (list cc "-pthread" "-rdynamic" "-Wl,--defsym=__wrap_pthread_setspecific=lh_wd_setspecific")
+                                   "x86-64-linux" (cat tmp "/worker_detach_host.o") (list wd-st "-ldl") wd-bin))))
+         (wdr (if wd-ok (sh/exec-timeout 60 nil (list wd-bin wd-so) "") (vec 1 "" "not built")))
+         (wdr0 (if wd-ok (sh/exec-timeout 60 nil (lib-host-fill0 (list wd-bin wd-so)) "") (vec 1 "" "not built")))
          (wd-name "x86-64-linux-android .so: pool workers mark TC+70072=1 so alien_lib_thread_detach refuses (-1)")
          (st10c (cond
                   ((not host-x64) (tally3-skip st10b wd-name "x86_64 host"))
                   ((not has-cc) (tally3-skip st10b wd-name "cc"))
-                  (t (tally3-check st10b wd-name (and wd-ok (fx= (at wdr 0) 0) (has-substr-p (at wdr 1) "PASS"))))))
-         (st11 (and-ndk-suite st10c comp tmp uname-m))
+                  (t (tally3-check st10b wd-name (and wd-ok (fx= (at wdr 0) 0) (has-substr-p (at wdr 1) "WDHOST:PASS")
+                                               (fx= (at wdr0 0) 0) (has-substr-p (at wdr0 1) "WDHOST:PASS"))))))
+         (st10d (and-libc-suite st10c comp cc host-x64 tmp))
+         (st11 (and-ndk-suite st10d comp tmp uname-m))
          (sta (and-audit tmp st11 comp od cc host-x64 par-x64 par-hdr b-px)))
     (print (cat "=== android_ndk_test: PASS=" (str (nth 0 sta)) " FAIL=" (str (nth 1 sta))
                 " SKIP=" (str (nth 2 sta)) " ==="))

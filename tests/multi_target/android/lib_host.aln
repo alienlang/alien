@@ -1,0 +1,64 @@
+;;; tests/multi_target/android/lib_host.aln -- multi-threaded host for the Android --lib fixture (lib.aln): initializes
+;;; the library, calls every export from the main thread, then from 4 pthread_create threads at once (each attaches its own
+;;; Alien thread context), checks /proc for the runtime's worker threads, detaches the main thread and shuts down:
+;;; alien_lib_shutdown must return 0 after joining every Bionic pool worker, so the process is back to its thread count
+;;; before alien_lib_init (1 natively; qemu-user adds its own helper thread) with no worker still in library code.
+
+(import lib_host_util :as u)
+
+(extern-c lib-init "lh_addr_alien_lib_init" () -> c-ptr)
+(extern-c lib-detach "lh_addr_alien_lib_thread_detach" () -> c-ptr)
+(extern-c lib-shutdown "lh_addr_alien_lib_shutdown" () -> c-ptr)
+(extern-c compute "lh_addr_alien_android_compute" () -> c-ptr)
+(extern-c par "lh_addr_and_par" () -> c-ptr)
+(extern-c fold "lh_addr_and_fold" () -> c-ptr)
+(extern-c fut "lh_addr_and_fut" () -> c-ptr)
+(extern-c stat-ok "lh_addr_alien_android_stat_ok" () -> c-ptr)
+(extern-c bridge "lh_addr_alien_android_bridge" () -> c-ptr)
+(extern-c sum16 "lh_addr_alien_android_sum16" () -> c-ptr)
+(extern-c fn-addr "lh_fn" ((f (c-fn ((a c-ptr)) -> c-ptr))) -> c-ptr)
+
+;; Host function that the library's bridge calls: apply its callback to x and y.
+(def apply2 ((f int) (x int) (y int)) -> int !ffi (call-c-fn (c-fn (i64 i64) -> i64) f x y))
+(export-c "and_c_apply2" apply2 ((f c-ptr) (x i64) (y i64)) -> i64 :on-error -1)
+
+;; Name of the first export that returns a wrong result, or ""; dir is the C string of a directory.
+(def- wrong ((dir int)) -> str !ffi
+  (cond
+    ((not (= (u/call1 (compute) 80) 23416728348467685)) "compute")
+    ((not (= (u/call-n (bridge) (list 1 2 3 4 5 6 7 8 9 10 11 12)) 227)) "bridge")
+    ((not (= (u/call1 (par) 10) 95)) "par")
+    ((not (= (u/call1 (fold) 5) 45)) "fold")
+    ((not (= (u/call1 (fut) 7) 70)) "fut")
+    ((not (= (u/call-n (sum16) (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)) 136)) "sum16")
+    ((<= (u/call1 (stat-ok) dir) 1) "stat_ok")
+    (t "")))
+
+;; Thread block: +0 pthread_t, +8 rounds that passed, +16 directory for stat_ok.
+(def- rounds ((b int) (i i64)) -> int !ffi
+  (if (or (fx= i 25) (not (equal (wrong (ffi-read-ptr b 16)) ""))) 0 (progn (ffi-write-i64 b 8 (fx+ i 1)) (rounds b (fx+ i 1)))))
+(def worker ((b int)) -> int !ffi (rounds b 0))
+
+;; Store dir in blocks i..3.
+(def- set-dirs ((bs int) (dir int) (i i64)) -> bool !ffi
+  (or (fx= i 4) (progn (ffi-write-ptr bs (fx+ (fx* i 24) 16) dir) (set-dirs bs dir (fx+ i 1)))))
+
+;; Rounds that passed in blocks i..3.
+(def- passed ((bs int) (i i64) (n int)) -> int !ffi
+  (if (fx= i 4) n (passed bs (fx+ i 1) (+ n (ffi-read-i64 bs (fx+ (fx* i 24) 8))))))
+
+(def- check () -> bool (!io !ffi !fs-ro)
+  (let* ((base (u/threads 0)) (_i (if (fx= (u/life (lib-init)) 0) t (error "init failed")))
+         (dir (u/cstr "/proc/self")) (bad (wrong dir)) (bs (u/alloc 96)) (_d (set-dirs bs dir 0))
+         (raw (and (= (u/raw-call (compute) 80) 23416728348467685) (= (u/raw-call (fold) 5) 45)))
+         (run (and (u/start-all (fn-addr (ffi-callback worker ((a c-ptr)) -> c-ptr)) bs 24 4) (u/join-all bs 24 4)))
+         (good (passed bs 0 0)) (nthr (u/threads 0)) (d (u/life (lib-detach))) (before (u/threads 0))
+         (s (u/life (lib-shutdown))) (after (u/settle 0 base 100 1000)))
+    (print (cat "LIBHOST:wrong=" bad " threaded_rounds=" (str good) "/100 raw=" (if raw "ok" "BAD") " threads=" (str nthr)))
+    (print (cat "LIBHOST:threads_base=" (str base) " detach_rc=" (str d) " threads_before=" (str before) " shutdown_rc="
+                (str s) " threads_after=" (str after)))
+    (and (equal bad "") raw run (= good 100) (fx>= nthr 3) (fx= d 0) (fx= s 0) (fx> base 0) (fx= after base))))
+
+;; Linked as main.
+(def host-main () -> i64 (!io !ffi !fs-ro !try) (u/run "LIBHOST" (check)))
+(export-c "h_main" host-main () -> i32 :on-error 1)

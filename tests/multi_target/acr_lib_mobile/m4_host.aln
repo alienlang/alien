@@ -1,0 +1,47 @@
+;;; tests/multi_target/acr_lib_mobile/m4_host.aln -- dlopen host for the --acr --lib --lib-prefix m4_ fixture m4_lib.aln:
+;;; m4_host <lib.so> <cycles> <dir> runs <cycles> full dlopen -> m4_alien_lib_init -> workload (m4_cycle.aln) ->
+;;; m4_alien_lib_thread_detach -> m4_alien_lib_shutdown == 0 -> dlclose cycles and checks that the thread and fd counts
+;;; return to their values before the first dlopen. M4_BEGIN / M4_END lines on stdout bracket each init..shutdown window
+;;; for strace accounting. Prints one M4:cycle line per cycle and M4:PASS or M4:FAIL; exits 0 only on M4:PASS.
+
+(import lib_host_util :as u)
+(import m4_cycle :as m)
+
+(extern-c c-dlsym "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
+
+;; Entry points in table order.
+(def- api-names () -> (list str)
+  (list "m4_alien_lib_init" "m4_alien_lib_thread_detach" "m4_alien_lib_shutdown" "m4_fan" "m4_ping" "m4_tcp" "m4_timers"
+        "m4_ux" "m4_file"))
+
+;; Fill api from word i with the addresses of names in h.
+(def- bind-api ((h int) (api int) (names (list str)) (i i64)) -> int !ffi
+  (if (null names)
+    api
+    (progn (ffi-write-ptr api (fx* 8 i) (u/sym h (car names))) (bind-api h api (cdr names) (fx+ i 1)))))
+
+;; Cycles k..n-1 over the library at path.
+(def- cycles ((path str) (dir int) (b m/Base) (api int) (k i64) (n i64) (ok bool)) -> bool (!io !ffi !fs-ro)
+  (if (fx>= k n)
+    ok
+    (let ((h (progn (u/set-fill k) (u/open-lib "M4" path))))
+      (if (= h 0)
+        nil
+        (progn
+          (bind-api h api (api-names) 0)
+          (print "M4_BEGIN")
+          (let ((good (m/cycle api k dir b)))
+            (print "M4_END")
+            (cycles path dir b api (fx+ k 1) n (and (fx= (u/close-lib h) 0) good ok))))))))
+
+;; Darwin's proc_pidinfo (RTLD_DEFAULT is -2 there), or 0 on Linux.
+(def- pidinfo () -> int (!ffi !fs-ro)
+  (if (null (sys-stat "/proc/self/status")) (c-dlsym 18446744073709551614 "proc_pidinfo") 0))
+
+;; Linked as main; no library run at all is a usage error, never a pass, so the arguments come first.
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (let ((n (int (u/arg argc argv 2 "0"))))
+    (if (or (fx< argc 4) (fx<= n 0))
+      2
+      (u/run "M4" (cycles (u/arg argc argv 1 "") (u/cstr (u/arg argc argv 3 "")) (m/baseline (pidinfo)) (u/alloc 72) 0 n t)))))
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

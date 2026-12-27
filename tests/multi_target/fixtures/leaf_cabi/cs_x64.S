@@ -151,6 +151,181 @@ cs_probe_f:
         .cfi_restore %rbx
         ret
         .cfi_endproc
+/* How the hosts of fixtures/lib_host_util.aln call a library. lh_call(fn, a, b, c, d) calls fn(a, b, c, d) through
+ * cs_probe4 above, and lh_call_i and lh_call_f are the same call for an int and a double result. The probe checks the
+ * callee-saved patterns it set, nine caller stack slots and the direction flag, and it poisons scratch registers and
+ * dead stack with cs_fill. Around it, this wrapper checks what the probe cannot check about itself: a pattern in every
+ * callee-saved register comes back unchanged only when the library left the probe's saved copies alone, 25 more stack
+ * slots above the probe frame hold patterns, and cs_bad must still be clear. Any of those changing stops the host on a
+ * trap instruction. cs_open is read at the end of a host, after its threads have joined, because calls in flight on
+ * other threads keep it nonzero here.
+ *
+ * lh_call_n(fn, args, n) calls fn with the n words at args, for the exports whose arguments spill to the stack.
+ * lh_stack sets up those stack arguments inside the probe, so the same register, caller-stack and direction checks
+ * cover the call, and it also checks that the library left its stack arguments and the slots above them alone.
+ * lh_set_fill, lh_fill and lh_open expose the probe's fill and its open counter. lh_fn(f) returns f, which gives Alien
+ * code the address of one of its own callbacks; lh_addr_<name>() returns the address of the linked function <name>. */
+        .text
+        .p2align 4
+        .irp f, lh_call, lh_call_i, lh_call_f
+        .globl \f
+\f:
+        .endr
+        .cfi_startproc
+        .set i, -16
+        .irp r, rbx, rbp, r12, r13, r14, r15
+        pushq %\r
+        .cfi_adjust_cfa_offset 8
+        .cfi_offset %\r, i
+        .set i, i-8
+        .endr
+        subq $200, %rsp
+        .cfi_adjust_cfa_offset 200
+        xorl %r10d, %r10d
+1:      movabsq $0x6c68000000000000, %r11
+        addq %r10, %r11
+        movq %r11, (%rsp,%r10)
+        addq $8, %r10
+        cmpq $200, %r10
+        jb 1b
+        movabsq $0x6c68000000000001, %rbx
+        movabsq $0x6c68000000000002, %rbp
+        movabsq $0x6c68000000000003, %r12
+        movabsq $0x6c68000000000004, %r13
+        movabsq $0x6c68000000000005, %r14
+        movabsq $0x6c68000000000006, %r15
+        call cs_probe4
+        cmpq $0, cs_bad(%rip)
+        jne 2f
+        cmpq $0, cs_bad+8(%rip)
+        jne 2f
+        xorl %r10d, %r10d
+1:      movabsq $0x6c68000000000000, %r11
+        addq %r10, %r11
+        cmpq %r11, (%rsp,%r10)
+        jne 2f
+        addq $8, %r10
+        cmpq $200, %r10
+        jb 1b
+        .set i, 1
+        .irp r, rbx, rbp, r12, r13, r14, r15
+        movabsq $0x6c68000000000000+i, %r11
+        cmpq %r11, %\r
+        jne 2f
+        .set i, i+1
+        .endr
+        addq $200, %rsp
+        .cfi_adjust_cfa_offset -200
+        .irp r, r15, r14, r13, r12, rbp, rbx
+        popq %\r
+        .cfi_adjust_cfa_offset -8
+        .cfi_restore %\r
+        .endr
+        ret
+2:      ud2
+        .cfi_endproc
+        .globl lh_call_n
+lh_call_n:                      /* lh_call_n(fn, args, n) is lh_call(lh_stack, fn, args, n, -) */
+        movq %rdx, %rcx
+        movq %rsi, %rdx
+        movq %rdi, %rsi
+        leaq lh_stack(%rip), %rdi
+        jmp lh_call
+lh_stack:                       /* lh_stack(fn, args, n): 10 stack slots at most, for n up to 16 */
+        movq %rdi, %rax
+        subq $136, %rsp
+        movq %rsi, 80(%rsp)
+        leaq -6(%rdx), %r10
+        movq %r10, 88(%rsp)
+        xorl %r10d, %r10d
+1:      movabsq $0x7374000000000000, %r11
+        leaq (%r11,%r10,8), %r11
+        cmpq 88(%rsp), %r10
+        jae 2f
+        movq 48(%rsi,%r10,8), %r11
+2:      movq %r11, (%rsp,%r10,8)
+        incq %r10
+        cmpq $10, %r10
+        jb 1b
+        .irp o, 96, 104, 112, 120, 128
+        movabsq $0x7374000000000000+\o, %r11
+        movq %r11, \o(%rsp)
+        .endr
+        movq %rsi, %r10
+        movq (%r10), %rdi
+        movq 8(%r10), %rsi
+        movq 16(%r10), %rdx
+        movq 24(%r10), %rcx
+        movq 32(%r10), %r8
+        movq 40(%r10), %r9
+        movq cs_fill(%rip), %r11
+        leaq cs_bad(%rip), %r10
+        testq %r11, %r11
+        cmovzq %r11, %r10
+        call *%rax
+        movq %rax, %r8
+        cmpq $10, 88(%rsp)      /* the count itself is in the checked frame */
+        ja 3f
+        movq 80(%rsp), %rsi
+        xorl %r10d, %r10d
+1:      movabsq $0x7374000000000000, %r11
+        leaq (%r11,%r10,8), %r11
+        cmpq 88(%rsp), %r10
+        jae 2f
+        movq 48(%rsi,%r10,8), %r11
+2:      cmpq %r11, (%rsp,%r10,8)
+        jne 3f
+        incq %r10
+        cmpq $10, %r10
+        jb 1b
+        .irp o, 96, 104, 112, 120, 128
+        movabsq $0x7374000000000000+\o, %r11
+        cmpq %r11, \o(%rsp)
+        jne 3f
+        .endr
+        movq %r8, %rax
+        addq $136, %rsp
+        ret
+3:      ud2
+        .irp f, lh_set_fill, lh_fill, lh_junk, lh_open, lh_fn
+        .globl \f
+        .endr
+lh_set_fill:
+        movq %rdi, cs_fill(%rip)
+        xorl %eax, %eax
+        ret
+lh_fill:
+        movq cs_fill(%rip), %rax
+        ret
+lh_junk:
+        movl $0x40000008, %eax
+        ret
+lh_open:
+        movq cs_open(%rip), %rax
+        ret
+lh_fn:
+        movq %rdi, %rax
+        ret
+/* The library's pthread_setspecific in worker_detach_host.aln enters here first. A pool worker or a detach that calls
+ * it with a misaligned stack traps, which the Alien hook itself cannot see: it has no way to read %rsp. */
+        .globl lh_wd_setspecific
+        .weak h_wd_setspecific
+lh_wd_setspecific:
+        movq %rsp, %rax
+        andl $15, %eax
+        cmpl $8, %eax
+        jne 1f
+        jmp *h_wd_setspecific@GOTPCREL(%rip)
+1:      ud2
+        .irp f, alien_lib_init, alien_lib_thread_detach, alien_lib_shutdown, rb_server, rb_connect, rb_pump, gl_twice, \
+             gl_fan, alien_android_compute, and_par, and_fold, and_fut, alien_android_stat_ok, alien_android_bridge, \
+             alien_android_sum16
+        .globl lh_addr_\f
+        .weak \f                /* each host links only the functions it calls */
+lh_addr_\f:
+        movq \f@GOTPCREL(%rip), %rax
+        ret
+        .endr
         .text
         .p2align 4
         .globl cs_call_t2_add

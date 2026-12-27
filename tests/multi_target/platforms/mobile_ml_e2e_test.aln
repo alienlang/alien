@@ -7,7 +7,8 @@
 (import sh :as sh)
 (import str :as s)
 (import runner_fixtures :only (has-substr-p))
-(import mt_test_helpers :only (find-host-cc load-align-16k-p tally3-check tally3-skip))
+(import mt_test_helpers :only (build-lib-host find-host-cc lib-host-fill0 lib-host-link load-align-16k-p native-target tally3-check
+                               tally3-skip))
 
 ;; Return t when host uname -s is Darwin.
 (def host-darwin-p () -> bool !exec
@@ -114,7 +115,7 @@
                                      "--out-obj" obj "--emit-header" hdr) ""))
              (rc1b (if (fx= (at rc1 0) 0)
                      (sh/exec-cmd (list "build/alien" "-O2" "--lib-dir" "tests/multi_target/fixtures"
-                                        "--caps" "io,ffi" "--file" bench-aln "--out-obj" bobj) "")
+                                        "--caps" "io,ffi,actors" "--file" bench-aln "--out-obj" bobj) "")
                      (vec 1 "" "")))
              (nok (and (fx= (at rc1b 0) 0) (build-neon-leaf nobj "" "")))
              (s1 (tally3-check st "Host native: compile mobile_ml_sampler.aln (--lib) + C99 header + mobile_ml_kernel_bench.aln"
@@ -132,9 +133,34 @@
              (s3 (tally3-check s2 "Host native: full kernel parity + 2-layer Llama decode + Alien sampler + --bench + shutdown=0"
                    (and (fx= (at rc3 0) 0) (bench-output-ok-p (at rc3 1)))))
              (rc4 (if (fx= (at rc2 0) 0) (sh/exec-cmd (list bin "--bench" "--threads" "2") "") (vec 1 "" "")))
-             (s4 (tally3-check s3 "Host native: --bench --threads 2 pthreads row-split GEMM/Q8_0/Q4_G32 bit-identical to 1 thread"
+             (s4 (tally3-check s3 "Host native: --bench --threads 2 row split GEMM/Q8_0/Q4_G32 bit-identical to 1 thread"
                    (and (fx= (at rc4 0) 0) (mt-bench-output-ok-p (at rc4 1))))))
-        s4))))
+        (run-host-jni-test s4 hdir bench-aln shim-c nobj cc)))))
+
+;; Section 1b: the x86-64 Android JNI library, linked against this host's libc, runs parity and one decode benchmark
+;; through its Java_* entry points (the Android object imports only libc / libm / pthread symbols).
+(def run-host-jni-test ((st (list i64)) (hdir str) (bench-aln str) (shim-c str) (nobj str) (cc str)) -> (list i64) (!io !fs !exec)
+  (let ((name "Host x86-64: Android JNI .so entry points run parity and a decode benchmark on glibc")
+        (bobj (cat hdir "/bench_jni.o"))
+        (so (cat hdir "/libmobile_ml_bench_jni.so"))
+        (bin (cat hdir "/jni_host")))
+    (if (not (equal (native-target) "x86-64-linux"))
+      (tally3-skip st name "x86_64 Linux host")
+      (let* ((r1 (sh/exec-cmd (list "build/alien" "--target" "x86-64-linux-android" "-O2" "--lib" "--lib-dir"
+                                    "tests/multi_target/fixtures" "--caps" "io,ffi,actors" "--file" bench-aln "--out-obj" bobj) ""))
+             (r2 (if (fx= (at r1 0) 0)
+                   (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES"
+                                      "-shared" "-fPIC" shim-c bobj nobj "-pthread" "-lm" "-o" so) "")
+                   r1))
+             (r3 (if (and (fx= (at r2 0) 0)
+                          (build-lib-host "x86-64-linux" "android" "fixtures/mobile_ml_jni_host.aln" (cat hdir "/jni_host.o")))
+                   (sh/exec-cmd (lib-host-link (list cc) "x86-64-linux" (cat hdir "/jni_host.o") (list "-pthread" "-ldl") bin) "")
+                   (vec 1 "" (at r2 2))))
+             (r4 (if (fx= (at r3 0) 0) (sh/exec-cmd (list "timeout" "120" bin so) "") r3))
+             (r5 (if (fx= (at r3 0) 0) (sh/exec-cmd (lib-host-fill0 (list "timeout" "120" bin so)) "") r3)))
+        (if (and (fx= (at r4 0) 0) (fx= (at r5 0) 0)) nil (print (cat (at r4 1) (at r4 2) (at r5 1) (at r5 2))))
+        (tally3-check st name (and (fx= (at r4 0) 0) (has-substr-p (at r4 1) "MLJNI:PASS") (fx= (at r5 0) 0)
+                                   (has-substr-p (at r5 1) "MLJNI:PASS")))))))
 
 ;; Section 2a: package mobile_ml_sampler.aln into Android .aar and verify 16 KiB PT_LOAD on both ABIs.
 (def run-android-aar-step ((st (list i64)) (tmp str) (sampler-aln str) (ndk-root str) (ndk-bin str)) -> (list i64) (!io !fs !exec)
@@ -175,21 +201,21 @@
          (so-a64 (cat adir "/libmobile_ml_bench_arm64.so"))
          (so-x64 (cat adir "/libmobile_ml_bench_x86_64.so"))
          (b1 (sh/exec-cmd (list "build/alien" "--target" "aarch64-linux-android" "-O2" "--lib"
-                                "--lib-dir" "tests/multi_target/fixtures" "--caps" "io,ffi"
+                                "--lib-dir" "tests/multi_target/fixtures" "--caps" "io,ffi,actors"
                                 "--file" bench-aln "--out-obj" bo-a64) ""))
          (b2 (sh/exec-cmd (list "build/alien" "--target" "x86-64-linux-android" "-O2" "--lib"
-                                "--lib-dir" "tests/multi_target/fixtures" "--caps" "io,ffi"
+                                "--lib-dir" "tests/multi_target/fixtures" "--caps" "io,ffi,actors"
                                 "--file" bench-aln "--out-obj" bo-x64) ""))
          (na-ok (and (fx= (at b1 0) 0) (build-neon-leaf no-a64 "aarch64-none" "elf64")))
          (nx-ok (and (fx= (at b2 0) 0) (build-neon-leaf no-x64 "x86-64-none" "elf64")))
          (r1 (if na-ok
                (sh/exec-cmd (list cc-a64 "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                  "-march=armv8.2-a+dotprod" "-DMOBILE_ML_JNI" "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES"
+                                  "-march=armv8.2-a+dotprod" "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES"
                                   "-shared" "-fPIC" "-Wl,-z,max-page-size=16384" shim-c bo-a64 no-a64 "-lm" "-o" so-a64) "")
                (vec 1 "" "")))
          (r2 (if nx-ok
                (sh/exec-cmd (list cc-x64 "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                  "-DMOBILE_ML_JNI" "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES"
+                                  "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES"
                                   "-shared" "-fPIC" "-Wl,-z,max-page-size=16384" shim-c bo-x64 no-x64 "-lm" "-o" so-x64) "")
                (vec 1 "" "")))
          (s1 (tally3-check st "Android NDK: cross-compile mobile_ml_kernel_bench.aln + shim JNI .so (arm64-v8a +dotprod & x86_64)"
@@ -222,7 +248,7 @@
                                     "--file" sampler-aln "--out-obj" obj) ""))
              (r1b (if (fx= (at r1 0) 0)
                     (sh/exec-cmd (list "build/alien" "--target" "aarch64-linux-android" "-O2"
-                                       "--lib-dir" "tests/multi_target/fixtures" "--caps" "io,ffi"
+                                       "--lib-dir" "tests/multi_target/fixtures" "--caps" "io,ffi,actors"
                                        "--file" bench-aln "--out-obj" bobj) "")
                     (vec 1 "" "")))
              (nok (and (fx= (at r1b 0) 0) (build-neon-leaf nobj "aarch64-none" "elf64")))
@@ -299,7 +325,7 @@
              (nobj (cat xdir "/rt_neon_leaves_mac.o"))
              (mbin (cat xdir "/mobile_ml_macos_slice"))
              (rb (sh/exec-cmd (list "build/alien" "--target" "aarch64-apple-darwin" "-O2"
-                                    "--lib-dir" "tests/multi_target/fixtures" "--caps" "io,ffi"
+                                    "--lib-dir" "tests/multi_target/fixtures" "--caps" "io,ffi,actors"
                                     "--file" bench-aln "--out-obj" bobj) ""))
              (nok (and (fx= (at rb 0) 0) (build-neon-leaf nobj "aarch64-none" "macho64")))
              (rc1 (if nok

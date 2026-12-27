@@ -1,0 +1,11 @@
+;;; tests/multi_target/acr_lib_mobile/m4_linked.aln -- the Alien half of m4_caller.c: one m4_cycle.aln pass over a library
+;;; linked into the executable, given the C caller's table of entry points.
+
+(import lib_host_util :as u)
+(import m4_cycle :as m)
+
+;; One cycle, plus the check u/run makes for whole hosts: no probe call may have returned past its checks.
+(def linked ((api int) (dir int)) -> bool (!io !ffi !fs-ro)
+  (u/prepare 4)
+  (let ((ok (m/cycle api 0 dir (m/baseline 0)))) (and ok (= (u/open-calls) 0))))
+(export-c "h_m4_linked" linked ((api c-ptr) (dir c-ptr)) -> bool :on-error nil)

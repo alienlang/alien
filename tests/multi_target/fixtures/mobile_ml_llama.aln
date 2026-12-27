@@ -15,7 +15,6 @@
   (extern-c c-silu "ml_neon_silu_mul_f32" ((g c-ptr) (u c-ptr) (y c-ptr) (n i64)) -> void)
   (extern-c c-pa "ml_neon_paged_attn_head_f32"
     ((q c-ptr) (kp c-ptr) (vp c-ptr) (bt c-ptr) (hkv i64) (kvh i64) (bsz i64) (d i64) (klim i64) (sc f64) (out c-ptr)) -> void)
-  (extern-c c-now "ml_now_sec" () -> f64)
   (extern-c c-al-en "ml_al_enabled" () -> i32)
   (extern-c c-al-abi "ml_al_abi" () -> u32)
   (extern-c c-al-init "ml_al_init" () -> i32)
@@ -349,14 +348,14 @@
   (def- bench-dec-loop ((m any) (mode i64) (logits int) (i i64) (n i64)) -> i64 !ffi
     (if (fx>= i n) 0 (progn (llama-decode-neon m mode logits) (bench-dec-loop m mode logits (fx+ i 1) n))))
 
-  (def bench-decode-tok-per-sec ((mode i64) (iters i64)) -> f64 !ffi
+  (def bench-decode-tok-per-sec ((mode i64) (iters i64)) -> f64 (!io !ffi)
     (let* ((n (if (fx<= iters 0) 10 iters))
            (m (llama-init 223195403599910))
            (logits (ffi-alloc-buf 1024))
            (_w (llama-decode-neon m mode logits))
-           (t0 (c-now))
+           (t0 (r/now-sec))
            (_l (bench-dec-loop m mode logits 0 n))
-           (dt (f64- (c-now) t0)))
+           (dt (f64- (r/now-sec) t0)))
       (ffi-free-buf logits 1024)
       (llama-free m)
       (if (f64> dt 0.0) (f64/ (f64 n) dt) 0.0))))

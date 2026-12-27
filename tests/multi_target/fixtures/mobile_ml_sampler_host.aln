@@ -1,0 +1,29 @@
+;;; tests/multi_target/fixtures/mobile_ml_sampler_host.aln -- drives the sampler's --lib object and the kernel bench for
+;;; mobile_ml_sampler_regress_test.aln: a C call through sampler.h (mobile_ml_sampler_harness.c), the R61-3 edge cases
+;;; (mobile_ml_sampler_checks.aln) and R61-4, where mobile_ml_run_parity must pass on every call and from any thread.
+;;; The C caller passes the entry points as a table, because this host also links as Mach-O on macOS, where the probe
+;;; file carries no ELF address thunks.
+
+(import lib_host_util :as u)
+
+(extern-c api-table "sampler_api" () -> c-ptr)
+(extern-c last-error "alien_last_error" () -> c-ptr)
+
+;; Entry point i of api: init, C smoke, edge checks, parity, detach, shutdown.
+(def- fn-at ((api int) (i i64)) -> int !ffi (ffi-read-ptr api (fx* 8 i)))
+
+(def- check () -> bool (!io !ffi)
+  (let ((api (api-table)))
+    (if (not (fx= (u/life (fn-at api 0)) 0))
+      (error (cat "alien_lib_init: " (u/text (last-error))))
+      (let* ((smoke (u/life (fn-at api 1))) (edges (u/life (fn-at api 2))) (p1 (u/life (fn-at api 3)))
+             (p2 (u/life (fn-at api 3))) (err (last-error))
+             (p3 (u64-and (u/raw-call (fn-at api 3) 0) 4294967295)) (d (u/life (fn-at api 4)))
+             (s (u/life (fn-at api 5))))
+        (print (cat "SAMPLER:header_smoke=" (str smoke) " edge_failures=" (str edges) " parity=" (str p1) "/" (str p2) "/"
+                    (str p3) " error=" (u/text err) " detach=" (str d) " shutdown=" (str s)))
+        (and (fx= smoke 0) (fx= edges 0) (fx= p1 0) (fx= p2 0) (= err 0) (= p3 0) (fx= d 0) (fx= s 0))))))
+
+;; Linked as main.
+(def host-main () -> i64 (!io !ffi !try) (u/run "SAMPLER" (check)))
+(export-c "h_main" host-main () -> i32 :on-error 1)

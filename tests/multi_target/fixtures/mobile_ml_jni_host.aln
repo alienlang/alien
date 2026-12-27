@@ -1,0 +1,25 @@
+;;; tests/multi_target/fixtures/mobile_ml_jni_host.aln -- loads the kernel bench's JNI library and calls its two entry
+;;; points with NULL JNIEnv and jclass, which they never use: mobile_ml_jni_host <lib.so>.
+
+(import lib_host_util :as u)
+
+(extern-c call-f "lh_call_f" ((f c-ptr) (env c-ptr) (cls c-ptr) (mode i64) (iters i64)) -> f64)
+
+(def- check ((path str)) -> bool (!io !ffi !fs-ro)
+  (let ((h (u/open-lib "MLJNI" path)))
+    (if (= h 0)
+      nil
+      ;; The error text is checked beside both results, because a trapped export once returned the passing 0.
+      (let* ((parity (u/sym h "Java_dev_alien_ml_MobileMlBridge_runParity"))
+             (bench (u/sym h "Java_dev_alien_ml_MobileMlBridge_benchDecodeTokPerSec"))
+             (err-fn (u/sym h "alien_last_error"))
+             (p (u/call parity 0 0 0))
+             (e1 (u/call1 err-fn 0))
+             (r (call-f bench 0 0 1 2))
+             (e2 (u/call1 err-fn 0)))
+        (print (cat "MLJNI:parity=" (str p) " tok_per_sec=" (str r) " error=" (u/text (if (= e1 0) e2 e1))))
+        (and (= (u64-and p 4294967295) 0) (= e1 0) (f64> r 0.0) (= e2 0))))))
+
+;; Linked as main.
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try) (u/run "MLJNI" (check (u/arg argc argv 1 ""))))
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

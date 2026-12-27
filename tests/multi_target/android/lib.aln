@@ -1,4 +1,4 @@
-;;; tests/multi_target/android/lib.aln -- Android --lib fixture behind the JNI bridge and the multi-threaded C host
+;;; tests/multi_target/android/lib.aln -- Android --lib fixture behind the JNI bridge and lib_host.aln:
 ;;; export-c entry points over pure compute, par-let / pmap-vec / pfold / future on Bionic pthreads, a 12-argument
 ;;; (stack-spilled) bridge that also calls C back through an ffi-callback, and a 16-argument export.
 
