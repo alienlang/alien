@@ -1,0 +1,9 @@
+;;; tests/multi_target/win64_host_compiler_emit/beta/hce_right.aln -- other side of the diamond
+(module hce_right
+  (export right-text scores)
+  (import hce_base :as b)
+  (import str :as s)
+  ;; String work through the installed library, so lib/ joins the bundle too.
+  (def right-text () -> str (s/trim "  diamond  "))
+  ;; Small list whose shape the entry folds.
+  (def scores () -> (list i64) (list (b/mix 1 2) (b/mix 3 5) (b/mix 8 13) (b/seed))))

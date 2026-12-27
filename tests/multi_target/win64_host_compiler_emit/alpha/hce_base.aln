@@ -1,0 +1,7 @@
+;;; tests/multi_target/win64_host_compiler_emit/alpha/hce_base.aln -- shared leaf of the diamond import
+(module hce_base
+  (export mix seed)
+  ;; Overflow-free mixing step; every caller keeps values well inside the fixnum range.
+  (def mix ((a i64) (b i64)) -> i64 (fxmod (fx+ (fx* a 131) (fx* b 17)) 1000003))
+  ;; Named constant, so a mistaken module choice changes the object.
+  (def seed () -> i64 424243))

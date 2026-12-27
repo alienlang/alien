@@ -1,0 +1,14 @@
+;;; tests/multi_target/win64_host_compiler_emit/actors.aln -- multi-module actor program
+(import hce_base :as b)
+(import hce_right :as r)
+
+;; Worker that answers with a value from the shared leaf.
+(def- worker ((parent pid)) !actors
+  (let ((msg (recv))) (send parent (list 'answer (b/mix msg 5) (r/right-text)))))
+
+;; Spawn, send and print the reply.
+(def xa-cli-main () -> i64 (!io !actors)
+  (let* ((me (self)) (p (spawn worker (list me))))
+    (send p 41)
+    (print (cat "actors:" (format-sexp (recv))))
+    0))

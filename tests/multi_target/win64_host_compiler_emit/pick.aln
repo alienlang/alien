@@ -1,0 +1,4 @@
+;;; tests/multi_target/win64_host_compiler_emit/pick.aln -- library root order decides the module
+(import hce_pick :as p)
+;; Print whichever root won.
+(def xa-cli-main () -> i64 !io (print (cat "pick:" (p/who))) 0)

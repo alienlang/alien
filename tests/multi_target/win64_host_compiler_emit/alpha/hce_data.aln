@@ -1,0 +1,16 @@
+;;; tests/multi_target/win64_host_compiler_emit/alpha/hce_data.aln -- data types, closures and errors
+(module hce_data
+  (export describe total-adder guarded)
+  (import hce_base :as b)
+  ;; Small algebraic type with a payload variant.
+  (data HceBox (HceEmpty) (HceFull (n i64) (tag str)))
+  ;; Exhaustive match over both variants.
+  (def- box-text ((x HceBox)) -> str
+    (match x (HceEmpty "empty") ((HceFull n tag) (cat tag ":" (str n)))))
+  ;; Both variants in one deterministic string.
+  (def describe () -> str (cat (box-text (HceEmpty)) "," (box-text (HceFull (b/mix 7 11) "full"))))
+  ;; Closure that captures its base.
+  (def total-adder ((base i64)) (lambda ((n i64)) -> i64 (b/mix base n)))
+  ;; Recovered error, so exception lowering is in the object.
+  (def guarded () !try
+    (let ((r (xa-try (lambda () (error "hce-boom"))))) (if (eq (at r 0) 'ok) "no-error" "caught"))))
