@@ -34,6 +34,7 @@ generated examples under `docs/rendered/` preserve source filenames). Historical
 - **[AIR Reference](air.md)**: The Alien Intermediate Representation (AIR-H and AIR-L), SSA invariants, optimization passes, and lowering contracts.
 - **[ACR Runtime Reference](acr.md)**: M:N green-actor runtime internals, zero-syscall context switching (`FSGSBASE` / `x28`), work-stealing, `epoll`/`kqueue` reactors, AIR-L preemption, and `ALIEN_ACR_*` knobs.
 - **[Typed Alien-S](alien-s.md)**: No-GC typed systems subset (`i64`, borrowed `(slice u8)`, checked `at`/`put!`) for freestanding runtime, OS, and hardware leaves.
+- **[Alien on Windows x64](windows.md)**: Cross-compiling stock and actor programs from Linux, linking with `link.exe` or `lld-link`, what each runtime supports, and how real Windows and Wine testing differ.
 - **[Multi-Target & C-ABI Embedding](multi-target.md)**: Fifteen canonical targets (12 hosted including `x86-64-alienos` and `aarch64-alienos`, plus 3 freestanding), FFI v2, C headers, Apple XCFramework, and Android AAR builds.
 - **[Debug Info (`alien -g`)](debug-info.md)**: DWARF 4 line tables, `.debug_frame` CFI unwind tables, `.debug_loc` parameters, and `.symtab` symbols across Linux, macOS, and Windows.
 - **[Rational Non-Pareto Tradeoff Framework](tradeoff-framework.md)**: Budget governance, Pareto scoring, compiler code-size re-baselining policy, and Debt-Bank rules.

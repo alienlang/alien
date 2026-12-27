@@ -1,6 +1,6 @@
 # Alien Concurrency Runtime on Windows x64
 
-Status: approved (v5) after independent three-way design review.
+Status: approved (v5) after independent three-way design review. The port has since landed, so this document is the design and its history rather than a description of what works. For the current state, read the [Windows guide](../../windows.md).
 
 ## At a Glance
 

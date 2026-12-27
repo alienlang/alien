@@ -749,25 +749,16 @@ See [Section 4](#4-cli-flags-and-runtime-configuration-knobs) for `--acr` CLI fl
 
 ## 6. Native Windows x64 (`x86-64-pc-windows-msvc`)
 
-ACR supports native Windows x64 console executables via relocatable COFF object emission (`--out-obj`, cross-compiled from a supported Linux or macOS build host with zero external tools; native Windows host compiler packages are not yet shipped) and direct console linking (`--link-exe`) when `link.exe` or `lld-link`, the Windows SDK import libraries, and the MSVC static CRT (`libcmt.lib`) are available:
+ACR builds Windows x64 console programs as COFF objects, cross-compiled from Linux or macOS, because native Windows host packages aren't shipped yet. The [Windows guide](windows.md) owns the build and link recipes for both runtimes, the features that work, the calls the compiler rejects and how real Windows testing differs from Wine. This section keeps the runtime's internals.
 
-```bash
-# Cross-compile a Windows x64 ACR COFF object (zero external tools required):
-build/alien --acr --target x86-64-pc-windows-msvc -O2 --lib-dir lib --file app.aln --out-obj app.obj
-
-# Or cross-compile and link a CET-compatible Windows console executable directly:
-build/alien --acr --target x86-64-pc-windows-msvc -O2 --lib-dir lib --file app.aln --link-exe app.exe
-```
-
-When linking a COFF object manually with `link.exe` or `lld-link`, pass `/SUBSYSTEM:CONSOLE /STACK:8388608 /CETCOMPAT` (an 8 MiB main stack, as on Linux; ACR threads reserve their own sizes) and link `kernel32.lib`, `ws2_32.lib`, `bcrypt.lib`, and `synchronization.lib` (plus `libcmt.lib` for static CRT, or `/NODEFAULTLIB /ENTRY:main` for a zero-CRT executable).
+Two points matter here because they shape the runtime below. Stock actor threads don't run on Windows, so ACR is the only way to get actors or sockets there, and the only way to spread parallel work over threads. The compiler also checks an ACR program's calls while it builds the object ([`xa-acr-coff-check-refs`](../src/acr/xa_acr_compile.aln)), so an unwired call such as a subprocess, a Unix socket, many descriptor operations or a foreign call stops the build instead of failing later.
 
 ### Runtime Architecture & Contracts
 
 - **Scheduling & Context Switching:** Green actors run on Windows Fibers (`CreateFiberEx` / `SwitchToFiber`) managed by Win32 worker threads synchronized with `WaitOnAddress` / `WakeByAddressSingle` (`synchronization.lib`). Scheduler and actor TCs use a dedicated `VirtualAlloc` ownership ledger (`TC+130816`) and per-slab 4 KiB message/future freelists so `VirtualFree(..., 0, MEM_RELEASE)` never frees an interior sub-allocation.
 - **CET Hardware Shadow-Stack Compatibility:** Nonlocal exits (`error`, `return-val`, forced actor termination) never rewrite `RIP`/`RSP` across frames. Instead, escapes propagate through ordinary returns using a per-TC pending escape record (`TC+123008`), verified across the whole COFF image before emission (`xa-acr-win-esc-verify`).
 - **Bounded Forced Cleanup & Shutdown:** Forced actor termination runs user `unwind-protect` / `defer` cleanups within a bounded budget (4,096 reduction decrements and 100 ms wall clock), skips remaining user cleanups if exceeded, and drains runtime-owned sockets and futures before reaping. Process exit drains runtime threads within a 5-second bound.
-- **I/O & Networking:** Blocking file I/O and console output (`print`, `print-err`) run on a dedicated dirty-I/O worker pool with line-atomic console serialization. TCP/UDP networking runs on a native Winsock2 reactor driven by `WSAEventSelect` and Windows thread-pool waits. On Windows, `acr-dns-resolve` uses a local-only resolver (IPv4/IPv6 literals and `localhost`; other hostnames return `nil`).
-- **Current Builtin Limits on Windows x64 ACR:** Subprocess execution (`sys-exec`, `proc-spawn`), symlink inspection (`sys-readlink`), `extern-c`, raw-pointer `ffi-*` forms, distributed `node-listen`, and `shm-ring-call` are not yet wired on Windows x64 ACR (programs calling them fail to compile rather than silently misbehaving).
+- **I/O & Networking:** Blocking file I/O and console output (`print`, `print-err`) run on a dedicated dirty-I/O worker pool with line-atomic console serialization. TCP/UDP networking runs on a native Winsock2 reactor driven by `WSAEventSelect` and Windows thread-pool waits. Name resolution stays local, since the reactor never reads POSIX resolver files.
 - **Supported CLI Flags:** `--acr` on `x86-64-pc-windows-msvc` (`win64`) accepts `--file`, `--out-obj`, `--link-exe`, `--gc-size`, `--strict-types`, `--fp-contract=fast|off`, `--caps all` (default), `--opt-notes` (`--out-obj` only, reporting `route=acr-x64`), and `-O1`/`-O2`. Unsupported combinations (`--lib`, `--link-shared`, `--link-staticlib`, `--bin`, `--out-elf`, `--hidden`, `--freestanding`, `--otel`, `--lib-prefix`, `--emit-header`, `--emit-modulemap`, `--strict-c-abi`, `--lib-shared-rt`, `--function-sections`, `--no-shake`, `--verify-ir`, `--verify-ir-tv-dir`, `--gc-stats`, `--caps` other than `all`, `--check-contracts`, `--no-typecheck`, `--acr-coop`, `--acr-rt-qos`, `--acr-workers`, `--no-actor-fastpath`, `-g`, `-O0`, `-Os`, `--run`) fail closed at argument validation, and so does every option that would have no effect on the build, such as `--args`, `--file-arg`, `--bench`, `--workers` or `--timeout-ms`. `--link-lib` and `--link-dir` need `--link-exe`.
 
 ### Standard Input and Hash Builtins

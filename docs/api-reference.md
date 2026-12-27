@@ -2331,6 +2331,8 @@ arguments raise `Expected integer`; `u64-div` and `u64-rem` trap `Division by ze
 
 See [Language Guide: Pure Concurrency & Actors](language-guide.md#pure-concurrency--actors) for task barriers, `pfold` chunk determinism, and future serialization rules, and [Verification & Security](verification-and-security.md#7-authenticated-loopback-tcp-actor-transport-node-listen--node-connect) for `ALIEN_NODE_COOKIE` TCP authentication.
 
+On Windows x64, actors and sockets need `--acr`, because stock actor threads don't run there and `spawn` raises `Thread spawn/pool error`. The parallel forms still return correct results in stock, on the calling thread alone. Distributed nodes don't work in either runtime. The [Windows guide](windows.md) has the tested list.
+
 ### Zero-Capability Pure Concurrency
 
 Under `--acr`, the parallel forms use the [green-actor scheduler](acr.md#structured-parallelism-on-green-actors). Purity and the order of results do not change.
@@ -2497,6 +2499,8 @@ Tier 2 `seccomp-bpf` guarantees, see
 
 ## 10. Zero-Libc Linux Syscalls, File Descriptors, `io_uring`, `mmap-file` & IPC
 
+The descriptions below describe Linux unless they name another platform. Windows x64 implements only part of this section, and the two runtimes fail differently: `--acr` rejects an unwired call while compiling, while stock usually returns `-38` or `nil` or raises `File I/O error` at run time. Subprocesses, symlink inspection, some descriptor calls, Unix sockets, shared-memory rings and raw `io_uring` aren't available there. See the [Windows guide](windows.md#what-doesnt-work-and-what-you-see).
+
 ### OS, Filesystem & Process Syscalls
 
 - **[`sys-argv`](../src/air/rt/xa_air_rt_w1_sys_gc_b.aln#L2263):**
@@ -2534,7 +2538,7 @@ Tier 2 `seccomp-bpf` guarantees, see
 - **[`sys-readlink`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L563):**
   - **Signature:** `(sys-readlink path)`
   - **Cap:** `!fs-ro`
-  - **Description:** `readlink(2)` target string for symlink `path`, or `nil` if not a symlink or absent.
+  - **Description:** `readlink(2)` target string for symlink `path`, or `nil` if not a symlink or absent. Windows x64 can't inspect symlinks: `--acr` rejects the call while compiling, and stock returns `nil`.
 - **[`sys-getcwd`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L569):**
   - **Signature:** `(sys-getcwd)`
   - **Cap:** `!fs-ro`
@@ -2542,7 +2546,7 @@ Tier 2 `seccomp-bpf` guarantees, see
 - **[`sys-readdir`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L675):**
   - **Signature:** `(sys-readdir dir)`
   - **Cap:** `!fs-ro`
-  - **Description:** List of entry names in directory `dir`.
+  - **Description:** List of entry names in directory `dir`. On Windows x64 it lists the directory through `FindFirstFileW` in both runtimes.
 - **[`sys-readdir-result`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L766):**
   - **Signature:** `(sys-readdir-result path)`
   - **Cap:** `!fs-ro`
@@ -2570,7 +2574,7 @@ Tier 2 `seccomp-bpf` guarantees, see
 - **[`sys-exec`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L121):**
   - **Signature:** `(sys-exec argv-list stdin-str)`
   - **Cap:** `!exec`
-  - **Description:** Deadlock-free concurrent subprocess execution (`pipe2(O_CLOEXEC)`) feeding `stdin-str` to `argv-list` (non-empty string list; `argv[0]` with `/` runs verbatim, bare names resolve only in `/usr/bin`, `/bin`, `/usr/local/bin`; failed `execve` exits `127`).
+  - **Description:** Deadlock-free concurrent subprocess execution, on Linux and Apple only. Windows x64 has no subprocesses, so `--acr` rejects the call while compiling and stock raises `File I/O error`. The mechanism is `pipe2(O_CLOEXEC)` feeding `stdin-str` to `argv-list` (non-empty string list; `argv[0]` with `/` runs verbatim, bare names resolve only in `/usr/bin`, `/bin`, `/usr/local/bin`; failed `execve` exits `127`).
   - **Limits:** `> 1,048,576` argv entries or `> 16 MiB` total strings (incl. NULs) raise before spawning; smaller calls hit kernel `E2BIG` (exit `127`).
 - **[`proc-spawn`](../src/xa_air_rt_w1_sys.aln#L276):**
   - **Signature:** `(proc-spawn argv-list)`
