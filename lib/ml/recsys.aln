@@ -819,17 +819,25 @@
         (optimizer-grad who p g lr wd eps))
       params grads))
 
+  ;; Computes the checked accumulator tree after gradients are aligned.
+  (def- ada-tree-sums ((sums any) (grads any)) -> any
+    (ag/tree-map2 ada-checked-sum sums grads))
+
   ;; Computes the delta tree after all accumulators have been checked.
   (def- ada-tree-deltas ((grads any) (sums any) (clr f64) (eps f64)) -> any
     (ag/tree-map2 (lambda ((g ten/Tensor) (s ten/Tensor)) -> ten/Tensor (ada-delta g s clr eps)) grads sums))
+
+  ;; Applies the update tree after all deltas have been computed.
+  (def- ada-tree-updates ((params any) (deltas any)) -> any
+    (ag/tree-map2 ada-update params deltas))
 
   ;; Stages gradient, accumulator, and parameter checks in the original PyTree traversal order.
   (def- ada-tree-step ((params any) (grads any) (sums any) (step i64)
                        (lr f64) (clr f64) (wd f64) (eps f64)) -> (pair any AdagradState)
     (let* ((eff-grads (optimizer-tree-grads "adagrad-step" params grads lr wd eps))
-           (new-sums (ag/tree-map2 ada-checked-sum sums eff-grads))
+           (new-sums (ada-tree-sums sums eff-grads))
            (step-delta (ada-tree-deltas eff-grads new-sums clr eps))
-           (new-params (ag/tree-map2 ada-update params step-delta)))
+           (new-params (ada-tree-updates params step-delta)))
       (cons new-params (make-adagradstate (fx+ step 1) new-sums))))
 
   ;; Single-pass affine !map fast path for flat string-keyed Adagrad tensor maps in canonical (map-keys p) order.
