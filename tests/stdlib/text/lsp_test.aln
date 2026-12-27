@@ -1268,6 +1268,22 @@
          (check-has "repeated same-alias completion includes first sym" c-g "\"label\":\"g/bar\"")
          (check-has "repeated same-alias completion includes second sym" c-g "\"label\":\"g/baz\""))))
 
+;; Builds the import list in reverse export order to exercise every position in the export list.
+(def- completion-names ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) acc (completion-names (fx+ i 1) n (cons (cat "f" (str i)) acc))))
+
+;; Count comparisons with --caps io --trace devtools.lsp_util/str-member
+;; --run completion-many-exports --args '(64)'. Expect t and no TRACE lines on stderr.
+(def completion-many-exports ((n i64)) -> bool
+  (let* ((names (completion-names 0 n nil))
+         (m-src (cat "(module foo (export " (string-join (reverse names) " ") ")\n"
+                     (build-flat-defs 0 n (strbuf-new 131072)) ")"))
+         (u "file:///w/many-exports.aln")
+         (s (cat "(import foo :as f :only (" (string-join names " ") "))\nf/f0\n"))
+         (srv (lsp/server-add-module (lsp/out-srv (start-doc u s)) "foo" "/lib/foo.aln" m-src))
+         (comp (ask srv (req 2 "textDocument/completion" (tdp u 1 4)))))
+    (check-has "large :only import offers its listed export" comp "\"label\":\"f/f0\"")))
+
 ;; The compiler rejects unexported names (and every name of a module that exports nothing), so hover, definition
 ;; and completion must not offer them to an importer, while the defining document still resolves its own names.
 (def- test-export-visibility () -> bool
@@ -1321,7 +1337,8 @@
            (test-audit-rev4-r39) (test-audit-sol2-r65) (test-audit-opus-r169) (test-audit-opus-r169-syms) (test-audit-opus-r169b-qual)
            (test-audit-framing-edge) (test-audit-r357-hardening) (test-wasm-stack-and-utf8-overflow)
            (test-o1-stack-and-wrap-guards) (test-linear-struct-and-ws-syms) (test-linear-rope-and-framer)
-           (test-hostile-pos-framer-and-doccap) (test-shared-module-uri-rebind) (test-unaliased-qualified-and-only) (test-export-visibility) (test-data-derived)
+           (test-hostile-pos-framer-and-doccap) (test-shared-module-uri-rebind) (test-unaliased-qualified-and-only)
+           (completion-many-exports 4000) (test-export-visibility) (test-data-derived)
            (check-eq "check argv"
                      "alien --json --lib-dir /l --strict-types --caps none --file /f.aln --emit-air --out /dev/null"
                      (string-join (lsp/check-argv "alien" "/l" "/f.aln" t "none") " ")))
