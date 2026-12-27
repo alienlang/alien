@@ -228,6 +228,7 @@
       (ext-c "lt-dgeom" "lt_as_desc_geom" (list "ptr" "i64" "ptr" "i64"))
       (ext-c "lt-cgs" "lt_as_cgraph_scratch_layout" (list "ptr" "i64" "i64" "ptr" "i64"))
       (ext-c "lt-silu" "lt_as_silu_plan" (list "ptr" "i64" "i64" "ptr" "i64"))
+      (ext-c "lt-f16acc" "lt_as_f16_acc_plan" (list "ptr" "i64" "ptr" "i64" "i64" "ptr" "i64"))
       (ext-c "lt-sel" "lt_as_select_plan" (list "ptr" "i64" "i64" "ptr" "i64"))
       (ext-c "lt-ptcfg" "lt_as_plain_tune_cfg" (list "i64" "i64" "i64" "i64" "ptr" "i64"))
       (ext-c "lt-pbn" "lt_as_plain_budget_ns" (list "i64"))
@@ -420,8 +421,28 @@
       "    (chk! \"lt tbkt\" (and (fx= (lt-tbof 4096) 12) (fx= (lt-tbpu tb 4272 5 4096 1) 1) (fx= (lt-tbpk tb 4272 cgm 1032 4096 4) 5) (fx= (lt-tbrm tb 4272 5) 0)))"
       "    (ffi-write-i64 sz 0 8192) (ffi-write-i64 sz 8 4096)"
       "    (chk! \"lt sgrow/stgt + huge-n guard\" (and (fx= (lt-sgrow 1024 3000) 4096) (fx= (lt-stgt sz 32 2 16384) 1) (fx= (lt-stgt sz 32 1152921504606846975 16384) -1)))"
+      "    (let ((ap (ffi-alloc 32)) (ao (ffi-alloc 128)))"
+      "      (zero-buf! ap 0 32) (zero-buf! ao 0 128)"
+      "      (ffi-write-i64 ap 0 4096) (ffi-write-i64 ap 8 8192) (ffi-write-i64 ap 16 12288) (ffi-write-i64 ap 24 16384)"
+      "      (ffi-write-u32 ky 0 128) (ffi-write-u32 ky 4 4096) (ffi-write-u32 ky 8 4096) (ffi-write-u32 ky 12 0) (ffi-write-u32 ky 16 1) (ffi-write-u32 ky 20 4096) (ffi-write-u32 ky 24 4096) (ffi-write-u32 ky 28 4096) (ffi-write-u32 ky 32 8) (ffi-write-u32 ky 36 1) (ffi-write-u32 ky 40 0) (ffi-write-u32 ky 44 1)"
+      "      (chk! \"lt f16acc s128 low-cta skip\" (fx= (lt-f16acc ky 48 ap 32 132 ao 128) 0))"
+      "      (ffi-write-u32 ky 0 512)"
+      "      (chk! \"lt f16acc s512 low-cta skip\" (fx= (lt-f16acc ky 48 ap 32 132 ao 128) 0))"
+      "      (chk! \"lt f16acc 114-sm low-cta skip\" (fx= (lt-f16acc ky 48 ap 32 114 ao 128) 0))"
+      "      (ffi-write-u32 ky 0 1024)"
+      "      (chk! \"lt f16acc 1024 skip on 132-sm\" (fx= (lt-f16acc ky 48 ap 32 132 ao 128) 0))"
+      "      (chk! \"lt f16acc 1024 dispatch on 114-sm\" (fx= (lt-f16acc ky 48 ap 32 114 ao 128) 4294967410))"
+      "      (ffi-write-u32 ky 0 16768) (ffi-write-u32 ky 4 256) (ffi-write-u32 ky 8 512) (ffi-write-u32 ky 20 512) (ffi-write-u32 ky 24 512) (ffi-write-u32 ky 28 256)"
+      "      (chk! \"lt f16acc exact-boundary 131 skip\" (fx= (lt-f16acc ky 48 ap 32 132 ao 128) 0))"
+      "      (ffi-write-u32 ky 0 16896)"
+      "      (chk! \"lt f16acc exact-boundary 132 dispatch\" (and (fx= (lt-f16acc ky 48 ap 32 132 ao 128) 4294967428) (fx= (lt-f16acc ky 48 ap 32 0 ao 128) 4294967428)))"
+      "      (ffi-write-u32 ky 0 4096) (ffi-write-u32 ky 4 4096) (ffi-write-u32 ky 8 1024) (ffi-write-u32 ky 20 1024) (ffi-write-u32 ky 24 1024) (ffi-write-u32 ky 28 4096) (ffi-write-u32 ky 32 8)"
+      "      (chk! \"lt f16acc pr1 bf16 dispatch\" (and (fx= (lt-f16acc ky 48 ap 32 132 ao 128) 4294967428) (fx= (ffi-read-i64-fx ao 0) 1024) (fx= (ffi-read-i64-fx ao 8) 4096)))"
+      "      (ffi-write-u32 ky 0 2048) (ffi-write-u32 ky 4 8192) (ffi-write-u32 ky 8 2048) (ffi-write-u32 ky 20 2048) (ffi-write-u32 ky 24 2048) (ffi-write-u32 ky 28 8192) (ffi-write-u32 ky 32 7)"
+      "      (chk! \"lt f16acc pr1 f16 dispatch\" (and (fx= (lt-f16acc ky 48 ap 32 132 ao 128) 132) (fx= (ffi-read-i64-fx ao 0) 2048) (fx= (ffi-read-i64-fx ao 40) 8192)))"
+      "      (ffi-free ap) (ffi-free ao))"
       "    (ffi-free sb) (ffi-free ho) (ffi-free sl) (ffi-free vo) (ffi-free er) (ffi-free eo) (ffi-free ky) (ffi-free dg) (ffi-free cg) (ffi-free sp) (ffi-free sr) (ffi-free so) (ffi-free pc) (ffi-free md) (ffi-free ca) (ffi-free ht) (ffi-free cm) (ffi-free wk) (ffi-free oa) (ffi-free ea) (ffi-free sm) (ffi-free tb) (ffi-free cgm) (ffi-free sz)"
-      "    (print \"[OK] Direct C-ABI cuBLASLt leaves (33 lt_as_* functions)\") t))"
+      "    (print \"[OK] Direct C-ABI cuBLASLt leaves (34 lt_as_* functions)\") t))"
       "(def main () -> i64 (!io !ffi) (test-cb!) (test-fp4!) (test-fp8!) (test-lt!) (print \"W3B_DIRECT_CABI_OK\") 0)")
     "\n"))
 
@@ -468,7 +489,10 @@
       "  return clock_gettime(id, ts);"
       "}"
       "#define clock_gettime at_clock_gettime"
+      "#include \"rt_cuda_gemm_sym.h\""
+      "#define ALIEN_ML_HAVE_GENERATED_PTX"
       "#include \"rt_cublaslt.h\""
+      "#undef ALIEN_ML_HAVE_GENERATED_PTX"
       "#include \"rt_cublaslt_fp8.h\""
       "#include \"rt_cublaslt_fp4.h\""
       "#undef clock_gettime"
@@ -1096,6 +1120,29 @@
       "    assert(lt_as_transpose_bytes((const uint8_t *)&kt, sizeof(kt)) == -1);"
       "    assert(lt_as_tmp_bytes_checked(DT_F32, 64) == 256 && lt_as_tmp_bytes_checked(DT_F32, -1) == -1);"
       "    assert(lt_as_tmp_bytes_checked(DT_F32, (1LL << 35)) == -1); }"
+      "  /* 7. Hopper f16_acc_plan CTA occupancy guard: skip tot < nsms (s128/s512 prefill), dispatch tot >= nsms (PR1). */"
+      "  { const uint64_t pt[4] = {4096u, 8192u, 12288u, 16384u}; uint64_t cfg[16];"
+      "    static const int low[7][3] = {{128,2048,2048},{128,3072,3072},{128,4096,4096},{512,2048,2048},{512,3072,3072},{512,4096,4096},{16768,256,512}};"
+      "    for (int i = 0; i < 7; ++i) {"
+      "      RtLtKey lk = {.m=low[i][0],.n=low[i][1],.k=low[i][2],.tb=1,.lda=low[i][2],.ldb=low[i][2],.ldc=low[i][1],.dtype=DT_BF16,.ep=RT_LT_NONE,.acc=1};"
+      "      memset(cfg, 0xA5, sizeof(cfg));"
+      "      assert(lt_as_f16_acc_plan(SRC(lk), SRC(pt), 132, MUT(cfg)) == 0);"
+      "      for (int j = 0; j < 16; ++j) assert(cfg[j] == UINT64_C(0xA5A5A5A5A5A5A5A5));"
+      "    }"
+      "    RtLtKey kb = {.m=16896,.n=256,.k=512,.tb=1,.lda=512,.ldb=512,.ldc=256,.dtype=DT_BF16,.ep=RT_LT_NONE,.acc=1};"
+      "    assert(lt_as_f16_acc_plan(SRC(kb), SRC(pt), 132, MUT(cfg)) == (INT64_C(132) | (INT64_C(1) << 32)));"
+      "    assert(lt_as_f16_acc_plan(SRC(kb), SRC(pt), 0, MUT(cfg)) == (INT64_C(132) | (INT64_C(1) << 32)));"
+      "    RtLtKey p_bf = {.m=4096,.n=4096,.k=1024,.tb=1,.lda=1024,.ldb=1024,.ldc=4096,.dtype=DT_BF16,.ep=RT_LT_NONE,.acc=1};"
+      "    assert(lt_as_f16_acc_plan(SRC(p_bf), SRC(pt), 132, MUT(cfg)) == (INT64_C(132) | (INT64_C(1) << 32)));"
+      "    assert(cfg[0] == 1024u && cfg[1] == 4096u && cfg[5] == 4096u && cfg[8] == 4096u && cfg[9] == 4096u);"
+      "    RtLtKey p_f16 = {.m=2048,.n=8192,.k=2048,.tb=1,.lda=2048,.ldb=2048,.ldc=8192,.dtype=DT_F16,.ep=RT_LT_NONE,.acc=1};"
+      "    assert(lt_as_f16_acc_plan(SRC(p_f16), SRC(pt), 132, MUT(cfg)) == INT64_C(132));"
+      "    assert(cfg[0] == 2048u && cfg[1] == 2048u && cfg[5] == 8192u && cfg[8] == 8192u && cfg[9] == 2048u);"
+      "    RtLtKey p_114_lo = {.m=512,.n=4096,.k=4096,.tb=1,.lda=4096,.ldb=4096,.ldc=4096,.dtype=DT_BF16,.ep=RT_LT_NONE,.acc=1};"
+      "    assert(lt_as_f16_acc_plan(SRC(p_114_lo), SRC(pt), 114, MUT(cfg)) == 0);"
+      "    RtLtKey p_114_hi = {.m=1024,.n=4096,.k=4096,.tb=1,.lda=4096,.ldb=4096,.ldc=4096,.dtype=DT_BF16,.ep=RT_LT_NONE,.acc=1};"
+      "    assert(lt_as_f16_acc_plan(SRC(p_114_hi), SRC(pt), 114, MUT(cfg)) == (INT64_C(114) | (INT64_C(1) << 32))); }"
+      "  f16_acc_call_order_test();"
       "  w3b_seeded_fuzz();"
       "  free(lt); free(st);"
       "  puts(\"W3B_CLANG_UBSAN_OK\"); return 0; }" )
@@ -1150,6 +1197,7 @@
       "    (void)lt_as_exec_validate(b, l1, o, l2, w, l3); (void)lt_as_desc_geom(b, l1, o, l2);"
       "    (void)lt_as_transpose_bytes(b, l1); (void)lt_as_tmp_bytes_checked(a, c);"
       "    (void)lt_as_cgraph_scratch_layout(b, l1, a, o, l2); (void)lt_as_silu_plan(b, l1, a, o, l2);"
+      "    (void)lt_as_f16_acc_plan(b, l1, o, l2, a, w, l3);"
       "    (void)lt_as_select_plan(b, l1, a, o, l2); (void)lt_as_plain_tune_cfg(a, c, d, w3b_pick(&seed), o, l2);"
       "    (void)lt_as_plain_budget_ns(a); (void)lt_as_fp32_reduce_splits(a, c, d); (void)lt_as_median_u32(b, l1, a);"
       "    (void)lt_as_m_bucket(a); (void)lt_as_key_eq(b, l1, o, l2); (void)lt_as_cache_lookup(b, l1, o, l2, w, l3);"
@@ -1175,6 +1223,56 @@
       "    (void)fp4_as_plan_op(b, l1, o, l2, w, l3);"
       "  }"
       "  alarm(0);"
+      "}"
+      "static int g_fa_sms = 114, g_fa_attr = 0, g_fa_loads = 0, g_fa_launches = 0;"
+      "static unsigned g_fa_last_gx = 0;"
+      "CUresult cuTensorMapEncodeTiled(void *tm, int dt, uint32_t r, void *p, const uint64_t *gd, const uint64_t *gs, const uint32_t *bd, const uint32_t *es, int i, int sw, int l2, int oob) {"
+      "  (void)dt;(void)r;(void)p;(void)gd;(void)gs;(void)bd;(void)es;(void)i;(void)sw;(void)l2;(void)oob;"
+      "  memset(tm, 0, 128); return CUDA_SUCCESS;"
+      "}"
+      "static CUresult fa_dev_attr(int *v, int a, CUdevice d) { (void)d; g_fa_attr++; *v = (a == 75) ? 9 : (a == 76 ? 0 : (a == 16 ? g_fa_sms : 0)); return CUDA_SUCCESS; }"
+      "static CUresult fa_mod_load(CUmodule *m, const void *img, unsigned n, CUjit_option *o, void **ov) { (void)img;(void)n;(void)o;(void)ov; g_fa_loads++; *m = (CUmodule)(uintptr_t)0x10; return CUDA_SUCCESS; }"
+      "static CUresult fa_mod_fn(CUfunction *f, CUmodule m, const char *nm) { (void)m; *f = (CUfunction)(uintptr_t)(strstr(nm, \"bf16\") ? 0x22 : 0x21); return CUDA_SUCCESS; }"
+      "static CUresult fa_fn_attr(CUfunction f, int a, int v) { (void)f;(void)a;(void)v; return CUDA_SUCCESS; }"
+      "static CUresult fa_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned sm, CUstream s, void **p, void **e) {"
+      "  (void)f;(void)gy;(void)gz;(void)bx;(void)by;(void)bz;(void)sm;(void)s;(void)p;(void)e;"
+      "  g_fa_launches++; g_fa_last_gx = gx; return CUDA_SUCCESS;"
+      "}"
+      "static void f16_acc_call_order_test(void) {"
+      "  RtSlot sa = {.dev_ptr=4096u}, sb = {.dev_ptr=8192u}, sc = {.dev_ptr=12288u}, sd = {.dev_ptr=16384u};"
+      "  RtLtKey k512 = {.m=512,.n=4096,.k=4096,.tb=1,.lda=4096,.ldb=4096,.ldc=4096,.dtype=DT_BF16,.ep=RT_LT_NONE,.acc=1};"
+      "  RtLtKey k1024 = {.m=1024,.n=4096,.k=4096,.tb=1,.lda=4096,.ldb=4096,.ldc=4096,.dtype=DT_BF16,.ep=RT_LT_NONE,.acc=1};"
+      "  RtLtKey k4096 = {.m=4096,.n=4096,.k=1024,.tb=1,.lda=1024,.ldb=1024,.ldc=4096,.dtype=DT_BF16,.ep=RT_LT_NONE,.acc=1};"
+      "  char ec[32], eb[64]; bool ln = false;"
+      "  for (int ord = 0; ord < 6; ++ord) {"
+      "    RtState *st = (RtState *)calloc(1, sizeof(*st));"
+      "    struct RtCublasLt *lt = (struct RtCublasLt *)calloc(1, sizeof(*lt));"
+      "    assert(st && lt); st->cublaslt = lt;"
+      "    st->cu.cuDeviceGetAttribute = fa_dev_attr; st->cu.cuModuleLoadDataEx = fa_mod_load;"
+      "    st->cu.cuModuleGetFunction = fa_mod_fn; st->cu.cuFuncSetAttribute = fa_fn_attr; st->cu.cuLaunchKernel = fa_launch;"
+      "    g_fa_sms = (ord == 5) ? 132 : 114; g_fa_attr = 0; g_fa_loads = 0; g_fa_launches = 0; g_fa_last_gx = 0;"
+      "    if (ord == 0) {"
+      "      assert(rt_lt_f16_acc_try(st, k512, false, &sa, &sb, &sc, &sd, &ln, ec, eb, sizeof(eb)) == 0 && g_fa_loads == 0 && lt->f16_acc_sms == 114);"
+      "      assert(rt_lt_f16_acc_try(st, k1024, false, &sa, &sb, &sc, &sd, &ln, ec, eb, sizeof(eb)) == 1 && g_fa_loads == 1 && g_fa_launches == 1 && g_fa_last_gx == 114);"
+      "    } else if (ord == 1) {"
+      "      assert(rt_lt_f16_acc_try(st, k1024, false, &sa, &sb, &sc, &sd, &ln, ec, eb, sizeof(eb)) == 1 && g_fa_loads == 1 && g_fa_launches == 1 && g_fa_last_gx == 114);"
+      "    } else if (ord == 2) {"
+      "      assert(rt_lt_f16_acc_try(st, k4096, false, &sa, &sb, &sc, &sd, &ln, ec, eb, sizeof(eb)) == 1 && g_fa_loads == 1 && g_fa_launches == 1);"
+      "      assert(rt_lt_f16_acc_try(st, k1024, false, &sa, &sb, &sc, &sd, &ln, ec, eb, sizeof(eb)) == 1 && g_fa_loads == 1 && g_fa_launches == 2 && g_fa_last_gx == 114);"
+      "    } else if (ord == 3) {"
+      "      assert(rt_lt_f16_acc_try(st, k1024, true, &sa, &sb, &sc, &sd, &ln, ec, eb, sizeof(eb)) == 1 && g_fa_loads == 1 && g_fa_launches == 0);"
+      "      int attr_pre = g_fa_attr; st->cu.is_capturing = true;"
+      "      assert(rt_lt_f16_acc_try(st, k1024, false, &sa, &sb, &sc, &sd, &ln, ec, eb, sizeof(eb)) == 1 && g_fa_launches == 1 && g_fa_last_gx == 114 && g_fa_attr == attr_pre);"
+      "    } else if (ord == 4) {"
+      "      st->cu.is_capturing = true;"
+      "      assert(rt_lt_f16_acc_try(st, k1024, false, &sa, &sb, &sc, &sd, &ln, ec, eb, sizeof(eb)) == 0 && g_fa_attr == 0 && g_fa_loads == 0 && g_fa_launches == 0);"
+      "    } else {"
+      "      assert(rt_lt_f16_acc_try(st, k1024, false, &sa, &sb, &sc, &sd, &ln, ec, eb, sizeof(eb)) == 0 && g_fa_loads == 0 && lt->f16_acc_sms == 132);"
+      "      assert(rt_lt_f16_acc_try(st, k4096, false, &sa, &sb, &sc, &sd, &ln, ec, eb, sizeof(eb)) == 1 && g_fa_loads == 1 && g_fa_last_gx == 132);"
+      "      assert(rt_lt_f16_acc_try(st, k1024, false, &sa, &sb, &sc, &sd, &ln, ec, eb, sizeof(eb)) == 0 && g_fa_launches == 1);"
+      "    }"
+      "    free(lt); free(st);"
+      "  }"
       "}")
     "\n"))
 
@@ -1192,6 +1290,8 @@
     (check! (eq (car w8a) 'ok) (cat "build w8a leaves for W3B UBSan harness: " (str (cdr w8a))))
     (check! (eq (car w11) 'ok) (cat "build w11 leaves for W3B UBSan harness: " (str (cdr w11))))
     (check! (eq (car c9e) 'ok) (cat "build C9E leaves for W3B UBSan harness: " (str (cdr c9e))))
+    (write-file (sh/path-join tmp "rt_cublaslt_silu_ptx.h")
+      "#define RT_CR9_SILU_GEMM_PTX \"\"\n#define RT_SM90A_F16_GEMM_ACC_PTX \"\"\n")
     (write-file cpath (cat (ubsan-harness-p1) "\n" (ubsan-fuzz-src) "\n" (trial-parity-src) "\n"
                            (table-parity-src) "\n" (autotune-mock-src) "\n"
                            (fp8-autotune-parity-src) "\n" (lt-plain-autotune-parity-src) "\n"
@@ -1199,9 +1299,10 @@
                            (ubsan-harness-p2) "\n"))
     (let* ((link-objs (append (cdr cmn) (append (cdr c9e) (append (cdr w8a) (append (cdr w11) objs)))))
            (cmd (append (list (str clang) "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                              "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
+                              "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-rdynamic"
                               "-fsanitize=undefined" "-fsanitize-trap=undefined"
-                              "-DALIEN_ML_HAVE_W3B_LEAVES" "-Iext/ml" cpath)
+                              "-DALIEN_ML_HAVE_W3B_LEAVES"
+                              (cat "-I" tmp) "-Iext/ml" cpath)
                         (append link-objs (list "-o" bin "-pthread" "-ldl" "-lm"))))
            (b (sh/exec-cmd cmd "")))
       (check! (fx= (at b 0) 0) (cat "clang UBSan compile failed: " (at b 2)))
@@ -1214,9 +1315,10 @@
           (if (not (null gcc))
             (let* ((gbin (sh/path-join tmp "w3b_gcc_ssp"))
                    (gcmd (append (list (str gcc) "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                                       "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
+                                       "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-rdynamic"
                                        "-fstack-protector-strong" "-D_FORTIFY_SOURCE=2"
-                                       "-DALIEN_ML_HAVE_W3B_LEAVES" "-Iext/ml" cpath)
+                                       "-DALIEN_ML_HAVE_W3B_LEAVES"
+                                       (cat "-I" tmp) "-Iext/ml" cpath)
                                  (append link-objs (list "-o" gbin "-pthread" "-ldl" "-lm"))))
                    (gb (sh/exec-cmd gcmd "")))
               (check! (fx= (at gb 0) 0) (cat "gcc SSP compile failed: " (at gb 2)))

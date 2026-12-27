@@ -1831,10 +1831,9 @@ static bool rt_lt_f16_acc_ensure(RtState *st) {
     const char *dis = getenv("ALIEN_ML_DISABLE_SM90A_F16_ACC");
     if (dis && dis[0] == '1' && !dis[1]) goto dis_f16;
     if (st->cu.is_capturing || !st->cu.cuModuleLoadDataEx || !st->cu.cuModuleGetFunction || !st->cu.cuDeviceGetAttribute) return false;
-    int maj = 0, mc = 0, sms = 132;
+    int maj = 0, mc = 0;
     if (st->cu.cuDeviceGetAttribute(&maj, 75, st->cu.dev) != CUDA_SUCCESS ||
         st->cu.cuDeviceGetAttribute(&mc, 76, st->cu.dev) != CUDA_SUCCESS || maj != 9 || mc != 0) goto dis_f16;
-    (void)st->cu.cuDeviceGetAttribute(&sms, 16, st->cu.dev);
     void *h = st->cu.dl_handle ? st->cu.dl_handle : RTLD_DEFAULT, *s = dlsym(h, "cuTensorMapEncodeTiled");
     CUresult (*sa)(CUfunction, int, int) = st->cu.cuFuncSetAttribute;
     if (!sa) { void *p = dlsym(h, "cuFuncSetAttribute"); if (p) memcpy(&sa, &p, sizeof(sa)); }
@@ -1849,7 +1848,7 @@ static bool rt_lt_f16_acc_ensure(RtState *st) {
         if (st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(mod);
         goto dis_f16;
     }
-    lt->f16_acc_mod = mod; lt->fn_f16_acc[0] = fn[0]; lt->fn_f16_acc[1] = fn[1]; lt->f16_acc_sms = sms > 0 ? sms : 132; lt->f16_acc_state = 1;
+    lt->f16_acc_mod = mod; lt->fn_f16_acc[0] = fn[0]; lt->fn_f16_acc[1] = fn[1]; lt->f16_acc_state = 1;
     return true;
 #endif
 dis_f16:
@@ -1860,13 +1859,13 @@ dis_f16:
 static int rt_lt_f16_acc_try(RtState *st, RtLtKey key, bool prepare, const RtSlot *a, const RtSlot *b,
                              const RtSlot *c, RtSlot *d, bool *launched, char *ec, char *eb, size_t ez) {
     struct RtCublasLt *lt = st->cublaslt;
-    if (!lt || !c || (key.dtype != DT_F16 && key.dtype != DT_BF16) || key.ep != RT_LT_NONE || key.ta || !key.tb) return 0;
+    if (!lt || !c || lt->f16_acc_state < 0 || (st->cu.is_capturing && lt->f16_acc_state != 1) ||
+        (key.dtype != DT_F16 && key.dtype != DT_BF16) || key.ep != RT_LT_NONE || key.ta || !key.tb) return 0;
     const uint64_t ptrs[4] = {(uint64_t)a->dev_ptr, (uint64_t)b->dev_ptr, (uint64_t)c->dev_ptr, (uint64_t)d->dev_ptr};
     uint64_t cfg[4][4];
-    int sms = lt->f16_acc_sms > 0 ? lt->f16_acc_sms : 132;
-    int64_t gx = lt_as_f16_acc_plan(LT_IN(key), LT_IN(ptrs), sms, LT_IO(cfg));
+    if (lt->f16_acc_sms <= 0) { int q = 0; lt->f16_acc_sms = (st->cu.cuDeviceGetAttribute && st->cu.cuDeviceGetAttribute(&q, 16, st->cu.dev) == CUDA_SUCCESS && q > 0) ? q : 132; }
+    int64_t gx = lt_as_f16_acc_plan(LT_IN(key), LT_IN(ptrs), lt->f16_acc_sms, LT_IO(cfg));
     if (gx <= 0 || !rt_lt_f16_acc_ensure(st)) return 0;
-    if (lt->f16_acc_sms != sms && (gx = lt_as_f16_acc_plan(LT_IN(key), LT_IN(ptrs), lt->f16_acc_sms, LT_IO(cfg))) <= 0) return 0;
     int is_bf = (int)((gx >> 32) & 1), tdt = is_bf ? 9 : 6;
     _Alignas(64) uint64_t tm[4][16];
     static const uint32_t e1[2] = {1u, 1u};
