@@ -20,7 +20,6 @@
 (module ml.lora
   (import str :as s)
   (import ml.num :as num)
-  (import ml.bin_codec :as bc)
   (import ml.philox :as ph)
   (import ml.tensor :as ten)
   (import ml.ops :as ops)
@@ -106,9 +105,6 @@
          (error (cat "lora: adapter shape does not match target and configured rank for " key)))
         (t t))))
 
-  ;; Rounds f64 to IEEE f32 via zero-alloc bin_codec (bit-identical to num/f32-round).
-  (defmacro f32-round-fast (x) `(bc/bits-to-f32 (bc/f32-to-bits ,x)))
-
   ;; Fills a pre-sized f64-vec from a pure buffer, with no intermediate list.
   (def- pvec-to-f64-vec-loop ((pv any) (i i64) (out !f64-vec)) -> !f64-vec
     (if (fx< i 0) out
@@ -122,27 +118,24 @@
       (lora-dot-loop av bv (fx+ ai 1) (fx+ bi d1) d1 (fx- left 1)
                      (f64+ acc (f64* (f64-vec-ref av ai) (f64-vec-ref bv bi))))))
 
-  ;; Fused flat row-major loop computing f32(w[i, j] + f32(f32(dot) * scale_f32)) using one scratch !f32-vec.
+  ;; Computes the merged rows with f32 rounding at the dot, scale, and addition boundaries.
   (def- lora-merge-loop ((wpv any) (w-is-fill bool) (w-fill f64)
                          (av f64-vec) (bv f64-vec) (i i64) (j i64)
                          (d0 i64) (r i64) (d1 i64) (a-row i64) (w-row i64)
-                         (scale-f32 f64) (rbuf !f32-vec) (dst any)) -> any
+                         (scale-f32 f64) (dst any)) -> any
     (cond
       ((fx>= i d0) dst)
       ((fx>= j d1)
        (lora-merge-loop wpv w-is-fill w-fill av bv (fx+ i 1) 0 d0 r d1
-                        (fx+ a-row r) (fx+ w-row d1) scale-f32 rbuf dst))
+                        (fx+ a-row r) (fx+ w-row d1) scale-f32 dst))
       (t
-       (let* (((rb1 !f32-vec) (put rbuf 0 (lora-dot-loop av bv a-row j d1 r 0.0)))
-              (dot (f32-vec-ref rb1 0))
-              ((rb2 !f32-vec) (put rb1 0 (f64* dot scale-f32)))
-              (delta (f32-vec-ref rb2 0))
+       (let* ((dot (f32-round (lora-dot-loop av bv a-row j d1 r 0.0)))
+              (delta (f32-round (f64* dot scale-f32)))
               (idx (fx+ w-row j))
               (wv (cond (w-is-fill w-fill) ((f32-vecp wpv) (f32-vec-ref wpv idx)) (t (pvec-ref wpv idx))))
-              ((rb3 !f32-vec) (put rb2 0 (f64+ wv delta)))
-              (out (f32-vec-ref rb3 0)))
+              (out (f32-round (f64+ wv delta))))
          (lora-merge-loop wpv w-is-fill w-fill av bv i (fx+ j 1) d0 r d1 a-row w-row
-                          scale-f32 rb3 (pvec-push dst out))))))
+                          scale-f32 (pvec-push dst out))))))
 
   ;; Returns t iff tensor t is a contiguous offset-0 pure-buf f32 tensor.
   (def- pure-contig-f32-p ((t ten/Tensor)) -> bool
@@ -187,8 +180,7 @@
               (w-is-fill (lazy-fill-f32-p w))
               (wpv (if w-is-fill nil (car (cdr (ten/tensor-storage w)))))
               (w-fill (if w-is-fill (car (car (cdr (cdr (cdr (ten/tensor-node w)))))) 0.0))
-              ((rbuf !f32-vec) (f32-vec-make 1 0.0))
-              (out-pv (lora-merge-loop wpv w-is-fill w-fill av bv 0 0 d0 r d1 0 0 scale-f32 rbuf (pvec-empty))))
+              (out-pv (lora-merge-loop wpv w-is-fill w-fill av bv 0 0 d0 r d1 0 0 scale-f32 (pvec-empty))))
          (ten/make-tensor (ten/tensor-id-lo combined) (ten/tensor-id-hi combined)
                           'f32 wsh (ten/tensor-strides combined) 0
                           (list 'pure-buf out-pv) (ten/tensor-node combined))))
@@ -203,7 +195,7 @@
     (if (null ks)
       acc
       (let* ((k (car ks))
-             (w (get base-params k))
+             (w (map-get base-params k))
              (base-rt (ten/tensor-is-rt-p w))
              (out-w
                (if (lora-target-key-p k lora-cfg)
@@ -231,7 +223,7 @@
                               (ten/make-lora-eff-tensor w delta a-opt b-opt scale-t))))))))
                  (maybe-materialize-weight w materialize-p base-rt))))
         (apply-or-merge-loop (cdr ks) base-params adapters lora-cfg scale scale-f32 scale-t-f32 materialize-p
-                             (put acc k out-w)))))
+                             (map-put acc k out-w)))))
 
   ;; Public LoRA API
 
@@ -250,7 +242,7 @@
                           (lora-cfg LoraConfig)) -> (map str ten/Tensor)
     (let* ((_ (validate-lora-cfg lora-cfg))
            (scale (f64/ (loraconfig-alpha lora-cfg) (f64 (loraconfig-rank lora-cfg))))
-           (scale-f32 (f32-round-fast scale))
+           (scale-f32 (f32-round scale))
            (scale-t-f32 (ten/tensor-full '() 'f32 scale))
            ((acc (!map str ten/Tensor)) (make-map)))
       (apply-or-merge-loop (map-keys base-params) base-params adapters lora-cfg scale scale-f32 scale-t-f32 nil acc)))
@@ -261,7 +253,7 @@
                              (lora-cfg LoraConfig)) -> (map str ten/Tensor)
     (let* ((_ (validate-lora-cfg lora-cfg))
            (scale (f64/ (loraconfig-alpha lora-cfg) (f64 (loraconfig-rank lora-cfg))))
-           (scale-f32 (f32-round-fast scale))
+           (scale-f32 (f32-round scale))
            (scale-t-f32 (ten/tensor-full '() 'f32 scale))
            ((acc (!map str ten/Tensor)) (make-map)))
       (apply-or-merge-loop (map-keys base-params) base-params adapters lora-cfg scale scale-f32 scale-t-f32 t acc)))
