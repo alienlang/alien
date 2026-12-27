@@ -225,7 +225,7 @@
                  "adm_s_core_op_plan adm_s_pu16 adm_s_pu32 adm_s_pu64 adm_s_put_le "
                  "adm_s_adrs_verify_step adm_s_admn_seg_meta_and_seal adm_s_admq_policy "
                  "adm_s_vec_meta_encode adm_s_seal_key_cfg_check adm_s_ed_classify_state "
-                 "adm_s_core_op_guard adm_s_verify_sealed_inner_v1 adm_s_fault_check "
+                 "adm_s_core_op_guard adm_s_verify_sealed_inner_v1 "
                  "adm_s_create_check_editions adm_s_vec_heap_upsert adm_s_seal_io_plan "
                  "adm_s_store_log_update adm_s_store_policy adm_s_ckpt_meta_plan "
                  "adm_s_core_lifecycle_plan")
