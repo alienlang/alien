@@ -18,7 +18,7 @@
           jpegencopts-with-quality jpegencopts-with-subsampling
           jpegencopts-with-optimize-huffman jpegencopts-with-restart-interval
           jpegencopts-with-max-output-bytes
-          jpeg-encode jpeg-encode-fast jpeg-encode-opts jpeg-encode-raw jpeg-encode-fast-raw
+          jpeg-encode jpeg-encode-fast jpeg-encode-opts jpeg-encode-portable jpeg-encode-raw jpeg-encode-fast-raw
           jpeg-encode-u8 jpeg-encode-fast-u8 jpeg-encode-u8-opts
           jpeg-encode-opts-par jpeg-encode-par jpeg-encode-fast-par
           jpeg-encode-batch-opts-par jpeg-encode-batch-par jpeg-encode-fast-batch-par
@@ -1621,6 +1621,11 @@
       (make-enccfg im raw w h ch sub (fx* w ch) mcols mrows (fx* mcols mw)
                    dri max-out zz (i32-vec-make 0 0) q0 q1 emp emp)))
 
+  ;; Total 8x8 block count of cfg (6 per 4:2:0 MCU, 3 per 4:4:4 MCU, 1 for gray).
+  (def- cfg-blocks ((cfg EncCfg)) -> i64
+    (let ((sub (enccfg-sub cfg)))
+      (fx* (fx* (enccfg-mcu-cols cfg) (enccfg-mcu-rows cfg)) (cond ((eq sub 'y420) 6) ((eq sub 'y444) 3) (t 1)))))
+
   ;; Builds validated EncCfg from image and options, returning exact spec diagnostics on any rejection.
   (def- validate-cfg ((im img/Image) (opts JpegEncOpts)) -> (res/Result EncCfg str)
     (let ((q (jpegencopts-quality opts))
@@ -1650,37 +1655,42 @@
              (if (or (and (fx= ch 1) (not (eq sub 'gray)))
                      (and (fx= ch 3) (eq sub 'gray)))
                (je-err "jpeg: subsampling incompatible with image channels")
-               (res/Ok (build-enccfg im "" w h ch sub q dri max-out))))))))
+               ;; Every block needs at least 2 Huffman bits (DC + AC/EOB), and SOI/EOI take 4 bytes.
+               (let ((cfg (build-enccfg im "" w h ch sub q dri max-out)))
+                 (if (fx> (fx+ (fxshr (cfg-blocks cfg) 2) 4) max-out)
+                   (je-err "jpeg: encoded output exceeds max-output-bytes") (res/Ok cfg)))))))))
+
+  ;; Encodes an admitted cfg without the R5 direct encoders: tokenized for bounded images, else streaming.
+  (def- encode-cfg-portable ((cfg EncCfg) (opt bool)) -> (res/Result str str)
+    (let* ((cfg1 (ensure-cat-lut cfg)) (tot (fx* (enccfg-mcu-cols cfg) (enccfg-mcu-rows cfg)))
+           (worst-tok-bytes (fx+ (fx* (cfg-blocks cfg) 256) (fx* tot 4))))
+      (if (and (fx<= tot 65536) (fx>= (enccfg-max-out cfg1) 65536) (fx<= worst-tok-bytes 33554432))
+        (encode-parallel-bands cfg1 opt)
+        (let (((strip !u8-vec) (fdct/make-strip-buf (enccfg-sub cfg1) (enccfg-pad-w cfg1))))
+          (if (not opt)
+            (match (resolve-std-huff cfg1)
+              ((res/Err e) (je-err e))
+              ((res/Ok hts)
+               (emit-jpeg cfg1 (huffset-dc0 hts) (huffset-ac0 hts) (huffset-dc1 hts) (huffset-ac1 hts) strip)))
+            (let (((h0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make 1168 0) 132 (enccfg-dri cfg1)) 133 tot)))
+              (pass1-and-emit! cfg1 0 0 strip h0)))))))
 
   ;; Validates config and encodes an 8-bit Gray8 or RGB8 Image into a Baseline DCT JPEG bitstream.
   (def- encode-opts-inner ((im img/Image) (opts JpegEncOpts)) -> (res/Result str str)
     (match (validate-cfg im opts)
       ((res/Err e) (je-err e))
       ((res/Ok cfg)
-       (let* ((opt (jpegencopts-optimize-huffman opts))
-              (sub (enccfg-sub cfg))
-              (tot (fx* (enccfg-mcu-cols cfg) (enccfg-mcu-rows cfg)))
-              (blk-per-mcu (cond ((eq sub 'y420) 6) ((eq sub 'y444) 3) (t 1))))
-         ;; Sound geometric lower bound: every 8x8 block emits >= 2 Huffman bits (DC + AC/EOB) + SOI/EOI (4B).
-         (if (fx> (fx+ (fxshr (fx* tot blk-per-mcu) 2) 4) (enccfg-max-out cfg))
-           (je-err "jpeg: encoded output exceeds max-output-bytes")
-           (match (try-r5-direct cfg opt)
-             ((res/Ok bs) (res/Ok bs))
-             ((res/Err e0)
-              (if (fx> (len e0) 0)
-                (je-err e0)
-                (let* ((cfg1 (ensure-cat-lut cfg))
-                       (worst-tok-bytes (fx* tot (fx+ (fx* blk-per-mcu 256) 4))))
-                  (if (and (fx<= tot 65536) (fx>= (enccfg-max-out cfg1) 65536) (fx<= worst-tok-bytes 33554432))
-                    (encode-parallel-bands cfg1 opt)
-                    (let (((strip !u8-vec) (fdct/make-strip-buf sub (enccfg-pad-w cfg1))))
-                      (if (not opt)
-                        (match (resolve-std-huff cfg1)
-                          ((res/Err e) (je-err e))
-                          ((res/Ok hts)
-                           (emit-jpeg cfg1 (huffset-dc0 hts) (huffset-ac0 hts) (huffset-dc1 hts) (huffset-ac1 hts) strip)))
-                        (let (((h0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make 1168 0) 132 (enccfg-dri cfg1)) 133 tot)))
-                          (pass1-and-emit! cfg1 0 0 strip h0))))))))))))))
+       (match (try-r5-direct cfg (jpegencopts-optimize-huffman opts))
+         ((res/Ok bs) (res/Ok bs))
+         ((res/Err e0)
+          (if (fx> (len e0) 0) (je-err e0) (encode-cfg-portable cfg (jpegencopts-optimize-huffman opts))))))))
+
+  ;; jpeg-encode-opts with 'auto subsampling, optimized Huffman and no restarts, for targets where the R5 direct
+  ;; encoders always bail (Wasm32): same bytes and errors, and tree-shaking drops those encoders.
+  (def jpeg-encode-portable ((im img/Image) (quality i64) (max-out i64)) -> (res/Result str str)
+    (match (validate-cfg im (make-jpegencopts quality 'auto t 0 max-out))
+      ((res/Err e) (je-err e))
+      ((res/Ok cfg) (encode-cfg-portable cfg t))))
 
   ;; Encodes an 8-bit Gray8 or RGB8 Image into a Baseline DCT JPEG bitstream with explicit JpegEncOpts.
   (def jpeg-encode-opts ((im img/Image) (opts JpegEncOpts)) -> (res/Result str str)
@@ -1949,7 +1959,6 @@
                    (nc0 (if (fx> threads 16) 16 threads)) (nc (if (fx< nc0 mrows) nc0 mrows)) (w16 (fxand (enccfg-w cfg) 15))
                    (r5-ok (and (fx= dri 0) (fx>= (enccfg-max-out cfg) 4096) (or (eq sub 'gray) (and (eq sub 'y420) (or (fx= w16 0) (fx> w16 8)))))))
               (cond
-                ((fx> (fx+ (fxshr (fx* tot bpm) 2) 4) (enccfg-max-out cfg)) (fdct/jenc-r5-err 1))
                 ((or (fx< nc 2) (fx< tot 64) (and (not opt) (fx= dri 0) (fx<= threads 3))) (encode-opts-inner im opts))
                 ((and (fx> dri 0) (fx= (fxmod dri mc) 0) (fx<= tot 65536) (fx>= (enccfg-max-out cfg) 65536) (fx<= wtb 33554432))
                  (let* ((unit (fx/ dri mc)) (rgs (fdct/jenc-split-aligned mrows unit nc)))

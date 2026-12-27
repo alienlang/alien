@@ -113,22 +113,33 @@
   (def has-sub? ((hay str) (needle str)) -> bool
     (fx>= (string-find hay needle 0) 0))
 
+  ;; True iff phrase occurs in the diagnostic e at or after byte i. Only for the classifiers below: every phrase there has
+  ;; at most 24 bytes, so a call compares at most 24 * len(e) bytes. string-find would link its long-text search into Wasm.
+  (def- err-has-from? ((e str) (phrase str) (i i64)) -> bool
+    (cond ((fx> (fx+ i (len phrase)) (len e)) nil)
+          ((string-eq-at e i phrase) t)
+          (t (err-has-from? e phrase (fx+ i 1)))))
+
+  ;; True iff the diagnostic e contains phrase (at most 24 bytes, see err-has-from?).
+  (def- err-has? ((e str) (phrase str)) -> bool
+    (err-has-from? e phrase 0))
+
   ;; Maps a decode error string to negative AmmError (-1..-4); full? includes region/dimension rules.
   (def classify-decode-err ((e str) (full? bool)) -> i64
     (cond
-      ((or (has-sub? e "unsupported") (has-sub? e "unknown")) -2)
-      ((or (has-sub? e "invalid orient-mode") (has-sub? e "must be >= 1")
-           (and full? (has-sub? e "ROI out of bounds")))
+      ((or (err-has? e "unsupported") (err-has? e "unknown")) -2)
+      ((or (err-has? e "invalid orient-mode") (err-has? e "must be >= 1")
+           (and full? (err-has? e "ROI out of bounds")))
        -1)
-      ((or (has-sub? e "limit") (has-sub? e "exceed") (has-sub? e "budget")
-           (has-sub? e "too many") (has-sub? e "too large") (has-sub? e "max-frames")
-           (and full? (has-sub? e "dimensions out of bounds")))
+      ((or (err-has? e "limit") (err-has? e "exceed") (err-has? e "budget")
+           (err-has? e "too many") (err-has? e "too large") (err-has? e "max-frames")
+           (and full? (err-has? e "dimensions out of bounds")))
        -3)
       (t -4)))
 
   ;; Maps an encode error string to negative AmmError (-3 limit or -6 encode failed).
   (def classify-encode-err ((e str)) -> i64
-    (if (or (has-sub? e "limit") (has-sub? e "exceed") (has-sub? e "budget") (has-sub? e "too large")) -3 -6))
+    (if (or (err-has? e "limit") (err-has? e "exceed") (err-has? e "budget") (err-has? e "too large")) -3 -6))
 
   ;; Decodes the 64-bit LE word at off, or returns -1 when a high-word bit of hi-mask is set.
   (def- read-u64-masked ((raw str) (off i64) (hi-mask i64)) -> i64

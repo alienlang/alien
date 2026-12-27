@@ -149,7 +149,7 @@
          "  return seen;\n"
          "}\n"))
 
-  ;; JS command-line modes of the reachability audit: mutate-export-test, forbid, exact and require.
+  ;; JS command-line modes of the reachability audit: mutate-export-test, forbid, forbid-eof, exact and require.
   (def- wasm-reach-modes-js () -> str
     (cat "const [mode, pS, pU, ...targets] = process.argv.slice(2);\n"
          "const bS = fs.readFileSync(pS), bU = fs.readFileSync(pU);\n"
@@ -187,10 +187,10 @@
          "  run('89504e470d0a1a0a0000000d49484452000000010000000108000000003a7e9b550000000a494441547801010300fcff000000"
          "7ca7aff30000000049454e44ae426082', -3n, 'png: deflate: output exceeds limit');\n"
          "}\n"
-         "if (mode === 'forbid') {\n"
+         "if (mode === 'forbid' || mode === 'forbid-eof') {\n"
          "  for (const t of targets) { if (reachNames.has(t)) { console.error('FORBIDDEN_REACHABLE: ' + t); "
          "process.exit(1); } }\n"
-         "  if (targets.length > 1) checkStoredEof(bS);\n"
+         "  if (mode === 'forbid-eof') checkStoredEof(bS);\n"
          "  console.log('REACH_FORBID_OK reachable=' + reach.size + ' checked=' + targets.length);\n"
          "} else if (mode === 'exact') {\n"
          "  const [prefix, ...want] = targets, got = [...reachNames].filter(n => n.startsWith(prefix));\n"
@@ -250,6 +250,20 @@
               (idle-control-failure alien tmp eng js (cdr cs))
               (cat "control " (car c) ": " (at c 2) " was not reported: " (s/trim (cat (at r 2) (at r 1))))))))))
 
+  ;; The R5 direct JPEG encoders, their row loops and their table builder. They always bail on Wasm, so the full bundle
+  ;; uses jpeg-encode-portable instead; linking them again would add 16 KB.
+  (def- direct-jpeg-fns () -> (list str)
+    (list "jpeg_enc/encode-opt-direct" "jpeg_enc/encode-opt-rows-r5!" "jpeg_enc/encode-fast-direct"
+          "jpeg_enc/encode-fast-rows-r5!" "jpeg_fdct/build-r5-enc-tab-u8"))
+
+  ;; Positive control for forbid mode: first of names that the audit does not report in a module that reaches all of them.
+  (def- first-unreported ((eng str) (js str) (stripped str) (named str) (names (list str))) -> str (!exec !fs-ro)
+    (if (null names) ""
+      (let ((r (sh/exec-cmd (list eng js "forbid" stripped named (car names)) "")))
+        (if (and (= (at r 0) 1) (s/contains (at r 2) (cat "FORBIDDEN_REACHABLE: " (car names))))
+          (first-unreported eng js stripped named (cdr names))
+          (car names)))))
+
   ;; Runs W13-D Section 6.2 emitted-Wasm non-custom-section identity & call-graph reachability audit
   ;; + 2 negative self-tests.
   (def- run-wasm-reach-audit ((alien str) (tmp str) (dist str) (node-st (pair str str)) (bun-st (pair str str)))
@@ -269,23 +283,26 @@
                (neg-u (sh/path-join tmp "neg1_enc_leak_unstripped.wasm"))
                (_ (write-file neg-src
                     (cat "(import result :as res)\n(import image :as img)\n(import jpeg_enc :as je)\n"
-                         "(def leak-call () -> i64\n"
+                         "(def- leak ((opt bool)) -> i64\n"
                          "  (match (img/image-make 8 8 3 8 (u8-vec-make 192 128)) ((res/Err _) -1)\n"
-                         "    ((res/Ok im) (match (je/jpeg-encode-opts im (je/jpeg-enc-opts 75 'y420 nil 0 65536)) "
+                         "    ((res/Ok im) (match (je/jpeg-encode-opts im (je/jpeg-enc-opts 75 'y420 opt 0 65536)) "
                          "((res/Err _) -2) ((res/Ok s) (len s))))))\n"
+                         "(def leak-call () -> i64 (fx+ (leak t) (leak nil)))\n"
                          "(export-c \"leak_call\" leak-call () -> i64)\n")))
                (b1 (build-sdk-wasm-opt alien "lib/media_ffi_decode_wasm.aln" dec-u nil))
                (b2 (build-sdk-wasm-opt alien "lib/media_ffi_full_wasm.aln" full-u nil))
                (b3 (build-sdk-wasm-opt alien neg-src neg-s t)) (b4 (build-sdk-wasm-opt alien neg-src neg-u nil))
-               (targets (list "rt_r5_fdct8x8_hw" "rt_w1r5_fdct8x8" "jpeg_enc/jpeg-encode-opts"
+               (targets (list "rt_r5_fdct8x8_hw" "rt_w1r5_fdct8x8" "jpeg_enc/jpeg-encode-portable"
                               "media_tile/media-decode-region" "media_meta/media-extract-meta"
                               "webp_vp8_tile/vp8-decode-yuv-prefix")))
           (if (or (not (= b1 0)) (not (= b2 0)) (not (= b3 0)) (not (= b4 0)))
             (progn (print "[FAIL] wasm32 reachability audit: unstripped/neg1 build failed") 1)
-            (let* ((r-dec (sh/exec-cmd (append (list eng js "forbid" dec-s dec-u) targets) ""))
+            (let* ((r-dec (sh/exec-cmd (append (list eng js "forbid-eof" dec-s dec-u "jpeg_enc/jpeg-encode-opts") targets) ""))
                    (r-full (sh/exec-cmd (append (list eng js "require" full-s full-u) targets) ""))
                    (r-filt (run-filtered-only eng js full-s full-u))
                    (ctl (idle-control-failure alien tmp eng js (idle-encoder-controls)))
+                   (r-jpg (sh/exec-cmd (append (list eng js "forbid" full-s full-u) (direct-jpeg-fns)) ""))
+                   (miss (first-unreported eng js neg-s neg-u (direct-jpeg-fns)))
                    (r-neg1 (sh/exec-cmd (list eng js "forbid" neg-s neg-u "jpeg_enc/jpeg-encode-opts") ""))
                    (r-neg2 (sh/exec-cmd (list eng js "mutate-export-test" dec-s dec-u) "")))
               (cond
@@ -298,6 +315,10 @@
                 ((not (and (= (at r-filt 0) 0) (equal ctl "")))
                  (progn (print (cat "[FAIL] wasm32 reachability audit (idle DEFLATE encoders): "
                                     (if (equal ctl "") (s/trim (cat (at r-filt 2) (at r-filt 1))) ctl))) 1))
+                ((not (and (= (at r-jpg 0) 0) (equal miss "")))
+                 (progn (print (cat "[FAIL] wasm32 reachability audit (direct JPEG encoders): "
+                                    (if (equal miss "") (s/trim (cat (at r-jpg 2) (at r-jpg 1)))
+                                      (cat "control does not report " miss)))) 1))
                 ((or (= (at r-neg1 0) 0)
                      (not (s/contains (at r-neg1 2) "FORBIDDEN_REACHABLE: jpeg_enc/jpeg-encode-opts")))
                  (progn (print (cat "[FAIL] wasm32 reachability audit (neg1 leak did not fail closed): "
