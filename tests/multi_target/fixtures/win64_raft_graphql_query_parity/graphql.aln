@@ -1,0 +1,277 @@
+;;; GraphQL cases for win64_raft_graphql_query_parity_test.aln: parser, printers, equality, validator, cost analysis, and a
+;;; small executor over the public syntax tree, because the library leaves execution to its callers.
+
+(import jtools.jsonpath :as jp)
+(import json :as json)
+(import query.graphql :as gql)
+(import query.graphql_ast :as ast)
+(import result :as res)
+(import rgq_out :as o)
+(import str :as s)
+
+;; ---- Documents ----
+
+;; Query documents with CRLF line ends, comments, commas, escapes and block strings.
+(def- queries () -> (list str)
+  (list "{ a }" "query Q($n: Int = 3, $ids: [ID!]! = [\"a\", \"b\"]) @live {\r\n  user(id: $n) { ...F @skip(if: true) }\r\n}\r\nfragment F on User { name }"
+    "# note\r\nmutation M { like(story: 123, obj: {a: 1, b: [1.5, -0.0, 1e10], c: null, d: ENUM, e: \"s\\u00e9\\n\\\"\"}) { id } }"
+    "subscription S {\r\n  ticks(every: 1.0E-3) {\r\n    ... on Tick @include(if: $x) { at }\r\n    ... { n: count }\r\n  }\r\n}"
+    "{ f(text: \"\"\"\r\n    first\r\n      indented \\\"\"\" quote\r\n\r\n    last\r\n  \"\"\") }"
+    "{ veryLongFieldNameNumberOne(anotherQuiteLongArgumentName: \"abcdefghij\", second: 12345, third: [1, 2, 3]) { a } }"
+    (cat (o/bytes (list 239 187 191)) "{ bom, commas,,, }") "query A { a } query B { b } fragment On on T { on }"))
+
+;; Schema documents with every kind of definition.
+(def- schemas () -> (list str)
+  (list "\"\"\"\r\nWhole schema\r\n\"\"\"\r\nschema @s { query: Q mutation: M }\r\nextend schema { subscription: S }"
+    "\"T\" type T implements A & B @d {\r\n  \"field\" f(\"arg\" a: Int = 1 @x, b: [String!]!): [T!]! @deprecated(reason: \"no\")\r\n}\r\nextend type T { g: Int }"
+    "interface A implements B { f: Int }\r\nunion U @d = | T | V\r\nextend union U = W\r\nscalar S @specifiedBy(url: \"u\")"
+    "enum E { \"\"\"desc\"\"\" A @d B }\r\ninput I { a: Int = 1, \"d\" b: [I] = [{a: 2}] }\r\ndirective @d(a: Int = 1) repeatable on | FIELD | QUERY"))
+
+;; Both printed forms of a document. Each must parse to an equal document, and the long form must print as itself.
+(def- print-case ((src str)) -> str
+  (let* ((doc (o/must (gql/gql-parse src))) (long (o/must (gql/gql-print doc))) (short (o/must (gql/gql-print-compact doc)))
+         (again (o/must (gql/gql-parse long))))
+    (if (and (gql/gql-equal? doc again) (gql/gql-equal? doc (o/must (gql/gql-parse short))) (equal (o/must (gql/gql-print again)) long))
+      (cat long "\n" short)
+      (error (cat "printing changes " src)))))
+
+;; Documents that must not parse.
+(def- bad-documents () -> (list str)
+  (list "" " \r\n" "query {\r\n  a(\r\n}" "{ a" "{ a } }" "{ a(x: ) }" "{ a(x: 01) }" "{ a(x: 1.) }" "{ a(x: 1x) }"
+    "{ a(x: \"\r\n\") }" "{ a(x: \"\\q\") }" "{ a(x: \"\\uD800\") }"
+    "{ a(x: \"\"\"open) }" "{ a(x: $) }" "fragment on on T { a }" "query ($a: [Int) { a }" "query ($a: Int = $b) { a }" "type T { }"
+    "enum E { true }" "directive @d on NOWHERE"
+    "extend type T" (cat "{ a " (o/bytes (list 255)) " }") "{ ... on }" "query Q { a } type"))
+
+;; Documents for the validator, one or more for each rule.
+(def- invalid-documents () -> (list str)
+  (list "{ a } query B { b }" "query A { a } query A { b }" "query ($a: Int, $a: Int) { f(x: $a) }" "query ($a: Int) { f }"
+    "{ f(x: $a) }" "query A { ...F } fragment F on T { f(x: [$a, {k: $b}]) }"
+    "{ ...F }" "{ a } fragment F on T { a }" "{ ...F } fragment F on T { ...G } fragment G on T { ...F }"
+    "{ ...F } fragment F on T { a } fragment F on T { b }"
+    "{ f(a: 1, a: 2) }" "{ f @skip(if: true) @skip(if: false) }" "{ f(x: {a: 1, b: {c: 1, c: 2}, a: 3}) }"
+    "query A($x: Int) { ...F } query B { ...F } fragment F on T { f(x: $x) }" "query Q($x: Int = 1) { ok(x: $x) @a @b }"))
+
+;; Messages of the validator and the cost of a document.
+(def- judge ((src str)) -> str
+  (let ((doc (o/must (gql/gql-parse src))))
+    (cat (string-join (gql/gql-validate doc) "\n")
+         (match (gql/gql-analyze doc)
+           ((res/Err e) (cat "\nErr " e))
+           ((res/Ok a) (cat "\ndepth " (str (gql/gqlanalysis-depth a)) " fields " (str (gql/gqlanalysis-fields a)) " aliases "
+                         (str (gql/gqlanalysis-aliases a))
+                            " directives " (str (gql/gqlanalysis-directives a)) " cost " (str (gql/gqlanalysis-complexity a))))))))
+
+;; n nested selections.
+(def- nested ((n i64)) -> str (cat (s/repeat "{a" n) (s/repeat "}" n)))
+
+;; A document whose fragments double its fields n times: 3 * 2^n - 2 in all.
+(def- doubling ((n i64) (acc (list str))) -> str
+  (if (fx= n 0) (cat "{...F" (str (len acc)) "}" (string-join acc "") "fragment F0 on T{a}")
+    (doubling (fx- n 1) (cons (cat "fragment F" (str n) " on T{x:b{...F" (str (fx- n 1)) "}y:b{...F" (str (fx- n 1)) "}}") acc))))
+
+;; Error or "Ok" of a parse under the given limits.
+(def- limited ((src str) (opts gql/GqlOpts)) -> str (match (gql/gql-parse-opts src opts) ((res/Ok _) "Ok") ((res/Err e) (cat "Err " e))))
+
+;; Number of fields after all fragments of a document are filled in.
+(def- fields-of ((src str)) -> str (str (gql/gqlanalysis-fields (o/must (gql/gql-analyze (o/must (gql/gql-parse src)))))))
+
+;; Limits of the parser and the analyzer, at and beyond the edge.
+(def- limit-cases () -> str
+  (let ((d (gql/gql-default-opts)))
+    (cat (o/check "depth at the limit" (limited (nested 5) (gql/gqlopts-with-max-depth d 5)) "Ok")
+      (o/line "depth" (limited (nested 6) (gql/gqlopts-with-max-depth d 5)))
+      (o/line "default depth" (limited (nested 2000) d)) (o/line "bytes" (limited "{ abc }" (gql/gqlopts-with-max-bytes d 6)))
+      (o/line "tokens" (limited "{ a b c }" (gql/gqlopts-with-max-tokens d 4)))
+      (o/line "aliases" (limited "{ a: x b: x }" (gql/gqlopts-with-max-aliases d 1)))
+      (o/line "directives" (limited "{ a @b @c @d }" (gql/gqlopts-with-max-directives d 2)))
+      (o/line "nodes" (limited "{ a b c d e f }" (gql/gqlopts-with-max-nodes d 3)))
+      (o/check "doubled fields" (fields-of (doubling 20 nil)) "3145726") (o/line "saturated cost" (judge (doubling 70 nil))))))
+
+;; ---- Executor ----
+
+;; A response fragment as JSON text and the errors in order, last one first.
+(struct Reply (json str) (errs (list str)))
+
+;; What the executor needs everywhere: fragments and variables by name.
+(struct Env (frags (map str ast/GDef)) (vars (map str jp/JVal)))
+
+;; Selections of one response key, in the order in which the document asks for the keys.
+(type Fields (list (pair str (list ast/GSel))))
+
+;; JSON text of a string or a scalar.
+(def- text-of ((v jp/JVal)) -> str (o/must (jp/jval-stringify v)))
+
+;; Value of an argument with its variables filled in. A variable that was not given is null.
+(def- value-of ((env Env) (v ast/GVal)) -> jp/JVal
+  (match v
+    ((ast/VVar n) (get-or (env-vars env) n (jp/JNull)))
+    ((ast/VInt raw) (match (jp/jval-parse raw) ((res/Ok x) x) ((res/Err e) (error e))))
+    ((ast/VFloat raw) (match (jp/jval-parse raw) ((res/Ok x) x) ((res/Err e) (error e))))
+    ((ast/VStr x _) (jp/JStr x))
+    ((ast/VBool b) (jp/JBool b))
+    ((ast/VNull) (jp/JNull))
+    ((ast/VEnum n) (jp/JStr n))
+    ((ast/VList xs) (jp/jval-array (values-of env xs)))
+    ((ast/VObj fs) (jp/jval-object (args-of env fs)))))
+
+;; Values of a list.
+(def- values-of ((env Env) (xs (list ast/GVal))) -> (list jp/JVal) (if (null xs) nil (cons (value-of env (car xs)) (values-of env (cdr xs)))))
+
+;; Names and values of arguments.
+(def- args-of ((env Env) (xs (list ast/GArg))) -> (list (pair str jp/JVal))
+  (if (null xs) nil (cons (cons (ast/garg-name (car xs)) (value-of env (ast/garg-value (car xs)))) (args-of env (cdr xs)))))
+
+;; False when @skip or @include leaves the selection out.
+(def- wanted? ((env Env) (ds (list ast/GDir))) -> bool
+  (or (null ds)
+      (let* ((name (ast/gdir-name (car ds))) (args (args-of env (ast/gdir-args (car ds))))
+             (on (match (if (null args) (jp/JNull) (cdr (car args))) ((jp/JBool b) b) (_ nil))))
+        (and (cond ((equal name "skip") (not on)) ((equal name "include") on) (t t)) (wanted? env (cdr ds))))))
+
+;; Member k of an object, or JSON null.
+(def- member-of ((m (map str jp/JVal)) (k str)) -> jp/JVal (get-or m k (jp/JNull)))
+
+;; True when a fragment for type `on` applies to the object.
+(def- applies? ((m (map str jp/JVal)) (on str)) -> bool (or (equal on "") (jp/jval-equal? (member-of m "__typename") (jp/JStr on))))
+
+;; Add a selection to its response key, which keeps the place of its first use.
+(def- add-field ((fs Fields) (key str) (sel ast/GSel) (acc Fields)) -> Fields
+  (cond ((null fs) (reverse (cons (cons key (list sel)) acc)))
+        ((equal (car (car fs)) key) (append (reverse acc) (cons (cons key (append (cdr (car fs)) (list sel))) (cdr fs))))
+        (t (add-field (cdr fs) key sel (cons (car fs) acc)))))
+
+;; Collect the selections that apply to an object, through fragments.
+(def- collect ((env Env) (m (map str jp/JVal)) (sels (list ast/GSel)) (fs Fields)) -> Fields
+  (if (null sels) fs
+    (collect env m (cdr sels)
+      (match (car sels)
+        ((ast/SField alias name _ dirs _) (if (wanted? env dirs) (add-field fs (if (equal alias "") name alias) (car sels) nil) fs))
+        ((ast/SSpread name dirs)
+         (match (get-or (env-frags env) name nil)
+           ((ast/DFrag _ on _ sub) (if (and (wanted? env dirs) (applies? m on)) (collect env m sub fs) fs))
+           (_ fs)))
+        ((ast/SInline on dirs sub) (if (and (wanted? env dirs) (applies? m on)) (collect env m sub fs) fs))))))
+
+;; Sub-selections of all selections of one key.
+(def- subs-of ((sels (list ast/GSel))) -> (list ast/GSel)
+  (if (null sels) nil (append (match (car sels) ((ast/SField _ _ _ _ sub) sub) (_ nil)) (subs-of (cdr sels)))))
+
+;; Items whose members equal the arguments; `first` limits their number instead.
+(def- filtered ((items (list jp/JVal)) (args (list (pair str jp/JVal)))) -> (list jp/JVal)
+  (cond ((null args) items)
+        ((equal (car (car args)) "first") (filtered (match (cdr (car args)) ((jp/JInt n) (take items n)) (_ items)) (cdr args)))
+        (t (filtered (matching items (car (car args)) (cdr (car args))) (cdr args)))))
+
+;; First n items.
+(def- take ((xs (list jp/JVal)) (n i64)) -> (list jp/JVal) (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (take (cdr xs) (fx- n 1)))))
+
+;; Items whose member k is v.
+(def- matching ((xs (list jp/JVal)) (k str) (v jp/JVal)) -> (list jp/JVal)
+  (cond ((null xs) nil)
+        ((match (car xs) ((jp/JObj m) (jp/jval-equal? (member-of m k) v)) (_ nil)) (cons (car xs) (matching (cdr xs) k v)))
+        (t (matching (cdr xs) k v))))
+
+;; Elements of a vector from i on.
+(def- items-of ((v (vec jp/JVal)) (i i64)) -> (list jp/JVal) (if (fx>= i (len v)) nil (cons (at v i) (items-of v (fx+ i 1)))))
+
+;; Note an error at a path, with null as the result.
+(def- failed ((why str) (path str) (errs (list str))) -> Reply
+  (make-reply "null" (cons (cat "{\"message\":" (text-of (jp/JStr why)) ",\"path\":\"" path "\"}") errs)))
+
+;; Complete a value: lists item by item, objects by their selections, scalars as they are.
+(def- complete ((env Env) (v jp/JVal) (args (list (pair str jp/JVal))) (sub (list ast/GSel)) (path str) (errs (list str))) -> Reply
+  (match v
+    ((jp/JArr xs) (complete-items env (filtered (items-of xs 0) args) sub path 0 nil errs))
+    ((jp/JObj m) (if (null sub) (failed "an object needs a selection" path errs) (complete-fields env m (collect env m sub nil) path nil errs)))
+    ((jp/JNull) (make-reply "null" errs))
+    (_ (if (null sub) (make-reply (text-of v) errs) (failed "a scalar has no fields" path errs)))))
+
+;; Complete list items from number i on.
+(def- complete-items ((env Env) (xs (list jp/JVal)) (sub (list ast/GSel)) (path str) (i i64) (acc (list str)) (errs (list str))) -> Reply
+  (if (null xs) (make-reply (cat "[" (string-join (reverse acc) ",") "]") errs)
+    (let ((r (complete env (car xs) nil sub (cat path "/" (str i)) errs)))
+      (complete-items env (cdr xs) sub path (fx+ i 1) (cons (reply-json r) acc) (reply-errs r)))))
+
+;; Complete the collected fields of an object.
+(def- complete-fields ((env Env) (m (map str jp/JVal)) (fs Fields) (path str) (acc (list str)) (errs (list str))) -> Reply
+  (if (null fs) (make-reply (cat "{" (string-join (reverse acc) ",") "}") errs)
+    (match (car (cdr (car fs)))
+      ((ast/SField _ name args _ _)
+       (let* ((key (car (car fs))) (at-path (cat path "/" key))
+              (r (if (has m name) (complete env (get m name) (args-of env args) (subs-of (cdr (car fs))) at-path errs)
+                   (failed (cat "no field " name) at-path errs))))
+         (complete-fields env m (cdr fs) path (cons (cat (text-of (jp/JStr key)) ":" (reply-json r)) acc) (reply-errs r))))
+      (_ (error "not a field")))))
+
+;; Fragments of a document by name.
+(def- fragments ((ds (list ast/GDef)) (acc (map str ast/GDef))) -> (map str ast/GDef)
+  (if (null ds) acc (fragments (cdr ds) (match (car ds) ((ast/DFrag n _ _ _) (put acc n (car ds))) (_ acc)))))
+
+;; Given variables with the defaults of the operation for the others.
+(def- with-defaults ((vs (list ast/GVarDef)) (vars (map str jp/JVal))) -> (map str jp/JVal)
+  (if (null vs) vars
+    (let ((n (ast/gvardef-name (car vs))))
+      (with-defaults (cdr vs)
+        (if (has vars n) vars (match (ast/gvardef-default (car vs)) ((res/Some v) (put vars n (value-of (make-env (map) vars) v)))
+                                ((res/None) vars)))))))
+
+;; Response of the operation `name` of a document for a data object, or the validation errors.
+(def- execute ((src str) (name str) (vars str) (data jp/JVal)) -> str
+  (match (gql/gql-parse src)
+    ((res/Err e) (cat "Err " e))
+    ((res/Ok doc)
+     (let ((errs (gql/gql-validate doc)))
+       (if (null errs)
+         (match (o/must (jp/jval-parse vars)) ((jp/JObj vs) (run-operation (gql/gql-defs doc) (fragments (gql/gql-defs doc) (map))
+                                                              name vs data)) (_ (error "variables are not an object")))
+         (cat "Err " (string-join errs "\n")))))))
+
+;; Run the operation `name` among the definitions.
+(def- run-operation ((ds (list ast/GDef)) (frags (map str ast/GDef)) (name str) (vars (map str jp/JVal)) (data jp/JVal)) -> str
+  (if (null ds) (cat "Err no operation " name)
+    (match (car ds)
+      ((ast/DOp _ n vs _ sel)
+       (if (equal n name)
+         (let ((r (complete (make-env frags (with-defaults vs vars)) data nil sel "" nil)))
+           (cat "{\"data\":" (reply-json r) (if (null (reply-errs r)) "" (cat ",\"errors\":[" (string-join (reverse (reply-errs r)) ",") "]")) "}"))
+         (run-operation (cdr ds) frags name vars data)))
+      (_ (run-operation (cdr ds) frags name vars data)))))
+
+;; Data for the executor.
+(def- library () -> jp/JVal
+  (o/must (jp/jval-parse (cat "{\"__typename\":\"Query\",\"version\":\"1.0\\r\\n\",\"books\":["
+                              "{\"__typename\":\"Novel\",\"id\":1,\"title\":\"Emma\",\"price\":7.25,\"author\":{\"__typename\":\"Person\",\"name\":\"Austen\"}},"
+                              "{\"__typename\":\"Atlas\",\"id\":2,\"title\":\"World\",\"maps\":180,\"price\":1e-7,\"author\":null},"
+                              "{\"__typename\":\"Novel\",\"id\":3,\"title\":\"\\u00c9t\\u00e9\",\"price\":-0.0,\"author\":{\"__typename\":\"Person\",\"name\":\"Wharton\"}}]}"))))
+
+;; Executed operations. The first five responses follow from the specification.
+(def- execute-cases () -> str
+  (let ((db (library)))
+    (cat (o/check "order and alias" (execute "{ v: version books(first: 1) { title id } }" "" "{}" db)
+           "{\"data\":{\"v\":\"1.0\\r\\n\",\"books\":[{\"title\":\"Emma\",\"id\":1}]}}")
+      (o/check "merged fields" (execute "{ books(first: 1) { id author { name } } ... { books(first: 1) { author { __typename } title } } }" "" "{}" db)
+        "{\"data\":{\"books\":[{\"id\":1,\"author\":{\"name\":\"Austen\",\"__typename\":\"Person\"},\"title\":\"Emma\"}]}}")
+      (o/check "types and directives" (execute "query Q($no: Boolean = false) { books { __typename @include(if: $no) ... on Atlas { maps } ...N } } fragment N on Novel { id @skip(if: $no) }" "Q" "{}" db)
+        "{\"data\":{\"books\":[{\"id\":1},{\"maps\":180},{\"id\":3}]}}")
+      (o/check "variables" (execute "query Q($id: Int = 2) { books(id: $id) { title } }" "Q" "{\"id\":3}" db)
+        (cat "{\"data\":{\"books\":[{\"title\":\"" (o/bytes (list 195 137 116 195 169)) "\"}]}}"))
+      (o/check "default" (execute "query Q($id: Int = 2) { books(id: $id) { title author { name } } }" "Q" "{}" db)
+        "{\"data\":{\"books\":[{\"title\":\"World\",\"author\":null}]}}")
+      (o/line "numbers" (execute "{ books { price } }" "" "{}" db))
+      (o/line "field errors" (execute "{ version { x } books { maps author } nothing }" "" "{}" db))
+      (o/line "invalid" (execute "query Q($a: Int) { ...F }" "Q" "{}" db)) (o/line "unparsable" (execute "{ books(" "" "{}" db))
+      (o/line "absent" (execute "query Q { version }" "R" "{}" db)))))
+
+;; A larger document: n fields with arguments, aliases and nested lists.
+(def- wide ((n i64) (acc (list str))) -> str
+  (if (fx= n 0) (cat "query Wide{" (string-join acc " ") "}")
+    (wide (fx- n 1) (cons (cat "f" (str n) ":field(i:" (str (fx* n 7919)) " s:\"" (s/repeat "x" (fxmod n 90)) "\\t\" l:["
+                            (str (fxmod n 7)) " [true null] {k:E" (str n) "}])@d(n:" (str n) "){id}") acc))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 !io
+  (o/finish
+    (list (o/lines (queries) print-case) (o/lines (schemas) print-case) (o/line "wide" (print-case (wide 600 nil)))
+      (o/lines (bad-documents) (lambda ((src str)) -> str (match (gql/gql-parse src) ((res/Ok _) (error (cat "accepted: " src))) ((res/Err e) e))))
+      (o/lines (invalid-documents) judge) (limit-cases) (execute-cases))))

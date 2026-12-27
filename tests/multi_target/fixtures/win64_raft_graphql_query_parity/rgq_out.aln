@@ -1,0 +1,32 @@
+;;; Transcript lines for the programs of win64_raft_graphql_query_parity_test.aln.
+
+(module rgq_out
+  (export must text bytes line check lines finish)
+  (import result :as res)
+
+  ;; Value of a call that must succeed. An error ends the program, so a case cannot quietly become an equal error.
+  (def (must a) ((r (res/Result a str))) -> a (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+  ;; A text result with its kind, so that an error never looks like a value.
+  (def text ((r (res/Result str str))) -> str (match r ((res/Ok v) (cat "Ok " v)) ((res/Err e) (cat "Err " e))))
+
+  ;; Text with the given bytes, so that the sources stay ASCII.
+  (def bytes ((bs (list i64))) -> str (if (null bs) "" (cat (bytes-byte (car bs)) (bytes (cdr bs)))))
+
+  ;; One named case. The byte length shows a lost or added carriage return in the value.
+  (def line ((name str) (value str)) -> str (cat name " = " (str (len value)) ":" value "\n"))
+
+  ;; A case whose answer is known independently. A wrong one ends the program, so both targets cannot agree on it.
+  (def check ((name str) (got str) (want str)) -> str
+    (if (equal got want) (line name got) (error (cat "wrong " name ": " got ", expected " want))))
+
+  ;; One case for each input x: its text and f of it.
+  (def lines ((xs (list str)) (f (fn (str) str))) -> str (lines-onto xs f nil))
+
+  ;; lines, after the cases in acc.
+  (def- lines-onto ((xs (list str)) (f (fn (str) str)) (acc (list str))) -> str
+    (if (null xs) (string-join (reverse acc) "") (lines-onto (cdr xs) f (cons (line (car xs) (funcall f (car xs))) acc))))
+
+  ;; Print the cases and a last line that shows that nothing is missing.
+  (def finish ((cases (list str))) -> i64 !io
+    (progn (write-stdout (string-join cases "")) (write-stdout "complete\n") 0)))

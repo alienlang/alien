@@ -1,0 +1,132 @@
+;;; JMESPath cases for win64_raft_graphql_query_parity_test.aln: projections, filters, slices, functions, sorting and errors.
+
+(import jtools.jsonpath :as jp)
+(import query.jmespath :as jm)
+(import result :as res)
+(import rgq_out :as o)
+(import str :as s)
+
+;; The document for most queries.
+(def- document () -> jp/JVal
+  (o/must (jp/jval-parse (cat "{\"people\":[{\"name\":\"bob\",\"age\":30,\"tags\":[\"x\",\"y\"],\"pay\":10.5},{\"name\":\"ann\",\"age\":25,\"tags\":[],\"pay\":2e3},"
+                              "{\"name\":\"cy\",\"age\":30,\"tags\":[\"z\"],\"pay\":-0.0},{\"name\":\"dee\",\"age\":null}],\r\n"
+                              "\"ops\":{\"f1\":{\"n\":1},\"f2\":{\"n\":2},\"f3\":{\"m\":3}},\"nest\":[[1,[2]],[],[3],4],\"nums\":[3,-1,2.5,1e2,0],"
+                              "\"words\":[\"b\",\"a\",\"\\u00e9\",\"B\",\"\"],\"a b\":\"q\\r\\n\",\"empty\":{},\"big\":1152921504606846975}"))))
+
+;; Text of a query result.
+(def- answer ((r (res/Result jp/JVal str))) -> str
+  (match r ((res/Err e) (cat "Err " e)) ((res/Ok v) (o/must (jp/jval-stringify v)))))
+
+;; Queries with the results that the specification gives for them.
+(def- known () -> (list (pair str str))
+  (list (cons "people[0].name" "\"bob\"") (cons "people[-1].name" "\"dee\"") (cons "people[9]" "null")
+    (cons "people[*].name" "[\"bob\",\"ann\",\"cy\",\"dee\"]")
+    (cons "people[*].age" "[30,25,30]") (cons "people[?age == `30`].name" "[\"bob\",\"cy\"]")
+    (cons "people[?age > `25` && pay > `0`].name" "[\"bob\"]")
+    (cons "people[?!tags].name" "[\"ann\",\"dee\"]") (cons "people[?age < `26` || name == 'cy'].name" "[\"ann\",\"cy\"]")
+    (cons "people[].tags[]" "[\"x\",\"y\",\"z\"]")
+    (cons "people[*].tags" "[[\"x\",\"y\"],[],[\"z\"]]") (cons "ops.*.n" "[1,2]") (cons "nest[]" "[1,[2],3,4]")
+    (cons "nest[][]" "[1,2,3,4]") (cons "nums[1:3]" "[-1,2.5]")
+    (cons "nums[::-1]" "[0,100.0,2.5,-1,3]") (cons "nums[::2]" "[3,2.5,0]") (cons "nums[-2:]" "[100.0,0]")
+    (cons "\"a b\"" "\"q\\r\\n\"") (cons "people[0].{n: name, k: tags[0]}" "{\"k\":\"x\",\"n\":\"bob\"}")
+    (cons "people[:2].[name, age]" "[[\"bob\",30],[\"ann\",25]]") (cons "people[*].name | [0]" "\"bob\"")
+    (cons "sort(words)" (cat "[\"\",\"B\",\"a\",\"b\",\"" (o/bytes (list 195 169)) "\"]"))
+    (cons "sort_by(people[:3], &age)[*].name" "[\"ann\",\"bob\",\"cy\"]")
+    (cons "sort_by(people[:3], &name)[*].name" "[\"ann\",\"bob\",\"cy\"]") (cons "max_by(people[:3], &age).name" "\"bob\"")
+    (cons "min_by(people[:3], &age).name" "\"ann\"")
+    (cons "length(people)" "4") (cons "keys(ops)" "[\"f1\",\"f2\",\"f3\"]") (cons "contains(words, 'a')" "true")
+    (cons "join('-', words[:2])" "\"b-a\"") (cons "not_null(nothing, empty)" "{}")
+    (cons "to_array('x')" "[\"x\"]") (cons "to_number('12')" "12") (cons "to_number('x')" "null") (cons "type(ops)" "\"object\"")
+    (cons "ceil(`1.2`)" "2") (cons "floor(`-1.2`)" "-2") (cons "abs(`-5`)" "5")
+    (cons "starts_with('abc', 'ab')" "true") (cons "ends_with('abc', 'ab')" "false") (cons "reverse('abc')" "\"cba\"")
+    (cons "merge(`{\"a\": 1, \"b\": 2}`, `{\"b\": 3}`)" "{\"a\":1,\"b\":3}")
+    (cons "map(&n, values(ops))" "[1,2,null]") (cons "`[1, 2]` == `[1, 2]`" "true") (cons "'a' < 'b'" "null")
+    (cons (cat "length('" (o/bytes (list 195 169)) "')") "1")))
+
+;; Queries that only have to agree: number forms, calls inside filters, deep mixtures and every kind of error.
+(def- shown () -> (list str)
+  (list "@" "sum(nums)" "avg(nums)" "avg(`[]`)" "max(nums)" "min(nums)" "max(words)" "min(words)" "max(`[]`)" "to_string(@)"
+    "to_string('a')" "values(ops)[].*" "abs(`-0.0`)" "big" "nums[?@ >= `2.5`]"
+    "sum(`[0.1, 0.2, 0.3]`)" "avg(`[1e308, 1e308]`)" "to_number('1e-7')" "to_number('0x10')" "to_number(' 1')" "ceil(`1e300`)"
+    "floor(`-0.5`)" "people[?contains(tags, 'x')] | [0].pay" "people[*].{t: length(tags || `[]`), n: name}"
+    "people[*].[name, tags[*]][]" "ops.[f1, f3].m" "ops.*.[n, m]" "people[?tags[?@ == 'z']].name"
+    "reverse(sort_by(people[:3], &pay))[*].pay" "sort_by(people[:3], &to_string(age))[*].name" "group" "*.*" "nums[3:0:-2]" "nums[10:-10:-1]"
+    "sort(nums) | [::-1] | [0]" "map(&length(@), words)" "keys(empty)" "(people)[0].tags | reverse(@)"
+    "`{\"k\": [1.50, 1E2, \"\\u0041\"]}`" "'raw \\' \\n'"
+    "nums[::0]" "people[" "people[*" "a.b." "[" "{a}" "{a: }" "a[?b" "'open" "\"open" "`{bad`" "a ||" "a = b" "a &&& b" "#"
+    "nums[1.5]" "f(@)" "length()" "length(nums, nums)" "length(`5`)" "sum(words)" "sort(people)"
+    "sort_by(people, &age)" "sort_by(people, &tags)" "max_by(people, &name).age" "join(',', nums)" "abs('a')" "to_number(&a)" "&a"
+    "merge(nums)" "contains(`5`, 'a')" "keys(nums)" "starts_with(nums, 'a')" "avg(words)"
+    "map(nums, &a)" "not_null()" "@foo" "foo.'bar'" "\"\\ud800\""))
+
+;; Compare the known answers, also behind a pipe, where the compiler cannot join steps.
+(def- known-cases ((doc jp/JVal) (cs (list (pair str str))) (acc (list str))) -> str
+  (if (null cs) (string-join (reverse acc) "")
+    (let ((q (car (car cs))))
+      (known-cases doc (cdr cs)
+        (cons (cat (o/check q (answer (jm/jmes-search q doc)) (cdr (car cs)))
+                (o/check (cat q " after a pipe") (answer (jm/jmes-search (cat "@ | " q) doc)) (cdr (car cs)))) acc)))))
+
+;; Next state of a 31-bit linear congruential generator.
+(def- next ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; n generated records: a key with many repeats, a fraction, a name and the position, which shows whether a sort is stable.
+(def- records ((n i64) (x i64) (acc (list jp/JVal))) -> jp/JVal
+  (if (fx= n 0) (jp/jval-array acc)
+    (let* ((a (next x)) (b (next a)) (c (next b)))
+      (records (fx- n 1) c
+        (cons (jp/jval-object (list (cons "k" (jp/JInt (fxmod (fxshr a 8) 40))) (cons "f" (jp/JFloat (/ (f64 (fx- (fxshr b 8) 4000000)) 1024.0)))
+                                (cons "s" (jp/JStr (s/repeat (bytes-byte (fx+ 97 (fxmod (fxshr c 8) 26))) (fxmod (fxshr c 14) 6))))
+                                (cons "i" (jp/JInt n)))) acc)))))
+
+;; Queries over many records.
+(def- large-queries () -> (list str)
+  (list "sort_by(@, &k)[*].i" "sort_by(@, &f)[*].i" "sort_by(@, &s)[*].[s, i]" "reverse(sort_by(@, &f))[:20].f"
+    "[?k == `7` && f > `0`].{i: i, f: f, s: s}" "[?s == 'aa' || f < `-3900`].i" "sum([].f)" "avg([].f)" "max_by(@, &f)" "min_by(@, &s)"
+    "sort([].f)[::97]" "sort([].s) | [::101]" "length([?k > `19`])" "[].k | sort(@) | [::50]" "[*].f | [?@ > `3990`]"
+    "join(',', [:200].s)" "map(&to_string(f), [:50])"))
+
+;; The keys of a stable sort must not fall, and equal keys must keep their positions in order.
+(def- stable? ((xs (vec jp/JVal)) (i i64)) -> bool
+  (or (fx>= (fx+ i 1) (len xs))
+      (and (match (at xs i)
+             ((jp/JArr a)
+              (match (at xs (fx+ i 1))
+                ((jp/JArr b)
+                 (match (at a 0) ((jp/JInt k1) (match (at b 0)
+                                                 ((jp/JInt k2)
+                                                  (or (fx< k1 k2)
+                                                    (and (fx= k1 k2)
+                                                      (match (at a 1) ((jp/JInt p) (match (at b 1) ((jp/JInt q) (fx< p q)) (_ nil))) (_ nil)))))
+                                                             (_ nil))) (_ nil)))
+                (_ nil)))
+             (_ nil))
+           (stable? xs (fx+ i 1)))))
+
+;; Sort cases over n records.
+(def- large-cases ((n i64)) -> str
+  (let ((doc (records n 42 nil)))
+    (cat (o/check "stable sort" (match (o/must (jm/jmes-search "sort_by(@, &k)[*].[k, i]" doc)) ((jp/JArr xs) (str (stable? xs 0)))
+                                  (_ "no array")) "t")
+      (o/lines (large-queries) (lambda ((q str)) -> str (answer (jm/jmes-search q doc)))))))
+
+;; Limits, and the rules of the reference program where they differ from the specification.
+(def- option-cases ((doc jp/JVal)) -> str
+  (let* ((d (jm/default-jm-opts)) (compat (jm/jmopts-with-compat d t)) (few (jm/jmopts-with-max-steps d 5)) (small (jm/jmopts-with-max-nodes d 4))
+         (lists (o/must (jp/jval-parse "[[0,[5,6],[7]]]"))))
+    (cat (o/line "bytes" (answer (jm/jmes-search-opts "people" doc (jm/jmopts-with-max-bytes d 5))))
+      (o/line "depth" (answer (jm/jmes-search-opts "((((a))))" doc (jm/jmopts-with-max-depth d 3))))
+      (o/line "steps" (answer (jm/jmes-search-opts "people[*].tags[] | sort(@)" doc few)))
+      (o/line "nodes" (answer (jm/jmes-search-opts "people" doc small)))
+      (o/line "doubled result" (answer (jm/jmes-search (cat "nums" (s/repeat " | [@, @]" 40)) doc)))
+      (o/line "deep" (answer (jm/jmes-search (cat (s/repeat "(" 5000) "a" (s/repeat ")" 5000)) doc)))
+      (o/line "strings compare in the reference" (answer (jm/jmes-search-opts "'a' < 'b'" doc compat)))
+      (o/line "reference projection" (answer (jm/jmes-search-opts "ops.*.n | [0]" doc compat)))
+      (o/check "slice after an index" (answer (jm/jmes-search "@ | [0][1:][0]" lists)) "[5,7]")
+      (o/check "reference slice after an index" (answer (jm/jmes-search-opts "@ | [0][1:][0]" lists compat)) "[5,6]"))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 !io
+  (let ((doc (document)))
+    (o/finish (list (known-cases doc (known) nil) (o/lines (shown) (lambda ((q str)) -> str (answer (jm/jmes-search q doc))))
+                (large-cases 3000) (option-cases doc)))))

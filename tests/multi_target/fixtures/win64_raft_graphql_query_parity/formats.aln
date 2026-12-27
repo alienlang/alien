@@ -1,0 +1,134 @@
+;;; CBOR, MessagePack, Protocol Buffers and TOML cases for win64_raft_graphql_query_parity_test.aln. Each decoder gets known
+;;; bytes, malformed input and every damaged copy of one larger message.
+
+(import data.cbor :as cb)
+(import data.msgpack :as mp)
+(import data.protobuf :as pb)
+(import result :as res)
+(import rgq_out :as o)
+(import str :as s)
+(import toml :as toml)
+
+;; Bytes of a hexadecimal text.
+(def- unhex ((h str)) -> str (o/must (cb/cbor-unhex h)))
+
+;; The result as hexadecimal text.
+(def- hexed ((r (res/Result str str))) -> str (match r ((res/Ok b) (cat "Ok " (s/bytes-to-hex b))) ((res/Err e) (cat "Err " e))))
+
+;; What f makes of b without byte i, cut at byte i, and with byte i inverted, for all i, after the results in acc.
+(def- sweep ((f (fn (str) str)) (b str) (i i64) (acc (list str))) -> str
+  (if (fx>= i (len b)) (string-join (reverse acc) "\n")
+    (let ((head (sub b 0 i)) (tail (sub b (fx+ i 1) (len b))))
+      (sweep f b (fx+ i 1)
+        (cons (funcall f (cat head (bytes-byte (fxxor (byte b i) 255)) tail)) (cons (funcall f head) (cons (funcall f (cat head tail)) acc)))))))
+
+;; ---- CBOR ----
+
+;; Examples of RFC 8949, appendix A, with the notation given there.
+(def- cbor-known () -> (list (pair str str))
+  (list (cons "00" "0") (cons "1903e8" "1000") (cons "1bffffffffffffffff" "18446744073709551615")
+    (cons "3bffffffffffffffff" "-18446744073709551616") (cons "c249010000000000000000" "2(h'010000000000000000')")
+    (cons "f90000" "0.0") (cons "f98000" "-0.0") (cons "fb3ff199999999999a" "1.1") (cons "f97c00" "Infinity") (cons "f97e00" "NaN")
+    (cons "f4" "false") (cons "f7" "undefined") (cons "f0" "simple(16)")
+    (cons "4401020304" "h'01020304'") (cons "6449455446" "\"IETF\"") (cons "62225c" "\"\\\"\\\\\"")
+    (cons "8301820203820405" "[1, [2, 3], [4, 5]]") (cons "a201020304" "{1: 2, 3: 4}") (cons "c11a514b67b0" "1(1363896240)")))
+
+;; Lengths that lie, reserved codes, repeated keys, bad text, trailing bytes and forms that are not deterministic.
+(def- cbor-odd () -> (list str)
+  (list "" "18" "1c" "5f41014102ff" "9f0102ff" "bf616101616202ff" "9f" "ff" "5bffffffffffffffff00" "9bffffffffffffffff" "a201020103"
+    "62c328" "0000" "1801" "fb7ff8000000000001" "fa7f800001" "f818" "a10102ff" "a202010102" "d9d9f700"
+    "f90001" "f903ff" "fa00000001" "fb0000000000000001" "fb7fefffffffffffff" "c074323031332d30332d32315432303a30343a30305a" "7f61c3ff"))
+
+;; Notation of the decoded bytes and their shortest form.
+(def- cbor-text ((b str)) -> str
+  (match (cb/cbor-decode b) ((res/Err e) (cat "Err " e)) ((res/Ok v)
+                                                          (cat (o/must (cb/cbor-to-diag v)) " " (hexed (cb/cbor-encode v)) " "
+                                                            (str (res/ok-p (cb/cbor-decode-deterministic b)))))))
+
+;; Known values in order, after those in acc.
+(def- cbor-checks ((cs (list (pair str str))) (acc (list str))) -> str
+  (if (null cs) (string-join (reverse acc) "")
+    (cbor-checks (cdr cs) (cons (o/check (cat "cbor " (car (car cs)))
+                                  (o/must (cb/cbor-to-diag (o/must (cb/cbor-decode (unhex (car (car cs))))))) (cdr (car cs))) acc))))
+
+;; ---- MessagePack ----
+
+;; Every family of formats, also in forms that are too long, and malformed input.
+(def- msgpack-inputs () -> (list str)
+  (list "c0" "c2" "00" "7f" "e0" "cc80" "cd0100" "ce00010000" "cfffffffffffffffff" "d080" "d18000" "d280000000" "d38000000000000000"
+    "ca3fc00000" "ca80000000" "cb3ff199999999999a" "cbfff000000000007b" "cb0000000000000001"
+    "a3616263" "d903616263" "da0003616263" "c403000102" "93010203" "dc000101" "82a16101a16202" "de0001a16101" "d4ff00"
+    "d6ff00000001" "d7ffee6b27ffffffffff" "c70cff000000010000000100000002" "c7030a010203"
+    "" "c1" "cc" "a3" "a2c328" "91" "82a16101a16102" "0000" "dfffffffff" "dbffffffff00" "ddffffffff" "d7ffee6b280000000000"))
+
+;; Kind of a decoded value and its canonical bytes.
+(def- msgpack-text ((b str)) -> str
+  (match (mp/mp-decode b) ((res/Err e) (cat "Err " e)) ((res/Ok v) (cat (str (mp/mp-kind v)) " " (hexed (mp/mp-encode v))))))
+
+;; ---- Protocol Buffers ----
+
+;; A schema with nested, repeated, packed, map, enum and oneof fields.
+(def- schema-text () -> str
+  (cat "syntax = \"proto3\";\r\npackage demo;\r\nenum Color { NONE = 0; RED = 1; BLUE = -5; }\r\nmessage Point { sint32 x = 1; sint64 y = 2; }\r\n"
+       "message Shape {\r\n  string name = 1; repeated Point points = 2; repeated int32 ids = 3; map<string, double> size = 4; Color color = 5;\r\n"
+       "  oneof fill { bytes raw = 6; bool solid = 7; } fixed64 stamp = 8; float ratio = 9; uint64 big = 10; Shape child = 11;\r\n}\r\n"))
+
+;; Wire bytes of one Shape with every field, an unknown field 99, and both members of the oneof, of which the last one counts.
+(def- shape-bytes () -> str
+  (unhex (cat "0a05c3a90d0a22" "12050801108001" "120b10ffffffffffffffffff01" "1a0301ac02" "187f" "220c0a017711000000000000f03f"
+           "28fbffffffffffffffff01" "3202cafe" "3801"
+              "41efcdab8967452301" "4d0000c03f" "50ffffffffffffffffff01" "5a030a017a" "98062a")))
+
+;; Text form and deterministic bytes of a message.
+(def- proto-text ((schema pb/PbSchema) (name str) (b str)) -> str
+  (match (pb/pb-decode-msg schema name b) ((res/Err e) (cat "Err " e))
+    ((res/Ok m) (cat (o/text (pb/pb-to-text schema m)) "\n" (hexed (pb/pb-encode-deterministic schema m))))))
+
+;; Schemas that must be refused.
+(def- bad-schemas () -> (list str)
+  (list "syntax = \"proto3\"; message A { int32 a = 0; }" "syntax = \"proto3\"; message A { int32 a = 19000; }"
+    "syntax = \"proto3\"; message A { int32 a = 1; int32 b = 1; }" "syntax = \"proto3\"; message A { Missing a = 1; }"
+    "syntax = \"proto3\"; enum E { A = 1; }" "syntax = \"proto3\"; message A { map<float, int32> a = 1; }"
+    "syntax = \"proto3\";\r\nmessage A {\r\n  int32 a = ;\r\n}" "message A {"))
+
+;; Protocol Buffers cases.
+(def- proto-cases () -> str
+  (let ((schema (o/must (pb/pb-schema-parse (schema-text)))) (b (shape-bytes)))
+    (cat (o/check "proto varint" (s/bytes-to-hex (pb/pb-encode-varint (pb/pb-u64 0 300))) "ac02")
+      (o/line "proto shape" (proto-text schema "demo.Shape" b))
+      (o/line "proto damage" (sweep (lambda ((x str)) -> str (proto-text schema "demo.Shape" x)) b 0 nil))
+      (o/line "proto absent type" (proto-text schema "demo.Nothing" b))
+      (o/lines (bad-schemas) (lambda ((x str)) -> str (match (pb/pb-schema-parse x) ((res/Ok _) (error (cat "accepted: " x))) ((res/Err e) e)))))))
+
+;; ---- TOML ----
+
+;; A document with every kind of value and table, and CRLF line ends.
+(def- toml-document () -> str
+  (cat "title = \"T \\u00e9 \\t\"\r\nlit = 'C:\\path'\r\n\"quoted key\" = 0x1F\r\na.b.c = 0b101\r\nmin = -9223372036854775808\r\nfloats = [1.5, -0.0, 1e-7, inf, 6.02_2e23]\r\nflag = true\r\n"
+       "at = 1979-05-27T07:32:00.5-08:00\r\nday = 2024-02-29\r\nclock = 07:32:00.999999\r\n\r\n[owner] # note\r\nname = \"\"\"\r\nfirst \\\r\n   joined\r\nlast\"\"\"\r\npoint = { x = 1, y = { z = [] } }\r\n"
+       "\r\n[[item]]\r\nid = 1\r\n[item.sub]\r\nk = 'v'\r\n[[item]]\r\nid = 2\r\n"))
+
+;; Canonical text of a document, which must parse to an equal value.
+(def- toml-text ((src str)) -> str
+  (match (toml/toml-parse src)
+    ((res/Err e) (cat "Err " e))
+    ((res/Ok v) (let ((out (o/must (toml/toml-format v)))) (if (toml/toml-equal? v (o/must (toml/toml-parse out))) (cat "Ok " out)
+                                                             (error (cat "a round trip changes " out)))))))
+
+;; Documents that must be refused.
+(def- bad-toml () -> (list str)
+  (list "a = 1\r\na = 2" "a = 01" "a = 1__0" "a = 9223372036854775808" "a = 1." "a = nan2" "a = \"\\x\"" "a = \"\\ud800\""
+    "a = 'x\r\ny'" "a = \"\"\"open" "a = [1,, 2]" "a = {x = 1,}" "a = 2023-02-29" "a = 24:00:00" "[a]\r\n[a]" "a = 1\r\n[a.b]" "[[a]]\r\n[a]"
+    "a = [1]\r\n[[a]]" "a b = 1" "= 1" "a = " "a = 1 b = 2" "a.b = 1\r\na.b.c = 2" "a = 1\rb = 2" "[a" "a = tru"))
+
+;; ---- Program ----
+
+;; Print every case.
+(def xa-cli-main () -> i64 !io
+  (o/finish
+    (list (cbor-checks (cbor-known) nil) (o/lines (cbor-odd) (lambda ((h str)) -> str (cbor-text (unhex h))))
+      (o/line "cbor damage" (sweep cbor-text (unhex "a5616101616282f97e00fb3ff199999999999a616343010203616464c3a978796165c11a514b67b0") 0 nil))
+      (o/lines (msgpack-inputs) (lambda ((h str)) -> str (msgpack-text (unhex h))))
+      (o/line "msgpack damage" (sweep msgpack-text (unhex "85a16101a16292cb3ff199999999999ac0a163c403010203a164a4c3a97879a165d6ff514b67b0") 0 nil))
+      (proto-cases) (o/line "toml" (toml-text (toml-document))) (o/line "toml damage" (sweep toml-text (toml-document) 0 nil))
+      (o/lines (bad-toml) (lambda ((x str)) -> str (match (toml/toml-parse x) ((res/Ok _) (error (cat "accepted: " x))) ((res/Err e) e)))))))
