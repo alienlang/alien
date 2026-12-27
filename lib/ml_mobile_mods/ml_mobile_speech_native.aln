@@ -23,8 +23,8 @@
     (const-table SP_EXP_C (array u32 7)
       (0x3AB60B61 0x3C088889 0x3D2AAAAB 0x3E2AAAAB 0x3F000000 0x3F800000 0x3F800000))
 
-    ;; Bit-exact cold/tail ampk_exp_f32(x) for non-positive x <= 0 (zero FMA, non-unrolled Horner over n=7).
-    (def- sp_exp ((x f32) (n i64)) -> f32
+    ;; Bit-exact cold/tail ampk_exp_f32(x) for non-positive x <= 0 (zero FMA, non-unrolled Horner over seven coefficients).
+    (def- sp_exp ((x f32)) -> f32
       (if (= (f32-eq x (bits->f32 0)) 1) (return (bits->f32 0x3F800000)))
       (if (= (f32-le x (bits->f32 0xC2CFF1B4)) 1) (return (bits->f32 0)))
       (let* ((magic f32 (bits->f32 0x4B400000))
@@ -32,9 +32,8 @@
              (kf f32 (f32- biased magic))
              (r f32 (f32- (f32- x (f32* kf (bits->f32 0x3F317200))) (f32* kf (bits->f32 0x35BFBE8E))))
              (p f32 (bits->f32 (at SP_EXP_C 0))) (k i64 (- (f32->bits biased) 0x4B400000)) (ci i64 1))
-        (while (< ci n)
-          (if (and (>= ci 0) (< ci 7))
-            (set! p (f32+ (f32* p r) (bits->f32 (at SP_EXP_C ci)))))
+        (while (u< ci 7)
+          (set! p (f32+ (f32* p r) (bits->f32 (at SP_EXP_C ci))))
           (set! ci (+ ci 1)))
         (while (< k -126)
           (set! k (+ k 64)) (set! p (f32* p (bits->f32 (shl 63 23)))))
@@ -54,7 +53,7 @@
                   (if (or (= is_tanh 0) (!= au 0))
                     (let* ((arg f32 (if (= is_tanh 0) (bits->f32 (bit-or ux 0x80000000))
                                         (f32* (bits->f32 0xC0000000) (bits->f32 au))))
-                           (e f32 (call-leaf sp_exp arg 7))
+                           (e f32 (call-leaf sp_exp arg))
                            (q f32 (f32/ (if (= is_tanh 0) (if (= neg 0) one e) (f32- one e)) (f32+ one e))))
                       (put-f32! dst ol (if (and (!= is_tanh 0) (!= neg 0)) (f32-neg q) q))))))))
           (set! l (+ l 1))))

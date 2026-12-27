@@ -2,20 +2,7 @@
 
 ;; Share the log polynomial between speech feature extraction and token filtering.
 (def- xa-mlm-math-e10-log-src ()
-  '(;; Binary32 log odd-power Horner coefficients (0x3DE38E39, 0x3E124925, 0x3E4CCCCD, 0x3EAAAAAB, 1.0).
-    (const-table M_LOG_C (array u32 5)
-      (0x3DE38E39 0x3E124925 0x3E4CCCCD 0x3EAAAAAB 0x3F800000))
-
-    ;; Non-unrolled Horner polynomial over M_LOG_C[0..n).
-    (def- ml_horner_log ((t2 f32) (n i64)) -> f32
-      (let ((poly f32 (bits->f32 (at M_LOG_C 0))) (ci i64 1))
-        (while (< ci n)
-          (if (and (>= ci 0) (< ci 5))
-            (set! poly (f32+ (bits->f32 (at M_LOG_C ci)) (f32* t2 poly))))
-          (set! ci (+ ci 1)))
-        (return poly)))
-
-    ;; Binary32 natural log (exact hex-bit coefficients from ampk_speech_abi.h).
+  '(;; Binary32 natural log (exact hex-bit coefficients from ampk_speech_abi.h).
     (def ampk_math_e10_log_f32 ((x f32)) -> f32
       (let ((ux i64 (f32->bits x)))
         (if (= (bit-and ux 0x7FFFFFFF) 0) (return (bits->f32 0xFF800000)))
@@ -35,7 +22,10 @@
                  (tv f32 (f32/ (f32- f one) (f32+ f one)))
                  (t2 f32 (f32* tv tv))
                  (ef f32 (i64->f32 e))
-                 (poly f32 (call-leaf ml_horner_log t2 5)))
+                 (p1 f32 (f32+ (bits->f32 0x3E124925) (f32* t2 (bits->f32 0x3DE38E39))))
+                 (p2 f32 (f32+ (bits->f32 0x3E4CCCCD) (f32* t2 p1)))
+                 (p3 f32 (f32+ (bits->f32 0x3EAAAAAB) (f32* t2 p2)))
+                 (poly f32 (f32+ one (f32* t2 p3))))
             (return (f32+ (f32+ (f32* ef (bits->f32 0x3F317200))
                                 (f32* (f32* (bits->f32 0x40000000) tv) poly))
                           (f32* ef (bits->f32 0x35BFBE8E))))))))
@@ -57,17 +47,11 @@
         (if (or (!= (bit-and x 0x80000000) 0) (> x 0x7F800000)) (return (bits->f32 0x7FC00000)))
         (return (f32-sqrt f))))
 
-    ;; Private helper: scale positive binary32 p in [0.5, 2.0] by 2^k (handles normal and subnormal k).
+    ;; The exp cutoffs keep k within 64 steps of the normal exponent range.
     (def- m_scale_pow2_f32 ((p f32) (k i64)) -> f32
-      (if (> k 127)
-        (return (f32* (f32* p (bits->f32 (shl 191 23))) (bits->f32 (shl (+ 127 (- k 64)) 23)))))
-      (let ((pk f32 p) (kk i64 k))
-        (if (< kk -126)
-          (let ((s1 f32 (bits->f32 (shl 63 23))))
-            (set! kk (+ kk 64))
-            (set! pk (f32* pk s1))
-            (if (< kk -126) (progn (set! kk (+ kk 64)) (set! pk (f32* pk s1))))))
-        (return (f32* pk (bits->f32 (shl (+ 127 kk) 23))))))
+      (let ((adjust i64 (if (< k -126) 64 -64)))
+        (return (f32* (f32* p (bits->f32 (shl (- 127 adjust) 23)))
+                      (bits->f32 (shl (+ (+ k adjust) 127) 23))))))
 
     ;; Binary32 Cody-Waite + degree-6 Horner exp (zero FMA, exact hex-bit coefficients).
     (def ampk_math_e10_exp_f32 ((x f32)) -> f32
