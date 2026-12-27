@@ -33,13 +33,20 @@
       (res/Ok (make-qroptions version level mode mask limits))
       (res/Err "qr: invalid encode options")))
 
-  ;; Maps an ASCII byte into the 45-character alphabet; other bytes are not representable.
-  (def- alpha-value ((b i64)) -> i64
-    (cond
-      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
-      ((and (fx>= b 65) (fx<= b 90)) (fx- b 55))
-      (t (case b ((32) 36) ((36) 37) ((37) 38) ((42) 39) ((43) 40)
-                 ((45) 41) ((46) 42) ((47) 43) ((58) 44) (else -1)))))
+  ;; Precomputes the 45-character alphabet value plus one for every ASCII byte (zero means not representable).
+  (defmacro qr-alpha-tab128 ()
+    (let ((go (lambda (self i acc)
+                (if (= i 128) (bytes-concat (reverse acc))
+                  (let ((v (cond ((and (>= i 48) (<= i 57)) (- i 48))
+                                 ((and (>= i 65) (<= i 90)) (- i 55))
+                                 ((= i 32) 36) ((= i 36) 37) ((= i 37) 38) ((= i 42) 39)
+                                 ((= i 43) 40) ((= i 45) 41) ((= i 46) 42) ((= i 47) 43)
+                                 ((= i 58) 44) (t -1))))
+                    (self self (+ i 1) (cons (bytes-byte (+ v 1)) acc)))))))
+      (go go 0 nil)))
+
+  ;; Maps a byte into the 45-character alphabet with one table load, defaulting to -1.
+  (def- alpha-value ((b i64)) -> i64 (if (fx< b 128) (fx- (byte (qr-alpha-tab128) b) 1) -1))
 
   ;; Finds the most compact single mode that represents every input byte.
   (def- classify ((s str) (i i64) (mode i64)) -> i64
@@ -63,13 +70,13 @@
           ((and (fx< n (fxshl 1 w)) (fx<= (fx+ (fx+ 4 w) body) (fxshl (q/qrlayout-data layout) 3))) v)
           (t (fit-version (fx+ v 1) last e mode n body lim))))))
 
-  ;; Writes one MSB-first value into the zero-initialized bit stream at a checked cursor.
+  ;; Writes at most 16 MSB-first bits with one u32 store into a zero-filled stream with three slack bytes.
   (def- emit ((o !u8-vec) (p i64) (v i64) (w i64)) -> !u8-vec
-    (if (fx= w 0) o
-      (let* ((j (fxshr p 3)) (free (fx- 8 (fxand p 7))) (k (if (fx< free w) free w))
-             (rem (fx- w k)) (part (fxand (fxshr v rem) (fx- (fxshl 1 k) 1)))
-             (b (fxxor (u8-vec-ref o j) (fxshl part (fx- free k)))))
-        (emit (u8-vec-set o j b) (fx+ p k) v rem))))
+    (let* ((j (fxshr p 3)) (old (u8-vec-ref o j))
+           (x (fxshl v (fx- 24 (fx+ (fxand p 7) w)))))
+      (u8-vec-set-u32 o j
+        (fx+ (fxxor old (fxshr x 16))
+             (fx+ (fxand x 65280) (fxshl (fxand x 255) 16))))))
 
   ;; Emits triplets (10 bits) and the final one/two-digit group (4/7 bits).
   (def- numeric ((s str) (i i64) (p i64) (o !u8-vec)) -> !u8-vec
@@ -91,9 +98,12 @@
         (t (let ((v (fx+ (fx* (alpha-value (byte s i)) 45) (alpha-value (byte s (fx+ i 1))))))
              (alphanumeric s (fx+ i 2) (fx+ p 11) (emit o p v 11)))))))
 
-  ;; Emits exact input bytes, including NUL and non-UTF-8.
-  (def- raw-bytes ((s str) (i i64) (p i64) (o !u8-vec)) -> !u8-vec
-    (if (fx= i (len s)) o (raw-bytes s (fx+ i 1) (fx+ p 8) (emit o p (byte s i) 8))))
+  ;; Carries one nibble between writes because the 12- or 20-bit byte-mode header leaves a four-bit offset.
+  (def- raw-bytes ((s str) (i i64) (j i64) (c i64) (o !u8-vec)) -> !u8-vec
+    (if (fx= i (len s)) (if (fx= i 0) o (u8-vec-set o j c))
+      (let ((b (byte s i)))
+        (raw-bytes s (fx+ i 1) (fx+ j 1) (fxand (fxshl b 4) 255)
+          (u8-vec-set o j (fx+ c (fxshr b 4)))))))
 
   ;; Fills remaining byte-aligned capacity with alternating 0xEC/0x11 pad bytes using 4B u32 SWAR writes.
   ;; Always entered with b = 236 (0xEC), so every 4-byte step writes 0x11EC11EC and preserves b = 236.
@@ -106,9 +116,9 @@
   ;; Writes the header, body, at most four zero terminator bits, and the data padding.
   (def- data-stream ((s str) (mode i64) (v i64) (n i64)) -> str
     (let* ((w (q/qr-count-width mode v)) (p (fx+ 4 w)) (end (fx+ p (body-width mode (len s))))
-           ((o !u8-vec) (emit (emit (u8-vec-make n 0) 0 mode 4) 4 (len s) w)))
+           ((o !u8-vec) (emit (emit (u8-vec-make (fx+ n 3) 0) 0 mode 4) 4 (len s) w)))
       (pad (cond ((fx= mode 1) (numeric s 0 p o)) ((fx= mode 2) (alphanumeric s 0 p o))
-                 (t (raw-bytes s 0 p o)))
+                 (t (raw-bytes s 0 (fxshr p 3) (u8-vec-ref o (fxshr p 3)) o)))
            (fxshr (fx+ end 11) 3) 236 n)))
 
   ;; Strided 4x-unrolled u32-read byte scatter from w[j .. end) into out[slot + k*step] (out param 0 for PWF, 6 GPRs).
