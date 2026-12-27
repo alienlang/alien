@@ -4,8 +4,8 @@
 ;;; Wave 11C: 12 more leaves (UIKit enum plans, text revision, a11y role/traits, deep-link split, presentation +
 ;;; chrome + hero geometry, image cost, batch Q4, scroll sample, color) with exact-transliteration parity oracles.
 ;;; Wave 11N: per-node AM_PROP_* prop state, AmAnimHandle slot table and press feedback vs the removed ObjC state.
-;;; Wave 11Q/12A: gesture, list, z-order, text, photo-key, SF Symbol template-key and nav-transition leaves, with the
-;;; Wave 11H+ driver parts in tests/touch/leaf_s/ios_uikit_leaf_s_fixtures.aln and an SF Symbol table / cache scan.
+;;; Wave 11Q/12A: gesture, list, z-order, text, photo-key, SF Symbol template-key and nav-transition leaves, plus an
+;;; SF Symbol table / cache scan. Driver parts for Waves 11H through 12A live in ios_uikit_leaf_s_fixtures.aln.
 ;;; Wave 12M: LazyList window plan (TOUCH 4.2 surface + coverage), frame geometry, transform operands, anim-tick
 ;;; has-bit drops and host-owned scroll-sample / display-link state, pinned to the real am_lazy_* helpers.
 ;;; Wave 12Q: view slot (fg / tint / restore / font targets), child z counts and the header-owning AMEF cursor.
@@ -16,6 +16,7 @@
 ;;; gate and the am_ios_valid_image_uri shapes it relies on.
 ;;; Wave 13A: ui_i32 prop routes (kind / chrome role / node state gates, text field form props, deferred focus) vs the
 ;;; removed ui_i32 switch + applyTextFieldFormProp over a UIKit write log, ui_unset and the a11y / chrome role bytes.
+;;; Driver parts for Waves 12M through 13A live in ios_uikit_leaf_s_fixtures_d.aln.
 ;;; Wave 13E: AMUIKitNodeMap key index, descendant tint / restore walk step and hot reload delta cap vs the removed
 ;;; probe / erase, walkers and sizing, plus host models (recognizer guard, scroll snaps, refresh bind, clear tint) in
 ;;; tests/touch/leaf_s/ios_uikit_leaf_s_fixtures_b.aln.
@@ -35,6 +36,7 @@
 (import ios_uikit_leaf_s_fixtures :as ufx)
 (import ios_uikit_leaf_s_fixtures_b :as ufxb)
 (import ios_uikit_leaf_s_fixtures_c :as ufxc)
+(import ios_uikit_leaf_s_fixtures_d :as ufxd)
 (import ios_uikit_leaf_s_sheet :as sheet)
 (import ios_view_pool_cases :as pool)
 (import ios_leaf_s_common)
@@ -880,16 +882,16 @@
 (def- uikit-drv-src ((prelude str) (accessibility str)) -> str
   (cat prelude (ufxb/uikit-drv-ref-1) (ufxb/uikit-drv-ref-2) (uikit-drv-ref-3) (uikit-drv-ref-4) (ufx/uikit-drv-ref-5)
        (ufx/uikit-drv-ref-6) (ufxb/uikit-wire-args-c) (ufx/uikit-drv-ref-7) (ufx/uikit-drv-ref-8) (ufx/uikit-drv-ref-9)
-       (ufx/uikit-drv-ref-10) (ufx/uikit-drv-ref-11) (ufx/uikit-drv-ref-12) (ufx/uikit-drv-ref-13)
-       (ufx/uikit-drv-ref-14) (ufx/uikit-drv-ref-15) (ufx/uikit-drv-ref-16) (ufx/uikit-drv-ref-17)
-       (ufx/uikit-drv-ref-18) (ufxb/uikit-drv-ref-19) (ufxb/uikit-drv-ref-20) (ufxb/uikit-drv-ref-21)
+       (ufx/uikit-drv-ref-10) (ufxd/uikit-drv-ref-11) (ufxd/uikit-drv-ref-12) (ufxd/uikit-drv-ref-13)
+       (ufxd/uikit-drv-ref-14) (ufxd/uikit-drv-ref-15) (ufxd/uikit-drv-ref-16) (ufxd/uikit-drv-ref-17)
+       (ufxd/uikit-drv-ref-18) (ufxb/uikit-drv-ref-19) (ufxb/uikit-drv-ref-20) (ufxb/uikit-drv-ref-21)
        (ufxb/uikit-drv-ref-22) (ufxb/uikit-drv-ref-23) (ufxb/uikit-drv-ref-24)
        (ufxb/uikit-drv-ref-25) (ufxb/uikit-drv-ref-26) (ufxc/uikit-drv-ref-27) (ufxc/uikit-drv-ref-28)
        (ufxc/uikit-write-checks) (ufxc/uikit-control-checks) (uikit-effects-checks) accessibility
        (uikit-drv-chk-1) (uikit-drv-chk-2) (uikit-drv-chk-3) (uikit-drv-chk-4) (ufx/uikit-drv-chk-5)
-       (ufx/uikit-drv-chk-6) (ufx/uikit-drv-chk-7) (ufx/uikit-drv-chk-8) (ufx/uikit-drv-chk-9) (ufx/uikit-drv-chk-10)
-       (ufx/uikit-drv-chk-11) (ufx/uikit-drv-chk-12) (ufx/uikit-drv-chk-13) (ufx/uikit-drv-chk-14)
-       (ufx/uikit-drv-chk-15) (ufxb/uikit-drv-chk-16) (ufxb/uikit-drv-chk-17) (ufxb/uikit-drv-chk-18)
+       (ufx/uikit-drv-chk-6) (ufx/uikit-drv-chk-7) (ufx/uikit-drv-chk-8) (ufx/uikit-drv-chk-9) (ufxd/uikit-drv-chk-10)
+       (ufxd/uikit-drv-chk-11) (ufxd/uikit-drv-chk-12) (ufxd/uikit-drv-chk-13) (ufxd/uikit-drv-chk-14)
+       (ufxd/uikit-drv-chk-15) (ufxb/uikit-drv-chk-16) (ufxb/uikit-drv-chk-17) (ufxb/uikit-drv-chk-18)
        (ufxb/uikit-drv-chk-19) (ufxb/uikit-drv-chk-20) (ufxc/uikit-drv-chk-21)))
 
 ;; Build `cmd`, run `run`, require the driver [PASS] line; 0 ok, -1 fail. Prints driver [INFO] lines.
@@ -1207,7 +1209,7 @@
 ;; ui_str routes the UTF-8 bytes of x (the uikit-img-bytes-c lines the parity driver compiles, once) and takes the
 ;; icon / bundle key from x itself, never a second S() decode (which would drop a BOM x keeps).
 (def- img-bytes-pinned ((m str)) -> bool
-  (let ((bc (ufx/uikit-img-bytes-c)))
+  (let ((bc (ufxd/uikit-img-bytes-c)))
     (and (fx>= (s/index-of m bc) 0) (fx= (s/index-of m bc) (s/last-index-of m bc))
          (s/contains m "(uri && am_ios_valid_image_uri(b, bl) ? 4 : 0)")
          (s/contains m "int64_t r = am_uikit_s_img_src(b, bl, f, PS_VAL(n, AM_PROP_IMAGE_FIT));")
