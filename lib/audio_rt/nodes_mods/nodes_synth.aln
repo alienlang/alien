@@ -6,7 +6,7 @@
 ;;; - `lower-polysine`: quarter-wave folded 11th-order odd Taylor sine (< 2e-6 error in f32 over [0, 2*pi)).
 ;;; - `lower-xorshift`: self-healing non-zero xorshift32 noise generator (signed 32-bit wrapped seed).
 ;;; - `lower-adsr`: 4-stage attack/decay/sustain/release envelope generator.
-;;; - `lower-waveshaper`: soft-clip Padé tanh and hard-clip saturating waveshapers.
+;;; - `lower-waveshaper`: soft-clip Pade tanh and hard-clip saturating waveshapers.
 ;;; - `lower-voicebank`: V-voice (multiple of 4) polyphonic synth packed into V/4 f32x4 SIMD128 groups with
 ;;;   independent per-voice pitch (`dt[0..V-1]`) and gate (`gate[0..V-1]`) parameters, PolyBLEP saw, TPT SVF
 ;;;   lowpass, independent per-voice ADSR, and stereo spread, powering workload W3 (`adsp_w3_synth64`).
@@ -15,141 +15,74 @@
     lower-polyblep lower-polysine lower-xorshift lower-adsr lower-waveshaper lower-voicebank)
 
   (import audio_rt.ir :as ir)
+  (import audio_rt.nodes_fft :only (ir-builders ix-x f-x v-x ty-x stmts onto let-f let-v let-t set-f st-f st-v out for
+    stmt splice))
   (import audio_rt.fft_common :as fc)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
 
-  ;; Fused multiply-add when `fused`, else `(a * b) + c`.
-  (def- mac ((fused bool) (ty ir/Ty) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
-    (if fused (ir/XFma ty a b c) (ir/XFBin (ir/FAdd) ty (ir/XFBin (ir/FMul) ty a b) c)))
+  (ir-builders)
 
-  ;; Guarded + denormal-flushed float expression (`flush(guard(u, 0))`).
-  (def- safe-f ((ty ir/Ty) (u ir/Expr)) -> ir/Expr
-    (let ((z (if (ir/ty-vector-p ty) (fc/kf32x4 0.0) (fc/kf32 0.0))))
-      (ir/XFUn (ir/FFlush) ty (ir/XGuard ty u z))))
+  ;; Clamp `x` (NaN becomes `fb`) to `[lo, hi]` in type code `c` (0 = `TF32`, 1 = `TF32x4`).
+  (def- clamp-f ((c i64) (x ir/Expr) (lo f64) (hi f64) (fb f64)) -> ir/Expr
+    (ty-x c (min (max (sel (t= x x) x (con fb)) (con lo)) (con hi))))
 
-  ;; Replace NaN with `fallback` while preserving finite and infinite values for subsequent clamp.
-  (def- denan ((ty ir/Ty) (x ir/Expr) (fb ir/Expr)) -> ir/Expr
-    (ir/XSelect ty (ir/XFCmp (ir/FEq) ty x x) x fb))
+  ;; Bind `<pfx>_r` to the branchless 2-point PolyBLEP residual at the `0 / 1` wrap discontinuity for phase `t-e` in
+  ;; `[0, 1)` and `dt-e > 0`.
+  (def- polyblep ((after (list ir/Stmt)) (fused bool) (c i64) (t-e ir/Expr) (dt-e ir/Expr) (pfx str)) -> (list ir/Stmt)
+    (let* ((one (ty-x c 1.0)) (two (ty-x c 2.0)) (n1 (cat pfx "_u1")) (n2 (cat pfx "_u2")) (nb1 (cat pfx "_b1"))
+           (nb2 (cat pfx "_b2")) (u1 (ir/XVar n1)) (u2 (ir/XVar n2)))
+      (onto after
+        (let-t c n1 (/ t-e dt-e)) (let-t c nb1 (- (- (* two u1) (* u1 u1)) one)) (let-t c n2 (/ (- t-e one) dt-e))
+        (let-t c nb2 (ma fused u2 u2 (ma fused two u2 one)))
+        (let-t c (cat pfx "_r") (sel (t< t-e dt-e) (ir/XVar nb1) (sel (t< (- one dt-e) t-e) (ir/XVar nb2) 0.0))))))
 
-  ;; Clamp `x` (after `denan`) to `[lo, hi]` for scalar `TF32` or vector `TF32x4`.
-  (def- clamp-f ((ty ir/Ty) (x ir/Expr) (lo f64) (hi f64) (fb f64)) -> ir/Expr
-    (let ((elo (if (ir/ty-vector-p ty) (fc/kf32x4 lo) (fc/kf32 lo)))
-          (ehi (if (ir/ty-vector-p ty) (fc/kf32x4 hi) (fc/kf32 hi)))
-          (efb (if (ir/ty-vector-p ty) (fc/kf32x4 fb) (fc/kf32 fb))))
-      (ir/XFBin (ir/FPmin) ty (ir/XFBin (ir/FPmax) ty (denan ty x efb) elo) ehi)))
+  ;; Bind `h_r` to the exact signed-distance PolyBLEP residual at the `0.5` square-wave edge (avoids the
+  ;; `(0.5 - 2^-25) + 0.5 == 1.0f` wraparound ambiguity by selecting pre-edge vs post-edge from the original `ph < 0.5`).
+  (def- polyblep-half ((after (list ir/Stmt)) (fused bool) (ph-e ir/Expr) (dt-e ir/Expr)) -> (list ir/Stmt)
+    (onto after
+      (let-f "h_d" (- ph-e 0.5)) (let-f "h_u" (/ "h_d" dt-e))
+      ;; Pre-edge (`ph < 0.5` and `0.5 - ph < dt`): `u in (-1, 0)`, residual `u*u + 2*u + 1`.
+      (let-f "h_pre" (ma fused "h_u" "h_u" (ma fused 2.0 "h_u" 1.0)))
+      ;; Post-edge (`ph >= 0.5` and `ph - 0.5 < dt`): `u in [0, 1)`, residual `2*u - u*u - 1`.
+      (let-f "h_pst" (- (- (* 2.0 "h_u") (* "h_u" "h_u")) 1.0))
+      (let-f "h_r" (sel (f< ph-e 0.5) (sel (f< (- 0.5 ph-e) dt-e) "h_pre" 0.0) (sel (f< "h_d" dt-e) "h_pst" 0.0)))))
 
-  ;; Branchless 2-point PolyBLEP residual at the `0 / 1` wrap discontinuity for phase `t` in `[0, 1)` and `dt > 0`.
-  (def- polyblep-expr ((fused bool) (ty ir/Ty) (t-e ir/Expr) (dt-e ir/Expr) (pfx str)) -> (pair (list ir/Stmt) ir/Expr)
-    (let* ((one (if (ir/ty-vector-p ty) (fc/kf32x4 1.0) (fc/kf32 1.0)))
-           (zero (if (ir/ty-vector-p ty) (fc/kf32x4 0.0) (fc/kf32 0.0)))
-           (two (if (ir/ty-vector-p ty) (fc/kf32x4 2.0) (fc/kf32 2.0)))
-           (n1 (cat pfx "_u1")) (n2 (cat pfx "_u2"))
-           (nb1 (cat pfx "_b1")) (nb2 (cat pfx "_b2")) (no (cat pfx "_r"))
-           (ss (list
-                 (ir/SLet n1 ty (ir/XFBin (ir/FDiv) ty t-e dt-e))
-                 (ir/SLet nb1 ty (ir/XFBin (ir/FSub) ty
-                                   (ir/XFBin (ir/FSub) ty (ir/XFBin (ir/FMul) ty two (ir/XVar n1))
-                                             (ir/XFBin (ir/FMul) ty (ir/XVar n1) (ir/XVar n1)))
-                                   one))
-                 (ir/SLet n2 ty (ir/XFBin (ir/FDiv) ty (ir/XFBin (ir/FSub) ty t-e one) dt-e))
-                 (ir/SLet nb2 ty (mac fused ty (ir/XVar n2) (ir/XVar n2)
-                                      (mac fused ty two (ir/XVar n2) one)))
-                 (ir/SLet no ty
-                   (ir/XSelect ty (ir/XFCmp (ir/FLt) ty t-e dt-e) (ir/XVar nb1)
-                     (ir/XSelect ty (ir/XFCmp (ir/FLt) ty (ir/XFBin (ir/FSub) ty one dt-e) t-e)
-                                 (ir/XVar nb2) zero))))))
-      (cons ss (ir/XVar no))))
+  ;; Load and clamp the oscillator phase `ph` (state `st`) and increment `dt` (parameter `dt-pid`).
+  (def- osc-load ((after (list ir/Stmt)) (st str) (dt-pid i64)) -> (list ir/Stmt)
+    (onto after
+      (let-f "ph" (clamp-f 0 (f-x (ld st 0)) 0.0 0.99999994 0.0))
+      (let-f "dt" (clamp-f 0 (fc/ld-param dt-pid) 0.000001 0.45 0.01))))
 
-  ;; Exact signed-distance PolyBLEP residual at the `0.5` square-wave edge (avoids `(0.5 - 2^-25) + 0.5 == 1.0f`
-  ;; wraparound ambiguity by selecting pre-edge vs post-edge directly from the original `ph < 0.5` predicate).
-  (def- polyblep-half-expr ((fused bool) (ph-e ir/Expr) (dt-e ir/Expr)) -> (pair (list ir/Stmt) ir/Expr)
-    (let* ((f32 (ir/TF32))
-           (ss (list
-                 (ir/SLet "h_d" f32 (ir/XFBin (ir/FSub) f32 ph-e (fc/kf32 0.5)))
-                 (ir/SLet "h_u" f32 (ir/XFBin (ir/FDiv) f32 (ir/XVar "h_d") dt-e))
-                 ;; Pre-edge (`ph < 0.5` and `0.5 - ph < dt`): `u in (-1, 0)`, residual `u*u + 2*u + 1`.
-                 (ir/SLet "h_pre" f32 (mac fused f32 (ir/XVar "h_u") (ir/XVar "h_u")
-                                           (mac fused f32 (fc/kf32 2.0) (ir/XVar "h_u") (fc/kf32 1.0))))
-                 ;; Post-edge (`ph >= 0.5` and `ph - 0.5 < dt`): `u in [0, 1)`, residual `2*u - u*u - 1`.
-                 (ir/SLet "h_pst" f32 (ir/XFBin (ir/FSub) f32
-                                        (ir/XFBin (ir/FSub) f32 (ir/XFBin (ir/FMul) f32 (fc/kf32 2.0) (ir/XVar "h_u"))
-                                                  (ir/XFBin (ir/FMul) f32 (ir/XVar "h_u") (ir/XVar "h_u")))
-                                        (fc/kf32 1.0)))
-                 (ir/SLet "h_r" f32
-                   (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 ph-e (fc/kf32 0.5))
-                     (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (ir/XFBin (ir/FSub) f32 (fc/kf32 0.5) ph-e) dt-e)
-                                 (ir/XVar "h_pre") (fc/kf32 0.0))
-                     (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (ir/XVar "h_d") dt-e)
-                                 (ir/XVar "h_pst") (fc/kf32 0.0)))))))
-      (cons ss (ir/XVar "h_r"))))
+  ;; Advance the wrapped oscillator phase in `st` and output `y`.
+  (def- osc-step ((st str)) -> (list ir/Stmt)
+    (stmts
+      (let-f "phn0" (+ "ph" "dt")) (let-f "phn" (safe (sel (f< "phn0" 1.0) "phn0" (- "phn0" 1.0))))
+      (st-f st 0 "phn") (out 0 "y")))
 
   ;; Lower `NPolyBlep wave dt-pid` (`wave`: 0=PolyBLEP saw, 1=PolyBLEP square, 2=piecewise-linear triangle).
   (def lower-polyblep ((fused bool) (st str) (wave i64) (dt-pid i64)) -> (list ir/Stmt)
-    (let* ((f32 (ir/TF32))
-           (init (list
-                   (ir/SLet "ph" f32 (clamp-f f32 (ir/XLoad f32 st (ir/IConst 0)) 0.0 0.99999994 0.0))
-                   (ir/SLet "dt" f32 (clamp-f f32 (fc/ld-param dt-pid) 0.000001 0.45 0.01))))
-           (bp1 (polyblep-expr fused f32 (ir/XVar "ph") (ir/XVar "dt") "pb1"))
-           (out-ss
-             (cond
-               ((fx= wave 0)
-                (append (car bp1)
-                        (list (ir/SLet "y" f32
-                                (ir/XFBin (ir/FSub) f32 (mac fused f32 (fc/kf32 2.0) (ir/XVar "ph") (fc/kf32 -1.0))
-                                          (cdr bp1))))))
-               ((fx= wave 1)
-                (let ((bp2 (polyblep-half-expr fused (ir/XVar "ph") (ir/XVar "dt"))))
-                  (append (car bp1)
-                          (append (car bp2)
-                                  (list (ir/SLet "raw" f32
-                                          (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (ir/XVar "ph") (fc/kf32 0.5))
-                                                      (fc/kf32 1.0) (fc/kf32 -1.0)))
-                                        (ir/SLet "y" f32
-                                          (ir/XFBin (ir/FSub) f32
-                                            (ir/XFBin (ir/FAdd) f32 (ir/XVar "raw") (cdr bp1))
-                                            (cdr bp2))))))))
-               (t
-                (list (ir/SLet "y" f32
-                        (ir/XFBin (ir/FSub) f32 (fc/kf32 1.0)
-                          (ir/XFBin (ir/FMul) f32 (fc/kf32 4.0)
-                            (ir/XFUn (ir/FAbs) f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "ph") (fc/kf32 0.5))))))))))
-           (adv (list
-                  (ir/SLet "phn0" f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "ph") (ir/XVar "dt")))
-                  (ir/SLet "phn" f32
-                    (safe-f f32 (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (ir/XVar "phn0") (fc/kf32 1.0))
-                                            (ir/XVar "phn0")
-                                            (ir/XFBin (ir/FSub) f32 (ir/XVar "phn0") (fc/kf32 1.0)))))
-                  (ir/SStore f32 st (ir/IConst 0) (ir/XVar "phn"))
-                  (ir/SOut 0 (ir/XVar "y")))))
-      (append init (append out-ss adv))))
+    (let* ((ph (ir/XVar "ph")) (dt (ir/XVar "dt")) (adv (osc-step st)))
+      (osc-load
+        (case wave
+          (0 (onto adv (polyblep fused 0 ph dt "pb1") (let-f "y" (- (ma fused 2.0 "ph" -1.0) "pb1_r"))))
+          (1 (onto adv
+               (polyblep fused 0 ph dt "pb1") (polyblep-half fused ph dt) (let-f "raw" (sel (f< "ph" 0.5) 1.0 -1.0))
+               (let-f "y" (- (+ "raw" "pb1_r") "h_r"))))
+          (else (onto adv (let-f "y" (- 1.0 (* 4.0 (abs (- "ph" 0.5))))))))
+        st dt-pid)))
 
   ;; Lower `NPolySine dt-pid`: quarter-wave fold into `[0, pi/2]` and 11th-order odd Taylor sine (< 2e-6 error in f32).
   (def lower-polysine ((fused bool) (st str) (dt-pid i64)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)))
-      (list
-        (ir/SLet "ph" f32 (clamp-f f32 (ir/XLoad f32 st (ir/IConst 0)) 0.0 0.99999994 0.0))
-        (ir/SLet "dt" f32 (clamp-f f32 (fc/ld-param dt-pid) 0.000001 0.45 0.01))
-        (ir/SLet "sgn" f32 (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (ir/XVar "ph") (fc/kf32 0.5)) (fc/kf32 1.0) (fc/kf32 -1.0)))
-        (ir/SLet "q" f32 (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (ir/XVar "ph") (fc/kf32 0.5))
-                                     (ir/XVar "ph") (ir/XFBin (ir/FSub) f32 (ir/XVar "ph") (fc/kf32 0.5))))
-        (ir/SLet "qa" f32 (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (ir/XVar "q") (fc/kf32 0.25))
-                                      (ir/XVar "q") (ir/XFBin (ir/FSub) f32 (fc/kf32 0.5) (ir/XVar "q"))))
-        (ir/SLet "z" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "qa") (fc/kf32 6.283185307179586)))
-        (ir/SLet "z2" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "z") (ir/XVar "z")))
-        ;; 11th-order Taylor Horner: z * (1 - z2/6 + z4/120 - z6/5040 + z8/362880 - z10/39916800)
-        (ir/SLet "p0" f32 (mac fused f32 (ir/XVar "z2") (fc/kf32 -2.505210838544172e-8) (fc/kf32 2.7557319223985893e-6)))
-        (ir/SLet "p1" f32 (mac fused f32 (ir/XVar "z2") (ir/XVar "p0") (fc/kf32 -1.984126984126984e-4)))
-        (ir/SLet "p2" f32 (mac fused f32 (ir/XVar "z2") (ir/XVar "p1") (fc/kf32 8.333333333333333e-3)))
-        (ir/SLet "p3" f32 (mac fused f32 (ir/XVar "z2") (ir/XVar "p2") (fc/kf32 -1.6666666666666666e-1)))
-        (ir/SLet "p4" f32 (mac fused f32 (ir/XVar "z2") (ir/XVar "p3") (fc/kf32 1.0)))
-        (ir/SLet "y" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "sgn") (ir/XFBin (ir/FMul) f32 (ir/XVar "z") (ir/XVar "p4"))))
-        (ir/SLet "phn0" f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "ph") (ir/XVar "dt")))
-        (ir/SLet "phn" f32
-          (safe-f f32 (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (ir/XVar "phn0") (fc/kf32 1.0))
-                                  (ir/XVar "phn0") (ir/XFBin (ir/FSub) f32 (ir/XVar "phn0") (fc/kf32 1.0)))))
-        (ir/SStore f32 st (ir/IConst 0) (ir/XVar "phn"))
-        (ir/SOut 0 (ir/XVar "y")))))
+    (onto (osc-step st)
+      (osc-load st dt-pid) (let-f "sgn" (sel (f< "ph" 0.5) 1.0 -1.0))
+      (let-f "q" (sel (f< "ph" 0.5) "ph" (- "ph" 0.5))) (let-f "qa" (sel (f< "q" 0.25) "q" (- 0.5 "q")))
+      (let-f "z" (* "qa" 6.283185307179586)) (let-f "z2" (* "z" "z"))
+      ;; 11th-order Taylor Horner: z * (1 - z2/6 + z4/120 - z6/5040 + z8/362880 - z10/39916800)
+      (let-f "p0" (ma fused "z2" -2.505210838544172e-8 2.7557319223985893e-6))
+      (let-f "p1" (ma fused "z2" "p0" -1.984126984126984e-4)) (let-f "p2" (ma fused "z2" "p1" 8.333333333333333e-3))
+      (let-f "p3" (ma fused "z2" "p2" -1.6666666666666666e-1)) (let-f "p4" (ma fused "z2" "p3" 1.0))
+      (let-f "y" (* "sgn" (* "z" "p4")))))
 
   ;; Lower `NXorshift seed` using 1-element `EI32` state `st` (signed 32-bit wrapped seed, self-heals from 0).
   (def lower-xorshift ((st str) (seed i64)) -> (list ir/Stmt)
@@ -166,159 +99,91 @@
         (ir/SStore i32 st (ir/IConst 0) (ir/XVar "x4"))
         (ir/SOut 0 (ir/XFBin (ir/FMul) f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "x4")) (fc/kf32 4.656612873077393e-10))))))
 
-  ;; Shared branchless ADSR step update for scalar `TF32` or vector `TF32x4`.
+  ;; Shared branchless ADSR step update in type code `c` (0 = `TF32`, 1 = `TF32x4`), binding `<pfx>_en` and `<pfx>_sn`.
   ;; Stages: `0 = idle`, `1 = attack`, `2 = decay`, `3 = sustain`, `4 = release`.
-  (def- adsr-step-stmts ((ty ir/Ty) (env-e ir/Expr) (stg-e ir/Expr) (gate-e ir/Expr)
-                         (atk-e ir/Expr) (dec-e ir/Expr) (sus-e ir/Expr) (rel-e ir/Expr) (pfx str))
-      -> (list ir/Stmt)
-    (let* ((z (if (ir/ty-vector-p ty) (fc/kf32x4 0.0) (fc/kf32 0.0)))
-           (half (if (ir/ty-vector-p ty) (fc/kf32x4 0.5) (fc/kf32 0.5)))
-           (one (if (ir/ty-vector-p ty) (fc/kf32x4 1.0) (fc/kf32 1.0)))
-           (two (if (ir/ty-vector-p ty) (fc/kf32x4 2.0) (fc/kf32 2.0)))
-           (three (if (ir/ty-vector-p ty) (fc/kf32x4 3.0) (fc/kf32 3.0)))
-           (four (if (ir/ty-vector-p ty) (fc/kf32x4 4.0) (fc/kf32 4.0)))
-           (mt (if (ir/ty-vector-p ty) (ir/TMask4) (ir/TMask)))
-           (v-go (cat pfx "_go")) (v-s0 (cat pfx "_s0")) (v-e1 (cat pfx "_e1"))
-           (v-e2 (cat pfx "_e2")) (v-e4 (cat pfx "_e4"))
-           (v-en (cat pfx "_en")) (v-sn (cat pfx "_sn")))
-      (list
-        (ir/SLet v-go mt (ir/XFCmp (ir/FLt) ty half gate-e))
-        (ir/SLet v-s0 ty
-          (ir/XSelect ty (ir/XVar v-go)
-            (ir/XSelect ty (ir/XFCmp (ir/FEq) ty stg-e z) one
-              (ir/XSelect ty (ir/XFCmp (ir/FEq) ty stg-e four) one stg-e))
-            (ir/XSelect ty (ir/XFCmp (ir/FEq) ty stg-e z) z four)))
-        (ir/SLet v-e1 ty (ir/XFBin (ir/FAdd) ty env-e atk-e))
-        (ir/SLet v-e2 ty (ir/XFBin (ir/FSub) ty env-e dec-e))
-        (ir/SLet v-e4 ty (ir/XFBin (ir/FSub) ty env-e rel-e))
-        (ir/SLet v-en ty
-          (safe-f ty
-            (ir/XSelect ty (ir/XFCmp (ir/FEq) ty (ir/XVar v-s0) one)
-              (ir/XFBin (ir/FPmin) ty (ir/XVar v-e1) one)
-              (ir/XSelect ty (ir/XFCmp (ir/FEq) ty (ir/XVar v-s0) two)
-                (ir/XFBin (ir/FPmax) ty (ir/XVar v-e2) sus-e)
-                (ir/XSelect ty (ir/XFCmp (ir/FEq) ty (ir/XVar v-s0) three)
-                  sus-e
-                  (ir/XSelect ty (ir/XFCmp (ir/FEq) ty (ir/XVar v-s0) four)
-                    (ir/XFBin (ir/FPmax) ty (ir/XVar v-e4) z)
-                    z))))))
-        (ir/SLet v-sn ty
-          (safe-f ty
-            (ir/XSelect ty (ir/XFCmp (ir/FEq) ty (ir/XVar v-s0) one)
-              (ir/XSelect ty (ir/XFCmp (ir/FLe) ty one (ir/XVar v-e1)) two one)
-              (ir/XSelect ty (ir/XFCmp (ir/FEq) ty (ir/XVar v-s0) two)
-                (ir/XSelect ty (ir/XFCmp (ir/FLe) ty (ir/XVar v-e2) sus-e) three two)
-                (ir/XSelect ty (ir/XFCmp (ir/FEq) ty (ir/XVar v-s0) four)
-                  (ir/XSelect ty (ir/XFCmp (ir/FLe) ty (ir/XVar v-e4) z) z four)
-                  (ir/XVar v-s0)))))))))
+  (def- adsr-step ((after (list ir/Stmt)) (c i64) (env-e ir/Expr) (stg-e ir/Expr) (gate-e ir/Expr) (atk-e ir/Expr)
+                   (dec-e ir/Expr) (sus-e ir/Expr) (rel-e ir/Expr) (pfx str)) -> (list ir/Stmt)
+    (let* ((z (ty-x c 0.0)) (one (ty-x c 1.0)) (two (ty-x c 2.0)) (three (ty-x c 3.0)) (four (ty-x c 4.0))
+           (v-go (cat pfx "_go")) (v-s0 (cat pfx "_s0")) (v-e1 (cat pfx "_e1")) (v-e2 (cat pfx "_e2"))
+           (v-e4 (cat pfx "_e4")) (s0 (ir/XVar v-s0)) (e1 (ir/XVar v-e1)) (e2 (ir/XVar v-e2)) (e4 (ir/XVar v-e4))
+           (atk-p (ty-x c (t= s0 one))) (dec-p (ty-x c (t= s0 two))) (rel-p (ty-x c (t= s0 four))))
+      (onto after
+        (stmt (ir/SLet v-go (if (fx= c 1) (ir/TMask4) (ir/TMask)) (ty-x c (t< 0.5 gate-e))))
+        (let-t c v-s0 (sel (ir/XVar v-go) (sel (t= stg-e z) one (sel (t= stg-e four) one stg-e)) (sel (t= stg-e z) z four)))
+        (let-t c v-e1 (+ env-e atk-e)) (let-t c v-e2 (- env-e dec-e)) (let-t c v-e4 (- env-e rel-e))
+        (let-t c (cat pfx "_en")
+          (safe (sel atk-p (min e1 one) (sel dec-p (max e2 sus-e) (sel (t= s0 three) sus-e (sel rel-p (max e4 z) z))))))
+        (let-t c (cat pfx "_sn")
+          (safe (sel atk-p (sel (t<= one e1) two one)
+                     (sel dec-p (sel (t<= e2 sus-e) three two) (sel rel-p (sel (t<= e4 z) z four) s0))))))))
 
   ;; Lower `NAdsr gate-pid atk-pid dec-pid sus-pid rel-pid` using 2-float state `st` `[env, stage]`.
   (def lower-adsr ((st str) (gate-p i64) (atk-p i64) (dec-p i64) (sus-p i64) (rel-p i64)) -> (list ir/Stmt)
-    (let* ((f32 (ir/TF32))
-           (pre (list
-                  (ir/SLet "env" f32 (clamp-f f32 (ir/XLoad f32 st (ir/IConst 0)) 0.0 1.0 0.0))
-                  (ir/SLet "stg" f32 (clamp-f f32 (ir/XLoad f32 st (ir/IConst 1)) 0.0 4.0 0.0))
-                  (ir/SLet "gt" f32 (clamp-f f32 (fc/ld-param gate-p) 0.0 1.0 0.0))
-                  (ir/SLet "ak" f32 (clamp-f f32 (fc/ld-param atk-p) 0.00001 1.0 0.01))
-                  (ir/SLet "dc" f32 (clamp-f f32 (fc/ld-param dec-p) 0.00001 1.0 0.005))
-                  (ir/SLet "su" f32 (clamp-f f32 (fc/ld-param sus-p) 0.0 1.0 0.7))
-                  (ir/SLet "rl" f32 (clamp-f f32 (fc/ld-param rel-p) 0.00001 1.0 0.005))))
-           (body (adsr-step-stmts f32 (ir/XVar "env") (ir/XVar "stg") (ir/XVar "gt")
-                                  (ir/XVar "ak") (ir/XVar "dc") (ir/XVar "su") (ir/XVar "rl") "ad"))
-           (post (list
-                   (ir/SStore f32 st (ir/IConst 0) (ir/XVar "ad_en"))
-                   (ir/SStore f32 st (ir/IConst 1) (ir/XVar "ad_sn"))
-                   (ir/SOut 0 (ir/XVar "ad_en")))))
-      (append pre (append body post))))
+    (stmts
+      (let-f "env" (clamp-f 0 (f-x (ld st 0)) 0.0 1.0 0.0)) (let-f "stg" (clamp-f 0 (f-x (ld st 1)) 0.0 4.0 0.0))
+      (let-f "gt" (clamp-f 0 (fc/ld-param gate-p) 0.0 1.0 0.0)) (let-f "ak" (clamp-f 0 (fc/ld-param atk-p) 0.00001 1.0 0.01))
+      (let-f "dc" (clamp-f 0 (fc/ld-param dec-p) 0.00001 1.0 0.005)) (let-f "su" (clamp-f 0 (fc/ld-param sus-p) 0.0 1.0 0.7))
+      (let-f "rl" (clamp-f 0 (fc/ld-param rel-p) 0.00001 1.0 0.005))
+      (adsr-step 0 (ir/XVar "env") (ir/XVar "stg") (ir/XVar "gt") (ir/XVar "ak") (ir/XVar "dc") (ir/XVar "su") (ir/XVar "rl") "ad")
+      (st-f st 0 "ad_en") (st-f st 1 "ad_sn") (out 0 "ad_en")))
 
-  ;; Lower `NWaveshaper chans drive-pid mode` (`mode`: 0=Padé soft-clip tanh, 1=hard-clip [-1, 1]).
+  ;; Lower `NWaveshaper chans drive-pid mode` (`mode`: 0=Pade soft-clip tanh, 1=hard-clip [-1, 1]).
   (def lower-waveshaper ((fused bool) (chans i64) (drive-pid i64) (mode i64)) -> (list ir/Stmt)
-    (cons (ir/SLet "drv" (ir/TF32) (clamp-f (ir/TF32) (fc/ld-param drive-pid) 0.1 20.0 1.0))
-          (ws-chans fused 0 chans mode nil)))
+    (stmts (let-f "drv" (clamp-f 0 (fc/ld-param drive-pid) 0.1 20.0 1.0)) (ws-chans fused (fx- chans 1) mode)))
 
-  ;; Emit waveshaper outputs for channels `c .. chans - 1`.
-  (def- ws-chans ((fused bool) (c i64) (chans i64) (mode i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
-    (if (fx>= c chans) acc
-      (let* ((f32 (ir/TF32)) (un (cat "u" (str c))) (u2n (cat "u2_" (str c)))
-             (ss (if (fx= mode 1)
-                   (list (ir/SOut c (clamp-f f32 (ir/XFBin (ir/FMul) f32 (ir/XIn c) (ir/XVar "drv")) -1.0 1.0 0.0)))
-                   (list (ir/SLet un f32 (clamp-f f32 (ir/XFBin (ir/FMul) f32 (ir/XIn c) (ir/XVar "drv")) -3.0 3.0 0.0))
-                         (ir/SLet u2n f32 (ir/XFBin (ir/FMul) f32 (ir/XVar un) (ir/XVar un)))
-                         (ir/SOut c (ir/XFBin (ir/FDiv) f32
-                                      (ir/XFBin (ir/FMul) f32 (ir/XVar un) (ir/XFBin (ir/FAdd) f32 (fc/kf32 27.0) (ir/XVar u2n)))
-                                      (mac fused f32 (fc/kf32 9.0) (ir/XVar u2n) (fc/kf32 27.0))))))))
-        (ws-chans fused (fx+ c 1) chans mode (append acc ss)))))
+  ;; Emit waveshaper outputs for channels `0 .. c` in front of `after`.
+  (def- ws-chans ((after (list ir/Stmt)) (fused bool) (c i64) (mode i64)) -> (list ir/Stmt)
+    (if (fx< c 0)
+      after
+      (let* ((un (cat "u" (str c))) (u2n (cat "u2_" (str c))) (u (ir/XVar un)) (u2 (ir/XVar u2n)) (x (f-x (* (ir/XIn c) "drv"))))
+        (ws-chans
+          (if (fx= mode 1)
+            (onto after (out c (clamp-f 0 x -1.0 1.0 0.0)))
+            (onto after
+              (let-f un (clamp-f 0 x -3.0 3.0 0.0)) (let-f u2n (* u u))
+              (out c (/ (* u (+ 27.0 u2)) (ma fused 9.0 u2 27.0)))))
+          fused (fx- c 1) mode))))
 
   ;; Lower `NVoiceBank`: true `voices`-voice polyphonic synth packed into `voices/4` `f32x4` SIMD128 groups.
   ;; Each voice `v` (`0 .. V-1`) has its OWN independent pitch increment `g_params[dt-base + v]` and independent
   ;; gate `g_params[gate-base + v]`, addressable by `param_set` or sample-accurate events (driven by
   ;; `audio_rt.voice_alloc`). State `st` (`5 * V` floats): `[0..V)` ph, `[V..2V)` ic1, `[2V..3V)` ic2,
   ;; `[3V..4V)` env, `[4V..5V)` stage. Even lanes route to L, odd lanes to R (normalized by `2 / V`).
-  (def lower-voicebank ((fused bool) (st str) (voices i64)
-                        (dt-base i64) (gate-base i64) (g-p i64) (k-p i64)
+  (def lower-voicebank ((fused bool) (st str) (voices i64) (dt-base i64) (gate-base i64) (g-p i64) (k-p i64)
                         (atk-p i64) (dec-p i64) (sus-p i64) (rel-p i64)) -> (list ir/Stmt)
-    (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4))
-           (ng (fx/ voices 4))
-           (idx0 (ir/IMulc 4 (ir/IVar "vg")))
-           (idx1 (ir/IAdd idx0 (ir/IConst voices)))
-           (idx2 (ir/IAdd idx0 (ir/IConst (fx* 2 voices))))
-           (idx3 (ir/IAdd idx0 (ir/IConst (fx* 3 voices))))
-           (idx4 (ir/IAdd idx0 (ir/IConst (fx* 4 voices))))
-           (idx-dt (ir/IAdd idx0 (ir/IConst dt-base)))
-           (idx-gt (ir/IAdd idx0 (ir/IConst gate-base)))
-           (norm (fe/f32-round (f64/ 2.0 (f64 voices))))
-           (bp (polyblep-expr fused v4 (ir/XVar "ph") (ir/XVar "dtv") "vp"))
-           (ad (adsr-step-stmts v4 (ir/XVar "ev") (ir/XVar "sv") (ir/XVar "gtv")
-                                (ir/XVar "akv") (ir/XVar "dcv") (ir/XVar "suv") (ir/XVar "rlv") "va"))
-           (loop-body
-             (append
-               (list
-                 (ir/SLet "ph" v4 (clamp-f v4 (ir/XLoad v4 st idx0) 0.0 0.99999994 0.0))
-                 (ir/SLet "dtv" v4 (clamp-f v4 (ir/XLoad v4 "g_params" idx-dt) 0.000001 0.45 0.005))
-                 (ir/SLet "gtv" v4 (clamp-f v4 (ir/XLoad v4 "g_params" idx-gt) 0.0 1.0 0.0)))
-               (append
-                 (car bp)
-                 (append
-                   (list
-                     (ir/SLet "saw" v4 (ir/XFBin (ir/FSub) v4 (mac fused v4 (fc/kf32x4 2.0) (ir/XVar "ph") (fc/kf32x4 -1.0)) (cdr bp)))
-                     (ir/SLet "phn0" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "ph") (ir/XVar "dtv")))
-                     (ir/SStore v4 st idx0
-                       (safe-f v4 (ir/XSelect v4 (ir/XFCmp (ir/FLt) v4 (ir/XVar "phn0") (fc/kf32x4 1.0))
-                                              (ir/XVar "phn0") (ir/XFBin (ir/FSub) v4 (ir/XVar "phn0") (fc/kf32x4 1.0)))))
-                     (ir/SLet "i1" v4 (ir/XLoad v4 st idx1))
-                     (ir/SLet "i2" v4 (ir/XLoad v4 st idx2))
-                     (ir/SLet "v3" v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "saw") (ir/XVar "i2")))
-                     (ir/SLet "v1" v4 (mac fused v4 (ir/XVar "a1") (ir/XVar "i1") (ir/XFBin (ir/FMul) v4 (ir/XVar "a2") (ir/XVar "v3"))))
-                     (ir/SLet "v2" v4 (mac fused v4 (ir/XVar "a2") (ir/XVar "i1") (mac fused v4 (ir/XVar "a3") (ir/XVar "v3") (ir/XVar "i2"))))
-                     (ir/SStore v4 st idx1 (safe-f v4 (ir/XFBin (ir/FSub) v4 (ir/XFBin (ir/FMul) v4 (fc/kf32x4 2.0) (ir/XVar "v1")) (ir/XVar "i1"))))
-                     (ir/SStore v4 st idx2 (safe-f v4 (ir/XFBin (ir/FSub) v4 (ir/XFBin (ir/FMul) v4 (fc/kf32x4 2.0) (ir/XVar "v2")) (ir/XVar "i2"))))
-                     (ir/SLet "ev" v4 (clamp-f v4 (ir/XLoad v4 st idx3) 0.0 1.0 0.0))
-                     (ir/SLet "sv" v4 (clamp-f v4 (ir/XLoad v4 st idx4) 0.0 4.0 0.0)))
-                   (append
-                     ad
-                     (list
-                       (ir/SStore v4 st idx3 (ir/XVar "va_en"))
-                       (ir/SStore v4 st idx4 (ir/XVar "va_sn"))
-                       (ir/SLet "vo" v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "v2") (ir/XVar "va_en")))
-                       (ir/SSet "accL" (ir/XFBin (ir/FAdd) f32 (ir/XVar "accL")
-                                         (ir/XFBin (ir/FAdd) f32 (ir/XExtract v4 0 (ir/XVar "vo"))
-                                                   (ir/XExtract v4 2 (ir/XVar "vo")))))
-                       (ir/SSet "accR" (ir/XFBin (ir/FAdd) f32 (ir/XVar "accR")
-                                         (ir/XFBin (ir/FAdd) f32 (ir/XExtract v4 1 (ir/XVar "vo"))
-                                                   (ir/XExtract v4 3 (ir/XVar "vo"))))))))))))
-      (list
-      (ir/SLet "gv" v4 (ir/XSplat v4 (clamp-f f32 (fc/ld-param g-p) 0.0001 4.0 0.25)))
-      (ir/SLet "kv" v4 (ir/XSplat v4 (clamp-f f32 (fc/ld-param k-p) 0.01 4.0 0.7)))
-      (ir/SLet "a1" v4 (ir/XFBin (ir/FDiv) v4 (fc/kf32x4 1.0)
-                         (mac fused v4 (ir/XVar "gv") (ir/XFBin (ir/FAdd) v4 (ir/XVar "gv") (ir/XVar "kv")) (fc/kf32x4 1.0))))
-      (ir/SLet "a2" v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "gv") (ir/XVar "a1")))
-      (ir/SLet "a3" v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "gv") (ir/XVar "a2")))
-      (ir/SLet "akv" v4 (ir/XSplat v4 (clamp-f f32 (fc/ld-param atk-p) 0.00001 1.0 0.01)))
-      (ir/SLet "dcv" v4 (ir/XSplat v4 (clamp-f f32 (fc/ld-param dec-p) 0.00001 1.0 0.002)))
-      (ir/SLet "suv" v4 (ir/XSplat v4 (clamp-f f32 (fc/ld-param sus-p) 0.0 1.0 0.7)))
-      (ir/SLet "rlv" v4 (ir/XSplat v4 (clamp-f f32 (fc/ld-param rel-p) 0.00001 1.0 0.002)))
-      (ir/SLet "accL" f32 (fc/kf32 0.0))
-      (ir/SLet "accR" f32 (fc/kf32 0.0))
-      (ir/SFor "vg" ng loop-body)
-      (ir/SOut 0 (ir/XFBin (ir/FMul) f32 (ir/XVar "accL") (fc/kf32 norm)))
-      (ir/SOut 1 (ir/XFBin (ir/FMul) f32 (ir/XVar "accR") (fc/kf32 norm)))))))
+    (let* ((ng (fx/ voices 4)) (idx0 (ix-x (* 4 "vg"))) (idx1 (ix-x (+ idx0 (ir/IConst voices))))
+           (idx2 (ix-x (+ idx0 (ir/IConst (fx* 2 voices)))))
+           (idx3 (ix-x (+ idx0 (ir/IConst (fx* 3 voices)))))
+           (idx4 (ix-x (+ idx0 (ir/IConst (fx* 4 voices)))))
+           (idx-dt (ix-x (+ idx0 (ir/IConst dt-base)))) (idx-gt (ix-x (+ idx0 (ir/IConst gate-base))))
+           (norm (fe/f32-round (f64/ 2.0 (f64 voices)))))
+      (stmts
+        (let-v "gv" (splat (clamp-f 0 (fc/ld-param g-p) 0.0001 4.0 0.25)))
+        (let-v "kv" (splat (clamp-f 0 (fc/ld-param k-p) 0.01 4.0 0.7)))
+        (let-v "a1" (/ 1.0 (ma fused "gv" (+ "gv" "kv") 1.0)))
+        (let-v "a2" (* "gv" "a1")) (let-v "a3" (* "gv" "a2"))
+        (let-v "akv" (splat (clamp-f 0 (fc/ld-param atk-p) 0.00001 1.0 0.01)))
+        (let-v "dcv" (splat (clamp-f 0 (fc/ld-param dec-p) 0.00001 1.0 0.002)))
+        (let-v "suv" (splat (clamp-f 0 (fc/ld-param sus-p) 0.0 1.0 0.7)))
+        (let-v "rlv" (splat (clamp-f 0 (fc/ld-param rel-p) 0.00001 1.0 0.002)))
+        (let-f "accL" 0.0) (let-f "accR" 0.0)
+        (for "vg" ng
+          (let-v "ph" (clamp-f 1 (v-x (ld st idx0)) 0.0 0.99999994 0.0))
+          (let-v "dtv" (clamp-f 1 (v-x (ld "g_params" idx-dt)) 0.000001 0.45 0.005))
+          (let-v "gtv" (clamp-f 1 (v-x (ld "g_params" idx-gt)) 0.0 1.0 0.0))
+          (polyblep fused 1 (ir/XVar "ph") (ir/XVar "dtv") "vp")
+          (let-v "saw" (- (ma fused 2.0 "ph" -1.0) "vp_r"))
+          (let-v "phn0" (+ "ph" "dtv"))
+          (st-v st idx0 (safe (sel (v< "phn0" 1.0) "phn0" (- "phn0" 1.0))))
+          (let-v "i1" (ld st idx1)) (let-v "i2" (ld st idx2)) (let-v "v3" (- "saw" "i2"))
+          (let-v "v1" (ma fused "a1" "i1" (* "a2" "v3")))
+          (let-v "v2" (ma fused "a2" "i1" (ma fused "a3" "v3" "i2")))
+          (st-v st idx1 (safe (- (* 2.0 "v1") "i1"))) (st-v st idx2 (safe (- (* 2.0 "v2") "i2")))
+          (let-v "ev" (clamp-f 1 (v-x (ld st idx3)) 0.0 1.0 0.0))
+          (let-v "sv" (clamp-f 1 (v-x (ld st idx4)) 0.0 4.0 0.0))
+          (adsr-step 1 (ir/XVar "ev") (ir/XVar "sv") (ir/XVar "gtv") (ir/XVar "akv") (ir/XVar "dcv") (ir/XVar "suv")
+                     (ir/XVar "rlv") "va")
+          (st-v st idx3 "va_en") (st-v st idx4 "va_sn") (let-v "vo" (* "v2" "va_en"))
+          (set-f "accL" (+ "accL" (+ (lane 0 "vo") (lane 2 "vo"))))
+          (set-f "accR" (+ "accR" (+ (lane 1 "vo") (lane 3 "vo")))))
+        (out 0 (* "accL" (con norm))) (out 1 (* "accR" (con norm)))))))

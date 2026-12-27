@@ -17,6 +17,7 @@
 (import str :as s)
 (import audio_rt.sched :as sc)
 (import audio_rt.nodes_rnnoise :as rnn)
+(import audio_rt.nodes_rnn_vad_weights :as rvw)
 (import audio_rt.emit_c11 :as c11)
 (import audio_rt.emit_x64 :as ex)
 
@@ -242,14 +243,27 @@
             (print (cat "[BENCH c11-native] " (s/trim (at rc 1))))
             (if (and (fx= (at rx 0) 0) (fx= (at rc 0) 0)) f-par 1)))))))
 
+;; Verify b85-words rejects overflow, bad digits, truncated groups, and OOB indices, and accepts CRLF lines.
+(def- b85-err? ((s str) (i i64)) -> bool !try
+  (not (eq (at (xa-try (lambda () -> i64 (len (rvw/b85-words s i nil)))) 0) 'ok)))
+
+(def- check-b85-words () -> bool !try
+  (let ((crlf (cat "*****" (bytes-byte 13) (bytes-byte 10) "*****"))
+        (lf (cat "*****" (bytes-byte 10) "*****")))
+    (and (b85-err? "~~~~~" 5) (b85-err? "     " 5) (b85-err? "abc" 3) (b85-err? "*****" 6)
+         (b85-err? ";****" 5) (b85-err? "\\****" 5)
+         (equal (rvw/b85-words crlf (len crlf) nil) (rvw/b85-words lf (len lf) nil)))))
+
 ;; Entry point: returns 0 on pass (or `[SKIP]` if upstream `RNNOISE_SRC_DIR` or `clang`/`clang++` is absent).
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((rsrc (find-rnnoise-src))
-        (cc (sh/which "clang"))
-        (cxx (sh/which "clang++")))
-    (cond
-      ((null rsrc) (progn (print "[SKIP] rnnoise_parity_test: RNNOISE_SRC_DIR not found") 0))
-      ((or (null cc) (equal cc "") (null cxx) (equal cxx ""))
-       (progn (print "[SKIP] rnnoise_parity_test: clang/clang++ not found") 0))
-      (t (sh/with-temp-dir "adsp_rnnoise_par"
-           (lambda ((tdir str)) (run-parity-and-bench cc cxx rsrc tdir)))))))
+  (if (not (check-b85-words))
+    (progn (print-err "[FAIL] rnnoise_parity_test: b85-words validation failed") 1)
+    (let ((rsrc (find-rnnoise-src))
+          (cc (sh/which "clang"))
+          (cxx (sh/which "clang++")))
+      (cond
+        ((null rsrc) (progn (print "[SKIP] rnnoise_parity_test: RNNOISE_SRC_DIR not found") 0))
+        ((or (null cc) (equal cc "") (null cxx) (equal cxx ""))
+         (progn (print "[SKIP] rnnoise_parity_test: clang/clang++ not found") 0))
+        (t (sh/with-temp-dir "adsp_rnnoise_par"
+             (lambda ((tdir str)) (run-parity-and-bench cc cxx rsrc tdir))))))))
