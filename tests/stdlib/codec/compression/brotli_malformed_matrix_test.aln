@@ -50,6 +50,8 @@
 (import result :as res)
 (import brotli :as br)
 (import brotli_huff :as bh)
+(import brotli_dict :as bd)
+(import brotli_xform :as bx)
 
 ;; One registry row: kind 0 expects exact output, kind 1 an exact
 ;; BrotliCorrupt reason, and kind 2 BrotliTrailing.
@@ -287,7 +289,7 @@
   (copy-stream "" wlen (fx+ 1 (fxor (fxshl xfid (ndbits wlen)) widx)) mlen))
 
 ;; Non-last compressed copy block followed by 32 plain bytes and empty last block,
-;; keeping dictionary copies and transforms on the fast meta-block loop (`br-dict-copy-inline!`, `br-dict-xform-u8!`).
+;; keeping dictionary copies and transforms on the fast meta-block loop (`br-dict-xform-u8!`).
 (def- copy-stream-fast ((hist str) (cpy i64) (dist i64) (mlen i64)) -> str
   (let* ((w0 (if (fx= (len hist) 0) (bw-start)
                (bw-raw (bw-align (bw-meta (bw-start) nil (len hist) t)) hist)))
@@ -910,6 +912,44 @@
       (cat (lit-case 4 (bw-simple (bw-head 4) (list 66 65) 8 0)
                      (list (cons 0 1) (cons 1 1) (cons 1 1) (cons 0 1))) (bytes-byte 255)) "" 2)))
 
+;; What the generated tables say one dictionary reference should produce.
+;; The decoder carries packed copies of the same constants, so building the
+;; expectation from the generated side is the whole point of these checks.
+(def- dict-want ((d br/BrotliDict) (xfid i64) (widx i64) (wlen i64)) -> str
+  (let* ((off (fx+ (bx/brotli-doffset wlen) (fx* widx wlen)))
+         (word (sub (bd/brotli-dict-bytes d) off (fx+ off wlen))))
+    (match (bx/brotli-xform-apply word xfid)
+      ((res/Ok v) v)
+      ((res/Err msg) (error (cat "FAIL: dict-want: " msg))))))
+
+;; Decode the last dictionary word at every word length from 4 to 24, once
+;; on the slow path and once with a tail that keeps the fast loop in charge.
+(def- check-dict-lengths ((d br/BrotliDict) (wlen i64)) -> bool
+  (if (fx> wlen 24)
+    t
+    (let* ((widx (fx- (fxshl 1 (bx/brotli-ndbits wlen)) 1))
+           (want (dict-want d 1 widx wlen))
+           (tail "0123456789ABCDEFGHIJKLMNOPQRSTUV"))
+      (and (chk (cat "dict last word len " (str wlen))
+                (equal (br/brotli-decompress-limits d (dict-stream 1 widx wlen (len want)) 4096 16777216)
+                       (br/BrotliOk want)))
+           (chk (cat "dict last word fast len " (str wlen))
+                (equal (br/brotli-decompress-limits d (dict-stream-fast 1 widx wlen (len want)) 4096 16777216)
+                       (br/BrotliOk (cat want tail))))
+           (check-dict-lengths d (fx+ wlen 1))))))
+
+;; Decode all 121 transforms of one 12-byte word through the fast loop.
+;; Twelve bytes keeps every omit transform non-empty while still reaching
+;; both uppercase forms and the longest prefixes and suffixes.
+(def- check-dict-transforms ((d br/BrotliDict) (xfid i64)) -> bool
+  (if (fx>= xfid 121)
+    t
+    (let ((want (dict-want d xfid 5 12)))
+      (and (chk (cat "dict transform " (str xfid))
+                (equal (br/brotli-decompress-limits d (dict-stream-fast xfid 5 12 (len want)) 4096 16777216)
+                       (br/BrotliOk (cat want "0123456789ABCDEFGHIJKLMNOPQRSTUV"))))
+           (check-dict-transforms d (fx+ xfid 1))))))
+
 ;; Decode with room for the largest fixture and any legal window.
 (def- dec ((d br/BrotliDict) (s str)) -> br/BrotliOutcome
   (br/brotli-decompress-limits d s 262144 16777216))
@@ -1202,6 +1242,8 @@
                 (check-tree-headroom 254 (bh/HuffCorrupt "eof"))
                 (check-tree-reader (list 8 9 10))
                 (chk "tree flood output" (fx= (tree-probe 1) 96))
+                (check-dict-lengths d 4)
+                (check-dict-transforms d 0)
                 (check-policy d)
                 (check-encoder d))
          "BROTLI_MALFORMED_MATRIX_OK ALL_TESTS_PASSED"
