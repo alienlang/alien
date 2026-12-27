@@ -1168,3 +1168,6 @@
         (print "M9_CGRAPH_PTX_AUDIT_OK")
         0)
       (error (cat "M9 CGRAPH/PTX AUDIT FAILED: " (format-sexp res))))))
+
+;; Script entry point, so the CPU suite can run this file through alien-run.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try) (main))

@@ -248,6 +248,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `extractNativeLibs="false"`, and refuses an APK Android could not map in place, such as one with a compressed or
   misaligned library, a segment outside the library or two entries of one name. An installed app keeps one copy of the
   library, not two. No device has run such an APK yet.
+- CUDA launch and strided-copy refusals name the actual problem again, and the m6 and m9 mock-driver suites now run in the CPU test suite.
+
 - **AlienOS FPU state in Typed Alien-S:** The unified x86-64 kernel no longer hand-emits its per-domain
   XSAVE and FXSAVE helpers. The boot CPU caches the CPU profile once, after it sets `XCR0`, so a context
   switch still runs no `CPUID` and no `XGETBV`, while the transfer leaves now check the area, the mask and

@@ -1823,3 +1823,6 @@
         (print "M6_ALL_TESTS_PASSED")
         0)
       (error (cat "M6 CERTIFICATION FAILED: " (format-sexp run-res))))))
+
+;; Script entry point, so the CPU suite can run this file through alien-run.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn) (main))
