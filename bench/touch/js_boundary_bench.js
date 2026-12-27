@@ -20,9 +20,15 @@
  *    NOT upstream React Native or Yoga)"
  *   "JS+C11 Boundary Proxy (V8 --jitless sensitivity; NOT Hermes)"
  *
+ * run_touch_bench.aln drives this worker. It owns the workload table, checks
+ * the arguments, and turns the one raw line per run that this file prints
+ * (trace, the engine stats, then one nanosecond sample per frame) into the
+ * JSON report, so the only JavaScript left is the work the arm measures and
+ * the per-frame bookkeeping that conditions it.
+ *
  * Usage:
- *   node [--jitless] bench/touch/js_boundary_bench.js \
- *        <workload> <unused-ambc-path> <arm-label> <warm> <frames> <runs> \
+ *   node [--jitless] bench/touch/js_boundary_bench.js <id> <name> <drive> \
+ *        <lazy-list-id> <viewport-w> <viewport-h> <warm> <frames> <runs> \
  *        [--end-to-end]
  */
 'use strict';
@@ -32,22 +38,6 @@ const path = require('path');
 const rawAddonPath = process.env.AM_NAPI_ADDON || path.join(__dirname, '..', '..', 'am_napi_addon.node');
 const addonPath = path.resolve(process.cwd(), rawAddonPath);
 const addon = require(addonPath);
-
-/* ------------------------------------------------------------------------- */
-/* Workload table (must match bench_engine.aln and native_bench.aln).        */
-/* ------------------------------------------------------------------------- */
-
-const WORKLOADS = {
-    w1: { name: 'flex-layout-500',      drive: 'tap',    lazyListId: 0,  vpW: 5120, vpH: 20480 },
-    w2: { name: 'tree-diff-1000',       drive: 'tap',    lazyListId: 0,  vpW: 5120, vpH: 20480 },
-    w3: { name: 'lazy-list-10k-scroll', drive: 'scroll', lazyListId: 42, vpW: 5120, vpH: 10240 },
-    w4: { name: 'single-row-bump-10k',  drive: 'tap',    lazyListId: 77, vpW: 5120, vpH:  1968 },
-    w5: { name: 'streaming-chat-60fps', drive: 'tap',    lazyListId: 0,  vpW: 5120, vpH: 20480 },
-};
-for (const [k, v] of Object.entries(WORKLOADS)) {
-    WORKLOADS[v.name] = v;
-    v.id = k;
-}
 
 /* ------------------------------------------------------------------------- */
 /* Protocol constants (must match ext/touch/core/am_protocol.h).            */
@@ -544,65 +534,28 @@ function runOnce(spec, warm, samples, endToEnd) {
 
 function main() {
     const args = process.argv.slice(2);
-    if (args.length < 6) {
-        console.error('usage: node [--jitless] js_boundary_bench.js <wl> <ambc> <arm> <warm> <frames> <runs> [--end-to-end]');
+    if (args.length < 9) {
+        console.error('usage: node [--jitless] js_boundary_bench.js <id> <name> <drive> <lazy> <vp-w> <vp-h> <warm> <frames> <runs> [--end-to-end]');
         process.exit(1);
     }
-    const spec = WORKLOADS[args[0]];
-    if (!spec) { console.error('unknown workload:', args[0]); process.exit(1); }
-    const armLabel = args[2];
-    const warm = parseInt(args[3], 10);
-    const frames = parseInt(args[4], 10);
-    const runs = parseInt(args[5], 10);
-    const endToEnd = args.includes('--end-to-end');
-
-    const all = [];
-    const runMeds = [];
-    let refTrace = null;
-    let peakArena = 0, stateCopied = 0, treeCopied = 0, lastBytes = 0, lastOps = 0;
-
+    const spec = {
+        id: args[0], name: args[1], drive: args[2],
+        lazyListId: Number(args[3]), vpW: Number(args[4]), vpH: Number(args[5]),
+    };
+    const warm = Number(args[6]);
+    const frames = Number(args[7]);
+    const runs = Number(args[8]);
+    const endToEnd = args[9] === '--end-to-end';
+    /* Print only after the last run, as the JSON report this replaced did, so
+     * no output happens between the runs a sample set comes from. */
+    const lines = [];
     for (let r = 0; r < runs; r++) {
         const res = runOnce(spec, warm, frames, endToEnd);
-        if (refTrace === null) refTrace = res.trace;
-        else if (res.trace !== refTrace) {
-            throw new Error(`non-deterministic trace on run ${r}`);
-        }
-        for (let i = 0; i < res.frameNs.length; i++) all.push(res.frameNs[i]);
-        const sortedRun = res.frameNs.slice().sort((a, b) => a - b);
-        runMeds.push(sortedRun[Math.floor((sortedRun.length - 1) / 2)]);
-        if (res.stats.frameArenaPeak > peakArena) peakArena = res.stats.frameArenaPeak;
-        stateCopied = res.stats.stateBytesCopied;
-        treeCopied = res.stats.treeBytesCopied;
-        lastBytes = res.stats.lastPatchBytes;
-        lastOps = res.stats.lastPatchOps;
+        const st = res.stats;
+        lines.push([res.trace, st.frameArenaPeak, st.stateBytesCopied, st.treeBytesCopied,
+                    st.lastPatchBytes, st.lastPatchOps].concat(res.frameNs).join(' '));
     }
-
-    all.sort((a, b) => a - b);
-    runMeds.sort((a, b) => a - b);
-    const n = all.length;
-    const p50 = all[Math.floor((n - 1) * 50 / 100)];
-    const p95 = all[Math.floor((n - 1) * 95 / 100)];
-    const p99 = all[Math.floor((n - 1) * 99 / 100)];
-    const medRun = runMeds[Math.floor((runMeds.length - 1) / 2)];
-    const hex = refTrace.toString(16).padStart(16, '0');
-
-    console.log(JSON.stringify({
-        arm: armLabel,
-        workload: spec.name,
-        mode: 'js-boundary-proxy',
-        end_to_end: endToEnd,
-        warm, frames, runs,
-        trace_fnv1a: hex,
-        frame_arena_peak_bytes: peakArena,
-        state_bytes_copied: stateCopied,
-        tree_bytes_copied: treeCopied,
-        last_patch_bytes: lastBytes,
-        last_patch_ops: lastOps,
-        p50_ns: Math.round(p50),
-        p95_ns: Math.round(p95),
-        p99_ns: Math.round(p99),
-        median_run_p50_ns: Math.round(medRun),
-    }));
+    console.log(lines.join('\n'));
 }
 
 main();
