@@ -657,12 +657,43 @@
              (equal (cr/lww-get (cr/lww-merge m x) "k") (sw-lww-val (sw-max a b)))
              (equal (cr/lww-get (cr/lww-merge x x) "k") (sw-lww-val a))))
       (sw-lwws (fx+ n 1)))))
+
+;; Exact ties whose values share a prefix of 0 to 14 bytes: the first byte that differs decides, whatever follows, a
+;; byte over 127 is greater than an ASCII one, and a longer value beats its prefix. Endings of eight bytes and of one
+;; reach the comparison by words and by bytes.
+(def- sw-lww-longs ((n i64)) -> i64
+  (if (fx= n 75)
+    n
+    (let* ((p (sub "abcdefghijklmn" 0 (fx/ n 5)))
+           (k (fxmod n 5))
+           (hi
+             (cat p
+               (cond
+                 ((fx= k 0) "baaaaaaa")
+                 ((fx= k 1) (cat (bb 195) (bb 169) "aaaaaa"))
+                 ((fx= k 2) "a")
+                 ((fx= k 3) "b")
+                 (t (bb 195)))))
+           (lo
+             (cat p
+               (cond
+                 ((fx= k 0) "azzzzzzz")
+                 ((fx= k 1) "zzzzzzzz")
+                 ((fx= k 2) "")
+                 ((fx= k 3) "a")
+                 (t "z"))))
+           (x (lw-ok (cr/lww-set (cr/lww-empty) "k" hi 5 1)))
+           (y (lw-ok (cr/lww-set (cr/lww-empty) "k" lo 5 1))))
+      (sw-req "long register values"
+        (and (equal (cr/lww-get (cr/lww-merge x y) "k") hi) (equal (cr/lww-get (cr/lww-merge y x) "k") hi)))
+      (sw-lww-longs (fx+ n 1)))))
 ;; Exhaustive small domains: 5,832 counter triples, 13,824 register triples, and every shared base of up
 ;; to two operations with two branches of up to two each (18,963 OR-set cases).
 (def- t-crdt-sweep ((tl Tally)) -> Tally
   (->> tl
     (ckb "counter sweep size" (fx= (sw-counters 0) 5832))
     (ckb "register sweep size" (fx= (sw-lwws 0) 13824))
+    (ckb "register value order, long values" (fx= (sw-lww-longs 0) 75))
     (ckb "orset sweep size"
       (fx= (sw-or-a (sw-hists (list 0 1 2 3 4 5)) (sw-hists (list 0 1 4 5)) (sw-hists (list 2 3 4 5)) 0) 18963))))
 
