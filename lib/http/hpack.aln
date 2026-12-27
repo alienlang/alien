@@ -749,14 +749,16 @@
       (if (fx< left smax) left smax)))
 
   ;; Section 6.3 dynamic table size update step (fail-closed via Lean-verified hpack_checked/hpack-step-dyn-update).
-  (def- dec-size-update-step ((max-cap i64) (tb HTable) (s str) (p i64) (end i64) (first bool) (nupd i64))
+  ;; nupd >= 0 for leading updates (0..2); nupd = -1 for post-field updates after a prelude/need/>=2^28 block (checks int first);
+  ;; nupd = -2 for post-field updates on plain blocks (skips read-int and reports post-field update directly).
+  (def- dec-size-update-step ((max-cap i64) (tb HTable) (s str) (p i64) (end i64) (nupd i64))
     -> (values HTable i64 (? HpackError))
-    (bind ((v i64) (q i64)) (read-int s p end 5)
+    (bind ((v i64) (q i64)) (if (fx< nupd -1) (values 0 p) (read-int s p end 5))
       (cond
         ((fx< v 0) (values tb q (int-bad-err v)))
-        ((not first) (values tb q (bad-err "dynamic table size update after the first field of a header block")))
+        ((fx< nupd 0) (values tb q (bad-err "dynamic table size update after the first field of a header block")))
         ((fx>= nupd 2) (values tb q (bad-err "more than two dynamic table size updates in one header block")))
-        ((fx< (hc/hpack-step-dyn-update (not first) max-cap v) 0)
+        ((fx< (hc/hpack-step-dyn-update nil max-cap v) 0)
          (values tb q (bad-err "dynamic table size update exceeds SETTINGS_HEADER_TABLE_SIZE")))
         (t (values (tb-set-capacity tb v) q nil)))))
 
@@ -808,7 +810,7 @@
   (def- dec-lit-idx-fast ((cfg HpackDecCfg) (tb HTable) (s str) (q i64) (ix i64) (rem-b i64)) -> (values HTable (? HpackField) i64)
     (let* ((end (len s))
            (name (if (fx<= ix 61)
-                   (vec-ref (hpackdeccfg-snames cfg) (fx- ix 1))
+                   (let ((sn (vec-ref (hpackdeccfg-snames cfg) (fx- ix 1)))) (if (stringp sn) sn ""))
                    (let ((d0 (fx- ix 62)))
                      (cond
                        ((fx>= d0 (ht-cnt tb)) "")
@@ -844,7 +846,7 @@
                     (let ((esz (fx+ (fx+ nlen vlen) 32)) (f0 (make-hpackfield name val 0)) (f1 (make-hpackfield name val 1)))
                       (values (tb-insert tb f0 esz) f1 (fxor (fx+ q1 vn) (fxshl esz 28)))))))))))))
 
-  ;; Cold error builder for dec-loop (non-inlined via impossible self-call guard -> cuts ~1.2 KiB L1i from dec-fields-fast!).
+  ;; Cold error builder for dec-fields-fast/dec-size-updates (non-inlined via impossible self-call guard -> keeps dec-fields-fast L1i-hot!).
   (def- dec-loop-err ((tb HTable) (kind i64) (ix i64)) -> (values HTable (list HpackField) (? HpackError))
     (if (fx< kind 0) (dec-loop-err tb 0 ix)
       (values tb nil
@@ -853,96 +855,24 @@
                 ((2) (bad-err "header block must start with a dynamic table size update"))
                 ((3) (bad-err (cat "invalid table index " (str ix))))
                 ((4) (over-err "header list exceeds max-list-bytes"))
-                ((5) (over-err "header block exceeds max-fields"))
-                ((6) (bad-err "invalid table index"))
-                (else (bad-err "invalid literal field"))))))
+                (else (over-err "header block exceeds max-fields"))))))
 
-  ;; Strictly self-tail-recursive HPACK block decoder with unpacked cursor, precomputed static and dynamic entry
-  ;; sizes, inline 1-byte literal-incremental fast path, and cold error helper.
-  ;; fl-u-nf = flags (b0..b3) | used<<4 (27 bits) | nf<<31 (20 bits).
-  (def- dec-loop ((d HpackDecoder) (tb HTable) (s str) (p i64) (fl-u-nf i64)
-                  (acc (list HpackField))) -> (values HTable (list HpackField) (? HpackError))
-    (let ((end (len s)))
-      (if (fx>= p end)
-        (if (not (fx= (fxand fl-u-nf 2) 0)) (dec-loop-err tb 1 0) (values tb (reverse acc) nil))
-        (let* ((b (byte s p))
-               (cfg (hpackdecoder-cfg d))
-               (lim (hpackdeccfg-limits cfg)))
-          (cond
-            ((and (fx> b 128) (fx< b 255) (fx= (fxand fl-u-nf 2) 0))
-             (let ((ix (fxand b 127))
-                   (used (fxand (fxshr fl-u-nf 4) 134217727))
-                   (nf (fxshr fl-u-nf 31)))
-               (cond
-                 ((fx<= ix 61)
-                  (let* ((f (vec-ref (hpackdeccfg-statics cfg) (fx- ix 1)))
-                         (u2 (fx+ used (fxand (i32-vec-ref (hpackdeccfg-ssizes cfg) (fx- ix 1)) 268435455))))
-                    (cond
-                      ((fx> u2 (hpacklimits-max-list-bytes lim)) (dec-loop-err tb 4 0))
-                      ((fx>= nf (hpacklimits-max-fields lim)) (dec-loop-err tb 5 0))
-                      (t (dec-loop d tb s (fx+ p 1) (fxor 8 (fxor (fxshl u2 4) (fxshl (fx+ nf 1) 31))) (cons f acc))))))
-                 ((fx>= (fx- ix 62) (ht-cnt tb)) (dec-loop-err tb 3 ix))
-                 (t
-                  (let* ((d0 (fx- ix 62))
-                         (ring-ok (fx>= d0 (fxshr (htable-scr tb) 44)))
-                         (slot (if ring-ok (fxand (fx- (ht-ins tb) d0) 127) 0))
-                         (f (if ring-ok (vec-ref (vec-ref (htable-ring tb) (fxshr slot 4)) (fxand slot 15)) (tb-get tb d0)))
-                         (u2 (fx+ used (if ring-ok
-                                         (let ((fb (u8-vec-ref (htable-fsizes tb) slot)))
-                                           (if (fx< fb 255) fb (field-size-inline f)))
-                                         (field-size-inline f)))))
-                    (cond
-                      ((fx> u2 (hpacklimits-max-list-bytes lim)) (dec-loop-err tb 4 0))
-                      ((fx>= nf (hpacklimits-max-fields lim)) (dec-loop-err tb 5 0))
-                      (t (dec-loop d tb s (fx+ p 1) (fxor 8 (fxor (fxshl u2 4) (fxshl (fx+ nf 1) 31))) (cons f acc)))))))))
-            ((and (fx= (fxand fl-u-nf 2) 0) (fx< end 268435456)
-                  (or (and (fx> b 64) (fx< b 127))
-                      (and (fx= b 127) (fx< (fx+ p 1) end) (fx< (byte s (fx+ p 1)) 128))))
-             (let* ((used (fxand (fxshr fl-u-nf 4) 134217727)) (nf (fxshr fl-u-nf 31))
-                    (rem-b (fx- (hpacklimits-max-list-bytes lim) used))
-                    (two (fx= b 127)) (q0 (if two (fx+ p 2) (fx+ p 1)))
-                    (ix (if two (fx+ 63 (byte s (fx+ p 1))) (fx- b 64))))
-               (bind ((tb2 HTable) (f (? HpackField)) (q-esz i64)) (dec-lit-idx-fast cfg tb s q0 ix rem-b)
-                 (if (and (fx>= q-esz 0) (not (null f)))
-                   (if (fx>= nf (hpacklimits-max-fields lim)) (dec-loop-err tb 5 0)
-                     (dec-loop d tb2 s (fxand q-esz 268435455) (fxor 8 (fxor (fxshl (fx+ used (fxshr q-esz 28)) 4) (fxshl (fx+ nf 1) 31))) (cons f acc)))
-                   (bind ((tb3 HTable) (f3 (? HpackField)) (q3 i64) (err (? HpackError))) (dec-literal-step cfg tb s p end 1 6 used)
-                     (if (or (not (null err)) (null f3))
-                       (if (null err) (dec-loop-err tb 7 0) (values tb nil err))
-                       (let ((u2 (fx+ used (field-size-inline f3))))
-                         (cond
-                           ((fx> u2 (hpacklimits-max-list-bytes lim)) (dec-loop-err tb 4 0))
-                           ((fx>= nf (hpacklimits-max-fields lim)) (dec-loop-err tb 5 0))
-                           (t (dec-loop d tb3 s q3 (fxor 8 (fxor (fxshl u2 4) (fxshl (fx+ nf 1) 31))) (cons f3 acc)))))))))))
-            ((and (fx>= b 32) (fx< b 64))
-             (let ((flags (fxand fl-u-nf 15)))
-               (bind ((tb2 HTable) (q i64) (err (? HpackError)))
-                     (dec-size-update-step (hd-max-cap d) tb s p end (not (fx= (fxand flags 1) 0)) (fxshr flags 2))
-                 (if (not (null err)) (values tb nil err)
-                   (dec-loop d tb2 s q (fxor (fxand fl-u-nf -16) (fxor 1 (fxshl (fx+ (fxshr flags 2) 1) 2))) acc)))))
-            ((not (fx= (fxand fl-u-nf 2) 0)) (dec-loop-err tb 2 0))
-            ((fx>= b 128)
-             (bind ((f (? HpackField)) (q i64) (err (? HpackError))) (dec-indexed-step cfg tb s p end)
-               (if (or (not (null err)) (null f))
-                 (if (null err) (dec-loop-err tb 6 0) (values tb nil err))
-                 (let* ((used (fxand (fxshr fl-u-nf 4) 134217727)) (nf (fxshr fl-u-nf 31))
-                        (u2 (fx+ used (field-size-inline f))))
-                   (cond
-                     ((fx> u2 (hpacklimits-max-list-bytes lim)) (dec-loop-err tb 4 0))
-                     ((fx>= nf (hpacklimits-max-fields lim)) (dec-loop-err tb 5 0))
-                     (t (dec-loop d tb s q (fxor 8 (fxor (fxshl u2 4) (fxshl (fx+ nf 1) 31))) (cons f acc))))))))
-            (t
-             (let ((rep (cond ((fx>= b 64) 1) ((fx>= b 16) 3) (t 2)))
-                   (nb (if (fx>= b 64) 6 4))
-                   (used (fxand (fxshr fl-u-nf 4) 134217727)) (nf (fxshr fl-u-nf 31)))
-               (bind ((tb2 HTable) (f (? HpackField)) (q i64) (err (? HpackError))) (dec-literal-step cfg tb s p end rep nb used)
-                 (if (or (not (null err)) (null f))
-                   (if (null err) (dec-loop-err tb 7 0) (values tb nil err))
-                   (let ((u2 (fx+ used (field-size-inline f))))
-                     (cond
-                       ((fx> u2 (hpacklimits-max-list-bytes lim)) (dec-loop-err tb 4 0))
-                       ((fx>= nf (hpacklimits-max-fields lim)) (dec-loop-err tb 5 0))
-                       (t (dec-loop d tb2 s q (fxor 8 (fxor (fxshl u2 4) (fxshl (fx+ nf 1) 31))) (cons f acc))))))))))))))
+  ;; Leading Section 6.3 dynamic table size updates (0..2 updates, 32 <= b < 64), then hands off directly to SWAR dec-fields-fast
+  ;; with rem-bf negative (bit 59..60 set via -2^59) so post-field size updates check the 5-bit prefix integer first.
+  (def- dec-size-updates ((d HpackDecoder) (tb HTable) (s str) (p i64) (end i64) (need bool) (nupd i64))
+    -> (values HTable (list HpackField) (? HpackError))
+    (if (fx>= p end)
+      (if need (dec-loop-err tb 1 0) (values tb nil nil))
+      (let ((b (byte s p)))
+        (cond
+          ((fx= (fxshr b 5) 1)
+           (bind ((tb2 HTable) (q i64) (err (? HpackError)))
+                 (dec-size-update-step (hd-max-cap d) tb s p end nupd)
+             (if (not (null err)) (values tb nil err)
+               (dec-size-updates d tb2 s q end nil (fx+ nupd 1)))))
+          (need (dec-loop-err tb 2 0))
+          (t (let ((cfg (hpackdecoder-cfg d)))
+               (dec-fields-fast cfg tb s p (fx- (hpackdeccfg-init-rem-bf cfg) 576460752303423488) nil)))))))
 
   ;; Cold single-site fallback for dec-fields-fast (non-inlined via impossible self-call guard -> keeps dec-fields-fast L1i-hot!).
   (def- dec-fields-cold ((cfg HpackDecCfg) (tb HTable) (s str) (p i64) (end i64) (rem-bf i64))
@@ -950,8 +880,10 @@
     (if (fx< p 0) (dec-fields-cold cfg tb s 0 end rem-bf)
       (let ((b (byte s p)))
         (cond
-          ((and (fx>= b 32) (fx< b 64))
-           (values tb nil p (bad-err "dynamic table size update after the first field of a header block")))
+          ((fx= (fxshr b 5) 1)
+           (bind ((tb2 HTable) (q i64) (err (? HpackError)))
+                 (dec-size-update-step 0 tb s p end (if (fx< rem-bf 0) -1 -2))
+             (values tb2 nil q err)))
           ((fx>= b 128)
            (bind ((f (? HpackField)) (q i64) (err (? HpackError))) (dec-indexed-step cfg tb s p end)
              (if (or (not (null err)) (null f))
@@ -978,7 +910,8 @@
              (two (and (fx= v0 127) (fx< (fx+ p 3) end) (fx< (byte s (fx+ p 3)) 128)))
              (vn (if two (fx+ 127 (byte s (fx+ p 3))) v0))
              (q1 (if two (fx+ p 4) (fx+ p 3)))
-             (name (vec-ref (hpackdeccfg-snames cfg) (fx+ 14 b1)))
+             (sn (vec-ref (hpackdeccfg-snames cfg) (fx+ 14 b1)))
+             (name (if (stringp sn) sn ""))
              (nlen (len name)) (left (fx- rem-b (fx+ nlen 32))) (smax (hpackdeccfg-smax cfg))
              (lim (if (fx< left smax) left smax))
              (val (cond
@@ -1057,16 +990,18 @@
                          (dec-fields-fast cfg tb s (fx+ p 1) r2 (cons f acc))
                          (dec-swar-err tb r2))))))))
             (bind ((tb1 HTable) (f1 (? HpackField)) (q-esz i64))
-                  (cond
-                    ((or (and (fx> b 64) (fx< b 127))
-                         (and (fx= b 127) (fx< (fx+ p 1) end) (fx< (byte s (fx+ p 1)) 128)))
-                     (let* ((two (fx= b 127)) (q0 (if two (fx+ p 2) (fx+ p 1)))
-                            (ix (if two (fx+ 63 (byte s (fx+ p 1))) (fx- b 64))))
-                       (dec-lit-idx-fast cfg tb s q0 ix (fxand rem-bf 134217727))))
-                    ((and (fx= b 31) (fx< (fx+ p 2) end) (fx<= (byte s (fx+ p 1)) 46))
-                     (bind ((fn (? HpackField)) (qn i64)) (dec-lit-never-fast cfg s p end (fxand rem-bf 134217727))
-                       (values tb fn qn)))
-                    (t (values tb nil -1)))
+                  (if (fx< end 268435456)
+                    (cond
+                      ((or (and (fx> b 64) (fx< b 127))
+                           (and (fx= b 127) (fx< (fx+ p 1) end) (fx< (byte s (fx+ p 1)) 128)))
+                       (let* ((two (fx= b 127)) (q0 (if two (fx+ p 2) (fx+ p 1)))
+                              (ix (if two (fx+ 63 (byte s (fx+ p 1))) (fx- b 64))))
+                         (dec-lit-idx-fast cfg tb s q0 ix (fxand rem-bf 134217727))))
+                      ((and (fx= b 31) (fx< (fx+ p 2) end) (fx<= (byte s (fx+ p 1)) 46))
+                       (bind ((fn (? HpackField)) (qn i64)) (dec-lit-never-fast cfg s p end (fxand rem-bf 134217727))
+                         (values tb fn qn)))
+                      (t (values tb nil -1)))
+                    (values tb nil -1))
               (if (and (fx>= q-esz 0) (not (null f1)))
                 (let ((r2 (fx- rem-bf (fx+ (fxshr q-esz 28) 268435456))))
                   (if (fx= (fxand r2 562950087639040) 0)
@@ -1085,9 +1020,9 @@
            (cfg (hpackdecoder-cfg d)) (n (len block)))
       (bind ((tb2 HTable) (fs (list HpackField)) (err (? HpackError)))
             (if (and (not need) (fx< n 268435456)
-                     (or (fx= n 0) (let ((b0 (byte block 0))) (or (fx< b0 32) (fx>= b0 64)))))
+                     (or (fx= n 0) (not (fx= (fxshr (byte block 0) 5) 1))))
               (dec-fields-fast cfg (hpackdecoder-tb d) block 0 (hpackdeccfg-init-rem-bf cfg) nil)
-              (dec-loop d (hpackdecoder-tb d) block 0 (if need 3 1) nil))
+              (dec-size-updates d (hpackdecoder-tb d) block 0 n need 0))
         (if (not (null err)) (res/Err err) (res/Ok (cons (make-hpackdecoder tb2 cfg (fxand mxn 1073741823)) fs))))))
 
   ;; ---------------------------------------------------------------------------
@@ -1497,18 +1432,18 @@
           (if (fx> hit 0) hit
             (simd-verify-pair cd (fxor (fxand (fx- c 1) 7) (fxshl (fx- rem 1) 4)) min-live ph nm v))))))
 
-  ;; Cold non-inlined pflat hit/chain verifier: checks head first, then falls back to SIMD16 only when has_chain is set!
+  ;; Cold non-inlined pflat hit/chain verifier: checks head ONLY when fp10 matches (skips cold EncEntry load on 99.9% of has_chain misses!).
   (def- enc-cold-pflat-hit ((cd ETableCold) (pfv i64) (min-live i64) (ph i64) (nm str) (v str)) -> i64
     (if (fx< pfv 0)
       (enc-cold-pflat-hit cd 0 min-live ph nm v)
       (let* ((head (fxand pfv 1048575))
-             (ring (etablecold-ring cd))
              (c (fxshr (fxand head 127) 4))
-             (o (fxand head 15))
-             (en (vec-ref (vec-ref ring c) o)))
+             (fp-ok (fx= (fxand (fxshr pfv 20) 1023) (fxand (fxshr ph 8) 1023))))
         (cond
-          ((and (fx= (fxand (fxshr (encentry-nh-ph en) 29) 536870911) ph)
-                (str-eq? (encentry-value en) v) (str-eq? (encentry-name en) nm))
+          ((and fp-ok
+                (let ((en (vec-ref (vec-ref (etablecold-ring cd) c) (fxand head 15))))
+                  (and (fx= (fxand (fxshr (encentry-nh-ph en) 29) 536870911) ph)
+                       (str-eq? (encentry-value en) v) (str-eq? (encentry-name en) nm))))
            head)
           ((fx>= pfv 1073741824)
            (let* ((c-lo (fxand (fxshr (fx+ min-live 1) 4) 7))
@@ -1868,7 +1803,7 @@
                            (rb1 (fxor rb0a (fxor m1 (if st-p 0 288230376151711744))))
                            (rb2 (fxor rb0b m2))
                            (nsz (fx+ (if (fx< ns 0) 0 ns) esz))
-                           (sids1 (if (and st-p (fx<= esz 256) (eq (vec-ref sv0 si0) v))
+                           (sids1 (if (and st-p (fx<= esz 256) (str-eq? (vec-ref sv0 si0) v))
                                     (i32-vec-set (etable-sids tb) si0 id) (etable-sids tb)))
                            (en (make-encentry nm v (ee-mk-ie esz id si-val) np))
                            (rec2 (cons en (etable-recent tb))) (rl2 (fx+ rl 1)))

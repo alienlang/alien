@@ -20,6 +20,7 @@
 
 (import result :as res)
 (import http.hpack :as hp)
+(import http.hpack_huff :as hf)
 (import http.http2 :as h2)
 (import http.http2_frame :as fr)
 (import net_test_helpers :as th)
@@ -500,6 +501,240 @@
                 (th/ck "control: a zero-increment WINDOW_UPDATE on an open stream is a stream error"
                     (and (not (h2/h2-conn-closed s4)) (fx= (th/rst-code o4 1) 1)))))))))))
 
+;; 10. HPACK & Huffman fast-path regressions (tightened (13*m)>>3 huff-decode-limit32 bound, merged dec32-lim tail,
+;;     dec-size-updates -> dec-fields-fast handoff, sids1 value-eq, fp10 guard, non-static MRU stability)
+
+;; Builds a string containing all 256 byte values 0..255 (covers every RFC 7541 symbol code length 5..30).
+(def- all-bytes-256 ((sb !strbuf) (i i64)) -> str
+  (if (fx>= i 256) (strbuf-to-str sb) (all-bytes-256 (strbuf-push-byte! sb i) (fx+ i 1))))
+
+;; Builds a string repeating byte b n times.
+(def- rep-byte ((sb !strbuf) (b i64) (n i64)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-byte (strbuf-push-byte! sb b) b (fx- n 1))))
+
+;; Checks that huff-decode-fast32 and huff-decode-limit32 agree with exact roundtrip for every prefix length 1..n.
+(def- check-huff-prefixes ((lut i32-vec) (src str) (i i64) (n i64)) -> bool
+  (if (fx> i n) t
+    (let* ((sub-s (sub src 0 i))
+           (enc (hf/huff-encode sub-s)))
+      (bind ((d1 str) (e1 i64)) (hf/huff-decode-fast32 lut enc 0 (len enc))
+        (bind ((d2 str) (e2 i64)) (hf/huff-decode-limit32 lut enc 0 (len enc) i)
+          (bind ((_d3 str) (e3 i64)) (hf/huff-decode-limit32 lut enc 0 (len enc) (fx- i 1))
+            (if (and (fx= e1 0) (equal d1 sub-s) (fx= e2 0) (equal d2 sub-s) (fx= e3 4))
+              (check-huff-prefixes lut src (fx+ i 1) n)
+              nil)))))))
+
+;; Huffman decoder tests: all 256 symbols (lengths 5..30), long+long / long+short / EOS / bad padding,
+;; pure-2sym and mixed prefixes across dec32-fast-core and dec32-lim, and exact (13*m)>>3 limit boundary in huff-decode-limit32.
+(def- t-hpack-fastpath-huff ((tl th/Tally)) -> th/Tally
+  (let* ((lut (hf/huff-lut32-new))
+         (all256 (all-bytes-256 (strbuf-new 256) 0))
+         (e256 (hf/huff-encode all256))
+         ;; Long+long (13..26b + 13..30b), long+1sym-short ('?', ';', 'v'), long+2sym-short ("00"), and 27..30b tails
+         (long-mix (cat (bytes-byte 128) (bytes-byte 255) (bytes-byte 10) (bytes-byte 0)
+                        (bytes-byte 128) "?" (bytes-byte 200) ";" (bytes-byte 254) "v"
+                        (bytes-byte 129) "00" (bytes-byte 192) (bytes-byte 193)
+                        (bytes-byte 92) (bytes-byte 126) (bytes-byte 94) (bytes-byte 96)
+                        (bytes-byte 10) (bytes-byte 13) (bytes-byte 22) (bytes-byte 255)))
+         (elm (hf/huff-encode long-mix))
+         ;; Pure 5/6-bit 2-sym string (hits 8B/4B paths across every bit offset 0..7)
+         (p2s "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         ;; Mixed 1+2-sym string across fast-core and dec32-lim boundaries
+         (mix "/v1/users/123/orders?page=4&sort=desc;Bearer=0123456789abcdef?x=y&z=w/v1/users/999")
+         ;; 5-bit max-expansion string ('0' = 5 bits -> 8/5 = 1.6x expansion): 10 encoded bytes -> 16 decoded bytes
+         (zeros16 (rep-byte (strbuf-new 16) 48 16))
+         (ez16 (hf/huff-encode zeros16))
+         ;; EOS in 1st long symbol: 4 bytes 0xff (30 ones = EOS + 2 pad ones)
+         (eos1 (cat (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255)))
+         ;; EOS in 2nd long symbol after a 13-bit long code (0x1ff8 = 13b, followed by 30 ones = EOS, padded to 48b = 6B)
+         ;; Plus 4 trailing 0xff bytes so dec32-fast-core enters dec32-long-at (pos+8 <= n)!
+         (eos2 (cat (bytes-byte 255) (bytes-byte 199) (bytes-byte 255) (bytes-byte 255)
+                    (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255)
+                    (bytes-byte 255) (bytes-byte 255)))
+         ;; Bad padding (>7 bits: 2 bytes of 0xff after '0' -> 11 pad ones; non-all-1s: '0' (00000) + 010 -> 0x02)
+         (pad-long (cat (bytes-byte 7) (bytes-byte 255)))
+         (pad-bad (bytes-byte 2)))
+    (bind ((d256 str) (er256 i64)) (hf/huff-decode-fast32 lut e256 0 (len e256))
+      (bind ((dlm str) (erlm i64)) (hf/huff-decode-fast32 lut elm 0 (len elm))
+        (bind ((dz-ok str) (ez-ok i64)) (hf/huff-decode-limit32 lut ez16 0 (len ez16) 16)
+          (bind ((_dz-no str) (ez-no i64)) (hf/huff-decode-limit32 lut ez16 0 (len ez16) 15)
+            (bind ((_de1 str) (ee1 i64)) (hf/huff-decode-fast32 lut eos1 0 (len eos1))
+              (bind ((_de2 str) (ee2 i64)) (hf/huff-decode-fast32 lut eos2 0 (len eos2))
+                (bind ((_dpl str) (epl i64)) (hf/huff-decode-fast32 lut pad-long 0 (len pad-long))
+                  (bind ((_dpb str) (epb i64)) (hf/huff-decode-fast32 lut pad-bad 0 (len pad-bad))
+                    (->> tl
+                      (th/ck "huff: all 256 byte values (code lengths 5..30) roundtrip via long-scan32"
+                          (and (fx= er256 0) (equal d256 all256)))
+                      (th/ck "huff: long+long / long+short / 27..30b codes roundtrip via dec32-long-at"
+                          (and (fx= erlm 0) (equal dlm long-mix)))
+                      (th/ck "huff: pure 2-sym prefixes 1..80 roundtrip with exact limit32 boundary"
+                          (check-huff-prefixes lut p2s 1 80))
+                      (th/ck "huff: mixed 1+2-sym prefixes 1..80 roundtrip with exact limit32 boundary"
+                          (check-huff-prefixes lut mix 1 80))
+                      (th/ck "huff: 8/5 max-expansion string ('0'x16, m=10) passes at lim=16 and fails code 4 at lim=15"
+                          (and (fx= (len ez16) 10) (fx= ez-ok 0) (equal dz-ok zeros16) (fx= ez-no 4)))
+                      (th/ck "huff: EOS in 1st and 2nd consecutive long-code slots both fail with code 1"
+                          (and (fx= ee1 1) (fx= ee2 1)))
+                      (th/ck "huff: bad padding (>7 bits -> code 2, non-all-1s -> code 3) rejected identically"
+                          (and (fx= epl 2) (fx= epb 3))))))))))))))
+
+;; Encodes and decodes a field list, returning (values enc2 dec2 ok-roundtrip wire-len).
+(def- hpack-rt ((e hp/HpackEncoder) (d hp/HpackDecoder) (fs (list hp/HpackField)))
+  -> (values hp/HpackEncoder hp/HpackDecoder bool i64)
+  (bind ((e2 hp/HpackEncoder) (blk str)) (hp/hpack-encode e fs)
+    (match (hp/hpack-decode d blk)
+      ((res/Err _x) (values e2 d nil (len blk)))
+      ((res/Ok pr)
+       (values e2 (car pr) (equal (hp/hpack-fields-to-pairs (cdr pr)) (hp/hpack-fields-to-pairs fs)) (len blk))))))
+
+;; Drives n churn iterations with freshly allocated recurring static values (len 7..33) + alternating custom names.
+(def- hpack-churn-loop ((e hp/HpackEncoder) (d hp/HpackDecoder) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let* ((sv (strbuf-to-str (strbuf-push-str! (strbuf-new 32) "session=abcdef01; theme=dark")))
+           (sv33 (strbuf-to-str (strbuf-push-str! (strbuf-new 40) "0123456789abcdef0123456789abcdefX")))
+           (cn (cat "x-custom-" (str (fxmod i 6))))
+           (fs (list (hp/hpack-field ":method" "GET")
+                     (hp/hpack-field ":scheme" "https")
+                     (hp/hpack-field ":path" (cat "/items/" (str i) "/detail?tab=1"))
+                     (hp/hpack-field "cookie" sv)
+                     (hp/hpack-field "etag" sv33)
+                     (hp/hpack-field cn (cat "val-" (str (fxmod i 17))))
+                     (hp/hpack-field-never "authorization" (cat "Bearer tok-" (str i))))))
+      (bind ((e2 hp/HpackEncoder) (d2 hp/HpackDecoder) (ok bool) (_wl i64)) (hpack-rt e d fs)
+        (if ok (hpack-churn-loop e2 d2 (fx+ i 1) n) nil)))))
+
+;; True iff an hpack-decode result is an Err with error code want-code (1=malformed, 2=limit).
+(def- dec-err-code? ((r (res/Result (pair hp/HpackDecoder (list hp/HpackField)) hp/HpackError)) (want-code i64)) -> bool
+  (match r
+    ((res/Err er) (fx= (hp/hpackerror-kind er) want-code))
+    ((res/Ok _pr) nil)))
+
+;; HPACK codec fast-path tests: dec-size-updates -> dec-fields-fast handoff (0/1/2 updates + all Section 6.3 errors),
+;; static :status (200..500) + non-static :status, freshly-allocated sids/svals & sids1 str-eq? refresh across eviction,
+;; and alternating custom non-static churn + pflat has_chain collisions.
+(def- t-hpack-fastpath-codec ((tl th/Tally)) -> th/Tally
+  (let* ((e0 (hp/hpack-encoder-new))
+         (d0 (hp/hpack-decoder-new))
+         ;; 1. Static :status (200, 204, 206, 304, 400, 404, 500) must each encode in 1 byte (0x88..0x8e); non-static 201/418 roundtrip
+         (st-fs (list (hp/hpack-field ":status" "200") (hp/hpack-field ":status" "204")
+                      (hp/hpack-field ":status" "206") (hp/hpack-field ":status" "304")
+                      (hp/hpack-field ":status" "400") (hp/hpack-field ":status" "404")
+                      (hp/hpack-field ":status" "500")))
+         (st-non (list (hp/hpack-field ":status" "201") (hp/hpack-field ":status" "418")))
+         ;; 2. Leading table size updates (1 update and 2 updates: shrink to 0 then restore to 2048) + fields
+         (e-upd (hp/hpack-encoder-set-max-table-size (hp/hpack-encoder-set-max-table-size e0 0) 2048))
+         (upd-fs (list (hp/hpack-field ":method" "POST") (hp/hpack-field ":scheme" "https")
+                       (hp/hpack-field ":path" "/after-upd") (hp/hpack-field-never "authorization" "Bearer secret")
+                       (hp/hpack-field "x-after" "ok-after-two-updates")))
+         ;; 3. Error blocks for dec-size-updates:
+         (d-need (hp/hpack-decoder-set-max-table-size d0 512))
+         (b-3upd (cat (bytes-byte 32) (bytes-byte 32) (bytes-byte 32) (bytes-byte 130)))
+         (b-over (cat (bytes-byte 63) (bytes-byte 128) (bytes-byte 64)))
+         (b-mid (cat (bytes-byte 130) (bytes-byte 32)))
+         (b-1upd-empty (bytes-byte 32))
+         ;; 4. Limit exceeded after a leading size update
+         (d-lim (hp/hpack-decoder-new-limits (hp/hpack-limits 4096 64 2 64)))
+         (b-upd-over-lim (cat (bytes-byte 32) (bytes-byte 130) (bytes-byte 135) (bytes-byte 136))))
+    (bind ((e1 hp/HpackEncoder) (d1 hp/HpackDecoder) (ok-st bool) (wl-st i64)) (hpack-rt e0 d0 st-fs)
+      (bind ((_e2 hp/HpackEncoder) (_d2 hp/HpackDecoder) (ok-non bool) (_wl-non i64)) (hpack-rt e1 d1 st-non)
+        (bind ((_e3 hp/HpackEncoder) (d3 hp/HpackDecoder) (ok-upd bool) (_wl-upd i64)) (hpack-rt e-upd d0 upd-fs)
+          (let ((err-miss-empty (dec-err-code? (hp/hpack-decode d-need "") 1))
+                (err-miss-fld (dec-err-code? (hp/hpack-decode d-need (bytes-byte 130)) 1))
+                (err-3upd (dec-err-code? (hp/hpack-decode d0 b-3upd) 1))
+                (err-over (dec-err-code? (hp/hpack-decode d-need b-over) 1))
+                (err-mid (dec-err-code? (hp/hpack-decode d0 b-mid) 1))
+                (ok-upd-empty (match (hp/hpack-decode d-need b-1upd-empty)
+                                ((res/Err _x) nil)
+                                ((res/Ok pr) (and (null (cdr pr)) (fx= (hp/hpack-decoder-table-capacity (car pr)) 0)))))
+                (err-lim (dec-err-code? (hp/hpack-decode d-lim b-upd-over-lim) 2))
+                (ok-churn (hpack-churn-loop (hp/hpack-encoder-new) (hp/hpack-decoder-new) 0 120)))
+            (->> tl
+              (th/ck "hpack: all 7 static :status values encode as 1B indexed and roundtrip"
+                  (and ok-st (fx= wl-st 7)))
+              (th/ck "hpack: non-static :status values (201, 418) roundtrip cleanly" ok-non)
+              (th/ck "hpack: 2 leading table size updates (0 -> 2048) hand off cleanly to dec-fields-fast"
+                  (and ok-upd (fx= (hp/hpack-decoder-table-capacity d3) 2048)))
+              (th/ck "hpack: size-update-only block after table shrink succeeds and clears need flag" ok-upd-empty)
+              (th/ck "hpack: missing required size update rejected on empty and non-empty blocks"
+                  (and err-miss-empty err-miss-fld))
+              (th/ck "hpack: >2 updates, over-limit update, and post-field update all rejected"
+                  (and err-3upd err-over err-mid))
+              (th/ck "hpack: max-fields/max-list-bytes limit still enforced after leading size update" err-lim)
+              (th/ck "hpack: 120-cycle non-eq static value + custom non-static churn roundtrips cleanly" ok-churn))))))))
+
+;; True iff an hpack-decode result is an Err with exact kind and message text.
+(def- dec-err-exact? ((r (res/Result (pair hp/HpackDecoder (list hp/HpackField)) hp/HpackError))
+                      (want-code i64) (want-msg str)) -> bool
+  (match r
+    ((res/Err er) (and (fx= (hp/hpackerror-kind er) want-code) (equal (hp/hpackerror-msg er) want-msg)))
+    ((res/Ok _pr) nil)))
+
+;; Checks that m encoded bytes of '0's decode to want-n bytes at lim = want-n and fail with code 4 at lim = want-n - 1.
+(def- huff-exact-bound? ((lut i32-vec) (m i64) (want-n i64)) -> bool
+  (let* ((want-s (rep-byte (strbuf-new want-n) 48 want-n))
+         (enc (hf/huff-encode want-s)))
+    (bind ((d-ok str) (e-ok i64)) (hf/huff-decode-limit32 lut enc 0 (len enc) want-n)
+      (bind ((_d-no str) (e-no i64)) (hf/huff-decode-limit32 lut enc 0 (len enc) (fx- want-n 1))
+        (and (fx= (len enc) m) (fx= e-ok 0) (equal d-ok want-s) (fx= e-no 4))))))
+
+;; Round-2 review regressions: exact (13*m)>>3 limit boundary at m = 5, 7, 15 (including HPACK max-string-bytes = 7)
+;; and post-field size-update error text parity across prelude, need-update, and plain blocks.
+(def- t-hpack-r2-regress ((tl th/Tally)) -> th/Tally
+  (let* ((lut (hf/huff-lut32-new))
+         (d0 (hp/hpack-decoder-new))
+         (d-need (hp/hpack-decoder-set-max-table-size d0 512))
+         (d-str7 (hp/hpack-decoder-new-limits (hp/hpack-limits 4096 65536 256 7)))
+         (d-str8 (hp/hpack-decoder-new-limits (hp/hpack-limits 4096 65536 256 8)))
+         (z5 (rep-byte (strbuf-new 5) 0 5))
+         ;; Literal incremental indexed name (:method = 2) with 5-byte Huffman value -> "00000000" (8 B)
+         (blk-val5 (cat (bytes-byte 66) (bytes-byte 133) z5))
+         ;; Literal without indexing new name (5-byte Huffman -> "00000000") + 1-byte raw value "x"
+         (blk-nm5 (cat (bytes-byte 0) (bytes-byte 133) z5 (bytes-byte 1) "x"))
+         (msg-trunc "hpack: truncated integer")
+         (msg-ovf "hpack: integer exceeds 2^31-1 or 5 continuation octets")
+         (msg-after "hpack: dynamic table size update after the first field of a header block")
+         (tail-tr1 (bytes-byte 63))
+         (tail-tr2 (cat (bytes-byte 63) (bytes-byte 128)))
+         (tail-ov1 (cat (bytes-byte 63) (bytes-byte 128) (bytes-byte 128) (bytes-byte 128)
+                        (bytes-byte 128) (bytes-byte 128) (bytes-byte 0)))
+         (tail-ov2 (cat (bytes-byte 63) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255)
+                        (bytes-byte 255) (bytes-byte 8)))
+         (tail-ok (bytes-byte 32))
+         (p1 (cat (bytes-byte 32) (bytes-byte 130)))
+         (p2 (cat (bytes-byte 32) (bytes-byte 32) (bytes-byte 130)))
+         (pl (bytes-byte 130))
+         (ok-str8 (match (hp/hpack-decode d-str8 blk-val5)
+                    ((res/Err _e) nil)
+                    ((res/Ok pr) (equal (hp/hpackfield-value (car (cdr pr))) "00000000")))))
+    (->> tl
+      (th/ck "huff: m=5, 7, 15 max-expansion ('0'x8, '0'x11, '0'x24) pass at exact limit and fail code 4 one below"
+          (and (huff-exact-bound? lut 5 8) (huff-exact-bound? lut 7 11) (huff-exact-bound? lut 15 24)))
+      (th/ck "hpack: max-string-bytes=7 rejects 5 zero-byte Huffman value/name (8 B) and max-string-bytes=8 accepts"
+          (and (dec-err-exact? (hp/hpack-decode d-str7 blk-val5) 2
+                               "hpack: field value exceeds the header list or string size limit")
+               (dec-err-exact? (hp/hpack-decode d-str7 blk-nm5) 2
+                               "hpack: field name exceeds the header list or string size limit")
+               ok-str8))
+      (th/ck "hpack: post-field truncated size update after 1 or 2 leading updates reports truncated integer"
+          (and (dec-err-exact? (hp/hpack-decode d0 (cat p1 tail-tr1)) 1 msg-trunc)
+               (dec-err-exact? (hp/hpack-decode d0 (cat p1 tail-tr2)) 1 msg-trunc)
+               (dec-err-exact? (hp/hpack-decode d0 (cat p2 tail-tr1)) 1 msg-trunc)))
+      (th/ck "hpack: post-field overflowing size update after 1 or 2 leading updates reports integer overflow"
+          (and (dec-err-exact? (hp/hpack-decode d0 (cat p1 tail-ov1)) 1 msg-ovf)
+               (dec-err-exact? (hp/hpack-decode d0 (cat p1 tail-ov2)) 1 msg-ovf)
+               (dec-err-exact? (hp/hpack-decode d0 (cat p2 tail-ov1)) 1 msg-ovf)))
+      (th/ck "hpack: post-field valid-int size update after leading update still reports after-first-field error"
+          (and (dec-err-exact? (hp/hpack-decode d0 (cat p1 tail-ok)) 1 msg-after)
+               (dec-err-exact? (hp/hpack-decode d0 (cat p1 (bytes-byte 63) (bytes-byte 0))) 1 msg-after)))
+      (th/ck "hpack: decoder needing size update checks post-field size-update integer before after-first-field error"
+          (and (dec-err-exact? (hp/hpack-decode d-need (cat p1 tail-tr1)) 1 msg-trunc)
+               (dec-err-exact? (hp/hpack-decode d-need (cat p1 tail-ov1)) 1 msg-ovf)
+               (dec-err-exact? (hp/hpack-decode d-need (cat p1 tail-ok)) 1 msg-after)))
+      (th/ck "hpack: plain block without prelude keeps after-first-field error for malformed post-field size update"
+          (and (dec-err-exact? (hp/hpack-decode d0 (cat pl tail-tr1)) 1 msg-after)
+               (dec-err-exact? (hp/hpack-decode d0 (cat pl tail-ov1)) 1 msg-after)
+               (dec-err-exact? (hp/hpack-decode d0 (cat pl tail-ok)) 1 msg-after))))))
+
 ;; Entry point
 
 ;; Runs every group and returns ALL_TESTS_PASSED with the check count, or raises with the failures.
@@ -519,7 +754,10 @@
               (t-manual-dropped)
               (t-push-goaway)
               (t-push-goaway-hpack)
-              (t-reserved-wu-zero))))
+              (t-reserved-wu-zero)
+              (t-hpack-fastpath-huff)
+              (t-hpack-fastpath-codec)
+              (t-hpack-r2-regress))))
     (if (null (th/tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (th/tally-n tl)) " checks)")
       (error (cat "h2_ws_r68_regress_test failed (" (str (len (th/tally-fails tl))) "/" (str (th/tally-n tl)) "):\n"

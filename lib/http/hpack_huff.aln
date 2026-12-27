@@ -791,8 +791,8 @@
   (def huff-lut32-new () -> i32-vec
     (lut-build32 0))
 
-  ;; O(1) layout/compatibility guard for public 12-bit i32-vec wrappers: rejects wrong-length, legacy 8,545-lane, and
-  ;; zeroed tables; callers must supply a genuine LUT built by huff-lut32-new (internal loops still enforce termination and bounds).
+  ;; O(1) layout/compatibility spot-check for public 12-bit i32-vec wrappers: samples 6 lanes to reject wrong-length,
+  ;; legacy 8,545-lane, and zeroed tables; callers must supply a genuine LUT built by huff-lut32-new (internal short-code loops assume genuine lengths <= 12).
   (def- lut32-ok? ((lut i32-vec)) -> bool
     (and (fx= (i32-vec-len lut) 4449)
          (fx= (i32-vec-ref lut 0) 404226378)
@@ -841,22 +841,6 @@
 
   ;; Zero-cost narrowing of a statically bounded u64 result to fixnum i64.
   (defmacro u64-fx (x m) `(let ((uf--x (u64->i64 (u64-and ,x ,m)))) (if (fixnump uf--x) uf--x 0)))
-
-  ;; Finishes the final nb < 12 bits on 12-bit i32-vec lut (right-aligned acc for dec32-lim).
-  (def- dec-tail32 ((lut i32-vec) (acc i64) (nb i64) (lim i64) (sb !strbuf)) -> (values str i64)
-    (let ((_g (i32-vec-ref lut 4448)))
-      (if (fx= nb 0)
-        (dec-end 0 0 lim sb)
-        (let* ((e (i32-vec-ref lut (fxand (fxshl acc (fx- 12 nb)) 4095)))
-               (l2 (fxand e 15))
-               (l1 (fxand (fxshr e 6) 15)))
-          (cond
-            ((or (fx= l1 0) (fx> l1 nb)) (dec-end acc nb lim sb))
-            ((and (fx>= e 0) (fx> l2 0) (fx<= l2 nb))
-             (let ((r (fx- nb l2)))
-               (dec-tail32 lut (fxand acc (fx- (fxshl 1 r) 1)) r lim (strbuf-push-u16! sb (fxshr e 15)))))
-            (t (let ((r (fx- nb l1)))
-                 (dec-tail32 lut (fxand acc (fx- (fxshl 1 r) 1)) r lim (strbuf-push-byte! sb (fxand (fxshr e 15) 255))))))))))
 
   ;; Cold loader for slices ending within the first 8 bytes of s: reads rem (1..7) bytes from s[pos..pos+rem) left-aligned at bit 59 in fixnum i64.
   (def- dec32-load-short ((s str) (pos i64) (rem i64)) -> i64
@@ -963,7 +947,7 @@
              (sym (fxshr hit 5)))
         (if (or (fx< hit 0) (fx= sym 256)) -1 (fxor sym (fxshl l 16))))))
 
-  ;; @opt-hot Strictly self-tail-recursive 4-GPR 100%-call-free 64-bit u64 12-bit L1d-hot Huffman decoder (0 LICM fallbacks!):
+  ;; @opt-hot Strictly self-tail-recursive 4-GPR 64-bit u64 12-bit L1d-hot Huffman decoder (0 LICM fallbacks; cold call on long codes):
   ;; bit-n = bit(0..30) | n<<31; strictly bounds every 8B load to [pos..n) (never crosses logical slice end n), with
   ;; compact unified 3-byte/2-byte mixed (2+1/1+2/1+1) emit and 8B/4B pure 2-sym fast path.
   (def- dec32-fast-core ((sb !strbuf) (lut i32-vec) (s str) (bit-n i64)) -> !strbuf
@@ -1019,7 +1003,8 @@
   (defmacro dec32-start! (want lut s i n)
     `(strbuf-to-str (dec32-fast-core (strbuf-new ,want) ,lut ,s (fxor (fxshl ,i 3) (fxshl ,n 31)))))
 
-  ;; Limit-checked Huffman decode loop on 12-bit i32-vec lut (used only when 2*m > lim, e.g. tight list-byte budgets).
+  ;; Limit-checked Huffman decode loop on a genuine 12-bit i32-vec LUT (fallback when the fast-path output bound exceeds cap or errors;
+  ;; short-code branches assume genuine LUT entry lengths <= 12).
   (def- dec32-lim ((lut i32-vec) (s str) (i-nb i64) (acc i64) (n-lim i64) (sb !strbuf)) -> (values str i64)
     (let ((nb (fxand i-nb 255)))
       (if (fx>= nb 12)
@@ -1039,19 +1024,23 @@
                              (dec32-lim lut s (fxor (fxshl i 8) r) (fxand a0 (fx- (fxshl 1 r) 1)) n-lim
                                         (strbuf-push-byte! sb (fxshr hit 5)))))))))
             (let ((l2 (fxand e 15)))
-              (cond
-                ((and (fx>= e 0) (fx> l2 0) (fx<= l2 12))
-                 (dec32-lim lut s (fxor (fxand i-nb -256) (fx- nb l2)) acc n-lim (strbuf-push-u16! sb (fxshr e 15))))
-                ((fx<= l1 12)
-                 (dec32-lim lut s (fxor (fxand i-nb -256) (fx- nb l1)) acc n-lim (strbuf-push-byte! sb (fxand (fxshr e 15) 255))))
-                (t (values "" 3))))))
+              (if (and (fx>= e 0) (fx> l2 0))
+                (dec32-lim lut s (fxor (fxand i-nb -256) (fx- nb l2)) acc n-lim (strbuf-push-u16! sb (fxshr e 15)))
+                (dec32-lim lut s (fxor (fxand i-nb -256) (fx- nb l1)) acc n-lim (strbuf-push-byte! sb (fxand (fxshr e 15) 255)))))))
         (let ((i (fxshr i-nb 8)) (n (fxand n-lim 268435455)) (lim (fxshr n-lim 28))
               (a0 (fxand acc (fx- (fxshl 1 nb) 1))))
           (cond ((fx<= (fx+ i 4) n)
                  (if (fx> (strbuf-len sb) lim) (values "" 4)
                    (dec32-lim lut s (fxor (fxshl (fx+ i 4) 8) (fx+ nb 32)) (fxor (fxshl a0 32) (bytes-u32be-at s i)) n-lim sb)))
                 ((fx< i n) (dec32-lim lut s (fxor (fxshl (fx+ i 1) 8) (fx+ nb 8)) (fxor (fxshl a0 8) (byte s i)) n-lim sb))
-                (t (dec-tail32 lut a0 nb lim sb)))))))
+                ((fx= nb 0) (dec-end 0 0 lim sb))
+                (t (let* ((e (i32-vec-ref lut (fxand (fxshl a0 (fx- 12 nb)) 4095)))
+                          (l2 (fxand e 15)) (l1 (fxand (fxshr e 6) 15)))
+                     (cond
+                       ((or (fx= l1 0) (fx> l1 nb)) (dec-end a0 nb lim sb))
+                       ((and (fx>= e 0) (fx> l2 0) (fx<= l2 nb))
+                        (dec32-lim lut s (fxor (fxshl i 8) (fx- nb l2)) a0 n-lim (strbuf-push-u16! sb (fxshr e 15))))
+                       (t (dec32-lim lut s (fxor (fxshl i 8) (fx- nb l1)) a0 n-lim (strbuf-push-byte! sb (fxand (fxshr e 15) 255))))))))))))
 
   ;; Zero-cost narrowing of a statically fit61 u64 result to fixnum i64.
   (defmacro u64->fx (x) `(let ((uf--x (u64->i64 ,x))) (if (fixnump uf--x) uf--x 0)))
@@ -1091,7 +1080,7 @@
                  (dec32-lim lut s (fxshl i 8) 0 (fxor n (fxshl 268435440 28)) (strbuf-new 16))))
              (dec32-lim lut s (fxshl i 8) 0 (fxor n (fxshl 268435440 28)) (strbuf-new want)))))))
 
-  ;; Decodes Huffman octets s[i..n) with compact 4,449-lane i32-vec lut into at most lim octets (zero idiv; fast path when 2*m <= cap).
+  ;; Decodes Huffman octets s[i..n) with compact 4,449-lane i32-vec lut into at most lim octets (zero idiv; fast path when (13*m)>>3 <= cap).
   (def huff-decode-limit32 ((lut i32-vec) (s str) (i i64) (n i64) (lim i64)) -> (values str i64)
     (cond
       ((or (not (lut32-ok? lut)) (fx< i 0) (fx< n i) (fx> n (len s))) (values "" 3))
@@ -1103,7 +1092,8 @@
                 (want (if (fx> w0 268435456) 268435456 w0)))
            (cond
              ((fx> m (fxshr (fx+ (fx* cap 30) 7) 3)) (values "" 4))
-             ((fx<= (fxshl m 1) cap)
+             ;; Upper bound floor(13*m/8) >= floor(8*m/5) (proven over 0..268435440; max 13*m << 2^60-1).
+             ((fx<= (fxshr (fx* m 13) 3) cap)
               (let ((out (dec32-start! want lut s i n)))
                 (if (fx> (len out) 0) (values out 0)
                   (dec32-lim lut s (fxshl i 8) 0 (fxor n (fxshl cap 28)) (strbuf-new 16)))))
