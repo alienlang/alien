@@ -1,5 +1,5 @@
-;;; bench/media/golden_abi.aln -- Offsets, field types, sizes and constants of the public C interfaces that golden_gen.aln uses
-;;; directly (zlib's z_stream, libwebp's encoder structs and libpng's palette structs). The generator names them only
+;;; bench/media/golden_abi.aln -- Offsets, field types, sizes and constants of the public C interfaces that golden_gen.aln and
+;;; media_arms.aln use directly (zlib's z_stream, libwebp's encoder structs and libpng's palette structs). Both name them only
 ;;; through the macros below, and golden_build.aln asserts these same tables against the pinned headers, so a number
 ;;; cannot be checked in one place and wrong in the other. The layouts are the 64-bit ones; another layout fails the
 ;;; build instead of writing through a wrong offset. An unknown name is a compile error.
@@ -11,7 +11,7 @@
   (struct Field (owner str) (name str) (off i64) (size i64) (kind str))
   (type Named (pair str i64))
 
-  ;; Fields that golden_gen.aln reads or writes.
+  ;; Fields that the generator and the arms read or write.
   (def- fields () -> (list Field)
     (list (make-field "z_stream" "next_in" 0 8 "z_const Bytef *")
           (make-field "z_stream" "avail_in" 8 4 "uInt")
@@ -38,12 +38,12 @@
           (make-field "png_color_16" "blue" 6 2 "png_uint_16")
           (make-field "png_color_16" "gray" 8 2 "png_uint_16")))
 
-  ;; Sizes of the structs that golden_gen.aln allocates.
+  ;; Sizes of the structs they allocate.
   (def- sizes () -> (list Named)
     (list (cons "z_stream" 112) (cons "WebPConfig" 116) (cons "WebPPicture" 256) (cons "WebPMemoryWriter" 32)
           (cons "png_color" 3) (cons "png_color_16" 10)))
 
-  ;; Constants of png.h and zlib.h.
+  ;; Constants of png.h, zlib.h and webp/encode.h.
   (def- constants () -> (list Named)
     (list (cons "PNG_COLOR_TYPE_GRAY" 0) (cons "PNG_COLOR_TYPE_RGB" 2) (cons "PNG_COLOR_TYPE_PALETTE" 3)
           (cons "PNG_COLOR_TYPE_GRAY_ALPHA" 4) (cons "PNG_COLOR_TYPE_RGBA" 6) (cons "PNG_INTERLACE_NONE" 0)
@@ -51,7 +51,7 @@
           (cons "PNG_FILTER_SUB" 16) (cons "PNG_FILTER_UP" 32) (cons "PNG_FILTER_AVG" 64)
           (cons "PNG_FILTER_PAETH" 128) (cons "Z_OK" 0) (cons "Z_STREAM_END" 1) (cons "Z_STREAM_ERROR" -2)
           (cons "Z_DEFLATED" 8) (cons "Z_HUFFMAN_ONLY" 2) (cons "Z_DEFAULT_STRATEGY" 0) (cons "Z_FINISH" 4)
-          (cons "Z_SYNC_FLUSH" 2)))
+          (cons "Z_SYNC_FLUSH" 2) (cons "WEBP_PRESET_DEFAULT" 0)))
 
   ;; Offset of a field among xs, which must be n bytes wide (n of 0 accepts any width).
   (def- offset ((struct str) (name str) (n i64) (xs (list Field))) -> i64

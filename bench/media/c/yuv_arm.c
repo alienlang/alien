@@ -1,17 +1,14 @@
-// bench/media/c/yuv_arm.c -- the libyuv reference arm (design Sections 2 and 7.4): reference-only camera rows until
-// W5 lands Alien's camera pipeline, and the libyuv C-path golden data of Section 9.5.
+// bench/media/c/yuv_arm.c -- what the libyuv reference arm (bench/media/yuv_arm.aln) still needs a C compiler for
+// (design Sections 2 and 7.4): the timed camera stages, and the input frame they share with the NV21 dump.
 //
-// Usage: yuv_arm time <stage> <rgb-1920x1080-file> <reps> <reused|fresh>
-//          stage: nv21-rgba | bilinear-720p | box-480x270 | rgba-gray. Prints "ns=<samples> bytes=<n> meta=<geometry>"
-//          after one untimed warm-up. "reused" writes into a destination allocated and touched before timing (the
-//          camera ring-buffer contract); "fresh" allocates a zeroed destination inside the timed region.
-//        yuv_arm golden <out-dir>
-//          Writes nv21_64x48.yuv and prints the libyuv C-path digests of Section 9.5: the RGBA output of I444ToABGR on
-//          the 65^3 grid of Y, U, V triples (every 4th value per channel plus 255), and the RGBA output of NV21ToABGR on
-//          the 64x48 frame. MaskCpuFlags(1) disables every SIMD path, so the digests are the portable C rows'.
+// yuv_arm.aln parses the arguments, makes the Section 9.5 golden data, dumps and hashes the NV21 frame, and reports
+// the samples. The timed loop stays here with the stage calls it times, because that loop is the rival the
+// benchmark measures. load_frame stays with it, so a timed invocation still reads and converts its input exactly
+// as the C program did, in the same order and with the same allocations.
 //
 // The input frame is the photo raster in libyuv's naming: RGB bytes are "RAW", RGBA bytes are "ABGR"; the NV21 frame is
-// derived from it with ABGRToI420 and I420ToNV21, both outside the timed region.
+// derived from it with ABGRToI420 and I420ToNV21, both outside the timed region. golden_abi.aln and golden_build.aln
+// check the prototypes yuv_arm.aln uses against libyuv's headers at build time.
 
 #define _POSIX_C_SOURCE 200809L
 #include <stdint.h>
@@ -21,7 +18,6 @@
 #include <time.h>
 
 #include "libyuv.h"
-#include "sha256.h"
 
 #define W 1920
 #define H 1080
@@ -85,7 +81,24 @@ static int run_stage(const char *stage, const Frame *fr, uint8_t *dst) {
   return ABGRToJ400(fr->rgba, W * 4, dst, W, W, H);
 }
 
-static int time_mode(const char *stage, const char *path, int reps, int fresh) {
+// One timed invocation: the input frame, the untimed warm-up, the samples allocation, and the timed repetitions.
+// "reused" writes into a destination allocated and touched before timing (the camera ring-buffer contract); a fresh
+// destination is allocated and zeroed inside the timed region. The output bytes, width, height, channels and
+// sink stay in globals with typed getters, so the driver allocates no result record whose layout the
+// build would have to guess at.
+static int64_t yuv_facts[5];
+static Frame yuv_frame;
+
+int64_t media_yuv_bytes(void) { return yuv_facts[0]; }
+int64_t media_yuv_width(void) { return yuv_facts[1]; }
+int64_t media_yuv_height(void) { return yuv_facts[2]; }
+int64_t media_yuv_channels(void) { return yuv_facts[3]; }
+int64_t media_yuv_sink(void) { return yuv_facts[4]; }
+uint8_t *media_yuv_rgba(void) { return yuv_frame.rgba; }
+uint8_t *media_yuv_y(void) { return yuv_frame.y; }
+uint8_t *media_yuv_vu(void) { return yuv_frame.vu; }
+
+uint64_t *media_yuv_time(const char *stage, const char *path, int reps, int fresh) {
   if (reps < 1) die("reps must be positive");
   Frame fr = load_frame(path);
   Shape sh = shape_of(stage);
@@ -104,77 +117,13 @@ static int time_mode(const char *stage, const char *path, int reps, int fresh) {
     sink += o[(size_t)r % sh.bytes];
     if (fresh) free(o);
   }
-  printf("ns=");
-  for (int r = 0; r < reps; r++) printf(r ? ",%llu" : "%llu", (unsigned long long)t[r]);
-  printf(" bytes=%zu meta=%dx%dx%dx8 sink=%u\n", sh.bytes, sh.ow, sh.oh, sh.ch, sink);
-  return 0;
-}
-
-// The Section 9.5 grid value k of 65: every 4th value, then 255.
-static uint8_t grid(int k) { return (uint8_t)(k == 64 ? 255 : 4 * k); }
-
-static int golden_mode(const char *dir) {
-  MaskCpuFlags(1);  // the portable C rows only
-  int gw = 65, gh = 65 * 65;
-  uint8_t *y = xcalloc((size_t)gw * gh), *u = xcalloc((size_t)gw * gh), *v = xcalloc((size_t)gw * gh);
-  for (int r = 0; r < gh; r++)
-    for (int c = 0; c < gw; c++) {
-      size_t i = (size_t)r * gw + c;
-      y[i] = grid(c), u[i] = grid(r / 65), v[i] = grid(r % 65);
-    }
-  uint8_t *out = xcalloc((size_t)gw * gh * 4);
-  if (I444ToABGR(y, gw, u, gw, v, gw, out, gw * 4, gw, gh)) die("I444ToABGR failed");
-  char hex[65];
-  sha256_hex(out, (size_t)gw * gh * 4, hex);
-  printf("yuv-grid i444-to-rgba bt601-limited c-path triples=274625 sha256=%s\n", hex);
-  int fw = 64, fh = 48;
-  size_t fn = (size_t)fw * fh * 3 / 2;
-  uint8_t *nv = xcalloc(fn), *rgba = xcalloc((size_t)fw * fh * 4);
-  uint32_t s = 20261210;
-  for (size_t i = 0; i < fn; i++) {
-    s = s * 1664525u + 1013904223u;
-    nv[i] = (uint8_t)(i < (size_t)fw * fh ? (i % fw) * 3 + (i / fw) * 2 + (s >> 29) : 64 + (s >> 26));
-  }
-  char path[1024];
-  snprintf(path, sizeof path, "%s/nv21_64x48.yuv", dir);
-  FILE *f = fopen(path, "wb");
-  if (!f || fwrite(nv, 1, fn, f) != fn || fclose(f)) die("cannot write nv21_64x48.yuv");
-  if (NV21ToABGR(nv, fw, nv + (size_t)fw * fh, fw, rgba, fw * 4, fw, fh)) die("NV21ToABGR failed");
-  sha256_hex(rgba, (size_t)fw * fh * 4, hex);
-  printf("nv21 nv21_64x48.yuv 64 48 nv21-to-rgba bt601-limited c-path sha256=%s\n", hex);
-  return 0;
-}
-
-static int dump_nv21_mode(const char *rgb_path, const char *nv21_out, const char *rgba_out) {
-  MaskCpuFlags(1);  // deterministic portable C path per W5 Addendum Section 2
-  Frame fr = load_frame(rgb_path);
-  size_t y_n = (size_t)W * H, vu_n = (size_t)W * H / 2, rgba_n = (size_t)W * H * 4;
-  uint8_t *nv = xcalloc(y_n + vu_n);
-  memcpy(nv, fr.y, y_n);
-  memcpy(nv + y_n, fr.vu, vu_n);
-  FILE *f1 = fopen(nv21_out, "wb");
-  if (!f1 || fwrite(nv, 1, y_n + vu_n, f1) != y_n + vu_n || fclose(f1)) die("cannot write nv21 output");
-  FILE *f2 = fopen(rgba_out, "wb");
-  if (!f2 || fwrite(fr.rgba, 1, rgba_n, f2) != rgba_n || fclose(f2)) die("cannot write rgba output");
-  uint8_t *conv = xcalloc(rgba_n);
-  if (NV21ToABGR(fr.y, W, fr.vu, W, conv, W * 4, W, H)) die("NV21ToABGR failed");
-  char h_nv[65], h_rg[65], h_cv[65];
-  sha256_hex(nv, y_n + vu_n, h_nv);
-  sha256_hex(fr.rgba, rgba_n, h_rg);
-  sha256_hex(conv, rgba_n, h_cv);
-  printf("nv21_sha256=%s rgba_sha256=%s nv21_rgba_c_sha256=%s\n", h_nv, h_rg, h_cv);
-  free(nv);
-  free(conv);
+  yuv_facts[0] = (int64_t)sh.bytes, yuv_facts[1] = sh.ow, yuv_facts[2] = sh.oh, yuv_facts[3] = sh.ch, yuv_facts[4] = sink;
+  free(dst);
   free(fr.rgba);
   free(fr.y);
   free(fr.vu);
-  return 0;
+  return t;
 }
 
-int main(int argc, char **argv) {
-  if (argc == 6 && !strcmp(argv[1], "time")) return time_mode(argv[2], argv[3], atoi(argv[4]), !strcmp(argv[5], "fresh"));
-  if (argc == 3 && !strcmp(argv[1], "golden")) return golden_mode(argv[2]);
-  if (argc == 5 && !strcmp(argv[1], "dump-nv21")) return dump_nv21_mode(argv[2], argv[3], argv[4]);
-  die("usage: yuv_arm time <stage> <rgb-file> <reps> <reused|fresh> | yuv_arm golden <out-dir> | yuv_arm dump-nv21 <rgb> <nv21> <rgba>");
-  return 2;
-}
+// The same input frame for the NV21 dump: the RGBA raster and the two NV21 planes, which the caller frees.
+void media_yuv_load_frame(const char *path) { yuv_frame = load_frame(path); }

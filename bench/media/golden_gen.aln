@@ -152,11 +152,18 @@
     (need (fx<= (len p) 1023) "output path is too long")
     p))
 
+;; Bytes at..n written in windows of at most 64 MiB, because one sys-fd call refuses anything past 256 MiB.
+(def- write-windows ((fd i64) (p int) (at i64) (n i64)) -> bool (!io !fs !ffi)
+  (if (fx>= at n)
+    t
+    (let ((k (if (fx> (fx- n at) 67108864) 67108864 (fx- n at))))
+      (and (fx= (sys-fd-write-ptr fd (+ p at) k) k) (write-windows fd p (fx+ at k) n)))))
+
 ;; Write n foreign bytes to path, replacing it. Returns whether opening, writing and closing all worked, so a caller
-;; that owns buffers can free them before the run ends.
+;; that owns buffers can free them before the run ends. The descriptor closes even when a write failed.
 (def- write-file-ok ((path str) (p int) (n i64)) -> bool (!io !fs !ffi)
   (let ((fd (fd-open path 21 438)))
-    (if (fx< fd 0) nil (let ((ok (fx= (sys-fd-write-ptr fd p n) n))) (and ok (fx= (fd-close fd) 0))))))
+    (if (fx< fd 0) nil (let* ((ok (write-windows fd p 0 n)) (closed (fx= (fd-close fd) 0))) (and ok closed)))))
 
 ;; write-file-ok for callers with nothing to free first.
 (def- write-file-bytes ((path str) (p int) (n i64) (msg str)) -> i64 (!io !fs !ffi)

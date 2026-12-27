@@ -1,25 +1,30 @@
-// bench/media/c/media_arms.c -- pinned libpng and libwebp arms of the mobile media benchmark (design Section 9).
+// bench/media/c/media_arms.c -- what the pinned libpng, libwebp and libjpeg-turbo arms (bench/media/media_arms.aln)
+// still need a C compiler for (design Section 9).
 //
-// Modes (every timed mode runs one untimed warm-up, which also writes [out], then prints one line
-// "ns=<sample,...> bytes=<output bytes>" with the raw per-repetition samples):
-//   prep <corpus-dir>                          build the scored fixtures from the tiles written by gen_fixtures.aln
-//   prep-report <corpus-dir>                   build the report-only set of Section 9.2 (after prep)
-//   mkflat <out.png>                           a flat 9000x7500 RGBA8 PNG whose 270,000,000-byte raster crosses Alien's
-//                                              256 MiB flat-to-strip threshold (memory telemetry, Section 7.2)
-//   dec-png <file> <reps> [out]                libpng decode into Alien's layout (Section 9.3 decode boundary)
-//   enc-png <raw> <w> <h> <ch> <reps> [out]    libpng encode, zlib level 6, default adaptive filters
-//   dec-webp <file> <reps> [out]               WebPGetFeatures + limit checks + allocating WebPDecode (MODE_RGBA)
-//   enc-webp <raw> <w> <h> <preset> <reps> [out]  lossless WebPConfigLosslessPreset(preset) with exact = 1
+// media_arms.aln parses the arguments, reads every file, checks the limits that fall outside the timer, builds all
+// of the fixtures, evaluates the JPEG encodes, and reports the samples. This file keeps three things:
+//
+// - The timed decode and encode loops, together with the codec sequences they time. Each media_time_* function runs
+//   the arm's untimed warm-up, writes its optional output, allocates the samples, and only then times the
+//   repetitions, in exactly the order the C program did, because moving the output write or the samples allocation
+//   across that boundary would change the allocator state the repetitions start from. The decoder limits below
+//   fall inside the timer, so they stay here too.
+// - libpng's setjmp sequences that the timed loops do not already cover: the explicit fixture writer and the flat
+//   image, which is written row by row so its raster never exists in this process.
+// - The static inline functions and macros that are not symbols Alien can call, libjpeg-turbo's SIMD probes, and
+//   printf's exact fixed-point rounding for the JPEG evaluation.
 //
 // Decodes apply Alien's effective limits before any allocation sized by the image: PNG 16384 x 16384, 268,435,456
 // pixels, 1 GiB (libpng from IHDR and tRNS after png_read_info, with the predicted row size asserted after
 // png_read_update_info); VP8L 16384 x 16384, 8,388,608 pixels, 32 MiB, 64 MiB of input (from WebPGetFeatures).
 // Every allocation goes through bench/media/c/alloc_hooks.c (libpng callbacks, the patched libwebp, the harness), and
-// every timed decode must classify as an acceptance under its precedence; anything else aborts the run.
+// every timed decode must classify as an acceptance under its precedence; anything else aborts the run. Failures
+// end the process here with the messages the C program had, so a library refusal never reads as out of memory.
+// A libpng write warning is the exception: it travels back as a value, because the fixture must not be written.
+// golden_abi.aln and golden_build.aln check the offsets, constants and prototypes media_arms.aln uses against these
+// headers at build time.
 
 #define _POSIX_C_SOURCE 200809L
-#include <errno.h>
-#include <math.h>
 #include <png.h>
 #include <setjmp.h>
 #include <stdint.h>
@@ -58,31 +63,12 @@ static void *xmalloc(size_t n) {
   return p;
 }
 
-static unsigned char *read_file(const char *p, size_t *n) {
-  FILE *f = fopen(p, "rb");
-  if (!f) die(p);
-  if (fseek(f, 0, SEEK_END)) die("seek failed");
-  long sz = ftell(f);
-  if (sz < 0 || fseek(f, 0, SEEK_SET)) die("tell failed");
-  unsigned char *b = xmalloc((size_t)sz);
-  if (fread(b, 1, (size_t)sz, f) != (size_t)sz) die("short read");
-  fclose(f);
-  *n = (size_t)sz;
-  return b;
-}
-
 static void write_file(const char *p, const void *b, size_t n) {
   FILE *f = fopen(p, "wb");
   if (!f || fwrite(b, 1, n, f) != n || fclose(f)) die(p);
 }
 
 static char meta[64] = "-";  // WxHxCHANNELSxDEPTH of the last decode, for the parity check
-
-static void print_samples(const uint64_t *t, int reps, size_t bytes) {
-  printf("ns=");
-  for (int i = 0; i < reps; i++) printf(i ? ",%llu" : "%llu", (unsigned long long)t[i]);
-  printf(" bytes=%zu meta=%s\n", bytes, meta);
-}
 
 // ------------------------------------------------------------------------------------------------ libpng
 typedef struct {
@@ -96,6 +82,18 @@ typedef struct {
 } MemW;
 
 static unsigned long png_warnings;
+static char png_write_warning[256];
+
+// Records libpng's first write warning instead of printing it and carrying on, which is what the C program did. A
+// warning can mean libpng quietly dropped something, so a fixture that drew one must not be written at all. The
+// sequence finishes first, so cleanup stays simple, and the caller then refuses its output.
+static void on_write_warning(png_structp p, png_const_charp m) {
+  (void)p;
+  if (!png_write_warning[0]) {
+    strncpy(png_write_warning, m, sizeof png_write_warning - 1);
+    png_write_warning[sizeof png_write_warning - 1] = 0;
+  }
+}
 
 static png_voidp rec_malloc(png_structp p, png_alloc_size_t n) {
   (void)p;
@@ -210,12 +208,20 @@ static unsigned char *png_dec(const unsigned char *d, size_t n, size_t *outlen, 
 // Encodes 8-bit gray, gray-alpha, RGB, or RGBA (ch 1..4) or 8-bit palette (ch -1) at zlib level 6.
 static size_t png_enc(const unsigned char *px, int w, int h, int ch, int interlace, const png_color *pal, int npal,
                       unsigned char **out) {
-  png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+  png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, on_write_warning);
+  if (!png) die("libpng write error");
   png_infop info = png_create_info_struct(png);
-  MemW m = {NULL, 0, 0};
+  MemW *m = calloc(1, sizeof *m);  // heap, not automatic: callbacks change it after setjmp, cleanup reads it after longjmp
+  if (!m) die("out of memory");
   png_bytep *volatile rows = NULL;
-  if (!png || !info || setjmp(png_jmpbuf(png))) die("libpng write error");
-  png_set_write_fn(png, &m, mem_write, mem_flush);
+  if (!info || setjmp(png_jmpbuf(png))) {
+    png_destroy_write_struct(&png, info ? &info : NULL);
+    free(rows);
+    free(m->d);
+    free(m);
+    die("libpng write error");
+  }
+  png_set_write_fn(png, m, mem_write, mem_flush);
   int ct = ch == 1 ? PNG_COLOR_TYPE_GRAY : ch == 2 ? PNG_COLOR_TYPE_GRAY_ALPHA : ch == 3 ? PNG_COLOR_TYPE_RGB
            : ch == 4 ? PNG_COLOR_TYPE_RGBA : PNG_COLOR_TYPE_PALETTE;
   png_set_IHDR(png, info, (png_uint_32)w, (png_uint_32)h, 8, ct, interlace ? PNG_INTERLACE_ADAM7 : PNG_INTERLACE_NONE,
@@ -230,8 +236,10 @@ static size_t png_enc(const unsigned char *px, int w, int h, int ch, int interla
   png_write_end(png, NULL);
   png_destroy_write_struct(&png, &info);
   free(rows);
-  *out = m.d;
-  return m.n;
+  *out = m->d;
+  size_t n = m->n;
+  free(m);
+  return n;
 }
 
 // ------------------------------------------------------------------------------------------------ libwebp
@@ -354,6 +362,7 @@ static void grow_term_dest(j_compress_ptr cinfo) {
   d->len = d->cap - d->pub.free_in_buffer;
 }
 
+// Every caller passes warns and err_buf, so neither is tested here: the tests would only reappear inside the timer.
 static unsigned char *jpeg_dec(const unsigned char *d, size_t n, size_t *outlen, unsigned long *warns,
                                char *err_buf, size_t err_cap) {
   JpegDecState *st = (JpegDecState *)calloc(1, sizeof *st);
@@ -364,9 +373,8 @@ static unsigned char *jpeg_dec(const unsigned char *d, size_t n, size_t *outlen,
   if (setjmp(st->je.jb)) {
     jpeg_destroy_decompress(&st->cinfo);
     free(st->pix);
-    if (warns) *warns = st->je.warnings;
-    if (err_buf && err_cap)
-      snprintf(err_buf, err_cap, "%s", st->je.err[0] ? st->je.err : "libjpeg-turbo decode error");
+    *warns = st->je.warnings;
+    snprintf(err_buf, err_cap, "%s", st->je.err[0] ? st->je.err : "libjpeg-turbo decode error");
     free(st);
     return NULL;
   }
@@ -374,7 +382,7 @@ static unsigned char *jpeg_dec(const unsigned char *d, size_t n, size_t *outlen,
   jpeg_mem_src(&st->cinfo, d, (unsigned long)n);
   if (jpeg_read_header(&st->cinfo, TRUE) != JPEG_HEADER_OK) {
     jpeg_destroy_decompress(&st->cinfo);
-    if (err_buf && err_cap) snprintf(err_buf, err_cap, "jpeg_read_header failed");
+    snprintf(err_buf, err_cap, "jpeg_read_header failed");
     free(st);
     return NULL;
   }
@@ -391,7 +399,7 @@ static unsigned char *jpeg_dec(const unsigned char *d, size_t n, size_t *outlen,
   uint64_t w = st->cinfo.output_width, h = st->cinfo.output_height, ch = (uint64_t)st->cinfo.output_components;
   if (!w || !h || w > MAX_DIM || h > MAX_DIM || w * h > MAX_PIXELS || w * h * ch > MAX_BYTES) {
     jpeg_destroy_decompress(&st->cinfo);
-    if (err_buf && err_cap) snprintf(err_buf, err_cap, "over the raster limits");
+    snprintf(err_buf, err_cap, "over the raster limits");
     free(st);
     return NULL;
   }
@@ -410,7 +418,7 @@ static unsigned char *jpeg_dec(const unsigned char *d, size_t n, size_t *outlen,
   snprintf(meta, sizeof meta, "%ux%ux%dx8", (unsigned)w, (unsigned)h, (int)ch);
   jpeg_destroy_decompress(&st->cinfo);
   unsigned char *res = st->pix;
-  if (warns) *warns = st->je.warnings;
+  *warns = st->je.warnings;
   *outlen = tot;
   free(st);
   return res;
@@ -460,176 +468,26 @@ static size_t jpeg_enc(const unsigned char *px, int w, int h, int ch, int qualit
   return sz;
 }
 
-// ------------------------------------------------------------------------------------------------ fixtures
-#define TILE_W 640
-#define TILE_H 480
-#define NTILES 49
-
-static unsigned char *load_tile(const char *dir, int i) {
-  char p[1024];
-  size_t n;
-  snprintf(p, sizeof p, "%s/tile_%d.rgb", dir, i);
-  unsigned char *b = read_file(p, &n);
-  if (n != (size_t)TILE_W * TILE_H * 3) die("tile has the wrong size");
-  return b;
-}
-
-// A w x h RGB mosaic of the 640x480 tiles in row-major order, cycling through the tiles from `start`.
-static unsigned char *mosaic(const char *dir, int w, int h, int start) {
-  unsigned char *out = xmalloc((size_t)w * h * 3);
-  int cols = (w + TILE_W - 1) / TILE_W, rows = (h + TILE_H - 1) / TILE_H;
-  for (int ty = 0; ty < rows; ty++)
-    for (int tx = 0; tx < cols; tx++) {
-      unsigned char *t = load_tile(dir, (start + ty * cols + tx) % NTILES);
-      for (int y = 0; y < TILE_H && ty * TILE_H + y < h; y++) {
-        int x0 = tx * TILE_W, cnt = TILE_W;
-        if (x0 + cnt > w) cnt = w - x0;
-        memcpy(out + ((size_t)(ty * TILE_H + y) * w + x0) * 3, t + (size_t)y * TILE_W * 3, (size_t)cnt * 3);
-      }
-      free(t);
-    }
-  return out;
-}
-
-// RGB to RGBA, optionally with a circular sticker mask whose 24-pixel edge is feathered.
-static unsigned char *rgb_to_rgba(const unsigned char *rgb, int w, int h, int sticker) {
-  unsigned char *o = xmalloc((size_t)w * h * 4);
-  for (int y = 0; y < h; y++)
-    for (int x = 0; x < w; x++) {
-      size_t i = (size_t)y * w + x;
-      int a = 255;
-      if (sticker) {
-        double dx = x - w / 2.0, dy = y - h / 2.0, r = (w < h ? w : h) / 2.0 - 4;
-        double dd = r - __builtin_sqrt(dx * dx + dy * dy);
-        a = dd <= 0 ? 0 : dd >= 24 ? 255 : (int)(dd * 255.0 / 24.0);
-      }
-      memcpy(o + i * 4, rgb + i * 3, 3);
-      o[i * 4 + 3] = (unsigned char)a;
-    }
-  return o;
-}
-
-static unsigned char *rgb_to_gray(const unsigned char *rgb, int w, int h) {
-  unsigned char *o = xmalloc((size_t)w * h);
-  for (size_t i = 0; i < (size_t)w * h; i++)
-    o[i] = (unsigned char)((77 * rgb[i * 3] + 150 * rgb[i * 3 + 1] + 29 * rgb[i * 3 + 2] + 128) >> 8);
-  return o;
-}
-
-static void put(const char *dir, const char *name, const void *b, size_t n) {
-  char p[1024];
-  snprintf(p, sizeof p, "%s/%s", dir, name);
-  write_file(p, b, n);
-  printf("fixture %s %zu\n", name, n);
-}
-
-static void put_png(const char *dir, const char *name, const unsigned char *px, int w, int h, int ch, int il,
-                    const png_color *pal, int npal) {
-  unsigned char *o;
-  size_t n = png_enc(px, w, h, ch, il, pal, npal, &o);
-  put(dir, name, o, n);
-  free(o);
-}
-
-// Lossless fixtures use WebPEncodeLosslessRGBA's settings (quality 70, method 4) plus exact = 1.
-static void put_webp_ll(const char *dir, const char *name, const unsigned char *rgba, int w, int h) {
-  WebPConfig cfg;
-  WebPPicture pic;
-  WebPMemoryWriter wr;
-  if (!WebPConfigPreset(&cfg, WEBP_PRESET_DEFAULT, 70.0f) || !WebPPictureInit(&pic)) die("libwebp init failed");
-  cfg.lossless = 1;
-  cfg.exact = 1;
-  pic.use_argb = 1;
-  pic.width = w;
-  pic.height = h;
-  if (!WebPPictureImportRGBA(&pic, rgba, w * 4)) die("WebPPictureImportRGBA failed");
-  WebPMemoryWriterInit(&wr);
-  pic.writer = WebPMemoryWrite;
-  pic.custom_ptr = &wr;
-  if (!WebPEncode(&cfg, &pic)) die("WebPEncode failed");
-  put(dir, name, wr.mem, wr.size);
-  WebPMemoryWriterClear(&wr);
-  WebPPictureFree(&pic);
-}
-
-// The VP8 lossy reference-row fixture (design Section 2): libwebp's default lossy settings at quality 75.
-static void put_webp_lossy(const char *dir, const char *name, const unsigned char *rgba, int w, int h) {
-  uint8_t *out = NULL;
-  size_t n = WebPEncodeRGBA(rgba, w, h, w * 4, 75.0f, &out);
-  if (!n || !out) die("WebPEncodeRGBA failed");
-  put(dir, name, out, n);
-  WebPFree(out);
-}
-
-static void put_jpeg(const char *dir, const char *name, const unsigned char *px, int w, int h, int ch, int quality,
-                     int prog, int opt) {
-  unsigned char *o = NULL;
-  size_t n = jpeg_enc(px, w, h, ch, quality, prog, opt, &o);
-  put(dir, name, o, n);
-  free(o);
-}
-
-static int prep(const char *dir) {
-  unsigned char *p1080 = mosaic(dir, 1920, 1080, 0), *p12 = mosaic(dir, 4032, 3024, 9);
-  put(dir, "photo_1920x1080.rgb", p1080, (size_t)1920 * 1080 * 3);
-  put_png(dir, "photo1080_rgb8.png", p1080, 1920, 1080, 3, 0, NULL, 0);
-  put_png(dir, "photo1080_rgb8_adam7.png", p1080, 1920, 1080, 3, 1, NULL, 0);
-  put_png(dir, "photo12mp_rgb8.png", p12, 4032, 3024, 3, 0, NULL, 0);
-  unsigned char *g1080 = rgb_to_gray(p1080, 1920, 1080);
-  put(dir, "gray_1920x1080.g8", g1080, (size_t)1920 * 1080);
-  put_png(dir, "gray1080_g8.png", g1080, 1920, 1080, 1, 0, NULL, 0);
-  unsigned char *crop = xmalloc((size_t)1024 * 1024 * 3);
-  for (int y = 0; y < 1024; y++) memcpy(crop + (size_t)y * 1024 * 3, p12 + ((size_t)(y + 500) * 4032 + 800) * 3, 1024 * 3);
-  unsigned char *st = rgb_to_rgba(crop, 1024, 1024, 1);
-  put(dir, "sticker_1024x1024.rgba", st, (size_t)1024 * 1024 * 4);
-  put_png(dir, "sticker1024_rgba8.png", st, 1024, 1024, 4, 0, NULL, 0);
-  size_t un;
-  char up[1024];
-  snprintf(up, sizeof up, "%s/ui_840x630.rgba", dir);
-  unsigned char *ui = read_file(up, &un);
-  if (un != (size_t)840 * 630 * 4) die("UI frame has the wrong size");
-  put_png(dir, "ui840_rgba8.png", ui, 840, 630, 4, 0, NULL, 0);
-  unsigned char *ui3 = xmalloc((size_t)840 * 630 * 3);
-  for (size_t i = 0; i < (size_t)840 * 630; i++) memcpy(ui3 + i * 3, ui + i * 4, 3);
-  put(dir, "ui_840x630.rgb", ui3, (size_t)840 * 630 * 3);
-  put_png(dir, "ui840_rgb8.png", ui3, 840, 630, 3, 0, NULL, 0);
-  png_color pal[256];
-  int np = 0;
-  unsigned char *idx = xmalloc((size_t)840 * 630);
-  for (size_t i = 0; i < (size_t)840 * 630; i++) {
-    int k = 0;
-    while (k < np && !(pal[k].red == ui3[i * 3] && pal[k].green == ui3[i * 3 + 1] && pal[k].blue == ui3[i * 3 + 2])) k++;
-    if (k == np) {
-      if (np == 256) die("UI frame has more than 256 colors");
-      pal[np].red = ui3[i * 3], pal[np].green = ui3[i * 3 + 1], pal[np].blue = ui3[i * 3 + 2];
-      np++;
-    }
-    idx[i] = (unsigned char)k;
-  }
-  put_png(dir, "ui840_pal8.png", idx, 840, 630, -1, 0, pal, np);
-  unsigned char *p1080a = rgb_to_rgba(p1080, 1920, 1080, 0);
-  put(dir, "photo_1920x1080.rgba", p1080a, (size_t)1920 * 1080 * 4);
-  put_webp_ll(dir, "photo1080_ll.webp", p1080a, 1920, 1080);
-  put_webp_ll(dir, "sticker1024_ll.webp", st, 1024, 1024);
-  put_webp_ll(dir, "ui840_ll.webp", ui, 840, 630);
-  put_webp_lossy(dir, "photo1080_q75.webp", p1080a, 1920, 1080);
-  put_jpeg(dir, "photo1080_q75.jpg", p1080, 1920, 1080, 3, 75, 0, 1);
-  put_jpeg(dir, "photo12mp_prog_q85.jpg", p12, 4032, 3024, 3, 85, 1, 1);
-  free(p1080), free(p12), free(g1080), free(crop), free(st), free(ui), free(ui3), free(idx), free(p1080a);
-  return 0;
-}
-
-// ------------------------------------------------------------------------------------------------ report-only set
-// Writes a PNG from packed rows with explicit bit depth, color type, interlace, filter (-1 adaptive), zlib output
-// buffer (0 default; small values split IDAT), and an optional tRNS key (gray or RGB, sample values).
-static void put_png_ex(const char *dir, const char *name, const unsigned char *rows, int w, int h, int bd, int ct, int il,
-                       int filter, int idat_buf, const png_color *pal, int npal, const png_color_16 *key) {
-  png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+// Encodes packed rows as a PNG with explicit bit depth, color type, interlace, filter (-1 adaptive), zlib output
+// buffer (0 default; small values split IDAT), and an optional tRNS key (gray or RGB, sample values). The row size
+// is libpng's own, read back after png_write_info, so the caller never has to predict it.
+int64_t media_png_write_ex(const unsigned char *rows, int w, int h, int bd, int ct, int il, int filter, int idat_buf,
+                           const png_color *pal, int npal, const png_color_16 *key, unsigned char **out) {
+  png_write_warning[0] = 0;
+  png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, on_write_warning);
+  if (!png) die("libpng write error");
   png_infop info = png_create_info_struct(png);
-  MemW m = {NULL, 0, 0};
+  MemW *m = calloc(1, sizeof *m);  // heap, for the same setjmp reason as png_enc
+  if (!m) die("out of memory");
   png_bytep *volatile rp = NULL;
-  if (!png || !info || setjmp(png_jmpbuf(png))) die("libpng write error");
-  png_set_write_fn(png, &m, mem_write, mem_flush);
+  if (!info || setjmp(png_jmpbuf(png))) {
+    png_destroy_write_struct(&png, info ? &info : NULL);
+    free(rp);
+    free(m->d);
+    free(m);
+    die("libpng write error");
+  }
+  png_set_write_fn(png, m, mem_write, mem_flush);
   png_set_IHDR(png, info, (png_uint_32)w, (png_uint_32)h, bd, ct, il ? PNG_INTERLACE_ADAM7 : PNG_INTERLACE_NONE,
                PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
   if (pal) png_set_PLTE(png, info, pal, npal);
@@ -646,149 +504,131 @@ static void put_png_ex(const char *dir, const char *name, const unsigned char *r
   png_write_end(png, NULL);
   png_destroy_write_struct(&png, &info);
   free(rp);
-  put(dir, name, m.d, m.n);
-  free(m.d);
-}
-
-// A w x h crop of an interleaved raster with ch channels at (x0, y0).
-static unsigned char *crop(const unsigned char *src, int sw, int ch, int x0, int y0, int w, int h) {
-  unsigned char *o = xmalloc((size_t)w * h * ch);
-  for (int y = 0; y < h; y++) memcpy(o + (size_t)y * w * ch, src + ((size_t)(y + y0) * sw + x0) * ch, (size_t)w * ch);
-  return o;
-}
-
-// Widens 8-bit samples to big-endian 16-bit (v * 257).
-static unsigned char *widen16(const unsigned char *src, size_t n) {
-  unsigned char *o = xmalloc(n * 2);
-  for (size_t i = 0; i < n; i++) o[2 * i] = src[i], o[2 * i + 1] = src[i];
-  return o;
-}
-
-// Packs 8-bit gray to bd bits per sample (MSB first), keeping the top bits of each sample.
-static unsigned char *pack_gray(const unsigned char *g, int w, int h, int bd) {
-  size_t rb = ((size_t)w * bd + 7) / 8;
-  unsigned char *o = calloc((size_t)h, rb);
-  if (!o) die("out of memory");
-  for (int y = 0; y < h; y++)
-    for (int x = 0; x < w; x++) {
-      unsigned v = g[(size_t)y * w + x] >> (8 - bd);
-      int per = 8 / bd, shift = 8 - bd * (1 + x % per);
-      o[(size_t)y * rb + x / per] |= (unsigned char)(v << shift);
-    }
-  return o;
-}
-
-// The report-only set (Section 9.2): icons, 16-bit RGB and RGBA, gray with alpha, tRNS, 1/2/4-bit gray, palette
-// Adam7, forced filter strategies, and many small IDAT chunks, from the scored rasters prep wrote.
-static int prep_report(const char *dir) {
-  char p[1024];
-  size_t n;
-  snprintf(p, sizeof p, "%s/photo_1920x1080.rgb", dir);
-  unsigned char *photo = read_file(p, &n);
-  snprintf(p, sizeof p, "%s/sticker_1024x1024.rgba", dir);
-  unsigned char *st = read_file(p, &n);
-  snprintf(p, sizeof p, "%s/gray_1920x1080.g8", dir);
-  unsigned char *gray = read_file(p, &n);
-  static const int icons[4] = {32, 64, 128, 256};
-  for (int k = 0; k < 4; k++) {
-    unsigned char *ic = crop(st, 1024, 4, 512 - icons[k] / 2, 512 - icons[k] / 2, icons[k], icons[k]);
-    snprintf(p, sizeof p, "icon%d_rgba8.png", icons[k]);
-    put_png_ex(dir, p, ic, icons[k], icons[k], 8, PNG_COLOR_TYPE_RGBA, 0, -1, 0, NULL, 0, NULL);
-    free(ic);
+  if (png_write_warning[0]) {
+    free(m->d);
+    free(m);
+    return -1;
   }
-  unsigned char *c3 = crop(photo, 1920, 3, 700, 300, 512, 512), *c4 = crop(st, 1024, 4, 256, 256, 512, 512);
-  unsigned char *w3 = widen16(c3, (size_t)512 * 512 * 3), *w4 = widen16(c4, (size_t)512 * 512 * 4);
-  put_png_ex(dir, "rgb16_512.png", w3, 512, 512, 16, PNG_COLOR_TYPE_RGB, 0, -1, 0, NULL, 0, NULL);
-  put_png_ex(dir, "rgba16_512.png", w4, 512, 512, 16, PNG_COLOR_TYPE_RGBA, 0, -1, 0, NULL, 0, NULL);
-  unsigned char *ga = xmalloc((size_t)512 * 512 * 2), *g1 = crop(gray, 1920, 1, 700, 300, 512, 512);
-  for (size_t i = 0; i < (size_t)512 * 512; i++) ga[2 * i] = g1[i], ga[2 * i + 1] = c4[4 * i + 3];
-  put_png_ex(dir, "graya8_512.png", ga, 512, 512, 8, PNG_COLOR_TYPE_GRAY_ALPHA, 0, -1, 0, NULL, 0, NULL);
-  png_color_16 key = {0};
-  key.red = c3[0], key.green = c3[1], key.blue = c3[2];
-  put_png_ex(dir, "rgb8_trns_512.png", c3, 512, 512, 8, PNG_COLOR_TYPE_RGB, 0, -1, 0, NULL, 0, &key);
-  unsigned char *g768 = crop(gray, 1920, 1, 400, 100, 1024, 768);
-  static const int bds[3] = {1, 2, 4};
-  for (int k = 0; k < 3; k++) {
-    unsigned char *pk = pack_gray(g768, 1024, 768, bds[k]);
-    snprintf(p, sizeof p, "gray%d_1024.png", bds[k]);
-    put_png_ex(dir, p, pk, 1024, 768, bds[k], PNG_COLOR_TYPE_GRAY, 0, -1, 0, NULL, 0, NULL);
-    free(pk);
-  }
-  static const char *fnames[5] = {"none", "sub", "up", "avg", "paeth"};
-  for (int f = 0; f < 5; f++) {
-    snprintf(p, sizeof p, "photo512_filter_%s.png", fnames[f]);
-    put_png_ex(dir, p, c3, 512, 512, 8, PNG_COLOR_TYPE_RGB, 0, f, 0, NULL, 0, NULL);
-  }
-  put_png_ex(dir, "photo1080_small_idat.png", photo, 1920, 1080, 8, PNG_COLOR_TYPE_RGB, 0, -1, 4096, NULL, 0, NULL);
-  snprintf(p, sizeof p, "%s/ui_840x630.rgb", dir);
-  unsigned char *ui3 = read_file(p, &n);
-  png_color pal[256];
-  int np = 0;
-  unsigned char *idx = xmalloc((size_t)840 * 630);
-  for (size_t i = 0; i < (size_t)840 * 630; i++) {
-    int k = 0;
-    while (k < np && !(pal[k].red == ui3[i * 3] && pal[k].green == ui3[i * 3 + 1] && pal[k].blue == ui3[i * 3 + 2])) k++;
-    if (k == np) {
-      if (np == 256) die("UI frame has more than 256 colors");
-      pal[np].red = ui3[i * 3], pal[np].green = ui3[i * 3 + 1], pal[np].blue = ui3[i * 3 + 2];
-      np++;
-    }
-    idx[i] = (unsigned char)k;
-  }
-  put_png_ex(dir, "ui840_pal8_adam7.png", idx, 840, 630, 8, PNG_COLOR_TYPE_PALETTE, 1, -1, 0, pal, np, NULL);
-  free(photo), free(st), free(gray), free(c3), free(c4), free(w3), free(w4), free(ga), free(g1), free(g768), free(ui3), free(idx);
-  return 0;
+  *out = m->d;
+  int64_t n = (int64_t)m->n;
+  free(m);
+  return n;
 }
 
-// A flat RGBA8 image written row by row (the raster never exists in this process).
-static int mkflat(const char *out) {
-  int w = 9000, h = 7500;
-  png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
-  png_infop info = png_create_info_struct(png);
+// A flat RGBA8 image written row by row from the one row the caller made (the raster never exists in this process).
+int media_arms_mkflat(const char *out, const unsigned char *row, int w, int h) {
+  png_write_warning[0] = 0;
+  png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, on_write_warning);
+  png_infop info = png ? png_create_info_struct(png) : NULL;
   FILE *f = fopen(out, "wb");
-  if (!f || !png || !info || setjmp(png_jmpbuf(png))) die("cannot write the flat image");
+  if (!f || !png || !info || setjmp(png_jmpbuf(png))) {
+    if (png) png_destroy_write_struct(&png, info ? &info : NULL);
+    if (f) fclose(f);  // never unlink a destination: the path may be the caller's symlink
+    die("cannot write the flat image");
+  }
   png_init_io(png, f);
   png_set_IHDR(png, info, (png_uint_32)w, (png_uint_32)h, 8, PNG_COLOR_TYPE_RGBA, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT,
                PNG_FILTER_TYPE_DEFAULT);
   png_set_compression_level(png, 9);
   png_write_info(png, info);
-  unsigned char *row = xmalloc((size_t)w * 4);
-  for (int i = 0; i < w; i++) row[4 * i] = 40, row[4 * i + 1] = 90, row[4 * i + 2] = 160, row[4 * i + 3] = 255;
-  for (int y = 0; y < h; y++) png_write_row(png, row);
+  for (int y = 0; y < h; y++) png_write_row(png, (png_bytep)row);
   png_write_end(png, NULL);
   png_destroy_write_struct(&png, &info);
   if (fclose(f)) die("cannot close the flat image");
-  free(row);
+  if (png_write_warning[0]) return -1;
   return 0;
 }
 
-// ------------------------------------------------------------------------------------------------ timed modes
-static int dec_png_mode(const char *file, int reps, const char *out) {
-  size_t n, ol = 0;
+// ------------------------------------------------------------------------------------------------ fixture and evaluation calls
+// The timed encoders, called once for a fixture. The caller owns the buffer that comes back.
+int64_t media_png_encode(const unsigned char *px, int w, int h, int ch, int interlace, const png_color *pal, int npal,
+                         unsigned char **out) {
+  png_write_warning[0] = 0;
+  int64_t n = (int64_t)png_enc(px, w, h, ch, interlace, pal, npal, out);
+  if (png_write_warning[0]) {
+    free(*out);
+    *out = NULL;
+    return -1;
+  }
+  return n;
+}
+
+// libpng's first write warning since the last fixture or timed encode began, or "".
+const char *media_arms_png_write_warning(void) { return png_write_warning; }
+
+int64_t media_jpeg_encode(const unsigned char *px, int w, int h, int ch, int quality, int prog, int opt,
+                          unsigned char **out) {
+  return (int64_t)jpeg_enc(px, w, h, ch, quality, prog, opt, out);
+}
+
+// The timed JPEG decoder, called once for the encode evaluation. A refusal returns NULL and leaves libjpeg-turbo's
+// own message for media_arms_jpeg_error; the geometry lands in meta, as it does for every decode.
+static char jpeg_error[JMSG_LENGTH_MAX] = "";
+
+unsigned char *media_jpeg_decode(const unsigned char *d, int64_t n, int64_t *outlen, int64_t *warns) {
+  size_t ol = 0;
+  unsigned long wa = 0;
+  jpeg_error[0] = '\0';
+  unsigned char *px = jpeg_dec(d, (size_t)n, &ol, &wa, jpeg_error, sizeof jpeg_error);
+  *outlen = (int64_t)ol, *warns = (int64_t)wa;
+  return px;
+}
+
+const char *media_arms_jpeg_error(void) { return jpeg_error; }
+
+// WxHxCHANNELSxDEPTH of the last decode, and how many warnings libpng gave on the way.
+const char *media_arms_meta(void) { return meta; }
+
+int64_t media_arms_png_warnings(void) { return (int64_t)png_warnings; }
+
+// printf's fixed-point rounding, which rounds an exact tie to even. The buffer holds at least 64 bytes.
+void media_arms_fmt_fixed(char *buf, double x, int places) { snprintf(buf, 64, "%.*f", places, x); }
+
+// The macros and static inlines of webp/encode.h: the preset initializer (which passes the encoder ABI version), the
+// picture initializer, and the address of WebPMemoryWrite.
+int media_arms_webp_config_preset(WebPConfig *cfg, int preset, float quality) {
+  return WebPConfigPreset(cfg, (WebPPreset)preset, quality);
+}
+
+int media_arms_webp_picture_init(WebPPicture *pic) { return WebPPictureInit(pic); }
+
+WebPWriterFunction media_arms_webp_memory_write(void) { return WebPMemoryWrite; }
+
+// ------------------------------------------------------------------------------------------------ timed loops
+// One arm invocation each: the untimed warm-up (which also writes the optional output), the samples allocation, and
+// the timed repetitions. The samples come back to the caller, and the output size of the last repetition stays in
+// timed_bytes, so the driver allocates no result record before the first clock call.
+static int64_t timed_bytes;
+
+int64_t media_arms_timed_bytes(void) { return timed_bytes; }
+uint64_t *media_time_dec_png(const unsigned char *d, int64_t n, int reps, const char *out) {
+  size_t ol = 0;
   const char *why = "";
-  unsigned char *d = read_file(file, &n), *px = png_dec(d, n, &ol, &why);
+  unsigned char *px = png_dec(d, (size_t)n, &ol, &why);
   if (!px) die(why);
   if (out) write_file(out, px, ol);
   free(px);
   uint64_t *t = xmalloc(sizeof(uint64_t) * (size_t)reps);
   for (int r = 0; r < reps; r++) {
     uint64_t a = now_ns();
-    px = png_dec(d, n, &ol, &why);
+    px = png_dec(d, (size_t)n, &ol, &why);
     t[r] = now_ns() - a;
     if (!px) die(why);
     free(px);
   }
   if (media_null_returns) die("an allocator returned NULL (a harness failure)");
-  if (png_warnings) fprintf(stderr, "media_arms: %lu libpng warning(s) on a scored decode\n", png_warnings);
-  print_samples(t, reps, ol);
-  return 0;
+  timed_bytes = (int64_t)ol;
+  return t;
 }
 
-static int enc_png_mode(const char *raw, int w, int h, int ch, int reps, const char *out) {
-  size_t n;
-  unsigned char *px = read_file(raw, &n), *o;
-  if (n != (size_t)w * h * ch) die("raw input has the wrong size");
+uint64_t *media_time_enc_png(const unsigned char *px, int w, int h, int ch, int reps, const char *out) {
+  png_write_warning[0] = 0;
+  unsigned char *o;
   size_t sz = png_enc(px, w, h, ch, 0, NULL, 0, &o);
+  if (png_write_warning[0]) {
+    free(o);
+    return NULL;  // before the output is opened; the caller also checks warnings from the repetitions
+  }
   if (out) write_file(out, o, sz);
   free(o);
   uint64_t *t = xmalloc(sizeof(uint64_t) * (size_t)reps);
@@ -798,16 +638,14 @@ static int enc_png_mode(const char *raw, int w, int h, int ch, int reps, const c
     t[r] = now_ns() - a;
     free(o);
   }
-  print_samples(t, reps, sz);
-  return 0;
+  timed_bytes = (int64_t)sz;
+  return t;
 }
 
-static int dec_webp_mode(const char *file, int reps, const char *out) {
-  size_t n;
+uint64_t *media_time_dec_webp(const unsigned char *d, int64_t n, int reps, const char *out) {
   const char *why = "";
-  unsigned char *d = read_file(file, &n);
   WebPDecoderConfig cfg;
-  if (webp_dec(d, n, &cfg, &why) || media_null_returns) die(media_null_returns ? "an allocator returned NULL" : why);
+  if (webp_dec(d, (size_t)n, &cfg, &why) || media_null_returns) die(media_null_returns ? "an allocator returned NULL" : why);
   size_t bytes = (size_t)cfg.output.width * cfg.output.height * 4;
   snprintf(meta, sizeof meta, "%dx%dx4x8", cfg.output.width, cfg.output.height);
   if (out) write_file(out, cfg.output.u.RGBA.rgba, bytes);
@@ -815,19 +653,17 @@ static int dec_webp_mode(const char *file, int reps, const char *out) {
   uint64_t *t = xmalloc(sizeof(uint64_t) * (size_t)reps);
   for (int r = 0; r < reps; r++) {
     uint64_t a = now_ns();
-    int st = webp_dec(d, n, &cfg, &why);
+    int st = webp_dec(d, (size_t)n, &cfg, &why);
     t[r] = now_ns() - a;
     if (st || media_null_returns) die(media_null_returns ? "an allocator returned NULL (a harness failure)" : why);
     WebPFreeDecBuffer(&cfg.output);
   }
-  print_samples(t, reps, bytes);
-  return 0;
+  timed_bytes = (int64_t)bytes;
+  return t;
 }
 
-static int enc_webp_mode(const char *raw, int w, int h, int preset, int reps, const char *out) {
-  size_t n;
-  unsigned char *px = read_file(raw, &n), *o;
-  if (n != (size_t)w * h * 4) die("raw input has the wrong size");
+uint64_t *media_time_enc_webp(const unsigned char *px, int w, int h, int preset, int reps, const char *out) {
+  unsigned char *o;
   size_t sz = webp_enc(px, w, h, preset, &o);
   if (out) write_file(out, o, sz);
   WebPFree(o);
@@ -838,42 +674,15 @@ static int enc_webp_mode(const char *raw, int w, int h, int preset, int reps, co
     t[r] = now_ns() - a;
     WebPFree(o);
   }
-  print_samples(t, reps, sz);
-  return 0;
+  timed_bytes = (int64_t)sz;
+  return t;
 }
 
-static int parse_int_range(const char *s, long lo, long hi, const char *name) {
-  if (!s || !s[0]) {
-    fprintf(stderr, "media_arms: invalid %s: empty\n", name);
-    exit(2);
-  }
-  errno = 0;
-  char *end = NULL;
-  long v = strtol(s, &end, 10);
-  if (errno != 0 || end == s || *end != '\0' || v < lo || v > hi) {
-    fprintf(stderr, "media_arms: invalid %s '%s' (expected %ld..%ld)\n", name, s, lo, hi);
-    exit(2);
-  }
-  return (int)v;
-}
-
-static size_t checked_raw_bytes(int w, int h, int ch, int jpeg_only) {
-  if (w <= 0 || h <= 0 || (uint64_t)w > MAX_DIM || (uint64_t)h > MAX_DIM)
-    die("geometry exceeds raster limits");
-  if (jpeg_only ? (ch != 1 && ch != 3) : (ch != 1 && ch != 3 && ch != 4))
-    die("invalid channel count");
-  uint64_t px = (uint64_t)w * (uint64_t)h;
-  if (px > MAX_PIXELS) die("pixel count exceeds raster limits");
-  uint64_t tot = px * (uint64_t)ch;
-  if (tot > MAX_BYTES || tot > (uint64_t)SIZE_MAX) die("byte size exceeds raster limits");
-  return (size_t)tot;
-}
-
-static int dec_jpeg_mode(const char *file, int reps, const char *out) {
-  size_t n, ol = 0;
+uint64_t *media_time_dec_jpeg(const unsigned char *d, int64_t n, int reps, const char *out) {
+  size_t ol = 0;
   unsigned long warns = 0;
   char why[JMSG_LENGTH_MAX] = "";
-  unsigned char *d = read_file(file, &n), *px = jpeg_dec(d, n, &ol, &warns, why, sizeof why);
+  unsigned char *px = jpeg_dec(d, (size_t)n, &ol, &warns, why, sizeof why);
   if (!px) die(why);
   if (warns) die("libjpeg-turbo emitted warning(s) on a scored decode");
   if (out) write_file(out, px, ol);
@@ -881,21 +690,17 @@ static int dec_jpeg_mode(const char *file, int reps, const char *out) {
   uint64_t *t = xmalloc(sizeof(uint64_t) * (size_t)reps);
   for (int r = 0; r < reps; r++) {
     uint64_t a = now_ns();
-    px = jpeg_dec(d, n, &ol, &warns, why, sizeof why);
+    px = jpeg_dec(d, (size_t)n, &ol, &warns, why, sizeof why);
     t[r] = now_ns() - a;
     if (!px || warns) die(!px ? why : "libjpeg-turbo emitted warning(s) on a scored decode");
     free(px);
   }
-  print_samples(t, reps, ol);
-  free(t);
-  free(d);
-  return 0;
+  timed_bytes = (int64_t)ol;
+  return t;
 }
 
-static int enc_jpeg_mode(const char *raw, int w, int h, int ch, int opt, int reps, const char *out) {
-  size_t n, expected = checked_raw_bytes(w, h, ch, 1);
-  unsigned char *px = read_file(raw, &n), *o = NULL;
-  if (n != expected) die("raw input has the wrong size");
+uint64_t *media_time_enc_jpeg(const unsigned char *px, int w, int h, int ch, int opt, int reps, const char *out) {
+  unsigned char *o = NULL;
   size_t sz = jpeg_enc(px, w, h, ch, 75, 0, opt, &o);
   if (out) write_file(out, o, sz);
   free(o);
@@ -907,61 +712,8 @@ static int enc_jpeg_mode(const char *raw, int w, int h, int ch, int opt, int rep
     free(o);
   }
   strcpy(meta, "-");
-  print_samples(t, reps, sz);
-  free(t);
-  free(px);
-  return 0;
-}
-
-static double mse_u8(const unsigned char *a, const unsigned char *b, size_t n) {
-  double sum = 0.0;
-  for (size_t i = 0; i < n; i++) {
-    double d = (double)a[i] - (double)b[i];
-    sum += d * d;
-  }
-  return n ? sum / (double)n : 0.0;
-}
-
-static int jpeg_eval_encode_mode(const char *raw_path, int w, int h, int ch, const char *alien_jpg,
-                                 const char *turbo_jpg) {
-  size_t rn, an, tn, aol = 0, tol = 0;
-  unsigned long wa = 0, wt = 0;
-  char why[JMSG_LENGTH_MAX] = "";
-  size_t expected = checked_raw_bytes(w, h, ch, 1);
-  unsigned char *orig = read_file(raw_path, &rn);
-  if (rn != expected) die("jpeg-eval-encode: raw input has the wrong size");
-  unsigned char *aj = read_file(alien_jpg, &an), *tj = read_file(turbo_jpg, &tn);
-  unsigned char *apx = jpeg_dec(aj, an, &aol, &wa, why, sizeof why);
-  if (!apx) die(why);
-  char ma[64];
-  snprintf(ma, sizeof ma, "%s", meta);
-  unsigned char *tpx = jpeg_dec(tj, tn, &tol, &wt, why, sizeof why);
-  if (!tpx) die(why);
-  char mt[64], want_m[64];
-  snprintf(mt, sizeof mt, "%s", meta);
-  snprintf(want_m, sizeof want_m, "%dx%dx%dx8", w, h, ch);
-  if (wa != 0 || wt != 0) die("jpeg-eval-encode: non-zero libjpeg-turbo warnings");
-  if (strcmp(ma, want_m) != 0 || strcmp(mt, want_m) != 0 || aol != expected || tol != expected)
-    die("jpeg-eval-encode: decoded geometry mismatch");
-  double mse_a = mse_u8(orig, apx, expected), mse_t = mse_u8(orig, tpx, expected);
-  double psnr_a = mse_a > 0.0 ? 10.0 * log10((255.0 * 255.0) / mse_a) : 999.0;
-  double psnr_t = mse_t > 0.0 ? 10.0 * log10((255.0 * 255.0) / mse_t) : 999.0;
-  int psnr_ok = (mse_a == 0.0) || (mse_t == 0.0 ? (mse_a <= 0.25) : (psnr_a >= psnr_t - 0.25));
-  double ratio = tn ? (double)an / (double)tn : 999.0;
-  double max_ratio = ((uint64_t)w * (uint64_t)h >= 262144ull) ? 1.02 : 1.03;
-  if (!psnr_ok) {
-    fprintf(stderr, "jpeg-eval-encode: PSNR gate failed (mse_a=%.4f psnr_a=%.3f mse_t=%.4f psnr_t=%.3f)\n",
-            mse_a, psnr_a, mse_t, psnr_t);
-    exit(2);
-  }
-  if (ratio > max_ratio) {
-    fprintf(stderr, "jpeg-eval-encode: size ratio %.4f exceeds %.2f (%zu vs %zu)\n", ratio, max_ratio, an, tn);
-    exit(2);
-  }
-  printf("JPEG_EVAL_OK meta_a=%s meta_t=%s warns_a=%lu warns_t=%lu bytes_a=%zu bytes_t=%zu ratio=%.4f mse_a=%.4f mse_t=%.4f psnr_a=%.3f psnr_t=%.3f\n",
-         ma, mt, wa, wt, an, tn, ratio, mse_a, mse_t, psnr_a, psnr_t);
-  free(orig), free(aj), free(tj), free(apx), free(tpx);
-  return 0;
+  timed_bytes = (int64_t)sz;
+  return t;
 }
 
 #ifdef MEDIA_JPEG_SIMD
@@ -971,47 +723,11 @@ extern int jsimd_can_fdct_islow(void);
 extern int jsimd_can_rgb_ycc(void);
 #endif
 
-static int jpeg_simd_check_mode(void) {
+// True when libjpeg-turbo's SIMD paths are all usable in this build.
+int media_arms_jpeg_simd(void) {
 #ifdef MEDIA_JPEG_SIMD
-  int ok = jsimd_can_idct_islow() && jsimd_can_ycc_rgb() && jsimd_can_fdct_islow() && jsimd_can_rgb_ycc();
-  printf("simd=%d\n", ok ? 1 : 0);
+  return jsimd_can_idct_islow() && jsimd_can_ycc_rgb() && jsimd_can_fdct_islow() && jsimd_can_rgb_ycc();
 #else
-  printf("simd=0\n");
-#endif
   return 0;
-}
-
-int main(int argc, char **argv) {
-  if (argc == 3 && !strcmp(argv[1], "prep")) return prep(argv[2]);
-  if (argc == 3 && !strcmp(argv[1], "prep-report")) return prep_report(argv[2]);
-  if (argc == 3 && !strcmp(argv[1], "mkflat")) return mkflat(argv[2]);
-  if (argc == 2 && !strcmp(argv[1], "jpeg-simd-check")) return jpeg_simd_check_mode();
-  if ((argc == 4 || argc == 5) && !strcmp(argv[1], "dec-png"))
-    return dec_png_mode(argv[2], parse_int_range(argv[3], 1, 10000, "reps"), argc == 5 ? argv[4] : NULL);
-  if ((argc == 7 || argc == 8) && !strcmp(argv[1], "enc-png"))
-    return enc_png_mode(argv[2], parse_int_range(argv[3], 1, MAX_DIM, "w"),
-                        parse_int_range(argv[4], 1, MAX_DIM, "h"),
-                        parse_int_range(argv[5], 1, 4, "ch"),
-                        parse_int_range(argv[6], 1, 10000, "reps"), argc == 8 ? argv[7] : NULL);
-  if ((argc == 4 || argc == 5) && !strcmp(argv[1], "dec-webp"))
-    return dec_webp_mode(argv[2], parse_int_range(argv[3], 1, 10000, "reps"), argc == 5 ? argv[4] : NULL);
-  if ((argc == 7 || argc == 8) && !strcmp(argv[1], "enc-webp"))
-    return enc_webp_mode(argv[2], parse_int_range(argv[3], 1, MAX_DIM, "w"),
-                         parse_int_range(argv[4], 1, MAX_DIM, "h"),
-                         parse_int_range(argv[5], 0, 9, "preset"),
-                         parse_int_range(argv[6], 1, 10000, "reps"), argc == 8 ? argv[7] : NULL);
-  if ((argc == 4 || argc == 5) && !strcmp(argv[1], "dec-jpeg"))
-    return dec_jpeg_mode(argv[2], parse_int_range(argv[3], 1, 10000, "reps"), argc == 5 ? argv[4] : NULL);
-  if ((argc == 8 || argc == 9) && !strcmp(argv[1], "enc-jpeg"))
-    return enc_jpeg_mode(argv[2], parse_int_range(argv[3], 1, MAX_DIM, "w"),
-                         parse_int_range(argv[4], 1, MAX_DIM, "h"),
-                         parse_int_range(argv[5], 1, 3, "ch"),
-                         parse_int_range(argv[6], 0, 1, "opt"),
-                         parse_int_range(argv[7], 1, 10000, "reps"), argc == 9 ? argv[8] : NULL);
-  if (argc == 8 && !strcmp(argv[1], "jpeg-eval-encode"))
-    return jpeg_eval_encode_mode(argv[2], parse_int_range(argv[3], 1, MAX_DIM, "w"),
-                                 parse_int_range(argv[4], 1, MAX_DIM, "h"),
-                                 parse_int_range(argv[5], 1, 3, "ch"), argv[6], argv[7]);
-  fprintf(stderr, "usage: media_arms prep|dec-png|enc-png|dec-webp|enc-webp|dec-jpeg|enc-jpeg|jpeg-eval-encode|jpeg-simd-check ...\n");
-  return 2;
+#endif
 }

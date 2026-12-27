@@ -1,7 +1,7 @@
 ;;; bench/media/gen_fixtures.aln -- writes the raw tiles the scored fixtures are built from (design Section 9.2).
 ;;; Decodes the 49 AlienPic sample photos (examples/alienpic/assets/photos/<world>/photo_<i>.jpg, 640x480) to raw RGB8 tiles and the
 ;;; first composited frame of the AlienTouch capture (docs/assets/showcases/touch-iteration-ios.gif) to raw RGBA8, all from the
-;;; checked-out repository; bench/media/c/media_arms.c prep then builds the mosaics and encodes the fixtures, and the
+;;; checked-out repository; bench/media/media_arms.aln prep then builds the mosaics and encodes the fixtures, and the
 ;;; runner records every fixture by SHA-256 in results.json.
 ;;; Run: build/alien -O2 --lib-dir lib --lib-dir examples/alienpic --file bench/media/gen_fixtures.aln --run main \
 ;;;        --args '("<repo>" "<out-dir>")'

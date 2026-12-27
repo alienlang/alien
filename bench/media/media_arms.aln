@@ -1,0 +1,778 @@
+;;; bench/media/media_arms.aln -- the pinned libpng, libwebp and libjpeg-turbo arms of the mobile media benchmark
+;;; (design Section 9). bench/media/run.aln builds it through bench/media/arms_build.aln, which checks
+;;; golden_abi.aln and every C declaration below against the pinned headers.
+;;;
+;;; Modes (every timed mode runs one untimed warm-up, which also writes [out], then prints one line
+;;; "ns=<sample,...> bytes=<output bytes> meta=<geometry>" with the raw per-repetition samples):
+;;;   prep <corpus-dir>                          build the scored fixtures from the tiles gen_fixtures.aln wrote
+;;;   prep-report <corpus-dir>                   build the report-only set of Section 9.2 (after prep)
+;;;   mkflat <out.png>                           a flat 9000x7500 RGBA8 PNG whose raster crosses Alien's threshold
+;;;   dec-png <file> <reps> [out]                libpng decode into Alien's layout (Section 9.3 decode boundary)
+;;;   enc-png <raw> <w> <h> <ch> <reps> [out]    libpng encode, zlib level 6, default adaptive filters
+;;;   dec-webp <file> <reps> [out]               WebPGetFeatures + limit checks + allocating WebPDecode (MODE_RGBA)
+;;;   enc-webp <raw> <w> <h> <preset> <reps> [out]  lossless WebPConfigLosslessPreset(preset) with exact = 1
+;;;   dec-jpeg <file> <reps> [out]               libjpeg-turbo decode into Alien's layout
+;;;   enc-jpeg <raw> <w> <h> <ch> <opt> <reps> [out]  libjpeg-turbo encode at quality 75
+;;;   jpeg-eval-encode <raw> <w> <h> <ch> <alien.jpg> <turbo.jpg>  the PSNR and size gate over both encodes
+;;;   jpeg-simd-check                            whether this build's libjpeg-turbo SIMD paths are usable
+;;;
+;;; Nothing timed runs here. The decode and encode loops stay in bench/media/c/media_arms.c with the codec sequences
+;;; they time, because those loops are the rival the benchmark measures and an Alien frame between the warm-up and a
+;;; repetition would change what is being measured. This file does everything around them: the arguments, the limits
+;;; that fall outside the timer, the file reading, the fixtures, the JPEG evaluation and the sample reporting.
+;;; Buffers live in foreign memory because the pinned libraries read and write them there, and no Alien heap value
+;;; crosses the boundary.
+
+(import golden_abi :as a)
+
+;; libc and libwebp's public encoder. The name of a pointer parameter stands for its C type in golden_build.aln,
+;; which compiles a prototype for each declaration below against the headers.
+(extern-c c-exit "exit" ((code i32)) -> void)
+(extern-c c-malloc "malloc" ((bytes u64)) -> c-ptr)
+(extern-c c-free "free" ((block c-ptr)) -> void)
+(extern-c c-lseek "lseek" ((fd i32) (off i64) (whence i32)) -> i64)
+(extern-c c-sqrt "sqrt" ((x f64)) -> f64)
+(extern-c c-log10 "log10" ((x f64)) -> f64)
+(extern-c c-webp-import "WebPPictureImportRGBA" ((pic c-ptr) (rgba c-ptr) (stride i32)) -> i32)
+(extern-c c-webp-writer-init "WebPMemoryWriterInit" ((wr c-ptr)) -> void)
+(extern-c c-webp-encode "WebPEncode" ((cfg c-ptr) (pic c-ptr)) -> i32)
+(extern-c c-webp-picture-free "WebPPictureFree" ((pic c-ptr)) -> void)
+(extern-c c-webp-writer-clear "WebPMemoryWriterClear" ((wr c-ptr)) -> void)
+(extern-c c-webp-encode-rgba "WebPEncodeRGBA" ((rgba c-ptr) (w i32) (h i32) (stride i32) (quality f32) (out-webp c-ptr)) -> u64)
+(extern-c c-webp-free "WebPFree" ((webp-block c-ptr)) -> void)
+
+;; bench/media/c/media_arms.c. A failure there ends the process with the message the C program had, so only the JPEG
+;; decoder reports one back: the evaluation needs libjpeg-turbo's own words.
+(extern-c m-png-encode "media_png_encode"
+          ((px c-ptr) (w i32) (h i32) (ch i32) (interlace i32) (pal c-ptr) (npal i32) (out-buf c-ptr)) -> i64)
+(extern-c m-png-write-ex "media_png_write_ex"
+          ((png-rows c-ptr) (w i32) (h i32) (bd i32) (ct i32) (il i32) (filter i32) (idat-buf i32) (pal c-ptr)
+           (npal i32) (key c-ptr) (out-buf c-ptr))
+          -> i64)
+(extern-c m-mkflat "media_arms_mkflat" ((out-path c-ptr) (png-rows c-ptr) (w i32) (h i32)) -> i32)
+(extern-c m-jpeg-encode "media_jpeg_encode"
+          ((px c-ptr) (w i32) (h i32) (ch i32) (quality i32) (prog i32) (opt i32) (out-buf c-ptr)) -> i64)
+(extern-c m-jpeg-decode "media_jpeg_decode" ((data c-ptr) (n i64) (out-len c-ptr) (out-warns c-ptr)) -> c-ptr)
+(extern-c m-jpeg-error "media_arms_jpeg_error" () -> c-ptr)
+(extern-c m-meta "media_arms_meta" () -> c-ptr)
+(extern-c m-png-warnings "media_arms_png_warnings" () -> i64)
+(extern-c m-png-write-warning "media_arms_png_write_warning" () -> c-ptr)
+(extern-c m-timed-bytes "media_arms_timed_bytes" () -> i64)
+(extern-c m-fmt-fixed "media_arms_fmt_fixed" ((fmt-buf c-ptr) (x f64) (places i32)) -> void)
+(extern-c m-jpeg-simd "media_arms_jpeg_simd" () -> i32)
+(extern-c m-webp-config-preset "media_arms_webp_config_preset" ((cfg-mut c-ptr) (preset i32) (quality f32)) -> i32)
+(extern-c m-webp-picture-init "media_arms_webp_picture_init" ((pic c-ptr)) -> i32)
+(extern-c m-webp-memory-write "media_arms_webp_memory_write" () -> c-ptr)
+(extern-c m-time-dec-png "media_time_dec_png" ((data c-ptr) (n i64) (reps i32) (out-path c-ptr)) -> c-ptr)
+(extern-c m-time-enc-png "media_time_enc_png"
+          ((px c-ptr) (w i32) (h i32) (ch i32) (reps i32) (out-path c-ptr)) -> c-ptr)
+(extern-c m-time-dec-webp "media_time_dec_webp" ((data c-ptr) (n i64) (reps i32) (out-path c-ptr)) -> c-ptr)
+(extern-c m-time-enc-webp "media_time_enc_webp"
+          ((px c-ptr) (w i32) (h i32) (preset i32) (reps i32) (out-path c-ptr)) -> c-ptr)
+(extern-c m-time-dec-jpeg "media_time_dec_jpeg" ((data c-ptr) (n i64) (reps i32) (out-path c-ptr)) -> c-ptr)
+(extern-c m-time-enc-jpeg "media_time_enc_jpeg"
+          ((px c-ptr) (w i32) (h i32) (ch i32) (opt i32) (reps i32) (out-path c-ptr)) -> c-ptr)
+
+;; The raster limits the driver applies outside the timer. The decoders apply their own again inside it, on the
+;; geometry the header actually declares.
+(def- max-dim () -> i64 16384)
+;; The largest raster any arm accepts, in pixels and in bytes.
+(def- max-pixels () -> i64 268435456)
+;; The byte limit of that raster.
+(def- max-bytes () -> i64 1073741824)
+
+;; End the process the way the C program did: a prefixed message on stderr and exit code 2.
+(def- die ((m str)) -> i64 (!io !ffi)
+  (print-err (cat "media_arms: " m))
+  (c-exit 2)
+  0)
+
+;; End the process with a message that carries no prefix, which is how the JPEG gate reported itself.
+(def- die-plain ((m str)) -> i64 (!io !ffi)
+  (print-err m)
+  (c-exit 2)
+  0)
+
+;; Die with msg unless ok. msg is evaluated only then.
+(defmacro need (ok msg)
+  `(if ,ok 0 (die ,msg)))
+
+;; An i64 word of foreign memory.
+(def- word ((p int) (off i64)) -> i64 !ffi (int (ffi-read-i64 p off)))
+;; A byte of foreign memory. Stores keep the low byte, the way a cast to unsigned char did.
+(def- ub ((p int) (i i64)) -> i64 !ffi (ffi-read-u8 p i))
+;; Stores a byte and returns the value it came from.
+(def- ub! ((p int) (i i64) (v i64)) -> i64 !ffi (ffi-write-u8 p i (fxand v 255)) v)
+
+;; n bytes of foreign memory, or the process ends; zero bytes still get a block, as in the C program.
+(def- mem ((n i64)) -> int (!io !ffi)
+  (let ((p (c-malloc (if (fx= n 0) 1 n))))
+    (need (not (= p 0)) "out of memory")
+    p))
+
+;; n zeroed bytes of foreign memory.
+(def- mem-zero ((n i64)) -> int (!io !ffi)
+  (let ((p (mem n))) (ffi-memset p 0 (if (fx= n 0) 1 n)) p))
+
+;; A C string the boundary owns, and a fresh C string for a path.
+(def- cstr ((p int)) -> str !ffi (or (ffi-read-cstr p 65536) ""))
+;; s as a NUL-terminated copy in foreign memory.
+(def- to-cstr ((s str)) -> int (!io !ffi)
+  (let ((p (mem (fx+ (len s) 1)))) (ffi-write-bytes p (len s) s) (ub! p (len s) 0) p))
+
+;; Bytes in foreign memory, with their length.
+(struct Blob (d int) (n i64))
+
+;; ------------------------------------------------------------------------------------------------ files
+;; dir/name. A path past the 1023 bytes the C program's buffers held ends the run, because truncating it would
+;; collapse every fixture onto one file and still exit 0.
+(def- path-of ((dir str) (name str)) -> str (!io !ffi)
+  (let ((p (cat dir "/" name)))
+    (need (fx<= (len p) 1023) "corpus path is too long")
+    p))
+
+;; A whole file in foreign memory. Seeking to the end first is deliberate: it is what the C program did, so a pipe
+;; still reads as a seek failure and a directory as a short read rather than as an empty image.
+(def- read-blob ((path str)) -> Blob (!io !fs !ffi)
+  (let ((fd (fd-open path 0 0)))
+    (need (fx>= fd 0) path)
+    (let ((n (c-lseek fd 0 2)))
+      (if (fx< n 0) (progn (fd-close fd) (die "seek failed")) 0)
+      (if (not (fx= (c-lseek fd 0 0) 0)) (progn (fd-close fd) (die "tell failed")) 0)
+      (let ((d (mem n)))
+        (if (not (read-windows fd d 0 n))
+          (progn (fd-close fd) (c-free d) (die "short read"))
+          0)
+        (fd-close fd)
+        (make-blob d n)))))
+
+
+;; Bytes at..n read or written in windows of at most 64 MiB, because one sys-fd call refuses anything past 256 MiB
+;; while these files may hold 1 GiB. Returns whether every window moved its whole count.
+(def- read-windows ((fd i64) (p int) (at i64) (n i64)) -> bool (!io !fs !ffi)
+  (if (fx>= at n)
+    t
+    (let ((k (if (fx> (fx- n at) 67108864) 67108864 (fx- n at))))
+      (and (fx= (sys-fd-read-exact-ptr fd (+ p at) k) k) (read-windows fd p (fx+ at k) n)))))
+;; The write side of read-windows.
+(def- write-windows ((fd i64) (p int) (at i64) (n i64)) -> bool (!io !fs !ffi)
+  (if (fx>= at n)
+    t
+    (let ((k (if (fx> (fx- n at) 67108864) 67108864 (fx- n at))))
+      (and (fx= (sys-fd-write-ptr fd (+ p at) k) k) (write-windows fd p (fx+ at k) n)))))
+
+;; Write n foreign bytes to path, replacing it. Returns whether opening, writing and closing all worked, so a
+;; caller that owns buffers can free them before the run ends.
+(def- write-blob-ok ((path str) (p int) (n i64)) -> bool (!io !fs !ffi)
+  (let ((fd (fd-open path 21 438)))
+    (if (fx< fd 0)
+      nil
+      (let* ((ok (write-windows fd p 0 n)) (closed (fx= (fd-close fd) 0))) (and ok closed)))))
+
+;; write-blob-ok for callers with nothing of their own to free first.
+(def- write-blob ((path str) (p int) (n i64)) -> i64 (!io !fs !ffi)
+  (need (write-blob-ok path p n) path))
+
+;; ------------------------------------------------------------------------------------------------ arguments
+;; True for the whitespace strtol skips before a number.
+(def- space-p ((b i64)) -> bool (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
+;; The first index at or after i that is not whitespace.
+(def- skip-space ((s str) (i i64)) -> i64
+  (if (and (fx< i (len s)) (space-p (byte s i))) (skip-space s (fx+ i 1)) i))
+
+;; The digits from i on as a magnitude, held above every limit here once it passes them, with the index they end at.
+;; Holding it is what keeps a hundred-digit argument an out-of-range one instead of an overflow.
+(def- digits ((s str) (i i64) (acc i64)) -> (pair i64 i64)
+  (if (and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+    (digits s (fx+ i 1) (if (fx> acc 100000000) acc (fx+ (fx* acc 10) (fx- (byte s i) 48))))
+    (cons acc i)))
+
+;; One decimal argument in lo..hi, read the way strtol read it: leading whitespace, an optional sign, at least one
+;; digit, and nothing after the digits.
+(def- parse-int-range ((s str) (lo i64) (hi i64) (name str)) -> i64 (!io !ffi)
+  (need (fx> (len s) 0) (cat "invalid " name ": empty"))
+  (let* ((i0 (skip-space s 0))
+         (sign (cond ((and (fx< i0 (len s)) (fx= (byte s i0) 45)) -1)
+                     ((and (fx< i0 (len s)) (fx= (byte s i0) 43)) 1)
+                     (t 0)))
+         (i1 (if (fx= sign 0) i0 (fx+ i0 1)))
+         (got (digits s i1 0))
+         (v (fx* (if (fx< sign 0) -1 1) (car got))))
+    (need (and (fx> (cdr got) i1) (fx= (cdr got) (len s)) (fx>= v lo) (fx<= v hi))
+          (cat "invalid " name " '" s "' (expected " (str lo) ".." (str hi) ")"))
+    v))
+
+;; The bytes a raw JPEG raster of this geometry holds, after the limits the encoder's caller owes it. The geometry
+;; comes first, then the channels, so an argument that breaks both reports the geometry.
+(def- checked-jpeg-bytes ((w i64) (h i64) (ch i64)) -> i64 (!io !ffi)
+  (need (and (fx> w 0) (fx> h 0) (fx<= w (max-dim)) (fx<= h (max-dim))) "geometry exceeds raster limits")
+  (need (or (fx= ch 1) (fx= ch 3)) "invalid channel count")
+  (need (fx<= (fx* w h) (max-pixels)) "pixel count exceeds raster limits")
+  (need (fx<= (fx* (fx* w h) ch) (max-bytes)) "byte size exceeds raster limits")
+  (fx* (fx* w h) ch))
+
+;; The optional output path of a timed mode as a C string, or 0 when the mode was given none.
+(def- out-of ((args (list str)) (i i64)) -> int (!io !ffi)
+  (if (fx> (len args) i) (to-cstr (nth i args)) 0))
+
+;; Samples i..reps-1 appended to sb, comma separated.
+(def- samples-go ((sb !strbuf) (t int) (i i64) (reps i64)) -> !strbuf !ffi
+  (if (fx>= i reps)
+    sb
+    (samples-go (strbuf-push-str! sb (cat (if (fx= i 0) "" ",") (str (word t (fx* i 8))))) t (fx+ i 1) reps)))
+
+;; The one line a timed mode prints. meta is the geometry the C boundary recorded for the last decode.
+(def- report ((t int) (reps i64) (bytes i64)) -> i64 (!io !ffi)
+  (print (cat "ns=" (strbuf-to-str (samples-go (strbuf-new (fx* reps 12)) t 0 reps)) " bytes=" (str bytes)
+              " meta=" (cstr (m-meta))))
+  (c-free t)
+  0)
+
+;; A raw raster file, which has to hold exactly the bytes its geometry names.
+(def- read-raw ((path str) (want i64)) -> int (!io !fs !ffi)
+  (let ((b (read-blob path)))
+    (need (fx= (blob-n b) want) "raw input has the wrong size")
+    (blob-d b)))
+
+;; ------------------------------------------------------------------------------------------------ fixtures
+;; The tiles gen_fixtures.aln wrote, and how many of them a mosaic cycles through.
+(def- tile-w () -> i64 640)
+;; Tile height.
+(def- tile-h () -> i64 480)
+;; Tiles in the set.
+(def- ntiles () -> i64 49)
+
+;; One tile of the corpus.
+(def- load-tile ((dir str) (i i64)) -> int (!io !fs !ffi)
+  (let ((b (read-blob (path-of dir (cat "tile_" (str i) ".rgb")))))
+    (need (fx= (blob-n b) (fx* (fx* (tile-w) (tile-h)) 3)) "tile has the wrong size")
+    (blob-d b)))
+
+;; Rows y.. of one tile copied into the mosaic at (tx, ty), clipped to the mosaic's edges.
+(def- mosaic-rows ((out int) (t int) (w i64) (h i64) (tx i64) (ty i64) (y i64)) -> i64 !ffi
+  (if (or (fx>= y (tile-h)) (fx>= (fx+ (fx* ty (tile-h)) y) h))
+    0
+    (let* ((x0 (fx* tx (tile-w))) (cnt (if (fx> (fx+ x0 (tile-w)) w) (fx- w x0) (tile-w))))
+      (ffi-memcpy (+ out (fx* (fx+ (fx* (fx+ (fx* ty (tile-h)) y) w) x0) 3)) (+ t (fx* (fx* y (tile-w)) 3)) (fx* cnt 3))
+      (mosaic-rows out t w h tx ty (fx+ y 1)))))
+
+;; Cells k.. of a mosaic, in row-major order.
+(def- mosaic-go ((dir str) (out int) (w i64) (h i64) (cols i64) (start i64) (k i64) (n i64)) -> i64 (!io !fs !ffi)
+  (if (fx>= k n)
+    0
+    (let ((t (load-tile dir (fxmod (fx+ start k) (ntiles)))))
+      (mosaic-rows out t w h (fxmod k cols) (fx/ k cols) 0)
+      (c-free t)
+      (mosaic-go dir out w h cols start (fx+ k 1) n))))
+
+;; A w x h RGB mosaic of the 640x480 tiles in row-major order, cycling through the tiles from start.
+(def- mosaic ((dir str) (w i64) (h i64) (start i64)) -> int (!io !fs !ffi)
+  (let* ((out (mem (fx* (fx* w h) 3))) (cols (fx/ (fx- (fx+ w (tile-w)) 1) (tile-w)))
+         (rows (fx/ (fx- (fx+ h (tile-h)) 1) (tile-h))))
+    (mosaic-go dir out w h cols start 0 (fx* cols rows))
+    out))
+
+;; The alpha of one sticker pixel: opaque inside the circle, clear outside it, feathered over 24 pixels of edge.
+;; The sticker is 1024x1024, so both squares and their sum are exact integers and the square root is the only
+;; rounding in the expression, which is why this agrees with the C program bit for bit on every target.
+(def- sticker-alpha ((x i64) (y i64) (w i64) (h i64)) -> i64 !ffi
+  (let* ((dx (f64- (f64 x) (f64/ (f64 w) 2.0))) (dy (f64- (f64 y) (f64/ (f64 h) 2.0)))
+         (r (f64- (f64/ (f64 (if (fx< w h) w h)) 2.0) 4.0))
+         (dd (f64- r (c-sqrt (f64+ (f64* dx dx) (f64* dy dy))))))
+    (cond ((not (f64> dd 0.0)) 0) ((not (f64< dd 24.0)) 255) (t (f64->int (f64/ (f64* dd 255.0) 24.0))))))
+
+;; Pixels i.. of an RGB raster widened to RGBA.
+(def- rgba-go ((o int) (rgb int) (w i64) (h i64) (sticker i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn (ffi-memcpy (+ o (fx* i 4)) (+ rgb (fx* i 3)) 3)
+           (ub! o (fx+ (fx* i 4) 3) (if (fx= sticker 0) 255 (sticker-alpha (fxmod i w) (fx/ i w) w h)))
+           (rgba-go o rgb w h sticker (fx+ i 1) n))))
+
+;; RGB to RGBA, optionally with the circular sticker mask.
+(def- rgb-to-rgba ((rgb int) (w i64) (h i64) (sticker i64)) -> int (!io !ffi)
+  (let ((o (mem (fx* (fx* w h) 4)))) (rgba-go o rgb w h sticker 0 (fx* w h)) o))
+
+;; Pixels i.. of an RGB raster as gray, by the integer luma the C program used.
+(def- gray-go ((o int) (rgb int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn (ub! o i (fxshr (fx+ (fx+ (fx* 77 (ub rgb (fx* i 3))) (fx* 150 (ub rgb (fx+ (fx* i 3) 1))))
+                                (fx+ (fx* 29 (ub rgb (fx+ (fx* i 3) 2))) 128)) 8))
+           (gray-go o rgb (fx+ i 1) n))))
+
+;; An RGB raster as gray.
+(def- rgb-to-gray ((rgb int) (w i64) (h i64)) -> int (!io !ffi)
+  (let ((o (mem (fx* w h)))) (gray-go o rgb 0 (fx* w h)) o))
+
+;; Rows y.. of a crop copied out of an interleaved raster.
+(def- crop-go ((o int) (src int) (sw i64) (ch i64) (x0 i64) (y0 i64) (w i64) (y i64) (h i64)) -> i64 !ffi
+  (if (fx>= y h)
+    0
+    (progn (ffi-memcpy (+ o (fx* (fx* y w) ch)) (+ src (fx* (fx+ (fx* (fx+ y y0) sw) x0) ch)) (fx* w ch))
+           (crop-go o src sw ch x0 y0 w (fx+ y 1) h))))
+
+;; A w x h crop of an interleaved raster with ch channels at (x0, y0).
+(def- crop ((src int) (sw i64) (ch i64) (x0 i64) (y0 i64) (w i64) (h i64)) -> int (!io !ffi)
+  (let ((o (mem (fx* (fx* w h) ch)))) (crop-go o src sw ch x0 y0 w 0 h) o))
+
+;; A palette and the indices that use it: the png_color entries, how many there are, and one index per pixel.
+(struct Palette (pal int) (np i64) (idx int))
+
+;; Pixels i.. indexed against seen, which maps a packed RGB color to the entry it first took. First appearance
+;; decides the order, exactly as the C program's linear scan did, and a 257th color ends the run.
+(def- palette-go ((pal int) (idx int) (rgb int) (seen (map i64 i64)) (np i64) (i i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx>= i n)
+    np
+    (let* ((r (ub rgb (fx* i 3)))
+           (g (ub rgb (fx+ (fx* i 3) 1)))
+           (b (ub rgb (fx+ (fx* i 3) 2)))
+           (key (fx+ (fxshl r 16) (fx+ (fxshl g 8) b)))
+           (k (get-or seen key -1)))
+      (cond
+        ((fx>= k 0)
+         (progn (ub! idx i k) (palette-go pal idx rgb seen np (fx+ i 1) n)))
+        ((fx>= np 256) -1)
+        (t
+         (progn
+(let ((at (fx* np (a/size-of "png_color"))))
+(ub! pal (fx+ at (a/off-of "png_color" "red")) r)
+(ub! pal (fx+ at (a/off-of "png_color" "green")) g)
+(ub! pal (fx+ at (a/off-of "png_color" "blue")) b))
+(ub! idx i np)
+(palette-go pal idx rgb (put seen key np) (fx+ np 1) (fx+ i 1) n)))))))
+
+;; The palette of an RGB raster, which has to use at most 256 colors.
+(def- palette-of ((rgb int) (n i64)) -> Palette (!io !ffi)
+  (let* ((pal (mem (fx* 256 (a/size-of "png_color")))) (idx (mem n)) (np (palette-go pal idx rgb (map) 0 0 n)))
+    (if (fx< np 0) (progn (c-free pal) (c-free idx) (die "UI frame has more than 256 colors")) 0)
+    (make-palette pal np idx)))
+
+;; One fixture written and announced, in the order the run makes them, or nil when the write failed.
+(def- put-fixture-ok ((dir str) (name str) (d int) (n i64)) -> bool (!io !fs !ffi)
+  (let ((ok (write-blob-ok (path-of dir name) d n)))
+    (if ok (print (cat "fixture " name " " (str n))) nil)
+    ok))
+
+;; put-fixture-ok for a raster its caller still owns.
+(def- put-fixture ((dir str) (name str) (d int) (n i64)) -> i64 (!io !fs !ffi)
+  (need (put-fixture-ok dir name d n) (path-of dir name)))
+
+;; Writes one encoded fixture and frees the encoder's buffer either way. A libpng warning arrives here as a
+;; negative size with no buffer, and it ends the run: the file the manifest would pin isn't the one that was asked
+;; for.
+(def- put-encoded ((dir str) (name str) (b Blob) (out int)) -> i64 (!io !fs !ffi)
+  (let* ((path (path-of dir name))
+         (ok (and (fx>= (blob-n b) 0) (put-fixture-ok dir name (blob-d b) (blob-n b))))
+         (warning (cstr (m-png-write-warning))))
+    (c-free (blob-d b))
+    (c-free out)
+    (cond ((fx< (blob-n b) 0) (die (cat "libpng warning while writing " name ": " warning)))
+          ((not ok) (die path))
+          (t 0))))
+
+;; The buffer an encoder left at out, with the size it returned.
+(def- encoded ((out int) (n i64)) -> Blob !ffi (make-blob (ffi-read-ptr out 0) n))
+
+;; One PNG fixture from the timed encoder.
+(def- put-png ((dir str) (name str) (px int) (w i64) (h i64) (ch i64) (il i64) (pal int) (npal i64))
+  -> i64 (!io !fs !ffi)
+  (let ((out (mem-zero 8))) (put-encoded dir name (encoded out (m-png-encode px w h ch il pal npal out)) out)))
+
+;; One PNG fixture with the bit depth, color type, filter and IDAT size spelled out.
+(def- put-png-ex ((dir str) (name str) (rows int) (w i64) (h i64) (bd i64) (ct i64) (il i64) (filter i64)
+                  (idat i64) (pal int) (npal i64) (key int))
+  -> i64 (!io !fs !ffi)
+  (let ((out (mem-zero 8)))
+    (put-encoded dir name (encoded out (m-png-write-ex rows w h bd ct il filter idat pal npal key out)) out)))
+
+;; One JPEG fixture from the timed encoder.
+(def- put-jpeg ((dir str) (name str) (px int) (w i64) (h i64) (ch i64) (quality i64) (prog i64) (opt i64))
+  -> i64 (!io !fs !ffi)
+  (let ((out (mem-zero 8)))
+    (put-encoded dir name (encoded out (m-jpeg-encode px w h ch quality prog opt out)) out)))
+
+;; A lossless WebP fixture: WebPEncodeLosslessRGBA's settings (quality 70, method 4) plus exact = 1, because the
+;; preset alone leaves exact at 0 and would zero the RGB of fully transparent pixels.
+(def- put-webp-ll ((dir str) (name str) (rgba int) (w i64) (h i64)) -> i64 (!io !fs !ffi)
+  (let ((cfg (mem-zero (a/size-of "WebPConfig"))) (pic (mem-zero (a/size-of "WebPPicture")))
+        (wr (mem-zero (a/size-of "WebPMemoryWriter"))))
+    (need (not (fx= (m-webp-config-preset cfg (a/const-of "WEBP_PRESET_DEFAULT") 70.0) 0)) "libwebp init failed")
+    (need (not (fx= (m-webp-picture-init pic) 0)) "libwebp init failed")
+    (ffi-write-i32 cfg (a/off32 "WebPConfig" "lossless") 1)
+    (ffi-write-i32 cfg (a/off32 "WebPConfig" "exact") 1)
+    (ffi-write-i32 pic (a/off32 "WebPPicture" "use_argb") 1)
+    (ffi-write-i32 pic (a/off32 "WebPPicture" "width") w)
+    (ffi-write-i32 pic (a/off32 "WebPPicture" "height") h)
+    (need (not (fx= (c-webp-import pic rgba (fx* w 4)) 0)) "WebPPictureImportRGBA failed")
+    (c-webp-writer-init wr)
+    (ffi-write-ptr pic (a/off64 "WebPPicture" "writer") (m-webp-memory-write))
+    (ffi-write-ptr pic (a/off64 "WebPPicture" "custom_ptr") wr)
+    (let* ((encoded-ok (not (fx= (c-webp-encode cfg pic) 0)))
+           (ok (and encoded-ok
+                    (put-fixture-ok dir name (ffi-read-ptr wr (a/off64 "WebPMemoryWriter" "mem"))
+                                    (word wr (a/off64 "WebPMemoryWriter" "size"))))))
+      (c-webp-writer-clear wr)
+      (c-webp-picture-free pic)
+      (c-free cfg)
+      (c-free pic)
+      (c-free wr)
+      (cond ((not encoded-ok) (die "WebPEncode failed")) ((not ok) (die (path-of dir name))) (t 0)))))
+
+;; The VP8 lossy reference-row fixture (design Section 2): libwebp's default lossy settings at quality 75.
+(def- put-webp-lossy ((dir str) (name str) (rgba int) (w i64) (h i64)) -> i64 (!io !fs !ffi)
+  (let* ((out (mem-zero 8)) (n (int (c-webp-encode-rgba rgba w h (fx* w 4) 75.0 out))) (d (ffi-read-ptr out 0))
+         (encoded-ok (and (fx> n 0) (not (= d 0)))) (ok (and encoded-ok (put-fixture-ok dir name d n))))
+    (c-webp-free d)
+    (c-free out)
+    (cond ((not encoded-ok) (die "WebPEncodeRGBA failed")) ((not ok) (die (path-of dir name))) (t 0))))
+
+;; Pixels i.. of an RGBA raster with the alpha dropped.
+(def- drop-alpha-go ((o int) (rgba int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-memcpy (+ o (fx* i 3)) (+ rgba (fx* i 4)) 3) (drop-alpha-go o rgba (fx+ i 1) n))))
+
+;; The scored fixtures, from the tiles and the UI frame gen_fixtures.aln wrote into dir. Every raster stays alive
+;; until the end, as it did in C, so the memory the run needs does not depend on the order below.
+(def- prep ((dir str)) -> i64 (!io !fs !ffi)
+  (let* ((p1080 (mosaic dir 1920 1080 0)) (p12 (mosaic dir 4032 3024 9)))
+    (put-fixture dir "photo_1920x1080.rgb" p1080 (fx* (fx* 1920 1080) 3))
+    (put-png dir "photo1080_rgb8.png" p1080 1920 1080 3 0 0 0)
+    (put-png dir "photo1080_rgb8_adam7.png" p1080 1920 1080 3 1 0 0)
+    (put-png dir "photo12mp_rgb8.png" p12 4032 3024 3 0 0 0)
+    (let* ((g1080 (rgb-to-gray p1080 1920 1080))
+           (_1 (put-fixture dir "gray_1920x1080.g8" g1080 (fx* 1920 1080)))
+           (_2 (put-png dir "gray1080_g8.png" g1080 1920 1080 1 0 0 0))
+           (crop12 (crop p12 4032 3 800 500 1024 1024))
+           (st (rgb-to-rgba crop12 1024 1024 1))
+           (_3 (put-fixture dir "sticker_1024x1024.rgba" st (fx* (fx* 1024 1024) 4)))
+           (_4 (put-png dir "sticker1024_rgba8.png" st 1024 1024 4 0 0 0))
+           (ui-blob (read-blob (path-of dir "ui_840x630.rgba")))
+           (_5 (need (fx= (blob-n ui-blob) (fx* (fx* 840 630) 4)) "UI frame has the wrong size"))
+           (ui (blob-d ui-blob))
+           (_6 (put-png dir "ui840_rgba8.png" ui 840 630 4 0 0 0))
+           (ui3 (mem (fx* (fx* 840 630) 3)))
+           (_7 (drop-alpha-go ui3 ui 0 (fx* 840 630)))
+           (_8 (put-fixture dir "ui_840x630.rgb" ui3 (fx* (fx* 840 630) 3)))
+           (_9 (put-png dir "ui840_rgb8.png" ui3 840 630 3 0 0 0))
+           (pal (palette-of ui3 (fx* 840 630)))
+           (_10 (put-png dir "ui840_pal8.png" (palette-idx pal) 840 630 -1 0 (palette-pal pal) (palette-np pal)))
+           (p1080a (rgb-to-rgba p1080 1920 1080 0)))
+      (put-fixture dir "photo_1920x1080.rgba" p1080a (fx* (fx* 1920 1080) 4))
+      (put-webp-ll dir "photo1080_ll.webp" p1080a 1920 1080)
+      (put-webp-ll dir "sticker1024_ll.webp" st 1024 1024)
+      (put-webp-ll dir "ui840_ll.webp" ui 840 630)
+      (put-webp-lossy dir "photo1080_q75.webp" p1080a 1920 1080)
+      (put-jpeg dir "photo1080_q75.jpg" p1080 1920 1080 3 75 0 1)
+      (put-jpeg dir "photo12mp_prog_q85.jpg" p12 4032 3024 3 85 1 1)
+      (c-free p1080)
+      (c-free p12)
+      (c-free g1080)
+      (c-free crop12)
+      (c-free st)
+      (c-free ui)
+      (c-free ui3)
+      (c-free (palette-pal pal))
+      (c-free (palette-idx pal))
+      (c-free p1080a)
+      0)))
+
+;; Samples i.. widened to big-endian 16-bit (v * 257).
+(def- widen16-go ((o int) (src int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn (ub! o (fx* 2 i) (ub src i)) (ub! o (fx+ (fx* 2 i) 1) (ub src i)) (widen16-go o src (fx+ i 1) n))))
+
+;; n 8-bit samples as big-endian 16-bit.
+(def- widen16 ((src int) (n i64)) -> int (!io !ffi)
+  (let ((o (mem (fx* n 2)))) (widen16-go o src 0 n) o))
+
+;; Samples i.. of gray packed to bd bits each, most significant bit first, keeping the top bits of each sample.
+(def- pack-gray-go ((o int) (g int) (w i64) (bd i64) (rb i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let* ((x (fxmod i w)) (y (fx/ i w)) (v (fxshr (ub g i) (fx- 8 bd))) (per (fx/ 8 bd))
+           (shift (fx- 8 (fx* bd (fx+ 1 (fxmod x per))))) (at (fx+ (fx* y rb) (fx/ x per))))
+      (ub! o at (fxor (ub o at) (fxshl v shift)))
+      (pack-gray-go o g w bd rb (fx+ i 1) n))))
+
+;; A gray raster packed to bd bits per sample.
+(def- pack-gray ((g int) (w i64) (h i64) (bd i64)) -> int (!io !ffi)
+  (let* ((rb (fx/ (fx+ (fx* w bd) 7) 8)) (o (mem-zero (fx* h rb))))
+    (pack-gray-go o g w bd rb 0 (fx* w h))
+    o))
+
+;; Pixels i.. of gray with the alpha of an RGBA raster of the same size.
+(def- gray-alpha-go ((o int) (g int) (rgba int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn (ub! o (fx* 2 i) (ub g i)) (ub! o (fx+ (fx* 2 i) 1) (ub rgba (fx+ (fx* 4 i) 3)))
+           (gray-alpha-go o g rgba (fx+ i 1) n))))
+
+;; A raster prep wrote, which has to hold exactly the bytes its geometry names. The C program did not check these
+;; and read past a truncated file; refusing one is the one deliberate hardening in this port.
+(def- read-raster ((dir str) (name str) (want i64)) -> int (!io !fs !ffi)
+  (let ((b (read-blob (path-of dir name))))
+    (need (fx= (blob-n b) want) (cat name " has the wrong size"))
+    (blob-d b)))
+
+;; The icons of the report-only set, cropped from the sticker's middle.
+(def- put-icons ((dir str) (st int) (sizes (list i64))) -> i64 (!io !fs !ffi)
+  (if (null sizes)
+    0
+    (let* ((k (car sizes)) (ic (crop st 1024 4 (fx- 512 (fx/ k 2)) (fx- 512 (fx/ k 2)) k k)))
+      (put-png-ex dir (cat "icon" (str k) "_rgba8.png") ic k k 8 (a/const-of "PNG_COLOR_TYPE_RGBA") 0 -1 0 0 0 0)
+      (c-free ic)
+      (put-icons dir st (cdr sizes)))))
+
+;; The sub-byte gray files of the report-only set.
+(def- put-packed ((dir str) (g768 int) (bds (list i64))) -> i64 (!io !fs !ffi)
+  (if (null bds)
+    0
+    (let ((pk (pack-gray g768 1024 768 (car bds))))
+      (put-png-ex dir (cat "gray" (str (car bds)) "_1024.png") pk 1024 768 (car bds)
+                  (a/const-of "PNG_COLOR_TYPE_GRAY") 0 -1 0 0 0 0)
+      (c-free pk)
+      (put-packed dir g768 (cdr bds)))))
+
+;; The forced-filter files of the report-only set, one per filter the C boundary knows by index.
+(def- put-filters ((dir str) (c3 int) (names (list str)) (f i64)) -> i64 (!io !fs !ffi)
+  (if (null names)
+    0
+    (progn (put-png-ex dir (cat "photo512_filter_" (car names) ".png") c3 512 512 8
+                       (a/const-of "PNG_COLOR_TYPE_RGB") 0 f 0 0 0 0)
+           (put-filters dir c3 (cdr names) (fx+ f 1)))))
+
+;; The tRNS key of a raster's first pixel, as one png_color_16.
+(def- trns-key ((c3 int)) -> int (!io !ffi)
+  (let ((key (mem-zero (a/size-of "png_color_16"))))
+    (ffi-write-u16 key (a/off-of "png_color_16" "red") (ub c3 0))
+    (ffi-write-u16 key (a/off-of "png_color_16" "green") (ub c3 1))
+    (ffi-write-u16 key (a/off-of "png_color_16" "blue") (ub c3 2))
+    key))
+
+;; The report-only set (Section 9.2): icons, 16-bit RGB and RGBA, gray with alpha, tRNS, 1/2/4-bit gray, palette
+;; Adam7, forced filter strategies, and many small IDAT chunks, from the scored rasters prep wrote.
+(def- prep-report ((dir str)) -> i64 (!io !fs !ffi)
+  (let* ((photo (read-raster dir "photo_1920x1080.rgb" (fx* (fx* 1920 1080) 3)))
+         (st (read-raster dir "sticker_1024x1024.rgba" (fx* (fx* 1024 1024) 4)))
+         (gray (read-raster dir "gray_1920x1080.g8" (fx* 1920 1080)))
+         (_1 (put-icons dir st (list 32 64 128 256)))
+         (c3 (crop photo 1920 3 700 300 512 512))
+         (c4 (crop st 1024 4 256 256 512 512))
+         (w3 (widen16 c3 (fx* (fx* 512 512) 3)))
+         (w4 (widen16 c4 (fx* (fx* 512 512) 4)))
+         (_2 (put-png-ex dir "rgb16_512.png" w3 512 512 16 (a/const-of "PNG_COLOR_TYPE_RGB") 0 -1 0 0 0 0))
+         (_3 (put-png-ex dir "rgba16_512.png" w4 512 512 16 (a/const-of "PNG_COLOR_TYPE_RGBA") 0 -1 0 0 0 0))
+         (ga (mem (fx* (fx* 512 512) 2)))
+         (g1 (crop gray 1920 1 700 300 512 512))
+         (_4 (gray-alpha-go ga g1 c4 0 (fx* 512 512)))
+         (_5 (put-png-ex dir "graya8_512.png" ga 512 512 8 (a/const-of "PNG_COLOR_TYPE_GRAY_ALPHA") 0 -1 0 0 0 0))
+         (key (trns-key c3))
+         (_6 (put-png-ex dir "rgb8_trns_512.png" c3 512 512 8 (a/const-of "PNG_COLOR_TYPE_RGB") 0 -1 0 0 0 key))
+         (g768 (crop gray 1920 1 400 100 1024 768))
+         (_7 (put-packed dir g768 (list 1 2 4)))
+         (_8 (put-filters dir c3 (list "none" "sub" "up" "avg" "paeth") 0))
+         (_9 (put-png-ex dir "photo1080_small_idat.png" photo 1920 1080 8 (a/const-of "PNG_COLOR_TYPE_RGB")
+                         0 -1 4096 0 0 0))
+         (ui3 (read-raster dir "ui_840x630.rgb" (fx* (fx* 840 630) 3)))
+         (pal (palette-of ui3 (fx* 840 630))))
+    (put-png-ex dir "ui840_pal8_adam7.png" (palette-idx pal) 840 630 8 (a/const-of "PNG_COLOR_TYPE_PALETTE") 1 -1 0
+                (palette-pal pal) (palette-np pal) 0)
+    (c-free photo)
+    (c-free st)
+    (c-free gray)
+    (c-free c3)
+    (c-free c4)
+    (c-free w3)
+    (c-free w4)
+    (c-free ga)
+    (c-free g1)
+    (c-free key)
+    (c-free g768)
+    (c-free ui3)
+    (c-free (palette-pal pal))
+    (c-free (palette-idx pal))
+    0))
+
+;; Pixels i.. of the flat image's one row.
+(def- flat-row-go ((row int) (i i64) (w i64)) -> i64 !ffi
+  (if (fx>= i w)
+    0
+    (progn (ub! row (fx* 4 i) 40) (ub! row (fx+ (fx* 4 i) 1) 90) (ub! row (fx+ (fx* 4 i) 2) 160)
+           (ub! row (fx+ (fx* 4 i) 3) 255) (flat-row-go row (fx+ i 1) w))))
+
+;; A flat 9000x7500 RGBA8 PNG, whose 270,000,000-byte raster crosses Alien's 256 MiB flat-to-strip threshold
+;; (memory telemetry, Section 7.2). The C boundary writes it row by row, so the raster never exists here.
+(def- mkflat ((out str)) -> i64 (!io !ffi)
+  (let ((row (mem (fx* 9000 4))) (path (to-cstr out)))
+    (flat-row-go row 0 9000)
+    (let ((status (m-mkflat path row 9000 7500)) (warning (cstr (m-png-write-warning))))
+      (c-free row)
+      (c-free path)
+      (if (fx< status 0) (die (cat "libpng warning while writing the flat image: " warning)) 0))))
+
+;; ------------------------------------------------------------------------------------------------ JPEG evaluation
+;; The squared differences of bytes i.. summed exactly. Each one is at most 65025 and a raster is at most 1 GiB, so
+;; the total and every partial sum stay below 2^53, which is why an integer sum here is the C program's double sum.
+(def- mse-go ((x int) (y int) (i i64) (n i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i n)
+    acc
+    (let ((d (fx- (ub x i) (ub y i)))) (mse-go x y (fx+ i 1) n (fx+ acc (fx* d d))))))
+
+;; Mean squared error of two rasters of n bytes.
+(def- mse ((x int) (y int) (n i64)) -> f64 !ffi
+  (if (fx= n 0) 0.0 (f64/ (f64 (mse-go x y 0 n 0)) (f64 n))))
+
+;; PSNR of a mean squared error, with a perfect encode reported as 999.
+(def- psnr ((m f64)) -> f64 !ffi
+  (if (f64> m 0.0) (f64* 10.0 (c-log10 (f64/ (f64* 255.0 255.0) m))) 999.0))
+
+;; x with places decimals, rounded the way printf rounds it.
+(def- fixed ((x f64) (places i64)) -> str (!io !ffi)
+  (let ((buf (mem-zero 64)))
+    (m-fmt-fixed buf x places)
+    (let ((s (cstr buf))) (c-free buf) s)))
+
+;; One JPEG the timed decoder read back: its bytes, its geometry, how often libjpeg-turbo warned, and its own
+;; message when it refused instead. A refusal travels up as a value so the caller can free the other files first.
+(struct Decoded (d int) (n i64) (meta str) (warns i64) (error str))
+
+;; Decodes one JPEG for the evaluation.
+(def- jpeg-read ((b Blob)) -> Decoded (!io !ffi)
+  (let* ((out (mem-zero 16)) (px (m-jpeg-decode (blob-d b) (blob-n b) out (+ out 8)))
+         (r (if (= px 0)
+              (make-decoded 0 0 "" 0 (cstr (m-jpeg-error)))
+              (make-decoded px (word out 0) (cstr (m-meta)) (word out 8) ""))))
+    (c-free out)
+    r))
+
+;; Frees everything one encode evaluation owns; a buffer that was never made is 0, which free accepts.
+(def- eval-free ((orig Blob) (aj Blob) (tj Blob) (apx Decoded) (tpx Decoded)) -> i64 !ffi
+  (c-free (blob-d orig)) (c-free (blob-d aj)) (c-free (blob-d tj))
+  (c-free (decoded-d apx)) (c-free (decoded-d tpx)) 0)
+
+;; No decode at all, for the evaluation's early exits.
+(def- no-decode () -> Decoded (make-decoded 0 0 "" 0 ""))
+
+;; The encode gate: both files decode to the raster's geometry without warnings, Alien's PSNR is within 0.25 dB of
+;; libjpeg-turbo's, and its file is at most 2% larger (3% for small images, where headers dominate).
+(def- jpeg-eval-encode ((args (list str))) -> i64 (!io !fs !ffi)
+  (let* ((w (parse-int-range (nth 2 args) 1 (max-dim) "w"))
+         (h (parse-int-range (nth 3 args) 1 (max-dim) "h"))
+         (ch (parse-int-range (nth 4 args) 1 3 "ch"))
+         (expected (checked-jpeg-bytes w h ch))
+         (orig (read-blob (nth 1 args)))
+         (_1 (if (fx= (blob-n orig) expected)
+               0
+               (progn (c-free (blob-d orig)) (die "jpeg-eval-encode: raw input has the wrong size"))))
+         (aj (read-blob (nth 5 args)))
+         (tj (read-blob (nth 6 args)))
+         (apx (jpeg-read aj))
+         (tpx (if (fx> (len (decoded-error apx)) 0) (no-decode) (jpeg-read tj)))
+         (want (cat (str w) "x" (str h) "x" (str ch) "x8"))
+         (bad (cond ((fx> (len (decoded-error apx)) 0) (decoded-error apx))
+                    ((fx> (len (decoded-error tpx)) 0) (decoded-error tpx))
+                    ((not (and (fx= (decoded-warns apx) 0) (fx= (decoded-warns tpx) 0)))
+                     "jpeg-eval-encode: non-zero libjpeg-turbo warnings")
+                    ((not (and (equal (decoded-meta apx) want) (equal (decoded-meta tpx) want)
+                               (fx= (decoded-n apx) expected) (fx= (decoded-n tpx) expected)))
+                     "jpeg-eval-encode: decoded geometry mismatch")
+                    (t ""))))
+    (if (fx> (len bad) 0) (progn (eval-free orig aj tj apx tpx) (die bad)) 0)
+    (let* ((mse-a (mse (blob-d orig) (decoded-d apx) expected))
+           (mse-t (mse (blob-d orig) (decoded-d tpx) expected))
+           (psnr-a (psnr mse-a))
+           (psnr-t (psnr mse-t))
+           (psnr-ok (or (f64= mse-a 0.0) (if (f64= mse-t 0.0) (not (f64> mse-a 0.25)) (not (f64< psnr-a (f64- psnr-t 0.25))))))
+           (ratio (if (fx> (blob-n tj) 0) (f64/ (f64 (blob-n aj)) (f64 (blob-n tj))) 999.0))
+           (max-ratio (if (fx>= (fx* w h) 262144) 1.02 1.03)))
+      (let ((gate (cond ((not psnr-ok)
+                         (cat "jpeg-eval-encode: PSNR gate failed (mse_a=" (fixed mse-a 4) " psnr_a=" (fixed psnr-a 3)
+                              " mse_t=" (fixed mse-t 4) " psnr_t=" (fixed psnr-t 3) ")"))
+                        ((f64> ratio max-ratio)
+                         (cat "jpeg-eval-encode: size ratio " (fixed ratio 4) " exceeds " (fixed max-ratio 2) " ("
+                              (str (blob-n aj)) " vs " (str (blob-n tj)) ")"))
+                        (t ""))))
+        (if (fx> (len gate) 0) (progn (eval-free orig aj tj apx tpx) (die-plain gate)) 0))
+      (print (cat "JPEG_EVAL_OK meta_a=" (decoded-meta apx) " meta_t=" (decoded-meta tpx)
+                  " warns_a=" (str (decoded-warns apx)) " warns_t=" (str (decoded-warns tpx))
+                  " bytes_a=" (str (blob-n aj)) " bytes_t=" (str (blob-n tj)) " ratio=" (fixed ratio 4)
+                  " mse_a=" (fixed mse-a 4) " mse_t=" (fixed mse-t 4) " psnr_a=" (fixed psnr-a 3)
+                  " psnr_t=" (fixed psnr-t 3)))
+      (eval-free orig aj tj apx tpx))))
+
+;; ------------------------------------------------------------------------------------------------ timed modes
+;; Reports one timed mode, then frees the input and the output path. Any libpng write warning fails the run, from
+;; the warm-up (which the C loop checked before opening any output, so it returns no samples) or from a timed
+;; repetition alike. The destination stays either way, because arms never unlink an output path.
+(def- finish-timed ((input int) (out int) (t int) (reps i64)) -> i64 (!io !ffi)
+  (let ((warning (cstr (m-png-write-warning))))
+    (if (or (= t 0) (fx> (len warning) 0))
+      (progn (c-free t) (c-free input) (c-free out) (die (cat "libpng warning while encoding: " warning)))
+      (progn (report t reps (m-timed-bytes)) (c-free input) (c-free out) 0))))
+
+;; A decode mode: the file, then the C loop over it. which is 0 PNG, 1 WebP and 2 JPEG, because the three loops
+;; differ only in which boundary function they call and in whether libpng's warnings are worth reporting.
+(def- dec-mode ((args (list str)) (which i64)) -> i64 (!io !fs !ffi)
+  (let* ((reps (parse-int-range (nth 2 args) 1 10000 "reps"))
+         (out (out-of args 3))
+         (b (read-blob (nth 1 args)))
+         (t (cond ((fx= which 0) (m-time-dec-png (blob-d b) (blob-n b) reps out))
+                  ((fx= which 1) (m-time-dec-webp (blob-d b) (blob-n b) reps out))
+                  (t (m-time-dec-jpeg (blob-d b) (blob-n b) reps out)))))
+    (if (and (fx= which 0) (fx> (m-png-warnings) 0))
+      (print-err (cat "media_arms: " (str (m-png-warnings)) " libpng warning(s) on a scored decode"))
+      nil)
+    (finish-timed (blob-d b) out t reps)))
+
+;; libpng encode. The channel count goes to libpng as given, gray with alpha included.
+(def- enc-png-mode ((args (list str))) -> i64 (!io !fs !ffi)
+  (let* ((w (parse-int-range (nth 2 args) 1 (max-dim) "w"))
+         (h (parse-int-range (nth 3 args) 1 (max-dim) "h"))
+         (ch (parse-int-range (nth 4 args) 1 4 "ch"))
+         (reps (parse-int-range (nth 5 args) 1 10000 "reps"))
+         (out (out-of args 6))
+         (px (read-raw (nth 1 args) (fx* (fx* w h) ch))))
+    (finish-timed px out (m-time-enc-png px w h ch reps out) reps)))
+
+;; Lossless libwebp encode of an RGBA raster.
+(def- enc-webp-mode ((args (list str))) -> i64 (!io !fs !ffi)
+  (let* ((w (parse-int-range (nth 2 args) 1 (max-dim) "w"))
+         (h (parse-int-range (nth 3 args) 1 (max-dim) "h"))
+         (preset (parse-int-range (nth 4 args) 0 9 "preset"))
+         (reps (parse-int-range (nth 5 args) 1 10000 "reps"))
+         (out (out-of args 6))
+         (px (read-raw (nth 1 args) (fx* (fx* w h) 4))))
+    (finish-timed px out (m-time-enc-webp px w h preset reps out) reps)))
+
+;; libjpeg-turbo encode. The limits come before the file is read, so a geometry the arm refuses reports itself
+;; rather than a missing raster.
+(def- enc-jpeg-mode ((args (list str))) -> i64 (!io !fs !ffi)
+  (let* ((w (parse-int-range (nth 2 args) 1 (max-dim) "w"))
+         (h (parse-int-range (nth 3 args) 1 (max-dim) "h"))
+         (ch (parse-int-range (nth 4 args) 1 3 "ch"))
+         (opt (parse-int-range (nth 5 args) 0 1 "opt"))
+         (reps (parse-int-range (nth 6 args) 1 10000 "reps"))
+         (out (out-of args 7))
+         (px (read-raw (nth 1 args) (checked-jpeg-bytes w h ch))))
+    (finish-timed px out (m-time-enc-jpeg px w h ch opt reps out) reps)))
+
+;; Entry: one mode, chosen the way the C program chose it, with each argument read in the order it appears so the
+;; first bad one is the one reported.
+(def main () -> i64 (!io !fs !ffi)
+  (let* ((args (cdr (sys-argv))) (n (len args)) (mode (if (fx> n 0) (car args) "")))
+    (cond
+      ((and (fx= n 2) (equal mode "prep")) (prep (nth 1 args)))
+      ((and (fx= n 2) (equal mode "prep-report")) (prep-report (nth 1 args)))
+      ((and (fx= n 2) (equal mode "mkflat")) (mkflat (nth 1 args)))
+      ((and (fx= n 1) (equal mode "jpeg-simd-check"))
+       (progn (print (cat "simd=" (if (fx= (m-jpeg-simd) 0) "0" "1"))) 0))
+      ((and (or (fx= n 3) (fx= n 4)) (equal mode "dec-png")) (dec-mode args 0))
+      ((and (or (fx= n 6) (fx= n 7)) (equal mode "enc-png")) (enc-png-mode args))
+      ((and (or (fx= n 3) (fx= n 4)) (equal mode "dec-webp")) (dec-mode args 1))
+      ((and (or (fx= n 6) (fx= n 7)) (equal mode "enc-webp")) (enc-webp-mode args))
+      ((and (or (fx= n 3) (fx= n 4)) (equal mode "dec-jpeg")) (dec-mode args 2))
+      ((and (or (fx= n 7) (fx= n 8)) (equal mode "enc-jpeg")) (enc-jpeg-mode args))
+      ((and (fx= n 7) (equal mode "jpeg-eval-encode")) (jpeg-eval-encode args))
+      (t (progn (print-err "usage: media_arms prep|dec-png|enc-png|dec-webp|enc-webp|dec-jpeg|enc-jpeg|jpeg-eval-encode|jpeg-simd-check ...")
+                2)))))

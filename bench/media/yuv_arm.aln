@@ -1,0 +1,232 @@
+;;; bench/media/yuv_arm.aln -- the libyuv reference arm (design Sections 2 and 7.4): reference-only camera rows
+;;; until W5 lands Alien's camera pipeline, and the libyuv C-path golden data of Section 9.5. bench/media/run.aln
+;;; builds it through bench/media/arms_build.aln, which checks every C declaration below against libyuv's headers.
+;;;
+;;; Usage: yuv_arm time <stage> <rgb-1920x1080-file> <reps> <reused|fresh>
+;;;          stage: nv21-rgba | bilinear-720p | box-480x270 | rgba-gray. Prints "ns=<samples> bytes=<n> meta=<geometry>"
+;;;          after one untimed warm-up. "reused" writes into a destination allocated and touched before timing (the
+;;;          camera ring-buffer contract); "fresh" allocates a zeroed destination inside the timed region.
+;;;        yuv_arm golden <out-dir>
+;;;          Writes nv21_64x48.yuv and prints the libyuv C-path digests of Section 9.5: the RGBA output of I444ToABGR on
+;;;          the 65^3 grid of Y, U, V triples (every 4th value per channel plus 255), and the RGBA output of NV21ToABGR on
+;;;          the 64x48 frame. MaskCpuFlags(1) disables every SIMD path, so the digests are the portable C rows'.
+;;;        yuv_arm dump-nv21 <rgb> <nv21-out> <rgba-out>
+;;;          Writes the portable-C NV21 frame and RGBA raster the camera bench pins by digest, then prints the
+;;;          digests of both and of libyuv's own conversion back.
+;;;
+;;; Nothing timed runs here. The camera stages and their input frame stay in bench/media/c/yuv_arm.c, because that
+;;; loop is the rival the benchmark measures. This file parses the arguments, makes the golden data, dumps and
+;;; hashes the frame, and reports the samples.
+
+;; libc and libyuv's public conversions. The name of a pointer parameter stands for its C type in golden_build.aln,
+;; which compiles a prototype for each declaration below against the headers.
+(extern-c c-exit "exit" ((code i32)) -> void)
+(extern-c c-calloc "calloc" ((count u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((block c-ptr)) -> void)
+(extern-c c-mask-cpu-flags "MaskCpuFlags" ((flags i32)) -> i32)
+(extern-c c-i444-to-abgr "I444ToABGR"
+          ((plane-y c-ptr) (sy i32) (plane-u c-ptr) (su i32) (plane-v c-ptr) (sv i32) (plane-mut c-ptr) (sd i32) (w i32)
+           (h i32))
+          -> i32)
+(extern-c c-nv21-to-abgr "NV21ToABGR"
+          ((plane-y c-ptr) (sy i32) (plane-vu c-ptr) (svu i32) (plane-mut c-ptr) (sd i32) (w i32) (h i32)) -> i32)
+
+;; bench/media/c/yuv_arm.c: the timed stages and the input frame they share.
+(extern-c m-yuv-time "media_yuv_time" ((stage c-ptr) (path c-ptr) (reps i32) (fresh i32)) -> c-ptr)
+(extern-c m-yuv-bytes "media_yuv_bytes" () -> i64)
+(extern-c m-yuv-width "media_yuv_width" () -> i64)
+(extern-c m-yuv-height "media_yuv_height" () -> i64)
+(extern-c m-yuv-channels "media_yuv_channels" () -> i64)
+(extern-c m-yuv-sink "media_yuv_sink" () -> i64)
+(extern-c m-yuv-rgba "media_yuv_rgba" () -> c-ptr)
+(extern-c m-yuv-y "media_yuv_y" () -> c-ptr)
+(extern-c m-yuv-vu "media_yuv_vu" () -> c-ptr)
+(extern-c m-yuv-load-frame "media_yuv_load_frame" ((path c-ptr)) -> void)
+
+;; The photo raster every stage and the dump start from.
+(def- width () -> i64 1920)
+;; Its height.
+(def- height () -> i64 1080)
+
+;; End the process the way the C program did: a prefixed message on stderr and exit code 2.
+(def- die ((m str)) -> i64 (!io !ffi)
+  (print-err (cat "yuv_arm: " m))
+  (c-exit 2)
+  0)
+
+;; Die with msg unless ok. msg is evaluated only then.
+(defmacro need (ok msg)
+  `(if ,ok 0 (die ,msg)))
+
+;; An i64 word of foreign memory.
+(def- word ((p int) (off i64)) -> i64 !ffi (int (ffi-read-i64 p off)))
+;; Stores a byte, keeping its low byte the way a cast to uint8_t did.
+(def- ub! ((p int) (i i64) (v i64)) -> i64 !ffi (ffi-write-u8 p i (fxand v 255)) v)
+
+;; n zeroed bytes of foreign memory, or the process ends; zero bytes still get a block, as in the C program.
+(def- mem-zero ((n i64)) -> int (!io !ffi)
+  (let ((p (c-calloc (if (fx= n 0) 1 n) 1)))
+    (need (not (= p 0)) "allocation failed (a harness failure)")
+    p))
+
+;; s as a NUL-terminated copy in foreign memory.
+(def- to-cstr ((s str)) -> int (!io !ffi)
+  (let ((p (mem-zero (fx+ (len s) 1)))) (ffi-write-bytes p (len s) s) p))
+
+;; The SHA-256 of n foreign bytes, in the lowercase hex the manifests pin.
+(def- sha-hex ((p int) (n i64)) -> str !ffi
+  (let ((d (sha256 (ffi-read-str p n)))) (strbuf-to-str (hex-go (strbuf-new 64) d 0))))
+;; Bytes i.. of a digest appended to sb as hex.
+(def- hex-go ((sb !strbuf) (d str) (i i64)) -> !strbuf
+  (if (fx>= i (len d))
+    sb
+    (let ((hx "0123456789abcdef"))
+      (hex-go (strbuf-push-str! sb (cat (sub hx (fxshr (byte d i) 4) (fx+ (fxshr (byte d i) 4) 1))
+                                        (sub hx (fxand (byte d i) 15) (fx+ (fxand (byte d i) 15) 1))))
+              d (fx+ i 1)))))
+
+
+;; Bytes at..n written in windows of at most 64 MiB, because one sys-fd call refuses anything past 256 MiB.
+(def- write-windows ((fd i64) (p int) (at i64) (n i64)) -> bool (!io !fs !ffi)
+  (if (fx>= at n)
+    t
+    (let ((k (if (fx> (fx- n at) 67108864) 67108864 (fx- n at))))
+      (and (fx= (sys-fd-write-ptr fd (+ p at) k) k) (write-windows fd p (fx+ at k) n)))))
+
+;; Write n foreign bytes to path, replacing it. Returns whether opening, writing and closing all worked, so a
+;; caller that owns buffers can free them before the run ends.
+(def- write-blob-ok ((path str) (p int) (n i64)) -> bool (!io !fs !ffi)
+  (let ((fd (fd-open path 21 438)))
+    (if (fx< fd 0)
+      nil
+      (let* ((ok (write-windows fd p 0 n)) (closed (fx= (fd-close fd) 0))) (and ok closed)))))
+
+;; True for the whitespace atoi skips before a number.
+(def- space-p ((b i64)) -> bool (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
+;; The first index at or after i that is not whitespace.
+(def- skip-space ((s str) (i i64)) -> i64
+  (if (and (fx< i (len s)) (space-p (byte s i))) (skip-space s (fx+ i 1)) i))
+;; The digits from i on as a magnitude, held above any repetition count a run could survive once it passes it.
+;; Holding it is what keeps a hundred-digit argument a huge one instead of the overflow atoi left undefined.
+(def- digits ((s str) (i i64) (acc i64)) -> i64
+  (if (and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+    (digits s (fx+ i 1) (if (fx> acc 100000000) acc (fx+ (fx* acc 10) (fx- (byte s i) 48))))
+    acc))
+
+;; One repetition count, read the way atoi read it: leading whitespace, an optional sign, then digits until the
+;; first byte that isn't one. The C loop refuses a count below 1.
+(def- atoi ((s str)) -> i64
+  (let* ((i0 (skip-space s 0))
+         (sign (cond ((and (fx< i0 (len s)) (fx= (byte s i0) 45)) -1)
+                     ((and (fx< i0 (len s)) (fx= (byte s i0) 43)) 1)
+                     (t 0))))
+    (fx* (if (fx< sign 0) -1 1) (digits s (if (fx= sign 0) i0 (fx+ i0 1)) 0))))
+
+;; Samples i..reps-1 appended to sb, comma separated.
+(def- samples-go ((sb !strbuf) (t int) (i i64) (reps i64)) -> !strbuf !ffi
+  (if (fx>= i reps)
+    sb
+    (samples-go (strbuf-push-str! sb (cat (if (fx= i 0) "" ",") (str (word t (fx* i 8))))) t (fx+ i 1) reps)))
+
+;; One timed stage: the C loop does the work, and the line it prints is assembled here.
+(def- time-mode ((args (list str))) -> i64 (!io !ffi)
+  (let* ((reps (atoi (nth 3 args))) (stage (to-cstr (nth 1 args))) (path (to-cstr (nth 2 args)))
+         (t (m-yuv-time stage path reps (if (equal (nth 4 args) "fresh") 1 0))))
+    (print (cat "ns=" (strbuf-to-str (samples-go (strbuf-new (fx* reps 12)) t 0 reps)) " bytes=" (str (m-yuv-bytes))
+                " meta=" (str (m-yuv-width)) "x" (str (m-yuv-height)) "x" (str (m-yuv-channels)) "x8 sink="
+                (str (m-yuv-sink))))
+    (c-free t)
+    (c-free stage)
+    (c-free path)
+    0))
+
+;; ------------------------------------------------------------------------------------------------ golden data
+;; The Section 9.5 grid value k of 65: every 4th value, then 255.
+(def- grid ((k i64)) -> i64 (if (fx= k 64) 255 (fx* 4 k)))
+
+;; Grid pixels i..: Y by column, U and V by the row's two grid coordinates.
+(def- grid-go ((y int) (u int) (v int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn (ub! y i (grid (fxmod i 65))) (ub! u i (grid (fx/ (fx/ i 65) 65))) (ub! v i (grid (fxmod (fx/ i 65) 65)))
+           (grid-go y u v (fx+ i 1) n))))
+
+;; NV21 bytes i.. of the 64x48 frame, from the C program's linear congruential generator. The state wraps to 32 bits
+;; the way a uint32_t assignment did, and both squares of the product stay exact in a fixnum.
+(def- nv21-go ((nv int) (state i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let ((s (fxand (fx+ (fx* state 1664525) 1013904223) 4294967295)))
+      (ub! nv i (if (fx< i (fx* 64 48))
+                  (fx+ (fx+ (fx* (fxmod i 64) 3) (fx* (fx/ i 64) 2)) (fxshr s 29))
+                  (fx+ 64 (fxshr s 26))))
+      (nv21-go nv s (fx+ i 1) n))))
+
+;; The libyuv C-path golden data. The grid digest prints before the frame is written, as it always did, and a failure anywhere frees
+;; the planes before the run ends.
+(def- golden-mode ((dir str)) -> i64 (!io !fs !ffi)
+  (c-mask-cpu-flags 1)
+  (let* ((gw 65) (gh (fx* 65 65)) (n (fx* gw gh)) (y (mem-zero n)) (u (mem-zero n)) (v (mem-zero n))
+         (_1 (grid-go y u v 0 n)) (out (mem-zero (fx* n 4)))
+         (grid-ok (fx= (c-i444-to-abgr y gw u gw v gw out (fx* gw 4) gw gh) 0))
+         (grid-line (if grid-ok
+                      (cat "yuv-grid i444-to-rgba bt601-limited c-path triples=274625 sha256=" (sha-hex out (fx* n 4)))
+                      ""))
+         (_p (if grid-ok (progn (print grid-line) 0) 0))
+         (fn (fx/ (fx* (fx* 64 48) 3) 2)) (nv (mem-zero fn)) (rgba (mem-zero (fx* (fx* 64 48) 4)))
+         (_2 (nv21-go nv 20261210 0 fn))
+         (path (cat dir "/nv21_64x48.yuv"))
+         (path-ok (fx<= (len path) 1023))
+         (written (and grid-ok path-ok (write-blob-ok path nv fn)))
+         (conv-ok (and written (fx= (c-nv21-to-abgr nv 64 (+ nv (fx* 64 48)) 64 rgba (fx* 64 4) 64 48) 0)))
+         (nv-line (if conv-ok
+                    (cat "nv21 nv21_64x48.yuv 64 48 nv21-to-rgba bt601-limited c-path sha256="
+                         (sha-hex rgba (fx* (fx* 64 48) 4)))
+                    "")))
+    (c-free y)
+    (c-free u)
+    (c-free v)
+    (c-free out)
+    (c-free nv)
+    (c-free rgba)
+    (cond ((not grid-ok) (die "I444ToABGR failed"))
+          ((not path-ok) (die "output path is too long"))
+          ((not written) (die "cannot write nv21_64x48.yuv"))
+          ((not conv-ok) (die "NV21ToABGR failed"))
+          (t (progn (print nv-line) 0)))))
+
+;; The portable-C NV21 frame and RGBA raster of the camera bench, with the digests it pins. A failure anywhere
+;; frees the frame and the copies before the run ends.
+(def- dump-nv21-mode ((args (list str))) -> i64 (!io !fs !ffi)
+  (c-mask-cpu-flags 1)
+  (let* ((path (to-cstr (nth 1 args))) (_1 (progn (m-yuv-load-frame path) 0))
+         (rgba (m-yuv-rgba)) (y (m-yuv-y)) (vu (m-yuv-vu))
+         (y-n (fx* (width) (height))) (vu-n (fx/ y-n 2)) (rgba-n (fx* y-n 4)) (nv (mem-zero (fx+ y-n vu-n)))
+         (_2 (progn (ffi-memcpy nv y y-n) (ffi-memcpy (+ nv y-n) vu vu-n) 0))
+         (nv-ok (write-blob-ok (nth 2 args) nv (fx+ y-n vu-n)))
+         (rgba-ok (and nv-ok (write-blob-ok (nth 3 args) rgba rgba-n)))
+         (conv (mem-zero rgba-n))
+         (conv-ok (and rgba-ok (fx= (c-nv21-to-abgr y (width) vu (width) conv (fx* (width) 4) (width) (height)) 0)))
+         (line (if conv-ok
+                 (cat "nv21_sha256=" (sha-hex nv (fx+ y-n vu-n)) " rgba_sha256=" (sha-hex rgba rgba-n)
+                      " nv21_rgba_c_sha256=" (sha-hex conv rgba-n))
+                 "")))
+    (c-free nv)
+    (c-free conv)
+    (c-free rgba)
+    (c-free y)
+    (c-free vu)
+    (c-free path)
+    (cond ((not nv-ok) (die "cannot write nv21 output"))
+          ((not rgba-ok) (die "cannot write rgba output"))
+          ((not conv-ok) (die "NV21ToABGR failed"))
+          (t (progn (print line) 0)))))
+
+;; Entry: one mode, chosen the way the C program chose it.
+(def main () -> i64 (!io !fs !ffi)
+  (let* ((args (cdr (sys-argv))) (n (len args)) (mode (if (fx> n 0) (car args) "")))
+    (cond
+      ((and (fx= n 5) (equal mode "time")) (time-mode args))
+      ((and (fx= n 2) (equal mode "golden")) (golden-mode (nth 1 args)))
+      ((and (fx= n 4) (equal mode "dump-nv21")) (dump-nv21-mode args))
+      (t (die "usage: yuv_arm time <stage> <rgb-file> <reps> <reused|fresh> | yuv_arm golden <out-dir> | yuv_arm dump-nv21 <rgb> <nv21> <rgba>")))))
