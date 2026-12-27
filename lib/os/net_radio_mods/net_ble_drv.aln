@@ -134,6 +134,15 @@
       tbl next-hid lseq (bledrvstate-drain-epoch st)
       (bledrvstate-bulk-in-refill-paused st) (bledrvstate-pending-pre-enc-urbs st)))
 
+  ;; Update RX slice and drain state while retaining the monotonic slot and SDU counters.
+  (def- with-rx-control ((st BleDrvState) (revoked bool) (slots (map i64 BleDrvRxSlot))
+                          (sdus (map i64 BleDrvSduEntry)) (epoch i64) (paused bool)
+                          (pending i64)) -> BleDrvState
+    (make-bledrvstate
+      (bledrvstate-boot-id st) (bledrvstate-radio-id st) (bledrvstate-att-gen st)
+      (bledrvstate-dom-id st) revoked slots (bledrvstate-last-slot-gen st)
+      sdus (bledrvstate-next-handle-id st) (bledrvstate-last-minted-seq st) epoch paused pending))
+
   ;; ---------------------------------------------------------------------------
   ;; 3. Lifecycle, RX Slot Scheduling & Unconditional TX Rejection
   ;; ---------------------------------------------------------------------------
@@ -149,23 +158,13 @@
 
   ;; Revoke RX slice access, flush armed slots and pending URBs, keeping monotonic counters intact.
   (def ble-drv-revoke-rx-slice ((st BleDrvState)) -> BleDrvState
-    (make-bledrvstate
-      (bledrvstate-boot-id st) (bledrvstate-radio-id st) (bledrvstate-att-gen st)
-      (bledrvstate-dom-id st) t
-      (map) (bledrvstate-last-slot-gen st)
-      (map) (bledrvstate-next-handle-id st)
-      (bledrvstate-last-minted-seq st) (bledrvstate-drain-epoch st)
-      (bledrvstate-bulk-in-refill-paused st) 0))
+    (with-rx-control st t (map) (map) (bledrvstate-drain-epoch st)
+                     (bledrvstate-bulk-in-refill-paused st) 0))
 
   ;; Grant RX-only slice access after kernel REQUAL-INIT completes, clearing any pre-existing armed slots.
   (def ble-drv-grant-rx-slice ((st BleDrvState)) -> BleDrvState
-    (make-bledrvstate
-      (bledrvstate-boot-id st) (bledrvstate-radio-id st) (bledrvstate-att-gen st)
-      (bledrvstate-dom-id st) nil
-      (map) (bledrvstate-last-slot-gen st)
-      (bledrvstate-sdu-handle-table st) (bledrvstate-next-handle-id st)
-      (bledrvstate-last-minted-seq st) (bledrvstate-drain-epoch st)
-      (bledrvstate-bulk-in-refill-paused st) (bledrvstate-pending-pre-enc-urbs st)))
+    (with-rx-control st nil (map) (bledrvstate-sdu-handle-table st) (bledrvstate-drain-epoch st)
+                     (bledrvstate-bulk-in-refill-paused st) (bledrvstate-pending-pre-enc-urbs st)))
 
   ;; Arm an RX buffer slot enforcing strictly monotonic generation per buf-id (rejects reuse with ERR_STALE).
   (def ble-drv-repost-rx ((st BleDrvState) (buf-id i64) (gen i64))
@@ -265,38 +264,21 @@
       st
       (let* ((cur (bledrvstate-pending-pre-enc-urbs st))
              (nxt (if (fx< cur (abi/WL-ACC-MAX-ID)) (fx+ cur 1) (abi/WL-ACC-MAX-ID))))
-        (make-bledrvstate
-          (bledrvstate-boot-id st) (bledrvstate-radio-id st) (bledrvstate-att-gen st)
-          (bledrvstate-dom-id st) (bledrvstate-bus-revoked st)
-          (bledrvstate-rx-slots st) (bledrvstate-last-slot-gen st)
-          (bledrvstate-sdu-handle-table st) (bledrvstate-next-handle-id st)
-          (bledrvstate-last-minted-seq st) (bledrvstate-drain-epoch st)
-          nil nxt))))
+        (bledrvstate-with-pending-pre-enc-urbs st nxt))))
 
   ;; Pause Bulk-IN refills, drop unclassified pre-encryption URBs, and emit a monotonic drain proof.
   (def ble-drv-pause-and-drain-bulk-in ((st BleDrvState))
       -> (pair BleDrvState BleBulkDrainProof)
     (let* ((cur-ep (bledrvstate-drain-epoch st))
            (next-ep (if (fx< cur-ep (abi/WL-ACC-MAX-ID)) (fx+ cur-ep 1) (abi/WL-ACC-MAX-ID)))
-           (st2 (make-bledrvstate
-                  (bledrvstate-boot-id st) (bledrvstate-radio-id st) (bledrvstate-att-gen st)
-                  (bledrvstate-dom-id st) (bledrvstate-bus-revoked st)
-                  (map) (bledrvstate-last-slot-gen st)
-                  (bledrvstate-sdu-handle-table st) (bledrvstate-next-handle-id st)
-                  (bledrvstate-last-minted-seq st) next-ep
-                  t 0))
+           (st2 (with-rx-control st (bledrvstate-bus-revoked st) (map)
+                                 (bledrvstate-sdu-handle-table st) next-ep t 0))
            (proof (make-blebulkdrainproof next-ep t 0)))
       (cons st2 proof)))
 
   ;; Resume Bulk-IN refills after 0x59 encryption promotion completes.
   (def ble-drv-resume-bulk-in ((st BleDrvState)) -> BleDrvState
-    (make-bledrvstate
-      (bledrvstate-boot-id st) (bledrvstate-radio-id st) (bledrvstate-att-gen st)
-      (bledrvstate-dom-id st) (bledrvstate-bus-revoked st)
-      (bledrvstate-rx-slots st) (bledrvstate-last-slot-gen st)
-      (bledrvstate-sdu-handle-table st) (bledrvstate-next-handle-id st)
-      (bledrvstate-last-minted-seq st) (bledrvstate-drain-epoch st)
-      nil (bledrvstate-pending-pre-enc-urbs st)))
+    (bledrvstate-with-bulk-in-refill-paused st nil))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Read-Only UART Probe (!io, Zero TX Writes)

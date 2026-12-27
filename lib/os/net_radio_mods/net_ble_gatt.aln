@@ -302,6 +302,22 @@
            grant-cccd-h grant-csf-h 0 0 0 "" "" "" nil nil nil nil nil 0 0 0 byte-quota
            (GATT-MTU-MIN))))))
 
+  ;; Advance a validated cache step that changes proofs or hashes while retaining discovered handles.
+  (def- with-cache-proof ((st GattClientState) (step i64) (verified bool)
+                           (pre str) (post str) (final str) (csf bool) (cccd bool)) -> GattClientState
+    (make-gattclientstate
+      (gattclientstate-conn-gen st) (gattclientstate-db-gen st)
+      (gattclientstate-mtu st) (gattclientstate-mtu-exchanged st)
+      step verified nil nil
+      (gattclientstate-grant-svc-changed-cccd-h st) (gattclientstate-grant-csf-h st)
+      (gattclientstate-svc-changed-val-h st)
+      (gattclientstate-gatt-svc-start-h st) (gattclientstate-gatt-svc-end-h st)
+      pre post final csf cccd
+      (gattclientstate-services st) (gattclientstate-chars st)
+      (gattclientstate-op-pending st) (gattclientstate-pending-opcode st)
+      (gattclientstate-pending-handle st) (gattclientstate-bytes-used st)
+      (gattclientstate-byte-quota st) (gattclientstate-req-mtu st)))
+
   ;; Step 1: record the 16-byte pre-control Database Hash (0x2B2A) read by UUID before any write.
   (def gatt-rc-step1-pre-hash ((st GattClientState) (hash16 str)) -> (res/Result GattClientState str)
     (cond
@@ -312,18 +328,9 @@
        (res/Err "ERR_SIZE: gatt_db_hash_must_be_16_bytes"))
       (t
        (res/Ok
-         (make-gattclientstate
-           (gattclientstate-conn-gen st) (gattclientstate-db-gen st)
-           (gattclientstate-mtu st) (gattclientstate-mtu-exchanged st)
-           (RC-STEP-PRE-HASH) nil nil nil
-           (gattclientstate-grant-svc-changed-cccd-h st) (gattclientstate-grant-csf-h st)
-           (gattclientstate-svc-changed-val-h st)
-           (gattclientstate-gatt-svc-start-h st) (gattclientstate-gatt-svc-end-h st)
-           hash16 (gattclientstate-post-ctrl-hash st) (gattclientstate-final-hash st)
-           nil nil (gattclientstate-services st) (gattclientstate-chars st)
-           (gattclientstate-op-pending st) (gattclientstate-pending-opcode st)
-           (gattclientstate-pending-handle st) (gattclientstate-bytes-used st)
-           (gattclientstate-byte-quota st) (gattclientstate-req-mtu st))))))
+         (with-cache-proof st (RC-STEP-PRE-HASH) nil hash16
+                           (gattclientstate-post-ctrl-hash st) (gattclientstate-final-hash st)
+                           nil nil)))))
 
   ;; Step 2: verify discovered 0x1801 control handles and record Service Changed value handle before emitting writes.
   (def gatt-rc-step2-verify-ctrl-handles ((st GattClientState) (svc-start i64) (svc-end i64)
@@ -379,19 +386,9 @@
        (res/Err "ERR_STATE: gatt_rc_step3_wrong_step"))
       (t
        (res/Ok
-         (make-gattclientstate
-           (gattclientstate-conn-gen st) (gattclientstate-db-gen st)
-           (gattclientstate-mtu st) (gattclientstate-mtu-exchanged st)
-           (RC-STEP-CTRL-WRITTEN) nil nil nil
-           (gattclientstate-grant-svc-changed-cccd-h st) (gattclientstate-grant-csf-h st)
-           (gattclientstate-svc-changed-val-h st)
-           (gattclientstate-gatt-svc-start-h st) (gattclientstate-gatt-svc-end-h st)
-           (gattclientstate-pre-ctrl-hash st) (gattclientstate-post-ctrl-hash st)
-           (gattclientstate-final-hash st) nil nil
-           (gattclientstate-services st) (gattclientstate-chars st)
-           (gattclientstate-op-pending st) (gattclientstate-pending-opcode st)
-           (gattclientstate-pending-handle st) (gattclientstate-bytes-used st)
-           (gattclientstate-byte-quota st) (gattclientstate-req-mtu st))))))
+         (with-cache-proof st (RC-STEP-CTRL-WRITTEN) nil
+                           (gattclientstate-pre-ctrl-hash st) (gattclientstate-post-ctrl-hash st)
+                           (gattclientstate-final-hash st) nil nil)))))
 
   ;; Step 4: verify post-control Database Hash equality, CSF bit 0 = 1, and Service Changed CCCD = 0x0002.
   (def gatt-rc-step4-verify-post-ctrl ((st GattClientState) (post-hash16 str)
@@ -409,18 +406,9 @@
        (res/Err "ERR_NOSYS: gatt_post_ctrl_verify_failed"))
       (t
        (res/Ok
-         (make-gattclientstate
-           (gattclientstate-conn-gen st) (gattclientstate-db-gen st)
-           (gattclientstate-mtu st) (gattclientstate-mtu-exchanged st)
-           (RC-STEP-POST-HASH-OK) nil nil nil
-           (gattclientstate-grant-svc-changed-cccd-h st) (gattclientstate-grant-csf-h st)
-           (gattclientstate-svc-changed-val-h st)
-           (gattclientstate-gatt-svc-start-h st) (gattclientstate-gatt-svc-end-h st)
-           (gattclientstate-pre-ctrl-hash st) post-hash16 (gattclientstate-final-hash st)
-           t t (gattclientstate-services st) (gattclientstate-chars st)
-           (gattclientstate-op-pending st) (gattclientstate-pending-opcode st)
-           (gattclientstate-pending-handle st) (gattclientstate-bytes-used st)
-           (gattclientstate-byte-quota st) (gattclientstate-req-mtu st))))))
+         (with-cache-proof st (RC-STEP-POST-HASH-OK) nil
+                           (gattclientstate-pre-ctrl-hash st) post-hash16
+                           (gattclientstate-final-hash st) t t)))))
 
   ;; Step 5: record bounded UUID-filtered services (<= 32) and characteristics (<= 128) while db-verified stays nil.
   (def gatt-rc-step5-record-discovery ((st GattClientState) (svcs (list GattDiscoveredSvc))
@@ -463,20 +451,10 @@
        (res/Err "ERR_NOSYS: gatt_final_hash_mismatch"))
       (t
        (res/Ok
-         (make-gattclientstate
-           (gattclientstate-conn-gen st) (gattclientstate-db-gen st)
-           (gattclientstate-mtu st) (gattclientstate-mtu-exchanged st)
-           (RC-STEP-DB-VERIFIED) t nil nil
-           (gattclientstate-grant-svc-changed-cccd-h st) (gattclientstate-grant-csf-h st)
-           (gattclientstate-svc-changed-val-h st)
-           (gattclientstate-gatt-svc-start-h st) (gattclientstate-gatt-svc-end-h st)
-           (gattclientstate-pre-ctrl-hash st) (gattclientstate-post-ctrl-hash st)
-           final-hash16
-           (gattclientstate-csf-bit0-verified st) (gattclientstate-cccd-ind-verified st)
-           (gattclientstate-services st) (gattclientstate-chars st)
-           (gattclientstate-op-pending st) (gattclientstate-pending-opcode st)
-           (gattclientstate-pending-handle st) (gattclientstate-bytes-used st)
-           (gattclientstate-byte-quota st) (gattclientstate-req-mtu st))))))
+         (with-cache-proof st (RC-STEP-DB-VERIFIED) t
+                           (gattclientstate-pre-ctrl-hash st) (gattclientstate-post-ctrl-hash st)
+                           final-hash16 (gattclientstate-csf-bit0-verified st)
+                           (gattclientstate-cccd-ind-verified st))))))
 
   ;; --- 5. Once-Per-conn_gen MTU Exchange ---
 
