@@ -181,15 +181,15 @@
          (let* ((k (fx- 63 (i64-clz (fx+ left 1))))
                 (half (fxshl 1 k))
                 (short (fse-prob-short half left))
-                (wu (u64-shr (u64-or (bytes-u32-at s bpos) 0) (u64-and (u64-or bit 0) 7)))
-                (low (u64-fx wu (u64-or (fx- half 1) 0)))
+                (w (fxshr (bytes-u32-at s bpos) (fxand bit 7)))
+                (low (fxand w (fx- half 1)))
                 (nb (fse-prob-nb-step k short low))
                 (p (fx+ bit nb))
-                (v (fx- (if (or (fx< low short) (u64= (u64-and wu (u64-or half 0)) 0)) low (fx- (fx+ low half) short)) 1))
+                (v (fx- (if (or (fx< low short) (fx= (fxand w half) 0)) low (fx- (fx+ low half) short)) 1))
                 (coff (fxshr mc 8)))
            (cond
              ((fx= v 0)
-              (let* ((r (u64-fx (u64-shr wu (u64-or nb 0)) 3))
+              (let* ((r (fxand (fxshr w nb) 3))
                      (next (fx+ (fx+ i 1) r))
                      (q (fx+ p 2)))
                 (if (fx>= next max) (fscr-norm-done fscr -1 lir)
@@ -588,9 +588,8 @@
 
   ;; 4-phase parallel pre-scaled 4x wbt PWF leaf LL/ML transition decorator over disjoint `tab[448..511]` or `tab[1216..1279]`.
   (def transitions-len-1280-disj ((tab (!i64-vec 1280)) (pos i64) (size i64) (o7 i64)) -> (!i64-vec 1280)
-    (let ((wbt (fse-wb-len-tab)) (cbase (if (fx= (fxand o7 768) 0) 448 1216)))
+    (let ((wbt (fse-wb-len-tab)) (cbase (fx+ 448 (fxand o7 768))))
       (cond
-        ((fx>= pos size) tab)
         ((fx<= (fx+ pos 4) size)
          (let* ((p0 (fx+ (fxand o7 768) (fxand pos 252))) (p1 (fx+ p0 1)) (p2 (fx+ p0 2)) (p3 (fx+ p0 3))
                 (e0 (u64-or (i64-vec-ref tab p0) 0)) (e1 (u64-or (i64-vec-ref tab p1) 0))
@@ -610,6 +609,7 @@
                 ((t7 (!i64-vec 1280)) (i64-vec-set t6 p2 (u64-fx (u64+ e2 wb2) 576460750189494271)))
                 ((t8 (!i64-vec 1280)) (i64-vec-set t7 p3 (u64-fx (u64+ e3 wb3) 576460750189494271))))
            (transitions-len-1280-disj t8 (fx+ pos 4) size o7)))
+        ((fx>= pos size) tab)
         (t
          (let* ((p0 (fx+ (fxand o7 768) (fxand pos 255))) (e0 (u64-or (i64-vec-ref tab p0) 0))
                 (k0 (fx+ cbase (u64-fx (u64-shr e0 25) 63))) (n0 (u64-fx (u64-or (i64-vec-ref tab k0) 0) 8188))
