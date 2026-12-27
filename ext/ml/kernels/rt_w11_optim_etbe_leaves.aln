@@ -302,20 +302,16 @@
 ;; Elastic Giant-TBE slot descriptor, NCCL PG gate, ring queue, pinned cap, and verb arg validation leaves.
 (def xa-w11-oe-etbe-src ()
   '(
-    ;; Packs RtEtbeSlotDesc (32 B: flags, dtype, numel, dev_ptr). Returns 1 on success, 0 on bad buffer.
+    ;; Packs RtEtbeSlotDesc (24 B): the meta word (bit 0 present, bit 1 CUDA, dtype from bit 8), numel and dev_ptr, or all 0 for
+    ;; a missing slot. Returns 1 on success, 0 on bad buffer.
     (def w11_oe_etbe_slot_desc ((present i64) (is_cuda i64) (dtype i64) (numel i64)
                                 (dev_ptr i64) (out (slice u8 mut))) -> i64
-      (if (< (len out) 32) (return 0))
-      (if (= present 0)
-        (progn
-          (call-leaf ml_st_u64 out 0 0) (call-leaf ml_st_u64 out 8 0)
-          (call-leaf ml_st_u64 out 16 0) (call-leaf ml_st_u64 out 24 0)
-          (return 1)))
-      (call-leaf ml_st_u64 out 0 (if (!= is_cuda 0) 3 1))
-      (call-leaf ml_st_u64 out 8 dtype)
-      (call-leaf ml_st_u64 out 16 numel)
-      (call-leaf ml_st_u64 out 24 dev_ptr)
-      (return 1))
+      (if (< (len out) 24) (return 0))
+      (let ((on i64 (if (!= present 0) -1 0)))
+        (put-u64! out 0 (bit-and on (bit-or (if (!= is_cuda 0) 3 1) (shl dtype 8))))
+        (put-u64! out 8 (bit-and on numel))
+        (put-u64! out 16 (bit-and on dev_ptr))
+        (return 1)))
 
     ;; Validates ETBE NCCL P2P preconditions.
     ;; flags: bit0=is_capturing, bit1=cu_live, bit2=pg_is_nccl, bit3=pg_has_comm, bit4=nccl_loaded, bit5=p2p_ok.
