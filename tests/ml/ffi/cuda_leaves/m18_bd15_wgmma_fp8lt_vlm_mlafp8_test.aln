@@ -19,6 +19,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import ml.runtime :as rt)
 (import ml_ffi_test_helpers :only (find-tool))
 
 ;; Asserts cond is true, raising a diagnostic error otherwise.
@@ -283,13 +284,50 @@
       (audit-elf64! o-a64)
       (gate1-build-and-audit-loop! ar al comp vf tmp (cdr specs) (cons o-x64 objs) (cons h-x64 hdrs)))))
 
-;; Checks zero dynamic symbol leaks of BD15 leaf prefixes in binary bin.
-(def- check-no-dynsym-leak! ((bin str)) -> bool (!fs-ro !exec)
+;; Checks zero BD15 dynamic symbol leaks in bin, returning t only when bin was present and audited.
+(def- check-no-dynsym-leak! ((bin str)) -> bool (!io !fs-ro !exec)
   (if (not (sh/file-p bin))
-    t
+    (progn (print (cat "[SKIP] BD15 dynsym audit: " bin " not found")) nil)
     (let* ((out (run-ok! (cat "nm -D " bin) (list "nm" "-D" "--defined-only" bin)))
            (lines (s/split-lines out)))
       (check-dynsym-lines! bin lines))))
+
+;; Objects that define every BD15 leaf symbol; the C headers only declare them extern and call them.
+(def- packed-bd15-leaf-objs () -> (list str)
+  (list "ext/ml/build/rt_w10_wgmma_leaves.o" "ext/ml/build/rt_w4d_quant_fp8_leaves.o"
+        "ext/ml/build/rt_w4d_vlm_vit_rl_leaves.o" "ext/ml/build/rt_w4e_cuda_ops_leaves.o"))
+
+;; Audits make's actual leaf objects (0 UND, 0 relocs, every global HIDDEN), t only if none is missing.
+;; Hidden symbols enter no dynamic symbol table, so this covers the packed executable built from them.
+(def- audit-packed-leaf-objs! ((objs (list str)) (ok bool)) -> bool (!io !fs-ro !exec)
+  (if (null objs)
+    ok
+    (let ((o (car objs)))
+      (if (sh/file-p o)
+        (progn (audit-elf64! o) (audit-packed-leaf-objs! (cdr objs) ok))
+        (progn (print (cat "[SKIP] BD15 packed leaf audit: " o " not found"))
+               (audit-packed-leaf-objs! (cdr objs) nil))))))
+
+;; Audits the source-hash verified daemon rt/rt-build-daemon hands out, never an unchecked prebuilt path.
+;; A host with no C11 compiler skips (nil); a real build failure still fails the suite.
+(def- check-daemon-dynsym-leak! () -> bool (!io !fs !fs-ro !exec)
+  (let ((br (rt/rt-build-daemon "." nil)))
+    (cond
+      ((eq (car br) 'ok) (check-no-dynsym-leak! (str (cdr br))))
+      ((eq (car br) 'no-cc)
+       (print "[SKIP] BD15 daemon dynsym audit: C11 compiler not found")
+       nil)
+      (t (error (cat "m18_bd15 FAIL: rt-build-daemon failed: " (str (cdr br))))))))
+
+;; Runs the runtime symbol audit and returns t only when every leg actually ran.
+;; The packed shared library shares the packed executable's sources, pack mode and leaf objects.
+(def- check-runtime-symbol-audit! () -> bool (!io !fs !fs-ro !exec)
+  (if (not (sh/dir-p "ext/ml/build"))
+    (progn (print "[SKIP] BD15 runtime symbol audit: ext/ml/build not found") nil)
+    (let* ((so-ok (check-no-dynsym-leak! "ext/ml/build/libalien_ml_rt.so"))
+           (leaf-ok (audit-packed-leaf-objs! (packed-bd15-leaf-objs) t))
+           (rt-ok (check-daemon-dynsym-leak!)))
+      (and so-ok leaf-ok rt-ok))))
 
 ;; Asserts no line in nm -D output contains a BD15 leaf symbol prefix.
 (def- check-dynsym-lines! ((bin str) (lines (list str))) -> bool
@@ -2257,9 +2295,9 @@
           (if do-g1
             (progn
               (check-emit-header-hygiene! ar al comp vf tmp (car objs) (car hdrs))
-              (check-no-dynsym-leak! "ext/ml/build/libalien_ml_rt.so")
-              (check-no-dynsym-leak! "ext/ml/build/alien-ml-rt")
-              (print "[PASS] Gate 1a: Dual-target ABI audit + reproducible fail-closed --emit-header + 0 leaks")
+              (let ((sym-ok (check-runtime-symbol-audit!)))
+                (print (cat "[PASS] Gate 1a: Dual-target ABI audit + reproducible fail-closed --emit-header"
+                            (if sym-ok " + 0 leaks" " (runtime symbol audit skipped, see [SKIP] above)"))))
               (if (stringp gcc) (check-emit-header-parity! (str gcc) tmp hdrs) nil)
               (if (stringp clang) (check-emit-header-parity! (str clang) tmp hdrs) nil)
               (print "[PASS] Gate 1b: --emit-header prototype parity verified under GCC + Clang")
