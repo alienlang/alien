@@ -275,20 +275,25 @@
   ;; Exact quotient floor(x / 10^k) for all non-negative fixnums (0 <= x < 2^60) and 1 <= k <= 17 via branchless fxmulhi.
   (def- div-p10 ((x i64) (k i64)) -> i64
     (if (and (fx>= k 1) (fx<= k 17)) (div-p10-17 x k) (fx/ x (p10fix k))))
-  ;; Fixnum trailing-zero stripper avoiding BigInt division/modulo and hardware idiv via div-p10.
-  (def- strip-fix ((c i64) (maxk i64) (done i64) (k i64)) -> (pair int int)
+  ;; Strip up to maxk zeros from a fixnum in groups of four, then one, without allocating a pair.
+  (def- strip-fix ((c i64) (maxk i64) (done i64) (k i64)) -> (values i64 i64)
     (cond
-      ((fx= k 0) (cons c done))
-      ((fx>= maxk k)
-       (let* ((p (p10fix k)) (q (div-p10 c k)))
-         (if (fx= (fx* q p) c)
-           (strip-fix q (fx- maxk k) (fx+ done k) k)
-           (strip-fix c maxk done (if (fx= k 4) 1 0)))))
-      (t (strip-fix c maxk done (if (fx= k 4) 1 0)))))
+      ((or (fx<= maxk 0) (not (fx= (fxand c 1) 0))) (values c done))
+      ((and (fx= k 4) (fx>= maxk 4))
+       (let ((q (div-p10-17 c 4)))
+         (if (fx= (fx* q 10000) c)
+           (strip-fix q (fx- maxk 4) (fx+ done 4) 4)
+           (strip-fix c maxk done 1))))
+      (t
+       (let ((q (div-10 c)))
+         (if (fx= (fx* q 10) c)
+           (strip-fix q (fx- maxk 1) (fx+ done 1) 1)
+           (values c done))))))
   ;; Removes up to maxk trailing zeros from c > 0: (stripped coefficient . zeros removed).
   (def strip-zeros ((c int) (maxk int)) -> (pair int int)
     (if (fixnump c)
-      (strip-fix c (if (fixnump maxk) (if (fx< maxk 19) maxk 19) (if (< maxk 0) -1 19)) 0 4)
+      (bind ((q i64) (done i64)) (strip-fix c (if (fixnump maxk) (if (fx< maxk 19) maxk 19) (if (< maxk 0) -1 19)) 0 4)
+        (cons q done))
       (strip-step c maxk 0 16)))
   ;; Strips trailing zeros in chunks of k (16, 4, 1) while at most maxk remain to strip.
   (def- strip-step ((c int) (maxk int) (done int) (k i64)) -> (pair int int)
@@ -395,6 +400,9 @@
                 (fx>= e# (decctx-etiny-v cx#)) (fx<= e# (decctx-etop-v cx#)))
          (r/Ok (mk-dec-2 ,s hi# lo# e# nd#))
          (fix2-round-fast cx# ,s hi# lo# e# nd#))))
+  ;; Shares the fast context fit where a caller does not need the inlined path.
+  (def- fit-fast-limbs ((ctx DecCtx) (s i64) (hi i64) (lo i64) (e i64) (nd i64)) -> (r/Result Dec str)
+    (fix2-fast-fx ctx s hi lo e nd))
   ;; Zero-BigInt context fit for base-10^18 limbs (0 <= hi, lo < 10^18, nd in 1..36).
   (def- dec-fix-2 ((ctx DecCtx) (sign i64) (hi i64) (lo i64) (e int) (nd i64)) -> (r/Result Dec str)
     (cond
@@ -524,29 +532,35 @@
   (def- trim-end ((s str) (lo i64) (n i64)) -> i64
     (if (and (fx> n lo) (ws-p (byte s (fx- n 1)))) (trim-end s lo (fx- n 1)) n))
 
-  ;; Single-pass 7-arg coefficient scanner (frac=-1 before '.', nz=-2 before any digit, nz=-1 if only zeros).
-  ;; Eliminates 2 TLS arg spills and per-digit counter increment; fixnum-acc holds exact coefficient for <= 18 sig digits.
+  ;; Checks eight bytes in parallel: subtraction and addition expose digits outside ASCII '0'..'9'.
+  (defmacro digit-word-p (w dw)
+    `(u64= (u64-and (u64-or ,w (u64-xor ,dw (u64+ ,w 5063812098665367110))) 9259542123273814144) 0))
+  ;; Validates the coefficient. Once the first limb is full, count digit blocks without converting them.
   (def- scan-coef ((s str) (i i64) (n i64) (frac i64) (sig i64) (nz i64) (acc i64)) -> (values i64 i64 i64 i64 i64)
-    (if (fx>= i n) (values i (if (fx< frac 0) 0 frac) sig nz acc)
-      (let ((b (byte s i)))
-        (cond
-          ((and (fx>= b 48) (fx<= b 57))
-           (let ((d (fx- b 48)) (f1 (if (fx>= frac 0) (fx+ frac 1) frac)))
-             (if (fx= sig 0)
-               (if (fx= d 0)
-                 (scan-coef s (fx+ i 1) n f1 0 -1 0)
-                 (scan-coef s (fx+ i 1) n f1 1 i d))
-               (let ((sig1 (fx+ sig 1)))
-                 (scan-coef s (fx+ i 1) n f1 sig1 nz (if (fx<= sig1 18) (fx+ (fx* acc 10) d) acc))))))
-          ((and (fx= b 46) (fx< frac 0)) (scan-coef s (fx+ i 1) n 0 sig nz acc))
-          (t (values i (if (fx< frac 0) 0 frac) sig nz acc))))))
+    (cond
+      ((fx>= i n) (values i (if (fx< frac 0) 0 frac) sig nz acc))
+      ((and (fx>= sig 18) (fx<= (fx+ i 8) n)
+            (let ((w (bytes-u64-at s i))) (digit-word-p w (u64- w 3472328296227680304))))
+       (scan-coef s (fx+ i 8) n (if (fx>= frac 0) (fx+ frac 8) frac) (fx+ sig 8) nz acc))
+      (t
+       (let ((b (byte s i)))
+         (cond
+           ((and (fx>= b 48) (fx<= b 57))
+            (let ((d (fx- b 48)) (f1 (if (fx>= frac 0) (fx+ frac 1) frac)))
+              (if (fx= sig 0)
+                (if (fx= d 0)
+                  (scan-coef s (fx+ i 1) n f1 0 -1 0)
+                  (scan-coef s (fx+ i 1) n f1 1 i d))
+                (let ((sig1 (fx+ sig 1)))
+                  (scan-coef s (fx+ i 1) n f1 sig1 nz (if (fx<= sig1 18) (fx+ (fx* acc 10) d) acc))))))
+           ((and (fx= b 46) (fx< frac 0)) (scan-coef s (fx+ i 1) n 0 sig nz acc))
+           (t (values i (if (fx< frac 0) 0 frac) sig nz acc)))))))
   ;; Parses a >18-digit coefficient from s[i, j) in <=18-digit SWAR chunks (4-arg zero-fallback, zero intermediate strbuf).
   (def- parse-big-coef ((s str) (i i64) (j i64) (acc int)) -> int
     (if (fx>= i j) acc
       (bind ((k i64) (v i64)) (scan-dig-swar s i (let ((l (fx+ i 18))) (if (fx< l j) l j)) 0)
         (if (fx= k i) (parse-big-coef s (fx+ i 1) j acc)
-          (parse-big-coef s k j (+ (* acc (p10fix (fx- k i))) v))))))
-
+          (parse-big-coef s k j (+ (* acc (p10-at (fx- k i))) v))))))
   ;; Parses the exponent digits s[i, n): its value clamped to +-(1.1 * 10^18) (beyond every bound, still a fixnum),
   ;; with a bool validity flag avoiding optional boxing.
   (def- scan-exp ((s str) (i i64) (n i64) (neg bool) (acc i64) (seen bool)) -> (values bool i64)
@@ -616,6 +630,9 @@
         ((fx= rem 1)
          (let ((d0 (fx- (byte s p) 48)))
            (if (and (fx>= d0 0) (fx<= d0 9)) (values t (if neg (fx- 0 d0) d0)) (values nil 0))))
+        ((and (fx>= rem 3) (fx<= rem 18))
+         (bind ((j2 i64) (v i64)) (scan-dig-swar s p n 0)
+           (if (fx= j2 n) (values t (if neg (fx- 0 v) v)) (values nil 0))))
         (t (scan-exp s p n neg 0 nil)))))
   ;; Parses the unsigned body s[i, n): coefficient, then an optional exponent part.
   (def- parse-body ((lim DecLimits) (s str) (i i64) (n i64) (sgn i64)) -> (values str i64 int int i64)
@@ -645,11 +662,10 @@
         (values q (fx+ (fx* r (p10-at k)) lo0)))))
   ;; Shared finisher for scan-2limb (eliminates duplicated EOF / exponent-exit code).
   (def- finish-parse-2limb ((ctx DecCtx) (sgn i64) (hi0 i64) (lo0 i64) (sig i64) (e i64)) -> (r/Result Dec str)
-    (cond
-      ((fx= sig 0) (dec-fix-2 ctx sgn 0 0 e 1))
-      ((fx<= sig 18) (fix2-fast-fx ctx sgn 0 lo0 e sig))
-      (t (bind ((hi i64) (lo i64)) (pack-2limb hi0 lo0 (fx- sig 18))
-           (fix2-fast-fx ctx sgn hi lo e sig)))))
+    (if (fx= sig 0) (dec-fix-2 ctx sgn 0 0 e 1)
+      (bind ((hi i64) (lo i64))
+        (if (fx<= sig 18) (values 0 lo0) (pack-2limb hi0 lo0 (fx- sig 18)))
+        (fit-fast-limbs ctx sgn hi lo e sig))))
   ;; Tight 4-register scalar tail for scan-dig-swar: scans digits in s[i..lim) accumulating into acc.
   (def- scan-dig-1 ((s str) (i i64) (lim i64) (acc i64)) -> (values i64 i64)
     (if (fx>= i lim) (values i acc)
@@ -657,30 +673,30 @@
         (if (and (fx>= d 0) (fx<= d 9))
           (scan-dig-1 s (fx+ i 1) lim (fx+ (fx* acc 10) d))
           (values i acc)))))
-  ;; Tight 4-register SWAR8/SWAR4/SWAR2 digit scanner (true Lemire 2561/6553601 parallel mul, zero reload on 4B fallback).
+  ;; Converts four little-endian ASCII digits, returning -1 on any nondigit.
+  (defmacro scan-four (w)
+    `(let* ((w# ,w) (d# (fx- w# 808464432)))
+       (if (fx= (fxand (fxor w# (fxor d# (fx+ w# 1179010630))) 2155905152) 0)
+         (let ((m# (fxand (fxshr (fx* d# 2561) 8) 16711935))) (fx+ (fx* (fxand m# 255) 100) (fxshr m# 16)))
+         -1)))
+  ;; Scans eight, four or two digits at a time, reusing the low four bytes if the eight-byte check fails.
   (def- scan-dig-swar ((s str) (i i64) (lim i64) (acc i64)) -> (values i64 i64)
     (cond
       ((fx<= (fx+ i 8) lim)
        (let* ((w (bytes-u64-at s i)) (dw (u64- w 3472328296227680304)))
-         (if (u64= (u64-and (u64-or w (u64-xor dw (u64+ w 5063812098665367110))) 9259542123273814144) 0)
+         (if (digit-word-p w dw)
            (let* ((m1 (u64-and (u64-shr (u64* dw 2561) 8) 71777214294589695))
                   (m2 (u64-and (u64-shr (u64* m1 6553601) 16) 281470681808895))
                   (v8 (ix (u64->i64 (u64-shr (u64* m2 42949672960001) 32)))))
              (scan-dig-swar s (fx+ i 8) lim (fx+ (fx* acc 100000000) v8)))
-           (let* ((w4 (ix (u64->i64 (u64-and w 4294967295)))) (d4 (fx- w4 808464432)))
-             (if (fx= (fxand (fxor w4 (fxor d4 (fx+ w4 1179010630))) 2155905152) 0)
-               (let* ((m4 (fxand (fxshr (fx* d4 2561) 8) 16711935))
-                      (v4 (fx+ (fx* (fxand m4 255) 100) (fxshr m4 16))))
-                 (scan-dig-1 s (fx+ i 4) lim (fx+ (fx* acc 10000) v4)))
+           (let ((v4 (scan-four (ix (u64->i64 (u64-and w 4294967295))))))
+             (if (fx>= v4 0) (scan-dig-1 s (fx+ i 4) lim (fx+ (fx* acc 10000) v4))
                (scan-dig-1 s i lim acc))))))
       ((fx<= (fx+ i 4) lim)
-       (let* ((w4 (bytes-u32-at s i)) (d4 (fx- w4 808464432)))
-         (if (fx= (fxand (fxor w4 (fxor d4 (fx+ w4 1179010630))) 2155905152) 0)
-           (let* ((m4 (fxand (fxshr (fx* d4 2561) 8) 16711935))
-                  (v4 (fx+ (fx* (fxand m4 255) 100) (fxshr m4 16)))
-                  (i4 (fx+ i 4)) (acc4 (fx+ (fx* acc 10000) v4)))
-             (if (fx= i4 lim) (values i4 acc4) (scan-dig-swar s i4 lim acc4)))
-           (scan-dig-1 s i lim acc))))
+       (let ((v4 (scan-four (bytes-u32-at s i))))
+         (if (fx< v4 0) (scan-dig-1 s i lim acc)
+           (let ((j (fx+ i 4)) (v (fx+ (fx* acc 10000) v4)))
+             (if (fx= j lim) (values j v) (scan-dig-swar s j lim v))))))
       ((fx<= (fx+ i 2) lim)
        (let* ((w2 (bytes-u16-at s i)) (d0 (fx- (fxand w2 255) 48)) (d1 (fx- (fxshr w2 8) 48)))
          (if (and (fx>= d0 0) (fx<= d0 9) (fx>= d1 0) (fx<= d1 9))
@@ -697,23 +713,18 @@
       ((and (fx<= (fx+ i 4) n) (fx= (bytes-u32-at s i) 808464432)) (skip-ascii-zeros s (fx+ i 4) n))
       ((and (fx< i n) (fx= (byte s i) 48)) (skip-ascii-zeros s (fx+ i 1) n))
       (t i)))
-
   ;; Single-function 6-arg register-only 2-limb digit scanner with 4-digit SWAR (handles leading zeros, >18 int digits, exponents).
   ;; Packs state word st = (sig << 16) | ((frac + 1) << 1) | seen (frac = -1 before '.', >= 0 after '.').
   (def- scan-2limb ((s str) (i i64) (n i64) (hi0 i64) (lo0 i64) (st i64)) -> (values i64 i64 i64 i64 i64 i64)
     (let ((sig (fxshr st 16)) (f1 (fxand (fxshr st 1) 32767)) (seen (fxand st 1)))
       (if (fx>= i n)
         (values i hi0 lo0 sig (fx- f1 1) seen)
-        (let* ((w (if (and (fx<= (fx+ i 4) n)
+        (let ((v4 (if (and (fx<= (fx+ i 4) n)
                            (or (and (fx<= sig 14) (or (fx> sig 0) (not (fx= (byte s i) 48))))
                                (and (fx>= sig 19) (fx<= sig 32))))
-                    (bytes-u32-at s i)
-                    0))
-               (dw (fx- w 808464432)))
-          (if (and (not (fx= w 0)) (fx= (fxand (fxor w (fxor dw (fx+ w 1179010630))) 2155905152) 0))
-            (let* ((m4 (fxand (fxshr (fx* dw 2561) 8) 16711935))
-                   (v4 (fx+ (fx* (fxand m4 255) 100) (fxshr m4 16)))
-                   (nf1 (if (fx> f1 0) (fx+ f1 4) 0)))
+                    (scan-four (bytes-u32-at s i)) -1)))
+          (if (fx>= v4 0)
+            (let ((nf1 (if (fx> f1 0) (fx+ f1 4) 0)))
               (scan-2limb s (fx+ i 4) n hi0 (fx+ (fx* lo0 10000) v4)
                           (fxor (fxshl (fx+ sig 4) 16) (fxor (fxshl nf1 1) 1))))
             (let* ((b (byte s i)) (d (fx- b 48)))
@@ -926,7 +937,6 @@
                 ((fx= hi 0) (r/Ok (mk-dec-fx sgn lo e nd)))
                 (t (r/Ok (mk-dec-2 sgn hi lo e nd)))))))
         (dec-parse-exact-slow lim s))))
-
   ;; --- Formatting ---
   ;; Appends n ASCII '0' bytes to sb in 8-byte chunks.
   (def- push-zeros ((sb !strbuf) (n i64)) -> !strbuf
@@ -1018,7 +1028,10 @@
                ((sa2 !strbuf) (if (fx>= hi-pre 0) (push-zp-m sa lut hi-pre nh) sa))
                ((sb !strbuf) (push-zp-m sa2 lut p1 w1))
                ((sc !strbuf) (if has-dot (strbuf-push-byte! sb 46) sb))
-               ((sd !strbuf) (if (fx> w2 0) (push-zp-m sc lut p2 w2) sc))
+               ((sd !strbuf)
+                (cond ((fx= w2 2) (strbuf-push-u16! sc (bytes-u16-at lut (fxshl (fxand p2 127) 1))))
+                      ((fx> w2 0) (push-zp-m sc lut p2 w2))
+                      (t sc)))
                ((se !strbuf)
                 (if lo18
                   (let* ((h10 (div-1e8 lo)) (l8 (fx- lo (fx* h10 100000000)))
@@ -1128,7 +1141,7 @@
                (target (if (fx> emb lo) emb lo))
                (sh (fx- efx target)))
           (cond
-            ((fx= sh 0) (fix2-fast-fx ctx sign hi (d-lo-fx d) efx nd))
+            ((fx= sh 0) (fit-fast-limbs ctx sign hi (d-lo-fx d) efx nd))
             ((fx<= (fx+ nd sh) 36)
              (bind ((nh i64) (nl i64)) (shl-2limb hi (d-lo-fx d) sh)
                (dec-fix-2 ctx sign nh nl target (fx+ nd sh))))
@@ -1137,7 +1150,7 @@
                (if (fx< e-final (decctx-etiny-v ctx))
                  (add-zero ctx sign (dec-coef d) e nd emin-both)
                  (bind ((nh i64) (nl i64)) (shl-2limb hi (d-lo-fx d) (fx- prec nd))
-                   (fix2-fast-fx ctx sign nh nl e-final prec)))))
+                   (fit-fast-limbs ctx sign nh nl e-final prec)))))
             (t (add-zero ctx sign (dec-coef d) e nd emin-both))))
         (add-zero ctx sign (dec-coef d) e nd emin-both))))
   ;; 6-GP-arg zero-TLS-spill same-sign base-10^18 add (th-fl = (th << 2) | (stk << 1) | ts; th < 10^17).
@@ -1275,53 +1288,48 @@
          (if (fx>= ha (fx- 999999999999999999 hb)) (add-2limb-big-fb ctx a sa b sb 0)
            (let* ((l0 (fx+ (fx- la 1000000000000000000) lb)) (cy (if (fx>= l0 0) 1 0))
                   (rl (if (fx= cy 1) l0 (fx+ l0 1000000000000000000))) (rh (fx+ (fx+ ha hb) cy)))
-             (fix2-fast-fx ctx sa rh rl ea (if (fx= rh 0) (nd-fix rl) (fx+ 18 (nd-fix rh)))))))
+             (fit-fast-limbs ctx sa rh rl ea (if (fx= rh 0) (nd-fix rl) (fx+ 18 (nd-fix rh)))))))
         ((and (fx= ha hb) (fx= la lb)) (dec-fix-2 ctx (if (floor-p ctx) 1 0) 0 0 ea 1))
         (t
          (let* ((gt (or (fx> ha hb) (and (fx= ha hb) (fx> la lb)))) (rs (if gt sa sb))
                 (ah (if gt ha hb)) (al (if gt la lb)) (bh (if gt hb ha)) (bl (if gt lb la))
                 (l0 (fx- al bl)) (bw (if (fx< l0 0) 1 0))
                 (rl (if (fx= bw 1) (fx+ l0 1000000000000000000) l0)) (rh (fx- (fx- ah bh) bw)))
-           (fix2-fast-fx ctx rs rh rl ea (if (fx= rh 0) (nd-fix rl) (fx+ 18 (nd-fix rh)))))))))
-  ;; a + (-1)^sb * |b| with Python's zero and sign rules; inline <=18-digit + zero-BigInt 2-limb fast path!
+           (fit-fast-limbs ctx rs rh rl ea (if (fx= rh 0) (nd-fix rl) (fx+ 18 (nd-fix rh)))))))))
+  ;; Adds aligned single-limb magnitudes, with the effective signs after subtraction.
+  (def- add-aligned-fix ((ctx DecCtx) (sa i64) (a i64) (sb i64) (b i64) (e i64)) -> (r/Result Dec str)
+    (if (and (not (fx= sa sb)) (fx= a b))
+      (dec-fix-2 ctx (if (floor-p ctx) 1 0) 0 0 e 1)
+      (bind ((s i64) (hi i64) (lo i64))
+        (cond
+          ((fx= sa sb)
+           (let ((sum (fx+ (fx- a 1000000000000000000) b)))
+             (if (fx>= sum 0) (values sa 1 sum) (values sa 0 (fx+ sum 1000000000000000000)))))
+          ((fx> a b) (values sa 0 (fx- a b)))
+          (t (values sb 0 (fx- b a))))
+        (fix2-fast-fx ctx s hi lo e (if (fx= hi 0) (nd-fix-m lo) 19)))))
+
+  ;; a + (-1)^sb * |b| with Python's zero and sign rules.
   (def- add-signed ((ctx DecCtx) (a Dec) (sb i64) (b Dec)) -> (r/Result Dec str)
-    (let* ((sa (d-sgn a)) (ha (dec-hi a)) (hb (dec-hi b)) (ea (dec-ex a)) (eb (dec-ex b)))
+    (let ((sa (d-sgn a)) (ha (dec-hi a)) (hb (dec-hi b)) (ea (dec-ex a)) (eb (dec-ex b)))
       (if (and (fx>= (decctx-fast ctx) 1) (fx>= ha 0) (fx>= hb 0) (exp-safe-p ea) (exp-safe-p eb))
         (let ((la (d-lo-fx a)) (lb (d-lo-fx b)) (eaf (ix ea)) (ebf (ix eb)))
           (cond
             ((or (and (fx= ha 0) (fx= la 0)) (and (fx= hb 0) (fx= lb 0))) (add-signed-slow ctx a sb b))
-            ((and (fx= ha 0) (fx= hb 0) (fx= eaf ebf))
-             (cond
-               ((fx= sa sb)
-                (let ((d (fx+ (fx- la 1000000000000000000) lb)))
-                  (if (fx>= d 0) (fix2-fast-fx ctx sa 1 d eaf 19)
-                    (let ((s (fx+ d 1000000000000000000))) (fix2-fast-fx ctx sa 0 s eaf (nd-fix-m s))))))
-               ((fx= la lb) (dec-fix-2 ctx (if (floor-p ctx) 1 0) 0 0 eaf 1))
-               ((fx> la lb) (let ((d (fx- la lb))) (fix2-fast-fx ctx sa 0 d eaf (nd-fix-m d))))
-               (t (let ((d (fx- lb la))) (fix2-fast-fx ctx sb 0 d eaf (nd-fix-m d))))))
-            ((and (fx= ha 0) (fx= hb 0)
-                  (let ((ag (fx> eaf ebf)))
-                    (fx<= (fx+ (if ag (d-nd a) (d-nd b)) (if ag (fx- eaf ebf) (fx- ebf eaf))) 18)))
-             (let* ((ag (fx> eaf ebf)) (sh (if ag (fx- eaf ebf) (fx- ebf eaf)))
-                    (ts (if ag sa sb)) (os (if ag sb sa)) (oe (if ag ebf eaf))
-                    (t0 (fx* (if ag la lb) (p10-at sh))) (ol (if ag lb la)))
-               (if (and (not (fx= ts os)) (fx= t0 ol))
-                 (dec-fix-2 ctx (if (floor-p ctx) 1 0) 0 0 oe 1)
-                 (bind ((rs i64) (rh i64) (rl i64) (rnd i64))
-                   (cond
-                     ((fx= ts os)
-                      (let ((d (fx+ (fx- t0 1000000000000000000) ol)))
-                        (if (fx>= d 0) (values ts 1 d 19)
-                          (let ((s (fx+ d 1000000000000000000))) (values ts 0 s (nd-fix-m s))))))
-                     ((fx> t0 ol) (let ((d (fx- t0 ol))) (values ts 0 d (nd-fix-m d))))
-                     (t (let ((d (fx- ol t0))) (values os 0 d (nd-fix-m d)))))
-                   (fix2-fast-fx ctx rs rh rl oe rnd)))))
-            ((fx= eaf ebf) (add-2limb-eq ctx a sa b sb eaf))
+            ((fx= eaf ebf)
+             (if (and (fx= ha 0) (fx= hb 0))
+               (add-aligned-fix ctx sa la sb lb eaf)
+               (add-2limb-eq ctx a sa b sb eaf)))
             (t
-             (let ((nz (if (and (not (fx= sa sb)) (floor-p ctx)) 4 0)))
-               (if (fx> eaf ebf)
-                 (add-2limb-gt ctx a b (fxor nz (fxor sa (fxshl sb 1))))
-                 (add-2limb-gt ctx b a (fxor nz (fxor sb (fxshl sa 1)))))))))
+             (let* ((ag (fx> eaf ebf)) (sh (if ag (fx- eaf ebf) (fx- ebf eaf))))
+               (if (and (fx= ha 0) (fx= hb 0) (fx<= (fx+ (if ag (d-nd a) (d-nd b)) sh) 18))
+                 (let ((p (p10-at sh)))
+                   (if ag (add-aligned-fix ctx sa (fx* la p) sb lb ebf)
+                     (add-aligned-fix ctx sa la sb (fx* lb p) eaf)))
+                 (let ((nz (if (and (not (fx= sa sb)) (floor-p ctx)) 4 0)))
+                   (if ag
+                     (add-2limb-gt ctx a b (fxor nz (fxor sa (fxshl sb 1))))
+                     (add-2limb-gt ctx b a (fxor nz (fxor sb (fxshl sa 1)))))))))))
         (add-signed-slow ctx a sb b))))
   ;; General path of add-signed (zeros, >36-digit operands, BigInt exponents, or non-fast ctx).
   (def- add-signed-slow ((ctx DecCtx) (a Dec) (sb i64) (b Dec)) -> (r/Result Dec str)
@@ -1449,10 +1457,12 @@
       (if (and (fx>= (decctx-fast ctx) 1) (fx>= ha 0) (fx>= hb 0) (exp-safe-p ea) (exp-safe-p eb))
         (let ((la (d-lo-fx a)) (lb (d-lo-fx b)) (e (fx+ (ix ea) (ix eb))))
           (cond
+            ((fx<= sumn 18)
+             (let ((p (fx* la lb)))
+               (if (fx= p 0) (dec-fix-2 ctx s 0 0 e 1)
+                 (let* ((sm1 (fx- sumn 1)) (nd (if (fx< p (p10-at sm1)) sm1 sumn)))
+                   (fix2-fast-fx ctx s 0 p e nd)))))
             ((or (and (fx= ha 0) (fx= la 0)) (and (fx= hb 0) (fx= lb 0))) (dec-fix-2 ctx s 0 0 e 1))
-            ((and (fx= ha 0) (fx= hb 0) (fx<= sumn 18))
-             (let* ((p (fx* la lb)) (sm1 (fx- sumn 1)) (nd (if (fx< p (p10-at sm1)) sm1 sumn)))
-               (fix2-fast-fx ctx s 0 p e nd)))
             ((and (fx<= (decctx-prec ctx) 35) (fx>= e -500000000000000000) (fx<= e 500000000000000000))
              (mul-2limb ctx (fxor (fxshl e 1) s) ha la hb lb))
             (t (dec-mul-slow ctx a b s ea eb))))
@@ -1484,8 +1494,8 @@
     (cond
       ((fx<= maxk 0) (values qh ql done))
       ((and (fx= ql 0) (fx>= maxk 18) (fx> qh 0))
-       (let ((st (strip-fix qh (fx- maxk 18) 0 4)))
-         (values 0 (ix (car st)) (fx+ (fx+ done 18) (ix (cdr st))))))
+       (bind ((q i64) (k i64)) (strip-fix qh (fx- maxk 18) 0 4)
+         (values 0 q (fx+ (fx+ done 18) k))))
       (t (let ((ql4 (if (fx>= maxk 4) (div-p10-17 ql 4) -1)))
            (if (and (fx>= ql4 0) (fx= (fx* ql4 10000) ql))
              (let* ((qh4 (div-p10-17 qh 4)) (rh (fx- qh (fx* qh4 10000))))
@@ -1501,7 +1511,7 @@
       (cond
         ((fx= c2 0)
          (bind ((qh2 i64) (ql2 i64) (done i64)) (strip-2limb qh ql maxstrip 0)
-           (fix2-fast-fx ctx s qh2 ql2 (fx+ e done) (if (fx= qh2 0) (nd-fix ql2) (fx+ 18 (nd-fix qh2))))))
+           (fit-fast-limbs ctx s qh2 ql2 (fx+ e done) (if (fx= qh2 0) (nd-fix ql2) (fx+ 18 (nd-fix qh2))))))
         ((bump-2-fast (decctx-rnd ctx) s ql (fx- c2 2))
          (let* ((ql1 (fx+ ql 1)) (cy (fx= ql1 1000000000000000000))
                 (qh1 (if cy (fx+ qh 1) qh)) (ql2 (if cy 0 ql1)))
@@ -1710,8 +1720,8 @@
                      (e (fx- ideal sh)) (num (fx* la (p10-at sh)))
                      (q (fx/ num lb)) (rem (fx- num (fx* q lb))))
                 (if (fx= rem 0)
-                  (let* ((st (strip-fix q (if (fx< sh 19) sh 19) 0 4)) (q2 (ix (car st))))
-                    (fix2-fast-fx ctx s 0 q2 (fx+ e (ix (cdr st))) (nd-fix q2)))
+                  (bind ((q2 i64) (k i64)) (strip-fix q sh 0 4)
+                    (fix2-fast-fx ctx s 0 q2 (fx+ e k) (nd-fix q2)))
                   (let ((q2 (if (fx= (fxmod q 5) 0) (fx+ q 1) q)))
                     (dec-fix-2 ctx s 0 q2 e (nd-fix q2))))))
              (t (div-nonzero-big ctx s a b)))))
@@ -1771,50 +1781,47 @@
   ;; Compares two canonical base-10^18 limb pairs (ha, la) vs (hb, lb): -1, 0, or 1.
   (def- cmp-2limb ((ha i64) (la i64) (hb i64) (lb i64)) -> i64
     (cond ((fx< ha hb) -1) ((fx> ha hb) 1) ((fx< la lb) -1) ((fx> la lb) 1) (t 0)))
-  ;; Compares |a| and |b| of nonzero values: -1, 0 or 1 (zero-BigInt base-10^18 path for all <= 36-digit Dec!).
+  ;; Compares arbitrary coefficients after aligning equal adjusted exponents.
+  (def- cmp-aligned ((a Dec) (ea int) (b Dec) (eb int)) -> i64
+    (let* ((ca (dec-coef a)) (cb (dec-coef b))
+           (x (if (> ea eb) (* ca (pow10 (ix (- ea eb)))) ca))
+           (y (if (> eb ea) (* cb (pow10 (ix (- eb ea)))) cb)))
+      (cond ((< x y) -1) ((> x y) 1) (t 0))))
+
+  ;; Compares nonzero magnitudes by adjusted exponent before aligning the coefficients.
   (def- cmp-mag ((a Dec) (b Dec)) -> i64
-    (let ((ea (dec-ex a)) (eb (dec-ex b)))
+    (let ((ea (dec-ex a)) (eb (dec-ex b)) (ha (dec-hi a)) (hb (dec-hi b)))
       (if (and (exp-safe-p ea) (exp-safe-p eb))
-        (let* ((eaf (ix ea)) (ebf (ix eb)) (na (d-nd a)) (nb (d-nd b))
-               (xa (fx+ eaf (fx- na 1))) (xb (fx+ ebf (fx- nb 1))))
+        (let* ((sh (fx- (ix ea) (ix eb))) (adj (fx+ sh (fx- (d-nd a) (d-nd b)))))
           (cond
-            ((fx< xa xb) -1)
-            ((fx> xa xb) 1)
+            ((fx< adj 0) -1)
+            ((fx> adj 0) 1)
+            ((or (fx< ha 0) (fx< hb 0)) (cmp-aligned a ea b eb))
+            ((fx= sh 0) (cmp-2limb ha (d-lo-fx a) hb (d-lo-fx b)))
+            ((fx> sh 0)
+             (bind ((nh i64) (nl i64)) (shl-2limb ha (d-lo-fx a) sh)
+               (cmp-2limb nh nl hb (d-lo-fx b))))
             (t
-             (let ((ha (dec-hi a)) (hb (dec-hi b)))
-               (cond
-                 ((and (fx>= ha 0) (fx>= hb 0) (fx= eaf ebf))
-                  (cmp-2limb ha (d-lo-fx a) hb (d-lo-fx b)))
-                 ((and (fx>= ha 0) (fx>= hb 0) (fx> eaf ebf) (fx<= (fx+ na (fx- eaf ebf)) 36))
-                  (bind ((nh i64) (nl i64)) (shl-2limb ha (d-lo-fx a) (fx- eaf ebf))
-                    (cmp-2limb nh nl hb (d-lo-fx b))))
-                 ((and (fx>= ha 0) (fx>= hb 0) (fx> ebf eaf) (fx<= (fx+ nb (fx- ebf eaf)) 36))
-                  (bind ((nh i64) (nl i64)) (shl-2limb hb (d-lo-fx b) (fx- ebf eaf))
-                    (cmp-2limb ha (d-lo-fx a) nh nl)))
-                 (t
-                  (let ((ca (if (fx> eaf ebf) (* (dec-coef a) (pow10 (fx- eaf ebf))) (dec-coef a)))
-                        (cb (if (fx> ebf eaf) (* (dec-coef b) (pow10 (fx- ebf eaf))) (dec-coef b))))
-                    (cond ((< ca cb) -1) ((> ca cb) 1) (t 0)))))))))
+             (bind ((nh i64) (nl i64)) (shl-2limb hb (d-lo-fx b) (fx- 0 sh))
+               (cmp-2limb ha (d-lo-fx a) nh nl)))))
         (let ((xa (dec-adjusted a)) (xb (dec-adjusted b)))
-          (cond
-            ((< xa xb) -1)
-            ((> xa xb) 1)
-            (t
-             (let* ((ca (if (> ea eb) (* (dec-coef a) (pow10 (ix (- ea eb)))) (dec-coef a)))
-                    (cb (if (> eb ea) (* (dec-coef b) (pow10 (ix (- eb ea)))) (dec-coef b))))
-               (cond ((< ca cb) -1) ((> ca cb) 1) (t 0)))))))))
+          (cond ((< xa xb) -1) ((> xa xb) 1) (t (cmp-aligned a ea b eb)))))))
 
-  ;; Numeric comparison: -1, 0 or 1 (-0 equals 0; zero-BigInt zero checks).
+  ;; Compares numeric values, with equal-scale single limbs needing no magnitude alignment.
   (def dec-compare ((a Dec) (b Dec)) -> i64
-    (let ((za (dec-zero-p a)) (zb (dec-zero-p b)))
-      (cond
-        ((and za zb) 0)
-        (za (if (fx= (d-sgn b) 1) 1 -1))
-        (zb (if (fx= (d-sgn a) 1) -1 1))
-        ((not (fx= (d-sgn a) (d-sgn b))) (if (fx= (d-sgn a) 1) -1 1))
-        ((fx= (d-sgn a) 1) (fx- 0 (cmp-mag a b)))
-        (t (cmp-mag a b)))))
-
+    (let ((sa (d-sgn a)) (sb (d-sgn b)))
+      (if (not (fx= sa sb))
+        (if (and (dec-zero-p a) (dec-zero-p b)) 0 (fx- sb sa))
+        (let* ((ea (dec-ex a)) (eb (dec-ex b))
+               (m (cond
+                    ((and (fx= (dec-hi a) 0) (fx= (dec-hi b) 0) (fixnump ea) (fixnump eb) (fx= ea eb))
+                     (let ((delta (fx- (d-lo-fx a) (d-lo-fx b))))
+                       ;; Both limbs are below 10^18, so either signed difference fits a fixnum.
+                       (fx- (fxshr delta 60) (fxshr (fx- 0 delta) 60))))
+                    ((dec-zero-p a) (if (dec-zero-p b) 0 -1))
+                    ((dec-zero-p b) 1)
+                    (t (cmp-mag a b)))))
+          (if (fx= sa 0) m (fx- 0 m))))))
   ;; Numeric equality.
   (def dec-eq ((a Dec) (b Dec)) -> bool (fx= (dec-compare a b) 0))
 
@@ -1863,6 +1870,7 @@
                (prec (decctx-prec ctx)) (dlo (d-lo-fx d)) (md (dec-meta d)) (nd (fxshr md 1)) (s (fxand md 1)))
           (cond
             ((or (fx< efx lo) (fx> efx emax)) (r/Err "decimal: InvalidOperation: quantize exponent out of bounds"))
+            ((and (fx= defx efx) (fx<= nd prec) (fx<= efx (decctx-etop-v ctx))) (r/Ok d))
             ((and (fx= hi 0) (fx= dlo 0)) (r/Ok (mk-dec-fx s 0 efx 1)))
             ((fx> (fx+ defx (fx- nd 1)) emax) (r/Err "decimal: InvalidOperation: quantize result exponent too large"))
             ((fx> (fx- (fx+ defx nd) efx) prec) (r/Err "decimal: InvalidOperation: quantize result has too many digits"))
@@ -1942,7 +1950,7 @@
   (def dec-normalize ((ctx DecCtx) (d Dec)) -> (r/Result Dec str)
     (let ((hi (dec-hi d)) (e (dec-ex d)))
       (if (and (fx>= (decctx-fast ctx) 1) (fx>= hi 0) (exp-safe-p e))
-        (ok-let ((f (fix2-fast-fx ctx (d-sgn d) hi (d-lo-fx d) (ix e) (d-nd d))))
+        (ok-let ((f (fit-fast-limbs ctx (d-sgn d) hi (d-lo-fx d) (ix e) (d-nd d))))
           (let ((fh (dec-hi f)) (fl (d-lo-fx f)) (fe0 (dec-ex f)))
             (cond
               ((and (fx= fh 0) (fx= fl 0)) (r/Ok (mk-dec-fx (d-sgn f) 0 0 1)))
