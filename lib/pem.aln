@@ -7,7 +7,7 @@
 
 (module pem
   (import result :as r)
-  (import base64 :only (base64-decode-pem-into! base64-encode-pem-into! base64-decode-ct base64-encode-ct
+  (import base64 :only (base64-decode-pem-into! base64-encode-pem-into! base64-decode-ct base64-encode-ct base64-encode-pem-ct-into!
                         pem-secret-label?))
   (export PemLimits make-pemlimits
           pemlimits-max-input-bytes pemlimits-max-blocks pemlimits-max-block-bytes
@@ -227,27 +227,17 @@
     (and (fx< end n) (fx= (byte s end) 13)
          (or (fx>= (fx+ end 1) n) (not (fx= (byte s (fx+ end 1)) 10)))))
 
-  ;; Check that a legacy PEM header name contains only [0x21..0x7E] \ {':'} via carry-free 8B u64 SWAR.
-  (def- header-name-ok? ((s str) (i i64) (end i64)) -> bool
+  ;; Check a legacy header name ([0x21..0x7E] without ':') or value ([0x20..0x7E] plus tab) via carry-free SWAR.
+  (def- header-ok? ((s str) (i i64) (end i64) (name bool)) -> bool
     (cond
       ((fx<= (fx+ i 8) end)
-       (and (u64= (swar8-hdr-name-bad (bytes-u64-at s i)) 0)
-            (header-name-ok? s (fx+ i 8) end)))
+       (and (u64= (if name (swar8-hdr-name-bad (bytes-u64-at s i)) (swar8-hdr-text-bad (bytes-u64-at s i))) 0)
+            (header-ok? s (fx+ i 8) end name)))
       ((fx>= i end) t)
       (t (let ((b (byte s i)))
-           (and (fx>= b 33) (fx<= b 126) (not (fx= b 58))
-                (header-name-ok? s (fx+ i 1) end))))))
-
-  ;; Check that a legacy PEM header value contains only [0x20..0x7E] U {0x09} via carry-free 8B u64 SWAR.
-  (def- header-text-ok? ((s str) (i i64) (end i64)) -> bool
-    (cond
-      ((fx<= (fx+ i 8) end)
-       (and (u64= (swar8-hdr-text-bad (bytes-u64-at s i)) 0)
-            (header-text-ok? s (fx+ i 8) end)))
-      ((fx>= i end) t)
-      (t (let ((b (byte s i)))
-           (and (or (fx= b 9) (and (fx>= b 32) (fx<= b 126)))
-                (header-text-ok? s (fx+ i 1) end))))))
+           (and (if name (and (fx>= b 33) (fx<= b 126) (not (fx= b 58)))
+                  (or (fx= b 9) (and (fx>= b 32) (fx<= b 126))))
+                (header-ok? s (fx+ i 1) end name))))))
 
   ;; Parse optional RFC 1421 legacy headers (Key: Value lines terminated by one blank line) under strict wire-byte/line caps.
   (def- parse-headers ((s str) (i i64) (n i64) (left i64) (bytes-left i64) (has-cr bool) (strict-eol bool)
@@ -280,9 +270,9 @@
                ((or (fx> llen 4096) (fx> wlen bytes-left))
                 (r/Err "pem: legacy header exceeds byte limit"))
                ((fx<= col i) (r/Err "pem: malformed legacy header line"))
-               ((or (fx> s0 i) (fx= (byte s i) 45) (not (header-name-ok? s i col)))
+               ((or (fx> s0 i) (fx= (byte s i) 45) (not (header-ok? s i col t)))
                 (r/Err "pem: invalid legacy header name"))
-               ((not (header-text-ok? s (fx+ col 1) end))
+               ((not (header-ok? s (fx+ col 1) end nil))
                 (r/Err "pem: invalid control byte in legacy header"))
                (t
                 (let* ((v-start (ltrim-horiz s (fx+ col 1) end))
@@ -314,16 +304,15 @@
   (def- b64-val ((tbl str) (c i64)) -> i64
     (if (fx< c 128) (fx- (byte tbl c) 48) -16))
 
-  ;; Append 3 decoded bytes from 4 validated sextets into out.
-  (def- b64-push3! ((out !strbuf) (a i64) (b i64) (c i64) (d i64)) -> !strbuf
-    (let* ((b0 (fxor (fxshl a 2) (fxshr b 4)))
-           (b1 (fxand (fxor (fxshl b 4) (fxshr c 2)) 255)))
-      (strbuf-push-byte! (strbuf-push-u16! out (fxor b0 (fxshl b1 8))) (fxand (fxor (fxshl c 6) d) 255))))
+  ;; Pack the 3 decoded bytes of 4 validated sextets little-endian, ready for a wider strbuf store.
+  (def- b64-quad3 ((a i64) (b i64) (c i64) (d i64)) -> i64
+    (fxor (fxor (fxshl a 2) (fxshr b 4))
+          (fxor (fxshl (fxand (fxor (fxshl b 4) (fxshr c 2)) 255) 8)
+                (fxshl (fxand (fxor (fxshl c 6) d) 255) 16))))
 
-  ;; Compact cold-path decoder for interior 4-byte quanta of non-canonical/CRLF Base64 bodies (zero Wasm32 LUT bloat).
-  (def- b64-dec-quanta! ((out !strbuf) (s str) (tbl str) (i i64) (end i64)) -> (? str)
-    (if (fx>= i end)
-      (let* ((x (byte s (fx+ end 2))) (y (byte s (fx+ end 3)))
+  ;; Decode the final padded 4-byte quantum at s[end..end+4) into out, or nil when it is not canonical.
+  (def- b64-dec-tail! ((out !strbuf) (s str) (tbl str) (end i64)) -> (? str)
+    (let* ((x (byte s (fx+ end 2))) (y (byte s (fx+ end 3)))
              (a (b64-val tbl (byte s end))) (b (b64-val tbl (byte s (fx+ end 1))))
              (c (b64-val tbl x)) (d (b64-val tbl y)))
         (cond
@@ -335,17 +324,31 @@
              (t (strbuf-to-str (strbuf-push-u16! out (fxor (fxor (fxshl a 2) (fxshr b 4))
                                                             (fxshl (fxand (fxor (fxshl b 4) (fxshr c 2)) 255) 8)))))))
           ((or (fx= x 61) (fx< (fxor c d) 0)) nil)
-          (t (strbuf-to-str (b64-push3! out a b c d)))))
-      (let ((w (bytes-u32-at s i)))
-        (if (not (fx= (fxand w 2155905152) 0))
-          nil
-          (let ((a (fx- (byte tbl (fxand w 255)) 48))
-                (b (fx- (byte tbl (fxand (fxshr w 8) 255)) 48))
-                (c (fx- (byte tbl (fxand (fxshr w 16) 255)) 48))
-                (d (fx- (byte tbl (fxshr w 24)) 48)))
-            (if (fx< (fxor (fxor a b) (fxor c d)) 0)
-              nil
-              (b64-dec-quanta! (b64-push3! out a b c d) s tbl (fx+ i 4) end)))))))
+          (t (let ((q (b64-quad3 a b c d))) (strbuf-to-str (strbuf-push-byte! (strbuf-push-u16! out (fxand q 65535)) (fxshr q 16))))))))
+
+  ;; Decode interior quanta in s[i..end) (a multiple of 4) into out, stopping
+  ;; short on the first invalid byte so the caller can reject by output length (zero Wasm32 LUT bloat).
+  (def- b64-dec-interior! ((out !strbuf) (s str) (tbl str) (i i64) (end i64)) -> !strbuf
+    (if (fx>= i end)
+        out
+        (let ((w (bytes-u32-at s i)))
+          (if (not (fx= (fxand w 2155905152) 0))
+            out
+            (let ((a (fx- (byte tbl (fxand w 255)) 48))
+                  (b (fx- (byte tbl (fxand (fxshr w 8) 255)) 48))
+                  (c (fx- (byte tbl (fxand (fxshr w 16) 255)) 48))
+                  (d (fx- (byte tbl (fxshr w 24)) 48)))
+              (if (fx< (fxor (fxor a b) (fxor c d)) 0)
+                out
+                (let ((q (b64-quad3 a b c d)))
+                  (b64-dec-interior! (strbuf-push-byte! (strbuf-push-u16! out (fxand q 65535)) (fxshr q 16))
+                                     s tbl (fx+ i 4) end))))))))
+
+  ;; Decode interior quanta s[i..end) plus the final padded quantum at end into out, or nil when invalid.
+  (def- b64-dec-quanta! ((out !strbuf) (s str) (tbl str) (i i64) (end i64)) -> (? str)
+    (let* ((want (fx+ (strbuf-len out) (fxshr (fx* (fx- end i) 3) 2)))
+           ((o !strbuf) (b64-dec-interior! out s tbl i end)))
+      (if (fx< (strbuf-len o) want) nil (b64-dec-tail! o s tbl end))))
 
   ;; Result of a zero-allocation body preflight pass (body-end, offset after END line, normalized Base64 length, decoded length).
   (struct BodyPreflight (end-pos i64) (next-pos i64) (b64-len i64) (dec-len i64))
@@ -585,16 +588,18 @@
   (def pem-decode-strict ((text str) (expected-label str)) -> (r/Result PemBlock str)
     (pem-decode-one-opts text expected-label (pem-strict-limits)))
 
+  ;; Encode 3 raw bytes as one little-endian u32 of Base64 characters from alphabet a.
+  (def- b64-enc-quad ((a str) (b0 i64) (b1 i64) (b2 i64)) -> i64
+    (fxor (fxor (byte a (fxshr b0 2)) (fxshl (byte a (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4))) 8))
+          (fxor (fxshl (byte a (fxor (fxshl (fxand b1 15) 2) (fxshr b2 6))) 16) (fxshl (byte a (fxand b2 63)) 24))))
+
   ;; Compact cold-path standard Base64 encoder for non-64 column widths (avoids pulling enc-lut-fill48 into Wasm32).
   (def- b64-enc-compact! ((out !strbuf) (s str) (a str) (i i64) (n i64)) -> str
     (let ((rem (fx- n i)))
       (cond
         ((fx>= rem 3)
-         (let* ((b0 (byte s i)) (b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2)))
-                (c0 (byte a (fxshr b0 2))) (c1 (byte a (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4))))
-                (c2 (byte a (fxor (fxshl (fxand b1 15) 2) (fxshr b2 6)))) (c3 (byte a (fxand b2 63))))
-           (b64-enc-compact! (strbuf-push-u32! out (fxor (fxor c0 (fxshl c1 8)) (fxor (fxshl c2 16) (fxshl c3 24))))
-                             s a (fx+ i 3) n)))
+         (b64-enc-compact! (strbuf-push-u32! out (b64-enc-quad a (byte s i) (byte s (fx+ i 1)) (byte s (fx+ i 2))))
+                           s a (fx+ i 3) n))
         ((fx= rem 0) (strbuf-to-str out))
         (t
          (let* ((b0 (byte s i)) (b1 (if (fx= rem 2) (byte s (fx+ i 1)) 0))
@@ -626,7 +631,9 @@
                            (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "-----BEGIN ") label) "-----\n")))
            ((s2 !strbuf) (cond
                            ((pem-secret-label? label)
-                            (let ((enc (base64-encode-ct raw))) (wrap-b64 s1 enc 0 (len enc) w)))
+                            (if (fx= w 64)
+                              (base64-encode-pem-ct-into! raw s1)
+                              (let ((enc (base64-encode-ct raw))) (wrap-b64 s1 enc 0 (len enc) w))))
                            ((fx= w 64) (base64-encode-pem-into! raw s1))
                            (t
                            (let* ((n (len raw))
