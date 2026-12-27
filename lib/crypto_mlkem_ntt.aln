@@ -1,11 +1,24 @@
-;;; lib/crypto_mlkem_ntt.aln -- Constant-time ML-KEM polynomial arithmetic over Z_3329[X] / (X^256 + 1)
+;;; lib/crypto_mlkem_ntt.aln -- ML-KEM polynomial arithmetic over Z_3329[X] / (X^256 + 1)
 ;;;
 ;;; 100% pure (`--caps none --strict-types`), zero BigInts. Polynomials are 256 coefficients of a packed
 ;;; `i64-vec`; vector-level routines take an offset so a polynomial vector or matrix lives in one flat vector.
 ;;; Montgomery (R = 2^16) and Barrett reductions, the 128-zeta Cooley-Tukey NTT and Gentleman-Sande inverse
 ;;; (FIPS 203 Algorithms 9 and 10), BaseCaseMultiply, ByteEncode_d / ByteDecode_d with the FIPS 203 Section 7.2
-;;; modulus check, Compress_d / Decompress_d, SampleNTT and SamplePolyCBD_eta. Every routine that touches secret
-;;; coefficients is straight-line fixnum arithmetic: no branch, division or table index depends on secret data.
+;;; modulus check, Compress_d / Decompress_d, SampleNTT and SamplePolyCBD_eta. The coefficient arithmetic written
+;;; here is division-free fixnum arithmetic without a branch or table index that depends on a secret coefficient.
+;;;
+;;; Input ranges: the transforms run in the runtime builtin `i64-vec-ntt`. `basemul-acc-at` runs in the runtime builtin
+;;; `i64-vec-pqmul` when 1 <= k <= 4 and each of its three offsets and the stride `as` is a multiple of 256 in
+;;; [0, 65536), and in the coefficient loops here otherwise. On x86-64 the AVX2 code of the builtins tests every input
+;;; coefficient x and then branches once, per transformed polynomial or per product, on whether any of them is outside
+;;; the range of its mode:
+;;;   - `ntt-at`, `poly-ntt` (`i64-vec-ntt` mode 2): -2^15 <= x < 2^15.
+;;;   - `invntt-at`, `poly-invntt` (`i64-vec-ntt` mode 3): -2^13 <= x < 2^13.
+;;;   - `basemul-acc-at`, `poly-basemul` (`i64-vec-pqmul` mode 2): -2^15 <= x < 2^15 for every term of both factors.
+;;; Out-of-range input runs portable code instead, so control flow and timing can show that some coefficient was out of
+;;; range. For generated or checked keys, the inputs from ML-KEM (`crypto_mlkem`) are inside every range: in absolute
+;;; value at most 3327 for the forward transform, 2340 for the inverse and 3328 for the products. Other callers with
+;;; secret coefficients must keep them in range themselves.
 
 (module crypto_mlkem_ntt
   (import result :as res)
@@ -92,14 +105,17 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Forward NTT of the polynomial at v[o..o+256) in place, Barrett-reduced (coefficients in (-q, q)). The
-  ;; constant-time runtime builtin `i64-vec-ntt` (mode 2) runs the Cooley-Tukey layers 128..2 with the zeta
-  ;; twiddles and Montgomery products, then Barrett-reduces every coefficient.
+  ;; runtime builtin `i64-vec-ntt` (mode 2) runs the Cooley-Tukey layers 128..2 with the zeta twiddles and Montgomery
+  ;; products, then Barrett-reduces every coefficient. On x86-64 its AVX2 code branches if any input coefficient x is
+  ;; outside -2^15 <= x < 2^15. For generated or checked keys, ML-KEM inputs are inside.
   (def ntt-at ((v !i64-vec) (o i64)) -> !i64-vec
     (i64-vec-ntt v 2 o 1))
 
   ;; Inverse NTT of v[o..o+256) in place, including the 2^16 / 128 Montgomery factor f = 1441 that also cancels
   ;; the 2^-16 left by basemul-acc-at (output in (-q, q)): `i64-vec-ntt` mode 3 runs the Gentleman-Sande layers
   ;; 2..64 (Barrett on the sums of layers 8 and 32), then layer 128 fused with the scale (1441 and 1397).
+  ;; On x86-64 its AVX2 code branches if any input coefficient x is outside -2^13 <= x < 2^13.
+  ;; For generated or checked keys, ML-KEM inputs are inside.
   (def invntt-at ((v !i64-vec) (o i64)) -> !i64-vec
     (i64-vec-ntt v 3 o 1))
 
@@ -271,7 +287,11 @@
         -1)))
 
   ;; dst[o..o+256) = sum_{j<k} a[ao + j*as ..] o b[bo + 256j ..] (NTT-domain BaseCaseMultiply, times 2^-16).
-  ;; Deferred k = 1..4 forms run in the `i64-vec-pqmul` runtime builtin when every offset is a whole polynomial index.
+  ;; Under the exact dispatch condition in the file header (1 <= k <= 4, each offset and the stride `as` a multiple of
+  ;; 256 in [0, 65536)) this runs in the `i64-vec-pqmul` runtime builtin. On x86-64 its AVX2 code (mode 2) branches if any
+  ;; coefficient x of the k terms of a or b is outside -2^15 <= x < 2^15.
+  ;; For generated or checked keys, ML-KEM operands are inside. Old coefficients of dst are not operands and are not
+  ;; tested. Other calls run the coefficient loops.
   (def basemul-acc-at ((dst !i64-vec) (o i64) (a i64-vec) (ao i64) (as i64) (b i64-vec) (bo i64) (k i64)) -> !i64-vec
     (let ((spec (if (and (fx>= k 1) (fx<= k 4)) (bm-spec o ao as bo k) -1)))
       (if (fx>= spec 0)
@@ -682,15 +702,18 @@
   (def poly-zero () -> !i64-vec
     (i64-vec-make 256 0))
 
-  ;; Forward NTT of a polynomial.
+  ;; Forward NTT of a polynomial (see ntt-at). On x86-64 the AVX2 code branches if any input x is outside
+  ;; -2^15 <= x < 2^15.
   (def poly-ntt ((p !i64-vec)) -> !i64-vec
     (ntt-at p 0))
 
-  ;; Inverse NTT of a polynomial (with the Montgomery factor; see invntt-at).
+  ;; Inverse NTT of a polynomial (with the Montgomery factor; see invntt-at). On x86-64 the AVX2 code branches if any
+  ;; input x is outside -2^13 <= x < 2^13.
   (def poly-invntt ((p !i64-vec)) -> !i64-vec
     (invntt-at p 0))
 
-  ;; NTT-domain product a o b (times 2^-16; apply poly-tomont to cancel it).
+  ;; NTT-domain product a o b (times 2^-16; apply poly-tomont to cancel it). On x86-64 the AVX2 code branches if any
+  ;; coefficient x of a or b is outside -2^15 <= x < 2^15 (see basemul-acc-at).
   (def poly-basemul ((a i64-vec) (b i64-vec)) -> !i64-vec
     (basemul-acc-at (i64-vec-make 256 0) 0 a 0 256 b 0 1))
 

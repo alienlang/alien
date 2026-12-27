@@ -1,5 +1,17 @@
 ;;; FIPS 204 arithmetic and little-endian codecs over flat, packed polynomial vectors.
 ;;; Coefficient arithmetic is division-free fixnum arithmetic. Loop bounds and offsets are public.
+;;;
+;;; Input ranges: the transforms run in the runtime builtin `i64-vec-ntt`. `product-at` runs in the runtime builtin
+;;; `i64-vec-pqmul` when count = 256 and each of its three offsets is a multiple of 256 in [0, 65536), and in the
+;;; coefficient loop here otherwise. On x86-64 the AVX2 code of the builtins tests every input coefficient x and then
+;;; branches once, per transformed polynomial or per product, on whether any of them is outside the range of its mode:
+;;;   - `ntt-at` (`i64-vec-ntt` mode 0): -2^30 <= x < 2^30.
+;;;   - `invntt-at` (`i64-vec-ntt` mode 1): -2^29 <= x < 2^29.
+;;;   - `product-at` (`i64-vec-pqmul` modes 0 and 1): -2^29 <= x < 2^29 for both factors, and in mode 1 (accumulate)
+;;;     also for the destination.
+;;; Out-of-range input runs portable code instead, so control flow and timing can show that some coefficient was out of
+;;; range. For generated or checked keys, the inputs from ML-DSA (`crypto_mldsa`) are at most q - 1 = 8380416 < 2^23 in
+;;; absolute value, inside every range. Other callers with secret coefficients must keep them in range themselves.
 (module crypto_mldsa_ntt
   (import result :as res)
   (export mldsa-q montgomery-reduce reduce32 caddq freeze zeta ntt-at invntt-at
@@ -86,14 +98,17 @@
       -2939036 -2235985 -420899 -2286327 183443 -976891 1612842 -3545687
       -554416 3919660 -48306 -1362209 3937738 1400424 -846154 1976782))
 
-  ;; Transform one polynomial to FIPS 204 NTT order, with unscaled residues. The constant-time runtime builtin
-  ;; `i64-vec-ntt` (mode 0) runs the Cooley-Tukey layers 128..1 with the zeta twiddles, montgomery-reduce on each
-  ;; product and reduce32 on each output.
+  ;; Transform one polynomial to FIPS 204 NTT order, with unscaled residues. The runtime builtin `i64-vec-ntt`
+  ;; (mode 0) runs the Cooley-Tukey layers 128..1 with the zeta twiddles, montgomery-reduce on each product and
+  ;; reduce32 on each output. On x86-64 its AVX2 code branches if any input coefficient x is outside
+  ;; -2^30 <= x < 2^30. For generated or checked keys, ML-DSA inputs are inside.
   (def ntt-at ((v !i64-vec) (o i64)) -> !i64-vec
     (i64-vec-ntt v 0 o 1))
 
   ;; Invert one polynomial, yielding coefficients scaled by R (cancels the pointwise product's 1/R): `i64-vec-ntt`
   ;; mode 1 runs the Gentleman-Sande layers with the negated twiddles, then multiplies by R/256 (41978).
+  ;; On x86-64 its AVX2 code branches if any input coefficient x is outside -2^29 <= x < 2^29.
+  ;; For generated or checked keys, ML-DSA inputs are inside.
   (def invntt-at ((v !i64-vec) (o i64)) -> !i64-vec
     (i64-vec-ntt v 1 o 1))
 
@@ -110,8 +125,11 @@
   (def- poly-index ((off i64)) -> i64
     (if (and (fx= (fxand off 255) 0) (fx>= off 0) (fx< off 65536)) (fxshr off 8) -1))
 
-  ;; Write or accumulate count pointwise products (each scaled by 1/R). A whole aligned polynomial runs in the
-  ;; `i64-vec-pqmul` runtime builtin (spec mode 0 or 1), bit-identical to the coefficient loop.
+  ;; Write or accumulate count pointwise products (each scaled by 1/R). Under the exact dispatch condition in
+  ;; the file header (count = 256, each offset a multiple of 256 in [0, 65536)) this runs in the `i64-vec-pqmul`
+  ;; runtime builtin (spec mode 0 or 1), bit-identical to the coefficient loop. On x86-64 its AVX2 code branches if any
+  ;; coefficient x of a or b, or of v when accumulating (mode 1), is outside -2^29 <= x < 2^29.
+  ;; For generated or checked keys, ML-DSA operands are inside. Other calls run the coefficient loop.
   (def product-at ((v !i64-vec) (o i64) (a i64-vec) (ai i64) (b &i64-vec) (bi i64) (count i64) (acc bool))
                   -> !i64-vec
     (let ((po (poly-index o))
