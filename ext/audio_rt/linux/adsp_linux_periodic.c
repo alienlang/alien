@@ -78,12 +78,11 @@ static const char *policy_name(int pol) {
   return (pol == SCHED_FIFO) ? "SCHED_FIFO" : (pol == SCHED_RR ? "SCHED_RR" : (pol == SCHED_OTHER ? "SCHED_OTHER" : "OTHER"));
 }
 
+static int32_t invoke_process_cb(adsp_process_fn fn, void *slab, const float *const *in, float *const *out, uint32_t frames)
 #if defined(ADSP_USE_RTSAN) && ADSP_USE_RTSAN && defined(__clang__)
 [[clang::nonblocking]]
 #endif
-static int32_t invoke_process_cb(adsp_process_fn fn, void *slab, const float *const *in, float *const *out, uint32_t frames) {
-  return fn(slab, in, out, frames);
-}
+{ return fn(slab, in, out, frames); }
 
 static void *producer_thread_main(void *arg) {
   producer_ctx_t *p = (producer_ctx_t *)arg;
