@@ -40,7 +40,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#1-language">1. Language</a></strong> (<a href="docs/language-intro.md">Intro</a> · <a href="docs/language-guide.md">Guide</a> · <a href="docs/why-alien-is-fast.md">Why It's Fast</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A pure, zero-libc native language for fast, formally verified code across 12 canonical targets.<br>
-      • <strong>58.2 ms</strong> <code>-O1</code> / <strong>157.4 ms</strong> <code>-O2</code> compiles (<strong>1.37x</strong> Go, <strong>18.5x</strong> C <code>-O2</code>, <strong>45.1x</strong> Rust), <strong>1.74x</strong> Clang / <strong>1.66x</strong> GCC on 14/14 AWFY, <strong>2.51x-4.44x</strong> stdlib vs C/Rust/OpenSSL/Go, <strong>0</strong> static hazards (<strong>5.1x</strong> less Lean LOC).
+      &#8226; <strong>58.2 ms</strong> <code>-O1</code> / <strong>157.4 ms</strong> <code>-O2</code> compiles (<strong>1.37x</strong> Go, <strong>18.5x</strong> C <code>-O2</code>, <strong>45.1x</strong> Rust), <strong>1.74x</strong> Clang / <strong>1.66x</strong> GCC on 14/14 AWFY, <strong>0</strong> static hazards (<strong>5.1x</strong> less Lean LOC).
     </td>
   </tr>
   <tr>
@@ -213,8 +213,6 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
     - **12.446x** vs Node V8
     - **20.891x** vs Python and its libraries
   - **Cryptography ([Guide](docs/cryptography.md) | [Benchmarks](bench/crypto/README.md)):** Constant-time PQC, ECC, AEAD, hashing, RSA/ModExp, and TLS 1.3/QUIC with `SecretSlot` slabs (*not externally audited or FIPS 140-3 validated*, [Audit Scope](docs/designs/crypto/crypto-audit-scope.md)):
-    - **1.56x** geomean faster than OpenSSL `3.5.9`
-    - **2.00x** geomean faster than Go `1.27`
     - **1,256** public Lean theorems across 33 crypto proof files in the [cryptography and TLS inventory](docs/verification-and-security.md#complete-lean-4-verification-inventory)
   - **Media & Image Codecs ([Guide](docs/media.md) | [Live Studio](https://alienlang.github.io/alien/media/)):** Pure PNG, WebP, 48 MP JPEG, GIF, BMP, EXIF, and 1080p camera stages:
     - **`28/28 #1`** in the [exploratory run](bench/media/results.json) at **1.23x-1.88x** faster than `libjpeg-turbo`, `libwebp`, `Wuffs`, `libpng`, and `libyuv`
@@ -289,7 +287,6 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
     - Middle 50% of workload ratios: `3.756x` to `64.164x`.
     - [Matrix multiplication](bench/linalg_fft/README.md) remains Active WIP against NumPy: three slower medians and one narrow lead counted as parity.
 - **Named production library baselines:**
-  - **OpenSSL `3.5.9`** (Crypto, PQC, TLS 1.3 & QUIC, `27` workloads): **1.56x** geomean
   - **[Image codecs](bench/media/README.md) (23 exploratory rows):** The [aggregate](bench/stdlib_summary.json) reports **1.43x** across the codec suite. Per-library comparisons:
     - **1.88x** faster than `libpng 1.6`
     - **1.45x** faster than `libwebp 1.6`
@@ -1681,7 +1678,6 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
     - FullMAC Wi-Fi (WPA3-SAE-H2E, GCMP-256, OWE, PMF), BLE 5.x, 802.15.4/6LoWPAN, and LTE/5G WWAN MBIM with sticky one-way RFKILL
     - Decision kernels vs C11 `-O3` & Rust `-O3`: **1.02-1.65 ns** (`#1`)
     - Zero-alloc packet codecs (WPA3, 6LoWPAN, WWAN, BLE): BLE **1.83x** C / **2.65x** Rust
-    - Constant-time wireless crypto vs OpenSSL `3.5.9`: **1.02x-3.10x** faster (**8/8 #1**)
     - **47.6 KiB** gz9 zero-import Wasm32 wireless lab and **203** public (**238** total) Lean 4 proofs
 - **Formally verified & hardened:**
   - **3,512 public (4,283 total)** Lean 4.36.0 AlienOS proofs (`0 sorry`, zero skipped proof steps inside Lean; combining compiler-extracted `.aln` proofs below with hand-written abstract protocol/state-machine models, plus **201** public / **296** total composed Whole-OS proofs)
