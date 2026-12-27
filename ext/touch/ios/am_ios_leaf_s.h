@@ -22,16 +22,15 @@ int64_t am_ios_s_index_rehash(uint32_t *dst, int64_t dst_cap, const uint32_t *sr
 int64_t am_ios_s_grow_cap(int64_t cur, int64_t need, int64_t init, int64_t max_cap, int64_t elem_sz);
 int64_t am_ios_s_pending_rm(uint32_t *scrolls, uint32_t *idx, int64_t icap, int64_t cnt, int64_t slot);
 int64_t am_ios_s_pending_op(uint32_t *scrolls, uint32_t *idx, const uint32_t *extra, int64_t *meta, int64_t mode);
-int64_t am_ios_s_node_find(const uint32_t *s_nodes, const uint32_t *s_ids, const uint32_t *b_nodes,
-                           const uint32_t *b_ids, int64_t caps, int64_t id);
-int64_t am_ios_s_tree_walk(const uint32_t *s_nodes, const uint32_t *s_ids, const uint32_t *b_nodes,
-                           const uint32_t *b_ids, int64_t caps, int64_t *meta);
+int64_t am_ios_s_node_find(const uint32_t *tr, int64_t id);
+/* One allocation-free ShadowTree step (tr.step, tr.arg): 2^62 + kind asks C to grow one array and call again. */
+int64_t am_ios_s_tree_walk(uint32_t *tr, uint32_t *op);
 int64_t am_ios_s_node_life(uint32_t *nodes, uint32_t *ids, const uint32_t *src, int64_t a, int64_t b, int64_t mode);
 int64_t am_ios_s_children_op(uint32_t *ch, int64_t cnt, int64_t cid, int64_t pos_mode);
 int64_t am_ios_s_node_op(uint32_t *node, const uint32_t *other, int64_t a, int64_t mode);
 int64_t am_ios_s_sat_add(int64_t a, int64_t b);
 int64_t am_ios_s_validate_lazy(uint32_t *node, const uint32_t *old_node, int64_t scale_q4, int64_t s_phys);
-int64_t am_ios_s_pass1_prop(uint32_t *node, const uint8_t *sbuf_base, int64_t sbuf_len, int64_t op_prop,
+int64_t am_ios_s_pass1_prop(uint32_t *node, const uint8_t *sbuf, int64_t slen, int64_t op_prop,
                             int64_t i32_val);
 int64_t am_ios_s_pass1_scroll(uint32_t *node, const uint32_t *op_w, int64_t *nb, int64_t flags);
 int64_t am_ios_s_check_present(const uint32_t *pres, int64_t cnt, int64_t arg, int64_t mode);

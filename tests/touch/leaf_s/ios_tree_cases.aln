@@ -1,0 +1,287 @@
+;;; Drive the ShadowTree step am_ios_s_tree_walk against hand-computed trees, errors, frame runs and callback plans. Every
+;;; array grows by the least that am_ios_reconciler.c may give, so each allocation point also resumes. The committed tree
+;;; and the staged one are separate regions. A failed check exits with its id. test_ios_leaf_s.aln builds, links and mutates it.
+
+(extern-c c-walk "am_ios_s_tree_walk" ((tr c-ptr) (op c-ptr)) -> i64)
+(extern-c c-find "am_ios_s_node_find" ((tr c-ptr) (id i64)) -> i64)
+(extern-c c-life "am_ios_s_node_life" ((n c-ptr) (ids c-ptr) (src c-ptr) (a i64) (b i64) (mode i64)) -> i64)
+(extern-c c-rehash "am_ios_s_index_rehash" ((dst c-ptr) (dcap i64) (src c-ptr) (scap i64)) -> i64)
+(extern-c c-index "am_ios_s_index_get" ((e c-ptr) (cap i64) (key i64)) -> i64)
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-memcpy "memcpy" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
+(extern-c c-memset "memset" ((p c-ptr) (c i32) (n u64)) -> c-ptr)
+(extern-c c-exit "exit" ((code i32)) -> void)
+
+;; A region holds the ShadowTree words, the growth counters (words 64..69), where the last request resumes (word 70 op, 71 deferred frame), the allocation that fails (word 72), the
+;; bytes "ab" (word 80), 1,200 ops (1024), a guard node and 600 nodes (165888), the id, field and list indexes (360448),
+;; 16 child ids for each node (409600) and a rehash copy (448000).
+(def- region () -> i64 466944)
+;; Tree word `w`, and its address form.
+(def- u ((p int) (w i64)) -> i64 !ffi (ffi-read-u32 p (fx* 4 w)))
+(def- u! ((p int) (w i64) (v i64)) -> i64 !ffi (progn (ffi-write-i32 p (fx* 4 w) (if (> v 2147483647) (- v 4294967296) v)) 0))
+(def- adr ((p int) (w i64)) -> int !ffi (ffi-read-ptr p (fx* 4 w)))
+(def- adr! ((p int) (w i64) (v int)) -> i64 !ffi (progn (ffi-write-ptr p (fx* 4 w) v) 0))
+;; Low byte, second byte and upper half of a word.
+(def- b0 ((v i64)) -> i64 (fxand v 255))
+(def- b1 ((v i64)) -> i64 (fxand (fxshr v 8) 255))
+(def- hi ((v i64)) -> i64 (fxshr v 16))
+
+;; Exit with `id` unless `ok`, in the format of the shared mutant loop.
+(def- ck! ((id i64) (ok bool)) -> i64 (!io !ffi)
+  (if ok 0 (progn (print-err (cat "IOS LEAF FAIL " (str id) " line " (str id))) (c-exit id) 1)))
+
+;; An empty tree whose arrays are present but have no room.
+(def- fresh! ((tr int)) -> i64 !ffi
+  (progn
+    (c-memset tr 0 1024) (c-memset (ffi-ptr-add tr 165888) 238 192320) (c-memset (ffi-ptr-add tr 360448) 0 49152)
+    (ffi-write-i32 tr 288 -1) (ffi-write-u16 tr 320 25185)
+    (adr! tr 2 (ffi-ptr-add tr 166208)) (adr! tr 4 (ffi-ptr-add tr 360448)) (adr! tr 8 (ffi-ptr-add tr 376832))
+    (adr! tr 12 (ffi-ptr-add tr 393216))))
+
+;; Capacity that keeps `n` keys at most half full.
+(def- room ((cap i64) (n i64)) -> i64 (if (< cap (* 2 n)) (room (if (= cap 0) 2 (* 2 cap)) n) cap))
+
+;; Rehash the index at word `w` into room for `n` keys.
+(def- index-room! ((tr int) (w i64) (n i64)) -> i64 !ffi
+  (let ((old (u tr (+ w 2))) (new (room (u tr (+ w 2)) n)) (e (adr tr w)) (tmp (ffi-ptr-add tr 448000)))
+    (c-memcpy tmp e (* 8 old)) (c-memset e 0 (* 8 new)) (u! tr (+ w 2) new) (c-rehash e new tmp old) 0))
+
+;; Give the step what it asked for: nodes, a child array (kind 5 with one more place), fields or lists.
+(def- grow! ((tr int) (k i64)) -> i64 !ffi
+  (progn
+    (u! tr (+ 64 k) (+ 1 (u tr (+ 64 k)))) (u! tr 70 (u tr 35))
+    (if (= (u tr 38) 4294967295) 0 (u! tr 71 (u tr 38)))
+    (cond
+      ((= k 1) (progn (u! tr 23 (+ 1 (u tr 22))) (index-room! tr 4 (u tr 23))))
+      ((= k 3) (index-room! tr 8 (+ 1 (u tr 11))))
+      ((= k 4) (index-room! tr 12 (+ 1 (u tr 15))))
+      (t (let* ((i (- (u tr 37) 1)) (n (ffi-ptr-add (adr tr 2) (* 320 i))) (kids (ffi-ptr-add tr (+ 409600 (* 64 i)))))
+           (if (ffi-ptr-null? (adr n 22)) 0 (progn (c-memcpy kids (adr n 22) (* 4 (u n 2))) 0))
+           (adr! n 22 kids) (u! n 3 (+ (u n 2) (if (= k 5) 1 0))) (u! n 18 (fxor (u n 18) 256)))))))
+
+;; Mirror the committed arrays, as tree_sync does.
+(def- sync! ((tr int)) -> i64 !ffi
+  (let ((b (adr tr 0)))
+    (if (ffi-ptr-null? b) 0 (progn (c-memcpy (ffi-ptr-add tr 64) (ffi-ptr-add b 16) 16) (adr! tr 20 (adr b 2))))))
+
+;; Repeat the step until it needs nothing more; -7 at the allocation that word 72 picks.
+(def- pump ((tr int) (op int)) -> int !ffi
+  (let ((r (c-walk tr op)))
+    (if (< r 4611686018427387904) r
+      (let ((left (ffi-read-i32 tr 288)))
+        (ffi-write-i32 tr 288 (- left 1))
+        (if (= left 0) -7 (progn (grow! tr (- r 4611686018427387904)) (pump tr op)))))))
+
+(def- op-at ((tr int) (i i64)) -> int !ffi (ffi-ptr-add tr (+ 1024 (* 136 i))))
+;; One step on the queued ops.
+(def- step! ((tr int) (step i64) (arg i64)) -> int !ffi
+  (progn (sync! tr) (u! tr 34 step) (u! tr 35 arg) (u! tr 38 4294967295) (pump tr (op-at tr 0))))
+
+;; Offset of byte `c` in `x` from `i` on, or the length.
+(def- find-byte ((x str) (c i64) (i i64)) -> i64 (if (or (>= i (len x)) (= (byte x i) c)) i (find-byte x c (+ i 1))))
+(def- words ((x str) (i i64)) -> (list str)
+  (if (>= i (len x)) nil (let ((e (find-byte x 32 i))) (cons (sub x i e) (words x (+ e 1))))))
+(def- num ((x str) (i i64) (e i64) (acc i64)) -> i64 (if (>= i e) acc (num x (+ i 1) e (+ (* 10 acc) (- (byte x i) 48)))))
+;; Decimal fields of an op, separated by dots.
+(def- fields ((x str) (i i64)) -> (list i64)
+  (if (>= i (len x)) nil (let ((e (find-byte x 46 i))) (cons (num x i e 0) (fields x (+ e 1))))))
+(def- put! ((p int) (w i64) (xs (list i64))) -> i64 !ffi (if (null xs) 0 (progn (u! p w (car xs)) (put! p (+ w 1) (cdr xs)))))
+
+;; Write op `x`: c id.kind create, R id root, P present, r p.c remove, d id destroy, m p.c.to move, i p.c.at insert,
+;; n id.prop.value number, t id text "ab", b id bind, f id.x.y.h frame.
+(def- op! ((tr int) (p int) (x str)) -> i64 !ffi
+  (let* ((c (sub x 0 1)) (v (fields x 1)) (code (+ 1 (string-find "cRPrdmint.bf" c 0))))
+    (c-memset p 0 136)
+    (u! p 0 code)
+    (cond
+      ((or (= code 4) (= code 6) (= code 7)) (put! p 2 v))
+      ((= code 8) (progn (u! p 1 (car v)) (put! p 5 (cdr v))))
+      ((= code 9) (progn (u! p 1 (car v)) (u! p 5 100) (adr! p 12 (ffi-ptr-add tr 320)) (u! p 14 2)))
+      ((= code 12) (progn (u! p 1 (car v)) (put! p 7 (cdr v)) (u! p 10 (u p 9)) (u! p 9 5)))
+      (t (put! p 1 v)))))
+(def- ops! ((tr int) (i i64) (xs (list str))) -> i64 !ffi
+  (if (null xs) (u! tr 36 i) (progn (op! tr (op-at tr i) (car xs)) (ops! tr (+ i 1) (cdr xs)))))
+
+;; Queue ops and run pass 1 over them. `flag` 256 says that lazy lists may exist.
+(def- run ((tr int) (flag i64) (ops str)) -> int !ffi (progn (ops! tr 0 (words ops 0)) (step! tr flag 0)))
+(def- go ((tr int) (ops str)) -> int !ffi (run tr 0 ops))
+;; True when each op alone is refused with -1.
+(def- refused ((tr int) (xs (list str))) -> bool !ffi
+  (or (null xs) (and (= (go tr (car xs)) -1) (refused tr (cdr xs)))))
+;; Final check at scale 16; its limits replace the first op.
+(def- fin ((tr int)) -> int !ffi
+  (progn (ffi-write-i64 (op-at tr 0) 0 16) (ffi-write-i64 (op-at tr 0) 8 67108864) (step! tr 2 0)))
+
+;; Overlay node `id`, or NULL.
+(def- nd ((tr int) (id i64)) -> int !ffi
+  (progn
+    (sync! tr)
+    (let ((sl (c-find tr id)))
+      (cond ((> sl 0) (ffi-ptr-add (adr tr 2) (* 320 (- sl 1)))) ((< sl 0) (ffi-ptr-add (adr tr 20) (* 320 (- -1 sl)))) (t 0)))))
+(def- gone ((tr int) (id i64)) -> bool !ffi (ffi-ptr-null? (nd tr id)))
+(def- at-id ((tr int) (id i64) (w i64)) -> i64 !ffi (u (nd tr id) w))
+(def- set-id! ((tr int) (id i64) (w i64) (v i64)) -> i64 !ffi (u! (nd tr id) w v))
+(def- high ((tr int) (id i64)) -> i64 !ffi (hi (at-id tr id 4)))
+(def- role ((tr int) (id i64)) -> i64 !ffi (b1 (at-id tr id 4)))
+
+;; The children of `p` are exactly the ids in `want`, each linked back to `p`.
+(def- kids-from ((tr int) (p i64) (ks int) (want str) (i i64)) -> bool !ffi
+  (or (= i (len want))
+      (let ((id (- (byte want i) 48)))
+        (and (= (u ks i) id) (= (at-id tr id 1) p) (kids-from tr p ks want (+ i 1))))))
+(def- kids ((tr int) (p i64) (want str)) -> bool !ffi
+  (and (= (at-id tr p 2) (len want)) (kids-from tr p (adr (nd tr p) 22) want 0)))
+
+;; "`a`i`b` " for i from `i` to `n`; `d` offsets a parent id before `b` when it is not 0.
+(def- chain ((i i64) (n i64)) -> (list str) (if (> i n) nil (cons (cat "i" (str (- i 1)) "." (str i) ".0") (chain (+ i 1) n))))
+(def- chain-up ((i i64) (n i64)) -> (list str) (if (< i n) nil (cons (cat "i" (str (- i 1)) "." (str i) ".0") (chain-up (- i 1) n))))
+(def- boxes ((i i64) (n i64)) -> (list str) (if (> i n) nil (cons (cat "c" (str i) ".1") (boxes (+ i 1) n))))
+
+;; Commit region 0 as the base of a fresh region 1, and return region 1.
+(def- commit! ((a int)) -> int !ffi
+  (let ((tr (ffi-ptr-add a (region))))
+    (u! a 22 (c-life (adr a 2) (adr a 4) 0 (u a 22) (u a 6) 4))
+    (fresh! tr) (adr! tr 0 a) (u! tr 24 (u a 24)) tr))
+
+;; Build one tree and refuse every invalid structural op.
+(def- build-cases ((tr int)) -> i64 (!io !ffi)
+  (progn
+    (fresh! tr)
+    (ck! 131 (and (= (go tr "c1.1 c2.1 c3.6 c4.1 c5.1 c6.1 i1.2.0 i1.3.0 i1.4.1 i4.5.0 R1 f3.7.8.9") 0) (kids tr 1 "342")
+                  (kids tr 4 "5") (= (u tr 24) 1)))
+    (ck! 132 (and (= (high tr 1) 3) (= (high tr 4) 2) (= (high tr 5) 1) (= (role tr 1) 1) (= (role tr 2) 2) (= (role tr 6) 4)
+                  (= (hi (at-id tr 2 18)) 1)))
+    (ck! 133 (and (= (at-id tr 3 7) 7) (= (at-id tr 3 8) 8) (= (at-id tr 3 9) 5) (= (at-id tr 3 10) 9) (= (at-id tr 3 12) 12)
+                  (= (b0 (at-id tr 3 18)) 1)))
+    (ck! 134 (and (= (at-id tr 2 11) 2) (= (u tr 65) 6) (= (u tr 69) 4) (= (u tr 66) 0)))
+    ;; Live id; missing child or parent; itself; root; linked child; index past the end.
+    (ck! 135 (refused tr (list "c2.1" "i1.9.0" "i9.6.0" "i6.6.0" "i6.1.0" "i6.2.0" "i1.6.4")))
+    (ck! 137 (refused tr (list "r1.5" "r9.5" "m1.5.0" "m1.2.3")))
+    (ck! 138 (and (= (go tr "r1.4") 0) (kids tr 1 "32") (= (at-id tr 4 1) 0) (= (hi (at-id tr 4 18)) 1)))
+    (ck! 139 (and (refused tr (list "i5.4.0")) (= (go tr "i4.6.0") 0) (kids tr 4 "65") (refused tr (list "i6.4.0"))))
+    (ck! 140 (and (= (go tr "m4.6.1") 0) (kids tr 4 "56") (= (go tr "m4.6.1") 0) (= (go tr "m4.6.0") 0) (kids tr 4 "65")))
+    ;; Destroy: children, parent, root, absent. Modal roots keep their role and may not be used elsewhere.
+    (ck! 141 (and (refused tr (list "d4" "d5" "d1" "d9")) (= (go tr "c7.1 c8.1") 0)))
+    (u! tr 33 2) (u! tr 25 7) (u! tr 26 8)
+    (ck! 143 (and (= (step! tr 1 0) 0) (= (role tr 7) 3) (= (role tr 8) 3) (refused tr (list "d8" "i1.8.0" "R8"))))
+    (u! tr 26 2)
+    (ck! 145 (= (step! tr 1 0) -1))
+    (u! tr 33 0)
+    (ck! 146 (and (refused tr (list "i1.8.0")) (= (go tr "d8") 8)))
+    (set-id! tr 8 4 13)
+    (ck! 147 (and (gone tr 8) (refused tr (list "f8.0.0.0" "n8.1.0" "b8" "b9"))))
+    (ck! 148 (and (= (go tr "c8.5") 0) (= (u tr 22) 8) (= (b0 (at-id tr 8 4)) 5) (= (go tr "b8") 8) (= (go tr "P") 1) (= (step! tr 6 0) -1)))
+    (ck! 149 (and (= (go tr "R8") 0) (refused tr (list "d8"))))
+    ;; Publishing drops a tombstone, moves the last node into its slot and settles roles, ownership, marks and text.
+    (set-id! tr 8 4 1025) (set-id! tr 8 24 5) (set-id! tr 2 4 13) (commit! tr)
+    (ck! 150 (and (= (u tr 22) 7) (gone tr 2) (= (nd tr 8) (ffi-ptr-add (adr tr 2) 320)) (= (at-id tr 8 24) 0) (= (role tr 8) 2)
+                  (= (b1 (at-id tr 8 18)) 1) (= (at-id tr 8 19) 0) (= (role tr 1) 1)))))
+
+;; The limit is 256 levels. It counts the parent chain and, when the stored height is stale, the real one.
+(def- depth-cases ((tr int) (over i64)) -> i64 (!io !ffi)
+  (progn
+    (fresh! tr)
+    (ops! tr 0 (append (boxes 1 260) (append (chain 2 200) (chain-up (+ 256 over) 202))))
+    (ck! 151 (and (= (step! tr 0 0) 0) (= (high tr 1) 200) (= (high tr 201) (+ 56 over))))
+    (ck! 152 (and (= (go tr "i200.201.0") (- 0 over)) (= (high tr 1) (if (= over 1) 200 256))))
+    (if (= over 1) 0
+      (progn
+        (ck! 153 (and (refused tr (list "i256.260.0")) (= (go tr "r200.201 r201.202 i201.260.0 i200.259.0 i259.201.0") 0)))
+        (ck! 154 (and (= (high tr 201) 2) (= (high tr 202) 55) (= (high tr 1) 256) (refused tr (list "i260.202.0"))))
+        ;; The recount of 257 leaves its child 202 with an older, larger height. Growing below 202 must still raise 257.
+        (ck! 129 (and (= (go tr "r202.203 i257.202.0 i259.257.0 i202.258.0") 0) (= (high tr 257) 3) (= (high tr 202) 55)))))))
+
+;; Commit 1 > {2 text, 3 field 77, 4 scroll > 5}, and with `lazy` also 1 > 6 lazy > {7, 8}.
+(def- committed ((a int) (lazy bool)) -> int (!io !ffi)
+  (let ((base "c1.1 c2.4 c3.6 c4.8 c5.1 i1.2.0 i1.3.1 i1.4.2 i4.5.0 R1 n3.16.77"))
+    (fresh! a)
+    (ck! 155 (and (= (go a (if lazy (cat base " c6.9 c7.4 c8.4 i1.6.3 i6.7.0 i6.8.1 f6.0.0.32 f7.0.0.16 f8.0.16.16") base)) 0)
+                  (= (u a 34) (if lazy 256 0))))
+    (if lazy (let ((n (nd a 6))) (put! n 26 (list 9 4 0 2 16)) (u! n 32 64) (u! n 19 256)) 0)
+    (ck! 156 (and (= (fin a) 0) (= (u a 11) 1) (= (u a 15) (if lazy 1 0))))
+    (commit! a)))
+
+;; Frames of plain committed nodes wait for publish. A scroll view stages at once, and a later op stages the rest in order.
+(def- frame-cases ((a int)) -> i64 (!io !ffi)
+  (let ((tr (committed a nil)))
+    (ck! 157 (and (= (go tr "f2.1.1.1 f4.2.2.2 f5.3.3.3") 0) (= (u tr 22) 1) (= (at-id tr 4 7) 2) (= (b0 (at-id tr 4 18)) 1) (= (u tr 38) 0)
+                  (= (u (op-at tr 0) 2) 2) (= (u (op-at tr 1) 2) 0) (= (u (op-at tr 2) 2) 5) (= (step! tr 3 5) 5)))
+    (ops! a 0 (list "f2.0.0.0" "f4.0.0.0" "f5.3.3.3")) (u! (op-at a 2) 2 5)
+    (ck! 159 (and (= (step! a 5 1) 3) (= (at-id a 5 8) 3) (= (at-id a 5 12) 3) (= (at-id a 2 12) 0)
+                  (= (ffi-read-u32 a 165936) 4008636142)))
+    (ck! 160 (and (= (go tr "f2.1.1.1 f4.2.2.2 f5.3.3.3 c9.4 f3.4.4.4") 0) (= (u (adr tr 2) 80) 2) (= (u (adr tr 2) 160) 5)
+                  (= (u (adr tr 2) 240) 9) (= (at-id tr 2 12) 1) (= (at-id tr 5 12) 3)))
+    (ck! 161 (and (= (u tr 38) 4) (= (u (op-at tr 4) 2) 3) (= (u tr 22) 4) (refused tr (list "f10.0.0.0" "c3.1"))))
+    ;; Room for a later deferred frame does not repeat the frames before it.
+    (ck! 130 (and (= (go (commit! a) "f2.1.1.1 f5.3.3.3 c9.4") 0) (= (u tr 71) 1)))
+    ;; Clearing the root right after frames is still a finished op.
+    (ck! 158 (and (= (go tr "f3.5.5.5 R0") 0) (= (u tr 24) 0) (= (go tr "f3.5.5.5 R1 f2.5.5.5 R0") 0)
+                  (= (u tr 24) 0) (= (go tr "R1") 0) (= (u tr 24) 1)))))
+
+;; Changes to a committed parent copy its child array once, and only for a real change.
+(def- overlay-cases ((a int)) -> i64 (!io !ffi)
+  (let ((tr (committed a nil)))
+    (set-id! a 4 3 9) ; spare room in a committed array is still not ours
+    (ck! 162 (and (= (go tr "c9.4 m1.3.1") 0) (refused tr (list "m1.9.0" "r2.5")) (= (u tr 66) 0)))
+    (ck! 163 (and (= (go tr "i4.9.0") 0) (kids tr 4 "95") (kids a 4 "5") (= (go tr "r4.9") 0)))
+    (ck! 164 (and (= (go tr "m1.3.0") 0) (= (u tr 66) 1) (kids tr 1 "324") (= (go tr "r4.5 i2.9.0 i9.5.0") 0) (kids tr 4 "") (= (high tr 1) 4)))
+    (ck! 165 (and (kids a 1 "234") (kids a 4 "5") (= (high a 1) 3) (refused tr (list "R2")) (= (u tr 24) 1) (= (go tr "R0") 0) (= (u tr 24) 0)
+                  (= (go tr "R1") 0)))
+    ;; Text needs its revision, borrows the op bytes and stamps the slot. Other properties of a field do not stage it.
+    (let ((c (u tr 22)))
+      (ck! 167 (and (= (go tr "n3.1.5") 0) (= (u tr 22) c) (= (go tr "t3") 0) (= (u tr 22) (+ c 1)) (= (u (op-at tr 0) 2) (+ c 1))))
+      (ck! 168 (and (= (adr (nd tr 3) 24) (ffi-ptr-add tr 320)) (= (fxand (at-id tr 3 17) 65535) 2) (= (fin tr) -1) (= (go tr "n3.13.6") 0)
+                    (= (fin tr) 0)))
+      ;; Fields: none, taken in the committed tree, taken in this patch, and room for two.
+      (ck! 171 (and (= (go tr "c20.6") 0) (= (fin tr) -1) (= (go tr "n20.16.77") 0) (= (fin tr) -13)))
+      (set-id! tr 20 5 78)
+      (ck! 173 (and (= (fin tr) 0) (= (u tr 11) 1) (= (c-index (adr tr 8) (u tr 10) 78) 20) (= (fin tr) -13)))
+      (set-id! tr 20 5 79)
+      (ck! 174 (and (= (fin tr) 0) (= (u tr 11) 2) (= (u tr 10) 4)))
+      ;; A native view needs a kind. Roots need no parent, and the main root is not modal.
+      (set-id! tr 20 4 13)
+      (ck! 175 (and (= (go tr "c21.12") 0) (= (fin tr) -1)))
+      (set-id! tr 21 17 65536)
+      (ck! 176 (and (= (fin tr) 0) (= (progn (u! tr 24 2) (fin tr)) -1) (= (progn (u! tr 24 99) (fin tr)) -1) (= (progn (u! tr 24 1) (u! tr 33 1) (u! tr 25 1) (fin tr)) -1)
+                    (= (progn (u! tr 25 5) (fin tr)) -1)))
+      (u! tr 33 0)
+      (ck! 178 (and (= (step! tr 3 5) 7) (= (step! tr 4 0) 1) (= (u tr 35) c) (= (step! tr 4 (+ c 1)) 0)))
+      (set-id! tr 5 4 13)
+      ;; A committed id stays taken after its node was destroyed.
+      (ck! 179 (and (= (step! tr 3 5) 6) (refused tr (list "c5.1")))))))
+
+;; A row's frame stages its list. The plan projects rows and restores the frame of a node that left the list.
+(def- lazy-cases ((a int)) -> i64 (!io !ffi)
+  (let* ((tr (committed a t)) (list6 (ffi-ptr-add (adr tr 2) 320)))
+    (ck! 180 (and (= (run tr 256 "f7.0.0.16") 0) (= (u tr 22) 2) (= (nd tr 6) list6) (= (fin tr) 0)))
+    (u! list6 36 48) (u! list6 34 16)
+    (ck! 181 (and (= (step! tr 260 0) (+ 8 (* 32 4294967296))) (= (step! tr 260 1) 0)))
+    (u! list6 36 0) (u! list6 34 0) (set-id! tr 7 8 1)
+    (ck! 182 (= (fin tr) -1))
+    (set-id! tr 7 8 0)
+    (ck! 183 (and (= (run tr 256 "r6.8") 0) (= (fin tr) -1) (= (step! tr 260 2) (+ 16 (* 16 4294967296))) (= (u tr 35) 2) (= (step! tr 4 0) 0)))
+    ;; Room for a later frame, or for its list, resumes at that frame.
+    (let ((t2 (commit! a)))
+      (ck! 184 (and (= (run t2 256 "f2.1.1.1 f3.1.1.1 f7.0.0.16") 0) (= (u t2 70) 2) (= (u t2 22) 4)))
+      ;; A framed scroll view is a valid row. Its scroll target is clamped, and its content may not exceed the surface.
+      (ck! 185 (and (= (run t2 256 "r6.8 c9.8 i6.9.1 f9.0.16.16 n9.17.40") 0) (= (fin t2) 0) (= (progn (set-id! t2 9 20 90) (fin t2)) 0)
+                    (= (at-id t2 9 20) 24) (= (progn (set-id! t2 9 6 67108865) (fin t2)) -2)))
+    ;; A list may be framed without a new window only at its committed height.
+    (let ((t3 (commit! a)))
+      (ck! 188 (and (= (run t3 256 "f6.5.5.32") 0) (= (fin t3) 0) (= (run t3 256 "f6.5.5.48") 0) (= (fin t3) -1)))))))
+
+;; Fail allocation `k` of one mixed patch, then the next, until none is left. Only that step reports it.
+(def- oom-cases ((a int) (k i64)) -> i64 (!io !ffi)
+  (let ((tr (commit! a)))
+    (ffi-write-i32 tr 288 k)
+    (let* ((r (run tr 256 "c30.6 n30.16.5 i5.30.0 r6.8 i5.8.1 f7.0.0.16")) (r2 (if (= r 0) (fin tr) r)))
+      (if (< (ffi-read-i32 tr 288) 0)
+        (progn (ck! 186 (= r2 -7)) (oom-cases a (+ k 1)))
+        (ck! 187 (and (= r 0) (= r2 -1) (= k 11) (= (high tr 1) 4) (= (high tr 4) 3) (= (at-id tr 5 2) 2) (= (at-id tr 8 1) 5)))))))
+
+;; Run every family in its own pair of regions.
+(def main () -> i64 (!io !ffi)
+  (let ((a (c-calloc 1 (* 2 (region)))))
+    (build-cases a) (depth-cases a 0) (depth-cases a 1) (frame-cases a) (overlay-cases a) (lazy-cases a) (oom-cases a 0)
+    (print "[OK] test_ios_leaf_s tree steps: structure, depth, frames, overlay, lazy rows and allocation failures")
+    0))
