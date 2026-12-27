@@ -43,52 +43,48 @@ export function resolveBusLayout(manifest, callerLayout) {
   if (chIn < 0 || chOut <= 0 || !mBuses || !isArr(mBuses.inputs) || !isArr(mBuses.outputs)) return null;
   if (callerLayout && !busesMatch(mBuses, callerLayout)) return null;
 
-  let audioInCount = 0, totalIn = 0, capBusIdx = -1, capWidth = 0, capFlatBase = -1, valFlatIdx = -1, totalOut = 0;
-  const inBusWidths = [], inBusBases = [], inBusIsCap = [], outBusWidths = [], outBusBases = [];
+  let audioIn = 0, totIn = 0, capIdx = -1, capW = 0, capBase = -1, valIdx = -1, totOut = 0;
+  const inW = [], inB = [], inC = [], outW = [], outB = [];
   for (const b of mBuses.inputs) {
-    if (!b || !isInt(b.width) || b.width <= 0 || (b.offset !== undefined && b.offset !== totalIn)) return null;
-    if (b.kind === "validity") { if (b.width !== 1 || valFlatIdx >= 0) return null; valFlatIdx = totalIn; totalIn += 1; }
+    if (!b || !isInt(b.width) || b.width <= 0 || (b.offset !== undefined && b.offset !== totIn)) return null;
+    if (b.kind === "validity") { if (b.width !== 1 || valIdx >= 0) return null; valIdx = totIn++; }
     else if (b.kind === "capture" || b.kind === "audio") {
-      const isCap = b.kind === "capture";
-      if (isCap) { if (capBusIdx >= 0) return null; capBusIdx = audioInCount; capWidth = b.width; capFlatBase = totalIn; }
-      inBusWidths.push(b.width); inBusBases.push(totalIn); inBusIsCap.push(isCap ? 1 : 0); audioInCount++; totalIn += b.width;
+      const c = b.kind === "capture";
+      if (c) { if (capIdx >= 0) return null; capIdx = audioIn; capW = b.width; capBase = totIn; }
+      inW.push(b.width); inB.push(totIn); inC.push(c ? 1 : 0); audioIn++; totIn += b.width;
     } else return null;
   }
-  if (totalIn !== chIn || (capBusIdx >= 0) !== (valFlatIdx >= 0)) return null;
+  if (totIn !== chIn || (capIdx >= 0) !== (valIdx >= 0)) return null;
   for (const b of mBuses.outputs) {
-    if (!b || (b.kind && b.kind !== "audio") || !isInt(b.width) || b.width <= 0 || (b.offset !== undefined && b.offset !== totalOut)) return null;
-    outBusWidths.push(b.width); outBusBases.push(totalOut); totalOut += b.width;
+    if (!b || (b.kind && b.kind !== "audio") || !isInt(b.width) || b.width <= 0 || (b.offset !== undefined && b.offset !== totOut)) return null;
+    outW.push(b.width); outB.push(totOut); totOut += b.width;
   }
-  if (totalOut !== chOut) return null;
+  if (totOut !== chOut) return null;
   return {
-    inBusWidths: new Int32Array(inBusWidths), inBusBases: new Int32Array(inBusBases), inBusIsCap: new Uint8Array(inBusIsCap),
-    outBusWidths: new Int32Array(outBusWidths), outBusBases: new Int32Array(outBusBases),
-    hasCapture: capBusIdx >= 0, capBusIdx, capWidth, capFlatBase, valFlatIdx,
+    inBusWidths: new Int32Array(inW), inBusBases: new Int32Array(inB), inBusIsCap: new Uint8Array(inC),
+    outBusWidths: new Int32Array(outW), outBusBases: new Int32Array(outB),
+    hasCapture: capIdx >= 0, capBusIdx: capIdx, capWidth: capW, capFlatBase: capBase, valFlatIdx: valIdx,
   };
 }
 
-function zeroAllOutputs(outputs) {
-  if (!outputs) return;
-  for (let b = 0; b < outputs.length; b++) if (outputs[b]) for (let c = 0; c < outputs[b].length; c++) if (outputs[b][c]) outputs[b][c].fill(0);
+function zeroAllOutputs(outs) {
+  if (!outs) return;
+  for (let b = 0; b < outs.length; b++) if (outs[b]) for (let c = 0; c < outs[b].length; c++) if (outs[b][c]) outs[b][c].fill(0);
 }
 
-function copyScratchToOutputs(outputs, outW, outBase, scr, frames) {
-  for (let b = 0; b < outW.length; b++) {
-    const ob = outputs[b], w = outW[b], base = outBase[b];
-    for (let c = 0; c < w; c++) { const dst = ob[c], src = scr[base + c]; for (let i = 0; i < frames; i++) dst[i] = src[i]; }
-  }
+function copyScratchToOutputs(outs, outW, outBase, scr, frames) {
+  for (let b = 0; b < outW.length; b++) { const ob = outs[b], w = outW[b], base = outBase[b]; for (let c = 0; c < w; c++) { const d = ob[c], s = scr[base + c]; for (let i = 0; i < frames; i++) d[i] = s[i]; } }
 }
 
-function makeIoViews(buf, addrs, frames) {
-  const out = new Array(addrs.length);
-  for (let i = 0; i < addrs.length; i++) out[i] = new Float32Array(buf, addrs[i], frames);
-  return out;
-}
+function makeIoViews(buf, addrs, n) { const out = new Array(addrs.length); for (let i = 0; i < addrs.length; i++) out[i] = new Float32Array(buf, addrs[i], n); return out; }
 
-// Pass records, not doubles: V8 boxes arguments on non-inlined calls.
-function setPoolEvent(pool, idx, s, flags, target, group) {
-  const d = pool[idx];
-  d.kind = s.kind; d.flags = flags; d.target = target; d.when = s.when; d.group = group; d.value = s.value;
+// Read/write/copy f64 as 4 u16 Smis so V8 never boxes HeapNumbers on non-inlined calls.
+function rdF64(dv, off, dst, di) { dst[di] = dv.getUint16(off, true); dst[di + 1] = dv.getUint16(off + 2, true); dst[di + 2] = dv.getUint16(off + 4, true); dst[di + 3] = dv.getUint16(off + 6, true); }
+function wrF64(dv, off, src, si) { dv.setUint16(off, src[si], true); dv.setUint16(off + 2, src[si + 1], true); dv.setUint16(off + 4, src[si + 2], true); dv.setUint16(off + 6, src[si + 3], true); }
+function cpF64(dst, di, src, si) { dst[di] = src[si]; dst[di + 1] = src[si + 1]; dst[di + 2] = src[si + 2]; dst[di + 3] = src[si + 3]; }
+function setPoolEvent(pool, mv, bOff, idx, srcIdx, s, flags, target, group) {
+  const d = pool[idx]; d.kind = s.kind; d.flags = flags; d.target = target; d.when = s.when; d.group = group;
+  cpF64(mv, bOff + (idx << 2), mv, srcIdx << 2);
 }
 
 // Match bank name, size, unit size and partial flag without coercing untrusted values.
@@ -160,18 +156,18 @@ export function hasI32PositionExport(b) {
   return found;
 }
 
-function applyCompDelay(srcViews, rings, wp0, delay, dstViews, frames) {
-  const nCh = srcViews.length;
-  if (delay <= 0) { for (let c = 0; c < nCh; c++) dstViews[c].set(srcViews[c]); return wp0; }
+function applyCompDelay(srcV, rings, wp0, delay, dstV, frames) {
+  const n = srcV.length;
+  if (delay <= 0) { for (let c = 0; c < n; c++) dstV[c].set(srcV[c]); return wp0; }
   const mask = ADSP_RACK_LATENCY - 1, off = ADSP_RACK_LATENCY - delay;
-  let wpEnd = wp0;
-  for (let c = 0; c < nCh; c++) {
-    const src = srcViews[c], dst = dstViews[c], ring = rings[c];
+  let wp = wp0;
+  for (let c = 0; c < n; c++) {
+    const src = srcV[c], dst = dstV[c], r = rings[c];
     let p = wp0;
-    for (let i = 0; i < frames; i++) { dst[i] = ring[(p + off) & mask]; ring[p] = src[i]; p = (p + 1) & mask; }
-    wpEnd = p;
+    for (let i = 0; i < frames; i++) { dst[i] = r[(p + off) & mask]; r[p] = src[i]; p = (p + 1) & mask; }
+    wp = p;
   }
-  return wpEnd;
+  return wp;
 }
 
 const slotErr = (code, message) => ({ ok: false, code, message });
@@ -181,7 +177,7 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
     constructor(options) {
       super(options);
       this._ready = false; this._disposed = false; this._variant = "unshared"; this._sampleRate = 0;
-      this._manifest = this._ex = this._memBuf = this._hdrI32 = this._mbDv = this._bus = this._paramVals = this._paramHas = null;
+      this._manifest = this._ex = this._memBuf = this._hdrI32 = this._mbDv = this._bus = this._paramVals = this._pvU16 = this._paramHas = null;
       this._ioInViews = this._ioOutViews = this._ioInAddrs = this._ioOutAddrs = this._cursors = null;
       this._viewFrames = this._maxFrames = this._ringCap = this._groupCap = this._prodIdx = this._consIdx = 0;
       this._mbBase = this._ringBase = this._ringMask = this._lead = this._compWpA = this._delayA = this._swapId = 0;
@@ -193,7 +189,7 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
       this._rackLatency = ADSP_RACK_LATENCY;
       this._compA = this._compB = this._scratchA = this._scratchB = this._fadeTable = null;
       // Every i32 is a valid cursor. Keep validity separate and avoid boxing beyond 31-bit Smis.
-      this._rtI32 = new Int32Array(5); this._mirrorPoolA = this._mirrorPoolB = this._mirrorMem = null;
+      this._rtI32 = new Int32Array(5); this._mirrorPoolA = this._mirrorPoolB = this._mirrorMem = this._mirrorAux = this._mirrorVal = null;
       this._clearSwapState();
       this.processCalls = this.postDisposeProcessCalls = this.kernelCalls = this.shapeErrors = this.kernelErrors = 0;
       this.viewResizeCount = this.raisedStamps = this.rejectedAnswers = this.captureAbsentQuanta = this.swapCount = this.rejectedSwaps = 0;
@@ -236,68 +232,56 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
       const m = po.manifest, variant = po.variant === "shared" ? "shared" : "unshared";
       const bus = resolveBusLayout(m, po.busLayout);
       if (!bus) return slotErr("BUS_LAYOUT", "bus layout missing or disagrees with manifest");
-
       const pm = po.wasmModule, wb = pm ? null : po.wasmBytes, raw = wb instanceof Uint8Array ? new Uint8Array(wb) : null;
       const mod = pm || (raw ? new WebAssembly.Module(raw) : null);
       if (!mod) return slotErr("MODULE", "missing wasmModule and wasmBytes");
       const ex = new WebAssembly.Instance(mod).exports;
       if (!(ex.memory instanceof WebAssembly.Memory)) return slotErr("EXPORT", "missing or invalid memory export");
       for (const fn of REQUIRED_FN_EXPORTS) if (typeof ex[fn] !== "function") return slotErr("EXPORT", `missing or non-function export ${fn}`);
-      const buf = ex.memory.buffer;
-      const isSab = typeof SharedArrayBuffer !== "undefined" && buf instanceof SharedArrayBuffer;
+      const buf = ex.memory.buffer, isSab = typeof SharedArrayBuffer !== "undefined" && buf instanceof SharedArrayBuffer;
       if ((variant === "shared") !== isSab) return slotErr("MEMORY_VARIANT", `memory buffer does not match ${variant} variant`);
-      const boundsErr = validateManifestLayoutBounds(m, buf.byteLength);
-      if (boundsErr) return slotErr("LAYOUT_BOUNDS", boundsErr);
-
-      let manifestHash;
+      const bErr = validateManifestLayoutBounds(m, buf.byteLength);
+      if (bErr) return slotErr("LAYOUT_BOUNDS", bErr);
+      let mHash;
       try {
         if (typeof m.layout_hash !== "string" || !/^[0-9]+$/.test(m.layout_hash)) return slotErr("LAYOUT_HASH", "malformed manifest layout_hash");
-        manifestHash = BigInt(m.layout_hash);
+        mHash = BigInt(m.layout_hash);
       } catch (err) { return slotErr("LAYOUT_HASH", String(err)); }
-
       if ((ex.abi_version() | 0) !== ADSP_ABI || m.abi_version !== ADSP_ABI) return slotErr("ABI", "ABI version mismatch");
-      if (BigInt.asUintN(64, ex.layout_hash()) !== manifestHash) return slotErr("LAYOUT_HASH", "module layout_hash does not match manifest");
+      if (BigInt.asUintN(64, ex.layout_hash()) !== mHash) return slotErr("LAYOUT_HASH", "module layout_hash does not match manifest");
       const wo = m.wasm_offsets;
       if ((ex.slab_offset() >>> 0) !== m.slab_offset || (ex.slab_bytes() >>> 0) !== m.slab_bytes ||
           (ex.max_frames() | 0) !== m.max_frames || (ex.channels_in() | 0) !== m.channels_in ||
           (ex.channels_out() | 0) !== m.channels_out || (ex.latency_frames() | 0) !== m.latency_frames ||
           (ex.ring_capacity() >>> 0) !== m.ring_cap || (ex.mailbox_offset() >>> 0) !== wo.mailbox)
         return slotErr("GETTER_MISMATCH", "module scalar getters disagree with manifest");
-
       const chIn = m.channels_in, chOut = m.channels_out, inAddrs = new Uint32Array(chIn), outAddrs = new Uint32Array(chOut);
       for (let i = 0; i < chIn; i++) if ((inAddrs[i] = ex.io_in_offset(i) >>> 0) !== wo.io_in[i]) return slotErr("IO_IN_ADDR", `io_in_offset(${i}) mismatch`);
       for (let i = 0; i < chOut; i++) if ((outAddrs[i] = ex.io_out_offset(i) >>> 0) !== wo.io_out[i]) return slotErr("IO_OUT_ADDR", `io_out_offset(${i}) mismatch`);
-
-      const nTables = isArr(m.tables) ? m.tables.length : 0;
-      if (m.table_count !== nTables || !isArr(wo.table_stage) || wo.table_stage.length !== nTables)
-        return slotErr("TABLE_META", "manifest table metadata mismatch");
-      for (let t = 0; t < nTables; t++) {
-        const off = ex.table_stage_offset(t) >>> 0, mOff = wo.table_stage[t], tb = m.tables[t];
-        if (off !== mOff || !tb || tb.id !== t || tb.stage_offset !== mOff || !isInt(tb.length) || tb.length <= 0 ||
-            (off & 3) !== 0 || off + tb.length * 4 > buf.byteLength)
+      const nT = isArr(m.tables) ? m.tables.length : 0;
+      if (m.table_count !== nT || !isArr(wo.table_stage) || wo.table_stage.length !== nT) return slotErr("TABLE_META", "manifest table metadata mismatch");
+      for (let t = 0; t < nT; t++) {
+        const off = ex.table_stage_offset(t) >>> 0, mo = wo.table_stage[t], tb = m.tables[t];
+        if (off !== mo || !tb || tb.id !== t || tb.stage_offset !== mo || !isInt(tb.length) || tb.length <= 0 || (off & 3) !== 0 || off + tb.length * 4 > buf.byteLength)
           return slotErr("TABLE_STAGE_ADDR", `table_stage_offset(${t}) mismatch or out of bounds`);
       }
-
-      const nBanks = isArr(m.banks) ? m.banks.length : 0;
-      if (m.bank_count !== nBanks || !isArr(wo.bank_stage) || wo.bank_stage.length !== nBanks)
-        return slotErr("BANK_META", "manifest bank metadata mismatch");
-      for (let b = 0; b < nBanks; b++) {
-        const off = ex.bank_stage_offset(b) >>> 0, mOff = wo.bank_stage[b], bk = m.banks[b];
+      const nB = isArr(m.banks) ? m.banks.length : 0;
+      if (m.bank_count !== nB || !isArr(wo.bank_stage) || wo.bank_stage.length !== nB) return slotErr("BANK_META", "manifest bank metadata mismatch");
+      for (let b = 0; b < nB; b++) {
+        const off = ex.bank_stage_offset(b) >>> 0, mo = wo.bank_stage[b], bk = m.banks[b];
         if (!bk || typeof bk.partial !== "boolean") return slotErr("BANK_META", `invalid bank[${b}] partial flag (must be boolean)`);
-        if (off !== mOff || bk.id !== b || !isInt(bk.size) || bk.size <= 0 ||
-            !isInt(bk.unit_size) || bk.unit_size <= 0 || (off & 7) !== 0 || off + bk.size * 8 > buf.byteLength)
+        if (off !== mo || bk.id !== b || !isInt(bk.size) || bk.size <= 0 || !isInt(bk.unit_size) || bk.unit_size <= 0 || (off & 7) !== 0 || off + bk.size * 8 > buf.byteLength)
           return slotErr("BANK_STAGE_ADDR", `bank_stage_offset(${b}) mismatch or out of bounds`);
       }
       const slotManifest = { ...m, banks: freezeBanks(m.banks) }, maxFrames = m.max_frames;
       if (maxFrames < qSize) return slotErr("QUANTUM_SIZE", `max_frames (${maxFrames}) < renderQuantumSize (${qSize})`);
       const irc = ex.init(sr) | 0;
       if (irc !== ADSP_OK) return slotErr("INIT", `kernel init(${sr}) failed with rc=${irc}`);
-      const setupErr = this._applySetupSlot(ex, buf, m, po);
-      if (setupErr) return setupErr;
-
-      const nParams = isInt(m.param_count) && m.param_count > 0 ? m.param_count : 0;
-      const paramVals = new Float64Array(nParams), paramHas = new Uint8Array(nParams);
-      if (isArr(po.setupParams)) for (const sp of po.setupParams) if (sp && sp.id >= 0 && sp.id < nParams) { paramVals[sp.id] = sp.value; paramHas[sp.id] = 1; }
+      const sErr = this._applySetupSlot(ex, buf, m, po);
+      if (sErr) return sErr;
+      const nP = isInt(m.param_count) && m.param_count > 0 ? m.param_count : 0;
+      const paramVals = new Float64Array(nP), paramHas = new Uint8Array(nP);
+      if (isArr(po.setupParams)) for (const sp of po.setupParams) if (sp && sp.id >= 0 && sp.id < nP) { paramVals[sp.id] = sp.value; paramHas[sp.id] = 1; }
 
       const prodIdx = (m.slab_offset + m.header_offsets.prod) >>> 2;
       let cursors = null, valid;
@@ -321,25 +305,23 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
           viewFrames: qSize, maxFrames, latencyFrames: m.latency_frames | 0, ringCap: m.ring_cap, groupCap: m.group_cap | 0,
           prodIdx, consIdx: (m.slab_offset + m.header_offsets.cons) >>> 2,
           mbBase: m.wasm_offsets.mailbox, ringBase: m.wasm_offsets.ring, ringMask: m.ring_cap - 1,
-          bus, lead: 0, paramVals, paramHas,
+          bus, lead: 0, paramVals, pvU16: new Uint16Array(paramVals.buffer), paramHas,
         },
       };
     }
 
     _initFromOptions(po) {
-      const qSize = isInt(po?.renderQuantumSize) && po.renderQuantumSize > 0 ? po.renderQuantumSize : 128, sr = getSampleRate();
+      const qSz = isInt(po?.renderQuantumSize) && po.renderQuantumSize > 0 ? po.renderQuantumSize : 128, sr = getSampleRate();
       if (!isInt(sr) || sr <= 0) return this._failStart("INIT", `unsupported non-integer sampleRate (${sr})`);
-      const rackMode = Boolean(po?.rackMode), latBad = (v) => !isInt(v) || v < 0 || v > ADSP_RACK_LATENCY;
-      if (rackMode && po?.manifest && latBad(po.manifest.latency_frames))
-        return this._failStart("RACK_LATENCY", `initial latency_frames (${po.manifest.latency_frames}) exceeds L_rack (${ADSP_RACK_LATENCY})`);
-      const res = this._instantiateSlot(po, sr, qSize);
+      const rm = Boolean(po?.rackMode), bad = (v) => !isInt(v) || v < 0 || v > ADSP_RACK_LATENCY;
+      if (rm && po?.manifest && bad(po.manifest.latency_frames)) return this._failStart("RACK_LATENCY", `initial latency_frames (${po.manifest.latency_frames}) exceeds L_rack (${ADSP_RACK_LATENCY})`);
+      const res = this._instantiateSlot(po, sr, qSz);
       if (!res.ok) return this._failStart(res.code, res.message);
       const s = res.slot;
-      if (rackMode && latBad(s.latencyFrames))
-        return this._failStart("RACK_LATENCY", `initial latency_frames (${s.latencyFrames}) exceeds L_rack (${ADSP_RACK_LATENCY})`);
+      if (rm && bad(s.latencyFrames)) return this._failStart("RACK_LATENCY", `initial latency_frames (${s.latencyFrames}) exceeds L_rack (${ADSP_RACK_LATENCY})`);
       this._sampleRate = sr; this._applyActiveSlot(s);
-      this._pendingGap = true; this._lastValidGen = -1; this._grantOut = false; this._rackMode = rackMode;
-      if (rackMode) {
+      this._pendingGap = true; this._lastValidGen = -1; this._grantOut = false; this._rackMode = rm;
+      if (rm) {
         const mk = (n) => Array.from({ length: s.manifest.channels_out }, () => new Float32Array(n));
         this._compA = mk(ADSP_RACK_LATENCY); this._compB = mk(ADSP_RACK_LATENCY);
         this._scratchA = mk(s.maxFrames); this._scratchB = mk(s.maxFrames);
@@ -347,12 +329,9 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
         this._fadeTable = buildSwapFadeTable();
       }
       this._ready = true;
-      const readyMsg = {
-        type: "ready", variant: s.variant, sampleRate: sr, maxFrames: s.maxFrames,
-        latencyFrames: rackMode ? ADSP_RACK_LATENCY : s.latencyFrames, rackMode,
-      };
-      if (s.variant === "shared") readyMsg.memoryBuffer = s.memBuf;
-      this.port.postMessage(readyMsg);
+      const msg = { type: "ready", variant: s.variant, sampleRate: sr, maxFrames: s.maxFrames, latencyFrames: rm ? ADSP_RACK_LATENCY : s.latencyFrames, rackMode: rm };
+      if (s.variant === "shared") msg.memoryBuffer = s.memBuf;
+      this.port.postMessage(msg);
       if (s.variant !== "shared") this._maybeGrant();
     }
 
@@ -363,7 +342,7 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
       this._maxFrames = s.maxFrames; this._ringCap = s.ringCap; this._groupCap = s.groupCap;
       this._prodIdx = s.prodIdx; this._consIdx = s.consIdx; this._mbBase = s.mbBase;
       this._ringBase = s.ringBase; this._ringMask = s.ringMask; this._bus = s.bus; this._lead = s.lead;
-      this._paramVals = s.paramVals; this._paramHas = s.paramHas; this._rtI32[HAS_SHADOW] = 0;
+      this._paramVals = s.paramVals; this._pvU16 = s.pvU16 || (s.paramVals ? (s.pvU16 = new Uint16Array(s.paramVals.buffer)) : null); this._paramHas = s.paramHas; this._rtI32[HAS_SHADOW] = 0;
       this._cursors = s.cursors; this._grantMsg.slots = s.groupCap;
     }
 
@@ -379,18 +358,18 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
           if (rc !== ADSP_OK) return slotErr("SETUP_PARAM", `param_set(${sp.id}) failed rc=${rc}`);
         }
       }
-      const st = (items, code, label, cname, count, meta, offs, lk, vk, eb, Ctor, commit) => {
-        if (items == null) return null;
-        if (!isArr(items)) return slotErr(code, `${label} must be an array`);
-        for (let i = 0; i < items.length; i++) {
-          const it = items[i];
-          if (!it || !isInt(it.id) || it.id < 0 || it.id >= count) return slotErr(code, `invalid ${label}[${i}] id`);
+      const st = (xs, code, lbl, cn, cnt, meta, offs, lk, vk, eb, Ctor, fn) => {
+        if (xs == null) return null;
+        if (!isArr(xs)) return slotErr(code, `${lbl} must be an array`);
+        for (let i = 0; i < xs.length; i++) {
+          const it = xs[i];
+          if (!it || !isInt(it.id) || it.id < 0 || it.id >= cnt) return slotErr(code, `invalid ${lbl}[${i}] id`);
           const need = meta[it.id][lk], vals = it[vk], off = offs[it.id];
-          if (!vals || typeof vals.length !== "number" || vals.length !== need) return slotErr(code, `${label}[${i}] length mismatch`);
-          if ((off & (eb - 1)) || off + need * eb > buf.byteLength) return slotErr(code, `${label}[${i}] stage out of bounds`);
+          if (!vals || typeof vals.length !== "number" || vals.length !== need) return slotErr(code, `${lbl}[${i}] length mismatch`);
+          if ((off & (eb - 1)) || off + need * eb > buf.byteLength) return slotErr(code, `${lbl}[${i}] stage out of bounds`);
           new Ctor(buf, off, need).set(vals);
-          const rc = commit(it.id, need) | 0;
-          if (rc !== ADSP_OK) return slotErr(code, `${cname}(${it.id}) failed rc=${rc}`);
+          const rc = fn(it.id, need) | 0;
+          if (rc !== ADSP_OK) return slotErr(code, `${cn}(${it.id}) failed rc=${rc}`);
         }
         return null;
       };
@@ -413,9 +392,7 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
     }
 
     _maybeGrant() {
-      if (!this._disposed && this._ready && this._variant === "unshared" && !this._grantOut && this._freeSlots() >= this._groupCap) {
-        this._grantOut = true; this.port.postMessage(this._grantMsg);
-      }
+      if (!this._disposed && this._ready && this._variant === "unshared" && !this._grantOut && this._freeSlots() >= this._groupCap) { this._grantOut = true; this.port.postMessage(this._grantMsg); }
     }
 
     _onMessage(msg) {
@@ -427,8 +404,7 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
           currentFrame: getCurrentFrame(), disposed: this._disposed, rackMode: this._rackMode,
           swapCount: this.swapCount, rejectedSwaps: this.rejectedSwaps, swapActive: this._slotB !== null,
           activeLatencyFrames: this._manifest ? (this._manifest.latency_frames | 0) : -1,
-        });
-        return;
+        }); return;
       }
       if (this._disposed) return;
       if (msg.type === "dispose") {
@@ -439,10 +415,7 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
       else if (msg.type === "answer" && this._variant === "unshared" && this._ready) this._handleAnswer(msg.events);
     }
 
-    _rejectSwap(swapId, code, message) {
-      this.rejectedSwaps++;
-      this.port.postMessage({ type: "swap_rejected", swapId, code, message });
-    }
+    _rejectSwap(swapId, code, message) { this.rejectedSwaps++; this.port.postMessage({ type: "swap_rejected", swapId, code, message }); }
 
     _handleSwap(msg) {
       const swapId = msg.swapId ?? 0, rej = (c, m) => this._rejectSwap(swapId, c, m);
@@ -455,98 +428,77 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
         if (mB.channels_in !== mA.channels_in) return rej("CHANNELS_IN", `channels_in mismatch (${mB.channels_in} !== ${mA.channels_in})`);
         if (mB.channels_out !== mA.channels_out) return rej("CHANNELS_OUT", `channels_out mismatch (${mB.channels_out} !== ${mA.channels_out})`);
         if (mB.max_frames !== mA.max_frames) return rej("MAX_FRAMES", `max_frames mismatch (${mB.max_frames} !== ${mA.max_frames})`);
-        if (!isInt(mB.latency_frames) || mB.latency_frames < 0 || mB.latency_frames > ADSP_RACK_LATENCY)
-          return rej("RACK_LATENCY", `latency_frames (${mB.latency_frames}) exceeds L_rack (${ADSP_RACK_LATENCY})`);
-        const inVariant = msg.variant === "shared" ? "shared" : "unshared";
-        if (inVariant !== this._variant) return rej("VARIANT", `variant mismatch (${inVariant} !== ${this._variant})`);
+        if (!isInt(mB.latency_frames) || mB.latency_frames < 0 || mB.latency_frames > ADSP_RACK_LATENCY) return rej("RACK_LATENCY", `latency_frames (${mB.latency_frames}) exceeds L_rack (${ADSP_RACK_LATENCY})`);
+        const inV = msg.variant === "shared" ? "shared" : "unshared";
+        if (inV !== this._variant) return rej("VARIANT", `variant mismatch (${inV} !== ${this._variant})`);
         if (!busesMatch(mA.buses, mB.buses)) return rej("BUS_LAYOUT", "incoming bus layout does not match active slot");
-        if (!(msg.wasmModule instanceof WebAssembly.Module))
-          return rej("WASM_MODULE", "swap requires pre-compiled WebAssembly.Module (sync compile on audio thread forbidden)");
-
+        if (!(msg.wasmModule instanceof WebAssembly.Module)) return rej("WASM_MODULE", "swap requires pre-compiled WebAssembly.Module (sync compile on audio thread forbidden)");
         const res = this._instantiateSlot(msg, this._sampleRate, this._viewFrames || 128);
         if (!res.ok) return rej(res.code, res.message);
         const sb = res.slot;
-        if (sb.latencyFrames < 0 || sb.latencyFrames > ADSP_RACK_LATENCY)
-          return rej("RACK_LATENCY", `module latency_frames (${sb.latencyFrames}) exceeds L_rack (${ADSP_RACK_LATENCY})`);
+        if (sb.latencyFrames < 0 || sb.latencyFrames > ADSP_RACK_LATENCY) return rej("RACK_LATENCY", `module latency_frames (${sb.latencyFrames}) exceeds L_rack (${ADSP_RACK_LATENCY})`);
 
         // O(P_A + P_B) parameter map & snapshot replication to slot B.
-        const nParamsA = this._paramHas ? this._paramHas.length : 0, paramMapAtoB = new Int32Array(nParamsA).fill(-1);
+        const nA = this._paramHas ? this._paramHas.length : 0, pMap = new Int32Array(nA).fill(-1), nB = sb.paramHas.length;
         if (isArr(mA.params) && isArr(mB.params)) {
-          const bByName = new Map();
-          for (const pB of mB.params)
-            if (pB && typeof pB.name === "string" && !bByName.has(pB.name) && isInt(pB.id) && pB.id >= 0 && pB.id < sb.paramHas.length) bByName.set(pB.name, pB.id);
-          for (const pA of mA.params)
-            if (pA && typeof pA.name === "string" && isInt(pA.id) && pA.id >= 0 && pA.id < nParamsA && bByName.has(pA.name)) paramMapAtoB[pA.id] = bByName.get(pA.name);
+          const bMap = new Map();
+          for (const q of mB.params) if (q && typeof q.name === "string" && !bMap.has(q.name) && isInt(q.id) && q.id >= 0 && q.id < nB) bMap.set(q.name, q.id);
+          for (const q of mA.params) if (q && typeof q.name === "string" && isInt(q.id) && q.id >= 0 && q.id < nA && bMap.has(q.name)) pMap[q.id] = bMap.get(q.name);
         } else if (mA.layout_hash === mB.layout_hash && mA.param_count === mB.param_count) {
-          for (let id = 0, lim = Math.min(nParamsA, sb.paramHas.length); id < lim; id++) paramMapAtoB[id] = id;
+          for (let id = 0, lim = Math.min(nA, nB); id < lim; id++) pMap[id] = id;
         }
         if (msg.replicateParams !== false) {
-          for (let aId = 0; aId < nParamsA; aId++) {
-            const bId = paramMapAtoB[aId];
-            if (bId >= 0 && this._paramHas[aId] && sb.paramHas[bId] === 0 && Number.isFinite(this._paramVals[aId]) &&
-                (sb.ex.param_set(bId, this._paramVals[aId]) | 0) === ADSP_OK) { sb.paramVals[bId] = this._paramVals[aId]; sb.paramHas[bId] = 1; }
+          for (let i = 0; i < nA; i++) {
+            const bId = pMap[i], v = this._paramVals[i];
+            if (bId >= 0 && this._paramHas[i] && sb.paramHas[bId] === 0 && Number.isFinite(v) && (sb.ex.param_set(bId, v) | 0) === ADSP_OK) { sb.paramVals[bId] = v; sb.paramHas[bId] = 1; }
           }
         }
-
-        const nBanksA = isInt(mA.bank_count) && mA.bank_count > 0 ? mA.bank_count : 0;
-        const bankMapAtoB = buildStrictBankMap(mA.banks, mB.banks, nBanksA, mB.bank_count | 0);
-
+        const nBA = isInt(mA.bank_count) && mA.bank_count > 0 ? mA.bank_count : 0;
+        const bankMap = buildStrictBankMap(mA.banks, mB.banks, nBA, mB.bank_count | 0);
         if (this._variant === "shared") {
           const cap = this._ringCap;
-          if (!(this._mirrorPoolA?.length >= cap && this._mirrorPoolB?.length >= cap && this._mirrorMem?.length >= cap)) {
-            const poolA = Array.from({ length: cap }, () => ({ kind: 0, flags: 0, target: 0, when: 0, stamp: 0, tag: 0, group: 0, value: 0 }));
-            const poolB = Array.from({ length: cap }, () => ({ kind: 0, flags: 0, target: 0, when: 0, group: 0, value: 0 }));
-            const mem = new Int32Array(cap);
-            this._mirrorPoolA = poolA; this._mirrorPoolB = poolB; this._mirrorMem = mem;
+          if (!(this._mirrorPoolA?.length >= cap && this._mirrorPoolB?.length >= cap && this._mirrorMem?.length >= cap &&
+                this._mirrorAux?.length >= (cap << 1) && this._mirrorVal?.length >= (cap << 3))) {
+            const mk = () => ({ kind: 0, flags: 0, target: 0, when: 0, group: 0, value: 0 });
+            const pA = Array.from({ length: cap }, mk), pB = Array.from({ length: cap }, mk);
+            const mem = new Int32Array(cap), aux = new Int32Array(cap << 1), val = new Uint16Array(cap << 3);
+            this._mirrorPoolA = pA; this._mirrorPoolB = pB; this._mirrorMem = mem; this._mirrorAux = aux; this._mirrorVal = val;
           }
           this._rtI32[MIRROR] = Atomics.load(this._hdrI32, this._consIdx);
         }
-
         for (let c = 0; c < this._compB.length; c++) this._compB[c].fill(0);
         this._compWpB = 0; this._delayB = ADSP_RACK_LATENCY - sb.latencyFrames;
-        this._paramMapAtoB = paramMapAtoB; this._bankMapAtoB = bankMapAtoB;
+        this._paramMapAtoB = pMap; this._bankMapAtoB = bankMap;
         this._swapId = swapId; this._swapPrerollLeft = ADSP_RACK_LATENCY; this._swapFadePos = 0;
         this._slotB = sb; // Publish only after setup succeeds.
         this.port.postMessage({ type: "swap_accepted", swapId, latencyFrames: sb.latencyFrames,
           rackLatency: ADSP_RACK_LATENCY, memoryBuffer: sb.variant === "shared" ? sb.memBuf : null });
-      } catch (err) {
-        this._clearSwapState(); rej("EXCEPTION", String(err));
-      }
+      } catch (err) { this._clearSwapState(); rej("EXCEPTION", String(err)); }
     }
 
     _replicateEventsToSlotB(snap) {
       const sb = this._slotB;
       if (!sb || sb.variant !== "unshared") return;
-      const mA = this._manifest, mB = sb.manifest, pMap = this._paramMapAtoB, bMap = this._bankMapAtoB, mapped = [];
+      const mA = this._manifest, mB = sb.manifest, pMap = this._paramMapAtoB, bMap = this._bankMapAtoB, out = [];
       const mk = (kind, flags, target, offset, group, value) => ({ kind, flags, target, offset, group, value });
       for (let si = 0; si < snap.length;) {
         const sz = classifyEventUnit(mA, snap, si, true);
         if (sz <= 0) break;
         const h = snap[si];
         if (h.kind === EV_PARAM_GROUP) {
-          const members = [];
-          for (let j = 1; j < sz; j++) {
-            const m = snap[si + j];
-            if (pMap && m.target >= 0 && m.target < pMap.length && pMap[m.target] >= 0)
-              members.push(mk(EV_PARAM, EV_FLAG_MEMBER, pMap[m.target], m.offset, 0, m.value));
-          }
-          if (members.length === 1) {
-            const m0 = members[0];
-            mapped.push(mk(EV_PARAM, EV_FLAG_SINGLE, m0.target, m0.offset, 0, m0.value));
-          } else if (members.length > 1) {
-            mapped.push(mk(EV_PARAM_GROUP, EV_FLAG_HEAD, h.target, h.offset, members.length + 1, h.value));
-            for (const mm of members) mapped.push(mm);
-          }
+          const ms = [];
+          for (let j = 1; j < sz; j++) { const m = snap[si + j]; if (pMap && m.target >= 0 && m.target < pMap.length && pMap[m.target] >= 0) ms.push(mk(EV_PARAM, EV_FLAG_MEMBER, pMap[m.target], m.offset, 0, m.value)); }
+          if (ms.length === 1) { const m0 = ms[0]; out.push(mk(EV_PARAM, EV_FLAG_SINGLE, m0.target, m0.offset, 0, m0.value)); }
+          else if (ms.length > 1) { out.push(mk(EV_PARAM_GROUP, EV_FLAG_HEAD, h.target, h.offset, ms.length + 1, h.value)); for (const mm of ms) out.push(mm); }
         } else if (h.kind === EV_PARAM) {
-          if (pMap && h.target >= 0 && h.target < pMap.length && pMap[h.target] >= 0)
-            mapped.push(mk(EV_PARAM, EV_FLAG_SINGLE, pMap[h.target], h.offset, 0, h.value));
+          if (pMap && h.target >= 0 && h.target < pMap.length && pMap[h.target] >= 0) out.push(mk(EV_PARAM, EV_FLAG_SINGLE, pMap[h.target], h.offset, 0, h.value));
         } else if (h.kind === EV_BANK && bMap && h.target >= 0 && h.target < bMap.length && bMap[h.target] >= 0) {
-          mapped.push(mk(h.kind, h.flags, bMap[h.target], h.offset, h.group, h.value));
-          for (let j = 1; j < sz; j++) mapped.push(snap[si + j]);
+          out.push(mk(h.kind, h.flags, bMap[h.target], h.offset, h.group, h.value));
+          for (let j = 1; j < sz; j++) out.push(snap[si + j]);
         }
         si += sz;
       }
-      if (mapped.length && validateEventBatch(mB, mapped, true) === ADSP_OK) this._pushRelative(mapped, sb);
+      if (out.length && validateEventBatch(mB, out, true) === ADSP_OK) this._pushRelative(out, sb);
     }
 
     // Publish a validated unshared batch. Update lead and parameter shadows only on success.
@@ -593,11 +545,12 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
       if (n < 0 || n > this._ringCap) { cursor = consA; n = (prodA - cursor) | 0; }
       if (n <= 0 || n > this._ringCap) return;
       const dvA = this._mbDv, rBase = this._ringBase, rMask = this._ringMask, pv = this._paramVals, ph = this._paramHas;
+      const pvU16 = this._pvU16?.buffer === pv.buffer ? this._pvU16 : (this._pvU16 = new Uint16Array(pv.buffer));
       for (let k = 0; k < n; k++) {
         const off = rBase + ((cursor + k) & rMask) * ADSP_EV_STRIDE;
         if (dvA.getUint16(off, true) !== EV_PARAM) continue;
         const tgt = dvA.getInt32(off + 4, true);
-        if (tgt >= 0 && tgt < pv.length) { pv[tgt] = dvA.getFloat64(off + 16, true); ph[tgt] = 1; }
+        if (tgt >= 0 && tgt < pv.length) { rdF64(dvA, off + 16, pvU16, tgt << 2); ph[tgt] = 1; }
       }
       rt[SHADOW] = prodA; rt[HAS_SHADOW] = 1;
     }
@@ -610,16 +563,17 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
       if (n < 0 || n > this._ringCap) { cursor = consA; n = (prodA - cursor) | 0; }
       if (n <= 0 || n > this._ringCap) return;
 
-      const dvA = this._mbDv, rBaseA = this._ringBase, rMaskA = this._ringMask;
+      const dvA = this._mbDv, rBaseA = this._ringBase, rMaskA = this._ringMask, cap = this._ringCap, bOff = cap << 2;
       const poolA = this._mirrorPoolA, poolB = this._mirrorPoolB, memBuf = this._mirrorMem;
-      // Pass small keys to helpers: run start for equal stamps in contiguous groups, record index for opaque tags.
+      const aux = this._mirrorAux?.length >= (cap << 1) ? this._mirrorAux : (this._mirrorAux = new Int32Array(cap << 1));
+      const mv = this._mirrorVal?.length >= (cap << 3) ? this._mirrorVal : (this._mirrorVal = new Uint16Array(cap << 3));
       for (let k = 0; k < n; k++) {
         const off = rBaseA + ((cursor + k) & rMaskA) * ADSP_EV_STRIDE, rec = poolA[k];
         rec.kind = dvA.getUint16(off, true); rec.flags = dvA.getUint16(off + 2, true);
-        rec.stamp = dvA.getInt32(off + 8, true); rec.tag = dvA.getInt32(off + 4, true);
-        rec.when = k > 0 && rec.stamp === poolA[k - 1].stamp ? poolA[k - 1].when : k;
-        rec.target = rec.kind === EV_PARAM_GROUP ? k : rec.tag;
-        rec.group = dvA.getInt32(off + 12, true); rec.value = dvA.getFloat64(off + 16, true);
+        aux[k] = dvA.getInt32(off + 8, true); aux[cap + k] = dvA.getInt32(off + 4, true);
+        rec.when = k > 0 && aux[k] === aux[k - 1] ? poolA[k - 1].when : k;
+        rec.target = rec.kind === EV_PARAM_GROUP ? k : aux[cap + k];
+        rec.group = dvA.getInt32(off + 12, true); rdF64(dvA, off + 16, mv, k << 2);
       }
 
       const mA = this._manifest, mB = sb.manifest, pMap = this._paramMapAtoB, bMap = this._bankMapAtoB;
@@ -642,22 +596,22 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
           }
           const grouped = mCnt > 1 && mCnt + 1 <= gbB;
           if (outCnt + mCnt + (grouped ? 1 : 0) <= poolB.length) {
-            if (grouped) setPoolEvent(poolB, outCnt++, head, EV_FLAG_HEAD, head.target, mCnt + 1);
+            if (grouped) setPoolEvent(poolB, mv, bOff, outCnt++, si, head, EV_FLAG_HEAD, head.target, mCnt + 1);
             for (let j = 0; j < mCnt; j++) {
-              const m = poolA[memBuf[j]];
-              setPoolEvent(poolB, outCnt++, m, grouped ? EV_FLAG_MEMBER : EV_FLAG_SINGLE, pMap[m.target], 0);
+              const mi = memBuf[j], m = poolA[mi];
+              setPoolEvent(poolB, mv, bOff, outCnt++, mi, m, grouped ? EV_FLAG_MEMBER : EV_FLAG_SINGLE, pMap[m.target], 0);
             }
           }
         } else if (head.kind === EV_PARAM) {
           if (pMap && head.target >= 0 && head.target < pMap.length && pMap[head.target] >= 0 && outCnt < poolB.length)
-            setPoolEvent(poolB, outCnt++, head, EV_FLAG_SINGLE, pMap[head.target], 0);
+            setPoolEvent(poolB, mv, bOff, outCnt++, si, head, EV_FLAG_SINGLE, pMap[head.target], 0);
         } else if (head.kind === EV_BANK) {
           if (bMap && head.target >= 0 && head.target < bMap.length && bMap[head.target] >= 0 && outCnt + sz <= poolB.length) {
             const baseOut = outCnt;
-            setPoolEvent(poolB, outCnt++, head, head.flags, bMap[head.target], head.group);
+            setPoolEvent(poolB, mv, bOff, outCnt++, si, head, head.flags, bMap[head.target], head.group);
             for (let j = 1; j < sz; j++) {
-              const s = poolA[si + j];
-              setPoolEvent(poolB, outCnt++, s, s.flags, s.target, s.group);
+              const sj = si + j, s = poolA[sj];
+              setPoolEvent(poolB, mv, bOff, outCnt++, sj, s, s.flags, s.target, s.group);
             }
             if (classifyEventUnit(mB, poolB, baseOut, false, outCnt) !== sz) outCnt = baseOut;
           }
@@ -669,15 +623,15 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
       this._readCursors(sb);
       const prodB = rt[PROD], usedB = (prodB - rt[CONS]) | 0;
       if (usedB < 0 || sb.ringCap - usedB < outCnt) return;
+      const pvB = sb.paramVals, pvU16B = sb.pvU16?.buffer === pvB.buffer ? sb.pvU16 : (sb.pvU16 = new Uint16Array(pvB.buffer));
       for (let k = 0; k < outCnt; k++) {
-        const e = poolB[k], dv = sb.mbDv, o = sb.ringBase + ((prodB + k) & sb.ringMask) * ADSP_EV_STRIDE;
-        const delta = (poolA[e.when].stamp - posA) | 0, when = (posB + (delta > 0 ? delta : 0)) | 0;
+        const e = poolB[k], dv = sb.mbDv, o = sb.ringBase + ((prodB + k) & sb.ringMask) * ADSP_EV_STRIDE, vi = bOff + (k << 2);
+        const delta = (aux[e.when] - posA) | 0, when = (posB + (delta > 0 ? delta : 0)) | 0;
         dv.setUint16(o, e.kind, true); dv.setUint16(o + 2, e.flags, true);
-        if (e.kind === EV_PARAM_GROUP) dv.setInt32(o + 4, poolA[e.target].tag, true);
-        else dv.setInt32(o + 4, e.target, true);
-        dv.setInt32(o + 8, when, true); dv.setInt32(o + 12, e.group, true); dv.setFloat64(o + 16, e.value, true);
-        if (e.kind === EV_PARAM && e.target >= 0 && e.target < sb.paramVals.length) {
-          sb.paramVals[e.target] = e.value; sb.paramHas[e.target] = 1;
+        dv.setInt32(o + 4, e.kind === EV_PARAM_GROUP ? aux[cap + e.target] : e.target, true);
+        dv.setInt32(o + 8, when, true); dv.setInt32(o + 12, e.group, true); wrF64(dv, o + 16, mv, vi);
+        if (e.kind === EV_PARAM && e.target >= 0 && e.target < pvB.length) {
+          cpF64(pvU16B, e.target << 2, mv, vi); sb.paramHas[e.target] = 1;
         }
       }
       const next = (prodB + outCnt) | 0;
@@ -762,53 +716,47 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
         this.kernelErrors++; if (bus.hasCapture) this._pendingGap = true; zeroAllOutputs(outputs); return true;
       }
 
-      let swappedThisQuantum = false;
+      let swapped = false;
       const outV = this._ioOutViews;
       if (!this._rackMode) {
         for (let b = 0; b < nOutBuses; b++) { const ob = outputs[b], w = outW[b], base = outBase[b]; for (let c = 0; c < w; c++) ob[c].set(outV[base + c]); }
       } else {
         const scrA = this._scratchA, sb = this._slotB;
         this._compWpA = applyCompDelay(outV, this._compA, this._compWpA, this._delayA, scrA, frames);
-        if (sb === null) {
-          copyScratchToOutputs(outputs, outW, outBase, scrA, frames);
-        } else {
+        if (sb === null) copyScratchToOutputs(outputs, outW, outBase, scrA, frames);
+        else {
           for (let i = 0; i < inV.length; i++) sb.ioInViews[i].set(inV[i]);
           const rcB = sb.ex.process(frames) | 0;
           if (rcB < 0) {
             this.kernelErrors++; this._clearSwapState();
-            const abortMsg = this._swapAbortMsg; abortMsg.swapId = this._swapId; abortMsg.rc = rcB;
-            this.port.postMessage(abortMsg); copyScratchToOutputs(outputs, outW, outBase, scrA, frames);
+            const am = this._swapAbortMsg; am.swapId = this._swapId; am.rc = rcB;
+            this.port.postMessage(am); copyScratchToOutputs(outputs, outW, outBase, scrA, frames);
           } else {
-            const scrB = this._scratchB, fadeTbl = this._fadeTable;
-            let preroll = this._swapPrerollLeft, fadePos = this._swapFadePos;
+            const scrB = this._scratchB, fTbl = this._fadeTable;
+            let pr = this._swapPrerollLeft, fp = this._swapFadePos;
             this._compWpB = applyCompDelay(sb.ioOutViews, this._compB, this._compWpB, this._delayB, scrB, frames);
             for (let i = 0; i < frames; i++) {
               let mode = 2, wt = 0;
-              if (preroll > 0) { mode = 0; preroll--; }
-              else if (fadePos < ADSP_SWAP_FADE_FRAMES) { mode = 1; wt = fadeTbl[fadePos++]; }
+              if (pr > 0) { mode = 0; pr--; } else if (fp < ADSP_SWAP_FADE_FRAMES) { mode = 1; wt = fTbl[fp++]; }
               const omw = 1.0 - wt;
               for (let b = 0; b < nOutBuses; b++) {
                 const ob = outputs[b], w = outW[b], base = outBase[b];
-                for (let c = 0; c < w; c++) {
-                  const idx = base + c;
-                  ob[c][i] = mode === 0 ? scrA[idx][i] : mode === 2 ? scrB[idx][i] : omw * scrA[idx][i] + wt * scrB[idx][i];
-                }
+                for (let c = 0; c < w; c++) { const k = base + c; ob[c][i] = mode === 0 ? scrA[k][i] : mode === 2 ? scrB[k][i] : omw * scrA[k][i] + wt * scrB[k][i]; }
               }
             }
-            this._swapPrerollLeft = preroll; this._swapFadePos = fadePos;
+            this._swapPrerollLeft = pr; this._swapFadePos = fp;
             sb.lead = sb.lead > frames ? sb.lead - frames : 0;
-            if (fadePos >= ADSP_SWAP_FADE_FRAMES) {
-              const oldComp = this._compA; this._compA = this._compB; this._compB = oldComp;
+            if (fp >= ADSP_SWAP_FADE_FRAMES) {
+              const oc = this._compA; this._compA = this._compB; this._compB = oc;
               this._compWpA = this._compWpB; this._delayA = this._delayB;
-              this._applyActiveSlot(sb); this._clearSwapState(); swappedThisQuantum = true; this.swapCount++;
-              const doneMsg = this._swapDoneMsg; doneMsg.swapId = this._swapId; doneMsg.latencyFrames = this._manifest.latency_frames | 0;
-              doneMsg.memoryBuffer = this._variant === "shared" ? this._memBuf : null; this.port.postMessage(doneMsg);
+              this._applyActiveSlot(sb); this._clearSwapState(); swapped = true; this.swapCount++;
+              const dm = this._swapDoneMsg; dm.swapId = this._swapId; dm.latencyFrames = this._manifest.latency_frames | 0;
+              dm.memoryBuffer = this._variant === "shared" ? this._memBuf : null; this.port.postMessage(dm);
             }
           }
         }
       }
-
-      if (!swappedThisQuantum) this._lead = this._lead > frames ? this._lead - frames : 0;
+      if (!swapped) this._lead = this._lead > frames ? this._lead - frames : 0;
       if (capValid) { this._lastValidGen = capGen; this._pendingGap = false; }
       if (this._variant === "unshared" && !this._grantOut) this._maybeGrant();
       return true;
