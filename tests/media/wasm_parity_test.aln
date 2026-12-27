@@ -4,11 +4,31 @@
 ;;; under explicit --wasm-max-pages 4096 on pinned Node (v24.19.0) and Bun (1.3.11), comparing canonical
 ;;; UTF-8 SHA-256 transcripts against BOTH live native x86-64 -O2 AND pinned digest constants, plus 4
 ;;; automated negative transport/version self-tests.
-;;; Usage: build/alien-run --lib-dir lib tests/media/wasm_parity_test.aln [--require-wasm-rt] SCRATCH_DIR [ALIEN]
+;;; Usage: build/alien-run --lib-dir lib tests/media/wasm_parity_test.aln [--require-wasm-rt] [--part wasm-a|wasm-b] SCRATCH_DIR [ALIEN]
+;;; Without --part this runs everything in one process. The two parts partition that same work for the
+;;; parallel sections of `make test-lib`: probes alternate between them (adjacent probes compile similar
+;;; modules, so alternating balances compile time), the three probes
+;;; whose artifacts the decode-only isolation check reads stay together in wasm-a with that check, and the
+;;; remaining checks split between the parts. Every run verifies the partition before it compiles anything.
 
 (import sh :as sh)
 (import str :as s)
 (import wasm_web_sdk_checks :as web)
+
+;; Records step in the serial chain's own file under the private step directory a parallel parent
+;; assigned this section, when it assigned one, so the parent can say which probe was running after its
+;; 1,500 s kill. Wasm parity runs one probe at a time, so it shares the runner's "main" worker; parallel
+;; suite children own separate files. The entry point removes the file when the suite ends. Returns 0.
+(def- step! ((step str)) -> i64 (!fs !exec)
+  (let ((d (sh/getenv "ALIEN_PKG_STEP_DIR")))
+    (if (and (stringp d) (fx> (len d) 0))
+      (progn (write-file (sh/path-join d "main.step") (cat step "\n")) 0)
+      0)))
+
+;; Removes the serial chain's step file because this suite ended. Returns 0.
+(def- clear-step! () -> i64 (!fs !fs-ro !exec)
+  (let ((d (sh/getenv "ALIEN_PKG_STEP_DIR")))
+    (if (and (stringp d) (fx> (len d) 0)) (progn (sh/rm-rf (sh/path-join d "main.step")) 0) 0)))
 
 ;; Pinned Node version (Addendum Section 7).
 (def- pinned-node-ver () -> str "v24.19.0")
@@ -794,6 +814,7 @@
     0
     (let* ((p (car ps))
            (tag (nth 0 p))
+           (_ (step! (cat "media wasm32 probe " tag)))
            (imps (nth 1 p))
            (expr (nth 2 p))
            (pinned (nth 3 p))
@@ -957,6 +978,7 @@
   (cond
     ((null args) (reverse acc))
     ((equal (car args) "--require-wasm-rt") (pos-args (cdr args) acc))
+    ((equal (car args) "--part") (pos-args (if (null (cdr args)) nil (cdr (cdr args))) acc))
     (t (pos-args (cdr args) (cons (car args) acc)))))
 
 ;; JS harness verifying H4 Wasm32 camera demo (zero imports, OOB, composed budget, presets, 20-frame 1080p soak).
@@ -1588,13 +1610,124 @@
               (js-args (if r5? (list js ws wn ww want) (list js ws wn want))))
          (finish-check (run-on-engines node-st bun-st js-args (cat kind " wasm32 simd parity ") "" nil) pass-msg))))))
 
+;; The pinned inventory of promoted probe tags, in (promoted-probes) order. Adding, dropping, renaming or
+;; duplicating a probe must update this list in the same change, or the partition check fails before any
+;; compile: a partition built only from the current list would happily cover 36 or 38 probes.
+(def- probe-inventory () -> (list str)
+  (list "png_geom" "png_unfilter" "png_zlib" "png_filter" "png" "webp_lossless" "webp_w7_parity" "webp_w7_soak"
+        "webp_w9_encode" "deflate_w4_parity" "webp_w8_vp8_parity" "deflate_stream" "jpeg_decode" "jpeg_encode"
+        "r4_primitives" "media_geom" "media_frame" "media_row" "media_yuv" "media_lut" "media_resize"
+        "media_filter" "media_pipeline" "media_image" "media_decode" "media_wasm_soak" "w11_decode_splits"
+        "w11_media_decode_core" "w11_media_exif" "w11_webp_lossless_decode" "w11_webp_vp8_enc_bool"
+        "w11_webp_vp8_enc" "w12_webp_anim_enc" "w12_media_meta" "w12_media_tile" "w13_jpeg_thumb" "w14_webp_vp8_tile"))
+
+;; True when xs has no duplicate.
+(def- unique-strs? ((xs (list str))) -> bool
+  (cond ((null xs) t) ((member (car xs) (cdr xs)) nil) (t (unique-strs? (cdr xs)))))
+
+;; True when xs and ys hold the same strings in the same order.
+(def- strs-equal? ((xs (list str)) (ys (list str))) -> bool
+  (cond ((and (null xs) (null ys)) t)
+        ((or (null xs) (null ys)) nil)
+        ((equal (car xs) (car ys)) (strs-equal? (cdr xs) (cdr ys)))
+        (t nil)))
+
+;; Tags of probes ps, in order.
+(def- probe-tags ((ps (list (list str)))) -> (list str)
+  (if (null ps) nil (cons (nth 0 (car ps)) (probe-tags (cdr ps)))))
+
+;; Probe tags whose wasm artifacts the decode-only isolation check reads from the same scratch directory.
+(def- isolation-tags () -> (list str)
+  (list "jpeg_decode" "jpeg_encode" "media_decode"))
+
+;; True when probe p at index i of (promoted-probes) belongs to wasm-a: the isolation trio always does, and
+;; the rest alternate by index. wasm-b is the complement.
+(def- probe-a? ((p (list str)) (i i64)) -> bool
+  (or (if (member (nth 0 p) (isolation-tags)) t nil) (fx= (fxmod i 2) 0)))
+
+;; Probes of ps (starting at index i) selected by part: every probe for "", else one side of the partition.
+(def- filter-probes ((ps (list (list str))) (i i64) (part str) (acc (list (list str)))) -> (list (list str))
+  (if (null ps)
+    (reverse acc)
+    (filter-probes (cdr ps) (fx+ i 1) part
+      (if (cond ((equal part "wasm-a") (probe-a? (car ps) i))
+                ((equal part "wasm-b") (not (probe-a? (car ps) i)))
+                (t t))
+        (cons (car ps) acc)
+        acc))))
+
+;; True when some probe of ps carries tag.
+(def- probe-tag? ((ps (list (list str))) (tag str)) -> bool
+  (cond ((null ps) nil) ((equal (nth 0 (car ps)) tag) t) (t (probe-tag? (cdr ps) tag))))
+
+;; 0 when the probes are exactly the pinned inventory with unique tags, wasm-a and
+;; wasm-b cover that inventory exactly once between them, and wasm-a holds the whole isolation trio; else
+;; 1 after printing why. This runs before any compile in every selection, and a failure stops the run.
+(def- probe-partition-check ((ps (list (list str)))) -> i64 !io
+  (let* ((a (filter-probes ps 0 "wasm-a" nil))
+         (b (filter-probes ps 0 "wasm-b" nil))
+         (ok (and (strs-equal? (probe-tags ps) (probe-inventory))
+                  (unique-strs? (probe-tags ps))
+                  (unique-strs? (append (probe-tags a) (probe-tags b)))
+                  (fx= (fx+ (length a) (length b)) (length (probe-inventory)))
+                  (probe-tag? a "jpeg_decode") (probe-tag? a "jpeg_encode") (probe-tag? a "media_decode"))))
+    (if ok
+      (progn (print (cat "[PASS] wasm32 probe partition: wasm-a=" (str (length a)) " wasm-b=" (str (length b))
+                         " of " (str (length ps)) " probes, isolation trio together")) 0)
+      (progn (print "[FAIL] wasm32 probe partition: the probes are not the pinned inventory covered exactly once, isolation trio together") 1))))
+
+;; Checks that follow the probes in wasm-a (and in the whole suite, in this order): decode-only isolation
+;; over the probe artifacts just built, and the deferred-alloc and W4 memory checks. wasm-a also carries
+;; three more probes than wasm-b, so the later checks belong to wasm-b.
+(def- run-extras-a ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !fs-ro !exec)
+  (gate-sum 0
+    (stage (step! "media wasm32 decode-only isolation"))
+    (stage (run-jpeg-dec-isolation-check tmp))
+    (stage (step! "media wasm32 deferred-alloc check"))
+    (stage (run-deferred-512-check alien tmp js node-st bun-st))
+    (stage (step! "media wasm32 W4 memory checks"))
+    (stage (run-w4-mem-checks alien tmp js node-st bun-st))))
+
+;; Checks that follow the probes in wasm-b (and in the whole suite after the wasm-a checks, in this order):
+;; the JPEG 512-page cases and 20-call soak, the H4 camera demo, FFI cstr and pal8 checks, and the R4/R5
+;; SIMD128 parity probes. The web SDK and the negative transport self-tests also belong to wasm-b, and the
+;; entry point runs them next.
+(def- run-extras-b ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !fs-ro !exec)
+  (gate-sum 0
+    (stage (step! "media wasm32 JPEG 512-page checks"))
+    (stage (run-jpeg-w10-512-checks alien tmp js node-st bun-st))
+    (stage (step! "media wasm32 JPEG soak"))
+    (stage (run-jpeg-w10-soak20 alien tmp node-st bun-st))
+    (stage (step! "media wasm32 H4 camera demo"))
+    (stage (run-h4-demo-check alien tmp node-st bun-st))
+    (stage (step! "media wasm32 FFI cstr check"))
+    (stage (run-ffi-cstr-oob-check alien tmp node-st bun-st))
+    (stage (step! "media wasm32 pal8 check"))
+    (stage (run-pal8-notail-check alien tmp node-st bun-st))
+    (stage (step! "media wasm32 SIMD128 parity"))
+    (stage (run-simd-parity-check alien tmp node-st bun-st "r4" (r4-simd-probe-src) nil
+             "[PASS] wasm32 R4 SIMD128 (7 builtins) vs --wasm-no-simd vs native parity + 0xFD check"))
+    (stage (run-simd-parity-check alien tmp node-st bun-st "r5" (r5-simd-probe-src) t
+             "[PASS] wasm32 R5 SIMD128 (5 builtins, per-leaf 0xFD + trap dispatch) vs --wasm-no-simd (web+wasi) vs native"))))
+
+;; The --part value of args: "" when absent, "?" when the flag repeats, lacks a value, or names no part.
+(def- part-arg ((args (list str))) -> str
+  (cond ((null args) "")
+        ((equal (car args) "--part")
+         (if (or (null (cdr args)) (fx> (len (part-arg (cdr (cdr args)))) 0)
+                 (not (member (cadr args) (list "wasm-a" "wasm-b"))))
+           "?"
+           (cadr args)))
+        (t (part-arg (cdr args)))))
+
 ;; Entry point.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
          (req-rt (member "--require-wasm-rt" args))
+         (part (part-arg args))
          (pos (pos-args args nil)))
-    (if (not (or (= (len pos) 1) (= (len pos) 2)))
-      (progn (print-err "usage: wasm_parity_test.aln [--require-wasm-rt] SCRATCH_DIR [ALIEN]") 2)
+    (if (or (not (or (= (len pos) 1) (= (len pos) 2))) (equal part "?"))
+      (progn (print-err "usage: wasm_parity_test.aln [--require-wasm-rt] [--part wasm-a|wasm-b] SCRATCH_DIR [ALIEN]") 2)
       (let* ((tmp (car pos))
              (alien (if (= (len pos) 2) (nth 1 pos) "build/alien"))
              (_ (sh/mkdir-p tmp))
@@ -1604,26 +1737,26 @@
              (bun-st (check-engine "bun" (pinned-bun-ver) (if req-rt t nil)))
              (eng-fail (+ (if (equal (car node-st) "fail") 1 0)
                           (if (equal (car bun-st) "fail") 1 0)))
-             (f-core (gate-sum eng-fail
-                       (stage (run-all-probes alien tmp js node-st bun-st (promoted-probes)))
-                       (stage (run-jpeg-dec-isolation-check tmp))
-                       (stage (run-deferred-512-check alien tmp js node-st bun-st))
-                       (stage (run-w4-mem-checks alien tmp js node-st bun-st))
-                       (stage (run-jpeg-w10-512-checks alien tmp js node-st bun-st))
-                       (stage (run-jpeg-w10-soak20 alien tmp node-st bun-st))
-                       (stage (run-h4-demo-check alien tmp node-st bun-st))
-                       (stage (run-ffi-cstr-oob-check alien tmp node-st bun-st))
-                       (stage (run-pal8-notail-check alien tmp node-st bun-st))
-                       (stage (run-simd-parity-check alien tmp node-st bun-st "r4" (r4-simd-probe-src) nil
-                                "[PASS] wasm32 R4 SIMD128 (7 builtins) vs --wasm-no-simd vs native parity + 0xFD check"))
-                       (stage (run-simd-parity-check alien tmp node-st bun-st "r5" (r5-simd-probe-src) t
-                                "[PASS] wasm32 R5 SIMD128 (5 builtins, per-leaf 0xFD + trap dispatch) vs --wasm-no-simd (web+wasi) vs native"))))
-             (f-websdk-l (if (= eng-fail 0) (web/run-web-sdk-check alien tmp node-st bun-st) (list 0 0)))
-             (f-neg-l (if (= eng-fail 0) (run-neg-selftest alien tmp js node-st bun-st) (list 0 0)))
-             (tot (+ f-core (+ (nth 0 f-websdk-l) (nth 0 f-neg-l)))))
+             (ps (promoted-probes))
+             (f-part (probe-partition-check ps))
+             (f-core (gate-sum (+ eng-fail f-part)
+                       (stage (run-all-probes alien tmp js node-st bun-st (filter-probes ps 0 part nil)))
+                       (stage (if (equal part "wasm-b") 0 (run-extras-a alien tmp js node-st bun-st)))
+                       (stage (if (equal part "wasm-a") 0 (run-extras-b alien tmp js node-st bun-st)))))
+             (f-websdk-l (if (and (= eng-fail 0) (= f-part 0) (not (equal part "wasm-a")))
+                           (progn (step! "media wasm32 web SDK and studio") (web/run-web-sdk-check alien tmp node-st bun-st))
+                           (list 0 0)))
+             (f-neg-l (if (and (= eng-fail 0) (= f-part 0) (not (equal part "wasm-a")))
+                        (progn (step! "media wasm32 negative transport self-tests") (run-neg-selftest alien tmp js node-st bun-st))
+                        (list 0 0)))
+             (tot (+ f-core (+ (nth 0 f-websdk-l) (nth 0 f-neg-l))))
+             (_ (clear-step!)))
         (if (= tot 0)
           (progn
-            (print (cat "MEDIA_WASM_PARITY_ALL_OK modules=49 cells=4 h4=1 websdk="
-                        (if (= (nth 1 f-websdk-l) 1) "rt" "build-only") " neg=4"))
+            (print (cond ((equal part "wasm-a") "MEDIA_WASM_PART_OK wasm-a")
+                         ((equal part "wasm-b")
+                          (cat "MEDIA_WASM_PART_OK wasm-b websdk=" (if (= (nth 1 f-websdk-l) 1) "rt" "build-only")))
+                         (t (cat "MEDIA_WASM_PARITY_ALL_OK modules=49 cells=4 h4=1 websdk="
+                                 (if (= (nth 1 f-websdk-l) 1) "rt" "build-only") " neg=4"))))
             0)
           (progn (print (cat "[FAIL] wasm32 parity: " (str tot) " failure(s)")) 1))))))

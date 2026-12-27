@@ -1,7 +1,13 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tools/scripts
 ;;; tests/media/run_media_tests.aln -- mobile media test runner (design Sections 7.3, 7.5, 9.5, and 10.2 W1).
 ;;; Usage (from the repository root):
-;;;   build/alien-run --lib-dir lib --lib-dir tools/scripts tests/media/run_media_tests.aln [--fast|--full] [--oracles] SCRATCH_DIR [ALIEN]
+;;;   build/alien-run --lib-dir lib --lib-dir tools/scripts tests/media/run_media_tests.aln [--fast|--full] [--oracles] [--part NAME] SCRATCH_DIR [ALIEN]
+;;; Without --part this runs everything below in one process, exactly as `make test-media` always has. The five
+;;; parts (suites-a, suites-b, wasm-a, wasm-b, sdk) partition that same work -- no check moves or drops -- so a
+;;; parallel runner such as `make test-lib` can put each part in its own section and shard instead of timing the
+;;; whole media suite out as one section that shares a small machine with three other sections. A part runs at
+;;; most two suite children at once, because one Alien compile already uses several threads and up to about
+;;; 2 GiB, and it ends with MEDIA_PART_OK <name> in place of MEDIA_TESTS_OK.
 ;;; Tiers: the fast tier is the default (-O2 and -O2 GC64K, 2,000 mutants per codec); --full or MEDIA_TIER=full (an
 ;;; explicit --fast wins) adds -O1, -O1 GC64K, and AArch64 -O2 under qemu-aarch64, and runs the 100,000-mutant tier.
 ;;; Each suite runs in its own child (in parallel, each with an isolated scratch directory) that compiles the suite per
@@ -22,6 +28,24 @@
 (import golden_set :as gs)
 (import sh :as sh)
 (import test_tree :as tt)
+
+;; Records step in worker's own file under the private step directory a parallel parent assigned
+;; this section, when it assigned one. The parent captures this runner's output, so after its 1,500 s kill
+;; those files are the only way to say what was running. Every parallel suite child owns its stem's file
+;; and the serial chain owns "main", so no worker overwrites another; a worker removes its file when its
+;; step ends, which leaves the steps that did not report an end. Returns 0.
+(def- media-step! ((worker str) (step str)) -> i64 (!fs !exec)
+  (let ((d (sh/getenv "ALIEN_PKG_STEP_DIR")))
+    (if (and (stringp d) (fx> (len d) 0))
+      (progn (write-file (sh/path-join d (cat worker ".step")) (cat step "\n")) 0)
+      0)))
+
+;; Removes worker's step file because its step ended. Returns 0.
+(def- clear-media-step! ((worker str)) -> i64 (!fs !fs-ro !exec)
+  (let ((d (sh/getenv "ALIEN_PKG_STEP_DIR")))
+    (if (and (stringp d) (fx> (len d) 0))
+      (progn (sh/rm-rf (sh/path-join d (cat worker ".step"))) 0)
+      0)))
 
 ;; Every tests/media suite with its success marker; check-test-hygiene requires each test file to appear here.
 (def- suites () -> (list (list str))
@@ -46,6 +70,92 @@
         (list "tests/media/gif_bmp_hardening_test.aln" "MEDIA_GIF_BMP_HARDENING_OK")
         (list "tests/media/webp_meta_hardening_test.aln" "MEDIA_WEBP_META_HARDENING_OK")
         (list "tests/media/sdk_contract_test.aln" "MEDIA_SDK_CONTRACT_OK")))
+
+;; Suite stems of part suites-a; suites-b is the complement of (suites), so the two parts cannot drop or
+;; repeat a suite when one is added (a new suite lands in suites-b). The list balances measured compile CPU
+;; time -- compiling is over 90 percent of suite cost -- and puts the 60 s presubmit PNG mutants in suites-a
+;; while the VP8L and JPEG mutants stay in suites-b.
+(def- suites-a-stems () -> (list str)
+  (list "golden_test" "png_mutants_test" "jpeg_enc_test" "webp_vp8_test" "r4_simd_test" "r5_simd_test"
+        "r5_m1i_jdec_test" "r5_pool_cap_test" "webp_vp8_enc_test" "tile_test" "sdk_contract_test"))
+
+;; True when suite row s belongs to suites-a.
+(def- suite-a? ((s (list str))) -> bool
+  (if (member (stem (nth 0 s)) (suites-a-stems)) t nil))
+
+;; True when suite row s carries the 60 s presubmit deadline in this tier (see run-one-suite).
+(def- suite-budgeted? ((s (list str)) (full bool)) -> bool
+  (and (not full) (if (member (nth 1 s) (list "MEDIA_PNG_MUTANTS_OK" "MEDIA_VP8L_MUTANTS_OK" "MEDIA_JPEG_MUTANTS_OK")) t nil)))
+
+;; Suite rows of ss selected by kind: "a" or "b" for the part partition, "mut" or "rest" for the presubmit
+;; suites of this tier and everything else. Each pair is a predicate and its complement.
+(def- filter-suites ((ss (list (list str))) (kind str) (full bool) (acc (list (list str)))) -> (list (list str))
+  (if (null ss)
+    (reverse acc)
+    (filter-suites (cdr ss) kind full
+      (if (cond ((equal kind "a") (suite-a? (car ss)))
+                ((equal kind "b") (not (suite-a? (car ss))))
+                ((equal kind "mut") (suite-budgeted? (car ss) full))
+                (t (not (suite-budgeted? (car ss) full))))
+        (cons (car ss) acc)
+        acc))))
+
+;; Suite rows of one runner selection: every suite for "", otherwise the suites-a or suites-b partition.
+(def- selected-suites ((part str)) -> (list (list str))
+  (cond ((equal part "suites-a") (filter-suites (suites) "a" nil nil))
+        ((equal part "suites-b") (filter-suites (suites) "b" nil nil))
+        (t (suites))))
+
+;; Test files this runner runs outside (suites), each in its own named check below: the core leaves, the
+;; SDK build and JNI fault scripts, the Lean mutants, full-tier routing scale, and wasm32 parity. A new
+;; tests/media/*_test.aln file must join (suites) or this list, or the partition check fails.
+(def- suites-elsewhere () -> (list str)
+  (list "tests/media/core_leaf_s_test.aln" "tests/media/jni_fault_test.aln" "tests/media/media_lean_mutants_test.aln"
+        "tests/media/routing_scale_test.aln" "tests/media/sdk_build_test.aln" "tests/media/wasm_parity_test.aln"))
+
+;; True when xs has no duplicate.
+(def- unique-strs? ((xs (list str))) -> bool
+  (cond ((null xs) t) ((member (car xs) (cdr xs)) nil) (t (unique-strs? (cdr xs)))))
+
+;; True when every string of xs appears in ys.
+(def- strs-in? ((xs (list str)) (ys (list str))) -> bool
+  (cond ((null xs) t) ((member (car xs) ys) (strs-in? (cdr xs) ys)) (t nil)))
+
+;; Stems of suite rows ss, in order.
+(def- suite-stems ((ss (list (list str)))) -> (list str)
+  (if (null ss) nil (cons (stem (nth 0 (car ss))) (suite-stems (cdr ss)))))
+
+;; Column k of suite rows ss, in order.
+(def- suite-column ((ss (list (list str))) (k i64)) -> (list str)
+  (if (null ss) nil (cons (nth k (car ss)) (suite-column (cdr ss) k))))
+
+;; "" when full paths make the suites plus (suites-elsewhere) exactly the tests/media/*_test.aln files on
+;; disk, with no duplicate across or within either list, unique markers and suites-a stems, and suites-a
+;; and suites-b together cover the suites exactly. Comparing stems or a count would accept a suite
+;; swapped into the elsewhere list or a path outside tests/media; a dropped or duplicated suite (two
+;; children writing one binary), a duplicated marker or an unclassified new test file all fail here too,
+;; before any compile starts.
+(def- suites-partition-problem () -> str (!fs-ro !exec)
+  (let* ((ss (suites))
+         (stems (suite-stems ss))
+         (markers (suite-column ss 1))
+         (paths (suite-column ss 0))
+         (disk (dir-files "tests/media" "_test.aln"))
+         (a (suite-stems (filter-suites ss "a" nil nil)))
+         (b (suite-stems (filter-suites ss "b" nil nil))))
+    (cond ((not (unique-strs? stems)) "a suite appears twice in (suites)")
+          ((not (unique-strs? markers)) "two suites share a success marker")
+          ((not (unique-strs? (suites-a-stems))) "a suites-a stem repeats")
+          ((not (strs-in? (suites-a-stems) stems)) "a suites-a stem names no suite")
+          ((not (unique-strs? (append paths (suites-elsewhere))))
+           "a test file appears in both (suites) and (suites-elsewhere), or twice in one of them")
+          ((not (and (unique-strs? disk) (fx= (length disk) (fx+ (length paths) (length (suites-elsewhere))))
+                     (strs-in? paths disk) (strs-in? (suites-elsewhere) disk) (strs-in? disk (append paths (suites-elsewhere)))))
+           "the suites plus the named checks are not exactly the tests/media test files on disk")
+          ((not (and (unique-strs? (append a b)) (fx= (fx+ (length a) (length b)) (length stems))
+                     (strs-in? stems (append a b))))
+           "suites-a and suites-b do not cover the suites exactly")
+          (t ""))))
 
 ;; Per-process caps for every suite binary: wall-clock seconds and virtual memory in KiB.
 (def- timeout-s () -> str "600")
@@ -393,8 +503,9 @@
 ;; Runs one mode of a suite: the build and the run each get the tier's timeout, or under a presubmit deadline only the
 ;; time left before it; returns (failures transcript mutant-set ok outcomes).
 (def- run-mode ((alien str) (tmp str) (file str) (marker str) (entry str) (m (list str)) (prefix (list str))
-                (flags (list str)) (tier-full bool) (deadline i64)) -> (list str) (!io !fs-ro !exec)
+                (flags (list str)) (tier-full bool) (deadline i64)) -> (list str) (!io !fs !fs-ro !exec)
   (let* ((label (cat (stem file) " " (nth 1 m)))
+         (_ (media-step! (stem file) (cat "media suite " label)))
          (bin (sh/path-join tmp (cat (stem file) "_" (nth 0 m))))
          (bs (step-secs tier-full deadline)))
     (cond ((equal bs "0") (progn (print (cat "[FAIL] " label ": the " (presubmit-s) " s presubmit budget of its codec ran out before this mode")) (list "1" "" "" "" "")))
@@ -431,15 +542,16 @@
          (fails (+ budget (count-fails all 0)))
          (ref (nth 1 (car all)))
          (diverged (transcript-diverged all ref))
-         (frozen (if (not is-mut) "" (frozen-mismatch marker full all))))
-    (cond
-      ((> fails 0) 1)
-      (diverged (progn (print (cat "[FAIL] " (stem file) ": per-input transcripts differ across modes or targets")) 1))
-      ((fx> (len frozen) 0) (progn (print (cat "[FAIL] " (stem file) ": " frozen)) 1))
-      (t (progn (print (cat "[PASS] " (stem file) ": " (str (length all)) " mode(s) agree on transcript "
-                            (if (fx> (len ref) 0) ref "(none)")))
-                (print (cat "MEDIA_SUITE_OK " (stem file) " " (if full "full" "fast")))
-                0)))))
+         (frozen (if (not is-mut) "" (frozen-mismatch marker full all)))
+         (rc (cond
+               ((> fails 0) 1)
+               (diverged (progn (print (cat "[FAIL] " (stem file) ": per-input transcripts differ across modes or targets")) 1))
+               ((fx> (len frozen) 0) (progn (print (cat "[FAIL] " (stem file) ": " frozen)) 1))
+               (t (progn (print (cat "[PASS] " (stem file) ": " (str (length all)) " mode(s) agree on transcript "
+                                     (if (fx> (len ref) 0) ref "(none)")))
+                         (print (cat "MEDIA_SUITE_OK " (stem file) " " (if full "full" "fast")))
+                         0)))))
+    (progn (clear-media-step! (stem file)) rc)))
 
 ;; "" when every mode's presubmit mutant set (and, in the fast tier, Alien's acceptance count) matches the frozen
 ;; presubmit digest (bench/media/gen_charts.aln --mutant-sets for PNG/WebP, pinned constants for JPEG), else why not.
@@ -468,7 +580,7 @@
 
 ;; Runs one suite in one build mode and collects its records.
 (def- mode-results ((alien str) (tmp str) (file str) (marker str) (entry str) (ms (list (list str))) (tier-full bool) (deadline i64)
-                    (acc (list (list str)))) -> (list (list str)) (!io !fs-ro !exec)
+                    (acc (list (list str)))) -> (list (list str)) (!io !fs !fs-ro !exec)
   (if (null ms)
     (reverse acc)
     (mode-results alien tmp file marker entry (cdr ms) tier-full deadline
@@ -543,18 +655,27 @@
 (def- import-lines ((ims (list (list str))) (acc str)) -> str
   (if (null ims) acc (import-lines (cdr ims) (cat acc "(import " (nth 0 (car ims)) " :as " (nth 1 (car ims)) ")\n"))))
 
-;; Runs the Wave 5 Wasm32 promoted parity suite (16 modules x 4 cells x Node/Bun + 4 negative self-tests,
-;; retiring the W1/W2 wasm-blocker path). Returns (failures skips).
-(def- run-wasm-parity ((alien str) (tmp str) (req-rt bool)) -> (list i64) (!io !fs-ro !exec)
+;; True when rec is exactly the success record of wasm parity selection part ("" for the whole suite, else
+;; "wasm-a" or "wasm-b"); without a required runtime the whole suite and wasm-b may report build-only websdk.
+(def- wasm-record-ok? ((rec str) (part str) (req-rt bool)) -> bool
+  (cond ((equal part "wasm-a") (equal rec "MEDIA_WASM_PART_OK wasm-a"))
+        ((equal part "wasm-b")
+         (or (equal rec "MEDIA_WASM_PART_OK wasm-b websdk=rt")
+             (and (not req-rt) (equal rec "MEDIA_WASM_PART_OK wasm-b websdk=build-only"))))
+        (t (or (equal rec "MEDIA_WASM_PARITY_ALL_OK modules=49 cells=4 h4=1 websdk=rt neg=4")
+               (and (not req-rt) (equal rec "MEDIA_WASM_PARITY_ALL_OK modules=49 cells=4 h4=1 websdk=build-only neg=4"))))))
+
+;; Runs one selection of the Wave 5 Wasm32 promoted parity suite in its own scratch directory and validates
+;; its exact terminal record. Returns (failures skips).
+(def- run-wasm-parity ((alien str) (tmp str) (req-rt bool) (part str)) -> (list i64) (!io !fs-ro !exec)
   (let* ((wdir (sh/path-join tmp "wasm_parity"))
          (argv (append (list (alien-run) "--lib-dir" "lib" "tests/media/wasm_parity_test.aln")
-                       (append (if req-rt (list "--require-wasm-rt") nil) (list wdir alien))))
+                       (append (if req-rt (list "--require-wasm-rt") nil)
+                               (append (if (fx> (len part) 0) (list "--part" part) nil) (list wdir alien)))))
          (r (sh/exec-cmd argv ""))
          (rec (terminal-record (at r 1))))
     (show (at r 1) (at r 2))
-    (if (and (= (at r 0) 0)
-             (or (equal rec "MEDIA_WASM_PARITY_ALL_OK modules=49 cells=4 h4=1 websdk=rt neg=4")
-                 (and (not req-rt) (equal rec "MEDIA_WASM_PARITY_ALL_OK modules=49 cells=4 h4=1 websdk=build-only neg=4"))))
+    (if (and (= (at r 0) 0) (wasm-record-ok? rec part req-rt))
       (list 0 (+ (count-skips (at r 1) 0 0) (count-skips (at r 2) 0 0)))
       (progn (print "[FAIL] tests/media/wasm_parity_test.aln") (list 1 0)))))
 
@@ -1711,39 +1832,98 @@
       (progn (print "[PASS] examples/media/render_showcase_gif.aln --check") (list 0 0))
       (progn (print "[FAIL] examples/media/render_showcase_gif.aln --check") (show (at r 1) (at r 2)) (list 1 0)))))
 
-;; Parent entry: self-check, suites in parallel, R4/R5 env matrices, C11 SDK, wasm32 parity, chart/extraction freshness, oracles.
-(def- run-all ((alien str) (tmp str) (full bool) (oracles bool) (req-wasm-rt bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((_ (print (cat "=== mobile media suites (" (if full "full" "fast") " tier) ===")))
-         (_ (if (fx= (len (timeout-path)) 0) (error "[FAIL] media preflight: the timeout executable is not on PATH (every suite runs under it)") 0))
-         (scl (self-check tmp)) (sc (nth 0 scl))
+;; (failures skips) totals of two phase results.
+(def- add-results ((a (list i64)) (b (list i64))) -> (list i64)
+  (list (+ (nth 0 a) (nth 0 b)) (+ (nth 1 a) (nth 1 b))))
+
+;; Runs suite rows ss with at most jobs children at once. In a part (serial-mutants), suites carrying the
+;; 60 s presubmit deadline run first and one at a time: that budget covers both modes with their builds,
+;; one compile already uses several threads, and a shared small machine should not fail the budget by
+;; competing with its own runner. The whole runner keeps its one parallel batch of every suite, as before.
+(def- run-suites ((alien str) (tmp str) (full bool) (ss (list (list str))) (jobs i64) (serial-mutants bool)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((_ (clear-media-step! "main"))
          (self (car (sys-argv)))
-         (rs (sh/run-parallel 5 (suite-specs self alien tmp full (suites) nil)))
-         (fs (collect rs (if full "full" "fast") 0 0))
+         (mut (if serial-mutants (filter-suites ss "mut" full nil) nil))
+         (rest (if serial-mutants (filter-suites ss "rest" full nil) ss))
+         (r1 (if (null mut) nil (sh/run-parallel 1 (suite-specs self alien tmp full mut nil))))
+         (r2 (if (null rest) nil (sh/run-parallel jobs (suite-specs self alien tmp full rest nil)))))
+    (collect (append r1 r2) (if full "full" "fast") 0 0)))
+
+;; R4/R5 dispatch and sandbox matrices, the pool-cap matrix, the C11 SDK matrix, the SDK scripts, and the
+;; full-tier routing-scale check, in their usual order.
+(def- run-sdk-phase ((alien str) (tmp str) (full bool)) -> (list i64) (!io !fs !fs-ro !exec)
+  (let* ((_ (media-step! "main" "media sdk: r4 dispatch and sandbox"))
          (r4e (r4-env-and-sandbox-check alien tmp))
+         (_ (media-step! "main" "media sdk: r5 dispatch and sandbox"))
          (r5s (r5-env-and-sandbox-check alien tmp))
+         (_ (media-step! "main" "media sdk: r5 pool-cap matrix"))
          (r5e (r5-pool-cap-matrix-check alien tmp))
+         (_ (media-step! "main" "media sdk: C11 SDK matrix"))
          (sdkc (sdk-c-check alien tmp))
+         (_ (media-step! "main" "media sdk: core leaves, SDK builds and JNI faults"))
          (cls (sdk-scripts-check))
-         (rsl (routing-scale alien tmp full))
-         (_ (print "=== wasm32 build and runtime parity check ==="))
-         (wpl (run-wasm-parity alien tmp req-wasm-rt))
-         (w1 (nth 0 wpl))
-         (wsk (nth 1 wpl))
-         (_ (print "=== chart and extraction freshness ==="))
+         (_ (media-step! "main" "media sdk: routing scale"))
+         (rsl (routing-scale alien tmp full)))
+    (add-results r4e (add-results r5s (add-results r5e (add-results sdkc (add-results cls rsl)))))))
+
+;; Chart and extraction freshness, the Lean mutants, bench and classifier self-tests, the showcase GIF, the
+;; W4 production check, results-validator negatives, oracle availability, and the inventory and size caps.
+(def- run-fresh-phase ((alien str) (tmp str)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((_ (print "=== chart and extraction freshness ==="))
+         (_ (media-step! "main" "media freshness: charts, extraction, Lean mutants, bench and classifier"))
          (cf (charts-fresh)) (ef (extraction-fresh)) (lm (run-lean-mutants)) (bt (bench-self-test)) (ct (classify-self-test alien tmp))
+         (_ (media-step! "main" "media freshness: showcase GIF"))
          (sgc (showcase-gif-check))
+         (_ (media-step! "main" "media freshness: W4 production check"))
          (w4p (w4-prod-check alien tmp))
+         (_ (media-step! "main" "media freshness: results validator negatives"))
          (rn (results-negatives tmp))
+         (_ (media-step! "main" "media freshness: oracle availability"))
          (av (availability-checks tmp))
-         (c1 (+ (nth 0 r4e) (+ (nth 0 r5s) (+ (nth 0 r5e) (+ (nth 0 sdkc) (+ (nth 0 cls) (+ (nth 0 rsl) (+ (nth 0 cf) (+ (nth 0 ef) (+ (nth 0 lm) (+ (nth 0 bt) (+ (nth 0 sgc) (+ (nth 0 w4p) (+ (nth 0 rn) (+ (nth 0 av) (+ (nth 0 ct) (+ (golden-inventory) (size-caps))))))))))))))))))
-         (o (if oracles (run-oracles tmp alien) (list 0 0)))
-         (fails (+ sc (+ (nth 0 fs) (+ w1 (+ c1 (nth 0 o))))))
-         (skips (+ (nth 1 scl) (+ wsk (+ (nth 1 r4e) (+ (nth 1 r5s) (+ (nth 1 r5e) (+ (nth 1 sdkc) (+ (nth 1 cls) (+ (nth 1 rsl) (+ (nth 1 av) (+ (nth 1 rn) (+ (nth 1 fs) (+ (nth 1 o) (+ (nth 1 cf) (+ (nth 1 ef) (+ (nth 1 lm) (+ (nth 1 bt) (nth 1 ct)))))))))))))))))))
+         (_ (media-step! "main" "media freshness: golden inventory and size caps"))
+         (caps (list (+ (golden-inventory) (size-caps)) 0)))
+    (add-results cf (add-results ef (add-results lm (add-results bt (add-results ct
+      (add-results sgc (add-results w4p (add-results rn (add-results av caps)))))))))))
+
+;; The work of one selection, after the shared self-check: "" runs every phase in the usual order, and each
+;; named part runs exactly its slice of those phases (sdk also carries freshness and the optional oracles).
+(def- run-selection ((alien str) (tmp str) (full bool) (oracles bool) (req-wasm-rt bool) (part str)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (cond
+    ((or (equal part "suites-a") (equal part "suites-b"))
+     (run-suites alien tmp full (selected-suites part) 2 t))
+    ((or (equal part "wasm-a") (equal part "wasm-b"))
+     (progn (print "=== wasm32 build and runtime parity check ===") (media-step! "main" (cat "media " part ": wasm32 parity")) (run-wasm-parity alien tmp req-wasm-rt part)))
+    ((equal part "sdk")
+     (add-results (run-sdk-phase alien tmp full)
+                  (add-results (run-fresh-phase alien tmp) (if oracles (run-oracles tmp alien) (list 0 0)))))
+    (t (let* ((fs (run-suites alien tmp full (suites) 5 nil))
+              (sdk (run-sdk-phase alien tmp full))
+              (_ (print "=== wasm32 build and runtime parity check ==="))
+              (wp (run-wasm-parity alien tmp req-wasm-rt ""))
+              (fresh (run-fresh-phase alien tmp))
+              (o (if oracles (run-oracles tmp alien) (list 0 0))))
+         (add-results fs (add-results sdk (add-results wp (add-results fresh o))))))))
+
+;; Parent entry: self-check, then the whole suite or one --part slice of it, then the terminal record.
+(def- run-all ((alien str) (tmp str) (full bool) (oracles bool) (req-wasm-rt bool) (part str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((_ (print (cat "=== mobile media suites (" (if full "full" "fast") " tier"
+                        (if (fx> (len part) 0) (cat ", part " part) "") ") ===")))
+         (_ (if (fx= (len (timeout-path)) 0) (error "[FAIL] media preflight: the timeout executable is not on PATH (every suite runs under it)") 0))
+         (bad (suites-partition-problem))
+         (scl (if (fx> (len bad) 0)
+                (progn (print (cat "[FAIL] suites partition: " bad)) (list 1 0))
+                (progn (print (cat "[PASS] suites partition: " (str (length (suites)))
+                                   " suites exactly cover the tests/media test files with the named checks"))
+                       (media-step! "main" "media: runner self-check") (self-check tmp))))
+         (tot (if (fx> (len bad) 0) scl (add-results scl (run-selection alien tmp full oracles req-wasm-rt part))))
+         (fails (nth 0 tot)) (skips (nth 1 tot))
+         (rec (if (fx> (len part) 0) (cat "MEDIA_PART_OK " part) "MEDIA_TESTS_OK"))
+         (_ (clear-media-step! "main")))
     (cond
       ((> fails 0) (progn (print (cat "[FAIL] mobile media suite: " (str fails) " failure(s)")) 1))
       ((> skips 0)
-       (progn (print (cat "PASSED-WITH-SKIPS: " (str skips) " skipped check(s) above are NOT verified")) (print "MEDIA_TESTS_OK") 0))
-      (t (progn (print "MEDIA_TESTS_OK") 0)))))
+       (progn (print (cat "PASSED-WITH-SKIPS: " (str skips) " skipped check(s) above are NOT verified")) (print rec) 0))
+      (t (progn (print rec) 0)))))
 
 ;; Runs the media suites in every build mode and prints the terminal record.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
@@ -1751,23 +1931,28 @@
          (env-full (equal (or (sh/getenv "MEDIA_TIER") "") "full")))
     (cond
       ((or (member "--help" args) (member "-h" args))
-       (progn (print "usage: run_media_tests.aln [--fast|--full] [--oracles] [--require-wasm-rt] SCRATCH_DIR [ALIEN]") 0))
+       (progn (print "usage: run_media_tests.aln [--fast|--full] [--oracles] [--require-wasm-rt] [--part suites-a|suites-b|wasm-a|wasm-b|sdk] SCRATCH_DIR [ALIEN]") 0))
       ((and (= (len args) 6) (equal (car args) "--suite"))
        (run-one-suite (nth 5 args) (nth 2 args) (nth 3 args) (nth 4 args) (equal (nth 1 args) "full")))
       (t (let* ((full (and (not (member "--fast" args)) (or env-full (member "--full" args))))
                 (oracles (member "--oracles" args))
                 (req-wasm-rt (member "--require-wasm-rt" args))
+                (part (part-arg args))
                 (pos (positional args nil))
                 (bad-flag (first-unknown-flag pos)))
            (cond
              ((fx> (len bad-flag) 0)
               (progn (print-err (cat "run_media_tests.aln: unknown flag: " bad-flag))
-                     (print-err "usage: run_media_tests.aln [--fast|--full] [--oracles] [--require-wasm-rt] SCRATCH_DIR [ALIEN]") 2))
+                     (print-err "usage: run_media_tests.aln [--fast|--full] [--oracles] [--require-wasm-rt] [--part suites-a|suites-b|wasm-a|wasm-b|sdk] SCRATCH_DIR [ALIEN]") 2))
              ((not (or (= (len pos) 1) (= (len pos) 2)))
-              (progn (print-err "usage: run_media_tests.aln [--fast|--full] [--oracles] [--require-wasm-rt] SCRATCH_DIR [ALIEN]") 2))
+              (progn (print-err "usage: run_media_tests.aln [--fast|--full] [--oracles] [--require-wasm-rt] [--part suites-a|suites-b|wasm-a|wasm-b|sdk] SCRATCH_DIR [ALIEN]") 2))
+             ((equal part "?")
+              (progn (print-err "run_media_tests.aln: --part needs exactly one of suites-a, suites-b, wasm-a, wasm-b, sdk") 2))
+             ((and oracles (fx> (len part) 0) (not (equal part "sdk")))
+              (progn (print-err "run_media_tests.aln: --oracles runs in the whole suite or in --part sdk, not in another part") 2))
              (t (let ((tmp (car pos)))
                   (sh/mkdir-p tmp)
-                  (run-all (if (= (len pos) 2) (nth 1 pos) "build/alien") tmp (if full t nil) (if oracles t nil) (if req-wasm-rt t nil))))))))))
+                  (run-all (if (= (len pos) 2) (nth 1 pos) "build/alien") tmp (if full t nil) (if oracles t nil) (if req-wasm-rt t nil) part)))))))))
 
 ;; Returns the first dash-prefixed unrecognized argument in args, or "".
 (def- first-unknown-flag ((args (list str))) -> str
@@ -1783,4 +1968,15 @@
     ((or (equal (car args) "--fast") (equal (car args) "--full")
          (equal (car args) "--oracles") (equal (car args) "--require-wasm-rt"))
      (positional (cdr args) acc))
+    ((equal (car args) "--part") (positional (if (null (cdr args)) nil (cdr (cdr args))) acc))
     (t (positional (cdr args) (cons (car args) acc)))))
+
+;; The --part value of args: "" when absent, "?" when the flag repeats, lacks a value, or names no part.
+(def- part-arg ((args (list str))) -> str
+  (cond ((null args) "")
+        ((equal (car args) "--part")
+         (if (or (null (cdr args)) (fx> (len (part-arg (cdr (cdr args)))) 0)
+                 (not (member (cadr args) (list "suites-a" "suites-b" "wasm-a" "wasm-b" "sdk"))))
+           "?"
+           (cadr args)))
+        (t (part-arg (cdr args)))))
