@@ -670,7 +670,8 @@
          (odd (cat base "/it's a\n\"dir\" " (bytes-byte 255)))
          (eng (in-root c "tmpdir_eng.sh")))
     (tool! (list "mkdir" "-p" "--" sub-d odd))
-    (write-file eng (cat "#!/bin/sh\nreadlink \"/proc/$$/fd/1\" >\"$W4_LOG\"\nexec '" (ctx-node c) "' \"$@\"\n"))
+    ;; readlink looks at its own fd 3, because dash redirects its own fd 1 while it runs a command.
+    (write-file eng (cat "#!/bin/sh\nreadlink /proc/self/fd/3 3>&1 >\"$W4_LOG\"\nexec '" (ctx-node c) "' \"$@\"\n"))
     (tool! (list "chmod" "755" "--" eng))
     (tmpdir-case c "." sub-d want-json)
     (tmpdir-case c ".." base want-json)
