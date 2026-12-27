@@ -103,7 +103,6 @@ static MS int s_QPF(int64_t *f) { *f = 1000000000LL; return 1; }
 static MS int s_SetFPEx(void *h, int64_t d, int64_t *n, uint32_t m) { (void)h; (void)d; (void)n; (void)m; return 0; }
 static MS void s_Sleep(uint32_t ms) { usleep(ms * 1000u); }
 static MS int s_Switch(void) { sched_yield(); return 1; }
-static MS int s_WSAGetErr(void) { return 0; }
 static MS int s_WSAPoll(void *a, unsigned long n, int t) { (void)a; (void)n; (void)t; return -1; }
 static MS int s_CloseSock(uintptr_t s) { (void)s; return 0; }
 static MS int s_SendTo(uintptr_t s, const char *b, int l, int f, const void *to, int tl) { (void)s; (void)b; (void)l; (void)f; (void)to; (void)tl; return -1; }
@@ -128,7 +127,7 @@ void *w64_lookup_import(const char *nm) {
     {"GetCurrentThreadStackLimits", (void *)s_GetStackLimits}, {"GetEnvironmentVariableA", (void *)s_GetEnvA},
     {"GetProcessTimes", (void *)s_Ret0_5}, {"GetThreadTimes", (void *)s_Ret0_5}, {"MultiByteToWideChar", (void *)s_Ret0_5},
     {"GetSystemTimePreciseAsFileTime", (void *)s_GetFileTime}, {"SetFilePointerEx", (void *)s_SetFPEx},
-    {"SwitchToThread", (void *)s_Switch}, {"WSAGetLastError", (void *)s_WSAGetErr},
+    {"SwitchToThread", (void *)s_Switch}, {"WSAGetLastError", (void *)s_Ret0_5}, {"VirtualQuery", (void *)s_Ret0_5},
     {"WSAPoll", (void *)s_WSAPoll}, {"closesocket", (void *)s_CloseSock}, {"sendto", (void *)s_SendTo}, {"recvfrom", (void *)s_SendTo},
     {"QueryPerformanceFrequency", (void *)s_QPF}, {"QueryPerformanceCounter", (void *)s_QPC},
     {"Sleep", (void *)s_Sleep}, {"CreateThread", (void *)s_CreateThread},

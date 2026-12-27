@@ -48,6 +48,18 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   compiler for 1,713 of 2,050 library modules and refused 336 whose macros it cannot evaluate. No package is
   published yet. See the [host guide](multi-target.md#native-windows-x64-host-build).
 - **AlienDB Mobile native tests:** Moved most of the seven C shims of the store, engine, POSIX-fault and white-box suites to Alien, from 1,285 to 467 lines, including planted memory faults that ASan, Memcheck and an alignment check must report. One [ABI table](../tests/db_mobile/c_core/adm_abi.aln) of layouts and constants is checked against the C headers, and the concurrent callers and the mock engine run on real threads under ASan, TSan and Valgrind.
+- **Stock Windows x64 runtime fixes, checked live under Wine:**
+  - Fixed memory corruption in actor mailboxes: unmapping one 4 KiB message page released its whole 64 KiB block, so
+    a mailbox with more than 2,048 queued messages could read freed memory. `munmap` on Windows now keeps the other
+    pages of a block and releases the block with its last page, in any order, so no address space stays reserved.
+  - `ALIEN_NODE_COOKIE` was ignored, so `node-connect` could never authenticate; it is now read as UTF-8, and
+    library shutdown wipes the cached copy.
+  - At shutdown and after a failed init, a Windows library now frees its cached actor messages, where 64 KiB stayed
+    behind, and closes its connections to peer nodes, which stayed open.
+  - `tests/multi_target/platforms/win64_stock_live_test.aln` compares a stock program on Linux and Windows x64.
+- Programs that use `self`, `recv` or `make-pid` without calling a closure failed to compile to an object for Linux,
+  Android, Windows and macOS in the default object mode (`undefined intra-text branch target: rt_err_arity_clo`).
+  `--lib`, `--acr`, iOS and executables were not affected.
 - AArch64 ELF objects now enforce cross-module Typed Alien-S signatures with a real unreachable `JUMP26` branch in
   each calling leaf, matching Mach-O, because older LLD releases discard `R_AARCH64_NONE` and would link a mismatched
   slice. The compiler also got slightly smaller, while its multi-target checks now track the current SHA probe,

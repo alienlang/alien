@@ -1,0 +1,62 @@
+;;; tests/multi_target/fixtures/leaf_cabi/pc_win64_lib_host.aln
+;;; Windows x64 host of the pc_win64_lib.aln DLLs for win64_stock_live_test.aln. It inspects its own memory: neither a
+;;; clean library shutdown nor a failed init may leave message memory or the cached node secret behind. The three
+;;; libraries are k_ (works), b_ (init fails after the work) and t_ (init works, then finds no free TLS slot). With
+;;; the port of a node listener as argument it counts connections to that port instead, which must be closed too.
+
+(extern-c c-query "VirtualQuery" ((p i64) (info i64) (n i64)) -> i64)
+(extern-c c-alloc "VirtualAlloc" ((p i64) (n i64) (kind i32) (prot i32)) -> i64)
+(extern-c tls-alloc "TlsAlloc" () -> u32)
+(extern-c c-peer "getpeername" ((sock i64) (addr i64) (len i64)) -> i32)
+(extern-c k-init "k_alien_lib_init" () -> i32)
+(extern-c k-detach "k_alien_lib_thread_detach" () -> i32)
+(extern-c k-shutdown "k_alien_lib_shutdown" () -> i32)
+(extern-c k-work "al_work" ((n i64)) -> i64)
+(extern-c b-init "b_alien_lib_init" () -> i32)
+(extern-c t-init "t_alien_lib_init" () -> i32)
+
+;; Add up private read-write memory from address p: (bytes . secrets). A secret is a one-page block that starts with
+;; the length of the test's 31-byte ALIEN_NODE_COOKIE. info is a MEMORY_BASIC_INFORMATION.
+(def scan ((info i64) (p i64) (n i64) (c i64)) -> any !ffi
+  (if (fx= (c-query p info 48) 0) (cons n c)
+    (let* ((base (ffi-read-i64 info 0)) (size (ffi-read-i64 info 24))
+           (rw (and (fx= (ffi-read-u32 info 32) 4096) (fx= (ffi-read-u32 info 36) 4) (fx= (ffi-read-u32 info 40) 131072)))
+           (ck (and rw (fx= size 4096) (fx= base (ffi-read-i64 info 8)) (fx= (ffi-read-u32 base 0) 31)
+                    (fx= (ffi-read-u32 base 4) 0))))
+      (scan info (fx+ base size) (if rw (fx+ n size) n) (if ck (fx+ c 1) c)))))
+
+;; Connections of this process to TCP port, among handles h and up, added to n. a holds a sockaddr and its length.
+(def peers ((a i64) (port i64) (h i64) (n i64)) -> i64 !ffi
+  (if (fx> h 8192) n
+    (progn (ffi-write-i64 a 16 16)
+      (let ((hit (and (fx= (c-peer h a (fx+ a 16)) 0)
+                      (fx= (fx+ (fx* 256 (ffi-read-u8 a 2)) (ffi-read-u8 a 3)) port))))
+        (peers a port (fx+ h 4) (if hit (fx+ n 1) n))))))
+
+;; Print the results rs and the connections to port, or without a port whether at least 64 KiB more is in use than
+;; before and the number of secrets.
+(def report ((info i64) (port i64) (tag str) (rs any) (before any)) -> any (!io !ffi)
+  (let ((now (scan info 0 0 0)))
+    (print (cat tag ": " (str rs)
+      (if (fx> port 0) (cat " peers=" (str (peers (ffi-alloc-buf 24) port 4 0)))
+        (cat " grew=" (str (fx>= (fx- (car now) (car before)) 65536)) " secrets=" (str (cdr now))))))))
+
+;; Take every TLS slot.
+(def take-slots () -> i64 !ffi
+  (if (fx= (tls-alloc) 4294967295) 0 (take-slots)))
+
+;; One cycle of each library. The first line shows that the scan sees a live message cache and secret, or connection.
+(def main () (!io !ffi)
+  (let* ((info (c-alloc 0 4096 12288 4))
+         (port (if (null (cli-args)) 0 (int (car (cli-args)))))
+         (m0 (scan info 0 0 0))
+         (r1 (list (k-init) (k-work 7)))
+         (_1 (report info port "in use" r1 m0))
+         (d (k-detach))
+         (_2 (report info port "shutdown" (list d (k-shutdown)) m0))
+         (m1 (scan info 0 0 0))
+         (_3 (report info port "failed init" (b-init) m1))
+         (_s (take-slots))
+         (m2 (scan info 0 0 0)))
+    (report info port "no TLS slot" (t-init) m2)
+    0))

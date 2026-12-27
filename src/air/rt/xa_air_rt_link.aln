@@ -1474,6 +1474,7 @@
     ("rt_lib_stop_threads" . "rt_lib_stop_threads_nopar")
     ("rt_lib_actor_detach" . "rt_lib_actor_detach_nopar")
     ("rt_lib_free_orphans_raw" . "rt_lib_stop_threads_nopar")
+    ("rt_win_lib_drain" . "rt_lib_stop_threads_nopar")
     ("rt_w1s_acr_arena_unspill" . "rt_lib_stop_threads_nopar")))
 ;; Closed-world static-ELF aliases when user code has zero floats and no export can accept a float (`--args` may still
 ;; parse a float literal via `rt_f64_parse_box0`, so `rt_f64_parse_str` and `rt_f64_box` stay live to trigger guards).

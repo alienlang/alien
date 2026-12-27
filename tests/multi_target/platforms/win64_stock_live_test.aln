@@ -1,0 +1,168 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/platforms/win64_stock_live_test.aln -- stock Windows x64 programs behave as on Linux
+;;; 1. A program that uses its mailbox but calls no closure compiles in the default object mode on Linux, Android,
+;;;    Windows and macOS (the object linker dropped rt_err_arity_clo, which the closure trampoline always references).
+;;; 2. fixtures/leaf_cabi/pc_win64_stock.aln prints the same text on Linux and, linked with lld-link and run under
+;;;    Wine, on Windows x64 at -O1 and -O2. Each run logs in to a Linux node listener with a UTF-8 ALIEN_NODE_COOKIE,
+;;;    then runs without one.
+;;; 3. fixtures/leaf_cabi/pc_win64_blocks.aln leaves no message block reserved on Windows, whatever the page order.
+;;; 4. DLLs built from fixtures/leaf_cabi/pc_win64_lib.aln leave no message memory, no node secret and no connection to
+;;;    a peer node in their host after a clean shutdown, a failed init, and an init that finds no free TLS slot.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_stock_live_test.aln
+;;; Env: ALIEN_REPO (checkout, default the working directory), LLD_LINK and WINE (tool overrides; else PATH), and
+;;; WIN64_IMPORT_LIBS (space-separated kernel32, ws2_32 and bcrypt import libraries). WINEPREFIX is honored.
+
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :only (first-exe tally3-check tally3-skip))
+
+;; Compile a mailbox program without closures to an object for each target.
+(def check-self ((alien str) (dir str) (src str) (targets (list str)) (st (list i64))) -> (list i64) (!io !exec)
+  (if (null targets) st
+    (let ((r (sh/exec-cmd (list alien "--target" (car targets) "--file" src "--out-obj" (cat dir "/self.o")) "")))
+      (check-self alien dir src (cdr targets)
+        (tally3-check st (cat "mailbox program without closures compiles for " (car targets) " " (s/trim (at r 2)))
+          (fx= (at r 0) 0))))))
+
+;; Environment settings of a run: a 31-byte UTF-8 secret, or none.
+(def cookie-env ((on bool)) -> (list str)
+  (if on (list (cat "ALIEN_NODE_COOKIE=0123456789-secret-caf" (bytes-byte 195) (bytes-byte 169) "-0123456"))
+    (list "-u" "ALIEN_NODE_COOKIE")))
+
+;; Shell wrapper: $1 is the Linux binary, $2 a port. Start its node listener and wait until it accepts peers, run the
+;; rest, then stop the listener and reap it. A listener that exits or never reports success fails the run.
+(def with-listener () -> str
+  (cat "\"$1\" --call main -- listen \"$2\" >\"listen.$2\" 2>&1 & l=$!; o=\"listen.$2\"; n=0; "
+       "until grep -q '^listen=t$' \"$o\"; do n=$((n+1)); "
+       "if [ $n -gt 200 ] || ! kill -0 $l; then cat \"$o\" >&2; kill $l; wait $l; exit 1; fi; sleep 0.1; done; "
+       "shift 2; \"$@\"; r=$?; kill $l; wait $l; exit $r"))
+
+;; Exit code and output of cmd in dir. With `on`, both it and a listener on port have the node secret; else neither
+;; runs a listener nor has one.
+(def run-in ((dir str) (port str) (on bool) (cmd (list str))) -> (tuple i64 str str) !exec
+  (sh/exec-cmd (append (list "env" "-C" dir) (append (cookie-env on)
+    (append (list "WINEDEBUG=-all" "timeout" "120")
+      (append (if on (list "sh" "-c" (with-listener) "sh" "./stock" port) nil) (append cmd (list "--" port)))))) ""))
+
+;; Output of the Linux binary without the main result that --call prints; "" on failure.
+(def linux-out ((dir str) (port str) (on bool)) -> str !exec
+  (let* ((r (run-in dir port on (list "./stock" "--call" "main"))) (o (at r 1)))
+    (if (and (fx= (at r 0) 0) (s/ends-with o "\n0\n")) (sub o 0 (fx- (len o) 2)) "")))
+
+;; Compare one Windows run with the Linux output want.
+(def check-run ((name str) (dir str) (port str) (on bool) (cmd (list str)) (want str) (st (list i64))) -> (list i64) (!io !exec)
+  (let* ((r (run-in dir port on cmd)) (ok (and (fx= (at r 0) 0) (equal (at r 1) want))))
+    (if ok nil (print (cat (at r 1) (at r 2))))
+    (tally3-check st name ok)))
+
+;; Compile and link src as the Windows program exe; returns "" or the errors.
+(def build-exe ((alien str) (lld str) (libs (list str)) (src str) (opt str) (exe str)) -> str !exec
+  (let* ((obj (cat exe ".obj"))
+         (c (sh/exec-cmd (list alien "--target" "win64" opt "--lib-dir" "lib" "--file" src "--out-obj" obj) ""))
+         (l (sh/exec-cmd (append (list lld "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib"
+                                       (cat "/out:" exe) obj) libs) "")))
+    (if (and (fx= (at c 0) 0) (fx= (at l 0) 0)) "" (cat "failed " (s/trim (cat (at c 2) (at l 2)))))))
+
+;; Compile the library source lib with the runtime prefix pre and link it as a DLL; returns "" or the errors.
+(def build-dll ((alien str) (lld str) (libs (list str)) (dir str) (lib str) (opt str) (pre str)) -> str !exec
+  (let* ((base (cat dir "/" pre))
+         (c (sh/exec-cmd (list alien "--target" "win64" "--lib" opt "--lib-dir" "lib" "--lib-prefix" pre "--file" lib
+                               "--out-obj" (cat base ".obj")) ""))
+         ;; alien_abi_version always returns 1, which is what a DLL entry point returns to report success.
+         (l (sh/exec-cmd (append (list lld "/nologo" "/dll" "/nodefaultlib" (cat "/entry:" pre "alien_abi_version")
+                                       "/export:al_work" (cat "/export:" pre "alien_lib_init")
+                                       (cat "/export:" pre "alien_lib_thread_detach")
+                                       (cat "/export:" pre "alien_lib_shutdown") (cat "/implib:" base ".lib")
+                                       (cat "/out:" base ".dll") (cat base ".obj")) libs) "")))
+    (if (and (fx= (at c 0) 0) (fx= (at l 0) 0)) "" (cat "failed " (s/trim (cat (at c 2) (at l 2)))))))
+
+;; Build the three DLLs and their host at one level, run the host with a node secret, and check what is left behind:
+;; memory without a listener, then connections with one on port.
+(def check-lib ((alien str) (lld str) (wine str) (libs (list str)) (dir str) (port str) (fix str) (opt str) (st (list i64)))
+    -> (list i64) (!io !fs !fs-ro !exec)
+  (let* ((src (read-file (cat fix "/pc_win64_lib.aln")))
+         (bad (cat dir "/lib_bad.aln"))
+         (full (cat dir "/lib_full.aln"))
+         (_b (write-file bad (cat src "(work 1)\n(error \"init fails\")\n")))
+         (_f (write-file full (cat src "(work 1)\n")))
+         (imps (list (cat dir "/k_.lib") (cat dir "/b_.lib") (cat dir "/t_.lib")))
+         (err (cat (build-dll alien lld libs dir (cat fix "/pc_win64_lib.aln") opt "k_")
+                   (build-dll alien lld libs dir bad opt "b_") (build-dll alien lld libs dir full opt "t_")))
+         (exe (cat dir "/lib_host" opt ".exe"))
+         (err2 (cat err (build-exe alien lld (append imps libs) (cat fix "/pc_win64_lib_host.aln") opt exe)))
+         (r (sh/exec-cmd (append (list "env" "-C" dir) (append (cookie-env t) (list "WINEDEBUG=-all" "timeout" "120" wine exe))) ""))
+         (want (cat "in use: (0 7) grew=t secrets=1\nshutdown: (0 0) grew=nil secrets=0\n"
+                    "failed init: -1 grew=nil secrets=0\nno TLS slot: -1 grew=nil secrets=0\n"))
+         (joined "in use: (0 7) peers=1\nshutdown: (0 0) peers=0\nfailed init: -1 peers=0\nno TLS slot: -1 peers=0\n")
+         (ok (and (equal err2 "") (fx= (at r 0) 0) (equal (at r 1) want))))
+    (if ok nil (print (cat err2 (at r 1) (at r 2))))
+    (->>
+      (tally3-check st (cat "win64 " opt ": library shutdown and failed init leave no messages or node secret") ok)
+      (check-run (cat "win64 " opt ": library shutdown and failed init close peer connections") dir port t
+        (list "env" (cat "PEER_PORT=" port) wine exe) joined))))
+
+;; Compile, link and run both programs for Windows at one level; want-on and want-off are the Linux outputs.
+(def check-live ((alien str) (lld str) (wine str) (libs (list str)) (dir str) (port str) (src str) (blocks str) (opt str)
+                 (want-on str) (want-off str) (st (list i64))) -> (list i64) (!io !exec)
+  (let* ((exe (cat dir "/stock" opt ".exe"))
+         (exe2 (cat dir "/blocks" opt ".exe"))
+         (err (cat (build-exe alien lld libs src opt exe) (build-exe alien lld libs blocks opt exe2)))
+         (flat "arrival: 0 0\nreverse: 0 0\nmixed by 7: 0 0\nmixed by 1: 0 0\n"))
+    (->>
+      (tally3-check st (cat "win64 " opt ": compile and link " err) (equal err ""))
+      (check-run (cat "win64 " opt ": message blocks are released in every page order") dir port nil (list wine exe2) flat)
+      (check-run
+        (cat "win64 " opt ": mailbox, trims and node login match Linux")
+        dir
+        port
+        t
+        (list wine exe)
+        want-on)
+      (check-run
+        (cat "win64 " opt ": a missing node secret is reported as on Linux")
+        dir
+        port
+        nil
+        (list wine exe)
+        want-off))))
+
+;; Build the Linux reference, then check each optimization level or skip without the Windows tools.
+(def check-stock ((alien str) (dir str) (src str) (st (list i64))) -> (list i64) (!io !fs !fs-ro !exec)
+  (let* ((lld (first-exe (list (sh/getenv "LLD_LINK") (sh/which "lld-link"))))
+         (wine (first-exe (list (sh/getenv "WINE") (sh/which "wine"))))
+         (libs (s/split-ws (sh/getenv-or "WIN64_IMPORT_LIBS" "")))
+         (bin (cat dir "/stock"))
+         (b (sh/exec-cmd (list alien "-O2" "--lib-dir" "lib" "--file" src "--bin" bin) ""))
+         (port (fx+ 20000 (mod (/ (sys-time-ns) 1000) 12000)))
+         (blocks (cat (sh/dirname src) "/pc_win64_blocks.aln"))
+         (want-on (linux-out dir (str port) t))
+         (want-off (linux-out dir (str port) nil))
+         (st1 (tally3-check st (cat "linux reference keeps its mail and logs in to the listener " (s/trim (at b 2)))
+                (and (s/contains want-on "mail=t\n") (s/contains want-off "require env ALIEN_NODE_COOKIE")
+                     (s/contains want-on "node=t\n")))))
+    (cond
+      ((equal lld "") (tally3-skip st1 "win64 live: stock program under Wine" "lld-link"))
+      ((equal wine "") (tally3-skip st1 "win64 live: stock program under Wine" "wine"))
+      ((null libs) (tally3-skip st1 "win64 live: stock program under Wine" "WIN64_IMPORT_LIBS"))
+      (t (->> st1
+           (check-live alien lld wine libs dir (str (fx+ port 2)) src blocks "-O1" want-on want-off)
+           (check-live alien lld wine libs dir (str (fx+ port 1)) src blocks "-O2" want-on want-off)
+           (check-lib alien lld wine libs dir (str (fx+ port 3)) (sh/dirname src) "-O1")
+           (check-lib alien lld wine libs dir (str (fx+ port 4)) (sh/dirname src) "-O2"))))))
+
+;; Entry point: exit 0 when nothing failed.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "alien-win64-stock"
+    (lambda ((dir str)) -> i64
+      (let* ((_ (print "=== Stock Windows x64 live parity ==="))
+             (cwd (sh/cwd))
+             (repo (sh/getenv-or "ALIEN_REPO" (if (null cwd) "." cwd)))
+             (alien (cat repo "/build/alien"))
+             (self-src (cat dir "/self.aln"))
+             (_w (write-file self-src "(def main () !actors (self))\n"))
+             (st1 (check-self alien dir self-src
+                    (list "x86-64-linux" "x86-64-pc-windows-msvc" "x86-64-linux-android" "aarch64-linux"
+                          "aarch64-linux-android" "aarch64-apple-darwin") (list 0 0 0)))
+             (st (check-stock alien dir (cat repo "/tests/multi_target/fixtures/leaf_cabi/pc_win64_stock.aln") st1)))
+        (print (cat "=== SUMMARY: PASS=" (str (nth 0 st)) " FAIL=" (str (nth 1 st)) " SKIP=" (str (nth 2 st)) " ==="))
+        (if (fx= (nth 1 st) 0) 0 1)))))

@@ -923,7 +923,7 @@
     "  {\"TlsGetValue\",(void*)s_tg},{\"TlsSetValue\",(void*)s_ts},{\"VirtualAlloc\",(void*)s_va},{\"VirtualFree\",(void*)s_vf},"
     "  {\"GetCurrentThreadStackLimits\",(void*)s_sl},{\"SwitchToThread\",(void*)s_sw},{\"ExitProcess\",(void*)s_ep},"
     "  {\"c_init_cb\",(void*)s_icb},{\"c_reent_cb\",(void*)s_rcb},"
-    "  {\"CloseHandle\",(void*)s_stub},{\"GetEnvironmentVariableA\",(void*)s_stub},{\"GetStdHandle\",(void*)s_stub},"
+    "  {\"CloseHandle\",(void*)s_stub},{\"VirtualQuery\",(void*)s_stub},{\"GetEnvironmentVariableA\",(void*)s_stub},{\"GetStdHandle\",(void*)s_stub},"
     "  {\"SetFilePointerEx\",(void*)s_stub},{\"WSAGetLastError\",(void*)s_stub},{\"WSAPoll\",(void*)s_stub},"
     "  {\"WriteFile\",(void*)s_stub},{\"closesocket\",(void*)s_stub},{\"sendto\",(void*)s_stub},{NULL,NULL}"
     "};"

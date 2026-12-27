@@ -203,6 +203,14 @@
              (let ((blks (xa-air-fn-blocks air-fn)))
                (xa-be-x64-blks-has-ext-raw-p blks 0 (xa-air-v-nblks blks)))))))
 
+;; Reject a `ret` of several GPR values from air-fn when only a raw call makes it run without a TC (x86-64 and AArch64).
+;; Callers read the value count from the TC, so they would get nil for every value after the first. Move the raw call
+;; into a one-result helper. A tail call is fine: its target publishes the count. Returns st.
+(def xa-be-x64-mv-ret-chk (no-tc-p raw-mv-p air-fn st)
+  (if (and no-tc-p (not raw-mv-p) (not (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "no-tc")))
+    (error (cat "noguard function with a raw external call returns several values without a TC: " (str (xa-air-fn-name air-fn))))
+    st))
+
 ;; Emit a function `ret` terminator, placing scalar/FP return values in ABI registers and spilling multi-value
 ;; returns >4 into thread-context `mv-roots` (gs:[232..256]).
 (def- xa-be-x64-emit-ret (args air-fn ctx st)
@@ -254,7 +262,8 @@
            (xa-be-x64-emit (list 21)))))
       (t
        ;; Multi-value GPR return: v4..v7 -> gs:[232..256] (dynamic only), v0..v3 -> rax, rdx, rcx, r8 via parcopy!
-       (let* ((st1 (if raw-mv-p st-fp (xa-be-x64-store-mv-extra gpr-items 0 'typed loc-map vmap fr data-map st-fp)))
+       (let* ((st0 (xa-be-x64-mv-ret-chk no-tc-p raw-mv-p air-fn st-fp))
+              (st1 (if raw-mv-p st0 (xa-be-x64-store-mv-extra gpr-items 0 'typed loc-map vmap fr data-map st0)))
               (mv-pairs (xa-be-x64-typed-reg-pairs gpr-items '("rax" "rdx" "rcx" "r8") nil vmap loc-map nil nil))
               (reg-pairs (car mv-pairs))
               (imm-items (cdr mv-pairs))

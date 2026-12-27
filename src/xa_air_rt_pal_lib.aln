@@ -23,7 +23,7 @@
     ;; Aliased to a no-op without actors.
     (parse-s "rt_lib_free_orphans_raw" nil nil (attrs noguard no-tc)
       "(routine\"rt_lib_free_orphans_raw\"()->()(attrs noguard no-tc)(impl(static(ret))(portable($x9(cur(xchg i64(i64->ptr(sym-addr\"rt_lib_orphan_msgs\"))0 0)nsz(if(==(arch-id)1)16384 4096))(while(!= cur 0)($x9(nxt($x6 cur 0)ab($x6 cur 8))(if(>= ab nsz)(call-void\"rt_pal_munmap_raw\"cur ab))(set! cur nxt))))
-  (impl(windows(progn))(wasm32(progn))(alienos(progn))(freestanding(progn))(portable($x9(b 0)(while(< b 256)($x8(bp(+(sym-addr\"rt_peer_buckets\")(shl b 3))cur
+  (impl(wasm32(progn))(alienos(progn))(freestanding(progn))(portable($x9(b 0)(while(< b 256)($x8(bp(+(sym-addr\"rt_peer_buckets\")(shl b 3))cur
   ($x6 bp 0))($x45 bp 0 0)(while(!= cur 0)($x9(fd($x6 cur 8))(if(>= fd 0)(sys-void close fd)))(set! cur($x6 cur 24)
   )))($x23 b 1)))($x48(sym-addr\"rt_node_id\")0 0)($x48(sym-addr\"rt_listen_port\")0 0)($x48(sym-addr
   \"rt_remote_pend\")0 0)($x9(tbl(sym-addr\"rt_conn_pend\")ovf 0)(set! ovf($x6 tbl 0))(if(!= ovf 0)(call-void

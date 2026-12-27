@@ -143,8 +143,10 @@
 ;; 24 command line, 32 cwd, 40 real VirtualAlloc, 48 real VirtualFree, 56 pointer result,
 ;; 64/72/80 fuses of VirtualAlloc, MultiByteToWideChar, and WideCharToMultiByte, 88 exe path,
 ;; 96/104 access and disposition of the last CreateFileW, 112 open search handles, 120 result
-;; of the current API call, 128 flags of the last CreateFileW, 1024.. live (address, size)
-;; pairs.
+;; of the current API call, 128 flags of the last CreateFileW, 136 an address as i64, 144 fuse of
+;; VirtualQuery, 1024.. live
+;; (address, size) pairs, 5120.. the page map of the pair 4096 bytes before (one byte per page, 1
+;; when decommitted).
 (def- slot ((c int) (o i64)) -> i64 !ffi (ffi-read-i64 c o))
 (def- bump! ((c int) (o i64) (d i64)) -> i64 !ffi
   (progn (ffi-write-i64 c o (fx+ (slot c o) d)) 0))
@@ -357,31 +359,87 @@
     (if (= (ffi-read-ptr c o) p) o (block-slot c p (fx+ o 16)))))
 
 ;; VirtualAlloc and VirtualFree, tracking plain commit blocks so that leaks, double frees, and
-;; uses after free are caught. A successful release overwrites LastError, as Win32 permits, so
-;; an error code read after the release is wrong.
+;; uses after free are caught. Blocks start at 64 KiB boundaries, as on Windows. A successful release
+;; overwrites LastError, as Win32 permits, so an error code read after the release is wrong.
 (def- v-alloc ((c int) (a int)) -> i64 !ffi
   (let* ((plain (and (fx= (arg32 a 2) 12288) (= (arg a 0) 0)))
-         (p (if (and plain (blown c 64))
-              (progn (w/w64-set-last-err 8) 0)
-              (w/w64-call4 (ffi-read-ptr c 40) (arg a 0) (arg a 1) (arg a 2) (arg a 3)))))
+         (raw (if (and plain (blown c 64))
+                (progn (w/w64-set-last-err 8) 0)
+                (w/w64-call4 (ffi-read-ptr c 40) (arg a 0) (+ (arg a 1) (if plain 65536 0)) (arg a 2) (arg a 3))))
+         (p (if (and plain (not (= raw 0))) (- (+ raw 65536) (mod raw 65536)) raw)))
     (if (and plain (not (= p 0)))
       (let ((o (block-slot c 0 1024)))
         (ffi-write-ptr c o p)
         (ffi-write-ptr c (fx+ o 8) (arg a 1))
+        (ffi-write-ptr c (fx+ o 4096) (new-map (pages (slot c (fx+ o 8)))))
         (bump! c 8 1)
         (bump! c 16 1))
       0)
     (ret-ptr c p)))
+;; Bytes to pages, and a map of n committed pages.
+(def- pages ((sz i64)) -> i64 (fx/ (fx+ sz 4095) 4096))
+(def- new-map ((n i64)) -> int !ffi (let ((m (ffi-alloc-buf (fx+ n 8)))) (ffi-memset m 0 n) m))
+
+;; Offset of the live-block entry that holds address p, or 4096.
+(def- block-of ((c int) (p int) (o i64)) -> i64 !ffi
+  (if (fx>= o 4096) 4096
+    (let ((b (ffi-read-ptr c o)))
+      (if (and (> b 0) (>= p b) (< (- p b) (fx* 4096 (pages (slot c (fx+ o 8)))))) o (block-of c p (fx+ o 16))))))
+
+;; Page index of address p in the block of entry o.
+(def- page-of ((c int) (p int) (o i64)) -> i64 !ffi
+  (progn (ffi-write-ptr c 136 p) (fx/ (fx- (slot c 136) (slot c o)) 4096)))
+
+;; Whether the sz bytes at p lie in one live block, as MEM_DECOMMIT requires.
+(def- in-block? ((c int) (p int) (sz i64)) -> bool !ffi
+  (let ((o (block-of c p 1024)))
+    (and (fx< o 4096) (fx> sz 0) (fx<= sz (fx* 4096 (pages (slot c (fx+ o 8)))))
+         (fx<= (fx+ (page-of c p o) (pages sz)) (pages (slot c (fx+ o 8)))))))
+
+;; MEM_DECOMMIT of sz bytes at p: the pages must be committed pages of one live block.
+(def- decommit! ((c int) (p int) (sz i64)) -> i64 !ffi
+  (let ((o (block-of c p 1024)))
+    (w/w64-chk (fx< o 4096) "MEM_DECOMMIT hits a live block")
+    (let* ((i (page-of c p o)) (n (pages sz)) (m (ffi-read-ptr c (fx+ o 4096))))
+      (w/w64-chk (and (fx> n 0) (fx<= (fx+ i n) (pages (slot c (fx+ o 8)))) (fx= (map-run m i (fx+ i n) 0) (fx+ i n)))
+        "MEM_DECOMMIT covers committed pages")
+      (ffi-memset (+ m i) 1 n)
+      0)))
+
+;; First page index from i below n whose map byte is not v, or n.
+(def- map-run ((m int) (i i64) (n i64) (v i64)) -> i64 !ffi
+  (if (or (fx>= i n) (not (fx= (ffi-read-u8 m i) v))) i (map-run m (fx+ i 1) n v)))
+
 (def- v-free ((c int) (a int)) -> i64 !ffi
-  (if (fx= (arg32 a 2) 32768)
-    (let ((o (block-slot c (arg a 0) 1024)))
-      (w/w64-chk (= (arg a 1) 0) "MEM_RELEASE takes size 0")
-      (c-protect (arg a 0) (ffi-read-ptr c (fx+ o 8)) 0)
-      (ffi-write-ptr c o 0)
-      (bump! c 8 -1)
-      (w/w64-set-last-err 87)
-      (ret32 1))
-    (ret-ptr c (w/w64-call4 (ffi-read-ptr c 48) (arg a 0) (arg a 1) (arg a 2) 0))))
+  (cond
+    ((fx= (arg32 a 2) 32768)
+     (let ((o (block-slot c (arg a 0) 1024)))
+       (w/w64-chk (= (arg a 1) 0) "MEM_RELEASE takes size 0")
+       (c-protect (arg a 0) (ffi-read-ptr c (fx+ o 8)) 0)
+       (ffi-write-ptr c o 0)
+       (ffi-free-buf (ffi-read-ptr c (fx+ o 4096)) (fx+ (pages (slot c (fx+ o 8))) 8))
+       (bump! c 8 -1)
+       (w/w64-set-last-err 87)
+       (ret32 1)))
+    ((not (in-block? c (arg a 0) (ffi-read-i64 a 8))) (fail32 487))
+    (t
+     (progn
+       (decommit! c (arg a 0) (arg32 a 1))
+       (ret-ptr c (w/w64-call4 (ffi-read-ptr c 48) (arg a 0) (arg a 1) (arg a 2) 0))))))
+
+;; VirtualQuery: runs of equal pages in a live block are committed (State 4096) or reserved (8192); the rest is free.
+;; An address above user space, or a blown fuse, fails the call and leaves the buffer as it was.
+(def- v-query ((c int) (p int) (o int)) -> i64 !ffi
+  (let ((e (block-of c p 1024)) (bad (or (blown c 144) (>= p 140737488355328))))
+    (cond
+      (bad (w/w64-set-last-err 87) 0)
+      ((fx>= e 4096) (ffi-write-i64 o 8 0) (ffi-write-i64 o 24 4096) (ffi-write-i64 o 32 65536) 48)
+      (t (let* ((base (ffi-read-ptr c e)) (i (page-of c p e)) (m (ffi-read-ptr c (fx+ e 4096)))
+             (v (ffi-read-u8 m i)))
+        (ffi-write-ptr o 8 base)
+        (ffi-write-i64 o 24 (fx* 4096 (fx- (map-run m i (pages (slot c (fx+ e 8))) v) i)))
+        (ffi-write-i64 o 32 (if (fx= v 0) 4096 8192))
+        48)))))
 
 ;; The Linux descriptor behind a HANDLE; the bridge numbers its standard handles 1 and 2.
 (def- fd-of ((h int)) -> i64 !ffi (cond ((= h 1) 1) ((= h 2) 2) (t (ffi-read-i64 h 0))))
@@ -479,6 +537,7 @@
     ((fx= k 15) (exe-w c (arg a 0) (arg a 1) (arg32 a 2)))
     ((fx= k 16) (v-alloc c a))
     ((fx= k 17) (v-free c a))
+    ((fx= k 19) (v-query c (arg a 0) (arg a 1)))
     (t (find-close c (arg a 0)))))
 
 ;; FFI callback behind every thunk. An error that crossed the callback boundary would only make
@@ -493,7 +552,7 @@
         "CloseHandle" "ReadFile" "WriteFile" "GetFileType" "GetFileInformationByHandle"
         "GetFileInformationByHandleEx" "FindFirstFileW" "CreateDirectoryW" "DeleteFileW"
         "MoveFileExW" "GetCurrentDirectoryW" "GetModuleFileNameW" "VirtualAlloc"
-        "VirtualFree" "FindClose"))
+        "VirtualFree" "FindClose" "VirtualQuery"))
 
 ;; ---- Machine-code thunks ----
 
@@ -916,6 +975,83 @@
                      (growths (wc-len (slot c 88) 0) 520 0)))
          "one VirtualAlloc block per UTF-16 buffer growth")))))
 
+;; Unmap the n-page pieces (k*mul + add) mod cnt, k = 0.., of the block at p. The block and the first word of the piece
+;; still to come stay until the last piece releases the block.
+(def- unmap-order! ((e any) (c int) (p int) (n i64) (cnt i64) (mul i64) (add i64) (k i64) (live i64)) -> bool (!io !ffi)
+  (if (fx>= k cnt)
+    (w/w64-chk-eq (slot c 8) (fx- live 1) (cat "the last piece releases the block, order " (str (list n cnt mul add))))
+    (let ((off (fx* (fx* 4096 n) (mod (fx+ (fx* k mul) add) cnt))))
+      (w/w64-chk-eq (slot c 8) live "a partial munmap keeps the block")
+      (w/w64-chk-eq (ffi-read-i64 p off) (fx+ off 1) "a partial munmap keeps the other pages")
+      (chk-rt e "rt_pal_munmap" nil (list (+ p off) (fx* 4096 n)) 0)
+      (unmap-order! e c p n cnt mul add (fx+ k 1) live))))
+
+;; Write off + 1 at every 4 KiB offset below sz of p.
+(def- stamp! ((p int) (off i64) (sz i64)) -> int !ffi
+  (if (fx>= off sz) p (progn (ffi-write-i64 p off (fx+ off 1)) (stamp! p (fx+ off 4096) sz))))
+
+;; Unmap cnt pieces of n pages in one order per (mul add) pair.
+(def- chk-orders ((e any) (c int) (n i64) (cnt i64) (orders (list (list i64)))) -> bool (!io !ffi)
+  (if (null orders) t
+    (let* ((sz (fx* (fx* 4096 n) cnt)) (p (stamp! (rt e "rt_pal_mmap_anon" (list sz)) 0 sz)))
+      (unmap-order! e c p n cnt (nth 0 (car orders)) (nth 1 (car orders)) 0 (slot c 8))
+      (chk-orders e c n cnt (cdr orders)))))
+
+;; A range that starts in one block and ends in another releases neither, wherever it ends in the second one, whose
+;; first page is its only live one.
+(def- chk-two-blocks ((e any) (c int)) -> bool (!io !ffi)
+  (let* ((a (rt e "rt_pal_mmap_anon" (list 65536))) (b (rt e "rt_pal_mmap_anon" (list 65536)))
+         (lo (if (< a b) a b)) (hi (stamp! (if (< a b) b a) 0 65536)) (live (slot c 8)))
+    (chk-rt e "rt_pal_munmap" nil (list (+ hi 4096) 61440) 0)
+    (chk-rt e "rt_pal_munmap" nil (list lo (+ (- hi lo) 4096)) -5)
+    (chk-rt e "rt_pal_munmap" nil (list lo (+ (- hi lo) 65536)) -5)
+    (w/w64-chk-eq (slot c 8) live "a range over two blocks releases neither")
+    (w/w64-chk-eq (ffi-read-i64 hi 0) 1 "a range over two blocks keeps the second")
+    (chk-rt e "rt_pal_munmap" nil (list lo 65536) 0)
+    (chk-rt e "rt_pal_munmap" nil (list hi 4096) 0)
+    (w/w64-chk-eq (slot c 8) (fx- live 2) "both blocks are released")))
+
+;; Unmap pages 4 to 7 of a block while its k-th VirtualQuery fails, for k up to 6. The other pages are gone except page
+;; `keep`, if any. A failed query may keep the block, but must never release one that has a live page.
+(def- chk-lost-query ((e any) (c int) (keep i64) (k i64)) -> bool (!io !ffi)
+  (if (fx> k 6) t
+    (let ((live (slot c 8)) (p (stamp! (rt e "rt_pal_mmap_anon" (list 65536)) 0 65536)) (at (fx* 4096 keep)))
+      (chk-rt e "rt_pal_munmap" nil (list p 16384) 0)
+      (if (fx= keep 0) (chk-rt e "rt_pal_munmap" nil (list (+ p 32768) 32768) 0)
+        (progn (chk-rt e "rt_pal_munmap" nil (list (+ p 32768) (fx- at 32768)) 0)
+          (chk-rt e "rt_pal_munmap" nil (list (+ p (fx+ at 4096)) (fx- 61440 at)) 0)))
+      (ffi-write-i64 c 144 k)
+      (chk-rt e "rt_pal_munmap" nil (list (+ p 16384) 16384) 0)
+      (let ((unused (slot c 144)))
+        (ffi-write-i64 c 144 0)
+        (w/w64-chk (or (fx> keep 0) (fx= unused 0) (fx= (slot c 8) live)) "without a failed query the block is released")
+        (if (fx= keep 0) 0
+          (progn (w/w64-chk-eq (slot c 8) (fx+ live 1) (cat "a block with a live page survives failed query " (str k)))
+            (w/w64-chk-eq (ffi-read-i64 p at) (fx+ at 1) "a failed query keeps the live page")))
+        (if (fx= (slot c 8) live) t (chk-rt e "rt_pal_munmap" nil (list p 0) 0))
+        (chk-lost-query e c keep (fx+ k 1))))))
+
+;; munmap releases a block when its last piece goes, whichever piece that is: 16 message pages in arrival, reverse and
+;; mixed order, a block that is no multiple of 64 KiB, and large halves. Size 0 releases; a negative size and one
+;; that wraps are refused.
+(def- chk-unmap ((e any) (c int)) -> bool (!io !ffi)
+  (let ((live (slot c 8)) (p (rt e "rt_pal_mmap_anon" (list 65536))))
+    (chk-orders e c 1 16 (list (list 1 0) (list 15 15) (list 7 3) (list 5 0)))
+    (chk-orders e c 1 5 (list (list 1 0) (list 4 4) (list 2 1)))
+    (chk-orders e c 40 2 (list (list 1 0) (list 1 1)))
+    (chk-orders e c 16 3 (list (list 1 0) (list 1 1) (list 2 2)))
+    (chk-orders e c 1 1 (list (list 1 0)))
+    (chk-two-blocks e c)
+    (chk-lost-query e c 0 1)
+    (chk-lost-query e c 12 1)
+    (chk-rt e "rt_pal_munmap" nil (list p -1) -22)
+    (chk-rt e "rt_pal_munmap" nil (list -4096 8192) -22)
+    (chk-rt e "rt_pal_munmap" nil (list -8192 8191) -22)
+    (chk-rt e "rt_pal_munmap" nil (list p (- 281474976714752 p)) -5)
+    (w/w64-chk-eq (slot c 8) (fx+ live 1) "a range past user space releases nothing")
+    (chk-rt e "rt_pal_munmap" nil (list p 0) 0)
+    (w/w64-chk-eq (slot c 8) live "size 0 releases the block")))
+
 ;; Run every direct check on fixture directory d. The first open allocates the PAL fd table, so
 ;; it precedes the leak baseline.
 (def- run-pal ((e any) (c int) (d str) (cwd str)) -> i64 (!io !ffi)
@@ -931,6 +1067,7 @@
                   (10047 97) (10048 98) (10049 99) (10051 101) (10053 103) (10054 104)
                   (10055 105) (10056 106) (10057 107) (10058 32) (10060 110) (10061 111)
                   (10065 113) (99999 5)))
+    (chk-unmap e c)
     (run-stats e d)
     (chk-root e d (cat "\\\\?\\C:" win-d))
     (chk-root e d (cat "\\\\?\\UNC\\server\\share" win-d))
@@ -950,11 +1087,11 @@
   (let* ((av (sys-argv))
          (cwd (nth 3 av))
          (extra (if (fx= (len av) 5) (nth 4 av) ""))
-         (c (ffi-alloc-buf 4096))
+         (c (ffi-alloc-buf 8192))
          (code (c-rwx 16384))
          (tc (ffi-alloc-buf 131072))
          (ansi (ffi-alloc-buf 24)))
-    (ffi-memset c 0 4096)
+    (ffi-memset c 0 8192)
     (ffi-memset tc 0 131072)
     (ffi-write-ptr c 24 (new-wide (nth 2 av)))
     (ffi-write-ptr c 32 (new-wide cwd))

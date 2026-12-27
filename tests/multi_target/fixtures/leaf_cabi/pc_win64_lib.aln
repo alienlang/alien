@@ -1,0 +1,19 @@
+;;; tests/multi_target/fixtures/leaf_cabi/pc_win64_lib.aln
+;;; Windows x64 library that win64_stock_live_test.aln builds as three DLLs: as is, with `(work 1)` appended so that
+;;; the call runs at library init, and with an `(error ...)` after it so that init fails. pc_win64_lib_host.aln loads
+;;; them. PEER_PORT, when set, is the port of a node listener on this machine.
+
+(extern-c c-env "GetEnvironmentVariableA" ((name c-str) (buf c-ptr) (n u32)) -> u32)
+
+;; Connect to the listener. Without one, fail on a host that is not an address, which still reads the node secret.
+(def join () -> any (!ffi !net !try)
+  (let* ((b (ffi-alloc-buf 16)) (n (c-env "PEER_PORT" b 16)) (port (if (fx= n 0) 0 (int (ffi-read-str b n)))))
+    (ffi-free-buf b 16)
+    (xa-try (lambda () (if (fx= port 0) (node-connect 5 "no-such-host" 1) (node-connect 5 "127.0.0.1" port))))))
+
+;; Send n to this thread and receive it, which fills the message cache, then join the listener.
+(def work ((n i64)) -> i64 (!actors !ffi !io !net !try)
+  (let* ((_ (send (self) n)) (r (recv)))
+    (progn (join) r)))
+
+(export-c "al_work" work ((n i64)) -> i64)
