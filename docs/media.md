@@ -206,7 +206,8 @@ pub fn xa_cli_main() -> i64 !io {
 
 </details>
 
-Run it directly with `alien-run`:
+Save the Alien example as `my_media_pipeline.aln` in the repository root and
+run it with `alien-run`:
 
 ```bash
 ./build/alien-run --lib-dir lib my_media_pipeline.aln

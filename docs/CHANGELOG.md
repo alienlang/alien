@@ -74,6 +74,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   without loss.
 - `make test-lib` now runs the media checks as five sections (`media_suites_a`, `media_wasm_a`, `media_suites_b`, `media_wasm_b` and `media_sdk`) instead of one section that timed out on a hosted 4-CPU machine. The sections are `--part` slices that partition the media runner, so every suite, wasm32 probe and freshness check still runs in the same modes, while `make test-media` keeps running the whole runner in one process.
 - ML mobile maps weights from sealed memfds on older Linux kernels.
+- Correct the mobile quickstarts and Web TypeScript import, restore Kotlin SDK compilation, and compile the AlienTouch Kit example in its bundle suite.
 - **Hopper `sm_90a` WGMMA grouped GEMM, FA3 D=128 barrier reduction, and cuBLASLt autotuning:**
   Upgraded `wgmma_standalone_gemm.aln` from a 3-stage TMA ring (148 KB) to a 4-stage bitwise-indexed
   ring (216 KB, `GROUP_M=16` L2 super-tile swizzle), switched consumer `mbar_empty` arrivals to

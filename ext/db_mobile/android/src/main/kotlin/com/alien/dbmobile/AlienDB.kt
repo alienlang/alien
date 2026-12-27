@@ -1421,13 +1421,19 @@ class AlienDB private constructor(
         )
     }
 
-    /** Return the authenticated manifest generation of the currently open database handle. */
-    suspend fun manifestGeneration(): Long = runOnDbThread {
+    /** Return the current handle on the DB thread or report NOT_OPEN. */
+    private fun requireOpenHandleLocked(): Long {
         if (dbHandle == 0L) {
             throw AlienDBException(AlienDBStatus.NOT_OPEN, "database handle is not open")
         }
+        return dbHandle
+    }
+
+    /** Return the authenticated manifest generation of the currently open database handle. */
+    suspend fun manifestGeneration(): Long = runOnDbThread {
+        val h = requireOpenHandleLocked()
         val outGen = LongArray(1)
-        val rc = AlienDBNative.nativeDbManifestGeneration(dbHandle, outGen)
+        val rc = AlienDBNative.nativeDbManifestGeneration(h, outGen)
         if (rc != AlienDBStatus.OK.code) {
             throw AlienDBException(AlienDBStatus.fromCode(rc))
         }
@@ -1436,11 +1442,9 @@ class AlienDB private constructor(
 
     /** Seal a raw ADMC sync envelope with ADME v1 direction separation (1 = SyncReq, 2 = SyncResp). */
     suspend fun syncSeal(direction: Int, rawAdmc: ByteArray): ByteArray = runOnDbThread {
-        if (dbHandle == 0L) {
-            throw AlienDBException(AlienDBStatus.NOT_OPEN, "database handle is not open")
-        }
+        val h = requireOpenHandleLocked()
         val outStatus = IntArray(1)
-        val outEnv = AlienDBNative.nativeDbSyncSeal(dbHandle, direction, rawAdmc, outStatus)
+        val outEnv = AlienDBNative.nativeDbSyncSeal(h, direction, rawAdmc, outStatus)
         if (outEnv == null || outStatus[0] != AlienDBStatus.OK.code) {
             throw AlienDBException(AlienDBStatus.fromCode(outStatus[0]))
         }
@@ -1449,11 +1453,9 @@ class AlienDB private constructor(
 
     /** Open and authenticate an ADME v1 sealed ADMC sync envelope with expected direction (1 = SyncReq, 2 = SyncResp). */
     suspend fun syncOpen(expectedDir: Int, sealedEnv: ByteArray): ByteArray = runOnDbThread {
-        if (dbHandle == 0L) {
-            throw AlienDBException(AlienDBStatus.NOT_OPEN, "database handle is not open")
-        }
+        val h = requireOpenHandleLocked()
         val outStatus = IntArray(1)
-        val outAdmc = AlienDBNative.nativeDbSyncOpen(dbHandle, expectedDir, sealedEnv, outStatus)
+        val outAdmc = AlienDBNative.nativeDbSyncOpen(h, expectedDir, sealedEnv, outStatus)
         if (outAdmc == null || outStatus[0] != AlienDBStatus.OK.code) {
             throw AlienDBException(AlienDBStatus.fromCode(outStatus[0]))
         }
@@ -1809,10 +1811,7 @@ class AlienDB private constructor(
 
     /** Return the number of live POSIX-mmap-backed segments currently attached to this open handle. */
     suspend fun mappedSegmentCount(): Int = runOnDbThread {
-        if (dbHandle == 0L) {
-            throw AlienDBException(AlienDBStatus.NOT_OPEN, "database handle is not open")
-        }
-        val cnt = AlienDBNative.nativeMappedSegmentCount(dbHandle)
+        val cnt = AlienDBNative.nativeMappedSegmentCount(requireOpenHandleLocked())
         if (cnt < 0) {
             throw AlienDBException(AlienDBStatus.BAD_ARG, "failed to read mapped segment count")
         }

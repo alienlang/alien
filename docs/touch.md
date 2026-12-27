@@ -244,11 +244,13 @@ Setting `AM_PROP_A11Y_ROLE` (`104`, or `dsl/p-a11y-role`) to a `chrome:*` token 
 
 ### Build, Live Reload & Zero-Runtime Native Codegen Commands
 
-Run all commands from the repository root:
+Run from the repository root. Stop the dev process with Ctrl-C before
+running the emitter commands. See the
+[`examples/touch/` README](../examples/touch/README.md) for host requirements.
 
 ```sh
-# 1. Start authenticated < 2 ms live hot-reload dev loop on any .aln UI file
-build/alien-run -O2 examples/touch/touch_cli.aln dev examples/touch/widget_gallery.aln
+# 1. Start the authenticated hot-reload loop with the headless counter app
+build/alien-run -O2 examples/touch/touch_cli.aln dev examples/touch/counter.aln
 
 # 2. Emit checked AMBC v1 bytecode (dev / shared cross-platform bundle)
 build/alien-run --lib-dir lib examples/touch/emit_bytecode.aln \
