@@ -2,7 +2,9 @@
 ;;; Internal shard imported by png; compiles with --caps none --strict-types.
 
 (module png_filter
-  (export PngSpec make-pngspec png-expected-bytes png-decode-pixels png-decode-pixels-with
+  (export PngSpec make-pngspec pngspec-w pngspec-h pngspec-bit-depth pngspec-color-type pngspec-interlace pngspec-out-ch
+          pngspec-plte pngspec-plte-n pngspec-has-trns pngspec-trns-alpha pngspec-trns-r pngspec-trns-g pngspec-trns-b
+          png-expected-bytes png-decode-pixels png-decode-pixels-with
           png-decode-pixels-str png-decode-pixels-u8 png-filter-check-selftest
           build-pal8-tab png-decode-direct-u8 png-decode-direct-str)
 

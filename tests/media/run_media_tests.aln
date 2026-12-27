@@ -26,6 +26,7 @@
 ;;; ALIEN defaults to build/alien and ALIEN_RUN to build/alien-run.
 
 (import golden_set :as gs)
+(import png_rows_checks :as prc)
 (import sh :as sh)
 (import test_tree :as tt)
 
@@ -66,6 +67,7 @@
         (list "tests/media/webp_anim_enc_test.aln" "MEDIA_WEBP_ANIM_ENC_OK")
         (list "tests/media/meta_test.aln" "MEDIA_META_OK")
         (list "tests/media/tile_test.aln" "MEDIA_TILE_OK")
+        (list "tests/media/png_rows_test.aln" "MEDIA_PNG_ROWS_OK")
         (list "tests/media/jpeg_thumb_test.aln" "MEDIA_JPEG_THUMB_OK")
         (list "tests/media/photo_thumbnail_test.aln" "MEDIA_PHOTO_THUMBNAIL_OK")
         (list "tests/media/gif_bmp_hardening_test.aln" "MEDIA_GIF_BMP_HARDENING_OK")
@@ -312,15 +314,15 @@
       ((or (equal marker "MEDIA_W5_CAMERA_OK") (equal marker "MEDIA_W5_ADMISSION_OK")
            (equal marker "MEDIA_JPEG_ENC_OK") (equal marker "MEDIA_EXIF_OK")
            (equal marker "MEDIA_WEBP_VP8_ENC_OK") (equal marker "MEDIA_WEBP_ANIM_ENC_OK")
-           (equal marker "MEDIA_META_OK") (equal marker "MEDIA_TILE_OK")
+           (equal marker "MEDIA_META_OK") (equal marker "MEDIA_TILE_OK") (equal marker "MEDIA_PNG_ROWS_OK")
            (equal marker "MEDIA_JPEG_THUMB_OK") (equal marker "MEDIA_GIF_BMP_HARDENING_OK")
            (equal marker "MEDIA_WEBP_META_HARDENING_OK") (equal marker "MEDIA_SDK_CONTRACT_OK"))
        (if (fx= (length ws) 1) "" (cat "malformed " marker " record")))
       ((equal marker "MEDIA_PHOTO_THUMBNAIL_OK")
        (if (and (keys-exact? (cdr ws) (list "works" "total"))
-                (equal (field rec "works") "14") (equal (field rec "total") "38"))
+                (equal (field rec "works") "26") (equal (field rec "total") "38"))
          ""
-         "expected MEDIA_PHOTO_THUMBNAIL_OK works=14 total=38"))
+         "expected MEDIA_PHOTO_THUMBNAIL_OK works=26 total=38"))
       ((equal marker "MEDIA_WEBP_VP8_OK")
        (if (and (keys-exact? (cdr ws) (list "n" "transcript"))
                 (equal (field rec "n") (str (if full 100000 2000)))
@@ -668,8 +670,8 @@
         ((equal part "wasm-b")
          (or (equal rec "MEDIA_WASM_PART_OK wasm-b websdk=rt")
              (and (not req-rt) (equal rec "MEDIA_WASM_PART_OK wasm-b websdk=build-only"))))
-        (t (or (equal rec "MEDIA_WASM_PARITY_ALL_OK modules=49 cells=4 h4=1 websdk=rt neg=4")
-               (and (not req-rt) (equal rec "MEDIA_WASM_PARITY_ALL_OK modules=49 cells=4 h4=1 websdk=build-only neg=4"))))))
+        (t (or (equal rec "MEDIA_WASM_PARITY_ALL_OK modules=50 cells=4 h4=1 websdk=rt neg=4")
+               (and (not req-rt) (equal rec "MEDIA_WASM_PARITY_ALL_OK modules=50 cells=4 h4=1 websdk=build-only neg=4"))))))
 
 ;; Runs one selection of the Wave 5 Wasm32 promoted parity suite in its own scratch directory and validates
 ;; its exact terminal record. Returns (failures skips).
@@ -1862,6 +1864,8 @@
          (r4e (r4-env-and-sandbox-check alien tmp))
          (_ (media-step! "main" "media sdk: r5 dispatch and sandbox"))
          (r5s (r5-env-and-sandbox-check alien tmp))
+         (_ (media-step! "main" "media sdk: PNG rows without kernels, live heap"))
+         (prw (prc/env-and-heap-check (timeout-path) alien tmp))
          (_ (media-step! "main" "media sdk: r5 pool-cap matrix"))
          (r5e (r5-pool-cap-matrix-check alien tmp))
          (_ (media-step! "main" "media sdk: C11 SDK matrix"))
@@ -1870,7 +1874,7 @@
          (cls (sdk-scripts-check))
          (_ (media-step! "main" "media sdk: routing scale"))
          (rsl (routing-scale alien tmp full)))
-    (add-results r4e (add-results r5s (add-results r5e (add-results sdkc (add-results cls rsl)))))))
+    (add-results prw (add-results r4e (add-results r5s (add-results r5e (add-results sdkc (add-results cls rsl))))))))
 
 ;; Chart and extraction freshness, the Lean mutants, bench and classifier self-tests, the showcase GIF, the
 ;; W4 production check, results-validator negatives, oracle availability, and the inventory and size caps.

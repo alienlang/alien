@@ -1,0 +1,518 @@
+;;; tests/media/png_rows_test.aln -- PNG thumbnails decoded row by row (lib/image_mods/png_rows.aln and its route in media_tile).
+;;; The reference is always the whole decoded image, turned with frame-orient and resized with resize-frame.
+;;; Covers every colour type and depth, tRNS, EXIF orientations, IDAT splits, block types, both inflate steps, exact limits,
+;;; block floods, and equal error texts for damaged streams.
+
+(import result :as res)
+(import image :as img)
+(import deflate :as defl)
+(import png_zlib :as pz)
+(import png_geom :as pg)
+(import png_rows :as pr)
+(import media_frame :as mf)
+(import media_resize :as mres)
+(import media_tile :as mt)
+(import media_decode_core :as mdc)
+(import media_mutant_helpers :as mh)
+
+;; Fails the test with msg when ok is false.
+(def- check ((ok bool) (msg str)) -> i64 (!io)
+  (if ok 0 (progn (print (cat "FAIL png_rows_test: " msg)) (error (cat "FAIL: " msg)))))
+
+;; The value of r, or a failed test with msg and the error text.
+(def- (unwrap-ok a) ((r (res/Result a str)) (msg str)) -> a (!io)
+  (match r ((res/Ok v) v) ((res/Err e) (progn (print (cat "FAIL png_rows_test: " msg ": " e)) (error (cat "FAIL: " msg))))))
+
+;; The error text of r, or "" when it is Ok.
+(def- (err-text a) ((r (res/Result a str))) -> str
+  (match r ((res/Err e) e) ((res/Ok _) "")))
+
+;; Runs f on every element of xs.
+(def- (each a !e) ((xs (list a)) (f (fn (a) i64 !e))) -> i64 !e
+  (if (null xs) 0 (progn (funcall f (car xs)) (each (cdr xs) f))))
+
+;; ---------------------------------------------------------------------------
+;; PNG construction
+;; ---------------------------------------------------------------------------
+
+;; Big-endian 32-bit and little-endian 16-bit encodings.
+(def- u32be ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+(def- u16le ((v i64)) -> str (cat (bytes-byte (fxand v 255)) (bytes-byte (fxshr v 8))))
+
+;; One PNG chunk with its CRC-32.
+(def- chunk ((ty str) (body str)) -> str
+  (let ((b (cat ty body))) (cat (u32be (len body)) b (u32be (pz/crc32-range 0 b 0 (len b))))))
+
+;; Splits z into IDAT chunks of cut bytes (cut 0 = one chunk).
+(def- idats ((z str) (i i64) (cut i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len z)) (reverse acc)
+    (let ((e (if (or (fx<= cut 0) (fx> (fx+ i cut) (len z))) (len z) (fx+ i cut)))) (idats z e cut (cons (chunk "IDAT" (sub z i e)) acc)))))
+
+;; A non-interlaced PNG with pre before and post behind its image data.
+(def- png-of ((w i64) (h i64) (bd i64) (ct i64) (pre (list str)) (z str) (cut i64) (post (list str))) -> str
+  (bytes-concat (cons (cat (bytes-byte 137) "PNG" (bytes-byte 13) (bytes-byte 10) (bytes-byte 26) (bytes-byte 10))
+                      (cons (chunk "IHDR" (cat (u32be w) (u32be h) (bytes-byte bd) (bytes-byte ct) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+                            (append pre (append (idats z 0 cut nil) (append post (list (chunk "IEND" "")))))))))
+
+;; An eXIf chunk with the given orientation.
+(def- exif ((ori i64)) -> str
+  (chunk "eXIf" (cat "II" (u16le 42) (u16le 8) (u16le 0) (u16le 1) (u16le 274) (u16le 3) (u16le 1) (u16le 0) (u16le ori) (u16le 0) (u16le 0) (u16le 0))))
+
+;; Scanlines of rb bytes: the filter types take turns from f0 on (or stay f0 when fixed), and noise of changing strength follows,
+;; so that the compressor emits literals, short and long matches.
+(def- scan-bytes ((v !u8-vec) (i i64) (rb i64) (f0 i64) (fixed bool) (m i64) (x i64)) -> u8-vec
+  (if (fx>= i (u8-vec-len v)) v
+    (let* ((x1 (mh/lcg x)) (row (fx/ i (fx+ rb 1))) (z (fxand (fxshr i 9) 7))
+           (mask (cond ((fx< z 3) 255) ((fx= z 3) 0) ((fx= z 4) 1) (t 31))))
+      (scan-bytes (u8-vec-set v i (if (fx= (fxmod i (fx+ rb 1)) 0) (if fixed f0 (fxmod (fx+ f0 row) 5)) (fxand (fxand (fxshr x1 16) mask) m)))
+                  (fx+ i 1) rb f0 fixed m x1))))
+
+;; The scanline bytes of a w x h image; values are masked by m.
+(def- raw-of ((w i64) (h i64) (bd i64) (ct i64) (f0 i64) (fixed bool) (m i64)) -> str
+  (let* ((rb (pg/raw-row-bytes w ct bd)) (n (fx* h (fx+ rb 1)))) (bytes-from-tvec (scan-bytes (u8-vec-make n 0) 0 rb f0 fixed m (fx+ (fx* 31 w) h)) 0 n)))
+
+;; n bytes b.
+(def- fill-str ((n i64) (b i64)) -> str (bytes-from-tvec (u8-vec-make n b) 0 n))
+
+;; s repeated k times.
+(def- rep ((s str) (k i64) (acc (list str))) -> str (if (fx<= k 0) (bytes-concat acc) (rep s (fx- k 1) (cons s acc))))
+
+;; A PLTE chunk of n colours, and a tRNS chunk of n alphas.
+(def- plte ((n i64)) -> str (chunk "PLTE" (sub (raw-of (fx* 3 n) 1 8 0 0 t 255) 1 (fx+ (fx* 3 n) 1))))
+(def- trns ((n i64)) -> str (chunk "tRNS" (sub (raw-of n 2 8 0 1 t 255) (fx+ n 2) (fx+ (fx* 2 n) 2))))
+
+;; One stored block.
+(def- stored-block ((body str) (fin bool)) -> str
+  (cat (bytes-byte (if fin 1 0)) (u16le (len body)) (u16le (fx- 65535 (len body))) body))
+
+;; Stored blocks of at most k bytes for raw[i..], the last one final.
+(def- stored-go ((raw str) (i i64) (k i64) (acc (list str))) -> str
+  (let* ((n (len raw)) (e (if (fx< (fx+ i k) n) (fx+ i k) n)) (m (fx- e i))
+         (a1 (cons (cat (bytes-byte (if (fx= e n) 1 0)) (u16le m) (u16le (fx- 65535 m)) (sub raw i e)) acc)))
+    (if (fx= e n) (bytes-concat (reverse a1)) (stored-go raw e k a1))))
+
+;; raw as stored blocks of at most k bytes in a zlib stream with header hd.
+(def- stored ((raw str) (k i64) (hd str)) -> str
+  (cat hd (stored-go raw 0 k nil) (u32be (adler32-update 1 raw 0 (len raw)))))
+
+;; ---------------------------------------------------------------------------
+;; Equal pixels
+;; ---------------------------------------------------------------------------
+
+;; Limits that never matter here, for both paths.
+(def- wide-fl () -> mf/FrameLimits (mf/frame-limits 32768 32768 67108864 268435456))
+(def- wide-ml () -> mdc/MediaLimits
+  (mdc/media-limits 67108864 (wide-fl) (mf/pipeline-limits 1073741824 1099511627776)))
+(def- wide-il () -> img/ImageLimits (img/image-limits-i64 32768 32768 67108864 268435456))
+
+;; The whole image of p.
+(def- full ((p str) (tag str)) -> mf/Frame (!io)
+  (unwrap-ok (mdc/decode-image-raster-limits-only p (wide-ml)) (cat tag " full decode")))
+
+;; The rows thumbnail with all the work it wants.
+(def- rows ((p str) (tw i64) (th i64) (ori i64)) -> (res/Result u8-vec str)
+  (pr/png-rows-thumb p (wide-il) tw th ori 1152921504606846975))
+
+;; The rows thumbnail of p must equal f turned by ori and resized to tw x th (both cut to the turned size).
+(def- same ((p str) (f mf/Frame) (tw0 i64) (th0 i64) (ori i64) (tag str)) -> i64 (!io)
+  (let* ((fl (wide-fl)) (pl (mf/pipeline-default-limits)) (g (if (fx= ori 1) f (unwrap-ok (mf/frame-orient f ori fl pl) (cat tag " turn"))))
+         (tw (if (fx< tw0 (mf/frame-width g)) tw0 (mf/frame-width g))) (th (if (fx< th0 (mf/frame-height g)) th0 (mf/frame-height g)))
+         (want (unwrap-ok (mres/resize-frame g tw th (mres/ResizeBilinear) fl pl) (cat tag " resize")))
+         (label (cat tag " to " (str tw) "x" (str th) " orientation " (str ori))) (got (unwrap-ok (rows p tw th ori) label)))
+    (check (fx= (u8-vec-len got) (fx* (fx* tw th) (mf/format-packed-channels (mf/frame-format f)))) (cat label " length"))
+    (check (equal (bytes-from-tvec got 0 (u8-vec-len got)) (bytes-from-tvec (mf/frame-buffer want 0) 0 (u8-vec-len got))) label)))
+
+;; Orientations ori..8 of p, at three sizes each.
+(def- all-turns ((p str) (f mf/Frame) (ori i64) (tag str)) -> i64 (!io)
+  (if (fx> ori 8) 0
+    (progn (same p f 40 23 ori tag) (same p f 1 1 ori tag) (same p f 9 4096 ori tag) (all-turns p f (fx+ ori 1) tag))))
+
+;; One w x 59 image of colour type ct and depth bd in every orientation.
+(def- one-format ((ct i64) (bd i64) (pre (list str)) (cut i64)) -> i64 (!io)
+  (let* ((tag (cat "ct" (str ct) " bd" (str bd) (if (null pre) "" " +") " cut " (str cut))) (w (fx+ 67 bd)) (h 59)
+         (p (png-of w h bd ct pre (defl/zlib-compress-level (raw-of w h bd ct 1 nil 255) (fx+ 1 (fxmod cut 9))) cut nil)) (f (full p tag)))
+    (all-turns p f 1 tag) (same p f 4096 4096 1 tag) (same p f 4096 4096 6 tag)
+    ;; The first row has no row above it, whatever its filter type.
+    (each '(2 3 4)
+      (lambda ((f0 i64)) -> i64
+        (let ((q (png-of w 3 bd ct pre (defl/zlib-compress (raw-of w 3 bd ct f0 nil 255)) 0 nil)) (tag1 (cat tag " first filter " (str f0))))
+          (same q (full q tag1) 4096 4096 1 tag1))))))
+
+;; Every colour type and depth, with and without tRNS, in every orientation; IDAT chunk sizes and levels change along the way.
+(def- test-formats () -> i64 (!io)
+  (let* ((key (lambda ((n i64)) -> (list str) (list (chunk "tRNS" (rep (cat (bytes-byte 0) (bytes-byte 1)) n nil))))))
+    (each '(1 2 4 8 16) (lambda ((bd i64)) -> i64 (progn (one-format 0 bd nil (fx+ bd 60)) (one-format 0 bd (funcall key 1) 7))))
+    (each '(1 2 4 8) (lambda ((bd i64)) -> i64 (progn (one-format 3 bd (list (plte (fxshl 1 bd))) 97) (one-format 3 bd (list (plte (fxshl 1 bd)) (trns (fxshl 1 (fx- bd 1)))) 1))))
+    (each '(8 16) (lambda ((bd i64)) -> i64 (progn (one-format 2 bd nil 0) (one-format 2 bd (funcall key 3) 2) (one-format 4 bd nil 3) (one-format 6 bd nil 600))))
+    ;; A palette shorter than the depth allows: its last entry is fine, the next index is an error on both paths.
+    (each '(1 2 4 8) (lambda ((bd i64)) -> i64 (progn (let* ((n (if (fx= bd 1) 1 (fx- (fxshl 1 bd) 1))) (raw (fill-str (fx* 9 (fx+ 1 (pg/raw-row-bytes 21 3 bd))) 0))
+             (last (cat (sub raw 0 (fx- (len raw) 1)) (bytes-byte (fxshl (fx- n 1) (fx- 8 bd))))) (over (cat (sub raw 0 (fx- (len raw) 1)) (bytes-byte (fxshl n (fx- 8 bd)))))
+             (mk (lambda ((r str)) -> str (png-of (if (fx= bd 8) 21 (fx+ 1 (fx* (fx/ 20 (fx/ 8 bd)) (fx/ 8 bd)))) 9 bd 3 (list (plte n)) (defl/zlib-compress r) 0 nil)))
+             (raw1 (fx* 9 (fx+ 1 (pg/raw-row-bytes (if (fx= bd 8) 21 (fx+ 1 (fx* (fx/ 20 (fx/ 8 bd)) (fx/ 8 bd)))) 3 bd)))))
+        (check (fx= raw1 (len raw)) "palette edge row length")
+        (same (funcall mk last) (full (funcall mk last) "last index") 5 5 1 (cat "last index bd" (str bd)))
+        (check (equal (err-text (rows (funcall mk over) 5 5 1)) "png: palette index out of range") (cat "index past the palette bd" (str bd)))
+        (check (equal (err-text (mdc/decode-image-raster-limits-only (funcall mk over) (wide-ml))) "png: palette index out of range")
+               (cat "index past the palette, full, bd" (str bd)))))))
+    0))
+
+;; One RGB image of 517 pixels per row from stream z, turned by a half.
+(def- one-stream ((z str) (h i64) (cut i64) (tag str)) -> i64 (!io)
+  (let ((p (png-of 517 h 8 2 nil z cut nil))) (same p (full p tag) 64 37 3 tag)))
+
+;; Rows of 16,001 bytes that repeat the noise of two rows before, 32,002 bytes back; every filter byte is 0.
+(def- far-rows ((v !u8-vec) (i i64)) -> u8-vec
+  (if (fx>= i (u8-vec-len v)) v
+    (far-rows (u8-vec-set v i (cond ((fx= (fxmod i 16001) 0) 0) ((fx>= i 32002) (u8-vec-ref v (fx- i 32002))) (t (fxand (fxshr (mh/lcg (fx* i 7919)) 11) 255)))) (fx+ i 1))))
+
+;; Streams longer than the window, in IDAT chunks of many sizes, with every block type and compression level.
+(def- test-streams () -> i64 (!io)
+  (let* ((w 517) (h 301) (raw (raw-of w h 8 2 0 nil 255)) (hd (cat (bytes-byte 120) (bytes-byte 156))))
+    (check (fx> (len raw) 400000) "the stream is longer than three windows")
+    (each '(1 6 9) (lambda ((lv i64)) -> i64 (progn (each '(0 13 61 64 65 127 600 4096 65536) (lambda ((cut i64)) -> i64 (progn (one-stream (defl/zlib-compress-level raw lv) h cut (cat "level " (str lv) " cut " (str cut)))))))))
+    (each '(1000 32768 65535) (lambda ((k i64)) -> i64 (progn (each '(0 5 4096 70000) (lambda ((cut i64)) -> i64 (progn (one-stream (stored raw k hd) h cut (cat "stored " (str k) " cut " (str cut)))))))))
+    ;; Matches from nearly a whole window back.
+    (let* ((g (bytes-from-tvec (far-rows (u8-vec-make (fx* 40 16001) 0) 0) 0 (fx* 40 16001))) (p (png-of 16000 40 8 0 nil (defl/zlib-compress g) 4096 nil)))
+      (check (fx< (len p) 60000) "the far matches are used") (same p (full p "far matches") 50 40 1 "far matches")
+      ;; The window reaches back that far, so the fast decoder reads it all: the bytes and one dynamic block.
+      (let ((k (least (lambda ((n i64)) -> bool (res/ok-p (pr/png-rows-thumb p (wide-il) 50 40 1 n))) 0 100000000)))
+        (check (fx<= (fx- k (len g)) 60928) (cat "far matches cost one block, " (str (fx- k (len g)))))))
+    ;; Empty chunks between the others.
+    (let* ((z (defl/zlib-compress raw)) (e (chunk "IDAT" "")) (p (png-of w h 8 2 (list e e (chunk "IDAT" (sub z 0 1)) e) (sub z 1 (len z)) 5000 (list e))))
+      (same p (full p "empty chunks") 64 37 3 "empty chunks"))
+    ;; A window smaller than the image goes to the standard decoder: stored blocks, then Huffman blocks with short distances.
+    (let ((small (cat (bytes-byte 8) (bytes-byte 29))) (flat (rep (cat (bytes-byte 0) (rep "abcdefg" 73 nil) "abcdef") 900 nil)))
+      (one-stream (stored raw 65535 small) h 4096 "small window, stored")
+      (let* ((z (defl/zlib-compress flat)) (p (png-of 517 900 8 0 nil (cat (bytes-byte 88) (bytes-byte 9) (sub z 2 (len z))) 50 nil))) (same p (full p "8 KiB window") 60 60 8 "8 KiB window")))
+    ;; Rows longer than the window, and a single row, column and pixel.
+    (let* ((r (raw-of 20001 5 16 6 1 nil 255)) (p (png-of 20001 5 16 6 nil (defl/zlib-compress-level r 1) 4096 nil))) (same p (full p "wide") 300 3 1 "wide") (same p (full p "wide") 3 300 7 "wide"))
+    (each (list (cons 1 1) (cons 1 300) (cons 300 1)) (lambda ((d (pair i64 i64))) -> i64 (progn (let* ((a (car d)) (b (cdr d)) (p (png-of a b 8 6 nil (defl/zlib-compress (raw-of a b 8 6 0 nil 255)) 0 nil))) (all-turns p (full p "thin") 1 (cat "thin " (str a)))))))
+    0))
+
+;; ---------------------------------------------------------------------------
+;; The two inflate steps
+;; ---------------------------------------------------------------------------
+
+;; Decodes the first Huffman block of z into a window with the CPU kernel (step 1) or plain code (step 0). The result is the
+;; bit position, output length and outcome, then the bytes.
+(def- first-block ((z str) (step i64)) -> str
+  (let* ((n (len z)) (wcap 131072) (emp (u8-vec-make 0 0)))
+    (bind ((p i64) (b i64) (c i64)) (pz/r5-refill z n 2 0 0)
+      (bind ((p1 i64) (b1 i64) (c1 i64) (sh pz/StreamHuff)) (pz/r5-open-huff z n p b c (pz/no-huff 0 1000000) 0)
+        (let* (((tab !u8-vec) (pz/r5-load-tab! sh t (u8-vec-make 32768 0)))
+               ((w !u8-vec) (pz/stream-huff-run (pz/make-streamspec z n 1000000 0 0 step emp 0 0 wcap 0) p1 b1 c1 (u8-vec-make (fx+ wcap 40) 0) 0 0 0 sh tab))
+               (o (pz/get-i64-le w (fx+ wcap 24))))
+          (cat (str (fx- (fx* 8 (pz/get-i64-le w wcap)) (pz/get-i64-le w (fx+ wcap 16)))) " " (str o) " " (str (pz/get-i64-le w (fx+ wcap 32))) " "
+               (bytes-from-tvec w 0 o)))))))
+
+;; Compares both steps on k damaged copies of z, whose header stays whole.
+(def- step-mutants ((k i64) (z str) (s i64)) -> i64 (!io)
+  (if (fx<= k 0) 0
+    (let* ((s1 (mh/lcg s)) (m (mh/flip-bits z (fx+ 1 (fxmod k 3)) 120 (if (fx= (fxmod k 2) 0) (len z) 400) s1)))
+      (check (equal (first-block m 0) (first-block m 1)) (cat "inflate steps differ on mutant " (str k)))
+      (step-mutants (fx- k 1) z (mh/lcg s1)))))
+
+;; The plain step must leave exactly what the kernel leaves, for whole blocks, for input cut at any byte and for damaged input.
+;; Without a kernel (ALIEN_NO_HW_MEDIA=1, or a target that has none) there is nothing to compare.
+(def- test-steps () -> i64 (!io)
+  (let ((texts (list (raw-of 211 97 8 2 0 nil 255) (raw-of 211 97 8 2 0 nil 7) (rep "abcabcabdabcabcabe" 900 nil) (fill-str 60000 7) (fill-str 400000 7)
+                     (cat (raw-of 40 40 8 0 0 nil 255) (fill-str 9000 0) (raw-of 40 40 8 0 0 nil 255)))))
+    (if (not (pz/r5-hw-inflate-ok? (u8-vec-make 16384 0))) 0
+      (each texts
+        (lambda ((s str)) -> i64
+          (each '(1 6 9)
+            (lambda ((lv i64)) -> i64
+              (let ((z (defl/zlib-compress-level s lv)))
+                (check (equal (first-block z 0) (first-block z 1)) (cat "inflate steps differ at level " (str lv)))
+                (if (fx> (len z) 1000) (step-mutants 150 z (fx+ lv (len z))) 0)
+                (each '(1 2 3 5 7 8 9 64 65 1000)
+                  (lambda ((cut i64)) -> i64
+                    (let ((c (sub z 0 (imax 2 (fx- (len z) cut)))))
+                      (if (fx> (len c) 400) (check (equal (first-block c 0) (first-block c 1)) "inflate steps differ on cut input") 0))))))))))))
+
+;; Larger of two fixnums.
+(def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+;; ---------------------------------------------------------------------------
+;; Limits
+;; ---------------------------------------------------------------------------
+
+;; Tile limits with the given working memory and work.
+(def- lim-of ((mem i64) (work i64)) -> mt/TileLimits (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 mem work nil))
+
+;; Smallest n in (lo, hi] for which ok holds, for an ok that stays true above it.
+(def- least ((ok (fn (i64) bool)) (lo i64) (hi i64)) -> i64
+  (if (fx<= (fx- hi lo) 1) hi (let ((m (fx/ (fx+ lo hi) 2))) (if (funcall ok m) (least ok lo m) (least ok m hi)))))
+
+;; The admission summary of p.
+(def- budget ((p str)) -> mdc/PngBudget (!io)
+  (unwrap-ok (mdc/png-admit-budget-with p (wide-ml) 16 nil) "budget"))
+
+;; A picture too large for the whole-image path at the default limits gives the right thumbnail, also turned and interlaced ones
+;; keep the memory error. Memory and work are exact: each passes at its limit and fails one under.
+(def- test-limits () -> i64 (!io)
+  (let* ((w 2300) (h 1900) (z (defl/zlib-compress-level (raw-of w h 8 2 1 nil 63) 1)) (p (png-of w h 8 2 nil z 8192 (list (exif 6)))) (f (full p "large"))
+         (fl (wide-fl)) (pl (mf/pipeline-default-limits)) (dl (mt/tile-default-limits)) (bil (mres/ResizeBilinear))
+         (turned (unwrap-ok (mf/frame-orient f 6 fl pl) "turn large"))
+         (r (unwrap-ok (mt/media-decode-thumbnail-meta p 256 256 t dl) "large thumbnail")) (s (unwrap-ok (mt/media-decode-thumbnail-meta p 256 256 nil dl) "large stored thumbnail"))
+         (no-turn (png-of w h 8 2 nil z 0 nil)) (u (unwrap-ok (mt/media-decode-thumbnail-meta no-turn 256 256 t dl) "large plain thumbnail"))
+         ;; Bytes 28 is the interlace flag of IHDR.
+         (lace (let ((b (cat (sub p 12 28) (bytes-byte 1)))) (cat (sub p 0 12) b (u32be (pz/crc32-range 0 b 0 (len b))) (sub p 33 (len p)))))
+         (mem-err "tile: working memory budget exceeded") (work-err "tile: work budget exceeded"))
+    (check (fx> (mdc/pngbudget-working-bytes (budget p)) 16777216) "the large picture does not fit as a whole")
+    (check (mf/frame-equal? (mt/thumbresult-frame r) (unwrap-ok (mres/resize-frame turned 211 256 bil fl pl) "resize large")) "large turned thumbnail")
+    (check (and (fx= (mt/thumbresult-orientation r) 6) (mt/thumbresult-orient-applied r)) "large turned thumbnail reports its turn")
+    (check (mf/frame-equal? (mt/thumbresult-frame s) (unwrap-ok (mres/resize-frame f 256 211 bil fl pl) "resize large stored")) "large stored thumbnail")
+    (check (and (fx= (mt/thumbresult-orientation s) 6) (not (mt/thumbresult-orient-applied s))) "large stored thumbnail reports no turn")
+    (check (mf/frame-equal? (mt/thumbresult-frame u) (mt/thumbresult-frame s)) "large thumbnail without eXIf")
+    (check (and (fx= (mt/thumbresult-orientation u) 1) (not (mt/thumbresult-orient-applied u))) "large thumbnail without eXIf reports no turn")
+    (check (equal (err-text (mt/media-decode-thumbnail lace 256 256 t dl)) mem-err) "large interlaced picture")
+    ;; Window, tables and pages, six rows, two outputs, taps and 4 KiB.
+    (let* ((b (budget p)) (out (fx* (fx* 211 256) 3)) (need (fx+ (mdc/pngbudget-rows-bytes b) (fx+ (fx+ 4096 (fx* 2 out)) (fx* 8 256))))
+           (run (lambda ((mem i64) (work i64)) -> str (err-text (mt/media-decode-thumbnail p 256 256 t (lim-of mem work))))))
+      (check (and (fx> need 589824) (fx< need 1200000)) (cat "rows memory " (str need)))
+      ;; 168 bytes per IDAT chunk and 1 KiB of headers; the walk plus one unit per input byte.
+      (check (fx= (mdc/pngbudget-rows-bytes b) (fx+ (fx+ (fx* 168 (fx/ (fx+ (len z) 8191) 8192)) 1024) (fx+ 589824 (fx* 6 (mf/cap-align 6901))))) "rows memory formula")
+      (check (fx= (mdc/pngbudget-rows-work b) (fx+ (mdc/pngbudget-preflight-work b) (len p))) "rows work formula")
+      (check (equal (funcall run need 536870912) "") "memory at the limit")
+      (check (equal (funcall run (fx- need 1) 536870912) mem-err) "memory one under")
+      ;; Header walk, 16 units per output byte and one per scanline byte are refused before the decode; blocks come on top.
+      (let* ((flat (fx+ (mdc/pngbudget-rows-work b) (fx+ (fx* 16 out) (mdc/pngbudget-expected-bytes b))))
+             (k (least (lambda ((n i64)) -> bool (equal (funcall run need n) "")) (fx- flat 1) (fx+ flat 100000000))))
+        (check (equal (funcall run need (fx- flat 1)) work-err) "work one under the rows")
+        (check (equal (funcall run need flat) "png: work limit exceeded") "work for the rows but not for the blocks")
+        (check (equal (funcall run need (fx- k 1)) "png: work limit exceeded") "work one under")
+        ;; The blocks cost the same as in a direct call, which pays them and one unit per scanline byte.
+        (check (fx= k (fx+ flat (fx- (least (lambda ((n i64)) -> bool (res/ok-p (pr/png-rows-thumb p (wide-il) 211 256 6 n))) 0 536870912)
+                                     (mdc/pngbudget-expected-bytes b))))
+               (cat "work with blocks " (str (fx- k flat))))))
+    0))
+
+;; Exact charges of the row decoder: one unit per scanline byte, 512 per stored block, 5,120 for the first fixed block and 512 for
+;; a later one, 5,120 + 32 per code for a dynamic block, and 512 to load the fixed tables again.
+(def- test-charges () -> i64 (!io)
+  (let* ((raw (fill-str (fx* 100 601) 0)) (n (len raw)) (hd (cat (bytes-byte 120) (bytes-byte 156)))
+         (need (lambda ((p str)) -> i64
+                 (least (lambda ((k i64)) -> bool (res/ok-p (pr/png-rows-thumb p (wide-il) 8 8 1 k))) 0 536870912)))
+         ;; Four empty fixed blocks are the 40 bits 02 08 20 80 00.
+         (fix (cat (bytes-byte 2) (bytes-byte 8) (bytes-byte 32) (bytes-byte 128) (bytes-byte 0))) (st (stored raw 60000 hd)) (body (sub st 2 (len st))))
+    (check (fx= (funcall need (png-of 600 100 8 0 nil st 0 nil)) (fx+ n 1024)) "stored stream charge")
+    (check (fx= (funcall need (png-of 600 100 8 0 nil (cat hd (rep fix 25 nil) body) 0 nil)) (fx+ n (fx+ 5120 (fx* 101 512)))) "fixed blocks charge")
+    (check (fx= (funcall need (png-of 600 100 8 0 nil (cat hd (rep fix 25 nil) body) 9 nil)) (fx+ n (fx+ 5120 (fx* 101 512)))) "fixed blocks charge in small chunks")
+    ;; A small window goes to the standard decoder: one unit per byte read after the four of the opening and per byte written,
+    ;; 512 per stored block, and 144 that the last steps must still be able to set aside.
+    (let ((k (funcall need (png-of 600 100 8 0 nil (stored raw 60000 (cat (bytes-byte 8) (bytes-byte 29))) 0 nil))))
+      (check (fx= k (fx+ (fx+ n (fx- (len st) 4)) (fx+ (fx* 2 512) 144))) (cat "standard decoder charge " (str k))))
+    ;; One fixed block of m zero literals, more than two windows: the tables and one unit per byte. In a small window, the standard
+    ;; decoder: also one per byte read after the four of the opening, 6,144 for the tables, and what the last steps set aside.
+    (let* ((m (fx* 500 601)) (lits (cat (bytes-byte 99) (fill-str (fx- m 1) 96) (u16le 0) (u32be (adler32-update 1 (fill-str m 0) 0 m))))
+           (k (funcall need (png-of 600 500 8 0 nil (cat hd lits) 0 nil))) (k1 (funcall need (png-of 600 500 8 0 nil (cat (bytes-byte 8) (bytes-byte 29) lits) 0 nil))))
+      (check (fx= k (fx+ m 5120)) (cat "fixed literals charge " (str k)))
+      (check (fx= k1 (fx+ (fx+ (fx* 2 m) 4) (fx+ 6144 2))) (cat "fixed literals charge, standard decoder " (str k1))))
+    ;; 200,000 empty stored blocks pay 512 each, and are refused where that does not fit.
+    (let* ((sto0 (stored-block "" nil)) (p (png-of 600 100 8 0 nil (cat hd (rep (rep sto0 1000 nil) 200 nil) body) 0 nil)) (k (fx+ n (fx* 200002 512))))
+      (check (res/ok-p (pr/png-rows-thumb p (wide-il) 8 8 1 k)) "empty stored blocks at the limit")
+      (check (equal (err-text (pr/png-rows-thumb p (wide-il) 8 8 1 (fx- k 1))) "png: work limit exceeded") "empty stored blocks one under")
+      (check (equal (err-text (pr/png-rows-thumb p (wide-il) 8 8 1 (fx+ n 500))) "png: work limit exceeded") "empty stored blocks, far too little"))
+    ;; Work is there before it is spent: a stored block that is not paid is not copied, and its bad length is found first only
+    ;; when the picture has no room for it.
+    (let* ((long (cat hd (stored-block (fill-str 60000 0) nil) (stored-block (fill-str 200 0) t) "abcd")) (p (png-of 600 100 8 0 nil long 0 nil)))
+      (check (equal (err-text (pr/png-rows-thumb p (wide-il) 8 8 1 60511)) "png: work limit exceeded") "stored block one under")
+      (check (equal (err-text (pr/png-rows-thumb p (wide-il) 8 8 1 60512)) "png: deflate: output exceeds limit") "stored block over the picture"))
+    ;; A flood of empty fixed blocks stops at the default limits, and before a bad block behind it.
+    (let ((p (png-of 600 100 8 0 nil (cat hd (rep (rep fix 1000 nil) 300 nil) (bytes-byte 7)) 0 nil)))
+      (check (equal (err-text (pr/png-rows-thumb p (wide-il) 8 8 1 536870912)) "png: work limit exceeded") "fixed block flood"))
+    0))
+
+;; Sizes, orientations and budgets outside the contract are refused before any decoding.
+(def- test-arguments () -> i64 (!io)
+  (let* ((z (defl/zlib-compress (raw-of 9 5 8 2 0 nil 255))) (p (png-of 9 5 8 2 nil z 0 nil)) (bad "png: invalid thumbnail size or orientation")
+         (at (lambda ((tw i64) (th i64) (ori i64)) -> str (err-text (rows p tw th ori))))
+         (pay (lambda ((k i64)) -> str (err-text (pr/png-rows-thumb p (wide-il) 3 3 1 k)))))
+    (check (and (equal (funcall at 9 5 4) "") (equal (funcall at 5 9 5) "") (equal (funcall at 1 1 8) "")) "largest and smallest size")
+    (check (and (equal (funcall at 10 5 4) bad) (equal (funcall at 9 6 4) bad) (equal (funcall at 6 9 5) bad) (equal (funcall at 5 10 5) bad)) "size over the picture")
+    (check (and (equal (funcall at 0 5 1) bad) (equal (funcall at 9 0 1) bad) (equal (funcall at -1 5 1) bad)) "size under 1")
+    (check (and (equal (funcall at 3 3 0) bad) (equal (funcall at 3 3 9) bad)) "orientation")
+    (check (and (equal (funcall pay 0) "png: work limit exceeded") (equal (funcall pay -1) "png: work limit exceeded")
+                (equal (funcall pay -1152921504606846976) "png: work limit exceeded")) "budget")))
+
+;; ---------------------------------------------------------------------------
+;; Damaged files
+;; ---------------------------------------------------------------------------
+
+;; The outcome of both paths must be the same: equal pixels or equal error texts.
+(def- same-outcome ((p str) (tag str)) -> i64 (!io)
+  (let ((a (mdc/decode-image-raster-limits-only p (wide-ml))) (b (rows p 5 5 1)))
+    (match a
+      ((res/Ok f) (progn (same p f 5 5 1 tag) 1))
+      ((res/Err e) (progn (check (equal e (err-text b)) (cat tag ": full \"" e "\" rows \"" (err-text b) "\"")) 0)))))
+
+;; Flips bits and compares both paths; returns how many files still decode. packed flips them in stream z (every CRC-32 stays
+;; right), otherwise in the scanlines z before they are compressed, which reaches the filter and palette errors.
+(def- mutants ((k i64) (packed bool) (z str) (w i64) (h i64) (ct i64) (pre (list str)) (s i64) (good i64) (tag str)) -> i64 (!io)
+  (if (fx<= k 0) good
+    (let* ((s1 (mh/lcg s)) (m0 (mh/flip-bits z (fx+ 1 (fxmod k 3)) 0 (if (fx= (fxmod k 2) 0) (len z) 60) s1))
+           (m (if packed m0 (defl/zlib-compress-level m0 1))))
+      (mutants (fx- k 1) packed z w h ct pre (mh/lcg s1)
+               (fx+ good (same-outcome (png-of w h 8 ct pre m (if (fx= (fxmod k 5) 0) 11 0) nil) (cat tag " mutant " (str k)))) tag))))
+
+;; One 61-pixel wide RGB image of h rows from stream z on both paths.
+(def- one-damaged ((z str) (h i64) (tag str)) -> i64 (!io)
+  (same-outcome (png-of 61 h 8 2 nil z 0 nil) tag))
+
+;; Truncated and extended streams, wrong row counts, bad filter types and checksums, and random bit flips.
+(def- test-damage () -> i64 (!io)
+  (let* ((w 61) (h 47) (raw (raw-of w h 8 2 0 nil 255)) (z (defl/zlib-compress raw)) (n (len z))
+         (bad-ft (cat (sub raw 0 (fx* 20 184)) (bytes-byte 5) (sub raw (fx+ 1 (fx* 20 184)) (len raw)))))
+    (each '(1 2 3 4 5 9 100 2000) (lambda ((cut i64)) -> i64 (progn (one-damaged (sub z 0 (fx- n cut)) h (cat "cut by " (str cut))))))
+    (one-damaged (sub z 0 1) h "one byte") (one-damaged (cat z "x") h "one byte more") (one-damaged z (fx+ h 1) "one row missing") (one-damaged z (fx- h 1) "one row more")
+    (one-damaged (mh/set-byte z (fx- n 1) (fxxor 1 (byte z (fx- n 1)))) h "bad checksum") (one-damaged (defl/zlib-compress bad-ft) h "filter type 5")
+    (check (equal (err-text (rows (png-of w h 8 2 nil (defl/zlib-compress bad-ft) 0 nil) 5 5 1)) "png: invalid scanline filter type") "filter type error")
+    (mutants 400 t z w h 2 nil 7 0 "rgb8")
+    (mutants 200 t (stored raw 500 (cat (bytes-byte 120) (bytes-byte 1))) w h 2 nil 9 0 "stored")
+    (let* ((ok1 (mutants 200 nil raw w h 2 nil 13 0 "rgb8 rows")) (pal (raw-of 97 33 8 3 0 nil 127)) (pre (list (plte 128)))
+           (ok2 (mutants 200 nil (bytes-concat (list (fill-str 1 0) (sub pal 1 98) (fill-str (fx* 32 98) 0))) 97 33 3 pre 17 0 "palette rows")))
+      (check (and (fx> ok1 20) (fx< ok1 200)) (cat "rgb8 rows that decode " (str ok1)))
+      (check (and (fx> ok2 20) (fx< ok2 200)) (cat "palette rows that decode " (str ok2))))
+    0))
+
+;; Errors behind the last row are found where they are, for the work of the good file: nothing is decoded or paid twice. pay is
+;; what the block with the error may cost more.
+(def- late-error ((z str) (h i64) (k i64) (tag str)) -> i64 (!io)
+  (let* ((p (png-of 517 h 8 2 nil z 4096 nil)) (want (err-text (mdc/decode-image-raster-limits-only p (wide-ml)))))
+    (check (not (equal want "")) (cat tag " is an error"))
+    (check (equal (err-text (pr/png-rows-thumb p (wide-il) 64 37 1 k)) want) (cat tag ": want \"" want "\" got \"" (err-text (pr/png-rows-thumb p (wide-il) 64 37 1 k)) "\""))))
+
+;; Damages the last sixth of z k times: each file gives the text of the full decode for the work of the good one and four more
+;; blocks, which a second pass would exceed.
+(def- late-mutants ((k i64) (z str) (work i64) (s i64) (bad i64)) -> i64 (!io)
+  (if (fx<= k 0) (check (fx> bad 100) (cat "late mutants that fail " (str bad)))
+    (let* ((s1 (mh/lcg s)) (n (len z)) (p (png-of 517 301 8 2 nil (mh/flip-bits z (fx+ 1 (fxmod k 2)) (fx- n (fx/ n 6)) n s1) 4096 nil))
+           (want (err-text (mdc/decode-image-raster-limits-only p (wide-ml)))) (got (err-text (pr/png-rows-thumb p (wide-il) 64 37 1 work))))
+      (check (equal got want) (cat "late mutant " (str k) ": want \"" want "\" got \"" got "\""))
+      (late-mutants (fx- k 1) z work (mh/lcg s1) (if (equal want "") bad (fx+ bad 1))))))
+
+;; Bits (first one lowest) packed into bytes.
+(def- pack-bits ((bs (list i64)) (cur i64) (k i64) (acc (list str))) -> str
+  (cond ((null bs) (bytes-concat (reverse (cons (bytes-byte cur) acc))))
+        ((fx= k 7) (pack-bits (cdr bs) 0 0 (cons (bytes-byte (fxor cur (fxshl (car bs) 7))) acc)))
+        (t (pack-bits (cdr bs) (fxor cur (fxshl (car bs) k)) (fx+ k 1) acc))))
+
+;; A fixed block of zero literals up to m bytes of a 600 x 500 gray picture and then the codes bs, which are an error: the row
+;; decoder says so for the work of what comes before. Every literal leaves the next code at bit 3 of a byte.
+(def- symbol-error ((m i64) (bs (list i64)) (want str)) -> i64 (!io)
+  (let ((p (png-of 600 500 8 0 nil (cat (bytes-byte 120) (bytes-byte 156) (bytes-byte 99) (fill-str (fx- m 1) 96) (pack-bits (cons 0 (cons 0 (cons 0 bs))) 0 0 nil) "abcdefgh") 0 nil)))
+    (check (equal (err-text (mdc/decode-image-raster-limits-only p (wide-ml))) want) (cat "symbol error, full: " want))
+    (check (equal (err-text (pr/png-rows-thumb p (wide-il) 64 37 1 (fx+ m 5120))) want)
+           (cat "symbol error: want " want " got " (err-text (pr/png-rows-thumb p (wide-il) 64 37 1 (fx+ m 5120)))))))
+
+;; A rare first byte has a code of more than 10 bits: the standard decoder reads it with the tables of the fast one's block.
+(def- test-long-code () -> i64 (!io)
+  (let* ((v (skewed (u8-vec-make 60000 0) 1 77)) (z (defl/zlib-compress (bytes-from-tvec (u8-vec-set v 0 255) 0 60000))) (n (len z)))
+    (bind ((p i64) (b i64) (c i64)) (pz/r5-refill z n 2 0 0)
+      (bind ((p1 i64) (b1 i64) (c1 i64) (sh pz/StreamHuff)) (pz/r5-open-huff z n p b c (pz/no-huff 0 1000000) 0)
+        (let* ((k (fxand c1 7)) (at (lambda ((mx i64)) -> str (pz/zlib-error-at z (list (cons 0 n)) (fx- n (fx- p1 (fxshr c1 3))) (fxand b1 (fx- (fxshl 1 k) 1)) k mx 0 1 2 sh))))
+          (check (equal (funcall at 60000) "") (cat "long first code: " (funcall at 60000)))
+          (check (equal (funcall at 0) "deflate: output exceeds limit") (cat "long first code without room: " (funcall at 0))))))))
+
+;; Bytes whose values halve in frequency, so that rare ones get long codes.
+(def- skewed ((v !u8-vec) (i i64) (x i64)) -> u8-vec
+  (if (fx>= i (u8-vec-len v)) v
+    (let ((x1 (mh/lcg x))) (skewed (u8-vec-set v i (low-ones (fxshr x1 12) 0)) (fx+ i 1) x1))))
+
+;; Number of ones at the low end of x.
+(def- low-ones ((x i64) (k i64)) -> i64 (if (fx= (fxand x 1) 0) k (low-ones (fxshr x 1) (fx+ k 1))))
+
+;; Late errors under real budgets, for one long stream of dynamic blocks and for a stored one.
+(def- test-late-errors () -> i64 (!io)
+  (let* ((w 517) (h 301) (raw (raw-of w h 8 2 0 nil 255)) (hd (cat (bytes-byte 120) (bytes-byte 156))))
+    (each (list (defl/zlib-compress raw) (stored raw 65535 hd))
+      (lambda ((z str)) -> i64
+        (let* ((n (len z)) (good (png-of w h 8 2 nil z 4096 nil)) (body (sub z 0 (fx- n 4)))
+               (k (least (lambda ((m i64)) -> bool (res/ok-p (pr/png-rows-thumb good (wide-il) 64 37 1 m))) 0 100000000)))
+          (check (fx< k (fx* 2 (len raw))) "one pass costs less than two")
+          (late-error (cat body "abcd") h k "bad checksum")
+          (late-error (cat z "x") h k "one byte more")
+          (late-error (cat z z) h k "a second stream behind the first")
+          (late-error body h k "no checksum")
+          (late-error (sub z 0 (fx- n 2)) h k "half a checksum")
+          (late-error z (fx+ h 1) k "one row missing")
+          (late-error z (fx- h 1) k "one row more")
+          ;; A block that cannot be opened costs its price, a quarter of what the full decode charges.
+          (late-error (sub z 0 (fx/ n 2)) h k "half the stream"))))
+    (test-long-code)
+    (symbol-error 300000 '(1 1 0 0 0 1 1 0) "png: deflate: invalid literal/length code")
+    (symbol-error 300000 '(0 0 0 0 0 0 1 1 1 1 1 0) "png: deflate: invalid distance code")
+    (symbol-error 300400 '(1 1 0 0 0 1 0 1 0 0 0 0 0) "png: deflate: output exceeds limit")
+    (let* ((z (defl/zlib-compress raw)) (good (png-of w h 8 2 nil z 4096 nil)))
+      (late-mutants 150 z (fx+ 60000 (least (lambda ((m i64)) -> bool (res/ok-p (pr/png-rows-thumb good (wide-il) 64 37 1 m))) 0 100000000)) 23 0))
+    ;; 2,300 x 1,900 RGB with 20 million units, twice of which the old way would have needed.
+    (let* ((z (defl/zlib-compress-level (raw-of 2300 1900 8 2 1 nil 63) 1)) (p (png-of 2300 1900 8 2 nil (cat (sub z 0 (fx- (len z) 4)) "abcd") 8192 nil)))
+      (check (equal (err-text (pr/png-rows-thumb p (wide-il) 256 211 1 60000000)) "png: zlib: adler-32 mismatch") "bad checksum of a large picture"))))
+
+;; tRNS and palette details, chunk order, and where the zlib header is cut: both paths agree on every one.
+(def- test-details () -> i64 (!io)
+  (let* ((key (lambda ((vs (list i64))) -> str (chunk "tRNS" (bytes-concat (map-u16 vs)))))
+         (g8 (raw-of 60 40 8 0 0 nil 3)) (c8 (raw-of 60 40 8 2 0 nil 1)) (g16 (raw-of 60 40 16 0 0 nil 1)) (g2 (raw-of 61 40 2 0 0 nil 255))
+         (one (lambda ((ct i64) (bd i64) (w i64) (pre (list str)) (raw str)) -> str (png-of w 40 bd ct pre (defl/zlib-compress raw) 100 nil)))
+         (z (defl/zlib-compress g8)) (n (len z)) (txt (chunk "tEXt" "k")))
+    ;; An 8-bit key with a high byte: what the full decode makes of it.
+    (each '(1 257 65281 256 511) (lambda ((v i64)) -> i64 (progn (same-outcome (funcall one 0 8 60 (list (funcall key (list v))) g8) (cat "gray key " (str v)))
+      (same-outcome (funcall one 2 8 60 (list (funcall key (list 1 1 v))) c8) (cat "rgb key " (str v)))
+      (same-outcome (funcall one 0 16 60 (list (funcall key (list v))) g16) (cat "gray16 key " (str v)))
+      (same-outcome (funcall one 0 2 61 (list (funcall key (list v))) g2) (cat "gray2 key " (str v))))))
+    (same-outcome (funcall one 3 8 60 (list (plte 4) (chunk "tRNS" "")) g8) "empty tRNS of a palette")
+    (same-outcome (funcall one 0 8 60 (list (chunk "tRNS" "")) g8) "empty tRNS of gray")
+    (same-outcome (funcall one 2 8 60 (list (chunk "tRNS" "")) c8) "empty tRNS of rgb")
+    ;; 61 pixels leave padding bits in the last byte of a row; indexes there are not pixels.
+    (each '(1 2 4) (lambda ((bd i64)) -> i64
+      (let* ((rb (pg/raw-row-bytes 61 3 bd)) (row (cat (fill-str rb 0) (bytes-byte (fx- (fxshl 1 (fx- 8 (fxmod (fx* 61 bd) 8))) 1)))) (p (funcall one 3 bd 61 (list (plte 1)) (rep row 40 nil))))
+        (check (fx= (same-outcome p (cat "padding bits, depth " (str bd))) 1) (cat "padding bits decode, depth " (str bd))))))
+    ;; Image data in two runs, no image data, only empty chunks, and the zlib header in two chunks or alone.
+    (let ((mk (lambda ((cs (list str))) -> str (png-of 60 40 8 0 cs "" 0 nil))) (a (chunk "IDAT" (sub z 0 50))) (b (chunk "IDAT" (sub z 50 n))) (e (chunk "IDAT" "")))
+      (check (fx= (same-outcome (funcall mk (list a txt b)) "two runs of IDAT") 0) "two runs of IDAT are an error")
+      (check (equal (err-text (rows (funcall mk (list e e)) 5 5 1)) "png: empty IDAT stream") "only empty IDAT chunks")
+      (same-outcome (funcall mk (list e e)) "only empty IDAT chunks, both") (same-outcome (funcall mk nil) "no IDAT")
+      (each (list (list (chunk "IDAT" (sub z 0 1)) (chunk "IDAT" (sub z 1 n))) (list (chunk "IDAT" (sub z 0 2)) (chunk "IDAT" (sub z 2 n))) (list e (chunk "IDAT" (sub z 0 1)) e (chunk "IDAT" (sub z 1 n))))
+        (lambda ((cs (list str))) -> i64
+          (check (fx= (same-outcome (funcall mk cs) "cut zlib header") 1) "a cut zlib header decodes without a work limit"))))))
+
+;; Big-endian 16-bit values.
+(def- map-u16 ((vs (list i64))) -> (list str)
+  (if (null vs) nil (cons (cat (bytes-byte (fxshr (car vs) 8)) (bytes-byte (fxand (car vs) 255))) (map-u16 (cdr vs)))))
+
+;; More than 65,536 IDAT chunks: the estimate counts each, and the picture decodes within it.
+(def- test-many-chunks () -> i64 (!io)
+  (let* ((raw (raw-of 340 300 8 0 0 nil 255)) (z (defl/zlib-compress raw)) (n (len z)) (p (png-of 340 300 8 0 nil z 1 nil)) (b (budget p)))
+    (check (fx> n 66000) (cat "more than 65,536 chunks: " (str n)))
+    (check (fx= (mdc/pngbudget-rows-bytes b) (fx+ (fx+ (fx* 168 n) 1024) (fx+ 589824 (fx* 6 (mf/cap-align 341))))) "memory of many chunks")
+    (same p (full p "many chunks") 50 50 1 "many chunks")))
+
+;; Writes the picture of the heap check to the file named by the first argument: 1,500 x 1,500 RGBA in 16 bits, one byte per IDAT
+;; chunk for the first 60,000 bytes and a bad checksum, so that both decoders run.
+(def main-heap-file () -> str (!io !fs !fs-ro)
+  (let* ((z (defl/zlib-compress-level (raw-of 1500 1500 16 6 0 nil 15) 1)) (n (len z)) (bad (cat (sub z 0 (fx- n 4)) "abcd")))
+    (write-file (car (cli-args)) (png-of 1500 1500 16 6 (idats (sub bad 0 60000) 0 1 nil) (sub bad 60000 n) 0 nil))
+    "MEDIA_PNG_ROWS_HEAP_FILE_OK"))
+
+;; Decodes that file at the default limits and prints the input size and the memory that the row route admits. The caller runs it
+;; under --gc-stats and compares both with the peak of the live heap.
+(def main-heap () -> str (!io !fs-ro)
+  (let* ((p (read-file (car (cli-args)))) (b (budget p)) (out (fx* (fx* 256 256) 4)))
+    (check (equal (err-text (mt/media-decode-thumbnail p 256 256 t (mt/tile-default-limits))) "png: zlib: adler-32 mismatch") "heap file")
+    (cat "MEDIA_PNG_ROWS_HEAP input=" (str (len p)) " admitted=" (str (fx+ (mdc/pngbudget-rows-bytes b) (fx+ 4096 (fx+ (fx* 2 out) 2048)))))))
+
+;; Runs every group and returns the marker.
+(def main () -> str (!io)
+  (test-formats)
+  (test-streams)
+  (test-steps)
+  (test-limits)
+  (test-charges)
+  (test-arguments)
+  (test-damage)
+  (test-late-errors)
+  (test-details)
+  (test-many-chunks)
+  "MEDIA_PNG_ROWS_OK")
