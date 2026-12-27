@@ -477,8 +477,8 @@
 ;; Plans and requests: '~' runs on the CPU, '^' captures a CUDA graph, else eager CUDA. $S is a new optimizer state, $T the last one.
 (def- plan-cases-a () -> (list (pair str str))
   (list
-    (cons "6501058817645e17 1694cf37c9cb9cc5" "V:TBE_BWD_ADAGRAD_SR $f130 $f10 $f208 $l3 $i6 $l17 none 8 2 13 0.1 1e-8 0.01 0 1 0 9 4")
-    (cons "7d122b085aab1a59 3a52ef5cf1558b65" "V:TBE_BWD_ADAGRAD_SR $b130 $f10 $f208 $l3 $i6 $l17 $f9 8 2 13 0.1 1e-8 0.01 0 1 1 9 4")
+    (cons "72a4ec1e45c52305 1694cf37c9cb9cc5" "V:TBE_BWD_ADAGRAD_SR $f130 $f10 $f208 $l3 $i6 $l17 none 8 2 13 0.1 1e-8 0.01 0 1 0 9 4")
+    (cons "4f3966c9125fd75c 3a52ef5cf1558b65" "V:TBE_BWD_ADAGRAD_SR $b130 $f10 $f208 $l3 $i6 $l17 $f9 8 2 13 0.1 1e-8 0.01 0 1 1 9 4")
     (cons "0d8a41d642857a51 1fc05eb337858375" "V:UNIQUE_CONSECUTIVE $l64")
     (cons "4f1b81249c7353a3 1fc05eb337858375" "V:UNIQUE_CONSECUTIVE $l0")
     (cons "28778917116cc84f 1fc05eb337858375" "V:TOPK_F32 $f64 4 16 4 $l16")
@@ -486,9 +486,9 @@
     (cons "fa7673bff63248d1 5f7a7e261300aa35" "V:GEMM_EPI relu $f32 $f128 $f16 none 4 16 8 0 0")
     (cons "e5d6834b3e63bd75 1fc05eb337858375" "V:GEMM_EPI none $f32 $f128 none none 4 16 8 0 0")
     (cons "1ac6bf0e46e2caf7 1fc05eb337858375" "V:GEMM_EPI silu $f4 $f16 $f16 $f64 4 16 1 0 0")
-    (cons "f79482a8717b39cc 1fc05eb337858375" "V:TBE_QUANT_PACK $f640 10 64 8")
-    (cons "292a681540b7cc49 1fc05eb337858375" "V:TBE_QUANT_PACK $f640 10 64 4")
-    (cons "01a0fcdbb4bcf894 1fc05eb337858375" "V:TBE_QUANT_PACK $f640 10 64 fp8")
+    (cons "bf8b5c58a966b10b 1fc05eb337858375" "V:TBE_QUANT_PACK $f640 10 64 8")
+    (cons "f652f6ba3d6ad527 1fc05eb337858375" "V:TBE_QUANT_PACK $f640 10 64 4")
+    (cons "36c1ad0bf96cf72b 1fc05eb337858375" "V:TBE_QUANT_PACK $f640 10 64 fp8")
     (cons "559a95faa8c33a7b 1fc05eb337858375" "V:BMM_EX $b64 $b64 2 4 4 8 0 0 bf16 1.0")
     (cons "71e7ff67d6de8789 1fc05eb337858375" "V:BMM_EX $b64 $b64 2 4 4 8 0 1 f32 0.5")
     (cons "7189665a72c06485 1fc05eb337858375" "V:BMM_EX $h64 $h64 2 4 4 8 1 0 f16 0.0")
