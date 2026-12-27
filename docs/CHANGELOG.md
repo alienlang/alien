@@ -18,6 +18,27 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Added a size check for stripped ML runtime artifacts that does not scan legacy sources.
   The gate rejects empty files and repeated path flags instead of silently replacing earlier inputs.
 
+- **AlienDB Mobile keeps a database readable after a crash and a later power cut:** when the app was killed with writes that
+  were not flushed yet, was opened again, and the power failed soon after, the database could no longer be opened
+  (`database-corrupt`). The open called the recovered writes durable without flushing them. It could also overwrite the last
+  flushed manifest while the newer one was not flushed, which put `full` durability at risk too. With `normal` and `full`
+  durability, every open that writes now first flushes what it builds on, also what an older version of the app left
+  unflushed. The added old-file flushes are one for each such open, and one more for each older log since the last
+  checkpoint; `none` still flushes nothing. Update the app: a database that still opens needs nothing else after an open for
+  writing has succeeded once.
+  - If such a flush fails, retry with writable optional where needed, and copy readable rows before rebooting or deleting
+    anything. In a native app the first open fails with `persist-failed` (-7) even when writable is optional, and the next
+    open with writable optional reads the rows. On the Web the first open with writable optional already reads them. A power
+    cut can still lose rows that are readable now. A restart can clear eligible native quarantine; it cannot recover bytes
+    that did not survive. On the Web the database stays read-only, so continue in a new one.
+  - The order is now right on Android, iOS and the Web. Only Android can promise that flushed data survives a power cut, and
+    only on ext4 and f2fs with the mount options that the
+    [storage design](designs/db/alien-db-mobile-storage-design.md#4-durability-classes-and-platform-premises) lists. On
+    other Android file systems, on iOS and on the Web a flush protects against the end of the app, and what a power cut
+    leaves is up to the system.
+  - A database that no longer opens is not repaired. Keep a copy of all its files, and of the keys if it is sealed. Restore a
+    backup or sync into a new database, and check that nothing is missing before you delete the damaged one: the last local
+    changes may exist nowhere else, also when sync is set up.
 - Moved six ML benchmark scorecards into result subdirectories and updated their readers and documentation links.
   The scorecards retain their original bytes.
 

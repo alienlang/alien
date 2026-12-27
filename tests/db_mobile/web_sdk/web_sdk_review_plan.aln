@@ -162,7 +162,7 @@
           (await
             (call (field (ref "host") "_publishWritableOpen") (ref "m5Bridge")
               (object (entry "createSession" (callback () ((return (ref "m5Sess"))))) (entry "isUnstable" (false)))
-              (object (entry "selGen" (big "1"))
+              (object (entry "selGen" (big "1")) (entry "logs" (array))
                 (entry "endBody" (array (true) (false) (big "0") (new (ref "Uint8Array") 64) "log-2.adml" (new (ref "Uint8Array") 16) (array))))
               (null)
               1

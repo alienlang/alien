@@ -81,7 +81,7 @@
     (ffi-write-i32 p (len hdr) (tf/adm-crc32c p (len hdr)))
     (mock/set-resp! idx p tot)))
 
-;; Build a 64 KiB ADMN manifest slot string for mock engine responses.
+;; Build a 64 KiB ADMN manifest slot string for mock engine responses. It lists one log, as every engine's does.
 (def- make-slot-str ((gen i64) (seg-name str) (seg-crc i64)) -> str !ffi
   (let ((s (tf/xalloc 65536)))
     (tf/make-valid-slot s gen 2 2 6291456)
@@ -92,9 +92,10 @@
         (ffi-write-u16 s 100 sl)
         (ffi-write-bytes (ffi-ptr-add s 102) sl seg-name)
         (ffi-write-u64 s 136 128)
-        (ffi-write-i32 s 144 seg-crc)
-        (ffi-write-i32 s 65532 (tf/adm-crc32c s 65532)))
+        (ffi-write-i32 s 144 seg-crc))
       nil)
+    (ffi-write-u16 s 92 1)
+    (ffi-write-i32 s 65532 (tf/adm-crc32c s 65532))
     (let ((out (ffi-read-str s 65536)))
       (tf/xfree s)
       out)))
