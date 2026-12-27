@@ -11,7 +11,7 @@
 ;;;     +32:sparse_offset_dtype(i32) +40:max_sparse_ids(u64) +48:max_uhm_ids(u64)
 ;;;     +56:max_frame_bytes(u64) +64:table_rows(ptr) +72:hash_seed(u64)
 ;;;     +80:mean(ptr) +88:inv_std(ptr)
-;;;   DwPlan (240B):
+;;;   DwPlan (240B, opaque to C):
 ;;;     +0..+63:input_layout(at[7],bytes) +64..+127:output_layout(at[7],bytes)
 ;;;     +128..+191:stage_layout(at[7],bytes) +192:dense +200:sparse_rows
 ;;;     +208:uhm_rows +216:uhm_cells +224:labels +232:offset_width(u32)
@@ -905,7 +905,32 @@
      (let ((b (u64-shr (u64+ work 255) 8)))
        (if (u64> b 65535) 65535 (u64->fx b))))))
 
-;; Populates the 360-byte DwCudaSubmitPlan (7 HtoD copy spans + dense/hash/uhm kernel args & grid counts).
+;; Appends the address of plan word k (out + 168 + 8k) to a kernel's argument pointer table; returns the next offset.
+(def- cuda-arg! ((out int) (at i64) (k i64)) -> i64 !ffi
+  (ffi-write-ptr out at (u64+ out (fx+ 168 (fx* k 8))))
+  (fx+ at 8))
+
+;; Fills args[3][12] at +368 with the void ** kernel parameters of dense (9), hash (12) and uhm (8).
+;; Word 22 is blk[0..1] and word 24 the zero device pointer of the kernels' fault cell; hash takes blk[3] (+356).
+(def- cuda-arg-tables! ((out int)) -> i64 !ffi
+  (ffi-write-u64 out 360 0)
+  (let* ((d0 (cuda-arg! out 368 0)) (d1 (cuda-arg! out d0 4)) (d2 (cuda-arg! out d1 1))
+         (d3 (cuda-arg! out d2 5)) (d4 (cuda-arg! out d3 2)) (d5 (cuda-arg! out d4 5))
+         (d6 (cuda-arg! out d5 3)) (d7 (cuda-arg! out d6 4)))
+    (cuda-arg! out d7 24))
+  (let* ((h0 (cuda-arg! out 464 6)) (h1 (cuda-arg! out h0 11)) (h2 (cuda-arg! out h1 7))
+         (h3 (cuda-arg! out h2 12)) (h4 (cuda-arg! out h3 8)) (h5 (cuda-arg! out h4 13))
+         (h6 (cuda-arg! out h5 9)) (h7 (cuda-arg! out h6 11)) (h8 (cuda-arg! out h7 14))
+         (h9 (cuda-arg! out h8 10)))
+    (ffi-write-ptr out h9 (u64+ out 356))
+    (cuda-arg! out (fx+ h9 8) 24))
+  (let* ((u0 (cuda-arg! out 560 15)) (u1 (cuda-arg! out u0 18)) (u2 (cuda-arg! out u1 16))
+         (u3 (cuda-arg! out u2 19)) (u4 (cuda-arg! out u3 17)) (u5 (cuda-arg! out u4 20))
+         (u6 (cuda-arg! out u5 21)))
+    (cuda-arg! out u6 24))
+  0)
+
+;; Populates the 656-byte DwCudaSubmitPlan (7 HtoD copy spans + dense/hash/uhm kernel args, grid counts & arg tables).
 (def dw-fs-cuda-submit-plan ((plan int) (cfg int) (stage int) (options int)
                              (host int) (view int) (out int)) -> i64 !ffi
   (if (or (u64= plan 0) (u64= cfg 0) (u64= host 0) (u64= view 0) (u64= out 0))
@@ -987,6 +1012,7 @@
       (ffi-write-i32 out 348 (cuda-blocks h-sp))
       (ffi-write-i32 out 352 (cuda-blocks ucells))
       (ffi-write-i32 out 356 (if (fx= w 8) 1 0))
+      (cuda-arg-tables! out)
       0)))
 
 ;; C-ABI export: dw_fs_cuda_submit_plan.
@@ -996,7 +1022,7 @@
 ;; ---------------------------------------------------------------------------
 ;; Queue and ring-buffer state machine (pinned DwQueue + DwOutput[2] layout)
 ;; ---------------------------------------------------------------------------
-;; Queue block (48B starting at rt_dw_stream.produced):
+;; DwQueue (48B starting at rt_dw_stream.produced):
 ;;   +0:produced(u64) +8:host_done(u64) +16:published(u64) +24:acquired(u64)
 ;;   +32:input_status(i32) +36:final_status(i32)
 ;;   +40:started(u8) +41:have_producer(u8) +42:have_uploader(u8) +43:stopping(u8)
@@ -1169,3 +1195,404 @@
 
 ;; C-ABI export: dw_fs_any_leased.
 (export-c "dw_fs_any_leased" dw-fs-any-leased ((outputs c-ptr) (out_stride u64)) -> i32)
+
+;; ---------------------------------------------------------------------------
+;; File, fd, socket and memory source stepping
+;; ---------------------------------------------------------------------------
+;; DwSource (48B): +0:fd(i32) +4:kind(i32: 0=file 1=fd 2=socket 3=memory) +8:pos +16:end +24:memory +32:at +40:len
+;; DwRead (56B): +0:pollfd[2]{fd(i32),events(i16),revents(i16)} +16:done +24:want +32:total +40:op(i32)
+;;   +44:nfds(i32) +48:timeout(i32) +52:phase(i32: 0=header, 1=body)
+;; Results below 16 are RT_DW_* statuses. 16=poll, 17=pread, 18=recv, 19=read ask the caller for that system call.
+;; err classifies a failed call: 1=EINTR, 2=EAGAIN/EWOULDBLOCK, 3=anything else.
+
+;; Rewinds a file or memory source to its first frame; used directly as rt_dw_source_t.rewind.
+(def dw-fs-rewind ((src int)) -> i64 !ffi
+  (ffi-write-u64 src 8 0)
+  (ffi-write-u64 src 32 0)
+  0)
+
+;; C-ABI export: dw_fs_rewind.
+(export-c "dw_fs_rewind" dw-fs-rewind ((src c-ptr)) -> i32)
+
+;; Asks for a poll of the cancellation fd and, except for regular files, of the source fd.
+(def- read-ask-poll! ((src int) (rd int) (stop i64)) -> i64 !ffi
+  (let ((file (fx= (ffi-read-i32 src 4) 0)))
+    (ffi-write-i32 rd 0 stop)
+    (ffi-write-i32 rd 4 1)
+    (ffi-write-i32 rd 8 (ffi-read-i32 src 0))
+    (ffi-write-i32 rd 12 1)
+    (ffi-write-i32 rd 44 (if file 1 2))
+    (ffi-write-i32 rd 48 (if file 0 -1))
+    (ffi-write-i32 rd 40 16)
+    16))
+
+;; Finishes the frame or its header once complete, else asks for the next poll.
+(def- read-advance! ((src int) (rd int) (scratch int) (cap int) (stop i64) (frame-out int) (len-out int)) -> i64 !ffi
+  (cond
+    ((u64< (ffi-read-u64 rd 16) (ffi-read-u64 rd 32)) (read-ask-poll! src rd stop))
+    ((not (fx= (ffi-read-i32 rd 52) 0))
+     (ffi-write-ptr frame-out 0 scratch)
+     0)
+    (t
+     (let ((rc (dw-fs-frame-size scratch cap len-out)))
+       (if (not (fx= rc 0))
+         rc
+         (progn
+           (ffi-write-i32 rd 52 1)
+           (ffi-write-u64 rd 32 (ffi-read-u64 len-out 0))
+           (read-advance! src rd scratch cap stop frame-out len-out)))))))
+
+;; Handles a poll result: cancellation wins, then descriptor errors, then the size of the next read (below 2^59, so it
+;; stays unboxed; no kernel transfers more in one call).
+(def- read-polled! ((src int) (rd int) (stop i64) (n i64) (err i64)) -> i64 !ffi
+  (let ((kind (ffi-read-i32 src 4))
+        (revents (ffi-read-u16 rd 14)))
+    (cond
+      ((fx< n 0) (if (fx= err 1) (read-ask-poll! src rd stop) -2))
+      ((not (fx= (ffi-read-u16 rd 6) 0)) -9)
+      ((not (fx= (fxand revents 32) 0)) -2)
+      ((and (not (fx= kind 0)) (fx= revents 0)) (read-ask-poll! src rd stop))
+      (t
+       (let ((rc (dw-fs-read-want kind (ffi-read-u64 rd 32) (ffi-read-u64 rd 16) (ffi-read-u64 src 8)
+                                  (ffi-read-u64 src 16) 576460752303423487
+                                  1 (u64+ rd 24)))
+             (op (cond ((fx= kind 0) 17) ((fx= kind 2) 18) (t 19))))
+         (if (not (fx= rc 0))
+           rc
+           (progn (ffi-write-i32 rd 40 op) op)))))))
+
+;; Drives rt_dw_source_t.read_batch: takes the last call's result n and error class, returns a status or the next call.
+(def dw-fs-read-step ((src int) (rd int) (scratch int) (cap int) (stop i64) (n i64) (err i64)
+                      (frame-out int) (len-out int)) -> i64 !ffi
+  (let ((op (ffi-read-i32 rd 40))
+        (kind (ffi-read-i32 src 4)))
+    (cond
+      ((fx= op 0)
+       (cond
+         ((fx= kind 3)
+          (dw-fs-mem-next (ffi-read-ptr src 24) (ffi-read-u64 src 40) (u64+ src 32) cap frame-out len-out))
+         ((u64< cap 120) -4)
+         (t
+          (ffi-write-u64 rd 32 120)
+          (read-ask-poll! src rd stop))))
+      ((fx= op 16) (read-polled! src rd stop n err))
+      ((fx< n 0) (if (fx< err 3) (read-ask-poll! src rd stop) -2))
+      ;; A regular file that ends early was shortened; elsewhere end of input is clean only before the first byte
+      ;; of a frame (done counts from the start of the header).
+      ((fx= n 0) (if (and (not (fx= kind 0)) (u64= (ffi-read-u64 rd 16) 0)) 2 -3))
+      (t
+       (if (fx= kind 0) (ffi-write-u64 src 8 (u64+ (ffi-read-u64 src 8) n)) 0)
+       (ffi-write-u64 rd 16 (u64+ (ffi-read-u64 rd 16) n))
+       (read-advance! src rd scratch cap stop frame-out len-out)))))
+
+;; C-ABI export: dw_fs_read_step.
+(export-c "dw_fs_read_step" dw-fs-read-step
+  ((src c-ptr) (rd c-ptr) (scratch c-ptr) (cap u64) (stop i32) (n i64) (err i32) (frame_out c-ptr) (len_out c-ptr)) -> i32)
+
+;; ---------------------------------------------------------------------------
+;; Producer and uploader worker state machines (called with the stream mutex held)
+;; ---------------------------------------------------------------------------
+;; DwStep (40B): +0:act(i32) +4:nonempty(u32) +8:notify(u32) +12:rc(i32) +16:host(u64) +24:out(u64) +32:sequence(u64)
+;; Acts: 0=start, 1=wait on the condition, 2=exit, 3=run (producer: read and decode into host slot; uploader:
+;; transform host slot into output slot), 4=finish (producer: rewind the source; uploader: wait for the input DMA).
+
+;; Records the next act and returns it.
+(def- step-act! ((x int) (act i64)) -> i64 !ffi
+  (ffi-write-i32 x 0 act)
+  act)
+
+;; Ends the producer with status rc.
+(def- produce-exit! ((q int) (x int) (rc i64)) -> i64 !ffi
+  (dw-fs-produce-finish q rc 0)
+  (ffi-write-i32 x 8 1)
+  (step-act! x 2))
+
+;; Selects the producer's next act from the ring state.
+(def- produce-select! ((q int) (x int)) -> i64 !ffi
+  (let ((s (dw-fs-produce-step q (u64+ x 16))))
+    (cond
+      ((fx= s 0) (step-act! x 3))
+      ((fx= s 2) (step-act! x 1))
+      (t (produce-exit! q x (if (fx< s 0) s -9))))))
+
+;; Advances the producer after its last act returned rc: commits batches, rewinds a repeated nonempty source, or exits.
+(def dw-fs-produce-next ((q int) (repeat i64) (x int) (rc i64)) -> i64 !ffi
+  (let ((act (ffi-read-i32 x 0)))
+    (ffi-write-i32 x 8 0)
+    (cond
+      ((fx= act 3)
+       (cond
+         ((and (fx= rc 2) (not (fx= repeat 0)) (not (fx= (ffi-read-i32 x 4) 0))) (step-act! x 4))
+         ((not (fx= (dw-fs-produce-finish q (dw-fs-norm-cb-rc rc 0) 1) 0))
+          (ffi-write-i32 x 8 1)
+          (step-act! x 2))
+         (t
+          (ffi-write-i32 x 4 1)
+          (ffi-write-i32 x 8 1)
+          (produce-select! q x))))
+      ((fx= act 4)
+       (ffi-write-i32 x 4 0)
+       (if (fx= rc 0) (produce-select! q x) (produce-exit! q x (dw-fs-norm-cb-rc rc 1))))
+      (t (produce-select! q x)))))
+
+;; C-ABI export: dw_fs_produce_next.
+(export-c "dw_fs_produce_next" dw-fs-produce-next ((q c-ptr) (repeat u32) (x c-ptr) (rc i32)) -> i32)
+
+;; Ends the uploader with status rc, which dw_fs_upload_done commits after the CUDA context is popped.
+(def- upload-exit! ((x int) (rc i64)) -> i64 !ffi
+  (ffi-write-i32 x 12 rc)
+  (step-act! x 2))
+
+;; Selects the uploader's next act from the ring state.
+(def- upload-select! ((q int) (outputs int) (out-stride int) (x int)) -> i64 !ffi
+  (let ((s (dw-fs-upload-step q outputs out-stride (u64+ x 16))))
+    (cond
+      ((fx= s 0) (step-act! x 3))
+      ((fx= s 2) (step-act! x 1))
+      ((fx= s 3) (upload-exit! x (ffi-read-i32 q 32)))
+      (t (upload-exit! x 0)))))
+
+;; Returns the host slot of the batch just uploaded to the producer.
+(def- upload-host-done! ((q int) (x int)) -> i64 !ffi
+  (ffi-write-u64 q 8 (u64+ (ffi-read-u64 q 8) 1))
+  (ffi-write-i32 x 8 1)
+  0)
+
+;; Advances the uploader after its last act returned rc: publishes the batch, frees its host slot (on CUDA only after
+;; the input DMA), and selects the next one. On exit x.rc holds the status for dw_fs_upload_done.
+(def dw-fs-upload-next ((q int) (outputs int) (out-stride int) (gpu i64) (x int) (rc i64)) -> i64 !ffi
+  (let ((act (ffi-read-i32 x 0)))
+    (ffi-write-i32 x 8 0)
+    (cond
+      ((fx= act 4)
+       (upload-host-done! q x)
+       (if (fx= rc 0) (upload-select! q outputs out-stride x) (upload-exit! x rc)))
+      ((not (fx= rc 0)) (upload-exit! x rc))
+      ((fx= act 3)
+       (ffi-write-i32 (u64+ outputs (u64* (ffi-read-u64 x 24) out-stride)) 272 2)
+       (ffi-write-u64 q 16 (u64+ (ffi-read-u64 q 16) 1))
+       (if (not (fx= gpu 0))
+         (step-act! x 4)
+         (progn
+           (upload-host-done! q x)
+           (upload-select! q outputs out-stride x))))
+      (t (upload-select! q outputs out-stride x)))))
+
+;; C-ABI export: dw_fs_upload_next.
+(export-c "dw_fs_upload_next" dw-fs-upload-next
+  ((q c-ptr) (outputs c-ptr) (out_stride u64) (gpu i32) (x c-ptr) (rc i32)) -> i32)
+
+;; ---------------------------------------------------------------------------
+;; In-process FFI: error catalog, CUDA preconditions, target checks and config conversion
+;; ---------------------------------------------------------------------------
+
+;; Appends the bytes of s to out[at, cap - 1); returns the next offset.
+(def- msg-put! ((out int) (cap i64) (at i64) (s str) (i i64)) -> i64 !ffi
+  (if (or (fx>= i (len s)) (fx>= (fx+ at 1) cap))
+    at
+    (progn
+      (ffi-write-u8 out at (byte s i))
+      (msg-put! out cap (fx+ at 1) s (fx+ i 1)))))
+
+;; Appends v >= 0 in decimal; returns the next offset.
+(def- msg-put-dec! ((out int) (cap i64) (at i64) (v i64)) -> i64 !ffi
+  (let ((at1 (if (fx>= v 10) (msg-put-dec! out cap at (fx/ v 10)) at)))
+    (if (fx>= (fx+ at1 1) cap)
+      at1
+      (progn (ffi-write-u8 out at1 (fx+ 48 (fxmod v 10))) (fx+ at1 1)))))
+
+;; NUL-terminates the message at offset at and returns code.
+(def- msg-end! ((out int) (at i64) (code i64)) -> i64 !ffi
+  (ffi-write-u8 out at 0)
+  code)
+
+;; Text of stream message id, in the order of DW_MSG_* in rt_ffi_dw.h.
+(def- msg-text ((id i64)) -> str
+  (cond
+    ((fx= id 1) "missing open argument")
+    ((fx= id 2) "session already has an open stream")
+    ((fx= id 3) "stream IDs exhausted")
+    ((fx= id 4) "stream backend does not match the session")
+    ((fx= id 5) "Vulkan sessions are not supported")
+    ((fx= id 6) "allocating stream entry")
+    ((fx= id 7) "expected six targets and batch output")
+    ((fx= id 8) "copying a device batch")
+    ((fx= id 9) "invalid stream configuration")
+    ((fx= id 10) "opening or starting stream")
+    ((fx= id 11) "polling a batch")
+    ((fx= id 12) "releasing a batch")
+    ((fx= id 13) "releasing the last batch")
+    ((fx= id 14) "closing stream")
+    ((fx= id 16) "cannot bind the session context")
+    ((fx= id 17) "wrong current CUDA context")
+    ((fx= id 18) "requires the uncaptured session compute stream")
+    ((fx= id 19) "requires CUDA stream capture query and asynchronous device copies")
+    ((fx= id 20) "could not query CUDA capture state")
+    (t "cannot run during CUDA stream capture")))
+
+;; RT_DW_* status of a message that always reports the same failure, or rc for messages 9..14.
+(def- msg-status ((id i64) (rc i64)) -> i64
+  (cond
+    ((and (fx>= id 9) (fx<= id 14)) rc)
+    ((or (fx= id 1) (fx= id 7)) -1)
+    ((fx= id 2) -8)
+    ((fx= id 3) -4)
+    ((fx= id 6) -5)
+    ((or (fx= id 8) (fx= id 16) (fx= id 17) (fx= id 20)) -6)
+    (t -7)))
+
+;; Maps an RT_DW_* status to RT_FFI_*.
+(def- ffi-status ((rc i64)) -> i64
+  (cond
+    ((fx= rc 0) 0)
+    ((fx= rc 1) 2)
+    ((fx= rc 2) 3)
+    ((fx= rc -1) -1)
+    ((fx= rc -4) -4)
+    ((fx= rc -5) -6)
+    ((fx= rc -6) -11)
+    ((fx= rc -7) -9)
+    ((fx= rc -8) -2)
+    (t -5)))
+
+;; Message prefix of an RT_DW_* failure.
+(def- status-prefix ((rc i64)) -> str
+  (cond
+    ((fx= rc -1) "ERR_INVALID_ARG ALDW ")
+    ((fx= rc -4) "ERR_TOO_LARGE ALDW ")
+    ((fx= rc -5) "ERR_OOM ALDW ")
+    ((fx= rc -6) "ERR_CUDA ALDW ")
+    ((fx= rc -7) "ERR_UNSUPPORTED ALDW ")
+    ((fx= rc -8) "ERR_BUSY ALDW ")
+    ((fx= rc -3) "ERR_FORMAT ALDW ")
+    (t "ERR_IO ALDW ")))
+
+;; Formats target failure kind (33..37) for target index i; returns its RT_FFI_E_*.
+(def- target-msg! ((kind i64) (i i64) (out int) (cap i64)) -> i64 !ffi
+  (let* ((a0 (msg-put! out cap 0
+                       (cond
+                         ((fx= kind 33) "ERR_STALE_HANDLE ALDW target ")
+                         ((fx= kind 34) "ERR_BAD_DTYPE ALDW target ")
+                         ((fx= kind 35) "ERR_UNSUPPORTED ALDW target ")
+                         ((fx= kind 36) "ERR_TOO_LARGE ALDW target ")
+                         (t "ERR_INVALID_ARG duplicate ALDW target "))
+                       0))
+         (a1 (msg-put-dec! out cap a0 i))
+         (a2 (cond
+               ((fx= kind 35) (msg-put! out cap a1 " storage" 0))
+               ((fx= kind 36) (msg-put! out cap a1 " capacity" 0))
+               (t a1))))
+    (msg-end! out a2 (cond ((fx= kind 33) -7) ((fx= kind 34) -8) ((fx= kind 35) -9) ((fx= kind 36) -4) (t -1)))))
+
+;; Formats message msg (id + 256 * target index) for status rc into out[0..cap), cap >= 1; returns the RT_FFI_* code.
+;; Nonnegative codes are not failures and leave out empty.
+(def dw-fs-ffi-msg ((msg i64) (rc i64) (out int) (cap i64)) -> i64 !ffi
+  (let ((id (fxand msg 255)))
+    (cond
+      ((fx= id 15) (msg-end! out (msg-put! out cap 0 "ERR_STALE_HANDLE ALDW stream" 0) -7))
+      ((fx> id 32) (target-msg! id (fxshr msg 8) out cap))
+      (t
+       (let* ((st (msg-status id rc))
+              (code (ffi-status st)))
+         (if (or (fx= id 0) (fx>= code 0))
+           (msg-end! out 0 (if (fx= id 0) 0 code))
+           (let* ((a0 (msg-put! out cap 0 (status-prefix st) 0))
+                  (a1 (msg-put! out cap a0 (msg-text id) 0)))
+             (if (or (not (fx= code -5)) (fx= st -3))
+               (msg-end! out a1 code)
+               (let* ((a2 (msg-put! out cap a1 (if (fx< st 0) " (status -" " (status ") 0))
+                      (a3 (msg-put-dec! out cap a2 (if (fx< st 0) (fx- 0 st) st))))
+                 (msg-end! out (msg-put! out cap a3 ")" 0) code))))))))))
+
+;; C-ABI export: dw_fs_ffi_msg.
+(export-c "dw_fs_ffi_msg" dw-fs-ffi-msg ((msg i32) (rc i32) (out c-ptr) (cap i32)) -> i32)
+
+;; Checks the CUDA preconditions in order and returns a message id, or 0. facts bits: 1=context can be queried,
+;; 2=session context is current, 4=graph capture active or stuck, 8=user or DLPack stream in use, 16=capture query and
+;; async copy available, 32=capture query failed, 64=stream is capturing. Bits 8 and up matter only for copies.
+(def dw-fs-ffi-cuda-gate ((facts i64) (copy i64)) -> i64
+  (cond
+    ((fx= (fxand facts 1) 0) 16)
+    ((fx= (fxand facts 2) 0) 17)
+    ((not (fx= (fxand facts 4) 0)) 18)
+    ((fx= copy 0) 0)
+    ((not (fx= (fxand facts 8) 0)) 18)
+    ((fx= (fxand facts 16) 0) 19)
+    ((not (fx= (fxand facts 32) 0)) 20)
+    ((not (fx= (fxand facts 64) 0)) 21)
+    (t 0)))
+
+;; C-ABI export: dw_fs_ffi_cuda_gate.
+(export-c "dw_fs_ffi_cuda_gate" dw-fs-ffi-cuda-gate ((facts u32) (copy i32)) -> i32)
+
+;; True iff an earlier target already resolved to slot.
+(def- target-dup? ((ts int) (slot int) (j i64) (i i64)) -> bool !ffi
+  (cond
+    ((fx>= j i) nil)
+    ((u64= (ffi-read-ptr ts (fx* j 32)) slot) t)
+    (t (target-dup? ts slot (fx+ j 1) i))))
+
+;; Checks targets i..5; returns 0 or the first failure's message (kind + 256 * index).
+(def- targets-loop ((ts int) (want int) (i i64)) -> i64 !ffi
+  (if (fx>= i 6)
+    0
+    (let* ((o (fx* i 32))
+           (slot (ffi-read-ptr ts o))
+           (cap (ffi-read-u64 want (fx* i 8)))
+           (kind (cond
+                   ((and (u64= (ffi-read-u64 ts (fx+ o 8)) 0) (u64= cap 0)) 0)
+                   ((u64= slot 0) 33)
+                   ((not (fx= (ffi-read-i32 ts (fx+ o 24)) (ffi-read-i32 want (fx+ 48 (fx* i 8))))) 34)
+                   ((fx= (ffi-read-i32 ts (fx+ o 28)) 0) 35)
+                   ((u64< (ffi-read-u64 ts (fx+ o 16)) cap) 36)
+                   ((target-dup? ts slot 0 i) 37)
+                   (t 0))))
+      (if (fx= kind 0)
+        (targets-loop ts want (fx+ i 1))
+        (fx+ kind (fx* i 256))))))
+
+;; Checks six DwTarget (32B: +0:slot +8:handle +16:nbytes +24:dtype(i32) +28:writable(i32)) against the capacities and
+;; dtypes in W5aDwCfgOut. A zero handle is allowed for a column with zero capacity.
+(def dw-fs-ffi-targets ((ts int) (want int)) -> i64 !ffi
+  (targets-loop ts want 0))
+
+;; C-ABI export: dw_fs_ffi_targets.
+(export-c "dw_fs_ffi_targets" dw-fs-ffi-targets ((ts c-ptr) (want c-ptr)) -> i32)
+
+;; Narrows n f64 values to f32 with round-to-nearest-even.
+(def- narrow-loop! ((src int) (dst int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn
+      (ffi-write-i32 dst (fx* i 4) (f64->f32-bits (ffi-read-f64 src (fx* i 8))))
+      (narrow-loop! src dst (fx+ i 1) n))))
+
+;; Copies count u64 fields of src to consecutive u32 fields of dst.
+(def- pack-u32s! ((src int) (dst int) (i i64) (count i64)) -> i64 !ffi
+  (if (fx>= i count)
+    0
+    (progn
+      (ffi-write-i32 dst (fx* i 4) (ffi-read-u32 src (fx* i 8)))
+      (pack-u32s! src dst (fx+ i 1) count))))
+
+;; Converts a validated RtFfiDwConfig (13 u64) into rt_dw_stream_config_t, narrowing the 2 * d_dense normalization
+;; values into f32s (means, then inverse standard deviations).
+(def dw-fs-ffi-config ((c int) (rows int) (norm int) (f32s int) (cuda i64) (cfg int)) -> i64 !ffi
+  (let ((d (ffi-read-u32 c 8)))
+    (ffi-memset cfg 0 96)
+    (pack-u32s! c cfg 0 9)
+    (ffi-write-i32 cfg 24 (if (fx= cuda 0) 1 2))
+    (ffi-memcpy (u64+ cfg 40) (u64+ c 72) 24)
+    (ffi-write-ptr cfg 64 rows)
+    (ffi-memcpy (u64+ cfg 72) (u64+ c 96) 8)
+    (if (fx> d 0)
+      (progn
+        (narrow-loop! norm f32s 0 (fx* d 2))
+        (ffi-write-ptr cfg 80 f32s)
+        (ffi-write-ptr cfg 88 (u64+ f32s (fx* d 4))))
+      0)
+    0))
+
+;; C-ABI export: dw_fs_ffi_config.
+(export-c "dw_fs_ffi_config" dw-fs-ffi-config
+  ((c c-ptr) (rows c-ptr) (norm c-ptr) (f32s c-ptr) (cuda i32) (cfg c-ptr)) -> i32)
