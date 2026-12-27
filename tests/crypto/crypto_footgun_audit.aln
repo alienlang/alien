@@ -4,8 +4,9 @@
 ;;; import closure with --caps none --strict-types and check the Web Live import-size budget.
 ;;; Rules name the files they are about by a key of path-table and never test a path themselves (see in?). The audit fails when
 ;;; a row of the table has no file, a key is not used, or a used key is missing. That protects against paths that have become
-;;; wrong by accident, by a move or a typo, so that a rule cannot be switched off and an exemption cannot be left behind
-;;; unnoticed. It does not stop an author who writes around it.
+;;; wrong by accident, by a move or a typo. An exact row notices when its file is gone. A prefix or part row notices only when
+;;; nothing matches it any more: a file that moves out of a larger group leaves its rules silently. It does not stop an author
+;;; who writes around it.
 ;;; Add --self-test to run only the built-in negative and positive rule self-tests.
 ;;; The builtin reader gate reports the first issue per file. It recognizes names, byte transforms,
 ;;; and local let aliases, but does not prove provenance across calls, timing, or TLS correctness.
@@ -82,7 +83,6 @@
     ("keystore-tpm-s1" (exact "lib/os/keystore_mods/keystore_tpm_s1.aln"))
     ("mvc-app" (exact "lib/mvc/app.aln"))
     ("mw" (exact "lib/web/mw.aln"))
-    ("net-core-state-v3" (exact "lib/os/net_mods/net_core_state_v3.aln"))
     ("net-l2l3" (exact "lib/os/net_mods/net_l2l3.aln"))
     ("net-live" (exact "lib/browser/net_live.aln"))
     ("net-tls-host" (exact "lib/os/net_proto_mods/net_tls_host.aln"))
@@ -96,7 +96,6 @@
     ("telemetry-core" (exact "lib/mvc/telemetry_core.aln"))
     ("tk-list" (exact "lib/touch_kit/mob/tk_list.aln"))
     ("touch-app" (exact "lib/touch/app.aln"))
-    ("trainer" (exact "lib/ml/train_mods/trainer.aln"))
     ("ui-hw-sm" (exact "lib/os/ui_hw_sm.aln"))
     ("vault-store-v2" (exact "lib/os/vault_store_v2.aln"))
     ("webauth" (exact "lib/webauth.aln"))
@@ -108,11 +107,12 @@
     ("x509-crl" (exact "lib/x509_crl.aln"))
     ("x509-verify" (exact "lib/x509_verify.aln"))))
 
-;; A scanned file: its path and the keys of path-table that it belongs to.
-(struct Src (path str) (keys (map str bool)))
+;; A scanned file: for every key of path-table, whether the file belongs to it.
+(struct Src (keys (map str bool)))
 
-;; The only way for a rule to ask which file it is in: true when p belongs to key.
-(def- in? ((p Src) (key str)) -> bool (has (src-keys p) key))
+;; The only way for a rule to ask which file it is in: true when p belongs to key. Raises for a key that is not in the table.
+(def- in? ((p Src) (key str)) -> bool
+  (if (has (src-keys p) key) (get (src-keys p) key) (error (cat "path table: a rule uses the unknown key " key))))
 
 ;; True when a row (kind text) of the table matches path.
 (def- row-matches-p ((row any) (path str)) -> bool
@@ -130,19 +130,19 @@
 ;; True when one of rows matches path.
 (def- some-row-p ((rows any) (path str)) -> bool (and (pairp rows) (or (row-matches-p (car rows) path) (some-row-p (cdr rows) path))))
 
-;; Keys of table that path belongs to.
+;; Every key of table, with whether path belongs to it.
 (def- keys-of ((table any) (path str) (acc (map str bool))) -> (map str bool)
   (if (not (pairp table)) acc
-    (keys-of (cdr table) path (if (some-row-p (cdr (car table)) path) (put acc (str (car (car table))) t) acc))))
+    (keys-of (cdr table) path (put acc (str (car (car table))) (some-row-p (cdr (car table)) path)))))
 
 ;; The scanned file at path.
-(def- src-of ((path str)) -> Src (make-src path (keys-of (path-table) path (map))))
+(def- src-of ((path str)) -> Src (make-src (keys-of (path-table) path (map))))
 
 ;; What is wrong with one row of key, or nil.
 (def- row-problem ((key str) (row any) (files (list str))) -> (? str)
   (let ((kind (arg row 0)) (none (null (row-files row files nil))) (what (cat key ": " (format-sexp row))))
     (cond
-      ((or (not (member kind '(exact prefix part later-prefix later-part))) (not (stringp (arg row 1))) (equal (arg row 1) "")) (cat what " is not a row"))
+      ((or (not (member kind '(exact prefix part later-prefix later-part))) (not (stringp (arg row 1))) (equal (arg row 1) "") (not (null (cdr (cdr row))))) (cat what " is not a row"))
       ((member kind '(later-prefix later-part)) (if none nil (cat what " has files now: drop `later-`")))
       (none (cat what " matches no file (moved, deleted or misspelled?)"))
       (t nil))))
@@ -156,7 +156,8 @@
 (def- table-problems ((table any) (files (list str)) (used (list str)) (seen (list str)) (acc (list str))) -> (list str)
   (if (not (pairp table)) (reverse acc)
     (let* ((key (str (car (car table))))
-           (acc1 (cond ((member key seen) (cons (cat key ": this key stands twice") acc))
+           (acc1 (cond ((null (cdr (car table))) (cons (cat key ": this key has no rows") acc))
+                       ((member key seen) (cons (cat key ": this key stands twice") acc))
                        ((not (member key used)) (cons (cat key ": no rule uses this key") acc))
                        (t acc))))
       (table-problems (cdr table) files used (cons key seen) (rows-problems key (cdr (car table)) files acc1)))))
@@ -170,17 +171,29 @@
         ((not (has-key-p table (car used))) (cons (cat (car used) ": a rule uses this key, but the table does not have it") (missing-keys (cdr used) table)))
         (t (missing-keys (cdr used) table))))
 
-;; Strings that stand after mark in text. Between the end of mark and the string there are skip quotes; -1 means that mark
-;; ends inside the string, whose rest is wanted.
-(def- strings-after ((text str) (mark str) (skip i64) (from i64) (acc (list str))) -> (list str)
-  (let ((i (string-find text mark from)))
-    (if (fx< i 0) acc
-      (let* ((a (if (fx< skip 0) (fx- (fx+ i (len mark)) 1) (nth-quote text (fx+ i (len mark)) skip))) (b (string-find text "\"" (fx+ a 1))))
-        (strings-after text mark skip (fx+ i 1) (cons (sub text (fx+ a 1) b) acc))))))
+;; What rules use, from parsed source: the keys that they ask in? for, and strings that are paths under lib/. A rule is a
+;; function that gets the scanned file, (p Src).
+(def- rule-uses ((forms any) (acc (list str))) -> (list str)
+  (if (not (pairp forms)) acc
+    (let ((f (car forms)))
+      (rule-uses (cdr forms) (if (and (pairp f) (member (car f) '(def def-)) (pairp (arg f 2)) (member '(p Src) (arg f 2))) (uses-in (arg-rest f) acc) acc)))))
 
-;; Place of the quote number n of text at or after i.
-(def- nth-quote ((text str) (i i64) (n i64)) -> i64
-  (let ((q (string-find text "\"" i))) (if (or (fx<= n 0) (fx< q 0)) q (nth-quote text (fx+ q 1) (fx- n 1)))))
+;; Body of a definition.
+(def- arg-rest ((f any)) -> any (cdr (cdr (cdr f))))
+
+;; Keys and paths in x.
+(def- uses-in ((x any) (acc (list str))) -> (list str)
+  (cond ((stringp x) (if (s/starts-with x "lib/") (cons x acc) acc))
+        ((not (pairp x)) acc)
+        ((and (eq (car x) 'in?) (stringp (arg x 2))) (cons (str (arg x 2)) acc))
+        (t (uses-in (cdr x) (uses-in (car x) acc)))))
+
+;; The strings of xs that are paths (path?) or those that are not.
+(def- only-paths ((xs (list str)) (path? bool)) -> (list str)
+  (cond ((null xs) nil) ((eq (s/starts-with (car xs) "lib/") path?) (cons (car xs) (only-paths (cdr xs) path?))) (t (only-paths (cdr xs) path?))))
+
+;; Keys of the pin table.
+(def- pin-keys ((specs (list PinSpec))) -> (list str) (if (null specs) nil (cons (pinspec-file (car specs)) (pin-keys (cdr specs)))))
 
 ;; Compare names independent of import alias spelling; leave non-symbol forms alone.
 (def- name ((x any)) -> str
@@ -1232,35 +1245,39 @@
              (t nil))))
     ((symbolp x)
      (let ((n (name x)))
-       (cond ((and jose (equal n "none")) "unsigned-alg")
-             ((tls-option-p x) "tls-default")
-             ((and security (fail-open-flag-p x)) "fail-open-parser")
-             ((equal n "acr-tls-connect-insecure") "tls-insecure-call")
-             ((and (equal n "tlsclientcfg-with-insecure")
-                   (not (and (in? p "acr-tls") (equal fnm "acr-tls-connect-insecure")))) "tls-insecure-call")
-             ((equal n "verifyopts-with-allow-sha1-leaf") "legacy-alg")
-             ((and (member n '("read-file" "write-file" "print" "sys-exec" "sys-time-ns" "sys-wall-seconds"
-                               "sys-random-bytes" "sys-stat" "sys-lstat" "ffi-open")) (pure-module-p p)) "pure-module-effect")
-             ((and (s/starts-with n "!") (member n '("!io" "!net" "!fs" "!fs-ro" "!fs-rw" "!ffi" "!exec" "!actors" "!dyn" "!jit" "!try"))
-                   (pure-module-p p)) "pure-module-effect")
-             ((and security (or (s/starts-with n "xorshift") (equal n "lcg") (s/starts-with n "lcg-"))
-                   (not (and (in? p "embed-wasm") (equal n "lcg-next")))) "weak-prng")
-             ;; Algorithm data can be quoted; qualified references can also be used via funcall.
-             ;; In lib/flac_frame.aln also check unqualified weak symbols (e.g. funcall after :only import),
-             ;; allowing only the bool parameter `do-md5` inside the pinned top-level `run-frames-stereo`.
-             ((and (or (and security (or (weak-p n)
-                                         (and (equal n "rc2")
-                                              (not (and (not (s/contains (str x) "/"))
-                                                        (or (and (in? p "net-core-state-v3")
-                                                                 (equal fnm "v3-close-live-listener"))
-                                                            (and (in? p "wm")
-                                                                 (equal fnm "os-wm-dispatch-event"))))))))
-                       (and (in? p "flac-frame") (weak-p n)
-                            (not (and scope-ok (equal fnm "run-frames-stereo") (equal (str x) "do-md5"))))
-                       (and (s/contains (str x) "/") (weak-p n)))
-                   (not (and (not (and (in? p "x509-crl") (s/contains (str x) "/")))
-                             (legacy-p p fnm n)))) "legacy-alg")
-             (t nil))))
+       (cond
+         ((and jose (equal n "none")) "unsigned-alg")
+         ((tls-option-p x) "tls-default")
+         ((and security (fail-open-flag-p x)) "fail-open-parser")
+         ((equal n "acr-tls-connect-insecure") "tls-insecure-call")
+         ((and (equal n "tlsclientcfg-with-insecure")
+               (not (and (in? p "acr-tls") (equal fnm "acr-tls-connect-insecure")))) "tls-insecure-call")
+         ((equal n "verifyopts-with-allow-sha1-leaf") "legacy-alg")
+         ((and (member n '("read-file" "write-file" "print" "sys-exec" "sys-time-ns" "sys-wall-seconds"
+                           "sys-random-bytes" "sys-stat" "sys-lstat" "ffi-open")) (pure-module-p p)) "pure-module-effect")
+         ((and (s/starts-with n "!") (member n '("!io" "!net" "!fs" "!fs-ro" "!fs-rw" "!ffi" "!exec" "!actors" "!dyn" "!jit" "!try"))
+               (pure-module-p p)) "pure-module-effect")
+         ((and security (or (s/starts-with n "xorshift") (equal n "lcg") (s/starts-with n "lcg-"))
+               (not (and (in? p "embed-wasm") (equal n "lcg-next")))) "weak-prng")
+         ;; Algorithm data can be quoted; qualified references can also be used via funcall.
+         ;; In lib/flac_frame.aln also check unqualified weak symbols (e.g. funcall after :only import),
+         ;; allowing only the bool parameter `do-md5` inside the pinned top-level `run-frames-stereo`.
+         ((and
+            (or
+              (and security
+                (or (weak-p n)
+                  (and (equal n "rc2")
+                    (not
+                      (and (not (s/contains (str x) "/"))
+                        (in? p "wm")
+                        (equal fnm "os-wm-dispatch-event"))))))
+              (and (in? p "flac-frame") (weak-p n)
+                   (not (and scope-ok (equal fnm "run-frames-stereo") (equal (str x) "do-md5"))))
+              (and (s/contains (str x) "/") (weak-p n)))
+            (not (and (not (and (in? p "x509-crl") (s/contains (str x) "/")))
+                      (legacy-p p fnm n))))
+          "legacy-alg")
+         (t nil))))
     (t nil)))
 
 ;; Single-source-of-truth list of non-constant-time equality, ordering, membership, and prefix/suffix comparators.
@@ -1330,14 +1347,17 @@
             (not (public-comparison-p p fnm x))) "non-ct-compare")
       ((and (in? p "flac-frame") (or (equal op0 "funcall") (equal op0 "apply"))
             (pairp (cdr x)) (weak-p (name (arg x 1)))) "legacy-alg")
-      ((and (or (weak-p op) (and security (equal op "rc2"))) (not (legacy-p p fnm op))
-            ;; Local activation hash variable in an ML checkpoint tuple binding, not a SHA-1 call.
-            (not (and (in? p "trainer") (equal x '(sha1 (at w-res 2)))))
-            ;; Non-crypto local let*-binding variables named `rc2` (row count / retired contacts, 1-expr binding only).
-            (not (and (equal op "rc2") (not (s/contains (str (car x)) "/"))
-                      (pairp (cdr x)) (null (cdr (cdr x)))
-                      (or (and (in? p "net-core-state-v3") (equal fnm "v3-close-live-listener"))
-                          (and (in? p "wm") (equal fnm "os-wm-dispatch-event")))))) "legacy-alg")
+      ((and (or (weak-p op) (and security (equal op "rc2")))
+         (not (legacy-p p fnm op))
+         ;; Non-crypto local let*-binding variables named `rc2` (row count / retired contacts, 1-expr binding only).
+         (not
+           (and (equal op "rc2")
+             (not (s/contains (str (car x)) "/"))
+             (pairp (cdr x))
+             (null (cdr (cdr x)))
+             (in? p "wm")
+             (equal fnm "os-wm-dispatch-event"))))
+       "legacy-alg")
       ((and security (entropy-name-p op) (pairp cargs)
             (clock-p cargs env) (not (clock-exception-p p x))) "clock-rng")
       (t nil))))
@@ -1671,21 +1691,14 @@
           (car (scan-forms p "<top>" forms (security-path-p p) (jose-p p) (scope-se-eq-ok-p p forms) 0 (empty-env) (map)))))
       "reader-error")))
 
-;; --- Self-tests: the paths from here on are names for sample sources and need not exist ---
-
 ;; This audit's own source.
 (def- audit-src-path () -> str "tests/crypto/crypto_footgun_audit.aln")
 
-;; Keys that rules use, found by a plain search for the two ways to write them: in? with a string, and the pin table (ps).
-(def- used-keys ((src str)) -> (list str) (strings-after src "(in? p \"" -1 0 (strings-after src "(ps \"" 3 0 nil)))
-
-;; Paths under lib/ in the rules, outside path-table. Only a hint for authors: it looks for one spelling.
-(def- stray-paths ((src str)) -> (list str)
-  (let* ((a (string-find src "(def- path-table ()" 0)) (b (string-find src "\n\n" a)) (c (string-find src "\n;; --- Self-tests" 0)))
-    (strings-after (cat (sub src 0 a) (sub src b c)) (cat "\"" "lib/") -1 0 nil)))
+;; True when f raises.
+(def- raises-p ((f (fn () bool))) -> bool !try (eq (at (xa-try (lambda () (f))) 0) 'err))
 
 ;; The table check on made-up tables: each problem is found, and a good table has none.
-(def- table-tests-p () -> bool
+(def- table-tests-p () -> bool !try
   (let* ((files (list "lib/a.aln" "lib/jwt_x.aln" "lib/d/b.aln"))
          (try (lambda ((table any) (used (list str))) -> str (s/join-nonempty (append (table-problems table files used nil nil) (missing-keys used table)) "; ")))
          (one (lambda ((row any)) -> str (try (list (list "k" row)) (list "k"))))
@@ -1694,22 +1707,26 @@
          (names (one '(exact "lib/gone.aln")) "no file") (names (one '(exact "lib/a")) "no file") (names (one '(exact "lib/d/")) "no file")
          (names (one '(prefix "lib/e/")) "no file") (names (one '(part "/oidc")) "no file") (names (one '(part "/A")) "no file")
          (names (one '(later-prefix "lib/d/")) "has files now") (names (one '(later-part "/jwt")) "has files now")
-         (names (one '(exakt "lib/a.aln")) "not a row") (names (one '(exact "")) "not a row") (names (one '(exact)) "not a row")
+         (names (one '(exakt "lib/a.aln")) "not a row") (names (one '(exact "")) "not a row") (names (one '(exact)) "not a row") (names (one '(exact "lib/a.aln" "lib/gone.aln")) "not a row")
+         (names (try '(("k")) (list "k")) "has no rows")
          (names (try '(("k" (exact "lib/a.aln"))) nil) "no rule uses")
          (names (try '(("k" (exact "lib/a.aln")) ("k" (exact "lib/a.aln"))) (list "k")) "stands twice")
          (names (try '() (list "k")) "does not have it")
          ;; A renamed file: with the old name the row is named, with the new one all is well.
          (names (try '(("k" (part "/token"))) (list "k")) "no file")
-         (equal (used-keys "(if (in? p \"b\") (ps \"i\" \"k\" \"a\" \"f\" 'x 1))") (list "b" "a"))
-         (has (src-keys (src-of "lib/jwt_new.aln")) "jose") (has (src-keys (src-of "lib/jose_new.aln")) "jose")
-         (has (src-keys (src-of "lib/age/box.aln")) "crypto-family") (null (map-keys (src-keys (src-of "lib/other/x.aln")))))))
+         ;; Uses count in rules, on several lines too, but not in comments, in text or in functions that are no rules.
+         (equal (rule-uses (at (try-parse-lisp "(def- a ((p Src)) (or (in?\n p\n \"b\") (in? q \"c\"))) ;; (in? p \"d\")\n(def- t () (in? p \"e\")) (def- f ((x str) (p Src)) \"(in? p \\\"g\\\")\")") 1) nil)
+                (list "c" "b"))
+         (equal (rule-uses '((def- a ((p Src)) (equal p "lib/x.aln"))) nil) (list "lib/x.aln"))
+         (in? (src-of "lib/jwt_new.aln") "jose") (in? (src-of "lib/jose_new.aln") "jose") (in? (src-of "lib/age/box.aln") "crypto-family")
+         (not (in? (src-of "lib/other/x.aln") "jose")) (raises-p (lambda () (in? (src-of "lib/a.aln") "no-such-key"))))))
 
 ;; Print every problem of path-table and of its use; returns how many there are.
 (def- check-paths ((files (list str))) -> i64 (!io !fs-ro)
   (if (not (sh/file-p (audit-src-path))) (progn (print (cat "[FAIL] path table: cannot read " (audit-src-path))) 1)
-    (let* ((src (read-file (audit-src-path))) (used (used-keys src)))
+    (let* ((uses (rule-uses (at (try-parse-lisp (read-file (audit-src-path))) 1) nil)) (used (append (only-paths uses nil) (pin-keys (all-pin-specs)))))
       (fx+ (print-all "[FAIL] path table: " (append (table-problems (path-table) files used nil nil) (missing-keys used (path-table))) 0)
-           (print-all "[FAIL] a rule has a path outside path-table: lib/" (stray-paths src) 0)))))
+           (print-all "[FAIL] a rule has a path outside path-table: " (only-paths uses t) 0)))))
 
 ;; Print every line of xs after head; returns their number.
 (def- print-all ((head str) (xs (list str)) (n i64)) -> i64 !io
@@ -2550,7 +2567,7 @@
       (progn (print (cat "[FAIL] jwt-nested-linear-scaling: d1=" (str (cdr m1)) "ns d4=" (str (cdr m4)) "ns")) nil))))
 
 ;; Run the complete mandatory self-test suite (legacy + all 18-rule v2 negative/positive + programmatic + scaling).
-(def- run-all-self-tests () -> (pair bool i64) !io
+(def- run-all-self-tests () -> (pair bool i64) (!io !try)
   (let* ((cases (append (v2-ct-xor-cases)
                   (append (v2-intern-cases)
                     (append (v2-nonce-failopen-cmp-cases)
