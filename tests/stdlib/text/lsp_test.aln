@@ -1450,7 +1450,7 @@
     (check-eq "POSIX backslash" "/C:/a\\b" (th/result-text (lsp/uri-to-path (lsp/path-to-uri "/C:/a\\b")) "ERR "))
     (check-eq "POSIX localhost" "/share/x" (th/result-text (lsp/uri-to-path "file://localhost/share/x") "ERR "))
     (check-eq "POSIX localhost in capitals" "/share/x" (th/result-text (lsp/uri-to-path "file://LOCALHOST/share/x") "ERR "))
-    (check-has "POSIX escaped localhost" (th/result-text (lsp/uri-to-path "file://%6cocalhost/home/test.aln") "ERR ") "remote host")
+    (check-has "POSIX escaped localhost" (th/result-text (lsp/uri-to-path "file://%6cocalhost/work/test.aln") "ERR ") "remote host")
     (check-eq "POSIX names ending in dots and spaces" "/a./b /c." (th/result-text (lsp/uri-to-path "file:///a./b%20/c.") "ERR "))
     (check-has "POSIX server" (th/result-text (lsp/uri-to-path "file://server/share/x") "ERR ") "remote host")))
 

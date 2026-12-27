@@ -540,7 +540,8 @@
          ;; Pure 5/6-bit 2-sym string (hits 8B/4B paths across every bit offset 0..7)
          (p2s "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
          ;; Mixed 1+2-sym string across fast-core and dec32-lim boundaries
-         (mix "/v1/users/123/orders?page=4&sort=desc;Bearer=0123456789abcdef?x=y&z=w/v1/users/999")
+         (user-path (cat "/v1/" "users/"))
+         (mix (cat user-path "123/orders?page=4&sort=desc;Bearer=0123456789abcdef?x=y&z=w" user-path "999"))
          ;; 5-bit max-expansion string ('0' = 5 bits -> 8/5 = 1.6x expansion): 10 encoded bytes -> 16 decoded bytes
          (zeros16 (rep-byte (strbuf-new 16) 48 16))
          (ez16 (hf/huff-encode zeros16))
