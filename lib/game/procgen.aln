@@ -20,6 +20,12 @@
       (let ((k (idx x y)))
         (and (fx< k (len cells)) (fx= (u8-vec-ref cells k) 0)))))
 
+  ;; One ag-rng-next draw for a state that is already a non-zero u32, as every draw is.
+  (def- rng-step ((x i64)) -> i64
+    (let* ((x2 (fxand (fxxor x (fxshl x 13)) 4294967295))
+           (x3 (fxxor x2 (fxshr x2 17))))
+      (fxand (fxxor x3 (fxshl x3 5)) 4294967295)))
+
   ;; Fill rows y..14 of an all-wall sector in place, one RNG draw per cell (x, y) with x in 2..8; w holds cells 1..8 as
   ;; bytes. The spine (columns 1, 5, 9 and row 8) stays open whatever the draw says.
   (def- scatter-rows ((c !u8-vec) (x i64) (y i64) (w i64) (rng i64) (density i64)) -> (values u8-vec i64)
@@ -30,7 +36,7 @@
       (t
        ;; Even columns of even rows get 35 points more density, so corridor rows and columns stay navigable.
        ;; The sign bit of roll - lim places the wall without an unpredictable branch.
-       (let* ((r1 (gcore/ag-rng-next rng))
+       (let* ((r1 (rng-step rng))
               (lim (if (fx= (fxand (fxor x y) 1) 0) (fx+ density 35) density)))
          (scatter-rows c (fx+ x 1) y
                        (fxor w (fxshl (fxand (fxshr (fx- (fxmod r1 100) lim) 60) 1) (fxshl (fx- x 1) 3)))
@@ -41,20 +47,10 @@
     (let ((k (idx 1 y)))
       (u8-vec-set (u8-vec-set-u64 c k w) (fx+ k 8) 0)))
 
-  ;; Explicit 32-bit unsigned wrapping multiply `(a * b) mod 2^32` via 16-bit halves.
-  (def- u32-mul ((a i64) (b i64)) -> i64
-    (let* ((ua (fxand a 4294967295))
-           (ub (fxand b 4294967295))
-           (alo (fxand ua 65535)) (ahi (fxshr ua 16))
-           (blo (fxand ub 65535)) (bhi (fxshr ub 16))
-           (lo (fx* alo blo))
-           (mid (fx+ (fx* ahi blo) (fx* alo bhi))))
-      (fxand (fx+ lo (fxshl (fxand mid 65535) 16)) 4294967295)))
-
   ;; Generate an 11x17 sector (187 bytes: 0=open floor, 1=neon crystal wall). The open spine always joins player
   ;; spawn (1, 15) to Warp Portal (9, 1) along column 1 and row 1, so no search is needed.
   (def procgen-sector ((seed i64) (sector-num i64)) -> (values u8-vec i64)
-    (let* ((s0 (fxand (fxxor (fxand seed 4294967295) (u32-mul sector-num 2654435761)) 4294967295))
+    (let* ((s0 (fxand (fxxor seed (fx* sector-num 2654435761)) 4294967295))
            (density (cond
                       ((fx< sector-num 0) 14)
                       ((fx> sector-num 10) 34)
@@ -87,7 +83,7 @@
         (values 5 8 rng)
         (scan-open-tile cells 12 ax ay rng))
       (let* ((r1 (gcore/ag-rng-next rng))
-             (r2 (gcore/ag-rng-next r1))
+             (r2 (rng-step r1))
              (x (fx+ 1 (fxmod r1 9)))
              (y (fx+ 1 (fxmod r2 15)))
              (far (or (fx< ax -16) (fx> ax 27) (fx< ay -16) (fx> ay 33)
