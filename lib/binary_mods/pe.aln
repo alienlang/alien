@@ -870,15 +870,22 @@
             (cons (make-peaddrentry (+ base (peexportfn-rva e)) (peexportfn-name e) 'export) acc)
             acc)))))
 
-  ;; Collect defined COFF symbols as PeAddrEntry records (addr = base + section-va + sym-value).
+  ;; Collect defined COFF symbols as PeAddrEntry records (addr = base + section-va + sym-value), skipping
+  ;; section definitions (STATIC, type 0, and either an auxiliary record or the section's own name,
+  ;; since linkers strip some auxiliaries) so .text cannot shadow its first function.
   (def- collect-coff-addrs ((syms (vec PeCoffSym)) (secs (vec PeSection)) (base int)
                             (i i64) (acc (list PeAddrEntry))) -> (list PeAddrEntry)
     (if (fx>= i (len syms))
       acc
       (let* ((sym (at syms i))
              (sn (pecoffsym-section-number sym))
-             (sc (pecoffsym-storage-class sym)))
-        (if (and (fx> sn 0) (fx<= sn (len secs)) (or (fx= sc 2) (fx= sc 3)) (fx> (len (pecoffsym-name sym)) 0))
+             (sc (pecoffsym-storage-class sym))
+             (sect-def (and (fx= sc 3) (fx= (pecoffsym-sym-type sym) 0)
+                            (or (fx> (pecoffsym-num-aux sym) 0)
+                                (and (fx> sn 0) (fx<= sn (len secs))
+                                     (equal (pecoffsym-name sym) (pesection-name (at secs (fx- sn 1)))))))))
+        (if (and (fx> sn 0) (fx<= sn (len secs)) (or (fx= sc 2) (fx= sc 3)) (not sect-def)
+                 (fx> (len (pecoffsym-name sym)) 0))
           (let ((sva (pesection-virtual-address (at secs (fx- sn 1)))))
             (collect-coff-addrs syms secs base (fx+ i 1)
               (cons (make-peaddrentry (+ base (+ sva (pecoffsym-value sym))) (pecoffsym-name sym) 'coff) acc)))

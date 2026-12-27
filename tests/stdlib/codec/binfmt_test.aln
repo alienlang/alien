@@ -1231,6 +1231,31 @@
              ((r/Some pr) (and (equal (elf/elfsym-name (car pr)) "target_fn") (= (cdr pr) 29)))
              (_ nil)) "elf text lookup still finds the last byte of target_fn"))))
 
+;; Verifies that COFF section-definition symbols never shadow a function at the same address. GNU nm
+;; prints both "0000000140008260 T __C_specific_handler" and "0000000140008260 t .text" for a MinGW
+;; executable, and objdump shows that record as STATIC, type 0, with no auxiliary left by the linker.
+(def- test-pe-section-symbol-lookup ((fails (list str))) -> (list str)
+  (let* ((sec (pe/make-pesection ".text" 512 4096 512 512 0 0 1610612768))
+         (fn (pe/make-pecoffsym 0 "__C_specific_handler" 256 1 32 2 0))
+         (sect (pe/make-pecoffsym 1 ".text" 256 1 0 3 0))
+         (comdat (pe/make-pecoffsym 2 ".text$part" 272 1 0 3 1))
+         (data (pe/make-pecoffsym 3 "static_data" 272 1 0 3 0))
+         (mk (lambda ((syms (vec pe/PeCoffSym))) -> pe/PeFile
+               (pe/make-pefile nil 64 (pe/make-pecoffheader 34404 1 0 0 3 0 0) (r/None)
+                 (vec sec) (vec) (r/None) syms)))
+         (a (mk (vec fn sect comdat data)))
+         (b (mk (vec sect fn data comdat))))
+    (->> fails
+      (chk (match (pe/pe-lookup-addr a 4352)
+             ((r/Some pr) (equal (pe/peaddrentry-name (car pr)) "__C_specific_handler")) (_ nil))
+           "pe section symbol after function does not shadow it")
+      (chk (match (pe/pe-lookup-addr b 4352)
+             ((r/Some pr) (equal (pe/peaddrentry-name (car pr)) "__C_specific_handler")) (_ nil))
+           "pe section symbol before function does not shadow it")
+      (chk (match (pe/pe-lookup-addr a 4368)
+             ((r/Some pr) (equal (pe/peaddrentry-name (car pr)) "static_data")) (_ nil))
+           "pe static data without an auxiliary record stays in the index"))))
+
 ;; Entry point running all pure unit tests.
 (def main () -> str
   (let* ((f0 nil)
@@ -1244,7 +1269,8 @@
          (f8 (test-dwarf-o1-stack f7))
          (f9 (test-dwarf5-v5-forms f8))
          (f10 (test-pe-aliased-exports f9))
-         (f11 (test-elf-tls-lookup f10)))
-    (if (null f11)
+         (f11 (test-elf-tls-lookup f10))
+         (f12 (test-pe-section-symbol-lookup f11)))
+    (if (null f12)
       "ALL_TESTS_PASSED"
-      (cat "FAIL: " (string-join (reverse f11) "; ")))))
+      (cat "FAIL: " (string-join (reverse f12) "; ")))))
