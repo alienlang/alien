@@ -4247,10 +4247,10 @@
       (ra run-opt-fallback-dual "regex_dfa" "lib/regex_mods/regex_dfa.aln")
       (r run-marker-check "regex_dfa/op-add-leaf x86-64 -O2 --opt-notes-pass pwf --fail-on-opt-fallback"
         (alien "--strict-types" "--caps" "none" "--target" "x86-64-linux" "-O2" "--check-only" "--opt-notes" "--opt-notes-pass" "pwf" "--opt-notes-fn"
-          "regex_dfa/op-add-leaf" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" "lib/regex_mods/regex_dfa.aln") nil nil)
+          "regex_dfa/op-add-leaf,regex_dfa/mark-bytes,regex_dfa/cut-set,regex_dfa/split-class,regex_dfa/renumber,regex_dfa/reindex,regex_dfa/copy-words,regex_dfa/walk-plain,regex_syntax/set-add-range,regex_syntax/set-union,regex_syntax/set-negate,regex_syntax/set-fold,regex_syntax/patch-jumps,regex_syntax/repeat-code,regex_syntax/emit-work,regex_syntax/first-scan" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" "lib/regex_mods/regex_dfa.aln") nil nil)
       (r run-marker-check "regex_dfa/op-add-leaf aarch64 -O2 --opt-notes-pass pwf --fail-on-opt-fallback"
         (alien "--strict-types" "--caps" "none" "--target" "aarch64-linux" "-O2" "--check-only" "--opt-notes" "--opt-notes-pass" "pwf"
-          "--opt-notes-fn" "regex_dfa/op-add-leaf" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" "lib/regex_mods/regex_dfa.aln") nil nil)
+          "--opt-notes-fn" "regex_dfa/op-add-leaf,regex_dfa/mark-bytes,regex_dfa/cut-set,regex_dfa/split-class,regex_dfa/renumber,regex_dfa/reindex,regex_dfa/copy-words,regex_dfa/walk-plain,regex_syntax/set-add-range,regex_syntax/set-union,regex_syntax/set-negate,regex_syntax/set-fold,regex_syntax/patch-jumps,regex_syntax/repeat-code,regex_syntax/emit-work,regex_syntax/first-scan" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" "lib/regex_mods/regex_dfa.aln") nil nil)
       (ra run-modes "regex --strict-types --caps none" "tests/stdlib/text/regex_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-regex-a64 "regex" "tests/stdlib/text/regex_test.aln" "ALL_TESTS_PASSED")
       (ra run-modes "regex_diff --strict-types --caps none" "tests/stdlib/text/regex_diff_test.aln" strict "REGEX_DIFF_OK" all)
