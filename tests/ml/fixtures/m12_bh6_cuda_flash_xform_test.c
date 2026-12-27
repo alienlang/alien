@@ -1,5 +1,7 @@
-/* C bridge for tests/ml/fixtures/m12_bh6_cuda_flash_xform_driver.aln: raw RtState/RtSlot accessors, mock CUDA
- * callbacks and runtime trampolines only; every case, input and verdict is in the driver. */
+/* C access to the daemon's statics and private structs for m12_bh6_cuda_flash_xform_driver.aln, which holds
+ * every case, input, verdict, nearly every mock callback and the dispatcher tokenization. Including alien_ml_rt.c is the
+ * only way to reach those statics, and that is all that keeps this file in C; the one callback left here
+ * fills an array of the private RtLtHeuristic. */
 #define main bh6_daemon_main
 #include "alien_ml_rt.c"
 #undef main
@@ -12,42 +14,55 @@ _Static_assert(sizeof(CUdeviceptr) == 8 && sizeof(size_t) == 8 && sizeof(float) 
 typedef CUresult (*LaunchFn)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, CUstream, void **, void **);
 typedef int (*PayFn)(RtState *, const char *, char **, int, char *, size_t, char *, char *, size_t);
 static char code[64], message[256], pay[128];
-static int64_t g[32]; /* 0 launches, 1 fail_on, 2..7 grid min/max, 22 bad block, 23..27 tmap encodes, rest telemetry */
-static LaunchFn launch_saved;
+static int64_t g[35]; /* 0 launches, 1 fail_on, 2..7 grid min/max, 22 bad block, 23..27 tmap encodes, rest telemetry,
+                       * and 32..34 the real launch, the tensor-map table and one tensor map's size */
+/* The constants the Alien callbacks pass, and the widths and signs ml_abi_check.aln maps the callback types
+ * by when it compares the prototypes below with the driver's export-c signatures. The enums get a width only:
+ * their values are small and non-negative, so gcc and clang make them unsigned while the driver takes i32. */
+_Static_assert(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR == 75 && CUBLAS_DEFAULT_MATH == 0 && sizeof(size_t) == 8 &&
+                   (size_t)-1 > 0 && (CUdeviceptr)-1 > 0 && sizeof(void *) == 8 && sizeof(CUfunction) == 8 &&
+                   sizeof(CUstream) == 8 && sizeof(cublasHandle_t) == 8 && sizeof(RtLtOp) == 8 &&
+                   sizeof(CUmodule) == 8 && sizeof(CUresult) == 4 && (CUresult)-1 < 0 &&
+                   sizeof(cublasStatus_t) == 4 && (cublasStatus_t)-1 < 0 && sizeof(CUdevice) == 4 &&
+                   (CUdevice)-1 < 0 && sizeof(cublasMath_t) == 4 && sizeof(cublasOperation_t) == 4 &&
+                   sizeof(RtLtOpAttr) == 4 && sizeof(int) == 4 && sizeof(unsigned) == 4,
+               "callback constants, widths and signs");
 static RtFlxState fx; static struct RtCublasLt lt, dl; static RtLtEntry ent; static RtFlashFa4State fs;
 static RtFlashB128State bs; static RtAnnIndex ix; static RtAnnList lst; static RtFa4TensorMap tm[5];
 
 static float fb(int64_t bits) { uint32_t u = (uint32_t)bits; float f; memcpy(&f, &u, 4); return f; }
-#define MM(i, v) do { int64_t v_ = (int64_t)(v); if (v_ < g[i]) g[i] = v_; if (v_ > g[(i) + 1]) g[(i) + 1] = v_; } while (0)
-#define V7(a, b, c, d, e, f, h) (void)(a); (void)(b); (void)(c); (void)(d); (void)(e); (void)(f); (void)(h)
-static CUresult launch_probe(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz,
-                             unsigned smem, CUstream s, void **p, void **e) {
-    if (++g[0] == g[1]) return (CUresult)1;
-    if (!bx || !by || !bz || bx > 1024 || by > 1024 || bz > 1024 || (uint64_t)bx * by * bz > 1024) g[22] = 1;
-    MM(2, gx); MM(4, gy); MM(6, gz); return launch_saved(f, gx, gy, gz, bx, by, bz, smem, s, p, e);
-}
-static CUresult launch_count(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz,
-                             unsigned smem, CUstream s, void **p, void **e) { V7(gx, gy, gz, bx, by, bz, smem); V7(s, p, e, 0, 0, 0, 0);
-    ++g[0]; g[10] = (int64_t)(uintptr_t)f; return CUDA_SUCCESS; }
-static CUresult fail_memset(CUdeviceptr d, unsigned w, size_t n, CUstream s) { V7(d, w, n, s, 0, 0, 0); return (CUresult)1; }
-static CUresult attr_sm80(int *val, int attr, CUdevice dev) { (void)dev; *val = attr == 75 ? 8 : 0; return CUDA_SUCCESS; }
-static cublasStatus_t math_fail(cublasHandle_t h, cublasMath_t m) { (void)h; return m == CUBLAS_DEFAULT_MATH ? 0 : 1; }
-static cublasStatus_t gemm_ok(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k,
-                              const float *al, const float *a, int lda, const float *b, int ldb, const float *be, float *c,
-                              int ldc) { V7(h, ta, tb, m, n, k, al); V7(a, lda, b, ldb, be, c, ldc); return CUBLAS_STATUS_SUCCESS; }
-static CUresult tmap_stub(void *o, int dt, uint32_t r, void *p, const uint64_t *gd, const uint64_t *gs, const uint32_t *bx,
-                          const uint32_t *es, int il, int sw, int l2, int oob) { V7(r, p, gd, gs, bx, es, il); (void)oob; int64_t i = g[11]++;
-    if (i < 5) g[23 + i] = ((RtFa4TensorMap *)o - tm) * 1000000 + dt * 10000 + sw * 100 + l2; return CUDA_SUCCESS; }
-static CUresult launch_ex_stub(const RtFa4Cg2LaunchConfig *c, CUfunction f, void **p, void **e) { V7(c, f, p, e, 0, 0, 0); ++g[12]; return CUDA_SUCCESS; }
+void *bh6_words(void) { g[33] = (int64_t)(uintptr_t)tm; g[34] = (int64_t)sizeof(tm[0]); return g; }
+
+/* The Alien callbacks, declared with the runtime's own types so that installing one fails to compile when a
+ * function-pointer field changes shape. ml_abi_check.aln reads the marked block and matches every prototype
+ * against the driver's export-c signature, which is the other half of that check.
+ * alien-callbacks begin */
+CUresult bh6a_launch_probe(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, CUstream, void **, void **);
+CUresult bh6a_launch_count(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, CUstream, void **, void **);
+CUresult bh6a_fail_memset(CUdeviceptr, unsigned, size_t, CUstream);
+CUresult bh6a_attr_sm80(int *, int, CUdevice);
+cublasStatus_t bh6a_math_fail(cublasHandle_t, cublasMath_t);
+cublasStatus_t bh6a_gemm_ok(cublasHandle_t, cublasOperation_t, cublasOperation_t, int, int, int, const float *,
+                            const float *, int, const float *, int, const float *, float *, int);
+CUresult bh6a_tmap(void *, int, uint32_t, void *, const uint64_t *, const uint64_t *, const uint32_t *,
+                   const uint32_t *, int, int, int, int);
+CUresult bh6a_launch_ex(const RtFa4Cg2LaunchConfig *, CUfunction, void **, void **);
+cublasStatus_t bh6a_op_set(RtLtOp, RtLtOpAttr, const void *, size_t);
+CUresult bh6a_unload(CUmodule);
+/* alien-callbacks end */
+
+/* The attribute callback's store through the engine's output pointer. It is the one Alien callback write to
+ * engine memory, and it stays here because only C carries ASan instrumentation for a too-small slot. */
+void bh6_store_i32(int *p, int32_t v) { *p = (int)v; }
+
+/* cuBLASLt's heuristic answer: an array of the private RtLtHeuristic, so this one stays in C. */
 static cublasStatus_t heur_stub(RtLtHandle h, RtLtOp op, RtLtLayout a, RtLtLayout b, RtLtLayout c, RtLtLayout d,
                                 RtLtPreference pref, int req, RtLtHeuristic *out, int *cnt) {
-    V7(h, op, a, b, c, d, 0); bool p16 = pref == (RtLtPreference)(uintptr_t)0x16; g[p16 ? 13 : 14] = req;
+    (void)h; (void)op; (void)a; (void)b; (void)c; (void)d; bool p16 = pref == (RtLtPreference)(uintptr_t)0x16; g[p16 ? 13 : 14] = req;
     for (int i = 0; i < req; ++i) { memset(&out[i], 0, sizeof(out[i])); out[i].algo.data[0] = (uint64_t)((p16 ? 100 : 200) + i);
         out[i].state = CUBLAS_STATUS_SUCCESS; out[i].workspace_size = i == 0 ? 4096u : 0u; }
     *cnt = g[15] ? req + 100 : req; return CUBLAS_STATUS_SUCCESS;
 }
-static cublasStatus_t op_set_stub(RtLtOp op, RtLtOpAttr a, const void *b, size_t n) { V7(op, a, b, n, 0, 0, 0); return 0; }
-static CUresult unload_stub(CUmodule m) { (void)m; ++g[16]; return CUDA_SUCCESS; }
 const char *bh6_str(int32_t k) { return k == 0 ? code : k == 1 ? message : pay; }
 void bh6_fini(RtState *st) { rt_cuda_shutdown(st); free(st); }
 void bh6_arch(RtState *st, const char *s) { snprintf(st->sm_arch, sizeof(st->sm_arch), "%s", s); }
@@ -61,37 +76,31 @@ int32_t bh6_copy(RtState *st, uint64_t h, void *p, int64_t n, int32_t dir) {
 uint64_t bh6_alloc(RtState *st, int32_t dt, int64_t n) { uint64_t h = 0; return rt_alloc_slot(st, (RtDtype)dt, n, &h, message, 256) < 0 ? 0 : h; }
 RtState *bh6_init(void) {
     RtState *st = calloc(1, sizeof(*st)); if (!st || !rt_cuda_init(st, true, 0, message, sizeof(message))) { free(st); return NULL; }
-    for (int i = 2; i < 8; i += 2) { g[i] = INT64_MAX; g[i + 1] = INT64_MIN; }
-    launch_saved = st->cu.cuLaunchKernel; return st;
+    g[32] = (int64_t)(uintptr_t)st->cu.cuLaunchKernel; return st;
 }
-/* Tokenizes "REQ 1 <cmd>" (token oi := ov when oi >= 0) for one dispatcher family. */
-int32_t bh6_disp(RtState *st, int32_t fam, const char *cmd, int64_t psz, int32_t oi, const char *ov) {
+/* One static dispatcher, given the verb and tokens the Alien side prepared: 0 flash, 1 cuBLASLt FP4, 2 quant,
+ * then 3..12 the payload families below. Tokenization and the family chains are in the driver. */
+int32_t bh6_disp_one(RtState *st, int32_t which, char *verb, char **t, int32_t n, int64_t psz) {
     static const PayFn P[] = {rt_cuda_xform_try_dispatch, rt_cuda_mxfp4_try_dispatch, rt_cuda_nvfp4_try_dispatch,
                               rt_cuda_8gpu_scale_try_dispatch, rt_cuda_vlm_try_dispatch, rt_cuda_flux_try_dispatch,
                               rt_cuda_sampling_try_dispatch, rt_cuda_paged_attn_try_dispatch, rt_cuda_pretrain_try_dispatch,
                               rt_cuda_optim_try_dispatch};
-    char line[640], *t[32] = {NULL}, *save = NULL, *Q = psz ? pay : NULL;
-    int n = 0, rc = 0; size_t Z = (size_t)psz, M = sizeof(message); snprintf(line, sizeof(line), "REQ 1 %s", cmd);
-    for (char *p = strtok_r(line, " ", &save); p && n < 32; p = strtok_r(NULL, " ", &save)) t[n++] = p;
-    code[0] = message[0] = pay[0] = '\0'; if (oi >= 0 && oi < n) t[oi] = (char *)ov;
-    if (fam == 0) return rt_cuda_flash_try_dispatch(st, t[2], t, n, code, message, M);
-    if (fam >= 1 && fam <= 6) return P[fam - 1](st, t[2], t, n, Q, Z, code, message, M);
-    if (fam == 7) return rt_fp4_lt_try_dispatch(st, t[2], t, n, code, message, M);
-    if (fam == 9) return (rc = P[8](st, t[2], t, n, Q, Z, code, message, M)) ? rc : P[9](st, t[2], t, n, Q, Z, code, message, M);
-    if (fam != 8) return -2;
-    if ((rc = P[6](st, t[2], t, n, Q, Z, code, message, M)) || (rc = P[7](st, t[2], t, n, Q, Z, code, message, M))) return rc;
-    return (rc = rt_cuda_quant_try_dispatch(st, t[2], t, n, code, message, M)) ? rc : P[0](st, t[2], t, n, Q, Z, code, message, M);
+    if (which == 0) return rt_cuda_flash_try_dispatch(st, verb, t, n, code, message, sizeof(message));
+    if (which == 1) return rt_fp4_lt_try_dispatch(st, verb, t, n, code, message, sizeof(message));
+    if (which == 2) return rt_cuda_quant_try_dispatch(st, verb, t, n, code, message, sizeof(message));
+    if (which < 3 || which > 12) return -2;
+    return P[which - 3](st, verb, t, n, psz ? pay : NULL, (size_t)psz, code, message, sizeof(message));
 }
 /* Installs (m != 0) or restores one mock hook; launch modes 1 probe, 2 count, else real mock. */
 void bh6_hook(RtState *st, int32_t w, int32_t m) {
     static CUresult (*attr0)(int *, int, CUdevice), (*mset0)(CUdeviceptr, unsigned, size_t, CUstream), (*unl0)(CUmodule);
     static CublasApi cb0;
-    if (w == 0) st->cu.cuLaunchKernel = m == 1 ? launch_probe : m == 2 ? launch_count : launch_saved;
-    if (w == 1) { if (m) attr0 = st->cu.cuDeviceGetAttribute; st->cu.cuDeviceGetAttribute = m ? attr_sm80 : attr0; }
-    if (w == 2) { if (m) mset0 = st->cu.cuMemsetD32Async; st->cu.cuMemsetD32Async = m ? fail_memset : mset0; }
-    if (w == 3 && m) { cb0 = st->cublas; st->cublas.loaded = true; st->cublas.cublasSetMathMode = math_fail; }
-    if (w == 3) { if (m) st->cublas.cublasSgemm_v2 = gemm_ok; else st->cublas = cb0; }
-    if (w == 4) { if (m) unl0 = st->cu.cuModuleUnload; st->cu.cuModuleUnload = m ? unload_stub : unl0; }
+    if (w == 0) st->cu.cuLaunchKernel = m == 1 ? bh6a_launch_probe : m == 2 ? bh6a_launch_count : (LaunchFn)(uintptr_t)g[32];
+    if (w == 1) { if (m) attr0 = st->cu.cuDeviceGetAttribute; st->cu.cuDeviceGetAttribute = m ? bh6a_attr_sm80 : attr0; }
+    if (w == 2) { if (m) mset0 = st->cu.cuMemsetD32Async; st->cu.cuMemsetD32Async = m ? bh6a_fail_memset : mset0; }
+    if (w == 3 && m) { cb0 = st->cublas; st->cublas.loaded = true; st->cublas.cublasSetMathMode = bh6a_math_fail; }
+    if (w == 3) { if (m) st->cublas.cublasSgemm_v2 = bh6a_gemm_ok; else st->cublas = cb0; }
+    if (w == 4) { if (m) unl0 = st->cu.cuModuleUnload; st->cu.cuModuleUnload = m ? bh6a_unload : unl0; }
 }
 #define P_(x) return (int64_t)(uintptr_t)(x)
 int64_t bh6_get(RtState *st, int32_t k) { if (k >= 0 && k < 32) return g[k]; switch (k) {
@@ -143,10 +152,10 @@ int64_t bh6_call(RtState *st, int32_t op, const int64_t *a) {
     case 9: { RtSlot x = {0}, y = {0}; x.dev_ptr = (CUdeviceptr)a[0]; x.nbytes = (size_t)a[1]; y.dev_ptr = (CUdeviceptr)a[2];
         y.nbytes = (size_t)a[3]; return rt_st_slots_overlap(&x, a[4] ? &x : &y); }
     case 10: { int64_t nw = -1; bool r = rt_fa4_checked_nwork((int)a[0], (int)a[1], (int)a[2], (int)a[3], &nw); g[19] = nw; return r; }
-    case 11: return rt_fa4_cg2_encode_half_tmap(tmap_stub, a[0] ? tm : NULL, (CUdeviceptr)a[1], (int)a[2], (int)a[3], (int)a[4],
+    case 11: return rt_fa4_cg2_encode_half_tmap(bh6a_tmap, a[0] ? tm : NULL, (CUdeviceptr)a[1], (int)a[2], (int)a[3], (int)a[4],
                                                 (int)a[5], (uint32_t)a[6], (int)a[7]);
     case 12: memset(&fs, 0, sizeof(fs)); fs.tried = fs.ready = fs.bwd_ready = fs.cg2_ready = true; fs.num_sms = (int)a[0];
-        fs.fn_tmap_encode = tmap_stub; fs.fn_launch_ex = launch_ex_stub; return 0;
+        fs.fn_tmap_encode = bh6a_tmap; fs.fn_launch_ex = bh6a_launch_ex; return 0;
     case 13: { uint64_t q = a[2]; int h = a[4], s = a[5];
         W10Fa4TryIn in = {a[0], {q, q, q, q, q, q, q, q, q}, a[3], h, h, s, s, 128, 0, a[6], 0, 0, 0, 0};
         return rt_fa4_encode_tmaps(&fs, &in, a[1], 2u, tm); }
@@ -164,7 +173,7 @@ int64_t bh6_call(RtState *st, int32_t op, const int64_t *a) {
         (int)a[11], (int)a[12], (int)a[13], (int)a[14], fb(a[15]), (int)a[16], (int)a[17], code, message, M);
     case 21: memset(&lt, 0, sizeof(lt)); memset(&ent, 0, sizeof(ent)); lt.handle = (RtLtHandle)(uintptr_t)0x1;
         lt.pref = (RtLtPreference)(uintptr_t)0x32; lt.pref16 = (RtLtPreference)(uintptr_t)0x16; lt.heuristic = heur_stub;
-        lt.op_set = op_set_stub; ent.key.m = ent.key.n = ent.key.k = (int)a[0]; ent.key.dtype = (RtDtype)a[1];
+        lt.op_set = bh6a_op_set; ent.key.m = ent.key.n = ent.key.k = (int)a[0]; ent.key.dtype = (RtDtype)a[1];
         ent.key.ep = (int)a[2]; return 0;
     case 22: { static RtLtHeuristic c[RT_LT_PLAIN_CANDIDATES]; int n = 0;
         cublasStatus_t r = rt_lt_heuristics(&lt, &ent, c, (int)a[0], &n); g[20] = n; return r; }

@@ -356,9 +356,14 @@
                             bin so))
         "PASS: m12_bh6 Valgrind Memcheck (mock suite): 0 errors, 0 definite/indirect leaks"))))
 
-;; Build the Pure-Alien white-box driver, its raw-accessor C bridge and the mock driver without a CUDA toolkit.
+;; Build the Pure-Alien white-box driver, its C access to the daemon's statics and the mock driver without a
+;; CUDA toolkit. The driver's callbacks are Alien and the C side declares them with the runtime's types, so the
+;; ABI check runs first: a drifted export-c signature would otherwise link and run.
 (def- run-fixture ((cc str) (dir str)) -> str (!fs !fs-ro !exec)
   (let* ((al (let ((w (if (sh/exec-p "build/alien") "build/alien" (sh/which "alien")))) (if (stringp w) w (error "alien not found"))))
+         (abi (checked-exec (list "./build/alien-run" "--lib-dir" "lib" "tests/ml/fixtures/ml_abi_check.aln" "callbacks"
+                                  "tests/ml/fixtures/m12_bh6_cuda_flash_xform_driver.aln"
+                                  "tests/ml/fixtures/m12_bh6_cuda_flash_xform_test.c")))
          (pdir (sh/realpath dir))
          (ov (rtbuild/emit-ptx-overlays-into "." pdir "ptx"))
          (_ov (if (eq (car ov) 'ok) t (error (cat "emit PTX overlays failed: " (str (cdr ov))))))
@@ -379,7 +384,7 @@
     (let ((run (checked-exec (list bin so))))
       (if (fx< (string-find run "PASS: FlashAttention/XForm" 0) 0)
         (error (cat "m12_bh6 driver printed no pass line:\n" run))
-        (cat oracles "\n" run (memcheck bin so))))))
+        (cat abi oracles "\n" run (memcheck bin so))))))
 
 ;; Clean scratch outputs on both success and fixture failures; without a C11 compiler nothing runs, so it declares a
 ;; whole-suite skip (tk/skip-suite!) and prints no pass marker.

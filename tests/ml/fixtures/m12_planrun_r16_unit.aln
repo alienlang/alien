@@ -6,11 +6,18 @@
 
 ;; Libc helpers
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
 (extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-setenv "setenv" ((k c-str) (v c-str) (ow i32)) -> i32)
+(extern-c c-socketpair "socketpair" ((domain i32) (type i32) (proto i32) (fds c-ptr)) -> i32)
+(extern-c c-recv "recv" ((fd i32) (buf c-ptr) (n u64) (flags i32)) -> i64)
 
-;; R16 ABI bridge (tests/ml/fixtures/m12_planrun_r16_unit.c)
+;; Access to the daemon's statics and private structs (tests/ml/fixtures/m12_planrun_r16_unit.c). The counting
+;; allocator, the fault callbacks and the socket are below, in Alien.
+(extern-c r16-words "r16_words" () -> c-ptr)
+(extern-c r16-store-ptr "r16_store_ptr" ((p c-ptr) (v u64)) -> void)
 (extern-c r16-lt-init "r16_lt_init" ((lt-out c-ptr) (pl-out c-ptr)) -> c-ptr)
 (extern-c r16-lt-set-stream "r16_lt_set_stream" ((st c-ptr) (s u64)) -> void)
 (extern-c r16-lt-set-cg "r16_lt_set_cg" ((st c-ptr) (pl c-ptr) (cg u64)) -> void)
@@ -23,17 +30,107 @@
 (extern-c r16-lt-cg-destroy "r16_lt_cg_destroy" ((st c-ptr) (pl c-ptr)) -> void)
 (extern-c r16-lt-shutdown "r16_lt_shutdown" ((st c-ptr) (pl c-ptr)) -> i32)
 (extern-c r16-lt-stats "r16_lt_stats" ((st c-ptr) (lt c-ptr) (pl c-ptr) (o6 c-ptr)) -> void)
-(extern-c r16-set-faults "r16_set_faults" ((mode i32) (fdtod i32)) -> void)
-(extern-c r16-fault-counts "r16_fault_counts" ((o2 c-ptr)) -> void)
-(extern-c r16-session "r16_session" ((mc c-str) (mb c-str) (sv-out c-ptr)) -> c-ptr)
+(extern-c r16-c-session "r16_session" () -> c-ptr)
 (extern-c r16-upload "r16_upload" ((st c-ptr) (is-i64 i32) (v c-ptr) (n i64)) -> u64)
 (extern-c r16-download "r16_download" ((st c-ptr) (h u64) (out c-ptr) (nb u64)) -> i32)
 (extern-c r16-plan-create "r16_plan_create" ((st c-ptr) (txt c-str)) -> i32)
-(extern-c r16-rpc "r16_rpc" ((st c-ptr) (sv0 i32) (sv1 i32) (line c-str) (resp c-ptr) (rsz u64)) -> i32)
+(extern-c r16-handle-line "r16_handle_line" ((st c-ptr) (fd i32) (line c-ptr)) -> void)
 (extern-c r16-free-handle "r16_free_handle" ((st c-ptr) (h u64)) -> i32)
 (extern-c r16-plan-state "r16_plan_state" ((st c-ptr) (pid i32) (o6 c-ptr)) -> void)
 (extern-c r16-slots-fill "r16_slots_fill" ((st c-ptr) (saved2 c-ptr)) -> void)
 (extern-c r16-slots-restore "r16_slots_restore" ((st c-ptr) (saved2 c-ptr)) -> void)
+
+;; Callback words (m12_planrun_r16_unit.c holds the storage and the real function pointers): 0 live allocations,
+;; 8 graph-launch mode, 16 fail the post-launch copy, 24 a graph has launched, 32 graph launches, 40 eager
+;; kernels after one, 48 / 56 / 64 the driver's real graph launch, kernel launch and device copy. The runtime
+;; calls these from inside its own work, so they allocate nothing and only touch these words.
+
+;; Word at off, and a new value for it.
+(def- word ((off i64)) -> i64 !ffi (ffi-read-i64 (r16-words) off))
+(def- word! ((off i64) (v i64)) -> i64 !ffi (ffi-write-i64 (r16-words) off v) v)
+(def- bump! ((off i64) (d i64)) -> i64 !ffi (word! off (fx+ (word off) d)))
+
+;; The cuBLASLt scenario's allocator: real memory, so Memcheck still sees every block, and a live count that
+;; shutdown has to bring back to zero. The store through the engine's output pointer stays in C, because Alien
+;; code carries no ASan instrumentation and a too-small slot has to stay an exact report rather than a crash.
+(export-c "r16a_alloc" r16a-alloc ((p c-ptr) (n u64)) -> i32 :on-error 2)
+(def r16a-alloc ((p int) (n int)) -> i64 !ffi
+  (let ((m (c-malloc (if (= n 0) 1 n))))
+    (if (= m 0) 2 (progn (r16-store-ptr p m) (bump! 0 1) 0))))
+(export-c "r16a_free" r16a-free ((p u64)) -> i32 :on-error 1)
+(def r16a-free ((p int)) -> i64 !ffi (if (= p 0) nil (progn (c-free p) (bump! 0 -1))) 0)
+
+;; Synchronization and teardown the cuBLASLt scenario does not exercise beyond reaching them.
+(export-c "r16a_sync" r16a-sync ((s c-ptr)) -> i32 :on-error 1)
+(def r16a-sync ((s int)) -> i64 0)
+(export-c "r16a_exec_destroy" r16a-exec-destroy ((e c-ptr)) -> i32 :on-error 1)
+(def r16a-exec-destroy ((e int)) -> i64 0)
+(export-c "r16a_tf_destroy" r16a-tf-destroy ((t1 c-ptr)) -> i32 :on-error 1)
+(def r16a-tf-destroy ((t1 int)) -> i64 0)
+
+;; Graph launch under the armed fault: mode 1 runs the graph and then reports failure, which is the case that
+;; must poison an in-place plan rather than rerun it eagerly, and mode 2 refuses before anything runs.
+(export-c "r16a_graph_launch" r16a-graph-launch ((e c-ptr) (s c-ptr)) -> i32 :on-error 1)
+(def r16a-graph-launch ((e int) (s int)) -> i64 !ffi
+  (bump! 32 1)
+  (word! 24 1)
+  (if (fx= (word 8) 2)
+    1
+    (let ((r (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (ffi-read-ptr (r16-words) 48) e s)))
+      (if (fx= (word 8) 1) 719 r))))
+
+;; Kernel launch, counting the ones that follow a graph launch: an eager rerun would show up here.
+(export-c "r16a_launch_kernel" r16a-launch-kernel
+  ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (sm u32) (s c-ptr) (p c-ptr) (ex c-ptr)) -> i32 :on-error 1)
+(def r16a-launch-kernel ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (sm i64) (s int) (p int) (ex int))
+  -> i64 !ffi
+  (if (fx= (word 24) 0) nil (bump! 40 1))
+  (call-c-fn (c-fn (c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr) -> i32) (ffi-read-ptr (r16-words) 56)
+             f gx gy gz bx by bz sm s p ex))
+
+;; Device copy, failing only the ones that follow a graph launch when that fault is armed.
+(export-c "r16a_dtod" r16a-dtod ((d u64) (src u64) (n u64) (s c-ptr)) -> i32 :on-error 1)
+(def r16a-dtod ((d int) (src int) (n int) (s int)) -> i64 !ffi
+  (if (and (not (fx= (word 16) 0)) (not (fx= (word 24) 0)))
+    1
+    (call-c-fn (c-fn (u64 u64 u64 c-ptr) -> i32) (ffi-read-ptr (r16-words) 64) d src n s)))
+
+;; Arms one fault and clears what the previous run counted.
+(def- r16-set-faults ((mode i64) (fdtod i64)) -> i64 !ffi
+  (word! 8 mode) (word! 16 (if (fx= fdtod 0) 0 1)) (word! 24 0) (word! 32 0) (word! 40 0))
+
+;; A mock-CUDA session with a socketpair for its replies, or 0. The environment has to name the mocks before
+;; the runtime looks for a driver, and the constants for socketpair are asserted in the C adapter.
+(def- r16-session ((mc str) (mb str) (sv int)) -> int !ffi
+  (c-setenv "ALIEN_ML_ALLOW_MOCK" "1" 1)
+  (c-setenv "ALIEN_ML_CUDA_LIB" mc 1)
+  (c-setenv "ALIEN_ML_CUBLAS_LIB" mb 1)
+  (c-setenv "ALIEN_ML_PLAN_CGRAPH" "1" 1)
+  (let ((st (r16-c-session)))
+    (cond ((= st 0) 0) ((fx= (c-socketpair 1 1 0 sv) 0) st) (t (c-free st) 0))))
+
+;; Reads one reply line into resp[0..rsz) a byte at a time, as the daemon's own reader does; 0 when the socket
+;; ends or fails first. A reply that fills the buffer comes back truncated, which the callers then reject.
+(def- r16-recv-line ((fd i64) (resp int) (rsz i64) (n i64)) -> i64 !ffi
+  (if (fx>= (fx+ n 1) rsz)
+    (progn (ffi-write-u8 resp n 0) 1)
+    (let ((r (c-recv fd (+ resp n) 1 0)))
+      (cond
+        ((<= r 0) 0)
+        ((fx= (ffi-read-u8 resp n) 10) (ffi-write-u8 resp n 0) 1)
+        (t (r16-recv-line fd resp rsz (fx+ n 1)))))))
+
+;; Sends one request line through handle_line and collects its reply. The line travels in a buffer of the
+;; caller's, truncated as the old C bridge truncated it, because handle_line may rewrite it. That buffer is
+;; exactly the truncated line plus its terminator, so a handler that reads past the terminator steps out of
+;; the block and both Memcheck and ASan see it; a zeroed 1024-byte block would hide the read from both.
+(def- r16-rpc ((st int) (sv0 i64) (sv1 i64) (line str) (resp int) (rsz i64)) -> i64 !ffi
+  (let* ((n (if (fx< (len line) 1023) (len line) 1023)) (b (c-malloc (fx+ n 1))))
+    (if (fx> n 0) (ffi-write-bytes b n (sub line 0 n)) nil)
+    (ffi-write-u8 b n 0)
+    (r16-handle-line st sv0 b)
+    (c-free b)
+    (r16-recv-line sv1 resp rsz 0)))
 
 ;; Exits immediately with rc=1 on assertion failure (mirrors R16_CHECK).
 (def- req! ((cond-val bool) (msg str)) -> bool (!io !ffi)
@@ -45,7 +142,7 @@
 (def- lt-stats ((st int) (lt int) (pl int)) -> (vec i64) !ffi
   (let* ((o6 (c-calloc 6 8))
          (_ (r16-lt-stats st lt pl o6))
-         (v (vec (ffi-read-i64 o6 0) (ffi-read-i64 o6 8) (ffi-read-i64 o6 16)
+         (v (vec (word 0) (ffi-read-i64 o6 8) (ffi-read-i64 o6 16)
                  (ffi-read-i64 o6 24) (ffi-read-i64 o6 32))))
     (c-free o6) v))
 
@@ -53,6 +150,7 @@
 (def- scenario-lt () -> i64 (!io !ffi)
   (let* ((lt-p (c-calloc 1 8))
          (pl-p (c-calloc 1 8))
+         (_z (word! 0 0))
          (st (r16-lt-init lt-p pl-p))
          (lt (ffi-read-u64 lt-p 0))
          (pl (ffi-read-u64 pl-p 0))
@@ -90,7 +188,7 @@
     (let ((st4 (lt-stats st lt pl)))
       (req! (and (fx= (at st4 3) 0) (fx= (r16-lt-graphs-live st) 0) (fx= (at st4 2) 0) (fx= (at st4 0) 3))
             "cg destroy reaps retired"))
-    (req! (fx= (r16-lt-shutdown st pl) 1) "shutdown clears cublaslt and frees all allocs")
+    (req! (and (fx= (r16-lt-shutdown st pl) 1) (fx= (word 0) 0)) "shutdown clears cublaslt and frees all allocs")
     0))
 
 ;; Fills deterministic f32 TBE arrays w(64), acc(16), dout(16).
@@ -168,10 +266,7 @@
 
 ;; Reads fault counter pair (graph-launches . eager-kernels).
 (def- fault-counts () -> (pair i64 i64) !ffi
-  (let* ((o2 (c-calloc 2 8))
-         (_ (r16-fault-counts o2))
-         (p (cons (ffi-read-i64 o2 0) (ffi-read-i64 o2 8))))
-    (c-free o2) p))
+  (cons (word 32) (word 40)))
 
 ;; Runs mock CUDA scenario "slots" (full slot table fails ERR_OOM without poisoning or touching weights).
 (def- run-slots-scenario ((st int) (sv0 i64) (sv1 i64) (pid i64) (hw int) (hdout int) (w0 int)) -> i64 (!io !ffi)

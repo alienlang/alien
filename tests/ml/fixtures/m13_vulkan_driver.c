@@ -1,10 +1,11 @@
-/* Razor-thin C11 boundary of the Pure-Alien M13 Vulkan driver (tests/ml/fixtures/m13_vulkan_driver.aln)
- * and the P10 driver (tests/multi_target/fixtures/p10_vulkan_shim.c includes this file).
+/* C11 access to the static-inline SPIR-V registry, emitter and verifier of ext/ml/rt_vulkan_spirv.h, for the
+ * Pure-Alien M13 Vulkan driver (tests/ml/fixtures/m13_vulkan_driver.aln) and the P10 driver
+ * (tests/multi_target/fixtures/p10_vulkan_shim.c includes this file).
  *
- * Exposes the static-inline SPIR-V registry, emitter and verifier of ext/ml/rt_vulkan_spirv.h as
- * fixed-arity C-ABI calls and pins the rt_vulkan_ops.h layouts the Alien side reads and writes. The
- * Alien driver calls the real rt_vulkan_* functions of ext/ml/rt_vulkan_ops.c directly; the SPIR-V
- * reference interpreter lives in tests/ml/fixtures/m13_vulkan_interp.aln.
+ * That registry has no symbols of its own to call, which is all that keeps this file in C. It also pins the
+ * rt_vulkan_ops.h layouts the Alien side reads and writes. The Alien driver resolves and calls the real
+ * rt_vulkan_* functions of ext/ml/rt_vulkan_ops.c itself, from a table that ml_abi_check.aln compiles against
+ * the header; the SPIR-V reference interpreter lives in tests/ml/fixtures/m13_vulkan_interp.aln.
  * Build: tests/ml/m13_vulkan_ml_test.aln (gcc and clang, -std=c11 -O2 -Wall -Wextra -Werror). */
 
 #include "rt_vulkan_ops.h"
@@ -72,50 +73,5 @@ int32_t m13vk_op_shape(uint32_t op) {
     return (ht ? 2 : 0) | (hr ? 1 : 0);
 }
 
-/* rt_vulkan_* pass-throughs (Alien extern-c cannot bind the reserved rt_ namespace directly). */
-int32_t m13vk_init(RtVulkanCtx **o, char *e, uint64_t n) { return rt_vulkan_init(o, e, (size_t)n); }
-int32_t m13vk_init_ex(RtVulkanCtx **o, const char *l, char *e, uint64_t n) { return rt_vulkan_init_ex(o, l, e, (size_t)n); }
-void m13vk_destroy(RtVulkanCtx *c) { rt_vulkan_destroy(c); }
-int32_t m13vk_info(const RtVulkanCtx *c, RtVulkanInfo *o) { return rt_vulkan_info(c, o); }
-const char *m13vk_last_error(const RtVulkanCtx *c) { return rt_vulkan_last_error(c); }
-uint64_t m13vk_active(const RtVulkanCtx *c) { return rt_vulkan_active_handles(c); }
+/* The one rt_vulkan_* name the P10 driver still takes from here; the M13 driver resolves it itself. */
 const char *m13vk_vk_kname(int32_t k) { return rt_vulkan_kernel_name(k); }
-int32_t m13vk_alloc(RtVulkanCtx *c, uint64_t n, uint64_t *h) { return rt_vulkan_alloc(c, (size_t)n, h); }
-int32_t m13vk_free(RtVulkanCtx *c, uint64_t h) { return rt_vulkan_free(c, h); }
-int32_t m13vk_upload(RtVulkanCtx *c, uint64_t h, const void *s, uint64_t n) { return rt_vulkan_upload(c, h, s, (size_t)n); }
-int32_t m13vk_download(RtVulkanCtx *c, uint64_t h, void *d, uint64_t n) { return rt_vulkan_download(c, h, d, (size_t)n); }
-int32_t m13vk_add(RtVulkanCtx *c, uint64_t a, uint64_t b, uint64_t o, uint32_t n) { return rt_vulkan_add_f32(c, a, b, o, n); }
-int32_t m13vk_swiglu(RtVulkanCtx *c, uint64_t g, uint64_t u, uint64_t o, uint32_t n) {
-    return rt_vulkan_swiglu_f32(c, g, u, o, n);
-}
-int32_t m13vk_rmsnorm(RtVulkanCtx *c, uint64_t x, uint64_t w, uint64_t y, uint32_t r, uint32_t d, float eps) {
-    return rt_vulkan_rmsnorm_f32(c, x, w, y, r, d, eps);
-}
-int32_t m13vk_softmax(RtVulkanCtx *c, uint64_t x, uint64_t y, uint32_t r, uint32_t d) {
-    return rt_vulkan_softmax_f32(c, x, y, r, d);
-}
-int32_t m13vk_rope(RtVulkanCtx *c, uint64_t x, uint64_t cs, uint64_t sn, uint64_t y, uint32_t r, uint32_t s, uint32_t d,
-                   bool bwd) {
-    return rt_vulkan_rope_f32(c, x, cs, sn, y, r, s, d, bwd);
-}
-int32_t m13vk_gemm(RtVulkanCtx *c, uint64_t a, uint64_t b, uint64_t o, uint32_t m, uint32_t n, uint32_t k, bool ta, bool tb) {
-    return rt_vulkan_gemm_f32(c, a, b, o, m, n, k, ta, tb);
-}
-int32_t m13vk_gemv(RtVulkanCtx *c, uint64_t a, uint64_t b, uint64_t y, uint32_t n, uint32_t k, bool tb) {
-    return rt_vulkan_gemv_f32(c, a, b, y, n, k, tb);
-}
-int32_t m13vk_q8(RtVulkanCtx *c, uint64_t a, uint64_t w, uint64_t s, uint64_t y, uint32_t n, uint32_t k) {
-    return rt_vulkan_q8_0_gemv(c, a, w, s, y, n, k);
-}
-int32_t m13vk_cast_h(RtVulkanCtx *c, uint64_t x, uint64_t y, uint32_t n) { return rt_vulkan_cast_f32_to_f16(c, x, y, n); }
-int32_t m13vk_cast_f(RtVulkanCtx *c, uint64_t x, uint64_t y, uint32_t n) { return rt_vulkan_cast_f16_to_f32(c, x, y, n); }
-int32_t m13vk_copy3d(RtVulkanCtx *c, uint64_t s, uint64_t d, const RtVulkanCopy3D *p) {
-    return rt_vulkan_copy_strided_f32(c, s, d, p);
-}
-int32_t m13vk_q4(RtVulkanCtx *c, uint64_t a, uint64_t w, uint64_t s, uint64_t y, uint32_t n, uint32_t k, uint32_t g) {
-    return rt_vulkan_q4_g32_gemv(c, a, w, s, y, n, k, g);
-}
-int32_t m13vk_q4_gemm(RtVulkanCtx *c, uint64_t a, uint64_t w, uint64_t s, uint64_t o, uint32_t m, uint32_t n, uint32_t k,
-                      uint32_t g) {
-    return rt_vulkan_q4_g32_gemm(c, a, w, s, o, m, n, k, g);
-}

@@ -10,7 +10,8 @@
 ;;;     otherwise).
 ;;;
 ;;; Usage: m13_vulkan_driver [--dump-spv DIR] [--loader PATH] [--require-live]
-;;; Links with the thin C boundary tests/ml/fixtures/m13_vulkan_driver.c and ext/ml/rt_vulkan_ops.c.
+;;; Links with ext/ml/rt_vulkan_ops.c, which it calls directly, and with tests/ml/fixtures/m13_vulkan_driver.c
+;;; for the static-inline SPIR-V registry only.
 
 (import m13_vulkan_interp :as vi)
 (import m13_ffi_kit)
@@ -29,35 +30,122 @@
 (extern-c m-probe-nwords "m13vk_probe_nwords" () -> u64)
 (extern-c m-free-all "m13vk_free_all" () -> void)
 (extern-c m-verify "m13vk_verify" ((w c-ptr) (n u64) (err c-ptr) (cap u64)) -> i32)
-(extern-c vk-init "m13vk_init" ((out c-ptr) (err c-ptr) (sz u64)) -> i32)
-(extern-c vk-init-ex "m13vk_init_ex" ((out c-ptr) (loader c-ptr) (err c-ptr) (sz u64)) -> i32)
-(extern-c vk-destroy "m13vk_destroy" ((ctx c-ptr)) -> void)
-(extern-c vk-info "m13vk_info" ((ctx c-ptr) (out c-ptr)) -> i32)
-(extern-c vk-lasterr "m13vk_last_error" ((ctx c-ptr)) -> c-ptr)
-(extern-c vk-active "m13vk_active" ((ctx c-ptr)) -> u64)
-(extern-c vk-kname "m13vk_vk_kname" ((idx i32)) -> c-ptr)
-(extern-c vk-alloc "m13vk_alloc" ((ctx c-ptr) (n u64) (out c-ptr)) -> i32)
-(extern-c vk-free "m13vk_free" ((ctx c-ptr) (h u64)) -> i32)
-(extern-c vk-upload "m13vk_upload" ((ctx c-ptr) (h u64) (src c-ptr) (n u64)) -> i32)
-(extern-c vk-download "m13vk_download" ((ctx c-ptr) (h u64) (dst c-ptr) (n u64)) -> i32)
-(extern-c vk-add "m13vk_add" ((ctx c-ptr) (a u64) (b u64) (c u64) (n u32)) -> i32)
-(extern-c vk-swiglu "m13vk_swiglu" ((ctx c-ptr) (g u64) (u u64) (o u64) (n u32)) -> i32)
-(extern-c vk-rmsnorm "m13vk_rmsnorm" ((ctx c-ptr) (x u64) (w u64) (y u64) (rows u32) (d u32) (eps f32)) -> i32)
-(extern-c vk-softmax "m13vk_softmax" ((ctx c-ptr) (x u64) (y u64) (rows u32) (d u32)) -> i32)
-(extern-c vk-rope "m13vk_rope"
-  ((ctx c-ptr) (x u64) (c u64) (s u64) (y u64) (rows u32) (sl u32) (d u32) (bwd bool)) -> i32)
-(extern-c vk-gemm "m13vk_gemm"
-  ((ctx c-ptr) (a u64) (b u64) (c u64) (m u32) (n u32) (k u32) (ta bool) (tb bool)) -> i32)
-(extern-c vk-gemv "m13vk_gemv" ((ctx c-ptr) (a u64) (b u64) (y u64) (n u32) (k u32) (tb bool)) -> i32)
-(extern-c vk-q8 "m13vk_q8" ((ctx c-ptr) (a u64) (w u64) (s u64) (y u64) (n u32) (k u32)) -> i32)
-(extern-c vk-cast-h "m13vk_cast_h" ((ctx c-ptr) (x u64) (y u64) (n u32)) -> i32)
-(extern-c vk-cast-f "m13vk_cast_f" ((ctx c-ptr) (x u64) (y u64) (n u32)) -> i32)
-(extern-c vk-copy3d "m13vk_copy3d" ((ctx c-ptr) (s u64) (d u64) (c c-ptr)) -> i32)
-(extern-c vk-q4 "m13vk_q4"
-  ((ctx c-ptr) (a u64) (w u64) (s u64) (y u64) (n u32) (k u32) (gs u32)) -> i32)
-(extern-c vk-q4-gemm "m13vk_q4_gemm"
-  ((ctx c-ptr) (a u64) (w u64) (s u64) (c u64) (m u32) (n u32) (k u32) (gs u32)) -> i32)
+;; The driver calls rt_vulkan_* itself. extern-c reserves the rt_ namespace for Alien's own runtime, so the driver
+;; resolves each entry point by name in its own executable (the test links with -rdynamic) and calls it with the
+;; signature below. ml_abi_check.aln reads this table and compiles it against ext/ml/rt_vulkan_ops.h, so a header
+;; change cannot leave a stale signature behind. Types: status ctx info copy3d int size u32 u64 f32 bool char void,
+;; (* T) and (*c T) for a pointer to const T.
+(extern-c c-dlopen "dlopen" ((path c-ptr) (mode i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((lib c-ptr)) -> i32)
 
+;; Rows (name ret arg ...) for every rt_vulkan_* function the driver calls.
+(def- vk-fn-rows () -> (list any)
+  '(("rt_vulkan_init" status (* (* ctx)) (* char) size)
+    ("rt_vulkan_init_ex" status (* (* ctx)) (*c char) (* char) size)
+    ("rt_vulkan_destroy" void (* ctx))
+    ("rt_vulkan_info" status (*c ctx) (* info))
+    ("rt_vulkan_last_error" (*c char) (*c ctx))
+    ("rt_vulkan_active_handles" u64 (*c ctx))
+    ("rt_vulkan_kernel_name" (*c char) int)
+    ("rt_vulkan_alloc" status (* ctx) size (* u64))
+    ("rt_vulkan_free" status (* ctx) u64)
+    ("rt_vulkan_upload" status (* ctx) u64 (*c void) size)
+    ("rt_vulkan_download" status (* ctx) u64 (* void) size)
+    ("rt_vulkan_add_f32" status (* ctx) u64 u64 u64 u32)
+    ("rt_vulkan_swiglu_f32" status (* ctx) u64 u64 u64 u32)
+    ("rt_vulkan_rmsnorm_f32" status (* ctx) u64 u64 u64 u32 u32 f32)
+    ("rt_vulkan_softmax_f32" status (* ctx) u64 u64 u32 u32)
+    ("rt_vulkan_rope_f32" status (* ctx) u64 u64 u64 u64 u32 u32 u32 bool)
+    ("rt_vulkan_gemm_f32" status (* ctx) u64 u64 u64 u32 u32 u32 bool bool)
+    ("rt_vulkan_gemv_f32" status (* ctx) u64 u64 u64 u32 u32 bool)
+    ("rt_vulkan_q8_0_gemv" status (* ctx) u64 u64 u64 u64 u32 u32)
+    ("rt_vulkan_cast_f32_to_f16" status (* ctx) u64 u64 u32)
+    ("rt_vulkan_cast_f16_to_f32" status (* ctx) u64 u64 u32)
+    ("rt_vulkan_copy_strided_f32" status (* ctx) u64 u64 (*c copy3d))
+    ("rt_vulkan_q4_g32_gemv" status (* ctx) u64 u64 u64 u64 u32 u32 u32)
+    ("rt_vulkan_q4_g32_gemm" status (* ctx) u64 u64 u64 u64 u32 u32 u32 u32)))
+
+;; Rows (C expression value) that the call sites below rely on, as literals or as widths.
+(def- vk-const-rows () -> (list any)
+  '(("RTLD_NOW" 2)
+    ("sizeof(size_t)" 8)
+    ("sizeof(void *)" 8)
+    ("sizeof(RtVulkanStatus)" 4)
+    ("RT_VULKAN_OK" 0)
+    ("RT_VULKAN_ERR_UNAVAILABLE" -1)
+    ("RT_VULKAN_ERR_INVALID_ARG" -2)
+    ("RT_VULKAN_ERR_OOM" -3)
+    ("RT_VULKAN_ERR_BAD_HANDLE" -6)
+    ("RT_VULKAN_ERR_OVERFLOW" -7)))
+
+;; The row of xs named n.
+(def- vk-row ((n any) (xs (list any))) -> any
+  (cond ((null xs) (error (cat "m13_vulkan_driver: no ABI row " (str n)))) ((equal (car (car xs)) n) (car xs)) (t (vk-row n (cdr xs)))))
+
+;; FFI type of a table type, and the Alien type that carries it.
+(def- vk-ffi ((x any)) -> any
+  (cond ((pairp x) 'c-ptr) ((or (eq x 'status) (eq x 'int)) 'i32) ((eq x 'size) 'u64) (t x)))
+(def- vk-aln ((x any)) -> any
+  (let ((t1 (vk-ffi x)))
+    (cond ((or (eq t1 'c-ptr) (eq t1 'u64)) 'int) ((eq t1 'f32) 'f64) ((eq t1 'bool) 'bool) (t 'i64))))
+
+;; FFI types of xs, and names ns paired with the Alien types of ts.
+(def- vk-ffis ((xs (list any))) -> (list any) (if (null xs) nil (cons (vk-ffi (car xs)) (vk-ffis (cdr xs)))))
+(def- vk-params ((ns (list any)) (ts (list any))) -> (list any)
+  (if (null ns) nil (cons (list (car ns) (vk-aln (car ts))) (vk-params (cdr ns) (cdr ts)))))
+
+;; Value of constant row c.
+(defmacro vk-const (c) (nth 1 (vk-row c (vk-const-rows))))
+
+;; Address of name in this executable, which must resolve: a missing symbol means the link dropped -rdynamic.
+;; Each lookup closes its handle again, since a live run resolves hundreds of calls and the main program
+;; doesn't unload underneath the address it just handed back.
+(def- vk-entry ((name str)) -> int !ffi
+  (let* ((lib (c-dlopen 0 (vk-const "RTLD_NOW"))) (p (if (= lib 0) 0 (c-dlsym lib name))))
+    (if (= lib 0) nil (c-dlclose lib))
+    (if (= p 0) (error (cat "m13_vulkan_driver: cannot resolve " name " in this executable")) p)))
+
+;; (def-vk alias "name" (arg ...)): binds alias to the table row for name. The macro takes every type from the
+;; table, so the alias and the header check can never describe different signatures.
+(defmacro def-vk (alias name args)
+  (let* ((r (cdr (vk-row name (vk-fn-rows)))) (ret (car r))
+         (call `(call-c-fn (c-fn ,(vk-ffis (cdr r)) -> ,(vk-ffi ret)) (vk-entry ,name) ,@args)))
+    `(def- ,alias ,(vk-params args (cdr r)) -> ,(if (eq ret 'void) 'i64 (vk-aln ret)) !ffi
+       ,(if (eq ret 'void) `(progn ,call 0) call))))
+
+;; Number of table rows whose symbol resolves in this executable. Most ops are only called on a live device,
+;; so without this a link that stopped exporting one of them would pass every offline run.
+(def- vk-resolved ((rows (list any)) (n i64)) -> i64 !ffi
+  (if (null rows) n (progn (vk-entry (car (car rows))) (vk-resolved (cdr rows) (fx+ n 1)))))
+
+;; Lifecycle, diagnostics and buffers, straight from rt_vulkan_ops.c.
+(def-vk vk-init "rt_vulkan_init" (out err sz))
+(def-vk vk-init-ex "rt_vulkan_init_ex" (out loader err sz))
+(def-vk vk-destroy "rt_vulkan_destroy" (ctx))
+(def-vk vk-info "rt_vulkan_info" (ctx out))
+(def-vk vk-lasterr "rt_vulkan_last_error" (ctx))
+(def-vk vk-active "rt_vulkan_active_handles" (ctx))
+(def-vk vk-kname "rt_vulkan_kernel_name" (idx))
+(def-vk vk-alloc "rt_vulkan_alloc" (ctx n out))
+(def-vk vk-free "rt_vulkan_free" (ctx h))
+(def-vk vk-upload "rt_vulkan_upload" (ctx h src n))
+(def-vk vk-download "rt_vulkan_download" (ctx h dst n))
+
+;; Compute ops, straight from rt_vulkan_ops.c.
+(def-vk vk-add "rt_vulkan_add_f32" (ctx a b c n))
+(def-vk vk-swiglu "rt_vulkan_swiglu_f32" (ctx g u o n))
+(def-vk vk-rmsnorm "rt_vulkan_rmsnorm_f32" (ctx x w y rows d eps))
+(def-vk vk-softmax "rt_vulkan_softmax_f32" (ctx x y rows d))
+(def-vk vk-rope "rt_vulkan_rope_f32" (ctx x c s y rows sl d bwd))
+(def-vk vk-gemm "rt_vulkan_gemm_f32" (ctx a b c m n k ta tb))
+(def-vk vk-gemv "rt_vulkan_gemv_f32" (ctx a b y n k tb))
+(def-vk vk-q8 "rt_vulkan_q8_0_gemv" (ctx a w s y n k))
+(def-vk vk-cast-h "rt_vulkan_cast_f32_to_f16" (ctx x y n))
+(def-vk vk-cast-f "rt_vulkan_cast_f16_to_f32" (ctx x y n))
+(def-vk vk-copy3d "rt_vulkan_copy_strided_f32" (ctx s d c))
+(def-vk vk-q4 "rt_vulkan_q4_g32_gemv" (ctx a w s y n k gs))
+(def-vk vk-q4-gemm "rt_vulkan_q4_g32_gemm" (ctx a w s c m n k gs))
 ;; -------------------------------------------------------------------------------------------------
 ;; State block (64 B): [0] checks [8] failures [16] xorshift64 rng [24] ftz [32] group cap [40] live ctx
 ;; -------------------------------------------------------------------------------------------------
@@ -836,6 +924,7 @@
 (def- host-api-offline ((st int)) -> bool (!io !ffi)
   (let* ((before (fails st)) (e (buf 256 1)) (h (buf 1 8)) (f (buf 1 4)) (info (buf 440 1))
          (r1 (init-ex "/nonexistent/m13/libvulkan.so.1")) (r2 (init-ex "libm.so.6")))
+    (chk st (fx= (vk-resolved (vk-fn-rows) 0) (len (vk-fn-rows))) "every rt_vulkan_* row resolves")
     (chk st (fx= (vk-init 0 e 256) -2) "init(NULL) -> INVALID_ARG")
     (chk st (and (fx= (at r1 0) -1) (= (at r1 1) 0)) "missing loader -> UNAVAILABLE + NULL ctx")
     (chk st (fx>= (string-find (at r1 2) "loader" 0) 0) (cat "missing loader error message: " (at r1 2)))

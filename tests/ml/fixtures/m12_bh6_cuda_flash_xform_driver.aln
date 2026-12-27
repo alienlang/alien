@@ -1,6 +1,7 @@
 ;;; tests/ml/fixtures/m12_bh6_cuda_flash_xform_driver.aln -- Pure-Alien white-box CUDA FlashAttention / XForm launch
 ;;; regressions over ext/ml/mock_libcuda.c (no GPU), plus the SM80+ live numerical witnesses (--gpu). Every case, input,
-;;; tolerance and verdict lives here; the C side (tests/ml/fixtures/m12_bh6_cuda_flash_xform_test.c) is a raw-accessor bridge.
+;;; tolerance and verdict lives here, as do the mock callbacks and the dispatcher tokenization; the C side
+;;; (tests/ml/fixtures/m12_bh6_cuda_flash_xform_test.c) only opens up the daemon's statics and private structs.
 ;;; Built and run by tests/ml/gpu/m12_bh6_cuda_flash_xform_test.aln (plain and under Valgrind Memcheck).
 
 (import str :as s)
@@ -13,7 +14,9 @@
 (extern-c c-setenv "setenv" ((k c-str) (v c-str) (ov i32)) -> i32)
 (extern-c c-unsetenv "unsetenv" ((k c-str)) -> i32)
 (extern-c c-getenv "getenv" ((k c-str)) -> c-ptr)
-(extern-c b-init "bh6_init" () -> c-ptr)
+(extern-c b-c-init "bh6_init" () -> c-ptr)
+(extern-c b-words "bh6_words" () -> c-ptr)
+(extern-c b-store-i32 "bh6_store_i32" ((p c-ptr) (v i32)) -> void)
 (extern-c b-fini "bh6_fini" ((st c-ptr)) -> void)
 (extern-c b-str "bh6_str" ((k i32)) -> c-ptr)
 (extern-c b-arch "bh6_arch" ((st c-ptr) (a c-str)) -> void)
@@ -21,12 +24,173 @@
 (extern-c b-free "bh6_free" ((st c-ptr) (h u64)) -> void)
 (extern-c b-sync "bh6_sync" ((st c-ptr)) -> i32)
 (extern-c b-copy "bh6_copy" ((st c-ptr) (h u64) (p c-ptr) (n i64) (dir i32)) -> i32)
-(extern-c b-disp "bh6_disp" ((st c-ptr) (fam i32) (cmd c-str) (psz i64) (oi i32) (ov c-str)) -> i32)
+(extern-c b-disp-one "bh6_disp_one" ((st c-ptr) (which i32) (verb c-ptr) (toks c-ptr) (n i32) (psz i64)) -> i32)
 (extern-c b-hook "bh6_hook" ((st c-ptr) (w i32) (m i32)) -> void)
 (extern-c b-get "bh6_get" ((st c-ptr) (k i32)) -> i64)
 (extern-c b-set "bh6_set" ((st c-ptr) (k i32) (v i64)) -> void)
 (extern-c b-slot "bh6_slot" ((st c-ptr) (h u64) (k i32) (set i32) (v i64)) -> i64)
 (extern-c b-call "bh6_call" ((st c-ptr) (op i32) (a c-ptr)) -> i64)
+
+;; ---------------------------------------------------------------------------
+;; Mock driver callbacks and dispatcher tokenization
+;; ---------------------------------------------------------------------------
+
+;; Shared words: the C adapter holds the storage, bh6_get and bh6_set read indices 0..31 for the cases, and
+;; 32..34 are the driver's real kernel launch, the tensor-map table and one tensor map's size. The runtime
+;; calls these callbacks from inside its own work, sometimes during stream capture, so they only touch the
+;; words and never allocate.
+(def- w ((i i64)) -> i64 !ffi (ffi-read-i64 (b-words) (fx* i 8)))
+(def- w! ((i i64) (v int)) -> i64 !ffi (ffi-write-i64 (b-words) (fx* i 8) v) 0)
+(def- wbump! ((i i64)) -> i64 !ffi (let ((v (fx+ (w i) 1))) (w! i v) v))
+
+;; A mock session with the launch probe's grid ranges empty, so the first launch sets both ends. The ends
+;; start outside every u32 grid, which is what an unprobed session still shows at the end.
+(def- b-init () -> int !ffi
+  (let ((st (b-c-init)))
+    (if (= st 0)
+      0
+      (progn (w! 2 4294967296) (w! 3 -1) (w! 4 4294967296)
+             (w! 5 -1) (w! 6 4294967296) (w! 7 -1) st))))
+
+;; Records v in the min/max pair at i.
+(def- minmax! ((i i64) (v i64)) -> i64 !ffi
+  (if (fx< v (w i)) (w! i v) nil)
+  (if (fx> v (w (fx+ i 1))) (w! (fx+ i 1) v) nil)
+  v)
+
+;; The launch probe: fails the armed launch, flags a block CUDA would refuse, ranges the grid, then runs the
+;; mock's real launch. A refused launch records nothing, which the cases rely on when they count.
+(export-c "bh6a_launch_probe" bh6a-launch-probe
+  ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (sm u32) (s c-ptr) (p c-ptr) (e c-ptr)) -> i32 :on-error 1)
+(def bh6a-launch-probe ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (sm i64) (s int) (p int) (e int))
+  -> i64 !ffi
+  (if (fx= (wbump! 0) (w 1))
+    1
+    (progn
+      (if (or (fx= bx 0) (fx= by 0) (fx= bz 0) (fx> bx 1024) (fx> by 1024) (fx> bz 1024)
+              (fx> (fx* (fx* bx by) bz) 1024))
+        (w! 22 1)
+        nil)
+      (minmax! 2 gx) (minmax! 4 gy) (minmax! 6 gz)
+      (call-c-fn (c-fn (c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr) -> i32) (ffi-read-ptr (b-words) 256)
+                 f gx gy gz bx by bz sm s p e))))
+
+;; The counting launch, for cases whose kernels the mock cannot run: it counts and remembers the function.
+(export-c "bh6a_launch_count" bh6a-launch-count
+  ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (sm u32) (s c-ptr) (p c-ptr) (e c-ptr)) -> i32 :on-error 1)
+(def bh6a-launch-count ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (sm i64) (s int) (p int) (e int))
+  -> i64 !ffi
+  (wbump! 0)
+  (ffi-write-ptr (b-words) 80 f)
+  0)
+
+;; One-purpose driver answers: a failing memset, an SM80 device (attribute 75 is the compute capability's
+;; major number, asserted in C), a math mode the library refuses, and a GEMM that succeeds without working.
+;; The attribute store stays in C, since it's the one callback write to engine memory and only C carries ASan
+;; instrumentation for a too-small slot.
+(export-c "bh6a_fail_memset" bh6a-fail-memset ((d u64) (v u32) (n u64) (s c-ptr)) -> i32 :on-error 1)
+(def bh6a-fail-memset ((d int) (v i64) (n int) (s int)) -> i64 1)
+(export-c "bh6a_attr_sm80" bh6a-attr-sm80 ((val c-ptr) (attr i32) (dev i32)) -> i32 :on-error 1)
+(def bh6a-attr-sm80 ((val int) (attr i64) (dev i64)) -> i64 !ffi (b-store-i32 val (if (fx= attr 75) 8 0)) 0)
+(export-c "bh6a_math_fail" bh6a-math-fail ((h c-ptr) (m i32)) -> i32 :on-error 1)
+(def bh6a-math-fail ((h int) (m i64)) -> i64 (if (fx= m 0) 0 1))
+(export-c "bh6a_gemm_ok" bh6a-gemm-ok
+  ((h c-ptr) (ta i32) (tb i32) (m i32) (n i32) (k i32) (al c-ptr) (a c-ptr) (lda i32) (b c-ptr) (ldb i32) (be c-ptr)
+   (c c-ptr) (ldc i32)) -> i32 :on-error 1)
+(def bh6a-gemm-ok ((h int) (ta i64) (tb i64) (m i64) (n i64) (k i64) (al int) (a int) (lda i64) (b int) (ldb i64)
+                   (be int) (c int) (ldc i64)) -> i64 0)
+
+;; Tensor-map encoding, remembered as one packed word per map for the first five: which map, its data type,
+;; swizzle and L2 promotion. The cases read those words back to see what the runtime asked for.
+(export-c "bh6a_tmap" bh6a-tmap
+  ((o c-ptr) (dt i32) (r u32) (p c-ptr) (gd c-ptr) (gs c-ptr) (bx c-ptr) (es c-ptr) (il i32) (sw i32) (l2 i32)
+   (oob i32)) -> i32 :on-error 1)
+(def bh6a-tmap ((o int) (dt i64) (r i64) (p int) (gd int) (gs int) (bx int) (es int) (il i64) (sw i64) (l2 i64)
+                (oob i64)) -> i64 !ffi
+  (let ((i (w 11)))
+    (wbump! 11)
+    (if (fx< i 5)
+      (w! (fx+ 23 i) (+ (* (/ (- o (ffi-read-ptr (b-words) 264)) (w 34)) 1000000)
+                          (fx+ (fx* dt 10000) (fx+ (fx* sw 100) l2))))
+      nil)
+    0))
+
+;; Counted no-ops: FA4's extended launch, a cuBLASLt descriptor attribute, and a module unload.
+(export-c "bh6a_launch_ex" bh6a-launch-ex ((c c-ptr) (f c-ptr) (p c-ptr) (e c-ptr)) -> i32 :on-error 1)
+(def bh6a-launch-ex ((c int) (f int) (p int) (e int)) -> i64 !ffi (wbump! 12) 0)
+(export-c "bh6a_op_set" bh6a-op-set ((op c-ptr) (a i32) (b c-ptr) (n u64)) -> i32 :on-error 1)
+(def bh6a-op-set ((op int) (a i64) (b int) (n int)) -> i64 0)
+(export-c "bh6a_unload" bh6a-unload ((m c-ptr)) -> i32 :on-error 1)
+(def bh6a-unload ((m int)) -> i64 !ffi (wbump! 16) 0)
+
+;; Tokens of s split on spaces the way strtok_r split them, so runs of spaces separate nothing and at most 32
+;; survive. Returns them in order.
+(def- tokens ((s str) (i i64) (acc (list str))) -> (list str)
+  (cond
+    ((or (fx>= i (len s)) (fx>= (len acc) 32)) (reverse acc))
+    ((fx= (byte s i) 32) (tokens s (fx+ i 1) acc))
+    (t (let ((e (token-end s i))) (tokens s e (cons (sub s i e) acc))))))
+(def- token-end ((s str) (i i64)) -> i64
+  (if (or (fx>= i (len s)) (fx= (byte s i) 32)) i (token-end s (fx+ i 1))))
+
+;; A writable C copy of s. Each token gets a block of exactly its size, so Memcheck and ASan see a dispatcher
+;; that reads or writes past one, where the old stack line buffer would have hidden it.
+(def- c-copy ((s str)) -> int !ffi
+  (let ((p (c-calloc (fx+ (len s) 1) 1)))
+    (if (fx> (len s) 0) (ffi-write-bytes p (len s) s) nil)
+    p))
+
+;; Fills the token array at t from ts, replacing token oi with ov when oi names one; returns the copies to free.
+(def- fill-tokens! ((t1 int) (ts (list str)) (i i64) (oi i64) (ov str) (acc (list int))) -> (list int) !ffi
+  (if (null ts)
+    acc
+    (let ((p (c-copy (if (fx= i oi) ov (car ts)))))
+      (ffi-write-ptr t1 (fx* i 8) p)
+      (fill-tokens! t1 (cdr ts) (fx+ i 1) oi ov (cons p acc)))))
+
+;; Frees every block in ps.
+(def- free-all ((ps (list int))) -> bool !ffi
+  (if (null ps) t (progn (c-free (car ps)) (free-all (cdr ps)))))
+
+;; One dispatcher of the C adapter's table (0 flash, 1 cuBLASLt FP4, 2 quant, 3..12 the payload families in
+;; the adapter's order), called with the verb and tokens the caller prepared.
+(def- disp-one ((st int) (which i64) (t1 int) (n i64) (psz i64)) -> i64 !ffi
+  (b-disp-one st which (if (fx> n 2) (ffi-read-ptr t1 16) 0) t1 n psz))
+
+;; The family chains the cases ask for: most families are one dispatcher, while 8 and 9 try several in order
+;; and stop at the first that recognizes the verb, exactly as the daemon's own routing does.
+(def- disp-family ((st int) (fam i64) (t1 int) (n i64) (psz i64)) -> i64 !ffi
+  (cond
+    ((fx= fam 0) (disp-one st 0 t1 n psz))
+    ((and (fx>= fam 1) (fx<= fam 6)) (disp-one st (fx+ fam 2) t1 n psz))
+    ((fx= fam 7) (disp-one st 1 t1 n psz))
+    ((fx= fam 9) (let ((r (disp-one st 11 t1 n psz))) (if (fx= r 0) (disp-one st 12 t1 n psz) r)))
+    ((not (fx= fam 8)) -2)
+    (t (let ((r1 (disp-one st 9 t1 n psz)))
+         (if (not (fx= r1 0))
+           r1
+           (let ((r2 (disp-one st 10 t1 n psz)))
+             (if (not (fx= r2 0))
+               r2
+               (let ((r3 (disp-one st 2 t1 n psz))) (if (fx= r3 0) (disp-one st 3 t1 n psz) r3)))))))))
+
+;; Tokenizes "REQ 1 <cmd>", truncated as the old C bridge truncated it and with token oi replaced when oi
+;; names one, then dispatches it. The error code, message and payload start empty for the whole chain. The
+;; pointer array holds exactly the tokens there are (at least "REQ" and the id), because the old 32-slot
+;; array answered a read of token n with a defined NULL that neither Memcheck nor ASan could fault.
+(def- b-disp ((st int) (fam i64) (cmd str) (psz i64) (oi i64) (ov str)) -> i64 !ffi
+  (let* ((line0 (cat "REQ 1 " cmd))
+         (line (if (fx> (len line0) 639) (sub line0 0 639) line0))
+         (ts (tokens line 0 nil))
+         (t1 (c-calloc (len ts) 8))
+         (ps (fill-tokens! t1 ts 0 oi ov nil)))
+    (ffi-write-u8 (b-str 0) 0 0)
+    (ffi-write-u8 (b-str 1) 0 0)
+    (ffi-write-u8 (b-str 2) 0 0)
+    (let ((r (disp-family st fam t1 (len ts) psz)))
+      (free-all ps)
+      (c-free t1)
+      r)))
 
 ;; ---------------------------------------------------------------------------
 ;; Verdicts, bridge plumbing and command text
