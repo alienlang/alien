@@ -1684,6 +1684,50 @@
 ;; 9. Entrypoint
 ;; ---------------------------------------------------------------------------
 
+;; ATT opcodes a client may receive as a response, from the Core Spec list and independent of the broker.
+(def- client-rsp-op-p ((op i64)) -> bool
+  (not (null (member op (list 1 3 5 7 9 11 13 15 17 19 23 25 33)))))
+
+;; True iff the broker fences exactly the client response opcodes in [op, 256) as unsolicited responses on r.
+(def- rsp-ops-classified-p ((r bled/BledRadioState) (op i64)) -> bool
+  (if (fx> op 255)
+    t
+    (let ((pr (bled/bled-consume-sdu r (mk-rx-comp 2 1 2 4 0 0 (bytes-byte op)))))
+      (and (equal (err-has-p (cdr pr) "unsolicited ATT response") (client-rsp-op-p op))
+           (rsp-ops-classified-p r (fx+ op 1))))))
+
+;; Pin audit-log order, ATT response classification, and broker-put retention of used tickets and cap epochs.
+(def- test-log-order-and-retention-pins () -> bool !io
+  (let* ((ok t)
+         (r0 (res/ok-val (bled/bled-open-connection (mk-active-radio 128 nil) 64 12 15 247 1048576)))
+         (r1 (car (res/ok-val (bled/bled-submit-lane-a-smp r0 "a"))))
+         (r2 (bled/bled-on-hci-reset-done (bled/bled-on-disconn-complete r1 0 64)))
+         (r3 (bled/bled-finalize-terminal (bled/bled-rfkill-terminal r2) t))
+         (ok (chk (equal (bled/bledradiostate-hw-tx-log r3)
+                         (list "REQUAL-INIT-CMD" "REQUAL-OPEN-ACTIVE" "CONN-OPEN" "LANE-A-SMP-TX" "DISCONN-COMPLETE"
+                               "HCI-RESET-DONE" "RFKILL-TERMINAL-PENDING" "RFKILL-TERMINAL-CONFIRMED-RETIRED"))
+                  "hw-tx-log reads oldest entry first" ok))
+         (v (mk-verified-radio))
+         (ok (chk (rsp-ops-classified-p v 0) "all 256 opcodes: only client ATT responses are fenced" ok))
+         ;; Both branches seal the same op. Only the first posts its fragment, so only it holds the used ticket.
+         (sl (res/ok-val (bled/bled-seal-att-op v 1 1 60000 1000 5 1 (cat (bytes-byte 10) (u16-le 23)) 27)))
+         (posted (car (bled/bled-post-att-fragment (car sl) (car (cdr (cdr sl))) nil)))
+         (cap (lambda ((r bled/BledRadioState) (slot i64) (ep i64))
+                (res/ok-val (bled/bled-register-cap-slot r slot ep))))
+         (unposted (funcall cap (funcall cap (car sl) 8 1) 9 1))
+         (b0 (res/ok-val (bled/bled-broker-register-radio (bled/bled-broker-new 1 8) (car sl))))
+         (b1 (res/ok-val (bled/bled-broker-put-radio b0 posted)))
+         (ok (chk (and (res/ok-p (bled/bled-broker-put-radio b0 unposted))
+                       (res/ok-p (bled/bled-broker-put-radio b1 (funcall cap posted 8 1)))
+                       (err-has-p (bled/bled-broker-put-radio b1 unposted) "ERR_STATE"))
+                  "broker-put rejects a state that forgets a used TX ticket" ok))
+         (c1 (res/ok-val (bled/bled-broker-put-radio b0 (funcall cap (funcall cap (car sl) 7 2) 8 1))))
+         (ok (chk (and (res/ok-p (bled/bled-broker-put-radio c1 (funcall cap (funcall cap (car sl) 8 1) 7 2)))
+                       (err-has-p (bled/bled-broker-put-radio c1 unposted) "ERR_STATE")
+                       (err-has-p (bled/bled-broker-put-radio c1 (funcall cap (funcall cap (car sl) 7 1) 8 1)) "ERR_STATE"))
+                  "broker-put rejects a missing or lowered cap-slot epoch" ok)))
+    ok))
+
 ;; Run all 25 AlienOS Wireless v3 Wave awl-2 BLE 5.x adversarial test suites.
 (def xa-cli-main () -> i64 !io
   (let* ((p1 (test-ble-drv-rx-and-tx))
@@ -1711,6 +1755,7 @@
          (p23 (test-r573-bled-pins))
          (p24 (test-r313-consent-and-ticket-digest-pins))
          (p25 (test-r590-consent-binding-pins))
+         (p27 (test-log-order-and-retention-pins))
          (p26 (let* (((pdu !u8-vec) (u8-vec-make 256 66))
                      ((pdu !u8-vec) (u8-vec-set pdu 0 (hci/ATT-OP-READ-RSP)))
                      (fb (gatt/gatt-fragment-l2cap-buf! (gatt/L2CAP-CID-ATT) pdu 256 27
@@ -1770,7 +1815,7 @@
                      (fx= (u8-vec-u16-at rb-pb3 520) 0)
                      (fx= (u8-vec-len tiny-f) 0) (fx= (u8-vec-len tiny-r) 0))))
          (all-ok (and p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16
-                      p17 p18 p19 p20 p21 p22 p23 p24 p25 p26)))
+                      p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27)))
     (if all-ok
-      (progn (print "[PASS] run_os_net_ble_test: all 26 BLE 5.x adversarial test suites passed") 0)
+      (progn (print "[PASS] run_os_net_ble_test: all 27 BLE 5.x adversarial test suites passed") 0)
       (progn (print-err "[FAIL] run_os_net_ble_test: one or more BLE 5.x test suites failed") 1))))
