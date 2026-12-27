@@ -1281,6 +1281,30 @@
       (check (equal (funcall err (fx+ wb 53)) "tile: work budget exceeded") "turning is charged before the decode")
       (check (equal (funcall err (fx+ wb 54)) "png: zlib: unsupported compression method") "broken stream is reached at the limit"))))
 
+;; A cut-off or overlong chunk after the image data: the full decode and the thumbnail refuse the file, but the
+;; header-only probe still answers, with orientation 1 or with the tag it met before the broken chunk.
+(def- check-broken-late-chunk ((data str) (ori i64) (label str)) -> i64 (!io)
+  (progn
+    (check (match (mdc/decode-image-raster-limits-only-opts data (mdc/media-default-limits) 'all t) ((res/Ok _) nil) ((res/Err _) t))
+           (cat label ": full decode refuses"))
+    (check (match (mt/media-decode-thumbnail-meta data 4 4 t (mt/tile-default-limits)) ((res/Ok _) nil) ((res/Err _) t))
+           (cat label ": thumbnail refuses"))
+    (expect-probe data 'png 6 3 3 8 nil nil ori label)))
+
+;; Runs check-broken-late-chunk for a chunk that claims more bytes than the file has and for a file cut inside a chunk.
+(def- test-png-broken-late-chunk () -> i64 (!io)
+  (let* ((idat (png-chunk "IDAT" (defl/zlib-compress (bytes-from-tvec (u8-vec-make 57 0) 0 57))))
+         (ex (png-chunk "eXIf" (make-exif-tiff 6)))
+         (long (cat (u32be 1000) "tEXt" "k"))
+         (none (make-raw-png 6 3 8 2 0 (list idat long)))
+         (tag (make-raw-png 6 3 8 2 0 (list idat ex long)))
+         (whole (make-raw-png 6 3 8 2 0 (list idat ex))))
+    (expect-probe whole 'png 6 3 3 8 nil nil 6 "whole file")
+    (check-broken-late-chunk none 1 "overlong chunk, no tag")
+    (check-broken-late-chunk tag 6 "overlong chunk after the tag")
+    (check-broken-late-chunk (sub whole 0 (- (len whole) 20)) 1 "file cut inside the tag")
+    (check-broken-late-chunk (cat (sub none 0 (- (len none) 21)) (repeat-byte 0 5)) 1 "file cut inside a chunk header")))
+
 ;; Regression: WebP VP8X reserved bits (matching lib/webp_mods/webp.aln parity), duplicate VP8X, single-dimension canvas
 ;; mismatches, non-square stills, animated malformed VP8/VP8L, and BMP DIB sizes + planes checks.
 (def- test-container-parity-webp-bmp () -> i64 (!io)
@@ -1539,6 +1563,7 @@
   (test-container-parity-png)
   (test-png-late-exif)
   (test-png-late-exif-guards)
+  (test-png-broken-late-chunk)
   (test-container-parity-webp-bmp)
   (test-png-zlib-step-clamp)
   (test-jpeg-budget-step-clamp)

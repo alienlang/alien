@@ -105,6 +105,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - AlienDB Mobile `migrate-apply-plan-resumable` retains progress at rebuild checkpoints and verifies partial steps on resume.
 - Markdown parsing and HTML rendering accept a leading UTF-8 BOM before the first block, including in CRLF documents.
 
+- PNG thumbnails and `media-probe` now honour an orientation tag (`eXIf`) stored after the image data, as
+  the full decode does. The search skips other chunks by length and type, inside the existing limits.
 - **Zstandard compression, levels 1 to 19:** `z/compress`, `z/compress-level` and the reusable `z/CCtx` now encode complete
   RFC 8878 frames in pure Alien, with Huffman literals, FSE sequence tables, repeated tables and raw or RLE fallback at
   every level. Levels 1 to 3 use hash tables, 4 to 12 hash buckets with lookahead, and 13 to 19 rows and binary trees
