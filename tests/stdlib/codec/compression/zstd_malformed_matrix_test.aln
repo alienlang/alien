@@ -1,0 +1,498 @@
+;;; Boundary-value hostile-input matrix for the RFC 8878 Zstandard decoder.
+;;;
+;;; Each case is a complete wire frame built from its block, literals and
+;;; sequence sections, with exactly one fault planted at a decoder boundary
+;;; in zstd_fse.aln, zstd_huff.aln or zstd_seq.aln. The suite requires the
+;;; exact Err diagnostic, since rejection for the wrong reason would hide a
+;;; parser that had already lost its place. Six valid controls prove that
+;;; the unmutated shapes decode, including a block that regenerates exactly
+;;; 131072 bytes and a match that reaches exactly the start of a dictionary.
+;;;
+;;; The neighbouring run_zstd_malformed_matrix.aln feeds every frame below
+;;; to the reference zstd -dc, dictionary cases included. The reference
+;;; rejects 82 of the 86 malformed frames and every control decodes. It
+;;; accepts the other four, so those cases carry an explicit divergence
+;;; flag instead of pretending to parity: a depth 12 Huffman tree, a
+;;; repeat-offset-3 whose distance is zero when earlier history exists, and
+;;; two offsets past the declared window that still land in decoded
+;;; history. Alien rejects all four.
+;;;
+;;; Two listed faults cannot appear literally on the wire. A truncated
+;;; binary FSE count never exceeds the remaining probability, so a sum
+;;; cannot overshoot the table size; the reachable overshoot is a zero run
+;;; that walks past the alphabet, which the matrix tests per table. An
+;;; explicit offset value is at least one for the same kind of reason, and
+;;; the repeat-offset-3 underflow is the one encoding of distance zero.
+;;;
+;;; Runs with --strict-types --caps none.
+(import zstd :as z)
+(import compress_bytes :as b)
+(import result :as res)
+
+;; One wire frame with its verdict. An empty err means the frame must decode
+;; to n bytes. Flag 1 supplies the shared dictionary, and flag 2 records
+;; that the reference decoder accepts a frame Alien rejects.
+(struct Case (label str) (wire str) (err str) (n i64) (flags i64))
+
+;; Builds a valid control that must decode to n bytes.
+(def- good ((label str) (wire str) (n i64)) -> Case (make-case label wire "" n 0))
+
+;; Builds a malformed frame that both decoders must reject.
+(def- bad ((label str) (wire str) (err str)) -> Case (make-case label wire err 0 0))
+
+;; Builds a malformed frame that only Alien rejects. The runner still feeds
+;; it to the reference decoder and requires the acceptance, so a future
+;; reference release that tightens the check will fail loudly here.
+(def- diverge ((label str) (wire str) (err str)) -> Case (make-case label wire err 0 2))
+
+;; The dictionary the dictionary cases share, in both decoders.
+(def- dict-text () -> str "0123456789XYZ")
+
+;; The exact diagnostic for a bad literal-length table.
+(def- e-ll () -> str "zstd: invalid literal-length FSE table")
+;; The exact diagnostic for a bad offset table.
+(def- e-of () -> str "zstd: invalid offset FSE table")
+;; The exact diagnostic for a bad match-length table.
+(def- e-ml () -> str "zstd: invalid match-length FSE table")
+;; The exact diagnostic for a bad Huffman tree.
+(def- e-tree () -> str "zstd: invalid Huffman tree")
+;; The exact diagnostic for a bad Huffman literal stream.
+(def- e-lits () -> str "zstd: invalid Huffman literals")
+;; The exact diagnostic for a bad sequence count.
+(def- e-count () -> str "zstd: truncated sequence count")
+;; The exact diagnostic for a bad initial sequence states.
+(def- e-states () -> str "zstd: truncated initial sequence states")
+;; The exact diagnostic for a bad sequence bitstream end.
+(def- e-end () -> str "zstd: invalid end of sequence bitstream")
+;; The exact diagnostic for a bad literal overrun.
+(def- e-over () -> str "zstd: sequence overruns literals")
+;; The exact diagnostic for a bad offset range.
+(def- e-offset () -> str "zstd: offset exceeds window or available history")
+;; The exact diagnostic for a bad regenerated block size.
+(def- e-block () -> str "zstd: block exceeds maximum size")
+
+;; Encodes a 24-bit little-endian integer as three bytes.
+(def- le24 ((w i64)) -> str (sub (bytes-u32 w) 0 3))
+
+;; Materializes a list of byte values.
+(def- bs-loop ((xs (list i64)) (out !strbuf)) -> str
+  (if (null xs) (strbuf-to-str out) (bs-loop (cdr xs) (strbuf-push-byte! out (car xs)))))
+
+;; Packs byte values into a string.
+(def- bs ((xs (list i64))) -> str (bs-loop xs (strbuf-new (length xs))))
+
+;; Converts one lowercase hex nibble.
+(def- hex-nib ((c i64)) -> i64 (if (fx<= c 57) (fx- c 48) (fx- c 87)))
+
+;; Materializes a short hex fixture in an affine buffer.
+(def- hex-loop ((s str) (i i64) (out !strbuf)) -> str
+  (if (fx= i (len s)) (strbuf-to-str out)
+    (hex-loop s (fx+ i 2)
+      (strbuf-push-byte! out (fxor (fxshl (hex-nib (byte s i)) 4) (hex-nib (byte s (fx+ i 1))))))))
+
+;; Reads an even-length hexadecimal constant, used only for FSE headers
+;; whose truncated binary counts the comments spell out.
+(def- hex ((s str)) -> str (hex-loop s 0 (strbuf-new (fxshr (len s) 1))))
+
+;; Builds a block header from its kind (0 raw, 2 compressed), its size and
+;; the last-block bit.
+(def- blk ((kind i64) (n i64) (last i64)) -> str
+  (le24 (fxor last (fxor (fxshl kind 1) (fxshl n 3)))))
+
+;; Wraps blocks in a frame with an explicit window descriptor and no
+;; content size or checksum. Descriptor 0 means a 1024 byte window, and
+;; 64 means 262144, wide enough that 131072 becomes the block ceiling.
+(def- frame ((wd i64) (blocks str)) -> str
+  (cat (bytes-u32 4247762216) (bytes-byte 0) (bytes-byte wd) blocks))
+
+;; Wraps one compressed-block payload, last unless told otherwise.
+(def- cblk ((pay str)) -> str (cat (blk 2 (len pay) 1) pay))
+
+;; Builds a non-final raw block, which is how cases get decoded history.
+(def- rawblk ((data str)) -> str (cat (blk 0 (len data) 0) data))
+
+;; Builds a whole frame from one compressed block in a 1024 byte window.
+(def- one ((pay str)) -> str (frame 0 (cblk pay)))
+
+;; Raw literals in the one-byte header form, so at most 31 bytes.
+(def- raw-lits ((data str)) -> str (cat (bytes-byte (fxshl (len data) 3)) data))
+
+;; RLE literals in the three-byte form, which reaches the block ceiling.
+(def- rle-lits ((n i64) (x i64)) -> str
+  (cat (le24 (fxor 13 (fxshl n 4))) (bytes-byte x)))
+
+;; Huffman or treeless literals with a 10-bit regenerated size and a
+;; 10-bit compressed size. Format 0 is one stream and format 1 is four.
+(def- huff-lits ((kind i64) (fmt i64) (n i64) (pay str)) -> str
+  (cat (le24 (fxor kind (fxor (fxshl fmt 2) (fxor (fxshl n 4) (fxshl (len pay) 14))))) pay))
+
+;; Packs direct Huffman weights two nibbles per byte, high nibble first.
+(def- weights-loop ((ws (list i64)) (out !strbuf)) -> str
+  (cond ((null ws) (strbuf-to-str out))
+        ((null (cdr ws)) (strbuf-to-str (strbuf-push-byte! out (fxshl (car ws) 4))))
+        (t (weights-loop (cdr (cdr ws))
+             (strbuf-push-byte! out (fxor (fxshl (car ws) 4) (car (cdr ws))))))))
+
+;; Builds a direct-weights tree header. The decoder infers one last weight
+;; from the gap to the next power of two, which is where several faults sit.
+(def- direct ((ws (list i64))) -> str
+  (cat (bytes-byte (fx+ 127 (length ws)))
+       (weights-loop ws (strbuf-new (fxshr (fx+ (length ws) 1) 1)))))
+
+;; The smallest useful tree: symbols 0 and 1 at depth 1, so one literal
+;; costs exactly one bit and stream lengths stay easy to reason about.
+(def- tree () -> str (direct (list 1)))
+
+;; Four-stream literals over the shared tree, with the three jump-table
+;; sizes given explicitly because the faults mostly live in that table.
+(def- four ((n i64) (a i64) (c i64) (d i64) (streams str)) -> str
+  (huff-lits 2 1 n (cat (tree) (sub (bytes-u32 a) 0 2) (sub (bytes-u32 c) 0 2)
+                        (sub (bytes-u32 d) 0 2) streams)))
+
+;; Builds the sequence mode byte from the LL, OF and ML table modes
+;; (0 predefined, 1 RLE, 2 described, 3 repeat).
+(def- modes ((ll i64) (of i64) (ml i64)) -> str
+  (bytes-byte (fxor (fxshl ll 6) (fxor (fxshl of 4) (fxshl ml 2)))))
+
+;; Folds reverse-stream fields, given in the order the decoder consumes
+;; them, under a sentinel 1 bit. The accumulator starts as that sentinel.
+(def- rev-loop ((fields (list (pair i64 i64))) (acc i64) (nbits i64)) -> str
+  (if (null fields) (sub (bytes-u32 acc) 0 (fxshr (fx+ nbits 8) 3))
+    (rev-loop (cdr fields)
+              (fxor (fxshl acc (cdr (car fields))) (car (car fields)))
+              (fx+ nbits (cdr (car fields))))))
+
+;; Encodes a reverse bitstream whose fields carry (value . width). Stream
+;; cases here stay well under 32 bits.
+(def- rev ((fields (list (pair i64 i64)))) -> str (rev-loop fields 1 0))
+
+;; A sequence section with RLE tables, so no state or transition bits
+;; exist and the bitstream holds only the extra bits a case names.
+(def- rle-seqs ((n i64) (ll i64) (of i64) (ml i64) (stream str)) -> str
+  (cat (bytes-byte n) (modes 1 1 1) (bs (list ll of ml)) stream))
+
+;; The single-sequence form of rle-seqs.
+(def- rle-seq ((ll i64) (of i64) (ml i64) (stream str)) -> str (rle-seqs 1 ll of ml stream))
+
+;; A custom LL header at accuracy log 6 giving symbols 0 to 15 a count of
+;; four each. It runs to 78 bits, which makes it the truncation subject.
+(def- long-hdr () -> str (hex "5114a594524a2955553d"))
+
+;; An FSE header for Huffman weights at accuracy log 5, splitting the
+;; table evenly between weights 0 and 1, so each weight costs one bit.
+(def- weight-hdr () -> str (hex "103f"))
+
+;; Valid shapes that the malformed cases mutate. The custom-table control
+;; puts raw history first, because the decoded literal length depends on
+;; the spread state and the match needs somewhere to copy from either way.
+(def- controls () -> (list Case)
+  (list
+    (good "ctrl-rle-sequence" (one (cat (raw-lits "abc") (rle-seq 3 0 0 (rev nil)))) 6)
+    (good "ctrl-custom-ll-table"
+          (frame 0 (cat (rawblk "12345678")
+                        (cblk (cat (raw-lits "abcdefghijklmno") (bytes-byte 1) (modes 2 1 1)
+                                   (long-hdr) (bs (list 0 0)) (rev (list (cons 0 6)))))))
+          26)
+    (good "ctrl-huffman-one-stream"
+          (one (cat (huff-lits 2 0 8 (cat (tree) (bs (list 0 1)))) (bytes-byte 0))) 8)
+    (good "ctrl-huffman-four-streams"
+          (one (cat (four 12 1 1 1 (bs (list 8 8 8 8))) (bytes-byte 0))) 12)
+    ;; A distance of 16 from three decoded bytes reaches exactly the first
+    ;; dictionary byte, one short of the dictionary faults below.
+    (make-case "ctrl-dictionary-exact-start"
+               (one (cat (raw-lits "abc") (rle-seq 3 4 0 (rev (list (cons 3 4)))))) "" 6 1)
+    ;; One literal plus a 131071 byte match lands exactly on the ceiling.
+    (good "ctrl-block-ceiling-exact"
+          (frame 64 (cblk (cat (raw-lits "a") (rle-seq 1 0 52 (rev (list (cons 65532 16)))))))
+          131072)))
+
+;; One described table case: empty literals, one sequence, the given modes
+;; and whatever table bytes follow them.
+(def- table-case ((label str) (m str) (tables str) (err str)) -> Case
+  (bad label (one (cat (raw-lits "") (bytes-byte 1) m tables)) err))
+
+;; Cuts the long LL header at every byte offset, with the block ending at
+;; the cut so no byte from a following section can complete a count.
+(def- truncations ((i i64)) -> (list Case)
+  (if (fx= i (len (long-hdr))) nil
+    (cons (table-case (cat "ll-fse-header-truncated-" (str i)) (modes 2 1 1)
+                      (sub (long-hdr) 0 i) (e-ll))
+          (truncations (fx+ i 1)))))
+
+;; One accuracy-log case over raw history and eight literals, so the frame
+;; would decode if the decoder let the table log through.
+(def- wide-case ((label str) (m str) (tables str) (err str)) -> Case
+  (bad label (frame 0 (cat (rawblk "12345678")
+                           (cblk (cat (raw-lits "abcdefgh") (bytes-byte 1) m tables))))
+       err))
+
+;; Described, RLE and repeat table faults. Each accuracy-log header carries
+;; a complete distribution that splits its table evenly between symbols 0
+;; and 1, and the sequence after it is otherwise valid, so the log ceiling
+;; is the only check that can reject the frame. The undershoot headers spend a
+;; zero run on all but the last two symbols and then give those two a count
+;; of one each, which exhausts the alphabet with most of the probability
+;; unspent. The overshoot headers run the zeros one symbol past the end.
+(def- fse-cases () -> (list Case)
+  (append
+    (list
+      (wide-case "ll-accuracy-log-10" (modes 2 1 1)
+                 (cat (hex "15e0ff") (bs (list 0 0)) (rev (list (cons 0 10)))) (e-ll))
+      (wide-case "ll-accuracy-log-15" (modes 2 1 1)
+                 (cat (hex "1a00fcff03") (bs (list 0 0)) (rev (list (cons 0 15)))) (e-ll))
+      (wide-case "of-accuracy-log-9" (modes 1 2 1)
+                 (cat (bytes-byte 3) (hex "14f03f") (bytes-byte 0) (rev (list (cons 0 9)))) (e-of))
+      (wide-case "ml-accuracy-log-10" (modes 1 1 2)
+                 (cat (bs (list 3 0)) (hex "15e0ff") (rev (list (cons 0 10)))) (e-ml))
+      (table-case "ll-probability-undershoot" (modes 2 1 1)
+                  (cat (hex "10feff7f8400") (bytes-byte 1)) (e-ll))
+      (table-case "ll-zero-run-overshoot" (modes 2 1 1)
+                  (cat (hex "10feff7f01") (bytes-byte 1)) (e-ll))
+      (table-case "of-probability-undershoot" (modes 1 2 1)
+                  (cat (bytes-byte 0) (hex "10feff5708") (bytes-byte 1)) (e-of))
+      (table-case "of-zero-run-overshoot" (modes 1 2 1)
+                  (cat (bytes-byte 0) (hex "10feff3f") (bytes-byte 1)) (e-of))
+      (table-case "ml-probability-undershoot" (modes 1 1 2)
+                  (cat (bs (list 0 0)) (hex "10feffffff1502") (bytes-byte 1)) (e-ml))
+      (table-case "ml-zero-run-overshoot" (modes 1 1 2)
+                  (cat (bs (list 0 0)) (hex "10feffffff0f") (bytes-byte 1)) (e-ml))
+      (table-case "ll-rle-symbol-36" (modes 1 1 1) (bs (list 36 0 0 1)) (e-ll))
+      (table-case "ll-rle-symbol-255" (modes 1 1 1) (bs (list 255 0 0 1)) (e-ll))
+      (table-case "of-rle-symbol-32" (modes 1 1 1) (bs (list 0 32 0 1)) (e-of))
+      (table-case "ml-rle-symbol-53" (modes 1 1 1) (bs (list 0 0 53 1)) (e-ml))
+      (table-case "ll-repeat-on-first-block" (modes 3 1 1) (bs (list 0 0 1)) (e-ll))
+      (table-case "of-repeat-on-first-block" (modes 1 3 1) (bs (list 0 0 1)) (e-of))
+      (table-case "ml-repeat-on-first-block" (modes 1 1 3) (bs (list 0 0 1)) (e-ml))
+      (table-case "all-repeat-on-first-block" (modes 3 3 3) (bs (list 1)) (e-ll)))
+    (truncations 0)))
+
+;; One literals case over an otherwise empty sequence section.
+(def- lit-case ((label str) (lits str) (err str)) -> Case
+  (bad label (one (cat lits (bytes-byte 0))) err))
+
+;; Tree header faults, each built to reach one guard. Weights 1, 1, 4 have
+;; two deepest leaves and a gap of six, so only the power-of-two gap check
+;; fails. The depth 12 weights sum to 4095 with a gap of one, which passes
+;; every shape check and breaks only the sum ceiling. The compressed
+;; weights describe a valid tree for 254 weights and then keep going to
+;; 256, so a decoder that truncated the list would decode the literal.
+(def- tree-cases () -> (list Case)
+  (let ((s1 (bs (list 0 1))))
+    (list
+      (lit-case "huffman-weight-gap-not-power-two"
+                (huff-lits 2 0 1 (cat (direct (list 1 1 4)) (bytes-byte 7))) (e-tree))
+      (lit-case "huffman-no-deepest-leaf" (huff-lits 2 0 8 (cat (direct (list 2 2)) s1)) (e-tree))
+      (lit-case "huffman-weights-all-zero" (huff-lits 2 0 8 (cat (direct (list 0 0)) s1)) (e-tree))
+      ;; A weight of 12 is out of range on its own, and it also breaks the
+      ;; sum ceiling, so this case does not isolate either check.
+      (lit-case "huffman-weight-12" (huff-lits 2 0 8 (cat (direct (list 12)) s1)) (e-tree))
+      (diverge "huffman-depth-12"
+               (one (cat (huff-lits 2 0 1 (cat (direct (list 11 11 11 10 9 8 7 6 5 4 3 2 1))
+                                               (bytes-byte 7)))
+                         (bytes-byte 0)))
+               (e-tree))
+      (lit-case "huffman-direct-weights-truncated" (huff-lits 2 0 8 (bs (list 130 17))) (e-tree))
+      ;; The log 7 weight stream builds a valid tree and decodes the literal
+      ;; when the ceiling goes away, so that ceiling is the only check it
+      ;; breaks. Log 10 cannot isolate the same guard, because the weight
+      ;; table builder carries its size in eight bits and a 1024 entry table
+      ;; masks to zero, which rejects the frame either way. It stays as a
+      ;; wire-level rejection rather than a guard proof.
+      (lit-case "huffman-weights-fse-log-7"
+                (huff-lits 2 0 1 (cat (bytes-byte 10) (hex "024187bfc33f03cd9845") (bs (list 1 2))))
+                (e-tree))
+      (lit-case "huffman-weights-fse-log-10"
+                (huff-lits 2 0 8 (cat (bytes-byte 7) (hex "15e0ff") (bs (list 0 0 0 1)) s1))
+                (e-tree))
+      (lit-case "huffman-256-weights"
+                (huff-lits 2 0 1 (cat (bytes-byte 36) (weight-hdr) (b/repeat-byte 0 32)
+                                      (bs (list 24 1 2))))
+                (e-tree))
+      (lit-case "huffman-weights-no-sentinel"
+                (huff-lits 2 0 8 (cat (bytes-byte 4) (weight-hdr) (bs (list 0 0)) s1)) (e-tree))
+      (lit-case "huffman-weights-fse-truncated"
+                (huff-lits 2 0 8 (cat (bs (list 1 16)) s1)) (e-tree)))))
+
+;; Literal stream faults over the depth 1 tree, where eight literals need
+;; eight data bits and each four-stream lane needs three.
+(def- stream-cases () -> (list Case)
+  (list
+    (lit-case "huffman4-jump-table-5-bytes"
+              (huff-lits 2 1 12 (cat (tree) (bs (list 1 0 1 0 1)))) (e-lits))
+    (lit-case "huffman4-jump-table-missing" (huff-lits 2 1 12 (tree)) (e-lits))
+    (lit-case "huffman4-jump-sum-too-large" (four 12 100 1 1 (bs (list 8 8 8 8))) (e-lits))
+    (lit-case "huffman4-jump-sum-empties-last" (four 12 2 1 1 (bs (list 8 8 8 8))) (e-lits))
+    (lit-case "huffman4-empty-first-lane" (four 12 0 1 1 (bs (list 8 8 8))) (e-lits))
+    (lit-case "huffman4-lane-no-sentinel" (four 12 1 1 1 (bs (list 8 0 8 8))) (e-lits))
+    (lit-case "huffman4-lane-overrun" (four 12 1 1 1 (bs (list 8 1 8 8))) (e-lits))
+    (lit-case "huffman1-no-sentinel" (huff-lits 2 0 8 (cat (tree) (bytes-byte 0))) (e-lits))
+    (lit-case "huffman1-empty-stream" (huff-lits 2 0 8 (tree)) (e-lits))
+    (lit-case "huffman1-seven-bits-for-eight"
+              (huff-lits 2 0 8 (cat (tree) (bytes-byte 128))) (e-lits))
+    (lit-case "huffman1-sentinel-only" (huff-lits 2 0 8 (cat (tree) (bytes-byte 1))) (e-lits))
+    (lit-case "huffman1-extra-bits" (huff-lits 2 0 1 (cat (tree) (bytes-byte 255))) (e-lits))
+    (lit-case "treeless-on-first-block" (huff-lits 3 0 8 (bs (list 0 1))) (e-tree))
+    (lit-case "treeless4-on-first-block"
+              (huff-lits 3 1 12 (bs (list 1 0 1 0 1 0 8 8 8 8))) (e-tree))))
+
+;; Sequence count, mode and bitstream faults. The count encodings get cut
+;; at each width, and the two complete multi-byte counts then run out of
+;; block before the mode byte, which keeps the widths themselves honest.
+(def- seq-cases () -> (list Case)
+  (let ((abc (raw-lits "abc")))
+    (list
+      (bad "sequence-count-missing" (one abc) (e-count))
+      (bad "sequence-count-2byte-truncated" (one (cat abc (bs (list 128)))) (e-count))
+      (bad "sequence-count-3byte-truncated-0" (one (cat abc (bs (list 255)))) (e-count))
+      (bad "sequence-count-3byte-truncated-1" (one (cat abc (bs (list 255 0)))) (e-count))
+      (bad "empty-section-with-trailing-byte" (one (cat abc (bs (list 0 0))))
+           "zstd: invalid empty sequence section")
+      (bad "sequence-mode-missing" (one (cat abc (bs (list 1))))
+           "zstd: missing sequence mode byte")
+      (bad "sequence-count-2byte-no-mode" (one (cat abc (bs (list 128 128))))
+           "zstd: missing sequence mode byte")
+      (bad "sequence-count-3byte-no-mode"
+           (frame 64 (cblk (cat abc (bs (list 255 0 0))))) "zstd: missing sequence mode byte")
+      (bad "sequence-no-sentinel" (one (cat abc (rle-seq 3 0 0 (bs (list 0))))) (e-states))
+      (bad "sequence-empty-bitstream" (one (cat abc (rle-seq 3 0 0 ""))) (e-states))
+      (bad "sequence-underflow-offset-extra" (one (cat abc (rle-seq 3 10 0 (rev nil))))
+           "zstd: truncated sequence bits")
+      (bad "sequence-underflow-match-extra" (one (cat abc (rle-seq 3 0 52 (rev nil))))
+           "zstd: truncated sequence bits")
+      ;; Predefined tables need 17 initial state bits, and one byte is all
+      ;; the block offers.
+      (bad "sequence-initial-states-truncated"
+           (one (cat abc (bytes-byte 1) (modes 0 0 0) (bytes-byte 1))) (e-states))
+      (bad "sequence-trailing-nonzero-byte"
+           (one (cat abc (rle-seq 3 0 0 (bs (list 255 1))))) (e-end))
+      (bad "sequence-trailing-zero-byte" (one (cat abc (rle-seq 3 0 0 (bs (list 0 1))))) (e-end))
+      (bad "sequence-trailing-nonzero-bit" (one (cat abc (rle-seq 3 0 0 (bs (list 3))))) (e-end))
+      (bad "sequence-trailing-zero-bit" (one (cat abc (rle-seq 3 0 0 (bs (list 2))))) (e-end))
+      (bad "literal-length-over-literals" (one (cat abc (rle-seq 4 0 0 (rev nil)))) (e-over))
+      ;; Two sequences of three literals each against five regenerated
+      ;; literals. The first sequence is fine, so the sum is the fault.
+      (bad "literal-length-sum-over-literals"
+           (one (cat (raw-lits "abcde") (rle-seqs 2 3 0 0 (rev nil)))) (e-over))
+      (bad "literal-length-over-empty"
+           (one (cat (raw-lits "") (rle-seq 1 0 0 (rev nil)))) (e-over)))))
+
+;; Offset and regenerated-size faults. Offset symbol k carries k extra
+;; bits over a base of 2^k, and values above three name a distance three
+;; smaller. The window cases first decode 2048 bytes under a 1024 byte
+;; window, so the distances land in history and the window is the only
+;; thing they break.
+(def- offset-cases () -> (list Case)
+  (let* ((history (cat (rawblk (b/repeat-byte 97 1024)) (rawblk (b/repeat-byte 98 1024))))
+         (far (lambda ((label str) (extra i64)) -> Case
+                (diverge label
+                         (frame 0 (cat history
+                                       (cblk (cat (raw-lits "")
+                                                  (rle-seq 0 10 0 (rev (list (cons extra 10))))))))
+                         (e-offset)))))
+    (list
+      ;; No literals and offset value 3 select repeat-offset-3, which the
+      ;; format defines as the first repeat offset minus one. That offset
+      ;; starts at one, so the distance underflows to zero.
+      (diverge "repeat-offset-3-distance-zero"
+               (frame 0 (cat (rawblk "abcdefgh")
+                             (cblk (cat (raw-lits "") (rle-seq 0 1 0 (rev (list (cons 1 1))))))))
+               (e-offset))
+      (bad "repeat-offset-3-no-history"
+           (one (cat (raw-lits "") (rle-seq 0 1 0 (rev (list (cons 1 1)))))) (e-offset))
+      (bad "offset-over-history"
+           (one (cat (raw-lits "abc") (rle-seq 3 3 0 (rev (list (cons 5 3)))))) (e-offset))
+      (bad "offset-with-no-history"
+           (one (cat (raw-lits "") (rle-seq 0 2 0 (rev (list (cons 0 2)))))) (e-offset))
+      (funcall far "offset-window-plus-1" 4)
+      (funcall far "offset-over-window-in-history" 479)
+      ;; Three decoded bytes plus the 13 byte dictionary allow 16, and the
+      ;; control above uses all of it. These two ask for one byte more, with
+      ;; and without anything decoded first.
+      (make-case "offset-over-dictionary"
+                 (one (cat (raw-lits "abc") (rle-seq 3 4 0 (rev (list (cons 4 4))))))
+                 (e-offset) 0 1)
+      (make-case "offset-over-dictionary-empty"
+                 (one (cat (raw-lits "") (rle-seq 0 4 0 (rev (list (cons 1 4))))))
+                 (e-offset) 0 1)
+      (bad "block-regenerates-131073"
+           (frame 64 (cblk (cat (raw-lits "a") (rle-seq 1 0 52 (rev (list (cons 65533 16)))))))
+           (e-block))
+      ;; A 1024 byte window caps the block there, well under 131072. One
+      ;; literal and a 1024 byte match clear it by one byte.
+      (bad "block-regenerates-window-plus-1"
+           (one (cat (raw-lits "a") (rle-seq 1 0 45 (rev (list (cons 509 9)))))) (e-block))
+      (bad "literals-at-ceiling-plus-match"
+           (frame 64 (cblk (cat (rle-lits 131072 97) (rle-seq 0 0 0 (rev nil))))) (e-block))
+      (bad "literals-over-ceiling"
+           (frame 64 (cblk (cat (rle-lits 131073 97) (bytes-byte 0)))) (e-block))
+      (bad "literals-over-window" (one (cat (rle-lits 1025 97) (bytes-byte 0))) (e-block)))))
+
+;; The whole matrix, controls first.
+(def- cases () -> (list Case)
+  (append (controls) (append (fse-cases)
+                             (append (tree-cases)
+                                     (append (stream-cases)
+                                             (append (seq-cases) (offset-cases)))))))
+
+;; Decodes one case, supplying the shared dictionary when it asks for one.
+(def- decode ((c Case)) -> (res/Result str str)
+  (if (fx> (fxand (case-flags c) 1) 0)
+    (z/decompress-dict (case-wire c) (dict-text) 67108864 8388608)
+    (z/decompress (case-wire c))))
+
+;; Holds one case to its exact verdict and returns one, so the caller can
+;; count the cases it actually ran.
+(def- check-case ((c Case)) -> i64
+  (match (decode c)
+    ((res/Ok s)
+     (cond ((fx> (len (case-err c)) 0)
+            (error (cat (case-label c) ": decoded " (str (len s)) " bytes, want " (case-err c))))
+           ((fx= (len s) (case-n c)) 1)
+           (t (error (cat (case-label c) ": " (str (len s)) " bytes, want " (str (case-n c)))))))
+    ((res/Err e)
+     (if (and (fx> (len (case-err c)) 0) (equal e (case-err c))) 1
+       (error (cat (case-label c) ": got " e ", want "
+                   (if (fx> (len (case-err c)) 0) (case-err c) "a clean decode")))))))
+
+;; Runs every case and counts them.
+(def- run-cases ((cs (list Case)) (n i64)) -> i64
+  (if (null cs) n (run-cases (cdr cs) (fx+ n (check-case (car cs))))))
+
+;; Appends one case to the reference batch: a flags byte (1 dictionary, 2
+;; the reference decoder accepts), the label, and the wire frame.
+(def- oracle-one ((c Case) (acc !strbuf)) -> !strbuf
+  (let* ((flags (fxor (fxand (case-flags c) 1)
+                      (if (or (fx= (len (case-err c)) 0) (fx> (fxand (case-flags c) 2) 0)) 2 0)))
+         ((a !strbuf) (strbuf-push-byte! acc flags))
+         ((d !strbuf) (strbuf-push-byte! a (len (case-label c))))
+         ((e !strbuf) (strbuf-push-str! d (case-label c)))
+         ((f !strbuf) (strbuf-push-u32! e (len (case-wire c)))))
+    (strbuf-push-str! f (case-wire c))))
+
+;; Appends every case in order.
+(def- oracle-loop ((cs (list Case)) (acc !strbuf)) -> str
+  (if (null cs) (strbuf-to-str acc) (oracle-loop (cdr cs) (oracle-one (car cs) acc))))
+
+;; Hex-encodes the batch, since the runner reads it from standard output.
+(def- to-hex ((s str) (i i64) (acc !strbuf)) -> str
+  (if (fx= i (len s)) (strbuf-to-str acc)
+    (let ((digits "0123456789abcdef") (c (byte s i)))
+      (to-hex s (fx+ i 1)
+        (strbuf-push-byte! (strbuf-push-byte! acc (byte digits (fxshr c 4)))
+                           (byte digits (fxand c 15)))))))
+
+;; Exports the dictionary, the case count and every case for the live
+;; reference check in run_zstd_malformed_matrix.aln.
+(def oracle-cases-hex () -> str
+  (let* ((cs (cases))
+         ((a !strbuf) (strbuf-push-u32! (strbuf-new 8192) (len (dict-text))))
+         ((d !strbuf) (strbuf-push-str! a (dict-text)))
+         (batch (oracle-loop cs (strbuf-push-u32! d (length cs)))))
+    (to-hex batch 0 (strbuf-new (fxshl (len batch) 1)))))
+
+;; Entry point. The exact count matters, because a group that quietly
+;; stopped contributing cases would otherwise still print a pass.
+(def main () -> str
+  (let ((n (run-cases (cases) 0)))
+    (if (fx= n 92) "ZSTD_MALFORMED_MATRIX_OK 92 cases ALL_TESTS_PASSED"
+      (error (cat "zstd malformed matrix ran " (str n) " cases, want 92")))))
