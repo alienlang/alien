@@ -1284,6 +1284,24 @@
          (comp (ask srv (req 2 "textDocument/completion" (tdp u 1 4)))))
     (check-has "large :only import offers its listed export" comp "\"label\":\"f/f0\"")))
 
+;; The compiler allows only foo/bar for an unaliased empty :only and no names for the aliased form.
+(def- test-empty-only ((srv lsp/Server) (clause str) (qual str) (allowed bool)) -> bool
+  (let* ((u "file:///w/empty-only.aln")
+         (s (cat "(import foo " clause ")\n(bar)\n(" qual "/bar)\n"))
+         (loaded (lsp/out-srv (lsp/session-run srv (open-doc u s))))
+         (hover (ask loaded (req 2 "textDocument/hover" (tdp u 1 2))))
+         (comp (ask loaded (req 3 "textDocument/completion" (tdp u 1 4))))
+         (qhover (ask loaded (req 4 "textDocument/hover" (tdp u 2 (fx+ (len qual) 3)))))
+         (qcomp (ask loaded (req 5 "textDocument/completion" (tdp u 2 (fx+ (len qual) 5))))))
+    (and (check-has (cat clause " excludes unqualified hover") hover "\"result\":null")
+         (check (cat clause " excludes unqualified completion") (not (th/contains? comp "\"label\":\"bar\"")))
+         (check-has (cat clause " qualified hover") qhover (if allowed "Bar fn." "\"result\":null"))
+         (check-int (cat clause " qualified completion count") (if allowed 1 0)
+           (match (lsp/json-parse qcomp)
+             ((r/Ok j) (match (lsp/jmember (lsp/jmember j "result") "items") ((lsp/JArr xs) (length xs)) (_ -1)))
+             (_ -1)))
+         (or (not allowed) (check-has "empty :only keeps foo/bar completion" qcomp "\"label\":\"foo/bar\"")))))
+
 ;; The compiler rejects unexported names (and every name of a module that exports nothing), so hover, definition
 ;; and completion must not offer them to an importer, while the defining document still resolves its own names.
 (def- test-export-visibility () -> bool
@@ -1309,7 +1327,9 @@
          (check "completion omits unexported and private names"
            (and (not (th/contains? comp "foo/baz")) (not (th/contains? comp "foo/priv"))))
          (check "completion omits names of a module without exports" (not (th/contains? comp-n "noexp/bar")))
-         (check "completion omits an unexported :only name" (not (th/contains? comp-only "f/baz"))))))
+         (check "completion omits an unexported :only name" (not (th/contains? comp-only "f/baz")))
+         (test-empty-only srv ":only ()" "foo" t)
+         (test-empty-only srv ":as f :only ()" "f" nil))))
 
 ;; A data declaration generates a type predicate, a predicate per constructor and an accessor per constructor
 ;; field, and modules export those names. The indexer must know them, just as it knows the struct-derived names.
