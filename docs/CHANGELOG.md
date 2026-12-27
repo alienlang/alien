@@ -6,6 +6,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Shorter CUDA kernel, XFORM and FlashAttention headers:** `ext/ml/rt_cuda_{kernels,xform_ops}.h` and
+  `rt_cuda_flash_{attn,b128}.h` share their launch code and one kernel table, and FlashAttention looks up its kernels
+  through a new shared helper (385 fewer lines). A trace test compares start-up and 345 requests with the C code before the change. The
+  runtime now always needs the W2D and W4A leaf objects, also without PTX.
 - **Parquet and Arrow readers:** File indexing, page walking and record-batch loading now run as step programs in
   Typed Alien-S, which removes about 380 lines of C. C keeps the reads, allocations and bulk copies that a program asks
   for. Results, error texts and I/O order are unchanged. Hashing long strings is at least 1.6x faster. Other reads and opens

@@ -744,14 +744,6 @@
 ;; Kernel dedup FNV-1a identity hash and equality helpers.
 (def xa-ck-hash-src ()
   '(
-    ;; 64-bit FNV-1a byte hash matching rt_fnv1a_bytes.
-    (def ck_as_fnv1a_bytes ((h i64) (data (slice u8))) -> i64
-      (let ((n i64 (len data)) (acc i64 h) (i i64 0))
-        (while (< i n)
-          (set! acc (* (bit-xor acc (at data i)) 1099511628211))
-          (set! i (+ i 1)))
-        (return acc)))
-
     ;; Feeds 4 little-endian bytes of 32-bit value w into FNV-1a state h.
     (def- ck_fnv1a_u32 ((h i64) (w i64)) -> i64
       (let* ((h1 i64 (* (bit-xor h (bit-and w 255)) 1099511628211))

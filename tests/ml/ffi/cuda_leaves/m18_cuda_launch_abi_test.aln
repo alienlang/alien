@@ -301,7 +301,7 @@
     (list "flash-fa4-v2-count" "rt_cuda_flash_attn.h"
           "if (plan.use_v2 && !used_fa4) st->cu.flash.bwd_v2_launches++;"
           "{ (void)used_fa4; if (plan.use_v2) st->cu.flash.bwd_v2_launches++; }")
-    (list "flash-wrong-function" "rt_cuda_flash_attn.h" "rt_cuda_flash_launch(st, fn[kind], names[kind]" "rt_cuda_flash_launch(st, fn[FA_BWD_DELTA], names[kind]")
+    (list "flash-wrong-function" "rt_cuda_flash_attn.h" "rt_fa_launch(st, fn[kind], (unsigned)step->gx" "rt_fa_launch(st, fn[FA_BWD_DELTA], (unsigned)step->gx")
     (list "fp8-beta-argument" "kernels/rt_cublaslt_fp8_leaves.aln" "out 112 (load-u32 desc 64)" "out 112 (load-u32 desc 60)")
     (list "fp8-negative-zero" "kernels/rt_cublaslt_fp8_leaves.aln" "(bit-and (load-u32 desc 64) 2147483647)" "(load-u32 desc 64)")
     (list "fp8-do-amax-drop" "kernels/rt_cublaslt_fp8_leaves.aln" "(if (and (!= (bit-and control 8) 0) (!= (load-u64 desc 144) 0)) 1 0)" "0")

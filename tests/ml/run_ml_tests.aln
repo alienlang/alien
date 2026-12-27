@@ -1903,6 +1903,7 @@
         ("W1C rt_ops planning/validation leaf (nm -u, hidden x86/AArch64/Mach-O, UBSan C-ABI differentials, live daemon pins)" "ffi/host_leaves" "m18_w1c_rt_ops_fs_test" passed)
         ("W2D CUDA kernels + XFORM freestanding Typed Alien-S leaves (nm -u, .so, UBSan)" "ffi/host_leaves" "m18_w2d_kernels_xform_fs_test" ok)
         ("CUDA launch C ABI (FlashAttention, XFORM, FP8)" "ffi/cuda_leaves" "m18_cuda_launch_abi_test" ok)
+        ("FlashAttention, XFORM and CUDA start-up traces against the C reference (gcc, UBSan, Valgrind)" "ffi/cuda_leaves" "m18_flash_xform_trace_test" ok)
         ("BD13 C ABI (nccl_opt, cuda_lora, cuda_dcn_prod)" "ffi/cuda_leaves" "m18_bd13_ncclopt_lora_dcn_abi_test" ok)
         ("BD11 HSTU/TBE/DN/Quant/Grammar C ABI+VG+UBSan" "ffi/cuda_leaves" "m18_bd11_hstu_tbe_delta_quant_gram_test" ok)
         ("W2G FFI/MoE/Pretrain/AWQ freestanding Typed Alien-S leaves (nm -u, .so, UBSan)" "ffi/host_leaves" "m18_w2g_ffi_moe_awq_fs_test" ok)
@@ -2380,7 +2381,7 @@
 (def- part-cuts ((base str)) -> (list i64)
   (cond
     ((equal base "cpu") '(0 22 32 45 54))
-    ((equal base "pure_gpu") '(0 20 24 27 29 35 37 38 41 42 43 45 46 47 48 49 50 56 58 59 61 62))
+    ((equal base "pure_gpu") '(0 20 24 27 29 35 37 38 41 42 43 45 46 47 48 49 50 56 58 59 61 63))
     (t nil)))
 
 ;; Sections split into parts named <base>_a, <base>_b, ...: (base . parts). Together the parts run every check once.
@@ -2633,6 +2634,8 @@
              ("Wave C7B freestanding Typed Alien-S interact+recsys leaves (m18_c7b)" "ffi/host_leaves" "m18_c7b_interact_recsys_fs_test" ok)
              ("Wave C7A alien_ml_rt_lib.c FFI freestanding Typed Alien-S leaves (m18_c7a)" "ffi/host_leaves" "m18_c7a_rt_lib_fs_test" ok)
              ("OSS Wave 4B GPU TBE Philox-4x32-10 SR suite (m18_w4b)" "recsys/embedding_tables" "m18_w4b_gpu_tbe_sr_test" passed)
+             ("FlashAttention, XFORM and CUDA start-up traces against the C reference (host compiler only)" raw
+              ("tests/ml/ffi/cuda_leaves/m18_flash_xform_trace_test.aln" "--quick") "M18_FLASH_XFORM_TRACE_OK")
              ("Wave 5 DLPack validation and overlap planner leaves (m18_wave5)" "ffi/host_leaves" "m18_wave5_dlpack_fs_test" ok)
              ("Wave 8D NCCL/TP4/EP8/8GPU freestanding Typed Alien-S leaves (m18_w8d_nccl_tp_ep_fs_test)" "runtime_leaves" "m18_w8d_nccl_tp_ep_fs_test" ok)
              ("Wave 8D bounded teardown & no-ncclCommDestroy probes (m18_w8d_teardown_probes_test)" "runtime_leaves" "m18_w8d_teardown_probes_test" ok)

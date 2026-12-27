@@ -90,7 +90,12 @@ static inline void rt_flash_b128_shutdown(void *vst) {
 
 #include "rt_cuda_flash_fa4_sm100.h"
 
-#ifdef ALIEN_ML_HAVE_W4E_LEAVES
+/* One FlashAttention request. Its device pointers travel beside it as Q, K, V, O, LSE, norm (0 without a norm slot). */
+typedef struct {
+    int b, hq, hkv, sq, sk, d, causal, bshd, accum;
+    float scale;
+} RtFlashShape;
+
 typedef struct { uint64_t dev_ptr; int64_t numel; uint64_t nbytes, alloc_bytes; uint32_t dtype, flags; } RtFb128W4eSlot;
 typedef struct { int64_t mode, b, hq, hkv, sq, sk, d, causal, flags, cc_maj; uint64_t ptr_or, ptr_or2; int64_t has_lse, has_vt; } RtFb128W4eReq;
 typedef struct { uint64_t gx, gy, tgx, tgz, groups, qn, kn; } RtFb128W4ePlan;
@@ -122,7 +127,6 @@ static inline void rt_fb128_pack_slot(RtFb128W4eSlot *o, const RtSlot *s) {
     o->dtype = (uint32_t)s->dtype;
     o->flags = 1u | (s->is_cuda ? 2u : 0u) | (rt_slot_is_readonly(s) ? 4u : 0u);
 }
-#endif
 
 static inline RtFlashB128State *rt_flash_b128_get_or_alloc(RtState *st) {
     RtFlashB128State *bs = (RtFlashB128State *)st->flash_b128_state;
@@ -175,81 +179,74 @@ static inline bool rt_flash_b128_ensure_bf16(RtState *st) {
 #endif
 }
 
-#ifdef ALIEN_ML_HAVE_W4E_LEAVES
-static inline int rt_fb128_launch(RtState *st, CUfunction fn, unsigned gx, unsigned gy, unsigned gz,
-                                  unsigned bx, unsigned by, unsigned smem, void **params,
-                                  const char *tag, int g, char *ec, char *eb, size_t es) {
-    CUresult cr = st->cu.cuLaunchKernel(fn, gx, gy, gz, bx, by, 1u, smem, st->cu.stream, params, NULL);
-    if (cr != CUDA_SUCCESS) {
-        rt_cgraph_mark_failed(st); strcpy(ec, "ERR_CUDA");
-        if (g > 0) snprintf(eb, es, "FlashDecode GQA-%d launch failed: %d", g, (int)cr);
-        else snprintf(eb, es, "%s: %d", tag ? tag : "FlashDecode", (int)cr);
-        return -1;
-    }
-    st->cuda_launches++;
-    return 1;
+/* Launches and counts one FlashAttention kernel. fail_fmt takes the driver's result code. Returns 1, or -1 on error. */
+static inline int rt_fa_launch(RtState *st, CUfunction fn, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by,
+                               unsigned smem, void **params, const char *fail_fmt, char *ec, char *eb, size_t es) {
+    CUresult r = st->cu.cuLaunchKernel(fn, gx, gy, gz, bx, by, 1u, smem, st->cu.stream, params, NULL);
+    if (r == CUDA_SUCCESS) { st->cuda_launches++; return 1; }
+    rt_cgraph_mark_failed(st);
+    strcpy(ec, "ERR_CUDA"); snprintf(eb, es, fail_fmt, (int)r);
+    return -1;
 }
 
-static inline bool rt_fb128_prep_plan(int mode, const char *ename, float scale, RtFb128W4eReq *req, RtFb128W4ePlan *po) {
-    if (mode == 0 && !isfinite(scale * 1.4426950408889634f)) return false;
-    const char *env = getenv(ename); uint32_t sb = 0u; memcpy(&sb, &scale, 4u);
-    return w10_fl_fb128_bf16_prep(mode, (const uint8_t *)env, env ? (int64_t)strnlen(env, 2u) : 0, (int64_t)sb,
-                                  (uint8_t *)req, (int64_t)sizeof(*req)) &&
-           w4e_as_fb128_plan_bf16((const uint8_t *)req, (int64_t)sizeof(*req), (uint8_t *)po, (int64_t)sizeof(*po));
+#ifdef ALIEN_ML_HAVE_W4E_LEAVES
+static inline bool rt_fb128_plan(const RtFb128W4eReq *req, RtFb128W4ePlan *po) {
+    return w4e_as_fb128_plan_bf16((const uint8_t *)req, (int64_t)sizeof(*req), (uint8_t *)po, (int64_t)sizeof(*po)) != 0;
 }
-#endif
+
+/* Plans a Br=128 forward (mode 0) or a single-pass GQA decode (mode 1), unless the scale or environment rules it out. */
+static inline bool rt_fb128_prep(int mode, const CUdeviceptr *p, const RtFlashShape *sh, RtFb128W4eReq *req, RtFb128W4ePlan *po) {
+    if (mode == 0 && !isfinite(sh->scale * 1.4426950408889634f)) return false;
+    *req = (RtFb128W4eReq){mode, sh->b, sh->hq, sh->hkv, mode ? 1 : sh->sq, sh->sk, sh->d, sh->causal, sh->bshd ? 1 : 0, 0,
+                           (mode ? 0 : (uint64_t)p[0]) | (uint64_t)p[1] | (uint64_t)p[2] | (uint64_t)p[3], 0, 0, 0};
+    const char *env = getenv(mode ? "ALIEN_ML_FA_GQA_DECODE" : "ALIEN_ML_FA_B128"); uint32_t sb = 0u; memcpy(&sb, &sh->scale, 4u);
+    return w10_fl_fb128_bf16_prep(mode, (const uint8_t *)env, env ? (int64_t)strnlen(env, 2u) : 0, (int64_t)sb,
+                                  (uint8_t *)req, (int64_t)sizeof(*req)) && rt_fb128_plan(req, po);
+}
+
+/* Loads the BF16 module and plans again for this device. NULL sends the request to the default kernels. */
+static inline RtFlashB128State *rt_fb128_ready(RtState *st, RtFb128W4eReq *req, RtFb128W4ePlan *po) {
+    if (!rt_flash_b128_ensure_bf16(st)) return NULL;
+    RtFlashB128State *bs = (RtFlashB128State *)st->flash_b128_state;
+    req->cc_maj = bs->cc_major;
+    return rt_fb128_plan(req, po) ? bs : NULL;
+}
 
 /* M2: Auto-dispatch Br=128 Bc=64 2-stage BF16 FlashAttention-2 strictly on Blackwell (cc >= 10)
  * only: A100/H100 paths are never taken, even with ALIEN_ML_FA_B128=1 (=0 disables it on Blackwell too). */
-static inline int rt_flash_b128_try_bf16_fwd(RtState *st, CUdeviceptr q, CUdeviceptr k, CUdeviceptr v,
-                                             CUdeviceptr o, CUdeviceptr lse, CUdeviceptr norm,
-                                             int b, int hq, int hkv, int sq, int sk, int d,
-                                             float scale, int causal, int bshd,
-                                             char *errcode, char *errbuf, size_t errsz) {
-#ifndef ALIEN_ML_HAVE_W4E_LEAVES
-    (void)st; (void)q; (void)k; (void)v; (void)o; (void)lse; (void)norm; (void)b; (void)hq; (void)hkv;
-    (void)sq; (void)sk; (void)d; (void)scale; (void)causal; (void)bshd; (void)errcode; (void)errbuf; (void)errsz;
-    return 0;
-#else
-    RtFb128W4eReq req = { 0, b, hq, hkv, sq, sk, d, causal, bshd ? 1 : 0, 0, (uint64_t)q | (uint64_t)k | (uint64_t)v | (uint64_t)o, 0, 0, 0 };
-    RtFb128W4ePlan po = {0};
-    if (!rt_fb128_prep_plan(0, "ALIEN_ML_FA_B128", scale, &req, &po)) return 0;
-    int fa4_rc = rt_fa4_sm100_try_bf16_fwd(st, q, k, v, o, lse, norm, b, hq, hkv, sq, sk, d, scale, causal, bshd, errcode, errbuf, errsz);
+static inline int rt_flash_b128_try_bf16_fwd(RtState *st, CUdeviceptr *p, RtFlashShape sh, char *errcode, char *errbuf, size_t errsz) {
+    RtFb128W4eReq req; RtFb128W4ePlan po = {0};
+    if (!rt_fb128_prep(0, p, &sh, &req, &po)) return 0;
+    int fa4_rc = rt_fa4_sm100_try_bf16_fwd(st, p[0], p[1], p[2], p[3], p[4], p[5], sh.b, sh.hq, sh.hkv, sh.sq, sh.sk, sh.d,
+                                           sh.scale, sh.causal, sh.bshd, errcode, errbuf, errsz);
     if (fa4_rc != 0) return fa4_rc;
-    if (!rt_flash_b128_ensure_bf16(st)) return 0;
-    RtFlashB128State *bs = (RtFlashB128State *)st->flash_b128_state;
-    req.cc_maj = bs->cc_major;
-    if (!w4e_as_fb128_plan_bf16((const uint8_t *)&req, (int64_t)sizeof(req), (uint8_t *)&po, (int64_t)sizeof(po))) return 0;
+    RtFlashB128State *bs = rt_fb128_ready(st, &req, &po);
+    if (!bs) return 0;
     int groups = (int)po.groups;
-    void *params[] = {&q, &k, &v, &o, &lse, &norm, &sq, &sk, &hq, &groups, &scale, &causal};
-    return rt_fb128_launch(st, bshd ? bs->fn_bf16_bshd : bs->fn_bf16_bhsd, (unsigned)po.gx, (unsigned)po.gy, 1u,
-                           256u, 1u, 65536u, params, "FlashAttention Br=128 launch failed", 0, errcode, errbuf, errsz);
-#endif
+    void *params[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &sh.sq, &sh.sk, &sh.hq, &groups, &sh.scale, &sh.causal};
+    return rt_fa_launch(st, sh.bshd ? bs->fn_bf16_bshd : bs->fn_bf16_bhsd, (unsigned)po.gx, (unsigned)po.gy, 1u, 256u, 1u, 65536u,
+                        params, "FlashAttention Br=128 launch failed: %d", errcode, errbuf, errsz);
 }
 
 /* Wave 18: Single-pass GQA-8/16 BF16 FlashDecode (Sq=1, D=128, non-causal, BHSD) on Blackwell (cc >= 10).
  * Reads K and V once for all G query heads (8x/16x KV traffic savings) with zero scratch buffers. */
-static inline int rt_flash_b128_try_gqa_decode(RtState *st, CUdeviceptr q, CUdeviceptr k, CUdeviceptr v,
-                                               CUdeviceptr o, CUdeviceptr lse,
-                                               int b, int hq, int hkv, int sk, int d,
-                                               float scale, int causal, int bshd,
-                                               char *errcode, char *errbuf, size_t errsz) {
-#ifndef ALIEN_ML_HAVE_W4E_LEAVES
-    (void)st; (void)q; (void)k; (void)v; (void)o; (void)lse; (void)b; (void)hq; (void)hkv;
-    (void)sk; (void)d; (void)scale; (void)causal; (void)bshd; (void)errcode; (void)errbuf; (void)errsz;
-    return 0;
-#else
-    RtFb128W4eReq req = { 1, b, hq, hkv, 1, sk, d, causal, bshd ? 1 : 0, 0, (uint64_t)k | (uint64_t)v | (uint64_t)o, 0, 0, 0 };
-    RtFb128W4ePlan po = {0};
-    if (!rt_fb128_prep_plan(1, "ALIEN_ML_FA_GQA_DECODE", scale, &req, &po) || !rt_flash_b128_ensure_bf16(st)) return 0;
-    RtFlashB128State *bs = (RtFlashB128State *)st->flash_b128_state;
-    req.cc_maj = bs->cc_major;
-    if (!w4e_as_fb128_plan_bf16((const uint8_t *)&req, (int64_t)sizeof(req), (uint8_t *)&po, (int64_t)sizeof(po))) return 0;
-    void *params[] = {&q, &k, &v, &o, &lse, &sk, &hq, &hkv, &scale};
-    return rt_fb128_launch(st, (po.groups == 8u) ? bs->fn_decode_gqa8 : bs->fn_decode_gqa16, (unsigned)po.gx, 1u, 1u,
-                           256u, 1u, 0u, params, NULL, (int)po.groups, errcode, errbuf, errsz);
-#endif
+static inline int rt_flash_b128_try_gqa_decode(RtState *st, CUdeviceptr *p, RtFlashShape sh, char *errcode, char *errbuf, size_t errsz) {
+    RtFb128W4eReq req; RtFb128W4ePlan po = {0}; RtFlashB128State *bs;
+    if (!rt_fb128_prep(1, p, &sh, &req, &po) || !(bs = rt_fb128_ready(st, &req, &po))) return 0;
+    void *params[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &sh.sk, &sh.hq, &sh.hkv, &sh.scale};
+    bool g8 = po.groups == 8u;
+    return rt_fa_launch(st, g8 ? bs->fn_decode_gqa8 : bs->fn_decode_gqa16, (unsigned)po.gx, 1u, 1u, 256u, 1u, 0u, params,
+                        g8 ? "FlashDecode GQA-8 launch failed: %d" : "FlashDecode GQA-16 launch failed: %d", errcode, errbuf, errsz);
 }
+#else
+static inline int rt_flash_b128_try_bf16_fwd(RtState *st, CUdeviceptr *p, RtFlashShape sh, char *errcode, char *errbuf, size_t errsz) {
+    (void)st; (void)p; (void)sh; (void)errcode; (void)errbuf; (void)errsz;
+    return 0;
+}
+static inline int rt_flash_b128_try_gqa_decode(RtState *st, CUdeviceptr *p, RtFlashShape sh, char *errcode, char *errbuf, size_t errsz) {
+    return rt_flash_b128_try_bf16_fwd(st, p, sh, errcode, errbuf, errsz);
+}
+#endif
 
 static inline bool rt_flash_b128_ensure_fp8(RtState *st, char *errcode, char *errbuf, size_t errsz) {
 #ifndef ALIEN_ML_HAVE_GENERATED_PTX
@@ -334,21 +331,19 @@ static inline int rt_flash_b128_fp8_fwd_verb(RtState *st, char **a, int narg, ch
     CUdeviceptr pq = sl[0]->dev_ptr, pk = sl[1]->dev_ptr, pv = sl[2]->dev_ptr, p_o = sl[3]->dev_ptr, pl = sl[4] ? sl[4]->dev_ptr : 0;
     RtFlashB128State *bs = (RtFlashB128State *)st->flash_b128_state;
     if (is_bshd) {
-        const RtSm90WgmmaState *ws8 = (const RtSm90WgmmaState *)st->cu.sm90a_wgmma;
-        int64_t smlen = (int64_t)strnlen(st->sm_arch, sizeof(st->sm_arch));
-        int64_t rfl = 1 | (st->is_cuda ? 2 : 0) | (st->cu.loaded ? 4 : 0) | (st->cu.is_mock ? 8 : 0) |
-                      (causal ? 16 : 0) | (ws8 ? 32 : 0) | ((ws8 && ws8->initialized && ws8->has_sm90a) ? 64 : 0);
-        int64_t rt = w10_fl_fb128_fp8_route(rfl, Sq, Sk, 0, 0, (const uint8_t *)st->sm_arch, smlen);
-        if (rt == -2) return rt_fb128_err(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "FLASH_ATTN_FP8_FWD(bshd): requires Hopper sm_90a with Sq,Sk>=128");
-        if (rt == 1) {
+        const RtSm90WgmmaState *ws8; int64_t rt;
+        for (bool prepared = false;; prepared = true) {
+            ws8 = (const RtSm90WgmmaState *)st->cu.sm90a_wgmma;
+            int64_t rfl = 1 | (st->is_cuda ? 2 : 0) | (st->cu.loaded ? 4 : 0) | (st->cu.is_mock ? 8 : 0) |
+                          (causal ? 16 : 0) | (ws8 ? 32 : 0) | ((ws8 && ws8->initialized && ws8->has_sm90a) ? 64 : 0);
+            rt = w10_fl_fb128_fp8_route(rfl, Sq, Sk, 0, 0, (const uint8_t *)st->sm_arch, (int64_t)strnlen(st->sm_arch, sizeof(st->sm_arch)));
+            if (prepared || rt != 1) break;
             int cap_st = rt_cuda_capture_state(st);
             if (cap_st < 0) { st->poisoned = true; return rt_fb128_err(errcode, errbuf, errsz, "ERR_SESSION_POISONED", "FLASH_ATTN_FP8_FWD(bshd): CUDA capture query failed"); }
             if (cap_st > 0) { if (st->cu.is_capturing) rt_cgraph_mark_failed(st); return rt_fb128_err(errcode, errbuf, errsz, "ERR_CAPTURE", "FLASH_ATTN_FP8_FWD(bshd): call FLASH_ATTN_PREPARE before capture"); }
             rt_flash_sm90a_prepare(st);
-            ws8 = (const RtSm90WgmmaState *)st->cu.sm90a_wgmma;
-            rfl |= (ws8 ? 32 : 0) | ((ws8 && ws8->initialized && ws8->has_sm90a) ? 64 : 0);
-            rt = w10_fl_fb128_fp8_route(rfl, Sq, Sk, 0, 0, (const uint8_t *)st->sm_arch, smlen);
         }
+        if (rt == -2) return rt_fb128_err(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "FLASH_ATTN_FP8_FWD(bshd): requires Hopper sm_90a with Sq,Sk>=128");
         if (rt != 2) return rt_fb128_err(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "FLASH_ATTN_FP8_FWD(bshd): Hopper sm_90a FA3 unavailable");
         CUresult r8 = rt_cuda_sm90a_dense_bshd_attn_fp8_fwd(st, ws8, pq, pk, pv, p_o, pl, B, Sq, Sk, Hq, Hkv, qkf, vf, causal != 0);
         if (r8 == CUDA_SUCCESS) { sl[3]->flash_delta_ready = 0; if (sl[4]) sl[4]->flash_delta_ready = 0; st->cuda_launches++; return 1; }
@@ -390,13 +385,13 @@ static inline int rt_flash_b128_fp8_fwd_verb(RtState *st, char **a, int narg, ch
     }
     if (brt >= 4) {
         void *tparams[] = {&pv, &vt_ptr, &Sk};
-        if (rt_fb128_launch(st, bs->fn_fp8_vt, (unsigned)po.tgx, 4u, (unsigned)po.tgz, 32u, 8u, 0u, tparams,
-                            "FLASH_ATTN_FP8_FWD V transpose failed", 0, errcode, errbuf, errsz) < 0) return -1;
+        if (rt_fa_launch(st, bs->fn_fp8_vt, (unsigned)po.tgx, 4u, (unsigned)po.tgz, 32u, 8u, 0u, tparams,
+                         "FLASH_ATTN_FP8_FWD V transpose failed: %d", errcode, errbuf, errsz) < 0) return -1;
     }
     int groups = (int)po.groups;
     void *params[] = {&pq, &pk, &vt_ptr, &p_o, &pl, &Sq, &Sk, &Hq, &groups, &qkf, &vf, &causal};
-    return rt_fb128_launch(st, bs->fn_fp8_fwd, (unsigned)po.gx, (unsigned)po.gy, 1u, 256u, 1u, 32768u, params,
-                           "FLASH_ATTN_FP8_FWD launch failed", 0, errcode, errbuf, errsz);
+    return rt_fa_launch(st, bs->fn_fp8_fwd, (unsigned)po.gx, (unsigned)po.gy, 1u, 256u, 1u, 32768u, params,
+                        "FLASH_ATTN_FP8_FWD launch failed: %d", errcode, errbuf, errsz);
 }
 #endif
 

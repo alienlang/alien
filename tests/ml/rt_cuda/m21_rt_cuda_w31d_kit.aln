@@ -287,25 +287,30 @@
   ;; rt_kernel_ht_remove(rt, i).
   (def ht-remove! ((rt int) (i i64)) -> any (!io !ffi) (call-c-fn (c-fn (c-ptr i32) -> void) (cfn "rt_kernel_ht_remove") rt i))
 
-  ;; Low 32 bits of rt_kernel_identity_hash(ptx, k->name, k->bx, k->by, k->bz, 0, 0, NULL, k->code_sha).
-  (def identity-hash ((k int) (ptx bool)) -> i64 (!io !ffi)
-    (call-c-fn (c-fn (bool c-ptr u32 u32 u32 u32 i32 c-ptr c-ptr) -> u32) (cfn "rt_kernel_identity_hash")
-               ptx (faddr k "RtKernel.name") (fgeti k "RtKernel.bx") (fgeti k "RtKernel.by") (fgeti k "RtKernel.bz") 0 0 0 (faddr k "RtKernel.code_sha")))
+  ;; Low 32 bits of the FNV-1a state h after the n bytes at p. Multiplication and xor never carry high bits down, so the
+  ;; 64-bit prime 0x100000001b3 acts as 0x1b3.
+  (def- fnv-low32 ((h i64) (p int) (n i64)) -> i64 (!io !ffi)
+    (if (= n 0) h
+      (fnv-low32 (fxand (fx* (fxxor h (ffi-read-u8 p 0)) 435) 4294967295) (+ p 1) (- n 1))))
 
-  ;; FNV-1a prefix of the kernel identity through code_sha[0..62) via rt_fnv1a_bytes over the kernel's own fields, truncated to
-  ;; the low 32 bits (the bucket only depends on the low RT_KERNEL_HASH_MASK bits, which multiplication and xor preserve).
-  (def- prefix-hash ((k int) (ptx bool) (nlen i64)) -> i64 (!io !ffi)
-    (let* ((fnv (cfn "rt_fnv1a_bytes")) (pb (cell-new! (if ptx 1 0)))
-           (h0 (call-c-fn (c-fn (u64 c-ptr u64) -> u64) fnv 14695981039346656037 pb 1))
-           (h1 (call-c-fn (c-fn (u64 c-ptr u64) -> u64) fnv h0 (faddr k "RtKernel.name") (+ nlen 1)))
-           (h2 (call-c-fn (c-fn (u64 c-ptr u64) -> u64) fnv h1 (faddr k "RtKernel.bx") 4))
-           (h3 (call-c-fn (c-fn (u64 c-ptr u64) -> u64) fnv h2 (faddr k "RtKernel.by") 4))
-           (h4 (call-c-fn (c-fn (u64 c-ptr u64) -> u64) fnv h3 (faddr k "RtKernel.bz") 4))
-           (h5 (call-c-fn (c-fn (u64 c-ptr u64) -> u64) fnv h4 (faddr k "RtKernel.smem_bytes") 4))
-           (h6 (call-c-fn (c-fn (u64 c-ptr u64) -> u64) fnv h5 (faddr k "RtKernel.naliases") 4))
-           (h7 (call-c-fn (c-fn (u64 c-ptr u64) -> u32) fnv h6 (faddr k "RtKernel.code_sha") 62)))
-      (free! pb)
-      h7))
+  ;; Low 32 bits of the identity hash of kernel k (no aliases) through the first sha-n characters of its code_sha, in the order
+  ;; that the kernel table hashes them.
+  (def- key-hash ((k int) (ptx bool) (nlen i64) (sha-n i64)) -> i64 (!io !ffi)
+    (let* ((h0 (fxand (fx* (fxxor 2216829733 (if ptx 1 0)) 435) 4294967295))
+           (h1 (fnv-low32 h0 (faddr k "RtKernel.name") (+ nlen 1)))
+           (h2 (fnv-low32 h1 (faddr k "RtKernel.bx") 4))
+           (h3 (fnv-low32 h2 (faddr k "RtKernel.by") 4))
+           (h4 (fnv-low32 h3 (faddr k "RtKernel.bz") 4))
+           (h5 (fnv-low32 h4 (faddr k "RtKernel.smem_bytes") 4))
+           (h6 (fnv-low32 h5 (faddr k "RtKernel.naliases") 4)))
+      (fnv-low32 h6 (faddr k "RtKernel.code_sha") sha-n)))
+
+  ;; Length of the NUL-terminated string at p, from byte i on.
+  (def- cstr-end ((p int) (i i64)) -> i64 (!io !ffi) (if (= (ffi-read-u8 p i) 0) i (cstr-end p (+ i 1))))
+
+  ;; Low 32 bits of the whole identity hash of kernel k, which must have no aliases.
+  (def identity-hash ((k int) (ptx bool)) -> i64 (!io !ffi)
+    (key-hash k ptx (cstr-end (faddr k "RtKernel.name") 0) 64))
 
   ;; Searches s in [s, 65536) (the C order, both suffix bytes non-zero) for a 2-byte code_sha suffix whose bucket is target;
   ;; returns s or -1. Only the low mask bits of each FNV step matter, so the search runs on fixnums.
@@ -328,7 +333,7 @@
       (fset! k "RtKernel.by" 1)
       (fset! k "RtKernel.bz" 1)
       (ffi-write-bytes (faddr k "RtKernel.code_sha") 64 (s/repeat sha-ch 64))
-      (let ((s (find-suffix (prefix-hash k ptx (len name)) 0 mask (fxand 1099511628211 mask) target)))
+      (let ((s (find-suffix (key-hash k ptx (len name) 62) 0 mask (fxand 1099511628211 mask) target)))
         (if (< s 0)
           nil
           (progn (ffi-write-u8 (faddr k "RtKernel.code_sha") 62 (fxand s 255))

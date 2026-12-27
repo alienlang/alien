@@ -1,8 +1,8 @@
 #ifndef ALIEN_ML_RT_CUDA_FLASH_ATTN_H
 #define ALIEN_ML_RT_CUDA_FLASH_ATTN_H
 
-#if defined(ALIEN_ML_HAVE_GENERATED_PTX) && !defined(ALIEN_ML_HAVE_W4A_LEAVES)
-#error "rt_cuda_flash_attn.h requires -DALIEN_ML_HAVE_W4A_LEAVES + rt_cuda_flash_attn_leaves.o on PTX builds"
+#ifndef ALIEN_ML_HAVE_W4A_LEAVES
+#error "rt_cuda_flash_attn.h requires -DALIEN_ML_HAVE_W4A_LEAVES + rt_cuda_flash_attn_leaves.o"
 #endif
 #ifndef ALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES
 #error "rt_cuda_flash_attn.h requires -DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES and rt_w10_flash_leaves.o"
@@ -22,11 +22,6 @@
 #include <stddef.h>
 
 static void rt_cgraph_mark_failed(RtState *st);
-
-typedef struct {
-    int b, hq, hkv, sq, sk, d, causal, bshd, accum;
-    float scale;
-} RtFlashShape;
 
 typedef struct {
     uint64_t dev_ptr; int64_t numel; uint64_t nbytes, alloc_bytes, slot_id; uint32_t dtype, flags;
@@ -129,7 +124,6 @@ static inline bool rt_fa_err(char *ec, char *eb, size_t es, const char *code, co
     strcpy(ec, code); snprintf(eb, es, "%s", msg); return false;
 }
 
-#ifdef ALIEN_ML_HAVE_W4A_LEAVES
 extern int64_t w4a_fa_train_smem(int64_t fn);
 extern int64_t w4a_fa_f32_smem(int64_t d);
 extern int64_t w4a_fa_det_smem(int64_t fn);
@@ -187,47 +181,27 @@ static inline CUresult (*rt_fa_get_set_attr(const RtState *st))(CUfunction, int,
 
 static bool rt_splitk_prepare(RtState *st, char *errcode, char *errbuf, size_t errsz);
 
-static bool rt_cuda_flash_prepare(RtState *st, char *errcode, char *errbuf, size_t errsz) {
-    if (st->cu.flash.mod) {
-        if (!st->cu.sm90a_wgmma && !st->cu.sm90a_tried) rt_flash_sm90a_prepare(st);
-        (void)rt_fa4_sm100_prepare(st);
-        return true;
-    }
-    int64_t pg = w10_fl_fa_prepare_gate(st->is_cuda, st->cu.loaded, st->cu.is_mock, rt_fa_sm_num(st), st->cu.is_capturing);
-    if (pg != 0)
-        return rt_fa_err(errcode, errbuf, errsz, pg == -1 ? "ERR_NO_CUDA" : (pg == -2 ? "ERR_UNSUPPORTED" : "ERR_INVALID_ARG"),
-                         pg == -1 ? "FlashAttention requires a CUDA session"
-                         : (pg == -2 ? "FlashAttention requires a physical sm_80 or later device"
-                                     : "run FLASH_ATTN_PREPARE before CUDA Graph capture"));
-#ifndef ALIEN_ML_HAVE_GENERATED_PTX
-    return rt_fa_err(errcode, errbuf, errsz, "ERR_NO_CUDA", "FlashAttention built without generated PTX overlay");
-#else
-    CUmodule mod = NULL;
-    CUresult r = st->cu.cuModuleLoadDataEx(&mod, RT_CUDA_FLASH_PTX, 0, NULL, NULL);
-    if (r != CUDA_SUCCESS || !mod) {
-        strcpy(errcode, "ERR_CUDA"); snprintf(errbuf, errsz, "cuModuleLoadDataEx(FlashAttention) failed: %d", r); return false;
-    }
-    const char *dtypes[] = {"f32", "bf16"};
-    const int dims[] = {32, 64, 128};
-    char name[64];
-    for (int t = 0; t < 2; ++t) {
-        snprintf(name, sizeof(name), "s3_flash_delta_%s", dtypes[t]);
-        if ((r = st->cu.cuModuleGetFunction(&st->cu.flash.delta[t], mod, name)) != CUDA_SUCCESS) goto load_failed;
-        for (int d = 0; d < 3; ++d) {
-            const char *prefix[] = {"flash_fwd_", "flash_decode_", "s3_flash_dq_", "s3_flash_dkv_"};
-            const char *dsep[] = {"_d", "_d", "_", "_"};
-            CUfunction *fn[] = {&st->cu.flash.fwd[t][d], &st->cu.flash.decode[t][d], &st->cu.flash.dq[t][d], &st->cu.flash.dkv[t][d]};
-            for (int k = 0; k < 4; ++k) {
-                snprintf(name, sizeof(name), "%s%s%s%d", prefix[k], dtypes[t], dsep[k], dims[d]);
-                if ((r = st->cu.cuModuleGetFunction(fn[k], mod, name)) != CUDA_SUCCESS) goto load_failed;
-            }
-        }
-    }
+#ifdef ALIEN_ML_HAVE_GENERATED_PTX
+/* Loads the FlashAttention module and sets up its training kernels. Not inlined: its kernel table must not share a frame with
+ * the buffers of the optional modules. */
+RT_NOINLINE static bool rt_cuda_flash_load(RtState *st, char *errcode, char *errbuf, size_t errsz) {
+    /* For f32, then bf16: the delta kernel, then forward, decode, dQ and dK/dV for each head dimension. */
+    static const char *const names[26] = {
+        "s3_flash_delta_f32", "flash_fwd_f32_d32", "flash_decode_f32_d32", "s3_flash_dq_f32_32", "s3_flash_dkv_f32_32",
+        "flash_fwd_f32_d64", "flash_decode_f32_d64", "s3_flash_dq_f32_64", "s3_flash_dkv_f32_64",
+        "flash_fwd_f32_d128", "flash_decode_f32_d128", "s3_flash_dq_f32_128", "s3_flash_dkv_f32_128",
+        "s3_flash_delta_bf16", "flash_fwd_bf16_d32", "flash_decode_bf16_d32", "s3_flash_dq_bf16_32", "s3_flash_dkv_bf16_32",
+        "flash_fwd_bf16_d64", "flash_decode_bf16_d64", "s3_flash_dq_bf16_64", "s3_flash_dkv_bf16_64",
+        "flash_fwd_bf16_d128", "flash_decode_bf16_d128", "s3_flash_dq_bf16_128", "s3_flash_dkv_bf16_128"};
+    static const int dims[] = {32, 64, 128};
+    CUmodule mod = NULL; CUfunction f[26]; CUresult r = st->cu.cuModuleLoadDataEx(&mod, RT_CUDA_FLASH_PTX, 0, NULL, NULL);
+    if (!rt_cu_module_fns(st, r, &mod, names, 26, f, "cuModuleLoadDataEx(FlashAttention) failed: %d",
+                          "cuModuleGetFunction(%s) failed: %d", errcode, errbuf, errsz)) return false;
     CUresult (*set_attr)(CUfunction, int, int) = rt_fa_get_set_attr(st);
     for (int d = 0; d < 3; ++d) {
         int bytes = rt_cuda_flash_f32_smem(dims[d]);
         if (bytes <= 49152) continue;
-        r = set_attr ? set_attr(st->cu.flash.fwd[0][d], 8, bytes) : (CUresult)801;
+        r = set_attr ? set_attr(f[1 + 4 * d], 8, bytes) : (CUresult)801;
         if (r != CUDA_SUCCESS) {
             snprintf(errbuf, errsz, "cuFuncSetAttribute(flash_fwd_f32_d%d, %d B shared) failed: %d", dims[d], bytes, r);
             goto unload_err;
@@ -244,6 +218,22 @@ static bool rt_cuda_flash_prepare(RtState *st, char *errcode, char *errbuf, size
         }
     }
     st->cu.flash.mod = mod;
+    for (int t = 0; t < 2; ++t) {
+        const CUfunction *q = &f[13 * t];
+        st->cu.flash.delta[t] = *q++;
+        for (int d = 0; d < 3; ++d) {
+            st->cu.flash.fwd[t][d] = *q++; st->cu.flash.decode[t][d] = *q++; st->cu.flash.dq[t][d] = *q++; st->cu.flash.dkv[t][d] = *q++;
+        }
+    }
+    return true;
+unload_err:
+    st->cu.cuModuleUnload(mod);
+    strcpy(errcode, "ERR_CUDA"); return false;
+}
+
+/* Loads the modules that FlashAttention can do without. */
+RT_NOINLINE static void rt_cuda_flash_prepare_optional(RtState *st) {
+    CUresult (*set_attr)(CUfunction, int, int) = rt_fa_get_set_attr(st);
     if (!st->cu.flash.bwd_v2_mod && RT_FLASH_BWD_V2_PTX[0] != '\0') {
         CUmodule vm = NULL; CUfunction vf0 = NULL, vf1 = NULL;
         if (st->cu.cuModuleLoadDataEx(&vm, RT_FLASH_BWD_V2_PTX, 0, NULL, NULL) == CUDA_SUCCESS && vm &&
@@ -256,26 +246,28 @@ static bool rt_cuda_flash_prepare(RtState *st, char *errcode, char *errbuf, size
     }
     { char ec[32] = {0}, eb[256] = {0}; rt_splitk_prepare(st, ec, eb, sizeof(eb)); }
     rt_flash_sm90a_prepare(st); (void)rt_flash_b128_ensure_bf16(st); (void)rt_fa4_sm100_prepare(st);
-    return true;
-load_failed:
-    snprintf(errbuf, errsz, "cuModuleGetFunction(%s) failed: %d", name, r);
-unload_err:
-    st->cu.cuModuleUnload(mod); memset(&st->cu.flash, 0, sizeof(st->cu.flash));
-    strcpy(errcode, "ERR_CUDA"); return false;
-#endif
 }
+#endif
 
-static bool rt_cuda_flash_launch(RtState *st, CUfunction fn, const char *phase,
-                                 unsigned int gx, unsigned int gy, unsigned int threads, unsigned int smem,
-                                 void **params, char *errcode, char *errbuf, size_t errsz) {
-    CUresult r = st->cu.cuLaunchKernel(fn, gx, gy, 1, threads, 1, 1, smem, st->cu.stream, params, NULL);
-    if (r != CUDA_SUCCESS) {
-        rt_cgraph_mark_failed(st);
-        strcpy(errcode, "ERR_CUDA"); snprintf(errbuf, errsz, "FlashAttention %s launch failed: %d", phase, r);
-        return false;
+static bool rt_cuda_flash_prepare(RtState *st, char *errcode, char *errbuf, size_t errsz) {
+    if (st->cu.flash.mod) {
+        if (!st->cu.sm90a_wgmma && !st->cu.sm90a_tried) rt_flash_sm90a_prepare(st);
+        (void)rt_fa4_sm100_prepare(st);
+        return true;
     }
-    st->cuda_launches++;
+    int64_t pg = w10_fl_fa_prepare_gate(st->is_cuda, st->cu.loaded, st->cu.is_mock, rt_fa_sm_num(st), st->cu.is_capturing);
+    if (pg != 0)
+        return rt_fa_err(errcode, errbuf, errsz, pg == -1 ? "ERR_NO_CUDA" : (pg == -2 ? "ERR_UNSUPPORTED" : "ERR_INVALID_ARG"),
+                         pg == -1 ? "FlashAttention requires a CUDA session"
+                         : (pg == -2 ? "FlashAttention requires a physical sm_80 or later device"
+                                     : "run FLASH_ATTN_PREPARE before CUDA Graph capture"));
+#ifndef ALIEN_ML_HAVE_GENERATED_PTX
+    return rt_fa_err(errcode, errbuf, errsz, "ERR_NO_CUDA", "FlashAttention built without generated PTX overlay");
+#else
+    if (!rt_cuda_flash_load(st, errcode, errbuf, errsz)) return false;
+    rt_cuda_flash_prepare_optional(st);
     return true;
+#endif
 }
 
 static bool rt_splitk_prepare(RtState *st, char *errcode, char *errbuf, size_t errsz) {
@@ -350,23 +342,15 @@ static bool rt_splitk_ensure_scratch(RtState *st, int ns, int B, int Hkv, int G,
     return true;
 }
 
-static inline bool rt_fa_launch_checked(RtState *st, CUfunction fn, unsigned gx, unsigned gy, unsigned thr,
-                                        void **args, const char *tag, int g, char *ec, char *eb, size_t es) {
-    CUresult r = st->cu.cuLaunchKernel(fn, gx, gy, 1, thr, 1, 1, 0, st->cu.stream, args, NULL);
-    if (r == CUDA_SUCCESS) return true;
-    if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
-    strcpy(ec, "ERR_CUDA");
-    if (g > 0) snprintf(eb, es, "tc_gqa%d %s launch: %d", g, tag, (int)r);
-    else snprintf(eb, es, "splitk %s launch: %d", tag, (int)r);
-    return false;
+/* Device pointers of a forward request in rt_fa_launch parameter order: Q, K, V, O, LSE, norm (0 without a norm slot). */
+static inline void rt_fa_fwd_ptrs(RtSlot *const *s, CUdeviceptr p[6]) {
+    static const uint8_t role[6] = {RT_FLASH_Q, RT_FLASH_K, RT_FLASH_V, RT_FLASH_O, RT_FLASH_LSE, RT_FLASH_NORM};
+    for (int i = 0; i < 6; ++i) p[i] = s[role[i]] ? s[role[i]]->dev_ptr : 0;
 }
 
-static inline int rt_fa_try_sm90a_fwd(RtState *st, RtSlot *const *s, RtFlashShape sh, CUdeviceptr norm,
-                                      const char *tag, char *ec, char *eb, size_t es) {
-    CUresult r90 = rt_cuda_sm90a_dense_bshd_attn_fwd(
-        st, (const RtSm90WgmmaState *)st->cu.sm90a_wgmma, s[RT_FLASH_Q]->dev_ptr, s[RT_FLASH_K]->dev_ptr,
-        s[RT_FLASH_V]->dev_ptr, s[RT_FLASH_O]->dev_ptr, s[RT_FLASH_LSE]->dev_ptr, norm,
-        sh.b, sh.sq, sh.sk, sh.hq, sh.hkv, sh.scale, (sh.causal ? 1 : 0) | (sh.d == 64 ? 2 : 0));
+static inline int rt_fa_try_sm90a_fwd(RtState *st, const CUdeviceptr *p, RtFlashShape sh, const char *tag, char *ec, char *eb, size_t es) {
+    CUresult r90 = rt_cuda_sm90a_dense_bshd_attn_fwd(st, (const RtSm90WgmmaState *)st->cu.sm90a_wgmma, p[0], p[1], p[2], p[3], p[4], p[5],
+                                                     sh.b, sh.sq, sh.sk, sh.hq, sh.hkv, sh.scale, (sh.causal ? 1 : 0) | (sh.d == 64 ? 2 : 0));
     if (r90 == CUDA_SUCCESS) { st->cuda_launches++; return 1; }
     if (st->cu.is_capturing && r90 != RT_SM90_CUDA_INELIGIBLE) {
         rt_cgraph_mark_failed(st); strcpy(ec, "ERR_CUDA");
@@ -375,19 +359,28 @@ static inline int rt_fa_try_sm90a_fwd(RtState *st, RtSlot *const *s, RtFlashShap
     return 0;
 }
 
-static bool rt_cuda_flash_fwd(RtState *st, RtSlot *const *s, RtFlashShape shape,
+/* Reduces the partial results of a split decode. The pair counts as two launches, or as none when this one fails. */
+static inline bool rt_splitk_reduce(RtState *st, CUfunction fn, unsigned gx, unsigned bx, void **args, const char *fail_fmt,
+                                    char *ec, char *eb, size_t es) {
+    if (rt_fa_launch(st, fn, gx, 1, 1, bx, 1, 0, args, fail_fmt, ec, eb, es) < 0) { st->cuda_launches--; return false; }
+    if (st->cu.is_capturing) st->cu.splitk.used_in_cgraph = true;
+    return true;
+}
+
+/* Not inlined: the dispatcher must not pay for this frame on every request. */
+RT_NOINLINE static bool rt_cuda_flash_fwd(RtState *st, RtSlot *const *s, RtFlashShape shape,
                               char *errcode, char *errbuf, size_t errsz) {
     if (st->cu.splitk.force_gqa8_tc == 0) {
         const char *fg = getenv("ALIEN_ML_FORCE_GQA8_TC"), *sp = getenv("ALIEN_ML_FA_GQA_DECODE");
         st->cu.splitk.force_gqa8_tc = (int8_t)w10_fl_fa_fwd_force_flags(
             (const uint8_t *)fg, fg ? (int64_t)strnlen(fg, 2u) : 0, (const uint8_t *)sp, sp ? (int64_t)strnlen(sp, 2u) : 0);
     }
-    uint64_t qkv_or = (uint64_t)s[RT_FLASH_Q]->dev_ptr | (uint64_t)s[RT_FLASH_K]->dev_ptr | (uint64_t)s[RT_FLASH_V]->dev_ptr;
+    CUdeviceptr p[6]; rt_fa_fwd_ptrs(s, p);
+    uint64_t qkv_or = (uint64_t)p[0] | (uint64_t)p[1] | (uint64_t)p[2];
     RtFaFwdIn fin = {
         rt_fa_sm_num(st), st->cu.splitk.sm_count, st->cu.xform_sm_count, st->cu.splitk.force_gqa8_tc,
         st->cu.splitk.gqa8_mod ? 1 : 0, st->cu.sm90a_wgmma ? 1 : 0,
-        s[RT_FLASH_Q]->dtype == DT_BF16 ? 1 : 0, s[RT_FLASH_NORM] ? 1 : 0,
-        qkv_or | (uint64_t)s[RT_FLASH_O]->dev_ptr, qkv_or
+        s[RT_FLASH_Q]->dtype == DT_BF16 ? 1 : 0, s[RT_FLASH_NORM] ? 1 : 0, qkv_or | (uint64_t)p[3], qkv_or
     };
     RtFaFwdOut fo = {0};
     (void)w4a_fa_plan_fwd((const uint8_t *)&shape, (int64_t)sizeof(shape),
@@ -405,17 +398,13 @@ static bool rt_cuda_flash_fwd(RtState *st, RtSlot *const *s, RtFlashShape shape,
                 if (errbuf && errsz > 0) errbuf[0] = '\0';
                 ns = 1;
             }
-            unsigned sk_u = (unsigned)shape.sk, ns_u = (unsigned)ns;
             CUdeviceptr so = ns > 1 ? st->cu.splitk.scratch_O : 0, sm = ns > 1 ? st->cu.splitk.scratch_M : 0, sl = ns > 1 ? st->cu.splitk.scratch_S : 0;
-            void *a1[] = {&s[RT_FLASH_Q]->dev_ptr, &s[RT_FLASH_K]->dev_ptr, &s[RT_FLASH_V]->dev_ptr,
-                          &s[RT_FLASH_O]->dev_ptr, &s[RT_FLASH_LSE]->dev_ptr, &so, &sm, &sl, &sk_u, &ns_u, &shape.scale};
-            if (!rt_fa_launch_checked(st, fn_p1, ns_u, (unsigned)(shape.b * shape.hkv), 64, a1, "p1", groups, errcode, errbuf, errsz)) return false;
-            if (ns > 1) {
-                void *a2[] = {&so, &sm, &sl, &s[RT_FLASH_O]->dev_ptr, &s[RT_FLASH_LSE]->dev_ptr, &ns_u};
-                if (!rt_fa_launch_checked(st, st->cu.splitk.gqa8_p2, (unsigned)(shape.b * shape.hq), 1, 128, a2, "p2", groups, errcode, errbuf, errsz)) return false;
-                if (st->cu.is_capturing) st->cu.splitk.used_in_cgraph = true;
-                st->cuda_launches += 2;
-            } else st->cuda_launches += 1;
+            void *a1[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &so, &sm, &sl, &shape.sk, &ns, &shape.scale};
+            void *a2[] = {&so, &sm, &sl, &p[3], &p[4], &ns};
+            if (rt_fa_launch(st, fn_p1, (unsigned)ns, (unsigned)(shape.b * shape.hkv), 1, 64, 1, 0, a1,
+                             groups == 16 ? "tc_gqa16 p1 launch: %d" : "tc_gqa8 p1 launch: %d", errcode, errbuf, errsz) < 0) return false;
+            if (ns > 1 && !rt_splitk_reduce(st, st->cu.splitk.gqa8_p2, (unsigned)(shape.b * shape.hq), 128, a2,
+                                            groups == 16 ? "tc_gqa16 p2 launch: %d" : "tc_gqa8 p2 launch: %d", errcode, errbuf, errsz)) return false;
             if (groups == 16) st->cu.splitk.gqa16_launches++;
             return true;
         }
@@ -423,43 +412,23 @@ static bool rt_cuda_flash_fwd(RtState *st, RtSlot *const *s, RtFlashShape shape,
     if ((fo.flags & 8) && rt_splitk_prepare(st, errcode, errbuf, errsz) &&
         rt_splitk_ensure_scratch(st, (int)fo.sk_ns, shape.b, shape.hkv, groups, shape.d, errcode, errbuf, errsz)) {
         int ns = (int)fo.sk_ns;
-        CUdeviceptr lse_ptr = s[RT_FLASH_LSE]->dev_ptr;
-        void *a1[] = {&s[RT_FLASH_Q]->dev_ptr, &s[RT_FLASH_K]->dev_ptr, &s[RT_FLASH_V]->dev_ptr,
-                      &st->cu.splitk.scratch_O, &st->cu.splitk.scratch_M, &st->cu.splitk.scratch_S,
+        void *a1[] = {&p[0], &p[1], &p[2], &st->cu.splitk.scratch_O, &st->cu.splitk.scratch_M, &st->cu.splitk.scratch_S,
                       &shape.sk, &shape.hq, &ns, &shape.scale};
-        void *a2[] = {&st->cu.splitk.scratch_O, &st->cu.splitk.scratch_M, &st->cu.splitk.scratch_S,
-                      &s[RT_FLASH_O]->dev_ptr, &lse_ptr, &ns, &shape.hq};
-        if (!rt_fa_launch_checked(st, st->cu.splitk.p1[fo.sk_di][fo.sk_gi], (unsigned)ns, (unsigned)(shape.b * shape.hkv), 256, a1, "p1", 0, errcode, errbuf, errsz) ||
-            !rt_fa_launch_checked(st, st->cu.splitk.p2[fo.sk_di][fo.sk_gi], (unsigned)(shape.b * shape.hq), 1, 256, a2, "p2", 0, errcode, errbuf, errsz))
-            return false;
-        if (st->cu.is_capturing) st->cu.splitk.used_in_cgraph = true;
-        st->cuda_launches += 2;
-        return true;
+        void *a2[] = {&st->cu.splitk.scratch_O, &st->cu.splitk.scratch_M, &st->cu.splitk.scratch_S, &p[3], &p[4], &ns, &shape.hq};
+        return rt_fa_launch(st, st->cu.splitk.p1[fo.sk_di][fo.sk_gi], (unsigned)ns, (unsigned)(shape.b * shape.hkv), 1, 256, 1, 0, a1,
+                            "splitk p1 launch: %d", errcode, errbuf, errsz) > 0 &&
+               rt_splitk_reduce(st, st->cu.splitk.p2[fo.sk_di][fo.sk_gi], (unsigned)(shape.b * shape.hq), 256, a2,
+                                "splitk p2 launch: %d", errcode, errbuf, errsz);
     }
-    if (fo.flags & 16) {
-        int r90 = rt_fa_try_sm90a_fwd(st, s, shape, s[RT_FLASH_NORM] ? s[RT_FLASH_NORM]->dev_ptr : 0, "forward", errcode, errbuf, errsz);
-        if (r90 != 0) return r90 > 0;
-    }
-    if (fo.flags & 32) {
-        int rc = rt_flash_b128_try_gqa_decode(st, s[RT_FLASH_Q]->dev_ptr, s[RT_FLASH_K]->dev_ptr, s[RT_FLASH_V]->dev_ptr,
-                                              s[RT_FLASH_O]->dev_ptr, s[RT_FLASH_LSE]->dev_ptr, shape.b, shape.hq, shape.hkv,
-                                              shape.sk, shape.d, shape.scale, shape.causal, shape.bshd, errcode, errbuf, errsz);
-        if (rc != 0) return rc > 0;
-    }
-    if (fo.flags & 64) {
-        int rc = rt_flash_b128_try_bf16_fwd(st, s[RT_FLASH_Q]->dev_ptr, s[RT_FLASH_K]->dev_ptr, s[RT_FLASH_V]->dev_ptr,
-                                            s[RT_FLASH_O]->dev_ptr, s[RT_FLASH_LSE]->dev_ptr, (CUdeviceptr)0,
-                                            shape.b, shape.hq, shape.hkv, shape.sq, shape.sk, shape.d,
-                                            shape.scale, shape.causal, shape.bshd, errcode, errbuf, errsz);
-        if (rc != 0) return rc > 0;
-    }
-    CUfunction fn = decode ? st->cu.flash.decode[t][d] : st->cu.flash.fwd[t][d];
-    CUdeviceptr norm = s[RT_FLASH_NORM] ? s[RT_FLASH_NORM]->dev_ptr : 0;
-    void *params[] = {&s[RT_FLASH_Q]->dev_ptr, &s[RT_FLASH_K]->dev_ptr, &s[RT_FLASH_V]->dev_ptr,
-                      &s[RT_FLASH_O]->dev_ptr, &s[RT_FLASH_LSE]->dev_ptr, &shape.sq, &shape.sk,
-                      &shape.hq, &groups, &shape.scale, &shape.causal, &norm, &shape.bshd};
-    return rt_cuda_flash_launch(st, fn, "forward", (unsigned)fo.def_gx, (unsigned)fo.def_gy,
-                                (unsigned)fo.def_threads, (unsigned)fo.def_smem, params, errcode, errbuf, errsz);
+    int rc = (fo.flags & 16) ? rt_fa_try_sm90a_fwd(st, p, shape, "forward", errcode, errbuf, errsz) : 0;
+    if (rc == 0 && (fo.flags & 32)) rc = rt_flash_b128_try_gqa_decode(st, p, shape, errcode, errbuf, errsz);
+    if (rc == 0 && (fo.flags & 64)) rc = rt_flash_b128_try_bf16_fwd(st, p, shape, errcode, errbuf, errsz);
+    if (rc != 0) return rc > 0;
+    void *params[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &shape.sq, &shape.sk, &shape.hq, &groups, &shape.scale, &shape.causal,
+                      &p[5], &shape.bshd};
+    return rt_fa_launch(st, decode ? st->cu.flash.decode[t][d] : st->cu.flash.fwd[t][d], (unsigned)fo.def_gx, (unsigned)fo.def_gy, 1,
+                        (unsigned)fo.def_threads, 1, (unsigned)fo.def_smem, params, "FlashAttention forward launch failed: %d",
+                        errcode, errbuf, errsz) > 0;
 }
 
 static void rt_flash_record_delta(RtSlot *ds, RtDtype dt, RtFlashShape shape, const RtSlot *o, const RtSlot *dout) {
@@ -529,31 +498,17 @@ static bool rt_cuda_flash_train_fwd_exec(RtState *st, RtSlot *const *s, RtFlashS
     if (w10_fl_fa_plan_train_fwd((const uint8_t *)&shape, (int64_t)sizeof(shape), ieee ? 1 : 0,
                                  st->cu.sm90a_wgmma ? 1 : 0, (uint8_t *)&tp, (int64_t)sizeof(tp)) != 0)
         return rt_fa_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid FlashAttention train forward plan");
-    if (tp.flags & 1) {
-        int r90 = rt_fa_try_sm90a_fwd(st, s, shape, s[RT_FLASH_NORM]->dev_ptr, "training forward", errcode, errbuf, errsz);
-        if (r90 != 0) return r90 > 0;
-    }
-    if (tp.flags & 2) {
-        int rc = rt_flash_b128_try_bf16_fwd(st, s[RT_FLASH_Q]->dev_ptr, s[RT_FLASH_K]->dev_ptr, s[RT_FLASH_V]->dev_ptr,
-                                            s[RT_FLASH_O]->dev_ptr, s[RT_FLASH_LSE]->dev_ptr, s[RT_FLASH_NORM]->dev_ptr,
-                                            shape.b, shape.hq, shape.hkv, shape.sq, shape.sk, shape.d,
-                                            shape.scale, shape.causal, shape.bshd, errcode, errbuf, errsz);
-        if (rc != 0) return rc > 0;
-    }
+    CUdeviceptr p[6]; rt_fa_fwd_ptrs(s, p);
+    int rc = (tp.flags & 1) ? rt_fa_try_sm90a_fwd(st, p, shape, "training forward", errcode, errbuf, errsz) : 0;
+    if (rc == 0 && (tp.flags & 2)) rc = rt_flash_b128_try_bf16_fwd(st, p, shape, errcode, errbuf, errsz);
+    if (rc != 0) return rc > 0;
     CUfunction fn = NULL;
     if (!rt_flash_train_fn(st, (int)tp.fid, &fn, errcode, errbuf, errsz)) return false;
     int groups = (int)tp.groups;
-    void *params[] = {&s[RT_FLASH_Q]->dev_ptr, &s[RT_FLASH_K]->dev_ptr, &s[RT_FLASH_V]->dev_ptr,
-                      &s[RT_FLASH_O]->dev_ptr, &s[RT_FLASH_LSE]->dev_ptr, &s[RT_FLASH_NORM]->dev_ptr,
-                      &shape.sq, &shape.sk, &shape.hq, &groups, &shape.scale, &shape.causal};
-    return rt_cuda_flash_launch(st, fn, ieee ? "IEEE forward" : "training forward",
-                                (unsigned)tp.gx, (unsigned)tp.gy, 128, (unsigned)tp.smem,
-                                params, errcode, errbuf, errsz);
-}
-
-static bool rt_cuda_flash_ieee_fwd(RtState *st, RtSlot *const *s, RtFlashShape shape,
-                                   char *errcode, char *errbuf, size_t errsz) {
-    return rt_cuda_flash_train_fwd_exec(st, s, shape, true, errcode, errbuf, errsz);
+    void *params[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &shape.sq, &shape.sk, &shape.hq, &groups, &shape.scale, &shape.causal};
+    return rt_fa_launch(st, fn, (unsigned)tp.gx, (unsigned)tp.gy, 1, 128, 1, (unsigned)tp.smem, params,
+                        ieee ? "FlashAttention IEEE forward launch failed: %d" : "FlashAttention training forward launch failed: %d",
+                        errcode, errbuf, errsz) > 0;
 }
 
 static bool rt_cuda_flash_train_fwd(RtState *st, RtSlot *const *s, RtFlashShape shape,
@@ -561,7 +516,8 @@ static bool rt_cuda_flash_train_fwd(RtState *st, RtSlot *const *s, RtFlashShape 
     return rt_cuda_flash_train_fwd_exec(st, s, shape, false, errcode, errbuf, errsz);
 }
 
-static bool rt_cuda_flash_bwd(RtState *st, RtSlot *const *s, RtFlashShape shape, bool train, bool ieee,
+/* Not inlined: the dispatcher must not pay for this frame on every request. */
+RT_NOINLINE static bool rt_cuda_flash_bwd(RtState *st, RtSlot *const *s, RtFlashShape shape, bool train, bool ieee,
                               char *errcode, char *errbuf, size_t errsz) {
     RtDtype dtype = s[RT_FLASH_Q]->dtype;
     RtSlot *delta = s[RT_FLASH_DELTA];
@@ -596,10 +552,11 @@ static bool rt_cuda_flash_bwd(RtState *st, RtSlot *const *s, RtFlashShape shape,
     if (plan.step[0].kind == FA_BWD_PREP && !rt_flash_train_fn(st, RT_FLASH_TRAIN_PREP, &fn[FA_BWD_PREP], errcode, errbuf, errsz))
         return false;
     if (!train || !shape.accum) delta->flash_delta_ready = 0;
-    const char *names[FA_BWD_NKINDS] = {
-        [FA_BWD_DELTA] = "delta", [FA_BWD_PREP] = "fused backward prologue", [FA_BWD_S3_DQ] = "dQ",
-        [FA_BWD_S3_KV] = "dK/dV", [FA_BWD_FUSED] = ieee ? "IEEE backward" : "fused backward",
-        [FA_BWD_DET_KV] = "deterministic dK / dV", [FA_BWD_DET_DQ] = "deterministic dQ"};
+    static const char *const fail[FA_BWD_NKINDS] = {
+        [FA_BWD_DELTA] = "FlashAttention delta launch failed: %d", [FA_BWD_PREP] = "FlashAttention fused backward prologue launch failed: %d",
+        [FA_BWD_S3_DQ] = "FlashAttention dQ launch failed: %d", [FA_BWD_S3_KV] = "FlashAttention dK/dV launch failed: %d",
+        [FA_BWD_FUSED] = "FlashAttention fused backward launch failed: %d", [FA_BWD_DET_KV] = "FlashAttention deterministic dK / dV launch failed: %d",
+        [FA_BWD_DET_DQ] = "FlashAttention deterministic dQ launch failed: %d"};
     bool ok = true, used_fa4 = false, prior_write = false;
     for (int64_t i = 0; ok && i < n; ++i) {
         RtFaBwdStep *step = &plan.step[i];
@@ -616,8 +573,9 @@ static bool rt_cuda_flash_bwd(RtState *st, RtSlot *const *s, RtFlashShape shape,
             }
             void *args[15];
             for (size_t j = 0; j < 15; ++j) args[j] = &step->args[j];
-            ok = rt_cuda_flash_launch(st, fn[kind], names[kind], (unsigned)step->gx, (unsigned)step->gy,
-                                      (unsigned)step->bx, (unsigned)step->smem, args, errcode, errbuf, errsz);
+            ok = rt_fa_launch(st, fn[kind], (unsigned)step->gx, (unsigned)step->gy, 1, (unsigned)step->bx, 1, (unsigned)step->smem, args,
+                              ieee && kind == FA_BWD_FUSED ? "FlashAttention IEEE backward launch failed: %d" : fail[kind],
+                              errcode, errbuf, errsz) > 0;
         }
         if (ok) prior_write = true;
     }
@@ -757,39 +715,10 @@ RT_NOINLINE static int rt_cuda_flash_try_dispatch(RtState *st, const char *verb,
     for (int i = 0; i < RT_FLASH_NSLOTS; ++i)
         if (s[i] && i != RT_FLASH_DELTA && rt_cuda_flash_writes(bwd, i)) s[i]->flash_delta_ready = 0;
     bool ok = bwd ? rt_cuda_flash_bwd(st, s, shape, (ofl & 64u) != 0, kind == 5u, errcode, errbuf, errsz)
-                  : kind == 4u ? rt_cuda_flash_ieee_fwd(st, s, shape, errcode, errbuf, errsz)
+                  : kind == 4u ? rt_cuda_flash_train_fwd_exec(st, s, shape, true, errcode, errbuf, errsz)
                   : kind == 6u ? rt_cuda_flash_train_fwd(st, s, shape, errcode, errbuf, errsz)
                                : rt_cuda_flash_fwd(st, s, shape, errcode, errbuf, errsz);
     return ok ? 1 : -1;
 }
-#else
-static inline bool rt_fa_no_cuda(char *errcode, char *errbuf, size_t errsz) {
-    if (errcode) strcpy(errcode, "ERR_NO_CUDA");
-    if (errbuf && errsz > 0) snprintf(errbuf, errsz, "FlashAttention requires -DALIEN_ML_HAVE_W4A_LEAVES + rt_cuda_flash_attn_leaves.o");
-    return false;
-}
-static inline void rt_flash_sm90a_prepare(RtState *st) { (void)st; }
-static inline bool rt_cuda_flash_fwd(RtState *st, RtSlot *const *s, RtFlashShape sh, char *ec, char *eb, size_t es) {
-    (void)st; (void)s; (void)sh; return rt_fa_no_cuda(ec, eb, es);
-}
-static inline bool rt_cuda_flash_train_fwd(RtState *st, RtSlot *const *s, RtFlashShape sh, char *ec, char *eb, size_t es) {
-    (void)st; (void)s; (void)sh; return rt_fa_no_cuda(ec, eb, es);
-}
-static inline bool rt_cuda_flash_capture_slots(RtState *st, const uint64_t *h, int n, char *ec, char *eb, size_t es) {
-    (void)h;
-    if (!st || !st->cu.is_capturing || n <= 0) return true;
-    return rt_fa_no_cuda(ec, eb, es);
-}
-static inline bool rt_cuda_flash_validate_graph_slots(RtState *st, const RtCudaGraph *cg, char *ec, char *eb, size_t es) {
-    (void)st; (void)cg; return rt_fa_no_cuda(ec, eb, es);
-}
-static inline int rt_cuda_flash_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
-                                             char *errcode, char *errbuf, size_t errsz) {
-    (void)st; (void)toks; (void)ntoks;
-    if (strncmp(verb, "FLASH_ATTN_", 11) != 0) return 0;
-    (void)rt_fa_no_cuda(errcode, errbuf, errsz);
-    return -1;
-}
-#endif
 
 #endif /* ALIEN_ML_RT_CUDA_FLASH_ATTN_H */
