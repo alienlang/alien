@@ -1,0 +1,187 @@
+;;; Image geometry cases for win64_geom_color_viz_parity_test.aln: separable resampling in
+;;; every mode, up and down and on awkward ratios, affine and perspective warps under each
+;;; border, BT.709, HSV and CIE Lab color, and histograms. The kernels run through vector
+;;; fused multiply-add on both targets, which is exactly where a pixel could round the other
+;;; way, so every image appears whole and every parallel result has to match one thread on
+;;; work that passes the pool thresholds. Convolution, features and codecs stay with the
+;;; media suite.
+
+(import result :as res)
+(import vision.vision_core :as vc)
+(import vision.vision_geom :as vg)
+(import gv_show :as w)
+
+;; Integers from i to n by d.
+(def- steps ((i i64) (n i64) (d i64)) -> (list i64) (if (fx> i n) nil (cons i (steps (fx+ i d) n d))))
+
+;; Each input beside its result.
+(def- over ((f (fn (i64) any)) (xs (list i64))) -> (list any)
+  (if (null xs) nil (cons (vec (car xs) (f (car xs))) (over f (cdr xs)))))
+
+;; A gray image as its size and every pixel, or its error.
+(def- gray ((x (res/Result vc/GrayImg str))) -> any
+  (match x ((res/Ok g) (vec (vc/grayimg-w g) (vc/grayimg-h g) (w/u8-hex (vc/grayimg-data g)))) ((res/Err e) (res/Err e))))
+
+;; A color image the same way.
+(def- rgba ((x (res/Result vc/RgbaImg str))) -> any
+  (match x ((res/Ok g) (vec (vc/rgbaimg-w g) (vc/rgbaimg-h g) (w/u8-hex (vc/rgbaimg-data g)))) ((res/Err e) (res/Err e))))
+
+;; A scene with gradients, edges, a disc and noise, so no kernel sees only smooth input.
+(def- scene-bytes ((w0 i64) (h0 i64) (i i64) (b !u8-vec)) -> u8-vec
+  (if (fx>= i (u8-vec-len b)) b
+    (let* ((x (fxmod i w0)) (y (fx/ i w0)) (dx (fx- x (fxshr w0 1))) (dy (fx- y (fxshr h0 1)))
+           (v (cond ((fx< (fx+ (fx* dx dx) (fx* dy dy)) 900) (fx+ 200 (fxmod (fx* x 7) 40)))
+                    ((fx= (fxmod (fx+ (fxshr x 3) (fxshr y 3)) 2) 0) (fxand (fx+ (fx* x 3) (fx* y 5)) 255))
+                    (t (fxand (fx+ (fx* i 37) (fxshr i 4)) 255)))))
+      (scene-bytes w0 h0 (fx+ i 1) (u8-vec-set b i v)))))
+
+;; The scene at one size.
+(def- scene ((w0 i64) (h0 i64)) -> vc/GrayImg (w/must (vc/vision-gray-new w0 h0 (scene-bytes w0 h0 0 (u8-vec-make (fx* w0 h0) 0)))))
+
+;; A color scene whose channels move differently. Alpha is 255 unless asked otherwise,
+;; because HSV and Lab have nowhere to keep it.
+(def- color-bytes ((w0 i64) (i i64) (alpha i64) (b !u8-vec)) -> u8-vec
+  (if (fx>= i (fx/ (u8-vec-len b) 4)) b
+    (let* ((x (fxmod i w0)) (y (fx/ i w0)) (o (fxshl i 2)))
+      (color-bytes w0 (fx+ i 1) alpha
+        (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b o (fxand (fx+ (fx* x 9) (fx* y 2)) 255)) (fx+ o 1) (fxand (fx+ (fx* y 11) x) 255))
+          (fx+ o 2) (fxand (fx+ (fx* i 29) 80) 255)) (fx+ o 3) (if (fx< alpha 0) (fxand (fx+ 60 (fx* i 13)) 255) alpha))))))
+
+;; The color scene at one size.
+(def- color-scene ((w0 i64) (h0 i64) (alpha i64)) -> vc/RgbaImg
+  (w/must (vc/vision-rgba-new w0 h0 (color-bytes w0 0 alpha (u8-vec-make (fx* 4 (fx* w0 h0)) 0)))))
+
+;; Every resampling mode.
+(def- modes () -> (list vg/ResampleMode) (list (vg/interp-nearest) (vg/interp-bilinear) (vg/interp-bicubic) (vg/interp-mitchell) (vg/interp-lanczos3)))
+
+;; One resize per mode.
+(def- resized ((xs (list vg/ResampleMode)) (g vc/GrayImg) (w0 i64) (h0 i64)) -> (list any)
+  (if (null xs) nil (cons (vec (car xs) (gray (vg/vision-resize g w0 h0 (car xs)))) (resized (cdr xs) g w0 h0))))
+
+;; Resampling down with anti-aliasing support, up, sideways, to one pixel and from one
+;; pixel, in gray and in color.
+(def- resampling () -> str
+  (let ((g (scene 160 120)) (c (color-scene 96 72 -1)))
+    (cat (w/line "resize down" (resized (modes) g 63 47))
+      (w/line "resize up" (resized (modes) (scene 37 29) 101 79))
+      (w/line "resize sideways" (list (gray (vg/vision-resize g 320 31 'lanczos3)) (gray (vg/vision-resize g 17 240 'bicubic))
+          (gray (vg/vision-resize g 160 120 'mitchell)) (gray (vg/vision-resize g 1 1 'lanczos3)) (gray (vg/vision-resize g 1 90 'bilinear))
+          (gray (vg/vision-resize (w/must (vc/vision-gray-new 1 1 (w/u8s (bytes-byte 173)))) 23 17 'lanczos3))
+          (gray (vg/vision-resize (scene 3 2) 47 31 'bicubic))))
+      (w/line "resize color" (list (rgba (vg/vision-resize-rgba c 41 31 'nearest)) (rgba (vg/vision-resize-rgba c 41 31 'bilinear))
+          (rgba (vg/vision-resize-rgba c 41 31 'bicubic)) (rgba (vg/vision-resize-rgba c 41 31 'mitchell)) (rgba (vg/vision-resize-rgba c 41 31 'lanczos3))
+          (rgba (vg/vision-resize-rgba (color-scene 31 23 -1) 83 61 'lanczos3))))
+      (w/line "resize constant" (let ((k (w/must (vc/vision-gray-new 40 30 (u8-vec-make 1200 173)))))
+        (list (gray (vg/vision-resize k 63 51 'lanczos3)) (gray (vg/vision-resize k 13 9 'bicubic)) (gray (vg/vision-resize k 40 30 'nearest)))))
+      (w/line "resize refused" (list (gray (vg/vision-resize g 0 10 'bilinear)) (gray (vg/vision-resize g 10 -1 'bilinear))
+          (gray (vg/vision-resize g 100000 100000 'bilinear)) (gray (vg/vision-resize-opts g 80 60 'lanczos3 (vc/vision-limits 64 64 2048 4)))
+          (rgba (vg/vision-resize-rgba c 0 0 'nearest)))))))
+
+;; A matrix from its entries.
+(def- mat ((xs (list f64))) -> f64-vec (f64-vec-from-list xs))
+
+;; Affine and perspective warps: rotation, shear, reflection and a keystone, under each
+;; border, with singular and non-finite matrices refused.
+(def- warps () -> str
+  (let* ((g (scene 160 120)) (rot (mat (list 0.8660254 -0.5 34.0 0.5 0.8660254 -18.0))) (shear (mat (list 1.0 0.4 -12.0 -0.25 1.1 8.0)))
+         (key (mat (list 1.05 0.08 2.0 -0.04 0.96 1.5 0.0005 0.0002 1.0))))
+    (cat (w/line "affine borders" (list (gray (vg/vision-warp-affine g rot 150 110 'zero)) (gray (vg/vision-warp-affine g rot 150 110 'clamp))
+          (gray (vg/vision-warp-affine g rot 150 110 'reflect)) (gray (vg/vision-warp-affine g shear 170 90 'reflect))))
+      (w/line "affine shapes" (list (gray (vg/vision-warp-affine g (mat (list -1.0 0.0 159.0 0.0 -1.0 119.0)) 160 120 'zero))
+          (gray (vg/vision-warp-affine g (mat (list 2.5 0.0 -60.0 0.0 0.4 20.0)) 180 80 'clamp))
+          (gray (vg/vision-warp-affine g (mat (list 0.13 0.02 5.0 0.01 0.11 4.0)) 48 36 'zero))
+          (gray (vg/vision-warp-affine g (mat (list 1.0 0.0 5.5 0.0 1.0 -3.25)) 160 120 'zero))))
+      (w/line "perspective" (list (gray (vg/vision-warp-perspective g key 160 120 'zero)) (gray (vg/vision-warp-perspective g key 160 120 'clamp))
+          (gray (vg/vision-warp-perspective g key 160 120 'reflect))
+          (gray (vg/vision-warp-perspective g (mat (list 1.4 0.2 -20.0 0.1 1.2 -10.0 0.002 -0.001 1.0)) 150 110 'zero))
+          (gray (vg/vision-warp-perspective g (mat (list 0.7 -0.1 24.0 -0.05 0.8 12.0 -0.001 0.0015 1.0)) 170 130 'reflect))))
+      (w/line "warp refused" (list (gray (vg/vision-warp-affine g (mat (list 1.0 2.0 0.0 2.0 4.0 0.0)) 80 60 'zero))
+          (gray (vg/vision-warp-affine g (mat (list 0.0 0.0 0.0 0.0 0.0 0.0)) 80 60 'zero))
+          (gray (vg/vision-warp-affine g (mat (list (f64 "nan") 0.0 0.0 0.0 1.0 0.0)) 80 60 'zero))
+          (gray (vg/vision-warp-affine g (mat (list (f64 "inf") 0.0 0.0 0.0 1.0 0.0)) 80 60 'zero))
+          (gray (vg/vision-warp-affine g (mat (list 1.0 0.0 0.0)) 80 60 'zero)) (gray (vg/vision-warp-affine g rot 0 60 'zero))
+          (gray (vg/vision-warp-perspective g (mat (list 1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0)) 80 60 'zero))
+          (gray (vg/vision-warp-perspective g (mat (list 1.0 0.0 0.0 0.0 1.0 0.0)) 80 60 'zero))
+          (gray (vg/vision-warp-perspective-opts g key 80 60 'zero (vc/vision-limits 64 64 2048 4))))))))
+
+;; One color through HSV and Lab and back, as exact floats.
+(def- pixel ((r0 i64) (g0 i64) (b0 i64)) -> any
+  (bind ((h f64) (s f64) (v f64)) (vg/rgb-to-hsv-px r0 g0 b0)
+    (bind ((r1 i64) (g1 i64) (b1 i64)) (vg/hsv-to-rgb-px h s v)
+      (bind ((l f64) (a f64) (bb f64)) (vg/rgb-to-lab-px r0 g0 b0)
+        (bind ((r2 i64) (g2 i64) (b2 i64)) (vg/lab-to-rgb-px l a bb) (vec (vec h s v r1 g1 b1) (vec l a bb r2 g2 b2)))))))
+
+;; Color spaces over a cube and over whole images, with values outside the gamut on the
+;; way back, where the cube roots and transfer functions do their hardest work.
+(def- color () -> str
+  (let* ((c (color-scene 32 24 255)) (hsv (w/must (vg/vision-rgb-to-hsv c))) (lab (w/must (vg/vision-rgb-to-lab c))))
+    (cat (w/line "color cube" (over (lambda ((r0 i64)) -> any (over (lambda ((g0 i64)) -> any (over (lambda ((b0 i64)) -> any (pixel r0 g0 b0)) (steps 0 255 85))) (steps 0 255 51))) (list 0 1 64 128 254 255)))
+      (w/line "color gray" (over (lambda ((v i64)) -> any (pixel v v v)) (steps 0 255 15)))
+      (w/line "hsv outside" (over (lambda ((h i64)) -> any (bind ((r0 i64) (g0 i64) (b0 i64)) (vg/hsv-to-rgb-px (f64 h) 1.4 1.2)
+          (bind ((r1 i64) (g1 i64) (b1 i64)) (vg/hsv-to-rgb-px (f64 h) -0.5 0.5) (vec r0 g0 b0 r1 g1 b1)))) (steps -180 720 45)))
+      (w/line "lab outside" (over (lambda ((a i64)) -> any (over (lambda ((b i64)) -> any (bind ((r0 i64) (g0 i64) (b0 i64)) (vg/lab-to-rgb-px 55.0 (f64 a) (f64 b))
+            (vec r0 g0 b0))) (steps -150 150 50))) (steps -150 150 50)))
+      (w/line "bt709" (vec (gray (vg/vision-rgb-to-gray c)) (rgba (vg/vision-gray-to-rgba (scene 37 29)))))
+      (w/line "hsv image" (vec hsv (rgba (vg/vision-hsv-to-rgb 32 24 hsv))))
+      (w/line "lab image" (vec lab (rgba (vg/vision-lab-to-rgb 32 24 lab))))
+      (w/line "color refused" (list (rgba (vg/vision-hsv-to-rgb 32 24 (f64-vec-make 10 0.5))) (rgba (vg/vision-lab-to-rgb 0 24 lab))
+          (gray (vg/vision-rgb-to-gray (vc/make-rgbaimg 10 10 (u8-vec-make 12 0)))) (rgba (vg/vision-gray-to-rgba (vc/make-grayimg 10 10 (u8-vec-make 12 0)))))))))
+
+;; Histograms, equalization, Otsu on scenes with and without a valley, thresholds at the
+;; ends, and the core image checks and border mapping under all of it.
+(def- histograms () -> str
+  (let* ((g (scene 160 120)) (bim (w/must (vc/vision-gray-new 64 64 (bimodal 64 0 (u8-vec-make 4096 40))))))
+    (cat (w/line "histogram" (vec (vg/vision-histogram g) (vg/vision-histogram bim) (vg/vision-histogram (w/must (vc/vision-gray-zeros 9 7)))))
+      (w/line "equalized" (list (gray (vg/vision-hist-eq g)) (gray (vg/vision-hist-eq bim))
+          (gray (vg/vision-hist-eq (w/must (vc/vision-gray-new 40 30 (u8-vec-make 1200 173))))) (gray (vg/vision-hist-eq (scene 37 29)))))
+      (w/line "otsu" (list (vg/vision-otsu-threshold g) (vg/vision-otsu-threshold bim) (vg/vision-otsu-threshold (scene 37 29))
+          (vg/vision-otsu-threshold (w/must (vc/vision-gray-zeros 9 7))) (vg/vision-otsu-threshold (w/must (vc/vision-gray-new 40 30 (u8-vec-make 1200 173))))))
+      (w/line "thresholds" (list (gray (vg/vision-threshold g 0)) (gray (vg/vision-threshold g 127)) (gray (vg/vision-threshold g 254))
+          (gray (vg/vision-threshold g 255)) (gray (vg/vision-threshold g -9)) (gray (vg/vision-threshold bim 100))))
+      (w/line "image core" (let ((d (vc/vision-default-limits)))
+        (vec (list (vc/visionlimits-max-width d) (vc/visionlimits-max-height d) (vc/visionlimits-max-pixels d) (vc/visionlimits-max-kernel-radius d))
+          (vc/vision-check-gray-dims 160 120 d) (vc/vision-check-gray-dims 0 120 d) (vc/vision-check-rgba-dims 100000 100000 d)
+          (vc/vision-check-radius 8 d 64) (vc/vision-check-radius -1 d 64) (vc/vision-check-radius 999 d 64)
+          (over (lambda ((i i64)) -> any (vec (vc/border-idx i 10 (vc/border-clamp)) (vc/border-idx i 10 (vc/border-reflect)) (vc/border-idx i 10 (vc/border-zero))
+              (vc/border-idx i 1 (vc/border-reflect)))) (steps -25 35 5))
+          (list (vc/vision-gray-at g 10 10) (vc/vision-gray-at g -1 0) (vc/vision-gray-at g 999 999) (vc/vision-gray-equal? g g) (vc/vision-gray-equal? g bim)
+            (vc/vision-rgba-at (color-scene 8 8 255) 3 2 1) (vc/vision-rgba-at (color-scene 8 8 255) 3 2 9))
+          (gray (vc/vision-gray-zeros 7 5)) (rgba (vc/vision-rgba-zeros 7 5))
+          (gray (vc/vision-gray-new 10 10 (u8-vec-make 12 0))) (rgba (vc/vision-rgba-new 10 10 (u8-vec-make 12 0)))))))))
+
+;; A bright square on a dark ground, for Otsu.
+(def- bimodal ((w0 i64) (i i64) (b !u8-vec)) -> u8-vec
+  (if (fx>= i (u8-vec-len b)) b
+    (let ((x (fxmod i w0)) (y (fx/ i w0)))
+      (bimodal w0 (fx+ i 1) (if (and (fx>= x 16) (fx< x 48) (fx>= y 16) (fx< y 48)) (u8-vec-set b i 210) b)))))
+
+;; Geometry that is known outright. Identity warps and constant images have to come back
+;; untouched, HSV and Lab have to round-trip every pixel, a histogram has to count the
+;; image, and each parallel entry point gets work past its pool threshold.
+(def- known () -> str
+  (let* ((g (scene 160 120)) (c (color-scene 64 48 255)) (big (scene 200 160))
+         (rot (mat (list 0.8660254 -0.5 34.0 0.5 0.8660254 -18.0))) (key (mat (list 1.05 0.08 2.0 -0.04 0.96 1.5 0.0005 0.0002 1.0))))
+    (cat (w/check "affine identity" (vc/vision-gray-equal? g (w/must (vg/vision-warp-affine g (mat (list 1.0 0.0 0.0 0.0 1.0 0.0)) 160 120 'zero))) t)
+      (w/check "perspective identity" (vc/vision-gray-equal? g (w/must (vg/vision-warp-perspective g (mat (list 1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0)) 160 120 'clamp))) t)
+      (w/check "translation shifts" (vc/vision-gray-at (w/must (vg/vision-warp-affine g (mat (list 1.0 0.0 5.0 0.0 1.0 3.0)) 160 120 'zero)) 15 13) (vc/vision-gray-at g 10 10))
+      (w/check "constant stays constant" (vc/vision-gray-equal? (w/must (vc/vision-gray-new 63 51 (u8-vec-make 3213 173)))
+          (w/must (vg/vision-resize (w/must (vc/vision-gray-new 40 30 (u8-vec-make 1200 173))) 63 51 'lanczos3))) t)
+      (w/check "equalization keeps a constant" (vc/vision-gray-equal? (w/must (vc/vision-gray-new 40 30 (u8-vec-make 1200 173)))
+          (w/must (vg/vision-hist-eq (w/must (vc/vision-gray-new 40 30 (u8-vec-make 1200 173)))))) t)
+      (w/check "hsv round trip" (vc/vision-rgba-equal? c (w/must (vg/vision-hsv-to-rgb 64 48 (w/must (vg/vision-rgb-to-hsv c))))) t)
+      (w/check "lab round trip" (vc/vision-rgba-equal? c (w/must (vg/vision-lab-to-rgb 64 48 (w/must (vg/vision-rgb-to-lab c))))) t)
+      (w/check "white luma" (vc/vision-gray-at (w/must (vg/vision-rgb-to-gray (w/must (vc/vision-rgba-new 1 1 (w/u8s (cat (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255))))))) 0 0) 255)
+      (w/check "histogram counts the image" (i64-vec-sum (w/must (vg/vision-histogram g))) 19200)
+      (w/check "otsu splits the square" (let ((t0 (w/must (vg/vision-otsu-threshold (w/must (vc/vision-gray-new 64 64 (bimodal 64 0 (u8-vec-make 4096 40))))))))
+          (and (fx>= t0 40) (fx< t0 210))) t)
+      (w/check "parallel nearest" (vc/vision-gray-equal? (w/must (vg/vision-resize big 256 192 'nearest)) (w/must (vg/vision-resize-par big 256 192 'nearest))) t)
+      (w/check "parallel lanczos" (vc/vision-gray-equal? (w/must (vg/vision-resize big 256 192 'lanczos3)) (w/must (vg/vision-resize-par big 256 192 'lanczos3))) t)
+      (w/check "parallel bicubic down" (vc/vision-gray-equal? (w/must (vg/vision-resize big 173 131 'bicubic)) (w/must (vg/vision-resize-par big 173 131 'bicubic))) t)
+      (w/check "parallel color" (vc/vision-rgba-equal? (w/must (vg/vision-resize-rgba (color-scene 160 120 -1) 256 192 'mitchell))
+          (w/must (vg/vision-resize-rgba-par (color-scene 160 120 -1) 256 192 'mitchell))) t)
+      (w/check "parallel affine" (vc/vision-gray-equal? (w/must (vg/vision-warp-affine big rot 256 192 'reflect)) (w/must (vg/vision-warp-affine-par big rot 256 192 'reflect))) t)
+      (w/check "parallel perspective" (vc/vision-gray-equal? (w/must (vg/vision-warp-perspective big key 256 192 'zero)) (w/must (vg/vision-warp-perspective-par big key 256 192 'zero))) t))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (resampling) (warps) (color) (histograms) (known))))

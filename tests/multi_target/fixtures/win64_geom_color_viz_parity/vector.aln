@@ -1,0 +1,303 @@
+;;; Vector graphics cases for win64_geom_color_viz_parity_test.aln: paths with every curve
+;;; and arc, flattened edges and subpaths as their exact floats, analytic-coverage fills in
+;;; both winding rules, gradients in every spread, strokes with every cap, join and dash,
+;;; clips, parallel rendering, and SVG documents from shapes and defs to hostile input.
+;;; Every canvas appears as all of its pixels. PNG encoding belongs to the media suite, so
+;;; nothing here encodes one.
+
+(import raster :as r)
+(import raster_math :as m)
+(import raster_path :as rp)
+(import result :as res)
+(import svg :as svg)
+(import svg_parse :as sp)
+(import gv_show :as w)
+
+;; A color as its channels.
+(def- col ((c r/Color)) -> any (vec (r/color-r c) (r/color-g c) (r/color-b c) (r/color-a c)))
+
+;; A canvas as its size, clip and every pixel.
+(def- canvas ((c r/Canvas)) -> any
+  (let ((k (r/canvas-clip c)))
+    (vec (r/canvas-width c) (r/canvas-height c) (vec (r/cliprect-x0 k) (r/cliprect-y0 k) (r/cliprect-x1 k) (r/cliprect-y1 k)) (w/u8-hex (r/canvas-pixels c)))))
+
+;; A canvas result, or its error.
+(def- drawn ((x (res/Result r/Canvas str))) -> any (match x ((res/Ok c) (canvas c)) ((res/Err e) (res/Err e))))
+
+;; One path command with every number it carries.
+(def- cmd ((c rp/PathCmd)) -> any
+  (match c ((rp/PMove x y) (vec "M" x y)) ((rp/PLine x y) (vec "L" x y)) ((rp/PQuad a b x y) (vec "Q" a b x y))
+    ((rp/PCubic a b d e x y) (vec "C" a b d e x y)) ((rp/PArc a b d e f x y) (vec "A" a b d e f x y)) ((rp/PClose) (vec "Z"))))
+
+;; Path commands as views.
+(def- cmds ((xs (list rp/PathCmd))) -> (list any) (if (null xs) nil (cons (cmd (car xs)) (cmds (cdr xs)))))
+
+;; A path as its count and commands.
+(def- path ((p r/Path)) -> any (vec (r/path-count p) (cmds (r/path-cmds p))))
+
+;; Bounds, edges and subpaths of one path, with the flattened floats whole. Flattening is
+;; where a tolerance that lands a hair differently changes how many segments there are.
+(def- flat ((p r/Path)) -> any
+  (let ((lim (r/raster-default-limits)))
+    (vec (match (r/path-bounds p lim) ((res/Ok b) (vec (r/bounds-valid b) (r/bounds-min-x b) (r/bounds-min-y b) (r/bounds-max-x b) (r/bounds-max-y b))) ((res/Err e) e))
+      (match (r/path-flatten-edges p 0.15 lim) ((res/Ok d) (vec (r/edges-count d) (rp/edges-data d))) ((res/Err e) e))
+      (match (r/path-flatten-edges p 2.5 lim) ((res/Ok d) (vec (r/edges-count d) (rp/edges-data d))) ((res/Err e) e))
+      (match (rp/path-flatten-subpaths p 0.5 lim) ((res/Ok ss) (subs ss)) ((res/Err e) e)))))
+
+;; Subpaths with their coordinates whole.
+(def- subs ((xs (list rp/Subpath))) -> (list any)
+  (if (null xs) nil (cons (vec (rp/subpath-n (car xs)) (rp/subpath-closed (car xs)) (rp/subpath-xs (car xs)) (rp/subpath-ys (car xs))) (subs (cdr xs)))))
+
+;; A five-pointed star, whose middle changes with the winding rule.
+(def- star ((cx f64) (cy f64) (rad f64)) -> r/Path
+  (r/path-polygon (r/path-empty)
+    (list (cons cx (f64- cy rad)) (cons (f64+ cx (f64* rad 0.5878)) (f64+ cy (f64* rad 0.8090))) (cons (f64- cx (f64* rad 0.9511)) (f64- cy (f64* rad 0.3090)))
+      (cons (f64+ cx (f64* rad 0.9511)) (f64- cy (f64* rad 0.3090))) (cons (f64- cx (f64* rad 0.5878)) (f64+ cy (f64* rad 0.8090))))))
+
+;; Paths built every way, transformed, appended and stroke-expanded, beside their
+;; flattenings. All four arc flag pairs appear, with radii that are too small to reach.
+(def- paths () -> str
+  (let* ((curve (r/path-close (r/path-cubic-to (r/path-quad-to (r/path-line-to (r/path-move-to (r/path-empty) 2.5 30.25) 14.0 4.0) 26.5 -6.0 38.0 12.5) 50.0 30.0 20.0 44.0 6.0 38.0)))
+         (arcs (list (r/path-arc-to (r/path-move-to (r/path-empty) 10.0 30.0) 18.0 9.0 30.0 nil nil 46.0 30.0)
+                 (r/path-arc-to (r/path-move-to (r/path-empty) 10.0 30.0) 18.0 9.0 30.0 nil t 46.0 30.0)
+                 (r/path-arc-to (r/path-move-to (r/path-empty) 10.0 30.0) 18.0 9.0 30.0 t nil 46.0 30.0)
+                 (r/path-arc-to (r/path-move-to (r/path-empty) 10.0 30.0) 18.0 9.0 30.0 t t 46.0 30.0)
+                 (r/path-arc-to (r/path-move-to (r/path-empty) 0.0 0.0) 1.0 1.0 0.0 nil t 60.0 40.0)
+                 (r/path-arc-to (r/path-move-to (r/path-empty) 5.0 5.0) 0.0 9.0 0.0 nil t 40.0 5.0))))
+    (cat (w/line "path shapes" (list (path (r/path-empty)) (path (r/path-rect (r/path-empty) 1.5 2.5 30.0 20.0)) (path (r/path-rounded-rect (r/path-empty) 2.0 3.0 44.0 30.0 9.0 6.0))
+          (path (r/path-rounded-rect (r/path-empty) 2.0 3.0 20.0 10.0 99.0 99.0)) (path (r/path-circle (r/path-empty) 24.0 18.0 15.5)) (path (r/path-ellipse (r/path-empty) 24.0 18.0 20.0 7.0))
+          (path (r/path-line (r/path-empty) -5.0 40.0 60.0 -5.0)) (path (r/path-polyline (r/path-empty) (list (cons 1.0 2.0) (cons 9.5 20.25) (cons 30.0 3.0))))
+          (path (star 24.0 24.0 20.0)) (path curve) (path (r/path-append (r/path-circle (r/path-empty) 12.0 12.0 9.0) curve))
+          (path (r/path-transform curve (m/mat-mul (m/mat-translate 6.0 -2.0) (m/mat-mul (m/mat-rotate-deg 37.5) (m/mat-scale 1.5 0.6)))))))
+      (w/line "flattened curve" (flat curve))
+      (w/line "flattened circle" (flat (r/path-circle (r/path-empty) 24.25 18.5 15.5)))
+      (w/line "flattened arcs" (flat-all arcs))
+      (w/line "flattened star" (flat (star 24.0 24.0 20.0)))
+      (w/line "stroke outlines" (list
+          (match (r/stroke-path (r/path-line (r/path-empty) 4.0 20.0 52.0 20.0) (r/stroke-style 6.0 'round 'round 4.0 nil 0.0) (r/raster-default-limits)) ((res/Ok p) (path p)) ((res/Err e) e))
+          (match (r/stroke-path (r/path-polyline (r/path-empty) (list (cons 4.0 36.0) (cons 28.0 6.0) (cons 32.0 36.0) (cons 54.0 10.0))) (r/stroke-style 5.0 'square 'miter 1.5 (list 7.0 4.0) 2.5) (r/raster-default-limits)) ((res/Ok p) (path p)) ((res/Err e) e))
+          (match (r/stroke-path curve (r/stroke-default) (r/raster-default-limits)) ((res/Ok p) (vec (r/path-count p) (flat p))) ((res/Err e) e))))
+      (w/line "limits" (let ((lim (r/raster-limits 64 64 1000 40 60)) (d (r/raster-default-limits)))
+        (vec (list (r/rasterlimits-max-width d) (r/rasterlimits-max-height d) (r/rasterlimits-max-pixels d) (r/rasterlimits-max-segments d) (r/rasterlimits-max-edges d))
+          (r/raster-check-canvas-dims 48 36 lim) (r/raster-check-canvas-dims 0 36 lim) (r/raster-check-canvas-dims 65 36 lim) (r/raster-check-canvas-dims 64 64 lim)
+          (r/raster-check-canvas-dims -1 -1 lim) (drawn (r/canvas-new-limits 64 64 lim)) (drawn (r/canvas-new 0 0))
+          (match (r/path-flatten-edges (r/path-circle (r/path-empty) 24.0 18.0 15.0) 0.01 lim) ((res/Ok x) (r/edges-count x)) ((res/Err e) e))
+          (match (r/stroke-path curve (r/stroke-style 4.0 'round 'round 4.0 (list 1.0 1.0) 0.0) lim) ((res/Ok p) (r/path-count p)) ((res/Err e) e))))))))
+
+;; Flattenings of several paths.
+(def- flat-all ((xs (list r/Path))) -> (list any) (if (null xs) nil (cons (flat (car xs)) (flat-all (cdr xs)))))
+
+;; Gradient stops with alpha, out of order and repeated, as a hostile document gives them.
+(def- stops () -> (list r/GradStop)
+  (list (r/grad-stop 0.0 (r/rgba 255 0 0 128)) (r/grad-stop 0.35 (r/rgb 20 200 120)) (r/grad-stop 0.35 (r/rgb 250 220 30))
+    (r/grad-stop 0.8 (r/rgba 30 60 240 200)) (r/grad-stop 1.0 (r/rgba 10 10 40 255))))
+
+;; Fills: exact coverage on and off the pixel grid, both winding rules on a donut and a
+;; star, every gradient spread, degenerate gradients, alpha over alpha, and clips.
+(def- fills () -> str
+  (let* ((lim (r/raster-default-limits)) (clear (r/rgba 0 0 0 0)) (donut (r/path-circle (r/path-circle (r/path-empty) 28.0 24.0 20.0) 28.0 24.0 10.0))
+         (full (r/path-rect (r/path-empty) 0.0 0.0 56.0 40.0)))
+    (cat (w/line "coverage" (drawn (r/canvas-render-scene 56 44 clear (list
+            (r/DrawFill (r/path-rect (r/path-empty) 4.0 4.0 16.0 12.0) 'nonzero (r/paint-solid (r/rgb 255 0 0)) nil)
+            (r/DrawFill (r/path-rect (r/path-empty) 24.25 5.5 10.5 10.0) 'nonzero (r/paint-solid (r/rgb 0 200 0)) nil)
+            (r/DrawFill (r/path-polygon (r/path-empty) (list (cons 4.0 40.0) (cons 28.0 20.0) (cons 52.0 40.0))) 'nonzero (r/paint-solid (r/rgba 0 0 255 160)) nil)
+            (r/DrawFill (r/path-circle (r/path-empty) 44.3 12.7 8.9) 'nonzero (r/paint-solid (r/rgba 255 160 0 200)) nil)) lim)))
+      (w/line "winding" (list (drawn (r/canvas-render-scene 56 48 clear (list (r/DrawFill donut 'evenodd (r/paint-solid (r/rgb 255 0 0)) nil)
+              (r/DrawFill (star 28.0 24.0 12.0) 'evenodd (r/paint-solid (r/rgba 0 160 220 190)) nil)) lim))
+          (drawn (r/canvas-render-scene 56 48 clear (list (r/DrawFill donut 'nonzero (r/paint-solid (r/rgb 255 0 0)) nil)
+              (r/DrawFill (star 28.0 24.0 12.0) 'nonzero (r/paint-solid (r/rgba 0 160 220 190)) nil)) lim))))
+      (w/line "gradients" (list (drawn (r/canvas-render-scene 56 40 (r/rgb 240 240 240) (list (r/DrawFill full 'nonzero (r/paint-linear 4.0 2.0 44.0 34.0 (stops) 'pad) nil)) lim))
+          (drawn (r/canvas-render-scene 56 40 (r/rgb 240 240 240) (list (r/DrawFill full 'nonzero (r/paint-linear 10.0 20.0 30.0 20.0 (stops) 'repeat) nil)) lim))
+          (drawn (r/canvas-render-scene 56 40 (r/rgb 240 240 240) (list (r/DrawFill full 'nonzero (r/paint-linear 10.0 6.0 30.0 26.0 (stops) 'reflect) nil)) lim))
+          (drawn (r/canvas-render-scene 56 40 clear (list (r/DrawFill full 'nonzero (r/paint-radial 28.0 20.0 24.0 18.0 12.0 (stops) 'pad) nil)) lim))
+          (drawn (r/canvas-render-scene 56 40 clear (list (r/DrawFill full 'nonzero (r/paint-radial 28.0 20.0 9.0 28.0 20.0 (stops) 'repeat) nil)) lim))
+          (drawn (r/canvas-render-scene 32 24 clear (list (r/DrawFill (r/path-rect (r/path-empty) 0.0 0.0 32.0 24.0) 'nonzero (r/paint-radial 16.0 12.0 0.0 16.0 12.0 (stops) 'pad) nil)
+              (r/DrawFill (r/path-rect (r/path-empty) 2.0 2.0 12.0 8.0) 'nonzero (r/paint-linear 8.0 6.0 8.0 6.0 (stops) 'pad) nil)
+              (r/DrawFill (r/path-rect (r/path-empty) 18.0 12.0 12.0 8.0) 'nonzero (r/paint-linear -1.0e200 0.0 1.0e200 0.0 (stops) 'pad) nil)) lim))))
+      (w/line "clips and alpha" (let ((base (w/must (r/canvas-render-scene 56 44 (r/rgb 30 30 60) (list
+              (r/DrawFill (r/path-circle (r/path-empty) 28.0 22.0 20.0) 'nonzero (r/paint-solid (r/rgba 255 80 40 128)) (r/clip-rect 10 6 40 34))
+              (r/DrawFill full 'nonzero (r/paint-solid (r/rgba 40 200 255 90)) (r/clip-rect 30 0 56 20))
+              (r/DrawFill full 'nonzero (r/paint-solid (r/rgb 0 0 0)) (r/clip-rect 40 40 10 10))) lim))))
+        (vec (canvas base) (drawn (r/canvas-fill-path (r/canvas-set-clip base (r/clip-rect 4 4 24 24)) (star 28.0 22.0 20.0) 'nonzero (r/paint-solid (r/rgb 250 220 30))))
+          (canvas (r/canvas-clear (r/canvas-clear-clip base) (r/rgba 9 8 7 6))) (col (r/canvas-pixel-at base 28 22)) (col (r/canvas-pixel-at base -1 99)))))
+      (w/line "colors" (list (col (r/rgba 300 -5 128 999)) (col (r/rgb 1 2 3)) (col (r/color-with-alpha (r/rgb 200 100 50) 0.5))
+          (col (r/color-with-alpha (r/rgb 200 100 50) (f64 "nan"))) (col (r/color-with-alpha (r/rgb 200 100 50) 2.0))
+          (let ((s (r/grad-stop 0.35 (r/rgb 1 2 3)))) (vec (r/gradstop-offset s) (col (r/gradstop-color s)))))))))
+
+;; Strokes with each cap and join, miter limits, dashes with odd patterns and offsets, and
+;; widths from a hairline to wider than the canvas.
+(def- strokes () -> str
+  (let ((lim (r/raster-default-limits)) (zig (r/path-polyline (r/path-empty) (list (cons 4.0 36.0) (cons 20.0 6.0) (cons 26.0 36.0) (cons 44.0 8.0) (cons 52.0 34.0)))))
+    (cat (w/line "caps and joins" (scenes (list (r/stroke-style 7.0 'butt 'miter 4.0 nil 0.0) (r/stroke-style 7.0 'square 'bevel 4.0 nil 0.0)
+            (r/stroke-style 7.0 'round 'round 4.0 nil 0.0) (r/stroke-style 7.0 'butt 'miter 1.0 nil 0.0) (r/stroke-style 7.0 'butt 'miter-clip 2.0 nil 0.0)
+            (r/stroke-style 7.0 'bogus 'bogus 4.0 nil 0.0)) zig lim))
+      (w/line "dashes" (scenes (list (r/stroke-style 4.0 'butt 'miter 4.0 (list 8.0 5.0) 0.0) (r/stroke-style 4.0 'round 'round 4.0 (list 8.0 5.0 2.0) 3.5)
+            (r/stroke-style 4.0 'butt 'miter 4.0 (list 0.0 6.0) -4.0) (r/stroke-style 4.0 'butt 'miter 4.0 (list 6.0 0.0) 0.0)
+            (r/stroke-style 3.0 'square 'bevel 4.0 (list 1.0 2.0 3.0 4.0) 100.0)) zig lim))
+      (w/line "stroke widths" (scenes (list (r/stroke-style 0.25 'round 'round 4.0 nil 0.0) (r/stroke-style 1.0 'round 'round 4.0 nil 0.0)
+            (r/stroke-style 24.0 'round 'round 4.0 nil 0.0) (r/stroke-style 0.0 'round 'round 4.0 nil 0.0) (r/stroke-style -3.0 'round 'round 4.0 nil 0.0)
+            (r/stroke-style (f64 "inf") 'butt 'miter 4.0 nil 0.0)) zig lim))
+      (w/line "closed and curved strokes" (drawn (r/canvas-render-scene 64 52 (r/rgb 245 245 245) (list
+            (r/DrawStroke (star 20.0 20.0 16.0) (r/stroke-style 3.5 'round 'miter 6.0 (list 9.0 4.0) 1.5) (r/paint-linear 0.0 0.0 64.0 52.0 (stops) 'pad) nil)
+            (r/DrawStroke (r/path-circle (r/path-empty) 44.0 30.0 14.0) (r/stroke-style 5.0 'butt 'bevel 4.0 (list 6.0 6.0) 0.0) (r/paint-solid (r/rgba 20 40 200 200)) (r/clip-rect 30 4 64 52))
+            (r/DrawStroke (r/path-cubic-to (r/path-move-to (r/path-empty) 2.0 48.0) 20.0 10.0 44.0 70.0 62.0 44.0) (r/stroke-style 2.5 'square 'round 4.0 nil 0.0) (r/paint-solid (r/rgb 10 160 90)) nil)) lim)))
+      (w/line "stroke style fields" (let ((s (r/stroke-style 4.5 'round 'miter 6.0 (list 9.0 4.0) 1.5)) (d (r/stroke-default)))
+        (list (vec (r/strokestyle-width s) (r/strokestyle-cap s) (r/strokestyle-join s) (r/strokestyle-miter-limit s) (r/strokestyle-dash-array s) (r/strokestyle-dash-offset s))
+          (vec (r/strokestyle-width d) (r/strokestyle-cap d) (r/strokestyle-join d) (r/strokestyle-miter-limit d) (r/strokestyle-dash-array d) (r/strokestyle-dash-offset d))))))))
+
+;; One canvas per stroke style over the same path.
+(def- scenes ((xs (list r/StrokeStyle)) (p r/Path) (lim r/RasterLimits)) -> (list any)
+  (if (null xs) nil (cons (drawn (r/canvas-render-scene 56 44 (r/rgba 0 0 0 0)
+      (list (r/DrawStroke p (car xs) (r/paint-solid (r/rgba 30 60 220 230)) nil)) lim)) (scenes (cdr xs) p lim))))
+
+;; A scene with enough commands and rows to split across the pool. The parallel entry points
+;; have to give the serial pixels exactly, which the checks below hold them to.
+(def- big-scene () -> (list r/DrawCmd)
+  (list (r/DrawFill (r/path-rounded-rect (r/path-empty) 3.3 0.3 120.4 88.4 14.0 9.0) 'nonzero (r/paint-linear 3.3 0.3 127.7 88.7 (stops) 'pad) nil)
+    (r/DrawFill (star 64.0 46.0 40.0) 'evenodd (r/paint-linear 10.1 5.7 120.9 88.3 (stops) 'reflect) (r/clip-rect 8 6 124 90))
+    (r/DrawFill (r/path-circle (r/path-empty) 67.3 46.7 30.5) 'nonzero (r/paint-radial 67.3 46.7 30.5 67.3 46.7 (stops) 'pad) nil)
+    (r/DrawFill (r/path-circle (r/path-empty) 67.3 46.7 24.0) 'evenodd (r/paint-radial 67.3 46.7 24.0 52.1 40.3 (stops) 'repeat) (r/clip-rect 20 10 118 84))
+    (r/DrawStroke (r/path-circle (r/path-empty) 67.3 46.7 30.5) (r/stroke-style 4.5 'round 'miter 6.0 (list 9.0 4.0) 1.5) (r/paint-solid (r/rgba 255 210 30 200)) nil)
+    (r/DrawStroke (r/path-rounded-rect (r/path-empty) 3.3 0.3 120.4 88.4 14.0 9.0) (r/stroke-style 3.0 'square 'bevel 4.0 nil 0.0) (r/paint-solid (r/rgba 20 20 30 255)) nil)))
+
+;; Parallel rendering at several thread counts, the buffer API under the canvas, and a clear
+;; in the middle of a scene.
+(def- parallel () -> str
+  (let* ((lim (r/raster-default-limits)) (bg (r/rgb 24 28 44)) (serial (w/must (r/canvas-render-scene 131 97 bg (big-scene) lim)))
+         (cv0 (w/must (r/canvas-new 131 97))) (p (star 64.0 46.0 40.0)))
+    (cat (w/line "scene" (canvas serial))
+      (w/line "scene cleared" (drawn (r/canvas-render-scene 64 52 bg (append (list (car (big-scene)) (r/DrawClear (r/rgb 200 30 60))) (cdr (cdr (big-scene)))) lim))))
+      (w/line "buffer api" (match (r/path-flatten-edges p 0.15 lim)
+        ((res/Ok ed) (w/u8-hex (r/buf-stroke-path (r/buf-fill-path (r/buf-clear (r/buf-make 64 52) bg) 64 52 (r/clip-full 64 52) ed 'evenodd (r/paint-linear 0.0 0.0 64.0 52.0 (stops) 'pad))
+          64 52 (r/clip-rect 4 4 60 48) ed (r/paint-solid (r/rgba 255 220 40 180)))))
+        ((res/Err e) e)))
+      (w/check "parallel scene, 4 threads" (equal (r/canvas-pixels (w/must (r/canvas-render-scene-par 131 97 bg (big-scene) lim 4))) (r/canvas-pixels serial)) t)
+      (w/check "parallel scene, many threads" (equal (r/canvas-pixels (w/must (r/canvas-render-scene-par 131 97 bg (big-scene) lim 32))) (r/canvas-pixels serial)) t)
+      (w/check "parallel fill" (equal (r/canvas-pixels (w/must (r/canvas-fill-path-par cv0 p 'evenodd (r/paint-linear 3.3 0.3 127.7 96.7 (stops) 'pad) 4)))
+        (r/canvas-pixels (w/must (r/canvas-fill-path cv0 p 'evenodd (r/paint-linear 3.3 0.3 127.7 96.7 (stops) 'pad))))) t)
+      (w/check "parallel stroke" (equal (r/canvas-pixels (w/must (r/canvas-stroke-path-par cv0 p (r/stroke-style 4.5 'round 'miter 6.0 (list 9.0 4.0) 1.5) (r/paint-solid (r/rgba 255 210 30 200)) 4)))
+        (r/canvas-pixels (w/must (r/canvas-stroke-path cv0 p (r/stroke-style 4.5 'round 'miter 6.0 (list 9.0 4.0) 1.5) (r/paint-solid (r/rgba 255 210 30 200)))))) t)
+      (w/line "parallel errors" (list (drawn (r/canvas-render-scene-par 64 64 bg (big-scene) (r/raster-limits 64 64 100000 40 60) 4))
+          (drawn (r/canvas-render-scene 64 64 bg (big-scene) (r/raster-limits 64 64 100000 40 60)))))))
+
+;; An SVG paint as its kind and payload.
+(def- paint ((x (? sp/SvgPaint))) -> any
+  (if (null x) nil (match x ((sp/SvgPaintNone) (vec "none")) ((sp/SvgPaintColor c) (vec "color" (col c)))
+    ((sp/SvgPaintCurrent) (vec "current")) ((sp/SvgPaintUrl id) (vec "url" id)))))
+
+;; Each text beside its result.
+(def- over-s ((f (fn (str) any)) (xs (list str))) -> (list any)
+  (if (null xs) nil (cons (vec (car xs) (f (car xs))) (over-s f (cdr xs)))))
+
+;; SVG parsing below the renderer: paints, transforms, lengths, number lists, points,
+;; styles and path data with all twenty commands and the compact forms people write.
+(def- svg-parsing () -> str
+  (cat (w/line "svg paints" (over-s (lambda ((s str)) -> any (paint (sp/svg-parse-color s)))
+        (list "none" "currentColor" "transparent" "red" "rebeccapurple" "#f00" "#ff000080" "rgb(1,2,3)" "rgba(1,2,3,0.5)" "rgb(100%,0%,0%)"
+          "url(#lg1)" "url( #lg1 )" "url('x')" "bogus" "" "#12345" "rgb(1,2)" "NAVY" "  teal  ")))
+    (w/line "svg transforms" (over-s (lambda ((s str)) -> any (let ((x (sp/svg-parse-transform s)))
+        (vec (m/matrix-a x) (m/matrix-b x) (m/matrix-c x) (m/matrix-d x) (m/matrix-e x) (m/matrix-f x))))
+      (list "" "translate(10, 20)" "translate(10)" "scale(2)" "scale(2, 0.5)" "rotate(45)" "rotate(45, 20, 30)" "skewX(15)" "skewY(-15)"
+        "matrix(1, 0.5, -0.5, 1, 10, 20)" "translate(10,10) rotate(30) scale(2,0.5) skewX(5)" "bogus(1)" "rotate()" "translate(1e3, -2.5e-2)" "scale(0)")))
+    (w/line "svg lengths" (over-s (lambda ((s str)) -> any (vec (sp/svg-parse-length s 200.0 -1.0) (sp/svg-parse-f64-default s -1.0)))
+        (list "10" "10px" "50%" "1in" "2.54cm" "25.4mm" "12pt" "1pc" "2em" "2ex" "-3.5" ".5" "1e3" "bogus" "" "10zz" "10 px")))
+    (w/line "svg lists" (list (sp/svg-parse-number-list "1, 2 3.5 -4e2 .5 6." 20) (sp/svg-parse-number-list "1 2 3 4 5" 3) (sp/svg-parse-number-list "bogus" 20)
+        (sp/svg-parse-points "0,0 10,5 20.5,-3" 20) (sp/svg-parse-points "0,0 10" 20) (sp/svg-parse-style-attr "fill:red; stroke : navy ;stroke-width:2; bogus; opacity:.5;")
+        (sp/svg-parse-style-attr "")))
+    (w/line "svg path data" (over-s (lambda ((s str)) -> any (match (sp/svg-parse-path-d s 500) ((res/Ok p) (path p)) ((res/Err e) e)))
+        (list "M10,10 L50,10 H60 V40 h-10 v-10 Z" "m10 10 l20 0 0 20 -20 0 z" "M0 0 C10 30 30 -10 40 20 S60 40 70 10 Q80 0 90 20 T110 20"
+          "M0 0 c10 30 30 -10 40 20 s20 20 30 -10 q10 -10 20 10 t20 0" "M10 30 A18 9 30 0 1 46 30 A18 9 30 1 0 10 30"
+          "M10 30 a12,8 0 01-20,0" "M0 0L10-5.5.5.5" "M0 0 L1e2 2E-1" "M0 0 Z L10 10" "Z" "" "M0" "L10 10" "M0 0 X10 10" "M0 0 A1 1 0 2 1 10 10"
+          "M0 0 C1 2 3" "M0,0 L10,10 # comment" "M-0 -0 L-0.0 5")))
+    (w/line "svg path cap" (match (sp/svg-parse-path-d "M0 0 L1 1 L2 2 L3 3 L4 4 L5 5" 3) ((res/Ok p) (r/path-count p)) ((res/Err e) e)))))
+
+;; Whole SVG documents: defs and inherited gradients, groups with transforms and opacity,
+;; inline styles, dashes, viewBox fitting in several preserveAspectRatio modes, units, and
+;; text with no font to draw it in.
+(def- svg-docs () -> str
+  (let ((doc (cat "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 160 110' width='160' height='110'>"
+               "<defs><linearGradient id='lg1' x1='0%' y1='0%' x2='100%' y2='0%'><stop offset='0%' stop-color='#ff3366'/><stop offset='55%' stop-color='gold' stop-opacity='0.7'/><stop offset='100%' stop-color='rgb(32,160,255)'/></linearGradient>"
+               "<linearGradient id='lg2' href='#lg1' x1='0%' y1='0%' x2='0%' y2='100%'/>"
+               "<radialGradient id='rg1' cx='50%' cy='50%' r='50%' fx='30%' fy='30%'><stop offset='0' stop-color='gold'/><stop offset='1' stop-color='indigo' stop-opacity='0.8'/></radialGradient>"
+               "<linearGradient id='rep' x1='0' y1='0' x2='24' y2='0' gradientUnits='userSpaceOnUse' spreadMethod='repeat' gradientTransform='rotate(20)'><stop offset='0' stop-color='red'/><stop offset='1' stop-color='blue'/></linearGradient></defs>"
+               "<rect x='0' y='0' width='160' height='110' rx='10' fill='#f8fafc' stroke='#94a3b8' stroke-width='2'/>"
+               "<g transform='translate(8,8)' opacity='0.95'>"
+               "<rect x='4' y='4' width='52' height='34' rx='6' fill='url(#lg1)' stroke='#0f172a' stroke-width='1.5'/>"
+               "<circle cx='92' cy='21' r='17' fill='url(#rg1)'/>"
+               "<ellipse cx='132' cy='21' rx='15' ry='10' fill='rgba(16,185,129,0.75)' stroke='teal' stroke-width='2' transform='rotate(-15,132,21)'/>"
+               "<line x1='4' y1='48' x2='146' y2='48' stroke='#334155' stroke-width='2' stroke-dasharray='6,4' stroke-dashoffset='3'/>"
+               "<polyline points='4,62 22,54 40,66 58,56' fill='none' stroke='crimson' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/>"
+               "<polygon points='70,54 92,54 81,76' style='fill:url(#lg2);stroke:navy;stroke-width:1.5'/>"
+               "<rect x='96' y='52' width='48' height='24' fill='url(#rep)'/>"
+               "<path d='M8,92 L20,76 h12 v16 H14 V82 C24,68 40,68 48,82 s12,14 20,0 Q76,68 84,82 t-12,12 a14,9 0 01-24,0 Z' fill='#6366f1' fill-rule='evenodd' stroke='#1e1b4b'/>"
+               "<g fill='navy' fill-opacity='0.6'><circle cx='120' cy='90' r='9'/><circle cx='132' cy='90' r='9' fill='crimson'/></g>"
+               "<text x='80' y='104' font-size='14' text-anchor='middle'>No font</text>"
+               "</g></svg>")))
+    (cat (w/line "svg document" (drawn (svg/svg-render doc)))
+      (w/line "svg resized" (list (drawn (svg/svg-render-opts doc 80 55 (svg/svg-default-limits) nil)) (drawn (svg/svg-render-opts doc 53 97 (svg/svg-default-limits) nil))))
+      (w/line "svg viewports" (svg-list (list
+          "<svg viewBox='-20 -10 80 40' width='80' height='80'><rect x='-20' y='-10' width='80' height='40' fill='teal'/><circle cx='20' cy='10' r='15' fill='gold'/></svg>"
+          "<svg viewBox='0 0 80 40' width='80' height='80' preserveAspectRatio='none'><rect width='80' height='40' fill='teal'/><circle cx='40' cy='20' r='15' fill='gold'/></svg>"
+          "<svg viewBox='0 0 80 40' width='80' height='80' preserveAspectRatio='xMinYMin slice'><rect width='80' height='40' fill='teal'/><circle cx='40' cy='20' r='15' fill='gold'/></svg>"
+          "<svg viewBox='0 0 80 40' width='80' height='80' preserveAspectRatio='xMaxYMax meet'><rect width='80' height='40' fill='teal'/><circle cx='40' cy='20' r='15' fill='gold'/></svg>"
+          "<svg width='2in' height='1in'><rect width='100%' height='50%' fill='navy'/><rect y='50%' width='50%' height='50%' fill='crimson'/></svg>"
+          "<svg width='64' height='48'><rect width='64' height='48' fill='#123'/><g transform='matrix(1,0.4,-0.2,1,8,4)'><rect x='4' y='4' width='36' height='26' fill='gold' opacity='50%'/></g></svg>")))
+      (w/line "svg strokes and opacity" (svg-list (list
+          "<svg width='64' height='48'><path d='M4 40 L24 6 L30 40 L50 8' fill='none' stroke='red' stroke-width='6' stroke-linejoin='miter' stroke-miterlimit='1'/></svg>"
+          "<svg width='64' height='48'><path d='M4 40 L24 6 L30 40 L50 8' fill='none' stroke='red' stroke-width='6' stroke-linejoin='bevel' stroke-linecap='square'/></svg>"
+          "<svg width='32' height='32'><rect width='32' height='32' fill='red' fill-opacity='50%'/><rect width='16' height='32' fill='blue' opacity='0.2px'/></svg>"
+          "<svg width='64' height='16'><line x1='0' y1='8' x2='64' y2='8' stroke='red' stroke-width='8' stroke-dasharray='10 10' stroke-dashoffset='10px'/></svg>"
+          "<svg width='40' height='40'><path d='M2 2 L30 2 L30 30 Z L2 30' fill='none' stroke='red' stroke-width='2'/></svg>"
+          "<svg width='32' height='8'><defs><linearGradient id='m'><stop offset='0.8' stop-color='red'/><stop offset='0.2' stop-color='blue'/></linearGradient></defs><rect width='32' height='8' fill='url(#m)'/></svg>")))
+      (w/line "svg refused" (svg-list (list "" "not xml" "<html></html>" "<svg>" "<svg width='0' height='10'></svg>" "<svg width='-5' height='10'></svg>"
+          "<svg viewBox='0 0 0 40' width='40' height='40'></svg>" "<svg width='99999' height='99999'></svg>"
+          "<svg width='10' height='10'><rect width='5' height='5' fill='url(#missing)'/></svg>"
+          "<svg width='10' height='10'><defs><linearGradient id='a' href='#b'/><linearGradient id='b' href='#a'/></defs><rect width='10' height='10' fill='url(#a)'/></svg>"
+          "<svg width='10' height='10'><script>alert(1)</script><rect width='5' height='5' fill='red'/></svg>"
+          "<svg width='10' height='10'><rect width='5' height='5' fill='red' onclick='x()'/></svg>")))
+      (w/line "svg limits" (let ((tight (svg/svg-limits 200 4 8 32 32 512 40 60 2)) (d (svg/svg-default-limits)))
+        (vec (list (svg/svglimits-max-xml-bytes d) (svg/svglimits-max-depth d) (svg/svglimits-max-elements d) (svg/svglimits-max-width d)
+                (svg/svglimits-max-height d) (svg/svglimits-max-pixels d) (svg/svglimits-max-segments d) (svg/svglimits-max-edges d) (svg/svglimits-max-defs d))
+          (drawn (svg/svg-render-opts doc 0 0 tight nil))
+          (drawn (svg/svg-render-opts "<svg width='16' height='16'><g><g><g><g><g><rect width='8' height='8' fill='red'/></g></g></g></g></g></svg>" 0 0 tight nil))
+          (drawn (svg/svg-render-opts "<svg width='16' height='16'><rect width='8' height='8' fill='red'/></svg>" 0 0 tight nil))))))))
+
+;; Renders of several documents.
+(def- svg-list ((xs (list str))) -> (list any) (if (null xs) nil (cons (drawn (svg/svg-render (car xs))) (svg-list (cdr xs)))))
+
+;; Total alpha of a canvas, in whole pixels.
+(def- area ((c r/Canvas) (i i64) (acc f64)) -> f64
+  (let ((px (r/canvas-pixels c)))
+    (if (fx>= i (u8-vec-len px)) acc (area c (fx+ i 4) (f64+ acc (f64/ (f64 (u8-vec-ref px (fx+ i 3))) 255.0))))))
+
+;; True when two finite numbers are close.
+(def- near? ((a f64) (b f64) (tol f64)) -> bool (and (m/f64-finite? a) (f64< (m/f64-abs (f64- a b)) tol)))
+
+;; Geometry that is known outright: coverage of a rectangle on and off the grid, a circle
+;; against pi r squared, the hole that even-odd leaves and non-zero fills, bounds, and a
+;; gradient stop that the specification clamps.
+(def- known () -> str
+  (let* ((lim (r/raster-default-limits)) (clear (r/rgba 0 0 0 0))
+         (rect (w/must (r/canvas-render-scene 40 30 clear (list (r/DrawFill (r/path-rect (r/path-empty) 5.0 5.0 20.0 10.0) 'nonzero (r/paint-solid (r/rgb 255 0 0)) nil)) lim)))
+         (sub (w/must (r/canvas-render-scene 40 30 clear (list (r/DrawFill (r/path-rect (r/path-empty) 5.25 5.5 10.5 10.0) 'nonzero (r/paint-solid (r/rgb 0 255 0)) nil)) lim)))
+         (circ (w/must (r/canvas-render-scene 128 128 clear (list (r/DrawFill (r/path-circle (r/path-empty) 64.0 64.0 40.0) 'nonzero (r/paint-solid (r/rgb 255 128 0)) nil)) lim)))
+         (donut (r/path-circle (r/path-circle (r/path-empty) 28.0 24.0 20.0) 28.0 24.0 10.0)))
+    (cat (w/check "rectangle coverage" (near? (area rect 0 0.0) 200.0 0.01) t)
+      (w/check "rectangle corner" (r/color-a (r/canvas-pixel-at rect 5 5)) 255)
+      (w/check "outside the rectangle" (r/color-a (r/canvas-pixel-at rect 4 5)) 0)
+      (w/check "subpixel coverage" (near? (area sub 0 0.0) 105.0 0.25) t)
+      (w/check "circle coverage" (f64< (f64/ (m/f64-abs (f64- (area circ 0 0.0) (f64* (m/pi) 1600.0))) (f64* (m/pi) 1600.0)) 0.005) t)
+      (w/check "even-odd hole" (r/color-a (r/canvas-pixel-at (w/must (r/canvas-render-scene 56 48 clear (list (r/DrawFill donut 'evenodd (r/paint-solid (r/rgb 255 0 0)) nil)) lim)) 28 24)) 0)
+      (w/check "non-zero fills the hole" (r/color-a (r/canvas-pixel-at (w/must (r/canvas-render-scene 56 48 clear (list (r/DrawFill donut 'nonzero (r/paint-solid (r/rgb 255 0 0)) nil)) lim)) 28 24)) 255)
+      (w/check "circle bounds" (match (r/path-bounds (r/path-circle (r/path-empty) 24.0 18.0 10.0) lim)
+          ((res/Ok b) (and (near? (r/bounds-min-x b) 14.0 0.6) (near? (r/bounds-max-y b) 28.0 0.6))) ((res/Err _) nil)) t)
+      (w/check "empty bounds" (match (r/path-bounds (r/path-empty) lim) ((res/Ok b) (r/bounds-valid b)) ((res/Err _) t)) nil)
+      (w/check "monotonic gradient stops" (let ((c (w/must (svg/svg-render "<svg width='32' height='8'><defs><linearGradient id='m'><stop offset='0.8' stop-color='red'/><stop offset='0.2' stop-color='blue'/></linearGradient></defs><rect width='32' height='8' fill='url(#m)'/></svg>"))))
+          (and (fx> (r/color-r (r/canvas-pixel-at c 16 4)) 240) (fx< (r/color-b (r/canvas-pixel-at c 16 4)) 15))) t)
+      (w/check "svg half opacity" (let ((a (r/color-a (r/canvas-pixel-at (w/must (svg/svg-render "<svg width='10' height='10'><rect width='10' height='10' fill='#ff0000' fill-opacity='50%'/></svg>")) 5 5))))
+          (and (fx>= a 126) (fx<= a 129))) t)
+      (w/check "path commands counted" (r/path-count (w/must (sp/svg-parse-path-d "M0 0 L10 0 H20 V20 Z" 500))) 5))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (paths) (fills) (strokes) (parallel) (svg-parsing) (svg-docs) (known))))

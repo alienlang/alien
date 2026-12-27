@@ -1,0 +1,388 @@
+;;; Matrix, camera and integer-rasterizer cases for win64_geom_color_viz_parity_test.aln:
+;;; the floating-point affine matrices and scalar math under the vector rasterizer, the
+;;; checked Q16 CSS transforms, filters and coverage tests, map cameras with gestures,
+;;; motion and tile lifetimes, and whole pixels from the canvas 2D context and the operating
+;;; system display list. Structs are taken apart field by field, because a printed struct
+;;; would show a float as a decimal rather than as its IEEE bits.
+
+(import browser.web_canvas2d :as cv)
+(import browser.web_v16_fx :as fx)
+(import os.raster_2d :as osr)
+(import raster_math :as m)
+(import result :as res)
+(import touch_kit.map_canvas :as mc)
+(import gv_show :as w)
+
+;; Integers from i to n by d.
+(def- steps ((i i64) (n i64) (d i64)) -> (list i64) (if (fx> i n) nil (cons i (steps (fx+ i d) n d))))
+
+;; Each input beside its result.
+(def- over ((f (fn (i64) any)) (xs (list i64))) -> (list any)
+  (if (null xs) nil (cons (vec (car xs) (f (car xs))) (over f (cdr xs)))))
+
+;; Each text beside its result.
+(def- over-s ((f (fn (str) any)) (xs (list str))) -> (list any)
+  (if (null xs) nil (cons (vec (car xs) (f (car xs))) (over-s f (cdr xs)))))
+
+;; True when two finite numbers are close, with NaN refused first.
+(def- near? ((a f64) (b f64) (tol f64)) -> bool
+  (and (m/f64-finite? a) (m/f64-finite? b) (f64< (m/f64-abs (f64- a b)) tol)))
+
+;; A floating-point affine matrix as its six entries, or nil when there is none.
+(def- mat ((x (? m/Matrix))) -> any
+  (if (null x) nil (vec (m/matrix-a x) (m/matrix-b x) (m/matrix-c x) (m/matrix-d x) (m/matrix-e x) (m/matrix-f x) (m/mat-finite? x) (m/mat-max-scale x))))
+
+;; A Q16 matrix as its six entries, or nil.
+(def- q16 ((x (? fx/Mat2D))) -> any
+  (if (null x) nil (vec (fx/mat2d-a x) (fx/mat2d-b x) (fx/mat2d-c x) (fx/mat2d-d x) (fx/mat2d-tx x) (fx/mat2d-ty x))))
+
+;; Scalar math all the way round the circle and far outside it, where argument reduction
+;; does the work, plus the rounding and scanning edges that path parsing depends on.
+(def- scalar () -> str
+  (cat (w/line "constants" (list (m/pi) (m/two-pi) (m/half-pi) (m/deg-to-rad 180.0) (m/deg-to-rad -1.0)))
+    (w/line "trig" (over (lambda ((d i64)) -> any (let ((a (m/deg-to-rad (f64 d))))
+      (vec (m/f64-sin a) (m/f64-cos a) (m/f64-tan a) (m/f64-atan a) (m/f64-atan2 (m/f64-sin a) (m/f64-cos a))))) (steps -720 720 15)))
+    (w/line "trig extremes" (over (lambda ((k i64)) -> any (let ((a (f64* (f64 k) 12345.6789)))
+      (vec (m/f64-sin a) (m/f64-cos a) (m/f64-tan a) (m/f64-atan a) (m/f64-hypot a (f64* a 0.5)) (m/f64-hypot 0.0 a)))) (list -100000 -1000 -3 -1 0 1 3 1000 100000)))
+    (w/line "acos" (over (lambda ((k i64)) -> any (m/f64-acos (f64/ (f64 k) 100.0))) (steps -150 150 10)))
+    (w/line "atan2 quadrants" (over (lambda ((y i64)) -> any (over (lambda ((x i64)) -> any (m/f64-atan2 (f64 y) (f64 x))) (list -3 -1 0 1 3))) (list -3 -1 0 1 3)))
+    (w/line "rounding" (over (lambda ((k i64)) -> any (let ((x (f64/ (f64 k) 8.0)))
+      (vec (m/f64-floor x) (m/f64-ceil x) (m/safe-trunc-i64 x -10 10) (m/safe-floor-i64 x -10 10) (m/safe-ceil-i64 x -10 10) (m/safe-round-i64 x -10 10) (m/f64-clamp x -1.5 2.5)))) (steps -100 100 7)))
+    (w/line "special values" (let ((nan (f64 "nan")) (inf (f64 "inf")))
+      (list (m/f64-finite? nan) (m/f64-finite? inf) (m/f64-abs nan) (m/f64-abs -0.0) (m/f64-min nan 3.0) (m/f64-max nan 3.0) (m/f64-clamp nan 1.0 2.0)
+        (m/f64-floor inf) (m/f64-ceil (f64- 0.0 inf)) (m/safe-round-i64 nan -5 5) (m/safe-floor-i64 inf -5 5) (m/f64-sin nan) (m/f64-hypot inf 1.0) (m/f64-le nan 1.0) (m/f64-ge 1.0 nan))))
+    (w/line "decimal scan" (over-s (lambda ((s str)) -> any (bind ((ok bool) (v f64) (e i64)) (m/parse-f64-scan s 0 (len s)) (vec ok v e)))
+      (list "0" "-0" "1.5" ".5" "5." "+7" "1e3" "1E-3" "1.5e+2" "123456789.123456789" "1e308" "1e309" "1e-320" "5e-324" "2.4703282292062327e-324"
+        "0.1" "3.141592653589793238462643" "1e" "1e+" "." "-" "" "abc" "1.5px" " 1.5" "1,5" "9999999999999999999999" "1e9999" "-1e-9999")))))
+
+;; Affine matrices built every way the library builds them, composed, applied to points and
+;; inverted, including singular, near-singular and non-finite ones.
+(def- affine () -> str
+  (let* ((turn (m/mat-rotate-deg 37.5)) (chain (m/mat-mul (m/mat-translate 10.25 -4.5) (m/mat-mul turn (m/mat-mul (m/mat-scale 2.5 0.4) (m/mat-skew-x 0.3)))))
+         (mats (list (m/mat-id) (m/mat-translate -3.75 9.125) (m/mat-scale -2.0 0.001) (m/mat-rotate 1.25) (m/mat-rotate-deg -123.456) (m/mat-skew-x 0.7) (m/mat-skew-y -0.7)
+                 chain (m/make-matrix 1.0 2.0 2.0 4.0 5.0 6.0) (m/make-matrix 1.0e-160 0.0 0.0 1.0e-160 0.0 0.0) (m/make-matrix 1.0e160 1.0e160 -1.0e160 1.0e160 3.0 4.0)
+                 (m/make-matrix (f64 "nan") 0.0 0.0 1.0 0.0 0.0) (m/make-matrix (f64 "inf") 0.0 0.0 1.0 0.0 0.0) (m/make-matrix 0.0 0.0 0.0 0.0 7.0 8.0))))
+    (cat (w/line "matrices" (map-mat mats))
+      (w/line "rotations" (over (lambda ((d i64)) -> any (mat (m/mat-rotate-deg (f64/ (f64 d) 2.0)))) (steps -720 720 45)))
+      (w/line "points" (over (lambda ((k i64)) -> any (let ((x (f64/ (f64 k) 3.0)) (y (f64- 0.0 (f64/ (f64 k) 7.0))))
+        (vec (m/mat-apply-x chain x y) (m/mat-apply-y chain x y)))) (steps -90 90 9)))
+      (w/line "composition order" (list (mat (m/mat-mul (m/mat-translate 5.0 0.0) (m/mat-rotate-deg 90.0))) (mat (m/mat-mul (m/mat-rotate-deg 90.0) (m/mat-translate 5.0 0.0)))
+        (mat (m/mat-mul chain (m/mat-id))) (mat (m/mat-mul (m/mat-id) chain)))))))
+
+;; Each matrix beside its inverse and the product of the two, when an inverse exists.
+(def- map-mat ((xs (list m/Matrix))) -> (list any)
+  (if (null xs) nil
+    (let ((inv (m/mat-invert (car xs))))
+      (cons (vec (mat (car xs)) (mat inv) (if (null inv) nil (mat (m/mat-mul (car xs) inv)))
+              (vec (m/mat-apply-x (car xs) 3.25 -7.5) (m/mat-apply-y (car xs) 3.25 -7.5))) (map-mat (cdr xs))))))
+
+;; Checked Q16 transforms: parsing around a center, composing a node under a parent, the
+;; exact inverse, bounding boxes at several device ratios, and coverage. Fixed point is
+;; where a shift that rounds toward zero instead of down would show first.
+(def- fixed () -> str
+  (let* ((rot (fx/v16-mat-rotate-deg 37500)) (parent (car (fx/v16-parse-transform "translate(40px, 12px) rotate(15deg)" 100 50)))
+         (box (fx/make-presentedboxv16 (or parent (fx/v16-mat-id)) 120 80 12 (fx/v16-box-raster-aabb (or parent (fx/v16-mat-id)) 120 80 32 640 480)
+                (list (fx/make-clipentryv16 (fx/v16-mat-translate 10 5) 300 200 20)) t nil nil 7)))
+    (cat (w/line "q16 built" (list (q16 (fx/v16-mat-id)) (q16 (fx/v16-mat-translate -40 17)) (q16 (fx/v16-mat-scale 98304 32768)) (q16 rot)
+          (q16 (fx/v16-mat-mul-checked (fx/v16-mat-translate 10 20) rot)) (q16 (fx/v16-mat-mul-checked rot (fx/v16-mat-scale -65536 65536)))
+          (q16 (fx/v16-mat-mul-checked (fx/make-mat2d 524288 0 0 524288 0 0) (fx/make-mat2d 524288 0 0 524288 0 0)))
+          (q16 (fx/v16-mat-mul-checked (fx/make-mat2d 524289 0 0 65536 0 0) (fx/v16-mat-id)))
+          (q16 (fx/v16-mat-mul-checked (fx/make-mat2d 65536 0 0 65536 34359738368 0) (fx/v16-mat-translate 1 0)))))
+      (w/line "q16 rotations" (over (lambda ((d i64)) -> any (q16 (fx/v16-mat-rotate-deg (fx* d 1000)))) (steps -360 720 15)))
+      (w/line "q16 parsed" (over-s (lambda ((s str)) -> any (let ((r (fx/v16-parse-transform s 100 50))) (vec (q16 (car r)) (cdr r) (q16 (car (fx/v16-parse-transform s 0 0))))))
+        (list "" "none" "NONE" "translate(10px, 20px)" "translate(10px)" "translate(-10.5px, 3.25px)" "translateX(12px)" "translateY(-8px)" "scale(2)" "scale(1.5, 0.25)"
+          "scale(0)" "scale(-1, 1)" "rotate(45deg)" "rotate(-123.456deg)" "rotate(0.5turn)" "rotate(200grad)" "rotate(3.14159rad)"
+          "translate(10px, 20px) rotate(30deg) scale(2, 0.5)" "rotate(30deg) translate(10px, 20px)" "skewX(10deg)" "matrix(1, 0, 0, 1, 5, 6)"
+          "translate(10%)" "bogus(1)" "rotate(45)" "scale(999)" "translate(999999999px, 0px)"
+          "scale(1.1) scale(1.1) scale(1.1) scale(1.1) scale(1.1) scale(1.1) scale(1.1) scale(1.1) scale(1.1)" "rotate(45deg) junk" "translate(10px,20px")))
+      (w/line "q16 nodes" (list (q16 (fx/v16-compose-node-mat (or parent (fx/v16-mat-id)) 30 40 6 10 12 (car (fx/v16-parse-transform "rotate(-20deg) scale(1.25)" 60 40)) 2))
+          (q16 (fx/v16-compose-node-mat (fx/v16-mat-id) 0 0 0 0 0 (car (fx/v16-parse-transform "scale(0)" 10 10)) 1))
+          (q16 (fx/v16-compose-node-mat (fx/v16-mat-id) 5 5 0 0 0 nil 1)) (q16 (fx/v16-compose-node-mat (fx/v16-mat-id) 5 5 0 0 0 (fx/v16-mat-id) 9))
+          (q16 (fx/v16-compose-node-mat (fx/v16-mat-id) -500 -300 20 100 100 (fx/v16-mat-id) 0))))
+      (w/line "q16 inverse" (over (lambda ((k i64)) -> any (vec (fx/v16-mat-inv-exact rot (fx* k 65536) (fx* (fx- 0 k) 32768))
+          (fx/v16-mat-inv-exact (or parent (fx/v16-mat-id)) (fx+ (fx* k 65536) 32768) 123456) (fx/v16-dev-sample-q16 k (fx- 0 k) 32) (fx/v16-dev-sample-q16 k k 16))) (steps -100 100 13)))
+      (w/line "q16 boxes" (over (lambda ((dpr i64)) -> any (let ((a (fx/v16-box-raster-aabb (or parent (fx/v16-mat-id)) 120 80 dpr 640 480))
+          (b (fx/v16-box-raster-aabb (fx/v16-mat-translate -500 -400) 120 80 dpr 640 480)))
+        (vec (vec (fx/aabbv16-x0 a) (fx/aabbv16-y0 a) (fx/aabbv16-x1 a) (fx/aabbv16-y1 a) (fx/v16-aabb-area a))
+          (vec (fx/aabbv16-x0 b) (fx/aabbv16-y0 b) (fx/aabbv16-x1 b) (fx/aabbv16-y1 b) (fx/v16-aabb-area b))))) (list 16 24 32 48 64)))
+      (w/line "rounded rect" (over (lambda ((y i64)) -> any (over (lambda ((x i64)) -> any (fx/v16-point-in-rrect? x y 40 30 12)) (steps -4 44 4))) (steps -4 34 3)))
+      (w/line "presented box" (vec (over (lambda ((y i64)) -> any (over (lambda ((x i64)) -> any (fx/v16-point-in-presented-box? x y 32 box)) (steps 0 400 25))) (steps 0 300 25))
+          (fx/v16-five-point-distinct-pass? box 32 (lambda ((x i64) (y i64)) -> i64 (if (fx> x 200) 0 255)))
+          (fx/v16-five-point-distinct-pass? box 32 (lambda ((x i64) (y i64)) -> i64 255))
+          (len (fx/v16-clip-suffix (list (fx/make-clipentryv16 (fx/v16-mat-id) 10 10 0) (fx/make-clipentryv16 (fx/v16-mat-id) 20 20 2)) 1))))
+      (w/line "floor and ceil" (over (lambda ((n i64)) -> any (over (lambda ((d i64)) -> any (vec (fx/v16-div-floor n d) (fx/v16-div-ceil n d))) (list -7 -3 -1 1 3 7 65536))) (list -1000000 -100 -7 -1 0 1 7 100 1000000))))))
+
+;; CSS filters on isolated layers, including blur halos that a parent has to keep, with the
+;; visible and occluding alpha both whole.
+(def- filters () -> str
+  (let* ((specs (list "none" "" "blur(3px)" "blur(99px)" "grayscale(100%)" "grayscale(0.5)" "brightness(150%)" "brightness(0)" "contrast(200%)" "contrast(0%)"
+                "blur(2px) grayscale(60%) brightness(120%) contrast(80%)" "opacity(0.5)" "sepia(1)" "blur(-1px)" "blur(1px) blur(2px) blur(3px) blur(4px) blur(5px)"))
+         (sp (fx/v16-parse-filter "blur(3px) grayscale(40%) brightness(130%) contrast(70%)"))
+         (layer (fx/v16-filter-layer-paint-rect (fx/v16-filter-layer-paint-rect (fx/v16-filter-layer-paint-rect (fx/v16-filter-layer-new 4 6 36 28 sp 0) 0 0 36 28 2874540207)
+                  6 5 24 20 4278190335) 14 2 35 26 1090519167))
+         (child (fx/v16-filter-layer-run-ops (fx/v16-filter-layer-paint-rect (fx/v16-filter-layer-new 0 0 30 30 (fx/v16-parse-filter "blur(4px)") 0) 10 10 20 20 4278190335) (fx/v16-parse-filter "blur(4px)") 16))
+         (parent (fx/v16-filter-layer-merge-child (fx/v16-filter-layer-new 0 0 30 30 (fx/v16-parse-filter "none") 0) child)))
+    (cat (w/line "filter specs" (over-s (lambda ((s str)) -> any (let ((f (fx/v16-parse-filter s)))
+          (vec (fx/filterspecv16-active f) (fx/filterspecv16-blur-r f) (fx/filterlayerv16-valid (fx/v16-filter-layer-new 0 0 120 60 f 0))))) specs))
+      (w/line "filter layer" (layer-view (fx/v16-filter-layer-run-ops layer sp 32)))
+      (w/line "filter unblurred" (layer-view (fx/v16-filter-layer-run-ops layer (fx/v16-parse-filter "grayscale(100%) brightness(200%)") 16)))
+      (w/line "filter nested" (vec (layer-view child) (layer-view parent)))
+      (w/line "filter composite" (w/u8-hex (fx/v16-filter-layer-composite-fb! (u8-vec-make (fx* 44 (fx* 36 4)) 200) 44 36 (fx/v16-filter-layer-run-ops layer sp 16))))
+      (w/line "filter refused" (list (fx/filterlayerv16-valid (fx/v16-filter-layer-new 0 0 4096 4096 sp 0)) (fx/filterlayerv16-valid (fx/v16-filter-layer-new 0 0 0 10 sp 0))
+          (fx/filterlayerv16-valid (fx/v16-filter-layer-new 0 0 16 16 sp 20000000)) (layer-view (fx/v16-filter-layer-new 0 0 0 0 sp 0)))))))
+
+;; A filter layer with both alpha channels whole.
+(def- layer-view ((ly fx/FilterLayerV16)) -> any
+  (vec (fx/filterlayerv16-valid ly) (w/u8-hex (fx/filterlayerv16-rgba ly)) (w/u8-hex (fx/filterlayerv16-a-occ ly))))
+
+;; One camera as its fields.
+(def- cam ((c mc/MapCam)) -> any (vec (mc/mapcam-x c) (mc/mapcam-y c) (mc/mapcam-zoom c) (mc/mapcam-turn c) (mc/mapcam-w c) (mc/mapcam-h c)))
+
+;; A world point and a screen point, each from the other.
+(def- spots ((c mc/MapCam)) -> any
+  (over (lambda ((k i64)) -> any (let ((sx (f64/ (f64 (fx* k 37)) 3.0)) (sy (f64/ (f64 (fx* k 53)) 7.0)))
+    (bind ((wx f64) (wy f64)) (mc/screen->cam c sx sy)
+      (bind ((tx f64) (ty f64)) (mc/cam->screen c wx wy)
+        (bind ((ux f64) (uy f64)) (mc/cam->screen c (f64/ (f64 k) 64.0) (f64/ (f64 (fx- 64 k)) 64.0)) (vec wx wy tx ty ux uy)))))) (steps -16 80 8)))
+
+;; Map cameras over a wrapped world and a boxed one: clamping, pinning a world point to a
+;; screen point, fitting a box behind insets, and the tiles each view asks for.
+(def- cameras () -> str
+  (let* ((free (mc/make-maplimits 0.0 24.0 0.0 0.0 1.0 1.0 t)) (boxed (mc/make-maplimits 2.0 9.0 0.2 0.3 0.7 0.6 nil))
+         (cams (list (mc/make-mapcam 0.5 0.5 0.0 0.0 400.0 400.0) (mc/make-mapcam 0.25 0.75 6.5 30.0 800.0 600.0) (mc/make-mapcam 3.25 -0.5 6.0 0.0 400.0 400.0)
+                 (mc/make-mapcam -0.25 1.5 24.0 -179.0 1400.0 1000.0) (mc/make-mapcam 0.45 0.45 12.0 90.0 300.0 900.0) (mc/make-mapcam 0.5 0.5 -3.0 720.0 1.0 1.0)
+                 (mc/make-mapcam (f64 "nan") 0.5 6.0 0.0 400.0 400.0) (mc/make-mapcam 0.5 (f64 "inf") (f64 "inf") (f64 "nan") 400.0 400.0))))
+    (cat (w/line "map scale" (over (lambda ((z i64)) -> any (mc/map-scale (f64/ (f64 z) 4.0))) (steps -40 120 5)))
+      (w/line "cameras" (map-cams cams free boxed))
+      (w/line "camera points" (list (spots (mc/make-mapcam 0.25 0.75 6.5 30.0 800.0 600.0)) (spots (mc/make-mapcam 0.45 0.45 12.0 -90.0 300.0 900.0)) (spots (mc/make-mapcam 0.5 0.5 0.0 0.0 400.0 400.0))))
+      (w/line "camera fit" (list (cam (mc/cam-fit (mc/make-mapcam 0.5 0.5 1.0 30.0 400.0 800.0) free 0.30 0.40 0.31 0.42 100.0 20.0 300.0 20.0))
+          (cam (mc/cam-fit (mc/make-mapcam 0.5 0.5 1.0 0.0 400.0 800.0) boxed 0.2 0.3 0.7 0.6 0.0 0.0 0.0 0.0))
+          (cam (mc/cam-fit (mc/make-mapcam 0.5 0.5 1.0 0.0 400.0 800.0) free 0.5 0.5 0.5 0.5 10.0 10.0 10.0 10.0))
+          (cam (mc/cam-fit (mc/make-mapcam 0.5 0.5 1.0 -45.0 400.0 800.0) free 0.9 0.1 0.1 0.9 0.0 0.0 0.0 0.0))))
+      (w/line "camera pin" (over (lambda ((k i64)) -> any (cam (mc/cam-pin (mc/make-mapcam 0.5 0.5 7.0 25.0 600.0 400.0) free (f64/ (f64 k) 100.0) 0.4 123.5 321.25))) (steps 0 100 11)))
+      (w/line "tiles" (list (tile-views (mc/tiles-visible (mc/make-mapcam 0.5 0.5 3.0 0.0 800.0 600.0) free 0 19))
+          (tile-views (mc/tiles-visible (mc/make-mapcam 0.02 0.5 6.5 30.0 800.0 600.0) free 0 19))
+          (tile-views (mc/tiles-visible (mc/make-mapcam 0.45 0.45 8.0 90.0 300.0 900.0) boxed 2 9))
+          (tile-views (mc/tiles-visible (mc/make-mapcam 0.5 0.5 0.0 0.0 4000.0 4000.0) free 0 19))
+          (tile-views (mc/tiles-visible (mc/make-mapcam 0.5 0.5 24.0 0.0 400.0 400.0) free 0 19)))))))
+
+;; Each camera as given, clamped both ways.
+(def- map-cams ((xs (list mc/MapCam)) (free mc/MapLimits) (boxed mc/MapLimits)) -> (list any)
+  (if (null xs) nil (cons (vec (cam (car xs)) (cam (mc/cam-clamp (car xs) free)) (cam (mc/cam-clamp (car xs) boxed))) (map-cams (cdr xs) free boxed))))
+
+;; Visible tiles with their keys taken apart again.
+(def- tile-views ((xs (list mc/VisTile))) -> (list any)
+  (if (null xs) nil
+    (let ((k (mc/vistile-key (car xs))))
+      (cons (vec k (mc/tile-z k) (mc/tile-x k) (mc/tile-y k) (mc/vistile-copy (car xs)) (mc/vistile-dist (car xs))) (tile-views (cdr xs))))))
+
+;; One touch event of a script.
+(struct Ev (phase i64) (id i64) (x f64) (y f64) (t1 f64))
+
+;; One gesture act with every number it carries, not just its name.
+(def- act ((a mc/GestAct)) -> any
+  (match a
+    ((mc/ActTouch) (vec "touch")) ((mc/ActPan x0 y0 x1 y1) (vec "pan" x0 y0 x1 y1))
+    ((mc/ActPinch x0 y0 x1 y1 dz turn again) (vec "pinch" x0 y0 x1 y1 dz turn again))
+    ((mc/ActTap x y) (vec "tap" x y)) ((mc/ActDoubleTap x y) (vec "double" x y)) ((mc/ActTwoTap x y) (vec "two" x y))
+    ((mc/ActQuickZoom x y d0 d1) (vec "quick" x y d0 d1)) ((mc/ActHold x y) (vec "hold" x y))
+    ((mc/ActHoldMove x y) (vec "hmove" x y)) ((mc/ActHoldEnd x y c) (vec "hend" x y c))
+    ((mc/ActFling vx vy) (vec "fling" vx vy)) ((mc/ActSpin x y vz vr) (vec "spin" x y vz vr))))
+
+;; Acts as views.
+(def- acts ((xs (list mc/GestAct))) -> (list any) (if (null xs) nil (cons (act (car xs)) (acts (cdr xs)))))
+
+;; Play a script with a tick every gap seconds, delivering the events that are due first, and
+;; keep every act in order.
+(def- play ((evs (list Ev)) (g mc/Gest) (now f64) (gap f64) (end f64) (acc (list any))) -> any
+  (cond
+    ((and (pairp evs) (not (f64> (ev-t1 (car evs)) now)))
+     (bind ((g1 mc/Gest) (as (list mc/GestAct))) (mc/gest-step g (ev-phase (car evs)) (ev-id (car evs)) (ev-x (car evs)) (ev-y (car evs)) (ev-t1 (car evs)))
+       (play (cdr evs) g1 now gap end (append acc (acts as)))))
+    ((f64> now end) (vec acc (mc/gest-waiting? g)))
+    (t (bind ((g1 mc/Gest) (as (list mc/GestAct))) (mc/gest-tick g now) (play evs g1 (f64+ now gap) gap end (append acc (acts as)))))))
+
+;; Short for one event.
+(def- e ((p i64) (id i64) (x f64) (y f64) (t1 f64)) -> Ev (make-ev p id x y t1))
+
+;; The same script at four frame rates, because a slow frame must not change what a gesture means.
+(def- script ((evs (list Ev))) -> any
+  (list (play evs (mc/gest-new) 0.0 0.008 3.0 nil) (play evs (mc/gest-new) 0.0 0.033 3.0 nil)
+    (play evs (mc/gest-new) 0.0 0.1 3.0 nil) (play evs (mc/gest-new) 0.0 0.7 3.0 nil)))
+
+;; Motion after n ticks of dt seconds, with every camera along the way.
+(def- ticks ((mo mc/MapMotion) (c mc/MapCam) (l mc/MapLimits) (now f64) (dt f64) (n i64)) -> (list any)
+  (if (fx= n 0) (list (vec (mc/motion-moving? mo) (cam c)))
+    (bind ((m1 mc/MapMotion) (c1 mc/MapCam)) (mc/motion-tick mo c l now dt)
+      (cons (vec (mc/motion-moving? m1) (cam c1)) (ticks m1 c1 l (f64+ now dt) dt (fx- n 1))))))
+
+;; Gestures, the motion they start, flies and zooms, and a tile pyramid through wanting,
+;; arriving, failing, drawing and sweeping.
+(def- motion () -> str
+  (let* ((l (mc/make-maplimits 0.0 24.0 0.0 0.0 1.0 1.0 t)) (c (mc/make-mapcam 0.5 0.5 6.0 10.0 600.0 400.0))
+         (vs (mc/tiles-visible c l 0 19)))
+    (bind ((p1 mc/Pyramid) (want (list i64)) (drop (list i64))) (mc/pyr-want (mc/pyr-new) vs 1.0)
+      (let ((p2 (arrive p1 want 0)))
+        (bind ((p3 mc/Pyramid) (drawn (list mc/DrawTile))) (mc/pyr-draw p2 c vs 1.5)
+          (bind ((p4 mc/Pyramid) (swept (list i64))) (mc/pyr-sweep (mc/pyr-failed (mc/pyr-empty p3 (mc/tile-key 6 30 31)) (mc/tile-key 6 31 32) 2.0) 4)
+            (cat (w/line "gestures" (list
+                    (script (list (e 0 1 50.0 60.0 0.10) (e 2 1 52.0 61.0 0.18)))
+                    (script (list (e 0 1 50.0 60.0 0.10) (e 2 1 50.0 60.0 0.16) (e 0 2 55.0 62.0 0.30) (e 2 2 55.0 62.0 0.36)))
+                    (script (list (e 0 1 50.0 60.0 0.10) (e 1 1 70.0 66.0 0.12) (e 1 1 96.5 74.25 0.14) (e 2 1 96.5 74.25 0.15)))
+                    (script (list (e 0 1 50.0 60.0 0.10) (e 0 2 150.0 60.0 0.12) (e 1 2 170.0 70.0 0.16) (e 1 2 190.0 90.0 0.20) (e 2 1 50.0 60.0 0.24) (e 1 2 200.0 95.0 0.28) (e 2 2 200.0 95.0 0.30)))
+                    (script (list (e 0 1 50.0 60.0 0.10) (e 0 2 150.0 60.0 0.12) (e 2 1 50.0 60.0 0.20) (e 2 2 150.0 60.0 0.21)))
+                    (script (list (e 0 1 50.0 60.0 0.10) (e 2 1 50.0 60.0 0.16) (e 0 1 50.0 60.0 0.28) (e 1 1 50.0 80.0 0.34) (e 1 1 50.0 99.0 0.40) (e 2 1 50.0 99.0 0.60)))
+                    (script (list (e 0 1 50.0 60.0 0.10) (e 1 1 52.0 60.0 0.20) (e 1 1 80.0 90.0 1.20) (e 2 1 81.0 91.0 1.30)))
+                    (script (list (e 0 1 50.0 60.0 0.10) (e 3 1 50.0 60.0 1.20) (e 0 2 9.0 9.0 1.4) (e 2 2 9.0 9.0 1.5)))
+                    (script (list (e 0 1 50.0 60.0 0.10) (e 0 2 150.0 60.0 0.12) (e 0 3 99.0 99.0 0.13) (e 2 3 99.0 99.0 0.14) (e 2 1 50.0 60.0 0.60) (e 2 2 150.0 60.0 0.70)))))
+              (w/line "motion acts" (act-motions c l))
+              (w/line "motion fly" (list (ticks (mc/motion-fly c l 0.75 0.25 12.0 -80.0 0.0) c l 0.0 0.1 30)
+                  (ticks (mc/motion-zoom-by (mc/motion-new) c l 2.5 123.0 321.0) c l 0.0 0.05 20)
+                  (ticks (mc/motion-turn-to (mc/motion-new) 0.0) c l 0.0 0.05 20)
+                  (ticks (mc/motion-fly c l 0.5 0.5 6.0 10.0 0.0) c l 0.0 0.1 5)))
+              (w/line "pyramid" (vec want drop (mc/pyr-ready-count p2) (mc/pyr-moving? p2 1.1) (mc/pyr-moving? p2 9.0) (draw-views drawn) swept (mc/pyr-ready-count p4))))))))))
+
+;; Hand the pyramid every tile it asked for, with a handle each.
+(def- arrive ((p mc/Pyramid) (ks (list i64)) (i i64)) -> mc/Pyramid
+  (if (null ks) p (bind ((p1 mc/Pyramid) (_gone (list i64))) (mc/pyr-ready p (car ks) (fx+ 1000 i) (f64+ 1.0 (f64/ (f64 i) 100.0))) (arrive p1 (cdr ks) (fx+ i 1)))))
+
+;; Tiles to draw, field by field.
+(def- draw-views ((xs (list mc/DrawTile))) -> (list any)
+  (if (null xs) nil
+    (let ((d (car xs)))
+      (cons (vec (mc/drawtile-key d) (mc/drawtile-handle d) (mc/drawtile-sx d) (mc/drawtile-sy d) (mc/drawtile-ss d) (mc/drawtile-x d) (mc/drawtile-y d)
+              (mc/drawtile-size d) (mc/drawtile-turn d) (mc/drawtile-opacity d)) (draw-views (cdr xs))))))
+
+;; What each kind of gesture act does to a camera, and where the motion it leaves comes to rest.
+(def- act-motions ((c mc/MapCam) (l mc/MapLimits)) -> any
+  (let ((one (lambda ((a mc/GestAct)) -> any (bind ((mo mc/MapMotion) (c1 mc/MapCam)) (mc/motion-apply (mc/motion-new) c l a)
+               (vec (cam c1) (mc/motion-moving? mo) (ticks mo c1 l 0.0 0.1 12))))))
+    (list (one (mc/ActTouch)) (one (mc/ActPan 100.0 100.0 180.0 140.0)) (one (mc/ActPinch 300.0 200.0 320.0 190.0 1.25 20.0 nil))
+      (one (mc/ActPinch 300.0 200.0 300.0 200.0 -2.0 -45.0 t)) (one (mc/ActTap 100.0 100.0)) (one (mc/ActDoubleTap 100.0 100.0))
+      (one (mc/ActTwoTap 100.0 100.0)) (one (mc/ActQuickZoom 100.0 100.0 0.0 60.0)) (one (mc/ActFling 900.0 -400.0))
+      (one (mc/ActSpin 300.0 200.0 0.8 60.0)) (one (mc/ActHold 10.0 10.0)))))
+
+;; A canvas over a fixed pattern, with a transform, as the browser builds one.
+(def- canvas-at ((ctm fx/Mat2D) (col i64)) -> cv/CanvasStateV16
+  (cv/make-canvasstatev16 1 1 1 48 36 (pattern 48 36 0 (u8-vec-make (fx* 48 (fx* 36 4)) 0)) nil "https://example.org" col
+    1090519167 40 255 ctm nil 0 0 nil 0 0 0 0 0 nil))
+
+;; Bytes that differ at every position, so a copy from the wrong place cannot match.
+(def- pattern ((w i64) (h i64) (i i64) (b !u8-vec)) -> u8-vec
+  (if (fx>= i (u8-vec-len b)) b (pattern w h (fx+ i 1) (u8-vec-set b i (fxand (fx+ (fx* i 37) (fxshr i 3)) 255)))))
+
+;; A canvas result as its counters, taint and every pixel, or its error.
+(def- canvas-view ((r (res/Result cv/CanvasStateV16 str))) -> any
+  (match r ((res/Err e) (res/Err e)) ((res/Ok c) (canvas-fields c))))
+
+;; A canvas as its counters, taint and every pixel.
+(def- canvas-fields ((c cv/CanvasStateV16)) -> any
+  (vec (cv/canvasstatev16-gen c) (cv/canvasstatev16-cturn c) (cv/canvasstatev16-w c) (cv/canvasstatev16-h c) (cv/canvasstatev16-tainted c)
+    (cv/canvasstatev16-ops c) (cv/canvasstatev16-raster-px c) (cv/canvasstatev16-segs c) (w/u8-hex (cv/canvasstatev16-rgba c))))
+
+;; The must-succeed canvas of a step.
+(def- cv-ok ((r (res/Result cv/CanvasStateV16 str))) -> cv/CanvasStateV16 (w/must r))
+
+;; Canvas 2D under an identity and under transforms that turn, mirror and shear it: rects,
+;; gradients, paths with arcs and curves, text, images from another origin, and the budgets
+;; and taint that refuse reads afterwards.
+(def- canvases () -> str
+  (let* ((plain (cv-ok (cv/canvas2d-new 1 1 48 36 "https://example.org" 1 0)))
+         (turned (canvas-at (or (fx/v16-mat-mul-checked (fx/v16-mat-translate 24 18) (fx/v16-mat-rotate-deg 30000)) (fx/v16-mat-id)) 4278190335))
+         (mirrored (canvas-at (fx/make-mat2d -65536 0 0 65536 3145728 0) 2147516671))
+         (sheared (canvas-at (fx/make-mat2d 65536 32768 -16384 49152 0 655360) 1090519167))
+         (painted (cv-ok (cv/canvas2d-fill-text (cv-ok (cv/canvas2d-stroke-path (cv-ok (cv/canvas2d-close-path
+                    (cv-ok (cv/canvas2d-arc (cv-ok (cv/canvas2d-quad-to (cv-ok (cv/canvas2d-line-to (cv/canvas2d-move-to
+                      (cv-ok (cv/canvas2d-fill-linear-gradient (cv-ok (cv/canvas2d-stroke-rect
+                        (cv-ok (cv/canvas2d-fill-rect (cv/canvas2d-set-line-width (cv/canvas2d-set-stroke (cv/canvas2d-set-fill plain 4278190335) 65535) 40) 3 4 30 20 1))
+                        8 2 34 28 1)) 0 24 48 12 4278190335 65535 4 1)) 4 30) 20 6)) 34 2 44 16)) 24 18 9 0 270000)))) 1)) "Alien 2D!" 5 20 1)))
+         (snap (cv/canvas2d-as-snap painted))
+         (foreign (cv/make-imgsnapv16 (pattern 12 9 0 (u8-vec-make (fx* 12 (fx* 9 4)) 0)) 12 9 "https://other.example" nil nil t)))
+    (cat (w/line "canvas painted" (canvas-fields painted))
+      (w/line "canvas turned" (list (canvas-view (cv/canvas2d-fill-rect turned -18 -10 36 20 1)) (canvas-view (cv/canvas2d-clear-rect turned -10 -20 20 40 1))
+          (canvas-view (cv/canvas2d-fill-linear-gradient turned -20 -12 40 24 4278190335 65535 8 1)) (canvas-view (cv/canvas2d-stroke-rect turned -20 -12 40 24 1))))
+      (w/line "canvas mirrored and sheared" (list (canvas-view (cv/canvas2d-fill-rect mirrored 4 4 30 20 1)) (canvas-view (cv/canvas2d-fill-rect sheared 2 2 30 20 1))
+          (canvas-view (cv/canvas2d-fill-linear-gradient sheared 0 0 40 24 65535 4278190335 2 1))))
+      (w/line "canvas paths" (list (canvas-view (cv/canvas2d-fill-path (path-of turned) 1)) (canvas-view (cv/canvas2d-stroke-path (path-of sheared) 1))
+          (canvas-view (cv/canvas2d-fill-path (cv-ok (cv/canvas2d-arc (cv/canvas2d-begin-path plain) 24 18 15 0 360000)) 1))
+          (canvas-view (cv/canvas2d-stroke-path (cv-ok (cv/canvas2d-line-to (cv/canvas2d-move-to plain -3000 5) 3000 5)) 1))))
+      (w/line "canvas extents" (list (canvas-view (cv/canvas2d-fill-rect plain 40 30 -30 -20 1)) (canvas-view (cv/canvas2d-fill-rect plain 3 3 0 9 1))
+          (canvas-view (cv/canvas2d-fill-rect plain -20 -20 200 200 1)) (canvas-view (cv/canvas2d-fill-rect plain 5000 3 -4999 5 1))
+          (canvas-view (cv/canvas2d-resize painted 24 18 2 1 0)) (canvas-view (cv/canvas2d-resize painted 4000 4000 2 1 0))))
+      (w/line "canvas images" (let ((tainted (cv/canvas2d-draw-image plain foreign 4 4 24 18 1)))
+        (vec (canvas-view (cv/canvas2d-draw-image plain snap 2 2 24 18 1)) (canvas-view (cv/canvas2d-draw-image plain snap 40 30 -24 -18 1))
+          (canvas-view tainted)
+          (match tainted ((res/Ok c) (vec (cv/canvas2d-get-image-data c 0 0 4 4) (match (cv/canvas2d-to-data-url-bmp c) ((res/Err e) e) ((res/Ok _) "read a tainted canvas")))) ((res/Err e) e)))))
+      (w/line "canvas reads" (vec (match (cv/canvas2d-get-image-data painted 4 4 16 12) ((res/Ok p) (vec (cv/canvasstatev16-ops (car p)) (w/u8-hex (cdr p)))) ((res/Err e) e))
+          (match (cv/canvas2d-get-image-data painted -4 -4 16 12) ((res/Ok p) (w/u8-hex (cdr p))) ((res/Err e) e))
+          (match (cv/canvas2d-get-image-data painted 0 0 1024 1024) ((res/Ok _) "too large") ((res/Err e) e))
+          (match (cv/canvas2d-to-data-url-bmp (cv-ok (cv/canvas2d-resize painted 16 12 2 1 0))) ((res/Ok p) (cdr p)) ((res/Err e) e))))
+      (w/line "canvas refused" (list (canvas-view (cv/canvas2d-new 1 1 0 10 "https://example.org" 1 0)) (canvas-view (cv/canvas2d-new 1 1 1025 10 "https://example.org" 1 0))
+          (canvas-view (cv/canvas2d-new 1 1 512 512 "https://example.org" 99 9000000)) (canvas-view (cv/canvas2d-fill-linear-gradient plain 0 0 10 10 1 2 1 1))
+          (canvas-view (cv/canvas2d-fill-linear-gradient plain 0 0 10 10 1 2 99 1))
+          (canvas-view (cv/canvas2d-stroke-path (cv-ok (cv/canvas2d-line-to (cv/canvas2d-move-to (cv/canvas2d-set-line-width plain 1024) 0 0) 0 3000)) 1)))))))
+
+;; A path with a move, lines, a curve, an arc and a close, ready to fill or stroke.
+(def- path-of ((c cv/CanvasStateV16)) -> cv/CanvasStateV16
+  (cv-ok (cv/canvas2d-close-path (cv-ok (cv/canvas2d-arc (cv-ok (cv/canvas2d-quad-to
+    (cv-ok (cv/canvas2d-line-to (cv-ok (cv/canvas2d-line-to (cv/canvas2d-move-to (cv/canvas2d-begin-path c) -16 12) 0 -14)) 16 10)) 24 18 4 20)) 0 0 8 45000 300000)))))
+
+;; The operating system display list and the direct rasterizer it shares, with every icon,
+;; text at both scales, clipping at every edge and alpha that has to blend.
+(def- display () -> str
+  (let* ((bg (osr/rgba 18 22 34 255)) (fg (osr/rgba 240 180 60 255)) (half (osr/rgba 56 189 248 128))
+         (ops (reverse (osr/dl-mask-canvas-rect (osr/dl-draw-touch-indicator (osr/dl-draw-text-centered
+                (osr/dl-draw-icon (osr/dl-dim-rect (osr/dl-fill-circle (osr/dl-stroke-rrect
+                  (osr/dl-fill-rrect (osr/dl-fill-rect (osr/dl-clear nil bg) -6 4 40 22 half) 8 8 56 34 10 fg) 12 12 48 26 8 3 (osr/rgba 20 200 120 200))
+                  56 24 15 (osr/rgba 220 60 60 170)) 30 18 44 30) 4 44 36 (osr/ICON-CLOCK) fg bg) 0 40 80 20 "Alien" fg 1) 64 48) 66 4 12 12))))
+    (cat (w/line "display list" (vec (op-views ops) (w/u8-hex (osr/dl-exec-u8! (osr/surface-alloc 80 72 bg) 80 72 ops))))
+      (w/line "icons" (over (lambda ((i i64)) -> any (w/u8-hex (osr/draw-icon! (osr/surface-alloc 40 40 bg) 40 40 2 2 36 i fg bg))) (list 1 2 3 4 5 6 7 0)))
+      (w/line "display direct" (w/u8-hex (osr/draw-text-centered! (osr/mask-canvas-rect! (osr/draw-touch-indicator! (osr/dim-rect!
+          (osr/fill-circle! (osr/stroke-rrect! (osr/stroke-rect! (osr/fill-rrect! (osr/fill-rect! (osr/surface-alloc 64 56 bg) 64 56 50 40 40 40 half)
+            64 56 4 4 40 30 14 fg) 64 56 2 2 60 52 2 half) 64 56 10 10 44 36 18 4 (osr/rgba 20 200 120 220)) 64 56 0 0 18 (osr/rgba 220 60 60 180))
+          64 56 20 20 30 20) 64 56 32 28) 64 56 52 4 12 12) 64 56 0 36 64 20 "OS 2D" fg 2)))
+      (w/line "display text" (list (w/u8-hex (osr/draw-text! (osr/surface-alloc 96 20 bg) 96 20 2 2 "ABCDEFGHIJ" fg 1))
+          (w/u8-hex (osr/draw-text! (osr/surface-alloc 96 20 bg) 96 20 -10 -4 "abcdefghij 0123456789" fg 1))
+          (w/u8-hex (osr/draw-text! (osr/surface-alloc 96 36 bg) 96 36 0 0 "!@#$%^&*()" half 2))))
+      (w/line "display geometry" (vec (over (lambda ((r i64)) -> any (over (lambda ((y i64)) -> any (vec (osr/corner-inset r y) (osr/circle-dx r y))) (steps -2 20 2))) (list 0 1 5 12 18))
+          (list (osr/surface-dims-ok? 0 10) (osr/surface-dims-ok? 80 72) (osr/surface-dims-ok? 100000 100000) (osr/clampi -5 0 10) (osr/clampi 99 0 10)
+            (osr/rgba 300 -1 128 999) (osr/color-le-u32 fg) (osr/color-px fg) (osr/repeat-px "ab" 5) (osr/MASK-SURFACE-RGBA)
+            (osr/rgba-fnv1a-32 (osr/surface-alloc 8 8 bg)) (osr/rgba-fnv1a-56 (osr/surface-alloc 8 8 bg)) (osr/rgba-sha256-hex (osr/surface-alloc 8 8 bg))))))))
+
+;; Display-list operations field by field.
+(def- op-views ((xs (list osr/DrawOp))) -> (list any)
+  (if (null xs) nil
+    (let ((o (car xs)))
+      (cons (vec (osr/drawop-kind o) (osr/drawop-a o) (osr/drawop-b o) (osr/drawop-c o) (osr/drawop-d o) (osr/drawop-e o) (osr/drawop-f o) (osr/drawop-text o))
+        (op-views (cdr xs))))))
+
+;; Answers known without the libraries: a quarter turn in both matrix kinds, an inverse that
+;; undoes a scale exactly, floor division below zero, map wrapping and zoom, a tile key that
+;; comes apart as it went together, and a negative canvas rectangle that paints its mirror.
+(def- known () -> str
+  (let* ((free (mc/make-maplimits 0.0 24.0 0.0 0.0 1.0 1.0 t)) (plain (cv-ok (cv/canvas2d-new 1 1 48 36 "https://example.org" 1 0)))
+         (red (cv/canvas2d-set-fill plain 4278190335)) (m2 (m/mat-mul (m/mat-translate 8.0 -4.0) (m/mat-scale 4.0 0.25))))
+    (cat (w/check "quarter turn is Q16 exact" (q16 (fx/v16-mat-rotate-deg 90000)) (vec 0 -65536 65536 0 0 0))
+      (w/check "identity point" (vec (m/mat-apply-x (m/mat-id) 3.25 -7.5) (m/mat-apply-y (m/mat-id) 3.25 -7.5)) (vec 3.25 -7.5))
+      (w/check "inverse undoes a power of two" (mat (let ((i (m/mat-invert m2))) (if (null i) nil (m/mat-mul m2 i)))) (mat (m/mat-id)))
+      (w/check "singular has no inverse" (m/mat-invert (m/make-matrix 1.0 2.0 2.0 4.0 5.0 6.0)) nil)
+      (w/check "sine of a right angle" (near? (m/f64-sin (m/half-pi)) 1.0 1.0e-15) t)
+      (w/check "atan2 of the negative axis" (near? (m/f64-atan2 0.0 -1.0) (m/pi) 1.0e-15) t)
+      (w/check "floor below zero" (fx/v16-div-floor -7 3) -3)
+      (w/check "ceiling below zero" (fx/v16-div-ceil -7 3) -2)
+      (w/check "map scale at zoom zero" (mc/map-scale 0.0) 256.0)
+      (w/check "map scale doubles" (mc/map-scale 10.0) 262144.0)
+      (w/check "wrapped camera" (mc/mapcam-x (mc/cam-clamp (mc/make-mapcam 3.25 0.5 6.0 0.0 400.0 400.0) free)) 0.25)
+      (w/check "tile key" (let ((k (mc/tile-key 12 3456 789))) (vec (mc/tile-z k) (mc/tile-x k) (mc/tile-y k))) (vec 12 3456 789))
+      (w/check "screen round trip" (let ((c (mc/make-mapcam 0.25 0.75 6.5 30.0 800.0 600.0)))
+        (bind ((wx f64) (wy f64)) (mc/screen->cam c 123.5 456.25)
+          (bind ((sx f64) (sy f64)) (mc/cam->screen c wx wy) (and (near? sx 123.5 1.0e-6) (near? sy 456.25 1.0e-6))))) t)
+      (w/check "negative canvas rectangle" (equal (w/u8-str (cv/canvasstatev16-rgba (cv-ok (cv/canvas2d-fill-rect red 40 30 -30 -20 1))))
+        (w/u8-str (cv/canvasstatev16-rgba (cv-ok (cv/canvas2d-fill-rect red 10 10 30 20 1))))) t)
+      (w/check "icon list paints the icon" (let ((bg (osr/rgba 18 22 34 255)) (fg (osr/rgba 240 180 60 255)))
+        (equal (w/u8-str (osr/draw-icon! (osr/surface-alloc 40 40 bg) 40 40 2 2 36 3 fg bg))
+          (w/u8-str (osr/dl-exec-u8! (osr/surface-alloc 40 40 bg) 40 40 (reverse (osr/dl-draw-icon nil 2 2 36 3 fg bg)))))) t))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (scalar) (affine) (fixed) (filters) (cameras) (motion) (canvases) (display) (known))))
