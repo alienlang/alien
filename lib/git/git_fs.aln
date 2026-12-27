@@ -472,16 +472,23 @@
   (def- unresolved-ref-err? ((m str)) -> bool
     (and (fx>= (len m) 20) (bytes-span-eq m 0 "git: unresolved ref ")))
 
-  ;; Try candidate ref names in gitrevisions(7) order, propagating non-missing errors (cycles, EACCES, ELOOP).
-  (def- resolve-rev-candidates ((repo GitFsRepo) (cands (list str)) (orig str)) -> (res/Result str str) (!fs-ro !try)
+  ;; True iff err-msg says a file exists but does not hold a ref, e.g. .git/config or .git/index probed for a branch "config".
+  (def- not-a-ref-err? ((m str)) -> bool
+    (_cu/str-in-list? m (list "git: malformed ref file" "git: empty ref file" "git: invalid hex oid"
+                              "git: invalid symbolic ref target" "git: file exceeds size limit")))
+
+  ;; Try candidate ref names in gitrevisions(7) order, propagating other errors (cycles, EACCES, ELOOP) at once.
+  ;; Returns err when no candidate resolves; a file that is not a ref replaces it and the search goes on, as in git.
+  (def- resolve-rev-candidates ((repo GitFsRepo) (cands (list str)) (err str)) -> (res/Result str str) (!fs-ro !try)
     (if (null cands)
-      (res/Err (cat "git: unresolved ref " orig))
+      (res/Err err)
       (match (git-fs-resolve-ref repo (car cands))
         ((res/Ok oid) (res/Ok oid))
         ((res/Err m)
-         (if (unresolved-ref-err? m)
-           (resolve-rev-candidates repo (cdr cands) orig)
-           (res/Err m))))))
+         (cond
+           ((unresolved-ref-err? m) (resolve-rev-candidates repo (cdr cands) err))
+           ((not-a-ref-err? m) (resolve-rev-candidates repo (cdr cands) m))
+           (t (res/Err m)))))))
 
   ;; Resolve a revision string following gitrevisions(7): hex OID, exact ref, refs/<r>, tags, heads, remotes, remotes/<r>/HEAD.
   (def git-fs-resolve-rev ((repo GitFsRepo) (rev-str str)) -> (res/Result str str) (!fs-ro !try)
@@ -496,7 +503,7 @@
                                      (cat "refs/heads/" rev-str)
                                      (cat "refs/remotes/" rev-str)
                                      (cat "refs/remotes/" rev-str "/HEAD"))
-                               rev-str))))
+                               (cat "git: unresolved ref " rev-str)))))
 
   ;; Recursively collect loose ref files under base-dir without following directory symlinks (bounded by depth and count).
   (def- scan-refs-dir ((repo GitFsRepo) (base-dir str) (pfx str) (depth i64) (cnt i64)

@@ -657,6 +657,29 @@
          (_k5 (check-refs-match git-bin wt names)))
     (and _k1 _k2 _k3 _k4 _k5 (check-revs-match git-bin wt (open-or-die wt) revs))))
 
+;; Point branch name at HEAD for every name.
+(def- branch-each ((git-bin str) (dir str) (names (list str))) -> bool (!io !exec)
+  (if (null names)
+    t
+    (let ((_b (git-cmd git-bin dir (list "branch" (car names)) "1700006000" "")))
+      (branch-each git-bin dir (cdr names)))))
+
+;; A branch may share its name with a file in the git directory; that file is not a ref, so the branch must resolve.
+(def- test-branch-named-like-git-file ((git-bin str) (td str)) -> bool (!io !fs !exec !try)
+  (let* ((r (sh/path-join td "repo_names"))
+         (names (list "config" "index" "description" "packed-refs" "COMMIT_EDITMSG" "hooks" "info"))
+         (_mk (sh/mkdir-p r))
+         (_i (git-cmd git-bin r (list "init" "-q" "-b" "main") "1700006000" ""))
+         (_c0 (commit-file git-bin r "0" "1700006000"))
+         (_d (write-file (sh/path-join r ".git/description") "Unnamed repository\n"))
+         (_b (branch-each git-bin r names))
+         (_k1 (check-revs-match git-bin r (open-or-die r) names))
+         (_pr (git-cmd git-bin r (list "pack-refs" "--all") "1700006000" ""))
+         (_long (write-file (sh/path-join r ".git/description") (rep-str "text " 2000 (strbuf-new 10000)))))
+    (and _k1
+         (check-revs-match git-bin r (open-or-die r) names)
+         (check (res/err-p (gfs/git-fs-resolve-rev (open-or-die r) "HEAD.none")) "unknown revision returns Err"))))
+
 ;; Run all live oracle phases inside temp workspace td: loose, aggressive OFS_DELTA, REF_DELTA, multi-pack,
 ;; index v3, worktree, bare repo, merge-base, ancestor, tree diff, and hardening regressions.
 (def- run-oracle-in ((git-bin str) (td str)) -> bool (!io !fs !exec !try)
@@ -733,8 +756,9 @@
          (_p8 (test-shallow-clone git-bin td))
          (_p9 (test-skip-hash-index git-bin td))
          (_p10 (test-pseudo-refs git-bin td))
-         (_p11 (test-per-worktree-refs git-bin td)))
-    (and _p1 _chk-meta _p2 _p3 _p4 _chk-v3 _p5 _p6 _p7 _p8 _p9 _p10 _p11)))
+         (_p11 (test-per-worktree-refs git-bin td))
+         (_p12 (test-branch-named-like-git-file git-bin td)))
+    (and _p1 _chk-meta _p2 _p3 _p4 _chk-v3 _p5 _p6 _p7 _p8 _p9 _p10 _p11 _p12)))
 
 ;; Entry point locating system `git` (emitting [SKIP] if absent) and running all differential oracle phases.
 (def main () -> str (!io !fs !exec !try)
