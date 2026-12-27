@@ -158,21 +158,22 @@
           (let ((pos (fx- (i32-vec-ref offs k) 1)))
             (sort-syms lens (fx- i 1) (i32-vec-set offs k pos) (i32-vec-set out pos i)))))))
 
-  ;; Computes max secondary bit width (1..5) per 10-bit prefix across canonical lengths 11..15.
+  ;; Visits each 10-bit prefix once per canonical length, longest width winning.
   ;; @opt-hot
   (def- scan-sec-widths ((levels i64-vec) (len0 i64) (i i64) (cnt i64) (code i64) (sb !u8-vec)) -> u8-vec
     (cond
       ((fx> len0 15) sb)
-      ((fx= i cnt)
+      ((fx>= i cnt)
        (if (fx= len0 15)
          sb
          (let* ((nl (fx+ len0 1)) (meta (i64-vec-ref levels nl)))
            (scan-sec-widths levels nl 0 (fxand (fxshr meta 16) 4095) (fxand meta 65535) sb))))
-      (t (let* ((pfx (fxand (rev-bits (fx+ code i) len0) 1023))
-                (need (fx- len0 10))
-                (cur (u8-vec-ref sb pfx))
-                ((sb1 !u8-vec) (if (fx> need cur) (u8-vec-set sb pfx need) sb)))
-           (scan-sec-widths levels len0 (fx+ i 1) cnt code sb1)))))
+      (t (let* ((need (fx- len0 10))
+                (span (fxshl 1 need))
+                (c (fx+ code i))
+                (prefix (rev-bits (fxshr c need) 10))
+                (step (fx- span (fxand c (fx- span 1)))))
+           (scan-sec-widths levels len0 (fx+ i step) cnt code (u8-vec-set sb prefix need))))))
 
   ;; Sums exact secondary table entries required by sec-bits[0..1024).
   (def- sum-sec-entries ((sb u8-vec) (i i64) (acc i64)) -> i64
