@@ -142,6 +142,39 @@
     (strbuf-to-str b)
     (long-iv257 (fx+ i 1) (strbuf-push-byte! b (fxand (fx+ (fx* i 19) 3) 255)))))
 
+;; One 85-byte seal and open whose counter wraps in batch slot `pos`; `want` is SHA-256(ct || tag).
+(def- ck-slot ((k str) (pos i64) (iv str) (want str) (tl Tally)) -> Tally
+  (let* ((k16 (fx= (len k) 16))
+         (pt (wrap-pt-loop 85 0 (strbuf-new 85)))
+         (ct (if k16 (bytes-aes128-gcm-seal-iv k (hx iv) "" pt) (bytes-aes256-gcm-seal-iv k (hx iv) "" pt)))
+         (label (cat "inc_32 slot " (str pos) (if k16 " AES-128" " AES-256"))))
+    (->> tl
+      (ck (cat label " sha256") (hx want) (sha256 ct))
+      (ck (cat label " open") pt (if k16 (bytes-aes128-gcm-open-iv k (hx iv) "" ct) (bytes-aes256-gcm-open-iv k (hx iv) "" ct))))))
+
+;; inc_32 wraparound inside each slot of the 4-block portable counter batch, on 5 full blocks and a 5-byte tail. The IVs
+;; were solved from GHASH so that J0 ends in fffffffc, fffffffd, fffffffe or ffffffff; digests are from OpenSSL 3.5.9.
+(def- t-wrap-each-slot ((tl Tally)) -> Tally
+  (let* ((k256 (hx "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"))
+         (k128 (sub k256 0 16)))
+    (->> tl
+      (ck-slot k128 3 "417c6145a1713e12e8cb88eb698cd9bb"
+        "3d7398510d909aced166d629aadaed7887dbf8a28801cb1ac81dddea053176b3")
+      (ck-slot k128 2 "692c6cb138f873ba97f2c9c8c6e9caf6"
+        "9ea16864345f1e6e44fcbab7c1a80ffeacb6600af8c6cf27ef18a08b1716104d")
+      (ck-slot k128 1 "11dc7aac9263a54216b90aac3746ff21"
+        "6de8a47e3858bea9d93a5fc46473ea71af7103e781e53478ea2f9923bf7e3ad0")
+      (ck-slot k128 0 "398c77580beae8ea69804b8f9823ec6c"
+        "ae7482a02f28c2b7e90fca96eb79c0d2f9bd2708680f6f518025dded3fa99486")
+      (ck-slot k256 3 "36c80b6ff1be46078a266ef9d0c44ac7"
+        "a3ea30e93616e7434dff1ae9b939357de5aba2a28497ea1254a79a67eff58259")
+      (ck-slot k256 2 "07859377194f4d6cd55f087b0ab30f61"
+        "6c55b9ecabf9bcb3b0d60191f4d52f34e731c21257a80f1bf152389803df453f")
+      (ck-slot k256 1 "54533b5e205c50d134d4a3fc642ac18b"
+        "841f99e2b29781bdb0203329a3fa44b8c249c9ee77356b5dd4cebf23a7e99294")
+      (ck-slot k256 0 "651ea346c8ad5bba6badc57ebe5d842d"
+        "21512c75775f15bcbe6bc18795af484cca0590d4e7e66991e91bd8e65a2bca54"))))
+
 ;; Verify batch-boundary and partial-tail inc_32(J0) wraparound plus 257-byte long IVs for AES-128 and AES-256.
 (def- t-wrap-and-long-iv ((tl Tally)) -> Tally
   (let* ((k256 (hx "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308"))
@@ -283,7 +316,7 @@
 
 ;; Run the complete pure KAT, wraparound, compatibility, closure, and quick matrix roundtrip checks.
 (def main () -> str
-  (let* ((tl (->> (make-tally 0 nil) t-nist-non96 t-pinned-and-wrap t-wrap-and-long-iv t-compat-and-closures))
+  (let* ((tl (->> (make-tally 0 nil) t-nist-non96 t-pinned-and-wrap t-wrap-and-long-iv t-wrap-each-slot t-compat-and-closures))
          (_ (matrix-iv-loop (list 1 8 12 16 60 64) (list 0 1 16 64 256) (list 0 16) nil)))
     (if (null (tally-fails tl))
       "ALL_TESTS_PASSED"
