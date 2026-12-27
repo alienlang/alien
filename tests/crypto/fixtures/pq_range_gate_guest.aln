@@ -1,0 +1,138 @@
+;;; tests/crypto/fixtures/pq_range_gate_guest.aln -- Workload for constant_time/pq_range_gate_test.aln
+;;;
+;;; `main` runs one workload and returns 0: ML-KEM (1), ML-DSA (3), the X25519 hybrid (5) and X-Wing (7) over n keys each,
+;;; ML-KEM (2) and ML-DSA (4) with inputs at the ends of their encodings, lanes just inside every gate (6), or, for
+;;; 10 + i, one lane just outside gate side i of 0..13.
+(import result :as r)
+(import crypto_sha3 :as s3)
+(import crypto_mlkem :as k)
+(import crypto_mldsa :as d)
+(import crypto_mlkem_ntt :as kn)
+(import crypto_hpke :as h)
+
+;; n pseudorandom bytes for use lab and index i.
+(def- rb ((lab str) (i i64) (n i64)) -> str (s3/shake256 (cat lab (bytes-patch-u32 "0000" 0 i)) n))
+
+;; 0, or an error naming the failed check w.
+(def- must ((b bool) (w str)) -> i64 (if b 0 (error w)))
+
+;; Value of an Ok, else raise its error.
+(def- (ok! a) ((x (r/Result a str))) -> a (match x ((r/Ok v) v) ((r/Err e) (error e))))
+
+;; s repeated n times.
+(def- rep ((s str) (n i64)) -> str
+  (cond ((fx= n 0) "") ((fx= n 1) s) (t (let ((h (rep s (fxshr n 1)))) (if (fx= (fxand n 1) 1) (cat h h s) (cat h h))))))
+
+;; ---------------------------------------------------------------------------
+;; ML-KEM with module rank n = 2, 3 or 4
+;; ---------------------------------------------------------------------------
+
+;; Key pair from a 64-byte seed.
+(def- kem-keys ((n i64) (seed str)) -> k/KemKeys
+  (ok! (cond ((fx= n 2) (k/mlkem512-keygen-seed seed)) ((fx= n 3) (k/mlkem768-keygen-seed seed)) (t (k/mlkem1024-keygen-seed seed)))))
+
+;; Encapsulate message m.
+(def- kem-enc ((n i64) (ek str) (m str)) -> k/KemEnc
+  (ok! (cond ((fx= n 2) (k/mlkem512-encaps-internal ek m)) ((fx= n 3) (k/mlkem768-encaps-internal ek m)) (t (k/mlkem1024-encaps-internal ek m)))))
+
+;; Decapsulate ct.
+(def- kem-dec ((n i64) (dk str) (ct str)) -> str
+  (ok! (cond ((fx= n 2) (k/mlkem512-decaps dk ct)) ((fx= n 3) (k/mlkem768-decaps dk ct)) (t (k/mlkem1024-decaps dk ct)))))
+
+;; One key: a round trip and a random ciphertext.
+(def- kem-one ((n i64) (i i64)) -> i64
+  (let* ((kp (kem-keys n (rb "kem" i 64))) (e (kem-enc n (k/kemkeys-ek kp) (rb "msg" i 32))) (ct (k/kemenc-ct e)))
+    (must (and (equal (kem-dec n (k/kemkeys-dk kp) ct) (k/kemenc-ss e))
+               (fx= (len (kem-dec n (k/kemkeys-dk kp) (rb "bad" i (len ct)))) 32)) "ML-KEM")))
+
+;; Keys i..n-1 of every rank.
+(def- kem-all ((i i64) (n i64)) -> i64
+  (if (fx= i n) 0 (progn (kem-one 2 i) (kem-one 3 i) (kem-one 4 i) (kem-all (fx+ i 1) n))))
+
+;; One polynomial with every coefficient c, 12 bits each.
+(def- p12 ((c i64)) -> str (kn/byte-encode (i64-vec-make 256 c) 0 256 12))
+
+;; A key whose secret coefficients are all s and public ones all u, with ciphertext and message bytes all b.
+(def- kem-ext ((n i64) (s i64) (u i64) (b i64)) -> i64
+  (let* ((ek (cat (rep (p12 u) n) (rb "rho" s 32))) (dk (bytes-concat (list (rep (p12 s) n) ek (s3/sha3-256 ek) (rb "z" b 32))))
+         (ct (rep (bytes-byte b) (cond ((fx= n 2) 768) ((fx= n 3) 1088) (t 1568)))))
+    (must (and (fx= (len (kem-dec n dk ct)) 32) (fx= (len (k/kemenc-ss (kem-enc n ek (rep (bytes-byte b) 32)))) 32)) "ML-KEM extremes")))
+
+;; Extremes of ranks n..4: coefficients 0, q / 2 and q - 1.
+(def- kem-exts ((n i64)) -> i64
+  (if (fx= n 5) 0
+    (progn (kem-ext n 3328 3328 255) (kem-ext n 3328 3328 0) (kem-ext n 0 0 255) (kem-ext n 1664 1665 85) (kem-ext n 1665 3328 170)
+           (kem-ext n 1 3328 255) (kem-exts (fx+ n 1)))))
+
+;; ---------------------------------------------------------------------------
+;; ML-DSA with parameter set id = 44, 65 or 87
+;; ---------------------------------------------------------------------------
+
+;; One key: sign, verify, and reject another message.
+(def- dsa-one ((id i64) (i i64)) -> i64
+  (let* ((kp (ok! (d/mldsa-keygen id (rb "xi" i 32)))) (sg (ok! (d/mldsa-sign id (rb "xi" i 32) (rb "m" i 40) "c" (rb "rnd" i 32)))))
+    (must (and (d/mldsa-verify id (d/keypair-pk kp) (rb "m" i 40) "c" sg)
+               (not (d/mldsa-verify id (d/keypair-pk kp) (rb "m" (fx+ i 1) 40) "c" sg))) "ML-DSA")))
+
+;; Keys i..n-1 of every parameter set.
+(def- dsa-all ((i i64) (n i64)) -> i64
+  (if (fx= i n) 0 (progn (dsa-one 44 i) (dsa-one 65 i) (dsa-one 87 i) (dsa-all (fx+ i 1) n))))
+
+;; One polynomial with every bits-wide field c: a holds the nb bits not yet written.
+(def- pack ((c i64) (bits i64) (i i64) (a i64) (nb i64) (s !strbuf)) -> str
+  (cond ((fx>= nb 8) (pack c bits i (fxshr a 8) (fx- nb 8) (strbuf-push-byte! s (fxand a 255))))
+        ((fx= i 256) (strbuf-to-str s))
+        (t (pack c bits (fx+ i 1) (fxxor a (fxshl c nb)) (fx+ nb bits) s))))
+
+;; Verify with every t1 coefficient 1023 (pkl bytes) and every z coefficient at the largest, then the smallest, accepted
+;; value: l polynomials of bits-wide fields g - z, |z| = zmax, a cb-byte challenge and hl zero hint bytes.
+(def- dsa-ext ((id i64) (pkl i64) (l i64) (cb i64) (hl i64) (bits i64) (g i64) (zmax i64)) -> i64
+  (let* ((pk (cat (rb "r" id 32) (rep (bytes-byte 255) pkl)))
+         (sig (lambda ((z i64)) -> str (cat (rb "c" id cb) (rep (pack (fx- g z) bits 0 0 0 (strbuf-new 640)) l) (rep (bytes-byte 0) hl)))))
+    (must (not (or (d/mldsa-verify id pk "m" "" (sig zmax)) (d/mldsa-verify id pk "m" "" (sig (fx- 0 zmax))))) "ML-DSA extremes")))
+
+;; ---------------------------------------------------------------------------
+;; Hybrids
+;; ---------------------------------------------------------------------------
+
+;; X25519MLKEM768 key shares i..n-1.
+(def- hybrid-all ((i i64) (n i64)) -> i64
+  (if (fx= i n) 0
+    (let* ((sd (rb "hs" i 64)) (xs (rb "hx" i 32)) (e (ok! (k/x25519-mlkem768-server-encaps (ok! (k/x25519-mlkem768-client-share sd xs)) (rb "hm" i 32) (rb "hy" i 32)))))
+      (progn (must (equal (k/kemenc-ss e) (ok! (k/x25519-mlkem768-client-decaps sd xs (k/kemenc-ct e)))) "hybrid") (hybrid-all (fx+ i 1) n)))))
+
+;; HPKE messages i..n-1 under the X-Wing KEM.
+(def- xwing-all ((i i64) (n i64)) -> i64
+  (if (fx= i n) 0
+    (let* ((kp (ok! (h/hpke-xwing-keygen-derand (rb "k" i 32)))) (su (h/hpke-suite (h/hpke-kem-xwing) (h/hpke-kdf-hkdf-sha256) (h/hpke-aead-aes-256-gcm))) (p (rb "p" i 40))
+           (o (ok! (h/hpke-seal-base su (h/hpkekp-pk kp) "i" "a" p (rb "e" i 64)))))
+      (progn (must (equal p (ok! (h/hpke-open-base su (h/hpkeseal-enc o) (h/hpkekp-sk kp) "i" "a" (h/hpkeseal-ct o)))) "X-Wing") (xwing-all (fx+ i 1) n)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate controls
+;; ---------------------------------------------------------------------------
+
+;; Transform in mode with lane 77 = x and every other lane 0.
+(def- ntt ((mode i64) (x i64)) -> i64 (fxand 0 (i64-vec-ref (i64-vec-ntt (put (i64-vec-make 256 0) 77 x) mode 0 1) 0)))
+
+;; Product with lane 200 of operand w (0 = d, 1 = a, 2 = b) = x and every other lane 1.
+(def- mul ((spec i64) (w i64) (x i64)) -> i64
+  (let ((v (lambda ((o i64)) -> i64-vec (put (i64-vec-make 256 1) 200 (if (fx= o w) x 1)))))
+    (fxand 0 (i64-vec-ref (i64-vec-pqmul (put (i64-vec-make 256 1) 200 (if (fx= w 0) x 1)) (v 1) (v 2) spec) 0))))
+
+;; Gate side i of 0..13, o lanes past its last accepted value: NTT modes 0..3 above and below, then products.
+(def- side ((i i64) (o i64)) -> i64
+  (let ((up (lambda ((b i64)) -> i64 (fx+ (fx- (fxshl 1 b) 1) o))) (dn (lambda ((b i64)) -> i64 (fx- (fx- 0 (fxshl 1 b)) o)))
+        (nb (lambda ((m i64)) -> i64 (cond ((fx= m 0) 30) ((fx= m 1) 29) ((fx= m 2) 15) (t 13)))))
+    (cond ((fx< i 4) (ntt i (up (nb i)))) ((fx< i 8) (ntt (fx- i 4) (dn (nb (fx- i 4)))))
+          ((fx= i 8) (mul 0 1 (up 29))) ((fx= i 9) (mul 0 2 (dn 29))) ((fx= i 10) (mul 1 0 (up 29))) ((fx= i 11) (mul 1 1 (dn 29)))
+          ((fx= i 12) (mul 6 1 (up 15))) (t (mul 6 2 (dn 15))))))
+
+;; Every gate side from i on, at its last accepted value.
+(def- inside ((i i64)) -> i64 (if (fx= i 14) 0 (progn (side i 0) (inside (fx+ i 1)))))
+
+;; Run workload op with n keys.
+(def main ((op i64) (n i64)) -> i64
+  (cond ((fx= op 1) (kem-all 0 n)) ((fx= op 2) (kem-exts 2)) ((fx= op 3) (dsa-all 0 n))
+        ((fx= op 4) (progn (dsa-ext 44 1280 4 32 84 18 131072 130993) (dsa-ext 65 1920 5 48 61 20 524288 524091) (dsa-ext 87 2560 7 64 83 20 524288 524167)))
+        ((fx= op 5) (hybrid-all 0 n)) ((fx= op 6) (inside 0)) ((fx= op 7) (xwing-all 0 n)) (t (side (fx- op 10) 1))))

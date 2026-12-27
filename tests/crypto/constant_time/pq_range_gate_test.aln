@@ -1,0 +1,78 @@
+;;; tests/crypto/constant_time/pq_range_gate_test.aln -- ML-KEM and ML-DSA inputs against the range gates of the AVX2 leaves
+;;;
+;;; Run from the repository root: build/alien --strict-types --lib-dir lib -O2 --file tests/crypto/constant_time/pq_range_gate_test.aln --run main
+;;; `rt_ntt_avx2` and `rt_pqmul_avx2` branch on whether an input lane is out of range, which `alien-ir-verify --ct-leaf` accepts
+;;; under the `range-gate` policy: by the bounds at `xcl-range-bits`, derived by hand, no library input is. This suite compiles
+;;; fixtures/pq_range_gate_guest.aln, turns the out-of-range exit of both leaves into `ud2` in a temporary copy, and runs
+;;; ML-KEM, ML-DSA, the X25519 hybrid and X-Wing on many keys and at the ends of their input encodings: one lane out of
+;;; range kills the process. Controls show that the trap works: a lane just outside each side of each gate must die with
+;;; SIGILL there and must not in the unpatched program, and lanes just inside must pass.
+;;; Prints "PQ_RANGE_GATE_PASSED <n> checks" or "FAIL: <labels>" and raises. Without build/alien, or where the leaves
+;;; do not run (no x86-64 with AVX2), it prints [SKIP] and exits 0.
+
+(import ct_audit_common :only (str-has cwd-abs exe-p in-temp-dir run chk))
+
+;; Exits of the two leaves (vzeroall; [pop rbx;] xor rax, rax; ret), and the same bytes with `ud2; nop` in front.
+(def- exits () -> (list (pair str str))
+  (list (cons (str-unhex "c5fc774831c0c3") (str-unhex "0f0b904831c0c3")) (cons (str-unhex "c5fc775b4831c0c3") (str-unhex "0f0b905b4831c0c3"))))
+
+;; Bytes of the lower-case hex string s from index i.
+(def- unhex ((s str) (i i64) (b !strbuf)) -> str
+  (let ((d (lambda ((c i64)) -> i64 (if (fx< c 58) (fx- c 48) (fx- c 87)))))
+    (if (fx>= i (len s)) (strbuf-to-str b) (unhex s (fx+ i 2) (strbuf-push-byte! b (fx+ (fx* 16 (d (at s i))) (d (at s (fx+ i 1)))))))))
+
+;; Bytes of the hex string s.
+(def- str-unhex ((s str)) -> str (unhex s 0 (strbuf-new 8)))
+
+;; Replace the only occurrence of each pattern in the program s; "" when one is missing or not unique.
+(def- trap-exits ((s str) (ps (list (pair str str)))) -> str
+  (if (null ps) s
+    (let* ((from (car (car ps))) (k (string-find s from 0)))
+      (if (or (fx< k 0) (fx>= (string-find s from (fx+ k 1)) 0)) ""
+        (trap-exits (cat (sub s 0 k) (cdr (car ps)) (sub s (fx+ k (len from)) (len s))) (cdr ps))))))
+
+;; Exit status (-n when killed by signal n) and output of workload op with n keys, on the hardware leaves whatever the environment says.
+(def- guest ((bin str) (op i64) (n i64)) -> (pair str i64) !exec
+  (run (list "/usr/bin/env" "-u" "ALIEN_NO_HW_PQC" bin "--call" "main" "--args" (bytes-concat (list "(" (str op) " " (str n) ")")))))
+
+;; Control i on: just outside gate side i, SIGILL in the trapped program only.
+(def- controls ((bin str) (trapped str) (i i64) (fails (list str))) -> (list str) !exec
+  (if (fx= i 14) fails
+    (let ((a (guest trapped (fx+ 10 i) 0)) (b (guest bin (fx+ 10 i) 0)))
+      (controls bin trapped (fx+ i 1)
+        (chk (fx= (cdr b) 0) (cat "out-of-range control " (str i) " fails without the trap")
+          (chk (fx= (cdr a) -4) (bytes-concat (list "out-of-range control " (str i) " did not reach the trap, exit " (str (cdr a)))) fails))))))
+
+;; One workload of the guest: op and number of keys.
+(struct Load (op i64) (keys i64) (name str))
+
+;; Run every workload in the trapped program.
+(def- workloads ((trapped str) (ws (list Load)) (fails (list str))) -> (list str) !exec
+  (if (null ws) fails
+    (let* ((w (car ws)) (r (guest trapped (load-op w) (load-keys w))))
+      (workloads trapped (cdr ws) (chk (fx= (cdr r) 0) (bytes-concat (list (load-name w) ": exit " (str (cdr r)) " " (car r))) fails)))))
+
+;; Compile, patch and run everything in dir.
+(def- check-all ((alien str) (root str) (dir str)) -> (pair (list str) i64) (!fs !exec)
+  (let* ((bin (cat dir "/guest")) (trapped (cat dir "/trapped"))
+         (c (run (list alien "--strict-types" "--lib-dir" (cat root "/lib") "-O2" "--file" (cat root "/tests/crypto/fixtures/pq_range_gate_guest.aln") "--bin" bin))))
+    (if (not (fx= (cdr c) 0)) (cons (list (cat "guest does not compile: " (car c))) 1)
+      (let ((p (trap-exits (read-file bin) (exits))))
+        (if (equal p "") (cons (list "the out-of-range exits of the two leaves were not each found exactly once") 1)
+          (let* ((_w (write-file trapped p)) (_c (run (list "/usr/bin/env" "chmod" "755" trapped))))
+            (cons (controls bin trapped 0
+                    (workloads trapped
+                      (list (make-load 6 0 "lanes just inside every gate") (make-load 1 300 "ML-KEM keys") (make-load 2 0 "ML-KEM extremes")
+                        (make-load 3 100 "ML-DSA keys") (make-load 4 0 "ML-DSA extremes") (make-load 5 100 "X25519MLKEM768") (make-load 7 100 "X-Wing")) nil))
+              35)))))))
+
+;; Suite entry point.
+(def main () -> i64 (!io !fs !exec !try)
+  (let* ((root (cwd-abs)) (alien (if (null root) "" (cat root "/build/alien"))))
+    (cond
+      ((or (null root) (not (exe-p alien))) (progn (print "[SKIP] pq_range_gate_test: build/alien not found") 0))
+      ((not (and (equal (car (run (list "/usr/bin/env" "uname" "-sm"))) "Linux x86_64\n") (str-has (read-file "/proc/cpuinfo") " avx2")))
+       (progn (print "[SKIP] pq_range_gate_test: the leaves need Linux on x86-64 with AVX2") 0))
+      (t (let* ((r (in-temp-dir "pq_range_gate.XXXXXX" "pq_range_gate_test: no temporary directory" (lambda ((dir str)) -> (pair (list str) i64) (check-all alien root dir)))))
+           (if (null (car r)) (progn (print (cat "PQ_RANGE_GATE_PASSED " (str (cdr r)) " checks")) 0)
+             (progn (print (cat "FAIL: " (str (car r)))) (error "pq_range_gate_test failed"))))))))
