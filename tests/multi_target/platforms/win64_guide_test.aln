@@ -705,7 +705,8 @@
 (def- flag-cases ((ctx (list any))) -> (list any)
   (let* ((dir (ctx-dir ctx))
          (hello (cat dir "/hello.aln"))
-         (actors (cat dir "/actors.aln")))
+         (actors (cat dir "/actors.aln"))
+         (leaf (cat dir "/leaf.als")))
     (list
       (list "stock -O0" (list "--target" "win64" "-O0" "--file" hello "--out-obj" "OUT") t "")
       (list "stock -Os" (list "--target" "win64" "-Os" "--file" hello "--out-obj" "OUT") t "")
@@ -716,8 +717,11 @@
         "--out-elf is not supported on x86-64-pc-windows-msvc")
       (list "stock --hidden" (list "--target" "win64" "--hidden" "--file" hello "--out-obj" "OUT") nil
         "--hidden is only supported on ELF64 and Mach-O64")
-      (list "stock --alien-s" (list "--target" "win64" "--alien-s" "--file" hello "--out-obj" "OUT") nil
-        "--alien-s is not supported on target x86-64-pc-windows-msvc")
+      (list "freestanding --alien-s"
+        (list "--target" "win64" "--alien-s" "--file" leaf "--out-obj" "OUT") t "")
+      (list "hosted --alien-s"
+        (list "--target" "win64" "--alien-s" "--file" hello "--out-obj" "OUT") nil
+        "Alien-S: expected a statement")
       (list "stock -g --link-exe"
         (list "--target" "win64" "-g" "--file" hello "--link-exe" "OUT") nil
         "lld-link /debug:dwarf")
@@ -737,8 +741,7 @@
 (def- with-output ((args (list str)) (out str)) -> (list str)
   (if (null args) nil (cons (if (equal (car args) "OUT") out (car args)) (with-output (cdr args) out))))
 
-;; Check every flag expectation the guide states. An accepted flag leaves a real object behind and a refused one
-;; leaves nothing.
+;; An accepted flag leaves a real object behind, and a refused flag leaves nothing.
 (def- flag-checks ((ctx (list any)) (cases (list any)) (i i64) (st (list i64))) -> (list i64) (!io !fs-ro !exec)
   (if (null cases)
     st
@@ -748,7 +751,7 @@
            (st1 (if (nth 2 c)
                   (check-compiled st (cat "flags: " (nth 0 c) " is accepted") r out)
                   (check st (cat "flags: " (nth 0 c) " fails closed")
-                    (and (not (fx= (at r 0) 0)) (diagnostic-says r (nth 3 c)) (not (sh/exists-p out)))
+                    (and (fx= (at r 0) 1) (diagnostic-says r (nth 3 c)) (not (sh/exists-p out)))
                     (brief r)))))
       (flag-checks ctx (cdr cases) (fx+ i 1) st1))))
 
@@ -1460,6 +1463,7 @@
          (dir (ctx-dir ctx))
          (_s (progn (stage-scratch repo dir)
                     (sh/mkdir-p (cat dir "/probes"))
+                    (write-file (cat dir "/leaf.als") "(def add_one ((n i64)) -> i64 (return (+ n 1)))\n")
                     (sh/mkdir-p (cat dir "/run"))))
          (guide (lf-text (read-file (cat repo "/docs/windows.md"))))
          (blocks (guide-blocks guide))
@@ -1470,7 +1474,11 @@
          (st1 (guide-linux ctx blocks st0))
          (st2 (guide-windows-lines ctx blocks st1))
          (st3 (guide-wine ctx blocks st2))
-         (st4 (flag-checks ctx (flag-cases ctx) 0 st3))
+         (flags (check st3 "guide: Typed Alien-S describes freestanding AMD64 COFF and hosted refusal"
+                  (s/contains guide (cat "`--alien-s --target win64 --out-obj` compiles freestanding Typed Alien-S leaves to AMD64 COFF. "
+                                        "The compiler refuses hosted programs with `--alien-s`."))
+                  "update the Compiler Flags section alongside the Typed Alien-S flag cases"))
+         (st4 (flag-checks ctx (flag-cases ctx) 0 flags))
          (st5 (dll-check ctx st4))
          (res (probe-all ctx (all-probes) 0 st5))
          (status (cond ((fx> (nth 1 res) 0) "FAILED")
