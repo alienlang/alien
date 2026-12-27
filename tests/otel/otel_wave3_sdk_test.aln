@@ -215,6 +215,7 @@
     "(def main () -> i64 (if (test-headers-and-ratios) 0 1))\n"))
 
 ;; One bad OTEL_RESOURCE_ATTRIBUTES value costs only that variable, while bad headers still reject the configuration.
+;; Every number above its cap is clamped to it, and a value that is no positive decimal number gives the default.
 (def- env-fallback-src () -> str
   (cat
     "(import result :as res)\n"
@@ -244,12 +245,36 @@
     "    (equal (oenv/otel-config-from-env-map (map \"OTEL_RESOURCE_ATTRIBUTES\" attrs)) (res/Ok (oenv/otel-config-default))))\n"
     "  (check (cat \"bad header value beside \" msg)\n"
     "    (equal (full \"http/protobuf\" attrs \"x-auth=%ZZ\") (res/Err \"malformed-percent-encoding\"))))\n"
+    ";; The value that raw gives setting key, the i-th of the five capped numbers.\n"
+    "(def num ((key str) (i i64) (raw str)) -> i64\n"
+    "  (match (oenv/otel-config-from-env-map (map key raw)) ((res/Err _) -1) ((res/Ok c)\n"
+    "    (case i (0 (oenv/otelconfig-timeout-ms c)) (1 (oenv/otelconfig-bsp-max-queue-size c))\n"
+    "      (2 (oenv/otelconfig-bsp-max-export-batch-size c)) (3 (oenv/otelconfig-bsp-schedule-delay-ms c))\n"
+    "      (t (oenv/otelconfig-bsp-export-timeout-ms c))))))\n"
+    "(def all-give ((key str) (i i64) (raws (list str)) (want i64)) -> bool\n"
+    "  (or (null raws)\n"
+    "      (progn (check (cat key \"=\" (car raws)) (fx= (num key i (car raws)) want)) (all-give key i (cdr raws) want))))\n"
+    ";; Values up to cap are kept, larger decimal numbers of any length give cap, and everything else gives dflt.\n"
+    "(def capped ((key str) (i i64) (cap i64) (dflt i64)) -> bool\n"
+    "  (all-give key i (list \"1\" \" 1 \" \"001\" \"0000000000000000000000001\") 1)\n"
+    "  (all-give key i (list (str (fx- cap 1)) (cat \"0\" (str (fx- cap 1)))) (fx- cap 1))\n"
+    "  (all-give key i (list (str cap) (str (fx+ cap 1)) (cat (str cap) \"0\") \"3600000\" \"999999999999999999\" \"1000000000000000000\"\n"
+    "                        \"9223372036854775807\" \"9223372036854775808\" \"18446744073709551616\" \"18446744073709551617\"\n"
+    "                        \"100000000000000000000000000000000000000000\") cap)\n"
+    "  (all-give key i (list \"\" \"  \" \"0\" \"000\" \"0000000000000000000000000\" \"-1\" \"-600001\" \"-99999999999999999999\" \"abc\" \"+1\" \"1.5\" \"1e3\"\n"
+    "                        \"0x10\" \"1 2\" \"99999999999999999999x\" \"x99999999999999999999\" \"99999999999999999999.5\") dflt)\n"
+    "  (check (cat key \" unset\") (fx= (num \"OTEL_UNRELATED\" i \"1\") dflt)))\n"
     "(def main () -> i64\n"
     "  (bad-attrs \"region=west,a%ZZ=1\" \"malformed-percent-encoding\")\n"
     "  (bad-attrs \"service.name=lost,region=%2\" \"malformed-percent-encoding\")\n"
     "  (bad-attrs \"region=west,invalid\" \"malformed-env-kv-pair\")\n"
     "  (bad-attrs \"=v,region=west\" \"malformed-env-kv-pair\")\n"
     "  (bad-attrs (pairs-65 0 \"\") \"too-many-resource-attrs\")\n"
+    "  (capped \"OTEL_EXPORTER_OTLP_TIMEOUT\" 0 600000 10000)\n"
+    "  (capped \"OTEL_BSP_MAX_QUEUE_SIZE\" 1 262144 2048)\n"
+    "  (capped \"OTEL_BSP_MAX_EXPORT_BATCH_SIZE\" 2 65536 512)\n"
+    "  (capped \"OTEL_BSP_SCHEDULE_DELAY\" 3 600000 5000)\n"
+    "  (capped \"OTEL_BSP_EXPORT_TIMEOUT\" 4 600000 30000)\n"
     "  (check \"header without =\" (equal (full \"grpc\" \"a=1\" \"x-auth\") (res/Err \"malformed-env-kv-pair\")))\n"
     "  (check \"forbidden header\" (equal (full \"http/protobuf\" \"a=1\" \"host=x\") (res/Err \"forbidden-otlp-header\")))\n"
     "  0)\n"))
