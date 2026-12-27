@@ -55,7 +55,7 @@
 (def- render-math ((rows (list lx/Row)) (controls (list lx/Row))) -> lx/Extract (!fs-ro !try)
   (let ((src "lib/browser/render_math.aln"))
     (lx/make-Extract "render_math" src "BrowserRenderMathExtracted" "bench/verify/browser/BrowserRenderMathExtracted.lean"
-      (lx/export-roots src "browser.render_math") nil rows controls)))
+      (lx/export-roots src "browser.render_math") (list "--typed") rows controls)))
 
 ;; The privacy proof file with a decision procedure for its range premises.
 (def- privacy ((thm str)) -> lx/Proof (!fs-ro !try)
@@ -296,10 +296,215 @@
             (vec "real_fault" "KILLED" "refuted")))
     lean jobs))
 
+;; Native mutual fuel exhaustion vs fuel-free native leaf kill in the same typed module.
+(def- native-fuel-attacks ((lean str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (sh/with-temp-dir "native-fuel-attack"
+    (lambda ((dir str)) -> i64
+      (let* ((src (cat dir "/mr.aln")) (exp (cat dir "/mr.expanded.aln"))
+             (ext (cat dir "/MrExtracted.lean")) (prf (cat dir "/MrProof.lean"))
+             (w1 (sh/write-atomic src
+                   (cat "(module mr (export f g leaf)\n"
+                        "  (def f ((n i64)) -> i64 (if (fx<= n 0) 7 (g (fx- n 1))))\n"
+                        "  (def g ((n i64)) -> i64 (if (fx<= n 0) 7 (f (fx- n 1))))\n"
+                        "  (def leaf ((x i64)) -> i64 (fx+ x 7)))\n") 420))
+             (r1 (if w1 (sh/exec-timeout 120 nil (list "./build/alien" "--expand-macros" "--no-macro-cache" "--file" src "--lib-dir" "lib" "--out" exp) "") (vec 1 "" "write src failed")))
+             (r2 (if (fx= (at r1 0) 0)
+                   (sh/exec-timeout 120 nil (list "./build/alien-lean" "--file" exp "--roots" "mr/f,mr/g,mr/leaf" "--module" "MrExtracted" "--typed" "--import-prelude" "--out" ext) "") r1))
+             (w2 (and (fx= (at r2 0) 0)
+                      (sh/write-atomic prf
+                        (cat "import AlienPrelude\nimport AlienTypedPrelude\nimport MrExtracted\n"
+                             "namespace MrProof\nopen MrExtracted\n"
+                             "theorem native_rec_val : AlienNative.mr_f 2 1 = 7 := by rfl\n"
+                             "theorem native_leaf_val : AlienNative.mr_leaf 1 = 8 := by rfl\n"
+                             "end MrProof\n") 420))))
+        (if (not w2)
+          (progn (print (cat "[FAIL] native-fuel-attacks setup: " (at r2 1) (at r2 2))) 1)
+          (staged (lx/make-Proof prf "MrProof" (cons "" "") nil "" nil)
+            (list (lx/make-Extract "mr" src "MrExtracted" ext "mr/f,mr/g,mr/leaf" (list "--typed")
+                    (list (vec "native_fuel_exhaust" "native_rec_val" "(g (fx- n 1))" "(g n)" "h" "")
+                          (vec "native_leaf_bug" "native_leaf_val" "(fx+ x 7)" "(fx+ x 8)" "h" "")) nil))
+            (list (vec "native_fuel_exhaust" "INVALID" "the refutation does not hold once answers that ran out of fuel are unknown")
+                  (vec "native_leaf_bug" "KILLED" "refuted"))
+            lean jobs))))))
+
+;; Reverse native fuel exhaustion: clean claim holds only by fuel exhaustion; clean-control sealed replay MUST reject it.
+(def- native-rev-fuel-attack ((lean str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (sh/with-temp-dir "native-rev-fuel-attack"
+    (lambda ((dir str)) -> i64
+      (let* ((src (cat dir "/mr_rev.aln")) (exp (cat dir "/mr_rev.expanded.aln"))
+             (ext (cat dir "/MrRevExtracted.lean")) (prf (cat dir "/MrRevProof.lean"))
+             (w1 (sh/write-atomic src
+                   (cat "(module mr (export f g)\n"
+                        "  (def f ((n i64)) -> i64 (if (fx<= n 0) 7 (g n)))\n"
+                        "  (def g ((n i64)) -> i64 (if (fx<= n 0) 7 (f (fx- n 1)))))\n") 420))
+             (r1 (if w1 (sh/exec-timeout 120 nil (list "./build/alien" "--expand-macros" "--no-macro-cache" "--file" src "--lib-dir" "lib" "--out" exp) "") (vec 1 "" "write src failed")))
+             (r2 (if (fx= (at r1 0) 0)
+                   (sh/exec-timeout 120 nil (list "./build/alien-lean" "--file" exp "--roots" "mr/f,mr/g" "--module" "MrRevExtracted" "--typed" "--import-prelude" "--out" ext) "") r1))
+             (w2 (and (fx= (at r2 0) 0)
+                      (sh/write-atomic prf
+                        (cat "import AlienPrelude\nimport AlienTypedPrelude\nimport MrRevExtracted\n"
+                             "namespace MrRevProof\nopen MrRevExtracted\n"
+                             "theorem native_rev_val : AlienNative.mr_f 2 1 = 0 := by rfl\n"
+                             "end MrRevProof\n") 420))))
+        (if (not w2)
+          (progn (print (cat "[FAIL] native-rev-fuel-attack setup: " (at r2 1) (at r2 2))) 1)
+          (lx/outcomes (lx/make-Proof prf "MrRevProof" (cons "" "") nil "" nil)
+            (list (lx/make-Extract "mr" src "MrRevExtracted" ext "mr/f,mr/g" (list "--typed")
+                    (list (vec "native_rev_fuel_exhaust" "native_rev_val" "(g n)" "(g (fx- n 1))" "h" "")) nil))
+            nil nil lean jobs
+            (lambda ((why (? str)) (_rs (list g/Run))) -> i64
+              (let ((ok (and (not (null why)) (s/contains why "exhausted fuel"))))
+                (print (cat (if ok "[PASS] " "[FAIL] ") "staged native_rev_fuel_exhaust: " (if why why "clean control unexpectedly passed")))
+                (if ok 0 1)))))))))
+
 ;; A control whose claim holds but whose term does not use it, over the voice allocator.
 (def- idle-attacks ((lean str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((v (voices "none" nil (list (idle-control (idle-term))))))
     (staged (car v) (list (cdr v)) (list (vec "idle_term" "INVALID" "or the term ignores the claim")) lean jobs)))
+
+;; ---- Pruned AlienNative replay ----
+
+;; Report one pruned-replay check and return whether it failed.
+(def- pruned-check ((name str) (ok bool)) -> i64 !io
+  (progn (print (cat (if ok "[PASS] " "[FAIL] ") "pruned-native " name)) (if ok 0 1)))
+;; Wrap declarations in the namespace shape the typed extractor emits.
+(def- pruned-wrap ((body str)) -> str
+  (cat "namespace M\n\nnamespace AlienNative\n\n" body "\nend AlienNative\n\nend M\n"))
+;; A fueled mutual pair, a wrapper that only passes fuel on, and the callers and bridges above them.
+(def- pruned-fueled-body () -> str
+  (cat "mutual\n"
+       "def f (fuel : Nat) (n : Nat) : Nat :=\n  match fuel with\n  | 0 => 0\n  | fuel + 1 => g fuel n\n"
+       "def g (fuel : Nat) (n : Nat) : Nat :=\n  match fuel with\n  | 0 => 0\n  | fuel + 1 => f fuel n\n"
+       "end\n\n"
+       "def wrap (fuel : Nat) (n : Nat) : Nat :=\n  f fuel n\n\n"
+       "def caller (n : Nat) : Nat :=\n  wrap 3 n\n\n"
+       "def top (n : Nat) : Nat :=\n  caller n\n\n"
+       "theorem caller_aval_bridge (n : Nat) : caller n = caller n := rfl\n"))
+;; True iff pruning refuses every text, so no caller can mistake an unknown shape for a clean slice.
+(def- pruned-all-refused? ((texts (list str))) -> bool
+  (if (null texts) t
+    (bind ((txt str) (defs (list str)) (changed bool) (ok bool)) (vm/prune-lean-fuel-native (car texts))
+      (and (not ok) (pruned-all-refused? (cdr texts))))))
+;; Unit checks for the pruner itself, where each shape either leaves a fuel-free slice or fails closed.
+(def- pruned-unit () -> i64 !io
+  (let* ((main (cat "namespace M\n\n"
+                    "def boxed (fuel : Nat) (n : Nat) : Nat :=\n  match fuel with\n  | 0 => 0\n  | fuel + 1 => n\n\n"
+                    "namespace AlienNative\n\n"
+                    "def leaf (x : Nat) : Nat :=\n  -- f wrap caller, spelled in a comment only\n  x + 7\n\n"
+                    "theorem leaf_aval_bridge (x : Nat) : leaf x = leaf x := rfl\n\n"
+                    (pruned-fueled-body)
+                    "\nend AlienNative\n\n"
+                    "#print axioms AlienNative.leaf_aval_bridge\n"
+                    "#print axioms AlienNative.caller_aval_bridge\n"
+                    "#print axioms AlienNative.f\n\nend M\n"))
+         (clean (pruned-wrap "def leaf (x : Nat) : Nat :=\n  x + 7\n"))
+         (fueled (pruned-wrap (cat "def leaf (fuel : Nat) (x : Nat) : Nat :=\n"
+                                   "  match fuel with\n  | 0 => 0\n  | fuel + 1 => x + 7\n")))
+         (textual (pruned-wrap "def leaf : String :=\n  \"fuel f wrap\"\n")))
+    (bind ((txt str) (defs (list str)) (changed bool) (ok bool)) (vm/prune-lean-fuel-native main)
+      (bind ((ctxt str) (cdefs (list str)) (_cc bool) (cok bool)) (vm/prune-lean-fuel-native clean)
+        (bind ((ftxt str) (fdefs (list str)) (_fc bool) (fok bool)) (vm/prune-lean-fuel-native fueled)
+          (bind ((ttxt str) (_tdefs (list str)) (tchanged bool) (tok bool)) (vm/prune-lean-fuel-native textual)
+            (bind ((mtxt str) (mdefs (list str)) (_mc bool) (mok bool))
+              (vm/prune-lean-fuel-native
+                (pruned-wrap (cat "mutual\n"
+                                  "def f (fuel : Nat) (n : Nat) : Nat :=\n  match fuel with\n  | 0 => 0\n  | fuel + 1 => n\n"
+                                  "def h (n : Nat) : Nat :=\n  n + 1\nend\n")))
+              (fx+ (pruned-check "a fueled mutual pair takes its wrapper, callers, bridge, prints and empty mutual with it"
+                     (and ok changed (equal defs (list "leaf")) (s/contains txt "def boxed") (s/contains txt "match fuel")
+                          (s/contains txt "#print axioms AlienNative.leaf_aval_bridge")
+                          (not (or (s/contains txt "mutual") (s/contains txt "def wrap") (s/contains txt "def caller")
+                                   (s/contains txt "def top") (s/contains txt "caller_aval_bridge")
+                                   (s/contains txt "#print axioms AlienNative.f")))))
+                   (fx+ (pruned-check "a mutual block with an independent survivor keeps its wrapper"
+                          (and mok (equal mdefs (list "h")) (s/contains mtxt "mutual") (s/contains mtxt "def h")))
+                        (fx+ (pruned-check "fuel spelled only in a string changes nothing"
+                               (and tok (not tchanged) (equal ttxt textual)))
+                             (fx+ (pruned-check "a def turned fueled leaves the surviving def set"
+                                    (and cok fok (equal cdefs (list "leaf")) (null fdefs) (not (equal ctxt ftxt))))
+                                  (pruned-check "unknown fueled and native shapes fail closed"
+                                    (pruned-all-refused?
+                                      (list (pruned-wrap "@[simp] def f (fuel : Nat) : Nat :=\n  0\n")
+                                            (pruned-wrap "def f\n    (fuel : Nat) : Nat :=\n  0\n")
+                                            (pruned-wrap "def f (fuel : Nat) (n : Nat) : Nat := n\n")
+                                            (pruned-wrap "def f (n : Nat) : Nat :=\n  n\ndef f (n : Nat) : Nat :=\n  n\n")
+                                            (pruned-wrap "variable (n : Nat)\ndef f : Nat :=\n  n\n")
+                                            (pruned-wrap "structure S where\n  fuel : Nat\n")
+                                            (pruned-wrap "def f (fuel : Nat) : Nat :=\n  match fuel with\n  | 0 => 0\n  | fuel + 1 => 1\ntheorem bad_aval_bridge : True := trivial\ninstance : Inhabited Nat := Inhabited.mk 0\n")))))))))))))))
+
+;; The exact refusal a proof-file kill keeps whenever the pruned slice cannot carry the clean proof.
+(def- pruned-guard () -> str
+  "proof-file kill on fueled AlienNative extraction requires inline-oracle mode with a sealed constructive refutation")
+;; Compare pruned-replay outcomes with the status and detail each mutant requires.
+(def- pruned-judge-loop ((wants (list Want)) (outs (list vm/MutantOutcome)) (bad i64)) -> i64 !io
+  (if (or (null wants) (null outs))
+    (if (and (null wants) (null outs)) bad (fx+ bad (pruned-check "every live mutant reported an outcome" nil)))
+    (let* ((w (car wants)) (o (car outs))
+           (ok (and (equal (vm/MutantOutcome-id o) (at w 0)) (equal (vm/MutantOutcome-status o) (at w 1))
+                    (s/contains (vm/MutantOutcome-detail o) (at w 2)))))
+      (print (cat (if ok "[PASS] " "[FAIL] ") "pruned-native live " (at w 0) ": " (vm/MutantOutcome-status o)
+                  (if ok "" (cat ", wanted " (at w 1) " with \"" (at w 2) "\": " (vm/MutantOutcome-detail o)))))
+      (pruned-judge-loop (cdr wants) (cdr outs) (if ok bad (fx+ bad 1))))))
+;; Require the positive control as well, because a pruned refusal must never turn into a control failure.
+(def- pruned-judge ((rep vm/SuiteReport) (wants (list Want))) -> i64 !io
+  (if (vm/SuiteReport-positive-ok rep) (pruned-judge-loop wants (vm/SuiteReport-outcomes rep) 0)
+    (progn (print (cat "[FAIL] pruned-native live control: " (vm/SuiteReport-error-msg rep))) 1)))
+;; Run one proof-file mutant suite over the shared source, with its proof alone in a directory.
+(def- pruned-live-suite ((dir str) (src str) (name str) (proof str) (mutants (list vm/MutantSpec))
+                         (lean str) (jobs i64)) -> vm/SuiteReport (!io !fs !exec !actors !try)
+  (let* ((sub (cat dir "/" name)) (prf (cat sub "/MrProof.lean")))
+    (if (not (and (sh/mkdir-p sub) (sh/write-atomic prf proof 420)))
+      (vm/make-SuiteReport name "4.36.0" (len mutants) 0 0 1 0 nil nil "cannot write the proof")
+      (vm/run-mutant-suite
+        (vm/make-MutantSuite name "4.36.0" "bench/verify/AlienPrelude.lean" src nil "" ""
+          "mr/f,mr/g,mr/leaf" "MrExtracted" prf "" (list "--no-macro-cache")
+          (list "--import-prelude" "--typed") nil mutants)
+        (vm/make-RunOpts lean jobs nil nil t "" "")))))
+;; Live Lean checks that a total native proof kills through the slice and fueled proofs keep the old guard.
+(def- pruned-live ((lean str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+  (sh/with-temp-dir "pruned-native-replay"
+    (lambda ((dir str)) -> i64
+      (let* ((src (cat dir "/mr.aln"))
+             (leaf "(def leaf ((x i64)) -> i64 (fx+ x 7))")
+             (pfx "import AlienPrelude\nimport AlienTypedPrelude\nimport MrExtracted\nopen MrExtracted\n")
+             (tleaf "theorem t_leaf : AlienNative.mr_leaf 1 = 8 := by rfl\n")
+             (w (sh/write-atomic src
+                  (cat "(module mr (export f g leaf)\n"
+                       "  (def f ((n i64)) -> i64 (if (fx<= n 0) 7 (g (fx- n 1))))\n"
+                       "  (def g ((n i64)) -> i64 (if (fx<= n 0) 7 (f (fx- n 1))))\n"
+                       "  " leaf ")\n") 420)))
+        (if (not w) (pruned-check "live source written" nil)
+          (fx+ (pruned-judge
+                 (pruned-live-suite dir src "total" (cat pfx tleaf)
+                   (list (vm/make-mutant "leaf_bug" "t_leaf" "(fx+ x 7)" "(fx+ x 8)")
+                         (vm/make-mutant "leaf_calls_fuel" "t_leaf" leaf "(def leaf ((x i64)) -> i64 (fx+ x (f 0)))")
+                         ;; The fueled pair gains a total helper beside the leaf fault, so every control
+                         ;; header survives and only the exact pruned def set can refuse this kill.
+                         (vm/make-multi-mutant "leaf_gains_helper" "t_leaf"
+                           (list (vm/make-MutantEdit "" leaf
+                                   "(def extra ((x i64)) -> i64 (fx+ x 7))\n  (def leaf ((x i64)) -> i64 (fx+ x 8))")
+                                 (vm/make-MutantEdit "" "(if (fx<= n 0) 7 (g (fx- n 1)))"
+                                   "(if (fx<= n 0) (extra n) (g (fx- n 1)))"))))
+                   lean jobs)
+                 (list (vec "leaf_bug" "killed" "diagnostic proof kill on fuel-free pruned AlienNative slice in t_leaf")
+                       (vec "leaf_calls_fuel" "infra_error" "native:mr_leaf")
+                       (vec "leaf_gains_helper" "infra_error" "pruned AlienNative def set differs from the clean control")))
+               (fx+ (pruned-judge
+                      (pruned-live-suite dir src "direct"
+                        (cat pfx "theorem t_fueled : AlienNative.mr_f 2 1 = 7 := by rfl\n" tleaf)
+                        (list (vm/make-mutant "leaf_bug" "t_leaf" "(fx+ x 7)" "(fx+ x 8)")
+                              (vm/make-mutant "fueled_bug" "t_fueled" "(g (fx- n 1))" "(g n)"))
+                        lean jobs)
+                      (list (vec "leaf_bug" "infra_error" (pruned-guard))
+                            (vec "fueled_bug" "infra_error" (pruned-guard))))
+                    (pruned-judge
+                      (pruned-live-suite dir src "alias"
+                        (cat pfx "def useFueled := AlienNative.mr_f 2 1\n"
+                             "theorem t_alias : useFueled = 7 := by rfl\n" tleaf)
+                        (list (vm/make-mutant "leaf_bug" "t_leaf" "(fx+ x 7)" "(fx+ x 8)"))
+                        lean jobs)
+                      (list (vec "leaf_bug" "infra_error" (pruned-guard)))))))))))
+
 
 ;; ---- Part 3: the browser suite's own checks ----
 
@@ -347,7 +552,8 @@
 ;; Run all parts; returns the exit code.
 (def- run-all ((lean str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((ts (tables)) (bad1 (run-tables ts 0)) (bad2 (browser-attacks lean jobs)) (bad3 (frame-attacks lean jobs))
-         (bad4 (fx+ (fuel-attacks lean jobs) (idle-attacks lean jobs))) (bad5 (fx+ (browser-tables) (signal-stops-suite)))
+         (bad4 (fx+ (fx+ (fuel-attacks lean jobs) (fx+ (native-fuel-attacks lean jobs) (native-rev-fuel-attack lean jobs)))
+                    (fx+ (pruned-unit) (fx+ (pruned-live lean jobs) (idle-attacks lean jobs))))) (bad5 (fx+ (browser-tables) (signal-stops-suite)))
          (bad (fx+ (fx+ bad1 bad2) (fx+ bad3 (fx+ bad4 bad5)))))
     (print (cat (if (fx= bad 0) "[PASS] " "[FAIL] ") "lean_extract_mutants_test: " (str (fx+ (len ts) 2)) " bad tables refused, their attacks past the table checks judged on the stages, "
                 (str bad) " failed"))

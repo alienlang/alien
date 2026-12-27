@@ -127,9 +127,11 @@ structure MvcCoreFielderr where
   field : (_root_.Array _root_.UInt8)
   code : (_root_.Array _root_.UInt8)
   msg : (_root_.Array _root_.UInt8)
+  deriving _root_.Inhabited
 
 def MvcCoreFielderr_valid (s : MvcCoreFielderr) : Prop := True
 def aOf_MvcCoreFielderr (s : MvcCoreFielderr) : _root_.AlienPrelude.AVal := _root_.AlienPrelude.AVal.vec (_root_.AlienPrelude.AVal.sym "__struct_mvc.core/fielderr" :: [_root_.AlienTypedPrelude.aOfStr s.field, _root_.AlienTypedPrelude.aOfStr s.code, _root_.AlienTypedPrelude.aOfStr s.msg])
+def unbox_MvcCoreFielderr (v : _root_.AlienPrelude.AVal) : MvcCoreFielderr := if _root_.AlienPrelude.aIsBoxedStruct "__struct_mvc.core/fielderr" 3 v then match v with | _root_.AlienPrelude.AVal.vec (_ :: [__xal_f0, __xal_f1, __xal_f2]) => MvcCoreFielderr.mk (_root_.AlienTypedPrelude.aFromValStr __xal_f0) (_root_.AlienTypedPrelude.aFromValStr __xal_f1) (_root_.AlienTypedPrelude.aFromValStr __xal_f2) | _ => _root_.Inhabited.default else _root_.Inhabited.default
 
 -- [alien-lean --typed] omitted MvcGuardProofs.AlienNative.mvc_core_changeset_new: generic/variadic/untyped signature
 -- [alien-lean --typed] omitted MvcGuardProofs.AlienNative.mvc_core_changeset_with_error: generic/variadic/untyped signature
@@ -138,9 +140,24 @@ def aOf_MvcCoreFielderr (s : MvcCoreFielderr) : _root_.AlienPrelude.AVal := _roo
 -- [alien-lean --typed] omitted MvcGuardProofs.AlienNative.mvc_changeset_cs_add_error: generic/variadic/untyped signature
 -- [alien-lean --typed] omitted MvcGuardProofs.AlienNative.mvc_changeset_cs_valid_p: generic/variadic/untyped signature
 -- [alien-lean --typed] omitted MvcGuardProofs.AlienNative.mvc_changeset_cs_write_refusal: generic/variadic/untyped signature
--- [alien-lean --typed] omitted MvcGuardProofs.AlienNative.mvc_controller_location_bytes_p: unclassified or mutual recursive loop
--- [alien-lean --typed] omitted MvcGuardProofs.AlienNative.mvc_controller_mvc_safe_local_redirect_p: unsupported body expression or callee
--- [alien-lean --typed] omitted MvcGuardProofs.AlienNative.mvc_controller_mvc_local_redirect_target: unsupported body expression or callee
+def mvc_controller_location_bytes_p (fuel : _root_.Nat) (__xal_var_s : (_root_.Array _root_.UInt8)) (__xal_var_i : _root_.Int64) : _root_.Bool :=
+  match fuel with
+  | 0 => false
+  | __xal_fuel + 1 =>
+    (if ((_root_.AlienTypedPrelude.aFx61Ge (__xal_var_i) ((_root_.Int64.ofInt ((_root_.Int.ofNat (__xal_var_s).size)))))) then (true) else ((let __xal_var_b := (_root_.AlienTypedPrelude.aStrByteAtI (__xal_var_s) ((__xal_var_i).toInt)); (((_root_.AlienTypedPrelude.aFx61Gt ((_root_.Int64.ofInt ((_root_.Int.ofNat (__xal_var_b).toNat)))) ((_root_.Int64.ofInt ((31 : _root_.Int)))))) && ((((!(_root_.AlienTypedPrelude.aFx61Eq ((_root_.Int64.ofInt ((_root_.Int.ofNat (__xal_var_b).toNat)))) ((_root_.Int64.ofInt ((92 : _root_.Int))))))) && ((((!(_root_.AlienTypedPrelude.aFx61Eq ((_root_.Int64.ofInt ((_root_.Int.ofNat (__xal_var_b).toNat)))) ((_root_.Int64.ofInt ((127 : _root_.Int))))))) && ((mvc_controller_location_bytes_p __xal_fuel __xal_var_s (_root_.AlienTypedPrelude.aFx61Add (__xal_var_i) ((_root_.Int64.ofInt ((1 : _root_.Int)))))))))))))))
+
+-- [unbridged: manual conditional AVal/fuel bridge required; fueled native def mvc_controller_location_bytes_p]
+
+def mvc_controller_mvc_safe_local_redirect_p (fuel : _root_.Nat) (__xal_var_s : (_root_.Array _root_.UInt8)) : _root_.Bool :=
+  (let __xal_var_n := (_root_.Int.ofNat (__xal_var_s).size); (((_root_.AlienTypedPrelude.aFx61Ge ((_root_.Int64.ofInt (__xal_var_n))) ((_root_.Int64.ofInt ((1 : _root_.Int)))))) && ((((_root_.AlienTypedPrelude.aFx61Le ((_root_.Int64.ofInt (__xal_var_n))) ((_root_.Int64.ofInt ((4096 : _root_.Int)))))) && ((((_root_.AlienTypedPrelude.aFx61Eq ((_root_.Int64.ofInt ((_root_.Int.ofNat ((_root_.AlienTypedPrelude.aStrByteAtI (__xal_var_s) ((0 : _root_.Int)))).toNat)))) ((_root_.Int64.ofInt ((47 : _root_.Int)))))) && ((((((_root_.AlienTypedPrelude.aFx61Eq ((_root_.Int64.ofInt (__xal_var_n))) ((_root_.Int64.ofInt ((1 : _root_.Int)))))) || ((!(_root_.AlienTypedPrelude.aFx61Eq ((_root_.Int64.ofInt ((_root_.Int.ofNat ((_root_.AlienTypedPrelude.aStrByteAtI (__xal_var_s) ((1 : _root_.Int)))).toNat)))) ((_root_.Int64.ofInt ((47 : _root_.Int))))))))) && ((mvc_controller_location_bytes_p fuel __xal_var_s (_root_.Int64.ofInt ((1 : _root_.Int)))))))))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: mvc_controller_mvc_safe_local_redirect_p outside total auto-bridge fragment]
+
+def mvc_controller_mvc_local_redirect_target (fuel : _root_.Nat) (__xal_var_s : (_root_.Array _root_.UInt8)) : (_root_.Array _root_.UInt8) :=
+  (if ((mvc_controller_mvc_safe_local_redirect_p fuel __xal_var_s)) then (__xal_var_s) else ((#[47] : _root_.Array _root_.UInt8)))
+
+-- [unbridged: manual conditional AVal bridge required; reason: mvc_controller_mvc_local_redirect_target outside total auto-bridge fragment]
+
 end AlienNative
 
 end MvcGuardProofs

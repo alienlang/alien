@@ -587,12 +587,12 @@ def os_epoch_bump (__xal_var_ep : _root_.Int64) (__xal_var_max_45_ep : _root_.In
 -- [unbridged: manual conditional AVal bridge required; reason: os_epoch_bump outside total auto-bridge fragment]
 
 def os_epoch_invalidated_after_bump (__xal_var_old_45_ep : _root_.Int64) (__xal_var_max_45_ep : _root_.Int64) : _root_.Int64 :=
-  (_root_.Int64.ofInt (let __xal_var_new_45_ep := (_root_.OsSpecTypedExtracted.AlienNative.os_epoch_bump __xal_var_old_45_ep __xal_var_max_45_ep); (if ((((_root_.Decidable.decide (((__xal_var_new_45_ep).toInt) > ((0 : _root_.Int))))) && ((_root_.Decidable.decide (((__xal_var_old_45_ep).toInt) = ((__xal_var_new_45_ep).toInt)))))) then ((1 : _root_.Int)) else ((0 : _root_.Int)))))
+  (_root_.Int64.ofInt ((let __xal_var_new_45_ep := (_root_.OsSpecTypedExtracted.AlienNative.os_epoch_bump __xal_var_old_45_ep __xal_var_max_45_ep); (if ((((_root_.Decidable.decide (((__xal_var_new_45_ep).toInt) > ((0 : _root_.Int))))) && ((_root_.Decidable.decide (((__xal_var_old_45_ep).toInt) = ((__xal_var_new_45_ep).toInt)))))) then ((1 : _root_.Int)) else ((0 : _root_.Int))))))
 
 -- [unbridged: manual conditional AVal bridge required; reason: os_epoch_invalidated_after_bump outside total auto-bridge fragment]
 
 def os_cap_epoch_match (__xal_var_active : _root_.Int64) (__xal_var_cap_45_ep : _root_.Int64) (__xal_var_obj_45_ep : _root_.Int64) (__xal_var_retired : _root_.Int64) : _root_.Int64 :=
-  (_root_.Int64.ofInt ((if ((((_root_.Decidable.decide (((__xal_var_active).toInt) = ((1 : _root_.Int))))) && (((_root_.Decidable.decide (((__xal_var_retired).toInt) = ((0 : _root_.Int))))) && (((_root_.Decidable.decide (((__xal_var_obj_45_ep).toInt) > ((0 : _root_.Int))))) && ((_root_.Decidable.decide (((__xal_var_cap_45_ep).toInt) = ((__xal_var_obj_45_ep).toInt)))))))) then ((1 : _root_.Int)) else ((0 : _root_.Int)))))
+  (_root_.Int64.ofInt ((if ((((_root_.Decidable.decide (((__xal_var_active).toInt) = ((1 : _root_.Int))))) && ((((_root_.Decidable.decide (((__xal_var_retired).toInt) = ((0 : _root_.Int))))) && ((((_root_.Decidable.decide (((__xal_var_obj_45_ep).toInt) > ((0 : _root_.Int))))) && ((_root_.Decidable.decide (((__xal_var_cap_45_ep).toInt) = ((__xal_var_obj_45_ep).toInt)))))))))) then ((1 : _root_.Int)) else ((0 : _root_.Int)))))
 
 -- [unbridged: manual conditional AVal bridge required; reason: os_cap_epoch_match outside total auto-bridge fragment]
 
@@ -616,7 +616,11 @@ def os_bitmap_mark_free (__xal_var_bm : (_root_.Array _root_.Int64)) (__xal_var_
 
 -- [unbridged: manual conditional AVal bridge required; reason: os_bitmap_mark_free outside total auto-bridge fragment]
 
--- [alien-lean --typed] omitted OsSpecTypedExtracted.AlienNative.os_bitmap_init_free: unsupported body expression or callee
+def os_bitmap_init_free (__xal_var_n : _root_.Int64) (__xal_var_fid : _root_.Int64) : _root_.Int64 :=
+  (_root_.AlienTypedPrelude.aI64ArrRefI ((_root_.AlienTypedPrelude.aI64ArrMakeI ((__xal_var_n).toInt) ((0 : _root_.Int)))) ((__xal_var_fid).toInt))
+
+-- [unbridged: manual conditional AVal bridge required; reason: os_bitmap_init_free outside total auto-bridge fragment]
+
 def os_bitmap_set_preserves_len (__xal_var_bm : (_root_.Array _root_.Int64)) (__xal_var_fid : _root_.Int64) (__xal_var_bit : _root_.Int64) : _root_.Int64 :=
   (_root_.Int64.ofInt ((_root_.Int.ofNat ((_root_.AlienTypedPrelude.aI64ArrSetI (__xal_var_bm) ((__xal_var_fid).toInt) (__xal_var_bit))).size)))
 
@@ -656,7 +660,18 @@ def os_dom_gen_bump (__xal_var_gen : _root_.Int64) : _root_.Int64 :=
 
 -- [unbridged: manual conditional AVal bridge required; reason: os_dom_gen_bump outside total auto-bridge fragment]
 
--- [alien-lean --typed] omitted OsSpecTypedExtracted.AlienNative.os_reclaim_count: unclassified or mutual recursive loop
+def os_reclaim_count (__xal_var_remaining : _root_.Int64) : _root_.Int64 :=
+  if __xal_h_wf : (__xal_var_remaining).toInt <= 0 then (_root_.Int64.ofInt ((0 : _root_.Int)))
+  else (os_reclaim_count (_root_.Int64.ofInt ((((__xal_var_remaining).toInt) - ((1 : _root_.Int))))))
+termination_by (__xal_var_remaining).toInt.toNat
+decreasing_by
+  have __xal_hb := _root_.AlienTypedPrelude.alien_i64_bounds __xal_var_remaining
+  have __xal_hsub := _root_.AlienTypedPrelude.alien_i64_ofInt_toInt (n := (__xal_var_remaining).toInt - 1) (by omega) (by revert __xal_hb; omega)
+  rw [__xal_hsub]
+  omega
+
+-- [unbridged: manual conditional fuel bridge required; loop-class: wf-i64-down os_reclaim_count]
+
 end AlienNative
 
 end OsSpecTypedExtracted

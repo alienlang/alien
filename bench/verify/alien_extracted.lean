@@ -77,13 +77,13 @@ namespace AlienNative
 -- [alien-lean --typed] omitted AlienExtracted.AlienNative.env_get: generic/variadic/untyped signature
 -- [alien-lean --typed] omitted AlienExtracted.AlienNative.opt_factor: generic/variadic/untyped signature
 -- [alien-lean --typed] omitted AlienExtracted.AlienNative.opt_cancel: generic/variadic/untyped signature
--- [alien-lean --typed] omitted AlienExtracted.AlienNative.eval_arith: unclassified or mutual recursive loop
--- [alien-lean --typed] omitted AlienExtracted.AlienNative.list_rev_acc: unclassified or mutual recursive loop
--- [alien-lean --typed] omitted AlienExtracted.AlienNative.pure_audit_list: unclassified or mutual recursive loop
--- [alien-lean --typed] omitted AlienExtracted.AlienNative.pure_audit_binds: unclassified or mutual recursive loop
--- [alien-lean --typed] omitted AlienExtracted.AlienNative.pure_audit_cond: unclassified or mutual recursive loop
--- [alien-lean --typed] omitted AlienExtracted.AlienNative.pure_audit_case: unclassified or mutual recursive loop
--- [alien-lean --typed] omitted AlienExtracted.AlienNative.pure_audit_expr: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted AlienExtracted.AlienNative.eval_arith: unclassified or unsupported recursive def
+-- [alien-lean --typed] omitted AlienExtracted.AlienNative.list_rev_acc: unclassified or unsupported recursive def
+-- [alien-lean --typed] omitted AlienExtracted.AlienNative.pure_audit_list: unclassified or unsupported recursive def
+-- [alien-lean --typed] omitted AlienExtracted.AlienNative.pure_audit_binds: unclassified or unsupported recursive def
+-- [alien-lean --typed] omitted AlienExtracted.AlienNative.pure_audit_cond: unclassified or unsupported recursive def
+-- [alien-lean --typed] omitted AlienExtracted.AlienNative.pure_audit_case: unclassified or unsupported recursive def
+-- [alien-lean --typed] omitted AlienExtracted.AlienNative.pure_audit_expr: unclassified or unsupported recursive def
 -- [alien-lean --typed] omitted AlienExtracted.AlienNative.list_rev: generic/variadic/untyped signature
 end AlienNative
 

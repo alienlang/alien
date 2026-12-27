@@ -254,7 +254,7 @@
                                 "--lib-dir" (sh/path-join root "lib") "--out" expanded) ""))
          (r2 (if (fx= (at r1 0) 0)
                (sh/exec-cmd (list (sh/path-join root "build/alien-lean") "--file" expanded "--roots" roots
-                                  "--module" mod-name "--import-prelude" "--out" out) "")
+                                  "--module" mod-name "--import-prelude" "--untyped" "--out" out) "")
                r1)))
     (if (fx= (at r2 0) 0)
       t

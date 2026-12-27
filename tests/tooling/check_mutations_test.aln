@@ -294,6 +294,47 @@
            (cat "inductive Tag : Char -> Type where\n  | a : Tag 'a'\n  | b : Tag 'b'\n"
                 "structure Box where\n  val : Int\n  msg : String := \"a  b\"\n"
                 "def f_typed (s : String := \"hello\nWORLD := 1\") (y : Int) : Int := y\n"))
+         (boxed "def f (x : AVal) : AVal := x\n")
+         (changed "def f : AVal := AVal.nil\n")
+         (native "namespace AlienNative\ndef f (x : Int) : Int := x\nend AlienNative\n")
+         (both (vm/extract-lean-def-sigs (cat boxed native)))
+         (st (chk "a native definition must not mask a missing or changed boxed signature"
+               (and (fx= (len (vm/diff-extracted-sigs both (vm/extract-lean-def-sigs boxed))) 1)
+                    (fx= (len (vm/diff-extracted-sigs both (vm/extract-lean-def-sigs (cat changed native)))) 1)) st))
+         (drift (lambda ((mut str) (proof str)) -> i64
+                  (len (vm/diff-extracted-sigs-for-proof both (vm/extract-lean-def-sigs mut) (list proof)))))
+         (fueled "namespace AlienNative\ndef f (fuel : Nat) (x : Int) : Int := x\nend AlienNative\n")
+         (st (chk "native header drift is allowed only when the proof never names AlienNative and has no macro"
+               (and (fx= (funcall drift (cat boxed fueled) "theorem t : f x = x := rfl\n") 0)
+                    (fx= (funcall drift boxed "theorem t : f x = x := rfl\n") 0)
+                    (fx= (funcall drift (cat boxed fueled) "theorem t : M.AlienNative.f 1 = 1 := rfl\n") 1)
+                    (fx= (funcall drift boxed "open M.AlienNative\n") 1)
+                    (fx= (funcall drift (cat boxed fueled) "macro \"m\" : tactic => `(tactic| rfl)\n") 1)
+                    (fx= (funcall drift (cat boxed fueled) "") 1)
+                    (fx= (funcall drift (cat changed native) "theorem t : 1 = 1 := rfl\n") 1)) st))
+         (nat-only (cat boxed "namespace AlienNative\nstructure S where\n  x : Int\ndef unbox_S (v : AVal) : S := S.mk 0\ndef f (x : Int) : Int := x\nend AlienNative\n"))
+         (nat-drop (cat boxed "namespace AlienNative\nstructure S where\n  x : Int\ndef f (x : Int) : Int := x\nend AlienNative\n"))
+         (no-sigs (vm/extract-lean-def-sigs nat-only))
+         (nd-sigs (vm/extract-lean-def-sigs nat-drop))
+         (st (chk "namespace-tracked AlienNative classifies native-only helpers (unbox_S, structure S) as native:*"
+               (and (has no-sigs "native:unbox_S") (has no-sigs "native:structure:S") (not (has no-sigs "unbox_S"))
+                    (fx= (len (vm/diff-extracted-sigs-for-proof no-sigs nd-sigs (list "theorem t : f x = x := rfl\n"))) 0)
+                    (fx= (len (vm/diff-extracted-sigs-for-proof no-sigs nd-sigs (list "theorem t : M.AlienNative.f 1 = 1 := rfl\n"))) 1)) st))
+         (fuel-mod (cat "namespace M\nopen AlienPrelude\nmutual\ndef f (fuel : Nat) (x : AVal) : AVal :=\n  match fuel with\n  | 0 => AVal.nil\n  | fuel + 1 => x\nend\n"
+                        "namespace AlienNative\ndef leaf (x : _root_.Int64) : _root_.Int64 := x\n"
+                        "mutual\ndef f (fuel : _root_.Nat) (n : _root_.Int64) : _root_.Int64 :=\n  match fuel with\n  | 0 => (0 : _root_.Int64)\n  | __xal_fuel + 1 => g __xal_fuel n\n"
+                        "def g (fuel : _root_.Nat) (n : _root_.Int64) : _root_.Int64 :=\n  match fuel with\n  | 0 => (0 : _root_.Int64)\n  | __xal_fuel + 1 => f __xal_fuel n\nend\nend AlienNative\nend M\n"))
+         (sealed-mod (vm/seal-lean-fuel fuel-mod))
+         (st (chk "seal-lean-fuel seals boxed & mutual AlienNative in place, keeps fuel-free leaves, and fails closed on bad shapes"
+               (and (s/contains sealed-mod "def leaf (x : _root_.Int64) : _root_.Int64 := x")
+                    (s/contains sealed-mod "opaque __xal_fuel_exhausted_f (n : _root_.Int64) : _root_.Int64 := (0 : _root_.Int64)")
+                    (s/contains sealed-mod "opaque __xal_fuel_exhausted_g (n : _root_.Int64) : _root_.Int64 := (0 : _root_.Int64)")
+                    (s/contains sealed-mod "  | 0 => __xal_fuel_exhausted_f n")
+                    (s/contains sealed-mod "  | 0 => __xal_fuel_exhausted_g n")
+                    (s/contains sealed-mod "opaque __xal_fuel_exhausted_f (x : AVal) : AVal := AVal.nil")
+                    (equal (vm/seal-lean-fuel "def pure (x : Int) : Int := x\n") "def pure (x : Int) : Int := x\n")
+                    (equal (vm/seal-lean-fuel "def weird (n fuel : Nat) : Nat :=\n  match fuel with\n  | 0 => 0\n  | k + 1 => k\n") "")
+                    (equal (vm/seal-lean-fuel "mutual\ndef f (fuel : Nat) (x : AVal) : AVal :=\n  match fuel with\n  | 0 => AVal.nil\n  | fuel + 1 => x\n") "")) st))
          (cs (vm/extract-lean-def-sigs ctrl-lean))
          (st (chk "Sol M2/Opus M2/Sol L1 literal-preserving signature diff catches multiline def string default, inner whitespace `\"a  b\"` vs `\"a b\"`, & Char index"
                (and (null (vm/diff-extracted-sigs cs (vm/extract-lean-def-sigs mut-ok)))
@@ -319,7 +360,31 @@
                     (not (vm/check-refute-axioms-ok? dup-ax (list "refute_1'")))
                     (not (vm/check-refute-axioms-ok? "declaration uses `sorry`\n'refute_1'' does not depend on any axioms\n" (list "refute_1'")))
                     (not (vm/check-refute-axioms-ok? "'refute_1'' depends on axioms: [propext, sorryAx]\n" (list "refute_1'")))
-                    (not (vm/check-refute-axioms-ok? "'refute_1'' depends on axioms: [customAxiom]\n" (list "refute_1'")))) st)))
+                    (not (vm/check-refute-axioms-ok? "'refute_1'' depends on axioms: [customAxiom]\n" (list "refute_1'")))) st))
+         (no-ax "'Demo.main_dep_5' does not depend on any axioms\n")
+         (std-ax "'Demo.std' depends on axioms: [propext, Classical.choice, Quot.sound]\n")
+         (st (chk "an identical axiom report repeats cleanly, while a conflicting, malformed or missing one fails"
+               (and (vm/check-refute-axioms-ok? (cat no-ax no-ax) (list "Demo.main_dep_5"))
+                    (vm/check-refute-axioms-ok? (cat std-ax std-ax) (list "Demo.std"))
+                    (vm/check-refute-axioms-ok?
+                      (cat "'refute_1'' depends on axioms: [propext, Classical.choice, Quot.sound]\n" ml-ax) (list "refute_1'"))
+                    (not (vm/check-refute-axioms-ok? (cat std-ax "'Demo.std' depends on axioms: [propext]\n") (list "Demo.std")))
+                    (not (vm/check-refute-axioms-ok? (cat std-ax "'Demo.std' depends on axioms: [Classical.choice, propext, Quot.sound]\n") (list "Demo.std")))
+                    (not (vm/check-refute-axioms-ok? (cat no-ax "'Demo.main_dep_5' depends on axioms: [propext]\n") (list "Demo.main_dep_5")))
+                    (not (vm/check-refute-axioms-ok? (cat "'Demo.std' depends on axioms: [customAxiom]\n" "'Demo.std' depends on axioms: [customAxiom]\n") (list "Demo.std")))
+                    (not (vm/check-refute-axioms-ok? "'Demo.std' depends on axioms: [propext" (list "Demo.std")))
+                    (not (vm/check-refute-axioms-ok? "'Demo.std' depends on axioms: []\n" (list "Demo.std")))
+                    (not (vm/check-refute-axioms-ok? "'Demo.std' depends on axioms: [propext] extra\n" (list "Demo.std")))
+                    (not (vm/check-refute-axioms-ok? "'Demo.std' does not depend on any axioms extra\n" (list "Demo.std")))
+                    (not (vm/check-refute-axioms-ok? no-ax (list "Demo.main_dep_5" "Demo.absent")))) st))
+         (st (chk "body-only signatures need no native scan, and native changes keep the used, unused and macro policy"
+               (and (fx= (funcall drift (cat boxed native) "theorem t : M.AlienNative.f 1 = 1 := rfl\nmacro \"m\" : tactic => `(tactic| rfl)\n") 0)
+                    (fx= (funcall drift (cat boxed fueled) "theorem t : M.AlienNative.f 1 = 1 := rfl\n") 1)
+                    (fx= (funcall drift boxed "theorem t : f x = x := rfl\n") 0)
+                    (fx= (len (vm/diff-extracted-sigs-for-proof no-sigs nd-sigs
+                                 (list "theorem t : f x = x := rfl\n" "-- sibling\n"))) 0)
+                    (fx= (len (vm/diff-extracted-sigs-for-proof no-sigs nd-sigs
+                                 (list "theorem t : f x = x := rfl\n" "theorem u : M.AlienNative.f 1 = 1 := rfl\n"))) 1)) st)))
     st))
 
 ;; Pure tests for strict manifest parser (Sol H1/H4/M2/M3/M5/M6/M7, Opus L4), filtering, CLI parsing, and non-UTF-8 JSON.
@@ -1036,6 +1101,20 @@
          (sorry-rep (vm/run-mutant-suite sorry-suite (vm/default-run-opts)))
          (st (chk "Sol H2 positive-control proof containing `sorry` rejected fail-closed (-DwarningAsError=true)"
                (and (not (vm/SuiteReport-positive-ok sorry-rep)) (fx= (vm/suite-exit-code sorry-rep) 1)) st))
+         (dup-prf (sh/path-join dir "DupScopeProof.lean"))
+         (_ (sh/write-atomic dup-prf
+              (cat "import AlienPrelude\nimport MainDepExtracted\nopen MainDepExtracted\n"
+                   "namespace Demo\nsection Inner\n"
+                   "theorem main_dep_5 : main_dep_run_typed 5 = 16 := by rfl\n"
+                   "theorem std (p q : Prop) (h : p <-> q) : p = q := propext h\n"
+                   "#print axioms main_dep_5\n#print axioms std\n") 420))
+         (dup-suite (vm/make-MutantSuite "dup-axioms-open-scopes" "4.36.0" "bench/verify/AlienPrelude.lean" msrc (list "dep.aln") "" "" "main_dep/run"
+                      "MainDepExtracted" dup-prf "" (list "--no-macro-cache") (list "--import-prelude") nil
+                      (list (vm/make-mutant "D1" "main_dep_5" "(+ x 1)" "(+ x 9)"))))
+         (dup-rep (vm/run-mutant-suite dup-suite (vm/default-run-opts)))
+         (st (chk "a proof that already prints its axioms inside open named scopes passes its control and kills"
+               (and (vm/SuiteReport-positive-ok dup-rep) (fx= (vm/SuiteReport-killed dup-rep) 1)
+                    (fx= (vm/SuiteReport-infra-errors dup-rep) 0)) st))
          (xt-suite (vm/make-MutantSuite "xtalk" "4.36.0" "bench/verify/AlienPrelude.lean" msrc (list "dep.aln") "" "" "main_dep/run"
                      "MainDepExtracted" "" "import AlienPrelude\nimport MainDepExtracted\nopen MainDepExtracted\n"
                      (list "--no-macro-cache") (list "--import-prelude") nil
@@ -1076,6 +1155,174 @@
          (g1-det (if (pairp (vm/SuiteReport-outcomes good-rep)) (vm/MutantOutcome-detail (car (vm/SuiteReport-outcomes good-rep))) ""))
          (st (chk "Sol H3/M1/M2/M5/L1 multi-thm single-pass Refute.lean (multiline private prime) passes & preserves kill snippet"
                (and (vm/suite-passed? good-rep) (s/contains g1-det "+ refutation proved:") (s/contains g1-det "error:")) st)))
+    (run-lean-native-fuel-tests dir st)))
+
+;; Live Lean 4.36.0 tests for native/boxed fuel sealing, AlienNative namespace tracking, and non-oracle refute sig symmetry.
+(def- run-lean-native-fuel-tests ((dir str) (st (pair (list str) i64)))
+    -> (pair (list str) i64) (!io !fs !exec !actors !try)
+  (let* ((d-nf (sh/path-join dir "nat_fuel"))
+         (_ (sh/mkdir-p d-nf))
+         (mr-src (sh/path-join d-nf "mr.aln"))
+         (_ (sh/write-atomic mr-src
+              (cat "(module mr (export f g leaf helper)\n"
+                   "  (def f ((n i64)) -> i64 (if (fx<= n 0) 7 (g (fx- n 1))))\n"
+                   "  (def g ((n i64)) -> i64 (if (fx<= n 0) 7 (f (fx- n 1))))\n"
+                   "  (def helper ((x i64)) -> i64 (if (fx<= x 0) 1 (helper (fx- x 1))))\n"
+                   "  (def leaf ((x i64)) -> i64 (fx+ x 7)))\n") 420))
+         (pfx "import AlienPrelude\nimport AlienTypedPrelude\nimport MrExtracted\nopen MrExtracted\n")
+         ;; (a) Mutually recursive native rewrite: f(2,1) exhausts fuel to 0 while f(3,1) is still 7 -> MUST NOT kill!
+         (nf-suite (vm/make-MutantSuite "sealed-native-fuel" "4.36.0" "bench/verify/AlienPrelude.lean" mr-src nil "" ""
+                     "mr/f,mr/g,mr/leaf" "MrExtracted" "" pfx (list "--no-macro-cache") (list "--import-prelude" "--typed") nil
+                     (list (vm/make-oracle-mutant "NF_EXH" "o_f" "mr/f,mr/g,mr/leaf" "(g (fx- n 1))" "(g n)"
+                             "theorem o_f : AlienNative.mr_f 2 1 = 7 := by rfl"
+                             "theorem r_f : AlienNative.mr_f 2 1 = 0 := by rfl"))))
+         (nf-rep (vm/run-mutant-suite nf-suite (vm/default-run-opts)))
+         (nf-det (if (pairp (vm/SuiteReport-outcomes nf-rep)) (vm/MutantOutcome-detail (car (vm/SuiteReport-outcomes nf-rep))) ""))
+         (st (chk "fuel-seal live Lean 4.36.0: mutually recursive native fuel exhaustion is rejected (NOT killed=1)"
+               (and (vm/SuiteReport-positive-ok nf-rep) (fx= (vm/SuiteReport-killed nf-rep) 0)
+                    (fx= (vm/SuiteReport-infra-errors nf-rep) 1) (s/contains nf-det "exhausted fuel")) st))
+         ;; (b) Genuine bug in a fuel-free native leaf (+7 -> +8) in the SAME module with fueled mutual f/g -> KILLED!
+         (lf-suite (vm/make-MutantSuite "sealed-native-leaf" "4.36.0" "bench/verify/AlienPrelude.lean" mr-src nil "" ""
+                     "mr/f,mr/g,mr/leaf" "MrExtracted" "" pfx (list "--no-macro-cache") (list "--import-prelude" "--typed") nil
+                     (list (vm/make-oracle-mutant "NF_LEAF" "o_leaf" "mr/f,mr/g,mr/leaf" "(fx+ x 7)" "(fx+ x 8)"
+                             "theorem o_leaf : AlienNative.mr_leaf 1 = 8 := by rfl"
+                             "theorem r_leaf : AlienNative.mr_leaf 1 = 9 := by rfl"))))
+         (lf-rep (vm/run-mutant-suite lf-suite (vm/default-run-opts)))
+         (st (chk "fuel-seal live Lean 4.36.0: genuine fuel-free AlienNative leaf bug alongside fueled mutual defs is KILLED"
+               (and (vm/suite-passed? lf-rep) (fx= (vm/SuiteReport-killed lf-rep) 1)) st))
+         ;; (c) Boxed fuel exhaustion refutation is also rejected by verify_mutants sealed confirmation!
+         ;; Under boxed extraction, mr_f 2 (.int 1) reaches mr_f 0 (.int 0) = AVal.nil and wraps via aRet61 to AVal.err "i64-range".
+         (bf-suite (vm/make-MutantSuite "sealed-boxed-fuel" "4.36.0" "bench/verify/AlienPrelude.lean" mr-src nil "" ""
+                     "mr/f,mr/g,mr/leaf" "MrExtracted" "" pfx (list "--no-macro-cache") (list "--import-prelude" "--typed") nil
+                     (list (vm/make-oracle-mutant "BF_EXH" "o_bf" "mr/f,mr/g,mr/leaf" "(g (fx- n 1))" "(g n)"
+                             "theorem o_bf : mr_f 2 (.int 1) = .int 7 := by rfl"
+                             "theorem r_bf : mr_f 2 (.int 1) = .err \"i64-range\" := by rfl"))))
+         (bf-rep (vm/run-mutant-suite bf-suite (vm/default-run-opts)))
+         (bf-det (if (pairp (vm/SuiteReport-outcomes bf-rep)) (vm/MutantOutcome-detail (car (vm/SuiteReport-outcomes bf-rep))) ""))
+         (st (chk "fuel-seal live Lean 4.36.0: boxed fuel exhaustion refutation in verify_mutants is rejected (NOT killed)"
+               (and (vm/SuiteReport-positive-ok bf-rep) (fx= (vm/SuiteReport-killed bf-rep) 0)
+                    (fx= (vm/SuiteReport-infra-errors bf-rep) 1) (s/contains bf-det "exhausted fuel")) st))
+         ;; (d1) Inline-oracle boxed-only oracle + refute naming AlienNative catches native-only header drift (helper WF -> fueled).
+         (or-suite (vm/make-MutantSuite "oracle-refute-native-sig" "4.36.0" "bench/verify/AlienPrelude.lean" mr-src nil "" ""
+                     "mr/f,mr/g,mr/leaf,mr/helper" "MrExtracted" "" pfx (list "--no-macro-cache") (list "--import-prelude" "--typed") nil
+                     (list (vm/make-oracle-mutant "OR_SIG" "o_leaf_boxed" "mr/f,mr/g,mr/leaf,mr/helper"
+                             "(helper (fx- x 1))" "(helper (fx- x 2))"
+                             "theorem o_leaf_boxed : mr_leaf (.int 1) = .int 8 := by rfl"
+                             "theorem r_nat : AlienNative.mr_leaf 1 = 9 := by rfl"))))
+         (or-rep (vm/run-mutant-suite or-suite (vm/default-run-opts)))
+         (or-det (if (pairp (vm/SuiteReport-outcomes or-rep)) (vm/MutantOutcome-detail (car (vm/SuiteReport-outcomes or-rep))) ""))
+         (st (chk "native-sig live Lean 4.36.0: boxed oracle + AlienNative refute catches native-only header drift"
+               (and (vm/SuiteReport-positive-ok or-rep) (fx= (vm/SuiteReport-killed or-rep) 0)
+                    (fx= (vm/SuiteReport-infra-errors or-rep) 1) (s/contains or-det "native:mr_helper")) st))
+         ;; (d2) Proof-file mode: proof naming AlienNative catches native:mr_helper drift; boxed-only proof ignores it; proof-file refute is rejected fail-closed.
+         (d-nr-nat (sh/path-join d-nf "nr_nat"))
+         (d-nr-box (sh/path-join d-nf "nr_box"))
+         (_ (and (sh/mkdir-p d-nr-nat) (sh/mkdir-p d-nr-box)))
+         (nr-nat-prf (sh/path-join d-nr-nat "NrNatProof.lean"))
+         (nr-box-prf (sh/path-join d-nr-box "NrBoxProof.lean"))
+         (_ (sh/write-atomic nr-nat-prf
+              (cat "import AlienPrelude\nimport AlienTypedPrelude\nimport MrExtracted\nopen MrExtracted\n"
+                   "theorem t_leaf_nat : AlienNative.mr_leaf 1 = 8 := by rfl\n") 420))
+         (_ (sh/write-atomic nr-box-prf
+              (cat "import AlienPrelude\nimport AlienTypedPrelude\nimport MrExtracted\nopen MrExtracted\n"
+                   "theorem t_leaf_boxed : mr_leaf (.int 1) = .int 8 := by rfl\n") 420))
+         (nr-nat-suite (vm/make-MutantSuite "proof-native-sig" "4.36.0" "bench/verify/AlienPrelude.lean" mr-src nil "" ""
+                         "mr/f,mr/g,mr/leaf,mr/helper" "MrExtracted" nr-nat-prf "" (list "--no-macro-cache") (list "--import-prelude" "--typed") nil
+                         (list (vm/make-mutant "NR_NAT_SIG" "t_leaf_nat" "(helper (fx- x 1))" "(helper (fx- x 2))"))))
+         (nr-nat-rep (vm/run-mutant-suite nr-nat-suite (vm/default-run-opts)))
+         (nr-nat-det (if (pairp (vm/SuiteReport-outcomes nr-nat-rep)) (vm/MutantOutcome-detail (car (vm/SuiteReport-outcomes nr-nat-rep))) ""))
+         (nr-box-suite (vm/make-MutantSuite "proof-boxed-sig" "4.36.0" "bench/verify/AlienPrelude.lean" mr-src nil "" ""
+                         "mr/f,mr/g,mr/leaf,mr/helper" "MrExtracted" nr-box-prf "" (list "--no-macro-cache") (list "--import-prelude" "--typed") nil
+                         (list (vm/make-mutant "NR_BOX_SIG" "t_leaf_boxed" "(helper (fx- x 1))" "(helper (fx- x 2))"))))
+         (nr-box-rep (vm/run-mutant-suite nr-box-suite (vm/default-run-opts)))
+         (nr-bad-suite (vm/make-MutantSuite "proof-refute-reject" "4.36.0" "bench/verify/AlienPrelude.lean" mr-src nil "" ""
+                         "mr/f,mr/g,mr/leaf,mr/helper" "MrExtracted" nr-box-prf pfx (list "--no-macro-cache") (list "--import-prelude" "--typed") nil
+                         (list (vm/make-MutantSpec "NR_BAD" "t_leaf_boxed"
+                                 (list (vm/make-MutantEdit "" "(helper (fx- x 1))" "(helper (fx- x 2))"))
+                                 "" "" "theorem r_nat : AlienNative.mr_leaf 1 = 9 := by rfl"))))
+         (nr-bad-rep (vm/run-mutant-suite nr-bad-suite (vm/default-run-opts)))
+         (st (chk "native-sig live Lean 4.36.0: proof-file AlienNative sig gate catches native drift, ignores boxed-only, and forbids non-oracle refute"
+               (and (vm/SuiteReport-positive-ok nr-nat-rep) (fx= (vm/SuiteReport-killed nr-nat-rep) 0)
+                    (fx= (vm/SuiteReport-infra-errors nr-nat-rep) 1) (s/contains nr-nat-det "native:mr_helper")
+                    (vm/SuiteReport-positive-ok nr-box-rep) (fx= (vm/SuiteReport-survived nr-box-rep) 1)
+                    (fx= (vm/SuiteReport-infra-errors nr-box-rep) 0)
+                    (not (vm/SuiteReport-positive-ok nr-bad-rep))
+                    (s/contains (vm/SuiteReport-error-msg nr-bad-rep) "refutation requires inline-oracle mode")) st)))
+    (run-lean-reverse-fuel-tests d-nf pfx st)))
+
+;; Live Lean 4.36.0 tests for reverse fuel exhaustion (clean oracle must also pass on fuel-sealed clean extraction).
+(def- run-lean-reverse-fuel-tests ((d-nf str) (pfx str) (st (pair (list str) i64)))
+    -> (pair (list str) i64) (!io !fs !exec !actors !try)
+  (let* ((rev-src (sh/path-join d-nf "mr_rev.aln"))
+         (_ (sh/write-atomic rev-src
+              (cat "(module mr (export f g leaf)\n"
+                   "  (def f ((n i64)) -> i64 (if (fx<= n 0) 7 (g n)))\n"
+                   "  (def g ((n i64)) -> i64 (if (fx<= n 0) 7 (f (fx- n 1))))\n"
+                   "  (def leaf ((x i64)) -> i64 (fx+ x 7)))\n") 420))
+         ;; Reverse mutually recursive native fuel exhaustion: clean f(2,1) exhausts to 0 while mutant returns 7 -> positive control MUST fail!
+         (rnf-suite (vm/make-MutantSuite "rev-native-fuel" "4.36.0" "bench/verify/AlienPrelude.lean" rev-src nil "" ""
+                      "mr/f,mr/g,mr/leaf" "MrExtracted" "" pfx (list "--no-macro-cache") (list "--import-prelude" "--typed") nil
+                      (list (vm/make-oracle-mutant "RNF_EXH" "o_rf" "mr/f,mr/g,mr/leaf" "(g n)" "(g (fx- n 1))"
+                              "theorem o_rf : AlienNative.mr_f 2 1 = 0 := by rfl"
+                              "theorem r_rf : AlienNative.mr_f 2 1 = 7 := by rfl"))))
+         (rnf-rep (vm/run-mutant-suite rnf-suite (vm/default-run-opts)))
+         (st (chk "reverse-fuel live Lean 4.36.0: reverse native fuel exhaustion in clean oracle is rejected (NOT killed=1)"
+               (and (not (vm/SuiteReport-positive-ok rnf-rep)) (fx= (vm/SuiteReport-killed rnf-rep) 0)
+                    (s/contains (vm/SuiteReport-error-msg rnf-rep) "exhausted fuel")) st))
+         ;; Reverse boxed fuel exhaustion: clean mr_f 2 (.int 1) exhausts via aRet61 to .err "i64-range" -> positive control MUST fail!
+         (rbf-suite (vm/make-MutantSuite "rev-boxed-fuel" "4.36.0" "bench/verify/AlienPrelude.lean" rev-src nil "" ""
+                      "mr/f,mr/g,mr/leaf" "MrExtracted" "" pfx (list "--no-macro-cache") (list "--import-prelude" "--typed") nil
+                      (list (vm/make-oracle-mutant "RBF_EXH" "o_rbf" "mr/f,mr/g,mr/leaf" "(g n)" "(g (fx- n 1))"
+                              "theorem o_rbf : mr_f 2 (.int 1) = .err \"i64-range\" := by rfl"
+                              "theorem r_rbf : mr_f 2 (.int 1) = .int 7 := by rfl"))))
+         (rbf-rep (vm/run-mutant-suite rbf-suite (vm/default-run-opts)))
+         (st (chk "reverse-fuel live Lean 4.36.0: reverse boxed fuel exhaustion in clean oracle is rejected (NOT killed=1)"
+               (and (not (vm/SuiteReport-positive-ok rbf-rep)) (fx= (vm/SuiteReport-killed rbf-rep) 0)
+                    (s/contains (vm/SuiteReport-error-msg rbf-rep) "exhausted fuel")) st)))
+    (run-lean-oracle-hardening-tests d-nf rev-src pfx st)))
+
+;; Live Lean 4.36.0 tests for oracle axiom/sorry hardening, unrefuted fueled inline-oracle rejection,
+;; and proof-file AlienNative reverse-fuel sealing.
+(def- run-lean-oracle-hardening-tests ((d-nf str) (rev-src str) (pfx str) (st (pair (list str) i64)))
+    -> (pair (list str) i64) (!io !fs !exec !actors !try)
+  (let* ((mr-src (sh/path-join d-nf "mr.aln"))
+         (rev-prf (sh/path-join d-nf "MrRevProof.lean"))
+         (_ (sh/write-atomic rev-prf (cat pfx "theorem o_rf : AlienNative.mr_f 2 1 = 0 := by rfl\n") 420))
+         ;; (1) native_decide clean oracle must be rejected by `#print axioms` audit (cannot bypass opaque fuel sentinel).
+         (nd-suite (vm/make-MutantSuite "rev-native-decide" "4.36.0" "bench/verify/AlienPrelude.lean" rev-src nil "" ""
+                     "mr/f,mr/g,mr/leaf" "MrExtracted" "" pfx (list "--no-macro-cache") (list "--import-prelude" "--typed") nil
+                     (list (vm/make-oracle-mutant "RND" "o_rf" "mr/f,mr/g,mr/leaf" "(g n)" "(g (fx- n 1))"
+                             "theorem o_rf : AlienNative.mr_f 2 1 = 0 := by native_decide"
+                             "theorem r_rf : AlienNative.mr_f 2 1 = 7 := by rfl"))))
+         (nd-rep (vm/run-mutant-suite nd-suite (vm/default-run-opts)))
+         (st (chk "oracle-audit live Lean 4.36.0: native_decide clean oracle is rejected by axiom audit (NOT killed=1)"
+               (and (not (vm/SuiteReport-positive-ok nd-rep)) (fx= (vm/SuiteReport-killed nd-rep) 0)) st))
+         ;; (2) set_option warn.sorry false + sorry in clean oracle must be rejected fail-closed.
+         (ws-suite (vm/make-MutantSuite "rev-warn-sorry" "4.36.0" "bench/verify/AlienPrelude.lean" rev-src nil "" ""
+                     "mr/f,mr/g,mr/leaf" "MrExtracted" "" pfx (list "--no-macro-cache") (list "--import-prelude" "--typed") nil
+                     (list (vm/make-oracle-mutant "RWS" "o_rf" "mr/f,mr/g,mr/leaf" "(g n)" "(g (fx- n 1))"
+                             "set_option warn.sorry false\ntheorem o_rf : AlienNative.mr_f 2 1 = 0 := by sorry"
+                             "theorem r_rf : AlienNative.mr_f 2 1 = 7 := by rfl"))))
+         (ws-rep (vm/run-mutant-suite ws-suite (vm/default-run-opts)))
+         (st (chk "oracle-audit live Lean 4.36.0: warn.sorry false + sorry clean oracle is rejected fail-closed"
+               (and (not (vm/SuiteReport-positive-ok ws-rep)) (fx= (vm/SuiteReport-killed ws-rep) 0)) st))
+         ;; (3) Inline-oracle mutant on fueled extraction WITHOUT constructive refutation must NOT count as killed.
+         (unr-suite (vm/make-MutantSuite "oracle-no-refute" "4.36.0" "bench/verify/AlienPrelude.lean" mr-src nil "" ""
+                      "mr/f,mr/g,mr/leaf" "MrExtracted" "" pfx (list "--no-macro-cache") (list "--import-prelude" "--typed") nil
+                      (list (vm/make-oracle-mutant "UNR_F" "o_f" "mr/f,mr/g,mr/leaf" "(g (fx- n 1))" "(g n)"
+                              "theorem o_f : AlienNative.mr_f 2 1 = 7 := by rfl" ""))))
+         (unr-rep (vm/run-mutant-suite unr-suite (vm/default-run-opts)))
+         (st (chk "oracle-audit live Lean 4.36.0: inline-oracle fueled kill without constructive refutation is rejected (infra_error)"
+               (and (vm/SuiteReport-positive-ok unr-rep) (fx= (vm/SuiteReport-killed unr-rep) 0)
+                    (fx= (vm/SuiteReport-infra-errors unr-rep) 1)) st))
+         ;; (4) Proof-file mode with AlienNative reverse-fuel exhaustion theorem must fail positive control via sealed native check.
+         (prf-suite (vm/make-MutantSuite "proof-native-rev-fuel" "4.36.0" "bench/verify/AlienPrelude.lean" rev-src nil "" ""
+                      "mr/f,mr/g,mr/leaf" "MrExtracted" rev-prf "" (list "--no-macro-cache") (list "--import-prelude" "--typed") nil
+                      (list (vm/make-mutant "PRF_REV" "o_rf" "(g n)" "(g (fx- n 1))"))))
+         (prf-rep (vm/run-mutant-suite prf-suite (vm/default-run-opts)))
+         (st (chk "reverse-fuel live Lean 4.36.0: proof-file AlienNative reverse fuel exhaustion fails positive control"
+               (and (not (vm/SuiteReport-positive-ok prf-rep)) (fx= (vm/SuiteReport-killed prf-rep) 0)
+                    (s/contains (vm/SuiteReport-error-msg prf-rep) "exhausted fuel")) st)))
     st))
 
 ;; Execute CLI validation (Sol M4/L2), Lean live tests (returning (st . skipped) pair through with-temp-dir, Opus L2), and O1/O2/GC64K parity.

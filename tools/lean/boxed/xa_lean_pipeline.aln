@@ -669,7 +669,7 @@
                          (s-nat (if (eq use-pre 'open-typed)
                                   (xal-emit-typed-native-ns mod-name nonf-ord mutf-ord wrapf-ord tdecls-ord def-map cg nf cyc tenv rec-preds)
                                   ""))
-                         (pre-nat (bytes-concat (list s-types (if (eq use-pre 'open-typed) (car rec-preds) rec-preds) s-nonf s-mut s-wrap s-rec-t s-laws)))
+                         (pre-nat (bytes-concat (list s-types (if (eq use-pre 'open-typed) (at rec-preds 0) rec-preds) s-nonf s-mut s-wrap s-rec-t s-laws)))
                          (s-nat-ax (if (eq use-pre 'open-typed) (xal-typed-native-axiom-audits pre-nat s-nat) ""))
                          (body (bytes-concat (list pre-nat s-nat s-nat-ax)))
                          (out (bytes-concat (list s-pre body (xal-prelude-axiom-audits s-pre body use-pre)
@@ -824,16 +824,16 @@
                     (values nil (cdr t14) 0 0)
                     (let ((r (xal-translate-emit-opts mod-name defuns (cdr vres) laws def-map tenv
                                (if typed-p 'open-typed use-pre)
-                               (if typed-p (cons (at t15 1) rmap-narrow) (at t15 1)))))
+                               (if typed-p (vec (at t15 1) rmap-narrow (and aval-partial-vecs (null laws))) (at t15 1)))))
                       (values (at r 0) (at r 1) (at r 2) (at r 3)))))))))))))
 
 ;; Pipeline core with `aval-partial-vecs` option for law-free partial-correctness AVal extraction of `i64`/`i32`/`u8` make/ref/set ops.
 (def xal-translate-program-roots-opts (forms0 mod-name use-pre roots aval-partial-vecs)
   (xal-translate-program-roots-core forms0 mod-name use-pre roots aval-partial-vecs nil))
 
-;; Pipeline core for `--typed --import-prelude`.
-(def xal-translate-program-roots-typed (forms0 mod-name roots)
-  (xal-translate-program-roots-core forms0 mod-name 'open-typed roots nil t))
+;; Pipeline core for typed extraction (`--import-prelude` default / `--typed`, optionally with `--aval-partial-vecs`).
+(def xal-translate-program-roots-typed (forms0 mod-name roots aval-partial-vecs)
+  (xal-translate-program-roots-core forms0 mod-name 'open-typed roots aval-partial-vecs t))
 
 ;; End-to-end AST-to-Lean 4 pipeline: module expansion, `->>` desugaring, purity/soundness audits, and standalone emission.
 (def xal-translate-program (forms0 mod-name)

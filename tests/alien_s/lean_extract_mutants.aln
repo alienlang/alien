@@ -176,8 +176,12 @@
 
   ;; Directory of a module's clean files, and of the compiled extractions and proof modules.
   (def- clean-dir ((ctx g/Ctx) (m Extract)) -> str (sh/path-join (g/Ctx-tmp ctx) (cat "clean/" (Extract-ext m))))
-  ;; Compiled clean extractions and support modules.
+  ;; Compiled clean extractions.
   (def- ext-dir ((ctx g/Ctx)) -> str (sh/path-join (g/Ctx-tmp ctx) "ext"))
+  ;; Compiled support modules imported by the proof file (kept separate from unsealed `ext-dir` so sealed checks never see unsealed extracts).
+  (def- sup-dir ((ctx g/Ctx)) -> str (sh/path-join (g/Ctx-tmp ctx) "sup"))
+  ;; Compiled fuel-sealed clean extractions.
+  (def- sealed-ext-dir ((ctx g/Ctx)) -> str (sh/path-join (g/Ctx-tmp ctx) "sealed_ext"))
   ;; The compiled proof file and its controls.
   (def- proof-dir ((ctx g/Ctx)) -> str (sh/path-join (g/Ctx-tmp ctx) "proof"))
   ;; Compiled preludes; the gate puts them there.
@@ -191,10 +195,12 @@
   (def- expand-job ((ctx g/Ctx) (id str) (src str) (dir str)) -> g/JobSpec
     (vec id (list (g/in-root ctx "build/alien") "--expand-macros" "--no-macro-cache" "--file" src "--lib-dir" (g/in-root ctx "lib")
                   "--out" (expanded dir)) (list (g/tmp-env ctx)) nil 300))
-  ;; Extraction of the expanded source, with the flags of the committed one.
+  ;; Extraction of the expanded source, with the flags of the committed one. A module without --typed is boxed.
   (def- extract-job ((ctx g/Ctx) (id str) (m Extract) (dir str)) -> g/JobSpec
     (vec id (append (list (g/in-root ctx "build/alien-lean") "--file" (expanded dir) "--roots" (Extract-roots m) "--module" (Extract-ext m))
-              (append (Extract-flags m) (list "--import-prelude" "--out" (lean-file dir m)))) (list (g/tmp-env ctx)) nil 300))
+              (append (if (typed? m) nil (list "--untyped"))
+                (append (Extract-flags m) (list "--import-prelude" "--out" (lean-file dir m)))))
+      (list (g/tmp-env ctx)) nil 300))
   ;; Compile one Lean module to `<out>/<name>.olean`.
   (def- compile-job ((ctx g/Ctx) (path str) (src str) (name str) (out str)) -> g/JobSpec
     (g/olean-spec ctx name path (sh/dirname src) src (cat out "/" name ".olean")))
@@ -207,7 +213,7 @@
   ;; Compile jobs for the support modules that a proof file imports.
   (def- module-jobs ((ctx g/Ctx) (files (list str)) (acc (list g/JobSpec))) -> (list g/JobSpec)
     (if (null files) (reverse acc)
-      (module-jobs ctx (cdr files) (cons (compile-job ctx (pre-dir ctx) (g/in-root ctx (car files)) (stem (car files)) (ext-dir ctx)) acc))))
+      (module-jobs ctx (cdr files) (cons (compile-job ctx (pre-dir ctx) (g/in-root ctx (car files)) (stem (car files)) (sup-dir ctx)) acc))))
 
   ;; Create directories.
   (def- make-dirs ((dirs (list str))) -> bool !fs (or (null dirs) (and (sh/mkdir-p (car dirs)) (make-dirs (cdr dirs)))))
@@ -225,26 +231,56 @@
   (def- header ((p Proof) (m Extract)) -> str
     (cat (imports (preludes (list m)) nil) (imports (Proof-modules p) nil) "import " (Extract-ext m) "\n"))
 
-  ;; Write and queue one frozen slice with its claim per targeted theorem of a module.
-  (def- slice-claims ((ctx g/Ctx) (p Proof) (m Subject) (thms (list str)) (text str) (acc (list (pair str g/JobSpec))))
+  ;; Write and queue one frozen slice with its claim per targeted theorem of a module against `lp`.
+  (def- slice-claims-at ((ctx g/Ctx) (p Proof) (m Subject) (thms (list str)) (text str) (lp str) (write? bool)
+                         (acc (list (pair str g/JobSpec))))
       -> (list (pair str g/JobSpec)) (!fs !try)
     (if (null thms) acc
       (let* ((thm (car thms)) (ns (Proof-ns p)) (file (cat (clean-dir ctx (car m)) "/" thm ".lean"))
-             (_w (sh/write-atomic file (cat (header p (car m)) (g/control-source (cdr m) text thm)) 420)))
-        (slice-claims ctx p m (cdr thms) text
+             (_w (if write? (sh/write-atomic file (cat (header p (car m)) (g/control-source (cdr m) text thm)) 420) t)))
+        (slice-claims-at ctx p m (cdr thms) text lp write?
           (cons (cons (cat ns ".frozen_control " ns "." thm)
-                      (g/lean-spec ctx (cat "frozen claim of " thm) (cat (ext-dir ctx) ":" (pre-dir ctx)) (list file)))
+                      (g/lean-spec ctx (cat "frozen claim of " thm) lp (list file)))
                 acc)))))
   ;; Theorems of the cases that belong to a module.
   (def- module-thms ((cs (list g/Case)) (name str) (acc (map str bool))) -> (list str)
     (if (null cs) (map-keys acc)
       (module-thms (cdr cs) name (if (equal (g/Target-tag (g/Case-target (car cs))) name) (put acc (g/case-thm (car cs)) t) acc))))
-  ;; Slice controls of every module.
-  (def- all-claims ((ctx g/Ctx) (p Proof) (ms (list Subject)) (cs (list g/Case)) (text str) (acc (list (pair str g/JobSpec))))
+  ;; Slice controls of every module against `lp`.
+  (def- all-claims-at ((ctx g/Ctx) (p Proof) (ms (list Subject)) (cs (list g/Case)) (text str) (lp str) (write? bool)
+                       (acc (list (pair str g/JobSpec))))
       -> (list (pair str g/JobSpec)) (!fs !try)
     (if (null ms) (reverse acc)
-      (all-claims ctx p (cdr ms) cs text
-        (slice-claims ctx p (car ms) (module-thms cs (Extract-name (car (car ms))) (make-map)) text acc))))
+      (all-claims-at ctx p (cdr ms) cs text lp write?
+        (slice-claims-at ctx p (car ms) (module-thms cs (Extract-name (car (car ms))) (make-map)) text lp write? acc))))
+  ;; Slice controls of every module against the unsealed clean extractions.
+  (def- all-claims ((ctx g/Ctx) (p Proof) (ms (list Subject)) (cs (list g/Case)) (text str) (acc (list (pair str g/JobSpec))))
+      -> (list (pair str g/JobSpec)) (!fs !try)
+    (all-claims-at ctx p ms cs text (cat (ext-dir ctx) ":" (sup-dir ctx) ":" (pre-dir ctx)) t acc))
+  ;; Prepare AlienNative fuel-sealed clean extraction sources and compile jobs for every fueled module (fail-closed on empty/unsealable).
+  (def- prep-sealed-clean ((ctx g/Ctx) (p Proof) (mods (list Subject)) (jobs (list g/JobSpec)) (fueled (list Subject)))
+      -> (values (? str) (list g/JobSpec) (list Subject)) (!fs !fs-ro !try)
+    (if (null mods) (values nil (reverse jobs) (reverse fueled))
+      (let* ((sub (car mods)) (m (car sub)) (old (committed p m)) (new (vm/seal-lean-fuel-native old))
+             (sdir (cat (clean-dir ctx m) "/sealed")) (sfile (cat sdir "/" (Extract-ext m) ".lean")))
+        (cond
+          ((or (equal old "") (equal new "")) (values (cat "cannot seal fuel of clean extraction: " (Extract-file m)) nil nil))
+          ((equal new old) (prep-sealed-clean ctx p (cdr mods) jobs fueled))
+          ((and (sh/mkdir-p sdir) (sh/write-atomic sfile new 420))
+           (prep-sealed-clean ctx p (cdr mods)
+             (cons (compile-job ctx (pre-dir ctx) sfile (Extract-ext m) (sealed-ext-dir ctx)) jobs) (cons sub fueled)))
+          (t (values (cat "cannot write sealed clean extraction: " (Extract-file m)) nil nil))))))
+  ;; Replay targeted frozen clean claims against isolated fuel-sealed clean extractions (strictly excluding unsealed `ext-dir`).
+  (def- sealed-clean-control ((ctx g/Ctx) (p Proof) (mods (list Subject)) (cs (list g/Case)) (text str))
+      -> (? str) (!io !fs !fs-ro !exec !actors !try)
+    (bind ((err (? str)) (sjobs (list g/JobSpec)) (fmods (list Subject))) (prep-sealed-clean ctx p mods nil nil)
+      (cond
+        (err err)
+        ((null sjobs) nil)
+        (t (let* ((slp (cat (sealed-ext-dir ctx) ":" (sup-dir ctx) ":" (pre-dir ctx)))
+                  (why (or (g/control ctx sjobs)
+                           (check-claims ctx (all-claims-at ctx p fmods cs text slp nil nil) nil))))
+             (if why (cat "clean control depends on exhausted fuel (failed on sealed extraction): " why) nil))))))
 
   ;; Axiom-report names of the controls against the compiled proof file.
   (def- report-names ((ns str) (thms (list str)) (acc (list str))) -> str
@@ -255,7 +291,7 @@
     (let* ((thms (map-keys (targeted cs (make-map)))) (file (sh/path-join (proof-dir ctx) "Committed.lean"))
            (_w (sh/write-atomic file (cat "import " (stem (Proof-file p)) "\n" (g/committed-control (cdr m) text thms)) 420)))
       (cons (report-names (Proof-ns p) thms nil)
-            (g/lean-spec ctx "claims of the committed proof file" (cat (proof-dir ctx) ":" (ext-dir ctx) ":" (pre-dir ctx)) (list file)))))
+            (g/lean-spec ctx "claims of the committed proof file" (cat (proof-dir ctx) ":" (ext-dir ctx) ":" (sup-dir ctx) ":" (pre-dir ctx)) (list file)))))
 
   ;; Run claim controls beside other clean jobs; nil when those succeed and each control proves its claims with standard
   ;; axioms only.
@@ -273,11 +309,11 @@
     (if (null claims) (reverse acc) (claim-jobs (cdr claims) (cons (cdr (car claims)) acc))))
 
   ;; Clean baseline: the source extracts to the committed text, that text and the proof file compile, and each targeted
-  ;; theorem proves the claim its refutations negate. nil when all of it passes.
+  ;; theorem proves the claim its refutations negate (including over isolated fuel-sealed clean extractions). nil when all passes.
   (def- clean-control ((ctx g/Ctx) (p Proof) (mods (list Subject)) (ms (list Extract)) (cs (list g/Case)) (text str)) -> (? str)
       (!io !fs !fs-ro !exec !actors !try)
-    (let ((lean (g/in-root ctx (Proof-file p))) (path (cat (ext-dir ctx) ":" (pre-dir ctx))))
-      (or (if (make-dirs (append (list (ext-dir ctx) (proof-dir ctx) (pre-dir ctx)) (clean-dirs ctx ms nil))) nil "directories failed")
+    (let ((lean (g/in-root ctx (Proof-file p))) (path (cat (ext-dir ctx) ":" (sup-dir ctx) ":" (pre-dir ctx))))
+      (or (if (make-dirs (append (list (ext-dir ctx) (sup-dir ctx) (sealed-ext-dir ctx) (proof-dir ctx) (pre-dir ctx)) (clean-dirs ctx ms nil))) nil "directories failed")
           (g/control ctx (jobs-of ms (lambda ((m Extract)) -> g/JobSpec
                                        (expand-job ctx (cat "expand " (Extract-name m)) (g/in-root ctx (Extract-source m)) (clean-dir ctx m))) nil))
           (g/control ctx (jobs-of ms (lambda ((m Extract)) -> g/JobSpec
@@ -288,7 +324,8 @@
                            (jobs-of ms (lambda ((m Extract)) -> g/JobSpec
                                          (compile-job ctx (pre-dir ctx) (lean-file (clean-dir ctx m) m) (Extract-ext m) (ext-dir ctx))) nil)))
           (check-claims ctx (all-claims ctx p mods cs text nil) (list (compile-job ctx path lean (stem lean) (proof-dir ctx))))
-          (check-claims ctx (list (committed-claim ctx p (car mods) cs text)) nil))))
+          (check-claims ctx (list (committed-claim ctx p (car mods) cs text)) nil)
+          (sealed-clean-control ctx p mods cs text))))
 
   ;; ---- Case stages ----
 
@@ -332,7 +369,8 @@
   (def- run-cases ((ctx g/Ctx) (p Proof) (ms (list Subject)) (cs (list g/Case)) (text str)) -> (list g/Run)
       (!io !fs !fs-ro !exec !actors !try)
     (let* ((id (lambda ((r g/Run)) -> str (g/case-id (g/Run-c r))))
-           (path (lambda ((r g/Run)) -> str (cat (g/Run-dir r) "/olean:" (ext-dir ctx) ":" (pre-dir ctx))))
+           (path (lambda ((r g/Run)) -> str (cat (g/Run-dir r) "/olean:" (ext-dir ctx) ":" (sup-dir ctx) ":" (pre-dir ctx))))
+           (sealed-base (lambda ((_r g/Run)) -> str (cat (sup-dir ctx) ":" (pre-dir ctx))))
            (lean (lambda ((r g/Run) (path str) (f str)) -> g/JobSpec
                    (g/lean-spec ctx (funcall id r) path (list (cat (g/Run-dir r) "/olean/" f)))))
            ;; Compile job of an edited extraction below a directory of the case.
@@ -359,7 +397,7 @@
                  (lambda ((r g/Run) (res g/Result)) -> g/Run (g/judge-refuted r res))))
            (r5 (g/stage ctx r4 (lambda ((r g/Run)) -> g/JobSpec (funcall lean r (funcall path r) "Holds.lean"))
                  (lambda ((r g/Run) (res g/Result)) -> g/Run (g/judge-holds r res)))))
-      (g/confirm-fuel ctx r5 (lambda ((r g/Run)) -> str (lean-file (g/Run-dir r) (module-of ms r))) path)))
+      (g/confirm-fuel ctx r5 (lambda ((r g/Run)) -> str (lean-file (g/Run-dir r) (module-of ms r))) sealed-base)))
 
   ;; ---- Runs ----
 

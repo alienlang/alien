@@ -1015,9 +1015,8 @@
       (let* ((out (sh/path-join dir "BrowserRenderMathExtracted.lean"))
              (target "bench/verify/browser/BrowserRenderMathExtracted.lean")
              (old (sh/read-file-or target ""))
-             (typed-check-p (and (not update) (s/contains old "\nimport AlienTypedPrelude\n")))
-             (args (append (list lean-bin "--file" "lib/browser/render_math.aln" "--module" "BrowserRenderMathExtracted")
-                           (if typed-check-p (list "--typed") nil) (list "--import-prelude" "--out" out)))
+             (args (list lean-bin "--file" "lib/browser/render_math.aln" "--module" "BrowserRenderMathExtracted"
+                         "--typed" "--import-prelude" "--out" out))
              (r (sh/exec-cmd args "")))
         (if (not (fx= (at r 0) 0))
           (progn (print-err (cat "[FAIL] alien-lean BrowserRenderMathExtracted: " (at r 1) (at r 2))) 1)

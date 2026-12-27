@@ -1377,7 +1377,7 @@ symbols, hostile 64-bit boundary fuzzing, and hard heap-cap OOM enforcement.
   and 11 kernel-checked native `Int64`-to-`Int` bridge theorems in
   [`bench/verify/interlock/EmbeddedKitNativeBridges.lean`](../bench/verify/interlock/EmbeddedKitNativeBridges.lean).
   [`PowerBudgetExtracted.lean`](../bench/verify/interlock/PowerBudgetExtracted.lean) (`power-clamp`,
-  `power-ewma-step`, `power-duty-limit`, `power-budget-admit`) remains on legacy `build/alien-lean --import-prelude`
+  `power-ewma-step`, `power-duty-limit`, `power-budget-admit`) remains on legacy `build/alien-lean --import-prelude --untyped`
   extraction pending an emitter fix for the generated `power_duty_limit` bridge.
   Together with [`bench/verify/interlock/EmbeddedKitProofs.lean`](../bench/verify/interlock/EmbeddedKitProofs.lean)
   and [`bench/verify/interlock/InterlockFsm.lean`](../bench/verify/interlock/InterlockFsm.lean), the interlock

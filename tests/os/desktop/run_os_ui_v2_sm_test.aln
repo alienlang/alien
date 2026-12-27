@@ -351,7 +351,9 @@
            (lp (cat mdir ":" base-lp))
            (cmd (cat "set -e; "
                      "\"$1\" --expand-macros --file \"$2/os_ui_v2_sm.aln\" --lib-dir \"$3\" --out \"$2/os_ui_v2_sm.expanded.aln\" >/dev/null 2>&1; "
-                     "\"$4\" --file \"$2/os_ui_v2_sm.expanded.aln\" --roots \"$5\" --module OsUiV2SmExtracted --import-prelude --out \"$2/OsUiV2SmExtracted.lean\" >/dev/null 2>&1; "
+                     "\"$4\" --file \"$2/os_ui_v2_sm.expanded.aln\" --roots \"$5\" "
+                     "--module OsUiV2SmExtracted --import-prelude --untyped "
+                     "--out \"$2/OsUiV2SmExtracted.lean\" >/dev/null 2>&1; "
                      "LEAN_PATH=\"$6\" \"$7\" --root=\"$2\" -o \"$2/OsUiV2SmExtracted.olean\" \"$2/OsUiV2SmExtracted.lean\" >/dev/null 2>&1; "
                      "LEAN_PATH=\"$6\" \"$7\" \"$2/MutWitness.lean\" >/dev/null 2>&1; "
                      "set +e; LEAN_PATH=\"$6\" \"$7\" \"$8\" 2>&1; rc=$?; printf '\\n__SAF_RC=%d\\n' \"$rc\"; exit 0"))

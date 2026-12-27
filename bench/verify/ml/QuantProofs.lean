@@ -153,8 +153,17 @@ namespace AlienNative
 --  return type
 -- [alien-lean --typed] omitted QuantExtracted.AlienNative.ml_quant_packed_row_bytes: unsupported parameter or
 --  return type
--- [alien-lean --typed] omitted QuantExtracted.AlienNative.ml_quant_ggml_alloc_rows: unsupported parameter or
---  return type
+def ml_quant_ggml_alloc_rows (__xal_var_n : _root_.Int64) : _root_.AlienPrelude.AVal :=
+  (_root_.AlienTypedPrelude.aOfInt ((if ((_root_.AlienTypedPrelude.aFx61Eq ((_root_.AlienTypedPrelude.aFx61And
+    (__xal_var_n) ((_root_.Int64.ofInt (((-33554432) : _root_.Int)))))) ((_root_.Int64.ofInt ((0 :
+    _root_.Int)))))) then (((_root_.AlienTypedPrelude.aFx61ShlLit ((_root_.AlienTypedPrelude.aFx61ShrLit
+    ((_root_.AlienTypedPrelude.aFx61Add (__xal_var_n) ((_root_.Int64.ofInt ((31 : _root_.Int)))))) 5)) 5)).toInt)
+    else ((((32 : _root_.Int)) * ((_root_.Int.fdiv ((((__xal_var_n).toInt) + ((31 : _root_.Int)))) ((32 :
+    _root_.Int)))))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: ml_quant_ggml_alloc_rows outside total auto-bridge
+--  fragment]
+
 -- [alien-lean --typed] omitted QuantExtracted.AlienNative.ml_quant_quant_packed_extents: unsupported parameter or
 --  return type
 end AlienNative

@@ -225,7 +225,7 @@
                (let* ((out (sh/path-join td "OsVaultExtracted.lean"))
                       (r (sh/exec-cmd (list "./build/alien-lean" "--file" "lib/os/vault_access.aln"
                                             "--module" "OsVaultExtracted" "--roots" (vault-roots-csv)
-                                            "--import-prelude" "--out" out) "")))
+                                            "--import-prelude" "--untyped" "--out" out) "")))
                  (and (fx= (at r 0) 0)
                       (equal (read-file out) (read-file "bench/verify/vault/OsVaultExtracted.lean")))))))
          (sm-ok
@@ -233,7 +233,7 @@
              (lambda ((td str)) -> bool
                (let* ((out (sh/path-join td "OsVaultSmExtracted.lean"))
                       (r (sh/exec-cmd (list "./build/alien-lean" "--file" "lib/os/vault_sm.aln"
-                                            "--module" "OsVaultSmExtracted" "--import-prelude"
+                                            "--module" "OsVaultSmExtracted" "--import-prelude" "--untyped"
                                             "--out" out) "")))
                  (and (fx= (at r 0) 0)
                       (equal (read-file out) (read-file "bench/verify/vault/OsVaultSmExtracted.lean")))))))
@@ -451,11 +451,11 @@
                    (lambda ((ptd str)) -> bool
                      (let* ((out (sh/path-join ptd "OsVaultPqExtracted.lean"))
                             (r (sh/exec-cmd (list "./build/alien-lean" "--file" "lib/os/vault_pq_access.aln"
-                                                  "--module" "OsVaultPqExtracted" "--import-prelude"
+                                                  "--module" "OsVaultPqExtracted" "--import-prelude" "--untyped"
                                                   "--out" out) ""))
                             (out2 (sh/path-join ptd "OsVaultExtExtracted.lean"))
                             (r2 (sh/exec-cmd (list "./build/alien-lean" "--file" "lib/os/vault_ext_access.aln"
-                                                   "--module" "OsVaultExtExtracted" "--import-prelude"
+                                                   "--module" "OsVaultExtExtracted" "--import-prelude" "--untyped"
                                                    "--out" out2) "")))
                        (and (fx= (at r 0) 0)
                             (equal (read-file out) (read-file "bench/verify/vault/OsVaultPqExtracted.lean"))

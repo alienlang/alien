@@ -184,7 +184,7 @@
          (gi (sh/exec-in-dir wt env gen ""))
          (inline-bytes (sh/read-file-or path ""))
          (inline (gate-run wt env runner lib-dir script args))
-         (gu (sh/exec-in-dir wt env (append gen (list "--import-prelude")) ""))
+         (gu (sh/exec-in-dir wt env (append gen (list "--import-prelude" "--untyped")) ""))
          (untyped (gate-run wt env runner lib-dir script args))
          (gm (sh/exec-in-dir wt env (append gen (list "--import-prelude" "--typed")) ""))
          (imported (gate-run wt env runner lib-dir script args))

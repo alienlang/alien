@@ -161,7 +161,7 @@ Lean can show that a statement never reaches extracted code, but not that a stat
 
 - **Current `--provenance-audit` snapshot:** `481` files. Print it with
   `build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit`, which fails when counts are stale.
-  - `168` generated: `115` `extracted-typed`, `43` `extracted-boxed`, `10` preludes and certificates.
+  - `168` generated: `116` `extracted-typed`, `42` `extracted-boxed`, `10` preludes and certificates.
     `2` support libraries. `14` negative fixtures.
   - `297` proof files: `149` `proof-of-extracted`, `27` `proof-of-unshipped`, `10` `pinned-model`,
     `109` `design-model-only`, `2` support proofs. None is untagged or invalid.

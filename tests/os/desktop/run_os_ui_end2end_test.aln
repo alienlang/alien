@@ -206,7 +206,7 @@
   (let* ((tmp-aln (sh/path-join tdir "os_ui_session_sm.aln"))
          (_ (write-file tmp-aln src))
          (r (sh/exec-cmd (list (sh/path-join root "build/alien-lean")
-                               "--module" "OsUiSessionSmExtracted" "--import-prelude"
+                               "--module" "OsUiSessionSmExtracted" "--import-prelude" "--untyped"
                                "--roots" (session-sm-roots) "--file" tmp-aln "--out" out-path) "")))
     (fx= (at r 0) 0)))
 
@@ -337,7 +337,8 @@
            (saf-p (sh/path-join root "bench/verify/os/ui/OsUiSessionSmSafety.lean"))
            (e2e-p (sh/path-join root "bench/verify/os/ui/AlienOsDesktopEndToEnd.lean"))
            (sh-script
-             (cat "\"$1\" --module OsUiSessionSmExtracted --import-prelude --roots \"$2\" --file \"$3\" --out \"$4\" || exit 2; "
+             (cat "\"$1\" --module OsUiSessionSmExtracted --import-prelude --untyped "
+                  "--roots \"$2\" --file \"$3\" --out \"$4\" || exit 2; "
                   "LEAN_PATH=\"$5\" \"$6\" -j 1 --root=\"$7\" -o \"$8\" \"$4\" || exit 3; "
                   "out1=$(LEAN_PATH=\"$5\" \"$6\" -j 1 -o \"$7/OsUiSessionSmSafety.olean\" \"$9\" 2>&1); rc1=$?; "
                   "if [ \"$rc1\" -ne 0 ]; then "

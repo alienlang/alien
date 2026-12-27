@@ -161,10 +161,10 @@
                    (progn (print-err (cat "[FAIL] interlock tamper gate: rc=" (str (at tr 0)))) 1))))
         (fx+ (fx+ f1 f1b) f2)))))
 
-;; Verify one zero-drift `alien-lean --import-prelude` (optionally `--typed`) extraction matches `checked-in` byte-for-byte.
+;; Verify one zero-drift `alien-lean --import-prelude` extraction, with `--typed` or `--untyped` pinned, matches `checked-in` byte-for-byte.
 (def- check-extract-drift ((src str) (mod-name str) (roots str) (checked-in str) (typed bool) (work str)) -> i64 (!io !fs-ro !fs !exec)
   (let* ((tmp (cat work "/" mod-name ".lean"))
-         (argv (append (list "build/alien-lean") (if typed (list "--typed") nil)
+         (argv (append (list "build/alien-lean") (if typed (list "--typed") (list "--untyped"))
                        (list "--import-prelude" "--file" src "--module" mod-name "--roots" roots "--out" tmp)))
          (r (sh/exec-cmd argv "")))
     (cond

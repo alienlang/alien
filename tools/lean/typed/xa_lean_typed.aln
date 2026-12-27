@@ -2143,7 +2143,7 @@
                nil
                (let* ((fk0 (xal-field-type-kind-in (at opinfo 3) tp-env smap dmap))
                       (fk (if (null tps) fk0 (xal-utd-kind fk0))))
-                 (cons fk (cat (cdr r0) "." (xal-lean-ident (at opinfo 2))))))))))
+                 (cons fk (cat (cdr r0) "." (xal-nt-field-ident (at opinfo 2))))))))))
       ((and (eq okind 'set) (fx= len 2))
        (let ((r0 (xal-typed-expr (nth 0 args) vt tsigs tenv nil nil)))
          (if (or (null r0)
@@ -2158,7 +2158,7 @@
                       (r1 (xal-typed-expr (nth 1 args) vt tsigs tenv nil fk)))
                  (if (and (not (null r1)) (xal-kind-boundary-ok-p (car r1) fk t))
                    (cons (xal-strip-utd (car r0))
-                         (cat "{ " (cdr r0) " with " (xal-lean-ident (at opinfo 2)) " := " (cdr r1) " }"))
+                         (cat "{ " (cdr r0) " with " (xal-nt-field-ident (at opinfo 2)) " := " (cdr r1) " }"))
                    nil)))))))
       (t nil))))
 

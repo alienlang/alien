@@ -563,7 +563,7 @@
                                               "--lib-dir" "lib" "--out" expanded) ""))
              (typed (s/contains text "\"--typed\""))
              (args (list "./build/alien-lean" "--file" expanded "--roots" roots "--module" mod "--import-prelude"))
-             (b (sh/exec-in-dir dir nil (append args (if typed (list "--typed") nil) (list "--out" out)) ""))
+             (b (sh/exec-in-dir dir nil (append args (list (if typed "--typed" "--untyped") "--out" out)) ""))
              (_ (require-ok (and (fx= (at a 0) 0) (fx= (at b 0) 0) (not (equal original (read-file out)))
                                  (equal typed (s/contains original "import AlienTypedPrelude"))) "narrowed extraction"))
              (r (sh/exec-in-dir dir nil (list (sh/abs-path "build/alien-run") "--lib-dir" "lib" driver "--check") "")))

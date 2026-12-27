@@ -1004,7 +1004,7 @@
     (if (not (fx= (at r1 0) 0))
       (res/Err (cat mod ": alien --expand-macros failed: " (at r1 1) (at r1 2)))
       (let ((r2 (sh/exec-timeout 120 nil (list (sh/path-join root "build/alien-lean") "--file" expanded "--roots" roots
-                                               "--module" mod "--import-prelude" "--out" out) "")))
+                                               "--module" mod "--import-prelude" "--untyped" "--out" out) "")))
         (if (fx= (at r2 0) 0) (res/Ok out) (res/Err (cat mod ": alien-lean --roots failed: " (at r2 1) (at r2 2))))))))
 
 ;; Space-separated Lean or Alien argument list for ints xs.

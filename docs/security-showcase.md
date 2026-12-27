@@ -69,7 +69,7 @@ build/alien-ir-verify --file examples/crypto_ct_verified.aln --ct-check insecure
 
 ## 3. Zero-Drift Lean 4.36.0 Extraction Proofs
 
-Across [`bench/verify/crypto/`](../bench/verify/crypto/), `AlienPrelude.lean` + `AlienTypedPrelude.lean` + **34** crypto Lean 4.36.0 files (**36** files / **1,682** public theorems total, including **1,286** crypto public theorems) prove **0 sorry**, **0 axiom**, **0 opaque**, **0 native_decide**, **0 macro**, `-DwarningAsError=true`, and 100% `#print axioms` auditing (`Init`/`Std` only, zero Mathlib):
+Across [`bench/verify/crypto/`](../bench/verify/crypto/), `AlienPrelude.lean` + `AlienTypedPrelude.lean` + **34** crypto Lean 4.36.0 files (**36** files / **1,732** public theorems total, including **1,286** crypto public theorems) prove **0 sorry**, **0 axiom**, **0 opaque**, **0 native_decide**, **0 macro**, `-DwarningAsError=true`, and 100% `#print axioms` auditing (`Init`/`Std` only, zero Mathlib):
 
 - **15 extraction proof modules over 14 extractions (603 public theorems + 86 generated `AlienNative` typed-to-`AVal` bridge theorems across 11 of the 12 `--typed` extracted modules):** `Field25519` (72 theorems), `Scalar25519` (23), `MlKemNtt` (57), `MlDsaNtt` (92),
   `P256` (70 incl. SafeGCD `divsteps_26_invariants`), `AesCt` (67), `Poly1305` (37), `ChaChaGhash` (55),
@@ -147,7 +147,7 @@ build/alien-run --lib-dir lib tests/crypto/crypto_footgun_audit.aln --caps
 ```bash
 # Run all 8 verification steps (0 skips allowed in strict mode):
 VERIFY_CRYPTO_STRICT=1 VERIFY_JOBS=16 make verify-crypto
-# Verifies 36 Lean 4.36.0 files / 1,682 public theorems (1,286 crypto public), 11 OpenSSL/reference diff drivers, 3,926 CT-taint + 864 CT-leaf checks,
+# Verifies 36 Lean 4.36.0 files / 1,732 public theorems (1,286 crypto public), 11 OpenSSL/reference diff drivers, 3,926 CT-taint + 864 CT-leaf checks,
 # 7/7 live OpenSSL 3.5.9 libssl interop cases, Wasm32 parity (26 pins), and 39 pure --caps none modules (0 skips).
 ```
 

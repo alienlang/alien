@@ -122,25 +122,64 @@ def audio_rt_voice_alloc_va_age_elapsed (__xal_var_clock : _root_.Int) (__xal_va
 
 -- [unbridged: manual conditional AVal bridge required; reason: audio_rt_voice_alloc_va_age_elapsed outside total auto-bridge fragment]
 
--- [alien-lean --typed] omitted AdspHelpers.AlienNative.audio_rt_voice_alloc_va_find_note: unclassified or mutual recursive loop
--- [alien-lean --typed] omitted AdspHelpers.AlienNative.audio_rt_voice_alloc_va_find_free: unclassified or mutual recursive loop
--- [alien-lean --typed] omitted AdspHelpers.AlienNative.audio_rt_voice_alloc_va_find_oldest: unclassified or mutual recursive loop
 def audio_rt_voice_alloc_va_assign_at (__xal_var_notes : (_root_.List _root_.Int)) (__xal_var_slot : _root_.Int) (__xal_var_note : _root_.Int) : (_root_.List _root_.Int) :=
   match __xal_var_notes with
-  | [] => []
-  | ___xwf_h0 :: ___xwf_t1 => (if ((_root_.Decidable.decide ((__xal_var_slot) = ((0 : _root_.Int))))) then (((__xal_var_note) :: (___xwf_t1))) else (((___xwf_h0) :: ((audio_rt_voice_alloc_va_assign_at ___xwf_t1 ((__xal_var_slot) - ((1 : _root_.Int))) __xal_var_note)))))
+  | [] => ([] : (_root_.List _root_.Int))
+  | ___xwf_h0 :: ___xwf_t1 => (let __xal_p := (if ((_root_.Decidable.decide ((__xal_var_slot) = ((0 : _root_.Int))))) then ((_root_.Prod.mk (__xal_var_note) (___xwf_t1))) else ((_root_.Prod.mk (___xwf_h0) ((audio_rt_voice_alloc_va_assign_at ___xwf_t1 ((__xal_var_slot) - ((1 : _root_.Int))) __xal_var_note))))); (__xal_p.1) :: (__xal_p.2))
 
 -- [unbridged: manual conditional fuel bridge required; loop-class: list-rec audio_rt_voice_alloc_va_assign_at]
 
--- [alien-lean --typed] omitted AdspHelpers.AlienNative.audio_rt_voice_alloc_scan_steps: unclassified or mutual recursive loop
--- [alien-lean --typed] omitted AdspHelpers.AlienNative.audio_rt_voice_alloc_tail_steps: unclassified or mutual recursive loop
--- [alien-lean --typed] omitted AdspHelpers.AlienNative.audio_rt_voice_alloc_va_pick_voice: unsupported body expression or callee
+def audio_rt_voice_alloc_va_find_note (fuel : _root_.Nat) (__xal_var_notes : (_root_.List _root_.Int)) (__xal_var_note : _root_.Int) (__xal_var_idx : _root_.Int) (__xal_var_lim : _root_.Int) : _root_.Int :=
+  match fuel with
+  | 0 => (0 : _root_.Int)
+  | __xal_fuel + 1 =>
+    (if ((_root_.Decidable.decide ((__xal_var_lim) <= ((0 : _root_.Int))))) then (((-1) : _root_.Int)) else ((if ((__xal_var_notes).isEmpty) then (((-1) : _root_.Int)) else ((if ((_root_.Decidable.decide (((_root_.AlienTypedPrelude.aRequireSome _root_.AlienTypedPrelude.aFromValInt (((__xal_var_notes).head?)))) = (__xal_var_note)))) then (__xal_var_idx) else ((audio_rt_voice_alloc_va_find_note __xal_fuel ((__xal_var_notes).tail) __xal_var_note ((__xal_var_idx) + ((1 : _root_.Int))) ((__xal_var_lim) - ((1 : _root_.Int))))))))))
+
+def audio_rt_voice_alloc_va_find_free (fuel : _root_.Nat) (__xal_var_notes : (_root_.List _root_.Int)) (__xal_var_idx : _root_.Int) (__xal_var_lim : _root_.Int) : _root_.Int :=
+  match fuel with
+  | 0 => (0 : _root_.Int)
+  | __xal_fuel + 1 =>
+    (if ((_root_.Decidable.decide ((__xal_var_lim) <= ((0 : _root_.Int))))) then (((-1) : _root_.Int)) else ((if ((__xal_var_notes).isEmpty) then (((-1) : _root_.Int)) else ((if ((_root_.Decidable.decide (((_root_.AlienTypedPrelude.aRequireSome _root_.AlienTypedPrelude.aFromValInt (((__xal_var_notes).head?)))) = (((-1) : _root_.Int))))) then (__xal_var_idx) else ((audio_rt_voice_alloc_va_find_free __xal_fuel ((__xal_var_notes).tail) ((__xal_var_idx) + ((1 : _root_.Int))) ((__xal_var_lim) - ((1 : _root_.Int))))))))))
+
+def audio_rt_voice_alloc_va_find_oldest (fuel : _root_.Nat) (__xal_var_ages : (_root_.List _root_.Int)) (__xal_var_clock : _root_.Int) (__xal_var_idx : _root_.Int) (__xal_var_best_45_idx : _root_.Int) (__xal_var_best_45_el : _root_.Int) (__xal_var_lim : _root_.Int) : _root_.Int :=
+  match fuel with
+  | 0 => (0 : _root_.Int)
+  | __xal_fuel + 1 =>
+    (if ((_root_.Decidable.decide ((__xal_var_lim) <= ((0 : _root_.Int))))) then (__xal_var_best_45_idx) else ((if ((__xal_var_ages).isEmpty) then (__xal_var_best_45_idx) else ((if ((_root_.Decidable.decide (((_root_.AdspHelpers.AlienNative.audio_rt_voice_alloc_va_age_elapsed __xal_var_clock (_root_.AlienTypedPrelude.aRequireSome _root_.AlienTypedPrelude.aFromValInt (((__xal_var_ages).head?))))) > (__xal_var_best_45_el)))) then ((audio_rt_voice_alloc_va_find_oldest __xal_fuel ((__xal_var_ages).tail) __xal_var_clock ((__xal_var_idx) + ((1 : _root_.Int))) __xal_var_idx (_root_.AdspHelpers.AlienNative.audio_rt_voice_alloc_va_age_elapsed __xal_var_clock (_root_.AlienTypedPrelude.aRequireSome _root_.AlienTypedPrelude.aFromValInt (((__xal_var_ages).head?)))) ((__xal_var_lim) - ((1 : _root_.Int))))) else ((audio_rt_voice_alloc_va_find_oldest __xal_fuel ((__xal_var_ages).tail) __xal_var_clock ((__xal_var_idx) + ((1 : _root_.Int))) __xal_var_best_45_idx __xal_var_best_45_el ((__xal_var_lim) - ((1 : _root_.Int))))))))))
+
+def audio_rt_voice_alloc_scan_steps (fuel : _root_.Nat) (__xal_var_xs : (_root_.List _root_.Int)) (__xal_var_target : _root_.Int) (__xal_var_lim : _root_.Int) : _root_.Int :=
+  match fuel with
+  | 0 => (0 : _root_.Int)
+  | __xal_fuel + 1 =>
+    (if ((_root_.Decidable.decide ((__xal_var_lim) <= ((0 : _root_.Int))))) then ((0 : _root_.Int)) else ((if ((__xal_var_xs).isEmpty) then ((0 : _root_.Int)) else ((if ((_root_.Decidable.decide (((_root_.AlienTypedPrelude.aRequireSome _root_.AlienTypedPrelude.aFromValInt (((__xal_var_xs).head?)))) = (__xal_var_target)))) then ((1 : _root_.Int)) else ((((1 : _root_.Int)) + ((audio_rt_voice_alloc_scan_steps __xal_fuel ((__xal_var_xs).tail) __xal_var_target ((__xal_var_lim) - ((1 : _root_.Int))))))))))))
+
+def audio_rt_voice_alloc_tail_steps (fuel : _root_.Nat) (__xal_var_xs : (_root_.List _root_.Int)) (__xal_var_lim : _root_.Int) : _root_.Int :=
+  match fuel with
+  | 0 => (0 : _root_.Int)
+  | __xal_fuel + 1 =>
+    (if ((_root_.Decidable.decide ((__xal_var_lim) <= ((0 : _root_.Int))))) then ((0 : _root_.Int)) else ((if ((__xal_var_xs).isEmpty) then ((0 : _root_.Int)) else ((((1 : _root_.Int)) + ((audio_rt_voice_alloc_tail_steps __xal_fuel ((__xal_var_xs).tail) ((__xal_var_lim) - ((1 : _root_.Int))))))))))
+
+-- [unbridged: manual conditional AVal/fuel bridge required; fueled native def audio_rt_voice_alloc_va_find_note]
+-- [unbridged: manual conditional AVal/fuel bridge required; fueled native def audio_rt_voice_alloc_va_find_free]
+-- [unbridged: manual conditional AVal/fuel bridge required; fueled native def audio_rt_voice_alloc_va_find_oldest]
+-- [unbridged: manual conditional AVal/fuel bridge required; fueled native def audio_rt_voice_alloc_scan_steps]
+-- [unbridged: manual conditional AVal/fuel bridge required; fueled native def audio_rt_voice_alloc_tail_steps]
+
+def audio_rt_voice_alloc_va_pick_voice (fuel : _root_.Nat) (__xal_var_notes : (_root_.List _root_.Int)) (__xal_var_ages : (_root_.List _root_.Int)) (__xal_var_note : _root_.Int) (__xal_var_clock : _root_.Int) (__xal_var_n_45_voices : _root_.Int) : _root_.Int :=
+  (if ((((_root_.Decidable.decide ((__xal_var_n_45_voices) <= ((0 : _root_.Int))))) || ((((__xal_var_notes).isEmpty) || ((__xal_var_ages).isEmpty))))) then (((-1) : _root_.Int)) else ((let __xal_var_ex := (audio_rt_voice_alloc_va_find_note fuel __xal_var_notes __xal_var_note (0 : _root_.Int) __xal_var_n_45_voices); (if ((_root_.Decidable.decide ((__xal_var_ex) >= ((0 : _root_.Int))))) then (__xal_var_ex) else ((let __xal_var_fr := (audio_rt_voice_alloc_va_find_free fuel __xal_var_notes (0 : _root_.Int) __xal_var_n_45_voices); (if ((_root_.Decidable.decide ((__xal_var_fr) >= ((0 : _root_.Int))))) then (__xal_var_fr) else ((audio_rt_voice_alloc_va_find_oldest fuel ((__xal_var_ages).tail) __xal_var_clock (1 : _root_.Int) (0 : _root_.Int) (_root_.AdspHelpers.AlienNative.audio_rt_voice_alloc_va_age_elapsed __xal_var_clock (_root_.AlienTypedPrelude.aRequireSome _root_.AlienTypedPrelude.aFromValInt (((__xal_var_ages).head?)))) ((__xal_var_n_45_voices) - ((1 : _root_.Int))))))))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: audio_rt_voice_alloc_va_pick_voice outside total auto-bridge fragment]
+
 def audio_rt_voice_alloc_va_set_age (__xal_var_ages : (_root_.List _root_.Int)) (__xal_var_slot : _root_.Int) (__xal_var_age : _root_.Int) : (_root_.List _root_.Int) :=
   (_root_.AdspHelpers.AlienNative.audio_rt_voice_alloc_va_assign_at __xal_var_ages __xal_var_slot (_root_.AdspHelpers.AlienNative.audio_rt_voice_alloc_va_word32 __xal_var_age))
 
 -- [unbridged: manual conditional AVal bridge required; reason: audio_rt_voice_alloc_va_set_age outside total auto-bridge fragment]
 
--- [alien-lean --typed] omitted AdspHelpers.AlienNative.audio_rt_voice_alloc_va_alloc_steps: unsupported body expression or callee
+def audio_rt_voice_alloc_va_alloc_steps (fuel : _root_.Nat) (__xal_var_notes : (_root_.List _root_.Int)) (__xal_var_ages : (_root_.List _root_.Int)) (__xal_var_note : _root_.Int) (__xal_var_n_45_voices : _root_.Int) : _root_.Int :=
+  (if ((((_root_.Decidable.decide ((__xal_var_n_45_voices) <= ((0 : _root_.Int))))) || ((((__xal_var_notes).isEmpty) || ((__xal_var_ages).isEmpty))))) then ((0 : _root_.Int)) else (((fun (__xal_var_s1 : _root_.Int) (__xal_var_ex : _root_.Int) => (if ((_root_.Decidable.decide ((__xal_var_ex) >= ((0 : _root_.Int))))) then (__xal_var_s1) else (((fun (__xal_var_s2 : _root_.Int) (__xal_var_fr : _root_.Int) => (if ((_root_.Decidable.decide ((__xal_var_fr) >= ((0 : _root_.Int))))) then (((__xal_var_s1) + (__xal_var_s2))) else (((((__xal_var_s1) + (__xal_var_s2))) + ((audio_rt_voice_alloc_tail_steps fuel ((__xal_var_ages).tail) ((__xal_var_n_45_voices) - ((1 : _root_.Int))))))))) ((audio_rt_voice_alloc_scan_steps fuel __xal_var_notes ((-1) : _root_.Int) __xal_var_n_45_voices)) ((audio_rt_voice_alloc_va_find_free fuel __xal_var_notes (0 : _root_.Int) __xal_var_n_45_voices)))))) ((audio_rt_voice_alloc_scan_steps fuel __xal_var_notes __xal_var_note __xal_var_n_45_voices)) ((audio_rt_voice_alloc_va_find_note fuel __xal_var_notes __xal_var_note (0 : _root_.Int) __xal_var_n_45_voices)))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: audio_rt_voice_alloc_va_alloc_steps outside total auto-bridge fragment]
+
 end AlienNative
 
 end AdspHelpers

@@ -549,7 +549,7 @@
     (t
      (let* ((sr (get smap (cadr k)))
             (fk (if (pairp (at sr 2)) (xal-type-kind (car (at sr 2)) smap dmap) nil))
-            (s1 (cat "(" s ")." (xal-lean-ident (car (at sr 1))))))
+            (s1 (cat "(" s ")." (xal-nt-field-ident (car (at sr 1))))))
        (cond
          ((null fk) nil)
          ((xal-t21a-nt-mono-kind-p fk smap) (xal-t21a-nt-peel fk s1 smap dmap (fx- depth 1)))

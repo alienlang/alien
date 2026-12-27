@@ -504,12 +504,19 @@ Both declared contracts are proved: `__xat_impl_ord_i64_cmp_spec` for the `impl`
 
 ## 2. Mechanized Lean 4 Extraction & `alien --verify`
 
-`build/alien-lean` ([`tools/xa_lean.aln`](../tools/xa_lean.aln)) translates unmodified pure-by-default Alien programs directly into **self-contained, zero-`partial`, zero-Mathlib Lean 4** in **`~4-6 ms`** (`6.34 ms` recorded in [`bench/verify/verif_results.json`](../bench/verify/verif_results.json)).
+`build/alien-lean` ([`tools/xa_lean.aln`](../tools/xa_lean.aln)) translates pure Alien programs into Lean 4 without `partial` or Mathlib. By default it inlines the prelude for a self-contained file. Use `--import-prelude` to share the prelude and extract native Lean definitions.
 
 ```bash
-# Extract pure Alien to Lean 4 (optional `--typed` emits additive `M.AlienNative` native definitions + `*_aval_bridge` theorems)
+# Standalone extraction with the prelude inlined
 build/alien --file bench/verify/verif_targets.aln --lean --out /tmp/out.lean --stats
-build/alien-lean --file bench/verify/verif_targets.aln --import-prelude --typed --module Target --out /tmp/out_typed.lean
+
+# Shared prelude: extract a native definition and its bridge to the boxed model
+build/alien-lean --file lib/os/vault_sm.aln --roots os-vlt-sm-store-next-status \
+  --import-prelude --module Target --out /tmp/Target.lean
+
+# Legacy boxed output for the same root
+build/alien-lean --file lib/os/vault_sm.aln --roots os-vlt-sm-store-next-status \
+  --import-prelude --untyped --module Target --out /tmp/TargetBoxed.lean
 
 # One-command pure compilation + Lean 4 extraction + Lean 4 kernel check
 build/alien --verify --file app.aln --opt --json
@@ -518,9 +525,22 @@ build/alien --verify --file app.aln --opt --json
 build/alien-lean --self-test
 ```
 
-### Opt-In Native Typed Extraction (`alien-lean --typed`), Shared Library & Tactic Pack
+### Native Typed Extraction
 
-Passing `--typed` with `--import-prelude` to `build/alien-lean` emits an additive `namespace AlienNative` (`M.AlienNative`) inside module `M` while keeping all top-level `AVal` and legacy `_typed` declarations 100% unchanged:
+For pure Alien, `--import-prelude` selects native typed extraction by default. With `--module M`,
+`alien-lean` emits `import AlienTypedPrelude` and places supported native definitions in `M.AlienNative`.
+Existing proofs can still use the top-level `AVal` and legacy `_typed` declarations in `M`.
+
+- **Choose the output:** `--typed` explicitly selects the same byte-for-byte output. `--untyped` opts
+  out to legacy `AVal`-only extraction. Both flags require `--import-prelude`; choose at most one.
+- **Check the bridge:** An automatic `*_aval_bridge` theorem relates the boxed result to the native
+  result under its stated hypotheses. An `unbridged` comment means the extractor did not prove that
+  correspondence. A native definition alone is not an equivalence proof.
+- **Partial vector operations:** `--aval-partial-vecs` works with typed extraction in law-free code.
+  It allows unguarded packed-vector creation, reads and writes, and enables native `vec-take`
+  and `vec-drop`. None of those unguarded operations gets an automatic bridge. Prove the length
+  and index bounds before relying on the result: a total Lean function can return a value where
+  the runtime would trap.
 
 - **Native Lean 4 carriers & compositional bridges:** Lowers pure `--strict-types` definitions to native
   Lean 4 types (`Int64`, `Int`, `Bool`, `UInt64`, `Array UInt8`, `Array Int32`/`Int64`, boxed `Array` with
@@ -528,24 +548,37 @@ Passing `--typed` with `--import-prelude` to `build/alien-lean` emits an additiv
   `structure`, and module-qualified two-sided refinement narrowing with named alias resolution), with
   signed-index normalization and automatic fail-closed `*_aval_bridge` theorems on the total
   scalar/fx/u64/tuple fragment (`inductive` ADT lowering is deferred).
-- **Structural & well-founded loop lowering:** Recognizes bounded/monotone pure self-recursive tail loops and lowers them inside `M.AlienNative` to `Nat.fold`, structural `List` recursion, or kernel-checked well-founded recursion (`termination_by ... decreasing_by ...`), emitting explicit fail-closed `-- [unbridged: manual conditional fuel bridge required; ...]` comments where manual conditional fuel bridges apply (`Array.foldl` and automatic loop fuel bridges are deferred).
+- **Recursion and fuel:** Recognized bounded loops use `Nat.fold`, structural `List` recursion or
+  kernel-checked well-founded recursion. Other supported recursive definitions take `Nat` fuel.
+  Kosaraju's algorithm groups mutually recursive functions and orders callees before callers.
+  A native zero-fuel default need not match the boxed result. `-- [unbridged: ...]` means a proof
+  must establish sufficient fuel and conditional equivalence. Unsupported bodies and their callers
+  are omitted from the native namespace, not from the boxed model.
+- **Mutants near fueled code:** When a proof names `AlienNative`, the proof-file mutant gate also cuts the
+  fueled native definitions, their callers, bridges and axiom prints out of the clean extraction. Lean must
+  compile that fuel-free slice and the clean proof against it before any diagnostic kill can use it, so the
+  kernel decides whether the proof reaches fueled code through a helper. For a mutant, the gate requires
+  the exact same surviving native definitions, a clean slice compile, and the same kind of failure inside
+  the target theorem. A proof that genuinely uses fueled code keeps the older refusal and needs an inline
+  oracle with a sealed constructive refutation.
+- **List access and truth:** `car` and `nth` preserve absence; a negative or out-of-range index
+  yields `nil`. Prove presence before a strict use that requires a non-null element. Non-Boolean
+  `and` and `or` return the selected value and do not get an automatic bridge. Tests in `if`,
+  `cond` and `not` also need a known Boolean value for an automatic bridge.
 - **Two-module shared proof library (`make verify-typed-support`):**
-  [`bench/verify/AlienTypedPrelude.lean`](../bench/verify/AlienTypedPrelude.lean) (`289` public
-  axiom-verified theorems, macro-free, leaving
+  [`bench/verify/AlienTypedPrelude.lean`](../bench/verify/AlienTypedPrelude.lean) (`339` public,
+  `352` total theorems including private helpers, macro-free, leaving
   [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean) 100% untouched) supplies native
-  helpers, embeddings, and 6 reusable lemma families; proof-only
+  helpers and embeddings. Integer auto-bridges compare differences against zero to avoid
+  kernel recursion on large literals. `simp` recovers ordinary `decide` comparisons.
+  The proof-only
   [`bench/verify/AlienSimp.lean`](../bench/verify/AlienSimp.lean) provides exact 4 static tactic macros
   (`alien_simp`, `alien_simp_all`, `alien_omega`, `alien_bounds`) never imported by extracted modules.
-- **Empirical proof-LOC reduction (`make verify-typed-pilot`):** Across 3 production OSS verified suites
-  under [`bench/verify/typed_pilot/`](../bench/verify/typed_pilot/) (`F32MathTypedPilot.lean` `337` vs
-  `1,037` LOC [`3.08x`], `ZstdFseTypedPilot.lean` `590` vs `1,779` LOC [`3.02x`], `AlienDbTypedPilot.lean`
-  `541` vs `1,643` LOC [`3.04x`]), handwritten proof-file LOC drops from `4,459` to `1,468` LOC
-  (**`3.04x`**, `2.12x` by bytes; `1.54x` amortizing the `1,436`-LOC one-time shared library across just 3
-  suites) with `129/129` baseline public theorems kernel-verified for exact statement parity via
-  [`check-typed-pilot-parity.aln`](../bench/verify/typed_pilot/check-typed-pilot-parity.aln) plus top-level
-  `M` byte-equality against the baseline extractions (see
-  [`bench/verify/typed_pilot/README.md`](../bench/verify/typed_pilot/README.md) and
-  [`docs/designs/compiler/alien-lean-typed-design.md`](designs/compiler/alien-lean-typed-design.md)).
+- **Proof size and parity (`make verify-typed-pilot`):** The [F32 math, Zstd and AlienDB pilots](../bench/verify/typed_pilot/)
+  use `2,232` lines of handwritten proofs versus `5,611` in the baselines (`2.51x` fewer lines), excluding shared support.
+  [`check-typed-pilot-parity.aln`](../bench/verify/typed_pilot/check-typed-pilot-parity.aln) checks exact
+  statement parity for all `137` public baseline theorems and compares the top-level `M` declarations
+  byte for byte.
 
 ### What Gets Extracted
 
@@ -695,7 +728,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
       [`check-asn1-der-extraction.aln`](../bench/verify/crypto/check-asn1-der-extraction.aln), and
       [`check-quic-ku-extraction.aln`](../bench/verify/crypto/check-quic-ku-extraction.aln) verify standalone
       parity and fail on tampered bridges.
-    - The [crypto proof inventory](designs/crypto/crypto-audit-scope.md#4-lean-4-proof-inventory-extraction-vs-reference-model) covers `AlienPrelude.lean` + `AlienTypedPrelude.lean` + 34 crypto files (**1,286** crypto public / **1,808** total theorems; **1,682** deduplicated public with both preludes), plus OpenSSL 3.5.9 / reference-oracle checks, CT-taint checks, and the machine-code leaf audit (see [Crypto Audit Scope](designs/crypto/crypto-audit-scope.md); not third-party audited or FIPS 140-3 validated).
+    - The [crypto proof inventory](designs/crypto/crypto-audit-scope.md#4-lean-4-proof-inventory-extraction-vs-reference-model) covers `AlienPrelude.lean` + `AlienTypedPrelude.lean` + 34 crypto files (**1,286** crypto public / **1,808** total theorems; **1,732** deduplicated public with both preludes), plus OpenSSL 3.5.9 / reference-oracle checks, CT-taint checks, and the machine-code leaf audit (see [Crypto Audit Scope](designs/crypto/crypto-audit-scope.md); not third-party audited or FIPS 140-3 validated).
 - **ChaCha20, GHASH, Noise, ASN.1 DER and QUIC/TLS extractions**:
   - [`ChaChaGhashExtractedProof.lean`](../bench/verify/crypto/ChaChaGhashExtractedProof.lean) proves the extracted ChaCha20 quarter round matches RFC 8439 (bijective on 32-bit words) and proves Karatsuba carry-less multiplication and polynomial reduction equal `GF(2^128)` multiplication modulo `x^128 + x^7 + x^2 + x + 1` in NIST bit order (`check-chacha-ghash-extraction.aln` supports `--check` and `--generate`).
   - [`TlsQuicKeyScheduleExtractedProof.lean`](../bench/verify/crypto/TlsQuicKeyScheduleExtractedProof.lean) proves extracted TLS suite widths, record sequence/limit guards, QUIC replay/header guards, nonce injectivity, and AEAD counter updates; [`QuicKeyUpdateExtractedProof.lean`](../bench/verify/crypto/QuicKeyUpdateExtractedProof.lean) proves the extracted RFC 9001 s6.2 `sku-can-initiate-phase-ok` initiation guard directly over [`lib/acr_quic_tx.aln`](../lib/acr_quic_tx.aln).
@@ -821,7 +854,7 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**470** Lean 4 proof files prove **17,546 public / 25,476 total deduplicated theorems** with
+**470** Lean 4 proof files prove **17,640 public / 25,576 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -849,7 +882,7 @@ not add up to the total above. `run_verify.aln --provenance-audit` fails when a 
   includes 760 theorems in [`verify_sec_theorems.lean`](../bench/verify/browser/verify_sec_theorems.lean). Twelve of the files
   are mixed: they also hold theorems over extracted code, which do detect regressions, and are counted here because the
   weaker class wins.
-- **Everything else:** 182 files, 3,200 public theorems. Generated modules, the preludes, emitted certificates and
+- **Everything else:** 182 files, 3,294 public theorems. Generated modules, the preludes, emitted certificates and
   models with checked pins or wired differential harnesses.
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
@@ -943,8 +976,8 @@ the approved recovery process.
 - **Shared Typed Support Library & Proof-Only Tactic Pack:**
   - **Directory / Files:** [`bench/verify/`](../bench/verify/) (`AlienTypedPrelude.lean`, `AlienSimp.lean`)
   - **Files:** 2
-  - **Public Theorems:** 289
-  - **Total Theorems:** 296
+  - **Public Theorems:** 339
+  - **Total Theorems:** 352
   - **Make Target / Notes:** `make verify-typed-support` (also run by `make verify`; macro-free shared `alien-lean --typed` library + proof-only exact-4-macro tactic pack with negative containment tests)
 - **Core Security, Opt, Macro, Compiler, GC & Actor Suites:**
   - **Directory / Files:** [`bench/verify/`](../bench/verify/) (`alien_{security_invariants,opt_rules,macro_proofs,compiler_proofs,actor_sandbox_proofs,gc_hamt_proofs}.lean`)
@@ -988,7 +1021,7 @@ the approved recovery process.
   - **Files:** 34
   - **Public Theorems:** 1,286
   - **Total Theorems:** 1,808
-  - **Make Target / Notes:** `make verify-crypto` / `make verify-crypto-lean` (also run by `make verify`; imports `AlienPrelude.lean` + `AlienTypedPrelude.lean` for 1,682 deduplicated public theorems, including 86 generated `AlienNative` typed-to-`AVal` bridges across 11 of 12 `--typed` extracted modules; 0 uncoupled crypto debt files; breakdown in [Crypto Audit Scope](designs/crypto/crypto-audit-scope.md#4-lean-4-proof-inventory-extraction-vs-reference-model) and [Cryptography](cryptography.md))
+  - **Make Target / Notes:** `make verify-crypto` / `make verify-crypto-lean` (also run by `make verify`; imports `AlienPrelude.lean` + `AlienTypedPrelude.lean` for 1,732 deduplicated public theorems, including 86 generated `AlienNative` typed-to-`AVal` bridges across 11 of 12 `--typed` extracted modules; 0 uncoupled crypto debt files; breakdown in [Crypto Audit Scope](designs/crypto/crypto-audit-scope.md#4-lean-4-proof-inventory-extraction-vs-reference-model) and [Cryptography](cryptography.md))
 - **AlienWeb Safety:**
   - **Directory / Files:** [`bench/verify/web/`](../bench/verify/web/) ([`AlienWebSafety.lean`](../bench/verify/web/AlienWebSafety.lean), [`AlienWebWave6Safety.lean`](../bench/verify/web/AlienWebWave6Safety.lean), `AlienWebWave7Safety.lean`, `AlienWebWave75Safety.lean`, `AlienWebWave8Safety.lean`, [`WebHeaderGuardProofs.lean`](../bench/verify/web/WebHeaderGuardProofs.lean))
   - **Files:** 6
@@ -1490,8 +1523,8 @@ the approved recovery process.
 - **AlienTouch (Extracted):**
   - **Directory / Files:** [`bench/verify/touch/`](../bench/verify/touch/) (`TouchExtracted`, `TouchExtractedProof`)
   - **Files:** 2
-  - **Public Theorems:** 63
-  - **Total Theorems:** 111
+  - **Public Theorems:** 67
+  - **Total Theorems:** 115
   - **Make Target / Notes:** `make verify-touch` (fresh `alien-lean` extraction check over AlienTouch guards)
 - **AlienPic Playground:**
   - **Directory / Files:** [`bench/verify/playground/`](../bench/verify/playground/) (`PlaygroundGuardProofs`, `WhGuardBudgetProofs`)
@@ -1534,8 +1567,8 @@ the approved recovery process.
 - **Zstandard RFC 8878 (Extracted + Operational Models):**
   - **Directory / Files:** [`bench/verify/zstd/`](../bench/verify/zstd/) (`ZstdFseExtracted`, `ZstdFrameExtracted`, `ZstdFseHuffProof`, `ZstdSeqFrameProof`)
   - **Files:** 4
-  - **Public Theorems:** 106
-  - **Total Theorems:** 170
+  - **Public Theorems:** 107
+  - **Total Theorems:** 171
   - **Make Target / Notes:** `make verify-zstd` (also run by `make verify` and `make check`; pins exact Lean
     4.36.0 and runs Init-only proofs over all 45 live byte-identical `alien-lean`-extracted production
     functions from [`lib/compressors_mods/zstd_fse.aln`](../lib/compressors_mods/zstd_fse.aln), [`lib/compressors_mods/zstd_huff.aln`](../lib/compressors_mods/zstd_huff.aln),
@@ -2110,13 +2143,13 @@ the approved recovery process.
 - **Checked RFC 8949 CBOR Wire Validator & Canonical Encoder (`bench/verify/cbor_checked/`):**
   - **Directory / Files:** [`bench/verify/cbor_checked/`](../bench/verify/cbor_checked/) (`CborCheckedExtracted`, `CborCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 55
-  - **Total Theorems:** 125
+  - **Public Theorems:** 58
+  - **Total Theorems:** 128
   - **Make Target / Notes:** `make verify-cbor-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 108 production roots from
     [`lib/cbor_checked.aln`](../lib/cbor_checked.aln) via
     [`check-lean-extraction.aln --suite cbor-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
-    4.36.0 proofs (27 public / 97 total in `CborCheckedProof.lean`, plus 25 extracted `*_spec` and 3
+    4.36.0 proofs (27 public / 97 total in `CborCheckedProof.lean`, plus 25 extracted `*_spec` and 6
     `*_aval_bridge` theorems in `CborCheckedExtracted.lean`) against independent textbook RFC 8949 and RFC 3629 specifications covering canonical
     shortest AI (`cbor_canon_ai_iff`), MT 7 simple value validity (`cbor_simple_valid_iff`), independent
     semantic IEEE 754 binary16/32/64 shortest-float representability & canonical NaN `0x7E00`
@@ -2644,13 +2677,13 @@ the approved recovery process.
 - **Checked POSIX ustar + PAX Tar Anti-CVE Codec (`bench/verify/tar_checked/`):**
   - **Directory / Files:** [`bench/verify/tar_checked/`](../bench/verify/tar_checked/) (`TarCheckedExtracted`, `TarCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 53
-  - **Total Theorems:** 71
+  - **Public Theorems:** 54
+  - **Total Theorems:** 72
   - **Make Target / Notes:** `make verify-tar-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 89 production roots from
     [`lib/tar_checked.aln`](../lib/tar_checked.aln) via
     [`check-lean-extraction.aln --suite tar-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
-    4.36.0 proofs (28 public / 46 total in `TarCheckedProof.lean` with `0` `AValModel` references, plus 12 `*_aval_bridge` theorems and 13
+    4.36.0 proofs (28 public / 46 total in `TarCheckedProof.lean` with `0` `AValModel` references, plus 13 `*_aval_bridge` theorems and 13
     extracted `*_spec` termination theorems in `TarCheckedExtracted.lean` which carries
     `variable [AValModel]` for byte-vector builtins; `0 eval*_eq`). **Universal theorems (13 + 13
     `*_spec`):** flags `0..15` bounds, metadata failure clearing across all 8 slots, invalid
@@ -4062,8 +4095,8 @@ the approved recovery process.
 - **Checked Apache Parquet (PAR1) footer, page headers and minimal encoder:**
   - **Directory / Files:** [`bench/verify/parquet_checked/`](../bench/verify/parquet_checked/) (`ParquetCheckedExtracted`, `ParquetCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 143
-  - **Total Theorems:** 187
+  - **Public Theorems:** 144
+  - **Total Theorems:** 188
   - **Compatibility:** `dictionary_page_offset == 0` means absent, as in the legacy Apache
     `dict-page-offset-zero.parquet` fixture. It never authorizes reading a page at byte zero.
     Polars can double-count dictionary bytes in the deprecated `file_offset`. Only the exact
@@ -4071,7 +4104,7 @@ the approved recovery process.
     exceed the file bounds. The validator never reads from this offset.
   - **Make Target / Notes:** `make verify-parquet-checked` checks the 154 typed roots of checked codec 47,
     [`lib/parquet_checked.aln`](../lib/parquet_checked.aln), against a fresh extraction. Lean 4.36.0 checks
-    26 generated `*_spec` fuel bounds (not parser correctness), 23 generated representation bridges
+    26 generated `*_spec` fuel bounds (not parser correctness), 24 generated representation bridges
     and 94 public companion theorems (138 including private lemmas).
     Closed kernel witnesses include scratch reuse across 48-leaf boundaries, repeated subtree
     boundaries, deferred policy checks, mixed V1/V2 row bounds and compressed dictionary offsets.
@@ -4475,8 +4508,8 @@ the approved recovery process.
 - **Typed `alien-lean --typed` Pilot Suites (`bench/verify/typed_pilot/`):**
   - **Directory / Files:** [`bench/verify/typed_pilot/`](../bench/verify/typed_pilot/) (`F32MathTypedExtracted`, `F32MathTypedPilot`, `ZstdFseTypedExtracted`, `ZstdFseTypedPilot`, `AlienDbTypedExtracted`, `AlienDbTypedPilot`)
   - **Files:** 6
-  - **Public Theorems:** 206
-  - **Total Theorems:** 279
+  - **Public Theorems:** 207
+  - **Total Theorems:** 280
   - **Make Target / Notes:** `make verify-typed-pilot` (also run by `make verify`; closed `0700` open-fd
     regular-file snapshots via `pilot_snap.aln` rejecting symlinks, 0-drift `alien-lean --typed` extraction
     freshness + full-envelope raw byte-offset top-level `M` equality, single resolved real Lean `4.36.0`
@@ -4484,16 +4517,17 @@ the approved recovery process.
     support, trusted baselines, typed extracts, and pilots, and Lean 4.36.0 kernel `Environment`
     elaborated-type + transitive helper + namespace-ownership parity verifying `137/137` baseline public
     theorems + positive + 28-case diagnostic-verified negative/infra selftest across F32 math, Zstd
-    FSE+Huffman, and AlienDB at `3.04x` handwritten proof-LOC reduction; see
+    FSE+Huffman, and AlienDB at `2.51x` handwritten proof-LOC reduction; see
     [`bench/verify/typed_pilot/README.md`](../bench/verify/typed_pilot/README.md))
 - **AlienBrowser Security and Rendering Proofs (`bench/verify/browser/`):**
   - **Directory / Files:** [`bench/verify/browser/`](../bench/verify/browser/) (`verify_sec_theorems`, `BrowserRenderMathExtracted`, `BrowserRenderMath`)
   - **Files:** 3
-  - **Public Theorems:** 824
-  - **Total Theorems:** 908
+  - **Public Theorems:** 857
+  - **Total Theorems:** 941
   - **Security:** `make verify-browser` checks the security models (760 public / 781 total). The 90 contracts extracted at verification time are not counted in this directory.
   - **Make Target / Notes:** `make verify-browser-render` (also run by `make verify` and `make check`; `0 sorry`, `0`
-    custom axioms). The extraction and the theorems are about
+    custom axioms; 33 of the theorems are generated `*_aval_bridge`
+    results). The extraction and the theorems are about
     [`lib/browser/render_math.aln`](../lib/browser/render_math.aln), a proof mirror of browser code that never ships.
     [What the browser rendering proofs cover](#what-the-browser-rendering-proofs-cover) lists the 25 whole-function
     mirrors, the 31 partial ones, the checks in
@@ -4501,8 +4535,8 @@ the approved recovery process.
     Topics: CSS number packing and overflow, box sizing and exact width clamping, span clipping, fill bounds, text and
     card-band admission, rounded division by 255, blending, exact gradient steps, counter words, rule caps, 61-bit
     gradient ramps and IPv4 private-range screening (`BrowserRenderMath.lean`: 62 public / 125 total;
-    `BrowserRenderMathExtracted.lean`: 2 public / 2 total under default `alien-lean` mode -- `fill_end_spec` plus
-    `mul_div_go_spec` V-06 termination-measure non-negativity).
+    `BrowserRenderMathExtracted.lean`: 35 public / 35 total under default `alien-lean` mode -- `fill_end_spec`,
+    `mul_div_go_spec` V-06 termination-measure non-negativity, and 33 generated `*_aval_bridge` theorems).
 - **Compiler Capability Masks:**
   - **Directory / Files:** [`bench/verify/bound/`](../bench/verify/bound/) ([`CapabilityMaskProofs.lean`](../bench/verify/bound/CapabilityMaskProofs.lean))
   - **Files:** 1
@@ -4517,8 +4551,8 @@ the approved recovery process.
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **470**
-  - **Public Theorems:** **17,546**
-  - **Total Theorems:** **25,476**
+  - **Public Theorems:** **17,640**
+  - **Total Theorems:** **25,576**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

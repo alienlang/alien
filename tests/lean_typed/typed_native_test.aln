@@ -64,15 +64,21 @@
     (and (cli-fails repo (list "--file" tiny "--typed") "--typed requires --import-prelude")
          (cli-fails repo (append f (list "--alien-s")) "--typed cannot be combined with --alien-s")
          (cli-fails repo (list "--typed" "--import-prelude" "--emit-prelude") "--typed cannot be combined with --emit-prelude")
-         (cli-fails repo (append f (list "--aval-partial-vecs")) "--typed cannot be combined with --aval-partial-vecs")
          (cli-fails repo (append f (list "--check")) "--typed cannot be combined with --check")
          (cli-fails repo (append f (list "--verify-lean")) "--typed cannot be combined with --verify-lean"))))
 
-;; `--untyped` names the default mode: same output, and the same exclusions as `--typed` where it would have no effect.
+;; `--import-prelude` alone matches `--typed`. `--untyped` opts out and is refused where it has no effect.
 (def- untyped-flag-checks (repo tiny) (!io !fs !exec)
-  (let* ((f (list "--file" tiny "--import-prelude")) (dflt (run-lean-cli repo f)) (unt (run-lean-cli repo (append f (list "--untyped"))))
-         (both "--typed and --untyped are mutually exclusive"))
-    (and (check (and (fx= (at unt 0) 0) (fx> (len (at unt 1)) 0) (equal (at unt 1) (at dflt 1))) "--untyped must match the default output")
+  (let* ((f (list "--file" tiny "--import-prelude")) (dflt (run-lean-cli repo f))
+         (typ (run-lean-cli repo (append f (list "--typed"))))
+         (unt (run-lean-cli repo (append f (list "--untyped")))) (both "--typed and --untyped are mutually exclusive"))
+    (and (check (and (fx= (at dflt 0) 0) (fx= (at typ 0) 0) (equal (at dflt 1) (at typ 1))
+                     (s/contains (at dflt 1) "import AlienTypedPrelude")
+                     (s/contains (at dflt 1) "namespace AlienNative"))
+                "--import-prelude must emit byte-identical native output with or without --typed")
+         (check (and (fx= (at unt 0) 0) (fx> (len (at unt 1)) 0) (not (s/contains (at unt 1) "AlienTypedPrelude"))
+                     (not (s/contains (at unt 1) "namespace AlienNative")))
+                "--untyped must opt out of the native namespace and typed prelude")
          (cli-fails repo (append f (list "--typed" "--untyped")) both)
          (cli-fails repo (append f (list "--untyped" "--typed")) both)
          (cli-fails repo (list "--file" tiny "--untyped") "--untyped requires --import-prelude")
@@ -80,8 +86,314 @@
          (cli-fails repo (list "--untyped" "--emit-prelude") "--untyped cannot be combined with --emit-prelude")
          (cli-fails repo (list "--untyped" "--self-test") "--self-test cannot be combined with extraction options"))))
 
+;; A duplicated input would expand this 20-deep expression to over a million leaves.
+(def- nest-drops ((n i64) (x str)) -> str
+  (if (fx= n 0) x (nest-drops (fx- n 1) (cat "(vec-drop " x " 1)"))))
+
+;; These proofs used to fail in simplification, deep definitional equality or local hypothesis resolution.
+(def- bridge-cases () -> str
+  (cat "(def nz-lt ((x i64) (n i64)) -> bool (and (not (fx= x 0)) (fx< x n)))\n"
+       "(def b-u64-if-add ((x int) (y int)) -> int (u64+ (if (< x y) (u64 x) (u64 y)) 1))\n"
+       "(def b-cond-all-nil ((x int)) -> bool (cond ((< x 0) nil) ((= x 0) nil) (t nil)))\n"
+       "(def in-page ((x int)) -> bool (< (u64-shr x 12) 256))\n"
+       "(def sext8 ((x int)) -> int (if (< (u64-and x 255) 128) (u64-and x 255) (- (u64-and x 255) 256)))\n"
+       "(def abs1 ((x int)) -> int (if (< x 0) (- x) x))\n"
+       "(def abs-next ((x int)) -> int (abs1 (+ x 1)))\n"
+       "(def choose-word ((x int) (y int)) -> int (cond ((u64< x y) (u64 x)) ((u64= x y) (u64 y)) (t (u64 7))))\n"
+       "(def coords ((x int)) -> (tuple int int int) (vec (+ x 1) x (- x)))\n"
+       "(def next-coords ((x int)) -> (tuple int int int) (coords (+ x 1)))\n"
+       "(def _hfx0 ((x i64)) -> i64 x)\n"))
+
+;; Check large literal guards, mixed arguments and operations whose fix61 evidence appears only after splitting.
+(def- guard-cases () -> str
+  (cat "(def fits16 ((x int)) -> bool (< (u64 x) 65536))\n"
+       "(def carry32 ((a int) (b int)) -> bool (>= (u64+ a b) 4294967296))\n"
+       "(def cap-u64 ((x int)) -> int (if (> (u64 x) 65535) 65535 (u64 x)))\n"
+       "(def add-guard ((x int)) -> int (+ (if (< (u64 x) 65536) 1 2) 1))\n"
+       "(def carry-sum ((a int) (b int)) -> int (+ (if (< (u64+ a b) 4294967296) 0 1) (u64-shr a 32)))\n"
+       "(def rot-gt ((x int) (y int)) -> int (if (u64> (u64-rotr y 7) x) x y))\n"
+       "(def rot-not ((x int) (y int)) -> int (if (not (u64> (u64-rotr y 7) x)) x y))\n"
+       "(def rot-scale ((x int) (y int)) -> int (if (< x y) (* (u64-rotl x 3) 255) y))\n"
+       "(def sar-scale ((x int) (y int)) -> int (if (< x y) (* (u64-sar x 3) 1000) y))\n"
+       "(def add-any ((x int)) -> int (+ (if (< x 0) t 1) 1))\n"
+       "(def opt-fx ((x i64)) -> i64 (let ((b nil)) (if (fx< x 0) 1 b)))\n"
+       "(def join-bool ((x int)) -> bool (let ((b (if (< x 0) t 2))) b))\n"
+       "(newtype TokId i64 while)\n(def same-id ((a TokId) (b TokId)) -> bool (ensures t) (= a b))\n"
+       "(def on-mixed ((x i64) (y int)) -> int (+ x y))\n"
+       "(def mix-h ((x i64) (y int)) -> int (on-mixed x (+ y 1)))\n"
+       "(def q1 ((x i64) (y i64)) -> i64 (fx+ (if (fx< x y) x y) 1))\n"
+       "(def q3 ((x i64) (y i64)) -> i64 (fx* (if (fx< x y) (fx+ x 1) (fx- y 1)) y))\n"
+       "(def dup-or ((x int) (y int)) -> bool (or (= x y) (= x y)))\n"
+       "(def let-flag ((x int)) -> int (let* ((flag (< x 0)) (b flag)) (if b 1 0)))\n"
+       "(def manual-cmp ((x i64)) -> i64 (if (< x 0) 0 x))\n"
+       "(def bool-flag ((x int)) -> int (let ((flag (= x 0))) (cond (nil 2) (flag 1) (t 0))))\n"
+       "(def int-if-x ((x int)) -> int (if x 1 0))\n"
+       "(def fx-cond-x ((x i64)) -> i64 (cond ((fx= x 0) 0) (x 1) (t 2)))\n"
+       "(def int-not-if ((x int)) -> int (if (not x) 1 0))\n"
+       "(def shadow-flag ((x int)) -> int (let* ((flag (< x 0)) (flag x)) (if flag 1 0)))\n"
+       "(struct Control (while int) (repeat int) (partial_fixpoint int))\n"
+       "(def read-control ((s Control)) -> int\n"
+       "  (+ (control-while s) (+ (control-repeat s) (control-partial_fixpoint s))))\n"))
+
+;; A missing or omitted definition is not a successful fail-closed test.
+(def- check-guards ((txt str)) -> bool
+  (and (s/contains txt "_root_.AlienTypedPrelude.aIntLt (")
+       (s/contains txt "theorem fits16_aval_bridge") (s/contains txt "theorem carry32_aval_bridge")
+       (s/contains txt "theorem cap_u64_aval_bridge") (s/contains txt "theorem on_mixed_aval_bridge")
+       (s/contains txt "theorem add_guard_aval_bridge") (s/contains txt "theorem carry_sum_aval_bridge")
+       (s/contains txt "theorem rot_gt_aval_bridge") (s/contains txt "theorem rot_not_aval_bridge")
+       (s/contains txt "theorem rot_scale_aval_bridge") (s/contains txt "theorem sar_scale_aval_bridge")
+       (s/contains txt "theorem same_id_spec") (s/contains txt "(__xal_var_a).while_fld")
+       (s/contains txt "reason: add_any outside total") (not (s/contains txt "theorem add_any_aval_bridge"))
+       (s/contains txt "reason: opt_fx outside total") (not (s/contains txt "theorem opt_fx_aval_bridge"))
+       (s/contains txt "reason: join_bool outside total") (not (s/contains txt "theorem join_bool_aval_bridge"))
+       (s/contains txt (cat "def add_any (__xal_var_x : _root_.Int) : _root_.Int :=\n"
+                            "  (_root_.AlienTypedPrelude.aCheckedCast"))
+       (s/contains txt "theorem mix_h_aval_bridge") (s/contains txt "theorem q1_aval_bridge")
+       (s/contains txt "theorem q3_aval_bridge") (s/contains txt "theorem dup_or_aval_bridge")
+       (s/contains txt "theorem let_flag_aval_bridge") (s/contains txt "theorem bool_flag_aval_bridge")
+       (s/contains txt "reason: int_if_x outside total") (s/contains txt "reason: fx_cond_x outside total")
+       (s/contains txt "reason: int_not_if outside total") (s/contains txt "reason: shadow_flag outside total")))
+
+;; A literal t or nil used to leave an open goal. A local named `else` is a test, not the default clause.
+(def- literal-cases () -> str
+  (cat "(def or-true ((x int)) -> bool (or t (< x 0)))\n(def and-nil ((x int)) -> bool (and nil (< x 0)))\n"
+       "(def or-mid ((x int) (y int)) -> bool (or (< x 0) t (< y 0)))\n"
+       "(def if-or-true ((x int)) -> int (if (or t (< x 0)) 1 2))\n"
+       "(def if-and-nil ((x int)) -> int (if (and nil (< x 0)) 1 2))\n"
+       "(def flag-chain ((x int)) -> int (let* ((a t) (b (or a (= x 0)))) (if (and b (< x 5)) (+ x 1) (- x 1))))\n"
+       "(def fx-if-or ((x i64)) -> i64 (if (or t (fx< x 0)) 1 2))\n"
+       "(def fx-and-nil ((x i64)) -> bool (and (fx< x 0) nil))\n(def fx-or-nil ((x i64)) -> bool (or nil (fx< x 0)))\n"
+       "(def fx-and-or0 ((x i64)) -> bool (and (fx< x 0) (or)))\n(def fx-or-and0 ((x i64)) -> bool (or (fx< x 0) (and)))\n"
+       "(def fx-and0-lt ((x i64)) -> bool (and (and) (fx< x 0)))\n(def fx-or0-lt ((x i64)) -> bool (or (or) (fx< x 0)))\n"
+       "(def fx-and-not-and0 ((x i64)) -> bool (and (fx< x 0) (not (and))))\n"
+       "(def fx-let-or0 ((x i64)) -> bool (let ((b (or))) (and (fx< x 0) b)))\n"
+       "(def int-and-or0 ((x int)) -> bool (and (< x 0) (or)))\n(def int-or-and0 ((x int)) -> bool (or (< x 0) (and)))\n"
+       "(def both-nil ((x int)) -> bool (and nil nil))\n"
+       "(def else-let ((x int)) -> int (let ((else (= x 0))) (cond (else 1) (t 2))))\n"
+       "(def else-fx ((x i64)) -> i64 (let ((else (fx= x 0))) (cond (else 1) (t 2))))\n"
+       "(def else-flag ((else bool) (x int)) -> int (cond (else x) (t 2)))\n"
+       "(def else-last ((x int) (else bool)) -> int (cond ((< x 0) 3) (else 1) (t 2)))\n"
+       "(def else-key ((else bool) (x int)) -> int (case x (0 1) (else 2)))\n"))
+
+;; Bridge the Boolean tests, and leave a `cond` on a boxed or parameter value to a manual proof.
+(def- check-literals ((txt str)) -> bool
+  (and (s/contains txt "theorem or_true_aval_bridge") (s/contains txt "theorem and_nil_aval_bridge")
+       (s/contains txt "theorem or_mid_aval_bridge") (s/contains txt "theorem if_or_true_aval_bridge")
+       (s/contains txt "theorem if_and_nil_aval_bridge") (s/contains txt "theorem flag_chain_aval_bridge")
+       (s/contains txt "theorem fx_if_or_aval_bridge") (s/contains txt "theorem fx_and_nil_aval_bridge")
+       (s/contains txt "theorem fx_or_nil_aval_bridge") (s/contains txt "theorem fx_and_or0_aval_bridge")
+       (s/contains txt "theorem fx_or_and0_aval_bridge") (s/contains txt "theorem fx_and0_lt_aval_bridge")
+       (s/contains txt "theorem fx_or0_lt_aval_bridge") (s/contains txt "theorem fx_and_not_and0_aval_bridge")
+       (s/contains txt "theorem fx_let_or0_aval_bridge") (s/contains txt "theorem int_and_or0_aval_bridge")
+       (s/contains txt "theorem int_or_and0_aval_bridge") (s/contains txt "reason: both_nil outside total")
+       (s/contains txt "theorem else_let_aval_bridge") (s/contains txt "theorem else_fx_aval_bridge")
+       (s/contains txt "reason: else_flag outside total") (s/contains txt "reason: else_last outside total")
+       (s/contains txt "(if (__xal_var_else) then (__xal_var_x) else ((2 : _root_.Int)))")))
+
+;; Evaluate both outcomes of each `else` test and the constant chains.
+(def- literal-proofs () -> str
+  (cat "example (x : Int) : or_true x = true := rfl\nexample (x : Int) : and_nil x = false := rfl\n"
+       "example (x y : Int) : or_mid x y = true := by simp [or_mid]\nexample (x : Int) : if_or_true x = 1 := rfl\n"
+       "example (x : Int) : if_and_nil x = 2 := rfl\nexample : both_nil 0 = false := rfl\n"
+       "example (x : Int64) : fx_and_or0 x = false := by simp [fx_and_or0]\n"
+       "example (x : Int64) : fx_or_and0 x = true := by simp [fx_or_and0]\n"
+       "example (x : Int64) : fx_and0_lt x = AlienTypedPrelude.aFx61Lt x 0 := rfl\n"
+       "example (x : Int64) : fx_or0_lt x = AlienTypedPrelude.aFx61Lt x 0 := rfl\n"
+       "example (x : Int64) : fx_and_not_and0 x = false := by simp [fx_and_not_and0]\n"
+       "example (x : Int64) : fx_let_or0 x = false := by simp [fx_let_or0]\n"
+       "example (x : Int) : int_and_or0 x = false := by simp [int_and_or0]\n"
+       "example (x : Int) : int_or_and0 x = true := by simp [int_or_and0]\n"
+       "example : else_let 0 = 1 := by decide +kernel\nexample : else_let 5 = 2 := by decide +kernel\n"
+       "example : else_fx 0 = 1 := by decide +kernel\nexample : else_fx 5 = 2 := by decide +kernel\n"
+       "example (x : Int) : else_flag true x = x := rfl\nexample (x : Int) : else_flag false x = 2 := rfl\n"
+       "example : else_last 4 true = 1 := rfl\nexample : else_last 4 false = 2 := rfl\n"
+       "example (e : Bool) : else_key e 7 = 2 := rfl\nexample (e : Bool) : else_key e 0 = 1 := rfl\n"))
+
+;; Exercise the actual signature boundaries and ensure discarded calls invalidate their callers.
+(def- value-cases () -> str
+  (cat "(struct Keys (mk int) (infixl int))\n(def keys-sum ((s Keys)) -> int (+ (keys-mk s) (keys-infixl s)))\n"
+       "(struct Tokens (public int) (meta int) (matches int))\n"
+       "(def token-sum ((s Tokens)) -> int (+ (tokens-public s) (+ (tokens-meta s) (tokens-matches s))))\n"
+       "(def size-zero () -> int (len #()))\n"
+       "(def any-int ((x any)) -> int x)\n(def fx-eq-any ((x any)) -> bool (fx= x 0))\n"
+       "(def map-str ((m map)) -> str (map-get m 0))\n(def u64-eq-map ((m map)) -> bool (u64= (map-get m 0) 0))\n"
+       "(def bad-byte ((b u8-vec)) -> int (byte b 0))\n(def bad-load ((s str)) -> int (u8-vec-u16-at s 0))\n"
+       "(struct WrapOpt (m (? map)))\n(def opt-map ((w WrapOpt)) -> any (wrapopt-m w))\n"
+       "(def broken ((x any)) -> int (case x (0 1) (t 2)))\n"
+       "(def via-progn ((x any)) -> int (progn (broken x) 42))\n(def higher ((x any)) -> int (via-progn x))\n"
+       "(def fx-car ((xs (list int))) -> bool (fixnump (car xs)))\n(def fx-opt ((x (? int))) -> bool (fixnump x))\n"
+       "(def eq-any ((a any) (b any)) -> bool (= a b))\n(def lt-any ((a any) (b any)) -> bool (< a b))\n"
+       "(def or-eq ((x f64) (y f64)) -> bool (= (or x y) (or y x)))\n"
+       "(def hotter ((m (map int f64))) -> bool (< (map-get m 0) (map-get m 1)))\n"
+       "(def add-values ((m (map int f64))) -> any (+ (map-get m 0) (map-get m 1)))\n"
+       "(def cons-any ((x any)) -> any (nth 0 (cons x (list 7))))\n"
+       "(def append-tags ((s str) (b u8-vec)) -> (list any) (append (list s) (list b)))\n"
+       "(def pushed-text ((s str) (b u8-vec)) -> bool (stringp (at (vec-push (vec-make 1 s) b) 1)))\n"
+       "(def widen ((flag bool) (xs (list i64))) -> (list int) (if flag (cons 18446744073709551616 xs) xs))\n"
+       "(def narrow ((xs (vec int))) -> (vec i64) xs)\n(def big-lut () -> (vec i64) #(18446744073709551616))\n"
+       "(def bad-str ((b u8-vec)) -> str b)\n(def bad-len ((b u8-vec)) -> int (string-length b))\n"
+       "(def bad-ref ((s str)) -> any (vec-ref s 0))\n(def dyn-len ((v any)) -> any (vec-len v))\n"
+       "(def dyn-map-len-any ((m any)) -> any (map-len m))\n"
+       "(def dyn-map-len-bool ((m any)) -> bool (if (map-len m) t nil))\n"
+       "(def dyn-map-len-int ((m any)) -> int (map-len m))\n"
+       "(def typed-map-len ((m (map int int))) -> int (map-len m))\n"))
+
+;; Exercise nullable lookups, dynamic tags, partial bridges and generated identifiers in one module.
+(def- carrier-cases () -> str
+  (cat (bridge-cases) (value-cases) "(struct S (prefix int))\n"
+       "(def read-s ((s S)) -> int (s-prefix s))\n"
+       "(def ___xnt_fuel ((x int)) -> int x)\n"
+       "(def fueled ((x int)) -> int (if (= x 0) (___xnt_fuel x) (fueled (- x 3))))\n"
+       "(def choose ((x any)) -> any (or x 9))\n(def keep ((x any)) -> any (and x 7))\n"
+       "(def nonbool ((x int)) -> int (or x 9))\n"
+       "(def bad-pair ((xs (list int))) -> (pair int (list i64)) xs)\n"
+       "(def same-pair ((xs (list int))) -> (pair int (list int)) xs)\n"
+       "(def good-pair ((xs (list int))) -> (pair int (list int)) (cons 2 xs))\n"
+       "(def first-opt ((xs (list int))) -> (? int) (car xs))\n"
+       "(def get-opt ((xs (list int)) (i int)) -> (? int) (nth i xs))\n"
+       "(def head-any ((xs (list int))) -> any (car xs))\n"
+       "(def size-a ((v any)) -> int (length v))\n(def size-b ((v any)) -> int (len v))\n"
+       "(def size-u ((v u8-vec)) -> int (length v))\n(def size-m ((v map)) -> int (length v))\n"
+       "(def a-lookup ((v any)) -> any (at v 0))\n(def v-lookup ((v any)) -> any (vec-ref v 0))\n"
+       "(def is-num ((v any)) -> bool (numberp v))\n(def is-pair ((v any)) -> bool (pairp v))\n"
+       "(def is-text ((x bool) (s str) (u u8-vec)) -> bool (stringp (if x s u)))\n"
+       "(def cmp-f ((a f64) (b f64)) -> bool (<= a b))\n"
+       "(def case-dyn ((x any)) -> int (case x (0 1) (t 2)))\n"
+       "(def case-int ((x int)) -> int (case x (0 1) (t 2)))\n"
+       "(def mh ((a int) (b int)) -> bool (u64<= (u64-mulhi a b) 5))\n"
+       "(def carry ((a int) (b int)) -> int (u64-add-carry a b))\n"
+       "(def borrow ((a int) (b int)) -> int (u64-sub-borrow a b))\n"
+       "(def opt-test ((x int)) -> int (if (if (= x 0) 1 nil) 10 20))\n"
+       "(def tuple-if ((x int)) -> (tuple int int) (if (= x 0) (vec 1 2) (vec x 3)))\n"
+       "(def drop-many ((v (vec int))) -> (vec int) " (nest-drops 20 "v") ")\n"
+       "(def take-part ((v (vec int)) (k int)) -> (vec int) (vec-take v k))\n"))
+
+;; Does the output report native definition `nm` as omitted?
+(def- omitted-p ((txt str) (nm str)) -> bool (s/contains txt (cat "omitted PosTyped.AlienNative." nm ":")))
+
+;; Unsupported carriers are omitted, while partial native definitions remain available without a bridge.
+(def- check-carriers ((txt str)) -> bool
+  (and (s/contains txt "theorem nz_lt_aval_bridge") (s/contains txt "theorem b_u64_if_add_aval_bridge")
+       (s/contains txt "theorem b_cond_all_nil_aval_bridge") (s/contains txt "theorem _hfx0_aval_bridge")
+       (s/contains txt "theorem in_page_aval_bridge") (s/contains txt "theorem sext8_aval_bridge")
+       (s/contains txt "theorem abs_next_aval_bridge") (s/contains txt "theorem choose_word_aval_bridge")
+       (s/contains txt "theorem next_coords_aval_bridge") (s/contains txt "have __xal_cb0 := @abs1_aval_bridge")
+       (omitted-p txt "bad_byte") (omitted-p txt "bad_load")
+       (s/contains txt "__xal_hfx0") (s/contains txt "__xal_hb0")
+       (omitted-p txt "broken") (omitted-p txt "via_progn")
+       (omitted-p txt "higher") (omitted-p txt "bad_str")
+       (omitted-p txt "bad_len") (omitted-p txt "bad_ref")
+       (omitted-p txt "narrow") (omitted-p txt "big_lut")
+       (omitted-p txt "bad_pair") (omitted-p txt "same_pair")
+       (omitted-p txt "case_dyn") (omitted-p txt "cmp_f")
+       (omitted-p txt "drop_many") (omitted-p txt "take_part")
+       (not (s/contains txt "xs.getD "))
+       (s/contains txt "_root_.AlienPrelude.aAt (") (s/contains txt "_root_.AlienPrelude.aVecRef (")
+       (not (s/contains txt "theorem opt_test_aval_bridge")) (not (s/contains txt "theorem tuple_if_aval_bridge"))
+       (not (s/contains txt "theorem nonbool_aval_bridge")) (not (s/contains txt "theorem mh_aval_bridge"))
+       (not (s/contains txt "theorem carry_aval_bridge")) (not (s/contains txt "theorem borrow_aval_bridge"))))
+
+;; Check the actual native values, not just the syntax of a generated option or branch.
+(def- carrier-proofs () -> str
+  (cat "open PosTyped.AlienNative UserDecide.AlienNative AlienPrelude\nvariable [AValModel]\n"
+       "example : read_s (.mk 42) = 42 := rfl\nexample : case_int 0 = 1 := rfl\n"
+       "example : read_control (.mk 2 3 4) = 9 := rfl\nexample : fits16 65536 = false := rfl\n"
+       "example : cap_u64 65536 = 65535 := rfl\nexample : carry32 4294967295 1 = true := rfl\n"
+       "example (x y : Int) : dup_or x y = decide (x = y) := by simp [dup_or]\n"
+       "example (x : Int64) (h : x.toInt < 0) : manual_cmp x = 0 := by\n"
+       "  simp only [manual_cmp, h, decide_true, ite_true]; rfl\n"
+       "example : keys_sum (.mk 1 2) = 3 := rfl\nexample : opt_map (.mk .nil) = .nil := rfl\n"
+       "example : token_sum (.mk 1 2 3) = 6 := rfl\nexample : size_zero = 0 := rfl\n"
+       "open AlienTypedPrelude\nexample : any_int .nil = aFromValInt (aUnmodelled \"type\" .nil) := rfl\n"
+       "example : fx_eq_any (.float 0) = aFx61Eq (Int64.ofInt (any_int (.float 0))) 0 := rfl\n"
+       "example : u64_eq_map (.map []) = (aU64OfInt (any_int .nil) == 0) := rfl\n"
+       "example : map_str (.map []) = aFromValStr (aUnmodelled \"type\" .nil) := rfl\n"
+       "example : aFromValStr (.u8vec [65]) = #[] := rfl\nexample : aFromValU8Arr (.str [65]) = #[] := rfl\n"
+       "example : fx_car [] = false := rfl\nexample : fx_car [7] = true := rfl\nexample : fx_opt none = false := rfl\n"
+       "example (a b : AVal) : eq_any a b = aTruth (aNumEq a b) := rfl\n"
+       "example (a b : AVal) : lt_any a b = aTruth (aLt a b) := rfl\n"
+       "example (x y : UInt64) : or_eq x y = aTruth (aNumEq (.float x) (.float y)) := rfl\n"
+       "example (m : AVal) : hotter m = aTruth (aLt (aMapGet m (.int 0)) (aMapGet m (.int 1))) := rfl\n"
+       "example (m : AVal) : add_values m = aAdd (aMapGet m (.int 0)) (aMapGet m (.int 1)) := rfl\n"
+       "example : cons_any .nil = .nil := rfl\nexample : append_tags #[] #[] = [.str [], .u8vec []] := rfl\n"
+       "example : pushed_text #[] #[] = false := by decide +kernel\n"
+       "example : widen true [7] = [18446744073709551616,7] := rfl\n"
+       "example (v : AVal) : dyn_len v = aVecLen v := rfl\n"
+       "example : dyn_map_len_any .nil = .nil := rfl\n"
+       "example : dyn_map_len_any (.map [(.int 1, .int 2)]) = .int 1 := rfl\n"
+       "example : dyn_map_len_bool .nil = false := rfl\n"
+       "example : dyn_map_len_bool (.map []) = true := rfl\n"
+       "example : dyn_map_len_int .nil = aFromValInt (aUnmodelled \"type\" .nil) := rfl\n"
+       "example : dyn_map_len_int (.map [(.int 1, .int 2)]) = 1 := rfl\n"
+       "example : typed_map_len (.map [(.int 1, .int 2)]) = 1 := rfl\n"
+       "example : choose (.int 0) = .int 0 := rfl\nexample : choose .nil = .int 9 := rfl\n"
+       "example : keep (.int 0) = .int 7 := rfl\nexample : keep .nil = .nil := rfl\n"
+       "example : good_pair [3,4] = (2,[3,4]) := rfl\nexample : first_opt [] = none := rfl\n"
+       "example : head_any [] = .nil := rfl\nexample : get_opt [3] (-1) = none := rfl\n"
+       "example : get_opt [3] 1 = none := rfl\nexample : get_opt [3] 0 = some 3 := rfl\n"
+       "example : size_a (.u8vec [8]) = 0 := rfl\nexample : size_b (.u8vec [8]) = 1 := rfl\n"
+       "example : size_b (.float 0) = aFromValInt (aUnmodelled \"type\" (.err \"type\")) := rfl\n"
+       "example : (unbox_Keys (.vec [.sym \"other\", .int 1, .int 2])).mk_fld = 0 := rfl\n"
+       "example : size_u #[1] = 0 := rfl\nexample : size_m (.map [(.int 0,.int 1)]) = 0 := rfl\n"
+       "example : a_lookup (.str [65]) = .int 65 := rfl\n"
+       "example : v_lookup (.str [65]) = aVecRef (.str [65]) (.int 0) := rfl\n"
+       "example : is_num (.float 0) = false := rfl\nexample : is_pair (.pair .nil .nil) = true := rfl\n"
+       "example : is_text true #[] #[] = true := rfl\nexample : is_text false #[] #[] = false := rfl\n"
+       "example : opt_test 1 = 20 := rfl\nexample : tuple_if 7 = (7,3) := rfl\n"
+       "example : mh 0 0 = true := rfl\nexample : carry 0 0 = 0 := rfl\nexample : borrow 0 1 = 1 := rfl\n"
+       "example : (unbox_Keys (aOf_Keys (.mk 11 22))) = .mk 11 22 := rfl\n"
+       "example : aU8ArrCopyI #[1,2,3,4] 1 #[9,8,7] 1 2 = #[1,8,7,4] := rfl\n"
+       "example : aU8ArrFillI #[1,2,3,4] 1 2 9 = #[1,9,9,4] := rfl\n"
+       "example : aU8ArrSetWordI 2 #[0,0,0,0] 1 0x1234 = #[0,0x34,0x12,0] := rfl\n"
+       ;; 64-byte spans by ordinary rfl at default limits, plus both sides of the 16-byte threshold.
+       "example : aU8ArrCopyI (Array.replicate 96 (7:UInt8)) 16 (Array.replicate 96 (9:UInt8)) 16 64 = (List.replicate 16 (7:UInt8) ++ List.replicate 64 (9:UInt8) ++ List.replicate 16 (7:UInt8)).toArray := rfl\n"
+       "example : aU8ArrFillI (Array.replicate 96 (7:UInt8)) 16 64 9 = (List.replicate 16 (7:UInt8) ++ List.replicate 64 (9:UInt8) ++ List.replicate 16 (7:UInt8)).toArray := rfl\n"
+       "example : aU8ArrCopyI (Array.replicate 64 (7:UInt8)) 24 (Array.replicate 64 (9:UInt8)) 24 16 = (List.replicate 24 (7:UInt8) ++ List.replicate 16 (9:UInt8) ++ List.replicate 24 (7:UInt8)).toArray := rfl\n"
+       "example : aU8ArrFillI (Array.replicate 64 (7:UInt8)) 24 17 261 = (List.replicate 24 (7:UInt8) ++ List.replicate 17 (5:UInt8) ++ List.replicate 23 (7:UInt8)).toArray := rfl\n"
+       ;; Overlap reads the source as it was, in both directions and above the threshold.
+       "example : aU8ArrCopyI ((List.range 48).map UInt8.ofNat).toArray 8 ((List.range 48).map UInt8.ofNat).toArray 0 32 = ((List.range 8 ++ List.range 32 ++ (List.range 8).map (fun i => i + 40)).map UInt8.ofNat).toArray := rfl\n"
+       "example : aU8ArrCopyI ((List.range 48).map UInt8.ofNat).toArray 0 ((List.range 48).map UInt8.ofNat).toArray 8 32 = (((List.range 32).map (fun i => i + 8) ++ (List.range 16).map (fun i => i + 32)).map UInt8.ofNat).toArray := rfl\n"
+       "example : aU8ArrCopyI #[1,2,3,4,5] 1 #[1,2,3,4,5] 0 4 = #[1,1,2,3,4] := rfl\n"
+       "example : aU8ArrCopyI #[1,2,3,4] 4 #[9,8] 2 0 = #[1,2,3,4] := rfl\n"
+       "example : aU8ArrCopyI #[1,2,3,4] 3 #[9,8] 0 2 = #[1,2,3,4] := rfl\n"
+       "example : aU8ArrCopyI #[1,2,3,4] (-1) #[9,8] 0 2 = #[1,2,3,4] := rfl\n"
+       "example : aU8ArrCopyI #[1,2,3,4] 0 #[9,8] 1 2 = #[1,2,3,4] := rfl\n"
+       "example : aU8ArrFillI #[1,2,3,4] 4 0 9 = #[1,2,3,4] := rfl\n"
+       "example : aU8ArrFillI #[1,2,3,4] 3 2 9 = #[1,2,3,4] := rfl\n"
+       "example : aU8ArrFillI #[1,2,3,4] 0 (-2) 9 = #[1,2,3,4] := rfl\n"
+       "example : PartialVecs.AlienNative.drop_many (Array.replicate 21 (7 : Int)) = #[7] := rfl\n"
+       "example : PartialVecs.AlienNative.take_part #[10, 20, 30] 2 = #[10, 20] := rfl\n"))
+
+;; Run byte-span copies and fills against a positional oracle at the 16/17 span split, the
+;; 128/129 array cap, and imbalanced large sizes that whole-array rfl cannot reach by default.
+(def- byte-span-checks () -> str
+  (cat "private def spanByte (base i : Nat) : UInt8 := UInt8.ofNat ((base + i) % 251)\n"
+       "private def spanArr (base n : Nat) : Array UInt8 := Array.ofFn (n := n) (fun i => spanByte base i.val)\n"
+       "private def spanCopyOk (srcBase n m doff soff k : Nat) : Bool :=\n"
+       "  aU8ArrCopyI (spanArr 3 n) doff (spanArr srcBase m) soff k == Array.ofFn (n := n) (fun i =>\n"
+       "    if doff <= i.val && i.val < doff + k then spanByte srcBase (soff + i.val - doff) else spanByte 3 i.val)\n"
+       "private def spanFillOk (n off k : Nat) (b : Int) (want : UInt8) : Bool :=\n"
+       "  aU8ArrFillI (spanArr 3 n) off k b == Array.ofFn (n := n) (fun i =>\n"
+       "    if off <= i.val && i.val < off + k then want else spanByte 3 i.val)\n"
+       "#eval if [spanCopyOk 101 64 64 24 20 16, spanCopyOk 101 64 64 24 20 17,\n"
+       "    spanFillOk 64 24 16 261 5, spanFillOk 64 24 17 261 5,\n"
+       "    spanCopyOk 101 128 128 55 50 17, spanFillOk 128 32 64 9 9,\n"
+       "    spanCopyOk 101 129 128 56 50 17, spanCopyOk 101 128 129 55 56 17,\n"
+       "    spanCopyOk 101 129 129 112 112 17, spanFillOk 129 56 17 9 9,\n"
+       "    spanCopyOk 101 32 4096 7 4000 17, spanCopyOk 101 4096 32 4000 7 17,\n"
+       "    spanCopyOk 101 4096 4096 1000 1500 2048, spanFillOk 4096 1000 2048 261 5,\n"
+       "    spanCopyOk 3 4096 4096 1008 1000 2048, spanCopyOk 3 4096 4096 1000 1008 2048,\n"
+       "    spanCopyOk 101 128 128 0 111 17, spanFillOk 129 0 129 9 9].all id\n"
+       "  then pure () else throw (IO.userError \"byte span boundary check failed\")\n"))
+
+;; Compile one module of `tdir` to `out` there and reject every warning.
+(def- strict-lean (lean-bin tdir file out) (!fs !exec)
+  (sh/exec-timeout 120 (list (cons "LEAN_PATH" tdir))
+    (list lean-bin "-DwarningAsError=true" "-R" tdir "-o" (sh/path-join tdir out) file) ""))
+
 ;; Audit the extracted modules and prove facts about them with the live Lean kernel, then remove tdir.
-(def- live-checks (repo tdir lean-bin pos-lean mix-lean dec-lean) (!io !fs !exec)
+(def- live-checks (repo tdir lean-bin pos-lean mix-lean dec-lean pvec-lean) (!io !fs !exec)
   (let* ((ok t)
          (r-l1 (run-rv repo (list "--verify-acr-file" pos-lean)))
          (ok (and ok (check (fx= (at r-l1 0) 0) (cat "PosTyped.lean failed --verify-acr-file: " (at r-l1 1) (at r-l1 2)))))
@@ -90,36 +402,46 @@
          ;; Live semantic proof check: parallel-let, 0-arg call, user `decide`, negative indices
          (sem-lean (sh/path-join tdir "SemCheck.lean"))
          (_ws (write-file sem-lean
-                (cat "import Init\nimport AlienPrelude\nimport AlienTypedPrelude\nimport PosTyped\nimport UserDecide\n"
+                (cat "import Init\nimport AlienPrelude\nimport AlienTypedPrelude\nimport PosTyped\nimport UserDecide\nimport PartialVecs\n"
                      "theorem t_par : PosTyped.AlienNative.par_shadow 42 = 42 := rfl\n"
                      "theorem t_zero : PosTyped.AlienNative.use_zero = 8 := rfl\n"
                      "theorem t_dec : UserDecide.AlienNative.cmp_u64 1 2 = true := rfl\n"
                      "theorem t_neg_b : PosTyped.AlienNative.neg_byte #[10, 20, 30] = 30 := rfl\n"
                      "theorem t_neg_u16 : PosTyped.AlienNative.neg_u16 #[10, 20, 30] = 0 := rfl\n"
                      "theorem t_opt_t3 : PosTyped.AlienNative.opt_t3_some = PosTyped.AlienNative.opt_p3_some := rfl\n"
-                     "theorem t_opt_if : PosTyped.AlienNative.opt_t3_if true = PosTyped.AlienNative.opt_p3_if true := rfl\n")))
+                     "theorem t_opt_if :\n"
+                     "    PosTyped.AlienNative.opt_t3_if true = PosTyped.AlienNative.opt_p3_if true := rfl\n"
+                     (carrier-proofs) (byte-span-checks) (literal-proofs))))
          (r-s0 (sh/exec-cmd (list lean-bin "-R" (sh/path-join repo "bench/verify") "-o" (sh/path-join tdir "AlienPrelude.olean") (sh/path-join repo "bench/verify/AlienPrelude.lean")) ""))
          (r-s1 (if (fx= (at r-s0 0) 0) (sh/exec-timeout 120 (list (cons "LEAN_PATH" tdir)) (list lean-bin "-R" (sh/path-join repo "bench/verify") "-o" (sh/path-join tdir "AlienTypedPrelude.olean") (sh/path-join repo "bench/verify/AlienTypedPrelude.lean")) "") r-s0))
-         (r-s2 (if (fx= (at r-s1 0) 0) (sh/exec-timeout 120 (list (cons "LEAN_PATH" tdir)) (list lean-bin "-R" tdir "-o" (sh/path-join tdir "PosTyped.olean") pos-lean) "") r-s1))
-         (r-s2b (if (fx= (at r-s2 0) 0) (sh/exec-timeout 120 (list (cons "LEAN_PATH" tdir)) (list lean-bin "-DwarningAsError=true" "-R" tdir "-o" (sh/path-join tdir "UserDecide.olean") dec-lean) "") r-s2))
-         (r-s3 (if (fx= (at r-s2b 0) 0) (sh/exec-timeout 120 (list (cons "LEAN_PATH" tdir)) (list lean-bin "-R" tdir sem-lean) "") r-s2b))
+         (r-s2 (if (fx= (at r-s1 0) 0) (strict-lean lean-bin tdir pos-lean "PosTyped.olean") r-s1))
+         (r-s2b (if (fx= (at r-s2 0) 0) (strict-lean lean-bin tdir dec-lean "UserDecide.olean") r-s2))
+         (r-s2c (if (fx= (at r-s2b 0) 0) (strict-lean lean-bin tdir pvec-lean "PartialVecs.olean") r-s2b))
+         (r-s3 (if (fx= (at r-s2c 0) 0) (strict-lean lean-bin tdir sem-lean "SemCheck.olean") r-s2c))
          (ok (and ok (check (fx= (at r-s3 0) 0) (cat "SemCheck.lean failed: " (at r-s3 1) (at r-s3 2)))))
          (_rm (sh/rm-rf tdir)))
     (if ok
       (progn (print "[PASS] typed_native_test (CLI, Kahn order, collisions+laws, fwd/imported aliases, _root_.decide, 0-arg, parallel-let, signed idx, live Lean 4.36.0)") 0)
       1)))
 
-;; CLI entry point exercising `--typed` CLI conflicts, Kahn topo-sort, collisions, refinements, bridges, and live Lean 4.36.0 proofs.
-(def xa-cli-main () (!io !fs !exec)
-  (let* ((repo (sh/cwd)) (tdir (sh/mktemp-dir "lean_typed_w2b")) (lean-bin (sh/find-lean)) (ok t)
-         ;; 1. CLI conflict matrix
-         (tiny (sh/path-join tdir "tiny.aln"))
+;; Check CLI conflicts, ordering, collisions and law extraction before running the kernel.
+(def- check-cli (repo tdir mix-lean) (!io !fs !exec)
+  (let* ((ok t) (tiny (sh/path-join tdir "tiny.aln"))
          (_w0 (write-file tiny "(def id1 ((x int)) -> int x)\n"))
          (ok (and ok (typed-flag-checks repo tiny) (untyped-flag-checks repo tiny)))
-         ;; 2. Exact byte-order Kahn topo-sort golden
+         ;; 1b. --aval-partial-vecs keeps typed extraction but never bridges an unguarded vector read.
+         (pv-aln (sh/path-join tdir "pv.aln"))
+         (_wpv (write-file pv-aln "(def pv-rd ((v &i32-vec) (i i64)) -> i64 (i32-vec-ref v i))\n"))
+         (r-pv (run-lean-cli repo (list "--file" pv-aln "--import-prelude" "--aval-partial-vecs" "--module" "PvTyped")))
+         (ok (and ok (check (and (fx= (at r-pv 0) 0) (s/contains (at r-pv 1) "_root_.Array _root_.Int32")
+                                 (not (s/contains (at r-pv 1) "theorem pv_rd_aval_bridge")))
+                            "--aval-partial-vecs must emit a native Array def and never bridge an unguarded vec-ref")))
+         (_wel (write-file pv-aln "(def pick ((x int)) -> int (cond ((< x 0) 1) (else 2)))\n"))
+         (ok (and ok (cli-fails repo (list "--file" pv-aln "--import-prelude") "cond requires a binding for else")))
+         ;; 2. Exact byte-order Kahn topo-sort golden (explicit --untyped checks legacy top-level order)
          (ord-aln (sh/path-join tdir "ord.aln"))
          (_w1 (write-file ord-aln "(def use_dep ((x int)) -> int (+ (dep x) 1))\n(def dep ((x int)) -> int (+ x 2))\n(def independent ((x int)) -> int (+ x 3))\n"))
-         (r-ord (run-lean-cli repo (list "--file" ord-aln "--import-prelude" "--module" "OrdTest")))
+         (r-ord (run-lean-cli repo (list "--file" ord-aln "--import-prelude" "--untyped" "--module" "OrdTest")))
          (ok (and ok (check (fx= (at r-ord 0) 0) (cat "ord.aln failed: " (at r-ord 2)))))
          (ok (and ok (check (equal (extract-def-order (s/split-lines (at r-ord 1)) nil)
                                    (list "dep" "dep_int" "use_dep" "independent" "independent_int"))
@@ -140,6 +462,11 @@
          (bad-an (sh/path-join tdir "bad_an.aln"))
          (_w4 (write-file bad-an "(struct alien-native (x i64))\n(def f ((s alien-native)) -> i64 (alien-native-x s))\n"))
          (ok (and ok (check (not (fx= (at (run-lean-cli repo (list "--file" bad-an "--typed" "--import-prelude" "--module" "BadAn")) 0) 0)) "(struct alien-native ...) must be rejected")))
+         (_kw (write-file bad-an (cat "(struct Box (prefix int) (prefix-fld i64))\n"
+                                       "(def use ((x Box)) -> int (box-prefix x))\n")))
+         (r-kw (run-lean-cli repo (list "--file" bad-an "--import-prelude")))
+         (ok (and ok (check (and (not (fx= (at r-kw 0) 0)) (s/contains (at r-kw 2) "prefix_fld"))
+                            "escaped projection collision")))
          (bad-sib (sh/path-join tdir "bad_sib.aln"))
          (_w4b (write-file bad-sib "(def foo ((x int)) -> int x)\n(def foo_aval_bridge ((x int)) -> int x)\n"))
          (ok (and ok (check (not (fx= (at (run-lean-cli repo (list "--file" bad-sib "--typed" "--import-prelude" "--module" "BadSib")) 0) 0)) "collision with generated foo_aval_bridge must be rejected")))
@@ -155,7 +482,6 @@
                             "well-formed (law alien-native ...) must fail on AlienNative collision")))
          ;; 5b. Positive mixed law + --typed auto-bridge fixture (must emit #print axioms for native bridges too & pass ACR!)
          (mix-law (sh/path-join tdir "mix_law.aln"))
-         (mix-lean (sh/path-join tdir "MixLawTyped.lean"))
          (_w4d (write-file mix-law "(def id1 ((x int)) -> int x)\n(law add0-law (x) (+ x 0) x)\n"))
          (r-mlaw (run-lean-cli repo (list "--file" mix-law "--typed" "--import-prelude" "--module" "MixLawTyped" "--out" mix-lean)))
          (ok (and ok (check (fx= (at r-mlaw 0) 0) (cat "mix_law.aln failed: " (at r-mlaw 2)))))
@@ -164,12 +490,15 @@
          ;; 5c. Raw byte-offset slice comparator selftest (CRLF, EOF newline, legacy #print axioms, module name)
          (r-sl (sh/exec-cmd (list (sh/path-join repo "build/alien-run") "--lib-dir" (sh/path-join repo "lib")
                                   (sh/path-join repo "bench/verify/typed_pilot/check-typed-pilot-extraction.aln") "--selftest") ""))
-         (ok (and ok (check (fx= (at r-sl 0) 0) (cat "extraction raw-slice selftest failed: " (at r-sl 1) (at r-sl 2)))))
-         ;; 6. Positive comprehensive fixture covering ALL R1 + R2 invariants
-         (pos-aln (sh/path-join tdir "pos_typed.aln"))
-         (pos-lean (sh/path-join tdir "PosTyped.lean"))
+         (ok (and ok (check (fx= (at r-sl 0) 0)
+                            (cat "extraction raw-slice selftest failed: " (at r-sl 1) (at r-sl 2))))))
+    ok))
+
+;; Extract native fixtures and check carrier selection, proof eligibility and output growth.
+(def- check-emission (repo tdir pos-lean dec-lean pvec-lean) (!io !fs !exec)
+  (let* ((ok t) (pos-aln (sh/path-join tdir "pos_typed.aln"))
          (_w5 (write-file pos-aln
-                (cat "(struct native (x i64))\n"
+                (cat (carrier-cases) (literal-cases) "(struct native (x i64))\n"
                      "(struct alien-typed-prelude (a-of-i64 i64))\n"
                      "(def narrow-fwd ((b FwdByte)) -> int (+ b 1))\n"
                      "(type FwdByte (i64 x (and (>= x 0) (<= x 255))))\n"
@@ -179,6 +508,8 @@
                      "(module m2 (import m1 :as a) (type Base (i64 x (and (>= x 0) (<= x 255)))) (def f ((x a/U32R)) -> int (+ x 1)))\n"
                      "(def par-shadow ((x int)) -> int (let ((x 1) (y x)) y))\n"
                      "(def neg1 ((x int)) -> int (- x))\n"
+                     "(def five-tests ((x i64)) -> i64\n"
+                     "  (cond ((fx= x 0) 1) ((fx= x 1) 2) ((fx= x 2) 3) ((fx= x 3) 4) ((fx= x 4) 5) (t x)))\n"
                      "(def zero-arg () -> int 7)\n"
                      "(def use-zero () -> int (+ (zero-arg) 1))\n"
                      "(def id64 ((x i64)) -> i64 x)\n"
@@ -203,16 +534,24 @@
          (ok (and ok (check (s/contains pos-txt "def m1_f (__xal_var_x : _root_.UInt8)") "module m1/f must narrow to UInt8")))
          (ok (and ok (check (s/contains pos-txt "def m2_f (__xal_var_x : _root_.UInt32)") "imported alias a/U32R must narrow to UInt32")))
          (ok (and ok (check (s/contains pos-txt "def onesided_stays_i64 (__xal_var_b : _root_.Int64)") "one-sided refinement must retain Int64")))
-         (ok (and ok (check (s/contains pos-txt "((fun __xal_var_x __xal_var_y => __xal_var_y)") "parallel let must avoid binder capture")))
+         (ok (and ok (check (check-carriers pos-txt) "native carriers and bridge eligibility")))
+         (ok (and ok (check (check-literals pos-txt) "literal Bool operands and a local named else")))
+         (ok (and ok (check (s/contains pos-txt
+                              "((fun (__xal_var_x : _root_.Int) (__xal_var_y : _root_.Int) => __xal_var_y)")
+                            "parallel let must avoid binder capture")))
          ;; 6b. Dedicated user-`decide` shadowing fixture: verify M.AlienNative uses `_root_.Decidable.decide`
          ;; (note: legacy top-level `cmp_lt_bool` uses bare `decide`, so put `decide` inside a separate module `mdec` or test `_root_.Decidable.decide` directly).
          (dec-aln (sh/path-join tdir "user_decide.aln"))
-         (dec-lean (sh/path-join tdir "UserDecide.lean"))
-         (_w5b (write-file dec-aln "(def decide ((x int)) -> int (+ x 1))\n(def cmp-u64 ((a int) (b int)) -> bool (u64< a b))\n"))
+         ;; Core-name shadowing is deliberately forbidden by ACR. Check qualification directly with Lean.
+         (_w5b (write-file dec-aln (cat (guard-cases) "(struct inhabited (x i64))\n"
+                                         "(def decide ((x int)) -> int (+ x 1))\n"
+                                         "(def cmp-u64 ((a int) (b int)) -> bool (u64< a b))\n")))
          (r-dec (run-lean-cli repo (list "--file" dec-aln "--typed" "--import-prelude" "--module" "UserDecide" "--out" dec-lean)))
          (ok (and ok (check (fx= (at r-dec 0) 0) (cat "user_decide.aln failed: " (at r-dec 2)))))
          (dec-txt (if (fx= (at r-dec 0) 0) (read-file dec-lean) ""))
-         (ok (and ok (check (s/contains dec-txt "(_root_.Decidable.decide (") "comparisons must emit _root_.Decidable.decide")))
+         (ok (and ok (check (s/contains dec-txt "(_root_.Decidable.decide (")
+                            "u64 comparisons must emit _root_.Decidable.decide")))
+         (ok (and ok (check (check-guards dec-txt) "automatic and manual guard bridges")))
          (ok (and ok (check (not (s/contains pos-txt "theorem wrap_exact_to_i64_aval_bridge")) "unproved exact Int sum to i64 callee must NOT auto-bridge")))
          (ok (and ok (check (not (s/contains pos-txt "theorem call_id64_lit_aval_bridge")) "int-mode literal passed to i64 callee must NOT emit broken bridge")))
          (ok (and ok (check (s/contains pos-txt "aStrByteAtI") "char-code-at must normalize negative indices")))
@@ -230,6 +569,8 @@
                             "tuple3 and right-nested pair must emit identical canonical Prod Lean types")))
          (ok (and ok (check (s/contains pos-txt "theorem add_u64_int_aval_bridge") "add_u64_int must auto-bridge")))
          (ok (and ok (check (s/contains pos-txt "theorem neg1_aval_bridge") "unary negation neg1 must auto-bridge")))
+         (ok (and ok (check (s/contains pos-txt "theorem five_tests_aval_bridge")
+                            "a cond fallback must not consume a sixth bridge test")))
          ;; 7. Deep nesting O(n) expression-rope AND composite-carrier-descriptor regression (250 levels each).
          (deep-aln (sh/path-join tdir "deep_nested.aln"))
          (_wd (write-file deep-aln
@@ -243,9 +584,40 @@
                                  (s/contains deep-ns "def deep_ite ")
                                  (s/contains deep-ns "def deep_cons ")
                                  (fx< (len deep-ns) 131072))
-                            "250-deep nested if+and and nested cons must extract inside AlienNative in O(n) size"))))
+                            "250-deep nested if+and and nested cons must extract inside AlienNative in O(n) size")))
+         ;; 8. Opt-in --aval-partial-vecs: vec-drop/vec-take lower linearly via aArrDropI/aArrTakeI without bridges.
+         (pvec-aln (sh/path-join tdir "partial_vecs.aln"))
+         (_wpv (write-file pvec-aln
+                 (cat "(def drop-many ((v (vec int))) -> (vec int) " (nest-drops 20 "v") ")\n"
+                      "(def take-part ((v (vec int)) (k int)) -> (vec int) (vec-take v k))\n")))
+         (r-pv (run-lean-cli repo (list "--file" pvec-aln "--typed" "--import-prelude" "--aval-partial-vecs"
+                                        "--module" "PartialVecs" "--out" pvec-lean)))
+         (pv-txt (if (fx= (at r-pv 0) 0) (read-file pvec-lean) ""))
+         (ok (and ok (check (and (fx= (at r-pv 0) 0)
+                                 (s/contains pv-txt "_root_.AlienTypedPrelude.aArrDropI (")
+                                 (s/contains pv-txt "_root_.AlienTypedPrelude.aArrTakeI (")
+                                 (not (s/contains pv-txt "theorem drop_many_aval_bridge"))
+                                 (not (s/contains pv-txt "theorem take_part_aval_bridge"))
+                                 (fx< (len pv-txt) 1048576))
+                            "--aval-partial-vecs must lower vec-drop/vec-take linearly without automatic bridges")))
+         (_wlaw (write-file pvec-aln
+                  (cat (read-file pvec-aln) "(def id-pv ((x int)) -> int x)\n(law id-pv-law (x) (id-pv x) x)\n")))
+         (r-law (run-lean-cli repo (list "--file" pvec-aln "--import-prelude" "--aval-partial-vecs")))
+         (ok (and ok (check (and (fx= (at r-law 0) 0)
+                                 (s/contains (at r-law 1) "theorem law_id_pv_law")
+                                 (not (s/contains (at r-law 1) "_root_.AlienTypedPrelude.aArrDropI ("))
+                                 (not (s/contains (at r-law 1) "_root_.AlienTypedPrelude.aArrTakeI (")))
+                            "--aval-partial-vecs must not lower partial slices in a module with laws"))))
+    ok))
+
+;; Reuse the exact CLI outputs for ACR and live semantic proofs.
+(def xa-cli-main () (!io !fs !exec)
+  (let* ((repo (sh/cwd)) (tdir (sh/mktemp-dir "lean_typed_w2b")) (lean-bin (sh/find-lean))
+         (mix-lean (sh/path-join tdir "MixLawTyped.lean")) (pos-lean (sh/path-join tdir "PosTyped.lean"))
+         (dec-lean (sh/path-join tdir "UserDecide.lean")) (pvec-lean (sh/path-join tdir "PartialVecs.lean"))
+         (ok (and (check-cli repo tdir mix-lean) (check-emission repo tdir pos-lean dec-lean pvec-lean))))
     (cond
       ((not ok) (progn (sh/rm-rf tdir) 1))
       ((null lean-bin)
        (progn (sh/rm-rf tdir) (print "[SKIP] typed_native_test: lean not found (AST & CLI checks passed; Lean kernel checks skipped)") 0))
-      (t (live-checks repo tdir lean-bin pos-lean mix-lean dec-lean)))))
+      (t (live-checks repo tdir lean-bin pos-lean mix-lean dec-lean pvec-lean)))))

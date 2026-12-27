@@ -51,7 +51,7 @@
      (let* ((snap (read-file committed))
             (out (sh/path-join dir (cat tag "_" mod ".lean")))
             (typed-check-p (s/contains snap "\nimport AlienTypedPrelude\n"))
-            (args (append (list alien-lean "--file" src "--module" mod) (if typed-check-p (list "--typed") nil)
+            (args (append (list alien-lean "--file" src "--module" mod) (list (if typed-check-p "--typed" "--untyped"))
                           (list "--import-prelude" "--out" out)))
             (res (sh/exec-cmd args "")))
        (cond

@@ -263,7 +263,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     - Elsewhere, or where `seccomp(2)` is blocked, the parts that need it print `[SKIP] core-diff: ...` and the run ends in `PASS-WITH-SKIPS`. With `CI`, `ALIEN_NO_SKIP` or `ALIEN_STRICT_TESTS` set, a skip fails the run.
     - `./bench/verify/run_verify.aln --core-diff [--lean PATH]` runs only these checks and never skips. Run `make assemble build/alien-opt build/alien-compiler build/alien` first. It honors `VERIFY_JOBS` and `VERIFY_STEP_TIMEOUT`.
     - `./bench/verify/run_verify.aln --core-diff-pins` only checks the pinned definitions, in seconds and without Lean. Run it before pushing a change to the models, optimizer, encoder, macro expander or sandbox.
-  - `verify-typed-support` kernel-checks and `#print axioms`-audits the macro-free shared lemma library [`bench/verify/AlienTypedPrelude.lean`](../bench/verify/AlienTypedPrelude.lean) (`289` public theorems) and the static proof-only exact-4-macro tactic pack [`bench/verify/AlienSimp.lean`](../bench/verify/AlienSimp.lean), then runs [`tests/lean_typed/prelude_simp_test.aln`](../tests/lean_typed/prelude_simp_test.aln) (including negative security gates verifying macro containment outside `AlienSimp.lean`).
+  - `verify-typed-support` kernel-checks and `#print axioms`-audits the macro-free shared lemma library [`bench/verify/AlienTypedPrelude.lean`](../bench/verify/AlienTypedPrelude.lean) (`339` public theorems) and the static proof-only exact-4-macro tactic pack [`bench/verify/AlienSimp.lean`](../bench/verify/AlienSimp.lean), then runs [`tests/lean_typed/prelude_simp_test.aln`](../tests/lean_typed/prelude_simp_test.aln) (including negative security gates verifying macro containment outside `AlienSimp.lean`).
   - `verify-typed-pilot` runs
     [`bench/verify/typed_pilot/check-typed-pilot-extraction.aln`](../bench/verify/typed_pilot/check-typed-pilot-extraction.aln)
     `--check` (closed `0700` open-fd regular-file snapshot via
@@ -274,10 +274,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     to all 14 `--verify-acr-file` checks covering support, trusted baselines, typed extracts, and pilots on
     one closed `0700` open-fd snapshot, frozen top-`M` verification, dual-layer `O(n)` token + Lean kernel
     `Environment` namespace ownership, and kernel-elaborated `ConstantInfo.type` + transitive helper
-    `defnInfo` parity across all `129/129` baseline public theorems plus positive + 28-case
-    diagnostic-verified negative/infra self-tests; `3.04x` handwritten proof-file LOC reduction from `4,459`
-    to `1,468` LOC, `2.12x` bytes, `1.54x` amortizing `1,436` shared support LOC across 3 suites;
-    see [`bench/verify/typed_pilot/README.md`](../bench/verify/typed_pilot/README.md)).
+    `defnInfo` parity across all `137/137` baseline public theorems plus positive and negative self-tests).
+    See [native typed extraction](verification-and-security.md#native-typed-extraction) for the proof-size comparison.
   - `verify-provenance` runs [`bench/verify/check-lean-pins.aln`](../bench/verify/check-lean-pins.aln) `--all --require-lean`, [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) `--provenance-audit`, and [`tests/tooling/lean_provenance_test.aln`](../tests/tooling/lean_provenance_test.aln).
   - `verify-dw-gpu` runs `make -C ext/ml/dw_gpu all` (350-line modularity gate, C11 header check, 3-way C11/Pure-Alien/Lean planner whitebox test, `test_dw_gpu_aln.aln`, Pure-Alien FFI ELF link/smoke check, and [`bench/verify/dw_gpu/verify_lean.aln`](../bench/verify/dw_gpu/verify_lean.aln) auditing exact 78/78 public theorem bijection and all elaborated Init-only Lean theorems with `0 sorry`, `0 native_decide`, and `0` custom axioms).
   - `verify-asn1-checked` and `verify-quic-checked` pin Lean 4.36.0 and verify zero-drift mechanical
@@ -308,8 +306,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     infallible `u8-vec`) with exact field recovery; 101/101 source mutants killed).
   - `verify-cbor-checked` and `verify-proto-checked` pin Lean 4.36.0 and verify zero-drift mechanical
     `alien-lean --typed` extraction, Init-only proofs, and target-pinned real-production source mutant
-    suites for [`lib/cbor_checked.aln`](../lib/cbor_checked.aln) (108 roots, 55 public / 125 total theorems
-    comprising 27 public / 97 total in `CborCheckedProof.lean` + 25 extracted `*_spec` + 3 `*_aval_bridge`
+    suites for [`lib/cbor_checked.aln`](../lib/cbor_checked.aln) (108 roots, 58 public / 128 total theorems
+    comprising 27 public / 97 total in `CborCheckedProof.lean` + 25 extracted `*_spec` + 6 `*_aval_bridge`
     theorems in `CborCheckedExtracted.lean`; 42/42 mutants killed) and
     [`lib/proto_checked.aln`](../lib/proto_checked.aln) (44 roots, 28 public / 41 total theorems comprising
     19 public / 32 total in `ProtoCheckedProof.lean` + 9 extracted `*_spec` + 0 `*_aval_bridge` theorems in
@@ -470,8 +468,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     `alien-lean` extraction, Init-only proofs (`0 eval*_eq`; companion `*Proof.lean` files carry `0`
     `AValModel` references while generated `*Extracted.lean` carry `variable [AValModel]` for byte-vector
     builtins), 500,000-iteration differential/property fuzzing, and target-pinned real-production source
-    mutant suites for [`lib/tar_checked.aln`](../lib/tar_checked.aln) (89 roots, 53 public / 71 total
-    theorems, including 12 `*_aval_bridge` theorems, separating 13 universal proof theorems + 13 extracted `*_spec` termination theorems for
+    mutant suites for [`lib/tar_checked.aln`](../lib/tar_checked.aln) (89 roots, 54 public / 72 total
+    theorems, including 13 `*_aval_bridge` theorems, separating 13 universal proof theorems + 13 extracted `*_spec` termination theorems for
     POSIX.1-1988 `ustar` + POSIX.1-2001 PAX `'x'` flags/meta hygiene, CVE-2007-4559 Tar-Slip path rejection,
     symlink/hardlink & device/FIFO/GNU-typeflag blocking, PAX `'x'` gating + PAX `size` desync/oversize
     `-9`, reused entry-index stale-row clearing including invalid-cap `max-entries > 65536` clearing,
@@ -789,8 +787,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     native, AArch64 and compact Wasm32 suite. See [scope and limits](verification-and-security.md).
   - `verify-parquet-checked` checks codec 47, [`lib/parquet_checked.aln`](../lib/parquet_checked.aln),
     against ten Arrow files and a 32-column PyArrow fixture, with a fresh 154-root extraction.
-    Lean 4.36.0 checks 143 public / 187 total theorems: 26 generated `*_spec` fuel bounds,
-    23 generated representation bridges and 94 public companion theorems (138 with private helpers).
+    Lean 4.36.0 checks 144 public / 188 total theorems: 26 generated `*_spec` fuel bounds,
+    24 generated representation bridges and 94 public companion theorems (138 with private helpers).
     The [mutation gate](../bench/verify/parquet_checked/test-parquet-mutants.aln) requires direct
     failures for 100 production edits across all 94 public companion theorems, rejects resource
     failures, and runs 500,000 property cases, 2,400 guard cases and 10,000 raw inputs. Use
@@ -2712,18 +2710,22 @@ All 18 native tools are written in pure-by-default Alien, compile to zero-libc s
   - **Pure Alien Extraction Flags:** Mechanized pure Alien -> Lean 4 extractor: `--file <in.aln>`,
     `--out <out.lean>`, `--module <Name>` (default `AlienExtracted`), `--roots <a,b,...>` (extract only the
     named definitions and their callees, module-qualified names optional; an unknown or ambiguous name
-    fails, and only the kept code must be modelled), `--typed` (opt-in additive `namespace AlienNative`
-    native Lean 4 extraction + automatic total `*_aval_bridge` theorems and structural/WF loop lowering
-    alongside unchanged top-level `M` `AVal` defs; requires `--import-prelude`, emits
-    `import AlienTypedPrelude`, and is rejected with `--alien-s`, `--emit-prelude`, `--aval-partial-vecs`,
-    `--check`, or `--verify-lean`), `--aval-partial-vecs` (law-free AVal extraction only: waives static
-    bounds checks solely for the 9 `i64`/`i32`/`u8` make/ref/set ops in defun bodies under
-    partial-correctness semantics where AVal models deviate from native only on inputs that trap at runtime;
-    rejected with `--alien-s`, `--self-test`, `--emit-prelude`, and ignored whenever
-    `law`/`bidi-law`/`verify-theorem` forms are present, while `requires`/`ensures`/`decreases`,
-    typed/contract emitters, and `vecx` audits remain strictly enforced), `--emit-prelude`,
-    `--import-prelude`, `--lean <path>`, `--jobs <1..16>` (default `12`, capped at 8 or 12 by CPU affinity),
-    `--stats`, `--self-test`.
+    fails, and only the kept code must be modelled), `--emit-prelude`, `--lean <path>`, `--jobs <1..16>`
+    (default `12`, capped at 8 or 12 by CPU affinity), `--stats`, `--self-test`.
+  - **`--import-prelude`:** Enables [native typed extraction](verification-and-security.md#native-typed-extraction)
+    by default. For `--module M`, the output keeps the boxed `AVal` definitions in `M`, adds
+    `import AlienTypedPrelude` and emits supported native definitions in `M.AlienNative` with automatic
+    `*_aval_bridge` theorems where the extractor can prove agreement. Without `--import-prelude`,
+    the extractor inlines the prelude and does not add `M.AlienNative`.
+  - **`--typed` / `--untyped`:** Both require `--import-prelude` and are mutually exclusive.
+    `--typed` explicitly selects the default and produces byte-identical output. Use `--untyped` for
+    legacy `AVal`-only extraction without the native namespace or typed prelude import.
+  - **`--aval-partial-vecs`:** In law-free extraction, it relaxes static bounds checks for `i64`,
+    `i32` and `u8` vector make/ref/set operations and enables native `vec-take` and `vec-drop`.
+    The native slices require `0 <= n <= len`. Outside those bounds, the empty array is a model
+    fallback, not an Alien success. The flag adds no automatic bridges for unguarded vector
+    operations. Contracts and `vecx` checks still apply. The flag has no effect with `law`,
+    `bidi-law` or `verify-theorem` and is rejected with `--alien-s`, `--self-test` or `--emit-prelude`.
   - **Typed Alien-S Extraction Flags (`--alien-s`):** Direct mechanized Typed Alien-S -> Init-only Lean 4
     extractor (`AlienSModel`): `--alien-s` (implied when `--file` ends in `.als`), `--file <in.aln>` + repeatable `--quoted-def <d1,d2,...>`,
     repeatable `--source <path[:defs]>`, `--standalone-leaves`, `--roots <a,b,...>`, `--out <out.lean>`,

@@ -28,7 +28,7 @@
                     (roots str) (private str) (helpers str)) -> g/Target !fs-ro
   (let ((src (mp/locate "." (cat "lib/os/" file ".aln"))))
     (g/make-Target tag ext proof proof check-id siblings (cat "os_" file "_") "_typed" (list (m/make-Source src roots private nil))
-      (append (list "--file" src "--module" ext) (append args (list "--import-prelude"))) helpers)))
+      (append (list "--file" src "--module" ext) (append args (list "--import-prelude" "--untyped"))) helpers)))
 
 ;; Exported decisions of the v1 kernel, which its extraction names explicitly.
 (def- v1-exports () -> str
