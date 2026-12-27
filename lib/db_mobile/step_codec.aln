@@ -8,7 +8,7 @@
     STATUS-HANDLE-POISONED STATUS-UNKNOWN-OP STATUS-DUPLICATE-KEY STATUS-NOT-FOUND STATUS-BUSY STATUS-CORRUPT
     PROFILE-LOCAL PROFILE-CORE PROFILE-SEARCH PROFILE-FULL
     status-from-proto status-from-eng status-from-qry status-from-live status-from-rec status-from-sync
-    status-from-admc status-from-search status-from-search-seg status-from-vec
+    status-from-stored status-from-admc status-from-search status-from-search-seg status-from-vec
     mv-at mv-as-int mv-as-bool-tag mv-as-str mv-as-bytes mv-as-real mv-as-list
     mv-list-0
     mv-ok-resp mv-err-resp
@@ -91,6 +91,10 @@
   (def status-from-sync ((code i64)) -> i64 (fx+ 500 code))
   ;; Map AdmcErr integer code to ADMR status range 551..566 without importing sync_codec.
   (def status-from-admc ((code i64)) -> i64 (fx+ 550 code))
+  ;; Status of an open whose stored log frames or sync state failed with status c. The host sent only what it had read, so
+  ;; everything but a lack of memory or space means damage, also what would be a bad argument in a request.
+  (def status-from-stored ((c i64)) -> i64
+    (if (or (fx= c 110) (fx= c 111) (fx>= c 515)) c (STATUS-CORRUPT)))
   ;; Map SearchErr integer code to ADMR status range 601..610 without importing search.
   (def status-from-search ((code i64)) -> i64 (fx+ 600 code))
   ;; Map SearchSegErr integer code to ADMR status range 651..662 without importing search_seg.

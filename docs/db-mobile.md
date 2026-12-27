@@ -472,6 +472,12 @@ C hosts of [`adm_core.h`](../ext/db_mobile/core/adm_core.h):
 - **`fork()`:** a child must not use the shells of its parent and must not unload the library. It may create shells of its
   own if no other thread of the parent was in a call at the fork.
 
+**When an open fails, do not delete the database without a backup:** pass the right profile, key or search definitions
+for "unsupported profile", "wrong key", "authentication failed", "index unavailable" or "bad argument"; free memory or
+storage for "capacity exceeded", "storage full" or "persist failed" and open again; and restore a backup only for
+`CORRUPT` (`database-corrupt` on the Web), which means that stored files are damaged. If an open refuses another
+`defVersion` of a search index, open without the search definitions, register the new definition, and pass it from then on.
+
 ### 3.4 AlienTouch Bridge (`touch.bridge.db.v1`)
 
 Both [`AlienDBBridge.swift`](../ext/db_mobile/ios/Sources/AlienDBMobile/AlienDBBridge.swift) and

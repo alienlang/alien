@@ -807,7 +807,7 @@
       (if (or (null eng) (null m0) (and (null sfrs) (or (not (null r0)) (not (ss/corestate-load-verified st1)))))
         so
         (match (sp/sync-drain-open eng m0 (ss/corestate-loaded-segs st1) (ss/corestate-cut-tbls st1) r0 sfrs)
-          ((res/Err code) (ss/core-fail-code st code))
+          ((res/Err code) (ss/core-fail-code st (sc/status-from-stored code)))
           ((res/Ok r1)
            (let* ((r2b (ss/r2-upd-meta r2 (ss/r2extstate-loaded-mapped r2) (ss/r2extstate-chunk-name r2)
                                        (ss/r2extstate-chunk-parts r2) (ss/r2extstate-chunk-bytes r2)

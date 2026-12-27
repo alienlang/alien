@@ -71,12 +71,14 @@ let core = Core()
 }
 
 /// Opens of \"a\" are writable, those of \"ro\" are degraded, and \"gone\" does not exist.
+/// An open of \"status-6\" gives the status -6, and so on.
 func opened(_ s: OpaquePointer?, _ n: Text, _ options: String, _ out: OutHandle, _ writable: Out, _ degraded: Out,
             _ name: String = #function) -> Int32 {
   core.on(s, db: false, name) {
     let db = String(cString: n)
     core.options = \"\\(db) \\(options)\"
     if db == \"gone\" { return ADM_ERR_NOT_FOUND.rawValue }
+    if db.hasPrefix(\"status\") { return Int32(db.dropFirst(6))! }
     if core.dbs.values.contains(where: { $0.name == db }) { return ADM_ERR_LOCKED.rawValue }
     let handle = core.handle()
     core.dbs[handle] = Core.Db(shell: s!, name: db)
@@ -237,6 +239,11 @@ func slices() async throws {
   }
 }
 
+/// What the C core says about an open, from -1 on. Only one of them says that the files are damaged.
+let coreStatuses: [AlienDBError] = [.badArg, .badRecord, .notFound, .exists, .locked, .corrupt, .persistFailed, .durabilityUnavailable,
+  .durabilityDegraded, .quotaFull, .capacityExceeded, .unsupportedPlatform, .poisoned, .unknownOutcome, .durabilityLost(fromLsn: 0, toLsn: 0),
+  .io, .unsupportedProfile, .authFailed, .wrongKey, .busy, .unmapFailed, .unknownStatus(-22)]
+
 /// Every kind of open passes its options on, reports what the core said and keeps the handle.
 func opens() async throws {
   func bytes(_ first: UInt8) -> Data { Data((0..<32).map { first + $0 }) }
@@ -259,6 +266,10 @@ func opens() async throws {
     let gone = await failure { _ = try await open(db, \"gone\") }
     need(gone == .notFound, \"open \\(i) of nothing: \\(String(describing: gone))\")
     need(coreOptions() == \"gone \" + native, \"open \\(i) passes \\(coreOptions()) and not \\(native)\")
+    for (n, want) in coreStatuses.enumerated() {
+      let got = await failure { _ = try await open(db, \"status\\(-1 - n)\") }
+      need(got == want, \"open \\(i): status \\(-1 - n) reads as \\(String(describing: got))\")
+    }
     let degraded = try await open(db, \"ro\")
     need(degraded == AlienDBOpenResult(writable: false, durabilityDegraded: true, manifestGeneration: 42), \"open \\(i): \\(degraded)\")
     let second = await failure { _ = try await open(db, \"a\") }

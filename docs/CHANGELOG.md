@@ -267,6 +267,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   log-bound deterministic transactional reduction: H100 `7/29 WIN` (`0` ties, `22` Active WIP, `0.7433x` overall;
   `listwise_attn` `7/8` `1.3405x`) and A100-80GB `8/29 WIN` (`0` ties, `21` Active WIP, `0.7770x` overall;
   `listwise_attn` `8/8` `1.3908x`).
+- **AlienDB Mobile says "corrupt" only for damaged files:** some opens of a healthy database failed as `CORRUPT`, and an app
+  may delete its data then. C, Kotlin and Swift now report argument or capacity errors for incompatible search
+  definitions and unreadable or oversized open definitions. All four hosts report an unsupported profile when given
+  a seal key for a plain database. Unknown seal statuses report protocol errors, and damaged sealed headers and files
+  of the wrong size report corruption.
+  - A checkpoint of a database without a seal whose new file does not read back as written is now "persist failed", since
+    the database still has its old files.
+  - An engine status that the C core does not know is `BAD_RECORD` (`-2`). No status is new.
 - **AlienDB Mobile opens again after shutdown:** Once a native app had shut its last `AlienDB` down, every later one in
   that process failed with an I/O error, and with two open at once the shutdown of one could end the other. The
   runtimes now stay for the next database and end when the library is unloaded.

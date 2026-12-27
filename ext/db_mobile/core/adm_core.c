@@ -254,8 +254,6 @@ static bool parse_admr_header(const uint8_t *resp, size_t len, uint32_t *out_sta
 }
 
 static int32_t map_admr_status(uint32_t status) { return (int32_t)adm_s_map_status(0, (int64_t)status); }
-static int32_t map_vec_admr_status(uint32_t status) { return (int32_t)adm_s_map_status(1, (int64_t)status); }
-static int32_t map_abi_error(int64_t code) { return (int32_t)adm_s_map_status(2, code); }
 
 static inline bool shell_check_direct_owner(const AdmShell *sh) {
     return sh == NULL || !sh->direct_caller_mode || pthread_equal(pthread_self(), sh->owner_tid);
@@ -1426,7 +1424,7 @@ static int32_t adm_db_create_impl(AdmShell *shell, const char *db_name, int32_t 
     if (st != ADM_OK) return st;
     int64_t tmp_h = 0;
     st = shell_call_cmd(shell, ADM_CMD_OPEN, 0, NULL, 0, &tmp_h);
-    if (st != ADM_OK || tmp_h < 1) { admit_release(shell, 1u, charge); return (st != ADM_OK) ? st : map_abi_error(tmp_h); }
+    if (st != ADM_OK || tmp_h < 1) { admit_release(shell, 1u, charge); return (st != ADM_OK) ? st : adm_hc_map_abi_err(tmp_h); }
 
     uint8_t *admr = NULL, *sealed_gen = NULL, *sealed_man0 = NULL, sealed_log1[ADM_ADME_LOG_HEADER_BYTES];
     size_t admr_len = 0u, sealed_gen_len = 0u;
@@ -1592,7 +1590,7 @@ static int32_t open_send_single(AdmOpenCtx *oc, uint8_t *buf, int64_t idx) {
     return off < 0 ? ADM_ERR_BAD_ARG : open_send(oc, buf + off, ADM_ADMN_SLOT_BYTES + 31, false);
 }
 
-/* Both lengths are bounded by the slot size. Initial ties keep short reads; retries use only full slots. */
+/* Ties keep short reads. Retries use full slots only. */
 static int32_t open_send_pair(AdmOpenCtx *oc, AdmOpenSlot s[2]) {
     int64_t sv[4] = { s[0].n, s[1].n };
     size_t cap = 35 + s[0].n + s[1].n;
@@ -1637,7 +1635,7 @@ static int32_t open_select_sealed(AdmOpenCtx *oc, const AdmSealKeyConfig *seal_c
     return st;
 }
 
-/* The store already checked a fast single. Only seal candidates need another CRC on that path. */
+/* Fast plain slots already passed CRC. */
 static int32_t open_select_slots(AdmOpenCtx *oc, const AdmSealKeyConfig *cfg, AdmOpenSlot s[2]) {
     int64_t gen[2] = {0}, cached[2];
     for (int i = 0; i < 2; i++) {
@@ -1650,14 +1648,14 @@ static int32_t open_select_slots(AdmOpenCtx *oc, const AdmSealKeyConfig *cfg, Ad
     int64_t fast = adm_s_slot_plan(0, cached[0], cached[1], cfg != NULL);
     for (int i = 0; i < 2; i++) {
         if (fast == 2 && open_load_slot(oc->h, &s[i], i)) return ADM_ERR_CAPACITY_EXCEEDED;
-        if (cfg || s[i].n != ADM_ADMN_SLOT_BYTES) continue;
+        if (s[i].n != ADM_ADMN_SLOT_BYTES) continue;
         const uint8_t *p = s[i].buf + ADM_SLOT_FRAME_HEAD;
         if (fast == i && !adm_s_admn_seg_meta_and_seal(3, p, s[i].n, NULL, 0, NULL)) continue;
         int64_t crc = adm_crc32c(p, s[i].n - 4);
         gen[i] = adm_s_admn_seg_meta_and_seal(4, p, s[i].n, NULL, 0, &crc);
     }
-    if (cfg) return open_select_sealed(oc, cfg, s);
     int64_t pick = adm_s_slot_plan(1, gen[0], gen[1], fast);
+    if (cfg) return pick >= 0 && (gen[0] > 0 || gen[1] > 0) ? ADM_ERR_UNSUPPORTED_PROFILE : open_select_sealed(oc, cfg, s);
     if (pick < 0) return (int32_t)pick;
     if (pick != 2) {
         int32_t st = open_send_single(oc, s[pick].buf, pick);
@@ -2151,7 +2149,7 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
 
     st = shell_call_cmd(shell, ADM_CMD_OPEN, 0, NULL, 0, &db->engine_handle);
     int64_t eh = db->engine_handle;
-    if (st != ADM_OK || eh < 1) return open_teardown_db(db, (st != ADM_OK) ? st : map_abi_error(eh), false);
+    if (st != ADM_OK || eh < 1) return open_teardown_db(db, (st != ADM_OK) ? st : adm_hc_map_abi_err(eh), false);
 
     bool direct = shell->use_r1_direct;
     int32_t profile = shell->cached_profile_level;
@@ -2485,7 +2483,7 @@ static __attribute__((noinline)) int32_t pump_publish_lsn(AdmDbHandle *h, int64_
         if (st != ADM_OK) return st;
         if (admr_st == ADM_ADMR_STATUS_OK) h->flushed_lsn = (uint64_t)nfl;
     }
-    if (out_pub_resp == NULL) return admr_st == ADM_ADMR_STATUS_OK ? ADM_OK : map_admr_status(admr_st);
+    if (out_pub_resp == NULL) return map_admr_status(admr_st);
     *out_pub_resp = pub_resp;
     *out_pub_len = pub_len;
     return ADM_OK;
@@ -3477,7 +3475,7 @@ static int32_t vec_exec_locked(ExtVecArg *a) {
     int64_t len = a->mode == 0 ? (int64_t)a->file_size : a->sid, hint = 0, got = 0;
     int32_t st = shell_call_serve_vec(sh, op, h->engine_handle, a->heap_buf, len, a->meta, a->meta_len, 0, &hint);
     if (st != ADM_OK) return st;
-    if (hint < 0) return map_abi_error(hint);
+    if (hint < 0) return adm_hc_map_abi_err(hint);
     if (hint < ADM_ADMP_MIN_BYTES || hint > (int64_t)sizeof(a->rbuf)) return db_poison_handle_locked(h);
     st = shell_call_cmd(sh, ADM_CMD_READ, h->engine_handle, a->rbuf, sizeof(a->rbuf), &got);
     uint32_t status;
@@ -3485,7 +3483,7 @@ static int32_t vec_exec_locked(ExtVecArg *a) {
         db_poison_handle_locked(h);
         return st == ADM_OK ? ADM_ERR_UNKNOWN_OUTCOME : st;
     }
-    return status == ADM_ADMR_STATUS_OK ? ADM_OK : map_vec_admr_status(status);
+    return (int32_t)adm_s_map_status(1, status);
 }
 
 static bool vec_record_map(ExtVecArg *a) {

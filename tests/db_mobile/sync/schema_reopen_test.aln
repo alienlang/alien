@@ -264,7 +264,7 @@
 ;; Segments, and then the logs, newest first: all logs replay when the oldest one arrives.
 (def- NEWEST-FIRST () -> i64 2)
 
-;; Select, inspect and load the database.
+;; Select, inspect and load the database. A size below 0 stops before the first file.
 (def- open-load ((d0 Dev) (size i64) (order i64)) -> DevR
   (let ((d (with-cs d0 (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)))))
     (step-ok s d (call (dev-cs d) (pr/OP-OPEN-SELECT)
@@ -278,10 +278,11 @@
             (let ((m (core/corestate-sel-manifest (dev-cs d1))))
               (if (null m) (fail d1 "no manifest")
                 (let ((segs (sg/manifest-segs m)) (logs (sg/manifest-logs m)))
-                  (load-all d1 (cond ((fx= order (LOGS-FIRST)) (log-files logs (seg-files segs nil)))
+                  (if (fx< size 0) (res/Ok d1)
+                    (load-all d1 (cond ((fx= order (LOGS-FIRST)) (log-files logs (seg-files segs nil)))
                                      ((fx= order (NEWEST-FIRST)) (seg-files segs (reverse (log-files logs nil))))
                                      (t (seg-files segs (log-files logs nil))))
-                            size))))))))))
+                            size)))))))))))
 
 ;; Open for writing: load, publish the open-end manifest, and run the rebuild-fence checkpoint when `fence` allows it.
 (def- open-in ((d0 Dev) (size i64) (order i64) (fence bool)) -> DevR
@@ -687,7 +688,7 @@
           (match (sp/adsm-encode 2000 "" (sp/regckptpayload-rows ck) (sy/syncreplica-schema-fp (rep d)))
             ((res/Err _) (error "adsm")) ((res/Ok pay) pay))))))))
 
-;; A register frame that uses a column before the migration that adds it is refused (514, invalid row), also when the
+;; A register frame that uses a column before the migration that adds it is refused as damage, also when the
 ;; migration is in the same batch. As a control the same frame is accepted after the migration.
 (def- early-column ((name str) (tid i64)) -> bool
   (let* ((m (SMig (list (cons tid 4)))) (d (must name (new-dev 11) (data))) (pay (early-row tid))
@@ -695,7 +696,7 @@
                   ((res/Ok x) (must name x (list m))) ((res/Err _) (error name))))
          (late (match (append-frame (must name d (list m (SOpen))) (lg/ADML-OP-SYNC-MERGE) pay)
                  ((res/Ok x) x) ((res/Err _) (error name)))))
-    (and (refused name early "status 514" (cons (SOpen) (loads)))
+    (and (refused name early "status 914" (cons (SOpen) (loads)))
          (chk (cat name ": accepted after the migration") (match (run late (list (SOpen))) ((res/Ok _) t) (_ nil))))))
 
 ;; Closed device whose first log has the bytes at `off` replaced by `bs`.
@@ -710,6 +711,41 @@
     (and (early-column "cells: value before its column" 1) (early-column "rows: value before its column" 2)
          (refused "control: foreign log" (patched d 16 "FOREIGN!") "status 409" (cons (SOpen) (loads)))
          (refused "control: damaged frame" (patched d (fx- n 20) "BAD!") "status 409" (cons (SOpen) (loads))))))
+
+;; Frames with a right checksum that no write of this database can have made: a row and a delete in a table that does not
+;; exist, a row with a value too many, an unknown operation, and group and merge frames that cannot be decoded. The host
+;; sends what it reads, so the open calls them damage (914) and not a bad argument, a bad schema or a missing row.
+;; `d` with the same frame of operation op in its log keeps its earlier rows, which open again without the frame.
+(def- bad-frames () -> bool
+  (let* ((d (must "bad frames" (new-dev 11) (data)))
+         (row (lambda ((n i64)) -> (vec dbt/DbVal) (vec-set (extra-vals 0 n "x" (vec-make n (dbt/DbNull))) 0 (dbt/DbInt 77))))
+         (wr (lambda ((op cd/WriteOp)) -> str (match (cd/admw-encode (list op)) ((res/Ok b) b) ((res/Err _) (error "admw")))))
+         (put (lambda ((tid i64) (n i64)) -> str (wr (cd/OpPut tid (dbt/make-dbrow 77 (row n))))))
+         (bad (lambda ((name str) (op i64) (pay str)) -> bool
+                (match (append-frame d op pay)
+                  ((res/Ok x) (refused (cat "bad frames: " name) x "status 914" (cons (SOpen) (loads))))
+                  ((res/Err e) (error (cat name (dev-err e))))))))
+    (and (bad "row of no table" (lg/ADML-OP-WRITE) (put 9 3)) (bad "delete in no table" (lg/ADML-OP-WRITE) (wr (cd/OpDel 9 1)))
+         (bad "row with 9 values" (lg/ADML-OP-WRITE) (put 1 9)) (bad "write" (lg/ADML-OP-WRITE) "ADMW")
+         (bad "group" (lg/ADML-OP-GROUP) "ADGP") (bad "merge" (lg/ADML-OP-SYNC-MERGE) "ADSM")
+         (chk "bad frames: the database without them" (match (run d (list (SOpen))) ((res/Ok _) t) (_ nil))))))
+
+;; Status of the first OP-LOAD-CHUNK of an open of d, for a file of tot bytes.
+(def- chunk-code ((d Dev) (nm str) (tot i64)) -> i64
+  (match (open-load d -1 (SEGS-FIRST))
+    ((res/Err e) (error (cat "chunk-code: " (dev-err e))))
+    ((res/Ok l) (reply-code (call (dev-cs l) (pr/OP-LOAD-CHUNK)
+                                  (vec (pr/MvStr nm) (pr/MvInt 0) (pr/MvInt tot) (pr/MvBytes "12345678") (pr/MvBool nil)))))))
+
+;; The host streams a large file and names its size first. A segment that is shorter or longer than the manifest says, or
+;; a log above 16 MiB, is damage (914). A file that the manifest does not list is a mistake of the host (901).
+(def- bad-sizes () -> bool
+  (let* ((d (must "bad sizes" (new-dev 11) (append (data) (list (SCkpt))))) (nm "genesis.adms") (n (len (file d nm)))
+         (lg (log-name (en/engine-active-log-seq (eng d)))))
+    (and (chk "bad sizes: right" (fx= (chunk-code d nm n) 0)) (chk "bad sizes: short" (fx= (chunk-code d nm (fx- n 1)) 914))
+         (chk "bad sizes: long" (fx= (chunk-code d nm (fx+ n 1)) 914)) (chk "bad sizes: log over the budget" (fx= (chunk-code d lg 16777216) 111))
+         (chk "bad sizes: long log" (fx= (chunk-code d lg 16777217) 914))
+         (chk "bad sizes: no such file" (fx= (chunk-code d "genesis.admz" n) 901)))))
 
 ;; ---------------------------------------------------------------------------
 ;; sync-replica-extend refuses every schema that is not an extension, and shares the registers
@@ -1106,4 +1142,6 @@
         ((not (sync-cases)) 4)
         ((not (crash-cases)) 5)
         ((not (damaged-cases)) 6)
+        ((not (bad-frames)) 10)
+        ((not (bad-sizes)) 11)
         (t 0)))

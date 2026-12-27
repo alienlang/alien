@@ -138,22 +138,26 @@
       ((and (fx>= status 101) (fx<= status 115))
        (byte (bytes 1 13 10 14 8 2 15 16 15 17 18 12 19 20 3) (fx- status 101)))
       ((and (fx>= status 201) (fx<= status 207)) (byte (bytes 1 1 19 19 19 2 12) (fx- status 201)))
-      ((and (fx>= status 401) (fx<= status 412)) 12)
+      ((and (fx>= status 401) (fx<= status 412)) (byte (bytes 1 12 12 12 12 12 12 12 12 18 12 15) (fx- status 401)))
+      ((or (and (fx>= status 652) (fx<= status 663)) (fx= status 706)) 12)
       ((and (fx>= status 901) (fx<= status 914))
        (byte (bytes 1 2 2 3 4 5 6 7 8 1 9 10 11 12) (fx- status 901)))
-      ((fx= status 1) 18)
+      ((or (fx= status 1) (fx= status 14) (fx= status 516) (fx= status 705)) 18)
+      ((fx= status 515) 17)
+      ((or (and (fx>= status 501) (fx<= status 514)) (fx= status 651)
+           (and (fx>= status 701) (fx<= status 704))) 1)
       (t 21)))
 
   ;; Map a negative Wasm engine ABI error code (-1..-9) to a dense error ID (0..7, or 8 unknown).
   (def web-abi-err-id ((rc i64)) -> i64
     (if (and (fx>= rc -9) (fx<= rc -1)) (byte (bytes 0 1 8 2 3 4 5 6 7) (fx- -1 rc)) 8))
 
-  ;; Map a negative Wasm seal FFI error code to a dense error class ID (0..5).
+  ;; Map Wasm seal FFI errors to class IDs. Only bad salt, length through slot conflict and damaged logs use 5.
   (def web-seal-err-id ((rc i64)) -> i64
     (cond
-      ((and (fx>= rc -20) (fx<= rc -1)) (byte (bytes 0 1 1 5 5 1 2 2 5 5 5 5 5 5 5 5 5 0 1 2) (fx- -1 rc)))
+      ((and (fx>= rc -23) (fx<= rc -1)) (byte (bytes 0 1 1 5 6 1 2 2 5 5 5 5 5 5 5 5 5 0 1 2 5 5 3) (fx- -1 rc)))
       ((and (fx>= rc -105) (fx<= rc -101)) (if (fx<= rc -104) 3 4))
-      (t 5)))
+      (t 6)))
 
   ;; Pack one vocabulary as a u16 offset directory followed by contiguous UTF-8. Last entry is the fallback.
   (defmacro labels (&rest texts)
@@ -185,7 +189,7 @@
         (copy-label out s off (fx+ i 1) n))))
 
   ;; Write UTF-8 code/label string to out[0..cap) for kind 0=status, 1=proto, 2=abi, 3=seal, 4=mode, 5=cls, 6=ed,
-  ;; 7=OPFS lifecycle plan error (op 20 err / act 8 index).
+  ;; 7=OPFS lifecycle plan error (op 20 err / act 8 index), 8=seal of a segment or log.
   (def web-err-str ((kind i64) (code i64) (out int) (cap i64)) -> i64 !ffi
     (cond
       ((fx= kind 1)
@@ -203,11 +207,13 @@
                       "protocol-error|response still pending" "handle-poisoned|handle is poisoned"
                       "locked|handle busy" "capacity-exceeded|handle table full"
                       "protocol-error|unexpected ABI error")))
-      ((fx= kind 3)
-       (label out cap (web-seal-err-id code)
+      ;; Kind 8 is a segment or log. The manifest has proved the keys, so another suite or id in its header is damage.
+      ((or (fx= kind 3) (fx= kind 8))
+       (label out cap (if (and (fx= kind 8) (or (fx= code -1) (fx= code -6))) 5 (web-seal-err-id code))
               (labels "unsupported-profile|unsupported seal cipher suite or domain" "wrong-key|invalid or wrong key"
                       "auth-failed|authentication or rollback check failed" "capacity-exceeded|seal capacity exceeded"
-                      "bad-argument|invalid seal FFI argument" "database-corrupt|sealed data corrupt")))
+                      "bad-argument|invalid seal FFI argument" "database-corrupt|sealed data corrupt"
+                      "protocol-error|unexpected seal error")))
       ((fx= kind 4) (label out cap code (labels "none" "normal" "full" "unknown")))
       ((fx= kind 5) (label out cap code (labels "none" "termination-safe" "power-safe" "unknown")))
       ((fx= kind 6) (label out cap code (labels "destroying" "unreadable-metadata" "stable" "unstable"

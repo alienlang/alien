@@ -111,7 +111,7 @@
     (tf/xfree odb) (tf/xfree ow) (tf/xfree od)
     (cons db rc)))
 
-;; P1: verify map_admr_status exact mapping over all 16 status codes.
+;; P1: verify map_admr_status exact mapping over the status codes.
 (def- run-p1 ((chk int) (cases (list WbCase))) -> i64 (!io !ffi)
   (if (null cases)
     0
@@ -189,7 +189,8 @@
         (tf/chk-ok chk (fx= (c-db-close db) 0) "close after P4")
         0))))
 
-;; Build the 16 canonical ADMR status mapping and error-propagation test vectors.
+;; Build the canonical ADMR status mapping and error-propagation test vectors. A checkpoint whose new file the engine calls
+;; corrupt is a failed write (-7), since the database still has its old files.
 (def- make-cases () -> (list WbCase)
   (list (make-wbcase 101 -1 -1 0 t)
         (make-wbcase 102 -1 -1 0 t)
@@ -197,16 +198,17 @@
         (make-wbcase 106 -20 -20 0 t)
         (make-wbcase 110 -10 -10 0 t)
         (make-wbcase 111 -11 -11 0 t)
-        (make-wbcase 112 -6 -6 -6 nil)
+        (make-wbcase 112 -6 -7 -6 nil)
         (make-wbcase 901 -1 -1 0 t)
-        (make-wbcase 902 -6 -6 -6 nil)
-        (make-wbcase 904 -12 -17 -17 nil)
+        (make-wbcase 902 -1 -1 0 t)
+        (make-wbcase 904 -17 -17 -17 nil)
         (make-wbcase 905 -8 -8 0 t)
+        (make-wbcase 908 -1 -1 0 t)
         (make-wbcase 909 -13 -13 -13 nil)
         (make-wbcase 912 -3 -3 0 t)
         (make-wbcase 913 -20 -20 0 t)
-        (make-wbcase 914 -6 -6 -6 nil)
-        (make-wbcase 999 -6 -6 -6 nil)))
+        (make-wbcase 914 -6 -7 -6 nil)
+        (make-wbcase 999 -2 -2 0 t)))
 
 ;; Entrypoint: run P1..P5 R2 mmap white-box checks against profile_core_native.o.
 (def main () -> i64 (!io !fs-ro !ffi !try)

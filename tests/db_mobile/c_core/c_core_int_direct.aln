@@ -340,7 +340,7 @@
               (app (h/tamper-applied)))
           (h/clear-tamper-mode)
           (tf/chk-ok chk (fx> app 0) "defopen: tampered checkpoint cutover hook actually mutated segment")
-          (tf/chk-ok chk (fx= bck -6) "defopen: tampered checkpoint cutover fails closed with ADM_ERR_CORRUPT")
+          (tf/chk-ok chk (fx= bck -7) "defopen: tampered checkpoint cutover fails closed with ADM_ERR_PERSIST_FAILED")
           (tf/chk-ok chk (= (h/read-disk-max-manifest-gen ed-dir) (+ gen-ckpt 1))
                      "defopen: failed checkpoint cutover published ZERO manifest bump"))
         (tf/chk-ok chk (fx= (c-db-close db) 0) "defopen: close after failed checkpoint"))

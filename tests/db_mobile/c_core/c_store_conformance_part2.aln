@@ -524,7 +524,7 @@
                           (= (c-hc-seq 1 p2) 7) (= (c-hc-seq 1 p3) 0) (= (c-hc-seq 1 p4) 0))
                  "w2a: seq name parsers")
       (tf/xfree p1) (tf/xfree p2) (tf/xfree p3) (tf/xfree p4))
-    (tf/chk-ok chk (and (fx= (c-hc-err 0 0) 0) (fx= (c-hc-err 0 110) -10) (fx= (c-hc-err 0 99999) -6)
+    (tf/chk-ok chk (and (fx= (c-hc-err 0 0) 0) (fx= (c-hc-err 0 110) -10) (fx= (c-hc-err 0 99999) -2) (fx= (c-hc-err 0 914) -6)
                         (fx= (c-hc-err 1 703) -1) (fx= (c-hc-err 1 705) -11) (fx= (c-hc-err 1 706) -6)
                         (fx= (c-hc-abi -2) -1) (fx= (c-hc-abi -7) -13) (fx= (c-hc-abi -9999) -16)
                         (fx= (c-hc-err 3 -19) -19) (fx= (c-hc-err 3 -20) -18) (fx= (c-hc-err 3 -104) -11))

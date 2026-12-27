@@ -93,7 +93,7 @@
 
 ;; Edges 83..: seal results, envelope routes, checked ADMQ capacities and step/pass directions.
 (def- seal-edges () -> (list (vec int))
-  (list (vec 6 11 0 0 0) (vec 6 11 1 0 -6) (vec 6 11 -3 0 -19) (vec 6 10 33 32 0)
+  (list (vec 6 11 0 0 0) (vec 6 11 1 0 -2) (vec 6 11 -3 0 -19) (vec 6 10 33 32 0)
         (vec 6 10 0 32 -13) (vec 6 8 -7 32 -18) (vec 6 8 33 32 -13) (vec 6 8 32 32 0)
         (vec 6 8 31 32 0) (vec 6 0 31 32 -6) (vec 6 0 32 32 0) (vec 6 0 33 32 -13)
         (vec 7 8 1 1 0 1 -1) (vec 7 8 1 1 0 0 25) (vec 7 8 2 3669952 1 1 3669976)
@@ -107,7 +107,10 @@
         (vec 8 0 3 16777151 16777216) (vec 8 0 0 -1 -11) (vec 8 0 -1 0 -11)
         (vec 9 0 0 1 0 0 1 2) (vec 9 0 1 3670016 0 0 2 1) (vec 9 1 0 0 1 2 0 1)
         (vec 9 0 -1 1 0 0) (vec 9 0 2 1 0 0) (vec 9 0 0 0 0 0) (vec 9 0 0 3670017 0 0)
-        (vec 9 1 0 0 -1 0) (vec 9 0 0 1 0 -1) (vec 9 0 0 1 0 0 0)))
+        (vec 9 1 0 0 -1 0) (vec 9 0 0 1 0 -1) (vec 9 0 0 1 0 0 0)
+        ;; The keys of a segment (3) or log (5, 7) are proved: another suite (-1) or id (-6) is damage, a tag (-7) is not.
+        (vec 6 3 -6 32 -6) (vec 6 3 -1 32 -6) (vec 6 5 -6 32 -6) (vec 6 7 -6 32 -6) (vec 6 3 -7 32 -18)
+        (vec 6 1 -6 32 -19) (vec 6 10 -1 32 -17)))
 
 ;; Negative and null-output requests must leave both direction words unchanged.
 (def- directions-ok ((p int) (x (vec int))) -> bool !ffi

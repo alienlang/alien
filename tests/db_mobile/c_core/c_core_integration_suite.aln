@@ -33,7 +33,7 @@
     (let ((sh (ffi-read-ptr osh 0)))
       (tf/chk-ok chk (fx= (c-db-prof sh) 1) "reject-check: profile_core_native level == 1")
       (ffi-write-i32 (c-sh-st sh) flt-off 2)
-      (tf/chk-ok chk (and (fx= (c-db-open sh db-name 1 odb ow od) -12) (= (ffi-read-ptr odb 0) 0))
+      (tf/chk-ok chk (and (fx= (c-db-open sh db-name 1 odb ow od) -17) (= (ffi-read-ptr odb 0) 0))
                  "profile_core_native fails closed with unsupported-profile on search-indexed DB")
       (tf/chk-ok chk (and (fx= (c-sh-rslots sh) 0) (= (c-sh-rbytes sh) 0))
                  "reject-check: open failure released all reservations")

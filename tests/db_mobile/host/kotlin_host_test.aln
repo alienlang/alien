@@ -81,6 +81,7 @@ import kotlinx.coroutines.withTimeout
  * thread than the one that made its shell is recorded in `faults` and fails. As in the real layer, a checkpoint can be
  * cancelled from any thread, and also when its database has just been closed. A name is LOCKED while it is open.
  * Opens of \"a\" are writable, those of \"ro\" are degraded, and \"gone\" does not exist.
+ * An open of \"status-6\" gives the status -6, and so on.
  */
 object Fake {
   val log = ArrayList<String>()
@@ -123,7 +124,7 @@ object Fake {
   @Synchronized private fun open(args: Array<out Any?>): Long {
     opened = args.drop(1).dropLast(1).map { if (it is ByteArray) it.toList() else it }
     val name = args[1] as String
-    val status = if (name == \"gone\") -3 else if (dbs.values.any { it.second == name }) AlienDBStatus.LOCKED.code else 0
+    val status = if (name == \"gone\") -3 else if (name.startsWith(\"status\")) name.drop(6).toInt() else if (dbs.values.any { it.second == name }) AlienDBStatus.LOCKED.code else 0
     intArrayOf(status, if (name == \"a\") 1 else 0, if (name == \"ro\") 1 else 0).copyInto(args.last() as IntArray)
     if (status != 0) return 0L
     dbs[++next] = args[0] as Long to name
@@ -261,6 +262,12 @@ suspend fun opens(label: String, native: List<Any?>, open: suspend (AlienDB, Str
   need(fails { open(db, \"gone\") }?.status == AlienDBStatus.NOT_FOUND, \"$label: a failed open\")
   need(open(db, \"ro\") == AlienDBOpenResult(false, true, 42L), \"$label: result of a degraded open\")
   need(fails { open(db, \"a\") }?.status == AlienDBStatus.LOCKED, \"$label: a second open\")
+  db.closeDatabase()
+  for ((i, want) in (coreStatuses + \"IO\").withIndex()) {
+    val got = fails { open(db, \"status${-1 - i}\") }?.status?.name
+    need(got == want, \"$label: status ${-1 - i} reads as $got\")
+  }
+  need(open(db, \"a\").writable, \"$label: after opens that failed\")
   db.shutdown()
 }
 
@@ -280,6 +287,11 @@ suspend fun allOpens() {
   Fake.reset()
   opens(\"open with default options\", listOf(true, 0, 0, 0, null)) { db, name -> db.open(name, OpenOptions()) }
 }
+
+/** What the C core says about an open, from -1 on. Only one of them says that the files are damaged. */
+val coreStatuses = (\"BAD_ARG BAD_RECORD NOT_FOUND EXISTS LOCKED CORRUPT PERSIST_FAILED DURABILITY_UNAVAILABLE DURABILITY_DEGRADED QUOTA_FULL \" +
+  \"CAPACITY_EXCEEDED UNSUPPORTED_PLATFORM POISONED UNKNOWN_OUTCOME DURABILITY_LOST IO UNSUPPORTED_PROFILE AUTH_FAILED WRONG_KEY BUSY \" +
+  \"UNMAP_FAILED\").split(\" \")
 
 /** Every caller of shutdown and close waits for the one teardown, so that the database can be opened again at once. */
 suspend fun joinedTeardown(first: suspend (AlienDB) -> Unit) = withTimeout(20_000) {
