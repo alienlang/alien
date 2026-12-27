@@ -315,7 +315,8 @@
     (close-notify-sent bool) (scrubbed bool) (invalidated bool)
     (hs-bytes-claimed i64) (app-bytes-written i64) (last-err str)
     (port-v2 (res/Option TlsSansIoPortV2)) (ctx-v2 (res/Option TlsCryptoCtx))
-    (rx-records-used i64))
+    (rx-records-used i64)
+    (after-ccs bool))
 
   ;; Result of TlsSansIoFeedCiphertext (always returns updated/scrubbed state even when err-code != "").
   (struct TlsFeedOutcome
@@ -487,7 +488,7 @@
       tx-q next-rid tx-used (tlssansiostate-tx-record-limit st) upd-owed ku-sent
       cn-sent scrubbed inv hs-claimed app-written err
       (tlssansiostate-port-v2 st) (tlssansiostate-ctx-v2 st)
-      (tlssansiostate-rx-records-used st)))
+      (tlssansiostate-rx-records-used st) (tlssansiostate-after-ccs st)))
 
   ;; Update v2 crypto context, tx-record-limit, and rx-records-used on an existing TlsSansIoState.
   (def- state-with-v2 ((st TlsSansIoState) (ctx-opt (res/Option TlsCryptoCtx))
@@ -509,7 +510,7 @@
       (tlssansiostate-close-notify-sent st) (tlssansiostate-scrubbed st)
       (tlssansiostate-invalidated st) (tlssansiostate-hs-bytes-claimed st)
       (tlssansiostate-app-bytes-written st) (tlssansiostate-last-err st)
-      (tlssansiostate-port-v2 st) ctx-opt rx-used))
+      (tlssansiostate-port-v2 st) ctx-opt rx-used (tlssansiostate-after-ccs st)))
 
   ;; Validate TlsSansIoConfig invariants and profile/grant-cap-tls match before opening a session.
   (def- config-ok-p ((cfg TlsSansIoConfig) (grant-cap-tls i64) (profile i64)
@@ -670,7 +671,7 @@
                    (TLS-PHASE-CH-SENT) nil nil nil nil (res/None)
                    "" "" nil nil (list ch-chunk) 2
                    0 tx-lim nil 0 nil nil nil 0 0 ""
-                   (res/None) (res/None) 0))))))
+                   (res/None) (res/None) 0 nil))))))
 
   ;; Open a live native TLS 1.3 sans-I/O session backed by an affine TlsSansIoPortV2 provider.
   ;; Enforces config-ok-p (including allow-t1-ca), backing buffers, 32 B seed, and per-suite AEAD
@@ -711,7 +712,7 @@
                            (TLS-PHASE-CH-SENT) nil nil nil nil (res/None)
                            "" "" nil nil (list ch-chunk) 2
                            0 tx-lim nil 0 nil nil nil 0 0 ""
-                           (res/Some port-v2) (res/Some ctx0) 0)))))))))))
+                           (res/Some port-v2) (res/Some ctx0) 0 nil)))))))))))
 
   ;; Legacy v2-test compatibility ONLY: open a session against v1 TlsSansIoPort.
   ;; All production/live v3 entrypoints strictly require TlsSansIoPortV2 (open-with-port-v2).
@@ -800,7 +801,9 @@
                            (TLS-FEED-OK)))
              (progn (tls-v2-scrub-ctx! pv2 ctx-r) (res/Err e))))
           ((TlsProgress pr)
-           (let* ((ctx1 (tlsprogressres-ctx pr))
+           ;; Only progress ends the wait for the message that a dropped ChangeCipherSpec came before.
+           (let* ((st (tlssansiostate-with-after-ccs st nil))
+                  (ctx1 (tlsprogressres-ctx pr))
                   (eff-lim (tls-v2-effective-limit ctx1))
                   (st-lim (min2 (tlssansiostate-tx-record-limit st) eff-lim)))
              (cond
@@ -955,29 +958,35 @@
                                              (tlscryptoctx-rx-seq ctx1))
                               (TLS-FEED-OK)))))))))))
 
-  ;; True iff rec-bytes is the exact 6-byte RFC 8446 §D.4 compatibility ChangeCipherSpec record (14 03 03 00 01 01).
+  ;; True iff rec-bytes is the 6-byte RFC 8446 Section D.4 compatibility ChangeCipherSpec record (14 vv vv 00 01 01). Its
+  ;; version is ignored (RFC 8446 Section 5.1).
   (def- valid-compat-ccs-p ((rec-bytes str)) -> bool
     (and (fx= (len rec-bytes) 6)
          (fx= (byte rec-bytes 0) 20)
-         (fx= (byte rec-bytes 1) 3)
-         (fx= (byte rec-bytes 2) 3)
          (fx= (byte rec-bytes 3) 0)
          (fx= (byte rec-bytes 4) 1)
          (fx= (byte rec-bytes 5) 1)))
 
+  ;; Drop one RFC 8446 Section D.4 compatibility ChangeCipherSpec during the handshake: at most one before each handshake
+  ;; message and none inside a fragmented one. Malformed, surplus and post-handshake ones fail closed with ERR_NET_PROTO.
+  ;; Records after the close_notify of the peer never come here: they are ignored, whatever they are.
+  (def- drop-compat-ccs ((st TlsSansIoState) (rec-bytes str)) -> (res/Result (pair TlsSansIoState i64) str)
+    (if (and (fx= (tlssansiostate-phase st) (TLS-PHASE-CH-SENT))
+             (valid-compat-ccs-p rec-bytes)
+             (not (tlssansiostate-after-ccs st))
+             (match (tlssansiostate-ctx-v2 st)
+               ((res/Some ctx) (fx= (tlscryptoctx-hs-frag-len ctx) 0))
+               ((res/None) t)))
+      (res/Ok (cons (tlssansiostate-with-after-ccs st t) (TLS-FEED-OK)))
+      (res/Err "ERR_NET_PROTO")))
+
   ;; Dispatch one complete wire record in affine TlsSansIoPortV2 mode.
-  ;; Accepts ONLY the exact 6-byte RFC 8446 §D.4 compatibility ChangeCipherSpec during handshake
-  ;; (rejecting malformed or post-handshake CCS fail-closed with ERR_NET_PROTO).
   (def- process-record-v2 ((st TlsSansIoState) (pv2 TlsSansIoPortV2) (rec-type i64)
                            (rec-bytes str) (fresh-time abi/NetTimeInterval))
     -> (res/Result (pair TlsSansIoState i64) str)
     (cond
       ((tlssansiostate-auth-eof st) (res/Ok (cons st (TLS-FEED-AUTH-EOF))))
-      ((fx= rec-type (REC-CCS))
-       (if (and (fx= (tlssansiostate-phase st) (TLS-PHASE-CH-SENT))
-                (valid-compat-ccs-p rec-bytes))
-         (res/Ok (cons st (TLS-FEED-OK)))
-         (res/Err "ERR_NET_PROTO")))
+      ((fx= rec-type (REC-CCS)) (drop-compat-ccs st rec-bytes))
       (t
        (match (tlssansiostate-ctx-v2 st)
          ((res/None) (res/Err "ERR_STATE"))
@@ -1002,11 +1011,7 @@
          ;; RFC 8446 Section 6.1: ignore any data/records arriving after authenticated close_notify.
          ((tlssansiostate-auth-eof st)
           (res/Ok (cons st (TLS-FEED-AUTH-EOF))))
-         ((fx= rec-type (REC-CCS))
-          (if (and (fx= (tlssansiostate-phase st) (TLS-PHASE-CH-SENT))
-                   (valid-compat-ccs-p rec-bytes))
-            (res/Ok (cons st (TLS-FEED-OK)))
-            (res/Err "ERR_NET_PROTO")))
+         ((fx= rec-type (REC-CCS)) (drop-compat-ccs st rec-bytes))
          ((fx= rec-type (REC-HANDSHAKE))
           (if (not (fx= (tlssansiostate-phase st) (TLS-PHASE-CH-SENT)))
             (res/Err "ERR_NET_PROTO")

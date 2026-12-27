@@ -174,6 +174,7 @@
     (cond
       ((prov-ctx-wiped-p ctx) (prov-mk-fatal opts ctx out-sp "ERR_STATE"))
       ((equal pay "HS-BAD-TAG") (prov-mk-fatal opts ctx out-sp "ERR_TLS_BAD_RECORD_MAC"))
+      ((equal pay "HS-MORE") (tls/TlsRetryable ctx "ERR_NEED_MORE"))
       ((equal pay "HS-FRAG-1")
        (let ((ctx1 (tls/make-tlscryptoctx
                      (tls/tlscryptoctx-ctx-id ctx) 0 0 0
@@ -959,6 +960,31 @@
          (ok (chk (and (equal (tls/tlsfeedoutcome-err-code fo-bccs) "ERR_NET_PROTO")
                        (equal (tls/tlsfeedoutcome-err-code fo-pccs) "ERR_NET_PROTO"))
                   "3-LLM: malformed and post-handshake ChangeCipherSpec rejected with ERR_NET_PROTO" ok))
+         ;; One ChangeCipherSpec before a handshake message is dropped; a second one in a row is refused, also in a later call.
+         (fo-c1 (tls/tls-sans-io-feed-ciphertext st0-05 good-ccs 6 nil iv))
+         (fo-c2 (tls/tls-sans-io-feed-ciphertext (tls/tlsfeedoutcome-state fo-c1) good-ccs 6 nil iv))
+         (fo-c3 (tls/tls-sans-io-feed-ciphertext st0-05 (cat good-ccs good-ccs) 12 nil iv))
+         (fo-c4 (tls/tls-sans-io-feed-ciphertext (tls/tlsfeedoutcome-state fo-c1) (enc-rec 23 "HS-OK") 10 nil iv))
+         (ok (chk (and (equal (tls/tlsfeedoutcome-err-code fo-c1) "")
+                       (equal (tls/tlsfeedoutcome-err-code fo-c2) "ERR_NET_PROTO")
+                       (tls/tlssansiostate-scrubbed (tls/tlsfeedoutcome-state fo-c2))
+                       (equal (tls/tlsfeedoutcome-err-code fo-c3) "ERR_NET_PROTO")
+                       (fx= (tls/tlsfeedoutcome-status fo-c4) (tls/TLS-FEED-HANDSHAKE-DONE)))
+                  "v2: one ChangeCipherSpec before a handshake message is dropped, a second one is ERR_NET_PROTO + scrub" ok))
+         ;; A provider that asks for more input has not taken a message yet, so it stays at one. One that has made progress may
+         ;; see the next one.
+         (more (cat good-ccs (enc-rec 23 "HS-MORE")))
+         (part (cat good-ccs (enc-rec 23 "HS-FRAG-1") good-ccs (enc-rec 23 "HS-FRAG-2")))
+         (fo-m1 (tls/tls-sans-io-feed-ciphertext st0-05 more (len more) nil iv))
+         (fo-m2 (tls/tls-sans-io-feed-ciphertext (tls/tlsfeedoutcome-state fo-m1) good-ccs 6 nil iv))
+         (fo-m3 (tls/tls-sans-io-feed-ciphertext (tls/tlsfeedoutcome-state fo-m1) (enc-rec 23 "HS-OK") 10 nil iv))
+         (fo-m4 (tls/tls-sans-io-feed-ciphertext st0-05 part (len part) nil iv))
+         (ok (chk (and (equal (tls/tlsfeedoutcome-err-code fo-m1) "")
+                       (equal (tls/tlsfeedoutcome-err-code fo-m2) "ERR_NET_PROTO")
+                       (tls/tlssansiostate-scrubbed (tls/tlsfeedoutcome-state fo-m2))
+                       (fx= (tls/tlsfeedoutcome-status fo-m3) (tls/TLS-FEED-HANDSHAKE-DONE))
+                       (fx= (tls/tlsfeedoutcome-status fo-m4) (tls/TLS-FEED-HANDSHAKE-DONE)))
+                  "v2: only progress of the provider allows the next ChangeCipherSpec, not ERR_NEED_MORE" ok))
          ;; (c) rx-plaintext high-water backpressure bounds buffered plaintext (pauses at >= 32 KiB)
          (ses-bp (open-ready-v2-session port 10 iv))
          (pt16 (cat "APP:" (mk-rep-str 65 16380 (strbuf-new 16380))))
