@@ -29,6 +29,23 @@
       ((not (null (sys-stat p2))) p2)
       (t p1))))
 
+;; A fuzz run with no work must reject the invocation before reporting a verdict.
+(def r12-fuzz-rejects-empty (afuzz args) (!io !exec)
+  (let ((r (sys-exec (append (list "timeout" "20" afuzz "--count" "0" "--jit-batch" "0") args) "")))
+    (if (and (fx= (car r) 2) (fx>= (string-find (cat (nth 1 r) (nth 2 r)) "no fuzz cases requested" 0) 0))
+      t
+      (progn (print-err "empty fuzz run:" args r) nil))))
+
+;; Check empty invocations through both the default and opt-in command paths.
+(def r12-fuzz-empty-check () (!io !fs-ro !exec)
+  (let* ((afuzz (r12-find-tool "alien-fuzz"))
+         (serial (r12-fuzz-rejects-empty afuzz (list "--jobs" "1")))
+         (parallel (r12-fuzz-rejects-empty afuzz (list "--jobs" "2")))
+         (t18 (r12-fuzz-rejects-empty afuzz (list "--family" "t18a")))
+         (t21 (r12-fuzz-rejects-empty afuzz (list "--family" "t21c")))
+         (parse (r12-fuzz-rejects-empty afuzz (list "--family" "t18a" "--parse-only"))))
+    (and serial parallel t18 t21 parse)))
+
 ;; Run all live CLI & fuzzer hardening checks inside a private temp directory.
 (def main () (!io !fs-ro !fs-rw !exec !try)
   (let* ((alien (r12-find-tool "alien"))
@@ -138,4 +155,5 @@
              (fx>= (string-find asm-txt "output aliases" 0) 0)
              (not (null asm-st))
              (fx> (nth 0 asm-st) 1000000)
-             (not (fx= (at asm-hdr 0) 127)))))))
+             (not (fx= (at asm-hdr 0) 127)))
+        (r12-fuzz-empty-check)))))

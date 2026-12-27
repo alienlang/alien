@@ -1057,9 +1057,12 @@
              (if (get raw-cfg "help")
                (xaf-print-help)
                (let ((rerr (xaf-t18-validate-raw-cfg raw-cfg parse-only)))
-                 (if (not (null rerr))
-                   (progn (print rerr) 1)
-                   (let ((cfg0 (put (xaf-fill-defaults raw-cfg) "family" fam)))
-                     (if parse-only
-                       (xaf-t18-run-parse-only cfg0 t0)
-                       (xaf-t18-run-diff cfg0 t0)))))))))))))
+                 (cond
+                   ((not (null rerr)) (progn (print rerr) 1))
+                   ((and (not (get raw-cfg "self-test")) (equal (get raw-cfg "count") 0))
+                    (progn (print "alien-fuzz: error: no fuzz cases requested") 2))
+                   (t
+                    (let ((cfg0 (put (xaf-fill-defaults raw-cfg) "family" fam)))
+                      (if parse-only
+                        (xaf-t18-run-parse-only cfg0 t0)
+                        (xaf-t18-run-diff cfg0 t0))))))))))))))
