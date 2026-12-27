@@ -7,46 +7,43 @@ function fail(message, code = 1) {
   console.error('[FAIL] wasm ' + message);
   process.exit(code);
 }
-if (mode === '--probe-relaxed' && args.length === 1) {
-  const dot = new Uint8Array([
-    0x00,0x61,0x73,0x6d,0x01,0x00,0x00,0x00,0x01,0x08,0x01,0x60,0x03,0x7b,0x7b,0x7b,
-    0x01,0x7b,0x03,0x02,0x01,0x00,0x0a,0x0d,0x01,0x0b,0x00,0x20,0x00,0x20,0x01,0x20,
-    0x02,0xfd,0x93,0x02,0x0b,
-  ]);
-  process.exit(WebAssembly.validate(dot) ? 0 : 1);
-}
-if (mode === '--expect-invalid' && args.length === 2) {
-  if (WebAssembly.validate(fs.readFileSync(cPath))) fail('module unexpectedly validated on this engine');
-  console.log('[PASS] engine cleanly rejected relaxed-SIMD module via WebAssembly.validate');
-  process.exit(0);
-}
+if (mode === '--validate' && args.length === 2) process.exit(WebAssembly.validate(fs.readFileSync(cPath)) ? 0 : 3);
 const replay = mode === '--replay';
 if (replay ? args.length < 5 || args.length > 8 : mode !== '--dual' || args.length < 4) {
-  fail('usage: wasm_harness.js --dual|--replay C ALN IN [ARG|COUNT [MAX [EXP [ARG]]]]', 2);
+  fail('usage: wasm_harness.js --dual|--replay C ALN IN [ARG|COUNT [MAX [- [ARG]]]]', 2);
 }
 const reps = replay ? Number(extra) : 1;
 const max = replay && maxArg !== undefined && maxArg !== '-' ? Number(maxArg) : 4096;
 if (!Number.isSafeInteger(reps) || reps < 1 || !Number.isSafeInteger(max) || max < 2048) {
   fail('replay count (>= 1) or maxPages (>= 2048) invalid', 2);
 }
-const want = replay && expected !== undefined && expected !== '-' ? fs.readFileSync(expected, 'utf8') : null;
+if (replay && expected !== undefined && expected !== '-') fail('replay expected output belongs to the Alien caller', 2);
 const arg = new TextEncoder().encode(((replay ? replayArg : extra) || '') + '\0');
 if (arg.length > 256) fail('CLI argument exceeds 255 bytes', 2);
 const memory = new WebAssembly.Memory({ initial: replay ? max : 2048, maximum: max });
 const decoder = new TextDecoder();
-let stdout, stderr;
+let stdout, stderr, fnBase = 0;
 function write(fd, ptr, len) {
   const text = decoder.decode(new Uint8Array(memory.buffer, ptr, Number(len)));
-  if (!replay || fd === 2) (fd === 2 ? process.stderr : process.stdout).write(text);
+  if (!replay) (fd === 2 ? process.stderr : process.stdout).write(text);
   if (replay && fd === 2) stderr += text;
   if (replay && fd !== 2) stdout += text;
   return len;
 }
 function load(path, imports) {
   const mod = new WebAssembly.Module(fs.readFileSync(path));
-  return new WebAssembly.Instance(mod, { env: { memory, write, ...imports } }).exports;
+  return new WebAssembly.Instance(mod, { env: { memory, write, ...imports, hx_fn_base: () => fnBase } }).exports;
 }
 const c = load(cPath, {}), a = load(aPath, c);
+// Alien calls C kernels through its own table, so append the C module functions after the
+// entries Alien reserved and let hx_fn_base report where they landed. Null slots stay null.
+const ct = c.__indirect_function_table, at = a.__indirect_function_table;
+if (at && !ct) fail('harness: C module does not export its function table');
+if (at) {
+  fnBase = at.length;
+  at.grow(ct.length);
+  for (let i = 0; i < ct.length; i++) if (ct.get(i)) at.set(fnBase + i, ct.get(i));
+}
 a.alien_lib_init();
 if (typeof c.hx_stack_low !== 'function') fail('harness: missing hx_stack_low export');
 if (typeof a.alien_wasm_alloc !== 'function') fail('harness: missing alien_wasm_alloc export');
@@ -66,28 +63,39 @@ if (data && data.length > c.hx_wasm_capacity()) fail('input file is larger than 
 if (data) new Uint8Array(memory.buffer, buf, data.length).set(data);
 new Uint8Array(memory.buffer, argPtr, arg.length).set(arg);
 const run = () => Number(a.aln_wasm_run_arg(argPtr, BigInt(data ? data.length : -1)));
+// An uncaught Alien trap (a null tier slot, say) returns the export sentinel and records its
+// message here, so exit 0 alone never proves the call ran to the end.
+function lastError() {
+  const ptr = typeof a.alien_last_error === 'function' ? a.alien_last_error() >>> 0 : 0;
+  if (!ptr) return '';
+  const bytes = new Uint8Array(memory.buffer), nul = bytes.indexOf(0, ptr);
+  return decoder.decode(bytes.subarray(ptr, Math.min(nul < 0 ? bytes.length : nul, ptr + 4096))).trim();
+}
 if (!replay) {
   process.exitCode = run();
+  const err = lastError();
+  if (err) { console.error('[FAIL] wasm harness: Alien recorded an uncaught error: ' + err); process.exitCode = 1; }
 } else {
   if (typeof a.wasm_alloc_live !== 'function') fail('replay: missing wasm_alloc_live export');
-  const size = memory.buffer.byteLength;
-  let first;
+  // Raw calls only: [initial bytes, [exit, live, bytes, stdout, stderr]...]. Alien judges them.
+  // A failing call ends the set, because the instance may not be fit to call again.
+  const size = memory.buffer.byteLength, records = [];
   for (let i = 0; i < reps; i++) {
     stdout = stderr = '';
-    const rc = run(), label = `replay #${i}`;
-    if (rc !== 0) {
-      fail(`${label} exit ${rc} stdout=${stdout.trim().slice(0, 400)} stderr=${stderr.trim().slice(0, 400)}`);
+    let rc;
+    try {
+      rc = run();
+      if (lastError()) throw new Error('Alien recorded an uncaught error: ' + lastError());
+    } catch (e) {
+      // Keep the evidence a trap would otherwise bury: this call's output, then the finished ones.
+      console.error('replay call ' + (i + 1) + ' stdout:\n' + stdout + 'replay call ' + (i + 1) + ' stderr:\n' + stderr);
+      console.error('replay finished records: ' + JSON.stringify([size, records]));
+      console.error('[FAIL] wasm replay call ' + (i + 1) + ' trapped: ' + (e && e.message ? e.message : e));
+      process.exitCode = 1;
+      break;
     }
-    const live = Number(a.wasm_alloc_live());
-    if (live !== 0) fail(`${label} leaked ${live} B`);
-    if (memory.buffer.byteLength !== size) fail(`${label} mem growth: ${size} -> ${memory.buffer.byteLength}`);
-    if (!stdout) fail('replay produced empty output');
-    if (/\[FAIL\]|ERR:/.test(stdout) || /\[FAIL\]|ERR:/.test(stderr)) fail(`${label} captured failure output`);
-    if (i === 0) first = stdout;
-    if (stdout !== first) fail(`${label} output drift`);
-    if (want !== null && stdout !== want) fail(`${label} verdict mismatch vs expected`);
+    records.push([rc, Number(a.wasm_alloc_live()), memory.buffer.byteLength, stdout, stderr]);
+    if (rc !== 0) break;
   }
-  const tag = want === null && first.indexOf('\n') === first.length - 1 ? ` [${first.trim()}]` : '';
-  const desc = reps === 1 ? '1 call' : `${reps} identical calls`;
-  console.log(`[PASS] wasm replay: ${desc}, live=0 B, 0 B linear growth (${size} B)${tag}`);
+  if (!process.exitCode) console.log(JSON.stringify([size, records]));
 }

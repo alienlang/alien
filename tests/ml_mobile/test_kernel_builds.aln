@@ -1091,9 +1091,27 @@
       (progn (print "[PASS] wasm opcode audit canary: f32x4.relaxed_madd and padded LEB128 fd 85 82 00 caught") 0)
       (progn (print-err "[FAIL] wasm opcode audit canary did not flag relaxed_madd or padded LEB128") 1))))
 
+;; The relaxed objects with the CPU object replaced, in their original order.
+(def- replace-cpu ((objs (list str)) (obj str)) -> (list str)
+  (cond ((null objs) (error "dispatch canary: no CPU object"))
+        ((s/ends-with (car objs) "ampk_cpu.c.o") (cons obj (cdr objs)))
+        (t (cons (car objs) (replace-cpu (cdr objs) obj)))))
+
+;; A relaxed module whose selector returns wasm_simd128, run with that same wrong expectation.
+;; The artifact decides what gets audited, so the run has to fail cleanly rather than pass.
+(def- dispatch-double-fault ((eng str) (drv str) (aw str) (l (vec any)) (dw str)) -> i64 (!io !exec)
+  (if (not (fx= (at l 0) 0))
+    (progn (print-err (cat "[FAIL] dispatch double-fault canary compile: " (at l 2))) 1)
+    (let ((r (sh/exec-cmd (list eng drv "--dual" dw aw "-" "wasm_simd128") "")))
+      (if (and (fx= (at r 0) 1) (s/contains (at r 2) "[FAIL] dispatch:"))
+        (progn (print "[PASS] dispatch double-fault canary: a relaxed artifact still faces the relaxed audit") 0)
+        (progn (print-err (cat "[FAIL] dispatch double-fault canary survived (rc="
+                               (cat (str (at r 0)) (cat "): " (cat (at r 1) (at r 2)))))) 1)))))
+
 ;; Run dispatch_test and 15-replay for one wasm engine across SIMD128 and (when supported) Relaxed-SIMD.
-(def- run-wasm-disp-eng ((eng str) (drv str) (aw str) (l1 (vec any)) (dw-s str) (l2 (vec any)) (dw-r str))
-  -> i64 (!io !exec)
+(def- run-wasm-disp-eng ((eng str) (drv str) (aw str) (l1 (vec any)) (dw-s str) (l2 (vec any)) (dw-r str)
+                         (l3 (vec any)) (dw-m str))
+  -> i64 (!io !fs !fs-ro !exec)
   (let* ((en (sh/basename eng))
          (one (lambda ((tag str) (l (vec any)) (dw str) (arg str)) -> i64
                 (let ((f (fenv-report (cat "dispatch test wasm32 " (cat tag (cat " " en))) l
@@ -1102,8 +1120,8 @@
                            (fenv-report (cat "dispatch replay wasm32 " (cat tag (cat " " en))) l
                                         (list eng drv "--replay" dw aw "-" "15" "2048" "-" arg)) 0)))))
          (f1 (one "simd128" l1 dw-s "wasm_simd128"))
-         (has-rel (fx= (at (sh/exec-cmd (list eng drv "--probe-relaxed") "") 0) 0))
-         (f2 (if has-rel (one "relaxed" l2 dw-r "wasm_relaxed")
+         (has-rel (tc/wasm-relaxed-p eng drv dw-s))
+         (f2 (if has-rel (fx+ (one "relaxed" l2 dw-r "wasm_relaxed") (dispatch-double-fault eng drv aw l3 dw-m))
                (skip (cat "dispatch test wasm32 relaxed " (cat en ": engine lacks WebAssembly relaxed SIMD"))))))
     (fx+ f1 f2)))
 
@@ -1140,20 +1158,30 @@
                      (append (s/split-ws "--gc-sections --strip-all --compress-relocations -O2")
                        (pref-exp (s/split-ws (bytes-concat
                          (list "hx_wasm_buffer hx_wasm_capacity hx_wasm_arg_buffer hx_scratch_base"
-                               " hx_scratch_cap hx_stack_low dt_target_kind"
+                               " hx_scratch_cap hx_stack_low __indirect_function_table"
                                " dt_scalar_tier dt_detect_feats dt_select_detected dt_select_forced"
                                " ampk_find_tier dt_tier_supported dt_sym_count dt_sym_name dt_sym_addr"
-                               " hx_ptr_width hx_quant hx_dot_f32 hx_dot_qa hx_dot_l3 hx_dot_l1 hx_dot_mt"
-                               " dt_dot_q8_4r dt_dot_q8_l2_rg"
-                               " dt_dot_qk_mt dt_dot_qk_4r")))))))
+                               " hx_ptr_width hx_dot_f32 hx_dot_qa hx_dot_l3 hx_typed_calls hx_quant hx_dot_l1 hx_dot_mt")))))))
              (dw-s (cat dir "/dispatch-simd.wasm")) (dw-r (cat dir "/dispatch-rel.wasm"))
              (l1 (if (fx= (at ca 0) 0)
                    (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-s do-s mem) sc-w32 s-ob))) "") ca))
              (l2 (if (fx= (at l1 0) 0)
                    (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-r do-r mem) sc-w32 r-ob))) "") l1))
+             (mut-src (cat dir "/dispatch-cpu-mutant.c")) (mut-obj (cat dir "/dispatch-cpu-mutant.o"))
+             (mut-text (tc/mutate-source (read-file "ext/ml_mobile/ampk_cpu.c")
+                                         "#define AMPK_DEF_TIER ampk_tier_wasm_relaxed"
+                                         "#define AMPK_DEF_TIER ampk_tier_wasm"))
+             (_mw (write-file mut-src (or mut-text (error "dispatch canary: the selector source drifted"))))
+             (cm (if (fx= (at l2 0) 0)
+                   (sh/exec-cmd (cons cl (append base (list "-Oz" "-msimd128" "-DAMPK_WASM_RELAXED_BUILD"
+                                                            mut-src "-o" mut-obj))) "") l2))
+             (dw-m (cat dir "/dispatch-rel-mutant.wasm"))
+             (l3 (if (fx= (at cm 0) 0)
+                   (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-m do-r mem) sc-w32
+                                                              (replace-cpu r-ob mut-obj)))) "") cm))
              (drv (input-of "wasm-driver")))
-        (fx+ (if (null nd) 0 (run-wasm-disp-eng nd drv aw l1 dw-s l2 dw-r))
-             (if (null bn) 0 (run-wasm-disp-eng bn drv aw l1 dw-s l2 dw-r)))))))
+        (fx+ (if (null nd) 0 (run-wasm-disp-eng nd drv aw l1 dw-s l2 dw-r l3 dw-m))
+             (if (null bn) 0 (run-wasm-disp-eng bn drv aw l1 dw-s l2 dw-r l3 dw-m)))))))
 
 ;; Prefix every symbol name with "--export=".
 (def- pref-exp ((xs (list str))) -> (list str) (if (null xs) nil (cons (cat "--export=" (car xs)) (pref-exp (cdr xs)))))
@@ -1305,7 +1333,7 @@
                1)))))
 
 ;; One guard_test run per tier (argv prefix pre, the tier appended); requires stdout to name the requested tier.
-(def- guard-tiers ((label str) (c (vec any)) (pre (list str)) (tiers (list str))) -> i64 (!io !exec)
+(def- guard-tiers ((label str) (c (vec any)) (pre (list str)) (tiers (list str))) -> i64 (!io !fs-ro !exec)
   (if (null tiers)
     0
     (let* ((tier (car tiers))
@@ -1313,7 +1341,7 @@
       (fx+ r (guard-tiers label c pre (cdr tiers))))))
 
 ;; One native fenv_test run per tier; requires stdout to name the requested tier.
-(def- fenv-native-tiers ((name str) (c (vec any)) (bin str) (tiers (list str))) -> i64 (!io !exec)
+(def- fenv-native-tiers ((name str) (c (vec any)) (bin str) (tiers (list str))) -> i64 (!io !fs-ro !exec)
   (if (null tiers)
     0
     (let ((tier (car tiers)))
@@ -1397,7 +1425,7 @@
 (def- fenv-report-want ((label str) (c (vec any)) (argv (list str)) (extra str)) -> i64 (!io !fs-ro !exec)
   (if (not (fx= (at c 0) 0))
     (progn (print-err (cat "[FAIL] " (cat label (cat " compile: " (at c 2))))) 1)
-    (let* ((r (sh/exec-cmd argv ""))
+    (let* ((r (if (s/contains label "replay") (tc/wasm-replay argv 15 "") (sh/exec-cmd argv "")))
            (want (cond ((s/contains label "replay") "[PASS] wasm replay")
                        ((s/contains label "dispatch") "[PASS] dispatch")
                        ((s/contains label "guard") "[PASS] guard") (t "[PASS] fenv"))))

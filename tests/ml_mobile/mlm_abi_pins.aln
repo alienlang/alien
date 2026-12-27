@@ -12,13 +12,14 @@
   ;; jni adds the rows that need jni.h.
   (struct Probe (target str) (lang str) (order str) (jni bool))
 
-  ;; A constant's value; a type's size; a field's offset and width; upper bounds on a type's size and alignment; a
+  ;; A constant's value; a type's size; a field's offset and width; fields that share an exact C type; upper bounds on a type's size and alignment; a
   ;; nonzero constant; the byte order; the width of uintptr_t; and a section's largest size, its header plus
   ;; (entry bytes . entry count constant) for each table.
   (data Row
     (Const (name str) (value i64))
     (Size (ty str) (bytes i64))
     (Field (ty str) (path str) (off i64) (width i64))
+    (FieldTypes (ty str) (fields (list str)) (field-ty str))
     (MaxSize (ty str) (bytes i64))
     (MaxAlign (ty str) (bytes i64))
     (Nonzero (name str))
@@ -151,6 +152,28 @@
     (list (cons "struct JNINativeInterface_"
                 "1856 NewStringUTF 1336 8 GetDirectBufferAddress 1840 8 GetDirectBufferCapacity 1848 8")))
 
+  ;; Exact types of the fields Alien reads or calls itself. A typedef name would not do here, because the
+  ;; typedef could change under a call that still spells the old signature.
+  (def- type-rows () -> (list Row)
+    (list (FieldTypes "ampk_fenv_saved" (list "control" "status") "uint64_t")
+          (FieldTypes "ampk_tier" (list "quant_a8_32" "quant_a8_256")
+                      "int (*)(const float *, size_t, uint8_t *)")
+          (FieldTypes "ampk_tier" (list "dot_q8_0_l1" "dot_q4_0_l1")
+                      "void (*)(const uint8_t *, const uint8_t *, const uint8_t *, size_t, float *)")
+          (FieldTypes "ampk_tier" (list "dot_q8_0_l1_mt" "dot_q4_0_l1_mt" "dot_q8_0_l2" "dot_q4_0_l2")
+                      "void (*)(const uint8_t *, const uint8_t *, const uint8_t *const *, size_t, size_t, float *)")
+          (FieldTypes "ampk_tier" (list "dot_q8_0_4r")
+                      "void (*)(const uint8_t *, size_t, const uint8_t *, size_t, float *)")
+          (FieldTypes "ampk_tier" (list "dot_q8_0_l2_rg")
+                      (cat "void (*)(const uint8_t *, const uint8_t *, size_t, size_t, size_t, "
+                           "const uint8_t *const *, size_t, size_t, float *)"))
+          (FieldTypes "ampk_tier" (list "dot_q4_k_mt" "dot_q6_k_mt")
+                      (cat "void (*)(const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *const *, "
+                           "size_t, size_t, float *)"))
+          (FieldTypes "ampk_tier" (list "dot_q4_k_4r" "dot_q6_k_4r")
+                      (cat "void (*)(const uint8_t *, size_t, size_t, const uint8_t *, size_t, size_t, size_t, "
+                           "const uint8_t *const *, size_t, size_t, float *)"))))
+
   ;; Storage that Alien sizes by an upper bound, and the three largest sections.
   (def- bound-rows () -> (list Row)
     (list (MaxSize "ampk_xxh64_state" 80) (MaxAlign "ampk_xxh64_state" 8) (MaxAlign "ampk_fenv_saved" 8)
@@ -191,7 +214,7 @@
     (let ((wasm (equal (probe-target p) "wasm32")) (status (const-rows (s/split-ws (string-join (status-consts) " ")) nil)))
       (if (equal (probe-order p) "ampk_numerics.h") status
         (let* ((consts (const-rows (s/split-ws (string-join (append (format-consts) (runtime-consts)) " "))
-                                   (append (bound-rows) status)))
+                                   (append (type-rows) (append (bound-rows) status))))
                (common (struct-rows (fixed-structs)
                                     (tier-rows (s/split-ws (tier-slots)) 0 (if wasm 4 8)
                                                (cons (PointerBits (if wasm 32 64)) (cons (Size "uintptr_t" (if wasm 4 8)) consts)))))
@@ -206,6 +229,16 @@
   (def- table-terms ((ts (list (pair i64 str)))) -> str
     (if (null ts) "" (cat " + " (str (car (car ts))) " * " (cdr (car ts)) (table-terms (cdr ts)))))
 
+  ;; Exact-type terms for fields, joined so one negated row still has to fail as a whole.
+  (def- type-terms ((ty str) (fields (list str)) (field-ty str) (lang str)) -> str
+    (if (null fields)
+      "1"
+      (let ((f (car fields)))
+        (cat (if (equal lang "c++")
+               (cat "std::is_same<decltype(((" ty " *)0)->" f "), " field-ty ">::value")
+               (cat "__builtin_types_compatible_p(__typeof__(((" ty " *)0)->" f "), " field-ty ")"))
+             (if (null (cdr fields)) "" (cat " && " (type-terms ty (cdr fields) field-ty lang)))))))
+
   ;; One row as a C or C++ constant expression.
   (def- render-row ((r Row) (lang str)) -> str
     (match r
@@ -213,6 +246,7 @@
       ((Size ty n) (cat "sizeof(" ty ") == " (str n)))
       ((Field ty path off w)
        (cat "offsetof(" ty ", " path ") == " (str off) " && sizeof(((" ty " *)0)->" path ") == " (str w)))
+      ((FieldTypes ty fields field-ty) (type-terms ty fields field-ty lang))
       ((MaxSize ty n) (cat "sizeof(" ty ") <= " (str n)))
       ((MaxAlign ty n) (cat (if (equal lang "c++") "alignof(" "_Alignof(") ty ") <= " (str n)))
       ((Nonzero name) (cat name " != 0"))
@@ -242,5 +276,5 @@
   ;; The source text of a probe.
   (def probe-text ((p Probe) (negate bool)) -> str
     (bytes-concat
-      (append (includes (append (if (probe-jni p) (list "fenv.h" "jni.h") nil) (list "stddef.h" "stdint.h")))
+      (append (includes (append (if (probe-jni p) (list "fenv.h" "jni.h") nil) (append (list "stddef.h" "stdint.h") (if (equal (probe-lang p) "c++") (list "type_traits") nil))))
               (append (headers p) (render (rows p) (probe-lang p) negate nil))))))

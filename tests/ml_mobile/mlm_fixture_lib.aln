@@ -709,9 +709,9 @@
 
   ;; Run 15 same-instance Wasm replays under a fixed 128 MiB cap and assert expected verdicts + 0 B growth.
   (def- run-wasm-replay ((suite str) (label str) (eng str) (driver str) (wasm str) (aw str)
-                         (slice str) (exp-file str)) -> i64 (!io !exec)
-    (let* ((cmd (list eng driver "--replay" wasm aw slice "15" "2048" exp-file))
-           (r (sh/exec-cmd cmd "")))
+                         (slice str) (exp-file str)) -> i64 (!io !fs-ro !exec)
+    (let* ((cmd (list eng driver "--replay" wasm aw slice "15" "2048" "-"))
+           (r (tc/wasm-replay cmd 15 exp-file)))
       (if (fx= (at r 0) 0)
         (progn
           (print
@@ -725,7 +725,7 @@
 
   ;; Run full verdicts + 15-replay check for one JS engine (node or bun).
   (def- run-wasm-eng ((suite str) (label str) (eng (? str)) (c (vec any)) (drv str)
-                      (wasm str) (aw str) (fix str) (rslice (pair str str)) (want (list str))) -> i64 (!io !exec)
+                      (wasm str) (aw str) (fix str) (rslice (pair str str)) (want (list str))) -> i64 (!io !fs-ro !exec)
     (if (null eng)
       (tc/skip (bytes-concat (list suite " checkers wasm32 under " label ": " label " not found")))
       (fx+ (tc/compare-verdicts suite (cat "wasm32 under " label) c (list eng drv "--dual" wasm aw fix) want)
@@ -765,11 +765,11 @@
             "  (export-c \"aln_wasm_run_arg\" run-arg ((ap c-ptr) (flen i64)) -> i64))\n")))
 
   ;; Run 25/40/55 MiB Alien-heap sentinel replay probes on one JS engine against fixed 256 MiB memory.
-  (def- run-wasm-sentinel-mbs ((label str) (eng str) (drv str) (wasm str) (sw str) (mbs (list str))) -> i64 (!io !exec)
+  (def- run-wasm-sentinel-mbs ((label str) (eng str) (drv str) (wasm str) (sw str) (mbs (list str))) -> i64 (!io !fs-ro !exec)
     (if (null mbs)
       0
       (let* ((mb (car mbs))
-             (r (sh/exec-cmd (list eng drv "--replay" wasm sw "-" "1" "4096" "-" mb) ""))
+             (r (tc/wasm-replay (list eng drv "--replay" wasm sw "-" "1" "4096" "-" mb) 1 ""))
              (want (cat "ok=" (cat mb " bad=0")))
              (f (if (and (fx= (at r 0) 0) (s/contains (at r 1) want))
                   0

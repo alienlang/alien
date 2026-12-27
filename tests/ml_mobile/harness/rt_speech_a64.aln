@@ -69,13 +69,13 @@
 (def- f32-00125 () -> i64 983815946)
 
 ;; Fill n deterministic PCM samples into dst via exact fenv-bracketed binary32 scale 0.00125f.
-(def- fill-det-pcm ((dst int) (i i64) (n i64) (s i64)) -> i64 !ffi
+(def- fill-det-pcm ((scratch int) (dst int) (i i64) (n i64) (s i64)) -> i64 !ffi
   (if (fx>= i n)
     0
     (let* ((ns (a/lcg32 s))
            (v (fx- (fxand (fxshr ns 16) 1023) 512)))
-      (ffi-write-i32 dst (fx* i 4) (a/c-scale-f32 v (f32-00125)))
-      (fill-det-pcm dst (fx+ i 1) n ns))))
+      (ffi-write-i32 dst (fx* i 4) (a/c-scale-f32 scratch v (f32-00125)))
+      (fill-det-pcm scratch dst (fx+ i 1) n ns))))
 
 ;; Greedy-decode 4 tokens into dec4; returns true on all AMPK_OK.
 (def- decode4-greedy ((m int) (cfg int) (dec4 int) (i i64)) -> bool !ffi
@@ -95,14 +95,14 @@
          (v4 (a/c-buf-alloc 4))
          (h-lg (a/c-buf-alloc 8))
          (h-kv (a/c-buf-alloc 8))
-         (h-mk (a/c-buf-alloc 8))
+         (h-mk (a/c-buf-alloc 8)) (scratch (a/c-fenv-scratch))
          (rc
            (cond
              ((or (fx<= aw 0) (fx> aw 4096)) (progn (print-err "[FAIL] aw out of range") 1))
-             ((or (= hdr 0) (= dec4 0) (= cfg 0) (= st 0) (= v4 0) (= h-lg 0) (= h-kv 0) (= h-mk 0))
+             ((or (= hdr 0) (= dec4 0) (= cfg 0) (= st 0) (= v4 0) (= h-lg 0) (= h-kv 0) (= h-mk 0) (= scratch 0))
               (progn (print-err "[FAIL] alloc") 1))
              ((let ((ps (ffi-ptr-add pcm (fx- 16384 (fx* aw 4)))))
-                (fill-det-pcm ps 0 aw 324508639)
+                (fill-det-pcm scratch ps 0 aw 324508639)
                 (not (fx= (x-audio-encode m ps aw 0) 0)))
               (progn (print-err "[FAIL] enc") 1))
              ((let ((nh (whisper-hdr m nil nil hdr 8))) (or (fx<= nh 0) (not (fx= (a/c-prefill m hdr nh) 0))))
@@ -119,20 +119,20 @@
                      (p2 (bytes-concat (list ":" (a/hex64-buf h-mk) ":" d0 "," d1 "," d2 "," d3))))
                 (print (cat p1 p2))
                 0)))))
-    (a/c-free-bufs (list (cons h-mk 8) (cons h-kv 8) (cons h-lg 8) (cons v4 4) (cons st 128) (cons cfg 48)))
+    (a/c-free-bufs (list (cons scratch 28) (cons h-mk 8) (cons h-kv 8) (cons h-lg 8) (cons v4 4) (cons st 128) (cons cfg 48)))
     (a/c-free-guarded (list (cons dec4 16) (cons hdr 32)))
     rc))
 
 ;; Execute 100 Silero VAD steps feeding probability bits into XXH64 state st; returns true on all AMPK_OK.
-(def- vad-100 ((m int) (pcm int) (st int) (bits4 int) (i i64)) -> bool !ffi
+(def- vad-100 ((scratch int) (m int) (pcm int) (st int) (bits4 int) (i i64)) -> bool !ffi
   (if (fx>= i 100)
     t
     (let ((seed (fxand (fx+ 2654435769 (fx* i 7919)) 4294967295)))
-      (fill-det-pcm pcm 0 512 seed)
+      (fill-det-pcm scratch pcm 0 512 seed)
       (if (fx= (x-vad-step m pcm bits4 0) 0)
         (progn
           (a/c-xxh-update st bits4 4)
-          (vad-100 m pcm st bits4 (fx+ i 1)))
+          (vad-100 scratch m pcm st bits4 (fx+ i 1)))
         nil))))
 
 ;; Run 100 VAD steps + reset + 100 repeat steps and assert identical XXH64 signature.
@@ -141,16 +141,16 @@
          (st (a/c-buf-alloc 128))
          (bits4 (a/c-buf-alloc 4))
          (h1 (a/c-buf-alloc 8))
-         (h2 (a/c-buf-alloc 8))
+         (h2 (a/c-buf-alloc 8)) (scratch (a/c-fenv-scratch))
          (rc
            (cond
-             ((or (= st 0) (= bits4 0) (= h1 0) (= h2 0)) (progn (print-err "[FAIL] alloc") 1))
-             ((progn (a/c-xxh-init st) (not (vad-100 m ps st bits4 0))) (progn (print-err "[FAIL] vad") 1))
+             ((or (= st 0) (= bits4 0) (= h1 0) (= h2 0) (= scratch 0)) (progn (print-err "[FAIL] alloc") 1))
+             ((progn (a/c-xxh-init st) (not (vad-100 scratch m ps st bits4 0))) (progn (print-err "[FAIL] vad") 1))
              ((progn (a/c-xxh-final st h1) (not (fx= (x-vad-reset m 0) 0))) (progn (print-err "[FAIL] vad reset") 1))
-             ((progn (a/c-xxh-init st) (not (vad-100 m ps st bits4 0))) (progn (print-err "[FAIL] vad2") 1))
+             ((progn (a/c-xxh-init st) (not (vad-100 scratch m ps st bits4 0))) (progn (print-err "[FAIL] vad2") 1))
              ((progn (a/c-xxh-final st h2) (not (a/eq-u64-buf h1 h2))) (progn (print-err "[FAIL] vad repeat") 1))
              (t (print (cat "[PASS] a64-vad sig=" (a/hex64-buf h1))) 0))))
-    (a/c-free-bufs (list (cons h2 8) (cons h1 8) (cons bits4 4) (cons st 128)))
+    (a/c-free-bufs (list (cons scratch 28) (cons h2 8) (cons h1 8) (cons bits4 4) (cons st 128)))
     rc))
 
 ;; Exercise optional Whisper prompt-header branches and null-model mask-hash zeroing on AArch64 scratch buffers.
@@ -237,30 +237,30 @@
 (def- run-check-fpcr () -> i64 (!io !ffi)
   (let* ((pcm (a/c-guarded 2048))
          (st (a/c-buf-alloc 128))
-         (out8 (a/c-buf-alloc 8))
+         (out8 (a/c-buf-alloc 8)) (scratch (a/c-fenv-scratch))
          (want-w "4ac72a394015630d")
          (want-v "86e22d61734b1252")
          (hostile 29360128)
          (rc
            (cond
-             ((or (= pcm 0) (= st 0) (= out8 0)) (progn (print-err "[FAIL] speech fpcr alloc") 1))
+             ((or (= pcm 0) (= st 0) (= out8 0) (= scratch 0)) (progn (print-err "[FAIL] speech fpcr alloc") 1))
              ((not (check-whisper-hdr-branches st out8)) (progn (print-err "[FAIL] a64 whisper hdr self-check") 1))
              ((not (check-role-bounds)) (progn (print-err "[FAIL] a64 role bounds self-check") 1))
              (t
-              (let* ((orig (a/c-fpcr-get))
-                     (_ (fill-det-pcm pcm 0 512 324508639))
+              (let* ((orig (a/c-fpcr-get scratch))
+                     (_ (fill-det-pcm scratch pcm 0 512 324508639))
                      (hw-def (a/hash-buf-hex st out8 pcm 2048))
-                     (_ (fill-det-pcm pcm 0 512 2654435769))
+                     (_ (fill-det-pcm scratch pcm 0 512 2654435769))
                      (hv-def (a/hash-buf-hex st out8 pcm 2048))
-                     (_ (a/c-fpcr-set hostile))
-                     (_ (fill-det-pcm pcm 0 512 324508639))
-                     (fpcr-w (a/c-fpcr-get))
+                     (_ (a/c-fpcr-set scratch hostile))
+                     (_ (fill-det-pcm scratch pcm 0 512 324508639))
+                     (fpcr-w (a/c-fpcr-get scratch))
                      (hw-rz (a/hash-buf-hex st out8 pcm 2048))
-                     (_ (fill-det-pcm pcm 0 512 2654435769))
-                     (fpcr-v (a/c-fpcr-get))
+                     (_ (fill-det-pcm scratch pcm 0 512 2654435769))
+                     (fpcr-v (a/c-fpcr-get scratch))
                      (hv-rz (a/hash-buf-hex st out8 pcm 2048))
-                     (_ (a/c-fpcr-set orig))
-                     (restored-fpcr (a/c-fpcr-get)))
+                     (_ (a/c-fpcr-set scratch orig))
+                     (restored-fpcr (a/c-fpcr-get scratch)))
                 (cond
                   ((not (and (equal hw-def want-w) (equal hw-rz want-w)))
                    (progn (print-err (cat "[FAIL] a64 whisper pcm digest " (cat hw-def (cat "/" hw-rz)))) 1))
@@ -271,7 +271,7 @@
                   (t
                    (print (bytes-concat (list "[PASS] a64-speech-fpcr w512=" hw-rz " v512=" hv-rz " fpcr-restored=1")))
                    0)))))))
-    (a/c-free-bufs (list (cons out8 8) (cons st 128)))
+    (a/c-free-bufs (list (cons scratch 28) (cons out8 8) (cons st 128)))
     (a/c-guarded-free pcm 2048)
     rc))
 

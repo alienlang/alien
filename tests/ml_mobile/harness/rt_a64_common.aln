@@ -4,7 +4,7 @@
 (module rt_a64_common
   (export
     c-guarded c-guarded-free c-free-guarded c-buf-alloc c-buf-free c-free-bufs c-find-tier c-tier-valid
-    c-tier-self-check c-fpcr-get c-fpcr-set
+    c-tier-self-check c-fenv-scratch c-fpcr-get c-fpcr-set
     c-scale-f32 c-slab-new c-slab-free c-open-pkg c-meta32 c-meta32-self-check c-reopen-self-check
     c-xxh-init c-xxh-update c-xxh-final c-prefill c-decode c-reset c-append
     c-logits-hash c-kv-hash hash-buf-hex
@@ -35,11 +35,12 @@
             ((m c-ptr) (r1 c-ptr) (meta-end u64) (err c-ptr)) -> i32)
   (extern-c x-init-roles "ampk_init_roles" ((m c-ptr) (err c-ptr)) -> i32)
 
-  ;; Tier symbols, FPCR access and the fenv-bracketed scale in tests/ml_mobile/harness/mlm_a64_bridge.c.
+  ;; Canonical tier symbols from mlm_a64_bridge.c, and the exported FP-environment entries. The
+  ;; saved pair is ampk_fenv_saved, whose offsets, widths and types mlm_abi_pins.aln pins.
   (extern-c x-tier-canon "a64_tier_canon" ((kind i32)) -> c-ptr)
-  (extern-c x-fpcr-get "a64_fpcr_get" () -> u32)
-  (extern-c x-fpcr-set "a64_fpcr_set" ((v u32)) -> void)
-  (extern-c x-scale-f32 "a64_scale_f32" ((v i32) (scale-bits u32)) -> u32)
+  (extern-c x-fenv-read "ampk_fenv_read" ((control c-ptr) (status c-ptr)) -> void)
+  (extern-c x-fenv-leave "ampk_fenv_leave" ((saved c-ptr)) -> void)
+  (extern-c x-fenv-call "ampk_fenv_call" ((f (c-fn ((ctx c-ptr)) -> i32)) (ctx c-ptr)) -> i32)
 
   ;; Allocate bytes ending flush against a trailing PROT_NONE guard page.
   (def c-guarded ((n int)) -> int !ffi (x-guarded n))
@@ -179,12 +180,45 @@
           (c-buf-free tmp 176)
           ok))))
 
-  ;; Read raw AArch64 FPCR bits.
-  (def c-fpcr-get () -> i64 !ffi (x-fpcr-get))
-  ;; Write raw AArch64 FPCR bits.
-  (def c-fpcr-set ((v i64)) -> void !ffi (x-fpcr-set v))
+  ;; The 28 bytes every floating-point probe needs: a saved register pair, then a scale context.
+  ;; Callers allocate it once, before they set a hostile FPCR, so restoring one cannot fail.
+  (def c-fenv-scratch () -> int !ffi (x-buf-alloc 28))
+
+  ;; Read raw AArch64 FPCR bits through the exported register reader.
+  (def c-fpcr-get ((p int)) -> i64 !ffi
+    (x-fenv-read p (ffi-ptr-add p 8))
+    (ffi-read-u32 p 0))
+
+  ;; Write raw AArch64 FPCR bits and leave FPSR as it was. ampk_fenv_leave writes only a register
+  ;; that differs from the saved pair, and only integer code runs between the read and that call.
+  (def c-fpcr-set ((p int) (v i64)) -> i64 !ffi
+    (if (or (fx< v 0) (fx> v 4294967295)) (error "a64 FPCR bits out of u32 range") nil)
+    (x-fenv-read p (ffi-ptr-add p 8))
+    (ffi-write-u64 p 0 v)
+    (x-fenv-leave p)
+    0)
+
+  ;; The bracketed scale itself: ctx holds int32 v, finite binary32 scale bits and the result word.
+  ;; Each operand has a 24-bit significand, so their binary64 product is exact and narrowing it
+  ;; inside the bracket gives the binary32 product the C callback computed.
+  (def- scale-cb ((ctx int)) -> i64 !ffi
+    (let* ((v (f32-bits->f64 (f64->f32-bits (f64 (ffi-read-i32 ctx 0)))))
+           (scale (f32-bits->f64 (ffi-read-u32 ctx 4))))
+      (ffi-write-i32 ctx 8 (f64->f32-bits (f64* v scale)))
+      0))
+
   ;; Compute exact binary32 (float)v * f32(scale-bits) inside ampk_fenv_call, returning IEEE u32 bits.
-  (def c-scale-f32 ((v i64) (scale-bits i64)) -> i64 !ffi (x-scale-f32 v scale-bits))
+  ;; Callers pass small integers and finite positive literals; the range checks keep the old C ABI.
+  (def c-scale-f32 ((scratch int) (v i64) (scale-bits i64)) -> i64 !ffi
+    (if (or (fx< v -2147483648) (fx> v 2147483647) (fx< scale-bits 0) (fx> scale-bits 4294967295)
+            (fx= (fxand scale-bits 2139095040) 2139095040))
+      (error "a64 scale outside its int32 and finite binary32 inputs")
+      nil)
+    (let ((p (ffi-ptr-add scratch 16)))
+      (ffi-write-i32 p 0 v)
+      (ffi-write-i32 p 4 scale-bits)
+      (x-fenv-call (ffi-callback scale-cb ((ctx c-ptr)) -> i32) p)
+      (ffi-read-u32 p 8)))
 
   ;; Create the 16-byte owner {mapping, slab capacity} of the one live model mapping; 0 when out of memory.
   (def c-slab-new ((cap i64)) -> int !ffi
