@@ -173,7 +173,10 @@
     (let* ((k (walentry-key e)) (v1 (walentry-v1 e)) (v2 (walentry-v2 e))
            (o1 (fx+ off 18)) (o2 (fx+ o1 tl)) (o3 (fx+ (fx+ o2 4) (len k))) (o4 (fx+ (fx+ o3 4) (len v1)))
            ((u1 !u8-vec) (u8-vec-set-u64 (u8-vec-set-u64 u off (u64-bswap (walentry-term e))) (fx+ off 8) (u64-bswap (walentry-index e))))
-           ((u2 !u8-vec) (u8-vec-copy-str (u8-vec-set-u16 u1 (fx+ off 16) (fxor (fxshl (fxand tl 255) 8) (fxand (fxshr tl 8) 255))) o1 ts)))
+           ((u2 !u8-vec)
+            (if (eq (walentry-tag e) 'put)
+              (u8-vec-set (u8-vec-set-u32 u1 (fx+ off 16) 1970275072) (fx+ off 20) 116)
+              (u8-vec-copy-str (u8-vec-set-u16 u1 (fx+ off 16) (fxor (fxshl (fxand tl 255) 8) (fxand (fxshr tl 8) 255))) o1 ts))))
       (u8-put-str! (u8-put-str! (u8-put-str! u2 o2 k) o3 v1) o4 v2)))
 
   ;; Write WalEntry list es directly into exact-sized !u8-vec u starting at off (single-alloc multi-entry batch encoder).
@@ -221,7 +224,7 @@
          nil))
       (t nil)))
 
-  ;; Inline zero-tuple-alloc WalEntry decoder macro: checks exact end (when exact? is true) before allocating strings/WalEntry.
+  ;; Inline zero-tuple-alloc WalEntry decoder macro: 2 u64be loads + minimal live regs across sub calls.
   (defmacro dec-wal-entry! (s off end exact? noff idx ent on-ok on-err)
     `(let ((s# ,s) (off# ,off) (end# ,end))
        (if (fx> (fx+ off# 18) end#) ,on-err
@@ -408,29 +411,23 @@
                   (Err (cat "fsync-dir failed: " dir)))
                 (Err (cat "rename failed: " tmp " -> " path)))))))))
 
-  ;; Read entire regular file if it exists: only ENOENT (-2) yields (Ok nil); EACCES/ELOOP/EIO/etc fail loudly (uses ACR dirty-I/O read-file).
+  ;; Read entire regular file if it exists: only ENOENT (-2) yields (Ok nil); other errors fail loudly.
   (def- read-optional-file ((path str)) -> (Result (? str) str) (!fs !try)
     (let ((fd (fd-open path 64 0)))
       (cond
         ((fx= fd -2) (Ok nil))
         ((fx< fd 0) (Err (cat "open failed (errno=" (str (fx- 0 fd)) "): " path)))
-        (t
-         (fd-close fd)
-         (let ((r (xa-try (lambda () -> str (read-file path)))))
-           (if (and (vecp r) (eq (at r 0) 'ok))
-             (Ok (at r 1))
-             (Err (cat "read failed: " path))))))))
+        (t (fd-close fd)
+           (let ((r (xa-try (lambda () -> str (read-file path)))))
+             (if (and (vecp r) (eq (at r 0) 'ok)) (Ok (at r 1)) (Err (cat "read failed: " path))))))))
 
   ;; Truncate wal.bin at valid-end bytes and fdatasync so torn trailing bytes are removed cleanly.
   (def- truncate-wal-file ((wal-path str) (valid-end i64)) -> (Result bool str) !fs
     (let ((fd (fd-open wal-path 70 420)))
-      (if (fx< fd 0)
-        (Err (cat "open for truncate failed: " wal-path))
-        (let* ((ok1 (if (fx= valid-end 0)
-                      (and (fx>= (fd-ftruncate fd 0) 0) (pwrite-all fd (wal-header) 0))
+      (if (fx< fd 0) (Err (cat "open for truncate failed: " wal-path))
+        (let* ((ok1 (if (fx= valid-end 0) (and (fx>= (fd-ftruncate fd 0) 0) (pwrite-all fd (wal-header) 0))
                       (fx>= (fd-ftruncate fd valid-end) 0)))
-               (ok2 (and ok1 (fx>= (fd-fdatasync fd) 0)))
-               (_ (fd-close fd)))
+               (ok2 (and ok1 (fx>= (fd-fdatasync fd) 0))) (_ (fd-close fd)))
           (if ok2 (Ok t) (Err (cat "truncate/fsync failed: " wal-path)))))))
 
   ;; ---------------------------------------------------------------------------
@@ -633,11 +630,10 @@
                        (if (fx= idx (fx+ last-idx 1)) (replay-wal-fast hdr1 data b1 rcrc idx (cons ent mlog))
                          (values off prev-crc last-idx mlog))
                        (values off prev-crc last-idx mlog)))
-                    ((or (fx< b1 n) (fx>= (valid-entries-loop data (fx+ b0 5) b1 cnt last-idx) 0))
+                    (t
                      (bind ((rrem i64) (roff i64) (rlast i64) (rmlog (list WalEntry)))
                            (replay-mlog-batch data (fx+ b0 5) b1 cnt last-idx mlog)
-                       (if (fx= rrem 0) (replay-wal-fast hdr1 data b1 rcrc rlast rmlog) (values off prev-crc last-idx mlog))))
-                    (t (values off prev-crc last-idx mlog)))))))))))
+                       (if (fx= rrem 0) (replay-wal-fast hdr1 data b1 rcrc rlast rmlog) (values off prev-crc last-idx mlog)))))))))))))
   ;; Stream monotonic typ=2 frames via replay-wal-fast only when next frame is typ=2; always resumes via direct self-tail-call (O(1) Wasm32 stack!).
   (defmacro replay-wal-next! (hdr data off n crc acc last snap mlog log)
     `(let ((off# ,off) (n# ,n) (crc# ,crc) (acc# ,acc) (last# ,last))
@@ -1025,24 +1021,21 @@
         ((list 'down p _) :when (has pend p) (await-shutdown-all (del pend p) total acks ok))
         ((:after 5000) nil))))
 
-  ;; Dispatcher actor routing each replica's disk operations to its own per-node storage worker so
-  ;; independent replicas execute WAL/meta/snapshot fsyncs concurrently without cross-node serialization.
+  ;; Dispatcher actor routing each replica's disk operations to its own per-node storage worker (selective recv-match!).
   (def- store-dispatch-loop ((data-dir str) (workers (map i64 (pid RaftStoreMsg)))) -> sym (!fs !actors !try)
     (recv-match
-      ((StoreInitNode nid dflt reply-to)
-       (store-dispatch-loop data-dir (dispatch-to-node data-dir workers nid (StoreInitNode nid dflt reply-to))))
-      ((StoreSaveMeta nid term vf voters base-voters reply-to)
-       (store-dispatch-loop data-dir (dispatch-to-node data-dir workers nid (StoreSaveMeta nid term vf voters base-voters reply-to))))
+      ((StoreInitNode nid bv reply-to)
+       (store-dispatch-loop data-dir (dispatch-to-node data-dir workers nid (StoreInitNode nid bv reply-to))))
+      ((StoreSaveMeta nid tm vf vs bv reply-to)
+       (store-dispatch-loop data-dir (dispatch-to-node data-dir workers nid (StoreSaveMeta nid tm vf vs bv reply-to))))
       ((StoreAppend nid entries reply-to)
        (store-dispatch-loop data-dir (dispatch-to-node data-dir workers nid (StoreAppend nid entries reply-to))))
       ((StoreTruncate nid keep-idx reply-to)
        (store-dispatch-loop data-dir (dispatch-to-node data-dir workers nid (StoreTruncate nid keep-idx reply-to))))
-      ((StoreSaveSnap nid term vf voters sidx sterm svoters skv rem reply-to)
-       (store-dispatch-loop data-dir (dispatch-to-node data-dir workers nid (StoreSaveSnap nid term vf voters sidx sterm svoters skv rem reply-to))))
+      ((StoreSaveSnap nid tm vf vs si st sv kv rem reply-to)
+       (store-dispatch-loop data-dir (dispatch-to-node data-dir workers nid (StoreSaveSnap nid tm vf vs si st sv kv rem reply-to))))
       ((StoreCloseNode nid reply-to)
-       (if (has workers nid)
-         (send (get workers nid) (StoreCloseNode nid reply-to))
-         (send reply-to (StoreAck t "")))
+       (if (has workers nid) (send (get workers nid) (StoreCloseNode nid reply-to)) (send reply-to (StoreAck t "")))
        (store-dispatch-loop data-dir workers))
       ((StoreShutdown reply-to)
        (spawn (lambda ()
@@ -1053,6 +1046,9 @@
          nil)
        'stopped)))
 
+  ;; Persistent fold inserting a small list of (k . v) pairs into persistent map acc (zero acc rebuild on sparse matches!).
+  (def- (put-pairs-pers v) ((ps (list (pair i64 v))) (acc (map i64 v))) -> (map i64 v)
+    (if (null ps) acc (put-pairs-pers (cdr ps) (put acc (car (car ps)) (cdr (car ps))))))
   ;; Affine FBIP helper copying contiguous keys [from, to] from src into unique (!map i64 v) acc.
   (def- (map-copy-range-fbip v) ((src (map i64 v)) (from i64) (to i64) (acc (!map i64 v))) -> (map i64 v)
     (let* ((val (get src from)) ((acc1 (!map i64 v)) (if (or (not (null val)) (has src from)) (put acc from val) acc)))
@@ -1062,13 +1058,23 @@
     (let* ((val (get src from)) (acc1 (if (or (not (null val)) (has src from)) (put acc from val) acc)))
       (if (fx= from to) acc1 (map-copy-range-loop src (fx+ from 1) to acc1))))
   ;; Copy entries with key in [from, to] into acc using overflow-safe sparse threshold (span >= ceil(|src|/2)).
+  ;; Uses FBIP map-from-pairs only when matched entries are non-empty and dense (> |acc|/4); empty/sparse matches never rebuild acc.
   (def (map-copy-range v) ((src (map i64 v)) (from i64) (to i64) (acc (map i64 v))) -> (map i64 v)
     (let ((sn (len src)) (an (len acc)))
       (cond
         ((or (fx> from to) (fx= sn 0)) acc)
         ((or (fx< from 0) (fx< to 0) (fx>= (fx- to from) (fxshr (fx+ sn 1) 1)))
-         (if (fx= an 0)
-           (map-from-pairs (map-fold (lambda ((ps (list (pair i64 v))) (k i64) (val v)) -> (list (pair i64 v)) (if (and (fx>= k from) (fx<= k to)) (cons (cons k val) ps) ps)) nil src))
+         (if (fx<= an (fxshl sn 1))
+           (let ((sp (map-fold (lambda ((ps (list (pair i64 v))) (k i64) (val v)) -> (list (pair i64 v))
+                                 (if (and (fx>= k from) (fx<= k to)) (cons (cons k val) ps) ps))
+                       nil src)))
+             (cond
+               ((null sp) acc)
+               ((fx= an 0) (map-from-pairs sp))
+               ((fx<= (fxshl (len sp) 2) an) (put-pairs-pers sp acc))
+               (t (map-from-pairs (map-fold (lambda ((ps (list (pair i64 v))) (k i64) (val v)) -> (list (pair i64 v))
+                                              (cons (cons k val) ps))
+                                    sp acc)))))
            (map-fold (lambda ((a (map i64 v)) (k i64) (val v)) -> (map i64 v) (if (and (fx>= k from) (fx<= k to)) (put a k val) a)) acc src)))
         ((fx= an 0) (map-copy-range-fbip src from to (make-map)))
         ((fx> (fx- to from) an)

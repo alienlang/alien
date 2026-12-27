@@ -319,31 +319,30 @@
   ;; Value-stack slot and linear-memory lane/bulk helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Copies n slots from src to dst (memmove semantics); i32-vec reads avoid BigInt overflow checks and enable __pwf.
+  ;; Copies n slots from src to dst (memmove semantics); typed i32-vec-set enables SIMD, __pwf & compact Wasm32.
   (def move-slots ((st !i32-vec) (src i64) (dst i64) (n i64)) -> !i32-vec
     (cond
       ((or (fx<= n 0) (fx= src dst)) st)
-      ((fx= n 1) (put st dst (i32-vec-ref st src)))
-      ((fx= n 2) (let ((v0 (i32-vec-ref st src)) (v1 (i32-vec-ref st (fx+ src 1)))) (put (put st dst v0) (fx+ dst 1) v1)))
+      ((fx= n 1) (i32-vec-set st dst (i32-vec-ref st src)))
+      ((fx= n 2) (let ((v0 (i32-vec-ref st src)) (v1 (i32-vec-ref st (fx+ src 1))))
+                   (i32-vec-set (i32-vec-set st (fx+ dst 1) v1) dst v0)))
       ((fx< dst src) (move-up st src dst 0 n))
       (t (move-down st src dst (fx- n 1)))))
-  ;; Ascending copy of slots i..n-1 (i32-vec read enables __pwf).
   (def- move-up ((st !i32-vec) (src i64) (dst i64) (i i64) (n i64)) -> !i32-vec
-    (if (fx>= i n) st (move-up (put st (fx+ dst i) (i32-vec-ref st (fx+ src i))) src dst (fx+ i 1) n)))
-  ;; Descending copy of slots i..0 (i32-vec read enables __pwf).
+    (if (fx>= i n) st (move-up (i32-vec-set st (fx+ dst i) (i32-vec-ref st (fx+ src i))) src dst (fx+ i 1) n)))
   (def- move-down ((st !i32-vec) (src i64) (dst i64) (i i64)) -> !i32-vec
-    (if (fx< i 0) st (move-down (put st (fx+ dst i) (i32-vec-ref st (fx+ src i))) src dst (fx- i 1))))
-  ;; Zeroes slots i..n-1.
+    (if (fx< i 0) st (move-down (i32-vec-set st (fx+ dst i) (i32-vec-ref st (fx+ src i))) src dst (fx- i 1))))
+  ;; Zeroes slots i..n-1 (canonical counted -> SIMD + __pwf).
   (def zero-slots ((st !i32-vec) (i i64) (n i64)) -> !i32-vec
-    (if (fx>= i n) st (zero-slots (put st i 0) (fx+ i 1) n)))
+    (if (fx>= i n) st (zero-slots (i32-vec-set st i 0) (fx+ i 1) n)))
   ;; Initializes a frame in the caller. The no-local case avoids a native helper call on every hot frame.
   (defmacro frame-init (st fp nps nls ret cfp)
     `(let* ((base# ,fp) (locals# ,nls) (params# ,nps) (saved# (fx+ base# locals#)) ((buf# !i32-vec) ,st)
             ((z# !i32-vec) (if (fx= params# locals#) buf# (zero-slots buf# (fx+ base# params#) saved#))))
-       (put (put z# saved# ,ret) (fx+ saved# 1) ,cfp)))
-  ;; Copies the first n slots of src into dst (i32-vec read enables __pwf).
+       (i32-vec-set (i32-vec-set z# (fx+ saved# 1) ,cfp) saved# ,ret)))
+  ;; Copies the first n slots of src into dst (canonical counted -> SIMD + __pwf).
   (def copy-slots ((dst !i32-vec) (src i32-vec) (i i64) (n i64)) -> !i32-vec
-    (if (fx>= i n) dst (copy-slots (put dst i (i32-vec-ref src i)) src (fx+ i 1) n)))
+    (if (fx>= i n) dst (copy-slots (i32-vec-set dst i (i32-vec-ref src i)) src (fx+ i 1) n)))
   ;; Copies a frame's global prefix directly, avoiding allocation when there are zero global slots.
   (def globals-prefix ((src i32-vec) (n i64)) -> !i32-vec (copy-slots (i32-vec-make n 0) src 0 n))
   ;; Grows the value stack to hold need slots (doubling, capped at max).
@@ -435,25 +434,26 @@
       ((fx<= nw 0) mem)
       (t (copy-words-down (i32-vec-set mem di (i32-vec-ref mem si)) (fx- di 1) (fx- si 1) (fx- nw 1)))))
 
-  ;; Generates a 5-param zero-spill pipelined 4x counted unaligned word copy loop (overlap-safe up/down, BCE-hoisted!).
+  ;; Generates a 5-param batched-load 4x counted unaligned word copy loop (overlap-safe up/down, zero store-load alias stalls, BCE-hoisted!).
   (defmacro def-shift4 (nm dir bsh rsh)
-    (let ((op (if (fx= dir 0) 'fx+ 'fx-)))
-      (let ((comb (lambda (a b)
-                    (if (fx= dir 0)
-                      `(fxshr (fxshl (fxor (fxshr ,a ,bsh) (fxshl ,b ,rsh)) 29) 29)
-                      `(fxshr (fxshl (fxor (fxshr ,b ,bsh) (fxshl ,a ,rsh)) 29) 29)))))
-        `(def- ,nm ((mem !i32-vec) (di i64) (si i64) (i i64) (nw i64)) -> !i32-vec
-           (if (fx>= i nw) mem
-             (let* ((s (,op si i)) (d (,op di i))
-                    (c0 (fxand (i32-vec-ref mem s) 4294967295))
-                    (c1 (fxand (i32-vec-ref mem (,op s 1)) 4294967295))
-                    ((m1 !i32-vec) (i32-vec-set mem d ,(comb 'c0 'c1)))
-                    (c2 (fxand (i32-vec-ref m1 (,op s 2)) 4294967295))
-                    ((m2 !i32-vec) (i32-vec-set m1 (,op d 1) ,(comb 'c1 'c2)))
-                    (c3 (fxand (i32-vec-ref m2 (,op s 3)) 4294967295))
-                    ((m3 !i32-vec) (i32-vec-set m2 (,op d 2) ,(comb 'c2 'c3)))
-                    (c4 (fxand (i32-vec-ref m3 (,op s 4)) 4294967295)))
-               (,nm (i32-vec-set m3 (,op d 3) ,(comb 'c3 'c4)) di si (fx+ i 4) nw)))))))
+    (let ((op (if (fx= dir 0) 'fx+ 'fx-))
+          (comb (lambda (a b)
+                  (if (fx= dir 0)
+                    `(fxshr (fxshl (fxor (fxshr ,a ,bsh) (fxshl ,b ,rsh)) 29) 29)
+                    `(fxshr (fxshl (fxor (fxshr ,b ,bsh) (fxshl ,a ,rsh)) 29) 29)))))
+      `(def- ,nm ((mem !i32-vec) (di i64) (si i64) (i i64) (nw i64)) -> !i32-vec
+         (if (fx>= i nw) mem
+           (let* ((s (,op si i)) (d (,op di i))
+                  (c0 (fxand (i32-vec-ref mem s) 4294967295))
+                  (c1 (fxand (i32-vec-ref mem (,op s 1)) 4294967295))
+                  (c2 (fxand (i32-vec-ref mem (,op s 2)) 4294967295))
+                  (c3 (fxand (i32-vec-ref mem (,op s 3)) 4294967295))
+                  (c4 (fxand (i32-vec-ref mem (,op s 4)) 4294967295)))
+             (,nm (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set mem d ,(comb 'c0 'c1))
+                                                                     (,op d 1) ,(comb 'c1 'c2))
+                                                        (,op d 2) ,(comb 'c2 'c3))
+                                           (,op d 3) ,(comb 'c3 'c4))
+               di si (fx+ i 4) nw))))))
   (def-shift4 su4-8 0 8 24) (def-shift4 su4-16 0 16 16) (def-shift4 su4-24 0 24 8)
   (def-shift4 sd4-8 1 8 24) (def-shift4 sd4-16 1 16 16) (def-shift4 sd4-24 1 24 8)
 
@@ -482,7 +482,7 @@
       (t (let* ((b (mem-byte (i32-vec-ref mem (fxshr s 2)) s)) (l (i32-vec-ref mem (fxshr d 2))))
            (copy-up (i32-vec-set mem (fxshr d 2) (wr-lane-lo l b (fxand d 3) 1)) (fx+ d 1) (fx+ s 1) (fx- n 1))))))
 
-  ;; Copies n bytes ending before d+n from those before s+n, downward (non-overlap >=16B -> copy-up; 4x aligned / 4x+1w shifted).
+  ;; Copies n bytes ending before d+n from those before s+n, downward (chunks non-overlapping tail blocks via copy-up!).
   (def copy-down ((mem !i32-vec) (d i64) (s i64) (n i64)) -> !i32-vec
     (cond
       ((fx<= n 0) mem)
@@ -522,21 +522,21 @@
               ((m1 !i32-vec) (fill-words-canon mem wi (fx+ wi nw) w)))
          (if (fx= rem 0) m1 (fill-mem m1 (fx+ d (fxshl nw 2)) b rem))))
       (t (let ((l (i32-vec-ref mem (fxshr d 2))))
-           (fill-mem (put mem (fxshr d 2) (wr-lane-lo l b (fxand d 3) 1)) (fx+ d 1) b (fx- n 1))))))
+           (fill-mem (i32-vec-set mem (fxshr d 2) (wr-lane-lo l b (fxand d 3) 1)) (fx+ d 1) b (fx- n 1))))))
 
-  ;; 4-word (16 B/iter) word-indexed string-to-memory copy (zero u64->i64/fixnump + high-offset-first BCE + __pwf!).
+  ;; 4-word (16 B/iter) word-indexed string-to-memory copy (static i32-range shift proves zero rt_err_i32_rng checks + __pwf!).
   (def- init-words-up ((mem !i32-vec) (di i64) (s str) (o i64) (nw i64)) -> !i32-vec
     (cond
       ((fx>= nw 4)
-       (let ((w3 (s32 (bytes-u32-at s (fx+ o 12))))
-             (w2 (s32 (bytes-u32-at s (fx+ o 8))))
-             (w1 (s32 (bytes-u32-at s (fx+ o 4))))
-             (w0 (s32 (bytes-u32-at s o))))
+       (let ((w3 (fxshr (fxshl (bytes-u32-at s (fx+ o 12)) 29) 29))
+             (w2 (fxshr (fxshl (bytes-u32-at s (fx+ o 8)) 29) 29))
+             (w1 (fxshr (fxshl (bytes-u32-at s (fx+ o 4)) 29) 29))
+             (w0 (fxshr (fxshl (bytes-u32-at s o) 29) 29)))
          (init-words-up
            (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set mem (fx+ di 3) w3) (fx+ di 2) w2) (fx+ di 1) w1) di w0)
            (fx+ di 4) s (fx+ o 16) (fx- nw 4))))
       ((fx> nw 0)
-       (init-words-up (i32-vec-set mem di (s32 (bytes-u32-at s o))) (fx+ di 1) s (fx+ o 4) (fx- nw 1)))
+       (init-words-up (i32-vec-set mem di (fxshr (fxshl (bytes-u32-at s o) 29) 29)) (fx+ di 1) s (fx+ o 4) (fx- nw 1)))
       (t mem)))
 
   ;; Copies n bytes of string s from offset o into memory at d (4-word u32 fast path when 4-byte aligned).
@@ -550,7 +550,7 @@
               ((m1 !i32-vec) (init-words-up mem (fxshr d 2) s o nw)))
          (if (fx= rem 0) m1 (init-mem m1 (fx+ d adv) s (fx+ o adv) rem))))
       (t (let ((l (i32-vec-ref mem (fxshr d 2))))
-           (init-mem (put mem (fxshr d 2) (wr-lane-lo l (byte s o) (fxand d 3) 1)) (fx+ d 1) s (fx+ o 1) (fx- n 1))))))
+           (init-mem (i32-vec-set mem (fxshr d 2) (wr-lane-lo l (byte s o) (fxand d 3) 1)) (fx+ d 1) s (fx+ o 1) (fx- n 1))))))
 
   ;; New memory of lanes capacity holding the first n lanes of mem.
   (def grow-mem ((mem !i32-vec) (lanes i64) (n i64)) -> !i32-vec
