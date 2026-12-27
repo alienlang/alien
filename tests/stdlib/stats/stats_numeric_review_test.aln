@@ -111,6 +111,14 @@
          (equal (s/gamma-cdf 0.0 0.5 1e200) (res/Ok 0.0))
          (equal (s/gamma-cdf 1e200 1e308 1e-200) (res/Ok 1.0)))))
 
+;; Gamma(1/2) has P(z) = erf(sqrt(z)), so the tiny quantile is pi*p^2/4 times scale.
+(def review-gamma-quantile-underflow () -> bool
+  (and (relative (s/gamma-ppf 1e-200 0.5 1e300) 7.853981633974483e-101 2e-13)
+       (relative (s/gamma-ppf 1e-160 0.5 1e300) 7.853981633974484e-21 2e-13)
+       (equal (s/gamma-ppf 1e-250 0.5 1.0) (res/Ok 0.0))
+       (let ((p (bits->f64 1)))
+         (equal (s/gamma-ppf p 1.0 1e300) (res/Ok (f64* p 1e300))))))
+
 ;; T-tests only need second moments, even when fourth moments of finite data overflow.
 (def review-t-scale () -> bool
   (let ((x (f64-vec-from-list (list 1e80 2e80 3e80 4e80)))
@@ -914,6 +922,7 @@
     ((not (review-beta-large)) (error "large-beta normalization"))
     ((not (review-gamma-large)) (error "large-gamma transition"))
     ((not (review-gamma-argument-underflow)) (error "gamma CDF unit-scale argument underflow"))
+    ((not (review-gamma-quantile-underflow)) (error "gamma quantile underflow before scaling"))
     ((not (review-t-scale)) (error "unneeded higher moments in t-test"))
     ((not (review-radius-underflow)) (error "KD radius underflow"))
     ((not (review-kmeans-budget)) (error "k-means iteration budget"))
