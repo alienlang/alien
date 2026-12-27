@@ -391,7 +391,7 @@
                   (cond
                     ((if (fx< now-u 0) (revoked-p st u (streamattachgrant-epoch g) s) (fx> now-u (streamattachgrant-expires-at-unix g)))
                      (cons (map-del (car acc) tok) (cdr acc)))
-                    ((if (fx> uid 0) (fx= u uid) (and (fx<= u 0) (equal s sid))) (cons (car acc) (fx+ (cdr acc) 1)))
+                    ((if (fx> uid 0) (fx= u uid) (and (fx<= u 0) (ct/ct-eq s sid))) (cons (car acc) (fx+ (cdr acc) 1)))
                     (t acc))))
       (cons (brokerst-grants st) 0) (brokerst-grants st)))
 
