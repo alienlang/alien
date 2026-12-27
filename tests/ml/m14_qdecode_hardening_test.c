@@ -202,21 +202,19 @@ void qh_fast(RtQdLlamaSpec *s, int64_t *dd, uint64_t *kv, int32_t *meta, int64_t
     RtQdLlamaLayer *l = &s->layers[0];
     l->norm1_w = DATA(dd[19]); l->norm2_w = DATA(dd[28]);
     l->fq = l->fo = l->fg = l->fd = RT_QD_Q8_0;
-    l->qw_q = DATA(dd[20]); l->sc_q = DATA(dd[21]); l->qw_k = DATA(dd[22]); l->sc_k = DATA(dd[23]);
-    l->qw_v = DATA(dd[24]); l->sc_v = DATA(dd[25]); l->qw_o = DATA(dd[26]); l->sc_o = DATA(dd[27]);
-    l->qw_g = DATA(dd[29]); l->sc_g = DATA(dd[30]); l->qw_u = DATA(dd[31]); l->sc_u = DATA(dd[32]);
-    l->qw_d = DATA(dd[33]); l->sc_d = DATA(dd[34]);
+    const int64_t w[7] = {20, 22, 24, 26, 29, 31, 33};
+    for (int i = 0; i < 7; ++i) { l->qw[i] = DATA(dd[w[i]]); l->sc[i] = DATA(dd[w[i] + 1]); }
     l->k_pool = DATA(kv[0]); l->v_pool = DATA(kv[1]); memcpy(&l->attn_scale, &scale, 4);
     RtQdFastCtx ctx = {
-        .sp=s, .tier=rt_qd_tier(), .meta=meta, .meta_width=s->width, .n_steps=steps, .out_toks=tokens,
-        .nb_d=1, .nb_ff=1, .pq=1, .pk=1, .qkv_tot=3, .ff_pairs=1, .kv_stride=s->bs * s->hd,
+        .sp=s, .tier=rt_qd_tier(), .meta=meta, .out_toks=tokens, .meta_bytes=24,
+        .dm={.nb_d=1, .nb_ff=1, .pq=1, .pk=1, .qkv_tot=3, .ff_pairs=1, .kv_stride=s->bs * s->hd},
         .sctx={.v=s->v, .n_pos=s->n_pos, .width=s->width, .meta_width=s->width, .bs=s->bs,
-               .min_blocks=s->min_num_blocks},
+               .min_blocks=s->min_num_blocks, .n_steps=steps},
         .b={.x=(float[32]){0}, .h=(float[32]){0}, .r=(float[32]){0}, .q=(float[32]){0},
             .att=(float[32]){0}, .k=(float[32]){0}, .v=(float[32]){0}, .mlp=(float[32]){0},
             .logits=(float[18]){0}, .kv_undo=(float[64]){0},
-            .qa_d=(int8_t[32]){0}, .da_d=(float[4]){0}, .corr_d=(int32_t[4]){0},
-            .qa_ff=(int8_t[32]){0}, .da_ff=(float[4]){0}, .corr_ff=(int32_t[4]){0}}
+            .row_d={.q=(int8_t[32]){0}, .d=(float[4]){0}, .corr=(int32_t[4]){0}},
+            .row_ff={.q=(int8_t[32]){0}, .d=(float[4]){0}, .corr=(int32_t[4]){0}}}
     };
     rt_pool_init(&st->pool);
     rt_pool_run(&st->pool, threads, rt_qd_llama_fast_worker, &ctx);
