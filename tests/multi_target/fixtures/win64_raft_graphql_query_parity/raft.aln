@@ -1,0 +1,337 @@
+;;; Raft cases for win64_raft_graphql_query_parity_test.aln: seeded cluster simulations, single steps and wire frames.
+
+(import result :as res)
+(import rgq_out :as o)
+(import store.raft :as rf)
+(import store.raft_log :as rl)
+(import store.raft_sim :as sim)
+(import str :as s)
+
+;; A simulated cluster and the transcript of its ticks, last line first.
+(struct Run (c sim/SimCluster) (out (list str)))
+
+;; ---- Text forms ----
+
+;; A list of numbers.
+(def- ints ((xs (list i64))) -> str (cat "[" (ints-onto xs nil) "]"))
+
+;; ints without the brackets, after those in acc.
+(def- ints-onto ((xs (list i64)) (acc (list str))) -> str
+  (if (null xs) (string-join (reverse acc) " ") (ints-onto (cdr xs) (cons (str (car xs)) acc))))
+
+;; Term, index, kind and data of a log entry.
+(def- entry-text ((e rl/LogEntry)) -> str
+  (cat (str (rl/logentry-term e)) "/" (str (rl/logentry-index e))
+       (match (rl/logentry-kind e) ((rl/EntryNormal) ":") ((rl/EntryConfChange) "conf:") ((rl/EntryNoop) "noop:"))
+       (match (rl/logentry-kind e) ((rl/EntryConfChange) (s/bytes-to-hex (rl/logentry-data e))) (_ (rl/logentry-data e)))))
+
+;; Entries of a log, in order after those in acc.
+(def- entries-text ((es (list rl/LogEntry)) (acc (list str))) -> str
+  (if (null es) (string-join (reverse acc) " ") (entries-text (cdr es) (cons (entry-text (car es)) acc))))
+
+;; The uncompacted entries of a log up to index last.
+(def- log-text ((lg rl/RaftLog) (last i64)) -> str
+  (let ((first (fx+ (rl/raftlog-snap-index lg) 1))) (entries-text (rl/raft-log-slice lg first (fx- (fx+ last 1) first)) nil)))
+
+;; Role, term, vote, leader, commit index, end of the log, snapshot, peers, timer and applied digest of a server.
+(def- node-text ((c sim/SimCluster) (id i64)) -> str
+  (let* ((sl (get (sim/simcluster-slots c) id)) (n (sim/simnodeslot-node sl)))
+    (cat (str id) (if (sim/simnodeslot-alive sl) ":" ":down ") (rf/raft-role-str (rf/raftnode-role n)) " t" (str (rf/raftnode-current-term n))
+         " v" (str (rf/raftnode-voted-for n)) " l" (str (rf/raftnode-leader-id n)) " c" (str (rf/raftnode-commit-index n))
+         " e" (str (rf/raft-last-term n)) "/" (str (rf/raft-last-index n)) " s" (str (rl/raftlog-snap-index (rf/raftnode-log n)))
+         " p" (ints (rf/raftnode-peers n)) " w" (str (rf/raftnode-election-timeout n)) " h" (str (sim/simnodeslot-sm-hash sl)))))
+
+;; Texts of the servers ids, in order after those in acc.
+(def- nodes-text ((c sim/SimCluster) (ids (list i64)) (acc (list str))) -> str
+  (if (null ids) (string-join (reverse acc) " | ") (nodes-text c (cdr ids) (cons (node-text c (car ids)) acc))))
+
+;; State of the whole cluster, with its traffic counters.
+(def- cluster-text ((c sim/SimCluster)) -> str
+  (cat "t=" (str (sim/simcluster-now c)) " rpc=" (str (sim/simcluster-rpcs-sent c)) "/" (str (sim/simcluster-rpcs-delivered c)) "/"
+       (str (sim/simcluster-rpcs-dropped c)) "/" (str (sim/simcluster-rpcs-duplicated c)) " "
+       (nodes-text c (sim/simcluster-node-ids c) nil) "\n"))
+
+;; ---- Simulation ----
+
+;; A fresh cluster of n servers. Without pre-votes, isolated servers raise their term.
+(def- cluster ((n i64) (seed i64) (pre-vote bool) (net sim/NetConfig)) -> sim/SimCluster
+  (o/must (sim/sim-new n (rf/make-raftconfig 10 20 3 8 pre-vote t (rl/raft-default-limits)) net seed)))
+
+;; Apply an event to the cluster of r and note its name.
+(def- event ((r Run) (name str) (f (fn (sim/SimCluster) sim/SimCluster))) -> Run
+  (make-run (funcall f (run-c r)) (cons (cat "-- " name "\n") (run-out r))))
+
+;; Run n ticks and note the state after each one.
+(def- ticks ((r Run) (n i64)) -> Run
+  (if (fx<= n 0) r
+    (let ((c (sim/sim-step-tick (run-c r)))) (ticks (make-run c (cons (cluster-text c) (run-out r))) (fx- n 1)))))
+
+;; Transcript of a run that broke none of the five safety rules.
+(def- transcript ((name str) (r Run)) -> str
+  (let ((c (sim/sim-check-all-invariants (run-c r))))
+    (cat (o/check (cat name " safety") (sim/sim-violation c) "") (o/line name (string-join (reverse (run-out r)) "")))))
+
+;; Data of the committed client commands of server id.
+(def- commands ((c sim/SimCluster) (id i64)) -> str
+  (let ((n (sim/simnodeslot-node (get (sim/simcluster-slots c) id))))
+    (normal-data (rl/raft-log-slice (rf/raftnode-log n) 1 (rf/raftnode-commit-index n)) nil)))
+
+;; Data of the normal entries, in order after those in acc.
+(def- normal-data ((es (list rl/LogEntry)) (acc (list str))) -> str
+  (if (null es) (string-join (reverse acc) " ")
+    (normal-data (cdr es) (match (rl/logentry-kind (car es)) ((rl/EntryNormal) (cons (rl/logentry-data (car es)) acc)) (_ acc)))))
+
+;; The committed commands of every server in ids must be want.
+(def- agree ((name str) (c sim/SimCluster) (ids (list i64)) (want str)) -> str
+  (if (null ids) "" (cat (o/check (cat name " log of " (str (car ids))) (commands c (car ids)) want) (agree name c (cdr ids) want))))
+
+;; Ids of the servers other than id.
+(def- others ((ids (list i64)) (id i64)) -> (list i64) (rl/raft-peers-remove ids id))
+
+;; First leader, its term and the time for seeds up to last in clusters of n servers.
+(def- elections ((n i64) (seed i64) (last i64) (acc (list str))) -> str
+  (if (fx> seed last) (string-join (reverse acc) "")
+    (let ((c (until-leader (cluster n seed t (sim/sim-default-net-config)) 200)))
+      (elections n (fx+ seed 1) last
+        (cons (cat (str n) "/" (str seed) " leader " (str (sim/sim-find-leader c)) " term " (str (sim/sim-max-term c)) " at "
+                (str (sim/simcluster-now c)) "\n") acc)))))
+
+;; Tick until there is a leader, at most left times.
+(def- until-leader ((c sim/SimCluster) (left i64)) -> sim/SimCluster
+  (cond ((fx> (sim/sim-find-leader c) 0) c) ((fx<= left 0) (error "no leader")) (t (until-leader (sim/sim-step-tick c) (fx- left 1)))))
+
+;; A leader is cut off with one follower while it holds commands that no majority has. The other three elect a leader and
+;; commit theirs. After the cut heals, the lost commands are gone everywhere and all five logs agree.
+(def- partition-case () -> str
+  (let* ((r1 (ticks (make-run (cluster 5 11 t (sim/sim-default-net-config)) nil) 45)) (old (sim/sim-find-leader (run-c r1)))
+         (ids (sim/simcluster-node-ids (run-c r1))) (mate (car (others ids old))) (rest (others (others ids old) mate))
+         (r2 (ticks (event r1 "propose a and b" (lambda ((c sim/SimCluster)) -> sim/SimCluster
+                                                  (sim/sim-propose (sim/sim-propose c old "a") old "b"))) 8))
+         (r3 (event r2 "cut" (lambda ((c sim/SimCluster)) -> sim/SimCluster
+                               (sim/sim-propose (sim/sim-propose (sim/sim-partition-symmetric c (list old mate) rest) old "lost-1") old "lost-2"))))
+         (r4 (ticks r3 50)) (new (sim/sim-find-leader (run-c r4)))
+         (r5 (ticks (event r4 "propose c" (lambda ((c sim/SimCluster)) -> sim/SimCluster
+                                            (sim/sim-propose (sim/sim-propose c old "refused") new "c"))) 10))
+         (r6 (ticks (event r5 "heal" (lambda ((c sim/SimCluster)) -> sim/SimCluster (sim/sim-heal-all c))) 30))
+         (c (run-c r6)) (stale (sim/simnodeslot-node (get (sim/simcluster-slots (run-c r4)) old))))
+    (cat (transcript "partition" r6) (o/check "partition leaves two commands uncommitted"
+                                       (str (fx- (rf/raft-last-index stale) (rf/raftnode-commit-index stale))) "2")
+      (o/check "partition leader is on the majority side" (str (rl/raft-peers-contains rest new)) "t")
+      (agree "partition" c ids "a b c"))))
+
+;; A server that misses entries which the leader has compacted gets a snapshot. Then the leader crashes and comes back.
+(def- snapshot-case () -> str
+  (let* ((r1 (ticks (make-run (cluster 3 202 t (sim/sim-default-net-config)) nil) 40)) (ldr (sim/sim-find-leader (run-c r1)))
+         (lag (car (others (sim/simcluster-node-ids (run-c r1)) ldr)))
+         (r2 (ticks (event r1 "isolate and propose" (lambda ((c sim/SimCluster)) -> sim/SimCluster
+                                                      (propose-all (sim/sim-isolate-node c lag) ldr (list "x1" "x2" "x3" "x\r\n4")))) 12))
+         (r3 (ticks (event r2 "compact and heal" (lambda ((c sim/SimCluster)) -> sim/SimCluster (sim/sim-heal-all (sim/sim-compact-node c ldr)))) 25))
+         (c3 (run-c r3)) (slots (sim/simcluster-slots c3)) (caught-up (rl/raftlog-snap-index (rf/raftnode-log (sim/simnodeslot-node (get slots lag)))))
+         (r4 (ticks (event r3 "crash the leader" (lambda ((c sim/SimCluster)) -> sim/SimCluster (sim/sim-crash-node c ldr))) 40))
+         (r5 (ticks (event r4 "restart" (lambda ((c sim/SimCluster)) -> sim/SimCluster (sim/sim-restart-node c ldr))) 30)) (c (run-c r5)))
+    (cat (transcript "snapshot" r5) (o/check "snapshot reaches the follower" (str (fx>= caught-up 5)) "t")
+      (o/check "snapshot digests agree" (str (equal (sim/simnodeslot-sm-hash (get (sim/simcluster-slots c) ldr))
+                                               (sim/simnodeslot-sm-hash (get (sim/simcluster-slots c) lag)))) "t"))))
+
+;; Propose every command to server id.
+(def- propose-all ((c sim/SimCluster) (id i64) (xs (list str))) -> sim/SimCluster
+  (if (null xs) c (propose-all (sim/sim-propose c id (car xs)) id (cdr xs))))
+
+;; A leader without a majority must refuse a read, and one with a majority must confirm it.
+(def- read-case () -> str
+  (let* ((r1 (ticks (make-run (cluster 3 303 t (sim/sim-default-net-config)) nil) 40)) (old (sim/sim-find-leader (run-c r1)))
+         (r2 (ticks (event r1 "read" (lambda ((c sim/SimCluster)) -> sim/SimCluster (sim/sim-read-index (sim/sim-propose c old "w") old 101))) 12))
+         (ok (sim/safetyoracle-reads-confirmed (sim/simcluster-oracle (run-c r2))))
+         (r3 (ticks (event r2 "isolate and read" (lambda ((c sim/SimCluster)) -> sim/SimCluster
+                                                   (sim/sim-read-index (sim/sim-isolate-node c old) old 102))) 45))
+         (ora (sim/simcluster-oracle (run-c r3))))
+    (cat (transcript "reads" r3) (o/check "reads confirmed" (ints (list ok (sim/safetyoracle-reads-confirmed ora))) "[1 1]")
+      (o/check "reads refused" (str (fx> (sim/safetyoracle-reads-rejected ora) 0)) "t"))))
+
+;; Two halves of an even cluster elect nobody, and without pre-votes their terms rise. Then leadership moves on request.
+(def- split-case () -> str
+  (let* ((r1 (ticks (event (make-run (cluster 4 606 nil (sim/sim-default-net-config)) nil) "split"
+                      (lambda ((c sim/SimCluster)) -> sim/SimCluster (sim/sim-partition-symmetric c (list 1 3) (list 2 4)))) 60))
+         (r2 (ticks (event r1 "heal" (lambda ((c sim/SimCluster)) -> sim/SimCluster (sim/sim-heal-all c))) 50)) (ldr (sim/sim-find-leader (run-c r2)))
+         (next (car (others (list 1 2 3 4) ldr)))
+         (r3 (ticks (event r2 "transfer" (lambda ((c sim/SimCluster)) -> sim/SimCluster (sim/sim-transfer-leader c ldr next))) 12)))
+    (cat (transcript "split" r3) (o/check "split has no leader" (str (sim/sim-find-leader (run-c r1))) "0")
+      (o/check "split raises terms" (str (fx> (sim/sim-max-term (run-c r1)) 1)) "t")
+      (o/check "transfer" (str (sim/sim-find-leader (run-c r3))) (str next)))))
+
+;; Add a fourth server, then remove a follower, over a network that loses, repeats and reorders messages.
+(def- membership-case () -> str
+  (let* ((net (sim/make-netconfig 1 4 15 20 t (rl/raft-default-limits))) (r1 (ticks (make-run (cluster 3 404 t net) nil) 60))
+         (ldr (sim/sim-find-leader (run-c r1)))
+         (gone (car (others (list 1 2 3) ldr)))
+         (r2 (ticks (event r1 "add 4" (lambda ((c sim/SimCluster)) -> sim/SimCluster
+                                        (sim/sim-propose-conf-change (o/must (sim/sim-add-node c 4 (list 1 2 3))) ldr
+                                          (rl/make-confchange (rl/ConfAddNode) 4)))) 40))
+         (r3 (ticks (event r2 "remove" (lambda ((c sim/SimCluster)) -> sim/SimCluster
+                                         (sim/sim-propose-conf-change c (sim/sim-find-leader c) (rl/make-confchange (rl/ConfRemoveNode) gone)))) 40))
+         (c (run-c r3)))
+    (cat (transcript "membership" r3)
+      (o/check "membership peers" (ints (rf/raftnode-peers (sim/simnodeslot-node (get (sim/simcluster-slots c)
+                                                                      (sim/sim-find-leader c))))) (ints (others (list 1 2 3 4) gone))))))
+
+;; Random faults, crashes, compaction, membership changes and transfers for seeds up to last. Every run must stay safe and
+;; commit again after the faults end.
+(def- chaos ((n i64) (seed i64) (last i64) (acc (list str))) -> str
+  (if (fx> seed last) (string-join (reverse acc) "")
+    (let ((r (sim/sim-run-chaos seed (sim/sim-default-chaos-config n))))
+      (if (sim/chaosresult-ok r)
+        (chaos n (fx+ seed 1) last
+          (cons (cat (str n) "/" (str seed) " "
+                     (ints (list (sim/chaosresult-steps r) (sim/chaosresult-rpcs-delivered r) (sim/chaosresult-rpcs-dropped r)
+                             (sim/chaosresult-rpcs-duplicated r)
+                             (sim/chaosresult-crashes r) (sim/chaosresult-restarts r) (sim/chaosresult-compactions r) (sim/chaosresult-committed r)
+                             (sim/chaosresult-reads-confirmed r) (sim/chaosresult-reads-rejected r) (sim/chaosresult-leader-id r)
+                             (sim/chaosresult-max-term r)
+                             (sim/chaosresult-conf-changes r) (sim/chaosresult-transfers r)))
+                     "\n") acc))
+        (error (cat "chaos seed " (str seed) ": " (sim/chaosresult-violation r)))))))
+
+;; ---- Single steps ----
+
+;; Outgoing messages as their wire bytes in hexadecimal, in order after those in acc.
+(def- rpcs-text ((rs (list rl/RaftRpc)) (acc (list str))) -> str
+  (if (null rs) (string-join (reverse acc) "")
+    (rpcs-text (cdr rs)
+      (cons (cat "\n  send " (str (rl/raftrpc-to (car rs))) " "
+              (s/bytes-to-hex (o/must (rl/raft-encode-rpc (car rs) (rl/raft-default-limits))))) acc))))
+
+;; What a step hands to the application, in order after that in acc.
+(def- ready-text ((rs (list rf/ReadyItem)) (acc (list str))) -> str
+  (if (null rs) (string-join (reverse acc) "")
+    (ready-text (cdr rs)
+      (cons (cat "\n  ready "
+                 (match (car rs)
+                   ((rf/ReadyCommit e) (cat "commit " (entry-text e)))
+                   ((rf/ReadySnapshot i tm d ps) (cat "snapshot " (str tm) "/" (str i) " " d " " (ints ps)))
+                   ((rf/ReadyReadIndex id i) (cat "read " (str id) " at " (str i)))
+                   ((rf/ReadyReadRejected id why) (cat "no read " (str id) " " why))
+                   ((rf/ReadyProposalRejected why) (cat "no proposal " why))
+                   ((rf/ReadyCompactRejected i why) (cat "no compaction " (str i) " " why))))
+        acc))))
+
+;; What a step stores first, in order after that in acc.
+(def- store-text ((ps (list rf/PersistAction)) (acc (list str))) -> str
+  (if (null ps) (string-join (reverse acc) "")
+    (store-text (cdr ps)
+      (cons (cat "\n  store "
+                 (match (car ps)
+                   ((rf/PersistHardState tm v) (cat "term " (str tm) " vote " (str v)))
+                   ((rf/PersistAppend es) (entries-text es nil))
+                   ((rf/PersistTruncate i) (cat "cut from " (str i)))
+                   ((rf/PersistSnapshot i tm d qs) (cat "snapshot " (str tm) "/" (str i) " " d " " (ints qs)))))
+        acc))))
+
+;; Feed the inputs to a server and describe every step.
+(def- steps ((n rf/RaftNode) (xs (list (pair str rf/RaftInput))) (acc (list str))) -> str
+  (if (null xs) (string-join (reverse acc) "")
+    (bind ((m rf/RaftNode) (rs (list rl/RaftRpc)) (rd (list rf/ReadyItem)) (ps (list rf/PersistAction))) (rf/raft-step n (cdr (car xs)))
+      (steps m (cdr xs)
+        (cons (cat (car (car xs)) " -> " (rf/raft-role-str (rf/raftnode-role m)) " t" (str (rf/raftnode-current-term m)) " c"
+                (str (rf/raftnode-commit-index m))
+                   " log " (log-text (rf/raftnode-log m) (rf/raft-last-index m)) (store-text ps nil) (ready-text rd nil)
+                   (rpcs-text rs nil) "\n") acc)))))
+
+;; A message from a server to server 2.
+(def- from ((id i64) (body rl/RpcBody)) -> rf/RaftInput (rf/InRpc (rl/make-raftrpc id 2 body)))
+
+;; Normal entry.
+(def- entry ((term i64) (index i64) (data str)) -> rl/LogEntry (rl/make-logentry term index (rl/EntryNormal) data))
+
+;; Append request of server 1.
+(def- append-req ((term i64) (prev i64) (prev-term i64) (commit i64) (es (list rl/LogEntry))) -> rf/RaftInput
+  (from 1 (rl/BodyAppendReq (rl/make-appendreq term 1 prev prev-term commit 9 es))))
+
+;; Follower rules of the Raft paper, one input at a time: votes, log matching, conflicts, stale leaders and snapshots.
+(def- follower-steps () -> str
+  (steps (o/must (rf/raft-new 2 (list 1 2 3) (rf/raft-default-config) 5))
+    (list (cons "vote" (from 1 (rl/BodyVoteReq (rl/make-votereq 1 1 0 0))))
+      (cons "second candidate" (from 3 (rl/BodyVoteReq (rl/make-votereq 1 3 0 0))))
+      (cons "append" (append-req 1 0 0 0 (list (entry 1 1 "a") (entry 1 2 "b\r\n") (entry 1 3 "c"))))
+      (cons "gap" (append-req 1 7 1 0 (list (entry 1 8 "z"))))
+      (cons "commit" (append-req 1 3 1 2 nil)) (cons "conflict" (append-req 2 2 1 2 (list (entry 2 3 "d"))))
+      (cons "term mismatch" (append-req 3 3 3 2 nil))
+      (cons "stale leader" (append-req 1 3 1 3 nil)) (cons "old log asks for a vote" (from 3 (rl/BodyVoteReq (rl/make-votereq 4 3 2 1))))
+      (cons "good log asks for a vote" (from 3 (rl/BodyVoteReq (rl/make-votereq 5 3 3 2)))) (cons "proposal" (rf/InPropose "x"))
+      (cons "read" (rf/InReadIndex 7))
+      (cons "compaction too far" (rf/InCompact 3 "s")) (cons "compaction" (rf/InCompact 2 "s"))
+      (cons "snapshot" (from 1 (rl/BodyInstallSnapReq (rl/make-installsnapreq 6 1 9 5 (list 1 2 3) "SM\r\n"))))
+      (cons "foreign message" (from 2 (rl/BodyTimeoutNow (rl/make-timeoutnow 6 1))))
+      (cons "timeout now" (from 1 (rl/BodyTimeoutNow (rl/make-timeoutnow 6 1))))
+      (cons "vote arrives" (from 3 (rl/BodyVoteResp (rl/make-voteresp 7 t))))
+      (cons "leader proposal" (rf/InPropose "y")) (cons "acknowledged"
+                                                    (from 1 (rl/BodyAppendResp (rl/make-appendresp 7 t 11 0 0 1))))
+                                                    (cons "higher term" (from 3 (rl/BodyVoteResp (rl/make-voteresp 12 nil)))))
+    nil))
+
+;; ---- Wire frames ----
+
+;; One message of each kind.
+(def- samples () -> (list rl/RpcBody)
+  (list (rl/BodyPreVoteReq (rl/make-votereq 3 1 9 2)) (rl/BodyPreVoteResp (rl/make-voteresp 3 nil))
+    (rl/BodyVoteReq (rl/make-votereq 1152921504499999999 1 0 0))
+    (rl/BodyVoteResp (rl/make-voteresp 4 t)) (rl/BodyAppendReq (rl/make-appendreq 5 1 7 4 6 1
+                                                                 (list (entry 4 8 "") (entry 5 9 (cat "\r\n" (o/bytes (list 26 0 255)))))))
+    (rl/BodyAppendResp (rl/make-appendresp 5 nil 0 4 3 1)) (rl/BodyInstallSnapReq (rl/make-installsnapreq 6 1 9 5 (list 1 2 3)
+                                                                      "state")) (rl/BodyInstallSnapResp (rl/make-installsnapresp 6 9))
+    (rl/BodyTimeoutNow (rl/make-timeoutnow 6 1))))
+
+;; b with bit 0 of byte i changed.
+(def- flip ((b str) (i i64)) -> str (cat (sub b 0 i) (bytes-byte (fxxor (byte b i) 1)) (sub b (fx+ i 1) (len b))))
+
+;; Errors for every cut and every changed byte of frame b, in order after those in acc. Each one must be refused.
+(def- damage ((decode (fn (str) (res/Result str str))) (b str) (i i64) (acc (list str))) -> str
+  (if (fx>= i (len b)) (string-join (reverse acc) "\n")
+    (let ((cut (funcall decode (sub b 0 i))) (bad (funcall decode (flip b i))))
+      (match cut
+        ((res/Ok _) (error "a cut frame is accepted"))
+        ((res/Err e1) (match bad ((res/Ok _) (error "a changed frame is accepted"))
+                        ((res/Err e2) (damage decode b (fx+ i 1) (cons e2 (cons e1 acc))))))))))
+
+;; Decode a message and encode it again.
+(def- recode-rpc ((b str)) -> (res/Result str str)
+  (match (rl/raft-decode-rpc b (rl/raft-default-limits)) ((res/Ok r) (rl/raft-encode-rpc r (rl/raft-default-limits))) ((res/Err e) (res/Err e))))
+
+;; Decode a stored state and encode it again.
+(def- recode-state ((b str)) -> (res/Result str str)
+  (match (rl/raft-decode-state b (rl/raft-default-limits)) ((res/Ok r) (rl/raft-encode-state r (rl/raft-default-limits))) ((res/Err e) (res/Err e))))
+
+;; Bytes and all errors of frame b, which must come back unchanged.
+(def- frame-case ((name str) (b str) (decode (fn (str) (res/Result str str)))) -> str
+  (cat (o/check name (s/bytes-to-hex (o/must (funcall decode b))) (s/bytes-to-hex b)) (o/line (cat name " damage") (damage decode b 0 nil))))
+
+;; Frames of the messages from number i on.
+(def- frames ((bs (list rl/RpcBody)) (i i64)) -> str
+  (if (null bs) ""
+    (cat (frame-case (cat "rpc " (str i)) (o/must (rl/raft-encode-rpc (rl/make-raftrpc 1 2 (car bs)) (rl/raft-default-limits)))
+           recode-rpc) (frames (cdr bs) (fx+ i 1)))))
+
+;; Append n entries, each with a different length, to a log whose last index is last.
+(def- grown ((lg rl/RaftLog) (last i64) (n i64)) -> rl/RaftLog
+  (if (fx= n 0) lg
+    (grown (rl/raft-log-append-one lg (entry (fx+ 1 (fx/ last 40)) (fx+ last 1) (s/repeat "k" (fxmod (fx* last 7) 23)))) (fx+ last 1) (fx- n 1))))
+
+;; Log operations over several chunks, and the stored state.
+(def- log-cases () -> str
+  (let* ((lg (grown (rl/raft-log-empty (list 1 2 3)) 0 300)) (cut (rl/raft-log-truncate-from lg 171))
+         (packed (rl/raft-log-compact cut 100 3 "snap" (list 1 2 3)))
+         (state (o/must (rl/raft-encode-state (rl/make-persistentstate 2 9 3 packed) (rl/raft-default-limits)))))
+    (cat (o/check "log ends" (ints (list (rl/raft-log-last-index lg) (rl/raft-log-last-term lg) (rl/raft-log-last-index cut)
+                                     (rl/raft-log-last-term cut))) "[300 8 170 5]")
+      (o/check "log term bounds" (ints (list (rl/raft-log-find-first-term lg 100 3) (rl/raft-log-find-last-term lg 3)
+                                         (rl/raft-log-term packed 100) (rl/raft-log-term packed 99))) "[81 120 3 -1]")
+      (o/line "log" (log-text packed 170)) (frame-case "state" state recode-state)
+      (o/line "peer lists" (str (list (rl/raft-peers-valid-p (list 1 3 2) 8) (rl/raft-peers-valid-p (list 1 2 3) 2)
+                                  (rl/raft-peers-valid-p (list 1 2 3) 3)))))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 !io
+  (o/finish
+    (list (o/line "elections" (cat (elections 1 1 4 nil) (elections 3 1 24 nil) (elections 4 1 12 nil) (elections 5 1 24 nil) (elections 7 1 8 nil)))
+      (partition-case) (snapshot-case) (read-case) (split-case) (membership-case)
+      (o/line "chaos" (cat (chaos 1 1 4 nil) (chaos 3 1 40 nil) (chaos 5 1 24 nil)))
+      (o/line "steps" (follower-steps)) (frames (samples) 1) (log-cases))))

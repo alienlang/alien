@@ -1,0 +1,85 @@
+;;; Replica rules of the actor Raft for win64_raft_graphql_query_parity_test.aln: the pure functions that its actors call.
+
+(import acr_raft :as ar)
+(import acr_raft_wire :as rw)
+(import rgq_out :as o)
+(import str :as s)
+
+;; Entry that sets key k to v.
+(def- put-entry ((term i64) (index i64) (k str) (v str)) -> ar/RaftLogEntry (ar/make-raftlogentry term index (vec 'put k v "")))
+
+;; Keys of a store in order, with their values, after those in acc.
+(def- kv-text ((m (map str str)) (ks (list str)) (acc (list str))) -> str
+  (if (null ks) (string-join (reverse acc) ",") (kv-text m (cdr ks) (cons (cat (car ks) "=" (get m (car ks))) acc))))
+
+;; Entries of a log, in order after those in acc.
+(def- entries-text ((es (list ar/RaftLogEntry)) (acc (list str))) -> str
+  (if (null es) (string-join (reverse acc) " ")
+    (let ((e (car es)) (c (ar/raftlogentry-cmd (car es))))
+      (entries-text (cdr es) (cons (cat (str (ar/raftlogentry-term e)) "/" (str (ar/raftlogentry-index e)) ":" (str (at c 0)) "("
+                                     (at c 1) "," (at c 2) "," (at c 3) ")") acc)))))
+
+;; Everything that a replica holds.
+(def- node-text ((n ar/RaftNodeState)) -> str
+  (cat (str (ar/raftnodestate-role n)) " t" (str (ar/raftnodestate-term n)) " v" (str (ar/raftnodestate-voted-for n)) " c"
+    (str (ar/raftnodestate-commit-index n)) " a"
+       (str (ar/raftnodestate-last-applied n)) " s" (str (ar/raftnodestate-snapshot-term n)) "/" (str (ar/raftnodestate-snapshot-index n)) " {"
+       (kv-text (ar/raftnodestate-snapshot-kv n) (s/sort-strings (map-keys (ar/raftnodestate-snapshot-kv n))) nil) "} {"
+       (kv-text (ar/raftnodestate-kv n) (s/sort-strings (map-keys (ar/raftnodestate-kv n))) nil) "} " (entries-text (ar/raft-log-entries n) nil)))
+
+;; The replica and the answer that it gives.
+(def- reply-text ((r (pair ar/RaftNodeState bool))) -> str (cat (str (cdr r)) " " (node-text (car r))))
+
+;; A follower of server 1 with four entries, two of them committed.
+(def- follower () -> ar/RaftNodeState
+  (ar/raft-apply-committed
+    (ar/raft-make-node 2 3 'follower nil (list (put-entry 1 1 "k" "1") (put-entry 1 2 "j" "\r\n") (put-entry 2 3 "k" "3")
+                                           (put-entry 2 4 "l" "4")) 2 0 0)))
+
+;; Votes and appends to the follower.
+(def- follower-cases () -> str
+  (let ((n (follower)))
+    (cat (o/line "follower" (node-text n)) (o/line "vote" (reply-text (ar/raft-request-vote n 3 4 2 4)))
+      (o/line "vote for a short log" (reply-text (ar/raft-request-vote n 3 4 2 3)))
+      (o/line "vote for an old term" (reply-text (ar/raft-request-vote n 3 2 9 9)))
+      (o/line "second vote" (reply-text (ar/raft-request-vote (car (ar/raft-request-vote n 3 4 2 4)) 1 4 2 4)))
+      (o/line "append" (reply-text (ar/raft-append-entries n 3 4 2 (list (put-entry 3 5 "m" "5")) 5)))
+      (o/line "append after a gap" (reply-text (ar/raft-append-entries n 3 6 2 nil 6)))
+      (o/line "append over a conflict" (reply-text (ar/raft-append-entries n 4 2 1 (list (put-entry 4 3 "k" "new")) 3)))
+      (o/line "append over a committed entry" (reply-text (ar/raft-append-entries n 4 1 1 (list (put-entry 4 2 "j" "bad")) 2)))
+      (o/line "snapshot" (reply-text (ar/raft-install-snapshot n 4 9 3 (put (put (map) "z" "26") "a" "1"))))
+      (o/line "old snapshot" (reply-text (ar/raft-install-snapshot n 4 1 1 (map))))
+      (o/line "compacted" (node-text (ar/raft-compact-log n))))))
+
+;; Figure 8 of the Raft paper: a leader may not commit an entry of an older term by counting copies. It commits it with the
+;; first entry of its own term.
+(def- figure-8 () -> str
+  (let* ((c (ar/raft-make-node 1 4 'candidate 1 (list (put-entry 1 1 "a" "1") (put-entry 2 2 "a" "2")) 1 0 0))
+         (won (ar/raft-handle-vote-reply c 4 t)) (n (ar/raft-become-leader (car won) 5))
+         (old (ar/raft-handle-append-reply (ar/raft-handle-append-reply n 2 4 t 2 5) 3 4 t 2 5))
+         (new (ar/raft-handle-append-reply (ar/raft-handle-append-reply old 2 4 t 3 5) 3 4 t 3 5)))
+    (cat (o/line "won" (reply-text won)) (o/line "leader" (node-text n))
+      (o/check "older term is not committed" (str (ar/raftnodestate-commit-index old)) "1")
+      (o/check "not ready for reads" (str (ar/raft-read-ready old)) "nil")
+      (o/check "own term commits both" (str (ar/raftnodestate-commit-index new)) "3")
+      (o/check "ready for reads" (str (ar/raft-read-ready new)) "t") (o/line "after commit" (node-text new))
+      (o/line "append" (node-text (ar/raft-client-append new (vec 'cas "a" "2" "3"))))
+      (o/line "deposed" (node-text (ar/raft-handle-append-reply new 2 9 nil 0 5))))))
+
+;; Vote counts and packed messages at the edges of their fields.
+(def- wire-cases () -> str
+  (let ((p (rw/pack-append 1023 7 549755813887 t 536870911 12)))
+    (cat (o/check "majorities" (str (list (ar/raft-majority 2 3) (ar/raft-majority 2 4) (ar/raft-majority 3 4)
+                                      (ar/raft-majority 0 1))) "(t nil t nil)")
+      (o/check "newer logs" (str (list (ar/raft-log-up-to-date 2 1 1 9) (ar/raft-log-up-to-date 1 9 2 1)
+                                   (ar/raft-log-up-to-date 2 3 2 3) (ar/raft-log-up-to-date 2 2 2 3))) "(t nil t nil)")
+      (o/line "packed" (str p))
+      (if (null p) (error "not packed")
+        (o/check "unpacked" (str (list (rw/packed-from (car p)) (rw/packed-to (car p)) (rw/packed-term (car p))
+                                   (rw/packed-ok (car p)) (rw/packed-match (cdr p)) (rw/packed-round (cdr p))))
+                                   "(1023 7 549755813887 t 536870911 12)"))
+      (o/check "too wide to pack" (str (list (rw/pack-append 1024 7 1 t 1 1) (rw/pack-append 1 7 549755813888 t 1 1)
+                                         (rw/pack-append 1 7 1 t 536870912 1))) "(nil nil nil)"))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 !io (o/finish (list (follower-cases) (figure-8) (wire-cases))))
