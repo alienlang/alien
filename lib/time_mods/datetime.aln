@@ -165,41 +165,45 @@
            (fx+ (fx* (fxand (fxshr p# 8) 255) 100) (fxand (fxshr p# 24) 255)))
          -1)))
 
-  ;; Checks inclusive bounds using flow-narrowed fixnum comparisons before falling back to arbitrary-precision integers.
+  ;; Zero-allocation view of a runtime-checked value.
+  (def- (dt-cast a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
+
+  ;; Inline zero-cost fixnum view for a value already guarded by (fixnump x); zero calls even at -O1.
+  (defmacro fx-of-m (x)
+    `(let ((y# (if (eq 0 1) 0 ,x))) (let (((v# i64) y#)) v#)))
+
+  ;; Inline division-free ISO weekday (Monday=1..Sunday=7) for epoch days >= -720233.
+  (defmacro iso-dow-m (days)
+    `(let* ((s# (fx+ ,days 720233)) (q# (fxshr (fx* s# 9817068106) 36)))
+       (fx+ (fx- s# (fx* q# 7)) 1)))
+
+  ;; Checks inclusive bounds for ranges inside the normalized 61-bit fixnum domain.
   (def- (in-range? a) ((x a) (lo i64) (hi i64)) -> bool
-    (if (fixnump x)
-      (let ((n (int x))) (and (fx>= n lo) (fx<= n hi)))
-      (and (numberp x) (let ((n (int x))) (and (>= n lo) (<= n hi))))))
+    (and (fixnump x) (let ((n (fx-of-m x))) (and (fx>= n lo) (fx<= n hi)))))
 
   ;; Applies the Gregorian century rule to a bounded year (0..9999) without hardware divisions.
   (def- leap? ((y i64)) -> bool
-    (and (fx= (fxand y 3) 0)
-         (let ((q100 (fxshr (fx* y 671089) 26)))
-           (or (not (fx= (fx* q100 100) y)) (fx= (fxand q100 3) 0)))))
+    (leap-m y))
 
   ;; February is the only month whose length depends on the year.
   (def- month-days ((y i64) (m i64)) -> i64
-    (if (fx= m 2) (if (leap? y) 29 28) (fx+ 30 (fxand (fxshr 5546 m) 1))))
+    (month-days-m y m))
 
   ;; Accepts only real dates in the supported four-digit civil domain.
   (def- (date-valid? a) ((d (CivilDate a))) -> bool
     (let ((y (civildate-year d)) (m (civildate-month d)) (dy (civildate-day d)))
-      (if (and (fixnump y) (fixnump m) (fixnump dy))
-        (let ((yi (int y)) (mi (int m)) (di (int dy))) (date-ok-m yi mi di))
-        (and (in-range? y 0 9999) (in-range? m 1 12)
-             (in-range? dy 1 (month-days (int y) (int m)))))))
+      (and (fixnump y) (fixnump m) (fixnump dy)
+           (date-ok-m (fx-of-m y) (fx-of-m m) (fx-of-m dy)))))
 
   ;; Excludes 24:00, leap seconds, and non-normalized nanoseconds.
   (def- (time-valid? a) ((v (CivilTime a))) -> bool
     (let ((h (civiltime-hour v)) (m (civiltime-minute v)) (s (civiltime-second v)) (ns (civiltime-nanos v)))
-      (if (and (fixnump h) (fixnump m) (fixnump s) (fixnump ns))
-        (let ((hi (int h)) (mi (int m)) (si (int s)) (ni (int ns))) (time-ok-m hi mi si ni))
-        (and (in-range? h 0 23) (in-range? m 0 59)
-             (in-range? s 0 59) (in-range? ns 0 999999999)))))
+      (and (fixnump h) (fixnump m) (fixnump s) (fixnump ns)
+           (time-ok-m (fx-of-m h) (fx-of-m m) (fx-of-m s) (fx-of-m ns)))))
 
   ;; Bounds numeric offsets even when no RFC 3339 serialization is requested.
   (def- (offset-valid? a) ((off a)) -> bool
-    (if (fixnump off) (let ((o (int off))) (and (fx>= o -86340) (fx<= o 86340))) (in-range? off -86340 86340)))
+    (and (fixnump off) (let ((o (fx-of-m off))) (and (fx>= o -86340) (fx<= o 86340)))))
 
   ;; All consumers validate the complete value before trusting its fields.
   (def- (datetime-valid? a b c) ((v (DateTime a b c))) -> bool
@@ -208,23 +212,19 @@
 
   ;; Reports Gregorian leap status for a supported year, not for invalid inputs.
   (def (leap-year? a) ((y a)) -> (res/Result bool str)
-    (cond
-      ((fixnump y)
-       (let ((yi (int y))) (if (and (fx>= yi 0) (fx<= yi 9999)) (res/Ok (leap? yi)) (res/Err "datetime: year out of range"))))
-      ((in-range? y 0 9999) (res/Ok (leap? (int y))))
-      (t (res/Err "datetime: year out of range"))))
+    (if (fixnump y)
+      (let ((yi (fx-of-m y)))
+        (if (and (fx>= yi 0) (fx<= yi 9999)) (res/Ok (leap-m yi)) (res/Err "datetime: year out of range")))
+      (res/Err "datetime: year out of range")))
 
   ;; Looks up the month length after validating the year and month.
   (def (days-in-month a b) ((y a) (m b)) -> (res/Result i64 str)
-    (cond
-      ((and (fixnump y) (fixnump m))
-       (let ((yi (int y)) (mi (int m)))
-         (if (and (fx>= yi 0) (fx<= yi 9999) (fx>= mi 1) (fx<= mi 12))
-           (res/Ok (month-days yi mi))
-           (res/Err "datetime: year or month out of range"))))
-      ((and (in-range? y 0 9999) (in-range? m 1 12))
-       (res/Ok (month-days (int y) (int m))))
-      (t (res/Err "datetime: year or month out of range"))))
+    (if (and (fixnump y) (fixnump m))
+      (let ((yi (fx-of-m y)) (mi (fx-of-m m)))
+        (if (and (fx>= yi 0) (fx<= yi 9999) (fx>= mi 1) (fx<= mi 12))
+          (res/Ok (month-days-m yi mi))
+          (res/Err "datetime: year or month out of range")))
+      (res/Err "datetime: year or month out of range")))
 
   ;; Converts March-based era coordinates to days relative to 1970-01-01 using single-branch, single-division shifts.
   (def- days-raw ((y i64) (m i64) (d i64)) -> i64
@@ -236,7 +236,7 @@
 
   ;; Inverts the era without hardware divisions, correcting for the exceptional final day of an era.
   (def- civil-raw ((days i64)) -> (CivilDate i64)
-    (let ((pd (civil-raw-packed days)))
+    (let ((pd (civil-raw-packed-m days)))
       (make-civildate (fxshr pd 9) (fxand (fxshr pd 5) 15) (fxand pd 31))))
 
   ;; Pack a validated civil date into a 23-bit fixnum (year<<9)|(month<<5)|day, returning -1 if invalid.
@@ -247,187 +247,149 @@
   (def date-unpack ((pd i64)) -> (values i64 i64 i64)
     (values (fxshr pd 9) (fxand (fxshr pd 5) 15) (fxand pd 31)))
 
-  ;; Projects a previously validated civil date onto the epoch day axis.
-  (def- (date-days a) ((d (CivilDate a))) -> i64
-    (days-raw (int (civildate-year d)) (int (civildate-month d)) (int (civildate-day d))))
-
   ;; Returns the signed number of civil days since 1970-01-01.
   (def (civil-to-days a) ((d (CivilDate a))) -> (res/Result i64 str)
-    (let ((y (civildate-year d))
-          (m (civildate-month d))
-          (dy (civildate-day d)))
-      (cond
-        ((and (fixnump y) (fixnump m) (fixnump dy))
-         (let ((yi (int y)) (mi (int m)) (di (int dy)))
-           (if (date-ok-m yi mi di) (res/Ok (days-raw yi mi di)) (res/Err "datetime: invalid civil date"))))
-        ((date-valid? d) (res/Ok (date-days d)))
-        (t (res/Err "datetime: invalid civil date")))))
+    (let ((y (civildate-year d)) (m (civildate-month d)) (dy (civildate-day d)))
+      (if (and (fixnump y) (fixnump m) (fixnump dy))
+        (let ((yi (fx-of-m y)) (mi (fx-of-m m)) (di (fx-of-m dy)))
+          (if (date-ok-m yi mi di) (res/Ok (days-raw-m yi mi di)) (res/Err "datetime: invalid civil date")))
+        (res/Err "datetime: invalid civil date"))))
 
   ;; Rejects out-of-range day counts before narrowing to bounded calendar arithmetic.
   (def (days-to-civil a) ((days a)) -> (res/Result (CivilDate i64) str)
-    (cond
-      ((fixnump days)
-       (let ((di (int days)))
-         (if (and (fx>= di -719528) (fx<= di 2932896))
-           (res/Ok (civil-raw di))
-           (res/Err "datetime: civil day out of range"))))
-      ((in-range? days (first-day) (last-day))
-       (res/Ok (civil-raw (int days))))
-      (t (res/Err "datetime: civil day out of range"))))
+    (if (fixnump days)
+      (let ((di (fx-of-m days)))
+        (if (and (fx>= di -719528) (fx<= di 2932896))
+          (res/Ok (civil-raw di))
+          (res/Err "datetime: civil day out of range")))
+      (res/Err "datetime: civil day out of range")))
 
   ;; Anchors the weekday to Thursday, 1970-01-01, using a division-free nonnegative remainder.
   (def- weekday ((days i64)) -> i64
-    (let* ((s (fx+ days 719534)) (q (fxshr (fx* s 9817068106) 36)))
-      (fx- s (fx* q 7))))
+    (weekday-m days))
 
   ;; Reports the civil weekday with Sunday numbered zero.
   (def (day-of-week a) ((d (CivilDate a))) -> (res/Result i64 str)
-    (let ((y (civildate-year d))
-          (m (civildate-month d))
-          (dy (civildate-day d)))
-      (cond
-        ((and (fixnump y) (fixnump m) (fixnump dy))
-         (let ((yi (int y)) (mi (int m)) (di (int dy)))
-           (if (date-ok-m yi mi di) (res/Ok (weekday (days-raw yi mi di))) (res/Err "datetime: invalid civil date"))))
-        ((date-valid? d) (res/Ok (weekday (date-days d))))
-        (t (res/Err "datetime: invalid civil date")))))
-
-  ;; Cumulative days before the first of month m in a common year without branches or memory loads.
-  (def- cum-month-days ((m i64)) -> i64
-    (cum-month-days-m m))
+    (let ((y (civildate-year d)) (m (civildate-month d)) (dy (civildate-day d)))
+      (if (and (fixnump y) (fixnump m) (fixnump dy))
+        (let ((yi (fx-of-m y)) (mi (fx-of-m m)) (di (fx-of-m dy)))
+          (if (date-ok-m yi mi di) (res/Ok (weekday-m (days-raw-m yi mi di))) (res/Err "datetime: invalid civil date")))
+        (res/Err "datetime: invalid civil date"))))
 
   ;; Counts from January 1, inclusive, without era conversion.
   (def (day-of-year a) ((d (CivilDate a))) -> (res/Result i64 str)
-    (let ((y (civildate-year d))
-          (m (civildate-month d))
-          (dy (civildate-day d)))
-      (cond
-        ((and (fixnump y) (fixnump m) (fixnump dy))
-         (let ((yi (int y)) (mi (int m)) (di (int dy)))
-           (if (date-ok-m yi mi di)
-             (res/Ok (fx+ (fx+ (cum-month-days mi) di) (if (and (fx> mi 2) (leap? yi)) 1 0)))
-             (res/Err "datetime: invalid civil date"))))
-        ((date-valid? d)
-         (let ((yi (int y)) (mi (int m)) (di (int dy)))
-           (res/Ok (fx+ (fx+ (cum-month-days mi) di) (if (and (fx> mi 2) (leap? yi)) 1 0)))))
-        (t (res/Err "datetime: invalid civil date")))))
+    (let ((y (civildate-year d)) (m (civildate-month d)) (dy (civildate-day d)))
+      (if (and (fixnump y) (fixnump m) (fixnump dy))
+        (let ((yi (fx-of-m y)) (mi (fx-of-m m)) (di (fx-of-m dy)))
+          (if (date-ok-m yi mi di)
+            (res/Ok (fx+ (fx+ (cum-month-days-m mi) di) (if (and (fx> mi 2) (leap-m yi)) 1 0)))
+            (res/Err "datetime: invalid civil date")))
+        (res/Err "datetime: invalid civil date"))))
 
-  ;; Shifts the weekday origin to Monday for ISO week arithmetic.
-  (def- iso-dow-raw ((days i64)) -> i64
-    (fx+ (fxmod (fx+ days 3) 7) 1))
-
-  ;; January 4 always belongs to ISO week 1; find its Monday.
-  (def- iso-first ((y i64)) -> i64
-    (let ((jan4 (days-raw y 1 4)))
-      (fx- jan4 (fx- (iso-dow-raw jan4) 1))))
-
-  ;; Uses the Thursday of the current ISO week to select the correct week year.
+  ;; Uses day-of-year and ISO weekday directly without hardware division or throwaway civil records.
   (def (date-to-iso-week a) ((d (CivilDate a))) -> (res/Result (IsoWeek i64) str)
-    (if (date-valid? d)
-      (let* ((days (date-days d))
-             (dow (iso-dow-raw days))
-             (y (civildate-year (civil-raw (fx+ days (fx- 4 dow)))))
-             (w (fx+ (fx/ (fx- days (iso-first y)) 7) 1)))
-        (res/Ok (make-isoweek y w dow)))
-      (res/Err "datetime: invalid civil date")))
+    (let ((y (civildate-year d)) (m (civildate-month d)) (dy (civildate-day d)))
+      (if (and (fixnump y) (fixnump m) (fixnump dy))
+        (let ((yi (fx-of-m y)) (mi (fx-of-m m)) (di (fx-of-m dy)))
+          (if (date-ok-m yi mi di)
+            (let* ((lp (leap-m yi))
+                   (days (days-raw-m yi mi di))
+                   (dow (iso-dow-m days))
+                   (doy (fx+ (fx+ (cum-month-days-m mi) di) (if (and (fx> mi 2) lp) 1 0)))
+                   (thu (fx+ doy (fx- 4 dow)))
+                   (ylen (if lp 366 365)))
+              (cond
+                ((fx< thu 1)
+                 (let* ((py (fx- yi 1))
+                        (plen (if (leap-m py) 366 365)))
+                   (res/Ok (make-isoweek py (fxshr (fx* (fx+ (fx+ plen doy) (fx- 10 dow)) 9363) 16) dow))))
+                ((fx> thu ylen) (res/Ok (make-isoweek (fx+ yi 1) 1 dow)))
+                (t (res/Ok (make-isoweek yi (fxshr (fx* (fx+ doy (fx- 10 dow)) 9363) 16) dow)))))
+            (res/Err "datetime: invalid civil date")))
+        (res/Err "datetime: invalid civil date"))))
 
   ;; Checks the actual ISO year length and the final civil date, including year-zero fringe weeks.
   (def (iso-week-to-date a) ((v (IsoWeek a))) -> (res/Result (CivilDate i64) str)
     (let ((y (isoweek-iso-year v)) (w (isoweek-iso-week v)) (d (isoweek-iso-weekday v)))
-      (if (and (in-range? y -1 10000) (in-range? w 1 53) (in-range? d 1 7))
-        (let ((days (fx+ (iso-first (int y)) (fx+ (fx* (fx- (int w) 1) 7) (fx- (int d) 1)))))
-          (if (fx< days (iso-first (fx+ (int y) 1)))
-            (days-to-civil days)
-            (res/Err "datetime: ISO week does not exist")))
+      (if (and (fixnump y) (fixnump w) (fixnump d))
+        (let ((yi (fx-of-m y)) (wi (fx-of-m w)) (di (fx-of-m d)))
+          (if (and (fx>= yi -1) (fx<= yi 10000) (fx>= wi 1) (fx<= wi 53) (fx>= di 1) (fx<= di 7))
+            (let* ((jan4 (days-raw-m yi 1 4))
+                   (dow4 (iso-dow-m jan4)))
+              (if (and (fx= wi 53) (not (or (fx= dow4 7) (and (fx= dow4 6) (leap-m yi)))))
+                (res/Err "datetime: ISO week does not exist")
+                (let ((days (fx+ (fx- jan4 (fx- dow4 1)) (fx+ (fx* (fx- wi 1) 7) (fx- di 1)))))
+                  (if (and (fx>= days -719528) (fx<= days 2932896))
+                    (res/Ok (civil-raw days))
+                    (res/Err "datetime: civil day out of range")))))
+            (res/Err "datetime: invalid ISO week")))
         (res/Err "datetime: invalid ISO week"))))
 
   ;; Adds civil days while checking the delta before any possibly overflowing arithmetic.
   (def (date-add-days a b) ((d (CivilDate a)) (delta b)) -> (res/Result (CivilDate i64) str)
-    (let ((y (civildate-year d))
-          (m (civildate-month d))
-          (dy (civildate-day d)))
-      (cond
-        ((and (fixnump y) (fixnump m) (fixnump dy) (fixnump delta))
-         (let ((yi (int y)) (mi (int m)) (di (int dy)) (dl (int delta)))
-           (if (date-ok-m yi mi di)
-             (let ((days (days-raw yi mi di)))
-               (if (and (fx>= dl (fx- -719528 days)) (fx<= dl (fx- 2932896 days)))
-                 (res/Ok (civil-raw (fx+ days dl)))
-                 (res/Err "datetime: civil day overflow")))
-             (res/Err "datetime: invalid civil date"))))
-        ((date-valid? d)
-         (let ((days (date-days d)))
-           (if (in-range? delta (fx- (first-day) days) (fx- (last-day) days))
-             (res/Ok (civil-raw (fx+ days (int delta))))
-             (res/Err "datetime: civil day overflow"))))
-        (t (res/Err "datetime: invalid civil date")))))
+    (let ((y (civildate-year d)) (m (civildate-month d)) (dy (civildate-day d)))
+      (if (and (fixnump y) (fixnump m) (fixnump dy))
+        (let ((yi (fx-of-m y)) (mi (fx-of-m m)) (di (fx-of-m dy)))
+          (if (date-ok-m yi mi di)
+            (if (fixnump delta)
+              (let ((days (days-raw-m yi mi di)) (dl (fx-of-m delta)))
+                (if (and (fx>= dl (fx- -719528 days)) (fx<= dl (fx- 2932896 days)))
+                  (res/Ok (civil-raw (fx+ days dl)))
+                  (res/Err "datetime: civil day overflow")))
+              (res/Err "datetime: civil day overflow"))
+            (res/Err "datetime: invalid civil date")))
+        (res/Err "datetime: invalid civil date"))))
 
   ;; Adds across year boundaries and clamps to the last day of shorter months.
   (def (date-add-months a b) ((d (CivilDate a)) (delta b)) -> (res/Result (CivilDate i64) str)
-    (let ((y (civildate-year d))
-          (m (civildate-month d))
-          (dy (civildate-day d)))
-      (cond
-        ((and (fixnump y) (fixnump m) (fixnump dy) (fixnump delta))
-         (let ((yi (int y)) (mi (int m)) (di (int dy)) (dl (int delta)))
-           (if (date-ok-m yi mi di)
-             (let ((index (fx+ (fx* yi 12) (fx- mi 1))))
-               (if (and (fx>= dl (fx- 0 index)) (fx<= dl (fx- 119999 index)))
-                 (let* ((target (fx+ index dl))
-                        (ny (fxshr (fx* target 174763) 21))
-                        (nm (fx+ (fx- target (fx* ny 12)) 1))
-                        (last (month-days ny nm)))
-                   (res/Ok (make-civildate ny nm (if (fx< di last) di last))))
-                 (res/Err "datetime: civil month overflow")))
-             (res/Err "datetime: invalid civil date"))))
-        ((date-valid? d)
-         (let ((index (fx+ (fx* (int y) 12) (fx- (int m) 1))))
-           (if (in-range? delta (fx- index) (fx- 119999 index))
-             (let* ((target (fx+ index (int delta)))
-                    (ny (fxshr (fx* target 174763) 21))
-                    (nm (fx+ (fx- target (fx* ny 12)) 1))
-                    (last (month-days ny nm))
-                    (day (int dy)))
-               (res/Ok (make-civildate ny nm (if (fx< day last) day last))))
-             (res/Err "datetime: civil month overflow"))))
-        (t (res/Err "datetime: invalid civil date")))))
+    (let ((y (civildate-year d)) (m (civildate-month d)) (dy (civildate-day d)))
+      (if (and (fixnump y) (fixnump m) (fixnump dy))
+        (let ((yi (fx-of-m y)) (mi (fx-of-m m)) (di (fx-of-m dy)))
+          (if (date-ok-m yi mi di)
+            (if (fixnump delta)
+              (let ((index (fx+ (fx* yi 12) (fx- mi 1))) (dl (fx-of-m delta)))
+                (if (and (fx>= dl (fx- 0 index)) (fx<= dl (fx- 119999 index)))
+                  (let* ((target (fx+ index dl))
+                         (ny (fxshr (fx* target 174763) 21))
+                         (nm (fx+ (fx- target (fx* ny 12)) 1))
+                         (last (if (fx<= di 28) 31 (month-days-m ny nm))))
+                    (res/Ok (make-civildate ny nm (if (fx< di last) di last))))
+                  (res/Err "datetime: civil month overflow")))
+              (res/Err "datetime: civil month overflow"))
+            (res/Err "datetime: invalid civil date")))
+        (res/Err "datetime: invalid civil date"))))
 
   ;; Computes the signed civil day difference a minus b.
   (def (date-diff-days a b) ((a (CivilDate a)) (b (CivilDate b))) -> (res/Result i64 str)
-    (if (and (date-valid? a) (date-valid? b))
-      (res/Ok (fx- (date-days a) (date-days b)))
-      (res/Err "datetime: invalid civil date")))
+    (let ((ya (civildate-year a)) (ma (civildate-month a)) (da (civildate-day a))
+          (yb (civildate-year b)) (mb (civildate-month b)) (db (civildate-day b)))
+      (if (and (fixnump ya) (fixnump ma) (fixnump da) (fixnump yb) (fixnump mb) (fixnump db))
+        (let ((yai (fx-of-m ya)) (mai (fx-of-m ma)) (dai (fx-of-m da))
+              (ybi (fx-of-m yb)) (mbi (fx-of-m mb)) (dbi (fx-of-m db)))
+          (if (and (date-ok-m yai mai dai) (date-ok-m ybi mbi dbi))
+            (res/Ok (fx- (days-raw-m yai mai dai) (days-raw-m ybi mbi dbi)))
+            (res/Err "datetime: invalid civil date")))
+        (res/Err "datetime: invalid civil date"))))
 
-  ;; Converts a validated wall time to whole seconds since local midnight.
-  (def- (time-secs a) ((v (CivilTime a))) -> i64
-    (fx+ (fx+ (fx* (int (civiltime-hour v)) 3600) (fx* (int (civiltime-minute v)) 60)) (int (civiltime-second v))))
-
-  ;; Projects the validated wall timestamp onto whole UTC epoch seconds.
-  (def- (epoch-raw a b c) ((v (DateTime a b c))) -> i64
-    (fx- (fx+ (fx* (date-days (datetime-date v)) 86400) (time-secs (datetime-time v)))
-         (int (datetime-offset-secs v))))
+  ;; Validates a DateTime once and returns its UTC epoch seconds, or -100000000000 on invalid input (single-value).
+  (def- (dt-epoch-raw a b c) ((v (DateTime a b c))) -> i64
+    (let* ((d (datetime-date v)) (tm (datetime-time v)) (off (datetime-offset-secs v))
+           (y (civildate-year d)) (m (civildate-month d)) (dy (civildate-day d))
+           (h (civiltime-hour tm)) (mi (civiltime-minute tm)) (sc (civiltime-second tm)) (ns (civiltime-nanos tm)))
+      (if (and (fixnump y) (fixnump m) (fixnump dy) (fixnump h) (fixnump mi) (fixnump sc) (fixnump ns) (fixnump off))
+        (let ((yi (fx-of-m y)) (mi2 (fx-of-m m)) (di (fx-of-m dy))
+              (hi (fx-of-m h)) (mni (fx-of-m mi)) (sci (fx-of-m sc)) (nsi (fx-of-m ns)) (oi (fx-of-m off)))
+          (if (and (date-ok-m yi mi2 di) (time-ok-m hi mni sci nsi) (fx>= oi -86340) (fx<= oi 86340))
+            (fx- (fx+ (fx* (days-raw-m yi mi2 di) 86400) (fx+ (fx* hi 3600) (fx+ (fx* mni 60) sci))) oi)
+            -100000000000))
+        -100000000000)))
 
   ;; Drops the fractional second, rounding the UTC instant toward negative infinity.
   (def (datetime-to-epoch-secs a b c) ((v (DateTime a b c))) -> (res/Result i64 str)
-    (let* ((d (datetime-date v))
-           (tm (datetime-time v))
-           (off (datetime-offset-secs v))
-           (y (civildate-year d))
-           (m (civildate-month d))
-           (dy (civildate-day d))
-           (h (civiltime-hour tm))
-           (mi (civiltime-minute tm))
-           (sc (civiltime-second tm))
-           (ns (civiltime-nanos tm)))
-      (cond
-        ((and (fixnump y) (fixnump m) (fixnump dy) (fixnump h) (fixnump mi) (fixnump sc) (fixnump ns) (fixnump off))
-         (let ((yi (int y)) (mi2 (int m)) (di (int dy))
-               (hi (int h)) (mni (int mi)) (sci (int sc)) (nsi (int ns)) (oi (int off)))
-           (if (and (date-ok-m yi mi2 di) (time-ok-m hi mni sci nsi) (fx>= oi -86340) (fx<= oi 86340))
-             (res/Ok (fx- (fx+ (fx* (days-raw yi mi2 di) 86400) (fx+ (fx* hi 3600) (fx+ (fx* mni 60) sci))) oi))
-             (res/Err "datetime: invalid timestamp or offset"))))
-        ((datetime-valid? v) (res/Ok (epoch-raw v)))
-        (t (res/Err "datetime: invalid timestamp or offset")))))
+    (let ((ep (dt-epoch-raw v)))
+      (if (fx< ep -62167400000)
+        (res/Err "datetime: invalid timestamp or offset")
+        (res/Ok ep))))
 
   ;; Builds a zero-nanosecond wall time from a bounded second of day without hardware divisions.
   (def- secs-time ((secs i64)) -> (CivilTime i64)
@@ -438,34 +400,35 @@
 
   ;; Stops before offset addition if the local result would lie outside the civil domain.
   (def (epoch-secs-to-datetime a b) ((epoch a) (off b)) -> (res/Result (DateTime i64 i64 i64) str)
-    (cond
-      ((and (fixnump epoch) (fixnump off))
-       (let ((ei (int epoch)) (oi (int off)))
-         (cond
-           ((or (fx< oi -86340) (fx> oi 86340)) (res/Err "datetime: offset out of range"))
-           ((or (fx< ei (fx- -62167219200 oi)) (fx> ei (fx- 253402300799 oi)))
-            (res/Err "datetime: epoch second out of range"))
-           (t (let* ((ls (fx+ (fx+ ei oi) 62167219200))
-                     (q (div86400-m ls))
-                     (rem (fx- ls (fx* q 86400))))
-                (res/Ok (make-datetime (civil-raw (fx- q 719528)) (secs-time rem) oi)))))))
-      ((not (offset-valid? off)) (res/Err "datetime: offset out of range"))
-      ((not (in-range? epoch (fx- (fx* (first-day) 86400) (int off))
-                         (fx- (fx+ (fx* (last-day) 86400) 86399) (int off))))
-       (res/Err "datetime: epoch second out of range"))
-      (t (let* ((oi (int off))
-                (ls (fx+ (fx+ (int epoch) oi) 62167219200))
-                (q (div86400-m ls))
-                (rem (fx- ls (fx* q 86400))))
-           (res/Ok (make-datetime (civil-raw (fx- q 719528)) (secs-time rem) oi))))))
+    (if (fixnump off)
+      (let ((oi (fx-of-m off)))
+        (cond
+          ((or (fx< oi -86340) (fx> oi 86340)) (res/Err "datetime: offset out of range"))
+          ((not (fixnump epoch)) (res/Err "datetime: epoch second out of range"))
+          (t
+           (let ((ei (fx-of-m epoch)))
+             (if (or (fx< ei (fx- -62167219200 oi)) (fx> ei (fx- 253402300799 oi)))
+               (res/Err "datetime: epoch second out of range")
+               (let* ((ls (fx+ (fx+ ei oi) 62167219200))
+                      (q (div86400-m ls))
+                      (rem (fx- ls (fx* q 86400))))
+                 (res/Ok (make-datetime (civil-raw (fx- q 719528)) (secs-time rem) oi))))))))
+      (res/Err "datetime: offset out of range")))
 
   ;; Provides a three-way order without losing nanoseconds or constructing large epoch nanoseconds.
   (def (datetime-cmp a b c d e f) ((a (DateTime a b c)) (b (DateTime d e f))) -> (res/Result i64 str)
-    (if (and (datetime-valid? a) (datetime-valid? b))
-      (let* ((s (fx- (epoch-raw a) (epoch-raw b)))
-             (n (if (fx= s 0) (fx- (int (civiltime-nanos (datetime-time a))) (int (civiltime-nanos (datetime-time b)))) s)))
-        (res/Ok (cond ((fx< n 0) -1) ((fx> n 0) 1) (t 0))))
-      (res/Err "datetime: invalid timestamp or offset")))
+    (let ((epa (dt-epoch-raw a)))
+      (if (fx< epa -62167400000)
+        (res/Err "datetime: invalid timestamp or offset")
+        (let ((epb (dt-epoch-raw b)))
+          (if (fx< epb -62167400000)
+            (res/Err "datetime: invalid timestamp or offset")
+            (res/Ok (cond
+                      ((fx< epa epb) -1)
+                      ((fx> epa epb) 1)
+                      (t (let ((nsa (fx-of-m (civiltime-nanos (datetime-time a))))
+                               (nsb (fx-of-m (civiltime-nanos (datetime-time b)))))
+                           (cond ((fx< nsa nsb) -1) ((fx> nsa nsb) 1) (t 0)))))))))))
 
   ;; Inspects one byte without allowing an invalid index to raise.
   (def- peek ((s str) (i i64)) -> i64
@@ -493,6 +456,10 @@
   (defmacro d8-valid? (d)
     `(u64= (u64-and (u64-or ,d (u64+ ,d 434041037028460038)) 17361641481138401520) 0))
 
+  ;; Shared 2-digit ASCII SWAR helper for cold/secondary parsing paths to keep -Os compact.
+  (def- parse-d2 ((s str) (idx i64)) -> i64
+    (parse-d2-m s idx))
+
   ;; Requires one through nine digits so no fractional precision is silently lost.
   (def- read-nanos ((s str) (start i64) (end i64)) -> i64
     (let ((width (fx- end start)))
@@ -508,24 +475,26 @@
              -1)))
         ((and (fx> width 0) (fx< width 8))
          (let* ((w4 (fx>= width 4))
-                (k
-                  (cond
-                    (w4 4)
-                    ((fx>= width 2) 2)
-                    (t 0)))
+                (k (cond (w4 4) ((fx>= width 2) 2) (t 0)))
                 (v (cond (w4 (parse-d4-m s start)) ((fx= k 2) (parse-d2-m s start)) (t 0)))
                 (n (if (fx< v 0) -1 (fast-digits s (fx+ start k) end v))))
            (if (fx< n 0) -1 (fx* n (nanos-scale width)))))
         (t -1))))
 
-  ;; Parses the fixed civil prefix from a string of length >= 10 without intermediate wrappers.
+  ;; Decodes a bounds-checked 10-byte YYYY-MM-DD using pure-fixnum SWAR (u32@4 checks both dashes + decodes MM in 1 load).
   (def- parse-date-prefix ((s str)) -> (res/Result (CivilDate i64) str)
-    (if (and (fx= (byte s 4) 45) (fx= (byte s 7) 45))
-      (let ((y (parse-d4-m s 0)) (m (parse-d2-m s 5)) (d (parse-d2-m s 8)))
-        (if (date-ok-m y m d) (res/Ok (make-civildate y m d)) (res/Err "datetime: invalid civil date")))
-      (res/Err "datetime: expected YYYY-MM-DD")))
+    (let ((w4 (bytes-u32-at s 4)))
+      (if (fx= (fxand w4 4278190335) 754974765)
+        (let* ((y (parse-d4-m s 0))
+               (md (fxxor (fxand (fxshr w4 8) 65535) 12336))
+               (m (if (fx= (fxand (fxor md (fx+ md 1542)) 61680) 0)
+                    (fx+ (fx* (fxand md 15) 10) (fxshr md 8))
+                    -1))
+               (d (parse-d2-m s 8)))
+          (if (date-ok-m y m d) (res/Ok (make-civildate y m d)) (res/Err "datetime: invalid civil date")))
+        (res/Err "datetime: expected YYYY-MM-DD"))))
 
-  ;; Requires the extended ISO four-digit form with no trailing bytes.
+  ;; Requires the extended ISO four-digit form with no trailing bytes (small wrapper stays inlineable).
   (def date-parse ((s str)) -> (res/Result (CivilDate i64) str)
     (if (fx= (len s) 10) (parse-date-prefix s) (res/Err "datetime: expected YYYY-MM-DD")))
 
@@ -554,7 +523,7 @@
   (def- parse-offset ((s str) (at i64)) -> i64
     (let ((sgn (byte s at)))
       (if (and (or (fx= sgn 43) (fx= sgn 45)) (fx= (byte s (fx+ at 3)) 58))
-        (let ((h (parse-d2-m s (fx+ at 1))) (m (parse-d2-m s (fx+ at 4))))
+        (let ((h (parse-d2 s (fx+ at 1))) (m (parse-d2 s (fx+ at 4))))
           (if (and (fx>= h 0) (fx<= h 23) (fx>= m 0) (fx<= m 59))
             (let ((n (fx+ (fx* h 3600) (fx* m 60))))
               (cond ((fx= sgn 43) n) ((fx= n 0) -1) (t (fx- n))))
@@ -576,13 +545,15 @@
             ((fx= off -1) (res/Err "datetime: invalid or unknown UTC offset"))
             ((or (not (fx= (byte s (fx+ start 4)) 45)) (not (fx= (byte s (fx+ start 7)) 45)))
              (res/Err "datetime: expected YYYY-MM-DD"))
-            (t (let ((y (parse-d4-m s start)) (m (parse-d2-m s (fx+ start 5))) (d (parse-d2-m s (fx+ start 8))))
+            (t (let* ((y0 (parse-d2 s start)) (y1 (parse-d2 s (fx+ start 2)))
+                      (y (if (or (fx< y0 0) (fx< y1 0)) -1 (fx+ (fx* y0 100) y1)))
+                      (m (parse-d2 s (fx+ start 5))) (d (parse-d2 s (fx+ start 8))))
                  (cond
                    ((not (date-ok-m y m d)) (res/Err "datetime: invalid civil date"))
                    ((or (fx< tend tbase) (not (fx= (byte s (fx+ start 13)) 58)) (not (fx= (byte s (fx+ start 16)) 58)))
                     (res/Err "datetime: expected HH:MM:SS[.fraction]"))
-                   (t (let ((hr (parse-d2-m s (fx+ start 11))) (mi (parse-d2-m s (fx+ start 14)))
-                            (sc (parse-d2-m s (fx+ start 17)))
+                   (t (let ((hr (parse-d2 s (fx+ start 11))) (mi (parse-d2 s (fx+ start 14)))
+                            (sc (parse-d2 s (fx+ start 17)))
                             (ns (cond ((fx= tend tbase) 0)
                                       ((fx= (byte s tbase) 46) (read-nanos s (fx+ tbase 1) tend))
                                       (t -1))))
@@ -617,45 +588,58 @@
                                    (ov (if (fixnump ov0) ov0 0)))
                               (cond ((u64= sgn 43) ov) ((fx= ov 0) -1) (t (fx- 0 ov))))
                             -1))
-                        -1)))))
-               (v0 (bytes-u64-at s start))
-               (v1 (bytes-u64-at s (fx+ start 8)))
-               (v2 (u64-or (bytes-u32-at s (fx+ start 16)) 0))
-               (d0 (u64-xor v0 3256155501228994608))
-               (b0 (u64-and (u64-or d0 (u64+ d0 1695447031088646)) 18442505456131830000))
-               (d1 (u64-xor (u64-and v1 18446744073692839935) 3472339291340812336))
-               (b1 (u64-and (u64-or d1 (u64+ d1 434034439958300166)) 17361657973797089520))
-               (d2 (u64-xor (u64-and v2 16777215) 3158074))
-               (b2 (u64-and (u64-or d2 (u64+ d2 394752)) 15790335))
-               (sep (u64-and (u64-shr v1 16) 255)))
-          (if (and (not (fx= off -1)) (fx>= tend tbase)
-                   (u64= (u64-or (u64-or b0 b1) b2) 0)
-                   (or (u64= (u64-and sep 223) 84) (u64= sep 32)))
-            (let* ((p0 (u64* d0 2561))
-                   (yhi (u64-and (u64-shr p0 8) 255))
-                   (ylo (u64-and (u64-shr p0 24) 255))
-                   (y0 (u64-and (u64+ (u64* yhi 100) ylo) 16383))
-                   (m0 (u64-and (u64-shr p0 48) 255))
-                   (p1 (u64* d1 2561))
-                   (dv0 (u64-and (u64-shr p1 8) 255))
-                   (hr0 (u64-and (u64-shr p1 32) 255))
-                   (mi0 (u64-and (u64-shr p1 56) 255))
-                   (sc0 (u64-and (u64-shr (u64* (u64-shr d2 8) 2561) 8) 255))
-                   (y (let ((u (u64->i64 y0))) (if (fixnump u) u 0)))
-                   (m (let ((u (u64->i64 m0))) (if (fixnump u) u 0)))
-                   (d (let ((u (u64->i64 dv0))) (if (fixnump u) u 0)))
-                   (hr (let ((u (u64->i64 hr0))) (if (fixnump u) u 0)))
-                   (mi (let ((u (u64->i64 mi0))) (if (fixnump u) u 0)))
-                   (sc (let ((u (u64->i64 sc0))) (if (fixnump u) u 0)))
-                   (ns (cond ((fx= tend tbase) 0)
-                             ((fx= (byte s tbase) 46) (read-nanos s (fx+ tbase 1) tend))
-                             (t -1))))
-              (if (and (date-ok-m y m d) (time-ok-m hr mi sc ns))
-                (values (fxor (fxshl y 9) (fxor (fxshl m 5) d))
-                        (fxor (fxshl hr 12) (fxor (fxshl mi 6) sc))
-                        ns off)
-                (values -1 0 0 0)))
-            (values -1 0 0 0)))
+                        -1))))))
+          (if (or (fx= off -1) (fx< tend tbase))
+            (values -1 0 0 0)
+            (let* ((v0 (bytes-u64-at s start))
+                   (v1 (bytes-u64-at s (fx+ start 8)))
+                   (v2 (u64-or (bytes-u32-at s (fx+ start 16)) 0))
+                   (d0 (u64-xor v0 3256155501228994608))
+                   (b0 (u64-and (u64-or d0 (u64+ d0 1695447031088646)) 18442505456131830000))
+                   (d1 (u64-xor (u64-and v1 18446744073692839935) 3472339291340812336))
+                   (b1 (u64-and (u64-or d1 (u64+ d1 434034439958300166)) 17361657973797089520))
+                   (d2 (u64-xor (u64-and v2 16777215) 3158074))
+                   (b2 (u64-and (u64-or d2 (u64+ d2 394752)) 15790335))
+                   (sep (u64-and (u64-shr v1 16) 255)))
+              (if (and (u64= (u64-or (u64-or b0 b1) b2) 0)
+                       (or (u64= (u64-and sep 223) 84) (u64= sep 32)))
+                (let* ((p0 (u64* d0 2561))
+                       (yhi (u64-and (u64-shr p0 8) 255))
+                       (ylo (u64-and (u64-shr p0 24) 255))
+                       (y0 (u64-and (u64+ (u64* yhi 100) ylo) 16383))
+                       (m0 (u64-and (u64-shr p0 48) 255))
+                       (p1 (u64* d1 2561))
+                       (dv0 (u64-and (u64-shr p1 8) 255))
+                       (hr0 (u64-and (u64-shr p1 32) 255))
+                       (mi0 (u64-shr p1 56))
+                       (sc0 (u64-and (u64-shr (u64* (u64-shr d2 8) 2561) 8) 255))
+                       (y (let ((u (u64->i64 y0))) (if (fixnump u) u 0)))
+                       (m (let ((u (u64->i64 m0))) (if (fixnump u) u 0)))
+                       (d (let ((u (u64->i64 dv0))) (if (fixnump u) u 0)))
+                       (hr (let ((u (u64->i64 hr0))) (if (fixnump u) u 0)))
+                       (mi (let ((u (u64->i64 mi0))) (if (fixnump u) u 0)))
+                       (sc (let ((u (u64->i64 sc0))) (if (fixnump u) u 0))))
+                  (if (and (date-ok-m y m d) (fx<= hr 23) (fx<= mi 59) (fx<= sc 59))
+                    (let ((pd (fxor (fxshl y 9) (fxor (fxshl m 5) d)))
+                          (pt (fxor (fxshl hr 12) (fxor (fxshl mi 6) sc)))
+                          (flen (fx- tend tbase)))
+                      (cond
+                        ((fx= flen 0) (values pd pt 0 off))
+                        ((fx= flen 4)
+                         (let* ((fw (u64-or (bytes-u32-at s tbase) 0))
+                                (df (u64-xor fw 808464430)))
+                           (if (u64= (u64-and (u64-or df (u64+ df 101058048)) 4042322175) 0)
+                             (let* ((pf (u64* (u64-shr df 8) 2561))
+                                    (ms0 (u64-and (u64+ (u64* (u64-and (u64-shr pf 8) 255) 10) (u64-shr df 24)) 1023))
+                                    (ms (if (fixnump ms0) ms0 0)))
+                               (values pd pt (fx* ms 1000000) off))
+                             (values -1 0 0 0))))
+                        ((and (fx> flen 1) (fx= (byte s tbase) 46))
+                         (let ((ns (read-nanos s (fx+ tbase 1) tend)))
+                           (if (fx>= ns 0) (values pd pt ns off) (values -1 0 0 0))))
+                        (t (values -1 0 0 0))))
+                    (values -1 0 0 0)))
+                (values -1 0 0 0)))))
         (values -1 0 0 0))))
 
   ;; Parses a fixed offset timestamp from s[start..end) via 64-bit SWAR (compact wrapper preserves caller res/Ok SROA).
@@ -737,9 +721,10 @@
       (let ((w (fx- end start)))
         (cond
           ((fx= w 6)
-           (let ((w4 (bytes-u32-at s start)) (w2 (bytes-u16-at s (fx+ start 4))))
-             (and (fx= (fxand w4 4042322160) 808464432) (fx= (fxand (fx+ w4 101058054) 4042322160) 808464432)
-                  (fx= (fxand w2 61680) 12336) (fx= (fxand (fx+ w2 1542) 61680) 12336))))
+           (let ((d4 (fxxor (bytes-u32-at s start) 808464432))
+                 (d2 (fxxor (bytes-u16-at s (fx+ start 4)) 12336)))
+             (and (fx= (fxand (fxor d4 (fx+ d4 101058054)) 4042322160) 0)
+                  (fx= (fxand (fxor d2 (fx+ d2 1542)) 61680) 0))))
           ((or (fx= w 8) (fx= w 9))
            (and (d8-valid? (u64-xor (bytes-u64-at s start) 3472328296227680304))
                 (or (fx= w 8) (digit? (byte s (fx+ start 8))))))
@@ -1026,8 +1011,6 @@
               (strbuf-push-u32! (strbuf-push-u56! o2# (if (fixnump w2#) w2# 0)) ,w3-const))))
         (t
          `(let* (((o# !strbuf) ,out) (ep# ,epoch) (of# ,off)
-                 (ao# (if (fx< of# 0) (fx- 0 of#) of#))
-                 (mins# (fxshr (fx* ao# 559241) 25))
                  (lut# (d2-lut-256))
                  (ls# (u64-or (fx+ (fx+ ep# of#) 62167219200) 0))
                  (q# (u64-mulhi (u64-shr ls# 7) 27328509738828966))
@@ -1054,7 +1037,9 @@
               (let* ((w2# (u64-and (u64-or dmi# (u64-or 3801088 (u64-shl (u64-and dsc# 255) 24))) 4294967295))
                      (w3# (u64-and (u64-or (u64-shr dsc# 8) 23040) 65535)))
                 (strbuf-push-u16! (strbuf-push-u32! (strbuf-push-u56! (strbuf-push-u56! o# (if (fixnump w0#) w0# 0)) (if (fixnump w1#) w1# 0)) (if (fixnump w2#) w2# 0)) (if (fixnump w3#) w3# 0)))
-              (let* ((oh# (fxshr (fx* mins# 34953) 21))
+              (let* ((ao# (if (fx< of# 0) (fx- 0 of#) of#))
+                     (mins# (fxshr (fx* ao# 559241) 25))
+                     (oh# (fxshr (fx* mins# 34953) 21))
                      (om# (fx- mins# (fx* oh# 60)))
                      (doh# (u64-or (d2-m lut# oh#) 0))
                      (dom# (u64-or (d2-m lut# om#) 0))
@@ -1088,61 +1073,54 @@
   (def datetime-parse ((s str)) -> (res/Result (DateTime i64 i64 i64) str)
     (datetime-parse-span s 0 (len s)))
 
-  ;; Emits exact 3 digits (000..999) into out in 2 stores using d2-lut-256 (zero idiv).
-  (def- push-d3! ((out !strbuf) (v i64)) -> !strbuf
-    (let* ((lut (d2-lut-256)) (h (fxshr (fx* v 5243) 19)) (r (fx- v (fx* h 100))))
-      (strbuf-push-u16! (strbuf-push-byte! out (fx+ h 48)) (d2-m lut r))))
-
-  ;; Emits exact w (1..9) zero-padded digits of v into out with zero hardware idiv via d2-lut-256 word stores.
-  (def- push-frac-w! ((out !strbuf) (v i64) (w i64)) -> !strbuf
-    (let ((lut (d2-lut-256)))
+  ;; Emits 1..3 trimmed ASCII digits for a nonzero 3-digit chunk v in 1..999 into out (zero idiv).
+  (def- push-trim3! ((out !strbuf) (v i64)) -> !strbuf
+    (let* ((lut (d2-lut-256))
+           (h (fxshr (fx* v 5243) 19))
+           (dd (d2-m lut (fx- v (fx* h 100))))
+           (d1 (fxand dd 255))
+           (d2 (fxshr dd 8)))
       (cond
-        ((fx= w 3)
-         (let* ((h (fxshr (fx* v 5243) 19)) (r (fx- v (fx* h 100))))
-           (strbuf-push-u32! out (fxor 46 (fxor (fxshl (fx+ h 48) 8) (fxshl (d2-m lut r) 16))))))
-        ((fx= w 6)
-         (let* ((hi (fxshr (fx* v 274877907) 38)) (lo (fx- v (fx* hi 1000)))
-                (h0 (fxshr (fx* hi 5243) 19)) (hr (fx- hi (fx* h0 100)))
-                (l0 (fxshr (fx* lo 5243) 19)) (lr (fx- lo (fx* l0 100)))
-                (w7 (fxor 46 (fxor (fxshl (fx+ h0 48) 8)
-                      (fxor (fxshl (d2-m lut hr) 16)
-                        (fxor (fxshl (fx+ l0 48) 32) (fxshl (d2-m lut lr) 40)))))))
-           (strbuf-push-u56! out w7)))
-        ((fx= w 9)
-         (let* ((hi6 (fxshr (fx* v 274877907) 38)) (lo3 (fx- v (fx* hi6 1000)))
-                ((o1 !strbuf) (push-frac-w! out hi6 6)))
-           (push-d3! o1 lo3)))
-        ((fx= w 1) (strbuf-push-u16! out (fxor 46 (fxshl (fx+ v 48) 8))))
-        ((fx= w 2) (strbuf-push-u16! (strbuf-push-byte! out 46) (d2-m lut v)))
-        ((fx= w 4)
-         (let* ((hi (fxshr (fx* v 335545) 25)) (lo (d2-m lut (fx- v (fx* hi 100))))
-                (w4 (fxor 46 (fxor (fxshl (d2-m lut hi) 8) (fxshl (fxand lo 255) 24)))))
-           (strbuf-push-byte! (strbuf-push-u32! out w4) (fxshr lo 8))))
-        ((fx= w 5)
-         (let* ((hi (fxshr (fx* v 274877907) 38)) (lo (fx- v (fx* hi 1000))))
-           (push-d3! (strbuf-push-u16! (strbuf-push-byte! out 46) (d2-m lut hi)) lo)))
-        ((fx= w 7)
-         (let* ((hi (fxshr (fx* v 274877907) 38)) (lo (fx- v (fx* hi 1000))))
-           (push-d3! (push-frac-w! out hi 4) lo)))
+        ((not (fx= d2 48)) (strbuf-push-u16! (strbuf-push-byte! out (fx+ h 48)) dd))
+        ((not (fx= d1 48)) (strbuf-push-u16! out (fxor (fx+ h 48) (fxshl d1 8))))
+        (t (strbuf-push-byte! out (fx+ h 48))))))
+
+  ;; Emits 1..9 significant fractional digits for ns in 1..999999999 (without leading '.') into out without recursion.
+  (def- push-frac-digits! ((out !strbuf) (ns i64)) -> !strbuf
+    (let* ((q3 (fxshr (fx* ns 274877907) 38))
+           (c2 (fx- ns (fx* q3 1000)))
+           (c0 (fxshr (fx* q3 274877907) 38))
+           (c1 (fx- q3 (fx* c0 1000))))
+      (cond
+        ((and (fx= c1 0) (fx= c2 0)) (push-trim3! out c0))
+        ((fx= c2 0)
+         (let* ((lut (d2-lut-256))
+                (h0 (fxshr (fx* c0 5243) 19))
+                (dd0 (d2-m lut (fx- c0 (fx* h0 100))))
+                (h1 (fxshr (fx* c1 5243) 19))
+                (dd1 (d2-m lut (fx- c1 (fx* h1 100))))
+                (w4 (fxor (fx+ h0 48) (fxor (fxshl dd0 8) (fxshl (fx+ h1 48) 24))))
+                (d1 (fxand dd1 255))
+                (d2 (fxshr dd1 8)))
+           (cond
+             ((not (fx= d2 48)) (strbuf-push-u16! (strbuf-push-u32! out w4) dd1))
+             ((not (fx= d1 48)) (strbuf-push-byte! (strbuf-push-u32! out w4) d1))
+             (t (strbuf-push-u32! out w4)))))
         (t
-         (let* ((hi (fxshr (fx* v 274877907) 38)) (lo (fx- v (fx* hi 1000))))
-           (push-d3! (push-frac-w! out hi 5) lo))))))
+         (let* ((lut (d2-lut-256))
+                (h0 (fxshr (fx* c0 5243) 19))
+                (dd0 (d2-m lut (fx- c0 (fx* h0 100))))
+                (h1 (fxshr (fx* c1 5243) 19))
+                (dd1 (d2-m lut (fx- c1 (fx* h1 100))))
+                (w4 (fxor (fx+ h0 48) (fxor (fxshl dd0 8) (fxshl (fx+ h1 48) 24))))
+                ((o1 !strbuf) (strbuf-push-u16! (strbuf-push-u32! out w4) dd1)))
+           (push-trim3! o1 c2))))))
 
-  ;; Strips trailing decimal zeros from a 9-digit nanosecond value without idiv and writes .digits into out.
-  (def- push-frac-trim! ((out !strbuf) (v i64) (w i64)) -> !strbuf
-    (let ((q3 (fxshr (fx* v 274877907) 38)))
-      (if (and (fx> w 3) (fx= (fx* q3 1000) v))
-        (push-frac-trim! out q3 (fx- w 3))
-        (let ((q1 (fxshr (fx* v 429496730) 32)))
-          (if (fx= (fx* q1 10) v)
-            (push-frac-trim! out q1 (fx- w 1))
-            (push-frac-w! out v w))))))
+  ;; Appends '.' followed by 1..9 trimmed fractional digits for ns in 1..999999999 into out.
+  (def- push-frac-trim! ((out !strbuf) (ns i64)) -> !strbuf
+    (push-frac-digits! (strbuf-push-byte! out 46) ns))
 
-  ;; Omits the fractional suffix at zero and otherwise prints significant nanoseconds (used by duration-format).
-  (def- fraction-text ((nanos i64)) -> str
-    (if (fx= nanos 0) "" (strbuf-to-str (push-frac-trim! (strbuf-new 12) nanos 9))))
-
-  ;; Appends a validated civil date YYYY-MM-DD directly into out using inline word stores.
+  ;; Appends a validated civil date YYYY-MM-DD directly into out using inline word stores (zero u64 boxing).
   (def- push-date-fx! ((out !strbuf) (y i64) (m i64) (d i64)) -> !strbuf
     (let* ((lut (d2-lut-256))
            (yhi (fxshr (fx* y 671089) 26))
@@ -1158,55 +1136,71 @@
 
   ;; Appends canonical YYYY-MM-DD directly into out when d is valid; leaves out unchanged when invalid.
   (def (date-append! a) ((out !strbuf) (d (CivilDate a))) -> !strbuf
-    (let ((y (civildate-year d))
-          (m (civildate-month d))
-          (dy (civildate-day d)))
-      (cond
-        ((and (fixnump y) (fixnump m) (fixnump dy))
-         (let ((yi (int y)) (mi (int m)) (di (int dy)))
-           (if (date-ok-m yi mi di) (push-date-fx! out yi mi di) out)))
-        ((date-valid? d) (push-date-fx! out (int y) (int m) (int dy)))
-        (t out))))
+    (let ((y (civildate-year d)) (m (civildate-month d)) (dy (civildate-day d)))
+      (if (and (fixnump y) (fixnump m) (fixnump dy))
+        (let ((yi (fx-of-m y)) (mi (fx-of-m m)) (di (fx-of-m dy)))
+          (if (date-ok-m yi mi di) (push-date-fx! out yi mi di) out))
+        out)))
 
   ;; Emits a canonical civil date, retaining leading year zeros.
   (def (date-format a) ((d (CivilDate a))) -> (res/Result str str)
-    (let ((y (civildate-year d))
-          (m (civildate-month d))
-          (dy (civildate-day d)))
-      (cond
-        ((and (fixnump y) (fixnump m) (fixnump dy))
-         (let ((yi (int y)) (mi (int m)) (di (int dy)))
-           (if (date-ok-m yi mi di) (res/Ok (fmt-date-fx yi mi di)) (res/Err "datetime: invalid civil date"))))
-        ((date-valid? d) (res/Ok (fmt-date-fx (int y) (int m) (int dy))))
-        (t (res/Err "datetime: invalid civil date")))))
+    (let ((y (civildate-year d)) (m (civildate-month d)) (dy (civildate-day d)))
+      (if (and (fixnump y) (fixnump m) (fixnump dy))
+        (let ((yi (fx-of-m y)) (mi (fx-of-m m)) (di (fx-of-m dy)))
+          (if (date-ok-m yi mi di) (res/Ok (fmt-date-fx yi mi di)) (res/Err "datetime: invalid civil date")))
+        (res/Err "datetime: invalid civil date"))))
 
-  ;; Formats a validated wall time directly into a single strbuf using two inline u32 stores.
+  ;; Packs one zero-padded fractional triplet into three low ASCII bytes.
+  (defmacro frac-triplet-m (lut v)
+    `(let* ((v# ,v) (h# (fxshr (fx* v# 5243) 19)))
+       (fxor (fx+ h# 48) (fxshl (d2-m ,lut (fx- v# (fx* h# 100))) 8))))
+
+  ;; Fuses the decimal point with the first triplet or two, keeping -Os append calls to a minimum.
+  (def- push-time-frac! ((out !strbuf) (ns i64)) -> !strbuf
+    (let* ((lut (d2-lut-256))
+           (q3 (fxshr (fx* ns 274877907) 38))
+           (c2 (fx- ns (fx* q3 1000)))
+           (c0 (fxshr (fx* q3 274877907) 38))
+           (c1 (fx- q3 (fx* c0 1000)))
+           (a0 (frac-triplet-m lut c0))
+           (w4 (fxor 46 (fxshl a0 8))))
+      (if (and (fx= c1 0) (fx= c2 0))
+        (cond
+          ((not (fx= (fxshr a0 16) 48)) (strbuf-push-u32! out w4))
+          ((not (fx= (fxand (fxshr a0 8) 255) 48))
+           (strbuf-push-u16! (strbuf-push-byte! out 46) (fxand a0 65535)))
+          (t (strbuf-push-u16! out (fxand w4 65535))))
+        (let* ((a1 (frac-triplet-m lut c1))
+               (w7 (fxor w4 (fxshl a1 32))))
+          (cond
+            ((not (fx= c2 0)) (push-trim3! (strbuf-push-u56! out w7) c2))
+            ((not (fx= (fxshr a1 16) 48)) (strbuf-push-u56! out w7))
+            ((not (fx= (fxand (fxshr a1 8) 255) 48))
+             (strbuf-push-u16! (strbuf-push-u32! out w4) (fxand a1 65535)))
+            (t (strbuf-push-byte! (strbuf-push-u32! out w4) (fxand a1 255))))))))
+
+  ;; Formats a validated wall time directly into a single strbuf using two inline u32 stores (zero u64 boxing).
   (def- fmt-time-fx ((h i64) (m i64) (s i64) (ns i64)) -> str
     (let* ((lut (d2-lut-256))
            (dm (d2-m lut m))
            (w0 (fxor (d2-m lut h) (fxor (fxshl 58 16) (fxshl (fxand dm 255) 24))))
            (w1 (fxor (fxshr dm 8) (fxor (fxshl 58 8) (fxshl (d2-m lut s) 16))))
            ((o0 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 20) w0) w1)))
-      (strbuf-to-str (if (fx= ns 0) o0 (push-frac-trim! o0 ns 9)))))
+      (strbuf-to-str (if (fx= ns 0) o0 (push-time-frac! o0 ns)))))
 
   ;; Emits a canonical wall time with no redundant fractional zeros.
   (def (time-format a) ((v (CivilTime a))) -> (res/Result str str)
-    (let ((h (civiltime-hour v))
-          (m (civiltime-minute v))
-          (s (civiltime-second v))
-          (ns (civiltime-nanos v)))
-      (cond
-        ((and (fixnump h) (fixnump m) (fixnump s) (fixnump ns))
-         (let ((hi (int h)) (mi (int m)) (si (int s)) (ni (int ns)))
-           (if (time-ok-m hi mi si ni) (res/Ok (fmt-time-fx hi mi si ni)) (res/Err "datetime: invalid civil time"))))
-        ((time-valid? v)
-         (res/Ok (fmt-time-fx (int h) (int m) (int s) (int ns))))
-        (t (res/Err "datetime: invalid civil time")))))
+    (let ((h (civiltime-hour v)) (m (civiltime-minute v)) (s (civiltime-second v)) (ns (civiltime-nanos v)))
+      (if (and (fixnump h) (fixnump m) (fixnump s) (fixnump ns))
+        (let ((hi (fx-of-m h)) (mi (fx-of-m m)) (si (fx-of-m s)) (ni (fx-of-m ns)))
+          (if (time-ok-m hi mi si ni) (res/Ok (fmt-time-fx hi mi si ni)) (res/Err "datetime: invalid civil time")))
+        (res/Err "datetime: invalid civil time"))))
 
-  ;; Appends a validated RFC 3339 timestamp directly into out using packed 56-bit and 32-bit stores.
-  (def- push-datetime-fx! ((out !strbuf) (y i64) (m i64) (d i64) (h i64) (mi i64) (sc i64) (ns i64) (off i64)
-                           (mins i64)) -> !strbuf
+  ;; Appends a validated RFC 3339 timestamp from packed (pd, pt, ns, smins) using 5 register args and u56/u32 stores.
+  (def- push-datetime-fx! ((out !strbuf) (pd i64) (pt i64) (ns i64) (smins i64)) -> !strbuf
     (let* ((lut (d2-lut-256))
+           (y (fxshr pd 9)) (m (fxand (fxshr pd 5) 15)) (d (fxand pd 31))
+           (h (fxshr pt 12)) (mi (fxand (fxshr pt 6) 63)) (sc (fxand pt 63))
            (yhi (fxshr (fx* y 671089) 26))
            (ylo (fx- y (fx* yhi 100)))
            (w0 (fxor (d2-m lut yhi) (fxor (fxshl (d2-m lut ylo) 16) (fxor (fxshl 45 32) (fxshl (d2-m lut m) 40)))))
@@ -1215,179 +1209,243 @@
            (dsc (d2-m lut sc))
            ((o0 !strbuf) (strbuf-push-u56! (strbuf-push-u56! out w0) w1)))
       (if (fx= ns 0)
-        (if (fx= off 0)
+        (if (fx= smins 0)
           (let* ((w2 (fxor dmi (fxor (fxshl 58 16) (fxshl (fxand dsc 255) 24))))
                  (w3 (fxor (fxshr dsc 8) (fxshl 90 8))))
             (strbuf-push-u16! (strbuf-push-u32! o0 w2) w3))
-          (let* ((oh (fxshr (fx* mins 34953) 21))
+          (let* ((mins (if (fx< smins 0) (fx- 0 smins) smins))
+                 (oh (fxshr (fx* mins 34953) 21))
                  (om (fx- mins (fx* oh 60)))
                  (doh (d2-m lut oh))
-                 (sgn (if (fx< off 0) 45 43))
+                 (sgn (if (fx< smins 0) 45 43))
                  (w2 (fxor dmi (fxor (fxshl 58 16) (fxor (fxshl dsc 24) (fxor (fxshl sgn 40) (fxshl (fxand doh 255) 48))))))
                  (w3 (fxor (fxshr doh 8) (fxor (fxshl 58 8) (fxshl (d2-m lut om) 16)))))
             (strbuf-push-u32! (strbuf-push-u56! o0 w2) w3)))
-        (let* ((w2 (fxor dmi (fxor (fxshl 58 16) (fxshl (fxand dsc 255) 24))))
-               ((o1 !strbuf) (push-frac-trim! (strbuf-push-byte! (strbuf-push-u32! o0 w2) (fxshr dsc 8)) ns 9)))
-          (if (fx= off 0)
+        (let* ((w2 (fxor dmi (fxor (fxshl 58 16) (fxor (fxshl dsc 24) (fxshl 46 40)))))
+               ((o1 !strbuf) (push-frac-digits! (strbuf-push-u16! (strbuf-push-u32! o0 (fxand w2 4294967295)) (fxshr w2 32)) ns)))
+          (if (fx= smins 0)
             (strbuf-push-byte! o1 90)
-            (let* ((oh (fxshr (fx* mins 34953) 21))
+            (let* ((mins (if (fx< smins 0) (fx- 0 smins) smins))
+                   (oh (fxshr (fx* mins 34953) 21))
                    (om (fx- mins (fx* oh 60)))
-                   (w4 (fxor (if (fx< off 0) 45 43) (fxor (fxshl (d2-m lut oh) 8) (fxshl 58 24)))))
+                   (w4 (fxor 973078528 (fxor (if (fx< smins 0) 45 43) (fxshl (d2-m lut oh) 8)))))
               (strbuf-push-u16! (strbuf-push-u32! o1 w4) (d2-m lut om))))))))
 
   ;; Formats a validated RFC 3339 timestamp into a fresh string.
-  (def- fmt-datetime-fx ((y i64) (m i64) (d i64) (h i64) (mi i64) (sc i64) (ns i64) (off i64) (mins i64)) -> str
-    (strbuf-to-str (push-datetime-fx! (strbuf-new 36) y m d h mi sc ns off mins)))
+  (def- fmt-datetime-fx ((pd i64) (pt i64) (ns i64) (smins i64)) -> str
+    (strbuf-to-str (push-datetime-fx! (strbuf-new 36) pd pt ns smins)))
 
   ;; Appends canonical RFC 3339 directly into out when v is valid and minute-aligned; leaves out unchanged otherwise.
   (def (datetime-append! a b c) ((out !strbuf) (v (DateTime a b c))) -> !strbuf
-    (let* ((d (datetime-date v))
-           (tm (datetime-time v))
-           (off (datetime-offset-secs v))
-           (y (civildate-year d))
-           (m (civildate-month d))
-           (dy (civildate-day d))
-           (h (civiltime-hour tm))
-           (mi (civiltime-minute tm))
-           (sc (civiltime-second tm))
-           (ns (civiltime-nanos tm)))
-      (cond
-        ((and (fixnump y) (fixnump m) (fixnump dy) (fixnump h) (fixnump mi) (fixnump sc) (fixnump ns) (fixnump off))
-         (let ((yi (int y)) (mi2 (int m)) (di (int dy))
-               (hi (int h)) (mni (int mi)) (sci (int sc)) (nsi (int ns)) (oi (int off)))
-           (if (and (date-ok-m yi mi2 di) (time-ok-m hi mni sci nsi) (fx>= oi -86340) (fx<= oi 86340))
-             (let* ((abs-off (if (fx< oi 0) (fx- 0 oi) oi))
-                    (mins (fxshr (fx* abs-off 559241) 25)))
-               (if (fx= (fx* mins 60) abs-off)
-                 (push-datetime-fx! out yi mi2 di hi mni sci nsi oi mins)
-                 out))
-             out)))
-        ((datetime-valid? v)
-         (let* ((oi (int off)) (abs-off (if (fx< oi 0) (fx- 0 oi) oi))
-                (mins (fxshr (fx* abs-off 559241) 25)))
-           (if (fx= (fx* mins 60) abs-off)
-             (push-datetime-fx! out (int y) (int m) (int dy) (int h) (int mi) (int sc) (int ns) oi mins)
-             out)))
-        (t out))))
+    (let* ((d (datetime-date v)) (tm (datetime-time v)) (off (datetime-offset-secs v))
+           (y (civildate-year d)) (m (civildate-month d)) (dy (civildate-day d))
+           (h (civiltime-hour tm)) (mi (civiltime-minute tm))
+           (sc (civiltime-second tm)) (ns (civiltime-nanos tm)))
+      (if (and (fixnump y) (fixnump m) (fixnump dy) (fixnump h) (fixnump mi) (fixnump sc) (fixnump ns) (fixnump off))
+        (let ((yi (fx-of-m y)) (mi2 (fx-of-m m)) (di (fx-of-m dy))
+              (hi (fx-of-m h)) (mni (fx-of-m mi)) (sci (fx-of-m sc)) (nsi (fx-of-m ns)) (oi (fx-of-m off)))
+          (if (and (date-ok-m yi mi2 di) (time-ok-m hi mni sci nsi) (fx>= oi -86340) (fx<= oi 86340))
+            (let* ((abs-off (if (fx< oi 0) (fx- 0 oi) oi))
+                   (mins (fxshr (fx* abs-off 559241) 25)))
+              (if (fx= (fx* mins 60) abs-off)
+                (push-datetime-fx! out
+                  (fxor (fxshl yi 9) (fxor (fxshl mi2 5) di))
+                  (fxor (fxshl hi 12) (fxor (fxshl mni 6) sci))
+                  nsi (if (fx< oi 0) (fx- 0 mins) mins))
+                out))
+            out))
+        out)))
 
   ;; Refuses sub-minute numeric offsets rather than silently changing the instant on serialization.
   (def (datetime-format a b c) ((v (DateTime a b c))) -> (res/Result str str)
-    (let* ((d (datetime-date v))
-           (tm (datetime-time v))
-           (off (datetime-offset-secs v))
-           (y (civildate-year d))
-           (m (civildate-month d))
-           (dy (civildate-day d))
-           (h (civiltime-hour tm))
-           (mi (civiltime-minute tm))
-           (sc (civiltime-second tm))
-           (ns (civiltime-nanos tm)))
-      (cond
-        ((and (fixnump y) (fixnump m) (fixnump dy) (fixnump h) (fixnump mi) (fixnump sc) (fixnump ns) (fixnump off))
-         (let ((yi (int y)) (mi2 (int m)) (di (int dy))
-               (hi (int h)) (mni (int mi)) (sci (int sc)) (nsi (int ns)) (oi (int off)))
-           (if (and (date-ok-m yi mi2 di) (time-ok-m hi mni sci nsi) (fx>= oi -86340) (fx<= oi 86340))
-             (let* ((abs-off (if (fx< oi 0) (fx- 0 oi) oi))
-                    (mins (fxshr (fx* abs-off 559241) 25)))
-               (if (fx= (fx* mins 60) abs-off)
-                 (res/Ok (fmt-datetime-fx yi mi2 di hi mni sci nsi oi mins))
-                 (res/Err "datetime: invalid timestamp or non-RFC 3339 offset")))
-             (res/Err "datetime: invalid timestamp or non-RFC 3339 offset"))))
-        ((datetime-valid? v)
-         (let* ((oi (int off)) (abs-off (if (fx< oi 0) (fx- 0 oi) oi))
-                (mins (fxshr (fx* abs-off 559241) 25)))
-           (if (fx= (fx* mins 60) abs-off)
-             (res/Ok (fmt-datetime-fx (int y) (int m) (int dy) (int h) (int mi) (int sc) (int ns) oi mins))
-             (res/Err "datetime: invalid timestamp or non-RFC 3339 offset"))))
-        (t (res/Err "datetime: invalid timestamp or non-RFC 3339 offset")))))
+    (let* ((d (datetime-date v)) (tm (datetime-time v)) (off (datetime-offset-secs v))
+           (y (civildate-year d)) (m (civildate-month d)) (dy (civildate-day d))
+           (h (civiltime-hour tm)) (mi (civiltime-minute tm))
+           (sc (civiltime-second tm)) (ns (civiltime-nanos tm)))
+      (if (and (fixnump y) (fixnump m) (fixnump dy) (fixnump h) (fixnump mi) (fixnump sc) (fixnump ns) (fixnump off))
+        (let ((yi (fx-of-m y)) (mi2 (fx-of-m m)) (di (fx-of-m dy))
+              (hi (fx-of-m h)) (mni (fx-of-m mi)) (sci (fx-of-m sc)) (nsi (fx-of-m ns)) (oi (fx-of-m off)))
+          (if (and (date-ok-m yi mi2 di) (time-ok-m hi mni sci nsi) (fx>= oi -86340) (fx<= oi 86340))
+            (let* ((abs-off (if (fx< oi 0) (fx- 0 oi) oi))
+                   (mins (fxshr (fx* abs-off 559241) 25)))
+              (if (fx= (fx* mins 60) abs-off)
+                (res/Ok (fmt-datetime-fx
+                          (fxor (fxshl yi 9) (fxor (fxshl mi2 5) di))
+                          (fxor (fxshl hi 12) (fxor (fxshl mni 6) sci))
+                          nsi (if (fx< oi 0) (fx- 0 mins) mins)))
+                (res/Err "datetime: invalid timestamp or non-RFC 3339 offset")))
+            (res/Err "datetime: invalid timestamp or non-RFC 3339 offset")))
+        (res/Err "datetime: invalid timestamp or non-RFC 3339 offset"))))
 
-  ;; Carries the number and the first unconsumed byte; -1 means missing or oversized.
-  (struct (ScanNat n) (val n) (end i64))
+  ;; Pure-fixnum 63-bit decimal scanner returning (values hi lo end) where val = (hi<<60)|lo and hi = -1 on missing/overflow.
+  (def- scan-u63-loop ((s str) (i i64) (slen i64) (acc i64)) -> (values i64 i64 i64)
+    (if (fx>= i slen)
+      (values 0 acc i)
+      (let ((d (fx- (byte s i) 48)))
+        (if (and (fx>= d 0) (fx<= d 9))
+          (cond
+            ((fx<= acc 115292150460684696)
+             (scan-u63-loop s (fx+ i 1) slen (fx+ (fx* acc 10) d)))
+            ((or (fx> acc 922337203685477580) (and (fx= acc 922337203685477580) (fx> d 7)))
+             (values -1 0 i))
+            (t
+             (let ((j (fx+ i 1)))
+               (if (and (fx< j slen) (digit? (byte s j)))
+                 (values -1 0 j)
+                 (let* ((u (u64+ (u64* (u64-or acc 0) 10) (u64-or d 0)))
+                        (hi0 (u64-and (u64-shr u 60) 7))
+                        (lo0 (u64-and u 1152921504606846975)))
+                   (values (if (fixnump hi0) hi0 0) (if (fixnump lo0) lo0 0) j))))))
+          (values 0 acc i)))))
 
-  ;; Stops at the first non-digit or on overflow, keeping intermediate integers bounded.
-  (def- (nat-loop a b) ((s str) (i i64) (acc a) (limit b)) -> (ScanNat i64)
-    (let ((b (peek s i)))
-      (if (digit? b)
-        (let ((n (+ (* (int acc) 10) (fx- b 48))))
-          (if (> n (int limit)) (make-scannat -1 i) (nat-loop s (fx+ i 1) n limit)))
-        (make-scannat (int acc) i))))
+  ;; Requires at least one ASCII digit at i and scans up to 2^63-1 in pure fixnums (zero u64/bignum boxing).
+  (def- scan-u63 ((s str) (i i64) (slen i64)) -> (values i64 i64 i64)
+    (if (fx>= i slen)
+      (values -1 0 i)
+      (let ((d (fx- (byte s i) 48)))
+        (if (and (fx>= d 0) (fx<= d 9))
+          (scan-u63-loop s (fx+ i 1) slen d)
+          (values -1 0 i)))))
 
-  ;; Requires a digit at the starting position, including after a delimiter.
-  (def- (scan-nat a) ((s str) (i i64) (limit a)) -> (ScanNat i64)
-    (if (digit? (peek s i)) (nat-loop s i 0 limit) (make-scannat -1 i)))
+  ;; Adds normalized (dd, ds) (0 <= ds < 86400) to (days, secs) and checks against 2^63-1 seconds; returns days = -1 on overflow.
+  (def- dur-add-norm ((days i64) (secs i64) (dd i64) (ds i64)) -> (values i64 i64)
+    (let* ((s1 (fx+ secs ds))
+           (carry (if (fx>= s1 86400) 1 0))
+           (ns (if (fx= carry 1) (fx- s1 86400) s1))
+           (d1 (fx+ (fx+ days dd) carry)))
+      (if (or (fx> d1 106751991167300) (and (fx= d1 106751991167300) (fx> ns 55807)))
+        (values -1 0)
+        (values d1 ns))))
 
-  ;; Caps the symmetric duration magnitude and cron step inputs at signed 64-bit whole seconds.
-  (def- max-whole () -> int 9223372036854775807)
+  ;; Builds a normalized Duration from already-bounded (days, secs, nanos).
+  (def- dur-make-ok ((sgn i64) (days i64) (secs i64) (nanos i64)) -> (res/Result (Duration i64) str)
+    (res/Ok (make-duration (if (and (fx= days 0) (fx= secs 0) (fx= nanos 0)) 1 sgn) days secs nanos)))
 
-  ;; Splits a bounded duration magnitude into normalized days and residual seconds.
-  (def- (duration-value a) ((sgn i64) (raw a) (nanos i64)) -> (res/Result (Duration i64) str)
-    (let ((whole (int raw)))
-      (if (> whole (int (max-whole)))
-        (res/Err "datetime: duration overflow")
-        (res/Ok (make-duration (if (and (= whole 0) (fx= nanos 0)) 1 sgn)
-                               (/ whole 86400) (mod whole 86400) nanos)))))
+  ;; Adds a 63-bit seconds component (hi, lo) to normalized (days, secs) and constructs the Duration Result.
+  (def- dur-add-secs ((sgn i64) (days i64) (secs i64) (hi i64) (lo i64) (nanos i64)) -> (res/Result (Duration i64) str)
+    (if (and (fx= hi 0) (fx< lo 86400))
+      (bind (d1 s1) (dur-add-norm days secs 0 lo)
+        (if (fx< d1 0) (res/Err "datetime: duration overflow") (dur-make-ok sgn d1 s1 nanos)))
+      (let* ((w (u64-or (u64-shl (u64-or hi 0) 60) (u64-or lo 0)))
+             (dd0 (u64-and (u64-shr (u64-mulhi (u64-shr w 7) 13992196986280430263) 9) 140737488355327))
+             (ds0 (u64-and (u64- w (u64* dd0 86400)) 131071))
+             (dd (if (fixnump dd0) dd0 0))
+             (ds (if (fixnump ds0) ds0 0)))
+        (bind (d1 s1) (dur-add-norm days secs dd ds)
+          (if (fx< d1 0) (res/Err "datetime: duration overflow") (dur-make-ok sgn d1 s1 nanos))))))
 
-  ;; Locates the end of a fractional run without accepting a tenth digit.
-  (def- frac-end ((s str) (i i64) (left i64)) -> i64
-    (if (and (fx> left 0) (digit? (peek s i))) (frac-end s (fx+ i 1) (fx- left 1)) i))
-
-  ;; Consumes H, M, S at most once in order and requires at least one component after T.
-  (def- (duration-clock a) ((s str) (i i64) (sgn i64) (rank i64) (raw a)) -> (res/Result (Duration i64) str)
-    (let ((whole (int raw)))
-      (cond
-        ((> whole (int (max-whole))) (res/Err "datetime: duration overflow"))
-        ((and (fx= i (len s)) (fx> rank 0)) (duration-value sgn whole 0))
-        (t
-         (let* ((num (scan-nat s i (max-whole)))
-                (n (int (scannat-val num))) (end (scannat-end num)) (unit (peek s end)))
-           (cond
-             ((< n 0) (res/Err "datetime: missing or oversized duration component"))
-             ((and (fx= unit 72) (fx< rank 1)) (duration-clock s (fx+ end 1) sgn 1 (+ whole (* n 3600))))
-             ((and (fx= unit 77) (fx< rank 2)) (duration-clock s (fx+ end 1) sgn 2 (+ whole (* n 60))))
-             ((and (fx= unit 83) (fx= (fx+ end 1) (len s))) (duration-value sgn (+ whole n) 0))
-             ((fx= unit 46)
-              (let* ((start (fx+ end 1)) (stop (frac-end s start 9)) (ns (read-nanos s start stop)))
-                (if (and (fx>= ns 0) (fx= (peek s stop) 83) (fx= (fx+ stop 1) (len s)))
-                  (duration-value sgn (+ whole n) ns)
-                  (res/Err "datetime: invalid fractional seconds in duration"))))
-             (t (res/Err "datetime: invalid duration component order or unit"))))))))
+  ;; Consumes H, M, S at most once in order in normalized (days, secs) fixnums (zero bignums, zero u64 boxing).
+  (def- duration-clock ((s str) (i i64) (slen i64) (sgn i64) (rank i64) (days i64) (secs i64)) -> (res/Result (Duration i64) str)
+    (if (and (fx= i slen) (fx> rank 0))
+      (dur-make-ok sgn days secs 0)
+      (bind (hi lo end) (scan-u63 s i slen)
+        (if (fx< hi 0)
+          (res/Err "datetime: missing or oversized duration component")
+          (let ((unit (if (fx< end slen) (byte s end) -1)))
+            (cond
+              ((and (fx= unit 72) (fx< rank 1))
+               (if (or (fx> hi 0) (fx> lo 2562047788015215))
+                 (res/Err "datetime: duration overflow")
+                 (let* ((dh (if (fx< lo 24) 0
+                              (let ((q0 (u64-and (u64-shr (u64-mulhi (u64-shr (u64-or lo 0) 3) 12297829382473034411) 1) 140737488355327)))
+                                (if (fixnump q0) q0 0))))
+                        (rh (fx- lo (fx* dh 24))))
+                   (bind (d1 s1) (dur-add-norm days secs dh (fx* rh 3600))
+                     (if (fx< d1 0)
+                       (res/Err "datetime: duration overflow")
+                       (duration-clock s (fx+ end 1) slen sgn 1 d1 s1))))))
+              ((and (fx= unit 77) (fx< rank 2))
+               (if (or (fx> hi 0) (fx> lo 153722867280912930))
+                 (res/Err "datetime: duration overflow")
+                 (let* ((dm (if (fx< lo 1440) 0
+                              (let ((q0 (u64-and (u64-shr (u64-mulhi (u64-shr (u64-or lo 0) 5) 13117684674637903372) 5) 140737488355327)))
+                                (if (fixnump q0) q0 0))))
+                        (rm (fx- lo (fx* dm 1440))))
+                   (bind (d1 s1) (dur-add-norm days secs dm (fx* rm 60))
+                     (if (fx< d1 0)
+                       (res/Err "datetime: duration overflow")
+                       (duration-clock s (fx+ end 1) slen sgn 2 d1 s1))))))
+              ((and (fx= unit 83) (fx= (fx+ end 1) slen))
+               (dur-add-secs sgn days secs hi lo 0))
+              ((fx= unit 46)
+               (let* ((start (fx+ end 1)) (stop (fx- slen 1)) (w (fx- stop start)))
+                 (if (and (fx>= w 1) (fx<= w 9) (fx= (byte s stop) 83))
+                   (let ((ns (read-nanos s start stop)))
+                     (if (fx< ns 0)
+                       (res/Err "datetime: invalid fractional seconds in duration")
+                       (dur-add-secs sgn days secs hi lo ns)))
+                   (res/Err "datetime: invalid fractional seconds in duration"))))
+              (t (res/Err "datetime: invalid duration component order or unit"))))))))
 
   ;; Parses fixed-length ISO durations, deliberately excluding calendar months, years, and weeks.
   (def duration-parse ((s str)) -> (res/Result (Duration i64) str)
-    (let* ((head (peek s 0)) (sgn (if (fx= head 45) -1 1))
-           (p (if (or (fx= head 43) (fx= head 45)) 1 0)) (i (fx+ p 1)))
+    (let* ((slen (len s))
+           (head (if (fx> slen 0) (byte s 0) -1))
+           (sgn (if (fx= head 45) -1 1))
+           (p (if (or (fx= head 43) (fx= head 45)) 1 0))
+           (i (fx+ p 1)))
       (cond
-        ((not (fx= (peek s p) 80)) (res/Err "datetime: expected ISO duration starting with P"))
-        ((fx= (peek s i) 84) (duration-clock s (fx+ i 1) sgn 0 0))
+        ((or (fx>= p slen) (not (fx= (byte s p) 80)))
+         (res/Err "datetime: expected ISO duration starting with P"))
+        ((and (fx< i slen) (fx= (byte s i) 84))
+         (duration-clock s (fx+ i 1) slen sgn 0 0 0))
         (t
-         (let* ((num (scan-nat s i (max-whole)))
-                (n (int (scannat-val num))) (end (scannat-end num)) (next (fx+ end 1)))
-           (if (and (>= n 0) (fx= (peek s end) 68))
-             (let ((whole (* n 86400)))
-               (cond ((fx= next (len s)) (duration-value sgn whole 0))
-                     ((fx= (peek s next) 84) (duration-clock s (fx+ next 1) sgn 0 whole))
-                     (t (res/Err "datetime: invalid duration suffix"))))
+         (bind (hi lo end) (scan-u63 s i slen)
+           (if (and (fx>= hi 0) (fx< end slen) (fx= (byte s end) 68))
+             (let ((next (fx+ end 1)))
+               (cond
+                 ((fx= next slen)
+                  (if (or (fx> hi 0) (fx> lo 106751991167300))
+                    (res/Err "datetime: duration overflow")
+                    (dur-make-ok sgn lo 0 0)))
+                 ((fx= (byte s next) 84)
+                  (if (or (fx> hi 0) (fx> lo 106751991167300))
+                    (res/Err "datetime: duration overflow")
+                    (duration-clock s (fx+ next 1) slen sgn 0 lo 0)))
+                 (t (res/Err "datetime: invalid duration suffix"))))
              (res/Err "datetime: missing or oversized duration days")))))))
 
-  ;; Emits one canonical nonzero duration field.
-  (def- duration-field ((n i64) (unit str)) -> str
-    (if (fx= n 0) "" (cat (str n) unit)))
+  ;; Appends a 1- or 2-digit nonnegative integer (0..99) followed by ASCII unit byte u into out.
+  (def- push-dur-u2! ((out !strbuf) (v i64) (u i64)) -> !strbuf
+    (if (fx< v 10)
+      (strbuf-push-u16! out (fxor (fx+ v 48) (fxshl u 8)))
+      (strbuf-push-byte! (strbuf-push-u16! out (d2-m (d2-lut-256) v)) u)))
+
+  ;; Formats a validated nonzero duration into a single strbuf with zero hardware divisions.
+  (def- fmt-duration-fx ((si i64) (di i64) (sci i64) (ni i64)) -> str
+    (let* (((sb0 !strbuf) (if (fx= si -1) (strbuf-push-u16! (strbuf-new 48) 20525) (strbuf-push-byte! (strbuf-new 48) 80)))
+           ((sb1 !strbuf) (cond ((fx= di 0) sb0)
+                                ((fx< di 100) (push-dur-u2! sb0 di 68))
+                                (t (strbuf-push-byte! (strbuf-push-i64! sb0 di) 68)))))
+      (if (and (fx= sci 0) (fx= ni 0))
+        (strbuf-to-str sb1)
+        (let* ((h (fxshr (fx* sci 2386093) 33))
+               (rem (fx- sci (fx* h 3600)))
+               (m (fxshr (fx* rem 34953) 21))
+               (s (fx- rem (fx* m 60)))
+               ((sb2 !strbuf) (strbuf-push-byte! sb1 84))
+               ((sb3 !strbuf) (if (fx= h 0) sb2 (push-dur-u2! sb2 h 72)))
+               ((sb4 !strbuf) (if (fx= m 0) sb3 (push-dur-u2! sb3 m 77))))
+          (if (and (fx= s 0) (fx= ni 0))
+            (strbuf-to-str sb4)
+            (let* (((sb5 !strbuf) (if (fx< s 10) (strbuf-push-byte! sb4 (fx+ s 48)) (strbuf-push-u16! sb4 (d2-m (d2-lut-256) s))))
+                   ((sb6 !strbuf) (if (fx= ni 0) sb5 (push-frac-trim! sb5 ni))))
+              (strbuf-to-str (strbuf-push-byte! sb6 83))))))))
 
   ;; Validates normalized magnitudes before formatting; the canonical zero is PT0S.
   (def (duration-format a) ((v (Duration a))) -> (res/Result str str)
     (let ((sgn (duration-sign v)) (days (duration-days v)) (secs (duration-secs v)) (ns (duration-nanos v)))
-      (if (and (numberp sgn) (or (equal sgn -1) (equal sgn 1)) (in-range? days 0 106751991167300)
-               (in-range? secs 0 86399) (in-range? ns 0 999999999) (<= (+ (* (int days) 86400) (int secs)) (int (max-whole))))
-        (let ((days (int days)) (secs (int secs)) (ns (int ns)))
-          (if (and (equal days 0) (fx= secs 0) (fx= ns 0))
-            (res/Ok "PT0S")
-            (let ((s (fxmod secs 60)))
-              (res/Ok (cat (if (equal sgn -1) "-P" "P")
-                           (duration-field days "D")
-                           (if (and (fx= secs 0) (fx= ns 0)) ""
-                             (cat "T" (duration-field (fx/ secs 3600) "H")
-                                  (duration-field (fxmod (fx/ secs 60) 60) "M")
-                                  (if (and (fx= s 0) (fx= ns 0)) "" (cat (str s) (fraction-text ns) "S")))))))))
+      (if (and (fixnump sgn) (fixnump days) (fixnump secs) (fixnump ns))
+        (let ((si (fx-of-m sgn)) (di (fx-of-m days)) (sci (fx-of-m secs)) (ni (fx-of-m ns)))
+          (if (and (or (fx= si -1) (fx= si 1))
+                   (fx>= di 0) (fx<= di 106751991167300)
+                   (fx>= sci 0) (fx<= sci 86399)
+                   (fx>= ni 0) (fx<= ni 999999999)
+                   (or (fx< di 106751991167300) (fx<= sci 55807)))
+            (if (and (fx= di 0) (fx= sci 0) (fx= ni 0))
+              (res/Ok "PT0S")
+              (res/Ok (fmt-duration-fx si di sci ni)))
+            (res/Err "datetime: invalid or overflowing duration")))
         (res/Err "datetime: invalid or overflowing duration"))))
 
   ;; Stores clock/day masks and, only when needed, eligible years in one Gregorian cycle.
@@ -1403,45 +1461,66 @@
     (if (fx> pos hi) acc
       (step-bits (fx+ pos step) hi step (fxor acc (fxshl 1 pos)))))
 
-  ;; Finds an exact three-letter name inside the field's ordered name table.
-  (def- cron-name-index ((name str) (names str) (i i64)) -> i64
-    (cond ((fx>= i (len names)) -1)
-          ((string-eq-at names i name) (fx/ i 3))
-          (t (cron-name-index name names (fx+ i 3)))))
+  ;; Unboxed fixnum decimal scanner up to limit (<= 59), returning (values -1 i) on missing digit or overflow.
+  (def- scan-small-loop ((s str) (i i64) (slen i64) (acc i64) (limit i64)) -> (values i64 i64)
+    (if (fx>= i slen)
+      (values acc i)
+      (let ((d (fx- (byte s i) 48)))
+        (if (and (fx>= d 0) (fx<= d 9))
+          (let ((n (fx+ (fx* acc 10) d)))
+            (if (fx> n limit) (values -1 i) (scan-small-loop s (fx+ i 1) slen n limit)))
+          (values acc i)))))
 
-  ;; Reads a numeric endpoint or an unambiguous three-letter month or weekday name.
-  (def- cron-atom ((s str) (i i64) (lo i64) (hi i64) (names str)) -> (ScanNat i64)
-    (if (or (digit? (peek s i)) (fx= (len names) 0) (fx> (fx+ i 3) (len s)))
-      (scan-nat s i hi)
-      (let ((name (cron-name-index (string-downcase (sub s i (fx+ i 3))) names 0)))
-        (make-scannat (if (fx< name 0) -1 (fx+ lo name)) (fx+ i 3)))))
+  ;; Requires a leading ASCII digit and decodes a small cron field endpoint up to limit with zero heap allocations.
+  (def- scan-small-nat ((s str) (i i64) (slen i64) (limit i64)) -> (values i64 i64)
+    (if (fx>= i slen)
+      (values -1 i)
+      (let ((d (fx- (byte s i) 48)))
+        (if (and (fx>= d 0) (fx<= d 9))
+          (if (fx> d limit) (values -1 i) (scan-small-loop s (fx+ i 1) slen d limit))
+          (values -1 i)))))
 
-  ;; Carries a field's mask and cursor; zero means a malformed field.
-  (struct FieldScan (mask i64) (end i64))
+  ;; Maps a 3-letter case-insensitive month name (kind=1) or weekday name (kind=2) via bit-folded 24-bit word.
+  (def- cron-name-val ((s str) (i i64) (kind i64)) -> i64
+    (let ((w (fxor (fxor (byte s i) 32)
+                   (fxor (fxshl (fxor (byte s (fx+ i 1)) 32) 8)
+                         (fxshl (fxor (byte s (fx+ i 2)) 32) 16)))))
+      (if (fx= kind 1)
+        (case w
+          (7233898 1) (6448486 2) (7496045 3) (7499873 4) (7954797 5) (7239018 6)
+          (7107946 7) (6780257 8) (7366003 9) (7627631 10) (7761774 11) (6514020 12) (else -1))
+        (case w
+          (7239027 0) (7237485 1) (6649204 2) (6579575 3) (7694452 4) (6910566 5) (7627123 6) (else -1)))))
+
+  ;; Reads a numeric endpoint or an unambiguous three-letter month or weekday name without allocating substrings.
+  (def- cron-atom ((s str) (i i64) (slen i64) (hi i64) (kind i64)) -> (values i64 i64)
+    (if (or (fx= kind 0) (fx>= i slen) (digit? (byte s i)) (fx> (fx+ i 3) slen))
+      (scan-small-nat s i slen hi)
+      (values (cron-name-val s i kind) (fx+ i 3))))
 
   ;; Finishes a wildcard, range or singleton, allowing steps only on wildcards and ranges.
-  (def- cron-term-tail ((s str) (i i64) (a i64) (b i64) (range? bool)) -> FieldScan
+  (def- cron-term-tail ((s str) (i i64) (slen i64) (a i64) (b i64) (range? bool)) -> (values i64 i64)
     (cond
-      ((fx< b a) (make-fieldscan 0 i))
-      ((not (fx= (peek s i) 47)) (make-fieldscan (range-bits a b) i))
+      ((fx< b a) (values 0 i))
+      ((or (fx>= i slen) (not (fx= (byte s i) 47))) (values (range-bits a b) i))
       (range?
-       (let* ((n (scan-nat s (fx+ i 1) (max-whole))) (step (int (scannat-val n))))
-         (if (> step 0)
-           (make-fieldscan (step-bits a b (if (> step 60) 60 step) 0) (scannat-end n))
-           (make-fieldscan 0 i))))
-      (t (make-fieldscan 0 i))))
+       (bind (hi lo end) (scan-u63 s (fx+ i 1) slen)
+         (if (or (fx< hi 0) (and (fx= hi 0) (fx= lo 0)))
+           (values 0 i)
+           (values (step-bits a b (if (or (fx> hi 0) (fx> lo 60)) 60 lo) 0) end))))
+      (t (values 0 i))))
 
   ;; Interprets a comma-delimited term without consuming its following delimiter.
-  (def- cron-term ((s str) (i i64) (lo i64) (hi i64) (names str)) -> FieldScan
-    (if (fx= (peek s i) 42)
-      (cron-term-tail s (fx+ i 1) lo hi t)
-      (let* ((first (cron-atom s i lo hi names)) (a (int (scannat-val first))) (p (scannat-end first)))
+  (def- cron-term ((s str) (i i64) (slen i64) (lo i64) (hi i64) (kind i64)) -> (values i64 i64)
+    (if (and (fx< i slen) (fx= (byte s i) 42))
+      (cron-term-tail s (fx+ i 1) slen lo hi t)
+      (bind (a p) (cron-atom s i slen hi kind)
         (cond
-          ((fx< a lo) (make-fieldscan 0 i))
-          ((fx= (peek s p) 45)
-           (let ((last (cron-atom s (fx+ p 1) lo hi names)))
-             (cron-term-tail s (scannat-end last) a (int (scannat-val last)) t)))
-          (t (cron-term-tail s p a a nil))))))
+          ((fx< a lo) (values 0 i))
+          ((and (fx< p slen) (fx= (byte s p) 45))
+           (bind (b end) (cron-atom s (fx+ p 1) slen hi kind)
+             (cron-term-tail s end slen a b t)))
+          (t (cron-term-tail s p slen a a nil))))))
 
   ;; Allows tabs and spaces, not newlines, comments or commands after a schedule.
   (def- cron-space? ((b i64)) -> bool
@@ -1451,15 +1530,16 @@
   (def- cron-skip-space ((s str) (i i64)) -> i64
     (if (cron-space? (peek s i)) (cron-skip-space s (fx+ i 1)) i))
 
-  ;; Unions comma-list terms and requires a field boundary or end of input.
-  (def- cron-field ((s str) (i i64) (lo i64) (hi i64) (names str) (acc i64)) -> FieldScan
-    (let* ((term (cron-term s i lo hi names)) (mask (fieldscan-mask term))
-           (p (fieldscan-end term)) (b (peek s p)))
-      (cond
-        ((fx= mask 0) term)
-        ((fx= b 44) (cron-field s (fx+ p 1) lo hi names (fxor acc mask)))
-        ((or (fx= b -1) (cron-space? b)) (make-fieldscan (fxor acc mask) (cron-skip-space s p)))
-        (t (make-fieldscan 0 p)))))
+  ;; Unions comma-list terms and requires a field boundary or end of input (zero FieldScan heap allocs).
+  (def- cron-field ((s str) (i i64) (slen i64) (lo i64) (hi i64) (kind i64) (acc i64)) -> (values i64 i64)
+    (bind (mask p) (cron-term s i slen lo hi kind)
+      (if (fx= mask 0)
+        (values 0 p)
+        (let ((b (if (fx< p slen) (byte s p) -1)))
+          (cond
+            ((fx= b 44) (cron-field s (fx+ p 1) slen lo hi kind (fxor acc mask)))
+            ((or (fx= b -1) (cron-space? b)) (values (fxor acc mask) (cron-skip-space s p)))
+            (t (values 0 p)))))))
 
   ;; Drops months that can never contain one of the required month days, even in a leap year.
   (def- viable-months ((months i64) (dom i64)) -> i64
@@ -1480,21 +1560,21 @@
 
   ;; Reads five fields in order, preserving Vixie's leading-star flags for the day fields.
   (def- cron-five ((s str) (start i64)) -> (res/Result CronExpr str)
-    (let* ((mi (cron-field s start 0 59 "" 0))
-           (hr (cron-field s (fieldscan-end mi) 0 23 "" 0))
-           (p-dom (fieldscan-end hr)) (dom (cron-field s p-dom 1 31 "" 0))
-           (mo (cron-field s (fieldscan-end dom) 1 12 "janfebmaraprmayjunjulaugsepoctnovdec" 0))
-           (p-dow (fieldscan-end mo)) (dow (cron-field s p-dow 0 7 "sunmontuewedthufrisat" 0)))
-      (cond
-        ((fx= (fieldscan-mask mi) 0) (res/Err "datetime: invalid cron minute field"))
-        ((fx= (fieldscan-mask hr) 0) (res/Err "datetime: invalid cron hour field"))
-        ((fx= (fieldscan-mask dom) 0) (res/Err "datetime: invalid cron day-of-month field"))
-        ((fx= (fieldscan-mask mo) 0) (res/Err "datetime: invalid cron month field"))
-        ((fx= (fieldscan-mask dow) 0) (res/Err "datetime: invalid cron day-of-week field"))
-        ((not (fx= (fieldscan-end dow) (len s))) (res/Err "datetime: trailing cron input"))
-        (t (res/Ok (cron-build (fieldscan-mask mi) (fieldscan-mask hr) (fieldscan-mask dom)
-                               (fieldscan-mask mo) (fieldscan-mask dow)
-                               (and (not (fx= (peek s p-dom) 42)) (not (fx= (peek s p-dow) 42)))))))))
+    (let ((slen (len s)))
+      (bind (mi p1) (cron-field s start slen 0 59 0 0)
+        (if (fx= mi 0) (res/Err "datetime: invalid cron minute field")
+          (bind (hr p2) (cron-field s p1 slen 0 23 0 0)
+            (if (fx= hr 0) (res/Err "datetime: invalid cron hour field")
+              (bind (dom p3) (cron-field s p2 slen 1 31 0 0)
+                (if (fx= dom 0) (res/Err "datetime: invalid cron day-of-month field")
+                  (bind (mo p4) (cron-field s p3 slen 1 12 1 0)
+                    (if (fx= mo 0) (res/Err "datetime: invalid cron month field")
+                      (bind (dow p5) (cron-field s p4 slen 0 7 2 0)
+                        (cond
+                          ((fx= dow 0) (res/Err "datetime: invalid cron day-of-week field"))
+                          ((not (fx= p5 slen)) (res/Err "datetime: trailing cron input"))
+                          (t (res/Ok (cron-build mi hr dom mo dow
+                                                 (and (not (fx= (peek s p2) 42)) (not (fx= (peek s p4) 42))))))))))))))))))
 
   ;; True when s holds exactly the macro name at i, followed only by horizontal space.
   (def- cron-alias? ((s str) (i i64) (name str)) -> bool
@@ -1524,17 +1604,14 @@
 
   ;; Expands the Vixie day predicate to one mask, with no per-day iteration.
   (def- month-day-mask ((y i64) (m i64) (dom i64) (week-pattern i64) (or-days bool)) -> i64
-    (let* ((w (weekday (days-raw y m 1)))
+    (let* ((w (weekday-m (days-raw-m y m 1)))
            (dow (fxshl (fxshr week-pattern w) 1))
            (days (if or-days (fxor dom dow) (fxand dom dow))))
-      (fxand days (range-bits 1 (month-days y m)))))
+      (fxand days (range-bits 1 (month-days-m y m)))))
 
   ;; Applies a parsed expression's day predicates within one candidate month.
   (def- cron-days ((cron CronExpr) (y i64) (m i64)) -> i64
     (month-day-mask y m (cronexpr-dom cron) (cronexpr-week-pattern cron) (cronexpr-or-days cron)))
-
-  ;; Zero-allocation view of a runtime-checked value.
-  (def- (dt-cast a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
 
   ;; True when every lane of an 8-element year-pattern vector is a valid 50-bit fixnum mask.
   (def- (cron-pat-ok? a) ((v (vec a)) (i i64)) -> bool
@@ -1570,16 +1647,23 @@
 
   ;; Checks membership at an exact local minute boundary without rounding the instant.
   (def (cron-matches? a b c) ((cron CronExpr) (v (DateTime a b c))) -> (res/Result bool str)
-    (cond
-      ((not (cron-valid? cron)) (res/Err "datetime: invalid cron expression"))
-      ((datetime-valid? v)
-       (let* ((d (datetime-date v)) (clock (datetime-time v)) (m (int (civildate-month d))))
-         (res/Ok (and (fx= (int (civiltime-second clock)) 0) (fx= (int (civiltime-nanos clock)) 0)
-                      (has-bit? (cronexpr-months cron) m)
-                      (has-bit? (cronexpr-hours cron) (int (civiltime-hour clock)))
-                      (has-bit? (cronexpr-minutes cron) (int (civiltime-minute clock)))
-                      (has-bit? (cron-days cron (int (civildate-year d)) m) (int (civildate-day d)))))))
-      (t (res/Err "datetime: invalid cron timestamp or offset"))))
+    (if (not (cron-valid? cron))
+      (res/Err "datetime: invalid cron expression")
+      (let* ((d (datetime-date v)) (clock (datetime-time v)) (off (datetime-offset-secs v))
+             (y (civildate-year d)) (m (civildate-month d)) (dy (civildate-day d))
+             (h (civiltime-hour clock)) (mi (civiltime-minute clock))
+             (sc (civiltime-second clock)) (ns (civiltime-nanos clock)))
+        (if (and (fixnump y) (fixnump m) (fixnump dy) (fixnump h) (fixnump mi) (fixnump sc) (fixnump ns) (fixnump off))
+          (let ((yi (fx-of-m y)) (mi2 (fx-of-m m)) (di (fx-of-m dy))
+                (hi (fx-of-m h)) (mni (fx-of-m mi)) (sci (fx-of-m sc)) (nsi (fx-of-m ns)) (oi (fx-of-m off)))
+            (if (and (date-ok-m yi mi2 di) (time-ok-m hi mni sci nsi) (fx>= oi -86340) (fx<= oi 86340))
+              (res/Ok (and (fx= sci 0) (fx= nsi 0)
+                           (has-bit? (cronexpr-months cron) mi2)
+                           (has-bit? (cronexpr-hours cron) hi)
+                           (has-bit? (cronexpr-minutes cron) mni)
+                           (has-bit? (cron-days cron yi mi2) di)))
+              (res/Err "datetime: invalid cron timestamp or offset")))
+          (res/Err "datetime: invalid cron timestamp or offset")))))
 
   ;; Finds the nearest set bit inclusive in the search direction via 1-cycle hardware ctz/clz, or -1 if exhausted.
   (def- seek-bit ((mask i64) (start i64) (dir i64)) -> i64
@@ -1598,7 +1682,7 @@
 
   ;; Jumps to the next eligible hour only if the starting hour has no eligible minute.
   (def- seek-clock ((cron CronExpr) (minute i64) (dir i64)) -> i64
-    (if (not (in-range? minute 0 1439)) -1
+    (if (or (fx< minute 0) (fx> minute 1439)) -1
       (let* ((hr (fxshr (fx* minute 34953) 21)) (mins (cronexpr-minutes cron)) (hours (cronexpr-hours cron))
              (same (if (has-bit? hours hr) (seek-bit mins (fx- minute (fx* hr 60)) dir) -1)))
         (if (fx>= same 0) (fx+ (fx* hr 60) same)
@@ -1625,14 +1709,14 @@
         (let* ((same? (fx= m month))
                (v (seek-month-minute cron (cron-days cron y m) (if same? day (if (fx> dir 0) 1 31))
                                      (if same? minute (day-edge dir)) dir)))
-          (if (fx>= v 0) (fx+ (fx* (days-raw y m 1) 1440) v)
+          (if (fx>= v 0) (fx+ (fx* (days-raw-m y m 1) 1440) v)
             (seek-year-minute cron y (fx+ m dir) (if (fx> dir 0) 1 31) (day-edge dir) dir))))))
 
   ;; Rounds toward the nearest leap year, stepping over a non-leap century in one jump.
   (def- seek-leap ((y i64) (dir i64)) -> i64
     (let* ((r (fxand y 3)) (floor4 (fx- y r))
            (candidate (if (and (fx> dir 0) (not (fx= r 0))) (fx+ floor4 4) floor4)))
-      (if (leap? candidate) candidate (fx+ candidate (fx* 4 dir)))))
+      (if (leap-m candidate) candidate (fx+ candidate (fx* 4 dir)))))
 
   ;; Determines whether a weekday-sensitive calendar has any eligible day in this year.
   (def- year-has-day? ((months i64) (dom i64) (week i64) (y i64) (start i64)) -> bool
@@ -1654,13 +1738,14 @@
   ;; Searches at most eight bit masks within the cycle and never visits individual years.
   (def- year-in-cycle ((blocks (vec i64)) (pos i64) (dir i64)) -> i64
     (if (or (fx< pos 0) (fx>= pos 400)) -1
-      (let* ((b (fx/ pos 50)) (base (fx* b 50)) (hit (seek-bit (at blocks b) (fx- pos base) dir)))
+      (let* ((b (fxshr (fx* pos 656) 15)) (base (fx* b 50)) (hit (seek-bit (at blocks b) (fx- pos base) dir)))
         (if (fx>= hit 0) (fx+ base hit)
           (year-in-cycle blocks (if (fx> dir 0) (fx+ base 50) (fx- base 1)) dir)))))
 
   ;; Jumps within the current era or across its boundary into the adjacent identical cycle.
   (def- pattern-year ((blocks (vec i64)) (y i64) (dir i64)) -> i64
-    (let* ((pos (fxmod y 400)) (base (fx- y pos)) (hit (year-in-cycle blocks pos dir)))
+    (let* ((q400 (fxshr (fx* y 167773) 26)) (base (fx* q400 400)) (pos (fx- y base))
+           (hit (year-in-cycle blocks pos dir)))
       (if (fx>= hit 0) (fx+ base hit)
         (let ((wrapped (year-in-cycle blocks (if (fx> dir 0) 0 399) dir)))
           (if (fx>= wrapped 0) (fx+ (fx+ base (fx* 400 dir)) wrapped) -1)))))
@@ -1671,28 +1756,45 @@
            (y (cond ((not (fx= (len pattern) 0)) (pattern-year pattern year dir))
                     ((cronexpr-leap-only cron) (seek-leap year dir))
                     (t year))))
-      (if (not (in-range? y 0 9999)) (no-minute)
+      (if (or (fx< y 0) (fx> y 9999)) (no-minute)
         (let* ((same? (fx= y year)) (start (if (fx> dir 0) 1 12)) (edge (if (fx> dir 0) 1 31))
                (mins (seek-year-minute cron y (if same? month start) (if same? day edge)
                                        (if same? minute (day-edge dir)) dir)))
           (if (not (fx= mins (no-minute))) mins
             (cron-search cron (fx+ y dir) start edge (day-edge dir) dir))))))
 
+  ;; Decodes a validated local epoch minute into a DateTime at offset oi without hardware divisions.
+  (def- cron-min->dt ((vmin i64) (oi i64)) -> (DateTime i64 i64 i64)
+    (let* ((u (fx+ vmin 1036120320))
+           (q (fxshr (fx* (fxshr u 5) 381774871) 34))
+           (dmin (fx- u (fx* q 1440)))
+           (h (fxshr (fx* dmin 34953) 21))
+           (m (fx- dmin (fx* h 60))))
+      (make-datetime (civil-raw (fx- q 719528)) (make-civiltime h m 0 0) oi)))
+
   ;; Keeps the input's fixed offset and makes strict-before/after comparisons at nanosecond precision.
   (def- (cron-fire a b c) ((cron CronExpr) (v (DateTime a b c)) (dir i64)) -> (res/Result (DateTime i64 i64 i64) str)
-    (cond
-      ((not (cron-valid? cron)) (res/Err "datetime: invalid cron expression"))
-      ((not (datetime-valid? v)) (res/Err "datetime: invalid cron timestamp or offset"))
-      ((fx= (cronexpr-months cron) 0) (res/Err "datetime: impossible cron calendar"))
-      (t
-       (let* ((d (datetime-date v)) (clock (datetime-time v))
-              (base (fx+ (fx* (int (civiltime-hour clock)) 60) (int (civiltime-minute clock))))
-              (m (if (or (fx> dir 0) (and (fx= (int (civiltime-second clock)) 0) (fx= (int (civiltime-nanos clock)) 0)))
-                   (fx+ base dir) base))
-              (vmin (cron-search cron (int (civildate-year d)) (int (civildate-month d)) (int (civildate-day d)) m dir)))
-         (if (fx= vmin (no-minute)) (res/Err "datetime: no cron fire in civil range")
-           (res/Ok (make-datetime (civil-raw (fx/ vmin 1440)) (secs-time (fx* (fxmod vmin 1440) 60))
-                                  (fx+ (int (datetime-offset-secs v)) 0))))))))
+    (if (not (cron-valid? cron))
+      (res/Err "datetime: invalid cron expression")
+      (let* ((d (datetime-date v)) (clock (datetime-time v)) (off (datetime-offset-secs v))
+             (y (civildate-year d)) (m (civildate-month d)) (dy (civildate-day d))
+             (h (civiltime-hour clock)) (mi (civiltime-minute clock))
+             (sc (civiltime-second clock)) (ns (civiltime-nanos clock)))
+        (if (and (fixnump y) (fixnump m) (fixnump dy) (fixnump h) (fixnump mi) (fixnump sc) (fixnump ns) (fixnump off))
+          (let ((yi (fx-of-m y)) (mi2 (fx-of-m m)) (di (fx-of-m dy))
+                (hi (fx-of-m h)) (mni (fx-of-m mi)) (sci (fx-of-m sc)) (nsi (fx-of-m ns)) (oi (fx-of-m off)))
+            (cond
+              ((not (and (date-ok-m yi mi2 di) (time-ok-m hi mni sci nsi) (fx>= oi -86340) (fx<= oi 86340)))
+               (res/Err "datetime: invalid cron timestamp or offset"))
+              ((fx= (cronexpr-months cron) 0) (res/Err "datetime: impossible cron calendar"))
+              (t
+               (let* ((base (fx+ (fx* hi 60) mni))
+                      (mm (if (or (fx> dir 0) (and (fx= sci 0) (fx= nsi 0))) (fx+ base dir) base))
+                      (vmin (cron-search cron yi mi2 di mm dir)))
+                 (if (fx= vmin (no-minute))
+                   (res/Err "datetime: no cron fire in civil range")
+                   (res/Ok (cron-min->dt vmin oi)))))))
+          (res/Err "datetime: invalid cron timestamp or offset")))))
 
   ;; Returns the first fire strictly after the input instant in its fixed-offset calendar.
   (def (cron-next a b c) ((cron CronExpr) (v (DateTime a b c))) -> (res/Result (DateTime i64 i64 i64) str)
@@ -1702,17 +1804,41 @@
   (def (cron-prev a b c) ((cron CronExpr) (v (DateTime a b c))) -> (res/Result (DateTime i64 i64 i64) str)
     (cron-fire cron v -1))
 
-  ;; Accumulates distinct fires in order and fails atomically if the civil range is exhausted.
-  (def- (cron-take a b c) ((cron CronExpr) (v (DateTime a b c)) (n i64) (rev (list (DateTime i64 i64 i64)))) -> (res/Result (list (DateTime i64 i64 i64)) str)
-    (if (fx= n 0) (res/Ok (reverse rev))
-      (match (cron-next cron v)
-        ((res/Err msg) (res/Err msg))
-        ((res/Ok hit) (cron-take cron hit (fx- n 1) (cons hit rev))))))
+  ;; Accumulates distinct fires in order from validated inputs without repeating cron/timestamp validation per step.
+  (def- cron-take-raw ((cron CronExpr) (y i64) (m i64) (dy i64) (dmin i64) (oi i64) (n i64)
+                       (rev (list (DateTime i64 i64 i64)))) -> (res/Result (list (DateTime i64 i64 i64)) str)
+    (if (fx= n 0)
+      (res/Ok (reverse rev))
+      (let ((vmin (cron-search cron y m dy (fx+ dmin 1) 1)))
+        (if (fx= vmin (no-minute))
+          (res/Err "datetime: no cron fire in civil range")
+          (let* ((u (fx+ vmin 1036120320))
+                 (q (fxshr (fx* (fxshr u 5) 381774871) 34))
+                 (nm (fx- u (fx* q 1440)))
+                 (pd (civil-raw-packed-m (fx- q 719528)))
+                 (ny (fxshr pd 9)) (nmo (fxand (fxshr pd 5) 15)) (ndy (fxand pd 31))
+                 (nh (fxshr (fx* nm 34953) 21)) (nmi (fx- nm (fx* nh 60)))
+                 (hit (make-datetime (make-civildate ny nmo ndy) (make-civiltime nh nmi 0 0) oi)))
+            (cron-take-raw cron ny nmo ndy nm oi (fx- n 1) (cons hit rev)))))))
 
   ;; Bounds materialization to 100,000 fires; use repeated cron-next calls for longer streams.
   (def (cron-next-n a b c d) ((cron CronExpr) (v (DateTime a b c)) (n d)) -> (res/Result (list (DateTime i64 i64 i64)) str)
     (cond
       ((not (cron-valid? cron)) (res/Err "datetime: invalid cron expression"))
       ((not (in-range? n 0 100000)) (res/Err "datetime: cron count out of range"))
-      ((not (datetime-valid? v)) (res/Err "datetime: invalid cron timestamp or offset"))
-      (t (cron-take cron v (int n) nil)))))
+      (t
+       (let* ((d (datetime-date v)) (clock (datetime-time v)) (off (datetime-offset-secs v))
+              (y (civildate-year d)) (m (civildate-month d)) (dy (civildate-day d))
+              (h (civiltime-hour clock)) (mi (civiltime-minute clock))
+              (sc (civiltime-second clock)) (ns (civiltime-nanos clock)))
+         (if (and (fixnump y) (fixnump m) (fixnump dy) (fixnump h) (fixnump mi) (fixnump sc) (fixnump ns) (fixnump off))
+           (let ((yi (fx-of-m y)) (mi2 (fx-of-m m)) (di (fx-of-m dy))
+                 (hi (fx-of-m h)) (mni (fx-of-m mi)) (sci (fx-of-m sc)) (nsi (fx-of-m ns)) (oi (fx-of-m off))
+                 (ni (fx-of-m n)))
+             (cond
+               ((not (and (date-ok-m yi mi2 di) (time-ok-m hi mni sci nsi) (fx>= oi -86340) (fx<= oi 86340)))
+                (res/Err "datetime: invalid cron timestamp or offset"))
+               ((fx= ni 0) (res/Ok nil))
+               ((fx= (cronexpr-months cron) 0) (res/Err "datetime: impossible cron calendar"))
+               (t (cron-take-raw cron yi mi2 di (fx+ (fx* hi 60) mni) oi ni nil))))
+           (res/Err "datetime: invalid cron timestamp or offset")))))))
