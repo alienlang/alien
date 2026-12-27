@@ -252,6 +252,15 @@ run it with `alien-run`:
 - **EXIF D4 Orientation ([`lib/media_exif.aln`](../lib/media_exif.aln), [`lib/media_exif_tiff.aln`](../lib/media_exif_tiff.aln), [`lib/media_exif_geom.aln`](../lib/media_exif_geom.aln)):**
   - **Parsing:** Little-endian (`II`) and big-endian (`MM`) TIFF IFD0 tag `0x0112` parsing for JPEG APP1 and WebP EXIF chunks with bounded offset validation.
   - **Transforms:** Lossless dihedral D4 orientation transforms (`1..8`), swapping width and height cleanly for orientations `5..8`.
+  - **Probe:** `media-probe` promises header facts only. It reads a PNG `eXIf` before or after the image data, as the
+    full decode does, and the first one counts: if its TIFF data is invalid, the orientation is `1` everywhere, even
+    if a valid one follows. If a chunk after the image data is cut off or claims more bytes than the file has, the
+    probe still answers with the tag it met before it, or `1`, while the full decode and the thumbnail refuse the
+    file. The probe checks no CRC, so it can also report a tag for a file that they refuse for a wrong CRC. Once the
+    first image data chunk is accepted, a search that reaches 65,536 chunks or spends a very small work limit ends
+    with `1` and not with an error; before that chunk both limits are errors. A thumbnail with a late tag needs the
+    same room for turning as one with an early tag. For GIF, `interlaced` is not determined, so `false` does not mean
+    "not interlaced".
 
 ## 4. Camera Grading and Color Pipeline
 
